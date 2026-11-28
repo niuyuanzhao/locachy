@@ -167,6 +167,30 @@ def configured_compute_storage_volume() -> str:
     return val
 
 
+def _ensure_public_dir(path: Path, mode: int = 0o755) -> None:
+    """Create directory and apply exact mode regardless of process umask."""
+    if not path.exists():
+        path.mkdir(parents=True, mode=mode, exist_ok=True)
+    try:
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and (st.st_mode & 0o7777) != mode:
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _ensure_env_dirs(edir: Path) -> None:
+    """Ensure env metadata dir is readable (0755) and overlay dirs ignore umask."""
+    _ensure_public_dir(compute_base(), 0o755)
+    _ensure_public_dir(edir.parent, 0o755)
+    _ensure_public_dir(edir, 0o755)
+    # OverlayFS inherits the mounted container '/' mode from upperdir, so upper
+    # must stay 0755 even under a strict 0077 host umask.
+    _ensure_public_dir(edir / "upper", 0o755)
+    _ensure_public_dir(edir / "merged", 0o755)
+    _ensure_public_dir(edir / "work", 0o700)
+
+
 def compute_base() -> Path:
     explicit = os.environ.get("LOCACHY_COMPUTE_BASE", "").strip()
     if explicit:
@@ -182,8 +206,10 @@ def compute_base() -> Path:
         except storage_mod.StorageError as exc:
             raise ComputeError(f"compute_storage volume {vol_name!r} unavailable: {exc}") from exc
         base = mp / "locachy-compute"
-        for sub in ("images", "envs", "jobs", "vms", "data"):
-            (base / sub).mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0 or os.access(base if base.exists() else mp, os.W_OK):
+            _ensure_public_dir(base, 0o755)
+            for sub in ("images", "envs", "jobs", "vms", "data"):
+                _ensure_public_dir(base / sub, 0o755)
         return base
     return Path("/var/lib/locachy/compute")
 
@@ -621,8 +647,24 @@ def _strip_tar_path(norm: str, strip_components: int) -> str | None:
     return "/".join(parts[strip_components:])
 
 
+def _mkdir_parents_mode(path: Path, stop_at: Path, mode: int = 0o755) -> None:
+    """Create missing intermediate directories under stop_at with exact mode."""
+    missing: list[Path] = []
+    cur = path
+    while cur != stop_at and not cur.exists() and not cur.is_symlink():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        d.mkdir(exist_ok=True)
+        os.chmod(d, mode)
+
+
 def _safe_extract_tar(tf: tarfile.TarFile, dest: Path, strip_components: int = 0) -> None:
     dest_real = os.path.realpath(dest)
+    dest_root = Path(dest_real)
     for member in tf:
         name = member.name.lstrip("/")
         if not name or name in (".", "./"):
@@ -635,7 +677,7 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path, strip_components: int = 0
             continue
         norm = stripped
         base = os.path.basename(norm)
-        parent = Path(dest_real) / os.path.dirname(norm)
+        parent = dest_root / os.path.dirname(norm)
         if base == ".wh..wh..opq":
             if parent.is_dir():
                 for child in list(parent.iterdir()):
@@ -651,9 +693,9 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path, strip_components: int = 0
             else:
                 victim.unlink(missing_ok=True)
             continue
-        target = Path(dest_real) / norm
+        target = dest_root / norm
         if member.issym():
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_parents_mode(target.parent, dest_root)
             if target.exists() or target.is_symlink():
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target)
@@ -668,8 +710,8 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path, strip_components: int = 0
             link_stripped = _strip_tar_path(link_norm, strip_components)
             if not link_stripped:
                 continue
-            src = Path(dest_real) / link_stripped
-            target.parent.mkdir(parents=True, exist_ok=True)
+            src = dest_root / link_stripped
+            _mkdir_parents_mode(target.parent, dest_root)
             if target.exists() or target.is_symlink():
                 target.unlink()
             if src.exists():
@@ -679,14 +721,15 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path, strip_components: int = 0
             # Never materialize device nodes from untrusted tarballs; runtime builds /dev.
             continue
         if member.isdir():
-            target.mkdir(parents=True, exist_ok=True)
+            _mkdir_parents_mode(target.parent, dest_root)
+            target.mkdir(exist_ok=True)
             try:
                 os.chmod(target, member.mode & 0o7777)
             except OSError:
                 pass
             continue
         if member.isfile():
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_parents_mode(target.parent, dest_root)
             if target.exists() or target.is_symlink():
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target)
@@ -767,7 +810,8 @@ def image_import(
     img_dir = compute_base() / "images" / name
     if img_dir.exists():
         raise ComputeError(f"image already exists: {name}")
-    img_dir.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_public_dir(compute_base(), 0o755)
+    _ensure_public_dir(img_dir.parent, 0o755)
     stage: Path | None = Path(tempfile.mkdtemp(prefix=f".img-{name}-", dir=img_dir.parent))
     assert stage is not None
     rootfs = stage / "rootfs"
@@ -784,6 +828,10 @@ def image_import(
             "imported_at": _utc_now(),
         }
         _atomic_write_json(stage / "image.json", meta, 0o644)
+        # mkdtemp() forces 0700 and strict host umask masks mkdir(0o755); set
+        # final 0755 atomically before publish so image.json and rootfs are readable.
+        os.chmod(rootfs, 0o755)
+        os.chmod(stage, 0o755)
         os.rename(stage, img_dir)
         stage = None
         return meta
@@ -973,12 +1021,27 @@ def image_fetch(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+_UNREADABLE_NOTED: set[str] = set()
+
+
+def _note_unreadable(kind: str, directory: Path) -> None:
+    """Say once that part of a store is hidden from this user, instead of listing nothing."""
+    if kind in _UNREADABLE_NOTED:
+        return
+    _UNREADABLE_NOTED.add(kind)
+    print(f"locachy-compute: some {kind} records in {directory} are not readable by this user; "
+          "the list is incomplete (run as root: sudo locachy-compute ...)", file=sys.stderr)
+
+
 def image_list() -> list[dict]:
     idir = compute_base() / "images"
     if not idir.is_dir():
         return []
     out = []
     for entry in sorted(idir.iterdir()):
+        if entry.is_dir() and not os.access(entry, os.R_OK | os.X_OK):
+            _note_unreadable("image", idir)
+            continue
         meta_path = entry / "image.json"
         if meta_path.is_file():
             try:
@@ -1017,6 +1080,9 @@ def env_list() -> list[dict]:
         return []
     out = []
     for entry in sorted(edir.iterdir()):
+        if entry.is_dir() and not os.access(entry, os.R_OK | os.X_OK):
+            _note_unreadable("env", edir)
+            continue
         meta = entry / "env.json"
         if meta.is_file():
             try:
@@ -1064,8 +1130,7 @@ def env_create(
     edir = _env_dir(name)
     if edir.exists():
         raise ComputeError(f"compute env already exists: {name}")
-    for sub in ("upper", "work", "merged"):
-        (edir / sub).mkdir(parents=True, mode=0o755)
+    _ensure_env_dirs(edir)
     meta = {
         "version": 1,
         "name": name,
@@ -1135,6 +1200,7 @@ def env_set(
             base_vols = [v for v in base_vols if v.get("name") != entry["name"]]
             base_vols.append(entry)
         meta["volumes"] = base_vols
+    _ensure_public_dir(_env_dir(name), 0o755)
     _atomic_write_json(_env_dir(name) / "env.json", meta, 0o644)
     return meta
 
@@ -1188,6 +1254,39 @@ def _cgroup_kill_and_remove(group_name: str) -> None:
             return
         except OSError:
             time.sleep(0.05)
+
+
+def _operator_group() -> int | None:
+    """Primary group of the LOCachy operator (the app uid), or None when unknown."""
+    try:
+        return pwd.getpwuid(_app_uid()).pw_gid
+    except (KeyError, ComputeError):
+        return None
+
+
+def _share_with_operator(path: Path) -> None:
+    """Job records and logs stay root-owned; the operator's group may read them.
+
+    A plain SSH login as the LOCachy user can then read a job's status and log
+    after reconnecting. Only a real host root changes ownership; in a test user
+    namespace the default 0600 root-owned file is kept.
+    """
+    if not _is_real_host_root():
+        return
+    gid = _operator_group()
+    if gid is None:
+        return
+    try:
+        os.chown(path, -1, gid)
+        os.chmod(path, 0o640)
+    except OSError:
+        pass
+
+
+def _write_job_record(path: Path, rec: dict, *, exclusive: bool = False) -> None:
+    """Write a job record that the operator can read (see _share_with_operator)."""
+    _atomic_write_json(path, rec, exclusive=exclusive)
+    _share_with_operator(path)
 
 
 def _job_file(job_id: str) -> Path:
@@ -1259,6 +1358,8 @@ def job_list() -> list[dict]:
     for entry in sorted(jdir.glob("*.json")):
         try:
             items.append(_job_read(entry))
+        except PermissionError:
+            _note_unreadable("job", jdir)
         except (OSError, ValueError):
             continue
     return items
@@ -1310,8 +1411,7 @@ def env_reset(name: str) -> dict:
         target = edir / sub
         if target.exists():
             shutil.rmtree(target)
-        target.mkdir(mode=0o755)
-    (edir / "merged").mkdir(exist_ok=True, mode=0o755)
+    _ensure_env_dirs(edir)
     meta["reset_at"] = _utc_now()
     _atomic_write_json(edir / "env.json", meta, 0o644)
     return meta
@@ -1680,12 +1780,13 @@ def _supervise_job(spec: dict, reply=None) -> dict:
     finally:
         os.close(owner_fd)
     try:
-        _atomic_write_json(path, rec, exclusive=True)
+        _write_job_record(path, rec, exclusive=True)
     except FileExistsError as exc:
         raise ComputeError(f"job already exists: {jid}") from exc
 
     try:
         with open(log_path, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as log:
+            _share_with_operator(log_path)
             cg = _job_cgroup_create(Path(spec["cgroup"]), spec)
             if cg is not None:
                 rec["cgroup"] = str(cg)
@@ -1698,8 +1799,7 @@ def _supervise_job(spec: dict, reply=None) -> dict:
                         (supervisors / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
                     except OSError as exc:
                         raise ComputeError(f"cannot enter independent supervisor cgroup {supervisors}: {exc}") from exc
-            for sub in ("upper", "work", "merged"):
-                (Path(spec["env_dir"]) / sub).mkdir(exist_ok=True)
+            _ensure_env_dirs(Path(spec["env_dir"]))
             if stop_requested:
                 raise ComputeError("stop requested before launch")
 
@@ -1751,7 +1851,7 @@ def _supervise_job(spec: dict, reply=None) -> dict:
                                 if chunk == b"ready\n":
                                     ready = True
                                     rec["state"] = "running"
-                                    _atomic_write_json(path, rec)
+                                    _write_job_record(path, rec)
                                     if reply is not None:
                                         reply(rec)
                                 else:
@@ -1801,7 +1901,7 @@ def _supervise_job(spec: dict, reply=None) -> dict:
                 rec["cleanup_error"] = f"cannot remove job cgroup {cg}: {exc}"
         rec["state"] = "stopped" if stop_requested else "succeeded" if ready and rec["exit_code"] == 0 else "failed"
         rec["ended_at"] = _utc_now()
-        _atomic_write_json(path, rec)
+        _write_job_record(path, rec)
     return rec
 
 
@@ -2068,8 +2168,7 @@ def shell_container(
         else ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; else exec /bin/sh; fi"]
     )
     edir: Path = launch["env_dir"]
-    for sub in ("upper", "work", "merged"):
-        (edir / sub).mkdir(exist_ok=True)
+    _ensure_env_dirs(edir)
 
     sid = f"s{int(time.time())}-{uuid.uuid4().hex[:12]}"
     cg_spec = {"memory": launch["memory_max"], "cpu": launch["cpu_max"]}
@@ -2420,7 +2519,10 @@ def vm_create(
     vdir = _vm_dir(name)
     if vdir.exists():
         raise ComputeError(f"compute VM already exists: {name}")
-    vdir.mkdir(parents=True, mode=0o700)
+    _ensure_public_dir(compute_base(), 0o755)
+    _ensure_public_dir(vdir.parent, 0o755)
+    vdir.mkdir(mode=0o700)
+    os.chmod(vdir, 0o700)
     overlay = vdir / "overlay.qcow2"
     _create_qcow2_overlay(base_real, overlay)
     meta = {
@@ -3904,11 +4006,60 @@ def _parse_cli(parser: argparse.ArgumentParser, argv: list[str] | None) -> argpa
     return parser.parse_args(tokens)
 
 
+def _normalize_store_modes() -> None:
+    """Root CLI runs: give existing stores the modes and owners the operator needs.
+
+    Image and environment directories created before the permission fix were
+    0700 (mkdtemp, and a 0077 umask), and job records were root-only, so an SSH
+    login as the LOCachy user saw empty lists and could not read job status or
+    logs. Each root command corrects what it finds; nothing else changes.
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        base = compute_base()
+    except ComputeError:
+        return
+
+    def _children(p: Path) -> list[Path]:
+        try:
+            return [c for c in sorted(p.iterdir()) if c.is_dir() and not c.is_symlink()]
+        except OSError:
+            return []
+
+    def _set_mode(p: Path, mode: int) -> None:
+        try:
+            st = p.lstat()
+            if st.st_uid == os.geteuid() and (st.st_mode & 0o7777) != mode:
+                os.chmod(p, mode)
+        except OSError:
+            pass
+
+    for img in _children(base / "images"):
+        _set_mode(img, 0o755)
+        _set_mode(img / "rootfs", 0o755)
+        if (img / "image.json").is_file():
+            _set_mode(img / "image.json", 0o644)
+    for env in _children(base / "envs"):
+        _set_mode(env, 0o755)
+        _set_mode(env / "upper", 0o755)
+        _set_mode(env / "merged", 0o755)
+        _set_mode(env / "work", 0o700)
+        if (env / "env.json").is_file():
+            _set_mode(env / "env.json", 0o644)
+    jdir = base / "jobs"
+    if jdir.is_dir():
+        for rec in sorted(jdir.iterdir()):
+            if rec.is_file() and not rec.is_symlink():
+                _share_with_operator(rec)
+
+
 def main(argv: list[str] | None = None) -> int:
     if (sys.argv[1:] if argv is None else argv) == ["_supervise-job"]:
         return _job_supervisor_main()
     parser = build_parser()
     args = _parse_cli(parser, argv)
+    _normalize_store_modes()
     try:
         if args.cmd == "image":
             if args.img_cmd == "import":

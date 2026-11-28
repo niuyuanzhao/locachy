@@ -1539,6 +1539,85 @@ else:
           and any(e.get("name") == "train0" for e in cfg_data.get("envs", [])),
           r_cfg_json.stdout + r_cfg_json.stderr)
 
+# Strict host umask (0077) must not hide image/env metadata or turn overlayfs upperdir 0700.
+import io as _io
+um_base = OUT / "umask077-base"
+um_tar = OUT / "umask077-img.tar.gz"
+with tarfile.open(um_tar, "w:gz") as tf:
+    # Include a file whose parent directory has no explicit tar directory entry.
+    info = tarfile.TarInfo("usr/share/demo/hello.txt")
+    payload = b"ok\n"
+    info.size = len(payload)
+    info.mode = 0o644
+    tf.addfile(info, _io.BytesIO(payload))
+um_env = dict(env, LOCACHY_COMPUTE_BASE=str(um_base))
+old_um = os.umask(0o077)
+try:
+    r_ui = subprocess.run(["python3", COMPUTE, "image", "import", "umimg", str(um_tar)],
+                          env=um_env, capture_output=True, text=True, timeout=30)
+    r_ue = subprocess.run(["python3", COMPUTE, "env", "create", "umenv", "--image", "umimg"],
+                          env=um_env, capture_output=True, text=True, timeout=30)
+    r_ur = subprocess.run(["python3", COMPUTE, "env", "reset", "umenv"],
+                          env=um_env, capture_output=True, text=True, timeout=30)
+finally:
+    os.umask(old_um)
+
+def _mode(p):
+    return (p.lstat().st_mode & 0o777) if p.exists() else None
+
+check("umask 0077: image import, env create, and env reset keep metadata & overlay dirs 0755 (work 0700)",
+      r_ui.returncode == 0 and r_ue.returncode == 0 and r_ur.returncode == 0
+      and _mode(um_base) == 0o755
+      and _mode(um_base / "images") == 0o755
+      and _mode(um_base / "images/umimg") == 0o755
+      and _mode(um_base / "images/umimg/image.json") == 0o644
+      and _mode(um_base / "images/umimg/rootfs") == 0o755
+      and _mode(um_base / "images/umimg/rootfs/usr/share/demo") == 0o755
+      and _mode(um_base / "envs") == 0o755
+      and _mode(um_base / "envs/umenv") == 0o755
+      and _mode(um_base / "envs/umenv/env.json") == 0o644
+      and _mode(um_base / "envs/umenv/upper") == 0o755
+      and _mode(um_base / "envs/umenv/merged") == 0o755
+      and _mode(um_base / "envs/umenv/work") == 0o700,
+      f"rc=({r_ui.returncode},{r_ue.returncode},{r_ur.returncode}) "
+      f"modes=base:{_mode(um_base)},img:{_mode(um_base / 'images/umimg')},"
+      f"rootfs:{_mode(um_base / 'images/umimg/rootfs')},"
+      f"demo:{_mode(um_base / 'images/umimg/rootfs/usr/share/demo')},"
+      f"env:{_mode(um_base / 'envs/umenv')},upper:{_mode(um_base / 'envs/umenv/upper')},"
+      f"work:{_mode(um_base / 'envs/umenv/work')} err={r_ui.stderr + r_ue.stderr + r_ur.stderr}")
+
+# A store made before the permission fix (0700 image/env directories) is corrected
+# by the next root CLI run, and then listed for the operator.
+old_store = OUT / "oldmode-base"
+oimg = old_store / "images" / "oldimg"
+oenv = old_store / "envs" / "oldenv"
+(oimg / "rootfs").mkdir(parents=True)
+(oenv / "upper").mkdir(parents=True)
+(oenv / "merged").mkdir(parents=True)
+(oenv / "work").mkdir(parents=True)
+(oimg / "image.json").write_text('{"name": "oldimg", "version": 1}\n', encoding="utf-8")
+(oenv / "env.json").write_text('{"name": "oldenv", "image": "oldimg", "version": 1}\n', encoding="utf-8")
+for p, m in ((oimg, 0o700), (oimg / "rootfs", 0o700), (oimg / "image.json", 0o600),
+             (oenv, 0o700), (oenv / "upper", 0o700), (oenv / "merged", 0o700),
+             (oenv / "work", 0o700), (oenv / "env.json", 0o600)):
+    os.chmod(p, m)
+r_old = subprocess.run(["python3", COMPUTE, "status", "--json"],
+                       env=dict(env, LOCACHY_COMPUTE_BASE=str(old_store)),
+                       capture_output=True, text=True, timeout=30)
+try:
+    old_json = json.loads(r_old.stdout) if r_old.returncode == 0 else {}
+except ValueError:
+    old_json = {}
+check("normalize: a store from before the permission fix is corrected by the next root run and listed",
+      r_old.returncode == 0
+      and _mode(oimg) == 0o755 and _mode(oimg / "rootfs") == 0o755 and _mode(oimg / "image.json") == 0o644
+      and _mode(oenv) == 0o755 and _mode(oenv / "upper") == 0o755 and _mode(oenv / "merged") == 0o755
+      and _mode(oenv / "work") == 0o700 and _mode(oenv / "env.json") == 0o644
+      and [i.get("name") for i in old_json.get("images", [])] == ["oldimg"]
+      and [e.get("name") for e in old_json.get("envs", [])] == ["oldenv"],
+      f"rc={r_old.returncode} modes=img:{_mode(oimg)},rootfs:{_mode(oimg / 'rootfs')},"
+      f"env:{_mode(oenv)},upper:{_mode(oenv / 'upper')} out={r_old.stdout[-200:]!r} err={r_old.stderr[-300:]!r}")
+
 print("DRIVER-DONE", flush=True)
 sys.exit(0 if fails == 0 else 1)
 PYEOF
