@@ -180,6 +180,49 @@ class LocalPackages(unittest.TestCase):
         self.assertIn(("host", "local", "labwc-locachy", "0.20.2-1.1",
                        "1:0.21.0-1: stable 0.21.0-1 (0.21.0-1)"), rows)
 
+    def test_check_keeps_git_split_outputs_out_of_the_stable_rebuild(self):
+        outputs = ("extension-runtime", "extension-tools")
+        git_recipe = self.src / "pkgbuilds/extension-bundle"
+        git_recipe.mkdir()
+        (git_recipe / "upstream.json").write_text(json.dumps({
+            "schema": 1, "provider": "git", "packages": outputs,
+        }))
+        self.host.update(dict.fromkeys(outputs, "1-1"))
+        self.manifest.write_text("\n".join((self.recipe.name, *outputs)) + "\n")
+
+        (self.recipe / "upstream.json").write_text('{"schema":1,"package":"labwc"}\n')
+        stable = "0.21.0-1"
+        # One output has a repo namesake; the other must not be queried in AUR.
+        runtime = outputs[0]
+        self.patch("repo_updates", lambda: ([(runtime, "1-1", "2-1")],
+                                            {"base": "1", "labwc": stable, runtime: "2-1"}))
+        lock = self.records / "locked/lock.json"
+        candidate = {"candidate_id": "locked", "package_version": stable,
+                     "source_version": stable, "upstream_tag": stable}
+        upstream = types.SimpleNamespace(prepare_candidate=lambda *a, **kw: lock,
+                                         validate_candidate=lambda *a: candidate)
+        snapshot = mock.Mock(return_value={"directory": "plan"})
+        helpers = {"locachy_upstream": upstream,
+                   "locachy_transaction": types.SimpleNamespace(snapshot=snapshot)}
+        self.patch("helper_module", helpers.__getitem__)
+        self.patch("repo_info", {"extra/labwc": ("extra", stable, "stable"),
+                                 "labwc": ("extra", stable, "stable")}.__getitem__)
+        self.patch("transaction_host_hash", lambda: "current")
+        self.patch("apps_repo_url", lambda: "")
+        rows = pkg.plan(check_source=False)
+        self.assertEqual([row for row in rows if row[0] == "host"],
+                         [("host", "local", "labwc-locachy", self.host["labwc-locachy"],
+                           f"{stable}: stable {stable} ({stable})")])
+        self.assertEqual(set(snapshot.call_args.args[4]), {"labwc-locachy"})
+
+        # A record alone still cannot excuse a genuinely missing local recipe.
+        self.host["removed-output"] = "1-1"
+        (self.records / "removed-output.json").write_text('{"name":"removed-output","version":"1-1"}\n')
+        snapshot.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "removed-output: local recipe is missing"):
+            pkg.plan(check_source=False)
+        snapshot.assert_not_called()
+
     def test_check_plans_the_host_with_the_installed_source_and_pins_declared_packages(self):
         self.record()
         (self.recipe / "upstream.json").write_text('{"schema":1}\n')

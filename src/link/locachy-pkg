@@ -2203,6 +2203,10 @@ def plan(check_source=True, apps_commit=None):
         else:
             recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
     local_owned = local_names(recipes)
+    # Split outputs are still LOCachy-owned, but their recipe's manager builds
+    # them together. They must be neither prepared as individual recipes nor
+    # passed to a repository or AUR lookup as foreign packages.
+    local_rebuildable = local_owned - recipe_outputs(baselines).keys()
     declared = [n for n in declared_missing(host) if n in newest and n not in local_owned]
     foreign = {n: v for n, v in host.items() if n not in newest and n not in local_owned}
     owned = {}
@@ -2230,7 +2234,7 @@ def plan(check_source=True, apps_commit=None):
         transaction = helper_module("locachy_transaction")
         prepared_recipes = dict(candidates)
         if candidates:
-            for name in sorted(local_owned & set(host)):
+            for name in sorted(local_rebuildable & host.keys()):
                 if name not in recipes:
                     raise RuntimeError(f"{name}: local recipe is missing; update cannot be prepared")
                 prepared_recipes.setdefault(name, {"baseline_dir": baselines[name], "recipe_dir": recipes[name]})
@@ -2243,7 +2247,7 @@ def plan(check_source=True, apps_commit=None):
                                                    transaction_host_hash(), prepared_recipes, candidate_locks,
                                                    test_source=SRC, missing=declared, aur=prepared_aur)
     host_changes = any(r[0] == "host" for r in rows)
-    for n in sorted(local_owned & set(host)):
+    for n in sorted(local_rebuildable & host.keys()):
         reason = local_rebuild_reason(n, recipes[n], host[n], recipes) if n in recipes else "local recipe is missing"
         if n in candidates:
             candidate = candidates[n]["candidate"]
@@ -2286,6 +2290,8 @@ def plan(check_source=True, apps_commit=None):
         built = read_conf(os.path.join(STATE_DIR, name, "built"))
         rows.append((name, "state", container_state(name), "", ""))
         for n, v in sorted(owned[name].items()):
+            if n in local_owned and n not in local_rebuildable:
+                continue
             if n in local_owned:
                 reason = local_rebuild_reason(n, recipes[n], v, recipes) if n in recipes else "local recipe is missing"
                 if reason or host_changes:
