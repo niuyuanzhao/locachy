@@ -160,7 +160,7 @@ Programs do not test raw keys for the shared keys. `base/key-action.c` maps a ke
 | --- | --- |
 | Quit (asks first when work would be lost) | Ctrl+Q; the window's close and Alt+F4 are the same request |
 | Cancel the innermost menu, dialog, field, search or selection; else back one level; at the top, nothing | Esc |
-| Home: freezes the program, keeps its state, does not quit | Super+Esc (also Ctrl+Alt+Esc, Ctrl+Alt+Super, ThinkVantage) |
+| Home: freezes the program, keeps its state, does not quit | Super+Esc (also Ctrl+Alt+Esc, Ctrl+Alt+Super, and any key the machine profile adds) |
 | Help: this program's keys | F1 |
 | Next and previous field | Tab, Shift+Tab |
 | Copy, cut, paste | Ctrl+C, Ctrl+X, Ctrl+V (Ctrl+Insert, Shift+Insert) |

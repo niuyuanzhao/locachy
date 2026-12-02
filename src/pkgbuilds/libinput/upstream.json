@@ -11,5 +11,6 @@
   "adapter": "adapter.sh",
   "inputs": ["library.patch", "circular-scroll.patch"],
   "source_directory": "libinput",
-  "gate": "libinput-circular-scroll-v2"
+  "gate": "libinput-circular-scroll-v2",
+  "jobserver": "ninja"
 }

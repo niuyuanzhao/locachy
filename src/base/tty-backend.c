@@ -17,8 +17,9 @@
  *      RLE sixel bands wrapped in DEC 2026.
  *   3. ANSI Cell Fallback (macOS Terminal.app, tmux without passthrough, plain
  *      SSH):
- *      Diff-rendered UTF-8 cell grid (matching screen.c's CJK width table) with
- *      24-bit TrueColor or nearest xterm-256 SGR colors.
+ *      Diff-rendered UTF-8 cell grid (wide characters by base_unicode_is_wide,
+ *      the Unicode East Asian Width table in font.c) with 24-bit TrueColor
+ *      (COLORTERM, or the DECRQSS SGR probe) or nearest xterm-256 SGR colors.
  *
  * Keyboard decoding handles Kitty keyboard protocol (CSI u), xterm CSI/SS3,
  * modifyOtherKeys, UTF-8, Esc disambiguation (40 ms), Ctrl/Alt/Shift modifiers,
@@ -51,23 +52,14 @@
 #endif
 
 #include "internal.h"
+#include "wayland-backend.h"
 #include "include/tty-backend.h"
-
-/* Weak hooks into pointer.c and control.c so standalone unit tests linking
- * tty-backend.o alone compile cleanly. */
-__attribute__((weak)) int control_fd(void);
-__attribute__((weak)) void pointer_window_motion(int x, int y);
-__attribute__((weak)) void pointer_window_button(int code, int pressed);
-__attribute__((weak)) void pointer_window_scroll(int source, double v, double h, int axes);
-__attribute__((weak)) void pointer_window_present(int on);
-__attribute__((weak)) void pointer_window_leave(void);
 
 #define MAX_STRIP_ROWS 512
 #define KEY_QUEUE_CAP  128
 #define IN_BUF_CAP     8192
 #define ESC_TIMEOUT_MS 40
 #define PROBE_TIMEOUT_MS 150
-#define OSC52_MAX_BYTES (64 * 1024)
 
 struct tty_key_ev {
     int key;
@@ -107,6 +99,7 @@ static struct {
     int have_sixel;
     int have_kitty_kbd;
     int truecolor;
+    const char *truecolor_by; /* what said so: "COLORTERM", "DECRQSS", or "none" */
     int mouse_pixel;
 
     /* Terminal geometry */
@@ -329,7 +322,7 @@ int tty_backend_wanted(void)
         return strcmp(mode, "tty") == 0;
     }
     if (T.forbid_auto) return 0;
-    if (control_fd && control_fd() >= 0) return 0;
+    if (control_fd() >= 0) return 0;
     if (T.custom_fds) return 1;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
     const char *ssh_tty = getenv("SSH_TTY");
@@ -370,94 +363,34 @@ void tty_backend_reset_fds(void)
     T.out_fd = -1;
 }
 
-/* --- UTF-8 & CJK width (matches screen.c:207 exactly) --- */
-
-static int tty_is_wide_cjk(uint32_t cp)
-{
-    return (cp >= 0x1100 && cp <= 0x11FF) ||
-           (cp >= 0x2E80 && cp <= 0xA4CF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF) ||
-           (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0xFE10 && cp <= 0xFE4F) ||
-           (cp >= 0xFF01 && cp <= 0xFF60) ||
-           (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-           (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-           (cp >= 0x20000 && cp <= 0x2FA1F);
-}
-
-static uint32_t utf8_decode_one(const uint8_t **pp, const uint8_t *end, size_t *nbytes)
-{
-    const uint8_t *p = *pp;
-    uint8_t b0 = *p;
-    if (b0 < 0x80) {
-        *pp = p + 1;
-        *nbytes = 1;
-        return b0;
-    }
-    size_t need = 0;
-    uint32_t cp = 0;
-    if ((b0 & 0xE0) == 0xC0) { need = 2; cp = b0 & 0x1Fu; }
-    else if ((b0 & 0xF0) == 0xE0) { need = 3; cp = b0 & 0x0Fu; }
-    else if ((b0 & 0xF8) == 0xF0) { need = 4; cp = b0 & 0x07u; }
-    else { *pp = p + 1; *nbytes = 1; return 0xFFFDu; }
-    if ((size_t)(end - p) < need) {
-        *pp = p + 1;
-        *nbytes = 1;
-        return 0xFFFDu;
-    }
-    for (size_t i = 1; i < need; i++) {
-        if ((p[i] & 0xC0) != 0x80) {
-            *pp = p + 1;
-            *nbytes = 1;
-            return 0xFFFDu;
-        }
-        cp = (cp << 6) | (p[i] & 0x3Fu);
-    }
-    if ((need == 2 && cp < 0x80) ||
-        (need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
-        (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) {
-        *pp = p + 1;
-        *nbytes = 1;
-        return 0xFFFDu;
-    }
-    *pp = p + need;
-    *nbytes = need;
-    return cp;
-}
-
-static size_t utf8_encode_one(uint32_t cp, char out[5])
-{
-    if (cp < 0x80) {
-        out[0] = (char)cp; out[1] = '\0'; return 1;
-    } else if (cp < 0x800) {
-        out[0] = (char)(0xC0u | (cp >> 6));
-        out[1] = (char)(0x80u | (cp & 0x3Fu));
-        out[2] = '\0'; return 2;
-    } else if (cp < 0x10000) {
-        out[0] = (char)(0xE0u | (cp >> 12));
-        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (char)(0x80u | (cp & 0x3Fu));
-        out[3] = '\0'; return 3;
-    } else if (cp <= 0x10FFFF) {
-        out[0] = (char)(0xF0u | (cp >> 18));
-        out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-        out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[3] = (char)(0x80u | (cp & 0x3Fu));
-        out[4] = '\0'; return 4;
-    }
-    out[0] = '?'; out[1] = '\0'; return 1;
-}
-
 /* --- Terminal mode & geometry --- */
 
+/* 24-bit colour as the environment states it (COLORTERM); otherwise the
+ * capability probe asks the terminal itself (decrqss_truecolor). */
 static int detect_truecolor(void)
 {
     const char *ct = getenv("COLORTERM");
-    if (ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"))) return 1;
-    const char *term = getenv("TERM");
-    if (term && (strstr(term, "direct") || strstr(term, "kitty") || strstr(term, "ghostty") ||
-                 strstr(term, "wezterm") || strstr(term, "foot") || strstr(term, "alacritty"))) {
-        return 1;
+    return ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"));
+}
+
+/* The probe sets the background to RGB 1;2;3 and asks for the SGR state with
+ * DECRQSS, as Neovim does (runtime/lua/vim/_defaults.lua): the terminal has
+ * 24-bit colour when it answers with that exact colour. s is the DCS body
+ * "1$r" PARAMS "m"; PARAMS may begin with the attribute "0;", then the colour
+ * as 48:2:1:2:3, with the colour-space field (48:2::1:2:3, 48:2:1:1:2:3), or
+ * with semicolons (48;2;1;2;3). */
+static int decrqss_truecolor(const char *s, size_t len)
+{
+    static const char *const forms[] = { "48:2:1:2:3", "48:2::1:2:3", "48:2:1:1:2:3", "48;2;1;2;3" };
+    if (len < 4 || memcmp(s, "1$r", 3) != 0 || s[len - 1] != 'm') return 0;
+    s += 3;
+    len -= 4;
+    if (len >= 2 && memcmp(s, "0;", 2) == 0) {
+        s += 2;
+        len -= 2;
+    }
+    for (size_t k = 0; k < sizeof forms / sizeof *forms; k++) {
+        if (len == strlen(forms[k]) && memcmp(s, forms[k], len) == 0) return 1;
     }
     return 0;
 }
@@ -556,6 +489,10 @@ static void probe_capabilities(int want_mode)
             out_puts("\x1b[14t");
         }
     }
+    if (!T.truecolor) {
+        /* 24-bit colour: set an RGB background, ask for it back (DECRQSS SGR), reset */
+        out_puts("\x1b[0m\x1b[48;2;1;2;3m\x1bP$qm\x1b\\\x1b[0m");
+    }
     /* Kitty keyboard protocol query + DA1 sentinel */
     out_puts("\x1b[?u\x1b[c");
     out_flush();
@@ -593,15 +530,20 @@ static void probe_capabilities(int want_mode)
     /* Consume recognized probe replies; keep any user typeahead bytes in T.in_buf. */
     size_t i = 0;
     while (i < len) {
-        if (buf[i] == 0x1b && i + 1 < len && buf[i + 1] == '_') {
-            /* APC ... ST (ESC \) */
+        if (buf[i] == 0x1b && i + 1 < len && (buf[i + 1] == '_' || buf[i + 1] == 'P')) {
+            /* APC (Kitty graphics) or DCS (DECRQSS) ... ST (ESC \) */
             size_t end = i + 2;
             while (end + 1 < len && !(buf[end] == 0x1b && buf[end + 1] == '\\')) end++;
             if (end + 1 < len) {
                 size_t alen = end - (i + 2);
-                const char *apc = (const char *)(buf + i + 2);
-                if (alen >= 6 && strncmp(apc, "Gi=31;", 6) == 0 && strstr(apc, "OK") != NULL) {
-                    T.have_kitty_gfx = 1;
+                const char *body = (const char *)(buf + i + 2);
+                if (buf[i + 1] == '_') {
+                    if (alen >= 6 && strncmp(body, "Gi=31;", 6) == 0 && strstr(body, "OK") != NULL) {
+                        T.have_kitty_gfx = 1;
+                    }
+                } else if (decrqss_truecolor(body, alen)) {
+                    T.truecolor = 1;
+                    T.truecolor_by = "DECRQSS";
                 }
                 i = end + 2;
                 continue;
@@ -773,6 +715,7 @@ int tty_backend_open(int (*resize)(int width, int height, double scale),
     T.esc_since_ms = 0;
     T.mouse_ev = 0;
     T.truecolor = detect_truecolor();
+    T.truecolor_by = T.truecolor ? "COLORTERM" : "none";
 
     /* Teardown is armed before the terminal changes: the probe below waits for replies. */
     if (!T.custom_fds) {
@@ -869,12 +812,12 @@ int tty_backend_open(int (*resize)(int width, int height, double scale),
         }
     }
 
-    if (pointer_window_present) pointer_window_present(1);
+    pointer_window_present(1);
     const char *mname = T.active == TTY_MODE_PIXEL_KITTY ? "kitty-fb" :
                         T.active == TTY_MODE_PIXEL_SIXEL ? "sixel-fb" : "ansi-cell";
-    say("tty: mode=%s (%dx%d cells, %dx%d px, scale %.2f, kitty-kbd=%d, truecolor=%d)",
+    say("tty: mode=%s (%dx%d cells, %dx%d px, scale %.2f, kitty-kbd=%d, truecolor=%d by %s)",
         mname, T.term_cols, T.term_rows, T.canvas_w, T.canvas_h, T.scale,
-        T.have_kitty_kbd, T.truecolor);
+        T.have_kitty_kbd, T.truecolor, T.truecolor_by);
     return 0;
 }
 
@@ -884,7 +827,7 @@ void tty_backend_close(void)
     /* A forked child that ends without exec (auth.c) must leave its parent's terminal alone. */
     if (sig_owner_pid && getpid() != sig_owner_pid) return;
     sig_active = 0;
-    if (pointer_window_present) pointer_window_present(0);
+    pointer_window_present(0);
     emit_leave_terminal();
     restore_cooked_termios();
 
@@ -1258,9 +1201,6 @@ static void cell_clear_orphan(int col, int row)
     }
 }
 
-int tty_cell_cols(void) { return T.cell_cols; }
-int tty_cell_rows(void) { return T.cell_rows; }
-
 void tty_cell_fill(int col, int row, int ncols, int nrows, uint32_t rgb)
 {
     if (!T.cur_cells || ncols <= 0 || nrows <= 0) return;
@@ -1296,18 +1236,16 @@ void tty_cell_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
     struct tty_cell *line = T.cur_cells + (size_t)row * (size_t)T.cell_cols;
 
     while (p < end && col < T.cell_cols) {
-        size_t nb = 0;
-        const uint8_t *start = p;
-        uint32_t cp = utf8_decode_one(&p, end, &nb);
-        /* C0, DEL and C1 controls are never printed; a byte that is not UTF-8 shows as U+FFFD. */
+        uint8_t lead = *p;
+        uint32_t cp = base_utf8_decode(&p, end);
+        /* A byte that is not UTF-8 (the decoder's '?'), a surrogate or a value above
+         * U+10FFFF shows as U+FFFD; C0, DEL and C1 controls are never printed. */
+        if ((cp == '?' && lead != '?') || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) cp = 0xFFFDu;
         if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp < 0xA0)) continue;
-        const uint8_t *src = start;
-        size_t n = nb;
-        if (cp == 0xFFFD && n == 1) {
-            src = (const uint8_t *)"\xEF\xBF\xBD";
-            n = 3;
-        }
-        int wide = tty_is_wide_cjk(cp);
+        /* The canonical encoding: an overlong form never reaches the terminal. */
+        char src[4];
+        size_t n = (size_t)base_utf8_encode(cp, src);
+        int wide = base_unicode_is_wide(cp);
         if (col < 0) {
             col += wide ? 2 : 1;
             continue;
@@ -1482,10 +1420,8 @@ static void handle_sgr_mouse(const char *params, size_t plen, char fin)
     if (sscanf(tmp, "%d;%d;%d", &b, &x, &y) != 3) return;
     int px = x > 0 ? x - 1 : 0;
     int py = y > 0 ? y - 1 : 0;
-    if (pointer_window_motion) {
-        pointer_window_motion(px, py);
-        T.mouse_ev = 1;
-    }
+    pointer_window_motion(px, py);
+    T.mouse_ev = 1;
 
     int pressed = (fin == 'M');
     int motion = (b & 32) != 0;
@@ -1493,7 +1429,7 @@ static void handle_sgr_mouse(const char *params, size_t plen, char fin)
     int low = b & 3;
 
     if (wheel) {
-        if (!pressed || !pointer_window_scroll) return;
+        if (!pressed) return;
         if (low == 0) pointer_window_scroll(SCROLL_WHEEL, -1.0, 0.0, 1);
         else if (low == 1) pointer_window_scroll(SCROLL_WHEEL, 1.0, 0.0, 1);
         else if (low == 2) pointer_window_scroll(SCROLL_WHEEL, 0.0, -1.0, 2);
@@ -1505,9 +1441,54 @@ static void handle_sgr_mouse(const char *params, size_t plen, char fin)
 
     int code = low == 0 ? BTN_LEFT : low == 1 ? BTN_MIDDLE : low == 2 ? BTN_RIGHT : 0;
     if (!code) return;
-    if (pointer_window_button) {
-        pointer_window_button(code, pressed);
-        T.mouse_ev = 1;
+    pointer_window_button(code, pressed);
+    T.mouse_ev = 1;
+}
+
+/* A key code point a terminal reports (CSI u, modifyOtherKeys) as the X11
+ * keysym of that key: Escape 0xff1b, Return 0xff0d, Tab 0xff09, BackSpace
+ * 0xff08, a Latin-1 character itself, any other 0x01000000 + code point. */
+static uint32_t term_keysym(unsigned long cp)
+{
+    switch (cp) {
+    case 27: return 0xff1b;
+    case 13: case 10: return 0xff0d;
+    case 9: return 0xff09;
+    case 127: case 8: return 0xff08;
+    }
+    if (cp > 0x10FFFF) return 0;
+    return cp <= 0xFF ? (uint32_t)cp : 0x01000000u + (uint32_t)cp;
+}
+
+/* One key reported as a code point with its modifiers: the key every
+ * transport gives for it (keys_sym_to_key: Esc, Ctrl+[ as 27, Ctrl+letter
+ * with or without Alt as its control character), else the character typed.
+ * shifted is the code point with Shift (Kitty's alternate key), 0 if not
+ * reported. Ctrl+Space is the input method's K_CTRL_SPACE; private-use code
+ * points (Kitty's functional keys) type nothing. */
+static void push_term_key(unsigned long cp, unsigned long shifted, int mods)
+{
+    if (cp == ' ' && (mods & KEYS_CTRL) && !(mods & KEYS_ALT)) {
+        kq_push(K_CTRL_SPACE, mods, NULL);
+        return;
+    }
+    int key = keys_sym_to_key(term_keysym(cp), 0, mods);
+    if (key) {
+        kq_push(key, mods, NULL);
+        return;
+    }
+    if ((mods & KEYS_SHIFT) && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
+        if (shifted >= 0x20 && shifted < 0x7F) cp = shifted;
+        else if (cp >= 'a' && cp <= 'z') cp -= 32;
+    }
+    if (cp >= 0x20 && cp < 0x7F) {
+        kq_push((int)cp, mods, NULL);
+        return;
+    }
+    if (cp >= 0x80 && cp <= 0x10FFFF && !(cp >= 0xE000 && cp <= 0xF8FF)) {
+        char u8[5];
+        u8[base_utf8_encode((uint32_t)cp, u8)] = '\0';
+        kq_push(K_TEXT, mods, u8);
     }
 }
 
@@ -1542,39 +1523,7 @@ static void handle_kitty_u(const char *params, size_t plen)
         if (*shifted_s) shifted_cp = strtoul(shifted_s, NULL, 10);
     }
     cp = strtoul(tmp, NULL, 10);
-    int mods = decode_xterm_mods(mods_param);
-
-    if (cp == 27) { kq_push(27, mods, NULL); return; }
-    if (cp == 13 || cp == 10) { kq_push('\n', mods, NULL); return; }
-    if (cp == 9) { kq_push('\t', mods, NULL); return; }
-    if (cp == 127 || cp == 8) { kq_push('\b', mods, NULL); return; }
-    if (cp == ' ' && (mods & KEYS_CTRL) && !(mods & KEYS_ALT)) {
-        kq_push(K_CTRL_SPACE, mods, NULL);
-        return;
-    }
-    if ((mods & KEYS_CTRL) && !(mods & KEYS_ALT)) {
-        if (cp >= '0' && cp <= '9') {
-            kq_push(K_CTRL_0 + (int)(cp - '0'), mods, NULL);
-            return;
-        }
-        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
-            kq_push((int)(cp & 0x1Fu), mods, NULL);
-            return;
-        }
-    }
-    if ((mods & KEYS_SHIFT) && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
-        if (shifted_cp >= 0x20 && shifted_cp < 0x7F) cp = shifted_cp;
-        else if (cp >= 'a' && cp <= 'z') cp -= 32;
-    }
-    if (cp >= 0x20 && cp < 0x7F) {
-        kq_push((int)cp, mods, NULL);
-        return;
-    }
-    if (cp >= 0x80 && cp <= 0x10FFFF && !(cp >= 0xE000 && cp <= 0xF8FF)) {
-        char u8[5];
-        utf8_encode_one((uint32_t)cp, u8);
-        kq_push(K_TEXT, mods, u8);
-    }
+    push_term_key(cp, shifted_cp, decode_xterm_mods(mods_param));
 }
 
 static void handle_csi(const uint8_t *seq, size_t len)
@@ -1629,15 +1578,7 @@ static void handle_csi(const uint8_t *seq, size_t len)
 
     /* xterm modifyOtherKeys: CSI 27 ; mod ; keycode ~ */
     if (fin == '~' && np == 3 && p[0] == 27) {
-        int code = p[2];
-        if (code == 27) kq_push(27, mods, NULL);
-        else if (code == 13 || code == 10) kq_push('\n', mods, NULL);
-        else if (code == 9) kq_push('\t', mods, NULL);
-        else if (code == 127 || code == 8) kq_push('\b', mods, NULL);
-        else if ((mods & KEYS_CTRL) && code >= '0' && code <= '9') kq_push(K_CTRL_0 + (code - '0'), mods, NULL);
-        else if ((mods & KEYS_CTRL) && ((code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')))
-            kq_push(code & 0x1F, mods, NULL);
-        else if (code >= 0x20 && code < 0x7F) kq_push(code, mods, NULL);
+        push_term_key((unsigned long)p[2], 0, mods);
         return;
     }
 
@@ -1756,7 +1697,7 @@ static void parse_input(int flush_esc)
                 kq_push('\b', KEYS_ALT, NULL);
             } else if (b1 >= 0x20 && b1 < 0x7f) {
                 kq_push((int)b1, KEYS_ALT, NULL);
-            } else if (b1 >= 1 && b1 <= 26) {
+            } else if ((b1 >= 1 && b1 <= 26) || (b1 >= 0x1c && b1 <= 0x1f)) {
                 kq_push((int)b1, KEYS_CTRL | KEYS_ALT, NULL);
             }
             pos += 2;
@@ -1776,7 +1717,8 @@ static void parse_input(int flush_esc)
         } else if (b == 0x0a || b == 0x0d) {
             kq_push('\n', 0, NULL);
             pos++;
-        } else if (b >= 1 && b <= 26) {
+        } else if ((b >= 1 && b <= 26) || (b >= 0x1c && b <= 0x1f)) {
+            /* Ctrl+letter, and Ctrl+\ ] ^ _ (0x1c..0x1f): the control character, as keys_sym_to_key */
             kq_push((int)b, KEYS_CTRL, NULL);
             pos++;
         } else if (b >= 0x20 && b < 0x7f) {
@@ -1957,12 +1899,19 @@ int tty_backend_modifiers(void) { return T.last_mods; }
 int tty_backend_clipboard_set(const char *text, size_t len)
 {
     if (!T.active || T.out_fd < 0 || !text) return -1;
-    if (len > OSC52_MAX_BYTES) len = OSC52_MAX_BYTES;
+    int cut = 0;
+    if (len > TTY_OSC52_MAX_BYTES) {
+        /* Back to the start of the character the limit splits (at most 3 continuation bytes). */
+        len = TTY_OSC52_MAX_BYTES;
+        for (int k = 0; k < 3 && len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80; k++) len--;
+        cut = 1;
+    }
+    if (out_reserve(sizeof "\x1b]52;c;\x07" + (len + 2) / 3 * 4) < 0) return -1;
     out_puts("\x1b]52;c;");
     out_base64_chunk((const uint8_t *)text, len);
     out_puts("\x07");
     out_flush();
-    return 0;
+    return cut;
 }
 
 /* --- Suspend / Resume for interactive subcommands --- */
@@ -2041,5 +1990,45 @@ int tty_backend_run(char *const argv[])
         apply_cell_geometry();
     }
     return result;
+}
+
+/* --- Root programs started unprivileged in a terminal --- */
+
+void tty_backend_maybe_sudo(int argc, char **argv)
+{
+    /* An explicit LOCACHY_BACKEND is kept as given: sudo drops it (sudoers keeps only
+     * COLORTERM and LOCACHY_TTY_MODE), and root would then pick the physical display. */
+    const char *forced = getenv("LOCACHY_BACKEND");
+    if (geteuid() == 0 || (forced && *forced) || !tty_backend_wanted() || getenv("LOCACHY_NO_SUDO")) {
+        return;
+    }
+    if (access("/usr/bin/sudo", X_OK) != 0) return;
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    const char *prog = n > 0 ? (self[n] = '\0', self) : argc > 0 ? argv[0] : NULL;
+    if (!prog) {
+        say("tty: not running through sudo: this program's path is unknown (/proc/self/exe: %s)", strerror(errno));
+        return;
+    }
+    char **sargv = calloc((size_t)(argc > 1 ? argc : 1) + 2, sizeof *sargv);
+    if (!sargv) {
+        say("tty: not running %s through sudo: %s", prog, strerror(errno));
+        return;
+    }
+    sargv[0] = "/usr/bin/sudo";
+    sargv[1] = (char *)prog;
+    for (int i = 1; i < argc; i++) sargv[i + 1] = argv[i];
+    execv("/usr/bin/sudo", sargv);
+    say("tty: cannot run %s through /usr/bin/sudo: %s; continuing without root", prog, strerror(errno));
+    free(sargv);
+}
+#else
+#include "include/tty-backend.h"
+
+/* Without the terminal backend no program draws in a terminal: nothing to re-run. */
+void tty_backend_maybe_sudo(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
 }
 #endif

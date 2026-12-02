@@ -145,7 +145,9 @@ else
     cache=${cache_arg:-$here/cache}
     out=$here/out/$level
 fi
-gnupg=$work/gnupg
+# The repositories' keys: locachy_install_keys.py's bootstrap-keyring makes
+# them here (its gnupg home and ALHP's keyring files), afresh on every run.
+repo_keys=$work/repo-keys
 for path in "$work" "$cache"; do canonical_directory "$path"; done
 case "$work/" in "$cache/"*) die "work directory must be outside cache" ;; esac
 case "$cache/" in "$work/"*) die "cache directory must be outside work" ;; esac
@@ -250,16 +252,6 @@ repo_choice() {
 # is reconciled by locachy-pkg inside the new root, never classified here.
 packages=(base base-devel git python curl pacman-contrib cachyos-keyring cachyos-mirrorlist)
 for lv in $cachy; do packages+=("cachyos-$lv-mirrorlist"); done
-# CachyOS signs its packages with one key, published by fingerprint: taken
-# from this machine's CachyOS keyring if it has one, else from a keyserver;
-# the system's keyring package then comes from CachyOS's repository.
-cachyos_key=882DCFE48E2051D48E2562ABF3B607488DB35A47
-cachyos_mirrors=https://raw.githubusercontent.com/CachyOS/CachyOS-PKGBUILDS/master/cachyos-mirrorlist/cachyos-mirrorlist
-# ALHP's keyring (its maintainer's key, which certifies the buildbot's that
-# signs the packages) is a tarball, pinned here by its checksum as the AUR's
-# alhp-keyring package pins it.
-alhp_keyring=alhp-keyring-20250509
-alhp_b2sum=1d12ae599d9da533aff66304f3111a19a80c1d132c933488549dd7fc7964a660d58e4d143a88a85f16cb6ef8dc28bab980f8f1702bdf17609e60fa603084bf81
 
 grep -q '^Server' /etc/pacman.d/mirrorlist || die "/etc/pacman.d/mirrorlist has no Arch mirror"
 
@@ -275,18 +267,22 @@ else
     rm -rf "$work" "$out"
 fi
 mkdir -p "$root" "$cache" "$out/esp" "$work/mirrors"
-mkdir -p -m 700 "$gnupg"
 
 # This build's mirror lists: this machine's (the installer ranks the live
-# system's first), else the projects' own: CachyOS's is its mirrorlist
-# package's source, every server of it (pacman goes on to the next when one
-# fails), its levels' lists made from it as cachyos-rate-mirrors makes them.
-# Only CachyOS's pacman knows $arch_v3 and $arch_v4.
+# system's first), else locachy-repos discovery (with locachy_install_keys.py's
+# single last-resort fallback for CachyOS), its levels' lists made from it as
+# cachyos-rate-mirrors makes them. Only CachyOS's pacman knows $arch_v3 and $arch_v4.
 cp /etc/pacman.d/mirrorlist "$work/mirrors/mirrorlist"
 if grep -qs '^Server' /etc/pacman.d/cachyos-mirrorlist; then
     cp /etc/pacman.d/cachyos-mirrorlist "$work/mirrors/"
-elif ! curl -fsSL --max-time 60 "$cachyos_mirrors" | grep '^Server' >"$work/mirrors/cachyos-mirrorlist"; then
-    echo 'Server = https://cdn77.cachyos.org/repo/$arch/$repo' >"$work/mirrors/cachyos-mirrorlist"
+else
+    python3 -IB - "$here" >"$work/mirrors/cachyos-mirrorlist" <<'PY' || die "CachyOS mirror discovery failed"
+import sys
+sys.path.append(sys.argv[1] + "/link")
+import locachy_install_keys as keys
+for url in keys.cachyos_mirror_bases(keys.load(sys.argv[1], "locachy-repos")):
+    print(f"Server = {url}$arch/$repo")
+PY
 fi
 for lv in $cachy; do
     m=/etc/pacman.d/cachyos-$lv-mirrorlist
@@ -306,33 +302,15 @@ python3 -I "$repos" config --level "$level" --cpu "$cpu" --mirrors "$work/mirror
     >"$work/pacman.conf" || die "locachy-repos failed"
 
 echo "== keys: archlinux (this machine's keyring), CachyOS${alhp:+, ALHP}"
-pacman-key --gpgdir "$gnupg" --init >/dev/null 2>&1
-pacman-key --gpgdir "$gnupg" --populate archlinux 2>&1 | tail -1
-if [ -s /usr/share/pacman/keyrings/cachyos.gpg ]; then
-    pacman-key --gpgdir "$gnupg" --populate cachyos 2>&1 | tail -1
-else
-    # As CachyOS's cachyos-repo.sh: the key from a keyserver (by its full
-    # fingerprint), signed locally. A keyserver fails now and then: the next.
-    got=
-    for ks in hkps://keyserver.ubuntu.com hkps://keys.openpgp.org hkps://keyserver.ubuntu.com; do
-        if pacman-key --gpgdir "$gnupg" --keyserver "$ks" --recv-keys "$cachyos_key" >"$work/key.log" 2>&1; then
-            got=1
-            break
-        fi
-        sleep 5
-    done
-    [ -n "$got" ] || { tail -5 "$work/key.log"; die "CachyOS's key $cachyos_key: no keyserver gave it"; }
-    pacman-key --gpgdir "$gnupg" --lsign-key "$cachyos_key" >/dev/null 2>&1
-fi
-if [ -n "$alhp" ]; then
-    t=$work/$alhp_keyring.tar.gz
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$t" "https://f.alhp.dev/alhp-keyring/$alhp_keyring.tar.gz" ||
-        die "ALHP's keyring: not fetched"
-    echo "$alhp_b2sum  $t" | b2sum -c --quiet || die "$t: wrong checksum"
-    mkdir -p "$work/keyrings"
-    bsdtar -xf "$t" -C "$work/keyrings" --strip-components 1 "$alhp_keyring/alhp.gpg" "$alhp_keyring/alhp-trusted"
-    pacman-key --gpgdir "$gnupg" --populate-from "$work/keyrings" --populate alhp 2>&1 | tail -1
-fi
+# One implementation, shared with the installer's preflight, pins them all:
+# CachyOS's key (this machine's CachyOS keyring, else keyservers by its full
+# fingerprint, signed locally) and, above x86-64, ALHP's keyring tarball by
+# its checksum. It prints the gnupg home it made.
+rm -rf -- "$repo_keys" || die "could not clear the previous keys: $repo_keys"
+mkdir -m 700 -- "$repo_keys" || die "could not make $repo_keys"
+gnupg=$(python3 -I "$here/link/locachy_install_keys.py" bootstrap-keyring "$repo_keys" "$level") ||
+    die "the repositories' keys were not set up; the reason is above"
+[ -n "$gnupg" ] && [ -d "$gnupg" ] || die "locachy_install_keys.py named no keyring directory: $gnupg"
 
 # The API file systems for the packages' scripts, which run chrooted in the
 # root, as pacstrap -N makes them: a mount namespace of our own, so nothing
@@ -454,7 +432,7 @@ for f in cachyos-mirrorlist $(for lv in $cachy; do echo "cachyos-$lv-mirrorlist"
 done
 # ALHP's keyring is not a package: its two files go where the keyring
 # packages put theirs.
-[ -z "$alhp" ] || cp "$work"/keyrings/alhp* "$root/usr/share/pacman/keyrings/"
+[ -z "$alhp" ] || cp "$repo_keys"/keyrings/alhp* "$root/usr/share/pacman/keyrings/"
 chroot "$root" pacman-key --init >/dev/null 2>&1
 chroot "$root" pacman-key --populate archlinux cachyos ${alhp:+alhp} 2>&1 | tail -1
 # This machine's pacman wrote the database entries of the packages named
@@ -499,8 +477,8 @@ fi
 # The input method (WITH_IME: en, zh) is a module of its own choice (modules.json's
 # "choice": "ime"); the Python below adds it, and what each chosen module requires.
 python3 -I - "$s" "${LOCACHY_INSTALLER:-0}" "${WITH_FEATURES-__DEFAULT__}" "${WITH_EXTRA_PACKAGES:-}" \
-    "${WITH_IME:-0}" <<'PY'
-import json, sys
+    "${WITH_IME:-0}" "${WITH_REPOS:-core,extra,multilib}" "$cachy" <<'PY'
+import importlib.util, json, os, stat, sys, tempfile
 from pathlib import Path
 
 src = Path(sys.argv[1])
@@ -508,6 +486,8 @@ from_installer = sys.argv[2] == "1"
 raw_features = sys.argv[3]
 raw_extra = sys.argv[4]
 raw_ime = sys.argv[5]
+raw_repos = sys.argv[6] if len(sys.argv) > 6 else "core,extra,multilib"
+cachy_levels = sys.argv[7].split() if len(sys.argv) > 7 else []
 
 mods = json.loads((src / "link/modules.json").read_text(encoding="utf-8"))
 listed = {k: v for k, v in mods.items() if not v.get("choice")}
@@ -528,9 +508,10 @@ for m in chosen:
     chosen += [r for r in mods[m].get("requires", []) if r not in chosen]
 
 pkg_file = src / "packages"
+pkg_text = pkg_file.read_text(encoding="utf-8")
 existing = {
     line.split("#", 1)[0].strip()
-    for line in pkg_file.read_text(encoding="utf-8").splitlines()
+    for line in pkg_text.splitlines()
     if line.split("#", 1)[0].strip()
 }
 added = []
@@ -548,26 +529,50 @@ for p in extras:
         added.append(p)
         existing.add(p)
 
+pkg_extra = ""
 if added:
-    with pkg_file.open("a", encoding="utf-8") as f:
-        f.write("\n# Selected optional modules\n")
-        for p in added:
-            f.write(p + "\n")
+    pkg_extra += "\n# Selected optional modules\n" + "".join(p + "\n" for p in added)
+if cachy_levels:
+    pkg_extra += "\n# Mirror lists of the CachyOS levels used\n" + "".join(
+        f"cachyos-{lv}-mirrorlist\n" for lv in cachy_levels
+    )
+if pkg_extra:
+    mode = stat.S_IMODE(pkg_file.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(prefix=".packages.tmp.", dir=pkg_file.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(pkg_text + pkg_extra)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, pkg_file)
+        dirfd = os.open(pkg_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
-rc_file = src / "rc.conf"
-rc_lines = rc_file.read_text(encoding="utf-8").splitlines()
+rc_updates = {}
 for m in chosen:
     for k, v in (mods[m].get("rc") or {}).items():
-        rc_lines = [ln for ln in rc_lines if not ln.startswith(k + "=")]
-        rc_lines.append(f'{k}="{v}"')
-rc_file.write_text("\n".join(rc_lines) + "\n", encoding="utf-8")
-PY
-if [ -n "$cachy" ]; then
-    printf '\n# Mirror lists of the CachyOS levels used\n' >>"$s/packages"
-    for lv in $cachy; do echo "cachyos-$lv-mirrorlist" >>"$s/packages"; done
-fi
+        rc_updates[k] = v
 # The repositories' sections chosen, as rc.conf says them to settings.
-repo_choice >>"$s/rc.conf"
+enabled_repos = {x.strip() for x in raw_repos.split(",") if x.strip()}
+for section in ("core", "extra", "multilib"):
+    if section not in enabled_repos:
+        rc_updates[f"repo_{section}"] = "0"
+if rc_updates:
+    spec = importlib.util.spec_from_file_location("locachy_config", src / "link/locachy_config.py")
+    locachy_config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(locachy_config)
+    locachy_config.update(src / "rc.conf", rc_updates)
+PY
 python3 -I "$state" complete "$stage_dir" sources "$source_input"
 else
     echo "Installer stage sources: unchanged successful inputs, reused"
@@ -579,7 +584,11 @@ fi
 tune=
 [ "$cpu" != "$level" ] || tune=" -mtune=generic"
 mkdir -p "$root/etc/makepkg.conf.d"
-cat >"$root/etc/makepkg.conf.d/99-locachy-cpu.conf" <<EOF
+makepkg_conf=$root/etc/makepkg.conf.d/99-locachy-cpu.conf
+(
+    tmp=$(mktemp -- "$root/etc/makepkg.conf.d/.99-locachy-cpu.conf.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cat >"$tmp" <<EOF
 # LOCachy local builds target $cpu (CPU level $level).
 _locachy_cpu_flags() {
     local flag
@@ -593,7 +602,9 @@ CXXFLAGS=\$(_locachy_cpu_flags "\${CXXFLAGS:-}")
 unset -f _locachy_cpu_flags
 RUSTFLAGS="\${RUSTFLAGS:+\$RUSTFLAGS }-C target-cpu=$cpu"
 EOF
-[ "$level" = x86-64 ] || echo "export GOAMD64=v${level#x86-64-v}" >>"$root/etc/makepkg.conf.d/99-locachy-cpu.conf"
+    [ "$level" = x86-64 ] || echo "export GOAMD64=v${level#x86-64-v}" >>"$tmp"
+    chmod 0644 "$tmp" && sync -- "$tmp" && mv -f -- "$tmp" "$makepkg_conf" && sync -- "$root/etc/makepkg.conf.d"
+) || die "could not write $makepkg_conf"
 cp -L /etc/resolv.conf "$root/etc/resolv.conf"
 chroot "$root" sh /usr/local/src/locachy/link/install-pkg-tools /usr/local/src/locachy
 if [ "${LOCACHY_INSTALLER:-0}" = 1 ]; then

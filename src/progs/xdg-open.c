@@ -8,7 +8,6 @@
  * 4 the host could not open it.
  */
 #define _GNU_SOURCE
-#include <ctype.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -18,19 +17,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "base.h"
+
 #define SOCKET "/run/locachy-open/socket"    /* in a container */
 #define HOST_SOCKET "/run/locachy/open/socket" /* in a host program */
-
-static int is_url(const char *s)
-{
-    if (!isalpha((unsigned char)*s)) {
-        return 0;
-    }
-    while (isalnum((unsigned char)*s) || *s == '+' || *s == '-' || *s == '.') {
-        s++;
-    }
-    return *s == ':';
-}
 
 int main(int argc, char **argv)
 {
@@ -46,7 +36,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: xdg-open [--with CONTAINER] FILE|URL\n");
         return 1;
     }
-    if (!is_url(target)) {
+    if (!url_has_scheme(target)) {
         if (realpath(target, path) == NULL) {
             perror(target);
             return 2;

@@ -23,6 +23,8 @@ static int fixture_access(const char *path, int mode);
 #include "../base/ime.c"
 #undef access
 
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+
 static int fails;
 static void check(const char *what, int ok)
 {

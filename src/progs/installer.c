@@ -46,8 +46,9 @@
 #include <unistd.h>
 
 #include "base.h"
-#include "clipboard.h"
+#include "exec.h"
 #include "internal.h"
+#include "json-helpers.h"
 #include "textsel.h"
 
 #define FG           theme_rgb(THEME_FG, 0xD0D0D0)
@@ -78,6 +79,7 @@
 #define MAX_DISKS 16
 #define MAX_PARTS 32
 #define MAX_ITEMS 64
+#define MAX_LANGUAGES 32
 #define MAX_LIST  1024
 #define MAX_ENTRIES 256
 #define LABEL_CELLS 30
@@ -97,7 +99,8 @@ struct disk {
 };
 struct named {
     char name[64], text[200];
-    int flag, def[2]; /* def: a module's default in English, in Chinese */
+    int flag;
+    unsigned char def[MAX_LANGUAGES]; /* def: a module's default per language */
 };
 static struct disk disks[MAX_DISKS];
 static int ndisks;
@@ -122,6 +125,9 @@ static int source_not_newest;
 static char apps_text[512]; /* and the app presets' catalog it installs */
 static int apps_not_newest;
 static long long memory_bytes, esp_bytes, min_root_bytes;
+/* The defaults the description gives and the choices start from, by name. */
+#define DEFAULT_TEXTS(X) X(user) X(hostname) X(keymap) X(timezone) X(update_repo) X(update_branch) \
+    X(apps_repo) X(apps_branch)
 static struct {
     char user[32], hostname[64], keymap[48], timezone[64], update_repo[256], update_branch[128];
     char apps_repo[256], apps_branch[128];
@@ -159,8 +165,44 @@ static struct choices {
     unsigned char module_on[MAX_ITEMS], container_on[MAX_ITEMS], repo_on[4];
     int lang_touched, modules_touched, containers_touched, ime_touched;
 } c;
-static const char *const languages[2] = { "en_US.UTF-8", "zh_CN.UTF-8" };
-static int ui_lang; /* the interface's: 0 English, 1 Chinese */
+static char languages[MAX_LANGUAGES][32] = { "en_US.UTF-8" };
+static int nlanguages = 1;
+static int ui_lang; /* the interface's: index into languages[] */
+static char initial_lang[32]; /* LOCACHY_LANG from environment at startup, if any */
+
+static const char *lang_code(int idx)
+{
+    if (nlanguages <= 0) return "en_US.UTF-8";
+    if (idx < 0 || idx >= nlanguages) return languages[0];
+    return languages[idx];
+}
+
+static int lang_index(const char *code)
+{
+    if (!code || !code[0] || nlanguages <= 0) return 0;
+    for (int i = 0; i < nlanguages; i++) {
+        if (strcmp(languages[i], code) == 0) return i;
+    }
+    size_t len = strcspn(code, ".@");
+    if (len > 0) {
+        for (int i = 0; i < nlanguages; i++) {
+            if (strncmp(languages[i], code, len) == 0 &&
+                (languages[i][len] == '\0' || languages[i][len] == '_' ||
+                 languages[i][len] == '.' || languages[i][len] == '@')) {
+                return i;
+            }
+        }
+    }
+    return 0;
+}
+
+static const char *lang_label(int idx)
+{
+    const char *code = lang_code(idx);
+    if (strcmp(code, "en_US.UTF-8") == 0 || strcmp(code, "en_US") == 0) return "English";
+    if (strcmp(code, "zh_CN.UTF-8") == 0 || strcmp(code, "zh_CN") == 0) return "\xe4\xb8\xad\xe6\x96\x87";
+    return code;
+}
 
 static char notice[512];
 static int notice_error;
@@ -251,61 +293,28 @@ static int write_secret(const char *name, const char *text, char *path, size_t s
 static const char *capture_error_log;
 
 /* Run argv and keep what it prints (and its errors, with both), at most
- * size - 1 bytes: its exit status, or -1. */
+ * size - 1 bytes: its exit status, or -1. With capture_error_log, its errors
+ * (their last 64 KiB, where the reason is) go to that file instead. */
 static int capture(char *const argv[], char *out, size_t size, int both)
 {
-    int fds[2];
-    out[0] = '\0';
-    if (pipe2(fds, O_CLOEXEC) < 0) return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        int null = open("/dev/null", O_RDWR | O_CLOEXEC);
-        dup2(null, STDIN_FILENO);
-        dup2(fds[1], STDOUT_FILENO);
-        int errors = capture_error_log ? open(capture_error_log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
-        dup2(errors >= 0 ? errors : both ? fds[1] : null, STDERR_FILENO);
-        execv(argv[0], argv);
-        _exit(127);
+    static char errors[64 * 1024];
+    int rc = capture_error_log ? base_run_io(argv, NULL, 0, out, size, errors, sizeof errors, 0, BASE_RUN_ERR_TAIL)
+                               : base_run_capture(argv, out, size, both ? out : NULL, both ? size : 0, 0);
+    if (capture_error_log) {
+        int fd = open(capture_error_log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            size_t n = strlen(errors);
+            if (write(fd, errors, n) != (ssize_t)n) {} /* a diagnostic log, as the child's own writes were */
+            close(fd);
+        }
     }
-    close(fds[1]);
-    if (pid < 0) {
-        close(fds[0]);
-        return -1;
-    }
-    size_t got = 0;
-    for (;;) {
-        char sink[4096];
-        ssize_t n = got + 1 < size ? read(fds[0], out + got, size - 1 - got) : read(fds[0], sink, sizeof sink);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        if (got + 1 < size) got += (size_t)n;
-    }
-    out[got] = '\0';
-    close(fds[0]);
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return rc >= 128 ? -1 : rc;
 }
 
-static struct json_object *jget(struct json_object *o, const char *key)
-{
-    struct json_object *v = NULL;
-    return o && json_object_object_get_ex(o, key, &v) ? v : NULL;
-}
-
-static const char *jstr(struct json_object *o, const char *key)
-{
-    struct json_object *v = jget(o, key);
-    return v && json_object_is_type(v, json_type_string) ? json_object_get_string(v) : "";
-}
-
-static long long jint(struct json_object *o, const char *key)
-{
-    struct json_object *v = jget(o, key);
-    return v ? json_object_get_int64(v) : 0;
-}
+/* The description's fields by name (json-helpers.h); jint takes any number. */
+static struct json_object *jget(struct json_object *o, const char *key) { return jobj_get(o, key); }
+static const char *jstr(struct json_object *o, const char *key) { return jobj_str(o, key, ""); }
+static long long jint(struct json_object *o, const char *key) { return json_object_get_int64(jobj_get(o, key)); }
 
 static int jlen(struct json_object *a)
 {
@@ -323,12 +332,51 @@ static const char *jtext(struct json_object *a, int i)
     return s ? s : "";
 }
 
+/* The index of name in n rows of stride bytes (each starting with its
+ * name: a char[][] or an array of structs whose name comes first), or -1. */
+static int find_text(const void *rows, size_t stride, int n, const char *name)
+{
+    for (int i = 0; i < n; i++) {
+        if (name && strcmp((const char *)rows + (size_t)i * stride, name) == 0) return i;
+    }
+    return -1;
+}
+#define FIND(rows, n, name) find_text((rows), sizeof (rows)[0], (n), (name))
+
 static int jhas(struct json_object *a, const char *s)
 {
     for (int i = 0; i < jlen(a); i++) {
         if (strcmp(jtext(a, i), s) == 0) return 1;
     }
     return 0;
+}
+
+/* The nonempty strings of array a into rows of stride bytes, at most max;
+ * fallback (NULL-terminated) when there are none: how many. */
+static int load_texts(struct json_object *a, char *rows, size_t stride, int max, const char *const *fallback)
+{
+    int n = 0;
+    for (int i = 0; i < jlen(a) && n < max; i++) {
+        if (jtext(a, i)[0]) copy(rows + (size_t)n++ * stride, stride, jtext(a, i));
+    }
+    if (n == 0) {
+        for (; fallback && *fallback; fallback++) copy(rows + (size_t)n++ * stride, stride, *fallback);
+    }
+    return n;
+}
+#define LOAD_TEXTS(a, rows, max, fallback) load_texts((a), (rows)[0], sizeof (rows)[0], (max), (fallback))
+
+/* Named items (name, and text from key) of array a, at most max: how many. */
+static int load_named(struct json_object *a, struct named *items, int max, const char *key)
+{
+    int n = 0;
+    for (; n < jlen(a) && n < max; n++) {
+        memset(&items[n], 0, sizeof items[n]);
+        copy(items[n].name, sizeof items[n].name, jstr(jat(a, n), "name"));
+        if (key) copy(items[n].text, sizeof items[n].text, jstr(jat(a, n), key));
+        items[n].flag = json_object_get_boolean(jget(jat(a, n), "host"));
+    }
+    return n;
 }
 
 static void load_disks(struct json_object *a)
@@ -382,86 +430,51 @@ static int load_description(void)
     else
         stopped_installation = NULL;
     struct json_object *def = jget(d, "defaults"), *a, *o;
-    copy(dflt.user, sizeof dflt.user, jstr(def, "user"));
-    copy(dflt.hostname, sizeof dflt.hostname, jstr(def, "hostname"));
-    copy(dflt.keymap, sizeof dflt.keymap, jstr(def, "keymap"));
-    copy(dflt.timezone, sizeof dflt.timezone, jstr(def, "timezone"));
-    copy(dflt.update_repo, sizeof dflt.update_repo, jstr(def, "update_repo"));
-    copy(dflt.update_branch, sizeof dflt.update_branch, jstr(def, "update_branch"));
-    copy(dflt.apps_repo, sizeof dflt.apps_repo, jstr(def, "apps_repo"));
-    copy(dflt.apps_branch, sizeof dflt.apps_branch, jstr(def, "apps_branch"));
+#define LOAD_DEFAULT(k) copy(dflt.k, sizeof dflt.k, jstr(def, #k));
+    DEFAULT_TEXTS(LOAD_DEFAULT)
+#undef LOAD_DEFAULT
     dflt.swap_gib = (int)jint(def, "swap_gib");
     dflt.copy_network = json_object_get_boolean(jget(def, "copy_network"));
-    a = jget(d, "repo_sections");
-    for (nrepos = 0; nrepos < jlen(a) && nrepos < 4; nrepos++) {
-        copy(repo_names[nrepos], sizeof repo_names[0], jtext(a, nrepos));
-        dflt.repos[nrepos] = (unsigned char)jhas(jget(def, "repos"), repo_names[nrepos]);
-    }
-    a = jget(d, "storage_roles");
-    for (nstorage_roles = 0; nstorage_roles < jlen(a) && nstorage_roles < 8; nstorage_roles++) {
-        copy(storage_roles[nstorage_roles], sizeof storage_roles[0], jtext(a, nstorage_roles));
-    }
-    if (nstorage_roles == 0) {
-        static const char *const dr[] = { "shared", "data", "compute" };
-        for (int i = 0; i < 3; i++) copy(storage_roles[nstorage_roles++], sizeof storage_roles[0], dr[i]);
-    }
-    a = jget(d, "storage_raids");
-    for (nstorage_raids = 0; nstorage_raids < jlen(a) && nstorage_raids < 8; nstorage_raids++) {
-        copy(storage_raids[nstorage_raids], sizeof storage_raids[0], jtext(a, nstorage_raids));
-    }
-    if (nstorage_raids == 0) {
-        static const char *const dra[] = { "single", "raid0", "raid1", "raid10" };
-        for (int i = 0; i < 4; i++) copy(storage_raids[nstorage_raids++], sizeof storage_raids[0], dra[i]);
-    }
+    nrepos = LOAD_TEXTS(jget(d, "repo_sections"), repo_names, 4, NULL);
+    for (int i = 0; i < nrepos; i++) dflt.repos[i] = (unsigned char)jhas(jget(def, "repos"), repo_names[i]);
+    /* Media from before the storage vocabulary was described: its first words. */
+    static const char *const roles[] = { "shared", "data", "compute", NULL };
+    static const char *const raids[] = { "single", "raid0", "raid1", "raid10", NULL };
+    nstorage_roles = LOAD_TEXTS(jget(d, "storage_roles"), storage_roles, 8, roles);
+    nstorage_raids = LOAD_TEXTS(jget(d, "storage_raids"), storage_raids, 8, raids);
     o = jget(d, "winmaint");
     winmaint_min_gib = (int)jint(o, "min_gib");
     winmaint_default_gib = (int)jint(o, "default_gib");
     winmaint_max_gib = (int)jint(o, "max_gib");
     if (winmaint_min_gib <= 0) winmaint_min_gib = 40;
-    if (winmaint_default_gib < winmaint_min_gib) winmaint_default_gib = 48;
-    if (winmaint_max_gib < winmaint_default_gib) winmaint_max_gib = 4096;
+    if (winmaint_max_gib < winmaint_min_gib) winmaint_max_gib = 4096;
+    if (winmaint_default_gib < winmaint_min_gib) winmaint_default_gib = winmaint_min_gib < 48 ? 48 : winmaint_min_gib;
+    if (winmaint_default_gib > winmaint_max_gib) winmaint_default_gib = winmaint_max_gib;
+    static const char *const english[] = { "en_US.UTF-8", NULL };
+    nlanguages = LOAD_TEXTS(jget(d, "languages"), languages, MAX_LANGUAGES, english);
+    if (ui_lang < 0 || ui_lang >= nlanguages) ui_lang = 0;
+    if (c.lang < 0 || c.lang >= nlanguages) c.lang = 0;
     o = jget(d, "levels");
-    a = jget(o, "supported");
-    for (nlevels = 0; nlevels < jlen(a) && nlevels < 8; nlevels++) {
-        copy(levels[nlevels], sizeof levels[0], jtext(a, nlevels));
-    }
+    nlevels = LOAD_TEXTS(jget(o, "supported"), levels, 8, NULL);
     copy(level_auto, sizeof level_auto, jstr(o, "auto"));
     copy(cpu_model, sizeof cpu_model, jstr(o, "cpu_model"));
-    a = jget(d, "ime");
-    for (nimes = 0; nimes < jlen(a) && nimes < 8; nimes++) {
-        copy(imes[nimes].name, sizeof imes[0].name, jstr(jat(a, nimes), "name"));
-        copy(imes[nimes].text, sizeof imes[0].text, jstr(jat(a, nimes), "label"));
-    }
-    a = jget(d, "modules");
-    for (nmodules = 0; nmodules < jlen(a) && nmodules < MAX_ITEMS; nmodules++) {
-        struct named *m = &modules[nmodules];
-        copy(m->name, sizeof m->name, jstr(jat(a, nmodules), "name"));
-        copy(m->text, sizeof m->text, jstr(jat(a, nmodules), "description"));
-        for (int l = 0; l < 2; l++) {
-            m->def[l] = jhas(jget(jget(d, "module_defaults"), languages[l]), m->name);
+    nimes = load_named(jget(d, "ime"), imes, 8, "label");
+    nmodules = load_named(jget(d, "modules"), modules, MAX_ITEMS, "description");
+    for (int i = 0; i < nmodules; i++) {
+        struct json_object *mdefs = jget(d, "module_defaults");
+        for (int l = 0; l < nlanguages; l++) {
+            struct json_object *ldef = jget(mdefs, languages[l]);
+            modules[i].def[l] = (unsigned char)jhas(ldef ? ldef : jget(mdefs, languages[0]), modules[i].name);
         }
     }
-    a = jget(d, "containers");
-    for (ncontainers = 0; ncontainers < jlen(a) && ncontainers < MAX_ITEMS; ncontainers++) {
-        struct named *k = &containers[ncontainers];
-        copy(k->name, sizeof k->name, jstr(jat(a, ncontainers), "name"));
-        k->flag = json_object_get_boolean(jget(jat(a, ncontainers), "host"));
-        k->def[0] = k->def[1] = jhas(jget(d, "container_defaults"), k->name);
+    ncontainers = load_named(jget(d, "containers"), containers, MAX_ITEMS, NULL);
+    for (int i = 0; i < ncontainers; i++) {
+        containers[i].def[0] = (unsigned char)jhas(jget(d, "container_defaults"), containers[i].name);
     }
-    a = jget(d, "machines");
-    for (nmachines = 0; nmachines < jlen(a) && nmachines < 16; nmachines++) {
-        copy(machines[nmachines].name, sizeof machines[0].name, jstr(jat(a, nmachines), "name"));
-        copy(machines[nmachines].text, sizeof machines[0].text, jstr(jat(a, nmachines), "description"));
-    }
-    a = jget(d, "keymaps");
-    for (nkeymaps = 0; nkeymaps < jlen(a) && nkeymaps < MAX_LIST; nkeymaps++) {
-        copy(keymaps[nkeymaps], sizeof keymaps[0], jtext(a, nkeymaps));
-    }
-    a = jget(d, "timezones");
+    nmachines = load_named(jget(d, "machines"), machines, 16, "description");
+    nkeymaps = LOAD_TEXTS(jget(d, "keymaps"), keymaps, MAX_LIST, NULL);
     copy(zones[0], sizeof zones[0], "auto"); /* first: from the network */
-    for (nzones = 1; nzones - 1 < jlen(a) && nzones < MAX_LIST; nzones++) {
-        copy(zones[nzones], sizeof zones[0], jtext(a, nzones - 1));
-    }
+    nzones = 1 + LOAD_TEXTS(jget(d, "timezones"), zones + 1, MAX_LIST - 1, NULL);
     o = jget(d, "tpm");
     tpm_usable = json_object_get_boolean(jget(o, "usable"));
     tpm_setup_mode = json_object_get_boolean(jget(o, "setup_mode"));
@@ -513,24 +526,25 @@ static void follow_modules(void)
 
 static void follow_language(void)
 {
+    int li = c.lang >= 0 && c.lang < nlanguages ? c.lang : 0;
     if (!c.modules_touched) {
-        for (int i = 0; i < nmodules; i++) c.module_on[i] = (unsigned char)modules[i].def[c.lang];
+        for (int i = 0; i < nmodules; i++) c.module_on[i] = modules[i].def[li];
     }
     follow_modules();
     if (!c.ime_touched) {
+        const char *want = strncmp(lang_code(li), "zh", 2) == 0 ? "zh" : "off";
         c.ime = 0;
         for (int i = 0; i < nimes; i++) {
-            if (strcmp(imes[i].name, c.lang ? "zh" : "off") == 0) c.ime = i;
+            if (strcmp(imes[i].name, want) == 0) c.ime = i;
         }
     }
 }
 
+/* A storage role's or RAID profile's index by name (the first when unknown). */
 static int role_index(const char *name)
 {
-    for (int i = 0; i < nstorage_roles; i++) {
-        if (strcmp(storage_roles[i], name) == 0) return i;
-    }
-    return 0;
+    int i = FIND(storage_roles, nstorage_roles, name);
+    return i < 0 ? 0 : i;
 }
 
 static const char *role_name(int idx)
@@ -540,10 +554,8 @@ static const char *role_name(int idx)
 
 static int raid_index(const char *name)
 {
-    for (int i = 0; i < nstorage_raids; i++) {
-        if (strcmp(storage_raids[i], name) == 0) return i;
-    }
-    return 0;
+    int i = FIND(storage_raids, nstorage_raids, name);
+    return i < 0 ? 0 : i;
 }
 
 static const char *raid_name(int idx)
@@ -580,50 +592,33 @@ static void set_defaults(void)
     c.array_compute_storage = 0;
     c.winmaint_disk[0] = '\0';
     c.winmaint_gib = winmaint_default_gib;
-    copy(c.user, sizeof c.user, dflt.user);
-    copy(c.hostname, sizeof c.hostname, dflt.hostname);
-    copy(c.keymap, sizeof c.keymap, dflt.keymap);
-    copy(c.timezone, sizeof c.timezone, dflt.timezone);
+#define SET_DEFAULT(k) copy(c.k, sizeof c.k, dflt.k);
+    DEFAULT_TEXTS(SET_DEFAULT)
+#undef SET_DEFAULT
     copy(c.cpu, sizeof c.cpu, "auto");
-    copy(c.update_repo, sizeof c.update_repo, dflt.update_repo);
-    copy(c.update_branch, sizeof c.update_branch, dflt.update_branch);
-    copy(c.apps_repo, sizeof c.apps_repo, dflt.apps_repo);
-    copy(c.apps_branch, sizeof c.apps_branch, dflt.apps_branch);
     memcpy(c.repo_on, dflt.repos, sizeof c.repo_on);
     follow_language();
 }
 
+/* A disk (or a partition of any disk) by its path (a struct's first member). */
 static int disk_index(const char *path)
 {
-    for (int i = 0; i < ndisks; i++) {
-        if (path[0] && strcmp(disks[i].path, path) == 0) return i;
-    }
-    return -1;
+    return path[0] ? FIND(disks, ndisks, path) : -1;
 }
 
 static const struct part *find_part(const char *path)
 {
-    for (int i = 0; i < ndisks; i++) {
-        for (int k = 0; k < disks[i].nparts; k++) {
-            if (path[0] && strcmp(disks[i].parts[k].path, path) == 0) return &disks[i].parts[k];
-        }
+    for (int i = 0; i < ndisks && path[0]; i++) {
+        int k = FIND(disks[i].parts, disks[i].nparts, path);
+        if (k >= 0) return &disks[i].parts[k];
     }
     return NULL;
-}
-
-static void human_size(long long bytes, char *out, size_t size)
-{
-    if (bytes >= 1LL << 30) {
-        snprintf(out, size, "%.1f GiB", (double)bytes / (1 << 30));
-    } else {
-        snprintf(out, size, "%.0f MiB", (double)bytes / (1 << 20));
-    }
 }
 
 static void disk_text(const struct disk *k, char *out, size_t size)
 {
     char sz[32];
-    human_size(k->size, sz, sizeof sz);
+    text_human_size(k->size, sz, sizeof sz);
     snprintf(out, size, "%-14s %10s  %s%s%s%s%s%s%s", k->path, sz, k->model[0] ? k->model : _("(no model name)"),
              k->tran[0] ? " (" : "", k->tran, k->tran[0] ? ")" : "",
              k->serial[0] ? " [" : "", k->serial, k->serial[0] ? "]" : "");
@@ -632,7 +627,7 @@ static void disk_text(const struct disk *k, char *out, size_t size)
 static void part_text(const struct part *p, char *out, size_t size)
 {
     char sz[32];
-    human_size(p->size, sz, sizeof sz);
+    text_human_size(p->size, sz, sizeof sz);
     snprintf(out, size, "%-16s %10s  %-12s %s%s%s%s", p->path, sz, p->fstype[0] ? p->fstype : "-", p->type,
              p->label[0] ? "  \"" : "", p->label, p->label[0] ? "\"" : "");
     if (p->mounts[0]) {
@@ -877,7 +872,7 @@ static int problem_extra_storage(char *out, size_t size)
             long long need = (1LL << 30) + winmaint_tail_bytes() + (4LL << 20);
             if (disks[wi].size < need) {
                 char need_s[32];
-                human_size(need, need_s, sizeof need_s);
+                text_human_size(need, need_s, sizeof need_s);
                 snprintf(out, size, _("%s needs at least %s for the formatted volume and Maintenance Windows."),
                          c.winmaint_disk, need_s);
                 return 1;
@@ -903,8 +898,8 @@ static int problem_extra_storage(char *out, size_t size)
                 return 1;
             } else if (disks[wi].free_tail < need) {
                 char need_s[32], have_s[32];
-                human_size(need, need_s, sizeof need_s);
-                human_size(disks[wi].free_tail, have_s, sizeof have_s);
+                text_human_size(need, need_s, sizeof need_s);
+                text_human_size(disks[wi].free_tail, have_s, sizeof have_s);
                 snprintf(out, size,
                          _("%s needs at least %s unallocated after its last partition for Maintenance Windows (%s there)."),
                          c.winmaint_disk, need_s, have_s);
@@ -921,7 +916,7 @@ static int problem(int step, char *out, size_t size)
     if (step == S_DISK && c.disk_mode == WHOLE) {
         int i = disk_index(c.disk);
         char need[32];
-        human_size(disk_needs(), need, sizeof need);
+        text_human_size(disk_needs(), need, sizeof need);
         if (i < 0) {
             snprintf(out, size, "%s", _("Choose the disk to install on."));
         } else if (disks[i].in_use[0]) {
@@ -1023,19 +1018,17 @@ static void add_wrapped(int id, const char *text, int width)
 {
     char line[512];
     const char *s = text;
+    const unsigned char *end = (const unsigned char *)text + strlen(text);
     while (*s) {
         int cells = 0;
         const char *p = s, *space = NULL;
         while (*p) {
-            const char *q = p + 1;
-            while ((*q & 0xC0) == 0x80) q++;
-            char ch[8] = "";
-            memcpy(ch, p, (size_t)(q - p) < sizeof ch - 1 ? (size_t)(q - p) : sizeof ch - 1);
-            int w = ui_cells(ch);
+            const unsigned char *q = (const unsigned char *)p;
+            int w = screen_char_cells(base_utf8_decode(&q, end)); /* as ui_cells counts it */
             if (cells + w > width) break;
             if (*p == ' ') space = p;
             cells += w;
-            p = q;
+            p = (const char *)q;
         }
         const char *end = *p && space && space > s ? space : p;
         if (end == s) end = p > s ? p : s + 1;
@@ -1181,7 +1174,7 @@ static void build_disk(int width)
         if (ndisks == 0) add(E_WARN, "%s", _("No disk to install on was found (the live medium is not one)."));
         snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.swap_gib), c.swap_gib);
         add_item(R_SWAP, _("Swap"), choice(line));
-        human_size(memory_bytes, size, sizeof size);
+        text_human_size(memory_bytes, size, sizeof size);
         snprintf(line, sizeof line, _("Hibernation writes the memory into the swap: this computer has %s."), size);
         add_wrapped(E_NOTE, line, width);
     } else if (c.disk_mode == PARTS) {
@@ -1206,7 +1199,7 @@ static void build_disk(int width)
                 if (!is_secondary_disk(i)) continue;
                 int ei = extra_for_disk(disks[i].path);
                 extra_disk_summary(ei >= 0 ? &c.extra[ei] : NULL, desc, sizeof desc);
-                human_size(disks[i].size, size, sizeof size);
+                text_human_size(disks[i].size, size, sizeof size);
                 snprintf(line, sizeof line, "%.63s (%.31s)", disks[i].path, size);
                 add_item(R_EXTRA_DISK + i, line, desc);
             }
@@ -1249,9 +1242,13 @@ static void build_encryption(int width)
     add(E_TITLE, "%s", _("Encryption"));
     add_item(R_ENC, _("Encrypt the disk"), choice(enc_label(c.encrypt)));
     if (c.encrypt != ENC_OFF) {
+        char hint[256];
         add_item(R_PASS, _("Passphrase"), secret_label(c.passphrase));
-        add_wrapped(E_NOTE, _("Typed at every power-on, with the keyboard as here (the US layout). Ten characters or more."),
-                    width);
+        /* TRANSLATORS: %s is the selected keyboard layout name (e.g. us, de). */
+        snprintf(hint, sizeof hint,
+                 _("Typed at every power-on, with the keyboard as here (layout %s). Ten characters or more."),
+                 c.keymap[0] ? c.keymap : "us");
+        add_wrapped(E_NOTE, hint, width);
     }
     add_wrapped(E_NOTE, tpm_advice, width);
     if (tpm_setup_mode) {
@@ -1291,7 +1288,7 @@ static void build_user(void)
 static void build_region(void)
 {
     add(E_TITLE, "%s", _("Region"));
-    add_item(R_LANG, _("Language"), choice(c.lang ? "中文" : "English"));
+    add_item(R_LANG, _("Language"), choice(lang_label(c.lang)));
     add_item(R_TZ, _("Time zone"), zone_label(c.timezone));
     add_item(R_NTP, _("Network time"), choice(yes_no(c.ntp)));
     add_item(R_IME, _("Input method"), choice(nimes ? imes[c.ime].text : "-"));
@@ -1467,7 +1464,7 @@ static void build_summary(int width)
     snprintf(line, sizeof line, _("%s%s%s%s on %s; lock at power-on: %s"), c.user, c.full_name[0] ? " (" : "",
              c.full_name, c.full_name[0] ? ")" : "", c.hostname, yes_no(c.boot_lock || c.encrypt == ENC_TPM));
     add_item(E_NOTE, _("User"), line);
-    snprintf(line, sizeof line, _("%s; keyboard %s; time zone %s; network time %s"), c.lang ? "中文" : "English",
+    snprintf(line, sizeof line, _("%s; keyboard %s; time zone %s; network time %s"), lang_label(c.lang),
              c.keymap, zone_label(c.timezone), yes_no(c.ntp));
     add_item(E_NOTE, _("Region"), line);
     add_item(E_NOTE, _("Input method"), nimes ? imes[c.ime].text : "-");
@@ -1537,7 +1534,7 @@ static void build_start(int width)
     nentries = 0;
     add(E_TITLE, "%s", _("Install LOCachy on this computer"));
     add(E_GAP, " ");
-    add_item(R_START_LANG, _("Language"), choice(ui_lang ? "中文" : "English"));
+    add_item(R_START_LANG, _("Language"), choice(lang_label(ui_lang)));
     add_item(R_START_KEYMAP, _("Keyboard layout"), c.keymap);
     add(E_GAP, " ");
     add(R_START_INSTALL, "%s", _("Install LOCachy"));
@@ -1601,123 +1598,18 @@ static void copy_text(int primary, const char *text);
 
 static void help_screen(void);
 
-/* The clipboard's text (Ctrl+V, Shift+Insert) at the cursor, as packages'
- * fields take it: one line, control characters dropped. */
-static void paste_into(char *text, size_t size, size_t *pos)
+/* A typed line's Ctrl+C or Ctrl+X (ui_line_edit_key's copy): through
+ * copy_text, as the pages copy; a password (text NULL) is never copied. */
+static void line_copy(const char *text, int cut)
 {
-    int fd = -1;
-    size_t csize = 0;
-    if (clipboard_get(0, &fd, &csize) != 0 || fd < 0) {
-        return;
-    }
-    char buf[512];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    for (ssize_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)buf[i];
-        size_t len = strlen(text);
-        if (c < 0x20 || c == 0x7f || len + 1 >= size) {
-            continue;
-        }
-        memmove(text + *pos + 1, text + *pos, len - *pos + 1);
-        text[(*pos)++] = (char)c;
-    }
+    (void)cut;
+    if (text) copy_text(0, text);
+    else tell(1, "%s", _("A password is never copied."));
 }
 
-/* The keys that edit a line of text (as packages' fields): Left/Right,
- * Home/End (^E), Backspace, Delete (^D), ^U, ^K, ^W (a field takes it before
- * the table's close-tab: the word before the cursor); Ctrl+A selects it all
- * (*all: what is typed, Backspace, Delete or a paste then replace it);
- * Ctrl+V and Shift+Insert paste; Ctrl+C and Ctrl+X copy or cut what Ctrl+A
- * selected, as packages' fields do, but never a hidden line (a password);
- * what keys type (keys_typed), as the layout chosen on the start page types it. */
-static int edit_line_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, int hidden)
-{
-    size_t len = strlen(text);
-    const char *typed = keys_typed(key);
-    int act = key_action(key, mods);
-    if (*pos > len) *pos = len;
-    if (act == ACT_SELECT_ALL) {
-        *all = len > 0;
-        *pos = len;
-        return 1;
-    }
-    if (act == ACT_COPY || act == ACT_CUT) {
-        if (*all && hidden) {
-            tell(1, "%s", _("A password is never copied."));
-        } else if (*all) {
-            copy_text(0, text);
-            if (act == ACT_CUT) {
-                text[0] = '\0';
-                *pos = 0;
-                *all = 0;
-            }
-        }
-        return 1;
-    }
-    if (*all && (key == K_LEFT || key == K_RIGHT || key == K_BOL || key == K_EOL || key == 5)) {
-        *pos = key == K_LEFT || key == K_BOL ? 0 : len; /* the selection ends where it goes */
-        *all = 0;
-        return 1;
-    }
-    if (*all && (typed || key == '\b' || key == 127 || key == K_DEL || key == 4 || key == 21 || key == 11 ||
-                 act == ACT_CLOSE_TAB || act == ACT_PASTE)) {
-        text[0] = '\0'; /* the selection goes; what is typed or pasted takes its place */
-        len = *pos = 0;
-        *all = 0;
-        if (!typed && act != ACT_PASTE) return 1;
-    }
-    if (key == K_LEFT) {
-        while (*pos > 0 && (((unsigned char)text[--*pos]) & 0xC0) == 0x80) {
-        }
-    } else if (key == K_RIGHT) {
-        if (*pos < len) {
-            (*pos)++;
-            while (*pos < len && ((unsigned char)text[*pos] & 0xC0) == 0x80) (*pos)++;
-        }
-    } else if (key == K_BOL) {
-        *pos = 0;
-    } else if (key == K_EOL || key == 5) {
-        *pos = len;
-    } else if (key == '\b' || key == 127) {
-        if (*pos > 0) {
-            size_t prev = *pos - 1;
-            while (prev > 0 && ((unsigned char)text[prev] & 0xC0) == 0x80) prev--;
-            memmove(text + prev, text + *pos, len - *pos + 1);
-            *pos = prev;
-        }
-    } else if (key == K_DEL || key == 4) {
-        if (*pos < len) {
-            size_t next = *pos + 1;
-            while (next < len && ((unsigned char)text[next] & 0xC0) == 0x80) next++;
-            memmove(text + *pos, text + next, len - next + 1);
-        }
-    } else if (key == 21) { /* Ctrl+U */
-        memmove(text, text + *pos, len - *pos + 1);
-        *pos = 0;
-    } else if (key == 11) { /* Ctrl+K */
-        text[*pos] = '\0';
-    } else if (act == ACT_CLOSE_TAB) { /* Ctrl+W */
-        size_t prev = *pos;
-        while (prev > 0 && text[prev - 1] == ' ') prev--;
-        while (prev > 0 && text[prev - 1] != ' ') prev--;
-        memmove(text + prev, text + *pos, len - *pos + 1);
-        *pos = prev;
-    } else if (act == ACT_PASTE) {
-        paste_into(text, size, pos);
-    } else if (typed && len + strlen(typed) < size) {
-        size_t n = strlen(typed);
-        memmove(text + *pos + n, text + *pos, len - *pos + 1);
-        memcpy(text + *pos, typed, n);
-        *pos += n;
-    } else {
-        return 0;
-    }
-    return 1;
-}
-
-/* A line typed at the bottom, starting as text (hidden: shown as stars):
- * 1 with Enter, 0 with Esc (text as it was). */
+/* A line typed at the bottom, starting as text (hidden: shown as stars), with
+ * the keys of every typed line (ui_line_edit_key), as the layout chosen on the
+ * start page types them: 1 with Enter, 0 with Esc (text as it was). */
 static int prompt(const char *label, char *text, size_t size, int hidden)
 {
     char line[1024], was[512], shown[512];
@@ -1757,7 +1649,7 @@ static int prompt(const char *label, char *text, size_t size, int hidden)
         } else if (act == ACT_HELP) {
             help_screen();
         } else {
-            edit_line_key(key, mods, text, size, &pos, &all, hidden);
+            ui_line_edit_key(key, mods, text, size, &pos, &all, hidden ? UI_LINE_HIDDEN : 0, line_copy);
         }
     }
 }
@@ -1813,7 +1705,7 @@ static int pick(const char *title, const char *const *items, int n, int current)
             screen_text(4, list + k, items[match[top + k]], on ? ON_ACCENT : FG, on ? ACCENT : BG);
         }
         screen_flush();
-        int key = key_get(), act = key_action(key, keys_modifiers());
+        int key = key_get(), mods = keys_modifiers(), act = key_action(key, mods), all = 0;
         size_t len = strlen(filter);
         if (key == K_POINTER) {
             const struct pointer_event *e = pointer_last();
@@ -1843,12 +1735,8 @@ static int pick(const char *title, const char *const *items, int n, int current)
             sel -= height;
         } else if (key == K_PGDN) {
             sel += height;
-        } else if ((key == '\b' || key == 127) && len > 0) {
-            while (len > 1 && ((unsigned char)filter[len - 1] & 0xC0) == 0x80) len--; /* a whole character */
-            filter[len - 1] = '\0';
-        } else if (keys_typed(key) && len + strlen(keys_typed(key)) < sizeof filter) {
-            strcat(filter, keys_typed(key));
-            sel = 0;
+        } else if (ui_line_edit_key(key, mods, filter, sizeof filter, &len, &all, 0, NULL)) {
+            sel = 0; /* the filter is edited at its end, where its cursor is shown */
         }
         if (sel < 0) sel = 0;
     }
@@ -2036,7 +1924,7 @@ static int install_args(struct args *a, int check)
         arg(a, "--secure-boot");
         if (c.secure_boot_microsoft) arg(a, "--secure-boot-microsoft");
     }
-    arg(a, "--language=%s", languages[c.lang]);
+    arg(a, "--language=%s", lang_code(c.lang));
     arg(a, "--keymap=%s", c.keymap);
     arg(a, "--timezone=%s", c.timezone);
     if (!c.ntp) arg(a, "--no-ntp");
@@ -2497,23 +2385,17 @@ static int entry_of_selected(void)
     return -1;
 }
 
-static void keep_in_view(void)
+/* A line that is not an item (a title, a note, a gap): ui_scroll_to_entry
+ * keeps up to two of them in view with the item under them. */
+static int not_selectable(int k)
 {
-    int k = entry_of_selected(), rows = page_rows();
-    if (k >= 0) {
-        int top = k;
-        while (top > 0 && !selectable(top - 1) && k - top < 2) top--; /* its title too */
-        if (top < scroll) scroll = top;
-        if (k >= scroll + rows) scroll = k - rows + 1;
-    }
-    if (scroll > nentries - rows) scroll = nentries - rows;
-    if (scroll < 0) scroll = 0;
+    return !selectable(k);
 }
 
 static void draw_entries(int px)
 {
     int width = screen_cols() - px;
-    keep_in_view();
+    ui_scroll_to_entry(entry_of_selected(), nentries, page_rows(), &scroll, not_selectable);
     for (int r = 0; r < page_rows() && scroll + r < nentries; r++) {
         const struct entry *e = &entries[scroll + r];
         int row = PAGE_TOP + r;
@@ -2597,7 +2479,7 @@ static int log_lines(char lines[][256], int n, int from, int *total)
 static void copy_text(int primary, const char *text)
 {
     char msg[512];
-    int failed = textsel_copy(primary, text, msg, sizeof msg);
+    int failed = textsel_copy(primary, text, msg, sizeof msg) == 1; /* 2: partly copied, said in msg */
     if (msg[0]) tell(failed, "%s", msg);
 }
 
@@ -2811,7 +2693,7 @@ static void draw(void)
 
 static void set_ui_language(void)
 {
-    setenv("LOCACHY_LANG", languages[ui_lang], 1);
+    setenv("LOCACHY_LANG", lang_code(ui_lang), 1);
     base_language_reload();
 }
 
@@ -2833,7 +2715,15 @@ static void reread(void)
         tell(1, "%s", _("locachy-install --describe-json failed; the terminal shows why."));
         return;
     }
-    if (first) set_defaults();
+    if (first) {
+        if (initial_lang[0]) {
+            ui_lang = lang_index(initial_lang);
+        } else {
+            ui_lang = 0;
+        }
+        set_ui_language();
+        set_defaults();
+    }
     if (disk_index(c.disk) < 0) c.disk[0] = '\0';
     if (!find_part(c.esp)) c.esp[0] = '\0';
     if (!find_part(c.root)) c.root[0] = '\0';
@@ -2848,7 +2738,7 @@ static void reread(void)
         }
     }
     if (c.winmaint_disk[0] && disk_index(c.winmaint_disk) < 0) c.winmaint_disk[0] = '\0';
-    if (c.winmaint_gib < winmaint_min_gib) c.winmaint_gib = winmaint_default_gib;
+    if (c.winmaint_gib < winmaint_min_gib || c.winmaint_gib > winmaint_max_gib) c.winmaint_gib = winmaint_default_gib;
 }
 
 /* The layout chosen: the installer types as it does from now on, as the
@@ -3113,6 +3003,32 @@ static void configure_extra_disk(int di)
     tell(0, "%s", "");
 }
 
+static int winmaint_effective_max_gib(void)
+{
+    int limit = winmaint_max_gib;
+    int wi = disk_index(c.winmaint_disk);
+    if (wi < 0) return limit;
+    int has_avail = 0;
+    long long avail = 0;
+    int on_primary = c.disk_mode == WHOLE && c.disk[0] && strcmp(c.winmaint_disk, c.disk) == 0;
+    if (on_primary) {
+        long long base = (3LL << 20) + esp_bytes + (long long)c.swap_gib * (1LL << 30) + min_root_bytes;
+        avail = disks[wi].size - base - (256LL << 20);
+        has_avail = 1;
+    } else if (disk_has_extra_format(c.winmaint_disk)) {
+        avail = disks[wi].size - (1LL << 30) - (256LL << 20) - (4LL << 20);
+        has_avail = 1;
+    } else if (disks[wi].free_tail >= 0) {
+        avail = disks[wi].free_tail - (256LL << 20);
+        has_avail = 1;
+    }
+    if (has_avail) {
+        long long avail_gib = avail > 0 ? avail / (1LL << 30) : 0;
+        if (avail_gib < limit) limit = (int)avail_gib;
+    }
+    return limit;
+}
+
 static void cycle_winmaint_disk(int dir)
 {
     const char *opts[MAX_DISKS + 2];
@@ -3128,27 +3044,63 @@ static void cycle_winmaint_disk(int dir)
     }
     int next = (cur + n + dir) % n;
     copy(c.winmaint_disk, sizeof c.winmaint_disk, opts[next]);
-    if (c.winmaint_disk[0] && c.winmaint_gib < winmaint_min_gib) c.winmaint_gib = winmaint_default_gib;
+    if (c.winmaint_disk[0]) {
+        int hi = winmaint_effective_max_gib();
+        if (c.winmaint_gib < winmaint_min_gib) {
+            c.winmaint_gib = (hi >= winmaint_default_gib || hi < winmaint_min_gib) ? winmaint_default_gib : winmaint_min_gib;
+        }
+        if (hi >= winmaint_min_gib && c.winmaint_gib > hi) {
+            c.winmaint_gib = hi;
+        }
+    }
 }
 
 static void change_winmaint_gib(int key, int dir)
 {
-    static const int sizes[] = { 40, 48, 64, 96, 128, 256, 512 };
-    int nsizes = (int)(sizeof sizes / sizeof sizes[0]);
+    static const int presets[] = { 40, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096 };
+    int lo = winmaint_min_gib;
+    int hi = winmaint_effective_max_gib();
+    int clamp_hi = hi >= lo ? hi : winmaint_max_gib;
     if (key == K_LEFT || key == K_RIGHT) {
-        int cur = 0;
-        for (int i = 0; i < nsizes; i++) {
-            if (sizes[i] <= c.winmaint_gib) cur = i;
+        int steps[16], nsteps = 0;
+        int cand[16], ncand = 0;
+        cand[ncand++] = lo;
+        cand[ncand++] = winmaint_default_gib;
+        for (size_t i = 0; i < sizeof presets / sizeof presets[0]; i++) {
+            cand[ncand++] = presets[i];
         }
-        int next = (cur + nsizes + dir) % nsizes;
-        c.winmaint_gib = sizes[next];
+        for (int i = 0; i < ncand; i++) {
+            int v = cand[i];
+            if (v < lo || v > hi) continue;
+            int dup = 0;
+            for (int j = 0; j < nsteps; j++) {
+                if (steps[j] == v) { dup = 1; break; }
+            }
+            if (!dup && nsteps < (int)(sizeof steps / sizeof steps[0])) {
+                int pos = nsteps++;
+                while (pos > 0 && steps[pos - 1] > v) {
+                    steps[pos] = steps[pos - 1];
+                    pos--;
+                }
+                steps[pos] = v;
+            }
+        }
+        if (nsteps == 0) {
+            steps[nsteps++] = lo;
+        }
+        int cur = 0;
+        for (int i = 0; i < nsteps; i++) {
+            if (steps[i] <= c.winmaint_gib) cur = i;
+        }
+        int next = (cur + nsteps + dir) % nsteps;
+        c.winmaint_gib = steps[next];
     } else {
         char text[32];
         snprintf(text, sizeof text, "%d", c.winmaint_gib);
         if (prompt(_("Windows C: size in GiB:"), text, sizeof text, 0)) {
             int val = atoi(text);
-            if (val < winmaint_min_gib) val = winmaint_min_gib;
-            if (val > winmaint_max_gib) val = winmaint_max_gib;
+            if (val < lo) val = lo;
+            if (val > clamp_hi) val = clamp_hi;
             c.winmaint_gib = val;
         }
     }
@@ -3171,7 +3123,7 @@ static void act(int id, int key)
     char text[256];
     switch (id) {
     case R_START_LANG:
-        ui_lang = !ui_lang;
+        if (nlanguages > 0) ui_lang = (ui_lang + nlanguages + dir) % nlanguages;
         set_ui_language();
         if (!c.lang_touched) {
             c.lang = ui_lang;
@@ -3317,7 +3269,7 @@ static void act(int id, int key)
         if (c.encrypt != ENC_TPM) c.boot_lock = !c.boot_lock;
         break;
     case R_LANG:
-        c.lang = !c.lang;
+        if (nlanguages > 0) c.lang = (c.lang + nlanguages + dir) % nlanguages;
         c.lang_touched = 1;
         follow_language();
         break;
@@ -3597,8 +3549,14 @@ int main(int argc, char **argv)
     }
     signal(SIGPIPE, SIG_IGN);
     const char *lang = getenv("LOCACHY_LANG");
-    ui_lang = lang && strncmp(lang, "zh", 2) == 0;
-    set_ui_language();
+    copy(initial_lang, sizeof initial_lang, lang ? lang : "");
+    if (initial_lang[0]) {
+        ui_lang = lang_index(initial_lang);
+        base_language_reload();
+    } else {
+        ui_lang = 0;
+        set_ui_language();
+    }
     console_take();
     atexit(at_exit);
     static const int fatal[] = { SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
@@ -3654,4 +3612,3 @@ int main(int argc, char **argv)
         handle(key, mods);
     }
 }
-

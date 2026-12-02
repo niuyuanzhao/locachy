@@ -1,11 +1,13 @@
 /*
  * token-tpm12.c (/usr/lib/cryptsetup/libcryptsetup-token-locachy-tpm12.so):
  * LUKS2 external token plugin (CRYPTSETUP_TOKEN_1.0) for TPM 1.2 hardware-bound
- * disk keys (such as ThinkPad X230).
+ * disk keys.
  *
- * Performs TCG TPM 1.2 OIAP + TPM_Unseal (0x00000018) directly over /dev/tpm0
- * (built-in tpm_tis driver), using OpenSSL libcrypto (already linked by
- * cryptsetup) for SHA-1 and HMAC-SHA1. Activate with standard:
+ * Performs TCG TPM 1.2 OIAP + TPM_Unseal (0x00000018) directly over the TPM
+ * that sealed: /dev/ and the token's tpm_device (locachy-tpm records it), or,
+ * for a token without one, the first /sys/class/tpm/tpm* (by name, as
+ * locachy-tpm lists them) whose tpm_version_major is 1. Uses OpenSSL libcrypto
+ * (already linked by cryptsetup) for SHA-1 and HMAC-SHA1. Activate with:
  *   cryptsetup open --type luks --token-only <device> <name>
  */
 #ifndef _GNU_SOURCE
@@ -13,6 +15,7 @@
 #endif
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <json-c/json.h>
@@ -22,9 +25,62 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef TPM12_SYSFS
+#define TPM12_SYSFS "/sys/class/tpm"
+#endif
+#ifndef TPM12_DEV
+#define TPM12_DEV "/dev"
+#endif
+#define TPM12_NAME_MAX 16
+
+/* A TPM node's name as the kernel gives it: tpm and digits. */
+static int tpm12_name_valid(const char *name)
+{
+    size_t n = name ? strlen(name) : 0;
+    if (n < 4 || n > TPM12_NAME_MAX || strncmp(name, "tpm", 3) != 0) return 0;
+    for (size_t i = 3; i < n; i++) {
+        if (name[i] < '0' || name[i] > '9') return 0;
+    }
+    return 1;
+}
+
+/* The node to unseal with, into path: TPM12_DEV/recorded (the token's
+ * tpm_device), or with none recorded the first TPM sysfs lists by name whose
+ * tpm_version_major is 1. -EINVAL: recorded is not a TPM node's name (never
+ * replaced by another TPM); -ENODEV: no TPM 1.2. */
+static int tpm12_device(const char *recorded, char *path, size_t size)
+{
+    char best[TPM12_NAME_MAX + 1] = "";
+    if (recorded) {
+        if (!tpm12_name_valid(recorded)) return -EINVAL;
+        memcpy(best, recorded, strlen(recorded) + 1);
+    } else {
+        DIR *d = opendir(TPM12_SYSFS);
+        if (!d) return -ENODEV;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!tpm12_name_valid(e->d_name) || (best[0] && strcmp(e->d_name, best) >= 0)) continue;
+            char vpath[sizeof TPM12_SYSFS + 300], v[16] = "";
+            snprintf(vpath, sizeof vpath, "%s/%s/tpm_version_major", TPM12_SYSFS, e->d_name);
+            FILE *f = fopen(vpath, "re");
+            if (!f) continue;
+            int got = fgets(v, sizeof v, f) != NULL;
+            fclose(f);
+            char *t = v + strspn(v, " \t"); /* stripped, as locachy-tpm reads it */
+            t[strcspn(t, " \t\r\n")] = '\0';
+            if (got && strcmp(t, "1") == 0) memcpy(best, e->d_name, strlen(e->d_name) + 1);
+        }
+        closedir(d);
+        if (!best[0]) return -ENODEV;
+    }
+    snprintf(path, size, "%s/%s", TPM12_DEV, best);
+    return 0;
+}
 
 static int hex_decode(const char *hex, uint8_t *out, size_t max_out, size_t *out_len)
 {
@@ -103,11 +159,9 @@ static void auth_hmac_zero(const uint8_t in_digest[20], const uint8_t neven[20],
     HMAC(EVP_sha1(), zero_key, sizeof zero_key, msg, sizeof msg, out_mac, &mlen);
 }
 
-static int tpm12_unseal(const uint8_t *stored, size_t stored_len, uint8_t *secret, size_t max_secret,
-                        size_t *secret_len)
+static int tpm12_unseal(const char *dev, const uint8_t *stored, size_t stored_len, uint8_t *secret,
+                        size_t max_secret, size_t *secret_len)
 {
-    const char *dev = getenv("LOCACHY_TPM_DEV");
-    if (!dev || !dev[0]) dev = "/dev/tpm0";
     int fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -EAGAIN;
 
@@ -206,10 +260,12 @@ int cryptsetup_token_validate(struct crypt_device *cd, const char *json)
     if (!json) return -EINVAL;
     json_object *root = json_tokener_parse(json);
     if (!root) return -EINVAL;
-    json_object *jtype = NULL, *jblob = NULL, *jslots = NULL;
+    json_object *jtype = NULL, *jblob = NULL, *jslots = NULL, *jdev = NULL;
     uint8_t tmp[2048];
     size_t tlen = 0;
-    int ok = json_object_object_get_ex(root, "type", &jtype) &&
+    int dev_ok = !json_object_object_get_ex(root, "tpm_device", &jdev) ||
+                 (json_object_is_type(jdev, json_type_string) && tpm12_name_valid(json_object_get_string(jdev)));
+    int ok = dev_ok && json_object_object_get_ex(root, "type", &jtype) &&
              json_object_is_type(jtype, json_type_string) &&
              strcmp(json_object_get_string(jtype), "locachy-tpm12") == 0 &&
              json_object_object_get_ex(root, "keyslots", &jslots) &&
@@ -261,19 +317,31 @@ int cryptsetup_token_open(struct crypt_device *cd, int token, char **buffer, siz
 
     json_object *root = json_tokener_parse(json);
     if (!root) return -EINVAL;
-    json_object *jblob = NULL;
+    json_object *jblob = NULL, *jdev = NULL;
     uint8_t stored[2048];
     size_t stored_len = 0;
+    char recorded[TPM12_NAME_MAX + 1] = "", dev[sizeof TPM12_DEV + TPM12_NAME_MAX + 2];
+    int has_dev = json_object_object_get_ex(root, "tpm_device", &jdev);
+    if (has_dev) {
+        const char *name = json_object_is_type(jdev, json_type_string) ? json_object_get_string(jdev) : NULL;
+        if (!tpm12_name_valid(name)) {
+            json_object_put(root);
+            return -EINVAL;
+        }
+        memcpy(recorded, name, strlen(name) + 1);
+    }
     if (!json_object_object_get_ex(root, "blob", &jblob) || !json_object_is_type(jblob, json_type_string) ||
         hex_decode(json_object_get_string(jblob), stored, sizeof stored, &stored_len) < 0) {
         json_object_put(root);
         return -EINVAL;
     }
     json_object_put(root);
+    r = tpm12_device(has_dev ? recorded : NULL, dev, sizeof dev);
+    if (r < 0) return r;
 
     uint8_t secret[128];
     size_t secret_len = 0;
-    r = tpm12_unseal(stored, stored_len, secret, sizeof secret, &secret_len);
+    r = tpm12_unseal(dev, stored, stored_len, secret, sizeof secret, &secret_len);
     if (r < 0) {
         explicit_bzero(secret, sizeof secret);
         return r;

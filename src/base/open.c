@@ -14,7 +14,11 @@
  * Types are found and related as GIO does it (glib's content types, over
  * shared-mime-info's database): a file's type from its name, else its first
  * bytes; a type opened by what opens a type it is a kind of.
+ *
+ * Builds with GIO only (CONFIG_GIO, glibc's base library): the musl build
+ * for process 1 and the static binaries, which open nothing, has none of it.
  */
+#ifdef CONFIG_GIO
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -41,19 +45,6 @@
 #ifndef OPEN_CONTAINERS
 #define OPEN_CONTAINERS "/var/lib/locachy/containers" /* their state: locachy-app's CONT_BASE */
 #endif
-
-static int valid_name(const char *name)
-{
-    if (!isalnum((unsigned char)name[0]) || strlen(name) >= OPEN_NAME || strncmp(name, "window-", 7) == 0) {
-        return 0;
-    }
-    for (const char *p = name; *p; p++) {
-        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') {
-            return 0;
-        }
-    }
-    return 1;
-}
 
 static void user_dirs_setting(const char *name, const char *value, void *arg)
 {
@@ -133,18 +124,6 @@ int open_normalize(const char *target, char *out, size_t size)
         r = 0;
     }
     return r == 0 && !strpbrk(out, "\r\n") ? 0 : -1;
-}
-
-static int is_url(const char *target)
-{
-    const char *s = target;
-    if (!isalpha((unsigned char)*s)) {
-        return 0;
-    }
-    while (isalnum((unsigned char)*s) || *s == '+' || *s == '-' || *s == '.') {
-        s++;
-    }
-    return *s == ':';
 }
 
 static double mono_now(void)
@@ -317,7 +296,7 @@ static int file_type(const char *path, const struct stat *st, char *type, size_t
 int open_type(const char *target, char *type, size_t size)
 {
     struct stat st;
-    if (is_url(target)) {
+    if (url_has_scheme(target)) {
         snprintf(type, size, "x-scheme-handler/%.*s", (int)strcspn(target, ":"), target);
         for (char *p = type; *p; p++) {
             *p = (char)tolower((unsigned char)*p);
@@ -380,7 +359,7 @@ static void program_conf(const char *name, struct program_conf *c)
 int open_host(const char *name)
 {
     struct program_conf c;
-    if (!valid_name(name)) {
+    if (!base_valid_app_name(name, 0)) {
         return 0;
     }
     program_conf(name, &c);
@@ -390,7 +369,7 @@ int open_host(const char *name)
 int open_vm(const char *name)
 {
     struct program_conf c;
-    if (!valid_name(name)) {
+    if (!base_valid_app_name(name, 0)) {
         return 0;
     }
     program_conf(name, &c);
@@ -403,7 +382,7 @@ static const char *program_name(const char *name)
 {
     size_t len = strlen(OPEN_PROGRAM);
     const char *p = name + len;
-    return strncmp(name, OPEN_PROGRAM, len) == 0 && valid_name(p) &&
+    return strncmp(name, OPEN_PROGRAM, len) == 0 && base_valid_app_name(p, 0) &&
            strcmp(p, "desktop") != 0 && strcmp(p, "files") != 0 ? p : NULL;
 }
 
@@ -686,7 +665,7 @@ static void refresh_container_list(void)
             continue;
         }
         snprintf(name, sizeof name, "%.*s", (int)(len - 5), e->d_name);
-        if (!valid_name(name)) {
+        if (!base_valid_app_name(name, 0)) {
             continue;
         }
         if (n == cap) {
@@ -765,7 +744,7 @@ int open_containers(char names[][OPEN_NAME], int max)
 int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
 {
     char paths[32][512];
-    if (!valid_name(name)) {
+    if (!base_valid_app_name(name, 0)) {
         return 0;
     }
     int files = desktop_files(name, paths, 32), n = 0;
@@ -880,7 +859,7 @@ static int vm_title_has_tag(const char *title, const char *tag)
 
 int open_window_matches(const char *name, const char *app_id, const char *title)
 {
-    if (!valid_name(name)) {
+    if (!base_valid_app_name(name, 0)) {
         return 0;
     }
     struct program_conf c;
@@ -933,7 +912,7 @@ int open_rule(const char *type, char *name, size_t size)
         int exact = g_content_type_equals(line, type);
         if (exact || (found == OPEN_NO_RULE && strcmp(line, major) == 0)) {
             found = strcmp(eq, "ask") == 0 ? OPEN_RULE_ASK :
-                    valid_name(eq) || program_name(eq) ? OPEN_RULE_CONTAINER : OPEN_NO_RULE;
+                    base_valid_app_name(eq, 0) || program_name(eq) ? OPEN_RULE_CONTAINER : OPEN_NO_RULE;
             if (found == OPEN_RULE_CONTAINER) {
                 snprintf(name, size, "%s", eq);
             }
@@ -1080,3 +1059,4 @@ int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max)
     }
     return n;
 }
+#endif /* CONFIG_GIO */

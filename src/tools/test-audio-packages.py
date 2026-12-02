@@ -143,12 +143,16 @@ class AudioPackages(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.migrate()
         self.assertEqual(self.manifest.read_text(), original)
-        # No temporary file, and no marker: the migration is tried again.
-        self.assertEqual(list(self.root.iterdir()), [self.manifest])
+        # No temporary file, and no marker: the migration is tried again. The
+        # manifest's stable lock (packages.lock) stays, as every TARGET.lock.
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["packages", "packages.lock"])
 
     def test_settings_and_build_deliver_same_optional_audio_completion(self):
-        settings = (SOURCE / "progs/settings.c").read_text()
-        self.assertIn('"pipewire pipewire-alsa pipewire-pulse wireplumber wiremix sof-firmware"', settings)
+        # settings installs the audio module's packages as modules.json lists them.
+        modules = json.loads((SOURCE / "link/modules.json").read_text())
+        self.assertEqual(modules["audio"]["packages"][-1], "sof-firmware")
+        self.assertNotIn('"pipewire pipewire-alsa pipewire-pulse wireplumber wiremix',
+                         (SOURCE / "progs/settings.c").read_text())
         build = (SOURCE / "make.sh").read_text()
         self.assertIn('python3 -I "$src/link/migrate-audio-packages" /etc/locachy/packages', build)
         self.assertNotIn('locachy-pkg sync\n', build)

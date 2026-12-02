@@ -14,6 +14,38 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* the doubles below stand in for the base library's own (it is linked too) */
+#define apps_action test_apps_action
+#define apps_display_ready test_apps_display_ready
+#define apps_display_state test_apps_display_state
+#define apps_display_watch_drain test_apps_display_watch_drain
+#define apps_display_watch_open test_apps_display_watch_open
+#define apps_list test_apps_list
+#define apps_open test_apps_open
+#define apps_open_mode test_apps_open_mode
+#define apps_session_holding test_apps_session_holding
+#define apps_sessions_locked test_apps_sessions_locked
+#define apps_sessions_revoke test_apps_sessions_revoke
+#define apps_tick test_apps_tick
+#define apps_window_open test_apps_window_open
+#define base_audio_key test_base_audio_key
+#define base_brightness_key test_base_brightness_key
+#define ime_caps_key test_ime_caps_key
+#define ime_set_caps test_ime_set_caps
+#define rc_read test_rc_read
+#define say test_say
+#define screen_cell_at test_screen_cell_at
+#define screen_cursor_move test_screen_cursor_move
+#define screen_cursor_visible test_screen_cursor_visible
+#define screen_drop_master test_screen_drop_master
+#define screen_lend test_screen_lend
+#define screen_lend_outputs test_screen_lend_outputs
+#define screen_pixels test_screen_pixels
+#define screen_places test_screen_places
+#define screen_refresh test_screen_refresh
+#define screen_release test_screen_release
+#define screen_take test_screen_take
+#define screen_take_back test_screen_take_back
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,6 +75,7 @@ static int fixture_fstat(int, struct stat *);
 #include "../base/keys.c"
 #include "../base/pointer.c"
 #include "../base/control.c"
+#include "../base/control-io.c" /* its descriptor (ctl), which this test sets */
 #undef open
 #undef ioctl
 #undef write
@@ -195,6 +228,9 @@ int apps_open(const char *name, const char *target, char *why, size_t size)
 { (void)name; (void)target; (void)why; (void)size; abort(); }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
+int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
+void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
+void apps_sessions_locked(int locked) { (void)locked; }
 int screen_lend(uint32_t *lessee) { (void)lessee; abort(); }
 int screen_lend_outputs(const char *const *names, int n, uint32_t *lessee) { (void)names; (void)n; (void)lessee; abort(); }
 int screen_places(struct screen_output *out, int max) { (void)out; (void)max; abort(); }

@@ -29,6 +29,30 @@
 变化时写入 CPU 的 `energy_performance_preference`（intel_pstate 或 amd_pstate）和 ACPI 的
 `platform_profile`，收到 SIGHUP 时重新应用。尚未在真机上验证。
 
+## 睡眠前后的挂钩程序
+
+每次写入 `/sys/power/state` 前后，进程 1 都会运行 `/usr/local/lib/locachy/system-sleep/`
+中的所有可执行文件，做法与 systemd-sleep 运行 `/usr/lib/systemd/system-sleep/` 中的挂钩
+程序相同（见 systemd-suspend.service(8)），参数也一样：
+
+- 第一个参数：睡眠前为 `pre`，睡眠后为 `post`；内核拒绝睡眠时也会以 `post` 调用；
+- 第二个参数：所请求的睡眠：`suspend`、`hibernate` 或 `suspend-then-hibernate`
+  （合盖睡眠，超过 `hibernate_after` 后转入休眠）；
+- 环境变量 `SYSTEMD_SLEEP_ACTION`：本次写入的动作，`suspend` 或 `hibernate`。
+
+这些程序同时运行，各自在独立的会话中，输出写入内核日志。进程 1 等它们全部退出后再继续，
+最多等 10 秒（systemd-sleep 最多等 90 秒；进程 1 在此期间还要管锁屏和屏幕）。挂钩程序
+退出即表示确认：某个服务需要在睡眠前释放或保存数据时，由它的挂钩程序通知该服务并等待答复，
+答复为错误或超时未到时以非零状态退出。非零退出，以及 10 秒后仍未结束的挂钩程序（连同其会话
+一起结束），都会写入日志，睡眠照常进行。隐藏文件和没有执行权限的文件不会运行。
+
+软件包安装到 `/usr/lib/systemd/system-sleep/` 的挂钩程序不会运行：它们要与此处不运行的
+systemd 单元配合（例如 NVIDIA 的挂钩程序在 `post` 时恢复的，正是 `nvidia-suspend.service`
+先前挂起的内容）。
+
+状态：`tools/test-init-services.c` 运行真实的挂钩程序（参数、环境变量、跳过的文件、失败的
+挂钩程序、不退出的挂钩程序）。尚未在真机上验证。
+
 ## 内核与驱动默认值
 
 make.sh 安装以下 LOCachy 默认值。同名文件放在优先级更高的目录中时，会替换对应的默认

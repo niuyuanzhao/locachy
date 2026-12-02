@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "gpu-unlock",
+  "provider": "git",
+  "repository": "https://github.com/Zagitta/gpu-unlock.git",
+  "branch": "main",
+  "pkgbuild": "packaging/arch/PKGBUILD",
+  "upstream_files": ["packaging/arch/PKGBUILD", "packaging/arch/gpu-unlock.install"],
+  "packages": ["gpu-unlock-dkms", "gpu-unlock-firmware"],
+  "patch_revision": 1,
+  "adapter": "adapter.sh",
+  "inputs": ["extra-pci-ids.tsv"]
+}

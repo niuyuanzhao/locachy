@@ -1,7 +1,7 @@
 /* Actual editor/session adapter integration over the scripted screen fixture.
  * No display, daemon or real account state: getpwuid isolates root's HOME. */
 #define EDIT_SESSION_UI_TEST
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include "test-edit-ui.c"
 #include <pwd.h>
@@ -265,10 +265,12 @@ static void test_recovery_protection(void)
     char malformed[PATH_MAX];
     snprintf(malformed, sizeof malformed, "%s/.local/state/locachy/edit/sessions/tampered.json", session_test_home);
     put_file(malformed, "{\"version\":99}");
+    CHECK(chmod(malformed, 0600) == 0); /* private, as sessions are: listed, then refused at load */
     choose(1);
     choose(5); /* title, beta, default, protected, safe, tampered */
     answer("o");
     session_menu();
+    CHECK(qhead == qtail && on_screen("Could not switch session 'tampered'") >= 0);
     CHECK(!strcmp(session_name, "safe") && text_is(cur_tab()->doc, "new work"));
     puts("PASS actual recovery decline protects old unsaved data; Save As escapes safely; malformed switch preserves running editor");
 }
@@ -301,6 +303,89 @@ static void test_discard_named_file(void)
     puts("PASS Discard on named file drops unsaved edits and closes cleanly without triggering recovery");
 }
 
+/* One edit window per session. A second holder of the owner lock stands for
+ * another edit window: a window started on its session records nothing and
+ * says why; Switch, New, Save As and Delete refuse a session another window
+ * owns and keep this window's session; once released it can be switched to. */
+static void test_owned_elsewhere(void)
+{
+    int other = -1, pending = -1, fd = -1;
+    CHECK(edit_session_own("elsewhere", &other) == 0 && edit_session_own("pending", &pending) == 0);
+    struct edit_session_space welcome = { .current = -1 };
+    struct edit_session_state theirs = { .spaces = &welcome, .nspaces = 1, .layout = "0" };
+    CHECK(edit_session_save("elsewhere", &theirs, 0) == 0 && edit_session_select("elsewhere") == 0);
+    fresh_session_ui();
+    answer("o");
+    session_startup();
+    CHECK(!session_enabled && !session_blocked && qhead == qtail && ndocs == 0);
+    CHECK(on_screen("Session 'elsewhere' is open in another edit window.") >= 0);
+    CHECK(on_screen("This window does not record a session") >= 0);
+    new_document();
+    type_text(active, cur_tab(), "second window", 13);
+    clock_now += 3;
+    session_tick();
+    CHECK(session_timeout(-1) == -1);
+    struct edit_session_state state = {0};
+    read_saved("elsewhere", &state, 1);
+    CHECK(state.ndocuments == 0);
+    edit_session_free(&state);
+    /* Unrecorded unsaved work is never replaced by a switch. */
+    choose(1);
+    choose(2); /* title, beta, default, elsewhere, protected, safe, tampered */
+    answer("o");
+    session_menu();
+    CHECK(!session_enabled && qhead == qtail && on_screen("unsaved changes would be lost") >= 0);
+    CHECK(ndocs == 1 && text_is(cur_tab()->doc, "second window"));
+    /* Save Session As claims a free name and records from then on. */
+    choose(3);
+    answer("mine\n");
+    session_menu();
+    CHECK(session_enabled && !session_blocked && !strcmp(session_name, "mine") && text_is(cur_tab()->doc, "second window"));
+    /* A name another window owns is refused by Save As and New. */
+    choose(3);
+    answer("pending\n");
+    answer("o");
+    session_menu();
+    CHECK(!strcmp(session_name, "mine") && qhead == qtail && on_screen("'pending' is open in another edit window.") >= 0);
+    choose(0);
+    answer("pending\n");
+    answer("o");
+    session_menu();
+    CHECK(!strcmp(session_name, "mine") && qhead == qtail && on_screen("'pending' is open in another edit window.") >= 0);
+    CHECK(ndocs == 1 && text_is(cur_tab()->doc, "second window"));
+    CHECK(edit_session_load("pending", &state) == ENOENT);
+    /* Switch and Delete refuse the session the other window records. */
+    choose(1);
+    choose(3); /* title, beta, default, elsewhere, mine, ... */
+    answer("o");
+    session_menu();
+    CHECK(!strcmp(session_name, "mine") && qhead == qtail && on_screen("'elsewhere' is open in another edit window.") >= 0);
+    CHECK(ndocs == 1 && text_is(cur_tab()->doc, "second window"));
+    choose(4);
+    choose(3);
+    answer("o");
+    session_menu();
+    CHECK(qhead == qtail && on_screen("cannot be deleted") >= 0);
+    read_saved("elsewhere", &state, 1);
+    edit_session_free(&state);
+    /* The other window closes: the switch claims it and releases "mine". */
+    edit_session_disown(other);
+    choose(1);
+    choose(3);
+    answer("r"); /* its checkpoint is unclean: Restore */
+    session_menu();
+    CHECK(session_enabled && qhead == qtail && !strcmp(session_name, "elsewhere") && ndocs == 0);
+    CHECK(edit_session_own("elsewhere", &fd) == EBUSY && fd == -1);
+    CHECK(edit_session_own("mine", &fd) == 0);
+    edit_session_disown(fd);
+    read_saved("mine", &state, 0);
+    CHECK(state.ndocuments == 1 && state.documents[0].length == 13 && !memcmp(state.documents[0].text, "second window", 13));
+    edit_session_free(&state);
+    edit_session_disown(pending);
+    puts("PASS one edit window per session: a window on a session another window owns records nothing and says why; "
+         "Switch/New/Save As/Delete refuse an owned session and keep the current one; a released session can be switched to");
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2 && geteuid() == 0);
@@ -318,6 +403,7 @@ int main(int argc, char **argv)
     test_recovery_protection();
     test_external_change();
     test_discard_named_file();
+    test_owned_elsewhere();
     reset();
     close(ino);
     free(docs);

@@ -5,14 +5,18 @@
  * off then on set on each connector, every failure returned and a half-done
  * change undone, on again when the screen is released and when the process
  * exits (not when a child forked later exits), and nothing asked without a
- * screen. Built by tools/test-screen-power.sh.
+ * screen. Built by tools/test-screen-power.sh. screen.c's log lines go to
+ * test_say (the kernel's log is a device), so the base library's say.o
+ * linked beside it keeps its own.
  */
 #include <stdint.h>
 
 #define SCREEN_POWER_IOCTL fake_ioctl
 static int fake_ioctl(int fd, unsigned long request, void *arg);
 
+#define say test_say
 #include "../base/screen.c"
+#undef say
 
 #include <stdarg.h>
 #include <sys/wait.h>
@@ -35,7 +39,7 @@ static int sets;
 static int record_fd = -1;      /* the exit case's pipe: "pid value" per SETPROPERTY */
 static char last_say[256];
 
-void say(const char *fmt, ...)
+void test_say(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);

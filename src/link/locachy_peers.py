@@ -20,8 +20,7 @@ Peers stay trusted until explicitly removed via ``revoke`` / ``remove``.
 from __future__ import annotations
 
 import base64
-import datetime
-import fcntl
+import binascii
 import hashlib
 import json
 import os
@@ -30,9 +29,14 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlencode
+
+import locachy_config
+import locachy_sys
 
 DEFAULT_PEERS_DIR = "/etc/locachy/peers"
 VALID_SCOPES = ("extdisplay", "compute")
@@ -41,7 +45,9 @@ HOST_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
 HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_NAME_RE = re.compile(r"^[\x20-\x7e]{1,64}$")
-B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+# What a client directory is made from (locachy-pair export-client).
+_BUNDLE_KEYS = ("host_id", "host_cert_sha256", "peer_id", "name", "scopes", "extdisplay_identity",
+                "extdisplay_psk_hex", "extdisplay_code")
 
 
 class PeerStoreError(RuntimeError):
@@ -55,123 +61,27 @@ def peers_dir_path(base: str | os.PathLike[str] | None = None) -> Path:
     return Path(raw)
 
 
-def _utc_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def encode_pairing_code(key: bytes) -> str:
     """Encode 16 bytes into LOCachy's canonical 26-symbol Base32 code."""
     if len(key) != 16:
         raise ValueError("extdisplay PSK must be exactly 16 bytes")
-    buf = 0
-    bits = 0
-    symbols: list[str] = []
-    for byte in key:
-        buf = (buf << 8) | byte
-        bits += 8
-        while bits >= 5:
-            symbols.append(B32_ALPHABET[(buf >> (bits - 5)) & 31])
-            bits -= 5
-            buf &= (1 << bits) - 1
-    if bits > 0:
-        symbols.append(B32_ALPHABET[(buf << (5 - bits)) & 31])
-    assert len(symbols) == 26
-    groups = ["".join(symbols[i : i + 4]) for i in range(0, 26, 4)]
-    return "-".join(groups)
-
-
-def decode_pairing_code(text: str) -> bytes:
-    """Decode a canonical 26-symbol LOCachy Base32 code into 16 bytes."""
-    acc = 0
-    pending = 0
-    symbols = 0
-    out = bytearray()
-    for ch in text:
-        if ch in "- \t\r\n":
-            continue
-        up = ch.upper()
-        idx = B32_ALPHABET.find(up)
-        if idx < 0:
-            raise ValueError("invalid character in pairing code")
-        symbols += 1
-        if symbols > 26:
-            raise ValueError("pairing code too long")
-        acc = (acc << 5) | idx
-        pending += 5
-        if pending >= 8:
-            pending -= 8
-            out.append((acc >> pending) & 0xFF)
-            acc &= (1 << pending) - 1
-    if symbols != 26 or len(out) != 16 or pending != 2 or acc != 0:
-        raise ValueError("invalid or non-canonical pairing code")
-    return bytes(out)
-
-
-def _fsync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    symbols = base64.b32encode(key).decode("ascii").rstrip("=")
+    return "-".join(symbols[i : i + 4] for i in range(0, 26, 4))
 
 
 def _ensure_private_dir(path: Path) -> None:
-    if path.exists():
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            raise PeerStoreError(f"not a directory: {path}")
-        if st.st_uid != os.geteuid():
-            raise PeerStoreError(f"directory not owned by uid {os.geteuid()}: {path}")
-        if st.st_mode & 0o077:
-            os.chmod(path, 0o700)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        os.mkdir(path, 0o700)
-        os.chmod(path, 0o700)
-        _fsync_dir(path.parent)
-
-
-def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
-    _ensure_private_dir(path.parent)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    """A 0700 directory of this user (locachy_config.ensure_private_dir), errors as PeerStoreError."""
     try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-        tmp_name = ""
-        _fsync_dir(path.parent)
-    finally:
-        if tmp_name:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-
-
-def _lock_store(base: Path):
-    _ensure_private_dir(base)
-    lock_path = base / ".lock"
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    os.fchmod(fd, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
+        locachy_config.ensure_private_dir(path)
+    except OSError as exc:
+        raise PeerStoreError(f"{exc.strerror or exc}: {exc.filename or path}") from None
 
 
 def _run_openssl(args: list[str], stdin_bytes: bytes | None = None) -> bytes:
     openssl = shutil.which("openssl")
     if not openssl:
         raise PeerStoreError("openssl binary is required for peer certificates")
-    proc = subprocess.run(
-        [openssl, *args],
-        input=stdin_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=30,
-        check=False,
-    )
+    proc = subprocess.run([openssl, *args], input=stdin_bytes, capture_output=True, timeout=30, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise PeerStoreError(f"openssl {' '.join(args[:2])} failed: {err}")
@@ -194,31 +104,12 @@ def generate_self_signed_cert(common_name: str, days: int = 7300) -> tuple[str, 
         raise PeerStoreError(f"invalid certificate CN: {common_name!r}")
     with tempfile.TemporaryDirectory(prefix="locachy-cert-") as tmp:
         os.chmod(tmp, 0o700)
-        key_path = Path(tmp) / "key.pem"
-        cert_path = Path(tmp) / "cert.pem"
-        _run_openssl(
-            [
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-days",
-                str(days),
-                "-subj",
-                f"/CN={common_name}",
-                "-keyout",
-                str(key_path),
-                "-out",
-                str(cert_path),
-            ]
-        )
+        key_path, cert_path = Path(tmp) / "key.pem", Path(tmp) / "cert.pem"
+        _run_openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                      "-days", str(days), "-subj", f"/CN={common_name}",
+                      "-keyout", str(key_path), "-out", str(cert_path)])
         cert_pem = cert_path.read_text(encoding="utf-8")
-        key_pem = key_path.read_text(encoding="utf-8")
-        fp = cert_fingerprint_sha256(cert_pem)
-        return cert_pem, key_pem, fp
+        return cert_pem, key_path.read_text(encoding="utf-8"), cert_fingerprint_sha256(cert_pem)
 
 
 def _validate_scopes(scopes: Iterable[str]) -> list[str]:
@@ -226,64 +117,46 @@ def _validate_scopes(scopes: Iterable[str]) -> list[str]:
     for item in scopes:
         for part in str(item).split(","):
             s = part.strip().lower()
-            if not s:
-                continue
-            if s not in VALID_SCOPES:
+            if s and s not in VALID_SCOPES:
                 raise PeerStoreError(f"unknown scope {s!r}; expected one of {', '.join(VALID_SCOPES)}")
-            if s not in clean:
+            if s and s not in clean:
                 clean.append(s)
     if not clean:
         raise PeerStoreError("at least one scope (extdisplay, compute) is required")
     return clean
 
 
-def _validate_name(name: str) -> str:
-    cleaned = name.strip()
-    if not cleaned or not SAFE_NAME_RE.match(cleaned):
-        raise PeerStoreError("peer name must be 1..64 printable ASCII characters")
-    return cleaned
-
-
 def _init_host_unlocked(base: Path) -> dict[str, Any]:
     _ensure_private_dir(base)
     _ensure_private_dir(base / "peers")
-    host_json = base / "host.json"
-    cert_path = base / "host-cert.pem"
-    key_path = base / "host-key.pem"
+    host_json, cert_path, key_path = base / "host.json", base / "host-cert.pem", base / "host-key.pem"
     if host_json.is_file() and cert_path.is_file() and key_path.is_file():
         data = json.loads(host_json.read_text(encoding="utf-8"))
         if isinstance(data, dict) and HOST_ID_RE.match(str(data.get("host_id", ""))):
             return data
     host_id = secrets.token_hex(16)
     cert_pem, key_pem, fp = generate_self_signed_cert(f"locachy-{host_id[:16]}")
-    _atomic_write_private(cert_path, cert_pem.encode("utf-8"), 0o600)
-    _atomic_write_private(key_path, key_pem.encode("utf-8"), 0o600)
-    data = {
-        "version": 1,
-        "host_id": host_id,
-        "created_at": _utc_now(),
-        "host_cert": str(cert_path),
-        "host_key": str(key_path),
-        "host_cert_sha256": fp,
-    }
-    _atomic_write_private(host_json, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+    # The store's directories are private (above): its files 0600, each
+    # replaced whole (locachy_config.atomic_write_bytes, directory fsync).
+    locachy_config.atomic_write_bytes(cert_path, cert_pem.encode("utf-8"), mode=0o600)
+    locachy_config.atomic_write_bytes(key_path, key_pem.encode("utf-8"), mode=0o600)
+    data = {"version": 1, "host_id": host_id, "created_at": locachy_sys.utc_now(), "host_cert": str(cert_path),
+            "host_key": str(key_path), "host_cert_sha256": fp}
+    locachy_config.write_json_atomic(host_json, data, mode=0o600, locked=False)
     return data
 
 
 def init_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    """Ensure host identity & TLS keypair exist under the peer store."""
+    """Ensure host identity & TLS keypair exist under the peer store (under its .lock)."""
     root = peers_dir_path(base)
-    lock_fd = _lock_store(root)
-    try:
+    _ensure_private_dir(root)
+    with locachy_config.file_lock(root / ".lock"):
         return _init_host_unlocked(root)
-    finally:
-        os.close(lock_fd)
 
 
 def load_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any] | None:
     """Read host.json if initialized; returns None if not yet initialized."""
-    root = peers_dir_path(base)
-    host_json = root / "host.json"
+    host_json = peers_dir_path(base) / "host.json"
     if not host_json.is_file():
         return None
     data = json.loads(host_json.read_text(encoding="utf-8"))
@@ -293,35 +166,23 @@ def load_host(base: str | os.PathLike[str] | None = None) -> dict[str, Any] | No
 
 
 def _validate_peer_record(rec: Any) -> dict[str, Any] | None:
-    if not isinstance(rec, dict):
-        return None
-    if rec.get("version") != 1:
+    if not isinstance(rec, dict) or rec.get("version") != 1:
         return None
     peer_id = str(rec.get("peer_id", ""))
-    if not PEER_ID_RE.match(peer_id):
-        return None
-    name = str(rec.get("name", ""))
-    if not SAFE_NAME_RE.match(name):
-        return None
     scopes = rec.get("scopes")
-    if not isinstance(scopes, list) or not scopes or any(s not in VALID_SCOPES for s in scopes):
-        return None
-    psk_hex = str(rec.get("extdisplay_psk_hex", ""))
-    if psk_hex and not HEX32_RE.match(psk_hex):
-        return None
-    ident = str(rec.get("extdisplay_identity", ""))
-    if ident and ident != f"locachy-peer-{peer_id}":
-        return None
-    cert_fp = str(rec.get("client_cert_sha256", ""))
-    if cert_fp and not HEX64_RE.match(cert_fp):
-        return None
-    return rec
+    psk_hex, ident, cert_fp = (str(rec.get(k, "")) for k in
+                               ("extdisplay_psk_hex", "extdisplay_identity", "client_cert_sha256"))
+    valid = (PEER_ID_RE.match(peer_id) and SAFE_NAME_RE.match(str(rec.get("name", "")))
+             and isinstance(scopes, list) and scopes and all(s in VALID_SCOPES for s in scopes)
+             and (not psk_hex or HEX32_RE.match(psk_hex))
+             and (not ident or ident == f"locachy-peer-{peer_id}")
+             and (not cert_fp or HEX64_RE.match(cert_fp)))
+    return rec if valid else None
 
 
 def list_peers(base: str | os.PathLike[str] | None = None, scope: str | None = None) -> list[dict[str, Any]]:
     """Return all valid paired peer records, optionally filtered by scope."""
-    root = peers_dir_path(base)
-    pdir = root / "peers"
+    pdir = peers_dir_path(base) / "peers"
     if not pdir.is_dir():
         return []
     out: list[dict[str, Any]] = []
@@ -330,17 +191,25 @@ def list_peers(base: str | os.PathLike[str] | None = None, scope: str | None = N
             continue
         try:
             st = os.lstat(entry)
-            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077):
-                continue
-            raw = json.loads(entry.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError as exc:
+            print(f"locachy_peers: skipping unreadable peer file {entry}: {exc}", file=sys.stderr)
             continue
-        rec = _validate_peer_record(raw)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"locachy_peers: skipping non-regular peer file {entry}", file=sys.stderr)
+            continue
+        if st.st_mode & 0o077:
+            print(f"locachy_peers: skipping peer file {entry} with unsafe mode {stat.S_IMODE(st.st_mode):04o} "
+                  "(expected 0600)", file=sys.stderr)
+            continue
+        try:
+            rec = _validate_peer_record(json.loads(entry.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            print(f"locachy_peers: skipping malformed peer file {entry}: {exc}", file=sys.stderr)
+            continue
         if rec is None:
-            continue
-        if scope and scope not in rec["scopes"]:
-            continue
-        out.append(rec)
+            print(f"locachy_peers: skipping invalid peer record {entry}", file=sys.stderr)
+        elif not scope or scope in rec["scopes"]:
+            out.append(rec)
     return out
 
 
@@ -351,11 +220,9 @@ def get_peer(peer_id_or_name: str, base: str | os.PathLike[str] | None = None) -
         if rec["peer_id"] == peer_id_or_name:
             return rec
     matches = [rec for rec in peers if rec["name"] == peer_id_or_name]
-    if len(matches) == 1:
-        return matches[0]
     if len(matches) > 1:
         raise PeerStoreError(f"peer name {peer_id_or_name!r} is ambiguous; specify peer_id")
-    return None
+    return matches[0] if matches else None
 
 
 def add_peer(
@@ -375,27 +242,19 @@ def add_peer(
     the user can hand it once to the remote device; the client private key is
     NOT retained on the LOCachy host.
     """
-    clean_name = _validate_name(name)
+    clean_name = name.strip()
+    if not clean_name or not SAFE_NAME_RE.match(clean_name):
+        raise PeerStoreError("peer name must be 1..64 printable ASCII characters")
     clean_scopes = _validate_scopes(scopes)
-    if peer_id is not None:
-        if not PEER_ID_RE.match(peer_id):
-            raise PeerStoreError("peer_id must be 16..32 lowercase hex characters")
-        pid = peer_id
-    else:
-        pid = secrets.token_hex(8)
+    if peer_id is not None and not PEER_ID_RE.match(peer_id):
+        raise PeerStoreError("peer_id must be 16..32 lowercase hex characters")
+    pid = peer_id if peer_id is not None else secrets.token_hex(8)
+    psk_hex = extdisplay_psk_hex.lower() if extdisplay_psk_hex is not None else secrets.token_hex(16)
+    if not HEX32_RE.match(psk_hex):
+        raise PeerStoreError("extdisplay_psk_hex must be 32 hex characters (16 bytes)")
 
-    if extdisplay_psk_hex is not None:
-        psk_hex = extdisplay_psk_hex.lower()
-        if not HEX32_RE.match(psk_hex):
-            raise PeerStoreError("extdisplay_psk_hex must be 32 hex characters (16 bytes)")
-    else:
-        psk_hex = secrets.token_hex(16)
-
-    identity = f"locachy-peer-{pid}"
     client_key_pem: str | None = None
-    cert_pem_final = ""
-    cert_fp = ""
-
+    cert_pem_final, cert_fp = "", ""
     if client_cert_pem:
         cert_fp = cert_fingerprint_sha256(client_cert_pem)
         cert_pem_final = client_cert_pem.strip() + "\n"
@@ -403,42 +262,25 @@ def add_peer(
         cert_pem_final, client_key_pem, cert_fp = generate_self_signed_cert(f"locachy-peer-{pid}")
 
     root = peers_dir_path(base)
-    lock_fd = _lock_store(root)
-    try:
+    _ensure_private_dir(root)
+    with locachy_config.file_lock(root / ".lock"):
         host = _init_host_unlocked(root)
         target = root / "peers" / f"{pid}.json"
         if target.exists():
             raise PeerStoreError(f"peer {pid} already exists")
         record: dict[str, Any] = {
-            "version": 1,
-            "peer_id": pid,
-            "name": clean_name,
-            "created_at": _utc_now(),
-            "scopes": clean_scopes,
-            "extdisplay_psk_hex": psk_hex,
-            "extdisplay_identity": identity,
-            "client_cert_sha256": cert_fp,
-            "client_cert_pem": cert_pem_final,
+            "version": 1, "peer_id": pid, "name": clean_name, "created_at": locachy_sys.utc_now(),
+            "scopes": clean_scopes, "extdisplay_psk_hex": psk_hex, "extdisplay_identity": f"locachy-peer-{pid}",
+            "client_cert_sha256": cert_fp, "client_cert_pem": cert_pem_final,
         }
-        payload = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        _atomic_write_private(target, payload, 0o600)
+        locachy_config.write_json_atomic(target, record, mode=0o600, locked=False)
         host_cert_pem = Path(host["host_cert"]).read_text(encoding="utf-8")
-    finally:
-        os.close(lock_fd)
 
     bundle: dict[str, Any] = {
-        "version": 1,
-        "host_id": host["host_id"],
-        "host_cert_sha256": host["host_cert_sha256"],
-        "host_cert_pem": host_cert_pem,
-        "peer_id": pid,
-        "name": clean_name,
-        "scopes": clean_scopes,
-        "extdisplay_identity": identity,
-        "extdisplay_psk_hex": psk_hex,
-        "extdisplay_code": encode_pairing_code(bytes.fromhex(psk_hex)),
-        "client_cert_sha256": cert_fp,
-        "client_cert_pem": cert_pem_final,
+        "version": 1, "host_id": host["host_id"], "host_cert_sha256": host["host_cert_sha256"],
+        "host_cert_pem": host_cert_pem, "extdisplay_code": encode_pairing_code(bytes.fromhex(psk_hex)),
+        **{k: record[k] for k in ("peer_id", "name", "scopes", "extdisplay_identity", "extdisplay_psk_hex",
+                                  "client_cert_sha256", "client_cert_pem")},
     }
     if client_key_pem is not None:
         bundle["client_key_pem"] = client_key_pem
@@ -448,24 +290,20 @@ def add_peer(
 def revoke_peer(peer_id_or_name: str, base: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Permanently delete a paired peer's credential file."""
     root = peers_dir_path(base)
-    lock_fd = _lock_store(root)
-    try:
+    _ensure_private_dir(root)
+    with locachy_config.file_lock(root / ".lock"):
         rec = get_peer(peer_id_or_name, root)
         if rec is None:
             raise PeerStoreError(f"paired peer not found: {peer_id_or_name}")
         target = root / "peers" / f"{rec['peer_id']}.json"
         if target.exists():
             target.unlink()
-            _fsync_dir(target.parent)
+            locachy_sys.sync_directory(target.parent)
         return rec
-    finally:
-        os.close(lock_fd)
 
 
 def encode_extdisplay_uri(bundle: dict[str, Any]) -> str:
     """Encode a compact ``locachy-pair://v1?...`` URI for macOS/extdisplay pairing."""
-    from urllib.parse import urlencode
-
     host_id = str(bundle.get("host_id", ""))
     identity = str(bundle.get("extdisplay_identity", ""))
     code = str(bundle.get("extdisplay_code", ""))
@@ -473,11 +311,7 @@ def encode_extdisplay_uri(bundle: dict[str, Any]) -> str:
         code = encode_pairing_code(bytes.fromhex(str(bundle["extdisplay_psk_hex"])))
     if not host_id or not identity or not code:
         raise PeerStoreError("bundle is missing extdisplay pairing fields")
-    params: list[tuple[str, str]] = [
-        ("host", host_id),
-        ("id", identity),
-        ("code", code),
-    ]
+    params = [("host", host_id), ("id", identity), ("code", code)]
     label = str(bundle.get("host_name") or bundle.get("name") or "").strip()
     if label:
         params.append(("name", label))
@@ -491,38 +325,29 @@ def encode_bundle_token(bundle: dict[str, Any]) -> str:
 
 
 def decode_bundle_token(token: str) -> dict[str, Any]:
-    """Decode a ``locachy-pair-v1:...`` bundle token or ``locachy-pair://v1?...`` URI."""
-    text = token.strip()
-    if text.lower().startswith("locachy-pair://v1?"):
-        from urllib.parse import parse_qsl, urlsplit
+    """Decode a ``locachy-pair-v1:...`` bundle token (the full client bundle).
 
-        parts = urlsplit(text)
-        params = dict(parse_qsl(parts.query, strict_parsing=True))
-        host_id = params.get("host") or params.get("hostid") or ""
-        identity = params.get("id") or params.get("identity") or ""
-        code = params.get("code") or params.get("psk") or ""
-        if not host_id or not identity or not code:
-            raise PeerStoreError("incomplete locachy-pair URI")
-        psk_hex = decode_pairing_code(code).hex()
-        return {
-            "version": 1,
-            "host_id": host_id,
-            "name": params.get("name") or host_id,
-            "scopes": ["extdisplay"],
-            "extdisplay_identity": identity,
-            "extdisplay_psk_hex": psk_hex,
-            "extdisplay_code": code,
-        }
+    The compact ``locachy-pair://v1?...`` URI is for the extended-display
+    sender (the Mac companion), which takes only the pairing code from it; it
+    carries no peer id or certificates, so a client directory cannot be made
+    from it here.
+    """
+    text = token.strip()
+    if text.lower().startswith("locachy-pair://"):
+        raise PeerStoreError("a locachy-pair:// URI is for the extended display sender; "
+                             "export-client needs the locachy-pair-v1: token")
     prefix = "locachy-pair-v1:"
     if not text.startswith(prefix):
         raise PeerStoreError("invalid pairing token prefix")
     try:
-        data = base64.urlsafe_b64decode(text[len(prefix) :].encode("ascii"))
-        parsed = json.loads(data.decode("utf-8"))
-    except Exception as exc:
+        parsed = json.loads(base64.urlsafe_b64decode(text[len(prefix) :].encode("ascii")).decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeError) as exc:
         raise PeerStoreError(f"cannot decode pairing token: {exc}") from exc
     if not isinstance(parsed, dict) or parsed.get("version") != 1:
         raise PeerStoreError("unsupported pairing token version")
+    missing = [key for key in _BUNDLE_KEYS if key not in parsed]
+    if missing:
+        raise PeerStoreError(f"pairing token lacks {', '.join(missing)}")
     return parsed
 
 
@@ -531,7 +356,4 @@ def verify_compute_peer_cert(cert_der: bytes, base: str | os.PathLike[str] | Non
     if not cert_der:
         return None
     fp = hashlib.sha256(cert_der).hexdigest()
-    for peer in list_peers(base, scope="compute"):
-        if peer.get("client_cert_sha256") == fp:
-            return peer
-    return None
+    return next((p for p in list_peers(base, scope="compute") if p.get("client_cert_sha256") == fp), None)

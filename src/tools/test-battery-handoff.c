@@ -38,6 +38,14 @@ static void test_emulate_kernel_behaviour_write(const char *path, const char *mo
 #include "../progs/battery-history.c"
 #undef main
 
+/* The daemon reads the panel through base/backlight.c; these fixtures have no panel. */
+int base_brightness_get(int *cur, int *max_val)
+{
+    (void)cur;
+    (void)max_val;
+    return -1;
+}
+
 static char root[1024];
 
 static void mkd(const char *rel)
@@ -92,7 +100,7 @@ static void reset_daemon_memory(void)
     adaptive_cleanup();
     memset(slots, 0, sizeof slots);
     last_ac_online = 0;
-    last_system_ac = BAT_AC_UNKNOWN;
+    last_system_ac = POWER_AC_UNKNOWN;
     cancelled_full_until = 0;
     intent_loaded = intent_error = 0;
     nslots = 0;
@@ -665,10 +673,6 @@ int main(int argc, char **argv)
     assert(setenv("LOCACHY_POWER_SUPPLY_DIR", p_sys, 1) == 0);
     assert(setenv("LOCACHY_BATTERY_HISTORY_DIR", p_hist, 1) == 0);
     assert(setenv("LOCACHY_RC_CONF", p_rc, 1) == 0);
-    char p_bl[1280];
-    snprintf(p_bl, sizeof p_bl, "%s/backlight", root);
-    mkd("backlight");
-    assert(setenv("LOCACHY_BACKLIGHT_DIR", p_bl, 1) == 0);
 
     put_txt("rc.conf", "battery_charge_start=\"75\"\nbattery_charge_end=\"80\"\n");
 
@@ -751,7 +755,7 @@ int main(int argc, char **argv)
 
     /* bat_scan must return live Pack C first, plus both offline spare packs A and B! */
     struct bat_device devs[8];
-    struct bat_ac_info ac;
+    struct power_supply_ac ac;
     int nd = bat_scan(devs, 8, &ac);
     assert(nd == 3 && !devs[0].is_offline_pack && !strcmp(devs[0].pack_id, "Panasonic_CF-VZSU1QJS_9001"));
     assert(devs[1].is_offline_pack && devs[2].is_offline_pack);

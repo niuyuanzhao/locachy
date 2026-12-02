@@ -15,27 +15,19 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-drop-gate.sh NEW_ABSOLUTE_OUTPUT_DIRECTORY [LABWC]}
 labwc=${2:-/usr/bin/labwc}
 [[ $out = /* && ! -e $out ]] || exit 2
-mkdir -p "$out/gen" "$out/etc/labwc" "$out/etc/containers"
-for p in security-context-v1 wlr-foreign-toplevel-management-unstable-v1 \
-         wlr-output-management-unstable-v1 wlr-output-power-management-unstable-v1 ext-idle-notify-v1 xdg-shell wlr-virtual-pointer-unstable-v1 \
-         virtual-keyboard-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/gen/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/gen/$p-protocol.c"
-done
-cc=(gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$out/gen")
-mapfile -t base < <(find "$src/base" -maxdepth 1 -name '*.c' ! -name ime.c | sort)
-read -r -a flags <<<"$(pkg-config --cflags freetype2 fontconfig libnm)"
-read -r -a libs <<<"$(pkg-config --libs freetype2 fontconfig libnm)"
-"${cc[@]}" "${flags[@]}" -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER \
-    "$src/progs/labwc-control.c" "${base[@]}" "$out/gen/security-context-v1-protocol.c" \
-    "$out/gen/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
-    "$out/gen/wlr-output-management-unstable-v1-protocol.c" "$out/gen/wlr-output-power-management-unstable-v1-protocol.c" "$out/gen/ext-idle-notify-v1-protocol.c" \
-    "${libs[@]}" -lwayland-client -lm -o "$out/control"
+mkdir -p "$out/etc/labwc" "$out/etc/containers"
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cc=(gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
+# labwc-control as make.sh links it.
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/progs/labwc-control.c" $BASE_TEST_LINK -o "$out/control"
 # These two clients define _GNU_SOURCE themselves.
-"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-drop-client.c" "$out/gen/xdg-shell-protocol.c" \
-    "$out/gen/virtual-keyboard-unstable-v1-protocol.c" -lwayland-client -lxkbcommon -o "$out/client"
-"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-snap-drag.c" "$out/gen/wlr-virtual-pointer-unstable-v1-protocol.c" \
-    -lwayland-client -lm -o "$out/drag"
+# shellcheck disable=SC2086
+"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-drop-client.c" $BASE_TEST_LINK -o "$out/client"
+# shellcheck disable=SC2086
+"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-snap-drag.c" $BASE_TEST_LINK -o "$out/drag"
 cp "$src/rc.conf" "$out/etc/rc.conf"
 printf '\nlock_after="0"\n' >>"$out/etc/rc.conf"
 : >"$out/etc/monitors.conf"

@@ -32,6 +32,28 @@ struct child {
     int in, out;
 };
 
+#ifndef N_
+#define N_(s) (s)
+#endif
+
+#define AUTH_WAY_ENTRY(kind, rc, service, label, prompt, bus) \
+    { kind, rc, service, label, prompt, bus },
+const struct auth_way auth_biometric_ways[] = {
+    AUTH_BIOMETRIC_WAYS(AUTH_WAY_ENTRY)
+};
+#undef AUTH_WAY_ENTRY
+const int auth_biometric_count = sizeof auth_biometric_ways / sizeof auth_biometric_ways[0];
+
+const struct auth_way *auth_biometric_for(const char *service)
+{
+    for (int i = 0; i < auth_biometric_count; i++) {
+        if (strcmp(auth_biometric_ways[i].service, service) == 0) {
+            return &auth_biometric_ways[i];
+        }
+    }
+    return NULL;
+}
+
 static void put_line(int fd, const char *kind, const char *text)
 {
     char line[1024];
@@ -175,8 +197,8 @@ int auth_start(struct auth *a, const char *service, const char *user, int what)
 static void ended(struct auth *a)
 {
     int status = 0;
-    pid_t r;
-    while ((r = waitpid(a->pid, &status, 0)) < 0 && errno == EINTR) {
+    pid_t pid = a->pid, r;
+    while ((r = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {
     }
     close(a->from);
     close(a->to);
@@ -184,7 +206,7 @@ static void ended(struct auth *a)
     a->pid = 0;
     a->asking = AUTH_IDLE;
     a->done = 1;
-    if (r != a->pid) {
+    if (r != pid) {
         a->status = a->passed ? 0 : 255; /* reaped by someone else: what it said */
     } else {
         a->status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);

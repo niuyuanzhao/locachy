@@ -40,6 +40,39 @@ static char launch_mixer_path[256], launch_bt_path[256], launch_net_path[256], l
 #ifdef CONFIG_IME
 #define ime_get_commit typed_commit /* the bar's commits, seen here */
 #endif
+/* The base functions this test stands in for (fixtures, no fonts or containers): names of
+ * their own in this file, so that the base library, linked whole, never clashes with them. */
+#define say test_say
+#define rc_read test_rc_read
+#define rc_has test_rc_has
+#define uptime test_uptime
+#define text_px test_text_px
+#define panel_font test_panel_font
+#define panel_fonts_reload test_panel_fonts_reload
+#define panel_font_size test_panel_font_size
+#define panel_fill test_panel_fill
+#define panel_text test_panel_text
+#define panel_text_width test_panel_text_width
+#define panel_text_cut test_panel_text_cut
+#define panel_text_fit test_panel_text_fit
+#define panel_draw test_panel_draw
+#define panel_hits test_panel_hits
+#define panel_containers test_panel_containers
+#define panel_containers_invalidate test_panel_containers_invalidate
+#define open_containers test_open_containers
+#define open_window_ids test_open_window_ids
+#define open_window_matches test_open_window_matches
+#define open_window_qemu test_open_window_qemu
+#define open_window_vm_tagged test_open_window_vm_tagged
+#define open_vm test_open_vm
+#define open_candidates test_open_candidates
+#define open_rule test_open_rule
+#define open_set_rule test_open_set_rule
+#define open_label test_open_label
+#define open_program test_open_program
+#define open_shared test_open_shared
+#define open_host test_open_host
+#define open_user_dirs test_open_user_dirs
 #define main bar_main
 /* The bar's sockets, relative: in the exec test's own directory. */
 #define OPEN_DIR "bar-exec-open"
@@ -162,6 +195,20 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
     for (const char *const *p = rc_programs; p && *p; p += 2) fn(p[0], p[1], arg);
     return 0;
 }
+/* rc_has over the same fixture (the bar's service_bluetooth): rc.c's rule,
+ * the key's last value and not blank. */
+struct rc_has_probe { const char *key; int set; };
+static void rc_has_one(const char *name, const char *value, void *arg)
+{
+    struct rc_has_probe *p = arg;
+    if (strcmp(name, p->key) == 0) p->set = value && value[strspn(value, " \t")] != '\0';
+}
+int rc_has(const char *key)
+{
+    struct rc_has_probe p = { key, 0 };
+    rc_read(rc_has_one, &p);
+    return p.set;
+}
 static double test_time = 1.0;
 double uptime(void) { return test_time; }
 int text_px(double scale) { (void)scale; return 18; }
@@ -184,6 +231,7 @@ void panel_draw(uint32_t *px, int w, int h, int stride, const char *title, const
 { (void)px;(void)w;(void)h;(void)stride;(void)title;(void)sub;(void)ime;(void)reserve;*x0=0;*x1=0; }
 int panel_hits(struct panel_hit *out, int max) { (void)out;(void)max;return 0; }
 int panel_containers(const char *name, unsigned long long *ram) { (void)name;*ram=0;return 0; }
+void panel_containers_invalidate(void) {}
 static const char *const *test_containers;
 int open_containers(char names[][OPEN_NAME], int max)
 {
@@ -515,7 +563,7 @@ static void launcher_keys(void)
     snprintf(path, sizeof path, "%s/cgroup.events", cg);
     f = fopen(path, "w"); assert(f && fputs("populated 1\nfrozen 1\n", f) >= 0 && fclose(f) == 0);
     snprintf(path, sizeof path, "%s/tor-browser.conf", launch_conf_dir);
-    f = fopen(path, "w"); assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\narguments=\"\"\n", f) >= 0 && fclose(f) == 0);
+    f = fopen(path, "w"); assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\ncommand=\"/usr/bin/tor-browser\"\narguments=\"\"\n", f) >= 0 && fclose(f) == 0);
 
     static const char *const full_rc[] = {
         "program_view", "/usr/local/bin/view",
@@ -533,30 +581,38 @@ static void launcher_keys(void)
         NULL
     };
     rc_programs = full_rc;
-    /* own-Tor is not a package-name shortcut: canonical command form and
-     * last duplicate key are required; generic tor=1 remains system-only. */
+    /* own-Tor is the configuration's own_tor="1" capability, never a package
+     * name: the last duplicate key wins, the system Tor (tor=1) and an absolute
+     * command are required, and its port is never the system Tor's 9050. */
     snprintf(path, sizeof path, "%s/tor-browser.conf", launch_conf_dir);
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\narguments=\"--private-window\"\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\ncommand=\"/usr/bin/tor-browser\"\narguments=\"--private-window\"\n", f) >= 0 && fclose(f) == 0);
     assert(bar_needs_own_tor("tor-browser"));
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/env\"\narguments=\"MOZ_APP_REMOTINGNAME=tor-browser /usr/bin/tor-browser --private-window\"\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\nown_tor_port=\"9151\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
     assert(bar_needs_own_tor("tor-browser"));
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"other\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
     assert(!bar_needs_own_tor("tor-browser"));
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"other\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"0\"\nown_tor=\"1\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
     assert(bar_needs_own_tor("tor-browser"));
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\npackage=\"other\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\nown_tor=\"0\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
     assert(!bar_needs_own_tor("tor-browser"));
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/env\"\narguments=\"OTHER=1 MOZ_APP_REMOTINGNAME=tor-browser /usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\nown_tor_port=\"9050\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
     assert(!bar_needs_own_tor("tor-browser"));
     f = fopen(path, "w");
-    assert(f && fputs("network=\"1\"\ntor=\"1\"\npackage=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\narguments=\"\"\n", f) >= 0 && fclose(f) == 0);
-    puts("PASS own-Tor eligibility uses canonical package/argv and last duplicate key; generic tor=1 stays system-only");
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\ncommand=\"tor-browser\"\n", f) >= 0 && fclose(f) == 0);
+    assert(!bar_needs_own_tor("tor-browser"));
+    f = fopen(path, "w");
+    assert(f && fputs("network=\"1\"\ntor=\"0\"\nown_tor=\"1\"\ncommand=\"/usr/bin/tor-browser\"\n", f) >= 0 && fclose(f) == 0);
+    assert(!bar_needs_own_tor("tor-browser"));
+    f = fopen(path, "w");
+    assert(f && fputs("network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\ncommand=\"/usr/bin/tor-browser\"\narguments=\"\"\n", f) >= 0 && fclose(f) == 0);
+    puts("PASS own-Tor eligibility is the configuration's own_tor=1 capability (last duplicate key, no package name); "
+         "generic tor=1 stays system-only");
 
     /* Status bar Bluetooth click: bluetui directly when service_bluetooth + bluetui exist, else settings devices. */
     win_calls = 0;
@@ -721,6 +777,66 @@ static void launcher_keys(void)
     assert(launcher.scroll == 1);
     launcher_close();
     puts("PASS Enter opens containers & desktop windows; F opens full screen in home; scrolling keeps header & item visible");
+
+    /* Process 1's states through the seat's link ("apps" and home's rows):
+     * the bar asks for them, the launcher shows the ones only process 1
+     * knows, and is drawn again as soon as one changes, not at a tick. */
+    int sl[2], qfds[CONTROL_MAX_FDS], qn = 0;
+    char q[32];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sl) == 0);
+    keys_link = sl[0];
+    app_states_query();
+    assert(control_recv(sl[1], q, sizeof q, qfds, &qn) == 5 && !strcmp(q, "apps?") && qn == 0);
+    static const char pushed[] = "apps\0edge\tstopping\t1048576\t0\t\nfoot\topening\t0\t0\t\n"
+                                 "tor-browser\tfailed\t0\t0\tapplication exited before becoming ready\n"
+                                 "wechat\tfreezing\t0\t0\t\n";
+    launcher_open(NULL);
+    launcher_dirty = 0;
+    assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
+    keyboards_message();
+    assert(launcher_dirty && launcher_shown);
+    assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "stopping") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 2]), "opening") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "failed") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "freezing"));
+    launcher_dirty = 0;
+    assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
+    keyboards_message();
+    assert(!launcher_dirty); /* the same states: nothing to draw */
+    puts("PASS process 1's opening, stopping, freezing and failed reach an open launcher at once through the seat's link");
+
+    /* Rows that are not a container and a known state are left out; a
+     * container process 1 does not list, and every one once the states are
+     * gone, shows what its cgroup shows. */
+    static const char partial[] = "apps\0edge\trunning\t1048576\t0\t\nbad/name\tclosed\t0\t0\t\nfoot\tbogus\t0\t0\t\n";
+    assert(control_send(sl[1], partial, sizeof partial - 1, NULL, 0) == 0);
+    keyboards_message();
+    assert(launcher_dirty && napp_states == 1);
+    assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 2]), "closed") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "closed") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));
+    launcher_close();
+    assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
+    keyboards_message(); /* while it is closed: kept for its next opening */
+    launcher_open(NULL);
+    assert(!strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "stopping") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 3]), "failed"));
+    assert(control_send(sl[1], "apps", sizeof "apps", NULL, 0) == 0); /* no containers listed */
+    keyboards_message();
+    assert(app_states_known && napp_states == 0 && !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running"));
+    assert(control_send(sl[1], pushed, sizeof pushed - 1, NULL, 0) == 0);
+    keyboards_message();
+    launcher_dirty = 0;
+    app_states_forget(); /* as when the seat's link ends */
+    assert(launcher_dirty && !app_states_known &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 1]), "running") &&
+           !strcmp(launch_detail(&launcher.items[hdr_cont + 4]), "frozen"));
+    launcher_close();
+    keys_link = -1;
+    close(sl[0]);
+    close(sl[1]);
+    puts("PASS invalid state rows are ignored; unlisted containers and a lost link fall back to the cgroups");
 
     test_containers = NULL;
     rc_programs = NULL;
@@ -1004,6 +1120,19 @@ int main(int argc, char **argv)
             }
             fputc('\n', tf);
         }
+    }
+    /* The function keys the default bindings name (key_volume_*, key_mic_mute,
+     * key_brightness_*: keysym names, resolved through the system's key table
+     * as keytable writes them). */
+    static const struct { int code; const char *name; unsigned sym; } named[] = {
+        { KEY_MUTE, "XF86AudioMute", 0x1008ff12 }, { KEY_VOLUMEDOWN, "XF86AudioLowerVolume", 0x1008ff11 },
+        { KEY_VOLUMEUP, "XF86AudioRaiseVolume", 0x1008ff13 }, { KEY_MICMUTE, "XF86AudioMicMute", 0x1008ffb2 },
+        { KEY_BRIGHTNESSDOWN, "XF86MonBrightnessDown", 0x1008ff03 }, { KEY_BRIGHTNESSUP, "XF86MonBrightnessUp", 0x1008ff02 },
+    };
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
+        fprintf(tf, "key %d %s", named[i].code, named[i].name);
+        for (int st = 0; st < 8; st++) fprintf(tf, " %x:0", named[i].sym);
+        fputc('\n', tf);
     }
     assert(fclose(tf) == 0);
     snprintf(system_table, sizeof system_table, "%s", table);
@@ -1486,9 +1615,14 @@ int main(int argc, char **argv)
     assert(got == 8 && strcmp(msg, "activity") == 0 && nfds == 0);
     grabbed = 0;
     puts("PASS grabbed modifier/IME input reports activity over the seat link");
-    take_keyboards(NULL, 0);
-    keys_link = -1;
-    close(link[0]); close(link[1]);
+    static const char one[] = "apps\0edge\topening\t0\t0\t";
+    assert(control_send(link[1], one, sizeof one - 1, NULL, 0) == 0);
+    keyboards_message();
+    assert(app_states_known && napp_states == 1 && !strcmp(app_states[0].state, "opening"));
+    close(link[1]);
+    keyboards_message(); /* the seat's end closed */
+    assert(keys_link == -1 && !app_states_known && napp_states == 0 && nkbds == 0);
+    puts("PASS the seat's link ending drops process 1's container states with the keyboards");
     close(board[0]); close(board[1]); close(extra[0]); close(extra[1]);
     ime_done();
     for (int l = 0; l < nlayouts; l++) layout_free(&layouts[l]);

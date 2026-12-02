@@ -459,9 +459,37 @@ static void unit(void)
     blob_put(b);
     free(back);
     free(data);
-    assert(mime_bit("text/plain;charset=utf-8") == M_UTF8 && kind_of("UTF8_STRING") == M_ANY_TEXT &&
-           kind_of("image/png") == M_PNG && kind_of("application/x-unknown") == 0 && !blob_new("", DATA_LIMIT + 1));
+    assert(mime_bit("text/plain;charset=UTF-8") == M_TEXT && kind_of("UTF8_STRING") == M_TEXT &&
+           kind_of("TEXT") == M_TEXT && kind_of(NULL) == M_TEXT && kind_of("image/png") == M_PNG &&
+           kind_of("IMAGE/PNG") == 0 && kind_of("application/x-unknown") == 0 &&
+           !blob_new("", CLIPBOARD_DEFAULT_LIMIT + 1));
     puts("PASS MIME kinds: text aliases one kind, PNG another, unknown types and oversize data refused");
+    struct offer_types t = { 0 };
+    const char *offered[] = { "TEXT", "image/png", "text/plain", "text/plain;charset=UTF-8", "UTF8_STRING" };
+    for (int i = 0; i < 5; i++) offer_type(&t, offered[i]);
+    assert(t.kinds == (M_TEXT | M_PNG) && t.rank == 0 && strcmp(t.text, "text/plain;charset=UTF-8") == 0);
+    puts("PASS an offer keeps its best text type spelled as offered: the receive names it exactly");
+    struct offered *own = &ds.slots[CLIPBOARD_REGULAR][0];
+    struct wl_data_source *stand_in = (struct wl_data_source *)own; /* never dereferenced */
+    *own = (struct offered){ .source = stand_in, .blob = blob_new("ours", 4), .kind = M_TEXT };
+    const char *asked[] = { "text/plain;charset=UTF-8", "TEXT", "text/uri-list" };
+    for (int i = 0; i < 3; i++) {
+        assert(pipe2(p, O_CLOEXEC) == 0);
+        source_send(own, stand_in, asked[i], p[1]);
+        struct pollfd w[WRITES_MAX];
+        int k = wl_data_poll(w, WRITES_MAX);
+        if (k > 0) {
+            assert(poll(w, (nfds_t)k, 1000) == k);
+            wl_data_dispatch(w, (size_t)k);
+        }
+        char got[8];
+        ssize_t r = read(p[0], got, sizeof got);
+        assert(i < 2 ? r == 4 && memcmp(got, "ours", 4) == 0 : r == 0);
+        close(p[0]);
+    }
+    own->source = NULL; /* offered_clear must not destroy the stand-in */
+    offered_clear(own);
+    puts("PASS our text source answers every text name, case-insensitively, and nothing else");
 
     /* A drag with a document-portal key (no compositor: the source is a
      * stand-in that is never touched): each type gets its own bytes, and

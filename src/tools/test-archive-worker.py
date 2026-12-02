@@ -3,8 +3,10 @@
 real archives in a scratch directory: listing, Ark's extraction rules and
 questions, what a hostile archive cannot do, passwords, writing, adding,
 removing, volumes, testing and hashes; with 7-Zip when a worker built with
--DARCHIVE_7Z_TEST_PATH is given too.
-  python3 -I tools/test-archive-worker.py WORKER SCRATCH_PARENT [WORKER_7Z]
+-DARCHIVE_7Z_TEST_PATH is given too; with --stub-7z, a worker built with
+-DARCHIVE_7Z_TEST_PATH='"STUB"' and the stand-in 7-Zip the test writes at STUB
+(7-Zip's warnings, status 1, on an archive whose file list is encrypted).
+  python3 -I tools/test-archive-worker.py WORKER SCRATCH_PARENT [WORKER_7Z] [--stub-7z WORKER_STUB STUB]
 """
 import hashlib
 import io
@@ -17,10 +19,36 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+import zlib
 
-WORKER = sys.argv.pop(1)
-SCRATCH = sys.argv.pop(1)
-WORKER_7Z = sys.argv.pop(1) if len(sys.argv) > 1 else None
+ARGS = sys.argv[1:]
+STUB_7Z = None
+if "--stub-7z" in ARGS:
+    i = ARGS.index("--stub-7z")
+    STUB_7Z = (ARGS[i + 1], ARGS[i + 2])
+    del ARGS[i:i + 3]
+WORKER, SCRATCH = ARGS[0], ARGS[1]
+WORKER_7Z = ARGS[2] if len(ARGS) > 2 else None
+del sys.argv[1:]
+
+# 7-Zip as the worker calls it, for the --stub-7z worker: the password on its
+# standard input; "l" lists one encrypted entry, "x" extracts it and ends as
+# 7-Zip does when it went on past an archive warning (status 1).
+STUB_7Z_SCRIPT = r"""#!/bin/sh
+IFS= read -r pw || pw=
+[ "$pw" = pw7 ] || { printf 'ERROR: Wrong password : docs/a.txt\n'; exit 2; }
+case "$1" in
+l)
+    printf 'Path = docs/a.txt\nSize = 6\nModified = 2026-01-02 03:04:05\nAttributes = A\nEncrypted = +\n\n'
+    exit 0 ;;
+x)
+    for a in "$@"; do case "$a" in -o*) out=${a#-o} ;; esac; done
+    mkdir -p "$out/docs" && printf 'alpha\n' > "$out/docs/a.txt" || exit 2
+    printf '\nWARNINGS:\nThere are data after the end of archive\n\nEverything is Ok\n\nWarnings: 1\n'
+    exit 1 ;;
+esac
+exit 7
+"""
 
 
 def unescape(field):
@@ -248,6 +276,7 @@ class Worker(unittest.TestCase):
         other = self.tmp / "other.zip"
         shutil.copyfile(arc, other)
         kept = other.read_bytes()
+        (self.tmp / "more.txt").write_text("more\n")  # a file that is there: only the race refuses
         env = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "HOME": os.environ.get("HOME", "/")}
         p = subprocess.Popen([WORKER, "add", str(arc), str(self.tmp), "more.txt"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -295,6 +324,33 @@ class Worker(unittest.TestCase):
         self.assertEqual(rc, 1, msgs)
         self.assertTrue(any(m[0] == "W" for m in msgs))
 
+    def test_unreadable_entry_fails_the_add_and_keeps_the_archive(self):
+        # A folder whose contents cannot be read: what is left out is named
+        # (W), the add and the create fail (X), and the archive is unchanged.
+        if os.geteuid() == 0:
+            self.skipTest("root reads what the mode forbids")
+        locked = self.src / "locked"
+        locked.mkdir()
+        (locked / "secret.txt").write_text("s\n")
+        arc = self.tar("base.tar", ["top.txt"], mode="w")
+        kept = arc.read_bytes()
+        try:
+            locked.chmod(0)
+            msgs, rc, _ = run(["add", arc, self.src, "docs", "locked"])
+            self.assertEqual(rc, 1, msgs)
+            self.assertTrue(any(m[0] == "W" for m in msgs), msgs)
+            self.assertTrue(any(m[0] == "X" and "could not be added" in m[1][0] for m in msgs), msgs)
+            self.assertEqual(arc.read_bytes(), kept)
+            made = self.tmp / "new.tar"
+            msgs, rc, _ = run(["create", made, self.src, "top.txt", "locked"])
+            self.assertEqual(rc, 1, msgs)
+            self.assertTrue(any(m[0] == "X" and "could not be added" in m[1][0] for m in msgs), msgs)
+            self.assertFalse(made.exists())
+            self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".")], [])
+        finally:
+            locked.chmod(0o755)
+        print("PASS unreadable folder: add and create fail naming what was left out; the archive is unchanged")
+
     def test_hash_and_remove(self):
         arc = self.tar("h.tar.gz", ["top.txt"])
         data = arc.read_bytes()
@@ -341,6 +397,26 @@ class Worker(unittest.TestCase):
         self.assertNotIn("top.txt", got)
         # Still encrypted: libarchive still cannot read its list.
         self.assertEqual(run(["list", arc])[1], 1)
+
+    @unittest.skipUnless(STUB_7Z, "no worker built with the stand-in 7-Zip")
+    def test_7zip_warnings_reported_with_the_partial_result(self):
+        # RAR's main header with its password flag: libarchive cannot read the
+        # file list, so 7-Zip lists and extracts it; it warns and ends with 1.
+        worker, stub = STUB_7Z
+        Path(stub).write_text(STUB_7Z_SCRIPT)
+        os.chmod(stub, 0o755)
+        head = bytes([0x73]) + (0x0080).to_bytes(2, "little") + (13).to_bytes(2, "little") + bytes(6)
+        arc = self.tmp / "s.rar"
+        arc.write_bytes(b"Rar!\x1a\x07\x00" + (zlib.crc32(head) & 0xFFFF).to_bytes(2, "little") + head)
+        dest = self.tmp / "w-out"
+        msgs, rc, asked = run(["extract", "-p", arc, dest], ["ppw7"], worker=worker)
+        self.assertEqual(rc, 0, msgs)
+        self.assertEqual(asked, [["password"]])
+        self.assertEqual((dest / "docs/a.txt").read_text(), "alpha\n")
+        self.assertIn(("W", ["", "There are data after the end of archive"]), msgs)
+        self.assertEqual(first(msgs, "D"), [str(dest)])
+        self.assertEqual([p.name for p in dest.iterdir() if p.name.startswith(".")], [])
+        print("PASS 7-Zip status 1: the extracted files kept, its warnings reported (W), not a plain done")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,6 @@ import tomllib
 HOWDY = "/usr/bin/howdy"
 HOWDY_LIB = "/usr/lib/howdy"
 HOWDY_CONF = "/etc/howdy/config.ini"
-EMITTER = "/usr/bin/linux-enable-ir-emitter"
 # The emitter's configuration, as the lock screen's PAM file passes it
 # (pam.d/locachy-lock-face: run --config).
 EMITTER_CONF = "/root/.config/linux-enable-ir-emitter.toml"
@@ -40,8 +39,9 @@ PROBE_TIMEOUT = 12
 def capture_device(path):
     """Linux videodev2.h: QUERYCAP and ENUM_FMT, never start streaming here.
     Capture is the device_caps test of udev's v4l_id (ID_V4L_CAPABILITIES
-    ":capture:"); grey-only formats make an infrared candidate, as
-    linux-enable-ir-emitter's grey_devices (video/stream.rs) looks for GREY."""
+    ":capture:"); only grey-family formats (GREY, Y10-Y16) make an infrared
+    candidate, the one rule list, ordinary and auto use (linux-enable-ir-
+    emitter's grey_devices, video/stream.rs, looks for GREY alone)."""
     if not stat.S_ISCHR(os.stat(path).st_mode):
         return None
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -226,11 +226,10 @@ def report(device, result):
 
 
 def automatic(found):
-    # The packaged emitter discovers grey UVC devices. This is candidacy,
-    # not proof of infrared sensitivity or successful face authentication.
-    listing = subprocess.run([EMITTER, "--grey-devices"], capture_output=True, text=True, timeout=15, check=True)
-    paths = {line.strip() for line in listing.stdout.splitlines() if re.fullmatch(r"/dev/video[0-9]+", line.strip())}
-    candidates = [d for d in found if d["path"] in paths]
+    # The infrared candidates are capture_device's (grey-family formats
+    # only), the same rule list and ordinary use. This is candidacy, not
+    # proof of infrared sensitivity or successful face authentication.
+    candidates = [d for d in found if d["candidate"]]
     print(f"Infrared candidates: {len(candidates)}", flush=True)
     good = []
     current = resolve_device(configured_device(), candidates)

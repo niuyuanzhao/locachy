@@ -99,6 +99,36 @@ int main(void)
     check(key_action('c', KEYS_META), ACT_NONE, "Super+letter is the desktop's");
     check(key_action(C('c'), KEYS_CTRL | KEYS_ALT), ACT_NONE, "Ctrl+Alt+letter is no action");
     check(key_action('e', KEYS_ALTGR), ACT_NONE, "AltGr types");
+    /* The one keysym-to-key mapping every transport uses (evdev, window, terminal) */
+    check(keys_sym_to_key(0x5b, 0, KEYS_CTRL), 27, "Ctrl+[ (bracketleft) is Esc's 27");
+    check(key_action(keys_sym_to_key(0x5b, 0, KEYS_CTRL), KEYS_CTRL), ACT_CANCEL, "so Ctrl+[ cancels as Esc does");
+    check(keys_sym_to_key(0x5c, 0, KEYS_CTRL), 0x1c, "Ctrl+\\ is its control character");
+    check(keys_sym_to_key('a', 0, KEYS_CTRL | KEYS_ALT), 1, "Ctrl+Alt+a: the control character (Alt beside it)");
+    check(keys_sym_to_key('A', 0, KEYS_CTRL | KEYS_SHIFT), 1, "Ctrl+Shift+A: the same control character");
+    check(keys_sym_to_key('&', 2, KEYS_CTRL), K_CTRL_0 + 1, "Ctrl with the first digit key types K_CTRL_0+1 (AZERTY's &)");
+    check(keys_sym_to_key('7', 0, KEYS_CTRL), K_CTRL_0 + 7, "Ctrl+7 by keysym where no evdev code is known");
+    check(keys_sym_to_key('7', 0, KEYS_CTRL | KEYS_SHIFT), 0, "Ctrl+Shift+7 is no K_CTRL_0 key");
+    check(keys_sym_to_key(0xff1b, 0, 0), 27, "Escape");
+    check(keys_sym_to_key(0xff8d, 0, 0), '\n', "KP_Enter is Return's");
+    check(keys_sym_to_key(0xfe20, 0, KEYS_SHIFT), '\t', "ISO_Left_Tab is Tab's");
+    check(keys_sym_to_key(0xff9c, 0, 0), K_EOL, "KP_End is End's");
+    check(keys_sym_to_key(0xffc9, 0, 0), K_F1 + 11, "F12");
+    check(keys_sym_to_key('q', 0, 0), 0, "q alone is typed, not a key of the mapping");
+    check(keys_sym_to_key(0x10000e4, 0, KEYS_CTRL), 0, "Ctrl with a letter beyond ASCII has no control character");
+    /* Meta is Alt's modifier: xkeyboard-config's pc maps Meta_L/Meta_R on Mod1 */
+    check(keys_sym_modifier(0xffe7), KEYS_ALT, "Meta_L is Alt (Mod1), as xkeyboard-config maps it");
+    check(keys_sym_modifier(0xffeb), KEYS_META, "Super_L is Super");
+    check(keys_sym_modifier(0xfe03), KEYS_ALTGR, "ISO_Level3_Shift is AltGr");
+    check(keys_sym_modifier(0xffe5), KEYS_CAPS, "Caps_Lock is the lock");
+    check(keys_sym_is_modifier(0xff7f) && keys_sym_is_modifier(0xfe11) && !keys_sym_is_modifier(0xff1b), 1,
+          "Num_Lock and ISO_Level5_Shift never stand alone; Escape does");
+    /* The system's keys, by name, not by the numeric order of K_* */
+    check(key_action_is_system(K_ACT_SEARCH) && key_action_is_system(K_BRI_DOWN) && key_action_is_system(K_ACT_HOME),
+          1, "home, search and brightness are the system's");
+    check(key_action_is_system(K_CTRL_SPACE) || key_action_is_system(K_ACT_IME_CN) || key_action_is_system('q'), 0,
+          "the input method's keys and characters are not");
+    check(key_action_is_bound(K_ACT_IME_WIDTH) && key_action_is_bound(K_VOL_UP) && !key_action_is_bound(K_DEL), 1,
+          "every key_* binding is bound; Delete is not");
     puts(failed ? "FAIL key actions" : "PASS key actions: one table for every program");
     return failed;
 }

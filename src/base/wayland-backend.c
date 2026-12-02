@@ -31,6 +31,7 @@
 #include <xkbcommon/xkbcommon-compose.h>
 
 #include "internal.h"
+#define WL_BACKEND_IMPLEMENTATION
 #include "include/wayland-backend.h"
 /* The data device is part of every window build: its functions are needed
  * here (strong references), so a build without wayland-data.o fails to link
@@ -69,9 +70,7 @@ struct buffer {
 };
 
 struct key {
-    int key, mods;
-    uint32_t code;
-    uint8_t is_repeat;
+    struct key_queued q; /* first: keys_purge_repeats */
     char text[64], name[64];
 };
 
@@ -138,22 +137,19 @@ static struct {
 static struct key keyq[KEYS], last_key;
 static int khead, klen;
 
-struct wl_display *wl_backend_display(void) { return w.display; }
-struct wl_seat *wl_backend_seat(void) { return w.seat; }
-struct wl_surface *wl_backend_surface(void) { return w.surface; }
 uint32_t wl_backend_keyboard_serial(void) { return w.keyboard_serial; }
 uint32_t wl_backend_button_serial(void) { return w.button_serial; }
 uint32_t wl_backend_press_serial(void) { return w.press_serial; }
 int wl_backend_keyboard_focused(void) { return w.keyboard_focused; }
 unsigned wl_backend_keyboard_focus_generation(void) { return w.keyboard_focus_generation; }
-int wl_backend_active(void) { return w.display != NULL && w.configured; }
+int wl_backend_window(void) { return w.display != NULL && w.configured; }
 int wl_backend_theme_changed(void)
 {
     if (!w.theme_dirty) return 0;
     w.theme_dirty = 0;
     return 1;
 }
-int wl_backend_modifiers(void) { return w.use_key_mods ? last_key.mods : w.mods; }
+int wl_backend_modifiers(void) { return w.use_key_mods ? last_key.q.mods : w.mods; }
 void wl_backend_live_modifiers(void) { w.use_key_mods = 0; }
 const char *wl_backend_text(void) { return last_key.text; }
 const char *wl_backend_key_name(void) { return last_key.name; }
@@ -167,16 +163,16 @@ int wl_backend_next_key(void)
         khead = (khead + 1) % KEYS;
         klen--;
         /* K_CLOSE is a window request, not a keyboard event. */
-        if (last_key.key == K_CLOSE || !base_raw_exclusive || !base_raw_exclusive()) break;
-        last_key.key = 0;
+        if (last_key.q.key == K_CLOSE || !base_raw_exclusive || !base_raw_exclusive()) break;
+        last_key.q.key = 0;
     }
-    if (!last_key.key) return 0;
+    if (!last_key.q.key) return 0;
     w.use_key_mods = 1;
-    if (last_key.key == K_CLOSE) {
+    if (last_key.q.key == K_CLOSE) {
         w.close_state = CLOSE_READ;
         w.close_read_at = monotonic();
     }
-    return last_key.key;
+    return last_key.q.key;
 }
 
 void wl_backend_close_kept(void)
@@ -195,13 +191,6 @@ int wl_backend_decoration(void)
 }
 
 /* ---- the keyboard ---- */
-
-static int modifier_sym(xkb_keysym_t sym)
-{
-    return (sym >= XKB_KEY_Shift_L && sym <= XKB_KEY_Hyper_R) ||
-           (sym >= XKB_KEY_ISO_Lock && sym <= XKB_KEY_ISO_Level5_Lock) ||
-           sym == XKB_KEY_Mode_switch || sym == XKB_KEY_Num_Lock;
-}
 
 /* The name a binding gives it, as keys_last_name has them: Space, Enter,
  * Tab, a letter or digit in capitals, else the keysym's. */
@@ -223,48 +212,11 @@ static void put_key(int key, const char *text, xkb_keysym_t sym, uint32_t code, 
         klen--;
     }
     struct key *k = &keyq[(khead + klen++) % KEYS];
-    k->key = key;
-    k->mods = w.mods;
-    k->code = code;
-    k->is_repeat = is_repeat ? 1 : 0;
+    k->q = (struct key_queued){ .key = key, .mods = w.mods, .code = code, .repeat = is_repeat ? 1 : 0 };
     snprintf(k->text, sizeof k->text, "%s", text ? text : "");
     if (sym != XKB_KEY_NoSymbol) key_name(sym, k->name, sizeof k->name);
     else k->name[0] = '\0';
     w.events++;
-}
-
-static void purge_repeats(uint32_t code)
-{
-    int kept = 0;
-    for (int i = 0; i < klen; i++) {
-        struct key item = keyq[(khead + i) % KEYS];
-        if (item.is_repeat && item.code == code) continue;
-        keyq[(khead + kept++) % KEYS] = item;
-    }
-    klen = kept;
-}
-
-/* The keys that are not text, as keys.c's translate gives them. */
-static int special_key(xkb_keysym_t sym)
-{
-    switch (sym) {
-    case XKB_KEY_Escape: return 27;
-    case XKB_KEY_Return: case XKB_KEY_KP_Enter: return '\n';
-    case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return '\t';
-    case XKB_KEY_BackSpace: return '\b';
-    case XKB_KEY_Up: case XKB_KEY_KP_Up: return K_UP;
-    case XKB_KEY_Down: case XKB_KEY_KP_Down: return K_DOWN;
-    case XKB_KEY_Left: case XKB_KEY_KP_Left: return K_LEFT;
-    case XKB_KEY_Right: case XKB_KEY_KP_Right: return K_RIGHT;
-    case XKB_KEY_Prior: case XKB_KEY_KP_Prior: return K_PGUP;
-    case XKB_KEY_Next: case XKB_KEY_KP_Next: return K_PGDN;
-    case XKB_KEY_Home: case XKB_KEY_KP_Home: return K_BOL;
-    case XKB_KEY_End: case XKB_KEY_KP_End: return K_EOL;
-    case XKB_KEY_Delete: case XKB_KEY_KP_Delete: return K_DEL;
-    case XKB_KEY_Insert: case XKB_KEY_KP_Insert: return K_INS;
-    }
-    if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) return K_F1 + (int)(sym - XKB_KEY_F1);
-    return 0;
 }
 
 /* base_raw_emit derives momentary modifiers from the keys held in the raw
@@ -277,7 +229,7 @@ static void raw_key(uint32_t code, xkb_keysym_t sym, uint32_t state, int local)
     int caps = xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0;
     int num = xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_NUM, XKB_STATE_MODS_LOCKED) > 0;
     uint32_t locks = (caps ? 1u : 0u) | (num ? 2u : 0u);
-    uint32_t mods = (caps ? KEYS_CAPS : 0u) | (num ? 64u : 0u) |
+    uint32_t mods = (caps ? KEYS_CAPS : 0u) | (num ? KEYS_NUM : 0u) |
                     (xkb_state_mod_name_is_active(w.state, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0 ?
                      (uint32_t)KEYS_ALTGR : 0u);
     base_raw_emit(BASE_RAW_WAYLAND_DEVICE, code, sym, mods, locks, state, local);
@@ -288,21 +240,11 @@ static void key_pressed(uint32_t code, int is_repeat)
     if (!w.state || (base_raw_exclusive && base_raw_exclusive())) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(w.state, code + 8);
     if (sym == XKB_KEY_NoSymbol) return;
-    int ctrl = w.mods & KEYS_CTRL, alt = w.mods & KEYS_ALT, meta = w.mods & KEYS_META, shift = w.mods & KEYS_SHIFT;
-    int bare = !ctrl && !alt && !meta;
-    int special = special_key(sym);
-    if (special) {
+    int bare = !(w.mods & (KEYS_CTRL | KEYS_ALT | KEYS_META));
+    int key = keys_sym_to_key(sym, (int)code, w.mods); /* as keys.c's evdev keys and the terminal's */
+    if (key) {
         if (w.compose) xkb_compose_state_reset(w.compose);
-        put_key(special, "", sym, code, is_repeat);
-        return;
-    }
-    if (ctrl && !alt && !shift && sym >= XKB_KEY_0 && sym <= XKB_KEY_9) {
-        put_key(K_CTRL_0 + (int)(sym - XKB_KEY_0), "", sym, code, is_repeat);
-        return;
-    }
-    uint32_t c = xkb_keysym_to_utf32(sym);
-    if (ctrl && (((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || (c >= '[' && c <= '_'))) {
-        put_key((int)(c & 0x1F), "", sym, code, is_repeat);
+        put_key(key, "", sym, code, is_repeat);
         return;
     }
     char text[64] = "";
@@ -327,7 +269,7 @@ static void key_pressed(uint32_t code, int is_repeat)
         put_key(first, text, sym, code, is_repeat);
     } else if (first >= 0x80 && bare) {
         put_key(K_TEXT, text, sym, code, is_repeat);
-    } else if (!first && w.name_keys && !modifier_sym(sym)) {
+    } else if (!first && w.name_keys && !keys_sym_is_modifier(sym)) {
         put_key(K_NAMED, "", sym, code, is_repeat);
     }
 }
@@ -394,18 +336,6 @@ static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial, 
     keyboard_unfocus();
 }
 
-static int modifier_role(xkb_keysym_t sym)
-{
-    switch (sym) {
-    case XKB_KEY_Shift_L: case XKB_KEY_Shift_R: return KEYS_SHIFT;
-    case XKB_KEY_Control_L: case XKB_KEY_Control_R: return KEYS_CTRL;
-    case XKB_KEY_Alt_L: case XKB_KEY_Alt_R: return KEYS_ALT;
-    case XKB_KEY_Meta_L: case XKB_KEY_Meta_R:
-    case XKB_KEY_Super_L: case XKB_KEY_Super_R: return KEYS_META;
-    default: return 0;
-    }
-}
-
 static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t code,
                          uint32_t pressed)
 {
@@ -418,18 +348,17 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         if (down && !(base_raw_exclusive && base_raw_exclusive())) {
             /* Modifiers arrive after the key; include the pressed key's
              * modifier role for local modifier-only bindings. */
-            int held = w.mods | modifier_role(sym);
+            int held = w.mods | keys_sym_modifier(sym);
             int action = keys_match_action((int)code, !!(held & KEYS_CTRL), !!(held & KEYS_ALT),
                                            !!(held & KEYS_SHIFT), !!(held & KEYS_META));
-            local = action == K_ACT_HOME || action == K_ACT_LOCK || action == K_ACT_SEARCH ||
-                    (action >= K_VOL_UP && action <= K_BRI_DOWN);
+            local = key_action_is_system(action);
         }
         raw_key(code, sym, (uint32_t)down, local);
         w.events++;
     }
     if (pressed != WL_KEYBOARD_KEY_STATE_PRESSED) {
         if (code == w.repeat_code) stop_repeat();
-        purge_repeats(code);
+        klen = keys_purge_repeats(keyq, sizeof keyq[0], KEYS, khead, klen, code);
         return;
     }
     key_pressed(code, 0);
@@ -1244,6 +1173,10 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
             w.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
         zwlr_layer_surface_v1_add_listener(w.layer_surface, &layer_surface_listener, NULL);
     } else {
+        if (w.floating) {
+            say("window: LOCACHY_WINDOW_FLOATING=1, but the compositor has no zwlr_layer_shell_v1: "
+                "an ordinary window with the compositor's frame instead of an overlay");
+        }
         w.xdg_surface = xdg_wm_base_get_xdg_surface(w.wm_base, w.surface);
         xdg_surface_add_listener(w.xdg_surface, &surface_listener, NULL);
         w.toplevel = xdg_surface_get_toplevel(w.xdg_surface);
@@ -1254,9 +1187,7 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
         if (w.decorations) {
             w.decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(w.decorations, w.toplevel);
             zxdg_toplevel_decoration_v1_add_listener(w.decoration, &decoration_listener, NULL);
-            zxdg_toplevel_decoration_v1_set_mode(
-                w.decoration, w.floating ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
-                                         : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+            zxdg_toplevel_decoration_v1_set_mode(w.decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
         }
         xdg_toplevel_set_title(w.toplevel, title && *title ? title : "LOCachy");
         xdg_toplevel_set_app_id(w.toplevel, app_id && *app_id ? app_id : "locachy");

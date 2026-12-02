@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
 """locachy-gpu-power: machine-profile dGPU power control and nvidia-powerd wiring.
 
-Applies machine-specific GPU power control declared by the active machine
-profile (e.g. gpu_power_method="hp-omen-wmi" on HP OMEN 17-ck1xxx board 8A1A)
-and manages NVIDIA Dynamic Boost (service_nvidia_powerd) cleanly under LOCachy's
-process 1 without resident polling daemons.
-
 Commands:
   locachy-gpu-power status [--json]
-  locachy-gpu-power apply [auto|full|ctgp|stock|eco]
+  locachy-gpu-power apply [auto|MODE]
   locachy-gpu-power nvidia-powerd on|off
   locachy-gpu-power remove
 """
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -25,105 +19,225 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
-MODES = ("auto", "full", "ctgp", "stock", "eco")
+import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
+
+METHODS = ("module",)
 MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
-
-OMEN_MODLOAD_NAME = "50-locachy-hp-omen-gpu.conf"
-OMEN_MODPROBE_NAME = "50-locachy-hp-omen-gpu.conf"
-OMEN_DKMS_NAME = "hp-omen-gpu"
-OMEN_DKMS_VER = "1.0"
-NVIDIA_POWERD_BIN = "/usr/bin/nvidia-powerd"
-
-# (ctgp, ppab, dstate) tuples matching hp_omen_gpu.c module parameters.
-OMEN_MODE_PARAMS = {
-    "full": (1, 1, 1),   # cTGP 150 W + PPAB Dynamic Boost (+25 W -> 175 W), D1 100%
-    "ctgp": (1, 0, 1),   # cTGP 150 W fixed, D1 100%
-    "stock": (0, 0, 1),  # Factory 115 W, D1 100%
-    "eco": (0, 0, 2),    # Factory TGP, D2 50%
+MODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}=[A-Za-z0-9_.,:+-]{1,128}$")
+LABEL_RE = re.compile(r"^[ -~]{0,80}$")
+PROFILE_KEYS = ("performance", "balanced", "power")
+SUPPLY_KEYS = ("ac", "battery")
+DKMS_KEYS = {
+    "PACKAGE_NAME": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"),
+    "PACKAGE_VERSION": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}$"),
+    "BUILT_MODULE_NAME[0]": re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,54}$"),
 }
-
-
-def env_path(var, default):
-    val = os.environ.get(var, "").strip()
-    return Path(val) if val else Path(default)
+MANAGED_HEADER = "# Managed by locachy-gpu-power"
+NVIDIA_POWERD_BIN = "/usr/bin/nvidia-powerd"
 
 
 def root_path():
-    return env_path("LOCACHY_GPU_POWER_ROOT", "/")
+    return lsys.env_path("LOCACHY_GPU_POWER_ROOT", "/")
 
 
-def rc_path():
-    return env_path("LOCACHY_GPU_POWER_RC", root_path() / "etc/locachy/rc.conf")
+def state_path():
+    return lsys.env_path("LOCACHY_GPU_POWER_STATE", root_path() / "var/lib/locachy/gpu-power.json")
 
 
-def machines_dir():
-    return env_path("LOCACHY_MACHINES_DIR", root_path() / "usr/local/share/locachy/machines")
-
-
-def driver_source_dir():
-    default = machines_dir() / "hp-omen-gpu"
-    return env_path("LOCACHY_HP_OMEN_DRIVER_SRC", default)
-
-
-def pkg_cmd_path():
-    return os.environ.get("LOCACHY_GPU_POWER_PKG", "/usr/local/bin/locachy-pkg")
-
-
-def read_rc_file_value(path, key):
-    if not path.is_file():
-        return ""
-    found = ""
-    pat = re.compile(rf"^\s*{re.escape(key)}=\"([^\"]*)\"\s*(?:#.*)?$")
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        m = pat.match(line)
-        if m:
-            found = m.group(1)
-    return found
+def dry_run():
+    return os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") == "1"
 
 
 def read_rc_layered(key):
-    rc = rc_path()
-    direct = read_rc_file_value(rc, key)
-    if direct != "":
-        return direct
-    mach = read_rc_file_value(rc, "machine")
-    if mach and MACHINE_RE.fullmatch(mach):
-        return read_rc_file_value(machines_dir() / f"{mach}.conf", key)
-    return ""
+    return lsys.read_rc_layered(key, root=root_path())
 
 
 def write_rc_key(key, value):
-    rc = rc_path()
-    rc.parent.mkdir(parents=True, exist_ok=True)
-    lines = rc.read_text(encoding="utf-8", errors="replace").splitlines() if rc.is_file() else []
-    pat = re.compile(rf"^\s*{re.escape(key)}=")
-    out = []
-    replaced = False
-    for line in lines:
-        if pat.match(line):
-            if value is not None and not replaced:
-                out.append(f'{key}="{value}"')
-                replaced = True
+    lsys.write_rc_key(key, value, root=root_path())
+
+
+def norm_module(name):
+    return name.replace("-", "_")
+
+
+def read_applied_state():
+    """Return {'module', 'package', 'unloaded_module', 'unload_error'} or None when absent."""
+    sp = state_path()
+    try:
+        st = os.lstat(sp)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"cannot read applied GPU power state {sp}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"applied GPU power state {sp} is not a regular file")
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"unreadable applied GPU power state {sp}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unreadable applied GPU power state {sp}: expected JSON object")
+    mod, pkg = data.get("module"), data.get("package")
+    umod, err = data.get("unloaded_module", ""), data.get("unload_error", "")
+    checks = (
+        (not isinstance(mod, str) or (mod and not DKMS_KEYS["BUILT_MODULE_NAME[0]"].fullmatch(mod)), f"invalid module {mod!r}"),
+        (not isinstance(pkg, str) or (pkg and not DKMS_KEYS["PACKAGE_NAME"].fullmatch(pkg)), f"invalid package {pkg!r}"),
+        (bool(mod) != bool(pkg), "module and package go together"),
+        (not isinstance(umod, str) or (umod and not DKMS_KEYS["BUILT_MODULE_NAME[0]"].fullmatch(umod)), f"invalid unloaded_module {umod!r}"),
+        (not mod and not umod, "no module recorded"),
+        (not isinstance(err, str), "invalid unload_error"),
+    )
+    for bad, msg in checks:
+        if bad:
+            raise RuntimeError(f"unreadable applied GPU power state {sp}: {msg}")
+    return {"module": mod, "package": pkg, "unloaded_module": umod, "unload_error": err}
+
+
+def write_applied_state(module, package, unload_error="", unloaded_module=""):
+    sp = state_path()
+    record = {"module": module, "package": package}
+    if unload_error:
+        record["unload_error"] = unload_error
+    if unloaded_module:
+        record["unloaded_module"] = unloaded_module
+    locachy_config.write_json_atomic(sp, record, mode=0o644)
+    if sp.is_file():
+        os.chmod(sp, 0o644)
+
+
+def remove_applied_state():
+    sp = state_path()
+    if sp.parent.is_dir():
+        locachy_config.remove(os.path.abspath(sp))
+
+
+def read_dkms_conf(path):
+    """PACKAGE_NAME, PACKAGE_VERSION and BUILT_MODULE_NAME[0] of a dkms.conf (read, never sourced)."""
+    found = {}
+    for number, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        key, sep, value = raw.strip().partition("=")
+        if not sep or key not in DKMS_KEYS:
             continue
-        out.append(line)
-    if value is not None and not replaced:
-        out.append(f'{key}="{value}"')
-    tmp = rc.with_name(rc.name + f".tmp.{os.getpid()}")
-    tmp.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, rc)
+        plain = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+        if not DKMS_KEYS[key].fullmatch(plain):
+            raise RuntimeError(f"{path}:{number}: {key} is not a plain value: {value!r}")
+        if key in found:
+            raise RuntimeError(f"{path}:{number}: {key} is set twice")
+        found[key] = plain
+    missing = [k for k in DKMS_KEYS if k not in found]
+    if missing:
+        raise RuntimeError(f"{path}: {', '.join(missing)} missing")
+    return found
+
+
+def load_driver():
+    method = read_rc_layered("gpu_power_method")
+    if not method:
+        return None
+    if method not in METHODS:
+        raise RuntimeError(f"unknown gpu_power_method {method!r} (known: {', '.join(METHODS)})")
+    name = read_rc_layered("gpu_power_driver")
+    mdir = lsys.machines_dir(root_path())
+    if not MACHINE_RE.fullmatch(name):
+        raise RuntimeError(f"gpu_power_driver {name!r} is not a driver package name under {mdir}")
+    pkg_dir = mdir / name
+    conf = pkg_dir / "dkms.conf"
+    if not conf.is_file():
+        raise RuntimeError(f"driver package {pkg_dir} has no dkms.conf")
+    dkms = read_dkms_conf(conf)
+    return {
+        "method": method, "driver": name, "dir": pkg_dir,
+        "package": dkms["PACKAGE_NAME"], "version": dkms["PACKAGE_VERSION"],
+        "module": dkms["BUILT_MODULE_NAME[0]"],
+    }
+
+
+def parse_params(mode, text):
+    tokens = text.split()
+    if not tokens:
+        raise RuntimeError(f"gpu_power_params_{mode} is missing or empty")
+    seen = set()
+    for tok in tokens:
+        if not PARAM_RE.fullmatch(tok):
+            raise RuntimeError(f"gpu_power_params_{mode}: {tok!r} is not name=value "
+                               "(name: letters, digits, _; value: letters, digits, _ . , : + -)")
+        name = tok.split("=", 1)[0]
+        if name in seen:
+            raise RuntimeError(f"gpu_power_params_{mode}: {name} is given twice")
+        seen.add(name)
+    return tokens
+
+
+def parse_auto(text, names):
+    known = PROFILE_KEYS + SUPPLY_KEYS
+    mapping = {}
+    for tok in text.split():
+        key, sep, target = tok.partition("=")
+        if not sep or key not in known:
+            raise RuntimeError(f"gpu_power_auto: {tok!r} is not KEY=MODE with KEY one of {', '.join(known)}")
+        if key in mapping:
+            raise RuntimeError(f"gpu_power_auto: {key} is given twice")
+        if target not in names:
+            raise RuntimeError(f"gpu_power_auto: {tok}: {target!r} is not one of gpu_power_modes ({' '.join(names)})")
+        mapping[key] = target
+    for key in SUPPLY_KEYS:
+        if key not in mapping:
+            raise RuntimeError(f"gpu_power_auto has no {key}= (what auto is on {'AC' if key == 'ac' else 'battery'})")
+    return mapping
+
+
+def load_profile():
+    prof = load_driver()
+    if prof is None:
+        return None
+    names = read_rc_layered("gpu_power_modes").split()
+    if not names:
+        raise RuntimeError("gpu_power_modes is empty")
+    modes = []
+    for name in names:
+        if not MODE_RE.fullmatch(name) or name == "auto":
+            raise RuntimeError(f"gpu_power_modes: {name!r} is not a mode name (a-z, 0-9, _; not auto)")
+        if any(m["name"] == name for m in modes):
+            raise RuntimeError(f"gpu_power_modes: {name} is given twice")
+        label = read_rc_layered(f"gpu_power_label_{name}")
+        if not LABEL_RE.fullmatch(label):
+            raise RuntimeError(f"gpu_power_label_{name} is not printable ASCII of at most 80 characters")
+        params = parse_params(name, read_rc_layered(f"gpu_power_params_{name}"))
+        modes.append({"name": name, "label": label, "params": " ".join(params)})
+    prof["modes"] = modes
+    prof["auto"] = parse_auto(read_rc_layered("gpu_power_auto"), names)
+    return prof
+
+
+def resolve_effective_mode(prof, mode, power_profile=None, ac=None):
+    names = [m["name"] for m in prof["modes"]]
+    if mode != "auto" and mode not in names:
+        raise RuntimeError(f"gpu_power_mode {mode!r} is not offered by this machine (offered: auto {' '.join(names)})")
+    if mode != "auto":
+        return mode
+    pp = power_profile if power_profile is not None else (read_rc_layered("power_profile") or "auto")
+    if pp in PROFILE_KEYS and pp in prof["auto"]:
+        return prof["auto"][pp]
+    is_ac = on_ac_power() if ac is None else bool(ac)
+    return prof["auto"]["ac" if is_ac else "battery"]
+
+
+def mode_params(prof, mode):
+    return next(m["params"] for m in prof["modes"] if m["name"] == mode).split()
 
 
 def on_ac_power():
-    ps_dir = env_path("LOCACHY_GPU_POWER_SYS_PS", "/sys/class/power_supply")
+    ps_dir = lsys.env_path("LOCACHY_GPU_POWER_SYS_PS", "/sys/class/power_supply")
     if not ps_dir.is_dir():
         return True
     saw_mains = False
     for entry in sorted(ps_dir.iterdir()):
         try:
-            kind = (entry / "type").read_text(encoding="utf-8").strip()
-            if kind == "Mains":
+            if (entry / "type").read_text(encoding="utf-8").strip() == "Mains":
                 saw_mains = True
                 if (entry / "online").read_text(encoding="utf-8").strip() == "1":
                     return True
@@ -132,192 +246,228 @@ def on_ac_power():
     return not saw_mains
 
 
-def resolve_effective_mode(mode, power_profile=None, ac=None):
-    if mode not in MODES:
-        raise ValueError(f"invalid gpu_power_mode: {mode!r} (expected one of {', '.join(MODES)})")
-    if mode != "auto":
-        return mode
-    prof = power_profile if power_profile is not None else (read_rc_layered("power_profile") or "auto")
-    if prof == "performance":
-        return "full"
-    if prof == "balanced":
-        return "ctgp"
-    if prof == "power":
-        return "eco"
-    is_ac = on_ac_power() if ac is None else bool(ac)
-    return "ctgp" if is_ac else "stock"
-
-
 def sync_nvidia_powerd_service(enable):
-    bin_path = root_path() / NVIDIA_POWERD_BIN.lstrip("/")
-    available = bin_path.is_file()
+    available = (root_path() / NVIDIA_POWERD_BIN.lstrip("/")).is_file()
     write_rc_key("nvidia_powerd", "1" if enable else "0")
-    if enable and available:
-        write_rc_key("service_nvidia_powerd", NVIDIA_POWERD_BIN)
-    else:
-        write_rc_key("service_nvidia_powerd", None)
-    if os.environ.get("LOCACHY_GPU_POWER_NO_SIGNAL") != "1":
+    write_rc_key("service_nvidia_powerd", NVIDIA_POWERD_BIN if (enable and available) else None)
+    if os.environ.get("LOCACHY_GPU_POWER_NO_SIGNAL") != "1" and os.geteuid() == 0:
         try:
-            if os.geteuid() == 0:
-                os.kill(1, signal.SIGHUP)
+            os.kill(1, signal.SIGHUP)
         except OSError:
             pass
     return available
 
 
-DOMAIN_LOCK_PATH = "/run/locachy/pkg.lock"
+def dkms_source_dir(prof):
+    return root_path() / "usr/src" / f"{prof['package']}-{prof['version']}"
 
 
-def inherited_domain_fds():
-    """Return any non-CLOEXEC inherited fd referring to LOCachy's package domain lock."""
-    try:
-        want = os.stat(DOMAIN_LOCK_PATH)
-    except OSError:
-        return ()
-    found = []
-    try:
-        names = os.listdir("/proc/self/fd")
-    except OSError:
-        return ()
-    for name in names:
-        try:
-            fd = int(name)
-            if fd <= 2 or fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC:
+def copy_package(src, dst):
+    if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+        raise RuntimeError(f"{dst} is not a directory")
+    if dst.is_dir():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+    os.chmod(dst, 0o755)
+    for dirpath, dirnames, filenames in os.walk(src):
+        here = Path(dirpath)
+        into = dst / here.relative_to(src)
+        for name in list(dirnames):
+            if (here / name).is_symlink():
+                print(f"locachy-gpu-power: {here / name}: a symlink, left out", flush=True)
+                dirnames.remove(name)
                 continue
-            got = os.fstat(fd)
-        except (OSError, ValueError):
-            continue
-        if stat.S_ISREG(got.st_mode) and (got.st_dev, got.st_ino) == (want.st_dev, want.st_ino):
-            found.append(fd)
-    return tuple(found)
+            (into / name).mkdir()
+            os.chmod(into / name, 0o755)
+        for name in filenames:
+            if not stat.S_ISREG(os.lstat(here / name).st_mode):
+                print(f"locachy-gpu-power: {here / name}: not a regular file, left out", flush=True)
+                continue
+            shutil.copyfile(here / name, into / name, follow_symlinks=False)
+            os.chmod(into / name, 0o644)
 
 
-def run_cmd(cmd, check=True, **kwargs):
-    print("+", " ".join(str(c) for c in cmd), flush=True)
-    return subprocess.run(cmd, check=check, **kwargs)
-
-
-def run_domain_cmd(cmd, check=True):
-    fds = inherited_domain_fds()
-    if fds:
-        return run_cmd(cmd, check=check, pass_fds=fds)
-    return run_cmd(cmd, check=check)
-
-
-def ensure_omen_dkms():
-    src = driver_source_dir()
-    if not (src / "hp_omen_gpu.c").is_file():
-        raise RuntimeError(f"hp-omen-gpu driver source missing at {src}")
-    dst = root_path() / f"usr/src/{OMEN_DKMS_NAME}-{OMEN_DKMS_VER}"
-    dst.mkdir(parents=True, exist_ok=True)
-    for name in ("hp_omen_gpu.c", "Makefile", "dkms.conf"):
-        shutil.copyfile(src / name, dst / name)
-        os.chmod(dst / name, 0o644)
-    if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") == "1":
+def ensure_dkms(prof):
+    copy_package(prof["dir"], dkms_source_dir(prof))
+    if dry_run():
         return
-    pkg = pkg_cmd_path()
+    pkg = lsys.env_str("LOCACHY_GPU_POWER_PKG", "/usr/local/bin/locachy-pkg")
     if os.path.exists(pkg):
-        run_domain_cmd([pkg, "kernel", "headers", "on"])
+        lsys.run_domain_cmd([pkg, "kernel", "headers", "on"])
         if shutil.which("dkms") is None:
-            run_domain_cmd([pkg, "install", "dkms"])
+            lsys.run_domain_cmd([pkg, "install", "dkms"])
     kver = os.uname().release
-    st = subprocess.run(["dkms", "status", f"{OMEN_DKMS_NAME}/{OMEN_DKMS_VER}", "-k", kver],
-                        capture_output=True, text=True)
+    ref = f"{prof['package']}/{prof['version']}"
+    st = subprocess.run(["dkms", "status", ref, "-k", kver], capture_output=True, text=True)
     if "installed" not in (st.stdout or ""):
-        run_cmd(["dkms", "add", f"{OMEN_DKMS_NAME}/{OMEN_DKMS_VER}"], check=False)
-        run_cmd(["dkms", "build", f"{OMEN_DKMS_NAME}/{OMEN_DKMS_VER}", "-k", kver])
-        run_cmd(["dkms", "install", f"{OMEN_DKMS_NAME}/{OMEN_DKMS_VER}", "-k", kver])
+        lsys.run_cmd(["dkms", "add", ref], check=False)
+        lsys.run_cmd(["dkms", "build", ref, "-k", kver])
+        lsys.run_cmd(["dkms", "install", ref, "-k", kver])
 
 
-def write_omen_dropins(ctgp, ppab, dstate):
+def dropin_paths(prof):
     root = root_path()
-    ml = root / "etc/modules-load.d" / OMEN_MODLOAD_NAME
-    mp = root / "etc/modprobe.d" / OMEN_MODPROBE_NAME
-    ml.parent.mkdir(parents=True, exist_ok=True)
-    mp.parent.mkdir(parents=True, exist_ok=True)
-    ml.write_text("# Managed by locachy-gpu-power\nhp_omen_gpu\n", encoding="utf-8")
-    mp.write_text(
-        "# Managed by locachy-gpu-power: HP OMEN BIOS dGPU power modes\n"
-        f"options hp_omen_gpu ctgp={ctgp} ppab={ppab} dstate={dstate}\n",
-        encoding="utf-8",
-    )
-    os.chmod(ml, 0o644)
-    os.chmod(mp, 0o644)
+    name = f"50-locachy-{prof['package']}.conf"
+    return root / "etc/modules-load.d" / name, root / "etc/modprobe.d" / name
 
 
-def remove_omen_dropins():
+def remove_managed_dropins(keep=()):
     root = root_path()
-    for p in (root / "etc/modules-load.d" / OMEN_MODLOAD_NAME,
-              root / "etc/modprobe.d" / OMEN_MODPROBE_NAME):
-        try:
-            p.unlink()
-        except FileNotFoundError:
-            pass
+    for sub in ("etc/modules-load.d", "etc/modprobe.d"):
+        d = root / sub
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.conf")):
+            if p in keep or p.is_symlink() or not p.is_file():
+                continue
+            try:
+                with p.open(encoding="utf-8", errors="replace") as f:
+                    first = f.readline().rstrip("\n")
+            except OSError:
+                continue
+            if first == MANAGED_HEADER or first.startswith(MANAGED_HEADER + ":"):
+                locachy_config.write_dropin(p, None)
+                print(f"locachy-gpu-power: removed {p}", flush=True)
 
 
-def apply_omen_live(ctgp, ppab, dstate):
-    if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") == "1":
-        return
-    run_cmd(["modprobe", "-r", "hp_omen_gpu"], check=False)
-    run_cmd(["modprobe", "hp_omen_gpu", f"ctgp={ctgp}", f"ppab={ppab}", f"dstate={dstate}"])
+def write_dropins(prof, params):
+    ml, mp = dropin_paths(prof)
+    locachy_config.write_dropin(ml, f"{MANAGED_HEADER}\n{prof['module']}\n")
+    locachy_config.write_dropin(mp, f"{MANAGED_HEADER}\noptions {prof['module']} {' '.join(params)}\n")
+    remove_managed_dropins(keep=(ml, mp))
+
+
+def module_loaded(module):
+    return (lsys.env_path("LOCACHY_GPU_POWER_SYS_MODULE", "/sys/module") / norm_module(module)).is_dir()
+
+
+def switch_out(prev, new_module):
+    """Unload the previously applied module when it differs from new_module."""
+    if not prev or not prev["module"]:
+        return ""
+    mod, pkg = prev["module"], prev["package"]
+    if (new_module and norm_module(mod) == norm_module(new_module)) or not module_loaded(mod):
+        return ""
+    if dry_run() and not os.environ.get("LOCACHY_GPU_POWER_RMMOD"):
+        print(f"locachy-gpu-power: dry-run: would unload previously applied module {mod} (package {pkg})", flush=True)
+        return mod
+    rmmod = lsys.env_str("LOCACHY_GPU_POWER_RMMOD", "rmmod")
+    print("+", rmmod, mod, flush=True)
+    try:
+        res = subprocess.run([rmmod, mod], capture_output=True, text=True)
+    except OSError as exc:
+        reason = f"could not unload previously applied module {mod} (package {pkg}): {exc}"
+    else:
+        if res.returncode == 0:
+            print(f"locachy-gpu-power: unloaded previously applied module {mod} (package {pkg})", flush=True)
+            return mod
+        detail = (res.stderr or res.stdout or "").strip() or f"rmmod exited {res.returncode}"
+        reason = f"could not unload previously applied module {mod} (package {pkg}): {detail}"
+    write_applied_state(mod, pkg, unload_error=reason)
+    print(f"locachy-gpu-power: {reason}; keeping the record to retry", file=sys.stderr, flush=True)
+    raise RuntimeError(reason)
 
 
 def cmd_status(args):
-    method = read_rc_layered("gpu_power_method")
-    mode = read_rc_layered("gpu_power_mode") or "auto"
-    if mode not in MODES:
-        mode = "auto"
-    eff = resolve_effective_mode(mode)
-    ctgp, ppab, dstate = OMEN_MODE_PARAMS[eff]
     root = root_path()
-    powerd_cfg = read_rc_layered("nvidia_powerd") == "1"
-    powerd_svc = bool(read_rc_file_value(rc_path(), "service_nvidia_powerd"))
-    powerd_bin = (root / NVIDIA_POWERD_BIN.lstrip("/")).is_file()
-    mod_loaded = env_path("LOCACHY_GPU_POWER_SYS_MOD", "/sys/module/hp_omen_gpu").is_dir()
     data = {
-        "method": method or "none",
-        "mode": mode,
-        "effective_mode": eff,
-        "ctgp": ctgp,
-        "ppab": ppab,
-        "dstate": dstate,
-        "module_loaded": mod_loaded,
-        "modprobe_configured": (root / "etc/modprobe.d" / OMEN_MODPROBE_NAME).is_file(),
-        "nvidia_powerd": powerd_cfg,
-        "nvidia_powerd_service": powerd_svc,
-        "nvidia_powerd_available": powerd_bin,
+        "method": read_rc_layered("gpu_power_method") or "none",
+        "driver": "", "module": "", "modes": [],
+        "mode": read_rc_layered("gpu_power_mode") or "auto",
+        "effective_mode": "", "params": "",
+        "module_loaded": False, "modprobe_configured": False,
+        "applied_module": "", "applied_package": "", "applied_module_loaded": False,
+        "unloaded_module": "", "stale_module": "", "unload_error": "", "error": "",
+        "nvidia_powerd": read_rc_layered("nvidia_powerd") == "1",
+        "nvidia_powerd_service": bool(locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None).get("service_nvidia_powerd")),
+        "nvidia_powerd_available": (root / NVIDIA_POWERD_BIN.lstrip("/")).is_file(),
     }
+    errors = []
+    try:
+        prof = load_profile()
+        if prof is not None:
+            data.update(driver=prof["driver"], module=prof["module"], modes=prof["modes"],
+                        module_loaded=module_loaded(prof["module"]),
+                        modprobe_configured=dropin_paths(prof)[1].is_file())
+            data["effective_mode"] = resolve_effective_mode(prof, data["mode"])
+            data["params"] = " ".join(mode_params(prof, data["effective_mode"]))
+    except (OSError, RuntimeError) as exc:
+        errors.append(str(exc))
+    try:
+        prev = read_applied_state()
+        if prev is not None:
+            loaded = bool(prev["module"]) and module_loaded(prev["module"])
+            stale = (prev["module"] if prev["module"]
+                     and (not data["module"] or norm_module(prev["module"]) != norm_module(data["module"]))
+                     and (loaded or prev["unload_error"]) else "")
+            data.update(
+                applied_module=prev["module"], applied_package=prev["package"],
+                applied_module_loaded=loaded, unloaded_module=prev["unloaded_module"],
+                unload_error=prev["unload_error"], stale_module=stale,
+            )
+    except (OSError, RuntimeError) as exc:
+        errors.append(str(exc))
+    if errors:
+        data["error"] = "; ".join(errors)
     if args.json:
-        print(json.dumps(data, indent=2, sort_keys=True))
-        return 0
+        lsys.print_json(data)
+        return 1 if data["error"] else 0
     print(f"method: {data['method']}")
-    print(f"mode: {mode} (effective={eff}: ctgp={ctgp} ppab={ppab} dstate={dstate})")
-    print(f"nvidia_powerd: {'on' if powerd_cfg else 'off'} (available={'yes' if powerd_bin else 'no'})")
+    if data["driver"]:
+        print(f"driver: {data['driver']} (module {data['module']}, {'loaded' if data['module_loaded'] else 'not loaded'})")
+        print(f"modes: auto {' '.join(m['name'] for m in data['modes'])}")
+    if data["effective_mode"]:
+        print(f"mode: {data['mode']} (effective={data['effective_mode']}: {data['params']})")
+    if data["applied_module"]:
+        state = "loaded" if data["applied_module_loaded"] else "not loaded"
+        extra = " [stale: differs from profile]" if data["stale_module"] else ""
+        print(f"applied: {data['applied_module']} (package {data['applied_package']}, {state}){extra}")
+    if data["unloaded_module"]:
+        print(f"unloaded: {data['unloaded_module']}")
+    if data["unload_error"]:
+        print(f"unload_error: {data['unload_error']}")
+    print(f"nvidia_powerd: {'on' if data['nvidia_powerd'] else 'off'} "
+          f"(available={'yes' if data['nvidia_powerd_available'] else 'no'})")
+    if data["error"]:
+        print(f"locachy-gpu-power: {data['error']}", file=sys.stderr)
+        return 1
     return 0
 
 
 def cmd_apply(args):
-    method = read_rc_layered("gpu_power_method")
-    mode = args.mode if args.mode else (read_rc_layered("gpu_power_mode") or "auto")
-    eff = resolve_effective_mode(mode)
-    if args.mode:
-        write_rc_key("gpu_power_mode", mode)
-
-    if method == "hp-omen-wmi":
-        ctgp, ppab, dstate = OMEN_MODE_PARAMS[eff]
-        ensure_omen_dkms()
-        write_omen_dropins(ctgp, ppab, dstate)
-        apply_omen_live(ctgp, ppab, dstate)
-        sync_nvidia_powerd_service(read_rc_layered("nvidia_powerd") == "1")
-        print(f"locachy-gpu-power: applied hp-omen-wmi mode={mode} ({eff}: ctgp={ctgp} ppab={ppab} dstate={dstate})",
-              flush=True)
+    if args.mode is not None and args.mode != "auto" and not MODE_RE.fullmatch(args.mode):
+        raise RuntimeError(f"{args.mode!r} is not a mode name")
+    prof = load_profile()
+    prev = read_applied_state()
+    want_powerd = read_rc_layered("nvidia_powerd") == "1"
+    if prof is None:
+        if args.mode is not None:
+            raise RuntimeError("this machine has no GPU power control (its machine profile has no gpu_power_method)")
+        unloaded = switch_out(prev, "")
+        remove_managed_dropins()
+        sync_nvidia_powerd_service(want_powerd)
+        if unloaded:
+            write_applied_state("", "", unloaded_module=unloaded)
+        elif prev is not None:
+            remove_applied_state()
+        print(f"locachy-gpu-power: no machine gpu_power_method (nvidia_powerd={'on' if want_powerd else 'off'})", flush=True)
         return 0
 
-    # Generic machine: sync nvidia_powerd service state if configured.
-    want_powerd = read_rc_layered("nvidia_powerd") == "1"
+    mode = args.mode or (read_rc_layered("gpu_power_mode") or "auto")
+    eff = resolve_effective_mode(prof, mode)
+    params = mode_params(prof, eff)
+    if args.mode:
+        write_rc_key("gpu_power_mode", mode)
+    unloaded = switch_out(prev, prof["module"])
+    ensure_dkms(prof)
+    write_dropins(prof, params)
+    if not dry_run():
+        if module_loaded(prof["module"]):
+            lsys.run_cmd(["modprobe", "-r", prof["module"]])
+        lsys.run_cmd(["modprobe", prof["module"], *params])
+    write_applied_state(prof["module"], prof["package"], unloaded_module=unloaded)
     sync_nvidia_powerd_service(want_powerd)
-    print(f"locachy-gpu-power: no machine gpu_power_method (nvidia_powerd={'on' if want_powerd else 'off'})",
-          flush=True)
+    print(f"locachy-gpu-power: applied {prof['driver']} mode={mode} ({eff}: {' '.join(params)})", flush=True)
     return 0
 
 
@@ -332,44 +482,67 @@ def cmd_nvidia_powerd(args):
 
 
 def cmd_remove(_args):
-    remove_omen_dropins()
-    if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") != "1":
-        run_cmd(["modprobe", "-r", "hp_omen_gpu"], check=False)
-        if shutil.which("dkms"):
-            run_cmd(["dkms", "remove", f"{OMEN_DKMS_NAME}/{OMEN_DKMS_VER}", "--all"], check=False)
-    dst = root_path() / f"usr/src/{OMEN_DKMS_NAME}-{OMEN_DKMS_VER}"
-    shutil.rmtree(dst, ignore_errors=True)
+    remove_managed_dropins()
     write_rc_key("service_nvidia_powerd", None)
     write_rc_key("nvidia_powerd", "0")
-    print("locachy-gpu-power: removed hp-omen-gpu configuration and disabled service_nvidia_powerd", flush=True)
+    errors = []
+    try:
+        prev = read_applied_state()
+    except RuntimeError as exc:
+        prev = None
+        errors.append(str(exc))
+    if prev is not None:
+        try:
+            unloaded = switch_out(prev, "")
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        else:
+            if unloaded:
+                write_applied_state("", "", unloaded_module=unloaded)
+            else:
+                remove_applied_state()
+    try:
+        prof = load_driver()
+    except RuntimeError as exc:
+        errors.append(f"drop-ins removed and service_nvidia_powerd disabled, "
+                      f"but the profile's driver is unknown, so its DKMS stays: {exc}")
+        prof = None
+    if prof is not None:
+        ref = f"{prof['package']}/{prof['version']}"
+        if not dry_run():
+            if module_loaded(prof["module"]):
+                lsys.run_cmd(["modprobe", "-r", prof["module"]])
+            if shutil.which("dkms"):
+                st = subprocess.run(["dkms", "status", ref], capture_output=True, text=True)
+                if st.returncode != 0:
+                    raise RuntimeError(f"dkms status failed: {(st.stderr or '').strip() or st.returncode}")
+                if (st.stdout or "").strip():
+                    lsys.run_cmd(["dkms", "remove", ref, "--all"])
+        src = dkms_source_dir(prof)
+        if src.is_dir() and not src.is_symlink():
+            shutil.rmtree(src)
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    what = f"{prof['driver']} DKMS and drop-ins" if prof is not None else "drop-ins"
+    print(f"locachy-gpu-power: removed the GPU power {what} and disabled service_nvidia_powerd", flush=True)
     return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="locachy-gpu-power")
     sub = ap.add_subparsers(dest="cmd", required=True)
-
     p_st = sub.add_parser("status", help="show machine GPU power mode and nvidia-powerd status")
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
-
-    p_ap = sub.add_parser("apply", help="apply machine GPU power mode")
-    p_ap.add_argument("mode", nargs="?", choices=MODES, default=None)
+    p_ap = sub.add_parser("apply", help="apply machine GPU power mode (auto or one the machine profile offers)")
+    p_ap.add_argument("mode", nargs="?", default=None)
     p_ap.set_defaults(func=cmd_apply)
-
     p_np = sub.add_parser("nvidia-powerd", help="enable or disable nvidia-powerd service")
     p_np.add_argument("state", choices=("on", "off"))
     p_np.set_defaults(func=cmd_nvidia_powerd)
-
-    p_rm = sub.add_parser("remove", help="remove hp-omen-gpu DKMS/config and disable nvidia-powerd")
-    p_rm.set_defaults(func=cmd_remove)
-
+    sub.add_parser("remove", help="remove the GPU power driver's DKMS and drop-ins, disable nvidia-powerd").set_defaults(func=cmd_remove)
     args = ap.parse_args(argv)
-    try:
-        return args.func(args)
-    except Exception as exc:
-        print(f"locachy-gpu-power: {exc}", file=sys.stderr)
-        return 1
+    return lsys.run_cli("locachy-gpu-power", args.func, args, exc_types=(Exception,))
 
 
 if __name__ == "__main__":

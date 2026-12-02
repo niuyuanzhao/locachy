@@ -26,12 +26,18 @@ static int mock_open(const char *path, int flags, ...);
 #define usleep mock_usleep
 #define open mock_open
 #include "../base/screen.c"
+#include "../base/psf.c" /* screen.c's font reads, through the same mocks */
 #undef ioctl
 #undef mmap
 #undef munmap
 #undef close
 #undef usleep
 #undef open
+/* The base functions screen.c calls, from their own files. */
+#include "../base/font.c"
+#include "../base/monitor-layout.c"
+#include "../base/monitor-modes.c"
+#include "../base/text.c"
 
 static unsigned long fail_request;
 static int fail_at, request_calls, fail_map;
@@ -394,6 +400,26 @@ static void test_matching(void)
     assert(match_output(&high, 0, all, 32, owners, &seen) && high.crtc_id == 32);
 }
 
+/* A combining mark takes no cell (base_unicode_char_cells 0): "a", U+0301,
+ * "b" covers two cells, as ui_cells counts it. The layout is put back. */
+static void combining_mark_cells(void)
+{
+    int cols_was = cols, rows_was = rows;
+    uint32_t top_was = top, bar_was = bar_h;
+    struct drm_clip_rect dirty_was = dirty;
+    layout();
+    dirty = (struct drm_clip_rect){ 0 };
+    screen_text(0, 0, "a\xcc\x81" "b", 0xFFFFFF, 0);
+    assert(dirty.x1 == 0 && dirty.x2 == 2 * glyph_w);
+    screen_fill_px(0, 0, (int)width, (int)height, 0);
+    cols = cols_was;
+    rows = rows_was;
+    top = top_was;
+    bar_h = bar_was;
+    dirty = dirty_was;
+    puts("PASS a combining mark is drawn in no cell of its own");
+}
+
 static void test_lifecycle(void)
 {
     write_test_font();
@@ -573,6 +599,7 @@ static void test_lifecycle(void)
     nasked = 0;
     assert(scaled_font(0.65) == NULL && glyph_mag == 1 && glyph_w == 2 && glyph_h == 2);
     assert(nasked == 2 && strstr(asked[0], "/ter-u12b.psf") && strstr(asked[1], "/ter-u12n.psf"));
+    combining_mark_cells();
     serve_terminus = 0;
     scale_lines = 0;
     saved = shadow;
@@ -683,7 +710,7 @@ static void test_lifecycle(void)
     extended_conf = 0;
     while (surfaces) {
         struct output_surface *next = surfaces->next;
-        free(surfaces->pixels); free(surfaces->presented); free(surfaces->font); free(surfaces);
+        free(surfaces->pixels); free(surfaces->presented); free(surfaces->psf.data); free(surfaces);
         surfaces = next;
     }
     puts("PASS extended cursor belongs to one output and canvases survive lease release and hotplug");
@@ -802,7 +829,7 @@ static void test_present_diff(void)
     assert(screen_extended(0) == 1);
     while (surfaces) {
         struct output_surface *next = surfaces->next;
-        free(surfaces->pixels); free(surfaces->presented); free(surfaces->font); free(surfaces);
+        free(surfaces->pixels); free(surfaces->presented); free(surfaces->psf.data); free(surfaces);
         surfaces = next;
     }
     free(shadow);
@@ -855,7 +882,7 @@ int main(void)
     assert(screen_extended(0));
     while (surfaces) {
         struct output_surface *next = surfaces->next;
-        free(surfaces->pixels); free(surfaces->presented); free(surfaces->font); free(surfaces); surfaces = next;
+        free(surfaces->pixels); free(surfaces->presented); free(surfaces->psf.data); free(surfaces); surfaces = next;
     }
     puts("PASS extended fallback rebuilds the native per-output canvas before scanout");
     request_refresh = single_output = bandwidth_limit = lower_resolution = 0;

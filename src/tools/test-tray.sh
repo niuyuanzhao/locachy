@@ -24,23 +24,19 @@ IFS=: read -r user _ uid gid _ uhome _ <<<"$(getent passwd 1000)"
 docs=$uhome/Documents
 cd "$out"
 
-for p in wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 xdg-shell \
-         wlr-foreign-toplevel-management-unstable-v1 fractional-scale-v1 viewporter \
-         wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$p-protocol.c"
-done
-cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE -I$src/base/include -I$src/base -I$out $(pkg-config --cflags freetype2 fontconfig libnm)"
-base=$(ls "$src"/base/*.c | grep -v '/ime.c$')
-$cc -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -DCONFIG_IME -o locachy-bar "$src/progs/bar.c" $base \
-    "$src/base/ime.c" wlr-layer-shell-unstable-v1-protocol.c virtual-keyboard-unstable-v1-protocol.c \
-    xdg-shell-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    fractional-scale-v1-protocol.c viewporter-protocol.c $(pkg-config --libs freetype2 fontconfig libnm) \
-    -lwayland-client -lwayland-cursor -lrime -lxkbcommon || exit 1
-$cc $(pkg-config --cflags gio-2.0) -o test-tray-item "$src/tools/test-tray-item.c" $(pkg-config --libs gio-2.0) || exit 1
-$cc -o test-uinput "$src/tools/test-uinput.c" || exit 1
-$cc -o test-screenshot "$src/tools/test-screenshot.c" wlr-screencopy-unstable-v1-protocol.c -lwayland-client || exit 1
-$cc -o test-click "$src/tools/test-click.c" wlr-virtual-pointer-unstable-v1-protocol.c -lwayland-client || exit 1
+# The base library (tools/base-library.sh), with the Wayland protocols' code;
+# every program and client below links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || exit 1
+cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE $BASE_CFLAGS -I$src/base/include -I$src/base -I$BASE_TEST_PROTO"
+# make.sh's LIB_IME: Rime before the shared libraries.
+ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
+# locachy-bar as make.sh builds it.
+$cc $IME_CFLAGS -o locachy-bar "$src/progs/bar.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $ime_link || exit 1
+$cc -o test-tray-item "$src/tools/test-tray-item.c" $BASE_TEST_LINK || exit 1
+$cc -o test-uinput "$src/tools/test-uinput.c" $BASE_TEST_LINK || exit 1
+$cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
+$cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
 modprobe uinput 2>/dev/null || true
 
 # A program with no window and no tray item: a line in its log for each start.

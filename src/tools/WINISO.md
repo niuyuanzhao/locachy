@@ -11,35 +11,54 @@ their paths:
   module). Its recipe downloads one pinned release from Fedora's
   `fedorapeople.org` archive, checked against the SHA-256 in the PKGBUILD, and
   installs it as `/var/lib/libvirt/images/virtio-win.iso`. Updates come as
-  package updates; LOCachy does not download it itself.
+  package updates; LOCachy does not download it itself. `locachy-winiso` finds
+  the ISO in this order: `LOCACHY_VIRTIO_WIN_ISO`, when set, is used alone;
+  otherwise the first readable regular `*.iso` file listed by
+  `pacman -Qlq virtio-win`; otherwise `/var/lib/libvirt/images/virtio-win.iso`.
 - **Windows** is downloaded from Microsoft by `locachy-winiso fetch windows` and
   kept only when its SHA-256 equals the value Microsoft publishes for it.
 
 ## Commands
 
 ```
-locachy-winiso path windows|virtio-win [--lang L]
+locachy-winiso path windows|virtio-win [--lang L] [--verify]
 locachy-winiso fetch windows [--lang L]
-locachy-winiso check [--lang L]
+locachy-winiso check [--lang L] [--verify]
+locachy-winiso languages [--json | --tsv]
 ```
 
-- `path virtio-win` prints the package's ISO; `path windows` prints the Windows 11
-  ISO the last successful `fetch` verified (with `--lang`, that language).
-  Exactly one absolute path on stdout and status 0, or status 3 when that ISO is
-  not there. `locachy-app` (Windows custom VMs) and `locachy-winmaint` call it.
+- `path virtio-win` prints the resolved absolute path of the virtio-win ISO
+  found as described above (status 3 when that file is absent or unreadable).
+  `path windows` prints the Windows 11 ISO the last successful
+  `fetch` verified (with `--lang`, that language), checked through its record;
+  passing `--verify` always recomputes the file's SHA-256 even when its recorded
+  file identity matches. Exactly one absolute path on stdout and status 0, or
+  status 3 when that ISO is not available or fails verification. `locachy-app`
+  (Windows custom VMs) and `locachy-winmaint` call it.
 - `fetch windows` downloads Windows 11. The language is
   `--lang`, else `language` in `/etc/locachy/rc.conf`, else `en-US`. Both
   language tags (`de-DE`) and locales (`zh_CN.UTF-8`) are accepted; a language
   without its region takes Microsoft's main one (`zh` is `zh-CN`, `pt` is
   `pt-PT`). A language Microsoft has no ISO in is refused with `--lang`; from
   rc.conf it falls back to `en-US`, saying so.
-- `check [--lang L]` uses the same language rules and tests Microsoft's download
-  chain without downloading or installing the ISO. It needs no write access to
-  the ISO directory and runs directly, not as a system job.
+- `check [--lang L] [--verify]` uses the same language rules and tests
+  Microsoft's download chain without downloading or installing the ISO. It needs
+  no write access to the ISO directory and runs directly, not as a system job.
+  Plain `check` never reads or changes the local ISO. With `--verify`, it also
+  re-hashes the local ISO for that language after the upstream probe succeeds:
+  an absent local ISO exits 3, a file that fails verification against its record
+  exits 1, and a file whose SHA-256 differs from Microsoft's currently published
+  SHA-256 exits 5.
+- `languages [--json | --tsv]` lists the supported BCP-47 language tags and
+  display names (sorted by tag). The default output is a human-readable list
+  (`TAG  LABEL`); `--tsv` prints `TAG<TAB>LABEL`; `--json` prints a JSON array
+  of objects with `tag`, `label`, and `published_row`.
 
-Exit status: 0 done, 1 local failure, 2 wrong use, 3 not available (`path`),
-4 Microsoft refused or another upstream error occurred (`fetch` or `check`),
-5 the downloaded ISO's SHA-256 did not match (`fetch`).
+Exit status: 0 done, 1 local failure (including `check --verify` when the local
+ISO fails its record), 2 wrong use, 3 not available (`path`, or `check --verify`
+when the local ISO is absent), 4 Microsoft refused or another upstream error
+occurred (`fetch` or `check`), 5 SHA-256 mismatch (`fetch`, or `check --verify`
+when the local ISO differs from Microsoft's published SHA-256).
 
 ## How `fetch` works
 
@@ -85,8 +104,9 @@ language or version is tried.
    SHA-256. A mismatch deletes it (status 5). A match links that verified inode
    into `/var/lib/locachy/isos/windows-11-LANG.iso` (root-owned, mode 0644,
    so a VM's uid can read it), unlinks the `.partial/dl/` entry, writes the
-   record `windows-11-LANG.iso.json` (SHA-256, size, Microsoft's file name,
-   the table row, the time) and points `windows.iso` at it.
+   record `windows-11-LANG.iso.json` (SHA-256, `size`, `mtime_ns`, `ino`, `dev`,
+   version, language, Microsoft's file name, the table row, the page URL, the
+   time) and points `windows.iso` at it.
 
 When `fetch` runs as root, every network request runs as `nobody`: the download
 page, session registration, the two API requests and the ISO transfer. Only `nobody` can write into
@@ -111,8 +131,8 @@ switches to a mirror or another site.
 
 `check` runs steps 1, 3, 4 and 5 even if an ISO is already installed. It uses a
 private temporary directory for the session cookie jar and removes it when
-link resolution ends. It does not read or change the installed ISO, `.partial/`
-or `windows.iso`.
+link resolution ends. Plain `check` never reads or changes the installed ISO,
+`.partial/` or `windows.iso`.
 
 After validating the x64 link against the allowed Microsoft URL prefix, curl
 sends one `Range: bytes=0-0` GET, with `winiso/1`, a 20-second connect timeout and
@@ -120,11 +140,19 @@ a 60-second total timeout. A valid HTTP 206 response must report `Content-Range:
 bytes 0-0/<size>` and transfer exactly one byte. If the server ignores the range
 and responds with HTTP 200, curl limits the size and the check fails; no ISO is
 saved. Redirects are not followed for this probe, and there are no
-retries or alternate sources. On success stdout reports the language, ISO
+retries or alternate sources.
+
+When `--verify` is passed, `check` next verifies the locally stored
+`windows-11-<LANG>.iso` by re-hashing it (`verified(..., rehash=True)`): if the
+local file is absent it exits 3, if it fails verification against its record it
+exits 1, and if its verified SHA-256 differs from Microsoft's currently
+published SHA-256 it exits 5.
+
+On success stdout reports the language, ISO
 filename, Microsoft's published SHA-256 and the HTTP status:
-`ok: windows-11 en-US <filename> sha256=<64hex> range=206`. This does not verify
-the ISO's contents. A refusal, unexpected status or unusable Microsoft response
-ends the check with status 4.
+`ok: windows-11 en-US <filename> sha256=<64hex> range=206`. Without `--verify`,
+this does not verify any local ISO's contents. A refusal, unexpected status or
+unusable Microsoft response ends the check with status 4.
 
 ## Settings integration
 
@@ -144,13 +172,22 @@ is missing is a failure, never a fallback to running outside the queue.
 | Path | What |
 | --- | --- |
 | `/var/lib/locachy/isos/windows-11-en-US.iso` | a verified Windows 11 ISO (0644; only `windows-11-<LANG>.iso` names are accepted) |
-| `/var/lib/locachy/isos/windows-11-en-US.iso.json` | its record; `path` needs it, and its size must match |
+| `/var/lib/locachy/isos/windows-11-en-US.iso.json` | its record (`sha256`, `size`, `mtime_ns`, `ino`, `dev`, and more); `path` needs it (see below) |
 | `/var/lib/locachy/isos/windows.iso` | symlink: the ISO `path windows` prints |
 | `/var/lib/locachy/isos/.partial/` | root 0711 (`nobody` can enter it, not list it): the record `*.part.json` and `.lock` (root 0600) |
 | `/var/lib/locachy/isos/.partial/dl/` | `nobody` 0700: `<name>.part` while a transfer runs and the per-fetch `.session.*.cookies` jar (stale regular jars cleaned at fetch start) |
-| `/var/lib/libvirt/images/virtio-win.iso` | the virtio-win package's ISO |
+| `/var/lib/libvirt/images/virtio-win.iso` | the virtio-win package's ISO: where its recipe installs it, and the last fallback of `path virtio-win` |
 
 A newer build of the same language replaces the old file.
+
+`verified()` accepts an installed `windows-11-LANG.iso` only when its record
+exists and the file's `size` equals the recorded size. It then recomputes the
+SHA-256 and compares it with the record when `rehash=True` (`path --verify`,
+`check --verify`), when the record's `mtime_ns` or `ino` is missing or differs
+from the file, or when the recorded `dev` differs. Otherwise the record is
+trusted as it is. So a same-size change in place is caught without `--verify`
+when it changes the modification time or the inode; a change that restores the
+timestamps is caught only by `--verify`.
 
 ## Packages and licences
 
@@ -186,7 +223,11 @@ Environment settings for tests (never consulted as a fallback):
 server standing in for Microsoft: the download page with its table, the session
 permit, the two-step `ov-df` check, session cookies, the language list, the
 link (or a refusal), and the ISO's address with ranges. A job queue double
-stands in for the system job service. The tests cover: `path`, a good download
+stands in for the system job service. The tests cover: `path` (including
+`path windows --verify`, the record's identity fields `size`, `mtime_ns`, `ino`
+and `dev`, and refusal of same-size tampering: with changed timestamps, and
+with restored ones under `--verify`), `languages --tsv` and `languages --json`,
+a good download
 with one chain of requests, cookie forwarding and cleanup of the temporary and
 stale cookie jars (without following symlinks), Sentinel refusals from parsed
 JSON `Errors` entries and from a non-JSON fallback (exit 4, nothing retried),
@@ -205,8 +246,10 @@ refused, the fd-based install (the same inode; a partial unlinked, swapped or
 renamed aside after it was opened is refused), and the argument order of the
 privilege drop (static, and with the drop mocked). Not run in the offline test
 suite: the real privilege drop (`setpriv` to `nobody` under real root, and what
-`nobody` can see of the root-owned `.partial/`). That needs a real-root host
-and is UNVERIFIED.
+`nobody` can see of the root-owned `.partial/`), which needs a real-root host
+and is UNVERIFIED. Also not covered offline: `pacman -Qlq virtio-win`
+discovery (the suite sets `LOCACHY_VIRTIO_WIN_ISO`) and `check --verify`; both
+are UNVERIFIED.
 
 The `check` tests cover language selection, the full chain with a one-byte
 HTTP 206 response, a size-limited HTTP 200 response when the range is ignored,

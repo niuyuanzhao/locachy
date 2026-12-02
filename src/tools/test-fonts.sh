@@ -17,11 +17,15 @@ export XDG_DATA_HOME="$out/home/.local/share" XDG_CACHE_HOME="$out/home/.cache"
 unset FC_LANG LC_ALL LC_CTYPE
 sh "$src/tools/font-fixtures.sh" "$out/fixtures"
 . "$out/fixtures/env"
-flags="-std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -DCONFIG_FREETYPE -I$src/base/include -I$src/base"
-ft="$(pkg-config --cflags --libs freetype2 fontconfig)"
+flags="-std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -flto=auto -DCONFIG_FREETYPE -I$src/base/include -I$src/base"
+# The rest of base comes from the base library (tools/base-library.sh).
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+ft="$(pkg-config --cflags freetype2 fontconfig) $BASE_TEST_LINK $(pkg-config --libs freetype2 fontconfig)"
 for kind in normal sanitize; do
     extra=
     [ "$kind" = normal ] || extra="-g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+    # shellcheck disable=SC2086
     gcc $flags $extra "$src/tools/test-fonts.c" $ft -o "$out/test-fonts-$kind"
     run() { # CASE PRIMARY CJK [LANG]
         FONTCONFIG_FILE="$out/fixtures/$1.conf" PRIMARY="$2" CJK="$3" LANG="${4:-C.UTF-8}" \

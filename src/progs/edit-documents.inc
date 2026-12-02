@@ -22,8 +22,6 @@
 enum { DOCS_SORT_NAME, DOCS_SORT_PATH, DOCS_SORT_OPENING };
 static int docs_list_mode;   /* listMode: off, Tree Mode */
 static int docs_sort;        /* sortRole: Qt::DisplayRole, the document's name */
-static int docs_shading = 1; /* shadingEnabled */
-static int docs_toolbar = 1; /* showToolbar */
 static int docs_top;
 static char **docs_open_dirs;   /* the folders expanded */
 static int ndocs_open_dirs;
@@ -40,56 +38,24 @@ struct docrow {
 static struct docrow docs_rows[DOCS_MAX_ROWS], docs_scratch[DOCS_MAX_ROWS];
 static int ndocs_rows;
 static unsigned long docs_open_dirs_gen;
-static int docs_rows_valid;
-static uint64_t docs_rows_hash;
-static int docs_rows_ndocs, docs_rows_list_mode, docs_rows_sort;
-static unsigned long docs_rows_dirs_gen;
-static struct doc *docs_rows_active;
+/* What the rows were made from; compared whole, so it has no padding. */
+static struct docs_rows_key {
+    uint64_t hash;
+    unsigned long dirs_gen;
+    struct doc *active;
+    int valid, ndocs, list_mode, sort;
+} docs_rows_key;
 
 static struct {
-    int valid, ndocs, nspaces, shading;
+    int valid, ndocs, nspaces;
     uint32_t base, focus;
     uint64_t hash;
-    struct doc **docs;
-    uint32_t *colors;
+    struct docs_shade {
+        struct doc *doc;
+        uint32_t color;
+    } *shades;               /* in the order of docs */
     int cap;
 } docs_shade_cache;
-
-static int natural_cmp(const char *a, const char *b)
-{
-    /* QCollator with case insensitivity and numeric mode. */
-    while (*a && *b) {
-        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-            while (*a == '0' && isdigit((unsigned char)a[1])) a++;
-            while (*b == '0' && isdigit((unsigned char)b[1])) b++;
-            size_t na = 0, nb = 0;
-            while (isdigit((unsigned char)a[na])) na++;
-            while (isdigit((unsigned char)b[nb])) nb++;
-            if (na != nb) return na < nb ? -1 : 1;
-            int c = strncmp(a, b, na);
-            if (c) return c;
-            a += na;
-            b += nb;
-            continue;
-        }
-        int ca = tolower((unsigned char)*a), cb = tolower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        a++;
-        b++;
-    }
-    return (unsigned char)*a - (unsigned char)*b;
-}
-
-static void doc_dir(const struct doc *d, char *out, size_t size)
-{
-    snprintf(out, size, "%s", d->path);
-    char *slash = strrchr(out, '/');
-    if (!slash) {
-        out[0] = '\0';
-    } else {
-        slash[slash == out] = '\0';
-    }
-}
 
 /* path is dir or in it. */
 static int path_under(const char *path, const char *dir)
@@ -205,7 +171,7 @@ static int docchild_cmp(const void *pa, const void *pb)
         int c = strcmp(a->doc ? a->doc->path : a->path, b->doc ? b->doc->path : b->path);
         if (c) return c;
     }
-    int c = natural_cmp(a->name, b->name);
+    int c = natural_cmp(a->name, b->name, 0); /* base/text.c: QCollator, case-insensitive, numeric */
     return c ? c : a->order - b->order;
 }
 
@@ -219,6 +185,24 @@ static void docs_row(struct docrow *rows, int *n, int max, struct doc *d, const 
     snprintf(r->name, sizeof r->name, "%s", name);
     r->depth = depth;
     r->order = order;
+}
+
+static void docs_folder(struct docrow *rows, int *n, int max, const char *dir, int depth, int all, struct doc *reveal);
+
+/* The rows of children kids at depth, sorted: a document's; a folder's
+ * (opened when it holds reveal) and, while it is open, its contents. */
+static void docs_children(struct docrow *rows, int *n, int max, struct docchild *kids, int nk, int depth, int all,
+                          struct doc *reveal)
+{
+    if (nk > 1) qsort(kids, (size_t)nk, sizeof *kids, docchild_cmp);
+    for (int k = 0; k < nk; k++) {
+        struct docchild *c = &kids[k];
+        if (!c->doc && reveal && reveal->path[0] && path_under(reveal->path, c->path)) docs_set_expanded(c->path, 1);
+        docs_row(rows, n, max, c->doc, c->path, c->name, depth, c->order);
+        if (!c->doc && (all || docs_expanded(c->path))) {
+            docs_folder(rows, n, max, c->path, depth + 1, all, reveal);
+        }
+    }
 }
 
 /* The contents of folder dir in Tree Mode: its documents, and its folders
@@ -249,18 +233,7 @@ static void docs_folder(struct docrow *rows, int *n, int max, const char *dir, i
         kids[nk] = (struct docchild){ NULL, names[nk], last_part(names[nk]), i };
         nk++;
     }
-    if (nk > 1) qsort(kids, (size_t)nk, sizeof *kids, docchild_cmp);
-    for (int k = 0; k < nk; k++) {
-        if (kids[k].doc) {
-            docs_row(rows, n, max, kids[k].doc, NULL, kids[k].name, depth, kids[k].order);
-            continue;
-        }
-        if (reveal && path_under(reveal->path, kids[k].path)) docs_set_expanded(kids[k].path, 1);
-        docs_row(rows, n, max, NULL, kids[k].path, kids[k].name, depth, kids[k].order);
-        if (all || docs_expanded(kids[k].path)) {
-            docs_folder(rows, n, max, kids[k].path, depth + 1, all, reveal);
-        }
-    }
+    docs_children(rows, n, max, kids, nk, depth, all, reveal);
     for (int k = 0; names && k < nk; k++) free(names[k]);
     free(names);
     free(kids);
@@ -295,18 +268,7 @@ static int docs_build(struct docrow *rows, int max, int all, struct doc *reveal)
         doc_name(docs[i], dname[i], sizeof dname[i]); /* List Mode, and documents without a file: documentName */
         top[nt++] = (struct docchild){ docs[i], NULL, dname[i], i };
     }
-    if (nt > 1) qsort(top, (size_t)nt, sizeof *top, docchild_cmp);
-    for (int k = 0; k < nt; k++) {
-        if (top[k].doc) {
-            docs_row(rows, &n, max, top[k].doc, NULL, top[k].name, 0, top[k].order);
-            continue;
-        }
-        if (reveal && reveal->path[0] && path_under(reveal->path, top[k].path)) docs_set_expanded(top[k].path, 1);
-        docs_row(rows, &n, max, NULL, top[k].path, top[k].name, 0, top[k].order);
-        if (all || docs_expanded(top[k].path)) {
-            docs_folder(rows, &n, max, top[k].path, 1, all, reveal);
-        }
-    }
+    docs_children(rows, &n, max, top, nt, 0, all, reveal);
     for (int i = 0; i < nroots; i++) free(roots[i]);
     free(roots);
     free(top);
@@ -345,17 +307,14 @@ static uint64_t docs_list_signature(void)
 static void docs_refresh(void)
 {
     struct doc *a = active_doc();
-    uint64_t sig = docs_list_signature();
-    if (docs_rows_valid && docs_rows_ndocs == ndocs && docs_rows_list_mode == docs_list_mode &&
-        docs_rows_sort == docs_sort && docs_rows_dirs_gen == docs_open_dirs_gen &&
-        docs_rows_active == a && docs_rows_hash == sig) {
-        return;
-    }
+    struct docs_rows_key key = { .hash = docs_list_signature(), .dirs_gen = docs_open_dirs_gen, .active = a,
+                                 .valid = 1, .ndocs = ndocs, .list_mode = docs_list_mode, .sort = docs_sort };
+    if (memcmp(&key, &docs_rows_key, sizeof key) == 0) return;
     docs_rows_free(docs_rows, ndocs_rows);
     ndocs_rows = docs_build(docs_rows, DOCS_MAX_ROWS, 0, a != docs_shown_active ? a : NULL);
     if (a != docs_shown_active) {
         docs_shown_active = a;
-        int h = screen_rows() - 3 - docs_toolbar;
+        int h = screen_rows() - 4;
         for (int i = 0; i < ndocs_rows; i++) {
             if (docs_rows[i].doc && docs_rows[i].doc == a) {
                 if (i < docs_top) docs_top = i; /* scrollTo */
@@ -363,13 +322,7 @@ static void docs_refresh(void)
             }
         }
     }
-    docs_rows_valid = 1;
-    docs_rows_ndocs = ndocs;
-    docs_rows_list_mode = docs_list_mode;
-    docs_rows_sort = docs_sort;
-    docs_rows_dirs_gen = docs_open_dirs_gen;
-    docs_rows_active = a;
-    docs_rows_hash = sig;
+    docs_rows_key = key;
 }
 
 static int long_desc_cmp(const void *pa, const void *pb)
@@ -410,36 +363,28 @@ static void docs_shade_update(uint32_t base)
         }
     }
     if (docs_shade_cache.valid && docs_shade_cache.ndocs == ndocs && docs_shade_cache.nspaces == nspaces &&
-        docs_shade_cache.shading == docs_shading && docs_shade_cache.base == base &&
+        docs_shade_cache.base == base &&
         docs_shade_cache.focus == focus && docs_shade_cache.hash == h) {
         return;
     }
     if (ndocs > docs_shade_cache.cap) {
         int cap = docs_shade_cache.cap ? docs_shade_cache.cap : 32;
         while (cap < ndocs) cap *= 2;
-        struct doc **nd = realloc(docs_shade_cache.docs, (size_t)cap * sizeof *nd);
-        uint32_t *nc = realloc(docs_shade_cache.colors, (size_t)cap * sizeof *nc);
-        if (!nd || !nc) {
-            if (nd) docs_shade_cache.docs = nd;
-            if (nc) docs_shade_cache.colors = nc;
+        struct docs_shade *more = realloc(docs_shade_cache.shades, (size_t)cap * sizeof *more);
+        if (!more) {
             docs_shade_cache.valid = 0;
             return;
         }
-        docs_shade_cache.docs = nd;
-        docs_shade_cache.colors = nc;
+        docs_shade_cache.shades = more;
         docs_shade_cache.cap = cap;
     }
     enum { HISTORY = 10 };
-    long *lv_all = ndocs ? calloc((size_t)ndocs, sizeof *lv_all) : NULL;
-    long *lv_sorted = ndocs ? malloc((size_t)ndocs * sizeof *lv_sorted) : NULL;
-    long *ed_sorted = ndocs ? malloc((size_t)ndocs * sizeof *ed_sorted) : NULL;
-    if (ndocs && (!lv_all || !lv_sorted || !ed_sorted)) {
-        free(lv_all);
-        free(lv_sorted);
-        free(ed_sorted);
+    long *lv_all = calloc(3 * (size_t)(ndocs ? ndocs : 1), sizeof *lv_all);
+    if (!lv_all) {
         docs_shade_cache.valid = 0;
         return;
     }
+    long *lv_sorted = lv_all + ndocs, *ed_sorted = lv_sorted + ndocs;
     for (int i = 0; i < ndocs; i++) ui_of(docs[i])->shade_idx = i;
     for (int s = 0; s < nspaces; s++) {
         for (int k = 0; k < spaces[s].ntabs; k++) {
@@ -461,18 +406,14 @@ static void docs_shade_update(uint32_t base)
     int ec = n_ed < HISTORY ? n_ed : HISTORY;
     uint32_t vshade = colour_mix(base, 0x9B59B6, 77), eshade = colour_mix(base, focus, 77);
     for (int i = 0; i < ndocs; i++) {
-        docs_shade_cache.docs[i] = docs[i];
-        if (!docs_shading) {
-            docs_shade_cache.colors[i] = base;
-            continue;
-        }
+        docs_shade_cache.shades[i].doc = docs[i];
         long lv = lv_all[i], ed = ui_of(docs[i])->edited;
         int view = lv > 0 ? rank_ge_desc(lv_sorted, n_lv, lv) : 0;
         int edit = ed > 0 ? rank_ge_desc(ed_sorted, n_ed, ed) : 0;
         if (!lv || view > HISTORY) view = 0;
         if (!ed || edit > HISTORY) edit = 0;
         if (!view && !edit) {
-            docs_shade_cache.colors[i] = base;
+            docs_shade_cache.shades[i].color = base;
             continue;
         }
         uint32_t shade = vshade;
@@ -488,15 +429,12 @@ static void docs_shade_update(uint32_t base)
             shade = mixed;
         }
         double t = hc ? (double)(hc - view + 1) / hc : 1;
-        docs_shade_cache.colors[i] = colour_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
+        docs_shade_cache.shades[i].color = colour_mix(base, shade, t >= 1 ? 255 : (int)(t * 255));
     }
     free(lv_all);
-    free(lv_sorted);
-    free(ed_sorted);
     docs_shade_cache.valid = 1;
     docs_shade_cache.ndocs = ndocs;
     docs_shade_cache.nspaces = nspaces;
-    docs_shade_cache.shading = docs_shading;
     docs_shade_cache.base = base;
     docs_shade_cache.focus = focus;
     docs_shade_cache.hash = h;
@@ -507,15 +445,14 @@ static void docs_shade_update(uint32_t base)
  * edit shade blended in, the most recent strongest. */
 static uint32_t docs_shade(struct doc *d, uint32_t base)
 {
-    if (!docs_shading) return base;
     docs_shade_update(base);
     if (!docs_shade_cache.valid) return base;
     int idx = ui_of(d)->shade_idx;
-    if (idx >= 0 && idx < docs_shade_cache.ndocs && docs_shade_cache.docs[idx] == d) {
-        return docs_shade_cache.colors[idx];
+    if (idx >= 0 && idx < docs_shade_cache.ndocs && docs_shade_cache.shades[idx].doc == d) {
+        return docs_shade_cache.shades[idx].color;
     }
     for (int i = 0; i < docs_shade_cache.ndocs; i++) {
-        if (docs_shade_cache.docs[i] == d) return docs_shade_cache.colors[i];
+        if (docs_shade_cache.shades[i].doc == d) return docs_shade_cache.shades[i].color;
     }
     return base;
 }
@@ -524,19 +461,17 @@ static void docs_draw(void)
 {
     int rows = screen_rows(), y = 3;
     docs_refresh();
-    if (docs_toolbar) {
-        static const char *const buttons[] = { N_("New"), N_("Open"), N_("Save"), N_("Save As"), N_("Prev"), N_("Next") };
-        int x = 1;
-        for (int i = 0; i < 6; i++) {
-            const char *btn = _(buttons[i]);
-            int n = ui_cells(btn);
-            if (x + n > SIDE_W - 1) break;
-            put_text(x, y, SIDE_W, btn, C_LINK, C_WINDOW);
-            ui_hit(x, y, n, 1, HIT_DOCBAR + i);
-            x += n + 1;
-        }
-        y++;
+    static const char *const buttons[] = { N_("New"), N_("Open"), N_("Save"), N_("Save As"), N_("Prev"), N_("Next") };
+    int x = 1;
+    for (int i = 0; i < 6; i++) {
+        const char *btn = _(buttons[i]);
+        int n = ui_cells(btn);
+        if (x + n > SIDE_W - 1) break;
+        put_text(x, y, SIDE_W, btn, C_LINK, C_WINDOW);
+        ui_hit(x, y, n, 1, HIT_DOCBAR + i);
+        x += n + 1;
     }
+    y++;
     int h = rows - y;
     if (docs_top > ndocs_rows - h) docs_top = ndocs_rows - h;
     if (docs_top < 0) docs_top = 0;
@@ -559,7 +494,7 @@ static void docs_draw(void)
 static void docs_forget(struct doc *d)
 {
     if (docs_shown_active == d) docs_shown_active = NULL;
-    docs_rows_valid = 0;
+    docs_rows_key.valid = 0;
     docs_shade_cache.valid = 0;
 }
 
@@ -649,7 +584,7 @@ static void docs_menu(int row, int col, int y)
     DOCS_ITEM(_("Sort By Opening Order"), DOCS_BY_OPENING, docs_sort == DOCS_SORT_OPENING);
 #undef DOCS_ITEM
     items[n] = NULL;
-    int chosen = ui_menu(col, y, items);
+    int chosen = edit_menu(col, y, items);
     if (chosen < 0) return;
     struct doc *list[ndocs ? ndocs : 1];
     int count;
@@ -765,6 +700,15 @@ static void switcher_list(void)
     if (doc_switcher.n > 1) qsort(doc_switcher.list, (size_t)doc_switcher.n, sizeof *doc_switcher.list, sw_by_use);
 }
 
+static void switcher_close(int activate)
+{
+    if (activate && doc_switcher.sel >= 0 && doc_switcher.sel < doc_switcher.n) docs_activate(doc_switcher.list[doc_switcher.sel]);
+    free(doc_switcher.list);
+    doc_switcher.list = NULL;
+    doc_switcher.n = 0;
+    doc_switcher.open = 0;
+}
+
 /* walk(from, to): opening at from + step, then on, round. */
 static void switcher_walk(int backward)
 {
@@ -772,9 +716,7 @@ static void switcher_walk(int backward)
     if (!doc_switcher.open) {
         switcher_list();
         if (doc_switcher.n <= 1) {
-            free(doc_switcher.list);
-            doc_switcher.list = NULL;
-            doc_switcher.n = 0;
+            switcher_close(0);
             return;
         }
         int from = backward ? doc_switcher.n - 1 : 0;
@@ -784,15 +726,6 @@ static void switcher_walk(int backward)
     }
     int from = backward ? doc_switcher.n - 1 : 0, to = backward ? 0 : doc_switcher.n - 1, next = doc_switcher.sel + step;
     doc_switcher.sel = next == to + step ? from : next;
-}
-
-static void switcher_close(int activate)
-{
-    if (activate && doc_switcher.sel >= 0 && doc_switcher.sel < doc_switcher.n) docs_activate(doc_switcher.list[doc_switcher.sel]);
-    free(doc_switcher.list);
-    doc_switcher.list = NULL;
-    doc_switcher.n = 0;
-    doc_switcher.open = 0;
 }
 
 static void switcher_tick(void)
@@ -904,7 +837,7 @@ static void switcher_draw(void)
     char name[256], path[512];
     for (int i = 0; i < doc_switcher.n; i++) {
         switcher_texts(i, prefix, name, sizeof name, path, sizeof path);
-        int n = text_cells(name), p = text_cells(path);
+        int n = ui_cells(name), p = ui_cells(path);
         wide = n > wide ? n : wide;
         wpath = p > wpath ? p : wpath;
     }
@@ -921,7 +854,7 @@ static void switcher_draw(void)
         uint32_t bg = on ? C_FOCUS : C_WINDOW;
         switcher_texts(i, prefix, name, sizeof name, path, sizeof path);
         screen_fill(x, y + r, w, 1, bg);
-        int pc = text_cells(path);
+        int pc = ui_cells(path);
         put_text(x + 1 + (pw > pc ? pw - pc : 0), y + r, x + 1 + pw, path, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg); /* right-aligned */
         put_text(x + 2 + pw, y + r, x + w - 1, name, on ? C_ON_FOCUS(0xFFFFFF) : C_WTEXT, bg);
         ui_hit(x, y + r, w, 1, HIT_SWITCHER + i);
@@ -934,8 +867,7 @@ static int switcher_pointer(int id, const struct pointer_event *e)
     struct edit_rect r = doc_switcher.box;
     int inside = e->col >= r.x && e->col < r.x + r.w && e->row >= r.y && e->row < r.y + r.h;
     if (inside && e->wheel) {
-        long to = doc_switcher.sel - (long)e->wheel;
-        doc_switcher.sel = to < 0 ? 0 : to >= doc_switcher.n ? doc_switcher.n - 1 : (int)to;
+        doc_switcher.sel = (int)list_clamp(doc_switcher.sel - (long)e->wheel, doc_switcher.n);
     } else if (inside && e->button == BTN_LEFT && e->pressed && id >= HIT_SWITCHER && id < HIT_SWITCHER + doc_switcher.n) {
         doc_switcher.sel = id - HIT_SWITCHER;
         switcher_close(1);

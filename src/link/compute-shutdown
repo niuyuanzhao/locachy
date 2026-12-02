@@ -1,0 +1,3 @@
+#!/bin/sh
+# PID 1 runs this while the network and storage are still available.
+exec /usr/bin/python3 -I /usr/local/bin/locachy-compute stop-all --timeout 30

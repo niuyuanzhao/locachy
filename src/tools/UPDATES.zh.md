@@ -168,8 +168,10 @@ CachyOS 和 ALHP 的用 rate-mirrors。它作为系统任务运行，经过已�
 https、健康、未过期且落后不超过 10000 秒（cachyos-rate-mirrors 使用的 RATE_MIRRORS_MAX_DELAY）
 的镜像都会测速，列表收录其中每个有响应的镜像（2026-11-11 有 27 个这样的镜像）。rate-mirrors 自带
 的 cachyos 模式只测本机附近每个国家的两个镜像，所以它给出的列表只有它碰巧测到的那几个：一次测试
-得到 16 个，几分钟后只有 1 个。API 没有响应时，测速的是当前列表里的镜像。ALHP 的列表收录每个
-有响应的已知 ALHP 镜像。
+得到 16 个，几分钟后只有 1 个。API 没有响应时，测速的是当前列表里的镜像。ALHP 的候选镜像来自 ALHP 自己的
+列表，取上游发布的版本：AUR 的 `alhp-mirrorlist` 指明仓库和标签，每次排序时在 `locachy-net`
+中取该标签的 `mirrorlist`，并留作列表旁的 `.alhp-mirrorlist.upstream`。取不到时，排序会说明原因，
+并对上一次取得的列表（或当前列表）里的镜像测速。列表收录其中每个有响应的镜像。
 
 ALHP 和 CachyOS 的顺序遵循用户的规则。规则只决定顺序，每个有响应的镜像都保留：
 
@@ -208,6 +210,14 @@ ALHP 和 CachyOS 的顺序遵循用户的规则。规则只决定顺序，每个
 --validate-prepared DIR` 在一次性目标根中一起安装封存的候选包，再运行可信的
 更新冒烟检查，然后才允许宿主软件包事务。证明绑定完整候选包集合、目标包、源码哈希
 和合约 ID。检查失败、证明缺失或不匹配都会在宿主事务前停止更新。
+
+受跟踪配方的 `upstream.json` 声明更新器需要知道的事：`gate`（其证明必须带有的契约 ID）、`inputs`
+（其目录里除 `upstream.json`、适配脚本和文档外的每个文件）、`jobserver`（`make` 或 `ninja`，可加入共享
+任务池的构建工具；缺省则串行构建）和可选的 `build_weight`（较重的配方先开始）。更新检查
+（`link/local-package-gate`）运行配方自己的 `tools/test-NAME.sh`，该测试支持时传入 `--update-smoke`，
+所以新增配方不必改检查脚本。`"provider": "git"` 的配方（`pkgbuilds/gpu-unlock`）不属于更新事务：
+它的上游是一个 git 仓库，由 `locachy_upstream.prepare_git_candidate` 固定到某一次提交，按需由
+`locachy-build --local` 构建，其软件包作为该配方的本地包安装并记录。
 
 | 软件包 | 更新冒烟中保留的检查 | 单独运行的完整检查 |
 | --- | --- | --- |

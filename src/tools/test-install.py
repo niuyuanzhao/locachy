@@ -531,13 +531,18 @@ with backend.installation_lock(private=True) as inherited:
 
     def test_face_module_installs_what_settings_and_the_lock_use(self):
         # The lock's PAM file is written for howdy-git (pam_howdy.so) and
-        # linux-enable-ir-emitter-git (7.x: run --config, a TOML file); settings
-        # installs those. The installer's module must be the same packages: the
-        # releases (howdy 2.x, linux-enable-ir-emitter 6.x on OpenCV 4) are not.
-        settings = (SOURCE / "progs/settings.c").read_text(encoding="utf-8")
-        face = settings.split('#define FACE_PACKAGES "', 1)[1].split('"', 1)[0].split()
-        self.assertEqual(face, ["howdy-git", "linux-enable-ir-emitter-git"])
+        # linux-enable-ir-emitter-git (7.x: run --config, a TOML file). The
+        # installer and settings both install modules.json's howdy module
+        # (settings reads the installed file and keeps no package list of its
+        # own); it must name those packages: the releases (howdy 2.x,
+        # linux-enable-ir-emitter 6.x on OpenCV 4) are not.
+        face = ["howdy-git", "linux-enable-ir-emitter-git"]
         self.assertEqual([p for p in i.MODULES["howdy"]["packages"] if p != "python-dlib"], face)
+        settings = (SOURCE / "progs/settings.c").read_text(encoding="utf-8")
+        self.assertIn('#define MODULES_JSON_PATH "/usr/local/share/locachy/modules.json"', settings)
+        self.assertIn('module_id_complete("howdy")', settings)
+        for package in face:
+            self.assertNotIn(f'"{package}', settings)
         pam = (SOURCE / "link/pam.d/locachy-lock-face").read_text(encoding="utf-8")
         self.assertIn("pam_howdy.so", pam)
         self.assertIn("linux-enable-ir-emitter run --config", pam)

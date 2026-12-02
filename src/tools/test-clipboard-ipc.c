@@ -1,5 +1,9 @@
-/* Local clipboard API: a private daemon, no display, no user content. */
+/* Local clipboard API: a private daemon, no display, no user content. Also
+ * the text MIME ranking and clipboard_set over a terminal, with a stand-in
+ * tty backend in front of the real service. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,9 +29,93 @@ static void text_is(const char *text, size_t size, int primary)
     close(fd); free(buf);
 }
 
+/* The terminal as clipboard.c sees it (tty-backend.h declares these weak):
+ * whether it is active, and what tty_backend_clipboard_set answers by its
+ * contract: 0 all sent, 1 cut to the terminal's limit, -1 no terminal. */
+static int tty_on, tty_answer, tty_calls;
+static char tty_got[64];
+static size_t tty_len;
+int tty_backend_active(void) { return tty_on; }
+int tty_backend_clipboard_set(const char *text, size_t len)
+{
+    tty_calls++;
+    tty_len = len;
+    memcpy(tty_got, text, len < sizeof tty_got ? len : sizeof tty_got);
+    return tty_answer;
+}
+
+static void ranks(void)
+{
+    static const char *const names[] = { "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT" };
+    for (int i = 0; i < 4; i++) {
+        assert(clipboard_text_mimes[i] && strcmp(clipboard_text_mimes[i], names[i]) == 0 &&
+               clipboard_text_mime_rank(names[i]) == i);
+    }
+    assert(clipboard_text_mimes[4] == NULL);
+    assert(clipboard_text_mime_rank("text/plain;charset=UTF-8") == 0 &&
+           clipboard_text_mime_rank("TEXT/PLAIN;CHARSET=UTF-8") == 0 &&
+           clipboard_text_mime_rank("Text/Plain") == 2 && clipboard_text_mime_rank("utf8_string") == 1);
+    assert(clipboard_text_mime_rank("text/plain;charset=iso-8859-1") == -1 &&
+           clipboard_text_mime_rank("text/html") == -1 && clipboard_text_mime_rank("text/uri-list") == -1 &&
+           clipboard_text_mime_rank("image/png") == -1 && clipboard_text_mime_rank("TEXTS") == -1 &&
+           clipboard_text_mime_rank("") == -1 && clipboard_text_mime_rank(NULL) == -1);
+    puts("PASS text MIME ranks: list order, charset and type matched case-insensitively, other types -1");
+}
+
+/* clipboard_set over a terminal, against the running service. */
+static void terminal(const char *socket_path)
+{
+    tty_on = 1;
+    tty_answer = 0;
+    tty_calls = 0;
+    assert(clipboard_set(0, "terminal copy", 13) == CLIPBOARD_OK);
+    assert(tty_calls == 1 && tty_len == 13 && memcmp(tty_got, "terminal copy", 13) == 0);
+    text_is("terminal copy", 13, 0);
+    puts("PASS over a terminal the regular selection reaches the terminal (OSC 52) and the host service");
+
+    assert(clipboard_set(1, "mouse selection", 15) == CLIPBOARD_OK && tty_calls == 1);
+    text_is("mouse selection", 15, 1);
+    text_is("terminal copy", 13, 0);
+    puts("PASS over a terminal the primary selection is not sent to the terminal, only to the host service");
+
+    tty_answer = 1;
+    assert(clipboard_set(0, "long copy", 9) == CLIPBOARD_TRUNCATED && tty_calls == 2);
+    text_is("long copy", 9, 0);
+    puts("PASS a copy the terminal cut short is TRUNCATED; the host service has all of it");
+
+    tty_answer = -1;
+    assert(clipboard_set(0, "no terminal", 11) == CLIPBOARD_FAILED && tty_calls == 3);
+    text_is("no terminal", 11, 0);
+    puts("PASS a terminal write that fails is FAILED; the host service still takes the text");
+
+    /* The service refuses more than its --limit: a real failure of it. */
+    tty_answer = 0;
+    char *large = calloc(1048577, 1);
+    assert(large && clipboard_set(0, large, 1048577) == CLIPBOARD_TERMINAL_ONLY && tty_calls == 4);
+    tty_answer = 1;
+    assert(clipboard_set(0, large, 1048577) == CLIPBOARD_FAILED && tty_calls == 5);
+    free(large);
+    text_is("no terminal", 11, 0);
+    assert(setenv("LOCACHY_CLIPBOARD_SOCKET", "/nonexistent/clipboard.sock", 1) == 0);
+    tty_answer = 0;
+    assert(clipboard_set(0, "no service", 10) == CLIPBOARD_TERMINAL_ONLY && tty_calls == 6);
+    assert(clipboard_set(1, "no service", 10) == CLIPBOARD_FAILED && tty_calls == 6);
+    assert(setenv("LOCACHY_CLIPBOARD_SOCKET", socket_path, 1) == 0);
+    text_is("no terminal", 11, 0);
+    puts("PASS a copy the terminal took but the host service did not is TERMINAL_ONLY; cut and refused is FAILED");
+
+    const char *failed = clipboard_error(CLIPBOARD_FAILED), *cut = clipboard_error(CLIPBOARD_TRUNCATED),
+               *only = clipboard_error(CLIPBOARD_TERMINAL_ONLY);
+    assert(strcmp(cut, failed) != 0 && strcmp(only, failed) != 0 && strcmp(cut, only) != 0 &&
+           strstr(cut, "terminal") && strstr(only, "terminal"));
+    puts("PASS TRUNCATED and TERMINAL_ONLY have their own messages, apart from a failure");
+    tty_on = 0;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 3);
+    ranks();
     char socket_path[512];
     snprintf(socket_path, sizeof socket_path, "%s/ipc.sock", argv[2]);
     assert(setenv("LOCACHY_CLIPBOARD_SOCKET", socket_path, 1) == 0);
@@ -68,6 +156,7 @@ int main(int argc, char **argv)
     assert(clipboard_set(0, "recovered", 9) == CLIPBOARD_OK);
     text_is("recovered", 9, 0);
     puts("PASS oversized input is rejected without poisoning the local service");
+    terminal(socket_path);
     assert(kill(pid, SIGTERM) == 0);
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);

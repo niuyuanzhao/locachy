@@ -6,8 +6,9 @@
 # kernel the ESP starts always has its modules in the root and the command
 # line settings has.
 #   /usr/local/lib/locachy/boot/
-#     initramfs.img    process 1 (/usr/local/lib/locachy/init) and the font
-#                      (and what a LUKS2 root needs)
+#     initramfs.img    process 1 (/usr/local/lib/locachy/init) and the font,
+#                      the kernel's storage modules with their own index and
+#                      modprobe.d (and what a LUKS2 root needs)
 #     locachy.efi      the unified kernel image, made by ukify (systemd-stub):
 #                      the selected packaged kernel (rc.conf boot_kernel), the CPUs'
 #                      microcode first (each one only if its package is
@@ -73,6 +74,42 @@ rc_value() {
     esac
     rc_file_value "$machines_dir/$_mach.conf" "$1"
 }
+# The running system: this root is process 1's root (a chroot, such as the
+# installer's or make-root.sh's, builds boot files offline and keeps the status
+# it always had), and the machine is booted with UEFI.
+running_system() {
+    [ -d /sys/firmware/efi ] || return 1
+    _root_id=$(stat -Lc '%d:%i' /proc/1/root 2>/dev/null) && [ -n "$_root_id" ] &&
+        [ "$_root_id" = "$(stat -Lc '%d:%i' /)" ]
+}
+
+# Whether kernel module $1 is built into kernel $version (modules.builtin lists
+# the object files; names match with - and _ alike).
+builtin_has() {
+    awk -v want="$1" '
+        function norm(s) { gsub(/-/, "_", s); return s }
+        {
+            n = $0
+            sub(/.*\//, "", n)
+            sub(/\.ko$/, "", n)
+            if (norm(n) == norm(want)) { found = 1; exit }
+        }
+        END { exit !found }' "/usr/lib/modules/$version/modules.builtin"
+}
+
+# Kernel module $1 in kernel $version: its insmod lines (its own and its
+# dependencies') on stdout; status 0 when it loads or is built in (modprobe
+# -D prints nothing for a built-in one), 1 when this kernel has neither. $1
+# may be a modalias string, which only modprobe resolves.
+resolve_module() {
+    _out=$(modprobe -S "$version" -D "$1" 2>/dev/null) && _rc=0 || _rc=$?
+    printf '%s\n' "$_out" | awk '$1 == "insmod" { print $2 }'
+    if [ "$_rc" = 0 ]; then
+        return 0
+    fi
+    builtin_has "$1"
+}
+
 # intel_iommu=on: devices reach only the memory given to them (DMA through
 # ExpressCard or PCIe), when the firmware has VT-d on (AMD: on by default).
 cmdline="printk.devkmsg=on net.ifnames=0 intel_iommu=on"
@@ -178,16 +215,95 @@ file /usr/bin/kmod /usr/bin/kmod 0755 0 0
 slink /sbin/modprobe /usr/bin/kmod 0777 0 0
 EOF
     bins="/usr/bin/kmod"
-    mods="nvme vmd mmc_block sdhci_pci virtio_scsi"
+    : >"$work/req.list"
+    # On a live system, also discover kernel modules backing the root and swap
+    # block devices from /sys/dev/block (walking slaves and parent device links
+    # for drivers and modaliases) without breaking offline/chroot builds: each
+    # must be in the image (required below).
+    if running_system && command -v findmnt >/dev/null 2>&1; then
+        if ! python3 -I - <<'PY' >"$work/probed.list"
+import os, subprocess
+from pathlib import Path
+
+mods = set()
+seen_sys = set()
+
+def walk_sys(dev_dir):
+    try:
+        real = Path(os.path.realpath(dev_dir))
+    except OSError:
+        return
+    if real in seen_sys:
+        return
+    seen_sys.add(real)
+    slaves = real / "slaves"
+    if slaves.is_dir():
+        for entry in sorted(slaves.iterdir()):
+            walk_sys(entry)
+    cur = real
+    for _ in range(12):
+        # A bound device's modalias names the module that drives it, which
+        # modprobe resolves (PCI bridges, class 0x06, are the bus, not storage).
+        cls = cur / "class"
+        if (cur / "driver").is_symlink() and (cur / "modalias").is_file():
+            is_bridge = cls.is_file() and cls.read_text().strip().startswith("0x06")
+            val = (cur / "modalias").read_text(encoding="utf-8", errors="ignore").strip()
+            if val and not is_bridge:
+                mods.add(val)
+        if (cur / "device").is_symlink():
+            walk_sys(cur / "device")
+        parent = cur.parent
+        if parent == cur or str(parent) in ("/", "/sys", "/sys/devices"):
+            break
+        cur = parent
+
+sources = []
+p = subprocess.run(["findmnt", "--noheadings", "--raw", "--mountpoint", "/", "--output", "SOURCE"],
+                   capture_output=True, text=True)
+if p.returncode == 0:
+    for line in p.stdout.splitlines():
+        s = line.strip().split("[", 1)[0]
+        if s.startswith("/dev/"):
+            sources.append(s)
+try:
+    with open("/proc/swaps", encoding="utf-8", errors="ignore") as f:
+        for line in f.read().splitlines()[1:]:
+            parts = line.split()
+            if parts and parts[0].startswith("/dev/") and not parts[0].startswith("/dev/zram"):
+                sources.append(parts[0])
+except OSError:
+    pass
+
+for src in sources:
+    try:
+        st = os.stat(src)
+    except OSError:
+        continue
+    sys_blk = f"/sys/dev/block/{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    if not os.path.exists(sys_blk):
+        continue
+    walk_sys(sys_blk)
+
+for item in sorted(mods):
+    if item and not any(c.isspace() for c in item):
+        print(item)
+PY
+        then
+            echo "locachy-boot: cannot find the storage drivers of the running root and swap" >&2
+            exit 1
+        fi
+        cat "$work/probed.list" >>"$work/req.list"
+    fi
     if [ "$want_luks" = 1 ]; then
         printf 'file /sbin/cryptsetup /usr/bin/cryptsetup 0755 0 0\n' >>"$work/initramfs.list"
         printf 'dir /usr/lib/cryptsetup 0755 0 0\n' >>"$work/initramfs.list"
         printf 'dir /usr/lib/systemd 0755 0 0\n' >>"$work/initramfs.list"
         bins="$bins /usr/bin/cryptsetup"
-        mods="$mods dm_crypt algif_skcipher aesni_intel"
+        has_tpm2_token=0
         for tok in /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so \
                    /usr/lib/cryptsetup/libcryptsetup-token-locachy-tpm12.so; do
             [ -f "$tok" ] || continue
+            [ "$tok" != /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so ] || has_tpm2_token=1
             printf 'file /usr/lib/cryptsetup/%s %s 0755 0 0\n' "$(basename "$tok")" "$(realpath "$tok")" >>"$work/initramfs.list"
             bins="$bins $tok"
         done
@@ -196,12 +312,48 @@ EOF
             printf 'file /usr/lib/systemd/%s %s 0755 0 0\n' "$(basename "$sdlib")" "$(realpath "$sdlib")" >>"$work/initramfs.list"
             bins="$bins $sdlib"
         done
-        for tss in /usr/lib/libtss2-esys.so.0 /usr/lib/libtss2-mu.so.0 /usr/lib/libtss2-rc.so.0 \
-                   /usr/lib/libtss2-sys.so.1 /usr/lib/libtss2-tctildr.so.0 /usr/lib/libtss2-tcti-device.so.0; do
-            [ -f "$tss" ] || continue
-            printf 'file /usr/lib/%s %s 0755 0 0\n' "$(basename "$tss")" "$(realpath "$tss")" >>"$work/initramfs.list"
-            bins="$bins $tss"
-        done
+        # Discover tpm2-tss shared libraries dynamically from the installed
+        # package (falling back to globbing /usr/lib/libtss2-*.so* if pacman
+        # cannot list tpm2-tss) so SONAME bumps never leave TPM 2.0 unsealing
+        # silently missing a dlopen'd library in the initramfs.
+        pacman -Qlq tpm2-tss 2>/dev/null | grep -E '^/usr/lib/libtss2-[^/]+\.so(\.[0-9]+)*$' >"$work/tss.list" || true
+        if [ ! -s "$work/tss.list" ]; then
+            : >"$work/tss.list"
+            for tss in /usr/lib/libtss2-*.so*; do
+                [ -f "$tss" ] || continue
+                case "$tss" in
+                /usr/lib/libtss2-*.so|/usr/lib/libtss2-*.so.*)
+                    printf '%s\n' "$tss" >>"$work/tss.list"
+                    ;;
+                esac
+            done
+        fi
+        have_tss_esys=0
+        have_tss_tcti_device=0
+        while IFS= read -r tss; do
+            [ -n "$tss" ] && [ -f "$tss" ] || continue
+            tss_base=$(basename "$tss")
+            tss_real=$(realpath "$tss")
+            [ -f "$tss_real" ] || continue
+            real_base=$(basename "$tss_real")
+            if ! awk -v t="/usr/lib/$real_base" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list"; then
+                printf 'file /usr/lib/%s %s 0755 0 0\n' "$real_base" "$tss_real" >>"$work/initramfs.list"
+                bins="$bins $tss_real"
+            fi
+            if [ -L "$tss" ] && [ "$tss_base" != "$real_base" ]; then
+                if ! awk -v t="/usr/lib/$tss_base" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list"; then
+                    printf 'slink /usr/lib/%s %s 0777 0 0\n' "$tss_base" "$real_base" >>"$work/initramfs.list"
+                fi
+            fi
+            case "$tss_base" in
+            libtss2-esys.so.*) have_tss_esys=1 ;;
+            libtss2-tcti-device.so.*) have_tss_tcti_device=1 ;;
+            esac
+        done <"$work/tss.list"
+        if [ "$has_tpm2_token" = 1 ] && { [ "$have_tss_esys" != 1 ] || [ "$have_tss_tcti_device" != 1 ]; }; then
+            echo "locachy-boot: TPM 2.0 cryptsetup token is installed, but required libtss2-esys / libtss2-tcti-device libraries were not found" >&2
+            exit 1
+        fi
         # Process 1 measures the boot phases into PCR 11 with it, as
         # systemd-pcrphase-initrd.service does: TPM keys sealed to the signed
         # enter-initrd value open only until it measures leave-initrd.
@@ -225,34 +377,103 @@ EOF
     while read -r so; do
         [ -f "$so" ] || continue
         case "$so" in /usr/lib/systemd/*) continue ;; esac
-        grep -qxF "file /usr/lib/$(basename "$so") $(realpath "$so") 0755 0 0" "$work/initramfs.list" ||
-            printf 'file /usr/lib/%s %s 0755 0 0\n' "$(basename "$so")" "$(realpath "$so")" >>"$work/initramfs.list"
+        so_base=$(basename "$so")
+        awk -v t="/usr/lib/$so_base" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list" ||
+            printf 'file /usr/lib/%s %s 0755 0 0\n' "$so_base" "$(realpath "$so")" >>"$work/initramfs.list"
     done
-    for idx in modules.order modules.builtin modules.builtin.bin modules.builtin.modinfo \
-               modules.dep modules.dep.bin modules.alias.bin modules.symbols.bin modules.softdep; do
-        [ -f "/usr/lib/modules/$version/$idx" ] || continue
-        printf 'file /usr/lib/modules/%s/%s /usr/lib/modules/%s/%s 0644 0 0\n' \
-            "$version" "$idx" "$version" "$idx" >>"$work/initramfs.list"
+    # The kernel's modules in the image, by their place in its tree (the paths
+    # modules.dep lists, each with what it needs), as mkinitcpio's hooks take
+    # them. Its block hook: add_checked_modules '/(block|ata|scsi|fusion|nvme)/',
+    # '/drivers/usb/storage/', -f '(_cs|sl811_hcd|isp116x_hcd)' '/usb/host',
+    # '/drivers/firewire/', '/(drivers/mmc|tifm_)', 'virtio' (here its core:
+    # virtio_blk and virtio_scsi are under block and scsi), '/drivers/nvdimm/',
+    # '/drivers/pci/controller/', '/drivers/ufs/' (its spi, regulator, mfd, clk
+    # and phy are the glue of SoC boards, which these x86-64 images never
+    # start). With LUKS2, its encrypt hook (dm-crypt, add_all_modules
+    # '/crypto/'), the TPM, and its keyboard hook for the passphrase: '/usb/host'
+    # as above, usbhid, '/hid/hid', '/input/(serio|keyboard)'. An image made
+    # offline (the installer's chroot, make-root.sh) so starts from whatever
+    # disk and keyboard the machine has; process 1 loads only those a device
+    # asks for (init.c boot_coldplug_start: modload's coldplug), and dm-crypt
+    # and the ciphers as cryptsetup asks the kernel for them.
+    tree='kernel/drivers/(ata|block|scsi|message/fusion|nvme|usb/storage|usb/host|firewire|mmc|virtio|nvdimm|pci/controller|ufs)/|kernel/drivers/misc/tifm_'
+    if [ "$want_luks" = 1 ]; then
+        tree="$tree|kernel/drivers/md/|kernel/crypto/|kernel/arch/[^/]+/crypto/|kernel/lib/crypto/|kernel/drivers/char/tpm/"
+        tree="$tree|kernel/drivers/hid/hid|kernel/drivers/hid/usbhid/|kernel/drivers/input/(serio|keyboard)/"
+    fi
+    awk -v re="^($tree)" -v hosts='^kernel/drivers/usb/host/' -v skip='(_cs|sl811_hcd|isp116x_hcd)' \
+        -v top="/lib/modules/$version/" '
+        { path = $1; sub(/:$/, "", path); flat = path; gsub(/-/, "_", flat) }
+        path ~ re && !(path ~ hosts && flat ~ skip) { print top path; for (i = 2; i <= NF; i++) print top $i }' \
+        "/usr/lib/modules/$version/modules.dep" >"$work/ko.list"
+    # The drivers of the running root and swap must resolve in this kernel
+    # (a module, packed with what it needs, or built in), or the image is not
+    # made.
+    if [ -s "$work/req.list" ]; then
+        sort -u "$work/req.list" >"$work/req.sorted"
+        while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            if ! resolve_module "$m" >>"$work/ko.list"; then
+                echo "locachy-boot: required module $m is neither loadable nor built into kernel $version: the boot image is not made" >&2
+                exit 1
+            fi
+        done <"$work/req.sorted"
+    fi
+    # The modules copied aside with the kernel's lists of its built-in ones, and
+    # their own index made there (depmod -b, as mkinitcpio makes the image's):
+    # modload and the image's modprobe know only what the image holds.
+    stage=$work/modules
+    mkdir -p "$stage/usr/lib/modules/$version"
+    ln -s usr/lib "$stage/lib"
+    for idx in modules.order modules.builtin modules.builtin.modinfo; do
+        [ ! -f "/usr/lib/modules/$version/$idx" ] || cp "/usr/lib/modules/$version/$idx" "$stage/usr/lib/modules/$version/"
     done
-    for m in $mods; do
-        modprobe -S "$version" -D "$m" 2>/dev/null || true
-    done | awk '$1 == "insmod" {print $2}' | sort -u |
+    sort -u "$work/ko.list" >"$work/ko.sorted"
     while read -r ko; do
         rel=${ko#/lib/modules/"$version"/}
         rel=${rel#/usr/lib/modules/"$version"/}
         src_ko="/usr/lib/modules/$version/$rel"
-        [ -f "$src_ko" ] || continue
-        d=$(dirname "$rel")
-        cur="/usr/lib/modules/$version"
-        IFS=/
-        for part in $d; do
-            [ -n "$part" ] && [ "$part" != "." ] || continue
-            cur="$cur/$part"
-            grep -qxF "dir $cur 0755 0 0" "$work/initramfs.list" ||
-                printf 'dir %s 0755 0 0\n' "$cur" >>"$work/initramfs.list"
+        [ -f "$src_ko" ] || { echo "locachy-boot: module file $src_ko is missing" >&2; exit 1; }
+        mkdir -p "$stage/usr/lib/modules/$version/$(dirname "$rel")"
+        cp "$src_ko" "$stage/usr/lib/modules/$version/$rel"
+    done <"$work/ko.sorted"
+    if ! depmod -b "$stage" "$version" 2>"$work/depmod.log"; then
+        cat "$work/depmod.log" >&2
+        echo "locachy-boot: depmod could not index the image's modules: the boot image is not made" >&2
+        exit 1
+    fi
+    (cd "$stage/usr/lib/modules/$version" && find . -mindepth 1 | LC_ALL=C sort) | while IFS= read -r rel; do
+        rel=${rel#./}
+        if [ -d "$stage/usr/lib/modules/$version/$rel" ]; then
+            printf 'dir /usr/lib/modules/%s/%s 0755 0 0\n' "$version" "$rel"
+        else
+            printf 'file /usr/lib/modules/%s/%s %s 0644 0 0\n' "$version" "$rel" "$stage/usr/lib/modules/$version/$rel"
+        fi
+    done >>"$work/initramfs.list"
+    # modprobe.d as modload and modprobe read it (blacklist, options, softdep),
+    # so a module the system keeps out stays out before switch_root too.
+    for conf_dir in /etc/modprobe.d /usr/local/lib/modprobe.d /usr/lib/modprobe.d; do
+        [ -d "$conf_dir" ] || continue
+        dir_made=0
+        for conf in "$conf_dir"/*.conf; do
+            [ -f "$conf" ] || [ -L "$conf" ] || continue
+            if [ "$dir_made" = 0 ]; then
+                cur=
+                IFS=/
+                for part in ${conf_dir#/}; do
+                    cur="$cur/$part"
+                    grep -qxF "dir $cur 0755 0 0" "$work/initramfs.list" ||
+                        printf 'dir %s 0755 0 0\n' "$cur" >>"$work/initramfs.list"
+                done
+                unset IFS
+                dir_made=1
+            fi
+            if [ -L "$conf" ]; then
+                printf 'slink %s %s 0777 0 0\n' "$conf" "$(readlink "$conf")" >>"$work/initramfs.list"
+            else
+                printf 'file %s %s 0644 0 0\n' "$conf" "$conf" >>"$work/initramfs.list"
+            fi
         done
-        unset IFS
-        printf 'file /usr/lib/modules/%s/%s %s 0644 0 0\n' "$version" "$rel" "$src_ko" >>"$work/initramfs.list"
     done
 fi
 # The key table (make.sh: rc.conf's keymap), at its own path: process 1's
@@ -319,6 +540,20 @@ rm -f "$work/initramfs.cpio"
 # later one so signed, in the initramfs only.
 sbkey=/var/lib/sbctl/keys/db/db.key sbcert=/var/lib/sbctl/keys/db/db.pem
 pcrkey=/etc/systemd/tpm2-pcr-private-key.pem pcrpub=/etc/systemd/tpm2-pcr-public-key.pem
+if { { [ -e "$sbkey" ] || [ -L "$sbkey" ]; } && [ ! -f "$sbcert" ]; } ||
+   { [ ! -f "$sbkey" ] && { [ -e "$sbcert" ] || [ -L "$sbcert" ]; }; }; then
+    echo "locachy-boot: incomplete Secure Boot keypair ($sbkey / $sbcert); refusing to build an unsigned image" >&2
+    exit 1
+fi
+if { { [ -e "$pcrkey" ] || [ -L "$pcrkey" ]; } && [ ! -f "$pcrpub" ]; } ||
+   { [ ! -f "$pcrkey" ] && { [ -e "$pcrpub" ] || [ -L "$pcrpub" ]; }; }; then
+    echo "locachy-boot: incomplete PCR 11 keypair ($pcrkey / $pcrpub); refusing to build an image without PCR policy signature" >&2
+    exit 1
+fi
+want_sb_sign=0
+want_pcr_sign=0
+did_sb_sign=0
+did_pcr_sign=0
 set --
 for u in $microcode; do
     set -- "$@" --initrd="$u"
@@ -328,13 +563,37 @@ if [ -f "$sbkey" ] && [ -f "$sbcert" ]; then
     # it from the verified image); systemd-sbsign signs the image only.
     set -- "$@" --signtool=systemd-sbsign --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" \
         --no-sign-kernel
+    want_sb_sign=1
 fi
 if [ -f "$pcrkey" ] && [ -f "$pcrpub" ]; then
     set -- "$@" --pcr-private-key="$pcrkey" --pcr-public-key="$pcrpub" --phases=enter-initrd
+    want_pcr_sign=1
 fi
 ukify build --linux="$kernel" "$@" --initrd="$work/initramfs.img" --cmdline="$cmdline" \
     --uname="$version" --output="$work/locachy.efi" >"$work/ukify.log" 2>&1 ||
     { cat "$work/ukify.log" >&2; echo "locachy-boot: ukify failed; the boot files are left as they are" >&2; exit 1; }
+if [ "$want_sb_sign" = 1 ]; then
+    if command -v sbverify >/dev/null 2>&1; then
+        if ! sbverify --cert "$sbcert" "$work/locachy.efi" >"$work/verify.log" 2>&1; then
+            cat "$work/verify.log" >&2
+            echo "locachy-boot: Secure Boot signature verification failed (sbverify); the boot files are left as they are" >&2
+            exit 1
+        fi
+    elif command -v sbctl >/dev/null 2>&1; then
+        if ! sbctl verify "$work/locachy.efi" >"$work/verify.log" 2>&1 || grep -qi 'not signed' "$work/verify.log"; then
+            cat "$work/verify.log" >&2
+            echo "locachy-boot: Secure Boot signature verification failed (sbctl verify); the boot files are left as they are" >&2
+            exit 1
+        fi
+    else
+        echo "locachy-boot: cannot verify Secure Boot signature (neither sbverify nor sbctl found); the boot files are left as they are" >&2
+        exit 1
+    fi
+    did_sb_sign=1
+fi
+if [ "$want_pcr_sign" = 1 ]; then
+    did_pcr_sign=1
+fi
 for f in initramfs.img locachy.efi; do
     mv -f "$work/$f" "$boot/$f"
 done
@@ -342,17 +601,31 @@ done
 rm -f "$boot/vmlinuz.efi" "$boot/grub.cfg" "$boot/grubx64.efi" "$boot/intel-ucode.img" "$boot/amd-ucode.img"
 echo "locachy-boot: kernel $version, microcode:${microcode:- none}, command line: $cmdline"
 signed="unsigned"
-[ ! -f "$sbkey" ] || signed="signed for Secure Boot"
-[ ! -f "$pcrkey" ] || signed="$signed, PCR 11 policy signed"
+if [ "$did_sb_sign" = 1 ]; then
+    signed="signed for Secure Boot (verified)"
+fi
+if [ "$did_pcr_sign" = 1 ]; then
+    signed="$signed, PCR 11 policy signed"
+fi
 echo "locachy-boot: the image is $signed"
 
 # An old directory under /efi is not a mounted ESP. Do not replace files on
-# the root filesystem if the real ESP could not be mounted.
+# the root filesystem if the real ESP could not be mounted. On the running
+# system that leaves the new image unused, so it fails; in a chroot (offline
+# builds) it stays a status 0 report, as it always was.
 if [ "$(findmnt --noheadings --raw --mountpoint /efi --types vfat --output TARGET 2>/dev/null)" != /efi ]; then
+    if running_system; then
+        echo "locachy-boot: no FAT ESP mounted at /efi on the running system: the image is in $boot and is not in use; mount the ESP and run locachy-boot again" >&2
+        exit 1
+    fi
     echo "locachy-boot: no FAT ESP mounted at /efi: the image is in $boot; ESP files and NVRAM left untouched"
     exit 0
 fi
 if [ ! -d "$esp/locachy" ]; then
+    if running_system; then
+        echo "locachy-boot: no $esp/locachy installed on the running system: the image is in $boot and is not in use" >&2
+        exit 1
+    fi
     echo "locachy-boot: no $esp/locachy installed: the image is in $boot"
     exit 0
 fi

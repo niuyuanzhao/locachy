@@ -21,15 +21,14 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$group/app_source" "$group/app_abort" "$group/app_other"
-for p in xdg-shell virtual-keyboard-unstable-v1 wlr-virtual-pointer-unstable-v1 primary-selection-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/$p-protocol.c"
-done
-gcc -O2 -Wall -Wextra -Werror -I"$out" "$src/tools/test-clipboard-ordinary.c" \
-    "$out/xdg-shell-protocol.c" "$out/primary-selection-unstable-v1-protocol.c" -lwayland-client -o "$out/ordinary"
-gcc -O2 -Wall -Wextra -Werror -I"$out" "$src/tools/test-seat.c" \
-    "$out/virtual-keyboard-unstable-v1-protocol.c" "$out/wlr-virtual-pointer-unstable-v1-protocol.c" \
-    -lwayland-client -lxkbcommon -o "$out/seat"
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cc=(gcc -O2 -Wall -Wextra -Werror -I"$BASE_TEST_PROTO")
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-clipboard-ordinary.c" $BASE_TEST_LINK -o "$out/ordinary"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-seat.c" $BASE_TEST_LINK -o "$out/seat"
 cat >"$out/transaction.py" <<'PY'
 import array, os, socket, sys, time
 runtime = os.environ['XDG_RUNTIME_DIR']

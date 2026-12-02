@@ -320,17 +320,25 @@ int duress_matches(const char *secret)
 
 /* ---- LUKS2 partitions and their destruction ---- */
 
-static int is_locachy_luks(const char *dev)
+int luks2_label(const char *dev, char *label, size_t size)
 {
     uint8_t hdr[72];
+    if (size < 49) return -1;
     int fd = open(dev, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
+    if (fd < 0) return -1;
     ssize_t n = pread(fd, hdr, sizeof hdr, 0);
     close(fd);
-    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) != 0 || hdr[6] != 0 || hdr[7] != 2) return 0;
-    hdr[71] = 0; /* the 48-byte label at 24, NUL-padded */
-    const char *label = (const char *)(hdr + 24);
-    return strcmp(label, "locachy-crypt") == 0 || strcmp(label, "locachy-swap-crypt") == 0;
+    if (n != (ssize_t)sizeof hdr || memcmp(hdr, "LUKS\xba\xbe", 6) != 0 || hdr[6] != 0 || hdr[7] != 2) return -1;
+    memcpy(label, hdr + 24, 48); /* the 48-byte label at 24, NUL-padded */
+    label[48] = '\0';
+    return 0;
+}
+
+static int is_locachy_luks(const char *dev)
+{
+    char label[49];
+    return luks2_label(dev, label, sizeof label) == 0 &&
+           (strcmp(label, "locachy-crypt") == 0 || strcmp(label, "locachy-swap-crypt") == 0);
 }
 
 /* Each LOCachy LUKS2 partition's device path, through fn; the count. */

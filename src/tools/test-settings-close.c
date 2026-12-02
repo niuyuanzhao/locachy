@@ -24,6 +24,61 @@ static char fake_term_bin[256] = "/usr/local/bin/term";
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "i18n-stub.h"
 #include "jobs-double.h"
+/* The base library's conf_read, conf_update and base_valid_app_name; rc.conf
+ * itself is this test's (rc_read, rc_set, rc_update below). */
+#define rc_read fixture_unused_rc_read
+#define rc_set fixture_unused_rc_set
+#define rc_update fixture_unused_rc_update
+#define conf_write_atomic fixture_unused_conf_write_atomic
+#include "../base/rc.c"
+#undef conf_write_atomic
+#undef rc_update
+#undef rc_set
+#undef rc_read
+#include "../base/text.c"
+#include "../base/ui.c" /* the line editor, the scroll, the hit areas */
+/* Linked with the base library: what settings names of keys.c, monitors.c,
+ * open.c, theme.c, screen.c and tty-backend.c is this test's, so none of
+ * those (and what they bring) comes in beside the doubles above; none of
+ * these runs here. */
+int keys_keyboards(struct keys_keyboard *out, int max) { (void)out; (void)max; return 0; }
+int keys_last_name(char *out, size_t size) { if (size) out[0] = '\0'; return -1; }
+void keys_name_any(int on) { (void)on; }
+int keys_open(void) { return 0; }
+void keys_reload(void) {}
+int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
+const char *keys_layout_name(const char *field) { (void)field; return "us"; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
+void monitor_identity_sysfs(const char *connector, struct monitor_identity *out) { (void)connector; memset(out, 0, sizeof *out); }
+int monitor_profiles_select(const struct monitor_identity *connected, int n) { (void)connected; (void)n; return -1; }
+int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max) { (void)types; (void)values; (void)max; return 0; }
+void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize) { if (hsize) home[0] = '\0'; if (dsize) dirs[0] = '\0'; }
+int open_host(const char *name) { (void)name; return 0; }
+void open_label(const char *name, const char *type, char *label, size_t size) { (void)type; snprintf(label, size, "%s", name ? name : ""); }
+int screen_open(const char *font_path) { (void)font_path; return -1; }
+int theme_apply_desktop(void) { return 0; }
+int theme_parse_accent(const char *value, uint32_t *rgb) { (void)value; (void)rgb; return -1; }
+int theme_publish_appearance(void) { return 0; }
+void theme_resolve(const struct theme_config *config, struct theme_palette *palette) { (void)config; memset(palette, 0, sizeof *palette); }
+void tty_backend_maybe_sudo(int argc, char **argv) { (void)argc; (void)argv; }
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+const char *clipboard_error(int status) { (void)status; return "unavailable"; }
+int keys_modifiers(void) { return 0; }
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
+const struct pointer_event *pointer_last(void) { static const struct pointer_event none; return &none; }
+void screen_cursor(int shape) { (void)shape; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+void screen_cells(int *w, int *h, int *top) { if (w) *w = 0; if (h) *h = 0; if (top) *top = 0; }
+void screen_fill_px(int x, int y, int w, int h, uint32_t rgb) { (void)x; (void)y; (void)w; (void)h; (void)rgb; }
+int screen_list_cards(struct screen_card_info *out, int max) { (void)out; (void)max; return 0; }
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
+int base_app_action(const char *action, const char *name, char *why, size_t size) { (void)action; (void)name; (void)why; (void)size; return -1; }
+int base_brightness_get(int *cur, int *max_val) { (void)cur; (void)max_val; return -1; }
+int base_brightness_set(int target, int max_ref) { (void)target; (void)max_ref; return -1; }
+int base_brightness_restore(void) { return 0; }
 #undef main
 
 static int kept;
@@ -34,6 +89,25 @@ void key_close_kept(void) { kept++; }
 int key_get(void) { return *keys_in++; }
 void say(const char *fmt, ...) { (void)fmt; }
 int rc_set(const char *name, const char *value) { (void)name; (void)value; return 0; }
+
+/* One transaction: every change through rc_set. */
+int rc_update(const struct conf_change *changes, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (rc_set(changes[i].name, changes[i].value) < 0) return -1;
+    }
+    return 0;
+}
+
+/* Whole files outside rc.conf: none is written by these rows. */
+int conf_write_atomic(const char *path, const void *data, size_t length, mode_t mode)
+{
+    (void)data;
+    (void)length;
+    (void)mode;
+    fprintf(stderr, "unexpected write of %s\n", path);
+    abort();
+}
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
 int monitor_internal(const char *name) { (void)name; return 0; }
 int monitor_profiles_connected(struct monitor_identity *out, int max) { (void)out; (void)max; abort(); }
@@ -41,7 +115,7 @@ int monitor_profiles_save(const struct monitor_profile_entry *entries, int n) { 
 double uptime(void) { static double t; return t += 10; }
 int screen_cols(void) { return 100; }
 int screen_rows(void) { return 30; }
-int ui_cells(const char *s) { return (int)strlen(s); }
+int screen_char_cells(uint32_t cp) { return cp ? 1 : 0; }
 void screen_fill(int x, int y, int w, int h, uint32_t color) { (void)x; (void)y; (void)w; (void)h; (void)color; }
 void screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
 { (void)x; (void)y; (void)text; (void)fg; (void)bg; }

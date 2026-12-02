@@ -66,8 +66,6 @@
 #else
 #define BROKER_TB_BUS_DIR "/sys/bus/thunderbolt/devices"
 #endif
-#define BROKER_PUMP_USER "nobody"
-
 #define HWADDR_MAX 32
 
 void broker_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -91,8 +89,8 @@ int nl_link_list(int nl, struct link_info *links, int max);
 /* Into the namespace of netns_fd; pattern (with %d) only when the name is
  * taken there. Returns 0 or -errno. */
 int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern);
-int nl_link_up(int nl, int ifindex);
-int nl_link_down(int nl, int ifindex);
+/* Administratively up (up != 0) or down. Returns 0 or -1. */
+int nl_link_set(int nl, int ifindex, int up);
 /* 1: a usable fe80::/10 address is on ifindex (copied out); 0: none yet;
  * -1: error. *other is set when any other address exists in the namespace
  * besides loopback's. */
@@ -123,6 +121,7 @@ int sysfs_ifindex(const char *name);
 int identity_of(int nl, const char *name, int ifindex, struct identity *id);
 int identity_equal(const struct identity *a, const struct identity *b);
 int valid_ifname(const char *name);
+int format_hwaddr(const struct link_info *info, char *out, size_t size);
 
 /* extdisplay-broker-pump.c */
 struct pump_args {

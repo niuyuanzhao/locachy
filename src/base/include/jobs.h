@@ -26,7 +26,7 @@
  *                                         packages and releases its lock),
  *                                         then SIGKILL after JOBS_STOP_GRACE s
  * Any request can also be answered "error WHY" (unknown ID, malformed).
- * A ROW: ID, KIND, STATE, STATUS, POSITION, FROM, ARGS, LAST, tab separated:
+ * A ROW: ID, KIND, STATE, STATUS, POSITION, FROM, ARGS, LAST[, DOMAIN], tab separated:
  *   STATE     queued, running, stopping, done, failed, cancelled, or keys:
  *             a build (locachy-pkg's, locachy-app's) stopped for source
  *             signing keys a person has not trusted yet (locachy-build exits
@@ -37,6 +37,8 @@
  *   FROM      the program that asked (its name, /proc/PID/comm)
  *   ARGS      its arguments, separated by spaces (for people)
  *   LAST      the last line of its output
+ *   DOMAIN    optional 9th field: the kind's domain from locachy-jobs's kinds[]
+ *             ("firmware", "packages", "system", ...)
  * The files of job ID (root's): JOBS_DIR/ID.state, ID.log (its output).
  */
 #ifndef LOCACHY_JOBS_H
@@ -59,7 +61,7 @@
 
 struct jobs_row {
     int id, status, position;
-    char kind[24], state[16], from[32];
+    char kind[24], state[16], from[32], domain[24];
     char args[512], last[256];
 };
 

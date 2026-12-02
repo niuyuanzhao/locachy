@@ -18,6 +18,8 @@ import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1]
+# The shared locachy_*.py modules, imported normally, from the source tree.
+sys.path.insert(0, str(SOURCE / "link"))
 loader = importlib.machinery.SourceFileLoader("gesture_glue", str(SOURCE / "link/gestures"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 glue = importlib.util.module_from_spec(spec)
@@ -341,6 +343,26 @@ class TouchpadBindings(unittest.TestCase):
         self.assertIsNotNone(units)
         self.assertEqual(int(self.settings["swipe_threshold"]), int(float(units.group(1))))
         self.assertEqual(float(self.settings["timeout"]), 0)
+
+
+class WakeupDrain(unittest.TestCase):
+    def test_shared_drain_empties_and_raises_unexpected_errors(self):
+        import errno
+        import os
+        self.assertEqual(glue.drain_fd.__module__, "locachy_network")
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        try:
+            os.write(w, b"\0" * 100)
+            glue.drain_fd(r)
+            with self.assertRaises(BlockingIOError):
+                os.read(r, 1)
+        finally:
+            os.close(r)
+            os.close(w)
+        with self.assertRaises(OSError) as bad:
+            glue.drain_fd(r)
+        self.assertEqual(bad.exception.errno, errno.EBADF)
 
 
 class OverviewLifetime(unittest.TestCase):

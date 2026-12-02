@@ -9,7 +9,6 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <pwd.h>
 #include <sched.h>
 #include <signal.h>
@@ -21,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "sandbox.h"
 #include "view-proto.h"
 
 /* Tests run a renderer they built; never chosen at run time (view is root). */
@@ -36,7 +36,7 @@ static uint32_t serial;
  * async-signal-safe calls: the user's name and environment were looked up
  * before the fork. No supplementary group: the user's (input, video, wheel)
  * would give a broken renderer the keyboard or more. */
-static void child(int sock, uid_t uid, gid_t gid, const char *home, char *const env[])
+static void child(int sock, uid_t uid, gid_t gid, pid_t parent, const char *home, char *const env[])
 {
     int err = fcntl(2, F_DUPFD, 10);
     int s = fcntl(sock, F_DUPFD, 10);
@@ -52,9 +52,7 @@ static void child(int sock, uid_t uid, gid_t gid, const char *home, char *const 
     }
     sigemptyset(&none);
     if (setsid() < 0 || sigprocmask(SIG_SETMASK, &none, NULL) < 0 ||
-        unshare(CLONE_NEWNET) < 0 ||
-        setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0 ||
-        getuid() != uid || geteuid() != uid || setuid(0) == 0 ||
+        unshare(CLONE_NEWNET) < 0 || base_sandbox_drop(uid, gid, parent) < 0 || setuid(0) == 0 ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || chdir(home) < 0) {
         _exit(127);
     }
@@ -79,8 +77,8 @@ pid_t view_spawn(int *sock)
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) return -1;
-    pid_t pid = fork();
-    if (pid == 0) child(sv[1], uid, gid, home, env);
+    pid_t parent = getpid(), pid = fork();
+    if (pid == 0) child(sv[1], uid, gid, parent, home, env);
     close(sv[1]);
     if (pid < 0) {
         close(sv[0]);

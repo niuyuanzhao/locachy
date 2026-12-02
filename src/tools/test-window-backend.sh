@@ -10,41 +10,32 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-window-backend.sh NEW_ABSOLUTE_OUTPUT_DIRECTORY}
 [[ $out = /* && ! -e $out ]] || exit 2
-mkdir -p "$out/gen" "$out/obj" "$out/run"
+mkdir -p "$out/run"
 chmod 0700 "$out/run"
-for p in xdg-shell fractional-scale-v1 viewporter primary-selection-unstable-v1 xdg-decoration-unstable-v1 \
-         wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 wlr-virtual-pointer-unstable-v1 wlr-screencopy-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/gen/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/gen/$p-protocol.c"
-done
-cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$src/tools" -I"$out/gen")
-read -r -a deps <<<"$(pkg-config --cflags freetype2 fontconfig libnm libinput) -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -DCONFIG_LIBINPUT"
-read -r -a libs <<<"$(pkg-config --libs freetype2 fontconfig libnm libinput) -lm"
-for f in "$src"/base/*.c; do
-    n=$(basename "$f" .c)
-    [ "$n" != ime ] || continue
-    "${cc[@]}" "${deps[@]}" -DCONFIG_WAYLAND -c "$f" -o "$out/obj/win-$n.o"
-    "${cc[@]}" "${deps[@]}" -c "$f" -o "$out/obj/direct-$n.o"
-done
-proto() { for p in "$@"; do printf '%s ' "$out/gen/$p-protocol.c"; done; }
-read -r -a winproto <<<"$(proto xdg-shell fractional-scale-v1 viewporter primary-selection-unstable-v1 \
-    xdg-decoration-unstable-v1 wlr-layer-shell-unstable-v1)"
-"${cc[@]}" "${deps[@]}" -DCONFIG_WAYLAND "$src/tools/test-window-backend.c" "$out"/obj/win-*.o "${winproto[@]}" \
-    "${libs[@]}" -lwayland-client -lwayland-cursor -lxkbcommon -o "$out/window"
-"${cc[@]}" "${deps[@]}" "$src/tools/test-window-backend.c" "$out"/obj/direct-*.o "${libs[@]}" -o "$out/direct"
-"${cc[@]}" "$src/tools/test-keys.c" "$out/gen/virtual-keyboard-unstable-v1-protocol.c" \
-    -lwayland-client -lxkbcommon -o "$out/keys"
-"${cc[@]}" "$src/tools/test-click.c" "$out/gen/wlr-virtual-pointer-unstable-v1-protocol.c" \
-    -lwayland-client -o "$out/click"
-"${cc[@]}" "$src/tools/test-screenshot.c" "$out/gen/wlr-screencopy-unstable-v1-protocol.c" \
-    -lwayland-client -o "$out/shot"
-# Listener sequences that a compositor or input grab may coalesce or omit.
-winobj=()
-for obj in "$out"/obj/win-*.o; do
-    [[ $obj == */win-wayland-backend.o ]] || winobj+=("$obj")
-done
-"${cc[@]}" "${deps[@]}" -DCONFIG_WAYLAND -DWINDOW_INPUT_UNIT "$src/tools/test-window-backend.c" \
-    "${winobj[@]}" "${winproto[@]}" "${libs[@]}" -lwayland-client -lwayland-cursor -lxkbcommon -o "$out/window-input"
+cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$src/tools")
+. "$src/tools/base-library.sh"
+# The one base library (tools/base-library.sh), with the Wayland protocols' code.
+base_for_tests "$out/base-lib"
+cc+=(-I"$BASE_TEST_PROTO")
+# The program as make.sh links a window program (its WIN anchors) and as it
+# links a direct-only one (home, lock: without them), from the same library.
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/test-window-backend.c" $HOOK_THEME_WATCH $HOOK_WIN $HOOK_BASE $HOOK_BAR \
+    $BASE_TEST_LINK -o "$out/window"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/test-window-backend.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR \
+    $BASE_TEST_LINK -o "$out/direct"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-keys.c" $BASE_TEST_LINK -o "$out/keys"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-click.c" $BASE_TEST_LINK -o "$out/click"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-screenshot.c" $BASE_TEST_LINK -o "$out/shot"
+# Listener sequences that a compositor or input grab may coalesce or omit
+# (test-window-backend.c includes base/wayland-backend.c itself).
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS -DWINDOW_INPUT_UNIT "$src/tools/test-window-backend.c" \
+    $HOOK_THEME_WATCH $HOOK_WIN $HOOK_BASE $HOOK_BAR $BASE_TEST_LINK -o "$out/window-input"
 timeout 10 "$out/window-input"
 
 # The window in a screenshot: its colour's pixels and their box, the output's
@@ -84,8 +75,8 @@ counted() { for _ in $(seq 100); do [ "$(grep -Ec "$1" "$out/window.log" || true
 # The refusals need no compositor: they end before any connection.
 # (Their reasons are said to /dev/kmsg where it can be written: the statuses tell them apart.)
 status=0; timeout 10 env LOCACHY_BACKEND=wayland "$out/direct" >/dev/null 2>&1 || status=$?
-if [ "$status" = 78 ]; then pass 'a direct-only build refuses LOCACHY_BACKEND=wayland (status 78), no DRM fallback'
-else fail "direct-only build: status $status"; fi
+if [ "$status" = 78 ]; then pass 'a direct-only program (no window anchors) refuses LOCACHY_BACKEND=wayland (status 78), no DRM fallback'
+else fail "direct-only program (linked as make.sh links home and lock): status $status"; fi
 status=0; timeout 10 env LOCACHY_BACKEND=framebuffer "$out/window" >/dev/null 2>&1 || status=$?
 if [ "$status" = 78 ]; then pass 'an unknown LOCACHY_BACKEND value is refused (status 78)'
 else fail "unknown backend: status $status"; fi
@@ -159,7 +150,7 @@ else fail "click: $(grep '^BUTTON' "$out/window.log" | head -2 | tr '\n' ' ')"; 
 
 # Maximized (labwc's default W-a): a new size is K_SHOWN, and the picture fills it.
 "$out/keys" Super+a
-counted '^SHOWN' $((shown + 1)) || true
+counted '^SHOWN' $((shown + 1)) || fail 'no K_SHOWN after the maximize request'
 read -r _ mw mh _ _ _ _ _ < <(grep '^SHOWN' "$out/window.log" | tail -n 1)
 sleep .3
 "$out/shot" "$out/maximized" >/dev/null
@@ -172,15 +163,15 @@ else fail "resize: ${mw}x${mh} after ${cw}x${ch}; box ${x0},${y0}-${x1},${y1}, $
 # Closing: K_CLOSE, nothing ends by itself.
 alive() { kill -0 "$client" 2>/dev/null; }
 "$out/keys" k
-logged '^KEY 107 0$' || true
+logged '^KEY 107 0$' || fail 'key k was not delivered to the window (no KEY 107 0)'
 "$out/keys" Alt+F4
-counted '^KEPT$' 1 || true
+counted '^KEPT$' 1 || fail 'the first close was not answered (no KEPT)'
 "$out/keys" Alt+F4
 if counted '^KEPT$' 2 && [ "$(grep -c '^CLOSE$' "$out/window.log")" = 2 ] && sleep .5 && alive; then
     pass 'a program that keeps its window (key_close_kept): two quick closes are two K_CLOSE, it keeps running'
 else fail "kept: $(grep -c '^CLOSE$' "$out/window.log") K_CLOSE, $(grep -c '^KEPT$' "$out/window.log") kept"; fi
 "$out/keys" u
-logged '^KEY 117 0$' || true
+logged '^KEY 117 0$' || fail 'key u was not delivered to the window (no KEY 117 0)'
 "$out/keys" Alt+F4
 if counted '^CLOSE$' 3 && sleep .5 && alive; then
     pass 'close: K_CLOSE delivered, and the program is still running'

@@ -1,0 +1,46 @@
+{
+  "languages": [
+    { "id": "c", "syntax": ["C"], "extensions": [".c", ".h"], "server": "c" },
+    { "id": "cpp", "syntax": ["C++"], "extensions": [".cpp", ".cc", ".hpp"], "server": "c" },
+    { "id": "rust", "syntax": ["Rust"], "extensions": [".rs"], "server": "rust" },
+    { "id": "python", "syntax": ["Python"], "extensions": [".py"], "server": "python" },
+    { "id": "bash", "syntax": ["Bash"], "extensions": [".sh"], "server": "bash" },
+    { "id": "javascript", "syntax": ["JavaScript"], "extensions": [".js"], "server": "javascript" },
+    { "id": "javascriptreact", "syntax": [], "extensions": [".jsx"], "server": "javascript" },
+    { "id": "typescript", "syntax": [], "extensions": [".ts"], "server": "javascript" },
+    { "id": "typescriptreact", "syntax": [], "extensions": [".tsx"], "server": "javascript" },
+    { "id": "go", "syntax": [], "extensions": [".go"], "server": "go" },
+    { "id": "lua", "syntax": ["Lua"], "extensions": [".lua"], "server": "lua" },
+    { "id": "json", "syntax": [], "extensions": [".json"], "server": "json" },
+    { "id": "yaml", "syntax": [], "extensions": [".yaml", ".yml"], "server": "yaml" }
+  ],
+  "servers": {
+    "c": {
+      "command": ["clangd", "-log=error", "--background-index", "--limit-results=500", "--completion-style=bundled"]
+    },
+    "rust": {
+      "command": ["rust-analyzer"]
+    },
+    "python": {
+      "command": ["pylsp", "--check-parent-process"]
+    },
+    "bash": {
+      "command": ["bash-language-server", "start"]
+    },
+    "javascript": {
+      "command": ["typescript-language-server", "--stdio"]
+    },
+    "go": {
+      "command": ["gopls"]
+    },
+    "lua": {
+      "command": ["lua-language-server"]
+    },
+    "json": {
+      "command": ["vscode-json-languageserver", "--stdio"]
+    },
+    "yaml": {
+      "command": ["yaml-language-server", "--stdio"]
+    }
+  }
+}

@@ -31,6 +31,23 @@ struct auth {
     int done, status;   /* it has ended, and how: 0 succeeded (it said so and exited 0) */
 };
 
+/* The biometric ways (shared by lock.c, pam_locachy_any.c and
+ * link/locachy-security): policy kind, rc.conf switch, PAM service, lock
+ * screen label (translated), sudo prompt phrase, and whether its module needs
+ * the system bus. Order is the lock screen's and sudo PAM line's. */
+#define AUTH_BIOMETRIC_WAYS(X) \
+    X("fingerprint", "unlock_fingerprint", "locachy-lock-fingerprint", N_("Fingerprint"), "a fingerprint", 1) \
+    X("face",        "unlock_face",        "locachy-lock-face",        N_("Face"),        "your face",     0)
+
+struct auth_way {
+    const char *kind, *rc, *service, *label, *prompt;
+    int bus;
+};
+extern const struct auth_way auth_biometric_ways[];
+extern const int auth_biometric_count;
+/* The biometric way whose PAM service is service; NULL when none is. */
+const struct auth_way *auth_biometric_for(const char *service);
+
 /* Start the service (an /etc/pam.d file) for user: AUTH_AUTHENTICATE or
  * AUTH_CHANGE (the password, as root: no old one asked). -1 if it cannot. */
 int auth_start(struct auth *a, const char *service, const char *user, int what);

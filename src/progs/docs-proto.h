@@ -2,7 +2,8 @@
  * The private-file drag's shared pieces (tools/DOCUMENTS.md), for files,
  * locachy-docs and container-documents: the host document service's paths,
  * the FileTransfer key a drag offers, a container's document-portal app id
- * and the kinds of peers the service tells apart. libc only.
+ * and the kinds of peers the service tells apart. Names are base_valid_app_name's
+ * (base/rc.c).
  *
  * The control socket (SOCK_SEQPACKET, one request per message, root only):
  *   begin\nNAME...             with one O_PATH fd per NAME (at most
@@ -24,6 +25,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "base.h"
+
 #ifndef DOCS_DIR
 #define DOCS_DIR "/run/locachy/docs"
 #endif
@@ -36,20 +39,6 @@
 #define DOCS_MIME_FILES "application/vnd.portal.files" /* GTK 4.6 and older */
 #define DOCS_APP_PREFIX "org.locachy.app."
 
-/* A container's name, as link/locachy-app has them: a letter or digit, then
- * letters, digits, '.', '_' or '-'; 64 at most. */
-static inline int docs_valid_name(const char *name)
-{
-    size_t n = strlen(name);
-    if (n == 0 || n > 64) return 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = name[i];
-        int alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-        if (!alnum && (i == 0 || (c != '.' && c != '_' && c != '-'))) return 0;
-    }
-    return 1;
-}
-
 /* A native window's name, window-PROGRAM-N (process 1's, init/apps.c; its
  * cgroup app_window-PROGRAM-N): a root program of the host on the host's own
  * Wayland socket, never a container (link/locachy-app refuses such names). */
@@ -58,19 +47,13 @@ static inline int docs_window_name(const char *name)
     return strncmp(name, "window-", 7) == 0;
 }
 
-/* A container's name: a valid name that is not a native window's. */
-static inline int docs_container_name(const char *name)
-{
-    return docs_valid_name(name) && !docs_window_name(name);
-}
-
 /* Container NAME's app id at the document portal: DOCS_APP_PREFIX and NAME
  * with '_' as "__" and '.' as "_d", after a '_' when NAME begins with a digit
  * (an element of an app id cannot; '-' may be in the last one). Two names
  * never get the same id. -1 if NAME is no container name. */
 static inline int docs_app_id(const char *name, char *out, size_t size)
 {
-    if (!docs_container_name(name) || size < sizeof DOCS_APP_PREFIX + 2 * strlen(name) + 1) return -1;
+    if (!base_valid_app_name(name, 0) || size < sizeof DOCS_APP_PREFIX + 2 * strlen(name) + 1) return -1;
     size_t n = sizeof DOCS_APP_PREFIX - 1;
     memcpy(out, DOCS_APP_PREFIX, n);
     if (name[0] >= '0' && name[0] <= '9') out[n++] = '_';

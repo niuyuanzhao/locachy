@@ -7,9 +7,13 @@ set -euo pipefail
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-app-registry.sh OUTPUT_DIRECTORY}
 mkdir -p "$out"
+# The registry links the base library (tools/base-library.sh), as process 1 does.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
 exec unshare --map-root-user --mount bash -c '
 set -euo pipefail
 src=$1 out=$2
+read -r -a base_link <<<"$3"
 mount -t tmpfs tmpfs /run
 root=/run/locachy-registry-test
 mkdir -p "$root/conf" "$root/runtime" "$root/cgroup"
@@ -45,13 +49,13 @@ if [ "\${2:-}" = --own-tor ]; then set -- "\$1" "\${@:3}"; fi
 exec "$src/tools/test-app-tool.sh" "\$@"
 EOF
 chmod 755 "$root/bin/app-tool"
-gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$src/init" \
+gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" -I"$src/init" \
     -DAPP_CONF="\"$root/conf\"" -DAPP_RUN="\"$root/runtime\"" -DAPP_TOOL="\"$root/bin/app-tool\"" \
     -DAPP_CGROUP_ROOT="\"$root/cgroup\"" -DAPP_DISPLAY="\"$root/locachy-0\"" \
     -DAPP_DISPLAY_READY="\"$root/wayland-0\"" -DAPP_NATIVE_DIR="\"$root/bin\"" \
     -DAPP_CLIPBOARD="\"$src/tools/test-clipboard-double.sh\"" -DAPP_WAYLAND_RUNTIME="\"$root\"" \
     -DAPP_WINDOW_CONTROL="\"$root/no-window-control.sock\"" \
-    -o "$out/test-app-registry" "$src/tools/test-app-registry.c" "$src/init/apps.c" "$src/base/say.c"
+    -o "$out/test-app-registry" "$src/tools/test-app-registry.c" "$src/init/apps.c" "${base_link[@]}"
 "$out/test-app-registry" >"$out/registry.log"
 tail -1 "$out/registry.log"
-' _ "$src" "$out"
+' _ "$src" "$out" "$BASE_TEST_LINK"

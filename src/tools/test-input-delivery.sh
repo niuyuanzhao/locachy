@@ -10,53 +10,53 @@ mkdir -m 0700 -p "$out"
 out=$(realpath -e -- "$out")
 case "$out" in *[!a-zA-Z0-9_./-]*) printf 'Output path contains unsupported characters\n' >&2; exit 2;; esac
 [ -x "$runtime/usr/bin/labwc" ] && [ -x "$runtime/usr/lib/ld-linux-x86-64.so.2" ]
-mkdir "$out/proto" "$out/config" "$out/runtime" "$out/bin"
+mkdir "$out/config" "$out/runtime" "$out/bin"
 chmod 0700 "$out/runtime"
-for p in wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 xdg-shell \
-    wlr-foreign-toplevel-management-unstable-v1 fractional-scale-v1 viewporter \
-    relative-pointer-unstable-v1 wlr-virtual-pointer-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/proto/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/proto/$p-protocol.c"
-done
-flags=(-O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
-       -I"$src/base/include" -I"$src/base" -I"$src/tools" -I"$out/proto")
-gcc "${flags[@]}" "$src/tools/test-input-delivery-client.c" "$out/proto/xdg-shell-protocol.c" \
-    -Wl,--gc-sections -lwayland-client -lxkbcommon -o "$out/bin/client"
-gcc "${flags[@]}" "$src/tools/test-keys.c" "$out/proto/virtual-keyboard-unstable-v1-protocol.c" \
-    -Wl,--gc-sections -lwayland-client -lxkbcommon -o "$out/bin/keys"
-gcc "${flags[@]}" "$src/tools/test-click.c" "$out/proto/wlr-virtual-pointer-unstable-v1-protocol.c" \
-    -Wl,--gc-sections -lwayland-client -o "$out/bin/click"
-gcc "${flags[@]}" -U_GNU_SOURCE "$src/tools/test-seat.c" "$out/proto/virtual-keyboard-unstable-v1-protocol.c" \
-    "$out/proto/wlr-virtual-pointer-unstable-v1-protocol.c" -Wl,--gc-sections \
-    -lwayland-client -lxkbcommon -o "$out/bin/seat"
-gcc "${flags[@]}" $(pkg-config --cflags gio-2.0) "$src/tools/test-bar-keyboard.c" "$src/base/keys.c" \
-    "$src/base/control.c" "$src/base/key-action.c" "$out"/proto/*-protocol.c -Wl,--gc-sections $(pkg-config --libs gio-2.0) \
-    -lwayland-client -lwayland-cursor -lxkbcommon -o "$out/bin/bar-driver"
+# The base library (tools/base-library.sh), with the Wayland protocols' code;
+# every client and driver below links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+read -r -a base_cflags <<<"$BASE_CFLAGS"
+read -r -a base_link <<<"$BASE_TEST_LINK"
+flags=(-O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections "${base_cflags[@]}"
+       -I"$src/base/include" -I"$src/base" -I"$src/tools" -I"$BASE_TEST_PROTO")
+gcc "${flags[@]}" "$src/tools/test-input-delivery-client.c" "${base_link[@]}" -o "$out/bin/client"
+gcc "${flags[@]}" "$src/tools/test-keys.c" "${base_link[@]}" -o "$out/bin/keys"
+gcc "${flags[@]}" "$src/tools/test-click.c" "${base_link[@]}" -o "$out/bin/click"
+gcc "${flags[@]}" -U_GNU_SOURCE "$src/tools/test-seat.c" "${base_link[@]}" -o "$out/bin/seat"
+gcc "${flags[@]}" "$src/tools/test-bar-keyboard.c" "${base_link[@]}" -o "$out/bin/bar-driver"
 
 rime=0
 if [ -f "$runtime/usr/include/rime_api.h" ] && [ -f "$runtime/usr/lib/librime.so" ] && command -v bwrap >/dev/null; then
-    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" $(pkg-config --cflags gio-2.0) \
-        "$src/tools/test-bar-keyboard.c" "$src/base/keys.c" "$src/base/control.c" "$src/base/key-action.c" "$src/base/ime.c" "$out"/proto/*-protocol.c \
-        -Wl,--gc-sections -Wl,-rpath-link,"$runtime/usr/lib" -L"$runtime/usr/lib" \
-        $(pkg-config --libs gio-2.0) -lwayland-client -lwayland-cursor -lxkbcommon -lrime -o "$out/bin/rime-driver"
+    # The input method's programs, with the runtime's Rime (the host need not
+    # have it): the one base library, and base/ime.c alone compiled ahead of it
+    # on the runtime's headers (the one module that needs Rime), linked as
+    # make.sh's LIB_IME: Rime (and its Lua plugin's Lua) before the shared
+    # libraries.
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" -c "$src/base/ime.c" -o "$out/ime.o"
+    lua=$(readelf -d "$runtime/usr/lib/rime-plugins/librime-lua.so" | sed -n 's/.*(NEEDED).*\[\(liblua[^]]*\)\]$/\1/p' | head -n 1)
+    read -r -a base_ld <<<"$BASE_LTO $BASE_LINK"
+    read -r -a base_libs <<<"$BASE_LIBS"
+    ime_link=("$out/ime.o" "${base_ld[@]}" "${BASE_TEST_PROTO%/proto}/liblocachy.a"
+              -Wl,-rpath-link,"$runtime/usr/lib" -L"$runtime/usr/lib" -lrime
+              ${lua:+-Wl,--push-state,--no-as-needed -l:$lua -Wl,--pop-state} "${base_libs[@]}")
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-bar-keyboard.c" "${ime_link[@]}" \
+        -o "$out/bin/rime-driver"
     # The input method's modes and its key_ime_width_cn, with the runtime's Rime.
-    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-modes.c" \
-        -Wl,--gc-sections -Wl,-rpath-link,"$runtime/usr/lib" -L"$runtime/usr/lib" -lrime -o "$out/bin/ime-modes"
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-modes.c" "${ime_link[@]}" \
+        -o "$out/bin/ime-modes"
     for mode in enabled disabled; do
         bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
             --bind "$out" /tmp/work /tmp/work/bin/ime-modes "$mode"
     done
     # Chinese mode's punctuation (test-ime-width) and Rime's Lua beside
-    # libinput (test-ime), linked as the programs are (build-check.sh's
-    # ime-libs), with the runtime's Rime data: each on a copy of its user
-    # directory deployed again with this tree's default.custom.yaml.
-    lua=$(readelf -d "$runtime/usr/lib/rime-plugins/librime-lua.so" | sed -n 's/.*(NEEDED).*\[\(liblua[^]]*\)\]$/\1/p' | head -n 1)
-    ime_libs=(-Wl,-rpath-link,"$runtime/usr/lib" -L"$runtime/usr/lib" -lrime
-              ${lua:+-Wl,--push-state,--no-as-needed -l:$lua -Wl,--pop-state})
-    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-width.c" "$src/base/ime.c" \
-        "$src/base/rc.c" "$src/base/say.c" -Wl,--gc-sections "${ime_libs[@]}" -o "$out/bin/ime-width"
-    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime.c" "$src/base/ime.c" \
-        "$src/base/rc.c" "$src/base/say.c" -Wl,--gc-sections "${ime_libs[@]}" -linput -o "$out/bin/ime"
+    # libinput (test-ime, which opens libinput itself), with the runtime's
+    # Rime data: each on a copy of its user directory deployed again with
+    # this tree's default.custom.yaml.
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-width.c" "${ime_link[@]}" \
+        -o "$out/bin/ime-width"
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime.c" "${ime_link[@]}" -linput \
+        -o "$out/bin/ime"
     for test in ime-width ime; do
         cp -a "$runtime/var/lib/locachy/rime" "$out/$test-user"
         cp "$src/base/rime/default.custom.yaml" "$src/base/rime/easy_en.schema.yaml" \
@@ -65,9 +65,11 @@ if [ -f "$runtime/usr/include/rime_api.h" ] && [ -f "$runtime/usr/lib/librime.so
         bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
             --bind "$out" /tmp/work /tmp/work/bin/$test /tmp/work/$test-user
     done
-    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-caps-ime.c" "$src/base/ime.c" \
-        -Wl,--gc-sections "${ime_libs[@]}" -o "$out/bin/caps-ime"
-    gcc "${flags[@]}" "$src/progs/keytable.c" $(pkg-config --cflags --libs xkbcommon) -o "$out/bin/keytable"
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-caps-ime.c" "${ime_link[@]}" \
+        -o "$out/bin/caps-ime"
+    # keytable as make.sh builds it.
+    gcc "${flags[@]}" $(pkg-config --cflags xkbcommon) "$src/progs/keytable.c" "${base_link[@]}" \
+        $(pkg-config --libs xkbcommon) -o "$out/bin/keytable"
     rime=1
 else
     printf 'SKIP actual Rime: runtime headers/library or unprivileged bwrap unavailable\n'

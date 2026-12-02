@@ -29,8 +29,10 @@ char *textsel_get(void);
 int textsel_active(void);
 void textsel_clear(void);
 /* text to the primary selection (primary) or the clipboard (clipboard.h);
- * what to tell into msg: why not when it failed (1), what was copied to the
- * clipboard, "" for the primary selection (0). */
+ * what to tell into msg: why not when it failed (1); what did and did not
+ * get it when it was copied in part, over a terminal (2: copied, shown as a
+ * notice, not an error); what was copied to the clipboard, "" for the
+ * primary selection (0). */
 int textsel_copy(int primary, const char *text, char *msg, size_t size);
 
 #endif

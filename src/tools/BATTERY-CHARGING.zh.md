@@ -19,9 +19,11 @@
 ChromiumOS 模型文件绝不随 LOCachy 源码树或 ISO 镜像分发，只有用户明确开启自适应充电
 （`battery_charge_adaptive="1"`）之后才会下载。
 
-- **固定清单。** `/usr/local/share/locachy/battery/manifest.json`（由
-  `src/link/battery-adaptive-manifest.json` 安装）与编译进 `battery-history` 的副本
-  （`src/progs/battery-model-pins.h`）固定了同样两个文件：
+- **固定清单。** 固定值只写在 `src/link/battery-adaptive-manifest.json` 一处（安装为
+  `/usr/local/share/locachy/battery/manifest.json`）。`battery-history` 与设置程序编译
+  使用的 `src/progs/battery-model-pins.h` 由 `locachy-battery-model emit-header` 从清单
+  生成，不手工编辑；该头文件与生成结果不一致时，`test-battery-model.py` 报告失败。清单
+  固定了两个文件：
   - `mlservice-model-adaptive_charging-20230314.tflite`：124,324 字节
   - `mlservice-model-adaptive_charging-20230314-preprocessor.pb`：31,082 字节
 
@@ -38,8 +40,9 @@ ChromiumOS 模型文件绝不随 LOCachy 源码树或 ISO 镜像分发，只有�
 - **删除。** 系统任务 `battery-model-remove` 以 root 运行 `locachy-battery-model remove`，
   不访问网络，删除两个模型文件、安装记录以及残留的暂存文件。关闭自适应充电不会删除这些
   文件，需要运行删除任务。
-- **通知。** 下载或删除改动了文件之后，该工具向进程 1 发送 `SIGHUP`；进程 1 重新加载设
-  置，并把 `SIGHUP` 转发给 `battery-history`，使新状态立即生效。
+- **通知。** 下载或删除改动了文件之后，该工具直接向 `battery-history` 发送 `SIGHUP`（通过
+  `/var/lib/locachy/battery/service.pid` 找到它），使新状态立即生效。保存的设置不需要信号：
+  服务监视 `rc.conf`，文件被替换后自动重新加载。
 - **离线检查。** `locachy-battery-model status [--json]` 与
   `locachy-battery-model verify` 在本地检查已安装的文件，不建立网络连接。
 
@@ -70,7 +73,10 @@ FlatBuffer 与预处理器 protobuf 都能在受支持的子集内解析（FLOAT
 
 ## 硬件阈值与软件 `charge_behaviour`
 
-`battery-history` 优先使用硬件阈值：
+`battery-history` 与设置程序只读取 Linux power_supply 的标准属性名
+（`charge_control_start_threshold`、`charge_control_end_threshold`、`charge_behaviour`），
+不再探测旧驱动特有的别名。两者使用同一个支持判断，因此设置程序只在服务确实能执行时才
+提供自适应充电与立即充满。`battery-history` 优先使用硬件阈值：
 
 1. **硬件阈值（`charge_control_end_threshold`）。** 只要存在就始终优先使用，即使内核同
    时暴露了 `charge_behaviour` 也不改变原有行为。写入的阈值由 EC 自身执行，睡眠和关机期间
@@ -92,6 +98,29 @@ FlatBuffer 与预处理器 protobuf 都能在受支持的子集内解析（FLOAT
    - **低唤醒轮询。** 仅当采用软件限制的电池正在插电充电且距离停止上限不超过 3% 时，服务
      才会每 15 秒轮询一次以减少过充；进入 `Not charging`（已暂停充电）后，轮询间隔自动回
      落到 5 分钟。
+
+## 睡眠前确认
+
+睡眠钩子 `/usr/local/lib/locachy/system-sleep/battery-history`（源文件
+`src/link/battery-sleep-hook`）在每次睡眠前后运行，与进程 1 运行该目录下其他钩子的方式相同
+（参数为 `pre` 或 `post`，以及请求的睡眠方式，并设置 `SYSTEMD_SLEEP_ACTION`）。`pre` 时，它
+从 `/var/lib/locachy/battery/service.pid`（服务启动时写入、退出时删除）读取服务的进程号，
+删除 `suspend-ack`，发送 `SIGUSR1`，然后最多等待 8 秒（进程 1 最多等 10 秒）。收到 `ok`
+或服务未运行时退出码为 0；收到 `error`、无法发送信号或超时未收到回复时退出码为 1，进程 1
+会在日志中记录失败的钩子。`post` 无需处理：服务会自行发现机器已唤醒。
+
+服务收到 `SIGUSR1` 后释放所有软件 `inhibit-charge`，执行自适应控制器的挂起步骤，写出缓存
+的采样与历史，然后以原子替换的方式写入 `/var/lib/locachy/battery/suspend-ack`，内容只有
+一行：
+
+```
+<pid> <seq> ok
+<pid> <seq> error
+```
+
+`pid` 是服务的进程号，`seq` 是它已处理完的 `SIGUSR1` 请求数。`ok` 表示所有软件限制都已
+释放。`error` 表示至少有一处释放未能通过读回确认：原因和对应电池槽位会写入日志，该槽位在
+`charge-status` 中的状态变为 `error`。
 
 ## 控制器条件
 
@@ -132,6 +161,14 @@ FlatBuffer 与预处理器 protobuf 都能在受支持的子集内解析（FLOAT
 睡眠、关机以及缺失的 AC 记录，都不能证明机器一直插着电。挂钟时间的跳变会对照单调开机
 时间校正。服务不会为了调整充电目标而唤醒休眠中的机器。没有可靠 AC 记录的旧历史仍可查
 看，但不会用于学习。
+
+AC 状态由共用的电源读取代码（`src/base/power-supply.c`）判断：类型为 `Mains`、`USB*`
+或 `Wireless` 且 `scope` 不是 `Device` 的电源才计入；`online` 为任意正数即视为接通
+（USB PD 报告 2）。这类电源的 `online` 无法读取时，AC 状态记为未知，不会记为断开。
+
+曲线显示最近 7 天。已取下的电池的历史文件（`<pack>.tsv`、`<pack>.meta`、
+`charge-history-<pack>.bin` 及其 `.charge-*` 基线文件）会一直保留，直到手动删除；服务
+不会自行删除它们。
 
 ## 配置
 

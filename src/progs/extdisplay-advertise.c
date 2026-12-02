@@ -6,10 +6,8 @@
 #endif
 #include <arpa/inet.h>
 #include <errno.h>
-#include <grp.h>
 #include <limits.h>
 #include <net/if.h>
-#include <pwd.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -23,10 +21,9 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#include <linux/audit.h>
-#include <linux/capability.h>
-#include <linux/filter.h>
-#include <linux/landlock.h>
+#define EXTDISPLAY_BROKER_NO_OPENSSL
+#include "extdisplay-broker-protocol.h"
+#include "sandbox.h"
 #include <linux/seccomp.h>
 #include <avahi-common/address.h>
 #include <avahi-common/malloc.h>
@@ -38,7 +35,6 @@
 
 #define STATUS 3
 #define SERVICE "_locachy-ext._tcp"
-#define PORT 27183
 
 static AvahiSimplePoll *loop;
 static AvahiSEntryGroup *group;
@@ -47,22 +43,12 @@ static char service_name[40], host_name[48], code_txt[48], hostid_txt[48];
 static int has_code, has_hostid, paired_only;
 static AvahiAddress endpoint;
 
-static int valid_host_id(const char *s, size_t n)
-{
-    if (n < 16 || n > 32) return 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
-    }
-    return 1;
-}
-
 static int valid_code(const char *s, size_t n)
 {
-    if (n != 32) return 0; /* 26 symbols + 6 '-' */
+    if (n != EXTDISPLAY_BROKER_CODE_TEXT - 1) return 0; /* the symbols and their '-' separators */
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
-        if (i % 5 == 4) {
+        if (i % (EXTDISPLAY_BROKER_CODE_GROUP + 1) == EXTDISPLAY_BROKER_CODE_GROUP) {
             if (c != '-') return 0;
         } else if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7'))) {
             return 0;
@@ -111,7 +97,7 @@ static void server_event(AvahiServer *s, AvahiServerState state, void *userdata)
         if (!group || !txt || avahi_server_add_address(s, group, interface_index, AVAHI_PROTO_INET6, 0,
                                                host_name, &endpoint) < 0 ||
             avahi_server_add_service_strlst(s, group, interface_index, AVAHI_PROTO_INET6, 0,
-                                            service_name, SERVICE, "local", host_name, PORT, txt) < 0 ||
+                                            service_name, SERVICE, "local", host_name, EXTDISPLAY_BROKER_PORT, txt) < 0 ||
             avahi_s_entry_group_commit(group) < 0) {
             avahi_string_list_free(txt);
             stop_error();
@@ -138,24 +124,6 @@ static void goodbye_done(AvahiTimeout *timeout, void *userdata)
     avahi_simple_poll_quit(loop);
 }
 
-static int drop(uid_t uid, gid_t gid, pid_t parent)
-{
-    struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
-    struct __user_cap_data_struct caps[2] = { {0}, {0} };
-    if (!uid || !gid) return -1;
-    for (int cap = 0; cap < 64; cap++) {
-        if (prctl(PR_CAPBSET_READ, cap, 0, 0, 0) < 0) break;
-        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) return -1;
-    }
-    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0 ||
-        setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0 ||
-        prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent ||
-        syscall(SYS_capget, &header, caps) < 0) return -1;
-    for (int i = 0; i < 2; i++)
-        if (caps[i].effective || caps[i].permitted || caps[i].inheritable) return -1;
-    return 0;
-}
-
 static int sandbox(void)
 {
     struct rlimit memory = { 128ul << 20, 128ul << 20 }, files = { 64, 64 }, zero = {0, 0};
@@ -163,48 +131,10 @@ static int sandbox(void)
         setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
         setrlimit(RLIMIT_CORE, &zero) < 0 || setrlimit(RLIMIT_NPROC, &zero) < 0 ||
         setrlimit(RLIMIT_FSIZE, &zero) < 0 || setrlimit(RLIMIT_MEMLOCK, &zero) < 0) return -1;
-    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-    if (abi < 1) return -1;
-    struct landlock_ruleset_attr rules = { .handled_access_fs =
-        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
-        LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
-        LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
-        LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-        LANDLOCK_ACCESS_FS_MAKE_SYM };
-#ifdef LANDLOCK_ACCESS_FS_REFER
-    if (abi >= 2) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
-    if (abi >= 3) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-#endif
-#ifdef LANDLOCK_ACCESS_NET_BIND_TCP
-    if (abi >= 4) rules.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
-    if (abi >= 5) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-#endif
-#ifdef LANDLOCK_SCOPE_SIGNAL
-    if (abi >= 6) rules.scoped = LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
-#endif
-    int fd = (int)syscall(SYS_landlock_create_ruleset, &rules, sizeof rules, 0);
-    if (fd < 0) return -1;
-    int status = (int)syscall(SYS_landlock_restrict_self, fd, 0);
-    close(fd);
-    if (status < 0) return -1;
+    if (base_landlock_deny_all() < 0) return -1;
 #define ALLOW(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
                     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
-#if defined(__x86_64__)
-#define ARCH AUDIT_ARCH_X86_64
-#elif defined(__aarch64__)
-#define ARCH AUDIT_ARCH_AARCH64
-#else
-#error "extdisplay discovery has no sandbox for this architecture"
-#endif
     struct sock_filter filter[] = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 1, 0),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         /* Avahi asks the pending UDP datagram size before recvmsg. No other
          * ioctl is needed, especially no network configuration operation. */
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 4),
@@ -224,8 +154,7 @@ static int sandbox(void)
         ALLOW(rt_sigreturn), ALLOW(rt_sigprocmask), ALLOW(restart_syscall), ALLOW(exit), ALLOW(exit_group),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
     };
-    struct sock_fprog program = { .len = sizeof filter / sizeof filter[0], .filter = filter };
-    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
 }
 
 static long number(const char *text)
@@ -238,16 +167,19 @@ static long number(const char *text)
 
 int main(int argc, char **argv)
 {
-    struct passwd *user;
     struct in6_addr ip;
+    uid_t uid = 0;
+    gid_t gid = 0;
     unsigned char token[8];
     int type, domain;
     socklen_t size = sizeof type;
     int arg_idx = 1;
     while (arg_idx < argc) {
         if (!strcmp(argv[arg_idx], "--host-id") && arg_idx + 1 < argc) {
-            const char *hid = argv[arg_idx + 1];
-            if (!valid_host_id(hid, strlen(hid))) return 78;
+            const char *hid = argv[arg_idx + 1]; /* lowercase hex, 16 to HOST_ID_MAX - 1 */
+            size_t hid_len = strlen(hid);
+            if (hid_len < 16 || hid_len > EXTDISPLAY_BROKER_HOST_ID_MAX - 1 || strspn(hid, "0123456789abcdef") != hid_len)
+                return 78;
             snprintf(hostid_txt, sizeof hostid_txt, "hostid=%s", hid);
             has_hostid = 1;
             arg_idx += 2;
@@ -265,10 +197,8 @@ int main(int argc, char **argv)
         number(argv[arg_idx + 5]) != getppid() || geteuid() != 0 ||
         getsockopt(STATUS, SOL_SOCKET, SO_TYPE, &type, &size) < 0 || type != SOCK_SEQPACKET ||
         getsockopt(STATUS, SOL_SOCKET, SO_DOMAIN, &domain, &size) < 0 || domain != AF_UNIX ||
-        !(user = getpwnam("nobody"))) return 78;
+        base_sandbox_nobody(&uid, &gid) < 0) return 78;
     const char *ifname = argv[arg_idx + 3];
-    uid_t uid = user->pw_uid;
-    gid_t gid = user->pw_gid;
     pid_t parent = getppid();
     char code[40];
     ssize_t code_len;
@@ -284,8 +214,7 @@ int main(int argc, char **argv)
     } else {
         return 78;
     }
-    volatile char *wipe = code;
-    for (size_t i = 0; i < sizeof code; i++) wipe[i] = 0;
+    explicit_bzero(code, sizeof code);
     snprintf(service_name, sizeof service_name, "LOCachy-%02x%02x%02x%02x%02x%02x%02x%02x",
              token[0], token[1], token[2], token[3], token[4], token[5], token[6], token[7]);
     snprintf(host_name, sizeof host_name, "%s.local", service_name);
@@ -293,7 +222,7 @@ int main(int argc, char **argv)
     sigemptyset(&empty);
     sigprocmask(SIG_SETMASK, &empty, NULL);
     signal(SIGPIPE, SIG_IGN);
-    if (drop(uid, gid, parent) < 0) return 78;
+    if (base_sandbox_drop(uid, gid, parent) < 0) return 78;
     avahi_set_log_function(quiet_log);
     loop = avahi_simple_poll_new();
     if (!loop) return 78;

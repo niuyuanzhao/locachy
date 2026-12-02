@@ -6,9 +6,13 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mktemp -d "$src/.bt-ui-test-XXXXXXXX")
 printf 'Bluetooth UI test artifacts: %s\n' "$out"
 cc=${CC:-gcc}
+# The base library (tools/base-library.sh), as every program links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+# shellcheck disable=SC2086
 "$cc" -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-    -I"$src/base/include" "$src/tools/test-bluetooth-ui-grid.c" \
-    -Wl,--gc-sections -o "$out/grid"
+    -I"$src/base/include" -I"$src/base" "$src/tools/test-bluetooth-ui-grid.c" \
+    $BASE_TEST_LINK -o "$out/grid"
 export src out
 # A private devpts provides the PTY even in a disposable chroot with no /dev/pts.
 # The private network namespace cannot use host HCI controllers.

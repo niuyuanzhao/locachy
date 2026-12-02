@@ -17,7 +17,9 @@
  *   key CODE NAME S0 .. S15
  *                    the key's keysym name, and for each state (1 Shift,
  *                    2 Caps Lock locked, 4 AltGr, 8 Num Lock) its keysym and character,
- *                    "KEYSYM:CHAR" in hex, as xkb gives them; 0 for none
+ *                    "KEYSYM:CHAR" in hex, as xkb gives them; 0 for none.
+ *                    Every evdev code below KEY_CNT with a keysym: those
+ *                    past 255 (KEY_VENDOR) are bound by name (keys.c)
  *   compose KEYSYM.. : CHAR..
  *                    a dead key's (or Multi_key's) sequence and what it
  *                    types, from libxkbcommon's compose table for the
@@ -36,6 +38,7 @@
 #define CAPS_KEY 58                     /* evdev's KEY_CAPSLOCK */
 #define CAPS_OPTION "caps:capslock"     /* xkeyboard-config: that key Caps Lock alone */
 #define NSTATES 16
+#define NCODES 768                      /* evdev's KEY_CNT: the codes a key table covers */
 #define MAX_SEQUENCE 6
 #define MAX_RESULT 4
 
@@ -85,7 +88,7 @@ static unsigned text(xkb_keysym_t sym, uint32_t c)
 }
 
 /* The keysyms the layout gives, in any state: sorted, for bsearch. */
-static xkb_keysym_t reach[256 * NSTATES];
+static xkb_keysym_t reach[NCODES * NSTATES];
 static size_t nreach;
 
 static int cmp_sym(const void *a, const void *b)
@@ -234,9 +237,9 @@ int main(int argc, char **argv)
             xkb_state_unref(press);
         }
     }
-    static xkb_keysym_t syms[256][NSTATES];
-    static uint32_t chars[256][NSTATES];
-    for (int code = 1; code < 256; code++) {
+    static xkb_keysym_t syms[NCODES][NSTATES];
+    static uint32_t chars[NCODES][NSTATES];
+    for (int code = 1; code < NCODES; code++) {
         for (int s = 0; s < NSTATES; s++) {
             xkb_state_update_mask(st, (s & 1 ? shift : 0) | (s & 4 ? altgr : 0), 0,
                                   (s & 2 ? lock : 0) | (s & 8 ? num : 0), 0, 0, 0);
@@ -273,7 +276,7 @@ int main(int argc, char **argv)
         xkb_state_unref(press);
         if (role) fprintf(f, "modifier %d %d\n", code, role);
     }
-    for (int code = 1; code < 256; code++) {
+    for (int code = 1; code < NCODES; code++) {
         char name[64];
         if (syms[code][0] == XKB_KEY_NoSymbol || xkb_keysym_get_name(syms[code][0], name, sizeof name) <= 0) continue;
         fprintf(f, "key %d %s", code, name);

@@ -50,6 +50,9 @@ int file_load_encoding(const char *path, char **text, size_t *len, struct file_f
 int file_save(const char *path, const char *text, size_t len, const struct file_format *format,
               struct stat *st, char *final, size_t final_size, uint8_t digest[DIGEST_SIZE]);
 
+/* The checksum of len bytes at data (GLib's SHA-1 over git's blob header and
+ * the bytes): the one implementation for files, buffers and snapshots. */
+void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE]);
 /* The checksum of the file's bytes as the user reads them now: 0, or an
  * errno. */
 int file_digest(const char *path, uint8_t digest[DIGEST_SIZE]);

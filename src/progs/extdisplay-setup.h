@@ -6,7 +6,8 @@
  *   broker -> extdisplay   iface NAME DRIVER CARRIER [INDEX ADDRESS] ... end
  *                   changed, preparing NAME carrier|address|discovery|listener
  *                   lease NAME LINKLOCAL PORT, code GROUPS (after pair)
- *                   error TEXT
+ *                   error [retry] TEXT (retry: the broker's class for a refusal
+ *                         the frontend may repeat on its own)
  *                   paired      with exactly one SCM_RIGHTS stream
  *                   ended REASON
  *
@@ -17,9 +18,13 @@
 #ifndef LOCACHY_EXTDISPLAY_SETUP_H
 #define LOCACHY_EXTDISPLAY_SETUP_H
 #include <sys/types.h>
+#ifndef EXTDISPLAY_BROKER_NO_OPENSSL
+#define EXTDISPLAY_BROKER_NO_OPENSSL /* only the control line's constants */
+#endif
+#include "extdisplay-broker-protocol.h"
 
-#define EXTDISPLAY_SETUP_LINE 512
-#define EXTDISPLAY_SETUP_IFACES 16
+#define EXTDISPLAY_SETUP_LINE EXTDISPLAY_BROKER_LINE_MAX
+#define EXTDISPLAY_SETUP_IFACES EXTDISPLAY_BROKER_SCAN_MAX
 #define EXTDISPLAY_SETUP_NAME 16   /* an interface name with its NUL */
 
 enum extdisplay_setup_state {
@@ -65,6 +70,7 @@ struct extdisplay_setup {
     char pairing[EXTDISPLAY_SETUP_NAME];  /* the interface asked for */
     char linklocal[65], port[8], code[65]; /* shown while waiting; wiped after */
     char reason[24], error[201];
+    int error_retry;               /* error[] came with the broker's retry class */
     int stream;                    /* EXTDISPLAY_SETUP_EV_PAIRED: its descriptor */
 };
 

@@ -53,8 +53,6 @@ size_t buffer_line_of(const struct buffer *b, size_t at);
  * byte (drawn as "?"). text_decode gives the code point and its bytes. */
 uint32_t text_decode(const char *s, size_t len, size_t *bytes);
 int text_put(char *out, uint32_t cp); /* UTF-8 of cp: its bytes (1..4) */
-/* A mark drawn over the character before it (not a place for the cursor). */
-int text_combining(uint32_t cp);
 uint32_t buffer_char(const struct buffer *b, size_t at, size_t *bytes);
 size_t buffer_next_char(const struct buffer *b, size_t at);
 size_t buffer_prev_char(const struct buffer *b, size_t at);

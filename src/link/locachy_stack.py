@@ -37,15 +37,19 @@ raw ones, on which pacman resolves the stack first-repository-first.
 import argparse
 import ctypes
 import ctypes.util
-import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+# Its sibling helper modules (link/locachy_*.py, installed together) import
+# normally wherever this module was loaded from.
+if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
+    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 RECORD = "/var/lib/locachy/sync-published.json"
 _vercmp = None
 
@@ -73,19 +77,135 @@ def repositories(config):
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def desc_fields(path):
-    """%NAME% and %VERSION% of a sync database entry's desc file."""
-    fields, key = {}, None
+def parse_desc_file(path):
+    """Parse all %KEY% sections of a pacman desc file into {KEY: [lines]}."""
+    sections = {}
+    key = None
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.rstrip("\n")
             if len(line) > 2 and line[0] == "%" and line[-1] == "%":
                 key = line[1:-1]
+                sections.setdefault(key, [])
             elif not line:
                 key = None
-            elif key in ("NAME", "VERSION") and key not in fields:
-                fields[key] = line
-    return fields
+            elif key is not None:
+                sections[key].append(line)
+    return sections
+
+
+def desc_fields(path):
+    """%NAME% and %VERSION% of a sync database entry's desc file."""
+    sections = parse_desc_file(path)
+    out = {}
+    for k in ("NAME", "VERSION"):
+        vals = sections.get(k)
+        if vals:
+            out[k] = vals[0]
+    return out
+
+
+def local_db_records(db_path="/var/lib/pacman/local"):
+    """Read every installed package entry from a pacman local database directory.
+
+    Returns {name: {version, size, reason, depends, raw_depends, provides, raw_provides, path}}
+    where depends/provides have version constraints stripped and raw_* retain exact desc lines.
+    """
+    records = {}
+    if not os.path.isdir(db_path):
+        return records
+    try:
+        entries_list = sorted(os.listdir(db_path))
+    except OSError:
+        return records
+    for entry in entries_list:
+        entry_dir = os.path.join(db_path, entry)
+        desc = os.path.join(entry_dir, "desc")
+        if not os.path.isfile(desc):
+            continue
+        try:
+            sec = parse_desc_file(desc)
+        except OSError:
+            continue
+        name = (sec.get("NAME") or [""])[0]
+        if not name:
+            continue
+        version = (sec.get("VERSION") or [""])[0]
+        raw_size = (sec.get("SIZE") or [""])[0]
+        size = int(raw_size) if raw_size.isdigit() else 0
+        reason = (sec.get("REASON") or ["0"])[0]
+        raw_deps = [d.strip() for d in sec.get("DEPENDS", []) if d.strip()]
+        raw_provs = [p.strip() for p in sec.get("PROVIDES", []) if p.strip()]
+        records[name] = {
+            "version": version,
+            "size": size,
+            "reason": reason,
+            "raw_depends": raw_deps,
+            "depends": [re.split(r"[<>=:]", d, maxsplit=1)[0] for d in raw_deps],
+            "raw_provides": raw_provs,
+            "provides": [re.split(r"[<>=]", p, maxsplit=1)[0] for p in raw_provs],
+            "path": entry_dir,
+        }
+    return records
+
+
+def installed_pkg_version(name, db_path="/var/lib/pacman/local"):
+    """Return installed version string for package name in local pacman DB, or ''."""
+    db_dir = os.fspath(db_path)
+    if not os.path.isdir(db_dir):
+        return ""
+    prefix = name + "-"
+    try:
+        candidates = sorted(e for e in os.listdir(db_dir) if e.startswith(prefix))
+    except OSError:
+        return ""
+    for entry in candidates:
+        desc = os.path.join(db_dir, entry, "desc")
+        if not os.path.isfile(desc):
+            continue
+        try:
+            fields = desc_fields(desc)
+        except OSError:
+            continue
+        if fields.get("NAME") == name:
+            return fields.get("VERSION", "")
+    return ""
+
+
+def place_file(source, target):
+    """Copy source over target by rename, so a reader never sees half a file.
+    The copy is 0644 and keeps source's time: pacman's next refresh compares it
+    with the mirror's (merge)."""
+    source_s, target_s = os.fspath(source), os.fspath(target)
+    temporary = target_s + ".locachy-new"
+    shutil.copyfile(source_s, temporary)
+    os.chmod(temporary, 0o644)
+    st = os.stat(source_s)
+    os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(temporary, target_s)
+
+
+def place_db_with_sig(source_db, target_db):
+    """Replace target_db (and its .sig, if present alongside source_db) safely:
+    old signature removed first, database replaced, then new signature copied."""
+    source_s, target_s = os.fspath(source_db), os.fspath(target_db)
+    sig_src = source_s + ".sig"
+    sig_dst = target_s + ".sig"
+    _unlink(sig_dst)
+    place_file(source_s, target_s)
+    if os.path.isfile(sig_src) and not os.path.islink(sig_src):
+        place_file(sig_src, sig_dst)
+
+
+def published_mismatch(sync, config, record_path=RECORD):
+    """None when sync matches the published record (or no record exists yet),
+    else a description of what differs. Fails closed if the check errors."""
+    try:
+        if not os.path.exists(record_path):
+            return None
+        return check(sync, repositories(config), record_path)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+        return f"the published repository databases cannot be checked ({e})"
 
 
 def entries(db, tree):
@@ -115,18 +235,6 @@ def winners(layers):
             if held is None or vercmp(version, held[1]) > 0:
                 best[name] = (repo, version)
     return best
-
-
-def _place(source, target):
-    """Copy source over target by rename, so a reader never sees half a file.
-    The copy keeps source's time: pacman's next refresh compares it with the
-    mirror's (merge)."""
-    temporary = target + ".locachy-new"
-    shutil.copyfile(source, temporary)
-    os.chmod(temporary, 0o644)
-    st = os.stat(source)
-    os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
-    os.replace(temporary, target)
 
 
 def _unlink(path):
@@ -165,9 +273,9 @@ def merge(source, target, repos):
                 # Unchanged: the database and its signature go over as they are.
                 # In place (source and target the same), there is nothing to copy.
                 if os.path.abspath(db) != os.path.abspath(out):
-                    _place(db, out)
+                    place_file(db, out)
                     if os.path.isfile(db + ".sig"):
-                        _place(db + ".sig", out + ".sig")
+                        place_file(db + ".sig", out + ".sig")
                     else:
                         _unlink(out + ".sig")
                 continue
@@ -187,7 +295,7 @@ def merge(source, target, repos):
             # then tells locachy-pacman-guard it was replaced).
             os.utime(rewritten, (0, 0))
             _unlink(out + ".sig")
-            _place(rewritten, out)
+            place_file(rewritten, out)
         for name in os.listdir(target):
             # A copy an interrupted merge left, and databases of repositories
             # no longer listed.
@@ -200,26 +308,52 @@ def merge(source, target, repos):
 
 
 def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    import locachy_config
+    return locachy_config.sha256_file(path)
 
 
 def record(sync, path=RECORD):
     """Note the sha256 of each repository database in sync, as LOCachy published it."""
     data = {name: digest(os.path.join(sync, name)) for name in sorted(os.listdir(sync))
             if name.endswith(".db") and os.path.isfile(os.path.join(sync, name))}
-    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-    temporary = path + ".locachy-new"
-    with open(temporary, "w", encoding="utf-8") as f:
-        json.dump(data, f, sort_keys=True, indent=1)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(temporary, 0o644)
-    os.replace(temporary, path)
+    payload = (json.dumps(data, sort_keys=True, indent=1) + "\n").encode("utf-8")
+    import locachy_config
+    locachy_config.atomic_write_bytes(path, payload, mode=0o644)
+
+
+def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
+                 disable_sandbox_filesystem=False, epoch_date=False, repos=None):
+    """Fetch raw repository databases with pacman -Sy into raw_dir and merge them
+    into dbpath/sync via merge(). Returns the merge summary."""
+    raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(os.fspath(dbpath), "raw")
+    dbpath_s = os.fspath(dbpath)
+    raw_sync = os.path.join(raw, "sync")
+    os.makedirs(os.path.join(raw, "local"), mode=0o755, exist_ok=True)
+    os.makedirs(raw_sync, mode=0o755, exist_ok=True)
+    os.makedirs(os.path.join(dbpath_s, "local"), mode=0o755, exist_ok=True)
+    if epoch_date:
+        for name in os.listdir(raw_sync):
+            if name.endswith(".db") or name.endswith(".db.sig"):
+                os.utime(os.path.join(raw_sync, name), (0, 0))
+    cmd = ["pacman", "-Sy"]
+    if disable_sandbox_filesystem:
+        cmd.append("--disable-sandbox-filesystem")
+    cmd += ["--config", os.fspath(config), "--dbpath", raw, "--logfile", "/dev/null"]
+    if net is not None:
+        cmd = net(cmd)
+    run_kwargs = {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True,
+                  "env": dict(os.environ, LC_ALL="C")}
+    if timeout is not None:
+        run_kwargs["timeout"] = timeout
+    p = subprocess.run(cmd, **run_kwargs)
+    if p.returncode != 0:
+        output = "\n".join(x for x in (p.stdout or "", p.stderr or "") if x).strip()
+        raise RuntimeError("repository refresh failed" + (":\n" + output if output else
+                                                          f" (pacman exit {p.returncode})"))
+    if not any(name.endswith(".db") for name in os.listdir(raw_sync)):
+        raise RuntimeError("repository refresh returned success but no repository databases were written")
+    repo_list = list(repos) if repos is not None else repositories(os.fspath(config))
+    return merge(raw_sync, os.path.join(dbpath_s, "sync"), repo_list)
 
 
 def check(sync, repos, path=RECORD):

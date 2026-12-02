@@ -24,16 +24,32 @@ defs=(-DJOBS_DIR="\"$t/jobs\"" -DJOBS_CGROUP="\"$t/cgroup\"" -DJOBS_PROC="\"$t/p
       -DJOBS_LIB="\"$t/lib\"" -DBATTERY_MODEL_CMD="\"$t/bin/locachy-battery-model\""
       -DJOBS_UNTRUSTED_KEYS="\"$t/untrusted-keys\"" -DJOBS_STOP_GRACE=2
       -DJOBS_PKG_LOCK="\"$t/pkg.lock\"" -DJOBS_CONTAINERS="\"$t/containers\"" -DJOBS_TEST_DRAIN_ANY)
-cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/tools" "${defs[@]}")
-"${cc[@]}" "$src/progs/locachy-jobs.c" -o "$out/locachy-jobs" || exit 1
-"${cc[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer "$src/progs/locachy-jobs.c" \
-    -o "$out/locachy-jobs-san" || exit 1
-"${cc[@]}" "$src/tools/test-jobs.c" "$src/base/jobs.c" -o "$out/test-jobs" || exit 1
+# Both link the base library (tools/base-library.sh). The client's base/jobs.c
+# is the library's, with the system's paths: in the namespace below they lead
+# to the fixtures the service uses.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || exit 1
+read -r -a base_link <<<"$BASE_TEST_LINK"
+read -r -a crypto_cflags <<<"$(pkg-config --cflags libcrypto)"
+read -r -a crypto_libs <<<"$(pkg-config --libs libcrypto)"
+cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" -I"$src/tools"
+    "${defs[@]}")
+"${cc[@]}" "${crypto_cflags[@]}" "$src/progs/locachy-jobs.c" \
+    "${base_link[@]}" "${crypto_libs[@]}" -o "$out/locachy-jobs" || exit 1
+"${cc[@]}" "${crypto_cflags[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "$src/progs/locachy-jobs.c" "${base_link[@]}" "${crypto_libs[@]}" -o "$out/locachy-jobs-san" || exit 1
+"${cc[@]}" "$src/tools/test-jobs.c" "${base_link[@]}" -o "$out/test-jobs" || exit 1
 
 inner='
 set -u
 src=$1 run=$2 t=$3 server=$4 client=$5
 mount -t tmpfs -o mode=0755 tmpfs /run || exit 9
+# The client (base/jobs.c, the system paths JOBS_DIR and JOBS_CGROUP of
+# base/include/jobs.h) reaches the service of the fixtures.
+mount -t tmpfs -o mode=0755 tmpfs /sys/fs/cgroup || exit 9
+mkdir -p /run/locachy
+ln -s "$t/jobs" /run/locachy/jobs
+ln -s "$t/cgroup" /sys/fs/cgroup/locachy-jobs
 mkdir -p "$t/cgroup/service" "$t/proc" "$t/bin" "$t/lib" "$t/files" "$t/containers"
 echo "package=\"x\"" >"$t/containers/alpha.conf"
 echo "host=\"1\"" >>"$t/containers/alpha.conf"
@@ -106,6 +122,7 @@ check "a container removal takes --data only" refuse app-remove alpha --force
 check "a firmware archive that is not there is refused" refuse fw-local-install /nonexistent.cab
 check "a relative firmware archive is refused" refuse fw-local-install files/fw.cab
 check "a release from ftp is refused" refuse fw-install-release dev ftp://example.org/x.cab
+check "a firmware release from a plain http URL is refused" refuse fw-install-release dev http://example.org/x.cab
 check "a release with a space is refused" refuse fw-install-release dev "https://example.org/x y.cab"
 check "an SPI region list with an empty region is refused" refuse spi-write internal "$rom" --regions "fd,,bios"
 check "an SPI probe takes no regions" refuse spi-probe internal --regions fd
@@ -119,7 +136,7 @@ check "a BIOS value with a newline is refused" refuse bios-set Boot.Order "$(pri
 check "graphics MUX rejects unknown modes" refuse gpu-graphics-mux auto
 check "graphics MUX rejects extra arguments" refuse gpu-graphics-mux hybrid --force
 check "discrete GPU rejects a PCI path" refuse gpu-graphics-dgpu /sys/bus/pci/devices
-check "NVIDIA driver rejects unknown branch" refuse gpu-driver-set 470xx
+check "NVIDIA driver rejects malformed branch" refuse gpu-driver-set 470xx-extra
 check "NVIDIA driver rejects missing branch" refuse gpu-driver-set
 check "NVIDIA driver rejects extra argument" refuse gpu-driver-set open --force
 check "NVIDIA GSP rejects unknown mode" refuse gpu-driver-gsp maybe
@@ -146,6 +163,9 @@ check "direct NVIDIA MUX is taken" accept gpu-graphics-mux discrete
 check "discrete GPU disable is taken" accept gpu-graphics-dgpu off
 check "NVIDIA open DKMS branch is taken" accept gpu-driver-set open
 check "NVIDIA 580xx DKMS branch is taken" accept gpu-driver-set 580xx
+check "NVIDIA numbered open DKMS branch is taken" accept gpu-driver-set 580xx-open
+check "NVIDIA older numbered DKMS branch is taken" accept gpu-driver-set 470xx
+check "NVIDIA unnumbered proprietary DKMS branch is taken" accept gpu-driver-set proprietary
 check "NVIDIA off branch is taken" accept gpu-driver-set off
 check "NVIDIA GSP auto is taken" accept gpu-driver-gsp auto
 check "NVIDIA GSP off is taken" accept gpu-driver-gsp off
@@ -165,6 +185,9 @@ check "the periodic ranking runs locachy-repos rank --due" grep -q "locachy-repo
 check "a BIOS setting: locachy-firmware bios-set, two words" grep -q "locachy-firmware bios-set Boot.Order -1 \[3\]" "$t/calls"
 check "NVIDIA driver set invokes locachy-nvidia set open" grep -q "locachy-nvidia set open \[2\]" "$t/calls"
 check "NVIDIA driver set invokes locachy-nvidia set 580xx" grep -q "locachy-nvidia set 580xx \[2\]" "$t/calls"
+check "NVIDIA driver set forwards the numbered open branch" grep -q "locachy-nvidia set 580xx-open \[2\]" "$t/calls"
+check "NVIDIA driver set forwards the older numbered branch" grep -q "locachy-nvidia set 470xx \[2\]" "$t/calls"
+check "NVIDIA driver set forwards the unnumbered branch" grep -q "locachy-nvidia set proprietary \[2\]" "$t/calls"
 check "NVIDIA GSP invokes locachy-nvidia gsp off" grep -q "locachy-nvidia gsp off \[2\]" "$t/calls"
 check "a security switch: locachy-security, its words" grep -q "locachy-security set login-skip off \[3\]" "$t/calls"
 check "a named path with a space is taken whole, as one copy" grep -q "fwupd-action local-install $t/jobs/[0-9]*.input \[3\]" "$t/calls"
@@ -226,9 +249,14 @@ check "gpu-unlock-set accepts BDF and off" accept gpu-unlock-set 0000:01:00.0
 check "gpu-unlock-set accepts off" accept gpu-unlock-set off
 check "gpu-unlock-remove refuses extra arg" refuse gpu-unlock-remove now
 check "gpu-unlock-remove is accepted" accept gpu-unlock-remove
-check "gpu-power-apply refuses unknown mode" refuse gpu-power-apply turbo
+check "gpu-power-apply refuses a mode name with a shell character" refuse gpu-power-apply "full;id"
+check "gpu-power-apply refuses an uppercase mode name" refuse gpu-power-apply Full
+check "gpu-power-apply refuses a mode name not starting with a letter" refuse gpu-power-apply _full
+check "gpu-power-apply refuses a mode name of 33 characters" refuse gpu-power-apply abcdefghijklmnopqrstuvwxyz0123456
+check "gpu-power-apply refuses two modes" refuse gpu-power-apply full eco
 check "gpu-power-apply accepts no arg and valid modes" accept gpu-power-apply
 check "gpu-power-apply accepts full" accept gpu-power-apply full
+check "gpu-power-apply accepts any profile mode name" accept gpu-power-apply quiet_2
 check "gpu-powerd refuses invalid value" refuse gpu-powerd auto
 check "gpu-powerd accepts on" accept gpu-powerd on
 check "the rebuild is a fixed queued kind" accept locachy-rebuild
@@ -254,6 +282,7 @@ check "gpu-unlock-install ran locachy-gpu-unlock install --target all" grep -q "
 check "gpu-unlock-set ran locachy-gpu-unlock set 0000:01:00.0" grep -q "locachy-gpu-unlock set 0000:01:00.0 \[2\]" "$t/calls"
 check "gpu-unlock-remove ran locachy-gpu-unlock remove" grep -q "locachy-gpu-unlock remove \[1\]" "$t/calls"
 check "gpu-power-apply ran locachy-gpu-power apply full" grep -q "locachy-gpu-power apply full \[2\]" "$t/calls"
+check "gpu-power-apply ran locachy-gpu-power apply quiet_2" grep -q "locachy-gpu-power apply quiet_2 \[2\]" "$t/calls"
 check "gpu-powerd ran locachy-gpu-power nvidia-powerd on" grep -q "locachy-gpu-power nvidia-powerd on \[2\]" "$t/calls"
 # Storage volume kinds: strict argument validation and exact argv dispatch.
 check "storage-mount refuses uppercase name" refuse storage-mount Data
@@ -639,13 +668,14 @@ echo "$pass passed, $fail failed"
 
 status=0
 for server in locachy-jobs locachy-jobs-san; do
+    job_rc=0
     timeout 300 unshare --map-auto --map-root-user --mount bash -c "$inner" sh "$src" "$run" "$t" \
-        "$out/$server" "$out/test-jobs" >"$out/$server.log" 2>&1 || status=1
-    if grep -qx 'ALL PASSED' "$out/$server.log" && ! grep -qE 'Sanitizer|runtime error' "$out/$server.log"; then
+        "$out/$server" "$out/test-jobs" >"$out/$server.log" 2>&1 || job_rc=$?
+    if [ "$job_rc" -eq 0 ] && grep -qx 'ALL PASSED' "$out/$server.log" && ! grep -qE 'Sanitizer|runtime error' "$out/$server.log"; then
         grep '^PASS' "$out/$server.log" | sed "s/^PASS/PASS ($server)/"
     else
         grep '^FAIL' "$out/$server.log" | sed "s/^FAIL/FAIL ($server)/" || true
-        echo "FAIL locachy-jobs ($server): $out/$server.log"
+        echo "FAIL locachy-jobs ($server, status $job_rc): $out/$server.log"
         status=1
     fi
 done

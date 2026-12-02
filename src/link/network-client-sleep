@@ -1,0 +1,10 @@
+#!/bin/sh
+# network-client's system-sleep hook: process 1 runs every executable of
+# /usr/local/lib/locachy/system-sleep as systemd-sleep runs its hooks
+# (pre|post, then the sleep asked for; SYSTEMD_SLEEP_ACTION the one done).
+# Before: NetworkManager deactivates its devices; after: cards back on the
+# host go to locachy-net and NetworkManager activates again, or the network
+# service starts again when it does not answer (network-client --sleep).
+set -eu
+[ $# -ge 1 ] || { echo "usage: network-client-sleep pre|post [ACTION]" >&2; exit 2; }
+exec "${LOCACHY_NETWORK_CLIENT:-/usr/local/lib/locachy/network-client}" --sleep "$1" "${SYSTEMD_SLEEP_ACTION:-${2:-sleep}}"

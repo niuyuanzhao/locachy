@@ -26,6 +26,9 @@
 #define APP_WINDOW_CONTROL "/nonexistent/locachy-control.sock"
 #include "../init/apps.c"
 
+int init_session_caps(int desired) { (void)desired; return -1; }
+void init_session_caps_release(void) {}
+
 #include <stdarg.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>

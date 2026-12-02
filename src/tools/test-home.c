@@ -1,16 +1,24 @@
 /* Drive the actual home handlers with host-control and screen test doubles,
- * and the pointer with synthetic events.
- * Build with base/ui.c and base/textsel.c. */
+ * and the pointer with synthetic events. It links the base library. Its
+ * process-1 calls (base_apps, base_app_action, base_tasks, base_open,
+ * base_open_on, base_desktop_open, base_kill, base_reboot, base_poweroff) are
+ * doubles: there is no process 1 here, and none of them shares an object of
+ * the library with what home uses for real. rc.conf is a fixture file: the
+ * build compiles base/rc.c with -DRC_CONF=DIR/rc.conf, DIR the directory this
+ * test is given. The clipboard is the real clipboard.c talking to a fixture
+ * service (clipboard-fixture.h); say and uptime are the library's.
+ *   test-home DIR   (DIR: a new directory for the fixtures) */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 static char fixture_dir[256] = "/tmp";
 #define HOME_APP_RUN fixture_dir
 #define HOME_CONT_CONF fixture_dir
+#define klogctl fixture_klogctl /* the kernel ring buffer's fixture (klog_fixture) */
 #define main home_program_main
 #include "../progs/home.c"
 #include "i18n-stub.h"
-#include "clipboard.h"
+#include "clipboard-fixture.h"
 #undef main
 #include <assert.h>
 #include <setjmp.h>
@@ -20,20 +28,26 @@ static char fixture_dir[256] = "/tmp";
 static int start_calls, freeze_calls, stop_calls, show_calls, opens, desktop_opens, kills;
 static int reboots, poweroffs, files_views;
 static int running, beta_failed, gamma_listed;
-static char copied[2][4096];
+static char (*const copied)[4096] = clipboard_fixture_text; /* [0] the clipboard, [1] the primary selection */
 static const char *klog_fixture = "";
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
+void screen_cursor(int shape) { (void)shape; }
+void key_close_kept(void) {}
 
-int clipboard_set(int primary, const void *text, size_t size)
-{
-    snprintf(copied[primary ? 1 : 0], sizeof copied[0], "%.*s", (int)size, (const char *)text);
-    return CLIPBOARD_OK;
-}
-const char *clipboard_error(int status) { return status == CLIPBOARD_OK ? "ok" : "failed"; }
 
-int home_klog_read(char *buf, int size)
+/* klogctl as the kernel gives it: 10 the buffer's size, 3 the text read (at most len). */
+int fixture_klogctl(int type, char *buf, int len)
 {
-    return snprintf(buf, (size_t)size, "%s", klog_fixture);
+    size_t n = strlen(klog_fixture);
+    if (type == 10) return (int)n;
+    if (type != 3) return -1;
+    if (n > (size_t)len) n = (size_t)len;
+    memcpy(buf, klog_fixture, n);
+    return (int)n;
 }
+
+void panel_containers_invalidate(void) {} /* panel.c's: the top bar's cache, none here */
 
 void base_apps(char *out, size_t size)
 {
@@ -58,16 +72,20 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
     return 0;
 }
 
-/* rc.conf's settings as a double: rc_settings, name and value pairs. */
+/* rc.conf as a fixture: settings, name and value pairs, written to RC_CONF
+ * in one rename (a new file, which rc_read reads again). */
 static const char *const default_settings[] = {
     "program_term", "/usr/local/bin/term",
     "program_network", "/usr/local/bin/term /usr/bin/nmtui", NULL
 };
-static const char *const *rc_settings = default_settings;
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
+static void use_rc(const char *const *settings)
 {
-    for (const char *const *p = rc_settings; *p; p += 2) fn(p[0], p[1], arg);
-    return 0;
+    char tmp[sizeof RC_CONF + 8];
+    snprintf(tmp, sizeof tmp, "%s.new", RC_CONF);
+    FILE *f = fopen(tmp, "w");
+    assert(f);
+    for (const char *const *p = settings; *p; p += 2) fprintf(f, "%s=\"%s\"\n", p[0], p[1]);
+    assert(fclose(f) == 0 && rename(tmp, RC_CONF) == 0);
 }
 void base_tasks(char *out, size_t size) { if (size) out[0] = '\0'; }
 static char opened_output[32], opened_task[256]; /* the task's argv, joined with spaces */
@@ -209,9 +227,7 @@ int key_poll_timeout(int fd, int timeout)
     if (key == K_POINTER) mouse = *events++;
     return key;
 }
-double uptime(void) { return 1.0; }
 int keys_modifiers(void) { return 0; }
-void say(const char *format, ...) { (void)format; }
 
 /* Some row of the screen shows text. */
 static int canvas_has(const char *text)
@@ -268,10 +284,16 @@ static void drive_home(const int *keys, const struct pointer_event *pointer)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1) {
-        snprintf(fixture_dir, sizeof fixture_dir, "%s", argv[1]);
-        mkdir(fixture_dir, 0700);
+    size_t dir_len = argc > 1 ? strlen(argv[1]) : 0;
+    if (argc < 2 || strncmp(RC_CONF, argv[1], dir_len) != 0 || strcmp(RC_CONF + dir_len, "/rc.conf") != 0) {
+        printf("FAIL home: build it with base/rc.c and -DRC_CONF='\"%s/rc.conf\"' (it has %s)\n",
+               argc > 1 ? argv[1] : "DIR", RC_CONF);
+        return 1;
     }
+    snprintf(fixture_dir, sizeof fixture_dir, "%s", argv[1]);
+    assert(mkdir(fixture_dir, 0700) == 0);
+    use_rc(default_settings);
+    clipboard_fixture_start(fixture_dir);
     load();
     refresh();
     assert(napps == 2 && nentries == 4 && entries[0].builtin == BUILTIN_DESKTOP &&
@@ -596,9 +618,13 @@ int main(int argc, char **argv)
     assert(lf);
     for (int i = 1; i <= 25; i++) fprintf(lf, "beta log line %02d: Wayland display disconnected\n", i);
     fclose(lf);
+    /* As klogctl(SYSLOG_ACTION_READ_ALL) gives them: the kernel's own lines with
+     * facility 0 (<6>), lines written to /dev/kmsg by say() with the user
+     * facility the kernel assigns them (<14>: LOG_USER, KERN_INFO). */
     klog_fixture = "<6>[   12.340000] usb 1-1: noise from kernel driver\n"
-                   "<6>[   45.100000] seat: released in 52 ms (gestures 50 ms)\n"
-                   "<6>[   45.110000] init: ending locachy-seat to take the screens back\n";
+                   "<14>[   45.100000] seat: released in 52 ms (gestures 50 ms)\n"
+                   "<14>[   45.105000] extdisplay: link down\n"
+                   "<14>[   45.110000] init: ending locachy-seat to take the screens back\n";
     draw(0);
     assert(canvas_has("inspect /run/locachy/apps/beta.log") && canvas_has("L: logs"));
     copied[0][0] = '\0';
@@ -620,7 +646,8 @@ int main(int argc, char **argv)
     log_system = 1; log_from = 0;
     draw(0);
     assert(canvas_has("Log: system log") && canvas_has("Tab: container log") &&
-           canvas_has("init: ending locachy-seat") && !canvas_has("usb 1-1: noise"));
+           canvas_has("init: ending locachy-seat") && canvas_has("extdisplay: link down") &&
+           !canvas_has("usb 1-1: noise"));
     copied[0][0] = '\0';
     copy_log(1);
     assert(strstr(copied[0], "seat: released in 52 ms") && !strstr(copied[0], "usb 1-1: noise"));
@@ -655,7 +682,7 @@ int main(int argc, char **argv)
     beta_failed = 0;
     log_shown = jobs_shown = 0;
     confirming = CONF_NONE;
-    rc_settings = sectioned;
+    use_rc(sectioned);
     selected = 0;
     load();
     refresh();
@@ -708,7 +735,7 @@ int main(int argc, char **argv)
             "program_network", "/usr/local/bin/term /usr/bin/nmtui",
             NULL
         };
-        rc_settings = three_two_three;
+        use_rc(three_two_three);
         load();
         int p0 = napps, s0 = napps + 5;
         /* Programs: [desktop, files, term] (3), [view, edit] (2); System: [settings, packages, network] (3), [reboot, power off] (2). */
@@ -722,7 +749,7 @@ int main(int argc, char **argv)
         /* Bottom-left (reboot, col 0) pressing Down stays on reboot. */
         selected = s0 + 3;
         move_selection(K_DOWN); assert(selected == s0 + 3);
-        rc_settings = sectioned;
+        use_rc(sectioned);
         load();
     }
     move_selection(K_EOL); assert(selected == last_pos);
@@ -743,21 +770,21 @@ int main(int argc, char **argv)
         "program_bluetooth", "/usr/local/bin/term /usr/bin/bluetui", NULL
     };
     selected = sys + 4; /* firmware */
-    rc_settings = fewer;
+    use_rc(fewer);
     load();
     assert(nentries == 5 && strcmp(entries[selected - napps].name, "firmware") == 0);
     gamma_listed = 1;
     refresh();
     assert(napps == 3 && strcmp(entries[selected - napps].name, "firmware") == 0);
-    rc_settings = sectioned;
+    use_rc(sectioned);
     load();
     assert(strcmp(entries[selected - napps].name, "firmware") == 0);
     selected = napps + nentries + 1;
-    rc_settings = fewer;
+    use_rc(fewer);
     load();
     assert(selected == napps + nentries + 1); /* power off stays power off */
     selected = napps + nentries;
-    rc_settings = sectioned;
+    use_rc(sectioned);
     load();
     assert(selected == napps + nentries); /* reboot stays reboot */
     gamma_listed = 0;
@@ -811,7 +838,7 @@ int main(int argc, char **argv)
     draw(0);
     assert(press(HIT_KEY + 'j', BTN_LEFT, 1, 0) == 'j' && press(HIT_KEY + 'l', BTN_LEFT, 1, 0) == 'l' &&
            press(HIT_KEY + 'k', BTN_LEFT, 1, 0) == 'k');
-    rc_settings = default_settings;
+    use_rc(default_settings);
     load();
     puts("PASS home sections: Containers, Programs, System and hardware titled, never selected; keys, mouse, "
          "scrolling and names across load at the smallest screens");
@@ -831,7 +858,7 @@ int main(int argc, char **argv)
         { "view", "/usr/local/bin/view" }, { "settings", "/usr/local/bin/settings" },
         { "mixer", "/usr/local/bin/term /usr/bin/wiremix" },
     };
-    rc_settings = launched; /* rc.conf changed while home was away: run_requested reads it */
+    use_rc(launched); /* rc.conf changed while home was away: run_requested reads it */
     selected = 0;
     confirming = CONF_NONE;
     assert(take_requests() == 0);
@@ -859,7 +886,7 @@ int main(int argc, char **argv)
         "program_reboot", "/usr/local/bin/note",
         "program_poweroff", "/usr/local/bin/note", NULL
     };
-    rc_settings = power_collision;
+    use_rc(power_collision);
     int rb = reboots, po = poweroffs;
     before = opens;
     snprintf(program_asked, sizeof program_asked, "%s", HOME_REQUEST_REBOOT);
@@ -875,7 +902,7 @@ int main(int argc, char **argv)
     snprintf(program_asked, sizeof program_asked, "reboot");
     assert(take_requests() && confirming == CONF_NONE && opens == before + 1 &&
            !strcmp(opened_task, "/usr/local/bin/note") && reboots == rb && poweroffs == po);
-    rc_settings = default_settings;
+    use_rc(default_settings);
     load();
     puts("PASS reserved desktop power requests only open home Y/N prompts; Enter/N cancel and ordinary program names do not collide");
     puts("PASS a program asked for by name runs from home's own list as Enter runs it (view, settings, mixer); "
@@ -887,7 +914,9 @@ int main(int argc, char **argv)
     char alpha_conf[320];
     snprintf(alpha_conf, sizeof alpha_conf, "%s/alpha.conf", fixture_dir);
     FILE *cf = fopen(alpha_conf, "w");
-    assert(cf && fputs("package=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\nnetwork=\"1\"\ntor=\"1\"\n", cf) >= 0 &&
+    /* The capability is the preset's own_tor="1" (base/include/own-tor.h). */
+    assert(cf && fputs("package=\"tor-browser-bin\"\ncommand=\"/usr/bin/tor-browser\"\nnetwork=\"1\"\ntor=\"1\"\n"
+                       "own_tor=\"1\"\n", cf) >= 0 &&
            fclose(cf) == 0);
     running = 0;
     refresh();
@@ -911,9 +940,9 @@ int main(int argc, char **argv)
     apps[0].marked = apps[1].marked = 0;
     puts("PASS a mixed selection counts only the affected Tor Browser and preserves ordinary resume actions");
     static const char *const tor_on_rc[] = { "service_tor", "/usr/local/lib/locachy/tor-client", NULL };
-    rc_settings = tor_on_rc;
+    use_rc(tor_on_rc);
     assert(!prepare_own_tor(1));
-    rc_settings = default_settings;
+    use_rc(default_settings);
     unlink(alpha_conf);
     puts("PASS Tor container with service_tor off warns in home and sends open-own-tor / start-own-tor on Y or Enter");
     free(apps);

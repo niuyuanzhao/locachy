@@ -33,6 +33,38 @@ void screen_cell_at(int x, int y, int *col, int *row) { *col = x / 10; *row = y 
 void screen_cursor_move(int x, int y) { (void)x; (void)y; }
 void screen_cursor_visible(int on) { (void)on; }
 double screen_scale(void) { return 1.0; }
+/* The rest of the screen calls pointer.c makes, for one 1920x1080 screen with
+ * no other program's screen beside it (test-pointer.c stubs the same set for
+ * two outputs). Without them the base library's screen.o is linked for them
+ * and its definitions collide with the stubs above. */
+int screen_is_extended(void) { return 0; }
+int screen_output_get(int index, struct screen_output *out)
+{
+    if (index) return -1;
+    *out = (struct screen_output){ .width = 1920, .height = 1080, .pixel_width = 1920, .pixel_height = 1080,
+                                   .cols = 192, .rows = 53, .scale = 1.0 };
+    return 0;
+}
+int screen_output_at(int x, int y, int *lx, int *ly)
+{
+    if (x < 0 || y < 0 || x >= 1920 || y >= 1080) return -1;
+    if (lx) *lx = x;
+    if (ly) *ly = y;
+    return 0;
+}
+void screen_output_project(int *x, int *y)
+{
+    *x = *x < 0 ? 0 : *x > 1919 ? 1919 : *x;
+    *y = *y < 0 ? 0 : *y > 1079 ? 1079 : *y;
+}
+int screen_output_cell_at(int output, int lx, int ly, int *col, int *row)
+{ (void)output; screen_cell_at(lx, ly, col, row); return 0; }
+int screen_window_top(void) { return 0; }
+int screen_desk_count(void) { return 0; }
+int screen_to_desk(int x, int y, int *gx, int *gy) { *gx = x; *gy = y; return 0; }
+int screen_from_desk(int gx, int gy, int *x, int *y) { *x = gx; *y = gy; return 0; }
+int screen_desk_foreign(int gx, int gy) { (void)gx; (void)gy; return 0; }
+void screen_hover(int output) { (void)output; }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return -1; }
 
 static struct json_object *parse_json(const char *s, int len)
@@ -86,12 +118,13 @@ static void test_capabilities(void)
     CHECK(parse_ctrl("{\"type\":\"welcome\",\"locachy\":1,\"extended\":true,"
                      "\"input\":[\"key\",\"button\",\"pointer\",\"scroll\",\"touch\",\"tablet\"]}", &c) < 0);
 
-    /* Legacy hello builders keep the 5-entry input list; hello_caps appends opted-in names. */
+    /* Without optional inputs hello keeps the 5-entry input list; opted-in names are appended. */
     char s[1024];
-    CHECK(extdisplay_hello(s, sizeof s, 1920, 1080, 1.0, 1, 1) > 0 &&
+    const uint32_t vcaps = EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC;
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, vcaps, NULL, NULL, 0) > 0 &&
           strstr(s, "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\"]") &&
           !strstr(s, "\"touch\"") && !strstr(s, "\"tablet\""));
-    CHECK(extdisplay_hello_caps(s, sizeof s, 1920, 1080, 1.0, 1, 1, "yoga", "X1 Yoga",
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, vcaps, "yoga", "X1 Yoga",
                                 EXTDISPLAY_INPUT_TOUCH | EXTDISPLAY_INPUT_TABLET) > 0 &&
           strstr(s, "\"input\":[\"key\",\"button\",\"cancel\",\"pointer\",\"scroll\",\"touch\",\"tablet\"]"));
     printf("%s: capability negotiation and hello/welcome parsing\n", failures ? "FAIL" : "PASS");

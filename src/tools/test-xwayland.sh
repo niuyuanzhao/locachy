@@ -32,18 +32,18 @@ done
 getent passwd 1000 >/dev/null || { echo "FAIL there is no user with uid 1000"; exit 1; }
 out=/var/tmp/locachy-xwayland-test
 rm -rf "$out"
-mkdir -p "$out/proto"
+mkdir -p "$out"
 chmod 0755 "$out"
 cd "$out"
-gcc -O2 -Wall -Wextra -Werror "$src/tools/test-xwayland-client.c" -lxcb -o client || exit 1
-base=$(ls "$src"/base/*.c | grep -v "/ime.c$")
-gcc -O2 -Wall -Wextra -D_GNU_SOURCE -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -I"$src/base/include" -I"$src/base" \
-    $(pkg-config --cflags freetype2 fontconfig libnm) -o locachy-seat "$src/progs/seat.c" $base \
-    $(pkg-config --libs freetype2 fontconfig libnm) -lwayland-client -lm || exit 1
-wayland-scanner client-header "$src/base/protocols/ext-data-control-v1.xml" proto/ext-data-control-v1-client-protocol.h
-wayland-scanner private-code "$src/base/protocols/ext-data-control-v1.xml" proto/ext-data-control-v1-protocol.c
-gcc -O2 -Wall -Wextra -Werror -I"$src/base/include" -Iproto "$src/progs/clipboard.c" "$src/base/clipboard.c" \
-    proto/ext-data-control-v1-protocol.c -lwayland-client -o clipboard || exit 1
+# The base library (tools/base-library.sh), with the Wayland protocols' code;
+# every program and client below links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || exit 1
+cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE $BASE_CFLAGS -I$src/base/include -I$src/base -I$BASE_TEST_PROTO"
+$cc -Werror -o client "$src/tools/test-xwayland-client.c" $BASE_TEST_LINK -lxcb || exit 1
+# locachy-seat and clipboard as make.sh builds them.
+$cc -o locachy-seat "$src/progs/seat.c" $BASE_TEST_LINK || exit 1
+$cc -Werror -o clipboard "$src/progs/clipboard.c" $BASE_TEST_LINK || exit 1
 # The labwc configuration of this tree, as make.sh installs it.
 cp -a /etc/locachy/labwc "$out/labwc"
 install -m 644 "$src/link/labwc-rc.xml" "$out/labwc/rc.xml"

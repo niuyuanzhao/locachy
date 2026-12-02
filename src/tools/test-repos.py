@@ -193,11 +193,24 @@ class Rank(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    AUR = json.dumps({"results": [{"Name": "alhp-mirrorlist", "Version": "20260324-1",
+                                   "URL": "https://git.example/ALHP/alhp-mirrorlist"}]})
+    UPSTREAM = ("## Worldwide (CDN)\nServer = https://cdn.alhp.dev/$repo/os/$arch/\n"
+                "## Asia\nServer = https://mirror.nju.edu.cn/alhp/$repo/os/$arch/\n")
+
     def rank(self, outputs, country="CN", due=False):
         """outputs: reflector, curl (geoip), api (CachyOS's mirror API), cachyos and
-        stdin (rate-mirrors timing CachyOS's and ALHP's mirrors)."""
+        stdin (rate-mirrors timing CachyOS's and ALHP's mirrors), aur and
+        upstream (where ALHP's list is and the list; a fixture's by default)."""
+        outputs = dict({"aur": self.AUR, "upstream": self.UPSTREAM}, **outputs)
+
         def run_tool(cmd, env=None, timeout=600, stdin=None):
             self.calls.append((cmd, env, stdin))
+            if cmd[0] == "curl" and "rpc/v5/info" in cmd[-1]:
+                return outputs.get("aur", "")
+            if cmd[0] == "curl" and "/raw/tag/" in cmd[-1]:
+                self.assertEqual(cmd[-1], "https://git.example/ALHP/alhp-mirrorlist/raw/tag/20260324/mirrorlist")
+                return outputs.get("upstream", "")
             if cmd[0] == "curl":
                 return outputs.get("api" if cmd[-1] in r.CACHYOS_API else "curl", "")
             if cmd[:2] == ["rate-mirrors", "stdin"]:
@@ -224,8 +237,28 @@ class Rank(unittest.TestCase):
         cachyos_env = next(e for c, e, _ in self.calls if c[:2] == ["rate-mirrors", "stdin"] and r.CACHYOS_TEST in c)
         self.assertEqual(cachyos_env["RATE_MIRRORS_COUNTRY_NEIGHBORS_PER_COUNTRY"], "0")
         alhp_in = next(s for c, _, s in self.calls if c[:2] == ["rate-mirrors", "stdin"] and r.ALHP_TEST in c)
-        self.assertIn("https://old.example/\n", alhp_in)
-        self.assertTrue(alhp_in.startswith("https://cdn.alhp.dev/\n"))
+        self.assertTrue(alhp_in.startswith("https://cdn.alhp.dev/\n"))  # upstream's list, the CDN first
+
+    def test_alhp_mirrors_come_from_upstream_else_the_last_list_saying_why(self):
+        self.rank({"stdin": "Server = https://cdn.alhp.dev/$repo/os/$arch/\n"})
+        alhp_in = next(s for c, _, s in self.calls if c[:2] == ["rate-mirrors", "stdin"] and r.ALHP_TEST in c)
+        self.assertEqual(alhp_in, "https://cdn.alhp.dev/\nhttps://mirror.nju.edu.cn/alhp/\n")
+        self.assertEqual((self.d / r.ALHP_UPSTREAM_COPY).read_text(), self.UPSTREAM)
+        # The AUR does not answer: the last fetched list, and why.
+        self.calls.clear()
+        with mock.patch("sys.stderr") as err:
+            def run_tool(cmd, env=None, timeout=600, stdin=None):
+                self.calls.append((cmd, env, stdin))
+                return ""
+            with mock.patch.object(r, "run_tool", run_tool):
+                self.assertEqual(r.alhp_candidates(str(self.d)), ["https://cdn.alhp.dev/",
+                                                                  "https://mirror.nju.edu.cn/alhp/"])
+        said = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn("the AUR did not say where alhp-mirrorlist is", said)
+        self.assertIn(r.ALHP_UPSTREAM_COPY, said)
+        self.assertNotIn("ALHP_MIRRORS", (SOURCE / "link/locachy-repos").read_text())
+        self.assertEqual(r.mirror_list_names(), ["alhp-mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist",
+                                                 "cachyos-v4-mirrorlist", "mirrorlist"])
 
     def test_country_from_geoip_unless_tor_or_clash_tun_is_on(self):
         geoip = {"curl": "<Response><CountryCode>DE</CountryCode></Response>"}
@@ -316,13 +349,30 @@ class Rank(unittest.TestCase):
         self.assertEqual(self.rank(short), 0)
         for name in ("cachyos-mirrorlist", "cachyos-v3-mirrorlist"):
             self.assertEqual(len(r.servers((self.d / name).read_text())), 16, name)
-        self.assertTrue(json.loads((self.d / ".locachy-ranked").read_text())["cachyos"])
+        # The record says "kept", not a fresh ranking: the due timestamp does not count this round.
+        record = json.loads((self.d / ".locachy-ranked").read_text())
+        self.assertEqual(record["cachyos"], "kept")
+        self.assertIsNone(r.ranked_time(str(self.d)))
+        # So the next due check ranks again at once, rather than waiting out the interval.
+        self.calls.clear()
+        self.rank(full, due=True)
+        self.assertTrue([c for c, _, _ in self.calls if c[0] == "reflector"])
         # Half as many or more is a ranking: it replaces the list.
         half = dict(full, cachyos="".join(f"Server = https://d{i}.example/repo/$arch/$repo\n" for i in range(8)))
-        self.rank(half)
+        self.assertEqual(self.rank(half), 0)
         text = (self.d / "cachyos-mirrorlist").read_text()
         self.assertEqual(len(r.servers(text)), 8)
         self.assertIn("d0.example", text)
+        self.assertIsNotNone(r.ranked_time(str(self.d)))
+
+    def test_install_list_is_true_for_a_ranking_kept_for_a_short_one_and_false_for_none(self):
+        path = str(self.d / "cachyos-mirrorlist")
+        many = "".join(f"Server = https://m{i}.example/repo/$arch/$repo\n" for i in range(16))
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertIs(r.install_list(path, many, "CachyOS"), True)
+            self.assertEqual(r.install_list(path, "Server = https://x.example/repo/$arch/$repo\n", "CachyOS"), "kept")
+            self.assertIs(r.install_list(path, "no mirror in this text\n", "CachyOS"), False)
+        self.assertEqual(len(r.servers((self.d / "cachyos-mirrorlist").read_text())), 16)
 
     def test_a_packaged_list_is_replaced_by_a_short_ranking(self):
         (self.d / "cachyos-mirrorlist").write_text(
@@ -420,6 +470,11 @@ class RankTimer(unittest.TestCase):
         self.assertIsNone(r.ranked_time(str(self.d)))
         self.record(self.now, complete=False)  # a list left without mirrors: none complete
         self.assertIsNone(r.ranked_time(str(self.d)))
+        # A degraded round is recorded as "kept" with a fresh time: still no ranking, so it is due at once.
+        (self.d / ".locachy-ranked").write_text(json.dumps(
+            {"at": "x", "time": int(self.now), "arch": True, "cachyos": "kept", "alhp": True}))
+        self.assertIsNone(r.ranked_time(str(self.d)))
+        self.assertEqual(r.next_rank_time(1, r.ranked_time(str(self.d)), None, self.now), self.now)
 
     def test_zero_or_less_is_only_by_hand(self):
         for days in (0, -1, 0.0):

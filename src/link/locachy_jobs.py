@@ -125,10 +125,12 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
         if data:
             sys.stdout.write(data.decode(errors="replace"))
             sys.stdout.flush()
+        # A ROW (jobs.h): ID KIND STATE STATUS POSITION FROM ARGS LAST [DOMAIN].
         fields = row.split("\t")
         if fields[2] not in ("queued", "running", "stopping"):
             if fields[2] != "done":
-                print(f"locachy-jobs: job {number} {fields[2]}: {fields[-1]}", file=sys.stderr)
+                last = fields[7] if len(fields) > 7 else ""
+                print(f"locachy-jobs: job {number} {fields[2]}: {last}", file=sys.stderr)
             return 0 if fields[2] == "done" else 1
         time.sleep(0.2)
 

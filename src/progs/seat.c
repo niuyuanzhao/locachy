@@ -47,7 +47,6 @@
 #define CLIENT_OPEN_DEVICE    CLIENT_EVENT(3)
 #define CLIENT_CLOSE_DEVICE   CLIENT_EVENT(4)
 #define CLIENT_DISABLE_SEAT   CLIENT_EVENT(5)
-#define CLIENT_SWITCH_SESSION CLIENT_EVENT(6)
 #define CLIENT_PING           CLIENT_EVENT(7)
 
 #define SERVER_SEAT_OPENED      SERVER_EVENT(1)
@@ -57,7 +56,6 @@
 #define SERVER_DISABLE_SEAT     SERVER_EVENT(5)
 #define SERVER_ENABLE_SEAT      SERVER_EVENT(6)
 #define SERVER_PONG             SERVER_EVENT(7)
-#define SERVER_SESSION_SWITCHED SERVER_EVENT(8)
 #define SERVER_SEAT_DISABLED    SERVER_EVENT(9)
 #define SERVER_ERROR            SERVER_EVENT(0x7FFF)
 
@@ -87,13 +85,6 @@ static int active_seat = 1;
 static int disable_ack_received;
 static char seat_display_card[64];
 
-static void on_rc_display_card(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "display_card") == 0 && value) {
-        snprintf((char *)arg, sizeof seat_display_card, "%s", value);
-    }
-}
-
 static void seat_load_display_card(void)
 {
     seat_display_card[0] = '\0';
@@ -102,7 +93,7 @@ static void seat_load_display_card(void)
         snprintf(seat_display_card, sizeof seat_display_card, "%s", env);
         return;
     }
-    rc_read(on_rc_display_card, seat_display_card);
+    rc_get("display_card", seat_display_card, sizeof seat_display_card);
 }
 
 static int seat_drm_allowed(const char *path)
@@ -146,7 +137,28 @@ static void describe_devices(void)
     /* init already ran settings --apply at boot; skip duplicating it when the
      * generated labwc config is already in place. */
     if (access(LABWC_RC, R_OK) != 0) {
-        if (system("/usr/local/bin/settings --apply 2>/dev/null || true") < 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/usr/local/bin/settings", "settings", "--apply", (char *)NULL);
+            _exit(127);
+        }
+        if (pid < 0) {
+            say("seat: cannot run settings --apply: %s", strerror(errno));
+        } else {
+            int st = 0;
+            pid_t r;
+            do {
+                r = waitpid(pid, &st, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r != pid) {
+                say("seat: waitpid for settings --apply failed: %s", strerror(errno));
+            } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                if (WIFEXITED(st)) {
+                    say("seat: settings --apply failed (exit %d)", WEXITSTATUS(st));
+                } else {
+                    say("seat: settings --apply terminated by signal %d", WTERMSIG(st));
+                }
+            }
         }
     }
 }
@@ -525,11 +537,27 @@ static void send_keyboards(int ctl)
     }
 }
 
+/* Process 1's container states for the bar's launcher: "apps" and the rows
+ * home reads with "apps?" (apps_list), pushed whenever one changes. The
+ * last one is kept for a bar that asks again ("apps?": after it starts or
+ * runs a new build in place); 0: none received yet. */
+static char bar_apps[CONTROL_MAX];
+static int bar_apps_len;
+
+static void bar_apps_send(int ctl)
+{
+    if (bar_keys >= 0 && bar_apps_len > 0 &&
+        control_send(bar_keys, bar_apps, (size_t)bar_apps_len, NULL, 0) < 0) {
+        bar_link_lost(ctl);
+    }
+}
+
 static int bar_locks_seen; /* a "locks" from the bar was read (its answer to a release) */
 
 /* The bar reports locks (its grab may hide them from process 1), activity,
  * and wait-panel actions. A query after self-exec only replays a panel that
- * still belongs to the active seat. */
+ * still belongs to the active seat; the container states are replayed
+ * whether the seat is active or not. */
 static void bar_reports(int ctl)
 {
     char msg[64];
@@ -549,6 +577,10 @@ static void bar_reports(int ctl)
         }
         if (len == sizeof "desktop-wait?" - 1 && strcmp(fields[0], "desktop-wait?") == 0) {
             desktop_wait_replay(ctl);
+            continue;
+        }
+        if (len == sizeof "apps?" - 1 && strcmp(fields[0], "apps?") == 0) {
+            bar_apps_send(ctl);
             continue;
         }
         if (n == 2 && strcmp(fields[0], "desktop-close") == 0) {
@@ -593,6 +625,15 @@ static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, i
         return;
     }
     for (int i = 0; i < n; i++) close(fds[i]);
+    if (len >= (int)sizeof "apps" && memcmp(msg, "apps", sizeof "apps") == 0) {
+        /* Its rows may be empty (no containers): "apps" and its NUL only.
+         * Passed on whole, or not at all. */
+        if (n || len >= CONTROL_MAX - 1 || strlen(msg + sizeof "apps") != (size_t)len - sizeof "apps") return;
+        memcpy(bar_apps, msg, (size_t)len);
+        bar_apps_len = len;
+        bar_apps_send(ctl);
+        return;
+    }
     if (n || len >= CONTROL_MAX - 1 || msg[len - 1] == '\0') return;
     if (strcmp(msg, "caps") == 0) {
         char *fields[3];
@@ -709,18 +750,11 @@ static void gestures(int on)
 static pid_t bg_pid = -1;
 static char bg_path[512];
 
-static void wallpaper_setting(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "wallpaper") == 0) {
-        snprintf(arg, sizeof bg_path, "%s", value);
-    }
-}
-
 static void wallpaper(void)
 {
     char path[sizeof bg_path] = "";
     int status;
-    rc_read(wallpaper_setting, path);
+    rc_get("wallpaper", path, sizeof path);
     if (bg_pid > 0 && waitpid(bg_pid, &status, WNOHANG) == bg_pid) {
         say("seat: swaybg exited with status %d; starting it again",
             WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
@@ -789,13 +823,6 @@ static void on_sigusr2(int sig)
     wake();
 }
 
-static void on_rc_keymap(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "keymap") == 0 && value && value[0]) {
-        snprintf((char *)arg, 32, "%s", value);
-    }
-}
-
 /* Window requests: a host program as a managed window on the shared display
  * (process 1's apps_window_open checks them again, with the files). Only
  * these programs; a page for settings, a file for view, a folder for files
@@ -827,23 +854,6 @@ static int window_request_valid(const char *program, const char *target)
             strcmp(program, "mixer") == 0 || strcmp(program, "bluetooth") == 0 ||
             strcmp(program, "network") == 0 || strcmp(program, "term") == 0 ||
             strcmp(program, "search") == 0) && !len;
-}
-
-static int app_request_valid(const char *name)
-{
-    size_t len = strlen(name);
-    if (len == 0 || len >= 64 || strncmp(name, "window-", 7) == 0 ||
-        !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') ||
-          (name[0] >= '0' && name[0] <= '9'))) {
-        return 0;
-    }
-    for (const char *p = name; *p; p++) {
-        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.')) {
-            return 0;
-        }
-    }
-    return strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
 }
 
 static int control_client(const char *request, int n)
@@ -898,7 +908,7 @@ static int open_client(int argc, char **argv)
     int own_tor = argc == 2 && strcmp(argv[0], "--own-tor") == 0;
     const char *name = own_tor ? argv[1] : (argc == 1 ? argv[0] : "");
     char request[32 + 64];
-    if (!app_request_valid(name)) {
+    if (!base_valid_app_name(name, 0)) {
         fprintf(stderr, "usage: locachy-seat --open [--own-tor] CONTAINER\n");
         return 2;
     }
@@ -943,7 +953,7 @@ static int window_forward(int requests, int ctl)
                   window_request_valid(fields[1], n == 3 ? fields[2] : "")) ||
                  (n == 3 && strcmp(fields[0], "app") == 0 &&
                   (strcmp(fields[1], "open") == 0 || strcmp(fields[1], "open-own-tor") == 0) &&
-                  app_request_valid(fields[2]));
+                  base_valid_app_name(fields[2], 0));
         if (!ok) {
             say("seat: a malformed window request refused");
             continue;
@@ -957,54 +967,86 @@ static int window_forward(int requests, int ctl)
 }
 
 /* Without the configuration settings --apply writes (the apply failed), labwc
- * would read the template's HOME-KEY, LOCK-KEY and TERMINAL-KEY placeholders
- * and drop those bindings: Super+Esc would reach a window as a plain Esc. This
- * writes the template with rc.conf's defaults instead, in labwc's spelling:
- * the four home keys (Super+Esc, Ctrl+Alt+Esc, Ctrl+Alt+Super, ThinkVantage),
- * Super+l and Ctrl+Alt+t. The input method keys stay the bar's, as settings
- * leaves them. Runs in the child before labwc starts. */
-static void emit_keybind(FILE *out, const char *line, const char *placeholder, const char *key)
+ * would read the template's HOME-KEY, LOCK-KEY, SEARCH-KEY and TERMINAL-KEY
+ * placeholders and drop those bindings: Super+Esc would reach a window as a
+ * plain Esc. This writes the template with rc.conf's keys instead (over the
+ * machine profile's; keys_default where neither has one), each key of a
+ * value on a line of its own, in labwc's spelling (keys_to_labwc). The input
+ * method keys stay the bar's, as settings leaves them. Runs in the child
+ * before labwc starts. */
+static const struct {
+    const char *placeholder, *rc_key;
+} fallback_keys[] = {
+    { "HOME-KEY", "key_home" }, { "LOCK-KEY", "key_lock" },
+    { "SEARCH-KEY", "key_search" }, { "TERMINAL-KEY", "key_terminal" },
+};
+#define NFALLBACK_KEYS (sizeof fallback_keys / sizeof fallback_keys[0])
+
+static void on_fallback_key(const char *name, const char *value, void *arg)
+{
+    char (*values)[256] = arg;
+    for (size_t i = 0; i < NFALLBACK_KEYS; i++) {
+        if (strcmp(name, fallback_keys[i].rc_key) == 0) snprintf(values[i], sizeof values[i], "%s", value);
+    }
+}
+
+/* The line once for each key of value, the placeholder replaced by it. */
+static void emit_keybinds(FILE *out, const char *line, const char *placeholder, const char *rc_key, const char *value)
 {
     const char *at = strstr(line, placeholder);
-    if (!at) {
-        fputs(line, out);
-        return;
+    char keys[256], *save = NULL;
+    snprintf(keys, sizeof keys, "%s", value);
+    for (char *p = keys; *p; p++) {
+        if (*p == ',') *p = ' ';
     }
-    fwrite(line, 1, (size_t)(at - line), out);
-    fputs(key, out);
-    fputs(at + strlen(placeholder), out);
+    for (char *tok = strtok_r(keys, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+        char key[96];
+        if (keys_to_labwc(tok, key, sizeof key) < 0) {
+            say("seat: %s: \"%s\" is not a key; not bound in the fallback labwc configuration", rc_key, tok);
+            continue;
+        }
+        fwrite(line, 1, (size_t)(at - line), out);
+        fputs(key, out);
+        fputs(at + strlen(placeholder), out);
+    }
 }
 
 static const char *labwc_fallback_from(const char *template_path, const char *out_path)
 {
-    static const char *const home_keys[] = { "W-Escape", "C-A-Escape", "C-A-Super_L", "XF86Launch1" };
-    char tmp_path[256], line[2048];
+    char values[NFALLBACK_KEYS][256], tmp_path[256], line[2048];
+    for (size_t i = 0; i < NFALLBACK_KEYS; i++) {
+        snprintf(values[i], sizeof values[i], "%s", keys_default(fallback_keys[i].rc_key));
+    }
+    rc_read(on_fallback_key, values);
     if (snprintf(tmp_path, sizeof tmp_path, "%s.tmp", out_path) >= (int)sizeof tmp_path) return template_path;
     FILE *in = fopen(template_path, "re");
-    if (!in) return template_path;
+    if (!in) {
+        say("seat: cannot read %s: %s", template_path, strerror(errno));
+        return template_path;
+    }
     FILE *out = fopen(tmp_path, "we");
     if (!out) {
+        say("seat: cannot write %s: %s; labwc reads the template", tmp_path, strerror(errno));
         fclose(in);
         return template_path;
     }
     while (fgets(line, sizeof line, in)) {
         if (strstr(line, "IME-KEY")) continue;
-        if (strstr(line, "key=\"HOME-KEY\"")) {
-            for (size_t k = 0; k < sizeof home_keys / sizeof home_keys[0]; k++) {
-                emit_keybind(out, line, "HOME-KEY", home_keys[k]);
-            }
-        } else if (strstr(line, "key=\"LOCK-KEY\"")) {
-            emit_keybind(out, line, "LOCK-KEY", "W-l");
-        } else if (strstr(line, "key=\"SEARCH-KEY\"")) {
-            emit_keybind(out, line, "SEARCH-KEY", "W-space");
-        } else if (strstr(line, "key=\"TERMINAL-KEY\"")) {
-            emit_keybind(out, line, "TERMINAL-KEY", "C-A-t");
+        size_t i = 0;
+        char quoted[64];
+        for (; i < NFALLBACK_KEYS; i++) {
+            snprintf(quoted, sizeof quoted, "key=\"%s\"", fallback_keys[i].placeholder);
+            if (strstr(line, quoted)) break;
+        }
+        if (i < NFALLBACK_KEYS) {
+            emit_keybinds(out, line, fallback_keys[i].placeholder, fallback_keys[i].rc_key, values[i]);
         } else {
             fputs(line, out);
         }
     }
     fclose(in);
     if (fclose(out) != 0 || rename(tmp_path, out_path) != 0) {
+        say("seat: cannot write %s: %s; labwc reads the template", out_path, strerror(errno));
         unlink(tmp_path);
         return template_path;
     }
@@ -1030,9 +1072,8 @@ static pid_t start_compositor(char **argv, const char *sock_path, const char *dr
             if (value) setenv(xkb[i][1], value, 1);
         }
     } else {
-        char kmap[32] = "";
-        rc_read(on_rc_keymap, kmap);
-        if (kmap[0]) setenv("XKB_DEFAULT_LAYOUT", kmap, 1);
+        char kmap[32];
+        if (rc_get("keymap", kmap, sizeof kmap) && kmap[0]) setenv("XKB_DEFAULT_LAYOUT", kmap, 1);
     }
     setenv("LIBSEAT_BACKEND", "seatd", 1);
     setenv("SEATD_SOCK", sock_path, 1);
@@ -1134,7 +1175,7 @@ int main(int argc, char **argv)
             /* wlroots 0.20: first usable backend becomes primary and its
              * device is the renderer default. Keep both KMS devices, never
              * filter the seat and never force an independent render node. */
-            snprintf(selected_drm, sizeof selected_drm, "%s:%s", route.panel_card, route.nvidia_card);
+            snprintf(selected_drm, sizeof selected_drm, "%s:%s", route.panel_card, route.offload_card);
             hybrid = 1;
             say("seat: hybrid DRM order %s", selected_drm);
         }
@@ -1145,13 +1186,29 @@ int main(int argc, char **argv)
     unlink(sock_path);
 
     int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    struct sockaddr_un un = { .sun_family = AF_UNIX };
-    snprintf(un.sun_path, sizeof un.sun_path, "%s", sock_path);
-    if (bind(lfd, (struct sockaddr *)&un, sizeof un) < 0 || listen(lfd, 1) < 0) {
-        say("seat: cannot bind %s: %s", sock_path, strerror(errno));
+    if (lfd < 0) {
+        say("seat: cannot create %s socket: %s", sock_path, strerror(errno));
         return 1;
     }
-    chmod(sock_path, 0600);
+    struct sockaddr_un un = { .sun_family = AF_UNIX };
+    snprintf(un.sun_path, sizeof un.sun_path, "%s", sock_path);
+    if (bind(lfd, (struct sockaddr *)&un, sizeof un) < 0) {
+        say("seat: cannot bind %s: %s", sock_path, strerror(errno));
+        close(lfd);
+        return 1;
+    }
+    if (chmod(sock_path, 0600) < 0) {
+        say("seat: cannot chmod %s: %s", sock_path, strerror(errno));
+        unlink(sock_path);
+        close(lfd);
+        return 1;
+    }
+    if (listen(lfd, 1) < 0) {
+        say("seat: cannot listen on %s: %s", sock_path, strerror(errno));
+        unlink(sock_path);
+        close(lfd);
+        return 1;
+    }
 
     if (is_labwc) {
         /* Left over when the last session was killed: never offer them. */

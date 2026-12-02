@@ -19,9 +19,6 @@ int extdisplay_decoder_size(const struct extdisplay_decoder *, uint32_t *width, 
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *, uint32_t slot);
 int extdisplay_decoder_export_slot(struct extdisplay_decoder *, uint32_t slot, int *fds, struct extdisplay_dmabuf *info);
 uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *);
-/* Legacy single-step prepare+export and re-export helpers. */
-int extdisplay_decoder_export_dmabuf(struct extdisplay_decoder *, int *fds, struct extdisplay_dmabuf *info);
-int extdisplay_decoder_reexport_dmabuf(struct extdisplay_decoder *, int *fds, struct extdisplay_dmabuf *info);
 int extdisplay_decoder_render(struct extdisplay_decoder *, uint32_t *dst);
 void extdisplay_decoder_disable_dmabuf(struct extdisplay_decoder *);
 void extdisplay_decoder_close(struct extdisplay_decoder *);

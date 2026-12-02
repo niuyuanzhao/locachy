@@ -4,10 +4,12 @@
  * of files are test doubles; the files are real. As root it also checks that the operations are the user's (uid
  * 1000) and that the file permissions return to root's after each.
  *   test-files DIR   (DIR: a new directory, made as the scratch home)
- * The folder request is the real FILES_REQUEST: run it in a private mount
+ * The open-request spool is the real OPEN_REQUEST: run it in a private mount
  * namespace with a tmpfs on /run/locachy. The pointer: synthetic events on
- * what the drawing registered. Build with base/ui.c, and with CLOUD_LIST
- * set to a built files-cloud-list; the cloud service is a stand-in script.
+ * what the drawing registered. Build with the base library's ui.c, text.c,
+ * cgroup.c, sandbox.c, rc.c and own-tor.c (test-files.sh; the build host has
+ * no rc.conf), and with CLOUD_LIST set to a built files-cloud-list; the cloud
+ * service is a stand-in script.
  */
 #define ARCHIVE_PROGRAM archive_program
 static char *archive_program = "/bin/true"; /* runnable: its menus are shown */
@@ -127,7 +129,6 @@ static int entries_with(const char *dir, const char *prefix)
 
 #define END     0
 #define TIMEOUT (-1) /* key_poll_timeout times out */
-#define REQUEST (-2) /* a container asks for the folder in request; a timeout */
 #define OPEN    (-3) /* open_in_home's request: request is the file's text; a timeout */
 #define WAIT    (-4) /* a timeout after 50 ms: a cloud worker has time to end */
 #define HOTPLUG (-5) /* one output removed while a drag/pull is in progress */
@@ -228,6 +229,9 @@ int screen_extended(int on)
     return changed;
 }
 int screen_is_extended(void) { return native_on; }
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+void screen_cursor(int shape) { (void)shape; }
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
 int screen_output_current(void) { return native_on ? native_output : 0; }
 int screen_output_count(void) { return native_on ? native_count : 1; }
 int screen_output_get(int i, struct screen_output *out)
@@ -285,8 +289,9 @@ void screen_fill_px(int x, int y, int w, int h, uint32_t rgb)
 void screen_text(int c, int r, const char *s, uint32_t fg, uint32_t bg)
 {
     (void)fg;
-    for (size_t i = 0; r >= 0 && r < screen_rows() && s[i] && c < screen_cols(); i = utf_next(s, i), c++) {
-        uint32_t cp = utf_at(s, i, utf_next(s, i));
+    const unsigned char *p = (const unsigned char *)s, *end = p + strlen(s);
+    for (; r >= 0 && r < screen_rows() && p < end && c < screen_cols(); c++) {
+        uint32_t cp = base_utf8_decode(&p, end);
         if (c >= 0) { drawn[r][c] = cp; drawn_bg[r][c] = bg; }
         if (screen_char_cells(cp) == 2 && c + 1 < screen_cols()) { drawn[r][++c] = 0; drawn_bg[r][c] = bg; }
     }
@@ -328,9 +333,6 @@ static const char *drawn_row(int r, int c)
     line[n] = '\0';
     return line;
 }
-int rc_set(const char *name, const char *value) { (void)name; (void)value; return 0; }
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
-{ (void)fn; (void)arg; return 0; }
 
 int clipboard_set(int primary, const void *text, size_t size)
 {
@@ -416,17 +418,8 @@ int key_poll_timeout(int fd, int timeout)
         usleep(50000);
         return 0;
     }
-    if (key == REQUEST || key == OPEN) {
-        if (key == OPEN) {
-            spool_put(request);
-        } else {
-            FILE *f = fopen(FILES_REQUEST, "w");
-            assert(f);
-            fprintf(f, "%s\n", request);
-            fclose(f);
-        }
-    }
-    return key == TIMEOUT || key == REQUEST || key == OPEN ? 0 : key;
+    if (key == OPEN) spool_put(request);
+    return key == TIMEOUT || key == OPEN ? 0 : key;
 }
 
 void open_user_dirs(char *home_, size_t hsize, char *dirs_, size_t dsize)
@@ -461,6 +454,15 @@ static char task[2][PATH_MAX];
 static int tasks;
 int open_program(const char *name, const char *target, char *spec, size_t size, char *argv[], int max)
 {
+    if (!strcmp(name, "program:term") && max >= 4) {
+        /* rc.conf program_term: the terminal runs the user's shell, given the folder. */
+        snprintf(spec, size, "%s", "/usr/local/bin/term /usr/local/lib/locachy/user-shell");
+        argv[0] = (char *)"/usr/local/bin/term";
+        argv[1] = (char *)"/usr/local/lib/locachy/user-shell";
+        argv[2] = (char *)target;
+        argv[3] = NULL;
+        return 3;
+    }
     const char *binary = !strcmp(name, "program:viewer") ? "/usr/local/bin/viewer" :
                          !strcmp(name, "program:view") ? "/usr/local/bin/view" :
                          !strcmp(name, "program:edit") ? "/usr/local/bin/edit" :
@@ -478,11 +480,13 @@ int open_program(const char *name, const char *target, char *spec, size_t size, 
 /* Process 1's answer: home had one screen, and has it again; or "shown"
  * (several: home kept the others). */
 static const char *open_answer = "back viewer";
+static char task_arg2[PATH_MAX]; /* the third word: term's folder (user-shell DIR) */
 void base_open(char *const argv[], char *why, size_t size)
 {
     tasks++;
     snprintf(task[0], sizeof task[0], "%s", argv[0]);
     snprintf(task[1], sizeof task[1], "%s", argv[1] ? argv[1] : "");
+    snprintf(task_arg2, sizeof task_arg2, "%s", argv[1] && argv[2] ? argv[2] : "");
     snprintf(why, size, "%s", open_answer);
 }
 
@@ -831,6 +835,16 @@ static void run(const char *what, const int *keys)
     assert(script[step] == END);
 }
 
+/* As run, at folder (files_view_at, files-main's argument). */
+static void run_at(const char *what, const char *folder, const int *keys)
+{
+    printf("== %s\n", what);
+    script = keys;
+    step = extra = 0;
+    files_view_at(folder);
+    assert(script[step] == END);
+}
+
 /* files_pick of a file of type from dir, keep selected, with these keys. */
 static int pick(const char *what, const char *type, const char *dir, const char *keep, const int *keys,
                 char *out, size_t size)
@@ -875,7 +889,6 @@ int main(int argc, char **argv)
     put("Documents/b.txt", 0);
     put("Documents/.hidden", 0);
     put("notes.txt", 0);
-    unlink(FILES_REQUEST);
 
     /* The home: Documents/ Downloads/ notes.txt; Documents: sub/ a.txt b.txt. */
     run("open: two can, the chooser, once", (const int[]){ '\n', K_DOWN, '\n', '2', '\n', END });
@@ -978,28 +991,21 @@ int main(int argc, char **argv)
 
     put("Downloads/zz-old.txt", 1000000000);
     put("Downloads/newest.txt", time(NULL) + 60);
-    snprintf(request, sizeof request, "%s", at_home("Downloads"));
-    FILE *f = fopen(FILES_REQUEST, "w");
-    assert(f);
-    fprintf(f, "%s\n", request);
-    fclose(f);
-    assert(files_request());
-    run("a container's folder request: there, the newest file selected", (const int[]){ '\n', END });
+    run_at("a folder to show (files-main's): there, the newest file selected", at_home("Downloads"),
+           (const int[]){ '\n', END });
     assert(here("Downloads") && !files_request() && opens == 4);
     assert(strcmp(opened_target, at_home("Downloads/newest.txt")) == 0);
 
-    snprintf(request, sizeof request, "%s", at_home("Downloads/zz-old.txt"));
-    run("a container's file request: its folder shown, that file selected", (const int[]){ REQUEST, END });
+    run_at("a file to show: its folder shown, that file selected", at_home("Downloads/zz-old.txt"),
+           (const int[]){ END });
     assert(here("Downloads") && strcmp(P->list[P->sel].name, "zz-old.txt") == 0);
 
-    snprintf(request, sizeof request, "%s", at_home("Documents"));
-    run("a request while shown; no candidates: every container",
-        (const int[]){ REQUEST, '\n', K_DOWN, '\n', END });
+    run_at("a folder to show; no candidates: every container", at_home("Documents"),
+           (const int[]){ '\n', K_DOWN, '\n', END });
     assert(here("Documents") && opens == 5 && strcmp(opened_name, "three") == 0);
     assert(strcmp(opened_target, at_home("Documents/c.md")) == 0);
 
-    snprintf(request, sizeof request, "/etc");
-    run("a request outside the home is not shown", (const int[]){ REQUEST, END });
+    run_at("a folder outside the home is not shown", "/etc", (const int[]){ END });
     assert(here("Documents") && !files_request() && error);
 
     /* Documents: new/ c.md .hidden */
@@ -1516,14 +1522,22 @@ int main(int argc, char **argv)
     mk("Documents/subbm");
     put("Documents/subbm/deep.txt", 0);
     go(at_home("Documents/subbm"), NULL);
+    /* Shift+F4: program_term (term, then user-shell as the user) with this
+     * folder as user-shell's DIR; never a shell of files' own. */
+    open_answer = "ended /usr/local/bin/term /usr/local/lib/locachy/user-shell x 0";
     run("Ctrl+D bookmark add/remove, F9 side pane toggle, F4 terminal",
         (const int[]){ KEY('d' & 0x1F, KEYS_CTRL), KEY(K_F1 + 8, 0), KEY(K_F1 + 3, KEYS_SHIFT), END });
     assert(nplaces == places_before + 1 && strcmp(places[nplaces - 1], TRASH_URL) == 0);
     assert(exists(".config/gtk-3.0/bookmarks") && side_hidden == 1 && strcmp(task[0], "/usr/local/bin/term") == 0);
+    assert(strcmp(task[1], "/usr/local/lib/locachy/user-shell") == 0 && strcmp(task_arg2, P->cwd) == 0);
     assert(strstr(msg, "Terminal closed"));
     open_answer = "shown /usr/local/bin/term";
     run("Shift+F4 terminal on one of several screens: open there, not closed", (const int[]){ KEY(K_F1 + 3, KEYS_SHIFT), END });
     assert(strstr(msg, "Opened with term") && !strstr(msg, "closed"));
+    open_answer = "back /usr/local/bin/term";
+    run("Shift+F4 terminal left by the home key: still open, not closed", (const int[]){ KEY(K_F1 + 3, KEYS_SHIFT), END });
+    assert(strstr(msg, "Opened with term") && !strstr(msg, "closed"));
+    puts("PASS Shift+F4: term runs user-shell with the folder; closed only when it ended");
     open_answer = "back viewer";
     run("remove bookmark and show side pane again",
         (const int[]){ KEY('d' & 0x1F, KEYS_CTRL), KEY(K_F1 + 8, 0), K_LEFT, END });
@@ -2169,9 +2183,11 @@ int main(int argc, char **argv)
     puts("PASS window: a container opens through the top bar's open socket (with NAME TARGET); "
          "its refusal or absence is reported; the shared folders' rule stays");
 
-    FILE *home_request = fopen(FILES_REQUEST, "w");
-    assert(home_request && fprintf(home_request, "%s\n", downloads) > 0 && fclose(home_request) == 0);
-    assert(!take_request() && access(FILES_REQUEST, F_OK) == 0 && unlink(FILES_REQUEST) == 0);
+    char home_request[PATH_MAX + 4];
+    snprintf(home_request, sizeof home_request, "\n%s\n", downloads);
+    spool_put(home_request);
+    assert(!take_request() && spool_count() == 1); /* home's, left for it */
+    spool_clear();
     error = 0;
     open_terminal_here();
     assert(!error && strstr(msg, "Opened with term in a window") && !strcmp(text_of(seat_calls), "--window term\n"));

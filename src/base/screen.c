@@ -49,18 +49,15 @@
 
 #include "fontmatch.h"
 #include "internal.h"
+#include "psf.h"
 #include "monitor-layout.h"
 #include "include/monitor-mode.h"
 #include "include/monitor-profile.h"
 #include "include/wayland-backend.h"
 #include "include/tty-backend.h"
 
-/* Optional in standalone screen unit tests that do not link status.c or rc.c. */
+/* Optional status bar fields anchored by HOOK_BAR (tools/base-library.sh). */
 extern void base_status_fields(struct status_fields *out) __attribute__((weak));
-extern int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *arg) __attribute__((weak));
-
-#define PSF1_MAGIC 0x0436u     /* bytes 36 04 */
-#define PSF2_MAGIC 0x864AB572u /* bytes 72 b5 4a 86 */
 
 struct output_surface;
 static uint32_t *shadow;             /* the current drawing target */
@@ -119,14 +116,9 @@ static struct desk { char name[32]; int x, y, w, h; } desk[MAX_DESK];
 static int ndesk, hover_output = -1;
 static struct drm_clip_rect dirty;   /* drawn since the last flush; empty if x1 == x2 */
 
-static uint8_t *font;
-static const uint8_t *glyphs;
-static uint32_t glyph_count, glyph_w, glyph_h, glyph_bytes, row_bytes;
-static uint32_t glyph_mag = 1; /* each font pixel drawn as mag x mag (glyph_w, glyph_h: drawn) */
-static struct { uint32_t cp, g; } utab[1024];
-static int nutab;
-static uint16_t ascii_map[128];
-static uint8_t ascii_has[128];
+static struct psf_font psf;          /* the text font (psf.h); psf.data NULL until one is read */
+static uint32_t glyph_w, glyph_h;    /* a cell as drawn: the font's glyph times glyph_mag */
+static uint32_t glyph_mag = 1;       /* each font pixel drawn as mag x mag */
 static int cols, rows;
 static uint32_t top;                 /* pixels above row 0: bar_h - glyph_h, row 0 within the bar */
 static uint32_t bar_h = PANEL_H;     /* the top bar: one and a half text rows */
@@ -154,25 +146,14 @@ struct output_surface {
     double scale;
     int redraw;
     struct drm_clip_rect dirty;
-    uint8_t *font;
-    const uint8_t *glyphs;
-    uint32_t glyph_count, glyph_w, glyph_h, glyph_bytes, row_bytes, glyph_mag;
-    struct { uint32_t cp, g; } utab[1024];
-    int nutab, cols, rows;
-    uint16_t ascii_map[128];
-    uint8_t ascii_has[128];
+    struct psf_font psf;
+    uint32_t glyph_w, glyph_h, glyph_mag;
+    int cols, rows;
     uint32_t top, bar_h;
     struct bar_cache bar;
     struct output_surface *next;
 };
 static struct output_surface mirrored;
-
-/* The kernel's names of connector types (drm_connector_enum_list). */
-static const char *const connector_types[] = {
-    "Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS", "Component",
-    "DIN", "DP", "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI", "Writeback", "SPI", "USB"
-};
-#define NCONNECTOR_TYPES (sizeof connector_types / sizeof connector_types[0])
 
 static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 static int cell_index(int64_t px, uint32_t step);
@@ -203,19 +184,6 @@ static void ft_init(void)
     ft_fonts = font_set_new(ft_lib, "monospace", 0, 0);
     ft_ready = ft_fonts != NULL;
     ft_size();
-}
-
-static int is_wide_cjk(uint32_t cp)
-{
-    return (cp >= 0x1100 && cp <= 0x11FF) ||
-           (cp >= 0x2E80 && cp <= 0xA4CF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF) ||
-           (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0xFE10 && cp <= 0xFE4F) ||
-           (cp >= 0xFF01 && cp <= 0xFF60) ||
-           (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-           (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-           (cp >= 0x20000 && cp <= 0x2FA1F);
 }
 
 static void draw_ft_glyph(int col, int row, uint32_t cp, int wide, uint32_t fg, uint32_t bg)
@@ -282,124 +250,28 @@ static void draw_ft_glyph(int col, int row, uint32_t cp, int wide, uint32_t fg, 
 }
 #endif
 
-static uint32_t utf8(const uint8_t **p, const uint8_t *end)
-{
-    uint8_t b = *(*p)++;
-
-    if (b < 0x80) {
-        return b;
-    }
-    int n = (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-    if (n == 0 || *p + n > end) {
-        return '?';
-    }
-    uint32_t cp = b & (0x3Fu >> n);
-    for (int i = 0; i < n; i++) {
-        if (((*p)[i] & 0xC0) != 0x80) {
-            return '?';
-        }
-        cp = (cp << 6) | ((*p)[i] & 0x3F);
-    }
-    *p += n;
-    return cp;
-}
-
 /* The font in path; the current one stays if it cannot be used. */
 static const char *load_font(const char *path)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    off_t size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
-    uint8_t *buf = NULL;
-    uint32_t h[8], w, gh, count, bytes, rb;
-    const uint8_t *g;
-
-    if (size < 4 || (buf = malloc((size_t)size)) == NULL ||
-        pread(fd, buf, (size_t)size, 0) != size) {
-        if (fd >= 0) {
-            close(fd);
-        }
-        free(buf);
-        return "cannot read the font";
+    struct psf_font next;
+    const char *why = psf_load(path, &next);
+    if (why != NULL) {
+        return why;
     }
-    close(fd);
-    int psf2 = (size_t)size >= sizeof h && (memcpy(h, buf, sizeof h), h[0] == PSF2_MAGIC);
-    if ((buf[0] | buf[1] << 8) == PSF1_MAGIC) {
-        w = 8;
-        gh = buf[3];
-        count = (buf[2] & 1) ? 512 : 256;
-        rb = 1;
-        bytes = gh;
-        g = buf + 4;
-    } else if (psf2) {
-        /* magic, version, header size, flags, glyph count, bytes per glyph, height, width */
-        g = buf + h[2];
-        count = h[4];
-        bytes = h[5];
-        gh = h[6];
-        w = h[7];
-        rb = (w + 7) / 8;
-    } else {
-        free(buf);
-        return "the font is not a PSF font";
-    }
-    if (w == 0 || w > 32 || gh == 0 || count < 128 || bytes < rb * gh ||
-        (psf2 && h[2] > (uint64_t)size) ||
-        (uint64_t)(g - buf) + (uint64_t)count * bytes > (uint64_t)size) {
-        free(buf);
-        return "the font is truncated or has odd glyph sizes";
-    }
-    free(font);
-    font = buf;
-    glyphs = g;
-    glyph_w = w;
-    glyph_h = gh;
+    free(psf.data);
+    psf = next;
+    glyph_w = psf.w;
+    glyph_h = psf.h;
     glyph_mag = 1;
-    glyph_count = count;
-    glyph_bytes = bytes;
-    row_bytes = rb;
-    nutab = 0;
-    memset(ascii_has, 0, sizeof ascii_has);
-    if (psf2 && (h[3] & 1)) {
-        const uint8_t *u = glyphs + (uint64_t)glyph_count * glyph_bytes, *end = font + size;
-        for (uint32_t i = 0; i < glyph_count && u < end; i++) {
-            while (u < end && *u != 0xFF) {
-                if (*u == 0xFE) {
-                    while (u < end && *u != 0xFF) {
-                        u++;
-                    }
-                    break;
-                }
-                uint32_t cp = utf8(&u, end);
-                if (nutab < (int)(sizeof utab / sizeof utab[0])) {
-                    utab[nutab].cp = cp;
-                    utab[nutab++].g = i;
-                    if (cp < 128 && !ascii_has[cp] && i <= UINT16_MAX) {
-                        ascii_map[cp] = (uint16_t)i;
-                        ascii_has[cp] = 1;
-                    }
-                }
-            }
-            if (u < end) {
-                u++;
-            }
-        }
-    }
-    if (nutab == 0) {
-        for (uint32_t c = 0; c < 128 && c < glyph_count; c++) {
-            ascii_map[c] = (uint16_t)c;
-            ascii_has[c] = 1;
-        }
-    }
     return NULL;
 }
 
 int text_px(double scale)
 {
-    static const int sizes[] = { 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56, 64 };
-    int want = (int)(TEXT_H * scale + 0.5), best = sizes[0];
-    for (size_t i = 1; i < sizeof sizes / sizeof sizes[0]; i++) {
-        if (abs(sizes[i] - want) <= abs(best - want)) {
-            best = sizes[i];
+    int want = (int)(TEXT_H * scale + 0.5), best = psf_terminus_px(0);
+    for (int i = 1; i < PSF_TERMINUS_SIZES; i++) {
+        if (abs(psf_terminus_px(i) - want) <= abs(best - want)) {
+            best = psf_terminus_px(i);
         }
     }
     return best;
@@ -466,13 +338,8 @@ static void save_surface(struct output_surface *s)
     s->width = width; s->height = height; s->scale = scale; s->dirty = dirty;
     s->presented = presented; s->presented_w = presented_w; s->presented_h = presented_h;
     s->presented_valid = presented_valid;
-    s->font = font; s->glyphs = glyphs;
-    s->glyph_count = glyph_count; s->glyph_w = glyph_w; s->glyph_h = glyph_h;
-    s->glyph_bytes = glyph_bytes; s->row_bytes = row_bytes; s->glyph_mag = glyph_mag;
-    memcpy(s->utab, utab, sizeof utab);
-    memcpy(s->ascii_map, ascii_map, sizeof ascii_map);
-    memcpy(s->ascii_has, ascii_has, sizeof ascii_has);
-    s->nutab = nutab; s->cols = cols; s->rows = rows; s->top = top; s->bar_h = bar_h;
+    s->psf = psf; s->glyph_w = glyph_w; s->glyph_h = glyph_h; s->glyph_mag = glyph_mag;
+    s->cols = cols; s->rows = rows; s->top = top; s->bar_h = bar_h;
     s->bar = active_bar;
 }
 
@@ -482,13 +349,8 @@ static void use_surface(struct output_surface *s)
     width = s->width; height = s->height; scale = s->scale; dirty = s->dirty;
     presented = s->presented; presented_w = s->presented_w; presented_h = s->presented_h;
     presented_valid = s->presented_valid;
-    font = s->font; glyphs = s->glyphs;
-    glyph_count = s->glyph_count; glyph_w = s->glyph_w; glyph_h = s->glyph_h;
-    glyph_bytes = s->glyph_bytes; row_bytes = s->row_bytes; glyph_mag = s->glyph_mag;
-    memcpy(utab, s->utab, sizeof utab);
-    memcpy(ascii_map, s->ascii_map, sizeof ascii_map);
-    memcpy(ascii_has, s->ascii_has, sizeof ascii_has);
-    nutab = s->nutab; cols = s->cols; rows = s->rows; top = s->top; bar_h = s->bar_h;
+    psf = s->psf; glyph_w = s->glyph_w; glyph_h = s->glyph_h; glyph_mag = s->glyph_mag;
+    cols = s->cols; rows = s->rows; top = s->top; bar_h = s->bar_h;
     active_bar = s->bar;
 #ifdef CONFIG_FREETYPE
     ft_size();
@@ -526,9 +388,9 @@ static const char *surface_for_output(struct output *o)
         dirty = (struct drm_clip_rect){ 0, 0, (unsigned short)width, (unsigned short)height };
         save_surface(&fresh);
     }
-    if (why != NULL) fresh.font = font;
+    if (why != NULL) fresh.psf.data = psf.data;
     use_surface(drawing_surface ? drawing_surface : &mirrored);
-    if (why != NULL) { free(fresh.pixels); free(fresh.font); return why; }
+    if (why != NULL) { free(fresh.pixels); free(fresh.psf.data); return why; }
     if (surface) {
         uint32_t copy_w = surface->width < fresh.width ? surface->width : fresh.width;
         uint32_t copy_h = surface->height < fresh.height ? surface->height : fresh.height;
@@ -536,12 +398,12 @@ static const char *surface_for_output(struct output *o)
             memcpy(fresh.pixels + (size_t)y * fresh.width, surface->pixels + (size_t)y * surface->width,
                    (size_t)copy_w * sizeof *fresh.pixels);
         }
-        free(surface->pixels); free(surface->presented); free(surface->font);
+        free(surface->pixels); free(surface->presented); free(surface->psf.data);
         fresh.next = surface->next;
         *surface = fresh;
     } else {
         surface = malloc(sizeof *surface);
-        if (!surface) { free(fresh.pixels); free(fresh.font); return "no memory for the output canvas"; }
+        if (!surface) { free(fresh.pixels); free(fresh.psf.data); return "no memory for the output canvas"; }
         *surface = fresh;
         surface->next = surfaces;
         surfaces = surface;
@@ -562,11 +424,8 @@ static const char *place_outputs(struct monitor_rect *rects)
         struct monitor_conf conf;
         int configured = monitor_conf(o->name, &conf), place = i == 0 ? MONITOR_ORIGIN : MONITOR_RIGHT;
         if (configured) {
-            if (!strcmp(conf.place, "origin")) place = MONITOR_ORIGIN;
-            else if (!strcmp(conf.place, "left")) place = MONITOR_LEFT;
-            else if (!strcmp(conf.place, "above")) place = MONITOR_ABOVE;
-            else if (!strcmp(conf.place, "below")) place = MONITOR_BELOW;
-            else place = MONITOR_RIGHT;
+            place = monitor_place_from_name(conf.place);
+            if (place < 0) place = MONITOR_RIGHT;
         }
         if (o->logical_width < 1) o->logical_width = 1;
         if (o->logical_height < 1) o->logical_height = 1;
@@ -954,8 +813,8 @@ static int read_output(int fd, uint32_t id, struct output *o)
             }
         }
         *o = (struct output){ .conn_id = id, .dmabuf_active_slot = -1, .dmabuf_pending_slot = -1 };
-        snprintf(o->name, sizeof o->name, "%s-%u", c.connector_type < NCONNECTOR_TYPES ?
-                 connector_types[c.connector_type] : "Unknown", c.connector_type_id);
+        snprintf(o->name, sizeof o->name, "%s-%u", drm_connector_type_name(c.connector_type),
+                 c.connector_type_id);
         o->internal = monitor_internal(o->name);
         struct monitor_conf conf;
         int configured = monitor_conf(o->name, &conf);
@@ -1135,9 +994,7 @@ static void describe_card(int fd, const char *path)
             continue;
         }
         len += (size_t)snprintf(line + len, sizeof line - len, " %s-%u %s (%u modes)",
-                                c.connector_type < NCONNECTOR_TYPES ?
-                                connector_types[c.connector_type] : "?",
-                                c.connector_type_id, c.connection < 4 ? states[c.connection] : "?",
+                                drm_connector_type_name(c.connector_type), c.connector_type_id, c.connection < 4 ? states[c.connection] : "?",
                                 c.count_modes);
     }
     say("%s%s", line, res.count_connectors ? "" : " no connectors");
@@ -1611,16 +1468,24 @@ static double screen_time(void)
  * rows are never shown. */
 static int window_mode;
 static uint32_t window_hidden; /* the top bar's pixel rows, above the window */
-static int tty_mode;           /* TTY_MODE_* when running on a terminal (SSH/PTY) */
 
-static inline int tty_pixel_mode(void)
+/* The terminal backend's own mode (tty-backend.c); none without it. */
+static inline int tty_on(void)
 {
-    return tty_mode == TTY_MODE_PIXEL_KITTY || tty_mode == TTY_MODE_PIXEL_SIXEL;
+#ifdef CONFIG_TTY
+    return tty_backend_active() != TTY_MODE_NONE;
+#else
+    return 0;
+#endif
 }
 
 static inline int tty_cell_mode(void)
 {
-    return tty_mode == TTY_MODE_CELL;
+#ifdef CONFIG_TTY
+    return tty_backend_cell_mode();
+#else
+    return 0;
+#endif
 }
 
 void screen_direct_only(void)
@@ -1635,29 +1500,42 @@ int screen_window_top(void)
     return window_mode ? (int)window_hidden : 0;
 }
 
-#ifdef CONFIG_TTY
-static int tty_pixel_resize(int w, int h, double s)
+#if defined(CONFIG_TTY) || defined(CONFIG_WAYLAND)
+/* One canvas of w x h pixels at scale s, for a terminal's pixel image or a
+ * window; with_bar keeps the top bar's rows above it (a window: the
+ * desktop's own bar is shown instead). The text at this scale first: the
+ * hidden bar's height follows it. */
+static int pixel_resize(int w, int h, double s, int with_bar)
 {
     if (w < 1 || h < 1 || w > 16384 || h > 16384) return -1;
     if (s < 0.5 || s > 8) s = 1.0;
-    if ((font == NULL || s < scale - 0.001 || s > scale + 0.001) && scaled_font(s) != NULL && font == NULL) {
-        return -1;
+    if ((psf.data == NULL || s < scale - 0.001 || s > scale + 0.001) && scaled_font(s) != NULL &&
+        psf.data == NULL) {
+        return -1; /* no font at all; one that cannot be scaled stays */
     }
-    uint32_t *picture = calloc((size_t)w * (size_t)h, sizeof *picture);
+    uint32_t hidden = with_bar ? bar_height() : 0;
+    uint32_t *picture = calloc((size_t)w * ((size_t)h + hidden), sizeof *picture);
     if (picture == NULL) {
-        layout();
+        layout(); /* the old canvas, with the text as it is now */
         return -1;
     }
     free(shadow);
     shadow = picture;
     width = (uint32_t)w;
-    height = (uint32_t)h;
-    window_hidden = 0;
+    height = (uint32_t)h + hidden;
+    window_hidden = hidden;
     scale = s;
     drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
     layout();
     mark_all();
     return 0;
+}
+#endif
+
+#ifdef CONFIG_TTY
+static int tty_pixel_resize(int w, int h, double s)
+{
+    return pixel_resize(w, h, s, 0);
 }
 
 static int tty_cell_resize(int c, int r)
@@ -1686,27 +1564,7 @@ static int window_new_size;
 
 static int window_resize(int w, int h, double s)
 {
-    if (w < 1 || h < 1 || w > 16384 || h > 16384) return -1;
-    if (s < 0.5 || s > 8) s = 1.0;
-    /* The text at this scale first: the hidden bar's height follows it. */
-    if ((font == NULL || s < scale - 0.001 || s > scale + 0.001) && scaled_font(s) != NULL && font == NULL) {
-        return -1; /* no font at all; one that cannot be scaled stays */
-    }
-    uint32_t hidden = bar_height();
-    uint32_t *picture = calloc((size_t)w * ((size_t)h + hidden), sizeof *picture);
-    if (picture == NULL) {
-        layout(); /* the old canvas, with the text as it is now */
-        return -1;
-    }
-    free(shadow);
-    shadow = picture;
-    width = (uint32_t)w;
-    height = (uint32_t)h + hidden;
-    window_hidden = hidden;
-    scale = s;
-    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
-    layout();
-    mark_all();
+    if (pixel_resize(w, h, s, 1) < 0) return -1;
     window_new_size = 1;
     return 0;
 }
@@ -1919,13 +1777,6 @@ int screen_select_card_path(const char *selector, char *out, size_t size)
     return screen_select_card_path_from("/sys/class/drm", selector, out, size);
 }
 
-static void on_rc_display_card(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "display_card") == 0 && value) {
-        snprintf((char *)arg, 64, "%s", value);
-    }
-}
-
 static void read_display_card_selector(char *out, size_t size)
 {
     out[0] = '\0';
@@ -1934,13 +1785,7 @@ static void read_display_card_selector(char *out, size_t size)
         snprintf(out, size, "%s", env);
         return;
     }
-    char rc_val[64] = "";
-    if (rc_read) {
-        rc_read(on_rc_display_card, rc_val);
-    }
-    if (rc_val[0]) {
-        snprintf(out, size, "%s", rc_val);
-    }
+    rc_get("display_card", out, size);
 }
 
 /* Only cached sysfs fields: PCI vendor/device/class are cached in pci_dev;
@@ -1964,34 +1809,6 @@ static int drm_pci_number(const char *dir, const char *attr, int base)
     if (!drm_read_attr(dir, attr, buf, sizeof buf)) return -1;
     long n = strtol(buf, &end, base);
     return end != buf && !*end && n >= 0 && n <= INT_MAX ? (int)n : -1;
-}
-
-static int drm_amd_apu(const char *pci)
-{
-    /* PCI IDs flagged AMD_IS_APU in amdgpu_drv.c, for older chips which
-     * may not publish IP discovery. Unknown IDs need positive GC evidence. */
-    int id = drm_pci_number(pci, "device", 16);
-    switch (id) {
-    case 0x15dd: case 0x15d8: /* Raven, Picasso */
-    case 0x15e7: case 0x1636: case 0x1638: case 0x164c: /* Renoir, Lucienne */
-    case 0x164d: case 0x1681: /* Rembrandt */
-        return 1;
-    }
-    /* Only GC versions marked unconditionally AMD_IS_APU by upstream
-     * amdgpu_discovery.c. These sysfs show handlers read cached metadata. */
-    static const unsigned int apu_gc[] = {
-        0x090100, 0x090202, 0x090300, 0x0a0103, 0x0a0104, 0x0a0301,
-        0x0a0303, 0x0a0306, 0x0a0307, 0x0b0001, 0x0b0004, 0x0b0500,
-        0x0b0501, 0x0b0502, 0x0b0503, 0x0b0504, 0x0b0506, 0x0b0700, 0x0b0701,
-    };
-    int major_v = drm_pci_number(pci, "ip_discovery/die/0/GC/0/major", 10);
-    int minor_v = drm_pci_number(pci, "ip_discovery/die/0/GC/0/minor", 10);
-    int rev = drm_pci_number(pci, "ip_discovery/die/0/GC/0/revision", 10);
-    if (major_v < 0 || major_v > 255 || minor_v < 0 || minor_v > 255 || rev < 0 || rev > 255) return 0;
-    for (size_t i = 0; i < sizeof apu_gc / sizeof *apu_gc; i++) {
-        if ((unsigned int)((major_v << 16) | (minor_v << 8) | rev) == apu_gc[i]) return 1;
-    }
-    return 0;
 }
 
 /* The canonical PCI device path contains a host-bridge component, e.g.
@@ -2041,17 +1858,9 @@ static int drm_fixed_pci(const char *pci, size_t root_len)
     return 1;
 }
 
-static int drm_integrated_pci(const char *pci, size_t root_len, int vendor, const char *driver)
-{
-    const char *slot = drm_basename(pci);
-    /* Intel integrated display is the host-bus IGD function, not an Arc
-     * endpoint behind a PCIe bridge (the driver name alone is shared). */
-    if (vendor == 0x8086 && (strcmp(driver, "i915") == 0 || strcmp(driver, "xe") == 0)) {
-        return slot == pci + root_len + 1 && strcmp(slot + 5, "00:02.0") == 0;
-    }
-    return vendor == 0x1002 && strcmp(driver, "amdgpu") == 0 && drm_amd_apu(pci);
-}
-
+/* A connected built-in panel on card_name: a connector cardN-NAME whose NAME
+ * is the computer's own screen (monitor_internal: rc.conf internal_screen,
+ * else an eDP, LVDS or DSI connector) and whose cached status is connected. */
 static int drm_panel_connected(const char *sysfs, const char *card_name)
 {
     DIR *dir = opendir(sysfs);
@@ -2061,8 +1870,7 @@ static int drm_panel_connected(const char *sysfs, const char *card_name)
     struct dirent *e;
     while (!found && (e = readdir(dir)) != NULL) {
         if (strncmp(e->d_name, card_name, len) != 0 || e->d_name[len] != '-') continue;
-        const char *conn = e->d_name + len + 1;
-        if (strncmp(conn, "eDP-", 4) && strncmp(conn, "LVDS-", 5) && strncmp(conn, "DSI-", 4)) continue;
+        if (!monitor_internal(e->d_name + len + 1)) continue;
         char path[PATH_MAX], value[24];
         int n = snprintf(path, sizeof path, "%s/%s", sysfs, e->d_name);
         found = n > 0 && (size_t)n < sizeof path &&
@@ -2086,6 +1894,33 @@ static int drm_route_devnode(const char *sys_card, const char *dev_dri, const ch
            major(st.st_rdev) == maj && minor(st.st_rdev) == min;
 }
 
+/* Exactly two DRM cards, both display-class PCI functions under one host
+ * bridge. The integrated card is the one driving the connected built-in
+ * panel (drm_panel_connected); the other is the offload card, which must be
+ * a fixed, non-removable device (drm_fixed_pci). No vendor, device ID,
+ * driver or slot is consulted, so every pair of GPUs is routed alike. */
+struct drm_route_card {
+    char name[16];
+    char sys[PATH_MAX], pci[PATH_MAX];
+    size_t root_len;
+};
+
+static int drm_route_card(const char *sysfs_drm_dir, const char *name, struct drm_route_card *c)
+{
+    char attr[PATH_MAX], bus[16];
+    if (snprintf(c->name, sizeof c->name, "%s", name) >= (int)sizeof c->name) return 0;
+    int n = snprintf(c->sys, sizeof c->sys, "%s/%s", sysfs_drm_dir, name);
+    if (n < 0 || (size_t)n >= sizeof c->sys) return 0;
+    n = snprintf(attr, sizeof attr, "%s/device", c->sys);
+    if (n < 0 || (size_t)n >= sizeof attr || !realpath(attr, c->pci)) return 0;
+    c->root_len = drm_pci_root_len(c->pci);
+    n = snprintf(attr, sizeof attr, "%s/subsystem", c->pci);
+    if (!c->root_len || n < 0 || (size_t)n >= sizeof attr ||
+        !drm_readlink_base(attr, bus, sizeof bus) || strcmp(bus, "pci") != 0) return 0;
+    int class = drm_pci_number(c->pci, "class", 16);
+    return class >= 0 && class >> 16 == 0x03;
+}
+
 int screen_hybrid_route_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
                              struct screen_hybrid_route *out)
 {
@@ -2094,55 +1929,34 @@ int screen_hybrid_route_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
     if (!sysfs_drm_dir || !*sysfs_drm_dir || !dev_dri_dir || !*dev_dri_dir) return 0;
     DIR *dir = opendir(sysfs_drm_dir);
     if (!dir) return 0;
-    struct screen_hybrid_route route = { 0 };
-    char pci_panel[PATH_MAX] = "", pci_nvidia[PATH_MAX] = "";
+    struct drm_route_card cards[2];
+    int count = 0, usable = 1;
     struct dirent *e;
-    int count = 0;
-    while ((e = readdir(dir)) != NULL) {
-        const char *name = e->d_name;
-        if (!drm_valid_card_name(name)) continue;
+    while (usable && (e = readdir(dir)) != NULL) {
+        if (!drm_valid_card_name(e->d_name)) continue;
         /* An extra GPU must not disappear from Wayland's fixed list. */
-        if (++count > 2) break;
-        char sys_card[PATH_MAX], attr[PATH_MAX], pci[PATH_MAX], driver[32], bus[16];
-        int n = snprintf(sys_card, sizeof sys_card, "%s/%s", sysfs_drm_dir, name);
-        if (n < 0 || (size_t)n >= sizeof sys_card) break;
-        n = snprintf(attr, sizeof attr, "%s/device", sys_card);
-        if (n < 0 || (size_t)n >= sizeof attr || !realpath(attr, pci)) break;
-        size_t root_len = drm_pci_root_len(pci);
-        n = snprintf(attr, sizeof attr, "%s/subsystem", pci);
-        if (!root_len || n < 0 || (size_t)n >= sizeof attr ||
-            !drm_readlink_base(attr, bus, sizeof bus) || strcmp(bus, "pci") != 0) break;
-        n = snprintf(attr, sizeof attr, "%s/driver", pci);
-        if (n < 0 || (size_t)n >= sizeof attr || !drm_readlink_base(attr, driver, sizeof driver)) break;
-        int vendor = drm_pci_number(pci, "vendor", 16);
-        int class = drm_pci_number(pci, "class", 16);
-        if (class < 0 || class >> 16 != 0x03) break;
-        if (vendor == 0x10de && (strcmp(driver, "nvidia") == 0 || strcmp(driver, "nouveau") == 0) &&
-            !pci_nvidia[0] && drm_fixed_pci(pci, root_len) &&
-            drm_route_devnode(sys_card, dev_dri_dir, name, route.nvidia_card, sizeof route.nvidia_card)) {
-            strcpy(pci_nvidia, pci);
-        } else if (!pci_panel[0] && drm_integrated_pci(pci, root_len, vendor, driver) &&
-                   drm_panel_connected(sysfs_drm_dir, name) &&
-                   drm_route_devnode(sys_card, dev_dri_dir, name, route.panel_card, sizeof route.panel_card)) {
-            strcpy(pci_panel, pci);
-        } else {
-            break;
-        }
+        usable = count < 2 && drm_route_card(sysfs_drm_dir, e->d_name, &cards[count]);
+        count++;
     }
     closedir(dir);
-    size_t root_len = drm_pci_root_len(pci_panel);
-    if (count != 2 || !root_len || !pci_nvidia[0] || root_len != drm_pci_root_len(pci_nvidia) ||
-        strncmp(pci_panel, pci_nvidia, root_len) != 0 || strcmp(pci_panel, pci_nvidia) == 0) return 0;
+    if (!usable || count != 2) return 0;
+    int panel0 = drm_panel_connected(sysfs_drm_dir, cards[0].name);
+    if (panel0 == drm_panel_connected(sysfs_drm_dir, cards[1].name)) return 0; /* no panel, or two */
+    const struct drm_route_card *panel = &cards[panel0 ? 0 : 1], *offload = &cards[panel0 ? 1 : 0];
+    struct screen_hybrid_route route = { 0 };
+    if (panel->root_len != offload->root_len || strncmp(panel->pci, offload->pci, panel->root_len) != 0 ||
+        strcmp(panel->pci, offload->pci) == 0 || !drm_fixed_pci(offload->pci, offload->root_len) ||
+        !drm_route_devnode(panel->sys, dev_dri_dir, panel->name, route.panel_card, sizeof route.panel_card) ||
+        !drm_route_devnode(offload->sys, dev_dri_dir, offload->name, route.offload_card,
+                           sizeof route.offload_card)) return 0;
     *out = route;
     return 1;
 }
 
-static void on_rc_gpu_graphics_policy(const char *name, const char *value, void *arg)
+static int gpu_graphics_policy_auto(const char *value)
 {
-    if (strcmp(name, "gpu_graphics_policy") == 0) {
-        /* off (and any unknown value) leaves the old selection in place. */
-        *(int *)arg = value && strcmp(value, "auto") == 0;
-    }
+    /* off (and any unknown value) leaves the old selection in place. */
+    return value && strcmp(value, "auto") == 0;
 }
 
 int screen_hybrid_route(struct screen_hybrid_route *out)
@@ -2152,19 +1966,32 @@ int screen_hybrid_route(struct screen_hybrid_route *out)
     /* make.sh writes this only to the installed root. The same screen.c
      * is linked into PID 1 (before and after switch_root) and live tools. */
     struct stat st;
-    if (stat("/usr/local/lib/locachy/level", &st) < 0 || !S_ISREG(st.st_mode) || !rc_read) return 0;
+    if (stat("/usr/local/lib/locachy/level", &st) < 0 || !S_ISREG(st.st_mode)) return 0;
     char selector[64];
     read_display_card_selector(selector, sizeof selector);
     if (!drm_selector_is_auto(selector)) return 0;
-    int enabled = 1;
-    rc_read(on_rc_gpu_graphics_policy, &enabled);
+    char policy[32];
+    int enabled = !rc_get("gpu_graphics_policy", policy, sizeof policy) || gpu_graphics_policy_auto(policy);
     return enabled && screen_hybrid_route_from("/sys/class/drm", "/dev/dri", out);
 }
 
-static int drm_render_driver_allowed(const char *driver)
+/* Whether the open card fd imports PRIME dma-bufs (DRM_CAP_PRIME), asked
+ * once per card (device number): a decoder's frames can be scanned out from
+ * it at all. Whether VA-API decodes on its render node is the decoder's own
+ * run-time check (extdisplay_vaapi_init: vaInitialize, VLD and VPP entry
+ * points), which falls back to software decoding; a scanout import the
+ * driver refuses falls back to a CPU copy (extdisplay.c). */
+static int drm_prime_import(int fd)
 {
-    return driver && (strcmp(driver, "i915") == 0 || strcmp(driver, "xe") == 0 ||
-                      strcmp(driver, "amdgpu") == 0 || strcmp(driver, "radeon") == 0);
+    static dev_t cached_dev;
+    static int cached = -1;
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0) return 0;
+    if (cached >= 0 && st.st_rdev == cached_dev) return cached;
+    struct drm_get_cap cap = { .capability = DRM_CAP_PRIME };
+    cached = ioctl(fd, DRM_IOCTL_GET_CAP, &cap) == 0 && (cap.value & DRM_PRIME_CAP_IMPORT);
+    cached_dev = st.st_rdev;
+    return cached;
 }
 
 static int drm_render_node_in_dir(const char *drm_dir, const char *dev_dri_dir, char *path, size_t size)
@@ -2249,9 +2076,8 @@ int screen_open(const char *font_path)
     if (env_backend && strcmp(env_backend, "tty") == 0) {
 #ifdef CONFIG_TTY
         if (tty_backend_open(tty_pixel_resize, tty_cell_resize) == 0) {
-            tty_mode = tty_backend_active();
             say("screen: terminal backend (%s), %ux%u, %dx%d cells",
-                tty_pixel_mode() ? "pixel-fb" : "ansi-cell", width, height, cols, rows);
+                tty_backend_pixel_mode() ? "pixel-fb" : "ansi-cell", width, height, cols, rows);
             return 1;
         }
         say("screen: LOCACHY_BACKEND=tty, but stdin/stdout is not a usable terminal");
@@ -2265,7 +2091,7 @@ int screen_open(const char *font_path)
     int backend = wl_backend_requested();
     if (backend != 0) {
 #ifdef CONFIG_WAYLAND
-        if (backend > 0) {
+        if (backend > 0 && wl_backend_open) { /* only where the program links it (HOOK_WIN) */
             if (wl_backend_open(window_resize, window_frame) == 0) {
                 window_mode = 1;
                 say("screen: a window of %ux%u pixels, scale %.2f, font %ux%u, %dx%d cells", width, height,
@@ -2285,9 +2111,8 @@ int screen_open(const char *font_path)
 #ifdef CONFIG_TTY
     if (tty_backend_wanted()) {
         if (tty_backend_open(tty_pixel_resize, tty_cell_resize) == 0) {
-            tty_mode = tty_backend_active();
             say("screen: terminal backend (%s), %ux%u, %dx%d cells",
-                tty_pixel_mode() ? "pixel-fb" : "ansi-cell", width, height, cols, rows);
+                tty_backend_pixel_mode() ? "pixel-fb" : "ansi-cell", width, height, cols, rows);
             return 1;
         }
         say("screen: terminal session detected, but could not open terminal backend");
@@ -2812,7 +2637,7 @@ int screen_refresh(void)
 int screen_extended(int on)
 {
     on = !!on;
-    if (window_mode || tty_mode) return on ? -1 : 0; /* a window or terminal is one canvas */
+    if (window_mode || tty_on()) return on ? -1 : 0; /* a window or terminal is one canvas */
     if (on == extended) return 0;
     for (uint32_t i = 0; i < noutputs; i++) soft_cursor_flush(&outputs[i], 0);
     if (on) {
@@ -2843,20 +2668,20 @@ int screen_is_extended(void)
 
 int screen_output_current(void)
 {
-    if (window_mode || tty_mode) return 0;
+    if (window_mode || tty_on()) return 0;
     return noutputs ? extended ? selected_output : 0 : -1;
 }
 
 int screen_output_count(void)
 {
-    if (window_mode || tty_mode) return 1;
+    if (window_mode || tty_on()) return 1;
     return extended ? (int)noutputs : noutputs ? 1 : 0;
 }
 
 int screen_output_get(int index, struct screen_output *out)
 {
     if (!out || index < 0 || index >= screen_output_count()) return -1;
-    if (window_mode || tty_mode) {
+    if (window_mode || tty_on()) {
         memset(out, 0, sizeof *out);
         snprintf(out->name, sizeof out->name, "%s", window_mode ? "window" : "tty");
         out->width = out->pixel_width = (int)width;
@@ -2922,7 +2747,7 @@ int screen_output_at(int x, int y, int *local_x, int *local_y)
         if (x < 0 || y < 0 || x >= (int)width || y >= (int)height) return -1;
         if (local_x) *local_x = x;
         if (local_y) *local_y = y;
-        return noutputs || window_mode || tty_mode ? 0 : -1;
+        return noutputs || window_mode || tty_on() ? 0 : -1;
     }
     for (uint32_t i = 0; i < noutputs; i++) {
         struct output *o = &outputs[i];
@@ -3030,7 +2855,7 @@ static void touch(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 void screen_flush(void)
 {
 #ifdef CONFIG_TTY
-    if (tty_mode) {
+    if (tty_on()) {
         if (tty_cell_mode()) {
             tty_cell_flush();
             return;
@@ -3478,14 +3303,9 @@ void screen_fill_px(int x, int y, int w, int h, uint32_t rgb)
 int screen_render_node(char *path, size_t size)
 {
     struct stat st;
-    if (!path || size == 0 || window_mode || tty_mode || card < 0 || fstat(card, &st) < 0) return -1;
-    char drvlink[128], drv[64];
-    snprintf(drvlink, sizeof drvlink, "/sys/dev/char/%u:%u/device/driver",
-             (unsigned)major(st.st_rdev), (unsigned)minor(st.st_rdev));
-    if (!drm_readlink_base(drvlink, drv, sizeof drv)) return -1;
-    /* Only expose VA-API + DRM PRIME scanout on drivers verified to export
-     * direct BGRX scanout surfaces cleanly; skip nouveau/nvidia-drm/simpledrm. */
-    if (!drm_render_driver_allowed(drv)) return -1;
+    if (!path || size == 0 || window_mode || tty_on() || card < 0 || fstat(card, &st) < 0) return -1;
+    /* No render node (simpledrm) or no PRIME import: no hardware path. */
+    if (!drm_prime_import(card)) return -1;
     char dir[128];
     snprintf(dir, sizeof dir, "/sys/dev/char/%u:%u/device/drm",
              (unsigned)major(st.st_rdev), (unsigned)minor(st.st_rdev));
@@ -3510,7 +3330,9 @@ int screen_render_node_for_from(const char *sysfs_drm_dir, const char *dev_dri_d
                           (cards[i].pci[0] && strcmp(cards[i].pci, selector) == 0);
             if (!matched) continue;
         }
-        if (!drm_render_driver_allowed(cards[i].driver)) continue;
+        /* Without an explicit selector only a card already driving a screen:
+         * opening an idle GPU's render node would wake it. */
+        if (is_auto && cards[i].connected_outputs == 0) continue;
         char drm_dir[PATH_MAX], cand[PATH_MAX];
         if (snprintf(drm_dir, sizeof drm_dir, "%s/%s/device/drm", sysfs_drm_dir, cards[i].name) >=
             (int)sizeof drm_dir) {
@@ -3543,7 +3365,7 @@ static int open_card_name(char *out, size_t size)
 
 int screen_render_node_for(const char *selector, char *path, size_t size)
 {
-    if (!path || size == 0 || window_mode || tty_mode) return -1;
+    if (!path || size == 0 || window_mode || tty_on()) return -1;
     if (card >= 0) {
         /* A PRIME dma-buf imports only on the device it scans out from: with a
          * scanout card open, its own render node is the only one used. Another
@@ -3569,13 +3391,13 @@ int screen_render_node_for(const char *selector, char *path, size_t size)
 
 int screen_flip_fd(void)
 {
-    if (card < 0 || noutputs != 1 || lent || window_mode || tty_mode || extended) return -1;
+    if (card < 0 || noutputs != 1 || lent || window_mode || tty_on() || extended) return -1;
     return (outputs[0].dmabuf_flip_pending || outputs[0].shm_flip_pending) ? card : -1;
 }
 
 int screen_flip_complete(void)
 {
-    if (card < 0 || noutputs != 1 || lent || window_mode || tty_mode || extended) return 0;
+    if (card < 0 || noutputs != 1 || lent || window_mode || tty_on() || extended) return 0;
     struct output *o = &outputs[0];
     int flags = fcntl(card, F_GETFL);
     if (flags >= 0 && !(flags & O_NONBLOCK)) (void)fcntl(card, F_SETFL, flags | O_NONBLOCK);
@@ -3627,7 +3449,7 @@ int screen_flip_complete(void)
 
 void screen_flip_reset(void)
 {
-    if (card < 0 || noutputs != 1 || lent || window_mode || tty_mode || extended) return;
+    if (card < 0 || noutputs != 1 || lent || window_mode || tty_on() || extended) return;
     struct output *o = &outputs[0];
     if (!o->dmabuf_flip_pending && !o->shm_flip_pending) return;
     if (screen_flip_complete() > 0) return;
@@ -3639,7 +3461,7 @@ void screen_flip_reset(void)
 
 int screen_present_dmabuf_planes(const struct screen_dmabuf_planes *p, uint32_t w, uint32_t h)
 {
-    if (!p || window_mode || tty_mode || extended) {
+    if (!p || window_mode || tty_on() || extended) {
         errno = EINVAL;
         return -1;
     }
@@ -3771,9 +3593,9 @@ flip_now:
         }
         /* EINVAL/ENOTSUP (e.g. driver cannot flip between dumb FB and tiled/modifier
          * FB on the first frame, or lacks async page flip): fall back to SETCRTC.
-         * Only latch dmabuf_flip_broken if already scanning out a dmabuf FB, because
-         * on Intel i915 transitioning from linear dumb FB -> Y-tiled dmabuf FB
-         * requires one SETCRTC before subsequent same-modifier PAGE_FLIPs work! */
+         * Only latch dmabuf_flip_broken if already scanning out a dmabuf FB: a
+         * driver may need one SETCRTC to go from a linear dumb FB to a tiled
+         * (modifier) dmabuf FB before same-modifier PAGE_FLIPs work. */
         if (o->dmabuf_fb_id != 0) {
             o->dmabuf_flip_broken = 1;
             say("screen: DRM page flip refused (%s); using synchronous SETCRTC", strerror(flip_err));
@@ -3809,21 +3631,6 @@ flip_now:
     return 0;
 }
 
-int screen_present_dmabuf(int dmabuf_fd, uint32_t w, uint32_t h, uint32_t fourcc,
-                          uint32_t pitch, uint32_t offset, uint64_t modifier)
-{
-    struct screen_dmabuf_planes p = {
-        .fourcc = fourcc,
-        .num_planes = 1,
-        .pitches = { pitch },
-        .offsets = { offset },
-        .modifiers = { modifier },
-        .fds = { dmabuf_fd, -1, -1, -1 },
-    };
-    int r = screen_present_dmabuf_planes(&p, w, h);
-    return r < 0 ? -1 : 0;
-}
-
 /* Tear-free double-buffered CPU presentation for single-output mirrored mode.
  * Writes directly into the inactive back dumb buffer and flips via
  * DRM_IOCTL_MODE_PAGE_FLIP + DRM_MODE_PAGE_FLIP_EVENT, bypassing shadow,
@@ -3834,7 +3641,7 @@ int screen_present_dmabuf(int dmabuf_fd, uint32_t w, uint32_t h, uint32_t fourcc
  * Never writes into the currently scanned-out front buffer. */
 int screen_present_shm_flip(const uint32_t *pixels, uint32_t w, uint32_t h)
 {
-    if (!pixels || w == 0 || h == 0 || window_mode || tty_mode || extended) {
+    if (!pixels || w == 0 || h == 0 || window_mode || tty_on() || extended) {
         errno = EINVAL;
         return -1;
     }
@@ -3922,6 +3729,8 @@ void screen_cells(int *w, int *h, int *t)
     *t = (int)top;
 }
 
+/* The font's glyph for cp (typographic quotes and dashes as their ASCII
+ * look-alikes); PSF_NO_GLYPH if it has none. */
 static uint32_t glyph_of(uint32_t cp)
 {
     if (cp == 0x2018 || cp == 0x2019) {
@@ -3933,15 +3742,14 @@ static uint32_t glyph_of(uint32_t cp)
     } else if (cp == 0x00A0) {
         cp = ' ';
     }
-    if (cp < 128) {
-        return ascii_has[cp] ? (uint32_t)ascii_map[cp] : '?';
-    }
-    for (int i = 0; i < nutab; i++) {
-        if (utab[i].cp == cp) {
-            return utab[i].g;
-        }
-    }
-    return nutab == 0 && cp < glyph_count ? cp : '?';
+    return psf_glyph_find(&psf.uni, psf.count, cp);
+}
+
+/* glyph_of, or the font's '?' for a character it does not have. */
+static uint32_t glyph_or_mark(uint32_t cp)
+{
+    uint32_t g = glyph_of(cp);
+    return g != PSF_NO_GLYPH ? g : psf_glyph(&psf.uni, psf.count, '?');
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -3949,7 +3757,8 @@ __attribute__((optimize("O3")))
 #endif
 static void glyph_draw(int col, int row, uint32_t gi, uint32_t fg, uint32_t bg)
 {
-    const uint8_t *g = glyphs + (uint64_t)gi * glyph_bytes;
+    const uint8_t *g = psf.glyphs + (uint64_t)gi * psf.bytes;
+    const uint32_t row_bytes = psf.row_bytes;
     uint32_t *line = shadow + ((uint64_t)top + (uint64_t)row * glyph_h) * width + (uint64_t)col * glyph_w;
 
     if (glyph_mag == 1) {
@@ -3985,7 +3794,7 @@ static void glyph(int col, int row, uint32_t cp, uint32_t fg, uint32_t bg)
     uint32_t y0 = top + (uint32_t)row * glyph_h;
     if (y0 < bar_h) active_bar.valid = 0;
     touch((uint32_t)col * glyph_w, y0, (uint32_t)(col + 1) * glyph_w, y0 + glyph_h);
-    glyph_draw(col, row, glyph_of(cp), fg, bg);
+    glyph_draw(col, row, glyph_or_mark(cp), fg, bg);
 }
 
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
@@ -4003,13 +3812,19 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
     int span_start = -1, span_end = -1;
     for (; p < end && col < cols; col++) {
-        uint32_t cp = utf8(&p, end);
+        uint32_t cp = base_utf8_decode(&p, end);
+        int cells = screen_char_cells(cp);
+        if (cells == 0) {
+            col--; /* a combining mark or format character takes no cell */
+            continue;
+        }
         if (col < 0) {
+            col += cells - 1;
             continue;
         }
 #ifdef CONFIG_FREETYPE
-        if (is_wide_cjk(cp) || cp >= 0x2500) {
-            int wide = is_wide_cjk(cp);
+        int wide = cells == 2;
+        if (wide || cp >= 0x2500) {
             if (!wide || col + 1 < cols) {
                 if (span_start < 0) span_start = col;
                 draw_ft_glyph(col, row, cp, wide, fg_rgb, bg_rgb);
@@ -4022,7 +3837,7 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
         }
         uint32_t g = glyph_of(cp);
         if (span_start < 0) span_start = col;
-        if (g != '?' || cp == '?') {
+        if (g != PSF_NO_GLYPH) {
             glyph_draw(col, row, g, fg_rgb, bg_rgb);
         } else {
             draw_ft_glyph(col, row, cp, 0, fg_rgb, bg_rgb);
@@ -4030,7 +3845,7 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
         span_end = col + 1;
 #else
         if (span_start < 0) span_start = col;
-        glyph_draw(col, row, glyph_of(cp), fg_rgb, bg_rgb);
+        glyph_draw(col, row, glyph_or_mark(cp), fg_rgb, bg_rgb);
         span_end = col + 1;
 #endif
     }
@@ -4041,13 +3856,17 @@ void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
     }
 }
 
+/* The cells screen_text gives cp, as the base's Unicode width table has
+ * them (base_unicode_char_cells): none for a combining mark or format
+ * character, 2 for a wide one where FreeType draws it, else 1 (without
+ * FreeType a wide character is drawn as one '?'). */
 int screen_char_cells(uint32_t cp)
 {
+    int cells = base_unicode_char_cells(cp);
 #ifdef CONFIG_FREETYPE
-    return is_wide_cjk(cp) ? 2 : 1;
+    return cells;
 #else
-    (void)cp;
-    return 1;
+    return cells > 1 ? 1 : cells;
 #endif
 }
 
@@ -4143,8 +3962,8 @@ double screen_scale(void)
  * CRTC (a lease brings them along, as process 1 does not ask for universal
  * planes). Where a driver has none (simpledrm), it is blended into that
  * output's scanout and the picture put back under it when it moves. Its
- * image is the cursor theme's (the default theme, as on the shared display),
- * 24 pixels at scale 1; or a drawn arrow.
+ * image is the cursor theme's (XCURSOR_THEME at XCURSOR_SIZE, as on the
+ * shared display; theme_file), times the scale; or a drawn arrow.
  */
 #define CURSOR_MAX 128
 static int cursor_shape = CURSOR_ARROW, cursor_on, cursor_x, cursor_y;
@@ -4185,23 +4004,124 @@ static void drawn_cursor(int text)
     }
 }
 
-/* The theme directory of the default cursor theme: default, or what it
- * inherits (default-cursors: Adwaita). */
-static int theme_file(const char *name, char *path, size_t size)
+/* Cursor theme lookup as libwayland-cursor does it for the shared display
+ * (cursor/xcursor.c, ported from libXcursor; wayland-backend.c loads the
+ * window cursor through it): the theme XCURSOR_THEME ("default" when unset)
+ * in each directory of XCURSOR_PATH, else of $XDG_DATA_HOME/icons (when
+ * absolute) and ~/.icons:/usr/share/icons:/usr/share/pixmaps:~/.cursors:
+ * /usr/share/cursors/xorg-x11:/usr/share/icons; then, depth first, the
+ * themes the first index.theme found names in its first Inherits= line
+ * (names split at ',', ';' and blanks), each theme once. */
+#define CURSOR_THEME_DEPTH 8
+
+static const char *cursor_next_dir(const char *p, char *out, size_t size)
 {
-    snprintf(path, size, "/usr/share/icons/default/cursors/%s", name);
-    if (access(path, R_OK) == 0) return 1;
-    FILE *f = fopen("/usr/share/icons/default/index.theme", "r");
-    char line[256], theme[128] = "";
-    while (f && fgets(line, sizeof line, f)) {
-        if (strncmp(line, "Inherits=", 9) == 0) {
-            sscanf(line + 9, "%127[^,\n ]", theme);
+    const char *colon = strchr(p, ':');
+    size_t len = colon ? (size_t)(colon - p) : strlen(p);
+    const char *home = getenv("HOME");
+    out[0] = '\0';
+    if (len > 0 && p[0] == '~' && (len == 1 || p[1] == '/')) {
+        if (home && home[0] == '/') snprintf(out, size, "%s%.*s", home, (int)(len - 1), p + 1);
+    } else if (len > 0 && len < size) {
+        memcpy(out, p, len);
+        out[len] = '\0';
+    }
+    return colon ? colon + 1 : NULL;
+}
+
+static void cursor_search_path(char *out, size_t size)
+{
+    static const char *const fallback = "~/.icons:/usr/share/icons:/usr/share/pixmaps:~/.cursors:"
+                                        "/usr/share/cursors/xorg-x11:/usr/share/icons";
+    const char *env = getenv("XCURSOR_PATH"), *data = getenv("XDG_DATA_HOME");
+    if (env) snprintf(out, size, "%s", env);
+    else if (data && data[0] == '/') snprintf(out, size, "%s/icons:%s", data, fallback);
+    else snprintf(out, size, "%s", fallback);
+}
+
+/* The first Inherits= of an index.theme, as a ':' list, into out; 1 if found. */
+static int cursor_theme_inherits(const char *index, char *out, size_t size)
+{
+    FILE *f = fopen(index, "re");
+    char line[1024];
+    int found = 0;
+    while (f && !found && fgets(line, sizeof line, f)) {
+        if (strncmp(line, "Inherits", 8) != 0) continue;
+        const char *l = line + 8;
+        while (*l == ' ') l++;
+        if (*l++ != '=') continue;
+        size_t n = 0;
+        out[0] = '\0';
+        while (*l) {
+            while (*l && strchr(",; \t\n", *l)) l++;
+            if (!*l) break;
+            size_t len = strcspn(l, ",; \t\n");
+            if (n + (n > 0) + len + 1 > size) break;
+            if (n > 0) out[n++] = ':';
+            memcpy(out + n, l, len);
+            n += len;
+            out[n] = '\0';
+            l += len;
         }
+        found = 1;
     }
     if (f) fclose(f);
-    if (!theme[0] || strchr(theme, '/')) return 0;
-    snprintf(path, size, "/usr/share/icons/%s/cursors/%s", theme, name);
-    return access(path, R_OK) == 0;
+    return found;
+}
+
+static int cursor_find(const char *theme, const char *name, char *path, size_t size,
+                       char visited[][64], int *nvisited, int depth)
+{
+    if (!theme[0] || strchr(theme, '/') || strlen(theme) >= 64 || depth > CURSOR_THEME_DEPTH) return 0;
+    for (int i = 0; i < *nvisited; i++) {
+        if (strcmp(visited[i], theme) == 0) return 0;
+    }
+    if (*nvisited < CURSOR_THEME_DEPTH * 4) snprintf(visited[(*nvisited)++], 64, "%s", theme);
+    char search[2048], dir[PATH_MAX], inherits[512] = "";
+    int have_inherits = 0;
+    cursor_search_path(search, sizeof search);
+    for (const char *p = search; p != NULL;) {
+        p = cursor_next_dir(p, dir, sizeof dir);
+        if (!dir[0]) continue;
+        int n = snprintf(path, size, "%s/%s/cursors/%s", dir, theme, name);
+        if (n > 0 && (size_t)n < size && access(path, R_OK) == 0) return 1;
+        if (!have_inherits) {
+            char index[PATH_MAX];
+            n = snprintf(index, sizeof index, "%s/%s/index.theme", dir, theme);
+            have_inherits = n > 0 && (size_t)n < sizeof index &&
+                            cursor_theme_inherits(index, inherits, sizeof inherits);
+        }
+    }
+    for (const char *p = inherits; have_inherits && p != NULL;) {
+        char parent[64];
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (len > 0 && len < sizeof parent) {
+            memcpy(parent, p, len);
+            parent[len] = '\0';
+            if (cursor_find(parent, name, path, size, visited, nvisited, depth + 1)) return 1;
+        }
+        p = colon ? colon + 1 : NULL;
+    }
+    return 0;
+}
+
+/* The file of cursor name in the cursor theme (see above); 1 if found. */
+static int theme_file(const char *name, char *path, size_t size)
+{
+    const char *theme = getenv("XCURSOR_THEME");
+    char visited[CURSOR_THEME_DEPTH * 4][64];
+    int nvisited = 0;
+    return cursor_find(theme && theme[0] ? theme : "default", name, path, size, visited, &nvisited, 0);
+}
+
+/* The cursor's nominal size in pixels at scale 1: XCURSOR_SIZE (1 to 128),
+ * else 24, as wayland-backend.c takes it. */
+static int cursor_base_size(void)
+{
+    const char *text = getenv("XCURSOR_SIZE");
+    int size = text ? atoi(text) : 0;
+    return size > 0 && size <= 128 ? size : 24;
 }
 
 /* An Xcursor file's image of the nominal size nearest want. */
@@ -4251,7 +4171,7 @@ static void load_cursor(void)
     int key = cursor_shape * 1000 + (int)(screen_scale() * 100);
     if (key == cursor_loaded) return;
     cursor_loaded = key;
-    int want = (int)(24 * screen_scale() + 0.5), text = cursor_shape == CURSOR_TEXT;
+    int want = (int)(cursor_base_size() * screen_scale() + 0.5), text = cursor_shape == CURSOR_TEXT;
     if (!xcursor(text ? "xterm" : "left_ptr", want) && !xcursor(text ? "text" : "default", want)) {
         drawn_cursor(text);
     }

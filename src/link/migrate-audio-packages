@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
 """Complete an existing optional audio manifest without installing packages.
 Once only: the marker records that sof-firmware has been declared, so that a
-later removal by the user stays removed."""
+later removal by the user stays removed. The manifest is edited under
+packages.lock with the shared durable transaction (locachy_config)."""
 import os
 from pathlib import Path
 import stat
 import sys
-import tempfile
+
+# LOCachy's helper modules (locachy_*.py): beside this file in the source tree,
+# else /usr/local/lib/locachy (also on every python3's path: locachy.pth).
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
+                if d not in sys.path]
 
 LEGACY_AUDIO = {"pipewire", "pipewire-alsa", "pipewire-pulse", "wireplumber", "wiremix"}
 MARKER = "/var/lib/locachy/migrations/audio-sof-firmware"
 
 
+def config():
+    """locachy_config: the shared locked manifest editor."""
+    import locachy_config
+    return locachy_config
+
+
 def record(marker):
     marker.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    marker.write_text("sof-firmware declared for the optional audio module\n", encoding="utf-8")
+    config().atomic_write_bytes(os.path.abspath(marker),
+                                b"sof-firmware declared for the optional audio module\n", 0o644)
 
 
 def migrate(path, marker=MARKER):
@@ -23,32 +35,26 @@ def migrate(path, marker=MARKER):
         return False
     if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
         raise ValueError("audio package manifest must be a regular file")
-    info = path.stat()
-    text = path.read_text(encoding="utf-8")
-    leaves = {name for line in text.splitlines() for name in line.split("#", 1)[0].split()}
-    if "sof-firmware" in leaves:
+    outcome = {"declared": False, "already": False}
+
+    def complete(text):
+        if text is None:
+            return None
+        leaves = set(config().manifest_names(text))
+        if "sof-firmware" in leaves:
+            outcome["already"] = True
+            return None
+        if not LEGACY_AUDIO <= leaves:
+            return None
+        if text and not text.endswith("\n"):
+            text += "\n"
+        outcome["declared"] = True
+        return text + "\n# Optional audio firmware\nsof-firmware\n"
+
+    config().update_package_manifest(path.absolute(), transform=complete)
+    if outcome["declared"] or outcome["already"]:
         record(marker)
-        return False
-    if not LEGACY_AUDIO <= leaves:
-        return False
-    if text and not text.endswith("\n"):
-        text += "\n"
-    text += "\n# Optional audio firmware\nsof-firmware\n"
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        os.fchmod(fd, stat.S_IMODE(info.st_mode))
-        if os.geteuid() == 0:
-            os.fchown(fd, info.st_uid, info.st_gid)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(text)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    record(marker)
-    return True
+    return outcome["declared"]
 
 
 def main():
@@ -59,7 +65,7 @@ def main():
         if migrate(*sys.argv[1:] or ["/etc/locachy/packages"]):
             print("make: optional audio firmware declared; the next update (plan/apply) installs it")
         return 0
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"migrate-audio-packages: {error}", file=sys.stderr)
         return 1
 

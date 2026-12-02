@@ -16,12 +16,8 @@ struct extdisplay_discovery {
 
 /* Start an IPv6-only _locachy-ext._tcp advertisement in netns. The service is
  * limited to ifindex, carries the current attempt's Base32 pairing code over
- * the dedicated Thunderbolt/USB4 link, and is removed when stop is called or
- * the child dies. */
-int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns, int ifindex,
-                               const char *name, const struct in6_addr *address, const char *code);
-/* Extended variant that also attaches an optional stable host_id and/or
- * paired-only flag (when paired_only != 0, code is omitted from mDNS TXT). */
+ * the dedicated Thunderbolt/USB4 link (omitted when paired_only != 0), and an
+ * optional stable host_id, and is removed when stop is called or the child dies. */
 int extdisplay_discovery_start_ex(struct extdisplay_discovery *d, int netns, int ifindex,
                                   const char *name, const struct in6_addr *address,
                                   const char *code, const char *host_id, int paired_only);

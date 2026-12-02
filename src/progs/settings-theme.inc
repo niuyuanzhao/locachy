@@ -129,7 +129,7 @@ static void choose_colors(int idx)
         }
         settings_back_button(rows - 2);
         screen_flush();
-        int key = key_get(), mods = mods_now(), act = key_list_action(key, mods);
+        int key = key_get(), mods = keys_modifiers(), act = key_list_action(key, mods);
         if (close_read(key) || act == ACT_CANCEL) return;
         if (key == K_POINTER) {
             const struct pointer_event *e = pointer_last();

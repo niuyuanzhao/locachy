@@ -3,7 +3,9 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -14,6 +16,11 @@ s = importlib.util.spec_from_file_location('local_build_tests', Path(__file__).w
 m = importlib.util.module_from_spec(s)
 # The imported harness consumes the optional scratch parent once.
 s.loader.exec_module(m)
+# locachy-build refuses regression inputs below any directory that is neither
+# ours nor root's, or that is group/world-writable, so the default /tmp is
+# refused. Without a scratch parent, use the per-user runtime directory.
+if m.SCRATCH is None:
+    m.SCRATCH = os.environ.get('XDG_RUNTIME_DIR')
 
 
 class PreparedBuilder(m.LocalBuild):
@@ -34,15 +41,7 @@ class PreparedBuilder(m.LocalBuild):
         self.assertIn('makepkg --force --noconfirm', calls)
         self.assertLess(calls.index('pacman -Su'), calls.index('makepkg --force'))
         self.assertNotIn('pacman -U', calls)
-        text = m.SOURCE.read_text()
-        self.assertIn('upperdir=$2/upper,workdir=$2/work,userxattr', text)
-        self.assertIn('mount -o rbind,ro=recursive /sys "$root/sys"', text)
-        self.assertNotIn('mount -t sysfs', text)
-        self.assertIn('pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps', text)
         self.assertIn('--assume-installed initramfs', calls)
-        self.assertIn("hashlib.sha256(artifact.read_bytes()).hexdigest() != digest", text)
-        self.assertIn('all prepared outputs tested together', text)
-        self.assertIn('python3 -B - "$run/recipe"', text)
         self.assertIn('pacman -Rdd --noscriptlet --noconfirm example', calls)
         self.assertIn('--assume-installed example=1-1', calls)
         self.assertTrue((self.handover / 'target-base-packages.txt').exists())
@@ -80,25 +79,247 @@ class PreparedBuilder(m.LocalBuild):
         self.assertNotIn('pacman -S --needed --noscriptlet', self.log.read_text())
 
     def test_tracked_overlay_does_not_need_a_baseline_pkgbuild(self):
-        text = m.SOURCE.read_text()
-        self.assertIn('[ -f "$recipes/$1/PKGBUILD" ] || [ -f "$recipes/$1/upstream.json" ]', text)
-        self.assertIn('for marker in ("PKGBUILD", "upstream.json")', text)
-        self.assertIn('effective recipe has no PKGBUILD; prepare the tracked upstream candidate first', text)
+        """Outer --local accepts an upstream.json-only baseline, freezes the
+        effective recipe into $run/recipe, passes tracked overlay names in the
+        local set for build_fingerprint, and refuses an effective recipe that
+        lacks a PKGBUILD."""
+        env = dict(self.env)
+        env.pop('LOCACHY_BUILD_STAGE')
+        recipes_dir = (self.root / 'pkgbuilds').resolve()
+        records_dir = (self.root / 'records').resolve()
+        records_dir.mkdir()
+        tracked = recipes_dir / 'tracked-pkg'
+        tracked.mkdir(parents=True)
+        (tracked / 'upstream.json').write_text('{"schema": 1, "package": "upstream-pkg"}\n')
+        plain = recipes_dir / 'plain-pkg'
+        plain.mkdir()
+        (plain / 'PKGBUILD').write_text('pkgname=plain-pkg\n')
+        empty = recipes_dir / 'empty-pkg'
+        empty.mkdir()
+
+        effective = (self.root / 'effective-recipe').resolve()
+        effective.mkdir()
+        (effective / 'PKGBUILD').write_text('pkgname=tracked-pkg\npkgver=1\npkgrel=1\n')
+        (effective / 'guard.patch').write_text('overlay patch\n')
+        no_pkgbuild = (self.root / 'no-pkgbuild-recipe').resolve()
+        no_pkgbuild.mkdir()
+        (no_pkgbuild / 'upstream.json').write_text('{"schema": 1}\n')
+
+        plan = (self.root / 'plan').resolve()
+        plan.mkdir()
+        (plan / 'plan.json').write_text(json.dumps({
+            'recipes': {'tracked-pkg': {'recipe_dir': str(effective)}},
+        }))
+
+        fp_seen = self.root / 'fingerprint-seen.json'
+        stub_upstream = self.root / 'locachy_upstream.py'
+        stub_upstream.write_text(
+            'import json, os\n'
+            'def effective_recipe(name, baseline, state):\n'
+            '    return os.environ["TEST_EFFECTIVE_RECIPE"]\n'
+            'def build_fingerprint(path, local):\n'
+            '    with open(os.environ["TEST_FP_SEEN"], "w") as f:\n'
+            '        json.dump({"path": path, "local": sorted(local)}, f)\n'
+            '    return "fp-sentinel"\n'
+        )
+        text = self.script.read_text()
+        text = text.replace('recipes=/usr/local/src/locachy/pkgbuilds', f'recipes={recipes_dir}')
+        text = text.replace('records=/var/lib/locachy/local-packages', f'records={records_dir}')
+        # The heredocs import the installed source's helpers: here the stub
+        # locachy_upstream and the real tree hash (locachy_transaction).
+        for sibling in ('locachy_transaction.py', 'locachy_config.py', 'locachy_stack.py'):
+            shutil.copyfile(m.SOURCE.with_name(sibling), self.root / sibling)
+        text = text.replace("sys.path.insert(0, '/usr/local/src/locachy/link')",
+                            f"sys.path.insert(0, {str(self.root)!r})")
+        self.script.write_text(text)
+
+        (self.bin / 'find').unlink()
+        self.command('getent', ':')
+        self.command('modprobe', ':')
+        self.command('python3', 'exec "$TEST_PYTHON" "$@"')
+        self.command('unshare',
+                     'cp "$TEST_RUN/local-record.json" "$TEST_ROOT/captured-record.json"; '
+                     'printf "unshare %s\\n" "$*" >>"$TEST_LOG"; exit 42')
+        env.update(TEST_RUN=str(self.bdir / 'run'), TEST_FP_SEEN=str(fp_seen),
+                   TEST_EFFECTIVE_RECIPE=str(no_pkgbuild))
+
+        # Prepared tracked overlay: no baseline PKGBUILD, effective recipe has PKGBUILD.
+        res = subprocess.run(['bash', str(self.script), '--prepare', str(plan), '--local', 'tracked-pkg'],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 42, res.stdout + res.stderr)
+        seen = json.loads(fp_seen.read_text())
+        self.assertEqual(Path(seen['path']), self.bdir / 'run/recipe')
+        self.assertEqual(seen['local'], ['plain-pkg', 'tracked-pkg'])
+        record = json.loads((self.root / 'captured-record.json').read_text())
+        self.assertEqual(record['name'], 'tracked-pkg')
+        self.assertEqual(record['host'], 'fp-sentinel')
+        self.assertRegex(record['recipe'], r'^[0-9a-f]{64}$')
+
+        # Effective recipe without PKGBUILD is rejected before unshare.
+        self.log.unlink()
+        (self.root / 'captured-record.json').unlink()
+        (plan / 'plan.json').write_text(json.dumps({
+            'recipes': {'tracked-pkg': {'recipe_dir': str(no_pkgbuild)}},
+        }))
+        res = subprocess.run(['bash', str(self.script), '--prepare', str(plan), '--local', 'tracked-pkg'],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn('effective recipe has no PKGBUILD; prepare the tracked upstream candidate first', res.stderr)
+        self.assertFalse(self.log.exists())
+
+        # Non-prepared --local with an upstream.json baseline also refuses an effective recipe lacking PKGBUILD.
+        res = subprocess.run(['bash', str(self.script), '--local', 'tracked-pkg'],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn('effective recipe has no PKGBUILD; prepare the tracked upstream candidate first', res.stderr)
+        self.assertFalse(self.log.exists())
+
+        # Baseline with neither PKGBUILD nor upstream.json is refused before build setup.
+        res = subprocess.run(['bash', str(self.script), '--local', 'empty-pkg'],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn('no local recipe or tracked overlay', res.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_the_gate_takes_its_contracts_from_the_recipes_own_tests(self):
+        """A tracked recipe's contract is its tools/test-NAME.sh, its update-smoke
+        flag the one that test takes: a new recipe needs no gate edit, a name
+        without a test is refused."""
+        gate = m.SOURCE.with_name('local-package-gate')
+        recipes = sorted(p.parent.name for p in (m.SOURCE.parents[1] / 'pkgbuilds').glob('*/upstream.json')
+                         if json.loads(p.read_text()).get('provider') == 'arch-gitlab')
+        self.assertIn('bluetui', recipes)
+        for name in recipes:
+            self.assertTrue((m.SOURCE.parents[1] / 'tools' / f'test-{name}.sh').is_file(), name)
+        # unshare doubled: it records what the gate would have run it with.
+        self.command('unshare', 'printf "unshare\\nsmoke_flag=%s\\n" "$smoke_flag" >"$TEST_ROOT/unshare.out"')
+        source, root, out = (self.root / d for d in ('gate-source', 'gate-root', 'gate-out'))
+        for d in (source / 'tools', root, out):
+            d.mkdir(parents=True)
+        env = dict(self.env, PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
+        def run(name):
+            return subprocess.run(['bash', str(gate), name, str(root), str(source), str(out)],
+                                  env=env, text=True, capture_output=True)
+        refused = run('bluetui')
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn('no test contract for bluetui (tools/test-bluetui.sh)', refused.stderr)
+        for name, flag in (('bluetui', '--update-smoke'), ('plain', '')):
+            (source / 'tools' / f'test-{name}.sh').write_text(
+                '# usage: test-NAME.sh RESULT_DIRECTORY' + (' [--update-smoke]\n' if flag else '\n'))
+            result = run(name)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f'smoke_flag={flag}\n', (self.root / 'unshare.out').read_text())
+        self.assertEqual(run('../escape').returncode, 1)
 
     def test_labwc_regression_initializes_first_root_and_links_idle_protocol(self):
-        text = m.SOURCE.with_name('local-package-gate').read_text()
-        self.assertNotIn('mount --rbind /sys', text)
-        text = text[text.index('        run_logged() {'):]
-        self.assertIn('"$src/link/labwc-rc.xml" /etc/locachy/labwc/rc.xml', text)
-        self.assertIn('"$src/rc.conf" /etc/locachy/rc.conf', text)
-        self.assertIn('/var/lib/locachy/rime', text)
-        self.assertIn(': >/etc/locachy/monitors.conf', text)
-        self.assertIn('run_logged host-clients-build.log sh "$src/tools/build-check.sh" "$out"', text)
-        self.assertIn('install -m 755 "$out/labwc-control" /usr/local/lib/locachy/labwc-control', text)
-        build = (m.SOURCE.parents[1] / 'tools/build-check.sh').read_text()
-        control = build.split('"$src/progs/labwc-control.c"', 1)[1].split('-o "$out/labwc-control"', 1)[0]
-        self.assertIn('wlr-output-power-management-unstable-v1 ext-idle-notify-v1', control)
-        self.assertNotIn('sh "$src/make.sh"', text)
+        gate_text = m.SOURCE.with_name('local-package-gate').read_text()
+        self.assertNotIn('mount --rbind /sys', gate_text)
+        opener = "        bash -euc '\\''\n"
+        start = gate_text.index(opener) + len(opener)
+        end = gate_text.index("\n        '\\''\n", start)
+        inner = gate_text[start:end].replace("'\\''", "'")
+
+        fake_root = self.root / 'gate-root'
+        fake_src = self.root / 'gate-src'
+        fake_result = self.root / 'gate-results'
+        fake_result.mkdir(parents=True)
+        (fake_src / 'link').mkdir(parents=True)
+        (fake_src / 'base/rime').mkdir(parents=True)
+        (fake_src / 'tools').mkdir(parents=True)
+        shutil.copyfile(m.SOURCE.with_name('labwc-rc.xml'), fake_src / 'link/labwc-rc.xml')
+        shutil.copyfile(m.SOURCE.parents[1] / 'rc.conf', fake_src / 'rc.conf')
+        shutil.copyfile(m.SOURCE.parents[1] / 'base/rime/mode-labels.conf', fake_src / 'base/rime/mode-labels.conf')
+        make_sh = fake_src / 'make.sh'
+        make_sh.write_text('#!/bin/sh\necho "unexpected make.sh" >&2\nexit 99\n')
+        make_sh.chmod(0o755)
+
+        gate_log = self.root / 'gate-calls.log'
+        build_check = fake_src / 'tools/build-check.sh'
+        build_check.write_text(
+            '#!/bin/sh\nset -eu\nout=$1\nmkdir -p "$out"\n'
+            'printf "build-check %s\\n" "$out" >>"$TEST_GATE_LOG"\n'
+            'printf "#!/bin/sh\\necho built-labwc-control\\n" >"$out/labwc-control"\n'
+            'chmod 0755 "$out/labwc-control"\n'
+            'printf "#!/bin/sh\\necho built-clipboard\\n" >"$out/clipboard"\n'
+            'chmod 0755 "$out/clipboard"\n'
+        )
+        build_check.chmod(0o755)
+        for name in ('test-clipboard.sh', 'test-clipboard-restricted.sh', 'test-clipboard-guard.sh',
+                     'test-clipboard-cgroup.sh', 'test-snapping.sh', 'test-bar-corner.sh', 'test-drop-gate.sh'):
+            script = fake_src / 'tools' / name
+            script.write_text(
+                '#!/bin/sh\nset -eu\n'
+                'printf "%s %s labwc=%s clip=%s\\n" "$(basename "$0")" "$*" '
+                '"${LOCACHY_TEST_LABWC:-}" "${LOCACHY_TEST_CLIPBOARD:-}" >>"$TEST_GATE_LOG"\n'
+            )
+            script.chmod(0o755)
+
+        fake_labwc = fake_root / 'usr/bin/labwc'
+        fake_labwc.parent.mkdir(parents=True)
+        fake_labwc.write_text('#!/bin/sh\nexit 0\n')
+        fake_labwc.chmod(0o755)
+
+        # One pass, longest path first: a substituted scratch path is never
+        # rewritten again, whatever directory the scratch parent lives in.
+        mapping = {
+            '/run/locachy-gate-source': str(fake_src),
+            '/run/locachy-gate-results': str(fake_result),
+            '/var/tmp/locachy-gate-build': str(fake_root / 'var/tmp/locachy-gate-build'),
+            '/var/tmp/locachy-gate-clipboard': str(fake_root / 'var/tmp/locachy-gate-clipboard'),
+            '/run/user': str(fake_root / 'run/user'),
+            '/run/locachy': str(fake_root / 'run/locachy'),
+            '/usr/local/lib/locachy': str(fake_root / 'usr/local/lib/locachy'),
+            '/etc/locachy': str(fake_root / 'etc/locachy'),
+            '/var/lib/locachy/rime': str(fake_root / 'var/lib/locachy/rime'),
+            '/usr/local/share/locachy': str(fake_root / 'usr/local/share/locachy'),
+            '/usr/bin/labwc': str(fake_labwc),
+        }
+        # Refuse to run the body while it names a host path the mapping misses:
+        # an unmapped /etc, /run, /var or /usr path would be written for real.
+        named = set(re.findall(r'(?<![\w$.-])/(?:etc|run|var|usr)/[^\s"\'();]*', inner))
+        unmapped = sorted(p for p in named if not any(p == k or p.startswith(k + '/') for k in mapping))
+        self.assertEqual(unmapped, [], 'local-package-gate body names host paths this test does not map')
+        pattern = re.compile('|'.join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
+        inner = pattern.sub(lambda match: mapping[match.group(0)], inner)
+
+        run_env = dict(os.environ, TEST_GATE_LOG=str(gate_log))
+        res = subprocess.run(['bash', '-euc', inner], env=run_env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        rc_xml = (fake_root / 'etc/locachy/labwc/rc.xml').read_text()
+        self.assertIn('C-A-t', rc_xml)
+        self.assertIn('W-Escape', rc_xml)
+        self.assertIn('W-l', rc_xml)
+        for placeholder in ('TERMINAL-KEY', 'HOME-KEY', 'LOCK-KEY', 'IME-KEY'):
+            self.assertNotIn(placeholder, rc_xml)
+        self.assertTrue((fake_root / 'etc/locachy/rc.conf').read_text().endswith('lock_after="0"\n'))
+        self.assertEqual((fake_root / 'etc/locachy/monitors.conf').read_text(), '')
+        self.assertTrue((fake_root / 'var/lib/locachy/rime').is_dir())
+        self.assertEqual((fake_root / 'usr/local/share/locachy/ime-mode-labels.conf').read_text(),
+                         (fake_src / 'base/rime/mode-labels.conf').read_text())
+        installed_ctl = fake_root / 'usr/local/lib/locachy/labwc-control'
+        self.assertTrue(installed_ctl.is_file())
+        self.assertEqual(installed_ctl.stat().st_mode & 0o777, 0o755)
+        self.assertIn('built-labwc-control', installed_ctl.read_text())
+        self.assertTrue((fake_result / 'host-clients-build.log').is_file())
+
+        logged = gate_log.read_text().splitlines()
+        self.assertTrue(logged[0].startswith('build-check '), logged)
+        self.assertEqual(len(logged), 9, logged)
+        self.assertTrue(all(f'labwc={fake_labwc}' in line for line in logged[1:]), logged)
+        receipt = json.loads((fake_result / 'gate.json').read_text())
+        self.assertEqual(receipt['name'], 'labwc-locachy')
+        self.assertEqual(receipt['id'], 'labwc-clipboard-corner-drop-v4')
+        self.assertIs(receipt['passed'], True)
+
+        # build-check builds labwc-control as make.sh does (make.sh --check),
+        # linked with the base library, which has every protocol of base/protocols.
+        tree = m.SOURCE.parents[1]
+        self.assertIn('"$src/make.sh" --check "$out"', (tree / 'tools/build-check.sh').read_text())
+        self.assertIn('-o "$lib/labwc-control" "$src/progs/labwc-control.c" $LIB', (tree / 'make.sh').read_text())
+        self.assertIn('"$src"/base/protocols/*.xml', (tree / 'tools/base-library.sh').read_text())
+        for protocol in ('wlr-output-power-management-unstable-v1', 'ext-idle-notify-v1'):
+            self.assertTrue((tree / 'base/protocols' / f'{protocol}.xml').is_file(), protocol)
 
     def sealed_validation_fixture(self):
         """Run the actual wrapper, seal checks and proof writer with a fake installed root."""
@@ -113,7 +334,14 @@ class PreparedBuilder(m.LocalBuild):
         source = plan / 'test-source'
         (source / 'link').mkdir(parents=True)
         transaction = source / 'link/locachy_transaction.py'
-        shutil.copyfile(m.SOURCE.with_name(transaction.name), transaction)
+        # The transaction module loads its siblings (the shared loader, the
+        # configuration writer, the stack) as installed beside it.
+        siblings = ('locachy_transaction.py', 'locachy_config.py', 'locachy_stack.py')
+        for sibling in siblings:
+            shutil.copyfile(m.SOURCE.with_name(sibling), source / 'link' / sibling)
+        # Its siblings import normally, as from the installed package.
+        if str(source / 'link') not in sys.path:
+            sys.path.insert(0, str(source / 'link'))
         tx = runpy.run_path(str(transaction))
         for directory in ('base', 'init', 'progs', 'tools'):
             (source / directory).mkdir()
@@ -153,14 +381,15 @@ class PreparedBuilder(m.LocalBuild):
             'target_base_sha256': tx['file_hash'](base), 'version': '1-1', 'record': {}}))
         installed_helper = self.root / 'helper'
         installed_helper.mkdir()
-        shutil.copyfile(transaction, installed_helper / transaction.name)
+        for sibling in siblings:
+            shutil.copyfile(source / 'link' / sibling, installed_helper / sibling)
         self.script.write_text(self.script.read_text().replace('/run/netns/locachy-net',
                                                                str(self.root / 'no-netns'))
                                .replace("sys.path.insert(0, '/usr/local/lib/locachy')",
                                         f"sys.path.insert(0, {str(installed_helper)!r})"))
         self.command('getent', ':')
         self.command('modprobe', ':')
-        self.command('mount', ':')
+        self.command('mount', 'printf "mount %s\\n" "$*" >>"$TEST_LOG"')
         self.command('unshare', 'while [ "${1#--}" != "$1" ]; do '
                      'if [ "$1" = --propagation ]; then shift 2; else shift; fi; done; exec "$@"')
         self.command('setpriv', 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"')
@@ -176,9 +405,11 @@ class PreparedBuilder(m.LocalBuild):
         self.env['TEST_HOST_VERSION'] = '1'
         self.command('pacman', '[ "$*" = -Q ] || exit 99; printf "base %s\\n" "${TEST_HOST_VERSION:-1}"')
         self.command('python3', 'exec "$TEST_PYTHON" "$@"')
-        # Mounts are no-ops; give the scratch overlay the directories it would have inherited.
-        text = self.script.read_text().replace('    mount_build_overlay / "$run"',
-                                                '    mkdir -p "$root/dev" "$root/etc" "$root/usr/local/bin"')
+        # Mounts are logged no-ops; keep mount_build_overlay so overlay options are observed,
+        # then give the scratch overlay the directories it would have inherited.
+        text = self.script.read_text().replace(
+            '    mount_build_overlay / "$run"',
+            '    mount_build_overlay / "$run"\n    mkdir -p "$root/dev" "$root/etc" "$root/usr/local/bin"')
         self.script.write_text(text)
         self.script.chmod(0o755)  # The outer wrapper execs itself for its namespace stage.
         return plan, data, tx
@@ -205,10 +436,18 @@ class PreparedBuilder(m.LocalBuild):
 
         run = self.run_validation('--validate-prepared', plan)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('all prepared outputs tested together', run.stdout)
+        calls = self.log.read_text()
+        self.assertIn(f'mount -t overlay overlay -o lowerdir=/,upperdir={self.bdir}/run/upper,'
+                      f'workdir={self.bdir}/run/work,userxattr {self.bdir}/run/root', calls)
+        self.assertIn(f'mount -o rbind,ro=recursive /sys {self.bdir}/run/root/sys', calls)
+        self.assertNotIn('mount -t sysfs', calls)
+        self.assertIn(f'install pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps '
+                      f'/run/locachy-sealed/{self.name}-1-1-x86_64.pkg.tar.zst', calls)
         proof = tx['prepared_result'](plan, self.name, data)
         self.assertEqual(proof['tests']['id'], self.smoke_id)
         self.assertEqual(proof['tests']['artifacts'], {self.name: proof['sha256']})
-        self.assertEqual([line for line in self.log.read_text().splitlines() if line.startswith('gate ')],
+        self.assertEqual([line for line in calls.splitlines() if line.startswith('gate ')],
                          [f'gate {self.name} --regression', f'gate {self.name} update-smoke'])
 
         original = self.proof.read_bytes()
@@ -255,6 +494,18 @@ class PreparedBuilder(m.LocalBuild):
         self.assertTrue((latest / self.name / 'runner.log').is_file())
         self.assertFalse((latest / self.name / 'gate.json').exists())
         self.assertTrue(receipt.is_file())
+        self.assertIsNone(tx['reusable_results'](plan, data))
+
+    def test_tampered_sealed_artifact_fails_validation_before_install_or_gate(self):
+        plan, data, tx = self.sealed_validation_fixture()
+        (self.prepared / f'{self.name}-1-1-x86_64.pkg.tar.zst').write_text('tampered candidate')
+        run = self.run_validation('--validate-prepared', plan)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn(f'{self.name}: built artifact changed', run.stderr)
+        calls = self.log.read_text() if self.log.exists() else ''
+        self.assertNotIn('install pacman -U', calls)
+        self.assertNotIn('gate ', calls)
+        self.assertFalse(self.proof.exists())
         self.assertIsNone(tx['reusable_results'](plan, data))
 
     def test_zero_exit_without_matching_passed_smoke_proof_fails_validation(self):

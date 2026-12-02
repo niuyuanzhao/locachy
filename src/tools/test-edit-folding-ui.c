@@ -4,7 +4,7 @@
 #ifndef EDIT_FOLDING_UI_HARNESS
 #error "Build with test-edit-folding-ui.sh (renames only the existing harness main)"
 #endif
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include EDIT_FOLDING_UI_HARNESS
 
@@ -31,7 +31,7 @@ static struct tab *folding_open(void)
 {
     folding_reset();
     struct tab *t = open_text("folding.c", folding_code);
-    CHECK(t->doc->syntax && syntax_parse(t->doc->syntax, &t->doc->buf, 0) == 1);
+    parse_syntax(t->doc);
     CHECK(fold_marker(t, 0) == '-' && fold_marker(t, 1) == '-' && fold_marker(t, 2) == '-');
     return t;
 }

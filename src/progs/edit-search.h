@@ -37,10 +37,11 @@ int search_find(struct search *s, struct buffer *b, size_t at, int backwards, si
  * regular expression and escape sequence modes when it has a backslash
  * (KateRegExpSearch::buildReplacement: \0..\9 and \{n} the groups, \0ooo,
  * \xhhhh, \a \f \n \r \t \v, \L \l \U \u \E, \# the counter), else as it
- * is. malloc'd, its length in *len. */
+ * is. malloc'd, its length in *len; NULL without memory (never a shortened
+ * text). */
 char *search_replacement(struct search *s, struct buffer *b, const char *replace, int counter, size_t *len);
 /* Kate's escape sequences in text (as its escape sequence mode reads a
- * pattern): malloc'd, its length in *len. */
+ * pattern): malloc'd, its length in *len; NULL without memory. */
 char *search_unescape(const char *text, size_t *len);
 
 #endif

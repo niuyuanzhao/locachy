@@ -148,7 +148,7 @@ static double now(void)
 
 static int extended_screen(void)
 {
-    return screen_is_extended && screen_is_extended();
+    return screen_is_extended();
 }
 
 /* The cell at (x, y) and its output: when extended, the output's own cells
@@ -161,14 +161,7 @@ static int cell_at(int x, int y, int *col, int *row)
     }
     int lx, ly, output = screen_output_at(x, y, &lx, &ly);
     if (output < 0) return -1;
-    if (screen_output_cell_at) {
-        if (screen_output_cell_at(output, lx, ly, col, row) < 0) return -1;
-        return output;
-    }
-    int previous = screen_output_select(output);
-    screen_cell_at(lx, ly, col, row);
-    if (previous >= 0) screen_output_select(previous);
-    return output;
+    return screen_output_cell_at(output, lx, ly, col, row) < 0 ? -1 : output;
 }
 
 /* Kept on the outputs when extended: moved only if its pixel is off them, so
@@ -304,9 +297,17 @@ static int raw_shed_move_touch_frame(void)
     return 0;
 }
 
-static void raw_push(struct pointer_raw_event e)
+/* Queue raw event e (its kind and own fields set) at (x, y) on the area
+ * (ax, ay, w, h) its device points at. */
+static void raw_push(struct pointer_raw_event e, double x, double y, int ax, int ay, int w, int h)
 {
     if (!raw_direct) return;
+    e.x = x;
+    e.y = y;
+    e.area_x = ax;
+    e.area_y = ay;
+    e.area_w = w;
+    e.area_h = h;
     if (raw_len > 0 && e.kind == POINTER_RAW_TABLET_AXIS) {
         struct pointer_raw_event *tail = &raw_queue[(raw_head + raw_len - 1) % RAW_QUEUE];
         if (tail->kind == POINTER_RAW_TABLET_AXIS) {
@@ -381,18 +382,21 @@ EVENTS static void raw_touch_event(enum pointer_raw_kind kind, int32_t slot, dou
                                    double xmm, double ymm, int ax, int ay, int w, int h)
 {
     if (!(raw_direct & POINTER_RAW_TOUCH)) return;
-    raw_push((struct pointer_raw_event){
-        .kind = kind,
-        .slot = slot,
-        .x = x,
-        .y = y,
-        .xmm = xmm,
-        .ymm = ymm,
-        .area_x = ax,
-        .area_y = ay,
-        .area_w = w,
-        .area_h = h,
-    });
+    raw_push((struct pointer_raw_event){ .kind = kind, .slot = slot, .xmm = xmm, .ymm = ymm }, x, y, ax, ay, w, h);
+}
+
+/* Queue tablet event e (its kind and own fields set) with what every tablet
+ * event carries: the tool, no touch slot, the buttons held now. */
+EVENTS static void raw_tablet_push(struct pointer_raw_event e, enum pointer_tablet_tool tool, uint64_t serial,
+                                   uint64_t tool_id, uint32_t caps, double x, double y, int ax, int ay, int w, int h)
+{
+    e.slot = -1;
+    e.tool = tool;
+    e.serial = serial;
+    e.tool_id = tool_id;
+    e.caps = caps;
+    e.buttons = raw_tablet_buttons;
+    raw_push(e, x, y, ax, ay, w, h);
 }
 
 EVENTS static void raw_tablet_proximity(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
@@ -400,22 +404,8 @@ EVENTS static void raw_tablet_proximity(enum pointer_tablet_tool tool, uint64_t 
 {
     if (!(raw_direct & POINTER_RAW_TABLET)) return;
     if (!in) raw_tablet_buttons = 0;
-    raw_push((struct pointer_raw_event){
-        .kind = POINTER_RAW_TABLET_PROXIMITY,
-        .slot = -1,
-        .x = x,
-        .y = y,
-        .area_x = ax,
-        .area_y = ay,
-        .area_w = w,
-        .area_h = h,
-        .tool = tool,
-        .serial = serial,
-        .tool_id = tool_id,
-        .caps = caps,
-        .proximity_in = !!in,
-        .buttons = raw_tablet_buttons,
-    });
+    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_PROXIMITY, .proximity_in = !!in },
+                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
 EVENTS static void raw_tablet_axis(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
@@ -424,26 +414,10 @@ EVENTS static void raw_tablet_axis(enum pointer_tablet_tool tool, uint64_t seria
                                    int ax, int ay, int w, int h)
 {
     if (!(raw_direct & POINTER_RAW_TABLET)) return;
-    raw_push((struct pointer_raw_event){
-        .kind = POINTER_RAW_TABLET_AXIS,
-        .slot = -1,
-        .x = x,
-        .y = y,
-        .area_x = ax,
-        .area_y = ay,
-        .area_w = w,
-        .area_h = h,
-        .tool = tool,
-        .serial = serial,
-        .tool_id = tool_id,
-        .caps = caps,
-        .pressure = pressure,
-        .tilt_x = tilt_x,
-        .tilt_y = tilt_y,
-        .distance = distance,
-        .rotation = rotation,
-        .buttons = raw_tablet_buttons,
-    });
+    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_AXIS, .pressure = pressure,
+                                                .tilt_x = tilt_x, .tilt_y = tilt_y, .distance = distance,
+                                                .rotation = rotation },
+                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
 EVENTS static void raw_tablet_tip(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
@@ -454,27 +428,10 @@ EVENTS static void raw_tablet_tip(enum pointer_tablet_tool tool, uint64_t serial
     if (!(raw_direct & POINTER_RAW_TABLET)) return;
     if (down) raw_tablet_buttons |= 1u << 0;
     else raw_tablet_buttons &= ~(1u << 0);
-    raw_push((struct pointer_raw_event){
-        .kind = POINTER_RAW_TABLET_TIP,
-        .slot = -1,
-        .x = x,
-        .y = y,
-        .area_x = ax,
-        .area_y = ay,
-        .area_w = w,
-        .area_h = h,
-        .tool = tool,
-        .serial = serial,
-        .tool_id = tool_id,
-        .caps = caps,
-        .tip_down = !!down,
-        .pressure = pressure,
-        .tilt_x = tilt_x,
-        .tilt_y = tilt_y,
-        .distance = distance,
-        .rotation = rotation,
-        .buttons = raw_tablet_buttons,
-    });
+    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_TIP, .tip_down = !!down,
+                                                .pressure = pressure, .tilt_x = tilt_x, .tilt_y = tilt_y,
+                                                .distance = distance, .rotation = rotation },
+                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
 EVENTS static void raw_tablet_button(enum pointer_tablet_tool tool, uint64_t serial, uint64_t tool_id,
@@ -487,23 +444,9 @@ EVENTS static void raw_tablet_button(enum pointer_tablet_tool tool, uint64_t ser
         if (pressed) raw_tablet_buttons |= mask;
         else raw_tablet_buttons &= ~mask;
     }
-    raw_push((struct pointer_raw_event){
-        .kind = POINTER_RAW_TABLET_BUTTON,
-        .slot = -1,
-        .x = x,
-        .y = y,
-        .area_x = ax,
-        .area_y = ay,
-        .area_w = w,
-        .area_h = h,
-        .tool = tool,
-        .serial = serial,
-        .tool_id = tool_id,
-        .caps = caps,
-        .button = code,
-        .button_state = !!pressed,
-        .buttons = raw_tablet_buttons,
-    });
+    raw_tablet_push((struct pointer_raw_event){ .kind = POINTER_RAW_TABLET_BUTTON, .button = code,
+                                                .button_state = !!pressed },
+                    tool, serial, tool_id, caps, x, y, ax, ay, w, h);
 }
 
 /* The cursor is shown while a mouse is there or a pen near, but not after a
@@ -515,7 +458,7 @@ static void show_cursor(void)
 
 static int several_screens(void)
 {
-    return screen_desk_count && screen_desk_count() > 1;
+    return screen_desk_count() > 1;
 }
 
 /* The pointer went onto another program's screen, at (gx, gy) on the
@@ -531,13 +474,13 @@ static void leave(int gx, int gy)
     scroll_finish(SCROLL_CANCEL);
     away = 1;
     show_cursor();
-    if (screen_hover) screen_hover(-1);
+    screen_hover(-1);
 }
 
 /* The screen the pointer is on, framed when there are several. */
 static void hover(void)
 {
-    if (!screen_hover || !several_screens()) return;
+    if (!several_screens()) return;
     screen_hover(away || nmice == 0 ? -1 : extended_screen() ? screen_output_at((int)px, (int)py, NULL, NULL) : 0);
 }
 
@@ -1316,7 +1259,7 @@ void pointer_came(int gx, int gy)
     int x, y;
     away = 0;
     last_cursor_valid = 0;
-    if (screen_from_desk && screen_from_desk(gx, gy, &x, &y) == 0) {
+    if (screen_from_desk(gx, gy, &x, &y) == 0) {
         px = x;
         py = y;
     }
@@ -1347,7 +1290,7 @@ void pointer_went(void)
     away = 1;
     last_cursor_valid = 0;
     show_cursor();
-    if (screen_hover) screen_hover(-1);
+    screen_hover(-1);
 }
 
 void pointer_release(void)
@@ -1498,7 +1441,7 @@ int pointer_present(void)
 static int window_y(int y)
 {
     /* Above the window stays off the canvas, not in the hidden bar. */
-    return y >= 0 && screen_window_top ? y + screen_window_top() : y;
+    return y >= 0 ? y + screen_window_top() : y;
 }
 
 void pointer_window_motion(int x, int y)

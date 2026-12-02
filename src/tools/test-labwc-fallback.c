@@ -49,7 +49,7 @@ int main(int argc, char **argv)
     check(has_line(out_path, "key=\"W-Escape\""), "Super+Esc is bound (W-Escape)");
     check(has_line(out_path, "key=\"C-A-Escape\""), "Ctrl+Alt+Esc is bound");
     check(has_line(out_path, "key=\"C-A-Super_L\""), "Ctrl+Alt+Super is bound");
-    check(has_line(out_path, "key=\"XF86Launch1\""), "ThinkVantage is bound");
+    check(!has_line(out_path, "XF86Launch1"), "no vendor key in the defaults");
     check(has_line(out_path, "key=\"W-l\""), "the lock key is Super+l");
     check(has_line(out_path, "key=\"W-space\""), "the search key is Super+Space");
     check(has_line(out_path, "key=\"C-A-t\""), "the terminal key is Ctrl+Alt+t");

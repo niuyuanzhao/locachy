@@ -51,9 +51,16 @@ static struct passwd *fixture_getpwuid(uid_t);
 #define SETTINGS_NETWORK_SET /* network_set below stands in for locachy_network.py */
 #define HW_DISABLE_DEV_IOCTL 1
 #define PACMAN_LOCAL "/fixture/pacman-local"
+static char modules_json[1024]; /* the source's link/modules.json (main) */
+#define MODULES_JSON_PATH modules_json
 #include "../progs/settings.c"
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "../base/ui.c"
+#include "../base/text.c"
+#include "../base/file-io.c" /* base_read_line and the rest read the fixture files too */
+/* base_run_status and the rest fork through the doubles above (nmcli for a
+ * network's MAC): the library's own copy would start real processes. */
+#include "../base/exec.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
 
@@ -95,12 +102,25 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #undef getpwuid
 
 /* Keep rc_read/rc_set doubles for other settings; appearance uses the real
- * transaction and parser against the fixture's rc.conf. */
+ * transaction and parser against the fixture's rc.conf. rc_get and rc_has
+ * are this test's too (below, over rc_read): rc.c's would call the reader
+ * renamed here, the host's rc.conf. */
 #define rc_read fixture_unused_rc_read
 #define rc_set fixture_unused_rc_set
+#define rc_update fixture_unused_rc_update
+#define rc_get fixture_unused_rc_get
+#define rc_has fixture_unused_rc_has
+#define conf_read fixture_real_conf_read
+#define conf_write_atomic fixture_real_conf_write_atomic
 #include "../base/rc.c"
+#undef conf_write_atomic
+#undef conf_read
+#undef rc_has
+#undef rc_get
+#undef rc_update
 #undef rc_set
 #undef rc_read
+#include "../base/monitor-layout.c"
 
 /* Read and resolve exactly the production palette; redirect publication to a
  * double rather than touching /run. */
@@ -151,6 +171,18 @@ static const char *fail_rename_target;
 static int labwc_hups;
 void say(const char *fmt, ...) { (void)fmt; }
 void key_close_kept(void) {} /* no window here: K_CLOSE never comes */
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+const char *clipboard_error(int status) { (void)status; return "unavailable"; }
+void tty_backend_maybe_sudo(int argc, char **argv) { (void)argc; (void)argv; }
+int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms) { (void)poll(extra, (nfds_t)count, timeout_ms); return 0; }
+void screen_cursor(int shape) { (void)shape; }
+void screen_cells(int *w, int *h, int *top) { if (w) *w = 0; if (h) *h = 0; if (top) *top = 0; }
+void screen_fill_px(int x, int y, int w, int h, uint32_t rgb) { (void)x; (void)y; (void)w; (void)h; (void)rgb; }
+int screen_list_cards(struct screen_card_info *out, int max) { (void)out; (void)max; return 0; }
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+int base_brightness_get(int *cur, int *max_val) { (void)cur; (void)max_val; return -1; }
+int base_brightness_set(int target, int max_ref) { (void)target; (void)max_ref; return -1; }
+int base_brightness_restore(void) { return 0; }
 static FILE *writing;
 static int test_cols = 100, test_rows = 35, frames, settings_page;
 int screen_is_extended(void) { return 0; }
@@ -196,6 +228,11 @@ static void command_output(char *const argv[], char *buf, size_t size)
     } else if (strcmp(argv[0], LOCACHY_STORAGE) == 0 && argv[1] && !strcmp(argv[1], "status") &&
                argv[2] && !strcmp(argv[2], "--json") && !argv[3]) {
         snprintf(buf, size, "%s", fake_storage_status ? fake_storage_status : "");
+    } else if (strcmp(argv[0], HW_LD_SO) == 0 && argv[1] && !strcmp(argv[1], "--help") && !argv[2]) {
+        /* As glibc's loader says it: the levels of its glibc-hwcaps directories this CPU runs. */
+        snprintf(buf, size, "Subdirectories of glibc-hwcaps directories, in priority order:\n"
+                 "  x86-64-v4 (supported, searched)\n  x86-64-v3 (supported, searched)\n"
+                 "  x86-64-v2 (supported, searched)\n\n");
     } else {
         pending_command = argv[0];
         pid_t pid = fixture_fork();
@@ -349,11 +386,87 @@ static int fixture_fclose(FILE *f)
     return output && fail_close ? EOF : result;
 }
 
+/* The base library's NAME=VALUE reader and whole-file write, on the
+ * fixture's files (a path already in the fixture root as it is). */
+static const char *fixture_path(const char *path, char *out, size_t size)
+{
+    return root[0] && strncmp(path, root, strlen(root)) == 0 ? path : map_path(path, out, size);
+}
+
+int conf_read(const char *path, void (*fn)(const char *name, const char *value, void *arg), void *arg)
+{
+    char mapped[1400];
+    return fixture_real_conf_read(fixture_path(path, mapped, sizeof mapped), fn, arg);
+}
+
+int conf_write_atomic(const char *path, const void *data, size_t length, mode_t mode)
+{
+    char mapped[1400];
+    if (fail_open || fail_rename || (fail_rename_target && !strcmp(path, fail_rename_target))) {
+        fail_rename_target = NULL;
+        errno = EACCES;
+        return -1;
+    }
+    return fixture_real_conf_write_atomic(fixture_path(path, mapped, sizeof mapped), data, length, mode);
+}
+
 /* Service rows (allow_rc): rc.conf's lines written, process 1 told,
  * packages "installed" by flags, locachy-pkg and nmcli not run. */
 static int allow_rc, hups, bar_hups, forks, fake_tailscale, fake_mihomo, fake_fprintd, fake_nvidia;
 static int fake_bluetooth, fake_rime, fake_rime_zh, fake_opt, fake_howdy, fail_rc, term_calls, term_status, track_events;
 static int face_term_calls, tailscale_term_calls, fake_nmtui, nmtui_term_calls;
+
+/* The packages of module m the flags have installed: bit k for package k. */
+static unsigned fake_module_bits(const struct module *m)
+{
+    unsigned all = (1u << m->npackages) - 1;
+    if (!strcmp(m->id, "tailscale")) return fake_tailscale ? all : 0;
+    if (!strcmp(m->id, "clash")) return fake_mihomo ? all : 0;
+    if (!strcmp(m->id, "bluetooth")) return (unsigned)fake_bluetooth & all;
+    if (!strcmp(m->id, "fprintd")) return fake_fprintd ? all : 0;
+    if (!strcmp(m->id, "ime")) return fake_rime ? all : 0;
+    if (!strcmp(m->id, "ime-zh")) return fake_rime_zh ? all : 0;
+    if (!strcmp(m->id, "howdy")) return fake_howdy ? all : 0;
+    for (int i = 0; i < opt_count(); i++) {
+        if (opt_module(i) == m) return fake_opt & (1 << i) ? all : 0;
+    }
+    return 0;
+}
+
+/* The fixture's pacman local database as the flags have it (a package two
+ * modules share is there when either has it). */
+static void packages_changed(void)
+{
+    char dir[1400];
+    snprintf(dir, sizeof dir, "%s/pacman-local", root);
+    mkdir(dir, 0755);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < nmodule_tab; i++) {
+            const struct module *m = &module_tab[i];
+            unsigned bits = fake_module_bits(m);
+            for (int k = 0; k < m->npackages; k++) {
+                snprintf(dir, sizeof dir, "%s/pacman-local/%s-1.0-1", root, m->packages[k]);
+                if (pass == 0) rmdir(dir);
+                else if (bits & (1u << k)) mkdir(dir, 0755);
+            }
+        }
+    }
+    pkg_db_forget();
+    module_font_present = -1;
+}
+
+/* Module id's packages, space-separated, as a job names them. */
+static const char *module_packages(const char *id)
+{
+    static char out[512];
+    const struct module *m = module_find(id);
+    size_t n = 0;
+    out[0] = '\0';
+    for (int k = 0; m && k < m->npackages; k++) {
+        n += (size_t)snprintf(out + n, sizeof out - n, "%s%s", k ? " " : "", m->packages[k]);
+    }
+    return out;
+}
 static char face_term_args[512];
 static char rc_log[1024], events[32];
 
@@ -392,16 +505,13 @@ static int fixture_kill(pid_t pid, int signal)
 
 static int fixture_access(const char *path, int mode)
 {
-    if (!strcmp(path, "/usr/bin/tailscaled") || !strcmp(path, "/usr/bin/tailscale")) return fake_tailscale ? 0 : -1;
-    if (!strcmp(path, "/usr/bin/mihomo")) return fake_mihomo ? 0 : -1;
-    if (!strcmp(path, "/usr/lib/bluetooth/bluetoothd")) return fake_bluetooth & 1 ? 0 : -1;
-    if (!strcmp(path, "/usr/bin/bluetoothctl")) return fake_bluetooth & 2 ? 0 : -1;
-    if (!strcmp(path, "/usr/bin/bluetui")) return fake_bluetooth & 4 ? 0 : -1;
     if (!strcmp(path, "/usr/bin/nmtui")) return fake_nmtui ? 0 : -1;
-    if (!strcmp(path, "/usr/lib/fprintd") || !strcmp(path, "/usr/bin/fprintd-enroll")) return fake_fprintd ? 0 : -1;
-    if (!strcmp(path, "/usr/lib/librime.so") || !strcmp(path, "/usr/bin/rime_deployer")) return fake_rime ? 0 : -1;
-    if (!strcmp(path, "/usr/share/rime-data/rime_frost.schema.yaml")) return fake_rime_zh ? 0 : -1;
-    if (!strcmp(path, HOWDY) || !strcmp(path, FACE_CAMERA_TOOL)) return fake_howdy ? 0 : -1;
+    if (!strcmp(path, FACE_CAMERA_TOOL)) return fake_howdy ? 0 : -1;
+    if (!strncmp(path, "/sys/class/input/", 17)) { /* the input devices are the fixture's */
+        char mapped[1400];
+        return access(map_path(path, mapped, sizeof mapped), mode);
+    }
+    if (!strcmp(path, HW_LD_SO)) return 0; /* glibc's loader: command_output answers for it */
     if (!strcmp(path, "/usr/local/bin/locachy-tpm")) return fake_tpm_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_DURESS)) return fake_duress_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_STORAGE)) return fake_storage_status ? 0 : -1;
@@ -414,9 +524,6 @@ static int fixture_access(const char *path, int mode)
         !strncmp(path, LABWC_ENV, strlen(LABWC_ENV)) || !strncmp(path, "/etc/vconsole.conf", 18)) {
         char mapped[1400];
         return access(map_path(path, mapped, sizeof mapped), mode);
-    }
-    for (int i = 0; i < NOPT_MODULES; i++) {
-        if (opt_modules[i].probe && !strcmp(path, opt_modules[i].probe)) return (fake_opt & (1 << i)) ? 0 : -1;
     }
     return access(path, mode);
 }
@@ -489,14 +596,106 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
         fn("service_tor", TOR_SERVICE, arg);
         fn("tor_front", net_front, arg);
     }
-    /* An installed optional component: its packages (fake_opt) and its rc.conf lines. */
-    for (int i = 0; i < NOPT_MODULES; i++) {
-        if (!(fake_opt & (1 << i))) continue;
-        if (opt_modules[i].rc_key) fn(opt_modules[i].rc_key, opt_modules[i].rc_val, arg);
-        if (opt_modules[i].rc_key2) fn(opt_modules[i].rc_key2, opt_modules[i].rc_val2, arg);
+    /* An installed module: its packages (fake_module_bits) and its rc.conf
+     * lines, but its row's switch, which the row's own flag says. */
+    for (int i = 0; i < nmodule_tab; i++) {
+        const struct module *m = &module_tab[i];
+        const struct module_row *row = module_row_of(m);
+        if (fake_module_bits(m) != (1u << m->npackages) - 1) continue;
+        for (int k = 0; k < m->nrc; k++) {
+            if (!row || !row->on || strcmp(row->on, m->rc_keys[k]) != 0) fn(m->rc_keys[k], m->rc_vals[k], arg);
+        }
     }
     return 0;
 }
+/* rc_get and rc_has as base/rc.c has them, over this test's rc_read double:
+ * the include above renamed rc.c's, whose reader would be rc.c's own, the
+ * host's rc.conf (none here: "never the host's file"). */
+struct fixture_get { const char *key; char *out; size_t size; int found; };
+static void fixture_get_value(const char *name, const char *value, void *arg)
+{
+    struct fixture_get *g = arg;
+    if (strcmp(name, g->key) != 0) return;
+    g->found = 1;
+    if (g->out && g->size > 0) snprintf(g->out, g->size, "%s", value ? value : "");
+}
+
+int rc_get(const char *key, char *out, size_t size)
+{
+    if (out && size > 0) out[0] = '\0';
+    if (!key || !key[0]) return 0;
+    struct fixture_get g = { key, out, size, 0 };
+    if (rc_read(fixture_get_value, &g) < 0) return 0;
+    return g.found;
+}
+
+int rc_has(const char *key)
+{
+    char v[16];
+    return rc_get(key, v, sizeof v) && v[strspn(v, " \t")] != '\0';
+}
+
+/* Route monitor_profiles_save's conf_transaction through the fixture root and
+ * failure injectors (fail_open / fail_close / fail_rename) so tests stay
+ * device-free and never touch /etc/locachy/monitor-profiles.conf. */
+static int fixture_monitor_transaction(const char *path, conf_transform transform, void *arg)
+{
+    if (!path || !transform) { errno = EINVAL; return -1; }
+    char *orig = NULL;
+    size_t len = 0;
+    int exists = 0;
+    FILE *f = fixture_fopen(path, "rb");
+    if (f) {
+        exists = 1;
+        size_t cap = 256;
+        orig = malloc(cap);
+        if (!orig) { fclose(f); return -1; }
+        for (;;) {
+            if (len + 1 >= cap) {
+                cap *= 2;
+                char *p = realloc(orig, cap);
+                if (!p) { free(orig); fclose(f); return -1; }
+                orig = p;
+            }
+            size_t n = fread(orig + len, 1, cap - len - 1, f);
+            len += n;
+            if (n == 0) break;
+        }
+        int ferr = ferror(f);
+        fclose(f);
+        if (ferr) { free(orig); errno = EIO; return -1; }
+        orig[len] = '\0';
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    char *rep = NULL;
+    size_t rlen = 0;
+    int action = transform(orig ? orig : "", len, exists, &rep, &rlen, arg);
+    free(orig);
+    if (action < 0) { free(rep); return -1; }
+    if (action == 1) { free(rep); return 0; }
+    char tmp[1400];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) {
+        free(rep);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    FILE *w = fixture_fopen(tmp, "w");
+    if (!w) { free(rep); return -1; }
+    int err = 0;
+    if (rlen > 0 && fwrite(rep, 1, rlen, w) != rlen) err = EIO;
+    if (fixture_fclose(w) != 0 && !err) err = errno ? errno : EIO;
+    free(rep);
+    if (err) { fixture_unlink(tmp); errno = err; return -1; }
+    if (fixture_rename(tmp, path) < 0) {
+        int saved = errno;
+        fixture_unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+#define conf_transaction fixture_monitor_transaction
 #define fopen fixture_fopen
 #define opendir fixture_opendir
 #define rename fixture_rename
@@ -508,6 +707,7 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 #undef rename
 #undef opendir
 #undef fopen
+#undef conf_transaction
 int monitor_modes(const char *name, struct monitor_mode *out, int max)
 {
     (void)name; (void)out; (void)max;
@@ -526,6 +726,24 @@ int rc_set(const char *name, const char *value)
     }
     size_t n = strlen(rc_log);
     snprintf(rc_log + n, sizeof rc_log - n, "%s=%s;", name, value ? value : "(none)");
+    return 0;
+}
+/* One transaction (one event R): every change logged, or (fail_rc) none. */
+int rc_update(const struct conf_change *changes, size_t count)
+{
+    if (!allow_rc) abort();
+    event('R');
+    if (fail_rc) return -1;
+    for (size_t i = 0; i < count; i++) {
+        if (theme_fixture) {
+            char path[1400];
+            snprintf(path, sizeof path, "%s/rc.conf", root);
+            if (conf_set(path, changes[i].name, changes[i].value) < 0) return -1;
+        }
+        size_t n = strlen(rc_log);
+        snprintf(rc_log + n, sizeof rc_log - n, "%s=%s;", changes[i].name,
+                 changes[i].value ? changes[i].value : "(none)");
+    }
     return 0;
 }
 int base_call(char *const argv[])
@@ -614,7 +832,10 @@ void screen_flush(void)
     if (!settings_page) {
         assert(canvas_has("[Left]") && canvas_has("[Right]"));
         assert(canvas_has("[Above]") && canvas_has("[Below]"));
-        assert(canvas_has("Esc: back"));
+        /* Each frame of the page has its way out: the back button, or the
+         * X,Y prompt drawn over the bottom rows (ui_prompt_line's box, which
+         * says Esc: cancel there). */
+        assert(canvas_has("Esc: back") || canvas_has("Esc: cancel"));
     }
     if (snapshot[0]) {
         char path[1400];
@@ -845,6 +1066,54 @@ static void input_device(const char *event, const char *name, const char *props,
         snprintf(text, sizeof text, "%s\n", files[i][1]);
         file_text(rel, text);
     }
+}
+
+/* Pointing sticks: found by INPUT_PROP_POINTING_STICK, there only with the
+ * attributes the rows set (on the input device's parent, whichever serio port
+ * it is on); written as the rows say, and "applied" only when the writes
+ * took. */
+static void read_fixture(const char *relative, char *out, size_t size);
+
+static void test_pointing_stick(void)
+{
+    char path[1400], value[64];
+    input_device("event6", "TPPS/2 IBM TrackPoint", "21", "0011", "0002", "000a");
+    input_device("event5", "SynPS/2 Synaptics TouchPad", "5", "0011", "0002", "0007");
+    mkp("sys/class/input/event5/device/device");
+    file_text("sys/class/input/event5/device/device/sensitivity", "128\n"); /* not a stick: passed over */
+    assert(!detect_pointing_stick() && ntp_dirs == 0);
+    mkp("sys/class/input/event6/device/device");
+    file_text("sys/class/input/event6/device/device/sensitivity", "128\n");
+    file_text("sys/class/input/event6/device/device/speed", "97\n");
+    assert(!detect_pointing_stick()); /* press_to_select missing: no rows */
+    file_text("sys/class/input/event6/device/device/press_to_select", "0\n");
+    assert(detect_pointing_stick() && ntp_dirs == 1 && strstr(tp_dirs[0], "event6"));
+    tp_present = 1;
+    tp_sens = 230;
+    tp_speed = 190;
+    tp_pts = 1;
+    assert(apply_all() == 0);
+    read_fixture("sys/class/input/event6/device/device/sensitivity", value, sizeof value);
+    assert(atoi(value) == 230);
+    read_fixture("sys/class/input/event6/device/device/speed", value, sizeof value);
+    assert(atoi(value) == 190);
+    read_fixture("sys/class/input/event6/device/device/press_to_select", value, sizeof value);
+    assert(atoi(value) == 1);
+    /* A write that does not take: saved, but never "applied". */
+    snprintf(path, sizeof path, "%s/sys/class/input/event6/device/device/speed", root);
+    assert(unlink(path) == 0 && mkdir(path, 0755) == 0);
+    selected = 0;
+    rc_log[0] = '\0';
+    adjust(+1);
+    assert(tp_sens == 240 && strstr(rc_log, "trackpoint_sensitivity=240;") && strstr(notice, "not in effect") &&
+           strstr(notice, "speed") && !strstr(notice, "applied"));
+    assert(rmdir(path) == 0);
+    tp_present = ntp_dirs = 0;
+    tp_sens = TP_SENS_DEFAULT;
+    tp_speed = TP_SPEED_DEFAULT;
+    tp_pts = 0;
+    puts("PASS pointing sticks: INPUT_PROP_POINTING_STICK with its writable attributes on any serio port; "
+         "a write that fails is reported, never \"applied\"");
 }
 
 /* What labwc_line writes for line. */
@@ -1736,14 +2005,14 @@ static void test_adaptive_charging(void)
     int watch = power_charge_watch_open();
     assert(watch >= 0);
     file_text(end_path, "60\n");
-    file_text("battery/charge-status.tmp", "1 0 1\nBAT0 LGC_45N1111_4102 mains 60 60 0\n");
+    file_text("battery/charge-status.tmp", "1 0 1\nBAT0 LGC_45N1111_4102 manual 60 60 0\n");
     assert(fixture_rename("/var/lib/locachy/battery/charge-status.tmp", "/var/lib/locachy/battery/charge-status") == 0);
     assert(power_charge_watch_changed(watch) && !power_charge_watch_changed(watch));
     close(watch);
     assert(unsetenv("LOCACHY_BATTERY_HISTORY_DIR") == 0);
     power_refresh_devices();
     draw();
-    assert(canvas_has("Adaptive Charging") && canvas_has("Mostly plugged in (limit 60%)"));
+    assert(canvas_has("Adaptive Charging") && canvas_has("Manual charging (limit 60%)"));
     item_text(bat_thresh_index() + 1, line, sizeof line);
     assert(strstr(line, "85% saved for manual charging"));
     rc_log[0] = '\0';
@@ -1909,27 +2178,38 @@ static void test_adaptive_charging(void)
     assert(!rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=0;") &&
            jobs_double_count == jobs_before && !jobs_double_last[0]);
 
-    /* Valid-sized regular model files already on disk: enabling skips download. */
+    /* Model files of the right size on disk are not a verified model: only
+     * locachy-battery-model's SHA-512 check is (no process runs here, so it is
+     * unverified), and enabling fetches it again. */
     mkp("battery/model");
     file_sized("battery/model/" BAT_MODEL_TFLITE_NAME, BAT_MODEL_TFLITE_SIZE);
     file_sized("battery/model/" BAT_MODEL_PREPROC_NAME, BAT_MODEL_PREPROC_SIZE);
-    assert(power_model_files_present());
+    assert(power_model_files_present() && power_model_verified() == -1 && !power_model_ready());
     rc_log[0] = '\0';
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
+    jobs_double_ended = 0;
     adjust(+1);
     assert(rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=1;") &&
-           jobs_double_count == jobs_before && !jobs_double_last[0] && !bat_model_job &&
-           !strcmp(notice, "Adaptive charging setting saved."));
+           jobs_double_count == jobs_before + 1 && !strcmp(jobs_double_last, "battery-model-fetch") &&
+           bat_model_job != 0 && strstr(notice, "downloading model"));
+    jobs_double_ended = 1;
+    bat_model_check();
+    assert(!bat_model_job);
 
-    /* Retry fetch: skipped when healthy, allowed when daemon reports model-invalid. */
+    /* Retry fetch: an unverified model, healthy or reported invalid, is fetched again. */
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 inactive 85 85 0\n");
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
+    jobs_double_ended = 0;
     power_model_fetch_row();
-    assert(jobs_double_count == jobs_before && !bat_model_job && strstr(notice, "already installed"));
-
+    assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
+           !strcmp(jobs_double_last, "battery-model-fetch"));
+    jobs_double_ended = 1;
+    bat_model_check();
+    assert(!bat_model_job);
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 model-invalid 85 85 0\n");
+    jobs_before = jobs_double_count;
     jobs_double_ended = 0;
     power_model_fetch_row();
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
@@ -2151,32 +2431,32 @@ static void test_apps_rows(void)
     /* Typed: a git URL, off, or nothing written; a branch name as the source's. */
     apps_repo[0] = apps_branch[0] = '\0';
     type_answer("https://example.org/me/apps.git");
-    change_apps_repo();
+    change_source_repo(&apps_source);
     assert(!strcmp(rc_log, "apps_repo=https://example.org/me/apps.git;") && !strcmp(apps_repo, "https://example.org/me/apps.git"));
     assert(!strcmp(notice, "App presets from https://example.org/me/apps.git: c in packages checks it."));
     events[0] = rc_log[0] = '\0';
     type_answer("file:///x");
-    change_apps_repo();
+    change_source_repo(&apps_source);
     assert(!rc_log[0] && !strcmp(apps_repo, "https://example.org/me/apps.git") && strstr(notice, "Not an https://"));
     nkeys = keypos = 0;
     press(27, 0, NULL);
-    change_apps_repo();
+    change_source_repo(&apps_source);
     assert(!rc_log[0] && !strcmp(notice, "App presets repository unchanged."));
     type_answer("off");
-    change_apps_repo();
+    change_source_repo(&apps_source);
     assert(!strcmp(rc_log, "apps_repo=off;") && !strcmp(apps_repo, "off") && !strcmp(notice, "App preset updates off."));
     events[0] = rc_log[0] = '\0';
     type_answer("next");
-    change_apps_branch();
+    change_source_branch(&apps_source);
     assert(!strcmp(rc_log, "apps_branch=next;") && !strcmp(apps_branch, "next") &&
            !strcmp(notice, "App presets follow branch next: c in packages checks it."));
     events[0] = rc_log[0] = '\0';
     type_answer("main");
-    change_apps_branch();
+    change_source_branch(&apps_source);
     assert(!strcmp(rc_log, "apps_branch=(none);") && !apps_branch[0]);
     events[0] = rc_log[0] = '\0';
     type_answer("a..b");
-    change_apps_branch();
+    change_source_branch(&apps_source);
     assert(!rc_log[0] && !apps_branch[0] && strstr(notice, "Not a branch name"));
     assert(!update_repo[0] && !update_branch[0]); /* the source's are their own */
     nkeys = keypos = 0;
@@ -2221,6 +2501,7 @@ static void test_lock_mode(void)
     build_entries();
     assert(entry_of(lock_mode_index()) >= 0 && !enter_row(lock_mode_index()));
     fake_fprintd = fake_howdy = 1;
+    packages_changed();
     fingerprint_on = face_on = 1;
     lock_high = duress_on = 0;
     item_text(lock_mode_index(), line, sizeof line);
@@ -2285,6 +2566,7 @@ static void test_lock_mode(void)
     item_text(tpm_index(), line, sizeof line);
     assert(!strstr(line, "high threat level") && !tpm_high_refused());
     fingerprint_on = face_on = fake_fprintd = fake_howdy = 0;
+    packages_changed();
     puts("PASS threat level: one security-policy job each way, nothing written by settings, shown once it has ended "
          "(a failure keeps what rc.conf says, with the job's last words); high: fingerprint, face and TPM rows off "
          "and refused; saved ways back with low");
@@ -2400,6 +2682,7 @@ static void test_page_keys(void)
 {
     int forks_before, hups_before;
     fake_bluetooth = 0;
+    packages_changed();
     bluetooth_on = 0;
     in_page = 1;
     editing = 0;
@@ -2417,6 +2700,7 @@ static void test_page_keys(void)
     pkg_check();
     /* Installed: Enter only says so; Delete asks once, then removes. */
     fake_bluetooth = 7;
+    packages_changed();
     forks_before = forks;
     assert(page_key('\n') && forks == forks_before && strstr(notice, "Installed"));
     assert(page_key(K_RIGHT) && forks == forks_before && page_key(K_LEFT) && !in_page && forks == forks_before);
@@ -2437,7 +2721,8 @@ static void test_page_keys(void)
     assert(page_key('\n') && editing && strstr(notice, "Left/Right: change"));
     draw();
     assert(colors[item_row(selected)][text_x()] == EDIT_BG);
-    assert(page_key(K_RIGHT) && bluetooth_on && editing && strstr(rc_log, "service_bluetooth=" BLUETOOTH_SERVICE));
+    assert(page_key(K_RIGHT) && bluetooth_on && editing && strstr(rc_log, "service_bluetooth=") &&
+           strstr(rc_log, module_rc_value("bluetooth", "service_bluetooth")));
     assert(page_key('\n') && !editing && in_page);
     draw();
     assert(colors[item_row(selected)][text_x()] == ACCENT);
@@ -2450,6 +2735,7 @@ static void test_page_keys(void)
     assert(page_key('\n') && editing && page_key(K_DOWN) && !editing && selected == bt_index() + 2);
     assert(!page_key('\n') && !editing && page_key(K_RIGHT) && strstr(notice, "Enter: open Bluetooth"));
     fake_bluetooth = 0;
+    packages_changed();
     bluetooth_on = 0;
 
     /* A chooser: Enter opens it, Left/Right choose, Enter does it (main). */
@@ -2461,6 +2747,7 @@ static void test_page_keys(void)
     assert(!page_key('\n') && !editing);
     fp_next = finger;
     fake_fprintd = 1;
+    packages_changed();
     draw();
     int picker_y = item_row(selected);
     assert(picker_y >= PAGE_TOP);
@@ -2483,6 +2770,7 @@ static void test_page_keys(void)
     mouse.col = text_x() + 3;
     assert(settings_pointer() == '\n' && editing && !page_key('\n') && !editing);
     fake_fprintd = 0;
+    packages_changed();
 
     /* What row_hint asks of adjust on the lines of their own Enter and on
      * those that only show something changes nothing. */
@@ -2507,15 +2795,20 @@ static void test_page_keys(void)
 static void test_bluetooth(void)
 {
     /* All three packages' required executables, not merely bluetui. */
-    for (fake_bluetooth = 0; fake_bluetooth < 7; fake_bluetooth++) assert(!bluetooth_installed());
+    for (fake_bluetooth = 0; fake_bluetooth < 7; fake_bluetooth++) {
+        packages_changed();
+        assert(!bluetooth_installed());
+    }
+    packages_changed();
     assert(bluetooth_installed());
     bluetooth_on = 0;
     on_rc("bluetooth_enabled", "1", NULL);
     assert(!bluetooth_on);
-    on_rc("service_bluetooth", BLUETOOTH_SERVICE, NULL);
+    on_rc("service_bluetooth", module_rc_value("bluetooth", "service_bluetooth"), NULL);
     assert(bluetooth_on);
     bluetooth_on = 0;
     fake_bluetooth = fake_tailscale = fake_mihomo = 0;
+    packages_changed();
     tailscale_enabled = clash_on = 0;
     settings_page = 1;
     /* Every row's placement, hit testing and highlight use the same indices,
@@ -2554,17 +2847,24 @@ static void test_bluetooth(void)
     selected = bt_index() + 2;
     assert(!bluetooth_settings_key(K_RIGHT) && bluetooth_settings_key('\n'));
     assert(term_calls == 0 && !bluetooth_on && strstr(notice, "not installed"));
+    /* Installing writes the module's program line (home lists it), not its
+     * service switch: one transaction, process 1 told, then the job. */
+    char want_log[512];
+    const char *bt_label = module_label(module_find("bluetooth"));
+    snprintf(want_log, sizeof want_log, "program_bluetooth=%s;", module_rc_value("bluetooth", "program_bluetooth"));
     selected = bt_index();
     adjust(+1);
-    assert(forks == forks_before + 1 && hups == hups_before && !bluetooth_on && !strcmp(events, "F"));
-    assert(!strcmp(pkg_action, "install") && !strcmp(pkg_name, BLUETOOTH_PACKAGES));
-    assert(!strcmp(pkg_title(), "Bluetooth tools") && !rc_log[0]);
+    assert(forks == forks_before + 1 && hups == hups_before + 1 && !bluetooth_on && !strcmp(events, "RHF"));
+    assert(!strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("bluetooth")));
+    assert(!strcmp(pkg_title(), bt_label) && !strcmp(rc_log, want_log));
+    hups_before = hups;
     selected = bt_index() + 1;
     adjust(+1);
-    assert(!bluetooth_on && strstr(notice, "Bluetooth tools is still being installed"));
+    assert(!bluetooth_on && strstr(notice, bt_label) && strstr(notice, "is still being installed"));
     pkg_check();
-    assert(!pkg_job && strstr(notice, "Bluetooth tools installed") && !strstr(notice, "Tailscale"));
+    assert(!pkg_job && strstr(notice, bt_label) && strstr(notice, "installed") && !strstr(notice, "Tailscale"));
     fake_bluetooth = 7;
+    packages_changed();
     selected = bt_index() + 2;
     assert(bluetooth_settings_key('\n') && term_calls == 0 && !bluetooth_on && strstr(notice, "service is off"));
     draw();
@@ -2575,9 +2875,10 @@ static void test_bluetooth(void)
     adjust(+1);
     assert(!bluetooth_on && !strcmp(events, "R") && hups == hups_before && strstr(notice, "Cannot write"));
     fail_rc = 0;
-    events[0] = '\0';
+    events[0] = rc_log[0] = '\0';
     adjust(+1);
-    assert(bluetooth_on && !strcmp(events, "RH") && !strcmp(rc_log, "service_bluetooth=" BLUETOOTH_SERVICE ";"));
+    snprintf(want_log, sizeof want_log, "service_bluetooth=%s;", module_rc_value("bluetooth", "service_bluetooth"));
+    assert(bluetooth_on && !strcmp(events, "RH") && !strcmp(rc_log, want_log));
     selected = bt_index() + 2;
     draw();
     assert(canvas_has("Enter: open bluetui"));
@@ -2615,33 +2916,45 @@ static void test_bluetooth(void)
         fail_rc = 0;
         events[0] = '\0';
         adjust(+1);
-        assert(!bluetooth_on && !strcmp(events, "RHF") && !strcmp(rc_log, "service_bluetooth=(none);"));
-        assert(forks == forks_before + 1 && hups == hups_before + 1);
-        assert(!strcmp(pkg_action, "remove") && !strcmp(pkg_name, BLUETOOTH_PACKAGES));
+        /* The switch first (its row's), then the module's program line with the job. */
+        assert(!bluetooth_on && !strcmp(events, "RHRHF") &&
+               !strcmp(rc_log, "service_bluetooth=(none);program_bluetooth=(none);"));
+        assert(forks == forks_before + 1 && hups == hups_before + 2);
+        assert(!strcmp(pkg_action, "remove") && !strcmp(pkg_name, module_packages("bluetooth")));
         pkg_check();
-        assert(!pkg_job && strstr(notice, "Bluetooth tools removed"));
+        assert(!pkg_job && strstr(notice, bt_label) && strstr(notice, "removed"));
     }
     /* A stale service can still be switched off if a tool has gone missing. */
     fake_bluetooth = 0;
+    packages_changed();
     bluetooth_on = 1;
     selected = bt_index() + 1;
     adjust(-1);
     assert(!bluetooth_on);
 
-    /* Optional modular packages (Audio, fwupd, flashrom, etc.): install/remove + rc sync. */
+    /* Optional modules (modules.json's audio here): install/remove + rc sync. */
+    int audio = 0;
+    while (audio < opt_count() && (!opt_module(audio) || strcmp(opt_module(audio)->id, "audio") != 0)) audio++;
+    assert(audio < opt_count());
     fake_opt = 0;
-    selected = opt_index();
+    packages_changed();
+    selected = opt_index() + audio;
     events[0] = rc_log[0] = '\0';
     adjust(+1);
-    assert(!strcmp(pkg_action, "install") && strstr(pkg_name, "pipewire"));
-    assert(strstr(rc_log, "service_audio=" AUDIO_SERVICE) && strstr(rc_log, "program_mixer=" MIXER_PROGRAM));
+    assert(!strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("audio")));
+    snprintf(want_log, sizeof want_log, "service_audio=%s;", module_rc_value("audio", "service_audio"));
+    assert(strstr(rc_log, want_log));
+    snprintf(want_log, sizeof want_log, "program_mixer=%s;", module_rc_value("audio", "program_mixer"));
+    assert(strstr(rc_log, want_log));
     pkg_check();
-    fake_opt = 1;
+    fake_opt = 1 << audio;
+    packages_changed();
     events[0] = rc_log[0] = '\0';
     adjust(+1);
     assert(!strcmp(pkg_action, "remove") && strstr(rc_log, "service_audio=(none)") && strstr(rc_log, "program_mixer=(none)"));
     pkg_check();
     fake_opt = 0;
+    packages_changed();
     test_page_keys();
 
     tailscale_login();
@@ -2756,9 +3069,9 @@ static void test_bluetooth(void)
     char machine_dir[1400];
     snprintf(machine_dir, sizeof machine_dir, "%s/machines", root);
     assert(mkdir(machine_dir, 0700) == 0 || errno == EEXIST);
-    file_text("machines/lenovo-test.conf", "# Brand: Lenovo\ndescription=\"ThinkPad fixture\"\n");
-    file_text("machines/panasonic-test.conf", "# Brand: Panasonic\ndescription=\"Let us note fixture\"\n");
-    file_text("machines/hp-omen-17-ck1.conf", "# Brand: HP\ndescription=\"HP OMEN 17-ck1xxx (8A1A)\"\n");
+    file_text("machines/lenovo-test.conf", "brand=\"Lenovo\"\ndescription=\"ThinkPad fixture\"\n");
+    file_text("machines/panasonic-test.conf", "brand=\"Panasonic\"\ndescription=\"Let us note fixture\"\n");
+    file_text("machines/hp-omen-17-ck1.conf", "brand=\"HP\"\ndescription=\"HP OMEN 17-ck1xxx (8A1A)\"\n");
     find_machines();
     assert(nmachines == 4 && !machine_profiles[0][0] && !strcmp(machine_brands[0], "Generic"));
     assert(!strcmp(machine_brands[1], "HP") && !strcmp(machine_labels[1], "HP OMEN 17-ck1xxx (8A1A)"));
@@ -2795,6 +3108,40 @@ static void test_bluetooth(void)
     assert(!strcmp(active_machine, "lenovo-test") && strstr(rc_log, "machine=lenovo-test;"));
     active_machine[0] = '\0';
     puts("PASS machine profile Enter picker: generic retained, brand groups, search, responsive columns, pointer and apply/cancel");
+
+    /* Switching the profile applies the GPU power drop-ins again
+     * (gpu-power-apply) when the old or the new profile has a method: the
+     * old one's driver stops loading, the new one's starts; with neither,
+     * nothing is queued. The new profile's keys come through rc_read. */
+    static const char *const method_profile[] = { "gpu_power_method", "module", NULL };
+    const char *const *policy_before = rc_policy;
+    const struct { const char *old_method; const char *const *new_keys; int queued; } switches[] = {
+        { "module", NULL, 1 },         /* the old profile's method only */
+        { "", method_profile, 1 },     /* the new profile's only */
+        { "", NULL, 0 },               /* neither */
+    };
+    for (size_t c = 0; c < sizeof switches / sizeof switches[0]; c++) {
+        snprintf(gpu_power_method, sizeof gpu_power_method, "%s", switches[c].old_method);
+        rc_policy = switches[c].new_keys;
+        gpu_power_job = boot_job = 0;
+        jobs_double_last[0] = '\0';
+        int jobs_count = jobs_double_count;
+        choose_machine(2);
+        assert(!strcmp(active_machine, machine_profiles[2]));
+        assert(!strcmp(gpu_power_method, switches[c].new_keys ? "module" : ""));
+        if (switches[c].queued) {
+            assert(gpu_power_job != 0 && jobs_double_count == jobs_count + 1 &&
+                   !strcmp(jobs_double_last, "gpu-power-apply") && strstr(notice, "applying GPU power"));
+        } else {
+            assert(!gpu_power_job && jobs_double_count == jobs_count && !jobs_double_last[0] &&
+                   !strstr(notice, "GPU power"));
+        }
+    }
+    rc_policy = policy_before;
+    gpu_power_method[0] = active_machine[0] = rc_log[0] = '\0';
+    gpu_power_job = 0;
+    puts("PASS machine switch: gpu-power-apply queued when the old or the new profile has a GPU power method, "
+         "not when neither has");
 
     track_events = settings_page = 0;
     puts("PASS Bluetooth rows, clicks and Enter; all tools required, install separate from service, bluetui in term "
@@ -3250,6 +3597,9 @@ int main(int argc, char **argv)
     assert(generated || argc == 2);
     snprintf(root, sizeof root, "%s", argv[generated ? 2 : 1]);
     assert(root[0] == '/');
+    const char *slash = strrchr(__FILE__, '/');
+    snprintf(modules_json, sizeof modules_json, "%.*s/../link/modules.json", slash ? (int)(slash - __FILE__) : 1,
+             slash ? __FILE__ : ".");
     char battery_sysfs[1400];
     snprintf(battery_sysfs, sizeof battery_sysfs, "%s/sys/class/power_supply", root);
     assert(setenv("LOCACHY_POWER_SUPPLY_DIR", battery_sysfs, 1) == 0);
@@ -3600,6 +3950,11 @@ int main(int argc, char **argv)
         "\"setup_mode\": false, \"own_keys\": true, \"secure_boot_own\": false, \"own_keys_in_db\": true, "
         "\"bound_own_keys\": false, \"pending\": true, \"luks_devices\": [\"/dev/sda3\"], "
         "\"enrolled\": {\"/dev/sda3\": [{\"type\": \"systemd-tpm2\", \"pcrs\": [0, 7], \"signed_pcrs\": []}]}}";
+    /* Cut off (a status killed mid-answer): nothing of it counts. */
+    static const char tpm2_cut[] =
+        "{\"tpm_version\": 2, \"tpm_device\": \"/dev/tpm0\", \"tpm_active\": true, \"secure_boot\": true, "
+        "\"setup_mode\": false, \"secure_boot_own\": true, \"luks_devices\": [\"/dev/sda3\"], "
+        "\"enrolled\": {\"/dev/sda3\": [{\"type\": \"systemd-tpm2\"";
     const struct { const char *status, *tpm, *sb; int bound; } tpm_rows[] = {
         { tpm12_bound, "TPM 1.2 bound (Delete: unbind)", "setup mode (Enter: enroll this computer's keys)", 1 },
         { tpm12_cleared, "TPM 1.2 (Enter: bind auto-unlock)", "setup mode (Enter: enroll this computer's keys)", 0 },
@@ -3607,6 +3962,7 @@ int main(int argc, char **argv)
         { tpm2_own, "TPM 2.0 bound to this computer's Secure Boot keys (Delete: unbind)",
           "on, with this computer's own keys", 1 },
         { tpm2_pending, "bound at the next start with Secure Boot on this computer's keys", "off", 1 },
+        { tpm2_cut, "-", "-", 0 },
     };
     for (size_t i = 0; i < sizeof tpm_rows / sizeof tpm_rows[0]; i++) {
         fake_tpm_status = tpm_rows[i].status;
@@ -3764,8 +4120,9 @@ int main(int argc, char **argv)
                         "  <touch>\n") == 0);
     free(text);
     puts("PASS labwc maps touch screens and pens to the internal screen, else the only one, else all");
-    /* The terminal keys: a keybind each in labwc's names (one it has no name
-     * for here, none); no key, no line. */
+    /* The terminal keys: a keybind each in labwc's names (base/key-action.c's
+     * keys_to_labwc: a media key too; one that is two keys, none); no key, no
+     * line. */
 #define RUN "><action name=\"Execute\" command=\"/usr/local/bin/locachy-app new foot\" /></keybind>\n"
     const char *bind = "    <keybind key=\"TERMINAL-KEY\"" RUN;
     written = open_memstream(&text, &size);
@@ -3777,7 +4134,8 @@ int main(int argc, char **argv)
     labwc_line(written, bind);
     assert(fclose(written) == 0);
     assert(strcmp(text, "    <keybind key=\"C-A-t\"" RUN "    <keybind key=\"W-7\"" RUN
-                        "    <keybind key=\"C-S-Return\"" RUN "    <keybind key=\"A-space\"" RUN) == 0);
+                        "    <keybind key=\"C-S-Return\"" RUN "    <keybind key=\"A-space\"" RUN
+                        "    <keybind key=\"C-XF86AudioRaiseVolume\"" RUN) == 0);
     free(text);
     puts("PASS labwc opens a window of foot for each of rc.conf's terminal keys, in its names");
     written = open_memstream(&text, &size);
@@ -3810,22 +4168,30 @@ int main(int argc, char **argv)
     assert(!tailscale_enabled && strstr(notice, "not installed") && forks == 0);
     selected = ts_index();
     adjust(+1);
-    assert(forks == 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, "tailscale") && !tailscale_enabled);
+    assert(forks == 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("tailscale")) &&
+           !tailscale_enabled);
     pkg_job = 0;
     fake_tailscale = 1;
+    packages_changed();
     selected = ts_index() + 1;
     adjust(+1);
-    assert(tailscale_enabled && strstr(rc_log, "service_tailscale=" TAILSCALE_SERVICE ";") && hups == 1);
+    char ts_log[256];
+    snprintf(ts_log, sizeof ts_log, "service_tailscale=%s;", module_rc_value("tailscale", "service_tailscale"));
+    assert(tailscale_enabled && !strcmp(rc_log, ts_log) && hups == 1); /* that key alone */
     rc_log[0] = '\0';
+    const char *ts_line[] = { "service_tailscale", module_rc_value("tailscale", "service_tailscale"), NULL };
+    rc_policy = ts_line; /* rc.conf has the line now */
     selected = ts_index();
     adjust(+1);
-    assert(!tailscale_enabled && strstr(rc_log, "service_tailscale=(none);") && hups == 2);
+    rc_policy = NULL;
+    assert(!tailscale_enabled && !strcmp(rc_log, "service_tailscale=(none);") && hups == 2);
     assert(forks == 2 && !strcmp(pkg_action, "remove"));
     pkg_job = 0;
     selected = cl_index() + 1;
     adjust(+1);
     assert(!clash_on && strstr(notice, "not installed"));
     fake_mihomo = 1;
+    packages_changed();
     rc_log[0] = '\0';
     adjust(+1);
     assert(clash_on && !clash_proxy && !strcmp(net_last, "tor=- clash=tun") && !rc_log[0]);
@@ -4011,12 +4377,13 @@ int main(int argc, char **argv)
     assert(!fingerprint_on && strstr(notice, "not installed") && !rc_log[0]);
     selected = fp_index();
     adjust(+1);
-    assert(forks == forks_before + 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, "fprintd"));
+    assert(forks == forks_before + 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("fprintd")));
     selected = fp_index() + 1;
     adjust(+1);
     assert(strstr(notice, "still being installed") && !fingerprint_on);
     pkg_job = 0;
     fake_fprintd = 1;
+    packages_changed();
     jobs_double_ended = 0;
     adjust(+1);
     assert(!fingerprint_on && !rc_log[0] && security_job &&
@@ -4031,12 +4398,14 @@ int main(int argc, char **argv)
     rc_log[0] = '\0';
     selected = fp_index();
     adjust(+1);
-    assert(security_job && !rc_log[0] && !strcmp(pkg_action, "remove") &&
-           !strcmp(jobs_double_last, "pkg-remove fprintd"));
+    char fp_job[256];
+    snprintf(fp_job, sizeof fp_job, "pkg-remove %s", module_packages("fprintd"));
+    assert(security_job && !rc_log[0] && !strcmp(pkg_action, "remove") && !strcmp(jobs_double_last, fp_job));
     security_job_ends(NULL, 0);
     assert(!fingerprint_on && strstr(notice, "Security settings applied"));
     pkg_job = 0;
     fake_fprintd = 0;
+    packages_changed();
     /* Faces use capture capabilities; enumeration never starts streaming. */
     struct face_cam candidates[8];
     camera_listing = "/dev/video0\t0\tColour Camera\n/dev/video128\t1\tIR Camera\n/dev/videobad\t1\tInvalid\n";
@@ -4058,6 +4427,7 @@ int main(int argc, char **argv)
     load_face_camera();
     assert(!strcmp(face_choice, "/dev/video128") && camera_commands > 0);
     fake_howdy = 1;
+    packages_changed();
     test_face_camera();
     assert(face_term_calls == 1 && strstr(face_term_args, "test /dev/video128 --user ") &&
            strstr(face_term_args, "--apply --interactive") && strstr(notice, "tested and saved"));
@@ -4066,6 +4436,7 @@ int main(int argc, char **argv)
     test_face_camera();
     assert(face_term_calls == 2 && strstr(face_term_args, "auto --user ") && strstr(notice, "failed"));
     term_status = fake_howdy = 0;
+    packages_changed();
     camera_listing = "";
     face_choice[0] = '\0';
     puts("PASS camera candidates from capture enumeration, automatic choice and preview without configuration writes");
@@ -4077,7 +4448,7 @@ int main(int argc, char **argv)
            lock_mode_index() == hsi_index() + 1 && duress_index() == lock_mode_index() + 1 &&
            bri_index() == duress_index() + 2 && mach_index() == bri_index() + 1 &&
            upd_index() == mach_index() + 1 && boot_index() == upd_index() + 5 && opt_index() == boot_index() + 5 &&
-           repo_index() == opt_index() + NOPT_MODULES && rank_auto_index() == repo_index() + NREPO_SECTIONS + 1 &&
+           repo_index() == opt_index() + opt_count() && rank_auto_index() == repo_index() + NREPO_SECTIONS + 1 &&
            tnet_index() == rank_auto_index() + 1 &&
            circ_index() == tnet_index() + 1 && clicks_index() == circ_index() + 3 &&
            imek_index() == clicks_index() + 1 &&
@@ -4119,37 +4490,46 @@ int main(int argc, char **argv)
     forks_before = forks;
     selected = ime_index();
     adjust(+1);
-    assert(forks == forks_before + 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, IME_BASE_PACKAGES));
+    assert(forks == forks_before + 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("ime")));
     pkg_job = 0;
     selected = ime_index() + 1;
     adjust(+1);
-    assert(forks == forks_before + 2 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, IME_ALL_PACKAGES));
-    assert(strstr(notice, "CJK fonts")); /* fontconfig has no font for Chinese here: Pinyin brings them */
+    /* fontconfig has no font for Chinese here: Pinyin brings the CJK fonts, and the input method. */
+    char ime_all[512];
+    snprintf(ime_all, sizeof ime_all, "%s ", module_packages("cjk-fonts"));
+    snprintf(ime_all + strlen(ime_all), sizeof ime_all - strlen(ime_all), "%s ", module_packages("ime"));
+    snprintf(ime_all + strlen(ime_all), sizeof ime_all - strlen(ime_all), "%s", module_packages("ime-zh"));
+    assert(forks == forks_before + 2 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, ime_all));
     pkg_job = 0;
     fake_rime = 1;
+    packages_changed();
     fake_rime_zh = 1;
+    packages_changed();
     adjust(+1);
-    assert(forks == forks_before + 3 && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, IME_ZH_PACKAGES));
+    assert(forks == forks_before + 3 && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, module_packages("ime-zh")));
     pkg_job = 0;
     fake_rime_zh = 0;
+    packages_changed();
     selected = ime_index();
     adjust(+1);
-    assert(forks == forks_before + 4 && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, IME_ALL_PACKAGES));
+    /* Pinyin is gone already: removing the input method is its packages alone. */
+    assert(forks == forks_before + 4 && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, module_packages("ime")));
     pkg_job = 0;
     fake_rime = 0;
+    packages_changed();
     puts("PASS optional Rime input method rows: English base and Chinese rime-frost installed/removed separately");
     char cam[32], local[1400];
     int has_camera = camera(cam, sizeof cam);
     forks_before = forks;
     selected = fc_index();
     adjust(+1);
-    assert(has_camera ? forks == forks_before + 1 && !strcmp(pkg_name, "python-dlib " FACE_PACKAGES) &&
+    assert(has_camera ? forks == forks_before + 1 && !strcmp(pkg_name, module_packages("howdy")) &&
                         !strcmp(pkg_action, "install")
                       : forks == forks_before && strstr(notice, "No camera"));
     pkg_job = 0;
     /* What computes them: without NVIDIA's driver the CPU, nothing to choose. */
     snprintf(local, sizeof local, "%s/pacman-local", root);
-    assert(mkdir(local, 0755) == 0);
+    assert(mkdir(local, 0755) == 0 || errno == EEXIST);
     selected = fc_index() + 1;
     rc_log[0] = '\0';
     forks_before = forks;
@@ -4162,13 +4542,16 @@ int main(int argc, char **argv)
     adjust(+1);
     assert(!face_cuda() && !strcmp(rc_log, "face_dlib=cpu;") && forks == forks_before && strstr(notice, "the CPU"));
     snprintf(local, sizeof local, "%s/pacman-local/python-dlib-20.0.1-2", root);
-    assert(mkdir(local, 0755) == 0 && dlib_installed() == 1);
+    assert(mkdir(local, 0755) == 0);
+    pkg_db_forget();
+    assert(dlib_installed() == 1);
     adjust(-1);
     assert(face_cuda() && strstr(rc_log, "face_dlib=cuda;") && forks == forks_before + 1 &&
            !strcmp(pkg_action, "swap") && !strcmp(pkg_name, "python-dlib python-dlib-cuda") &&
            strstr(notice, "python-dlib-cuda"));
     pkg_job = 0;
     rmdir(local);
+    pkg_db_forget();
     fake_nvidia = 0;
     face_dlib[0] = '\0';
     selected = fc_index() + 2;
@@ -4176,6 +4559,7 @@ int main(int argc, char **argv)
     assert(!face_on && strstr(notice, "not installed"));
     fingerprint_on = face_on = 1;
     fake_howdy = 1;
+    packages_changed();
     rc_log[0] = '\0';
     jobs_double_ended = 0;
     selected = fc_index() + 2;
@@ -4184,12 +4568,14 @@ int main(int argc, char **argv)
     security_job_ends(NULL, 0);
     assert(!face_on && strstr(notice, "no longer unlocks"));
     fake_howdy = 0;
+    packages_changed();
     test_lock_mode();
     test_duress();
     test_time_zone();
     test_bluetooth();
     test_circular();
     test_touchpad_clicks();
+    test_pointing_stick();
     test_ime_keys();
     test_keyboards();
     test_system_keymap();
@@ -4203,27 +4589,27 @@ int main(int argc, char **argv)
     char edited[64] = "abc";
     size_t epos = strlen(edited);
     int eall = 0;
-    edit_line_key(K_LEFT, 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key('X', 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key(K_BOL, 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key(K_DEL, 0, edited, sizeof edited, &epos, &eall);
+    ui_line_edit_key(K_LEFT, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key('X', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key(K_BOL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key(K_DEL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(strcmp(edited, "bXc") == 0);
     /* A character beyond ASCII: inserted whole, gone whole with Backspace. */
-    edit_line_key(K_EOL, 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key(K_TEXT, 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key('!', 0, edited, sizeof edited, &epos, &eall);
+    ui_line_edit_key(K_EOL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key(K_TEXT, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key('!', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(strcmp(edited, "bXcé!") == 0 && epos == strlen(edited));
-    edit_line_key(K_LEFT, 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key('\b', 0, edited, sizeof edited, &epos, &eall);
+    ui_line_edit_key(K_LEFT, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key('\b', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(strcmp(edited, "bXc!") == 0 && epos == 3);
-    edit_line_key('a' & 0x1F, KEYS_CTRL, edited, sizeof edited, &epos, &eall);
+    ui_line_edit_key('a' & 0x1F, KEYS_CTRL, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(eall && strcmp(edited, "bXc!") == 0);
-    edit_line_key('z', 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key(K_BOL, 0, edited, sizeof edited, &epos, &eall);
-    edit_line_key('y', 0, edited, sizeof edited, &epos, &eall);
+    ui_line_edit_key('z', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key(K_BOL, 0, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key('y', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(!eall && strcmp(edited, "yz") == 0 && epos == 1);
-    edit_line_key('a' & 0x1F, KEYS_CTRL, edited, sizeof edited, &epos, &eall);
-    edit_line_key('\b', 0, edited, sizeof edited, &epos, &eall);
+    ui_line_edit_key('a' & 0x1F, KEYS_CTRL, edited, sizeof edited, &epos, &eall, 0, NULL);
+    ui_line_edit_key('\b', 0, edited, sizeof edited, &epos, &eall, 0, NULL);
     assert(!eall && edited[0] == '\0' && epos == 0);
     puts("PASS line editing: Ctrl+A selects it all, typing or Backspace replaces it; Home is the start");
     allow_rc = 0;

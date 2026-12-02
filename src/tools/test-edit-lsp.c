@@ -93,7 +93,7 @@ static void test_lifecycle(void) {
     g_assert_true(saw_diag); g_assert_true(saw_save); g_assert_cmpuint(strlen(ed_lsp_stderr(c)), <=, 16384); g_assert_cmpuint(strlen(ed_lsp_stderr(c)), >, 10000);
     g_assert_false(ed_lsp_change(c, uri_a, 2, 3, "x", 4, &error)); g_clear_error(&error);
     g_assert_false(ed_lsp_change(c, uri_a, 0, 0, "x", 3, &error)); g_clear_error(&error);
-    int64_t version; g_assert_cmpstr(ed_lsp_document(c, uri_a, &version), ==, "a😀中\r\nβ"); g_assert_cmpint(version, ==, 3);
+    int64_t version = -1; g_assert_cmpstr(ed_lsp_document(c, uri_a, &version), ==, "a😀中\r\nβ"); g_assert_cmpint(version, ==, 3);
     g_assert_true(ed_lsp_close(c, uri_a, &error)); g_assert_true(ed_lsp_close(c, uri_b, &error)); g_assert_no_error(error);
     for (int i = 0; i < 20; i++) { ed_lsp_step(c, 1); EdLspEvent *e; while ((e = ed_lsp_next_event(c))) { if (e->kind == ED_LSP_EVENT_DIAGNOSTICS) g_assert_cmpuint(e->diagnostics->len, ==, 0); ed_lsp_event_free(e); } }
     stop(c);

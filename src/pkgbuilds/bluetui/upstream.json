@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "bluetui",
+  "package": "bluetui",
+  "provider": "arch-gitlab",
+  "repository": "https://gitlab.archlinux.org/archlinux/packaging/packages/bluetui.git",
+  "api": "https://gitlab.archlinux.org/api/v4/projects/archlinux%2Fpackaging%2Fpackages%2Fbluetui",
+  "patch_revision": 1,
+  "adapter": "adapter.sh",
+  "inputs": ["rfkill-skip-unreadable.patch"],
+  "source_directory": "bluetui",
+  "gate": "bluetui-rfkill-smoke-v1"
+}

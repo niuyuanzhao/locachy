@@ -31,7 +31,6 @@ jobs:
           python3 -I src/tools/test-installer-profile.py /tmp
           python3 -I src/tools/test-build-matrix.py /tmp
           python3 -I src/tools/test-install.py /tmp
-          sh src/tools/test-duress.sh /tmp/duress
 
       - name: Free runner disk space and build ISO in Arch Linux
         run: |
@@ -55,7 +54,9 @@ jobs:
               # needs zh_CN (installer/make-live.sh): glibc with all of them.
               sed -i "/^NoExtract/d" /etc/pacman.conf
               # What installer/make-live.sh builds against (pkg-config).
-              pacman -Syu --noconfirm archiso git python glibc base-devel freetype2 fontconfig libinput libnm json-c libxkbcommon wayland terminus-font
+              pacman -Syu --noconfirm archiso git python glibc base-devel freetype2 fontconfig libinput libnm json-c libxkbcommon wayland terminus-font linux-api-headers
+              # This C test links against the same library as the installer.
+              sh /repo/src/tools/test-duress.sh /var/tmp/duress
               bash /repo/src/make-installer.sh /var/tmp/locachy-work /out/iso
               cd /out/iso
               sha256sum *.iso > SHA256SUMS

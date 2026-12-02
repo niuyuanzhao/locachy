@@ -288,10 +288,16 @@ int main(void)
           strcmp(out, expected_r0) == 0);
     CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) == 0 &&
           strcmp(out, expected_r0) == 0);
-    /* NVIDIA card is NOT in the verified VA-API+PRIME allowlist -> rejected */
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "nvidia", out, sizeof out) < 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "card1", out, sizeof out) < 0);
-    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "0000:01:00.0", out, sizeof out) < 0);
+    /* No driver list: an explicitly selected card gives its render node,
+     * whatever its driver (the decoder checks VA-API at run time). */
+    char expected_r1[PATH_MAX * 2];
+    snprintf(expected_r1, sizeof expected_r1, "%s/renderD129", dev_dri);
+    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "nvidia", out, sizeof out) == 0 &&
+          strcmp(out, expected_r1) == 0);
+    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "card1", out, sizeof out) == 0 &&
+          strcmp(out, expected_r1) == 0);
+    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "0000:01:00.0", out, sizeof out) == 0 &&
+          strcmp(out, expected_r1) == 0);
     /* Invalid selector rejected */
     CHECK(screen_render_node_for_from(sys_drm, dev_dri, "../card0", out, sizeof out) < 0);
 
@@ -315,7 +321,19 @@ int main(void)
     CHECK(screen_render_node_for_from(sys_drm, dev_dri, "xe", out, sizeof out) == 0 &&
           strcmp(out, expected_r3) == 0);
     CHECK(screen_list_cards_from(sys_drm, cards, 8) == 4);
-    printf("%s render-node selection (i915/xe/amdgpu allowed, nvidia refused)\n",
+    /* auto: only a card already driving a screen (card0 first); with no
+     * screen connected anywhere no render node is opened. */
+    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) == 0 &&
+          strcmp(out, expected_r0) == 0);
+    char status_path[PATH_MAX * 2];
+    snprintf(status_path, sizeof status_path, "%s/card0-eDP-1/status", sys_drm);
+    write_file(status_path, "disconnected\n");
+    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) == 0 &&
+          strcmp(out, expected_r3) == 0);
+    snprintf(status_path, sizeof status_path, "%s/card3-HDMI-A-3/status", sys_drm);
+    write_file(status_path, "disconnected\n");
+    CHECK(screen_render_node_for_from(sys_drm, dev_dri, "auto", out, sizeof out) < 0);
+    printf("%s render-node selection (no driver list; auto never wakes an idle card)\n",
            failures == before ? "PASS" : "FAIL");
 
     rm_rf(root);

@@ -11,10 +11,8 @@
  * the session namespace alive on its own. */
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <poll.h>
 #include <signal.h>
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,17 +24,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <linux/audit.h>
-#include <linux/capability.h>
-#include <linux/filter.h>
-#include <linux/landlock.h>
-#include <linux/seccomp.h>
 #include <netinet/tcp.h>
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include "extdisplay-broker.h"
+#include "sandbox.h"
+#include "sandbox.h"
+#include <linux/seccomp.h>
 
 #ifndef SO_BINDTOIFINDEX
 #define SO_BINDTOIFINDEX 62
@@ -88,104 +84,14 @@ static int make_listener(int ifindex, const struct in6_addr *address)
     return fd;
 }
 
-static int no_capabilities(void)
-{
-    struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
-    struct __user_cap_data_struct data[2];
-    memset(data, 0, sizeof data);
-    if (syscall(SYS_capget, &header, data) < 0) return 0;
-    for (int i = 0; i < 2; i++)
-        if (data[i].effective || data[i].permitted || data[i].inheritable) return 0;
-    return 1;
-}
-
-static int drop_privileges(const struct pump_args *a)
-{
-    uid_t ru, eu, su;
-    gid_t rg, eg, sg;
-    if (!a->uid || !a->gid) return -1;
-    for (int cap = 0; cap < 64; cap++) {
-        if (prctl(PR_CAPBSET_READ, cap, 0, 0, 0) < 0) break;
-        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) return -1;
-    }
-    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) return -1;
-    if (setgroups(0, NULL) < 0 || setresgid(a->gid, a->gid, a->gid) < 0 || setresuid(a->uid, a->uid, a->uid) < 0)
-        return -1;
-    if (getresuid(&ru, &eu, &su) < 0 || ru != a->uid || eu != a->uid || su != a->uid ||
-        getresgid(&rg, &eg, &sg) < 0 || rg != a->gid || eg != a->gid || sg != a->gid || getgroups(0, NULL) != 0 ||
-        !no_capabilities()) {
-        return -1;
-    }
-    /* A credential change clears the parent-death signal: set it again and
-     * make sure the broker did not die in between. */
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != a->parent) return -1;
-    return 0;
-}
-
-static int landlock(void)
-{
-    struct landlock_ruleset_attr rules = { .handled_access_fs =
-        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
-        LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
-        LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
-        LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-        LANDLOCK_ACCESS_FS_MAKE_SYM };
-    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-    if (abi < 1) return -1;
-#ifdef LANDLOCK_ACCESS_FS_REFER
-    if (abi >= 2) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
-    if (abi >= 3) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-#endif
-#ifdef LANDLOCK_ACCESS_NET_BIND_TCP
-    if (abi >= 4) rules.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
-    if (abi >= 5) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-#endif
-#ifdef LANDLOCK_SCOPE_SIGNAL
-    if (abi >= 6) rules.scoped = LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
-#endif
-    int fd = (int)syscall(SYS_landlock_create_ruleset, &rules, sizeof rules, 0);
-    if (fd < 0) return -1;
-    int r = (int)syscall(SYS_landlock_restrict_self, fd, 0);
-    close(fd);
-    return r;
-}
-
 #define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
-#if defined(__x86_64__)
-#define FILTER_HEAD \
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)), \
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS), \
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)), \
-    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)
-#elif defined(__aarch64__)
-#define FILTER_HEAD \
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)), \
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS), \
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr))
-#else
-#error "extdisplay-broker: no seccomp filter for this architecture"
-#endif
-
-static int install(struct sock_filter *filter, unsigned short length)
-{
-    struct sock_fprog program = { .len = length, .filter = filter };
-    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
-}
 
 /* The listener exists; the pump needs accept once, then only reads,
  * writes, poll and memory. */
 static int seccomp_base(void)
 {
     struct sock_filter filter[] = {
-        FILTER_HEAD,
         DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
         DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
 #ifdef SYS_fork
@@ -201,17 +107,16 @@ static int seccomp_base(void)
         DENY(setgroups), DENY(capset), DENY(sendmsg), DENY(sendmmsg), DENY(recvmsg), DENY(recvmmsg),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
-    return install(filter, sizeof filter / sizeof filter[0]);
+    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
 }
 
 static int seccomp_accepted(void)
 {
     struct sock_filter filter[] = {
-        FILTER_HEAD,
         DENY(accept), DENY(accept4),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
-    return install(filter, sizeof filter / sizeof filter[0]);
+    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
 }
 
 static int sandbox(void)
@@ -223,7 +128,7 @@ static int sandbox(void)
         setrlimit(RLIMIT_FSIZE, &none) < 0 || setrlimit(RLIMIT_MEMLOCK, &none) < 0) {
         return -1;
     }
-    return landlock() == 0 && seccomp_base() == 0 ? 0 : -1;
+    return base_landlock_deny_all() == 0 && seccomp_base() == 0 ? 0 : -1;
 }
 
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
@@ -243,7 +148,7 @@ static void probes(void)
     snprintf(line, sizeof line, "probe socket=%s open-netns=%s open-file=%s fork=%s setuid0=%s unshare=%s caps=%s uid=%u",
              s < 0 ? "denied" : "allowed", ns < 0 ? "denied" : "allowed", file < 0 ? "denied" : "allowed",
              child < 0 ? "denied" : "allowed", root ? "allowed" : "denied", share ? "allowed" : "denied",
-             no_capabilities() ? "none" : "some", (unsigned)getuid());
+             base_sandbox_no_caps() ? "none" : "some", (unsigned)getuid());
     if (s >= 0) close(s);
     if (ns >= 0) close(ns);
     if (file >= 0) close(file);
@@ -289,7 +194,7 @@ void pump_main(struct pump_args *a)
         fail("TLS setup failed");
     }
     OPENSSL_cleanse(warm, sizeof warm);
-    if (drop_privileges(a) < 0 || sandbox() < 0) fail("sandbox unavailable");
+    if (base_sandbox_drop(a->uid, a->gid, a->parent) < 0 || sandbox() < 0) fail("sandbox unavailable");
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
     probes();
 #endif

@@ -62,7 +62,7 @@ checks every argument; anything else is refused.
 | `fw-refresh`, `fw-update` | `locachy-firmware fwupd-action refresh` / `update` | none |
 | `fw-verify`, `fw-unlock` | `locachy-firmware fwupd-action verify` / `unlock` | an fwupd device id |
 | `fw-local-install` | `locachy-firmware fwupd-action local-install` | an absolute path of a regular file |
-| `fw-install-release` | `locachy-firmware fwupd-action install-release` | a device id; an `http(s)://` address or `install`, `upgrade`, `downgrade`, `reinstall`, `update` |
+| `fw-install-release` | `locachy-firmware fwupd-action install-release` | a device id; an `https://` address (HTTPS only) or `install`, `upgrade`, `downgrade`, `reinstall`, `update` |
 | `spi-probe` | `locachy-firmware spi-probe` | a flashrom programmer; `--chip NAME` |
 | `spi-backup`, `spi-verify` | `locachy-firmware spi-backup` / `spi-verify` | a programmer and a folder (backup) or an image file; `--chip`, `--regions fd,bios,…` |
 | `spi-write` | `locachy-firmware spi-write` | as `spi-verify`, and `--expected-size BYTES` |
@@ -75,12 +75,12 @@ checks every argument; anything else is refused.
 | `winmaint-boot-default` | `locachy-winmaint boot-default` | `windows`, `locachy`, or `windows --reboot` |
 | `winiso-fetch` | `locachy-winiso fetch windows` | none, or `--lang TAG` (`en-US`, `zh-CN`, `es-419`: 2–3 lowercase letters, `-`, then 2 uppercase letters or 3 digits) (not in the package domain) |
 | `winmaint-heal-boot` | `locachy-winmaint heal-boot` | none |
-| `gpu-driver-set` | `locachy-nvidia set` | `open`, `580xx`, or `off` |
+| `gpu-driver-set` | `locachy-nvidia set` | `auto`, `off`, or a branch discovered in the enabled repositories |
 | `gpu-driver-gsp` | `locachy-nvidia gsp` | `auto`, `off`, or `on` |
 | `gpu-unlock-install` | `locachy-gpu-unlock install --target` | `all`, or a PCI BDF list of `[0-9a-fA-F:.,]` starting with a hex digit (1–95 bytes) |
 | `gpu-unlock-set` | `locachy-gpu-unlock set` | `all`, `off`, or a PCI BDF list of `[0-9a-fA-F:.,]` starting with a hex digit (1–95 bytes) |
 | `gpu-unlock-remove` | `locachy-gpu-unlock remove` | none |
-| `gpu-power-apply` | `locachy-gpu-power apply` | none, or one of `auto`, `full`, `ctgp`, `stock`, `eco` |
+| `gpu-power-apply` | `locachy-gpu-power apply` | none, or a mode name (`^[a-z][a-z0-9_]{0,31}$`: `auto` or one the machine profile offers, which `locachy-gpu-power` checks) |
 | `gpu-powerd` | `locachy-gpu-power nvidia-powerd` | `on` or `off` |
 | `gpu-graphics-mux` | `locachy-gpu-graphics set-mux` | `hybrid` or `discrete` |
 | `gpu-graphics-dgpu` | `locachy-gpu-graphics set-dgpu` | `on` or `off` |
@@ -89,8 +89,8 @@ checks every argument; anything else is refused.
 | `storage-set-auto` | `locachy-storage set-auto` | a volume name and `on` or `off` |
 | `storage-set-compute` | `locachy-storage set-compute-storage` | `none` or a volume name |
 | `storage-attach` | `locachy-storage create --mode attach` | `--name NAME --dev /dev/DEV --role data\|shared\|compute` (exact flag order; `DEV` 1–64 chars `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`) |
-| `storage-format` | `locachy-storage create --mode format` | `--name NAME --dev /dev/DEV --fs ext4\|btrfs --role data\|shared\|compute --encrypt none\|luks` (exact flag order) |
-| `storage-array` | `locachy-storage create --mode array` | `--name NAME --devs /dev/D1,/dev/D2,... --raid single\|raid0\|raid1\|raid10 --role data\|shared\|compute --encrypt none\|luks` (exact flag order; 2–16 comma-separated `/dev/DEV` paths) |
+| `storage-format` | `locachy-storage create --mode format` | `--name NAME --dev /dev/DEV --fs ext4\|btrfs --role data\|shared\|compute --encrypt auto\|none\|luks` (exact flag order) |
+| `storage-array` | `locachy-storage create --mode array` | `--name NAME --devs /dev/D1,/dev/D2,... --raid single\|raid0\|raid1\|raid10 --role data\|shared\|compute --encrypt auto\|none\|luks` (exact flag order; 2–16 comma-separated `/dev/DEV` paths) |
 | `battery-model-fetch` | `locachy-battery-model fetch` | none |
 | `battery-model-remove` | `locachy-battery-model remove` | none |
 
@@ -166,9 +166,15 @@ One request a message, one reply a message, fields separated by NUL:
 | `drain EPOCH` | (process 1 only) no reply until no job is accepted, queued or running, then `drained EPOCH`; meanwhile every `submit` is refused |
 
 Any request can be answered `error WHY` (unknown id, malformed request). A
-ROW is `ID KIND STATE STATUS POSITION FROM ARGS LAST`, tab separated: STATUS
+ROW is `ID KIND STATE STATUS POSITION FROM ARGS LAST DOMAIN`, tab separated: STATUS
 -1 until it ends (128 + N: signal N), POSITION 0 running, N queued, -1 ended,
-ARGS its arguments separated by spaces, LAST the last line of its output.
+ARGS its arguments separated by spaces, LAST the last line of its output,
+DOMAIN the kind's domain from the service's kinds table: `firmware` (its tool
+holds `/run/locachy/firmware.lock`: the `fw-*`, `bios-set`, `spi-*` kinds and
+`gpu-graphics-mux`), `packages` (a pacman transaction on the host: the
+`locachy-pkg` kinds and `app-host-build`) or `system` (every other kind).
+`jobs_mine` follows jobs by DOMAIN; a client reading a ROW without it (an
+older service) falls back to the kind's name.
 
 `base/include/jobs.h` (`base/jobs.c`, linked into the programs, not into
 process 1) wraps it: `jobs_submit`, `jobs_list`, `jobs_status`, `jobs_log`,

@@ -77,12 +77,13 @@ static int ask(const char *const fields[], char *buf, size_t size, char **out, i
     return ask_fd(fields, -1, buf, size, out, max, why, wsize);
 }
 
-/* A ROW (jobs.h) into row: 0, or -1 if it is not one. */
+/* A ROW (jobs.h) into row: 0, or -1 if it is not one. Accepts 8 fields
+ * (legacy) or 9 fields (with the server's domain column). */
 static int parse_row(char *text, struct jobs_row *row)
 {
-    char *f[8];
+    char *f[9];
     int n = 0;
-    for (char *p = text; n < 8; n++) {
+    for (char *p = text; n < 9; n++) {
         f[n] = p;
         char *tab = strchr(p, '\t');
         if (!tab) {
@@ -92,7 +93,7 @@ static int parse_row(char *text, struct jobs_row *row)
         *tab = '\0';
         p = tab + 1;
     }
-    if (n != 8) return -1;
+    if (n != 8 && n != 9) return -1;
     memset(row, 0, sizeof *row);
     row->id = atoi(f[0]);
     row->status = atoi(f[3]);
@@ -102,6 +103,7 @@ static int parse_row(char *text, struct jobs_row *row)
     snprintf(row->from, sizeof row->from, "%s", f[5]);
     snprintf(row->args, sizeof row->args, "%s", f[6]);
     snprintf(row->last, sizeof row->last, "%s", f[7]);
+    if (n == 9) snprintf(row->domain, sizeof row->domain, "%s", f[8]);
     return row->id > 0 ? 0 : -1;
 }
 
@@ -206,20 +208,29 @@ static void base_program_name(const char *comm, char *out, size_t size)
 }
 
 /* Active or queued jobs in the same domain are shared across the UIs that
- * touch that domain, by their kind, whoever asked (packages and settings share
- * package, kernel, repository, boot, container, TPM, Secure Boot and security
- * policy jobs, a command line's too, whose name /proc cuts to 15 bytes;
- * firmware shares firmware and package jobs). */
+ * touch that domain, whoever asked:
+ * - When locachy-jobs supplies the 9th row field (row->domain from kinds[]),
+ *   matching uses that server-declared domain ("firmware", "packages", or
+ *   "system"): firmware sees "firmware" and "packages"; packages and settings
+ *   see non-"firmware" active jobs.
+ * - Until locachy-jobs emits the 9th field (empty row->domain), fall back to
+ *   the legacy kind-prefix classification so existing tests and running daemons
+ *   keep working across upgrades. Dead "tpm"/"security"/"locachy-securi"
+ *   caller branches (audit a8ed83 #15) are removed. */
 static int shared_active_job(const char *me, const struct jobs_row *r)
 {
-    int fw = strncmp(r->kind, "fw-", 3) == 0 || strncmp(r->kind, "spi-", 4) == 0 ||
-             strcmp(r->kind, "bios-set") == 0;
     if (jobs_ended(r)) return 0;
-    if (strcmp(me, "firmware") == 0) return fw || strncmp(r->kind, "pkg-", 4) == 0;
+    int fw, pkg;
+    if (r->domain[0]) {
+        fw = strcmp(r->domain, "firmware") == 0;
+        pkg = strcmp(r->domain, "packages") == 0;
+    } else {
+        fw = strncmp(r->kind, "fw-", 3) == 0 || strncmp(r->kind, "spi-", 4) == 0 ||
+             strcmp(r->kind, "bios-set") == 0;
+        pkg = strncmp(r->kind, "pkg-", 4) == 0;
+    }
+    if (strcmp(me, "firmware") == 0) return fw || pkg;
     if (strcmp(me, "packages") == 0 || strcmp(me, "settings") == 0) return !fw;
-    /* The TPM and security programs share the package domain's jobs (whose
-     * names /proc cuts to 15 bytes: locachy-securi). */
-    if (strcmp(me, "tpm") == 0 || strcmp(me, "security") == 0 || strcmp(me, "locachy-securi") == 0) return !fw;
     return 0;
 }
 
@@ -250,16 +261,10 @@ static int populated_jobs(struct jobs_row *running)
     struct dirent *e;
     int n = 0, id;
     while (d && (e = readdir(d)) != NULL) {
-        char path[512], line[64];
-        int populated = 0;
+        char path[512];
         if (sscanf(e->d_name, "job-%d", &id) != 1 || id <= 0) continue;
         snprintf(path, sizeof path, "%s/%s/cgroup.events", JOBS_CGROUP, e->d_name);
-        FILE *in = fopen(path, "re");
-        while (in && fgets(line, sizeof line, in)) {
-            if (strncmp(line, "populated ", 10) == 0) populated = atoi(line + 10);
-        }
-        if (in) fclose(in);
-        if (!populated) continue;
+        if (!cgroup_populated(path)) continue;
         if (running && n == 0) {
             memset(running, 0, sizeof *running);
             running->id = id;

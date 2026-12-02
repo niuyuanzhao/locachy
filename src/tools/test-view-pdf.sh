@@ -5,10 +5,14 @@ src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 dir=/tmp/view-pdf-test
 mkdir -p "$dir"
 chmod 755 "$dir"
+# The base library (tools/base-library.sh), as every program links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$dir/base-lib"
 for build in normal sanitize; do
     flags="-std=c11 -O2 -g -Wall -Wextra -Werror"
     [ "$build" = normal ] || flags="$flags -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-    gcc $flags "$src/progs/view-pdf.c" "$src/tools/test-view-pdf.c" -o "$dir/test-$build" -lmupdf -lm
+    gcc $flags -I"$src/base/include" "$src/progs/view-pdf.c" "$src/tools/test-view-pdf.c" \
+        $BASE_TEST_LINK -lmupdf -o "$dir/test-$build"
     data="$dir/$build"
     mkdir -p "$data/root-only"
     chmod 700 "$data/root-only"

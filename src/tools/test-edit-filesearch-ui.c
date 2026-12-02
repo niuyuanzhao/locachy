@@ -2,7 +2,7 @@
 #ifndef EDIT_FILESEARCH_HARNESS
 #error Build with test-edit-filesearch-ui.sh
 #endif
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include EDIT_FILESEARCH_HARNESS
 #include "../progs/edit-filesearch-ui.inc"
@@ -25,6 +25,10 @@ int main(int argc, char **argv)
     ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     struct tab *t = open_text("filesearch-open.txt", "needle one\nneedle two\n");
     filesearch_init();
+    /* Kate's readSessionConfig defaults: In Open Files, an empty folder,
+     * Recursive on, hidden files, symbolic links and Match case off. */
+    CHECK(filesearch_ui.scope == 2 && filesearch_ui.root && !*filesearch_ui.root && filesearch_ui.recursive &&
+          !filesearch_ui.hidden && !filesearch_ui.follow_links && !filesearch_ui.match_case);
     free(filesearch_ui.pattern); filesearch_ui.pattern = strdup("needle");
     filesearch_ui.scope = 2;
     CHECK(filesearch_start_ui()); filesearch_test_wait();
@@ -61,6 +65,58 @@ int main(int argc, char **argv)
     /* Cancel configuration/results menus: real paths execute without mutation. */
     push(27, 0, NULL); filesearch_menu(); CHECK(qhead == qtail);
     push(27, 0, NULL); filesearch_results_ui(); CHECK(qhead == qtail);
+    /* The results list: q cancels (the list rule, never a quit); Ctrl+Q and the
+     * window's close cancel it and leave the quit question to the main loop. */
+    const char *const two[] = {"One", "Two"}; int at = 1;
+    push('q', 0, NULL); CHECK(filesearch_result_menu(two, 2, &at) == -1 && qhead == qtail && !quit_requested);
+    push('q' & 0x1F, KEYS_CTRL, NULL); CHECK(filesearch_result_menu(two, 2, &at) == -1 && qhead == qtail && quit_requested);
+    quit_requested = 0;
+    push(K_CLOSE, 0, NULL); CHECK(filesearch_result_menu(two, 2, &at) == -1 && qhead == qtail && quit_requested);
+    quit_requested = 0;
+    puts("PASS Find in Files results list: q cancels without quitting, Ctrl+Q and the window's close cancel and ask to quit");
+    /* Kate's folder (SearchPlugin.cpp). openSearchView: an empty folder
+     * becomes the active document's folder, a chosen one is kept, the place
+     * stays. */
+    struct edit_filesearch *kept = filesearch_ui.search;
+    CHECK(mkdir(at_dir("sub"), 0755) == 0);
+    open_text("sub/doc.txt", "sub\n");
+    char sub[PATH_MAX]; snprintf(sub, sizeof sub, "%s", at_dir("sub"));
+    filesearch_ui.scope = 2; free(filesearch_ui.root); filesearch_ui.root = strdup("");
+    push(27, 0, NULL); filesearch_menu(); CHECK(qhead == qtail);
+    CHECK(!strcmp(filesearch_ui.root, sub) && filesearch_ui.scope == 2);
+    free(filesearch_ui.root); filesearch_ui.root = strdup(test_dir);
+    push(27, 0, NULL); filesearch_menu(); CHECK(qhead == qtail && !strcmp(filesearch_ui.root, test_dir));
+    /* searchPlaceChanged: choosing In Folder sets the active document's folder
+     * (setCurrentFolder), also over a chosen one. */
+    push(K_DOWN, 0, NULL); push('\n', 0, NULL); push(27, 0, NULL); filesearch_menu();
+    CHECK(qhead == qtail && filesearch_ui.scope == 0 && !strcmp(filesearch_ui.root, sub));
+    /* An Untitled document has no folder: opening keeps an empty folder empty,
+     * choosing In Folder empties it. */
+    key('n', KEYS_CTRL); CHECK(cur_tab() && !cur_tab()->doc->path[0]);
+    filesearch_ui.scope = 2;
+    push(K_DOWN, 0, NULL); push('\n', 0, NULL); push(27, 0, NULL); filesearch_menu();
+    CHECK(qhead == qtail && filesearch_ui.scope == 0 && !*filesearch_ui.root);
+    push(27, 0, NULL); filesearch_menu(); CHECK(qhead == qtail && !*filesearch_ui.root);
+    /* startSearch: a folder that is not there is not searched (Kate's error). */
+    free(filesearch_ui.root); filesearch_ui.root = strdup(at_dir("missing"));
+    push('\n', 0, NULL); CHECK(!filesearch_start_ui() && qhead == qtail && filesearch_ui.search == kept);
+    CHECK(on_screen("Search was not started as directory") >= 0);
+    /* An empty folder: Kate's startSearch takes QDir(""), the program's
+     * current folder, and searches it. */
+    char old_cwd[PATH_MAX], *old_pattern = filesearch_ui.pattern, *old_include = filesearch_ui.include;
+    CHECK(getcwd(old_cwd, sizeof old_cwd) && chdir(sub) == 0);
+    filesearch_ui.pattern = strdup("sub"); filesearch_ui.include = strdup("*");
+    free(filesearch_ui.root); filesearch_ui.root = strdup("");
+    CHECK(filesearch_start_ui()); filesearch_test_wait();
+    CHECK(edit_filesearch_count(filesearch_ui.search) >= 1 &&
+          strstr(edit_filesearch_match(filesearch_ui.search, 0)->path, "/sub/doc.txt"));
+    CHECK(chdir(old_cwd) == 0);
+    free(filesearch_ui.pattern); free(filesearch_ui.include);
+    filesearch_ui.pattern = old_pattern; filesearch_ui.include = old_include;
+    free(filesearch_ui.root); filesearch_ui.root = strdup(test_dir);
+    puts("PASS Find in Files place and folder (Kate): In Open Files and an empty folder by default; opening fills an "
+         "empty folder with the active document's folder and keeps a chosen one; choosing In Folder sets it (none for "
+         "Untitled); a missing folder is not searched (Kate's error); an empty folder searches the current folder");
     /* Results view drains the real socket while waiting, then repaints without
      * blocking on the entire search or leaking keys into the open document. */
     CHECK(filesearch_start_ui());
@@ -70,6 +126,10 @@ int main(int argc, char **argv)
         CHECK(result == -2);
     }
     CHECK(!filesearch_active() && edit_filesearch_count(filesearch_ui.search) == 0);
+    /* Kate's startSearch: In Open Files without a document starts nothing. */
+    kept = filesearch_ui.search; reset(); filesearch_ui.scope = 2;
+    CHECK(!filesearch_start_ui() && qhead == qtail && filesearch_ui.search == kept);
+    puts("PASS Find in Files without a document: In Open Files starts nothing (Kate's startSearch)");
     filesearch_done(); CHECK(!filesearch_active());
     puts("PASS Find in Files actual UI adapter: start/tick/open/checked buffer undo, disk CRLF, menus and cleanup");
     return 0;

@@ -4,36 +4,63 @@
 #   locachy-setup                         interactive setup wizard
 #   locachy-setup status                  show current setup state
 #   locachy-setup debug-link on [ADDR [PORT [IFACE]]] reserve one debug port
-#                                         (ADDR PORT: as last time, if not given)
 #   locachy-setup debug-link off          return the port to NetworkManager
-# Process 1 starts or ends the service when it reads rc.conf again (kill -HUP
-# 1, as settings does after its Debug cable link switch).
 set -euo pipefail
 
 RC=${LOCACHY_SETUP_RC:-/etc/locachy/rc.conf}
 NETWORK=${LOCACHY_NETWORK_CLIENT:-/usr/local/lib/locachy/network-client}
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+
+rc_update() {
+    python3 -IB - "$SCRIPT_DIR" "$RC" "$@" <<'PY'
+import os, sys
+sys.path[:0] = [d for d in (sys.argv[1], "/usr/local/lib/locachy") if d not in sys.path]
+import locachy_config
+changes = [tuple(a.split("=", 1)) if "=" in a else (a, None) for a in sys.argv[3:]]
+locachy_config.update(os.path.abspath(sys.argv[2]), changes)
+PY
+}
+
+rc_get() {
+    python3 -IB - "$SCRIPT_DIR" "$RC" "$1" <<'PY'
+import sys
+sys.path[:0] = [d for d in (sys.argv[1], "/usr/local/lib/locachy") if d not in sys.path]
+import locachy_config
+print(locachy_config.read_conf_file(sys.argv[2]).get(sys.argv[3], ""))
+PY
+}
+
+validate_ipv6_addr() {
+    python3 -IB - "$1" <<'PY'
+import ipaddress, sys
+raw = sys.argv[1]
+if not raw or "%" in raw or any(c.isspace() for c in raw):
+    sys.exit(1)
+try:
+    addr = ipaddress.IPv6Address(raw)
+except ValueError:
+    sys.exit(1)
+if addr.is_unspecified or addr.is_multicast:
+    sys.exit(1)
+PY
+}
+
+valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
 
 show_status() {
-    local link_state="off"
-    if grep -qE '^[[:space:]]*service_link=' "$RC" 2>/dev/null; then
-        link_state="on ($(sed -n 's/^[[:space:]]*service_link="\([^"]*\)".*/\1/p' "$RC"))"
-    fi
-    local root_status
+    local svc link_state="off" root_status debug_dev debug_mac
+    svc=$(rc_get service_link)
+    [ -z "$svc" ] || link_state="on ($svc)"
     root_status=$(passwd -S root 2>/dev/null | awk '{print $2}' || echo "?")
+    debug_dev=$(rc_get debug_link_interface)
+    debug_mac=$(rc_get debug_link_mac)
     echo "=== LOCachy System Setup Status ==="
     echo "  Host root password : $root_status (P=set, NP=empty, L=locked)"
     echo "  Debug cable link   : $link_state"
-    local debug_dev
-    debug_dev=$(sed -n 's/^debug_link_interface="\([^"]*\)".*/\1/p' "$RC" | tail -n 1)
-    local debug_mac
-    debug_mac=$(sed -n 's/^debug_link_mac="\([^"]*\)".*/\1/p' "$RC" | tail -n 1)
     echo "  Debug interface    : ${debug_dev:--}${debug_mac:+ ($debug_mac)}"
     echo "  Containers dir     : /var/lib/locachy/containers"
 }
 
-# The wired port, when none was chosen: the first Ethernet interface that is
-# a device (not a virtual one) and not wireless, where NetworkManager has it
-# (locachy-net) or here.
 wired_interface() {
     local list='for d in /sys/class/net/*; do
         if [ -e "$d/device" ] && [ ! -e "$d/wireless" ] && [ ! -e "$d/phy80211" ] &&
@@ -46,62 +73,59 @@ wired_interface() {
 }
 
 set_debug_link() {
-    local mode="$1" saved
-    # The address and port of the line as it was (commented out when off).
-    saved=$(sed -n 's/^[[:space:]]*#*[[:space:]]*service_link="[^ "]* \([^ "]*\) \([0-9]*\)".*/\1 \2/p' "$RC" | tail -n 1)
-    local addr="${2:-${saved% *}}"
-    local port="${3:-${saved#* }}"
-    local dev="${4:-}" mac key value
-    addr="${addr:-fe80::14f0:c576:56c1:631f}"
-    port="${port:-2300}"
-    # The card reserved before (debug_link_mac), under the name it has now,
-    # here or in locachy-net; else the port named, or the first wired one.
+    local mode="$1" saved saved_addr saved_port
+    saved=$(sed -n 's/^[[:space:]]*#*[[:space:]]*service_link="[^ "]* \([^ "]*\) \([0-9]*\)".*/\1 \2/p' "$RC" 2>/dev/null | tail -n 1 || true)
+    saved_addr=$(rc_get debug_peer)
+    saved_port=$(rc_get debug_port)
+    [ -n "$saved_addr" ] || [ -z "$saved" ] || saved_addr=${saved% *}
+    [ -n "$saved_port" ] || [ -z "$saved" ] || saved_port=${saved#* }
+    local addr="${2:-$saved_addr}" port="${3:-${saved_port:-2300}}" dev="${4:-}" mac
     if [ -z "$dev" ] && [ "$mode" = on ]; then
         dev=$("$NETWORK" --debug-port 2>/dev/null ||
             { [ ! -e /run/netns/locachy-net ] || ip netns exec locachy-net "$NETWORK" --debug-port 2>/dev/null; }) || dev=
     fi
-    [ -n "$dev" ] || dev=$(sed -n 's/^debug_link_interface="\([^"]*\)".*/\1/p' "$RC" | tail -n 1)
+    [ -n "$dev" ] || dev=$(rc_get debug_link_interface)
     if [ "$mode" = on ]; then
+        if [ -z "$addr" ]; then
+            echo "locachy-setup: debug-link peer IPv6 address is required (no peer saved in $RC)" >&2
+            echo "usage: locachy-setup debug-link on ADDR [PORT [IFACE]]" >&2
+            return 2
+        fi
+        if ! validate_ipv6_addr "$addr"; then
+            echo "locachy-setup: invalid debug-link IPv6 address '$addr' (expected bare IPv6 address without zone)" >&2
+            return 2
+        fi
+        if ! valid_port "$port"; then
+            echo "locachy-setup: invalid debug-link port '$port' (expected 1-65535)" >&2
+            return 2
+        fi
         [ -n "$dev" ] || dev=$(wired_interface)
-        [ -n "$dev" ] && [[ "$dev" =~ ^[a-zA-Z0-9_.:-]+$ ]] || {
-            echo "locachy-setup: no wired port found; name it: on ADDR PORT IFACE" >&2
+        [ -n "$dev" ] && [[ "$dev" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$ ]] || {
+            echo "locachy-setup: no valid wired port found; name it: on ADDR PORT IFACE" >&2
             return 2
         }
-        # The port is its card, by permanent address (network-client keeps
-        # that one on the host, whatever its name then).
         mac=$("$NETWORK" --address "$dev" ||
             { [ ! -e /run/netns/locachy-net ] || ip netns exec locachy-net "$NETWORK" --address "$dev"; }) || mac=
-        [ -n "$mac" ] || {
-            echo "locachy-setup: no permanent address of $dev here or in locachy-net" >&2
+        [ -n "$mac" ] && [[ "$mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || {
+            echo "locachy-setup: no valid permanent MAC address for $dev here or in locachy-net" >&2
             return 2
         }
-        for key in debug_link_interface debug_link_mac; do
-            if [ "$key" = debug_link_mac ]; then value=$mac; else value=$dev; fi
-            if grep -q "^$key=" "$RC"; then
-                sed -i "s/^$key=.*/$key=\"$value\"/" "$RC"
-            else
-                printf '\n%s="%s"\n' "$key" "$value" >>"$RC"
-            fi
-        done
-        if grep -qE '^[[:space:]]*#?[[:space:]]*service_link=' "$RC"; then
-            sed -i "s|^[[:space:]]*#*[[:space:]]*service_link=.*|service_link=\"/usr/local/lib/locachy/link-client $addr $port\"|" "$RC"
-        else
-            printf '\nservice_link="/usr/local/lib/locachy/link-client %s %s"\n' "$addr" "$port" >>"$RC"
-        fi
+        mac=${mac,,}
+        rc_update "debug_peer=$addr" "debug_port=$port" "debug_link_interface=$dev" \
+            "debug_link_mac=$mac" "service_link=/usr/local/lib/locachy/link-client $addr $port"
         if [ ! -e "/sys/class/net/$dev" ] && [ -e /run/netns/locachy-net ]; then
             nmcli device disconnect "$dev" >/dev/null 2>&1 || true
-            # Into process 1's network, where it starts link-client: not the
-            # caller's, which may be a terminal without the network.
             ip netns exec locachy-net ip addr flush dev "$dev"
             ip netns exec locachy-net ip link set "$dev" netns 1
         fi
         echo "locachy-setup: $dev reserved for debug; other ports remain managed by NetworkManager"
         echo "locachy-setup: kill -HUP 1 (or a reboot) starts the debug service"
     elif [ "$mode" = off ]; then
-        sed -i 's/^[[:space:]]*service_link=/#service_link=/' "$RC"
+        local updates=("service_link")
+        if [ -n "$saved_addr" ] && validate_ipv6_addr "$saved_addr"; then updates+=("debug_peer=$saved_addr"); fi
+        if [ -n "$saved_port" ] && valid_port "$saved_port"; then updates+=("debug_port=$saved_port"); fi
+        rc_update "${updates[@]}"
         echo "locachy-setup: returning the debug interface to NetworkManager (debug connection will close)"
-        # One that cannot go stays here, down (said in the kernel's log): the
-        # link is off all the same.
         "$NETWORK" --interfaces ||
             echo "locachy-setup: an interface stays on the host, down (see the kernel log)" >&2
     else
@@ -123,12 +147,8 @@ show_status
 echo
 
 read -r -p "1. Set host (outside) root password now? [y/N]: " ans
-if [[ "${ans:-N}" =~ ^[Yy]$ ]]; then
-    passwd root
-fi
+[[ "${ans:-N}" =~ ^[Yy]$ ]] && passwd root
 
-# The user is uid 1000: programs in containers run as it, and its home
-# /home/NAME holds the files every container and the host share.
 current=$(getent passwd 1000 | cut -d: -f1 || true)
 default_user="${current:-user}"
 read -r -p "2. User name (owns /home/NAME, the shared files; default: $default_user): " cuser
@@ -148,18 +168,16 @@ elif [ -z "$current" ]; then
     echo "Created user '$cuser'."
 fi
 
-# Its own password (sudo asks for it): never root's, which would make any
-# program of the user's that learns it root.
 read -r -p "3. Password of '$cuser': [c]hange, or [k]eep current? [c/K]: " pmode
-case "${pmode:-k}" in
-[Cc])
-    passwd "$cuser"
-    ;;
-esac
+[[ "${pmode:-k}" =~ ^[Cc]$ ]] && passwd "$cuser"
 
 read -r -p "4. Debug cable link (service_link): [k]eep current, [o]n, or [f]off? [K/o/f]: " lmode
 case "${lmode:-k}" in
-[Oo]) set_debug_link on ;;
+[Oo])
+    cur_peer=$(rc_get debug_peer)
+    read -r -p "   Debug peer IPv6 address${cur_peer:+ (default: $cur_peer)}: " dpeer
+    set_debug_link on "${dpeer:-$cur_peer}"
+    ;;
 [Ff]) set_debug_link off ;;
 esac
 

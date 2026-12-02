@@ -243,7 +243,9 @@ class Registration(unittest.TestCase):
         self.assertEqual(mounted, [["mount", "-t", "efivarfs", "-o", "nosuid,nodev,noexec", "efivarfs",
                                     str(self.variables)]])
         self.assertEqual(self.order, ["0001", "0002", "0003"])
-        self.assertIn('cmd = f"ip netns exec locachy-net {cmd}"', (SOURCE / "link/locachy-pkg").read_text())
+        # locachy-pkg runs pacman through the shared locachy-net prefix.
+        self.assertIn("in_net = lsys.in_net", (SOURCE / "link/locachy-pkg").read_text())
+        self.assertIn('["ip", "netns", "exec", ns, *argv]', (SOURCE / "link/locachy_sys.py").read_text())
 
     def test_command_failure_keeps_boot_image_and_order(self):
         self.fail = "No space left on device"

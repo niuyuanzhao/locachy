@@ -16,18 +16,19 @@
 #      as network-client runs it, applies it
 #   2. every policy refused() allows applies from every allowed policy; a
 #      refused request exits 2 and changes neither rc.conf, nor the status,
-#      nor a rule; tor-enforce's entries reconcile, never a captured front;
+#      nor a rule; tor-enforce never loads or removes a table itself;
 #      a layer that is on needs its program (mihomo, tor, lyrebird for the
 #      bridges), as settings offers it only then: without it the request
 #      exits 2, and turning a layer off never needs one
 #   3. what leaves under each policy: everything without Tor or Clash TUN;
 #      under Tor only its front, the local network and DHCP, TCP and DNS at
 #      the stand-ins; under Clash TUN only what clash-client's rules let out
-#   4. lan: Tor's local networks refreshed in its table, which stays
+#   4. lan (tor-client's refresh on a route change): Tor's local networks
+#      refreshed in its table, which stays, without a transition
 #   5. a failure at each step (Tor's rules, Clash's, nft refusing the batch,
 #      the rc.conf commit, removing the block, loading it): exit 1 (4 when
 #      not even the block loads), only loopback and DHCP leave, the status
-#      says failed; reconcile, tor-enforce and daemon claims keep the block
+#      says failed; reconcile and daemon claims keep the block
 #      until a later set applies
 #   6. inside a transition (off to Clash TUN held before its rules, Tor to
 #      Clash held at the rc.conf commit): only loopback and DHCP leave
@@ -84,6 +85,11 @@ chmod 755 "$T/tor"
 printf '#!/bin/sh\nexit 0\n' >"$out/bin/lyrebird"
 chmod 755 "$out/bin/lyrebird"
 
+# rc.conf as the daemons read it (locachy-config rc get): /etc/locachy/rc.conf
+# is DIR/etc/rc.conf, the one locachy_network.py writes (test-network-root.sh).
+. "$src/tools/test-network-root.sh"
+network_root "$src" "$out" "$out/etc/rc.conf" || { echo "FAIL the test's rc.conf root (overlays, locachy-config)"; exit 1; }
+
 # The test's tor user (tor-enforce and clash-client look it up by name).
 cp /etc/passwd "$out/passwd"
 cp /etc/group "$out/group"
@@ -108,9 +114,9 @@ if [ ! -x "$MIHOMO" ]; then
 fi
 export LOCACHY_NETWORK_RC=$RC LOCACHY_NETWORK_STATE=$out/state LOCACHY_NETWORK_NETNS=locachy-net \
     LOCACHY_TOR_RUN=$out/tor-run LOCACHY_TOR_STATE=$out/tor-state LOCACHY_TOR_DATA=$out/tor-data \
-    LOCACHY_TOR_RC=$RC LOCACHY_TOR_NETNS=locachy-net LOCACHY_TOR_USER=tor LOCACHY_TOR=$T/tor \
+    LOCACHY_TOR_NETNS=locachy-net LOCACHY_TOR_USER=tor LOCACHY_TOR=$T/tor \
     LOCACHY_TOR_ENFORCE=$out/bin/tor-enforce LOCACHY_LYREBIRD=$out/bin/lyrebird LOCACHY_CLASH_CLIENT=$out/bin/clash-client \
-    LOCACHY_CLASH_RC=$RC LOCACHY_CLASH_STATE=$out/clash LOCACHY_CLASH_NETNS=locachy-net LOCACHY_MIHOMO=$PRESENT \
+    LOCACHY_CLASH_STATE=$out/clash LOCACHY_CLASH_NETNS=locachy-net LOCACHY_MIHOMO=$PRESENT \
     PATH=$out/bin:$PATH
 unset LOCACHY_NETWORK_HELPER
 pol() { python3 "$helper" "$@"; }
@@ -533,11 +539,13 @@ check "lyrebird absent, Tor via bridges: exit 2, refused, nothing changed ($r)" 
 set_to off/off 2>>"$out/set.log"
 bash "$src/link/tor-enforce" load bridges 2>>"$out/set.log"
 r=$?
-check "tor-enforce load bridges with Tor off in rc.conf: reconciles, loads no Tor rules (exit $r)" "[ $r = 0 ] && applied_ok off/off"
+check "tor-enforce load (removed: tables are the helper's alone): usage, exit 2 ($r), nothing changed" \
+    "[ $r = 2 ] && applied_ok off/off"
 set_to bridges/off 2>>"$out/set.log"
 bash "$src/link/tor-enforce" remove 2>>"$out/set.log"
 r=$?
-check "tor-enforce remove (an old daemon's, delayed) with Tor on: Tor's rules stay (exit $r)" "[ $r = 0 ] && applied_ok bridges/off"
+check "tor-enforce remove (an old daemon's, delayed) cannot take Tor's rules: exit 2 ($r), they stay" \
+    "[ $r = 2 ] && applied_ok bridges/off"
 
 # 3. What leaves under each policy.
 for p in $ALLOWED; do
@@ -568,10 +576,14 @@ as_user "$who" python3 -I "$net" battery tcp,10.88.0.7,80 tcp,10.77.0.7,80
 got=$(grew)
 check "lan: the new local network is reached, the others not ($got)" "[ \"\$got\" = tcp:10.88.0.7:80 ]"
 in_ns ip addr add 10.77.0.2/24 dev dummy0
-bash "$src/link/tor-enforce" lan 2>>"$out/lan.log"
+h=$(handle)
+generation=$(py field generation <"$out/state/status.json")
+pol lan 2>>"$out/lan.log"
 r=$?
-check "tor-enforce lan (tor-client's): the set has 10.77.0.0/24 too (exit $r)" \
-    "[ $r = 0 ] && in_ns $NFT list set inet locachy-tor lan | grep -q 10.77.0.0/24 && applied_ok bridges/off"
+check "tor-client's refresh on a route change (lan): the set has 10.77.0.0/24 too, the table and the generation kept (no transition) (exit $r)" \
+    "[ $r = 0 ] && in_ns $NFT list set inet locachy-tor lan | grep -q 10.77.0.0/24 && [ \"\$(handle)\" = $h ] && [ \"\$(py field generation <$out/state/status.json)\" = '$generation' ] && applied_ok bridges/off"
+check "tor-client runs the light refresh, never a reconcile, on a route change" \
+    "grep -q '^            if policy lan; then' $src/link/tor-client && ! grep -q 'ENFORCE\" lan' $src/link/tor-client"
 in_ns ip addr del 10.88.0.2/24 dev dummy0
 in_ns ip addr del 10.77.0.2/24 dev dummy0
 pol lan 2>>"$out/lan.log"
@@ -597,14 +609,12 @@ fail_case() { # NAME TARGET COMMITTED(0|1): the failure injected already
     if [ "$committed" = 0 ]; then
         pol reconcile 2>/dev/null
         r=$?
-        bash "$src/link/tor-enforce" load bridges 2>/dev/null
-        local r2=$?
         token=$(pol daemon claim clash 2>/dev/null)
         local r3=$?
         pol daemon release clash "$token" 2>/dev/null
         local r4=$?
-        check "$name: reconcile, tor-enforce load and a daemon claim and release keep the block (exits $r $r2 $r3 $r4)" \
-            "[ '$r $r2 $r3 $r4' = '1 1 0 0' ] && [ -n '$token' ] && blocked_ok"
+        check "$name: reconcile and a daemon claim and release keep the block (exits $r $r3 $r4)" \
+            "[ '$r $r3 $r4' = '1 0 0' ] && [ -n '$token' ] && blocked_ok"
     else
         pol reconcile 2>/dev/null
         r=$?

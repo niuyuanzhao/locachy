@@ -20,9 +20,15 @@ while read -r path; do
     [ -f "$path" ] || continue
     if readelf -h "$path" >/dev/null 2>&1; then
         readelf -d "$path" >"$out/$(basename "$path").dynamic"
-        ! grep -Eq 'NEEDED.*\[(libgtk|libgdk|libcairo|libglib|libX11|libwayland-client)' "$out/$(basename "$path").dynamic"
+        if grep -Eq 'NEEDED.*\[(libgtk|libgdk|libcairo|libglib|libX11|libwayland-client)' "$out/$(basename "$path").dynamic"; then
+            echo "FAIL $path links a GUI library" >&2
+            exit 1
+        fi
         ldd "$path" >"$out/$(basename "$path").ldd"
-        ! grep -q 'not found' "$out/$(basename "$path").ldd"
+        if grep -q 'not found' "$out/$(basename "$path").ldd"; then
+            echo "FAIL $path has missing shared library dependencies" >&2
+            exit 1
+        fi
     fi
 done < <(pacman -Qlq libinput-tools)
 # The library is LOCachy's (pkgbuilds/libinput: the raised epoch) of the tools'

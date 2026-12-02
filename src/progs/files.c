@@ -33,10 +33,10 @@
  * wheel scrolls; the toolbar, the path, the places, the tabs and the buttons
  * click.
  *
- * A container's request (FILES_REQUEST, from locachy-bar) shows a folder,
- * its newest file selected, or a file's folder with it selected. A request
- * for home to run one of its programs (files_program_request) is home's:
- * the file manager leaves it, and goes back to home's list for it.
+ * files_view_at shows a folder (files-main's argument), its newest file
+ * selected, or a file's folder with it selected. A request for home to run
+ * one of its programs (files_program_request) is home's: the file manager
+ * leaves it, and goes back to home's list for it.
  *
  * files_pick is the same browser for choosing one file of a type (settings:
  * the wallpaper): Enter on such a file chooses it; nothing is changed there.
@@ -78,6 +78,9 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "exec.h"
+#include "own-tor.h"
+#include "sandbox.h"
 #include "archive-proto.h"
 #include "clipboard.h"
 #include "wayland-data.h"
@@ -262,6 +265,14 @@ struct cloud_mount {
 static struct cloud_mount clouds[32];
 static int nclouds;
 static struct {
+    int seen, exists;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtim;
+} cloud_status_stat;
+static void rebuild_places(void);
+static struct {
     pid_t pid;
     int fd, stage, top, hidden;
     unsigned pass; /* the reload_all that began this read; 0: none */
@@ -437,6 +448,8 @@ static void cloud_discover(void)
 {
     draw_invalidate();
     nclouds = 0;
+    cloud_status_stat.seen = 1;
+    cloud_status_stat.exists = 0;
     int fd = open(CLOUD_STATUS, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
     if (fd < 0) return;
@@ -445,16 +458,19 @@ static void cloud_discover(void)
         close(fd);
         return;
     }
+    cloud_status_stat.exists = 1;
+    cloud_status_stat.dev = st.st_dev;
+    cloud_status_stat.ino = st.st_ino;
+    cloud_status_stat.size = st.st_size;
+    cloud_status_stat.mtim = st.st_mtim;
     FILE *in = fdopen(fd, "r");
     if (!in) { close(fd); return; }
     char line[PATH_MAX + 512], drives[PATH_MAX];
     if (join(drives, sizeof drives, home, "Drives") < 0) { fclose(in); return; }
     while (fgets(line, sizeof line, in) && nclouds < 32) {
         /* name, path, state, last success, and a reason category */
-        char *fields[5], *save = NULL;
-        int n = 0;
-        line[strcspn(line, "\r\n")] = '\0';
-        for (char *s = strtok_r(line, "\t", &save); s && n < 5; s = strtok_r(NULL, "\t", &save)) fields[n++] = s;
+        char *fields[5];
+        int n = base_split_tsv(line, fields, 5);
         if (n < 4 || !fields[0][0] || strpbrk(fields[0], "/\\") || !strcmp(fields[0], ".") || !strcmp(fields[0], "..")) continue;
         char expected[PATH_MAX];
         if (join(expected, sizeof expected, drives, fields[0]) < 0 || strcmp(expected, fields[1])) continue;
@@ -465,6 +481,24 @@ static void cloud_discover(void)
         snprintf(c->reason, sizeof c->reason, "%.31s", n > 4 ? fields[4] : "");
     }
     fclose(in);
+}
+
+/* Re-read CLOUD_STATUS when its metadata changes (e.g. connecting -> online or
+ * failed while idle); returns 1 when the sidebar or cloud list changed. */
+static int cloud_status_refresh(void)
+{
+    struct stat st;
+    int exists = lstat(CLOUD_STATUS, &st) == 0 && S_ISREG(st.st_mode) &&
+                 st.st_uid == geteuid() && !(st.st_mode & 022);
+    if (cloud_status_stat.seen && exists == cloud_status_stat.exists &&
+        (!exists || (st.st_dev == cloud_status_stat.dev && st.st_ino == cloud_status_stat.ino &&
+                     st.st_size == cloud_status_stat.size &&
+                     st.st_mtim.tv_sec == cloud_status_stat.mtim.tv_sec &&
+                     st.st_mtim.tv_nsec == cloud_status_stat.mtim.tv_nsec))) {
+        return 0;
+    }
+    rebuild_places(); /* the places and the cloud list, read again by cloud_discover */
+    return 1;
 }
 
 static const struct cloud_mount *cloud_at(const char *path)
@@ -483,103 +517,6 @@ static const char *cloud_state(const struct cloud_mount *c)
            !strcmp(c->state, "refreshing") ? _("refreshing") : !strcmp(c->state, "unmounted") ? _("unmounted") : _("needs attention");
 }
 
-static size_t utf_prev(const char *s, size_t p)
-{
-    if (p) do { p--; } while (p && ((unsigned char)s[p] & 0xC0) == 0x80);
-    return p;
-}
-
-static size_t utf_next(const char *s, size_t p)
-{
-    if (s[p]) do { p++; } while (s[p] && ((unsigned char)s[p] & 0xC0) == 0x80);
-    return p;
-}
-
-static uint32_t utf_at(const char *s, size_t i, size_t next)
-{
-    unsigned char b = (unsigned char)s[i];
-    uint32_t cp = next - i == 1 ? b : b & (0x3Fu >> (next - i - 1));
-    for (size_t k = i + 1; k < next; k++) cp = cp << 6 | ((unsigned char)s[k] & 63);
-    return cp;
-}
-
-static int utf_cells(const char *s, size_t from, size_t to)
-{
-    int cells = 0;
-    for (size_t i = from; i < to && s[i];) {
-        size_t next = utf_next(s, i);
-        cells += screen_char_cells(utf_at(s, i, next));
-        i = next;
-    }
-    return cells;
-}
-
-/* The bytes of the longest start of s within cells. */
-static size_t utf_fit(const char *s, int cells)
-{
-    size_t i = 0;
-    int used = 0;
-    while (s[i]) {
-        size_t next = utf_next(s, i);
-        int w = screen_char_cells(utf_at(s, i, next));
-        if (used + w > cells) break;
-        used += w;
-        i = next;
-    }
-    return i;
-}
-
-/* s in at most cells, ending in an ellipsis if it was cut. */
-static void fit(char *out, size_t size, const char *s, int cells)
-{
-    if (cells <= 0) {
-        out[0] = '\0';
-    } else if (utf_cells(s, 0, strlen(s)) <= cells) {
-        snprintf(out, size, "%s", s);
-    } else {
-        snprintf(out, size, "%.*s\xe2\x80\xa6", (int)utf_fit(s, cells - 1), s);
-    }
-}
-
-/* s padded with spaces to cells (or cut to them). */
-static void pad(char *out, size_t size, const char *s, int cells)
-{
-    fit(out, size, s, cells);
-    size_t len = strlen(out);
-    int w = utf_cells(out, 0, len);
-    while (w < cells && len + 1 < size) {
-        out[len++] = ' ';
-        w++;
-    }
-    out[len] = '\0';
-}
-
-/* Natural file name comparison (a2 before a10), optionally case-sensitive. */
-static int natural_cmp(const char *a, const char *b, int case_sens)
-{
-    while (*a && *b) {
-        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-            const char *x = a, *y = b;
-            while (*x == '0') x++;
-            while (*y == '0') y++;
-            size_t nx = 0, ny = 0;
-            while (isdigit((unsigned char)x[nx])) nx++;
-            while (isdigit((unsigned char)y[ny])) ny++;
-            if (nx != ny) return nx < ny ? -1 : 1;
-            int c = strncmp(x, y, nx);
-            if (c) return c;
-            a = x + nx;
-            b = y + ny;
-            continue;
-        }
-        int ca = case_sens ? (unsigned char)*a : tolower((unsigned char)*a);
-        int cb = case_sens ? (unsigned char)*b : tolower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        a++;
-        b++;
-    }
-    return (unsigned char)*a - (unsigned char)*b;
-}
 
 static void mode_string(mode_t m, char *out)
 {
@@ -591,59 +528,33 @@ static void mode_string(mode_t m, char *out)
     out[10] = '\0';
 }
 
-static const char *uid_name(uid_t uid)
+/* A user's (group: a group's) name, or its number; the last 16 of each kept. */
+static const char *id_name(unsigned int id, int group)
 {
-    static struct { uid_t id; int set; char name[32]; } cache[16];
-    static int next;
+    static struct { unsigned int id; int set; char name[32]; } cache[2][16];
+    static int next[2];
     for (int i = 0; i < 16; i++) {
-        if (cache[i].set && cache[i].id == uid) return cache[i].name;
+        if (cache[group][i].set && cache[group][i].id == id) return cache[group][i].name;
     }
-    struct passwd *pw = getpwuid(uid);
-    int slot = next++ % 16;
-    cache[slot].id = uid;
-    cache[slot].set = 1;
-    if (pw && pw->pw_name && pw->pw_name[0]) {
-        snprintf(cache[slot].name, sizeof cache[slot].name, "%.31s", pw->pw_name);
+    struct passwd *pw = group ? NULL : getpwuid((uid_t)id);
+    struct group *gr = group ? getgrgid((gid_t)id) : NULL;
+    const char *name = pw ? pw->pw_name : gr ? gr->gr_name : NULL;
+    int slot = next[group]++ % 16;
+    cache[group][slot].id = id;
+    cache[group][slot].set = 1;
+    if (name && name[0]) {
+        snprintf(cache[group][slot].name, sizeof cache[group][slot].name, "%.31s", name);
     } else {
-        snprintf(cache[slot].name, sizeof cache[slot].name, "%u", (unsigned)uid);
+        snprintf(cache[group][slot].name, sizeof cache[group][slot].name, "%u", id);
     }
-    return cache[slot].name;
+    return cache[group][slot].name;
 }
-
-static const char *gid_name(gid_t gid)
-{
-    static struct { gid_t id; int set; char name[32]; } cache[16];
-    static int next;
-    for (int i = 0; i < 16; i++) {
-        if (cache[i].set && cache[i].id == gid) return cache[i].name;
-    }
-    struct group *gr = getgrgid(gid);
-    int slot = next++ % 16;
-    cache[slot].id = gid;
-    cache[slot].set = 1;
-    if (gr && gr->gr_name && gr->gr_name[0]) {
-        snprintf(cache[slot].name, sizeof cache[slot].name, "%.31s", gr->gr_name);
-    } else {
-        snprintf(cache[slot].name, sizeof cache[slot].name, "%u", (unsigned)gid);
-    }
-    return cache[slot].name;
-}
+#define uid_name(uid) id_name((unsigned int)(uid), 0)
+#define gid_name(gid) id_name((unsigned int)(gid), 1)
 
 static void owner_string(const struct file *f, char *out, size_t size)
 {
     snprintf(out, size, "%.20s:%.20s", uid_name(f->uid), gid_name(f->gid));
-}
-
-static void human(long long n, char *out, size_t size)
-{
-    const char *unit[] = { "B", "KiB", "MiB", "GiB", "TiB" };
-    double v = (double)n;
-    int u = 0;
-    while (v >= 1024 && u < 4) {
-        v /= 1024;
-        u++;
-    }
-    snprintf(out, size, u ? "%.1f %s" : "%.0f %s", v, unit[u]);
 }
 
 static int remove_one(const char *path, const struct stat *st, int flag, struct FTW *ftw)
@@ -697,7 +608,7 @@ static void question_draw(const char *line, int stay)
     const char *yes_label = _("Y: yes"), *no_label = _("N: no"), *stay_label = _("Esc: stay");
     int buttons = ui_cells(yes_label) + ui_cells(no_label) + 5 + (stay ? ui_cells(stay_label) + 3 : 0);
     char shown[600];
-    fit(shown, sizeof shown, line, cols - buttons - 2);
+    ui_fit(shown, sizeof shown, line, cols - buttons - 2, 0);
     ui_hits_clear();
     screen_fill(0, row, cols, 1, BG);
     screen_text(1, row, shown, ERROR, BG);
@@ -716,7 +627,7 @@ static int question_click(int stay)
     return 0;
 }
 
-static double copy_clock(void)
+static double mono_now(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -742,7 +653,7 @@ static void copy_begin(int moving)
     memset(&copying, 0, sizeof copying);
     copying.active = 1;
     copying.moving = moving;
-    copying.shown = copying.drawn = copy_clock();
+    copying.shown = copying.drawn = mono_now();
     copy_terminated = 0;
     if (copy_wake[0] < 0 && pipe2(copy_wake, O_CLOEXEC | O_NONBLOCK) < 0) {
         copy_wake[0] = copy_wake[1] = -1;
@@ -774,8 +685,8 @@ static int copy_end(void)
 static void copy_show(void)
 {
     char done[32], total[32];
-    human(copying.done, done, sizeof done);
-    human(copying.total, total, sizeof total);
+    text_human_size(copying.done, done, sizeof done);
+    text_human_size(copying.total, total, sizeof total);
     /* TRANSLATORS: %s are a file name, the bytes copied and the bytes in all; Esc is the key. */
     report(0, copying.moving ? _("Moving %s: %s of %s. Esc: stop.") : _("Copying %s: %s of %s. Esc: stop."),
            copying.name, done, total);
@@ -836,7 +747,7 @@ static int copy_tick(void)
     if (copying.stop != COPY_GOING || !copying.active) {
         return copying.stop != COPY_GOING ? -1 : 0;
     }
-    double now = copy_clock();
+    double now = mono_now();
     if (now - copying.shown < copy_tick_interval) {
         return 0;
     }
@@ -1214,35 +1125,49 @@ static int topdir_trash(const char *top, dev_t dev, char *out, size_t size)
     return snprintf(out, size, "%s/.Trash-%d", top, USER) < (int)size && trash_ready(out, dev) == 0 ? 0 : -1;
 }
 
-/* Path= as the specification escapes it (RFC 2396: all but the unreserved
- * characters and /). */
+/* Percent-encode a path (RFC 3986 / RFC 8089 unreserved characters plus /). */
 static void url_escape(const char *s, char *out, size_t size)
 {
+    static const char hex[] = "0123456789ABCDEF";
     size_t n = 0;
     for (; *s && n + 4 < size; s++) {
         unsigned char c = (unsigned char)*s;
-        if (isalnum(c) || strchr("-_.!~*'()/", c)) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '-' || c == '.' || c == '_' || c == '~') {
             out[n++] = (char)c;
         } else {
-            n += (size_t)snprintf(out + n, size - n, "%%%02X", c);
+            out[n++] = '%';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 15];
         }
     }
-    out[n] = '\0';
+    if (size) out[n] = '\0';
 }
 
-static void url_unescape(const char *s, char *out, size_t size)
+/* Decode percent-escapes into out; returns -1 on %00 (embedded NUL) or truncation. */
+static int url_unescape(const char *s, char *out, size_t size)
 {
     size_t n = 0;
-    for (; *s && n + 1 < size; s++) {
+    for (; *s; s++) {
+        if (n + 1 >= size) {
+            if (size) out[0] = '\0';
+            return -1;
+        }
         if (s[0] == '%' && isxdigit((unsigned char)s[1]) && isxdigit((unsigned char)s[2])) {
             char hex[3] = { s[1], s[2], 0 };
-            out[n++] = (char)strtol(hex, NULL, 16);
+            unsigned char b = (unsigned char)strtol(hex, NULL, 16);
+            if (b == 0) {
+                out[0] = '\0';
+                return -1;
+            }
+            out[n++] = (char)b;
             s += 2;
         } else {
             out[n++] = *s;
         }
     }
-    out[n] = '\0';
+    if (size) out[n] = '\0';
+    return 0;
 }
 
 /* NAME, then NAME.2.EXT, NAME.3.EXT... (as GIO names them). */
@@ -1362,7 +1287,7 @@ static int trash_info(const char *root, const char *info, char *origin, size_t s
         if (strcmp(line, "[Trash Info]") == 0) {
             head = 1;
         } else if (head && strncmp(line, "Path=", 5) == 0) {
-            url_unescape(line + 5, path, sizeof path);
+            if (url_unescape(line + 5, path, sizeof path) < 0) path[0] = '\0';
         } else if (head && strncmp(line, "DeletionDate=", 13) == 0) {
             struct tm tm = { 0 };
             if (sscanf(line + 13, "%d-%d-%dT%d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour,
@@ -1761,13 +1686,6 @@ static const char *selected_name(const struct pane *p)
     return p->nlist ? p->list[p->sel].name : "";
 }
 
-static double cloud_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
 static void cloud_cancel(void)
 {
     if (!cloud_job.pid) return;
@@ -1816,7 +1734,7 @@ static int cloud_begin(struct pane *p, int stage)
         int null = open("/dev/null", O_RDWR);
         if (setsid() < 0 || null < 0 || dup2(null, 0) < 0 || dup2(fd, 1) < 0 || dup2(null, 2) < 0 ||
             close_range(3, ~0u, 0) < 0 || sigprocmask(SIG_SETMASK, &none, NULL) < 0) _exit(127);
-        if (root && (unshare(CLONE_NEWNET) < 0 || setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0)) _exit(127);
+        if (root && (unshare(CLONE_NEWNET) < 0 || base_sandbox_drop(uid, gid, 0) < 0)) _exit(127);
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) _exit(127);
         execve(stage == CLOUD_READ ? CLOUD_LIST : CLOUD_CLIENT,
                stage == CLOUD_READ ? read_args : control_args, env);
@@ -1829,7 +1747,7 @@ static int cloud_begin(struct pane *p, int stage)
     cloud_job.top = p->top;
     cloud_job.hidden = hidden;
     cloud_job.pass = pass;
-    cloud_job.deadline = cloud_now() + 40;
+    cloud_job.deadline = mono_now() + 40;
     snprintf(cloud_job.path, sizeof cloud_job.path, "%s", p->cwd);
     snprintf(cloud_job.keep, sizeof cloud_job.keep, "%s", selected_name(p));
     if (!pass) {
@@ -1854,7 +1772,7 @@ static void cloud_tick(void)
     int status;
     pid_t done = waitpid(cloud_job.pid, &status, WNOHANG);
     if (done == 0) {
-        if (cloud_now() < cloud_job.deadline) return;
+        if (mono_now() < cloud_job.deadline) return;
         cloud_cancel();
         report(1, _("Cloud drive timed out; the previous list is kept."));
         cloud_dirty = 1;
@@ -2624,27 +2542,54 @@ static void drop(struct pane *from, const int *idx, int n, const char *dir, int 
     reload_all();
 }
 
+static void create_in_cwd(const char *question, const char *initial, int select_all, int undo_kind,
+                          int (*op)(const char *path, const void *arg), const void *arg,
+                          const char *ok_fmt, const char *err_fmt)
+{
+    const char *name = prompt(question, initial, select_all);
+    if (!name || !name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) return;
+    char path[PATH_MAX], keep[256];
+    snprintf(keep, sizeof keep, "%s", name);
+    as_user(1);
+    int ok = join(path, sizeof path, P->cwd, keep) == 0 && op(path, arg) == 0;
+    as_user(0);
+    if (ok) {
+        struct undo *u = undo_begin(undo_kind);
+        undo_add(u, NULL, path, NULL);
+        undo_end(u);
+    }
+    report(!ok, ok ? ok_fmt : err_fmt, keep);
+    load_dir(keep);
+}
+
+static int op_mkdir_entry(const char *path, const void *arg)
+{
+    (void)arg;
+    return mkdir(path, 0755);
+}
+
+static int op_create_empty(const char *path, const void *arg)
+{
+    (void)arg;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+}
+
+static int op_create_symlink(const char *path, const void *arg)
+{
+    return symlink((const char *)arg, path);
+}
+
 static void new_folder(void)
 {
     if (is_trash(P)) {
         report(1, _("No folder is made in the Trash."));
         return;
     }
-    const char *name = prompt(_("New folder:"), NULL, 0);
-    if (name && name[0] && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, "..")) {
-        char path[PATH_MAX], keep[256];
-        snprintf(keep, sizeof keep, "%s", name);
-        as_user(1);
-        int ok = join(path, sizeof path, P->cwd, keep) == 0 && mkdir(path, 0755) == 0;
-        as_user(0);
-        if (ok) {
-            struct undo *u = undo_begin(UNDO_MKDIR);
-            undo_add(u, NULL, path, NULL);
-            undo_end(u);
-        }
-        report(!ok, ok ? _("Made %s.") : _("Cannot make %s."), keep);
-        load_dir(keep);
-    }
+    create_in_cwd(_("New folder:"), NULL, 0, UNDO_MKDIR, op_mkdir_entry, NULL,
+                  _("Made %s."), _("Cannot make %s."));
 }
 
 static void rename_selected(void)
@@ -2686,23 +2631,8 @@ static void new_empty_file(void)
         report(1, _("No file is created here."));
         return;
     }
-    const char *name = prompt(_("New empty file:"), NULL, 0);
-    if (name && name[0] && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, "..")) {
-        char path[PATH_MAX], keep[256];
-        snprintf(keep, sizeof keep, "%s", name);
-        as_user(1);
-        int fd = join(path, sizeof path, P->cwd, keep) == 0 ?
-                 open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644) : -1;
-        if (fd >= 0) close(fd);
-        as_user(0);
-        if (fd >= 0) {
-            struct undo *u = undo_begin(UNDO_CREATE);
-            undo_add(u, NULL, path, NULL);
-            undo_end(u);
-        }
-        report(fd < 0, fd >= 0 ? _("Created %s (Ctrl+Z to undo).") : _("Cannot create %s."), keep);
-        load_dir(keep);
-    }
+    create_in_cwd(_("New empty file:"), NULL, 0, UNDO_CREATE, op_create_empty, NULL,
+                  _("Created %s (Ctrl+Z to undo)."), _("Cannot create %s."));
 }
 
 static void create_symlink(void)
@@ -2715,21 +2645,8 @@ static void create_symlink(void)
         return;
     }
     snprintf(def_name, sizeof def_name, "%.240s.link", P->list[P->sel].name);
-    const char *name = prompt(_("Symbolic link name:"), def_name, 1);
-    if (name && name[0] && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, "..")) {
-        char linkp[PATH_MAX], keep[256];
-        snprintf(keep, sizeof keep, "%s", name);
-        as_user(1);
-        int ok = join(linkp, sizeof linkp, P->cwd, keep) == 0 && symlink(target, linkp) == 0;
-        as_user(0);
-        if (ok) {
-            struct undo *u = undo_begin(UNDO_CREATE);
-            undo_add(u, NULL, linkp, NULL);
-            undo_end(u);
-        }
-        report(!ok, ok ? _("Created link %s (Ctrl+Z to undo).") : _("Cannot create link %s."), keep);
-        load_dir(keep);
-    }
+    create_in_cwd(_("Symbolic link name:"), def_name, 1, UNDO_CREATE, op_create_symlink, target,
+                  _("Created link %s (Ctrl+Z to undo)."), _("Cannot create link %s."));
 }
 
 static void duplicate_selected(void)
@@ -2790,14 +2707,18 @@ static void invert_selection(void)
 static void open_terminal_here(void)
 {
     const char *dir = is_search(P) && P->search_root[0] ? P->search_root : is_trash(P) ? home : P->cwd;
-    char why[256] = "";
-    char *argv[] = {
-        "/usr/local/bin/term", "/bin/sh", "-c",
-        "cd -- \"$1\" 2>/dev/null || true; exec /bin/bash -l", "sh", (char *)dir, NULL
-    };
+    char why[256] = "", spec[512];
+    char *argv[16];
+    /* The configured terminal (rc.conf program_term: the user's shell, as the
+     * user), given this folder; never a shell of files' own. */
+    if (open_program(OPEN_PROGRAM "term", dir, spec, sizeof spec, argv, 16) == 0) {
+        report(1, _("No terminal is configured (program_term in rc.conf)."));
+        return;
+    }
     if (in_window()) {
+        /* A window takes no folder (seat takes no target for term): it starts in home. */
         if (seat_window("term", "", why, sizeof why) == 0) {
-            report(0, _("Opened with %s in a window."), "term");
+            report(0, _("Opened with %s in a window (a window cannot take a folder: it starts in home)."), "term");
         } else {
             report(1, _("Cannot open a %s window: %.400s"), "term", why);
         }
@@ -2805,9 +2726,10 @@ static void open_terminal_here(void)
     }
     draw_invalidate();
     base_open(argv, why, sizeof why);
-    /* "shown": on one of several screens, home keeping the others. */
+    /* "shown": on one of several screens, home keeping the others; "back":
+     * the terminal is still open behind home; "ended": it exited. */
     if (!program_ran(why)) report(1, _("%s could not be started (%s)."), "term", why);
-    else if (strncmp(why, "shown ", 6) == 0) report(0, _("Opened with %s."), "term");
+    else if (strncmp(why, "shown ", 6) == 0 || strncmp(why, "back ", 5) == 0) report(0, _("Opened with %s."), "term");
     else report(0, _("Terminal closed (%s)."), base_name(dir));
 }
 
@@ -2910,8 +2832,7 @@ static void rebuild_places(void)
         if (sp) *sp = '\0';
         if (strncmp(line, "file://", 7) != 0) continue;
         char dec[PATH_MAX];
-        url_unescape(line + 7, dec, sizeof dec);
-        if (dec[0] != '/') continue;
+        if (url_unescape(line + 7, dec, sizeof dec) < 0 || dec[0] != '/') continue;
         int dup = 0;
         for (int i = 0; i < nplaces; i++) {
             if (strcmp(places[i], dec) == 0) { dup = 1; break; }
@@ -2967,8 +2888,7 @@ static void toggle_bookmark(void)
         size_t ulen = strcspn(line, " \r\n");
         if (ulen < sizeof uri) {
             memcpy(uri, line, ulen); uri[ulen] = '\0';
-            if (strncmp(uri, "file://", 7) == 0) {
-                url_unescape(uri + 7, dec, sizeof dec);
+            if (strncmp(uri, "file://", 7) == 0 && url_unescape(uri + 7, dec, sizeof dec) == 0) {
                 if (strcmp(dec, P->cwd) == 0) { removed = 1; continue; }
             }
         }
@@ -3031,13 +2951,12 @@ static void drag_stop(void);
 
 static int native_outputs(void)
 {
-    return screen_is_extended && screen_is_extended() && screen_output_count && screen_output_select &&
-           screen_output_get;
+    return screen_is_extended();
 }
 
 static int output_current(void)
 {
-    return native_outputs() && screen_output_current ? screen_output_current() : 0;
+    return native_outputs() ? screen_output_current() : 0;
 }
 
 static void select_output(int output)
@@ -3315,13 +3234,13 @@ static void draw_details_header(const struct pane *p, int which, int col, int ro
     char buf[256], label[128], cut[64];
     screen_fill(col, row, cols, 1, BAR_BG);
     snprintf(label, sizeof label, "  %s%s", _("Name"), sk == SORT_NAME ? arrow : "");
-    pad(buf, sizeof buf, label, dc->name_w + 3);
+    ui_fit(buf, sizeof buf, label, dc->name_w + 3, 1);
     screen_text(col, row, buf, sk == SORT_NAME ? ACCENT_TEXT : FG, BAR_BG);
     ui_hit(col, row, dc->name_w + 3, 1, base + SORT_NAME);
     int c = col + dc->name_w + 3;
     if (dc->size_w && c + dc->size_w <= col + cols) {
         snprintf(label, sizeof label, "%s%s", _("Size"), sk == SORT_SIZE ? arrow : "");
-        fit(cut, sizeof cut, label, 10);
+        ui_fit(cut, sizeof cut, label, 10, 0);
         int pad_left = clampi(10 - ui_cells(cut), 0, 10);
         snprintf(buf, sizeof buf, "%*s%.40s  ", pad_left, "", cut);
         screen_text(c, row, buf, sk == SORT_SIZE ? ACCENT_TEXT : FG, BAR_BG);
@@ -3331,28 +3250,28 @@ static void draw_details_header(const struct pane *p, int which, int col, int ro
     if (dc->mtime_w && c + dc->mtime_w <= col + cols) {
         int dkey = trash ? SORT_DELETED : SORT_MTIME;
         snprintf(label, sizeof label, "%s%s", trash ? _("Deleted") : _("Modified"), sk == dkey ? arrow : "");
-        pad(buf, sizeof buf, label, dc->mtime_w);
+        ui_fit(buf, sizeof buf, label, dc->mtime_w, 1);
         screen_text(c, row, buf, sk == dkey ? ACCENT_TEXT : FG, BAR_BG);
         ui_hit(c, row, dc->mtime_w, 1, base + SORT_MTIME);
         c += dc->mtime_w;
     }
     if (dc->ext_w && c + dc->ext_w <= col + cols) {
         snprintf(label, sizeof label, " %s%s", _("Ext"), sk == SORT_EXT ? arrow : "");
-        pad(buf, sizeof buf, label, dc->ext_w);
+        ui_fit(buf, sizeof buf, label, dc->ext_w, 1);
         screen_text(c, row, buf, sk == SORT_EXT ? ACCENT_TEXT : FG, BAR_BG);
         ui_hit(c, row, dc->ext_w, 1, base + SORT_EXT);
         c += dc->ext_w;
     }
     if (dc->perm_w && c + dc->perm_w <= col + cols) {
         snprintf(label, sizeof label, " %s%s", _("Perms"), sk == SORT_PERM ? arrow : "");
-        pad(buf, sizeof buf, label, dc->perm_w);
+        ui_fit(buf, sizeof buf, label, dc->perm_w, 1);
         screen_text(c, row, buf, sk == SORT_PERM ? ACCENT_TEXT : FG, BAR_BG);
         ui_hit(c, row, dc->perm_w, 1, base + SORT_PERM);
         c += dc->perm_w;
     }
     if (dc->owner_w && c + dc->owner_w <= col + cols) {
         snprintf(label, sizeof label, " %s%s", _("Owner"), sk == SORT_OWNER ? arrow : "");
-        pad(buf, sizeof buf, label, dc->owner_w);
+        ui_fit(buf, sizeof buf, label, dc->owner_w, 1);
         screen_text(c, row, buf, sk == SORT_OWNER ? ACCENT_TEXT : FG, BAR_BG);
         ui_hit(c, row, dc->owner_w, 1, base + SORT_OWNER);
         c += dc->owner_w;
@@ -3361,7 +3280,7 @@ static void draw_details_header(const struct pane *p, int which, int col, int ro
         int tkey = (trash || search) ? SORT_ORIGIN : SORT_TYPE;
         const char *tname = trash ? _("Original Location") : search ? _("Location") : _("Type");
         snprintf(label, sizeof label, "%s%s", tname, sk == tkey ? arrow : "");
-        pad(buf, sizeof buf, label, dc->type_w);
+        ui_fit(buf, sizeof buf, label, dc->type_w, 1);
         screen_text(c + 2, row, buf, sk == tkey ? ACCENT_TEXT : FG, BAR_BG);
         ui_hit(c + 2, row, dc->type_w, 1, base + SORT_TYPE);
     }
@@ -3390,7 +3309,7 @@ static void compact_sub(struct pane *p, int i, char *out, size_t size)
     if (f->dir) {
         format_dir_items(dir_items(p, f, i), out, size);
     } else {
-        human(f->size, out, size);
+        text_human_size(f->size, out, size);
     }
 }
 
@@ -3411,7 +3330,7 @@ static void item_box(struct pane *p, int cols, int gc, int tc, int tr, int vr, c
         *cy = *ty;
         *cw = tc - 2 * pad_x;
         int icon_rows = tr > 3 ? tr - 3 : 1;
-        size_t split = utf_fit(label, *cw);
+        size_t split = ui_cut(label, *cw, (size_t)-1);
         int label_rows = label[split] && icon_rows + 2 <= tr - 1 ? 2 : 1;
         *ch = icon_rows + label_rows;
     } else if (p->view == VIEW_COMPACT) {
@@ -3422,13 +3341,13 @@ static void item_box(struct pane *p, int cols, int gc, int tc, int tr, int vr, c
         *cy = *ty;
         *ch = tr;
         int max_lbl = tc > 6 ? tc - 5 : (tc > 3 ? tc - 3 : 1);
-        fit(cut, sizeof cut, label, max_lbl);
-        int w = utf_cells(cut, 0, strlen(cut));
+        ui_fit(cut, sizeof cut, label, max_lbl, 0);
+        int w = ui_cells(cut);
         if (tr > 1) {
             char sub[32], scut[32];
             compact_sub(p, i, sub, sizeof sub);
-            fit(scut, sizeof scut, sub, max_lbl);
-            int sw = utf_cells(scut, 0, strlen(scut));
+            ui_fit(scut, sizeof scut, sub, max_lbl, 0);
+            int sw = ui_cells(scut);
             if (sw > w) w = sw;
             if (sub_out && sub_size > 0) snprintf(sub_out, sub_size, "%s", scut);
         }
@@ -3440,8 +3359,8 @@ static void item_box(struct pane *p, int cols, int gc, int tc, int tr, int vr, c
         *cx = 0;
         *cy = *ty;
         *ch = tr;
-        fit(cut, sizeof cut, label, dc->name_w);
-        int w = utf_cells(cut, 0, strlen(cut));
+        ui_fit(cut, sizeof cut, label, dc->name_w, 0);
+        int w = ui_cells(cut);
         *cw = clampi(3 + w + 1, 4 < cols ? 4 : cols, cols);
     }
 }
@@ -3466,18 +3385,18 @@ static void draw_item(struct pane *p, int which, int i, int active, uint32_t pan
         int icon_rows = tr > 3 ? tr - 3 : 1;
         screen_fill(scx, scy, cw, ch, bg);
         draw_icon(scx, scy, cw, icon_rows, f, bg, on);
-        size_t split = utf_fit(label, cw);
+        size_t split = ui_cut(label, cw, (size_t)-1);
         if (ch - icon_rows <= 1) {
-            fit(cut, sizeof cut, label, cw);
-            int w = utf_cells(cut, 0, strlen(cut));
+            ui_fit(cut, sizeof cut, label, cw, 0);
+            int w = ui_cells(cut);
             screen_text(scx + (cw - w) / 2, scy + icon_rows, cut, fg, bg);
         } else {
             char first[300];
             snprintf(first, sizeof first, "%.*s", (int)split, label);
-            int w1 = utf_cells(first, 0, strlen(first));
+            int w1 = ui_cells(first);
             screen_text(scx + (cw - w1) / 2, scy + icon_rows, first, fg, bg);
-            fit(cut, sizeof cut, label + split, cw);
-            int w2 = utf_cells(cut, 0, strlen(cut));
+            ui_fit(cut, sizeof cut, label + split, cw, 0);
+            int w2 = ui_cells(cut);
             screen_text(scx + (cw - w2) / 2, scy + icon_rows + 1, cut, fg, bg);
         }
         if (!active && i == p->sel) {
@@ -3488,7 +3407,7 @@ static void draw_item(struct pane *p, int which, int i, int active, uint32_t pan
         screen_fill(scx, scy, cw, ch, bg);
         draw_icon(scx, scy, 2 < cw ? 2 : cw, tr, f, bg, on);
         char mark = f->marked ? '*' : f->link ? '@' : ' ';
-        fit(cut, sizeof cut, label, max_lbl);
+        ui_fit(cut, sizeof cut, label, max_lbl, 0);
         snprintf(line, sizeof line, "%c %s", mark, cut);
         screen_text(scx + 2, scy, line, fg, bg);
         if (tr > 1) {
@@ -3499,16 +3418,16 @@ static void draw_item(struct pane *p, int which, int i, int active, uint32_t pan
         }
     } else {
         screen_fill(ix, iy, cols, tr, bg);
-        pad(cut, sizeof cut, label, dc->name_w);
+        ui_fit(cut, sizeof cut, label, dc->name_w, 1);
         size_t len = (size_t)snprintf(line, sizeof line, "%c %s", f->marked ? '*' : ' ', cut);
         if (dc->size_w) {
             char size[32] = "", sfit[32];
             if (f->dir) {
                 format_dir_items(dir_items(p, f, i), size, sizeof size);
             } else {
-                human(f->size, size, sizeof size);
+                text_human_size(f->size, size, sizeof size);
             }
-            fit(sfit, sizeof sfit, size, 10);
+            ui_fit(sfit, sizeof sfit, size, 10, 0);
             int pl = clampi(10 - ui_cells(sfit), 0, 10);
             len += (size_t)snprintf(line + len, sizeof line - len, " %*s%s ", pl, "", sfit);
         }
@@ -3516,24 +3435,24 @@ static void draw_item(struct pane *p, int which, int i, int active, uint32_t pan
             char date[24] = "", dpad[32];
             time_t when = is_trash(p) && f->deleted ? f->deleted : f->mtime;
             strftime(date, sizeof date, "%Y-%m-%d %H:%M", localtime(&when));
-            pad(dpad, sizeof dpad, date, dc->mtime_w);
+            ui_fit(dpad, sizeof dpad, date, dc->mtime_w, 1);
             len += (size_t)snprintf(line + len, sizeof line - len, "%s", dpad);
         }
         if (dc->ext_w) {
             char epad[24];
-            pad(epad, sizeof epad, file_ext(f), dc->ext_w - 1);
+            ui_fit(epad, sizeof epad, file_ext(f), dc->ext_w - 1, 1);
             len += (size_t)snprintf(line + len, sizeof line - len, " %s", epad);
         }
         if (dc->perm_w) {
             char perm[16], ppad[24];
             mode_string(f->mode, perm);
-            pad(ppad, sizeof ppad, perm, dc->perm_w - 1);
+            ui_fit(ppad, sizeof ppad, perm, dc->perm_w - 1, 1);
             len += (size_t)snprintf(line + len, sizeof line - len, " %s", ppad);
         }
         if (dc->owner_w) {
             char own[64], opad[32];
             owner_string(f, own, sizeof own);
-            pad(opad, sizeof opad, own, dc->owner_w - 1);
+            ui_fit(opad, sizeof opad, own, dc->owner_w - 1, 1);
             len += (size_t)snprintf(line + len, sizeof line - len, " %s", opad);
         }
         if (dc->type_w > 0) {
@@ -3547,7 +3466,7 @@ static void draw_item(struct pane *p, int which, int i, int active, uint32_t pan
             } else {
                 t = item_type(p, i);
             }
-            pad(tpad, sizeof tpad, t, dc->type_w);
+            ui_fit(tpad, sizeof tpad, t, dc->type_w, 1);
             snprintf(line + len, sizeof line - len, "  %s", tpad);
         }
         screen_text(ix + 1, iy, line, fg, bg);
@@ -3557,7 +3476,7 @@ static void draw_item(struct pane *p, int which, int i, int active, uint32_t pan
             if (is_trash(p) && f->origin) sub = f->origin;
             else if (is_search(p)) { relative_search_dir(p, f, rel, sizeof rel); sub = rel; }
             else sub = item_type(p, i);
-            fit(cut, sizeof cut, sub, cols - 4);
+            ui_fit(cut, sizeof cut, sub, cols - 4, 0);
             screen_text(ix + 3, iy + 1, cut, on ? ON_ACCENT : DIM, bg);
         }
         if (!active && i == p->sel) {
@@ -3648,13 +3567,13 @@ static void draw_toolbar(void)
     /* TRANSLATORS: Ctrl+V is the key; keep it. */
     snprintf(raw, sizeof raw, "%s%s%s%s%s", prefix, cwd, P->filter[0] ? _("   filter: ") : "", P->filter,
              nclip ? (clip_cut ? _("   (cut: Ctrl+V moves here)") : _("   (copied: Ctrl+V pastes here)")) : "");
-    fit(line, sizeof line, raw, max_path);
+    ui_fit(line, sizeof line, raw, max_path, 0);
     screen_text(path_col, 1, line, ACCENT_TEXT, BAR_BG);
     if (cwd[0] == '/' && max_path > 0) {
         /* Only complete components of the path as drawn, not the ellipsis
          * or the status suffix. Hit IDs retain the actual path byte offset. */
         size_t visible = strlen(line), prefix_len = strlen(prefix);
-        if (strcmp(raw, line) != 0) visible = utf_fit(raw, max_path - 1);
+        if (strcmp(raw, line) != 0) visible -= 3; /* cut: ui_fit ended it with the ellipsis */
         if (visible <= prefix_len) return;
         visible -= prefix_len;
         int col = path_col + ui_cells(prefix);
@@ -3683,9 +3602,9 @@ static void draw_tabs(void)
         const char *title = is_trash(p) ? _("Trash") : is_search(p) ? _("Search") :
                             strcmp(p->cwd, home) == 0 ? _("Home") : base_name(p->cwd);
         char tab[64], cut[28];
-        fit(cut, sizeof cut, title, 18);
+        ui_fit(cut, sizeof cut, title, 18, 0);
         snprintf(tab, sizeof tab, " %d:%s%s ", t + 1, cut, tabs[t].split ? "|" : "");
-        int w = utf_cells(tab, 0, strlen(tab)), on = t == cur_tab;
+        int w = ui_cells(tab), on = t == cur_tab;
         if (c + w > cols) w = cols - c;
         screen_fill(c, 2, w, 1, on ? ACCENT : BAR_BG);
         screen_text(c, 2, tab, on ? ON_ACCENT : FG, on ? ACCENT : BAR_BG);
@@ -3726,16 +3645,16 @@ static int vfs_update(struct pane *p)
     const char *fs_dir = is_search(p) ? p->search_root : is_trash(p) ? home : p->cwd;
     char before[32] = "", after[32] = "";
     int same = p->vfs_valid && strcmp(p->vfs_dir, fs_dir) == 0;
-    double now = copy_clock();
+    double now = mono_now();
     if (same && now >= p->vfs_time && now - p->vfs_time < VFS_CACHE_TTL) return 0;
-    if (p->vfs_valid && p->vfs_ok) human(p->vfs_free, before, sizeof before);
+    if (p->vfs_valid && p->vfs_ok) text_human_size(p->vfs_free, before, sizeof before);
     struct statvfs vfs = { 0 };
     snprintf(p->vfs_dir, sizeof p->vfs_dir, "%s", fs_dir);
     p->vfs_time = now;
     p->vfs_valid = 1;
     p->vfs_ok = fs_dir[0] && !cloud_at(fs_dir) && statvfs(fs_dir, &vfs) == 0 && vfs.f_blocks > 0;
     p->vfs_free = p->vfs_ok ? (long long)vfs.f_bavail * (long long)vfs.f_frsize : 0;
-    if (p->vfs_ok) human(p->vfs_free, after, sizeof after);
+    if (p->vfs_ok) text_human_size(p->vfs_free, after, sizeof after);
     return strcmp(before, after) != 0;
 }
 
@@ -3747,7 +3666,7 @@ static void format_status_line(struct pane *p, char *out, size_t size)
     long long mark_bytes = p->mark_bytes;
     if (nmark > 0) {
         char mb[32];
-        human(mark_bytes, mb, sizeof mb);
+        text_human_size(mark_bytes, mb, sizeof mb);
         snprintf(left, sizeof left, P_("%d selected (%s)", "%d selected (%s)", nmark), nmark, mb);
     } else if (p->nlist > 0 && p->sel < p->nlist) {
         struct file *f = &p->list[p->sel];
@@ -3755,7 +3674,7 @@ static void format_status_line(struct pane *p, char *out, size_t size)
         if (f->dir) {
             format_dir_items(dir_items(p, f, p->sel), sz, sizeof sz);
         } else {
-            human(f->size, sz, sizeof sz);
+            text_human_size(f->size, sz, sizeof sz);
         }
         time_t when = is_trash(p) && f->deleted ? f->deleted : f->mtime;
         strftime(dt, sizeof dt, "%Y-%m-%d %H:%M", localtime(&when));
@@ -3766,7 +3685,7 @@ static void format_status_line(struct pane *p, char *out, size_t size)
 
     vfs_update(p);
     if (p->vfs_ok) {
-        human(p->vfs_free, free_str, sizeof free_str);
+        text_human_size(p->vfs_free, free_str, sizeof free_str);
     }
     if (p->nhidden > 0 && free_str[0]) {
         snprintf(right, sizeof right, P_("%d item (%d hidden) | %s free", "%d items (%d hidden) | %s free", p->nlist),
@@ -3785,10 +3704,10 @@ static void format_status_line(struct pane *p, char *out, size_t size)
     int rw = ui_cells(right);
     if (left[0] && rw + 4 < avail) {
         char lcut[320];
-        pad(lcut, sizeof lcut, left, avail - rw - 2);
+        ui_fit(lcut, sizeof lcut, left, avail - rw - 2, 1);
         snprintf(out, size, "%s  %s", lcut, right);
     } else {
-        fit(out, size, left[0] ? left : right, avail);
+        ui_fit(out, size, left[0] ? left : right, avail, 0);
     }
 }
 
@@ -3817,10 +3736,11 @@ static void draw_invalidate(void)
     last_frame.valid = 0;
 }
 
-static void draw_status_row(void)
+/* The line above the buttons; fill: blanked first (a partial redraw). */
+static void draw_status_row(int fill)
 {
     int row = screen_rows() - 3, cols = screen_cols();
-    screen_fill(0, row, cols, 1, BG);
+    if (fill) screen_fill(0, row, cols, 1, BG);
     if (msg_sticky && msg[0]) {
         screen_text(1, row, msg, error ? ERROR : ACCENT_TEXT, BG);
     } else {
@@ -3933,7 +3853,7 @@ static int try_partial_sel_draw(void)
     }
     /* The status line follows the message, the selection and the free
      * space (its own cache): always drawn again, as the bar is. */
-    draw_status_row();
+    draw_status_row(1);
     screen_bar("files", NULL);
     screen_flush();
     last_frame.sel = new_sel;
@@ -3972,7 +3892,7 @@ static void draw_output(void)
                 name = cloud_label;
             }
             screen_fill(0, top_row + i, SIDE, 1, on ? ACCENT : BG);
-            snprintf(cut, sizeof cut, "%.*s", (int)utf_fit(name, SIDE - 5), name);
+            ui_fit(cut, sizeof cut, name, SIDE - 5, 0);
             snprintf(line, sizeof line, " %c %s", here ? '>' : ' ', cut);
             screen_text(0, top_row + i, line, on ? ON_ACCENT : here ? ACCENT_TEXT : FG, on ? ACCENT : BG);
             ui_hit(0, top_row + i, SIDE, 1, HIT_PLACE + i);
@@ -3995,27 +3915,37 @@ static void draw_output(void)
         screen_text(drag.col + 1, drag.row, tag, ON_ACCENT, ACCENT);
     }
 
-    if (msg_sticky && msg[0]) {
-        screen_text(1, screen_rows() - 3, msg, error ? ERROR : ACCENT_TEXT, BG);
-    } else {
-        char sline[512];
-        format_status_line(P, sline, sizeof sline);
-        screen_text(1, screen_rows() - 3, sline, DIM, BG);
-    }
+    draw_status_row(0);
     int b2 = screen_rows() - 2, b1 = screen_rows() - 1, c;
+    static const struct { const char *lbl; int key; } pick_btns[] = {
+        { N_("/: filter"), '/' }, { N_(".: hidden"), '.' }, { N_("s: sort"), 's' },
+        { N_("Esc: back, nothing chosen"), 27 },
+    };
+    static const struct { const char *lbl; int key; } trash_btns[] = {
+        { N_("r: restore"), 'r' }, { N_("Del: delete permanently"), K_DEL },
+        { N_("e: empty Trash"), 'e' }, { N_("Ctrl+Z: undo"), MODS(KEYS_CTRL) + ('z' & 0x1F) },
+        { N_("i: properties"), 'i' },
+    };
+    static const struct { const char *lbl; int key; } main_btns[] = {
+        { N_("Enter: open"), '\n' }, { N_("o: open with"), 'o' },
+        { N_("Ctrl+C: copy"), MODS(KEYS_CTRL) + ('c' & 0x1F) },
+        { N_("Ctrl+X: cut"), MODS(KEYS_CTRL) + ('x' & 0x1F) },
+        { N_("Ctrl+V: paste"), MODS(KEYS_CTRL) + ('v' & 0x1F) },
+        { N_("F2: rename"), K_F1 + 1 }, { N_("Del: trash"), K_DEL },
+        { N_("Ctrl+Shift+N: new folder"), MODS(KEYS_CTRL | KEYS_SHIFT) + ('n' & 0x1F) },
+        { N_("Ctrl+Z: undo"), MODS(KEYS_CTRL) + ('z' & 0x1F) },
+    };
+    static const struct { const char *lbl; int key; } sub_btns[] = {
+        { N_("/: filter"), '/' }, { N_(".: hidden"), '.' }, { N_("s: sort"), 's' },
+        { N_("i: props"), 'i' }, { N_("F3: split"), K_F1 + 2 }, { N_("w: wallpaper"), 'w' },
+        { N_("e: eject"), 'e' },
+    };
     if (pick_type) {
-        /* TRANSLATORS: o and Enter are keys; keep them. */
         c = ui_button(1, b2, picking_folder() ? _("o: choose this folder") : _("Enter: choose"),
                       HIT_KEY + (picking_folder() ? 'o' : '\n'));
-        /* TRANSLATORS: / is the key; keep it. */
-        c = ui_button(c, b2, _("/: filter"), HIT_KEY + '/');
-        /* TRANSLATORS: . is the key; keep it. */
-        c = ui_button(c, b2, _(".: hidden"), HIT_KEY + '.');
-        /* TRANSLATORS: s is the key; keep it. */
-        c = ui_button(c, b2, _("s: sort"), HIT_KEY + 's');
-        /* TRANSLATORS: Esc is the key; keep it. */
-        ui_button(c, b2, _("Esc: back, nothing chosen"), HIT_KEY + 27);
-        /* TRANSLATORS: Enter and Tab are keys; keep them. */
+        for (size_t i = 0; i < sizeof pick_btns / sizeof *pick_btns; i++) {
+            c = ui_button(c, b2, _(pick_btns[i].lbl), HIT_KEY + pick_btns[i].key);
+        }
         screen_text(1, b1, picking_folder() ? _("Enter or a double click: go in   Tab: places") :
                     _("a double click: choose (a folder: go in)   Tab: places"), FG, BG);
         draw_record_frame();
@@ -4023,58 +3953,22 @@ static void draw_output(void)
         return;
     }
     if (is_trash(P)) {
-        /* TRANSLATORS: r is the key; keep it. */
-        c = ui_button(1, b2, _("r: restore"), HIT_KEY + 'r');
-        /* TRANSLATORS: Del is the Delete key; keep it. */
-        c = ui_button(c, b2, _("Del: delete permanently"), HIT_KEY + K_DEL);
-        /* TRANSLATORS: e is the key; keep it. */
-        c = ui_button(c, b2, _("e: empty Trash"), HIT_KEY + 'e');
-        /* TRANSLATORS: Ctrl+Z is the key; keep it. */
-        c = ui_button(c, b2, _("Ctrl+Z: undo"), HIT_KEY + MODS(KEYS_CTRL) + ('z' & 0x1F));
-        /* TRANSLATORS: i is the key; keep it. */
-        c = ui_button(c, b2, _("i: properties"), HIT_KEY + 'i');
+        for (size_t i = 0, c0 = 1; i < sizeof trash_btns / sizeof *trash_btns; i++) {
+            c0 = (size_t)ui_button((int)c0, b2, _(trash_btns[i].lbl), HIT_KEY + trash_btns[i].key);
+        }
     } else {
-        /* TRANSLATORS: Enter is the key; keep it. */
-        c = ui_button(1, b2, _("Enter: open"), HIT_KEY + '\n');
-        /* TRANSLATORS: o is the key; keep it. */
-        c = ui_button(c, b2, _("o: open with"), HIT_KEY + 'o');
-        /* TRANSLATORS: Ctrl+C is the key; keep it. */
-        c = ui_button(c, b2, _("Ctrl+C: copy"), HIT_KEY + MODS(KEYS_CTRL) + ('c' & 0x1F));
-        /* TRANSLATORS: Ctrl+X is the key; keep it. */
-        c = ui_button(c, b2, _("Ctrl+X: cut"), HIT_KEY + MODS(KEYS_CTRL) + ('x' & 0x1F));
-        /* TRANSLATORS: Ctrl+V is the key; keep it. */
-        c = ui_button(c, b2, _("Ctrl+V: paste"), HIT_KEY + MODS(KEYS_CTRL) + ('v' & 0x1F));
-        /* TRANSLATORS: F2 is the key; keep it. */
-        c = ui_button(c, b2, _("F2: rename"), HIT_KEY + K_F1 + 1);
-        /* TRANSLATORS: Del is the Delete key; keep it. */
-        c = ui_button(c, b2, _("Del: trash"), HIT_KEY + K_DEL);
-        /* TRANSLATORS: Ctrl+Shift+N is the key; keep it. */
-        c = ui_button(c, b2, _("Ctrl+Shift+N: new folder"), HIT_KEY + MODS(KEYS_CTRL | KEYS_SHIFT) + ('n' & 0x1F));
-        /* TRANSLATORS: Ctrl+Z is the key; keep it. */
-        c = ui_button(c, b2, _("Ctrl+Z: undo"), HIT_KEY + MODS(KEYS_CTRL) + ('z' & 0x1F));
+        for (size_t i = 0, c0 = 1; i < sizeof main_btns / sizeof *main_btns; i++) {
+            c0 = (size_t)ui_button((int)c0, b2, _(main_btns[i].lbl), HIT_KEY + main_btns[i].key);
+        }
     }
-    /* The way back (inside home: Esc to its list; on its own: Ctrl+Q) is
-     * never the button left out: the others leave it room. */
-    /* TRANSLATORS: Esc and Ctrl+Q are keys; keep them. */
     const char *back = standalone ? _("Ctrl+Q: quit") : _("Esc: back");
     int back_key = standalone ? MODS(KEYS_CTRL) + ('q' & 0x1F) : 27;
     int keep = ui_cells(back) + 3;
-    /* TRANSLATORS: / is the key; keep it. */
-    c = button_before(1, b1, _("/: filter"), HIT_KEY + '/', keep);
-    /* TRANSLATORS: . is the key; keep it. */
-    c = button_before(c, b1, _(".: hidden"), HIT_KEY + '.', keep);
-    /* TRANSLATORS: s is the key; keep it. */
-    c = button_before(c, b1, _("s: sort"), HIT_KEY + 's', keep);
-    /* TRANSLATORS: i is the key; keep it. */
-    c = button_before(c, b1, _("i: props"), HIT_KEY + 'i', keep);
-    /* TRANSLATORS: F3 is the key; keep it. */
-    c = button_before(c, b1, _("F3: split"), HIT_KEY + K_F1 + 2, keep);
-    /* TRANSLATORS: w is the key; keep it. */
-    c = button_before(c, b1, _("w: wallpaper"), HIT_KEY + 'w', keep);
-    /* TRANSLATORS: e is the key; keep it. */
-    c = button_before(c, b1, _("e: eject"), HIT_KEY + 'e', keep);
+    c = 1;
+    for (size_t i = 0; i < sizeof sub_btns / sizeof *sub_btns; i++) {
+        c = button_before(c, b1, _(sub_btns[i].lbl), HIT_KEY + sub_btns[i].key, keep);
+    }
     c = ui_button(c, b1, back, HIT_KEY + back_key);
-    /* TRANSLATORS: Space, Tab and Ctrl+1/2/3 are keys; keep them. */
     if (c + 10 < cols) {
         screen_text(c, b1, _("Space: mark  Tab: panes  Ctrl+1/2/3: view"), FG, BG);
     }
@@ -4133,138 +4027,55 @@ static int pointer_here(const struct pointer_event *e)
     return !native_outputs() || e->output == output_current();
 }
 
-/* Whole UTF-8 characters (no control characters) inserted at cur, replacing
- * the initial selection when all is set. */
-static void insert_text(char *text, size_t size, size_t *cur, int *all, const char *s, size_t len)
-{
-    if (*all) {
-        text[0] = '\0';
-        *cur = 0;
-        *all = 0;
-    }
-    char clean[512];
-    size_t n = strlen(text), k = 0;
-    for (size_t i = 0; i < len;) {
-        unsigned char b = (unsigned char)s[i];
-        size_t bytes = b < 128 ? 1 : b >= 0xC2 && b < 0xE0 ? 2 : b >= 0xE0 && b < 0xF0 ? 3 :
-                       b >= 0xF0 && b <= 0xF4 ? 4 : 0;
-        if (!bytes || i + bytes > len) break;
-        int ok = b >= 32 && b != 127;
-        for (size_t j = 1; j < bytes; j++) ok &= ((unsigned char)s[i + j] & 0xC0) == 0x80;
-        if (ok && n + k + bytes < size && k + bytes <= sizeof clean) {
-            memcpy(clean + k, s + i, bytes);
-            k += bytes;
-        }
-        i += bytes;
-    }
-    memmove(text + *cur + k, text + *cur, n - *cur + 1);
-    memcpy(text + *cur, clean, k);
-    *cur += k;
-}
-
-/* A line typed at the bottom (UTF-8, Left/Right/Home/End/Delete/Backspace,
- * Ctrl+A, Ctrl+U, Ctrl+K, Ctrl+W or Ctrl+Backspace, Ctrl+V from the clipboard); NULL
- * if Esc or quitting (Ctrl+Q, the window's close). The home key waits. */
+/* A line typed at the bottom (ui_line_edit_key's keys: UTF-8, Left/Right,
+ * Home/End, Backspace/Delete, Ctrl+A selects it all and Ctrl+Shift+A not,
+ * Ctrl+U, Ctrl+K, Ctrl+W the word or path part before the cursor, Ctrl+V and
+ * the middle button paste, Ctrl+C/Ctrl+X copy or cut it all when selected);
+ * NULL if Esc or quitting (Ctrl+Q, the window's close). The home key waits. */
 static const char *prompt(const char *question, const char *initial, int select_all)
 {
     static char text[PATH_MAX];
-    size_t cur = 0;
-    int all = 0;
     draw_invalidate();
-    text[0] = '\0';
-    insert_text(text, sizeof text, &cur, &all, initial ? initial : "", initial ? strlen(initial) : 0);
-    all = select_all && text[0] != '\0';
+    snprintf(text, sizeof text, "%s", initial ? initial : "");
+    size_t cur = strlen(text);
+    int all = select_all && text[0] != '\0';
     for (;;) {
-        int row = screen_rows() - 3, cols = screen_cols(), qcols = utf_cells(question, 0, strlen(question));
+        int row = screen_rows() - 3, cols = screen_cols(), qcols = ui_cells(question);
         int tcol = 2 + qcols, room = cols - tcol - 2;
         if (room < 4) room = 4;
+        /* The part shown starts at left, the cursor within room cells of it. */
         size_t left = 0;
-        while (left < cur && utf_cells(text, left, cur) >= room) {
-            left = utf_next(text, left);
+        const unsigned char *bytes = (const unsigned char *)text, *end = bytes + strlen(text);
+        while (left < cur && left + ui_cut(text + left, room - 1, (size_t)-1) < cur) {
+            const unsigned char *q = bytes + left;
+            base_utf8_decode(&q, end); /* one character on */
+            left = (size_t)(q - bytes);
         }
-        char shown[PATH_MAX];
-        snprintf(shown, sizeof shown, "%.*s", (int)utf_fit(text + left, room), text + left);
+        char shown[PATH_MAX], before[PATH_MAX];
+        snprintf(shown, sizeof shown, "%.*s", (int)ui_cut(text + left, room, (size_t)-1), text + left);
+        snprintf(before, sizeof before, "%.*s", (int)(cur - left), text + left);
         screen_fill(0, row, cols, 1, BG);
         screen_text(1, row, question, ACCENT_TEXT, BG);
         screen_text(tcol, row, shown, all ? ON_ACCENT : ACCENT_TEXT, all ? ACCENT : BG);
-        int ccol = tcol + utf_cells(text, left, cur);
+        int ccol = tcol + ui_cells(before);
         if (ccol < cols) {
             char ch[8] = "_";
             if (text[cur]) {
-                size_t next = utf_next(text, cur);
-                snprintf(ch, sizeof ch, "%.*s", (int)(next - cur), text + cur);
+                const unsigned char *q = bytes + cur;
+                base_utf8_decode(&q, end);
+                snprintf(ch, sizeof ch, "%.*s", (int)(q - bytes - (ptrdiff_t)cur), text + cur);
             }
             screen_text(ccol, row, ch, ON_ACCENT, ACCENT);
         }
         screen_flush();
         int key = key_poll_timeout(-1, -1), mods = keys_modifiers(), act = key_action(key, mods);
-        size_t n = strlen(text);
         if (act == ACT_CANCEL || act == ACT_QUIT) {
             close_asked |= act == ACT_QUIT; /* nothing typed is kept: files quits */
             return NULL;
         } else if (key == '\n') {
             return text;
-        } else if (act == ACT_SELECT_ALL) {
-            cur = n;
-            all = n > 0;
-        } else if (act == ACT_PASTE) {
-            int fd = -1;
-            size_t len = 0;
-            if (clipboard_get(0, &fd, &len) == CLIPBOARD_OK && fd >= 0) {
-                char clip_text[1024];
-                ssize_t got = read(fd, clip_text, len < sizeof clip_text ? len : sizeof clip_text);
-                close(fd);
-                if (got > 0) insert_text(text, sizeof text, &cur, &all, clip_text, (size_t)got);
-            }
-        } else if (key == 21 && (mods & KEYS_CTRL)) {
-            memmove(text, text + cur, n - cur + 1);
-            cur = all = 0;
-        } else if (key == 11 && (mods & KEYS_CTRL)) {
-            text[all ? 0 : cur] = '\0';
-            if (all) cur = all = 0;
         } else if (act == ACT_DESELECT) {
             all = 0;
-        } else if (act == ACT_CLOSE_TAB || (key == '\b' && (mods & KEYS_CTRL))) {
-            /* Ctrl+W (a field takes it before the table's close-tab) or
-             * Ctrl+Backspace: the word before the cursor */
-            if (all) {
-                text[0] = '\0';
-                cur = all = 0;
-            } else {
-                size_t p = cur;
-                while (p > 0 && (text[p - 1] == ' ' || text[p - 1] == '/')) p--;
-                while (p > 0 && text[p - 1] != ' ' && text[p - 1] != '/') p--;
-                memmove(text + p, text + cur, n - cur + 1);
-                cur = p;
-            }
-        } else if (key == K_LEFT || key == K_RIGHT || key == K_BOL || key == K_EOL) {
-            if (all) {
-                cur = key == K_LEFT || key == K_BOL ? 0 : n;
-                all = 0;
-            } else {
-                cur = key == K_BOL ? 0 : key == K_EOL ? n :
-                      key == K_LEFT ? utf_prev(text, cur) : utf_next(text, cur);
-            }
-        } else if (key == '\b') {
-            if (all) {
-                text[0] = '\0';
-                cur = all = 0;
-            } else if (cur > 0) {
-                size_t p = utf_prev(text, cur);
-                memmove(text + p, text + cur, n - cur + 1);
-                cur = p;
-            }
-        } else if (key == K_DEL) {
-            if (all) {
-                text[0] = '\0';
-                cur = all = 0;
-            } else if (cur < n) {
-                size_t next = utf_next(text, cur);
-                memmove(text + cur, text + next, n - next + 1);
-            }
-        } else if (keys_typed(key) && !(mods & (KEYS_CTRL | KEYS_ALT))) {
-            const char *typed = keys_typed(key);
-            insert_text(text, sizeof text, &cur, &all, typed, strlen(typed));
         } else if (key == K_SHOWN || key == K_REPAINT) {
             if (key == K_SHOWN) {
                 drag_stop();
@@ -4272,6 +4083,8 @@ static const char *prompt(const char *question, const char *initial, int select_
             }
             draw_invalidate();
             draw();
+        } else {
+            ui_line_edit_key(key, mods, text, sizeof text, &cur, &all, UI_LINE_SLASH_WORD, NULL);
         }
     }
 }
@@ -4376,16 +4189,16 @@ static void properties(int folder_self)
         as_user(0);
 
         char size[192], ondisk[64], mdate[32], adate[32], cdate[32], ddate[32], perm[16], line[600], lbl[64];
-        human((long long)st.st_blocks * 512LL, ondisk, sizeof ondisk);
+        text_human_size((long long)st.st_blocks * 512LL, ondisk, sizeof ondisk);
         if (is_dir) {
             char b[32], files_str[48], dirs_str[48];
-            human(tree_bytes, b, sizeof b);
+            text_human_size(tree_bytes, b, sizeof b);
             snprintf(files_str, sizeof files_str, P_("%d file", "%d files", tree_files), tree_files);
             snprintf(dirs_str, sizeof dirs_str, P_("%d folder", "%d folders", tree_dirs), tree_dirs);
             /* TRANSLATORS: first %s is human size (e.g. "12 KiB"), second %s is "%d file(s)", third %s is "%d folder(s)". */
             snprintf(size, sizeof size, _("%s (%s, %s)"), b, files_str, dirs_str);
         } else {
-            human(st.st_size, size, sizeof size);
+            text_human_size(st.st_size, size, sizeof size);
             snprintf(size + strlen(size), sizeof size - strlen(size),
                      _(" (%lld B, %s on disk)"), (long long)st.st_size, ondisk);
         }
@@ -4401,45 +4214,35 @@ static void properties(int folder_self)
         ui_hits_clear();
         screen_text(sw + 1, r0, is_dir && (folder_self || !f) ? _("Folder Properties") : _("Properties"), ACCENT_TEXT, BG);
         int r = r0 + 2;
-        snprintf(line, sizeof line, "%s%.500s", ui_pad(lbl, sizeof lbl, _("Name:"), 14), disp_name);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%.500s", ui_pad(lbl, sizeof lbl, _("Location:"), 14), loc_dir);
-        screen_text(sw + 1, r++, line, FG, BG);
-        if (f && f->origin && is_trash(P)) {
-            snprintf(line, sizeof line, "%s%.500s", ui_pad(lbl, sizeof lbl, _("Original:"), 14), f->origin);
-            screen_text(sw + 1, r++, line, FG, BG);
-            strftime(ddate, sizeof ddate, "%Y-%m-%d %H:%M:%S", localtime(&f->deleted));
-            snprintf(line, sizeof line, "%s%s", ui_pad(lbl, sizeof lbl, _("Deleted:"), 14), ddate);
-            screen_text(sw + 1, r++, line, FG, BG);
-        }
-        if (target[0]) {
-            snprintf(line, sizeof line, "%s%.500s", ui_pad(lbl, sizeof lbl, _("Points to:"), 14), target);
-            screen_text(sw + 1, r++, line, FG, BG);
-        }
-        snprintf(line, sizeof line, "%s%s", ui_pad(lbl, sizeof lbl, _("Type:"), 14), type);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%s", ui_pad(lbl, sizeof lbl, _("Size:"), 14), size);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%s", ui_pad(lbl, sizeof lbl, _("Modified:"), 14), mdate);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%s", ui_pad(lbl, sizeof lbl, _("Accessed:"), 14), adate);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%s",
-                 ui_pad(lbl, sizeof lbl, has_btime ? _("Created:") : _("Changed:"), 14), cdate);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%s (%u) : %s (%u)",
-                 ui_pad(lbl, sizeof lbl, _("Owner:"), 14),
+        char owner_val[160], perm_val[64], fs_val[128] = "";
+        snprintf(owner_val, sizeof owner_val, "%s (%u) : %s (%u)",
                  uid_name(st.st_uid), (unsigned)st.st_uid, gid_name(st.st_gid), (unsigned)st.st_gid);
-        screen_text(sw + 1, r++, line, FG, BG);
-        snprintf(line, sizeof line, "%s%s (0%03o)",
-                 ui_pad(lbl, sizeof lbl, _("Permissions:"), 14), perm, (unsigned)(st.st_mode & 07777));
-        screen_text(sw + 1, r++, line, FG, BG);
+        snprintf(perm_val, sizeof perm_val, "%s (0%03o)", perm, (unsigned)(st.st_mode & 07777));
         if (has_vfs) {
             char ffree[32], ftotal[32];
-            human((long long)vfs.f_bavail * (long long)vfs.f_frsize, ffree, sizeof ffree);
-            human((long long)vfs.f_blocks * (long long)vfs.f_frsize, ftotal, sizeof ftotal);
-            snprintf(line, sizeof line, _("%s%s free of %s"),
-                     ui_pad(lbl, sizeof lbl, _("Filesystem:"), 14), ffree, ftotal);
+            text_human_size((long long)vfs.f_bavail * (long long)vfs.f_frsize, ffree, sizeof ffree);
+            text_human_size((long long)vfs.f_blocks * (long long)vfs.f_frsize, ftotal, sizeof ftotal);
+            snprintf(fs_val, sizeof fs_val, _("%s free of %s"), ffree, ftotal);
+        }
+        if (f && f->origin && is_trash(P)) strftime(ddate, sizeof ddate, "%Y-%m-%d %H:%M:%S", localtime(&f->deleted));
+        const struct { const char *k, *v; } props[] = {
+            { _("Name:"), disp_name },
+            { _("Location:"), loc_dir },
+            { _("Original:"), (f && f->origin && is_trash(P)) ? f->origin : NULL },
+            { _("Deleted:"), (f && f->origin && is_trash(P)) ? ddate : NULL },
+            { _("Points to:"), target[0] ? target : NULL },
+            { _("Type:"), type },
+            { _("Size:"), size },
+            { _("Modified:"), mdate },
+            { _("Accessed:"), adate },
+            { has_btime ? _("Created:") : _("Changed:"), cdate },
+            { _("Owner:"), owner_val },
+            { _("Permissions:"), perm_val },
+            { _("Filesystem:"), has_vfs ? fs_val : NULL },
+        };
+        for (size_t i = 0; i < sizeof props / sizeof *props; i++) {
+            if (!props[i].v) continue;
+            snprintf(line, sizeof line, "%s%.500s", ui_pad(lbl, sizeof lbl, props[i].k, 14), props[i].v);
             screen_text(sw + 1, r++, line, FG, BG);
         }
 
@@ -4554,10 +4357,9 @@ static void drive_tick(void)
         }
         m[n] = '\0';
         /* kind, the folder's name, then the detail */
-        char *kind = m, *name = strchr(m, '\t'), *detail = name ? strchr(name + 1, '\t') : NULL;
-        if (!name || !detail) break;
-        *name++ = '\0';
-        *detail++ = '\0';
+        char *f[3];
+        if (base_split_tsv(m, f, 3) != 3) break;
+        const char *kind = f[0], *name = f[1], *detail = f[2];
         if (!strcmp(kind, "writing")) {
             /* GVfs: "Writing data to %s\nDevice should not be unplugged." */
             report(0, _("Writing data to %s. Don't unplug it yet."), name);
@@ -4631,7 +4433,7 @@ static int choose(const char *path, const char *type, char *name, size_t size)
         for (int i = 0; i <= last; i++) {
             if (i < n) {
                 open_label(names[i], type, label, sizeof label);
-                pad(padded, sizeof padded, label, 50);
+                ui_fit(padded, sizeof padded, label, 50, 1);
                 snprintf(line, sizeof line, "%2d  %s %s", i + 1, padded,
                          is_rule && strcmp(names[i], rule) == 0 ? _("default") : "");
             } else {
@@ -4702,50 +4504,18 @@ static int choose(const char *path, const char *type, char *name, size_t size)
  * what the seat said into why. It answers within a second or so. */
 static int seat_window(const char *program, const char *target, char *why, size_t size)
 {
-    int err[2];
-    if (pipe2(err, O_CLOEXEC) < 0) {
-        snprintf(why, size, "%s", strerror(errno));
-        return -1;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (null >= 0) dup2(null, STDIN_FILENO);
-        dup2(err[1], STDERR_FILENO);
-        char *argv[5] = { "locachy-seat", "--window", (char *)program, NULL, NULL };
-        if (target && target[0]) argv[3] = (char *)target;
-        execv(SEAT_CLIENT, argv);
-        dprintf(STDERR_FILENO, "cannot run %s: %s", SEAT_CLIENT, strerror(errno));
-        _exit(127);
-    }
-    close(err[1]);
-    if (pid < 0) {
-        snprintf(why, size, "%s", strerror(errno));
-        close(err[0]);
-        return -1;
-    }
+    char *argv[5] = { SEAT_CLIENT, "--window", (char *)program, NULL, NULL };
+    if (target && target[0]) argv[3] = (char *)target;
     char text[512];
-    size_t len = 0;
-    double until = copy_clock() + 5;
-    for (;;) {
-        struct pollfd p = { .fd = err[0], .events = POLLIN };
-        double left = until - copy_clock();
-        if (left <= 0 || poll(&p, 1, (int)(left * 1000) + 1) <= 0) {
-            kill(pid, SIGKILL); /* no answer in time */
-            snprintf(text, sizeof text, "%s", _("no answer from locachy-seat"));
-            len = strlen(text);
-            break;
-        }
-        ssize_t n = read(err[0], text + len, sizeof text - 1 - len);
-        if (n <= 0 || (len += (size_t)n) == sizeof text - 1) break;
+    int rc = base_run_capture(argv, NULL, 0, text, sizeof text, 5000);
+    if (rc == 0) return 0;
+    if (rc < 0 && errno == ETIMEDOUT) {
+        snprintf(why, size, "%s", _("no answer from locachy-seat"));
+        return -1;
     }
-    close(err[0]);
-    text[len] = '\0';
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return 0;
+    if (rc < 0) {
+        snprintf(why, size, "%s", strerror(errno));
+        return -1;
     }
     text[strcspn(text, "\n")] = '\0';
     const char *said = strncmp(text, "locachy-seat: ", 14) == 0 ? text + 14 : text;
@@ -4811,31 +4581,6 @@ static void open_program_window(const char *program, const char *path, const cha
     } else {
         report(1, _("%s opens from home only, not from a window."), program);
     }
-}
-
-#include "tor-browser.h"
-
-static void on_files_service_tor(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "service_tor") == 0 && value && value[strspn(value, " \t")]) {
-        *(int *)arg = 1;
-    }
-}
-
-static int files_needs_own_tor(const char *name)
-{
-    char path[384], ev[128] = "";
-    int service_on = 0;
-    snprintf(path, sizeof path, "/sys/fs/cgroup/app_%.63s/cgroup.events", name);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    ssize_t n = fd >= 0 ? read(fd, ev, sizeof ev - 1) : -1;
-    if (fd >= 0) close(fd);
-    ev[n > 0 ? n : 0] = '\0';
-    if (strstr(ev, "populated 1")) return 0;
-    snprintf(path, sizeof path, CONTAINERS_CONF "/%.63s.conf", name);
-    if (!tor_browser_own_supported(path)) return 0;
-    rc_read(on_files_service_tor, &service_on);
-    return !service_on;
 }
 
 /* Open path (or a URL) by the rule for its type or the user's choice (pick:
@@ -4905,7 +4650,9 @@ static void open_file(const char *path, int pick, const char *with)
         return;
     }
     int own_tor = 0;
-    if (files_needs_own_tor(name)) {
+    char events[384];
+    snprintf(events, sizeof events, "/sys/fs/cgroup/app_%.63s/cgroup.events", name);
+    if (own_tor_needed(CONTAINERS_CONF, events, name)) {
         char question[256];
         snprintf(question, sizeof question,
                  _("Full-system Tor is off: start %s with its own Tor without the host firewall?"), name);
@@ -5028,9 +4775,9 @@ static int take_open_request(void)
     return 1;
 }
 
-/* A folder (or a file in it) a container asked to show (FILES_REQUEST, or
- * the window's own folder): inside the user's home, a folder's newest file
- * selected, or the file itself. */
+/* A folder (or a file in it) to show (files_view_at: the window's own
+ * folder): inside the user's home, a folder's newest file selected, or the
+ * file itself. */
 static int show_requested(const char *raw)
 {
     char path[PATH_MAX], real[PATH_MAX], dir[PATH_MAX];
@@ -5062,20 +4809,6 @@ static int show_requested(const char *raw)
     return 1;
 }
 
-static int take_folder_request(void)
-{
-    char raw[PATH_MAX + 16];
-    FILE *in = fopen(FILES_REQUEST, "re");
-    if (!in) {
-        return 0;
-    }
-    int got = fgets(raw, sizeof raw, in) != NULL;
-    fclose(in);
-    unlink(FILES_REQUEST);
-    raw[got ? strcspn(raw, "\n") : 0] = '\0';
-    return got && show_requested(raw);
-}
-
 int files_program_request(char *name, size_t size, int take)
 {
     char with[OPEN_NAME + 16] = "", target[PATH_MAX + 1] = "";
@@ -5095,15 +4828,14 @@ static int take_request(void)
     if (in_window()) {
         return 0; /* home's requests, never a window's */
     }
-    int folder = take_folder_request();
     /* Program requests stay queued for home; files are claimed past them. */
-    return take_open_request() || folder;
+    return take_open_request();
 }
 
 int files_request(void)
 {
     char with[OPEN_NAME + 16], target[PATH_MAX + 1];
-    return access(FILES_REQUEST, F_OK) == 0 || next_request(0, 0, with, sizeof with, target, sizeof target);
+    return next_request(0, 0, with, sizeof with, target, sizeof target);
 }
 
 /* The user's home, its shared folders and the Trash, as places; the first
@@ -5544,25 +5276,11 @@ static int band_autoscroll(void)
  * text/uri-list lines are. -1 when it does not fit. */
 static int uri_line(char *out, size_t size, size_t *len, const char *path)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    if (*len + 7 >= size) return -1;
-    memcpy(out + *len, "file://", 7);
-    *len += 7;
-    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
-        int plain = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
-                    *p == '/' || *p == '-' || *p == '.' || *p == '_' || *p == '~';
-        if (*len + (plain ? 1 : 3) + 3 > size) return -1;
-        if (plain) {
-            out[(*len)++] = (char)*p;
-        } else {
-            out[(*len)++] = '%';
-            out[(*len)++] = hex[*p >> 4];
-            out[(*len)++] = hex[*p & 15];
-        }
-    }
-    out[(*len)++] = '\r';
-    out[(*len)++] = '\n';
-    out[*len] = '\0';
+    char esc[PATH_MAX * 3 + 4];
+    url_escape(path, esc, sizeof esc);
+    int n = snprintf(out + *len, size - *len, "file://%s\r\n", esc);
+    if (n < 0 || (size_t)n >= size - *len) return -1;
+    *len += (size_t)n;
     return 0;
 }
 
@@ -5800,7 +5518,7 @@ static void pointer_xy(const struct pointer_event *e, int *x, int *y)
     /* Extended pointer pixels are desktop logical coordinates; drawing and
      * rubberband anchors use the selected output's native pixels. */
     int cell_only = pointer_cell_only(e);
-    if (!cell_only && native_outputs() && screen_output_at &&
+    if (!cell_only && native_outputs() &&
         screen_output_at(e->x, e->y, x, y) == e->output) return;
     *x = cell_only ? e->col * cell_w + cell_w / 2 : e->x;
     *y = cell_only ? top_px + e->row * cell_h + cell_h / 2 : e->y;
@@ -6239,10 +5957,12 @@ static int browse(char *out, size_t size)
             if (!took && key == K_SHOWN) {
                 reload_all();
             }
+            int cloud_changed = key == 0 && cloud_status_refresh();
             /* A timeout redraws only when something visible changed: a
-             * request shown or refused, what cloud_tick/drive_tick said
-             * (above), or the free space when the status line shows it. */
-            show = key == K_SHOWN || took || msg_gen != said || (!(msg_sticky && msg[0]) && vfs_update(P));
+             * request shown or refused, cloud drive state changes, what
+             * cloud_tick/drive_tick said (above), or the free space when the
+             * status line shows it. */
+            show = key == K_SHOWN || took || cloud_changed || msg_gen != said || (!(msg_sticky && msg[0]) && vfs_update(P));
             if (!show) bar_tick();
             continue;
         }
@@ -6591,9 +6311,9 @@ static int browse(char *out, size_t size)
  * target, including callers that deliberately retain a mirrored canvas. */
 static int files_screens_begin(int *previous)
 {
-    int was = screen_is_extended && screen_is_extended();
-    *previous = was && screen_output_current ? screen_output_current() : 0;
-    if (screen_extended) screen_extended(1);
+    int was = screen_is_extended();
+    *previous = was ? screen_output_current() : 0;
+    screen_extended(1);
     files_output_name[0] = '\0';
     select_output(*previous >= 0 ? *previous : 0);
     output_ready();
@@ -6604,14 +6324,14 @@ static int files_screens_begin(int *previous)
 static void files_screens_end(int was, int previous)
 {
     draw_invalidate();
-    if (!was && screen_extended) screen_extended(0);
+    if (!was) screen_extended(0);
     else if (native_outputs() && screen_output_count() > 0) {
         screen_output_select(previous >= 0 && previous < screen_output_count() ? previous : 0);
     }
 }
 
-/* folder: a window's own (files-main), shown as a container's request is;
- * NULL: home's file manager, which takes the requests waiting for it. */
+/* folder: a window's own (files-main), shown by show_requested; NULL:
+ * home's file manager, which takes the requests waiting for it. */
 static void view_at(const char *folder)
 {
     if (setup() < 0) {

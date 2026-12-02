@@ -6,17 +6,20 @@ set -euo pipefail
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-window-routing.sh NEW_ABSOLUTE_DIRECTORY}
 [[ "$out" = /* && ! -e "$out" ]] || { printf '%s\n' 'Output must be a new absolute directory' >&2; exit 2; }
-mkdir -p "$out/protocols"
-cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base")
-"${cc[@]}" -ffunction-sections -fdata-sections "$src/tools/test-seat-window.c" -Wl,--gc-sections \
-    -o "$out/seat-window"
+mkdir -p "$out"
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
+    -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/test-seat-window.c" $BASE_TEST_LINK -o "$out/seat-window"
 timeout 20 "$out/seat-window"
-for p in security-context-v1 wlr-foreign-toplevel-management-unstable-v1 wlr-output-management-unstable-v1 \
-         wlr-output-power-management-unstable-v1 ext-idle-notify-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/protocols/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/protocols/$p-protocol.c"
-done
-"${cc[@]}" -ffunction-sections -fdata-sections -I"$out/protocols" "$src/tools/test-control-window.c" \
-    "$out/protocols/"*-protocol.c -Wl,--gc-sections -lwayland-client -lm -o "$out/control-window"
+# labwc-control reads no settings here: base/rc.c with an empty fixture
+# startup file, ahead of the library, never this host's /etc/locachy/rc.conf.
+: >"$out/control-window-rc.conf"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS -DRC_CONF="\"$out/control-window-rc.conf\"" "$src/base/rc.c" \
+    "$src/tools/test-control-window.c" $BASE_TEST_LINK -o "$out/control-window"
 timeout 20 "$out/control-window"
 printf '%s\n' 'PASS window request routing (seat client, seat, labwc-control)'

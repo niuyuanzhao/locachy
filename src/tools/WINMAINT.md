@@ -45,7 +45,10 @@ the configured Maintenance Windows. When run without raw block-device read
 permission (for example from unprivileged `settings`), `status` falls back to
 `lsblk` GPT metadata read-only; privileged mutation commands (`create`, `vm`,
 `reclaim`, `boot-once`, `boot-default`, `boot-guard`, `sanitize-esp`) always read on-disk GPT
-headers directly. `create --disk PATH` places the triplet on
+headers directly. `status --json` distinguishes the two sources: `gpt_verified`
+is `true` only when `parse_gpt_disk` checked the on-disk raw GPT header and
+partition-entry CRCs, whereas the read-only `lsblk` fallback sets
+`gpt_verified` to `false` and `lsblk_matched` to `true` instead. `create --disk PATH` places the triplet on
 that disk (the root disk by default). `create --root DIR --disk PATH` records
 `DIR/var/lib/locachy/winmaint/state.json` for a system being installed; `--disk`
 is then required and no root partition is ever shrunk. When `--disk` holds the
@@ -93,40 +96,105 @@ least 8 GiB of free space must remain on `locachy-root`.
   `LOCACHY_WIN_ESP` as FAT32, zeroes `LOCACHY_WIN_MSR`, and writes
   `/var/lib/locachy/winmaint/state.json` immediately.
 - **One-shot offline shrink (one reboot):** when `locachy-root` fills the root
-  disk, `locachy-winmaint` validates ext4 usage (`dumpe2fs` and `resize2fs -P`)
-  and writes a plain `key=value` shrink plan to
-  `/var/lib/locachy/winmaint/shrink-plan.conf` inside the root filesystem
-  (encrypted inside LUKS2 when full-disk encryption is active, never on
-  unencrypted `/efi`). `locachy-boot` detects the armed plan and temporarily
-  packs `e2fsck`, `resize2fs`, `sfdisk`, and `partx` into that boot's
-  initramfs. On the next cold boot (never on hibernation resume), process 1
-  verifies the root `PARTUUID`, runs `e2fsck -f -p`, `resize2fs`, `cryptsetup
+  disk, `locachy-winmaint` measures ext4 usage (`dumpe2fs` and `resize2fs -P`,
+  failing closed if `resize2fs -P` fails or does not report an estimated
+  minimum size). For a LUKS root, the LUKS2 data payload offset is queried from
+  `cryptsetup luksDump --dump-json-metadata` (with text `cryptsetup luksDump`
+  fallback only for LUKS1, failing closed if the offset cannot be determined),
+  and the active dm-crypt mapper name is discovered dynamically from the root
+  device path, `/sys/block/dm-*/dm/name`, or `dmsetup`. It then writes a plain
+  `key=value` shrink plan to `/var/lib/locachy/winmaint/shrink-plan.conf`
+  inside the root filesystem (encrypted inside LUKS2 when full-disk encryption
+  is active, never on unencrypted `/efi`). `locachy-boot` detects the armed plan
+  and temporarily packs `e2fsck`, `resize2fs`, `sfdisk`, and `partx` into that
+  boot's initramfs. On the next cold boot (never on hibernation resume), process
+  1 verifies the root `PARTUUID`, runs `e2fsck -f -p`, `resize2fs`, `cryptsetup
   resize` (if LUKS2), shrinks the root partition and appends the tail triplet,
   then consumes `shrink-plan.conf`. After `switch_root`,
   `locachy-winmaint finalize-create` formats `LOCACHY_WIN_ESP`, saves
   `state.json`, and runs `locachy-boot` to restore the normal lean initramfs.
 
-### Reclaim (`locachy-winmaint reclaim`)
+### Reclaim (`locachy-winmaint reclaim [--force-no-efi]`)
 
 Reclaiming is completely online and requires no reboot:
 
 1. Acquires the exclusive lock `/run/locachy/winmaint.lock` (refuses while the
    VM is running or any tail partition is mounted).
-2. Removes the Maintenance Windows UEFI entry and any `BootNext` pointing to it.
+2. Removes the Maintenance Windows UEFI entry and any `BootNext` pointing to it
+   (skipped with `--force-no-efi`).
 3. Verifies disk GUID, all three partition GUIDs/types/names against
    `state.json`, and confirms the triplet sits at the disk tail.
 4. Deletes the three tail partitions with `sfdisk --delete`.
 5. If on the root disk immediately after `locachy-root`, grows the root GPT
    partition (`sfdisk -N`), notifies the kernel (`partx -u`), runs online
-   `cryptsetup resize locachy-crypt` (when LUKS2), and runs online `resize2fs`.
-6. Removes `state.json` and virtual OVMF variable state, and ensures `LOCachy`
-   remains first in `BootOrder`.
+   `cryptsetup resize` on the dynamically discovered LUKS mapper name (when
+   LUKS2), and runs online `resize2fs`.
+6. Removes `state.json`, virtual OVMF variable state, the shrink plan, and the
+   managed `/etc/locachy/containers/winmaint.conf` (only when it is the managed
+   `vm_kind="winmaint"` entry). If LOCachy is installed on `/efi`, it then runs
+   `locachy-efi --ensure-first` so `LOCachy` remains first in `BootOrder`.
+
+Reclaim fails closed on UEFI return codes. A nonzero exit from the
+`--remove-entry` in step 2 stops reclaim before any partition is deleted. If the
+`--ensure-first` in step 6 exits with anything other than 0 or 3 (3 means
+`LOCachy` was made first again), reclaim exits 1 and reports that the
+partitions were already reclaimed. `--force-no-efi` skips both UEFI-writing
+steps (step 2 and the `--ensure-first` in step 6), because they touch NVRAM.
 
 ## In-OS installation and updates in QEMU/KVM
 
-`locachy-winmaint vm [--iso Win11.iso] [--virtio-iso virtio-win.iso] [--memory 4096] [--cpus 4] [--disk-bus nvme|virtio] [--nic e1000e|virtio] [--share-dir PATH[:TAG]]`
+`locachy-winmaint vm [--iso Win11.iso] [--virtio-iso virtio-win.iso] [--memory 4096] [--cpus 4] [--disk-bus nvme|virtio] [--nic e1000e|virtio] [--gpu std|virtio-vga] [--share-dir PATH[:TAG]]`
 installs and updates Windows inside LOCachy without exposing LOCachy's own
-partitions:
+partitions.
+
+**Privilege split.** A VM run has three steps, and only the first and the last
+run as root:
+
+1. `locachy-winmaint vm-attach --owner UID:GID` (root). Under the lock
+   `/run/locachy/winmaint.lock` it verifies `state.json` against the GPT,
+   refuses when a Windows partition is mounted, writes the virtual GPT head and
+   tail to `/run/locachy/winmaint-attach/` (root's), attaches them with
+   `losetup`, creates `/dev/mapper/locachy-winmaint-disk` with `dmsetup`, waits
+   for udev, and then gives that node (`/dev/dm-N`, mode `0600`) to `UID:GID`.
+   It also gives `UID:GID` two directories: `/var/lib/locachy/winmaint/vm/`
+   (the private UEFI variables and the TPM state, kept across runs; the files a
+   root VM kept in `/var/lib/locachy/winmaint/` move there once) and a fresh
+   `/run/locachy/winmaint/` (sockets and seed). Root writes nothing into those
+   directories after it gives them away. It records the mapping in
+   `/run/locachy/winmaint-attach/attach.json` (readable by the VM's uid).
+   `UID` 0 is refused.
+2. `locachy-winmaint vm` (the VM's uid). It refuses to run as root. It reads the
+   attach record and starts swtpm, virtiofsd and QEMU as its own children, so
+   all three run as the VM's uid. QEMU opens the mapped disk node, which that
+   uid owns, and runs with QEMU's seccomp filter
+   `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`.
+   With the `passt` backend `spawn=allow` is used, because QEMU starts `passt`
+   itself. An ISO, the virtio-win ISO and the OVMF files must be readable by
+   that uid, and a path that is not readable is refused with its name.
+3. `locachy-winmaint vm-detach` (root). It refuses while the mapped disk is
+   still open (`dmsetup info`, open count). Otherwise it removes the dm device,
+   detaches the loop devices found from their backing files, removes the images
+   and the record, and then strips `\EFI\BOOT\BOOTX64.EFI` from the real ESP
+   (Layer 1). A failure is reported with exit status 1. With nothing attached it
+   does nothing.
+
+The VM app entry `/etc/locachy/containers/winmaint.conf` names the two root
+steps with the generic VM keys
+`vm_attach="/usr/local/bin/locachy-winmaint vm-attach"` and
+`vm_detach="/usr/local/bin/locachy-winmaint vm-detach"`. `create` and
+`finalize-create` write them with the entry. Every `boot-guard` adds them, under
+the entry's lock, to a `vm_kind="winmaint"` entry that lacks them (one written
+before these keys existed); an entry of anyone else's is never touched.
+`locachy-app` runs step 1 (adding `--owner UID:GID`) and step 3 as root around step 2, which it runs under
+the same `setpriv` drop (uid 1000, the `kvm` group, `no_new_privs`) and display
+projection as every other VM app. While the disk is attached, `boot-once`,
+`boot-default`, `reclaim`, `sanitize-esp` and the ESP step of `boot-guard`
+refuse, because Windows may be writing those partitions. A VM that is killed
+before step 3 leaves the disk attached; the next `vm-attach` detaches it first
+when nothing holds it open, and `vm-detach` can be run by hand. `status --json`
+reports `vm_attached`, and `vm_in_use` (true or false only as root, `null`
+otherwise). `lock_held` is true while a disk operation holds the lock, or while
+the disk is attached and not known to be idle.
 
 - **Isolated `dm-linear` virtual NVMe disk (`/dev/mapper/locachy-winmaint-disk`):**
   a pure-Python GPT builder creates a 1 MiB primary header/table image and a
@@ -154,28 +222,44 @@ partitions:
     (`virtio-net-pci`, requires `NetKVM`); the host backend uses `passt` when
     `passt` is on `PATH` and QEMU supports `-netdev passt`, falling back to
     user-mode NAT (`-netdev user`).
-  - `-device virtio-rng-pci` supplies host entropy; `-vga none -device
-    virtio-vga` is added when the host QEMU provides `virtio-vga` (Arch's
-    `qemu-desktop` / `qemu-hw-display-virtio-vga`), otherwise QEMU's standard
-    VGA is kept. Windows guest behavior under `virtio-vga` is **unverified**.
+  - `-device virtio-rng-pci` supplies host entropy. The default GPU is `std`
+    (QEMU's standard VGA/UEFI GOP). `virtio-vga` is opt-in through
+    `vm --gpu virtio-vga` (`-vga none -device virtio-vga`; requires `viogpudo`
+    in Windows) and is refused if the host QEMU lacks the `virtio-vga` device
+    (`qemu-hw-display-virtio-vga`). Windows boot under `std` GPU and Windows
+    guest behavior under `virtio-vga` are both **UNVERIFIED**.
   - `--share-dir PATH[:TAG]` (repeatable) shares host directories over
     `virtiofs` (`memory-backend-memfd,share=on` + `vhost-user-fs-pci` +
     host `virtiofsd`; requires `viofs` / WinFsp in Windows, PnP-dormant on
     bare metal; guest mounting is **unverified**).
-- **QMP control socket and Wayland display:** when `--qmp-sock PATH` or
-  `LOCACHY_VM_QMP_SOCK` is set, `locachy-winmaint vm` exposes QEMU's QMP monitor
-  at that unix socket (and cleans it up on exit); `locachy-winmaint vm-stop`
-  sends `system_powerdown` (optionally followed by `quit` after `--wait`) for
-  clean shutdown. On a Wayland session, GTK display runs with `gtk,gl=off`. Every GTK
+- **QMP control socket and Wayland display:** `locachy-winmaint vm` always
+  exposes QEMU's QMP monitor on a unix socket: `--qmp-sock PATH`, else
+  `LOCACHY_VM_QMP_SOCK`, else `/run/locachy/winmaint/qmp.sock` (removed on
+  exit). `vm-stop` without `--qmp-sock` uses the same order. `locachy-winmaint vm-stop`
+  sends `system_powerdown`; with `--quit-after`, it also sends `quit` if the VM
+  is still up after `--wait` seconds. It exits nonzero when QMP refuses a
+  command, or when the socket still answers after the wait (or after `quit`).
+  `--powerdown-only` returns once `system_powerdown` is accepted, without
+  waiting; with no socket present, `vm-stop` does nothing and exits 0. On a
+  Wayland session, GTK display runs with `gtk,gl=off`. Every GTK
   display has `window-close=off`: closing the Maintenance Windows window never
   quits QEMU (the bar's middle-click, the overview's close, the window's own
   button), so Windows' power is never pulled with NTFS on the real partition
   left dirty. Stop Windows from the Home screen (its QMP stop) or shut it down
   inside Windows.
 - **Private OVMF and emulated TPM 2.0:** QEMU boots with read-only `OVMF_CODE`
-  and a private `/var/lib/locachy/winmaint/ovmf-vars.fd`, plus `swtpm` TPM 2.0
+  and a private `/var/lib/locachy/winmaint/vm/ovmf-vars.fd` (copied once from
+  the firmware's template by `vm`), plus `swtpm` TPM 2.0
   emulation, so Windows Setup and Windows Update never touch physical UEFI
-  NVRAM.
+  NVRAM. OVMF firmware is discovered from QEMU's JSON firmware descriptors
+  under `/etc/qemu/firmware/*.json` and `/usr/share/qemu/firmware/*.json`
+  (filtering to raw x86_64 UEFI flash pairs whose machine patterns match the
+  versioned machine that `q35` is an alias of in `qemu-system-x86_64 -machine help`,
+  excluding confidential-computing
+  and stateless descriptors), ranked `enrolled-keys` + `secure-boot` first, then
+  `secure-boot`, then standard UEFI (falling back to fixed
+  `/usr/share/edk2/x64` / `/usr/share/OVMF/x64` paths only when no descriptor
+  matches). Real host OVMF descriptor discovery is **UNVERIFIED**.
 - **Unattended hardening seed (`seed.img`):** when `--iso`, `--seed`, or
   `--virtio-iso` is passed, a read-only MBR-partitioned FAT removable USB disk
   (`usb-storage,removable=on`; 16 MiB FAT16 without drivers, FAT32 when
@@ -199,13 +283,13 @@ partitions:
     Scheduler can terminate during shutdown.
 - **Installation media from `locachy-winiso`:** when `vm` gets no `--iso` (or
   no `--virtio-iso`) and Windows is not yet installed on `LOCACHY_WIN_ESP` (no
-  `\EFI\Microsoft\Boot\bootmgfw.efi`, read with mtools), it asks
+  `\EFI\Microsoft\Boot\bootmgfw.efi`, read with mtools; an unreadable ESP counts as not installed), it asks
   `locachy-winiso path windows` (or `path virtio-win`) when that command exists
   next to `locachy-winmaint` or in `/usr/local/bin`. Contract: one absolute path
   on stdout and exit 0; exit 3 when the ISO is not available. Exit 3, any other
   answer (warned on stderr), or no such command attaches nothing, as before.
   An ISO given by `--iso` or `--virtio-iso`, or named by `locachy-winiso`, must
-  be a regular file: directories and devices are refused (a root QEMU reads them).
+  be a regular file readable by the VM's uid: directories and devices are refused.
   Options given on the command line always win, and once Windows is installed
   nothing is attached unasked. `create` takes no ISO, so it asks nothing.
 
@@ -240,7 +324,10 @@ attaches the image read-only as `usb-storage,removable=on` to custom Windows VMs
 4. **Layer 4 (self-healing `BootOrder`):** `locachy-efi --ensure-first` (invoked
    by `locachy-winmaint heal-boot` and `boot-guard`) restores `LOCachy` to the
    front of `BootOrder` and removes any Maintenance Windows entry from
-   `BootOrder`. On the Windows side, `LOCachyStorageBoot` performs the
+   `BootOrder`. `boot-guard` exits 1 when its ESP sanitize or its `locachy-efi --ensure-first`
+   fails, and `heal-boot` exits 1 when `--ensure-first` fails; only return codes
+   0 and 3 count as success (3 means `LOCachy` was made first again and the
+   Windows-first entry was released). On the Windows side, `LOCachyStorageBoot` performs the
    matching BCDEdit repair after Windows boots. While Windows is set to start
    first (next section), both sides preserve that order. The Windows shutdown
    hook repairs storage settings only.
@@ -339,8 +426,9 @@ The `rc.conf` key for the Settings row, and the default of `create` without
 - **Settings → Compute & VMs → Maintenance Windows → Maintenance VM settings** edits
   `/etc/locachy/containers/winmaint.conf` (`vm_memory`, `vm_cpus`, `vm_disk_bus`,
   `vm_nic`, `network`, `vm_freeze`, `vm_display`, `vm_iso`, `vm_virtio_iso`).
-  While the Maintenance Windows VM holds its lock, the `Windows virtual machine`
-  row reports `RUNNING` and accepts `s` for a clean QMP shutdown.
+  While `status --json` reports `lock_held` (a disk operation, or the VM disk
+  attached and not known to be idle), the `Windows virtual machine` row reports
+  `RUNNING` and accepts `s` for a clean QMP shutdown.
 
 ## Verification status (read first)
 
@@ -368,8 +456,13 @@ The `rc.conf` key for the Settings row, and the default of `create` without
   therefore handles storage only. Startup repair takes effect only after
   Windows has booted; to choose LOCachy for the very next boot, use **Return to
   LOCachy** before restarting.
-- **Not verified:** OMEN bare-metal NVMe boot and firmware behavior, operation
-  on physical battery power, or mounting a `virtiofs` share from Windows.
+- **Not verified (UNVERIFIED):** OMEN bare-metal NVMe boot and firmware behavior,
+  operation on physical battery power, mounting a `virtiofs` share from
+  Windows, Windows boot under the default `std` GPU, and real-host OVMF
+  descriptor discovery. The automated suite also does not exercise the LUKS2
+  JSON payload-offset query, dynamic LUKS mapper-name discovery, `--gpu
+  virtio-vga` refusal when QEMU lacks the device, or `reclaim --force-no-efi`
+  (all UNVERIFIED).
 
 ## Automated tests
 
@@ -391,10 +484,27 @@ sparse disk images, shrink-plan validation and the `init.c` C parser plus
 multi-ESP disambiguation compiled with both `gcc` and `musl-gcc -static`,
 `autounattend.xml` and seed scripts, mocked `locachy-efi` `BootNext`/`--ensure-first`
 flows, exclusive lock enforcement, and `locachy-boot` lean vs shrink-armed
-initramfs packing. It also checks that unprivileged `status` resolves disks and the root layout through `lsblk` when raw block reads are denied (mocked), and that privileged disk resolution stays raw-only.
+initramfs packing. It also checks that unprivileged `status` resolves disks and the root layout
+through `lsblk` when raw block reads are denied (mocked) — reporting
+`gpt_verified: false` and `lsblk_matched: true`, while raw GPT reads report
+`gpt_verified: true` and `lsblk_matched: false` — and that privileged disk
+resolution stays raw-only, that ext4 measurement fails closed when
+`resize2fs -P` fails or prints no minimum, that `vm-stop` fails on QMP errors
+and when QEMU still listens on the socket, and that `vm` defaults to `std` GPU
+with `virtio-vga` wired only via `--gpu virtio-vga`.
 For Windows first it checks the `BootOrder` transitions through `locachy-efi`
 with a mocked `efibootmgr` (in `test-efi.py`: Windows first, kept, released by
 Return to LOCachy, switched back, `LOCachy` never removed), `boot-default`'s
 state, status fields and its guard/heal/boot-once behaviour, the generated
 Windows scripts and shortcut (exact `bcdedit` commands), the `driver-seed`
 image's contents, and `vm`'s `locachy-winiso` lookup against a stub.
+For the privilege split it checks `vm-attach` with mocked `losetup`/`dmsetup`
+(root only, never `--owner 0`, the dm-linear table, the node and the VM
+directories given to the VM's uid, old UEFI variables kept, refusals while the
+disk is open, a disk left by a killed VM detached first) and `vm-detach`
+(loops freed, images and record removed, ESP stripped). It runs `vm` as the
+test user with stub `qemu-system-x86_64` and `swtpm`: both run as that uid,
+QEMU with `-sandbox`, and `vm` refuses root and an unattached disk. Real QEMU
+11.1.2 with KVM accepts the argv with `-sandbox`. Not run: a real `vm-attach`
+(root, `dmsetup`, udev permissions on `/dev/dm-N`) and a GTK display under
+`spawn=deny`; both are UNVERIFIED and are acceptance items for the devsim VM.

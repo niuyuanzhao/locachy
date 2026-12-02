@@ -1,0 +1,32 @@
+/*
+ * The growable buffer conf_transform callbacks build their replacement in
+ * (config.h). Its own file, not rc.c: a program that appends to a buffer
+ * links this and not rc.c's readers and writers.
+ */
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "base.h"
+#include "config.h"
+
+int conf_buf_add(struct conf_buf *b, const char *data, size_t n)
+{
+    if (n == 0) return 0;
+    if (n > SIZE_MAX - b->len - 1) { errno = EOVERFLOW; return -1; }
+    size_t need = b->len + n + 1;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) { cap = need; break; }
+            cap *= 2;
+        }
+        char *p = realloc(b->data, cap);
+        if (!p) return -1;
+        b->data = p; b->cap = cap;
+    }
+    memcpy(b->data + b->len, data, n);
+    b->len += n; b->data[b->len] = '\0';
+    return 0;
+}

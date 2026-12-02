@@ -7,27 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "base.h"
 #include "edit-buffer.h"
 
 #define MIN_GAP 4096
-
-int buffer_init(struct buffer *b)
-{
-    memset(b, 0, sizeof *b);
-    b->data = malloc(MIN_GAP);
-    b->line = malloc(16 * sizeof *b->line);
-    if (!b->data || !b->line) {
-        free(b->data);
-        free(b->line);
-        memset(b, 0, sizeof *b);
-        return -1;
-    }
-    b->size = b->gap_end = MIN_GAP;
-    b->line_size = 16;
-    b->line[0] = 0;
-    b->lines = 1;
-    return 0;
-}
 
 void buffer_free(struct buffer *b)
 {
@@ -90,62 +73,56 @@ static int lines_room(struct buffer *b, size_t more)
     return 0;
 }
 
-/* The line starts of the whole text again. */
-static int index_lines(struct buffer *b)
+/* The newlines of text: their count, and when line is not NULL the starts
+ * of the lines after them (offset by at) stored from there on. */
+static size_t newlines(const char *text, size_t len, size_t at, size_t *line)
 {
-    size_t n = 1, len = buffer_length(b);
-    for (size_t at = 0; at < len;) {
-        size_t chunk;
-        const char *p = buffer_chunk(b, at, &chunk), *end = p + chunk;
-        for (const char *q = p; (q = memchr(q, '\n', (size_t)(end - q))) != NULL; q++) {
-            n++;
+    size_t n = 0;
+    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) {
+        if (line) {
+            line[n] = at + (size_t)(q - text) + 1;
         }
-        at += chunk;
+        n++;
     }
-    if (n > b->line_size) {
-        size_t *line = realloc(b->line, (n + n / 2 + 16) * sizeof *line);
-        if (!line) {
-            return -1;
-        }
-        b->line = line;
-        b->line_size = n + n / 2 + 16;
+    return n;
+}
+
+/* data (size bytes, the text its first len) made all of the buffer, the gap
+ * after the text, and the line starts indexed again: 0, or -1 with data
+ * freed and the buffer as it was. */
+static int install(struct buffer *b, char *data, size_t len, size_t size)
+{
+    struct buffer next = *b;
+    next.data = data;
+    next.gap = len;
+    next.gap_end = next.size = size;
+    next.lines = 1;
+    if (lines_room(&next, newlines(data, len, 0, NULL)) < 0) {
+        free(data);
+        return -1;
     }
-    b->line[0] = 0;
-    b->lines = 1;
-    for (size_t at = 0; at < len;) {
-        size_t chunk;
-        const char *p = buffer_chunk(b, at, &chunk), *end = p + chunk;
-        for (const char *q = p; (q = memchr(q, '\n', (size_t)(end - q))) != NULL; q++) {
-            b->line[b->lines++] = at + (size_t)(q - p) + 1;
-        }
-        at += chunk;
-    }
+    next.line[0] = 0;
+    next.lines += newlines(data, len, 0, next.line + 1);
+    free(b->data);
+    *b = next;
     return 0;
+}
+
+int buffer_init(struct buffer *b)
+{
+    memset(b, 0, sizeof *b);
+    char *data = malloc(MIN_GAP);
+    return data ? install(b, data, 0, MIN_GAP) : -1;
 }
 
 int buffer_set(struct buffer *b, const char *text, size_t len)
 {
-    size_t size = len + MIN_GAP;
-    char *data = malloc(size);
+    char *data = malloc(len + MIN_GAP);
     if (!data) {
         return -1;
     }
     memcpy(data, text, len);
-    char *old = b->data;
-    size_t og = b->gap, oge = b->gap_end, os = b->size;
-    b->data = data;
-    b->gap = len;
-    b->gap_end = b->size = size;
-    if (index_lines(b) < 0) {
-        b->data = old;
-        b->gap = og;
-        b->gap_end = oge;
-        b->size = os;
-        free(data);
-        return -1;
-    }
-    free(old);
-    return 0;
+    return install(b, data, len, len + MIN_GAP);
 }
 
 int buffer_take(struct buffer *b, char *text, size_t len)
@@ -155,21 +132,7 @@ int buffer_take(struct buffer *b, char *text, size_t len)
         free(text);
         return -1;
     }
-    char *old = b->data;
-    size_t og = b->gap, oge = b->gap_end, os = b->size;
-    b->data = data;
-    b->gap = len;
-    b->gap_end = b->size = len + MIN_GAP;
-    if (index_lines(b) < 0) {
-        b->data = old;
-        b->gap = og;
-        b->gap_end = oge;
-        b->size = os;
-        free(data);
-        return -1;
-    }
-    free(old);
-    return 0;
+    return install(b, data, len, len + MIN_GAP);
 }
 
 size_t buffer_line_of(const struct buffer *b, size_t at)
@@ -188,12 +151,9 @@ size_t buffer_line_of(const struct buffer *b, size_t at)
 
 int buffer_insert(struct buffer *b, size_t at, const char *text, size_t len)
 {
-    size_t total = buffer_length(b), k = 0;
+    size_t total = buffer_length(b), k = newlines(text, len, 0, NULL);
     if (at > total) {
         at = total;
-    }
-    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) {
-        k++;
     }
     if (make_room(b, len) < 0 || lines_room(b, k) < 0) {
         return -1;
@@ -204,10 +164,7 @@ int buffer_insert(struct buffer *b, size_t at, const char *text, size_t len)
     size_t l = buffer_line_of(b, at);
     if (k) {
         memmove(&b->line[l + 1 + k], &b->line[l + 1], (b->lines - l - 1) * sizeof *b->line);
-        size_t i = l + 1;
-        for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) {
-            b->line[i++] = at + (size_t)(q - text) + 1;
-        }
+        newlines(text, len, at, &b->line[l + 1]);
         b->lines += k;
     }
     for (size_t i = l + 1 + k; i < b->lines; i++) {
@@ -257,17 +214,7 @@ int buffer_replace_many(struct buffer *b, const struct replacement *r, size_t n)
         from = r[i].at + r[i].len;
     }
     buffer_copy(b, from, len - from, data + to);
-    struct buffer next = *b;
-    next.data = data;
-    next.gap = out;
-    next.gap_end = next.size = size;
-    if (index_lines(&next) < 0) {
-        free(data);
-        return -1;
-    }
-    free(b->data);
-    *b = next;
-    return 0;
+    return install(b, data, out, size);
 }
 
 int buffer_byte(const struct buffer *b, size_t at)
@@ -334,77 +281,20 @@ size_t buffer_line_length(const struct buffer *b, size_t line)
     return end - b->line[line];
 }
 
-/* As screen.c's utf8(): a sequence whose bytes are all there and all
- * continuations, else the one byte as "?". */
+/* The base library's UTF-8 (base.h): a sequence whose bytes are all there
+ * and all continuations, else the one byte as "?". Only the calling
+ * convention (a length and a byte count) is edit's. */
 uint32_t text_decode(const char *s, size_t len, size_t *bytes)
 {
-    const unsigned char *p = (const unsigned char *)s;
-    unsigned char c = p[0];
-    *bytes = 1;
-    if (c < 0x80) {
-        return c;
-    }
-    int n = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 0;
-    if (n == 0 || (size_t)n + 1 > len) {
-        return '?';
-    }
-    uint32_t cp = c & (0x3Fu >> n);
-    for (int i = 1; i <= n; i++) {
-        if ((p[i] & 0xC0) != 0x80) {
-            return '?';
-        }
-        cp = (cp << 6) | (p[i] & 0x3F);
-    }
-    *bytes = (size_t)n + 1;
+    const unsigned char *start = (const unsigned char *)s, *p = start;
+    uint32_t cp = base_utf8_decode(&p, start + len);
+    *bytes = (size_t)(p - start);
     return cp;
 }
 
 int text_put(char *out, uint32_t cp)
 {
-    if (cp < 0x80) {
-        out[0] = (char)cp;
-        return 1;
-    }
-    if (cp < 0x800) {
-        out[0] = (char)(0xC0 | (cp >> 6));
-        out[1] = (char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp < 0x10000) {
-        out[0] = (char)(0xE0 | (cp >> 12));
-        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[2] = (char)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    out[0] = (char)(0xF0 | ((cp >> 18) & 0x07));
-    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[3] = (char)(0x80 | (cp & 0x3F));
-    return 4;
-}
-
-/* The combining blocks of Unicode, the variation selectors and the joiner:
- * what continues a grapheme cluster in the common scripts. */
-int text_combining(uint32_t cp)
-{
-    static const uint32_t ranges[][2] = {
-        { 0x0300, 0x036F }, { 0x0483, 0x0489 }, { 0x0591, 0x05BD }, { 0x05BF, 0x05BF },
-        { 0x05C1, 0x05C2 }, { 0x05C4, 0x05C5 }, { 0x05C7, 0x05C7 }, { 0x0610, 0x061A },
-        { 0x064B, 0x065F }, { 0x0670, 0x0670 }, { 0x06D6, 0x06DC }, { 0x06DF, 0x06E4 },
-        { 0x06E7, 0x06E8 }, { 0x06EA, 0x06ED }, { 0x0E31, 0x0E31 }, { 0x0E34, 0x0E3A },
-        { 0x0E47, 0x0E4E }, { 0x1AB0, 0x1AFF }, { 0x1DC0, 0x1DFF }, { 0x200D, 0x200D },
-        { 0x20D0, 0x20FF }, { 0x302A, 0x302F }, { 0x3099, 0x309A }, { 0xFE00, 0xFE0F },
-        { 0xFE20, 0xFE2F }, { 0x1F3FB, 0x1F3FF }, { 0xE0100, 0xE01EF },
-    };
-    if (cp < 0x300) {
-        return 0;
-    }
-    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++) {
-        if (cp >= ranges[i][0] && cp <= ranges[i][1]) {
-            return 1;
-        }
-    }
-    return 0;
+    return base_utf8_encode(cp, out);
 }
 
 uint32_t buffer_char(const struct buffer *b, size_t at, size_t *bytes)
@@ -460,7 +350,7 @@ size_t buffer_next_cluster(const struct buffer *b, size_t at)
     }
     while (at < total) {
         uint32_t next = buffer_char(b, at, &n);
-        if (!text_combining(next) && !(cp == 0x200D && next != '\n')) {
+        if (base_unicode_char_cells(next) != 0 && !(cp == 0x200D && next != '\n')) {
             break;
         }
         cp = next;
@@ -475,7 +365,7 @@ size_t buffer_prev_cluster(const struct buffer *b, size_t at)
         size_t p = buffer_prev_char(b, at), n;
         uint32_t cp = buffer_char(b, p, &n);
         at = p;
-        if (cp == '\n' || !text_combining(cp)) {
+        if (cp == '\n' || base_unicode_char_cells(cp) != 0) {
             /* A joiner before it joins it to what is before. */
             if (at > 0) {
                 size_t q = buffer_prev_char(b, at);

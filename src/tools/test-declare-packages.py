@@ -173,8 +173,9 @@ class DeclarePackages(unittest.TestCase):
         self.assertTrue(all(modules[m].get("choice") == "ime" for m in ("ime", "ime-zh")))
         # make-root.sh's module step, as the installers run it.
         script = (SOURCE / "make-root.sh").read_text()
-        step = script[script.index("python3 -I - "):]
+        step = script[script.index('python3 -I - "$s" '):]
         step = step[step.index("<<'PY'\n") + 7:step.index("\nPY\n")]
+        self.assertTrue(step.strip(), "extracted make-root.sh module selection step is empty")
         for ime, wanted, unwanted in (("zh", {"librime", "words", "rime-frost-git", "noto-fonts-cjk"}, set()),
                                       ("en", {"librime", "words"}, {"rime-frost-git", "noto-fonts-cjk"}),
                                       ("0", set(), {"librime", "noto-fonts-cjk"})):
@@ -189,16 +190,12 @@ class DeclarePackages(unittest.TestCase):
             leaves = set(declare.leaves((root / "packages").read_text()))
             self.assertTrue(wanted <= leaves, (ime, leaves))
             self.assertFalse(unwanted & leaves, (ime, leaves))
-        # settings' copies of the lists, and its Pinyin job bringing the fonts.
+        # settings reads the modules (packages, requires, fontconfig_lang) from
+        # the installed modules.json itself: no copy of the lists to compare.
         settings = (SOURCE / "progs/settings.c").read_text()
-        def define(name):
-            line = next(ln for ln in settings.splitlines() if ln.startswith(f"#define {name} "))
-            return line.split('"')[1].split()
-        self.assertEqual(define("IME_BASE_PACKAGES"), modules["ime"]["packages"])
-        self.assertEqual(define("IME_ZH_PACKAGES"), modules["ime-zh"]["packages"])
-        self.assertEqual(define("CJK_FONT_PACKAGES"), modules["cjk-fonts"]["packages"])
-        self.assertIn("CJK_FONT_PACKAGES", settings[settings.index("static int ime_zh_job(void)"):])
-        self.assertIn('font_lang_present("zh")', settings)  # the module's fontconfig_lang
+        self.assertIn('"/usr/local/share/locachy/modules.json"', settings)
+        self.assertNotIn("#define CJK_FONT_PACKAGES", settings)
+        self.assertIn("font_lang_present(lang)", settings)  # the module's fontconfig_lang
 
     def test_extdisplay_module_brings_what_make_builds_it_with_and_its_home_entry(self):
         """make.sh builds the receiver only with json-c and FFmpeg, and home lists
@@ -212,13 +209,14 @@ class DeclarePackages(unittest.TestCase):
         self.assertIn('"$src/progs/extdisplay-discovery.c"', make)
         self.assertIn('"$src/progs/extdisplay-advertise.c"', make)
         self.assertIn('$(pkg-config --libs avahi-core)', make)
-        self.assertIn("-o /usr/local/bin/extdisplay ", make)
+        # The receiver is installed as /usr/local/bin/extdisplay ($bin of make.sh).
+        self.assertTrue("-o /usr/local/bin/extdisplay " in make or '-o "$bin/extdisplay" ' in make)
+        self.assertIn("bin=/usr/local/bin ", make)
         self.assertEqual(module["rc"], {"program_extdisplay": "/usr/local/bin/extdisplay"})
-        settings = (SOURCE / "progs/settings.c").read_text()
-        row = settings[settings.index('{ N_("Extended display (extdisplay)")'):]
-        row = row[:row.index("},")]
-        self.assertIn('"%s"' % " ".join(module["packages"]), row)
-        self.assertIn('"program_extdisplay", "/usr/local/bin/extdisplay"', row)
+        # settings' row installs the module's packages and sets its rc keys from
+        # modules.json (it keeps no copy of either).
+        self.assertNotIn('"program_extdisplay", "/usr/local/bin/extdisplay"',
+                         (SOURCE / "progs/settings.c").read_text())
 
 
 if __name__ == "__main__":

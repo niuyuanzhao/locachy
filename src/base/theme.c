@@ -180,18 +180,7 @@ int theme_watch_open(void)
 
 int theme_watch_read(int fd)
 {
-    union { struct inotify_event alignment; char bytes[4096]; } events;
-    const char *name = strrchr(RC_CONF, '/') + 1;
-    int changed = 0;
-    ssize_t n;
-    while ((n = read(fd, events.bytes, sizeof events.bytes)) > 0) {
-        for (size_t i = 0; i < (size_t)n;) {
-            const struct inotify_event *ev = (const void *)(events.bytes + i);
-            if ((ev->len && !strcmp(ev->name, name)) || (ev->mask & (IN_Q_OVERFLOW | IN_IGNORED))) changed = 1;
-            i += sizeof *ev + ev->len;
-        }
-    }
-    return changed && theme_reload();
+    return base_inotify_name_changed(fd, strrchr(RC_CONF, '/') + 1) && theme_reload();
 }
 #else
 int theme_watch_open(void) { return -1; }

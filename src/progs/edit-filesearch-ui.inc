@@ -14,22 +14,44 @@ static struct {
     int initialized;
 } filesearch_ui;
 
+/* Kate's search plugin (addons/search/SearchPlugin.cpp). Scope 0 is its
+ * "In Folder", 1 "In Current Project", 2 "In Open Files". */
 static void filesearch_init(void)
 {
     if (filesearch_ui.initialized) return;
     filesearch_ui.initialized = 1;
+    /* readSessionConfig's defaults: Place 1 (In Open Files), Recursive on,
+     * hidden files and symbolic links off, an empty folder. */
+    filesearch_ui.scope = 2;
     filesearch_ui.recursive = 1;
     filesearch_ui.pattern = strdup(""); filesearch_ui.replace = strdup("");
     filesearch_ui.include = strdup("*"); filesearch_ui.exclude = strdup("");
-    char folder[PATH_MAX] = "";
-    struct tab *t = cur_tab();
-    if (project && project->root[0]) snprintf(folder, sizeof folder, "%s", project->root);
-    else if (t && t->doc->path[0]) {
-        snprintf(folder, sizeof folder, "%s", t->doc->path);
-        char *slash = strrchr(folder, '/'); if (slash) *slash = '\0';
+    filesearch_ui.root = strdup("");
+}
+/* The folder of document d: "/" for a file in /, "" for a document without a
+ * file. The Documents list uses it too (edit-documents.inc, included later). */
+static void doc_dir(const struct doc *d, char *out, size_t size)
+{
+    snprintf(out, size, "%s", d->path);
+    char *slash = strrchr(out, '/');
+    if (!slash) {
+        out[0] = '\0';
+    } else {
+        slash[slash == out] = '\0';
     }
-    /* Never silently choose '/' or a user's entire home as the scope. */
-    filesearch_ui.root = strdup(folder);
+}
+/* setCurrentFolder: the active document's folder (localFileDirUp of its URL;
+ * an untitled document has none, which empties the folder); without an
+ * active view the folder is kept. only_empty is openSearchView's case: it
+ * fills an empty folder only. */
+static void filesearch_current_folder(int only_empty)
+{
+    struct tab *t = cur_tab();
+    if (!t || (only_empty && filesearch_ui.root && *filesearch_ui.root)) return;
+    char folder[PATH_MAX];
+    doc_dir(t->doc, folder, sizeof folder);
+    char *next = strdup(folder);
+    if (next) { free(filesearch_ui.root); filesearch_ui.root = next; }
 }
 static int filesearch_prompt(const char *label, char **value)
 {
@@ -64,6 +86,8 @@ static void filesearch_tick(void)
 static int filesearch_start_ui(void)
 {
     filesearch_init();
+    /* startSearch: In Open Files without a document starts nothing. */
+    if (filesearch_ui.scope == 2 && ndocs == 0) return 0;
     /* Open Documents is a scope; Folder/Project use the same snapshots only
      * as overlays on their enumerated paths, never silently widening scope. */
     struct edit_search_source *sources = calloc(ndocs ? (size_t)ndocs : 1, sizeof *sources);
@@ -73,9 +97,31 @@ static int filesearch_start_ui(void)
         sources[count++] = (struct edit_search_source){docs[i]->path, buffer_text(&docs[i]->buf), doc_len(docs[i])};
     }
     const char *root = filesearch_ui.root ? filesearch_ui.root : "";
+    /* Kate's startSearch takes an empty folder as QDir(""), the program's
+     * current folder, and searches it; so does edit. */
+    char cwd[PATH_MAX];
+    if (filesearch_ui.scope == 0 && !*root) {
+        if (!getcwd(cwd, sizeof cwd)) {
+            char text[256];
+            snprintf(text, sizeof text, _("Search was not started: the current folder cannot be read (%s)."), strerror(errno));
+            free(sources); error_box(text); return 0;
+        }
+        root = cwd;
+    }
     if (filesearch_ui.scope == 1) {
         if (!project || !project->root[0]) { free(sources); error_box(_("There is no current project. Choose Folder or Open Documents.")); return 0; }
         root = project->root;
+    } else if (filesearch_ui.scope == 0 && *root) {
+        /* startSearch: a folder that is not there is not searched (bug 489581). */
+        struct stat st;
+        file_as_user(1);
+        int there = stat(root, &st) == 0 && S_ISDIR(st.st_mode);
+        file_as_user(0);
+        if (!there) {
+            char text[PATH_MAX + 128];
+            snprintf(text, sizeof text, _("Search was not started as directory '%.*s' to search in doesn't exist."), utf8_fit(root, PATH_MAX), root);
+            free(sources); error_box(text); return 0;
+        }
     }
     struct edit_filesearch_options options = {
         .root = root, .pattern = filesearch_ui.pattern, .include = filesearch_ui.include, .exclude = filesearch_ui.exclude,
@@ -92,15 +138,10 @@ static int filesearch_start_ui(void)
     say_toast(_("Find in Files: searching in background"));
     return 1;
 }
-static struct doc *filesearch_open_doc(const char *path)
-{
-    for (int i = 0; i < ndocs; i++) if (!strcmp(docs[i]->path, path)) return docs[i];
-    return NULL;
-}
 static void filesearch_open_match(struct edit_filematch *match)
 {
     if (!match) return;
-    struct doc *d = filesearch_open_doc(match->path);
+    struct doc *d = doc_for_path(match->path);
     if (!d) d = open_file(match->path);
     if (!d) return;
     struct tab *t = show_doc(active, d);
@@ -130,7 +171,7 @@ static void filesearch_replace_checked(void)
         struct edit_filematch *m = edit_filesearch_match(search, i);
         if (!m->checked || g_hash_table_contains(visited, m->path)) continue;
         g_hash_table_add(visited, m->path);
-        struct doc *d = filesearch_open_doc(m->path);
+        struct doc *d = doc_for_path(m->path);
         /* Files opened from results become buffer edits, never disk overwrites.
          * They must still represent the exact unmodified on-disk snapshot. */
         if ((m->from_buffer && !d) || (d && (d->readonly || (!m->from_buffer &&
@@ -146,11 +187,7 @@ static void filesearch_replace_checked(void)
         e = edit_filesearch_plan_validate(&plan, text, length);
         if (!e && d) {
             uint8_t normalized[DIGEST_SIZE];
-            GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA1);
-            char header[40]; int hn = snprintf(header, sizeof header, "blob %zu", doc_len(d));
-            g_checksum_update(sum, (const guchar *)header, hn + 1);
-            g_checksum_update(sum, (const guchar *)buffer_text(&d->buf), (gssize)doc_len(d));
-            gsize dn = DIGEST_SIZE; g_checksum_get_digest(sum, normalized, &dn); g_checksum_free(sum);
+            file_blob_digest(buffer_text(&d->buf), doc_len(d), normalized);
             if (memcmp(normalized, plan.text_digest, DIGEST_SIZE)) e = ESTALE;
         }
         if (!e && d) {
@@ -172,6 +209,12 @@ static void filesearch_replace_checked(void)
     }
     g_hash_table_unref(visited);
     char text[96]; snprintf(text, sizeof text, P_("Replaced %zu match; search again", "Replaced %zu matches; search again", changed), changed); say_toast(text);
+}
+/* A list index moved to "to", held in 0..n-1: the wheel and the paging of
+ * the lists clamp, they do not wrap (with n = 0 a "to" of 0 or more gives -1). */
+static long list_clamp(long to, long n)
+{
+    return to < 0 ? 0 : to >= n ? n - 1 : to;
 }
 /* Unlike ui_menu, the results view must drain its worker while waiting. -2
  * asks its caller to rebuild the labels after progress, without losing focus. */
@@ -196,22 +239,23 @@ static int filesearch_result_menu(const char *const *items, int n, int *focus)
         size_t before = edit_filesearch_count(filesearch_ui.search);
         int active_before = filesearch_active();
         struct pollfd p = {edit_filesearch_fd(filesearch_ui.search), POLLIN, 0};
-        int key = key_poll_many(&p, 1, active_before ? 50 : -1);
+        int key = key_poll_many(&p, 1, active_before ? 50 : -1), mods = keys_modifiers();
         filesearch_tick();
-        if (key == 27) return -1;
+        /* A quit (Ctrl+Q, Alt+F4, the window's close) cancels the list and is
+         * asked by the main loop; Esc and q cancel (the list rule). */
+        if (quit_key(key, mods) || key_list_action(key, mods) == ACT_CANCEL) return -1;
         if (key == '\n') return *focus;
         if (key == K_UP) *focus = (*focus + n - 1) % n;
         else if (key == K_DOWN || key == '\t') *focus = (*focus + 1) % n;
         else if (key == K_BOL) *focus = 0;
         else if (key == K_EOL) *focus = n - 1;
-        else if (key == K_PGUP) *focus = *focus > visible ? *focus - visible : 0;
-        else if (key == K_PGDN) *focus = *focus + visible < n ? *focus + visible : n - 1;
+        else if (key == K_PGUP) *focus = (int)list_clamp(*focus - visible, n);
+        else if (key == K_PGDN) *focus = (int)list_clamp(*focus + visible, n);
         else if (key == K_POINTER) {
             const struct pointer_event *event = pointer_last();
             int inside = event->col >= x && event->col < x + width && event->row >= y && event->row < y + visible;
             if (inside && event->wheel) {
-                long to = *focus - (long)event->wheel;
-                *focus = to < 0 ? 0 : to >= n ? n - 1 : (int)to;
+                *focus = (int)list_clamp(*focus - (long)event->wheel, n);
             } else if (event->button && event->pressed) {
                 if (!inside) return -1;
                 int id = ui_hit_at(event->col, event->row) - HIT_DIALOG;
@@ -234,7 +278,7 @@ static void filesearch_results_ui(void)
         const char *status = *edit_filesearch_error(search) ? edit_filesearch_error(search) :
                              *edit_filesearch_warning(search) ? edit_filesearch_warning(search) :
                              filesearch_active() ? _("Searching...") : _("Results");
-        snprintf(labels[n], sizeof labels[n], P_("%.*s: %zu match", "%.*s: %zu matches", count), utf8_fit(status, 650), status, count); items[n] = labels[n]; n++;
+        snprintf(labels[n], sizeof labels[n], P_("%.*s: %zu match", "%.*s: %zu matches", count), utf8_fit(status, 255), status, count); items[n] = labels[n]; n++;
         for (size_t i = first; i < count && i < first + 16; i++) {
             struct edit_filematch *m = edit_filesearch_match(search, i);
             snprintf(labels[n], sizeof labels[n], "[%c] %.*s:%zu:%zu  %.*s", m->checked ? 'x' : ' ', utf8_fit(m->path, 300), m->path, m->line, m->column, utf8_fit(m->preview, 300), m->preview);
@@ -260,15 +304,18 @@ static void filesearch_results_ui(void)
         if (picked > 0 && index < count && index < first + 16) {
             struct edit_filematch *m = edit_filesearch_match(search, index); filesearch_ui.selected = index;
             const char *const actions[] = {_("Open result"), _("Toggle checked"), _("Cancel"), NULL};
-            int action = ui_menu(2, 3, actions);
+            int action = edit_menu(2, 3, actions);
             if (action == 0) { filesearch_open_match(m); return; }
             if (action == 1) m->checked = !m->checked;
         }
     }
 }
+/* openSearchView (Find in Files): an empty folder becomes the active
+ * document's; the place is kept. */
 static void filesearch_menu(void)
 {
     filesearch_init();
+    filesearch_current_folder(1);
     for (;;) {
         filesearch_tick();
         char text[14][512]; const char *items[15];
@@ -288,9 +335,12 @@ static void filesearch_menu(void)
         snprintf(text[12], sizeof text[12], "%s", _("Cancel running search")); snprintf(text[13], sizeof text[13], "%s", _("Close"));
         for (int i = 0; i < 14; i++) items[i] = text[i];
         items[14] = NULL;
-        switch (ui_menu(1, 3, items)) {
+        switch (edit_menu(1, 3, items)) {
         case 0: filesearch_prompt(_("Find in Files:"), &filesearch_ui.pattern); break;
-        case 1: filesearch_ui.scope = (filesearch_ui.scope + 1) % 3; break;
+        case 1: /* searchPlaceChanged: choosing In Folder sets the current folder */
+            filesearch_ui.scope = (filesearch_ui.scope + 1) % 3;
+            if (filesearch_ui.scope == 0) filesearch_current_folder(0);
+            break;
         case 2: filesearch_prompt(_("Search folder:"), &filesearch_ui.root); break;
         case 3: filesearch_prompt(_("Include globs (; separated):"), &filesearch_ui.include); break;
         case 4: filesearch_prompt(_("Exclude globs (; separated):"), &filesearch_ui.exclude); break;

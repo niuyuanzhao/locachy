@@ -49,6 +49,10 @@ int tree_rows(struct project *p, struct node **rows, int *depth, int max);
  * *truncated set when there were more. The count, or -1 without memory.
  * The tree's own folders are neither opened nor read by it. */
 int project_files(struct project *p, char ***paths, int max, int *truncated);
+/* The output of git ARGS (args[0] "git") run as the user in folder root:
+ * malloc'd (*len bytes), or NULL when git failed or exited non-zero. The one
+ * git runner of edit (the project listing and the checksum lookup). */
+char *project_git(const char *root, char *const args[], size_t *len);
 void project_files_free(char **paths, int n);
 
 #endif

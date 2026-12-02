@@ -5,7 +5,6 @@ The private RC sockets belong to rclone, not to applications. All backend and
 credential handling remains rclone's. The host control socket accepts root only.
 """
 import ctypes
-import errno
 import fcntl
 import hashlib
 import http.client
@@ -25,13 +24,18 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
+import locachy_config  # noqa: E402 (after the bytecode switch: nothing cached in the library)
+import locachy_network  # noqa: E402
+import locachy_sys  # noqa: E402
+
 RCLONE = "/usr/bin/rclone"
 FUSERMOUNT = "/usr/bin/fusermount3"
 RUNTIME = Path("/run/locachy/cloud")
 CONTROL = RUNTIME / "control.sock"
 STATUS = RUNTIME / "status"
-NETNS = "/run/netns/locachy-net"
-RESOLVER = "/etc/netns/locachy-net/resolv.conf"
+NETNS_NAME = "locachy-net"
+NETNS = f"/run/netns/{NETNS_NAME}"
+RESOLVER = f"/etc/netns/{NETNS_NAME}/resolv.conf"
 FUSE_CONF = Path("/etc/fuse.conf")
 LIMIT = 16384
 REFRESH_TIMEOUT = 30
@@ -89,6 +93,21 @@ def mounts():
             if sep and len(a) >= 6 and len(b) >= 2:
                 rows[unescape_mount(a[4])] = (b[0], unescape_mount(b[1]))
     return rows
+
+
+def ensure_fuse_conf(path=None):
+    """Idempotently ensure user_allow_other is present in fuse.conf without following symlinks."""
+    target = FUSE_CONF if path is None else Path(path)
+
+    def transform(original):
+        data = b"" if original is None else original
+        if re.search(rb"^[ \t]*user_allow_other[ \t]*(?:#[^\r\n]*)?\r?$", data, re.M):
+            return locachy_config.UNCHANGED
+        if data and not data.endswith(b"\n"):
+            data += b"\n"
+        return data + b"user_allow_other\n"
+
+    locachy_config.transaction(target, transform)
 
 
 def make_directory(path, uid, gid, mode):
@@ -266,16 +285,8 @@ class Service:
                 pass
 
     def _drain_fd(self, fd):
-        while True:
-            try:
-                if not os.read(fd, 65536):
-                    break
-            except BlockingIOError:
-                break
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-                    break
-                break
+        # Unexpected errors are raised, not hidden (locachy_network.drain_fd).
+        locachy_network.drain_fd(fd)
 
     def _config_signature(self):
         try:
@@ -390,11 +401,7 @@ class Service:
         if str(self.drives) not in mounts():
             run(["mount", "--bind", str(self.drives), str(self.drives)])
         run(["mount", "--make-shared", str(self.drives)])
-        fuse = FUSE_CONF
-        text = fuse.read_text() if fuse.exists() else ""
-        if not re.search(r"^\s*user_allow_other\s*(?:#.*)?$", text, re.M):
-            with fuse.open("a") as f:
-                f.write("\nuser_allow_other\n")
+        ensure_fuse_conf()
         CONTROL.unlink(missing_ok=True)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.server.bind(str(CONTROL))
@@ -802,7 +809,9 @@ def main():
             if len(args) != 2 or not safe_name(args[1]):
                 raise CloudError("choose a remote to reconnect")
             command += ["reconnect", args[1] + ":"]
-        os.execvp("ip", ["ip", "netns", "exec", "locachy-net", *user_command(user, command)])
+        # In locachy-net (its resolver too); never on the host's network.
+        argv = locachy_sys.netns_argv(user_command(user, command), NETNS_NAME, required=True)
+        os.execvp(argv[0], argv)
     if args:
         raise CloudError("usage: rclone-client [--config | --reconnect REMOTE | --refresh PATH | --unmount PATH]")
     service = Service()

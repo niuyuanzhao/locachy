@@ -3,11 +3,13 @@
 
 Use init=/path/to/test-tailnet-ssh.py locachy.tailnet-ssh-test=1 at boot.
 The guest needs a writable throwaway root (not the initial ramfs), cgroup v2,
-veth, nftables, OverlayFS, sudo, a static /usr/bin/busybox, and the installed
-locachy-compute and static app-init. The test creates a guest-only sudoers file.
+veth, nftables, sudo, a static /usr/bin/busybox, and the installed
+locachy-compute with the compute module's Podman and crun. The test creates a
+guest-only sudoers file.
 No physical or emulated network card or real Tailscale account is needed.
 """
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import time
 import traceback
 
@@ -33,10 +36,14 @@ ACL = HOST.parent / "authorized_keys"
 RESOLVER = Path("/etc/netns/locachy-net/resolv.conf")
 WORK = Path("/tmp/ssh-test")
 COMPUTE = "/usr/local/bin/locachy-compute"
+COMPUTE_CONTROL = Path("/run/locachy/compute/control")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 COMPUTE_ROOT = CGROUP_ROOT / "locachy-compute"
 GATES = Path("/home/sshfixture/compute-gates")
-COMPUTE_JOBS = (("ssh-ok", "succeeded", 0), ("ssh-fail", "failed", 37), ("ssh-stop", "stopped", 43))
+# The host cannot cancel one Podman exec session (job stop refuses it), so the last
+# job ends by the guest's own kill and records the workload's exit status.
+COMPUTE_JOBS = (("ssh-ok", "succeeded", 0), ("ssh-fail", "failed", 37), ("ssh-kill", "failed", 43))
+GUEST_KILL = "ssh-kill"
 SSH_OPTS = ["-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=2",
             "-o", "ConnectionAttempts=1", "-o", f"UserKnownHostsFile={WORK}/known_hosts",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
@@ -232,42 +239,107 @@ def process_exited(pid):
 def compute_ssh(addr, *args):
     try:
         result = run(*ssh_args(addr), shlex.join(("sudo", "-n", COMPUTE, *args)),
-                     capture_output=True, text=True, timeout=18)
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=18)
     except subprocess.CalledProcessError as exc:
         raise AssertionError(f"remote compute {args!r} exited {exc.returncode}: {exc.stderr}") from exc
     return result.stdout
+
+
+def compute_refused(addr, *args):
+    """The stderr of a remote compute command that must fail."""
+    result = subprocess.run((*ssh_args(addr), shlex.join(("sudo", "-n", COMPUTE, *args))), stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=18)
+    if result.returncode == 0:
+        raise AssertionError(f"remote compute {args!r} succeeded: {result.stdout}")
+    return result.stderr
 
 
 def compute_setup():
     # This fixture is only reachable under the disposable guest's PID 1 guard.
     write("/etc/sudoers", f"sshfixture ALL=(root) NOPASSWD: {COMPUTE}\n", 0o440)
     rootfs = WORK / "compute-rootfs"
-    (rootfs / "bin").mkdir(parents=True)
+    for directory in ("bin", "sbin", "etc", "tmp"):
+        (rootfs / directory).mkdir(parents=True)
     shutil.copy2("/usr/bin/busybox", rootfs / "bin/busybox")
-    for tool in ("sh", "sleep"):
+    # Every compute connection runs the guest's env -i before its command.
+    for tool in ("env", "sh", "sleep"):
         (rootfs / "bin" / tool).symlink_to("busybox")
+    # The image's own init, found at import and taken by env create without --init:
+    # the instance's PID 1, which exits 0 on Podman's stop signal (TERM, or SIGRTMIN+3,
+    # signal 37, in the systemd mode Podman runs a /sbin/init command in).
+    write(rootfs / "sbin/init", "#!/bin/sh\ntrap 'exit 0' TERM INT 37\nwhile :; do sleep 1 & wait $!; done\n", 0o755)
+    # Images are imported only from a regular archive file with its trusted SHA-256.
+    archive = WORK / "compute-rootfs.tar"
+    with tarfile.open(archive, "w") as tf:
+        tf.add(rootfs, arcname=".")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     GATES.mkdir()
     os.chown(GATES, 1000, 1000)
-    compute_ssh(SERVER6, "image", "import", "ssh-fixture", str(rootfs))
-    # Concurrent jobs must not share an OverlayFS upper/work pair.
+    image = json.loads(compute_ssh(SERVER6, "image", "import", "ssh-fixture", str(archive), "--sha256", digest))
+    check(image.get("archive_kind") == "rootfs" and image.get("verification") == "user-sha256"
+          and image.get("sha256") == digest and image.get("guest_init") == "/sbin/init",
+          "compute image import over SSH checks the archive's SHA-256 and finds its own init")
+    # Each job runs in its own env, so each has its own instance and writable root.
     for job, _, _ in COMPUTE_JOBS:
-        compute_ssh(SERVER6, "env", "create", job, "--image", "ssh-fixture",
-                    "--net", "none", "--mount", f"{GATES}:/gates:ro")
+        env = json.loads(compute_ssh(SERVER6, "env", "create", job, "--image", "ssh-fixture",
+                                     "--net", "none", "--mount", f"{GATES}:/gates:ro"))
+        check(env.get("init") == "/sbin/init", f"{job}: env create takes the image's own init")
 
 
 def compute_status(addr, job):
     return json.loads(compute_ssh(addr, "job", "status", job, "--json"))
 
 
+def cgroup_line(pid):
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return ""
+
+
+def cgroup_pids(group):
+    """Every process in group and the groups below it."""
+    pids = []
+    for procs in group.rglob("cgroup.procs"):
+        try:
+            pids += [int(pid) for pid in procs.read_text().split()]
+        except OSError:
+            pass
+    return pids
+
+
+def cmdline(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+
+
 def check_job_running(record):
-    group = COMPUTE_ROOT / f"job-{record['job_id']}"
-    launcher = Path(f"/proc/{record['pid']}/cgroup")
-    supervisor = Path(f"/proc/{record['supervisor']['pid']}/cgroup")
-    check(record["state"] == "running" and record["cgroup"] == str(group)
-          and "populated 1" in (group / "cgroup.events").read_text().splitlines()
-          and launcher.read_text() == f"0::/{group.relative_to(CGROUP_ROOT)}\n"
-          and supervisor.read_text() == "0::/locachy-compute/supervisors\n",
-          f"{record['job_id']}: real payload and supervisor cgroups are outside the SSH service cgroup")
+    """A detached job is a Podman exec session in its env's instance, and no host cgroup
+    is made per job or per SSH session: the Podman client and log supervisor run
+    in the instance's shared launcher leaf, and the payload runs in the container
+    cgroup Podman reports for the instance."""
+    job = record["job_id"]
+    env = COMPUTE_ROOT / f"env-{job}"
+    instance = f"/{env.relative_to(CGROUP_ROOT)}/podman/"
+    check(record["state"] == "running" and record["cgroup"].startswith(instance),
+          f"{job}: runs in its instance's own cgroup under {instance}")
+    launcher = f"0::/{(env / 'podman' / 'launcher').relative_to(CGROUP_ROOT)}\n"
+    pid = record["pid"]
+    try:
+        eventually(lambda: cgroup_line(pid) == launcher, f"{job}: its podman exec client is in the launcher leaf")
+    except AssertionError as exc:
+        status = Path(record["log"]).with_suffix(".json").read_text()
+        log = Path(record["log"]).read_text(errors="replace")
+        raise AssertionError(f"{exc}; pid={pid}, cgroup={cgroup_line(pid)!r}, cmdline={cmdline(pid)!r}; "
+                             f"status={status}, output={log!r}") from exc
+    container = CGROUP_ROOT / record["cgroup"].lstrip("/")
+    eventually(lambda: any(f"{job}-stdout" in cmdline(pid) for pid in cgroup_pids(container)),
+               f"{job}: its payload runs in the instance's container cgroup, outside the SSH service cgroup")
+    check(cgroup_line(record["supervisor"]["pid"]) == launcher
+          and not (COMPUTE_ROOT / "supervisors").exists() and not any(env.rglob("job-*")),
+          f"{job}: the log supervisor shares the instance launcher; no per-job host cgroup")
 
 
 def submit_compute(addr, job, command):
@@ -281,14 +353,17 @@ def check_job_done(rec, job, state, code, log):
             or log.splitlines() != [f"{job}-stdout", f"{job}-stderr"]):
         raise AssertionError(f"{description}: status {rec!r}, log {log!r}")
     check(True, description)
-    group = COMPUTE_ROOT / f"job-{job}"
-    check(rec.get("cgroup") == str(group) and not group.exists() and "cleanup_error" not in rec,
-          f"{job}: payload cgroup removed before terminal status")
+    container = CGROUP_ROOT / rec["cgroup"].lstrip("/")
+    check(process_exited(rec["pid"]) and not any(f"{job}-stdout" in cmdline(pid) for pid in cgroup_pids(container))
+          and not any(key in rec for key in ("launch_error", "supervisor_error", "cleanup_error"))
+          and "populated 1" in (COMPUTE_ROOT / f"env-{job}" / "podman" / "cgroup.events").read_text().splitlines(),
+          f"{job}: its exec session left the instance before terminal status; the instance keeps running")
 
 
 def exercise():
     files()
     service = subprocess.Popen((CLIENT,), start_new_session=True)
+    compute_service = None
     try:
         time.sleep(0.2)
         check(service.poll() is None and not GROUP.exists(), "waits for network namespace before running sshd")
@@ -338,17 +413,25 @@ def exercise():
             input=f"get sample {WORK}/download\n", text=True)
         check((WORK / "download").read_text() == "tailnet file transfer\n", "SFTP session")
 
+        # Detached compute clients run as the operator and use the real service
+        # to enter the launcher cgroup. The host SSH listener is not that service.
+        compute_service = subprocess.Popen(("nsenter", f"--net={NET}", "--", COMPUTE, "serve"))
+        eventually(COMPUTE_CONTROL.is_socket, "compute service opens its cgroup delegation socket")
         compute_setup()
-        # Each workload waits for a release or stop from a later SSH connection,
-        # so none can finish before the submitting session closes and sshd rebinds.
+        # Each workload waits for a release from a later SSH connection (its gate, or
+        # the guest's own kill), so none can finish before the submitting session
+        # closes and sshd rebinds.
+        supervisors = []
         for job, state, code in COMPUTE_JOBS:
-            if state == "stopped":
-                command = (f"trap 'echo {job}-stderr >&2; exit {code}' TERM; "
+            if job == GUEST_KILL:
+                command = (f"echo $$ > /tmp/{job}.pid; trap 'echo {job}-stderr >&2; exit {code}' TERM; "
                            f"echo {job}-stdout; while :; do sleep 0.05; done")
             else:
                 command = (f"while [ ! -e /gates/{job} ]; do sleep 0.05; done; "
                            f"echo {job}-stdout; echo {job}-stderr >&2; exit {code}")
-            check_job_running(submit_compute(SERVER6, job, command))
+            record = submit_compute(SERVER6, job, command)
+            check_job_running(record)
+            supervisors.append(record["supervisor"]["pid"])
 
         ip("route", "replace", f"{SERVER4}/32", "via", LAN4, "dev", "lan-test")
         check(refused((*ssh_args(), "true"), "timed out|refused"), "blocks same tailnet address via LAN ingress")
@@ -382,21 +465,35 @@ def exercise():
         for job, state, code in COMPUTE_JOBS:
             check(compute_status(NEXT4, job).get("state") == "running",
                   f"{job}: detached job survives SSH disconnect and sshd rebind")
-            if state == "stopped":
+            if job == GUEST_KILL:
                 # The launch acknowledgement only proves exec succeeded. Wait
                 # for the first log line, printed after the TERM trap is armed.
                 eventually(lambda: compute_ssh(NEXT4, "job", "log", job) == f"{job}-stdout\n",
                            f"{job}: workload is ready to handle TERM")
-                record = json.loads(compute_ssh(NEXT4, "job", "stop", job))
-                check(compute_status(NEXT4, job) == record, f"{job}: stop result is persisted")
+                # The host does not cancel a single Podman exec session: job stop says
+                # why and leaves it running; the guest's own process control ends it.
+                refusal = compute_refused(NEXT4, "job", "stop", job)
+                check("guest's process controls" in refusal and compute_status(NEXT4, job).get("state") == "running",
+                      f"{job}: job stop refuses an active exec session with the reason and leaves it running")
+                compute_ssh(NEXT4, "shell", job, "--", "/bin/sh", "-c",
+                            f'read pid < /tmp/{job}.pid; kill -TERM "$pid"')
+                release = "the guest's own kill"
             else:
                 run(*ssh_args(NEXT4), f"touch {GATES / job}")
-                eventually(lambda: compute_status(NEXT4, job).get("state") not in ("starting", "running"),
-                           f"{job}: reaches terminal state after gate is released over SSH")
-                record = compute_status(NEXT4, job)
-            check_job_done(record, job, state, code, compute_ssh(NEXT4, "job", "log", job))
-        eventually(lambda: "populated 0" in (COMPUTE_ROOT / "supervisors/cgroup.events").read_text().splitlines(),
-                   "all detached compute supervisors exit")
+                release = "its gate"
+            eventually(lambda: compute_status(NEXT4, job).get("state") not in ("starting", "running"),
+                       f"{job}: reaches terminal state after {release}, sent over SSH")
+            check_job_done(compute_status(NEXT4, job), job, state, code, compute_ssh(NEXT4, "job", "log", job))
+        eventually(lambda: all(process_exited(pid) for pid in supervisors), "all detached compute job supervisors exit")
+        # An env's instance outlives its connections; stopping it over SSH shuts its
+        # own init down cleanly and leaves no process in its cgroup tree (kept for
+        # the next start).
+        for job, _, _ in COMPUTE_JOBS:
+            stopped = json.loads(compute_ssh(NEXT4, "env", "stop", job))
+            events = COMPUTE_ROOT / f"env-{job}" / "cgroup.events"
+            check(stopped.get("running") is False and stopped.get("guest_exit_code") == 0
+                  and (not events.exists() or "populated 0" in events.read_text().splitlines()),
+                  f"{job}: env stop over SSH ends the guest init with exit 0 and empties the instance's cgroup")
 
         detached = ssh_detached(NEXT4)
         # Stop the SSH service after the compute jobs are complete. The service
@@ -408,6 +505,9 @@ def exercise():
               "no remaining SSH listener, cgroup, or firewall table")
         check(process_exited(detached), "service stop kills ordinary detached SSH process")
     finally:
+        if compute_service is not None and compute_service.poll() is None:
+            compute_service.terminate()
+            compute_service.wait(timeout=10)
         if service.poll() is None:
             service.terminate()
             service.wait(timeout=10)

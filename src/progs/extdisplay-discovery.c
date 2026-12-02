@@ -81,12 +81,6 @@ int extdisplay_discovery_start_ex(struct extdisplay_discovery *d, int netns, int
     return 0;
 }
 
-int extdisplay_discovery_start(struct extdisplay_discovery *d, int netns, int ifindex,
-                               const char *name, const struct in6_addr *address, const char *code)
-{
-    return extdisplay_discovery_start_ex(d, netns, ifindex, name, address, code, NULL, 0);
-}
-
 int extdisplay_discovery_status(struct extdisplay_discovery *d)
 {
     char reply[16];

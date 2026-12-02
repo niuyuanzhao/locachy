@@ -14,6 +14,8 @@
 #      Return: the 300x200 image with the arrow (da4453) in the clipboard and
 #      no file; again with Ctrl+S: ~/Pictures/Screenshots/Screenshot_*.png,
 #      300x200, owned by uid 1000
+#   4c. A drag that ends inside the toolbar still follows the pointer: the
+#      toolbar is hidden while the drag lasts, as in Spectacle
 #   5. Escape clears selection first, second Escape cancels without writing a
 #      file
 # Tested with both pixman and gles2 (XBGR8888) renderers.
@@ -24,36 +26,23 @@ rm -rf "$out"
 mkdir -p "$out"
 cd "$out"
 
-for p in wlr-foreign-toplevel-management-unstable-v1 wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 \
-         xdg-shell wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 fractional-scale-v1 viewporter \
-         relative-pointer-unstable-v1 ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 \
-         ext-image-copy-capture-v1 security-context-v1 wlr-output-management-unstable-v1 wlr-output-power-management-unstable-v1 ext-idle-notify-v1 \
-         ext-data-control-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$p-protocol.c"
-done
-cc="gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/base/include -I$src/base -I$out $(pkg-config --cflags freetype2 fontconfig libnm)"
-libs="$(pkg-config --libs freetype2 fontconfig libnm) -lwayland-client -lm"
-base=$(ls "$src"/base/*.c | grep -v '/ime.c$')
-$cc -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -o labwc-control "$src/progs/labwc-control.c" $base \
-    security-context-v1-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    wlr-output-management-unstable-v1-protocol.c wlr-output-power-management-unstable-v1-protocol.c ext-idle-notify-v1-protocol.c $libs || exit 1
-$cc -o clipboard "$src/progs/clipboard.c" "$src/base/clipboard.c" ext-data-control-v1-protocol.c -lwayland-client || exit 1
-$cc -DCONFIG_FREETYPE -o locachy-shot "$src/progs/shot.c" $base \
-    wlr-layer-shell-unstable-v1-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    wlr-output-management-unstable-v1-protocol.c ext-foreign-toplevel-list-v1-protocol.c \
-    ext-image-capture-source-v1-protocol.c ext-image-copy-capture-v1-protocol.c \
-    fractional-scale-v1-protocol.c viewporter-protocol.c xdg-shell-protocol.c \
-    $libs -lwayland-cursor -lxkbcommon -lpng || exit 1
-$cc -o test-window "$src/tools/test-window.c" xdg-shell-protocol.c -lwayland-client || exit 1
-$cc -o test-screenshot "$src/tools/test-screenshot.c" wlr-screencopy-unstable-v1-protocol.c -lwayland-client || exit 1
-$cc -o test-click "$src/tools/test-click.c" wlr-virtual-pointer-unstable-v1-protocol.c -lwayland-client || exit 1
-$cc -o test-keys "$src/tools/test-keys.c" virtual-keyboard-unstable-v1-protocol.c -lwayland-client -lxkbcommon || exit 1
-$cc -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -DCONFIG_IME -o locachy-bar "$src/progs/bar.c" \
-    $base "$src/base/ime.c" wlr-layer-shell-unstable-v1-protocol.c virtual-keyboard-unstable-v1-protocol.c \
-    xdg-shell-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    fractional-scale-v1-protocol.c viewporter-protocol.c relative-pointer-unstable-v1-protocol.c \
-    $libs -lrime -lxkbcommon -lwayland-cursor || exit 1
+# The base library (tools/base-library.sh), with the Wayland protocols' code;
+# every program and client below links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || exit 1
+cc="gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I$src/base/include -I$src/base -I$BASE_TEST_PROTO"
+# make.sh's LIB_IME: Rime before the shared libraries.
+ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
+# labwc-control, clipboard, locachy-shot and locachy-bar as make.sh builds them.
+$cc -o labwc-control "$src/progs/labwc-control.c" $BASE_TEST_LINK || exit 1
+$cc -o clipboard "$src/progs/clipboard.c" $BASE_TEST_LINK || exit 1
+$cc $(pkg-config --cflags libpng) -o locachy-shot "$src/progs/shot.c" \
+    $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $BASE_TEST_LINK $(pkg-config --libs libpng) || exit 1
+$cc -o test-window "$src/tools/test-window.c" $BASE_TEST_LINK || exit 1
+$cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
+$cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
+$cc -o test-keys "$src/tools/test-keys.c" $BASE_TEST_LINK || exit 1
+$cc $IME_CFLAGS -o locachy-bar "$src/progs/bar.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $ime_link || exit 1
 
 cat >test-drag.c <<'EOF'
 #include <stdio.h>
@@ -127,7 +116,7 @@ int main(int argc, char **argv)
     return 0;
 }
 EOF
-$cc -o test-drag test-drag.c wlr-virtual-pointer-unstable-v1-protocol.c -lwayland-client || exit 1
+$cc -o test-drag test-drag.c $BASE_TEST_LINK || exit 1
 
 cat >png-info.c <<'EOF'
 #include <png.h>
@@ -178,7 +167,7 @@ int main(int argc, char **argv)
     return 0;
 }
 EOF
-$cc -o png-info png-info.c -lpng || exit 1
+$cc $(pkg-config --cflags libpng) -o png-info png-info.c $BASE_TEST_LINK $(pkg-config --libs libpng) || exit 1
 
 # The toolbar inside its frame: on every row with button pixels (BTN_BG,
 # 31363b), the panel's border (HIGHLIGHT, 3daee9) is left and right of them.
@@ -324,7 +313,7 @@ run_suite() {
 import sys
 p = open(sys.argv[1], "rb").read().split(b"\n", 3)
 w, h = map(int, p[1].split())
-for y in range(301, h):
+for y in range(304, h):  # below the selection frame (rows 299-302)
     row = p[3][y * w * 3:(y + 1) * w * 3]
     b = bytes.fromhex("3daee9") * 50
     x = row.find(b)
@@ -366,6 +355,46 @@ EOF
     dir_owner=$([ -d "$user_home/Pictures/Screenshots" ] && stat -c "%u:%g" "$user_home/Pictures/Screenshots" || echo "none")
     check "saved $saved is 300x200 ($info) and owned by 1000:1000 ($owner, dir $dir_owner)" \
         "! up && [ -n \"$saved\" ] && [ \"$dim\" = 300x200 ] && [ \"$owner\" = 1000:1000 ] && [ \"$dir_owner\" = 1000:1000 ]"
+
+    echo "-- 4c. A drag that runs into the toolbar keeps following the pointer (Spectacle hides it while pressed)"
+    $out/clipboard clear
+    /usr/local/bin/locachy-shot -r >>$out/shot-ui.log 2>&1 &
+    for i in $(seq 30); do up && break; sleep 0.1; done
+    sleep 0.6
+    # With nothing selected the toolbar sits at the bottom of HEADLESS-1;
+    # find its top border and end the drag inside it.
+    $out/test-screenshot $out/hud-empty-$SHOT_RENDERER 2>>$out/client.log
+    read -r tb_x tb_y <<<"$(python3 - "$out/hud-empty-$SHOT_RENDERER-HEADLESS-1.ppm" <<"EOF"
+import sys
+p = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, p[1].split())
+px = bytes.fromhex("3daee9")
+for y in range(360, h):
+    row = p[3][y * w * 3:(y + 1) * w * 3]
+    x = row.find(px * 50)
+    if x >= 0 and x % 3 == 0:
+        end = x // 3
+        while end + 1 < w and row[(end + 1) * 3:(end + 2) * 3] == px:
+            end += 1
+        print(end - 25, y + 12)  # the right end, so the drag can start 300 px to its left
+        break
+EOF
+)"
+    check "toolbar found at the bottom with nothing selected ($tb_x, $tb_y)" \
+        "[ -n \"$tb_x\" ] && [ -n \"$tb_y\" ] && [ \"$tb_x\" -ge 300 ]"
+    if [ -n "$tb_x" ] && [ -n "$tb_y" ] && [ "$tb_x" -ge 300 ]; then
+        drag $((tb_x - 300)) 200 "$tb_x" "$tb_y" $L
+        sleep 0.3
+        keys Return
+        for i in $(seq 30); do ! up && break; sleep 0.1; done
+        $out/clipboard get --png >$out/clip-through.png 2>/dev/null
+        info=$($out/png-info $out/clip-through.png 4488cc 2>/dev/null || echo "none 0")
+        dim=$(echo "$info" | cut -d" " -f1)
+        check "the selection reached the end of the drag inside the toolbar: 300x$((tb_y - 200)) ($dim)" \
+            "! up && [ \"$dim\" = 300x$((tb_y - 200)) ]"
+    else
+        pkill -x locachy-shot
+    fi
 
     echo "-- 5. Escape clears selection, second Escape cancels without writing file"
     rm -rf "$user_home/Pictures/Screenshots"

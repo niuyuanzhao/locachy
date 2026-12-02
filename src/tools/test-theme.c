@@ -1,18 +1,17 @@
-/* Verify the shared palette independently of a renderer or compositor. */
+/* Verify the shared palette independently of a renderer or compositor. The
+ * settings are a fixture rc.conf: built with base/rc.c and -DRC_CONF ahead of
+ * the base library, and written through rc_set as the settings program does. */
 #include "base.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
+#include <unistd.h>
 
-static const char *scheme;
-static const char *accent;
-
-int rc_read(void (*visit)(const char *, const char *, void *), void *arg)
+static void set(const char *name, const char *value)
 {
-    if (scheme) visit("color_scheme", scheme, arg);
-    if (accent) visit("accent_color", accent, arg);
-    return 0;
+    assert(rc_set(name, value) == 0);
 }
 
 static double linear(unsigned n)
@@ -54,6 +53,7 @@ static void check_palette(enum theme_scheme s, uint32_t rgb)
 
 int main(void)
 {
+    assert(unlink(RC_CONF) == 0 || errno == ENOENT); /* no settings: the defaults */
     uint32_t rgb = 0;
     assert(theme_parse_accent("#00AbFF", &rgb) == 0 && rgb == 0x00abff);
     assert(theme_parse_accent("#000000", NULL) == 0);
@@ -65,19 +65,19 @@ int main(void)
     assert(!theme_is_light() && !theme_get()->config.custom_accent && theme_get()->config.accent == 0x80c0ff);
     assert(theme_rgb(THEME_BG, 0x123456) == 0x123456);
     assert(theme_argb(THEME_ACCENT, 0x99123456) == 0x99123456);
-    scheme = "light";
+    set("color_scheme", "light");
     assert(theme_reload() == 1 && theme_is_light() && theme_get()->config.accent == 0x275c9f);
     assert(theme_argb(THEME_BG, 0x99123456) == (0x99000000u | theme_get()->rgb[THEME_BG]));
     assert(theme_ansi(2, 0x123456) == theme_get()->ansi[2] && theme_ansi(16, 0x123456) == 0x123456);
-    accent = "#000000";
+    set("accent_color", "#000000");
     assert(theme_reload() == 1 && theme_get()->config.custom_accent && theme_get()->config.accent == 0);
-    scheme = "dark";
+    set("color_scheme", "dark");
     assert(theme_reload() == 1 && theme_reload() == 0 && theme_get()->config.custom_accent);
     assert(theme_rgb(THEME_BG, 0x123456) == 0x123456);
     assert(theme_argb(THEME_ACCENT, 0x99123456) == 0x99000000);
     assert(theme_ansi(2, 0x123456) == 0x123456);
-    scheme = "unknown";
-    accent = "#bad";
+    set("color_scheme", "unknown");
+    set("accent_color", "#bad");
     assert(theme_reload() == 1 && !theme_is_light() && !theme_get()->config.custom_accent);
     assert(theme_get()->config.accent == 0x80c0ff);
     for (unsigned s = THEME_DARK; s <= THEME_LIGHT; s++) {

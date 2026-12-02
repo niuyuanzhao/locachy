@@ -46,8 +46,6 @@ Usage:
 import argparse
 import base64
 import getpass
-import importlib.machinery
-import importlib.util
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -58,32 +56,20 @@ import secrets
 import struct
 import subprocess
 import sys
-import tempfile
 
 sys.dont_write_bytecode = True
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
+
+import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 
 def security_helper():
-    path = Path(__file__).with_name("locachy-security")
-    if not path.is_file():
-        path = Path("/usr/local/bin/locachy-security")
-    loader = importlib.machinery.SourceFileLoader("locachy_security", str(path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return lsys.load_helper("locachy-security", __file__)
 
 
 def jobs_helper():
-    path = Path(__file__).with_name("locachy_jobs.py")
-    if not path.is_file():
-        path = Path("/usr/local/lib/locachy/locachy_jobs.py")
-    spec = importlib.util.spec_from_file_location("locachy_jobs", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"locachy-tpm: required {path} is not installed")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return lsys.load_helper("locachy_jobs", __file__)
 
 
 @contextmanager
@@ -96,15 +82,7 @@ def ram_input(passphrase):
         data = passphrase if isinstance(passphrase, bytes) else passphrase.encode("utf-8")
         if not data or len(data) > 4096:
             raise RuntimeError("empty or oversized passphrase")
-        view = memoryview(data)
-        while view:
-            try:
-                n = os.write(write_fd, view)
-            except InterruptedError:
-                continue
-            if n <= 0:
-                raise RuntimeError("incomplete passphrase input")
-            view = view[n:]
+        lsys.write_all(write_fd, data, err_cls=RuntimeError, err_msg="incomplete passphrase input")
         os.close(write_fd)
         write_fd = -1
         yield read_fd
@@ -127,10 +105,9 @@ def find_luks_targets():
 
 
 def tpm_info():
-    override = os.environ.get("LOCACHY_TPM_DEV")
-    if override:
-        ver = int(os.environ.get("LOCACHY_TPM_VER", "1"))
-        return ver, override
+    """(major version, /dev node) of the first TPM sysfs lists by
+    tpm_version_major; the TPM 1.2 token records the node's name
+    (tpm_device), so that unsealing opens the TPM that sealed."""
     for base in sorted(Path("/sys/class/tpm").glob("tpm*")):
         vmaj = base / "tpm_version_major"
         if vmaj.is_file():
@@ -140,19 +117,23 @@ def tpm_info():
     return 0, ""
 
 
-def tpm12_sysfs_flags():
-    roots = (Path("/sys/class/tpm/tpm0"), Path("/sys/class/tpm/tpm0/device"))
-    def rd(name, default=1):
+def tpm12_sysfs_flags(dev="tpm0"):
+    name = Path(dev).name if dev else "tpm0"
+    roots = (Path("/sys/class/tpm") / name, Path("/sys/class/tpm") / name / "device")
+
+    def rd(attr, default=0):
         for base in roots:
-            p = base / name
+            p = base / attr
             if p.is_file():
                 try:
                     return int(p.read_text().strip())
-                except ValueError:
+                except (OSError, ValueError):
                     pass
         return default
-    enabled = bool(rd("enabled", 1))
-    active = bool(rd("active", 1)) and not bool(rd("temp_deactivated", 0))
+
+    # Fail closed if enabled/active/temp_deactivated attributes cannot be read.
+    enabled = bool(rd("enabled", 0))
+    active = bool(rd("active", 0)) and not bool(rd("temp_deactivated", 1))
     return enabled, active, bool(rd("owned", 0))
 
 
@@ -260,11 +241,14 @@ def device_tpm_tokens(dev):
 # --- TCG TPM 1.2 wire protocol ---
 
 def tpm12_tx(tfd, pkt):
-    os.write(tfd, pkt)
+    if os.write(tfd, pkt) != len(pkt):
+        raise RuntimeError("short write to TPM 1.2")
     resp = os.read(tfd, 4096)
     if len(resp) < 10:
         raise RuntimeError("short response from TPM 1.2")
     _, sz, rc = struct.unpack(">HII", resp[:10])
+    if sz < 10 or len(resp) < sz:
+        raise RuntimeError(f"truncated response from TPM 1.2 (expected {sz} bytes, got {len(resp)})")
     return rc, resp[10:sz]
 
 
@@ -309,7 +293,7 @@ def tpm12_osap(tfd, etype, evalue, secret):
     return ah, neven, shared
 
 
-def tpm12_startup_and_own(tfd):
+def tpm12_startup_and_own(tfd, dev="tpm0"):
     # TPM_Startup(CLEAR); 0x26 = already started
     rc, _ = tpm12_tx(tfd, struct.pack(">HIIH", 0x00C1, 12, 0x00000099, 0x0001))
     if rc == 0x07:
@@ -317,7 +301,7 @@ def tpm12_startup_and_own(tfd):
     if rc == 0x06:
         raise RuntimeError("TPM 1.2 is deactivated in BIOS (set Security Chip to Active)")
 
-    _, _, owned = tpm12_sysfs_flags()
+    _, _, owned = tpm12_sysfs_flags(dev)
     if owned:
         return
     # ReadPubek (0x7C); if 0x23 (no EK), CreateEndorsementKeyPair (0x78); if 0x22 (disabled), already owned!
@@ -360,7 +344,7 @@ def tpm12_seal_secret(dev_path, secret_bytes, pcr_list):
     zero = b"\x00" * 20
     tfd = os.open(dev_path, os.O_RDWR | os.O_CLOEXEC)
     try:
-        tpm12_startup_and_own(tfd)
+        tpm12_startup_and_own(tfd, dev_path)
         rc, cap = tpm12_tx(tfd, struct.pack(">HIIII", 0x00C1, 22, 0x65, 5, 4) + struct.pack(">I", 0x101))
         npcrs = struct.unpack(">II", cap[:8])[1] if (rc == 0 and len(cap) >= 8) else 24
         if pcr_list:
@@ -460,29 +444,13 @@ def pending_request():
     return request
 
 
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+sync_directory = lsys.sync_directory
 
 
 def save_pending(path, text):
     """A complete, durable file or the old one, never a partly written key
     or request. Both files are on the encrypted root, with root-only modes."""
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=PENDING, prefix=path.name + ".", delete=False) as f:
-            temporary = Path(f.name)
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, path)
-        sync_directory(PENDING)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    locachy_config.atomic_write_bytes(path, text.encode("utf-8"), mode=0o600)
 
 
 def save_pending_request(request):
@@ -540,6 +508,10 @@ def prepare_pending(devs, unlocks):
         save_pending_request(request)
         if pending_key_present(d, key):
             continue
+        # systemd-cryptenroll --password has no --new-key-file/fd interface;
+        # NEWPASSWORD is its documented non-interactive input (used here only
+        # for the ephemeral pending key, while the unlock passphrase stays on
+        # an inherited anonymous pipe fd).
         if run_cryptenroll(d, ["--password"], unlocks[d], {"NEWPASSWORD": key.read_text()}):
             raise RuntimeError(f"{d}: no key slot added for its TPM binding (wrong passphrase?); key and request kept")
 
@@ -614,6 +586,7 @@ def enroll_tpm12(dev, tpm_dev, passphrase, pcrs):
         "keyslots": [str(new_slots[0])],
         "blob": sealed.hex(),
         "pcrs": list(pcrs),
+        "tpm_device": Path(tpm_dev).name,
     }
     p = subprocess.run(["cryptsetup", "token", "import", dev],
                        input=json.dumps(token_obj), text=True)
@@ -635,7 +608,7 @@ def cmd_status(args):
     enrolled = {d: [token_summary(tok) for _, tok in device_tpm_tokens(d)] for d in targets}
     active = True
     if ver == 1:
-        en, act, _ = tpm12_sysfs_flags()
+        en, act, _ = tpm12_sysfs_flags(tdev)
         active = en and act
     data = {
         "tpm_version": ver,
@@ -707,6 +680,26 @@ def image_on_esp():
         return False
 
 
+def verify_pe_signature(path):
+    """Verify that path carries a valid PE Authenticode signature matching
+    SB_DB_CERT (sbverify --cert, falling back to sbctl verify). Fails closed
+    if the certificate is absent or neither verifier confirms the signature."""
+    if not SB_DB_CERT.is_file():
+        return False
+    try:
+        p = subprocess.run(["sbverify", "--cert", str(SB_DB_CERT), str(path)],
+                           capture_output=True, text=True)
+        return p.returncode == 0
+    except FileNotFoundError:
+        pass
+    try:
+        p = subprocess.run(["sbctl", "verify", str(path)], capture_output=True, text=True)
+        out = ((p.stdout or "") + (p.stderr or "")).lower()
+        return p.returncode == 0 and "not signed" not in out
+    except FileNotFoundError:
+        return False
+
+
 def cmd_secure_boot(args):
     """This machine's keys, made when missing, and the boot image signed with
     them; with --enroll put in the firmware, and the disks bound to the TPM
@@ -733,9 +726,14 @@ def cmd_secure_boot(args):
               "(setup mode), then run this again", file=sys.stderr)
         return 1
     # With the keys in, the firmware starts only what they signed: the image
-    # on the ESP must be that first.
+    # on the ESP must be that first, and its PE signature must verify against
+    # this machine's db certificate before enrolling keys.
     if rebuild_boot() or not image_on_esp():
         print("locachy-tpm: the signed boot image is not on the ESP (/efi): keys not enrolled", file=sys.stderr)
+        return 1
+    if not all(verify_pe_signature(p) for p in ESP_IMAGES):
+        print("locachy-tpm: the boot image on the ESP (/efi) is not validly signed for Secure Boot: "
+              "keys not enrolled", file=sys.stderr)
         return 1
     bound = [d for d in find_luks_targets() if any(t.get("type") == "systemd-tpm2" for _, t in device_tpm_tokens(d))]
     pw = read_passphrase(True) if bound and args.passphrase_stdin else None

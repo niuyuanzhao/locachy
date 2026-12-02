@@ -20,8 +20,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "=== [1/7] Syntax checks ==="
 sh -n "$SRC/link/locachy-boot"
-python3 -B -m py_compile "$SRC/link/locachy-winmaint" "$SRC/link/locachy-efi"
-echo "PASS syntax checks (locachy-boot, locachy-winmaint, locachy-efi)"
+python3 -B -c 'import ast, sys
+for path in sys.argv[1:]:
+    ast.parse(open(path, encoding="utf-8").read(), path)' \
+    "$SRC/link/locachy-winmaint" "$SRC/link/locachy-winiso" "$SRC/link/locachy-efi"
+echo "PASS syntax checks (locachy-boot, locachy-winmaint, locachy-winiso, locachy-efi)"
 
 echo "=== [2/7] Python unit, GPT, dm-linear, seed, EFI & lock tests ==="
 python3 -B - "$SRC" "$TMP" <<'PY'
@@ -33,6 +36,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import stat
 import subprocess
 import sys
@@ -73,6 +77,7 @@ class WinmaintTests(unittest.TestCase):
         phys = self.make_phys_disk("phys-create.img", size_gib=64, root_gib=8)
         gpt_before = wm.parse_gpt_disk(phys)
         self.assertEqual(len(gpt_before["partitions"]), 3)
+        self.assertEqual(gpt_before["source"], "raw_gpt")
 
         # Write unmistakable sentinels in LOCachy p1/p2/p3.
         with open(phys, "r+b") as f:
@@ -572,7 +577,7 @@ class WinmaintTests(unittest.TestCase):
         target = TMP / "r12-installed"
         shrink_plan = TMP / "r12-no-plan"
         quiet = io.StringIO()
-        with mock.patch.object(wm.os, "geteuid", return_value=0), \
+        with mock.patch.object(wm, "is_root", return_value=True), \
              mock.patch.object(wm, "LOCK_PATH", TMP / "r12.lock"), \
              mock.patch.object(wm, "SHRINK_PLAN_FILE", shrink_plan), \
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
@@ -609,6 +614,7 @@ class WinmaintTests(unittest.TestCase):
                 self.assertEqual(wm.main(["status", "--json"]), 0)
         info = json.loads(out.getvalue())
         self.assertTrue(info["gpt_verified"], info)
+        self.assertFalse(info["lsblk_matched"], info)
         self.assertEqual(info["resolved_disk"], str(disk_b))
         self.assertFalse(info["on_root_disk"])
         self.assertEqual(info["candidate_disks"][0]["path"], str(disk_b))
@@ -708,7 +714,7 @@ class WinmaintTests(unittest.TestCase):
         self.assertEqual(sent, [_sig.SIGTERM])
         print("PASS managed winmaint.conf lifecycle and cmd_vm SIGTERM forwarding/cleanup")
 
-    def test_16_vm_argv_defaults_hyperv_nvme_io_uring_e1000e_virtio_gpu(self):
+    def test_16_vm_argv_defaults_hyperv_nvme_io_uring_e1000e_std_gpu(self):
         argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1")
         s = " ".join(argv)
         cpu = argv[argv.index("-cpu") + 1]
@@ -728,12 +734,13 @@ class WinmaintTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-netdev") + 1], "user,id=net0")
         self.assertIn("e1000e,netdev=net0", s)
         self.assertIn("virtio-rng-pci,rng=rng0", s)
-        self.assertIn("-vga none", s)
-        self.assertIn("-device virtio-vga", s)
+        # The default display adapter is std (QEMU's own VGA with UEFI GOP): no -vga option, no virtio-vga device.
+        self.assertNotIn("-vga", argv)
+        self.assertNotIn("virtio-vga", s)
         self.assertNotIn("memory-backend", s)
         self.assertNotIn("vhost-user", s)
         print("PASS vm argv defaults: explicit hv-* CPU set (no hv-passthrough, no hv-default), aio=io_uring, "
-              "nvme, e1000e, user netdev, virtio-rng, virtio-vga (Windows behaviour unverified)")
+              "nvme, e1000e, user netdev, virtio-rng, std GPU (virtio-vga only when asked)")
 
     def test_17_vm_argv_virtio_bus_virtio_nic_passt_virtio_iso_std_gpu(self):
         argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1",
@@ -804,6 +811,9 @@ class WinmaintTests(unittest.TestCase):
         iso = TMP / "vm-cli-virtio.iso"
         iso.write_bytes(b"i")
         out = io.StringIO()
+        base_args = ["vm", "--dry-run", "--disk-bus", "virtio", "--nic", "virtio",
+                     "--share-dir", f"{share}:work", "--virtio-iso", str(iso),
+                     "--no-tpm", "--display", "none"]
         with mock.patch.object(wm, "STATE_FILE", state_file), \
              mock.patch.object(wm, "LOCK_PATH", TMP / "vm-cli.lock"), \
              mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)), \
@@ -813,23 +823,28 @@ class WinmaintTests(unittest.TestCase):
              mock.patch.object(wm, "winiso_helper_path", return_value=None), \
              mock.patch.dict(os.environ, {"LOCACHY_VIRTIOFSD": str(stub)}), \
              contextlib.redirect_stdout(out):
-            rc = wm.main(["vm", "--dry-run", "--disk-bus", "virtio", "--nic", "virtio",
-                          "--share-dir", f"{share}:work", "--virtio-iso", str(iso),
-                          "--no-tpm", "--display", "none"])
-        self.assertEqual(rc, 0)
-        info = json.loads(out.getvalue())
+            self.assertEqual(wm.main(base_args), 0)
+            default = json.loads(out.getvalue())
+            out.seek(0)
+            out.truncate()
+            self.assertEqual(wm.main(base_args + ["--gpu", "virtio-vga"]), 0)
+            info = json.loads(out.getvalue())
+        # The default display adapter is std; virtio-vga is wired only when asked for.
+        self.assertNotIn("virtio-vga", " ".join(default["qemu_argv"]))
+        self.assertNotIn("-vga", default["qemu_argv"])
         s = " ".join(info["qemu_argv"])
         self.assertIn("virtio-blk-pci,drive=disk0,iothread=io0,discard=on", s)
         self.assertIn("virtio-net-pci,netdev=net0", s)
         self.assertIn("passt,id=net0", s)
         self.assertIn(f"file={iso},media=cdrom,readonly=on,if=none,id=cd1", s)
+        self.assertIn("-vga none", s)
         self.assertIn("-device virtio-vga", s)
         self.assertIn("memory-backend-memfd,id=mem,size=4096M,share=on", s)
         self.assertIn("-device vhost-user-fs-pci,queue-size=1024,chardev=vfs0,tag=work", s)
         self.assertEqual(info["virtiofsd"][0][0], str(stub))
         self.assertIn(f"--shared-dir={share}", info["virtiofsd"][0])
         print("PASS vm --dry-run: --disk-bus, --nic, --share-dir (virtiofsd argv too), --virtio-iso, "
-              "passt and virtio-vga wired into the argv")
+              "passt wired; std GPU by default, virtio-vga with --gpu virtio-vga")
 
     def test_20_real_qemu_accepts_vm_argv_with_kvm(self):
         import shutil
@@ -1276,13 +1291,15 @@ class WinmaintTests(unittest.TestCase):
             self.assertEqual(root_layout["part_uuid"], root_part_guid)
             self.assertTrue(root_layout["is_luks"])
 
-            # status --json populates candidate_disks (marking root), resolved_disk, and gpt_verified.
+            # status --json populates candidate_disks (marking root), resolved_disk, and the GPT's origin: the
+            # lsblk metadata is not a verified GPT, so gpt_verified is false and lsblk_matched is true.
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = wm.main(["status", "--json"])
             self.assertEqual(rc, 0)
             info = json.loads(out.getvalue())
-            self.assertTrue(info["gpt_verified"], info)
+            self.assertFalse(info["gpt_verified"], info)
+            self.assertTrue(info["lsblk_matched"], info)
             self.assertEqual(info["resolved_disk"], "/dev/nvme1n1")
             self.assertEqual(info["esp_dev"], "/dev/nvme1n1p2")
             self.assertEqual(info["msr_dev"], "/dev/nvme1n1p3")
@@ -1291,6 +1308,10 @@ class WinmaintTests(unittest.TestCase):
             self.assertEqual([c["path"] for c in info["candidate_disks"]], ["/dev/nvme0n1", "/dev/nvme1n1"])
             self.assertTrue(info["candidate_disks"][0]["is_root"])
             self.assertFalse(info["candidate_disks"][1]["is_root"])
+            # The fallback names the disk and says its GPT came from lsblk, never from the raw header.
+            fallback_disk, fallback_gpt = wm.resolve_state_disk(state, allow_lsblk_fallback=True)
+            self.assertEqual(fallback_disk, "/dev/nvme1n1")
+            self.assertEqual(fallback_gpt["source"], "lsblk")
 
             # Privileged resolve_state_disk() MUST NOT fall back to lsblk when raw GPT open is denied.
             with self.assertRaisesRegex(RuntimeError, "Disk GUID mismatch"):
@@ -1353,6 +1374,7 @@ class WinmaintTests(unittest.TestCase):
 
         with contextlib.ExitStack() as stack:
             for target, value in (("LOCK_PATH", TMP / "bd.lock"), ("BOOT_ID_PATH", boot_id),
+                                  ("SYSTEM_ROOT", TMP / "bd-root"),
                                   ("STATE_FILE", state_file), ("EFI_DIR", efi_dir),
                                   ("SHRINK_PLAN_FILE", TMP / "bd-no-plan"),
                                   ("SHRINK_STATUS_VAR", TMP / "bd-no-status")):
@@ -1363,7 +1385,7 @@ class WinmaintTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(wm, "sanitize_esp_blockdev",
                                                   return_value={"removed": [], "bootmgfw_present": True}))
             stack.enter_context(mock.patch.object(wm, "request_reboot", side_effect=lambda: reboots.append(1)))
-            stack.enter_context(mock.patch.object(wm.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(wm, "is_root", return_value=True))
 
             info = status()
             self.assertEqual((info["boot_default"], info["boot_default_pending_reboot"],
@@ -1872,7 +1894,7 @@ Bezeichner {wf_id}
             return real_format(disk_path, triplet, is_image=True)
 
         quiet = io.StringIO()
-        with mock.patch.object(wm.os, "geteuid", return_value=0), \
+        with mock.patch.object(wm, "is_root", return_value=True), \
              mock.patch.object(wm, "LOCK_PATH", TMP / "r28.lock"), \
              mock.patch.object(wm, "SHRINK_PLAN_FILE", TMP / "r28-no-plan"), \
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
@@ -1891,7 +1913,7 @@ Bezeichner {wf_id}
 
         # The same call with a disk that holds no root partition of the target stays a secondary disk.
         target2 = TMP / "r28-installed-2"
-        with mock.patch.object(wm.os, "geteuid", return_value=0), \
+        with mock.patch.object(wm, "is_root", return_value=True), \
              mock.patch.object(wm, "LOCK_PATH", TMP / "r28b.lock"), \
              mock.patch.object(wm, "SHRINK_PLAN_FILE", TMP / "r28-no-plan-2"), \
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
@@ -1916,7 +1938,7 @@ Bezeichner {wf_id}
                     "part_sectors": small_gpt["partitions"][2]["sectors"], "luks_payload_offset_sectors": 32768}
 
         err = io.StringIO()
-        with mock.patch.object(wm.os, "geteuid", return_value=0), \
+        with mock.patch.object(wm, "is_root", return_value=True), \
              mock.patch.object(wm, "LOCK_PATH", TMP / "r28c.lock"), \
              mock.patch.object(wm, "SHRINK_PLAN_FILE", plan), \
              mock.patch.object(wm, "live_medium_disks", return_value=set()), \
@@ -1966,8 +1988,469 @@ Bezeichner {wf_id}
         print("PASS create --root --disk D records the root disk and its root partition when D holds the target root "
               "(reclaim then grows it); --root never shrinks; ISO paths must be regular files")
 
+    def test_29_ext4_measure_fails_closed_unless_resize2fs_reports_a_minimum(self):
+        dump = "Block size:               4096\nBlock count:              1000\nFree blocks:              400\n"
 
-suite = unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)
+        def measure(result):
+            def fake_run_cmd(args, **_kw):
+                if args[:1] == ["dumpe2fs"]:
+                    return types.SimpleNamespace(returncode=0, stdout=dump, stderr="")
+                self.assertEqual(args[:2], ["resize2fs", "-P"])
+                return result
+            with mock.patch.object(wm, "run_cmd", side_effect=fake_run_cmd):
+                return wm.measure_ext4_usage("/dev/fixture-root")
+
+        # resize2fs -P fails: refused, never read as a shrink margin from the used blocks.
+        with self.assertRaisesRegex(wm.WinMaintError, r"resize2fs -P failed on /dev/fixture-root: .*Bad magic"):
+            measure(types.SimpleNamespace(returncode=1, stdout="", stderr="resize2fs: Bad magic number in super-block"))
+        # Exit 0 without an estimate: refused, not guessed.
+        with self.assertRaisesRegex(wm.WinMaintError, "did not report an estimated minimum"):
+            measure(types.SimpleNamespace(returncode=0, stdout="Filesystem is already at its minimum\n", stderr=""))
+        # A reported estimate is used, in filesystem blocks.
+        self.assertEqual(
+            measure(types.SimpleNamespace(returncode=0,
+                                          stdout="Estimated minimum size of the filesystem: 200\n", stderr="")),
+            (1000 * 4096, 600 * 4096, 200 * 4096))
+        print("PASS ext4 measure: a failed resize2fs -P or a missing estimate is an error; a reported estimate is used")
+
+    def test_30_vm_stop_reports_qmp_failures_and_a_monitor_that_still_answers(self):
+        import socket as _sock
+        import threading
+
+        def qmp_double(replies, path):
+            """A QMP monitor double: greeting, qmp_capabilities, then the reply in replies for each command
+            name (success otherwise). Returns (command names seen, close)."""
+            seen = []
+            srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+            srv.bind(str(path))
+            srv.listen(8)
+            srv.settimeout(0.1)
+            stop = threading.Event()
+
+            def serve(conn):
+                try:
+                    with conn:
+                        conn.sendall(b'{"QMP":{"version":{}}}\n')
+                        for line in conn.makefile("r", encoding="utf-8"):
+                            name = json.loads(line)["execute"]
+                            seen.append(name)
+                            reply = {"return": {}} if name == "qmp_capabilities" else replies.get(name, {"return": {}})
+                            conn.sendall((json.dumps(reply) + "\n").encode())
+                except OSError:
+                    pass
+
+            def accept():
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:  # the accept timeout
+                        continue
+                    conn.settimeout(5)
+                    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+            thread = threading.Thread(target=accept, daemon=True)
+            thread.start()
+
+            def close():
+                stop.set()
+                thread.join(timeout=5)
+                srv.close()
+                path.unlink(missing_ok=True)
+            return seen, close
+
+        refused = {"error": {"class": "GenericError", "desc": "powerdown refused"}}
+        sock = TMP / "r30-qmp.sock"
+
+        # QMP answers system_powerdown with an error: not a clean stop, and no quit is sent after it.
+        seen, close = qmp_double({"system_powerdown": refused}, sock)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                rc = wm.main(["vm-stop", "--qmp-sock", str(sock), "--wait", "0.2", "--quit-after"])
+        finally:
+            close()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("QMP system_powerdown failed", err.getvalue())
+        self.assertNotIn("quit", seen)
+
+        # The same refusal with --powerdown-only is the result.
+        seen, close = qmp_double({"system_powerdown": refused}, sock)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = wm.main(["vm-stop", "--qmp-sock", str(sock), "--powerdown-only"])
+        finally:
+            close()
+        self.assertNotEqual(rc, 0)
+
+        # The monitor still answers after system_powerdown (QEMU has not exited) and no quit is asked for.
+        seen, close = qmp_double({}, sock)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                rc = wm.main(["vm-stop", "--qmp-sock", str(sock), "--wait", "0.2"])
+        finally:
+            close()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("did not exit within", err.getvalue())
+        self.assertEqual(seen, ["qmp_capabilities", "system_powerdown"])
+
+        # quit refused while the monitor still answers: the VM is not known to be stopped.
+        seen, close = qmp_double({"quit": refused}, sock)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                rc = wm.main(["vm-stop", "--qmp-sock", str(sock), "--wait", "0.2", "--quit-after"])
+        finally:
+            close()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("QMP quit failed", err.getvalue())
+        self.assertEqual(seen[-1], "quit")
+        print("PASS vm-stop: QMP errors and a monitor that still answers are failures, never a clean stop")
+
+    def vm_paths(self, tag):
+        """The attach and VM paths under TMP/tag, patched into wm for one test."""
+        base = TMP / tag
+        base.mkdir()
+        state_dir = base / "state"
+        return {
+            "STATE_DIR": state_dir, "VM_DIR": state_dir / "vm", "OVMF_VARS_STATE": state_dir / "vm/ovmf-vars.fd",
+            "SWTPM_STATE_DIR": state_dir / "vm/swtpm",
+            "LEGACY_VM_STATE": (state_dir / "ovmf-vars.fd", state_dir / "swtpm"),
+            "RUN_DIR": base / "run/winmaint", "QMP_SOCK": base / "run/winmaint/qmp.sock",
+            "ATTACH_DIR": base / "run/attach", "ATTACH_RECORD": base / "run/attach/attach.json",
+            "HEAD_IMG": base / "run/attach/gpt-head.img", "TAIL_IMG": base / "run/attach/gpt-tail.img",
+            "DM_DEV": base / "dev-mapper-disk", "LOCK_PATH": base / "winmaint.lock",
+        }
+
+    @staticmethod
+    def vm_ids():
+        """The uid and gid the VM runs as here: this user's; when the suite runs as root (whom
+        vm-attach refuses as the VM's owner), a real non-root account's: nobody's."""
+        if os.geteuid() != 0:
+            return os.getuid(), os.getgid()
+        nobody = pwd.getpwnam("nobody")
+        return nobody.pw_uid, nobody.pw_gid
+
+    def as_vm_uid(self, uid, gid, fn):
+        """fn() as uid:gid. This process when it is not root (it already is that user); under root, a
+        child that drops to uid:gid first, so the VM really runs as the VM's uid. Returns fn()'s result
+        (a list, once it came back from the child); a failure in the child fails the test with its text."""
+        if os.geteuid() != 0:
+            return fn()
+        read_end, write_end = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(read_end)
+                os.setgroups([])
+                os.setgid(gid)
+                os.setuid(uid)
+                report = {"result": fn()}
+            except BaseException as e:  # reported to the parent, which fails the test with it
+                report = {"error": f"{type(e).__name__}: {e}"}
+            try:
+                with os.fdopen(write_end, "w") as out:
+                    json.dump(report, out)
+            finally:
+                os._exit(0)
+        os.close(write_end)
+        with os.fdopen(read_end) as inp:
+            report = json.loads(inp.read() or "{}")
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        if "error" in report or "result" not in report or code != 0:
+            self.fail(f"as uid {uid}: {report.get('error', 'no result from the process')} (exit {code})")
+        return report["result"]
+
+    def test_31_vm_attach_as_root_gives_the_disk_to_the_vm_uid_and_detach_unmaps_it(self):
+        disk = self.make_phys_disk("r31.img", size_gib=64, root_gib=8)
+        gpt, triplet = wm.append_tail_triplet_sfdisk(disk, 48, is_image=True)
+        paths = self.vm_paths("r31")
+        state_file = paths["STATE_DIR"] / "state.json"
+        paths["STATE_DIR"].mkdir()
+        wm.save_state(wm.state_from_gpt(gpt, disk, on_root_disk=False), state_file)
+        legacy_vars = paths["STATE_DIR"] / "ovmf-vars.fd"
+        legacy_vars.write_bytes(b"old-vars")  # a root VM's UEFI variables: kept, moved to the VM uid
+        uid, gid = self.vm_ids()  # as root: the directories really change owner
+        calls, opened, owned, sanitized = [], {"n": 0}, [], []
+
+        def fake_run(args, input_text=None, check=True, timeout=120):
+            args = [str(a) for a in args]
+            calls.append((args, input_text))
+            out, rc = "", 0
+            if args[:2] == ["losetup", "--find"]:
+                out = "/dev/loop%d\n" % (70 + sum(1 for c, _ in calls if c[:2] == ["losetup", "--find"]))
+            elif args[:2] == ["dmsetup", "create"]:
+                paths["DM_DEV"].write_text("")
+            elif args[:2] == ["dmsetup", "remove"]:
+                paths["DM_DEV"].unlink()
+            elif args[:2] == ["dmsetup", "info"]:
+                out = f"{opened['n']}\n"
+            elif args[:2] == ["losetup", "--associated"]:
+                out = f"/dev/loop7{1 if args[2].endswith('head.img') else 2}: []: ({args[2]})\n"
+            elif args[0] == "findmnt":
+                rc = 1
+            if check and rc:
+                raise RuntimeError("fake failure")
+            return types.SimpleNamespace(returncode=rc, stdout=out, stderr="")
+
+        def run(argv):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                return wm.main(argv), err.getvalue()
+
+        with contextlib.ExitStack() as stack:
+            for name, value in paths.items():
+                stack.enter_context(mock.patch.object(wm, name, value))
+            stack.enter_context(mock.patch.object(wm, "STATE_FILE", state_file))
+            stack.enter_context(mock.patch.object(wm, "run_cmd", side_effect=fake_run))
+            stack.enter_context(mock.patch.object(wm, "own_dm_node", side_effect=lambda u, g: owned.append((u, g))))
+            stack.enter_context(mock.patch.object(wm, "sanitize_esp_blockdev",
+                                                  side_effect=lambda dev: sanitized.append(dev) or
+                                                  {"removed": [], "bootmgfw_present": False}))
+            is_root = stack.enter_context(mock.patch.object(wm, "is_root", return_value=False))
+            rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
+            self.assertEqual((rc, "must run as root" in err), (1, True), err)
+            is_root.return_value = True
+            rc, err = run(["vm-attach", "--owner", "0:0"])
+            self.assertEqual((rc, "never runs as root" in err), (1, True), err)
+
+            rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
+            self.assertEqual(rc, 0, err)
+            table = next(t for c, t in calls if c[:2] == ["dmsetup", "create"])
+            esp, msr, c_dev = (wm.partition_child(str(disk), triplet[k]["partn"]) for k in ("esp", "msr", "c"))
+            for dev in ("/dev/loop71", esp, msr, c_dev, "/dev/loop72"):
+                self.assertIn(f" linear {dev} 0", table)
+            self.assertEqual(owned, [(uid, gid)])
+            for d in (paths["VM_DIR"], paths["RUN_DIR"]):
+                st = os.lstat(d)
+                self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (uid, 0o700), d)
+            self.assertEqual(stat.S_IMODE(os.lstat(paths["STATE_DIR"]).st_mode), 0o711)
+            self.assertEqual((paths["VM_DIR"] / "ovmf-vars.fd").read_bytes(), b"old-vars")
+            self.assertFalse(legacy_vars.exists())
+            record = json.loads(paths["ATTACH_RECORD"].read_text())
+            self.assertEqual((record["dm_dev"], record["owner"], record["esp_offset_sectors"]),
+                             (str(paths["DM_DEV"]), [uid, gid], wm.HEAD_SECTORS))
+            self.assertEqual(stat.S_IMODE(os.lstat(paths["ATTACH_RECORD"]).st_mode), 0o644)
+
+            # While QEMU holds the disk: a second attach, detach and the firmware/ESP commands refuse.
+            opened["n"] = 1
+            self.assertIn("is running", run(["vm-attach", "--owner", f"{uid}:{gid}"])[1])
+            self.assertIn("still runs", run(["vm-detach"])[1])
+            for argv in (["boot-once", "--skip-esp-check", "--state-file", str(state_file)],
+                         ["boot-default", "windows", "--skip-esp-check", "--state-file", str(state_file)],
+                         ["sanitize-esp", "--part", "/dev/null"], ["reclaim"]):
+                rc, err = run(argv)
+                self.assertEqual((rc, "VM disk is attached" in err), (1, True), (argv, err))
+            self.assertEqual(sanitized, [])
+
+            # The VM ended: detach unmaps, frees both loops, removes the images and record, strips the ESP.
+            opened["n"] = 0
+            calls.clear()
+            rc, err = run(["vm-detach"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual([c for c, _ in calls if c[0] in ("dmsetup", "losetup") and c[1] != "info"],
+                             [["dmsetup", "remove", wm.DM_NAME],
+                              ["losetup", "--associated", str(paths["HEAD_IMG"])], ["losetup", "--detach", "/dev/loop71"],
+                              ["losetup", "--associated", str(paths["TAIL_IMG"])], ["losetup", "--detach", "/dev/loop72"]])
+            self.assertFalse(any(p.exists() for p in (paths["DM_DEV"], paths["HEAD_IMG"], paths["TAIL_IMG"],
+                                                      paths["ATTACH_RECORD"])))
+            self.assertEqual(sanitized, [esp])
+            self.assertEqual(run(["vm-detach"])[0], 0)  # nothing attached: nothing to do
+
+            # A disk a killed VM left (attached, no holder) is detached by the next attach.
+            paths["DM_DEV"].write_text("")
+            calls.clear()
+            rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("left attached by a stopped VM", err)
+            kinds = [c[:2] for c, _ in calls if c[0] == "dmsetup" and c[1] != "info"]
+            self.assertEqual(kinds, [["dmsetup", "remove"], ["dmsetup", "create"]])
+        print(f"PASS vm-attach (root only, never --owner 0): dm-linear of the verified triplet, node and VM/RUN "
+              f"dirs to the VM uid ({uid}), old UEFI variables kept; refusals while QEMU holds the disk; vm-detach "
+              f"unmaps, frees the loops and strips the ESP fallback; a disk left by a killed VM is detached first")
+
+    def test_32_vm_runs_qemu_swtpm_as_the_vm_uid_with_the_seccomp_sandbox(self):
+        disk = self.make_phys_disk("r32.img", size_gib=64, root_gib=8)
+        gpt, _triplet = wm.append_tail_triplet_sfdisk(disk, 48, is_image=True)
+        paths = self.vm_paths("r32")
+        uid, gid = self.vm_ids()  # the VM's uid: nobody under root, this user otherwise
+        for d in (paths["VM_DIR"], paths["RUN_DIR"], paths["ATTACH_DIR"]):
+            d.mkdir(parents=True, mode=0o700)
+        paths["DM_DEV"].write_bytes(b"\0" * 4096)
+        code = TMP / "r32-code.fd"
+        code.write_bytes(b"c")
+        vars_tpl = TMP / "r32-vars.fd"
+        vars_tpl.write_bytes(b"template-vars")
+        bindir = TMP / "r32-bin"
+        bindir.mkdir()
+        log = TMP / "r32.log"
+        (bindir / "qemu-system-x86_64").write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"open({str(log)!r}, 'a').write(json.dumps(['qemu', os.getuid(), sys.argv[1:]]) + '\\n')\n")
+        (bindir / "swtpm").write_text(
+            "#!/usr/bin/env python3\nimport json, os, signal, socket, sys, time\n"
+            f"open({str(log)!r}, 'a').write(json.dumps(['swtpm', os.getuid(), sys.argv[1:]]) + '\\n')\n"
+            "path = sys.argv[sys.argv.index('--ctrl') + 1].split('path=', 1)[1]\n"
+            "s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(1)\n"
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True: time.sleep(1)\n")
+        for f in bindir.iterdir():
+            f.chmod(0o755)
+
+        if os.geteuid() == 0:
+            # The part vm-attach plays for the VM's uid: its state and run directories and the mapped disk are
+            # the VM's; the attach record stays root's (0644) in a directory the VM's uid may search.
+            closed = [str(d) for d in TMP.parents if not d.stat().st_mode & stat.S_IXOTH]
+            if closed:
+                self.fail(f"{', '.join(closed)}: not searchable by other users, so uid {uid} cannot reach the "
+                          "suite's files; give the scratch parent o+x")
+            os.chmod(TMP, 0o711)  # searched, not listed
+            for d in (paths["STATE_DIR"].parent, paths["RUN_DIR"].parent, paths["ATTACH_DIR"], bindir):
+                d.chmod(0o755)
+            paths["STATE_DIR"].chmod(0o711)  # as vm-attach leaves it
+            for f in (code, vars_tpl):
+                f.chmod(0o644)
+            for d in (paths["VM_DIR"], paths["RUN_DIR"], paths["DM_DEV"]):
+                os.chown(d, uid, gid)
+            paths["DM_DEV"].chmod(0o600)
+            log.touch()
+            os.chown(log, uid, gid)
+
+        def write_record(present=True):
+            if present:
+                paths["ATTACH_RECORD"].write_text(json.dumps({
+                    "dm_dev": str(paths["DM_DEV"]), "owner": [uid, gid],
+                    "esp_offset_sectors": wm.HEAD_SECTORS}))
+                paths["ATTACH_RECORD"].chmod(0o644)  # as vm-attach writes it
+            else:
+                paths["ATTACH_RECORD"].unlink(missing_ok=True)
+
+        def call(argv):
+            """wm.main(argv) with its output kept: (status, stderr)."""
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                return wm.main(argv), err.getvalue()
+
+        with contextlib.ExitStack() as stack:
+            for name, value in paths.items():
+                stack.enter_context(mock.patch.object(wm, name, value))
+            stack.enter_context(mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)))
+            stack.enter_context(mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)))
+            stack.enter_context(mock.patch.object(wm, "windows_installed", return_value=True))
+            stack.enter_context(mock.patch.object(wm, "choose_netdev", return_value="user"))
+            stack.enter_context(mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}))
+            stack.enter_context(mock.patch.dict(os.environ, {"LOCACHY_VM_QMP_SOCK": ""}))
+            write_record()
+            with mock.patch.object(wm, "is_root", return_value=True):
+                rc, err = call(["vm", "--display", "none"])
+            self.assertEqual((rc, "never runs QEMU as root" in err), (1, True), err)
+            if os.geteuid() == 0:
+                # The real root is refused as well, the record in place: the refusal is root's, nothing else.
+                rc, err = call(["vm", "--display", "none"])
+                self.assertEqual((rc, "never runs QEMU as root" in err), (1, True), err)
+            # The rest runs as the VM's uid (under root: a child dropped to it, as locachy-app runs vm).
+            write_record(present=False)
+            rc, err = self.as_vm_uid(uid, gid, lambda: call(["vm", "--display", "none"]))
+            self.assertEqual((rc, "not attached" in err), (1, True), err)
+            write_record()
+            rc, err = self.as_vm_uid(uid, gid, lambda: call(["vm", "--display", "none"]))
+            self.assertEqual(rc, 0, err)
+        runs = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([r[0] for r in runs], ["swtpm", "qemu"])
+        self.assertTrue(all(r[1] == uid != 0 for r in runs), runs)
+        self.assertIn(f"dir={paths['SWTPM_STATE_DIR']}", runs[0][2])
+        argv = runs[1][2]
+        s = " ".join(argv)
+        self.assertEqual(argv[argv.index("-sandbox") + 1],
+                         "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny")
+        self.assertIn(f"file={paths['DM_DEV']},format=raw,if=none,id=disk0", s)
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={paths['OVMF_VARS_STATE']}", s)
+        self.assertIn(f"unix:{paths['QMP_SOCK']},server=on,wait=off", s)  # the default monitor vm-stop finds
+        self.assertIn(f"path={paths['RUN_DIR']}/swtpm.sock", s)
+        self.assertEqual(paths["OVMF_VARS_STATE"].read_bytes(), b"template-vars")
+        self.assertEqual(os.lstat(paths["OVMF_VARS_STATE"]).st_uid, uid)
+        self.assertFalse((paths["RUN_DIR"] / "swtpm.sock").exists())
+        passt = wm.build_qemu_argv("/dev/x", "/c", "/v", netdev="passt", display_spec="none")
+        self.assertIn("spawn=allow", passt[passt.index("-sandbox") + 1])  # QEMU spawns passt itself
+        print("PASS vm: refuses root and an unattached disk; swtpm and QEMU run as the VM uid on the attached disk, "
+              "QEMU under -sandbox (spawn only for passt), private UEFI variables copied once, default QMP socket")
+
+    def test_33_config_reads_layered_rc_and_writes_through_locked_transactions(self):
+        cfg = wm.locachy_config
+        rc_conf = TMP / "r33-rc.conf"
+        machines = TMP / "r33-machines"
+        machines.mkdir()
+        (machines / "r33box.conf").write_text('winmaint_size_gib="64"\n')
+        with mock.patch.object(wm, "RC_CONF_PATH", rc_conf), mock.patch.object(cfg, "MACHINES_DIR", str(machines)):
+            rc_conf.write_text("")
+            self.assertEqual(wm.read_rc_int("winmaint_size_gib", 48, 40, 4096), 48)
+            rc_conf.write_text('machine="r33box"\n')
+            self.assertEqual(wm.read_rc_int("winmaint_size_gib", 48, 40, 4096), 64)  # the profile's value
+            rc_conf.write_text('machine="r33box"\nwinmaint_size_gib="80"\n')
+            self.assertEqual(wm.read_rc_int("winmaint_size_gib", 48, 40, 4096), 80)
+            rc_conf.write_text('winmaint_size_gib="12"\n')
+            with self.assertRaisesRegex(wm.WinMaintError, "winmaint_size_gib=\"12\" is not"):
+                wm.read_rc_int("winmaint_size_gib", 48, 40, 4096)
+        root = TMP / "r33-root"
+        conf = root / "etc/locachy/containers/winmaint.conf"
+        self.assertTrue(wm.write_container_conf(root))
+        self.assertTrue(Path(str(conf) + ".lock").is_file())  # the lock settings and locachy-app take
+        with mock.patch.object(Path, "read_bytes", side_effect=lambda: wm.CONTAINER_CONF_TEXT.encode()):
+            conf.write_text(wm.CONTAINER_CONF_TEXT + 'vm_memory="8192"\n')  # written in between
+            with self.assertRaisesRegex(wm.WinMaintError, "changed while it was being removed"):
+                wm.remove_container_conf(root)
+        self.assertTrue(conf.exists())
+        self.assertTrue(wm.remove_container_conf(root))
+        # The generic VM keys locachy-app runs as root: in a new entry, added to an older one (its
+        # other lines kept), never written into someone else's entry or over values already there.
+        self.assertTrue(wm.write_container_conf(root))
+        values = cfg.read_rc(str(conf))
+        self.assertEqual((values["vm_attach"], values["vm_detach"]),
+                         ("/usr/local/bin/locachy-winmaint vm-attach", "/usr/local/bin/locachy-winmaint vm-detach"))
+        self.assertFalse(wm.write_container_conf(root))
+        older = 'vm="1"\nvm_kind="winmaint"\nvm_freeze="qmp"\nnetwork="1"\nvm_memory="8192"\n'
+        conf.write_text(older)
+        self.assertTrue(wm.write_container_conf(root))
+        text = conf.read_text()
+        self.assertTrue(text.startswith(older), text)
+        self.assertEqual({k: v for k, v in cfg.read_rc(str(conf)).items() if k.startswith("vm_")},
+                         {"vm_kind": "winmaint", "vm_freeze": "qmp", "vm_memory": "8192", **wm.CONTAINER_HOOKS})
+        conf.write_text('command="/usr/bin/custom"\n')
+        self.assertFalse(wm.write_container_conf(root))
+        self.assertEqual(conf.read_text(), 'command="/usr/bin/custom"\n')
+        state = TMP / "r33-state.json"
+        wm.save_state({"schema": 1}, state)
+        self.assertTrue(Path(str(state) + ".lock").is_file())
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+        print("PASS rc.conf read through locachy_config over the machine profile (invalid value is an error); "
+              "winmaint.conf created and removed under its lock (a version written in between is kept); "
+              "state.json through the locked transaction")
+
+    def test_34_firmware_labels_come_from_locachy_efi_and_heal_boot_waits_for_the_lock(self):
+        for text in (wm.SHUTDOWN_PS1, wm.RETURN_PS1):
+            self.assertNotIn("@@", text)
+            for label in (efi.LABEL, efi.WINMAINT_LABEL, efi.WINFIRST_LABEL):
+                self.assertIn(f"-ceq '{label}'", text)
+        self.assertEqual((wm.WIN_EFI_LABEL, wm.WIN_EFI_LOADER), (efi.WINMAINT_LABEL, efi.WINMAINT_LOADER))
+        import time
+        lock = TMP / "r34.lock"
+        holder = subprocess.Popen([sys.executable, "-c",
+                                   "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); "
+                                   "fcntl.flock(fd, fcntl.LOCK_EX); print('LOCKED', flush=True); time.sleep(1.0)",
+                                   str(lock)], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+        start = time.monotonic()
+        with mock.patch.object(wm, "LOCK_PATH", lock), mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "STATE_FILE", TMP / "r34-none.json"), \
+             mock.patch.object(wm, "run_cmd", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wm.main(["heal-boot", "--esp", str(TMP)]), 0)
+        self.assertGreater(time.monotonic() - start, 0.5)
+        holder.wait(timeout=5)
+        print("PASS firmware entry descriptions in the Windows scripts are locachy-efi's; heal-boot waits for the "
+              "mutation lock before it reads and writes state.json")
+
+
+suite =unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)
 result = unittest.TextTestRunner(verbosity=0).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
 PY
@@ -2145,25 +2628,13 @@ print("PASS init.c unit test compiled and passed with both gcc and musl-gcc -sta
 PY
 
 echo "=== [4/7] Full init.c + apps.c musl-gcc -static compilation (zero warnings) ==="
-mkdir -p "$TMP/uapi" "$TMP/obj"
-for d in linux asm asm-generic drm sound; do
-    ln -sfn "/usr/include/$d" "$TMP/uapi/$d"
-done
-for file in "$SRC"/base/*.c; do
-    name=$(basename "$file" .c)
-    [ "$name" != open ] || continue
-    [ "$name" != jobs ] || continue
-    musl-gcc -static -O2 -ffunction-sections -fdata-sections -Wall -Wextra \
-        -I"$SRC/base/include" -I"$SRC/base" -isystem "$TMP/uapi" \
-        -c "$file" -o "$TMP/obj/musl-$name.o"
-done
-ar rcs "$TMP/obj/liblocachy-musl.a" "$TMP/obj"/musl-*.o
-musl-gcc -static -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wall -Wextra -Werror \
-    -I"$SRC/base/include" -I"$SRC/base" -isystem "$TMP/uapi" \
-    "$SRC/init/init.c" "$SRC/init/apps.c" \
-    -Wl,-u,theme_get -Wl,-u,theme_reload \
-    "$TMP/obj/liblocachy-musl.a" -o "$TMP/init-static"
+# Process 1 as make.sh links it: the musl build of the base library
+# (tools/base-library.sh), every base/*.c.
+src=$SRC
+. "$SRC/tools/base-library.sh"
+base_musl_for_tests "$TMP/base-musl"
+# shellcheck disable=SC2086
+$BASE_TEST_MUSL_CC -o "$TMP/init-static" "$SRC/init/init.c" "$SRC/init/apps.c" $HOOK_THEME $BASE_TEST_MUSL_LINK
 echo "PASS full init binary compiled cleanly with musl-gcc -static -Wall -Wextra -Werror"
 
 echo "=== [5/7] locachy-boot lean vs shrink-armed initramfs check ==="

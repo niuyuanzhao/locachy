@@ -29,11 +29,6 @@
 
 #define REPLY_TEXT 200
 
-static int alnum(char c)
-{
-    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
 static int printable(const char *s, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
@@ -42,57 +37,27 @@ static int printable(const char *s, size_t n)
     return 1;
 }
 
-/* A kernel interface name: 1 to 15 of [A-Za-z0-9._-]. */
-static int ifname_ok(const char *s, size_t n)
+/* What each broker token may hold: a kernel interface name ([A-Za-z0-9._-]),
+ * a link-local address with its zone (also ':' and '%'), a decimal port, a
+ * pairing code (Base32 A-Z, 2-7, in groups separated by '-') and a hardware
+ * address (lowercase hex and ':'). */
+#define ALNUM_CHARS "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+#define IFNAME_CHARS ALNUM_CHARS "._-"
+
+/* s is min to max bytes, every one of them in chars. */
+static int token_ok(const char *s, size_t min, size_t max, const char *chars)
 {
-    if (n < 1 || n > 15) return 0;
-    for (size_t i = 0; i < n; i++) {
-        if (!(alnum(s[i]) || s[i] == '.' || s[i] == '_' || s[i] == '-')) return 0;
-    }
-    return 1;
+    size_t n = strlen(s);
+    return n >= min && n <= max && strspn(s, chars) == n;
 }
 
-/* A link-local address with its zone: hex, ':', '.', '%', and interface-name characters. */
-static int linklocal_ok(const char *s, size_t n)
+/* Positive base-10 integer in 1..max, no sign or leading zero: its value, or 0. */
+static int pos_int(const char *s, long max)
 {
-    if (n < 1 || n > 64) return 0;
-    for (size_t i = 0; i < n; i++) {
-        if (!(alnum(s[i]) || s[i] == ':' || s[i] == '.' || s[i] == '%' || s[i] == '-' || s[i] == '_')) return 0;
-    }
-    return 1;
-}
-
-/* Base32 (A-Z, 2-7) in groups separated by single '-', no leading or trailing '-'. */
-static int code_ok(const char *s, size_t n)
-{
-    if (n < 1 || n > 64 || s[0] == '-' || s[n - 1] == '-') return 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        if (c == '-') {
-            if (s[i - 1] == '-') return 0;
-            continue;
-        }
-        if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7'))) return 0;
-    }
-    return 1;
-}
-
-/* A TCP port in decimal, 1 to 65535, no sign and no leading zero. */
-static int port_ok(const char *s, size_t n)
-{
-    if (n < 1 || n > 5 || s[0] == '0') return 0;
-    unsigned long v = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return 0;
-        v = v * 10 + (unsigned long)(s[i] - '0');
-    }
-    return v >= 1 && v <= 65535;
-}
-
-static void wipe(void *p, size_t n)
-{
-    volatile unsigned char *v = p;
-    while (n--) *v++ = 0;
+    char *end;
+    if (s[0] < '1' || s[0] > '9') return 0;
+    long v = strtol(s, &end, 10);
+    return !*end && v >= 1 && v <= max ? (int)v : 0;
 }
 
 /* Splits line at single spaces into tok (at most max). -1 on an empty token. */
@@ -141,9 +106,9 @@ void extdisplay_setup_init(struct extdisplay_setup *s, int fd)
 
 void extdisplay_setup_forget(struct extdisplay_setup *s)
 {
-    wipe(s->linklocal, sizeof s->linklocal);
-    wipe(s->port, sizeof s->port);
-    wipe(s->code, sizeof s->code);
+    explicit_bzero(s->linklocal, sizeof s->linklocal);
+    explicit_bzero(s->port, sizeof s->port);
+    explicit_bzero(s->code, sizeof s->code);
 }
 
 int extdisplay_setup_scan(struct extdisplay_setup *s)
@@ -181,7 +146,7 @@ int extdisplay_setup_automatic(const struct extdisplay_setup *s)
 int extdisplay_setup_pair(struct extdisplay_setup *s, const char *name)
 {
     char line[EXTDISPLAY_SETUP_LINE];
-    if (!name || s->state != EXTDISPLAY_SETUP_LIST || !ifname_ok(name, strlen(name))) return -1;
+    if (!name || s->state != EXTDISPLAY_SETUP_LIST || !token_ok(name, 1, 15, IFNAME_CHARS)) return -1;
     const struct extdisplay_iface *listed = NULL;
     for (int i = 0; i < s->count; i++) {
         if (strcmp(s->ifaces[i].name, name) == 0) listed = &s->ifaces[i];
@@ -222,10 +187,13 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         n > EXTDISPLAY_SETUP_LINE || !printable(text, n)) {
         return broken(s, fds, nfds);
     }
-    /* "error TEXT" carries spaces in its text: taken before the split. */
-    if (strncmp(text, "error ", 6) == 0) {
+    /* "error [retry] TEXT" carries spaces in its text: taken before the split. */
+    if (strncmp(text, EXTDISPLAY_BROKER_ERROR, strlen(EXTDISPLAY_BROKER_ERROR)) == 0) {
+        const char *reply = text + strlen(EXTDISPLAY_BROKER_ERROR);
+        int retry = strncmp(reply, EXTDISPLAY_BROKER_RETRY, strlen(EXTDISPLAY_BROKER_RETRY)) == 0;
+        if (retry) reply += strlen(EXTDISPLAY_BROKER_RETRY);
         if ((s->state != EXTDISPLAY_SETUP_PAIRING && s->state != EXTDISPLAY_SETUP_CANCELLING &&
-             s->state != EXTDISPLAY_SETUP_SCANNING && s->state != EXTDISPLAY_SETUP_RELEASING) || nfds || n == 6) {
+             s->state != EXTDISPLAY_SETUP_SCANNING && s->state != EXTDISPLAY_SETUP_RELEASING) || nfds || !*reply) {
             return broken(s, fds, nfds);
         }
         /* A refused scan has no usable snapshot, even if an iface line arrived. */
@@ -239,6 +207,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         extdisplay_setup_forget(s);
         s->reason[0] = '\0';
         s->error[0] = '\0';
+        s->error_retry = 0;
         if (s->state == EXTDISPLAY_SETUP_CANCELLING) {
             /* The pair was refused as the cancel went out: that ends the
              * attempt, and nothing else follows. */
@@ -246,7 +215,8 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
             return EXTDISPLAY_SETUP_EV_ENDED;
         }
-        snprintf(s->error, sizeof s->error, "%.*s", REPLY_TEXT, text + 6);
+        snprintf(s->error, sizeof s->error, "%.*s", REPLY_TEXT, reply);
+        s->error_retry = retry;
         if (s->state == EXTDISPLAY_SETUP_RELEASING) return EXTDISPLAY_SETUP_EV_NONE;
         s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
         return s->scan_error ? EXTDISPLAY_SETUP_EV_SCAN_ERROR : EXTDISPLAY_SETUP_EV_ERROR;
@@ -298,21 +268,14 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         int identified = s->watching || s->watch_pending;
         if ((s->state != EXTDISPLAY_SETUP_SCANNING && !releasing) || ntok != (identified ? 6 : 4)) return broken(s, fds, nfds);
         size_t driver = strlen(tok[2]);
-        if (!ifname_ok(tok[1], strlen(tok[1])) || driver < 1 || driver > 32) return broken(s, fds, nfds);
+        if (!token_ok(tok[1], 1, 15, IFNAME_CHARS) || driver < 1 || driver > 32) return broken(s, fds, nfds);
         int up = strcmp(tok[3], "up") == 0, down = strcmp(tok[3], "down") == 0;
         if (!up && !down) return broken(s, fds, nfds);
         int ifindex = 0;
         if (identified) {
-            char *end;
-            long value = strtol(tok[4], &end, 10);
-            size_t length = strlen(tok[5]);
-            if (tok[4][0] < '1' || tok[4][0] > '9' || *end || value < 1 || value > INT_MAX ||
-                length < 2 || length >= sizeof s->ifaces[0].address) return broken(s, fds, nfds);
-            for (size_t j = 0; j < length; j++) {
-                char c = tok[5][j];
-                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == ':')) return broken(s, fds, nfds);
-            }
-            ifindex = (int)value;
+            ifindex = pos_int(tok[4], INT_MAX);
+            if (!ifindex || !token_ok(tok[5], 2, sizeof s->ifaces[0].address - 1, "0123456789abcdef:"))
+                return broken(s, fds, nfds);
         }
         for (int j = 0; j < s->count; j++)
             if (!strcmp(s->ifaces[j].name, tok[1])) return broken(s, fds, nfds);
@@ -347,8 +310,7 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
     int crossing = s->state == EXTDISPLAY_SETUP_CANCELLING || s->state == EXTDISPLAY_SETUP_RELEASING;
     if (strcmp(tok[0], "lease") == 0) {
         if ((s->state != EXTDISPLAY_SETUP_PAIRING && !crossing) || ntok != 4 || strcmp(tok[1], s->pairing) != 0 ||
-            (!crossing && s->linklocal[0]) || !linklocal_ok(tok[2], strlen(tok[2])) ||
-            !port_ok(tok[3], strlen(tok[3]))) {
+            (!crossing && s->linklocal[0]) || !token_ok(tok[2], 1, 64, IFNAME_CHARS ":%") || !pos_int(tok[3], 65535)) {
             return broken(s, fds, nfds);
         }
         if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
@@ -357,8 +319,10 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
         return EXTDISPLAY_SETUP_EV_NONE;
     }
     if (strcmp(tok[0], "code") == 0) {
+        size_t len = ntok == 2 ? strlen(tok[1]) : 0;
         if ((s->state != EXTDISPLAY_SETUP_PAIRING && !crossing) || ntok != 2 || (!crossing && !s->linklocal[0]) ||
-            !code_ok(tok[1], strlen(tok[1]))) {
+            !token_ok(tok[1], 1, 64, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567-") ||
+            tok[1][0] == '-' || tok[1][len - 1] == '-' || strstr(tok[1], "--")) {
             return broken(s, fds, nfds);
         }
         if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
@@ -442,13 +406,19 @@ enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s)
 
 const char *extdisplay_setup_reason_text(const char *reason)
 {
-    if (!reason) return N_("The broker ended the pairing.");
-    if (strcmp(reason, "handshake-failed") == 0) return N_("The sender failed the handshake. Check the code and try again.");
-    if (strcmp(reason, "timeout") == 0) return N_("The sender did not answer in time.");
-    if (strcmp(reason, "carrier-lost") == 0) return N_("The cable was unplugged. Waiting for the cable.");
-    if (strcmp(reason, "released") == 0) return N_("Disconnected.");
-    if (strcmp(reason, "cancelled") == 0) return N_("Pairing cancelled.");
-    if (strcmp(reason, "error") == 0) return N_("The connection ended, or the broker failed.");
+    static const struct { const char *key, *text; } table[] = {
+        { "handshake-failed", N_("The sender failed the handshake. Check the code and try again.") },
+        { "timeout",          N_("The sender did not answer in time.") },
+        { "carrier-lost",     N_("The cable was unplugged. Waiting for the cable.") },
+        { "released",         N_("Disconnected.") },
+        { "cancelled",        N_("Pairing cancelled.") },
+        { "error",            N_("The connection ended, or the broker failed.") },
+    };
+    if (reason) {
+        for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
+            if (strcmp(reason, table[i].key) == 0) return table[i].text;
+        }
+    }
     return N_("The broker ended the pairing.");
 }
 
@@ -458,27 +428,9 @@ static int same_iface(const struct extdisplay_iface *a, const struct extdisplay_
            (a->ifindex > 0 || strcmp(a->name, b->name) == 0);
 }
 
-/* Retry only known temporary replies from the broker, never identity,
- * isolation or configuration refusals, and never unknown error text. */
-static int transient_preparation(const char *error)
-{
-    static const char *const replies[] = {
-        "busy",
-        "the previous lease of this device did not end cleanly; it is not back in locachy-net yet",
-        "the cable interface disappeared",
-        "the cable link went down while preparing",
-        "cannot read the interface addresses",
-        "the cable has carrier but no usable IPv6 link-local address",
-        "the TLS listener did not become ready",
-        "cable discovery did not become ready",
-        "cable discovery could not publish; retry the connection",
-    };
-    for (size_t i = 0; i < sizeof replies / sizeof replies[0]; i++)
-        if (strcmp(error, replies[i]) == 0) return 1;
-    return 0;
-}
-
-/* Only finite bursts: never poll an idle, empty watch indefinitely. */
+/* Only the refusals the broker classes as retry are repeated automatically
+ * (extdisplay-broker-protocol.h), never identity, isolation or configuration
+ * refusals. Only finite bursts: never poll an idle, empty watch indefinitely. */
 static const double retry_delays[] = { 0.5, 1.0, 2.0 };
 
 static int defer_scan(struct extdisplay_auto *a, unsigned *retries, double now)
@@ -534,10 +486,10 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
         break;
     }
     case EXTDISPLAY_SETUP_EV_SCAN_ERROR:
-        if (strcmp(s->error, "busy") != 0 || !defer_scan(a, &a->scan_retries, now)) a->recovering = 0;
+        if (!s->error_retry || !defer_scan(a, &a->scan_retries, now)) a->recovering = 0;
         break;
     case EXTDISPLAY_SETUP_EV_ERROR:
-        if (a->automatic_attempt && transient_preparation(s->error)) {
+        if (a->automatic_attempt && s->error_retry) {
             a->automatic_attempt = 0;
             if (defer_scan(a, &a->preparation_retries, now)) {
                 a->recovering = 1;

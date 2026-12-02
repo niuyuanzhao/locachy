@@ -1,210 +1,652 @@
 #!/bin/bash
 # Device-free Linux regression suite; real KMS and libinput run in separate VMs.
-set -euo pipefail
+# Every C test links the base library (tools/base-library.sh), built here once
+# and exported to the test scripts (LOCACHY_BASE_LIB). Every step runs: a
+# failed one prints a FAIL line and the suite goes on; the last line is PASS
+# only when no step failed.
+#
+# usage: test-interaction-regressions.sh [--jobs N] NEW_OUTPUT_DIRECTORY
+# At most N steps run at once (default: the CPUs nproc counts): the two base
+# libraries; then every other build; then the run and check steps; then the
+# steps marked SERIAL (a shared fixed resource), one at a time and never while
+# another pass runs one. --jobs 1 runs every step alone, in the order written
+# here. A step has its own TMPDIR, no standard input and its own log
+# (OUT/step-logs), printed whole when it ends and followed by its result line
+# with its wall time; the 15 slowest steps are listed at the end. A step that
+# fails while others run runs again alone (a build at once, before the steps
+# that need it; the others at the end): passing alone, it is still a FAIL,
+# marked as interference (a defect to fix).
+set -uo pipefail
+# No step writes Python bytecode into the source tree (python3 -I ignores this; such a step must pass -B).
+export PYTHONDONTWRITEBYTECODE=1
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-out=${1:?usage: test-interaction-regressions.sh NEW_OUTPUT_DIRECTORY}
+usage='usage: test-interaction-regressions.sh [--jobs N] NEW_OUTPUT_DIRECTORY'
+jobs=$(nproc) || exit 2
+if [[ ${1-} = --jobs ]]; then
+    jobs=${2-}
+    shift 2 || shift
+fi
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { printf '%s (N: a whole number from 1)\n' "$usage" >&2; exit 2; }
+out=${1:?$usage}
 [[ "$out" = /* && ! -e "$out" ]] || {
     printf '%s\n' 'Output must be a new absolute directory' >&2
     exit 2
 }
-mkdir -p "$out"
-cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
-    -I"$src/base/include" -I"$src/base")
-# The key action table (base/key-action.c) and the help panel (base/help.c,
-# ui_help) are part of every program now; they need only base.h, and
-# --gc-sections drops them where a test does not use them.
-link=("$src/base/key-action.c" "$src/base/help.c" -Wl,--gc-sections)
+# Which step ended (wait -n -p) and its wall time (EPOCHREALTIME) need bash 5.1.
+((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1))) || {
+    printf 'This runner needs bash 5.1 or newer (wait -n -p, EPOCHREALTIME); this is bash %s\n' "$BASH_VERSION" >&2
+    exit 2
+}
+mkdir -p "$out/step-logs"
+# The steps' TMPDIRs: one directory of this run's own, on the file system of
+# the usual TMPDIR, its path short: tests put sockets in TMPDIR and allow it
+# 60 (container-documents) to 88 bytes (/tmp/lreg.XXXXXX/123-alone is 26).
+tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/lreg.XXXXXX") || exit 2
+# Traversable by every uid: as root, container-documents runs its programs as uid 1000 in it.
+chmod 0755 "$tmp_root" || exit 2
+# The serial part holds this lock, shared by every pass on this system (the
+# root and user passes run at once and share /run, /tmp, the network and the
+# process IDs), so that no two passes run serial steps at the same time.
+# Opened read only: under fs.protected_regular another uid's file in /tmp
+# cannot be opened with O_CREAT, and flock needs no write access.
+serial_lock=/tmp/locachy-interaction-regressions.serial.lock
+[[ -e $serial_lock ]] || : >>"$serial_lock"
+exec {serial_fd}<"$serial_lock" || {
+    printf 'The serial steps lock %s cannot be opened (the error above says why)\n' "$serial_lock" >&2
+    exit 2
+}
 
-"${cc[@]}" "$src/tools/test-home.c" "$src/base/ui.c" "$src/base/textsel.c" "${link[@]}" -o "$out/home"
-"$out/home" "$out/home-fixtures"
-"${cc[@]}" "$src/tools/test-settings-monitors.c" "${link[@]}" -o "$out/settings"
-"$out/settings" "$out/settings-fixtures"
-"${cc[@]}" "$src/tools/test-theme.c" "$src/base/theme.c" -Wl,--gc-sections -lm -o "$out/theme"
-"$out/theme"
-"${cc[@]}" "$src/tools/test-settings-close.c" "${link[@]}" -o "$out/settings-close"
-"$out/settings-close"
-"${cc[@]}" "$src/tools/test-settings-optional.c" "${link[@]}" -o "$out/settings-optional"
-"$out/settings-optional"
-"${cc[@]}" "$src/tools/test-settings-features.c" "${link[@]}" -o "$out/settings-features"
-"$out/settings-features"
-"${cc[@]}" "$src/tools/test-settings-storage.c" "${link[@]}" -o "$out/settings-storage"
-"$out/settings-storage"
+# The steps, in the order written: a label, a kind (build, run, check or
+# skip), the binary a run step needs, and the command (words quoted by
+# printf %q; a skip step's reason).
+labels=() kinds=() needs=() cmds=() serial_why=() tmpbase=()
+declare -A built=() # every build step's output
+# add KIND LABEL NEEDS COMMAND...: one step. SERIAL, set for the call only
+# (SERIAL='RESOURCE' check ...), names the shared fixed resource for which the
+# step runs in the serial part. TMPBASE, likewise, is the directory its TMPDIR
+# is made in (default: the runner's own, under the system's TMPDIR).
+add() {
+    labels+=("$2") kinds+=("$1") needs+=("$3") serial_why+=("${SERIAL-}") tmpbase+=("${TMPBASE-}")
+    shift 3
+    cmds+=("$(printf '%q ' "$@")")
+}
+# check NAME COMMAND...: the step NAME. Exit 77 is a step that cannot run here
+# and has said why in its own SKIP line: a SKIP, never a PASS.
+check() { add check "$1" '' "${@:2}"; }
+# build NAME ARGS...: the C test "$out/NAME" from ARGS (its sources, flags and
+# own libraries), linked with the base library.
+build() {
+    built[$out/$1]=1
+    add build "build $1" '' "${cc[@]}" "${@:2}" "${link[@]}" -o "$out/$1"
+}
+# run NAME COMMAND...: the step NAME, when "$out/NAME" was built.
+run() { add run "$1" "$out/$1" "${@:2}"; }
+# skip NAME REASON: the step NAME cannot run here, for REASON.
+skip() { labels+=("$1") kinds+=(skip) needs+=('') cmds+=("$2") serial_why+=('') tmpbase+=(''); }
+
+# Running them. Per step: its log, TMPDIR, start (µs), verdict and the wall
+# time (µs) of its first run.
+logs=() tmps=() started=() verdicts=() times=()
+failed=()                     # the steps whose first run failed, as they ended
+passed_alone=()               # the steps that failed among others and passed alone (still a FAIL)
+declare -A running=()         # a running step's process -> the step
+declare -A existed=()         # "STEP/PATH": an argument under OUT that was there before STEP ran
+now() { printf -v "$1" '%s' "${EPOCHREALTIME//[!0-9]/}"; }
+seconds() { printf -v "$1" '%d.%d s' $(($2 / 1000000)) $(($2 / 100000 % 10)); } # VAR MICROSECONDS
+# start STEP [alone]: STEP in the background, with its own TMPDIR and log and no
+# standard input.
+start() {
+    local i=$1 tag=${2:+-$2} log tmp p
+    local -a words
+    printf -v log '%s/step-logs/%03d-%s%s.log' "$out" "$i" "${labels[i]//[^A-Za-z0-9._-]/-}" "$tag"
+    tmp=${tmpbase[i]:-$tmp_root}/$i$tag
+    mkdir "$tmp" || { printf 'FAIL runner: no TMPDIR for %s\n' "${labels[i]}"; exit 2; }
+    if [[ -z $tag ]]; then
+        eval "words=(${cmds[i]})"
+        for p in "${words[@]}"; do
+            [[ $p != "$out"/* || ! -e $p ]] || existed[$i/$p]=1
+        done
+    fi
+    logs[i]=$log tmps[i]=$tmp
+    now 'started[i]'
+    (
+        exec {serial_fd}<&- # the serial lock stays the runner's
+        export TMPDIR=$tmp
+        eval "${cmds[i]}"
+    ) </dev/null >"$log" 2>&1 &
+    running[$!]=$i
+}
+# finish STEP STATUS [alone]: print STEP's log whole, then its result line.
+# Judged by its lines too: exit 0 with a FAIL line in its output is a FAIL.
+finish() {
+    local i=$1 status=$2 alone=${3-} end us secs verdict reason counts ran skipped
+    now end
+    us=$((end - started[i]))
+    seconds secs "$us"
+    cat -- "${logs[i]}"
+    [[ ! -s ${logs[i]} || -z $(tail -c 1 -- "${logs[i]}") ]] || echo
+    if ((status == 0)) && grep -q '^FAIL' -- "${logs[i]}"; then
+        verdict=FAIL reason="exit 0, but its output above has FAIL lines; $secs"
+    elif ((status == 0)); then
+        verdict=PASS reason=$secs
+        # Python unittest exits 0 when it skipped cases: its summaries ("Ran N tests",
+        # "OK (skipped=K)") say how many ran, so the label states what was checked.
+        counts=$(awk '/^Ran [0-9]+ tests? in /{n += $2}
+            /^OK \(.*skipped=[0-9]+/{match($0, /skipped=[0-9]+/); k += substr($0, RSTART + 8, RLENGTH - 8)}
+            END{print n + 0, k + 0}' "${logs[i]}")
+        ran=${counts% *} skipped=${counts#* }
+        # All skipped is a SKIP only when the step printed no PASS line of its own (winmaint runs suites too).
+        if ((ran > 0 && skipped == ran)) && ! grep -q '^PASS' -- "${logs[i]}"; then
+            verdict=SKIP reason="all $ran unittest cases skipped; $secs"
+        elif ((skipped > 0)); then
+            reason="$skipped of $ran skipped; $secs"
+        fi
+    elif ((status == 77)); then
+        verdict=SKIP reason="exit 77: it cannot run here; its SKIP line above says why; $secs"
+    else
+        verdict=FAIL reason="exit $status; $secs"
+    fi
+    if [[ -n $alone ]]; then
+        if [[ $verdict = PASS ]]; then
+            passed_alone[i]=1
+            reason="passes alone: fails only when run in parallel (interference); $secs"
+        else
+            reason="alone too: $reason"
+        fi
+        verdict=FAIL
+    else
+        verdicts[i]=$verdict times[i]=$us
+        [[ $verdict != FAIL ]] || failed+=("$i")
+    fi
+    printf '%s %s (%s)\n' "$verdict" "${labels[i]}" "$reason"
+    if [[ $verdict = FAIL ]]; then
+        printf '    its TMPDIR is kept: %s\n' "${tmps[i]}"
+    else
+        rm -rf -- "${tmps[i]}" ||
+            printf 'NOTE %s: its TMPDIR %s could not be removed (the rm errors above say why)\n' "${labels[i]}" "${tmps[i]}"
+    fi
+}
+# run_steps LIMIT STEP...: the steps in the order given, at most LIMIT at once.
+# A run step whose binary was not built, and a skip step, print their SKIP line
+# without running (0.0 s).
+run_steps() {
+    local limit=$1 i pid status
+    for i in "${@:2}"; do
+        if [[ ${kinds[i]} = skip ]]; then
+            printf 'SKIP %s: %s (not run; 0.0 s)\n' "${labels[i]}" "${cmds[i]}"
+            verdicts[i]=SKIP
+            continue
+        elif [[ -n ${needs[i]} && ! -x ${needs[i]} ]]; then
+            printf 'SKIP %s: not built (see FAIL build %s; 0.0 s)\n' "${labels[i]}" "${labels[i]}"
+            verdicts[i]=SKIP
+            continue
+        fi
+        while ((${#running[@]} >= limit)); do reap; done
+        if [[ -n ${serial_why[i]} ]]; then
+            # Alone in this pass, and no other pass in a serial step meanwhile.
+            while ((${#running[@]})); do reap; done
+            lock_serial
+            start "$i"
+            reap
+            flock -u "$serial_fd"
+        else
+            start "$i"
+        fi
+    done
+    while ((${#running[@]})); do reap; done
+}
+# lock_serial: this pass's turn for a serial step (see serial_lock).
+lock_serial() {
+    flock -n "$serial_fd" && return
+    printf 'Waiting for another pass to end its serial step (%s)\n' "$serial_lock"
+    flock "$serial_fd" || { printf 'FAIL runner: flock on %s failed (the error above says why)\n' "$serial_lock"; exit 2; }
+}
+# reap [alone]: wait for a running step to end; finish it. A process the
+# shell also waits for that is not a step (a process substitution) is passed over.
+reap() {
+    local pid status
+    while :; do
+        pid=
+        wait -n -p pid
+        status=$?
+        [[ -z $pid || -z ${running[$pid]-} ]] || break
+        [[ -n $pid ]] || { printf 'FAIL runner: no step left to wait for (wait status %s)\n' "$status"; exit 2; }
+    done
+    local i=${running[$pid]}
+    unset "running[$pid]"
+    finish "$i" "$status" "${1-}"
+}
+# aside STEP: before STEP runs again alone, what its first run made among its
+# arguments under OUT (not a build's output, nor a directory holding one) is
+# renamed PATH.parallel, so that the second run starts as the first did.
+aside() {
+    local i=$1 p b keep
+    local -a words
+    eval "words=(${cmds[i]})"
+    for p in "${words[@]}"; do
+        [[ $p = "$out"/* && -e $p && -z ${existed[$i/$p]-} ]] || continue
+        keep=
+        for b in "${!built[@]}"; do [[ $b != "$p" && $b != "$p"/* ]] || keep=1; done
+        [[ -n $keep ]] || mv -T -- "$p" "$p.parallel" ||
+            printf 'NOTE %s: %s could not be renamed for its second run (the mv error above says why)\n' "${labels[i]}" "$p"
+    done
+}
+# alone STEP...: each step again, by itself, in the order written: steps whose
+# first run failed while other steps ran.
+alone() {
+    local i
+    local -a list=()
+    (($#)) || return 0
+    mapfile -t list < <(printf '%s\n' "$@" | sort -n)
+    for i in "${list[@]}"; do
+        aside "$i"
+        start "$i" alone
+        reap alone
+    done
+}
+# Interrupted: every running step's process tree ends too.
+tree() { # PID: the process and its descendants
+    local c
+    printf '%s\n' "$1"
+    for c in $(pgrep -P "$1"); do tree "$c"; done
+}
+stop() { # SIGNAL STATUS
+    local pid
+    local -a pids=()
+    trap '' INT TERM HUP
+    for pid in "${!running[@]}"; do mapfile -t -O "${#pids[@]}" pids < <(tree "$pid"); done
+    ((${#pids[@]} == 0)) || kill -TERM "${pids[@]}" 2>/dev/null # some have ended meanwhile
+    printf 'FAIL device-free interaction regressions: interrupted by SIG%s\n' "$1"
+    exit "$2"
+}
+trap 'stop INT 130' INT
+trap 'stop TERM 143' TERM
+trap 'stop HUP 129' HUP
+pkg() { # FLAGS PACKAGE...: pkg-config's words, one per line (read into arrays)
+    pkg-config "$@" | tr ' ' '\n' | sed '/^$/d'
+}
+
+# shellcheck source=base-library.sh
+. "$src/tools/base-library.sh"
+base_features all
+lib=$out/base-lib
+add build "build base library" '' base_build "$lib" gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE \
+    -I"$src/base/include" -I"$src/base"
+# Its musl build, for the static test binaries (process 1, app-init, xdg-open), as make.sh builds it.
+add build "build base library (musl)" '' base_musl_for_tests "$out/base-musl"
+# Both before any other step: every C test and test script links them.
+now suite_start
+run_steps "$jobs" 0 1
+((jobs == 1)) || alone "${failed[@]}"
+# A library that failed beside the other and built alone is used (its step stays a FAIL).
+[[ ${verdicts[0]} != PASS && -z ${passed_alone[0]-} ]] || export LOCACHY_BASE_LIB=$lib
+[[ ${verdicts[1]} != PASS && -z ${passed_alone[1]-} ]] || export LOCACHY_BASE_MUSL_LIB=$out/base-musl
+read -ra base_libs <<<"$BASE_LIBS"
+# The library's CONFIG_*, for tests that include a base file it also has.
+read -ra base_cflags <<<"$BASE_CFLAGS"
+cc=(gcc -O2 -g -flto=auto -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
+    -I"$src/base/include" -I"$src/base" -I"$lib/proto")
+link=(-Wl,--gc-sections -Wl,--as-needed "$lib/liblocachy.a" "${base_libs[@]}")
+mapfile -t json_cflags < <(pkg --cflags json-c)
+mapfile -t json_libs < <(pkg --libs json-c)
+mapfile -t gio_cflags < <(pkg --cflags gio-2.0)
+mapfile -t crypto_cflags < <(pkg --cflags libcrypto)
+mapfile -t crypto_libs < <(pkg --libs libcrypto)
+
+# home reads its fixture rc.conf: base/rc.c with that path, ahead of the library.
+build home -DRC_CONF="\"$out/home-fixtures/rc.conf\"" "$src/base/rc.c" "$src/tools/test-home.c"
+run home "$out/home" "$out/home-fixtures"
+build settings "${json_cflags[@]}" "$src/tools/test-settings-monitors.c" "${json_libs[@]}"
+run settings "$out/settings" "$out/settings-fixtures"
+build theme -DRC_CONF="\"$out/theme-rc.conf\"" "$src/base/rc.c" "$src/tools/test-theme.c"
+run theme "$out/theme"
+for test in settings-close settings-optional settings-storage; do
+    build "$test" "${json_cflags[@]}" "$src/tools/test-$test.c" "${json_libs[@]}"
+    run "$test" "$out/$test"
+done
+build settings-features "${json_cflags[@]}" "$src/tools/test-settings-features.c" "${json_libs[@]}"
+run settings-features "$out/settings-features"
+build settings-save -DRC_CONF="\"$out/settings-save-rc.conf\"" "${json_cflags[@]}" "$src/base/rc.c" \
+    "$src/tools/test-settings-save.c" "${json_libs[@]}"
+run settings-save "$out/settings-save" "$out/settings-save-rc.conf"
 # open.c: a managed VM's windows by QEMU's title, plain containers' by app id (fixture configuration, rootless).
-"${cc[@]}" $(pkg-config --cflags gio-2.0) -DFIXTURE_CONF="\"$out/open-vm-containers\"" "$src/tools/test-open-vm.c" \
-    "$src/base/rc.c" "$src/base/say.c" "$src/base/control.c" $(pkg-config --libs gio-2.0) "${link[@]}" -o "$out/open-vm"
-"$out/open-vm"
-"${cc[@]}" "$src/tools/test-term-close.c" "${link[@]}" -o "$out/term-close"
-timeout 30 "$out/term-close" "$out/term-close-fixtures"
-"${cc[@]}" "$src/tools/test-monitor-layout.c" "${link[@]}" -o "$out/monitor-layout"
-"$out/monitor-layout"
-"${cc[@]}" "$src/tools/test-packages.c" "$src/base/ui.c" "$src/base/rc.c" "$src/base/textsel.c" "${link[@]}" \
-    -o "$out/packages"
-timeout 180 "$out/packages" "$out/packages-fixtures"
-"${cc[@]}" "$src/tools/test-firmware.c" "$src/base/ui.c" "${link[@]}" -o "$out/firmware"
-timeout 60 "$out/firmware" "$out/firmware-fixtures"
-"${cc[@]}" $(pkg-config --cflags json-c) "$src/tools/test-installer.c" "$src/base/ui.c" "$src/base/textsel.c" \
-    "${link[@]}" $(pkg-config --libs json-c) -o "$out/installer"
-timeout 60 "$out/installer" "$out/installer-fixtures"
-"${cc[@]}" $(pkg-config --cflags json-c) "$src/tools/test-rescue.c" "$src/base/ui.c" "$src/base/textsel.c" \
-    "${link[@]}" $(pkg-config --libs json-c) -o "$out/rescue"
-timeout 90 "$out/rescue" "$out/rescue-fixtures"
-"${cc[@]}" "$src/progs/keytable.c" $(pkg-config --cflags --libs xkbcommon) -o "$out/keytable"
-"${cc[@]}" "$src/tools/test-keytable.c" "${link[@]}" -o "$out/keytable-test"
-LC_ALL=C.UTF-8 "$out/keytable-test" "$out/keytable" "$out/keytable-fixtures"
-"$src/tools/test-app-registry.sh" "$out/app-registry"
+build open-vm -DCONFIG_GIO "${gio_cflags[@]}" -DFIXTURE_CONF="\"$out/open-vm-containers\"" "$src/tools/test-open-vm.c"
+run open-vm "$out/open-vm"
+build term-close "$src/tools/test-term-close.c"
+run term-close timeout 30 "$out/term-close" "$out/term-close-fixtures"
+build monitor-layout "$src/tools/test-monitor-layout.c"
+run monitor-layout "$out/monitor-layout"
+build packages "$src/tools/test-packages.c"
+run packages timeout 180 "$out/packages" "$out/packages-fixtures"
+build firmware "$src/tools/test-firmware.c"
+run firmware timeout 60 "$out/firmware" "$out/firmware-fixtures"
+build installer "${json_cflags[@]}" "$src/tools/test-installer.c" "${json_libs[@]}"
+run installer timeout 60 "$out/installer" "$out/installer-fixtures"
+build rescue "${json_cflags[@]}" "$src/tools/test-rescue.c" "${json_libs[@]}"
+# -k: rescue's SIGTERM handler only sets a flag its loop reads, so a hang would outlive the deadline.
+run rescue timeout -k 10 90 "$out/rescue" "$out/rescue-fixtures"
+mapfile -t xkb_flags < <(pkg --cflags --libs xkbcommon)
+build keytable "$src/progs/keytable.c" "${xkb_flags[@]}"
+# keys.c's names both ways: from the key table, and (the library's CONFIG_*) through xkbcommon.
+build keytable-test "$src/tools/test-keytable.c"
+run keytable-test env LC_ALL=C.UTF-8 "$out/keytable-test" "$out/keytable" "$out/keytable-fixtures"
+build keytable-test-xkb "${base_cflags[@]}" "$src/tools/test-keytable.c"
+run keytable-test-xkb env LC_ALL=C.UTF-8 "$out/keytable-test-xkb" "$out/keytable" "$out/keytable-xkb-fixtures"
+SERIAL='SIGTERM to process IDs read back from fixture cgroup.procs files (a reused ID is any step'"'"'s)' \
+    check app-registry "$src/tools/test-app-registry.sh" "$out/app-registry"
 # The input method's keys per mode (English, Chinese, direct, a window) with a double of Rime's session.
-"${cc[@]}" -DCONFIG_IME -I"$src/tools/rime-double" "$src/tools/test-ime-keys.c" "${link[@]}" -o "$out/ime-keys"
-"$out/ime-keys"
+build ime-keys -DCONFIG_IME -I"$src/tools/rime-double" "$src/tools/test-ime-keys.c"
+run ime-keys "$out/ime-keys"
 for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits; do
-    "${cc[@]}" "$src/tools/test-$test.c" "${link[@]}" -o "$out/$test"
-    "$out/$test"
+    build "$test" "$src/tools/test-$test.c"
+    run "$test" "$out/$test"
 done
 # modload: modprobe.d precedence/options/blacklist, /proc/cmdline blacklist, softdep pre/post, modules-load.d.
-"${cc[@]}" "$src/tools/test-modload.c" "${link[@]}" -o "$out/modload"
-"$out/modload" "$out/modload-fixtures"
-"${cc[@]}" -fsanitize=address,undefined "$src/tools/test-modload.c" -o "$out/modload-san"
-"$out/modload-san" "$out/modload-san-fixtures"
+build modload "$src/tools/test-modload.c"
+run modload "$out/modload" "$out/modload-fixtures"
+build modload-san -fsanitize=address,undefined "$src/tools/test-modload.c"
+run modload-san "$out/modload-san" "$out/modload-san-fixtures"
 # DRM card selection and pure-sysfs enumeration (never wakes discrete GPUs).
-"${cc[@]}" "$src/tools/test-drm-card.c" "${link[@]}" -o "$out/drm-card"
-"$out/drm-card"
-"${cc[@]}" "$src/tools/test-gpu-routing.c" -Wl,--gc-sections -o "$out/gpu-routing"
-"$out/gpu-routing"
+build drm-card "$src/tools/test-drm-card.c"
+run drm-card "$out/drm-card"
+build gpu-routing -DRC_CONF="\"$out/gpu-routing-rc.conf\"" "${base_cflags[@]}" "$src/base/rc.c" "$src/tools/test-gpu-routing.c"
+run gpu-routing "$out/gpu-routing"
 # Quit and the clipboard come from key_action in every program, never from raw key values.
 # seat's fallback labwc configuration: Super+Esc stays a home key without the generated one.
-"${cc[@]}" "$src/tools/test-labwc-fallback.c" "${link[@]}" -o "$out/labwc-fallback"
+build labwc-fallback "$src/tools/test-labwc-fallback.c"
 mkdir -p "$out/labwc-fallback-fixtures"
-"$out/labwc-fallback" "$out/labwc-fallback-fixtures"
-python3 -I "$src/tools/test-key-literals.py" "$src"
-cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" "$src/tools/test-tor-browser.c" -o "$out/tor-browser"
-"$out/tor-browser"
+run labwc-fallback "$out/labwc-fallback" "$out/labwc-fallback-fixtures"
+check key-literals python3 -I "$src/tools/test-key-literals.py" "$src"
+build tor-browser "$src/tools/test-tor-browser.c"
+run tor-browser "$out/tor-browser"
+# The duress password's user side (locachy-duress) and the TPM 1.2 token of cryptsetup.
+build duress-user "$src/tools/test-duress-user.c"
+run duress-user "$out/duress-user"
+if pkg-config --exists libcryptsetup json-c openssl; then
+    mapfile -t token_cflags < <(pkg --cflags libcryptsetup json-c openssl)
+    mapfile -t token_libs < <(pkg --libs libcryptsetup json-c openssl)
+    build token-tpm12 "${token_cflags[@]}" "$src/tools/test-token-tpm12.c" "${token_libs[@]}"
+    run token-tpm12 "$out/token-tpm12" "$out/token-tpm12-fixtures"
+else
+    skip token-tpm12 'libcryptsetup, json-c and openssl are not all installed'
+fi
 # keyboard-locks: one Caps/Num Lock across process 1, a direct program and the shared display.
-for test in pointer input-hotplug keyboard-locks; do
-    "${cc[@]}" "$src/tools/test-$test.c" "${link[@]}" -lm -o "$out/$test"
-    "$out/$test"
+# input-hotplug and keyboard-locks include pointer.c: they are compiled with the library's CONFIG_*.
+build pointer "$src/tools/test-pointer.c"
+run pointer "$out/pointer"
+for test in input-hotplug keyboard-locks; do
+    build "$test" "${base_cflags[@]}" "$src/tools/test-$test.c"
+    run "$test" "$out/$test"
 done
+# backlight: base/backlight.c over a fixture sysfs.
+for test in rtc-alarm status-battery backlight; do
+    build "$test" "$src/tools/test-$test.c"
+    run "$test" "$out/$test" "$out/$test-fixtures"
+done
+# Process 1 with an rc.conf of its own: base/rc.c with a path in the test's directory, ahead of the library.
 # init-shutdown: a power off waiting for a system job; link/poweroff and reboot in user and PID namespaces.
 # init-services: process 1's rc.conf reload (SIGHUP), its growth, restarts and a failed reload.
-for test in rtc-alarm suspend-hibernate init-lid init-shutdown init-services status-battery; do
-    "${cc[@]}" "$src/tools/test-$test.c" "${link[@]}" -o "$out/$test"
-    "$out/$test" "$out/$test-fixtures"
+for test in suspend-hibernate init-lid init-shutdown init-services; do
+    build "$test" -DRC_CONF="\"$out/$test-fixtures/rc.conf\"" "$src/base/rc.c" "$src/tools/test-$test.c"
+    why=
+    # init-services: pgrep -x -f 'sleep 102' over the shared process IDs (another pass's copy matches); sethostname as root.
+    [[ $test != init-services ]] || why="pgrep 'sleep 102' over all process IDs; sethostname as root"
+    SERIAL=$why run "$test" "$out/$test" "$out/$test-fixtures"
 done
 # Adaptive charging and battery handoff: the controller, the TFLite engine, and the handoff and adaptive suites
 # (normal + ASan/UBSan); the TFLite run needs LOCACHY_BATTERY_ARTIFACTS (the ChromiumOS model and preprocessor).
-"${cc[@]}" -I"$src/progs" "$src/tools/test-battery-controller.c" "$src/progs/battery-controller.c" -lm \
-    -o "$out/battery-controller"
-"$out/battery-controller"
-"${cc[@]}" -fsanitize=address,undefined -I"$src/progs" "$src/tools/test-battery-controller.c" \
-    "$src/progs/battery-controller.c" -lm -o "$out/battery-controller-san"
-"$out/battery-controller-san"
-"${cc[@]}" -I"$src/progs" "$src/tools/test-battery-tflite.c" "$src/progs/battery-tflite.c" -lm \
-    -o "$out/battery-tflite"
-"${cc[@]}" -fsanitize=address,undefined -I"$src/progs" "$src/tools/test-battery-tflite.c" \
-    "$src/progs/battery-tflite.c" -lm -o "$out/battery-tflite-san"
+build battery-controller -I"$src/progs" "$src/tools/test-battery-controller.c" "$src/progs/battery-controller.c"
+run battery-controller "$out/battery-controller"
+build battery-controller-san -fsanitize=address,undefined -I"$src/progs" "$src/tools/test-battery-controller.c" \
+    "$src/progs/battery-controller.c"
+run battery-controller-san "$out/battery-controller-san"
+build battery-tflite -I"$src/progs" "$src/tools/test-battery-tflite.c" "$src/progs/battery-tflite.c"
+build battery-tflite-san -fsanitize=address,undefined -I"$src/progs" "$src/tools/test-battery-tflite.c" \
+    "$src/progs/battery-tflite.c"
 if [[ -n "${LOCACHY_BATTERY_ARTIFACTS:-}" ]]; then
-    "$out/battery-tflite" "$LOCACHY_BATTERY_ARTIFACTS"
-    "$out/battery-tflite-san" "$LOCACHY_BATTERY_ARTIFACTS"
+    run battery-tflite "$out/battery-tflite" "$LOCACHY_BATTERY_ARTIFACTS"
+    run battery-tflite-san "$out/battery-tflite-san" "$LOCACHY_BATTERY_ARTIFACTS"
 else
-    printf '%s\n' 'SKIP battery-tflite: LOCACHY_BATTERY_ARTIFACTS unset (compiled normal + ASan/UBSan)'
+    skip battery-tflite 'LOCACHY_BATTERY_ARTIFACTS unset (compiled normal + ASan/UBSan)'
 fi
-"${cc[@]}" $(pkg-config --cflags libcrypto) -I"$src/progs" "$src/tools/test-battery-handoff.c" \
-    "$src/progs/battery-controller.c" "$src/progs/battery-tflite.c" $(pkg-config --libs libcrypto) -lm \
-    -o "$out/battery-handoff"
-"$out/battery-handoff" "$out/battery-handoff-fixtures"
-"${cc[@]}" -fsanitize=address,undefined $(pkg-config --cflags libcrypto) -I"$src/progs" \
-    "$src/tools/test-battery-handoff.c" "$src/progs/battery-controller.c" "$src/progs/battery-tflite.c" \
-    $(pkg-config --libs libcrypto) -lm -o "$out/battery-handoff-san"
-"$out/battery-handoff-san" "$out/battery-handoff-san-fixtures"
-"${cc[@]}" $(pkg-config --cflags libcrypto) -I"$src/progs" "$src/tools/test-battery-adaptive.c" \
-    "$src/progs/battery-controller.c" "$src/progs/battery-tflite.c" $(pkg-config --libs libcrypto) -lm \
-    -o "$out/battery-adaptive"
-"$out/battery-adaptive"
-"${cc[@]}" -fsanitize=address,undefined $(pkg-config --cflags libcrypto) -I"$src/progs" \
-    "$src/tools/test-battery-adaptive.c" "$src/progs/battery-controller.c" "$src/progs/battery-tflite.c" \
-    $(pkg-config --libs libcrypto) -lm -o "$out/battery-adaptive-san"
-"$out/battery-adaptive-san"
-python3 -I "$src/tools/test-battery-model.py" "$out/battery-model"
-"${cc[@]}" "$src/tools/test-init-screen.c" "${link[@]}" -o "$out/init-screen"
+battery=("$src/progs/battery-controller.c" "$src/progs/battery-tflite.c")
+build battery-handoff "${crypto_cflags[@]}" -I"$src/progs" "$src/tools/test-battery-handoff.c" "${battery[@]}" \
+    "${crypto_libs[@]}"
+run battery-handoff "$out/battery-handoff" "$out/battery-handoff-fixtures"
+build battery-handoff-san -fsanitize=address,undefined "${crypto_cflags[@]}" -I"$src/progs" \
+    "$src/tools/test-battery-handoff.c" "${battery[@]}" "${crypto_libs[@]}"
+run battery-handoff-san "$out/battery-handoff-san" "$out/battery-handoff-san-fixtures"
+build battery-adaptive "${crypto_cflags[@]}" -I"$src/progs" "$src/tools/test-battery-adaptive.c" "${battery[@]}" \
+    "${crypto_libs[@]}"
+run battery-adaptive "$out/battery-adaptive"
+build battery-adaptive-san -fsanitize=address,undefined "${crypto_cflags[@]}" -I"$src/progs" \
+    "$src/tools/test-battery-adaptive.c" "${battery[@]}" "${crypto_libs[@]}"
+run battery-adaptive-san "$out/battery-adaptive-san"
+check battery-model python3 -I "$src/tools/test-battery-model.py" "$out/battery-model"
+# The battery history around a suspend: the real program and its system-sleep hook.
+mkdir -p "$out/battery-sleep"
+built[$out/battery-sleep/battery-history]=1
+add build "build battery-sleep" '' "${cc[@]}" "${crypto_cflags[@]}" "$src/progs/battery-history.c" "${battery[@]}" \
+    "${link[@]}" "${crypto_libs[@]}" -o "$out/battery-sleep/battery-history"
+add run battery-sleep "$out/battery-sleep/battery-history" python3 -I "$src/tools/test-battery-sleep-hook.py" \
+    "$out/battery-sleep/battery-history" "$out/battery-sleep"
+build init-screen "$src/tools/test-init-screen.c"
 # frame.cgroup models the short production cgroup path, not a long result path.
-(cd "$out" && ./init-screen init-fixtures)
-mkdir "$out/protocols"
-for protocol in wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 \
-    wlr-foreign-toplevel-management-unstable-v1 fractional-scale-v1 viewporter \
-    relative-pointer-unstable-v1 xdg-shell; do
-    wayland-scanner client-header "$src/base/protocols/$protocol.xml" "$out/protocols/$protocol-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$protocol.xml" "$out/protocols/$protocol-protocol.c"
-done
-"${cc[@]}" $(pkg-config --cflags gio-2.0) -I"$out/protocols" \
-    "$src/tools/test-bar-keyboard.c" "$src/base/keys.c" "$src/base/control.c" "$out/protocols"/*-protocol.c \
-    $(pkg-config --libs gio-2.0 xkbcommon wayland-client wayland-cursor) -lm \
-    "${link[@]}" -o "$out/bar-keyboard"
-"$out/bar-keyboard"
-bash "$src/tools/test-bar-corner.sh" "$out/bar-corner"
-# Host notifications on a private session bus, through the real bar server.
-"${cc[@]}" $(pkg-config --cflags gio-2.0) -I"$out/protocols" "$src/tools/test-host-notify.c" \
-    "$out/protocols"/*-protocol.c $(pkg-config --libs gio-2.0 wayland-client wayland-cursor xkbcommon) -lm \
-    "${link[@]}" -o "$out/host-notify"
-timeout 30 dbus-run-session -- "$out/host-notify"
-"${cc[@]}" "$src/tools/test-drives-state.c" "${link[@]}" -o "$out/drives-state"
-"$out/drives-state" "$out/drives-fixtures"
-"${cc[@]}" -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -o "$out/drives-eject"
-"$out/drives-eject" "$out/drives-eject-fixtures"
+run init-screen bash -c 'cd "$1" && ./init-screen init-fixtures' init-screen "$out"
+build init-lock "$src/tools/test-init-lock.c"
+# Process 1's lock screen: start()'s cgroups on a tmpfs over /sys/fs/cgroup, in user and mount namespaces.
+run init-lock bash -c 'cd "$1" && unshare --user --map-root-user --mount --propagation private \
+    sh -c "mount -t tmpfs tmpfs /sys/fs/cgroup && exec ./init-lock"' init-lock "$out"
+# Process 1's resume of a frozen container: always locachy-app resume (which continues a paused VM).
+build init-apps -I"$src/init" -DFX="\"$out/init-apps-fixtures\"" "$src/tools/test-init-apps.c"
+run init-apps "$out/init-apps"
+# The bar's keyboard and host notifications (the real bar server on a private
+# session bus); the Wayland protocols' code is in the base library.
+mapfile -t bar_libs < <(pkg --libs gio-2.0 xkbcommon wayland-client wayland-cursor)
+# The bar never reads this host's rc.conf: base/rc.c with a fixture path, ahead of the library.
+: >"$out/bar-keyboard-rc.conf"
+build bar-keyboard -DRC_CONF="\"$out/bar-keyboard-rc.conf\"" "${gio_cflags[@]}" "$src/base/rc.c" \
+    "$src/tools/test-bar-keyboard.c" "${bar_libs[@]}"
+run bar-keyboard "$out/bar-keyboard"
+check bar-corner bash "$src/tools/test-bar-corner.sh" "$out/bar-corner"
+build host-notify "${gio_cflags[@]}" "$src/tools/test-host-notify.c" "${bar_libs[@]}"
+run host-notify timeout 30 dbus-run-session -- "$out/host-notify"
+build drives-state "$src/tools/test-drives-state.c"
+run drives-state "$out/drives-state" "$out/drives-fixtures"
+build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c"
+run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures"
 for test in gestures libinput audio-packages audio-client audio-isolation face-camera container-migration kernel-choice \
-            boot-kernel root-boot-unit install apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper rclone \
+            boot-kernel root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper rclone \
             local-packages local-build repos firmware pkg-sync; do
-    python3 -B "$src/tools/test-$test.py" "$out"
+    # firmware (python): the C test above is the step firmware.
+    check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"
 done
-for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link; do # no scratch directory
-    python3 -B "$src/tools/test-$test.py"
+for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder; do # no scratch directory
+    # prepared-builder: locachy-build refuses regression inputs below a group- or world-writable
+    # directory (/tmp among them), so without XDG_RUNTIME_DIR its scratch (TMPDIR) is under OUT.
+    base=
+    [[ $test != prepared-builder ]] || { base=$out/private-tmp; mkdir -p "$base"; }
+    TMPBASE=$base check "$test" python3 -B "$src/tools/test-$test.py"
 done
-bash "$src/tools/test-timezone-client.sh" "$out/timezone"
-bash "$src/tools/test-monitor-profiles.sh" "$out/monitor-profiles"
-sh "$src/tools/test-files.sh" "$out/files"
-sh "$src/tools/test-fonts.sh" "$out/fonts" # fontconfig's fonts in fixture configurations
-sh "$src/tools/test-app-init.sh" "$out/app-init"
+check timezone bash "$src/tools/test-timezone-client.sh" "$out/timezone"
+check monitor-profiles bash "$src/tools/test-monitor-profiles.sh" "$out/monitor-profiles"
+check files sh "$src/tools/test-files.sh" "$out/files"
+check fonts sh "$src/tools/test-fonts.sh" "$out/fonts" # fontconfig's fonts in fixture configurations
+check app-init sh "$src/tools/test-app-init.sh" "$out/app-init"
 # Process 1's application start, stop and cleanup generations: real processes and fixture cgroups.
-sh "$src/tools/test-apps-lifecycle.sh" "$out/apps-lifecycle"
-sh "$src/tools/test-seat-release.sh" "$out/seat-release"
-bash "$src/tools/test-window-routing.sh" "$out/window-routing"
-sh "$src/tools/test-container-documents.sh" "$out/container-documents"
-sh "$src/tools/test-docs.sh" "$out/docs" # the document service: user namespaces, a stand-in portal
-bash "$src/tools/test-jobs.sh" "$out/jobs" # the system jobs' queue: user namespaces, fixture cgroups
-bash "$src/tools/test-docs-portal.sh" "$out/docs-portal" # the packaged document portal (FUSE) in a user namespace
-bash "$src/tools/test-camera-nodes.sh" "$out/camera-nodes"
+SERIAL='SIGKILL to every process ID in its event log, reaped ones too (a reused ID is any step'"'"'s)' \
+    check apps-lifecycle sh "$src/tools/test-apps-lifecycle.sh" "$out/apps-lifecycle"
+check seat-release sh "$src/tools/test-seat-release.sh" "$out/seat-release"
+check window-routing bash "$src/tools/test-window-routing.sh" "$out/window-routing"
+SERIAL='broadwayd :17, TCP port 8097 in the shared network (where the GTK portal is installed)' \
+    check container-documents sh "$src/tools/test-container-documents.sh" "$out/container-documents"
+check docs sh "$src/tools/test-docs.sh" "$out/docs" # the document service: user namespaces, a stand-in portal
+check jobs bash "$src/tools/test-jobs.sh" "$out/jobs" # the system jobs' queue: user namespaces, fixture cgroups
+check docs-portal bash "$src/tools/test-docs-portal.sh" "$out/docs-portal" # the packaged document portal (FUSE) in a user namespace
+check camera-nodes bash "$src/tools/test-camera-nodes.sh" "$out/camera-nodes"
 # Touchpad Clicks: the real libinput through pointer.c, devices described in user and mount namespaces.
-bash "$src/tools/test-touchpad-clicks.sh" "$out/touchpad-clicks"
-bash "$src/tools/test-app-ready.sh" "$out/app-ready"
-bash "$src/tools/test-network-handoff.sh" "$out/network-handoff" # unprivileged user and network namespaces
+check touchpad-clicks bash "$src/tools/test-touchpad-clicks.sh" "$out/touchpad-clicks"
+check app-ready bash "$src/tools/test-app-ready.sh" "$out/app-ready"
+check network-handoff bash "$src/tools/test-network-handoff.sh" "$out/network-handoff" # unprivileged user and network namespaces
 # The network layers' fail-closed transitions, Tor's firewall and clash-client: packets counted in user and
 # network namespaces (subordinate ids give nobody, tor and mihomo's group); mihomo where installed.
-bash "$src/tools/test-network-policy.sh" "$out/network-policy"
+check network-policy bash "$src/tools/test-network-policy.sh" "$out/network-policy"
 mihomo=$(command -v mihomo || true)
-bash "$src/tools/test-tor.sh" "$mihomo" "$out/tor"
-[ -z "$mihomo" ] || bash "$src/tools/test-clash.sh" "$mihomo" "$out/clash"
-bash "$src/tools/test-settings-tor.sh" "$out/settings-tor"
+SERIAL='cgroups host_scope, app_tor-browser and app_tor-only under the pass'"'"'s cgroup (part 3b; the root pass writes cgroupfs)' \
+    check tor bash "$src/tools/test-tor.sh" "$mihomo" "$out/tor"
+[ -z "$mihomo" ] || check clash bash "$src/tools/test-clash.sh" "$mihomo" "$out/clash"
+check settings-tor bash "$src/tools/test-settings-tor.sh" "$out/settings-tor"
 # The security policy job, shared configuration transactions and generated app files (no scratch directory);
 # the external pacman guard and the update journal; the archive worker against its own build.
 for test in security config-transactions app-generation; do
-    python3 -B "$src/tools/test-$test.py"
+    if [[ $test = config-transactions ]]; then
+        # Its workers can wait forever when one raises (its own code): a limit, so the run ends with a FAIL.
+        check "$test" timeout -k 10 900 python3 -B "$src/tools/test-$test.py"
+    else
+        check "$test" python3 -B "$src/tools/test-$test.py"
+    fi
 done
 for test in pacman-guard update-transaction updater-repair; do
-    python3 -B "$src/tools/test-$test.py" "$out"
+    check "$test" python3 -B "$src/tools/test-$test.py" "$out"
 done
-"${cc[@]}" "$src/progs/archive-worker.c" $(pkg-config --cflags --libs libarchive libcrypto) -o "$out/archive-worker"
-python3 -B "$src/tools/test-archive-worker.py" "$out/archive-worker" "$out"
+mapfile -t archive_cflags < <(pkg --cflags libarchive libcrypto)
+mapfile -t archive_libs < <(pkg --libs libarchive libcrypto)
+build archive-worker "${archive_cflags[@]}" "$src/progs/archive-worker.c" "${archive_libs[@]}"
+# A second worker whose 7-Zip is a stub (the password on its command line, its exit statuses).
+build archive-worker-7z-stub -DARCHIVE_7Z_TEST_PATH="\"$out/archive-7z-stub\"" "${archive_cflags[@]}" \
+    "$src/progs/archive-worker.c" "${archive_libs[@]}"
+run archive-worker python3 -B "$src/tools/test-archive-worker.py" "$out/archive-worker" "$out" \
+    --stub-7z "$out/archive-worker-7z-stub" "$out/archive-7z-stub"
 # The archive manager by its keys, over that worker (as the user, not root): the screen, the keys and the file chooser are doubles.
-"${cc[@]}" -DARCHIVE_WORKER_TEST_PATH="\"$out/archive-worker\"" "$src/tools/test-archive.c" "$src/base/ui.c" \
-    "${link[@]}" -o "$out/archive"
-"$out/archive" "$out/archive-fixtures"
+build archive -DARCHIVE_WORKER_TEST_PATH="\"$out/archive-worker\"" "$src/tools/test-archive.c"
+# It refuses root by design (its own check: geteuid() != 0), so the root pass prints a SKIP line.
+if [[ "$(id -u)" = 0 ]]; then
+    skip archive 'the archive manager refuses root by design; the user pass runs it'
+else
+    run archive "$out/archive" "$out/archive-fixtures"
+fi
 # The extended display's receiver and pairing client (FFmpeg, IPC, a stub broker) and the direct screen's power.
-sh "$src/tools/test-extdisplay.sh"
+check extdisplay sh "$src/tools/test-extdisplay.sh"
 # The broker: the pairing code, the cable TLS profile, and the lease in user and network namespaces.
-sh "$src/tools/test-extdisplay-broker.sh" "$out/extdisplay-broker"
-sh "$src/tools/test-extdisplay-discovery.sh" "$out/extdisplay-discovery"
-bash "$src/tools/test-peers.sh" "$out/peers"
-bash "$src/tools/test-compute.sh" "$out/compute"
-python3 -B "$src/tools/test-sshd-config.py" "$out/sshd-config"
-bash "$src/tools/test-winmaint.sh"
-bash "$src/tools/test-gpu-hardware.sh" "$out/gpu-hardware"
-python3 -B "$src/tools/test-gpu-graphics.py"
-sh "$src/tools/test-screen-power.sh" "$out/screen-power"
+SERIAL='TLS cases on loopback TCP ports 30000+PID%20000 and up, in the shared network' \
+    check extdisplay-broker sh "$src/tools/test-extdisplay-broker.sh" "$out/extdisplay-broker"
+check extdisplay-discovery sh "$src/tools/test-extdisplay-discovery.sh" "$out/extdisplay-discovery"
+# Its touch and tablet input: capability negotiation, the JSON formatters, the droppable rules, the raw direct queue.
+check extdisplay-input sh "$src/tools/test-extdisplay-input.sh"
+SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; compute uses it too)' \
+    check peers bash "$src/tools/test-peers.sh" "$out/peers"
+SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; peers uses it too)' \
+    check compute bash "$src/tools/test-compute.sh" "$out/compute"
+check sshd-config python3 -B "$src/tools/test-sshd-config.py" "$out/sshd-config"
+check winmaint bash "$src/tools/test-winmaint.sh"
+check gpu-hardware bash "$src/tools/test-gpu-hardware.sh" "$out/gpu-hardware"
+check gpu-graphics python3 -B "$src/tools/test-gpu-graphics.py"
+check screen-power sh "$src/tools/test-screen-power.sh" "$out/screen-power"
+# Global search (tools/SEARCH.md): the index (SQLite/FTS5), the search UI over a mock daemon, and the
+# sandboxed document text extractor.
+if pkg-config --exists sqlite3; then
+    mapfile -t sqlite_cflags < <(pkg --cflags sqlite3)
+    mapfile -t sqlite_libs < <(pkg --libs sqlite3)
+    build search-index -I"$src/progs" "${sqlite_cflags[@]}" "$src/tools/test-search-index.c" "$src/progs/search-index.c" \
+        "${sqlite_libs[@]}"
+    run search-index "$out/search-index"
+else
+    skip search-index 'sqlite3 is not installed'
+fi
+build search-ui -DRC_CONF="\"$out/search-ui-fixtures/rc.conf\"" "$src/base/rc.c" "$src/tools/test-search-ui.c"
+run search-ui timeout 60 "$out/search-ui" "$out/search-ui-fixtures"
+check docscan sh "$src/tools/test-docscan.sh"
+# control.c's pointer requests, the screen's blits (FreeType), the lock's duress path and libinput hotplug.
+build pointer-control "$src/tools/test-pointer-control.c"
+run pointer-control "$out/pointer-control"
+build screen-blit "${base_cflags[@]}" "$src/tools/test-screen-blit.c"
+run screen-blit "$out/screen-blit"
+build lock -DAUTH_TEST -DRC_CONF="\"$out/lock-rc.conf\"" "$src/base/rc.c" "$src/tools/test-lock.c" \
+    "$src/progs/auth.c" "$src/progs/duress-shadow.c" -lpam -lcrypt
+SERIAL='kill(-PGID) by process IDs read back from its scripts'"'"' files (a reused ID is any step'"'"'s)' \
+    run lock "$out/lock" "$out/lock-scratch"
+mapfile -t libinput_cflags < <(pkg --cflags libinput)
+build input-libinput-hotplug "${libinput_cflags[@]}" "$src/tools/test-input-libinput-hotplug.c"
+run input-libinput-hotplug "$out/input-libinput-hotplug"
+# The base library's shared helpers (text, names, Unicode, transactions, events, line editor).
+build base-helpers "$src/tools/test-base-helpers.c"
+run base-helpers "$out/base-helpers" "$out/base-helpers-fixtures"
+# The clipboard service's socket protocol, and the window data device (its live part only where labwc,
+# foot and user namespaces are; SKIP lines say what is missing).
+check clipboard-ipc bash "$src/tools/test-clipboard-ipc.sh" "$out/clipboard-ipc"
+SERIAL='/tmp/locachy-dragged.txt and /tmp/locachy-dropped.1 (PID 1 of its namespace) in the shared /tmp' \
+    check wayland-data bash "$src/tools/test-wayland-data.sh" "$out/wayland-data"
+# The terminal backend (Kitty, Sixel, cell grid) over a PTY; given build-check.sh's candidates
+# (LOCACHY_CANDIDATES, an output directory of tools/build-check.sh), also the real programs.
+check tty-backend bash "$src/tools/test-tty-backend.sh" ${LOCACHY_CANDIDATES:+"$LOCACHY_CANDIDATES"}
+# The interface's translation (gettext over a scratch catalog and locale) and every po/ catalog.
+check i18n sh "$src/tools/test-i18n.sh" "$out/i18n"
+# The text editor as make.sh builds it, its LSP client and its UI (where tree-sitter, pcre2, json-glib and clangd are).
+check edit sh "$src/tools/test-edit.sh" "$out/edit"
+# The tailnet SSH client as process 1 of a KVM guest (tools/test-tailnet-ssh.py). It makes the guest's root
+# with pacman (its package databases are synced from the network) and boots 2 vCPUs and 2 GB: minutes, and
+# a large disk under its per-step TMPDIR (${TMPDIR:-/tmp}, set by this runner: raise TMPDIR before the run
+# if /tmp is small). Root pass only: the user pass prints its SKIP line.
+if [[ "$(id -u)" = 0 ]]; then
+    SERIAL='a KVM guest of 2 vCPUs and 2 GB for minutes, from a pacman-made root (the root pass only)' \
+        check tailnet-ssh-vm bash "$src/tools/test-tailnet-ssh-vm.sh"
+else
+    skip tailnet-ssh-vm 'needs namespace root (uid 0) to make the guest root and boot it; the root pass runs it'
+fi
+
+# The order. Dependencies, found by reading every step's test:
+#   every build                 -> build base library ($out/base-lib, proto/)
+#   test scripts that compile   -> LOCACHY_BASE_LIB; content-font (fonts, edit),
+#                                  winmaint, screen-power -> LOCACHY_BASE_MUSL_LIB
+#   run NAME                    -> build NAME (its binary)
+#   keytable-test(-xkb)         -> build keytable ($out/keytable)
+#   archive-worker              -> build archive-worker-7z-stub
+#   archive                     -> build archive-worker (its compiled-in path)
+#   battery-sleep               -> build battery-sleep ($out/battery-sleep/battery-history)
+#   bar-keyboard, labwc-fallback -> files this script makes above, before any step
+# No run or check step reads another one's output: the libraries first, the
+# builds next, and the rest need no order among themselves.
+all=("${!labels[@]}")
+if ((jobs == 1)); then
+    run_steps 1 "${all[@]:2}"
+else
+    builds=() others=() serial=()
+    for i in "${all[@]:2}"; do
+        if [[ ${kinds[i]} = build ]]; then
+            builds+=("$i")
+        elif [[ -n ${serial_why[i]} ]]; then
+            serial+=("$i")
+        else
+            others+=("$i")
+        fi
+    done
+    n=${#failed[@]}
+    run_steps "$jobs" "${builds[@]}"
+    # A build that failed among others runs alone at once, before the steps that need its binary.
+    alone "${failed[@]:n}"
+    n=${#failed[@]}
+    run_steps "$jobs" "${others[@]}"
+    m=${#failed[@]}
+    run_steps 1 "${serial[@]}"
+    # The run and check steps that failed among others, each alone, at the end.
+    alone "${failed[@]:n:m-n}"
+fi
+
+now suite_end
+seconds secs $((suite_end - suite_start))
+printf 'The 15 slowest steps (wall time of the first run; the whole suite took %s with --jobs %s):\n' "$secs" "$jobs"
+for i in "${!times[@]}"; do printf '%s %s\n' "${times[i]}" "$i"; done | sort -rn | head -n 15 |
+    while read -r us i; do
+        seconds secs "$us"
+        printf '  %9s  %s\n' "$secs" "${labels[i]}"
+    done
+rmdir -- "$tmp_root" 2>/dev/null || printf 'TMPDIRs kept (failed steps, or not removable): %s\n' "$tmp_root"
+[[ ! -d $out/private-tmp ]] || rmdir -- "$out/private-tmp" 2>/dev/null ||
+    printf 'TMPDIRs kept (failed steps, or not removable): %s\n' "$out/private-tmp"
+names=()
+for i in "${!verdicts[@]}"; do [[ ${verdicts[i]} != FAIL ]] || names+=("${labels[i]}"); done
+if ((${#names[@]})); then
+    printf 'FAIL device-free interaction regressions: %d steps failed: %s\n' "${#names[@]}" "${names[*]}"
+    exit 1
+fi
 printf '%s\n' 'PASS device-free interaction regressions; real KMS/libinput/IME hardware acceptance remains separate.'

@@ -12,7 +12,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
+#include "app-state.h"
 #include "config.h"
 #include "theme.h"
 #include "session.h"
@@ -48,14 +50,67 @@ int base_brightness_key(int action_key, char *toast, size_t size);
 
 /* The system's startup file (rc.c): NAME="VALUE" lines as in BSD's rc.conf.
  * rc_read calls fn for each setting, in file order; -1 if there is no file. */
+#ifndef RC_CONF /* a test compiles base/rc.c with its own fixture path */
 #define RC_CONF "/etc/locachy/rc.conf"
+#endif
 int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *arg);
+/* Read one key from rc.conf (with machine profile layering) into out[size].
+ * Returns 1 if found, 0 if absent or rc.conf unreadable (out set to ""). */
+int rc_get(const char *key, char *out, size_t size);
+/* Returns 1 if key is present and non-blank in rc.conf, 0 otherwise. */
+int rc_has(const char *key);
 /* NAME="VALUE" in place of the line(s) of NAME, or at the end; value NULL:
  * none. VALUE has no quote or newline. 0, or -1. */
 int rc_set(const char *name, const char *value);
 /* The same for another file of that form (a container's configuration). */
 int conf_read(const char *path, void (*fn)(const char *name, const char *value, void *arg), void *arg);
 int conf_set(const char *path, const char *name, const char *value);
+/* A container or app name (rc.c): [A-Za-z0-9._-], 1..63 bytes, a letter or
+ * digit first, no "..". window-NAME (a native window) only with
+ * allow_window_prefix. 1 or 0. */
+int base_valid_app_name(const char *name, int allow_window_prefix);
+
+/* Text (text.c). natural_cmp orders names as people do (a2 before a10;
+ * leading zeros skipped), ASCII case folded unless case_sens. text_human_size:
+ * "512 B", "1.4 GiB". base_split_tsv: line split at tabs in place (empty
+ * fields kept, a trailing CR/LF dropped) into at most max fields; how many. */
+int natural_cmp(const char *a, const char *b, int case_sens);
+void text_human_size(long long n, char *out, size_t size);
+int base_split_tsv(char *line, char **out, int max);
+
+/* Unicode (unicode.c, Unicode 17.0.0 UCD): the cells code point cp takes, 0 for
+ * combining marks and format characters, 2 for East Asian Wide/Fullwidth, 1
+ * otherwise, independent of the locale; base_unicode_is_wide: 2 cells. One
+ * table for layout and drawing (content_font_char_cells is this). */
+int base_unicode_char_cells(uint32_t cp);
+int base_unicode_is_wide(uint32_t cp);
+/* UTF-8 (text.c). decode: the code point at *p (before end), *p moved past
+ * it; a bad lead byte, a cut sequence or a bad continuation gives '?' and
+ * moves one byte. encode: cp into out (4 bytes room), its length; cp above
+ * U+10FFFF is '?'; cp 0 is one NUL byte. */
+uint32_t base_utf8_decode(const unsigned char **p, const unsigned char *end);
+int base_utf8_encode(uint32_t cp, char *out);
+/* text.c: the first match of needle in haystack ignoring ASCII case
+ * (non-ASCII bytes exact), NULL for none, an empty needle or NULL; whether s
+ * starts with an RFC 3986 scheme and ':' (a URL, not a path). */
+const char *str_find_ci(const char *haystack, const char *needle);
+int url_has_scheme(const char *s);
+/* cgroup.c: the "populated" and "frozen" values of a cgroup v2 cgroup.events
+ * file at events_path; 0 when absent or unreadable. */
+int cgroup_populated(const char *events_path);
+int cgroup_frozen(const char *events_path);
+
+/* Kernel events (uevent.c). open_uevent_socket: the kernel's own uevents
+ * (netlink group 1), non-blocking, close-on-exec, 256 KiB receive buffer; -1
+ * with errno. base_drain_uevents reads all queued uevents: 1 if one was of
+ * SUBSYSTEM=subsystem, 0 if none, -1 on a socket error; *overflow 1 when the
+ * kernel dropped events (rescan). base_inotify_name_changed drains an
+ * inotify fd: 1 if an event named name, or the queue overflowed or the watch
+ * went. */
+int open_uevent_socket(void);
+int open_uevent_socket_groups(unsigned int groups);
+int base_drain_uevents(int fd, const char *subsystem, int *overflow);
+int base_inotify_name_changed(int fd, const char *name);
 
 /* The interface's language (i18n.c): GNU gettext, domain
  * "locachy", catalogs LOCALE_DIR/LL_CC/LC_MESSAGES/locachy.mo compiled from
@@ -137,16 +192,16 @@ struct screen_output {
     double scale;
     int internal;                  /* process 1's screen_places: the built-in panel */
 };
-__attribute__((weak)) int screen_extended(int on);
-__attribute__((weak)) int screen_is_extended(void);
-__attribute__((weak)) int screen_output_current(void);
-__attribute__((weak)) int screen_output_count(void);
-__attribute__((weak)) int screen_output_get(int index, struct screen_output *out);
-__attribute__((weak)) int screen_output_select(int index); /* previous index, or -1 on failure */
+int screen_extended(int on);
+int screen_is_extended(void);
+int screen_output_current(void);
+int screen_output_count(void);
+int screen_output_get(int index, struct screen_output *out);
+int screen_output_select(int index); /* previous index, or -1 on failure */
 /* Desktop point to output/local native pixels; -1 in a gap or off-screen. */
-__attribute__((weak)) int screen_output_at(int x, int y, int *local_x, int *local_y);
+int screen_output_at(int x, int y, int *local_x, int *local_y);
 /* Move a desktop point onto the union of available output rectangles. */
-__attribute__((weak)) void screen_output_project(int *x, int *y);
+void screen_output_project(int *x, int *y);
 /* Read the scale again (settings changed it, or another output became the
  * first): 1 if the font and so the cells changed, and the picture is cleared
  * for a redraw. Taking the screen back (K_SHOWN) does this by itself. */
@@ -168,22 +223,29 @@ void screen_blit(int x, int y, int w, int h, const uint32_t *px, int stride);
 void screen_fill_px(int x, int y, int w, int h, uint32_t rgb);
 /* The cells in pixels: each is *w by *h, and row 0 starts *top pixels down. */
 void screen_cells(int *w, int *h, int *top);
+/* The pixel rows of the canvas above a Wayland window (the hidden top bar's); 0 direct. */
+int screen_window_top(void);
 /* Make damage on every drawn output visible, regardless of the selected target. */
 void screen_flush(void);
 /* Path to the active DRM card's render node (/dev/dri/renderD*); -1 if none. */
 int screen_render_node(char *path, size_t size);
 /* Path to a DRM render node (/dev/dri/renderD*) for decoding on the selected
- * card: selector is "auto" (or empty/NULL), "cardN", a driver name, or a PCI
- * slot. With a scanout card open, only that card's own node is returned (a
- * PRIME dma-buf imports only on the device it scans out from); -1 when the
- * selected card is another one, or its driver is not on the VA-API allowlist. */
+ * card: selector is "auto" (or empty/NULL), "cardN", the card's driver name as
+ * sysfs gives it, or a PCI slot. With a scanout card open, only that card's
+ * own node is returned (a PRIME dma-buf imports only on the device it scans
+ * out from), and only if that card reports PRIME import (DRM_CAP_PRIME, asked
+ * once per card); -1 when the selected card is another one or cannot import.
+ * Without an open card, "auto" picks only a card already driving a screen, so
+ * an idle GPU is never woken. Whether VA-API decodes there is the decoder's
+ * own run-time check, with software decoding as its fallback. */
 int screen_render_node_for(const char *selector, char *path, size_t size);
 /* DRM card selection and pure-sysfs enumeration (never opens /dev/dri/card*
  * so suspended discrete GPUs stay asleep). Selectors are "auto" (or empty/NULL),
- * "cardN", driver name (e.g. "i915", "xe", "amdgpu"), or PCI slot ("0000:00:02.0"). */
+ * "cardN", the bound driver's name (the basename of device/driver in sysfs), or
+ * a PCI slot ("0000:00:02.0"). */
 struct screen_card_info {
     char name[16];     /* "card0" */
-    char driver[32];   /* "i915", "xe", "amdgpu", "nvidia", ... */
+    char driver[32];   /* the bound driver's name, from sysfs; "" if none */
     char pci[32];      /* "0000:00:02.0" or "" */
     int connected_outputs;
 };
@@ -194,13 +256,17 @@ int screen_card_matches_from(const char *sysfs_drm_dir, const char *card_name_or
 int screen_select_card_path(const char *selector, char *out, size_t size);
 int screen_select_card_path_from(const char *sysfs_drm_dir, const char *selector, char *out, size_t size);
 /* A startup snapshot, not an open or a lease. Returns 1 with both card
- * paths for an unambiguous built-in hybrid, or 0 with empty paths. The
+ * paths for an unambiguous built-in hybrid, or 0 with empty paths: exactly
+ * two display-class PCI cards under one host bridge, panel_card the one
+ * driving the connected built-in panel (monitor_internal), offload_card the
+ * other, which must be fixed (not removable); no vendor or driver is
+ * consulted. The
  * runtime entry point also requires an installed root, layered policy auto
  * (the default) and no explicit card override. The _from variant only
  * checks topology and device node metadata, for a supplied sysfs/dev tree. */
 struct screen_hybrid_route {
     char panel_card[64];
-    char nvidia_card[64];
+    char offload_card[64];
 };
 int screen_hybrid_route(struct screen_hybrid_route *out);
 int screen_hybrid_route_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
@@ -226,11 +292,9 @@ struct screen_dmabuf_planes {
     uint64_t modifiers[SCREEN_DMABUF_MAX_PLANES];
     int fds[SCREEN_DMABUF_MAX_PLANES];
 };
-int screen_present_dmabuf(int dmabuf_fd, uint32_t w, uint32_t h, uint32_t fourcc,
-                          uint32_t pitch, uint32_t offset, uint64_t modifier);
-/* Multi-plane variant: returns 1 if an async page flip is in flight (wait on
- * screen_flip_fd() and call screen_flip_complete()), 0 if already presented
- * synchronously, or -1 on error (errno set). */
+/* Returns 1 if an async page flip is in flight (wait on screen_flip_fd() and
+ * call screen_flip_complete()), 0 if already presented synchronously, or -1
+ * on error (errno set). */
 int screen_present_dmabuf_planes(const struct screen_dmabuf_planes *p, uint32_t w, uint32_t h);
 /* Tear-free double-buffered CPU pixel presentation for single-output mirrored
  * mode: writes pixels directly into the inactive back dumb framebuffer (skipping
@@ -299,6 +363,7 @@ void panel_fill(uint32_t *px, int w, int h, int stride, int x, int y, int bw, in
 int panel_fonts_reload(void);
 /* How many containers are frozen; *ram: the memory of container name. */
 int panel_containers(const char *name, unsigned long long *ram);
+void panel_containers_invalidate(void); /* the next panel_containers reads the cgroups again */
 /* The status blocks on the right the last panel_draw showed, pixels [x0, x1)
  * of its px, for a caller that opens their tool or settings on a click, and
  * LOCachy at the left (locachy-bar's launcher). The title, memory, CPU and
@@ -368,9 +433,41 @@ int key_poll(int fd);   /* like key_get, or 0 when fd is ready to read */
 int key_poll_timeout(int fd, int timeout_ms); /* with millisecond timeout */
 void key_close_kept(void); /* after K_CLOSE: the program stays open on purpose */
 int keys_match_action(int ev_code, int ctrl, int alt, int shift, int meta);
-/* The action a key that types nothing (ThinkVantage, VolumeUp) is bound to
+/* The action a key that types nothing (XF86AudioRaiseVolume) is bound to
  * alone, which it gives whatever modifiers are held; 0 for none. */
 int keys_alone_action(int code);
+/* rc.conf's shortcuts (key-action.c). A key_NAME value is keys separated by
+ * blanks or commas; each is modifiers joined by '+' (Ctrl or Control, Alt,
+ * Shift, Super, Meta or Win) and a key: one character, or a keysym name as
+ * xkbcommon names it (Escape, F13, Henkan_Mode, XF86AudioMicMute; Esc,
+ * Enter, Space and the older VolumeUp, VolumeDown, Mute, VolumeMute,
+ * MicMute, BrightnessUp, BrightnessDown, Prog1 stand for theirs), or no key
+ * at all: the modifiers alone (Ctrl+Alt+Super). keys_parse: one such key;
+ * 0, or -1 with errno EINVAL (empty, a second key, an empty part). */
+struct keys_spec {
+    int mods;      /* KEYS_CTRL, KEYS_ALT, KEYS_SHIFT, KEYS_META */
+    uint32_t ch;   /* the character (an ASCII letter in lower case; Space ' '); 0 for another named key */
+    uint32_t sym;  /* its keysym: a character's (Latin-1, else 0x01000000 + code point), a name's as the
+                    * system's key table has it (keys_table_sym, in a program with keys.c); else 0 */
+    char name[64]; /* the keysym name ("Escape", "space"); "" for another character or modifiers alone */
+};
+int keys_parse(const char *key, struct keys_spec *out);
+/* One such key in labwc's key= spelling (W-Escape, C-A-Super_L, C-U002E);
+ * 0, or -1 as keys_parse. */
+int keys_to_labwc(const char *key, char *out, size_t size);
+/* rc.conf's key_ settings: each name, its value when rc.conf and the
+ * machine profile set none (rc.conf is written with it: keys_default), and
+ * the key keys.c gives for it (0: read elsewhere, as key_terminal by labwc
+ * and key_ime_width_cn by ime.c and the bar). The list ends at a NULL key. */
+#define KEYS_SETTINGS_MAX 24
+struct keys_setting {
+    const char *key, *value;
+    int action;
+};
+extern const struct keys_setting keys_settings[KEYS_SETTINGS_MAX];
+const char *keys_default(const char *rc_key); /* NULL for a name that is not one of them */
+/* The system key table's keysym of a keysym name (keys.c); 0 for none. */
+uint32_t keys_table_sym(const char *name);
 void keys_reload(void); /* rc.conf's keys and the key table read again at the next key */
 /* The key table at path instead of the system's (the installer's, for the
  * layout chosen); -1 when it has none (US). */
@@ -379,8 +476,8 @@ int keys_layout_load(const char *path);
  * "layout", "model", "variant", "options"; NULL when not given. */
 const char *keys_layout_name(const char *field);
 int keys_char(int code, int shift); /* what an evdev key types, ASCII; 0 for nothing */
-/* K_TEXT's text, UTF-8. Weak: programs tested without keys.c type ASCII. */
-__attribute__((weak)) const char *keys_text(void);
+/* K_TEXT's text, UTF-8. */
+const char *keys_text(void);
 /* What key typed into a line of text, UTF-8: a printable ASCII character,
  * or K_TEXT's text; NULL for any other key. Valid until the next call. */
 static inline const char *keys_typed(int key)
@@ -390,7 +487,7 @@ static inline const char *keys_typed(int key)
         one[0] = (char)key;
         return one;
     }
-    return key == K_TEXT && keys_text ? keys_text() : NULL;
+    return key == K_TEXT ? keys_text() : NULL;
 }
 /* The last key pressed and the modifiers held, as rc.conf names keys
  * (Ctrl+Alt+T): a letter, digit, Space, Enter or Tab, or a key that types
@@ -408,7 +505,33 @@ void keys_name_any(int on);
 #define KEYS_META  8
 #define KEYS_ALTGR 16
 #define KEYS_CAPS  32
+#define KEYS_NUM   64 /* Num Lock locked: a raw key's modifiers, keytable's roles */
 int keys_modifiers(void);
+/* The keys of rc.conf's key_* that are the whole system's, not the program
+ * on the screen's (key-action.c): K_ACT_HOME, K_ACT_LOCK, K_ACT_SEARCH, the
+ * volume, microphone and brightness keys. A program changes nothing on
+ * them. key_action_is_bound: those and the input method's (K_CTRL_SPACE,
+ * K_ACT_IME_CN, K_ACT_IME_RAW, K_ACT_IME_WIDTH): every key a key_* gives. */
+int key_action_is_system(int key);
+int key_action_is_bound(int key);
+/* A keysym (X11's, as xkbcommon and the key table give it) pressed with the
+ * modifiers mods, as the key every transport gives (key-action.c): Escape
+ * 27, Return and KP_Enter '\n', Tab and ISO_Left_Tab '\t', BackSpace '\b',
+ * the arrows, Home, End, Prior, Next, Insert and Delete (the keypad's too)
+ * as K_*, F1..F12 as K_F1 + n; with Ctrl alone a digit as K_CTRL_0 + n (the
+ * digit row by its evdev code when code is not 0, as AZERTY types digits
+ * with Shift); with Ctrl a letter or [ \ ] ^ _ as its control character
+ * (Ctrl+[ is Esc's 27). 0 for any other key: its character is typed. */
+int keys_sym_to_key(uint32_t sym, int code, int mods);
+/* The modifier keysym sym is, as xkeyboard-config's pc symbols map them:
+ * Shift_L/R KEYS_SHIFT, Control_L/R KEYS_CTRL, Alt_L/R and Meta_L/R
+ * KEYS_ALT (all four on Mod1), Super_L/R and Hyper_L/R KEYS_META,
+ * ISO_Level3_Shift, ISO_Level5_Shift and Mode_switch KEYS_ALTGR, Caps_Lock
+ * and Shift_Lock KEYS_CAPS; 0 for any other key. keys_sym_is_modifier: sym
+ * only modifies or locks (Shift_L..Hyper_R with Caps_Lock, the ISO level
+ * shifts, latches and locks, Mode_switch, Num_Lock): never a key alone. */
+int keys_sym_modifier(uint32_t sym);
+int keys_sym_is_modifier(uint32_t sym);
 /* What a key means, the same in every program (key-action.c; KEYS.md).
  * Programs react to the action and never test the raw key for these: Ctrl
  * with a letter comes as its control character (Ctrl+Q is 17, Ctrl+C is 3,
@@ -629,7 +752,38 @@ int ui_button(int col, int row, const char *label, int id);
  * for columns of text in any language (%-*s counts bytes). */
 int ui_cells(const char *s);
 const char *ui_pad(char *out, size_t size, const char *s, int cells);
+/* s cut to cells (its end an ellipsis when cut, never half a wide character)
+ * into out; with pad, spaces after it up to cells. */
+void ui_fit(char *out, size_t size, const char *s, int cells, int pad);
+/* The bytes of the longest start of s within cells and max_bytes, never half
+ * a character and with no ellipsis (a %.*s precision): a clipped label, a
+ * typed line's window, a label going on to its second line. */
+size_t ui_cut(const char *s, int cells, size_t max_bytes);
+/* UI_MENU_QUIT instead of an index: the window's close (K_CLOSE, kept at
+ * once) or Ctrl+Q came while the menu was open; it is closed, and the program
+ * quits as it does, asking first. Every negative value cancels the menu. */
+#define UI_MENU_QUIT (-2)
 int ui_menu(int col, int row, const char *const *items);
+/* A line of text being typed (text, size bytes, the cursor at byte *pos;
+ * *all: Ctrl+A selected all of it, and what is typed, pasted, Backspace or
+ * Delete replaces it). The keys: Left/Right by character, Home/End (^E),
+ * Backspace, Delete (^D), ^U, ^K, Ctrl+W (the word before the cursor; it
+ * comes as the table's close-tab), Ctrl+V/Shift+Insert (the clipboard), the
+ * middle button (the primary selection), Ctrl+C/Ctrl+X (copy or cut all of it
+ * when selected, through copy, or the clipboard when copy is NULL), and what
+ * keys type. 1 when the key was the line's, 0 otherwise. */
+#define UI_LINE_HIDDEN     1u /* a password: Ctrl+C and Ctrl+X never copy it */
+#define UI_LINE_NO_QUOTE   2u /* '"' is neither typed nor pasted (a NAME="VALUE" value) */
+#define UI_LINE_SLASH_WORD 4u /* Ctrl+W also stops after a '/' (a path) */
+int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, unsigned flags,
+                     void (*copy)(const char *text, int cut));
+/* The clipboard's text (primary: the primary selection) at *pos: one line,
+ * control characters and those in forbid (may be NULL) dropped, up to size. */
+void ui_paste_line(char *text, size_t size, size_t *pos, int primary, const char *forbid);
+/* *scroll so that entry k of n shows in rows rows, with up to two title rows
+ * just above it (is_title(i): entry i is one); clamped to 0..n-rows. k < 0:
+ * only clamped. */
+void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int i));
 /* F1's panel over the whole screen: the program's own keys, then the keys
  * every program has (key_action's table). lines ends with { NULL, NULL };
  * what is translated when shown (a static table marks it N_). Esc, F1 or q
@@ -680,6 +834,7 @@ void base_kill(char *const argv[]);
 /* Host container controls. Rows: name, state, RAM bytes, swap bytes, error,
  * separated by tabs. Actions are accepted asynchronously; poll for completion. */
 void base_apps(char *buf, size_t size);
+/* A row's state: base_app_state_valid and base_app_state_label (app-state.h). */
 int base_app_action(const char *action, const char *name, char *why, size_t size);
 /* For home: open target (a path or URL) in container name, starting it
  * (and the shared display) if it is not running. */
@@ -698,7 +853,6 @@ int base_app_open_own_tor(const char *name, const char *target, char *why, size_
  * where that is a kind of it), inode/directory, or x-scheme-handler/SCHEME.
  * A program that opens a type opens its subtypes too (text/plain: C source). */
 #define OPEN_RULES "/etc/locachy/open.conf"
-#define FILES_REQUEST "/run/locachy/files-request" /* a folder for home's file manager */
 #define OPEN_NAME 64 /* container names, with the NUL */
 #define OPEN_TYPE 128 /* types, with the NUL */
 enum { OPEN_NO_RULE, OPEN_RULE_CONTAINER, OPEN_RULE_ASK };
@@ -754,10 +908,15 @@ int open_in_home(const char *with, const char *target);
  * published whole without replacement; consumers claim by rename. */
 int open_request_publish(const char *with, const char *target);
 
-/* Ask process 1 to reboot or power off. Without a way to reach it (a window) they return. */
+/* Ask process 1 to reboot or power off (control-io.c). Without a way to reach it (a window) they return. */
 void base_reboot(void);
 void base_poweroff(void);
 /* Whether base_reboot / base_poweroff can reach process 1 or a terminal session. */
 int base_power_ready(void);
+
+/* A listening Unix socket at path (control-io.c): the old one removed, type
+ * (SOCK_STREAM, SOCK_SEQPACKET) close-on-exec, mode, backlog 16. The fd, or -1
+ * with errno (ENAMETOOLONG for a path longer than sun_path; never cut). */
+int base_unix_listen(const char *path, int type, mode_t mode);
 
 #endif

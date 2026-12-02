@@ -10,18 +10,14 @@ trap 'rm -rf "$tmp"' EXIT
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1" >&2; exit 1; }
 
-zlib_cflags=
-zlib_libs=
-if pkg-config --exists zlib; then
-    zlib_cflags="-DCONFIG_ZLIB $(pkg-config --cflags zlib)"
-    zlib_libs="$(pkg-config --libs zlib)"
-fi
-
-gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -DCONFIG_TTY $zlib_cflags \
+# The base library (tools/base-library.sh), with the terminal backend
+# (CONFIG_TTY) and zlib where installed, as every program links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$tmp/base-lib"
+# shellcheck disable=SC2086
+gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS \
     -I"$src/base/include" -I"$src/base" \
-    "$src/tools/test-tty-backend.c" "$src/base/tty-backend.c" \
-    "$src/base/say.c" "$src/base/key-action.c" \
-    $zlib_libs -lm -o "$tmp/test-tty-backend"
+    "$src/tools/test-tty-backend.c" $BASE_TEST_LINK -o "$tmp/test-tty-backend"
 "$tmp/test-tty-backend"
 
 # Syntax and argument validation for reboot/poweroff helpers
@@ -114,7 +110,10 @@ def run_pty(prog, mode, expect_marker, label, send_px=None):
 
     out = bytearray()
     replied_probe = False
-    deadline = time.monotonic() + 8.0
+    # A bound for a hang, not a speed check: alone each program exits in well
+    # under a second, but with the whole suite running in parallel a Kitty
+    # frame stream took longer than 8 s.
+    deadline = time.monotonic() + 30.0
     sent_resize = False
     checked_fds = False
 

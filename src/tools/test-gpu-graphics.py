@@ -29,16 +29,14 @@ class GraphicsTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.firmware_class = self.root / "sys/class/firmware-attributes"
-        self.drm_class = self.root / "sys/class/drm"
-        self.graphics = gpu.Graphics(self.firmware_class, self.drm_class)
-        self.attrs = self.root / "sys/devices/virtual/firmware-attributes/asus-armoury/attributes"
+        self.graphics = gpu.Graphics(self.firmware_class)
+        self.attrs = self.root / "sys/devices/virtual/firmware-attributes/vendor-wmi/attributes"
         self.mux = self.attrs / "gpu_mux_mode/current_value"
         self.dgpu = self.attrs / "dgpu_disable/current_value"
         self.egpu = self.attrs / "egpu_enable/current_value"
         self.power = self.attrs / "dgpu_power_state/current_value"
         self.pending = self.attrs / "pending_reboot"
         self.firmware_class.mkdir(parents=True)
-        self.drm_class.mkdir(parents=True)
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(gpu, "Graphics", return_value=self.graphics).start()
         mock.patch.object(gpu, "FIRMWARE_LOCK", self.root / "run/firmware.lock").start()
@@ -46,6 +44,18 @@ class GraphicsTest(unittest.TestCase):
         self.jobs.execution_mode.return_value = "job"
         self.uid = mock.patch.object(gpu.os, "geteuid", return_value=0).start()
         self.write = mock.patch.object(gpu, "write_value", side_effect=self.firmware_write).start()
+        # base/screen.c's route (progs/gpu-route): a stand-in with its exit status.
+        self.route_tool = self.root / "gpu-route"
+        mock.patch.object(gpu, "GPU_ROUTE", str(self.route_tool)).start()
+        self.route(1)
+
+    def route(self, status, stderr=""):
+        """gpu-route's answer: 0 a route (panel on one GPU, a fixed GPU beside
+        it), 1 none, anything else an error."""
+        self.route_tool.write_text("#!/bin/sh\n" + (f"echo '{stderr}' >&2\n" if stderr else "")
+                                   + (f"printf 'panel\\t/dev/dri/card0\\noffload\\t/dev/dri/card1\\n'\n"
+                                      if status == 0 else "") + f"exit {status}\n")
+        self.route_tool.chmod(0o755)
 
     @staticmethod
     def put(path, value):
@@ -53,7 +63,7 @@ class GraphicsTest(unittest.TestCase):
         path.write_text(value + "\n", encoding="ascii")
 
     def setup_firmware(self, mux="1", dgpu="0", pending="0"):
-        (self.firmware_class / "asus-armoury").symlink_to(self.attrs.parent, target_is_directory=True)
+        (self.firmware_class / "vendor-wmi").symlink_to(self.attrs.parent, target_is_directory=True)
         for path, value in ((self.mux, mux), (self.dgpu, dgpu), (self.pending, pending)):
             if value is not None:
                 self.put(path, value)
@@ -65,34 +75,24 @@ class GraphicsTest(unittest.TestCase):
         if target == self.mux:
             self.put(self.pending, "1")
 
-    def panel(self, index, *, vendor="0x8086", device_id="0x9b41", pci="0000:00:02.0",
-              pci_class="0x030000", connection="eDP", status="connected"):
-        device = self.root / "sys/devices/pci0000:00" / pci
-        card = f"card{index}"
-        drm = device / "drm" / card
-        connector = drm / f"{card}-{connection}-1"
-        self.put(device / "vendor", vendor)
-        self.put(device / "device", device_id)
-        self.put(device / "class", pci_class)
-        self.put(connector / "status", status)
-        (drm / "device").symlink_to(device, target_is_directory=True)
-        (self.drm_class / card).symlink_to(drm, target_is_directory=True)
-        (self.drm_class / connector.name).symlink_to(connector, target_is_directory=True)
-        return connector / "status"
-
     def cli(self, *args):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             rc = gpu.main(args)
         return rc, out.getvalue(), err.getvalue()
 
-    def test_status_uses_only_exact_asus_driver_and_stable_rows(self):
-        for foreign in ("asus-armoury-0", "asus_armoury", "hp-bioscfg"):
-            fake = self.firmware_class / foreign / "attributes"
-            self.put(fake / "gpu_mux_mode/current_value", "1")
-            self.put(fake / "dgpu_disable/current_value", "0")
-            self.put(fake / "pending_reboot", "0")
+    def test_status_reads_the_first_provider_with_the_standard_contract(self):
+        """No driver is named: the first provider (by name) exposing the
+        firmware-attributes graphics contract serves status; one without it
+        is skipped."""
+        self.put(self.firmware_class / "a-other/attributes/kbd_backlight/current_value", "1")
+        for other, (mux, dgpu, reboot) in (("b-provider", ("1", "0", "0")), ("c-provider", ("0", "1", "1"))):
+            fake = self.firmware_class / other / "attributes"
+            self.put(fake / "gpu_mux_mode/current_value", mux)
+            self.put(fake / "dgpu_disable/current_value", dgpu)
+            self.put(fake / "pending_reboot", reboot)
         self.uid.return_value = 1000
-        self.assertEqual(self.cli("status", "--tsv"), (0, "mux\tunsupported\ndgpu\tunsupported\nreboot\tunknown\n", ""))
+        self.assertEqual(self.cli("status", "--tsv"), (0, "mux\thybrid\ndgpu\ton\nreboot\t0\n", ""))
+        self.assertFalse(hasattr(gpu, "PROVIDER_SCHEMAS"))
         self.jobs.execution_mode.assert_not_called()
         self.write.assert_not_called()
 
@@ -183,7 +183,7 @@ class GraphicsTest(unittest.TestCase):
 
     def test_discrete_mux_rejects_disabled_or_unreadable_dgpu(self):
         self.setup_firmware()
-        for value, error in (("1", "dGPU is disabled"), ("3", "cannot confirm the dGPU is enabled")):
+        for value, error in (("1", "discrete GPU is disabled"), ("3", "cannot confirm the discrete GPU is enabled")):
             with self.subTest(value=value):
                 self.put(self.dgpu, value)
                 rc, _, err = self.cli("set-mux", "discrete")
@@ -207,7 +207,7 @@ class GraphicsTest(unittest.TestCase):
 
     def test_disable_requires_confirmed_hybrid_mode(self):
         self.setup_firmware(mux=None)
-        self.panel(1)
+        self.route(0)
         for value in (None, "0", "2"):
             if value is not None:
                 self.put(self.mux, value)
@@ -217,22 +217,31 @@ class GraphicsTest(unittest.TestCase):
                 self.assertIn("confirmed hybrid", err)
         self.write.assert_not_called()
 
-    def test_disable_does_not_accept_external_discrete_or_disconnected_panel(self):
+    def test_disable_needs_the_screens_route_and_an_error_is_no_yes(self):
+        """The internal panel on the integrated GPU is base/screen.c's route
+        (gpu-route): none (exit 1), an error (another status, a missing tool)
+        refuse; the Python tool keeps no copy of the rule."""
         self.setup_firmware()
-        self.panel(0, connection="HDMI-A")
-        self.panel(1, status="disconnected", vendor="0x1002", device_id="0x15bf", pci="0000:05:00.0")
-        self.panel(2, vendor="0x10de", device_id="0x2820", pci="0000:01:00.0")
-        self.panel(3, vendor="0x1002", device_id="0x73df", pci="0000:02:00.0")
-        self.panel(4, device_id="0x5690", pci="0000:00:01.0/0000:03:00.0")
-        self.panel(5, vendor="0x1002", device_id="0x1638", pci="0000:04:00.1", pci_class="0x040300")
+        self.put(self.power, "0")
+        for status, stderr, reason in ((1, "", "connected internal display on the integrated GPU"),
+                                       (2, "usage", "exited 2: usage")):
+            with self.subTest(status=status):
+                self.route(status, stderr)
+                rc, _, err = self.cli("set-dgpu", "off")
+                self.assertEqual(rc, 1)
+                self.assertIn(reason, err)
+        self.route_tool.unlink()
         rc, _, err = self.cli("set-dgpu", "off")
         self.assertEqual(rc, 1)
-        self.assertIn("connected internal display on the integrated GPU", err)
+        self.assertIn("cannot read the display route", err)
         self.write.assert_not_called()
+        text = (SOURCE / "link/locachy-gpu-graphics").read_text()
+        for gone in ("0x1002", "0x8086", "eDP", "boot_vga", "removable", "AMD_APU"):
+            self.assertNotIn(gone, text)
 
     def test_dgpu_on_and_off_write_only_dgpu_with_confirmed_integrated_panel(self):
         self.setup_firmware(mux="1")
-        intel = self.panel(5)
+        self.route(0)
         self.put(self.power, "0")
         for wanted, raw in (("off", "1"), ("on", "0")):
             with self.subTest(wanted=wanted):
@@ -241,15 +250,15 @@ class GraphicsTest(unittest.TestCase):
                 self.write.reset_mock()
                 self.assertEqual(self.mux.read_text(), "1\n")
                 self.assertEqual(self.pending.read_text(), "0\n")
-        self.put(intel, "disconnected")
-        self.panel(9, vendor="0x1002", device_id="0x15bf", pci="0000:01:00.0", connection="LVDS")
-        self.assertEqual(self.cli("set-dgpu", "off")[0], 0)
-        self.assertEqual(self.dgpu.read_text(), "1\n")
+        self.route(1)
+        self.put(self.dgpu, "0")
+        self.assertEqual(self.cli("set-dgpu", "off")[0], 1)
+        self.write.assert_not_called()
 
     def test_disable_respects_optional_dgpu_power_state(self):
         self.setup_firmware()
-        self.panel(2)
-        for value, error in (("1", "dGPU is active"), ("2", "cannot confirm the dGPU is idle")):
+        self.route(0)
+        for value, error in (("1", "discrete GPU is active"), ("2", "cannot confirm the discrete GPU is idle")):
             self.put(self.power, value)
             rc, _, err = self.cli("set-dgpu", "off")
             self.assertEqual(rc, 1)
@@ -264,7 +273,7 @@ class GraphicsTest(unittest.TestCase):
         self.assertIn("Device or resource busy", err)
         self.write.assert_called_once()
         self.write.reset_mock(side_effect=True)
-        self.panel(4)
+        self.route(0)
         for args in (("set-mux", "discrete"), ("set-dgpu", "off")):
             rc, out, err = self.cli(*args)
             self.assertEqual((rc, out), (1, ""))

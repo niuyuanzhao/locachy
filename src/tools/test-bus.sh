@@ -53,7 +53,10 @@ exec unshare --mount --propagation private --pid --fork --kill-child --mount-pro
         kill -0 "$monitor" 2>/dev/null || break
         sleep 0.1
     done
-    ! kill -0 "$monitor" 2>/dev/null
+    if kill -0 "$monitor" 2>/dev/null; then
+        echo "FAIL audio disconnect monitor did not exit after bus disappeared" >&2
+        exit 1
+    fi
     wait "$monitor"
     monitor=
     echo "PASS the audio disconnect monitor exits when its bus disappears"

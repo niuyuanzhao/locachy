@@ -10,8 +10,13 @@ out=${1:?usage: test-container-documents.sh OUT}
 rm -rf "$out"
 mkdir -p "$out"
 
-gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "$src/progs/container-documents.c" \
-    $(pkg-config --cflags --libs gio-2.0) -o "$out/container-documents"
+# It links the base library (tools/base-library.sh), as every program does.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+# shellcheck disable=SC2086
+gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" \
+    $(pkg-config --cflags gio-2.0) "$src/progs/container-documents.c" \
+    $BASE_TEST_LINK $(pkg-config --libs gio-2.0) -o "$out/container-documents"
 
 # Must refuse to run as root (euid 0 inside userns).
 if unshare --map-root-user "$out/container-documents" >/dev/null 2>&1; then
@@ -20,11 +25,27 @@ if unshare --map-root-user "$out/container-documents" >/dev/null 2>&1; then
 fi
 echo "PASS container-documents refuses euid 0"
 
-# Run on a private session bus as the unprivileged caller with private XDG_RUNTIME_DIR.
-XDG_RUNTIME_DIR="$out/rt"
-mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
-export XDG_RUNTIME_DIR
-dbus-run-session -- sh -euc '
+# The bus, the service and these calls run as the user 1000 when this runs as
+# root: the service refuses root, and a root caller would have D-Bus start the
+# packaged xdg-document-portal for the name instead (its FUSE mount fails here).
+# The run directory is made by mktemp, where that user can enter (as edit's
+# tests use it); the runtime directory and the home are the user's own.
+run=$(mktemp -d)
+trap 'rm -rf "$run"' EXIT HUP INT TERM
+chmod 0755 "$run"
+install -m 755 "$out/container-documents" "$run/container-documents"
+install -m 644 "$src/link/portals.conf" "$run/portals.conf"
+XDG_RUNTIME_DIR="$run/rt"
+HOME="$run/home"
+mkdir -p -m 0700 "$XDG_RUNTIME_DIR" "$HOME"
+as_user() { "$@"; }
+if [ "$(id -u)" = 0 ]; then
+    chown 1000:1000 "$XDG_RUNTIME_DIR" "$HOME"
+    as_user() { setpriv --reuid=1000 --regid=1000 --clear-groups -- "$@"; }
+fi
+export XDG_RUNTIME_DIR HOME
+rc=0
+as_user dbus-run-session -- sh -euc '
     bin=$1
     "$bin" &
     srv=$!
@@ -33,8 +54,14 @@ dbus-run-session -- sh -euc '
         dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus /org/freedesktop/DBus \
             org.freedesktop.DBus.NameHasOwner string:org.freedesktop.portal.Documents 2>/dev/null |
             grep -q true && break
+        kill -0 "$srv" 2>/dev/null || break
         sleep 0.05
     done
+    # The name must be this service before anything is asked of it: a call to a
+    # name nobody owns would start the packaged portal for it instead.
+    dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus.NameHasOwner string:org.freedesktop.portal.Documents 2>/dev/null |
+        grep -q true || { echo "FAIL container-documents did not take org.freedesktop.portal.Documents"; exit 1; }
     ver=$(dbus-send --session --print-reply=literal --dest=org.freedesktop.portal.Documents \
         /org/freedesktop/portal/documents org.freedesktop.DBus.Properties.Get \
         string:org.freedesktop.portal.Documents string:version)
@@ -116,14 +143,18 @@ dbus-run-session -- sh -euc '
             echo "version $(echo "$fc" | awk "{print \$NF}"), OpenFile asked a dialog" >"$XDG_RUNTIME_DIR/file-chooser"
         fi
     fi
-' sh "$out/container-documents" "$src/link/portals.conf"
+' sh "$run/container-documents" "$run/portals.conf" || rc=$?
+if [ "$rc" != 0 ]; then
+    echo "FAIL container-documents on its private session bus (status $rc): see the lines above"
+    exit 1
+fi
 echo "PASS container-documents serves org.freedesktop.portal.Documents cleanly"
-if [ -f "$out/rt/file-transfer" ]; then
-    echo "PASS container-documents serves org.freedesktop.portal.FileTransfer: $(cat "$out/rt/file-transfer"), a bad key is an invalid argument, StartTransfer and AddFiles not allowed, StopTransfer succeeds"
+if [ -f "$run/rt/file-transfer" ]; then
+    echo "PASS container-documents serves org.freedesktop.portal.FileTransfer: $(cat "$run/rt/file-transfer"), a bad key is an invalid argument, StartTransfer and AddFiles not allowed, StopTransfer succeeds"
 else
     echo "FAIL container-documents FileTransfer"
     exit 1
 fi
-if [ -f "$out/rt/file-chooser" ]; then
-    echo "PASS portals.conf gives the containers a file chooser (xdg-desktop-portal-gtk): $(cat "$out/rt/file-chooser")"
+if [ -f "$run/rt/file-chooser" ]; then
+    echo "PASS portals.conf gives the containers a file chooser (xdg-desktop-portal-gtk): $(cat "$run/rt/file-chooser")"
 fi

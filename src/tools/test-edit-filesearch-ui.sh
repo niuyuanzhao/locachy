@@ -17,18 +17,25 @@ if '#include "edit-filesearch-ui.inc"' not in p:
     p = p.replace('static int session_quit(void);', 'static int session_quit(void);\nstatic void filesearch_menu(void);\nstatic void filesearch_tick(void);\nstatic int filesearch_active(void);\nstatic void filesearch_done(void);')
 (out/'edit.c').write_text(p)
 PY
+# The base library (tools/base-library.sh), linked as every program links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+# EDIT_TEST_ROOT: a root whose usr/lib has the grammars (see test-edit.sh).
+syntax_flags=
+[ -z "${EDIT_TEST_ROOT:-}" ] || syntax_flags="-DEDIT_GRAMMARS=\"$EDIT_TEST_ROOT/usr/lib\" -DPACKAGED_QUERIES=\"$EDIT_TEST_ROOT/usr/share/tree-sitter/queries\""
 for kind in plain asan; do
     extra=
     [ "$kind" = plain ] || extra="-g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
     # shellcheck disable=SC2086
-    gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -DCONFIG_IME -DCONFIG_FREETYPE $extra \
+    gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -DCONFIG_IME $BASE_CFLAGS $extra $syntax_flags \
         -I"$src/base/include" -I"$src/base" -I"$src/progs" \
-        $(pkg-config --cflags freetype2 json-glib-1.0) \
+        $(pkg-config --cflags json-glib-1.0) \
         -DEDIT_TEST_SOURCE=\""$out/edit.c"\" -DEDIT_FILESEARCH_HARNESS=\""$out/harness.c"\" \
+        -DEDIT_LANGUAGES=\""$src/progs/edit-languages.json"\" \
         "$src/tools/test-edit-filesearch-ui.c" "$src/progs/edit-buffer.c" "$src/progs/edit-doc.c" \
         "$src/progs/edit-file.c" "$src/progs/edit-search.c" "$src/progs/edit-syntax.c" \
         "$src/progs/edit-tree.c" "$src/progs/edit-layout.c" "$src/progs/edit-lsp.c" \
-        "$src/progs/edit-session.c" "$src/progs/edit-filesearch.c" "$src/base/ui.c" "$src/base/key-action.c" "$src/base/help.c" \
-        -ltree-sitter -lpcre2-8 -lm $(pkg-config --libs json-glib-1.0) -o "$out/$kind"
+        "$src/progs/edit-session.c" "$src/progs/edit-filesearch.c" \
+        $BASE_TEST_LINK -ltree-sitter -lpcre2-8 $(pkg-config --libs json-glib-1.0) -o "$out/$kind"
     ASAN_OPTIONS=detect_leaks=0 "$out/$kind" "$out/run-$kind"
 done

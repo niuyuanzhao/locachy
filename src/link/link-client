@@ -13,12 +13,25 @@ dev=$(/usr/local/lib/locachy/network-client --debug-port) || {
     echo "link-client: the debug link's port (debug_link_mac in $RC) is not here: locachy-setup debug-link on" >&2
     exit 1
 }
+if [[ ! "$dev" =~ ^[A-Za-z0-9_.-]+$ ]] || [ "$dev" = . ] || [ "$dev" = .. ]; then
+    echo "link-client: refusing unsafe interface name: $dev" >&2
+    exit 1
+fi
 [ "$(cat "/sys/class/net/$dev/type")" = 1 ] || exit 1
 # Its link-local address only: no address or route from router
 # advertisements, which the defaults of the host's namespace would take,
 # when the host has no network.
-printf '0\n' >"/proc/sys/net/ipv6/conf/$dev/accept_ra"
-printf '0\n' >"/proc/sys/net/ipv6/conf/$dev/autoconf"
-ip link set "$dev" up
+for key in accept_ra autoconf forwarding; do
+    if [[ "$dev" == *.* ]]; then
+        sysctl_key="net/ipv6/conf/$dev/$key"
+    else
+        sysctl_key="net.ipv6.conf.$dev.$key"
+    fi
+    if ! sysctl -q -w "$sysctl_key=0"; then
+        echo "link-client: warning: cannot set $sysctl_key=0" >&2
+        exit 1
+    fi
+done
+ip link set dev "$dev" up
 ip -6 addr replace fe80::230/64 dev "$dev" nodad
 exec /usr/local/lib/locachy/link-connect "$1%$dev" "$2" bash

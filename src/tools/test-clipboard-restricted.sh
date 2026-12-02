@@ -7,16 +7,16 @@ out=$(mktemp -d /var/tmp/locachy-clipboard-restricted-test.XXXXXX)
 labwc=${LOCACHY_TEST_LABWC:-/usr/bin/labwc}
 clip=${LOCACHY_TEST_CLIPBOARD:-/usr/local/lib/locachy/clipboard}
 mkdir -p "$out"
-gcc -O2 -Wall -Wextra -Werror "$src/tools/wayland-check.c" -lwayland-client -o "$out/check"
-for p in xdg-shell virtual-keyboard-unstable-v1 wlr-virtual-pointer-unstable-v1 primary-selection-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/$p-protocol.c"
-done
-gcc -O2 -Wall -Wextra -Werror -I"$out" "$src/tools/test-clipboard-ordinary.c" \
-    "$out/xdg-shell-protocol.c" "$out/primary-selection-unstable-v1-protocol.c" -lwayland-client -o "$out/ordinary"
-gcc -O2 -Wall -Wextra -Werror -I"$out" "$src/tools/test-seat.c" \
-    "$out/virtual-keyboard-unstable-v1-protocol.c" "$out/wlr-virtual-pointer-unstable-v1-protocol.c" \
-    -lwayland-client -lxkbcommon -o "$out/seat"
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cc=(gcc -O2 -Wall -Wextra -Werror -I"$BASE_TEST_PROTO")
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/wayland-check.c" $BASE_TEST_LINK -o "$out/check"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-clipboard-ordinary.c" $BASE_TEST_LINK -o "$out/ordinary"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-seat.c" $BASE_TEST_LINK -o "$out/seat"
 export out labwc clip
 exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '
     mount -t tmpfs tmpfs /run/user
@@ -34,7 +34,10 @@ exec unshare --mount --propagation private --pid --fork --kill-child --mount-pro
     WAYLAND_DISPLAY=locachy-0 timeout 5 "$out/check" >"$out/restricted"
     grep -q ext_data_control_manager_v1 "$out/host"
     grep -q wl_data_device_manager "$out/restricted"
-    ! grep -q data_control_manager "$out/restricted"
+    if grep -q data_control_manager "$out/restricted"; then
+        echo "FAIL restricted client unexpectedly sees data_control_manager" >&2
+        exit 1
+    fi
     echo "PASS host has data-control; restricted clients have ordinary copy/paste but no data-control"
     export LOCACHY_CLIPBOARD_SOCKET=/run/locachy/clipboard.sock
     "$clip" >"$out/clipboard.log" 2>&1 &

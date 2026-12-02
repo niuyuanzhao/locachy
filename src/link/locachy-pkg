@@ -39,7 +39,12 @@ Updates of the host, LOCachy, its app presets and the containers (see the part b
                                             local recipes, AUR or containers
   locachy-pkg rebuild [--force]             LOCachy's programs built again (make.sh --boot)
                                             unless built against the host as it is; pacman's
-                                            hook runs it after every transaction
+                                            hook runs it after every transaction, and with
+                                            the compute service on, cdi-refresh first
+  locachy-pkg cdi-refresh                   each GPU's CDI spec made again by its vendor's
+                                            generator (gpu-drivers.json cdi_refresh), as the
+                                            vendor's own refresh runs it; compute-client
+                                            runs it before the compute service serves
 
 What a container's form (packages) shows:
   locachy-pkg info PKG...        where each package is: lines NAME TAB KIND TAB REPO
@@ -51,16 +56,14 @@ What a container's form (packages) shows:
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
-import fcntl
 import glob
-import importlib.util
+import importlib
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -71,6 +74,14 @@ sys.dont_write_bytecode = True
 
 MANIFEST = "/etc/locachy/packages"
 LOCAL_DB = "/var/lib/pacman/local"
+# LOCachy's helper modules (locachy_*.py) are one importable package: beside
+# this tool in the source tree, else /usr/local/lib/locachy (also on every
+# python3's path through install-pkg-tools' locachy.pth).
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
+                if d not in sys.path]
+import locachy_config  # noqa: E402
+import locachy_stack  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 
 # A package name as pacman takes it: letters, digits and @ . _ + -, not
@@ -94,57 +105,23 @@ def load_manifest(path=MANIFEST):
 
 
 def load_installed_db(db_path=LOCAL_DB):
-    """Parses local pacman DB to extract (name -> deps) and (provides -> name)."""
-    packages = {}
-    provides_map = {}
-    explicit_set = set()
-
-    for desc in glob.glob(os.path.join(db_path, "*/desc")):
-        name = None
-        deps = []
-        provides = []
-        reason = "0" # pacman omits %REASON% for an explicitly installed package.
-        with open(desc, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-        i = 0
-        while i < len(lines):
-            tag = lines[i].strip()
-            if tag == "%NAME%":
-                name = lines[i + 1].strip()
-                i += 2
-            elif tag == "%REASON%":
-                reason = lines[i + 1].strip()
-                i += 2
-            elif tag == "%DEPENDS%":
-                i += 1
-                while i < len(lines) and lines[i] and not lines[i].startswith("%"):
-                    d = lines[i].strip().split("<")[0].split(">")[0].split("=")[0].split(":")[0]
-                    deps.append(d)
-                    i += 1
-            elif tag == "%PROVIDES%":
-                i += 1
-                while i < len(lines) and lines[i] and not lines[i].startswith("%"):
-                    p = lines[i].strip().split("<")[0].split(">")[0].split("=")[0]
-                    provides.append(p)
-                    i += 1
-            else:
-                i += 1
-        if name:
-            packages[name] = deps
-            provides_map.setdefault(name, []).append(name)
-            for p in provides:
-                provides_map.setdefault(p, []).append(name)
-            if reason == "0":
-                explicit_set.add(name)
-
+    """(name -> deps, provides -> names, explicitly installed names) of the local pacman DB."""
+    packages, provides_map, explicit_set = {}, {}, set()
+    for name, rec in locachy_stack.local_db_records(db_path).items():
+        packages[name] = rec["depends"]
+        for p in [name, *rec["provides"]]:
+            provides_map.setdefault(p, []).append(name)
+        if rec["reason"] == "0":  # pacman omits %REASON% for an explicitly installed package
+            explicit_set.add(name)
     return packages, provides_map, explicit_set
 
 
 def compute_closure(leaves, packages, provides_map):
     """Computes the full transitive dependency closure (KEEP set)."""
     leaf_set = set(leaves)
-    if "ffmpeg" in packages or "libva" in packages:
+    if "libva" in packages:
         leaf_set |= {d for d in gpu_vaapi_drivers() if d in packages}
+    leaf_set |= {d for d in module_gpu_packages(leaves) if d in packages}
     visited = set()
     stack = [pkg for pkg in leaf_set if pkg in packages]
 
@@ -170,40 +147,34 @@ def compute_closure(leaves, packages, provides_map):
 
 def local_details(db):
     """name -> (version, installed bytes) of a pacman local database directory."""
-    details = {}
-    for desc in glob.glob(os.path.join(db, "*/desc")):
-        name, version, size = None, "", 0
-        with open(desc, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-        for i, line in enumerate(lines[:-1]):
-            if line == "%NAME%":
-                name = lines[i + 1]
-            elif line == "%VERSION%":
-                version = lines[i + 1]
-            elif line == "%SIZE%" and lines[i + 1].isdigit():
-                size = int(lines[i + 1])
-        if name:
-            details[name] = (version, size)
-    return details
+    return {n: (r["version"], r["size"]) for n, r in locachy_stack.local_db_records(db).items()}
+
+
+def format_bytes(size):
+    """A byte count as the host page lists it."""
+    if size > 1048576:
+        return f"{size / 1048576:.1f}M"
+    if size > 1024:
+        return f"{size / 1024:.0f}K"
+    return f"{size}B"
 
 
 def get_installed_size(pkg_name):
-    desc = glob.glob(os.path.join(LOCAL_DB, f"{pkg_name}-*", "desc"))
-    if not desc:
+    for desc in sorted(glob.glob(os.path.join(LOCAL_DB, glob.escape(pkg_name) + "-*", "desc"))):
+        try:
+            with open(desc, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        if "%NAME%" not in lines or lines[lines.index("%NAME%") + 1:][:1] != [pkg_name]:
+            continue
+        for i, l in enumerate(lines):
+            if l.strip() == "%SIZE%":
+                try:
+                    return format_bytes(int(lines[i + 1].strip()))
+                except (IndexError, ValueError):
+                    return ""
         return ""
-    with open(desc[0], "r", encoding="utf-8", errors="replace") as f:
-        lines = f.read().splitlines()
-    for i, l in enumerate(lines):
-        if l.strip() == "%SIZE%":
-            try:
-                b = int(lines[i + 1].strip())
-                if b > 1048576:
-                    return f"{b / 1048576:.1f}M"
-                if b > 1024:
-                    return f"{b / 1024:.0f}K"
-                return f"{b}B"
-            except (IndexError, ValueError):
-                return ""
     return ""
 
 
@@ -219,11 +190,16 @@ def host_databases_mismatch():
                        stack.repositories(PACMAN_CONFIG), stack.RECORD)
 
 
-def run_pacman(cmd):
+def run_pacman(argv, *, quiet=False):
     """A pacman command of LOCachy's own on the host. A transaction that reads
     the repositories (-S) runs only on the databases LOCachy published: a job's
     pacman passes locachy-pacman-guard without that check."""
-    if re.match(r"pacman -S", cmd):
+    # An argv list only: a string would need a shell (its redirections would
+    # reach pacman as arguments after a split).
+    argv = [] if isinstance(argv, str) else list(argv)
+    if not argv or argv[0] != "pacman":
+        raise ValueError(f"run_pacman expects a pacman argv list, got {argv!r}")
+    if any(arg == "-S" or (arg.startswith("-S") and not arg.startswith("--")) for arg in argv[1:]):
         try:
             mismatch = host_databases_mismatch()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
@@ -233,9 +209,9 @@ def run_pacman(cmd):
                   "repository databases: check for updates and apply them to publish them again",
                   file=sys.stderr)
             return False
-    if os.path.exists("/run/netns/locachy-net"):
-        cmd = f"ip netns exec locachy-net {cmd}"
-    p = subprocess.run(cmd, shell=True)
+    cmd = in_net(argv)
+    kwargs = {"stdout": subprocess.DEVNULL} if quiet else {}
+    p = subprocess.run(cmd, **kwargs)
     return p.returncode == 0
 
 
@@ -250,12 +226,14 @@ def cmd_status(machine=False):
 
     # Orphaned dependencies: packages installed as dependency that have no dependent,
     # excluding packages intentionally retained in keep (e.g. hardware VA-API drivers).
+    # pacman -Qtdq exits 1 with empty output when there are none.
     orphans = []
     try:
-        out = subprocess.check_output(["pacman", "-Qtdq"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["pacman", "-Qtdq"], text=True, stderr=subprocess.PIPE)
         orphans = sorted([l.strip() for l in out.splitlines() if l.strip() and l.strip() not in keep])
-    except Exception:
-        pass
+    except subprocess.CalledProcessError as e:
+        if e.returncode != 1 or (e.stderr or "").strip():
+            raise RuntimeError(f"pacman -Qtdq failed: {(e.stderr or '').strip() or e.returncode}") from e
 
     recipes = local_recipes(build=False)
     local_dirty = local_rebuilds(recipes, local_packages(LOCAL_DB)) if local_names(recipes) else []
@@ -269,9 +247,12 @@ def cmd_status(machine=False):
             for p in names:
                 print(f"{kind}\t{p}")
         # Foreign: in no sync repository (the AUR's, LOCachy's own builds).
+        # pacman -Qqm exits 1 with empty output when there are none.
         try:
-            foreign = subprocess.check_output(["pacman", "-Qqm"], text=True, stderr=subprocess.DEVNULL).split()
-        except Exception:
+            foreign = subprocess.check_output(["pacman", "-Qqm"], text=True, stderr=subprocess.PIPE).split()
+        except subprocess.CalledProcessError as e:
+            if e.returncode != 1 or (e.stderr or "").strip():
+                raise RuntimeError(f"pacman -Qqm failed: {(e.stderr or '').strip() or e.returncode}") from e
             foreign = []
         print(f"closure\t{len(keep)}")
         print(f"installed\t{len(installed_all)}")
@@ -360,14 +341,42 @@ def declared_missing(installed):
     return [p for p in load_manifest(MANIFEST) if p not in installed]
 
 
-# Each GPU's Vulkan and VA-API drivers by its kernel driver (Arch Wiki,
-# Vulkan & Hardware video acceleration).
-VULKAN_DRIVERS = {"i915": "vulkan-intel", "xe": "vulkan-intel", "amdgpu": "vulkan-radeon",
-                  "nouveau": "vulkan-nouveau", "nvidia": "nvidia-utils", "virtio_gpu": "vulkan-virtio"}
-# Intel Gen4-7.5 PCI device high-byte families needing libva-intel-driver (i965);
-# Broadwell (Gen8, 0x16xx) and newer use intel-media-driver (iHD).
-INTEL_LEGACY_FAMILIES = {0x0000, 0x0100, 0x0400, 0x0A00, 0x0C00, 0x0D00, 0x0F00,
-                         0x2500, 0x2700, 0x2900, 0x2A00, 0x2E00}
+_GPU_DRIVERS = None
+
+
+GPU_DRIVERS_INSTALLED = "/usr/local/share/locachy/gpu-drivers.json"  # make.sh installs it beside modules.json
+
+
+def gpu_driver_table():
+    """Each GPU's packages by its kernel driver (gpu-drivers.json), read from
+    the first of: beside this tool (the source tree it runs from), the copy
+    make.sh installs (GPU_DRIVERS_INSTALLED), the installed source's
+    (SRC/link, where an update has put it before make.sh runs). None of them:
+    an error saying so."""
+    global _GPU_DRIVERS
+    if _GPU_DRIVERS is None:
+        for path in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "gpu-drivers.json"),
+                     GPU_DRIVERS_INSTALLED, os.path.join(SRC, "link", "gpu-drivers.json")):
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    _GPU_DRIVERS = json.load(f)
+                break
+        else:
+            raise RuntimeError("gpu-drivers.json is missing (neither "
+                               f"{GPU_DRIVERS_INSTALLED} nor the installed source has it)")
+    return _GPU_DRIVERS
+
+
+def installed_provider(name, installed=None):
+    """The installed package that is or provides name (nvidia-580xx-utils for
+    nvidia-utils), else name itself."""
+    installed = local_packages(LOCAL_DB) if installed is None else installed
+    if name in installed:
+        return name
+    for pkg, record in sorted(locachy_stack.local_db_records(LOCAL_DB).items()):
+        if name in record["provides"]:
+            return pkg
+    return name
 
 
 def gpu_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
@@ -408,57 +417,39 @@ def gpu_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
     return seen
 
 
-def nvidia_utils_package(installed=None, manifest=None):
-    """Respect the legacy 580xx NVIDIA branch when declared or installed so
-    Vulkan auto-selection never pulls conflicting nvidia-utils."""
-    if installed is not None and ("nvidia-580xx-utils" in installed or "nvidia-580xx-dkms" in installed):
-        return "nvidia-580xx-utils"
-    if manifest is not None and ("nvidia-580xx-utils" in manifest or "nvidia-580xx-dkms" in manifest):
-        return "nvidia-580xx-utils"
-    try:
-        if os.path.isfile(MANIFEST) and any(p in ("nvidia-580xx-utils", "nvidia-580xx-dkms") for p in load_manifest(MANIFEST)):
-            return "nvidia-580xx-utils"
-    except SystemExit:
-        pass
-    try:
-        inst = local_packages()
-        if "nvidia-580xx-utils" in inst or "nvidia-580xx-dkms" in inst:
-            return "nvidia-580xx-utils"
-    except (OSError, SystemExit):
-        pass
-    return "nvidia-utils"
+def _gpu_packages(kind, drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
+    table = gpu_driver_table().get(kind, {})
+    installed = None
+    found = []
+    for driver, _ in gpu_drivers(drm, pci):
+        for name in table.get(driver, ()):
+            if installed is None:
+                installed = local_packages(LOCAL_DB)
+            pkg = installed_provider(name, installed)
+            if pkg not in found:
+                found.append(pkg)
+    return found
 
 
 def gpu_vulkan_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
-    drivers = []
-    for driver, _ in gpu_drivers(drm, pci):
-        pkg_name = nvidia_utils_package() if driver == "nvidia" else VULKAN_DRIVERS.get(driver)
-        if pkg_name and pkg_name not in drivers:
-            drivers.append(pkg_name)
-    return drivers or ["vulkan-swrast"]
+    return _gpu_packages("vulkan", drm, pci) or list(gpu_driver_table().get("vulkan_fallback", []))
 
 
 def gpu_vaapi_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
-    drivers = []
-    def add(name):
-        if name not in drivers:
-            drivers.append(name)
-    for driver, dev_id in gpu_drivers(drm, pci):
-        if driver == "xe":
-            add("intel-media-driver")
-        elif driver == "i915":
-            if dev_id is None:
-                add("intel-media-driver")
-                add("libva-intel-driver")
-            elif (dev_id & 0xFF00) in INTEL_LEGACY_FAMILIES:
-                add("libva-intel-driver")
-            else:
-                add("intel-media-driver")
-        elif driver in ("amdgpu", "radeon", "nouveau"):
-            add("mesa")
-        elif driver == "nvidia":
-            add("libva-nvidia-driver")
-    return drivers
+    return _gpu_packages("vaapi", drm, pci)
+
+
+def module_gpu_packages(leaves):
+    """What the declared modules use for this machine's GPUs: for each module
+    whose first package (as declare-packages counts one declared) is in
+    leaves and that names a section of gpu-drivers.json ("gpu" in
+    modules.json: the compute module's CDI generators), that section's
+    packages for the kernel driver bound to each GPU."""
+    found = []
+    for entry in module_definitions().values():
+        if entry.get("gpu") and (entry.get("packages") or [None])[0] in leaves:
+            found += [p for p in _gpu_packages(entry["gpu"]) if p not in found]
+    return found
 
 
 def package_depends(repo_pkgs, aur_pkgs):
@@ -490,14 +481,30 @@ def needed_vulkan_drivers(repo_pkgs, aur_pkgs):
     return gpu_vulkan_drivers() if "vulkan-driver" in package_depends(repo_pkgs, aur_pkgs) else []
 
 
-def needed_vaapi_drivers(repo_pkgs, aur_pkgs, installed=None):
-    """This machine's VA-API video drivers when ffmpeg or libva is installed or
-    being installed (their drivers are optional in Arch)."""
+def transaction_closure(repo_pkgs):
+    """Every package pacman would install for repo_pkgs, dependencies included
+    (pacman -Sp), from the repositories' view; empty when it cannot resolve."""
+    if not repo_pkgs:
+        return set()
+    p = subprocess.run(["pacman", "-Sp", "--print-format", "%n"] + sync_options() + ["--", *repo_pkgs],
+                       capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    return set((getattr(p, "stdout", None) or "").split()) if p.returncode == 0 else set()
+
+
+def needed_gpu_packages(repo_pkgs, aur_pkgs, installed=None):
+    """This machine's GPU packages (gpu-drivers.json) that are not installed:
+    its VA-API video drivers (optional in Arch) when libva is installed or in
+    the transaction's dependency closure (the repository packages' (pacman
+    -Sp) and the AUR packages' own dependencies), and what the declared
+    modules use for its GPUs (module_gpu_packages)."""
     installed = installed or ()
-    need = any(p in installed for p in ("ffmpeg", "libva")) or any(p in repo_pkgs for p in ("ffmpeg", "libva"))
-    if not need:
-        return []
-    return [d for d in gpu_vaapi_drivers() if d not in installed]
+    need = "libva" in installed
+    if not need and (repo_pkgs or aur_pkgs):
+        need = "libva" in transaction_closure(repo_pkgs) or \
+            ("libva" in package_depends([], aur_pkgs) if aur_pkgs else False)
+    wanted = (gpu_vaapi_drivers() if need else []) + \
+        module_gpu_packages(load_manifest(MANIFEST) if os.path.isfile(MANIFEST) else [])
+    return [d for d in dict.fromkeys(wanted) if d not in installed]
 
 
 def install_missing(missing, tracked, installed=()):
@@ -506,7 +513,14 @@ def install_missing(missing, tracked, installed=()):
     repo_pkgs, aur_pkgs, local_pkgs = [], [], []
     recipes = local_recipes(build=False)
     local = local_names(recipes)
+    outputs = recipe_outputs()
     for p in missing:
+        if p in outputs:
+            # One of the packages a git upstream's recipe builds: that recipe,
+            # once, through the local builder (never the AUR's namesake).
+            if outputs[p] not in local_pkgs:
+                local_pkgs.append(outputs[p])
+            continue
         if p in local:
             # A tracked one is install_tracked's, the validated way.
             if p not in recipes and p not in tracked:
@@ -519,15 +533,14 @@ def install_missing(missing, tracked, installed=()):
         else:
             aur_pkgs.append(p)
     drivers = needed_vulkan_drivers(repo_pkgs, aur_pkgs)
-    for d in needed_vaapi_drivers(repo_pkgs, aur_pkgs, installed):
+    for d in needed_gpu_packages(repo_pkgs, aur_pkgs, installed):
         if d not in drivers:
             drivers.append(d)
-    if drivers and not run_pacman("pacman -S --needed --noconfirm --asdeps " + shlex.join(drivers)):
+    if drivers and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *drivers]):
         return False
     # Complete the repository ABI before compiling local/AUR packages.
     # Kernel packages use LOCachy's initramfs, not a second generator.
-    if repo_pkgs and not run_pacman("pacman -S --needed --noconfirm --assume-installed initramfs " +
-                                    shlex.join(repo_pkgs)):
+    if repo_pkgs and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", *repo_pkgs]):
         return False
     missing_tracked = set(local_pkgs) & set(tracked)
     if missing_tracked:
@@ -577,10 +590,10 @@ def cmd_sync(first_install=False, install=True):
         packages, provides_map, explicit_set = load_installed_db()
         installed_all = set(packages.keys())
     if install:
-        vaapi = needed_vaapi_drivers([], [], installed_all)
-        if vaapi:
-            print(f"===> Installing hardware video drivers ({' '.join(vaapi)})...")
-            if not run_pacman("pacman -S --needed --noconfirm --asdeps " + shlex.join(vaapi)):
+        gpu = needed_gpu_packages([], [], installed_all)
+        if gpu:
+            print(f"===> Installing this machine's GPU packages ({' '.join(gpu)})...")
+            if not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *gpu]):
                 return 1
             packages, provides_map, explicit_set = load_installed_db()
 
@@ -613,33 +626,36 @@ def cmd_sync(first_install=False, install=True):
 
     if to_asexplicit:
         print(f"===> [2/4] Marking declared leaves explicit ({len(to_asexplicit)})...")
-        if not run_pacman(f"pacman -D --asexplicit {' '.join(to_asexplicit)} >/dev/null 2>&1"):
+        if not run_pacman(["pacman", "-D", "--asexplicit", *to_asexplicit], quiet=True):
             return 1
     if to_asdeps:
         print(f"===> [2/4] Marking closure packages as dependencies ({len(to_asdeps)})...")
-        if not run_pacman(f"pacman -D --asdeps {' '.join(to_asdeps)} >/dev/null 2>&1"):
+        if not run_pacman(["pacman", "-D", "--asdeps", *to_asdeps], quiet=True):
             return 1
 
     # 4. Remove all packages not in the keep set (DEL = INSTALLED \ KEEP)
     if unmanaged:
         print(f"===> [3/4] Purging unmanaged drift packages ({len(unmanaged)}): {' '.join(unmanaged)}")
-        if not run_pacman(f"pacman -D --asdeps {' '.join(unmanaged)} >/dev/null 2>&1"):
+        if not run_pacman(["pacman", "-D", "--asdeps", *unmanaged], quiet=True):
             return 1
-        if not run_pacman(f"pacman -Rns --noconfirm {' '.join(unmanaged)}"):
+        if not run_pacman(["pacman", "-Rns", "--noconfirm", *unmanaged]):
             return 1
 
     # 5. Prune any lingering orphaned dependencies outside the keep set
     print("===> [4/4] Pruning orphaned dependencies...")
     while True:
         try:
-            out = subprocess.check_output(["pacman", "-Qtdq"], text=True, stderr=subprocess.DEVNULL)
+            out = subprocess.check_output(["pacman", "-Qtdq"], text=True, stderr=subprocess.PIPE)
             orphans = [l.strip() for l in out.splitlines() if l.strip() and l.strip() not in keep]
-        except Exception:
+        except subprocess.CalledProcessError as e:
+            if e.returncode != 1 or (e.stderr or "").strip():
+                print(f"locachy-pkg: pacman -Qtdq failed: {(e.stderr or '').strip() or e.returncode}", file=sys.stderr)
+                return 1
             orphans = []
         if not orphans:
             break
         print(f"  Pruning orphan: {' '.join(orphans)}")
-        if not run_pacman(f"pacman -Rns --noconfirm {' '.join(orphans)} >/dev/null 2>&1"):
+        if not run_pacman(["pacman", "-Rns", "--noconfirm", *orphans], quiet=True):
             return 1
     # What was pruned may have been part of what tracked packages were built against.
     if first_install and not settle_tracked(tracked):
@@ -670,11 +686,10 @@ def cmd_sync(first_install=False, install=True):
 
 
 def write_manifest(lines):
-    """Replace the manifest atomically, keeping its comments and order."""
-    tmp = MANIFEST + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-    os.replace(tmp, MANIFEST)
+    """Replace the manifest under packages.lock with the shared durable
+    transaction (locachy_config.update_package_manifest), keeping its mode."""
+    text = "".join(lines)
+    locachy_config.update_package_manifest(os.path.abspath(MANIFEST), transform=lambda _old: text)
 
 
 def manifest_lines():
@@ -747,7 +762,7 @@ def cmd_install(pkgs):
 
 
 def selected_kernel():
-    name = read_conf(RC_CONF).get("boot_kernel", "linux-cachyos-bore")
+    name = read_conf(RC_CONF).get("boot_kernel") or "linux-cachyos-bore"
     if not re.fullmatch(r"linux(?:-[a-z0-9][a-z0-9+._-]*)?", name) or name.endswith("-headers"):
         raise ValueError("boot_kernel is not a kernel package name")
     return name
@@ -762,16 +777,9 @@ def kernel_packages():
 
 
 def set_boot_kernel(name):
-    with open(RC_CONF, encoding="utf-8") as f:
-        lines = f.readlines()
-    lines = [line for line in lines if not re.match(r"\s*boot_kernel\s*=", line)]
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    lines.append(f'boot_kernel="{name}"\n')
-    tmp = RC_CONF + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-    os.replace(tmp, RC_CONF)
+    target = os.path.abspath(RC_CONF)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    locachy_config.update(target, [("boot_kernel", name)])
 
 
 def cmd_kernel(args):
@@ -958,6 +966,7 @@ def cmd_remove(pkgs):
 
 CONF_DIR = "/etc/locachy/containers"
 RC_CONF = "/etc/locachy/rc.conf"
+MACHINES_DIR = "/usr/local/share/locachy/machines"
 STATE_DIR = "/var/lib/locachy/containers"
 SRC = "/usr/local/src/locachy"
 SOURCE_REPO_DIR = "/var/lib/locachy/repo"
@@ -1006,16 +1015,8 @@ class Plan(list):
 
 
 def helper_module(name):
-    """Source-tree tests and installed tools use the same explicit helper.
-    Never import a module from the current working directory."""
-    for base in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy"):
-        path = os.path.join(base, name + ".py")
-        if os.path.isfile(path):
-            spec = importlib.util.spec_from_file_location("locachy_" + name, path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-    raise RuntimeError(f"locachy-pkg: required helper {name} is not installed")
+    """A LOCachy helper module (locachy_*.py), imported normally."""
+    return importlib.import_module(name)
 
 
 def transaction_reference():
@@ -1027,12 +1028,35 @@ def transaction_reference():
 
 
 def transaction_host_hash():
-    out = subprocess.run(["pacman", "-Q"], check=True, capture_output=True).stdout
-    return hashlib.sha256(out).hexdigest()
+    return state_helper().host_hash()
 
 
 def tracked_recipes(recipes):
-    return {n: p for n, p in recipes.items() if os.path.isfile(os.path.join(p, "upstream.json"))}
+    """Recipes tracking a distribution package (upstream.json, validated and
+    gated candidates); a git upstream's recipe (provider "git") is built by
+    its own tool through locachy-build --local, not by the update."""
+    upstream = None
+    tracked = {}
+    for n, p in recipes.items():
+        if not os.path.isfile(os.path.join(p, "upstream.json")):
+            continue
+        if upstream is None:
+            import locachy_upstream as upstream
+        if not upstream.is_git_tracked(p):
+            tracked[n] = p
+    return tracked
+
+
+def recipe_outputs(recipes=None):
+    """output package -> recipe, for recipes building packages other than
+    their own name (upstream.json provider "git" with "packages")."""
+    import locachy_upstream as upstream
+    outputs = {}
+    for name, path in (baseline_recipes() if recipes is None else recipes).items():
+        for out in upstream.recipe_outputs(path, name):
+            if out != name:
+                outputs[out] = name
+    return outputs
 
 
 def fetch_upstream(url, *, max_bytes, timeout, attempts=3):
@@ -1132,6 +1156,7 @@ def local_names(recipes=None):
     """Records keep a package local even if its source recipe disappears. It
     must fail explicitly, not silently fall back to an unrelated AUR name."""
     names = set(local_recipes(build=False) if recipes is None else recipes)
+    names |= set(recipe_outputs())
     for path in glob.glob(os.path.join(LOCAL_RECORDS, "*.json")):
         name = os.path.basename(path)[:-5]
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._+\-]*", name) and not name.endswith(".build"):
@@ -1140,22 +1165,9 @@ def local_names(recipes=None):
 
 
 def recipe_hash(path):
-    """The exact recipe tree, including patches; same encoding as the builder."""
-    h = hashlib.sha256()
-    for base, dirs, files in os.walk(path):
-        dirs.sort()
-        if any(os.path.islink(os.path.join(base, d)) for d in dirs):
-            raise RuntimeError(f"local recipe contains a directory symlink: {base}")
-        for filename in sorted(files):
-            full = os.path.join(base, filename)
-            if os.path.islink(full):
-                raise RuntimeError(f"local recipe contains a symlink: {full}")
-            h.update(os.path.relpath(full, path).encode() + b"\0")
-            with open(full, "rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(chunk)
-            h.update(b"\0")
-    return h.hexdigest()
+    """The exact recipe tree, including patches; the builder's encoding
+    (locachy_transaction.tree_hash). Symlinks are refused."""
+    return state_helper().tree_hash(path)
 
 
 def recipe_info(name, path):
@@ -1215,8 +1227,13 @@ def local_rebuild_reason(name, path, installed_version, recipes=None):
 
 
 def local_rebuilds(recipes, installed):
+    """Installed local packages whose recorded build no longer matches. The
+    outputs of a git upstream's recipe are rebuilt by its own tool, not here."""
     result = []
+    outputs = recipe_outputs()
     for name in sorted(local_names(recipes) & set(installed)):
+        if name in outputs:
+            continue
         reason = local_rebuild_reason(name, recipes[name], installed[name], recipes) if name in recipes else \
             STALE_TRACKED.get(name, "local recipe is missing")
         if reason:
@@ -1224,38 +1241,29 @@ def local_rebuilds(recipes, installed):
     return result
 
 
-def in_net(cmd):
-    if os.path.exists("/run/netns/locachy-net"):
-        return ["ip", "netns", "exec", "locachy-net"] + cmd
-    return cmd
+in_net = lsys.in_net
 
 
 def read_conf(path):
-    """NAME="VALUE" lines, as in rc.conf."""
-    values = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                values[key.strip()] = value.strip().strip('"')
-    except OSError:
-        pass
-    return values
+    """NAME="VALUE" lines as base/rc.c reads them (locachy_config); rc.conf
+    layered over its machine profile, any other file alone."""
+    if os.path.abspath(path) == os.path.abspath(RC_CONF):
+        return locachy_config.read_rc(path, machine_dir=lsys.env_path("LOCACHY_MACHINES_DIR", MACHINES_DIR))
+    return locachy_config.read_conf_file(path)
+
+
+def _repo_url(env_name, key, default):
+    """A Git repository URL: the environment's, else rc.conf KEY, else default on the host; '' when off."""
+    val = os.environ.get(env_name)
+    if val is None:
+        rc = read_conf(RC_CONF)
+        val = rc[key] if key in rc else (default if on_host_root() else "")
+    return "" if val in ("", "0", "off") else val
 
 
 def source_repo_url():
     """Git repository URL for LOCachy source and recipe updates; '' when disabled."""
-    env = os.environ.get("LOCACHY_UPDATE_REPO")
-    if env is not None:
-        return "" if env in ("", "0", "off") else env
-    rc = read_conf(RC_CONF)
-    if "update_repo" in rc:
-        val = rc["update_repo"]
-        return "" if val in ("", "0", "off") else val
-    return DEFAULT_UPDATE_REPO if on_host_root() else ""
+    return _repo_url("LOCACHY_UPDATE_REPO", "update_repo", DEFAULT_UPDATE_REPO)
 
 
 def source_branch():
@@ -1267,22 +1275,14 @@ def source_branch():
 def checked_branch(key, env):
     """rc.conf key's branch (env first, default main), one plain branch name."""
     branch = env or read_conf(RC_CONF).get(key, "") or "main"
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", branch) or ".." in branch or "//" in branch \
-            or branch.endswith(("/", ".", ".lock")):
+    if not lsys.valid_branch_name(branch):
         raise RuntimeError(f"{key} {branch!r} in {RC_CONF} is not a branch name")
     return branch
 
 
 def apps_repo_url():
-    """Git repository URL of the app presets (as source_repo_url: rc.conf
-    apps_repo, else the default on the host); '' when off."""
-    env = os.environ.get("LOCACHY_APPS_REPO")
-    if env is not None:
-        return "" if env in ("", "0", "off") else env
-    rc = read_conf(RC_CONF)
-    if "apps_repo" in rc:
-        return "" if rc["apps_repo"] in ("", "0", "off") else rc["apps_repo"]
-    return DEFAULT_APPS_REPO if on_host_root() else ""
+    """Git repository URL of the app presets (as source_repo_url); '' when off."""
+    return _repo_url("LOCACHY_APPS_REPO", "apps_repo", DEFAULT_APPS_REPO)
 
 
 def apps_branch():
@@ -1353,6 +1353,12 @@ def apps_rows(fetch=True, pinned=None):
             access = "real-system access" if requested else "isolated access"
             rows.append(("apps", "note", f"{name}: preset requests {access}; "
                          "review Access in packages; current access is kept", "", ""))
+        # The Tor grants, tor and own_tor, are never merged either: a changed request is shown.
+        asked = {("tor", True): "full-system Tor", ("tor", False): "no Tor",
+                 ("own_tor", True): "its own Tor", ("own_tor", False): "no own Tor"}
+        for name, key, current, requested in found.get("tor_reviews", []):
+            rows.append(("apps", "note", f"{name}: preset requests {asked[(key, requested)]}; "
+                         "review Tor in packages; current Tor grant is kept", "", ""))
     if meta.get("origin") == "bootstrap":
         rows.append(("apps", "note", "bootstrap catalog from the system source, not from the apps repository", "", ""))
     return rows
@@ -1365,14 +1371,13 @@ def planned_apps_commit(rows):
 
 def verify_source_commit(commit):
     """When /etc/locachy/trusted-signers exists and is non-empty, require a valid
-    SSH signature on commit."""
-    if not os.path.isfile(TRUSTED_SIGNERS) or os.path.getsize(TRUSTED_SIGNERS) == 0:
-        return
-    p = subprocess.run(["git", "-C", SOURCE_REPO_DIR, "-c", "gpg.format=ssh",
-                        "-c", f"gpg.ssh.allowedSignersFile={TRUSTED_SIGNERS}",
-                        "verify-commit", commit], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"commit {commit[:12]} failed signature verification against {TRUSTED_SIGNERS}")
+    SSH signature on commit. Returns True if verified, False if skipped (the
+    plan and source-update say so)."""
+    return state_helper().verify_commit(SOURCE_REPO_DIR, commit, TRUSTED_SIGNERS)
+
+
+def signers_configured():
+    return os.path.isfile(TRUSTED_SIGNERS) and os.path.getsize(TRUSTED_SIGNERS) > 0
 
 
 def extract_commit_src(commit, dest_dir):
@@ -1400,12 +1405,7 @@ def read_commit(path):
 
 
 def write_commit(path, commit):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
-        f.write(commit + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(path + ".tmp", path)
+    locachy_config.atomic_write_bytes(os.path.abspath(path), (commit + "\n").encode(), 0o644)
 
 
 def recorded_source_commit():
@@ -1669,13 +1669,28 @@ def container_state(name):
 
 def host_hash():
     """As locachy-app records it when it builds a container."""
-    out = subprocess.run(["pacman", "-Q"], capture_output=True).stdout
-    return hashlib.sha256(out).hexdigest()[:16]
+    return state_helper().host_hash(short=True)
+
+
+_STACK_VERCMP = None
 
 
 def vercmp(a, b):
-    out = subprocess.run(["vercmp", a, b], capture_output=True, text=True).stdout.strip()
-    return int(out or "0")
+    global _STACK_VERCMP
+    if _STACK_VERCMP is None:
+        try:
+            stack = helper_module("locachy_stack")
+            stack.vercmp("1", "1")
+            _STACK_VERCMP = stack.vercmp
+        except (OSError, RuntimeError, AttributeError):
+            _STACK_VERCMP = False
+    if _STACK_VERCMP:
+        return _STACK_VERCMP(a, b)
+    p = subprocess.run(["vercmp", a, b], capture_output=True, text=True, check=True)
+    out = p.stdout.strip()
+    if not out:
+        raise RuntimeError(f"vercmp returned empty output for {a!r} vs {b!r}")
+    return int(out)
 
 
 def merge_checked():
@@ -1714,10 +1729,15 @@ def ignored_packages():
     """Packages held back by IgnorePkg and IgnoreGroup in pacman.conf.
     Match pacman's exclusions when computing updates from the merged view."""
     conf = ["pacman-conf", "--config", PACMAN_CONFIG]
-    names = set(subprocess.run(conf + ["IgnorePkg"], capture_output=True, text=True).stdout.split())
-    for group in subprocess.run(conf + ["IgnoreGroup"], capture_output=True, text=True).stdout.split():
-        names |= set(subprocess.run(["pacman", "-Sgq", group, "--dbpath", MERGED_DB],
-                                    capture_output=True, text=True).stdout.split())
+    names = set(subprocess.run(conf + ["IgnorePkg"], capture_output=True, text=True, check=True).stdout.split())
+    for group in subprocess.run(conf + ["IgnoreGroup"], capture_output=True, text=True, check=True).stdout.split():
+        p = subprocess.run(["pacman", "-Sgq", group, "--dbpath", MERGED_DB], capture_output=True, text=True)
+        if p.returncode != 0:
+            # pacman -Sgq exits 1 with empty stderr when no repo defines the group.
+            if p.returncode == 1 and not (p.stderr or "").strip():
+                continue
+            raise RuntimeError(f"pacman -Sgq {group} failed: {(p.stderr or '').strip() or p.returncode}")
+        names |= set(p.stdout.split())
     return names
 
 
@@ -2052,21 +2072,10 @@ def cmd_commands(name):
     return 0
 
 
-def local_packages(db):
+def local_packages(db=None):
     """name -> version of a pacman local database directory."""
-    packages = {}
-    for desc in glob.glob(os.path.join(db, "*/desc")):
-        name = version = None
-        with open(desc, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-        for i, line in enumerate(lines[:-1]):
-            if line == "%NAME%":
-                name = lines[i + 1]
-            elif line == "%VERSION%":
-                version = lines[i + 1]
-        if name and version:
-            packages[name] = version
-    return packages
+    records = locachy_stack.local_db_records(LOCAL_DB if db is None else db)
+    return {n: r["version"] for n, r in records.items() if r["version"]}
 
 
 def source_setup_pending():
@@ -2251,8 +2260,8 @@ def plan(check_source=True, apps_commit=None):
     # the repositories' ones), as sync would install them.
     for n in declared_missing(host):
         rows.append(("host", "missing", n, "", "declared, not installed"))
-    for d in needed_vaapi_drivers([], [], host):
-        rows.append(("host", "missing", d, "", "hardware video driver for this GPU"))
+    for d in needed_gpu_packages([], [], host):
+        rows.append(("host", "missing", d, "", "GPU package for this machine (gpu-drivers.json)"))
     host_changes = any(r[0] == "host" for r in rows)
     current = host_hash()
     if src_upd:
@@ -2262,6 +2271,8 @@ def plan(check_source=True, apps_commit=None):
                      old_short, new_commit))
         rows.append(("locachy", "note", "applied before the host: the rest is checked again by the updated updater",
                      "", ""))
+        if not signers_configured():
+            rows.append(("locachy", "note", f"source commit signature not checked: no {TRUSTED_SIGNERS}", "", ""))
     elif os.path.exists(SOURCE_UNBUILT_FILE):
         rows.append(("locachy", "rebuild", "its programs: not yet built from the installed LOCachy source (make.sh --boot)",
                      "", ""))
@@ -2297,14 +2308,10 @@ def plan(check_source=True, apps_commit=None):
 
 
 def state_helper():
-    """Durable state primitives are not substituted by recipe/gate helpers."""
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "locachy_transaction.py")
-    if not os.path.isfile(path):
-        path = "/usr/local/lib/locachy/locachy_transaction.py"
-    spec = importlib.util.spec_from_file_location("locachy_state", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """Durable state primitives (locachy_transaction), not substituted by the
+    recipe/gate helper doubles tests give helper_module."""
+    import locachy_transaction
+    return locachy_transaction
 
 
 def optional_file_hash(path):
@@ -2344,25 +2351,23 @@ def validate_plan_inputs():
 
 def save_plan(rows):
     os.makedirs(os.path.dirname(PLAN_FILE), exist_ok=True)
-    with open(PLAN_FILE + ".tmp", "w", encoding="utf-8") as f:
-        f.write(f"# checked {time.strftime('%Y-%m-%d %H:%M')}\n")
-        for r in rows:
-            f.write("\t".join(r) + "\n")
+    text = f"# checked {time.strftime('%Y-%m-%d %H:%M')}\n" + "".join("\t".join(r) + "\n" for r in rows)
+    data = text.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
     # Write the lock reference before replacing the TSV. A mismatched pair
     # fails validation instead of silently applying a different candidate.
     transaction = state_helper()
     if _pending_plan_lock is not None:
-        reference = dict(_pending_plan_lock, plan_sha256=transaction.file_hash(PLAN_FILE + ".tmp"))
-        transaction.write_json(PLAN_FILE + ".lock.json", reference)
+        transaction.write_json(PLAN_FILE + ".lock.json", dict(_pending_plan_lock, plan_sha256=digest))
     else:
         try:
             os.unlink(PLAN_FILE + ".lock.json")
         except FileNotFoundError:
             pass
     transaction.write_json(PLAN_FILE + ".inputs.json",
-                           {"schema": 1, "plan_sha256": transaction.file_hash(PLAN_FILE + ".tmp"),
+                           {"schema": 1, "plan_sha256": digest,
                             "inputs": getattr(rows, "inputs", None) or plan_inputs()})
-    os.replace(PLAN_FILE + ".tmp", PLAN_FILE)
+    locachy_config.atomic_write_bytes(os.path.abspath(PLAN_FILE), data, 0o644)
 
 
 def load_plan():
@@ -2374,7 +2379,7 @@ def load_plan():
                     checked = line[10:].strip()
                 elif line.strip():
                     rows.append(tuple((line.rstrip("\n").split("\t") + [""] * 5)[:5]))
-    except OSError:
+    except FileNotFoundError:
         pass
     return rows, checked
 
@@ -2422,9 +2427,11 @@ def print_plan(rows, checked):
                 print(f"  {kind:<5} {what:<32} {old} -> {new}")
 
 
-def run(cmd, net=False):
+def run(cmd, net=False, **kwargs):
+    """cmd shown, then run (in locachy-net with net; kwargs go to
+    subprocess.run: env, stdin, timeout); whether it succeeded."""
     print("===> " + " ".join(cmd), flush=True)
-    return subprocess.run(in_net(cmd) if net else cmd).returncode == 0
+    return subprocess.run(in_net(cmd) if net else cmd, **kwargs).returncode == 0
 
 
 def install_tracked(missing):
@@ -2495,18 +2502,18 @@ def install_planned_missing(mine, tracked):
     planned = {r[2] for r in mine if r[1] == "missing"}
     installed = local_packages(LOCAL_DB)
     missing = [n for n in declared_missing(installed) if n in planned]
-    vaapi = [d for d in needed_vaapi_drivers([], [], installed) if d in planned and d not in missing]
-    if not missing and not vaapi:
+    gpu = [d for d in needed_gpu_packages([], [], installed) if d in planned and d not in missing]
+    if not missing and not gpu:
         return True
     if missing:
         print(f"===> Installing declared packages that are not installed: {' '.join(missing)}", flush=True)
         if not install_missing(missing, tracked, installed):
             return False
         installed = local_packages(LOCAL_DB)
-        vaapi = [d for d in needed_vaapi_drivers([], [], installed) if d in planned]
-    if vaapi:
-        print(f"===> Installing hardware video drivers: {' '.join(vaapi)}", flush=True)
-        return run_pacman("pacman -S --needed --noconfirm --asdeps " + shlex.join(vaapi))
+        gpu = [d for d in needed_gpu_packages([], [], installed) if d in planned]
+    if gpu:
+        print(f"===> Installing this machine's GPU packages: {' '.join(gpu)}", flush=True)
+        return run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *gpu])
     return True
 
 
@@ -2560,7 +2567,8 @@ def apply_target(t, rows):
             return False
         # Host AUR rows never reach here: they are built by the prepared
         # transaction (apply_prepared_host) before any host change.
-        ok = run(["pacman", "-Su", "--noconfirm"], net=True)
+        # LOCachy builds its own initramfs: a kernel update never pulls a generator.
+        ok = run(["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], net=True)
         # Re-evaluate after pacman updates: the old plan may not know every
         # library/toolchain package that the new transaction changed.
         recipes = local_recipes()
@@ -2753,11 +2761,7 @@ def apply_container_targets(container_order, rows, failed):
 
 
 def locachy_built_host():
-    try:
-        with open(BUILT_HOST_FILE, encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
-        return ""
+    return lsys.read_text_or(BUILT_HOST_FILE)
 
 
 def on_host_root():
@@ -2788,11 +2792,7 @@ def rebuild_locachy(force=False):
     except OSError:
         print(f"locachy-pkg: no {LEVEL_FILE}: which CPU level was LOCachy built for?", file=sys.stderr)
         return False
-    try:
-        with open(CPU_FILE, encoding="utf-8") as f:
-            cpu = f.read().strip() or level
-    except OSError:
-        cpu = level
+    cpu = lsys.read_text_or(CPU_FILE) or level
     cpu_opt = read_conf(RC_CONF).get("cpu_opt", "")
     if cpu_opt == "auto":
         cpu = "auto"
@@ -2808,6 +2808,80 @@ def rebuild_locachy(force=False):
         print(f"locachy-pkg: {e}", file=sys.stderr)
         return False
     return True
+
+
+def refresh_cdi(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
+    """Each GPU's CDI spec made again by its vendor's generator, as
+    gpu-drivers.json's cdi_refresh gives it for the kernel driver bound to
+    the GPU: its steps in order (a leading - lets a step fail), with its
+    environment file, tried up to attempts times retry_seconds apart within
+    timeout_seconds, as the vendor's own refresh runs them (cdi_comment). The
+    generator writes a private file ({output}); only once it is complete does
+    it replace spec, through the shared transaction, so that a reader never
+    sees part of one and a failure leaves the spec there was. compute-client
+    runs it before the compute service serves (the vendor's runs at boot,
+    before the container engines), and rebuild after every package
+    transaction while that service is on (the vendor's runs when a driver or
+    the toolkit is installed or updated). True when every spec was made."""
+    if not on_host_root():
+        print("locachy-pkg: not the host's root; CDI specs left as they are", flush=True)
+        return True
+    table = gpu_driver_table()
+    drivers = [d for d in dict.fromkeys(d for d, _ in gpu_drivers(drm, pci)) if d in table.get("cdi_refresh", {})]
+    if not drivers:
+        print("locachy-pkg: no GPU here has a CDI generator (gpu-drivers.json); CDI specs left as they are",
+              flush=True)
+    made = True
+    for driver in drivers:
+        unit = table["cdi_refresh"][driver]
+        missing = [p for p in dict.fromkeys(step[0].lstrip("-") for step in unit["run"]) if not shutil.which(p)]
+        if missing:
+            print(f"locachy-pkg: {driver} GPU: no CDI spec made: {' '.join(missing)} is not installed "
+                  f"({' '.join(table.get('cdi', {}).get(driver, []))}; with the compute module declared, "
+                  "locachy-pkg sync installs it)", file=sys.stderr, flush=True)
+            made = False
+            continue
+        env = dict(os.environ, **locachy_config.read_conf_file(unit["environment_file"])) \
+            if unit.get("environment_file") else None
+        deadline = time.monotonic() + unit["timeout_seconds"]
+        for attempt in range(1, unit["attempts"] + 1):
+            why = None
+            with tempfile.TemporaryDirectory(prefix="locachy-cdi-") as private:
+                output = os.path.join(private, os.path.basename(unit["spec"]))
+                for step in unit["run"]:
+                    argv = [step[0].lstrip("-")] + [a.replace("{output}", output) for a in step[1:]]
+                    left = deadline - time.monotonic()
+                    try:
+                        if left <= 0:
+                            raise subprocess.TimeoutExpired(argv, 0)
+                        ok = run(argv, env=env, stdin=subprocess.DEVNULL, timeout=left)
+                    except subprocess.TimeoutExpired:
+                        why = f"not done within {unit['timeout_seconds']} s ({' '.join(argv)})"
+                        break
+                    except OSError as e:
+                        why = f"{argv[0]}: {e}"
+                        break
+                    if not ok and not step[0].startswith("-"):
+                        why = f"{' '.join(argv)} failed"
+                        break
+                if why is None:
+                    try:
+                        with open(output, "rb") as f:
+                            spec = f.read()
+                        os.makedirs(os.path.dirname(unit["spec"]), mode=0o755, exist_ok=True)
+                        locachy_config.transaction(unit["spec"], lambda _old: spec)
+                    except (OSError, ValueError) as e:
+                        why = f"{unit['spec']}: {e}"
+            if why is None:
+                print(f"locachy-pkg: {driver} GPU: CDI spec {unit['spec']} made", flush=True)
+                break
+            print(f"locachy-pkg: {driver} GPU: CDI spec not made (attempt {attempt} of {unit['attempts']}): {why}; "
+                  f"{unit['spec']} stays as it was", file=sys.stderr, flush=True)
+            if attempt == unit["attempts"] or time.monotonic() + unit["retry_seconds"] >= deadline:
+                made = False
+                break
+            time.sleep(unit["retry_seconds"])
+    return made
 
 
 def cmd_plan(args):
@@ -2842,13 +2916,8 @@ def run_source_helpers():
 def write_source_unbuilt(commit, pending=False):
     """The existing unbuilt marker also records whether source setup is done.
     Atomic, so an interrupted completion still retries the idempotent setup."""
-    os.makedirs(os.path.dirname(SOURCE_UNBUILT_FILE), exist_ok=True)
-    temporary = SOURCE_UNBUILT_FILE + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as f:
-        f.write(commit + "\n" + ("setup-pending\n" if pending else ""))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(temporary, SOURCE_UNBUILT_FILE)
+    text = commit + "\n" + ("setup-pending\n" if pending else "")
+    locachy_config.atomic_write_bytes(os.path.abspath(SOURCE_UNBUILT_FILE), text.encode(), 0o644)
 
 
 def finish_source_setup():
@@ -2878,12 +2947,18 @@ def cmd_source_update(args):
         branch, commit = fetch_source_commit()
         if not commit:
             raise RuntimeError(f"branch {branch} names no commit")
+        sig_verified = verify_source_commit(commit)
+        sig_note = (
+            "(commit signature verified)"
+            if sig_verified
+            else f"(WARNING: commit signature check skipped -- no {TRUSTED_SIGNERS} configured)"
+        )
         if commit == recorded_source_commit() and not update_unfinished() and os.path.isdir(SRC):
             if not run_source_helpers():
                 print("===> locachy: not done", flush=True)
                 return 1
             print(f"===> locachy: source {commit[:7]} is already installed (branch {branch}); "
-                  "updater tools verified", flush=True)
+                  f"updater tools updated {sig_note}", flush=True)
             return 0
         same_tree = False
         if os.path.isdir(SRC):
@@ -2902,8 +2977,8 @@ def cmd_source_update(args):
                 return 1
             if not update_unfinished() and recorded_source_commit() != commit:
                 write_commit(SOURCE_COMMIT_FILE, commit)
-            print(f"===> locachy: source {commit[:7]} is installed (branch {branch}); updater tools verified",
-                  flush=True)
+            print(f"===> locachy: source {commit[:7]} is installed (branch {branch}); "
+                  f"updater tools updated {sig_note}", flush=True)
             if update_unfinished():
                 print("===> locachy: the host and LOCachy's programs follow: check (c), then apply (a)",
                       flush=True)
@@ -2912,7 +2987,7 @@ def cmd_source_update(args):
         if not install_source_first(commit):
             print("===> locachy: not done", flush=True)
             return 1
-        print(f"===> locachy: source {commit[:7]} and its updater installed", flush=True)
+        print(f"===> locachy: source {commit[:7]} and its updater installed {sig_note}", flush=True)
         print("===> locachy: the host and LOCachy's programs follow: check (c), then apply (a)", flush=True)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, SourceNotChecked) as e:
@@ -3204,11 +3279,7 @@ def source_built(source):
         os.unlink(SOURCE_UNBUILT_FILE)
     except FileNotFoundError:
         pass
-    fd = os.open(os.path.dirname(SOURCE_UNBUILT_FILE), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    lsys.sync_directory(os.path.dirname(SOURCE_UNBUILT_FILE))
     return 0
 
 
@@ -3327,7 +3398,20 @@ def main():
         # or the external pacman's guard): never take it again there.
         if not hook:
             acquire_pkg_lock()
+        # After every package transaction (pacman's rebuild hook runs this):
+        # a GPU driver or CDI generator may have come or changed, so the
+        # specs are made again while the compute service, which reads them,
+        # is on. Its failure is said; LOCachy's programs are built anyway.
+        try:
+            if read_conf(RC_CONF).get("service_compute"):
+                refresh_cdi()
+        except Exception as e:  # said with its reason; LOCachy's programs are built all the same
+            print(f"locachy-pkg: CDI specs not made again: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         sys.exit(0 if rebuild_locachy("--force" in args) else 1)
+    elif action == "cdi-refresh" and len(sys.argv) == 2:
+        if os.geteuid() != 0:
+            sys.exit("locachy-pkg: cdi-refresh needs root (it writes the CDI specs)")
+        sys.exit(0 if refresh_cdi() else 1)
     elif action == "info" and len(sys.argv) > 2:
         sys.exit(cmd_info(sys.argv[2:]))
     elif action == "search" and len(sys.argv) > 2:

@@ -6,14 +6,17 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=${LOCACHY_CLIPBOARD_TEST_OUT:-$(mktemp -d /var/tmp/locachy-clipboard-test.XXXXXX)}
 labwc=${LOCACHY_TEST_LABWC:-/usr/bin/labwc}
-mkdir -p "$out/proto" "$out/labwc"
+mkdir -p "$out/labwc"
 sed 's|<xwaylandPersistence>yes</xwaylandPersistence>|<xwaylandPersistence>no</xwaylandPersistence>|' \
     /etc/locachy/labwc/rc.xml >"$out/labwc/rc.xml"
-wayland-scanner client-header "$src/base/protocols/ext-data-control-v1.xml" "$out/proto/ext-data-control-v1-client-protocol.h"
-wayland-scanner private-code "$src/base/protocols/ext-data-control-v1.xml" "$out/proto/ext-data-control-v1-protocol.c"
-cc=(gcc -O2 -g -Wall -Wextra -Werror -I"$src/base/include" -I"$out/proto")
-"${cc[@]}" "$src/progs/clipboard.c" "$src/base/clipboard.c" "$out/proto/ext-data-control-v1-protocol.c" -lwayland-client -o "$out/clipboard"
-"${cc[@]}" "$src/tools/test-clipboard-client.c" "$out/proto/ext-data-control-v1-protocol.c" -lwayland-client -o "$out/client"
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cc=(gcc -O2 -g -Wall -Wextra -Werror -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/progs/clipboard.c" $BASE_TEST_LINK -o "$out/clipboard"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-clipboard-client.c" $BASE_TEST_LINK -o "$out/client"
 export src out labwc
 exec unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '
     mount -t tmpfs tmpfs /run/user

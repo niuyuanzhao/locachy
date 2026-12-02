@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Cloud supervisor unit tests; real FUSE coverage is test-rclone-vm.sh."""
+"""Cloud supervisor unit tests; real FUSE coverage is test-rclone-fuse.sh."""
+import errno
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "link/rclone-client"
+# The shared locachy_*.py modules, imported normally, from the source tree.
+sys.path.insert(0, str(SOURCE.parent))
+sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("rclone_client", str(SOURCE))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 cloud = importlib.util.module_from_spec(spec)
@@ -217,6 +222,63 @@ class CloudTests(unittest.TestCase):
             self.service.notify(self.remote)
             self.assertIn("org.freedesktop.Notifications.CloseNotification", run.call_args.args[0])
             self.assertEqual(self.remote.notified, "")
+
+    def test_fuse_conf_gets_user_allow_other_once_and_keeps_other_lines(self):
+        path = self.root / "fuse.conf"
+        path.write_text("# mount options\nmount_max = 1000")  # no final newline
+        cloud.ensure_fuse_conf(path)
+        self.assertEqual(path.read_text(), "# mount options\nmount_max = 1000\nuser_allow_other\n")
+        inode = path.stat().st_ino
+        cloud.ensure_fuse_conf(path)  # already there: nothing is published again
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(path.read_text().count("user_allow_other"), 1)
+
+    def test_fuse_conf_recognises_an_existing_line_and_creates_an_absent_file(self):
+        hand = self.root / "fuse.conf"
+        hand.write_text("\tuser_allow_other # set by the administrator\n")
+        inode = hand.stat().st_ino
+        cloud.ensure_fuse_conf(hand)
+        self.assertEqual(hand.stat().st_ino, inode)
+        commented = self.root / "commented.conf"
+        commented.write_text("#user_allow_other\n")  # a comment does not enable it
+        cloud.ensure_fuse_conf(commented)
+        self.assertEqual(commented.read_text(), "#user_allow_other\nuser_allow_other\n")
+        created = self.root / "created.conf"
+        cloud.ensure_fuse_conf(created)
+        self.assertEqual(created.read_text(), "user_allow_other\n")
+
+    def test_fuse_conf_symlink_is_refused_and_its_target_untouched(self):
+        target = self.root / "elsewhere.conf"
+        target.write_text("# not ours\n")
+        link = self.root / "fuse.conf"
+        link.symlink_to(target)
+        with self.assertRaises(OSError) as refused:
+            cloud.ensure_fuse_conf(link)
+        self.assertEqual(refused.exception.errno, errno.EINVAL)
+        self.assertEqual(target.read_text(), "# not ours\n")
+        self.assertTrue(link.is_symlink())
+
+    def test_drain_empties_the_wakeup_pipe_and_raises_unexpected_errors(self):
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        try:
+            os.write(w, b"\0" * 4096)
+            self.service._drain_fd(r)
+            with self.assertRaises(BlockingIOError):
+                os.read(r, 1)
+        finally:
+            os.close(r)
+            os.close(w)
+        # A closed descriptor is a bug to report, not a wakeup to ignore.
+        with self.assertRaises(OSError) as bad:
+            self.service._drain_fd(r)
+        self.assertEqual(bad.exception.errno, errno.EBADF)
+
+    def test_reconnect_runs_in_locachy_net_and_never_on_the_host(self):
+        lsys = cloud.locachy_sys
+        with patch.object(lsys.os.path, "exists", return_value=False):
+            with self.assertRaises(OSError):
+                lsys.netns_argv(["rclone", "config"], cloud.NETNS_NAME, required=True)
 
 
 if __name__ == "__main__":

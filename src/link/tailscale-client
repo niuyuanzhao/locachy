@@ -1,9 +1,21 @@
-#!/bin/sh
+#!/bin/bash
 # Tailscale client service (service_tailscale, which settings adds and
 # removes with its switch): tailscaled inside the locachy-net namespace. The
 # switch installs the package after adding the service: until it is there,
 # wait for it rather than failing every 5 s.
 set -eu
+
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "tailscale-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
 
 until command -v tailscaled >/dev/null 2>&1; do
     sleep 2
@@ -16,14 +28,10 @@ fi
 modprobe tun 2>/dev/null || true
 
 # Wait briefly at boot for network-client to create locachy-net instead of
-# exiting immediately into process 1's 5 s restart backoff.
-_i=0
-while [ ! -e /run/netns/locachy-net ] && [ "$_i" -lt 50 ]; do
-    sleep 0.1
-    _i=$((_i + 1))
-done
-if [ ! -e /run/netns/locachy-net ]; then
+# exiting immediately into process 1's 5 s restart backoff. Never on the
+# host's namespace: without locachy-net, nothing is started.
+if ! locachy_wait_netns "$LOCACHY_NETNS_DEFAULT" 50; then
     exit 0
 fi
 
-exec ip netns exec locachy-net tailscaled --statedir=/var/lib/tailscale
+exec ip netns exec "$LOCACHY_NETNS_DEFAULT" tailscaled --statedir=/var/lib/tailscale

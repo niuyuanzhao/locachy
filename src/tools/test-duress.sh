@@ -7,17 +7,25 @@ scratch=${1:?usage: test-duress.sh SCRATCH}
 mkdir -p "$scratch/sys"
 dir=$(CDPATH= cd -- "$scratch" && pwd)
 for d in sda2 sda3 sdb1 sdc1 sdd; do mkdir -p "$dir/sys/$d"; done
+# The base library (tools/base-library.sh), as every program links it;
+# test-duress.c includes duress.c itself, with the scratch paths below.
+. "$src/tools/base-library.sh"
+base_for_tests "$dir/base-lib"
+# shellcheck disable=SC2086
 gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -DDURESS_TEST_NO_POWEROFF \
     -DDURESS_FILE="\"$dir/duress\"" -DDURESS_SYS_BLOCK="\"$dir/sys\"" -DDURESS_DEV_DIR="\"$dir\"" \
     -DDURESS_KEY_PCR="\"$dir/pcr.pem\"" \
     -DDURESS_KEY_PK="\"$dir/PK.key\"" -DDURESS_KEY_KEK="\"$dir/KEK.key\"" -DDURESS_KEY_DB="\"$dir/db.key\"" \
-    -I"$src/base/include" "$src/tools/test-duress.c" -o "$dir/test-duress"
+    $BASE_CFLAGS -I"$src/base/include" -I"$src/base" "$src/tools/test-duress.c" $BASE_TEST_LINK -o "$dir/test-duress"
 "$dir/test-duress" "$dir"
-# The musl build, as process 1 links it (static, the kernel's headers).
+# The musl build of the base library, duress.c with it, as process 1 links it
+# (static, the kernel's headers; make.sh's base_build_musl).
 if command -v musl-gcc >/dev/null 2>&1; then
-    mkdir -p "$dir/uapi"
-    for d in linux asm asm-generic; do ln -sfn "/usr/include/$d" "$dir/uapi/$d"; done
-    musl-gcc -static -O2 -Wall -Wextra -Werror -I"$src/base/include" -isystem "$dir/uapi" \
-        -c "$src/base/duress.c" -o "$dir/duress-musl.o"
-    echo "PASS duress.c builds for process 1 (musl, static)"
+    base_musl_for_tests "$dir/base-musl"
+    if gcc-ar t "$BASE_TEST_MUSL" | grep -qx duress.o; then
+        echo "PASS duress.c builds for process 1 (the musl base library, static)"
+    else
+        echo "FAIL duress.c is not in the musl base library ($BASE_TEST_MUSL)"
+        exit 1
+    fi
 fi

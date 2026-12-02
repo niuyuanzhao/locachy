@@ -6,6 +6,9 @@
 # locachy-apps), validated by link/locachy_apps.py. LOCACHY_APPS_REPO and
 # LOCACHY_APPS_BRANCH override the update source, LOCACHY_APPS_COMMIT names
 # the checkout's expected HEAD or the export's declared base.
+# LOCACHY_TRUSTED_SIGNERS names an SSH allowed-signers file: the medium's own
+# /etc/locachy/trusted-signers, which its installer checks fetched source and
+# app preset commits against. Unset, the medium carries none, and says so.
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
@@ -67,6 +70,41 @@ if [ -e "$apps_src/.git" ] || [ -L "$apps_src/.git" ]; then
 fi
 [[ -z "$apps_base_commit" || "$apps_base_commit" =~ ^[0-9a-f]{40}$ ]] || die "invalid app presets commit"
 apps_branch=${apps_branch:-main}
+# The signers are the medium's alone: nothing copies them into an installed
+# system, whose trust stays the person's decision. Checked from one read, and
+# those same bytes are carried.
+signers_from=${LOCACHY_TRUSTED_SIGNERS:-}
+signers= signers_note=
+if [ -n "$signers_from" ]; then
+    command -v ssh-keygen >/dev/null || die "ssh-keygen (openssh) is needed to check LOCACHY_TRUSTED_SIGNERS"
+    signers_check=$(mktemp -d) || die "no scratch directory to check LOCACHY_TRUSTED_SIGNERS"
+    trap 'rm -rf -- "$signers_check"' EXIT
+    [ -f "$signers_from" ] && cp -- "$signers_from" "$signers_check/trusted-signers" ||
+        die "LOCACHY_TRUSTED_SIGNERS: not a readable file: $signers_from"
+    signers=$signers_check/trusted-signers
+    # git verify-commit (ssh-keygen -Y find-principals) silently skips a line
+    # it cannot parse. Each entry goes alone through ssh-keygen's parser
+    # instead: matched by its first principal, its options and key are read.
+    entries=0
+    while IFS= read -r entry; do
+        number=${entry%%:*} line=${entry#*:}
+        read -r principal _ <<<"$line"
+        principal=${principal#\"} && principal=${principal%%,*} && principal=${principal%\"}
+        printf '%s\n' "$line" >"$signers_check/entry"
+        ssh-keygen -Y match-principals -I "$principal" -f "$signers_check/entry" \
+            </dev/null >/dev/null 2>"$signers_check/why" || {
+            why=$(head -n 1 "$signers_check/why")
+            die "LOCACHY_TRUSTED_SIGNERS: $signers_from:$number is not an SSH allowed-signers entry: ${why#"$signers_check/entry:1: "}"
+        }
+        entries=$((entries + 1))
+    done < <(grep -nvE '^[[:space:]]*(#|$)' "$signers")
+    [ "$entries" -gt 0 ] || die "LOCACHY_TRUSTED_SIGNERS: $signers_from has no signer entry"
+    printf "make-installer: trusted signers: %s entries from %s (checked by ssh-keygen), carried as the medium's %s\n" \
+        "$entries" "$signers_from" /etc/locachy/trusted-signers
+else
+    signers_note="make-installer: LOCACHY_TRUSTED_SIGNERS is not set: this medium carries no trusted signers, so its installer cannot check the signatures of the source and app presets it fetches (it warns at each fetch)"
+    printf '%s\n' "$signers_note" >&2
+fi
 if [ "$profile_only" = 0 ]; then
     command -v "$mkarchiso" >/dev/null || die "mkarchiso is not available"
 fi
@@ -101,6 +139,8 @@ awk -v cache="$cache" '{print; if ($0 == "[options]") print "CacheDir = " cache}
     awk 'NF && $1 !~ /^#/ && !seen[$1]++ {print $1}' >"$profile/packages.x86_64"
 install -m 644 "$payload/installer/pacman.conf" "$root/etc/pacman.conf"
 install -m 644 "$payload/installer/mirrorlist" "$root/etc/pacman.d/mirrorlist"
+# Where locachy-install reads them by default (LOCACHY_TRUSTED_SIGNERS).
+[ -z "$signers" ] || install -m 644 -- "$signers" "$root/etc/locachy/trusted-signers"
 
 # Populate the catalog from one validated read and label those same bytes.
 catalog=$root/usr/local/share/locachy/apps-catalog
@@ -236,6 +276,7 @@ done < <(find "$payload" -type f | LC_ALL=C sort)
 printf ')\n' >>"$profile/profiledef.sh"
 printf 'make-installer: generic x86-64 profile: %s\n' "$profile"
 if [ "$profile_only" = 1 ]; then
+    [ -z "$signers_note" ] || printf '%s\n' "$signers_note" >&2
     exit 0
 fi
 # Keep the packaged builder intact. This small tracked patch only prevents
@@ -264,3 +305,4 @@ record = {'cpu_baseline': 'x86-64', 'target_built_on_install': True, 'iso': imag
 (out / 'build.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
 PY
 printf 'make-installer: ISO output: %s\n' "$out"
+[ -z "$signers_note" ] || printf '%s\n' "$signers_note" >&2

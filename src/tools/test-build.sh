@@ -11,7 +11,13 @@ C=/etc/locachy/containers/hello.conf
 S=/var/lib/locachy/containers/hello
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
-cleanup() { rm -f $C; rm -rf $S; rmdir /sys/fs/cgroup/app_hello 2>/dev/null; true; }
+cleanup() {
+    local rc=0
+    rm -f "$C" || rc=1
+    rm -rf "$S" || rc=1
+    if [ -d /sys/fs/cgroup/app_hello ]; then rmdir /sys/fs/cgroup/app_hello || rc=1; fi
+    return $rc
+}
 [ ! -e $C ] && [ ! -e $S ] || { echo "a container hello is there already"; exit 1; }
 # What the container has, as its own root sees it: "sl=VERSION pipes.sh=... cowsay=...".
 has() {
@@ -23,12 +29,14 @@ has() {
 v() { has | tr " " "\n" | sed -n "s/^$1=//p"; }
 
 info=$(locachy-pkg info sl pipes.sh no-such-package-locachy)
+info_status=$?
 kind() { printf '%s\n' "$info" | awk -F '\t' -v p="$1" '$1 == p { print $2 }'; }
 check "info: sl from a repository, pipes.sh from the AUR, the third nowhere ($(kind sl) $(kind pipes.sh) $(kind no-such-package-locachy))" \
-    "[ \"$(kind sl)\" = repo ] && [ \"$(kind pipes.sh)\" = aur ] && [ \"$(kind no-such-package-locachy)\" = none ]"
+    "[ $info_status = 0 ] && [ \"$(kind sl)\" = repo ] && [ \"$(kind pipes.sh)\" = aur ] && [ \"$(kind no-such-package-locachy)\" = none ]"
 printf 'package="sl"\nextras="pipes.sh"\ncommand="/usr/bin/sl"\n' >$C
 locachy-app build hello </dev/null >/var/tmp/test-build.1 2>&1
-check "built: sl from the repositories, pipes.sh from the AUR ($(has))" "[ -n \"$(v sl)\" ] && [ -n \"$(v pipes.sh)\" ] && [ -z \"$(v cowsay)\" ]"
+build1_status=$?
+check "built: sl from the repositories, pipes.sh from the AUR ($(has))" "[ $build1_status = 0 ] && [ -n \"$(v sl)\" ] && [ -n \"$(v pipes.sh)\" ] && [ -z \"$(v cowsay)\" ]"
 check "its build is recorded" "grep -qx 'packages=\"sl pipes.sh\"' $S/built"
 check "what it can run: sl, pipes.sh ($(locachy-pkg commands hello | cut -f1 | tr '\n' ' '))" \
     "locachy-pkg commands hello | cut -f1 | grep -qx /usr/bin/sl && locachy-pkg commands hello | cut -f1 | grep -qx /usr/bin/pipes.sh"
@@ -36,14 +44,17 @@ check "no previous build yet" "[ ! -d $S/upper.prev ]"
 
 printf 'package="pipes.sh"\nextras="cowsay"\ncommand="/usr/bin/pipes.sh"\n' >$C
 locachy-app build hello </dev/null >/var/tmp/test-build.2 2>&1
-check "built again: pipes.sh and cowsay, no sl ($(has))" "[ -z \"$(v sl)\" ] && [ -n \"$(v pipes.sh)\" ] && [ -n \"$(v cowsay)\" ]"
+build2_status=$?
+check "built again: pipes.sh and cowsay, no sl ($(has))" "[ $build2_status = 0 ] && [ -z \"$(v sl)\" ] && [ -n \"$(v pipes.sh)\" ] && [ -n \"$(v cowsay)\" ]"
 check "the previous build kept, with its record" "[ -d $S/upper.prev ] && grep -q sl $S/built.prev"
 
 locachy-app rollback hello </dev/null >/dev/null 2>&1
-check "rolled back: sl again ($(has))" "[ -n \"$(v sl)\" ] && [ -z \"$(v cowsay)\" ] && grep -q sl $S/built"
+rb1_status=$?
+check "rolled back: sl again ($(has))" "[ $rb1_status = 0 ] && [ -n \"$(v sl)\" ] && [ -z \"$(v cowsay)\" ] && grep -q sl $S/built"
 locachy-app rollback hello </dev/null >/dev/null 2>&1
-check "rolled forward: cowsay again ($(has))" "[ -z \"$(v sl)\" ] && [ -n \"$(v cowsay)\" ] && grep -q cowsay $S/built"
+rb2_status=$?
+check "rolled forward: cowsay again ($(has))" "[ $rb2_status = 0 ] && [ -z \"$(v sl)\" ] && [ -n \"$(v cowsay)\" ] && grep -q cowsay $S/built"
 
-cleanup
+cleanup || { echo "FAIL cleanup"; fail=1; }
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; tail -5 /var/tmp/test-build.1 /var/tmp/test-build.2; }
 exit $fail

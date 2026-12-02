@@ -20,13 +20,19 @@ static int fixture_unlink(const char *path);
 #define opendir fixture_opendir
 #define rename fixture_rename
 #define unlink fixture_unlink
+/* monitors.c's rc and transaction calls go to this test's stand-ins; the
+ * library's own rc.c is linked beside them under its real names. */
+#define rc_read test_rc_read
+#define conf_transaction test_conf_transaction
 #include "../base/monitors.c"
+#undef conf_transaction
+#undef rc_read
 #undef unlink
 #undef rename
 #undef opendir
 #undef fopen
 static int fail_rename;
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
+int test_rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
 static const char *mapped(const char *path, char *out)
 {
     if (!strncmp(path, "/sys/class/drm", 14)) snprintf(out, 1400, "%s/drm%s", root, path + 14);
@@ -38,6 +44,66 @@ static FILE *fixture_fopen(const char *p, const char *m) { char out[1400]; retur
 static DIR *fixture_opendir(const char *p) { char out[1400]; return opendir(mapped(p,out)); }
 static int fixture_rename(const char *a, const char *b) { char x[1400],y[1400]; return fail_rename ? -1 : rename(mapped(a,x),mapped(b,y)); }
 static int fixture_unlink(const char *p) { char out[1400]; return unlink(mapped(p,out)); }
+/* Fixture conf_transaction for monitor_profiles_save (this test provides its
+ * own rc_read stub and maps paths under /etc/locachy into root via the
+ * fixture_* helpers). */
+int test_conf_transaction(const char *path, conf_transform transform, void *arg)
+{
+    if (!path || !transform) { errno = EINVAL; return -1; }
+    char *orig = NULL;
+    size_t len = 0;
+    int exists = 0;
+    FILE *f = fixture_fopen(path, "rb");
+    if (f) {
+        exists = 1;
+        size_t cap = 256;
+        orig = malloc(cap);
+        if (!orig) { fclose(f); return -1; }
+        for (;;) {
+            if (len + 1 >= cap) {
+                cap *= 2;
+                char *p = realloc(orig, cap);
+                if (!p) { free(orig); fclose(f); return -1; }
+                orig = p;
+            }
+            size_t n = fread(orig + len, 1, cap - len - 1, f);
+            len += n;
+            if (n == 0) break;
+        }
+        int ferr = ferror(f);
+        fclose(f);
+        if (ferr) { free(orig); errno = EIO; return -1; }
+        orig[len] = '\0';
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    char *rep = NULL;
+    size_t rlen = 0;
+    int action = transform(orig ? orig : "", len, exists, &rep, &rlen, arg);
+    free(orig);
+    if (action < 0) { free(rep); return -1; }
+    if (action == 1) { free(rep); return 0; }
+    char tmp[1400];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) {
+        free(rep);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    FILE *w = fixture_fopen(tmp, "wb");
+    if (!w) { free(rep); return -1; }
+    int err = 0;
+    if (rlen > 0 && fwrite(rep, 1, rlen, w) != rlen) err = EIO;
+    if (fclose(w) != 0 && !err) err = errno ? errno : EIO;
+    free(rep);
+    if (err) { fixture_unlink(tmp); errno = err; return -1; }
+    if (fixture_rename(tmp, path) < 0) {
+        int saved = errno;
+        fixture_unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
 static void put(const char *name, const char *text)
 {
     char p[1400]; snprintf(p,sizeof p,"%s/%s",root,name); FILE *f=fopen(p,"w"); assert(f); assert(fputs(text,f)>=0); assert(!fclose(f));

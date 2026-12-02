@@ -224,8 +224,12 @@ uses) is timed, and the list holds every one that answered (27 such mirrors on
 2026-11-11). rate-mirrors' own cachyos mode times only two mirrors per country
 near this machine, so its list was as long as the few it happened to reach: 16
 in one test, 1 a few minutes later. Without an answer from the API, the mirrors
-of the present list are timed. ALHP's list holds every known ALHP mirror that
-answered.
+of the present list are timed. ALHP's candidates are the mirrors of ALHP's own
+list, as upstream publishes it: the AUR's `alhp-mirrorlist` names the repository
+and tag, and that tag's `mirrorlist` is fetched in `locachy-net` at each ranking
+and kept as `.alhp-mirrorlist.upstream` beside the lists. When it cannot be
+fetched, the ranking says why and times the mirrors of that last list (or of the
+present one). The list holds every one of them that answered.
 
 ALHP's and CachyOS's order follows the user's rule. It only orders; every mirror
 that answered stays:
@@ -278,6 +282,19 @@ in a disposable target root and runs the trusted update smoke checks before
 any host package transaction. The proof binds the complete artifact set,
 target packages, source hash and required contract ID. Failed checks, missing
 proofs and mismatches stop the update before the host package transaction.
+
+A tracked recipe's `upstream.json` declares what the updater needs to know of it:
+`gate` (the contract ID its proof must carry), `inputs` (every file of its
+directory but `upstream.json`, the adapter and documents), `jobserver` (`make` or
+`ninja`, the build tool that may join the shared job pool; absent: the build is
+serial) and an optional `build_weight` (heavier recipes are started first). The
+update gate (`link/local-package-gate`) runs the recipe's own `tools/test-NAME.sh`
+and passes `--update-smoke` when that test takes it, so a new recipe needs no
+edit of the gate. A recipe with `"provider": "git"` (`pkgbuilds/gpu-unlock`) is
+not part of the update's transaction: its upstream is a git repository, pinned
+to one commit by `locachy_upstream.prepare_git_candidate`, built by `locachy-build
+--local` on request, and its packages are installed and recorded as local
+packages of that recipe.
 
 | Package | Retained in update smoke | Full checks run separately |
 | --- | --- | --- |

@@ -12,13 +12,19 @@ root=$2
 source=$3
 out=$4
 mode=${5:---update-smoke}
-case "$name" in
-labwc-locachy|libinput|libinput-tools|libmupdf|libpaper) ;;
-*) echo "local-package-gate: no test contract for $name" >&2; exit 1 ;;
-esac
+# A package has a contract when its trusted sources have tools/test-NAME.sh: the
+# recipe's own test (the tracked recipes of pkgbuilds/ each ship one). The name
+# is a plain package name, never a path.
+[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]*$ ]] || { echo "local-package-gate: not a package name: $name" >&2; exit 1; }
 for path in "$root" "$source" "$out"; do
     [[ "$path" = /* ]] && [ -d "$path" ] || exit 1
 done
+[ -f "$source/tools/test-$name.sh" ] && [ ! -L "$source/tools/test-$name.sh" ] ||
+    { echo "local-package-gate: no test contract for $name (tools/test-$name.sh)" >&2; exit 1; }
+# Its update smoke takes the flag when its test says it supports one.
+smoke_flag=
+if grep -q -- --update-smoke "$source/tools/test-$name.sh"; then smoke_flag=--update-smoke; fi
+export smoke_flag
 export root source out name mode
 # Only the compositor regression suite needs a cgroup mount. All other
 # checks run in the same small target-root wrapper without a display.
@@ -31,9 +37,7 @@ if [ "$name" != labwc-locachy ] || [ "$mode" = --update-smoke ]; then
         printf "local-package-gate: %s: starting %s\n" "$name" "${mode#--}"
         TIMEFORMAT="local-package-gate: $name: ${mode#--} elapsed %3R s"
         flags=()
-        case "$name:$mode" in
-            libmupdf:--update-smoke|libpaper:--update-smoke) flags+=("$mode") ;;
-        esac
+        if [ "$mode" = --update-smoke ] && [ -n "$smoke_flag" ]; then flags+=("$smoke_flag"); fi
         time chroot "$root" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 \
             bash "/run/locachy-gate-source/tools/test-$name.sh" /run/locachy-gate-results "${flags[@]}"
     '

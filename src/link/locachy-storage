@@ -1,60 +1,17 @@
 #!/usr/bin/env python3
-"""locachy-storage: CLI for LOCachy native multi-disk storage volumes.
-
-Commands:
-  locachy-storage list-disks [--json] [--include-system] [--root TARGET_ROOT]
-  locachy-storage status [--json] [--root TARGET_ROOT]
-  locachy-storage create --name NAME --mode format|attach|array --role data|shared|compute
-                         [--dev DEV | --devs DEV1,DEV2,...] [--fs ext4|btrfs]
-                         [--raid single|raid0|raid1|raid10] [--encrypt auto|none|luks]
-                         [--passphrase-file PATH] [--keyfile PATH] [--mount-options OPTS]
-                         [--root TARGET_ROOT] [--no-mount] [--no-auto-mount] [--reserve-tail-mib N]
-  locachy-storage set-role NAME data|shared|compute [--root TARGET_ROOT]
-  locachy-storage set-auto NAME on|off [--root TARGET_ROOT]
-  locachy-storage mount NAME [--degraded] [--passphrase-file PATH]
-  locachy-storage umount NAME [--keep-luks]
-  locachy-storage mount-all
-  locachy-storage umount-all
-  locachy-storage remove NAME [--wipe] [--delete-key] [--root TARGET_ROOT]
-  locachy-storage set-compute-storage NAME|none [--root TARGET_ROOT]
-"""
+"""locachy-storage: CLI for LOCachy native multi-disk storage volumes."""
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
-from pathlib import Path
 import sys
 
 sys.dont_write_bytecode = True
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
-
-def _load_storage_module():
-    here = Path(__file__).resolve().parent
-    for directory in (here, Path("/usr/local/lib/locachy")):
-        candidate = directory / "locachy_storage.py"
-        if candidate.is_file():
-            spec = importlib.util.spec_from_file_location("locachy_storage", candidate)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-    sys.exit("locachy-storage: locachy_storage.py is not installed")
-
-
-st = _load_storage_module()
-
-
-def _fmt_bytes(num: int) -> str:
-    val = float(max(0, int(num)))
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if val < 1024.0 or unit == "TiB":
-            if unit == "B":
-                return f"{int(val)} B"
-            return f"{val:.1f} {unit}"
-        val /= 1024.0
-    return f"{int(num)} B"
+import locachy_storage as st  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -88,12 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--root", default=None, help="Target root directory for offline/installer writes")
     sp.add_argument("--no-mount", action="store_true", help="Do not mount after creating")
     sp.add_argument("--no-auto-mount", action="store_true", help="Set auto_mount=false in volumes.json")
-    sp.add_argument(
-        "--reserve-tail-mib",
-        type=int,
-        default=0,
-        help="mode=format only: leave this many MiB unallocated at the end of the disk (Maintenance Windows tail); at least 1 GiB stays for the volume",
-    )
+    sp.add_argument("--reserve-tail-mib", type=int, default=0,
+                    help="mode=format only: leave this many MiB unallocated at the end of the disk")
 
     sp = sub.add_parser("set-role", help="Change volume access role (data, shared, or compute)")
     sp.add_argument("name")
@@ -126,7 +79,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("set-compute-storage", help="Set or clear rc.conf compute_storage volume")
     sp.add_argument("name", help="Volume name (role compute or shared), or 'none' to clear")
     sp.add_argument("--root", default=None)
-
     return p
 
 
@@ -137,22 +89,15 @@ def _print_disks_text(disks: list[dict]) -> None:
     for d in disks:
         state = "available" if d["available_for_format"] else f"in-use ({d['in_use_reason']})"
         tail = d.get("free_tail_bytes")
-        tail_txt = _fmt_bytes(tail) if tail is not None else "unknown"
-        print(
-            f"{d['path']}\t{_fmt_bytes(d['size'])}\t{d.get('tran') or '-'}\t"
-            f"{d.get('model') or '-'}\tserial={d.get('serial') or '-'}\tfree_tail={tail_txt}\t{state}"
-        )
+        tail_txt = lsys.format_bytes(tail) if tail is not None else "unknown"
+        print(f"{d['path']}\t{lsys.format_bytes(d['size'])}\t{d.get('tran') or '-'}\t"
+              f"{d.get('model') or '-'}\tserial={d.get('serial') or '-'}\tfree_tail={tail_txt}\t{state}")
         for p in d.get("partitions", []):
-            if p["managed_volume"]:
-                pstate = f"volume:{p['managed_volume']}"
-            elif p.get("maintenance_windows"):
-                pstate = f"{st.WINMAINT_REASON} (never attached)"
-            else:
-                pstate = "attachable" if p["attachable"] else "unattachable"
-            print(
-                f"  {p['path']}\t{_fmt_bytes(p['size'])}\t{p.get('fstype') or '-'}\t"
-                f"{p.get('label') or '-'}\t{pstate}"
-            )
+            pstate = (f"volume:{p['managed_volume']}" if p["managed_volume"] else
+                      f"{st.WINMAINT_REASON} (never attached)" if p.get("maintenance_windows") else
+                      ("attachable" if p["attachable"] else "unattachable"))
+            print(f"  {p['path']}\t{lsys.format_bytes(p['size'])}\t{p.get('fstype') or '-'}\t"
+                  f"{p.get('label') or '-'}\t{pstate}")
 
 
 def _print_status_text(report: dict) -> None:
@@ -161,135 +106,73 @@ def _print_status_text(report: dict) -> None:
     vols = report.get("volumes", [])
     if not vols:
         print("volumes: none")
-    else:
-        for v in vols:
-            topo = f"btrfs-{v['raid']}" if v["topology"] == "btrfs-array" else v["fs"]
-            mstate = "mounted" if v["mounted"] else "unmounted"
-            usage = v.get("usage") or {}
-            cap = (
-                f"{_fmt_bytes(usage['used_bytes'])} / {_fmt_bytes(usage['total_bytes'])}"
-                if v["mounted"] and usage.get("total_bytes")
-                else "-"
-            )
-            print(
-                f"{v['name']}\t{topo}\trole={v['role']}\tenc={v['encrypt']}\t"
-                f"{mstate}\thealth={v['health']}\tauto={'on' if v['auto_mount'] else 'off'}\t"
-                f"{cap}\t{v['mountpoint']}"
-            )
-            if v.get("error"):
-                print(f"  error: {v['error']}")
-            if v["encrypt"] == "luks" and v.get("keyfile_on_encrypted_root") is False:
-                print("  warning: LUKS keyfile stored on an unencrypted root filesystem")
+        return
+    for v in vols:
+        topo = f"btrfs-{v['raid']}" if v["topology"] == "btrfs-array" else v["fs"]
+        usage = v.get("usage") or {}
+        cap = (f"{lsys.format_bytes(usage['used_bytes'])} / {lsys.format_bytes(usage['total_bytes'])}"
+               if v["mounted"] and usage.get("total_bytes") else "-")
+        print(f"{v['name']}\t{topo}\trole={v['role']}\tenc={v['encrypt']}\t"
+              f"{'mounted' if v['mounted'] else 'unmounted'}\thealth={v['health']}\t"
+              f"auto={'on' if v['auto_mount'] else 'off'}\t{cap}\t{v['mountpoint']}")
+        if v.get("error"):
+            print(f"  error: {v['error']}")
+        if v["encrypt"] == "luks" and v.get("keyfile_on_encrypted_root") is False:
+            print("  warning: LUKS keyfile stored on an unencrypted root filesystem")
+
+
+def _dispatch(args) -> int:
+    cmd = args.cmd
+    if cmd == "list-disks":
+        disks = st.list_disks(root=args.root, include_system=args.include_system)
+        lsys.print_json(disks, sort_keys=False) if args.json else _print_disks_text(disks)
+        return 0
+    if cmd == "status":
+        report = st.status_report(root=args.root)
+        lsys.print_json(report, sort_keys=False) if args.json else _print_status_text(report)
+        return 0
+    if cmd == "create":
+        if args.dev and args.devs:
+            raise st.StorageError("specify either --dev or --devs, not both")
+        if args.dev:
+            devs = [args.dev.strip()]
+        elif args.devs:
+            sep = "+" if ("+" in args.devs and "," not in args.devs) else ","
+            devs = [d.strip() for d in args.devs.split(sep) if d.strip()]
+        else:
+            raise st.StorageError("--dev or --devs is required")
+        res = st.create_volume(
+            name=args.name, mode=args.mode, role=args.role, devs=devs, fs=args.fs, raid=args.raid,
+            encrypt=args.encrypt, passphrase_file=args.passphrase_file, keyfile=args.keyfile,
+            root=args.root, no_mount=args.no_mount, auto_mount=not args.no_auto_mount,
+            mount_options=args.mount_options, reserve_tail_mib=args.reserve_tail_mib,
+        )
+        print(json.dumps(res, sort_keys=False))
+        return 0
+    if cmd in ("mount-all", "umount-all"):
+        res = st.mount_all() if cmd == "mount-all" else st.umount_all()
+        for vname, err in res["errors"].items():
+            print(f"locachy-storage: {cmd}: {vname}: {err}", file=sys.stderr)
+        print(json.dumps(res, sort_keys=False))
+        return 0 if not res["errors"] else 1
+    simple = {
+        "set-role": lambda: st.set_role(args.name, args.role, root=args.root),
+        "set-auto": lambda: st.set_auto_mount(args.name, args.state == "on", root=args.root),
+        "mount": lambda: st.mount_volume(args.name, degraded=args.degraded, passphrase_file=args.passphrase_file),
+        "umount": lambda: st.umount_volume(args.name, close_luks=not args.keep_luks),
+        "remove": lambda: st.remove_volume(args.name, wipe=args.wipe, delete_key=args.delete_key, root=args.root),
+        "set-compute-storage": lambda: st.set_compute_storage(args.name, root=args.root),
+    }
+    res = simple[cmd]()
+    if cmd == "remove" and res.get("keys_kept"):
+        print(f"locachy-storage: preserved keyfile(s): {', '.join(res['keys_kept'])}", file=sys.stderr)
+    print(json.dumps(res, sort_keys=False))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    try:
-        if args.cmd == "list-disks":
-            disks = st.list_disks(root=args.root, include_system=args.include_system)
-            if args.json:
-                print(json.dumps(disks, indent=2, sort_keys=False))
-            else:
-                _print_disks_text(disks)
-            return 0
-
-        if args.cmd == "status":
-            report = st.status_report(root=args.root)
-            if args.json:
-                print(json.dumps(report, indent=2, sort_keys=False))
-            else:
-                _print_status_text(report)
-            return 0
-
-        if args.cmd == "create":
-            devs: list[str] = []
-            if args.dev and args.devs:
-                raise st.StorageError("specify either --dev or --devs, not both")
-            if args.dev:
-                devs = [args.dev.strip()]
-            elif args.devs:
-                sep = "+" if ("+" in args.devs and "," not in args.devs) else ","
-                devs = [d.strip() for d in args.devs.split(sep) if d.strip()]
-            else:
-                raise st.StorageError("--dev or --devs is required")
-            vol = st.create_volume(
-                name=args.name,
-                mode=args.mode,
-                role=args.role,
-                devs=devs,
-                fs=args.fs,
-                raid=args.raid,
-                encrypt=args.encrypt,
-                passphrase_file=args.passphrase_file,
-                keyfile=args.keyfile,
-                root=args.root,
-                no_mount=args.no_mount,
-                auto_mount=not args.no_auto_mount,
-                mount_options=args.mount_options,
-                reserve_tail_mib=args.reserve_tail_mib,
-            )
-            print(json.dumps(vol, sort_keys=False))
-            return 0
-
-        if args.cmd == "set-role":
-            vol = st.set_role(args.name, args.role, root=args.root)
-            print(json.dumps(vol, sort_keys=False))
-            return 0
-
-        if args.cmd == "set-auto":
-            vol = st.set_auto_mount(args.name, args.state == "on", root=args.root)
-            print(json.dumps(vol, sort_keys=False))
-            return 0
-
-        if args.cmd == "mount":
-            res = st.mount_volume(args.name, degraded=args.degraded, passphrase_file=args.passphrase_file)
-            print(json.dumps(res, sort_keys=False))
-            return 0
-
-        if args.cmd == "umount":
-            res = st.umount_volume(args.name, close_luks=not args.keep_luks)
-            print(json.dumps(res, sort_keys=False))
-            return 0
-
-        if args.cmd == "mount-all":
-            res = st.mount_all()
-            for vname, err in res["errors"].items():
-                print(f"locachy-storage: mount-all: {vname}: {err}", file=sys.stderr)
-            print(json.dumps(res, sort_keys=False))
-            return 0 if not res["errors"] else 1
-
-        if args.cmd == "umount-all":
-            res = st.umount_all()
-            for vname, err in res["errors"].items():
-                print(f"locachy-storage: umount-all: {vname}: {err}", file=sys.stderr)
-            print(json.dumps(res, sort_keys=False))
-            return 0 if not res["errors"] else 1
-
-        if args.cmd == "remove":
-            res = st.remove_volume(
-                args.name,
-                wipe=args.wipe,
-                delete_key=args.delete_key,
-                root=args.root,
-            )
-            if res.get("keys_kept"):
-                print(
-                    f"locachy-storage: preserved keyfile(s): {', '.join(res['keys_kept'])}",
-                    file=sys.stderr,
-                )
-            print(json.dumps(res, sort_keys=False))
-            return 0
-
-        if args.cmd == "set-compute-storage":
-            res = st.set_compute_storage(args.name, root=args.root)
-            print(json.dumps(res, sort_keys=False))
-            return 0
-
-    except (st.StorageError, OSError) as exc:
-        print(f"locachy-storage: {exc}", file=sys.stderr)
-        return 1
-    return 0
+    return lsys.run_cli("locachy-storage", _dispatch, build_parser().parse_args(argv),
+                        exc_types=(st.StorageError, OSError))
 
 
 if __name__ == "__main__":

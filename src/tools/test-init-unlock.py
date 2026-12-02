@@ -50,7 +50,8 @@ static void each_block_dev(int (*fn)(const char *)) {
 }
 static int fixture_access(const char *path, int mode) { (void)path; (void)mode; return 0; }
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
-static void load_early_modules(const char *const *mods) { (void)mods; }
+static void dm_control_open(void) {}
+static void boot_coldplug_settle(int ms) { (void)ms; }
 static void ensure_char_node_from_sysfs(const char *dev, const char *sys) { (void)dev; (void)sys; }
 static void measure_phase(const char *phase) { (void)phase; }
 static void say(const char *fmt, ...) { (void)fmt; }

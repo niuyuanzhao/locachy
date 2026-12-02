@@ -32,6 +32,11 @@ class RescueError(Exception):
     pass
 
 
+def failure(error):
+    """A RescueError's own text; any other exception only by type (no child diagnostics)."""
+    return str(error).rstrip(".") if isinstance(error, RescueError) else type(error).__name__
+
+
 def command(argv, secret=None, allowed=(0,)):
     """Never include child diagnostics (or exception repr) in the JSON/logs."""
     try:
@@ -323,34 +328,84 @@ class Storage:
         elif self.data["mode"] == "readwrite":
             raise RescueError("Write repair requires the identified ESP to remain mounted.")
 
+    def mapper_users(self, identity, own_mount):
+        """Why an owned mapper is used outside this instance, or "" if it is not.
+
+        Other mounts of its filesystem (bind mounts included), active swap and
+        stacked holders count; own_mount, the root mount this instance made,
+        does not.
+        """
+        others = [m for m in mounts() if m.get("maj:min") == identity["maj:min"]
+                  and not (own_mount and m.get("id") == own_mount.get("id"))]
+        if others:
+            return "is mounted elsewhere (" + str(len(others)) + " mount(s))"
+        devices = inventory()
+        node = next((n for n in devices.values() if n.get("maj:min") == identity["maj:min"]), None)
+        if node is None:
+            return "is missing from the block device inventory"
+        own = str(self.target) if own_mount else None
+        if any(point and point != own for point in node.get("mountpoints") or []):
+            return "is in use outside Rescue (mounted or active as swap)"
+        if any(n.get("parent") == node["path"] for n in devices.values()):
+            return "is held by another block device"
+        return ""
+
+    def close_preflight(self):
+        """Verify every owned resource before the first change.
+
+        Raises, having touched nothing, when a resource is not owned or is used
+        outside this instance: nested mounts, other mounts of the ESP, other
+        mounts, swap use or holders of an owned mapper.
+        """
+        root_mount = self.checked_mount()  # also refuses nested mounts
+        esp_mount = self.checked_mount("esp_mount")
+        if esp_mount and any(m.get("maj:min") == esp_mount.get("maj:min") and m.get("id") != esp_mount.get("id")
+                             for m in mounts()):
+            raise RescueError("The ESP is also mounted elsewhere; nothing was unmounted or closed.")
+        identities = {}
+        for role in ("swap", "root"):
+            resource = self.data.get(role)
+            # A pending open owns this random name only if it was absent
+            # before this session and its LUKS DM_UUID now matches exactly.
+            identities[role] = self.mapper_identity(resource) if resource else None
+            if identities[role]:
+                reason = self.mapper_users(identities[role], root_mount if role == "root" else None)
+                if reason:
+                    raise RescueError("Owned " + role + " mapper " + reason + "; nothing was unmounted or closed.")
+        return root_mount, esp_mount, identities
+
+    def close_mapper(self, role, identity):
+        if identity:
+            command(["cryptsetup", "close", self.data[role]["name"]])
+        self.data[role] = None
+        self.save()
+
     def close(self):
+        """Undo only what this instance created, in reverse creation order.
+
+        Every check runs before the first change. No force, lazy, recursive or
+        external unmounts and no deferred close: the first failing step raises
+        its own error, and the journal keeps what is not yet undone for a retry.
+        """
         if not self.data:
             return
-        m = self.checked_mount()
-        esp = self.checked_mount("esp_mount")
-        if esp:
+        root_mount, esp_mount, identities = self.close_preflight()
+        # Teardown starts here: after a failure the target reports "closed"
+        # with cleanup pending, never a mode that no longer holds.
+        self.data["mode"] = "closed"
+        self.save()
+        # unlock() opens the root mapper, mounts root, mounts the ESP, then
+        # opens the swap mapper; undo exactly that backwards.
+        self.close_mapper("swap", identities["swap"])
+        if esp_mount:
             command(["umount", "--", str(self.target / "efi")])
         self.data["esp_mount"] = None
         self.save()
-        if m:
-            # No force, lazy, recursive or external unmounts, even on errors.
+        if root_mount:
             command(["umount", "--", str(self.target)])
         self.data["mount"] = None
-        self.data["mode"] = "closed"
         self.save()
-        for role in ("swap", "root"):
-            resource = self.data.get(role)
-            if not resource:
-                continue
-            # A pending open owns this random name only if it was absent
-            # before this session and its LUKS DM_UUID now matches exactly.
-            identity = self.mapper_identity(resource)
-            if identity:
-                if any(m.get("maj:min") == identity["maj:min"] for m in mounts()):
-                    raise RescueError("Owned mapper is mounted elsewhere; left open.")
-                command(["cryptsetup", "close", resource["name"]])
-            self.data[role] = None
-            self.save()
+        self.close_mapper("root", identities["root"])
         self.data = None
         self.save()
 
@@ -540,11 +595,12 @@ class Storage:
             self.data["mode"] = "readonly" if readonly else "readwrite"
             self.save()
             self.verify_mode()
-        except (RescueError, OSError, ValueError, UnicodeError):
+        except (RescueError, OSError, ValueError, UnicodeError) as error:
             try:
                 self.close()
-            except (RescueError, OSError, ValueError, UnicodeError):
-                raise RescueError("Open failed; cleanup is incomplete. Retry close; no external resources were removed.") from None
+            except (RescueError, OSError, ValueError, UnicodeError) as cleanup:
+                raise RescueError("Open failed (" + failure(error) + ") and cleanup is incomplete ("
+                                  + failure(cleanup) + "); retry close. No external resources were removed.") from None
             raise
 
     def enable_repair(self, key, confirm):

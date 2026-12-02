@@ -168,37 +168,35 @@ class Camera(unittest.TestCase):
                 mock.patch.object(cam, "capture_device", side_effect=capture):
             self.assertEqual([d["path"] for d in cam.devices()], ["/dev/video2", "/dev/video128"])
 
-    def test_automatic_uses_emitter_candidates_and_tests_before_saving(self):
-        found = [device("/dev/video0", False), device("/dev/video128")]
-        listing = subprocess.CompletedProcess([], 0, "/dev/video128\n  unit=9 selector=1\n", "")
+    def test_automatic_uses_the_one_infrared_rule_and_tests_before_saving(self):
+        """auto offers what list and ordinary call infrared (capture_device:
+        grey-family formats, Y16 included), and saves nothing itself."""
+        y16 = dict(device("/dev/video128"), formats=["Y16 "])
+        found = [device("/dev/video0", False), y16]
         before = self.config.read_bytes()
-        with mock.patch.object(cam.subprocess, "run", return_value=listing) as run, \
+        with mock.patch.object(cam.subprocess, "run") as run, \
                 mock.patch.object(cam, "probe_frame", return_value=GOOD) as probe, contextlib.redirect_stdout(io.StringIO()):
             selected = cam.automatic(found)
         self.assertEqual(selected["path"], "/dev/video128")
         probe.assert_called_once_with("/dev/video128")
-        self.assertEqual(run.call_args.args[0], [cam.EMITTER, "--grey-devices"])
+        run.assert_not_called()
         self.assertEqual(before, self.config.read_bytes())
+        print("PASS face camera auto: the infrared rule of list and ordinary (a Y16-only camera is offered)", flush=True)
 
     def test_zero_candidates_never_selects_colour_camera(self):
-        with mock.patch.object(cam.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
-                mock.patch.object(cam, "probe_frame") as probe, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(cam, "probe_frame") as probe, contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "no colour fallback"):
                 cam.automatic([device("/dev/video0", False)])
         probe.assert_not_called()
 
     def test_multiple_working_candidates_require_choice(self):
-        listing = subprocess.CompletedProcess([], 0, "/dev/video2\n/dev/video128\n", "")
-        with mock.patch.object(cam.subprocess, "run", return_value=listing), \
-                mock.patch.object(cam, "probe_frame", return_value=GOOD), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(cam, "probe_frame", return_value=GOOD), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "More than one"):
                 cam.automatic([device("/dev/video2"), device("/dev/video128")])
 
     def test_working_configured_candidate_is_preserved(self):
         self.config.write_text("[video]\ndevice_path=/dev/video128\n")
-        listing = subprocess.CompletedProcess([], 0, "/dev/video2\n/dev/video128\n", "")
-        with mock.patch.object(cam.subprocess, "run", return_value=listing), \
-                mock.patch.object(cam, "probe_frame", return_value=GOOD) as probe, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(cam, "probe_frame", return_value=GOOD) as probe, contextlib.redirect_stdout(io.StringIO()):
             result = cam.automatic([device("/dev/video2"), device("/dev/video128")])
         self.assertEqual(result["path"], "/dev/video128")
         probe.assert_called_once_with("/dev/video128")

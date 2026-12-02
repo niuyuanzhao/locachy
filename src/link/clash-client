@@ -33,71 +33,54 @@
 #                     or bridges, as above)
 set -u
 
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "clash-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
 STATE=${LOCACHY_CLASH_STATE:-/var/lib/locachy/clash}
-NS=${LOCACHY_CLASH_NETNS:-locachy-net}
+NS=${LOCACHY_CLASH_NETNS:-$LOCACHY_NETNS_DEFAULT}
 MIHOMO=${LOCACHY_MIHOMO:-/usr/bin/mihomo}
-RC=${LOCACHY_CLASH_RC:-/etc/locachy/rc.conf}
-DEVICE=mihomo
-TABLE=2022 # mihomo's routing table, its group id for the firewall, and its rules
-CLASH_GID=2022
+# Shared numbers (locachy_rc.sh): mihomo's interface, routing table, its group
+# id for the firewall, its rules; under Tor, its port for Tor, the mark of its
+# connections as Tor's front, and of its connections above Tor, which a rule
+# before its own gives the main routes.
+DEVICE=$LOCACHY_CLASH_DEVICE
+TABLE=$LOCACHY_CLASH_TABLE
+CLASH_GID=$LOCACHY_CLASH_GID
 ENFORCE_TABLE="inet locachy-clash"
-RULE=9000
-# Under Tor (tor-enforce has the same numbers): mihomo's port for Tor, the
-# mark of its connections as Tor's front, and of its connections above Tor,
-# which a rule before its own gives the main routes.
-TOR_PORT=7891
-FRONT_MARK=2023
-OVER_TOR_MARK=2024
-OVER_TOR_RULE=8999
+RULE=$LOCACHY_CLASH_RULE
+MIXED_PORT=$LOCACHY_CLASH_PORT
+TOR_PORT=$LOCACHY_CLASH_TOR_PORT
+FRONT_MARK=$LOCACHY_CLASH_FRONT_MARK
+OVER_TOR_MARK=$LOCACHY_CLASH_OVER_TOR_MARK
+OVER_TOR_RULE=$LOCACHY_CLASH_OVER_TOR_RULE
 TOR_GROUP=LOCachy-Tor-front
 
 # Only these top-level sections of a Clash subscription are kept; every other
 # key (ports, controllers, dns, tun, providers, hosts, sniffer) is dropped.
 ALLOW_KEYS="mode proxies proxy-groups rules"
 # Rules before the subscription's: tailscaled itself, the time zone guessed
-# from the address (timezone-client) and network time keep away from proxies.
+# from the address (timezone-client, which runs as root: only root's request to
+# that host, never a container's) and network time keep away from proxies.
 FIRST_RULES="PROCESS-NAME,tailscaled,DIRECT
-DOMAIN,ipinfo.io,DIRECT
+AND,((UID,0),(DOMAIN,$LOCACHY_TIMEZONE_HOST)),DIRECT
 DST-PORT,123,DIRECT"
 
+# The network layers in rc.conf (rc_tor_front none unless Tor is on). When
+# they cannot be read (said), what was read last stays: nothing is restarted
+# on a failed read.
+rc_tor_on=0 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
 read_rc_state() {
-    local line val
-    rc_clash_mode=tun
-    rc_tor_on=0
-    rc_tor_front=none
-    [ -r "$RC" ] || return 0
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line#"${line%%[![:space:]]*}"}
-        case $line in
-        service_tor=*)
-            rc_tor_on=1
-            ;;
-        clash_mode=\"*\"*)
-            val=${line#clash_mode=\"}
-            val=${val%%\"*}
-            [ "$val" = proxy ] && rc_clash_mode=proxy || rc_clash_mode=tun
-            ;;
-        tor_front=\"*\"*)
-            val=${line#tor_front=\"}
-            val=${val%%\"*}
-            case $val in mihomo | bridges) rc_tor_front=$val ;; *) rc_tor_front=none ;; esac
-            ;;
-        esac
-    done <"$RC"
+    locachy_read_network_rc || return 0
     [ "$rc_tor_on" = 1 ] || rc_tor_front=none
-}
-
-mode() {
-    local rc_clash_mode rc_tor_on rc_tor_front
-    read_rc_state
-    echo "$rc_clash_mode"
-}
-
-# Tor's arrangement: none (Tor off), mihomo (its front) or bridges (below it).
-tor() {
-    local rc_clash_mode rc_tor_on rc_tor_front
-    read_rc_state
-    echo "$rc_tor_front"
 }
 
 # The configuration from what the subscription gave (FILE): a Clash
@@ -161,7 +144,7 @@ EOF
     fi
     cat <<EOF
 # ---- LOCachy (clash-client): these keys replace the subscription's ----
-mixed-port: 7890
+mixed-port: $MIXED_PORT
 allow-lan: false
 external-controller: 127.0.0.1:9090
 external-controller-unix: $STATE/controller.sock
@@ -207,7 +190,7 @@ tun:
   iproute2-table-index: $TABLE
   iproute2-rule-index: $RULE
   dns-hijack: ['any:53']
-  route-exclude-address: [100.64.0.0/10, 'fd7a:115c:a1e0::/48']
+  route-exclude-address: [$LOCACHY_TAILNET_V4, '$LOCACHY_TAILNET_V6']
 EOF
         if [ "$tor" != none ] && uid=$(id -u "${LOCACHY_TOR_USER:-tor}" 2>/dev/null); then
             echo "  exclude-uid: [$uid]"
@@ -222,7 +205,7 @@ if [ "${1:-}" = --config ]; then
 fi
 
 in_ns() {
-    ip netns exec "$NS" "$@"
+    locachy_netns_run "$NS" "$@"
 }
 
 enforce_rules() {
@@ -234,8 +217,8 @@ table $ENFORCE_TABLE {
         type filter hook output priority filter; policy drop;
         oifname { "lo", "$DEVICE", "tailscale0" } accept
         fib daddr type local accept
-        ip daddr 100.64.0.0/10 accept
-        ip6 daddr { fd7a:115c:a1e0::/48, fe80::/10 } accept
+        ip daddr $LOCACHY_TAILNET_V4 accept
+        ip6 daddr { $LOCACHY_TAILNET_V6, fe80::/10 } accept
         meta l4proto ipv6-icmp accept
         udp sport 68 udp dport 67 accept
         udp sport 546 udp dport 547 accept
@@ -249,8 +232,7 @@ table $ENFORCE_TABLE {
 EOF
 }
 
-NETWORK=${LOCACHY_NETWORK_HELPER:-$(dirname "$0")/locachy_network.py}
-export LOCACHY_NETWORK_RC=${LOCACHY_NETWORK_RC:-$RC}
+NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
 export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
 POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
 policy() { python3 "$NETWORK" "$@"; }
@@ -258,7 +240,6 @@ sync_enforce() { policy reconcile; }
 
 case "${1:-}" in
 --rules) enforce_rules; exit 0 ;;
---enforce|--unenforce) policy reconcile; exit $? ;;
 esac
 
 # This lifetime lock is NOT the short policy lock. The child inherits it:
@@ -342,23 +323,48 @@ while :; do
         idle_wait 5
         continue
     fi
-    make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$STATE/config.yaml.new"
+    if ! make_config "$STATE/subscription.yaml" "$mode" "$(cat "$STATE/secret")" "$tor" >"$STATE/config.yaml.new"; then
+        rm -f "$STATE/config.yaml.new"
+        echo "clash-client: failed to generate configuration for $mode/$tor; retrying" >&2
+        idle_wait 5
+        continue
+    fi
     if ! in_ns timeout 120 setpriv --regid="$CLASH_GID" --clear-groups --no-new-privs -- \
         "$MIHOMO" -t -d "$STATE" -f "$STATE/config.yaml.new" >"$STATE/test.log" 2>&1; then
-        echo "clash-client: mihomo refuses the configuration (see $STATE/test.log); the last one is kept" >&2
-        if [ ! -s "$STATE/config.yaml" ]; then
+        rm -f "$STATE/config.yaml.new"
+        prev_policy=
+        [ -r "$STATE/config.policy" ] && IFS= read -r prev_policy <"$STATE/config.policy" || true
+        if [ -s "$STATE/config.yaml" ] && [ "$prev_policy" = "$mode:$tor" ]; then
+            echo "clash-client: mihomo refuses the new configuration (see $STATE/test.log); keeping previous $mode/$tor configuration" >&2
+        else
+            echo "clash-client: mihomo refuses the configuration for $mode/$tor (see $STATE/test.log); refusing stale configuration and retrying" >&2
             idle_wait 5
             continue
         fi
     else
-        mv "$STATE/config.yaml.new" "$STATE/config.yaml"
+        if ! mv "$STATE/config.yaml.new" "$STATE/config.yaml"; then
+            rm -f "$STATE/config.yaml.new"
+            echo "clash-client: failed to install $STATE/config.yaml; retrying" >&2
+            idle_wait 5
+            continue
+        fi
+        printf '%s\n' "$mode:$tor" >"$STATE/config.policy.new" &&
+            mv "$STATE/config.policy.new" "$STATE/config.policy" ||
+            rm -f "$STATE/config.policy.new"
     fi
     break
 done
 
 sync_enforce || exit 1
 if [ "$tor" = bridges ] && [ "$mode" = tun ]; then
-    in_ns ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"
+    if ! in_ns ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
+        echo "clash-client: failed to add policy rule $OVER_TOR_RULE in $NS" >&2
+        [ -z "$sub_stamp" ] || rm -f "$sub_stamp"
+        [ "$idle_open" = 0 ] || exec 8<&-
+        release --failed "failed to add policy rule $OVER_TOR_RULE"
+        trap - EXIT
+        exit 1
+    fi
 fi
 # Not through in_ns: in the background, a function is a shell of its own, and
 # $! would be that shell, not mihomo (ip netns exec and setpriv become mihomo).

@@ -6,8 +6,9 @@
  *                [--fixture-pdf PATH] [--fixture-docx PATH]
  *                [--fixture-odt PATH] [--fixture-epub PATH]
  *
- * Generates self-contained fixtures in a temporary directory under
- * $CLAUDE_JOB_DIR/tmp (falling back to $TMPDIR or /tmp):
+ * Generates self-contained fixtures in a temporary directory under $TMPDIR
+ * (or /tmp), searchable by others: run by root, locachy-docscan reads a
+ * root-owned file as nobody, by the file's exact name:
  *   - plain text (UTF-8, BOM, CJK, invalid UTF-8 -> U+FFFD replacement)
  *   - extensionless text (sniff) and binary file (NUL / non-UTF-8 rejection)
  *   - 2 MiB multi-byte UTF-8 text (1 MiB output cap without splitting UTF-8)
@@ -79,29 +80,20 @@ static void cleanup_workdir(void)
 
 static void make_workdir(void)
 {
-    const char *base = getenv("CLAUDE_JOB_DIR");
     char tmpl[PATH_MAX];
-    if (base && *base) {
-        char tmpdir[PATH_MAX];
-        if (snprintf(tmpdir, sizeof tmpdir, "%s/tmp", base) >= (int)sizeof tmpdir) {
-            fprintf(stderr, "test-docscan: CLAUDE_JOB_DIR too long\n");
-            exit(2);
-        }
-        (void)mkdir(tmpdir, 0700);
-        if (snprintf(tmpl, sizeof tmpl, "%s/docscan-test-XXXXXX", tmpdir) >= (int)sizeof tmpl) {
-            fprintf(stderr, "test-docscan: temp path too long\n");
-            exit(2);
-        }
-    } else {
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || !*tmp) tmp = "/tmp";
-        if (snprintf(tmpl, sizeof tmpl, "%s/docscan-test-XXXXXX", tmp) >= (int)sizeof tmpl) {
-            fprintf(stderr, "test-docscan: temp path too long\n");
-            exit(2);
-        }
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    if (snprintf(tmpl, sizeof tmpl, "%s/docscan-test-XXXXXX", tmp) >= (int)sizeof tmpl) {
+        fprintf(stderr, "test-docscan: temp path too long\n");
+        exit(2);
     }
     if (!mkdtemp(tmpl)) {
         fprintf(stderr, "test-docscan: mkdtemp(%s): %s\n", tmpl, strerror(errno));
+        exit(2);
+    }
+    /* Searchable, not listable: as root, locachy-docscan opens these as nobody. */
+    if (chmod(tmpl, 0711) != 0) {
+        fprintf(stderr, "test-docscan: chmod(%s): %s\n", tmpl, strerror(errno));
         exit(2);
     }
     snprintf(workdir, sizeof workdir, "%s", tmpl);

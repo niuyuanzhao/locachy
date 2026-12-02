@@ -25,18 +25,23 @@
 #define C_SLIDER       theme_rgb(THEME_DIM, 0x5A6068)
 enum { LINE_MODIFIED = 1, LINE_SAVED = 2 };
 
-/* The mini-map's colours, cached for a view until its document, size, or scheme changes. */
-static struct minimap_cache {
+/* What a view's mini-map was drawn from, the cache's key: compared whole with
+ * memcmp, so every key is zeroed before its fields are set (no padding noise). */
+struct minimap_key {
     const struct doc *doc;
     unsigned long version;
     size_t total;
     int rows, cols, h, width, light;
     uint64_t folds;
+};
+/* The mini-map's colours, cached for a view until its document, size, or scheme changes. */
+static struct minimap_cache {
+    struct minimap_key key;
     uint32_t *cells;         /* rows x cols, the margin column's included */
     unsigned char *marks;    /* rows: LINE_* of its lines */
 } minimap_cache[MAX_SPACES];
 
-static struct scroll_marks_cache {
+struct scroll_marks_key {
     const struct doc *doc;
     unsigned long version, hl_gen, bm_gen;
     const size_t *hl_ptr;
@@ -44,9 +49,21 @@ static struct scroll_marks_cache {
     uint64_t folds;
     int rows, h, width;
     uint32_t c_text, c_bookmark;
+};
+static struct scroll_marks_cache {
+    struct scroll_marks_key key;
     uint32_t *marks;
     int cap;
 } scroll_marks_cache[MAX_SPACES];
+
+/* Cache wrapped row offsets; never lay out a whole document per scroll event. */
+static struct {
+    const struct doc *doc;
+    unsigned long version;
+    uint64_t folds;
+    int width;
+    size_t *at, capacity;
+} scroll_index[MAX_SPACES];
 
 /* Anchors: line starts in order, each with flags. */
 static size_t anchors_find(const struct anchors *a, size_t at)
@@ -212,14 +229,16 @@ static void marks_moved(struct doc *d, size_t at, size_t removed, size_t inserte
     }
 }
 
-static void scroll_forget(const struct doc *d);
-
 static void marks_free(struct doc *d)
 {
-    scroll_forget(d);
     struct docui *u = ui_of(d);
     for (int s = 0; s < MAX_SPACES; s++) {
-        if (minimap_cache[s].doc == d) minimap_cache[s].doc = NULL;
+        if (scroll_index[s].doc == d) {
+            free(scroll_index[s].at);
+            memset(&scroll_index[s], 0, sizeof scroll_index[s]);
+        }
+        if (scroll_marks_cache[s].key.doc == d) scroll_marks_cache[s].key.doc = NULL;
+        if (minimap_cache[s].key.doc == d) minimap_cache[s].key.doc = NULL;
     }
     anchors_free(&u->bookmarks);
     anchors_free(&u->lines);
@@ -417,28 +436,6 @@ static int scroll_cols(int s, const struct tab *t)
     return n > r.w / 4 ? r.w / 4 : n;
 }
 
-/* Cache wrapped row offsets; never lay out a whole document per scroll event. */
-static struct {
-    const struct doc *doc;
-    unsigned long version;
-    uint64_t folds;
-    int width;
-    size_t *at, capacity;
-} scroll_index[MAX_SPACES];
-
-static void scroll_forget(const struct doc *d)
-{
-    for (int s = 0; s < MAX_SPACES; s++) {
-        if (scroll_index[s].doc == d) {
-            free(scroll_index[s].at);
-            memset(&scroll_index[s], 0, sizeof scroll_index[s]);
-        }
-        if (scroll_marks_cache[s].doc == d) {
-            scroll_marks_cache[s].doc = NULL;
-        }
-    }
-}
-
 static int scroll_line_rows(const struct tab *t, int width, size_t line)
 {
     const struct buffer *b = &t->doc->buf;
@@ -453,16 +450,24 @@ static int scroll_line_rows(const struct tab *t, int width, size_t line)
     return line_rows(t, width, line);
 }
 
-static const size_t *scroll_offsets(int s, struct tab *t, int width)
+/* The hidden lines, hashed: caches made with other folds are stale. */
+static uint64_t scroll_fold_hash(const struct edit_folding *f)
 {
-    typeof(scroll_index[0]) *c = &scroll_index[s];
-    const struct edit_folding *f = fold_sync(t);
     size_t hidden = f && f->live ? f->nhidden : 0;
     uint64_t folds = 0;
     for (size_t i = 0; i < hidden; i++) {
         folds = (folds ^ f->hidden[i].first) * UINT64_C(1099511628211);
         folds = (folds ^ f->hidden[i].last) * UINT64_C(1099511628211);
     }
+    return folds;
+}
+
+static const size_t *scroll_offsets(int s, struct tab *t, int width)
+{
+    typeof(scroll_index[0]) *c = &scroll_index[s];
+    const struct edit_folding *f = fold_sync(t);
+    size_t hidden = f && f->live ? f->nhidden : 0;
+    uint64_t folds = scroll_fold_hash(f);
     size_t n = t->doc->buf.lines;
     unsigned long version = ui_of(t->doc)->version;
     if (c->doc == t->doc && c->version == version && c->width == width && c->folds == folds) return c->at;
@@ -597,6 +602,24 @@ static void minimap_lines(const struct scroll_geom *g, int row, size_t *first, s
     *count = b > a ? b - a : 1;
 }
 
+/* The key of view s's mini-map as drawn at geometry g (read at draw time and
+ * again when the colours are stored: the same values). */
+static struct minimap_key minimap_key_of(int s, struct tab *t, const struct scroll_geom *g)
+{
+    struct minimap_key k;
+    memset(&k, 0, sizeof k);
+    k.doc = t->doc;
+    k.version = ui_of(t->doc)->version;
+    k.total = g->total;
+    k.rows = g->doc_rows;
+    k.cols = g->w;
+    k.h = g->h;
+    k.width = g->width;
+    k.light = theme_is_light();
+    k.folds = g->width ? scroll_index[s].folds : 0;
+    return k;
+}
+
 static void minimap_build(int s, struct tab *t, const struct scroll_geom *g, struct minimap_cache *c)
 {
     struct doc *d = t->doc;
@@ -682,20 +705,9 @@ static void minimap_build(int s, struct tab *t, const struct scroll_geom *g, str
     }
     free(c->cells);
     free(c->marks);
-    *c = (struct minimap_cache){ d, u->version, g->total, rows, g->w, g->h, g->width,
-                                 theme_is_light(), g->width ? scroll_index[s].folds : 0, out, marks };
-}
-
-static uint64_t scroll_fold_hash(const struct tab *t)
-{
-    const struct edit_folding *f = fold_sync(t);
-    size_t hidden = f && f->live ? f->nhidden : 0;
-    uint64_t folds = 0;
-    for (size_t i = 0; i < hidden; i++) {
-        folds = (folds ^ f->hidden[i].first) * UINT64_C(1099511628211);
-        folds = (folds ^ f->hidden[i].last) * UINT64_C(1099511628211);
-    }
-    return folds;
+    c->key = minimap_key_of(s, t, g);
+    c->cells = out;
+    c->marks = marks;
 }
 
 /* The rows of the marks (bookmarks; Find All's and Replace All's matches as
@@ -725,16 +737,24 @@ static const uint32_t *scroll_marks_cached(int s, struct tab *t, const struct sc
 {
     if (rows <= 0) return NULL;
     struct scroll_marks_cache *mc = &scroll_marks_cache[s];
-    struct doc *d = t->doc;
-    struct docui *u = ui_of(d);
-    uint64_t folds = g->width ? scroll_index[s].folds : scroll_fold_hash(t);
-    uint32_t c_text = C_TEXT, c_bm = C_BOOKMARK;
-    if (mc->doc == d && mc->version == u->version && mc->hl_gen == u->hl_gen && mc->bm_gen == u->bm_gen &&
-        mc->hl_ptr == u->hl && mc->nhl == u->nhl && mc->nbookmarks == u->bookmarks.n &&
-        mc->total == g->total && mc->folds == folds && mc->rows == rows && mc->h == g->h &&
-        mc->width == g->width && mc->c_text == c_text && mc->c_bookmark == c_bm && mc->marks) {
-        return mc->marks;
-    }
+    struct docui *u = ui_of(t->doc);
+    struct scroll_marks_key key;
+    memset(&key, 0, sizeof key); /* compared whole, as struct minimap_key */
+    key.doc = t->doc;
+    key.version = u->version;
+    key.hl_gen = u->hl_gen;
+    key.bm_gen = u->bm_gen;
+    key.hl_ptr = u->hl;
+    key.nhl = u->nhl;
+    key.nbookmarks = u->bookmarks.n;
+    key.total = g->total;
+    key.folds = g->width ? scroll_index[s].folds : scroll_fold_hash(fold_sync(t));
+    key.rows = rows;
+    key.h = g->h;
+    key.width = g->width;
+    key.c_text = C_TEXT;
+    key.c_bookmark = C_BOOKMARK;
+    if (mc->marks && memcmp(&mc->key, &key, sizeof key) == 0) return mc->marks;
     if (rows > mc->cap) {
         uint32_t *buf = realloc(mc->marks, (size_t)rows * sizeof *buf);
         if (!buf) return NULL;
@@ -742,20 +762,7 @@ static const uint32_t *scroll_marks_cached(int s, struct tab *t, const struct sc
         mc->cap = rows;
     }
     scroll_marks(t, g, rows, mc->marks);
-    mc->doc = d;
-    mc->version = u->version;
-    mc->hl_gen = u->hl_gen;
-    mc->bm_gen = u->bm_gen;
-    mc->hl_ptr = u->hl;
-    mc->nhl = u->nhl;
-    mc->nbookmarks = u->bookmarks.n;
-    mc->total = g->total;
-    mc->folds = folds;
-    mc->rows = rows;
-    mc->h = g->h;
-    mc->width = g->width;
-    mc->c_text = c_text;
-    mc->c_bookmark = c_bm;
+    mc->key = key;
     return mc->marks;
 }
 
@@ -768,25 +775,17 @@ static void draw_scrollbar(int s, struct tab *t)
         const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, g.h) : NULL;
         for (int r = 0; r < g.h; r++) {
             int on = r >= g.slider_a && r < g.slider_b;
-            uint32_t bg = on ? C_SLIDER : C_GROOVE;
-            if (mark && mark[r] && !on) {
-                screen_fill(g.x, g.y + r, 1, 1, mark[r]);
-            } else if (mark && mark[r]) {
-                screen_fill(g.x, g.y + r, 1, 1, bg);
-                screen_text(g.x, g.y + r, "-", mark[r], bg);
-            } else {
-                screen_fill(g.x, g.y + r, 1, 1, bg);
-            }
+            uint32_t bg = on ? C_SLIDER : C_GROOVE, m = mark ? mark[r] : 0;
+            /* A mark fills its cell of the groove; on the slider it is a "-". */
+            screen_fill(g.x, g.y + r, 1, 1, m && !on ? m : bg);
+            if (m && on) screen_text(g.x, g.y + r, "-", m, bg);
         }
         ui_hit(g.x, g.y, g.w, g.h, HIT_SCROLL + s);
         return;
     }
     struct minimap_cache *c = &minimap_cache[s];
-    if (c->doc != t->doc || c->version != ui_of(t->doc)->version || c->total != g.total || c->rows != g.doc_rows ||
-        c->cols != g.w || c->h != g.h || c->width != g.width || c->light != theme_is_light() ||
-        (g.width && c->folds != scroll_index[s].folds) || !c->cells) {
-        minimap_build(s, t, &g, c);
-    }
+    struct minimap_key key = minimap_key_of(s, t, &g);
+    if (!c->cells || memcmp(&c->key, &key, sizeof key) != 0) minimap_build(s, t, &g, c);
     const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, g.doc_rows) : NULL;
     uint32_t slider = colour_mix(C_BG, C_FOCUS, 50); /* the slider: the highlight colour, alpha 50 */
     for (int r = 0; r < g.h; r++) {

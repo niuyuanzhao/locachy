@@ -3,7 +3,11 @@
  * clock moves on while "asleep", the monotonic one does not; the wake alarm
  * is a timerfd double that is readable once the boot-time clock reaches it;
  * the lid is an EVIOCGSW double; batteries and connectors are files in a
- * scratch directory (test-suspend-hibernate DIR). */
+ * scratch directory (test-suspend-hibernate DIR). Which connector is the
+ * built-in panel is the library's monitor_internal; its rc.conf is DIR's
+ * (none): the build compiles base/rc.c with -DRC_CONF=DIR/rc.conf. Process
+ * 1's log (say) is read back: its stand-in takes a test_ name, so the base
+ * library linked beside it keeps its own. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -74,6 +78,7 @@ static char root[1024], supply_root[1200];
 #define reboot fixture_reboot
 #define swapoff fixture_swapoff
 #define mount fixture_mount
+#define say test_say
 #define main init_main
 #include "../init/init.c"
 #undef main
@@ -127,8 +132,6 @@ void say(const char *fmt, ...)
         log_text[n + 1] = '\0';
     }
 }
-void screen_flush(void) {}
-int monitor_internal(const char *name) { return !strncmp(name, "eDP", 3); }
 
 static void file_text(const char *suffix, const char *text)
 {
@@ -328,6 +331,12 @@ static int near(double a, double b) { return a - b < 0.01 && b - a < 0.01; }
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    size_t dir_len = strlen(argv[1]);
+    if (strncmp(RC_CONF, argv[1], dir_len) != 0 || strcmp(RC_CONF + dir_len, "/rc.conf") != 0) {
+        printf("FAIL suspend-hibernate: build it with base/rc.c and -DRC_CONF='\"%s/rc.conf\"' (it has %s)\n",
+               argv[1], RC_CONF);
+        return 1;
+    }
     snprintf(root, sizeof root, "%s", argv[1]);
     assert(mkdir(root, 0700) == 0);
     directory("drm"); directory("drm/card0-HDMI-A-1"); directory("stats");

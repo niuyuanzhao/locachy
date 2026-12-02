@@ -8,7 +8,7 @@
  * enables the PDF journal and standard MuPDF JavaScript form validation, and
  * must be its sole editor. Serialize calls with rendering on that context.
  * Drop/reload cached renderer pages after edits/undo/redo (revision changes).
- * The caller remains responsible for opening files as uid 1000 and for sandboxing
+ * The caller remains responsible for opening files as VIEW_USER and for sandboxing
  * document actions; no application/document event callback is installed here.
  */
 #ifndef LOCACHY_VIEW_PDF_H
@@ -48,15 +48,15 @@ typedef struct {
  * contents/author, color/opacity/width/flags and type-specific geometry. Use
  * view_pdf_default_annotation() for defaults. FreeText = Okular typewriter;
  * Text = popup note, Square/Circle = rectangle/ellipse, Squiggly = squiggle.
- * Stamps use standard PDF icon names or a supplied fz_image. */
+ * Stamps use standard PDF icon names. */
 enum {
     VIEW_PDF_CONTENTS = 1u << 0, VIEW_PDF_AUTHOR = 1u << 1,
     VIEW_PDF_COLOR = 1u << 2, VIEW_PDF_OPACITY = 1u << 3,
     VIEW_PDF_WIDTH = 1u << 4, VIEW_PDF_FLAGS = 1u << 5,
     VIEW_PDF_GEOMETRY = 1u << 6, VIEW_PDF_ICON = 1u << 7,
-    VIEW_PDF_TEXT_STYLE = 1u << 8, VIEW_PDF_STAMP_IMAGE = 1u << 9
+    VIEW_PDF_TEXT_STYLE = 1u << 8
 };
-#define VIEW_PDF_ALL ((1u << 10) - 1)
+#define VIEW_PDF_ALL ((1u << 9) - 1)
 typedef struct {
     enum pdf_annot_type type;
     fz_rect rect;
@@ -73,7 +73,6 @@ typedef struct {
     fz_point line[2];
     const char *font; /* Standard MuPDF PDF font name, default Helv. */
     float font_size;
-    fz_image *stamp_image; /* Borrowed; NULL retains a standard stamp. */
 } view_pdf_annotation_spec;
 
 typedef struct { char *label, *value; } view_pdf_option;
@@ -89,18 +88,16 @@ typedef struct {
 } view_pdf_widget;
 typedef struct { view_pdf_widget *items; int count; } view_pdf_widgets;
 
-/* The standard libmupdf package has the verifier interface but no verifier
- * factory/PKCS7 implementation. NULL verifier reports UNAVAILABLE, never OKAY.
- * A caller with a mature MuPDF-compatible backend may pass its borrowed verifier;
- * then pdf_check_* and pdf_signature_get_signatory perform verification.
- * Name/reason/location/date are PDF metadata, NOT authenticated signer identity.
- * A digest result describes the opened file's signed revision, not unsaved edits.
- */
+/* The standard libmupdf package has no signature verifier (no PKCS7
+ * implementation): nothing is verified. A signed field's digest and
+ * certificate are UNAVAILABLE, never OKAY; an unsigned one's are
+ * PDF_SIGNATURE_ERROR_NOT_SIGNED. Name/reason/location/date are PDF metadata,
+ * NOT authenticated signer identity. */
 #define VIEW_PDF_SIGNATURE_UNAVAILABLE (-1)
 #define VIEW_PDF_SIGNATURE_FAILED (-2)
 typedef struct {
     view_pdf_id id; /* page == -1 for non-visible signature fields. */
-    char *field, *name, *reason, *location, *date, *signatory, *error;
+    char *field, *name, *reason, *location, *date, *error;
     int signed_value, digest_status, certificate_status;
     int document_modified; /* Session has unsaved edits. */
     /* MuPDF pdf_validate_signature result, NOT cryptographic verification:
@@ -140,11 +137,11 @@ void view_pdf_drop_widgets(fz_context *ctx, view_pdf_widgets *list);
  * Multi-selection with validation/keystroke JS is explicitly unsupported by
  * MuPDF's array setter and rejected here rather than bypassing those events. */
 void view_pdf_set_widget(view_pdf *pdf, view_pdf_id id, int count, const char *const *values);
-view_pdf_signatures view_pdf_list_signatures(view_pdf *pdf, pdf_pkcs7_verifier *verifier);
+view_pdf_signatures view_pdf_list_signatures(view_pdf *pdf);
 void view_pdf_drop_signatures(fz_context *ctx, view_pdf_signatures *list);
 
 enum { VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION = 1u << 0 };
-/* Save and Save As share this API. Must run as real/effective uid 1000 (root
+/* Save and Save As share this API. Must run as real/effective uid VIEW_USER (root
  * refused); no privilege changes. Existing targets must be writable regular
  * files; symlink targets are resolved. A sibling mkstemp, fsync, compare-before-
  * rename and atomic rename keep the original intact on pre-commit failures.

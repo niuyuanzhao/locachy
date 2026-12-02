@@ -1,5 +1,10 @@
 /* The control channel between process 1 and its programs (see internal.h),
- * and the calls programs make through it (base.h). */
+ * and the calls programs make through it (base.h) that need the screen, the
+ * keys or the pointer: what process 1 gives and takes back (control_service),
+ * the requests that wait for its answer, the owner session. Its descriptor,
+ * messages, power requests and listening sockets need none of them
+ * (control-io.c), nor do the app states (app-state.c): a program using only
+ * those links none of this. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -8,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <limits.h>
@@ -19,9 +25,6 @@
 #include "wayland-backend.h"
 #include "tty-backend.h"
 
-#ifndef MSG_CMSG_CLOEXEC
-#define MSG_CMSG_CLOEXEC 0
-#endif
 /* A separate restricted owner channel: never the display's privileged
  * control descriptor, and never given to a network worker. */
 static int session = -2, session_allowed, session_cancelled, session_blanked;
@@ -78,8 +81,10 @@ int base_session_input_allowed(void)
 }
 
 /* Bounded requests: unsolicited revocations are processed before replies.
- * A request never retries after a possible side effect. */
-static int session_ask(const char *verb, int value)
+ * A request never retries after a possible side effect. When ok_out is
+ * non-NULL, the reply's integer code is stored in *ok_out and 0 is returned
+ * on a matching epoch; when NULL, 0 requires ok != 0. */
+static int session_ask(const char *verb, int value, int *ok_out)
 {
     int fd = base_session_fd();
     if (fd < 0) return -1;
@@ -88,6 +93,7 @@ static int session_ask(const char *verb, int value)
     unsigned long long id = ++session_request, epoch = session_epoch;
     char text[160];
     int len = snprintf(text, sizeof text, "%s %llu %llu %d", verb, id, epoch, value);
+    if (len < 0 || (size_t)len >= sizeof text) return -1;
     if (send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) != len) return -1;
     struct timespec start, current;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -106,15 +112,22 @@ static int session_ask(const char *verb, int value)
         unsigned long long got, got_epoch;
         int ok, end = 0;
         if (sscanf(text, "result %llu %llu %d%n", &got, &got_epoch, &ok, &end) == 3 &&
-            !text[end] && got == id) return ok && got_epoch == epoch && session_epoch == epoch ? 0 : -1;
+            !text[end] && got == id) {
+            if (got_epoch != epoch || session_epoch != epoch) return -1;
+            if (ok_out) {
+                *ok_out = ok;
+                return 0;
+            }
+            return ok ? 0 : -1;
+        }
     }
 }
 
 int base_session_input_cancelled(void)
 {
-    if (session_blanked && (!base_screen_power || base_screen_power(1) != 0)) return -1;
+    if (session_blanked && base_screen_power(1) != 0) return -1;
     session_blanked = 0;
-    if (session_ask("cancelled", 0) != 0) return -1;
+    if (session_ask("cancelled", 0, NULL) != 0) return -1;
     session_cancelled = 1;
     return 0;
 }
@@ -122,13 +135,13 @@ int base_session_input_cancelled(void)
 int base_sleep_inhibit(int enabled)
 {
     if (enabled && !base_session_input_allowed()) return -1;
-    return session_ask("inhibit", !!enabled);
+    return session_ask("inhibit", !!enabled, NULL);
 }
 
 int base_display_power(int on)
 {
     if (!on && !base_session_input_allowed()) return -1;
-    if (session_ask("display", !!on) != 0 || !base_screen_power) return -1;
+    if (session_ask("display", !!on, NULL) != 0) return -1;
     if (base_screen_power(!!on) != 0) return -1;
     session_blanked = !on;
     return 0;
@@ -155,34 +168,9 @@ int base_session_caps(int desired)
     int fd = base_session_fd();
     if (fd >= 0) {
         if (desired >= 0 && !base_session_input_allowed()) return -1;
-        base_session_service();
-        if (session < 0) return -1;
-        unsigned long long id = ++session_request, epoch = session_epoch;
-        char text[160];
-        int len = snprintf(text, sizeof text, "caps %llu %llu %d", id, epoch, desired);
-        if (send(fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT) != len) return -1;
-        struct timespec start, current;
-        clock_gettime(CLOCK_MONOTONIC, &start);
-        for (;;) {
-            clock_gettime(CLOCK_MONOTONIC, &current);
-            long left = 1000 - (current.tv_sec - start.tv_sec) * 1000 -
-                        (current.tv_nsec - start.tv_nsec) / 1000000;
-            if (left <= 0) return -1;
-            struct pollfd p = { .fd = fd, .events = POLLIN };
-            if (poll(&p, 1, (int)left) < 0 && errno == EINTR) continue;
-            if (!(p.revents & POLLIN)) return -1;
-            ssize_t n = recv(fd, text, sizeof text - 1, MSG_DONTWAIT);
-            if (n <= 0) return -1;
-            text[n] = 0;
-            if (strncmp(text, "policy ", 7) == 0) { session_policy(text); continue; }
-            unsigned long long got, got_epoch;
-            int ok, end = 0;
-            if (sscanf(text, "result %llu %llu %d%n", &got, &got_epoch, &ok, &end) == 3 &&
-                !text[end] && got == id) {
-                if (got_epoch != epoch || session_epoch != epoch) return -1;
-                return ok == 1 ? 0 : ok == 2 ? 1 : -1;
-            }
-        }
+        int ok = 0;
+        if (session_ask("caps", desired, &ok) != 0) return -1;
+        return ok == 1 ? 0 : ok == 2 ? 1 : -1;
     }
     if (control_fd() >= 0) {
         if (desired >= 0) {
@@ -195,99 +183,14 @@ int base_session_caps(int desired)
     return -1;
 }
 
-static int ctl = -2; /* -2: $LOCACHY_CONTROL not read yet */
 static int shown;    /* a "take" arrived that key_get has not reported */
-
-int control_fd(void)
-{
-    if (ctl == -2) {
-        const char *s = getenv("LOCACHY_CONTROL");
-        ctl = s != NULL ? atoi(s) : -1;
-        /* Keep it from children this program may start (a shell in term, the
-         * shared display's compositor and its clients): the descriptor, and
-         * the name, as a child would find another descriptor at that number
-         * (its own Wayland connection) and break it with a control message. */
-        unsetenv("LOCACHY_CONTROL");
-        if (ctl >= 0) {
-            fcntl(ctl, F_SETFD, FD_CLOEXEC);
-        }
-    }
-    return ctl;
-}
-
-int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds)
-{
-    char space[CMSG_SPACE(sizeof(int) * CONTROL_MAX_FDS)] = { 0 };
-    struct iovec iov = { .iov_base = (void *)msg, .iov_len = len };
-    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
-
-    if (nfds > 0) {
-        m.msg_control = space;
-        m.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
-        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
-        memcpy(CMSG_DATA(c), fds, sizeof(int) * (size_t)nfds);
-    }
-    return sendmsg(sock, &m, MSG_NOSIGNAL) < 0 ? -1 : 0;
-}
-
-int control_send_fields(int sock, const char *const *fields)
-{
-    char msg[CONTROL_MAX];
-    size_t len = 0;
-
-    for (; *fields != NULL; fields++) {
-        size_t n = strlen(*fields) + 1;
-        if (len + n > sizeof msg) {
-            return -1;
-        }
-        memcpy(msg + len, *fields, n);
-        len += n;
-    }
-    return control_send(sock, msg, len ? len - 1 : 0, NULL, 0);
-}
-
-int control_recv(int sock, char *msg, size_t size, int *fds, int *nfds)
-{
-    char space[CMSG_SPACE(sizeof(int) * CONTROL_MAX_FDS)];
-    struct iovec iov = { .iov_base = msg, .iov_len = size - 1 };
-    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1,
-                        .msg_control = space, .msg_controllen = sizeof space };
-
-    *nfds = 0;
-    ssize_t n = recvmsg(sock, &m, MSG_CMSG_CLOEXEC);
-    if (n < 0) {
-        return -1;
-    }
-    msg[n] = '\0';
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c != NULL; c = CMSG_NXTHDR(&m, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-            int k = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-            memcpy(fds + *nfds, CMSG_DATA(c), sizeof(int) * (size_t)k);
-            *nfds += k;
-        }
-    }
-    return (int)n;
-}
-
-int control_fields(char *msg, int len, char **fields, int max)
-{
-    int n = 0;
-
-    for (int i = 0; i < len && n < max; i += (int)strlen(msg + i) + 1) {
-        fields[n++] = msg + i;
-    }
-    return n;
-}
 
 int control_service(char *other, size_t size, int *len)
 {
     char msg[CONTROL_MAX];
     int fds[CONTROL_MAX_FDS], n;
 
-    int got = control_fd() < 0 ? 0 : control_recv(ctl, msg, sizeof msg, fds, &n);
+    int got = control_fd() < 0 ? 0 : control_recv(control_fd(), msg, sizeof msg, fds, &n);
     if (got <= 0) {
         return 0;
     }
@@ -324,7 +227,7 @@ int control_service(char *other, size_t size, int *len)
                    strcmp(msg, "pointer-left") == 0)) {
         char *fields[1 + 5 * 8];
         int count = control_fields(msg, got, fields, (int)(sizeof fields / sizeof fields[0]));
-        if (strcmp(msg, "screens") == 0 && screen_desk) {
+        if (strcmp(msg, "screens") == 0) {
             screen_desk(fields + 1, count - 1); /* before a take: where its screens are */
         } else if (strcmp(msg, "pointer-enter") == 0 && count == 3) {
             pointer_came(atoi(fields[1]), atoi(fields[2]));
@@ -340,7 +243,7 @@ int control_service(char *other, size_t size, int *len)
         screen_release();
         keys_release();
         pointer_release();
-        control_send(ctl, "released", 8, NULL, 0);
+        control_send(control_fd(), "released", 8, NULL, 0);
         return 1;
     }
     if (other != NULL && (size_t)got < size) {
@@ -378,7 +281,7 @@ static int ask(const char *verb, char *const argv[], const char *const *want,
         out[n] = argv[n - 1];
     }
     out[n] = NULL;
-    if (control_fd() < 0 || control_send_fields(ctl, out) < 0) {
+    if (control_fd() < 0 || control_send_fields(control_fd(), out) < 0) {
         return 0;
     }
     for (;;) {
@@ -479,20 +382,7 @@ void base_apps(char *buf, size_t size)
     }
 }
 
-int base_app_action(const char *action, const char *name, char *why, size_t size)
-{
-    static const char *const want[] = { "app-result", NULL };
-    char msg[CONTROL_MAX], *fields[4];
-    char *argv[] = { (char *)action, (char *)name, NULL };
-    int n = ask("app", argv, want, msg, sizeof msg, fields, 4);
-
-    if (size > 0) {
-        snprintf(why, size, "%s", n == 4 ? fields[3] : "container control unavailable");
-    }
-    return n == 4 && strcmp(fields[1], "ok") == 0 ? 0 : -1;
-}
-
-static int app_open_verb(const char *verb, const char *name, const char *target, char *why, size_t size)
+static int app_control_request(const char *verb, const char *name, const char *target, char *why, size_t size)
 {
     static const char *const want[] = { "app-result", NULL };
     char msg[CONTROL_MAX], *fields[4];
@@ -505,18 +395,22 @@ static int app_open_verb(const char *verb, const char *name, const char *target,
     return n == 4 && strcmp(fields[1], "ok") == 0 ? 0 : -1;
 }
 
+int base_app_action(const char *action, const char *name, char *why, size_t size)
+{
+    return app_control_request(action, name, NULL, why, size);
+}
+
 int base_app_open(const char *name, const char *target, char *why, size_t size)
 {
-    return app_open_verb("open", name, target, why, size);
+    return app_control_request("open", name, target, why, size);
 }
 
 int base_app_open_own_tor(const char *name, const char *target, char *why, size_t size)
 {
-    return app_open_verb("open-own-tor", name, target, why, size);
+    return app_control_request("open-own-tor", name, target, why, size);
 }
 
-/* Published by open.c for programs. Process 1 does not link open.c (make.sh),
- * so this is weak: process 1 never calls open_in_home. */
+/* Optional, HOOK_OPEN in tools/base-library.sh: weak, as process 1 links no open.c. */
 __attribute__((weak)) int open_request_publish(const char *with, const char *target);
 
 int open_in_home(const char *with, const char *target)
@@ -589,57 +483,7 @@ int open_in_home(const char *with, const char *target)
         return -1;
     }
     if (control_fd() >= 0) {
-        control_send_fields(ctl, home);
+        control_send_fields(control_fd(), home);
     }
     return 0;
-}
-
-static void tty_power_action(const char *cmd, const char *name, int sig)
-{
-    if (tty_backend_close) tty_backend_close();
-    if (geteuid() != 0) {
-        execl(cmd, name, (char *)NULL);
-        fprintf(stderr, "%s: exec %s: %s\n", name, cmd, strerror(errno));
-        _exit(127);
-    }
-    fprintf(stderr, "%s: requested (if a system job is running, init waits for it to finish).\n", name);
-    fflush(stderr);
-    if (kill(1, sig) < 0) {
-        fprintf(stderr, "%s: signal init: %s\n", name, strerror(errno));
-        _exit(1);
-    }
-    _exit(0);
-}
-
-/* Whether a restart or power-off request can reach process 1 or a terminal session
- * (over SSH, the session's own sudo runs the helper). */
-int base_power_ready(void)
-{
-    return control_fd() >= 0 || (tty_backend_active && tty_backend_active());
-}
-
-/* With neither, nothing is sent and the call returns: a window has no way to reach
- * process 1, and the caller says so before asking. */
-void base_reboot(void)
-{
-    static const char *const msg[] = { "reboot", NULL };
-
-    if (control_fd() >= 0) {
-        control_send_fields(ctl, msg);
-        pause();
-    } else if (tty_backend_active && tty_backend_active()) {
-        tty_power_action("/usr/local/bin/reboot", "reboot", SIGTERM);
-    }
-}
-
-void base_poweroff(void)
-{
-    static const char *const msg[] = { "poweroff", NULL };
-
-    if (control_fd() >= 0) {
-        control_send_fields(ctl, msg);
-        pause();
-    } else if (tty_backend_active && tty_backend_active()) {
-        tty_power_action("/usr/local/bin/poweroff", "poweroff", SIGUSR2);
-    }
 }

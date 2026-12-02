@@ -7,6 +7,19 @@
 #include "base.h"
 #include <sys/stat.h>
 
+/* The head of every key a transport keeps queued (keys.c's evdev keys,
+ * wayland-backend.c's window keys): the key, the modifiers held at it, its
+ * evdev code and whether it is a repeat. keys_purge_repeats (keys.c): the
+ * repeats of code dropped from a ring of cap items of size bytes, each
+ * starting with this, len of them from head, the others' order kept; the
+ * new length (a key's release ends its queued repeats). */
+struct key_queued {
+    int key, mods;
+    uint32_t code;
+    uint8_t repeat;
+};
+int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint32_t code);
+
 /* Device nodes can reuse a path (and device number) after disconnecting.
  * A still-open inode identifies the old device, including across SCM_RIGHTS. */
 static inline int input_same(int a, int b)
@@ -82,13 +95,13 @@ void screen_release(void);
  * pointer's pixels) on the desktop and back: 0, or -1 without a place.
  * Whether a desktop point is on a screen another program has. The output the
  * pointer is on (-1: none), framed green when there are several screens. */
-__attribute__((weak)) void screen_desk(char *const *fields, int n);
-__attribute__((weak)) int screen_desk_count(void);
-__attribute__((weak)) int screen_to_desk(int x, int y, int *gx, int *gy);
-__attribute__((weak)) int screen_from_desk(int gx, int gy, int *x, int *y);
-__attribute__((weak)) int screen_desk_foreign(int gx, int gy);
-__attribute__((weak)) void screen_hover(int output);
-__attribute__((weak)) int screen_output_cell_at(int output, int lx, int ly, int *col, int *row);
+void screen_desk(char *const *fields, int n);
+int screen_desk_count(void);
+int screen_to_desk(int x, int y, int *gx, int *gy);
+int screen_from_desk(int gx, int gy, int *x, int *y);
+int screen_desk_foreign(int gx, int gy);
+void screen_hover(int output);
+int screen_output_cell_at(int output, int lx, int ly, int *col, int *row);
 
 /* The screen, process 1 side: lend outputs to a program as a DRM lease
  * (returns the lease fd, -1 on error): all those not lent (screen_lend), or
@@ -101,7 +114,7 @@ int screen_places(struct screen_output *out, int max);
 int screen_drop_master(uint32_t lessee);
 /* Process 1's idle power: the DRM lessor can still change connector DPMS
  * during direct leases. Never use this while the compositor owns master. */
-int screen_idle_power(int on) __attribute__((weak));
+int screen_idle_power(int on);
 /* -1: lease/master not reclaimed; 0: reclaimed and scanout restored;
  * 1: master reclaimed but stale scanout needs screen_refresh, not a kill. */
 int screen_take_back(uint32_t lessee);
@@ -141,6 +154,7 @@ void keys_take_back(const int *fds, int n);
 int modules_start(const char *root);
 int modules_fd(void);
 int modules_event(void); /* MODULES_DISPLAY | MODULES_POWER: what the events drained were */
+int modules_input_changed(void); /* the events modules_event drained touched an input device */
 #define MODULES_DISPLAY 1  /* a DRM topology change (not a lease, not a replay) */
 #define MODULES_POWER 2    /* a power_supply add, change or remove */
 

@@ -18,11 +18,14 @@ if [[ -e "$OUT" ]]; then
     exit 2
 fi
 mkdir -p "$OUT"
-CC=${CC:-musl-gcc}
-"$CC" -static -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-    -Wl,--gc-sections -I "$SOURCE/base/include" -idirafter /usr/include \
-    "$SOURCE/tools/test-screen-vkms.c" "$SOURCE/base/ui.c" "$SOURCE/base/panel.c" \
-    "$SOURCE/base/status.c" "$SOURCE/base/rc.c" -o "$OUT/init"
+# A static process 1, as make.sh builds init: the musl base library
+# (tools/base-library.sh) with the kernel's UAPI headers, without the C
+# library's own (musl brings its own).
+src=$SOURCE
+. "$SOURCE/tools/base-library.sh"
+base_musl_for_tests "$OUT/base-musl"
+# shellcheck disable=SC2086
+$BASE_TEST_MUSL_CC "$SOURCE/tools/test-screen-vkms.c" $BASE_TEST_MUSL_LINK -o "$OUT/init"
 case "$MODULE" in
     *.zst) zstd -d -q -c "$MODULE" > "$OUT/vkms.ko" ;;
     *.ko) cp "$MODULE" "$OUT/vkms.ko" ;;

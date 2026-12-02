@@ -17,7 +17,6 @@ optionally bind-projected into ~/Drives/<name> depending on its role:
 from __future__ import annotations
 
 import ctypes
-import datetime
 import errno
 import fcntl
 import json
@@ -35,6 +34,11 @@ import time
 from typing import Any
 
 sys.dont_write_bytecode = True
+# Its sibling helper modules (link/locachy_*.py) first, wherever this module was loaded from.
+if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 SCHEMA_VERSION = 1
 
@@ -44,6 +48,8 @@ DEFAULT_STORAGE_ROOT = "/srv/storage"
 DEFAULT_RC_CONF = "/etc/locachy/rc.conf"
 DEFAULT_COMPUTE_BASE = "/var/lib/locachy/compute"
 DEFAULT_WINMAINT_STATE = "/var/lib/locachy/winmaint/state.json"
+DEFAULT_DRIVES_DISKS = "/run/locachy/drives-disks"
+DEFAULT_DRIVES_BIN = "/usr/local/lib/locachy/drives"
 DEFAULT_USER_UID = 1000
 
 SYS_BLOCK_DIR = "/sys/class/block"
@@ -56,6 +62,10 @@ RUN_CRYPTSETUP_DIR = "/run/cryptsetup"
 # its triplet by them), and the reason a disk holding them is never formatted.
 WINMAINT_PART_LABELS = ("LOCACHY_WIN_ESP", "LOCACHY_WIN_MSR", "LOCACHY_WIN_C")
 WINMAINT_REASON = "Maintenance Windows"
+# A disk with any other mount, active swap, or a holder (LVM, md, dm-crypt,
+# any non-partition child) on it is in use: never formatted, though not a
+# system disk.
+IN_USE_PREFIX = "in use: "
 
 VOLUME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 MAPPER_NAME_RE = re.compile(r"^locachy-vol-[a-z0-9][a-z0-9._-]{0,31}-[0-9]{1,3}$")
@@ -91,23 +101,16 @@ MS_STRICTATIME = 1 << 24
 MNT_DETACH = 2
 UMOUNT_NOFOLLOW = 8
 
-# Protected mount points whose backing physical disks may never be formatted or
-# claimed as new volumes.
-SYSTEM_MOUNT_PREFIXES = (
-    "/",
-    "/efi",
-    "/boot",
-    "/run/archiso",
-    "/run/initramfs",
-)
-
 
 class StorageError(RuntimeError):
     """Raised on invalid storage configuration, policy violation, or OS failure."""
 
 
-def _utc_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+class MissingMembersError(StorageError):
+    """Raised when one or more backing member devices are absent during mount."""
+
+
+_utc_now = lsys.utc_now
 
 
 def _abs_env(name: str, default: str) -> Path:
@@ -161,11 +164,26 @@ def rc_conf_path(root: str | os.PathLike[str] | None = None) -> Path:
 def winmaint_part_uuids(root: str | os.PathLike[str] | None = None) -> set[str]:
     """PARTUUIDs of the Maintenance Windows partitions locachy-winmaint recorded for this
     system (or for TARGET_ROOT) in its state.json; none without one."""
+    state_path = _target_subpath(root, DEFAULT_WINMAINT_STATE)
     try:
-        state = json.loads(_target_subpath(root, DEFAULT_WINMAINT_STATE).read_text(encoding="utf-8"))
-        parts = state.get("partitions") or {}
+        raw = state_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        print(f"locachy-storage: warning: cannot read {state_path}: {exc}", file=sys.stderr)
+        return set()
+    try:
+        state = json.loads(raw)
+        if not isinstance(state, dict):
+            raise ValueError("top-level JSON value must be an object")
+        parts = state.get("partitions")
+        if parts is None:
+            parts = {}
+        if not isinstance(parts, dict):
+            raise ValueError("'partitions' must be a JSON object")
         return {str(p["part_guid"]).lower() for p in parts.values() if isinstance(p, dict) and p.get("part_guid")}
-    except (OSError, ValueError, AttributeError):
+    except (ValueError, TypeError, AttributeError) as exc:
+        print(f"locachy-storage: warning: corrupt winmaint state {state_path}: {exc}", file=sys.stderr)
         return set()
 
 
@@ -215,14 +233,14 @@ def _primary_user_uid_gid() -> tuple[int, int]:
 
 
 def _fsync_dir(path: Path) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return
+    """Make the directory's entries durable. Only a filesystem that cannot sync a
+    directory (EINVAL, EROFS) is tolerated; any other failure is raised."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EROFS):
+            raise
     finally:
         os.close(fd)
 
@@ -505,16 +523,14 @@ def volume_drives_path(name: str, root: str | os.PathLike[str] | None = None) ->
 # ---- rc.conf helpers ----
 
 def read_rc_value(key: str, root: str | os.PathLike[str] | None = None) -> str:
+    """KEY from rc.conf layered over its machine profile (locachy_config.read_rc).
+    An unreadable rc.conf is an error, never an empty value (fail closed)."""
     path = rc_conf_path(root=root)
-    if not path.is_file():
-        return ""
-    found = ""
-    pat = re.compile(rf'^[ \t]*{re.escape(key)}="([^"\n]*)"')
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        m = pat.match(line)
-        if m:
-            found = m.group(1)
-    return found
+    machine_dir = _target_subpath(root, locachy_config.MACHINES_DIR)
+    try:
+        return locachy_config.read_rc(path, machine_dir=machine_dir).get(key, "")
+    except OSError as exc:
+        raise StorageError(f"cannot read {path}: {exc}") from exc
 
 
 def write_rc_value(key: str, value: str | None, root: str | os.PathLike[str] | None = None) -> None:
@@ -523,21 +539,13 @@ def write_rc_value(key: str, value: str | None, root: str | os.PathLike[str] | N
     if value is not None and any(ch in value for ch in ('"', "\n", "\r", "\x00")):
         raise StorageError(f"invalid rc.conf value for {key}: {value!r}")
     path = rc_conf_path(root=root)
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
-    pat = re.compile(rf"^[ \t]*{re.escape(key)}=")
-    out: list[str] = []
-    replaced = False
-    for line in lines:
-        if pat.match(line):
-            if value is not None and not replaced:
-                out.append(f'{key}="{value}"')
-                replaced = True
-            continue
-        out.append(line)
-    if value is not None and not replaced:
-        out.append(f'{key}="{value}"')
-    text = ("\n".join(out) + ("\n" if out else "")).encode("utf-8")
-    _atomic_write_bytes(path, text, mode=0o644)
+    if value is None and not path.parent.is_dir():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        locachy_config.update(path, [(key, value)])
+    except (OSError, ValueError) as exc:
+        raise StorageError(f"failed to update {path}: {exc}") from exc
 
 
 # ---- Block device discovery & UUID/PARTUUID resolution ----
@@ -797,6 +805,33 @@ def root_is_encrypted(blockdevices: list[dict[str, Any]] | None = None) -> bool:
     return False
 
 
+def busy_nodes(node: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Everything that keeps NODE or a part of it in use, in tree order, as
+    (path, kind, detail). kind "mount": detail is the mount point ("[SWAP]" for
+    swap). kind "holder": detail is the holder's type (lvm, crypt, raid1, ...).
+
+    This is the one in-use rule, shared by the storage volumes and by
+    locachy-install: a mount point on the node or anywhere below it, or a
+    holder below it that is not a partition.
+    """
+    found: list[tuple[str, str, str]] = []
+
+    def _walk(item: dict[str, Any]) -> None:
+        path = str(item.get("path") or item.get("name") or "")
+        mps = item.get("mountpoints") or ([item.get("mountpoint")] if item.get("mountpoint") else [])
+        for mp in mps:
+            if mp:
+                found.append((path, "mount", str(mp)))
+        for child in item.get("children") or []:
+            kind = str(child.get("type") or "")
+            if kind not in ("disk", "part"):
+                found.append((str(child.get("path") or child.get("name") or ""), "holder", kind))
+            _walk(child)
+
+    _walk(node)
+    return found
+
+
 def _disk_system_reasons(
     tree: list[dict[str, Any]],
     volumes: list[dict[str, Any]],
@@ -826,17 +861,7 @@ def _disk_system_reasons(
         if msg not in lst:
             lst.append(msg)
 
-    def _inspect(node: dict[str, Any], top_disk: str) -> None:
-        mps = node.get("mountpoints") or ([node.get("mountpoint")] if node.get("mountpoint") else [])
-        for mp in mps:
-            if not mp:
-                continue
-            if mp == "[SWAP]":
-                _add(top_disk, "active swap")
-            elif mp in ("/", "/efi", "/boot"):
-                _add(top_disk, f"system mount {mp}")
-            elif mp.startswith("/run/archiso") or mp.startswith("/run/initramfs"):
-                _add(top_disk, f"live medium {mp}")
+    def _mark(node: dict[str, Any], top_disk: str) -> None:
         pu = str(node.get("partuuid") or "").lower()
         uu = str(node.get("uuid") or "").lower()
         if pu and pu in managed_part_uuids:
@@ -848,32 +873,118 @@ def _disk_system_reasons(
         if is_winmaint_partition(node, winmaint_uuids):
             _add(top_disk, WINMAINT_REASON)
         for child in node.get("children") or []:
-            _inspect(child, top_disk)
+            _mark(child, top_disk)
 
     for dev in tree:
         if dev.get("type") != "disk":
             continue
         dpath = str(dev.get("path") or dev.get("name") or "")
-        _inspect(dev, dpath)
+        # In use: any mount or non-partition holder (busy_nodes). The mount points
+        # below only choose the label: a system disk is hidden from the list.
+        for path, kind, detail in busy_nodes(dev):
+            if kind == "holder":
+                _add(dpath, f"{IN_USE_PREFIX}held by {detail} {path}".rstrip())
+            elif detail == "[SWAP]":
+                _add(dpath, "active swap")
+            elif detail in ("/", "/efi", "/boot"):
+                _add(dpath, f"system mount {detail}")
+            elif detail.startswith(("/run/archiso", "/run/initramfs")):
+                _add(dpath, f"live medium {detail}")
+            else:
+                _add(dpath, f"{IN_USE_PREFIX}mounted at {detail}")
+        _mark(dev, dpath)
     return reasons
 
 
-def _is_candidate_disk(dev: dict[str, Any]) -> bool:
+def _describe_busy(item: tuple[str, str, str]) -> str:
+    """An in-use item as an error reads it: "mounted at X", "active swap", "held by TYPE PATH"."""
+    path, kind, detail = item
+    if kind == "holder":
+        return f"held by {detail} {path}".rstrip()
+    return "active swap" if detail == "[SWAP]" else f"mounted at {detail}"
+
+
+def _parse_drives_kinds(text: str) -> dict[str, tuple[str, int]]:
+    """Parse drives.c's NAME\\tKIND[\\tDISKSEQ] classification lines."""
+    out: dict[str, tuple[str, int]] = {}
+    for line in text.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            continue
+        seq = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+        out[parts[0]] = (parts[1], seq)
+    return out
+
+
+def _read_sysfs_diskseq(kname: str) -> int | None:
+    try:
+        raw = (Path(SYS_BLOCK_DIR) / kname / "diskseq").read_text(encoding="utf-8").strip()
+        return int(raw) if raw.isdigit() else None
+    except OSError:
+        return None
+
+
+def _drives_disk_kinds(knames: list[str], *, live: bool) -> dict[str, str]:
+    """Read drives.c's per-disk verdict (system vs usb/firewire/removable/esata/sd).
+
+    Uses /run/locachy/drives-disks published by service_drives, verifying diskseq
+    on live systems so a hotplug reuse never reads a stale entry. For disks not
+    covered there, invokes `drives --classify` so there is one classifier.
+    """
+    env_state = os.environ.get("LOCACHY_DRIVES_DISKS", "").strip()
+    state_path = env_state if env_state else (DEFAULT_DRIVES_DISKS if live else "")
+    verdicts: dict[str, str] = {}
+    if state_path:
+        try:
+            published = _parse_drives_kinds(Path(state_path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            published = {}
+        for kname in knames:
+            entry = published.get(kname)
+            if entry is None:
+                continue
+            kind, seq = entry
+            if live and seq > 0:
+                cur_seq = _read_sysfs_diskseq(kname)
+                if cur_seq is not None and cur_seq != seq:
+                    continue
+            verdicts[kname] = kind
+
+    missing = [k for k in knames if k and k not in verdicts]
+    env_bin = os.environ.get("LOCACHY_DRIVES_BIN", "").strip()
+    drives_bin = env_bin if env_bin else (DEFAULT_DRIVES_BIN if live else "")
+    if missing and drives_bin and os.access(drives_bin, os.X_OK):
+        try:
+            proc = _run([drives_bin, "--classify", *missing], check=False, timeout=10)
+            if proc.returncode == 0:
+                for kname, (kind, _) in _parse_drives_kinds(proc.stdout.decode("utf-8", errors="replace")).items():
+                    verdicts[kname] = kind
+        except StorageError:
+            pass
+    return verdicts
+
+
+def _is_candidate_disk(dev: dict[str, Any], drives_kinds: dict[str, str] | None = None) -> bool:
     if dev.get("type") != "disk":
         return False
     path = str(dev.get("path") or "")
-    base = os.path.basename(path)
+    base = str(dev.get("kname") or os.path.basename(path))
     if base.startswith(("loop", "ram", "zram", "sr", "fd", "dm-", "md")):
+        return False
+    if base.startswith("mmcblk") and ("boot" in base or "rpmb" in base):
         return False
     size = int(dev.get("size") or 0)
     if size <= 0:
         return False
-    # Exclude removable USB/SD media (managed by drives.c); allow internal nvme/sata/sas/virtio/scsi.
+    # Authoritative classification from drives.c (published state or --classify).
+    if drives_kinds is not None and base in drives_kinds:
+        return drives_kinds[base] == "system"
+    # Fallback only when neither drives-disks nor drives binary is available.
     rm = dev.get("rm")
     if rm in (True, 1, "1"):
         return False
     tran = str(dev.get("tran") or "").lower()
-    if tran in ("usb", "mmc"):
+    if tran in ("usb", "sbp2", "firewire", "mmc"):
         return False
     return True
 
@@ -885,10 +996,17 @@ def list_disks(
     include_system: bool = False,
 ) -> list[dict[str, Any]]:
     """List internal block disks with partitions, system-use status, and managed state."""
+    live = blockdevices is None and not os.environ.get("LOCACHY_STORAGE_LSBLK_JSON", "").strip()
     tree = blockdevices if blockdevices is not None else probe_lsblk()
     cfg = load_config(root=root)
     winmaint_uuids = winmaint_part_uuids(root)
     sys_reasons = _disk_system_reasons(tree, cfg["volumes"], winmaint_uuids)
+    disk_knames = [
+        str(d.get("kname") or os.path.basename(str(d.get("path") or "")))
+        for d in tree
+        if d.get("type") == "disk"
+    ]
+    drives_kinds = _drives_disk_kinds(disk_knames, live=live)
     managed_parts: dict[str, str] = {}
     managed_uuids: dict[str, str] = {}
     for vol in cfg["volumes"]:
@@ -902,11 +1020,11 @@ def list_disks(
 
     out: list[dict[str, Any]] = []
     for dev in tree:
-        if not _is_candidate_disk(dev):
+        if not _is_candidate_disk(dev, drives_kinds):
             continue
         dpath = str(dev.get("path") or "")
         reasons = list(sys_reasons.get(dpath, []))
-        is_system = any(not r.startswith("volume:") and r != WINMAINT_REASON for r in reasons)
+        is_system = any(not r.startswith(("volume:", IN_USE_PREFIX)) and r != WINMAINT_REASON for r in reasons)
         managed_by = sorted({r.split(":", 1)[1] for r in reasons if r.startswith("volume:")})
         if is_system and not include_system:
             continue
@@ -933,7 +1051,7 @@ def list_disks(
                     "attachable": (
                         not is_system
                         and not mvol
-                        and not mps
+                        and not busy_nodes(child)
                         and not winmaint
                         and str(child.get("fstype") or "") in (*VALID_FS, "crypto_LUKS")
                     ),
@@ -1468,7 +1586,7 @@ def mount_volume(
     if missing and not (vol["topology"] == "btrfs-array" and degraded and present):
         missing_ids = ", ".join(m["luks_uuid"] or m["part_uuid"] or f"#{m['index']}" for m in missing)
         hint = " (pass --degraded explicitly to mount a degraded btrfs array)" if vol["topology"] == "btrfs-array" and present else ""
-        raise StorageError(f"volume {name!r}: missing {len(missing)}/{len(resolved)} member(s): {missing_ids}{hint}")
+        raise MissingMembersError(f"volume {name!r}: missing {len(missing)}/{len(resolved)} member(s): {missing_ids}{hint}")
 
     dev_paths: list[str] = []
     newly_opened: list[str] = []
@@ -1562,11 +1680,11 @@ def mount_all() -> dict[str, Any]:
                 mount_volume(vname)
                 errors.pop(vname, None)
                 mounted.append(vname)
+            except MissingMembersError as exc:
+                errors[vname] = str(exc)
+                next_pending.append(vname)
             except Exception as exc:
-                msg = str(exc)
-                errors[vname] = msg
-                if "missing " in msg and "member(s)" in msg:
-                    next_pending.append(vname)
+                errors[vname] = str(exc)
         pending = next_pending
     return {"mounted": mounted, "skipped": skipped, "errors": errors}
 
@@ -1587,9 +1705,7 @@ def umount_all() -> dict[str, Any]:
 
 # ---- Partitioning, formatting, attachment, creation ----
 
-def _partition_path(disk: str, part_num: int = 1) -> str:
-    sep = "p" if re.search(r"[0-9]$", disk) else ""
-    return f"{disk}{sep}{part_num}"
+_partition_path = lsys.partition_path
 
 
 def _blkid_value(dev: str, tag: str) -> str:
@@ -1669,9 +1785,13 @@ def _ensure_safe_target_disks(
                     f"refusing to attach {canonical}: it is or holds a Maintenance Windows partition (locachy-winmaint)"
                 )
             # Allow attaching an unrelated partition on a non-system disk only; refuse system disks & already-managed members.
-            non_vol_reasons = [r for r in reasons if not r.startswith("volume:") and r != WINMAINT_REASON]
+            non_vol_reasons = [r for r in reasons
+                               if not r.startswith(("volume:", IN_USE_PREFIX)) and r != WINMAINT_REASON]
             if non_vol_reasons:
                 raise StorageError(f"refusing to attach partition on system disk {top_disk}: {', '.join(non_vol_reasons)}")
+            busy = busy_nodes(node)
+            if busy:
+                raise StorageError(f"refusing to attach {canonical}: {_describe_busy(busy[0])}")
             # Check if this specific partition is already registered in any volume.
             pu = str(node.get("partuuid") or "").lower()
             uu = str(node.get("uuid") or "").lower()
@@ -2159,12 +2279,14 @@ def create_volume(
             raise
 
         # Close opened mappers when building into an offline install target or --no-mount.
+        # A mapper that will not close is an error: the volume is registered, and the
+        # caller must know a member is still open.
         if no_mount or is_target_install:
             for mapper in opened_mappers:
                 try:
                     _close_luks_member(mapper)
-                except StorageError:
-                    pass
+                except StorageError as exc:
+                    raise StorageError(f"LUKS mapper {mapper} did not close: {exc}") from exc
     finally:
         _unlock_fd(lock_fd)
 
@@ -2232,18 +2354,23 @@ def set_auto_mount(name: str, enabled: bool, *, root: str | os.PathLike[str] | N
 
 def set_compute_storage(name: str, *, root: str | os.PathLike[str] | None = None) -> dict[str, str]:
     """Configure compute_storage in rc.conf, enforcing role in ('compute', 'shared')."""
-    if name in ("", "none", "off"):
-        write_rc_value("compute_storage", None, root=root)
-        return {"compute_storage": ""}
-    vol = get_volume(name, root=root)
-    if vol is None:
-        raise StorageError(f"volume not found: {name}")
-    if vol["role"] not in ("compute", "shared"):
-        raise StorageError(
-            f"volume {name!r} has role={vol['role']!r}; compute_storage requires role 'compute' or 'shared'"
-        )
-    write_rc_value("compute_storage", name, root=root)
-    return {"compute_storage": name}
+    vfile = volumes_file_path(root=root)
+    lock_fd = _lock_volumes(vfile)
+    try:
+        if name in ("", "none", "off"):
+            write_rc_value("compute_storage", None, root=root)
+            return {"compute_storage": ""}
+        vol = get_volume(name, root=root)
+        if vol is None:
+            raise StorageError(f"volume not found: {name}")
+        if vol["role"] not in ("compute", "shared"):
+            raise StorageError(
+                f"volume {name!r} has role={vol['role']!r}; compute_storage requires role 'compute' or 'shared'"
+            )
+        write_rc_value("compute_storage", name, root=root)
+        return {"compute_storage": name}
+    finally:
+        _unlock_fd(lock_fd)
 
 
 def remove_volume(
@@ -2338,22 +2465,82 @@ def _statvfs_usage(path: Path) -> dict[str, int]:
         return {"total_bytes": 0, "used_bytes": 0, "avail_bytes": 0}
 
 
-def _btrfs_device_stats(mp: Path) -> dict[str, Any] | None:
-    if not shutil.which("btrfs"):
+def _parse_btrfs_stats_json(raw: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(raw)
+    except ValueError:
         return None
-    proc = _run(["btrfs", "device", "stats", str(mp)], check=False, timeout=15)
-    if proc.returncode != 0:
+    if not isinstance(data, dict):
+        return None
+    entries = data.get("device-stats")
+    if not isinstance(entries, list) or not entries:
         return None
     stats: dict[str, dict[str, int]] = {}
     total_errors = 0
-    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+    counter_keys = (
+        "write_io_errs",
+        "read_io_errs",
+        "flush_io_errs",
+        "corruption_errs",
+        "generation_errs",
+    )
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        dev = str(entry.get("device") or entry.get("devid") or "")
+        if not dev:
+            return None
+        counters: dict[str, int] = {}
+        for key in counter_keys:
+            val = entry.get(key)
+            if val is None:
+                continue
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                return None
+            counters[key] = num
+            total_errors += num
+        if not counters:
+            return None
+        stats[dev] = counters
+    return {"devices": stats, "total_errors": total_errors}
+
+
+def _parse_btrfs_stats_text(raw: str) -> dict[str, Any] | None:
+    stats: dict[str, dict[str, int]] = {}
+    total_errors = 0
+    for line in raw.splitlines():
         m = re.match(r"^\[([^\]]+)\]\.([A-Za-z0-9_]+)\s+([0-9]+)\s*$", line.strip())
         if not m:
             continue
         dev, counter, raw_val = m.group(1), m.group(2), int(m.group(3))
         stats.setdefault(dev, {})[counter] = raw_val
         total_errors += raw_val
+    if not stats:
+        return None
     return {"devices": stats, "total_errors": total_errors}
+
+
+def _btrfs_device_stats(mp: Path) -> dict[str, Any] | None:
+    if not shutil.which("btrfs"):
+        return None
+    try:
+        proc = _run(["btrfs", "--format", "json", "device", "stats", str(mp)], check=False, timeout=15)
+    except StorageError:
+        return None
+    if proc.returncode == 0:
+        parsed = _parse_btrfs_stats_json(proc.stdout.decode("utf-8", errors="replace"))
+        if parsed is not None:
+            return parsed
+    # Fall back to text output when older btrfs-progs rejects --format json or emits non-JSON.
+    try:
+        proc = _run(["btrfs", "device", "stats", str(mp)], check=False, timeout=15)
+    except StorageError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_btrfs_stats_text(proc.stdout.decode("utf-8", errors="replace"))
 
 
 def status_report(
@@ -2405,8 +2592,13 @@ def status_report(
 
         usage = _statvfs_usage(mp) if mounted else {"total_bytes": 0, "used_bytes": 0, "avail_bytes": 0}
         btrfs_stats = _btrfs_device_stats(mp) if (mounted and vol["fs"] == "btrfs") else None
-        if btrfs_stats and btrfs_stats.get("total_errors", 0) > 0 and health == "healthy":
-            health = "io-errors"
+        if mounted and vol["fs"] == "btrfs":
+            if btrfs_stats is None:
+                if health == "healthy":
+                    health = "unknown"
+                print(f"locachy-storage: warning: failed to probe btrfs device stats for {name} ({mp})", file=sys.stderr)
+            elif btrfs_stats.get("total_errors", 0) > 0 and health == "healthy":
+                health = "io-errors"
 
         vol_reports.append(
             {

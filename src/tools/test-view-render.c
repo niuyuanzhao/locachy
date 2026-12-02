@@ -24,6 +24,7 @@
 #include <limits.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1313,6 +1314,10 @@ static void refuses(const char *what, int uid, int nnp, int netns, const char *e
         dup2(err[1], 2);
         dup2(sv[1], 3);
         if (netns && unshare(CLONE_NEWNET) < 0) _exit(126);
+        /* As root, base's say logs to the kernel log (/dev/kmsg) when it can:
+         * without it the refusal reaches this pipe, stderr, as view sees it. */
+        if (!uid && (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+                     mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=755") < 0)) _exit(126);
         if (uid && (setgroups(0, NULL) < 0 || setgid(1000) < 0 || setuid(1000) < 0)) _exit(126);
         if (nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) _exit(126);
         execl(renderer, "view-render", (char *)NULL);
@@ -1621,8 +1626,8 @@ static void test_gallery(void)
     check(r.status == 0 && r.pages == 5 && !strcmp(names, "a.jpg B.jpg c.png d.dng e.png"),
           "gallery: its own images, by name as KIO sorts (%d pages: %s; %s)", r.pages, names, r.text);
     r = open_names(sample("gallery"), VIEW_SORT_NAME, names, sizeof names);
-    check(r.status == 0 && !strcmp(names, "B.jpg a.jpg c.png d.dng e.png sub/s.png"),
-          "gallery as a comic book: Okular's order, a folder down too (%s)", names);
+    check(r.status == 0 && !strcmp(names, "a.jpg B.jpg c.png d.dng e.png sub/s.png"),
+          "gallery as a comic book: natural, case-insensitive (base's natural_cmp, as Okular's collator), a folder down too (%s)", names);
     r = open_names(sample("gallery"), VIEW_GALLERY | VIEW_SORT_DATE, names, sizeof names);
     check(r.status == 0 && !strcmp(names, "B.jpg c.png a.jpg d.dng e.png"),
           "gallery by date: JPEG EXIF 2019, a file of 2020, 2021, DNG 2022, PNG eXIf 2023 (%s)", names);

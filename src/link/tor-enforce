@@ -3,13 +3,13 @@
 # the locachy-net namespace, where everything that goes out runs: nftables
 # rules every process there goes through, as Tails enforces Tor
 # (tails.net/contribute/design/Tor_enforcement, its ferm.conf and torrc).
-#   tor-enforce load FRONT   load them for Tor's front FRONT (mihomo or
-#                            bridges; anything else: Tor itself gets nothing),
-#                            in place of those there are, in one transaction
-#   tor-enforce lan          the local networks again, after they changed
-#   tor-enforce remove       take them away: Tor is off
+# Its table is loaded and removed only by locachy_network.py (set, reconcile),
+# in one fail-closed transition with Clash's:
+#   tor-enforce rules FRONT  the table for Tor's front FRONT (mihomo or
+#                            bridges; anything else: Tor itself gets nothing)
+#   tor-enforce lan-locked   the local networks again, under policy.lock
+#                            (locachy_network.py lan, which tor-client runs)
 #   tor-enforce loaded       0 if they are loaded
-#   tor-enforce rules FRONT  what load would load (the tests)
 # The rules, for IPv4 (IPv6 goes nowhere but loopback):
 #   - the tor user's connections: with bridges, TCP anywhere and DNS
 #     (lyrebird's WebTunnel finds its host); via mihomo, only mihomo's port for
@@ -38,19 +38,32 @@
 # switch). Root in locachy-net could change them, as root could on Tails.
 set -u
 
-NS=${LOCACHY_TOR_NETNS:-locachy-net}
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "tor-enforce: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
+NS=${LOCACHY_TOR_NETNS:-$LOCACHY_NETNS_DEFAULT}
 TOR_USER=${LOCACHY_TOR_USER:-tor}
 TABLE="inet locachy-tor"
-TRANS_PORT=9040
-DNS_PORT=5353
-SOCKS_PORT=9050        # on 127.0.0.1 (tor-client)
-MIHOMO_PORT=7890       # mihomo's own (clash-client)
-MIHOMO_TOR_PORT=7891   # its port for Tor (clash-client)
-MIHOMO_FRONT_MARK=2023 # its connections as Tor's front (clash-client)
-TUN=mihomo             # its TUN (clash-client)
+# Shared numbers (locachy_rc.sh), as tor-client and clash-client use them.
+TRANS_PORT=$LOCACHY_TOR_TRANS_PORT
+DNS_PORT=$LOCACHY_TOR_DNS_PORT
+SOCKS_PORT=$LOCACHY_TOR_SOCKS_PORT          # on 127.0.0.1 (tor-client)
+MIHOMO_PORT=$LOCACHY_CLASH_PORT             # mihomo's own (clash-client)
+MIHOMO_TOR_PORT=$LOCACHY_CLASH_TOR_PORT     # its port for Tor (clash-client)
+MIHOMO_FRONT_MARK=$LOCACHY_CLASH_FRONT_MARK # its connections as Tor's front (clash-client)
+TUN=$LOCACHY_CLASH_DEVICE                   # its TUN (clash-client)
 
 in_ns() {
-    ip netns exec "$NS" "$@"
+    locachy_netns_run "$NS" "$@"
 }
 
 # Private or link-local IPv4 CIDR (RFC 1918, RFC 6598, RFC 3927) only: a rogue
@@ -251,12 +264,6 @@ lan-locked)
     { echo "flush set $TABLE lan"; [ -z "$elements" ] || echo "add element $TABLE lan { $elements }"; } |
         in_ns nft -f -
     ;;
-load|lan|remove)
-    # Compatibility entries reconcile the CURRENT combined policy. Never let
-    # an old daemon's captured front or delayed remove erase its replacement.
-    export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
-    exec python3 "${LOCACHY_NETWORK_HELPER:-$(dirname "$0")/locachy_network.py}" reconcile
-    ;;
 loaded)
     [ -e "/run/netns/$NS" ] && in_ns nft list table $TABLE >/dev/null 2>&1
     ;;
@@ -265,7 +272,9 @@ rules)
     rules "$2"
     ;;
 *)
-    echo "usage: tor-enforce load FRONT | lan | remove | loaded | rules FRONT" >&2
+    # Loading and removing the table is locachy_network.py's (set, reconcile),
+    # one fail-closed transition with Clash's table; never done here.
+    echo "usage: tor-enforce loaded | rules FRONT | lan-locked | app-load NAME CGROUP | app-remove NAME" >&2
     exit 2
     ;;
 esac

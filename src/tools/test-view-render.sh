@@ -557,18 +557,40 @@ int main(int argc, char **argv)
     return failures ? 1 : 0;
 }
 EOF
+# The base library (tools/base-library.sh), as make.sh links every program.
+. "$src/tools/base-library.sh"
+base_for_tests "$dir/base-lib"
 chmod -R a+rX "$dir"
-libs="$(pkg-config --cflags --libs libspectre libheif libjxl libwebp libwebpdemux libarchive ddjvuapi MagickWand libraw) -lmupdf -lchm -lm"
+VIEW_PKGS="libspectre libheif libjxl libwebp libwebpdemux libarchive ddjvuapi MagickWand libraw"
 status=0
 for build in normal sanitize; do
     flags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE"
     [ "$build" = normal ] || flags="$flags -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-    gcc $flags "$src/progs/view-render.c" "$src/progs/view-image.c" -o "$dir/view-render-$build" $libs
+    # As make.sh builds it.
+    gcc $flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" $(pkg-config --cflags $VIEW_PKGS) \
+        "$src/progs/view-render.c" "$src/progs/view-image.c" \
+        $BASE_TEST_LINK $(pkg-config --libs $VIEW_PKGS) -lmupdf -lchm -o "$dir/view-render-$build"
     # The test links view-image.c too, for ImageMagick's policy in it.
-    gcc $flags -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
-        "$src/progs/view-client.c" "$src/tools/test-view-render.c" "$src/progs/view-image.c" -o "$dir/test-$build" \
-        $(pkg-config --cflags --libs MagickWand) -lm
+    gcc $flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" $(pkg-config --cflags MagickWand) \
+        -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
+        "$src/progs/view-client.c" "$src/tools/test-view-render.c" "$src/progs/view-image.c" \
+        $BASE_TEST_LINK $(pkg-config --libs MagickWand) -o "$dir/test-$build"
     echo "== $build build"
+    # One list of types: make.sh writes the desktop entry's MimeType line from
+    # view-render --mimetypes (view-proto.h VIEW_MIMETYPES); the source entry
+    # has none. The list: non-empty, type/subtype entries, each ending in ;.
+    types=$("$dir/view-render-$build" --mimetypes)
+    want=$(awk '/^#define VIEW_MIMETYPES/ { on = 1; next }
+        on { line = $0; while (match(line, /"[^"]*"/)) { printf "%s", substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH) } }
+        on && !/\\$/ { exit }' "$src/progs/view-proto.h")
+    bad=$(printf '%s' "${types%;}" | tr ';' '\n' | grep -cvE '^[a-z]+/[A-Za-z0-9][A-Za-z0-9.+_-]*$' || true)
+    if [ -n "$types" ] && [ "$types" = "$want" ] && [ "${types%;}" != "$types" ] && [ "$bad" -eq 0 ] &&
+       ! grep -q '^MimeType=' "$src/link/applications/view.desktop"; then
+        echo "PASS view-render --mimetypes: $(printf '%s' "$types" | tr -cd ';' | wc -c) valid types, exactly view-proto.h VIEW_MIMETYPES; view.desktop's source has no MimeType line ($build)"
+    else
+        echo "FAIL view-render --mimetypes is not a valid list equal to VIEW_MIMETYPES, or view.desktop still has a MimeType line ($build: $bad bad entries)"
+        status=1
+    fi
     for how in exit signal; do
         rc=0
         "$dir/test-$build" --reap-failure "$how" >"$dir/reap-$build-$how.log" 2>&1 || rc=$?
@@ -584,11 +606,12 @@ for build in normal sanitize; do
     done
     "$dir/test-$build" "$dir/samples" "$dir/view-render-$build" || status=1
     # Trim Margins' content box, as Okular's imageBoundingBox finds it.
-    gcc $flags -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
-        "$src/progs/view-client.c" "$src/tools/test-view-bbox.c" -o "$dir/test-bbox-$build" -lm
+    gcc $flags $BASE_CFLAGS -I"$src/base/include" -I"$src/base" -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
+        "$src/progs/view-client.c" "$src/tools/test-view-bbox.c" $BASE_TEST_LINK -o "$dir/test-bbox-$build"
     "$dir/test-bbox-$build" "$dir/bbox-$build" || status=1
-    gcc $flags -I"$src/progs" -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
-        "$src/progs/view-client.c" "$dir/test-view-formats.c" -o "$dir/test-formats-$build" -lm
+    gcc $flags $BASE_CFLAGS -I"$src/progs" -I"$src/base/include" -I"$src/base" \
+        -DVIEW_RENDER_TEST_PATH="\"$dir/view-render-$build\"" \
+        "$src/progs/view-client.c" "$dir/test-view-formats.c" $BASE_TEST_LINK -o "$dir/test-formats-$build"
     "$dir/test-formats-$build" "$dir/formats" || status=1
 done
 exit $status

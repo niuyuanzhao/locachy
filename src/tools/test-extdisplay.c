@@ -81,13 +81,16 @@ static void protocol(void)
     CHECK(extdisplay_control_parse(not_video, sizeof not_video, &c) < 0);
 
     char s[2048];
-    CHECK(extdisplay_hello(s, sizeof s, 1920, 1080, 1.25, 1, 1) > 0 && strstr(s, "\"extendedOnly\":true") &&
-          strstr(s, "\"panel\":{\"pixelsWide\":1920") && strstr(s, "\"codec\":\"hevc\""));
-    CHECK(extdisplay_hello_named(s, sizeof s, 2160, 1440, 2.0, 1, 1, "cf-fv1\n", "CF-\"FV1\\R ") > 0 &&
+    const uint32_t h264_hevc = EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC;
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.25, h264_hevc, NULL, NULL, 0) > 0 &&
+          strstr(s, "\"extendedOnly\":true") && strstr(s, "\"panel\":{\"pixelsWide\":1920") &&
+          strstr(s, "\"codec\":\"hevc\"") && !strstr(s, "\"host\""));
+    CHECK(extdisplay_hello_full(s, sizeof s, 2160, 1440, 2.0, h264_hevc, "cf-fv1\n", "CF-\"FV1\\R ", 0) > 0 &&
           strstr(s, "\"host\":\"cf-fv1\"") && strstr(s, "\"model\":\"CF-FV1R\""));
-    CHECK(extdisplay_hello(s, sizeof s, 1920, 1080, 1.0, 1, 0) > 0 && !strstr(s, "hevc"));
-    CHECK(extdisplay_hello(s, sizeof s, 0, 1080, 1.0, 1, 0) < 0 && extdisplay_hello(s, sizeof s, 64, 64, 1.0, 0, 0) < 0);
-    CHECK(extdisplay_hello(s, 32, 1920, 1080, 1.0, 1, 0) < 0);
+    CHECK(extdisplay_hello_full(s, sizeof s, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) > 0 && !strstr(s, "hevc"));
+    CHECK(extdisplay_hello_full(s, sizeof s, 0, 1080, 1.0, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) < 0 &&
+          extdisplay_hello_full(s, sizeof s, 64, 64, 1.0, 0, NULL, NULL, 0) < 0);
+    CHECK(extdisplay_hello_full(s, 32, 1920, 1080, 1.0, EXTDISPLAY_VCAP_H264, NULL, NULL, 0) < 0);
     /* Hardware capability mapping: Comet Lake / Gen9.5 (hw H.264 + hw HEVC 4:2:0, no 4:4:4)
      * advertises h264 + hevc420, never legacy "hevc" (which triggers 4:4:4 on older senders). */
     uint32_t cml_caps = extdisplay_select_video_caps(1u | 2u | 4u | 8u, "auto");
@@ -105,6 +108,12 @@ static void protocol(void)
     /* Explicit sw mode keeps full software codecs including legacy hevc. */
     CHECK(extdisplay_select_video_caps(1u | 2u, "sw") ==
           (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444));
+    /* Explicit hw mode is hardware only: the VA-API profiles, never a software one. */
+    CHECK(extdisplay_select_video_caps(1u | 2u, "hw") == 0);
+    CHECK(extdisplay_select_video_caps(1u | 2u | 8u, "hw") == EXTDISPLAY_VCAP_HEVC420);
+    CHECK(extdisplay_select_video_caps(1u | 2u | 4u | 8u, "hw") == (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420));
+    CHECK(extdisplay_select_video_caps(1u | 2u | 4u | 8u | 16u, "hw") ==
+          (EXTDISPLAY_VCAP_H264 | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC));
     CHECK(extdisplay_key_json(s, sizeof s, 5, 30, 0x61, 2, 1, 1) > 0 && strstr(s, "\"code\":30") && strstr(s, "\"state\":1"));
     CHECK(extdisplay_key_json(s, sizeof s, 0, 30, 0x61, 0, 0, 1) < 0 && extdisplay_key_json(s, sizeof s, 1, 30, 0x61, 0, 0, 3) < 0);
     CHECK(extdisplay_button_json(s, sizeof s, 272, 1, 0.5, 1.0) > 0 && extdisplay_button_json(s, sizeof s, 275, 1, 0, 0) < 0);
@@ -126,9 +135,6 @@ static void protocol(void)
     CHECK(extdisplay_hello_input_caps("{\"type\":\"hello\",\"input\":[\"key\",\"button\",\"cancel\",\"pointer\"]}",
                                       sizeof "{\"type\":\"hello\",\"input\":[\"key\",\"button\",\"cancel\",\"pointer\"]}" - 1,
                                       &offered) < 0);
-    CHECK(extdisplay_caps_lock_state_json(s, sizeof s, 1) > 0 && strcmp(s, "{\"type\":\"capsLockState\",\"caps\":true}") == 0);
-    CHECK(extdisplay_caps_lock_state_json(s, sizeof s, 0) > 0 && strcmp(s, "{\"type\":\"capsLockState\",\"caps\":false}") == 0);
-    CHECK(extdisplay_caps_lock_state_json(s, sizeof s, 2) < 0 && extdisplay_caps_lock_state_json(s, 8, 1) < 0);
     CHECK(extdisplay_caps_lock_toggle_json(s, sizeof s) > 0 && strcmp(s, "{\"type\":\"capsLockToggle\"}") == 0);
     CHECK(extdisplay_caps_lock_toggle_json(s, 8) < 0);
     CHECK(extdisplay_input_droppable("{\"type\":\"capsLockState\",\"caps\":true}",
@@ -326,6 +332,17 @@ static int picture_fd(size_t n, unsigned char fill, int seal)
     return fd;
 }
 
+/* One message through the production receiver, keeping at most one descriptor
+ * (a picture's): 0 and *pixels (-1 when none came), or -1. */
+static int recv_one(int fd, struct extdisplay_ipc *m, int *pixels)
+{
+    int fds[1] = { -1 };
+    unsigned nfds = 0;
+    int r = extdisplay_ipc_recv_fds(fd, m, fds, 1, &nfds);
+    *pixels = r == 0 && nfds >= 1 ? fds[0] : -1;
+    return r;
+}
+
 /* One message exactly as given (no magic fix-up), with n descriptors. */
 static int send_raw(int s, const struct extdisplay_ipc *m, const int *fds, int n)
 {
@@ -355,42 +372,42 @@ static void ipc(void)
     int fd = -1;
     /* A sealed 2x2 picture arrives and maps to its bytes. */
     CHECK(send_raw(sv[0], &frame, &sealed, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FRAME && fd >= 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FRAME && fd >= 0);
     unsigned char *px = fd >= 0 ? extdisplay_frame_map(fd, &r) : NULL;
     CHECK(px != NULL && px[0] == 0x5a && px[15] == 0x5a);
     if (px) munmap(px, 16);
     if (fd >= 0) close(fd);
     /* An open (unsealed) picture is refused at the mapping. */
     CHECK(send_raw(sv[0], &frame, &open_fd, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && fd >= 0 && extdisplay_frame_map(fd, &r) == NULL);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && fd >= 0 && extdisplay_frame_map(fd, &r) == NULL);
     if (fd >= 0) close(fd);
     /* A size that is not the picture's is refused at the mapping. */
     struct extdisplay_ipc big = frame;
     big.bytes = 32;
     CHECK(send_raw(sv[0], &big, &sealed, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && fd >= 0 && extdisplay_frame_map(fd, &r) == NULL);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && fd >= 0 && extdisplay_frame_map(fd, &r) == NULL);
     if (fd >= 0) close(fd);
     /* Two descriptors in one message: the whole message is refused. */
     int two[2] = { sealed, open_fd };
     CHECK(send_raw(sv[0], &frame, two, 2) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     /* A descriptor on a message that is not a picture is refused. */
     struct extdisplay_ipc input = { .magic = EXTDISPLAY_IPC_MAGIC, .op = EXTDISPLAY_IPC_INPUT, .length = 2 };
     memcpy(input.text, "{}", 2);
     CHECK(send_raw(sv[0], &input, &sealed, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     /* Wrong magic, and reserved bits set: both refused. */
     struct extdisplay_ipc bad = input;
     bad.magic = 0;
     CHECK(send_raw(sv[0], &bad, NULL, 0) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0);
     bad = input;
     bad.reserved = 1;
     CHECK(send_raw(sv[0], &bad, NULL, 0) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0);
     /* A well-formed input message round-trips; then the socket is empty. */
     CHECK(extdisplay_ipc_send(sv[0], &input) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_INPUT && r.length == 2 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_INPUT && r.length == 2 && fd < 0);
     /* A dma-buf frame message round-trips with one or two descriptors and slot/generation metadata. */
     CHECK(EXTDISPLAY_DMABUF_SLOTS == 3u && sizeof(struct extdisplay_dmabuf) <= EXTDISPLAY_IPC_TEXT);
     struct extdisplay_dmabuf info = {
@@ -401,7 +418,7 @@ static void ipc(void)
                                      .width = 2160, .height = 1440, .length = sizeof info };
     memcpy(dmabuf.text, &info, sizeof info);
     CHECK(send_raw(sv[0], &dmabuf, &sealed, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_DMABUF && fd >= 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_DMABUF && fd >= 0);
     if (fd >= 0) {
         struct extdisplay_dmabuf got_info;
         memcpy(&got_info, r.text, sizeof got_info);
@@ -459,47 +476,47 @@ static void ipc(void)
     for (uint32_t retired = 0; retired <= EXTDISPLAY_DMABUF_SLOTS; retired++) {
         struct extdisplay_ipc ack = { .op = EXTDISPLAY_IPC_FRAME_ACK, .width = retired };
         CHECK(extdisplay_ipc_send(sv[0], &ack) == 0);
-        CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FRAME_ACK &&
+        CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FRAME_ACK &&
               r.width == retired && fd < 0);
     }
     /* A refresh request round-trips with zero descriptors and optional active slot+1. */
     struct extdisplay_ipc refresh = { .op = EXTDISPLAY_IPC_REFRESH, .width = 2 };
     CHECK(extdisplay_ipc_send(sv[0], &refresh) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_REFRESH && r.width == 2 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_REFRESH && r.width == 2 && fd < 0);
     /* EXTDISPLAY_IPC_FAILED carries an optional ASCII reason string through recv. */
     struct extdisplay_ipc failed = { .op = EXTDISPLAY_IPC_FAILED };
     const char *why = "video-decode-err";
     failed.length = (uint32_t)strlen(why);
     memcpy(failed.text, why, failed.length);
     CHECK(extdisplay_ipc_send(sv[0], &failed) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FAILED &&
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FAILED &&
           r.length == strlen(why) && memcmp(r.text, why, r.length) == 0 && fd < 0);
     /* capsLock: the worker's state is one absolute boolean without a descriptor, and the
      * frontend's toggle has no payload; anything else is refused. */
     struct extdisplay_ipc caps = { .op = EXTDISPLAY_IPC_CAPS_LOCK_STATE, .width = 1 };
     CHECK(extdisplay_ipc_send(sv[0], &caps) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && r.width == 1 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && r.width == 1 && fd < 0);
     caps.width = 0;
     CHECK(extdisplay_ipc_send(sv[0], &caps) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && r.width == 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_STATE && r.width == 0 && fd < 0);
     caps.width = 2;
     CHECK(extdisplay_ipc_send(sv[0], &caps) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     caps.width = 1;
     CHECK(send_raw(sv[0], &caps, &sealed, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     struct extdisplay_ipc toggle = { .op = EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE };
     CHECK(extdisplay_ipc_send(sv[0], &toggle) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_CAPS_LOCK_TOGGLE && fd < 0);
     toggle.width = 1;
     CHECK(extdisplay_ipc_send(sv[0], &toggle) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     /* Malformed dma-buf metadata (wrong length or nonzero bytes) is refused. */
     struct extdisplay_ipc bad_dma = dmabuf;
     bad_dma.length = 4;
     CHECK(send_raw(sv[0], &bad_dma, &sealed, 1) == 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && fd < 0);
-    CHECK(extdisplay_ipc_recv(sv[1], &r, &fd) < 0 && errno == EAGAIN);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && errno == EAGAIN);
     close(sv[0]);
     close(sv[1]);
     if (sealed >= 0) close(sealed);
@@ -582,7 +599,7 @@ static int ipc_next(struct rig *w, struct extdisplay_ipc *m)
 {
     int fd = -1;
     if (wait_readable(w->ipc) < 0) return -1;
-    return extdisplay_ipc_recv(w->ipc, m, &fd) == 0 && fd < 0 ? 0 : -1;
+    return recv_one(w->ipc, m, &fd) == 0 && fd < 0 ? 0 : -1;
 }
 
 static int ipc_expect(struct rig *w, uint32_t op, struct extdisplay_ipc *m)

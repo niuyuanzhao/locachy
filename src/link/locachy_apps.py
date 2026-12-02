@@ -21,9 +21,7 @@ preset it last followed, else the installed catalog's.
                                              there is none (make.sh)
 """
 import ctypes
-import fcntl
 import glob
-import importlib.util
 import os
 import re
 import shutil
@@ -33,9 +31,14 @@ import sys
 import tempfile
 import time
 
+# Its sibling helper modules (link/locachy_*.py, installed together) import
+# normally wherever this module was loaded from.
+if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
+    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+
 APPS_DIR = "/var/lib/locachy/apps"
 SOURCE_COMMIT_FILE = "/usr/local/lib/locachy/source-commit"
-FORMATS = ("1", "2", "3") # format 2 adds host; format 3 adds tor
+FORMATS = ("1", "2", "3") # format 2 adds host; format 3 adds tor, own_tor, own_tor_port
 MAX_BYTES = 16 * 1024
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -54,15 +57,9 @@ class CatalogError(ValueError):
 
 
 def config_helper():
-    """Load only our installed helper or its source-tree sibling, never cwd."""
-    for base in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy"):
-        path = os.path.join(base, "locachy_config.py")
-        if os.path.isfile(path):
-            spec = importlib.util.spec_from_file_location("locachy_config", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
-    raise RuntimeError("locachy_config.py is not installed")
+    """locachy_config: the shared locked transactions and writers."""
+    import locachy_config
+    return locachy_config
 
 
 def _path(value):
@@ -70,16 +67,25 @@ def _path(value):
     return value.startswith("/") and len(value) > 1 and ".." not in value.split("/")
 
 
+def _port(value):
+    """An optional TCP port (1-65535), never system Tor's SocksPort 9050."""
+    return not value or (value.isdigit() and not value.startswith("0") and 1 <= int(value) <= 65535 and int(value) != 9050)
+
+
 # A preset requests access; saving it in packages grants that access only
 # after the user confirms it. Catalog updates never change a granted mode.
+GRANT_KEYS = frozenset(("host", "tor", "own_tor"))
 CHECKS = {
     "host": (lambda v: v in ("0", "1"), "0 or 1"),
     "package": (lambda v: bool(PACKAGE.fullmatch(v)), "one package name"),
     "extras": (lambda v: all(PACKAGE.fullmatch(w) for w in v.split()), "package names separated by spaces"),
     "command": (lambda v: _path(v) and " " not in v, "an absolute path"),
+    "wrapper": (lambda v: not v or (_path(v) and " " not in v), "an absolute path"),
     "arguments": (lambda v: True, ""),
     "network": (lambda v: v in ("0", "1"), "0 or 1"),
     "tor": (lambda v: v in ("0", "1"), "0 or 1"),
+    "own_tor": (lambda v: v in ("0", "1"), "0 or 1"),
+    "own_tor_port": (_port, "a TCP port (1-65535, not 9050)"),
     "camera": (lambda v: v in ("0", "1"), "0 or 1"),
     "screencast": (lambda v: v in ("0", "1"), "0 or 1"),
     "x11": (lambda v: v in ("0", "1"), "0 or 1"),
@@ -109,10 +115,10 @@ def preset_values(name, data, fmt="3"):
         if not match:
             raise CatalogError(f'{where}: not KEY="VALUE"')
         key, value = match.groups()
-        if key == "host" and fmt == "1":
-            raise CatalogError(f"{where}: host requires format 2")
-        if key == "tor" and fmt in ("1", "2"):
-            raise CatalogError(f"{where}: tor requires format 3")
+        if key in ("host", "wrapper") and fmt == "1":
+            raise CatalogError(f"{where}: {key} requires format 2")
+        if key in ("tor", "own_tor", "own_tor_port") and fmt in ("1", "2"):
+            raise CatalogError(f"{where}: {key} requires format 3")
         if key not in CHECKS:
             raise CatalogError(f"{where}: unknown key {key}")
         if key in values:
@@ -126,6 +132,8 @@ def preset_values(name, data, fmt="3"):
     for key in REQUIRED:
         if key not in values:
             raise CatalogError(f"{name}.conf: no {key}")
+    if values.get("own_tor") == "1" and values.get("tor") != "1":
+        raise CatalogError(f'{name}.conf: own_tor requires tor="1"')
     return values
 
 
@@ -226,24 +234,7 @@ def _directory(path):
 
 def _write(path, data, mode=0o644):
     """Unique staging and durable publication for catalog/baseline data."""
-    parent = os.path.dirname(path)
-    fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=parent)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            os.fchmod(f.fileno(), mode)
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, path)
-        temporary = ""
-        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if temporary:
-            os.unlink(temporary)
+    config_helper().atomic_write_bytes(path, data, mode)
 
 
 def write_catalog(presets, dest, meta):
@@ -337,14 +328,20 @@ def fetched(apps_dir, commit):
 
 
 def verify(apps_dir, commit, signers):
-    """As the source's (locachy-pkg verify_source_commit): when signers (the
-    trusted-signers file) is not empty, commit has a good SSH signature of one."""
-    if not os.path.isfile(signers) or os.path.getsize(signers) == 0:
-        return
-    p = _git(os.path.join(apps_dir, "repo.git"), "-c", "gpg.format=ssh",
-             "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit", commit)
-    if p.returncode != 0:
-        raise CatalogError(f"commit {commit[:12]} failed signature verification against {signers}")
+    """As the source's (locachy_transaction.verify_commit, the one verifier):
+    when signers (the trusted-signers file) is not empty, require a good SSH
+    signature on commit and return True. When signers is absent or empty,
+    nothing was checked: warn on stderr and return False, so no caller claims
+    the catalog verified."""
+    import locachy_transaction
+    try:
+        if locachy_transaction.verify_commit(os.path.join(apps_dir, "repo.git"), commit, signers):
+            return True
+    except RuntimeError as e:
+        raise CatalogError(str(e)) from None
+    print(f"locachy-apps: warning: commit {commit[:12]} was not signature-checked "
+          f"(no trusted signers in {signers})", file=sys.stderr)
+    return False
 
 
 def extract(apps_dir, commit, dest):
@@ -364,14 +361,8 @@ def extract(apps_dir, commit, dest):
 
 
 def conf_values(text):
-    """KEY -> VALUE of a configuration as locachy-app reads it: the last
-    KEY="VALUE" line of each key."""
-    values = {}
-    for line in text.splitlines():
-        match = re.match(r'\s*([A-Za-z0-9_]+)="([^"]*)"', line)
-        if match:
-            values[match[1]] = match[2]
-    return values
+    """KEY -> VALUE of a configuration as locachy-app reads it."""
+    return config_helper().parse_conf_text(text)
 
 
 def packages(values):
@@ -383,10 +374,11 @@ def merged(text, base, new):
     base preset had it following the new preset (taken out where that has
     none); its comments, other keys and the user's values as they were."""
     current = conf_values(text)
-    # host is a grant, not a setting a repository may silently change. Keep
-    # its exact spelling (including an absent key) through every new base.
+    # host, tor and own_tor are grants, not settings a repository may silently
+    # change. Keep their exact spelling (including an absent key) through every
+    # new base.
     changes = {key: new.get(key) for key in sorted(set(base) | set(new))
-               if key != "host" and current.get(key) == base.get(key) and new.get(key) != base.get(key)}
+               if key not in GRANT_KEYS and current.get(key) == base.get(key) and new.get(key) != base.get(key)}
     if not changes:
         return text, []
     lines, done = [], set()
@@ -406,13 +398,11 @@ def merged(text, base, new):
 
 
 def _app_lock(conf_dir, name):
-    """Stable per-app lifecycle lock shared with locachy-app."""
+    """The app's lifecycle lock, shared with locachy-app: a context manager
+    (locachy_config.file_lock)."""
     runtime = os.environ.get("LOCACHY_APP_RUNTIME", "/run/locachy/apps")
     os.makedirs(os.path.join(runtime, name), mode=0o700, exist_ok=True)
-    path = os.path.join(runtime, name, "control.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
+    return config_helper().file_lock(os.path.join(runtime, name, "control.lock"))
 
 
 def merges(conf_dir, apps_dir, old, new):
@@ -452,9 +442,9 @@ def merge_preview(conf_dir, apps_dir, old, new):
 def compare(apps_dir, commit, conf_dir, signers):
     """commit (in repo.git) against the installed catalog, for the plan: None
     when it is the one installed; else old (its short commit or origin),
-    label, and the configurations that would follow it (merge_preview).
+    label, verified, and the configurations that would follow it (merge_preview).
     CatalogError when it fails verification or validation."""
-    verify(apps_dir, commit, signers)
+    verified = verify(apps_dir, commit, signers)
     catalog = os.path.join(apps_dir, "catalog")
     try:
         meta = read_meta(catalog)
@@ -466,13 +456,20 @@ def compare(apps_dir, commit, conf_dir, signers):
         fmt, presets = extract(apps_dir, commit, tmp)
     new = {name: preset_values(name, data, fmt) for name, data in presets.items()}
     old = _installed(catalog)
+    merged_list = merges(conf_dir, apps_dir, old, new)
     reviews = [(name, conf_values(text).get("host") == "1", new[name].get("host") == "1")
-               for name, _, text, _, _ in merges(conf_dir, apps_dir, old, new)
+               for name, _, text, _, _ in merged_list
                if (conf_values(text).get("host") == "1") != (new[name].get("host") == "1")]
+    tor_reviews = [(name, key, conf_values(text).get(key) == "1", new[name].get(key) == "1")
+                   for name, _, text, _, _ in merged_list
+                   for key in ("tor", "own_tor")
+                   if (conf_values(text).get(key) == "1") != (new[name].get(key) == "1")]
     subject = _git(os.path.join(apps_dir, "repo.git"), "log", "-1", "--format=%s", commit).stdout.strip()
     return {"old": meta.get("commit", "")[:7] or meta.get("origin") or "none", "commit": commit,
             "label": f"{commit[:7]} ({subject[:48]})" if subject else commit[:7],
-            "merges": merge_preview(conf_dir, apps_dir, old, new), "reviews": reviews}
+            "verified": verified,
+            "merges": merge_preview(conf_dir, apps_dir, old, new), "reviews": reviews,
+            "tor_reviews": tor_reviews}
 
 
 def check(apps_dir, url, branch, conf_dir, signers, net=lambda command: command):
@@ -509,8 +506,7 @@ def apply(apps_dir, commit, conf_dir, signers, repo, branch):
     changed = []
     config = config_helper()
     for name, path, *_ in todo:
-        lock = _app_lock(conf_dir, name)
-        try:
+        with _app_lock(conf_dir, name):
             try:
                 base = _read(os.path.join(baseline, name + ".conf"))
             except (CatalogError, OSError):
@@ -536,9 +532,6 @@ def apply(apps_dir, commit, conf_dir, signers, repo, branch):
             if keys:
                 changed.append((name, keys))
             _write(os.path.join(baseline, name + ".conf"), presets[name])
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            os.close(lock)
     return changed
 
 

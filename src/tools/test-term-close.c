@@ -1,10 +1,31 @@
 /* term in a window, closed (K_CLOSE): as a terminal closing, its child's
  * process group is hung up (SIGHUP) and term ends with status 0. The child
  * is a real shell on a real pseudo-terminal; the screen and the keys are the
- * test's own. test-term-close NEW_DIR (run by test-interaction-regressions). */
+ * test's own. It links the base library; say, uptime and screen_char_cells
+ * are the library's. test-term-close NEW_DIR (run by
+ * test-interaction-regressions). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* The stand-ins for the screen, the keys, the pointer and the clipboard take
+ * test_ names, so the library's screen.o, keys.o, pointer.o and clipboard.o
+ * linked beside them keep their own. */
+#define screen_open test_screen_open
+#define screen_cols test_screen_cols
+#define screen_rows test_screen_rows
+#define screen_fill test_screen_fill
+#define screen_text test_screen_text
+#define screen_flush test_screen_flush
+#define screen_cursor test_screen_cursor
+#define screen_bar test_screen_bar
+#define keys_open test_keys_open
+#define keys_layout_load test_keys_layout_load
+#define keys_modifiers test_keys_modifiers
+#define key_poll_many test_key_poll_many
+#define pointer_last test_pointer_last
+#define clipboard_set test_clipboard_set
+#define clipboard_get test_clipboard_get
+#define clipboard_error test_clipboard_error
 #define main term_main
 #include "../progs/term.c"
 #include "i18n-stub.h"
@@ -13,12 +34,10 @@
 
 static char ready[512], hung[512];
 
-void say(const char *fmt, ...) { (void)fmt; }
 int screen_open(const char *font) { (void)font; return 0; }
 int keys_open(void) { return 1; }
 static int keymap_loaded;
 int keys_layout_load(const char *path) { assert(path[0] == '/'); keymap_loaded++; return strcmp(path, "/bad-keymap") ? 0 : -1; }
-void screen_release(void) {}
 int screen_cols(void) { return 80; }
 int screen_rows(void) { return 25; }
 void screen_fill(int c, int r, int w, int h, uint32_t rgb) { (void)c; (void)r; (void)w; (void)h; (void)rgb; }
@@ -31,7 +50,6 @@ const struct pointer_event *pointer_last(void) { abort(); }
 int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; abort(); }
 int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; abort(); }
 const char *clipboard_error(int status) { (void)status; abort(); }
-double uptime(void) { return 0; }
 
 /* A process that has ended: none, or a zombie its new parent has not
  * reaped yet. */

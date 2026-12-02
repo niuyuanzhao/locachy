@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #endif
 #include <assert.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,11 @@
 #include <unistd.h>
 
 static char directory[512];
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+void screen_cursor(int shape) { (void)shape; }
 static char *path(const char *name);
 #define RESCUE_HELPER path("helper")
 #define RESCUE_TERM path("term")
@@ -360,7 +366,18 @@ int main(int argc, char **argv)
     struct rlimit original_core;
     assert(!getrlimit(RLIMIT_CORE, &original_core));
     struct rlimit finite_core = { 1024 * 1024, 1024 * 1024 };
-    assert(!setrlimit(RLIMIT_CORE, &finite_core));
+    if (setrlimit(RLIMIT_CORE, &finite_core) < 0) {
+        /* rescue sets this limit itself and stops when it cannot (rescue.c); an
+         * unprivileged process may not raise its hard limit, so neither rescue
+         * nor this test can run here. Any other failure is a failure. */
+        assert(errno == EPERM && geteuid() != 0);
+        char hard[32] = "unlimited";
+        if (original_core.rlim_max != RLIM_INFINITY)
+            snprintf(hard, sizeof hard, "%llu bytes", (unsigned long long)original_core.rlim_max);
+        printf("SKIP rescue: uid %u may not raise RLIMIT_CORE to 1 MiB (hard limit %s); rescue sets it itself and runs as root\n",
+               (unsigned)geteuid(), hard);
+        return 77;
+    }
     snprintf(directory, sizeof directory, "%s", argv[1]);
     assert(!mkdir(directory, 0700));
     assert(!setenv("RESCUE_TEST_DIRECTORY", directory, 1));

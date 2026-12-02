@@ -1,56 +1,83 @@
 #!/bin/bash
 # compute-client: headless compute node service (service_compute, tools/COMPUTE.md).
 #
-# Runs locachy-compute serve inside the locachy-net network namespace using
-# nsenter --net (NEVER ip netns exec, which mounts a fresh /sys and hides host
-# /sys/fs/cgroup!). That gives the compute daemon BOTH Tailscale/Thunderbolt
-# sockets inside locachy-net AND full access to host /sys/fs/cgroup/locachy-compute
-# and /var/lib/locachy/compute.
+# Runs locachy-compute serve inside the compute network namespace (locachy-net)
+# with nsenter --net, not ip netns exec: ip netns exec mounts a fresh /sys over
+# the host's and so hides /sys/fs/cgroup, where the service delegates the
+# instance subtrees. The runtime binds the namespace's resolver separately.
 set -eu
 
-NS=${LOCACHY_COMPUTE_NETNS:-locachy-net}
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "compute-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
+NS=${LOCACHY_COMPUTE_NETNS:-$LOCACHY_NETNS_DEFAULT}
 RC=${LOCACHY_COMPUTE_RC:-/etc/locachy/rc.conf}
-BASE=${LOCACHY_COMPUTE_BASE:-/var/lib/locachy/compute}
 RUN=${LOCACHY_COMPUTE_RUN:-/run/locachy/compute}
 COMPUTE_BIN=${LOCACHY_COMPUTE_BIN:-/usr/local/bin/locachy-compute}
 NETWORK_CLIENT=${LOCACHY_NETWORK_CLIENT:-/usr/local/lib/locachy/network-client}
 
-if [ ! -x "$COMPUTE_BIN" ]; then
-    SELF_DIR=$(cd "$(dirname "$0")" && pwd)
-    [ -x "$SELF_DIR/locachy-compute" ] && COMPUTE_BIN="$SELF_DIR/locachy-compute"
+PKG_BIN=/usr/local/bin/locachy-pkg
+
+if [ ! -x "$COMPUTE_BIN" ] && [ -x "$SELF_DIR/locachy-compute" ]; then
+    COMPUTE_BIN="$SELF_DIR/locachy-compute"
+fi
+if [ ! -x "$PKG_BIN" ] && [ -x "$SELF_DIR/locachy-pkg" ]; then
+    PKG_BIN="$SELF_DIR/locachy-pkg"
 fi
 
-rc_value() {
-    [ -r "$RC" ] || return 0
-    sed -n "s/^[[:space:]]*$1=\"\([^\"]*\)\".*/\1/p" "$RC" | tail -n 1
-}
-
-mkdir -p "$BASE"/{images,envs,vms,jobs,data} "$RUN"
-# Traverse only: a VM app's QEMU (uid 1000) reaches its own vm-NAME (0700) here
-# without listing the others.
+# The images, envs, jobs and VMs directories are locachy-compute's own (on
+# compute_storage when set); only the run directory is made here. Traverse
+# only: a VM app's QEMU (uid 1000) reaches its own vm-NAME (0700) without
+# listing the others.
+mkdir -p "$RUN"
 chmod 0711 "$RUN"
 
-# Wait briefly at boot for network-client to create locachy-net instead of
+# Wait briefly at boot for network-client to create the namespace instead of
 # hitting process 1's 5 s restart backoff immediately.
-_i=0
-while [ ! -e "/run/netns/$NS" ] && [ "$_i" -lt 50 ]; do
-    sleep 0.1
-    _i=$((_i + 1))
-done
-if [ ! -e "/run/netns/$NS" ]; then
+if ! locachy_wait_netns "$NS" 50; then
+    echo "compute-client: network namespace $NS is not there yet; process 1 restarts this service" >&2
     exit 0
 fi
 
-# Refresh Thunderbolt link-local nftables sets if TB binding is enabled.
-port=$(rc_value compute_port)
-port=${port:-27184}
-bind_tb=$(rc_value compute_bind_tb)
+# The port (rc.conf compute_port, else locachy-compute's default) and the
+# Thunderbolt binding, read as every LOCachy reader reads rc.conf.
+port=$(LOCACHY_COMPUTE_RC="$RC" "$COMPUTE_BIN" port)
+# A failed read leaves the binding off (locachy_rc_values says why).
+rc_compute_bind_tb=''
+locachy_rc_values compute_bind_tb || :
+bind_tb=$rc_compute_bind_tb
 args=(serve --port "$port")
 if [ "$bind_tb" = 1 ]; then
     args+=(--bind-tb)
+    # Refresh the Thunderbolt link-local nftables sets: network-client opens this port there.
     if [ -x "$NETWORK_CLIENT" ]; then
-        "$NETWORK_CLIENT" --sync-tb-filter 2>/dev/null || :
+        rc=0
+        "$NETWORK_CLIENT" --sync-tb-filter "$port" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            echo "compute-client: $NETWORK_CLIENT --sync-tb-filter failed (status $rc)" >&2
+            exit "$rc"
+        fi
     fi
+fi
+
+# Each GPU's CDI spec made again by its vendor's generator before the daemon
+# serves (locachy-pkg cdi-refresh, link/gpu-drivers.json), as the vendor's own
+# refresh runs at boot before the container engines: an env started at boot
+# does not race it. A failure is said, with its reason above; the daemon
+# starts anyway (a GPU env then says what its spec lacks).
+rc=0
+"$PKG_BIN" cdi-refresh || rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "compute-client: GPU CDI specs not made again (locachy-pkg cdi-refresh status $rc); GPU envs use what /etc/cdi and /var/run/cdi hold" >&2
 fi
 
 exec nsenter --net="/run/netns/$NS" -- "$COMPUTE_BIN" "${args[@]}"

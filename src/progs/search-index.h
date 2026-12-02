@@ -84,8 +84,21 @@ void search_index_close(struct search_index *idx);
 /* Last diagnostic error string (empty if none). */
 const char *search_index_errmsg(const struct search_index *idx);
 
-/* Static protocol name for enum search_kind ("file", "text", "doc", ...). */
-const char *search_kind_name(int kind);
+/* Protocol name for enum search_kind ("file", "text", "doc", ...). */
+static inline const char *search_kind_name(int kind)
+{
+    static const char *const names[] = { "file", "text", "doc", "image", "media", "archive", "dir" };
+    return (unsigned)kind < sizeof names / sizeof names[0] ? names[kind] : "file";
+}
+
+/* Join a directory path and child name into out without duplicating '/'.
+ * Returns 0 on success, -1 if the result does not fit in out_size. */
+int search_join_path(const char *dir_path, const char *name,
+                     char *out, size_t out_size);
+
+/* Counts of indexed files and Layer-2 indexed documents. */
+int search_index_counts(struct search_index *idx, int64_t *files_out,
+                        int64_t *docs_out);
 
 /* Explicit transaction batching. */
 int  search_index_begin(struct search_index *idx);
@@ -133,9 +146,8 @@ int64_t search_index_find_file(struct search_index *idx, int64_t dir_id,
 /* Move/rename a file with a single UPDATE on files (trigger updates names_fts). */
 int     search_index_move_file(struct search_index *idx, int64_t file_id,
                                int64_t new_dir_id, const char *new_name);
+/* Delete a file row with its Layer 2 rows. */
 int     search_index_delete_file(struct search_index *idx, int64_t file_id);
-int     search_index_delete_file_by_name(struct search_index *idx, int64_t dir_id,
-                                         const char *name);
 
 /* Layer 2 document body management. */
 int     search_index_set_text(struct search_index *idx, int64_t file_id,

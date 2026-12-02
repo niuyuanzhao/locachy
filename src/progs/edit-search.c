@@ -33,14 +33,19 @@ struct out {
     char *s;
     size_t n, size;
     int conv;
+    int failed; /* a piece could not be added: the text is incomplete */
 };
 
 static void out_raw(struct out *o, const char *p, size_t n)
 {
+    if (o->failed) {
+        return;
+    }
     if (o->n + n + 8 > o->size) {
         size_t size = (o->n + n + 8) * 2;
         char *s = realloc(o->s, size);
         if (!s) {
+            o->failed = 1;
             return;
         }
         o->s = s;
@@ -202,6 +207,8 @@ static void build(struct out *o, const char *in, struct search *s, struct buffer
                 if (t) {
                     out_text(o, t, s->group_end[cap] - s->group_start[cap]);
                     free(t);
+                } else {
+                    o->failed = 1; /* the group's text is missing: never a shorter replacement */
                 }
             }
         } else if (cap < 0) {
@@ -219,34 +226,37 @@ static void build(struct out *o, const char *in, struct search *s, struct buffer
     }
 }
 
-char *search_unescape(const char *text, size_t *len)
+/* The text built, with a NUL after its *len bytes; NULL if a piece could not
+ * be added (out of memory: no truncated text is ever returned). */
+static char *out_finish(struct out *o, size_t *len)
 {
-    struct out o = { NULL, 0, 0, KEEP };
-    out_raw(&o, "", 0);
-    build(&o, text, NULL, NULL, 0, 0);
-    if (!o.s) {
+    if (o->failed || !o->s) {
+        free(o->s);
         return NULL;
     }
-    o.s[o.n] = '\0';
-    *len = o.n;
-    return o.s;
+    o->s[o->n] = '\0';
+    *len = o->n;
+    return o->s;
+}
+
+char *search_unescape(const char *text, size_t *len)
+{
+    struct out o = { NULL, 0, 0, KEEP, 0 };
+    out_raw(&o, "", 0);
+    build(&o, text, NULL, NULL, 0, 0);
+    return out_finish(&o, len);
 }
 
 char *search_replacement(struct search *s, struct buffer *b, const char *replace, int counter, size_t *len)
 {
-    struct out o = { NULL, 0, 0, KEEP };
+    struct out o = { NULL, 0, 0, KEEP, 0 };
     out_raw(&o, "", 0);
     if ((s->mode == SEARCH_REGEX || s->mode == SEARCH_ESCAPES) && strchr(replace, '\\')) {
         build(&o, replace, s, b, counter, 1);
     } else {
         out_raw(&o, replace, strlen(replace));
     }
-    if (!o.s) {
-        return NULL;
-    }
-    o.s[o.n] = '\0';
-    *len = o.n;
-    return o.s;
+    return out_finish(&o, len);
 }
 
 /* KateRegExpSearch::repairPattern: \s as [ \t], and whether the pattern may
@@ -441,49 +451,36 @@ int search_find(struct search *s, struct buffer *b, size_t at, int backwards, si
     size_t total = buffer_length(b);
     hi = hi > total ? total : hi;
     at = at < lo ? lo : at > hi ? hi : at;
-    int found;
+    int found = 0;
+    size_t line = buffer_line_of(b, at);
     if (s->multiline) {
         /* The range as one subject. */
         found = backwards ? last_in(s, text, hi, lo, at, 0) : match_in(s, text, hi, at, hi + 1, 0);
-        if (found) {
-            *start = s->group_start[0];
-            *end = s->group_end[0];
-        }
-        return found;
-    }
-    size_t line = buffer_line_of(b, at);
-    if (!backwards) {
-        for (size_t l = line; l < b->lines; l++) {
+    } else if (!backwards) {
+        for (size_t l = line; !found && l < b->lines; l++) {
             size_t ls = buffer_line_start(b, l), le = ls + buffer_line_length(b, l);
             if (ls > hi) {
                 break;
             }
             size_t from = l == line ? at : ls, stop = le < hi ? le : hi;
             from = from < ls ? ls : from;
-            if (from > stop) {
-                continue;
-            }
             /* The subject is the line: its start is ^, its end $. */
-            if (match_in(s, text + ls, stop - ls, from - ls, stop - ls + 1, ls)) {
-                *start = s->group_start[0];
-                *end = s->group_end[0];
-                return 1;
+            found = from <= stop && match_in(s, text + ls, stop - ls, from - ls, stop - ls + 1, ls);
+        }
+    } else {
+        for (size_t l = line + 1; !found && l-- > 0;) {
+            size_t ls = buffer_line_start(b, l), le = ls + buffer_line_length(b, l);
+            if (le < lo) {
+                break;
             }
-        }
-        return 0;
-    }
-    for (size_t l = line + 1; l-- > 0;) {
-        size_t ls = buffer_line_start(b, l), le = ls + buffer_line_length(b, l);
-        if (le < lo) {
-            break;
-        }
-        size_t first = ls < lo ? lo : ls, stop = le < hi ? le : hi;
-        size_t limit = l == line ? at : stop;
-        if (first <= limit && last_in(s, text + ls, stop - ls, first - ls, limit - ls, ls)) {
-            *start = s->group_start[0];
-            *end = s->group_end[0];
-            return 1;
+            size_t first = ls < lo ? lo : ls, stop = le < hi ? le : hi;
+            size_t limit = l == line ? at : stop;
+            found = first <= limit && last_in(s, text + ls, stop - ls, first - ls, limit - ls, ls);
         }
     }
-    return 0;
+    if (found) {
+        *start = s->group_start[0];
+        *end = s->group_end[0];
+    }
+    return found;
 }

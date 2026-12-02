@@ -20,6 +20,9 @@ from unittest.mock import patch
 from urllib.parse import urlparse
 
 SOURCE = Path(__file__).resolve().parents[1] / "link/tailnet-ssh-client"
+# The shared locachy_*.py modules, imported normally, from the source tree.
+sys.path.insert(0, str(SOURCE.parent))
+sys.dont_write_bytecode = True
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 if SCRATCH:
     Path(SCRATCH).mkdir(parents=True, exist_ok=True)
@@ -88,6 +91,10 @@ class SshdConfigTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(mod.read_rc(rc), ("tailscale", 2200, False))
+
+        # Unquoted values, as base/rc.c and locachy_config read them.
+        rc.write_text("  ssh_listen=lan\nssh_port=2222 # hand-edited\nssh_password=1\n", encoding="utf-8")
+        self.assertEqual(mod.read_rc(rc), ("lan", 2222, True))
 
         # Invalid values fall back safely.
         for bad_port in ("0", "65536", "-1", "ssh", "22.5", "٢٢"):
@@ -261,41 +268,51 @@ class SshdConfigTests(unittest.TestCase):
             ("tailscale0", ipaddress.ip_address("100.64.17.1")),
         )
 
+        def lan_sync(bound, port):
+            return mod.filter_set_rules("ssh_lan", tuple((i, a, port) for i, a in bound), (mod.DEVICE,))
+
         self.assertEqual(mod.firewall_rules((), 22), "destroy table inet locachy-tailnet-ssh\n")
         self.assertEqual(
-            mod.filter_sync_rules((), 22),
+            lan_sync((), 22),
             "flush set inet locachy-filter ssh_lan_v4\nflush set inet locachy-filter ssh_lan_v6\n",
         )
 
         ts_fw = mod.firewall_rules(ts_bound, 22)
         self.assertIn('iifname != "tailscale0" ip daddr 100.64.17.1 tcp dport 22 drop\n', ts_fw)
         self.assertIn('iifname != "tailscale0" ip6 daddr fd7a:115c:a1e0::17 tcp dport 22 drop\n', ts_fw)
-        ts_sync = mod.filter_sync_rules(ts_bound, 22)
+        ts_sync = lan_sync(ts_bound, 22)
         self.assertNotIn("add element", ts_sync)
 
         lan_fw = mod.firewall_rules(lan_bound, 2222)
         self.assertIn('iifname != "eth0" ip daddr 192.168.1.20 tcp dport 2222 drop\n', lan_fw)
         self.assertIn('iifname != "eth0" ip6 daddr 2001:db8::20 tcp dport 2222 drop\n', lan_fw)
         self.assertIn('iifname != "tailscale0" ip daddr 100.64.17.1 tcp dport 2222 drop\n', lan_fw)
-        lan_sync = mod.filter_sync_rules(lan_bound, 2222)
-        self.assertIn("flush set inet locachy-filter ssh_lan_v4\n", lan_sync)
-        self.assertIn("flush set inet locachy-filter ssh_lan_v6\n", lan_sync)
-        self.assertIn('add element inet locachy-filter ssh_lan_v4 { "eth0" . 192.168.1.20 . 2222 }\n', lan_sync)
-        self.assertIn('add element inet locachy-filter ssh_lan_v6 { "eth0" . 2001:db8::20 . 2222 }\n', lan_sync)
-        self.assertNotIn("tailscale0", lan_sync)
+        lan_sync_text = lan_sync(lan_bound, 2222)
+        self.assertIn("flush set inet locachy-filter ssh_lan_v4\n", lan_sync_text)
+        self.assertIn("flush set inet locachy-filter ssh_lan_v6\n", lan_sync_text)
+        self.assertIn('add element inet locachy-filter ssh_lan_v4 { "eth0" . 192.168.1.20 . 2222 }\n', lan_sync_text)
+        self.assertIn('add element inet locachy-filter ssh_lan_v6 { "eth0" . 2001:db8::20 . 2222 }\n', lan_sync_text)
+        self.assertNotIn("tailscale0", lan_sync_text)
+        with self.assertRaises(ValueError):
+            lan_sync(lan_bound, 0)
 
         calls = []
         with patch.object(mod, "checked", side_effect=lambda *a, **kw: calls.append((a, kw.get("input")))), \
-                patch.object(mod, "_filter_sets_exist", return_value=False):
+                patch.object(mod, "_nft_sets_exist", return_value=False):
             mod.firewall(lan_bound, 2222)
         self.assertEqual(len(calls), 1)
 
         calls.clear()
         with patch.object(mod, "checked", side_effect=lambda *a, **kw: calls.append((a, kw.get("input")))), \
-                patch.object(mod, "_filter_sets_exist", return_value=True):
+                patch.object(mod, "_nft_sets_exist", return_value=True):
             mod.firewall(lan_bound, 2222)
         self.assertEqual(len(calls), 2)
         self.assertIn("ssh_lan_v4", calls[1][1])
+        self.assertEqual(calls[1][1], lan_sync_text)
+
+        # An nft that cannot even run means the sets are not there.
+        with patch.object(mod.subprocess, "run", side_effect=OSError(2, "no nft")):
+            self.assertFalse(mod._nft_sets_exist("ssh_lan"))
 
     def test_authorized_keys_crud_and_rejections(self):
         base = self.root / "tailnet-ssh"
@@ -357,6 +374,23 @@ class SshdConfigTests(unittest.TestCase):
             self.assertFalse((keys / "alice").exists())
             self.assertEqual(mod.keys_list("alice"), [])
 
+            # Lines the list cannot read (comments, option-prefixed keys) are
+            # kept as they are through an add and a remove (they were dropped
+            # once, locking people out).
+            (keys / "alice").write_text("# hand note\n" + 'from="10.0.0.0/8" ' + pub2 + "\n" + pub1 + "\n",
+                                        encoding="utf-8")
+            (keys / "alice").chmod(0o644)
+            self.assertEqual([e["fingerprint"] for e in mod.keys_list("alice")], [fp1])
+            mod.keys_add("alice", pub2)
+            mod.keys_remove("alice", 1)
+            self.assertEqual((keys / "alice").read_text(encoding="utf-8"),
+                             "# hand note\n" + 'from="10.0.0.0/8" ' + pub2 + "\n" + pub2 + "\n")
+            # The key at the index is the one removed, found again by its body.
+            mod.keys_remove("alice", 1)
+            self.assertEqual((keys / "alice").read_text(encoding="utf-8"),
+                             "# hand note\n" + 'from="10.0.0.0/8" ' + pub2 + "\n")
+            (keys / "alice").unlink()
+
             # Symlinked authorized_keys target must be rejected.
             target = self.root / "elsewhere"
             target.write_text(pub1 + "\n", encoding="utf-8")
@@ -365,8 +399,9 @@ class SshdConfigTests(unittest.TestCase):
                 mod.keys_list("alice")
             with self.assertRaises(OSError):
                 mod.keys_add("alice", pub1)
-            with self.assertRaises(RuntimeError):
-                mod._write_user_keys_atomic("alice", [pub1])
+            with self.assertRaises(OSError):
+                mod.keys_remove("alice", 1)
+            self.assertEqual(target.read_text(encoding="utf-8"), pub1 + "\n")
 
     def test_host_key_fingerprint_and_regen(self):
         base = self.root / "ssh-host"
@@ -524,8 +559,11 @@ class SshdConfigTests(unittest.TestCase):
                 mod.keys_add_file("alice", str(link))
 
     def test_enroll_filter_rules_and_url_selection(self):
+        def enroll_rules(bound):
+            return mod.filter_set_rules("ssh_enroll", bound, (mod.DEVICE, "lo"))
+
         self.assertEqual(
-            mod.enroll_filter_rules(()),
+            enroll_rules(()),
             "flush set inet locachy-filter ssh_enroll_v4\n"
             "flush set inet locachy-filter ssh_enroll_v6\n",
         )
@@ -535,7 +573,7 @@ class SshdConfigTests(unittest.TestCase):
             ("eth0", ipaddress.ip_address("2001:db8::20"), 41236),
             ("lo", ipaddress.ip_address("127.0.0.1"), 41237),
         )
-        rules = mod.enroll_filter_rules(bound)
+        rules = enroll_rules(bound)
         self.assertIn('add element inet locachy-filter ssh_enroll_v4 { "eth0" . 192.168.1.20 . 41235 }\n', rules)
         self.assertIn('add element inet locachy-filter ssh_enroll_v6 { "eth0" . 2001:db8::20 . 41236 }\n', rules)
         self.assertNotIn("tailscale0", rules)
@@ -581,8 +619,10 @@ class SshdConfigTests(unittest.TestCase):
         env["LOCACHY_SSH_RC"] = str(rc_path)
         env["LOCACHY_SSH_NO_NETNS"] = "1"
         env["LOCACHY_SSH_BIND_ADDR"] = "127.0.0.1"
+        # Not -I (its shebang's): the script's directory gives the source
+        # tree's locachy_*.py, where an installed system's library path would.
         proc = subprocess.Popen(
-            [sys.executable, "-I", str(SOURCE), "--receive-key", "alice", "--timeout", str(timeout)],
+            [sys.executable, "-E", "-s", "-B", str(SOURCE), "--receive-key", "alice", "--timeout", str(timeout)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -705,6 +745,99 @@ class SshdConfigTests(unittest.TestCase):
             if proc2.poll() is None:
                 proc2.kill()
                 proc2.wait(timeout=5)
+
+    def _fake_sshd(self, rejected):
+        """sshd -t -f FILE stand-in: refuses the staged file when it holds the rejected text."""
+        path = self.root / "fake-sshd"
+        path.write_text("#!/bin/sh\n"
+                        f'if grep -q {rejected} "$3"; then echo "fake sshd: bad directive" >&2; exit 1; fi\n'
+                        "exit 0\n")
+        path.chmod(0o755)
+        return path
+
+    def test_write_ssh_config_stages_checks_then_replaces_the_config(self):
+        target = self.root / "sshd_config"
+        target.write_text("Port 22\n")
+        inode = target.stat().st_ino
+        with patch.object(mod, "SSHD", str(self._fake_sshd("INVALID-DIRECTIVE"))):
+            mod.write_ssh_config("Port 2222\n", target=target)
+        self.assertEqual(target.read_text(), "Port 2222\n")
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertNotEqual(target.stat().st_ino, inode)  # replaced as a whole, not rewritten in place
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["fake-sshd", "sshd_config"])
+
+    def test_a_failed_sshd_check_keeps_the_previous_config(self):
+        target = self.root / "sshd_config"
+        target.write_text("Port 22\n")
+        inode = target.stat().st_ino
+        with patch.object(mod, "SSHD", str(self._fake_sshd("INVALID-DIRECTIVE"))):
+            with self.assertRaisesRegex(RuntimeError, "sshd config validation failed: fake sshd: bad directive"):
+                mod.write_ssh_config("Port 2222\nINVALID-DIRECTIVE yes\n", target=target)
+        self.assertEqual(target.read_text(), "Port 22\n")
+        self.assertEqual(target.stat().st_ino, inode)
+        # The staged file is removed: only the fake sshd and the untouched config remain.
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["fake-sshd", "sshd_config"])
+
+    def _fake_tailscale(self, stdout, status=0):
+        """tailscale whois --json ADDR stand-in: records its arguments, prints stdout, exits status."""
+        calls = self.root / "tailscale-calls"
+        answer = self.root / "tailscale-answer"
+        answer.write_text(stdout, encoding="utf-8")
+        path = self.root / "fake-tailscale"
+        path.write_text("#!/bin/sh\n"
+                        f'printf "%s\\n" "$*" >>"{calls}"\n'
+                        f'cat "{answer}"\n'
+                        f"exit {status}\n")
+        path.chmod(0o755)
+        return path, calls
+
+    def test_tailnet_identity_asks_tailscale_for_tailnet_addresses_only(self):
+        whois = json.dumps({"Node": {"ComputedName": "macbook", "Name": "macbook.tail1234.ts.net.",
+                                     "Hostinfo": {"Hostname": "MacBook-Pro"}},
+                            "UserProfile": {"LoginName": "alice@example.com"}})
+        cli, calls = self._fake_tailscale(whois)
+        with patch.object(mod, "TAILSCALE_CLI", str(cli)):
+            for addr in ("100.64.17.9", "fd7a:115c:a1e0::9", "::ffff:100.101.2.3"):
+                with self.subTest(addr=addr):
+                    self.assertEqual(mod.tailnet_identity(addr), ("macbook", "alice@example.com"))
+            asked = calls.read_text()
+            # Loopback, LAN, link-local and addresses just outside the tailnet ranges: unknown,
+            # and the CLI is never run for them.
+            for addr in ("127.0.0.1", "192.168.1.20", "10.0.0.5", "100.128.0.1", "::1", "fe80::1%eth0",
+                         "fd7a:115c:a1e1::1", "not an address", ""):
+                with self.subTest(addr=addr):
+                    self.assertEqual(mod.tailnet_identity(addr), ("", ""))
+            self.assertEqual(calls.read_text(), asked)
+        self.assertEqual(asked.splitlines(), ["whois --json 100.64.17.9", "whois --json fd7a:115c:a1e0::9",
+                                              "whois --json 100.101.2.3"])
+
+    def test_tailnet_identity_name_fallbacks_and_control_characters(self):
+        cases = (
+            # No ComputedName: the first label of Node.Name, not Hostinfo.
+            ({"Node": {"Name": "laptop.tail1234.ts.net.", "Hostinfo": {"Hostname": "ignored"}},
+              "UserProfile": {"LoginName": "bob@example.com"}}, ("laptop", "bob@example.com")),
+            # Neither: Hostinfo.Hostname; no login known.
+            ({"Node": {"Hostinfo": {"Hostname": "pixel-7"}}, "UserProfile": {}}, ("pixel-7", "")),
+            # Tabs and newlines cannot reach the HOST line (no forged fields or extra lines).
+            ({"Node": {"ComputedName": "evil\thost\nKEY\tforged"}, "UserProfile": {"LoginName": "eve\t@ex\nample"}},
+             ("evilhostKEYforged", "eve@example")),
+        )
+        for whois, expected in cases:
+            cli, _calls = self._fake_tailscale(json.dumps(whois))
+            with self.subTest(expected=expected), patch.object(mod, "TAILSCALE_CLI", str(cli)):
+                self.assertEqual(mod.tailnet_identity("100.100.1.1"), expected)
+
+    def test_tailnet_identity_is_unknown_when_whois_fails_or_answers_badly(self):
+        for stdout, status in (('{"Node": {"ComputedName": "x"}, "UserProfile": {"LoginName": "y"}}', 1),
+                               ("not json", 0),
+                               ("[]", 0),
+                               ('{"Node": "x", "UserProfile": "y"}', 0)):
+            cli, calls = self._fake_tailscale(stdout, status)
+            with self.subTest(stdout=stdout, status=status), patch.object(mod, "TAILSCALE_CLI", str(cli)):
+                self.assertEqual(mod.tailnet_identity("100.64.0.1"), ("", ""))
+                self.assertTrue(calls.is_file())  # it was asked, and its answer was refused
+        with patch.object(mod, "TAILSCALE_CLI", str(self.root / "no-tailscale")):
+            self.assertEqual(mod.tailnet_identity("100.64.0.1"), ("", ""))
 
 
 if __name__ == "__main__":

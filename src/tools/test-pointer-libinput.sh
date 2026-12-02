@@ -32,8 +32,13 @@ if [[ -n ${LIBINPUT_SOURCE:-} ]]; then
 else
     read -r -a libinput_flags <<<"$(pkg-config --cflags --libs libinput)"
 fi
+# The base library (tools/base-library.sh), as every program links it.
+src=$SOURCE
+. "$SOURCE/tools/base-library.sh"
+base_for_tests "$OUT/base-lib"
+# shellcheck disable=SC2086
 gcc -O2 -Wall -Wextra -Werror -I "$SOURCE/base/include" -I "$SOURCE/base" \
-    "$SOURCE/tools/test-pointer-libinput.c" "${libinput_flags[@]}" -lm \
+    "$SOURCE/tools/test-pointer-libinput.c" $BASE_TEST_LINK "${libinput_flags[@]}" \
     -o "$ROOT/test-pointer-libinput"
 
 # The libraries a program needs, at their paths (the loader too).

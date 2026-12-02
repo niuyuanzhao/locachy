@@ -9,8 +9,6 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
 import getpass
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -43,6 +41,9 @@ UNTRUSTED_KEYS = "var/lib/locachy/builder/untrusted-keys"
 ESP_FILES = {"EFI", "EFI/locachy", "EFI/locachy/locachy.efi", "EFI/locachy/locachy-prev.efi",
              "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI"}
 sys.dont_write_bytecode = True
+sys.path[:0] = [d for d in (str(Path(__file__).resolve().parent), str(SOURCE / "link"), "/usr/local/lib/locachy")
+                if d not in sys.path]
+import locachy_sys as lsys  # noqa: E402
 
 # The optional modules chosen as such; the input method's ("choice": "ime")
 # follow the input method choice instead (WITH_IME: make-root.sh adds them,
@@ -52,12 +53,17 @@ MODULES = {k: v for k, v in json.loads((SOURCE / "link/modules.json").read_text(
 FEATURE_PACKAGES = {k: list(v.get("packages") or []) for k, v in MODULES.items()}
 FEATURE_RC_MAP = {k: dict(v.get("rc") or {}) for k, v in MODULES.items()}
 FEATURE_RC = {k: next(iter(rc.items())) for k, rc in FEATURE_RC_MAP.items() if rc}
-_spec = importlib.util.spec_from_file_location("locachy_apps", SOURCE / "link/locachy_apps.py")
-APPS = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(APPS)
-_state_spec = importlib.util.spec_from_file_location("locachy_install_state", SOURCE / "link/locachy_install_state.py")
-INSTALL_STATE = importlib.util.module_from_spec(_state_spec)
-_state_spec.loader.exec_module(INSTALL_STATE)
+APPS = lsys.load_helper("locachy_apps.py", extra_dirs=(SOURCE / "link",))
+INSTALL_STATE = lsys.load_helper("locachy_install_state.py", extra_dirs=(SOURCE / "link",))
+_STORAGE = None
+
+
+def storage():
+    """locachy_storage.py of this source (its busy_nodes is the one in-use rule), loaded on first use."""
+    global _STORAGE
+    if _STORAGE is None:
+        _STORAGE = lsys.load_helper("locachy_storage.py", extra_dirs=(SOURCE / "link",))
+    return _STORAGE
 
 
 def host_preset_packages(containers, presets_dir=None, known=None):
@@ -449,9 +455,7 @@ def untrusted_keys(root):
             if len(parts) == 2 and re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", parts[1])]
 
 
-def partition_child(disk, number):
-    sep = "p" if re.search(r"[0-9]$", disk) else ""
-    return f"{disk}{sep}{number}"
+partition_child = lsys.partition_path
 
 
 def same_device_path(a, b):
@@ -560,10 +564,7 @@ def valid_repo_url(url):
     return bool(url) and url.startswith(("https://", "ssh://", "git@")) and not re.search(r'[\s"\\$`]', url)
 
 
-def valid_branch(name):
-    """A branch name git accepts and that is safe as one fetch argument."""
-    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", name or "")) and ".." not in name \
-        and "//" not in name and not name.endswith(("/", ".", ".lock"))
+valid_branch = lsys.valid_branch_name
 
 
 def detect_source_git(source_dir=None, origin_file=SOURCE_ORIGIN):
@@ -598,20 +599,22 @@ def source_line():
     and branch, and how the live entry got it (LOCACHY_SOURCE: fetched now,
     fetched before, or the medium's own, and why). not_newest: the newest
     was to be fetched and was not."""
-    repo, branch, commit = detect_source_git()
-    how = os.environ.get("LOCACHY_SOURCE", "")
+    return _origin_line(os.environ.get("LOCACHY_SOURCE", ""), *detect_source_git())
+
+
+def _origin_line(how, repo, branch, commit):
+    """(text, not_newest) of a source or catalog, by how the live entry got it."""
+    why = how.split(": ", 1)[1] if ": " in how else ""
     short = commit[:12] if commit else "unknown commit"
     if how == "bundled: updates are off":
         return f"this medium's own, {short} (updates are off)", False
     if how.startswith("bundled: "):
-        return f"this medium's own, {short}; {how[len('bundled: '):]}", True
+        return f"this medium's own, {short}; {why}", True
     line = f"{short} of {repo} ({branch})"
-    if how == "fetched":
-        return line + ", the newest, fetched now", False
-    if how == "fetched earlier":
-        return line + ", fetched earlier", False
+    if how in ("fetched", "fetched earlier"):
+        return line + (", the newest, fetched now" if how == "fetched" else ", fetched earlier"), False
     if how.startswith("fetched before: "):
-        return line + ", fetched before; " + how[len("fetched before: "):], True
+        return line + ", fetched before; " + why, True
     return line, False
 
 
@@ -649,24 +652,11 @@ def apps_line():
     """(text, not_newest): which app presets this run installs, as
     source_line says it of the source (LOCACHY_APPS: fetched now, fetched
     before, or the medium's own, and why)."""
-    repo, branch, commit = detect_apps_git()
     how = os.environ.get("LOCACHY_APPS", "")
-    why = how.split(": ", 1)[1] if ": " in how else ""
     if not apps_meta():
+        why = how.split(": ", 1)[1] if ": " in how else ""
         return "none" + (f"; {why}" if why else ""), True
-    short = commit[:12] if commit else "unknown commit"
-    if how == "bundled: updates are off":
-        return f"this medium's own, {short} (updates are off)", False
-    if how.startswith("bundled: "):
-        return f"this medium's own, {short}; {why}", True
-    line = f"{short} of {repo} ({branch})"
-    if how == "fetched":
-        return line + ", the newest, fetched now", False
-    if how == "fetched earlier":
-        return line + ", fetched earlier", False
-    if how.startswith("fetched before: "):
-        return line + ", fetched before; " + why, True
-    return line, False
+    return _origin_line(how, *detect_apps_git())
 
 
 def print_source():
@@ -676,32 +666,26 @@ def print_source():
     print(("App presets (not the newest): " if not_newest else "App presets: ") + text, flush=True)
 
 
-def apps_source(args):
-    """(repo, branch) the installed system takes app presets from: what was
-    given (--apps-repo, --apps-branch; repo "off" disables), else where the
-    catalog came from."""
-    repo, branch, _ = detect_apps_git()
-    want_repo = (getattr(args, "apps_repo", "") or "").strip()
-    want_branch = (getattr(args, "apps_branch", "") or "").strip()
+def _chosen_source(args, prefix, detected, what):
+    """(repo, branch, commit): --PREFIX-repo / --PREFIX-branch when given (repo "off" disables), else detected."""
+    repo, branch, commit = detected
+    want_repo = (getattr(args, f"{prefix}_repo", "") or "").strip()
+    want_branch = (getattr(args, f"{prefix}_branch", "") or "").strip()
     if want_repo and want_repo != "off" and not valid_repo_url(want_repo):
-        raise ValueError("App presets repository must be an https://, ssh:// or git@ URL, or off: " + want_repo)
+        raise ValueError(f"{what.capitalize()} repository must be an https://, ssh:// or git@ URL, or off: " + want_repo)
     if want_branch and not valid_branch(want_branch):
-        raise ValueError("Invalid app presets branch name: " + want_branch)
-    return want_repo or repo, want_branch or branch
+        raise ValueError(f"Invalid {what} branch name: " + want_branch)
+    return want_repo or repo, want_branch or branch, commit
+
+
+def apps_source(args):
+    """(repo, branch) the installed system takes app presets from."""
+    return _chosen_source(args, "apps", detect_apps_git(), "app presets")[:2]
 
 
 def update_source(args):
-    """(repo, branch, commit) the installed system takes updates from: what
-    was given (--update-repo, --update-branch; repo "off" disables), else
-    where this source came from."""
-    repo, branch, commit = detect_source_git()
-    want_repo = (getattr(args, "update_repo", "") or "").strip()
-    want_branch = (getattr(args, "update_branch", "") or "").strip()
-    if want_repo and want_repo != "off" and not valid_repo_url(want_repo):
-        raise ValueError("Update repository must be an https://, ssh:// or git@ URL, or off: " + want_repo)
-    if want_branch and not valid_branch(want_branch):
-        raise ValueError("Invalid update branch name: " + want_branch)
-    return want_repo or repo, want_branch or branch, commit
+    """(repo, branch, commit) the installed system takes updates from."""
+    return _chosen_source(args, "update", detect_source_git(), "update")
 
 
 def valid_hostname(name):
@@ -823,8 +807,6 @@ WINMAINT_MIN_GIB = 40
 WINMAINT_DEFAULT_GIB = winmaint_default_gib()
 WINMAINT_MAX_GIB = 4096
 WINMAINT_OVERHEAD_MIB = 256
-# locachy-winmaint's GPT partition names: it finds its triplet by them.
-WINMAINT_PART_LABELS = ("LOCACHY_WIN_ESP", "LOCACHY_WIN_MSR", "LOCACHY_WIN_C")
 KEYMAPS = "/usr/share/kbd/keymaps"
 ZONEINFO = "/usr/share/zoneinfo"
 
@@ -949,8 +931,11 @@ def extra_volume_packages(args):
 
 def default_features(language):
     features = {k for k, v in MODULES.items() if v.get("default_wizard")}
-    if (language or "").startswith("zh"):
-        features.add("cjk-fonts")
+    lang = language or ""
+    for k, v in MODULES.items():
+        fc_lang = v.get("fontconfig_lang")
+        if fc_lang and lang.startswith(fc_lang):
+            features.add(k)
     return features
 
 
@@ -1038,7 +1023,7 @@ def block_devices(path=None):
 
 def winmaint_partition(node):
     """Whether an lsblk node is one of locachy-winmaint's partitions (by its GPT name)."""
-    return node.get("type") == "part" and (node.get("partlabel") or "") in WINMAINT_PART_LABELS
+    return storage().is_winmaint_partition(node)
 
 
 def winmaint_free_tail(dev):
@@ -1061,17 +1046,11 @@ def winmaint_free_tail(dev):
 
 def in_use(device):
     """Why DEVICE or a part of it cannot be written now (mounted, swap, an
-    open LUKS or LVM on it), or ""."""
-    def walk(node):
-        yield node
-        for child in node.get("children") or []:
-            yield from walk(child)
-    for node in walk(device):
-        points = [p for p in node.get("mountpoints") or [] if p]
-        if points:
-            return f"{node['path']} is in use ({', '.join(points)})"
-        if node is not device and node.get("type") != "part":
-            return f"{node['path']} is open ({node.get('type')}): close it first"
+    open LUKS or LVM on it), or "". The rule is locachy_storage.busy_nodes."""
+    for path, kind, detail in storage().busy_nodes(device):
+        if kind == "holder":
+            return f"{path} is open ({detail}): close it first"
+        return f"{path} is in use ({detail})"
     return ""
 
 
@@ -1161,8 +1140,8 @@ def check_targets(args):
                 fs = filesystem(canonical(mpath))
                 if fs["source"].startswith("/dev/"):
                     primary_ancestors |= ancestors(fs["source"])
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise ValueError(f"Cannot resolve primary filesystem disk for {mpath}: {error}") from error
 
     vols = parse_extra_volumes(getattr(args, "extra_volume", None) or [],
                                encrypt_root=bool(getattr(args, "encrypt", False)))
@@ -1438,6 +1417,11 @@ def describe(parser):
     }
 
 
+def config_helper():
+    """locachy_config.py of the installer source tree, else the installed lib."""
+    return lsys.load_helper("locachy_config.py", extra_dirs=(SOURCE / "link",))
+
+
 def apply_customizations(args, root):
     """Apply standard OS identity (hostname, hosts, locale.conf, vconsole.conf,
     timezone, NTP, NetworkManager profiles), optional modules, LUKS marker and
@@ -1498,10 +1482,8 @@ def apply_customizations(args, root):
                 added.append(pkg)
                 existing.add(pkg)
         if added:
-            with manifest.open("a", encoding="utf-8") as f:
-                f.write("\n# Selected during installation\n")
-                for pkg in added:
-                    f.write(pkg + "\n")
+            addition = ("\n# Selected during installation\n" + "".join(pkg + "\n" for pkg in added)).encode("utf-8")
+            config_helper().transaction(manifest, lambda original: (original or b"") + addition)
             manifest_changed = True
 
     if getattr(args, "encrypt", False):
@@ -1530,8 +1512,9 @@ def apply_customizations(args, root):
     extra_vols = parse_extra_volumes(getattr(args, "extra_volume", None) or [],
                                      encrypt_root=bool(getattr(args, "encrypt", False)))
     compute_vol = next((v["name"] for v in extra_vols if v["compute_storage"]), "")
-    drop_rc = ("service_link=", "debug_link_interface=", "debug_link_mac=", "login_skip=", "language=",
-               "update_repo=", "update_branch=", "apps_repo=", "apps_branch=", "machine=", "keymap=")
+    drop_rc = ("service_link=", "debug_peer=", "debug_port=", "debug_link_interface=", "debug_link_mac=",
+               "login_skip=", "language=", "update_repo=", "update_branch=", "apps_repo=", "apps_branch=",
+               "machine=", "keymap=")
     if compute_vol:
         drop_rc += ("compute_storage=",)
     if getattr(args, "winmaint_disk", None):
@@ -1576,7 +1559,9 @@ def apply_customizations(args, root):
         lines.append(f'compute_storage="{compute_vol}"')
     if getattr(args, "winmaint_disk", None):
         lines.append(f'winmaint_size_gib="{int(args.winmaint_gib)}"')
-    rc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rc_payload = ("\n".join(lines) + "\n").encode("utf-8")
+    config_helper().transaction(rc, lambda _old: rc_payload)
+    os.chmod(rc, 0o644)
 
     # All of the catalog the installed system's (its updates start from it),
     # the chosen presets its configurations.
@@ -1590,11 +1575,7 @@ def apply_customizations(args, root):
 
 
 def winmaint_helper():
-    loader = importlib.machinery.SourceFileLoader("winmaint", str(SOURCE / "link/locachy-winmaint"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    helper = importlib.util.module_from_spec(spec)
-    loader.exec_module(helper)
-    return helper
+    return lsys.load_helper("locachy-winmaint", extra_dirs=(SOURCE / "link",))
 
 
 def winmaint_container_present(root):
@@ -1703,7 +1684,9 @@ def selected_package_roots(args):
              for name in line.split("#", 1)[0].split()}
     ime = effective_ime(args)
     if ime == "off":
-        names = {name for name in names if name not in ("librime", "words") and not name.startswith("rime-")}
+        # The input method's packages are the ones modules.json declares for its choice.
+        ime_packages = {p for m in modules.values() if m.get("choice") == "ime" for p in m.get("packages", [])}
+        names = {name for name in names if name not in ime_packages}
     chosen = parse_csv_items(args.features)
     choice = {"en": "ime", "zh": "ime-zh"}.get(ime)
     if choice:
@@ -1743,10 +1726,7 @@ def selected_package_roots(args):
 
 
 def install_key_helper():
-    spec = importlib.util.spec_from_file_location("locachy_install_keys", SOURCE / "link/locachy_install_keys.py")
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
-    return helper
+    return lsys.load_helper("locachy_install_keys.py", extra_dirs=(SOURCE / "link",))
 
 
 def preflight_keys(args):
@@ -1833,14 +1813,19 @@ def apply_extra_volumes(args, root):
         if winmaint_anc is None:
             try:
                 winmaint_anc = ancestors(winmaint_disk)
-            except (OSError, subprocess.SubprocessError):
-                winmaint_anc = set()
+            except (OSError, subprocess.SubprocessError) as error:
+                raise RuntimeError(
+                    f"Cannot determine physical disk ancestors for --winmaint-disk {winmaint_disk}: {error}"
+                ) from error
         if not winmaint_anc:
-            return False
+            raise RuntimeError(f"Empty physical disk ancestor set for --winmaint-disk {winmaint_disk}")
         try:
-            return bool(ancestors(dev_path) & winmaint_anc)
-        except (OSError, subprocess.SubprocessError):
-            return False
+            dev_anc = ancestors(dev_path)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(
+                f"Cannot determine physical disk ancestors for extra volume device {dev_path}: {error}"
+            ) from error
+        return bool(dev_anc & winmaint_anc)
 
     storage_tool = SOURCE / "link/locachy-storage"
     try:
@@ -1918,8 +1903,13 @@ def install(args, root, esp, root_fs, esp_fs, level):
         # takes them, and so does the installed system.
         if not getattr(args, "no_rank_mirrors", False):
             print("Ranking the mirrors (reflector, rate-mirrors)...", flush=True)
-            if subprocess.run([sys.executable, "-I", str(SOURCE / "link/locachy-repos"), "rank",
-                               "--cachyos-levels", "v3,v4"]).returncode != 0:
+            repos_tool = [sys.executable, "-I", str(SOURCE / "link/locachy-repos")]
+            # The CachyOS level lists this CPU level's stack uses (v3, v4, or none), as locachy-repos resolves them.
+            found = subprocess.run(repos_tool + ["cachyos-levels", "--level", level, "--cpu", cpu],
+                                   capture_output=True, text=True)
+            ranked = found.returncode == 0 and subprocess.run(
+                repos_tool + ["rank", "--cachyos-levels=" + ",".join(found.stdout.split())]).returncode == 0
+            if not ranked:
                 print("Some mirror lists were not ranked; they stay as they are.", flush=True)
         command = ["bash", str(SOURCE / "make-root.sh"), "--target-root", str(root),
                    "--work-dir", str(work), "--cache-dir", str(cache), "--cpu", cpu, level]
@@ -2107,9 +2097,12 @@ def install(args, root, esp, root_fs, esp_fs, level):
 
 def target_tpm_status(root):
     try:
-        return json.loads(output(["arch-chroot", str(root), "/usr/local/bin/locachy-tpm", "status", "--json"]))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {}
+        data = json.loads(output(["arch-chroot", str(root), "/usr/local/bin/locachy-tpm", "status", "--json"]))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Failed to query target TPM status (locachy-tpm status --json): {error}") from error
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid target TPM status: expected JSON object")
+    return data
 
 
 def tpm_install(args, root):
@@ -2144,14 +2137,16 @@ def secure_boot_install(args, root, esp):
     try:
         enroll = run(tool + ["secure-boot", "--enroll"] + (["--microsoft"] if args.secure_boot_microsoft else []),
                      check=False)
-        try:
-            st = json.loads(output(tool + ["status", "--json"]))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            st = {}
+        st = target_tpm_status(root)
+        # A nonzero exit is surfaced, never silent. Keys the firmware already
+        # holds still count: on a resumed installation enrollment refuses once the
+        # firmware has left setup mode, and test-install pins that contract.
         enrolled = enroll.returncode == 0 or bool(st.get("own_keys_in_db"))
-        if not enrolled:
-            print("Secure Boot: this computer's keys were not enrolled (the reason above); the boot image is "
-                  "signed with them, and settings' Secure Boot row enrolls them later", flush=True)
+        if enroll.returncode != 0:
+            print(f"Secure Boot: locachy-tpm secure-boot --enroll exited {enroll.returncode} (the reason above)"
+                  + ("; the keys the firmware already holds are used" if enrolled else
+                     "; this computer's keys were not enrolled: the boot image is signed with them, and "
+                     "settings' Secure Boot row enrolls them later"), flush=True)
         if getattr(args, "encrypt", False) and getattr(args, "tpm", False):
             if enrolled and st.get("tpm_version") == 2:
                 run(tool + ["prepare", "--passphrase-stdin"], input=luks_passphrase(args) + "\n", text=True)
@@ -2182,7 +2177,7 @@ def interactive_wizard(args):
 
     while True:
         print("\n=== LOCachy Interactive Installer ===")
-        print(f"  1. Target disk / mounts : " + (
+        print("  1. Target disk / mounts : " + (
             f"auto-partition {args.disk} (swap {args.swap_gib}G)" if args.disk else
             f"format ESP={args.format_esp} Root={args.format_root} Swap={args.format_swap or 'none'}" if args.format_root else
             f"mounted Root={args.root or '(not set)'} ESP={args.esp or '(not set)'}"
@@ -2211,7 +2206,7 @@ def interactive_wizard(args):
               f"copy live Wi-Fi={'ON' if args.copy_network else 'OFF'} ({len(live_nm_connections())} profile(s))")
         repo, branch, _ = update_source(args)
         apps_repo, apps_branch = apps_source(args)
-        print(f" 11. Updates from         : " + ("off (no source updates)" if repo == "off" else f"{repo}, branch {branch}")
+        print(" 11. Updates from         : " + ("off (no source updates)" if repo == "off" else f"{repo}, branch {branch}")
               + "; app presets " + ("off" if apps_repo == "off" else f"{apps_repo}, branch {apps_branch}"))
         print(f" 12. Repositories         : {', '.join(repo_sections(args.repos)) or 'none'}; mirrors "
               + ("kept as they are" if args.no_rank_mirrors else "ranked from here first"))

@@ -3,6 +3,7 @@
 import gzip
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -110,8 +111,10 @@ class BootTransaction(unittest.TestCase):
         (self.fs / "usr/local/lib/locachy/locachy_jobs.py").write_text(
             'import sys\nprint("offline transaction fixture", file=sys.stderr)\nsys.exit(100)\n')
         script = (SOURCE / "link/locachy-boot").read_text()
-        for prefix in ("/usr/", "/etc/", "/var/", "/efi", "/boot/", "/run/lock"):
-            script = script.replace(prefix, str(self.fs) + prefix)
+        # One pass, so the root inserted for one prefix is never rewritten for
+        # another (a scratch directory under /var/ would be doubled).
+        prefixes = re.compile("|".join(map(re.escape, ("/usr/", "/etc/", "/var/", "/efi", "/boot/", "/run/lock"))))
+        script = prefixes.sub(lambda m: str(self.fs) + m.group(0), script)
         self.script = self.root / "boot.sh"
         self.script.write_text(script)
         self.helper = self.root / "double.py"
@@ -173,6 +176,7 @@ elif tool == "gzip":
         sys.stdout.buffer.write(data)
 elif tool == "ukify":
     (root / "ukify-called").touch()
+    (root / "ukify-args").write_text("\\n".join(args) + "\\n")
     if os.environ.get("TEST_FAILURE") == "ukify":
         sys.exit(1)
     src = Path(next(a.split("=", 1)[1] for a in args if a.startswith("--initrd=")))
@@ -191,6 +195,11 @@ else:
 ''')
         for tool in ("pacman", "gen_init_cpio", "ukify", "findmnt", "sync", "efi"):
             self.write_double(tool)
+        # sbverify is a plain shell double: it records its arguments and fails when TEST_FAILURE=sbverify.
+        sbverify = self.bin / "sbverify"
+        sbverify.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >>"$TEST_ROOT/sbverify.log"\n'
+                            '[ "${TEST_FAILURE:-}" != sbverify ]\n')
+        sbverify.chmod(0o755)
         shutil.copyfile(self.bin / "gen_init_cpio", init.parent / "gen_init_cpio")
         (init.parent / "gen_init_cpio").chmod(0o755)
         shutil.copyfile(self.bin / "efi", self.fs / "usr/local/bin/locachy-efi")
@@ -288,6 +297,88 @@ else:
                 if process.poll() is None:
                     process.kill()
                 process.wait(timeout=10)
+
+    def test_half_keypair_fails_without_building_an_unsigned_image(self):
+        sb_dir = self.fs / "var/lib/sbctl/keys/db"
+        pcr_dir = self.fs / "etc/systemd"
+        cases = [
+            ("sb key only", sb_dir / "db.key", sb_dir / "db.pem", "incomplete Secure Boot keypair"),
+            ("sb cert only", sb_dir / "db.pem", sb_dir / "db.key", "incomplete Secure Boot keypair"),
+            ("pcr key only", pcr_dir / "tpm2-pcr-private-key.pem", pcr_dir / "tpm2-pcr-public-key.pem",
+             "incomplete PCR 11 keypair"),
+            ("pcr pub only", pcr_dir / "tpm2-pcr-public-key.pem", pcr_dir / "tpm2-pcr-private-key.pem",
+             "incomplete PCR 11 keypair"),
+        ]
+        for label, present, absent, expected_err in cases:
+            with self.subTest(case=label):
+                for p in (sb_dir / "db.key", sb_dir / "db.pem",
+                          pcr_dir / "tpm2-pcr-private-key.pem", pcr_dir / "tpm2-pcr-public-key.pem",
+                          self.root / "ukify-called", self.root / "sbverify.log"):
+                    p.unlink(missing_ok=True)
+                present.parent.mkdir(parents=True, exist_ok=True)
+                present.write_text("half\n")
+                self.assertFalse(absent.exists())
+                result = self.run_boot()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected_err, result.stderr)
+                self.assertNotIn("signed for Secure Boot", result.stdout)
+                self.assertNotIn("PCR 11 policy signed", result.stdout)
+                self.assertFalse((self.root / "ukify-called").exists())
+                for path, data in self.original.items():
+                    self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(list(self.boot.glob(".work.*")), [])
+
+    def test_complete_sb_keypair_verifies_the_signature_before_publishing(self):
+        sb_dir = self.fs / "var/lib/sbctl/keys/db"
+        sb_dir.mkdir(parents=True, exist_ok=True)
+        (sb_dir / "db.key").write_text("key\n")
+        cert = sb_dir / "db.pem"
+        cert.write_text("cert\n")
+        # A bad signature stops publication and leaves the old boot images untouched.
+        bad = self.run_boot(TEST_FAILURE="sbverify")
+        self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
+        self.assertIn("Secure Boot signature verification failed", bad.stderr)
+        self.assertNotIn("signed for Secure Boot", bad.stdout)
+        self.assertIn(f"--cert {cert}", (self.root / "sbverify.log").read_text())
+        for path, data in self.original.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(list(self.boot.glob(".work.*")), [])
+        # The image is built with this key and certificate; a good signature publishes it as verified.
+        args = (self.root / "ukify-args").read_text().splitlines()
+        self.assertIn(f"--secureboot-private-key={sb_dir / 'db.key'}", args)
+        self.assertIn(f"--secureboot-certificate={cert}", args)
+        self.assertNotIn("--phases=enter-initrd", args)
+        (self.root / "sbverify.log").unlink()
+        good = self.run_boot()
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertIn("locachy-boot: the image is signed for Secure Boot (verified)\n", good.stdout)
+        self.assertIn(f"--cert {cert}", (self.root / "sbverify.log").read_text())
+        self.assertNotEqual((self.boot / "locachy.efi").read_bytes(), self.original[self.boot / "locachy.efi"])
+
+    def test_without_keys_the_image_is_reported_unsigned_and_nothing_is_verified(self):
+        result = self.run_boot()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("locachy-boot: the image is unsigned\n", result.stdout)
+        self.assertNotIn("signed for Secure Boot", result.stdout)
+        self.assertFalse((self.root / "sbverify.log").exists())
+        self.assertNotIn("--secureboot-private-key", (self.root / "ukify-args").read_text())
+        self.assertNotEqual((self.boot / "locachy.efi").read_bytes(), self.original[self.boot / "locachy.efi"])
+
+    def test_sb_and_pcr_keypairs_both_sign_and_both_are_reported(self):
+        sb_dir = self.fs / "var/lib/sbctl/keys/db"
+        pcr_dir = self.fs / "etc/systemd"
+        for path in (sb_dir / "db.key", sb_dir / "db.pem", pcr_dir / "tpm2-pcr-private-key.pem",
+                     pcr_dir / "tpm2-pcr-public-key.pem"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture\n")
+        result = self.run_boot()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("locachy-boot: the image is signed for Secure Boot (verified), PCR 11 policy signed\n",
+                      result.stdout)
+        args = (self.root / "ukify-args").read_text().splitlines()
+        self.assertIn(f"--pcr-private-key={pcr_dir / 'tpm2-pcr-private-key.pem'}", args)
+        self.assertIn(f"--pcr-public-key={pcr_dir / 'tpm2-pcr-public-key.pem'}", args)
+        self.assertIn("--phases=enter-initrd", args)
 
 
 if __name__ == "__main__":

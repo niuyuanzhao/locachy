@@ -11,5 +11,6 @@
   "adapter": "adapter.sh",
   "inputs": ["cli.patch"],
   "source_directory": "libinput",
-  "gate": "libinput-tools-cli-v1"
+  "gate": "libinput-tools-cli-v1",
+  "jobserver": "ninja"
 }

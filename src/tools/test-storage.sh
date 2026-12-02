@@ -26,7 +26,9 @@ python3 -m py_compile "$src/link/locachy_storage.py" "$src/link/locachy-storage"
 note PASS "syntax: locachy_storage.py, locachy-storage, locachy-compute compile cleanly"
 
 cat >"$out/driver.py" <<'PYEOF'
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -590,6 +592,36 @@ check("winmaint: a partition recorded in state.json counts without its GPT name;
       d7 and d7["maintenance_windows"] and not d7["partitions"][0]["attachable"]
       and wm_disks(OUT / "no-state-root")["/dev/nvme7n1"]["available_for_format"], json.dumps(d7)[:400])
 
+# Any other mount or a holder (LVM, md, dm-crypt) makes a disk in use: never
+# offered for format nor formatted, and not reported as a system disk.
+def busy_part(path, n, fstype, **extra):
+    return dict(wm_part(path, f"b{n}b{n}b{n}b{n}-0000-0000-0000-00000000000{n}", "", fstype, 64 * 1024**3, 2048), **extra)
+
+busy_tree = [
+    wm_disk("/dev/sdb", 64 * 1024**3, [busy_part("/dev/sdb1", 1, "ext4", mountpoints=["/mnt/backup"])]),
+    wm_disk("/dev/sdc", 64 * 1024**3, [busy_part("/dev/sdc1", 2, "LVM2_member", children=[
+        {"path": "/dev/mapper/vg-lv", "name": "vg-lv", "type": "lvm", "mountpoints": [None]}])]),
+    wm_disk("/dev/sde", 64 * 1024**3, [busy_part("/dev/sde1", 3, "ext4")]),
+]
+bd = {d["path"]: d for d in st.list_disks(root=OUT / "busy-root", blockdevices=busy_tree)}
+sb, sc, se = bd.get("/dev/sdb", {}), bd.get("/dev/sdc", {}), bd.get("/dev/sde", {})
+check("in use: a disk with a partition mounted elsewhere is never available for format, and says where",
+      sb and not sb["available_for_format"] and not sb["system"] and "mounted at /mnt/backup" in sb["in_use_reason"],
+      json.dumps(sb)[:400])
+check("in use: a disk held by LVM is never available for format",
+      sc and not sc["available_for_format"] and "held by lvm" in sc["in_use_reason"], json.dumps(sc)[:400])
+check("in use: an idle disk stays available for format", se and se["available_for_format"], json.dumps(se)[:400])
+for disk, why in (("/dev/sdb", "mounted at /mnt/backup"), ("/dev/sdc", "held by lvm")):
+    expect_error(f"in use: format refuses {disk} ({why})",
+                 lambda disk=disk: st._ensure_safe_target_disks([disk], mode="format", cfg={"schema": 1, "volumes": []},
+                                                                blockdevices=busy_tree), why)
+expect_error("in use: attach refuses a mounted partition",
+             lambda: st._ensure_safe_target_disks(["/dev/sdb1"], mode="attach", cfg={"schema": 1, "volumes": []},
+                                                  blockdevices=busy_tree), "mounted at /mnt/backup")
+nodes, _ = st._ensure_safe_target_disks(["/dev/sde1"], mode="attach", cfg={"schema": 1, "volumes": []},
+                                        blockdevices=busy_tree)
+check("in use: an idle partition can still be attached", [n["path"] for n in nodes] == ["/dev/sde1"])
+
 def no_disk_writes(*a, **k):
     raise AssertionError("reached partitioning")
 
@@ -732,36 +764,289 @@ try:
 finally:
     st.SYS_BLOCK_DIR = orig_sys_block
 
-# mount_all bounded retry when a member disk finishes probing on attempt 2
+# mount_all bounded retry: retries MissingMembersError, does NOT retry plain StorageError,
+# and mount_volume itself raises MissingMembersError when member devices are absent.
 retry_vfile = OUT / "retry-volumes.json"
+retry_sroot = OUT / "retry-srv"
+retry_mi = OUT / "retry-mountinfo"
+retry_sroot.mkdir(parents=True, exist_ok=True)
+retry_mi.write_text("", encoding="utf-8")
+empty_lsblk = OUT / "empty-lsblk.json"
+empty_lsblk.write_text(json.dumps({"blockdevices": []}), encoding="utf-8")
 os.environ["LOCACHY_VOLUMES_FILE"] = str(retry_vfile)
+os.environ["LOCACHY_STORAGE_ROOT"] = str(retry_sroot)
+os.environ["LOCACHY_STORAGE_MOUNTINFO"] = str(retry_mi)
+os.environ["LOCACHY_STORAGE_LSBLK_JSON"] = str(empty_lsblk)
 os.environ["LOCACHY_STORAGE_MOUNT_RETRY_S"] = "0.01"
 st.save_config({"schema": 1, "volumes": [vol_omen]})
-attempts = {"data": 0}
-orig_mount_vol = st.mount_volume
-def fake_mount_vol(name, **kw):
-    attempts[name] = attempts.get(name, 0) + 1
-    if attempts[name] == 1:
-        raise st.StorageError("volume 'data': missing 1/1 member(s): 4f55d91e")
-    return {"name": name, "mountpoint": "/srv/storage/data", "drives_path": "", "already_mounted": False}
 try:
-    st.mount_volume = fake_mount_vol
-    mres = st.mount_all()
-    check("pre-udev: mount_all retries transient missing-member error and succeeds on attempt 2",
-          attempts["data"] == 2 and mres["mounted"] == ["data"] and not mres["errors"],
-          f"attempts={attempts} res={mres}")
+    raised_exc = None
+    try:
+        st.mount_volume("data")
+    except Exception as exc:
+        raised_exc = exc
+    check("pre-udev: mount_volume raises MissingMembersError (not plain StorageError) when members are absent",
+          type(raised_exc) is st.MissingMembersError and "missing 1/1 member(s)" in str(raised_exc),
+          f"exc={type(raised_exc).__name__}: {raised_exc}")
+
+    attempts = {"data": 0}
+    orig_mount_vol = st.mount_volume
+    def fake_mount_vol(name, **kw):
+        attempts[name] = attempts.get(name, 0) + 1
+        if attempts[name] == 1:
+            raise st.MissingMembersError("volume 'data': missing 1/1 member(s): 4f55d91e")
+        return {"name": name, "mountpoint": "/srv/storage/data", "drives_path": "", "already_mounted": False}
+    try:
+        st.mount_volume = fake_mount_vol
+        mres = st.mount_all()
+        check("pre-udev: mount_all retries MissingMembersError and succeeds on attempt 2",
+              attempts["data"] == 2 and mres["mounted"] == ["data"] and not mres["errors"],
+              f"attempts={attempts} res={mres}")
+
+        plain_attempts = {"data": 0}
+        def fake_mount_vol_plain(name, **kw):
+            plain_attempts[name] = plain_attempts.get(name, 0) + 1
+            raise st.StorageError("volume 'data': missing 1/1 member(s): 4f55d91e")
+        st.mount_volume = fake_mount_vol_plain
+        mres_plain = st.mount_all()
+        check("pre-udev: mount_all does NOT retry plain StorageError even with missing-member text",
+              plain_attempts["data"] == 1
+              and not mres_plain["mounted"]
+              and "data" in mres_plain["errors"]
+              and "missing 1/1 member(s)" in mres_plain["errors"]["data"],
+              f"attempts={plain_attempts} res={mres_plain}")
+    finally:
+        st.mount_volume = orig_mount_vol
 finally:
-    st.mount_volume = orig_mount_vol
-    del os.environ["LOCACHY_VOLUMES_FILE"]
-    del os.environ["LOCACHY_STORAGE_MOUNT_RETRY_S"]
+    for k in (
+        "LOCACHY_VOLUMES_FILE",
+        "LOCACHY_STORAGE_ROOT",
+        "LOCACHY_STORAGE_MOUNTINFO",
+        "LOCACHY_STORAGE_LSBLK_JSON",
+        "LOCACHY_STORAGE_MOUNT_RETRY_S",
+    ):
+        os.environ.pop(k, None)
+
+# 5.8 Btrfs device stats parsers & status_report health semantics
+btrfs_json_zero = json.dumps({
+    "__header": {"version": "1"},
+    "device-stats": [
+        {
+            "device": "/dev/mapper/locachy-vol-pool-0",
+            "devid": 1,
+            "write_io_errs": "0",
+            "read_io_errs": "0",
+            "flush_io_errs": "0",
+            "corruption_errs": "0",
+            "generation_errs": "0",
+        },
+        {
+            "device": "/dev/mapper/locachy-vol-pool-1",
+            "devid": 2,
+            "write_io_errs": 0,
+            "read_io_errs": 0,
+            "flush_io_errs": 0,
+            "corruption_errs": 0,
+            "generation_errs": 0,
+        },
+    ],
+})
+btrfs_json_err = json.dumps({
+    "__header": {"version": "1"},
+    "device-stats": [
+        {
+            "device": "/dev/mapper/locachy-vol-pool-0",
+            "devid": 1,
+            "write_io_errs": "2",
+            "read_io_errs": "0",
+            "flush_io_errs": "0",
+            "corruption_errs": "1",
+            "generation_errs": "0",
+        },
+    ],
+})
+p_j0 = st._parse_btrfs_stats_json(btrfs_json_zero)
+p_jerr = st._parse_btrfs_stats_json(btrfs_json_err)
+check("btrfs-stats: _parse_btrfs_stats_json parses zero and nonzero error samples",
+      p_j0 is not None and p_j0["total_errors"] == 0
+      and set(p_j0["devices"].keys()) == {"/dev/mapper/locachy-vol-pool-0", "/dev/mapper/locachy-vol-pool-1"}
+      and p_jerr is not None and p_jerr["total_errors"] == 3
+      and p_jerr["devices"]["/dev/mapper/locachy-vol-pool-0"]["corruption_errs"] == 1,
+      f"zero={p_j0} err={p_jerr}")
+check("btrfs-stats: _parse_btrfs_stats_json returns None on garbage or empty stats",
+      st._parse_btrfs_stats_json("not json") is None
+      and st._parse_btrfs_stats_json("{}") is None
+      and st._parse_btrfs_stats_json('{"device-stats": []}') is None
+      and st._parse_btrfs_stats_json('{"device-stats": [{"device": "/dev/x"}]}') is None)
+
+btrfs_text_sample = (
+    "[/dev/mapper/locachy-vol-pool-0].write_io_errs    0\n"
+    "[/dev/mapper/locachy-vol-pool-0].read_io_errs     2\n"
+    "[/dev/mapper/locachy-vol-pool-0].flush_io_errs    0\n"
+    "[/dev/mapper/locachy-vol-pool-0].corruption_errs  1\n"
+    "[/dev/mapper/locachy-vol-pool-0].generation_errs  0\n"
+)
+p_txt = st._parse_btrfs_stats_text(btrfs_text_sample)
+check("btrfs-stats: _parse_btrfs_stats_text parses legacy text sample and rejects garbage",
+      p_txt is not None and p_txt["total_errors"] == 3
+      and p_txt["devices"]["/dev/mapper/locachy-vol-pool-0"]["read_io_errs"] == 2
+      and p_txt["devices"]["/dev/mapper/locachy-vol-pool-0"]["corruption_errs"] == 1
+      and st._parse_btrfs_stats_text("ERROR: not a btrfs filesystem\n") is None
+      and st._parse_btrfs_stats_text("") is None,
+      f"parsed={p_txt}")
+
+# status_report health on a mounted btrfs volume across probe failure / zero errors / nonzero errors
+btrfs_vfile = OUT / "btrfs-health-volumes.json"
+btrfs_sroot = OUT / "btrfs-health-srv"
+btrfs_drives = OUT / "btrfs-health-drives"
+btrfs_rc = OUT / "btrfs-health-rc.conf"
+btrfs_mp = btrfs_sroot / "pool"
+btrfs_mp.mkdir(parents=True, exist_ok=True)
+btrfs_drives.mkdir(parents=True, exist_ok=True)
+btrfs_mi = OUT / "btrfs-health-mountinfo"
+btrfs_mi_mp = str(btrfs_mp).replace(" ", "\\040")
+btrfs_mi.write_text(
+    f"999 1 0:99 / {btrfs_mi_mp} rw,noatime - btrfs /dev/mapper/locachy-vol-pool-0 rw\n",
+    encoding="utf-8",
+)
+os.environ["LOCACHY_VOLUMES_FILE"] = str(btrfs_vfile)
+os.environ["LOCACHY_STORAGE_ROOT"] = str(btrfs_sroot)
+os.environ["LOCACHY_DRIVES_DIR"] = str(btrfs_drives)
+os.environ["LOCACHY_STORAGE_RC"] = str(btrfs_rc)
+os.environ["LOCACHY_STORAGE_MOUNTINFO"] = str(btrfs_mi)
+st.save_config({"schema": 1, "volumes": [sample_vol]})
+orig_btrfs_stats = st._btrfs_device_stats
+try:
+    st._btrfs_device_stats = lambda mp: None
+    err_buf = io.StringIO()
+    with contextlib.redirect_stderr(err_buf):
+        rep_none = st.status_report(blockdevices=fixture_a["blockdevices"])
+    v_none = rep_none["volumes"][0]
+    check("btrfs-health: mounted btrfs with unprobeable stats reports 'unknown' and warns on stderr",
+          v_none["mounted"] is True
+          and v_none["health"] == "unknown"
+          and v_none["btrfs_stats"] is None
+          and "failed to probe btrfs device stats" in err_buf.getvalue(),
+          f"vol={v_none} stderr={err_buf.getvalue()!r}")
+
+    zero_stats = {"devices": {"/dev/mapper/locachy-vol-pool-0": {"write_io_errs": 0}}, "total_errors": 0}
+    st._btrfs_device_stats = lambda mp: zero_stats
+    err_buf = io.StringIO()
+    with contextlib.redirect_stderr(err_buf):
+        rep_zero = st.status_report(blockdevices=fixture_a["blockdevices"])
+    v_zero = rep_zero["volumes"][0]
+    check("btrfs-health: mounted btrfs with zero errors reports 'healthy' without the probe warning",
+          v_zero["mounted"] is True
+          and v_zero["health"] == "healthy"
+          and v_zero["btrfs_stats"] == zero_stats
+          and "failed to probe btrfs device stats" not in err_buf.getvalue(),
+          f"vol={v_zero} stderr={err_buf.getvalue()!r}")
+
+    io_err_stats = {"devices": {"/dev/mapper/locachy-vol-pool-0": {"read_io_errs": 4}}, "total_errors": 4}
+    st._btrfs_device_stats = lambda mp: io_err_stats
+    err_buf = io.StringIO()
+    with contextlib.redirect_stderr(err_buf):
+        rep_err = st.status_report(blockdevices=fixture_a["blockdevices"])
+    v_err = rep_err["volumes"][0]
+    check("btrfs-health: mounted btrfs with nonzero errors reports 'io-errors' without the probe warning",
+          v_err["mounted"] is True
+          and v_err["health"] == "io-errors"
+          and v_err["btrfs_stats"] == io_err_stats
+          and "failed to probe btrfs device stats" not in err_buf.getvalue(),
+          f"vol={v_err} stderr={err_buf.getvalue()!r}")
+finally:
+    st._btrfs_device_stats = orig_btrfs_stats
+    for k in (
+        "LOCACHY_VOLUMES_FILE",
+        "LOCACHY_STORAGE_ROOT",
+        "LOCACHY_DRIVES_DIR",
+        "LOCACHY_STORAGE_RC",
+        "LOCACHY_STORAGE_MOUNTINFO",
+    ):
+        os.environ.pop(k, None)
+
+# 5.9 Shared disk classification from drives.c (published file + --classify fallback),
+#     dm-crypt holder attachability, and read_rc_value fail-closed on OSError.
+cls_tree = [
+    {"path": "/dev/sdu", "kname": "sdu", "type": "disk", "size": 64 * 1024**3, "tran": "sata", "ro": False, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/sdv", "kname": "sdv", "type": "disk", "size": 64 * 1024**3, "tran": "sata", "ro": False, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/sdw", "kname": "sdw", "type": "disk", "size": 64 * 1024**3, "tran": "sbp2", "ro": False, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/sdx", "kname": "sdx", "type": "disk", "size": 64 * 1024**3, "tran": "usb", "ro": False, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/mmcblk0", "kname": "mmcblk0", "type": "disk", "size": 64 * 1024**3, "tran": "mmc", "ro": False, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/mmcblk0boot0", "kname": "mmcblk0boot0", "type": "disk", "size": 4 * 1024**2, "tran": "mmc", "ro": True, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/mmcblk1", "kname": "mmcblk1", "type": "disk", "size": 64 * 1024**3, "tran": "mmc", "ro": False, "rm": False, "mountpoints": [None]},
+    {"path": "/dev/sdd", "kname": "sdd", "type": "disk", "size": 64 * 1024**3, "tran": "sata", "ro": False, "rm": False, "mountpoints": [None],
+     "children": [{"path": "/dev/sdd1", "kname": "sdd1", "type": "part", "size": 60 * 1024**3, "fstype": "crypto_LUKS",
+                   "partuuid": "dddd-1111", "uuid": "dddd-2222", "mountpoints": [None],
+                   "children": [{"path": "/dev/mapper/foreign", "name": "foreign", "type": "crypt", "mountpoints": [None]}]}]},
+]
+drives_disks_file = OUT / "drives-disks"
+drives_disks_file.write_text(
+    "sdu\tsystem\t30\n"
+    "sdv\tesata\t40\n"
+    "sdw\tfirewire\t50\n"
+    "sdx\tusb\t10\n"
+    "mmcblk0\tsystem\t60\n"
+    "mmcblk0boot0\tsystem\t61\n"
+    "mmcblk1\tsd\t70\n",
+    encoding="utf-8",
+)
+fake_drives_bin = OUT / "fake-drives"
+fake_drives_bin.write_text(
+    "#!/bin/sh\n"
+    "[ \"$1\" = --classify ] || exit 2\n"
+    "shift\n"
+    "for d in \"$@\"; do\n"
+    "  case \"$d\" in\n"
+    "    sdd) printf '%s\\tsystem\\t80\\n' \"$d\" ;;\n"
+    "    *) printf '%s\\tusb\\t90\\n' \"$d\" ;;\n"
+    "  esac\n"
+    "done\n",
+    encoding="utf-8",
+)
+fake_drives_bin.chmod(0o755)
+os.environ["LOCACHY_DRIVES_DISKS"] = str(drives_disks_file)
+os.environ["LOCACHY_DRIVES_BIN"] = str(fake_drives_bin)
+try:
+    cls_disks = {d["path"]: d for d in st.list_disks(root=OUT / "cls-root", blockdevices=cls_tree)}
+    check("classifier: published drives-disks + --classify keeps internal SATA/eMMC/sdd and excludes eSATA/FireWire/USB/SD/boot0",
+          set(cls_disks.keys()) == {"/dev/sdu", "/dev/mmcblk0", "/dev/sdd"},
+          f"got={sorted(cls_disks.keys())}")
+    sdd = cls_disks.get("/dev/sdd", {})
+    sdd1 = (sdd.get("partitions") or [{}])[0]
+    check("in use: foreign dm-crypt holder marks disk in_use/unformattable and partition unattachable",
+          sdd and sdd["in_use"] and not sdd["available_for_format"]
+          and "held by crypt" in sdd["in_use_reason"]
+          and sdd1.get("attachable") is False,
+          f"sdd={sdd}")
+finally:
+    os.environ.pop("LOCACHY_DRIVES_DISKS", None)
+    os.environ.pop("LOCACHY_DRIVES_BIN", None)
+
+rc_dir = OUT / "rc-is-a-dir"
+rc_dir.mkdir(exist_ok=True)
+os.environ["LOCACHY_STORAGE_RC"] = str(rc_dir)
+try:
+    expect_error("rc: read_rc_value surfaces OSError instead of returning empty string",
+                 lambda: st.read_rc_value("compute_storage"), "cannot read")
+finally:
+    os.environ.pop("LOCACHY_STORAGE_RC", None)
 
 sys.exit(0 if fails == 0 else 1)
 PYEOF
 
-python3 "$out/driver.py" "$out" "$src" >"$out/unit.log" 2>&1 || :
+unit_rc=0
+python3 "$out/driver.py" "$out" "$src" >"$out/unit.log" 2>&1 || unit_rc=$?
 grep -E '^(PASS|FAIL|SKIP): ' "$out/unit.log" || cat "$out/unit.log"
-sub_fails=$(grep -c '^FAIL: ' "$out/unit.log" || :)
+sub_fails=$(awk '/^FAIL: /{n++} END{print n+0}' "$out/unit.log")
+sub_passes=$(awk '/^PASS: /{n++} END{print n+0}' "$out/unit.log")
 fails=$((fails + sub_fails))
+if [ "$unit_rc" -ne 0 ]; then
+    note FAIL "unit driver exited $unit_rc (crash or failed check): $(tail -n 10 "$out/unit.log" | tr '\n' ' ')"
+fi
+if [ "$sub_passes" -eq 0 ]; then
+    note FAIL "unit driver printed no PASS lines (exit $unit_rc)"
+fi
 
 # 6. Live ~/Drives bind projection toggle via set-role inside unprivileged user/mount namespace
 if unshare --user --map-auto --map-root-user --mount --propagation private true >/dev/null 2>&1; then
@@ -854,11 +1139,19 @@ check("projection: set-role data->compute removes ~/Drives/<name> projection cle
 
 sys.exit(0 if fails == 0 else 1)
 PYEOF
+    ns_rc=0
     unshare --user --map-auto --map-root-user --mount --propagation private \
-        python3 "$out/ns_driver.py" "$out" "$src" >"$out/ns.log" 2>&1 || :
+        python3 "$out/ns_driver.py" "$out" "$src" >"$out/ns.log" 2>&1 || ns_rc=$?
     grep -E '^(PASS|FAIL|SKIP): ' "$out/ns.log" || cat "$out/ns.log"
-    ns_fails=$(grep -c '^FAIL: ' "$out/ns.log" || :)
+    ns_fails=$(awk '/^FAIL: /{n++} END{print n+0}' "$out/ns.log")
+    ns_passes=$(awk '/^PASS: /{n++} END{print n+0}' "$out/ns.log")
     fails=$((fails + ns_fails))
+    if [ "$ns_rc" -ne 0 ]; then
+        note FAIL "projection driver exited $ns_rc (crash or failed check): $(tail -n 10 "$out/ns.log" | tr '\n' ' ')"
+    fi
+    if [ "$ns_passes" -eq 0 ]; then
+        note FAIL "projection driver printed no PASS lines (exit $ns_rc)"
+    fi
 else
     note SKIP "projection: unprivileged user/mount namespace unavailable"
 fi

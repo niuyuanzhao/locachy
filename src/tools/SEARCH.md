@@ -107,9 +107,11 @@ and is built with `$GCC` like `archive-worker`.
 - When no crawl, batch flush, move expiry, ghost cleanup or extraction is
   pending, `poll()` blocks without a timeout (zero idle wakeups).
 - Document extraction never runs inside the daemon. Eligible files (document
-  kinds `pdf`, `docx`, `odt`, `epub`, and the text and code extensions, size
-  1 byte to 8 MiB) wait in a queue of at most 512 and are passed one at a time
-  to `/usr/local/bin/locachy-docscan FILE`. It writes at most 1 MiB of UTF-8 to
+  kinds `pdf`, `docx`, `odt`, `epub`, and the text, subtitle (`srt`, `vtt`) and code
+  extensions, size
+  1 byte to 8 MiB) are marked pending in the index; the daemon takes them from
+  the index 64 at a time and passes them one at a time to
+  `/usr/local/bin/locachy-docscan FILE`. It writes at most 1 MiB of UTF-8 to
   stdout and exits 0 on success. Each run has a 5 s timeout and is killed on
   overrun.
 - The extractor is sandboxed: it drops to the file's owner (to `nobody` when the
@@ -125,11 +127,20 @@ and is built with `$GCC` like `archive-worker`.
 - **Access control:** `SO_PEERCRED` accepts only uid `0` or uid `1000`; other
   peers are closed at once.
 - **Request:** one line of at most 256 bytes, no NUL bytes:
-  `Q <scope> <query>\n`, with `<scope>` `names`, `content` or `all`.
-- **Response:** zero or more result lines, then `E\n`. At most 200 results in
-  total; layer 1 rows first, then layer 2 rows:
+  `Q <scope> <query>\n`, with `<scope>` `names`, `content` or `all`; or `S\n`,
+  the index's state alone.
+- **Response:** to `Q`, one status line, then zero or more result lines, then
+  `E\n`. At most 200 results in total; layer 1 rows first, then layer 2 rows:
   `R <layer> <kind>\t<path>\t<name>\t<snippet>\n`, where `<layer>` is `1` or `2`
   and `<kind>` is `file`, `text`, `doc`, `image`, `media`, `archive` or `dir`.
+  To `S`, the status line and `E\n`.
+- **Status line:** `STATUS files=N docs=N indexing=0|1 docs_mode=on|off|paused\n`,
+  counted from the index when it is asked: `files` the files indexed by name,
+  `docs` those with their text in layer 2, `indexing` 1 while a crawl, an
+  extraction or queued extraction work is under way, `docs_mode` `off` with
+  `search_docs="0"` and `paused` while extraction waits on battery below 20%.
+  The search program shows it in its footer (it asks `S` when it opens), and
+  says only that the service is connected until a status line has come.
 
 ## Configuration (`rc.conf`)
 

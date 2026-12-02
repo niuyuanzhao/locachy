@@ -2,8 +2,13 @@
  * test-search-ui.c: unit and mock-socket integration tests for LOCachy's
  * global search UI (progs/search.c).
  *
- * Includes ../progs/search.c directly with screen/key/pointer/clipboard/open
- * test doubles and links against base/ui.c, base/key-action.c, and base/help.c.
+ * Includes ../progs/search.c directly with screen/key/pointer/clipboard
+ * test doubles and links the base library; opening in home is a renamed
+ * stand-in (test_open_in_home), as control.c, which has the real one, is
+ * linked for the rest. rc.conf is a fixture file: the build compiles
+ * base/rc.c with -DRC_CONF=DIR/rc.conf ahead of the library, DIR the
+ * directory this test is given.
+ *   test-search-ui DIR   (DIR: a new directory for the fixture rc.conf)
  *
  * Tests covered:
  *   1. Protocol formatter & parser (Q <scope> <query>, R layer 1/2, E/DONE,
@@ -28,13 +33,22 @@
 #endif
 
 #define main search_program_main
+#define open_in_home test_open_in_home
 #include "../progs/search.c"
 #include "i18n-stub.h"
+#include "clipboard.h"
+#include "config.h"
 #undef main
 
 #include <pthread.h>
 
 static int g_failures = 0;
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+void key_close_kept(void) {}
+int base_call(char *const argv[]) { (void)argv; return -1; }
+int base_app_action(const char *action, const char *name, char *why, size_t size) { (void)action; (void)name; (void)why; (void)size; return -1; }
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -154,13 +168,20 @@ int open_in_home(const char *with, const char *target)
     return 0;
 }
 
-/* Mock rc_read so load_app_catalog does not depend on host /etc/locachy/rc.conf. */
-int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *arg)
+/* rc.conf's programs as load_app_catalog reads them (base/rc.c's rc_read on
+ * the fixture RC_CONF, never this host's /etc/locachy/rc.conf), written by
+ * the shared configuration transaction. */
+static void write_rc(void)
 {
-    fn("program_term", "/usr/local/bin/term /usr/local/lib/locachy/user-shell", arg);
-    fn("program_settings", "/usr/local/bin/settings", arg);
-    fn("program_customtool", "/usr/local/bin/customtool", arg);
-    return 0;
+    static const struct conf_change programs[] = {
+        { "program_term", "/usr/local/bin/term /usr/local/lib/locachy/user-shell" },
+        { "program_settings", "/usr/local/bin/settings" },
+        { "program_customtool", "/usr/local/bin/customtool" },
+    };
+    if (rc_update(programs, sizeof programs / sizeof programs[0]) != 0) {
+        printf("FAIL test-search-ui: cannot write %s: %s\n", RC_CONF, strerror(errno));
+        exit(1);
+    }
 }
 
 /* Temporary scratch directory helper. */
@@ -247,10 +268,17 @@ static void test_protocol(void)
     CHECK(pk == PROTO_STATUS);
     CHECK(stats.known == 1 && stats.files == 12480 && stats.docs == 640 && stats.indexing == 0);
 
+    /* Optional STATUS with docs_mode=off / paused. */
     memset(&stats, 0, sizeof stats);
-    pk = search_parse_line("STATUS files=500 docs=42 indexing=1", &hit, &stats);
+    pk = search_parse_line("STATUS files=500 docs=42 indexing=1 docs_mode=paused", &hit, &stats);
     CHECK(pk == PROTO_STATUS);
-    CHECK(stats.known == 1 && stats.files == 500 && stats.docs == 42 && stats.indexing == 1);
+    CHECK(stats.known == 1 && stats.files == 500 && stats.docs == 42 &&
+          stats.indexing == 1 && stats.docs_paused == 1 && stats.docs_off == 0);
+
+    memset(&stats, 0, sizeof stats);
+    pk = search_parse_line("STATUS files=500 docs=0 indexing=0 docs_mode=off", &hit, &stats);
+    CHECK(pk == PROTO_STATUS);
+    CHECK(stats.known == 1 && stats.docs_off == 1 && stats.docs_paused == 0);
 
     /* Malformed lines must be ignored safely. */
     CHECK(search_parse_line("", &hit, &stats) == PROTO_IGNORE);
@@ -808,8 +836,19 @@ static void test_interaction_and_keys(void)
     printf("PASS key actions, tabs, floating layout, Esc/Ctrl+Q/Ctrl+O/Enter/F1, and pointer input\n");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    size_t dir_len = argc > 1 ? strlen(argv[1]) : 0;
+    if (argc != 2 || strncmp(RC_CONF, argv[1], dir_len) != 0 || strcmp(RC_CONF + dir_len, "/rc.conf") != 0) {
+        printf("FAIL test-search-ui: build it with base/rc.c and -DRC_CONF='\"%s/rc.conf\"' (it has %s)\n",
+               argc > 1 ? argv[1] : "DIR", RC_CONF);
+        return 1;
+    }
+    if (mkdir(argv[1], 0700) != 0) {
+        printf("FAIL test-search-ui: %s: %s (it must be a new directory)\n", argv[1], strerror(errno));
+        return 1;
+    }
+    write_rc();
     signal(SIGPIPE, SIG_IGN);
     make_tmpdir();
 

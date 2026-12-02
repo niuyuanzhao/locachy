@@ -15,9 +15,23 @@
 #include <sys/wait.h>
 #include <time.h>
 
+/* The stand-ins take test_ names so the musl base library linked beside them
+ * keeps its own. The log goes to the serial console, the monitors'
+ * configuration and the keys are the test's, the home is a fixture, and
+ * control_wait_take and pointer_last abort: this test never reaches them.
+ * control_fd and uptime are the library's (LOCACHY_CONTROL is unset for
+ * process 1, so control_fd is -1). */
+#define say test_say
+#define monitor_conf test_monitor_conf
+#define monitor_internal test_monitor_internal
+#define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
+#define key_get test_key_get
+#define open_user_dirs test_open_user_dirs
+#define control_wait_take test_control_wait_take
+#define pointer_last test_pointer_last /* test-packages-kms.h's */
 #include "../base/screen.c"
 
-void say(const char *fmt, ...)
+void test_say(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -29,7 +43,7 @@ void say(const char *fmt, ...)
 static char resized_output[32];
 static int resized_width, resized_height;
 static double resized_scale;
-int monitor_conf(const char *name, struct monitor_conf *out)
+int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
     if (resized_output[0] && strcmp(name, resized_output) == 0) {
@@ -40,10 +54,9 @@ int monitor_conf(const char *name, struct monitor_conf *out)
     }
     return 0; /* no MONITORS_CONF in the VM: scale 1, the runner's /font.psf */
 }
-int monitor_internal(const char *name) { (void)name; return 0; }
-int monitor_profiles_select_sysfs(void) { return 0; }
-int control_fd(void) { return -1; }
-void control_wait_take(void) { abort(); }
+int test_monitor_internal(const char *name) { (void)name; return 0; }
+int test_monitor_profiles_select_sysfs(void) { return 0; }
+void test_control_wait_take(void) { abort(); }
 
 void base_language_reload(void) {}
 

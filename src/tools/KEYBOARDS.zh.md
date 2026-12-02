@@ -122,7 +122,7 @@ Caps 也会提交该单词。共享显示上的窗口（term、view）不再启�
 | --- | --- |
 | 退出（有未保存内容时先问） | Ctrl+Q；窗口关闭与 Alt+F4 是同一个请求 |
 | 取消最里层的菜单、对话框、输入框、搜索或选择；没有则回到上一级；顶层无动作 | Esc |
-| 回首页：冻结当前程序并保留状态，不退出 | Super+Esc（Ctrl+Alt+Esc、Ctrl+Alt+Super、ThinkVantage 同样）|
+| 回首页：冻结当前程序并保留状态，不退出 | Super+Esc（Ctrl+Alt+Esc、Ctrl+Alt+Super 以及机型配置加上的键同样）|
 | 帮助：本程序的按键 | F1 |
 | 下一个、上一个焦点 | Tab、Shift+Tab |
 | 复制、剪切、粘贴 | Ctrl+C、Ctrl+X、Ctrl+V（Ctrl+Insert、Shift+Insert）|

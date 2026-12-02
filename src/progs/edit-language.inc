@@ -5,12 +5,24 @@
  * the start of step; cap input polling to 25ms while language_active; invoke
  * language_key before global_or_view_key; language_done before program cleanup.
  * All results come from the configured real stdio server. No heuristic engine.
+ *
+ * Which LSP language id a document has, which server type serves it and that
+ * server's default command and initializationOptions come from the language
+ * catalog (EDIT_LANGUAGES, a JSON file installed beside the queries). The
+ * user's ~/.config/locachy/edit-lsp.json overrides a server's command,
+ * settings and initializationOptions; it is written one changed member at a
+ * time through the shared locked transaction (conf_transaction). Without a
+ * readable catalog no language server is offered, and the reason is shown.
  */
 #include "edit-lsp.h"
 #include <json-glib/json-glib.h>
 #include <dirent.h>
 #include <ftw.h>
 #include <pwd.h>
+
+#ifndef EDIT_LANGUAGES
+#define EDIT_LANGUAGES "/usr/local/share/locachy/edit/languages.json"
+#endif
 
 struct language_server {
     char *key, *language, *root;
@@ -36,10 +48,25 @@ struct language_request_ui {
 };
 static GPtrArray *language_servers, *language_documents, *language_requests;
 static JsonNode *language_settings;
+/* The catalog, read once and kept for the process (ids returned point into
+ * it), or NULL with the reason in language_catalog_error. */
+static JsonNode *language_catalog;
+static char *language_catalog_error;
 static int language_initialized, language_busy, language_presenting, language_auto_completion = 1;
 static int language_save_resume;
 static int language_auto_signature = 1, language_auto_hover = 1, language_format_save;
 static int language_show_diagnostics = 1, language_format_typing;
+/* The Language Server menu's toggles, in its order: edit-lsp.json's
+ * options.<key>, its label, the value in use. */
+static const struct { const char *key, *label; int *value; } language_options[] = {
+    {"completion", N_("Automatic Completion"), &language_auto_completion},
+    {"signature", N_("Automatic Signature Help"), &language_auto_signature},
+    {"hover", N_("Hover Information"), &language_auto_hover},
+    {"formatOnSave", N_("Format on Save"), &language_format_save},
+    {"diagnostics", N_("Diagnostic Notifications"), &language_show_diagnostics},
+    {"formatOnTyping", N_("Format on Typing"), &language_format_typing},
+};
+#define LANGUAGE_OPTIONS (sizeof language_options / sizeof language_options[0])
 static const char *language_pick_help;
 static int language_pick_help_requested;
 static double language_hover_due;
@@ -52,6 +79,7 @@ static void language_tick(void);
 static void language_changed(struct doc *d);
 static void language_closed(struct doc *d);
 static void language_saved(struct doc *d);
+static void language_save_formatted(struct doc *doc, int applied);
 static void language_opened(struct doc *d);
 static void language_done(void);
 static int language_key(int key, int mods);
@@ -65,11 +93,17 @@ static const char *language_string(JsonNode *n)
 {
     return n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ? json_node_get_string(n) : "";
 }
-static JsonNode *language_parse(const char *s)
+/* The JSON in s (length bytes, -1: to its NUL), or NULL with the parser's
+ * reason in *error (no root at all, as for an empty text, is NULL too). */
+static JsonNode *language_parse(const char *s, gssize length, GError **error)
 {
     JsonParser *p = json_parser_new(); JsonNode *n = NULL;
-    if (json_parser_load_from_data(p, s, -1, NULL)) n = json_node_copy(json_parser_get_root(p));
+    if (json_parser_load_from_data(p, s, length, error) && json_parser_get_root(p)) n = json_node_copy(json_parser_get_root(p));
     g_object_unref(p); return n;
+}
+static JsonNode *language_object(void)
+{
+    JsonNode *n = json_node_new(JSON_NODE_OBJECT); json_node_take_object(n, json_object_new()); return n;
 }
 static char *language_home(void)
 {
@@ -81,86 +115,191 @@ static char *language_config_path(void)
     char *home = language_home(), *path = g_build_filename(home, ".config", "locachy", "edit-lsp.json", NULL);
     g_free(home); return path;
 }
+/* Where a note about the language servers goes: the active document. */
+static struct doc *language_note_doc(void)
+{
+    return cur_tab() ? cur_tab()->doc : NULL;
+}
+/* The catalog read once: an object with a "languages" array and a "servers"
+ * object. A missing or malformed one is kept as its reason. */
+static void language_load_catalog(void)
+{
+    if (language_catalog || language_catalog_error) return;
+    char *text = NULL; gsize length = 0; GError *error = NULL; JsonNode *root = NULL;
+    if (g_file_get_contents(EDIT_LANGUAGES, &text, &length, &error)) root = language_parse(text, (gssize)length, &error);
+    JsonNode *languages = language_member(root, "languages"), *servers = language_member(root, "servers");
+    if (root && !(languages && JSON_NODE_HOLDS_ARRAY(languages) && servers && JSON_NODE_HOLDS_OBJECT(servers))) {
+        json_node_free(root); root = NULL;
+        language_catalog_error = g_strdup_printf(_("Language catalog %s is not an object with \"languages\" and \"servers\"; no language server is offered."), EDIT_LANGUAGES);
+    } else if (!root) {
+        language_catalog_error = g_strdup_printf(_("Language catalog %s cannot be read (%s); no language server is offered."), EDIT_LANGUAGES,
+                                                 error ? error->message : _("it is empty"));
+    }
+    language_catalog = root;
+    g_clear_error(&error); g_free(text);
+}
+/* edit-lsp.json as the user reads it: its object, or NULL when it is missing
+ * or not a JSON object (*present: whether the file could be read). */
+static JsonNode *language_read_settings(int *present)
+{
+    char *path = language_config_path(), *text = NULL;
+    file_as_user(1); gboolean loaded = g_file_get_contents(path, &text, NULL, NULL); file_as_user(0);
+    JsonNode *n = loaded ? language_parse(text, -1, NULL) : NULL;
+    if (n && !JSON_NODE_HOLDS_OBJECT(n)) { json_node_free(n); n = NULL; }
+    if (present) *present = loaded;
+    g_free(path); g_free(text); return n;
+}
 static void language_init(void)
 {
     if (language_initialized) return;
     language_initialized = 1;
     language_servers = g_ptr_array_new(); language_documents = g_ptr_array_new(); language_requests = g_ptr_array_new_with_free_func(g_free);
-    char *path = language_config_path(), *text = NULL;
-    file_as_user(1); gboolean loaded = g_file_get_contents(path, &text, NULL, NULL); file_as_user(0);
-    if (loaded) language_settings = language_parse(text);
-    if (!language_settings || !JSON_NODE_HOLDS_OBJECT(language_settings)) {
-        if (language_settings) json_node_free(language_settings);
-        language_settings = language_parse("{\"servers\":{}}");
+    language_load_catalog();
+    if (language_catalog_error && language_note_doc()) post(language_note_doc(), NOTE_ERROR, 0, 8, "%s", language_catalog_error);
+    int present = 0;
+    language_settings = language_read_settings(&present);
+    if (!language_settings) {
+        char *path = language_config_path();
+        if (present && language_note_doc()) post(language_note_doc(), NOTE_ERROR, 0, 8, _("%s is not a JSON object; its language settings are not used. Fix or move it."), path);
+        g_free(path);
+        language_settings = language_object();
     }
-    g_free(path); g_free(text);
     JsonNode *options = language_member(language_settings, "options");
-#define LOAD_OPTION(key, variable) do { JsonNode *v = language_member(options, key); if (v && json_node_get_value_type(v) == G_TYPE_BOOLEAN) variable = json_node_get_boolean(v); } while (0)
-    LOAD_OPTION("completion", language_auto_completion); LOAD_OPTION("signature", language_auto_signature);
-    LOAD_OPTION("hover", language_auto_hover); LOAD_OPTION("formatOnSave", language_format_save);
-    LOAD_OPTION("diagnostics", language_show_diagnostics); LOAD_OPTION("formatOnTyping", language_format_typing);
-#undef LOAD_OPTION
+    for (size_t i = 0; i < LANGUAGE_OPTIONS; i++) {
+        JsonNode *v = language_member(options, language_options[i].key);
+        if (v && JSON_NODE_HOLDS_VALUE(v) && json_node_get_value_type(v) == G_TYPE_BOOLEAN) *language_options[i].value = json_node_get_boolean(v);
+    }
 }
-static void language_write_settings(void)
+/* One change to edit-lsp.json: the member at path (two or three object keys,
+ * the objects on the way made where missing) set to value. Merged into what
+ * the file holds when it is written, never a copy of what this window read. */
+struct language_change {
+    const char *path[3];
+    JsonNode *value;
+    int invalid;            /* the file is not a JSON object */
+    const char *not_object; /* a key on the way holds something else */
+};
+static int language_change_apply(JsonNode *root, struct language_change *c)
 {
-    JsonObject *root = json_node_get_object(language_settings), *options = json_object_new();
-    json_object_set_boolean_member(options, "completion", language_auto_completion);
-    json_object_set_boolean_member(options, "signature", language_auto_signature);
-    json_object_set_boolean_member(options, "hover", language_auto_hover);
-    json_object_set_boolean_member(options, "formatOnSave", language_format_save);
-    json_object_set_boolean_member(options, "diagnostics", language_show_diagnostics);
-    json_object_set_boolean_member(options, "formatOnTyping", language_format_typing);
-    json_object_set_object_member(root, "options", options);
-    char *path = language_config_path(), *dir = g_path_get_dirname(path), *text = json_to_string(language_settings, TRUE);
-    GError *error = NULL; file_as_user(1);
-    gboolean ok = g_mkdir_with_parents(dir, 0700) == 0 && g_file_set_contents(path, text, -1, &error);
-    file_as_user(0);
-    if (!ok && cur_tab()) post(cur_tab()->doc, NOTE_ERROR, 0, 5, _("Cannot save language settings: %s"), error ? error->message : strerror(errno));
-    g_clear_error(&error); g_free(path); g_free(dir); g_free(text);
+    JsonObject *at = json_node_get_object(root);
+    int n = c->path[2] ? 3 : 2;
+    for (int i = 0; i < n - 1; i++) {
+        JsonNode *next = json_object_get_member(at, c->path[i]);
+        if (!next) { json_object_set_object_member(at, c->path[i], json_object_new()); next = json_object_get_member(at, c->path[i]); }
+        else if (!JSON_NODE_HOLDS_OBJECT(next)) { c->not_object = c->path[i]; return -1; }
+        at = json_node_get_object(next);
+    }
+    json_object_set_member(at, c->path[n - 1], json_node_copy(c->value));
+    return 0;
 }
+/* conf_transaction's transform: runs under the file's lock, on its bytes. */
+static int language_merge(const char *original, size_t length, int exists, char **replacement, size_t *replacement_length, void *arg)
+{
+    struct language_change *c = arg;
+    JsonNode *root = exists ? language_parse(original, (gssize)length, NULL) : language_object();
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        if (root) json_node_free(root);
+        c->invalid = 1; errno = EINVAL; return -1;
+    }
+    if (language_change_apply(root, c) < 0) { json_node_free(root); errno = EINVAL; return -1; }
+    char *text = json_to_string(root, TRUE); json_node_free(root);
+    size_t n = strlen(text);
+    if (exists && length == n + 1 && !memcmp(original, text, n) && original[n] == '\n') { g_free(text); return 1; }
+    char *out = malloc(n + 1);
+    if (!out) { g_free(text); errno = ENOMEM; return -1; }
+    memcpy(out, text, n); out[n] = '\n'; g_free(text);
+    *replacement = out; *replacement_length = n + 1;
+    return 0;
+}
+/* The change written through the shared locked transaction, as the user; the
+ * in-memory settings follow only when it was written. 0, or -1 with the reason
+ * shown. */
+static int language_store(const char *a, const char *b, const char *c, JsonNode *value)
+{
+    struct language_change change = {{a, b, c}, value, 0, NULL};
+    char *path = language_config_path(), *dir = g_path_get_dirname(path);
+    file_as_user(1);
+    int result = g_mkdir_with_parents(dir, 0700);
+    if (result == 0) result = conf_transaction(path, language_merge, &change);
+    int e = errno;
+    file_as_user(0);
+    if (result == 0) {
+        JsonNode *fresh;
+        /* The written change in memory too; if this window read the file
+         * before it took its present shape, the file just written counts. */
+        if (language_change_apply(language_settings, &change) < 0 && (fresh = language_read_settings(NULL))) {
+            json_node_free(language_settings); language_settings = fresh;
+        }
+    } else {
+        char text[PATH_MAX + 256];
+        if (change.invalid) snprintf(text, sizeof text, _("%s is not valid JSON; fix or move it; nothing was changed."), path);
+        else if (change.not_object) snprintf(text, sizeof text, _("%s: \"%s\" is not a JSON object; fix or move it; nothing was changed."), path, change.not_object);
+        else snprintf(text, sizeof text, _("Cannot save language settings to %s: %s"), path, strerror(e));
+        if (language_note_doc()) post(language_note_doc(), NOTE_ERROR, 0, 8, "%s", text);
+        else error_box(text);
+    }
+    g_free(path); g_free(dir);
+    return result;
+}
+/* The catalog's entries: its languages, a server type's defaults. */
+static JsonArray *language_catalog_list(const char *key, JsonNode *entry)
+{
+    JsonNode *n = language_member(entry, key);
+    return n && JSON_NODE_HOLDS_ARRAY(n) ? json_node_get_array(n) : NULL;
+}
+static int language_list_has(JsonArray *list, const char *s)
+{
+    for (guint i = 0; list && i < json_array_get_length(list); i++) if (!strcmp(language_string(json_array_get_element(list, i)), s)) return 1;
+    return 0;
+}
+/* The LSP language id of d: the catalog's entry for its syntax (Kate's name),
+ * else for its file name's extension; "text" without one. */
 static const char *language_id(struct doc *d)
 {
+    JsonArray *languages = language_catalog_list("languages", language_catalog);
     const char *name = syntax_name(d->lang), *suffix = strrchr(d->path, '.');
-    if (!strcmp(name, "C")) return "c";
-    if (!strcmp(name, "C++")) return "cpp";
-    if (!strcmp(name, "Rust")) return "rust";
-    if (!strcmp(name, "Python")) return "python";
-    if (!strcmp(name, "Bash") || !strcmp(name, "Shell")) return "bash";
-    if (!strcmp(name, "JavaScript")) return "javascript";
-    if (!strcmp(name, "TypeScript")) return "typescript";
-    if (!strcmp(name, "Go")) return "go";
-    if (!strcmp(name, "Lua")) return "lua";
-    if (!strcmp(name, "JSON")) return "json";
-    if (!strcmp(name, "YAML")) return "yaml";
-    if (suffix) {
-        static const char *const extensions[][2] = {{".c", "c"}, {".h", "c"}, {".cpp", "cpp"}, {".cc", "cpp"}, {".hpp", "cpp"}, {".rs", "rust"}, {".py", "python"}, {".sh", "bash"}, {".js", "javascript"}, {".jsx", "javascriptreact"}, {".ts", "typescript"}, {".tsx", "typescriptreact"}, {".go", "go"}, {".lua", "lua"}, {".json", "json"}, {".yaml", "yaml"}, {".yml", "yaml"}};
-        for (size_t i = 0; i < sizeof extensions / sizeof extensions[0]; i++) if (!strcmp(suffix, extensions[i][0])) return extensions[i][1];
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass && !suffix) break;
+        for (guint i = 0; languages && i < json_array_get_length(languages); i++) {
+            JsonNode *entry = json_array_get_element(languages, i);
+            const char *id = language_string(language_member(entry, "id"));
+            if (*id && language_list_has(language_catalog_list(pass ? "extensions" : "syntax", entry), pass ? suffix : name)) return id;
+        }
     }
     return "text";
 }
+/* The server type that serves id (the catalog's "server"), else id itself. */
 static const char *language_server_type(const char *id)
 {
-    if (!strcmp(id, "cpp")) return "c";
-    if (!strcmp(id, "typescript") || !strcmp(id, "typescriptreact") || !strcmp(id, "javascriptreact")) return "javascript";
+    JsonArray *languages = language_catalog_list("languages", language_catalog);
+    for (guint i = 0; languages && i < json_array_get_length(languages); i++) {
+        JsonNode *entry = json_array_get_element(languages, i);
+        if (!strcmp(language_string(language_member(entry, "id")), id) && *language_string(language_member(entry, "server")))
+            return language_string(language_member(entry, "server"));
+    }
     return id;
 }
-static const char *language_default_command(const char *type)
+/* A server type's member: the user's (edit-lsp.json) over the catalog's. */
+static JsonNode *language_server_value(const char *type, const char *key)
 {
-    static const char *const defaults[][2] = {{"c", "clangd --log=error --background-index"}, {"rust", "rust-analyzer"}, {"python", "pylsp"}, {"bash", "bash-language-server start"}, {"javascript", "typescript-language-server --stdio"}, {"go", "gopls"}, {"lua", "lua-language-server"}, {"json", "vscode-json-language-server --stdio"}, {"yaml", "yaml-language-server --stdio"}};
-    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++) if (!strcmp(type, defaults[i][0])) return defaults[i][1];
-    return "";
+    JsonNode *user = language_member(language_member(language_member(language_settings, "servers"), type), key);
+    return user ? user : language_member(language_member(language_member(language_catalog, "servers"), type), key);
 }
-static char **language_command(const char *type)
+static char **language_argv(JsonNode *command)
 {
-    JsonNode *config = language_member(language_member(language_settings, "servers"), type);
-    JsonNode *command = language_member(config, "command");
     if (command && JSON_NODE_HOLDS_ARRAY(command)) {
         JsonArray *a = json_node_get_array(command); guint n = json_array_get_length(a); char **argv = g_new0(char *, n + 1);
         for (guint i = 0; i < n; i++) argv[i] = g_strdup(language_string(json_array_get_element(a, i)));
         return argv;
     }
-    const char *text = *language_string(command) ? language_string(command) : language_default_command(type);
-    char **argv = NULL; if (*text) g_shell_parse_argv(text, NULL, &argv, NULL); return argv;
+    char **argv = NULL; if (*language_string(command)) g_shell_parse_argv(language_string(command), NULL, &argv, NULL); return argv;
+}
+/* The user's command (an argv array, or a non-empty string), else the catalog's. */
+static char **language_command(const char *type)
+{
+    JsonNode *user = language_member(language_member(language_member(language_settings, "servers"), type), "command");
+    if (user && (JSON_NODE_HOLDS_ARRAY(user) || *language_string(user))) return language_argv(user);
+    return language_argv(language_member(language_member(language_member(language_catalog, "servers"), type), "command"));
 }
 static struct language_document *language_binding(struct doc *d)
 {
@@ -187,9 +326,14 @@ static char *language_root(struct doc *d, JsonNode *config)
     return root;
 }
 static struct language_document *language_attach(struct doc *d, int explicit_request);
-static void language_sync_doc(struct doc *d)
+static int language_active(void)
 {
-    if (!d || !language_servers || !language_servers->len) return;
+    return language_servers && language_servers->len > 0;
+}
+/* d's binding, following its file's name: one under an old name is closed
+ * (didClose) and d attached again (didOpen) where its server runs. */
+static struct language_document *language_sync_doc(struct doc *d)
+{
     struct language_document *b = language_binding(d);
     if (b) {
         char *uri = g_filename_to_uri(d->path, NULL, NULL);
@@ -199,17 +343,18 @@ static void language_sync_doc(struct doc *d)
         }
         g_free(uri);
     }
-    if (!b) language_attach(d, 0);
+    return b ? b : language_attach(d, 0);
 }
 static void language_opened(struct doc *d)
 {
-    if (language_busy || !language_initialized || !language_servers || !language_servers->len) return;
+    if (!d || language_busy || !language_initialized || !language_active()) return;
     language_sync_doc(d);
 }
 static struct language_document *language_attach(struct doc *d, int explicit_request)
 {
     language_init(); struct language_document *b = language_binding(d); if (b) return b;
     if (!d->path[0]) { if (explicit_request) post(d, NOTE_INFO, 0, 4, _("Save this document before starting its language server.")); return NULL; }
+    if (!language_catalog) { if (explicit_request) post(d, NOTE_ERROR, 0, 8, "%s", language_catalog_error); return NULL; }
     const char *id = language_id(d), *type = language_server_type(id);
     JsonNode *config = language_member(language_member(language_settings, "servers"), type);
     char **argv = language_command(type);
@@ -225,11 +370,8 @@ static struct language_document *language_attach(struct doc *d, int explicit_req
         char *binary; file_as_user(1); binary = g_find_program_in_path(argv[0]); file_as_user(0);
         if (binary) {
             char *root_uri = g_filename_to_uri(root, NULL, NULL), *settings = NULL, *initialization = NULL;
-            JsonNode *v = language_member(config, "settings"); if (v) settings = json_to_string(v, FALSE);
-            v = language_member(config, "initializationOptions"); if (v) initialization = json_to_string(v, FALSE);
-            if (!initialization && !strcmp(type, "rust")) {
-                initialization = g_strdup("{\"cargo\":{\"buildScripts\":{\"enable\":false}},\"procMacro\":{\"enable\":false}}");
-            }
+            JsonNode *v = language_server_value(type, "settings"); if (v) settings = json_to_string(v, FALSE);
+            v = language_server_value(type, "initializationOptions"); if (v) initialization = json_to_string(v, FALSE);
             char **spawn = argv;
             char *home = language_home();
             /* The framebuffer program may run as root. Servers are user code,
@@ -269,11 +411,9 @@ static struct language_document *language_attach(struct doc *d, int explicit_req
 }
 static void language_closed(struct doc *d)
 {
+    struct language_document *b = language_binding(d);
     if (!language_documents) return;
-    for (guint i = 0; i < language_documents->len; i++) {
-        struct language_document *b = g_ptr_array_index(language_documents, i); if (b->doc != d) continue;
-        ed_lsp_close(b->server->client, b->uri, NULL); ed_lsp_event_free(b->diagnostics); g_free(b->uri); free(b->snapshot); g_free(b); g_ptr_array_remove_index(language_documents, i); break;
-    }
+    if (b) { g_ptr_array_remove(language_documents, b); ed_lsp_close(b->server->client, b->uri, NULL); ed_lsp_event_free(b->diagnostics); g_free(b->uri); free(b->snapshot); g_free(b); }
     for (guint i = 0; language_requests && i < language_requests->len;) {
         struct language_request_ui *r = g_ptr_array_index(language_requests, i); if (r->doc == d) { ed_lsp_cancel(r->server->client, r->id); g_ptr_array_remove_index(language_requests, i); } else i++;
     }
@@ -300,10 +440,6 @@ static void language_changed(struct doc *d)
     }
     free(b->snapshot); b->snapshot = text;
     g_free(replacement); language_hover_doc = NULL;
-}
-static int language_active(void)
-{
-    return language_servers && language_servers->len > 0;
 }
 static uint64_t language_send(struct language_document *b, EdLspRequest *request, int automatic)
 {
@@ -347,9 +483,14 @@ static int language_pick(const char *title, GPtrArray *labels)
         /* TRANSLATORS: Keep key names (Enter, Esc, Up/Down/PgUp/PgDn) as is. */
         put_text(4, 4 + height, width + 2, language_pick_help ? language_pick_help : _("Enter: choose   Esc: cancel   Up/Down/PgUp/PgDn: select"), C_WTEXT, C_WINDOW); screen_flush();
         int key = key_poll_timeout(-1, 25), mods = keys_modifiers(); language_tick();
-        if (key == 27) return -1;
-        if (key == K_F1 && language_pick_help) { language_pick_help_requested = 1; return selected; }
-        if (key == '\n' || key == '\t') return selected;
+        /* The window's close and Ctrl+Q cancel the list and reach the quit
+         * question; the table's actions otherwise (q is Esc in a list). Enter,
+         * the arrows and the page keys move in it. */
+        if (quit_key(key, mods)) return -1;
+        int act = key_list_action(key, mods);
+        if (act == ACT_CANCEL) return -1;
+        if (act == ACT_HELP && language_pick_help) { language_pick_help_requested = 1; return selected; }
+        if (key == '\n' || act == ACT_NEXT_FIELD) return selected;
         if (key == K_UP) selected = selected > 0 ? selected - 1 : (int)labels->len - 1;
         else if (key == K_DOWN) selected = (selected + 1) % (int)labels->len;
         else if (key == K_PGUP) selected = selected > height ? selected - height : 0;
@@ -537,7 +678,7 @@ static void language_move_doc(struct doc *d, const char *path)
 {
     unwatch(d); snprintf(d->path, sizeof d->path, "%s", path);
     update_name(d); watch(d); doc_detect_syntax(d); invalidate_syntax_caches(d); ui_of(d)->project = NULL;
-    language_sync_doc(d);
+    if (language_active()) language_sync_doc(d);
 }
 /* A TextDocumentEdit staged against its document's text: opened if it is not,
  * and must then exist; its version, when given, must be the one sent. */
@@ -570,13 +711,21 @@ static int language_stage_text(struct language_edit *x, EdLspDocumentEdit *chang
     if (!next) { language_fail(x->origin, NOTE_ERROR, _("Invalid workspace edit: %s"), error ? error->message : _("invalid edit")); g_clear_error(&error); return 0; }
     g_free(p->after); p->after = next; return 1;
 }
-/* An unmodified document of a file that an operation replaces: refused if it
- * has unsaved changes. */
-static int language_replaceable(struct language_edit *x, const char *path, const char *unsaved_msg, struct doc **out)
+/* What CreateFile or RenameFile finds at the path it writes: 1 nothing, 2 a
+ * file to move aside first (overwrite); 0 refused with the reason shown (a
+ * folder; its document, *out, has unsaved changes: replacing, else
+ * unsaved_msg); -1 something there and overwrite not asked; -2 lstat failed
+ * (errno). *out: the unmodified document of the file, or NULL. */
+static int language_target(struct language_edit *x, EdLspDocumentEdit *change, const char *path, const char *folder_msg,
+                           const char *replacing, const char *unsaved_msg, struct doc **out)
 {
+    struct stat st; int found = language_lstat(path, &st) == 0;
+    if (!found && errno != ENOENT) return -2;
+    if (found && !change->overwrite) return -1;
+    if (found && S_ISDIR(st.st_mode)) { language_fail(x->origin, NOTE_ERROR, folder_msg, path); return 0; }
     *out = language_doc_at(x, path);
-    if (*out && doc_modified(*out)) { language_fail(x->origin, NOTE_ERROR, unsaved_msg, path); return 0; }
-    return 1;
+    if (*out && doc_modified(*out)) { language_fail(x->origin, NOTE_ERROR, found ? replacing : unsaved_msg, path); return 0; }
+    return found ? 2 : 1;
 }
 static struct language_op *language_op_new(struct language_edit *x, EdLspEditKind kind, const char *path)
 {
@@ -585,23 +734,14 @@ static struct language_op *language_op_new(struct language_edit *x, EdLspEditKin
 /* CreateFile: an empty file through the editor's atomic save (file_save). */
 static int language_create(struct language_edit *x, EdLspDocumentEdit *change, const char *path)
 {
-    struct stat st; struct doc *d = NULL;
-    if (language_lstat(path, &st) == 0) {
-        if (!change->overwrite) {
-            if (change->ignore_if_exists) return 1;
-            language_fail(x->origin, NOTE_ERROR, _("Cannot create %s: it already exists."), path); return 0;
-        }
-        if (S_ISDIR(st.st_mode)) { language_fail(x->origin, NOTE_ERROR, _("Cannot overwrite %s: it is a folder."), path); return 0; }
-        if (!language_replaceable(x, path, _("Cannot overwrite %s: it is open with unsaved changes."), &d)) return 0;
-        struct language_op *op = language_op_new(x, ED_LSP_EDIT_CREATE, path);
-        if (!(op->backup = language_move_aside(path))) { language_fail(x->origin, NOTE_ERROR, _("Cannot overwrite %s: %s."), path, strerror(errno)); return 0; }
-    } else if (errno != ENOENT) {
-        language_fail(x->origin, NOTE_ERROR, _("Cannot create %s: %s."), path, strerror(errno)); return 0;
-    } else {
-        if (!language_replaceable(x, path, _("Cannot create %s: it is open with unsaved changes."), &d)) return 0;
-        language_op_new(x, ED_LSP_EDIT_CREATE, path);
-    }
-    struct language_op *op = g_ptr_array_index(x->ops, x->ops->len - 1);
+    struct doc *d = NULL;
+    int found = language_target(x, change, path, _("Cannot overwrite %s: it is a folder."), _("Cannot overwrite %s: it is open with unsaved changes."),
+                                _("Cannot create %s: it is open with unsaved changes."), &d);
+    if (found == -1 && !change->ignore_if_exists) language_fail(x->origin, NOTE_ERROR, _("Cannot create %s: it already exists."), path);
+    if (found == -2) language_fail(x->origin, NOTE_ERROR, _("Cannot create %s: %s."), path, strerror(errno));
+    if (found <= 0) return found == -1 && change->ignore_if_exists;
+    struct language_op *op = language_op_new(x, ED_LSP_EDIT_CREATE, path);
+    if (found == 2 && !(op->backup = language_move_aside(path))) { language_fail(x->origin, NOTE_ERROR, _("Cannot overwrite %s: %s."), path, strerror(errno)); return 0; }
     struct file_format format = { ENC_UTF8, 0, EOL_LF }; char final[PATH_MAX]; uint8_t digest[DIGEST_SIZE];
     int err = file_save(path, "", 0, &format, &op->created, final, sizeof final, digest);
     if (err) { language_fail(x->origin, NOTE_ERROR, _("Cannot create %s: %s."), path, strerror(err)); return 0; }
@@ -617,18 +757,13 @@ static int language_rename_file(struct language_edit *x, EdLspDocumentEdit *chan
     if (!strcmp(source, target)) return 1;
     if (language_lstat(from, &st) < 0) { language_fail(x->origin, NOTE_ERROR, _("Cannot rename %s: %s."), from, errno == ENOENT ? _("it does not exist") : strerror(errno)); return 0; }
     if (S_ISDIR(st.st_mode) && language_under(target, source)) { language_fail(x->origin, NOTE_ERROR, _("Cannot move the folder %s into itself."), from); return 0; }
+    int found = language_target(x, change, to, _("Cannot rename onto %s: it is a folder."), _("Cannot replace %s: it is open with unsaved changes."),
+                                _("Cannot replace %s: it is open with unsaved changes."), &t);
+    if (found == -1 && !change->ignore_if_exists) language_fail(x->origin, NOTE_ERROR, _("Cannot rename %s to %s: the target already exists."), from, to);
+    if (found == -2) language_fail(x->origin, NOTE_ERROR, _("Cannot rename %s to %s: %s."), from, to, strerror(errno));
+    if (found <= 0) return found == -1 && change->ignore_if_exists;
     char *backup = NULL;
-    if (language_lstat(to, &st) == 0) {
-        if (!change->overwrite) {
-            if (change->ignore_if_exists) return 1;
-            language_fail(x->origin, NOTE_ERROR, _("Cannot rename %s to %s: the target already exists."), from, to); return 0;
-        }
-        if (S_ISDIR(st.st_mode)) { language_fail(x->origin, NOTE_ERROR, _("Cannot rename onto %s: it is a folder."), to); return 0; }
-        if (!language_replaceable(x, to, _("Cannot replace %s: it is open with unsaved changes."), &t)) return 0;
-        if (!(backup = language_move_aside(to))) { language_fail(x->origin, NOTE_ERROR, _("Cannot replace %s: %s."), to, strerror(errno)); return 0; }
-    } else if (errno != ENOENT) {
-        language_fail(x->origin, NOTE_ERROR, _("Cannot rename %s to %s: %s."), from, to, strerror(errno)); return 0;
-    } else if (!language_replaceable(x, to, _("Cannot replace %s: it is open with unsaved changes."), &t)) return 0;
+    if (found == 2 && !(backup = language_move_aside(to))) { language_fail(x->origin, NOTE_ERROR, _("Cannot replace %s: %s."), to, strerror(errno)); return 0; }
     struct language_op *op = language_op_new(x, ED_LSP_EDIT_RENAME, target); op->old_path = g_strdup(source); op->backup = backup;
     op->followed = g_ptr_array_new();
     if (language_rename(from, to) < 0) { language_fail(x->origin, NOTE_ERROR, _("Cannot rename %s to %s: %s."), from, to, strerror(errno)); return 0; }
@@ -735,8 +870,7 @@ static int language_apply(struct language_server *server, EdLspWorkspaceEdit *ed
     gboolean *deferred = g_new0(gboolean, edit->documents->len + 1); int ok = 1;
     for (guint i = 0; edit->annotations && i < edit->annotations->len; i++) {
         EdLspAnnotation *annotation = g_ptr_array_index(edit->annotations, i);
-        if (annotation->needs_confirmation) g_string_append_printf(summary, _("Confirmation required: %s\n%s\n"), annotation->label, annotation->description);
-        else g_string_append_printf(summary, "%s\n%s\n", annotation->label, annotation->description);
+        g_string_append_printf(summary, annotation->needs_confirmation ? _("Confirmation required: %s\n%s\n") : "%s\n%s\n", annotation->label, annotation->description);
     }
     struct doc *previous = cur_tab() ? cur_tab()->doc : NULL;
     /* Before anything changes: every change well formed and local; text edits
@@ -845,11 +979,10 @@ static void language_completion(struct language_document *b, EdLspEvent *event, 
         return;
     }
     if (c->snippet) { post(b->doc, NOTE_WARNING, 0, 4, _("Server returned an unrequested snippet; no text inserted.")); return; }
-    size_t a = request->cursor, end = request->cursor;
+    size_t a = request->cursor, end = request->cursor, word_end; /* without an edit: the word's start to the cursor */
     if (c->has_edit) {
         if (!ed_lsp_position_utf8(b->snapshot, c->edit_range.start, &a) || !ed_lsp_position_utf8(b->snapshot, c->edit_range.end, &end)) return;
-    } else word_at(b->doc, request->cursor, &a, &end);
-    if (!c->has_edit) end = request->cursor;
+    } else word_at(b->doc, request->cursor, &a, &word_end);
     if (c->kind == 2 || c->kind == 3) {
         /* Kate's default inserts parentheses for function/method completions. */
         if (!strchr(c->insert_text, '(') && (end >= doc_len(b->doc) || byte_at(b->doc, end) != '(')) {
@@ -872,7 +1005,7 @@ static void language_result(struct language_server *s, EdLspEvent *e, struct lan
     if (!b || b->server != s) return;
     if (e->status != ED_LSP_OK) {
         if (!request->automatic && e->status != ED_LSP_CANCELLED && e->status != ED_LSP_STALE) post(b->doc, NOTE_WARNING, 0, 5, _("Language server: %s"), e->message ? e->message : _("request failed"));
-        if (b->saving) { b->saving = 0; language_save_resume++; save(b->doc); language_save_resume--; }
+        if (request->method == ED_LSP_FORMAT) b->saving = 0; /* Format on Save failed: the file stays written unformatted */
         return;
     }
     EdLspResult *r = e->result;
@@ -925,8 +1058,8 @@ static void language_result(struct language_server *s, EdLspEvent *e, struct lan
         break;
     }
     case ED_LSP_RENAME: case ED_LSP_FORMAT: case ED_LSP_RANGE_FORMAT: case ED_LSP_ON_TYPE_FORMAT: {
-        struct doc *doc = b->doc; language_apply(s, r->edit, e->revision, doc);
-        if ((b = language_binding(doc)) && b->saving) { b->saving = 0; language_save_resume++; save(b->doc); language_save_resume--; }
+        struct doc *doc = b->doc; int applied = language_apply(s, r->edit, e->revision, doc);
+        if (r->method == ED_LSP_FORMAT && language_alive(doc)) language_save_formatted(doc, applied);
         break;
     }
     case ED_LSP_HIGHLIGHT: {
@@ -1023,8 +1156,7 @@ static void language_tick(void)
 }
 static void language_hover_at(struct doc *d, size_t at)
 {
-    if (!language_auto_hover || !language_servers || !language_servers->len ||
-        (language_hover_doc == d && language_hover_offset == at)) return;
+    if (!language_auto_hover || !language_active() || (language_hover_doc == d && language_hover_offset == at)) return;
     language_hover_doc = d; language_hover_offset = at; language_hover_due = now() + 0.6;
 }
 static void language_hover_cancel(void)
@@ -1040,21 +1172,29 @@ static void language_hover_cancel(void)
 }
 static void language_saved(struct doc *d)
 {
-    struct language_document *b = language_binding(d);
-    if (b) { char *uri = g_filename_to_uri(d->path, NULL, NULL); if (g_strcmp0(uri, b->uri)) { language_closed(d); b = NULL; } g_free(uri); }
-    if (!b) b = language_attach(d, 0);
+    struct language_document *b = language_sync_doc(d);
     if (!b) return;
     language_changed(d); ed_lsp_save(b->server->client, b->uri, NULL);
-    /* A separate before-save hook avoids saving a second time recursively. */
-}
-static int language_before_save(struct doc *d)
-{
-    if (!language_format_save || language_save_resume) return 0;
-    struct language_document *b = language_attach(d, 0);
-    if (b && b->saving) return 1;
-    if (!b || ed_lsp_state(b->server->client) != ED_LSP_READY || !ed_lsp_capabilities(b->server->client)->formatting) return 0;
+    /* Format on Save as Kate's LSP client does it (lspclientpluginview.cpp:
+     * formatOnSave on documentSavedOrUploaded, Save As included): after the
+     * file is written, for the active document only, the document is formatted
+     * and saved again when the server answers; that second save does not
+     * format. A document closed meanwhile cancels the request (language_closed),
+     * so close and quit never wait for the formatter. */
+    if (!language_format_save || language_save_resume || b->saving || !cur_tab() || cur_tab()->doc != d) return;
+    if (ed_lsp_state(b->server->client) != ED_LSP_READY || !ed_lsp_capabilities(b->server->client)->formatting) return;
     EdLspRequest r = {.method = ED_LSP_FORMAT, .insert_spaces = TRUE};
-    if (language_send(b, &r, 0)) { b->saving = 1; return 1; } return 0;
+    if (language_send(b, &r, 0)) b->saving = 1;
+}
+/* The formatted text of a Format on Save written again, without formatting
+ * it again; nothing when the server changed nothing or the edit failed. */
+static void language_save_formatted(struct doc *doc, int applied)
+{
+    struct language_document *b = language_binding(doc);
+    if (!b || !b->saving) return;
+    b->saving = 0;
+    if (!applied || !doc_modified(doc) || doc->readonly) return;
+    language_save_resume++; save(doc); language_save_resume--;
 }
 static void language_restart(struct doc *d, int all)
 {
@@ -1078,13 +1218,13 @@ static void language_configure(void)
     if (!prompt_line(_("Language server command (argv, no shell):"), &input)) return;
     char **argv = NULL; GError *error = NULL;
     if (!g_shell_parse_argv(input.s, NULL, &argv, &error)) { post(t->doc, NOTE_WARNING, 0, 5, "%s", error ? error->message : _("Invalid command")); g_clear_error(&error); return; }
-    JsonObject *root = json_node_get_object(language_settings); JsonNode *servers_node = language_member(language_settings, "servers");
-    if (!servers_node || !JSON_NODE_HOLDS_OBJECT(servers_node)) { json_object_set_object_member(root, "servers", json_object_new()); servers_node = language_member(language_settings, "servers"); }
-    JsonObject *servers = json_node_get_object(servers_node); JsonNode *old = language_member(servers_node, type);
-    JsonObject *config = old && JSON_NODE_HOLDS_OBJECT(old) ? json_object_ref(json_node_get_object(old)) : json_object_new(); JsonArray *array = json_array_new();
+    JsonArray *array = json_array_new();
     for (guint i = 0; argv[i]; i++) json_array_add_string_element(array, argv[i]);
-    json_object_set_array_member(config, "command", array); json_object_set_object_member(servers, type, config);
-    g_strfreev(argv); language_write_settings(); language_restart(t->doc, 1);
+    g_strfreev(argv);
+    JsonNode *value = json_node_init_array(json_node_alloc(), array); json_array_unref(array);
+    int stored = language_store("servers", type, "command", value);
+    json_node_free(value);
+    if (stored == 0) language_restart(t->doc, 1);
 }
 static void language_request_action(EdLspMethod method)
 {
@@ -1107,17 +1247,22 @@ static void language_menu(void)
     language_init(); GPtrArray *labels = g_ptr_array_new();
     static const char *const fixed[] = {N_("Complete"), N_("Signature Help"), N_("Hover"), N_("Go to Definition"), N_("Go to Declaration"), N_("Go to Type Definition"), N_("Find Implementations"), N_("Find References (including declaration)"), N_("Symbol Outline"), N_("Project Symbols..."), N_("Highlight References"), N_("Quick Fix / Code Actions"), N_("Rename Symbol..."), N_("Format Document / Selection"), N_("Switch Source / Header"), N_("Show Diagnostics"), N_("Configure Server Command..."), N_("Restart Current Server"), N_("Restart All Servers")};
     for (guint i = 0; i < sizeof fixed / sizeof fixed[0]; i++) g_ptr_array_add(labels, (gpointer)_(fixed[i]));
-    char toggles[6][96]; static const char *const names[] = {N_("Automatic Completion"), N_("Automatic Signature Help"), N_("Hover Information"), N_("Format on Save"), N_("Diagnostic Notifications"), N_("Format on Typing")};
-    int values[] = {language_auto_completion, language_auto_signature, language_auto_hover, language_format_save, language_show_diagnostics, language_format_typing};
-    for (int i = 0; i < 6; i++) { snprintf(toggles[i], sizeof toggles[i], "%s %s", values[i] ? "[x]" : "[ ]", _(names[i])); g_ptr_array_add(labels, toggles[i]); }
+    char toggles[LANGUAGE_OPTIONS][96];
+    for (size_t i = 0; i < LANGUAGE_OPTIONS; i++) {
+        snprintf(toggles[i], sizeof toggles[i], "%s %s", *language_options[i].value ? "[x]" : "[ ]", _(language_options[i].label)); g_ptr_array_add(labels, toggles[i]);
+    }
     int selected = language_pick(_("Language Server"), labels); g_ptr_array_unref(labels);
     static const EdLspMethod methods[] = {ED_LSP_COMPLETION, ED_LSP_SIGNATURE, ED_LSP_HOVER, ED_LSP_DEFINITION, ED_LSP_DECLARATION, ED_LSP_TYPE_DEFINITION, ED_LSP_IMPLEMENTATION, ED_LSP_REFERENCES, ED_LSP_DOCUMENT_SYMBOLS, ED_LSP_WORKSPACE_SYMBOLS, ED_LSP_HIGHLIGHT, ED_LSP_CODE_ACTION, ED_LSP_RENAME, ED_LSP_FORMAT, ED_LSP_SWITCH_SOURCE_HEADER};
     if (selected >= 0 && selected < (int)(sizeof methods / sizeof methods[0])) language_request_action(methods[selected]);
     else if (selected == 15) language_diagnostics_menu();
     else if (selected == 16) language_configure();
     else if (selected == 17 || selected == 18) language_restart(cur_tab() ? cur_tab()->doc : NULL, selected == 18);
-    else if (selected >= 19 && selected <= 24) {
-        int *options[] = {&language_auto_completion, &language_auto_signature, &language_auto_hover, &language_format_save, &language_show_diagnostics, &language_format_typing}; *options[selected - 19] = !*options[selected - 19]; language_write_settings();
+    else if (selected >= 19 && selected < 19 + (int)LANGUAGE_OPTIONS) {
+        /* options.<key> written alone; the toggle changes once it is saved. */
+        int *option = language_options[selected - 19].value, next = !*option;
+        JsonNode *value = json_node_init_boolean(json_node_alloc(), next);
+        if (language_store("options", language_options[selected - 19].key, NULL, value) == 0) *option = next;
+        json_node_free(value);
     }
 }
 static int language_key(int key, int mods)
@@ -1141,8 +1286,7 @@ static void language_done(void)
         if (!running) break;
         poll(NULL, 0, 5);
     }
-    while (language_documents->len) { struct language_document *b = g_ptr_array_index(language_documents, 0); language_closed(b->doc); }
-    for (guint i = 0; i < language_servers->len; i++) { struct language_server *s = g_ptr_array_index(language_servers, i); ed_lsp_free(s->client); g_free(s->key); g_free(s->language); g_free(s->root); g_free(s); }
+    language_restart(NULL, 1); /* every document closed, every server freed */
     g_ptr_array_unref(language_servers); g_ptr_array_unref(language_documents); g_ptr_array_unref(language_requests);
     language_servers = language_documents = language_requests = NULL; json_node_free(language_settings); language_settings = NULL; language_initialized = 0; g_clear_pointer(&language_trigger, g_free);
 }

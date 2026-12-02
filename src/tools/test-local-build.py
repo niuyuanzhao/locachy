@@ -296,7 +296,8 @@ class LocalBuild(unittest.TestCase):
         artifact.write_text("package")
         install_script = self.root / "install-local"
         install_script.write_text('#!/bin/bash\nset -euo pipefail\n'
-                                  f'local_recipe=1; inst=1; artifact={artifact}; records={records}; out={self.handover}\n'
+                                  f'local_recipe=1; inst=1; artifact={artifact}; artifacts=({artifact}); '
+                                  f'outputs=(example); records={records}; out={self.handover}\n'
                                   'set -- --local example\n' + tail)
         self.command("bsdtar", 'printf "pkgname = example\\npkgver = 1-1\\ndepend = installed\\ndepend = repo-tool>=2\\n"')
         self.command("ip", 'echo "ip $*" >>"$TEST_LOG"; shift 3; exec "$@"')
@@ -396,9 +397,14 @@ class BuildUserKeyring(unittest.TestCase):
             self.skipTest("needs gpg and unprivileged user namespaces")
 
     def root(self, host, script):
-        """script in a build root named host; its processes are killed with it."""
+        """script in a build root named host; its processes are killed with it. The
+        name is set by sethostname(2) through Python, not hostname(1) (inetutils,
+        which a build root may lack); a root whose name was not set exits 97
+        before the script runs."""
         prelude = (f'home={self.home}\nas_builder() {{ env -i HOME="$home" PATH=/usr/bin:/bin "$@"; }}\n'
-                   + self.functions + f"hostname {host}\n")
+                   + self.functions
+                   + f"python3 -c 'import socket, sys; socket.sethostname(sys.argv[1])' {host} "
+                   + f'&& [ "$(uname -n)" = {host} ] || exit 97\n')
         return subprocess.run(["timeout", "120", "unshare", "--user", "--map-root-user", "--uts", "--pid", "--fork",
                                "--kill-child", "bash", "-c", prelude + script], capture_output=True, text=True)
 
@@ -411,7 +417,7 @@ class BuildUserKeyring(unittest.TestCase):
         lock = self.home / ".gnupg/public-keys.d/pubring.db.lock"
         self.assertTrue(lock.exists())  # its keyboxd killed with the root: the lock stays
         before = self.root("locachy", f"as_builder timeout 20 gpg --batch --list-keys {key}")
-        self.assertNotEqual(before.returncode, 0)  # another host's lock: no key can be read
+        self.assertNotIn(before.returncode, (0, 97), before.stderr)  # another host's lock: no key can be read
         opened = self.root("locachy", f"keyring_open; as_builder gpg --batch --list-keys {key} >/dev/null; s=$?; "
                                       "keyring_close; exit $s")
         self.assertEqual(opened.returncode, 0, opened.stderr)
@@ -423,6 +429,141 @@ class BuildUserKeyring(unittest.TestCase):
         after = self.root("locachy", f"as_builder timeout 20 gpg --batch --list-keys {key}")
         self.assertEqual(after.returncode, 0, after.stderr)
 
+
+class AurCoinstallElfCheck(unittest.TestCase):
+    """Run locachy-build's exact embedded AUR co-install ELF check against a
+    fixture root with compiled dynamic ELFs and shimmed chroot/pacman.
+
+    The embedded program runs `chroot ROOT pacman -Qlq PKG`,
+    `chroot ROOT readelf -d PATH`, and `chroot ROOT ldd PATH` (falling back
+    from /usr/lib/ld-linux-*.so.* --list when that loader is absent inside
+    the fixture root). A private bin directory prepended to PATH supplies:
+      - `chroot`: drops ROOT, maps absolute guest paths into ROOT for
+        readelf/ldd, and sets LD_LIBRARY_PATH to ROOT/usr/lib only for ldd
+        so the host loader resolves the fixture's own shared-object stub;
+      - `pacman`: handles `-Qlq PKG` by printing the fixture's listing file.
+    """
+
+    OPENER = 'python3 -I - "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1 <<\'PY\'\n'
+
+    def setUp(self):
+        self.cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if not self.cc:
+            self.skipTest("no host C compiler (cc, gcc, or clang) on PATH")
+        self.assertTrue(shutil.which("readelf") and shutil.which("ldd"),
+                        "the ELF gate needs readelf and ldd on PATH (binutils, glibc)")
+        self.tmp = tempfile.TemporaryDirectory(prefix="aur-elf-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "root"
+        self.lib_dir = self.root / "usr/lib"
+        self.bin_dir = self.root / "usr/bin"
+        self.lib_dir.mkdir(parents=True)
+        self.bin_dir.mkdir(parents=True)
+        self.shim_bin = self.base / "shim-bin"
+        self.shim_bin.mkdir()
+        self.listing = self.base / "pacman-files.txt"
+        self.builds_json = self.base / "builds.json"
+        self.builds_json.write_text("{}\n")
+        self.soname = "liblocachy_test_stub.so.1"
+        self.stub = self.lib_dir / self.soname
+        self.prog = self.bin_dir / "demo"
+        self.build_fixture_elfs()
+        self.install_shims()
+        text = SOURCE.read_text()
+        start = text.index(self.OPENER) + len(self.OPENER)
+        self.check_program = text[start:text.index("\nPY\n", start)]
+
+    def build_fixture_elfs(self):
+        stub_c = self.base / "stub.c"
+        stub_c.write_text("int locachy_test_stub(void) { return 42; }\n")
+        prog_c = self.base / "prog.c"
+        prog_c.write_text("int locachy_test_stub(void);\nint main(void) { return locachy_test_stub() - 42; }\n")
+        stub_res = subprocess.run(
+            [self.cc, "-shared", "-fPIC", f"-Wl,-soname,{self.soname}", str(stub_c), "-o", str(self.stub)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(stub_res.returncode, 0, stub_res.stderr)
+        # Disable --as-needed and RPATH so DT_NEEDED records only the soname and
+        # resolution depends strictly on the fixture library directory.
+        prog_res = subprocess.run(
+            [self.cc, str(prog_c), "-Wl,--no-as-needed", str(self.stub), "-o", str(self.prog)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(prog_res.returncode, 0, prog_res.stderr)
+
+    def install_shims(self):
+        # Use bash so mapped argument arrays preserve paths verbatim.
+        chroot_shim = self.shim_bin / "chroot"
+        chroot_shim.write_text(
+            "#!/bin/bash\n"
+            "set -euo pipefail\n"
+            'root=$1; shift\n'
+            'cmd=$1; shift\n'
+            'if [ "$cmd" = pacman ]; then\n'
+            '    exec "$cmd" "$@"\n'
+            'fi\n'
+            'args=()\n'
+            'for a in "$@"; do\n'
+            '    if [[ "$a" == /* ]]; then\n'
+            '        args+=("$root$a")\n'
+            '    else\n'
+            '        args+=("$a")\n'
+            '    fi\n'
+            'done\n'
+            'case "$cmd" in\n'
+            '    readelf) exec readelf "${args[@]}" ;;\n'
+            '    ldd) exec env LD_LIBRARY_PATH="$root/usr/lib" ldd "${args[@]}" ;;\n'
+            '    *) echo "unexpected chroot command: $cmd" >&2; exit 98 ;;\n'
+            'esac\n'
+        )
+        chroot_shim.chmod(0o755)
+        pacman_shim = self.shim_bin / "pacman"
+        pacman_shim.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'if [ "${1:-}" = -Qlq ] && [ "${2:-}" = demo-aur ]; then\n'
+            '    exec cat "$TEST_PACMAN_FILES"\n'
+            'fi\n'
+            'echo "unexpected pacman args: $*" >&2\n'
+            'exit 97\n'
+        )
+        pacman_shim.chmod(0o755)
+
+    def run_check(self, guest_paths):
+        self.listing.write_text("".join(p + "\n" for p in guest_paths))
+        env = dict(os.environ, PATH=str(self.shim_bin) + os.pathsep + os.environ["PATH"],
+                   TEST_PACMAN_FILES=str(self.listing))
+        return subprocess.run(
+            [sys.executable, "-I", "-", str(self.root), "demo-aur", str(self.builds_json)],
+            input=self.check_program, env=env, text=True, capture_output=True,
+        )
+
+    def test_resolved_elf_passes_and_skips_symlinks_and_non_elf_files(self):
+        note = self.root / "usr/share/demo/readme.txt"
+        note.parent.mkdir(parents=True)
+        note.write_text("plain text, not an ELF\n")
+        link = self.bin_dir / "demo-link"
+        link.symlink_to("demo")
+        result = self.run_check([
+            "/usr/",
+            "/usr/bin/",
+            "/usr/bin/demo",
+            "/usr/bin/demo-link",
+            "/usr/share/demo/readme.txt",
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("aur-coinstall-elf-check: demo-aur: checked 1 dynamic ELF file(s) across demo-aur",
+                      result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_unresolved_dt_needed_fails_and_names_file_and_library(self):
+        self.stub.unlink()
+        result = self.run_check(["/usr/bin/demo"])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("aur-coinstall-elf-check: demo-aur: checked 1 dynamic ELF file(s) across demo-aur",
+                      result.stdout)
+        self.assertIn(f"demo-aur: /usr/bin/demo: {self.soname} => not found", result.stderr)
 
 
 if __name__ == "__main__":

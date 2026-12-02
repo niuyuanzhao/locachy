@@ -1,9 +1,11 @@
 #!/bin/bash
 # test-wayland-data.sh NEW_OUTPUT: base/wayland-data.c in a real window of a
 # headless labwc. Its clipboard and primary selection meet a data-control
-# client; its text/uri-list drag is dropped on foot, a separate program. Run
-# as root in the development root: private mount/PID namespace, no host
-# display, clipboard or input device. Also the write queue's unit checks.
+# client; its text/uri-list drag is dropped on foot, a separate program. In
+# private user (unless run as root), mount and PID namespaces: no host
+# display, clipboard or input device. Also the write queue's unit checks,
+# which need no device. Without labwc, foot or user namespaces the live part
+# is a SKIP line saying what is missing; the unit checks still run.
 # With LOCachy's labwc, the development root must expose /sys/fs/cgroup
 # (a read-only bind is enough) so its clipboard guard can locate the clients.
 set -euo pipefail
@@ -12,26 +14,40 @@ out=${1:?usage: test-wayland-data.sh NEW_OUTPUT}
 [ ! -e "$out" ] || { echo "$out exists" >&2; exit 2; }
 out=$(realpath -m "$out")
 labwc=${LOCACHY_TEST_LABWC:-/usr/bin/labwc}
-mkdir -p "$out/proto" "$out/labwc"
-for p in xdg-shell primary-selection-unstable-v1 virtual-keyboard-unstable-v1 \
-         wlr-virtual-pointer-unstable-v1 ext-data-control-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/proto/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/proto/$p-protocol.c"
-done
-protos=("$out/proto/xdg-shell-protocol.c" "$out/proto/primary-selection-unstable-v1-protocol.c"
-        "$out/proto/virtual-keyboard-unstable-v1-protocol.c" "$out/proto/wlr-virtual-pointer-unstable-v1-protocol.c")
-cc=(gcc -O2 -g -Wall -Wextra -Werror -I"$src/base/include" -I"$src/base" -I"$out/proto")
-"${cc[@]}" "$src/tools/test-wayland-data.c" "${protos[@]}" -lwayland-client -lxkbcommon -o "$out/wdata"
-"${cc[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer "$src/tools/test-wayland-data.c" "${protos[@]}" \
-    -lwayland-client -lxkbcommon -o "$out/wdata-san"
-"${cc[@]}" "$src/tools/test-clipboard-client.c" "$out/proto/ext-data-control-v1-protocol.c" -lwayland-client -o "$out/client"
-# A direct (static, musl-style) build has no Wayland: the stubs compile alone.
-gcc -O2 -Wall -Wextra -Werror -I"$src/base/include" -c "$src/base/wayland-data.c" -o "$out/stubs.o"
-if nm "$out/stubs.o" | grep -q ' U wl_'; then echo "FAIL stubs reference Wayland"; exit 1; fi
-echo "PASS without CONFIG_WAYLAND wayland-data.c needs no Wayland library"
-
+mkdir -p "$out/labwc"
+# The base library (tools/base-library.sh), with the Wayland protocols' code;
+# the test (the real wayland-data.c, included) and its client link it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+read -r -a base_cflags <<<"$BASE_CFLAGS"
+read -r -a base_link <<<"$BASE_TEST_LINK"
+cc=(gcc -O2 -g -Wall -Wextra -Werror "${base_cflags[@]}" -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
 status=0
+# build NAME COMMAND...: a FAIL line naming NAME when it does not build.
+build() {
+    local name=$1
+    shift
+    "$@" && return 0
+    echo "FAIL build $name"
+    status=1
+    return 1
+}
+build wdata "${cc[@]}" "$src/tools/test-wayland-data.c" "${base_link[@]}" -o "$out/wdata" || true
+build wdata-san "${cc[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer "$src/tools/test-wayland-data.c" \
+    "${base_link[@]}" -o "$out/wdata-san" || true
+build client "${cc[@]}" "$src/tools/test-clipboard-client.c" "${base_link[@]}" -o "$out/client" || true
+# A direct (static, musl-style) build has no Wayland: the stubs compile alone.
+if ! build stubs gcc -O2 -Wall -Wextra -Werror -I"$src/base/include" -c "$src/base/wayland-data.c" -o "$out/stubs.o"; then
+    :
+elif nm "$out/stubs.o" | grep -q ' U wl_'; then
+    echo "FAIL stubs reference Wayland"
+    status=1
+else
+    echo "PASS without CONFIG_WAYLAND wayland-data.c needs no Wayland library"
+fi
+
 for b in wdata wdata-san; do
+    [ -x "$out/$b" ] || continue # its FAIL build line above
     if "$out/$b" unit >"$out/unit-$b.log" 2>&1 && grep -qx 'ALL PASSED' "$out/unit-$b.log" &&
        ! grep -qE 'Sanitizer|runtime error' "$out/unit-$b.log"; then
         grep '^PASS' "$out/unit-$b.log" | sed "s/^PASS/PASS ($b)/"
@@ -41,9 +57,26 @@ for b in wdata wdata-san; do
     fi
 done
 
+# The live part: what it needs, each missing one named on its SKIP line.
+missing=()
+[ -x "$labwc" ] || missing+=("labwc ($labwc)")
+command -v foot >/dev/null 2>&1 || missing+=("foot")
+ns=(unshare)
+if [ "$(id -u)" != 0 ]; then
+    ns+=(--user --map-root-user)
+    unshare --user --map-root-user --mount --pid --fork true 2>/dev/null ||
+        missing+=("user namespaces (unshare --user --map-root-user --mount --pid)")
+fi
+[ -x "$out/wdata-san" ] && [ -x "$out/client" ] || missing+=("its programs (the FAIL build lines above)")
+if [ "${#missing[@]}" -gt 0 ]; then
+    reason=${missing[0]}
+    for m in "${missing[@]:1}"; do reason="$reason; $m"; done
+    echo "SKIP live clipboard, primary selection and drag on a headless labwc: missing $reason"
+    exit "$status"
+fi
 printf '<?xml version="1.0"?>\n<labwc_config/>\n' >"$out/labwc/rc.xml"
 export src out labwc
-unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '
+"${ns[@]}" --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '
     mkdir -p /run/user /dev/pts
     mount -t tmpfs tmpfs /run/user
     # foot needs a terminal: a private pty instance, not the host'"'"'s.
@@ -168,8 +201,8 @@ next line
     r=$(ask set png 89504e470d0a1a0a000102ff)
     got=$(client read image/png | od -An -tx1 | tr -d " \n" || true)
     check "[[ \$r == *status=0* && \$got == 89504e470d0a1a0a000102ff ]]" "an image/png selection keeps its NUL bytes" "$r / $got"
-    got=$(client read "text/plain;charset=utf-8" | wc -c || true)
-    check "[[ \$got == 0 ]]" "an image selection offers no text" "$got bytes"
+    rc=0; got=$(client read "text/plain;charset=utf-8") || rc=$?
+    check "[[ \$rc == 0 && -z \$got ]]" "an image selection offers no text" "rc=$rc ${#got} bytes"
     r=$(ask get)
     check "[[ \$r == \"get status=2 \"* ]]" "our own image is NO_TEXT to a text reader" "$r"
 

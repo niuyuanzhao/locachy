@@ -1,7 +1,30 @@
 /* Actual editor callbacks with the established framebuffer/key harness. */
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include "test-edit-lsp-ui-harness.inc"
+#include <pwd.h>
+
+/* The user's home for edit-lsp.json: a folder beside the fixtures, never the
+ * account's own (built with --wrap=getpwuid; the user is EDIT_USER as root,
+ * the account running the test otherwise). */
+static char lsp_test_home[PATH_MAX];
+struct passwd *__real_getpwuid(uid_t uid);
+struct passwd *__wrap_getpwuid(uid_t uid)
+{
+    struct passwd *pw = __real_getpwuid(uid);
+    if (!pw || (uid != EDIT_USER && uid != getuid()) || !*lsp_test_home) return pw;
+    static struct passwd copy;
+    copy = *pw;
+    copy.pw_dir = lsp_test_home;
+    return &copy;
+}
+/* A note of d's has s. */
+static int note_has(struct doc *d, const char *s)
+{
+    struct docui *u = ui_of(d);
+    for (int i = 0; i < u->nnotes; i++) if (strstr(u->notes[i].text, s)) return 1;
+    return 0;
+}
 
 static void lsp_ui_wait(struct language_document *binding)
 {
@@ -80,7 +103,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     CHECK(ui_doc("moved-to.cpp") == moved && !ui_doc("moved-from.cpp") && moved->watch >= 0);
     CHECK(text_is(moved, "// edited\nint moved;\n") && doc_modified(moved));
     char name[256]; doc_name(moved, name, sizeof name); CHECK(!strcmp(name, "moved-to.cpp"));
-    struct edit_session_state state; CHECK(session_capture(&state) == 0); int in_session = 0;
+    struct edit_session_state state; CHECK(session_capture(&state, 0) == 0); int in_session = 0;
     for (size_t i = 0; i < state.ndocuments; i++) in_session |= state.documents[i].path && !strcmp(state.documents[i].path, at_dir("moved-to.cpp"));
     edit_session_free(&state); CHECK(in_session);
     language_tick(); struct language_document *follow = language_binding(moved); char *moved_uri = g_filename_to_uri(at_dir("moved-to.cpp"), NULL, NULL);
@@ -144,12 +167,87 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "malformed") && !ui_exists("never.txt"));
     show_doc(active, d);
 }
+/* Toggle Diagnostic Notifications (the menu's 24th row) through the menu. */
+static void toggle_diagnostics(void)
+{
+    for (int i = 0; i < 23; i++) push(K_DOWN, 0, NULL);
+    push('\n', 0, NULL); language_menu(); CHECK(qhead == qtail);
+}
+/* edit-lsp.json: one changed member merged into the file's current bytes
+ * under the shared transaction's lock; other keys kept; an invalid file left
+ * as it is, with the reason shown. */
+static void lsp_ui_settings(struct doc *d)
+{
+    puts("LSP UI: settings writer");
+    char dir[PATH_MAX], cfg[PATH_MAX], lock[PATH_MAX + 8];
+    snprintf(dir, sizeof dir, "%s/.config/locachy", lsp_test_home);
+    snprintf(cfg, sizeof cfg, "%s/edit-lsp.json", dir); snprintf(lock, sizeof lock, "%s.lock", cfg);
+    CHECK(g_mkdir_with_parents(dir, 0700) == 0);
+    if (is_root) { char up[PATH_MAX]; snprintf(up, sizeof up, "%s/.config", lsp_test_home); CHECK(chown(up, EDIT_USER, EDIT_USER) == 0 && chown(dir, EDIT_USER, EDIT_USER) == 0); }
+    put_file(cfg, "{\"servers\":{\"python\":{\"command\":[\"pylsp\",\"-v\"]}},\"options\":{\"hover\":false,\"diagnostics\":true},\"extra\":1}\n");
+    show_doc(active, d); CHECK(language_show_diagnostics == 1);
+    toggle_diagnostics(); CHECK(language_show_diagnostics == 0);
+    JsonParser *p = json_parser_new(); CHECK(json_parser_load_from_file(p, cfg, NULL) && json_parser_get_root(p) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(p)));
+    JsonNode *root = json_parser_get_root(p), *options = language_member(root, "options");
+    JsonNode *command = language_member(language_member(language_member(root, "servers"), "python"), "command");
+    CHECK(language_member(root, "extra") && json_node_get_int(language_member(root, "extra")) == 1);
+    CHECK(language_member(options, "hover") && !json_node_get_boolean(language_member(options, "hover")));
+    CHECK(language_member(options, "diagnostics") && !json_node_get_boolean(language_member(options, "diagnostics")));
+    CHECK(command && JSON_NODE_HOLDS_ARRAY(command) && json_array_get_length(json_node_get_array(command)) == 2 &&
+          !strcmp(json_array_get_string_element(json_node_get_array(command), 1), "-v"));
+    g_object_unref(p);
+    JsonNode *memory = language_member(language_member(language_settings, "options"), "diagnostics");
+    CHECK(memory && !json_node_get_boolean(memory));
+    struct stat st; CHECK(stat(lock, &st) == 0 && S_ISREG(st.st_mode)); /* the shared transaction's lock */
+    /* Not JSON: byte for byte as it was, the value in use unchanged, the reason shown. */
+    static const char broken[] = "{ \"options\": not json\n";
+    put_file(cfg, broken);
+    toggle_diagnostics(); CHECK(language_show_diagnostics == 0);
+    CHECK(!strcmp(file_bytes(cfg), broken) && note_has(d, "is not valid JSON") && note_has(d, "nothing was changed"));
+    /* A key on the way that is not an object: the same. */
+    static const char shape[] = "{\"options\":\"x\",\"extra\":2}\n";
+    put_file(cfg, shape);
+    toggle_diagnostics(); CHECK(language_show_diagnostics == 0);
+    CHECK(!strcmp(file_bytes(cfg), shape) && note_has(d, "\"options\" is not a JSON object"));
+    puts("PASS edit-lsp.json writes: one option merged into the file's current bytes under its lock, other keys kept, "
+         "the toggle changed after the write; invalid JSON and a non-object key left byte-identical with the reason shown");
+}
+/* Format on Save as Kate's LSP client does it: the file is written at once,
+ * then formatted and written again when the server answers. Ctrl+S: both
+ * writes. Ctrl+W, Save: the edits are on disk before the document closes;
+ * the formatter's answer for a closed document is dropped. */
+static void lsp_ui_format_on_save(struct doc *d, struct language_document *binding)
+{
+    puts("LSP UI: format on save (Ctrl+S, then Ctrl+W Save)");
+    show_doc(active, d);
+    char path[PATH_MAX]; snprintf(path, sizeof path, "%s", d->path);
+    CHECK(strstr(file_bytes(path), "a+b"));
+    language_format_save = 1; lsp_ui_wait(binding);
+    CHECK(doc_insert(d, 0, "// saved\n", 9) == 0); language_changed(d); CHECK(doc_modified(d));
+    key('s', KEYS_CTRL); /* written at once, unformatted */
+    CHECK(!doc_modified(d) && strstr(file_bytes(path), "// saved\n") && strstr(file_bytes(path), "a+b"));
+    lsp_ui_wait(binding); /* clangd's answer applied, then written again */
+    char *text = text_of(d);
+    CHECK(text && !doc_modified(d) && !strcmp(file_bytes(path), text) && strstr(text, "a + b"));
+    free(text);
+    CHECK(doc_insert(d, 0, "// closing\n", 11) == 0); language_changed(d); CHECK(doc_modified(d));
+    push('s', 0, NULL); key('w', KEYS_CTRL); /* Close Document: Save */
+    CHECK(qhead == qtail && language_alive(d) == NULL);
+    CHECK(strstr(file_bytes(path), "// closing\n// saved\n"));
+    for (int i = 0; i < 50; i++) { language_tick(); poll(NULL, 0, 2); } /* a late answer finds no document */
+    CHECK(strstr(file_bytes(path), "// closing\n// saved\n"));
+    language_format_save = 0;
+    puts("PASS format on save as Kate: Ctrl+S writes at once and again with clangd's formatting; Ctrl+W Save writes "
+         "the edits before the document closes, and a late answer changes nothing");
+}
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
     setlocale(LC_CTYPE, "C.UTF-8"); is_root = geteuid() == 0;
     CHECK(mkdir(argv[1], 0755) == 0); if (is_root) CHECK(chown(argv[1], EDIT_USER, EDIT_USER) == 0);
     char *real = realpath(argv[1], NULL); snprintf(test_dir, sizeof test_dir, "%s", real); free(real);
+    snprintf(lsp_test_home, sizeof lsp_test_home, "%s-home", test_dir);
+    CHECK(mkdir(lsp_test_home, 0700) == 0); if (is_root) CHECK(chown(lsp_test_home, EDIT_USER, EDIT_USER) == 0);
     ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); spaces[0] = (struct space){.cur = -1, .share = 1000}; CHECK(edit_layout_init(&view_layout) == 0);
     char path[PATH_MAX]; snprintf(path, sizeof path, "%s/sample.cpp", test_dir);
     const char *code = "// Unicode 😀 中\nint add(int a, int b) { return a+b; }\nint main() { int value=add(1, 2); return value; }\n";
@@ -199,6 +297,8 @@ int main(int argc, char **argv)
     lsp_ui_resources(binding->server, d); lsp_ui_wait(binding);
     /* Save callback sends didSave after the real file writer succeeds. */
     CHECK(save(d) == 0); language_saved(d); lsp_ui_wait(binding);
+    lsp_ui_settings(d);
+    lsp_ui_format_on_save(d, binding);
     language_done(); CHECK(language_servers == NULL); puts("PASS actual editor LSP callbacks: clangd rename/undo/format/navigation/hover/menu/save/cleanup, workspace create/rename/delete/rollback");
     return 0;
 }

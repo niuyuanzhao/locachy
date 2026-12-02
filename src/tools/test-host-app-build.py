@@ -2,7 +2,10 @@
 """The real locachy-app build function, with only its package installer doubled.
 
 No mounts, root, packages or network: the host-access branch must install and
-register every declared package before recording a successful build.
+register every declared package before recording a successful build. The
+configuration is read as locachy-app reads it: one snapshot under the shared
+configuration lock, parsed by link/locachy_config.py, which config_action
+finds beside the script (as in a source checkout).
 """
 import os
 from pathlib import Path
@@ -45,9 +48,12 @@ class HostBuild(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TEST_CALLS=str(self.calls), TEST_COMMAND=str(self.command))
         self.script = self.root / "build.sh"
+        (self.root / "locachy_config.py").symlink_to(SOURCE / "link/locachy_config.py")
         self.script.write_text(
             'set -euo pipefail\ndie() { printf "locachy-app: %s\\n" "$*" >&2; exit 1; }\n'
-            + '\n'.join(function(n) for n in ("conf_value", "is_host", "saved_packages", "do_build"))
+            + 'declare -A APP_CONF=()\n'
+            + '\n'.join(function(n) for n in ("config_action", "config_pairs", "load_config_snapshot", "conf_value",
+                                              "is_host", "saved_packages", "do_build"))
             + '\nCONT_CONF=$1\nCONT_BASE=$2\ndo_build example\n')
 
     @property

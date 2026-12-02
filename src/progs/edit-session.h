@@ -75,4 +75,14 @@ int edit_session_selected(char **name);
 int edit_session_select(const char *name);
 int edit_session_list(char ***names, size_t *count);
 void edit_session_list_free(char **names, size_t count);
+/* One edit window per session. The window recording NAME holds an exclusive
+ * flock on the session's private lock file (".NAME.owner" in the sessions
+ * directory, which is created as by save; never listed, never unlinked) for
+ * as long as it records it. Returns 0 with *fd holding the lock, EBUSY when
+ * another process (or another open of the same lock file) holds it, or
+ * another errno; *fd is -1 unless 0 is returned. Removing or saving a
+ * session does not check this lock: callers claim the session first.
+ * edit_session_disown releases the lock (fd < 0 is ignored). */
+int edit_session_own(const char *name, int *fd);
+void edit_session_disown(int fd);
 #endif

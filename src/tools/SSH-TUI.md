@@ -34,8 +34,9 @@ none of it.
 
 On open, the backend sends one in-band probe over the PTY: a Kitty graphics
 query, a pixel-size query (`CSI 14 t`) when the window size has no pixel
-dimensions, a Kitty keyboard query (`CSI ? u`), and a Primary Device Attributes
-request (`CSI c`) as the end marker. Detection does not depend on `TERM_PROGRAM`.
+dimensions, a Kitty keyboard query (`CSI ? u`), a 24-bit colour query (set an
+RGB background and read it back with DECRQSS, as Neovim does), and a Primary
+Device Attributes request (`CSI c`) as the end marker. Detection does not depend on `TERM_PROGRAM`.
 
 1. **Kitty graphics** (Ghostty, Kitty, WezTerm, Konsole). The full software
    framebuffer of `screen.c` (XRGB8888) is shown pixel-exact: curves, icons,
@@ -53,14 +54,13 @@ request (`CSI c`) as the end marker. Detection does not depend on `TERM_PROGRAM`
 3. **ANSI cell fallback** (macOS Terminal.app, tmux without graphics passthrough,
    plain SSH). A diff-rendered UTF-8 cell grid, with CJK widths matching
    `screen.c`, inside `DEC 2026`. Colors are 24-bit when `COLORTERM` is
-   `truecolor` or `24bit`, or when `TERM` contains `kitty`, `ghostty`, `wezterm`,
-   `foot`, `alacritty` or `direct`; otherwise the nearest xterm-256 color. Mouse:
+   `truecolor` or `24bit`, or when the terminal echoes the RGB background back
+   through DECRQSS; otherwise the nearest xterm-256 color. Mouse:
    SGR cell mode (`DEC 1006`).
 
 The managed sshd (`tailnet-ssh-client`) sets no `AcceptEnv`, so client variables
-such as `COLORTERM` do not reach the session. `TERM` always does, because it
-travels with the PTY request. Over that sshd, cell-mode TrueColor therefore
-depends on `TERM`.
+such as `COLORTERM` do not reach the session. Over that sshd, cell-mode
+TrueColor therefore depends on the DECRQSS answer.
 
 macOS's built-in Terminal.app implements neither Kitty graphics nor Sixel, not
 even in macOS 26 Tahoe (which added 24-bit TrueColor), so it uses the cell
@@ -91,8 +91,8 @@ full pixel framebuffer.
   `modifyOtherKeys`, UTF-8 text, Ctrl/Alt/Shift modifiers, and a 40 ms wait that
   tells a lone Esc from an escape sequence. Mouse clicks, drags and wheel steps
   arrive as SGR pixel or cell events.
-- **Clipboard:** `Ctrl+C` copies through OSC 52, up to 64 KiB of text. The
-  terminal must allow OSC 52 writes.
+- **Clipboard:** `Ctrl+C` copies through OSC 52, up to 64 KiB of text; longer
+  text is cut at a character boundary. The terminal must allow OSC 52 writes.
 - **Power:** `reboot` and `poweroff` elevate with `sudo` when needed, report if a
   `locachy-jobs` system job is running (init waits for it), and signal PID 1:
   `SIGTERM` for reboot, `SIGUSR2` for poweroff. `--force` does not wait and sends

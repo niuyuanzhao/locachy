@@ -26,7 +26,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
-#include <grp.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
@@ -46,6 +45,7 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "sandbox.h"
 #include "archive-proto.h"
 #include "files.h"
 #include "wayland-backend.h"
@@ -151,19 +151,6 @@ static void dir_of(const char *path, char *out, size_t size)
     if (s == out) s[1] = '\0';
     else if (s) *s = '\0';
     else snprintf(out, size, ".");
-}
-
-static void human(long long n, char *out, size_t size)
-{
-    static const char *const units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
-    double v = (double)n;
-    int u = 0;
-    while (v >= 1024 && u < 4) {
-        v /= 1024;
-        u++;
-    }
-    if (u == 0) snprintf(out, size, "%lld B", n);
-    else snprintf(out, size, "%.1f %s", v, units[u]);
 }
 
 static void mode_text(const struct node *n, char *out)
@@ -398,8 +385,7 @@ static pid_t spawn_worker(char *const argv[], int *to, int *from)
             close_range(3, ~0u, 0) < 0 || setsid() < 0 || sigprocmask(SIG_SETMASK, &none, NULL) < 0) {
             _exit(127);
         }
-        if (root && (unshare(CLONE_NEWNET) < 0 || setgroups(0, NULL) < 0 || setgid(gid) < 0 ||
-                     setuid(uid) < 0 || getuid() != uid || geteuid() != uid || setuid(0) == 0)) {
+        if (root && (unshare(CLONE_NEWNET) < 0 || base_sandbox_drop(uid, gid, 0) < 0)) {
             _exit(127);
         }
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || chdir(home) < 0) _exit(127);
@@ -424,30 +410,17 @@ struct job {
     char error[512], done[PATH_MAX], hashes[3][160];
     char warnings[MAX_WARNINGS][300];
     int nwarnings, more_warnings;
-    long long bytes;      /* progress */
+    long long bytes;      /* progress: what the worker has read or written */
+    long long total;      /* what it will read or write, when known; 0: not (no percentage) */
     char at[PATH_MAX];
     const char *title;
     void (*on_entry)(char **f, int n);
     int quiet;            /* nothing shown */
 };
 
-static int split_fields(char *line, char **f, int max)
-{
-    int n = 0;
-    for (char *p = line; n < max;) {
-        f[n++] = p;
-        p = strchr(p, '\t');
-        if (!p) break;
-        *p++ = '\0';
-    }
-    return n;
-}
-
 static int edit_text(const char *label, char *text, size_t size, int masked);
 static void ask_exists(const char *path, int dir, char *answer, size_t size);
 static int yes(const char *question);
-/* The direct test harness has no window to keep. */
-__attribute__((weak)) void key_close_kept(void);
 
 static int button_key(void)
 {
@@ -465,12 +438,19 @@ static void draw_job(const struct job *j)
     ui_hits_clear();
     screen_bar(_("archive"), NULL);
     screen_text(2, r, j->title, ACCENT_TEXT, BG);
-    if (arc.bytes > 0 && j->bytes > 0) {
-        int pct = clampi((int)(j->bytes * 100 / arc.bytes), 0, 100), w = cols - 12;
+    if (j->bytes > 0 && j->total > 0) {
+        int pct = clampi((int)(j->bytes * 100 / j->total), 0, 100), w = cols - 12;
         screen_fill(2, r + 1, w, 1, BAR_BG);
         screen_fill(2, r + 1, w * pct / 100, 1, ACCENT);
         snprintf(line, sizeof line, "%3d%%", pct);
         screen_text(w + 3, r + 1, line, FG, BG);
+    } else if (j->bytes > 0) {
+        /* The total is not known (adding, compressing): what is done, no percentage. */
+        char size[32];
+        text_human_size(j->bytes, size, sizeof size);
+        /* TRANSLATORS: %s is a size, such as "3.2 MiB"; "so far" means until now. */
+        snprintf(line, sizeof line, _("%s so far"), size);
+        screen_text(2, r + 1, line, DIM, BG);
     }
     archive_display(j->at, at, sizeof at);
     screen_text(2, r + 2, at, DIM, BG);
@@ -517,7 +497,7 @@ static void answer_question(char **f, int n, int to)
 static void take_message(struct job *j, char *line, int to)
 {
     char *f[16];
-    int n = split_fields(line, f, 16);
+    int n = base_split_tsv(line, f, 16);
     char type = f[0][0];
     if (type == 'E' && j->on_entry && n >= 10) {
         j->on_entry(f, n);
@@ -566,9 +546,11 @@ static int run_worker(struct job *j, const char *title, char *const args[], cons
     argv[n] = NULL;
     void (*on_entry)(char **, int) = j->on_entry;
     int quiet = j->quiet;
+    long long total = j->total;
     memset(j, 0, sizeof *j);
     j->on_entry = on_entry;
     j->quiet = quiet;
+    j->total = total;
     j->title = title;
     pid_t pid = spawn_worker(argv, &to, &from);
     if (pid < 0) {
@@ -599,7 +581,7 @@ static int run_worker(struct job *j, const char *title, char *const args[], cons
         }
         int act = key_action(key, mods);
         if (act == ACT_CANCEL || act == ACT_QUIT) {
-            if (key == K_CLOSE && key_close_kept) key_close_kept();
+            if (key == K_CLOSE) key_close_kept();
             /* TRANSLATORS: the question when Esc (or Ctrl+Q) is pressed while the archive is worked on. */
             if (yes(_("Cancel it?"))) {
                 kill(-pid, SIGTERM);
@@ -686,98 +668,6 @@ static int any_key(void)
 }
 
 
-/* s cut to cells (an ellipsis where it was cut) and padded to them. */
-static void fit(char *out, size_t size, const char *s, int cells)
-{
-    size_t i = 0;
-    int used = 0;
-    if (cells <= 0) {
-        if (size) out[0] = '\0';
-        return;
-    }
-    if (ui_cells(s) > cells) {
-        while (s[i]) {
-            unsigned char b = (unsigned char)s[i];
-            size_t len = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : 4;
-            uint32_t cp = b & (0x3Fu >> (len - 1));
-            for (size_t k = 1; k < len && s[i + k]; k++) cp = cp << 6 | ((unsigned char)s[i + k] & 0x3F);
-            int w = len == 1 ? 1 : screen_char_cells(cp);
-            if (used + w > cells - 1 || i + len + 4 >= size) break;
-            used += w;
-            i += len;
-        }
-        char cut[PATH_MAX];
-        snprintf(cut, sizeof cut, "%.*s\xe2\x80\xa6", (int)i, s);
-        ui_pad(out, size, cut, cells);
-        return;
-    }
-    ui_pad(out, size, s, cells);
-}
-
-/* Left/Right/Home/End (^E)/Backspace/Delete, Ctrl+W, Ctrl+U, Ctrl+K and what keys
- * type (keys_typed) on text at *pos; Ctrl+A selects it all (*all: what is
- * typed, Backspace or Delete then replace it). */
-static void edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all)
-{
-    size_t len = strlen(text);
-    const char *typed = keys_typed(key);
-    int act = key_action(key, mods);
-    if (*pos > len) *pos = len;
-    if (act == ACT_SELECT_ALL) {
-        *all = len > 0;
-        *pos = len;
-        return;
-    }
-    if (*all && (key == K_LEFT || key == K_RIGHT || key == K_BOL || key == K_EOL || key == 5)) {
-        *pos = key == K_LEFT || key == K_BOL ? 0 : len; /* the selection ends where it goes */
-        *all = 0;
-        return;
-    }
-    if (*all && (typed || key == '\b' || key == 127 || key == K_DEL || key == 21 || key == 11 || act == ACT_CLOSE_TAB)) {
-        text[0] = '\0'; /* the selection goes; what is typed takes its place */
-        len = *pos = 0;
-        *all = 0;
-        if (!typed) return;
-    }
-    if (key == K_LEFT && *pos > 0) {
-        do (*pos)--;
-        while (*pos > 0 && ((unsigned char)text[*pos] & 0xC0) == 0x80);
-    } else if (key == K_RIGHT && *pos < len) {
-        do (*pos)++;
-        while (*pos < len && ((unsigned char)text[*pos] & 0xC0) == 0x80);
-    } else if (key == K_BOL) {
-        *pos = 0;
-    } else if (key == K_EOL || key == 5) {
-        *pos = len;
-    } else if ((key == '\b' || key == 127) && *pos > 0) {
-        size_t prev = *pos - 1;
-        while (prev > 0 && ((unsigned char)text[prev] & 0xC0) == 0x80) prev--;
-        memmove(text + prev, text + *pos, len - *pos + 1);
-        *pos = prev;
-    } else if (key == K_DEL && *pos < len) {
-        size_t next = *pos + 1;
-        while (next < len && ((unsigned char)text[next] & 0xC0) == 0x80) next++;
-        memmove(text + *pos, text + next, len - next + 1);
-        *pos = *pos;
-    } else if (act == ACT_CLOSE_TAB && *pos > 0) {
-        size_t prev = *pos;
-        while (prev > 0 && text[prev - 1] == ' ') prev--;
-        while (prev > 0 && text[prev - 1] != ' ' && text[prev - 1] != '/') prev--;
-        memmove(text + prev, text + *pos, len - *pos + 1);
-        *pos = prev;
-    } else if (key == 21) {
-        memmove(text, text + *pos, len - *pos + 1);
-        *pos = 0;
-    } else if (key == 11) {
-        text[*pos] = '\0';
-    } else if (typed && len + strlen(typed) < size) {
-        size_t n = strlen(typed);
-        memmove(text + *pos + n, text + *pos, len - *pos + 1);
-        memcpy(text + *pos, typed, n);
-        *pos += n;
-    }
-}
-
 /* A line typed at the bottom, after label; masked: shown as stars. 1 with
  * Enter, 0 with Esc (Ctrl+Q and the window's close too: quit). */
 static int edit_text(const char *label, char *text, size_t size, int masked)
@@ -827,7 +717,10 @@ static int edit_text(const char *label, char *text, size_t size, int masked)
             help_screen();
             continue;
         }
-        if (key != 0 && key != K_SHOWN) edit_key(key, mods, text, size, &pos, &all);
+        /* A password is never copied; Ctrl+W stops after a '/' (a path). */
+        if (key != 0 && key != K_SHOWN) {
+            ui_line_edit_key(key, mods, text, size, &pos, &all, UI_LINE_SLASH_WORD | (masked ? UI_LINE_HIDDEN : 0), NULL);
+        }
     }
 }
 
@@ -841,7 +734,7 @@ static int yes(const char *question)
         /* TRANSLATORS: Y and N are keys; keep them. */
         const char *yes_label = _("Y: yes"), *no_label = _("N: no");
         char line[1024];
-        fit(line, sizeof line, question, cols - ui_cells(yes_label) - ui_cells(no_label) - 7);
+        ui_fit(line, sizeof line, question, cols - ui_cells(yes_label) - ui_cells(no_label) - 7, 1);
         ui_hits_clear();
         screen_fill(0, row, cols, 1, BG);
         screen_text(1, row, line, ACCENT_TEXT, BG);
@@ -879,7 +772,7 @@ static void ask_exists(const char *path, int dir, char *answer, size_t size)
         int c = 1;
         ui_hits_clear();
         screen_fill(0, bottom - 2, cols, 3, BG);
-        fit(shown, sizeof shown, line, cols - 2);
+        ui_fit(shown, sizeof shown, line, cols - 2, 1);
         screen_text(1, bottom - 2, shown, ACCENT_TEXT, BG);
         for (size_t i = 0; i < sizeof choices / sizeof *choices; i++) {
             if (dir && choices[i].key == 'r') continue;
@@ -914,6 +807,11 @@ static void ask_exists(const char *path, int dir, char *answer, size_t size)
     }
 }
 
+static int job_warnings(const struct job *j)
+{
+    return j->nwarnings + j->more_warnings;
+}
+
 /* What went wrong with a job, a screen of it: the error and the entries
  * that failed. Any key goes back. */
 static void show_problems(const struct job *j, const char *what)
@@ -926,12 +824,12 @@ static void show_problems(const struct job *j, const char *what)
         screen_bar(_("archive"), NULL);
         screen_text(1, 1, what, ERROR, BG);
         if (j->error[0]) {
-            fit(line, sizeof line, j->error, cols - 2);
+            ui_fit(line, sizeof line, j->error, cols - 2, 1);
             screen_text(1, 2, line, ERROR, BG);
         }
         int r = 4;
         for (int i = 0; i < j->nwarnings && r < rows_n - 2; i++, r++) {
-            fit(line, sizeof line, j->warnings[i], cols - 4);
+            ui_fit(line, sizeof line, j->warnings[i], cols - 4, 1);
             screen_text(3, r, line, FG, BG);
         }
         if (j->more_warnings) {
@@ -942,6 +840,12 @@ static void show_problems(const struct job *j, const char *what)
         screen_flush();
         if (!any_key()) break;
     }
+}
+
+/* Report any warnings emitted by a job that still exited WORKER_DONE. */
+static void show_done_warnings(const struct job *j, const char *what)
+{
+    if (job_warnings(j) > 0) show_problems(j, what);
 }
 
 /* ---- The archive ---- */
@@ -1014,7 +918,12 @@ static int load_archive(const char *where)
     }
     free(was_open);
     build_rows(keep[0] ? find_node(keep) : -1);
-    report(0, "%s", "");
+    show_done_warnings(&j, _("Opened with warnings."));
+    if (job_warnings(&j) > 0) {
+        report(1, P_("Opened with %d warning.", "Opened with %d warnings.", job_warnings(&j)), job_warnings(&j));
+    } else {
+        report(0, "%s", "");
+    }
     return 0;
 }
 
@@ -1060,13 +969,13 @@ static void draw_row(int r, int i)
     screen_fill(0, r, screen_cols(), 1, bg);
     snprintf(text, sizeof text, "%*s%s%s%s", depth[i] * 2, "",
              e->type == 'd' ? (e->open || filter[0] ? "- " : "+ ") : "  ", e->name, e->enc ? " *" : "");
-    fit(cell, sizeof cell, text, wn - 1);
+    ui_fit(cell, sizeof cell, text, wn - 1, 1);
     screen_text(1, r, cell, fg, bg);
     int c = 1 + wn;
     if (e->type == 'd') {
         snprintf(text, sizeof text, P_("%d item", "%d items", e->kids), e->kids);
     } else {
-        human(e->size, text, sizeof text);
+        text_human_size(e->size, text, sizeof text);
     }
     snprintf(cell, sizeof cell, "%*s", ws - 1, text);
     screen_text(c, r, cell, fg, bg);
@@ -1085,7 +994,7 @@ static void draw_row(int r, int i)
     c += wp;
     if (wo && e->user && (e->user[0] || e->group[0])) {
         snprintf(text, sizeof text, "%s:%s", e->user, e->group);
-        fit(cell, sizeof cell, text, wo - 1);
+        ui_fit(cell, sizeof cell, text, wo - 1, 1);
         screen_text(c, r, cell, fg, bg);
     }
     ui_hit(0, r, screen_cols(), 1, HIT_ROW + i);
@@ -1103,7 +1012,7 @@ static void status_line(char *out, size_t size)
         }
     }
     if (marked) {
-        human(bytes, a, sizeof a);
+        text_human_size(bytes, a, sizeof a);
         snprintf(out, size, P_("%d entry marked (%s)", "%d entries marked (%s)", marked), marked, a);
         return;
     }
@@ -1114,13 +1023,13 @@ static void status_line(char *out, size_t size)
         if (e->link && e->link[0]) {
             snprintf(out, size, "%s -> %s", path, e->link);
         } else {
-            human(e->size, a, sizeof a);
+            text_human_size(e->size, a, sizeof a);
             snprintf(out, size, "%s   %s%s", path, e->type == 'd' ? "" : a, e->enc ? _("   encrypted") : "");
         }
         return;
     }
-    human(arc.bytes, a, sizeof a);
-    human(arc.packed, b, sizeof b);
+    text_human_size(arc.bytes, a, sizeof a);
+    text_human_size(arc.packed, b, sizeof b);
     snprintf(out, size, _("%d files, %d folders: %s (%s packed)"), arc.files, arc.dirs, a, b);
 }
 
@@ -1143,7 +1052,7 @@ static void draw(void)
     } else {
         snprintf(line, sizeof line, "%s", _("No archive: Ctrl+O opens one, Ctrl+N makes a new one."));
     }
-    fit(name, sizeof name, line, cols - 2);
+    ui_fit(name, sizeof name, line, cols - 2, 1);
     screen_text(1, 2, name, ACCENT_TEXT, BG);
     if (filter[0]) {
         snprintf(line, sizeof line, _("Find: %s"), filter);
@@ -1167,16 +1076,16 @@ static void draw(void)
         screen_text(3, LIST_TOP + 1, filter[0] ? _("Nothing has that in its name.") : _("The archive is empty."), DIM, BG);
     }
     status_line(line, sizeof line);
-    fit(name, sizeof name, line, cols - 2);
+    ui_fit(name, sizeof name, line, cols - 2, 1);
     screen_fill(0, rows_n - 2, cols, 1, BAR_BG);
     screen_text(1, rows_n - 2, name, FG, BAR_BG);
     if (msg[0]) {
-        fit(name, sizeof name, msg, cols - 2);
+        ui_fit(name, sizeof name, msg, cols - 2, 1);
         screen_text(1, rows_n - 1, name, msg_error ? ERROR : ACCENT_TEXT, BG);
     } else {
         /* TRANSLATORS: key names (Enter, Ctrl+E, Alt+A, Del, Alt+T, Alt+Return, Ctrl+F, Ctrl+Q, F1); keep them. */
-        fit(name, sizeof name, _("Enter preview  o open  Ctrl+E extract  Alt+A add  Del remove  "
-                                 "Alt+T test  Alt+Return properties  Ctrl+F find  Ctrl+Q quit  F1 help"), cols - 2);
+        ui_fit(name, sizeof name, _("Enter preview  o open  Ctrl+E extract  Alt+A add  Del remove  "
+                                    "Alt+T test  Alt+Return properties  Ctrl+F find  Ctrl+Q quit  F1 help"), cols - 2, 1);
         screen_text(1, rows_n - 1, name, DIM, BG);
     }
     screen_flush();
@@ -1233,11 +1142,13 @@ static int extract_for_preview(char *out, size_t size)
     }
     snprintf(key, sizeof key, "%s", e->key);
     snprintf(title, sizeof title, _("Extracting %s..."), e->name);
+    j.total = e->size;
     char *args[] = { "extract", arc.path, dir, key, NULL };
     if (run_worker(&j, title, args, NULL) != WORKER_DONE) {
         if (j.status != WORKER_CANCELLED) show_problems(&j, _("It could not be extracted."));
         return -1;
     }
+    show_done_warnings(&j, _("Extracted with warnings."));
     archive_unescape(key);
     return cut_fmt(out, size, "%s/%s", dir, base_name(key));
 }
@@ -1303,16 +1214,16 @@ static void draw_dialog(const char *title, const struct dialog_line *l, int n, i
     for (int i = 0; i < n; i++) {
         int r = 3 + i, on = i == cur;
         screen_fill(0, r, cols, 1, on ? ACCENT : BG);
-        fit(text, sizeof text, l[i].label, vx - 3);
+        ui_fit(text, sizeof text, l[i].label, vx - 3, 1);
         screen_text(2, r, text, on ? ON_ACCENT : DIM, on ? ACCENT : BG);
         ui_hit(0, r, cols, 1, HIT_FORM + i);
         if (i == level_row && cols - vx >= 14) {
             int x = ui_button(vx, r, "<", HIT_KEY + K_LEFT);
-            fit(text, sizeof text, l[i].value, cols - x - 4);
+            ui_fit(text, sizeof text, l[i].value, cols - x - 4, 1);
             screen_text(x, r, text, on ? ON_ACCENT : FG, on ? ACCENT : BG);
             ui_button(cols - 4, r, ">", HIT_KEY + K_RIGHT);
         } else {
-            fit(text, sizeof text, l[i].value, cols - vx - 1);
+            ui_fit(text, sizeof text, l[i].value, cols - vx - 1, 1);
             screen_text(vx, r, text, on ? ON_ACCENT : FG, on ? ACCENT : BG);
         }
     }
@@ -1455,6 +1366,26 @@ static void extraction_defaults(struct extraction *x, int selected)
     x->preserve = 1;
 }
 
+/* The bytes the chosen entries hold, as extract_with takes them: the marked
+ * ones with what is in their folders, else the selected one's. */
+static long long chosen_bytes(void)
+{
+    int any = 0;
+    long long total = 0;
+    for (int i = 1; i < nnodes; i++) any |= nodes[i].marked;
+    for (int i = 1; i < nnodes; i++) {
+        if (nodes[i].type == 'd') continue;
+        for (int k = i; k > 0; k = nodes[k].parent) {
+            int chosen_here = any ? nodes[k].marked : (sel < nrows && k == rows[sel]);
+            if (chosen_here) {
+                total += nodes[i].size > 0 ? nodes[i].size : 0;
+                break;
+            }
+        }
+    }
+    return total;
+}
+
 /* Extract as x says: the worker's status. */
 static int extract_with(const struct extraction *x)
 {
@@ -1473,9 +1404,16 @@ static int extract_with(const struct extraction *x)
     for (int i = 0; i < k; i++) args[n++] = keys[i];
     args[n] = NULL;
     snprintf(title, sizeof title, _("Extracting %s..."), base_name(arc.path));
+    j.total = x->selected ? chosen_bytes() : arc.bytes;
     run_worker(&j, title, args, NULL);
     if (j.status == WORKER_DONE) {
-        report(0, _("Extracted to %s."), j.done);
+        show_done_warnings(&j, _("Extracted with warnings."));
+        if (job_warnings(&j) > 0) {
+            report(1, P_("Extracted to %s (%d warning).", "Extracted to %s (%d warnings).", job_warnings(&j)),
+                   j.done, job_warnings(&j));
+        } else {
+            report(0, _("Extracted to %s."), j.done);
+        }
     } else if (j.status == WORKER_CANCELLED) {
         report(1, "%s", _("Extraction cancelled."));
     } else {
@@ -1655,6 +1593,7 @@ static int create_with(const struct creation *c, const char *dir, char **names, 
     run_worker(&j, title, args, c->password[0] ? c->password : NULL);
     if (j.status == WORKER_DONE) {
         snprintf(made, size, "%s", j.done);
+        show_done_warnings(&j, _("Archive made with warnings."));
     } else if (j.status != WORKER_CANCELLED) {
         show_problems(&j, _("The archive could not be made."));
     }
@@ -1716,7 +1655,13 @@ static void add_files(void)
     run_worker(&j, title, inside[0] ? args : noin, NULL);
     if (j.status == WORKER_DONE) {
         load_archive(arc.path);
-        report(0, _("%s added."), name);
+        show_done_warnings(&j, _("Added with warnings."));
+        if (job_warnings(&j) > 0) {
+            report(1, P_("%s added (%d warning).", "%s added (%d warnings).", job_warnings(&j)),
+                   name, job_warnings(&j));
+        } else {
+            report(0, _("%s added."), name);
+        }
     } else if (j.status != WORKER_CANCELLED) {
         show_problems(&j, _("Nothing was added."));
     }
@@ -1736,10 +1681,18 @@ static void remove_entries(void)
     args[k] = NULL;
     snprintf(question, sizeof question, P_("Remove %d entry from the archive?", "Remove %d entries from the archive?", n), n);
     if (!yes(question)) return;
+    long long kept = arc.bytes - chosen_bytes();
+    j.total = kept > 0 ? kept : 0;
     run_worker(&j, _("Removing..."), args, NULL);
     if (j.status == WORKER_DONE) {
         load_archive(arc.path);
-        report(0, P_("%d entry removed.", "%d entries removed.", n), n);
+        show_done_warnings(&j, _("Removed with warnings."));
+        if (job_warnings(&j) > 0) {
+            report(1, P_("Removed with %d warning.", "Removed with %d warnings.", job_warnings(&j)),
+                   job_warnings(&j));
+        } else {
+            report(0, P_("%d entry removed.", "%d entries removed.", n), n);
+        }
     } else if (j.status != WORKER_CANCELLED) {
         show_problems(&j, _("Nothing was removed."));
     }
@@ -1750,9 +1703,16 @@ static void test_archive(void)
     struct job j = { 0 };
     char *args[] = { "test", arc.path, NULL };
     if (!arc.path[0]) return;
+    j.total = arc.bytes;
     run_worker(&j, _("Testing the archive..."), args, NULL);
     if (j.status == WORKER_DONE) {
-        report(0, "%s", _("The archive passed the integrity test."));
+        show_done_warnings(&j, _("The archive passed the integrity test with warnings."));
+        if (job_warnings(&j) > 0) {
+            report(1, P_("Integrity test finished with %d warning.", "Integrity test finished with %d warnings.",
+                         job_warnings(&j)), job_warnings(&j));
+        } else {
+            report(0, "%s", _("The archive passed the integrity test."));
+        }
     } else if (j.status != WORKER_CANCELLED) {
         show_problems(&j, _("The archive failed the integrity test."));
         report(1, "%s", _("The archive failed the integrity test."));
@@ -1780,8 +1740,8 @@ static void properties(void)
     if (stat(arc.path, &st) == 0) strftime(when, sizeof when, "%Y-%m-%d %H:%M", localtime(&st.st_mtime));
     if (open_type(arc.path, type, sizeof type) != 0) type[0] = '\0';
     as_user(0);
-    human(arc.bytes, a, sizeof a);
-    human(arc.packed, b, sizeof b);
+    text_human_size(arc.bytes, a, sizeof a);
+    text_human_size(arc.packed, b, sizeof b);
     cut_fmt(kind, sizeof kind, "%s%s%s", arc.format, arc.filters[0] ? ", " : "", arc.filters);
     char count[128], ratio[32];
     cut_fmt(count, sizeof count, _("%d (%d files, %d folders)"), arc.files + arc.dirs, arc.files, arc.dirs);
@@ -1813,7 +1773,7 @@ static void properties(void)
         screen_bar(_("archive"), NULL);
         screen_text(1, 1, _("Properties"), ACCENT_TEXT, BG);
         for (int i = 0; i < n && 3 + i < rows_n - 1; i++) {
-            fit(cut, sizeof cut, lines[i], cols - 4);
+            ui_fit(cut, sizeof cut, lines[i], cols - 4, 1);
             screen_text(2, 3 + i, cut, FG, BG);
         }
         screen_text(1, rows_n - 1, _("Any key: back"), DIM, BG);
@@ -2041,6 +2001,7 @@ static int batch_extract(char **files, int n, int dialog, int autosub, const cha
             if (j.status != WORKER_CANCELLED) show_problems(&j, _("Extraction failed."));
             return job_exit(j.status);
         }
+        show_done_warnings(&j, _("Extracted with warnings."));
     }
     return 0;
 }
@@ -2086,7 +2047,8 @@ static int batch_add(char **files, int n, const char *add_to, int dialog, const 
             args[k] = NULL;
             snprintf(arc.path, sizeof arc.path, "%s", path);
             run_worker(&j, _("Compressing..."), args, NULL);
-            if (j.status != WORKER_DONE && j.status != WORKER_CANCELLED) show_problems(&j, _("Nothing was added."));
+            if (j.status == WORKER_DONE) show_done_warnings(&j, _("Added with warnings."));
+            else if (j.status != WORKER_CANCELLED) show_problems(&j, _("Nothing was added."));
             return job_exit(j.status);
         }
         dir_of(path, c.folder, sizeof c.folder);

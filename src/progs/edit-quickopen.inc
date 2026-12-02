@@ -202,7 +202,7 @@ static void qo_build(void)
         p = ui_of(t->doc)->project ? ui_of(t->doc)->project : project_for(t->doc->path);
     }
     qo.base[0] = '\0';
-    if (p && p->root[0] && strcmp(p->root, "/") != 0) snprintf(qo.base, sizeof qo.base, "%s/", p->root);
+    if (p && strcmp(p->root, "/") != 0) snprintf(qo.base, sizeof qo.base, "%s/", p->root); /* a single leading / is kept */
     int ntabs = 0;
     for (int s = 0; s < nspaces; s++) ntabs += spaces[s].ntabs;
     struct tab **views = malloc((size_t)(ntabs ? ntabs : 1) * sizeof *views);
@@ -220,13 +220,20 @@ static void qo_build(void)
     }
     int opened = qo.n;
     char **files = NULL;
-    int truncated, nf = p ? project_files(p, &files, QUICK_OPEN_FILES, &truncated) : 0;
+    int truncated = 0, nf = p ? project_files(p, &files, QUICK_OPEN_FILES, &truncated) : 0;
     for (int i = 0; i < nf; i++) {
         int open = 0;
         for (int k = 0; k < opened && !open; k++) open = strcmp(qo.e[k].path, files[i]) == 0;
         if (!open) qo_add(NULL, files[i]);
     }
     if (nf > 0) project_files_free(files, nf);
+    if (nf < 0) {
+        say_toast(_("Quick Open: not enough memory to list the project's files."));
+    } else if (truncated) {
+        char note[128];
+        snprintf(note, sizeof note, _("Quick Open lists the first %d files only."), QUICK_OPEN_FILES);
+        say_toast(note);
+    }
 }
 
 static void qo_free(void)
@@ -420,8 +427,7 @@ static void quick_open(void)
                 }
                 if (e->col < b.x || e->col >= b.x + b.w || e->row < b.y || e->row >= b.y + b.h) break; /* focus out */
             } else if (e->wheel) {
-                qo.sel -= e->wheel * WHEEL_LINES;
-                qo.sel = qo.sel < 0 ? 0 : qo.sel >= qo.nshown ? qo.nshown - 1 : qo.sel;
+                qo.sel = (int)list_clamp(qo.sel - e->wheel * WHEEL_LINES, qo.nshown);
             }
             continue;
         }

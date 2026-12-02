@@ -43,7 +43,7 @@
 | `fw-refresh`、`fw-update` | `locachy-firmware fwupd-action refresh` / `update` | 无 |
 | `fw-verify`、`fw-unlock` | `locachy-firmware fwupd-action verify` / `unlock` | 一个 fwupd 设备 ID |
 | `fw-local-install` | `locachy-firmware fwupd-action local-install` | 一个普通文件的绝对路径 |
-| `fw-install-release` | `locachy-firmware fwupd-action install-release` | 设备 ID；一个 `http(s)://` 地址，或 `install`、`upgrade`、`downgrade`、`reinstall`、`update` |
+| `fw-install-release` | `locachy-firmware fwupd-action install-release` | 设备 ID；一个 `https://` 地址（只接受 HTTPS），或 `install`、`upgrade`、`downgrade`、`reinstall`、`update` |
 | `spi-probe` | `locachy-firmware spi-probe` | 一个 flashrom 编程器；`--chip 名称` |
 | `spi-backup`、`spi-verify` | `locachy-firmware spi-backup` / `spi-verify` | 编程器，以及文件夹（备份）或镜像文件；`--chip`、`--regions fd,bios,…` |
 | `spi-write` | `locachy-firmware spi-write` | 同 `spi-verify`，另加 `--expected-size 字节数` |
@@ -56,12 +56,12 @@
 | `winmaint-boot-default` | `locachy-winmaint boot-default` | `windows`、`locachy`，或 `windows --reboot` |
 | `winiso-fetch` | `locachy-winiso fetch windows` | 无，或 `--lang 语言`（如 `en-US`、`zh-CN`、`es-419`：2–3 个小写字母、`-`，再接 2 个大写字母或 3 位数字）（不在软件包域内） |
 | `winmaint-heal-boot` | `locachy-winmaint heal-boot` | 无 |
-| `gpu-driver-set` | `locachy-nvidia set` | `open`、`580xx` 或 `off` |
+| `gpu-driver-set` | `locachy-nvidia set` | `auto`、`off` 或从已启用的软件源发现的驱动分支 |
 | `gpu-driver-gsp` | `locachy-nvidia gsp` | `auto`、`off` 或 `on` |
 | `gpu-unlock-install` | `locachy-gpu-unlock install --target` | `all`，或以十六进制数字开头的 `[0-9a-fA-F:.,]` PCI BDF 列表（1–95 字节） |
 | `gpu-unlock-set` | `locachy-gpu-unlock set` | `all`、`off`，或以十六进制数字开头的 `[0-9a-fA-F:.,]` PCI BDF 列表（1–95 字节） |
 | `gpu-unlock-remove` | `locachy-gpu-unlock remove` | 无 |
-| `gpu-power-apply` | `locachy-gpu-power apply` | 无，或 `auto`、`full`、`ctgp`、`stock`、`eco` 之一 |
+| `gpu-power-apply` | `locachy-gpu-power apply` | 无，或一个模式名（`^[a-z][a-z0-9_]{0,31}$`：`auto` 或机型配置提供的模式之一，由 `locachy-gpu-power` 检查） |
 | `gpu-powerd` | `locachy-gpu-power nvidia-powerd` | `on` 或 `off` |
 | `gpu-graphics-mux` | `locachy-gpu-graphics set-mux` | `hybrid` 或 `discrete` |
 | `gpu-graphics-dgpu` | `locachy-gpu-graphics set-dgpu` | `on` 或 `off` |
@@ -70,8 +70,8 @@
 | `storage-set-auto` | `locachy-storage set-auto` | 一个卷名与 `on` 或 `off` |
 | `storage-set-compute` | `locachy-storage set-compute-storage` | `none` 或一个卷名 |
 | `storage-attach` | `locachy-storage create --mode attach` | `--name NAME --dev /dev/DEV --role data\|shared\|compute`（参数顺序固定；`DEV` 为 1–64 字符 `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`） |
-| `storage-format` | `locachy-storage create --mode format` | `--name NAME --dev /dev/DEV --fs ext4\|btrfs --role data\|shared\|compute --encrypt none\|luks`（参数顺序固定） |
-| `storage-array` | `locachy-storage create --mode array` | `--name NAME --devs /dev/D1,/dev/D2,... --raid single\|raid0\|raid1\|raid10 --role data\|shared\|compute --encrypt none\|luks`（参数顺序固定；2–16 个逗号分隔的 `/dev/DEV` 路径） |
+| `storage-format` | `locachy-storage create --mode format` | `--name NAME --dev /dev/DEV --fs ext4\|btrfs --role data\|shared\|compute --encrypt auto\|none\|luks`（参数顺序固定） |
+| `storage-array` | `locachy-storage create --mode array` | `--name NAME --devs /dev/D1,/dev/D2,... --raid single\|raid0\|raid1\|raid10 --role data\|shared\|compute --encrypt auto\|none\|luks`（参数顺序固定；2–16 个逗号分隔的 `/dev/DEV` 路径） |
 | `battery-model-fetch` | `locachy-battery-model fetch` | 无 |
 | `battery-model-remove` | `locachy-battery-model remove` | 无 |
 
@@ -117,7 +117,7 @@
 | `cancel ID confirm` | `ok stopping` |
 | `drain EPOCH` | （仅限进程 1）在没有任何已接受、排队或运行中的任务之前不回复，之后回复 `drained EPOCH`；期间所有 `submit` 都被拒绝 |
 
-任何请求都可能得到 `error 原因`（未知 ID、格式错误）。“行”为 `ID 种类 状态 状态码 位置 来源 参数 最后一行`，以制表符分隔：状态码结束前为 -1（128 + N：信号 N），位置 0 为运行中、N 为排队、-1 为已结束，参数以空格分隔，最后一行为其输出的最后一行。
+任何请求都可能得到 `error 原因`（未知 ID、格式错误）。“行”为 `ID 种类 状态 状态码 位置 来源 参数 最后一行 领域`，以制表符分隔：状态码结束前为 -1（128 + N：信号 N），位置 0 为运行中、N 为排队、-1 为已结束，参数以空格分隔，最后一行为其输出的最后一行，领域取自服务的种类表：`firmware`（其工具持有 `/run/locachy/firmware.lock`：`fw-*`、`bios-set`、`spi-*` 与 `gpu-graphics-mux`）、`packages`（宿主上的 pacman 事务：`locachy-pkg` 的各种类与 `app-host-build`）或 `system`（其余所有种类）。`jobs_mine` 按领域跟踪任务；读到不带领域字段的行（旧版服务）时，退回按种类名判断。
 
 `base/include/jobs.h`（`base/jobs.c`，链接进各程序，不进入进程 1）封装了它：`jobs_submit`、`jobs_list`、`jobs_status`、`jobs_log`、`jobs_cancel`、`jobs_mine`（本程序跟踪的任务：按去掉 `-window` 后的名字匹配的自身任务，以及同一领域内所有运行中或排队中的任务，使 `packages`、`settings` 与 `firmware` 互相感知彼此的活动任务）、`jobs_pending`。`locachy-pkg` 与 `locachy-repos` 在执行变更操作时还会持有 `/run/locachy/pkg.lock`，避免 root 终端直接运行命令与正在执行的队列任务冲突。
 

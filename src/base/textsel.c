@@ -155,6 +155,10 @@ int textsel_pointer(const struct pointer_event *e, int may_start)
 int textsel_copy(int primary, const char *text, char *msg, size_t size)
 {
     int status = clipboard_set(primary, text, strlen(text));
+    if (status == CLIPBOARD_TRUNCATED || status == CLIPBOARD_TERMINAL_ONLY) {
+        snprintf(msg, size, _("Partly copied: %s"), _(clipboard_error(status)));
+        return 2;
+    }
     if (status != CLIPBOARD_OK) {
         snprintf(msg, size, _("Not copied: %s"), _(clipboard_error(status)));
         return 1;

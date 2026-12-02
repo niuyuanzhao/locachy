@@ -71,6 +71,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "base.h"
 #include "docs-proto.h"
 
 #define USER_UID 1000
@@ -99,17 +100,6 @@
 #define PORTAL "org.freedesktop.portal.Documents"
 #define PORTAL_PATH "/org/freedesktop/portal/documents"
 
-__attribute__((format(printf, 1, 2)))
-static void say(const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    fputs("locachy-docs: ", stderr);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    va_end(ap);
-}
-
 static double now_s(void)
 {
     struct timespec t;
@@ -123,13 +113,13 @@ static double now_s(void)
 static int root_dir(const char *path, mode_t mode)
 {
     if (mkdir(path, mode) < 0 && errno != EEXIST) {
-        say("cannot make %s: %s", path, strerror(errno));
+        say("locachy-docs: cannot make %s: %s", path, strerror(errno));
         return -1;
     }
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) < 0 || st.st_uid != 0 || fchmod(fd, mode) < 0) {
-        say("%s is not a folder of root's", path);
+        say("locachy-docs: %s is not a folder of root's", path);
         if (fd >= 0) close(fd);
         return -1;
     }
@@ -154,11 +144,11 @@ static int views_ready(void)
     if (stat(DOCS_DIR, &dir) < 0 || stat(DOCS_VIEWS, &views) < 0) return -1;
     if (dir.st_dev == views.st_dev &&
         mount("docs-views", DOCS_VIEWS, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755,size=1m") < 0) {
-        say("cannot mount %s: %s", DOCS_VIEWS, strerror(errno));
+        say("locachy-docs: cannot mount %s: %s", DOCS_VIEWS, strerror(errno));
         return -1;
     }
     if (mount(NULL, DOCS_VIEWS, NULL, MS_SHARED, NULL) < 0) {
-        say("cannot make %s shared: %s", DOCS_VIEWS, strerror(errno));
+        say("locachy-docs: cannot make %s shared: %s", DOCS_VIEWS, strerror(errno));
         return -1;
     }
     return 0;
@@ -172,7 +162,7 @@ static int lock_docs(void)
         close(fd);
         fd = -1;
     }
-    if (fd < 0) say("cannot lock %s: %s", DOCS_LOCK, strerror(errno));
+    if (fd < 0) say("locachy-docs: cannot lock %s: %s", DOCS_LOCK, strerror(errno));
     return fd;
 }
 
@@ -188,7 +178,7 @@ static int view_dir(const char *name, char *path, size_t size)
     struct stat st;
     ok = bare >= 0 && fstatat(bare, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode) &&
          st.st_uid == 0 && fchmodat(bare, name, 0755, 0) == 0;
-    if (!ok && lock >= 0) say("%s/%s is not a folder of root's: %s", DOCS_VIEWS, name, strerror(errno));
+    if (!ok && lock >= 0) say("locachy-docs: %s/%s is not a folder of root's: %s", DOCS_VIEWS, name, strerror(errno));
     if (bare >= 0) close(bare);
     if (lock >= 0) close(lock);
     return ok ? 0 : -1;
@@ -219,7 +209,7 @@ static int ask_view(const char *name)
     }
     if (got > 0) reply[got] = '\0';
     if (got <= 0 || strcmp(reply, "ok") != 0 || fd < 0) {
-        say("container %s: no view from the server: %s", name, got > 0 ? reply : "no answer");
+        say("locachy-docs: container %s: no view from the server: %s", name, got > 0 ? reply : "no answer");
         if (fd >= 0) close(fd);
         fd = -1;
     }
@@ -234,18 +224,18 @@ static int attach(const char *name, int fd)
     if (snprintf(path, sizeof path, "%s/%s", DOCS_VIEWS, name) >= (int)sizeof path) return -1;
     int tree = open_tree(fd, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH);
     if (tree < 0) {
-        say("container %s: cannot clone its view: %s", name, strerror(errno));
+        say("locachy-docs: container %s: cannot clone its view: %s", name, strerror(errno));
         return -1;
     }
     /* Private before it is attached: a peer of nothing but what the shared
      * mount gives it there. */
     struct mount_attr attr = { .propagation = MS_PRIVATE };
     if (mount_setattr(tree, "", AT_EMPTY_PATH | AT_RECURSIVE, &attr, sizeof attr) < 0) {
-        say("container %s: its view stays a peer of the portal's mount: %s", name, strerror(errno));
+        say("locachy-docs: container %s: its view stays a peer of the portal's mount: %s", name, strerror(errno));
     }
     detach(path);
     int r = move_mount(tree, "", AT_FDCWD, path, MOVE_MOUNT_F_EMPTY_PATH);
-    if (r < 0) say("container %s: cannot attach its view on %s: %s", name, path, strerror(errno));
+    if (r < 0) say("locachy-docs: container %s: cannot attach its view on %s: %s", name, path, strerror(errno));
     close(tree);
     return r;
 }
@@ -266,13 +256,13 @@ static int attach_name(const char *name)
 static int attach_command(const char *name)
 {
     char path[PATH_MAX];
-    if (geteuid() != 0 || !docs_container_name(name)) {
-        say("usage: locachy-docs --attach NAME (as root; NAME a container)");
+    if (geteuid() != 0 || !base_valid_app_name(name, 0)) {
+        say("locachy-docs: usage: locachy-docs --attach NAME (as root; NAME a container)");
         return 2;
     }
     if (view_dir(name, path, sizeof path) < 0) return 1;
     if (attach_name(name) < 0) {
-        say("container %s: no document view now (the document service attaches it when it runs)", name);
+        say("locachy-docs: container %s: no document view now (the document service attaches it when it runs)", name);
         return 1;
     }
     return 0;
@@ -285,7 +275,7 @@ static void attach_all(void)
     DIR *d = opendir(DOCS_VIEWS);
     struct dirent *e;
     while (d && (e = readdir(d)) != NULL) {
-        if (docs_container_name(e->d_name) && e->d_type == DT_DIR) attach_name(e->d_name);
+        if (base_valid_app_name(e->d_name, 0) && e->d_type == DT_DIR) attach_name(e->d_name);
     }
     if (d) closedir(d);
 }
@@ -296,7 +286,7 @@ static void detach_all(void)
     struct dirent *e;
     char path[PATH_MAX];
     while (d && (e = readdir(d)) != NULL) {
-        if (docs_valid_name(e->d_name) && snprintf(path, sizeof path, "%s/%s", DOCS_VIEWS, e->d_name) < (int)sizeof path) {
+        if (base_valid_app_name(e->d_name, 1) && snprintf(path, sizeof path, "%s/%s", DOCS_VIEWS, e->d_name) < (int)sizeof path) {
             detach(path);
         }
     }
@@ -317,19 +307,6 @@ static int write_text(const char *path, const char *text)
     return n == (ssize_t)strlen(text) ? 0 : -1;
 }
 
-static int cgroup_populated(const char *dir)
-{
-    char path[PATH_MAX], line[128];
-    snprintf(path, sizeof path, "%s/cgroup.events", dir);
-    FILE *in = fopen(path, "re");
-    int populated = 0;
-    while (in && fgets(line, sizeof line, in)) {
-        if (strncmp(line, "populated ", 10) == 0) populated = atoi(line + 10);
-    }
-    if (in) fclose(in);
-    return populated;
-}
-
 /* /dev/fuse as the portal needs it: libfuse opens it as the user (no
  * fusermount3 fallback when that open fails), so the node must be as udevd
  * makes it (0666, the packaged rule), not as the kernel made it (0600). At
@@ -340,7 +317,7 @@ static int fuse_ready(void)
 {
     struct stat st = { 0 };
     if (access("/dev/fuse", F_OK) != 0 && system("/sbin/modprobe -q fuse") != 0) {
-        say("no /dev/fuse: the document portal cannot mount");
+        say("locachy-docs: no /dev/fuse: the document portal cannot mount");
         return -1;
     }
     if (stat("/dev/fuse", &st) == 0 && (st.st_mode & 0006) == 0006) return 0;
@@ -348,10 +325,10 @@ static int fuse_ready(void)
     if (access("/run/udev/control", F_OK) != 0 ||
         system("timeout 30 /usr/bin/udevadm trigger --action=add --subsystem-match=misc "
                "--sysname-match=fuse --settle") != 0) {
-        say("udevd did not describe /dev/fuse");
+        say("locachy-docs: udevd did not describe /dev/fuse");
     }
     if (stat("/dev/fuse", &st) < 0 || (st.st_mode & 0006) != 0006) {
-        say("/dev/fuse is not open to the user (mode %o): the document portal cannot mount",
+        say("locachy-docs: /dev/fuse is not open to the user (mode %o): the document portal cannot mount",
             (unsigned)(st.st_mode & 07777));
         return -1;
     }
@@ -362,16 +339,16 @@ static int fuse_ready(void)
 static int cgroup_enter(void)
 {
     if (mkdir(DOCS_CGROUP, 0755) < 0 && errno != EEXIST) {
-        say("cannot make %s: %s", DOCS_CGROUP, strerror(errno));
+        say("locachy-docs: cannot make %s: %s", DOCS_CGROUP, strerror(errno));
         return -1;
     }
-    if (cgroup_populated(DOCS_CGROUP)) {
-        say("ending what an earlier run left in %s", DOCS_CGROUP);
+    if (cgroup_populated(DOCS_CGROUP "/cgroup.events")) {
+        say("locachy-docs: ending what an earlier run left in %s", DOCS_CGROUP);
         write_text(DOCS_CGROUP "/cgroup.kill", "1");
-        for (int i = 0; i < 100 && cgroup_populated(DOCS_CGROUP); i++) usleep(20000);
+        for (int i = 0; i < 100 && cgroup_populated(DOCS_CGROUP "/cgroup.events"); i++) usleep(20000);
     }
     if (write_text(DOCS_CGROUP "/cgroup.procs", "0") < 0) {
-        say("cannot enter %s: %s", DOCS_CGROUP, strerror(errno));
+        say("locachy-docs: cannot enter %s: %s", DOCS_CGROUP, strerror(errno));
         return -1;
     }
     return 0;
@@ -388,7 +365,7 @@ static int runtime_ready(void)
     int ok = fd >= 0 && fstat(fd, &st) == 0 && st.st_uid == user.pw_uid;
     if (fd >= 0) close(fd);
     if (!ok) {
-        say("%s is not %s's runtime directory", runtime, user_name);
+        say("locachy-docs: %s is not %s's runtime directory", runtime, user_name);
         return -1;
     }
     detach(doc_mount);
@@ -398,20 +375,14 @@ static int runtime_ready(void)
     fd = open(DOCS_USER, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     ok = fd >= 0 && fchown(fd, user.pw_uid, user.pw_gid) == 0 && fchmod(fd, 0700) == 0;
     if (fd >= 0) close(fd);
-    if (!ok) say("cannot make %s: %s", DOCS_USER, strerror(errno));
+    if (!ok) say("locachy-docs: cannot make %s: %s", DOCS_USER, strerror(errno));
     return ok ? 0 : -1;
 }
 
 static int listen_control(void)
 {
-    struct sockaddr_un a = { .sun_family = AF_UNIX, .sun_path = DOCS_CONTROL };
-    unlink(DOCS_CONTROL);
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) < 0 || chmod(DOCS_CONTROL, 0600) < 0 || listen(s, 16) < 0) {
-        say("cannot listen on %s: %s", DOCS_CONTROL, strerror(errno));
-        if (s >= 0) close(s);
-        return -1;
-    }
+    int s = base_unix_listen(DOCS_CONTROL, SOCK_SEQPACKET, 0600);
+    if (s < 0) say("locachy-docs: cannot listen on %s: %s", DOCS_CONTROL, strerror(errno));
     return s;
 }
 
@@ -448,7 +419,7 @@ static pid_t spawn(char *const argv[], int fd3, int fd4, int nnp)
     setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=" DOCS_BUS, 1);
     if (chdir("/") < 0) _exit(125);
     execv(argv[0], argv);
-    say("cannot run %s: %s", argv[0], strerror(errno));
+    say("locachy-docs: cannot run %s: %s", argv[0], strerror(errno));
     _exit(127);
 }
 
@@ -506,12 +477,12 @@ static int service(void)
 {
     umask(077);
     if (geteuid() != 0) {
-        say("the service runs as root");
+        say("locachy-docs: the service runs as root");
         return 2;
     }
     struct passwd *pw = getpwuid(USER_UID);
     if (!pw || !pw->pw_dir || pw->pw_dir[0] != '/') {
-        say("there is no user %d", USER_UID);
+        say("locachy-docs: there is no user %d", USER_UID);
         return 1;
     }
     user = *pw;
@@ -547,7 +518,7 @@ static int service(void)
     bus_pid = spawn(bus_argv, -1, address[1], 0);
     close(address[1]);
     if (bus_pid < 0 || await(address[0], 10, line, sizeof line) < 0) {
-        say("the documents bus did not start");
+        say("locachy-docs: the documents bus did not start");
         end_children();
         return 1;
     }
@@ -558,14 +529,14 @@ static int service(void)
     close(ready[1]);
     /* The server is ready once the portal has mounted its file system. */
     if (server_pid < 0 || await(ready[0], 30, line, sizeof line) < 0) {
-        say("the server did not start");
+        say("locachy-docs: the server did not start");
         end_children();
         unlink(DOCS_CONTROL);
         return 1;
     }
     close(ready[0]);
     attach_all();
-    say("serving %s (bus pid %d, server pid %d)", DOCS_CONTROL, (int)bus_pid, (int)server_pid);
+    say("locachy-docs: serving %s (bus pid %d, server pid %d)", DOCS_CONTROL, (int)bus_pid, (int)server_pid);
 
     int status = 0;
     for (;;) {
@@ -576,14 +547,14 @@ static int service(void)
             break;
         }
         if (si.ssi_signo != SIGCHLD) {
-            say("ending (signal %u)", si.ssi_signo);
+            say("locachy-docs: ending (signal %u)", si.ssi_signo);
             break;
         }
         pid_t pid;
         int st, gone = 0;
         while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
             if (pid == bus_pid || pid == server_pid) {
-                say("%s ended (status %d): ending, to start again", pid == bus_pid ? "the bus" : "the server",
+                say("locachy-docs: %s ended (status %d): ending, to start again", pid == bus_pid ? "the bus" : "the server",
                     WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
                 gone = 1;
             }
@@ -663,10 +634,10 @@ static void delete_docs(struct session *s)
         GVariant *r = granted ? portal_call("RevokePermissions", g_variant_new("(ss^as)", id, app,
                                             (char *[]){ "read", NULL }), NULL, 5000, why, sizeof why) : NULL;
         if (r) g_variant_unref(r);
-        else if (granted) say("%s", why);
+        else if (granted) say("locachy-docs: %s", why);
         r = portal_call("Delete", g_variant_new("(s)", id), NULL, 5000, why, sizeof why);
         if (r) g_variant_unref(r);
-        else say("%s", why);
+        else say("locachy-docs: %s", why);
     }
     g_ptr_array_set_size(s->docs, 0);
 }
@@ -713,7 +684,7 @@ static void reply(struct conn *c, const char *text, int fd)
         h->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(h), &fd, sizeof fd);
     }
-    if (sendmsg(c->fd, &m, MSG_NOSIGNAL) < 0) say("pid %d: reply not sent: %s", (int)c->pid, strerror(errno));
+    if (sendmsg(c->fd, &m, MSG_NOSIGNAL) < 0) say("locachy-docs: pid %d: reply not sent: %s", (int)c->pid, strerror(errno));
 }
 
 __attribute__((format(printf, 2, 3)))
@@ -834,7 +805,7 @@ static void begin(struct conn *c, char *text, const int *fds, int nfds)
     if (out->len >= DOCS_MSG_MAX) snprintf(why, sizeof why, "the paths do not fit a reply");
     if (why[0]) {
         /* All or nothing: the drag's documents so far go too. */
-        say("pid %d: drag refused: %s", (int)c->pid, why);
+        say("locachy-docs: pid %d: drag refused: %s", (int)c->pid, why);
         session_drop(s);
         replyf(c, "error %s", why);
     } else {
@@ -851,7 +822,7 @@ static void end(struct conn *c, const char *text)
     char id[16], how[16];
     struct session *s = sscanf(text, "end %15s %15s", id, how) == 2 ? session_of(c, id) : NULL;
     if (!s || (strcmp(how, "done") != 0 && strcmp(how, "cancelled") != 0)) {
-        say("pid %d: %.40s: no such drag", (int)c->pid, text);
+        say("locachy-docs: pid %d: %.40s: no such drag", (int)c->pid, text);
         return;
     }
     if (strcmp(how, "done") == 0 && s->drop == DROP_CONTAINER) {
@@ -865,9 +836,9 @@ static void end(struct conn *c, const char *text)
 
 static int populated(const char *name)
 {
-    char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s/app_%s", CGROUP_ROOT, name);
-    return cgroup_populated(dir);
+    char events[PATH_MAX];
+    snprintf(events, sizeof events, "%s/app_%s/cgroup.events", CGROUP_ROOT, name);
+    return cgroup_populated(events);
 }
 
 /* Container NAME's view is attached: DOCS_VIEWS/NAME is the portal's
@@ -904,7 +875,7 @@ static void revoke_container(const char *name)
     for (struct session *s = sessions, *next; s; s = next) {
         next = s->next;
         if (s->drop == DROP_CONTAINER && strcmp(s->name, name) == 0) {
-            say("container %s ended: its %u documents deleted", name, s->docs->len);
+            say("locachy-docs: container %s ended: its %u documents deleted", name, s->docs->len);
             session_drop(s);
         }
     }
@@ -938,7 +909,7 @@ static void drop(struct conn *c, const char *text)
         return;
     }
     char app[256], why[512] = "";
-    if (strcmp(where, "container") == 0 && docs_valid_name(name) && docs_window_name(name)) {
+    if (strcmp(where, "container") == 0 && base_valid_app_name(name, 1) && docs_window_name(name)) {
         /* labwc asks "host" for one (locachy-drop.c): it is no container. */
         snprintf(why, sizeof why, "%s is a native window, not a container", name);
     } else if (strcmp(where, "container") != 0 || docs_app_id(name, app, sizeof app) < 0) {
@@ -963,12 +934,12 @@ static void drop(struct conn *c, const char *text)
     }
     if (why[0]) {
         /* Refused: labwc cancels the drag; nothing of it stays readable. */
-        say("pid %d: drop refused: %s", pid, why);
+        say("locachy-docs: pid %d: drop refused: %s", pid, why);
         session_drop(s);
         replyf(c, "refuse %s", why);
         return;
     }
-    say("pid %d: %u documents readable by %s", pid, s->docs->len, name);
+    say("locachy-docs: pid %d: %u documents readable by %s", pid, s->docs->len, name);
     reply(c, "ok", -1);
 }
 
@@ -1072,7 +1043,7 @@ static int peer(int fd, struct conn *c)
     c->pid = cred.pid;
     c->kind = docs_peer_kind(line);
     if (!alive || c->kind == DOCS_PEER_CONTAINER || c->kind == DOCS_PEER_UNKNOWN) {
-        say("pid %d (%s) refused: %s", (int)cred.pid, c->comm, alive ? line : "gone");
+        say("locachy-docs: pid %d (%s) refused: %s", (int)cred.pid, c->comm, alive ? line : "gone");
         return -1;
     }
     return 0;
@@ -1122,7 +1093,7 @@ static gboolean on_notify(gint fd, GIOCondition cond, gpointer data)
 static void portal_vanished(GDBusConnection *connection, const gchar *name, gpointer data)
 {
     (void)connection; (void)data;
-    say("%s is gone: ending", name);
+    say("locachy-docs: %s is gone: ending", name);
     g_main_loop_quit(loop);
 }
 
@@ -1137,14 +1108,14 @@ static int serve(void)
 {
     const char *address = getenv("DBUS_SESSION_BUS_ADDRESS"), *h = getenv("HOME");
     if (!address || !h || !realpath(h, home) || fcntl(LISTEN_FD, F_GETFD) < 0) {
-        say("--user: started by the service only");
+        say("locachy-docs: --user: started by the service only");
         return 2;
     }
     GError *error = NULL;
     bus = g_dbus_connection_new_for_address_sync(address, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
                                                   G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION, NULL, NULL, &error);
     if (!bus) {
-        say("no documents bus: %s", error->message);
+        say("locachy-docs: no documents bus: %s", error->message);
         return 1;
     }
     g_dbus_connection_set_exit_on_close(bus, TRUE);
@@ -1153,7 +1124,7 @@ static int serve(void)
      * mounted. */
     GVariant *r = portal_call("GetMountPoint", NULL, NULL, 30000, why, sizeof why);
     if (!r) {
-        say("no document portal: %s", why);
+        say("locachy-docs: no document portal: %s", why);
         return 1;
     }
     const char *mp = NULL;
@@ -1161,7 +1132,7 @@ static int serve(void)
     snprintf(mountpoint, sizeof mountpoint, "%s", mp ? mp : "");
     g_variant_unref(r);
     if (mountpoint[0] != '/') {
-        say("the document portal has no mount point");
+        say("locachy-docs: the document portal has no mount point");
         return 1;
     }
     loop = g_main_loop_new(NULL, FALSE);
@@ -1174,7 +1145,7 @@ static int serve(void)
     g_unix_signal_add(SIGINT, on_term, NULL);
     if (write(READY_FD, "ready\n", 6) != 6) return 1;
     close(READY_FD);
-    say("documents at %s", mountpoint);
+    say("locachy-docs: documents at %s", mountpoint);
     g_main_loop_run(loop);
     return 1; /* the service ends with it, and starts again */
 }
@@ -1185,6 +1156,6 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--user") == 0) return serve();
     if (argc == 3 && strcmp(argv[1], "--attach") == 0) return attach_command(argv[2]);
     if (argc == 1) return service();
-    say("usage: locachy-docs [--attach NAME]");
+    say("locachy-docs: usage: locachy-docs [--attach NAME]");
     return 2;
 }

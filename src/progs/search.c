@@ -60,7 +60,6 @@
 #include <unistd.h>
 
 #include "base.h"
-#include "clipboard.h"
 #include "ime.h"
 #include "wayland-backend.h"
 #include "search-index.h"
@@ -81,31 +80,6 @@
 #define SEARCH_FILES_BIN "/usr/local/bin/files"
 #endif
 
-/* Weak optional symbols so unit tests can link without full base/keys/clipboard. */
-__attribute__((weak)) int keys_modifiers(void);
-__attribute__((weak)) const struct pointer_event *pointer_last(void);
-__attribute__((weak)) void screen_cursor(int shape);
-__attribute__((weak)) void key_close_kept(void);
-__attribute__((weak)) int clipboard_get(int primary, int *fd, size_t *size);
-__attribute__((weak)) int clipboard_set(int primary, const void *text, size_t size);
-__attribute__((weak)) const char *clipboard_error(int status);
-__attribute__((weak)) int open_containers(char names[][OPEN_NAME], int max);
-__attribute__((weak)) void open_label(const char *name, const char *type, char *label, size_t size);
-__attribute__((weak)) int open_in_home(const char *with, const char *target);
-__attribute__((weak)) int open_request_publish(const char *with, const char *target);
-__attribute__((weak)) int open_type(const char *target, char *type, size_t size);
-__attribute__((weak)) int open_rule(const char *type, char *name, size_t size);
-__attribute__((weak)) int open_candidates(const char *type, char names[][OPEN_NAME], int max);
-__attribute__((weak)) int open_program(const char *name, const char *target, char *spec, size_t size,
-                                       char *argv[], int max);
-__attribute__((weak)) int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *arg);
-__attribute__((weak)) int conf_read(const char *path,
-                                    void (*fn)(const char *name, const char *value, void *arg), void *arg);
-__attribute__((weak)) int base_app_action(const char *action, const char *name, char *why, size_t size);
-__attribute__((weak)) int base_app_open(const char *name, const char *target, char *why, size_t size);
-__attribute__((weak)) void base_open(char *const argv[], char *why, size_t size);
-__attribute__((weak)) int base_call(char *const argv[]);
-
 /* Theme colors matching LOCachy's palette tokens. */
 #define FG           theme_rgb(THEME_FG, 0xD0D0D0)
 #define BG           theme_rgb(THEME_BG, 0x101820)
@@ -116,7 +90,6 @@ __attribute__((weak)) int base_call(char *const argv[]);
 #define CONTROL      theme_rgb(THEME_CONTROL, 0x26384C)
 #define BORDER       theme_rgb(THEME_BORDER, 0x385068)
 #define DIM          theme_rgb(THEME_DIM, 0x808890)
-#define SELECTION    theme_rgb(THEME_SELECTION, 0x2C4A68)
 #define ERROR        theme_rgb(THEME_ERROR, 0xFF9090)
 #define SUCCESS      theme_rgb(THEME_SUCCESS, 0x80E0A0)
 
@@ -188,6 +161,8 @@ struct daemon_stats {
     int64_t files;
     int64_t docs;
     int     indexing;
+    int     docs_off;
+    int     docs_paused;
 };
 
 struct search_state {
@@ -216,6 +191,7 @@ struct search_state {
     int      sock_connecting;
     int      daemon_down;
     int      query_inflight;
+    int      probes;              /* "S" requests on sock_fd whose E has not come yet */
     uint64_t generation;          /* bumped on every query change */
     uint64_t inflight_gen;        /* generation of the current request on sock_fd */
     char     sent_query[SEARCH_QUERY_BUF];
@@ -287,15 +263,6 @@ static int clampi(int v, int lo, int hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static size_t utf8_prev(const char *s, size_t pos)
-{
-    if (pos == 0) return 0;
-    do {
-        pos--;
-    } while (pos > 0 && ((unsigned char)s[pos] & 0xC0u) == 0x80u);
-    return pos;
-}
-
 static size_t utf8_next(const char *s, size_t len, size_t pos)
 {
     if (pos >= len) return len;
@@ -303,26 +270,6 @@ static size_t utf8_next(const char *s, size_t len, size_t pos)
         pos++;
     } while (pos < len && ((unsigned char)s[pos] & 0xC0u) == 0x80u);
     return pos;
-}
-
-static int str_contains_ci(const char *hay, const char *needle)
-{
-    if (!needle || !needle[0]) return 1;
-    if (!hay || !hay[0]) return 0;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i]) {
-            unsigned char a = (unsigned char)p[i];
-            unsigned char b = (unsigned char)needle[i];
-            if (a < 0x80u) a = (unsigned char)tolower(a);
-            if (b < 0x80u) b = (unsigned char)tolower(b);
-            if (a != b) break;
-            i++;
-        }
-        if (i == nlen) return 1;
-    }
-    return 0;
 }
 
 static int str_prefix_ci(const char *hay, const char *needle)
@@ -426,47 +373,6 @@ static void compact_parent_path(const char *full_path, const char *home_dir,
     snprintf(out, out_size, "%s", dir);
 }
 
-/* Truncate UTF-8 text to fit max_cells display cells (with ellipsis if cut). */
-static void fit_cells(char *out, size_t out_size, const char *s, int max_cells)
-{
-    if (!out || out_size == 0) return;
-    if (!s || max_cells <= 0) {
-        out[0] = '\0';
-        return;
-    }
-    if (ui_cells(s) <= max_cells) {
-        snprintf(out, out_size, "%s", s);
-        return;
-    }
-    int limit = max_cells > 1 ? max_cells - 1 : 0;
-    size_t i = 0;
-    int used = 0;
-    while (s[i]) {
-        unsigned char b = (unsigned char)s[i];
-        size_t clen = b < 0x80u ? 1 :
-                      (b & 0xE0u) == 0xC0u ? 2 :
-                      (b & 0xF0u) == 0xE0u ? 3 :
-                      (b & 0xF8u) == 0xF0u ? 4 : 1;
-        uint32_t cp = b & (0x3Fu >> (clen - 1));
-        size_t step = 1;
-        for (; step < clen && s[i + step]; step++) {
-            cp = (cp << 6) | ((unsigned char)s[i + step] & 0x3Fu);
-        }
-        int w = step == 1 ? 1 : screen_char_cells(cp);
-        if (used + w > limit || i + step + 4 >= out_size) break;
-        used += w;
-        i += step;
-    }
-    if (max_cells > 1 && i + 4 <= out_size) {
-        memcpy(out, s, i);
-        memcpy(out + i, "\xe2\x80\xa6", 4); /* UTF-8 horizontal ellipsis + NUL */
-    } else {
-        if (i >= out_size) i = out_size - 1;
-        memcpy(out, s, i);
-        out[i] = '\0';
-    }
-}
-
 /* --- Query editor (UTF-8 safe) --- */
 
 static void query_insert(struct query_edit *q, const char *s, size_t slen)
@@ -511,129 +417,25 @@ static void query_insert(struct query_edit *q, const char *s, size_t slen)
     q->pos += w;
 }
 
+/* One key of the query box (base ui_line_edit_key; Ctrl+W stops after '/'):
+ * 2 when the query changed, 1 when only the cursor or selection did, 0 when
+ * the key was not the box's. A letter with Ctrl, Alt or Super is a shortcut,
+ * never typed. */
 static int query_edit_key(struct query_edit *q, int key, int mods, int act)
 {
-    size_t len = strlen(q->text);
-    if (q->pos > len) q->pos = len;
-
-    if (act == ACT_SELECT_ALL) {
-        q->sel_all = len > 0;
-        q->pos = len;
-        return 1;
-    }
     if (act == ACT_DESELECT) {
         q->sel_all = 0;
         return 1;
     }
-    if (act == ACT_COPY || act == ACT_CUT) {
-        if (len > 0 && clipboard_set) {
-            (void)clipboard_set(0, q->text, len);
-        }
-        if (act == ACT_CUT && len > 0) {
-            q->text[0] = '\0';
-            q->pos = 0;
-            q->sel_all = 0;
-            return 2;
-        }
-        return 1;
+    if (act == ACT_NONE && keys_typed(key) && (mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
+        return 0;
     }
-    if (act == ACT_PASTE) {
-        if (clipboard_get) {
-            int fd = -1;
-            size_t sz = 0;
-            if (clipboard_get(0, &fd, &sz) == CLIPBOARD_OK && fd >= 0) {
-                char buf[SEARCH_QUERY_BUF];
-                size_t want = sz < sizeof buf - 1 ? sz : sizeof buf - 1;
-                ssize_t n = read(fd, buf, want);
-                close(fd);
-                if (n > 0) {
-                    query_insert(q, buf, (size_t)n);
-                    return 2;
-                }
-            } else if (fd >= 0) {
-                close(fd);
-            }
-        }
-        return 1;
+    char before[sizeof q->text];
+    memcpy(before, q->text, sizeof before);
+    if (!ui_line_edit_key(key, mods, q->text, sizeof q->text, &q->pos, &q->sel_all, UI_LINE_SLASH_WORD, NULL)) {
+        return 0;
     }
-
-    const char *typed = keys_typed(key);
-    if (q->sel_all && (key == K_LEFT || key == K_RIGHT || key == K_BOL || key == K_EOL)) {
-        q->pos = (key == K_LEFT || key == K_BOL) ? 0 : len;
-        q->sel_all = 0;
-        return 1;
-    }
-
-    /* Ctrl+W comes through key_action as ACT_CLOSE_TAB in LOCachy's table. */
-    int is_ctrl_u = (mods & KEYS_CTRL) && !(mods & KEYS_ALT) && key == ('u' & 0x1F);
-    int is_ctrl_k = (mods & KEYS_CTRL) && !(mods & KEYS_ALT) && key == ('k' & 0x1F);
-    int is_ctrl_e = (mods & KEYS_CTRL) && !(mods & KEYS_ALT) && key == ('e' & 0x1F);
-
-    if (q->sel_all && (typed || key == '\b' || key == 127 || key == K_DEL ||
-                       act == ACT_CLOSE_TAB || is_ctrl_u || is_ctrl_k)) {
-        q->text[0] = '\0';
-        len = 0;
-        q->pos = 0;
-        q->sel_all = 0;
-        if (!typed) return 2;
-    }
-
-    if (key == K_LEFT) {
-        q->pos = utf8_prev(q->text, q->pos);
-        return 1;
-    }
-    if (key == K_RIGHT) {
-        q->pos = utf8_next(q->text, len, q->pos);
-        return 1;
-    }
-    if (key == K_BOL) {
-        q->pos = 0;
-        return 1;
-    }
-    if (key == K_EOL || is_ctrl_e) {
-        q->pos = len;
-        return 1;
-    }
-    if (key == '\b' || key == 127) {
-        if (q->pos == 0) return 1;
-        size_t prev = utf8_prev(q->text, q->pos);
-        memmove(q->text + prev, q->text + q->pos, len - q->pos + 1);
-        q->pos = prev;
-        return 2;
-    }
-    if (key == K_DEL) {
-        if (q->pos >= len) return 1;
-        size_t next = utf8_next(q->text, len, q->pos);
-        memmove(q->text + q->pos, q->text + next, len - next + 1);
-        return 2;
-    }
-    if (act == ACT_CLOSE_TAB) { /* Ctrl+W: delete word before cursor */
-        if (q->pos == 0) return 1;
-        size_t prev = q->pos;
-        while (prev > 0 && q->text[prev - 1] == ' ') prev--;
-        while (prev > 0 && q->text[prev - 1] != ' ' && q->text[prev - 1] != '/') {
-            prev = utf8_prev(q->text, prev);
-        }
-        memmove(q->text + prev, q->text + q->pos, len - q->pos + 1);
-        q->pos = prev;
-        return 2;
-    }
-    if (is_ctrl_u) {
-        if (q->pos == 0) return 1;
-        memmove(q->text, q->text + q->pos, len - q->pos + 1);
-        q->pos = 0;
-        return 2;
-    }
-    if (is_ctrl_k) {
-        if (q->pos >= len) return 1;
-        q->text[q->pos] = '\0';
-        return 2;
-    }
-    if (typed && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META))) {
-        query_insert(q, typed, strlen(typed));
-        return 2;
-    }
-    return 0;
+    return strcmp(before, q->text) != 0 ? 2 : 1;
 }
 
 /* --- Search protocol framing & parsing --- */
@@ -729,6 +531,8 @@ static enum proto_line_kind search_parse_line(const char *line,
                 stats_out->files = files >= 0 ? files : 0;
                 stats_out->docs = docs >= 0 ? docs : 0;
                 stats_out->indexing = indexing != 0;
+                stats_out->docs_off = 0;
+                stats_out->docs_paused = 0;
                 return PROTO_STATUS;
             }
         }
@@ -741,6 +545,7 @@ static enum proto_line_kind search_parse_line(const char *line,
             const char *pf = strstr(line + 7, "files=");
             const char *pd = strstr(line + 7, "docs=");
             const char *pi = strstr(line + 7, "indexing=");
+            const char *pm = strstr(line + 7, "docs_mode=");
             if (pf) files = strtoll(pf + 6, NULL, 10);
             if (pd) docs = strtoll(pd + 5, NULL, 10);
             if (pi) indexing = atoi(pi + 9);
@@ -749,6 +554,8 @@ static enum proto_line_kind search_parse_line(const char *line,
                 stats_out->files = files >= 0 ? files : 0;
                 stats_out->docs = docs >= 0 ? docs : 0;
                 stats_out->indexing = indexing != 0;
+                stats_out->docs_off = (pm && strncmp(pm + 10, "off", 3) == 0);
+                stats_out->docs_paused = (pm && strncmp(pm + 10, "paused", 6) == 0);
                 return PROTO_STATUS;
             }
         }
@@ -835,17 +642,6 @@ static const struct {
     { "bluetooth", N_("Bluetooth"), "bt wireless audio bluetui", "/usr/local/bin/term /usr/bin/bluetui", 1 },
 };
 
-static int valid_container_name(const char *name)
-{
-    if (!name || !name[0] || strlen(name) >= OPEN_NAME || strncmp(name, "window-", 7) == 0) {
-        return 0;
-    }
-    if (!isalnum((unsigned char)name[0])) return 0;
-    for (const char *p = name; *p; p++) {
-        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') return 0;
-    }
-    return 1;
-}
 
 static void add_app_entry(struct search_state *st, const struct app_entry *entry)
 {
@@ -912,7 +708,7 @@ static void scan_containers_dir(struct search_state *st, const char *dir_path)
         }
         char cname[OPEN_NAME];
         snprintf(cname, sizeof cname, "%.*s", (int)(len - 5), ent->d_name);
-        if (!valid_container_name(cname)) continue;
+        if (!base_valid_app_name(cname, 0)) continue;
         memcpy(names[n++], cname, OPEN_NAME);
     }
     closedir(d);
@@ -936,9 +732,7 @@ static void scan_containers_dir(struct search_state *st, const char *dir_path)
         size_t idlen = strnlen(names[i], sizeof e.id - 1);
         memcpy(e.id, names[i], idlen);
         e.id[idlen] = '\0';
-        if (open_label) {
-            open_label(e.id, NULL, e.label, sizeof e.label);
-        }
+        open_label(e.id, NULL, e.label, sizeof e.label);
         if (!e.label[0]) {
             memcpy(e.label, e.id, idlen + 1);
         }
@@ -948,27 +742,7 @@ static void scan_containers_dir(struct search_state *st, const char *dir_path)
         struct cont_meta m;
         memset(&m, 0, sizeof m);
         if (cp > 0 && (size_t)cp < sizeof cpath) {
-            if (conf_read) {
-                conf_read(cpath, on_container_conf, &m);
-            } else {
-                FILE *f = fopen(cpath, "re");
-                if (f) {
-                    char line[512];
-                    while (fgets(line, sizeof line, f)) {
-                        line[strcspn(line, "\r\n")] = '\0';
-                        char *eq = strchr(line, '=');
-                        if (!eq || line[0] == '#') continue;
-                        *eq++ = '\0';
-                        if (*eq == '"') {
-                            eq++;
-                            char *q = strchr(eq, '"');
-                            if (q) *q = '\0';
-                        }
-                        on_container_conf(line, eq, &m);
-                    }
-                    fclose(f);
-                }
-            }
+            conf_read(cpath, on_container_conf, &m);
         }
         const char *cmd_base = strrchr(m.command, '/');
         cmd_base = cmd_base ? cmd_base + 1 : m.command;
@@ -995,9 +769,7 @@ static void load_app_catalog(struct search_state *st, const char *containers_dir
     }
 
     /* Overlay any custom program_* entries from rc.conf. */
-    if (rc_read) {
-        rc_read(on_rc_program, st);
-    }
+    rc_read(on_rc_program, st);
 
     /* 2. Installed containers from /etc/locachy/containers (NAME.conf), or test override. */
     const char *cdir = containers_dir;
@@ -1014,8 +786,8 @@ static int score_app_match(const struct app_entry *a, const char *query)
     if (!query || !query[0]) return 10; /* empty query lists all apps */
     if (str_equal_ci(a->id, query) || str_equal_ci(a->label, query)) return 1000;
     if (str_prefix_ci(a->id, query) || str_prefix_ci(a->label, query)) return 600;
-    if (str_contains_ci(a->id, query) || str_contains_ci(a->label, query)) return 300;
-    if (a->keywords[0] && str_contains_ci(a->keywords, query)) return 120;
+    if (str_find_ci(a->id, query) || str_find_ci(a->label, query)) return 300;
+    if (str_find_ci(a->keywords, query)) return 120;
     return 0;
 }
 
@@ -1191,6 +963,7 @@ static void sock_close(struct search_state *st)
     }
     st->sock_connecting = 0;
     st->query_inflight = 0;
+    st->probes = 0;
     st->out_off = 0;
     st->out_len = 0;
     st->in_len = 0;
@@ -1402,7 +1175,11 @@ static void sock_read_in(struct search_state *st)
                         if (daemon_hits_add(st, &hit) >= 0) changed = 1;
                     }
                 } else if (pk == PROTO_END) {
-                    if (st->inflight_gen == st->generation) {
+                    /* The daemon answers in order: an E owed to an "S" probe
+                     * sent before the query cannot end the query. */
+                    if (st->probes > 0) {
+                        st->probes--;
+                    } else if (st->inflight_gen == st->generation) {
                         st->query_inflight = 0;
                         changed = 1;
                     }
@@ -1487,7 +1264,7 @@ static int launch_app(struct search_state *st, const struct app_entry *app)
         if (in_wl) {
             char *argv[] = { "locachy-seat", "--open", (char *)app->id, NULL };
             if (run_helper_sync(SEARCH_SEAT_BIN, argv) == 0) return 0;
-        } else if (base_app_action) {
+        } else {
             char why[256] = "";
             if (base_app_action("open", app->id, why, sizeof why) == 0) return 0;
         }
@@ -1506,17 +1283,17 @@ static int launch_app(struct search_state *st, const struct app_entry *app)
     /* Direct host framebuffer: ask home via open_in_home("program:NAME", "")
      * (or open_in_home(NULL, home_dir) for built-in files). */
     if (strcmp(app->id, "files") == 0) {
-        if (open_in_home && st->home_dir[0] && open_in_home(NULL, st->home_dir) == 0) {
+        if (st->home_dir[0] && open_in_home(NULL, st->home_dir) == 0) {
             return 0;
         }
-        if (base_call && access(SEARCH_FILES_BIN, X_OK) == 0) {
+        if (access(SEARCH_FILES_BIN, X_OK) == 0) {
             char *argv[] = { SEARCH_FILES_BIN, st->home_dir[0] ? st->home_dir : NULL, NULL };
             if (base_call(argv) >= 0) return 0;
         }
     } else {
         char with[OPEN_NAME + 16];
         snprintf(with, sizeof with, OPEN_PROGRAM "%s", app->id);
-        if (open_in_home && open_in_home(with, "") == 0) {
+        if (open_in_home(with, "") == 0) {
             return 0;
         }
     }
@@ -1544,10 +1321,10 @@ static int open_parent_folder(struct search_state *st, const char *path)
         set_status(st, 1, _("Cannot open folder %s."), dir);
         return -1;
     }
-    if (open_in_home && open_in_home(NULL, dir) == 0) {
+    if (open_in_home(NULL, dir) == 0) {
         return 0;
     }
-    if (base_call && access(SEARCH_FILES_BIN, X_OK) == 0) {
+    if (access(SEARCH_FILES_BIN, X_OK) == 0) {
         char *argv[] = { SEARCH_FILES_BIN, dir, NULL };
         if (base_call(argv) >= 0) return 0;
     }
@@ -1584,7 +1361,7 @@ static int open_result(struct search_state *st, const struct search_result *res,
             set_status(st, 1, _("Cannot open folder %s."), res->name);
             return -1;
         }
-        if (open_in_home && open_in_home(NULL, res->path) == 0) return 0;
+        if (open_in_home(NULL, res->path) == 0) return 0;
         set_status(st, 1, _("Cannot open folder %s."), res->name);
         return -1;
     }
@@ -1592,7 +1369,7 @@ static int open_result(struct search_state *st, const struct search_result *res,
     /* Regular file: delegate to open_in_home(NULL, path), which routes to
      * locachy-bar's open socket on Wayland (handling default rules / chooser /
      * native windows) and to home's open-request spool on the direct host. */
-    if (open_in_home && open_in_home(NULL, res->path) == 0) {
+    if (open_in_home(NULL, res->path) == 0) {
         return 0;
     }
     set_status(st, 1, _("Cannot open %s."), res->name);
@@ -1806,7 +1583,7 @@ static void draw_search(struct search_state *st)
 
     if (qlen == 0) {
         char ph[128];
-        fit_cells(ph, sizeof ph, _("Type to search apps, files, and documents..."), input_w - 2);
+        ui_fit(ph, sizeof ph, _("Type to search apps, files, and documents..."), input_w - 2, 0);
         if (st->cursor_on) {
             screen_text(input_col, box_row, " ", ON_ACCENT, ACCENT);
             screen_text(input_col + 1, box_row, ph, DIM, CONTROL);
@@ -1815,7 +1592,7 @@ static void draw_search(struct search_state *st)
         }
     } else if (st->q.sel_all) {
         char shown[SEARCH_QUERY_BUF + 8];
-        fit_cells(shown, sizeof shown, st->q.text, input_w);
+        ui_fit(shown, sizeof shown, st->q.text, input_w, 0);
         screen_text(input_col, box_row, shown, ON_ACCENT, ACCENT);
     } else {
         /* Scroll input horizontally so cursor stays inside input_w. */
@@ -1858,7 +1635,7 @@ static void draw_search(struct search_state *st)
             col += ui_cells(at_ch);
         }
         if (after_off < qlen && col < input_col + input_w) {
-            fit_cells(after, sizeof after, st->q.text + after_off, input_col + input_w - col);
+            ui_fit(after, sizeof after, st->q.text + after_off, input_col + input_w - col, 0);
             screen_text(col, box_row, after, FG, CONTROL);
         }
     }
@@ -1909,8 +1686,8 @@ static void draw_search(struct search_state *st)
     if (st->daemon_down) {
         screen_fill(ix, sep_row, iw, 1, BG);
         char warn[256];
-        fit_cells(warn, sizeof warn,
-                  _("Search index unavailable — showing programs only"), iw - 2);
+        ui_fit(warn, sizeof warn,
+               _("Search index unavailable — showing programs only"), iw - 2, 0);
         screen_text(ix + 1, sep_row, warn, ERROR, BG);
     } else if (framed) {
         draw_hline(cx, sep_row, cw, "├", "─", "┤", BORDER, BG);
@@ -1939,7 +1716,7 @@ static void draw_search(struct search_state *st)
             snprintf(empty, sizeof empty, "%s", _("Start typing to search apps, files, and document contents."));
         }
         char cut[256];
-        fit_cells(cut, sizeof cut, empty, iw - 4);
+        ui_fit(cut, sizeof cut, empty, iw - 4, 0);
         screen_text(ix + 2, list_top + 1, cut, DIM, BG);
     } else {
         int r = list_top;
@@ -1985,14 +1762,14 @@ static void draw_search(struct search_state *st)
                     if (nw < max_name) max_name = nw;
                 }
                 char name_fit[SEARCH_NAME_MAX];
-                fit_cells(name_fit, sizeof name_fit, name_clean, max_name);
+                ui_fit(name_fit, sizeof name_fit, name_clean, max_name, 0);
                 screen_text(name_col, r, name_fit, rfg, rbg);
 
                 int after_name = name_col + ui_cells(name_fit) + 2;
                 int p_avail = (ix + iw) - after_name - 1;
                 if (parent[0] && p_avail > 4) {
                     char p_fit[SEARCH_PATH_MAX];
-                    fit_cells(p_fit, sizeof p_fit, parent, p_avail);
+                    ui_fit(p_fit, sizeof p_fit, parent, p_avail, 0);
                     int draw_col = after_name;
                     if (pw < p_avail) {
                         /* Right-align compact path when room permits. */
@@ -2007,7 +1784,7 @@ static void draw_search(struct search_state *st)
                 char snip_fit[SEARCH_SNIPPET_MAX + 16];
                 int s_avail = (ix + iw) - name_col - 2;
                 if (s_avail > 4) {
-                    fit_cells(snip_fit, sizeof snip_fit, it->snippet, s_avail);
+                    ui_fit(snip_fit, sizeof snip_fit, it->snippet, s_avail, 0);
                     screen_text(name_col, r + 1, snip_fit, is_sel ? ON_ACCENT : DIM, rbg);
                 }
             }
@@ -2023,19 +1800,26 @@ static void draw_search(struct search_state *st)
     }
     if (st->msg[0]) {
         char mfit[256];
-        fit_cells(mfit, sizeof mfit, st->msg, iw - 2);
+        ui_fit(mfit, sizeof mfit, st->msg, iw - 2, 0);
         screen_text(ix + 1, footer_top, mfit, st->msg_error ? ERROR : ACCENT_TEXT, SURFACE);
     } else if (st->stats.known) {
-        char fnum[32], dnum[32], statline[160];
+        char fnum[32], dnum[32], statline[192];
         format_int_commas(st->stats.files, fnum, sizeof fnum);
         format_int_commas(st->stats.docs, dnum, sizeof dnum);
-        if (st->stats.indexing) {
+        if (st->stats.docs_off) {
+            snprintf(statline, sizeof statline,
+                     st->stats.indexing ? _("%s files · document content off · indexing...")
+                                        : _("%s files · document content off"), fnum);
+        } else if (st->stats.docs_paused) {
+            snprintf(statline, sizeof statline, _("%s files · %s docs · document scan paused on low battery"),
+                     fnum, dnum);
+        } else if (st->stats.indexing) {
             snprintf(statline, sizeof statline, _("%s files · %s docs · indexing..."), fnum, dnum);
         } else {
             snprintf(statline, sizeof statline, _("%s files · %s docs indexed"), fnum, dnum);
         }
-        char sfit[160];
-        fit_cells(sfit, sizeof sfit, statline, iw - 2);
+        char sfit[192];
+        ui_fit(sfit, sizeof sfit, statline, iw - 2, 0);
         screen_text(ix + 1, footer_top, sfit, DIM, SURFACE);
     } else {
         char sline[160];
@@ -2043,11 +1827,12 @@ static void draw_search(struct search_state *st)
             snprintf(sline, sizeof sline, P_("%zu program available", "%zu programs available",
                                              st->napp_entries), st->napp_entries);
         } else {
-            snprintf(sline, sizeof sline, _("Ready · %zu programs · file & document index active"),
-                     st->napp_entries);
+            snprintf(sline, sizeof sline, P_("%zu program · search service connected",
+                                             "%zu programs · search service connected",
+                                             st->napp_entries), st->napp_entries);
         }
         char sfit[160];
-        fit_cells(sfit, sizeof sfit, sline, iw - 2);
+        ui_fit(sfit, sizeof sfit, sline, iw - 2, 0);
         screen_text(ix + 1, footer_top, sfit, DIM, SURFACE);
     }
 
@@ -2055,9 +1840,9 @@ static void draw_search(struct search_state *st)
     screen_fill(ix, footer_top + 1, iw, 1, BG);
     char hfit[256];
     /* TRANSLATORS: key names (Enter, Ctrl+O, Tab, F1, Esc); keep them. */
-    fit_cells(hfit, sizeof hfit,
-              _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"),
-              iw - 2);
+    ui_fit(hfit, sizeof hfit,
+           _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"),
+           iw - 2, 0);
     screen_text(ix + 1, footer_top + 1, hfit, DIM, BG);
 
     /* Optional IME composition bar at the bottom on direct framebuffer. */
@@ -2095,8 +1880,8 @@ static void move_selection(struct search_state *st, int delta)
 
 static void handle_pointer(struct search_state *st)
 {
-    const struct pointer_event *e = pointer_last ? pointer_last() : NULL;
-    if (!e || e->cancelled) return;
+    const struct pointer_event *e = pointer_last();
+    if (e->cancelled) return;
 
     if (e->wheel) {
         move_selection(st, -3 * e->wheel);
@@ -2392,15 +2177,21 @@ int main(int argc, char **argv)
     keys_open();
     ime_init(NULL, NULL);
     ime_set_focus(1);
-    if (screen_cursor) screen_cursor(CURSOR_ARROW);
+    screen_cursor(CURSOR_ARROW);
 
     static struct search_state st;
     search_state_init(&st, NULL);
     req_open(&st);
 
-    /* Probe daemon availability non-blockingly at startup without blocking UI. */
-    if (sock_connect_nb(&st) == 0) {
-        /* Connection succeeded or in progress; keep socket ready for first query. */
+    /* Probe daemon availability and index status non-blockingly at startup. */
+    if (sock_connect_nb(&st) == 0 && argc <= 1) {
+        memcpy(st.outbuf, "S\n", 2);
+        st.out_off = 0;
+        st.out_len = 2;
+        st.probes = 1;
+        sock_flush_out(&st);
+        /* Not sent whole (still connecting): no probe; the first query connects anew. */
+        if (st.out_len != 0) sock_close(&st);
     }
 
     /* Optional initial query passed as command-line arguments. */
@@ -2463,8 +2254,7 @@ int main(int argc, char **argv)
         if (key == K_POINTER) {
             handle_pointer(&st);
         } else if (key != 0) {
-            int mods = keys_modifiers ? keys_modifiers() : 0;
-            handle_key(&st, key, mods);
+            handle_key(&st, key, keys_modifiers());
         }
     }
 

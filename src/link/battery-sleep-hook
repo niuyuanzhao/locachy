@@ -1,0 +1,78 @@
+#!/bin/sh
+# battery-history's sleep hook, installed as
+# /usr/local/lib/locachy/system-sleep/battery-history. Process 1 runs every
+# hook there as systemd-sleep does (init/init.c sleep_hooks): $1 is "pre" or
+# "post", $2 the sleep asked for (suspend, hibernate, suspend-then-hibernate),
+# SYSTEMD_SLEEP_ACTION the one being entered.
+#
+# pre: ask battery-history to release any software inhibit-charge and flush
+# its history (SIGUSR1), then wait for its acknowledgement
+# (<history>/suspend-ack, "<pid> <seq> ok|error"; tools/BATTERY-CHARGING.md).
+# Exit 0 when it answered "ok", or when it is not running (it holds nothing
+# then); 1 when it answered "error", could not be signalled, or did not
+# answer in time. Process 1 waits 10 s for all hooks, so this waits 8 s.
+# post: nothing to do: the service notices the wake on its own (boot clock).
+set -u
+name=battery-history
+dir=${LOCACHY_BATTERY_HISTORY_DIR:-/var/lib/locachy/battery}
+limit=${LOCACHY_BATTERY_ACK_TIMEOUT_DS:-80} # tenths of a second
+ack=$dir/suspend-ack
+
+case "${1:-}" in
+post) exit 0 ;;
+pre) ;;
+*)
+    echo "$name sleep hook: usage: $0 pre|post ACTION" >&2
+    exit 2
+    ;;
+esac
+what=${2:-sleep}
+
+pid=$(cat "$dir/service.pid" 2>/dev/null) || pid=
+case "$pid" in
+'' | *[!0-9]*)
+    # No pid recorded: running only if it still holds its writer lock.
+    if command -v flock >/dev/null 2>&1 && [ -e "$dir/.charge.lock" ] &&
+        ! flock -n "$dir/.charge.lock" true 2>/dev/null; then
+        echo "$name sleep hook: $name is running but recorded no pid in $dir/service.pid; $what without its acknowledgement" >&2
+        exit 1
+    fi
+    echo "$name sleep hook: $name is not running; nothing to release before $what"
+    exit 0
+    ;;
+esac
+comm=$(cat "/proc/$pid/comm" 2>/dev/null) || comm=
+if [ "$comm" != "$name" ]; then
+    echo "$name sleep hook: $name is not running (stale $dir/service.pid: $pid); nothing to release before $what"
+    exit 0
+fi
+
+if ! rm -f "$ack"; then
+    echo "$name sleep hook: cannot remove $ack; $what without its acknowledgement" >&2
+    exit 1
+fi
+if ! kill -USR1 "$pid"; then
+    echo "$name sleep hook: cannot signal $name ($pid); $what without its acknowledgement" >&2
+    exit 1
+fi
+
+i=0
+while [ "$i" -lt "$limit" ]; do
+    if [ -f "$ack" ]; then
+        apid= seq= status=
+        read -r apid seq status <"$ack" || :
+        if [ "$apid" = "$pid" ]; then
+            case "$status" in
+            ok) exit 0 ;;
+            error)
+                echo "$name sleep hook: $name could not release inhibit-charge (reason in its log, request $seq); charging may stay inhibited during $what" >&2
+                exit 1
+                ;;
+            esac
+        fi
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+echo "$name sleep hook: no acknowledgement from $name ($pid) within $((limit / 10)).$((limit % 10)) s; $what without it" >&2
+exit 1

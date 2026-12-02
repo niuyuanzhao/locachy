@@ -41,7 +41,12 @@ class Doubles:
         self.esp_mount = None
         self.extra_mounts = []
         self.fail_open = False
+        self.fail_umount = set()
         self.bad_mapper = False
+        # lsblk view of each opened mapper ("root"/"swap"): its mountpoints
+        # (e.g. "[SWAP]") and holder devices stacked on it.
+        self.mapper_mountpoints = {}
+        self.mapper_holders = {}
         self.lsblk = {"blockdevices": [{
             "path": "/dev/sda", "type": "disk", "size": 100000000000,
             "model": "Fake disk", "tran": "sata", "children": [
@@ -75,14 +80,16 @@ class Doubles:
             payload = json.loads(json.dumps(self.lsblk))
             if self.mappers:
                 children = payload["blockdevices"][0]["children"]
-                for number, name, label, uuid, fstype in (
-                        (0, next((x for x in self.mappers if x.endswith("-root")), ""), "locachy-root", self.ROOT_FS, "ext4"),
-                        (1, next((x for x in self.mappers if x.endswith("-swap")), ""), "locachy-swap", self.SWAP_FS, "swap")):
+                for number, role, label, uuid, fstype in (
+                        (0, "root", "locachy-root", self.ROOT_FS, "ext4"),
+                        (1, "swap", "locachy-swap", self.SWAP_FS, "swap")):
+                    name = next((x for x in self.mappers if x.endswith("-" + role)), "")
                     if name:
                         children.append({"path": "/dev/mapper/" + name, "type": "crypt", "size": 1,
                                          "fstype": fstype, "label": label, "uuid": uuid,
                                          "maj:min": "253:" + str(number), "ro": 1 if self.mapper_ro.get(name, True) else 0,
-                                         "mountpoints": [None]})
+                                         "mountpoints": self.mapper_mountpoints.get(role, [None]),
+                                         "children": self.mapper_holders.get(role, [])})
             return self.completed(cmd, json.dumps(payload).encode())
         if cmd[:3] == ["blkid", "-p", "-o"]:
             path = cmd[-1]
@@ -145,6 +152,8 @@ class Doubles:
             (target / "efi").mkdir()
             return self.completed(cmd)
         if cmd[:2] == ["umount", "--"]:
+            if cmd[-1] in self.fail_umount:
+                return self.completed(cmd, b"", 32)
             if self.esp_mount and cmd[-1] == self.esp_mount["target"]:
                 self.esp_mount = None
                 return self.completed(cmd)
@@ -204,6 +213,12 @@ class RescueStorage(unittest.TestCase):
 
     def storage(self):
         return helper.Storage(self.runtime)
+
+    def mutations(self, start=0):
+        return [argv for argv, _ in self.d.calls[start:] if argv[0] in ("mount", "umount", "cryptsetup")]
+
+    def journal(self):
+        return json.loads((self.runtime / "storage.json").read_text(encoding="utf-8"))
 
     def test_scan_uses_standard_lsblk_and_reports_only_locachy_roots(self):
         with self.storage() as storage:
@@ -266,12 +281,17 @@ class RescueStorage(unittest.TestCase):
     def test_close_refuses_mapper_with_changed_ownership(self):
         with self.storage() as storage:
             storage.unlock("/dev/sda3", b"first")
+            start = len(self.d.calls)
             self.d.bad_mapper = True
             with self.assertRaisesRegex(helper.RescueError, "ownership changed"):
                 storage.close()
         self.assertFalse(any(argv[:2] == ["cryptsetup", "close"] for argv, _ in self.d.calls))
-        # The helper never adopts or closes a mapper whose DM_UUID changed.
+        # The helper never adopts or closes a mapper whose DM_UUID changed,
+        # and finds that out before unmounting anything.
         self.assertTrue(self.d.mappers)
+        self.assertEqual(self.mutations(start), [])
+        self.assertIsNotNone(self.d.mount)
+        self.assertIsNotNone(self.d.esp_mount)
 
     def test_enable_repair_closes_readonly_then_reopens_with_second_secret(self):
         first, second = b"first-pass", b"second-pass"
@@ -295,6 +315,9 @@ class RescueStorage(unittest.TestCase):
         self.assertTrue(self.runtime.joinpath("storage.json").exists())
 
     def test_close_is_idempotent_and_does_not_remove_external_mounts(self):
+        external = {"id": "99", "target": "/mnt/external", "source": "/dev/sdb1",
+                    "fstype": "ext4", "options": "rw", "maj:min": "8:17"}
+        self.d.extra_mounts.append(external)
         with self.storage() as storage:
             storage.unlock("/dev/sda3", b"first")
             storage.close()
@@ -302,6 +325,130 @@ class RescueStorage(unittest.TestCase):
         self.assertFalse(self.runtime.joinpath("storage.json").exists())
         self.assertFalse(self.d.mappers)
         self.assertIsNone(self.d.mount)
+        self.assertIsNone(self.d.esp_mount)
+        unmounts = [argv for argv, _ in self.d.calls if argv[:2] == ["umount", "--"]]
+        self.assertEqual(unmounts, [
+            ["umount", "--", str(self.runtime / "target" / "efi")],
+            ["umount", "--", str(self.runtime / "target")],
+        ])
+        self.assertEqual(self.d.mounts(), [external])
+
+    def test_close_refuses_external_nested_mount_and_elsewhere_mounted_mapper(self):
+        with self.storage() as storage:
+            storage.unlock("/dev/sda3", b"first")
+            nested = {"id": "100", "target": str(self.runtime / "target" / "extra"),
+                      "source": "/dev/sdb1", "fstype": "ext4", "options": "rw", "maj:min": "8:17"}
+            self.d.extra_mounts.append(nested)
+            with self.assertRaisesRegex(helper.RescueError, "Nested mounts are not owned by Rescue"):
+                storage.close()
+            self.assertIsNotNone(self.d.mount)
+            self.assertIsNotNone(self.d.esp_mount)
+            self.assertTrue(self.d.mappers)
+            self.d.extra_mounts.clear()
+            elsewhere = {"id": "101", "target": "/mnt/elsewhere",
+                         "source": "/dev/mapper/" + storage.data["root"]["name"],
+                         "fstype": "ext4", "options": "ro", "maj:min": "253:0"}
+            self.d.extra_mounts.append(elsewhere)
+            owned = [self.d.mount, self.d.esp_mount]
+            with self.assertRaisesRegex(helper.RescueError, "mounted elsewhere"):
+                storage.close()
+            self.assertEqual(self.d.mappers, {storage.data["root"]["name"], storage.data["swap"]["name"]})
+            self.assertEqual(self.d.mounts(), owned + [elsewhere])
+
+    def test_close_with_mapper_or_mount_in_use_elsewhere_touches_nothing_and_says_why(self):
+        def bind_root(name):
+            self.d.extra_mounts.append({"id": "101", "target": "/mnt/elsewhere", "source": "/dev/mapper/" + name("root"),
+                                        "fstype": "ext4", "options": "ro", "maj:min": "253:0"})
+
+        def mount_esp_again(name):
+            self.d.extra_mounts.append({"id": "102", "target": "/mnt/esp", "source": "/dev/sda1",
+                                        "fstype": "vfat", "options": "rw", "maj:min": "8:1"})
+
+        scenarios = (
+            ("root mapper mounted elsewhere", "Owned root mapper is mounted elsewhere", bind_root),
+            ("swap mapper active as swap", "Owned swap mapper is in use outside Rescue",
+             lambda name: self.d.mapper_mountpoints.update(swap=["[SWAP]"])),
+            ("root mapper held by a stacked device", "Owned root mapper is held by another block device",
+             lambda name: self.d.mapper_holders.update(root=[{"path": "/dev/mapper/stacked", "type": "crypt",
+                                                               "size": 1, "maj:min": "253:7", "mountpoints": [None]}])),
+            ("ESP mounted elsewhere", "The ESP is also mounted elsewhere", mount_esp_again),
+        )
+        for label, reason, use_elsewhere in scenarios:
+            with self.subTest(label), self.storage() as storage:
+                storage.unlock("/dev/sda3", b"first")
+                use_elsewhere(lambda role: storage.data[role]["name"])
+                journal = self.journal()
+                mounts = json.loads(json.dumps(self.d.mounts()))
+                mappers = set(self.d.mappers)
+                start = len(self.d.calls)
+                with self.assertRaisesRegex(helper.RescueError, reason + ".*; nothing was unmounted or closed"):
+                    storage.close()
+                self.assertEqual(self.mutations(start), [])
+                self.assertEqual(self.d.mounts(), mounts)
+                self.assertEqual(self.d.mappers, mappers)
+                self.assertEqual(storage.data, journal)
+                self.assertEqual(self.journal(), journal)
+                # Once the outside use ends, close undoes everything it made.
+                self.d.extra_mounts.clear()
+                self.d.mapper_mountpoints.clear()
+                self.d.mapper_holders.clear()
+                storage.close()
+                self.assertFalse(self.d.mappers)
+                self.assertEqual(self.d.mounts(), [])
+
+    def test_close_undoes_only_its_resources_in_reverse_creation_order(self):
+        with self.storage() as storage:
+            storage.unlock("/dev/sda3", b"first")
+            root, swap = storage.data["root"]["name"], storage.data["swap"]["name"]
+            made = [argv[:2] + argv[-1:] for argv in self.mutations()]
+            start = len(self.d.calls)
+            storage.close()
+        target = str(self.runtime / "target")
+        self.assertEqual(made, [["cryptsetup", "open", root], ["mount", "-t", target],
+                                ["mount", "-t", target + "/efi"], ["cryptsetup", "open", swap]])
+        self.assertEqual(self.mutations(start), [
+            ["cryptsetup", "close", swap],
+            ["umount", "--", target + "/efi"],
+            ["umount", "--", target],
+            ["cryptsetup", "close", root],
+        ])
+
+    def test_close_failure_is_raised_and_the_journal_keeps_what_is_left(self):
+        target = str(self.runtime / "target")
+        with self.storage() as storage:
+            storage.unlock("/dev/sda3", b"first")
+            root = storage.data["root"]["name"]
+            self.d.fail_umount.add(target)
+            with self.assertRaisesRegex(helper.RescueError, r"umount failed \(status 32\)"):
+                storage.close()
+            journal = self.journal()
+            self.assertEqual(journal["mode"], "closed")
+            self.assertIsNone(journal["swap"])
+            self.assertIsNone(journal["esp_mount"])
+            self.assertEqual(journal["mount"]["target"], target)
+            self.assertEqual(journal["root"]["name"], root)
+            self.assertEqual(self.d.mappers, {root})
+            self.assertIsNotNone(self.d.mount)
+            self.assertTrue(storage.result()["target"]["cleanup_pending"])
+            self.d.fail_umount.clear()
+            storage.close()
+        self.assertFalse(self.d.mappers)
+        self.assertIsNone(self.d.mount)
+        self.assertFalse((self.runtime / "storage.json").exists())
+
+    def test_failed_open_reports_both_the_open_and_the_cleanup_failure(self):
+        self.d.fail_umount.add(str(self.runtime / "target"))
+        not_locachy = helper.RescueError("Mounted filesystem is not a LOCachy installation.")
+        with mock.patch.object(helper.Storage, "check_identity", side_effect=not_locachy), \
+                self.storage() as storage:
+            with self.assertRaises(helper.RescueError) as caught:
+                storage.unlock("/dev/sda3", b"first")
+            journal = self.journal()
+        self.assertIn("not a LOCachy installation", str(caught.exception))
+        self.assertIn("umount failed (status 32)", str(caught.exception))
+        self.assertEqual(journal["mode"], "closed")
+        self.assertIsNotNone(journal["mount"])
+        self.assertIsNotNone(journal["root"])
 
 
 if __name__ == "__main__":

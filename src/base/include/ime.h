@@ -5,7 +5,6 @@
 #define BASE_IME_H
 
 #include <stddef.h>
-#include <stdint.h>
 
 #include "base.h"
 
@@ -29,7 +28,6 @@ int ime_reload(void);
 
 /* Focus control: 1 = text focus (IME active), 0 = complete passthrough. */
 void ime_set_focus(int focused);
-int ime_has_focus(void);
 
 /* Mode control: IME_MODE_RAW, IME_MODE_CN, IME_MODE_EN.
  * ime_cycle_mode() rotates RAW -> CN -> EN -> RAW. */
@@ -95,7 +93,6 @@ static inline int ime_init(const char *s, const char *u) { (void)s; (void)u; ret
 static inline void ime_done(void) {}
 static inline int ime_reload(void) { return 0; }
 static inline void ime_set_focus(int f) { (void)f; }
-static inline int ime_has_focus(void) { return 0; }
 static inline int ime_cycle_mode(void) { return 0; }
 static inline void ime_set_mode(int m) { (void)m; }
 static inline int ime_mode(void) { return 0; }

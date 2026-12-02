@@ -599,16 +599,25 @@ def run_tests(scratch):
 
     with mock.patch.dict(os.environ, {"LOCACHY_BATTERY_NO_RELOAD": "0"}), \
             mock.patch.object(mod.os, "geteuid", return_value=0), \
+            mock.patch.object(mod, "service_pid", return_value=4242), \
             mock.patch.object(mod.os, "kill") as kill_mock:
         mod.notify_reload()
         check(
-            "notify_reload signals PID 1 with SIGHUP when root and enabled",
-            kill_mock.call_args_list == [mock.call(1, signal.SIGHUP)],
+            "notify_reload signals battery-history (its service.pid) with SIGHUP, not PID 1",
+            kill_mock.call_args_list == [mock.call(4242, signal.SIGHUP)],
             f"calls={kill_mock.call_args_list!r}",
         )
 
+    with mock.patch.dict(os.environ, {"LOCACHY_BATTERY_NO_RELOAD": "0"}), \
+            mock.patch.object(mod.os, "geteuid", return_value=0), \
+            mock.patch.object(mod, "service_pid", return_value=None), \
+            mock.patch.object(mod.os, "kill") as kill_mock:
+        mod.notify_reload()
+        check("notify_reload signals nobody when battery-history is not running", not kill_mock.called)
+
     with mock.patch.dict(os.environ, {"LOCACHY_BATTERY_NO_RELOAD": "1"}), \
             mock.patch.object(mod.os, "geteuid", return_value=0), \
+            mock.patch.object(mod, "service_pid", return_value=4242), \
             mock.patch.object(mod.os, "kill") as kill_mock:
         mod.notify_reload()
         check("notify_reload skips SIGHUP when LOCACHY_BATTERY_NO_RELOAD=1", not kill_mock.called)
@@ -616,13 +625,36 @@ def run_tests(scratch):
     for err_no, name in ((errno.ESRCH, "ESRCH"), (errno.EPERM, "EPERM")):
         with mock.patch.dict(os.environ, {"LOCACHY_BATTERY_NO_RELOAD": "0"}), \
                 mock.patch.object(mod.os, "geteuid", return_value=0), \
+                mock.patch.object(mod, "service_pid", return_value=4242), \
                 mock.patch.object(mod.os, "kill", side_effect=OSError(err_no, name)):
             try:
                 mod.notify_reload()
                 ignored = True
             except OSError:
                 ignored = False
-            check(f"notify_reload ignores {name} from kill(1, SIGHUP)", ignored)
+            check(f"notify_reload ignores {name} from kill(pid, SIGHUP)", ignored)
+
+    # service_pid: a pid file naming a process that is not battery-history is stale.
+    pid_hist = scratch / "pid-history"
+    pid_hist.mkdir(exist_ok=True)
+    (pid_hist / "service.pid").write_text(f"{os.getpid()}\n", encoding="ascii")
+    with mock.patch.dict(os.environ, {"LOCACHY_BATTERY_HISTORY_DIR": str(pid_hist)}):
+        check("service_pid ignores a pid whose process is not battery-history", mod.service_pid() is None)
+        (pid_hist / "service.pid").write_text("garbage\n", encoding="ascii")
+        check("service_pid ignores a malformed pid file", mod.service_pid() is None)
+
+    # The C pins are generated from the manifest: the checked-in header must be
+    # exactly what emit-header produces, so the pins live in one place.
+    pins_header = SOURCE / "progs/battery-model-pins.h"
+    generated = mod.format_pins_header(mod.load_manifest(PROD_MANIFEST))
+    check("battery-model-pins.h is the emit-header output of battery-adaptive-manifest.json",
+          pins_header.read_text(encoding="utf-8") == generated)
+    check("battery-model-pins.h carries no hand-kept model id", "BAT_MODEL_ID" not in generated)
+    out_header = scratch / "pins-out.h"
+    res = run_cli(["emit-header", "--manifest", str(PROD_MANIFEST), "-o", str(out_header)], dict(os.environ))
+    check("emit-header -o writes the header atomically",
+          res.returncode == 0 and out_header.read_text(encoding="utf-8") == generated,
+          res.stderr.strip())
 
 
 def main():

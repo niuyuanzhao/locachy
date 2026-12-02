@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -129,10 +128,7 @@ static void disable_emoji(void)
  * words (English completion), no Chinese mode. */
 static const char *installed_cn_schema(void)
 {
-    if (access("/var/lib/locachy/rime/build/context_pinyin.schema.yaml", R_OK) == 0 ||
-        access("/var/lib/locachy/rime/context_pinyin.schema.yaml", R_OK) == 0) {
-        return "context_pinyin";
-    } else if (access("/var/lib/locachy/rime/build/rime_frost.schema.yaml", R_OK) == 0 ||
+    if (access("/var/lib/locachy/rime/build/rime_frost.schema.yaml", R_OK) == 0 ||
                access("/usr/share/rime-data/rime_frost.schema.yaml", R_OK) == 0) {
         return "rime_frost";
     } else if (access("/usr/share/rime-data/pinyin_simp.schema.yaml", R_OK) == 0) {
@@ -305,11 +301,6 @@ void ime_set_focus(int f)
     }
 }
 
-int ime_has_focus(void)
-{
-    return focused;
-}
-
 void ime_set_mode(int mode)
 {
     if (in_window || mode < IME_MODE_RAW || mode > IME_MODE_EN ||
@@ -375,9 +366,9 @@ const char *ime_toggle_width(void)
     return width_descriptions[full_width];
 }
 
-/* rc.conf's key_ime_width_cn, as locachy-bar reads it: keys separated by
- * blanks or commas, each its modifiers and a key joined by +, the key a
- * character or Space. Read again when rc.conf changes. */
+/* rc.conf's key_ime_width_cn (keys_default without one), as locachy-bar
+ * reads it: keys as keys_parse takes them; those of a character (Space too)
+ * count. Read again when rc.conf changes. */
 #define MAX_WIDTH_KEYS 8
 static struct { int ch, mods; } width_keys[MAX_WIDTH_KEYS];
 static int nwidth_keys = -1;
@@ -396,7 +387,8 @@ static void load_width_keys(void)
         return;
     }
     width_keys_read = st.st_mtim;
-    char spec[128] = "Ctrl+. Shift+Space", *save = NULL;
+    char spec[128], *save = NULL;
+    snprintf(spec, sizeof spec, "%s", keys_default("key_ime_width_cn"));
     rc_read(on_width_rc, spec);
     for (char *p = spec; *p; p++) {
         if (*p == ',') *p = ' ';
@@ -404,21 +396,13 @@ static void load_width_keys(void)
     nwidth_keys = 0;
     for (char *tok = strtok_r(spec, " \t", &save); tok && nwidth_keys < MAX_WIDTH_KEYS;
          tok = strtok_r(NULL, " \t", &save)) {
-        int ch = 0, mods = 0;
-        char *part_save = NULL;
-        for (char *part = strtok_r(tok, "+", &part_save); part; part = strtok_r(NULL, "+", &part_save)) {
-            if (strcasecmp(part, "Ctrl") == 0 || strcasecmp(part, "Control") == 0) mods |= KEYS_CTRL;
-            else if (strcasecmp(part, "Alt") == 0) mods |= KEYS_ALT;
-            else if (strcasecmp(part, "Shift") == 0) mods |= KEYS_SHIFT;
-            else if (strcasecmp(part, "Super") == 0 || strcasecmp(part, "Meta") == 0 ||
-                     strcasecmp(part, "Win") == 0) mods |= KEYS_META;
-            else if (strcasecmp(part, "Space") == 0) ch = ' ';
-            else if (!part[1]) ch = tolower((unsigned char)part[0]);
+        struct keys_spec k;
+        if (keys_parse(tok, &k) < 0 || !k.ch || k.ch >= 0x80) {
+            say("ime: key_ime_width_cn: \"%s\" is not a key of a character; not bound", tok);
+            continue;
         }
-        if (ch) {
-            width_keys[nwidth_keys].ch = ch;
-            width_keys[nwidth_keys++].mods = mods;
-        }
+        width_keys[nwidth_keys].ch = (int)k.ch;
+        width_keys[nwidth_keys++].mods = k.mods;
     }
 }
 
@@ -575,13 +559,6 @@ static int rime_key(unsigned int sym, unsigned int mask)
     return handled != 0;
 }
 
-/* Modifiers alone: Shift_L..Hyper_R (Caps_Lock among them), the ISO
- * level shifts and latches, Mode_switch, Num_Lock. */
-static int modifier_sym(unsigned int sym)
-{
-    return (sym >= 0xffe1 && sym <= 0xffee) || (sym >= 0xfe01 && sym <= 0xfe0f) || sym == 0xff7e || sym == 0xff7f;
-}
-
 /* English mode, as fcitx5's keyboard engine with word hints
  * (src/im/keyboard/keyboard.cpp, KeyboardEngine::keyEvent): the letters
  * typed make the word, shown with Rime's completions and none of them chosen;
@@ -596,7 +573,7 @@ static int modifier_sym(unsigned int sym)
  * selector never takes a key: nothing typed is lost or changed without Tab. */
 static int en_key(unsigned int sym, unsigned int mask)
 {
-    if ((mask & RIME_RELEASE_MASK) || modifier_sym(sym)) {
+    if ((mask & RIME_RELEASE_MASK) || keys_sym_is_modifier(sym)) { /* modifiers alone */
         return 0;
     }
     int plain = !(mask & ((1u << 2) | (1u << 3) | (1u << 6) | (1u << 26))); /* no Ctrl, Alt, Super */
@@ -622,9 +599,6 @@ static int en_key(unsigned int sym, unsigned int mask)
     en_commit();
     return 0;
 }
-
-/* Shift held with a direct program's key (keys.c's, linked in the programs). */
-__attribute__((weak)) int keys_modifiers(void);
 
 static int to_keysym(int key)
 {
@@ -655,7 +629,7 @@ int ime_process_key(int key)
         /* A direct program's key as a keysym: K_TEXT (ä), the control
          * characters of Ctrl+letter and Ctrl+digit are none of en_key's own
          * keys, so they end the word and go on. */
-        int shift = key == '\t' && keys_modifiers && (keys_modifiers() & KEYS_SHIFT);
+        int shift = key == '\t' && (keys_modifiers() & KEYS_SHIFT);
         return en_key(key == K_TEXT ? 0xffffffu : (unsigned int)to_keysym(key), shift ? 1u : 0u);
     }
 
@@ -729,31 +703,13 @@ const char *ime_get_commit(void)
     return out;
 }
 
-static int is_wide_cp(uint32_t cp)
-{
-    return (cp >= 0x1100 && cp <= 0x11FF) ||
-           (cp >= 0x2E80 && cp <= 0xA4CF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF) ||
-           (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0xFE10 && cp <= 0xFE4F) ||
-           (cp >= 0xFF01 && cp <= 0xFF60) ||
-           (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-           (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-           (cp >= 0x20000 && cp <= 0x2FA1F);
-}
-
+/* The cells s takes, as the shared width table has them. */
 static int str_cells(const char *s)
 {
     int w = 0;
-    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
+    const unsigned char *p = (const unsigned char *)s, *end = p + strlen(s);
     while (p < end) {
-        uint8_t b = *p++;
-        int n = (b < 0x80) ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-        uint32_t cp = b & (0x3Fu >> n);
-        for (int i = 0; i < n && p < end; i++) {
-            cp = (cp << 6) | (*p++ & 0x3F);
-        }
-        w += is_wide_cp(cp) ? 2 : 1;
+        w += base_unicode_char_cells(base_utf8_decode(&p, end));
     }
     return w;
 }

@@ -9,8 +9,8 @@ if [ "$(uname -s)" != Linux ]; then
     echo "SKIP: test-peers.sh requires Linux"
     exit 77
 fi
-if ! pkg-config --exists openssl avahi-core; then
-    echo "SKIP: OpenSSL and Avahi development files are not installed"
+if ! pkg-config --exists openssl avahi-core json-c; then
+    echo "SKIP: OpenSSL, Avahi and json-c development files are not installed"
     exit 77
 fi
 if [ $# -ge 1 ]; then
@@ -84,6 +84,18 @@ fi
 
 # Add a second peer, then revoke it and confirm removal.
 python3 "$src/link/locachy-pair" add --name "Refused Mac" --scope compute >/dev/null 2>&1 </dev/null && note FAIL "peers: pairing without confirmation was not refused" || note PASS "peers: pairing without --yes or a terminal is refused"
+
+# The compact URI is the extended display sender's: export-client refuses it
+# with its reason instead of failing on missing fields.
+uri=$(python3 "$src/link/locachy-pair" add --yes --name "URI Mac" --scope extdisplay --no-client-cert --uri)
+if python3 "$src/link/locachy-pair" export-client --token "$uri" --out-dir "$out/uri-client" 2>"$out/uri.err"; then
+    note FAIL "peers: export-client accepted a locachy-pair:// URI"
+elif grep -q 'export-client needs the locachy-pair-v1: token' "$out/uri.err" && [ ! -e "$out/uri-client/peer.json" ]; then
+    note PASS "peers: export-client refuses a locachy-pair:// URI with its reason, writes nothing"
+else
+    note FAIL "peers: export-client URI refusal unclear: $(cat "$out/uri.err")"
+fi
+python3 "$src/link/locachy-pair" revoke "URI Mac" >/dev/null
 python3 "$src/link/locachy-pair" add --yes --name "Second Mac" --scope extdisplay --no-client-cert --out-dir "$client2_dir" >/dev/null
 python3 "$src/link/locachy-pair" revoke "Second Mac" >/dev/null
 if ! python3 "$src/link/locachy-pair" list --json | grep -q '"Second Mac"'; then
@@ -98,7 +110,12 @@ if ! python3 -I -c 'import ssl, sys; sys.exit(0 if hasattr(ssl.SSLContext, "set_
 elif ! unshare --user --map-auto --map-root-user --net --mount true >/dev/null 2>&1; then
     echo "SKIP: broker persistent-peer test requires unprivileged user/net/mount namespaces"
 else
-    cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE"
+    # As tools/test-extdisplay-broker.sh builds them: with the flags make.sh
+    # gives them, linking the base library (tools/base-library.sh), and json-c
+    # for the store.
+    . "$src/tools/base-library.sh"
+    base_for_tests "$out/base-lib"
+    cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
     broker_src="$src/progs/extdisplay-broker.c $src/progs/extdisplay-broker-net.c $src/progs/extdisplay-broker-pump.c $src/progs/extdisplay-broker-tls.c $src/progs/extdisplay-discovery.c"
     lw="$out/broker-shared"
     mkdir -p "$lw"
@@ -106,9 +123,9 @@ else
     cat >"$rc_file" <<'EOF'
 extdisplay_tb_shared="1"
 EOF
-    cc $cflags $(pkg-config --cflags avahi-core) -o "$lw/extdisplay-advertise" \
-        "$src/progs/extdisplay-advertise.c" $(pkg-config --libs avahi-core)
-    cc $cflags $(pkg-config --cflags openssl) \
+    gcc $cflags $(pkg-config --cflags avahi-core) -o "$lw/extdisplay-advertise" \
+        "$src/progs/extdisplay-advertise.c" $BASE_TEST_LINK $(pkg-config --libs avahi-core)
+    gcc $cflags $(pkg-config --cflags openssl json-c) \
         -DEXTDISPLAY_DISCOVERY_PATH=\"$lw/extdisplay-advertise\" \
         -DEXTDISPLAY_BROKER_TEST_DRIVER=\"veth\" \
         -DEXTDISPLAY_BROKER_TEST_HOME_NETNS=\"$lw/home\" \
@@ -116,8 +133,8 @@ EOF
         -DEXTDISPLAY_BROKER_TEST_PEERS_DIR=\"$peers_dir\" \
         -DEXTDISPLAY_BROKER_TEST_RC_CONF=\"$rc_file\" \
         -DEXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS=12 \
-        -o "$lw/extdisplay-broker" $broker_src $(pkg-config --libs openssl)
-    cc $cflags -o "$lw/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c"
+        -o "$lw/extdisplay-broker" $broker_src $BASE_TEST_LINK $(pkg-config --libs openssl json-c)
+    gcc $cflags -o "$lw/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
 
     cat >"$lw/shared-driver.py" <<'PYEOF'
 import json
@@ -355,12 +372,18 @@ rm -rf "$W/state"
 exec python3 "$W/shared-driver.py" "$W" "$SRC" "$PEERS" "$CLIENT"
 SHEOF
 
+    run_rc=0
     unshare --user --map-auto --map-root-user --net --mount --propagation private \
-        sh "$lw/inner.sh" "$lw" "$src" "$peers_dir" "$client_dir" >"$lw/run.log" 2>&1 || :
+        sh "$lw/inner.sh" "$lw" "$src" "$peers_dir" "$client_dir" >"$lw/run.log" 2>&1 || run_rc=$?
     grep -E '^(PASS|FAIL): ' "$lw/run.log" || cat "$lw/run.log"
-    sub_fails=$(grep -c '^FAIL: ' "$lw/run.log" || :)
+    sub_fails=$(awk '/^FAIL: /{n++} END{print n+0}' "$lw/run.log")
+    sub_passes=$(awk '/^PASS: /{n++} END{print n+0}' "$lw/run.log")
     fails=$((fails + sub_fails))
-    if ! grep -q '^PASS: shared-tb: compute mTLS succeeds concurrently' "$lw/run.log"; then
+    if [ "$run_rc" -ne 0 ] && [ "$sub_fails" -eq 0 ]; then
+        note FAIL "shared-tb: concurrent driver exited $run_rc without FAIL lines: $(tail -n 10 "$lw/run.log" | tr '\n' ' ')"
+    elif [ "$sub_passes" -eq 0 ]; then
+        note FAIL "shared-tb: concurrent driver printed no PASS lines (exit $run_rc)"
+    elif ! grep -q '^PASS: shared-tb: compute mTLS succeeds concurrently' "$lw/run.log"; then
         note FAIL "shared-tb: concurrent driver did not complete: $(tail -n 10 "$lw/run.log" | tr '\n' ' ')"
     fi
 fi

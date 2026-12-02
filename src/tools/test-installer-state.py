@@ -61,7 +61,8 @@ class State(unittest.TestCase):
 
     def source(self):
         source = self.directory / "source"
-        for name in ("packages", "link/modules.json", "base/a.c", "progs/installer.c", "aur-patches/example.sed"):
+        for name in ("packages", "link/modules.json", "base/a.c", "progs/installer.c",
+                     "aur-patches/example.sed", "tools/base-library.sh"):
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
@@ -87,14 +88,17 @@ class State(unittest.TestCase):
         (source / "aur-patches/example.sed").write_text("changed patch")
         self.assertNotEqual(before, state.build_input(source, target, "packages", "x86-64-v2", "ivybridge"))
 
-    def test_installed_abi_invalidates_program_build(self):
+    def test_build_helper_and_installed_abi_invalidate_program_build(self):
         source = self.source()
         target = self.directory / "target"
         before = state.build_input(source, target, "system", "x86-64-v2", "ivybridge")
+        (source / "tools/base-library.sh").write_text("changed compiler flags")
+        after = state.build_input(source, target, "system", "x86-64-v2", "ivybridge")
+        self.assertNotEqual(before, after)
         desc = target / "var/lib/pacman/local/glibc-2/desc"
         desc.parent.mkdir(parents=True)
         desc.write_text("%NAME%\nglibc\n\n%VERSION%\n2\n")
-        self.assertNotEqual(before, state.build_input(source, target, "system", "x86-64-v2", "ivybridge"))
+        self.assertNotEqual(after, state.build_input(source, target, "system", "x86-64-v2", "ivybridge"))
 
     def test_changed_installed_aur_patch_rebuilds_same_version_and_failed_record_is_not_advanced(self):
         source = self.source()

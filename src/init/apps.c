@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <poll.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
@@ -25,6 +26,7 @@
 #endif
 
 #include "base.h"
+#include "file-io.h"
 #include "apps.h"
 
 #define MAX_APPS 48
@@ -81,6 +83,8 @@
  * NAME") from the second until end of file. */
 #define NATIVE_READY_FD 3
 #define NATIVE_REQUEST_FD 4
+#define FD_TEXT(n) FD_TEXT_(n)
+#define FD_TEXT_(n) #n
 
 /* What a native window may be given: nothing, a file (view: one it can read;
  * none: its chooser), a folder (files: none, the home) or a settings page. */
@@ -128,6 +132,57 @@ struct app {
 
 static struct app apps[MAX_APPS];
 static int count;
+#define PENDING(app, what) (strcmp((app)->pending, what) == 0)
+
+/* value into the file at path (relative to directory dir, or AT_FDCWD). */
+static void write_value(int dir, const char *path, const char *value)
+{
+    int fd = openat(dir, path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (write(fd, value, strlen(value)) < 0) {
+        }
+        close(fd);
+    }
+}
+
+/* APP_CGROUP_ROOT/app_NAME, or file in it (NULL: the directory itself). */
+#define CG_PATH_MAX (sizeof APP_CGROUP_ROOT + 96)
+static char *cg_path(char *out, const char *name, const char *file)
+{
+    snprintf(out, CG_PATH_MAX, APP_CGROUP_ROOT "/app_%.63s%s%s", name, file ? "/" : "", file ? file : "");
+    return out;
+}
+
+/* value into file of app_NAME: cgroup.freeze; cgroup.kill, which ends
+ * everything left of it (also descendants in sessions of their own). */
+static void cg_write(const struct app *app, const char *file, const char *value)
+{
+    char path[CG_PATH_MAX];
+    write_value(AT_FDCWD, cg_path(path, app->name, file), value);
+}
+
+/* Its cgroup.events values (base's one reader): 0 when absent. */
+static int populated(const struct app *app)
+{
+    char path[CG_PATH_MAX];
+    return cgroup_populated(cg_path(path, app->name, "cgroup.events"));
+}
+
+static int frozen(const struct app *app)
+{
+    char path[CG_PATH_MAX];
+    return cgroup_frozen(cg_path(path, app->name, "cgroup.events"));
+}
+
+/* The answer to a request: why says fmt's text; returns result. */
+static __attribute__((format(printf, 4, 5))) int answer(char *why, size_t size, int result, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, size, fmt, ap);
+    va_end(ap);
+    return result;
+}
 
 /* Policy owners are independent of the window registry (direct frames use
  * them too). The socket is only a capability to ask; every message is also
@@ -150,24 +205,18 @@ static struct session_owner owners[MAX_OWNERS];
 /* The owner whose holding session owns authoritative Caps Lock ("caps" in
  * owner_read): released when it stops holding or closes. -1: nobody. */
 static int caps_owner = -1;
-static void release_caps_owner(void)
-{
-    caps_owner = -1;
-    if (init_session_caps_release) init_session_caps_release();
-}
 static int sessions_locked;
 
 static int owner_frozen(const struct session_owner *o)
 {
-    char text[128];
-    int fd = openat(o->directory, "cgroup.events", O_RDONLY | O_CLOEXEC), frozen = 0;
+    char text[128]; /* unreadable: frozen (the bound directory, not a path) */
+    int fd = openat(o->directory, "cgroup.events", O_RDONLY | O_CLOEXEC);
     ssize_t n = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
     if (fd >= 0) close(fd);
     if (n <= 0) return 1;
     text[n] = 0;
     char *p = strstr(text, "frozen ");
-    if (p) frozen = atoi(p + 7);
-    return frozen;
+    return p ? atoi(p + 7) : 0;
 }
 
 static void owner_policy(struct session_owner *o)
@@ -180,7 +229,7 @@ static void owner_policy(struct session_owner *o)
 void apps_session_close(int owner)
 {
     if (owner < 0 || owner >= MAX_OWNERS || !owners[owner].used) return;
-    if (caps_owner == owner) release_caps_owner();
+    if (caps_owner == owner) { caps_owner = -1; init_session_caps_release(); }
     struct session_owner *o = &owners[owner];
     close(o->fd);
     close(o->directory);
@@ -275,7 +324,7 @@ static void owner_read(int i)
     int held, held_end = 0;
     if (sscanf(text, "hold %d%n", &held, &held_end) == 1 && !text[held_end] && (held == 0 || held == 1)) {
         o->holding = held && owner_may_hold(o); /* a report from the authenticated owner: no answer */
-        if (!o->holding && caps_owner == i) release_caps_owner();
+        if (!o->holding && caps_owner == i) { caps_owner = -1; init_session_caps_release(); }
         return;
     }
     unsigned long long id, epoch;
@@ -285,8 +334,7 @@ static void owner_read(int i)
     if (allowed != o->allowed) { o->allowed = allowed; o->inhibited = o->cancelled = 0; o->epoch++; owner_policy(o); }
     if (!strcmp(verb, "caps")) {
         if (value < -1 || value > 1) return;
-        if (epoch == o->epoch && owner_may_hold(o) && init_session_caps &&
-            (value < 0 || (o->allowed && o->cancelled))) {
+        if (epoch == o->epoch && owner_may_hold(o) && (value < 0 || (o->allowed && o->cancelled))) {
             int st = init_session_caps(value);
             if (st == 0 || st == 1) {
                 ok = st + 1;
@@ -343,8 +391,7 @@ void apps_sessions_revoke(const char *cgroup)
     for (int i = 0; i < MAX_OWNERS; i++) {
         struct session_owner *o = &owners[i];
         if (o->used && o->revoking) {
-            int kill = openat(o->directory, "cgroup.kill", O_WRONLY | O_CLOEXEC);
-            if (kill >= 0) { (void)write(kill, "1", 1); close(kill); }
+            write_value(o->directory, "cgroup.kill", "1");
             apps_session_close(i);
         }
     }
@@ -415,11 +462,14 @@ static struct app *lookup(const char *name)
             return &apps[i];
         }
     }
-    return NULL;
+    return NULL; /* every registered name is valid: an invalid one finds none */
 }
 
-static int populated(const struct app *app);
-static void app_cgroup_state(const struct app *app, int *is_populated, int *is_frozen);
+/* An operation of it runs or waits, or something of it runs. */
+static int active(const struct app *app)
+{
+    return app->launcher || app->job || app->want_start || app->pending[0] || populated(app);
+}
 
 static int conf_watch_fd = -1;
 static int run_watch_fd = -1;
@@ -439,56 +489,38 @@ static int is_real_cgroup2(void)
     return cgroup2_real;
 }
 
-static void conf_watch_arm(void)
+/* *fd: a new inotify watch on directory dir's entries (APP_CONF, APP_RUN);
+ * -1 when there is none. */
+static void watch_arm(int *fd, const char *dir)
 {
-    if (conf_watch_fd >= 0) {
-        close(conf_watch_fd);
-        conf_watch_fd = -1;
+    if (*fd >= 0) close(*fd);
+    *fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (*fd >= 0 && inotify_add_watch(*fd, dir, IN_ONLYDIR | IN_CREATE | IN_DELETE |
+                                      IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB |
+                                      IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        close(*fd);
+        *fd = -1;
     }
-    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (fd < 0) return;
-    if (inotify_add_watch(fd, APP_CONF, IN_ONLYDIR | IN_CREATE | IN_DELETE |
-                          IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB |
-                          IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
-        close(fd);
-        return;
-    }
-    conf_watch_fd = fd;
 }
 
-static void run_watch_arm(void)
+/* Read what the watch *fd on dir has queued: 1 when anything changed or the
+ * watch failed (then closed), 0 otherwise. A directory that went is watched
+ * anew. */
+static int watch_drain(int *fd, const char *dir)
 {
-    if (run_watch_fd >= 0) {
-        close(run_watch_fd);
-        run_watch_fd = -1;
-    }
-    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (fd < 0) return;
-    if (inotify_add_watch(fd, APP_RUN, IN_ONLYDIR | IN_CREATE | IN_DELETE |
-                          IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB |
-                          IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
-        close(fd);
-        return;
-    }
-    run_watch_fd = fd;
-}
-
-static void conf_watch_drain(void)
-{
-    if (conf_watch_fd < 0) return;
+    if (*fd < 0) return 0;
     union { struct inotify_event align; char bytes[2048]; } buf;
-    int rearm = 0;
+    int rearm = 0, changed = 0;
     for (;;) {
-        ssize_t n = read(conf_watch_fd, buf.bytes, sizeof buf.bytes);
+        ssize_t n = read(*fd, buf.bytes, sizeof buf.bytes);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) break;
         if (n <= 0) {
-            close(conf_watch_fd);
-            conf_watch_fd = -1;
-            conf_dirty = 1;
-            return;
+            close(*fd);
+            *fd = -1;
+            return 1;
         }
-        conf_dirty = 1;
+        changed = 1;
         for (size_t i = 0; i < (size_t)n;) {
             const struct inotify_event *e = (const void *)(buf.bytes + i);
             if (e->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW)) {
@@ -497,44 +529,19 @@ static void conf_watch_drain(void)
             i += sizeof *e + e->len;
         }
     }
-    if (rearm) conf_watch_arm();
-}
-
-static void run_watch_drain(void)
-{
-    if (run_watch_fd < 0) return;
-    union { struct inotify_event align; char bytes[2048]; } buf;
-    int rearm = 0;
-    for (;;) {
-        ssize_t n = read(run_watch_fd, buf.bytes, sizeof buf.bytes);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno == EAGAIN) break;
-        if (n <= 0) {
-            close(run_watch_fd);
-            run_watch_fd = -1;
-            return;
-        }
-        for (size_t i = 0; i < (size_t)n;) {
-            const struct inotify_event *e = (const void *)(buf.bytes + i);
-            if (e->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW)) {
-                rearm = 1;
-            }
-            i += sizeof *e + e->len;
-        }
-    }
-    if (rearm) run_watch_arm();
+    if (rearm) watch_arm(fd, dir);
+    return changed;
 }
 
 static void native_forget(struct app *app)
 {
-    char cg[160];
+    char cg[CG_PATH_MAX];
     if (app->ready_fd >= 0) close(app->ready_fd);
     if (app->request_fd >= 0) close(app->request_fd);
     if (app->session_owner >= 0) apps_session_close(app->session_owner);
     app->session_owner = -1;
     app->ready_fd = app->request_fd = -1;
-    snprintf(cg, sizeof cg, APP_CGROUP_ROOT "/app_%.63s", app->name);
-    rmdir(cg); /* empty now; a cgroup still in use stays */
+    rmdir(cg_path(cg, app->name, NULL)); /* empty now; a cgroup still in use stays */
 }
 
 /* The containers there are: APP_CONF/NAME.conf. One whose configuration has
@@ -543,12 +550,12 @@ static void native_forget(struct app *app)
  * it is stopped). Container config scans are cached via inotify + stat(). */
 static void discover(void)
 {
-    conf_watch_drain();
+    if (watch_drain(&conf_watch_fd, APP_CONF)) conf_dirty = 1;
     struct stat dir_st;
     int has_dir = stat(APP_CONF, &dir_st) == 0 && S_ISDIR(dir_st.st_mode);
     if (conf_watch_fd < 0) {
         if (has_dir) {
-            conf_watch_arm();
+            watch_arm(&conf_watch_fd, APP_CONF);
         }
         /* Fallback when apps_init() was not called or inotify failed. */
         if (!has_dir || !conf_stat_valid || dir_st.st_ino != conf_ino ||
@@ -558,41 +565,25 @@ static void discover(void)
         }
     } else if (has_dir && (!conf_stat_valid || dir_st.st_ino != conf_ino)) {
         conf_dirty = 1;
-        conf_watch_arm();
+        watch_arm(&conf_watch_fd, APP_CONF);
     } else if (!has_dir && conf_stat_valid) {
         conf_dirty = 1;
     }
 
     for (int i = 0; i < count;) {
-        if (apps[i].native) {
-            if (apps[i].launcher || apps[i].job || apps[i].want_start || apps[i].pending[0] ||
-                apps[i].error[0] || populated(&apps[i])) {
-                i++;
-            } else {
-                native_forget(&apps[i]);
-                apps[i] = apps[--count];
-            }
-            continue;
+        struct app *app = &apps[i];
+        if (!app->native && (conf_dirty || app->conf_missing)) {
+            char path[256];
+            struct stat st;
+            snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, app->name);
+            app->conf_missing = stat(path, &st) != 0;
         }
-        if (!conf_dirty && !apps[i].conf_missing) {
+        if (app->native ? app->error[0] || active(app) : !app->conf_missing || active(app)) {
             i++;
             continue;
         }
-        char path[256];
-        struct stat st;
-        snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, apps[i].name);
-        if (stat(path, &st) == 0) {
-            apps[i].conf_missing = 0;
-            i++;
-            continue;
-        }
-        apps[i].conf_missing = 1;
-        if (apps[i].launcher || apps[i].job || apps[i].want_start ||
-            apps[i].pending[0] || populated(&apps[i])) {
-            i++;
-            continue;
-        }
-        apps[i] = apps[--count];
+        if (app->native) native_forget(app);
+        *app = apps[--count];
     }
     if (!conf_dirty) {
         return;
@@ -623,89 +614,13 @@ static void discover(void)
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
             continue;
         }
-        memset(&apps[count], 0, sizeof apps[count]); /* a slot a forgotten entry left */
-        apps[count].ready_fd = apps[count].request_fd = -1;
-        apps[count].session_owner = -1;
+        /* A slot a forgotten entry left: all of it new. */
+        apps[count] = (struct app){ .ready_fd = -1, .request_fd = -1, .session_owner = -1 };
         memcpy(apps[count++].name, name, sizeof name);
     }
     if (dir) {
         closedir(dir);
     }
-}
-
-static long long number(const struct app *app, const char *file, const char *field)
-{
-    char path[192], buf[256];
-    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s/%s", app->name, file);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return 0;
-    }
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) {
-        return 0;
-    }
-    buf[n] = '\0';
-    if (!field) {
-        return atoll(buf);
-    }
-    size_t flen = strlen(field);
-    for (char *line = buf; line && *line;) {
-        if (strncmp(line, field, flen) == 0 && line[flen] == ' ') {
-            return atoll(line + flen + 1);
-        }
-        char *nl = strchr(line, '\n');
-        line = nl ? nl + 1 : NULL;
-    }
-    return 0;
-}
-
-static void app_cgroup_state(const struct app *app, int *is_populated, int *is_frozen)
-{
-    char path[192], buf[256];
-    int pop = 0, frz = 0;
-    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s/cgroup.events", app->name);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
-    if (fd >= 0) {
-        close(fd);
-    }
-    if (n > 0) {
-        buf[n] = '\0';
-        for (char *line = buf; line && *line;) {
-            if (strncmp(line, "populated ", 10) == 0) {
-                pop = atoll(line + 10) != 0;
-            } else if (strncmp(line, "frozen ", 7) == 0) {
-                frz = atoll(line + 7) != 0;
-            }
-            char *nl = strchr(line, '\n');
-            line = nl ? nl + 1 : NULL;
-        }
-    }
-    if (is_populated) *is_populated = pop;
-    if (is_frozen) *is_frozen = frz;
-}
-
-static int populated(const struct app *app)
-{
-    int pop = 0;
-    app_cgroup_state(app, &pop, NULL);
-    return pop;
-}
-
-static int frozen(const struct app *app)
-{
-    int frz = 0;
-    app_cgroup_state(app, NULL, &frz);
-    return frz;
-}
-
-static int ready(const struct app *app)
-{
-    char path[192];
-    snprintf(path, sizeof path, APP_RUN "/%s.ready", app->name);
-    return access(path, F_OK) == 0;
 }
 
 /* The shared display said display-ready (seat: its sockets, and X11 once
@@ -728,19 +643,47 @@ static int display_ready(void)
            st.st_ino == announced;
 }
 
-static void failure(struct app *app, const char *message)
+/* app's pending operation ("": none) and its deadline seconds from now (0: none). */
+static void set_pending(struct app *app, const char *pending, int seconds)
 {
-    snprintf(app->error, sizeof app->error, "%s", message);
+    snprintf(app->pending, sizeof app->pending, "%s", pending);
+    app->deadline = seconds ? uptime() + seconds : 0;
+}
+
+/* pid runs app's operation of this generation: the start's launcher (which
+ * becomes the application) or a job; pending (NULL: as it is) until seconds
+ * from now. */
+static void begin(struct app *app, pid_t pid, int launcher, const char *pending, int seconds)
+{
+    *(launcher ? &app->launcher : &app->job) = pid;
+    *(launcher ? &app->launcher_generation : &app->job_generation) = app->generation;
+    if (pending) set_pending(app, pending, seconds);
+}
+
+/* No display yet: apps_tick starts app once the display is ready. */
+static int start_later(struct app *app, char *why, size_t size)
+{
+    app->want_start = 1;
+    app->error[0] = '\0';
+    set_pending(app, "starting", 25);
+    return answer(why, size, 0, "start accepted");
+}
+
+/* app's operation failed: the reason is its error, for home to show. */
+static __attribute__((format(printf, 2, 3))) void failure(struct app *app, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(app->error, sizeof app->error, fmt, ap);
+    va_end(ap);
     app->want_start = app->own_tor = 0;
     app->target[0] = '\0';
-    app->pending[0] = '\0';
-    app->deadline = 0;
+    set_pending(app, "", 0);
     say("apps: %s: %s", app->name, app->error);
 }
 
-static pid_t launch(struct app *app, const char *action, int in_app);
+static pid_t launch(struct app *app, const char *action);
 static pid_t native_job(struct app *app, const char *action);
-static void native_kill(const struct app *app);
 /* A launcher that lives outside app_NAME: one still waiting to enter it (for
  * the app's lock behind a build, also after its start timed out), or one
  * cleaning up after its application ended. It is an operation of the app
@@ -761,14 +704,13 @@ static int cancel_pending(struct app *app)
     int wait = 0;
     app->want_start = app->own_tor = 0;
     app->target[0] = app->error[0] = 0;
-    app->pending[0] = 0;
-    app->deadline = 0;
+    set_pending(app, "", 0);
     if (app->job > 0) {
         kill(-app->job, SIGKILL);
         kill(app->job, SIGKILL);
         wait = 1;
     }
-    if (app->launcher > 0 && !populated(app)) {
+    if (launcher_outside(app)) {
         kill(-app->launcher, SIGKILL);
         kill(app->launcher, SIGKILL);
         wait = 1;
@@ -776,86 +718,38 @@ static int cancel_pending(struct app *app)
     if (wait) {
         app->generation++; /* the ended ones are old: apps_reap ignores them */
         app->cancelling = 1;
-        snprintf(app->pending, sizeof app->pending, "stopping");
-        app->deadline = uptime() + 12;
+        set_pending(app, "stopping", 12);
     }
     return wait;
-}
-
-static int app_session_owner(struct app *app, int *child)
-{
-    char cg[160];
-    snprintf(cg, sizeof cg, APP_CGROUP_ROOT "/app_%.63s", app->name);
-    return apps_session_create(cg, child);
 }
 
 void apps_init(void)
 {
     mkdir("/run/locachy", 0755);
     mkdir(APP_RUN, 0700);
-    conf_watch_arm();
-    run_watch_arm();
+    watch_arm(&conf_watch_fd, APP_CONF);
+    watch_arm(&run_watch_fd, APP_RUN);
     conf_dirty = 1;
     discover();
 }
 
-static void write_value(const char *path, const char *value)
+/* Thaw a frozen native window's cgroup (its freeze is native_job's, through
+ * the clipboard service; a container's freeze and resume are locachy-app's
+ * alone, which also continues a paused VM). On real cgroup2, wait on
+ * inotify(cgroup.events) for the kernel's thaw event (usually <1 ms), bounded
+ * at 200 ms; on non-cgroup2 test fixtures, check once and return at once. */
+static void native_thaw(const struct app *app)
 {
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        if (write(fd, value, strlen(value)) < 0) {
-        }
-        close(fd);
+    char path[CG_PATH_MAX];
+    int ev_watch = is_real_cgroup2() ? inotify_init1(IN_NONBLOCK | IN_CLOEXEC) : -1;
+    if (ev_watch >= 0 && inotify_add_watch(ev_watch, cg_path(path, app->name, "cgroup.events"),
+                                           IN_MODIFY | IN_DELETE_SELF) < 0) {
+        close(ev_watch);
+        ev_watch = -1;
     }
-}
-
-/* Cancel any background memory.reclaim helper left by locachy-app freeze. */
-static void stop_app_reclaim(const struct app *app)
-{
-    char path[224], buf[32];
-    snprintf(path, sizeof path, APP_RUN "/%s/reclaim.pid", app->name);
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n > 0) {
-        buf[n] = '\0';
-        char *end = NULL;
-        long pid = strtol(buf, &end, 10);
-        if (pid > 1 && end != buf && (*end == '\0' || *end == '\n' || *end == '\r')) {
-            kill((pid_t)pid, SIGTERM);
-        }
-    }
-    unlink(path);
-}
-
-/* Thaw a frozen app cgroup directly without spawning locachy-app or busy-spinning.
- * On real cgroup2, wait on inotify(cgroup.events) for the kernel's thaw event
- * (usually <1 ms), bounded at 200 ms; on non-cgroup2 test fixtures, check once
- * and return immediately without stalling. */
-static void app_thaw(const struct app *app)
-{
-    char path[200];
-    stop_app_reclaim(app);
-    int ev_watch = -1;
-    if (is_real_cgroup2()) {
-        ev_watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (ev_watch >= 0) {
-            snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s/cgroup.events", app->name);
-            if (inotify_add_watch(ev_watch, path, IN_MODIFY | IN_DELETE_SELF) < 0) {
-                close(ev_watch);
-                ev_watch = -1;
-            }
-        }
-    }
-    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s/cgroup.freeze", app->name);
-    write_value(path, "0");
-    if (!frozen(app) || !is_real_cgroup2()) {
-        if (ev_watch >= 0) close(ev_watch);
-        return;
-    }
+    cg_write(app, "cgroup.freeze", "0");
     double until = uptime() + 0.2;
-    while (frozen(app)) {
+    while (is_real_cgroup2() && frozen(app)) {
         double left_s = until - uptime();
         if (left_s <= 0) break;
         int ms = (int)(left_s * 1000.0) + 1;
@@ -875,64 +769,52 @@ static void app_thaw(const struct app *app)
     if (ev_watch >= 0) close(ev_watch);
 }
 
-/* Everything left of a native window ends (cgroup.kill: also descendants in
- * sessions of their own). */
-static void native_kill(const struct app *app)
-{
-    char path[192];
-    snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s/cgroup.kill", app->name);
-    write_value(path, "1");
-}
-
 /* The program of a native window, in a cgroup of its own, as root (as the
  * direct programs are), with only the shared display's own Wayland socket and
  * the backend chosen explicitly: never process 1's control socket, a lease of
  * screens or input devices. */
+/* fork(); the child (0) is in a session of its own with no signal blocked,
+ * reads /dev/null and writes APP_RUN/NAME.log (truncated first: fresh). */
+static pid_t fork_logged(const struct app *app, int fresh)
+{
+    char log_path[sizeof APP_RUN + 80];
+    snprintf(log_path, sizeof log_path, APP_RUN "/%s.log", app->name);
+    int fd = fresh ? open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+    if (fd >= 0) close(fd);
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+    setsid();
+    int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int out = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (in >= 0) dup2(in, STDIN_FILENO);
+    if (out >= 0) {
+        dup2(out, STDOUT_FILENO);
+        dup2(out, STDERR_FILENO);
+    }
+    return 0;
+}
+
 static pid_t launch_native(struct app *app)
 {
     const struct native_program *p = app->native;
-    char log_path[192], cg[160];
-    int ready[2], request[2];
-    snprintf(log_path, sizeof log_path, APP_RUN "/%s.log", app->name);
-    snprintf(cg, sizeof cg, APP_CGROUP_ROOT "/app_%.63s", app->name);
-    if (mkdir(cg, 0755) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    if (pipe2(ready, O_CLOEXEC) < 0) {
-        return -1;
-    }
-    if (pipe2(request, O_CLOEXEC) < 0) {
-        close(ready[0]);
-        close(ready[1]);
+    char cg[CG_PATH_MAX];
+    int pipes[4] = { -1, -1, -1, -1 }, *ready = pipes, *request = pipes + 2;
+    if (mkdir(cg_path(cg, app->name, NULL), 0755) != 0 && errno != EEXIST) {
         return -1;
     }
     int session_child = -1, owner = -1;
-    if (!strcmp(p->program, "extdisplay") && (owner = app_session_owner(app, &session_child)) < 0) {
-        close(ready[0]); close(ready[1]); close(request[0]); close(request[1]);
+    if (pipe2(ready, O_CLOEXEC) < 0 || pipe2(request, O_CLOEXEC) < 0 ||
+        (!strcmp(p->program, "extdisplay") && (owner = apps_session_create(cg, &session_child)) < 0)) {
+        for (int k = 0; k < 4; k++) if (pipes[k] >= 0) close(pipes[k]);
         return -1;
     }
-    int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-        close(fd);
-    }
-    pid_t pid = fork();
+    pid_t pid = fork_logged(app, 1);
     if (pid == 0) {
-        sigset_t empty;
-        sigemptyset(&empty);
-        sigprocmask(SIG_SETMASK, &empty, NULL);
-        setsid();
-        int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        int out = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-        if (in >= 0) {
-            dup2(in, STDIN_FILENO);
-        }
-        if (out >= 0) {
-            dup2(out, STDOUT_FILENO);
-            dup2(out, STDERR_FILENO);
-        }
-        char path[192];
-        snprintf(path, sizeof path, "%s/cgroup.procs", cg);
-        int procs = open(path, O_WRONLY | O_CLOEXEC);
+        char path[CG_PATH_MAX];
+        int procs = open(cg_path(path, app->name, "cgroup.procs"), O_WRONLY | O_CLOEXEC);
         if (procs < 0 || write(procs, "0", 1) != 1) {
             dprintf(2, "apps: cannot enter %s: %s\n", cg, strerror(errno));
             _exit(125);
@@ -949,9 +831,6 @@ static pid_t launch_native(struct app *app)
             dprintf(2, "apps: cannot pass the window descriptors: %s\n", strerror(errno));
             _exit(125);
         }
-        char ready_number[8], request_number[8];
-        snprintf(ready_number, sizeof ready_number, "%d", NATIVE_READY_FD);
-        snprintf(request_number, sizeof request_number, "%d", NATIVE_REQUEST_FD);
         unsetenv("LOCACHY_CONTROL");
         unsetenv("LOCACHY_WAYLAND_DISPLAY");
         unsetenv("WAYLAND_SOCKET");
@@ -963,8 +842,8 @@ static pid_t launch_native(struct app *app)
         setenv("LOCACHY_WINDOW_APP_ID", app->name, 1);
         if (p->floating) setenv("LOCACHY_WINDOW_FLOATING", "1", 1);
         else unsetenv("LOCACHY_WINDOW_FLOATING");
-        setenv("LOCACHY_WINDOW_READY_FD", ready_number, 1);
-        setenv("LOCACHY_REQUEST_FD", request_number, 1);
+        setenv("LOCACHY_WINDOW_READY_FD", FD_TEXT(NATIVE_READY_FD), 1);
+        setenv("LOCACHY_REQUEST_FD", FD_TEXT(NATIVE_REQUEST_FD), 1);
         char page[64];
         char *argv[3] = { (char *)p->binary, NULL, NULL };
         if (p->argument) {
@@ -999,39 +878,10 @@ static pid_t launch_native(struct app *app)
     return pid;
 }
 
-/* A native window started when its program says it has drawn its window. A
- * program that closes the descriptor without that while it still runs has no
- * window to show: it ends. */
-static void native_tick(struct app *app)
-{
-    if (app->ready_fd >= 0) {
-        char byte;
-        ssize_t n = read(app->ready_fd, &byte, 1);
-        if (n >= 0 || (errno != EAGAIN && errno != EINTR)) { /* the byte, EOF, or fatal fd error */
-            close(app->ready_fd);
-            app->ready_fd = -1;
-            if (n > 0) {
-                app->seen_ready = 1;
-                if (app->session_owner >= 0) apps_session_bind(app->session_owner, app->launcher);
-            } else if (app->launcher && strcmp(app->pending, "starting") == 0) {
-                char message[sizeof app->error];
-                snprintf(message, sizeof message, "no window was shown; inspect " APP_RUN "/%.63s.log",
-                         app->name);
-                failure(app, message);
-                native_kill(app);
-            }
-        }
-    }
-    if (strcmp(app->pending, "starting") == 0 && app->seen_ready && app->launcher) {
-        app->pending[0] = '\0';
-        app->deadline = 0;
-    }
-}
-
 void apps_tick(void)
 {
-    conf_watch_drain();
-    run_watch_drain();
+    if (watch_drain(&conf_watch_fd, APP_CONF)) conf_dirty = 1;
+    watch_drain(&run_watch_fd, APP_RUN);
     for (int i = 0; i < count; i++) {
         struct app *app = &apps[i];
         if (app->cancelling) {
@@ -1039,70 +889,56 @@ void apps_tick(void)
              * runs in app_NAME is the stop helper's to end. */
             if (!app->job && !launcher_outside(app)) {
                 app->cancelling = 0;
-                pid_t pid = app->native ? native_job(app, "stop") : launch(app, "stop", 0);
+                pid_t pid = app->native ? native_job(app, "stop") : launch(app, "stop");
                 if (pid < 0) failure(app, "cannot finish cancelling application start");
-                else { app->job = pid; app->job_generation = app->generation; }
+                else begin(app, pid, 0, NULL, 0);
             }
             continue;
         }
         if (app->want_start && display_ready()) {
             app->want_start = 0;
-            pid_t pid = app->native ? launch_native(app) : launch(app, app->target[0] ? "open" : "start", 0);
-            if (!app->native) {
-                app->target[0] = '\0';
-                app->own_tor = 0;
-            }
+            pid_t pid = app->native ? launch_native(app) : launch(app, app->target[0] ? "open" : "start");
             if (pid < 0) {
                 failure(app, app->native ? "cannot start the window's program" : "cannot start container operation");
                 continue;
             }
-            app->launcher = pid;
-            app->launcher_generation = app->generation;
+            begin(app, pid, 1, NULL, 0);
         }
         if (app->native) {
-            native_tick(app);
-            if (strcmp(app->pending, "starting") == 0 && app->launcher == 0 && !app->want_start &&
-                !app->seen_ready) {
-                char message[sizeof app->error];
-                snprintf(message, sizeof message, "the program ended before showing a window; inspect "
-                         APP_RUN "/%.63s.log", app->name);
-                failure(app, message);
-                native_kill(app);
-            }
-            if (strcmp(app->pending, "stopping") == 0 && app->job == 0 && app->launcher == 0 && !populated(app)) {
-                app->pending[0] = '\0';
-                app->deadline = 0;
-            }
-            if (app->deadline > 0 && uptime() >= app->deadline) {
-                char message[sizeof app->error];
-                snprintf(message, sizeof message, "%s timed out; inspect " APP_RUN "/%.63s.log",
-                         app->pending, app->name);
-                int starting = strcmp(app->pending, "starting") == 0;
-                failure(app, message);
-                if (starting) {
-                    native_kill(app); /* no window: nothing of it stays */
+            /* A native window started when its program says it has drawn its
+             * window. A program that closes the descriptor without that while
+             * it still runs has no window to show: it ends. */
+            char byte;
+            ssize_t n = app->ready_fd >= 0 ? read(app->ready_fd, &byte, 1) : -1;
+            if (app->ready_fd >= 0 && (n >= 0 || (errno != EAGAIN && errno != EINTR))) {
+                close(app->ready_fd); /* the byte, EOF, or fatal fd error */
+                app->ready_fd = -1;
+                if (n > 0) {
+                    app->seen_ready = 1;
+                    if (app->session_owner >= 0) apps_session_bind(app->session_owner, app->launcher);
+                } else if (app->launcher && PENDING(app, "starting")) {
+                    failure(app, "no window was shown; inspect " APP_RUN "/%.63s.log", app->name);
+                    cg_write(app, "cgroup.kill", "1");
                 }
             }
-            continue;
+            if (PENDING(app, "starting") && app->seen_ready && app->launcher) set_pending(app, "", 0);
+            if (PENDING(app, "starting") && !app->launcher && !app->want_start && !app->seen_ready) {
+                failure(app, "the program ended before showing a window; inspect " APP_RUN "/%.63s.log", app->name);
+                cg_write(app, "cgroup.kill", "1");
+            }
+        } else {
+            char ready[sizeof APP_RUN + 80];
+            snprintf(ready, sizeof ready, APP_RUN "/%s.ready", app->name);
+            if (PENDING(app, "starting") && access(ready, F_OK) == 0 && populated(app)) set_pending(app, "", 0);
+            if (!app->want_start && PENDING(app, "starting") && !app->launcher && !populated(app)) {
+                failure(app, "application exited before becoming ready");
+            }
         }
-        if (strcmp(app->pending, "starting") == 0 && ready(app) && populated(app)) {
-            app->pending[0] = '\0';
-            app->deadline = 0;
-        }
-        if (!app->want_start && strcmp(app->pending, "starting") == 0 &&
-            app->launcher == 0 && !populated(app)) {
-            failure(app, "application exited before becoming ready");
-        }
-        if (strcmp(app->pending, "stopping") == 0 && app->job == 0 &&
-            app->launcher == 0 && !populated(app)) {
-            app->pending[0] = '\0';
-            app->deadline = 0;
-        }
+        if (PENDING(app, "stopping") && !app->job && !app->launcher && !populated(app)) set_pending(app, "", 0);
         if (app->deadline > 0 && uptime() >= app->deadline) {
-            char message[sizeof app->error];
-            snprintf(message, sizeof message, "%s timed out; inspect " APP_RUN "/%s.log",
-                     app->pending, app->name);
-            failure(app, message);
+            int window = app->native && PENDING(app, "starting"); /* no window: nothing of it stays */
+            failure(app, "%s timed out; inspect " APP_RUN "/%.63s.log", app->pending, app->name);
+            if (window) cg_write(app, "cgroup.kill", "1");
         }
     }
 }
@@ -1181,16 +1017,17 @@ static int app_cgroup_name(const char *name)
 /* Arm the parent first: an app created during the scan will either be found
  * here or queue another notification. cgroup2 makes cgroup.events visible
  * before it reports IN_CREATE for the cgroup. No state is sampled here. */
-static int display_watch_arm(int fd)
+int apps_display_watch_open(void)
 {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC), error = 0;
+    if (fd < 0) return -1;
+    DIR *dir = NULL;
     if (inotify_add_watch(fd, APP_CGROUP_ROOT, IN_ONLYDIR | IN_DONT_FOLLOW |
-                          IN_DELETE_SELF | IN_MOVE_SELF | DISPLAY_CGROUP_CHILDREN) < 0) {
-        return -1;
+                          IN_DELETE_SELF | IN_MOVE_SELF | DISPLAY_CGROUP_CHILDREN) < 0 ||
+        !(dir = opendir(APP_CGROUP_ROOT))) {
+        error = errno;
     }
-    DIR *dir = opendir(APP_CGROUP_ROOT);
-    if (!dir) return -1;
-    int error = 0;
-    for (;;) {
+    while (dir) {
         errno = 0;
         struct dirent *e = readdir(dir);
         if (!e) { error = errno; break; }
@@ -1205,25 +1042,15 @@ static int display_watch_arm(int fd)
             }
             if (!S_ISDIR(st.st_mode)) continue;
         }
-        char path[sizeof APP_CGROUP_ROOT + sizeof apps[0].name + sizeof "/app_/cgroup.events"];
-        snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s/cgroup.events", e->d_name + 4);
-        if (inotify_add_watch(fd, path, IN_MODIFY | IN_DELETE_SELF | IN_MOVE_SELF |
-                              IN_DONT_FOLLOW) < 0 && errno != ENOENT) {
+        char path[CG_PATH_MAX];
+        if (inotify_add_watch(fd, cg_path(path, e->d_name + 4, "cgroup.events"), IN_MODIFY |
+                              IN_DELETE_SELF | IN_MOVE_SELF | IN_DONT_FOLLOW) < 0 && errno != ENOENT) {
             error = errno;
             break;
         }
     }
-    closedir(dir);
-    errno = error;
-    return error ? -1 : 0;
-}
-
-int apps_display_watch_open(void)
-{
-    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (fd < 0) return -1;
-    if (display_watch_arm(fd) == 0) return fd;
-    int error = errno;
+    if (dir) closedir(dir);
+    if (!error) return fd;
     close(fd);
     errno = error;
     return -1;
@@ -1271,27 +1098,14 @@ int apps_display_state(void)
         if (app->want_start || app->job > 0 || app->pending[0]) {
             return APPS_DISPLAY_ACTIVE;
         }
-        int pop = 0, frz = 0;
-        app_cgroup_state(app, &pop, &frz);
-        if (pop) {
-            if (!frz) {
+        if (populated(app)) {
+            if (!frozen(app)) {
                 return APPS_DISPLAY_ACTIVE;
             }
             any_frozen = 1;
         }
     }
     return any_frozen ? APPS_DISPLAY_FROZEN : APPS_DISPLAY_STOPPED;
-}
-
-static const char *state_of_flags(const struct app *app, int pop, int frz)
-{
-    if (app->pending[0]) {
-        return app->pending;
-    }
-    if (app->error[0]) {
-        return "failed";
-    }
-    return pop ? (frz ? "frozen" : "running") : "closed";
 }
 
 void apps_list(char *buf, size_t size)
@@ -1305,13 +1119,16 @@ void apps_list(char *buf, size_t size)
     size_t used = 0;
     for (int i = 0; i < count; i++) {
         struct app *app = &apps[i];
-        int pop = 0, frz = 0;
-        app_cgroup_state(app, &pop, &frz);
-        long long mem = pop ? number(app, "memory.current", NULL) : 0;
-        long long swap = pop ? number(app, "memory.swap.current", NULL) : 0;
-        char row[480];
-        int n = snprintf(row, sizeof row, "%s\t%s\t%lld\t%lld\t%s\n",
-                         app->name, state_of_flags(app, pop, frz), mem, swap, app->error);
+        int pop = populated(app), frz = frozen(app);
+        long long mem = 0, swap = 0; /* 0 when closed or unreadable */
+        char path[CG_PATH_MAX], row[480];
+        if (pop) {
+            base_read_ll(cg_path(path, app->name, "memory.current"), &mem);
+            base_read_ll(cg_path(path, app->name, "memory.swap.current"), &swap);
+        }
+        int n = snprintf(row, sizeof row, "%s\t%s\t%lld\t%lld\t%s\n", app->name,
+                         app->pending[0] ? app->pending : app->error[0] ? "failed" :
+                         pop ? (frz ? "frozen" : "running") : "closed", mem, swap, app->error);
         if (n < 0 || (size_t)n >= sizeof row || (size_t)n >= size - used) {
             break;
         }
@@ -1320,88 +1137,54 @@ void apps_list(char *buf, size_t size)
     }
 }
 
-static pid_t launch(struct app *app, const char *action, int in_app)
+/* locachy-app ACTION [--own-tor] NAME [TARGET] (target: open; --own-tor: open
+ * and start) outside app_NAME. Its target and own Tor are passed on: process 1
+ * forgets them. */
+static pid_t launch(struct app *app, const char *action)
 {
-    char log_path[192], cg[160];
-    snprintf(log_path, sizeof log_path, APP_RUN "/%s.log", app->name);
-    snprintf(cg, sizeof cg, APP_CGROUP_ROOT "/app_%.63s", app->name);
-    if (in_app && mkdir(cg, 0755) != 0 && errno != EEXIST) {
-        return -1;
-    }
-    pid_t pid = fork();
+    pid_t pid = fork_logged(app, 0);
     if (pid != 0) {
+        app->target[0] = '\0';
+        app->own_tor = 0;
         return pid;
     }
-    sigset_t empty;
-    sigemptyset(&empty);
-    sigprocmask(SIG_SETMASK, &empty, NULL);
-    setsid();
     unsetenv("LOCACHY_CONTROL");
-    int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    int out = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (in >= 0) {
-        dup2(in, STDIN_FILENO);
-    }
-    if (out >= 0) {
-        dup2(out, STDOUT_FILENO);
-        dup2(out, STDERR_FILENO);
-    }
-    if (in_app) {
-        char path[192];
-        snprintf(path, sizeof path, "%s/cgroup.procs", cg);
-        int fd = open(path, O_WRONLY | O_CLOEXEC);
-        if (fd < 0 || write(fd, "0", 1) != 1) {
-            dprintf(2, "apps: cannot enter %s: %s\n", cg, strerror(errno));
-            _exit(125);
-        }
-        close(fd);
-    }
     setenv("LOCACHY_WAYLAND_DISPLAY", "locachy-0", 1);
-    if (strcmp(action, "open") == 0) {
-        if (app->own_tor) {
-            execl(APP_TOOL, "locachy-app", action, "--own-tor", app->name, app->target, (char *)NULL);
-        } else {
-            execl(APP_TOOL, "locachy-app", action, app->name, app->target, (char *)NULL);
-        }
-    } else if (strcmp(action, "start") == 0 && app->own_tor) {
-        execl(APP_TOOL, "locachy-app", action, "--own-tor", app->name, (char *)NULL);
-    } else {
-        execl(APP_TOOL, "locachy-app", action, app->name, (char *)NULL);
-    }
+    int opening = strcmp(action, "open") == 0, n = 2;
+    char *argv[6] = { "locachy-app", (char *)action };
+    if (app->own_tor && (opening || strcmp(action, "start") == 0)) argv[n++] = "--own-tor";
+    argv[n++] = app->name;
+    if (opening) argv[n++] = app->target;
+    execv(APP_TOOL, argv);
     dprintf(2, "apps: exec %s: %s\n", APP_TOOL, strerror(errno));
     _exit(127);
 }
 
-static int show_window(const struct app *app, char *why, size_t size)
+/* app's window to the front, through the window control (why: its answer).
+ * running: app runs either way, and why says the window was not raised (0). */
+static int show_window(const struct app *app, int running, char *why, size_t size)
 {
     struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = APP_WINDOW_CONTROL };
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0) {
-        if (fd >= 0) {
-            close(fd);
-        }
-        snprintf(why, size, "the shared display's window control (labwc-control) is not running");
-        return -1;
-    }
     char message[128];
+    int r = -1, fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     /* A native window's app id is its name; it has no tray to ask instead. */
     int n = snprintf(message, sizeof message, "%s %s", app->native ? "raise" : "show", app->name);
-    if (send(fd, message, (size_t)n, MSG_NOSIGNAL) != n) {
-        close(fd);
-        snprintf(why, size, "cannot send window request");
-        return -1;
-    }
     struct pollfd wait = { .fd = fd, .events = POLLIN };
-    int r = poll(&wait, 1, 150);
-    ssize_t got = r > 0 ? recv(fd, message, sizeof message - 1, MSG_DONTWAIT) : -1;
-    close(fd);
-    if (got <= 0) {
-        snprintf(why, size, "window control timed out");
-        return -1;
+    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0) {
+        answer(why, size, -1, "the shared display's window control (labwc-control) is not running");
+    } else if (send(fd, message, (size_t)n, MSG_NOSIGNAL) != n) {
+        answer(why, size, -1, "cannot send window request");
+    } else if (poll(&wait, 1, 150) <= 0 || (n = (int)recv(fd, message, sizeof message - 1, MSG_DONTWAIT)) <= 0) {
+        answer(why, size, -1, "window control timed out");
+    } else {
+        message[n] = '\0';
+        r = answer(why, size, strncmp(message, "ok ", 3) == 0 ? 0 : -1, "%s", message);
     }
-    message[got] = '\0';
-    snprintf(why, size, "%s", message);
-    return strncmp(message, "ok ", 3) == 0 ? 0 : -1;
+    if (fd >= 0) close(fd);
+    if (r == 0 || !running) return r;
+    char reason[160];
+    snprintf(reason, sizeof reason, "%s", strncmp(why, "error ", 6) == 0 ? why + 6 : why);
+    return answer(why, size, 0, "running; its window was not raised: %s", reason);
 }
 
 /* A job of a native window, outside its cgroup and outside process 1: its
@@ -1410,23 +1193,10 @@ static int show_window(const struct app *app, char *why, size_t size)
  * the clipboard saved, asked to end, then everything of it ended. */
 static pid_t native_job(struct app *app, const char *action)
 {
-    char log_path[192], cg[160], path[200];
-    snprintf(log_path, sizeof log_path, APP_RUN "/%s.log", app->name);
-    snprintf(cg, sizeof cg, APP_CGROUP_ROOT "/app_%.63s", app->name);
-    pid_t pid = fork();
+    char path[CG_PATH_MAX];
+    pid_t pid = fork_logged(app, 0);
     if (pid != 0) {
         return pid;
-    }
-    sigset_t empty;
-    sigemptyset(&empty);
-    sigprocmask(SIG_SETMASK, &empty, NULL);
-    setsid();
-    int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    int out = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (in >= 0) dup2(in, STDIN_FILENO);
-    if (out >= 0) {
-        dup2(out, STDOUT_FILENO);
-        dup2(out, STDERR_FILENO);
     }
     setenv("XDG_RUNTIME_DIR", APP_WAYLAND_RUNTIME, 1); /* the clipboard's guard socket */
     if (strcmp(action, "freeze") == 0) {
@@ -1434,11 +1204,10 @@ static pid_t native_job(struct app *app, const char *action)
             dprintf(2, "apps: %s: the clipboard service is not installed; not frozen\n", app->name);
             _exit(1);
         }
-        execl(APP_CLIPBOARD, "clipboard", "freeze", cg, (char *)NULL);
+        execl(APP_CLIPBOARD, "clipboard", "freeze", cg_path(path, app->name, NULL), (char *)NULL);
         _exit(127);
     }
-    snprintf(path, sizeof path, "%s/cgroup.freeze", cg);
-    write_value(path, "0");
+    cg_write(app, "cgroup.freeze", "0");
     if (access(APP_CLIPBOARD, X_OK) == 0) {
         pid_t sync = fork();
         if (sync == 0) {
@@ -1451,8 +1220,7 @@ static pid_t native_job(struct app *app, const char *action)
         }
     }
     /* Its own processes only: those the kernel lists in its cgroup. */
-    snprintf(path, sizeof path, "%s/cgroup.procs", cg);
-    FILE *procs = fopen(path, "re");
+    FILE *procs = fopen(cg_path(path, app->name, "cgroup.procs"), "re");
     long member;
     while (procs && fscanf(procs, "%ld", &member) == 1) {
         if (member > 1) kill((pid_t)member, SIGTERM);
@@ -1461,8 +1229,7 @@ static pid_t native_job(struct app *app, const char *action)
     for (int i = 0; i < 300 && populated(app); i++) {
         usleep(10000);
     }
-    snprintf(path, sizeof path, "%s/cgroup.kill", cg);
-    write_value(path, "1");
+    cg_write(app, "cgroup.kill", "1");
     for (int i = 0; i < 100 && populated(app); i++) {
         usleep(10000);
     }
@@ -1471,110 +1238,57 @@ static pid_t native_job(struct app *app, const char *action)
 
 static int native_action(struct app *app, const char *action, char *why, size_t size)
 {
-    char path[192];
-    int pop = 0, frz = 0;
-    app_cgroup_state(app, &pop, &frz);
-    int exists = pop || app->launcher;
+    char path[CG_PATH_MAX];
+    int frz = frozen(app), exists = populated(app) || app->launcher;
     if (strcmp(action, "open") == 0 || strcmp(action, "show") == 0 || strcmp(action, "resume") == 0) {
-        if (app->pending[0] || app->cancelling) {
-            snprintf(why, size, "window operation still in progress");
-            return -1;
-        }
+        if (app->pending[0] || app->cancelling) return answer(why, size, -1, "window operation still in progress");
         if (exists) {
-            if (frz) {
-                app_thaw(app);
+            if (frz) native_thaw(app);
+            if (strcmp(action, "resume") != 0) return show_window(app, 1, why, size);
+            int thawing = is_real_cgroup2() && frozen(app);
+            if (is_real_cgroup2() && (thawing || !populated(app))) {
+                return answer(why, size, -1, thawing ? "window failed to thaw" : "window exited while resuming");
             }
-            if (strcmp(action, "resume") == 0) {
-                if (is_real_cgroup2()) {
-                    int now_pop = 0, now_frz = 0;
-                    app_cgroup_state(app, &now_pop, &now_frz);
-                    if (now_frz || !now_pop) {
-                        snprintf(why, size, now_frz ? "window failed to thaw" : "window exited while resuming");
-                        return -1;
-                    }
-                }
-                snprintf(why, size, "resume accepted");
-                return 0;
-            }
-            if (show_window(app, why, size) != 0) {
-                char reason[160];
-                snprintf(reason, sizeof reason, "%s", strncmp(why, "error ", 6) == 0 ? why + 6 : why);
-                snprintf(why, size, "running; its window was not raised: %s", reason);
-            }
-            return 0;
+            return answer(why, size, 0, "resume accepted");
         }
-        if (strcmp(action, "open") != 0) {
-            snprintf(why, size, "window is closed");
-            return -1;
-        }
+        if (strcmp(action, "open") != 0) return answer(why, size, -1, "window is closed");
         action = "start";
     }
     if (strcmp(action, "start") == 0) {
         if (app->want_start || app->job || app->pending[0] || exists) {
-            snprintf(why, size, exists ? "already running" : "window operation still in progress");
-            return exists ? 0 : -1;
+            return answer(why, size, exists ? 0 : -1, exists ? "already running" : "window operation still in progress");
         }
         app->generation++;
         app->error[0] = '\0';
-        snprintf(app->pending, sizeof app->pending, "starting");
-        if (!display_ready()) {
-            app->want_start = 1;
-            app->deadline = uptime() + 25;
-            snprintf(why, size, "start accepted");
-            return 0;
-        }
+        if (!display_ready()) return start_later(app, why, size);
         pid_t pid = launch_native(app);
-        if (pid < 0) {
-            app->pending[0] = '\0';
-            snprintf(why, size, "cannot start the window's program: %s", strerror(errno));
-            return -1;
-        }
-        app->launcher = pid;
-        app->launcher_generation = app->generation;
-        app->deadline = uptime() + 20;
-        snprintf(why, size, "start accepted");
-        return 0;
+        if (pid < 0) return answer(why, size, -1, "cannot start the window's program: %s", strerror(errno));
+        begin(app, pid, 1, "starting", 20);
+        return answer(why, size, 0, "start accepted");
     }
     if (strcmp(action, "freeze") != 0 && strcmp(action, "stop") != 0) {
-        snprintf(why, size, "unknown window action");
-        return -1;
+        return answer(why, size, -1, "unknown window action");
     }
     int stopping = strcmp(action, "stop") == 0;
     /* A window's program enters its cgroup before it runs: a stop while it
      * starts stops it as one that runs (native_job). */
-    if (stopping && (app->want_start || strcmp(app->pending, "starting") == 0)) {
+    if (stopping && (app->want_start || PENDING(app, "starting"))) {
         app->want_start = 0;
-        app->pending[0] = '\0';
-        app->deadline = 0;
+        set_pending(app, "", 0);
     } else if (app->job || app->pending[0]) {
-        snprintf(why, size, strcmp(app->pending, "stopping") == 0 && stopping ?
-                 "stop already in progress" : "window operation still in progress");
-        return strcmp(app->pending, "stopping") == 0 && stopping ? 0 : -1;
+        int again = stopping && PENDING(app, "stopping");
+        return answer(why, size, again ? 0 : -1, again ? "stop already in progress" : "window operation still in progress");
     }
     if (!exists) {
         app->error[0] = '\0'; /* stopping a failed one: home forgets it */
-        snprintf(why, size, "already closed");
-        return 0;
+        return answer(why, size, 0, "already closed");
     }
-    if (!stopping && frozen(app)) {
-        snprintf(why, size, "already frozen");
-        return 0;
-    }
-    if (stopping || !strcmp(action, "freeze")) {
-        snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s", app->name);
-        apps_sessions_revoke(path);
-    }
+    if (!stopping && frozen(app)) return answer(why, size, 0, "already frozen");
+    apps_sessions_revoke(cg_path(path, app->name, NULL));
     pid_t pid = native_job(app, action);
-    if (pid < 0) {
-        snprintf(why, size, "cannot start window operation: %s", strerror(errno));
-        return -1;
-    }
-        app->job = pid;
-        app->job_generation = app->generation;
-    snprintf(app->pending, sizeof app->pending, "%s", stopping ? "stopping" : "freezing");
-    app->deadline = uptime() + 12;
-    snprintf(why, size, "%s accepted", action);
-    return 0;
+    if (pid < 0) return answer(why, size, -1, "cannot start window operation: %s", strerror(errno));
+    begin(app, pid, 0, stopping ? "stopping" : "freezing", 12);
+    return answer(why, size, 0, "%s accepted", action);
 }
 
 static int native_valid_target(const struct native_program *p, const char *target, char *why, size_t size)
@@ -1582,59 +1296,31 @@ static int native_valid_target(const struct native_program *p, const char *targe
     size_t len = strlen(target);
     struct stat st;
     for (const char *c = target; *c; c++) {
-        if ((unsigned char)*c < 32 || *c == 127) {
-            snprintf(why, size, "invalid target");
-            return 0;
-        }
+        if ((unsigned char)*c < 32 || *c == 127) return answer(why, size, 0, "invalid target");
     }
-    if (len >= sizeof apps[0].target) {
-        snprintf(why, size, "target too long");
-        return 0;
-    }
-    if (!len) {
-        return 1;
-    }
-    switch (p->target) {
-    case TARGET_PAGE:
+    if (len >= sizeof apps[0].target) return answer(why, size, 0, "target too long");
+    if (!len) return 1;
+    if (p->target == TARGET_PAGE) {
         for (size_t i = 0; i < sizeof settings_pages / sizeof *settings_pages; i++) {
             if (strcmp(target, settings_pages[i]) == 0) return 1;
         }
-        snprintf(why, size, "unknown settings page");
-        return 0;
-    case TARGET_FILE:
-        if (target[0] != '/') {
-            snprintf(why, size, "%s cannot open %.200s", p->program, target);
-            return 0;
-        }
-        if (stat(target, &st) == 0) {
-            if (S_ISREG(st.st_mode) || (strcmp(p->program, "view") == 0 && S_ISDIR(st.st_mode))) {
-                return 1;
-            }
-            snprintf(why, size, "%s cannot open %.200s", p->program, target);
-            return 0;
-        }
-        if (errno == ENOENT && strcmp(p->program, "edit") == 0 && target[len - 1] != '/') {
-            char parent[1024];
-            snprintf(parent, sizeof parent, "%s", target);
-            char *slash = strrchr(parent, '/');
-            if (slash && slash == parent) parent[1] = '\0';
-            else if (slash) *slash = '\0';
-            if (stat(parent, &st) == 0 && S_ISDIR(st.st_mode)) {
-                return 1;
-            }
-        }
-        snprintf(why, size, "%s cannot open %.200s", p->program, target);
-        return 0;
-    case TARGET_FOLDER:
-        if (target[0] != '/' || stat(target, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            snprintf(why, size, "%s cannot open %.200s", p->program, target);
-            return 0;
-        }
-        return 1;
-    default:
-        snprintf(why, size, "%s takes no target", p->program);
-        return 0;
+        return answer(why, size, 0, "unknown settings page");
     }
+    if (p->target == TARGET_NONE) return answer(why, size, 0, "%s takes no target", p->program);
+    /* A file (view: also a folder) or a folder that is there; edit: also a
+     * new file in a folder that is. */
+    int ok = 0;
+    if (target[0] == '/' && stat(target, &st) == 0) {
+        ok = S_ISDIR(st.st_mode) ? p->target == TARGET_FOLDER || strcmp(p->program, "view") == 0
+                                 : S_ISREG(st.st_mode) && p->target == TARGET_FILE;
+    } else if (target[0] == '/' && errno == ENOENT && strcmp(p->program, "edit") == 0 && target[len - 1] != '/') {
+        char parent[1024];
+        snprintf(parent, sizeof parent, "%s", target);
+        char *slash = strrchr(parent, '/');
+        *(slash == parent ? slash + 1 : slash) = '\0';
+        ok = stat(parent, &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    return ok ? 1 : answer(why, size, 0, "%s cannot open %.200s", p->program, target);
 }
 
 /* A host program as a window of its own on the shared display (the top
@@ -1647,13 +1333,8 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
     for (size_t i = 0; i < sizeof natives / sizeof *natives; i++) {
         if (strcmp(program, natives[i].program) == 0) p = &natives[i];
     }
-    if (!p) {
-        snprintf(why, size, "no such window program");
-        return -1;
-    }
-    if (!native_valid_target(p, target, why, size)) {
-        return -1;
-    }
+    if (!p) return answer(why, size, -1, "no such window program");
+    if (!native_valid_target(p, target, why, size)) return -1;
     discover();
     int windows = 0;
     struct app *app = NULL;
@@ -1668,64 +1349,47 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
         if (p->floating) {
             /* A centered overlay is already on top: a second shortcut toggles it closed. */
             if (app->launcher != 0 && app->request_fd >= 0 && write(app->request_fd, "close\n", 6) == 6) {
-                snprintf(why, size, "%s closed", p->program);
-                return 0;
+                return answer(why, size, 0, "%s closed", p->program);
             }
             return native_action(app, "stop", why, size);
         }
         if (target[0] && p->target == TARGET_PAGE) {
-            if (app->launcher == 0 || app->request_fd < 0) {
-                snprintf(why, size, "%s is still starting", p->program);
-                return -1;
-            }
+            if (app->launcher == 0 || app->request_fd < 0) return answer(why, size, -1, "%s is still starting", p->program);
             char line[64];
             int n = snprintf(line, sizeof line, "page %s\n", target);
             if (write(app->request_fd, line, (size_t)n) != n) {
-                snprintf(why, size, "%s does not take requests now: %s", p->program, strerror(errno));
-                return -1;
+                return answer(why, size, -1, "%s does not take requests now: %s", p->program, strerror(errno));
             }
         }
         return apps_action("open", app->name, why, size);
     }
-    if (windows >= MAX_NATIVE || count == MAX_APPS) {
-        snprintf(why, size, "too many windows are open");
-        return -1;
-    }
+    if (windows >= MAX_NATIVE || count == MAX_APPS) return answer(why, size, -1, "too many windows are open");
     /* A name no container and no window has: its log, cgroup and app id. */
-    char name[64], path[256];
+    char name[64], path[256], events[CG_PATH_MAX];
     struct stat st;
     for (int n = 1;; n++) {
-        if (n > 999) {
-            snprintf(why, size, "no free window name");
-            return -1;
-        }
+        if (n > 999) return answer(why, size, -1, "no free window name");
         snprintf(name, sizeof name, "window-%s-%d", p->program, n);
         snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, name);
         if (lookup(name) || stat(path, &st) == 0) continue;
-        struct app probe = { 0 };
-        snprintf(probe.name, sizeof probe.name, "%s", name);
-        if (!populated(&probe)) break;
+        if (!cgroup_populated(cg_path(events, name, "cgroup.events"))) break;
     }
     app = &apps[count++];
-    memset(app, 0, sizeof *app);
+    *app = (struct app){ .native = p, .ready_fd = -1, .request_fd = -1, .session_owner = -1 };
     snprintf(app->name, sizeof app->name, "%s", name);
     snprintf(app->target, sizeof app->target, "%s", target);
-    app->native = p;
-    app->ready_fd = app->request_fd = -1;
-    app->session_owner = -1;
     /* Not through apps_action: its look would forget an entry not started. */
     if (native_action(app, "start", why, size) != 0) {
         return -1; /* forgotten at the next look: nothing of it runs */
     }
-    snprintf(why, size, "%s window %s accepted", p->program, app->name);
-    return 0;
+    return answer(why, size, 0, "%s window %s accepted", p->program, app->name);
 }
 
 int apps_stop_program(const char *program)
 {
     if (!program || !program[0]) return 0;
     discover();
-    int active = 0;
+    int left = 0;
     for (int i = 0; i < count; i++) {
         struct app *app = &apps[i];
         if (!app->native || strcmp(app->native->program, program) != 0) continue;
@@ -1735,11 +1399,9 @@ int apps_stop_program(const char *program)
         } else if (strcmp(why, "already closed") != 0 && strcmp(why, "stop already in progress") != 0) {
             say("apps: stop %s (%s): %s", program, app->name, why);
         }
-        if (app->want_start || app->launcher || app->job || app->pending[0] || populated(app)) {
-            active = 1;
-        }
+        left |= active(app);
     }
-    return active;
+    return left;
 }
 
 int apps_program_active(const char *program)
@@ -1748,12 +1410,22 @@ int apps_program_active(const char *program)
     discover();
     for (int i = 0; i < count; i++) {
         struct app *app = &apps[i];
-        if (!app->native || strcmp(app->native->program, program) != 0) continue;
-        if (app->want_start || app->launcher || app->job || app->pending[0] || populated(app)) {
-            return 1;
-        }
+        if (app->native && strcmp(app->native->program, program) == 0 && active(app)) return 1;
     }
     return 0;
+}
+
+/* A frozen container goes on through locachy-app resume, the one resume there
+ * is: it stops the memory going out to swap, thaws the cgroup, and continues
+ * a VM it paused over QMP (vm-paused). An asynchronous job, as every container
+ * operation: its failure is the container's error for home to show. */
+static int container_resume(struct app *app, char *why, size_t size)
+{
+    pid_t pid = launch(app, "resume");
+    if (pid < 0) return answer(why, size, -1, "cannot start container operation: %s", strerror(errno));
+    begin(app, pid, 0, "starting", 8);
+    app->error[0] = '\0';
+    return answer(why, size, 0, "resume accepted");
 }
 
 int apps_action(const char *action, const char *name, char *why, size_t size)
@@ -1767,166 +1439,65 @@ int apps_action(const char *action, const char *name, char *why, size_t size)
         own_tor = 1;
     }
     discover();
-    struct app *app = valid_name(name) ? lookup(name) : NULL;
-    if (!app) {
-        snprintf(why, size, "unknown container");
-        return -1;
+    struct app *app = lookup(name);
+    if (!app) return answer(why, size, -1, "unknown container");
+    if (app->native) return own_tor ? answer(why, size, -1, "unknown window action") : native_action(app, action, why, size);
+    int opening = strcmp(action, "open") == 0, showing = strcmp(action, "show") == 0;
+    if ((opening || showing) && (app->job || app->cancelling || (app->pending[0] && !PENDING(app, "starting")))) {
+        return answer(why, size, -1, "container operation still in progress");
     }
-    if (app->native) {
-        if (own_tor) {
-            snprintf(why, size, "unknown window action");
-            return -1;
+    if (opening && PENDING(app, "starting")) return answer(why, size, 0, "open accepted");
+    int exists = populated(app);
+    if (opening || showing) {
+        if (exists) {
+            /* The display comes to the front either way (open: say what happened). */
+            if (frozen(app) && container_resume(app, why, size) != 0) return -1;
+            return show_window(app, opening, why, size);
         }
-        return native_action(app, action, why, size);
-    }
-    if (strcmp(action, "open") == 0 || strcmp(action, "show") == 0) {
-        if (app->job || app->cancelling || (app->pending[0] && strcmp(app->pending, "starting"))) {
-            snprintf(why, size, "container operation still in progress");
-            return -1;
-        }
-    }
-    if (strcmp(action, "open") == 0) {
-        if (!strcmp(app->pending, "starting")) {
-            snprintf(why, size, "open accepted");
-            return 0;
-        }
-        int pop = 0, frz = 0;
-        app_cgroup_state(app, &pop, &frz);
-        if (pop) {
-            if (frz) {
-                app_thaw(app);
-            }
-            /* The display comes to the front either way; say what happened. */
-            if (show_window(app, why, size) != 0) {
-                char reason[160];
-                snprintf(reason, sizeof reason, "%s", strncmp(why, "error ", 6) == 0 ? why + 6 : why);
-                snprintf(why, size, "running; its window was not raised: %s", reason);
-            }
-            return 0;
-        }
-        if (strcmp(app->pending, "starting") == 0) {
-            snprintf(why, size, "open accepted");
-            return 0;
-        }
+        if (showing) return answer(why, size, -1, "container is closed");
         action = "start";
     }
-    if (strcmp(action, "show") == 0) {
-        int pop = 0, frz = 0;
-        app_cgroup_state(app, &pop, &frz);
-        if (!pop) {
-            snprintf(why, size, "container is closed");
-            return -1;
-        }
-        if (frz) {
-            app_thaw(app);
-        }
-        return show_window(app, why, size);
+    int stopping = strcmp(action, "stop") == 0, freezing = strcmp(action, "freeze") == 0;
+    int starting = strcmp(action, "start") == 0, resuming = strcmp(action, "resume") == 0;
+    if (!starting && !resuming && !freezing && !stopping) return answer(why, size, -1, "unknown container action");
+    int busy = app->want_start || app->job || app->pending[0] || (app->launcher > 0 && !exists);
+    if (stopping && busy) {
+        if (PENDING(app, "stopping")) return answer(why, size, 0, "stop already in progress");
+        if (cancel_pending(app)) return answer(why, size, 0, "stop accepted");
+    } else if (busy) {
+        return answer(why, size, -1, "container operation still in progress");
     }
-    if (strcmp(action, "start") != 0 && strcmp(action, "resume") != 0 &&
-        strcmp(action, "freeze") != 0 && strcmp(action, "stop") != 0) {
-        snprintf(why, size, "unknown container action");
-        return -1;
+    if (starting && exists) {
+        starting = 0;
+        resuming = 1;
     }
-    int exists = 0, frz = 0;
-    app_cgroup_state(app, &exists, &frz);
-    int outside = app->launcher > 0 && !exists;
-    if (strcmp(action, "stop") == 0 && (app->want_start || app->job || app->pending[0] || outside)) {
-        if (strcmp(app->pending, "stopping") == 0) {
-            snprintf(why, size, "stop already in progress");
-            return 0;
-        }
-        if (cancel_pending(app)) {
-            snprintf(why, size, "stop accepted");
-            return 0;
-        }
-    } else if (app->want_start || app->job || app->pending[0] || outside) {
-        snprintf(why, size, "container operation still in progress");
-        return -1;
+    if (resuming) {
+        return exists ? container_resume(app, why, size) : answer(why, size, -1, "container is not running");
     }
-    if (strcmp(action, "start") == 0 && exists) {
-        action = "resume";
-        own_tor = 0;
+    if ((stopping || freezing) && !exists) {
+        if (stopping) app->error[0] = '\0';
+        return answer(why, size, 0, "already closed");
     }
-    if (strcmp(action, "resume") == 0) {
-        if (!exists) {
-            snprintf(why, size, "container is not running");
-            return -1;
-        }
-        /* Fast path on real cgroup2: thaw directly without spawning locachy-app,
-         * but report success only after verifying !frozen && populated. If that
-         * check fails (e.g. still frozen or exited), fall through to locachy-app
-         * resume so the asynchronous job reports the exact error. On non-cgroup2
-         * test fixtures, always delegate to APP_TOOL. */
-        if (is_real_cgroup2()) {
-            if (frz) {
-                app_thaw(app);
-            }
-            int now_pop = 0, now_frz = 0;
-            app_cgroup_state(app, &now_pop, &now_frz);
-            if (!now_frz && now_pop) {
-                app->error[0] = '\0';
-                snprintf(why, size, "resume accepted");
-                return 0;
-            }
-        }
-    }
-    if ((strcmp(action, "stop") == 0 || strcmp(action, "freeze") == 0) && !exists) {
-        if (strcmp(action, "stop") == 0) {
-            app->error[0] = '\0';
-        }
-        snprintf(why, size, "already closed");
-        return 0;
-    }
-    char marker[192];
-    if (strcmp(action, "start") == 0) {
+    char path[sizeof APP_RUN + CG_PATH_MAX];
+    if (starting) {
         app->generation++;
         app->own_tor = own_tor;
-        snprintf(marker, sizeof marker, APP_RUN "/%s.ready", app->name);
-        unlink(marker);
-        snprintf(marker, sizeof marker, APP_RUN "/%s.log", app->name);
-        int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            close(fd);
-        }
-        if (!display_ready()) {
-            app->want_start = 1;
-            app->error[0] = '\0';
-            snprintf(app->pending, sizeof app->pending, "starting");
-            app->deadline = uptime() + 25;
-            snprintf(why, size, "start accepted");
-            return 0;
-        }
+        snprintf(path, sizeof path, APP_RUN "/%s.ready", app->name);
+        unlink(path);
+        snprintf(path, sizeof path, APP_RUN "/%s.log", app->name);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+        if (!display_ready()) return start_later(app, why, size);
     }
-    int starting = strcmp(action, "start") == 0;
     /* The script holds its start lock before entering the application cgroup. */
-    if (strcmp(action, "stop") == 0 || strcmp(action, "freeze") == 0) {
-        char path[192];
-        snprintf(path, sizeof path, APP_CGROUP_ROOT "/app_%.63s", app->name);
-        apps_sessions_revoke(path);
-    }
-    pid_t pid = launch(app, action, 0);
-    app->own_tor = 0;
-    if (pid < 0) {
-        snprintf(why, size, "cannot start container operation: %s", strerror(errno));
-        return -1;
-    }
-    if (starting) {
-        app->launcher = pid;
-        app->launcher_generation = app->generation;
-    } else {
-        app->job = pid;
-        app->job_generation = app->generation;
-    }
-    app->error[0] = '\0';
-    snprintf(app->pending, sizeof app->pending, "%s", starting ? "starting" :
-             strcmp(action, "stop") == 0 ? "stopping" :
-             strcmp(action, "freeze") == 0 ? "freezing" : "starting");
+    if (stopping || freezing) apps_sessions_revoke(cg_path(path, app->name, NULL));
+    pid_t pid = launch(app, action);
+    if (pid < 0) return answer(why, size, -1, "cannot start container operation: %s", strerror(errno));
     /* Clipboard sync/check (2.5 s each), freezer transition and cancellation
      * need their own bounded time before the asynchronous helper is judged. */
-    app->deadline = uptime() + (starting ? 20 :
-        (strcmp(action, "freeze") == 0 || strcmp(action, "stop") == 0) ? 12 : 8);
-    snprintf(why, size, "%s accepted", action);
-    return 0;
+    begin(app, pid, starting, starting ? "starting" : stopping ? "stopping" : "freezing", starting ? 20 : 12);
+    app->error[0] = '\0';
+    return answer(why, size, 0, "%s accepted", action);
 }
 
 /* Open target (a path or URL) in container name (locachy-app open): in it
@@ -1934,62 +1505,32 @@ int apps_action(const char *action, const char *name, char *why, size_t size)
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 {
     discover();
-    struct app *app = valid_name(name) ? lookup(name) : NULL;
+    struct app *app = lookup(name);
     if (!app || app->native) { /* a window opens files through window PROGRAM TARGET */
-        snprintf(why, size, "unknown container");
-        return -1;
+        return answer(why, size, -1, "unknown container");
     }
     if (!target[0] || strlen(target) >= sizeof app->target || strchr(target, '\n')) {
-        snprintf(why, size, "cannot open that");
-        return -1;
+        return answer(why, size, -1, "cannot open that");
     }
     if (app->want_start || app->job || app->pending[0] || launcher_outside(app)) {
-        snprintf(why, size, "container operation still in progress");
-        return -1;
+        return answer(why, size, -1, "container operation still in progress");
     }
     snprintf(app->target, sizeof app->target, "%s", target);
     app->error[0] = '\0';
-    if (populated(app)) {
-        app->own_tor = 0;
-        pid_t pid = launch(app, "open", 0); /* quick: it hands target on and ends */
-        app->target[0] = '\0';
-        if (pid < 0) {
-            snprintf(why, size, "cannot start container operation: %s", strerror(errno));
-            return -1;
-        }
-        app->job = pid;
-        app->job_generation = app->generation;
-        snprintf(app->pending, sizeof app->pending, "opening");
-        app->deadline = uptime() + 8;
-        if (show_window(app, why, size) != 0) {
-            snprintf(why, size, "opening in %s", app->name);
-        }
-        return 0;
+    int running = populated(app);
+    app->own_tor = running ? 0 : own_tor;
+    if (!running) {
+        char marker[sizeof APP_RUN + 80];
+        app->generation++;
+        snprintf(marker, sizeof marker, APP_RUN "/%s.ready", app->name);
+        unlink(marker);
+        if (!display_ready()) return start_later(app, why, size); /* apps_tick launches it, with target */
     }
-    app->generation++;
-    app->own_tor = own_tor;
-    char marker[192];
-    snprintf(marker, sizeof marker, APP_RUN "/%s.ready", app->name);
-    unlink(marker);
-    snprintf(app->pending, sizeof app->pending, "starting");
-    if (!display_ready()) {
-        app->want_start = 1; /* apps_tick launches it, with target */
-        app->deadline = uptime() + 25;
-        snprintf(why, size, "start accepted");
-        return 0;
-    }
-    pid_t pid = launch(app, "open", 0);
-    app->target[0] = '\0';
-    app->own_tor = 0;
-    if (pid < 0) {
-        app->pending[0] = '\0';
-        snprintf(why, size, "cannot start container operation: %s", strerror(errno));
-        return -1;
-    }
-    app->launcher = pid;
-    app->launcher_generation = app->generation;
-    app->deadline = uptime() + 20;
-    snprintf(why, size, "start accepted");
+    pid_t pid = launch(app, "open"); /* running: quick, it hands target on and ends */
+    if (pid < 0) return answer(why, size, -1, "cannot start container operation: %s", strerror(errno));
+    begin(app, pid, !running, running ? "opening" : "starting", running ? 8 : 20);
+    if (!running) return answer(why, size, 0, "start accepted");
+    if (show_window(app, 0, why, size) != 0) answer(why, size, 0, "opening in %s", app->name);
     return 0;
 }
 
@@ -1998,43 +1539,39 @@ int apps_open(const char *name, const char *target, char *why, size_t size)
     return apps_open_mode(name, target, 0, why, size);
 }
 
-/* Why locachy-app ended: the last line of its log, when it is one of its own
- * ("locachy-app: REASON", as die writes it before exiting), into out; a line
- * the program wrote after it says nothing about the start. Only the end of
- * the log is read. Returns 1 if there was such a line. */
-static int launcher_reason(const struct app *app, char *out, size_t size)
+/* A container's helper (launcher: its start) ended with code: its error is
+ * why locachy-app ended, the last line of its log when that is one of its own
+ * ("locachy-app: REASON", as die writes it before exiting; a line the program
+ * wrote after it says nothing about the start; only the end of the log is
+ * read), else the status. */
+static void container_failure(struct app *app, int launcher, int code)
 {
     static const char prefix[] = "locachy-app: ";
-    char path[192], text[2048];
+    char path[sizeof APP_RUN + 80], text[2048], *line = NULL;
     snprintf(path, sizeof path, APP_RUN "/%s.log", app->name);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        return 0;
-    }
     struct stat st;
-    off_t from = fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof text - 1 ?
+    off_t from = fd >= 0 && fstat(fd, &st) == 0 && st.st_size > (off_t)sizeof text - 1 ?
                  st.st_size - (off_t)(sizeof text - 1) : 0;
-    ssize_t n = pread(fd, text, sizeof text - 1, from);
-    close(fd);
-    if (n <= 0) {
-        return 0;
-    }
-    text[n] = '\0';
-    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) {
-        text[--n] = '\0';
-    }
-    char *line = strrchr(text, '\n');
-    line = line ? line + 1 : (from == 0 ? text : NULL); /* a cut first line is no line */
-    if (!line || strncmp(line, prefix, sizeof prefix - 1) != 0 || !line[sizeof prefix - 1]) {
-        return 0;
-    }
-    snprintf(out, size, "%s", line + sizeof prefix - 1);
-    for (char *p = out; *p; p++) { /* apps_list rows are tab separated lines */
-        if ((unsigned char)*p < 32 || (unsigned char)*p == 127) {
-            *p = ' ';
+    ssize_t n = fd >= 0 ? pread(fd, text, sizeof text - 1, from) : -1;
+    if (fd >= 0) close(fd);
+    if (n > 0) {
+        text[n] = '\0';
+        while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) {
+            text[--n] = '\0';
         }
+        line = strrchr(text, '\n');
+        line = line ? line + 1 : (from == 0 ? text : NULL); /* a cut first line is no line */
     }
-    return 1;
+    if (!line || strncmp(line, prefix, sizeof prefix - 1) != 0 || !line[sizeof prefix - 1]) {
+        failure(app, "%s exited with status %d; inspect " APP_RUN "/%.63s.log",
+                launcher ? "application" : "container operation", code, app->name);
+        return;
+    }
+    for (char *p = line; *p; p++) { /* apps_list rows are tab separated lines */
+        if ((unsigned char)*p < 32 || (unsigned char)*p == 127) *p = ' ';
+    }
+    failure(app, "%s", line + sizeof prefix - 1);
 }
 
 int apps_reap(pid_t pid, int status)
@@ -2045,58 +1582,29 @@ int apps_reap(pid_t pid, int status)
         if (!launcher && pid != app->job) {
             continue;
         }
-        if (launcher) {
-            app->launcher = 0;
-        } else {
-            app->job = 0;
-        }
-        if (app->cancelling) { apps_tick(); return 1; }
-        unsigned long long generation = launcher ? app->launcher_generation : app->job_generation;
-        if (generation != app->generation) { apps_tick(); return 1; }
+        *(launcher ? &app->launcher : &app->job) = 0;
+        /* One cancelled or of an old generation tells nothing. */
+        int current = !app->cancelling && (launcher ? app->launcher_generation : app->job_generation) == app->generation;
         int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-        if (app->native && launcher) {
+        if (current && app->native && launcher) {
             apps_session_close(app->session_owner);
             app->session_owner = -1;
             /* Its window closed, it ended, or it was stopped: what it left
              * ends with it, and it takes no more requests. */
-            native_kill(app);
-            if (app->request_fd >= 0) {
-                close(app->request_fd);
-                app->request_fd = -1;
-            }
-            if (strcmp(app->pending, "stopping") != 0) {
+            cg_write(app, "cgroup.kill", "1");
+            if (app->request_fd >= 0) close(app->request_fd);
+            app->request_fd = -1;
+            if (!PENDING(app, "stopping")) {
                 if (code != 0 && !(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM)) {
-                    char error[sizeof app->error];
-                    snprintf(error, sizeof error, "%s exited with status %d; inspect " APP_RUN "/%.63s.log",
-                             app->native->program, code, app->name);
-                    failure(app, error);
+                    failure(app, "%s exited with status %d; inspect " APP_RUN "/%.63s.log",
+                            app->native->program, code, app->name);
                 } else {
-                    app->pending[0] = '\0'; /* closed, also one that showed nothing */
-                    app->deadline = 0;
+                    set_pending(app, "", 0); /* closed, also one that showed nothing */
                 }
             }
-            apps_tick();
-            return 1;
-        }
-        if (launcher && strcmp(app->pending, "stopping") == 0) {
-            apps_tick();
-            return 1;
-        }
-        if (code != 0) {
-            char error[sizeof app->error];
-            if (!launcher_reason(app, error, sizeof error)) {
-                snprintf(error, sizeof error, "%s exited with status %d; inspect " APP_RUN "/%.63s.log",
-                         launcher ? "application" : "container operation", code, app->name);
-            }
-            failure(app, error);
-        } else if (!launcher) {
-            if (strcmp(app->pending, "stopping") != 0) {
-                app->pending[0] = '\0';
-                app->deadline = 0;
-            }
-        } else if (strcmp(app->pending, "starting") != 0) {
-            app->pending[0] = '\0';
-            app->deadline = 0;
+        } else if (current && !(launcher && PENDING(app, "stopping"))) {
+            if (code != 0) container_failure(app, launcher, code);
+            else if (!PENDING(app, launcher ? "starting" : "stopping")) set_pending(app, "", 0);
         }
         apps_tick();
         return 1;

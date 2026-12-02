@@ -1,4 +1,19 @@
-/* The actual notification server over private D-Bus buses, without a display. */
+/* The actual notification server over private D-Bus buses, without a display.
+ * The stand-ins below take test_ names so the base library linked beside
+ * them keeps its own. */
+#define say test_say
+#define uptime test_uptime
+#define text_px test_text_px
+#define open_rule test_open_rule
+#define open_label test_open_label
+#define panel_font test_panel_font
+#define panel_fonts_reload test_panel_fonts_reload
+#define panel_font_size test_panel_font_size
+#define panel_fill test_panel_fill
+#define panel_text test_panel_text
+#define panel_text_width test_panel_text_width
+#define panel_text_cut test_panel_text_cut
+#define panel_text_fit test_panel_text_fit
 #define main locachy_bar_main
 #include "../progs/bar.c"
 #undef main

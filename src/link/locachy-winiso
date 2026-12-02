@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Installation ISOs for Windows VMs and Maintenance Windows (tools/WINISO.md).
 
-  locachy-winiso path windows|virtio-win [--lang L]
+  locachy-winiso path windows|virtio-win [--lang L] [--verify]
   locachy-winiso fetch windows [--lang L]
   locachy-winiso check [--lang L]
+  locachy-winiso languages [--json | --tsv]
 
 path prints one absolute path and exits 0, or exits 3 when that ISO is not
 available. virtio-win is the ISO of the virtio-win package; windows is the
-Windows 11 ISO the last successful fetch verified (with --lang: that language).
+Windows 11 ISO the last successful fetch verified (with --lang: that language;
+with --verify: always recompute SHA-256).
+
+languages lists supported BCP-47 language tags and display names (default text,
+--tsv, or --json).
 
 fetch downloads the Windows installation ISO from Microsoft into
 /var/lib/locachy/isos with one chain of requests: the download page (its table
@@ -34,7 +39,6 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -48,10 +52,19 @@ from urllib.parse import urlsplit
 import uuid
 
 sys.dont_write_bytecode = True
+# The LOCachy Python package (link/locachy_*.py): beside this program in the source tree, in
+# /usr/local/lib/locachy when installed; on the path explicitly because python3 -I omits both.
+sys.path[:0] = [d for d in (str(Path(__file__).resolve().parent), "/usr/local/lib/locachy") if d not in sys.path]
+try:
+    import locachy_config  # the one rc.conf reader and locked, atomic file writer
+    import locachy_sys  # netns_argv / in_net: the one way into locachy-net
+except ImportError as _e:
+    sys.exit(f"locachy-winiso: the LOCachy Python package is not installed ({_e}): rc.conf cannot be read")
 
 # Test seams: explicit settings of whoever runs the command, never a fallback.
 ISO_DIR = Path(os.environ.get("LOCACHY_ISO_DIR", "/var/lib/locachy/isos"))
-VIRTIO_WIN_ISO = Path(os.environ.get("LOCACHY_VIRTIO_WIN_ISO", "/var/lib/libvirt/images/virtio-win.iso"))
+DEFAULT_VIRTIO_WIN_ISO = Path("/var/lib/libvirt/images/virtio-win.iso")
+VIRTIO_WIN_ISO = Path(os.environ.get("LOCACHY_VIRTIO_WIN_ISO", str(DEFAULT_VIRTIO_WIN_ISO)))
 RC_CONF = Path(os.environ.get("LOCACHY_RC_CONF", "/etc/locachy/rc.conf"))
 MS_BASE = os.environ.get("LOCACHY_WINISO_MS_BASE", "https://www.microsoft.com")
 TAGS_BASE = os.environ.get("LOCACHY_WINISO_TAGS_BASE", "https://vlscppe.microsoft.com")
@@ -59,8 +72,7 @@ OVDF_BASE = os.environ.get("LOCACHY_WINISO_OVDF_BASE", "https://ov-df.microsoft.
 LINK_PREFIX = os.environ.get("LOCACHY_WINISO_LINK_PREFIX", "https://software.download.prss.microsoft.com/")
 PROGRESS_SECONDS = 15
 
-NETNS = "/run/netns/locachy-net"
-NOBODY = 65534
+NOBODY = locachy_sys.NOBODY_ID
 UNAVAILABLE, REFUSED, MISMATCH = 3, 4, 5
 # Microsoft's Windows 11 download page: its table of SHA-256 values and the
 # product edition its download service is asked for.
@@ -121,7 +133,7 @@ LANGUAGES = {
 LANGUAGE_DEFAULTS = {"en": "en-US", "es": "es-ES", "fr": "fr-FR", "nb": "nb-NO", "nn": "nb-NO", "no": "nb-NO",
                      "pt": "pt-PT", "zh": "zh-CN"}
 REGION_ALIASES = {"zh-HK": "zh-TW", "zh-MO": "zh-TW"}
-ISO_NAME = re.compile(r"windows-11-[a-z]{2}-[A-Z]{2}\.iso")
+ISO_NAME = re.compile(rf"windows-{re.escape(WIN_VERSION)}-[a-z]{{2}}-[A-Z]{{2}}\.iso")
 
 
 class Failure(Exception):
@@ -161,17 +173,8 @@ def language_tag(text):
 
 
 def rc_value(key):
-    """KEY="VALUE" of rc.conf, "" when it has none."""
-    value = ""
-    try:
-        text = RC_CONF.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    for line in text.splitlines():
-        m = re.match(r'\s*' + re.escape(key) + r'="([^"]*)"', line)
-        if m:
-            value = m.group(1)
-    return value
+    """KEY of rc.conf over the machine profile (locachy_config.read_rc, as rc.c reads it); "" when none."""
+    return str(locachy_config.read_rc(RC_CONF, machine_dir=locachy_config.MACHINES_DIR).get(key, ""))
 
 
 def choose_language(explicit):
@@ -198,9 +201,23 @@ def record_of(iso):
     return iso.with_name(iso.name + ".json")
 
 
-def verified(iso):
+def _sha256_path(iso):
+    """Hash a regular file at iso without following symlinks."""
+    fd = os.open(iso, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return sha256_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def verified(iso, *, rehash=False):
     """iso is a regular file whose record (written after its SHA-256 matched
-    Microsoft's) is there and of its size."""
+    Microsoft's) matches its size and file identity (mtime_ns, ino, and dev
+    when recorded). Recomputes SHA-256 whenever rehash=True or any identity
+    field is absent or changed; never accepts a modified same-size file."""
     try:
         info = os.lstat(iso)
         record = json.loads(record_of(iso).read_text(encoding="utf-8"))
@@ -208,16 +225,75 @@ def verified(iso):
         return None
     if not stat.S_ISREG(info.st_mode) or not isinstance(record, dict):
         return None
-    if record.get("size") != info.st_size or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("sha256", ""))):
+    expected = str(record.get("sha256", ""))
+    if record.get("size") != info.st_size or not re.fullmatch(r"[0-9a-f]{64}", expected):
         return None
+    needs_hash = bool(rehash)
+    if not needs_hash:
+        if (type(record.get("mtime_ns")) is not int or record.get("mtime_ns") != info.st_mtime_ns
+                or type(record.get("ino")) is not int or record.get("ino") != info.st_ino):
+            needs_hash = True
+        elif "dev" in record and (type(record.get("dev")) is not int or record.get("dev") != info.st_dev):
+            needs_hash = True
+    if needs_hash:
+        try:
+            digest = _sha256_path(iso)
+        except OSError:
+            return None
+        if digest != expected:
+            return None
     return record
+
+
+def discover_virtio_win_iso():
+    """Find virtio-win.iso: explicit LOCACHY_VIRTIO_WIN_ISO override first,
+    then pacman -Qlq virtio-win (looking for *.iso), falling back to VIRTIO_WIN_ISO."""
+    if os.environ.get("LOCACHY_VIRTIO_WIN_ISO") or VIRTIO_WIN_ISO != DEFAULT_VIRTIO_WIN_ISO:
+        return VIRTIO_WIN_ISO
+    try:
+        res = subprocess.run(
+            ["pacman", "-Qlq", "virtio-win"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                p = line.strip()
+                if not p or p.endswith("/") or not p.lower().endswith(".iso"):
+                    continue
+                try:
+                    if stat.S_ISREG(os.stat(p).st_mode) and os.access(p, os.R_OK):
+                        return Path(p)
+                except OSError:
+                    continue
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return VIRTIO_WIN_ISO
+
+
+def cmd_languages(args):
+    items = [
+        {"tag": tag, "label": name, "published_row": f"{row} 64-bit"}
+        for tag, (name, row) in sorted(LANGUAGES.items())
+    ]
+    if args.json:
+        print(json.dumps(items, indent=2, sort_keys=True))
+    elif args.tsv:
+        for it in items:
+            print(f"{it['tag']}\t{it['label']}")
+    else:
+        for it in items:
+            print(f"{it['tag']:8s}  {it['label']}")
+    return 0
 
 
 def cmd_path(args):
     if args.kind == "virtio-win":
         if args.lang:
             raise Failure("path virtio-win takes no --lang", 2)
-        iso = VIRTIO_WIN_ISO
+        iso = discover_virtio_win_iso()
         try:
             ok = stat.S_ISREG(os.stat(iso).st_mode) and os.access(iso, os.R_OK)
         except OSError:
@@ -237,7 +313,7 @@ def cmd_path(args):
         if not ISO_NAME.fullmatch(name):
             return UNAVAILABLE
         iso = ISO_DIR / name
-    if not ISO_NAME.fullmatch(iso.name) or verified(iso) is None:
+    if not ISO_NAME.fullmatch(iso.name) or verified(iso, rehash=bool(getattr(args, "verify", False))) is None:
         return UNAVAILABLE
     print(os.path.realpath(iso))
     return 0
@@ -245,24 +321,9 @@ def cmd_path(args):
 
 # --- fetch ---
 
-def jobs_helper():
-    path = Path(__file__).with_name("locachy_jobs.py")
-    if not path.is_file():
-        path = Path("/usr/local/lib/locachy/locachy_jobs.py")
-    spec = importlib.util.spec_from_file_location("locachy_jobs", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def in_net(cmd):
-    """The host's Internet is in locachy-net (a system job runs where there is
-    only lo): cmd run there when it exists and this process is not in it."""
-    try:
-        outside = os.stat(NETNS).st_ino != os.stat("/proc/self/ns/net").st_ino
-    except OSError:
-        outside = False
-    return ["ip", "netns", "exec", "locachy-net", *cmd] if outside else cmd
+# The host's Internet is in locachy-net (a system job runs where there is only
+# lo): cmd runs there when it exists and this process is not in it.
+in_net = locachy_sys.in_net
 
 
 def real_root():
@@ -280,7 +341,7 @@ def as_nobody(cmd):
     """Drop to nobody inside locachy-net when running as real host root.
     ip netns exec stays outermost because entering the netns requires root."""
     if real_root():
-        cmd = ["setpriv", f"--reuid={NOBODY}", f"--regid={NOBODY}", "--clear-groups", "--no-new-privs", "--", *cmd]
+        cmd = locachy_sys.nobody_argv(cmd)
     return in_net(cmd)
 
 
@@ -503,6 +564,16 @@ def cmd_check(args):
         link = download_link(page, page_url, name, jar)
     base = iso_basename(link)
     range_code = probe_range(link)
+    if getattr(args, "verify", False):
+        local = iso_file(tag)
+        if not local.exists():
+            raise Failure(f"no ISO for {tag} at {local} to verify", UNAVAILABLE)
+        rec = verified(local, rehash=True)
+        if rec is None:
+            raise Failure(f"local ISO {local} failed SHA-256 verification against its record", 1)
+        if rec["sha256"] != expected:
+            raise Failure(f"local ISO {local} was verified against {rec['sha256']}, but Microsoft now publishes "
+                          f"{expected}", MISMATCH)
     print(f"ok: windows-{WIN_VERSION} {tag} {base} sha256={expected} range={range_code}", flush=True)
     return 0
 
@@ -623,18 +694,13 @@ def ensure_dirs():
     return partial, dl, lock
 
 
-def write_atomic(path, text, mode=0o644):
-    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+def publish_text(path, text, mode=0o644):
+    """A whole record file through locachy_config's locked atomic transaction (TARGET.lock,
+    temporary, fsync, rename, directory fsync); mode for a new file."""
+    existed = os.path.lexists(path)
+    locachy_config.transaction(os.path.abspath(path), lambda _old: text.encode("utf-8"))
+    if not existed:
+        os.chmod(path, mode)
 
 
 def fsync_dir(path):
@@ -790,7 +856,7 @@ def fetch_chain(tag, partial, dl):
     if before != {"sha256": expected, "source": base}:
         # Another build (or nothing known of it): its bytes are not this ISO's.
         unlink_in_dir(part)
-        write_atomic(meta, json.dumps({"sha256": expected, "source": base}) + "\n", 0o600)
+        publish_text(meta, json.dumps({"sha256": expected, "source": base}) + "\n", 0o600)
     else:
         try:
             st = os.lstat(part)
@@ -810,11 +876,13 @@ def fetch_chain(tag, partial, dl):
             raise Failure(f"the download's SHA-256 is {got}, not the {expected} Microsoft publishes for "
                           f"\"{row} 64-bit\": deleted, not used", MISMATCH)
         link_verified_fd(fd, part, final)
-        final_size = st.st_size
+        final_st = os.fstat(fd)
     finally:
         os.close(fd)
-    write_atomic(record_of(final), json.dumps({
-        "sha256": expected, "size": final_size, "version": WIN_VERSION, "language": tag,
+    publish_text(record_of(final), json.dumps({
+        "sha256": expected, "size": final_st.st_size,
+        "mtime_ns": final_st.st_mtime_ns, "ino": final_st.st_ino, "dev": final_st.st_dev,
+        "version": WIN_VERSION, "language": tag,
         "microsoft_name": base, "published_row": f"{row} 64-bit", "page": page_url,
         "verified": int(time.time())}, indent=1, sort_keys=True) + "\n")
     meta.unlink(missing_ok=True)
@@ -839,7 +907,7 @@ def cmd_fetch(args):
         raise Failure("virtio-win comes from the virtio-win package (the winmaint module), not from fetch", 2)
     tag = choose_language(args.lang)
     try:
-        jobs = jobs_helper()
+        import locachy_jobs as jobs  # the job service client (link/locachy_jobs.py)
         mode = jobs.execution_mode()
         if mode == "queue":
             # Online: the fixed system job, with the language decided here.
@@ -848,6 +916,8 @@ def cmd_fetch(args):
         if str(e).startswith("job service: "):
             raise Failure(f"fetch was refused by the job service: {str(e)[len('job service: '):]}") from None
         raise Failure(f"fetch: {e}; not run outside the job queue") from None
+    except ImportError as e:
+        raise Failure(f"fetch: the job service client is not installed ({e}); not run outside the job queue") from None
     except OSError as e:
         raise Failure(f"fetch: {e}; not run outside the job queue (run it as root)") from None
     say(f"Windows {WIN_VERSION}, {tag} ({LANGUAGES[tag][0]})")
@@ -861,10 +931,20 @@ def main(argv=None):
         p = sub.add_parser(cmd)
         p.add_argument("kind", choices=("windows", "virtio-win"))
         p.add_argument("--lang", default=None, help="language tag or locale (en-US, zh_CN.UTF-8)")
+        if cmd == "path":
+            p.add_argument("--verify", action="store_true",
+                           help="recompute SHA-256 even when file metadata matches the verification record")
         p.set_defaults(func=func)
     p = sub.add_parser("check", help="verify Microsoft's download chain without downloading the ISO")
     p.add_argument("--lang", default=None, help="language tag or locale (en-US, zh_CN.UTF-8)")
+    p.add_argument("--verify", action="store_true",
+                   help="also recompute SHA-256 of any locally stored ISO for the chosen language")
     p.set_defaults(func=cmd_check)
+    p = sub.add_parser("languages", help="list supported BCP-47 language tags and display names")
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="output language list as JSON")
+    fmt.add_argument("--tsv", action="store_true", help="output language list as tab-separated TAG\\tLABEL")
+    p.set_defaults(func=cmd_languages)
     args = parser.parse_args(argv)
     for name, value in (("LOCACHY_WINISO_MS_BASE", MS_BASE), ("LOCACHY_WINISO_TAGS_BASE", TAGS_BASE),
                         ("LOCACHY_WINISO_OVDF_BASE", OVDF_BASE), ("LOCACHY_WINISO_LINK_PREFIX", LINK_PREFIX)):

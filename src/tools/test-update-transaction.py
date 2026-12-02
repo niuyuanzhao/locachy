@@ -23,6 +23,8 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 LINK = Path(__file__).resolve().parents[1] / "link"
+# LOCachy's helper modules are one importable package (link/locachy_*.py).
+sys.path.insert(0, str(LINK))
 
 
 def load(name, path):
@@ -732,7 +734,7 @@ class UpdateTransaction(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "tor-browser-bin"],
                                "publish databases",
-                               ["pacman", "-Su", "--noconfirm"],
+                               ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
                                [pkg.BUILD_TOOL, "tor-browser-bin"],
                                ["/usr/local/bin/locachy-app", "build", "demo"],
                                "save plan"])
@@ -757,7 +759,7 @@ class UpdateTransaction(unittest.TestCase):
             with self.subTest(state=state):
                 status, seq, out = self.apply_with_keys(rows, 3, containers=["demo"], states={"demo": state})
                 self.assertEqual(status, 1, out)  # demo skipped by apply_target, not KEYS_REFUSED
-                self.assertEqual(seq, ["publish databases", ["pacman", "-Su", "--noconfirm"]])
+                self.assertEqual(seq, ["publish databases", ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]])
                 self.assertIn("===> host: done", out)
                 self.assertIn(f"===> demo is {state}: stop it first; left as it is", out)
                 self.assertNotIn("refused before any change", out)
@@ -1146,9 +1148,11 @@ class CheckedDatabases(unittest.TestCase):
                 mock.patch.object(pkg.os.path, "exists",
                                   lambda path: False if path == "/run/netns/locachy-net" else real_exists(path)), \
                 contextlib.redirect_stderr(err):
-            self.assertFalse(pkg.run_pacman("pacman -S --needed --noconfirm foot"))
-            self.assertTrue(pkg.run_pacman("pacman -D --asdeps foot >/dev/null 2>&1"))
-        self.assertEqual(calls, ["pacman -D --asdeps foot >/dev/null 2>&1"])  # only the -D ran
+            self.assertFalse(pkg.run_pacman(["pacman", "-S", "--needed", "--noconfirm", "foot"]))
+            self.assertTrue(pkg.run_pacman(["pacman", "-D", "--asdeps", "foot"], quiet=True))
+            with self.assertRaises(ValueError):  # no shell strings
+                pkg.run_pacman("pacman -D --asdeps foot >/dev/null 2>&1")
+        self.assertEqual(calls, [["pacman", "-D", "--asdeps", "foot"]])  # only the -D ran
         self.assertIn("check for updates and apply", err.getvalue())
 
     def test_queries_read_the_stacks_view_once_checked(self):

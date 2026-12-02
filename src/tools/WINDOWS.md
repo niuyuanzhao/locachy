@@ -136,8 +136,7 @@ differently from home's file manager, and says when it cannot:
 - a folder is browsed in the window;
 - any other framebuffer program (admin) is refused with a
   message that it opens from home only;
-- the requests left for home (`/run/locachy/files-request`, `open-request`)
-  stay home's.
+- the requests left for home (`/run/locachy/open-request`) stay home's.
 
 ## Copies
 

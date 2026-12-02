@@ -39,7 +39,9 @@ TABLE = "locachy-tailnet-ssh"
 FILTER_TABLE = "locachy-filter"
 DEVICE = "tailscale0"
 PORT = 22
-PREFIXES = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "fd7a:115c:a1e0::/48")))
+# Tailscale assigns node addresses only from these ranges (CGNAT IPv4 and its
+# IPv6 ULA prefix); any other address is not a tailnet device.
+TAILNET_RANGES = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "fd7a:115c:a1e0::/48")))
 # linux/rtnetlink.h: RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR.
 ADDR_EVENTS = 0x1 | 0x10 | 0x100
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*[$]?$")
@@ -47,7 +49,6 @@ IFNAME_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,15}$")
 KEY_TYPE_PREFIXES = ("ssh-", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-sha2-")
 KEY_TYPE_RE = re.compile(r"^[a-z0-9@._-]+$")
 KEY_BODY_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
-RC_LINE_RE = re.compile(r'^[ \t]*([A-Za-z0-9_]+)="([^"\n]*)"[ \t]*(?:#.*)?$')
 EXCLUDED_LAN_IFACES = frozenset(("lo", DEVICE, "mihomo"))
 PENDING_MAX_BYTES = 65536
 RECEIVE_TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -81,19 +82,9 @@ def valid_user(user):
 
 
 def read_rc(path=None):
-    rc_path = RC if path is None else Path(path)
-    values = {}
-    try:
-        text = rc_path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        text = ""
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        match = RC_LINE_RE.match(line)
-        if match:
-            values[match.group(1)] = match.group(2)
+    # Imported where used: --authorized-keys (sshd's, as nobody) never needs it.
+    import locachy_config
+    values = locachy_config.read_rc(RC if path is None else Path(path))
 
     listen = values.get("ssh_listen", "tailscale")
     if listen not in ("tailscale", "lan"):
@@ -205,33 +196,49 @@ def _read_user_keys_raw(user):
         return source.read().decode("utf-8", errors="replace")
 
 
-def _write_user_keys_atomic(user, lines):
+def _key_identity(line):
+    """(type, body) of a plain authorized_keys line, by its tokens alone (no
+    ssh-keygen): None for comments, option-prefixed or unrecognised lines."""
+    tokens = line.strip().split(None, 2)
+    if len(tokens) < 2 or tokens[0].startswith("#"):
+        return None
+    key_type, key_body = tokens[0], tokens[1]
+    if (not key_type.startswith(KEY_TYPE_PREFIXES) or KEY_TYPE_RE.fullmatch(key_type) is None
+            or KEY_BODY_RE.fullmatch(key_body) is None):
+        return None
+    return key_type, key_body
+
+
+def _check_keys_target(user):
     target = KEYS / user
     if os.path.lexists(target):
         info = target.lstat()
         if not owned(info, stat.S_ISREG, 0o022):
             raise RuntimeError(f"unsafe SSH authorized_keys file: {target}")
-    if not lines:
-        try:
-            target.unlink()
-        except FileNotFoundError:
-            pass
-        return
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{user}.", dir=KEYS)
+    return target
+
+
+def _edit_user_keys(user, edit):
+    """Rewrite authorized_keys/USER under its lock (locachy_config.transaction):
+    edit(lines) gets the file's lines as they are and returns the new list, or
+    None for no change. Lines edit does not touch (comments, option-prefixed
+    keys, keys ssh-keygen could not read) stay as they were. A file left
+    empty is removed under the same lock."""
+    target = _check_keys_target(user)
+    import locachy_config as cfg
+
+    def transform(original):
+        lines = [] if original is None else original.decode("utf-8", errors="surrogateescape").splitlines()
+        changed = edit(lines)
+        if changed is None:
+            return cfg.UNCHANGED
+        return "".join(line + "\n" for line in changed).encode("utf-8", errors="surrogateescape")
+
+    cfg.transaction(target, transform)
     try:
-        with os.fdopen(fd, "wb") as out:
-            payload = "".join(line + "\n" for line in lines).encode("utf-8")
-            out.write(payload)
-            out.flush()
-            os.fsync(out.fileno())
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, target)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        cfg.remove(target, expected=b"")
+    except cfg.ConflictError:
+        pass  # not empty: kept
 
 
 def keys_list(user):
@@ -262,13 +269,23 @@ def keys_add(user, raw_input):
         raise ValueError("multiple lines are not allowed when adding an SSH key")
     parsed = _parse_pubkey_line(raw_input)
     ensure_dirs()
-    existing = keys_list(user)
-    for entry in existing:
-        if entry["type"] == parsed["type"] and entry["body"] == parsed["body"]:
-            return entry["fingerprint"]
-    lines = [entry["line"] for entry in existing]
-    lines.append(parsed["line"])
-    _write_user_keys_atomic(user, lines)
+    keys_list(user)  # refuses an unsafe file or directory before anything is written
+    wanted = (parsed["type"], parsed["body"])
+    found = []
+
+    def add(lines):
+        for line in lines:
+            if _key_identity(line) == wanted:
+                found.append(line)
+                return None
+        return lines + [parsed["line"]]
+
+    _edit_user_keys(user, add)
+    if found:
+        try:
+            return _parse_pubkey_line(found[0], allow_tab=True)["fingerprint"]
+        except (ValueError, subprocess.SubprocessError):
+            pass
     return parsed["fingerprint"]
 
 
@@ -315,8 +332,23 @@ def keys_remove(user, index):
     existing = keys_list(user)
     if index > len(existing):
         raise ValueError(f"SSH key index out of range: {index}")
-    remaining = [entry["line"] for i, entry in enumerate(existing, start=1) if i != index]
-    _write_user_keys_atomic(user, remaining)
+    # The key the list showed at INDEX, found again under the lock by its type
+    # and body: a file changed meanwhile never loses another key.
+    wanted = (existing[index - 1]["type"], existing[index - 1]["body"])
+    removed = []
+
+    def remove(lines):
+        kept = []
+        for line in lines:
+            if _key_identity(line) == wanted:
+                removed.append(line)
+            else:
+                kept.append(line)
+        return kept if removed else None
+
+    _edit_user_keys(user, remove)
+    if not removed:
+        raise ValueError("the SSH key list changed meanwhile: list the keys again")
 
 
 def _safe_read_user_file(home_dir, rel_parts, allowed_uids, max_bytes=PENDING_MAX_BYTES):
@@ -406,15 +438,19 @@ def _format_host_port(addr, port):
     return f"{host}:{port}"
 
 
-def enroll_filter_rules(bound=()):
+def filter_set_rules(prefix, entries, skip):
+    """nft text replacing locachy-filter's PREFIX_v4 and PREFIX_v6 sets with
+    the (ifname, addr, port) entries, those on the SKIP interfaces left out
+    (network-client's table: ssh_lan_* for sshd, ssh_enroll_* for the one-shot
+    key receiver)."""
     lines = [
-        f"flush set inet {FILTER_TABLE} ssh_enroll_v4\n",
-        f"flush set inet {FILTER_TABLE} ssh_enroll_v6\n",
+        f"flush set inet {FILTER_TABLE} {prefix}_v4\n",
+        f"flush set inet {FILTER_TABLE} {prefix}_v6\n",
     ]
     v4 = []
     v6 = []
-    for ifname, addr, port in bound:
-        if ifname in (DEVICE, "lo"):
+    for ifname, addr, port in entries:
+        if ifname in skip:
             continue
         if IFNAME_RE.fullmatch(ifname) is None:
             raise ValueError(f"unsafe interface name: {ifname!r}")
@@ -425,14 +461,16 @@ def enroll_filter_rules(bound=()):
         else:
             v6.append(elem)
     if v4:
-        lines.append(f"add element inet {FILTER_TABLE} ssh_enroll_v4 {{ {', '.join(v4)} }}\n")
+        lines.append(f"add element inet {FILTER_TABLE} {prefix}_v4 {{ {', '.join(v4)} }}\n")
     if v6:
-        lines.append(f"add element inet {FILTER_TABLE} ssh_enroll_v6 {{ {', '.join(v6)} }}\n")
+        lines.append(f"add element inet {FILTER_TABLE} {prefix}_v6 {{ {', '.join(v6)} }}\n")
     return "".join(lines)
 
 
-def _enroll_sets_exist():
-    for name in ("ssh_enroll_v4", "ssh_enroll_v6"):
+def _nft_sets_exist(prefix):
+    """Whether network-client's table has PREFIX_v4 and PREFIX_v6 (an older
+    table, or none, has not: then there is nothing to fill)."""
+    for name in (f"{prefix}_v4", f"{prefix}_v6"):
         try:
             proc = subprocess.run(("nft", "list", "set", "inet", FILTER_TABLE, name),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -445,8 +483,8 @@ def _enroll_sets_exist():
 
 
 def enroll_firewall(bound=()):
-    if _enroll_sets_exist():
-        checked("nft", "-f", "-", input=enroll_filter_rules(bound), text=True)
+    if _nft_sets_exist("ssh_enroll"):
+        checked("nft", "-f", "-", input=filter_set_rules("ssh_enroll", bound, (DEVICE, "lo")), text=True)
 
 
 def _select_receive_url(bound_sockets, token):
@@ -663,6 +701,57 @@ def _parse_received_pubkey(raw_body):
     return _parse_pubkey_line(lines[0], allow_tab=True)
 
 
+TAILSCALE_CLI = "/usr/bin/tailscale"
+
+
+def tailnet_identity(peer_ip):
+    """Tailscale's own record of the device at peer_ip: (host, login), or ("", "").
+
+    The name comes from the tailnet's coordination server (tailscale whois),
+    not from the uploaded key, so the person approving can tell which device
+    sent it. Any lookup failure means "unknown"; nothing is guessed.
+    """
+    addr = str(peer_ip or "").strip()
+    if addr.startswith("::ffff:"):
+        addr = addr[7:]
+    addr = addr.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return "", ""
+    if not any(ip.version == net.version and ip in net for net in TAILNET_RANGES):
+        return "", ""
+    addr = str(ip)
+    if not os.access(TAILSCALE_CLI, os.X_OK):
+        return "", ""
+    try:
+        proc = subprocess.run([TAILSCALE_CLI, "whois", "--json", addr],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    if proc.returncode != 0:
+        return "", ""
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return "", ""
+    node = data.get("Node") if isinstance(data, dict) else None
+    user = data.get("UserProfile") if isinstance(data, dict) else None
+    host = ""
+    if isinstance(node, dict):
+        host = node.get("ComputedName") or ""
+        if not host:
+            host = str(node.get("Name") or "").rstrip(".").split(".", 1)[0]
+        if not host and isinstance(node.get("Hostinfo"), dict):
+            host = node["Hostinfo"].get("Hostname") or ""
+    login = (user.get("LoginName") or "") if isinstance(user, dict) else ""
+
+    def clean(value):
+        return "".join(c for c in str(value) if c.isprintable() and c not in "\t\r\n")[:120]
+
+    return clean(host), clean(login)
+
+
 def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
     if not valid_user(user):
         raise ValueError(f"invalid SSH user: {user!r}")
@@ -799,6 +888,11 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                             pid = -1
                             break
                         time.sleep(0.01)
+                    # The sender as Tailscale knows it, before the key itself;
+                    # absent when Tailscale has no device at that address.
+                    host, login = tailnet_identity(peer_ip)
+                    if host:
+                        print(f"HOST\t{host}\t{login}", flush=True)
                     print(
                         f"KEY\t{peer_ip}\t{parsed['type']}\t{parsed['fingerprint']}"
                         f"\t{parsed['comment']}\t{parsed['line']}",
@@ -977,7 +1071,7 @@ def addresses(listen_mode="tailscale"):
             except (KeyError, ValueError):
                 continue
             if is_tailscale:
-                if any(addr in prefix for prefix in PREFIXES):
+                if any(addr in prefix for prefix in TAILNET_RANGES):
                     result.add((ifname, addr))
             else:
                 if (not addr.is_loopback and not addr.is_multicast
@@ -1010,45 +1104,11 @@ def firewall_rules(bound=(), port=PORT):
     return text
 
 
-def filter_sync_rules(bound=(), port=PORT):
-    _check_port(port)
-    lines = [
-        f"flush set inet {FILTER_TABLE} ssh_lan_v4\n",
-        f"flush set inet {FILTER_TABLE} ssh_lan_v6\n",
-    ]
-    v4 = []
-    v6 = []
-    for ifname, addr in bound:
-        if ifname == DEVICE:
-            continue
-        if IFNAME_RE.fullmatch(ifname) is None:
-            raise ValueError(f"unsafe interface name: {ifname!r}")
-        elem = f'"{ifname}" . {addr} . {port}'
-        if addr.version == 4:
-            v4.append(elem)
-        else:
-            v6.append(elem)
-    if v4:
-        lines.append(f"add element inet {FILTER_TABLE} ssh_lan_v4 {{ {', '.join(v4)} }}\n")
-    if v6:
-        lines.append(f"add element inet {FILTER_TABLE} ssh_lan_v6 {{ {', '.join(v6)} }}\n")
-    return "".join(lines)
-
-
-def _filter_sets_exist():
-    for name in ("ssh_lan_v4", "ssh_lan_v6"):
-        proc = subprocess.run(("nft", "list", "set", "inet", FILTER_TABLE, name),
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=5, check=False)
-        if proc.returncode != 0:
-            return False
-    return True
-
-
 def firewall(bound=(), port=PORT):
     checked("nft", "-f", "-", input=firewall_rules(bound, port), text=True)
-    if _filter_sets_exist():
-        checked("nft", "-f", "-", input=filter_sync_rules(bound, port), text=True)
+    if _nft_sets_exist("ssh_lan"):
+        entries = tuple((ifname, addr, port) for ifname, addr in bound)
+        checked("nft", "-f", "-", input=filter_set_rules("ssh_lan", entries, (DEVICE,)), text=True)
 
 
 def ssh_config(bound, port=PORT, password_auth=False):
@@ -1138,28 +1198,38 @@ def _file_sig(path):
 
 
 def _write_pidfile():
-    fd, tmp_name = tempfile.mkstemp(prefix=".pid.", dir=RUN)
+    import locachy_config
+    locachy_config.atomic_write_bytes(PIDFILE, f"{os.getpid()}\n".encode(), mode=0o600, dir_fsync=False)
+
+
+def write_ssh_config(text, target=None):
+    """Stage sshd_config in the same directory, validate with sshd -t, then replace atomically."""
+    dest = CONFIG if target is None else Path(target)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sshd_config.", dir=dest.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            os.fchmod(out.fileno(), 0o600)
-            out.write(f"{os.getpid()}\n")
-        os.replace(tmp_name, PIDFILE)
-    except BaseException:
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _drain_pipe(fd):
-    while True:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                fd = -1
+                out.write(text.encode("utf-8"))
+                out.flush()
+                os.fsync(out.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
         try:
-            data = os.read(fd, 4096)
-            if not data:
-                return
-        except BlockingIOError:
-            return
+            checked(SSHD, "-t", "-f", tmp_name, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip()
+            raise RuntimeError(f"sshd config validation failed: {detail or exc}") from exc
+        os.replace(tmp_name, dest)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def serve():
@@ -1183,6 +1253,7 @@ def serve():
 
 def supervise(net_id, resolv_id):
     global reloading
+    from locachy_network import drain_fd  # the shared wakeup-pipe drain of the link/ services
     GROUP.mkdir(exist_ok=True)
     drain(None)  # An interrupted supervisor may have left old sessions behind.
     firewall()
@@ -1212,22 +1283,37 @@ def supervise(net_id, resolv_id):
                     last_host_key_id = identity(HOST_KEY)
                     desired = (current_bound, port, password_auth, last_host_key_id)
                     if desired != active:
-                        if server is not None:
-                            drain(server)
-                            os.close(pidfd)
-                            pidfd = server = None
-                        firewall(current_bound, port)
-                        active = desired
                         if current_bound and not stopping:
                             ensure_host_key()
                             last_host_key_id = identity(HOST_KEY)
-                            active = (current_bound, port, password_auth, last_host_key_id)
-                            CONFIG.write_text(ssh_config(current_bound, port=port, password_auth=password_auth))
-                            checked(SSHD, "-t", "-f", str(CONFIG))
+                            desired = (current_bound, port, password_auth, last_host_key_id)
+                            try:
+                                write_ssh_config(ssh_config(current_bound, port=port, password_auth=password_auth))
+                            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                                log(f"refusing invalid SSH configuration; keeping previous config: {exc}")
+                                if server is None:
+                                    raise
+                                if sync_fw and active is not None:
+                                    firewall(active[0], active[1])
+                                pending = False
+                                sync_fw = False
+                                continue
+                            if server is not None:
+                                drain(server)
+                                os.close(pidfd)
+                                pidfd = server = None
+                            firewall(current_bound, port)
+                            active = desired
                             server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)),
                                                       preexec_fn=attach)
                             pidfd = os.pidfd_open(server.pid)
                         else:
+                            if server is not None:
+                                drain(server)
+                                os.close(pidfd)
+                                pidfd = server = None
+                            firewall(current_bound, port)
+                            active = desired
                             CONFIG.unlink(missing_ok=True)
                     elif sync_fw:
                         firewall(current_bound, port)
@@ -1236,7 +1322,7 @@ def supervise(net_id, resolv_id):
                 ready, _, _ = select.select([wake_read, events] + ([] if pidfd is None else [pidfd]),
                                              [], [], 10)
                 if wake_read in ready:
-                    _drain_pipe(wake_read)
+                    drain_fd(wake_read)
                     if stopping:
                         break
                     if reloading:

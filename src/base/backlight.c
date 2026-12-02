@@ -1,13 +1,21 @@
-/* Screen backlight control: standard Linux /sys/class/backlight first, or a
- * declarative USB hidraw rule (backlight_hidraw="VID:PID:READ:WRITE:MAX:SCALE")
- * when provided by the active machine profile in /usr/local/share/locachy/machines.
- * Generic PCs without a machine profile only use /sys/class/backlight. */
+/* Panel backlight control. One selector (panel_backlight) serves
+ * base_brightness_get and base_brightness_set:
+ *  1. the active machine profile's declarative USB hidraw rule,
+ *     backlight_hidraw="VID:PID:READ:WRITE:MAX:SCALE" (machines/<profile>.conf,
+ *     read through rc_read's layering), when a /dev/hidraw device with that
+ *     vendor and product is present: an explicit per-machine statement wins;
+ *  2. otherwise /sys/class/backlight, chosen by the kernel ABI's type order as
+ *     gnome-settings-daemon does (find_sysfs_backlight).
+ * Generic PCs without a machine profile only use /sys/class/backlight. The
+ * last level set is kept as a percentage in /var/lib/locachy/brightness
+ * (written through conf_transaction) and restored at boot. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/hidraw.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,8 +26,13 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "power-supply.h"
 
 #define SAVED_BRIGHTNESS "/var/lib/locachy/brightness"
+
+#ifndef BACKLIGHT_CLASS_DIR
+#define BACKLIGHT_CLASS_DIR "/sys/class/backlight"
+#endif
 
 struct hidraw_bl_spec {
     int valid;
@@ -42,27 +55,74 @@ static void on_bl_rc(const char *name, const char *value, void *arg)
     }
 }
 
+/* Sysfs attributes are read with the base's attribute readers,
+ * power_supply_read_line and power_supply_read_ll (base/power-supply.c). */
+
+/* systemd's path_compare (src/basic/path-util.c): component by component,
+ * a prefix and a shorter component first; the order udev enumerates in. */
+static int syspath_compare(const char *a, const char *b)
+{
+    for (;;) {
+        a += strspn(a, "/");
+        b += strspn(b, "/");
+        size_t j = strcspn(a, "/"), k = strcspn(b, "/");
+        if (j == 0 || k == 0) return (j != 0) - (k != 0);
+        int r = memcmp(a, b, j < k ? j : k);
+        if (r != 0) return r;
+        if (j != k) return j < k ? -1 : 1;
+        a += j;
+        b += k;
+    }
+}
+
+enum { BL_UNUSABLE, BL_RAW, BL_RAW_ENABLED, BL_PLATFORM, BL_FIRMWARE };
+
+static int backlight_rank(const char *name)
+{
+    char text[32];
+    if (power_supply_read_line(BACKLIGHT_CLASS_DIR, name, "type", text, sizeof text) != 0)
+        return BL_UNUSABLE;
+    if (strcmp(text, "firmware") == 0) return BL_FIRMWARE;
+    if (strcmp(text, "platform") == 0) return BL_PLATFORM;
+    if (strcmp(text, "raw") != 0) return BL_UNUSABLE;
+    /* The parent of a raw backlight a DRM driver registers is the connector. */
+    return power_supply_read_line(BACKLIGHT_CLASS_DIR, name, "device/enabled", text, sizeof text) == 0 &&
+           strcmp(text, "enabled") == 0 ? BL_RAW_ENABLED : BL_RAW;
+}
+
+/* The /sys/class/backlight device, ported from gnome-settings-daemon
+ * plugins/power/gsd-backlight.c (gsd_backlight_udev_resolve,
+ * gsd_backlight_udev_get_raw). It follows the kernel ABI
+ * Documentation/ABI/stable/sysfs-class-backlight, attribute "type": "firmware
+ * control should be preferred to platform control should be preferred to raw
+ * control". So a firmware device, else a platform one, else a raw device whose
+ * parent (the DRM connector, for backlights a GPU driver registers) reads
+ * enabled == "enabled", which picks the lit panel on hybrid graphics, else the
+ * first raw one. gsd takes the first match in udev's enumeration order, which
+ * sorts by device path (systemd sd-device-enumerator, device_compare with
+ * path_compare); here too the device whose resolved sysfs path sorts first
+ * wins among equals. A device needs a readable max_brightness above 0. */
 static int find_sysfs_backlight(char *dir_out, size_t size, int *max_out)
 {
-    DIR *d = opendir("/sys/class/backlight");
+    DIR *d = opendir(BACKLIGHT_CLASS_DIR);
     struct dirent *e;
-    int best_max = 0;
+    int best_rank = BL_UNUSABLE, best_max = 0;
+    char best_real[PATH_MAX] = "";
     dir_out[0] = '\0';
     while (d && (e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        char mpath[320], buf[64];
-        snprintf(mpath, sizeof mpath, "/sys/class/backlight/%.255s/max_brightness", e->d_name);
-        int fd = open(mpath, O_RDONLY | O_CLOEXEC);
-        ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
-        if (fd >= 0) close(fd);
-        if (n > 0) {
-            buf[n] = '\0';
-            int mv = atoi(buf);
-            if (mv > best_max) {
-                best_max = mv;
-                snprintf(dir_out, size, "/sys/class/backlight/%.255s", e->d_name);
-            }
-        }
+        int rank = backlight_rank(e->d_name), ok = 0;
+        char path[PATH_MAX], real[PATH_MAX];
+        if (rank == BL_UNUSABLE || rank < best_rank) continue;
+        long long mv = power_supply_read_ll(BACKLIGHT_CLASS_DIR, e->d_name, "max_brightness", &ok);
+        if (!ok || mv <= 0 || mv > INT_MAX) continue;
+        int n = snprintf(path, sizeof path, "%s/%s", BACKLIGHT_CLASS_DIR, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof path || (size_t)n >= size || !realpath(path, real)) continue;
+        if (rank == best_rank && syspath_compare(real, best_real) >= 0) continue;
+        best_rank = rank;
+        best_max = (int)mv;
+        memcpy(best_real, real, sizeof best_real);
+        memcpy(dir_out, path, (size_t)n + 1);
     }
     if (d) closedir(d);
     if (max_out) *max_out = best_max;
@@ -96,89 +156,105 @@ static int open_profile_hidraw(struct hidraw_bl_spec *sp_out)
     return -1;
 }
 
+/* The panel backlight: the profile's hidraw device (hidraw >= 0, the caller
+ * closes it), or the sysfs device in dir. */
+struct panel_backlight {
+    int hidraw;
+    struct hidraw_bl_spec spec;
+    char dir[PATH_MAX];
+    int max;
+};
+
+static int panel_backlight(struct panel_backlight *bl)
+{
+    bl->dir[0] = '\0';
+    bl->hidraw = open_profile_hidraw(&bl->spec);
+    if (bl->hidraw >= 0) {
+        bl->max = (int)bl->spec.max_lvl;
+        return 0;
+    }
+    return find_sysfs_backlight(bl->dir, sizeof bl->dir, &bl->max);
+}
+
 int base_brightness_get(int *cur, int *max_val)
 {
-    char dir[320], bpath[352], buf[64];
-    int mv = 0;
-    if (find_sysfs_backlight(dir, sizeof dir, &mv) == 0) {
-        snprintf(bpath, sizeof bpath, "%s/brightness", dir);
-        int fd = open(bpath, O_RDONLY | O_CLOEXEC);
-        ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
-        if (fd >= 0) close(fd);
-        if (n > 0) {
-            buf[n] = '\0';
-            int cv = atoi(buf);
-            if (cv < 0) cv = 0;
-            if (cv > mv) cv = mv;
-            if (cur) *cur = cv;
-            if (max_val) *max_val = mv;
-            return 0;
-        }
+    struct panel_backlight bl;
+    int level = 0;
+    if (panel_backlight(&bl) < 0) return -1;
+    if (bl.hidraw >= 0) {
+        uint8_t rep[2] = { (uint8_t)bl.spec.read_reg, 0 };
+        int r = ioctl(bl.hidraw, HIDIOCGFEATURE(2), rep);
+        close(bl.hidraw);
+        if (r < 0) return -1;
+        level = rep[1];
+    } else {
+        int ok = 0;
+        long long v = power_supply_read_ll(bl.dir, NULL, "brightness", &ok);
+        if (!ok) return -1;
+        level = v < 0 ? 0 : v > bl.max ? bl.max : (int)v;
     }
+    if (level > bl.max) level = bl.max;
+    if (cur) *cur = level;
+    if (max_val) *max_val = bl.max;
+    return 0;
+}
 
-    struct hidraw_bl_spec sp;
-    int hfd = open_profile_hidraw(&sp);
-    if (hfd >= 0) {
-        uint8_t rep[2] = { (uint8_t)sp.read_reg, 0 };
-        int r = ioctl(hfd, HIDIOCGFEATURE(2), rep);
-        close(hfd);
-        if (r >= 0) {
-            int lvl = rep[1] > sp.max_lvl ? (int)sp.max_lvl : (int)rep[1];
-            if (cur) *cur = lvl;
-            if (max_val) *max_val = (int)sp.max_lvl;
-            return 0;
-        }
+static int brightness_transform(const char *original, size_t length, int exists,
+                                char **replacement, size_t *replacement_length, void *arg)
+{
+    int pct = *(const int *)arg;
+    char text[32];
+    int len = snprintf(text, sizeof text, "%d\n", pct);
+    if (len < 0 || (size_t)len >= sizeof text) {
+        errno = EINVAL;
+        return -1;
     }
-    return -1;
+    if (exists && length == (size_t)len && memcmp(original, text, length) == 0) return 1;
+    char *copy = malloc((size_t)len);
+    if (!copy) return -1;
+    memcpy(copy, text, (size_t)len);
+    *replacement = copy;
+    *replacement_length = (size_t)len;
+    return 0;
 }
 
 static void save_brightness_pct(int pct)
 {
-    mkdir("/var/lib/locachy", 0755);
-    FILE *f = fopen(SAVED_BRIGHTNESS ".tmp", "w");
-    if (!f) return;
-    if (fprintf(f, "%d\n", pct) > 0 && fclose(f) == 0) {
-        rename(SAVED_BRIGHTNESS ".tmp", SAVED_BRIGHTNESS);
-    } else {
-        fclose(f);
-        unlink(SAVED_BRIGHTNESS ".tmp");
-    }
+    if (mkdir("/var/lib/locachy", 0755) < 0 && errno != EEXIST) return;
+    (void)conf_transaction(SAVED_BRIGHTNESS, brightness_transform, &pct);
 }
 
 int base_brightness_set(int target, int max_ref)
 {
-    char dir[320], bpath[352], out[32];
-    int mv = 0;
-    if (find_sysfs_backlight(dir, sizeof dir, &mv) == 0) {
-        int v = max_ref > 0 && max_ref != mv ? (int)((long long)target * mv / max_ref) : target;
-        if (v < 1 && mv > 1) v = 1;
-        if (v > mv) v = mv;
-        snprintf(bpath, sizeof bpath, "%s/brightness", dir);
-        int fd = open(bpath, O_WRONLY | O_CLOEXEC);
-        if (fd < 0) return -1;
-        int len = snprintf(out, sizeof out, "%d\n", v);
-        ssize_t w = write(fd, out, (size_t)len);
-        close(fd);
-        if (w <= 0) return -1;
-        save_brightness_pct((v * 100 + mv / 2) / mv);
-        return 0;
-    }
-
-    struct hidraw_bl_spec sp;
-    int hfd = open_profile_hidraw(&sp);
-    if (hfd >= 0) {
-        int m = (int)sp.max_lvl;
+    struct panel_backlight bl;
+    if (panel_backlight(&bl) < 0) return -1;
+    if (bl.hidraw >= 0) {
+        int m = bl.max;
         int lvl = max_ref > 0 && max_ref != m ? (target * m + max_ref / 2) / max_ref : target;
         if (lvl < 0) lvl = 0;
         if (lvl > m) lvl = m;
-        uint8_t cmd[2] = { (uint8_t)sp.write_reg, (uint8_t)(lvl * (int)sp.scale) };
-        ssize_t w = write(hfd, cmd, sizeof cmd);
-        close(hfd);
+        uint8_t cmd[2] = { (uint8_t)bl.spec.write_reg, (uint8_t)(lvl * (int)bl.spec.scale) };
+        ssize_t w = write(bl.hidraw, cmd, sizeof cmd);
+        close(bl.hidraw);
         if (w != sizeof cmd) return -1;
         save_brightness_pct((lvl * 100 + m / 2) / m);
         return 0;
     }
-    return -1;
+
+    char bpath[PATH_MAX + 16], out[32];
+    int mv = bl.max;
+    int v = max_ref > 0 && max_ref != mv ? (int)((long long)target * mv / max_ref) : target;
+    if (v < 1 && mv > 1) v = 1;
+    if (v > mv) v = mv;
+    snprintf(bpath, sizeof bpath, "%s/brightness", bl.dir);
+    int fd = open(bpath, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int len = snprintf(out, sizeof out, "%d\n", v);
+    ssize_t w = write(fd, out, (size_t)len);
+    close(fd);
+    if (w <= 0) return -1;
+    save_brightness_pct((v * 100 + mv / 2) / mv);
+    return 0;
 }
 
 int base_brightness_restore(void)

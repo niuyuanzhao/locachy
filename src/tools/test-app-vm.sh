@@ -28,8 +28,13 @@ check() {
     if "$@"; then pass "$label"; else fail "$label"; fi
 }
 
-# Build real app-init for the readiness handshake and signal forwarding.
-cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -o "$out/app-init" "$src/progs/app-init.c"
+# Build real app-init for the readiness handshake and signal forwarding, as
+# make.sh builds it: static, with the musl base library (tools/base-library.sh)
+# and the kernel's headers.
+. "$src/tools/base-library.sh"
+base_musl_for_tests "$out/base-lib"
+# shellcheck disable=SC2086
+$BASE_TEST_MUSL_CC -o "$out/app-init" "$src/progs/app-init.c" $BASE_TEST_MUSL_LINK
 pass "build: app-init compiles cleanly"
 
 # Syntax check on locachy-app and locachy-pkg.
@@ -300,10 +305,27 @@ if [ "\${1:-}" = driver-seed ]; then
     printf '%s\n' "\$img"
     exit 0
 fi
+# The disk hooks (vm_attach / vm_detach): recorded, exit 0 (attach fails with
+# TEST_ATTACH_FAIL set).
+case "\${1:-}" in
+vm-attach|vm-detach)
+    printf '%s\n' "\$*" >>"$run_root/hooks.calls"
+    [ "\$1" != vm-attach ] || [ -z "\${TEST_ATTACH_FAIL:-}" ] || exit 9
+    exit 0
+    ;;
+esac
 exec "$run_root/tools/winmaint-vm" "\$@"
 EOF
 chmod 755 "$run_root/tools/winmaint"
 : >"$run_root/driver-seed.calls"
+# locachy-app takes a VM's hooks only from a root-only program under
+# /usr/local/bin or /usr/local/lib/locachy: one there, in a tmpfs of this
+# mount namespace (root's here), and one others may write.
+mount -t tmpfs -o mode=0755 tmpfs /usr/local/lib
+install -d -m 0755 /usr/local/lib/locachy
+install -m 0755 "$run_root/tools/winmaint" /usr/local/lib/locachy/winmaint-hook
+install -m 0757 "$run_root/tools/winmaint" /usr/local/lib/locachy/writable-hook
+: >"$run_root/hooks.calls"
 # locachy-winiso double: path KIND prints TEST_WINISO_WINDOWS / TEST_WINISO_VIRTIO,
 # or exits 3 (not available) when that one is unset.
 cat >"$run_root/tools/winiso" <<'EOF'
@@ -435,11 +457,12 @@ vm_iso="$run_root/imgs/fake-win.iso"
 vm_nic="virtio"
 vm_disk_bus="virtio"
 vm_virtio_iso="$run_root/imgs/fake-virtio.iso"
+vm_attach="/usr/local/lib/locachy/winmaint-hook vm-attach"
+vm_detach="/usr/local/lib/locachy/winmaint-hook vm-detach"
 network="1"
 EOF
 for op in build rollback; do
-    err=$(app "$op" winmaint 2>&1 || true)
-    if app "$op" winmaint >/dev/null 2>&1; then
+    if err=$(app "$op" winmaint 2>&1); then
         fail "$op should refuse vm=1 app"
     elif grep -q 'is a VM app: it has no container package build' <<<"$err"; then
         pass "$op cleanly refuses vm=1 app"
@@ -447,8 +470,7 @@ for op in build rollback; do
         fail "$op unexpected error: $err"
     fi
 done
-err=$(app install winmaint sl 2>&1 || true)
-if app install winmaint sl >/dev/null 2>&1; then
+if err=$(app install winmaint sl 2>&1); then
     fail "install should refuse vm=1 app"
 elif grep -q 'is a VM app: it has no container package build' <<<"$err"; then
     pass "install cleanly refuses vm=1 app"
@@ -476,6 +498,11 @@ if [ -f "$run_root/runtime/winmaint.ready" ] && grep -q '^QMP_READY$' "$TEST_VM_
     pass "winmaint start: ready marker and QMP socket appeared"
 else
     fail "winmaint start did not become ready: $(cat "$run_root/winmaint.out" 2>/dev/null || true)"
+fi
+if [ "$(cat "$run_root/hooks.calls")" = "vm-attach --owner 1000:$(id -g 1000)" ]; then
+    pass "winmaint start: its vm_attach hook ran once, as root, with the user as --owner"
+else
+    fail "winmaint start: hook calls were: $(tr '\n' '|' <"$run_root/hooks.calls")"
 fi
 
 # Verify argv + Wayland environment passed to launcher.
@@ -565,8 +592,8 @@ fi
 # Freeze again, then stop: must thaw -> QMP cont -> QMP system_powerdown -> clean exit (NO cgroup.kill).
 LOCACHY_CLIPBOARD_TOOL="$out/fake-clipboard-ordered.sh" app freeze winmaint
 app stop winmaint
-wait "$start_pid" 2>/dev/null || true
-python3 -I - "$TEST_VM_LOG" "$run_root/cg/app_winmaint/killed.marker" <<'PY'
+start_rc=0; wait "$start_pid" || start_rc=$?
+python3 -I - "$TEST_VM_LOG" "$run_root/cg/app_winmaint/killed.marker" "$start_rc" <<'PY'
 import os, sys
 evs = [l.strip() for l in open(sys.argv[1]) if l.strip()]
 # Expect three QMP:stop (initial freeze, failed-handover freeze, final freeze),
@@ -577,8 +604,44 @@ last_cont = len(evs) - 1 - evs[::-1].index("QMP:cont")
 pd_idx = evs.index("QMP:system_powerdown")
 assert last_cont < pd_idx, f"QMP cont must precede system_powerdown on stop: {evs}"
 assert not os.path.exists(sys.argv[2]), "cgroup.kill must not be triggered when guest honors system_powerdown"
+assert sys.argv[3] == "0", f"app start exited {sys.argv[3]}, not 0 (the stop was not clean)"
 print("PASS: stop thaws + sends QMP cont -> QMP system_powerdown and exits cleanly without cgroup.kill")
 PY
+if [ "$(tr '\n' '|' <"$run_root/hooks.calls")" = "vm-attach --owner 1000:$(id -g 1000)|vm-detach|" ]; then
+    pass "winmaint stop: its vm_detach hook ran once, after the VM ended"
+else
+    fail "winmaint stop: hook calls were: $(tr '\n' '|' <"$run_root/hooks.calls")"
+fi
+
+# --- Disk hooks refused or failing: nothing starts ---
+for hook in "winmaint-hook vm-attach" "$run_root/tools/winmaint vm-attach" "/usr/local/lib/locachy/writable-hook vm-attach"; do
+    printf 'vm="1"\nvm_kind="winmaint"\nvm_attach="%s"\nvm_detach="/usr/local/lib/locachy/winmaint-hook vm-detach"\n' \
+        "$hook" >"$run_root/conf/badhook.conf"
+    setup_cg badhook
+    : >"$run_root/hooks.calls"
+    if err=$(app start badhook 2>&1); then
+        fail "vm_attach \"$hook\" should be refused"
+    elif grep -qE 'must be an absolute path|must be under /usr/local/bin or /usr/local/lib/locachy|writable by root alone' <<<"$err" &&
+         [ ! -s "$run_root/hooks.calls" ]; then
+        pass "vm_attach \"$hook\" refused before anything runs: ${err##*: }"
+    else
+        fail "vm_attach \"$hook\": unexpected: $err"
+    fi
+done
+printf 'vm="1"\nvm_kind="winmaint"\nvm_attach="/usr/local/lib/locachy/winmaint-hook vm-attach"\n' >"$run_root/conf/badhook.conf"
+setup_cg badhook
+expect_refused badhook "vm_attach needs vm_detach"
+printf 'vm="1"\nvm_kind="winmaint"\nvm_attach="/usr/local/lib/locachy/winmaint-hook vm-attach"\nvm_detach="/usr/local/lib/locachy/winmaint-hook vm-detach"\n' \
+    >"$run_root/conf/badhook.conf"
+setup_cg badhook
+: >"$run_root/hooks.calls"
+if err=$(TEST_ATTACH_FAIL=1 app start badhook 2>&1); then
+    fail "a failing vm_attach should stop the start"
+elif grep -q 'vm-attach failed; not started' <<<"$err" && ! grep -q vm-detach "$run_root/hooks.calls"; then
+    pass "a failing vm_attach stops the start with its reason; nothing to detach"
+else
+    fail "failing vm_attach: unexpected: $err / $(tr '\n' '|' <"$run_root/hooks.calls")"
+fi
 
 # --- Test C: compute kind + vm_freeze="none" (freeze is a no-op) ---
 cat >"$run_root/conf/devbox.conf" <<'EOF'
@@ -621,11 +684,11 @@ fi
 
 # Stop with ignore-powerdown would test SIGTERM fallback; test normal graceful stop here first.
 app stop devbox
-wait "$start_pid" 2>/dev/null || true
-if grep -q '^QMP:system_powerdown$' "$TEST_VM_LOG" && [ ! -e "$run_root/cg/app_devbox/killed.marker" ]; then
-    pass "compute VM stops cleanly via QMP system_powerdown"
+start_rc=0; wait "$start_pid" || start_rc=$?
+if [ "$start_rc" = 0 ] && grep -q '^QMP:system_powerdown$' "$TEST_VM_LOG" && [ ! -e "$run_root/cg/app_devbox/killed.marker" ]; then
+    pass "compute VM stops cleanly via QMP system_powerdown (start exit 0)"
 else
-    fail "compute VM stop failed"
+    fail "compute VM stop failed (start exit $start_rc)"
 fi
 
 # --- Test D: SIGTERM fallback when guest ignores ACPI powerdown ---
@@ -1230,8 +1293,12 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.sendall(b'{"execute":"quit"}\n')
     s.recv(4096)
 PY
-        wait "$rq_pid" 2>/dev/null || true
-        pass "real qemu-system-x86_64 + KVM accepts declarative Windows argv (hv-* + NVMe) and QMP stop/cont/quit"
+        rq_rc=0; wait "$rq_pid" || rq_rc=$?
+        if [ "$rq_rc" -eq 0 ]; then
+            pass "real qemu-system-x86_64 + KVM accepts declarative Windows argv (hv-* + NVMe) and QMP stop/cont/quit"
+        else
+            fail "real qemu-system-x86_64 (Windows) exited $rq_rc after QMP quit: $(if [ -r "$run_root/realqemu.out" ]; then cat "$run_root/realqemu.out"; fi)"
+        fi
     else
         kill "$rq_pid" 2>/dev/null || true
         wait "$rq_pid" 2>/dev/null || true
@@ -1272,8 +1339,12 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.sendall(b'{"execute":"quit"}\n')
     s.recv(4096)
 PY
-        wait "$rl_pid" 2>/dev/null || true
-        pass "real qemu-system-x86_64 + KVM accepts declarative Linux argv (virtio-blk iothread io_uring + virtio-net)"
+        rl_rc=0; wait "$rl_pid" || rl_rc=$?
+        if [ "$rl_rc" -eq 0 ]; then
+            pass "real qemu-system-x86_64 + KVM accepts declarative Linux argv (virtio-blk iothread io_uring + virtio-net)"
+        else
+            fail "real qemu-system-x86_64 (Linux) exited $rl_rc after QMP quit: $(if [ -r "$run_root/reallinux.out" ]; then cat "$run_root/reallinux.out"; fi)"
+        fi
     else
         kill "$rl_pid" 2>/dev/null || true
         wait "$rl_pid" 2>/dev/null || true
@@ -1332,11 +1403,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         pass
 PY
         if [ "$rw_ok" != 0 ]; then kill "$rw_pid" 2>/dev/null || true; fi
-        wait "$rw_pid" 2>/dev/null || true
-        if [ "$rw_ok" = 0 ]; then
+        rw_rc=0; wait "$rw_pid" || rw_rc=$?
+        if [ "$rw_ok" = 0 ] && [ "$rw_rc" -eq 0 ]; then
             pass "real qemu-system-x86_64 + KVM accepts the supplied installer and virtio-win CDs, the usb-storage drivers seed, virtio-blk and virtio-net (query-block: cd0 cd1 drv0 hd0)"
-        else
+        elif [ "$rw_ok" != 0 ]; then
             fail "real qemu-system-x86_64 (Windows, supplied ISOs) lacks a drive in query-block"
+        else
+            fail "real qemu-system-x86_64 (Windows, supplied ISOs) exited $rw_rc after QMP quit: $(if [ -r "$run_root/realwinauto.out" ]; then cat "$run_root/realwinauto.out"; fi)"
         fi
     else
         kill "$rw_pid" 2>/dev/null || true

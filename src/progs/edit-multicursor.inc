@@ -29,7 +29,6 @@ struct edit_multicursor {
 };
 static struct doc *mc_transaction_doc;
 
-static void mc_forget_history(struct edit_multicursor *m);
 static struct mc_caret mc_primary(const struct tab *t)
 {
     return (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 };
@@ -71,14 +70,6 @@ static struct edit_multicursor *mc_state(struct tab *t)
 }
 static size_t mc_count(const struct tab *t) { return t && t->mc ? t->mc->n : 1; }
 static int mc_block(const struct tab *t) { return t && t->mc && t->mc->block; }
-static void mc_forget_history(struct edit_multicursor *m)
-{
-    for (size_t i = 0; i < m->nhistory; i++) {
-        free(m->history[i].before.carets);
-        free(m->history[i].after.carets);
-    }
-    free(m->history); m->history = NULL; m->nhistory = 0;
-}
 static void mc_snapshot_free(struct mc_snapshot *s)
 {
     free(s->carets);
@@ -89,12 +80,22 @@ static void mc_history_free(struct mc_history *h)
     mc_snapshot_free(&h->before);
     mc_snapshot_free(&h->after);
 }
+/* Drops history entry i; the others keep their order. */
+static void mc_history_remove(struct edit_multicursor *m, size_t i)
+{
+    mc_history_free(&m->history[i]);
+    memmove(m->history + i, m->history + i + 1, (--m->nhistory - i) * sizeof *m->history);
+}
+static void mc_forget_history(struct edit_multicursor *m)
+{
+    for (size_t i = 0; i < m->nhistory; i++) mc_history_free(&m->history[i]);
+    free(m->history); m->history = NULL; m->nhistory = 0;
+}
 static void mc_free(struct tab *t)
 {
     struct edit_multicursor *m = t->mc;
     if (!m) return;
-    for (size_t i = 0; i < m->nhistory; i++) mc_history_free(&m->history[i]);
-    free(m->history);
+    mc_forget_history(m);
     free(m->needle);
     free(m->carets);
     free(m);
@@ -488,10 +489,8 @@ static void mc_history_prune(struct tab *t)
     if (!m) return;
     for (size_t i = 0; i < m->nhistory;) {
         struct mc_history *h = &m->history[i];
-        if (h->group >= t->doc->count || t->doc->groups[h->group].items != h->token) {
-            mc_history_free(h);
-            memmove(m->history + i, m->history + i + 1, (--m->nhistory - i) * sizeof *m->history);
-        } else i++;
+        if (h->group >= t->doc->count || t->doc->groups[h->group].items != h->token) mc_history_remove(m, i);
+        else i++;
     }
 }
 static struct mc_history *mc_history_begin(struct tab *t, size_t group)
@@ -499,10 +498,8 @@ static struct mc_history *mc_history_begin(struct tab *t, size_t group)
     struct edit_multicursor *m = mc_state(t);
     if (!m) return NULL;
     for (size_t i = 0; i < m->nhistory;) {
-        if (m->history[i].group >= group) {
-            mc_history_free(&m->history[i]);
-            memmove(m->history + i, m->history + i + 1, (--m->nhistory - i) * sizeof *m->history);
-        } else i++;
+        if (m->history[i].group >= group) mc_history_remove(m, i);
+        else i++;
     }
     struct mc_history *h = realloc(m->history, (m->nhistory + 1) * sizeof *h);
     if (!h) return NULL;
@@ -524,7 +521,7 @@ static void mc_finish_history(struct doc *d, size_t group)
         struct mc_history *h = &m->history[m->nhistory - 1];
         if (h->group != group) continue;
         if (d->done > group) { h->token = d->groups[group].items; mc_snapshot_take(v, &h->after); }
-        else { mc_history_free(h); m->nhistory--; }
+        else mc_history_remove(m, m->nhistory - 1);
     }
 }
 /* Single-caret edits in another split must snapshot dormant multicarets too.

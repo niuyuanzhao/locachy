@@ -5,15 +5,33 @@
  * something and waits, passwd takes a new password. The system bus is a
  * socket of its own, listening or not. No screen, keyboard or process 1: the
  * screen is a grid of text, keys are typed once what they wait for is shown.
- * Nothing of the system's PAM configuration or passwords.
+ * Nothing of the system's PAM configuration or passwords. Its settings are a
+ * fixture rc.conf (base/rc.c built with -DRC_CONF ahead of the base library).
  * test-lock SCRATCH_DIR (a new directory; as root, for pam_exec).
- * Build with -DAUTH_TEST, progs/auth.c and -lpam. */
+ * Build with -DAUTH_TEST, -DRC_CONF, base/rc.c, progs/auth.c and -lpam.
+ * The screen's and the keyboard's stand-ins take test_ names so the base
+ * library's screen.o and keys.o linked beside them keep their own. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <shadow.h>
 static struct spwd *fixture_getspnam(const char *name);
 #define getspnam fixture_getspnam
+#define screen_open test_screen_open
+#define screen_extended test_screen_extended
+#define screen_is_extended test_screen_is_extended
+#define screen_output_count test_screen_output_count
+#define screen_output_current test_screen_output_current
+#define screen_output_select test_screen_output_select
+#define screen_cols test_screen_cols
+#define screen_rows test_screen_rows
+#define screen_pixels test_screen_pixels
+#define screen_fill_px test_screen_fill_px
+#define screen_text test_screen_text
+#define screen_bar test_screen_bar
+#define screen_flush test_screen_flush
+#define keys_open test_keys_open
+#define key_poll_many test_key_poll_many
 #define main lock_main
 #include "../progs/lock.c"
 #include "i18n-stub.h"
@@ -39,22 +57,24 @@ static struct spwd *fixture_getspnam(const char *name)
     return &sp;
 }
 
+/* The devices' switches in the fixture rc.conf, read by the lock at its start. */
 static int fingerprint_on, face_on;
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
+static void set_devices(void)
 {
-    fn("unlock_fingerprint", fingerprint_on ? "1" : "0", arg);
-    fn("unlock_face", face_on ? "1" : "0", arg);
-    return 0;
+    assert(rc_set("unlock_fingerprint", fingerprint_on ? "1" : "0") == 0);
+    assert(rc_set("unlock_face", face_on ? "1" : "0") == 0);
 }
 
 #define COLS 100
 #define ROWS 30
 static char grid[ROWS][COLS + 1];
 int screen_open(const char *font) { (void)font; return 1; }
+int screen_extended(int on) { (void)on; return 0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_count(void) { return 1; }
+int screen_output_current(void) { return 0; }
+int screen_output_select(int index) { (void)index; return 0; }
 int keys_open(void) { return 1; }
-int control_fd(void) { return -1; }
-int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds)
-{ (void)sock; (void)msg; (void)len; (void)fds; (void)nfds; abort(); }
 int screen_cols(void) { return COLS; }
 int screen_rows(void) { return ROWS; }
 void screen_pixels(int *w, int *h) { *w = COLS * 8; *h = ROWS * 16; }
@@ -63,15 +83,8 @@ void screen_fill_px(int x, int y, int w, int h, uint32_t rgb)
     (void)x; (void)y; (void)w; (void)h; (void)rgb;
     memset(grid, ' ', sizeof grid);
 }
-int ui_cells(const char *s) { return (int)strlen(s); }
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 void screen_flush(void) {}
-void screen_fill(int col, int row, int cols, int rows, uint32_t rgb)
-{
-    (void)rgb;
-    for (int r = row; r < row + rows && r < ROWS; r++)
-        for (int c = col; c < col + cols && c < COLS; c++) grid[r][c] = ' ';
-}
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
     (void)fg; (void)bg;
@@ -212,6 +225,7 @@ static void run(void)
     submitted = 0;
     status_line[0] = '\0';
     forget_typed();
+    set_devices();
     step_at = key_at = 0;
     t0 = step_since = now_ms();
     assert(lock_main() == 0);
@@ -223,6 +237,8 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IOLBF, 0);
+    assert(unsetenv("LOCACHY_CONTROL") == 0); /* no process 1: the lock tells nobody it is shown */
+    assert(unlink(RC_CONF) == 0 || errno == ENOENT);
     assert(mkdir(argv[1], 0700) == 0 && realpath(argv[1], dir));
     snprintf(confdir, sizeof confdir, "%s/pam.d", dir);
     assert(mkdir(confdir, 0700) == 0);

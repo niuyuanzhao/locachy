@@ -109,6 +109,9 @@ def main():
     check("rclone mount appears at Drives/<remote with space>", True)
     check("the existing remote file is listed", wait(lambda: (point / "existing.txt").exists(), 10))
     check("status reports ready", wait(lambda: "\tready\t" in status(), 10), status())
+    fuse_conf = base / "fuse.conf"
+    check("the supervisor added user_allow_other to fuse.conf exactly once",
+          fuse_conf.is_file() and fuse_conf.read_text().splitlines().count("user_allow_other") == 1)
 
     # Propagation: a namespace created before the mount (a running container) sees it.
     probe = subprocess.run(["unshare", "--mount", "--propagation", "slave", "--", "sh", "-c",

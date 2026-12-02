@@ -40,10 +40,13 @@ find "$out" -mindepth 1 -delete
 mkdir -p "$out/state" "$out/network"
 mount -t tmpfs tmpfs /run
 mkdir -p /run/netns
+# rc.conf as clash-client reads it (locachy-config rc get): /etc/locachy/rc.conf
+# is DIR/rc.conf (test-network-root.sh).
+. "$src/tools/test-network-root.sh"
+network_root "$src" "$out" "$out/rc.conf" || { echo "FAIL the test's rc.conf root (overlays, locachy-config)"; exit 1; }
 # Clash on, TUN (rc.conf), the policy's files in DIR.
 printf 'service_clash="/usr/local/lib/locachy/clash-client"\nclash_mode="tun"\n' >"$out/rc.conf"
-export LOCACHY_CLASH_RC=$out/rc.conf LOCACHY_NETWORK_RC=$out/rc.conf LOCACHY_NETWORK_STATE=$out/network \
-    LOCACHY_NETWORK_NETNS=$ns
+export LOCACHY_NETWORK_RC=$out/rc.conf LOCACHY_NETWORK_STATE=$out/network LOCACHY_NETWORK_NETNS=$ns
 unset LOCACHY_NETWORK_HELPER LOCACHY_CLASH_CLIENT LOCACHY_TOR_ENFORCE
 cc() { LOCACHY_CLASH_STATE=$out/state LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo bash "$src/link/clash-client" "$@"; }
 # The service, in the background: exec, so that $! is clash-client itself,
@@ -89,7 +92,7 @@ check "each own key once: mixed-port, allow-lan, dns, tun, secret, controller" \
 check "theirs gone: port 7891, socks 7892, 0.0.0.0:9091, secret theirs, nameserver 1.2.3.4, hosts, rule-providers" \
     "! grep -q -e 7891 -e 7892 -e 9091 -e theirs -e 1.2.3.4 -e 6.6.6.6 -e rule-providers -e pwn.yaml $out/tun.yaml"
 check "the first rules before theirs, at their indentation" \
-    "grep -A4 '^rules:' $out/tun.yaml | tr '\n' '|' | grep -q '^rules:|- PROCESS-NAME,tailscaled,DIRECT|- DOMAIN,ipinfo.io,DIRECT|- DST-PORT,123,DIRECT|- DOMAIN-SUFFIX,example.com,Choose|'"
+    "grep -A4 '^rules:' $out/tun.yaml | tr '\n' '|' | grep -q '^rules:|- PROCESS-NAME,tailscaled,DIRECT|- AND,((UID,0),(DOMAIN,ipinfo.io)),DIRECT|- DST-PORT,123,DIRECT|- DOMAIN-SUFFIX,example.com,Choose|'"
 check "tun: auto-route, Tailscale's addresses left out" \
     "grep -q 'auto-route: true' $out/tun.yaml && grep -q '100.64.0.0/10' $out/tun.yaml"
 check "proxy mode: no tun" "[ \$(top tun $out/proxy.yaml) = 0 ] && grep -q '^mixed-port: 7890' $out/proxy.yaml"
@@ -136,14 +139,19 @@ kill -TERM $svc
 wait $svc
 check "started again and ended: nothing left" "! up && [ \$(rules) = 0 ]"
 
-# 4. Fail-closed TUN firewall when service_clash is enabled in rc.conf.
+# 4. Fail-closed TUN firewall when service_clash is enabled in rc.conf (the
+#    network policy loads it: clash-client --enforce is gone).
 printf 'service_clash="/usr/local/lib/locachy/clash-client"\nclash_mode="tun"\n' >"$out/rc.conf"
-cc --enforce
+python3 "$src/link/locachy_network.py" reconcile
 check "TUN firewall loaded: unprivileged direct TCP is refused while mihomo is down" \
     "ip netns exec $ns nft list table inet locachy-clash >/dev/null 2>&1 && ! ip netns exec $ns setpriv --reuid=1000 --regid=1000 --clear-groups -- python3 -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"10.99.0.7\", 80))' 2>/dev/null"
+check "clash-client --enforce is gone (usage of the daemon, never a firewall change of its own)" \
+    "! grep -q -- '--enforce' $src/link/clash-client"
 : >"$out/rc.conf"
-cc --unenforce
+python3 "$src/link/locachy_network.py" reconcile
 check "Clash off: TUN firewall removed" "! ip netns exec $ns nft list table inet locachy-clash >/dev/null 2>&1"
+check "the timezone lookup goes direct for root only (timezone-client), never a container's" \
+    "grep -q 'AND,((UID,0),(DOMAIN,ipinfo.io)),DIRECT' $out/tun.yaml && ! grep -q '^- DOMAIN,ipinfo.io,DIRECT' $out/tun.yaml"
 ip netns del "$ns"
 
 [ $fail = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; tail -5 "$out/service.log"; }

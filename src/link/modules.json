@@ -265,11 +265,15 @@
     "default_wizard": false
   },
   "compute": {
-    "description": "Headless compute node micro-VM support (qemu-base, virtiofsd)",
+    "description": "Headless compute node with rootless system containers (Podman, crun), micro-VMs (qemu-base, virtiofsd) and YAML CDI GPU specs (python-yaml)",
     "packages": [
       "qemu-base",
-      "virtiofsd"
+      "virtiofsd",
+      "python-yaml",
+      "podman",
+      "crun"
     ],
+    "gpu": "cdi",
     "rc": {},
     "default_standalone": false,
     "default_wizard": false

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "view-pdf.h"
+#include "view-proto.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -235,10 +236,6 @@ static void apply_spec(view_pdf *p, pdf_annot *a, unsigned mask, const view_pdf_
         if (!pdf_annot_has_default_appearance(ctx, a)) argument(ctx, "annotation has no text style");
         pdf_set_annot_default_appearance(ctx, a, s->font ? s->font : "Helv", s->font_size, s->color_n, s->color);
     }
-    if (mask & VIEW_PDF_STAMP_IMAGE) {
-        if (pdf_annot_type(ctx, a) != PDF_ANNOT_STAMP || !s->stamp_image) argument(ctx, "stamp image required");
-        pdf_set_annot_stamp_image(ctx, a, s->stamp_image);
-    }
     if (mask & VIEW_PDF_GEOMETRY) {
         if (pdf_annot_has_quad_points(ctx, a)) {
             if (s->quad_count < 1) argument(ctx, "markup requires text quads");
@@ -273,7 +270,6 @@ view_pdf_id view_pdf_create_annotation(view_pdf *p, int number, const view_pdf_a
         if (pdf_annot_has_border(ctx, a)) mask |= VIEW_PDF_WIDTH;
         if (pdf_annot_has_icon_name(ctx, a)) mask |= VIEW_PDF_ICON;
         if (pdf_annot_has_default_appearance(ctx, a)) mask |= VIEW_PDF_TEXT_STYLE;
-        if (s->stamp_image) mask |= VIEW_PDF_STAMP_IMAGE;
         apply_spec(p, a, mask, s);
         id = object_id(ctx, number, pdf_annot_obj(ctx, a));
         char name[64]; snprintf(name, sizeof(name), "locachy-%d-%llu", id.object, (unsigned long long)p->revision);
@@ -484,11 +480,11 @@ void view_pdf_drop_signatures(fz_context *ctx, view_pdf_signatures *list)
     for (int i = 0; i < list->count; ++i) {
         view_pdf_signature *s = &list->items[i];
         fz_free(ctx, s->field); fz_free(ctx, s->name); fz_free(ctx, s->reason); fz_free(ctx, s->location);
-        fz_free(ctx, s->date); fz_free(ctx, s->signatory); fz_free(ctx, s->error);
+        fz_free(ctx, s->date); fz_free(ctx, s->error);
     }
     fz_free(ctx, list->items); *list = (view_pdf_signatures){0};
 }
-struct sig_walk { view_pdf *p; view_pdf_signatures *list; pdf_pkcs7_verifier *verifier; };
+struct sig_walk { view_pdf *p; view_pdf_signatures *list; };
 static void signature_field(fz_context *ctx, pdf_obj *o, void *arg, pdf_obj **inherited)
 {
     (void)inherited;
@@ -511,27 +507,11 @@ static void signature_field(fz_context *ctx, pdf_obj *o, void *arg, pdf_obj **in
         fz_try(ctx) { s->change_status = pdf_validate_signature(ctx, w->p->doc, o); }
         fz_catch(ctx) { s->error = copy(ctx, fz_convert_error(ctx, NULL)); }
     }
-    if (!s->signed_value || !w->verifier) return;
-    pdf_pkcs7_distinguished_name *dn = NULL;
-    fz_var(dn);
-    fz_try(ctx) {
-        s->digest_status = pdf_check_digest(ctx, w->verifier, w->p->doc, o);
-        s->certificate_status = pdf_check_certificate(ctx, w->verifier, w->p->doc, o);
-        dn = pdf_signature_get_signatory(ctx, w->verifier, w->p->doc, o);
-        if (dn) s->signatory = pdf_signature_format_distinguished_name(ctx, dn);
-    }
-    fz_always(ctx) { pdf_signature_drop_distinguished_name(ctx, dn); }
-    fz_catch(ctx) {
-        fz_free(ctx, s->error); s->error = NULL;
-        s->error = copy(ctx, fz_convert_error(ctx, NULL));
-        if (s->digest_status == VIEW_PDF_SIGNATURE_UNAVAILABLE) s->digest_status = VIEW_PDF_SIGNATURE_FAILED;
-        if (s->certificate_status == VIEW_PDF_SIGNATURE_UNAVAILABLE) s->certificate_status = VIEW_PDF_SIGNATURE_FAILED;
-    }
 }
-view_pdf_signatures view_pdf_list_signatures(view_pdf *p, pdf_pkcs7_verifier *verifier)
+view_pdf_signatures view_pdf_list_signatures(view_pdf *p)
 {
     fz_context *ctx = p->ctx; view_pdf_signatures list = {0};
-    struct sig_walk w = {p, &list, verifier};
+    struct sig_walk w = {p, &list};
     pdf_page *page = NULL;
     fz_var(list); fz_var(page);
     fz_try(ctx) {
@@ -580,8 +560,8 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
     char temp[80] = {0}; struct stat old = {0};
     fz_var(out); fz_var(file); fz_var(resolved); fz_var(parent); fz_var(base);
     fz_var(dirfd); fz_var(fd); fz_var(temp_exists); fz_var(existed);
-    if (getuid() != 1000 || geteuid() != 1000 || getgid() != 1000 || getegid() != 1000)
-        argument(ctx, "PDF save requires unprivileged uid/gid 1000; root refused");
+    if (getuid() != VIEW_USER || geteuid() != VIEW_USER || getgid() == 0 || getegid() == 0)
+        argument(ctx, "PDF save requires the desktop user (view-proto.h VIEW_USER), never root");
     if (!path || !*path || flags & ~VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION) argument(ctx, "invalid save request");
     if (signed_fields(p) && p->signature_changes && !(flags & VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION))
         argument(ctx, "saving signatures requires explicit invalidation consent");

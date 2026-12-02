@@ -32,26 +32,22 @@ rm -rf "$out"
 mkdir -p "$out"
 cd "$out"
 
-protocols="wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 xdg-shell
-    wlr-foreign-toplevel-management-unstable-v1 fractional-scale-v1 viewporter relative-pointer-unstable-v1"
-for p in $protocols; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$p-protocol.c"
-done
-cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE -I$src/base/include -I$src/base -I$out $(pkg-config --cflags freetype2 fontconfig libnm)"
-base=$(ls "$src"/base/*.c | grep -v '/ime.c$')
-# The input method only where the system has Rime (an optional module).
-ime=
-if [ -e /usr/include/rime_api.h ]; then
-    ime="-DCONFIG_IME $src/base/ime.c -lrime"
-fi
-# The bar looks for the containers' .desktop files in their state: OUT's.
-$cc -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -DSEAT_CLIENT="\"$out/seat-client\"" \
-    -DOPEN_CONTAINERS="\"$out/containers\"" \
-    -o locachy-bar "$src/progs/bar.c" $base $ime $(for p in $protocols; do printf '%s-protocol.c ' $p; done) \
-    $(pkg-config --libs freetype2 fontconfig libnm) -lwayland-client -lwayland-cursor -lxkbcommon -lm || exit 1
-musl-gcc -static -O2 -o xdg-open "$src/progs/xdg-open.c" || exit 1
-$cc -o test-uinput "$src/tools/test-uinput.c" || exit 1
+# The base library (tools/base-library.sh), as make.sh links every program;
+# its Wayland protocols' code is in it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+# The input method's programs: Rime before the shared libraries (make.sh's
+# LIB_IME); the input method only where the system has Rime (IME_CFLAGS).
+ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
+cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE $BASE_CFLAGS -I$src/base/include -I$src/base -I$BASE_TEST_PROTO"
+# The bar looks for the containers' .desktop files in their state: OUT's
+# (base/open.c with that path, ahead of the library).
+$cc $IME_CFLAGS -DSEAT_CLIENT="\"$out/seat-client\"" -DOPEN_CONTAINERS="\"$out/containers\"" \
+    -o locachy-bar "$src/base/open.c" "$src/progs/bar.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $ime_link || exit 1
+# Static, as make.sh builds it: the musl base library with the kernel's headers.
+base_musl_for_tests "$out/base-musl" || exit 1
+$BASE_TEST_MUSL_CC -o xdg-open "$src/progs/xdg-open.c" $BASE_TEST_MUSL_LINK || exit 1
+$cc -o test-uinput "$src/tools/test-uinput.c" $BASE_TEST_LINK || exit 1
 modprobe uinput 2>/dev/null || true
 
 # A program for the test containers: it writes what it was given.
@@ -233,7 +229,7 @@ echo "== 5. a folder"
 waitfor 6
 for i in $(seq 20); do grep -qxF -e "--window files $docs" $out/window 2>/dev/null && break; sleep 0.25; done
 check "a folder opens a file manager window, not home" \
-    "grep -qxF -e \"--window files $docs\" $out/window && [ ! -e /run/locachy/files-request ] && [ ! -s $out/home ]"
+    "grep -qxF -e \"--window files $docs\" $out/window && [ ! -s $out/home ]"
 echo "== 6. outside the shared folders"
 waitfor 7
 check "a file outside the shared folders is refused" "grep -q \"^4 /etc/os-release\" $f.asked && grep -q \"not in a shared folder\" $f.asked.err"

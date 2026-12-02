@@ -1,12 +1,9 @@
-/* Pinned ChromiumOS Adaptive Charging model artifacts (ADAPTIVE_CHARGING_20230314).
- * Must match src/link/battery-adaptive-manifest.json exactly (checked by
- * test-battery-adaptive.c). */
+/* Generated from src/link/battery-adaptive-manifest.json by
+ * `locachy-battery-model emit-header`. Do not edit by hand. */
 #ifndef LOCACHY_BATTERY_MODEL_PINS_H
 #define LOCACHY_BATTERY_MODEL_PINS_H
 
 #include <stddef.h>
-
-#define BAT_MODEL_ID           "ADAPTIVE_CHARGING_20230314"
 
 #define BAT_MODEL_TFLITE_NAME  "mlservice-model-adaptive_charging-20230314.tflite"
 #define BAT_MODEL_TFLITE_SIZE  ((size_t)124324u)

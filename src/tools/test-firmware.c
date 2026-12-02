@@ -2,7 +2,8 @@
  * Drive firmware (the TUI of fwupd, BIOS settings and flashrom) by its keys
  * and pointer over a hermetic helper script double.
  *   test-firmware DIR
- * Build with base/ui.c.
+ * Build with base/ui.c, base/text.c and base/tty-backend.c (without
+ * CONFIG_TTY: tty_backend_maybe_sudo does nothing).
  */
 #include <assert.h>
 #include <stdarg.h>
@@ -25,6 +26,16 @@ static char *dpath(const char *rel);
 #include "../progs/firmware.c"
 #include "i18n-stub.h"
 #undef main
+static char *fw_argv[] = { "firmware", NULL }; /* main's arguments, as the program is started */
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+void screen_cursor(int shape) { (void)shape; }
+void key_close_kept(void) {}
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
+void tty_backend_maybe_sudo(int argc, char **argv) { (void)argc; (void)argv; }
 
 static char *dpath(const char *rel)
 {
@@ -274,14 +285,14 @@ int main(int argc, char **argv)
      * does. */
     script = (const int[]){ 27, 'q', KEY('q', KEYS_ALT), K_ACT_HOME, K_F1, 27, KEY('q' & 0x1F, KEYS_CTRL), 0 };
     step = 0;
-    assert(firmware_main() == 0 && step == 7);
+    assert(firmware_main(1, fw_argv) == 0 && step == 7);
     assert(screen_contains("Ctrl+Q: quit") && !screen_contains("q: home"));
     script = (const int[]){ K_F1, CTRL_Q, 0 }; /* Ctrl+Q in the help quits too */
     step = 0;
-    assert(firmware_main() == 0 && step == 2);
+    assert(firmware_main(1, fw_argv) == 0 && step == 2);
     script = (const int[]){ K_CLOSE, 0 };
     step = 0;
-    assert(firmware_main() == 0 && step == 1);
+    assert(firmware_main(1, fw_argv) == 0 && step == 1);
     puts("PASS firmware: Esc, q, Alt+q and home's key at the top stay; F1 helps; Ctrl+Q and the window's close quit");
 
     /* 1. Devices page -> Enter releases -> select downgrade -> N cancel -> Y confirm -> wait -> Esc -> Tab BIOS -> Right cycles -> Tab SPI -> Right selects ch341a_spi -> 'p' probe -> wait;
@@ -293,7 +304,7 @@ int main(int argc, char **argv)
         CTRL_Q, 0
     };
     step = 0;
-    assert(firmware_main() == 0);
+    assert(firmware_main(1, fw_argv) == 0);
     assert(detected_bytes == 4096 && strstr(detected_chip, "W25Q64.V") != NULL);
     assert(page == PAGE_SPI && !in_releases);
 
@@ -301,7 +312,7 @@ int main(int argc, char **argv)
     snprintf(picked_file, sizeof picked_file, "%s", bad_rom);
     script = (const int[]){ 'w', CTRL_Q, 0 };
     step = 0;
-    assert(firmware_main() == 0);
+    assert(firmware_main(1, fw_argv) == 0);
     assert(screen_contains("Refused: image is 2048 B, but probed chip is 4096 B."));
 
     /* The question: Alt+y, home's key, q and other keys are no answer; it
@@ -310,18 +321,18 @@ int main(int argc, char **argv)
     snprintf(picked_file, sizeof picked_file, "%s", good_rom);
     script = (const int[]){ 'w', KEY('y', KEYS_ALT), K_ACT_HOME, 'q', 'x', K_SHOWN, CTRL_Q, 0 };
     step = 0;
-    assert(firmware_main() == 0 && confirming == CONF_SPI_WRITE);
+    assert(firmware_main(1, fw_argv) == 0 && confirming == CONF_SPI_WRITE);
     confirming = CONF_NONE;
     script = (const int[]){ 'w', '\n', CTRL_Q, 0 };
     step = 0;
-    assert(firmware_main() == 0 && confirming == CONF_NONE && screen_contains("Cancelled; nothing written."));
+    assert(firmware_main(1, fw_argv) == 0 && confirming == CONF_NONE && screen_contains("Cancelled; nothing written."));
     read_calls(calls, sizeof calls);
     assert(count_of(calls, "spi-write") == 0);
     puts("PASS firmware: a question waits through Alt+y, home's key, q and a return to the screen; Enter is no");
 
     script = (const int[]){ 'w', 'n', 'w', 'y', -1, -1, CTRL_Q, 0 };
     step = 0;
-    assert(firmware_main() == 0);
+    assert(firmware_main(1, fw_argv) == 0);
 
     read_calls(calls, sizeof calls);
     assert(strstr(calls, "fwupd-action install-release sys01 https://lvfs/25.cab") != NULL);
@@ -331,6 +342,35 @@ int main(int argc, char **argv)
     assert(strstr(calls, "--expected-size 4096") != NULL);
     assert(!strstr(calls, "bad.rom"));
     assert(count_of(calls, "spi-write") == 1);
+
+    /* A helper that fails says why: fwupd's reason on the Devices page and
+     * the BIOS page, never "nothing there"; a refused change gives its reason. */
+    hf = fopen(FW_HELPER, "w");
+    assert(hf);
+    fprintf(hf,
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  fwupd-devices) echo 'locachy-firmware: fwupd: daemon is broken (code 14)' >&2; exit 1 ;;\n"
+            "  bios-list) echo 'No kernel firmware attributes, and fwupd: denied' >&2; exit 1 ;;\n"
+            "  spi-programmers) printf 'internal\\t1\\tInternal SPI\\n'; echo 'USB programmers not listed: flashrom -L failed' >&2; exit 1 ;;\n"
+            "esac\n");
+    fclose(hf);
+    page = PAGE_FWUPD;
+    script = (const int[]){ CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0);
+    assert(screen_contains("fwupd failed: locachy-firmware: fwupd: daemon is broken (code 14)"));
+    assert(!screen_contains("No updatable devices reported yet"));
+    script = (const int[]){ '\t', CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && page == PAGE_BIOS);
+    assert(screen_contains("BIOS settings not read: No kernel firmware attributes, and fwupd: denied"));
+    assert(!screen_contains("No kernel firmware-attributes exposed"));
+    script = (const int[]){ '\t', CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && page == PAGE_SPI && nprogs >= 1 && strcmp(progs[0].spec, "internal") == 0);
+    assert(screen_contains("USB programmers not listed: flashrom -L failed"));
+    puts("PASS firmware: a failing helper's reason is shown (fwupd, BIOS settings, programmers), not an empty list");
 
     puts("test-firmware C UI: fwupd releases, BIOS settings, SPI probe, size guard and Y/N confirmations PASSED.");
     return 0;

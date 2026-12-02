@@ -2,6 +2,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* the doubles below stand in for the base library's own (it is linked too) */
+#define rc_read test_rc_read
+#define say test_say
+#define conf_transaction test_conf_transaction
+#define ime_caps_key test_ime_caps_key
+#define ime_set_caps test_ime_set_caps
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +46,67 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
     (void)arg;
     return 0;
 }
+
+/* Fixture conf_transaction for keys_set_keyboard (this test provides its own
+ * rc_read stub and does not link base/rc.c). */
+int conf_transaction(const char *path, conf_transform transform, void *arg)
+{
+    if (!path || !transform) { errno = EINVAL; return -1; }
+    char *orig = NULL;
+    size_t len = 0;
+    int exists = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        exists = 1;
+        size_t cap = 256;
+        orig = malloc(cap);
+        if (!orig) { fclose(f); return -1; }
+        for (;;) {
+            if (len + 1 >= cap) {
+                cap *= 2;
+                char *p = realloc(orig, cap);
+                if (!p) { free(orig); fclose(f); return -1; }
+                orig = p;
+            }
+            size_t n = fread(orig + len, 1, cap - len - 1, f);
+            len += n;
+            if (n == 0) break;
+        }
+        int ferr = ferror(f);
+        fclose(f);
+        if (ferr) { free(orig); errno = EIO; return -1; }
+        orig[len] = '\0';
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    char *rep = NULL;
+    size_t rlen = 0;
+    int action = transform(orig ? orig : "", len, exists, &rep, &rlen, arg);
+    free(orig);
+    if (action < 0) { free(rep); return -1; }
+    if (action == 1) { free(rep); return 0; }
+    char tmp[1024];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) {
+        free(rep);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    FILE *w = fopen(tmp, "wb");
+    if (!w) { free(rep); return -1; }
+    int err = 0;
+    if (rlen > 0 && fwrite(rep, 1, rlen, w) != rlen) err = EIO;
+    if (fclose(w) != 0 && !err) err = errno ? errno : EIO;
+    free(rep);
+    if (err) { unlink(tmp); errno = err; return -1; }
+    if (rename(tmp, path) < 0) {
+        int saved = errno;
+        unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
 void say(const char *fmt, ...) { (void)fmt; }
 void ime_caps_key(int pressed, int locked) { (void)pressed; (void)locked; }
 void ime_set_caps(int locked) { ime_caps = locked; }
@@ -258,7 +325,7 @@ int main(void)
     /* Caps and Num Lock on the LEDs, with the console's keyboard off. */
     tables[0].modifier_role[KEY_CAPSLOCK] = KEYS_CAPS;
     tables[0].modifier_role[KEY_LEFTCTRL] = KEYS_CTRL;
-    tables[0].modifier_role[KEY_NUMLOCK] = ROLE_NUM;
+    tables[0].modifier_role[KEY_NUMLOCK] = KEYS_NUM;
     caps = num = 0;
     for (int i = 0; i < 3; i++) {
         assert(pipe2(queues[i], O_CLOEXEC | O_NONBLOCK) == 0);

@@ -52,9 +52,12 @@ OTHER
 msgfmt --check -o "$out/catalogs/zh_CN/LC_MESSAGES/other-library.mo" "$out/other.po"
 localedef -i zh_CN -f UTF-8 "$out/locales/zh_CN.UTF-8"
 localedef -i C -f UTF-8 "$out/locales/C.UTF-8"
-gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" \
-    "$src/tools/test-i18n.c" "$src/base/i18n.c" "$src/base/rc.c" "$src/base/say.c" "$src/base/ui.c" \
-    -o "$out/test-i18n"
+# The base library (tools/base-library.sh), as every program links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+# shellcheck disable=SC2086
+gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I"$src/base/include" -I"$src/base" \
+    "$src/tools/test-i18n.c" $BASE_TEST_LINK -o "$out/test-i18n"
 mkdir -p "$out/real/zh_CN/LC_MESSAGES"
 msgfmt --check --statistics -o "$out/real/zh_CN/LC_MESSAGES/locachy.mo" "$src/po/zh_CN.po"
 LOCPATH="$out/locales" "$out/test-i18n" "$out/catalogs" "$out/real"

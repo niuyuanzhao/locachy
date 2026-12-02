@@ -25,8 +25,10 @@ static int fixture_chown(const char *, uid_t, gid_t);
 static int fixture_fchown(int, uid_t, gid_t);
 static int fixture_unlinkat(int, const char *, int);
 static int fixture_poll(struct pollfd *, nfds_t, int);
-static char control_path[256], locked_path[256];
+static char control_path[256], locked_path[256], disks_path[256];
 #define DRIVES_CONTROL control_path
+#define DRIVES_DISKS disks_path
+#define DRIVES_VOLUMES "/nonexistent/volumes.json"
 #define DRIVES_LOCKED locked_path
 #define HOST_BUS "/nonexistent/bus"
 #define fopen fixture_fopen
@@ -42,6 +44,9 @@ static char control_path[256], locked_path[256];
 #define poll fixture_poll
 #define main drives_main
 #include "../progs/drives.c"
+/* The mount table walk (base_mountinfo_each) and file reads drives.c makes
+ * through the base library: compiled here so they read the fixtures too. */
+#include "../base/file-io.c"
 #undef main
 #undef fopen
 #undef opendir
@@ -54,6 +59,7 @@ static char control_path[256], locked_path[256];
 #undef fchown
 #undef unlinkat
 #undef poll
+#include "../base/uevent.c" /* the shared uevent socket drives.c uses */
 #include "i18n-stub.h"
 
 static char scratch[200], mount_table[16384];
@@ -130,10 +136,12 @@ int main(int argc, char **argv)
     snprintf(path, sizeof path, "%s/Drives/Empty", scratch); assert(mkdir(path, 0700) == 0);
     snprintf(path, sizeof path, "%s/control", scratch); assert(mkdir(path, 0700) == 0);
     snprintf(control_path, sizeof control_path, "%s/control/socket", scratch);
+    snprintf(disks_path, sizeof disks_path, "%s/drives-disks", scratch);
     snprintf(locked_path, sizeof locked_path, "%s/locked", scratch);
     snprintf(mount_table, sizeof mount_table,
              "1 0 0:1 / / rw - tmpfs root rw\n2 1 0:77 / %s/Drives/Cloud rw - fuse.rclone cloud: rw\n", scratch);
-    assert(drives_main() == 0 && unmounts == 0 && removals == 0);
+    char *dargv[] = { "drives", NULL };
+    assert(drives_main(1, dargv) == 0 && unmounts == 0 && removals == 0);
     assert(mounts == 2 && bind_flags == (MS_BIND | MS_REC));
     puts("PASS startup preserves cloud mounts and empty user folders; recursive bind retains child mounts");
     struct stat cs;

@@ -322,7 +322,7 @@ def audit_aur_sed(sed_path, work_root, aur_cache):
 def render_markdown(title, rows, errors):
     lines = [f"## {title}", "", "| Target | Upstream | Updated | Status | Detail |", "| --- | --- | --- | --- | --- |"]
     for row in rows:
-        icon = "PASS" if row["status"] == "PASS" else "**FAIL**"
+        icon = row["status"] if row["status"] in ("PASS", "SKIP") else "**FAIL**"
         detail = row["detail"].replace("\n", " ").replace("|", "\\|")
         lines.append(f"| `{row['target']}` | `{row['upstream']}` | {row['updated']} | {icon} | {detail} |")
     if errors:
@@ -361,6 +361,13 @@ def cmd_audit(args):
         pkgbuilds_dir = SOURCE / "pkgbuilds"
         for entry in sorted(pkgbuilds_dir.iterdir()):
             if not (entry.is_dir() and (entry / "upstream.json").is_file()):
+                continue
+            if u.is_git_tracked(entry):
+                # Not a distribution recipe: its upstream is a git repository,
+                # pinned when it is installed (locachy_upstream.prepare_git_candidate).
+                rows.append({"kind": "pkgbuild", "target": f"pkgbuilds/{entry.name}", "upstream": "git",
+                             "updated": "-", "status": "SKIP",
+                             "detail": "git upstream: its commit is pinned when installed, not audited here"})
                 continue
             try:
                 rows.append(audit_pkgbuild(u, entry.name, entry, work_root, src_cache))

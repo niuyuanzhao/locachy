@@ -28,6 +28,23 @@ config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
 
 
+_BASE_LINK = []
+
+
+def base_link():
+    """The base library's link arguments, as every C test links it
+    (tools/base-library.sh: the runner's LOCACHY_BASE_LIB, else one built
+    once in the scratch directory)."""
+    if not _BASE_LINK:
+        scratch = tempfile.mkdtemp(prefix="locachy-config-base-", dir=SCRATCH)
+        unittest.addModuleCleanup(shutil.rmtree, scratch, True)
+        _BASE_LINK.extend(subprocess.run(
+            ["sh", "-c", 'src=$0; . "$src/tools/base-library.sh" && base_for_tests "$1" >&2 && '
+             'printf "%s" "$BASE_TEST_LINK"', str(SOURCE), str(Path(scratch) / "base-lib")],
+            check=True, capture_output=True, text=True, timeout=1800).stdout.split())
+    return _BASE_LINK
+
+
 class ConfigTransactions(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="locachy-config-", dir=SCRATCH)
@@ -41,20 +58,28 @@ class ConfigTransactions(unittest.TestCase):
         self.helper = self.root / "helper"
         self.cli = self.root / "locachy-config"
         cc = shutil.which("gcc") or "cc"
-        common = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(SOURCE / "base/include")]
-        subprocess.run(common + [str(SOURCE / "base/rc.c"), str(SOURCE / "tools/test-config-helper.c"),
+        common = [cc, "-std=c11", "-O2", "-flto=auto", "-Wall", "-Wextra", "-Werror", "-I", str(SOURCE / "base/include")]
+        link = base_link()
+        subprocess.run(common + [str(SOURCE / "tools/test-config-helper.c"), *link,
                                  "-o", str(self.helper)], check=True, capture_output=True, text=True)
         say = self.root / "say.c"
         say.write_text("void say(const char *fmt, ...) { (void)fmt; }\n", encoding="utf-8")
         subprocess.run(common + [f'-DCONFIG_RC_PATH="{self.path}"', f'-DCONFIG_CONTAINER_DIR="{self.containers}"',
-                                 str(SOURCE / "progs/locachy-config.c"), str(SOURCE / "base/rc.c"), str(say),
+                                 str(SOURCE / "progs/locachy-config.c"), str(say), *link,
                                  "-o", str(self.cli)], check=True, capture_output=True, text=True)
         self.wrap_helper = None
         if sys.platform.startswith("linux"):
+            # --wrap does not reach calls inside LTO objects: base/rc.c, whose fsync and
+            # renameat it wraps, is its own plain object here, ahead of the library.
             self.wrap_helper = self.root / "wrap-helper"
-            subprocess.run(common + ["-DCONFIG_TEST_FAULTS", "-Wl,--wrap=fsync,--wrap=renameat",
-                                     str(SOURCE / "base/rc.c"), str(SOURCE / "tools/test-config-helper.c"),
-                                     "-o", str(self.wrap_helper)], check=True, capture_output=True, text=True)
+            plain = [arg for arg in common if arg != "-flto=auto"]
+            objects = []
+            for part in ("tools/test-config-helper.c", "base/rc.c"):
+                objects.append(str(self.root / (Path(part).stem + ".o")))
+                subprocess.run(plain + ["-DCONFIG_TEST_FAULTS", "-c", str(SOURCE / part), "-o", objects[-1]],
+                               check=True, capture_output=True, text=True)
+            subprocess.run([cc, "-Wl,--wrap=fsync,--wrap=renameat", *objects, *link, "-o", str(self.wrap_helper)],
+                           check=True, capture_output=True, text=True)
 
     def c(self, *args, check=True, exe=None, env=None):
         return subprocess.run([str(exe or self.helper), *map(str, args)], check=check,
@@ -97,8 +122,59 @@ class ConfigTransactions(unittest.TestCase):
         self.assertEqual(app.read_text(), 'package="firefox"\nnetwork="1"\n')
         for bad in (["/etc/passwd", "set", "a", "1"], ["container", "../escape", "set", "a", "1"],
                     ["container", "window-settings-1", "set", "a", "1"], ["rc", "set", "bad-key", "1"],
-                    ["rc", "set", "foo", 'bad"quote']):
+                    ["rc", "set", "foo", 'bad"quote'], ["container", "a" * 64, "set", "a", "1"]):
             self.assertNotEqual(self.run_cli(*bad, check=False).returncode, 0, bad)
+        # The container name rule is the base library's (base_valid_app_name): 63 bytes at most.
+        self.run_cli("container", "a" * 63, "set", "package", "x")
+        self.assertTrue((self.containers / ("a" * 63 + ".conf")).is_file())
+
+    def rc_get(self, rc_text, profiles, *args):
+        """locachy-config rc get in a mount namespace of its own whose
+        /etc/locachy/rc.conf and machine profiles are the test's: rc_read
+        reads the real paths, nothing on the host is touched."""
+        root = self.root / "rc-root"
+        (root / "machines").mkdir(parents=True, exist_ok=True)
+        for name, text in profiles.items():
+            (root / "machines" / f"{name}.conf").write_text(text, encoding="utf-8")
+        rc = root / "rc.conf"
+        if rc_text is None:
+            rc.unlink(missing_ok=True)
+        else:
+            rc.write_text(rc_text, encoding="utf-8")
+        script = ('set -e; mount -t tmpfs tmpfs /etc; mkdir /etc/locachy; '
+                  '[ ! -e "$1/rc.conf" ] || cp "$1/rc.conf" /etc/locachy/rc.conf; '
+                  'mount -t tmpfs tmpfs /usr/local/share; mkdir -p /usr/local/share/locachy; '
+                  'cp -r "$1/machines" /usr/local/share/locachy/machines; shift; exec "$@"')
+        return subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-c", script, "sh",
+                               str(root), str(self.cli), "rc", "get", *args],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_cli_rc_get_reads_as_rc_read_layers(self):
+        if not sys.platform.startswith("linux") or shutil.which("unshare") is None or \
+                not Path("/usr/local/share").is_dir() or subprocess.run(
+                    ["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode:
+            self.skipTest("needs unprivileged user and mount namespaces")
+        profiles = {"box": 'description="a test box"\nmachine="other"\na="prof"\ne="prof"\np="prof"\n'}
+        rc_text = ('# comment\nmachine="box"\na="rc"\n  e="" # explicit empty\nu=unquoted # trailing\n'
+                   'bad line\nlast="1"\nlast="2"\n')
+        got = self.rc_get(rc_text, profiles, "a", "e", "p", "u", "last", "description", "missing")
+        self.assertEqual(got.returncode, 0, got.stderr)
+        # rc.conf over the profile, key="" included; the profile's own
+        # description and machine never; the last line wins; absent names left out.
+        self.assertEqual(got.stdout, "a=rc\ne=\np=prof\nu=unquoted\nlast=2\n")
+        self.assertEqual(self.rc_get(rc_text, profiles, "machine").stdout, "machine=box\n")
+        one = self.rc_get(rc_text, profiles, "missing")
+        self.assertEqual((one.returncode, one.stdout), (1, ""))
+        filled = self.rc_get(rc_text, profiles, "--default", "d", "missing", "a")
+        self.assertEqual((filled.returncode, filled.stdout), (0, "missing=d\na=rc\n"))
+        self.assertEqual(self.rc_get(rc_text, profiles, "bad-key").returncode, 2)
+        self.assertEqual(self.rc_get(rc_text, profiles).returncode, 2)
+        # No profile of that name, or an unsafe one: rc.conf alone.
+        self.assertEqual(self.rc_get('machine="nobox"\na="rc"\n', profiles, "a", "p").stdout, "a=rc\n")
+        self.assertEqual(self.rc_get('machine="../box"\n', profiles, "p").returncode, 1)
+        # No rc.conf at all: nothing is set.
+        absent = self.rc_get(None, profiles, "a")
+        self.assertEqual((absent.returncode, absent.stdout), (1, ""))
 
     def test_cas_and_unchanged_semantics_in_c_and_python(self):
         old = self.path.read_bytes()

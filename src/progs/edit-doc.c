@@ -75,7 +75,6 @@ int doc_init(struct doc *d)
     memset(d, 0, sizeof *d);
     d->lang = -1;
     d->watch = -1;
-    d->saved = 0;
     return buffer_init(&d->buf);
 }
 
@@ -90,12 +89,11 @@ static void drop_redo(struct doc *d)
     d->count = d->done;
 }
 
+/* All of the history dropped, as what could be redone from the start. */
 static void clear_undo(struct doc *d)
 {
-    for (size_t i = 0; i < d->count; i++) {
-        free_group(&d->groups[i]);
-    }
-    d->done = d->count = 0;
+    d->done = 0;
+    drop_redo(d);
     d->saved = 0;
 }
 
@@ -112,17 +110,25 @@ void doc_free(struct doc *d)
     memset(d, 0, sizeof *d);
 }
 
+/* The whole text replaced, of len bytes where old were: the undo history is
+ * gone, the syntax starts again, and the views are told (doc_set_text and
+ * doc_take_text share this tail). */
+static void doc_replaced_all(struct doc *d, size_t old, size_t len)
+{
+    clear_undo(d);
+    syntax_reset(d->syntax);
+    if (d->moved) {
+        d->moved(d, 0, old, len);
+    }
+}
+
 int doc_set_text(struct doc *d, const char *text, size_t len)
 {
     size_t old = buffer_length(&d->buf);
     if (buffer_set(&d->buf, text, len) < 0) {
         return -1;
     }
-    clear_undo(d);
-    syntax_reset(d->syntax);
-    if (d->moved) {
-        d->moved(d, 0, old, len);
-    }
+    doc_replaced_all(d, old, len);
     return 0;
 }
 
@@ -132,11 +138,7 @@ int doc_take_text(struct doc *d, char *text, size_t len)
     if (buffer_take(&d->buf, text, len) < 0) {
         return -1;
     }
-    clear_undo(d);
-    syntax_reset(d->syntax);
-    if (d->moved) {
-        d->moved(d, 0, old, len);
-    }
+    doc_replaced_all(d, old, len);
     return 0;
 }
 
@@ -348,19 +350,13 @@ static int raw_many(struct doc *d, struct replacement *r, size_t n)
     if (!old) {
         return -1;
     }
-    for (size_t i = 0; i < n; i++) {
-        old[i] = buffer_dup(&d->buf, r[i].at, r[i].len);
-        if (!old[i]) {
-            while (i > 0) {
-                free(old[--i]);
-            }
-            free(old);
-            return -1;
-        }
+    size_t got = 0;
+    while (got < n && (old[got] = buffer_dup(&d->buf, r[got].at, r[got].len)) != NULL) {
+        got++;
     }
-    if (buffer_replace_many(&d->buf, r, n) < 0) {
-        for (size_t i = 0; i < n; i++) {
-            free(old[i]);
+    if (got < n || buffer_replace_many(&d->buf, r, n) < 0) {
+        while (got > 0) {
+            free(old[--got]);
         }
         free(old);
         return -1;
@@ -491,40 +487,32 @@ static void apply(struct doc *d, struct undo_item *it, int undo)
     }
 }
 
-/* Back at the saved state: unmodified, and the next edit does not join. */
-static void check_saved(struct doc *d)
+/* Undo (the group before done, its items last first, the cursor from before
+ * it) or redo (the group at done, the cursor from after it). Back at the
+ * saved state, the document is unmodified and the next edit does not join. */
+static int step(struct doc *d, int undo, size_t *cursor, size_t *anchor)
 {
+    if (d->open || d->done == (undo ? 0 : d->count)) {
+        return 0;
+    }
+    struct undo_group *g = &d->groups[undo ? --d->done : d->done++];
+    for (size_t i = 0; i < g->n; i++) {
+        apply(d, &g->items[undo ? g->n - 1 - i : i], undo);
+    }
+    *cursor = undo ? g->cursor_before : g->cursor_after;
+    *anchor = undo ? g->anchor_before : g->anchor_after;
     if ((long)d->done == d->saved) {
         doc_safe_point(d);
     }
+    return 1;
 }
 
 int doc_undo(struct doc *d, size_t *cursor, size_t *anchor)
 {
-    if (d->open || d->done == 0) {
-        return 0;
-    }
-    struct undo_group *g = &d->groups[--d->done];
-    for (size_t i = g->n; i > 0; i--) {
-        apply(d, &g->items[i - 1], 1);
-    }
-    *cursor = g->cursor_before;
-    *anchor = g->anchor_before;
-    check_saved(d);
-    return 1;
+    return step(d, 1, cursor, anchor);
 }
 
 int doc_redo(struct doc *d, size_t *cursor, size_t *anchor)
 {
-    if (d->open || d->done == d->count) {
-        return 0;
-    }
-    struct undo_group *g = &d->groups[d->done++];
-    for (size_t i = 0; i < g->n; i++) {
-        apply(d, &g->items[i], 0);
-    }
-    *cursor = g->cursor_after;
-    *anchor = g->anchor_after;
-    check_saved(d);
-    return 1;
+    return step(d, 0, cursor, anchor);
 }

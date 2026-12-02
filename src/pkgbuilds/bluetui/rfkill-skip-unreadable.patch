@@ -1,0 +1,26 @@
+--- a/src/rfkill.rs
++++ b/src/rfkill.rs
+@@ -9,11 +9,21 @@
+             let entry_path = entry.path();
+ 
+             if let Some(_file_name) = entry_path.file_name() {
+-                let name = fs::read_to_string(entry_path.join("type"))?;
++                // An entry whose device is in another network namespace (a
++                // wireless phy moved out of this one) has no readable
++                // attributes here: skip it rather than end the whole check.
++                let Ok(name) = fs::read_to_string(entry_path.join("type")) else {
++                    continue;
++                };
+ 
+                 if name.trim() == "bluetooth" {
+                     let state_path = entry_path.join("state");
+-                    let state = fs::read_to_string(state_path)?.trim().parse::<u8>()?;
++                    let Some(state) = fs::read_to_string(state_path)
++                        .ok()
++                        .and_then(|state| state.trim().parse::<u8>().ok())
++                    else {
++                        continue;
++                    };
+ 
+                     // https://www.kernel.org/doc/Documentation/ABI/stable/sysfs-class-rfkill
+                     match state {

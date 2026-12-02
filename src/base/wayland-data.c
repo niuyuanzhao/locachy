@@ -32,24 +32,47 @@
 
 #define WRITES_MAX 16
 #define WRITE_TIMEOUT_MS 3000
-#define DATA_LIMIT ((size_t)64 * 1024 * 1024) /* as the host clipboard service */
 
-enum { M_UTF8 = 1, M_UTF8_STRING = 2, M_TEXT = 4, M_PNG = 8, M_URI = 16, M_TRANSFER = 32, M_FILES = 64 };
-#define M_ANY_TEXT (M_UTF8 | M_UTF8_STRING | M_TEXT)
+/* Text is one kind under every name of clipboard_text_mimes (matched by
+ * clipboard_text_mime_rank, as the host service matches it); the other
+ * types are matched exactly. */
+enum { M_TEXT = 1, M_PNG = 2, M_URI = 4, M_TRANSFER = 8, M_FILES = 16 };
 #define M_KEY (M_TRANSFER | M_FILES) /* a document-portal file transfer key */
 static const struct { const char *name; unsigned bit; } mime_names[] = {
-    { "text/plain;charset=utf-8", M_UTF8 }, { "UTF8_STRING", M_UTF8_STRING },
-    { "text/plain", M_TEXT }, { "image/png", M_PNG }, { "text/uri-list", M_URI },
+    { "image/png", M_PNG }, { "text/uri-list", M_URI },
     { "application/vnd.portal.filetransfer", M_TRANSFER }, { "application/vnd.portal.files", M_FILES },
 };
 #define NMIMES (sizeof mime_names / sizeof mime_names[0])
 
 static unsigned mime_bit(const char *mime)
 {
+    if (clipboard_text_mime_rank(mime) >= 0) return M_TEXT;
     for (size_t i = 0; mime && i < NMIMES; i++) {
         if (!strcmp(mime, mime_names[i].name)) return mime_names[i].bit;
     }
     return 0;
+}
+
+/* What another client's offer has: the kinds of its types, and its best
+ * text type spelled as the offerer spelled it (the receive asks for that
+ * exact name). A ranked name is as long as its clipboard_text_mimes entry. */
+struct offer_types {
+    unsigned kinds;
+    int rank;
+    char text[32];
+};
+
+static void offer_type(struct offer_types *t, const char *mime)
+{
+    int rank = clipboard_text_mime_rank(mime);
+    if (!t || !mime) return;
+    if (rank < 0) {
+        t->kinds |= mime_bit(mime);
+    } else if ((!(t->kinds & M_TEXT) || rank < t->rank) && strlen(mime) < sizeof t->text) {
+        t->kinds |= M_TEXT;
+        t->rank = rank;
+        memcpy(t->text, mime, strlen(mime) + 1);
+    }
 }
 
 /* Bytes shared by an offered selection and its writes in progress. */
@@ -60,7 +83,7 @@ struct blob {
 
 static struct blob *blob_new(const void *data, size_t size)
 {
-    if (size > DATA_LIMIT) return NULL;
+    if (size > CLIPBOARD_DEFAULT_LIMIT) return NULL;
     struct blob *b = malloc(sizeof *b + size + 1);
     if (!b) return NULL;
     b->refs = 1;
@@ -315,13 +338,12 @@ static const struct zwp_primary_selection_source_v1_listener primary_source_list
     .cancelled = primary_cancelled,
 };
 
-/* --- What others offer: each offer keeps the set of its MIME types --- */
+/* --- What others offer: each offer keeps its offer_types --- */
 
 static void offer_mime(void *data, struct wl_data_offer *offer, const char *mime)
 {
     (void)offer;
-    unsigned *mimes = data;
-    if (mimes) *mimes |= mime_bit(mime);
+    offer_type(data, mime);
 }
 
 static void offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
@@ -343,7 +365,7 @@ static const struct wl_data_offer_listener data_offer_listener = {
 static void dd_data_offer(void *data, struct wl_data_device *dev, struct wl_data_offer *id)
 {
     (void)data; (void)dev;
-    wl_data_offer_add_listener(id, &data_offer_listener, calloc(1, sizeof(unsigned)));
+    wl_data_offer_add_listener(id, &data_offer_listener, calloc(1, sizeof(struct offer_types)));
 }
 
 /* These windows are not drop targets yet: a drag over them is refused, so
@@ -394,8 +416,7 @@ static const struct wl_data_device_listener data_device_listener = {
 static void primary_offer_mime(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime)
 {
     (void)offer;
-    unsigned *mimes = data;
-    if (mimes) *mimes |= mime_bit(mime);
+    offer_type(data, mime);
 }
 
 static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {
@@ -406,7 +427,7 @@ static void psd_data_offer(void *data, struct zwp_primary_selection_device_v1 *d
                            struct zwp_primary_selection_offer_v1 *offer)
 {
     (void)data; (void)dev;
-    zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, calloc(1, sizeof(unsigned)));
+    zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, calloc(1, sizeof(struct offer_types)));
 }
 
 static void psd_selection(void *data, struct zwp_primary_selection_device_v1 *dev,
@@ -541,8 +562,7 @@ static uint32_t input_serial(void)
 
 static unsigned kind_of(const char *mime)
 {
-    unsigned bit = mime_bit(mime ? mime : "text/plain;charset=utf-8");
-    return bit & M_ANY_TEXT ? M_ANY_TEXT : bit;
+    return mime ? mime_bit(mime) : M_TEXT;
 }
 
 static void sync_done(void *data, struct wl_callback *cb, uint32_t serial)
@@ -615,10 +635,12 @@ static void *selection_offer(int which)
 static const char *selection_mime(int which, void *offer, unsigned want)
 {
     if (!offer) return NULL;
-    const unsigned *mimes = which == CLIPBOARD_PRIMARY ? zwp_primary_selection_offer_v1_get_user_data(offer) :
-                                                       wl_data_offer_get_user_data(offer);
-    for (size_t i = 0; mimes && i < NMIMES; i++) {
-        if (mime_names[i].bit & want & *mimes) return mime_names[i].name;
+    const struct offer_types *t = which == CLIPBOARD_PRIMARY ? zwp_primary_selection_offer_v1_get_user_data(offer) :
+                                                             wl_data_offer_get_user_data(offer);
+    if (!t) return NULL;
+    if (want & t->kinds & M_TEXT) return t->text;
+    for (size_t i = 0; i < NMIMES; i++) {
+        if (mime_names[i].bit & want & t->kinds) return mime_names[i].name;
     }
     return NULL;
 }
@@ -635,6 +657,12 @@ static void selection_request(int which, void *source, uint32_t serial)
     else wl_data_device_set_selection(ds.device, source, serial);
 }
 
+static void source_offer(struct offered *o, const char *mime)
+{
+    if (o->primary) zwp_primary_selection_source_v1_offer(o->source, mime);
+    else wl_data_source_offer(o->source, mime);
+}
+
 static int selection_publish(int which, struct offered *o)
 {
     o->primary = which == CLIPBOARD_PRIMARY;
@@ -647,10 +675,9 @@ static int selection_publish(int which, struct offered *o)
         if (!o->source) return -1;
         wl_data_source_add_listener(o->source, &data_source_listener, o);
     }
+    for (size_t i = 0; (o->kind & M_TEXT) && clipboard_text_mimes[i]; i++) source_offer(o, clipboard_text_mimes[i]);
     for (size_t i = 0; i < NMIMES; i++) {
-        if (!(mime_names[i].bit & o->kind)) continue;
-        if (o->primary) zwp_primary_selection_source_v1_offer(o->source, mime_names[i].name);
-        else wl_data_source_offer(o->source, mime_names[i].name);
+        if (mime_names[i].bit & o->kind) source_offer(o, mime_names[i].name);
     }
     return 0;
 }
@@ -775,7 +802,7 @@ static int read_offer(int in, int *fd, size_t *size)
         if (r <= 0) { status = r == 0 ? CLIPBOARD_BUSY : CLIPBOARD_FAILED; break; }
         if (len == cap) {
             size_t next = cap ? cap * 2 : 65536;
-            char *grown = next <= DATA_LIMIT + 1 ? realloc(buf, next) : NULL;
+            char *grown = next <= CLIPBOARD_DEFAULT_LIMIT + 1 ? realloc(buf, next) : NULL;
             if (!grown) { status = CLIPBOARD_FAILED; break; }
             buf = grown;
             cap = next;
@@ -783,7 +810,7 @@ static int read_offer(int in, int *fd, size_t *size)
         ssize_t n = read(in, buf + len, cap - len);
         if (n > 0) {
             len += (size_t)n;
-            if (len > DATA_LIMIT) { status = CLIPBOARD_FAILED; break; }
+            if (len > CLIPBOARD_DEFAULT_LIMIT) { status = CLIPBOARD_FAILED; break; }
         } else if (n == 0) {
             break;
         } else if (errno != EINTR && errno != EAGAIN) {
@@ -891,11 +918,6 @@ int wl_data_drag_active(void)
     return ds.drag_active;
 }
 
-int wl_data_drag_finished(void)
-{
-    return ds.drag_finished;
-}
-
 #else
 
 /* Direct/musl stubs */
@@ -914,6 +936,5 @@ int wl_data_drag_start(const char *u, size_t s, uint32_t ser) { (void)u;(void)s;
 int wl_data_drag_start_key(const char *u, size_t s, const char *k, uint32_t ser, void (*e)(int, void *), void *d)
 { (void)u;(void)s;(void)k;(void)ser;(void)e;(void)d; return -1; }
 int wl_data_drag_active(void) { return 0; }
-int wl_data_drag_finished(void) { return 0; }
 
 #endif

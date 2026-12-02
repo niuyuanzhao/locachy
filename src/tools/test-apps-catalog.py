@@ -106,14 +106,14 @@ class Validation(Base):
             apps.validate_tree(str(tree))
         self.assertIn(said, str(caught.exception))
         # The command says the same and fails: the whole catalog refused.
-        p = subprocess.run([sys.executable, "-I", str(HELPER), "validate", str(tree)], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-I", "-B", str(HELPER), "validate", str(tree)], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout), (1, ""))
         self.assertIn(said, p.stderr)
 
     def test_each_rule(self):
         fmt, presets = apps.validate_tree(str(self.tree({"edge.conf": EDGE, "gimp.conf": GIMP})))
         self.assertEqual((fmt, sorted(presets)), ("1", ["edge", "gimp"]))
-        p = subprocess.run([sys.executable, "-I", str(HELPER), "validate", str(self.tree({"edge.conf": EDGE}))],
+        p = subprocess.run([sys.executable, "-I", "-B", str(HELPER), "validate", str(self.tree({"edge.conf": EDGE}))],
                            capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout), (0, "OK 1 app presets, format 1\n"))
         self.refused("not compatible: format 4", fmt="4\n")
@@ -204,7 +204,7 @@ class Validation(Base):
     def test_the_catalog_command_writes_a_new_catalog_only_from_a_valid_tree(self):
         dest = self.root / "catalog"
         tree = self.tree({"edge.conf": EDGE})
-        command = [sys.executable, "-I", str(HELPER), "catalog", str(tree), str(dest), "medium",
+        command = [sys.executable, "-I", "-B", str(HELPER), "catalog", str(tree), str(dest), "medium",
                    "https://example.invalid/apps.git", "main", "a" * 40]
         self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
         self.assertEqual((dest / "edge.conf").read_text(), EDGE)
@@ -214,11 +214,11 @@ class Validation(Base):
         p = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)  # never over an existing one
         bad = self.tree({"edge.conf": EDGE}, fmt="4\n")
-        p = subprocess.run(command[:4] + [str(bad), str(self.root / "other")] + command[6:], capture_output=True,
+        p = subprocess.run(command[:5] + [str(bad), str(self.root / "other")] + command[7:], capture_output=True,
                            text=True)
         self.assertEqual((p.returncode, p.stderr), (1, "not compatible: format 4\n"))
         self.assertFalse((self.root / "other").exists())
-        p = subprocess.run(command[:6] + ["somewhere"] + command[7:], capture_output=True, text=True)
+        p = subprocess.run(command[:7] + ["somewhere"] + command[8:], capture_output=True, text=True)
         self.assertEqual(p.returncode, 1)
 
 
@@ -457,8 +457,10 @@ class Catalog(Base):
         self.assertIn("grep -q '^host=\"1\"' \"$preset\" || install -m 644 \"$preset\" "
                       "/usr/local/share/locachy/containers/", make)
         self.assertEqual(sorted(p.name for p in (SOURCE / "containers").glob("*.conf")), ["code.conf", "foot.conf"])
+        # install-pkg-tools installs every link/locachy_*.py helper module, locachy_apps.py among them.
         tools = (SOURCE / "link/install-pkg-tools").read_text()
-        self.assertIn("locachy_apps.py", tools)
+        self.assertIn('"$src"/link/locachy_*.py', tools)
+        self.assertTrue((SOURCE / "link/locachy_apps.py").is_file())
 
     def test_chatgpt_store_migration_keeps_user_state_and_old_merge_base(self):
         make = (SOURCE / "make.sh").read_text()
@@ -677,6 +679,23 @@ class Updater(Base):
         self.assertFalse(any(row[1] == "merge" for row in rows))
         self.install()
         self.assertNotIn("host=", (self.conf / "edge.conf").read_text())
+
+    def test_requested_tor_grant_change_is_visible_in_the_update_plan_and_never_merged(self):
+        self.install()
+        (self.conf / "edge.conf").write_text(EDGE + 'tor="1"\n')
+        self.commit({"FORMAT": "3\n", "apps/edge.conf": EDGE + 'tor="1"\nown_tor="1"\n'}, "Request its own Tor")
+        with self.quiet()[0]:
+            rows = pkg.apps_rows()
+        note = ("apps", "note", "edge: preset requests its own Tor; review Tor in packages; current Tor grant is kept",
+                "", "")
+        self.assertIn(note, rows)
+        self.install()
+        self.assertNotIn("own_tor=", (self.conf / "edge.conf").read_text())
+        self.commit({"FORMAT": "3\n", "apps/edge.conf": EDGE}, "Withdraw its Tor")
+        with self.quiet()[0]:
+            rows = pkg.apps_rows()
+        self.assertIn(("apps", "note", "edge: preset requests no Tor; review Tor in packages; current Tor grant is kept",
+                       "", ""), rows)
 
     def test_apps_only_apply_builds_nothing_and_applies_the_checked_commit(self):
         self.install()

@@ -34,7 +34,8 @@ to an existing `/etc/locachy/rc.conf` only when the key is absent.
 For the full list and rules for input method keys, Caps/Num Lock, and the shared
 program action table, see `KEYBOARDS.md`.
 
-- `key_home` (default `Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super ThinkVantage`):
+- `key_home` (default `Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super`; a machine profile
+  may add its own key, such as `XF86VendorLogo` for ThinkPad's ThinkVantage):
   `K_ACT_HOME`, `HOME-KEY` in labwc; freezes the current task and returns to
   home.
 - `key_lock` (default `Super+L`): `K_ACT_LOCK`, `LOCK-KEY` in labwc; locks the

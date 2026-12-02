@@ -1,7 +1,7 @@
 #!/bin/sh
 # test-docscan.sh [--require-pdf] [test-docscan args...]:
 # Build locachy-docscan and test-docscan on Linux with LOCachy's strict
-# compiler flags and run the test suite.
+# compiler flags, each linking the base library, and run the test suite.
 set -eu
 
 require_pdf=0
@@ -12,10 +12,6 @@ fi
 
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 base_tmp=${TMPDIR:-/tmp}
-if [ -n "${CLAUDE_JOB_DIR:-}" ]; then
-    base_tmp="$CLAUDE_JOB_DIR/tmp"
-    mkdir -p "$base_tmp"
-fi
 out=$(mktemp -d "$base_tmp/docscan-build.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 
@@ -45,18 +41,22 @@ else
     no_pdf_arg="--no-pdf"
 fi
 
-cc_flags="-D_GNU_SOURCE -O2 -Wall -Wextra -Werror"
+# The base library (tools/base-library.sh), which both programs link as every
+# program does; locachy-docscan with the flags make.sh gives it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cc_flags="-D_GNU_SOURCE -O2 -Wall -Wextra -Werror $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base"
 
 # shellcheck disable=SC2086
-gcc $cc_flags $arch_cflags $mupdf_cflags \
+gcc $cc_flags -I"$BASE_TEST_PROTO" $BASE_CFLAGS $arch_cflags $mupdf_cflags \
     "$src/progs/locachy-docscan.c" \
-    $arch_libs $mupdf_libs \
+    $BASE_TEST_LINK $arch_libs $mupdf_libs \
     -o "$out/locachy-docscan"
 
 # shellcheck disable=SC2086
 gcc $cc_flags $arch_cflags \
     "$src/tools/test-docscan.c" \
-    $arch_libs \
+    $BASE_TEST_LINK $arch_libs \
     -o "$out/test-docscan"
 
 # shellcheck disable=SC2086

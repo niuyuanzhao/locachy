@@ -47,7 +47,7 @@
 #include "jobs.h"
 #include "program-sections.h"
 #include "textsel.h"
-#include "tor-browser.h"
+#include "own-tor.h"
 #include "tty-backend.h"
 
 #ifndef HOME_APP_RUN
@@ -66,7 +66,7 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #define ACCENT_TEXT  theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
 #define ON_ACCENT    theme_rgb(THEME_ON_ACCENT, 0x101820)
 #define ERROR        theme_rgb(THEME_ERROR, 0xFF9090)
-#define MAX_ENTRIES 17 /* two built-ins and up to 15 configured programs */
+#define MAX_ENTRIES 98 /* two built-ins and up to 96 configured programs (as the top bar's launcher) */
 #define REFRESH_MS 500
 #define REFRESH_IDLE_MS 5000
 #define MIB 1048576ULL
@@ -84,7 +84,7 @@ static const char *const desktop_label = N_("Graphical Session");
 enum builtin_entry { BUILTIN_NONE, BUILTIN_DESKTOP, BUILTIN_FILES };
 
 struct entry {
-    char name[sizeof DESKTOP_NAME];
+    char name[OPEN_NAME]; /* program_NAME's NAME, as the top bar's launcher keeps it */
     char spec[256]; /* the command, split in place */
     char *argv[16];
     char key[256];  /* the command joined with spaces: the task's name */
@@ -112,7 +112,7 @@ static struct app *apps;
 static char *app_data;
 static int napps;
 static char tasks[2048];
-static char last[512] = N_("Container actions stay here; state refreshes every 500 ms.");
+static char last[512] = N_("Container actions stay here; state refreshes every 500 ms while busy, every 5 s when idle.");
 static int last_customized;
 static char opening[64]; /* the container home last asked to open, until it is not starting */
 static char action_error[512], list_error[160];
@@ -163,30 +163,16 @@ static void invalidate_grid_cache(void)
     full_redraw_needed = 1;
 }
 
-static int valid_name(const char *name);
 static void clear_confirmation(void);
 
-static void on_service_tor(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "service_tor") == 0 && value && value[strspn(value, " \t")]) {
-        *(int *)arg = 1;
-    }
-}
-
-static int service_tor_on(void)
-{
-    int on = 0;
-    rc_read(on_service_tor, &on);
-    return on;
-}
-
-/* Only the known browser wrapper can offer its bundled Tor as an option. */
+/* Only a container whose configuration grants its own Tor (own_tor="1") can
+ * offer it as an option. */
 static int container_tor_only(const char *name)
 {
     char path[384];
-    if (!valid_name(name)) return 0;
+    if (!base_valid_app_name(name, 0)) return 0;
     snprintf(path, sizeof path, "%s/%.63s.conf", HOME_CONT_CONF, name);
-    return tor_browser_own_supported(path);
+    return own_tor_supported(path);
 }
 
 /* One program_NAME="PATH ARGS" setting of rc.conf, taken when it belongs to
@@ -258,47 +244,6 @@ static void load(void)
     invalidate_grid_cache();
 }
 
-static int valid_name(const char *name)
-{
-    if (!*name) {
-        return 0;
-    }
-    for (; *name; name++) {
-        unsigned char c = (unsigned char)*name;
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int valid_state(const char *state)
-{
-    static const char *const states[] = {
-        "closed", "starting", "opening", "running", "freezing", "frozen", "stopping", "failed"
-    };
-    for (size_t i = 0; i < sizeof states / sizeof states[0]; i++) {
-        if (strcmp(state, states[i]) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static const char *state_label(const char *state)
-{
-    if (strcmp(state, "closed") == 0) return _("closed");
-    if (strcmp(state, "starting") == 0) return _("starting");
-    if (strcmp(state, "opening") == 0) return _("opening");
-    if (strcmp(state, "running") == 0) return _("running");
-    if (strcmp(state, "freezing") == 0) return _("freezing");
-    if (strcmp(state, "frozen") == 0) return _("frozen");
-    if (strcmp(state, "stopping") == 0) return _("stopping");
-    if (strcmp(state, "failed") == 0) return _("failed");
-    return state;
-}
-
 static int bytes(const char *s, unsigned long long *out)
 {
     unsigned long long n = 0;
@@ -367,18 +312,10 @@ static void load_apps(void)
         if (end) {
             *end++ = '\0';
         }
-        char *field[5] = { line };
-        int fields = 1;
-        while (fields < 5) {
-            char *tab = strchr(field[fields - 1], '\t');
-            if (!tab) {
-                break;
-            }
-            *tab = '\0';
-            field[fields++] = tab + 1;
-        }
+        char *field[5];
+        int fields = base_split_tsv(line, field, 5);
         struct app a = { 0 };
-        int valid = fields == 5 && valid_name(field[0]) && valid_state(field[1]) &&
+        int valid = fields == 5 && base_valid_app_name(field[0], 1) && base_app_state_valid(field[1]) &&
                     bytes(field[2], &a.ram) && bytes(field[3], &a.swap);
         for (int i = 0; valid && i < count; i++) {
             if (strcmp(next[i].name, field[0]) == 0) {
@@ -553,6 +490,7 @@ static void refresh(void)
         last_refresh_hash = hash;
         last_refresh_valid = 1;
         refresh_changed = 1;
+        panel_containers_invalidate();
         invalidate_grid_cache();
     } else {
         refresh_changed = 0;
@@ -663,51 +601,16 @@ static void text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
     }
 }
 
-static void wrapped(int row, int lines, const char *s, uint32_t color)
+/* A message line under the grid: s cut to the screen with an ellipsis. */
+static void message_line(int row, const char *s, uint32_t color)
 {
+    char part[512];
     int width = screen_cols() - 2;
-    if (width <= 0) {
+    if (width <= 0 || !*s || row < 0 || row >= screen_rows()) {
         return;
     }
-    char part[512];
-    for (int i = 0; i < lines && *s; i++) {
-        const unsigned char *start = (const unsigned char *)s, *p = start, *cut = p, *prev = p;
-        int cells = 0;
-        while (*p) {
-            const unsigned char *c0 = p;
-            unsigned char b = *p++;
-            int more = b < 0x80 ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-            uint32_t cp = b & (0x3Fu >> more);
-            for (; more > 0 && (*p & 0xC0) == 0x80; more--) cp = cp << 6 | (*p++ & 0x3F);
-            int w = screen_char_cells(cp);
-            if (cells + w > width || (size_t)(p - start) >= sizeof part) {
-                p = c0;
-                break;
-            }
-            prev = cut;
-            cells += w;
-            cut = p;
-        }
-        if (cut == start && *p) {
-            cut = p;
-        }
-        s = (const char *)cut;
-        if (i == lines - 1 && *s) {
-            size_t n = (size_t)((cells >= width && prev > start ? prev : cut) - start);
-            memcpy(part, start, n);
-            if (n + 1 < sizeof part) {
-                part[n++] = '~';
-            }
-            part[n] = '\0';
-        } else {
-            size_t n = (size_t)(cut - start);
-            memcpy(part, start, n);
-            part[n] = '\0';
-        }
-        if (1 < screen_cols() && row + i >= 0 && row + i < screen_rows()) {
-            textsel_put(1, row + i, part, color, BG);
-        }
-    }
+    ui_fit(part, sizeof part, s, width, 0);
+    textsel_put(1, row, part, color, BG);
 }
 
 static int footer_rows(void)
@@ -876,22 +779,7 @@ static void grid_step_vertical(int rows)
 static void grid_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
     char out[512];
-    size_t n = 0;
-    int cells = 0, width = grid_width() - 2;
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p && n + 5 < sizeof out) {
-        const unsigned char *start = p;
-        unsigned char b = *p++;
-        int more = b < 0x80 ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : 3;
-        uint32_t cp = b & (0x7Fu >> more);
-        for (; more && (*p & 0xC0) == 0x80; more--) cp = cp << 6 | (*p++ & 0x3F);
-        int w = screen_char_cells(cp);
-        if (cells + w > width) break;
-        memcpy(out + n, start, (size_t)(p - start));
-        n += (size_t)(p - start);
-        cells += w;
-    }
-    out[n] = '\0';
+    ui_fit(out, sizeof out, s, grid_width() - 2, 0);
     text(col, row, out, fg, bg);
 }
 
@@ -935,39 +823,30 @@ static const struct app *error_app(void)
     return NULL;
 }
 
-__attribute__((weak)) int home_klog_read(char *buf, int size);
-
-/* One line of the kernel ring buffer: past its "<LEVEL>[SECONDS] " prefix,
- * kept when it comes from one of LOCachy's own components (say.c). */
+/* One line of the kernel ring buffer: past its "<PRI>[SECONDS] " prefix,
+ * kept when a program wrote it (say.c writes /dev/kmsg; the kernel gives such
+ * lines the user facility, PRI >= 8, and its own lines facility 0). */
 static char *locachy_klog_line(char *s)
 {
-    static const char *const prefixes[] = {
-        "init: ", "seat: ", "screen: ", "apps: ", "keys: ", "modules: ",
-        "labwc-control: ", "locachy-", "home: ", "lock: ", "window: "
-    };
+    int pri = -1;
     if (*s == '<') {
+        char *end = NULL;
+        long v = strtol(s + 1, &end, 10);
+        if (end && *end == '>' && end > s + 1 && v >= 0) pri = (int)v;
         while (*s && *s != '>') s++;
         if (*s == '>') s++;
     }
-    const char *body = s;
-    if (*body == '[') {
-        const char *end = strchr(body, ']');
-        if (end && end[1] == ' ') body = end + 2;
-    }
-    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
-        if (strncmp(body, prefixes[i], strlen(prefixes[i])) == 0) return s;
-    }
-    return NULL;
+    return pri >= 8 ? s : NULL;
 }
 
 static int log_split(void)
 {
     log_buf[0] = '\0';
     if (log_system) {
-        int cap = home_klog_read ? (int)sizeof log_buf - 1 : klogctl(10, NULL, 0);
+        int cap = klogctl(10, NULL, 0);
         if (cap > 0) {
-            char *raw = home_klog_read ? NULL : malloc((size_t)cap + 1);
-            int got = home_klog_read ? home_klog_read(log_buf, cap) : raw ? klogctl(3, raw, cap) : -1;
+            char *raw = malloc((size_t)cap + 1);
+            int got = raw ? klogctl(3, raw, cap) : -1;
             if (raw && got > 0) {
                 int start = got > (int)sizeof log_buf - 1 ? got - ((int)sizeof log_buf - 1) : 0;
                 if (start > 0) {
@@ -976,12 +855,10 @@ static int log_split(void)
                 }
                 memcpy(log_buf, raw + start, (size_t)(got - start));
                 log_buf[got - start] = '\0';
-            } else if (got > 0) {
-                log_buf[got < (int)sizeof log_buf ? got : (int)sizeof log_buf - 1] = '\0';
             }
             free(raw);
         }
-    } else if (log_name[0] && valid_name(log_name)) {
+    } else if (log_name[0] && base_valid_app_name(log_name, 1)) {
         char path[384];
         snprintf(path, sizeof path, "%s/%s.log", HOME_APP_RUN, log_name);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1032,7 +909,7 @@ static void open_logs(void)
     textsel_clear();
     const struct app *err = error_app();
     const char *want = selected < napps ? apps[selected].name : err ? err->name : NULL;
-    if (want && valid_name(want)) {
+    if (want && base_valid_app_name(want, 1)) {
         snprintf(log_name, sizeof log_name, "%s", want);
         log_system = 0;
     } else {
@@ -1088,22 +965,7 @@ static void draw_logs(int footer)
     }
     char clipped[512];
     for (int i = first_line, row = 3; i < last_line && row < footer; i++, row++) {
-        int width = cols - 3 > 0 ? cols - 3 : 1;
-        size_t n = 0;
-        int cells = 0;
-        for (const unsigned char *p = (const unsigned char *)log_all[i]; *p && n + 5 < sizeof clipped;) {
-            const unsigned char *c0 = p;
-            unsigned char b = *p++;
-            int more = b < 0x80 ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-            uint32_t cp = b & (0x3Fu >> more);
-            for (; more > 0 && (*p & 0xC0) == 0x80; more--) cp = cp << 6 | (*p++ & 0x3F);
-            int w = screen_char_cells(cp);
-            if (cells + w > width) break;
-            memcpy(clipped + n, c0, (size_t)(p - c0));
-            n += (size_t)(p - c0);
-            cells += w;
-        }
-        clipped[n] = '\0';
+        ui_fit(clipped, sizeof clipped, log_all[i], cols - 3 > 0 ? cols - 3 : 1, 0);
         textsel_put(2, row, clipped, FG, BG);
     }
 }
@@ -1178,7 +1040,7 @@ static void draw_tile(const struct grid *g, int pos, int width, int footer, int 
         if (pos != selected && strcmp(apps[pos].state, "failed") == 0) fg = ERROR;
         snprintf(line, sizeof line, "[%c] %s", apps[pos].marked ? 'x' : ' ', apps[pos].name);
         grid_text(col + 1, row, line, fg, bg);
-        snprintf(line, sizeof line, "%s  %llu/%llu MiB", state_label(apps[pos].state),
+        snprintf(line, sizeof line, "%s  %llu/%llu MiB", base_app_state_label(apps[pos].state),
                  apps[pos].ram / MIB, apps[pos].swap / MIB);
     } else if (pos < napps + nentries) {
         const struct entry *e = &entries[pos - napps];
@@ -1202,14 +1064,14 @@ static void draw_output(int ready, int out_idx, int force_full)
     int footer = rows - footer_rows(), visible = visible_rows();
     const struct app *a = error_app();
     if (a) {
-        snprintf(failure, sizeof failure, "%s: %s [%.80s]", state_label(a->state),
+        snprintf(failure, sizeof failure, "%s: %s [%.80s]", base_app_state_label(a->state),
                  a->error[0] ? a->error : _("No failure reason reported."), a->name);
     }
     const char *last_msg = last_customized ? last : _(last);
     const char *err_msg = action_error[0] ? action_error : list_error[0] ? list_error : failure;
 
     int grid_mode = confirming == CONF_NONE && !jobs_shown && !log_shown;
-    int is_active_output = !screen_is_extended || !screen_is_extended() || home_output == screen_output_current();
+    int is_active_output = !screen_is_extended() || home_output == screen_output_current();
 
     /* Fast path: when only the selected tile moved within the same grid layout
      * and scroll position (and the footer, the text selection and the mode did
@@ -1234,8 +1096,11 @@ static void draw_output(int ready, int out_idx, int force_full)
                         draw_tile(&g, selected, width, footer, 0);
                     }
                     gc->selected = selected;
-                    screen_flush();
                 }
+                /* The top bar's status, which changes while the selection moves: screen_bar
+                 * draws only the fields that changed. */
+                screen_bar(_("home"), NULL);
+                screen_flush();
                 return;
             }
         }
@@ -1345,8 +1210,8 @@ static void draw_output(int ready, int out_idx, int force_full)
         }
     }
 
-    wrapped(footer, 1, last_msg, ACCENT_TEXT);
-    wrapped(footer + 1, 1, err_msg, ERROR);
+    message_line(footer, last_msg, ACCENT_TEXT);
+    message_line(footer + 1, err_msg, ERROR);
     if (confirming != CONF_NONE) {
         /* TRANSLATORS: Y, Enter, N and Esc are confirmation keys; keep them. */
         int c = ui_button(1, rows - 2, confirming == CONF_OWN_TOR ? _("Y / Enter: start with own Tor") :
@@ -1401,11 +1266,11 @@ static void draw_output(int ready, int out_idx, int force_full)
 
 static void draw_mode(int ready, int force_full)
 {
-    int count = screen_is_extended && screen_is_extended() && screen_output_count ? screen_output_count() : 1;
+    int count = screen_is_extended() ? screen_output_count() : 1;
     char failure[1024] = "";
     const struct app *a = error_app();
     if (a) {
-        snprintf(failure, sizeof failure, "%s: %s [%.80s]", state_label(a->state),
+        snprintf(failure, sizeof failure, "%s: %s [%.80s]", base_app_state_label(a->state),
                  a->error[0] ? a->error : _("No failure reason reported."), a->name);
     }
     const char *last_msg = last_customized ? last : _(last);
@@ -1415,7 +1280,7 @@ static void draw_mode(int ready, int force_full)
                          strcmp(footer_drawn_err, err_msg) != 0;
     int full = force_full || ready || full_redraw_needed || footer_changed;
     full_redraw_needed = 0;
-    if (count <= 1 || !screen_output_select) {
+    if (count <= 1) {
         home_output = 0;
         draw_output(ready, 0, full);
     } else {
@@ -1474,9 +1339,9 @@ static int run_requested(void)
             return 1;
         }
     }
-    say("home: a request to run %s refused: not one of home's programs", valid_name(name) ? name : "?");
+    say("home: a request to run %s refused: not one of home's programs", base_valid_app_name(name, 1) ? name : "?");
     last_customized = 1;
-    snprintf(last, sizeof last, _("There is no program %s."), valid_name(name) ? name : "?");
+    snprintf(last, sizeof last, _("There is no program %s."), base_valid_app_name(name, 1) ? name : "?");
     return 1;
 }
 
@@ -1516,6 +1381,7 @@ static int request(const char *action, const char *name)
                  why[0] ? why : _("Request failed without a reason."));
     }
     if (rc == 0) {
+        panel_containers_invalidate();
         double soon = uptime() + REFRESH_MS / 1000.0;
         if (refresh_at > soon) refresh_at = soon;
     }
@@ -1525,7 +1391,7 @@ static int request(const char *action, const char *name)
 static int prepare_own_tor(int is_open)
 {
     int marked = is_open ? 0 : marked_count(), count = 0;
-    if (service_tor_on()) return 0;
+    if (own_tor_service_on()) return 0;
     for (int i = 0; i < napps; i++) {
         if ((marked ? apps[i].marked : i == selected) &&
             (strcmp(apps[i].state, "closed") == 0 || strcmp(apps[i].state, "failed") == 0) &&
@@ -1736,7 +1602,7 @@ static void confirm_key(int key)
                 if (strcmp(apps[k].name, stop_names[i]) == 0) {
                     if (strcmp(apps[k].state, "frozen") == 0) verb = "resume";
                     else if ((strcmp(apps[k].state, "closed") == 0 || strcmp(apps[k].state, "failed") == 0) &&
-                             container_tor_only(stop_names[i]) && !service_tor_on()) verb = "start-own-tor";
+                             container_tor_only(stop_names[i]) && !own_tor_service_on()) verb = "start-own-tor";
                     break;
                 }
             }
@@ -1837,7 +1703,7 @@ static int pointer_key(void)
 {
     const struct pointer_event *e = pointer_last();
     if (e->cancelled) return textsel_pointer(e, 0) != TEXTSEL_NONE ? -1 : 0;
-    if (screen_is_extended && screen_is_extended() && screen_output_select) {
+    if (screen_is_extended()) {
         int previous = home_output;
         if (e->output < 0 || e->output >= HOME_OUTPUTS || screen_output_select(e->output) < 0) return 0;
         output_scroll[previous] = scroll;
@@ -1920,8 +1786,7 @@ static void open_entry(int host)
         return;
     }
     struct screen_output on;
-    int several = screen_is_extended && screen_is_extended() && screen_output_count &&
-                  screen_output_count() > 1 && screen_output_get(home_output, &on) == 0;
+    int several = screen_is_extended() && screen_output_count() > 1 && screen_output_get(home_output, &on) == 0;
     base_open_on(several ? on.name : NULL, e->argv, last, sizeof last);
     say("home: %s", last);
     if (several && strncmp(last, "shown ", 6) == 0) {
@@ -1933,7 +1798,7 @@ int main(void)
 {
     load();
     screen_open(BASE_FONT);
-    if (screen_extended) screen_extended(1);
+    screen_extended(1);
     keys_open();
     refresh();
     selected = 0;

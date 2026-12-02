@@ -14,44 +14,37 @@ LOCachy 将独立 NVIDIA GPU 的底层硬件能力直接并入系统的原生分
 
 ## 0. NVIDIA DKMS 驱动管理（`locachy-nvidia`）
 
-LOCachy 统一通过 **DKMS** 管理 NVIDIA 驱动（不使用绑定特定内核分支的预编译模块包），按 `auto` → `open` → `580xx` → `off` 排序，贴合 Arch Wiki 建议并与 LOCachy 的内核切换（`locachy-pkg kernel select`）协同：
+LOCachy 统一通过 **DKMS** 管理 NVIDIA 驱动，不使用绑定特定内核分支的预编译模块包，并与内核切换（`locachy-pkg kernel select`）协同：
 
-- **`auto`**：读取 PCI sysfs（`/sys/bus/pci/devices/*/vendor`、`device`、`class`）并从 `/usr/share/hwdata/pci.ids` 解析 NVIDIA（`10de`）设备描述（不可用时回退到 `lspci -nn -d 10de:`），按 Arch Wiki 的 NVIDIA 架构表识别 GPU 代际，安装推荐分支对应的 DKMS 与用户态包（若推荐分支不在已启用软件源中，会改用下一个受支持分支，并打印回退提示），同时在 `rc.conf` 中记录 `nvidia_driver="auto"`。
-- **`open`**（新版，Turing RTX 20+ / Ampere / Ada / Blackwell 及更新架构默认）：`nvidia-open-dkms` + `nvidia-utils` + `dkms` + 当前内核头文件。开源内核模块强制使用 GSP-RM 固件。
-- **`580xx`**（旧版闭源 / 可关 GSP：Maxwell / Pascal / Volta，作为 Turing / Ampere / Ada 笔记本的手动回退分支（GSP-RM 出现故障时，通过 `NVreg_EnableGpuFirmware=0` 关闭 GSP 固件）：`nvidia-580xx-dkms` + `nvidia-580xx-utils` + `dkms` + 当前内核头文件。注意 `cachyos/nvidia-580xx-utils` 依赖 `[multilib]` 中的 `lib32-nvidia-580xx-utils`，`locachy-nvidia` 在改动已安装驱动前会先检查 `[multilib]` 是否启用。
-- **`off`**：移除已安装的 NVIDIA 驱动包、清理 `/etc/locachy/packages` 条目、删除 `/etc/modprobe.d/40-locachy-nvidia.conf` 并重建 UKI。
+- **软件源候选**：读取启用的软件源，动态发现所有完整的 NVIDIA DKMS + 用户态 `utils` 软件包对。候选集不限定为 `open`、`580xx` 或其他预先列出的分支。只有同一分支、同一驱动版本的两个包都可用，才算完整候选。
+- **`auto`**：先检查开源模块，再检查专有模块；各自从新到旧。选中的分支必须支持所有检测到的 NVIDIA GPU。如果无法取得某个候选的兼容数据，就停止选择，不会悄悄跳到优先级较低的候选。成功后在 `rc.conf` 中记录 `nvidia_driver="auto"`。
+- **选定分支**：安装该分支完整的 DKMS + `utils` 软件包对、`dkms` 和当前内核头文件。
+- **`off`**：移除已安装的 NVIDIA 驱动包、清理 `/etc/locachy/packages` 条目、删除 `/etc/modprobe.d/40-locachy-nvidia.conf` 并重建 UKI。卸载不需要兼容性数据。
 
-### PCI 架构自动识别与分支映射（遵循 Arch Wiki）
+### 按驱动的确切版本检查兼容性
 
-| GPU 架构代际（`pci.ids` 中的芯片代号） | 受支持分支 | `auto` 推荐 | 说明 |
-| --- | --- | --- | --- |
-| Blackwell / Hopper（`GB*`、`GH*`）及更新 | `open` | `open` | `580xx` 不支持 Blackwell；手动执行 `set 580xx` 会被拦截（除非显式传入 `--force`）。 |
-| Ada Lovelace（`AD*`）、Ampere（`GA*`）、Turing（`TU*`） | `open`、`580xx` | `open`（台式机与笔记本相同；启用 `gpu_unlock_targets` 时同样为 `open`） | 检测到 Ampere 笔记本 GPU（`GA*M`、名称含 Mobile/Laptop 或 DMI 机箱类型为笔记本）时，会提示 Arch Wiki 的说明：部分 Ampere 笔记本上 GSP-RM 会导致完全失效；若本机受影响，请手动切换到 `580xx` 并关闭 GSP。 |
-| Volta（`GV*`）、Pascal（`GP*`）、Maxwell（`GM*`） | `580xx` | `580xx` | Turing 之前的 GPU 无 GSP；手动执行 `set open` 会被拦截（除非显式传入 `--force`）。 |
-| Kepler（`GK*`）、Fermi（`GF*`）、Tesla（`G8*`/`G9*`/`GT2*`）、Curie（`G7*`/`NV4*`） | 无 | `off`（`set auto` 会明确拒绝） | `open` 与 `580xx` 均已不再支持，请使用 `nouveau` 或 AUR 的 `470xx`/`390xx`。 |
-| 未知 NVIDIA PCI ID（尚未收录的新卡） | `open`、`580xx` | `open` | 在 `pci.ids` 收录前按新卡默认推荐 `open`。 |
+`locachy-nvidia` 从 sysfs 读取 PCI 标识。对于同时提供两类模块的版本，工具校验同版本 NVIDIA 安装包的 SHA-256，读取其中的支持列表，不运行安装器。如果旧格式没有标记专有模块的 GSP 支持，工具还会查阅同版本的模块说明。只提供专有模块的旧版，则使用同版本 `supportedchips.html` 中列出的当前支持设备。完整匹配子系统的条目优先于旧格式中只匹配子系统设备的条目，其次是通用设备条目。产品名和芯片代号只用于显示，不参与兼容判断。
 
-若机器同时存在多张 NVIDIA GPU，`locachy-nvidia` 会求各卡受支持分支的交集：全部卡都支持 `open` 与 `580xx` 时沿用单卡规则；仅有一个分支同时覆盖全部卡时推荐该分支；若出现一卡仅支持 `open`、另一卡仅支持 `580xx`（或含不受支持的旧卡）的冲突，`status` 会明确报告冲突且 `set auto` 会拒绝安装。
+`status` 无需获取支持列表就能离线显示已安装的驱动。本地缺少对应版本的数据时，无法检查的兼容性仍是未确认状态。应用驱动选项时可以获取 NVIDIA 官方的同版本支持数据。如果缺少所需数据，或 `auto` 无法确认有一个分支支持所有 GPU，工具会说明原因，在改动软件包前停止。遇到未识别的 PCI ID 不猜测分支，也不借用其他驱动版本的列表。
 
 「设置」在 **输入和输出 → NVIDIA GPU** 顶部提供两行控制：
 
-- **NVIDIA driver (DKMS)**（`nvidia_driver="auto"|"open"|"580xx"|"off"`）：选择器行（`Enter` 进入 → `Left`/`Right` 切换 → 再次 `Enter` 通过 `gpu-driver-set` 应用），并展示 `locachy-nvidia status --tsv` 返回的 GPU 架构与推荐分支。
-- **NVIDIA GSP firmware**（`nvidia_gsp="auto"|"off"|"on"`）：作用于 `580xx`（通过 `gpu-driver-gsp`）。`auto` 在 `gpu_unlock_targets` 启用时自动写入 `options nvidia NVreg_EnableGpuFirmware=0`；`off` 强制关闭；`on` 强制开启。`open` 分支始终使用 GSP-RM，`locachy-nvidia` 因此保持 GSP 开启；若同时启用 `gpu-unlock`，`status` 会给出提示（GSP-RM 不会阻止 `gpu-unlock`；595 分支的回归由 `NVreg_GpuInitOnProbe` 默认值为 0 引起，615 及以上分支已恢复为探测时初始化。若在受影响的 595 版本或 GSP 不稳定的机器上出现问题，可设置 `NVreg_GpuInitOnProbe=1` 或手动切换到 `580xx`，见 `Zagitta/gpu-unlock` #135）。
+- **NVIDIA driver (DKMS)**（`nvidia_driver="auto"|BRANCH|"off"`）：按 `Enter` 进入，用 `Left`/`Right` 切换，再按 `Enter` 通过 `gpu-driver-set` 应用。`BRANCH` 是从启用的软件源发现的完整候选之一。
+- **NVIDIA GSP firmware**（`nvidia_gsp="auto"|"off"|"on"`）：通过 `gpu-driver-gsp` 应用。`auto` 保持驱动默认；可调时，`off` 写入 `options nvidia NVreg_EnableGpuFirmware=0`，`on` 强制开启 GSP。开源内核模块需要 GSP-RM，因此会保持 GSP 开启。
 
 命令行接口：
 
 ```sh
 locachy-nvidia status [--json | --tsv]
-locachy-nvidia set auto|open|580xx|off [--force]
+locachy-nvidia set auto|BRANCH|off [--force]
 locachy-nvidia gsp auto|off|on
-locachy-nvidia sync-dropin
 ```
 
-手动指定与硬件不匹配的分支（例如在 Maxwell/Pascal/Volta 上执行 `set open`，或在 Blackwell 上执行 `set 580xx`）会在改动软件包前被拦截并给出原因，只有显式传入 `--force` 时才允许覆盖。在 `open` 与 `580xx` 之间切换时，工具会原子替换冲突包（`pacman -S --needed --noconfirm --ask 4`），更新 `/etc/locachy/packages`（`locachy-pkg` 的 Vulkan 驱动探测同时兼容 `nvidia-utils` 与 `nvidia-580xx-utils`），生成 `/etc/modprobe.d/40-locachy-nvidia.conf`（`blacklist nouveau`、`options nouveau modeset=0`、`options nvidia-drm modeset=1`、`softdep nvidia post: nvidia-uvm` 及按需写入的 `NVreg_EnableGpuFirmware`），在启用 `nvidia_powerd="1"` 时同步服务，并重建 UKI。`locachy-gpu-unlock` 在安装、开关和卸载时也会自动调用 `locachy-nvidia sync-dropin`。
+手动执行 `set BRANCH` 时，必须确认兼容性；显式传入 `--force` 可以跳过这项检查，但不会让未经确认的驱动变得兼容，也不会让 `auto` 猜测分支。切换时，工具用一次 pacman 操作解析依赖并替换冲突包，不自动导入签名密钥。核对安装后的版本，再更新 `/etc/locachy/packages`，生成 `/etc/modprobe.d/40-locachy-nvidia.conf`（`blacklist nouveau`、`options nouveau modeset=0`、`options nvidia-drm modeset=1`、`softdep nvidia post: nvidia-uvm`，以及选定候选的功能数据要求的配置），在启用 `nvidia_powerd` 时同步服务，并重建 UKI。工具使用选定候选的软件包元数据和确切版本功能数据，不假定固定的分支或软件包名。
 
 ## 1. 驱动前 NVIDIA GPU 解锁（`locachy-gpu-unlock`）
 
-部分 NVIDIA GPU 在驱动初始化前会应用固件中的速度选择器。`locachy-gpu-unlock` 将上游 [Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock) 直接集成进 LOCachy。上游内核模块为其 recipe 表中的 PCI ID 解除该限制，具体效果与范围见上游 README。在「设置」中进入 `Input & Output -> NVIDIA GPU -> NVIDIA GPU unlock (gpu-unlock)` 按 `Enter` 即可一键从 GitHub 拉取、构建并启用，也支持命令行操作：
+部分 NVIDIA GPU 在驱动初始化前会应用固件中的速度选择器。`locachy-gpu-unlock` 将上游 [Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock) 直接集成进 LOCachy。上游内核模块为其 recipe 表中的 PCI ID 解除该限制，具体效果与范围见上游 README。「设置」中提供一项操作（`Input & Output -> NVIDIA GPU -> NVIDIA GPU unlock (gpu-unlock)` -> `Enter`），也提供命令行接口：
 
 ```sh
 locachy-gpu-unlock status [--json]
@@ -62,11 +55,11 @@ locachy-gpu-unlock remove
 
 实现机制：
 
-1. **上游跟踪与最小 PCI ID 补丁**：上游仓库元数据存放在 `/usr/local/share/locachy/gpu-unlock/upstream.json`。执行 `install` 时，`locachy-gpu-unlock` 通过 `locachy-net`（若启用）克隆上游仓库，幂等地将 `extra_pci_ids` 中上游尚未收录的 PCI ID（例如 RTX 3080 Ti Laptop 对应的 `GA103(0x2460)`）插入 `kernel/gpu_unlock/recipes.c`，随后通过 `setpriv` 切换到隔离的非 root 构建用户（`locachy-builder` / `builder` / `nobody`）执行 `makepkg`。上游 `PKGBUILD` 自行下载固定版本的官方 NVIDIA 固件输入并做 SHA-256 校验。
-2. **包清单与 DKMS**：`locachy-gpu-unlock` 通过 `locachy-pkg` 确保内核头文件与构建依赖（`dkms`、`git`、`python`、`zstd`、`openssl`）已就位，安装生成的 `gpu-unlock-dkms` 与 `gpu-unlock-firmware`，并将两者登记到 `/etc/locachy/packages`。
+1. **一份配方，像每个本地包一样构建**：`pkgbuilds/gpu-unlock`（`upstream.json`，提供方 `git`：上游仓库、分支、所含软件包）就是配方。执行 `install` 时，`locachy-gpu-unlock` 让 `locachy_upstream` 通过 `locachy-net` 取得上游配方文件在某一次提交上的内容（不检出，也不在宿主上运行任何东西），把这个候选作为生效配方，再运行 `locachy-build -i --local gpu-unlock`：与每个本地包相同的一次性构建根、构建用户和构建记录。配方的 `adapter.sh` 以固定到该提交的第一个源码来载入上游 `PKGBUILD`；其 `prepare()` 把补丁输入 `extra-pci-ids.tsv` 里上游 `kernel/gpu_unlock/recipes.c` 尚未收录的 PCI ID（例如 RTX 3080 Ti Laptop 对应的 `GA103(0x2460)`）各插入一次。上游 `PKGBUILD` 自行下载固定版本的官方 NVIDIA 固件输入并做 SHA-256 校验。
+2. **包清单与 DKMS**：`locachy-gpu-unlock` 通过 `locachy-pkg` 声明并安装所选内核的头文件（构建依赖属于配方，只装在一次性构建根里），并用共享的带锁清单编辑器把配方的 `gpu-unlock-dkms` 与 `gpu-unlock-firmware` 登记到 `/etc/locachy/packages`。
 3. **原生启动顺序（无需改动 initramfs）**：LOCachy 不将 `nvidia` 打进 initramfs。`switch_root` 之后，1 号进程调用 `modules_start()`（`src/base/modload.c`），严格先于 PCI `coldplug()` 加载 `/etc/modules-load.d/*.conf`，并解析 `/etc/modprobe.d/` 中的 `softdep`。`locachy-gpu-unlock` 写入：
    - `/etc/modules-load.d/50-locachy-gpu-unlock.conf`（`gpu_unlock`）
-   - `/etc/modprobe.d/50-locachy-gpu-unlock.conf`（`softdep nvidia pre: gpu_unlock` 与 `options nvidia NVreg_DynamicPowerManagement=0x00`，关闭 RTD3 断电以防止解锁后的频率选择器掉电复位）
+   - `/etc/modprobe.d/50-locachy-gpu-unlock.conf`（`softdep nvidia pre: gpu_unlock` 与 `options nvidia NVreg_DynamicPowerManagement=0x00`，关闭 RTD3 断电以防止解锁后的频率选择器掉电复位；modload 会把这些选项与 `locachy-nvidia` 的 drop-in 合并，所以两个工具互不点名）
    - `/etc/locachy/rc.conf` 中的 `gpu_unlock_targets="..."`
 4. **UKI 启动参数**：`locachy-boot` 按分层配置读取 `gpu_unlock_targets`（`all` 或逗号分隔的 `DDDD:BB:DD.F` PCI 地址），向 UKI 内核命令行追加 `gpu_unlock.targets=...` 并重建启动镜像。
 5. **卸载**：在「设置」对应行连续按两次 `Delete`（或运行 `locachy-gpu-unlock remove`），将清理 drop-in 配置、清除 `gpu_unlock_targets`、卸载软件包与清单条目，并重建 UKI。
@@ -77,37 +70,78 @@ locachy-gpu-unlock remove
 
 ## 2. 机型 GPU 功耗配置（`locachy-gpu-power`）
 
-机型专用的独显功耗控制与默认显卡、`boot_cmdline` 一样声明在 `src/machines/`（安装到 `/usr/local/share/locachy/machines/`）的机型配置文件中。
+机型专用的独显功耗控制与默认显卡、`boot_cmdline` 一样，作为数据写在机型配置文件中：`src/machines/PROFILE.conf`，安装到 `/usr/local/share/locachy/machines/`，叠加在 `/etc/locachy/rc.conf` 之下（`rc.conf` 中的非空值覆盖机型配置中的值）。`locachy-gpu-power` 本身不认识任何机型、驱动或模块，所需信息全部来自机型配置和驱动包自带的 `dkms.conf`。
 
-### HP OMEN 17-ck1xxx（`hp-omen-17-ck1.conf`）
+### 机型配置键
+
+| 键 | 含义 |
+|---|---|
+| `gpu_power_method="module"` | 目前唯一的方式：由一个树外内核模块的参数选择功耗模式。未设置表示该机型没有 GPU 功耗控制；其他取值一律报错。 |
+| `gpu_power_driver="PKG"` | 该模块所在的驱动包，即目录 `machines/PKG/`。 |
+| `gpu_power_modes="A B ..."` | 该机型提供的模式，按顺序排列。名称只能由 `a-z`、`0-9` 和 `_` 组成，以字母开头，最多 32 个字符，不能是 `auto`。`auto` 总会额外提供。 |
+| `gpu_power_params_MODE="k=v ..."` | 每个模式的模块参数（必填）。每一项都是 `name=value`：名称须为 C 标识符，值只能含字母、数字和 `_ . , : + -`；同一名称出现两次会被拒绝。 |
+| `gpu_power_label_MODE="..."` | 可选的英文模式说明，须为可打印 ASCII，最多 80 个字符。「设置」把它原样显示在模式名旁边（与 `description=` 一样属于机型数据，不翻译）。 |
+| `gpu_power_auto="performance=A balanced=B power=C ac=B battery=C"` | `auto` 对应的模式：先按当前 `power_profile`（`performance`、`balanced`、`power`）查找，没有对应项时按插电或电池选择。`ac=` 与 `battery=` 必填；每个目标都必须在 `gpu_power_modes` 中。 |
+
+`gpu_power_mode`（默认模式）和 `nvidia_powerd` 是普通的分层键，机型配置同样可以设置。违反上述任一规则的机型配置都会被拒绝，并给出明确的错误：`status` 在 `error` 字段中报告，`apply` 在做任何改动之前就会失败。
+
+### 驱动包
+
+`src/machines/PKG/` 下的每个子目录都是一个标准 DKMS 形式的树外内核模块：一个写明 `PACKAGE_NAME`、`PACKAGE_VERSION` 和 `BUILT_MODULE_NAME[0]` 的 `dkms.conf`，加上模块源码。`make.sh` 会安装所有 `machines/*.conf`，以及所有含 `dkms.conf` 的 `machines/*/` 目录（目录权限 755，普通文件 644；符号链接等其他类型不复制）；没有 `dkms.conf` 的子目录会给出提示并跳过。
+
+`locachy-gpu-power` 只读取这三个键，读取方式很严格：每个键一行，形如 `KEY="value"` 或 `KEY=value`，值必须是普通字面值；`dkms.conf` 绝不会当作 shell 脚本执行。`apply` 成功后，会通过共享的加锁原子写入器（`locachy_config.py`）把已应用的模块和软件包记录到 `/var/lib/locachy/gpu-power.json`；记录不可读或格式错误时报告错误，绝不猜测。`apply` 依次：
+
+1. 若记录中之前已应用的模块与新机型配置的模块不同，且它仍已加载，则用 `rmmod` 卸载它，在日志中说明，并记录下来供 `status` 显示。若 `rmmod` 失败（例如模块正在使用），`apply` 会说明原因并保留记录（其中带 `unload_error`），以便下次 `apply` 或 `remove` 重试，并在改动新驱动之前停止。之前软件包的 DKMS 注册和 `/usr/src` 副本保持不动（`make.sh` 会安装所有驱动包）；
+2. 把驱动包（只复制普通文件，不含符号链接）复制到 `/usr/src/PACKAGE_NAME-PACKAGE_VERSION`，必要时通过 `locachy-pkg` 安装当前内核头文件和 `dkms`；若该版本尚未为当前内核安装，则运行 `dkms add`/`build`/`install`；
+3. 写入 `/etc/modules-load.d/50-locachy-PACKAGE_NAME.conf`（模块名）和 `/etc/modprobe.d/50-locachy-PACKAGE_NAME.conf`（当前生效模式的 `options MODULE PARAMS`），两者首行均为 `# Managed by locachy-gpu-power`；同时删除其他首行相同的 drop-in 配置，因此之前机型配置的驱动不会在下次启动时加载；
+4. 更新正在运行的模块：若 `/sys/module/MODULE`（按内核的命名，`-` 写作 `_`）存在，先 `modprobe -r MODULE`（再次加载已加载的模块会沿用旧参数），再 `modprobe MODULE PARAMS`，并把已应用的模块与软件包记录到 `/var/lib/locachy/gpu-power.json`；
+5. 按 `nvidia_powerd` 同步 `service_nvidia_powerd`。
+
+在没有 `gpu_power_method` 的机型上，`apply` 先卸载记录中仍已加载的旧模块（`rmmod` 失败时保留记录以便重试），再删除本工具管理的 drop-in 配置并同步 `nvidia-powerd`；`apply MODE` 会被拒绝。
+
+`remove` 先删除所有本工具管理的 drop-in 配置并停用 `service_nvidia_powerd`（`nvidia_powerd="0"`），再用 `rmmod` 卸载记录中之前已应用的模块（失败时保留记录以便之后重试），然后卸载当前机型配置所用驱动的模块（若仍已加载），移除其 DKMS 注册和 `/usr/src` 下的副本；若该驱动无法读取（例如缺少 `dkms.conf`），前一部分照常完成，然后报告错误。之前软件包的 DKMS 注册和 `/usr/src` 副本保留，但它的 drop-in 配置会被删除，其模块也会被卸载。
+
+### 新增机型
+
+编写 `machines/PROFILE.conf`，除 `description=`、`brand=` 和其他硬件默认值外，写入上述各键。如果该机型的 GPU 功耗控制需要专用模块，就以 DKMS 形式添加 `machines/PKG/`，并在 `gpu_power_driver` 中指明。无需改动代码：「设置」、`locachy-gpu-power` 和 `make.sh` 都直接从这里读取。
+
+### 示例：HP OMEN 17-ck1xxx（`hp-omen-17-ck1.conf`）
 
 主板 `8A1A`（Intel i9-12900HX + NVIDIA RTX 3080 Ti Laptop）：
 
 - `display_card="xe"`、`extdisplay_card="xe"`：将直连帧缓冲与扩展显示固定在 Intel 核显，避免无故唤醒独显。
-- `boot_cmdline="nouveau.modeset=0 nvidia_drm.modeset=1 i915.force_probe=!4688 xe.force_probe=4688"`：将 PCI ID `0x4688` 的核显交给 `xe` 驱动（对其排除 `i915`），并禁用 `nouveau`。（`locachy-boot` 会从激活的机型配置读取 `boot_cmdline` 并在 `/etc/locachy/rc.conf` 未覆盖时自动生效，同时允许 `force_probe` 排除语法中的 `!`。）
-- `gpu_power_method="hp-omen-wmi"`、`gpu_power_mode="full"`、`nvidia_powerd="1"`：通过仓库内置的 DKMS 驱动 `src/machines/hp-omen-gpu/`（`hp_omen_gpu`）设置 HP BIOS WMI 独显功耗模式，将 RTX 3080 Ti Laptop 从出厂 115 W 提升至 150 W cTGP，配合 `nvidia-powerd` 动态加速最高可达 175 W。
+- `boot_cmdline="i915.force_probe=!4688 xe.force_probe=4688"`：将 PCI ID `0x4688` 的核显交给 `xe` 驱动（对其排除 `i915`）。（`locachy-boot` 会从激活的机型配置读取 `boot_cmdline` 并在 `/etc/locachy/rc.conf` 未覆盖时自动生效，同时允许 `force_probe` 排除语法中的 `!`；`nouveau` 与 `nvidia-drm` 选项留在 `locachy-nvidia` 的 `/etc/modprobe.d/40-locachy-nvidia.conf` 中，将 NVIDIA 切到 `off` 后不会挡住独显。）
+- `gpu_power_method="module"`、`gpu_power_driver="hp-omen-gpu"`、`gpu_power_mode="full"`、`nvidia_powerd="1"`：通过仓库内置的驱动包 `src/machines/hp-omen-gpu/`（模块 `hp_omen_gpu`，参数 `ctgp`、`ppab`、`dstate`；drop-in 配置为 `50-locachy-hp-omen-gpu.conf`）设置 HP BIOS WMI 独显功耗模式，将 RTX 3080 Ti Laptop 从出厂 115 W 提升至 150 W cTGP，配合 `nvidia-powerd` 动态加速最高可达 175 W。
 
 `hp_omen_gpu` 调用与上游 `hp-wmi` 完全一致的 HP BIOS WMI 接口（`GUID 5FB7F034-2C63-45E9-BE91-3D44E2C707E4`，命令 `HPWMI_GM 0x20008`，查询 `0x21` 读 / `0x22` 写），每次写入前都先读回并原样保留 `gpu_slowdown_temp` 温度阈值，不导出 `MODULE_ALIAS`，无常驻轮询进程或后台定时器。
 
-### 功耗模式与「设置」入口
+该机型配置声明的模式（`gpu_power_modes="full ctgp stock eco"`）：
+
+| 模式 | `gpu_power_params_MODE` | 含义 |
+|---|---|---|
+| `full` | `ctgp=1 ppab=1 dstate=1` | 150 W cTGP + PPAB 动态加速（+25 W，最高 175 W），D1 100% |
+| `ctgp` | `ctgp=1 ppab=0 dstate=1` | 固定 150 W cTGP，D1 100% |
+| `stock` | `ctgp=0 ppab=0 dstate=1` | 出厂 115 W TGP，D1 100% |
+| `eco` | `ctgp=0 ppab=0 dstate=2` | 出厂 TGP，D2 50% |
+
+按 `gpu_power_auto="performance=full balanced=ctgp power=eco ac=ctgp battery=stock"`，`power_profile="performance"` 时 `auto` 为 `full`，`balanced` 时为 `ctgp`，`power` 时为 `eco`，其余情况插电为 `ctgp`、电池供电为 `stock`。
+
+### 「设置」与命令行
 
 「设置」在 `Power & Battery -> NVIDIA GPU power` 下提供两行控制：
 
-- **GPU power mode**（`gpu_power_mode`）：
-  - `auto`：跟随 LOCachy 的 `power_profile`（`performance` -> `full`、`balanced` -> `ctgp`、`power` -> `eco`、`auto` 模式下插电为 `ctgp` / 电池为 `stock`）
-  - `full`：`ctgp=1 ppab=1 dstate=1`（150 W cTGP + Dynamic Boost 最高 175 W，D1 100%）
-  - `ctgp`：`ctgp=1 ppab=0 dstate=1`（固定 150 W cTGP，D1 100%）
-  - `stock`：`ctgp=0 ppab=0 dstate=1`（出厂 115 W TGP，D1 100%）
-  - `eco`：`ctgp=0 ppab=0 dstate=2`（出厂 TGP，D2 50%）
+- **GPU power mode**（`gpu_power_mode`）：在 `auto` 和机型配置提供的模式之间循环切换，模式列表来自 `locachy-gpu-power status --json`，每项显示为模式名加说明，例如 `full (cTGP 150 W + Dynamic Boost to 175 W)`；`auto` 显示为 `Auto (follow power profile)`。机型没有功耗控制方式时显示 `not on this machine`；机型配置被拒绝时显示 `profile error`，调整该行会显示具体错误；状态里完全没有模式（例如工具缺失）时显示 `unavailable`。已配置的模式不在机型配置提供的列表中时同样显示 `profile error`，从它切换的下一项是 `auto`。模式为 `auto` 时，修改 `power_profile` 会重新应用（`gpu-power-apply`）。
 - **NVIDIA Dynamic Boost (nvidia-powerd)**（`nvidia_powerd`）：在 `/usr/bin/nvidia-powerd` 已安装时，通过 1 号进程启停 `service_nvidia_powerd="/usr/bin/nvidia-powerd"`。
+
+在「设置」中切换机型配置（`System -> About This System -> Machine profile`）时，只要新的或之前的机型配置设有 `gpu_power_method`，就会应用 GPU 功耗配置（`gpu-power-apply`），之前驱动的 drop-in 配置随之删除；`boot_cmdline` 有变化时会重建启动镜像。
 
 命令行接口：
 
 ```sh
 locachy-gpu-power status [--json]
-locachy-gpu-power apply [auto|full|ctgp|stock|eco]
+locachy-gpu-power apply [auto|MODE]     # MODE：机型配置提供的模式之一
 locachy-gpu-power nvidia-powerd on|off
 locachy-gpu-power remove
 ```
 
-在「设置」中切换机型配置（`System -> About This System -> Machine profile`）选中 `hp-omen-17-ck1` 时，系统会自动应用对应的 GPU 功耗配置并重建包含该机型 `boot_cmdline` 的启动镜像。
+`status --json` 报告 `method`（未设置时为 `none`）、`driver`、`module`、`modes`（`{name, label, params}` 列表）、`mode`、`effective_mode`、`params`（当前生效模式的参数）、`module_loaded`、`modprobe_configured`、`applied_module`、`applied_package`、`applied_module_loaded`、`unloaded_module`（上次切换或移除时卸载的旧模块）、`stale_module`（仍与当前机型配置不同、且已加载或卸载失败的旧模块）、`unload_error`、`error`（机型配置与已应用记录都有效时为空，否则退出码为 1）、`nvidia_powerd`、`nvidia_powerd_service` 和 `nvidia_powerd_available`。

@@ -25,6 +25,14 @@
 #      masked ones none), a /dev of its own, never on the host
 #  11. the Type-C wake of the host routers (--wake-tb): read only, and only
 #      while a background Thunderbolt mode is on; power/control untouched
+#  12. the Thunderbolt inbound ports (--sync-tb-filter): the broker's port and
+#      rc.conf's compute_port (or the one passed), layered over the machine
+#      profile; an invalid one refused
+#  13. the system-sleep hook: NetworkManager asleep before, cards moved and
+#      NetworkManager awake after, the service ended only when it does not wake
+# A check this machine cannot give the precondition of (namespaces of the
+# test's own, a sysfs of its network namespace, a TUN device, an interface
+# rule not installed) is a SKIP line with its reason; the test then exits 77.
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-/var/tmp/locachy-network-handoff-test}
@@ -32,35 +40,83 @@ if [ "${LOCACHY_HANDOFF_TEST:-}" != inner ]; then
     rm -rf "$out"
     mkdir -p "$out"
     out=$(cd "$out" && pwd)
+    if ! err=$(unshare -rnmpf --mount-proc true 2>&1); then
+        echo "SKIP network-handoff: no user, network, mount and process namespaces of its own here (${err%%$'\n'*})"
+        exit 77
+    fi
     LOCACHY_HANDOFF_TEST=inner exec timeout 300 unshare -rnmpf --mount-proc bash "$0" "$out"
 fi
-fail=0
-check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
+fail=0 skipped=0
+# check NAME CONDITION [LOG]: on a FAIL, LOG (what the step said) is shown.
+check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; [ -z "${3:-}" ] || sed 's/^/    /' "$3"; fi; }
+skip() { echo "SKIP $1: $2"; skipped=$((skipped + 1)); } # NAME REASON
 
 mount -t tmpfs tmpfs /run
 mkdir -p /run/netns /run/udev /run/dbus
-mount -t sysfs sysfs /sys
+# A sysfs of the test's network namespace: kernfs shows in /sys/class/net and
+# /sys/devices/virtual/net only the interfaces of the namespace that mounted
+# it (fs/sysfs/mount.c sysfs_init_fs_context, fs/kernfs/dir.c). In a user
+# namespace the kernel mounts one only where a whole sysfs is visible already,
+# writable if this one is (fs/namespace.c, mount_too_revealing): never over a
+# read-only /sys, nor over one with a mount on a directory not always empty.
+# Read-only would not do either: ip netns exec unmounts a sysfs the test
+# mounted and mounts a writable one in its place (iproute2 lib/namespace.c,
+# netns_switch). Without it /sys is the env's, of another network namespace,
+# and the checks that read the test's interfaces there are skipped (sys_check).
+no_sys=
+if ! err=$(mount -t sysfs sysfs /sys 2>&1); then
+    no_sys="no sysfs of the test's network namespace here, /sys is another's (${err%%$'\n'*})"
+fi
+sys_check() { if [ -z "$no_sys" ]; then check "$@"; else skip "$1" "$no_sys"; fi; } # as check
 : >"$out/kmsg"
-mount --bind "$out/kmsg" /dev/kmsg
+# A container may have no /dev/kmsg to bind DIR/kmsg over: then a /dev of the
+# test's own, as network-client --udevd makes one (a tmpfs, the container's
+# nodes bound into it), so nothing is written into the container's /dev.
+if [ ! -e /dev/kmsg ]; then
+    mkdir /run/test-dev
+    mount -t tmpfs -o mode=0755,nosuid tmpfs /run/test-dev
+    for node in /dev/*; do
+        name=${node##*/}
+        if [ -L "$node" ]; then
+            ln -s "$(readlink "$node")" "/run/test-dev/$name"
+        elif [ -d "$node" ]; then
+            mkdir "/run/test-dev/$name" && mount --rbind "$node" "/run/test-dev/$name"
+        else
+            : >"/run/test-dev/$name" && mount --bind "$node" "/run/test-dev/$name"
+        fi
+    done
+    : >/run/test-dev/kmsg
+    mount --move /run/test-dev /dev && rmdir /run/test-dev
+fi
+check "the test's kernel log: DIR/kmsg is /dev/kmsg (what is said is read there)" \
+    "mount --bind $out/kmsg /dev/kmsg"
 mkdir -p "$out/class-net" "$out/devices" "$out/bin" "$out/rules"
 ln -s /sys/devices/virtual/net/lo "$out/class-net/lo"
 mount --bind "$out/class-net" /sys/class/net
+# rc.conf as network-client reads it (locachy-config rc get): /etc/locachy/rc.conf
+# is DIR/rc.conf, the machine profiles DIR/machines (test-network-root.sh).
+. "$src/tools/test-network-root.sh"
+network_root "$src" "$out" "$out/rc.conf" || { echo "FAIL the test's rc.conf root (overlays, locachy-config)"; exit 1; }
 # nmcli (locachy-setup's): there is no NetworkManager here.
 printf '#!/bin/sh\nexit 0\n' >"$out/bin/nmcli"
 chmod +x "$out/bin/nmcli"
-export PATH=$out/bin:$PATH LOCACHY_NETWORK_RC=$out/rc.conf LOCACHY_SETUP_RC=$out/rc.conf
+export PATH=$out/bin:$PATH LOCACHY_SETUP_RC=$out/rc.conf
 export LOCACHY_NETWORK_CLIENT=$src/link/network-client
 NC=$src/link/network-client
 nc() { bash "$NC" "$@"; }
-ip netns add locachy-net
 in_ns() { ip netns exec locachy-net "$@"; }
-in_ns ip link set lo up
+# ip netns exec mounts a sysfs of locachy-net, under the rule above.
+if ! err=$({ ip netns add locachy-net && in_ns ip link set lo up; } 2>&1); then
+    echo "SKIP network-handoff: no command runs in a network namespace of the test's here (${err%%$'\n'*})"
+    [ "$fail" = 0 ] || exit 1
+    exit 77
+fi
 
 slot=16
-# card NAME MAC [tun]: a card's interface on the host, a device of its own
-# in class-net (a slot of the test's PCI bus).
+# card NAME MAC: a card's interface on the host, a device of its own in
+# class-net (a slot of the test's PCI bus).
 card() {
-    if [ "${3:-}" = tun ]; then ip tuntap add mode tun name "$1"; else ip link add "$1" address "$2" type dummy; fi
+    ip link add "$1" address "$2" type dummy
     device "$1"
 }
 # perm_card NAME PERM: a card with a permanent address, PERM (an ipvlan:
@@ -96,11 +152,15 @@ card eth0 52:54:00:00:00:22
 nc --ifindex "$(ifindex eth0)"
 check "and a second one" "! here 52:54:00:00:00:22 && [ -n \"\$(there 52:54:00:00:00:22)\" ]"
 
-# 2. Raw IP (ARPHRD_NONE), as qmi_wwan's and mhi_net's.
-card wwan0 - tun
-nc --ifindex "$(ifindex wwan0)"
-check "a card of raw IP goes (type $(in_ns cat /sys/class/net/wwan0/type 2>/dev/null))" \
-    "[ -z \"\$(ifindex wwan0)\" ] && [ \"\$(in_ns cat /sys/class/net/wwan0/type)\" = 65534 ]"
+# 2. Raw IP (ARPHRD_NONE), as qmi_wwan's and mhi_net's: a tun interface.
+if err=$(ip tuntap add mode tun name wwan0 2>&1); then
+    device wwan0
+    nc --ifindex "$(ifindex wwan0)"
+    check "a card of raw IP goes (type $(in_ns cat /sys/class/net/wwan0/type 2>/dev/null))" \
+        "[ -z \"\$(ifindex wwan0)\" ] && [ \"\$(in_ns cat /sys/class/net/wwan0/type)\" = 65534 ]"
+else
+    skip "a card of raw IP goes" "no tun interface here to stand for one (ip tuntap add, which opens /dev/net/tun: ${err%%$'\n'*})"
+fi
 
 # 3. Renamed by udevd (NAME=, a .link file) after the rule was read.
 card eth5 52:54:00:00:00:25
@@ -116,7 +176,8 @@ check "by its index: it goes" "! here 52:54:00:00:00:25 && [ \"\$(there 52:54:00
 ip link add v0 address 52:54:00:00:00:30 type dummy
 ln -s /sys/devices/virtual/net/v0 "$out/class-net/v0"
 nc --ifindex "$(ifindex v0)"
-check "a virtual interface stays" "here 52:54:00:00:00:30"
+# In another namespace's sysfs v0's link leads nowhere: it would stay unseen.
+sys_check "a virtual interface stays" "here 52:54:00:00:00:30"
 nc --ifindex 999
 status=$?
 check "an interface gone: no error, nothing said" "[ $status = 0 ] && [ \$(said '<3>') = 0 ]"
@@ -195,7 +256,7 @@ check "two movers at once: it goes, nothing said" "! here 52:54:00:00:00:52 && [
 # "/devices/virtual/*" is left out, the test's cards being dummies.
 card eth13 52:54:00:00:00:53
 sed -e 's|DEVPATH!="/devices/virtual/\*", ||' \
-    -e "s|/usr/local/lib/locachy/network-client|/usr/bin/env LOCACHY_NETWORK_RC=$out/rc.conf PATH=$PATH /bin/bash $NC|" \
+    -e "s|/usr/local/lib/locachy/network-client|/usr/bin/env LOCACHY_CONFIG_TOOL=$LOCACHY_CONFIG_TOOL PATH=$PATH /bin/bash $NC|" \
     "$src/link/90-locachy-network.rules" >"$out/rules/90-locachy-network.rules"
 check "the preset rule is valid (udevadm verify)" \
     "udevadm verify --resolve-names=never $src/link/90-locachy-network.rules >$out/verify.log 2>&1"
@@ -204,17 +265,31 @@ unshare --mount --propagation private bash -c 'mount -t tmpfs tmpfs /run/udev
     mount --bind "$0" /etc/udev/rules.d
     exec /usr/lib/systemd/systemd-udevd' "$out/rules" 2>"$out/host-udevd.log" &
 hudevd=$!
-for _ in $(seq 1 100); do [ -S "/proc/$hudevd/root/run/udev/control" ] && break; sleep 0.05; done
-check "until the host's udevd announces it, eth13 is on the host" "here 52:54:00:00:00:53"
-# What udev-client's line announces, read in the real sysfs (udevadm reads
+# udevd's control socket, in udevd's own root: systemd-udevd's
+# /run/udev/control may be a link to its Varlink socket by an absolute path,
+# which through /proc/PID/root would resolve in this shell's root.
+udevd_up() {
+    local root=/proc/$1/root ctl=/proc/$1/root/run/udev/control target
+    if [ -L "$ctl" ]; then
+        target=$(readlink "$ctl") || return 1
+        case $target in /*) ctl=$root$target ;; *) ctl=$root/run/udev/$target ;; esac
+    fi
+    [ -S "$ctl" ]
+}
+for _ in $(seq 1 100); do udevd_up "$hudevd" && break; sleep 0.05; done
+check "until the host's udevd announces it, eth13 is on the host" \
+    "udevd_up $hudevd && here 52:54:00:00:00:53" "$out/host-udevd.log"
+# What udev-client's line announces, read in the test's sysfs (udevadm reads
 # devices under /sys only, not the test's class-net); then that announcement
 # of eth13, the write of "add" to its uevent file that udevadm trigger makes.
 coldplug=$(grep '^udevadm trigger --type=devices' "$src/link/udev-client")
-unshare --mount bash -c "umount /sys/class/net && $coldplug --dry-run --verbose" >"$out/coldplug.list" 2>/dev/null
-check "udev-client's coldplug ($coldplug) announces eth13" \
-    "grep -qx /sys/devices/virtual/net/eth13 $out/coldplug.list"
-nsenter -t "$hudevd" -m bash -c 'printf add >/sys/devices/virtual/net/eth13/uevent && udevadm settle -t 10'
-check "announced, eth13 goes (the preset rule)" "! here 52:54:00:00:00:53 && [ -n \"\$(there 52:54:00:00:00:53)\" ]"
+[ -n "$no_sys" ] ||
+    unshare --mount bash -c "umount /sys/class/net && $coldplug --dry-run --verbose" >"$out/coldplug.list" 2>"$out/coldplug.err"
+sys_check "udev-client's coldplug ($coldplug) announces eth13" \
+    "grep -qx /sys/devices/virtual/net/eth13 $out/coldplug.list" "$out/coldplug.err"
+[ -n "$no_sys" ] ||
+    nsenter -t "$hudevd" -m bash -c 'printf add >/sys/devices/virtual/net/eth13/uevent && udevadm settle -t 10'
+sys_check "announced, eth13 goes (the preset rule)" "! here 52:54:00:00:00:53 && [ -n \"\$(there 52:54:00:00:00:53)\" ]"
 kill "$hudevd"
 wait "$hudevd" 2>/dev/null
 
@@ -254,8 +329,21 @@ check "NetworkManager's view: n1 initialized, ID_NET_DRIVER=dummy (50-net-driver
 check "/etc first: its 85-nm-unmanaged.rules, not /usr/lib's" "grep -qx 'E: PROBE_ETC=1' $out/n1.info"
 check "systemd's 99-systemd.rules (SYSTEMD_ALIAS)" "grep -q '^E: SYSTEMD_ALIAS=' $out/n1.info"
 check "a rule of no interface's (95-probe.rules) did not run" "[ ! -e $out/hidden-ran ]"
-check "its rules: $(cat "$out/netns-rules")" \
-    "[ \"\$(cat $out/netns-rules)\" = '50-net-driver.rules 75-net-description.rules 80-net-setup-link.rules 81-net-bridge.rules 81-net-dhcp.rules 82-net-auto-link-local.rules 84-nm-drivers.rules 85-nm-unmanaged.rules 99-systemd.rules ' ]"
+# Its rules: network-client's 50-net-driver.rules, the test's /etc ones and
+# each other rule of interfaces installed here (systemd's, NetworkManager's);
+# one installed nowhere cannot be read, so it is not expected: said.
+want= absent=
+for name in 50-net-driver 75-net-description 80-net-setup-link 81-net-bridge 81-net-dhcp \
+    82-net-auto-link-local 84-nm-drivers 85-nm-unmanaged 99-systemd; do
+    if [ "$name" = 50-net-driver ] || [ -e "/etc/udev/rules.d/$name.rules" ] ||
+        [ -e "/usr/local/lib/udev/rules.d/$name.rules" ] || [ -e "/usr/lib/udev/rules.d/$name.rules" ]; then
+        want+="$name.rules "
+    else
+        absent+=" $name.rules"
+    fi
+done
+check "its rules: $(cat "$out/netns-rules")" "[ \"\$(cat $out/netns-rules)\" = '$want' ]"
+[ -z "$absent" ] || skip "its rules include$absent" "not installed in any rules directory here"
 check "the masked one (a link to /dev/null) empty" "[ \"\$(cat $out/netns-masked)\" = 0 ]"
 check "the other rules directories hidden from it" "[ ! -s $out/netns-hidden ]"
 check "its /dev: $(cat "$out/netns-dev")" \
@@ -288,10 +376,8 @@ wp1=$!
 wp2=$!
 (printf '1234' >"$out/tb-pci/0000:07:00.0/config" && : >"$out/wake-pci") &
 wp3=$!
-printf 'extdisplay_tb_shared="1"\n' >"$out/rc-tb.conf"
-: >"$out/rc-off.conf"
-timeout 5 env LOCACHY_TB_BUS_DIR="$out/tb-bus" LOCACHY_TB_PCI_DIR="$out/tb-pci" \
-    LOCACHY_NETWORK_RC="$out/rc-tb.conf" bash "$NC" --wake-tb
+printf 'extdisplay_tb_shared="1"\n' >"$out/rc.conf"
+timeout 5 env LOCACHY_TB_BUS_DIR="$out/tb-bus" LOCACHY_TB_PCI_DIR="$out/tb-pci" bash "$NC" --wake-tb
 wake_rc=$?
 if [ "$wake_rc" = 0 ]; then
     # Writers unblock as soon as --wake-tb reads their FIFOs; give them a moment
@@ -305,13 +391,125 @@ kill "$wp0" "$wp1" "$wp2" "$wp3" 2>/dev/null || :
 wait "$wp0" "$wp1" "$wp2" "$wp3" 2>/dev/null || :
 check "--wake-tb wakes ICM router+boot_acl, USB4 router and PCI config without touching 0-1 or 0-1-0" \
     "[ $wake_rc = 0 ] && [ -e $out/wake-nvm0 ] && [ -e $out/wake-bootacl ] && [ -e $out/wake-nvm1 ] && [ -e $out/wake-pci ]"
+: >"$out/rc.conf"
 check "--wake-tb is a no-op when background Thunderbolt modes are off" \
-    "timeout 5 env LOCACHY_TB_BUS_DIR=$out/tb-bus LOCACHY_TB_PCI_DIR=$out/tb-pci LOCACHY_NETWORK_RC=$out/rc-off.conf bash $NC --wake-tb"
+    "timeout 5 env LOCACHY_TB_BUS_DIR=$out/tb-bus LOCACHY_TB_PCI_DIR=$out/tb-pci bash $NC --wake-tb"
 check "--wake-tb never modifies power/control" \
     "[ \"\$(cat $out/tb-bus/0-0/power/control)\" = auto ] && [ \"\$(cat $out/tb-bus/1-0/power/control)\" = auto ] && [ \"\$(cat $out/tb-pci/0000:07:00.0/power/control)\" = auto ]"
+printf 'extdisplay_tb_shared="1"\n' >"$out/rc.conf"
 check "--wake-tb exits 0 when no Thunderbolt sysfs exists" \
-    "LOCACHY_TB_BUS_DIR=$out/absent-bus LOCACHY_TB_PCI_DIR=$out/absent-pci LOCACHY_NETWORK_RC=$out/rc-tb.conf bash $NC --wake-tb"
+    "LOCACHY_TB_BUS_DIR=$out/absent-bus LOCACHY_TB_PCI_DIR=$out/absent-pci bash $NC --wake-tb"
 
-[ "$fail" = 0 ] && echo "PASS network-client: no interface left on the host, by the kernel's rules" ||
+# 12. The Thunderbolt inbound ports (--sync-tb-filter) into the shipped
+#     locachy-filter of locachy-net: the extended display's broker port and
+#     the compute port of rc.conf (compute_port, layered over the machine
+#     profile as rc_read does), or the one compute-client passes; never a
+#     fixed 27184 when the user chose another.
+awk '/^ip netns exec "\$NS" nft -f - <<.EOF.$/{f=1;next} /^EOF$/{if(f)exit} f' "$NC" >"$out/locachy-filter.nft"
+in_ns nft -f "$out/locachy-filter.nft"
+tb_ports() { in_ns nft -j list set inet locachy-filter tb_tcp_ports |
+    python3 -I -c 'import json,sys; s=[i["set"] for i in json.load(sys.stdin)["nftables"] if "set" in i][0]; print(" ".join(str(e) for e in sorted(s.get("elem", []))))'; }
+tb_sync() { LOCACHY_EXTDISPLAY_BROKER=${broker:-$out/extdisplay-broker} bash "$NC" --sync-tb-filter "$@"; }
+mkdir -p "$out/machines"
+# The broker's port from its one definition (extdisplay-broker-protocol.h),
+# printed as the broker's --print-port prints it.
+printf '%s\n' '#include <stdio.h>' '#include <string.h>' '#include "extdisplay-broker-protocol.h"' \
+    'int main(int c, char **v) { if (c != 2 || strcmp(v[1], "--print-port")) return 2;' \
+    '    printf("%d\n", EXTDISPLAY_BROKER_PORT); return 0; }' >"$out/broker-port.c"
+# shellcheck disable=SC2086
+cc -Wall -Wextra -Werror -I"$src/progs" -o "$out/extdisplay-broker" "$out/broker-port.c" $BASE_TEST_LINK
+broker_port=$("$out/extdisplay-broker" --print-port)
+printf '%s\n' 'service_compute="/usr/local/lib/locachy/compute-client"' 'compute_bind_tb="1"' 'compute_port="31337"' \
+    >"$out/rc.conf"
+tb_sync
+status=$?
+check "custom compute_port 31337: the broker's port ($broker_port) and 31337 open on Thunderbolt, not 27184 (exit $status: $(tb_ports))" \
+    "[ $status = 0 ] && [ -n '$broker_port' ] && [ \"\$(tb_ports)\" = '$broker_port 31337' ]"
+check "network-client has no port number of its own; the compute default is defined once (locachy_rc.sh)" \
+    "! grep -Eq '\\b2718[34]\\b' $NC && [ \"\$(grep -c '2718[34]' $src/link/locachy_rc.sh)\" = 1 ] && grep -q '^LOCACHY_COMPUTE_DEFAULT_PORT=\"27184\"' $src/link/locachy_rc.sh"
+tb_sync 40001
+check "the port compute-client passes (40001) wins over rc.conf ($(tb_ports))" "[ \"\$(tb_ports)\" = '$broker_port 40001' ]"
+tb_sync 70000 2>"$out/tbport.err"
+status=$?
+check "an invalid port is refused with its reason (exit $status), the sets kept" \
+    "[ $status = 2 ] && grep -q 'invalid compute port' $out/tbport.err && [ \"\$(tb_ports)\" = '$broker_port 40001' ]"
+printf '%s\n' 'machine="tbbox"' 'service_compute="/usr/local/lib/locachy/compute-client"' 'compute_bind_tb="1"' \
+    >"$out/rc.conf"
+printf '%s\n' 'description="test profile"' 'compute_port="31338"' >"$out/machines/tbbox.conf"
+tb_sync
+check "compute_port from the machine profile (31338) when rc.conf has none ($(tb_ports))" \
+    "[ \"\$(tb_ports)\" = '$broker_port 31338' ]"
+printf '%s\n' 'compute_port=""' >>"$out/rc.conf"
+before=$(said 'the default 27184 is opened')
+tb_sync
+check "an explicit empty compute_port overrides the profile: locachy-compute's default (27184) opened, said ($(tb_ports))" \
+    "[ \"\$(tb_ports)\" = '$broker_port 27184' ] && [ \$(said 'the default 27184 is opened') -gt $before ]"
+printf '%s\n' 'service_compute="/usr/local/lib/locachy/compute-client"' 'compute_bind_tb="1"' 'compute_port="31337"' \
+    >"$out/rc.conf"
+before=$(said 'extended display port stays closed')
+broker=$out/absent-broker tb_sync
+check "no broker installed: its port closed, said; the compute port open ($(tb_ports))" \
+    "[ \"\$(tb_ports)\" = 31337 ] && [ \$(said 'extended display port stays closed') -gt $before ]"
+printf '%s\n' 'service_compute=""' 'compute_bind_tb="1"' 'compute_port="31337"' >"$out/rc.conf"
+tb_sync
+check "service_compute empty (off): no Thunderbolt port opened ($(tb_ports))" "[ -z \"\$(tb_ports)\" ]"
+
+# 13. The system-sleep hook (network-client-sleep, as process 1 runs it):
+#     before, NetworkManager asked to sleep; after, a card back on the host
+#     goes to locachy-net and NetworkManager wakes; when it does not answer,
+#     the service (a session leader of process 1's, here the test's bash) is
+#     ended so that it starts again. dbus-send is the test's, recording.
+rc
+cat >"$out/bin/dbus-send" <<EOF
+#!/bin/sh
+echo "\$*" >>"$out/dbus.calls"
+case \$(cat "$out/dbus.mode" 2>/dev/null) in
+awake) echo "Error org.freedesktop.NetworkManager.AlreadyAsleepOrAwake: Already awake" >&2; exit 1 ;;
+fail) echo "Error org.freedesktop.DBus.Error.NoReply: no reply" >&2; exit 1 ;;
+esac
+echo "method return"
+EOF
+chmod +x "$out/bin/dbus-send"
+hook() { SYSTEMD_SLEEP_ACTION=suspend LOCACHY_NETWORK_CLIENT=$NC LOCACHY_NETWORK_PIDFILE=$out/nc.pid \
+    sh "$src/link/network-client-sleep" "$@"; }
+: >"$out/dbus.calls"
+hook pre suspend
+status=$?
+check "pre: NetworkManager asked to sleep (exit $status)" \
+    "[ $status = 0 ] && grep -q 'org.freedesktop.NetworkManager.Sleep boolean:true' $out/dbus.calls"
+card eth21 52:54:00:00:00:61
+: >"$out/dbus.calls"
+hook post suspend
+status=$?
+check "post: the card back on the host goes to locachy-net, NetworkManager wakes (exit $status)" \
+    "[ $status = 0 ] && ! here 52:54:00:00:00:61 && [ -n \"\$(there 52:54:00:00:00:61)\" ] && grep -q 'Sleep boolean:false' $out/dbus.calls"
+echo awake >"$out/dbus.mode"
+setsid sleep 300 &
+svc=$!
+for _ in $(seq 1 50); do [ "$(ps -o sid= -p "$svc" 2>/dev/null | tr -d ' ')" = "$svc" ] && break; sleep 0.05; done
+echo "$svc" >"$out/nc.pid"
+hook post suspend
+check "post, NetworkManager already awake: success, the service kept" "kill -0 $svc 2>/dev/null"
+echo fail >"$out/dbus.mode"
+before=$(said 'did not wake')
+hook post suspend
+status=$?
+for _ in $(seq 1 50); do kill -0 "$svc" 2>/dev/null || break; sleep 0.05; done
+check "post, NetworkManager not answering: said, the service ended for process 1 to start again (exit $status)" \
+    "[ $status = 0 ] && ! kill -0 $svc 2>/dev/null && [ \$(said 'did not wake') -gt $before ]"
+wait "$svc" 2>/dev/null
+echo "$$" >"$out/nc.pid" # not a session leader of process 1's: never ended
+hook post suspend
+check "post: a recorded pid that is not the service is never signalled" "kill -0 $$"
+rm -f "$out/dbus.mode" "$out/bin/dbus-send"
+check "the hook refuses a call without pre or post (exit 2)" \
+    "! sh $src/link/network-client-sleep 2>/dev/null && ! bash $NC --sleep resume 2>/dev/null"
+
+if [ "$fail" != 0 ]; then
     echo "FAIL network-client handoff (files in $out)"
-exit "$fail"
+    exit 1
+elif [ "$skipped" != 0 ]; then
+    echo "SKIP network-client handoff: $skipped check(s) cannot run here, their SKIP lines say why (files in $out)"
+    exit 77
+fi
+echo "PASS network-client: no interface left on the host, by the kernel's rules"

@@ -5,8 +5,7 @@
 # user namespace too, the subordinate ids of /etc/subuid and /etc/subgid
 # giving it nobody, a tor user and the others), in a throwaway namespace (a
 # dummy interface its default route and local network, not locachy-net).
-# The network policy (locachy_network.py, which tor-enforce load, lan and
-# remove reconcile with) keeps its rc.conf and state in DIR, never
+# The network policy (locachy_network.py, reconcile and lan) keeps its rc.conf and state in DIR, never
 # /etc/locachy or /var/lib/locachy: "load FRONT" is rc.conf saying so, then
 # a reconcile. Offline: nothing it sends reaches anything; what leaves is
 # counted on the dummy interface (a table of its own, after the firewall),
@@ -46,7 +45,8 @@ if [ "${LOCACHY_TOR_TEST:-}" != inner ]; then
     if [ "$(id -u)" != 0 ]; then
         sub() { awk -F: -v n="$(id -un)" -v u="$(id -u)" '($1 == n || $1 == u) && $3 >= 65535 { print $2; exit }' "$1" 2>/dev/null; }
         subuid=$(sub /etc/subuid) subgid=$(sub /etc/subgid)
-        [ -n "$subuid" ] && [ -n "$subgid" ] || { echo "FAIL subordinate ids for $(id -un) (/etc/subuid, /etc/subgid)"; exit 1; }
+        [ -n "$subuid" ] && [ -n "$subgid" ] ||
+            { echo "SKIP tor: no block of 65535 subordinate ids for $(id -un) (/etc/subuid, /etc/subgid)"; exit 77; }
         user=(--map-users="1:$subuid:65535" --map-groups="1:$subgid:65535" --map-root-user)
     fi
     LOCACHY_TOR_TEST=inner exec timeout 900 unshare "${user[@]}" --net --mount --pid --fork --mount-proc \
@@ -64,6 +64,10 @@ mkdir -p /run/netns /run/tor-test
 # DIR where nobody and the tor user reach it (its parents may be private).
 mount --bind "$out" /run/tor-test
 out=/run/tor-test
+# rc.conf as the scripts read it (locachy-config rc get): /etc/locachy/rc.conf
+# is DIR/rc.conf (test-network-root.sh), before the binds under /etc below.
+. "$src/tools/test-network-root.sh"
+network_root "$src" "$out" "$out/rc.conf" || { echo "FAIL the test's rc.conf root (overlays, locachy-config)"; exit 1; }
 # A tor user where tor is not installed (tor-enforce looks it up by name).
 if ! getent passwd tor >/dev/null; then
     cp /etc/passwd "$out/passwd"
@@ -81,22 +85,24 @@ if [ ! -x "$tor_bin" ]; then
     chmod 755 "$tor_bin"
 fi
 export LOCACHY_TOR_NETNS=$ns LOCACHY_TOR_STATE=$out/state LOCACHY_TOR_RUN=$out/run LOCACHY_TOR_DATA=$out/data \
-    LOCACHY_TOR_RC=$out/rc.conf LOCACHY_TOR_ENFORCE=$src/link/tor-enforce LOCACHY_TOR=$tor_bin \
-    LOCACHY_NETWORK_RC=$out/rc.conf LOCACHY_NETWORK_STATE=$out/network LOCACHY_NETWORK_NETNS=$ns \
-    LOCACHY_CLASH_RC=$out/rc.conf
+    LOCACHY_TOR_ENFORCE=$src/link/tor-enforce LOCACHY_TOR=$tor_bin \
+    LOCACHY_NETWORK_RC=$out/rc.conf LOCACHY_NETWORK_STATE=$out/network LOCACHY_NETWORK_NETNS=$ns
 unset LOCACHY_NETWORK_HELPER LOCACHY_CLASH_CLIENT
 enforce() { bash "$src/link/tor-enforce" "$@"; }
+# The network policy (locachy_network.py): reconcile enforces what rc.conf
+# says; lan refreshes Tor's local networks (tor-client's light refresh).
+policy() { python3 "$src/link/locachy_network.py" "$@"; }
 # Tor on through FRONT in rc.conf (Clash on too, for mihomo; none: no front),
-# then the policy reconciled: what tor-enforce load FRONT was.
+# then the policy reconciled.
 load() {
     case $1 in
     mihomo) rc 'service_tor="tor-client"' 'tor_front="mihomo"' 'service_clash="clash-client"' 'clash_mode="proxy"' ;;
     bridges) rc 'service_tor="tor-client"' 'tor_front="bridges"' ;;
     *) rc 'service_tor="tor-client"' ;;
     esac
-    enforce load
+    policy reconcile
 }
-off() { rc; enforce remove; } # Tor off in rc.conf, reconciled
+off() { rc; policy reconcile; } # Tor off in rc.conf, reconciled
 tc() { bash "$src/link/tor-client" "$@"; }
 in_ns() { ip netns exec "$ns" "$@"; }
 as() { local who=$1; shift; in_ns setpriv --reuid="$who" --regid="$(id -g "$who")" --clear-groups "$@"; }
@@ -203,7 +209,18 @@ stop_listeners() { kill "${listeners[@]}" 2>/dev/null; wait "${listeners[@]}" 2>
 # The namespace: dummy0 its local network 10.99.0.0/24 and default route,
 # 2001:db8::/64 for IPv6; what leaves it is counted after the firewall.
 ip netns del "$ns" 2>/dev/null
-ip netns add "$ns"
+ip netns add "$ns" || { echo "FAIL tor: cannot create the test network namespace"; exit 1; }
+# ip netns exec normally remounts writable sysfs after entering; a standalone
+# sysfs mount is not an equivalent probe. Keep any other setup error a FAIL.
+if ! err=$(in_ns true 2>&1); then
+    ip netns del "$ns"
+    case $err in
+        *'mount of /sys failed: Operation not permitted'*)
+            echo "SKIP tor: ip netns exec cannot remount sysfs here ($err)"
+            exit 77 ;;
+        *) echo "FAIL tor: cannot enter the test network namespace ($err)"; exit 1 ;;
+    esac
+fi
 ip -n "$ns" link set lo up
 ip -n "$ns" link add dummy0 type dummy
 ip -n "$ns" addr add 10.99.0.2/24 dev dummy0
@@ -241,11 +258,10 @@ rc() { printf '%s\n' "$@" >"$out/rc.conf"; }
 for f in bridges mihomo none; do
     check "the rules for front $f load" "load $f && enforce loaded"
 done
-check "tor-enforce load FRONT with Tor off in rc.conf: no rules (the policy, not the front asked)" \
-    "rc && enforce load bridges && ! enforce loaded"
+check "reconcile with Tor off in rc.conf: no rules" "rc && policy reconcile && ! enforce loaded"
+check "tor-enforce no longer loads or removes the table itself (usage, exit 2)" \
+    "! enforce load bridges 2>/dev/null && ! enforce remove 2>/dev/null && ! enforce loaded"
 load bridges
-enforce remove
-check "tor-enforce remove with Tor on in rc.conf: the rules stay" "enforce loaded"
 off
 check "removed: no rules" "! enforce loaded && ! in_ns nft list table inet locachy-tor >/dev/null 2>&1"
 rc 'service_tor="tor-client"' 'tor_front="mihomo"'
@@ -292,11 +308,11 @@ l0=$(left lan)
 check "nobody to the local network (10.99.0.7:80): out, not to Tor" \
     "[ \"\$(as nobody python3 -I $out/net.py tcp 10.99.0.7 80 - 1)\" = timeout ] && [ \$(left lan) -gt $l0 ] && ! grep -q 10.99.0.7 $out/heard/trans"
 ip -n "$ns" addr add 8.8.8.2/8 dev dummy0
-enforce lan
+policy lan
 check "a rogue public link subnet (8.0.0.0/8) is excluded from @lan and goes to Tor" \
     "[ \"\$(as nobody python3 -I $out/net.py tcp 8.8.8.8 80)\" = connected ] && grep -qx 8.8.8.8:80 $out/heard/trans"
 ip -n "$ns" addr del 8.8.8.2/8 dev dummy0
-enforce lan
+policy lan
 dr0=$(packets locachy-tor dropped)
 check "nobody, UDP to 192.0.2.1:9999: refused, nothing out" \
     "as nobody python3 -I $out/net.py udp 192.0.2.1 9999 | grep -q -e error -e timeout && [ \$(left doc1) -eq $d1 ]"
@@ -416,7 +432,9 @@ python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STR
     "$out/xdg/locachy-0" </dev/zero >/dev/null 2>&1 &
 wsock=$!
 for _ in $(seq 50); do [ -S "$out/xdg/locachy-0" ] && break; sleep 0.05; done
-printf 'package="tor-browser-bin"\ncommand="/usr/bin/env"\narguments="MOZ_APP_REMOTINGNAME=tor-browser TOR_PROVIDER=none TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9050 /usr/bin/tor-browser"\nnetwork="1"\ntor="1"\n' >"$out/conf/tor-browser.conf"
+# The bundled-Tor capability is a preset key (own_tor="1", own_tor_port), as
+# locachy-app reads it (own_tor_supported); tor-only lacks it.
+printf 'package="tor-browser-bin"\ncommand="/usr/bin/env"\narguments="MOZ_APP_REMOTINGNAME=tor-browser TOR_PROVIDER=none TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9050 /usr/bin/tor-browser"\nnetwork="1"\ntor="1"\nown_tor="1"\nown_tor_port="9150"\n' >"$out/conf/tor-browser.conf"
 printf 'package="firefox"\ncommand="/bin/true"\nnetwork="1"\n' >"$out/conf/plain-app.conf"
 printf 'package="firefox"\ncommand="/bin/true"\nnetwork="1"\ntor="1"\n' >"$out/conf/tor-only.conf"
 app_try() {
@@ -480,7 +498,7 @@ if [ -n "$cg_here" ] && [ "$cg_here" != / ] || [ -w /sys/fs/cgroup/cgroup.procs 
         # Now switch full-system Tor off (remove locachy-tor and stop the SocksPort):
         # the running Tor-only container's table stays and still blocks all non-Tor traffic.
         rc 'tor_front="bridges"'
-        enforce remove
+        policy reconcile
         stop_listeners
         a0=$(left all)
         check "tor=\"1\" (Tor switched off mid-run): 9050, direct TCP, LAN, UDP and IPv6 all fail closed; zero packets leave" \
@@ -532,7 +550,7 @@ EOF
         skip "mihomo's TUN beside Tor (no /dev/net/tun)"
     else
         clash() { # the service, in the background (exec: $! is clash-client itself)
-            LOCACHY_CLASH_STATE=$out/clash LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo LOCACHY_CLASH_RC=$out/rc.conf \
+            LOCACHY_CLASH_STATE=$out/clash LOCACHY_CLASH_NETNS=$ns LOCACHY_MIHOMO=$mihomo \
                 exec bash "$src/link/clash-client"
         }
         up() { ip -n "$ns" link show mihomo >/dev/null 2>&1; }
@@ -540,7 +558,7 @@ EOF
         listen trans tor listen-tcp 127.0.0.1 9040
         listen dns tor listen-dns 5353
         rc 'service_tor="tor-client"' 'tor_front="bridges"' 'service_clash="clash-client"' 'clash_mode="tun"'
-        enforce load
+        policy reconcile
         clash >"$out/clash.log" 2>&1 &
         svc=$!
         for _ in $(seq 120); do up && controller version | grep -q version && break; sleep 0.5; done
@@ -558,7 +576,7 @@ EOF
         check "bridges: nobody to 192.0.2.1:80 goes into mihomo, whose connection to its proxy comes to the TransPort" \
             "grep -qx 192.0.2.10:1080 $out/heard/trans && [ \$(left doc1) -eq $d1 ] && [ \$(left doc10) -eq $d10 ]"
         rc 'service_tor="tor-client"' 'tor_front="mihomo"' 'service_clash="clash-client"' 'clash_mode="tun"'
-        enforce load
+        policy reconcile
         for _ in $(seq 100); do kill -0 $svc 2>/dev/null || break; sleep 0.1; done
         check "Tor's arrangement changed: clash-client ends (process 1 starts it again)" \
             "! kill -0 $svc 2>/dev/null && grep -q \"Tor's arrangement changed\" $out/clash.log && ! ip -n $ns rule show | grep -q '^8999:'"

@@ -8,7 +8,13 @@
  * are files in a scratch directory (test-init-shutdown DIR); the clock,
  * reboot, kill, mount and the sleep state file are doubled. Last, poweroff
  * and reboot (link/) run as root of a user and PID namespace, whose process
- * 1 here says which signal each sent. No device, no real shutdown. */
+ * 1 here says which signal each sent. No device, no real shutdown. Which
+ * connector is the built-in panel is the library's monitor_internal; its
+ * rc.conf is DIR's (none): the build compiles base/rc.c with
+ * -DRC_CONF=DIR/rc.conf. The screen, keyboard, pointer and control socket
+ * stand-ins and process 1's log (say, read back) take test_ names, so the
+ * base library linked beside them keeps its own; messages are received and
+ * split by the library's control_recv and control_fields. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -71,6 +77,30 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define reboot fixture_reboot
 #define swapoff fixture_swapoff
 #define mount fixture_mount
+#define say test_say
+#define screen_fill test_screen_fill
+#define screen_text test_screen_text
+#define screen_cols test_screen_cols
+#define screen_rows test_screen_rows
+#define screen_flush test_screen_flush
+#define screen_refresh test_screen_refresh
+#define screen_places test_screen_places
+#define screen_lend test_screen_lend
+#define screen_lend_outputs test_screen_lend_outputs
+#define screen_take_back test_screen_take_back
+#define screen_drop_master test_screen_drop_master
+#define keys_leds test_keys_leds
+#define keys_locks test_keys_locks
+#define keys_set_locks test_keys_set_locks
+#define keys_caps_owner test_keys_caps_owner
+#define keys_set_caps test_keys_set_caps
+#define keys_sync test_keys_sync
+#define keys_lend test_keys_lend
+#define keys_take_back test_keys_take_back
+#define pointer_lend test_pointer_lend
+#define pointer_take_back test_pointer_take_back
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
 #define main init_main
 #include "../init/init.c"
 #undef main
@@ -135,15 +165,12 @@ int keys_lend(int *fds, int max) { (void)fds; (void)max; return 0; }
 void keys_take_back(const int *fds, int n) { (void)fds; (void)n; }
 int *pointer_lend(size_t *n, char (*paths)[POINTER_PATH], size_t max) { (void)paths; (void)max; *n = 0; return NULL; }
 void pointer_take_back(int *fds, size_t n) { (void)fds; (void)n; }
-int monitor_internal(const char *name) { return !strncmp(name, "eDP", 3); }
 int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds)
 { (void)sock; (void)msg; (void)len; (void)fds; (void)nfds; return 0; }
 int control_send_fields(int sock, const char *const *fields) { (void)sock; (void)fields; return 0; }
-/* What a program's message would reach (lock_wait's): none comes here. */
-int control_recv(int sock, char *msg, size_t size, int *fds, int *nfds)
-{ (void)sock; (void)msg; (void)size; (void)fds; *nfds = 0; return 0; }
-int control_fields(char *msg, int len, char **fields, int max) { (void)msg; (void)len; (void)fields; (void)max; return 0; }
 void apps_list(char *buf, size_t size) { if (size) buf[0] = '\0'; }
+int apps_display_state(void) { return APPS_DISPLAY_STOPPED; } /* no shared display here */
+int apps_display_watch_drain(int fd) { (void)fd; abort(); }    /* nor its watch */
 void apps_display_ready(void) {}
 void apps_tick(void) {}
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
@@ -154,6 +181,9 @@ int apps_action(const char *action, const char *name, char *why, size_t size)
 { (void)action; (void)name; (void)why; (void)size; return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; return -1; }
+int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
+void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
+void apps_sessions_locked(int locked) { (void)locked; }
 
 static int fixture_open(const char *path, int flags, ...)
 {
@@ -319,6 +349,12 @@ static int script_signal(const char *link, const char *name, const char *arg)
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    size_t dir_len = strlen(argv[1]);
+    if (strncmp(RC_CONF, argv[1], dir_len) != 0 || strcmp(RC_CONF + dir_len, "/rc.conf") != 0) {
+        printf("FAIL init-shutdown: build it with base/rc.c and -DRC_CONF='\"%s/rc.conf\"' (it has %s)\n",
+               argv[1], RC_CONF);
+        return 1;
+    }
     snprintf(root, sizeof root, "%s", argv[1]);
     assert(mkdir(root, 0700) == 0);
     directory("cgroup"); directory("jobs");

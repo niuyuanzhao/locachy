@@ -4,7 +4,7 @@
 #ifndef EDIT_MULTICURSOR_FIXTURE
 #error Build with tools/test-edit-multicursor.sh (generates a renamed device fixture)
 #endif
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include EDIT_MULTICURSOR_FIXTURE
 

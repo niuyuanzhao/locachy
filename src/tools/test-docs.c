@@ -99,11 +99,11 @@ static int unit(void)
           docs_app_id("a-b", a, sizeof a) == 0 && strcmp(a, "org.locachy.app.a-b") == 0,
           "app id: no two names share one (a_d, a.d); '-' kept (allowed in the last element)");
     check(docs_app_id("", a, sizeof a) < 0 && docs_app_id(".x", a, sizeof a) < 0 && docs_app_id("a/b", a, sizeof a) < 0 &&
-          docs_app_id("a b", a, sizeof a) < 0 && docs_app_id("edge", a, 20) < 0 &&
+          docs_app_id("a b", a, sizeof a) < 0 && docs_app_id("a..b", a, sizeof a) < 0 && docs_app_id("edge", a, 20) < 0 &&
           docs_app_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", a, sizeof a) < 0,
-          "app id: no id for what is no container name (empty, '.', '/', space, 65 characters) or no room");
-    check(docs_app_id("window-files-1", a, sizeof a) < 0 && !docs_container_name("window-view-2") &&
-          docs_window_name("window-files-1") && docs_container_name("windows") && docs_container_name("edge"),
+          "app id: no id for what is no container name (empty, '.', '/', space, '..', 65 characters) or no room");
+    check(docs_app_id("window-files-1", a, sizeof a) < 0 && !base_valid_app_name("window-view-2", 0) &&
+          docs_window_name("window-files-1") && base_valid_app_name("windows", 0) && base_valid_app_name("edge", 0),
           "a native window's name (window-PROGRAM-N) is no container's: no app id, no view");
     check(docs_peer_kind("0::/app_edge\n") == DOCS_PEER_CONTAINER && docs_peer_kind("0::/app_edge/sub\n") == DOCS_PEER_CONTAINER &&
           docs_peer_kind("0::/app_window-files-1\n") == DOCS_PEER_WINDOW && docs_peer_kind("0::/p3\n") == DOCS_PEER_HOST &&

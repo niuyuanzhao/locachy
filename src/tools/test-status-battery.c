@@ -1,4 +1,5 @@
-/* Battery status from temporary power_supply fixtures, or --live read-only. */
+/* Battery status from temporary power_supply fixtures, or --live read-only;
+ * the CPU temperature sensor choice from temporary hwmon and thermal fixtures. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -10,13 +11,17 @@
 #include <unistd.h>
 
 static const char *supply_dir;
+static const char *hwmon_dir = "/nonexistent";
+static const char *thermal_dir = "/nonexistent";
 #define POWER_SUPPLY_DIR supply_dir
+#define HWMON_CLASS_DIR hwmon_dir
+#define THERMAL_CLASS_DIR thermal_dir
+/* No rc.conf: rc_has finds nothing, never the host's file. */
+#define RC_CONF "/nonexistent/locachy-test-rc.conf"
+#include "../base/rc.c"
 #include "../base/status.c"
+#include "../base/power-supply.c"
 #include "i18n-stub.h"
-
-double uptime(void) { return 0; }
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
-{ (void)fn; (void)arg; return 0; }
 
 static char fixture[1024];
 
@@ -28,16 +33,44 @@ static void scenario(const char *root, const char *name)
     supply_dir = fixture;
 }
 
-static void put(const char *name, const char *attribute, const char *value)
+static void put_at(const char *base, const char *name, const char *attribute, const char *value)
 {
     char path[1400];
-    int n = snprintf(path, sizeof path, "%s/%s", supply_dir, name);
+    int n = snprintf(path, sizeof path, "%s/%s", base, name);
     assert(n > 0 && (size_t)n < sizeof path);
     assert(mkdir(path, 0700) == 0 || errno == EEXIST);
-    n = snprintf(path, sizeof path, "%s/%s/%s", supply_dir, name, attribute);
+    n = snprintf(path, sizeof path, "%s/%s/%s", base, name, attribute);
     assert(n > 0 && (size_t)n < sizeof path);
     FILE *f = fopen(path, "w");
     assert(f && fprintf(f, "%s\n", value) > 0 && fclose(f) == 0);
+}
+
+static void put(const char *name, const char *attribute, const char *value)
+{
+    put_at(supply_dir, name, attribute, value);
+}
+
+static char hwmon_fixture[1100], thermal_fixture[1100];
+
+static void temp_scenario(const char *root, const char *name)
+{
+    scenario(root, name);
+    int n = snprintf(hwmon_fixture, sizeof hwmon_fixture, "%s/hwmon", fixture);
+    assert(n > 0 && (size_t)n < sizeof hwmon_fixture && mkdir(hwmon_fixture, 0700) == 0);
+    n = snprintf(thermal_fixture, sizeof thermal_fixture, "%s/thermal", fixture);
+    assert(n > 0 && (size_t)n < sizeof thermal_fixture && mkdir(thermal_fixture, 0700) == 0);
+    hwmon_dir = hwmon_fixture;
+    thermal_dir = thermal_fixture;
+    cpu_temp_dir[0] = '\0'; /* a new machine: probe afresh */
+    cpu_temp_probed = 0;
+}
+
+static void check_temp(double now, const char *expected)
+{
+    update_cpu(now);
+    if (strcmp(fields.temp, expected))
+        fprintf(stderr, "temperature: got '%s', expected '%s'\n", fields.temp, expected);
+    assert(strcmp(fields.temp, expected) == 0);
 }
 
 static void check(const char *battery, const char *power)
@@ -148,6 +181,77 @@ int main(int argc, char **argv)
     put("BAT1", "capacity", "65");
     check("Bat 65%", "");
     puts("PASS invalid values do not become zero capacity; later reads recover");
+
+    scenario(root, "peripheral-usb-online");
+    put("BAT0", "type", "Battery");
+    put("BAT0", "capacity", "70");
+    put("BAT0", "status", "Discharging");
+    put("BAT0", "energy_now", "28000000");
+    put("BAT0", "energy_full", "40000000");
+    put("BAT0", "power_now", "7000000");
+    put("AC", "type", "Mains");
+    put("AC", "online", "0");
+    put("hid-dock-charger", "type", "USB");
+    put("hid-dock-charger", "scope", "Device");
+    put("hid-dock-charger", "online", "1");
+    check("Bat 70%", "7.0 W, 4h00m");
+    assert(strstr(cached_bat, "(AC)") == NULL);
+    puts("PASS an online peripheral (scope Device) supply is not AC when the system Mains is offline");
+
+    /* update_cpu also reads the real /proc/stat; only the temperature is checked. */
+    temp_scenario(root, "temp-coretemp");
+    put_at(hwmon_dir, "hwmon0", "temp1_label", "Composite");
+    put_at(hwmon_dir, "hwmon0", "temp1_input", "38850");
+    put_at(hwmon_dir, "hwmon1", "temp1_label", "Package id 0");
+    put_at(hwmon_dir, "hwmon1", "temp1_input", "55000");
+    put_at(hwmon_dir, "hwmon1", "temp2_label", "Core 0");
+    put_at(hwmon_dir, "hwmon1", "temp2_input", "51000");
+    put_at(hwmon_dir, "hwmon10", "temp1_label", "Package id 1");
+    put_at(hwmon_dir, "hwmon10", "temp1_input", "70000");
+    put_at(thermal_dir, "thermal_zone0", "type", "cpu-thermal");
+    put_at(thermal_dir, "thermal_zone0", "temp", "99000");
+    check_temp(0, "55°C");
+    puts("PASS CPU temperature: the first 'Package id' channel, not a core, an NVMe sensor or a zone");
+
+    temp_scenario(root, "temp-tdie");
+    put_at(hwmon_dir, "hwmon0", "temp1_label", "Tctl");
+    put_at(hwmon_dir, "hwmon0", "temp1_input", "75000");
+    put_at(hwmon_dir, "hwmon0", "temp2_label", "Tdie");
+    put_at(hwmon_dir, "hwmon0", "temp2_input", "48000");
+    put_at(hwmon_dir, "hwmon0", "temp3_label", "Tccd1");
+    put_at(hwmon_dir, "hwmon0", "temp3_input", "46000");
+    check_temp(0, "48°C");
+    puts("PASS CPU temperature: Tdie preferred to Tctl");
+
+    temp_scenario(root, "temp-tctl");
+    put_at(hwmon_dir, "hwmon2", "temp1_label", "Tctl");
+    put_at(hwmon_dir, "hwmon2", "temp1_input", "62000");
+    check_temp(0, "62°C");
+    puts("PASS CPU temperature: Tctl when it is the only package channel");
+
+    temp_scenario(root, "temp-thermal-zone");
+    put_at(hwmon_dir, "hwmon0", "temp1_input", "60000"); /* a zone's own hwmon: no label */
+    put_at(hwmon_dir, "hwmon0", "name", "cpu_thermal");
+    put_at(thermal_dir, "thermal_zone0", "type", "gpu-thermal");
+    put_at(thermal_dir, "thermal_zone0", "temp", "60000");
+    put_at(thermal_dir, "thermal_zone1", "type", "cpu-thermal");
+    put_at(thermal_dir, "thermal_zone1", "temp", "47000");
+    put_at(thermal_dir, "thermal_zone12", "type", "cpu1-thermal");
+    put_at(thermal_dir, "thermal_zone12", "temp", "52000");
+    check_temp(0, "47°C");
+    puts("PASS CPU temperature: a thermal zone whose type contains cpu when no hwmon label matches");
+
+    temp_scenario(root, "temp-none");
+    put_at(hwmon_dir, "hwmon0", "temp1_label", "Composite");
+    put_at(hwmon_dir, "hwmon0", "temp1_input", "38850");
+    put_at(thermal_dir, "thermal_zone0", "type", "acpitz");
+    put_at(thermal_dir, "thermal_zone0", "temp", "40000");
+    check_temp(0, "");
+    put_at(hwmon_dir, "hwmon3", "temp1_label", "Package id 0");
+    put_at(hwmon_dir, "hwmon3", "temp1_input", "44000");
+    check_temp(30, "");
+    check_temp(61, "44°C");
+    puts("PASS CPU temperature: blank without a sensor; probed again after 60 s, not on every poll");
     puts("ALL PASSED");
     return 0;
 }

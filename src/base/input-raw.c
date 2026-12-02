@@ -45,19 +45,6 @@ void base_raw_cancel(void)
     queue[0] = (struct base_raw_key){ .state = 3 };
 }
 
-static unsigned char sym_modifier(uint32_t sym)
-{
-    switch (sym) {
-    case 0xffe1: case 0xffe2: return KEYS_SHIFT;
-    case 0xffe3: case 0xffe4: return KEYS_CTRL;
-    case 0xffe7: case 0xffe8: return KEYS_META;
-    case 0xffe9: case 0xffea: return KEYS_ALT;
-    case 0xffeb: case 0xffec: case 0xffed: case 0xffee: return KEYS_META;
-    case 0xfe03: case 0xfe11: case 0xff7e: return KEYS_ALTGR;
-    default: return 0;
-    }
-}
-
 void base_raw_emit(uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,
                    uint32_t locks, uint32_t state, int local)
 {
@@ -80,7 +67,7 @@ void base_raw_emit(uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,
         if (held[i].down[code]) { base_raw_cancel(); return; }
         local = mode == BASE_RAW_SHARED && local;
         held[i].down[code] = 1; held[i].symbols[code] = sym; held[i].local[code] = (unsigned char)local;
-        unsigned char modifier = sym_modifier(sym);
+        unsigned modifier = (unsigned)keys_sym_modifier(sym); /* Caps Lock's bit is past the five counted */
         for (unsigned bit = 0; bit < 5; bit++) {
             if (modifier & (1u << bit)) mod_count[bit]++;
         }
@@ -89,7 +76,7 @@ void base_raw_emit(uint32_t device, uint32_t code, uint32_t sym, uint32_t mods,
         if (!held[i].down[code]) return;
         sym = held[i].symbols[code]; local = held[i].local[code];
         if (!state) {
-            unsigned char modifier = sym_modifier(sym);
+            unsigned modifier = (unsigned)keys_sym_modifier(sym);
             held[i].down[code] = 0;
             for (unsigned bit = 0; bit < 5; bit++) {
                 if (modifier & (1u << bit) && mod_count[bit]) mod_count[bit]--;

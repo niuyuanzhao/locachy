@@ -2,18 +2,31 @@
 # locachy-net [CMD...]: run CMD inside the isolated network namespace (locachy-net).
 # The host root namespace has no wireless interfaces, no default route, and no
 # public DNS. Any process that needs internet access (pacman, git, browsers)
-# runs under locachy-net.
+# runs under locachy-net. Already there, CMD runs as it is; without
+# locachy-net, nothing runs (never on the host's network).
 # If no command is given, launches an interactive shell.
 set -euo pipefail
 
-NS="locachy-net"
+SELF_DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "locachy-net: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
+NS=$LOCACHY_NETNS_DEFAULT
 if [ ! -e "/run/netns/$NS" ]; then
     echo "locachy-net: network namespace '$NS' is not active (is service_network running?)" >&2
     exit 1
 fi
 
-if [ $# -eq 0 ]; then
-    exec ip netns exec "$NS" "${SHELL:-/bin/bash}"
-else
-    exec ip netns exec "$NS" "$@"
+[ $# -gt 0 ] || set -- "${SHELL:-/bin/bash}"
+if locachy_in_netns "$NS"; then
+    exec "$@"
 fi
+exec ip netns exec "$NS" "$@"

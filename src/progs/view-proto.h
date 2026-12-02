@@ -148,13 +148,49 @@ enum view_field_type {
     VIEW_FIELD_TEXT, VIEW_FIELD_CHECKBOX, VIEW_FIELD_RADIO, VIEW_FIELD_COMBO, VIEW_FIELD_LIST,
     VIEW_FIELD_BUTTON, VIEW_FIELD_SIGNATURE, VIEW_FIELD_OTHER
 };
-/* A signature's digest and certificate results: VIEW_SIG_UNAVAILABLE when no
- * verifier checked it (never shown as valid), else what the verifier said. */
-enum view_sig_status {
-    VIEW_SIG_UNAVAILABLE, VIEW_SIG_FAILED, VIEW_SIG_NOT_SIGNED, VIEW_SIG_OKAY, VIEW_SIG_NO_SIGNATURES,
-    VIEW_SIG_NO_CERTIFICATE, VIEW_SIG_DIGEST_FAILURE, VIEW_SIG_SELF_SIGNED, VIEW_SIG_SELF_SIGNED_IN_CHAIN,
-    VIEW_SIG_NOT_TRUSTED, VIEW_SIG_NOT_SUPPORTED, VIEW_SIG_UNKNOWN
-};
+/* A signature's digest and certificate results: there is no verifier, so a
+ * signed field's are VIEW_SIG_UNAVAILABLE (never shown as valid). */
+enum view_sig_status { VIEW_SIG_UNAVAILABLE, VIEW_SIG_NOT_SIGNED, VIEW_SIG_UNKNOWN };
+
+/* The formats view opens, in one place: the archive (comic book), image and
+ * camera RAW names view, view-render and view-image test, and the MIME types
+ * view.desktop offers (view-render --mimetypes prints VIEW_MIMETYPES; make.sh
+ * writes the installed desktop entry's MimeType line from it). */
+#define VIEW_ARCHIVE_EXTS "cbz cbr cb7 cbt zip rar 7z tar"
+#define VIEW_RAW_EXTS "3fr arw crw cr2 cr3 dcr dng erf fff iiq k25 kdc mdc mef mos mrw nef nrw orf pef raf raw rwl rw2 " \
+                      "sr2 srf srw sti x3f"
+/* The images MuPDF and the WebP, HEIF and JPEG XL decoders read by name; the
+ * ones ImageMagick reads are view-image.c's magick_coder_name. */
+#define VIEW_CORE_IMAGE_EXTS "bmp gif jpg jpeg jpe jfif png tif tiff jp2 j2k jpx jxr wdp hdp " \
+                             "pbm pgm ppm pnm pam psd webp avif heic heif jxl"
+/* Canonical MimeType= list for view.desktop, derived from the formats above
+ * plus Okular's document types (PDF, XPS, EPUB, MOBI, FB2, MD, TXT, DjVu, PS,
+ * DVI, Fax, ODT/FODT, ORA/KRA, CHM) and inode/directory. */
+#define VIEW_MIMETYPES \
+    "application/x-cbz;application/x-cbr;application/x-cbt;application/x-cb7;" \
+    "image/vnd.djvu;application/x-dvi;application/x-gzdvi;application/x-bzdvi;" \
+    "application/epub+zip;image/fax-g3;image/g3fax;" \
+    "application/x-fictionbook+xml;application/x-zip-compressed-fb2;" \
+    "image/bmp;image/x-eps;image/gif;image/jp2;image/jpeg;image/x-portable-bitmap;" \
+    "image/x-portable-graymap;image/png;image/x-portable-pixmap;image/x-psd;image/tiff;" \
+    "image/x-ico;video/x-mng;image/x-pcx;image/x-rgb;image/x-tga;image/x-xbitmap;" \
+    "image/x-xcf;image/x-xpixmap;image/vnd.ms-dds;image/x-exr;image/vnd.radiance;" \
+    "image/x-gzeps;image/x-bzeps;" \
+    "image/avif;image/heif;image/webp;image/jxl;text/markdown;" \
+    "application/x-mobipocket-ebook;application/pdf;application/x-gzpdf;" \
+    "application/x-bzpdf;application/x-wwf;application/postscript;" \
+    "application/x-gzpostscript;application/x-bzpostscript;text/plain;" \
+    "application/oxps;application/vnd.ms-xpsdocument;" \
+    "application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.text-flat-xml;" \
+    "image/openraster;application/x-krita;application/x-chm;application/vnd.ms-htmlhelp;" \
+    "image/x-hasselblad-3fr;image/x-sony-arw;image/x-canon-crw;image/x-canon-cr2;" \
+    "image/x-canon-cr3;image/x-kodak-dcr;image/x-adobe-dng;image/x-epson-erf;" \
+    "image/x-hasselblad-fff;image/x-phaseone-iiq;image/x-kodak-k25;image/x-kodak-kdc;" \
+    "image/x-minolta-mdc;image/x-mamiya-mef;image/x-leaf-mos;image/x-minolta-mrw;" \
+    "image/x-nikon-nef;image/x-nikon-nrw;image/x-olympus-orf;image/x-pentax-pef;" \
+    "image/x-fuji-raf;image/x-panasonic-raw;image/x-panasonic-rw2;image/x-sony-sr2;" \
+    "image/x-sony-srf;image/x-samsung-srw;image/x-sinar-sti;image/x-sigma-x3f;" \
+    "inode/directory;"
 
 enum { VIEW_SELECT_CHARS, VIEW_SELECT_WORDS, VIEW_SELECT_LINES };
 
@@ -174,6 +210,9 @@ enum { VIEW_SELECT_CHARS, VIEW_SELECT_WORDS, VIEW_SELECT_LINES };
 #define VIEW_NEEDS_PASSWORD  4u
 #define VIEW_HAS_OUTLINE     8u
 #define VIEW_HAS_EMBEDDED   16u
+#define VIEW_IS_IMAGE       32u /* single image or multi-page TIFF (Browse/Info capable) */
+#define VIEW_HAS_NAMES      64u /* comic book or folder: OPEN memfd carries page names */
+#define VIEW_EMPTY_GALLERY 128u /* folder/comic OPEN failed because it has no images */
 
 struct view_request {
     uint32_t op, serial;   /* serial: copied into the reply */
@@ -240,14 +279,13 @@ struct view_option {
 };
 
 /* VIEW_PDF_SIGNATURES: a signature field. The name, reason, location and
- * date are what the PDF says, not who signed it; signatory is from a
- * verifier only. changes: 0 no disallowed change found (MuPDF's check of
+ * date are what the PDF says, not who signed it. changes: 0 no disallowed change found (MuPDF's check of
  * the revisions, not cryptographic), -1 an unsaved change breaks it, N > 0
  * broken by the revision N saves later, -2 unknown. */
 struct view_signature {
     int32_t page, object, generation;   /* page -1: no widget */
     int32_t is_signed, digest, certificate, changes, modified;
-    char field[256], name[256], reason[256], location[256], date[64], signatory[256], error[256];
+    char field[256], name[256], reason[256], location[256], date[64], error[256];
 };
 
 struct view_rect {

@@ -37,33 +37,22 @@ rm -rf "$out"
 mkdir -p "$out"
 cd "$out"
 
-for p in wlr-foreign-toplevel-management-unstable-v1 wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 \
-         xdg-shell wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 fractional-scale-v1 viewporter \
-         relative-pointer-unstable-v1 ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 \
-         ext-image-copy-capture-v1 security-context-v1 wlr-output-management-unstable-v1 wlr-output-power-management-unstable-v1 ext-idle-notify-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$p-protocol.c"
-done
-cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE -I$src/base/include -I$src/base -I$out $(pkg-config --cflags freetype2 fontconfig libnm)"
-libs="$(pkg-config --libs freetype2 fontconfig libnm) -lwayland-client -lm"
-base=$(ls "$src"/base/*.c | grep -v '/ime.c$')
-$cc -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -o labwc-control "$src/progs/labwc-control.c" $base \
-    security-context-v1-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    wlr-output-management-unstable-v1-protocol.c wlr-output-power-management-unstable-v1-protocol.c ext-idle-notify-v1-protocol.c $libs || exit 1
-$cc -DCONFIG_FREETYPE -DOVERVIEW_TEST -o locachy-overview "$src/progs/overview.c" $base \
-    wlr-layer-shell-unstable-v1-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    ext-foreign-toplevel-list-v1-protocol.c ext-image-capture-source-v1-protocol.c \
-    ext-image-copy-capture-v1-protocol.c fractional-scale-v1-protocol.c viewporter-protocol.c xdg-shell-protocol.c \
-    $libs -lwayland-cursor -lxkbcommon || exit 1
-$cc -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER -DCONFIG_IME -o locachy-bar "$src/progs/bar.c" \
-    $base "$src/base/ime.c" wlr-layer-shell-unstable-v1-protocol.c virtual-keyboard-unstable-v1-protocol.c \
-    xdg-shell-protocol.c wlr-foreign-toplevel-management-unstable-v1-protocol.c \
-    fractional-scale-v1-protocol.c viewporter-protocol.c relative-pointer-unstable-v1-protocol.c \
-    $libs -lrime -lxkbcommon -lwayland-cursor || exit 1
-$cc -o test-window "$src/tools/test-window.c" xdg-shell-protocol.c -lwayland-client || exit 1
-$cc -o test-screenshot "$src/tools/test-screenshot.c" wlr-screencopy-unstable-v1-protocol.c -lwayland-client || exit 1
-$cc -o test-click "$src/tools/test-click.c" wlr-virtual-pointer-unstable-v1-protocol.c -lwayland-client || exit 1
-$cc -o test-keys "$src/tools/test-keys.c" virtual-keyboard-unstable-v1-protocol.c -lwayland-client -lxkbcommon || exit 1
+# The base library (tools/base-library.sh), with the Wayland protocols' code;
+# every program and client below links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || exit 1
+cc="gcc -O2 -Wall -Wextra -D_GNU_SOURCE $BASE_CFLAGS -I$src/base/include -I$src/base -I$BASE_TEST_PROTO"
+# make.sh's LIB_IME: Rime before the shared libraries.
+ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
+# labwc-control, locachy-overview (with its test hooks) and locachy-bar as
+# make.sh builds them.
+$cc -o labwc-control "$src/progs/labwc-control.c" $BASE_TEST_LINK || exit 1
+$cc -DOVERVIEW_TEST -o locachy-overview "$src/progs/overview.c" $HOOK_THEME_WATCH $HOOK_BASE $BASE_TEST_LINK || exit 1
+$cc $IME_CFLAGS -o locachy-bar "$src/progs/bar.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $ime_link || exit 1
+$cc -o test-window "$src/tools/test-window.c" $BASE_TEST_LINK || exit 1
+$cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
+$cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
+$cc -o test-keys "$src/tools/test-keys.c" $BASE_TEST_LINK || exit 1
 # blobs.py SHOT RRGGBB: the areas of that colour (100 pixels or more), left
 # to right: "N: WxH+X+Y ...".
 cat >blobs.py <<'EOF'

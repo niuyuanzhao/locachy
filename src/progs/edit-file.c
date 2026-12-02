@@ -30,6 +30,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glib.h>
 #include <iconv.h>
 #include <limits.h>
 #include <stdint.h>
@@ -48,114 +49,41 @@ void file_as_user(int on)
     setfsuid(on ? EDIT_USER : 0);
 }
 
-/* SHA-1, for the git blob checksum. */
-struct sha1 {
-    uint32_t h[5];
-    uint64_t bytes;
-    unsigned char block[64];
-    size_t n;
-};
-
-static uint32_t rol(uint32_t x, int k)
+/* git's blob SHA-1: "blob SIZE" and a NUL, then the bytes. */
+static GChecksum *blob_start(size_t size)
 {
-    return (x << k) | (x >> (32 - k));
-}
-
-static void sha1_block(struct sha1 *s, const unsigned char *p)
-{
-    uint32_t w[80], a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3], e = s->h[4];
-    for (int i = 0; i < 16; i++) {
-        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    GChecksum *c = g_checksum_new(G_CHECKSUM_SHA1);
+    if (!c) {
+        return NULL;
     }
-    for (int i = 16; i < 80; i++) {
-        w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
-    for (int i = 0; i < 80; i++) {
-        uint32_t f, k;
-        if (i < 20) {
-            f = (b & c) | (~b & d);
-            k = 0x5A827999;
-        } else if (i < 40) {
-            f = b ^ c ^ d;
-            k = 0x6ED9EBA1;
-        } else if (i < 60) {
-            f = (b & c) | (b & d) | (c & d);
-            k = 0x8F1BBCDC;
-        } else {
-            f = b ^ c ^ d;
-            k = 0xCA62C1D6;
-        }
-        uint32_t t = rol(a, 5) + f + e + k + w[i];
-        e = d;
-        d = c;
-        c = rol(b, 30);
-        b = a;
-        a = t;
-    }
-    s->h[0] += a;
-    s->h[1] += b;
-    s->h[2] += c;
-    s->h[3] += d;
-    s->h[4] += e;
-}
-
-static void sha1_init(struct sha1 *s)
-{
-    *s = (struct sha1){ { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 }, 0, { 0 }, 0 };
-}
-
-static void sha1_add(struct sha1 *s, const void *data, size_t len)
-{
-    const unsigned char *p = data;
-    s->bytes += len;
-    while (len > 0) {
-        size_t k = 64 - s->n < len ? 64 - s->n : len;
-        memcpy(s->block + s->n, p, k);
-        s->n += k;
-        p += k;
-        len -= k;
-        if (s->n == 64) {
-            sha1_block(s, s->block);
-            s->n = 0;
-        }
-    }
-}
-
-static void sha1_end(struct sha1 *s, uint8_t out[DIGEST_SIZE])
-{
-    uint64_t bits = s->bytes * 8;
-    unsigned char pad = 0x80, zero = 0, len[8];
-    sha1_add(s, &pad, 1);
-    while (s->n != 56) {
-        sha1_add(s, &zero, 1);
-    }
-    for (int i = 0; i < 8; i++) {
-        len[i] = (unsigned char)(bits >> (56 - 8 * i));
-    }
-    sha1_add(s, len, 8);
-    for (int i = 0; i < 5; i++) {
-        out[4 * i] = (uint8_t)(s->h[i] >> 24);
-        out[4 * i + 1] = (uint8_t)(s->h[i] >> 16);
-        out[4 * i + 2] = (uint8_t)(s->h[i] >> 8);
-        out[4 * i + 3] = (uint8_t)s->h[i];
-    }
-}
-
-/* git's blob header, "blob SIZE" and a NUL, before the bytes. */
-static void blob_start(struct sha1 *s, size_t size)
-{
-    char header[32];
+    char header[40];
     int n = snprintf(header, sizeof header, "blob %zu", size);
-    sha1_init(s);
-    sha1_add(s, header, (size_t)n + 1);
+    g_checksum_update(c, (const guchar *)header, (gssize)n + 1);
+    return c;
 }
 
-static void blob_sum(const void *data, size_t len, uint8_t out[DIGEST_SIZE])
+static void blob_finish(GChecksum *c, uint8_t out[DIGEST_SIZE])
 {
-    struct sha1 s;
-    blob_start(&s, len);
-    sha1_add(&s, data, len);
-    sha1_end(&s, out);
+    gsize size = DIGEST_SIZE;
+    g_checksum_get_digest(c, out, &size);
+    g_checksum_free(c);
+}
+
+void file_blob_digest(const void *data, size_t len, uint8_t out[DIGEST_SIZE])
+{
+    GChecksum *c = blob_start(len);
+    if (!c) {
+        memset(out, 0, DIGEST_SIZE);
+        return;
+    }
+    const unsigned char *p = data;
+    while (len > 0) {
+        size_t chunk = len > (size_t)G_MAXSSIZE ? (size_t)G_MAXSSIZE : len;
+        g_checksum_update(c, p, (gssize)chunk);
+        p += chunk;
+        len -= chunk;
+    }
+    blob_finish(c, out);
 }
 
 void file_digest_hex(const uint8_t d[DIGEST_SIZE], char out[2 * DIGEST_SIZE + 1])
@@ -196,134 +124,48 @@ static int valid_utf8(const unsigned char *s, size_t len)
     return 1;
 }
 
-/* UTF-16 as UTF-8; -1 if it is cut or has a lone surrogate. */
-static int from_utf16(const unsigned char *s, size_t len, int big, char **out, size_t *out_len)
-{
-    if (len % 2) {
-        return -1;
-    }
-    char *o = malloc(len / 2 * 3 + 1), *p = o;
-    if (!o) {
-        return -1;
-    }
-    for (size_t i = 0; i < len; i += 2) {
-        uint32_t u = big ? (uint32_t)(s[i] << 8 | s[i + 1]) : (uint32_t)(s[i + 1] << 8 | s[i]);
-        if (u >= 0xD800 && u <= 0xDBFF) {
-            if (i + 3 >= len) {
-                free(o);
-                return -1;
-            }
-            uint32_t v = big ? (uint32_t)(s[i + 2] << 8 | s[i + 3]) : (uint32_t)(s[i + 3] << 8 | s[i + 2]);
-            if (v < 0xDC00 || v > 0xDFFF) {
-                free(o);
-                return -1;
-            }
-            u = 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00);
-            i += 2;
-        } else if (u >= 0xDC00 && u <= 0xDFFF) {
-            free(o);
-            return -1;
-        }
-        if (u < 0x80) {
-            *p++ = (char)u;
-        } else if (u < 0x800) {
-            *p++ = (char)(0xC0 | (u >> 6));
-            *p++ = (char)(0x80 | (u & 0x3F));
-        } else if (u < 0x10000) {
-            *p++ = (char)(0xE0 | (u >> 12));
-            *p++ = (char)(0x80 | ((u >> 6) & 0x3F));
-            *p++ = (char)(0x80 | (u & 0x3F));
-        } else {
-            *p++ = (char)(0xF0 | (u >> 18));
-            *p++ = (char)(0x80 | ((u >> 12) & 0x3F));
-            *p++ = (char)(0x80 | ((u >> 6) & 0x3F));
-            *p++ = (char)(0x80 | (u & 0x3F));
-        }
-    }
-    *p = '\0';
-    *out = o;
-    *out_len = (size_t)(p - o);
-    return 0;
-}
-
-/* UTF-8 as UTF-16. */
-static char *to_utf16(const char *s, size_t len, int big, size_t *out_len)
-{
-    unsigned char *o = malloc(len * 2 + 2), *p = o;
-    if (!o) {
-        return NULL;
-    }
-    for (size_t i = 0; i < len;) {
-        const unsigned char *c = (const unsigned char *)s + i;
-        uint32_t u = c[0];
-        size_t n = 1;
-        if (c[0] >= 0xC0 && c[0] < 0xE0 && i + 1 < len) {
-            u = (uint32_t)(c[0] & 0x1F) << 6 | (c[1] & 0x3F);
-            n = 2;
-        } else if (c[0] >= 0xE0 && c[0] < 0xF0 && i + 2 < len) {
-            u = (uint32_t)(c[0] & 0x0F) << 12 | (uint32_t)(c[1] & 0x3F) << 6 | (c[2] & 0x3F);
-            n = 3;
-        } else if (c[0] >= 0xF0 && i + 3 < len) {
-            u = (uint32_t)(c[0] & 0x07) << 18 | (uint32_t)(c[1] & 0x3F) << 12 | (uint32_t)(c[2] & 0x3F) << 6 |
-                (c[3] & 0x3F);
-            n = 4;
-        }
-        i += n;
-        uint32_t units[2] = { u, 0 };
-        int count = 1;
-        if (u >= 0x10000) {
-            units[0] = 0xD800 + ((u - 0x10000) >> 10);
-            units[1] = 0xDC00 + ((u - 0x10000) & 0x3FF);
-            count = 2;
-        }
-        for (int k = 0; k < count; k++) {
-            *p++ = (unsigned char)(big ? units[k] >> 8 : units[k] & 0xFF);
-            *p++ = (unsigned char)(big ? units[k] & 0xFF : units[k] >> 8);
-        }
-    }
-    *out_len = (size_t)(p - o);
-    return (char *)o;
-}
-
-/* s in encoding from as encoding to through iconv: -1 if a byte cannot be
- * read or a character cannot be written. */
+/* s in encoding from as encoding to through iconv, the one converter for
+ * every encoding (UTF-16 too: a lone surrogate or an odd byte is an error,
+ * and the byte order mark is the caller's). 0, else EILSEQ if a byte cannot
+ * be read or a character cannot be written (or a sequence is cut at the
+ * end), ENOMEM, or iconv_open's error. */
 static int convert(const char *to, const char *from, const char *s, size_t len, char **out, size_t *out_len)
 {
     iconv_t cd = iconv_open(to, from);
     if (cd == (iconv_t)-1) {
-        return -1;
+        return errno ? errno : EINVAL;
     }
     size_t size = len * 2 + 16;
     char *o = malloc(size);
     char *in = (char *)s, *p = o;
     size_t left = len, room = size - 1;
-    int ok = o != NULL;
-    while (ok && left > 0) {
+    int err = o ? 0 : ENOMEM;
+    while (!err && left > 0) {
         if (iconv(cd, &in, &left, &p, &room) != (size_t)-1) {
             break;
         }
         if (errno != E2BIG) {
-            ok = 0;
+            err = EILSEQ; /* EILSEQ, or EINVAL: a sequence cut at the end */
             break;
         }
         size_t used = (size_t)(p - o);
         size *= 2;
         char *bigger = realloc(o, size);
         if (!bigger) {
-            ok = 0;
+            err = ENOMEM;
             break;
         }
         o = bigger;
         p = o + used;
         room = size - 1 - used;
     }
-    if (ok && iconv(cd, NULL, NULL, &p, &room) == (size_t)-1) {
-        ok = 0;
+    if (!err && iconv(cd, NULL, NULL, &p, &room) == (size_t)-1) {
+        err = EILSEQ;
     }
     iconv_close(cd);
-    if (!ok) {
+    if (err) {
         free(o);
-        return -1;
+        return err;
     }
     *p = '\0';
     *out = o;
@@ -440,7 +282,7 @@ int file_load_encoding(const char *path, char **text, size_t *len, struct file_f
     *longest = 0;
     *format = (struct file_format){ ENC_UTF8, 0, EOL_LF };
     memset(st, 0, sizeof *st);
-    blob_sum("", 0, digest);
+    file_blob_digest("", 0, digest);
     file_as_user(1);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
     int err = fd < 0 ? errno : 0;
@@ -497,52 +339,40 @@ int file_load_encoding(const char *path, char **text, size_t *len, struct file_f
         return err;
     }
     raw[n] = '\0';
-    blob_sum(raw, n, digest);
+    file_blob_digest(raw, n, digest);
 
-    char *t = NULL;
-    size_t tl = 0, skip = n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF ? 3 : 0;
-    if (encoding >= 0) {
-        if (encoding >= ENC_COUNT) {
-            free(raw);
-            return EINVAL;
-        }
-        format->encoding = encoding;
-        skip = encoding == ENC_UTF8 ? skip : 0;
-        if ((encoding == ENC_UTF16LE || encoding == ENC_UTF16BE) && n >= 2 &&
-            raw[0] == (encoding == ENC_UTF16LE ? 0xFF : 0xFE) &&
-            raw[1] == (encoding == ENC_UTF16LE ? 0xFE : 0xFF)) skip = 2;
-        format->bom = skip != 0;
-        if (encoding == ENC_UTF8 && valid_utf8(raw + skip, n - skip)) {
-            memmove(raw, raw + skip, n - skip + 1);
-            t = (char *)raw;
-            tl = n - skip;
-            raw = NULL;
-        } else if (encoding != ENC_UTF8) {
-            convert("UTF-8", file_encoding_name(format), (const char *)raw + skip, n - skip, &t, &tl);
-        }
-    } else if (valid_utf8(raw + skip, n - skip)) {
-        format->bom = skip != 0;
-        memmove(raw, raw + skip, n - skip + 1);
-        t = (char *)raw;
-        tl = n - skip;
-        raw = NULL;
-    } else if (n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
-        *format = (struct file_format){ ENC_UTF16LE, 1, EOL_LF };
-        if (from_utf16(raw + 2, n - 2, 0, &t, &tl) < 0) {
-            t = NULL;
-        }
-    } else if (n >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
-        *format = (struct file_format){ ENC_UTF16BE, 1, EOL_LF };
-        if (from_utf16(raw + 2, n - 2, 1, &t, &tl) < 0) {
-            t = NULL;
-        }
-    } else if (!skip && convert("UTF-8", "GB18030", (const char *)raw, n, &t, &tl) == 0) {
-        format->encoding = ENC_GB18030;
+    if (encoding >= ENC_COUNT) {
+        free(raw);
+        return EINVAL;
     }
-    if (!t) {
+    /* skip: the bytes of a byte order mark that are not the text as it is
+     * (UTF-8's, or that of the UTF-16 asked for); mark: those the converter
+     * is not given (that of a UTF-16 found, too). */
+    char *t = NULL;
+    size_t tl = 0, skip = n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF ? 3 : 0, mark = skip;
+    int utf16 = n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE ? ENC_UTF16LE :
+                n >= 2 && raw[0] == 0xFE && raw[1] == 0xFF ? ENC_UTF16BE : -1;
+    int enc = encoding, as_is = 0;
+    if (encoding > ENC_UTF8) {
+        skip = mark = encoding == utf16 ? 2 : 0;
+    } else if (valid_utf8(raw + skip, n - skip)) {
+        format->bom = skip != 0; /* UTF-8, asked for or found */
+        as_is = 1;
+    } else if (encoding < 0 && (utf16 >= 0 || !skip)) {
+        enc = utf16 >= 0 ? utf16 : ENC_GB18030; /* a UTF-16 mark, else the fallback */
+        mark = utf16 >= 0 ? 2 : 0;
+    }
+    if (enc > ENC_UTF8) {
+        *format = (struct file_format){ enc, mark != 0, EOL_LF };
+        convert("UTF-8", file_encoding_name(format), (const char *)raw + mark, n - mark, &t, &tl);
+    }
+    if (!t && !as_is) {
         /* Nothing reads it: its bytes as they are, as UTF-8. */
         *flags |= FILE_BROKEN;
         *format = (struct file_format){ encoding >= 0 ? encoding : ENC_UTF8, skip != 0, EOL_LF };
+    }
+    if (!t) {
+        /* The bytes after the mark are the text. */
         t = (char *)raw;
         tl = n - skip;
         memmove(t, t + skip, tl + 1);
@@ -598,8 +428,11 @@ void file_resolve(const char *path, char *out, size_t size)
     snprintf(out, size, "%s", cur);
 }
 
-/* The bytes of the file for text: line ends, encoding and its mark. */
-static char *encode(const char *text, size_t len, const struct file_format *f, size_t *out_len)
+/* The bytes of the file for text: line ends, encoding and its mark (only
+ * UTF-8 and UTF-16 have one: U+FEFF, which the converter writes in the
+ * encoding's byte order). NULL with *err (convert's) if it cannot be
+ * written. */
+static char *encode(const char *text, size_t len, const struct file_format *f, size_t *out_len, int *err)
 {
     size_t lines = 0;
     for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) {
@@ -608,9 +441,10 @@ static char *encode(const char *text, size_t len, const struct file_format *f, s
     size_t size = len + (f->eol == EOL_CRLF ? lines : 0) + 3;
     char *s = malloc(size + 1), *p = s;
     if (!s) {
+        *err = ENOMEM;
         return NULL;
     }
-    if (f->encoding == ENC_UTF8 && f->bom) {
+    if (f->bom && f->encoding <= ENC_UTF16BE) {
         memcpy(p, "\xEF\xBB\xBF", 3);
         p += 3;
     }
@@ -629,30 +463,8 @@ static char *encode(const char *text, size_t len, const struct file_format *f, s
         return s;
     }
     char *o = NULL;
-    size_t ol = 0;
-    if (f->encoding >= ENC_GB18030) {
-        if (convert(file_encoding_name(f), "UTF-8", s, *out_len, &o, &ol) < 0) {
-            o = NULL;
-        }
-    } else {
-        int big = f->encoding == ENC_UTF16BE;
-        char *u = to_utf16(s, *out_len, big, &ol);
-        if (u) {
-            size_t mark = f->bom ? 2 : 0;
-            o = malloc(ol + mark + 1);
-            if (o) {
-                if (mark) {
-                    o[0] = (char)(big ? 0xFE : 0xFF);
-                    o[1] = (char)(big ? 0xFF : 0xFE);
-                }
-                memcpy(o + mark, u, ol);
-                ol += mark;
-            }
-            free(u);
-        }
-    }
+    *err = convert(file_encoding_name(f), "UTF-8", s, *out_len, &o, out_len);
     free(s);
-    *out_len = ol;
     return o;
 }
 
@@ -660,17 +472,18 @@ int file_save(const char *path, const char *text, size_t len, const struct file_
               char *final, size_t final_size, uint8_t digest[DIGEST_SIZE])
 {
     size_t n;
-    char *bytes = encode(text, len, format, &n);
+    int err = 0;
+    char *bytes = encode(text, len, format, &n, &err);
     if (!bytes) {
-        return format->encoding >= ENC_GB18030 ? EILSEQ : ENOMEM;
+        return err;
     }
-    blob_sum(bytes, n, digest);
+    file_blob_digest(bytes, n, digest);
     char target[PATH_MAX], temp[PATH_MAX + 8];
     file_as_user(1);
     file_resolve(path, target, sizeof target);
     snprintf(final, final_size, "%s", target);
     struct stat old;
-    int exists = stat(target, &old) == 0, err = 0, fd = -1;
+    int exists = stat(target, &old) == 0, fd = -1;
     if (exists && !S_ISREG(old.st_mode)) {
         err = S_ISDIR(old.st_mode) ? EISDIR : EINVAL;
     } else if (exists && (fd = open(target, O_WRONLY | O_CLOEXEC | O_NOCTTY)) < 0) {
@@ -741,13 +554,13 @@ int file_digest(const char *path, uint8_t digest[DIGEST_SIZE])
     file_as_user(1);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY), err = 0;
     struct stat st;
-    struct sha1 s;
+    GChecksum *c = NULL;
     if (fd < 0) {
         err = errno;
     } else if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
         err = EINVAL;
-    } else {
-        blob_start(&s, (size_t)st.st_size);
+    } else if (!(c = blob_start((size_t)st.st_size))) {
+        err = ENOMEM;
     }
     char buf[65536];
     ssize_t got;
@@ -760,7 +573,7 @@ int file_digest(const char *path, uint8_t digest[DIGEST_SIZE])
             err = errno;
             break;
         }
-        sha1_add(&s, buf, (size_t)got);
+        g_checksum_update(c, (const guchar *)buf, (gssize)got);
         total += (size_t)got;
     }
     if (fd >= 0) {
@@ -771,7 +584,9 @@ int file_digest(const char *path, uint8_t digest[DIGEST_SIZE])
         err = EAGAIN; /* it changed while read: read again later */
     }
     if (!err) {
-        sha1_end(&s, digest);
+        blob_finish(c, digest);
+    } else if (c) {
+        g_checksum_free(c);
     }
     return err;
 }

@@ -5,6 +5,17 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* the doubles below stand in for the base library's own (it is linked too) */
+#define base_audio_key test_base_audio_key
+#define base_brightness_key test_base_brightness_key
+#define rc_read test_rc_read
+#define say test_say
+#define screen_cell_at test_screen_cell_at
+#define screen_cursor_move test_screen_cursor_move
+#define screen_cursor_visible test_screen_cursor_visible
+#define screen_pixels test_screen_pixels
+#define screen_release test_screen_release
+#define screen_take test_screen_take
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -27,11 +38,12 @@ static int input_ioctl(int, unsigned long, ...);
 #include "../base/keys.c"
 #include "../base/pointer.c"
 #include "../base/control.c"
+#include "../base/control-io.c" /* its descriptor (ctl), which this test sets */
 #undef open
 #undef ioctl
 
 #define NINPUT 4
-/* button: a device with only that key (ThinkPad Extra Buttons' ThinkVantage) */
+/* button: a device with only that key (a vendor's launch key) */
 static struct fixture { int read, write, present, mouse, button; } input[NINPUT];
 static int owner[1024]; /* fd -> fixture index + 1 */
 
@@ -309,19 +321,25 @@ int main(void)
 
     /* The keys that type nothing which process 1 watches on its own fds
      * (system_inputs) and goes home on, whatever has the keyboard: key_home's
-     * alone, ThinkVantage unless rc.conf names others; then those, and
-     * ThinkVantage nothing. MicMute alone is key_mic_mute's, not home's. */
+     * alone. Its default has none (no vendor key in the global defaults);
+     * a machine profile's or rc.conf's keysym name adds one (XF86Launch1:
+     * KEY_PROG1), then another replaces it (MicMute, key_mic_mute's alone
+     * otherwise). */
     add(0, 0); input[0].button = KEY_PROG1;
     add(1, 0); input[1].button = KEY_MICMUTE;
     int sys[8], nsys = system_inputs(sys, 8);
+    assert(nsys == 0 && keys_alone_action(KEY_PROG1) == 0 && keys_alone_action(KEY_VENDOR) == 0);
+    rc[0] = "key_home", rc[1] = "Super+Esc XF86Launch1";
+    keys_reload(); /* as at SIGHUP */
+    nsys = system_inputs(sys, 8);
     assert(nsys == 1 && input_same(sys[0], input[0].read));
     struct input_event ev;
     emit(0, KEY_PROG1, 1);
     assert(read(sys[0], &ev, sizeof ev) == sizeof ev && keys_alone_action(ev.code) == K_HOME);
-    assert(keys_alone_action(KEY_VENDOR) == K_HOME && keys_alone_action(KEY_MICMUTE) != K_HOME);
+    assert(keys_alone_action(KEY_MICMUTE) != K_HOME);
     close(sys[0]);
-    rc[0] = "key_home", rc[1] = "Super+Esc MicMute";
-    keys_reload(); /* as at SIGHUP */
+    rc[1] = "Super+Esc MicMute";
+    keys_reload();
     nsys = system_inputs(sys, 8);
     assert(nsys == 1 && input_same(sys[0], input[1].read));
     emit(1, KEY_MICMUTE, 1);
@@ -329,8 +347,8 @@ int main(void)
     assert(keys_alone_action(KEY_PROG1) == 0 && keys_alone_action(KEY_VENDOR) == 0);
     close(sys[0]);
     for (int i = 0; i < 2; i++) { close(input[i].read); close(input[i].write); }
-    puts("PASS process 1 watches and goes home on key_home's keys: ThinkVantage by default, "
-         "MicMute when rc.conf names it, ThinkVantage then nothing");
+    puts("PASS process 1 watches and goes home on key_home's keys alone: none by default, XF86Launch1 "
+         "when the profile or rc.conf names it, MicMute instead when rc.conf names that");
     puts("ALL PASSED");
     return 0;
 }

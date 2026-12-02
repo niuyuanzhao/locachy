@@ -31,7 +31,7 @@ LOCachy 的按键分两类。
 
 输入法按键、Caps/Num Lock 以及共用程序动作表的完整说明见 `KEYBOARDS.zh.md`。
 
-- `key_home`（默认 `Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super ThinkVantage`）：
+- `key_home`（默认 `Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super`；机型配置可以加上自己的键，例如 ThinkPad 的 ThinkVantage 键对应 `XF86VendorLogo`）：
   `K_ACT_HOME`，labwc 中为 `HOME-KEY`；冻结当前任务并回到首页。
 - `key_lock`（默认 `Super+L`）：`K_ACT_LOCK`，labwc 中为 `LOCK-KEY`；锁屏。
 - `key_terminal`（默认 `Ctrl+Alt+T`）：labwc 中为 `TERMINAL-KEY`；在共享显示上打开

@@ -25,7 +25,7 @@
 #include <unistd.h>
 #include <scsi/sg.h>
 
-static char root[256], sys_root[300], dev_root[300], proc_root[300], swaps[300];
+static char root[256], sys_root[300], dev_root[300], proc_root[300], swaps[300], disks_path[300], volumes_path[300];
 static FILE *fixture_fopen(const char *, const char *);
 static FILE *fixture_popen(const char *, const char *);
 static int fixture_stat(const char *, struct stat *);
@@ -39,6 +39,8 @@ static int fixture_ioctl(int, unsigned long, ...);
 #define PROC_SWAPS swaps
 #define HOST_BUS "/nonexistent/bus"
 #define DRIVES_CONTROL "/nonexistent/control"
+#define DRIVES_DISKS disks_path
+#define DRIVES_VOLUMES volumes_path
 #define DRIVES_LOCKED "/nonexistent/locked"
 #define fopen fixture_fopen
 #define popen fixture_popen
@@ -50,6 +52,9 @@ static int fixture_ioctl(int, unsigned long, ...);
 #define ioctl fixture_ioctl
 #define main drives_main
 #include "../progs/drives.c"
+/* The mount table walk (base_mountinfo_each) and file reads drives.c makes
+ * through the base library: compiled here so they read the fixtures too. */
+#include "../base/file-io.c"
 #undef main
 #undef fopen
 #undef popen
@@ -59,6 +64,7 @@ static int fixture_ioctl(int, unsigned long, ...);
 #undef umount2
 #undef fchown
 #undef ioctl
+#include "../base/uevent.c" /* the shared uevent socket drives.c uses */
 #include "i18n-stub.h"
 
 void say(const char *fmt, ...)
@@ -111,6 +117,12 @@ static const struct block {
     { "mmcblk0boot0", "", 179, 8 },
     { "mmcblk1", "", 179, 16 },
     { "mmcblk1p1", "TYPE=exfat\nLABEL=SD\n", 179, 17 },
+    { "sdm", "", 8, 224 },
+    { "sdm1", "TYPE=ext4\nLABEL=VOLPART\nPART_ENTRY_UUID=11111111-2222-3333-4444-555555555555\nUUID=aaaa-0001\n", 8, 225 },
+    { "sdm2", "TYPE=ext4\nLABEL=VOLFS\nUUID=66666666-7777-8888-9999-aaaaaaaaaaaa\n", 8, 226 },
+    { "sdm3", "TYPE=vfat\nLABEL=PLAIN\nUUID=bbbb-0002\n", 8, 227 },
+    { "sdn", "", 8, 240 },
+    { "sdn1", "TYPE=vfat\nLABEL=FAILCLOSED\n", 8, 241 },
 };
 #define NBLOCKS (int)(sizeof blocks / sizeof blocks[0])
 
@@ -402,12 +414,21 @@ int main(int argc, char **argv)
     snprintf(root, sizeof root, "%s", argv[1]);
     assert(mkdir(root, 0755) == 0);
     assert(realpath(argv[1], root));
-    assert(lstat(root, &st) == 0);
+    /* The device the fixture's open files report, as on_device sees them:
+     * on overlayfs a directory reports the overlay's device and a regular
+     * file its layer's, so it is read from a file. */
+    snprintf(path, sizeof path, "%s/dev-probe", root);
+    put(path, "");
+    assert(lstat(path, &st) == 0 && unlink(path) == 0);
     scratch_dev = st.st_dev;
     snprintf(sys_root, sizeof sys_root, "%s/root", root);
     snprintf(dev_root, sizeof dev_root, "%s/root/dev", root);
     snprintf(proc_root, sizeof proc_root, "%s/root/proc", root);
     snprintf(swaps, sizeof swaps, "%s/root/swaps", root);
+    snprintf(disks_path, sizeof disks_path, "%s/run/drives-disks", root);
+    snprintf(volumes_path, sizeof volumes_path, "%s/etc/volumes.json", root);
+    mkpath("%s/run", root);
+    mkpath("%s/etc", root);
     mkpath("%s", dev_root);
     mkpath("%s", proc_root);
     mkpath("%s/sys/block", sys_root);
@@ -562,6 +583,45 @@ int main(int argc, char **argv)
     scan();
     assert(!mounted_at("SD"));
     puts("PASS an ejected drive is not mounted again while it stays plugged in");
+
+    /* ---- Published per-disk verdicts for locachy_storage ---- */
+    char published[4096] = "";
+    FILE *df = fopen(disks_path, "r");
+    assert(df != NULL);
+    size_t pn = fread(published, 1, sizeof published - 1, df);
+    fclose(df);
+    published[pn] = '\0';
+    assert(strstr(published, "sdx\tusb\t10\n"));
+    assert(strstr(published, "sdt\tremovable\t21\n"));
+    assert(strstr(published, "sdu\tsystem\t30\n"));
+    assert(strstr(published, "sdv\tesata\t40\n"));
+    assert(strstr(published, "sdw\tfirewire\t50\n"));
+    assert(strstr(published, "mmcblk0\tsystem\t60\n"));
+    assert(strstr(published, "mmcblk1\tsd\t70\n"));
+    puts("PASS drives publishes per-disk classifications (system/usb/esata/firewire/removable/sd) for locachy_storage");
+
+    /* ---- volumes.json: registered members (even auto_mount=false) are skipped; corrupt file fails closed ---- */
+    put(volumes_path,
+        "{\n"
+        "  \"schema\": 1,\n"
+        "  \"volumes\": [\n"
+        "    {\"name\": \"v1\", \"auto_mount\": false, \"fs_uuid\": \"\", \"members\": [{\"part_uuid\": \"11111111-2222-3333-4444-555555555555\"}]},\n"
+        "    {\"name\": \"v2\", \"auto_mount\": false, \"fs_uuid\": \"66666666-7777-8888-9999-AAAAAAAAAAAA\", \"members\": [{\"part_uuid\": \"\"}]}\n"
+        "  ]\n"
+        "}\n");
+    usb_disk("1-5", "6:0:0:0", "sdm", (const char *const[]){ "sdm1", "sdm2", "sdm3", NULL }, 0);
+    scan();
+    assert(!mounted_at("VOLPART") && !mounted_at("VOLFS") && mounted_at("PLAIN"));
+    puts("PASS members registered in volumes.json (by part_uuid or fs_uuid, auto_mount=false) are skipped; unregistered partitions still mount");
+
+    put(volumes_path, "{not-valid-json");
+    usb_disk("1-6", "6:0:0:0", "sdn", (const char *const[]){ "sdn1", NULL }, 0);
+    scan();
+    assert(!mounted_at("FAILCLOSED"));
+    unlink(volumes_path);
+    scan();
+    assert(mounted_at("FAILCLOSED"));
+    puts("PASS malformed volumes.json fails closed (pauses automount) and recovers once valid/removed");
 
     /* ---- ~/Drives itself ---- */
     snprintf(path, sizeof path, "%s/elsewhere", root);

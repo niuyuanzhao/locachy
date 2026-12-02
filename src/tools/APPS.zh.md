@@ -29,29 +29,37 @@ tools/check.py  用某个系统自己的辅助模块检查本仓库：
 已安装的目录保持不变：
 
 - `FORMAT` 必须是本系统能读的格式（`1`、`2` 或 `3`），否则报 `not compatible: format N`。
-  格式 2 增加 `host`，格式 3 增加 `tor`（旧格式仍不允许之后新增的键）。先更新系统再更新应用目录：旧系统会明确拒绝新格式，保留之前的目录。
+  格式 2 增加 `host` 和 `wrapper`，格式 3 增加 `tor`、`own_tor` 和 `own_tor_port`（旧格式仍不允许之后新增的键）。先更新系统再更新应用目录：旧系统会明确拒绝新格式，保留之前的目录。
 - `NAME` 为 `[a-z0-9][a-z0-9._-]{0,62}`（且不以 `window-` 开头）。每个预设是普通文件（不是链接），至多 16 KiB，UTF-8。
   `apps/` 中不能有其他东西，且至少有一个预设。
 - 每行是空行、`#` 注释或 `KEY="VALUE"`。键为 `package`、`extras`、`command`、`arguments`、
-  `network`、`camera`、`screencast`、`directories`、`desktop`、`x11`，格式 2 增加 `host`，格式 3 增加 `tor`。
+  `network`、`camera`、`screencast`、`directories`、`desktop`、`x11`，格式 2 增加 `host` 和 `wrapper`，
+  格式 3 增加 `tor`、`own_tor` 和 `own_tor_port`。
   未知键、重复键或其他任何行都会拒绝整个目录。
 - 值中不能有 `"`、`\`、`$`、反引号或控制字符。`package` 是一个 pacman 包名；`extras` 是空格分隔的包名；
   `command` 是不含 `..` 和空格的绝对路径；`network`、`tor`、`camera`、`screencast`、`x11`、`host` 为 `0` 或 `1`；
   `directories` 是冒号分隔、不含 `..` 的绝对路径；`desktop` 是 `*.desktop` 文件名。
+  `wrapper` 为空，或是不含 `..` 和空格的绝对路径：宿主程序（`host="1"`）的启动脚本，装好时代替其命令运行，
+  并带上命令的参数（没装时照常运行命令，`locachy-app` 会说明）。`own_tor` 为 `0` 或 `1`，为 `1` 时必须有 `tor="1"`。
+  `own_tor_port` 为空，或是 1-65535 之间、不以 0 开头且不是 `9050` 的 TCP 端口（为空即 `9150`）。
   `package` 和 `command` 必须有。
 - 同时设置 `tor="1"` 与 `network="1"` 时：
   - 全局 Tor（`service_tor`）开启且 `tor-enforce` 已加载时，`locachy-app` 导出
     `TOR_PROVIDER=none TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9050`，并加载独立
     cgroup `nftables` 表（`locachy_tor_app_NAME`，优先级 `-150`），在容器退出前仅放行到
     `127.0.0.1:9050` 的 IPv4 TCP。
-  - 全局 Tor 未开启时，其他应用仍拒绝启动。只有 Tor Browser（`package="tor-browser-bin"`，
-    直接运行受支持的 `/usr/bin/tor-browser` 包装器，或使用预设的 `/usr/bin/env` 前缀）能在
-    home、files 或顶栏明确警示并经用户确认后运行自带 Tor（命令行为 `--own-tor`）。启动器导出
-    `TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9150`（不设 `TOR_PROVIDER=none`），
-    让浏览器启动自带的用户态守护进程，切换模式时不与系统 `9050` 端口冲突；这种模式没有宿主仅限 Tor 的防火墙。
-    旧预设的固定系统 Tor 环境变量前缀会在内存中精确识别，兼容已有配置，不重写用户编辑。
+  - 全局 Tor 未开启时，应用拒绝启动，除非其配置授予了自带 Tor：`own_tor="1"`（同时有 `tor="1"`、
+    绝对路径的命令和有效的 `own_tor_port`）。这时 home、files 或顶栏先明确警示，经用户确认后才以自带 Tor 启动
+    （命令行为 `--own-tor`）。启动器导出 `TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=端口`（取 `own_tor_port`，
+    缺省 `9150`），不设 `TOR_PROVIDER=none`：程序启动自带的用户态 Tor，切换模式时不与 `9050` 端口冲突；
+    这种模式没有宿主仅限 Tor 的防火墙。
+  - `own_tor` 是一项授权，从不按包名或程序名给出。配方里的 `own_tor="1"` 只有在用户于 Packages 中保存时
+    才会进入配置：表单的 Tor 一行（有网络时才出现）显示“不用”“只用全局 Tor”或“也可用自带 Tor”，
+    保存一项新的自带 Tor 授权时在单独的页面上询问；拒绝则什么都不保存、不构建。用自带 Tor 时，
+    另有一行 Tor port 设置 `own_tor_port`（`9050` 和不是端口的值都被拒绝），保存时写入配置，缺省为 `9150`。目录合并从不改动 `tor`
+    和 `own_tor`（见“合并”）。
   - 全局 Tor 与 Clash 的规则表只经 `link/locachy_network.py` 变更（settings、network-client、
-    tor-client 和 clash-client；tor-enforce 的 `load|lan|remove` 也经它对账）。每次变更先封锁除回环和
+    tor-client 和 clash-client；tor-enforce 只输出自己的规则表，并在该助手的锁下刷新 Tor 的本地网络）。每次变更先封锁除回环和
     DHCP 外的一切（`locachy-transition` 表），在同一个 nft 批次里替换两层的表，提交 rc.conf，之后才解除封锁。
     失败时封锁保留，`status` 显示 `failed`：未提交的请求保持封锁，直到之后的 `set` 成功；已提交的请求由 `reconcile` 完成。
     Clash 关闭时经 mihomo 的 Tor 被拒绝（退出码 2）；开启未安装对应程序（`mihomo`、`tor` 或网桥所需的 `lyrebird`）的层同样被拒绝。tor-client 与 clash-client 持有生命周期锁，tor 与 mihomo 继承它并随之退出（pdeathsig），
@@ -84,6 +92,8 @@ Check 把 `apps_repo` 的 `apps_branch` 获取到 `repo.git`，验证签名并�
   另有 `NAME rebuild "its preset names other packages" OLD NEW`，让同一次 Apply 重建它（已授权真实系统访问的应用也如此）；
 - 配方申请了不同访问模式时：`note "NAME: preset requests real-system access; review Access in packages; current access is kept"`
   （或 `isolated access`）；
+- 配方的 `tor` 或 `own_tor` 与配置不同时：`note "NAME: preset requests full-system Tor; review Tor in packages; current Tor grant is kept"`
+  （另有 `no Tor`、`its own Tor`、`no own Tor`）：两者都不会被合并，授权保持不变，直到有人保存表单；
 - 无法获取、验证或校验时：`note "not checked: WHY"`；目录仍是引导目录时：
   `note "bootstrap catalog from the system source, not from the apps repository"`。
   关闭应用预设更新时完全没有 `apps` 行。
@@ -103,8 +113,8 @@ source-unbuilt 标记。系统更新从不删除或覆盖该目录。
 
 对每个 `/etc/locachy/containers/NAME.conf`：若 `NAME` 在新目录中，其基准为 `baseline/NAME.conf`，
 否则为旧目录的 `NAME.conf`；两者都没有，说明是用户自己建的配置，从不改动。对基准或新预设中的每个普通键：
-配置仍是基准的值而新预设的值不同时，配置改用新值（新预设没有该键则删去）。**`host` 绝不合并：**
-无论 baseline 如何变化，现有值（包括省略该键）都原样保留。申请有变化时提示审阅，不在后台授予或撤销权限。
+配置仍是基准的值而新预设的值不同时，配置改用新值（新预设没有该键则删去）。**`host`、`tor` 和 `own_tor` 绝不合并：**
+无论 baseline 如何变化，现有值（包括省略该键）都原样保留。`host` 的申请有变化时提示审阅，不在后台授予或撤销权限。
 已授权真实系统访问的应用可以跟随普通参数和软件包变化。注释、其他键和用户改过的值都保留。
 文件一步替换，然后其 baseline 改为新预设。从目录中删去的预设不影响对应配置。Apply 会打印每处改动。
 
@@ -118,7 +128,7 @@ source-unbuilt 标记。系统更新从不删除或覆盖该目录。
 
 ## 安装
 
-在 Packages 中搜索配方，或在新建应用表单中选择配方。表单显示 Access；保存一份新的真实系统授权时要求明确确认。
+在 Packages 中搜索配方，或在新建应用表单中选择配方。表单显示 Access，有网络时还显示 Tor；保存一份新的真实系统授权或自带 Tor 授权时要求明确确认。
 两种模式的“保存并构建”都使用 `locachy-app build NAME`。真实系统访问模式通过 `locachy-pkg install` 安装
 `package` 和 `extras`，检查命令之后才写构建成功标记。失败会显示且能重试。这些包是宿主共享的：
 移除应用配置不会自动卸载它们。

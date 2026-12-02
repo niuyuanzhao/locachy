@@ -4,6 +4,19 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* the doubles below stand in for the base library's own (it is linked too) */
+#define clipboard_error test_clipboard_error
+#define clipboard_get test_clipboard_get
+#define clipboard_set test_clipboard_set
+#define keys_modifiers test_keys_modifiers
+#define screen_bar test_screen_bar
+#define screen_char_cells test_screen_char_cells
+#define screen_cursor test_screen_cursor
+#define screen_fill test_screen_fill
+#define screen_flush test_screen_flush
+#define screen_text test_screen_text
+#define theme_get test_theme_get
+#define uptime test_uptime
 #define main term_main
 #include "../progs/term.c"
 #include "i18n-stub.h"
@@ -45,7 +58,7 @@ void screen_fill(int col, int row, int width, int height, uint32_t rgb)
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 void screen_cursor(int cursor) { (void)cursor; }
 void screen_flush(void) {}
-int screen_char_cells(uint32_t cp) { return is_wide(cp) ? 2 : 1; }
+int screen_char_cells(uint32_t cp) { return base_unicode_char_cells(cp); }
 
 static void setup_grid(int width, int height)
 {

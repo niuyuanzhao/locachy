@@ -5,6 +5,18 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* The handover's receivers are this test's stand-ins: control.c calls these
+ * names, and the library's own pointer, keys and screen code stays apart. */
+#define pointer_resume test_pointer_resume
+#define pointer_take test_pointer_take
+#define pointer_release test_pointer_release
+#define pointer_retry test_pointer_retry
+#define pointer_remove test_pointer_remove
+#define keys_update test_keys_update
+#define keys_take test_keys_take
+#define keys_release test_keys_release
+#define screen_take test_screen_take
+#define screen_release test_screen_release
 #include "../base/control.c"
 #include <assert.h>
 #include <errno.h>
@@ -27,7 +39,9 @@ int main(void)
     int pair[2], data[2], fds[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
     assert(pipe(data) == 0);
-    ctl = pair[0];
+    char ctl_text[16]; /* process 1 hands the descriptor over this way */
+    snprintf(ctl_text, sizeof ctl_text, "%d", pair[0]);
+    assert(setenv("LOCACHY_CONTROL", ctl_text, 1) == 0);
     fds[0] = data[0]; fds[1] = data[1];
     assert(control_send(pair[1], "take", 4, fds, 2) == 0);
     assert(control_service(NULL, 0, NULL) == 1 && takes == 1 && resumes == 1 && keyboard_fd >= 0);

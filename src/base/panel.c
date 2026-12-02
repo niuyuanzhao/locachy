@@ -31,26 +31,22 @@
 
 #include "base.h"
 #include "fontmatch.h"
+#include "psf.h"
 
-#define PSF2_MAGIC 0x864AB572u
-
+/* A Terminus font as the bar draws it: glyphs, count, bytes and row_bytes as
+ * psf_load read them, w and h drawn (each font pixel mag x mag). */
 struct panel_font {
-    int size, bold, loaded, mag; /* w and h: drawn, each font pixel mag x mag */
+    int size, bold, loaded, mag;
     uint8_t *data;
     const uint8_t *glyphs;
     uint32_t count, w, h, bytes, row_bytes;
-    struct { uint32_t cp, g; } utab[2048];
-    int nutab;
-    uint16_t ascii_glyph[128];
-    uint8_t ascii_valid[128];
+    struct psf_unimap uni;
 #ifdef CONFIG_FREETYPE
     int ft_px; /* wide characters' size; 0: none */
 #endif
 };
 
-static const int sizes[] = { 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56, 64 };
-#define NSIZES ((int)(sizeof sizes / sizeof sizes[0]))
-static struct panel_font fonts[2 * NSIZES]; /* normal and bold of each size */
+static struct panel_font fonts[2 * PSF_TERMINUS_SIZES]; /* normal and bold of each size */
 
 #ifdef CONFIG_FREETYPE
 static FT_Library ft_lib;
@@ -58,70 +54,18 @@ static struct font_set *ft_fonts;
 static int ft_tried;
 #endif
 
-static uint32_t decode_utf8(const uint8_t **p, const uint8_t *end)
-{
-    uint8_t b = *(*p)++;
-    if (b < 0x80) return b;
-    int n = (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-    if (n == 0 || *p + n > end) return '?';
-    uint32_t cp = b & (0x3Fu >> n);
-    for (int i = 0; i < n; i++) {
-        if (((*p)[i] & 0xC0) != 0x80) return '?';
-        cp = (cp << 6) | ((*p)[i] & 0x3F);
-    }
-    *p += n;
-    return cp;
-}
-
 static int load_psf(struct panel_font *f, const char *path)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    off_t size = lseek(fd, 0, SEEK_END);
-    uint32_t h[8];
-    if (size < (off_t)sizeof h || (f->data = malloc((size_t)size)) == NULL ||
-        pread(fd, f->data, (size_t)size, 0) != size) {
-        close(fd);
-        return -1;
-    }
-    close(fd);
-    memcpy(h, f->data, sizeof h);
-    if (h[0] != PSF2_MAGIC || h[7] == 0 || h[7] > 32 || h[6] == 0) return -1;
-    f->glyphs = f->data + h[2];
-    f->count = h[4];
-    f->bytes = h[5];
-    f->h = h[6];
-    f->w = h[7];
-    f->row_bytes = (f->w + 7) / 8;
-    memset(f->ascii_valid, 0, sizeof f->ascii_valid);
-    if (h[3] & 1) {
-        const uint8_t *u = f->glyphs + (uint64_t)f->count * f->bytes;
-        const uint8_t *end = f->data + size;
-        for (uint32_t g = 0; g < f->count && u < end; g++) {
-            while (u < end && *u != 0xFF) {
-                if (*u == 0xFE) {
-                    while (u < end && *u != 0xFF) u++;
-                    break;
-                }
-                uint32_t cp = decode_utf8(&u, end);
-                if (f->nutab < (int)(sizeof f->utab / sizeof f->utab[0])) {
-                    f->utab[f->nutab].cp = cp;
-                    f->utab[f->nutab++].g = g;
-                    if (cp < 128 && !f->ascii_valid[cp] && g <= UINT16_MAX) {
-                        f->ascii_glyph[cp] = (uint16_t)g;
-                        f->ascii_valid[cp] = 1;
-                    }
-                }
-            }
-            if (u < end) u++;
-        }
-    }
-    for (uint32_t c = 0; c < 128; c++) {
-        if (!f->ascii_valid[c]) {
-            f->ascii_glyph[c] = (uint16_t)c;
-            f->ascii_valid[c] = 1;
-        }
-    }
+    struct psf_font p;
+    if (psf_load(path, &p) != NULL) return -1;
+    f->data = p.data;
+    f->glyphs = p.glyphs;
+    f->count = p.count;
+    f->w = p.w;
+    f->h = p.h;
+    f->bytes = p.bytes;
+    f->row_bytes = p.row_bytes;
+    f->uni = p.uni;
     return 0;
 }
 
@@ -129,8 +73,8 @@ static int load_psf(struct panel_font *f, const char *path)
  * none at 12), else the normal one. */
 const struct panel_font *panel_font(int height, int bold)
 {
-    int i = NSIZES - 1;
-    while (i > 0 && sizes[i] > height) {
+    int i = PSF_TERMINUS_SIZES - 1;
+    while (i > 0 && psf_terminus_px(i) > height) {
         i--;
     }
     for (int k = 2 * i + (bold ? 1 : 0); k >= 0; k--) {
@@ -140,10 +84,10 @@ const struct panel_font *panel_font(int height, int bold)
         if (!f->loaded) {
             char path[256];
             f->loaded = 1;
-            f->size = sizes[i];
+            f->size = psf_terminus_px(i);
             f->bold = bold;
-            f->mag = sizes[i] > 32 ? 2 : 1;
-            snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02d%c.psf", sizes[i] / f->mag, bold ? 'b' : 'n');
+            f->mag = f->size > 32 ? 2 : 1;
+            snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02d%c.psf", f->size / f->mag, bold ? 'b' : 'n');
             if (load_psf(f, path) < 0) {
                 f->glyphs = NULL;
             } else {
@@ -175,29 +119,6 @@ void panel_font_size(const struct panel_font *f, int *w, int *h)
     *h = f ? (int)f->h : 0;
 }
 
-static int is_wide(uint32_t cp)
-{
-    return (cp >= 0x1100 && cp <= 0x11FF) ||
-           (cp >= 0x2E80 && cp <= 0xA4CF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF) ||
-           (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0xFE10 && cp <= 0xFE4F) ||
-           (cp >= 0xFF01 && cp <= 0xFF60) ||
-           (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-           (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-           (cp >= 0x20000 && cp <= 0x2FA1F);
-}
-
-static uint32_t psf_glyph_of(const struct panel_font *f, uint32_t cp)
-{
-    if (cp < 128 && f->ascii_valid[cp]) {
-        return f->ascii_glyph[cp];
-    }
-    for (int i = 0; i < f->nutab; i++) {
-        if (f->utab[i].cp == cp) return f->utab[i].g;
-    }
-    return cp < 128 ? cp : '?';
-}
 
 void panel_fill(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, int bh, uint32_t argb)
 {
@@ -213,7 +134,7 @@ size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *cut = p;
     int cells = f ? width / (int)f->w : 0, used = 0;
     while (p < end) {
-        int w = is_wide(decode_utf8(&p, end)) ? 2 : 1;
+        int w = base_unicode_char_cells(base_utf8_decode(&p, end));
         if (used + w > cells) {
             break;
         }
@@ -229,7 +150,7 @@ void panel_text_fit(char *out, size_t size, const char *s, int width, const stru
     if (!f || panel_text_width(s, f) <= width) {
         return;
     }
-    const char *more = psf_glyph_of(f, 0x2026) != '?' ? "\xe2\x80\xa6" : "..";
+    const char *more = psf_glyph_find(&f->uni, f->count, 0x2026) != PSF_NO_GLYPH ? "\xe2\x80\xa6" : "..";
     int room = width - (more[0] == '.' ? 2 : 1) * (int)f->w;
     snprintf(out, size, "%.*s%s", (int)panel_text_cut(s, room, f), s, room > 0 ? more : "");
 }
@@ -240,7 +161,7 @@ int panel_text_width(const char *s, const struct panel_font *f)
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
     if (!f) return 0;
     while (p < end) {
-        cells += is_wide(decode_utf8(&p, end)) ? 2 : 1;
+        cells += base_unicode_char_cells(base_utf8_decode(&p, end));
     }
     return cells * (int)f->w;
 }
@@ -262,8 +183,12 @@ void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char
     const int fmag = f->mag > 0 ? f->mag : 1;
     const uint8_t *fglyphs = f->glyphs;
     while (p < end && x < w) {
-        uint32_t cp = decode_utf8(&p, end);
-        int wide = is_wide(cp);
+        uint32_t cp = base_utf8_decode(&p, end);
+        int cells = base_unicode_char_cells(cp);
+        if (cells == 0) {
+            continue; /* a combining mark or format character takes no cell */
+        }
+        int wide = cells == 2;
         int cell_w = wide ? (int)fw * 2 : (int)fw;
         if (x + cell_w <= 0) {
             x += cell_w;
@@ -314,7 +239,7 @@ void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char
             /* The PSF loop below covers one cell; the second one is the bar's background. */
             panel_fill(px, w, h, stride, x + (int)fw, y, (int)fw, (int)fh, bg);
         }
-        const uint8_t *g = fglyphs + (uint64_t)psf_glyph_of(f, wide ? '?' : cp) * fbytes;
+        const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->uni, f->count, wide ? '?' : cp) * fbytes;
         int gy0 = y < 0 ? -y : 0;
         int gy1 = y + (int)fh > h ? h - y : (int)fh;
         int gx1 = x + (int)fw > w ? w - x : (int)fw;
@@ -371,16 +296,22 @@ static double panel_now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static double panel_containers_cached_at = -10.0;
+
+void panel_containers_invalidate(void)
+{
+    panel_containers_cached_at = -10.0;
+}
+
 int panel_containers(const char *name, unsigned long long *ram)
 {
-    static double cached_at = -10.0;
     static int cached_frozen;
     static unsigned long long cached_ram;
     static char cached_name[200];
     static int cached_had_name;
     double now = panel_now_s();
     int want_name = name && name[0];
-    if (now - cached_at < 1.0 &&
+    if (now - panel_containers_cached_at < 1.0 &&
         ((!want_name && !cached_had_name) ||
          (want_name && cached_had_name && strcmp(name, cached_name) == 0))) {
         if (ram) *ram = cached_ram;
@@ -396,22 +327,18 @@ int panel_containers(const char *name, unsigned long long *ram)
             continue;
         }
         snprintf(path, sizeof path, "/sys/fs/cgroup/%.200s/cgroup.events", e->d_name);
-        int in = open(path, O_RDONLY | O_CLOEXEC);
-        ssize_t n = in >= 0 ? read(in, text, sizeof text - 1) : -1;
-        if (in >= 0) close(in);
-        text[n > 0 ? n : 0] = '\0';
-        frozen += strstr(text, "populated 1") && strstr(text, "frozen 1");
+        frozen += cgroup_populated(path) && cgroup_frozen(path);
         if (want_name && strcmp(e->d_name + 4, name) == 0) {
             snprintf(path, sizeof path, "/sys/fs/cgroup/%.200s/memory.current", e->d_name);
-            in = open(path, O_RDONLY | O_CLOEXEC);
-            n = in >= 0 ? read(in, text, sizeof text - 1) : -1;
+            int in = open(path, O_RDONLY | O_CLOEXEC);
+            ssize_t n = in >= 0 ? read(in, text, sizeof text - 1) : -1;
             if (in >= 0) close(in);
             text[n > 0 ? n : 0] = '\0';
             found_ram = strtoull(text, NULL, 10);
         }
     }
     if (dir) closedir(dir);
-    cached_at = now;
+    panel_containers_cached_at = now;
     cached_frozen = frozen;
     cached_ram = found_ram;
     cached_had_name = want_name;

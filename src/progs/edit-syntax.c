@@ -11,8 +11,9 @@
  * The query predicates #match?, #eq?, #any-of? (and their not- and any-
  * forms) are checked, #lua-match? with its pattern made a regular one;
  * #set! and #is-not? (local variables) and others pass, as they do in
- * tree-sitter's highlighter. C++'s query is C's followed by its own, as its
- * tree-sitter.json says. Markdown's inline parts (emphasis, code spans,
+ * tree-sitter's highlighter. A query's "; inherits: NAME" lines are read
+ * first (C++'s inherits C's, as its tree-sitter.json says). Markdown's inline
+ * parts (emphasis, code spans,
  * links) are parsed with its inline grammar, each inline node shown on its
  * own.
  *
@@ -51,7 +52,7 @@
 struct lang {
     const char *name;      /* Kate's name for it */
     const char *grammar;   /* libtree-sitter-GRAMMAR.so, tree_sitter_GRAMMAR() */
-    const char *queries;   /* the folder of its highlights.scm (with C's first for C++) */
+    const char *queries;   /* the folder of its highlights.scm ("; inherits:" lines read first) */
     const char *exts;      /* name patterns, space separated: *.c, PKGBUILD */
     const char *programs;  /* interpreters of #! lines */
     const char *vim;       /* vim's filetype names */
@@ -271,15 +272,16 @@ static int name_matches(const char *name, const char *exts)
     return 0;
 }
 
-static int word_in(const char *word, size_t len, const char *list)
+/* word (len bytes) is one of the words of list, which sep separates. */
+static int word_in(const char *word, size_t len, const char *list, char sep)
 {
     for (const char *p = list; *p;) {
-        size_t n = strcspn(p, " ");
+        size_t n = (size_t)(strchrnul(p, sep) - p);
         if (n == len && strncmp(p, word, len) == 0) {
             return 1;
         }
         p += n;
-        p += *p == ' ';
+        p += *p == sep;
     }
     return 0;
 }
@@ -311,13 +313,26 @@ static int modeline(const char *line)
         if (ft) {
             size_t n = strcspn(ft, " :\t");
             for (int i = 0; i < NLANGS; i++) {
-                if (word_in(ft, n, langs[i].vim)) {
+                if (word_in(ft, n, langs[i].vim, ' ')) {
                     return i;
                 }
             }
         }
     }
     return -1;
+}
+
+/* The bytes [start, end) of b (at most size - 1 of them) in out, a NUL
+ * after them: their count. */
+static size_t range_text(const struct buffer *b, size_t start, size_t end, char *out, size_t size)
+{
+    size_t total = buffer_length(b);
+    end = end > total ? total : end;
+    size_t n = end > start ? end - start : 0;
+    n = n < size - 1 ? n : size - 1;
+    buffer_copy(b, start, n, out);
+    out[n] = '\0';
+    return n;
 }
 
 int syntax_detect(const char *path, const struct buffer *b)
@@ -329,11 +344,9 @@ int syntax_detect(const char *path, const struct buffer *b)
         if (i == 10 && b->lines > 20) {
             i = b->lines - 10;
         }
-        size_t len = buffer_line_length(b, i);
         char line[512];
-        len = len < sizeof line - 1 ? len : sizeof line - 1;
-        buffer_copy(b, buffer_line_start(b, i), len, line);
-        line[len] = '\0';
+        size_t start = buffer_line_start(b, i);
+        range_text(b, start, start + buffer_line_length(b, i), line, sizeof line);
         int lang = modeline(line);
         if (lang >= 0) {
             return lang;
@@ -346,10 +359,7 @@ int syntax_detect(const char *path, const struct buffer *b)
     }
     /* #!/bin/sh, #!/usr/bin/env python3 */
     char first[256];
-    size_t len = buffer_line_length(b, 0);
-    len = len < sizeof first - 1 ? len : sizeof first - 1;
-    buffer_copy(b, 0, len, first);
-    first[len] = '\0';
+    range_text(b, 0, buffer_line_length(b, 0), first, sizeof first);
     if (first[0] == '#' && first[1] == '!') {
         char *p = first + 2, *prog;
         while (*p == ' ') {
@@ -376,7 +386,8 @@ int syntax_detect(const char *path, const struct buffer *b)
             base_len--;
         }
         for (int i = 0; i < NLANGS; i++) {
-            if (word_in(prog, n, langs[i].programs) || (base_len && word_in(prog, base_len, langs[i].programs))) {
+            if (word_in(prog, n, langs[i].programs, ' ') ||
+                (base_len && word_in(prog, base_len, langs[i].programs, ' '))) {
                 return i;
             }
         }
@@ -427,11 +438,6 @@ static char *read_named_query(const char *folder, const char *name, size_t *len,
     return s;
 }
 
-static char *read_query(const char *folder, size_t *len, char *from, size_t size)
-{
-    return read_named_query(folder, "highlights.scm", len, from, size);
-}
-
 /* A Lua pattern as a PCRE2 one: %a and the other classes, %x escapes, and
  * the lazy repetition "-". */
 static void lua_to_pcre(const char *lua, size_t len, char *out, size_t size)
@@ -441,19 +447,12 @@ static void lua_to_pcre(const char *lua, size_t len, char *out, size_t size)
     for (size_t i = 0; i < len && o + 16 < size; i++) {
         char c = lua[i];
         if (c == '%' && i + 1 < len) {
+            static const char letters[] = "adswlupxc";
+            static const char *const classes[] = { "[:alpha:]", "[:digit:]", "[:space:]", "[:alnum:]", "[:lower:]",
+                                                   "[:upper:]", "[:punct:]", "[:xdigit:]", "[:cntrl:]" };
             char k = lua[++i];
-            const char *cls = NULL;
-            switch (tolower((unsigned char)k)) {
-            case 'a': cls = "[:alpha:]"; break;
-            case 'd': cls = "[:digit:]"; break;
-            case 's': cls = "[:space:]"; break;
-            case 'w': cls = "[:alnum:]"; break;
-            case 'l': cls = "[:lower:]"; break;
-            case 'u': cls = "[:upper:]"; break;
-            case 'p': cls = "[:punct:]"; break;
-            case 'x': cls = "[:xdigit:]"; break;
-            case 'c': cls = "[:cntrl:]"; break;
-            }
+            const char *letter = k ? strchr(letters, tolower((unsigned char)k)) : NULL;
+            const char *cls = letter ? classes[letter - letters] : NULL;
             if (cls) {
                 /* %A, not a letter, inside a set is taken as %a. */
                 int neg = isupper((unsigned char)k) && !in_set;
@@ -571,16 +570,18 @@ static void prepare(struct loaded *l)
     }
 }
 
-/* Common query inheritance header used by tree-sitter query packages.
- * An unavailable optional parent is skipped; a bounded recursion also
- * prevents a malformed package's inheritance cycle from hanging edit. */
-static char *read_folding_query(const char *folder, size_t *len, unsigned depth)
+/* Common query inheritance header used by tree-sitter query packages: both
+ * highlights.scm and folds.scm follow "; inherits: parent" lines. An
+ * unavailable optional parent is skipped; a bounded recursion also prevents
+ * a malformed package's inheritance cycle from hanging edit. */
+static char *read_inherited_query(const char *folder, const char *name, size_t *len,
+                                  char *from, size_t from_size, unsigned depth)
 {
     if (depth > 8) {
         return NULL;
     }
-    char from[512];
-    char *source = read_named_query(folder, "folds.scm", len, from, sizeof from);
+    char local_from[512];
+    char *source = read_named_query(folder, name, len, from ? from : local_from, from ? from_size : sizeof local_from);
     if (!source) {
         return NULL;
     }
@@ -592,7 +593,7 @@ static char *read_folding_query(const char *folder, size_t *len, unsigned depth)
         snprintf(parents, sizeof parents, "%.*s", (int)(n < 255 ? n : 255), header);
         for (char *save, *p = strtok_r(parents, ", ()\t", &save); p; p = strtok_r(NULL, ", ()\t", &save)) {
             size_t pn = 0;
-            char *parent = read_folding_query(p, &pn, depth + 1);
+            char *parent = read_inherited_query(p, name, &pn, NULL, 0, depth + 1);
             char *both = parent ? malloc(pn + *len + 2) : NULL;
             if (both) {
                 memcpy(both, parent, pn);
@@ -608,35 +609,35 @@ static char *read_folding_query(const char *folder, size_t *len, unsigned depth)
     return source;
 }
 
-static void load_folding_query(struct loaded *l, const char *folder)
+/* The query name of folder (and what it inherits) for language, in l with
+ * its predicates prepared: 0, else -1 with l->why saying why. */
+static int load_query(struct loaded *l, const TSLanguage *language, const char *folder, const char *name)
 {
+    char from[512];
     size_t len = 0;
-    char *source = read_folding_query(folder, &len, 0);
+    char *source = read_inherited_query(folder, name, &len, from, sizeof from, 0);
     if (!source) {
-        return;
+        snprintf(l->why, sizeof l->why, "no %s for %s", name, folder);
+        return -1;
     }
-    struct loaded *f = calloc(1, sizeof *f);
     uint32_t offset;
     TSQueryError error;
-    if (f) {
-        f->query = ts_query_new(l->language, source, (uint32_t)len, &offset, &error);
-        if (f->query) {
-            prepare(f);
-            l->folds = f;
-        } else {
-            free(f); /* a stale query falls back to the grammar's node rules */
-        }
-    }
+    l->query = ts_query_new(language, source, (uint32_t)len, &offset, &error);
     free(source);
+    if (!l->query) {
+        snprintf(l->why, sizeof l->why, "%.500s: query error %d at byte %u", from, (int)error, offset);
+        return -1;
+    }
+    prepare(l);
+    return 0;
 }
 
-static const struct loaded *load(int lang, char *why, size_t size)
+/* A grammar and its queries, loaded once: NULL with loaded[lang].why saying
+ * why when it cannot be. */
+static const struct loaded *load(int lang)
 {
     struct loaded *l = &loaded[lang];
     if (l->tried) {
-        if (!l->query) {
-            snprintf(why, size, "%s", l->why);
-        }
         return l->query ? l : NULL;
     }
     l->tried = 1;
@@ -651,39 +652,11 @@ static const struct loaded *load(int lang, char *why, size_t size)
     const TSLanguage *(*fn)(void) = l->dl ? (const TSLanguage *(*)(void))dlsym(l->dl, symbol) : NULL;
     if (!fn) {
         snprintf(l->why, sizeof l->why, "no grammar %.500s", path);
-        snprintf(why, size, "%s", l->why);
         return NULL;
     }
     l->language = fn();
-    char from[512], from_c[512] = "";
-    size_t len = 0, len_c = 0;
     const char *folder = lang == MARKDOWN_INLINE ? "markdown_inline" : langs[lang].queries;
-    char *source = read_query(folder, &len, from, sizeof from);
-    if (source && lang < NLANGS && strcmp(langs[lang].grammar, "cpp") == 0) {
-        char *c = read_query("c", &len_c, from_c, sizeof from_c);
-        char *both = c ? malloc(len_c + len + 2) : NULL;
-        if (both) {
-            memcpy(both, c, len_c);
-            both[len_c] = '\n';
-            memcpy(both + len_c + 1, source, len + 1);
-            free(source);
-            source = both;
-            len += len_c + 1;
-        }
-        free(c);
-    }
-    if (!source) {
-        snprintf(l->why, sizeof l->why, "no highlights.scm for %s", folder);
-        snprintf(why, size, "%s", l->why);
-        return NULL;
-    }
-    uint32_t offset;
-    TSQueryError error;
-    l->query = ts_query_new(l->language, source, (uint32_t)len, &offset, &error);
-    free(source);
-    if (!l->query) {
-        snprintf(l->why, sizeof l->why, "%.500s: query error %d at byte %u", from, (int)error, offset);
-        snprintf(why, size, "%s", l->why);
+    if (load_query(l, l->language, folder, "highlights.scm") < 0) {
         return NULL;
     }
     uint32_t captures = ts_query_capture_count(l->query);
@@ -695,23 +668,10 @@ static const struct loaded *load(int lang, char *why, size_t size)
         for (int t = 0; t < NTHEME; t++) {
             /* Every part of the theme's name is a part of the capture's. */
             int parts = 0, all = 1;
-            char copy[64];
-            snprintf(copy, sizeof copy, "%s", theme[t].name);
-            for (char *save, *part = strtok_r(copy, ".", &save); part; part = strtok_r(NULL, ".", &save)) {
-                parts++;
-                int found = 0;
-                for (const char *q = name; q < name + nl;) {
-                    size_t pl = strcspn(q, ".");
-                    pl = pl > (size_t)(name + nl - q) ? (size_t)(name + nl - q) : pl;
-                    if (pl == strlen(part) && strncmp(q, part, pl) == 0) {
-                        found = 1;
-                    }
-                    q += pl + 1;
-                }
-                if (!found) {
-                    all = 0;
-                    break;
-                }
+            for (const char *part = theme[t].name; *part && all; parts++) {
+                size_t pl = strcspn(part, ".");
+                all = word_in(part, pl, name, '.');
+                part += pl + (part[pl] == '.');
             }
             if (all && parts > best_len) {
                 best = t;
@@ -720,9 +680,15 @@ static const struct loaded *load(int lang, char *why, size_t size)
         }
         l->style[i] = best;
     }
-    prepare(l);
     if (lang != MARKDOWN_INLINE) {
-        load_folding_query(l, folder);
+        /* folds.scm, if there is one: without it (or with a stale one) the
+         * grammar's node rules fold */
+        struct loaded *f = calloc(1, sizeof *f);
+        if (f && load_query(f, l->language, folder, "folds.scm") == 0) {
+            l->folds = f;
+        } else {
+            free(f);
+        }
     }
     return l;
 }
@@ -730,7 +696,11 @@ static const struct loaded *load(int lang, char *why, size_t size)
 struct syntax *syntax_new(int lang, char *why, size_t size)
 {
     why[0] = '\0';
-    if (lang < 0 || lang >= NLANGS || !load(lang, why, size)) {
+    if (lang < 0 || lang >= NLANGS) {
+        return NULL;
+    }
+    if (!load(lang)) {
+        snprintf(why, size, "%s", loaded[lang].why);
         return NULL;
     }
     struct syntax *s = calloc(1, sizeof *s);
@@ -748,8 +718,7 @@ struct syntax *syntax_new(int lang, char *why, size_t size)
         return NULL;
     }
     if (strcmp(langs[lang].grammar, "markdown") == 0) {
-        char ignore[128];
-        const struct loaded *in = load(MARKDOWN_INLINE, ignore, sizeof ignore);
+        const struct loaded *in = load(MARKDOWN_INLINE);
         if (in) {
             s->inline_parser = ts_parser_new();
             if (s->inline_parser) {
@@ -904,33 +873,18 @@ int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
     return 1;
 }
 
-/* The text of node (at most size - 1 bytes of it). */
-static const char *node_text(const struct buffer *b, TSNode node, char *out, size_t size, size_t *len)
-{
-    size_t start = ts_node_start_byte(node), end = ts_node_end_byte(node), total = buffer_length(b);
-    end = end > total ? total : end;
-    size_t n = end > start ? end - start : 0;
-    n = n < size - 1 ? n : size - 1;
-    buffer_copy(b, start, n, out);
-    out[n] = '\0';
-    *len = n;
-    return out;
-}
-
-static int check_one(const struct loaded *l, const struct buffer *b, const struct predicate *p, const TSQueryMatch *m,
-                     TSNode node)
+static int check_one(const struct buffer *b, const struct predicate *p, const TSQueryMatch *m, TSNode node)
 {
     char text[1024];
-    size_t len;
-    node_text(b, node, text, sizeof text, &len);
+    size_t len = range_text(b, ts_node_start_byte(node), ts_node_end_byte(node), text, sizeof text);
     int ok = 0;
     if (p->kind == PRED_EQ) {
         if (p->other >= 0) {
             for (uint16_t c = 0; c < m->capture_count; c++) {
                 if (m->captures[c].index == (uint32_t)p->other) {
                     char other[1024];
-                    size_t ol;
-                    node_text(b, m->captures[c].node, other, sizeof other, &ol);
+                    TSNode o = m->captures[c].node;
+                    size_t ol = range_text(b, ts_node_start_byte(o), ts_node_end_byte(o), other, sizeof other);
                     ok = ol == len && memcmp(other, text, len) == 0;
                     break;
                 }
@@ -947,7 +901,6 @@ static int check_one(const struct loaded *l, const struct buffer *b, const struc
             ok = strcmp(text, p->words[w]) == 0;
         }
     }
-    (void)l;
     return p->negate ? !ok : ok;
 }
 
@@ -966,7 +919,7 @@ static int holds(const struct loaded *l, const struct buffer *b, const TSQueryMa
                 continue;
             }
             seen = 1;
-            int ok = check_one(l, b, p, m, m->captures[c].node);
+            int ok = check_one(b, p, m, m->captures[c].node);
             any |= ok;
             all &= ok;
         }
@@ -1046,7 +999,7 @@ static void node_folds(struct syntax *s, struct buffer *b, struct folding *f)
         TSNode node = ts_tree_cursor_current_node(&walk);
         const char *type = ts_node_type(node);
         if (ts_node_is_named(node) && !ts_node_is_error(node) && !ts_node_is_missing(node) &&
-            word_in(type, strlen(type), fold_types[s->lang])) {
+            word_in(type, strlen(type), fold_types[s->lang], ' ')) {
             add_fold(f, b, ts_node_start_byte(node), ts_node_end_byte(node));
         }
         if (f->failed) {

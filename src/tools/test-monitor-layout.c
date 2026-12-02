@@ -1,7 +1,7 @@
 /* Output ordering must be independent of DRM and Wayland discovery order. */
 #include <assert.h>
 #include <stdio.h>
-#include "monitor-layout.h"
+#include "../base/monitor-layout.c"
 
 static int permutations;
 

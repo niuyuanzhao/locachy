@@ -6,26 +6,34 @@
 # too) use it; the bars follow it at once. While full-system Tor carries the
 # network, nothing is asked (through Tor ipinfo.io would see its exit, and
 # nothing goes around it) and the zone stays as it is; settings says why.
-# Under Clash it is asked in either mode: clash-client sends ipinfo.io direct.
+# Under Clash it is asked in either mode: clash-client sends root's requests
+# to that host direct (this service runs as root; a container's go through
+# the proxy).
 set -u
 
-NS=${LOCACHY_TIMEZONE_NETNS:-locachy-net}
-RC=${LOCACHY_TIMEZONE_RC:-/etc/locachy/rc.conf}
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "timezone-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
+NS=${LOCACHY_TIMEZONE_NETNS:-$LOCACHY_NETNS_DEFAULT}
 ZONES=${LOCACHY_TIMEZONE_ZONES:-/usr/share/zoneinfo}
 LOCALTIME=${LOCACHY_TIMEZONE_LOCALTIME:-/etc/localtime}
 
-# Full-system Tor is on (service_tor in rc.conf): tor-enforce sends everything
-# through it. Parsed in pure bash to avoid forking grep on every check.
+# Full-system Tor is on (service_tor in rc.conf with its command, as
+# locachy_network.py reads it): tor-enforce sends everything through it.
+# rc.conf unreadable (said): taken as on, so nothing is asked.
 tor_on() {
-    local line
-    [ -r "$RC" ] || return 1
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line#"${line%%[![:space:]]*}"}
-        case $line in
-        service_tor=*) return 0 ;;
-        esac
-    done <"$RC"
-    return 1
+    local rc_tor_on=1 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
+    locachy_read_network_rc || return 0
+    [ "$rc_tor_on" = 1 ]
 }
 
 mon_pid=
@@ -37,18 +45,8 @@ trap 'exit 0' TERM INT
 
 # Wait briefly at boot for network-client to create the network namespace when
 # running on a real system (/run/netns exists), avoiding a 30 s initial delay.
-# The short waits use bash's read timeout on a private FIFO, not sleep(1).
-if [ -d /run/netns ] && [ ! -e "/run/netns/$NS" ]; then
-    _wait_dir=$(mktemp -d "${TMPDIR:-/tmp}/timezone-wait.XXXXXXXX") && {
-        mkfifo -m 0600 "$_wait_dir/fifo" && exec 4<>"$_wait_dir/fifo"
-        rm -rf "$_wait_dir"
-        _i=0
-        while [ ! -e "/run/netns/$NS" ] && [ "$_i" -lt 50 ]; do
-            IFS= read -r -t 0.1 -u 4 _ || true
-            _i=$((_i + 1))
-        done
-        exec 4<&-
-    }
+if [ -d /run/netns ]; then
+    locachy_wait_netns "$NS" 50 || :
 fi
 
 # last: the route the zone was asked through, or "tor" while Tor kept it
@@ -71,14 +69,21 @@ check_timezone() {
         return
     fi
     if [ "$route" != "$last" ]; then
-        zone=$(ip netns exec "$NS" curl -fsS --max-time 10 https://ipinfo.io/timezone 2>/dev/null) || zone=
+        zone=$(ip netns exec "$NS" curl -fsS --max-time 10 "$LOCACHY_TIMEZONE_URL" 2>/dev/null) || zone=
         # Not when Tor came while it was asked: the answer may be its exit's.
         if [[ "$zone" =~ ^[A-Za-z]+(/[A-Za-z0-9_+-]+)*$ ]] && [ -f "$ZONES/$zone" ] && ! tor_on; then
             if [ "$(readlink "$LOCALTIME" 2>/dev/null)" != "$ZONES/$zone" ]; then
-                ln -sfn "$ZONES/$zone" "$LOCALTIME.new" && mv -fT "$LOCALTIME.new" "$LOCALTIME"
-                echo "timezone-client: $zone"
+                if ln -sfn "$ZONES/$zone" "$LOCALTIME.new" && mv -fT "$LOCALTIME.new" "$LOCALTIME"; then
+                    echo "timezone-client: $zone"
+                    last=$route
+                else
+                    rm -f "$LOCALTIME.new"
+                    echo "timezone-client: failed to update $LOCALTIME to $zone; will retry" >&2
+                    pending=1
+                fi
+            else
+                last=$route
             fi
-            last=$route
         elif ! tor_on; then
             pending=1
         fi

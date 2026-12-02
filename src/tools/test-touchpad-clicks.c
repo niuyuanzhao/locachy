@@ -13,6 +13,22 @@
 #define _GNU_SOURCE
 #endif
 #define CONFIG_LIBINPUT
+/* Stand-ins take test_ names so liblocachy.a keeps its own symbols. */
+#define control_fd test_control_fd
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
+#define rc_read test_rc_read
+#define screen_pixels test_screen_pixels
+#define screen_cell_at test_screen_cell_at
+#define screen_cursor_move test_screen_cursor_move
+#define screen_cursor_visible test_screen_cursor_visible
+#define screen_scale test_screen_scale
+#define screen_is_extended test_screen_is_extended
+#define screen_desk_count test_screen_desk_count
+#define screen_from_desk test_screen_from_desk
+#define screen_hover test_screen_hover
+#define screen_output_cell_at test_screen_output_cell_at
+#define screen_window_top test_screen_window_top
 #include "../base/pointer.c"
 #include <assert.h>
 #include <linux/magic.h>
@@ -33,6 +49,12 @@ void screen_cell_at(int x, int y, int *col, int *row) { *col = x / 10; *row = y 
 void screen_cursor_move(int x, int y) { cursor_x = x; cursor_y = y; }
 void screen_cursor_visible(int on) { (void)on; }
 double screen_scale(void) { return 1.0; }
+int screen_is_extended(void) { return 0; }
+int screen_desk_count(void) { return 0; }
+int screen_from_desk(int gx, int gy, int *x, int *y) { (void)gx; (void)gy; (void)x; (void)y; return -1; }
+void screen_hover(int output) { (void)output; }
+int screen_output_cell_at(int output, int lx, int ly, int *col, int *row) { (void)output; screen_cell_at(lx, ly, col, row); return 0; }
+int screen_window_top(void) { return 0; }
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     fn("pointer_accel", "0", arg);

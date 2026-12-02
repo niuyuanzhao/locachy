@@ -1,13 +1,12 @@
 /* Standard Wayland selections and drag source for windows of the shared
- * software canvas. No host clipboard socket or compositor-private protocol.
- * Callers outside wayland-data.c see weak declarations: test or static
- * binaries without it leave them NULL, so check a function before calling. */
+ * software canvas. No host clipboard socket or compositor-private protocol. */
 #ifndef LOCACHY_WAYLAND_DATA_H
 #define LOCACHY_WAYLAND_DATA_H
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 
+/* Optional, HOOK_DATA and HOOK_WIN in tools/base-library.sh: weak outside wayland-data.c; check before calling. */
 #ifdef WL_DATA_IMPLEMENTATION
 #define WL_DATA_WEAK
 #else
@@ -48,6 +47,4 @@ WL_DATA_WEAK int wl_data_drag_start(const char *uris, size_t size, uint32_t pres
 WL_DATA_WEAK int wl_data_drag_start_key(const char *uris, size_t size, const char *key, uint32_t press_serial,
                                         void (*ended)(int finished, void *data), void *data);
 WL_DATA_WEAK int wl_data_drag_active(void);
-/* 1 when a target finished reading the last drag; 0 if cancelled or open. */
-WL_DATA_WEAK int wl_data_drag_finished(void);
 #endif

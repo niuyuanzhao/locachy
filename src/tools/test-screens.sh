@@ -9,25 +9,24 @@ if [ -e "$out" ] && [ -n "$(find "$out" -mindepth 1 -maxdepth 1 -print -quit)" ]
     printf 'Output directory must be empty: %s\n' "$out" >&2
     exit 2
 fi
-mkdir -p "$out/proto"
+mkdir -p "$out"
 out=$(realpath "$out")
-for p in security-context-v1 wlr-foreign-toplevel-management-unstable-v1 wlr-output-management-unstable-v1 \
-         wlr-output-power-management-unstable-v1 ext-idle-notify-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/proto/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/proto/$p-protocol.c"
-done
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
 cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
-    -I"$src/base/include" -I"$src/base" -I"$out/proto")
-protocols=("$out"/proto/*-protocol.c)
-"${cc[@]}" $(pkg-config --cflags gio-2.0) "$src/progs/labwc-control.c" "$src/base/say.c" "$src/base/open.c" \
-    "$src/base/rc.c" "$src/base/monitors.c" "${protocols[@]}" -Wl,--gc-sections -lwayland-client \
-    $(pkg-config --libs gio-2.0) -lm -o "$out/control"
-"${cc[@]}" "$src/tools/test-output-state.c" "${protocols[@]}" \
-    -Wl,--gc-sections -lwayland-client -lm -o "$out/state"
-"${cc[@]}" "$src/tools/test-monitor-layout.c" -o "$out/layout-test"
+    -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
+# labwc-control as make.sh links it; test-output-state.c includes it whole.
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/progs/labwc-control.c" $BASE_TEST_LINK -o "$out/control"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/test-output-state.c" $BASE_TEST_LINK -o "$out/state"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-monitor-layout.c" $BASE_TEST_LINK -o "$out/layout-test"
 "$out/layout-test"
-"${cc[@]}" "$src/tools/test-settings-monitors.c" "$src/base/key-action.c" "$src/base/help.c" \
-    -Wl,--gc-sections -o "$out/settings-test"
+# shellcheck disable=SC2046,SC2086
+"${cc[@]}" $(pkg-config --cflags json-c) "$src/tools/test-settings-monitors.c" \
+    $BASE_TEST_LINK $(pkg-config --libs json-c) -o "$out/settings-test"
 "$out/settings-test" "$out/ui-fixtures"
 export src out
 exec timeout 120 unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '

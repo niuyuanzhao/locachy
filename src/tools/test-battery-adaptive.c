@@ -63,6 +63,14 @@ static void test_emulate_kernel_behaviour_write(const char *path, const char *mo
 #include "../progs/battery-history.c"
 #undef main
 
+/* The daemon reads the panel through base/backlight.c; these fixtures have no panel. */
+int base_brightness_get(int *cur, int *max_val)
+{
+    (void)cur;
+    (void)max_val;
+    return -1;
+}
+
 static int g_pass;
 static int g_fail;
 static char g_root[1024];
@@ -128,14 +136,12 @@ static void setup_case(const char *sub)
     static int seq = 0;
     snprintf(g_case, sizeof g_case, "%s/case-%d-%s", g_root, ++seq, sub);
     rm_rf_dir(g_case);
-    char p_sys[1400], p_hist[1400], p_rc[1400], p_bl[1400];
+    char p_sys[1400], p_hist[1400], p_rc[1400];
     snprintf(p_sys, sizeof p_sys, "%s/sys", g_case);
     snprintf(p_hist, sizeof p_hist, "%s/hist", g_case);
     snprintf(p_rc, sizeof p_rc, "%s/rc.conf", g_case);
-    snprintf(p_bl, sizeof p_bl, "%s/backlight", g_case);
     mkd_abs(p_sys);
     mkd_abs(p_hist);
-    mkd_abs(p_bl);
 
     adaptive_cleanup();
     active_model_pins = &prod_model_pins;
@@ -154,7 +160,7 @@ static void setup_case(const char *sub)
     g_behav_extra_tokens[0] = '\0';
     last_full_scan_ts = 0;
     last_ac_online = 0;
-    last_system_ac = BAT_AC_UNKNOWN;
+    last_system_ac = POWER_AC_UNKNOWN;
     all_packs_idle_ac = 0;
     cancelled_full_until = 0;
     intent_loaded = intent_error = 0;
@@ -163,7 +169,6 @@ static void setup_case(const char *sub)
     setenv("LOCACHY_POWER_SUPPLY_DIR", p_sys, 1);
     setenv("LOCACHY_BATTERY_HISTORY_DIR", p_hist, 1);
     setenv("LOCACHY_RC_CONF", p_rc, 1);
-    setenv("LOCACHY_BACKLIGHT_DIR", p_bl, 1);
     unsetenv("LOCACHY_BOOT_SEC");
 }
 
@@ -1362,7 +1367,7 @@ static bool test_sw_parse_and_precedence(void)
     create_single_pack(1, 60, "Charging", 55, 85);
     case_put_txt("sys/BAT0/charge_behaviour", "[auto] inhibit-charge\n");
     struct bat_device devs[4];
-    struct bat_ac_info ac;
+    struct power_supply_ac ac;
     CHECK(bat_scan_live(devs, 4, &ac) == 1);
     CHECK(devs[0].has_end_thresh && devs[0].has_charge_behaviour);
     CHECK(bat_charge_control_kind(&devs[0]) == BAT_CTL_HW_THRESHOLD);
@@ -1649,6 +1654,21 @@ static bool test_sw_lifecycle_and_polling(void)
     CHECK(case_get_line("sys/BAT0/charge_behaviour", line, sizeof line) &&
           strcmp(line, "[auto] inhibit-charge") == 0);
     CHECK(!case_exists(baseline));
+    /* The pre-sleep acknowledgement process 1 waits for: "<pid> <seq> ok". */
+    char ack[96], expect[64];
+    struct bat_charge_slot_status ss;
+    snprintf(expect, sizeof expect, "%ld ", (long)getpid());
+    CHECK(case_get_line("hist/suspend-ack", ack, sizeof ack) &&
+          strncmp(ack, expect, strlen(expect)) == 0 &&
+          strcmp(ack + strlen(ack) - 3, " ok") == 0);
+    /* A release the readback does not confirm acknowledges "error" and marks the slot. */
+    case_put_txt("sys/BAT0/charge_behaviour", "auto [inhibit-charge]\n");
+    g_behav_fail_readback = 1;
+    handle_suspend_flush();
+    g_behav_fail_readback = 0;
+    CHECK(case_get_line("hist/suspend-ack", ack, sizeof ack) &&
+          strcmp(ack + strlen(ack) - 6, " error") == 0);
+    CHECK(read_slot_status("BAT0", &ss, NULL) && strcmp(ss.state, "error") == 0);
     free_fixture_model(&fm);
 
     /* 3. Shutdown (SIGTERM) releases inhibit-charge in BOTH manual AND adaptive modes. */
@@ -1746,6 +1766,39 @@ static bool test_sw_lifecycle_and_polling(void)
     return true;
 }
 
+/* base/power-supply.c, the one AC reader: Mains, USB types and Wireless count unless
+ * scope is Device; online 2 (USB-PD programmable) is online; an unreadable
+ * online on a system input leaves the state unknown rather than offline. */
+static bool test_power_supply_ac_rules(void)
+{
+    struct power_supply_ac ac;
+    setup_case("ac-rules");
+    case_mkd("sys/AC");
+    case_put_txt("sys/AC/type", "Mains\n");
+    case_put_txt("sys/AC/online", "0\n");
+    case_mkd("sys/ucsi-source-psy-USBC000:001");
+    case_put_txt("sys/ucsi-source-psy-USBC000:001/type", "USB_PD\n");
+    case_put_txt("sys/ucsi-source-psy-USBC000:001/online", "2\n");
+    case_put_txt("sys/ucsi-source-psy-USBC000:001/voltage_now", "20000000\n");
+    CHECK(power_supply_scan_ac(NULL, &ac, 1) == 0);
+    CHECK(ac.system == POWER_AC_ONLINE && ac.online && ac.any_adapter);
+    CHECK(ac.voltage_v > 19.9 && ac.voltage_v < 20.1);
+
+    case_put_txt("sys/ucsi-source-psy-USBC000:001/online", "0\n");
+    case_mkd("sys/hidpp_dock");
+    case_put_txt("sys/hidpp_dock/type", "USB\n");
+    case_put_txt("sys/hidpp_dock/scope", "Device\n");
+    case_put_txt("sys/hidpp_dock/online", "1\n");
+    CHECK(power_supply_scan_ac(NULL, &ac, 0) == 0);
+    CHECK(ac.system == POWER_AC_OFFLINE && !ac.online);
+
+    case_put_txt("sys/AC/online", "garbage\n");
+    CHECK(power_supply_scan_ac(NULL, &ac, 0) == 0);
+    CHECK(ac.system == POWER_AC_UNKNOWN && !ac.online);
+    CHECK(power_supply_is_system_input("Wireless", "") && !power_supply_is_system_input("Battery", ""));
+    return true;
+}
+
 int main(void)
 {
 
@@ -1759,6 +1812,8 @@ int main(void)
 
     run_test("manifest pin consistency: battery-model-pins.h matches battery-adaptive-manifest.json",
              test_manifest_pin_consistency);
+    run_test("power_supply AC rules: USB-PD online 2, scope=Device excluded, unreadable online unknown",
+             test_power_supply_ac_rules);
     run_test("model gate: missing, wrong size, wrong hash, symlink, parse fail, and valid fixture",
              test_model_gate_fixtures);
     run_real_artifacts_test();

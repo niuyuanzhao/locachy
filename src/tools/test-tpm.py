@@ -363,6 +363,56 @@ class Tpm(unittest.TestCase):
             self.assertEqual(tpm.cmd_secure_boot(args), 1)
         self.assertNotIn(["sbctl", "enroll-keys"], [c[0][:2] for c in self.calls])
 
+    def test_keys_are_not_enrolled_unless_the_esp_image_verifies(self):
+        self.patch("SB_DB_KEY", Path(self.tmp.name) / "db.key")
+        self.patch("PCR_PRIVATE", Path(self.tmp.name) / "pcr.key")
+        self.patch("rebuild_boot", lambda *a: 0)
+        self.patch("image_on_esp", lambda: True)
+        self.vars["SetupMode"] = b"\x01"
+        args = types.SimpleNamespace(enroll=True, microsoft=False, passphrase_stdin=False)
+
+        # The signature check of the image on the ESP is the one this machine's db certificate makes:
+        # verified with sbverify, once per image, and the keys follow only when every image verifies.
+        with self.quiet():
+            self.assertEqual(tpm.cmd_secure_boot(args), 0)
+        verified = [c for c, _ in self.calls if c[0] == "sbverify"]
+        self.assertEqual([c[-1] for c in verified], [str(p) for p in tpm.ESP_IMAGES])
+        self.assertTrue(all(c[1:3] == ["--cert", str(tpm.SB_DB_CERT)] for c in verified))
+        self.assertIn(["sbctl", "enroll-keys"], [c[0][:2] for c in self.calls])
+
+        # sbverify rejects an image: no key is enrolled.
+        self.calls.clear()
+        self.vars["SetupMode"] = b"\x01"
+        self.failing = {"sbverify"}
+        with self.quiet():
+            self.assertEqual(tpm.cmd_secure_boot(args), 1)
+        self.assertNotIn(["sbctl", "enroll-keys"], [c[0][:2] for c in self.calls])
+
+        # No db certificate to check against: refused before any verifier runs.
+        self.calls.clear()
+        self.failing = set()
+        self.patch("SB_DB_CERT", Path(self.tmp.name) / "no-such-cert.pem")
+        with self.quiet():
+            self.assertEqual(tpm.cmd_secure_boot(args), 1)
+        self.assertFalse([c for c, _ in self.calls if c[0] == "sbverify"])
+        self.assertNotIn(["sbctl", "enroll-keys"], [c[0][:2] for c in self.calls])
+
+        # No sbverify on the system: sbctl verify decides, and its refusal keeps the keys out.
+        self.calls.clear()
+        real_run = self.run_command
+
+        def without_sbverify(command, **kwargs):
+            if command[0] == "sbverify":
+                raise FileNotFoundError(2, "sbverify: not found")
+            return real_run(command, **kwargs)
+
+        self.patch("SB_DB_CERT", Path(self.tmp.name) / "db.pem")
+        self.failing = {"verify"}
+        with mock.patch.object(tpm.subprocess, "run", without_sbverify), self.quiet():
+            self.assertEqual(tpm.cmd_secure_boot(args), 1)
+        self.assertIn(["sbctl", "verify", str(tpm.ESP_IMAGES[0])], [c for c, _ in self.calls])
+        self.assertNotIn(["sbctl", "enroll-keys"], [c[0][:2] for c in self.calls])
+
     def test_a_new_binding_or_clear_gives_up_the_waiting_one(self):
         with self.quiet():
             tpm.prepare_pending(["/dev/root"], {"/dev/root": ("passphrase", "pw")})
@@ -450,10 +500,12 @@ class Tpm(unittest.TestCase):
         tpm.prepare_pending(["/dev/root"], {"/dev/root": ("passphrase", "pw")})
         before = (tpm.PENDING / "request.json").read_text()
         real_replace = tpm.os.replace
-        def fail_request(src, dst):
+        # os.replace's own shape: locachy_config renames by name in the open
+        # directory (src_dir_fd, dst_dir_fd).
+        def fail_request(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
             if Path(dst).name == "request.json":
                 raise OSError("cannot replace request")
-            real_replace(src, dst)
+            real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
         self.calls.clear()
         with mock.patch.object(tpm.os, "replace", fail_request), self.assertRaisesRegex(OSError, "cannot replace"):
             tpm.prepare_pending(["/dev/swap"], {"/dev/swap": ("passphrase", "pw")})
@@ -513,6 +565,32 @@ class Tpm(unittest.TestCase):
         self.assertTrue(st["bound_own_keys"] and st["secure_boot_own"])
         self.assertFalse(st["pending"])
         self.assertNotIn("pin", out.getvalue())
+
+    def test_tpm12_token_records_the_tpm_that_sealed_and_no_env_picks_it(self):
+        """The unseal plugin must open the TPM enrollment sealed with: the
+        token says which (tpm_device, the sysfs name); nothing in the
+        environment chooses the device of this root tool."""
+        self.assertNotIn("LOCACHY_TPM", (SOURCE / "link/locachy-tpm").read_text())
+        with mock.patch.dict(os.environ, {"LOCACHY_TPM_DEV": "/dev/fake", "LOCACHY_TPM_VER": "1"}):
+            self.assertNotEqual(tpm.tpm_info(), (1, "/dev/fake"))
+        imported = []
+        real_run = self.run_command
+
+        def run(command, **kwargs):
+            if command[:3] == ["cryptsetup", "token", "import"]:
+                imported.append(json.loads(kwargs["input"]))
+            return real_run(command, **kwargs)
+        slots = iter([{"keyslots": {"0": {}}, "tokens": {}}, {"keyslots": {"0": {}, "1": {}}, "tokens": {}}])
+        with mock.patch.object(tpm.subprocess, "run", run), \
+                mock.patch.object(tpm, "clear_device_tpm", lambda dev: None), \
+                mock.patch.object(tpm, "tpm12_seal_secret", lambda dev, key, pcrs: b"\x01" * 64), \
+                mock.patch.object(tpm, "luks_meta", lambda dev: next(slots)):
+            tpm.enroll_tpm12("/dev/root", "/dev/tpm1", "pw", [0])
+        [token] = imported
+        self.assertEqual((token["type"], token["keyslots"], token["pcrs"], token["tpm_device"]),
+                         ("locachy-tpm12", ["1"], [0], "tpm1"))
+        print("PASS tpm: the TPM 1.2 token records the TPM that sealed (tpm_device); no environment override",
+              flush=True)
 
 
 if __name__ == "__main__":

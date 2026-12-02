@@ -17,7 +17,11 @@
  *   Q password [again]      asks: archive answers "pPASSWORD" or "c"
  *   Q exists PATH ISDIR     asks: "o" overwrite, "O" all, "s" skip, "S" all,
  *                           "rNAME" another name (not for a folder), "c" cancel
- *   W PATH MESSAGE          an entry that failed (test, extract)
+ *   W PATH MESSAGE          an entry that failed (test, extract, add, create,
+ *                           delete), or with PATH empty a warning from 7-Zip
+ *                           (test, or an extraction 7-Zip finished with status
+ *                           1); the worker counts them: add, create and
+ *                           delete with any fail and leave the archive as it was
  *   D PATH                  done: where the files went, or the new archive
  *   H MD5 SHA1 SHA256       the archive file's hashes
  *   X MESSAGE               the operation failed
@@ -48,25 +52,27 @@ enum { WORKER_DONE, WORKER_FAILED, WORKER_CANCELLED, WORKER_NO_PASSWORD };
 #endif
 
 /* What a new archive can be (Ark's Type list, with the levels of its
- * libarchive and libzip plugins); names as shared-mime-info's comments. */
+ * libarchive and libzip plugins); names as shared-mime-info's comments;
+ * written as libarchive's format and filter of these names. */
 struct archive_type {
     const char *suffix, *name;
     int lmin, lmax, ldef; /* compression levels; lmax 0: none to choose */
     int password;         /* 1: AES-256 (libarchive), 2: 7-Zip's (with -H too) */
+    const char *format, *filter, *alias; /* alias: the short suffixes of it ("" none) */
 };
 static const struct archive_type archive_types[] = {
-    { ".tar.gz", N_("Tar archive (gzip-compressed)"), 1, 9, 6, 0 },
-    { ".tar.bz2", N_("Tar archive (bzip-compressed)"), 1, 9, 9, 0 },
-    { ".tar.xz", N_("Tar archive (XZ-compressed)"), 0, 9, 6, 0 },
-    { ".tar.zst", N_("Tar archive (Zstandard-compressed)"), 1, 22, 3, 0 },
-    { ".tar.lz4", N_("Tar archive (LZ4-compressed)"), 1, 9, 1, 0 },
-    { ".tar.lzma", N_("Tar archive (LZMA-compressed)"), 0, 9, 6, 0 },
-    { ".tar.lz", N_("Tar archive (lzip-compressed)"), 0, 9, 6, 0 },
-    { ".tar.Z", N_("Tar archive (compressed)"), 0, 0, 0, 0 },
-    { ".tar", N_("Tar archive"), 0, 0, 0, 0 },
-    { ".zip", N_("Zip archive"), 0, 9, 6, 1 },
-    { ".7z", N_("7-zip archive"), 1, 9, 5, 2 },
-    { NULL, NULL, 0, 0, 0, 0 },
+    { ".tar.gz", N_("Tar archive (gzip-compressed)"), 1, 9, 6, 0, "paxr", "gzip", ".tgz" },
+    { ".tar.bz2", N_("Tar archive (bzip-compressed)"), 1, 9, 9, 0, "paxr", "bzip2", ".tbz2 .tbz" },
+    { ".tar.xz", N_("Tar archive (XZ-compressed)"), 0, 9, 6, 0, "paxr", "xz", ".txz" },
+    { ".tar.zst", N_("Tar archive (Zstandard-compressed)"), 1, 22, 3, 0, "paxr", "zstd", ".tzst" },
+    { ".tar.lz4", N_("Tar archive (LZ4-compressed)"), 1, 9, 1, 0, "paxr", "lz4", "" },
+    { ".tar.lzma", N_("Tar archive (LZMA-compressed)"), 0, 9, 6, 0, "paxr", "lzma", ".tlz" },
+    { ".tar.lz", N_("Tar archive (lzip-compressed)"), 0, 9, 6, 0, "paxr", "lzip", "" },
+    { ".tar.Z", N_("Tar archive (compressed)"), 0, 0, 0, 0, "paxr", "compress", ".taz" },
+    { ".tar", N_("Tar archive"), 0, 0, 0, 0, "paxr", NULL, "" },
+    { ".zip", N_("Zip archive"), 0, 9, 6, 1, "zip", NULL, "" },
+    { ".7z", N_("7-zip archive"), 1, 9, 5, 2, "7zip", NULL, "" },
+    { NULL, NULL, 0, 0, 0, 0, NULL, NULL, NULL },
 };
 
 /* The suffixes archives have, longest first where one ends another. */
@@ -82,6 +88,43 @@ static inline int archive_ends_with(const char *s, const char *end)
 {
     size_t n = strlen(s), m = strlen(end);
     return n > m && strcasecmp(s + n - m, end) == 0;
+}
+
+/* The archive_types entry name is written as, by its suffix or one of its
+ * aliases; NULL when none. */
+static inline const struct archive_type *archive_type_of(const char *name)
+{
+    for (const struct archive_type *t = archive_types; t->suffix; t++) {
+        char alias[32];
+        if (archive_ends_with(name, t->suffix)) return t;
+        snprintf(alias, sizeof alias, "%s", t->alias);
+        for (char *save, *a = strtok_r(alias, " ", &save); a; a = strtok_r(NULL, " ", &save)) {
+            if (archive_ends_with(name, a)) return t;
+        }
+    }
+    return NULL;
+}
+
+static inline const char *archive_base_name(const char *path)
+{
+    const char *s = strrchr(path, '/');
+    return s ? s + 1 : path;
+}
+
+/* The folder path is in ("/" for one at the top, "." for a bare name). */
+static inline void archive_dir_of(const char *path, char *out, size_t size)
+{
+    snprintf(out, size, "%s", path);
+    char *s = strrchr(out, '/');
+    if (s == out) s[1] = '\0';
+    else if (s) *s = '\0';
+    else snprintf(out, size, ".");
+}
+
+/* A name of one thing in a folder: not empty, no '/', not "." or "..". */
+static inline int archive_plain_name(const char *s)
+{
+    return s[0] && !strchr(s, '/') && strcmp(s, ".") != 0 && strcmp(s, "..") != 0;
 }
 
 /* name in dir, or another as KIO suggests one: "name (1)", "name (2).tar.gz".

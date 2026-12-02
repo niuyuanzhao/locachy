@@ -26,6 +26,11 @@
 #define TOR_SERVICE TOR_TEST_DIR "/tor-client"
 #define TOR_STATE TOR_TEST_DIR "/state"
 #define SETTINGS_NETWORK_SET /* the double below stands in for locachy_network.py */
+/* What is installed: a pacman local database of the test's own; the modules:
+ * the source's link/modules.json. */
+#define PACMAN_LOCAL TOR_TEST_DIR "/pacman-local"
+static char modules_json[1024];
+#define MODULES_JSON_PATH modules_json
 
 static int fixture_access(const char *, int);
 static pid_t fixture_fork(void);
@@ -40,6 +45,62 @@ static int fixture_kill(pid_t, int);
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "i18n-stub.h"
 #include "jobs-double.h"
+/* The base library's conf_read, conf_update and base_valid_app_name; rc.conf
+ * itself is this test's (rc_read, rc_set, rc_update below). */
+#define rc_read fixture_unused_rc_read
+#define rc_set fixture_unused_rc_set
+#define rc_update fixture_unused_rc_update
+#define conf_write_atomic fixture_unused_conf_write_atomic
+#include "../base/rc.c"
+#undef conf_write_atomic
+#undef rc_update
+#undef rc_set
+#undef rc_read
+#include "../base/text.c"
+#include "../base/ui.c" /* the line editor, the scroll, the hit areas */
+/* Linked with the base library: what settings names of keys.c, monitors.c,
+ * open.c, theme.c, screen.c and tty-backend.c is this test's, so none of
+ * those (and what they bring) comes in beside the doubles above; none of
+ * these runs here. */
+int keys_keyboards(struct keys_keyboard *out, int max) { (void)out; (void)max; return 0; }
+int keys_last_name(char *out, size_t size) { if (size) out[0] = '\0'; return -1; }
+void keys_name_any(int on) { (void)on; }
+int keys_open(void) { return 0; }
+void keys_reload(void) {}
+int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
+const char *keys_layout_name(const char *field) { (void)field; return "us"; }
+int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
+int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
+void monitor_identity_sysfs(const char *connector, struct monitor_identity *out) { (void)connector; memset(out, 0, sizeof *out); }
+int monitor_profiles_select(const struct monitor_identity *connected, int n) { (void)connected; (void)n; return -1; }
+int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max) { (void)types; (void)values; (void)max; return 0; }
+void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize) { if (hsize) home[0] = '\0'; if (dsize) dirs[0] = '\0'; }
+int open_host(const char *name) { (void)name; return 0; }
+void open_label(const char *name, const char *type, char *label, size_t size) { (void)type; snprintf(label, size, "%s", name ? name : ""); }
+int screen_open(const char *font_path) { (void)font_path; return -1; }
+int theme_apply_desktop(void) { return 0; }
+int theme_parse_accent(const char *value, uint32_t *rgb) { (void)value; (void)rgb; return -1; }
+int theme_publish_appearance(void) { return 0; }
+void theme_resolve(const struct theme_config *config, struct theme_palette *palette) { (void)config; memset(palette, 0, sizeof *palette); }
+void tty_backend_maybe_sudo(int argc, char **argv) { (void)argc; (void)argv; }
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+const char *clipboard_error(int status) { (void)status; return "unavailable"; }
+int keys_modifiers(void) { return 0; }
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
+int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms) { (void)poll(extra, (nfds_t)count, timeout_ms); return 0; }
+const struct pointer_event *pointer_last(void) { static const struct pointer_event none; return &none; }
+void screen_cursor(int shape) { (void)shape; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+void screen_cells(int *w, int *h, int *top) { if (w) *w = 0; if (h) *h = 0; if (top) *top = 0; }
+void screen_fill_px(int x, int y, int w, int h, uint32_t rgb) { (void)x; (void)y; (void)w; (void)h; (void)rgb; }
+int screen_list_cards(struct screen_card_info *out, int max) { (void)out; (void)max; return 0; }
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
+int base_app_action(const char *action, const char *name, char *why, size_t size) { (void)action; (void)name; (void)why; (void)size; return -1; }
+int base_brightness_get(int *cur, int *max_val) { (void)cur; (void)max_val; return -1; }
+int base_brightness_set(int target, int max_ref) { (void)target; (void)max_ref; return -1; }
+int base_brightness_restore(void) { return 0; }
 #undef main
 #undef kill
 #undef waitpid
@@ -48,7 +109,7 @@ static int fixture_kill(pid_t, int);
 
 /* What is installed; whether a fork is locachy-pkg's (not run) or a script
  * of the test's (run); the rc.conf writes settings makes, in order. */
-static int fake_tor, fake_lyrebird, fake_mihomo, fake_pkg_fork, fake_forks, hups, fail_rc;
+static int fake_pkg_fork, fake_forks, hups, fail_rc;
 static char rc_log[2048];
 static const char *keys_in;
 /* The network helper as a double: its status for the next request, and what
@@ -60,10 +121,21 @@ static char fake_front[16] = "mihomo", fake_mode[16] = "tun";
 
 static int fixture_access(const char *path, int mode)
 {
-    if (!strcmp(path, "/usr/bin/tor")) return fake_tor ? 0 : -1;
-    if (!strcmp(path, "/usr/bin/lyrebird")) return fake_lyrebird ? 0 : -1;
-    if (!strcmp(path, "/usr/bin/mihomo")) return fake_mihomo ? 0 : -1;
     return access(path, mode);
+}
+
+/* Package k of module id installed, as pacman records it. */
+static void fake_installed(const char *id, int k)
+{
+    const struct module *m = module_find(id);
+    char dir[512], desc[600];
+    assert(m && k < m->npackages);
+    snprintf(dir, sizeof dir, "%s/%s-1.0-1", PACMAN_LOCAL, m->packages[k]);
+    snprintf(desc, sizeof desc, "%s/desc", dir);
+    assert(mkdir(dir, 0755) == 0 || errno == EEXIST);
+    FILE *f = fopen(desc, "w");
+    assert(f && fprintf(f, "%%NAME%%\n%s\n\n", m->packages[k]) > 0 && fclose(f) == 0);
+    pkg_db_forget();
 }
 
 static pid_t fixture_fork(void)
@@ -123,6 +195,25 @@ int rc_set(const char *name, const char *value)
     snprintf(rc_log + n, sizeof rc_log - n, "%s=%s\n", name, value ? value : "(none)");
     return 0;
 }
+
+/* One transaction: every change through rc_set. */
+int rc_update(const struct conf_change *changes, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (rc_set(changes[i].name, changes[i].value) < 0) return -1;
+    }
+    return 0;
+}
+
+/* Whole files: the base library's write, inside the test's directory only. */
+int conf_write_atomic(const char *path, const void *data, size_t length, mode_t mode)
+{
+    if (strncmp(path, TOR_TEST_DIR "/", strlen(TOR_TEST_DIR) + 1) != 0) {
+        fprintf(stderr, "unexpected write of %s\n", path);
+        abort();
+    }
+    return fixture_unused_conf_write_atomic(path, data, length, mode);
+}
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     if (fake_clash_on) {
@@ -143,7 +234,7 @@ int monitor_profiles_save(const struct monitor_profile_entry *entries, int n)
 double uptime(void) { static double t; return t += 10; }
 int screen_cols(void) { return 100; }
 int screen_rows(void) { return 30; }
-int ui_cells(const char *s) { return (int)strlen(s); }
+int screen_char_cells(uint32_t cp) { return cp ? 1 : 0; }
 void screen_fill(int x, int y, int w, int h, uint32_t color) { (void)x; (void)y; (void)w; (void)h; (void)color; }
 void screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
 { (void)x; (void)y; (void)text; (void)fg; (void)bg; }
@@ -202,6 +293,12 @@ int main(void)
 {
     char done[512], out[1024];
     assert(mkdir(TOR_TEST_DIR, 0700) == 0 || errno == EEXIST);
+    assert(mkdir(PACMAN_LOCAL, 0755) == 0 || errno == EEXIST);
+    const char *slash = strrchr(__FILE__, '/');
+    snprintf(modules_json, sizeof modules_json, "%.*s/../link/modules.json", slash ? (int)(slash - __FILE__) : 1,
+             slash ? __FILE__ : ".");
+    load_modules();
+    assert(module_find("tor") && module_find("tor")->npackages == 2 && module_find("clash"));
     script("tor-client", "#!/bin/sh\n[ \"$1\" = --status ] && echo 'connecting through bridges: 10% conn_pt'\n");
     unlink(TOR_STATE "/bridges");
 
@@ -240,13 +337,15 @@ int main(void)
     selected = tr_index();
     adjust(+1);
     fake_pkg_fork = 0;
-    assert(pkg_job && !strcmp(pkg_action, "install") && !strcmp(pkg_name, TOR_PACKAGES) && !tor_on && net_calls == 0);
-    assert(!strcmp(pkg_title(), "Tor (tor, lyrebird)") && strstr(tor_status(), "installing"));
+    char tor_packages[160];
+    snprintf(tor_packages, sizeof tor_packages, "%s %s", module_find("tor")->packages[0], module_find("tor")->packages[1]);
+    assert(pkg_job && !strcmp(pkg_action, "install") && !strcmp(pkg_name, tor_packages) && !tor_on && net_calls == 0);
+    assert(!strcmp(pkg_title(), module_label(module_find("tor"))) && strstr(tor_status(), "installing"));
     choose(+1);
     assert(!tor_on && strstr(notice, "still being installed"));
     pkg_check();
-    assert(!pkg_job && strstr(notice, "Tor (tor, lyrebird) installed"));
-    fake_tor = 1;
+    assert(!pkg_job && strstr(notice, module_label(module_find("tor"))) && strstr(notice, "installed"));
+    fake_installed("tor", 0); /* tor; lyrebird, for bridges, not yet */
     assert(!strcmp(tor_status(), "off: the network goes direct"));
     puts("PASS installing is apart from switching on");
 
@@ -263,7 +362,7 @@ int main(void)
     puts("PASS without a front (Clash off; bridges without lyrebird) Tor stays off");
 
     /* Clash on: through Clash, one transition (the firewall and rc.conf there). */
-    fake_mihomo = 1;
+    fake_installed("clash", 0);
     fake_clash_on = 1;
     snprintf(fake_mode, sizeof fake_mode, "tun");
     load_network_policy();
@@ -288,10 +387,11 @@ int main(void)
     adjust(+1);
     fake_pkg_fork = 0;
     assert(clash_on && !pkg_job && net_calls == 0 && strstr(notice, "Clash is Tor's front"));
-    /* Nor is Tor removed while it is on. */
+    /* Nor is Tor removed while it is on (Delete; Enter would install what is
+     * missing of it, lyrebird). */
     selected = tr_index();
     fake_pkg_fork = 1;
-    adjust(+1);
+    adjust(-1);
     fake_pkg_fork = 0;
     assert(!pkg_job && strstr(notice, "Tor is on: switch it off"));
     puts("PASS a front in use: Clash off, Clash removed, Tor removed are refused");
@@ -305,7 +405,7 @@ int main(void)
     puts("PASS off: one transition (tor=off), bridges without lyrebird passed over");
 
     /* lyrebird in: through bridges, then Left back through Clash. */
-    fake_lyrebird = 1;
+    fake_installed("tor", 1);
     reset();
     choose(-1); /* off, Left: through bridges */
     assert(tor_on && tor_choice() == 2 && net_calls == 1 && !strcmp(net_last, "tor=bridges clash=-"));
@@ -359,7 +459,7 @@ int main(void)
     selected = tr_index();
     adjust(+1);
     fake_pkg_fork = 0;
-    assert(pkg_job && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, TOR_PACKAGES));
+    assert(pkg_job && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, tor_packages));
     pkg_check();
     puts("PASS removing with Tor off");
     puts("settings: Tor's rows passed.");

@@ -23,7 +23,6 @@ from threading import RLock
 import fcntl
 import glob
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -34,7 +33,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import sys
 import time
+
+# Its sibling helper modules (link/locachy_*.py, installed together) import
+# normally wherever this module was loaded from.
+if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
+    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+
+import locachy_config  # noqa: E402  (after its directory is importable)
 
 
 class TransactionError(RuntimeError):
@@ -57,15 +64,19 @@ class DomainBusy(RuntimeError):
     """Another package or repository operation holds the host domain."""
 
 
-def inherited_domain_fd(path=DOMAIN_LOCK):
-    """The descriptor of the domain lock a caller passed down (the jobs
-    runner, an execv of the same tool), matched by the lock file's (st_dev,
-    st_ino), never by a name; -1 when none was inherited."""
+def inherited_domain_fds(path=DOMAIN_LOCK):
+    """Return every non-CLOEXEC inherited descriptor referring to path, matched
+    by (st_dev, st_ino) rather than a name."""
     try:
         want = os.stat(path)
-    except FileNotFoundError:
-        return -1
-    for name in os.listdir("/proc/self/fd"):
+    except OSError:
+        return ()
+    found = []
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        return ()
+    for name in names:
         try:
             fd = int(name)
             if fd <= 2 or fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC:
@@ -74,8 +85,16 @@ def inherited_domain_fd(path=DOMAIN_LOCK):
         except (OSError, ValueError):
             continue
         if stat.S_ISREG(got.st_mode) and (got.st_dev, got.st_ino) == (want.st_dev, want.st_ino):
-            return fd
-    return -1
+            found.append(fd)
+    return tuple(found)
+
+
+def inherited_domain_fd(path=DOMAIN_LOCK):
+    """The descriptor of the domain lock a caller passed down (the jobs
+    runner, an execv of the same tool), matched by the lock file's (st_dev,
+    st_ino), never by a name; -1 when none was inherited."""
+    fds = inherited_domain_fds(path)
+    return fds[0] if fds else -1
 
 
 def hold_domain(path=DOMAIN_LOCK, inside_job=False):
@@ -108,11 +127,27 @@ def hold_domain(path=DOMAIN_LOCK, inside_job=False):
 
 
 def file_hash(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for data in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(data)
-    return h.hexdigest()
+    return locachy_config.sha256_file(path)
+
+
+def host_hash(short=False):
+    """Canonical SHA-256 of `pacman -Q` output (full or 16-char short form):
+    the one definition locachy-pkg, locachy-build, locachy-app and make.sh use."""
+    out = subprocess.check_output(["pacman", "-Q"])
+    digest = hashlib.sha256(out).hexdigest()
+    return digest[:16] if short else digest
+
+
+def write_untrusted_keys(path, keys):
+    """Atomically write sorted unique 'NAME FINGERPRINT' lines (0644) and print
+    the standard untrusted-keys prompt lines."""
+    ordered = sorted(set(keys))
+    payload = ("\n".join(ordered) + "\n").encode("utf-8")
+    locachy_config.atomic_write_bytes(path, payload, mode=0o644)
+    for line in ordered:
+        print("Source key to trust: " + line, flush=True)
+    fingerprints = sorted({line.split()[1] for line in ordered})
+    print("Trust them: locachy-build --trust-key " + " ".join(fingerprints), flush=True)
 
 
 def tree_hash(path):
@@ -148,18 +183,8 @@ def sync_directory(path):
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(value, f, sort_keys=True)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    payload = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
+    locachy_config.atomic_write_bytes(path, payload, mode=0o600)
 
 
 def read_json(path):
@@ -636,34 +661,14 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
     target = set(names)
     deps_of = {n: [] for n in names}
     providers = {n: {n} for n in names}
-    local = Path(local_db)
-    if local.is_dir():
-        for desc in local.glob("*/desc"):
-            try:
-                lines = desc.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            pkg_name = None
-            section = None
-            raw_deps = []
-            raw_provs = []
-            for line in lines:
-                if line.startswith("%") and line.endswith("%"):
-                    section = line
-                    continue
-                if not line:
-                    section = None
-                    continue
-                if section == "%NAME%" and pkg_name is None:
-                    pkg_name = line.strip()
-                elif section == "%DEPENDS%":
-                    raw_deps.append(re.split(r"[<>=:]", line.strip(), maxsplit=1)[0])
-                elif section == "%PROVIDES%":
-                    raw_provs.append(re.split(r"[<>=]", line.strip(), maxsplit=1)[0])
-            if pkg_name in target:
-                deps_of[pkg_name] = raw_deps
-                for prov in raw_provs:
-                    providers.setdefault(prov, set()).add(pkg_name)
+    records = _stack().local_db_records(str(local_db))
+    for pkg_name in target:
+        rec = records.get(pkg_name)
+        if not rec:
+            continue
+        deps_of[pkg_name] = list(rec["depends"])
+        for prov in rec["provides"]:
+            providers.setdefault(prov, set()).add(pkg_name)
     need = {n: set() for n in names}
     dependents = {n: set() for n in names}
     for n in names:
@@ -688,16 +693,29 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
     return ordered
 
 
+def _recipe_schedule_key(name, entry):
+    """Order heavier recipes first using optional upstream.json build_weight
+    (larger first), falling back to alphabetical name order."""
+    weight = 0
+    baseline = entry.get("baseline_dir") if isinstance(entry, dict) else None
+    if baseline:
+        meta = Path(baseline) / "upstream.json"
+        try:
+            raw = json.loads(meta.read_text(encoding="utf-8")).get("build_weight", 0)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                weight = float(raw)
+        except (OSError, ValueError, TypeError):
+            pass
+    return (-weight, name)
+
+
 def build_batch(build_tool, directory, digest, workspace):
     """Entry point from the builder-lock holder; no operation installs on host."""
-    def installed_hash():
-        installed = subprocess.check_output(['pacman', '-Q'])
-        return hashlib.sha256(installed).hexdigest()
-
     reference = {'directory': directory, 'sha256': digest}
-    directory, data = load_snapshot(reference, installed_hash())
+    directory, data = load_snapshot(reference, host_hash())
     workspace = Path(workspace).absolute()
-    local_names = sorted(data.get('recipes', {}), key=lambda name: (name != 'libmupdf', name))
+    recipes_map = data.get('recipes', {})
+    local_names = sorted(recipes_map, key=lambda name: _recipe_schedule_key(name, recipes_map.get(name)))
     aur_names = order_aur_names(aur_entries(data))
     names = local_names + aur_names
     if not names:
@@ -736,7 +754,7 @@ def build_batch(build_tool, directory, digest, workspace):
         work = dict(os.environ, LOCACHY_BUILD_STAGE='batch-worker', LOCACHY_BUILD_RUN=str(run),
                     LOCACHY_BUILD_PRIVATE_HOME='1' if private_home else '',
                     LOCACHY_BUILD_REPO_ONLY='1' if jobserver is not None else '0')
-        for key in ('LOCACHY_BUILD_CPUS', 'LOCACHY_BUILD_JOBSERVER', 'LOCACHY_BUILD_JOBS'):
+        for key in ('LOCACHY_BUILD_JOBSERVER', 'LOCACHY_BUILD_JOBS'):
             work.pop(key, None)
         if jobserver is not None:
             work['LOCACHY_BUILD_JOBSERVER'] = str(jobserver)
@@ -797,19 +815,7 @@ def build_batch(build_tool, directory, digest, workspace):
         if not keys:
             return False
         # Only the coordinator writes this legacy notification file.
-        path = workspace.parent / 'untrusted-keys'
-        fd, tmp = tempfile.mkstemp(dir=workspace.parent, prefix='.untrusted-keys.')
-        try:
-            with os.fdopen(fd, 'w') as output:
-                output.write('\n'.join(sorted(keys)) + '\n')
-                os.fchmod(output.fileno(), 0o644)
-            os.replace(tmp, path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
-        for line in sorted(keys):
-            print('Source key to trust: ' + line, flush=True)
-        fingerprints = sorted({line.split()[1] for line in keys})
-        print('Trust them: locachy-build --trust-key ' + ' '.join(fingerprints), flush=True)
+        write_untrusted_keys(workspace.parent / 'untrusted-keys', keys)
         return True
 
     with contextlib.ExitStack() as cleanup:
@@ -850,13 +856,13 @@ def build_batch(build_tool, directory, digest, workspace):
             if code:
                 return 3 if report_keys({name: code}) else 1
         (workspace.parent / 'untrusted-keys').unlink(missing_ok=True)
-        load_snapshot(reference, installed_hash())
+        load_snapshot(reference, host_hash())
         code = run_stage('contracts', ['--validate-prepared', str(directory)])
         if cancelled:
             return 130
         if code:
             return 1
-        load_snapshot(reference, installed_hash())
+        load_snapshot(reference, host_hash())
         verify_combined_results({name: prepared_result(directory, name, data) for name in names})
     return 0
 
@@ -1001,18 +1007,6 @@ def verify_recorded(transaction_output, real_local):
             raise TransactionError(f"{name}: old local database entries remain: {', '.join(others)}")
 
 
-def _replace_file(source, target):
-    """Copy by rename, keeping source's time: a rewritten repository database
-    keeps time 0, so that a plain pacman -Sy downloads it again whole rather
-    than pairing it with the mirror's signature (locachy_stack.merge)."""
-    temporary = target.with_name(target.name + ".locachy-new")
-    shutil.copyfile(source, temporary)
-    os.chmod(temporary, 0o644)
-    st = os.stat(source)
-    os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
-    os.replace(temporary, target)
-
-
 def publish_sync(snapshot_sync, host_sync):
     """The snapshot's repository databases as the host's, each replaced whole
     (rename), others left as they are. The snapshot's databases are the stack's
@@ -1021,25 +1015,31 @@ def publish_sync(snapshot_sync, host_sync):
     has comes last; pacman never pairs a database with another's signature."""
     snapshot_sync, host_sync = Path(snapshot_sync), Path(host_sync)
     host_sync.mkdir(parents=True, exist_ok=True)
+    stack = _stack()
     for source in sorted(snapshot_sync.iterdir()):
         if not source.is_file() or source.is_symlink() or source.name.endswith(".sig"):
             continue
-        signature = snapshot_sync / (source.name + ".sig")
-        with contextlib.suppress(FileNotFoundError):
-            (host_sync / signature.name).unlink()
-        _replace_file(source, host_sync / source.name)
-        if signature.is_file() and not signature.is_symlink():
-            _replace_file(signature, host_sync / signature.name)
+        stack.place_db_with_sig(source, host_sync / source.name)
 
 
 def _stack():
-    path = Path(__file__).with_name("locachy_stack.py")
-    if not path.is_file():
-        path = Path("/usr/local/lib/locachy/locachy_stack.py")
-    spec = importlib.util.spec_from_file_location("locachy_stack", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import locachy_stack
+    return locachy_stack
+
+
+def verify_commit(repo_dir, commit, signers_path):
+    """Verify commit's SSH signature against an allowed-signers file (git
+    verify-commit). True when verified; False when the signers file is absent
+    or empty, so nothing was checked and the caller says so; RuntimeError when
+    the commit fails verification."""
+    if not os.path.isfile(signers_path) or os.path.getsize(signers_path) == 0:
+        return False
+    p = subprocess.run(["git", "-C", str(repo_dir), "-c", "gpg.format=ssh",
+                        "-c", f"gpg.ssh.allowedSignersFile={signers_path}",
+                        "verify-commit", commit], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"commit {commit[:12]} failed signature verification against {signers_path}")
+    return True
 
 
 def record_published(host_sync, record=None):

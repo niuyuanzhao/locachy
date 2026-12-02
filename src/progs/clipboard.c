@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
@@ -31,12 +32,14 @@
 #include <wayland-client.h>
 
 #include "clipboard.h"
+#include "file-io.h"
+#include "wl-client.h"
 #include "ext-data-control-v1-client-protocol.h"
 
 #define RETRY_FIRST_MS 200
 #define RETRY_EXISTS_MAX_MS 1000
 #define RETRY_MAX_MS 5000
-static size_t limit = 64 * 1024 * 1024;
+static size_t limit = CLIPBOARD_DEFAULT_LIMIT;
 static int transfer_ms = 2000;
 static volatile sig_atomic_t stopping;
 static uint64_t generation;
@@ -53,9 +56,7 @@ static char watch_dir[PATH_MAX], watch_name[256];
 
 static int64_t now(void)
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    return wl_now_ms();
 }
 
 struct blob {
@@ -150,6 +151,22 @@ static struct blob *find_format(const struct contents *c, const char *mime)
     return NULL;
 }
 
+/* The text kept under the best-ranked name (clipboard_text_mime_rank, which
+ * matches names case-insensitively as RFC 2045 says); the first of a rank. */
+static struct blob *find_text(const struct contents *c)
+{
+    struct blob *best = NULL;
+    int best_rank = -1;
+    for (size_t i = 0; i < c->count; i++) {
+        int rank = clipboard_text_mime_rank(c->formats[i].mime);
+        if (rank >= 0 && c->formats[i].blob && (!best || rank < best_rank)) {
+            best = c->formats[i].blob;
+            best_rank = rank;
+        }
+    }
+    return best;
+}
+
 static void offer_drop(struct offer *o)
 {
     if (!o) return;
@@ -238,10 +255,7 @@ static void publish(int which)
         }
     }
     uint64_t nonce[2];
-    int random = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    ssize_t got = random >= 0 ? read(random, nonce, sizeof nonce) : -1;
-    if (random >= 0) close(random);
-    if (got != sizeof nonce) {
+    if (base_read_bytes("/dev/urandom", nonce, sizeof nonce) != (ssize_t)sizeof nonce) {
         contents_drop(&s->data); free(s); sel->failed = 1; sel->publishing = 0; return;
     }
     snprintf(s->marker, sizeof s->marker, "application/x-locachy-clipboard-%016" PRIx64 "%016" PRIx64,
@@ -755,16 +769,12 @@ static void serve_client(struct client *c)
     switch (c->message.operation) {
     case CLIPBOARD_GET:
     case CLIPBOARD_GET_PNG: {
-        static const char *const text[] = { "text/plain;charset=utf-8", "text/plain;charset=UTF-8",
-            "UTF8_STRING", "text/plain", "TEXT", NULL };
-        static const char *const png[] = { "image/png", NULL };
-        const char *const *types = c->message.operation == CLIPBOARD_GET_PNG ? png : text;
+        int is_png = c->message.operation == CLIPBOARD_GET_PNG;
         if (sel->offer) status = CLIPBOARD_BUSY;
         else if (sel->failed) status = CLIPBOARD_FAILED;
         else if (!sel->present) status = CLIPBOARD_EMPTY;
         else {
-            struct blob *b = NULL;
-            for (int i = 0; types[i] && !b; i++) b = find_format(&sel->saved, types[i]);
+            struct blob *b = is_png ? find_format(&sel->saved, "image/png") : find_text(&sel->saved);
             if (!b) status = CLIPBOARD_NO_TEXT;
             else {
                 c->message.length = b->size;
@@ -790,9 +800,10 @@ static void serve_client(struct client *c)
         if (!b) { status = CLIPBOARD_FAILED; break; }
         *b = (struct blob){ .fd = data, .size = (size_t)st.st_size, .refs = 1 };
         data = -1;
-        if (c->message.operation == CLIPBOARD_SET_PNG ? add_format(&next, "image/png", b) < 0 :
-            (add_format(&next, "text/plain;charset=utf-8", b) < 0 ||
-             add_format(&next, "text/plain", b) < 0 || add_format(&next, "UTF8_STRING", b) < 0)) {
+        int added = c->message.operation == CLIPBOARD_SET_PNG ? add_format(&next, "image/png", b) : 0;
+        for (int i = 0; c->message.operation != CLIPBOARD_SET_PNG && added == 0 && clipboard_text_mimes[i]; i++)
+            added = add_format(&next, clipboard_text_mimes[i], b);
+        if (added < 0) {
             blob_drop(b); contents_drop(&next); status = CLIPBOARD_FAILED; break;
         }
         blob_drop(b);

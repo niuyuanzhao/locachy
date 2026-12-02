@@ -1,7 +1,9 @@
 /* A deterministic data-control source/receiver for the isolated clipboard
  * tests. No real seat input or user clipboard is accessed.
- * test-clipboard-client source [--primary] [--slow|--hang] LABEL
+ * test-clipboard-client source [--primary] [--slow|--hang] [--offer MIME]... LABEL
  * test-clipboard-client read MIME [--primary]
+ * --offer: offer only these types (up to 8) and answer only a request that
+ * names one exactly, as a source comparing names case-sensitively does.
  * test-clipboard-client clear [--primary]
  * All payloads are generated here: text, HTML and binary (with NUL bytes).
  */
@@ -26,10 +28,15 @@ static struct ext_data_control_offer_v1 *selection[2];
 static int primary, slow, hang, cancelled;
 static const char *label;
 static int wait_pipe = -1;
+static const char *offers[8];
+static int noffers;
 
 static void send_data(void *data, struct ext_data_control_source_v1 *s, const char *mime, int fd)
 {
     (void)data; (void)s;
+    int offered = !noffers;
+    for (int i = 0; i < noffers; i++) offered |= strcmp(mime, offers[i]) == 0;
+    if (!offered) { fprintf(stderr, "refused %s\n", mime); close(fd); return; }
     if (hang) { wait_pipe = fd; return; }
     if (slow) usleep(400000);
     char out[1024];
@@ -90,7 +97,10 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--primary") == 0) primary = 1;
         else if (strcmp(argv[i], "--slow") == 0) slow = 1;
         else if (strcmp(argv[i], "--hang") == 0) hang = 1;
-        else label = argv[i];
+        else if (strcmp(argv[i], "--offer") == 0 && i + 1 < argc) {
+            if (noffers == (int)(sizeof offers / sizeof offers[0])) return 2;
+            offers[noffers++] = argv[++i];
+        } else label = argv[i];
     }
     display = wl_display_connect(NULL);
     if (!display) return 1;
@@ -104,9 +114,12 @@ int main(int argc, char **argv)
         if (!label) return 2;
         struct ext_data_control_source_v1 *s = ext_data_control_manager_v1_create_data_source(manager);
         ext_data_control_source_v1_add_listener(s, &source_listener, NULL);
-        ext_data_control_source_v1_offer(s, "text/plain;charset=utf-8");
-        ext_data_control_source_v1_offer(s, "text/html");
-        ext_data_control_source_v1_offer(s, "image/png");
+        for (int i = 0; i < noffers; i++) ext_data_control_source_v1_offer(s, offers[i]);
+        if (!noffers) {
+            ext_data_control_source_v1_offer(s, "text/plain;charset=utf-8");
+            ext_data_control_source_v1_offer(s, "text/html");
+            ext_data_control_source_v1_offer(s, "image/png");
+        }
         if (primary) ext_data_control_device_v1_set_primary_selection(device, s);
         else ext_data_control_device_v1_set_selection(device, s);
         wl_display_flush(display);

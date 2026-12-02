@@ -243,6 +243,7 @@ static int number(const char **text, int *out)
         if (value > 100000) return -1;
         value = value * 10 + (unsigned)(*p - '0');
     }
+    if (**text == '0' && p != *text + 1) return -1; /* no leading zeros (canonical form) */
     if (value > 1000000) return -1;
     *out = (int)value;
     *text = p;
@@ -251,7 +252,7 @@ static int number(const char **text, int *out)
 
 static struct edit_split *decode_split(const char **text, int views, unsigned char *seen, int depth)
 {
-    if (depth > 64) return NULL;
+    if (depth >= 64) return NULL;
     const char *p = *text;
     if (*p >= '0' && *p <= '9') {
         int view;

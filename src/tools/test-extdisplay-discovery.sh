@@ -13,12 +13,16 @@ else
     out=$(mktemp -d "${TMPDIR:-/tmp}/locachy-discovery.XXXXXX")
     trap 'rm -rf "$out"' EXIT
 fi
-flags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE"
-cc $flags $(pkg-config --cflags avahi-core) "$src/progs/extdisplay-advertise.c" \
-    $(pkg-config --libs avahi-core) -o "$out/extdisplay-advertise"
-cc $flags -I"$src/progs" -DEXTDISPLAY_DISCOVERY_PATH=\"$out/extdisplay-advertise\" \
+# The base library (tools/base-library.sh), which both link; the helper with
+# the flags make.sh gives it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+flags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
+gcc $flags $(pkg-config --cflags avahi-core) "$src/progs/extdisplay-advertise.c" \
+    $BASE_TEST_LINK $(pkg-config --libs avahi-core) -o "$out/extdisplay-advertise"
+gcc $flags -I"$src/progs" -DEXTDISPLAY_DISCOVERY_PATH=\"$out/extdisplay-advertise\" \
     "$src/tools/test-extdisplay-discovery.c" "$src/progs/extdisplay-discovery.c" \
-    $(pkg-config --cflags --libs avahi-core) -o "$out/discovery-peer"
+    $(pkg-config --cflags avahi-core) $BASE_TEST_LINK $(pkg-config --libs avahi-core) -o "$out/discovery-peer"
 printf '%s\n' 'PASS: scoped DNS-SD production helper and peer build'
 if ! unshare --user --map-auto --map-root-user --net --mount true >/dev/null 2>&1; then
     printf '%s\n' 'SKIP: scoped discovery needs unprivileged user/network namespaces and subordinate IDs'

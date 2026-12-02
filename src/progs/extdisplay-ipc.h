@@ -14,7 +14,6 @@
 #else
 #define EXTDISPLAY_WORKER_PATH "/usr/local/lib/locachy/extdisplay-worker"
 #endif
-#define EXTDISPLAY_WORKER_USER 65534 /* nobody: no home, no groups, no devices */
 #define EXTDISPLAY_IPC_MAGIC 0x4c4b5631u
 #define EXTDISPLAY_IPC_TEXT 1024u
 #define EXTDISPLAY_IPC_FD 3        /* the worker's: this channel */
@@ -63,12 +62,10 @@ struct extdisplay_ipc {
     char text[EXTDISPLAY_IPC_TEXT];
 };
 /* transport: the broker's paired AF_UNIX stream (never a raw TCP socket). */
-pid_t extdisplay_worker_spawn(int transport, int *ipc);
 pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc);
 int extdisplay_ipc_send(int fd, struct extdisplay_ipc *message);
-/* 0 and *pixels_fd (-1 unless FRAME/DMABUF), or -1 (errno EAGAIN: nothing there). */
-int extdisplay_ipc_recv(int fd, struct extdisplay_ipc *message, int *pixels_fd);
-/* Receive message with up to max_fds ancillary descriptors (*nfds set to count). */
+/* One message with up to max_fds ancillary descriptors (*nfds set to count):
+ * 0, or -1 (errno EAGAIN: nothing there; EPROTO: the worker failed). */
 int extdisplay_ipc_recv_fds(int fd, struct extdisplay_ipc *message, int *fds, unsigned max_fds, unsigned *nfds);
 void *extdisplay_frame_map(int fd, const struct extdisplay_ipc *message);
 #endif

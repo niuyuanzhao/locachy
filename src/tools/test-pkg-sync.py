@@ -10,10 +10,10 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -51,7 +51,7 @@ class Sync(unittest.TestCase):
                                                 set(self.installed)))
         self.patch("install_tracked", self.tracked)
         self.patch("needed_vulkan_drivers", lambda repo, aur: [])
-        self.patch("needed_vaapi_drivers", lambda repo, aur, installed=None: [])
+        self.patch("needed_gpu_packages", lambda repo, aur, installed=None: [])
         self.patch("run_pacman", self.pacman)
         self.patch("run", self.run_command)
         p = mock.patch.object(pkg.subprocess, "run", self.query)
@@ -70,14 +70,17 @@ class Sync(unittest.TestCase):
         self.calls.append(cmd)
         return types.SimpleNamespace(returncode=0 if cmd[-1] == "repo-program" else 1)
 
-    def pacman(self, command):
-        self.calls.append(command)
-        args = shlex.split(command)
-        if "-S" in args:
+    def pacman(self, command, *, quiet=False):
+        self.assertIsInstance(command, list)
+        self.calls.append(("pacman", list(command), quiet))
+        if "-S" in command:
             self.installed["repo-program"] = []
-        if "-Rns" in args:
+        if "-Rns" in command:
             self.installed.pop("bootstrap-only", None)
         return True
+
+    def build_calls(self):
+        return [c for c in self.calls if isinstance(c, tuple) and c[0] != "pacman"]
 
     def tracked(self, names):
         self.calls.append(("tracked", set(names)))
@@ -110,23 +113,25 @@ class Sync(unittest.TestCase):
 
     def test_repo_then_validated_tools_then_aur_then_prune(self):
         self.assertEqual(self.sync(), 0)
-        repo = next(i for i, c in enumerate(self.calls) if isinstance(c, str) and "pacman -S " in c)
+        repo = self.calls.index(("pacman", ["pacman", "-S", "--needed", "--noconfirm",
+                                            "--assume-installed", "initramfs", "repo-program"], False))
         tracked = self.calls.index(("tracked", {"libinput-tools"}))
         aur = self.calls.index(([pkg.BUILD_TOOL, "-i", "arbitrary-aur-name"], True))
-        prune = next(i for i, c in enumerate(self.calls) if isinstance(c, str) and "pacman -Rns " in c)
+        asdeps = self.calls.index(("pacman", ["pacman", "-D", "--asdeps", "bootstrap-only"], True))
+        prune = self.calls.index(("pacman", ["pacman", "-Rns", "--noconfirm", "bootstrap-only"], False))
         self.assertLess(repo, tracked)
         self.assertLess(tracked, aur)
-        self.assertLess(aur, prune)
-        self.assertIn("--assume-installed initramfs", self.calls[repo])
+        self.assertLess(aur, asdeps)
+        self.assertLess(asdeps, prune)
         self.calls.clear()
         self.assertEqual(self.sync(), 0)
-        self.assertFalse(any(isinstance(c, tuple) for c in self.calls))
-        self.assertFalse(any(isinstance(c, str) and "pacman -S " in c for c in self.calls))
+        self.assertEqual(self.build_calls(), [])
+        self.assertFalse(any(isinstance(c, tuple) and c[0] == "pacman" and "-S" in c[1] for c in self.calls))
 
     def test_repo_failure_stops_before_build_or_prune(self):
-        self.patch("run_pacman", lambda cmd: self.calls.append(cmd) or False)
+        self.patch("run_pacman", lambda cmd, *, quiet=False: self.calls.append(("pacman", list(cmd), quiet)) or False)
         self.assertEqual(self.sync(), 1)
-        self.assertFalse(any(isinstance(c, tuple) for c in self.calls))
+        self.assertEqual(self.build_calls(), [])
         self.assertIn("bootstrap-only", self.installed)
 
     def test_tracked_failure_stops_before_aur_or_prune(self):
@@ -209,7 +214,7 @@ class Sync(unittest.TestCase):
         self.assertEqual(rebuilt, [False, True])
         again = [i for i, c in enumerate(self.calls) if c == ("tracked", {"libinput-tools"})][1]
         aur = self.calls.index(([pkg.BUILD_TOOL, "-i", "arbitrary-aur-name"], True))
-        prune = next(i for i, c in enumerate(self.calls) if isinstance(c, str) and "pacman -Rns " in c)
+        prune = self.calls.index(("pacman", ["pacman", "-Rns", "--noconfirm", "bootstrap-only"], False))
         self.assertLess(aur, again)
         self.assertLess(again, prune)
         self.assertNotIn("bootstrap-only", self.installed)
@@ -237,6 +242,7 @@ class Sync(unittest.TestCase):
         self.assertNotIn("--first-install", hooks)
         with mock.patch.object(pkg, "cmd_sync", lambda first=False: first), \
                 mock.patch.object(pkg, "job_route", lambda action, args: None), \
+                mock.patch.object(pkg, "acquire_pkg_lock", lambda: None), \
                 mock.patch.object(sys, "argv", ["locachy-pkg", "sync"]), self.assertRaises(SystemExit) as end:
             pkg.main()
         self.assertIs(end.exception.code, False)
@@ -263,17 +269,18 @@ class Sync(unittest.TestCase):
     def test_the_machines_vulkan_driver_comes_before_what_needs_one(self):
         self.patch("needed_vulkan_drivers", lambda repo, aur: ["vulkan-intel"] if "arbitrary-aur-name" in aur else [])
         self.assertEqual(self.sync(), 0)
-        driver = self.calls.index("pacman -S --needed --noconfirm --asdeps vulkan-intel")
-        repo = next(i for i, c in enumerate(self.calls) if isinstance(c, str) and "--assume-installed initramfs" in c)
+        driver = self.calls.index(("pacman", ["pacman", "-S", "--needed", "--noconfirm", "--asdeps", "vulkan-intel"], False))
+        repo = self.calls.index(("pacman", ["pacman", "-S", "--needed", "--noconfirm",
+                                            "--assume-installed", "initramfs", "repo-program"], False))
         aur = self.calls.index(([pkg.BUILD_TOOL, "-i", "arbitrary-aur-name"], True))
         self.assertLess(driver, repo)
         self.assertLess(driver, aur)
 
     def test_a_failed_vulkan_driver_stops_before_the_build(self):
         self.patch("needed_vulkan_drivers", lambda repo, aur: ["vulkan-intel"])
-        self.patch("run_pacman", lambda cmd: self.calls.append(cmd) or "vulkan-intel" not in cmd)
+        self.patch("run_pacman", lambda cmd, *, quiet=False: self.calls.append(("pacman", list(cmd), quiet)) or "vulkan-intel" not in cmd)
         self.assertEqual(self.sync(), 1)
-        self.assertFalse(any(isinstance(c, tuple) for c in self.calls))
+        self.assertEqual(self.build_calls(), [])
         self.assertIn("bootstrap-only", self.installed)
 
     def test_pacman_omitted_reason_is_explicit(self):
@@ -299,11 +306,11 @@ class Sync(unittest.TestCase):
             name for line in lines for name in pkg.line_names(line))))
         self.patch("run", lambda cmd, net=False: self.calls.append((cmd, net)) or True)
 
-        def pacman(command):
-            self.calls.append(command)
-            args = shlex.split(command)
-            if "-Rns" in args:
-                for name in args[args.index("--noconfirm") + 1:]:
+        def pacman(command, *, quiet=False):
+            self.assertIsInstance(command, list)
+            self.calls.append(("pacman", list(command), quiet))
+            if "-Rns" in command:
+                for name in command[command.index("--noconfirm") + 1:]:
                     self.installed.pop(name, None)
             return True
         self.patch("run_pacman", pacman)
@@ -313,9 +320,9 @@ class Sync(unittest.TestCase):
             status = pkg.cmd_remove(["rime-frost-git"])
         self.assertEqual(status, 0)
         self.assertEqual(self.leaves, ["base", "librime", "noto-fonts-cjk"])
-        self.assertFalse(any(isinstance(c, str) and "pacman -S " in c for c in self.calls), self.calls)
+        self.assertFalse(any(isinstance(c, tuple) and c[0] == "pacman" and "-S" in c[1] for c in self.calls), self.calls)
         self.assertFalse(any(isinstance(c, list) and "-Sp" in c for c in self.calls), self.calls)  # not even looked up
-        self.assertFalse(any(isinstance(c, tuple) for c in self.calls), self.calls)  # no build, tracked or AUR
+        self.assertEqual(self.build_calls(), [])  # no build, tracked or AUR
         self.assertNotIn("rime-frost-git", self.installed)
         self.assertNotIn("bootstrap-only", self.installed)
         self.assertNotIn("noto-fonts-cjk", self.installed)
@@ -325,7 +332,29 @@ class Sync(unittest.TestCase):
         # A sync (or an install) still installs what is declared.
         self.calls.clear()
         self.assertEqual(self.sync(), 1)  # the double installs only repo-program: noto-fonts-cjk stays missing
-        self.assertTrue(any(isinstance(c, tuple) and "noto-fonts-cjk" in c[0] for c in self.calls), self.calls)
+        self.assertTrue(any("noto-fonts-cjk" in c[0] for c in self.build_calls()), self.calls)
+
+    def sync_with_orphan_query(self, error):
+        """A sync whose pacman -Qtdq raises error: (status, stderr text)."""
+        err = io.StringIO()
+        with mock.patch.object(pkg.subprocess, "check_output", side_effect=error), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                mock.patch.object(pkg.os.path, "isfile", return_value=True):
+            return pkg.cmd_sync(), err.getvalue()
+
+    def test_an_empty_orphan_query_with_exit_1_means_none(self):
+        status, _ = self.sync_with_orphan_query(
+            subprocess.CalledProcessError(1, ["pacman", "-Qtdq"], output="", stderr=""))
+        self.assertEqual(status, 0)
+        self.assertNotIn("bootstrap-only", self.installed)  # the purge before the query ran
+
+    def test_any_other_orphan_query_failure_stops_the_sync(self):
+        for code, stderr in ((1, "error: database is locked"), (2, "")):
+            with self.subTest(code=code, stderr=stderr):
+                status, err = self.sync_with_orphan_query(
+                    subprocess.CalledProcessError(code, ["pacman", "-Qtdq"], output="", stderr=stderr))
+                self.assertEqual(status, 1)
+                self.assertIn("pacman -Qtdq failed", err)
 
     def test_root_bootstrap_uses_the_normal_reconciler_before_make(self):
         script = (SOURCE / "make-root.sh").read_text()
@@ -353,6 +382,13 @@ class VulkanDriver(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="pkg-vulkan-", dir=SCRATCH)
         self.addCleanup(self.tmp.cleanup)
         self.drm = Path(self.tmp.name) / "drm"
+        # The host's pacman database is never read: the NVIDIA provider lookup
+        # sees only the entries a test writes here.
+        self.db = Path(self.tmp.name) / "local-db"
+        self.db.mkdir()
+        p = mock.patch.object(pkg, "LOCAL_DB", str(self.db))
+        p.start()
+        self.addCleanup(p.stop)
 
     def card(self, name, driver, device_id=None):
         device = self.drm.parent / (self.drm.name + "-devices") / name
@@ -378,7 +414,15 @@ class VulkanDriver(unittest.TestCase):
         self.card("card0", "bochs-drm")
         self.assertEqual(pkg.gpu_vulkan_drivers(str(other), str(empty_pci)), ["vulkan-swrast"])
 
-    def test_nvidia_vulkan_driver_respects_580xx_branch(self):
+    def provider(self, name, version, provides):
+        entry = self.db / f"{name}-{version}"
+        entry.mkdir()
+        (entry / "desc").write_text(f"%NAME%\n{name}\n\n%VERSION%\n{version}\n\n%PROVIDES%\n"
+                                    + "".join(p + "\n" for p in provides) + "\n", encoding="utf-8")
+
+    def test_nvidia_vulkan_driver_is_the_installed_provider_of_nvidia_utils(self):
+        """The table names nvidia-utils; whatever installed package provides it
+        (any branch locachy-nvidia installed) is the one, no name pattern."""
         pci_nv = self.drm.parent / "pci-nv-vk"
         dev = pci_nv / "0000:01:00.0"
         (dev / "drivers/nvidia").mkdir(parents=True)
@@ -386,30 +430,34 @@ class VulkanDriver(unittest.TestCase):
         (dev / "driver").symlink_to(dev / "drivers/nvidia")
         empty_drm = self.drm.parent / "drm-nv-vk"
         empty_drm.mkdir()
-        with mock.patch.object(pkg.os.path, "isfile", return_value=True), \
-                mock.patch.object(pkg, "load_manifest", lambda path=None: ["base", "nvidia-open-dkms", "nvidia-utils"]), \
-                mock.patch.object(pkg, "local_packages", lambda db=None: {"nvidia-open-dkms": "595.45.04-1", "nvidia-utils": "595.45.04-1"}):
-            self.assertEqual(pkg.nvidia_utils_package(), "nvidia-utils")
-            self.assertEqual(pkg.gpu_vulkan_drivers(str(empty_drm), str(pci_nv)), ["nvidia-utils"])
-        with mock.patch.object(pkg.os.path, "isfile", return_value=True), \
-                mock.patch.object(pkg, "load_manifest", lambda path=None: ["base", "nvidia-580xx-dkms", "nvidia-580xx-utils"]), \
-                mock.patch.object(pkg, "local_packages", lambda db=None: {"nvidia-580xx-dkms": "580.126.25-1", "nvidia-580xx-utils": "580.126.25-1"}):
-            self.assertEqual(pkg.nvidia_utils_package(), "nvidia-580xx-utils")
-            self.assertEqual(pkg.gpu_vulkan_drivers(str(empty_drm), str(pci_nv)), ["nvidia-580xx-utils"])
+        self.assertEqual(pkg.gpu_vulkan_drivers(str(empty_drm), str(pci_nv)), ["nvidia-utils"])
+        self.provider("nvidia-580xx-utils", "580.126.25-1", ["nvidia-utils=580.126.25", "vulkan-driver"])
+        self.assertEqual(pkg.gpu_vulkan_drivers(str(empty_drm), str(pci_nv)), ["nvidia-580xx-utils"])
+        self.assertEqual(pkg.installed_provider("nvidia-utils"), "nvidia-580xx-utils")
+        self.assertEqual(pkg.installed_provider("vulkan-intel"), "vulkan-intel")
+
+    def test_the_driver_table_is_data(self):
+        text = (SOURCE / "link/locachy-pkg").read_text()
+        for gone in ("INTEL_LEGACY_FAMILIES", "VULKAN_DRIVERS", "nvidia-[0-9]+xx", '"ffmpeg" in'):
+            self.assertNotIn(gone, text)
+        table = json.loads((SOURCE / "link/gpu-drivers.json").read_text())
+        self.assertEqual(table["vaapi"]["i915"], ["intel-media-driver", "libva-intel-driver"])
 
     def test_vaapi_drivers_follow_each_real_gpu_topology(self):
         empty_pci = self.drm.parent / "pci-va"
         empty_pci.mkdir()
-        # Tiger Lake Iris Xe + MX-series nouveau (Optimus)
+        # Tiger Lake Iris Xe + MX-series nouveau (Optimus): i915 gets both libva backends.
         self.card("card0", "i915", "0x9a49")
         self.card("card1", "nouveau", "0x1d10")
-        self.assertEqual(pkg.gpu_vaapi_drivers(str(self.drm), str(empty_pci)), ["intel-media-driver", "mesa"])
-        # Ivy Bridge (X230) -> libva-intel-driver
+        self.assertEqual(pkg.gpu_vaapi_drivers(str(self.drm), str(empty_pci)),
+                         ["intel-media-driver", "libva-intel-driver", "mesa"])
+        # Ivy Bridge (X230): the same; libva itself picks i965 there.
         legacy = self.drm.parent / "drm-legacy"
         legacy.mkdir()
         self.drm = legacy
         self.card("card0", "i915", "0x0166")
-        self.assertEqual(pkg.gpu_vaapi_drivers(str(legacy), str(empty_pci)), ["libva-intel-driver"])
+        self.assertEqual(pkg.gpu_vaapi_drivers(str(legacy), str(empty_pci)),
+                         ["intel-media-driver", "libva-intel-driver"])
         # Intel + proprietary NVIDIA (PCI 0x030200 without drm card node)
         pci_nv = self.drm.parent / "pci-nv"
         dev = pci_nv / "0000:01:00.0"
@@ -417,23 +465,30 @@ class VulkanDriver(unittest.TestCase):
         (dev / "class").write_text("0x030200\n", encoding="utf-8")
         (dev / "driver").symlink_to(dev / "drivers/nvidia")
         self.assertEqual(pkg.gpu_vaapi_drivers(str(legacy), str(pci_nv)),
-                         ["libva-intel-driver", "libva-nvidia-driver"])
-        with mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: ["intel-media-driver", "mesa"]):
-            self.assertEqual(pkg.needed_vaapi_drivers([], [], {"base"}), [])
-            self.assertEqual(pkg.needed_vaapi_drivers(["ffmpeg"], [], {"base"}), ["intel-media-driver", "mesa"])
-            self.assertEqual(pkg.needed_vaapi_drivers([], [], {"ffmpeg", "mesa"}), ["intel-media-driver"])
+                         ["intel-media-driver", "libva-intel-driver", "libva-nvidia-driver"])
+        # One rule: libva installed, or in the transaction's dependency closure.
+        with mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: ["intel-media-driver", "mesa"]), \
+                mock.patch.object(pkg, "transaction_closure", lambda repo: {"ffmpeg", "libva"} if "ffmpeg" in repo else set(repo)), \
+                mock.patch.object(pkg, "package_depends", lambda repo, aur: ["libva"] if "mpv-git" in aur else []), \
+                mock.patch.object(pkg, "module_gpu_packages", lambda leaves: []):
+            self.assertEqual(pkg.needed_gpu_packages([], [], {"base"}), [])
+            self.assertEqual(pkg.needed_gpu_packages(["ffmpeg"], [], {"base"}), ["intel-media-driver", "mesa"])
+            self.assertEqual(pkg.needed_gpu_packages(["gimp"], [], {"base"}), [])
+            self.assertEqual(pkg.needed_gpu_packages([], ["mpv-git"], {"base"}), ["intel-media-driver", "mesa"])
+            self.assertEqual(pkg.needed_gpu_packages([], [], {"libva", "mesa"}), ["intel-media-driver"])
+            self.assertEqual(pkg.needed_gpu_packages([], [], {"ffmpeg"}), [])  # without libva: none
             sel, dep, keep = pkg.compute_closure(["ffmpeg"], {"ffmpeg": ["libva"], "libva": [], "intel-media-driver": ["libva"], "mesa": []},
                                                 {"ffmpeg": ["ffmpeg"], "libva": ["libva"], "intel-media-driver": ["intel-media-driver"], "mesa": ["mesa"]})
             self.assertEqual(sel, {"ffmpeg"})
             self.assertEqual(keep, {"ffmpeg", "libva", "intel-media-driver", "mesa"})
             self.assertEqual(dep, {"libva", "intel-media-driver", "mesa"})
-        with mock.patch.object(pkg, "needed_vaapi_drivers", lambda r, a, i=None: ["intel-media-driver"]):
+        with mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, i=None: ["intel-media-driver"]):
             with mock.patch.object(pkg, "local_packages", lambda db: {"ffmpeg": "1"}):
                 with mock.patch.object(pkg, "declared_missing", lambda h: []):
                     calls = []
                     with mock.patch.object(pkg, "run_pacman", lambda cmd: calls.append(cmd) or True):
-                        self.assertTrue(pkg.install_planned_missing([("host", "missing", "intel-media-driver", "", "hardware video driver for this GPU")], {}))
-                    self.assertEqual(calls, ["pacman -S --needed --noconfirm --asdeps intel-media-driver"])
+                        self.assertTrue(pkg.install_planned_missing([("host", "missing", "intel-media-driver", "", "GPU package for this machine (gpu-drivers.json)")], {}))
+                    self.assertEqual(calls, [["pacman", "-S", "--needed", "--noconfirm", "--asdeps", "intel-media-driver"]])
 
     def test_vaapi_driver_in_keep_not_pruned_as_orphan(self):
         installed = {
@@ -443,8 +498,8 @@ class VulkanDriver(unittest.TestCase):
             "stale-orphan": [],
         }
         pruned = []
-        def fake_pacman(cmd):
-            args = shlex.split(cmd)
+        def fake_pacman(cmd, *, quiet=False):
+            args = list(cmd)
             if "-Rns" in args:
                 for p in list(installed):
                     if p in args:
@@ -458,7 +513,7 @@ class VulkanDriver(unittest.TestCase):
         with mock.patch.object(pkg, "load_manifest", lambda: ["ffmpeg"]), \
              mock.patch.object(pkg, "load_installed_db", lambda: (dict(installed), {n: [n] for n in installed}, {"ffmpeg"})), \
              mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: ["libva-nvidia-driver"]), \
-             mock.patch.object(pkg, "needed_vaapi_drivers", lambda r, a, i=None: []), \
+             mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, i=None: []), \
              mock.patch.object(pkg, "baseline_recipes", lambda: {}), \
              mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
              mock.patch.object(pkg, "local_recipes", lambda build=False: {}), \
@@ -501,6 +556,207 @@ class VulkanDriver(unittest.TestCase):
         with mock.patch.object(pkg.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 127)), \
                 mock.patch.object(pkg, "aur_results", down):
             self.assertEqual(pkg.needed_vulkan_drivers([], ["aur-program"]), [])
+
+
+class CdiRefresh(unittest.TestCase):
+    """The compute module's CDI generators: installed and kept for the GPU
+    present (gpu-drivers.json, as VA-API's drivers), run as the vendor's own
+    refresh runs them, the spec published only once complete."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pkg-cdi-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.table = json.loads((SOURCE / "link/gpu-drivers.json").read_text())
+        self.driver = next(iter(self.table["cdi_refresh"]))
+        self.unit = self.table["cdi_refresh"][self.driver]
+        self.package = self.table["cdi"][self.driver][0]
+        # A fixture PCI GPU bound to that driver; no DRM card node.
+        self.pci = self.root / "pci"
+        dev = self.pci / "0000:01:00.0"
+        (dev / "drivers" / self.driver).mkdir(parents=True)
+        (dev / "class").write_text("0x030200\n", encoding="utf-8")
+        (dev / "driver").symlink_to(dev / "drivers" / self.driver)
+        self.drm = self.root / "drm"
+        self.drm.mkdir()
+        (self.root / "local-db").mkdir()
+        observed = pkg.gpu_drivers  # the real reader, over the fixture sysfs only
+        for name, value in (("LOCAL_DB", str(self.root / "local-db")),
+                            ("module_definitions", lambda: {"compute": {"packages": ["anchor"], "gpu": "cdi"}}),
+                            ("gpu_drivers", lambda drm="", pci="": observed(str(self.drm), str(self.pci)))):
+            p = mock.patch.object(pkg, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_generators_are_data(self):
+        modules = json.loads((SOURCE / "link/modules.json").read_text())
+        self.assertEqual(modules["compute"]["gpu"], "cdi")
+        self.assertEqual(set(self.table["cdi"]), set(self.table["cdi_refresh"]))
+        for driver, unit in self.table["cdi_refresh"].items():
+            spec = Path(unit["spec"])
+            self.assertEqual(str(spec.parent), "/var/run/cdi", driver)  # CDI's generated-spec directory
+            self.assertIn(spec.suffix, (".json", ".yaml"), driver)
+            self.assertTrue(all(isinstance(a, str) and a for step in unit["run"] for a in step), driver)
+            self.assertIn("--output={output}", unit["run"][-1], driver)
+            self.assertGreaterEqual(unit["attempts"], 1)
+            self.assertGreater(unit["timeout_seconds"], 0)
+        # No generator, package or spec of one vendor in the code that runs them.
+        code = (SOURCE / "link/locachy-pkg").read_text() + (SOURCE / "link/compute-client").read_text()
+        for driver, unit in self.table["cdi_refresh"].items():
+            names = {step[0].lstrip("-") for step in unit["run"] if step[0].lstrip("-") != "sh"} | set(self.table["cdi"][driver])
+            for name in names | {Path(unit["spec"]).name}:
+                self.assertNotIn(name, code)
+
+    def test_installed_and_kept_only_with_the_module_declared(self):
+        self.assertEqual(pkg.module_gpu_packages(["base", "anchor"]), [self.package])
+        self.assertEqual(pkg.module_gpu_packages(["base"]), [])
+        manifest = self.root / "packages"
+        manifest.write_text("base\nanchor\n", encoding="utf-8")
+        with mock.patch.object(pkg, "MANIFEST", str(manifest)), \
+                mock.patch.object(pkg, "gpu_vaapi_drivers", lambda: []):
+            self.assertEqual(pkg.needed_gpu_packages([], [], {"base", "anchor"}), [self.package])
+            self.assertEqual(pkg.needed_gpu_packages([], [], {"base", "anchor", self.package}), [])
+            manifest.write_text("base\n", encoding="utf-8")
+            self.assertEqual(pkg.needed_gpu_packages([], [], {"base"}), [])
+        packages = {"base": [], "anchor": [], self.package: []}
+        provides = {n: [n] for n in packages}
+        self.assertIn(self.package, pkg.compute_closure(["base", "anchor"], packages, provides)[2])
+        self.assertNotIn(self.package, pkg.compute_closure(["base"], packages, provides)[2])
+
+    def refresh(self, check=0, generate="printf 'cdiVersion: fixture\\n' >\"${2#--output=}\"", timeout=30,
+                host=True, programs=("fixture-cdi-check", "fixture-cdi-gen")):
+        """refresh_cdi over the fixture GPU with fixture generators (each logs
+        its arguments and the environment file's value): (result, stderr, log)."""
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        log = self.root / "log"
+        bodies = {"fixture-cdi-check": f"exit {check}",
+                  "fixture-cdi-gen": f"case $1 in nodes) exit 1 ;; generate) {generate} ;; esac"}
+        for name in programs:
+            script = bin_dir / name
+            script.write_text(f"#!/bin/sh\nprintf '%s %s|%s\\n' {name} \"$*\" \"${{CDI_FIXTURE-}}\" >>'{log}'\n"
+                              + bodies[name] + "\n", encoding="utf-8")
+            script.chmod(0o755)
+        env_file = self.root / "refresh.env"
+        env_file.write_text('# the vendor\'s file\nCDI_FIXTURE="from-env-file"\n', encoding="utf-8")
+        self.spec = self.root / "cdi" / "gpu.yaml"
+        table = {"cdi": {self.driver: ["fixture-package"]},
+                 "cdi_refresh": {self.driver: {"spec": str(self.spec), "environment_file": str(env_file),
+                                               "run": [["fixture-cdi-check"], ["-fixture-cdi-gen", "nodes"],
+                                                       ["fixture-cdi-gen", "generate", "--output={output}"]],
+                                               "attempts": 3, "retry_seconds": 0, "timeout_seconds": timeout}}}
+        err = io.StringIO()
+        with mock.patch.object(pkg, "gpu_driver_table", lambda: table), \
+                mock.patch.object(pkg, "on_host_root", lambda: host), \
+                mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            result = pkg.refresh_cdi(str(self.drm), str(self.pci))
+        return result, err.getvalue(), log.read_text().splitlines() if log.exists() else []
+
+    def test_steps_in_order_then_the_spec_published_whole(self):
+        made, err, log = self.refresh()
+        self.assertTrue(made, err)
+        self.assertEqual([line.split("|")[0].split(" ", 2)[:2] for line in log],
+                         [["fixture-cdi-check", ""], ["fixture-cdi-gen", "nodes"], ["fixture-cdi-gen", "generate"]])
+        self.assertTrue(all(line.endswith("|from-env-file") for line in log), log)
+        private = log[-1].split("--output=", 1)[1].split("|")[0]
+        self.assertNotEqual(Path(private).parent, self.spec.parent)  # written aside first
+        self.assertFalse(Path(private).exists())
+        self.assertEqual(self.spec.read_text(), "cdiVersion: fixture\n")
+        self.assertEqual(self.spec.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(p.name for p in self.spec.parent.iterdir()), ["gpu.yaml", "gpu.yaml.lock"])
+
+    def test_a_failure_is_retried_said_and_leaves_the_old_spec(self):
+        self.spec = self.root / "cdi" / "gpu.yaml"
+        self.spec.parent.mkdir()
+        self.spec.write_text("old\n")
+        made, err, log = self.refresh(check=1)
+        self.assertFalse(made)
+        self.assertEqual(log, ["fixture-cdi-check |from-env-file"] * 3)
+        self.assertIn("fixture-cdi-check failed", err)
+        self.assertIn("attempt 3 of 3", err)
+        self.assertEqual(self.spec.read_text(), "old\n")
+        made, err, _ = self.refresh(generate="exit 0")  # success without a spec
+        self.assertFalse(made)
+        self.assertIn(str(self.spec), err)
+        self.assertEqual(self.spec.read_text(), "old\n")
+
+    def test_a_hung_generator_is_stopped_at_the_time_limit(self):
+        started = time.monotonic()
+        made, err, _ = self.refresh(generate="exec sleep 30", timeout=1)
+        self.assertFalse(made)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertIn("not done within 1 s", err)
+        self.assertFalse((self.root / "cdi" / "gpu.yaml").exists())
+
+    def test_a_missing_generator_is_said_with_its_package(self):
+        made, err, log = self.refresh(programs=("fixture-cdi-check",))
+        self.assertFalse(made)
+        self.assertEqual(log, [])
+        self.assertIn("fixture-cdi-gen is not installed", err)
+        self.assertIn("fixture-package", err)
+        self.assertIn("locachy-pkg sync", err)
+
+    def test_only_on_the_host(self):
+        made, _, log = self.refresh(host=False)
+        self.assertTrue(made)
+        self.assertEqual(log, [])
+        self.assertFalse((self.root / "cdi").exists())
+
+    def test_every_transaction_refreshes_while_the_compute_service_is_on(self):
+        jobs = types.SimpleNamespace(execution_mode=lambda: "job", pacman_ancestor=lambda: True)
+        for rc, wanted in (({"service_compute": "/usr/local/lib/locachy/compute-client"}, 1), ({}, 0)):
+            calls = []
+            with mock.patch.object(pkg, "helper_module", lambda name: jobs), \
+                    mock.patch.object(pkg, "read_conf", lambda path: rc), \
+                    mock.patch.object(pkg, "refresh_cdi", lambda: calls.append("cdi")), \
+                    mock.patch.object(pkg, "rebuild_locachy", lambda force=False: calls.append("build") or True), \
+                    mock.patch.object(pkg.sys, "argv", ["locachy-pkg", "rebuild"]):
+                with self.assertRaises(SystemExit) as done:
+                    pkg.main()
+            self.assertEqual(done.exception.code, 0)
+            self.assertEqual(calls, ["cdi"] * wanted + ["build"])
+        # And when the compute service starts: before it serves, after the namespace wait.
+        client = (SOURCE / "link/compute-client").read_text()
+        refresh = client.index('"$PKG_BIN" cdi-refresh')
+        self.assertLess(client.index('locachy_wait_netns "$NS"'), refresh)
+        self.assertLess(refresh, client.index("exec nsenter"))
+
+    def test_a_failed_refresh_never_stops_the_build(self):
+        jobs = types.SimpleNamespace(execution_mode=lambda: "job", pacman_ancestor=lambda: True)
+        for error in (RuntimeError("gpu-drivers.json is missing"), KeyError("run")):
+            calls, err = [], io.StringIO()
+            def broken():
+                raise error
+            with mock.patch.object(pkg, "helper_module", lambda name: jobs), \
+                    mock.patch.object(pkg, "read_conf", lambda path: {"service_compute": "on"}), \
+                    mock.patch.object(pkg, "refresh_cdi", broken), \
+                    mock.patch.object(pkg, "rebuild_locachy", lambda force=False: calls.append("build") or True), \
+                    mock.patch.object(pkg.sys, "argv", ["locachy-pkg", "rebuild"]), \
+                    contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as done:
+                    pkg.main()
+            self.assertEqual(done.exception.code, 0)
+            self.assertEqual(calls, ["build"])
+            self.assertIn("CDI specs not made again: " + type(error).__name__, err.getvalue())
+
+    def test_the_installed_tool_reads_the_copy_make_installs(self):
+        make = (SOURCE / "make.sh").read_text()
+        self.assertIn(f'"$src/link/gpu-drivers.json" {pkg.GPU_DRIVERS_INSTALLED}', make)
+        installed = self.root / "share/gpu-drivers.json"
+        installed.parent.mkdir()
+        installed.write_text('{"vaapi": {}}', encoding="utf-8")
+        with mock.patch.object(pkg, "_GPU_DRIVERS", None), \
+                mock.patch.object(pkg, "__file__", str(self.root / "bin/locachy-pkg")), \
+                mock.patch.object(pkg, "GPU_DRIVERS_INSTALLED", str(installed)), \
+                mock.patch.object(pkg, "SRC", str(self.root / "no-source")):
+            self.assertEqual(pkg.gpu_driver_table(), {"vaapi": {}})
+        installed.unlink()
+        with mock.patch.object(pkg, "_GPU_DRIVERS", None), \
+                mock.patch.object(pkg, "__file__", str(self.root / "bin/locachy-pkg")), \
+                mock.patch.object(pkg, "GPU_DRIVERS_INSTALLED", str(installed)), \
+                mock.patch.object(pkg, "SRC", str(self.root / "no-source")):
+            with self.assertRaisesRegex(RuntimeError, "gpu-drivers.json is missing"):
+                pkg.gpu_driver_table()
 
 
 class Manifest(unittest.TestCase):
@@ -563,8 +819,13 @@ class Manifest(unittest.TestCase):
         self.assertIn("# typed together\nchmlib\n", self.manifest.read_text())
         self.assertEqual(self.call(pkg.cmd_remove, ["chmlib"])[0], 0)
         self.assertEqual(self.load(str(self.manifest)), ["base"])
-        repos = (SOURCE / "link/locachy-repos").read_text()
-        self.assertIn('leaves.extend(line.split("#", 1)[0].split())', repos)
+        self.manifest.write_text("# leaves\nbase\nlibraw chmlib  # typed together\n")
+        repos_loader = importlib.machinery.SourceFileLoader("repos_for_sync", str(SOURCE / "link/locachy-repos"))
+        repos_mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader(repos_loader.name, repos_loader))
+        repos_loader.exec_module(repos_mod)
+        with mock.patch.object(repos_mod, "MANIFEST", str(self.manifest)):
+            self.assertEqual(repos_mod.declared(), ["base", "libraw", "chmlib"])
 
 
 class RequirementRemoval(unittest.TestCase):
@@ -770,6 +1031,25 @@ class DomainInheritance(unittest.TestCase):
             finally:
                 os.close(holder)
 
+    def test_no_environment_variable_moves_the_domain_of_locachy_pkg(self):
+        """Behaviour, not a grep: with the override names set in the
+        environment, the tool still takes the fixed domain path."""
+        taken = []
+
+        class Transaction:
+            @staticmethod
+            def hold_domain(path, inside_job=False):
+                taken.append(path)
+                return 9
+        with mock.patch.dict(os.environ, {"LOCACHY_PKG_LOCK": "/nonexistent/elsewhere.lock",
+                                          "JOBS_PKG_LOCK": "/nonexistent/jobs.lock"}), \
+                mock.patch.object(pkg, "domain_applies", lambda: True), \
+                mock.patch.object(pkg, "domain_mode", lambda: "offline"), \
+                mock.patch.object(pkg, "helper_module", lambda name: Transaction), \
+                mock.patch.object(pkg, "PKG_LOCK_FD", -1):
+            pkg.acquire_pkg_lock()
+        self.assertEqual(taken, ["/run/locachy/pkg.lock"])
+
     def test_production_code_has_no_runtime_override_of_the_domain(self):
         for name in ("link/locachy-pkg", "link/locachy-repos", "link/locachy_transaction.py",
                      "link/locachy-pacman-guard"):
@@ -815,6 +1095,165 @@ class DomainInheritance(unittest.TestCase):
                 self.assertIn("domain held", inherited.stdout)
             finally:
                 os.close(holder)
+
+
+class InstalledSize(unittest.TestCase):
+    """get_installed_size reads the entry whose %NAME% is the package: git's
+    entry is never git-lfs's, whatever order the database is listed in."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pkg-size-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        db = Path(self.tmp.name)
+        for directory, name, version, size in (("git-2.45.0-1", "git", "2.45.0-1", 2097152),
+                                               ("git-lfs-3.5.1-1", "git-lfs", "3.5.1-1", 5120)):
+            (db / directory).mkdir()
+            (db / directory / "desc").write_text(
+                f"%NAME%\n{name}\n\n%VERSION%\n{version}\n\n%SIZE%\n{size}\n", encoding="utf-8")
+        p = mock.patch.object(pkg, "LOCAL_DB", str(db))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_each_name_gets_its_own_entry(self):
+        self.assertEqual(pkg.get_installed_size("git"), "2.0M")
+        self.assertEqual(pkg.get_installed_size("git-lfs"), "5K")
+        self.assertEqual(pkg.get_installed_size("gi"), "")
+        self.assertEqual(pkg.get_installed_size("not-installed"), "")
+
+    def test_the_listing_order_does_not_pick_the_prefix_entry(self):
+        """A first-match lookup returns git-lfs's size for git when git-lfs is
+        listed first; the answer must not depend on that order."""
+        listed = pkg.glob.glob
+        with mock.patch.object(pkg.glob, "glob", lambda pattern: sorted(listed(pattern), reverse=True)):
+            self.assertEqual(pkg.get_installed_size("git"), "2.0M")
+            self.assertEqual(pkg.get_installed_size("git-lfs"), "5K")
+
+
+class RunPacman(unittest.TestCase):
+    """run_pacman's contract: an argv list (a string is split), pacman only,
+    quiet output to DEVNULL, and a sync refused while the published
+    repository databases do not match or cannot be checked."""
+    def setUp(self):
+        self.runs = []
+        self.returncode = 0
+
+        def fake_run(cmd, **kwargs):
+            self.runs.append((cmd, kwargs))
+            return types.SimpleNamespace(returncode=self.returncode)
+        self.check = mock.Mock(return_value=None)
+        for name, value in (("host_databases_mismatch", self.check), ("in_net", lambda cmd: list(cmd))):
+            p = mock.patch.object(pkg, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(pkg.subprocess, "run", fake_run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_string_is_refused_never_split_or_given_to_a_shell(self):
+        with self.assertRaises(ValueError):
+            pkg.run_pacman("pacman -Q  base")
+        self.assertEqual(self.runs, [])
+        self.assertTrue(pkg.run_pacman(["pacman", "-Q", "base"]))
+        self.assertEqual(self.runs, [(["pacman", "-Q", "base"], {})])
+
+    def test_only_pacman_is_run(self):
+        for argv in (["/bin/sh", "-c", "id"], "sh -c id", ["pacman-evil", "-Q"], []):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                pkg.run_pacman(argv)
+        self.assertEqual(self.runs, [])
+
+    def test_quiet_sends_output_to_devnull(self):
+        self.assertTrue(pkg.run_pacman(["pacman", "-D", "--asdeps", "x"], quiet=True))
+        self.assertEqual(self.runs[-1][1], {"stdout": subprocess.DEVNULL})
+        self.returncode = 1
+        self.assertFalse(pkg.run_pacman(["pacman", "-Rns", "--noconfirm", "x"]))
+        self.assertEqual(self.runs[-1][1], {})
+
+    def test_a_sync_is_refused_while_the_databases_differ(self):
+        self.check.return_value = "the published repository databases differ"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertFalse(pkg.run_pacman(["pacman", "-Su", "--noconfirm"]))
+            self.assertFalse(pkg.run_pacman(["pacman", "-Sy"]))
+        self.assertEqual(self.runs, [])
+        self.assertIn("nothing changed", err.getvalue())
+        self.assertTrue(pkg.run_pacman(["pacman", "-Qtdq"]))  # not a sync: not checked
+        self.assertEqual(self.check.call_count, 2)
+
+    def test_databases_that_cannot_be_checked_refuse_a_sync(self):
+        self.check.side_effect = OSError("no such file")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(pkg.run_pacman(["pacman", "-S", "x"]))
+        self.assertEqual(self.runs, [])
+
+
+class QueryExitStatus(unittest.TestCase):
+    """pacman -Qtdq and -Qqm exit 1 with empty stderr when there is nothing to
+    list: none. Any other failure is an error (RuntimeError from the status)."""
+    def setUp(self):
+        self.answers = {}
+        self.local = tempfile.TemporaryDirectory(prefix="pkg-query-", dir=SCRATCH)
+        self.addCleanup(self.local.cleanup)
+        for name, value in (
+                ("LOCAL_DB", self.local.name),
+                ("load_manifest", lambda path=None: ["base"]),
+                ("load_installed_db", lambda db_path=None: ({"base": []}, {"base": ["base"]}, {"base"})),
+                ("local_recipes", lambda build=True: {}),
+                ("local_names", lambda recipes=None: set()),
+                ("local_packages", lambda db=None: {}),
+                ("local_details", lambda db: {"base": ("1", 0)})):
+            p = mock.patch.object(pkg, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def failed(self, argv, code, stderr=""):
+        return subprocess.CalledProcessError(code, argv, output="", stderr=stderr)
+
+    def status(self, machine=False):
+        def check_output(cmd, **kwargs):
+            answer = self.answers.get(tuple(cmd), "")
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(pkg.subprocess, "check_output", check_output):
+            status_code = pkg.cmd_status(machine=machine)
+        return status_code, out.getvalue()
+
+    def test_an_empty_qtdq_with_exit_1_means_no_orphans(self):
+        self.answers[("pacman", "-Qtdq")] = self.failed(["pacman", "-Qtdq"], 1)
+        status_code, text = self.status()
+        self.assertEqual(status_code, 0)
+        self.assertIn("Status: Clean", text)
+
+    def test_a_listed_orphan_is_reported_and_is_drift(self):
+        self.answers[("pacman", "-Qtdq")] = "stale-dep\n"
+        status_code, text = self.status()
+        self.assertEqual(status_code, 1)
+        self.assertIn("ORPHANS: 1", text)
+        self.assertIn("? stale-dep", text)
+
+    def test_any_other_qtdq_failure_is_an_error(self):
+        for code, stderr in ((1, "error: failed to open the local database"), (2, "")):
+            with self.subTest(code=code, stderr=stderr):
+                self.answers[("pacman", "-Qtdq")] = self.failed(["pacman", "-Qtdq"], code, stderr)
+                with self.assertRaisesRegex(RuntimeError, "pacman -Qtdq failed"):
+                    self.status()
+
+    def test_an_empty_qqm_with_exit_1_means_no_foreign_packages(self):
+        self.answers[("pacman", "-Qqm")] = self.failed(["pacman", "-Qqm"], 1)
+        status_code, text = self.status(machine=True)
+        self.assertEqual(status_code, 0)
+        self.assertIn("foreign\t0\n", text)
+
+    def test_foreign_packages_are_counted(self):
+        self.answers[("pacman", "-Qqm")] = "aur-a\naur-b\n"
+        self.assertIn("foreign\t2\n", self.status(machine=True)[1])
+
+    def test_a_qqm_failure_is_an_error(self):
+        self.answers[("pacman", "-Qqm")] = self.failed(["pacman", "-Qqm"], 2)
+        with self.assertRaisesRegex(RuntimeError, "pacman -Qqm failed"):
+            self.status(machine=True)
 
 
 if __name__ == "__main__":

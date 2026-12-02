@@ -9,7 +9,7 @@
 #ifndef EDIT_KATE_HARNESS
 #error Build with test-edit-kate.sh
 #endif
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include EDIT_KATE_HARNESS
 #include <pwd.h>
@@ -120,8 +120,11 @@ static void test_quick_open(void)
 
     /* Its list: the open documents (last used first), then the project's
      * files as the Projects tree lists them (git's: tracked and new, not
-     * ignored), each once. */
+     * ignored), each once (KateQuickOpenModel::refresh). Where the project is
+     * does not matter: here it is the user's home. */
+    snprintf(kate_test_home, sizeof kate_test_home, "%s", at_dir("qo"));
     qo_build();
+    kate_test_home[0] = '\0';
     for (int i = 0; qo.n != 5 && i < qo.n; i++) printf("  entry %d: %s%s\n", i, qo.e[i].path, qo.e[i].doc ? " (open)" : "");
     CHECK(qo.n == 5 && qo.e[0].doc && strcmp(qo.e[0].name, "README.md") == 0 && qo.e[1].doc &&
           strcmp(qo.e[1].name, "main.c") == 0 && !qo.e[2].doc);
@@ -142,7 +145,8 @@ static void test_quick_open(void)
     CHECK(!fuzzy_match("xyz", "main.c", &score, NULL, NULL));
     qo_free();
     puts("PASS Quick Open's list: open documents last used first, then the project's files as the tree lists them "
-         "(git's, ignored ones left out); kfts fuzzy matching of the name, of the path with a \"/\"");
+         "(git's, ignored ones left out), also for a project at the home; kfts fuzzy matching of the name, of the path "
+         "with a \"/\"");
 
     /* Ctrl+Alt+O: the previous document selected at once, Enter shows it. */
     push('\n', 0, NULL);

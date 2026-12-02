@@ -62,33 +62,28 @@ static void say(const char *fmt, ...) {
     assert(used + 2 < sizeof messages);
     strcpy(messages + used, "\n");
 }
-static int fixture_socket(int domain, int type, int protocol) {
+/* base/uevent.c's socket (kernel uevents, group 1): it closes what it opened
+ * when bind fails, so the caller has nothing to close then. */
+static int open_uevent_socket(void) {
     socket_calls++;
-    assert(domain == AF_NETLINK && protocol == NETLINK_KOBJECT_UEVENT);
-    assert(type == (SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK));
-    assert(!module_calls); /* Subscribe before loading early storage drivers. */
+    bind_calls += !socket_fails;
+    assert(!module_calls); /* Subscribe before loading the initramfs's drivers. */
     if (socket_fails) { errno = EAFNOSUPPORT; return -1; }
-    return EVENT_FD;
-}
-static int fixture_bind(int fd, const struct sockaddr *address, socklen_t size) {
-    const struct sockaddr_nl *addr = (const struct sockaddr_nl *)address;
-    bind_calls++;
-    assert(fd == EVENT_FD && size == sizeof *addr);
-    assert(addr->nl_family == AF_NETLINK && addr->nl_groups == 1);
-    assert(!module_calls);
     if (bind_fails) { errno = EPERM; return -1; }
-    return 0;
+    return EVENT_FD;
 }
 static int fixture_close(int fd) {
     assert(fd == EVENT_FD);
     assert(++close_calls == 1); /* No leak or double close. */
     return 0;
 }
-static void load_early_modules(const char *const *mods) {
+/* The initramfs's coldplug (modload in a child), started once the
+ * subscription is there; it stays until switch_root (main ends it). */
+#define COLDPLUG_PID 4242
+static pid_t boot_coldplug_start(void) {
     assert(socket_calls == 1 && bind_calls == !socket_fails);
-    assert(mods[0] && !strcmp(mods[0], "vmd"));
-    assert(mods[1] && !strcmp(mods[1], "nvme"));
     module_calls++;
+    return COLDPLUG_PID;
 }
 static int check_boot_dev(const char *dev) {
     assert(!strcmp(dev, "/fixture/root"));
@@ -163,8 +158,6 @@ static ssize_t fixture_recv(int fd, void *buffer, size_t size, int flags) {
     errno = EAGAIN;
     return -1;
 }
-#define socket fixture_socket
-#define bind fixture_bind
 #define close fixture_close
 #define usleep fixture_usleep
 #define poll fixture_poll
@@ -183,7 +176,7 @@ static void reset(void) {
 }
 static void cleanup_checked(void) {
     assert(module_calls == 1 && socket_calls == 1);
-    assert(bind_calls == !socket_fails && close_calls == !socket_fails);
+    assert(bind_calls == !socket_fails && close_calls == !(socket_fails || bind_fails));
 }
 int main(void) {
     reset(); ready_at = 0;
@@ -203,7 +196,7 @@ int main(void) {
     prepare_boot_storage(); cleanup_checked();
     assert(boot_dev_ready && clock_ms == 3200 && sleep_calls == 64);
     assert(!poll_calls && !recv_calls && strstr(messages, "(polling)"));
-    puts("PASS netlink bind failure falls back to bounded polling and closes its socket");
+    puts("PASS netlink bind failure (base/uevent.c closes its socket) falls back to bounded polling");
 
     reset(); socket_fails = 1; ready_at = 3000;
     prepare_boot_storage(); cleanup_checked();

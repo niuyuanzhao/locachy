@@ -13,38 +13,35 @@ enum {
 };
 
 /* Dedicated policy owner channels, bound by process 1 to a frontend PID and
- * an open cgroup directory. The returned descriptor belongs to the child.
- * Weak: tests that link process 1 without apps.c leave them out. */
+ * an open cgroup directory. The returned descriptor belongs to the child. */
 #define APPS_SESSION_POLL_MAX 128
 int apps_session_create(const char *cgroup, int *child);
 void apps_session_bind(int owner, pid_t pid);
 void apps_session_close(int owner);
-__attribute__((weak)) void apps_sessions_revoke(const char *cgroup); /* NULL: every owner */
-__attribute__((weak)) void apps_sessions_locked(int locked);
-__attribute__((weak)) int apps_sessions_poll(struct pollfd *p, int max);
-__attribute__((weak)) void apps_sessions_dispatch(const struct pollfd *p, int n);
-__attribute__((weak)) int apps_sleep_inhibited(void);
+void apps_sessions_revoke(const char *cgroup); /* NULL: every owner */
+void apps_sessions_locked(int locked);
+int apps_sessions_poll(struct pollfd *p, int max);
+void apps_sessions_dispatch(const struct pollfd *p, int n);
+int apps_sleep_inhibited(void);
 /* The cgroup's owner holds a live link (base_session_hold): not frozen. */
-__attribute__((weak)) int apps_session_holding(const char *cgroup);
+int apps_session_holding(const char *cgroup);
 /* Process 1 hook for authoritative Caps Lock (desired -1 queries 0/1, desired
- * 0/1 sets Caps without touching Num Lock and syncs the shared display seat).
- * Weak so standalone apps.c tests link without init.c. */
-__attribute__((weak)) int init_session_caps(int desired);
+ * 0/1 sets Caps without touching Num Lock and syncs the shared display seat). */
+int init_session_caps(int desired);
 /* The managed owner that held Caps Lock has released it (hold ended or closed). */
-__attribute__((weak)) void init_session_caps_release(void);
+void init_session_caps_release(void);
 /* Lid close: stop every managed native extdisplay window (and cancel pending
  * starts). Returns 1 while any native extdisplay cgroup or stop job remains. */
-__attribute__((weak)) int apps_stop_program(const char *program);
-__attribute__((weak)) int apps_program_active(const char *program);
+int apps_stop_program(const char *program);
+int apps_program_active(const char *program);
 
 void apps_init(void);
 void apps_tick(void);
 /* Native readiness pipes and config/runtime watches for process 1's poll()
- * loop, and ms until the next application deadline (-1: event-driven only).
- * Weak: tests that link process 1 without apps.c leave them out. */
+ * loop, and ms until the next application deadline (-1: event-driven only). */
 #define APPS_POLL_MAX 32
-__attribute__((weak)) int apps_poll_fds(struct pollfd *p, int max);
-__attribute__((weak)) int apps_wait_ms(void);
+int apps_poll_fds(struct pollfd *p, int max);
+int apps_wait_ms(void);
 /* The shared display has said display-ready: programs start on it from now
  * on, and on a later session's display once that one says it too. */
 void apps_display_ready(void);
@@ -58,9 +55,8 @@ int apps_display_state(void);
 int apps_display_watch_open(void);
 int apps_display_watch_drain(int fd);
 void apps_list(char *buf, size_t size);
-/* Process 1 may stop a native window on a power/lid boundary. Weak so the
- * focused init tests can link without the application manager. */
-__attribute__((weak)) int apps_action(const char *action, const char *name, char *why, size_t size);
+/* Process 1 may stop a native window on a power/lid boundary. */
+int apps_action(const char *action, const char *name, char *why, size_t size);
 int apps_open(const char *name, const char *target, char *why, size_t size);
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size);
 /* Open a whitelisted host tool as a managed Wayland window on the shared

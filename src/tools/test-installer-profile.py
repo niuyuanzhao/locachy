@@ -14,10 +14,17 @@ import tempfile
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
+
+
+def copy_helpers(dest):
+    """locachy_apps.py imports its sibling helpers (locachy_config, ...): copy every one of them."""
+    for helper in sorted((SOURCE / "link").glob("locachy_*.py")):
+        shutil.copyfile(helper, Path(dest) / helper.name)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
-# Minimal unused upstream context so command doubles exercise the same patch.
+# Minimal unused upstream context (archiso v92 mkarchiso) so command doubles
+# exercise the same patch.
 ARCHISO_PATCH_CONTEXT = '''
     # Copy systemd-boot configuration files
     cp -r --remove-destination -- "${work_dir}/loader" "${isofs_dir}/"
@@ -29,7 +36,7 @@ ARCHISO_PATCH_CONTEXT = '''
         efiboot_rootdir_files+=("${isofs_dir}/shell"*'.efi')
     fi
     mcopy -s -i "${efibootimg}" "${efiboot_rootdir_files[@]}" '::/'
-    if [[ -e "${isofs_dir}/boot/memtest86+/memtest.efi" ]]; then
+    if compgen -G "${isofs_dir}/boot/memtest86+/memtest"*'.efi' >/dev/null; then
         mmd -i "${efibootimg}" '::/boot' '::/boot/memtest86+'
         mcopy -i "${efibootimg}" \\
 '''
@@ -55,7 +62,7 @@ class InstallerProfile(unittest.TestCase):
             (self.src / filename).write_text("#!/bin/bash\nexit 0\n")
         (self.src / "link/locachy-install").write_text("#!/usr/bin/env python3\nprint('fixture installer')\n")
         (self.src / "link/gestures").write_text("#!/usr/bin/env python3\nprint('fixture')\n")
-        shutil.copyfile(SOURCE / "link/locachy_apps.py", self.src / "link/locachy_apps.py")
+        copy_helpers(self.src / "link")
         # An export of the app presets by default; checkout cases add real Git metadata.
         self.apps = self.root / "locachy-apps"
         (self.apps / "apps").mkdir(parents=True)
@@ -485,9 +492,8 @@ print(json.dumps({'snapshot': os.environ['LOCACHY_INSTALL_SNAPSHOT'],
     def commit(self, tag, helper=None):
         self.fake(self.repo / "src/link/locachy-install", tag)
         helper_path = self.repo / "src/link/locachy_apps.py"
-        if helper is None:
-            shutil.copyfile(SOURCE / "link/locachy_apps.py", helper_path)
-        else:
+        copy_helpers(helper_path.parent)
+        if helper is not None:
             helper_path.write_text(helper)
         self.git("-C", str(self.repo), "add", "-A")
         self.git("-C", str(self.repo), "commit", "-q", "-m", tag)

@@ -37,8 +37,9 @@ The first invalid file rejects the whole catalog, and the installed catalog
 stays as it is:
 
 - `FORMAT` must be a format this system reads (`1`, `2` or `3`); otherwise
-  `not compatible: format N`. Format 2 adds `host`; format 3 adds `tor`
-  (earlier formats still refuse keys added after them). Update the system
+  `not compatible: format N`. Format 2 adds `host` and `wrapper`; format 3
+  adds `tor`, `own_tor` and `own_tor_port` (earlier formats still refuse keys
+  added after them). Update the system
   before its catalog: older systems reject a newer format visibly and keep
   their previous catalog.
 - `NAME` is `[a-z0-9][a-z0-9._-]{0,62}` (not `window-*`). Each preset is a regular file (not a
@@ -46,32 +47,46 @@ stays as it is:
   one preset.
 - A line is empty, a `#` comment or `KEY="VALUE"`. Keys are `package`,
   `extras`, `command`, `arguments`, `network`, `camera`, `screencast`, `directories`,
-  `desktop`, `x11`, in format 2 `host`, and in format 3 `tor`. An unknown key,
-  a key given twice or any other line rejects the catalog.
+  `desktop`, `x11`, in format 2 `host` and `wrapper`, and in format 3 `tor`,
+  `own_tor` and `own_tor_port`. An unknown key, a key given twice or any other
+  line rejects the catalog.
 - A value has no `"`, `\`, `$`, backquote or control character. `package` is
   one pacman package name; `extras` are package names separated by spaces;
   `command` is an absolute path without `..` or spaces; `network`, `tor`, `camera`,
   `screencast` and `x11` (also `host`) are `0` or `1`; `directories` are absolute paths without `..`
-  separated by colons; `desktop` are `*.desktop` names. `package` and
-  `command` are required.
+  separated by colons; `desktop` are `*.desktop` names. `wrapper` is empty or
+  an absolute path without `..` or spaces: a host program's (`host="1"`)
+  launcher, run in place of its command, with the command's arguments, when it
+  is installed (otherwise the command runs and `locachy-app` says so).
+  `own_tor` is `0` or `1`, and `1` needs `tor="1"`. `own_tor_port` is empty
+  or a TCP port, 1-65535 without a leading zero and never `9050` (empty:
+  `9150`). `package` and `command` are required.
 - When `tor="1"` is set with `network="1"`:
   - While full-system Tor (`service_tor`) is on and `tor-enforce` is loaded,
     `locachy-app` exports `TOR_PROVIDER=none TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9050`
     and loads a per-cgroup `nftables` table (`locachy_tor_app_NAME`, priority `-150`)
     permitting only IPv4 TCP to `127.0.0.1:9050` until the container stops.
-  - While full-system Tor is off, other applications remain refused. Tor
-    Browser alone (`package="tor-browser-bin"`, the supported `/usr/bin/tor-browser`
-    wrapper, directly or through the recipe's `/usr/bin/env` prefix) can run
-    its bundled Tor after an explicit warning and confirmation in home, files
-    or the top bar (`--own-tor` on the CLI). The launcher exports
-    `TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=9150`, without `TOR_PROVIDER=none`:
-    the browser runs its own user-space daemon without colliding with port
-    `9050` across mode switches. This mode has no host Tor-only firewall.
-    The exact old recipe's fixed system-Tor environment prefix is recognized
-    in memory, so existing configurations work without rewriting user edits.
+  - While full-system Tor is off, the application is refused unless its
+    configuration grants its own Tor: `own_tor="1"` (with `tor="1"`, an
+    absolute command and a valid `own_tor_port`). Then home, files or the top
+    bar warn and start it with its own Tor only after explicit confirmation
+    (`--own-tor` on the CLI). The launcher exports
+    `TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT=PORT` (`own_tor_port`, default
+    `9150`), without `TOR_PROVIDER=none`: the program runs its own user-space
+    Tor without colliding with port `9050` across mode switches. This mode has
+    no host Tor-only firewall.
+  - `own_tor` is a grant, never a package or program name. A recipe's
+    `own_tor="1"` reaches a configuration only when a person saves it in
+    Packages: the form's Tor row (offered with the network) shows no,
+    full-system Tor only, or its own Tor too, and saving a new own-Tor grant
+    asks on a screen of its own; refused, nothing is saved or built. With its
+    own Tor, a Tor port row sets `own_tor_port` (9050 and anything that is
+    not a port are refused); Save writes it out, `9150` by default. A
+    catalog merge never changes `tor` or `own_tor` (see Merge).
   - Full-system Tor's and Clash's tables change only through
     `link/locachy_network.py` (settings, network-client, tor-client and
-    clash-client; tor-enforce `load|lan|remove` reconcile through it). Each
+    clash-client; tor-enforce only prints its table and refreshes Tor's local
+    networks under that helper's lock). Each
     change blocks everything but loopback and DHCP (table
     `locachy-transition`), replaces both layers' tables in one nft batch,
     commits rc.conf, and only then lifts the block. A failure keeps the block
@@ -120,6 +135,10 @@ rows (target `apps`):
   builds it again (also for an already-authorized real-system app);
 - `note "NAME: preset requests real-system access; review Access in packages; current access is kept"`
   (or `isolated access`) when a recipe requests another access mode;
+- `note "NAME: preset requests full-system Tor; review Tor in packages; current Tor grant is kept"`
+  (also `no Tor`, `its own Tor`, `no own Tor`) when a recipe's `tor` or `own_tor`
+  differs from the configuration's: neither is ever merged, so the grant stays
+  until a person saves the form;
 - `note "not checked: WHY"` when it cannot be fetched, verified or
   validated, and `note "bootstrap catalog from the system source, not from
   the apps repository"` while the catalog is the bootstrap one. With app
@@ -151,9 +170,10 @@ without either it is a configuration the user made and is never touched.
 For each ordinary key of the base or the new preset, when the configuration
 still has the base's value and the new preset's differs, the configuration
 takes the new value (or loses the key when the new preset has none).
-**`host` is never merged:** its existing value, including an absent key,
-stays exactly as it is through every baseline update. A changed request is
-shown for review, not granted or revoked in the background. Already-granted
+**`host`, `tor` and `own_tor` are never merged:** their existing values,
+including an absent key, stay exactly as they are through every baseline
+update. A changed `host` request is shown for review, not granted or revoked
+in the background. Already-granted
 real-system apps can follow ordinary argument/package changes. Comments,
 other keys and values the user changed stay. The file is replaced in one
 step, then its baseline becomes the new preset. A preset removed from the
@@ -174,7 +194,8 @@ catalog from the apps repository is installed, the bootstrap note says so.
 ## Installation
 
 In Packages, search for a recipe or select it in the new-app form. The form
-shows Access; saving a new real-system grant asks for explicit confirmation.
+shows Access and, with the network, Tor; saving a new real-system or own-Tor
+grant asks for explicit confirmation.
 Save and build uses the same `locachy-app build NAME` operation in both
 modes. For real-system access it installs `package` and `extras` through
 `locachy-pkg install`, checks the command, and only then marks the app built.

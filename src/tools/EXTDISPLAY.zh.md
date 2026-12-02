@@ -22,7 +22,7 @@
 
 - 在 Linux 上，`extdisplay-worker` 会在进入 Landlock + seccomp 沙箱前，通过预打开的 `/dev/dri/renderD*` 描述符向 `libva` 查询真实硬件 VLD 解码能力并初始化 `libgbm`；解码帧经 `VA-API VPP` 写入 `libgbm` 分配的扫描输出缓冲（`GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR`，以 `DRM_PRIME_2` 导入；导入被拒时回退至 VA 自管表面，该 `libgbm` 路径已在 Intel xe 上实测），并通过非阻塞 `DRM_IOCTL_MODE_PAGE_FLIP` 零拷贝直出（驱动拒绝翻页时记录日志并回退至 `SETCRTC`）。`hello.videoCaps` 精确声明硬件支持的档案（`h264`、具备 `VAProfileHEVCMain` VLD 时报 `hevc420`、仅当真正具备 `VAProfileHEVCMain444` VLD 时才报 `hevc444` 与旧字段 `hevc`），避免没有 4:4:4 硬解的显卡误入慢速 4:4:4 软件解码。运行在 `nouveau`、`nvidia-drm`、`simpledrm` 或无 VA-API 的虚拟机时，自动回退至沙箱 CPU 解码、FFmpeg `libswscale`（`SWS_BILINEAR | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND`）、`MADV_HUGEPAGE` 只读 `memfd` 传递与双缓冲 `DRM_IOCTL_MODE_PAGE_FLIP` 扫描输出。
 - 在系统安装、组件安装及同步更新期间，`locachy-pkg` 会自动扫描 `/sys/class/drm` 与 PCI 显示设备，为本机硬件自动补全匹配的 Vulkan 与 VA-API 驱动（Intel Gen8+ 自动安装 `intel-media-driver`，Gen4–7.5 安装 `libva-intel-driver`，AMD/Nouveau 安装 `mesa`，专有 NVIDIA 安装 `libva-nvidia-driver`，并在双显卡 Optimus / MX 笔记本上按实际驱动各自匹配）。
-- 可在 **设置 → 输入和输出 → Extended display video**（`rc.conf` 的 `extdisplay_decode`：`"auto"` / `"hw"` / `"sw"`）中切换：自动选择硬件支持的最高编解码、优先硬件解码，或仅使用纯 CPU 沙箱解码。
+- 可在 **设置 → 输入和输出 → Extended display video**（`rc.conf` 的 `extdisplay_decode`：`"auto"` / `"hw"` / `"sw"`）中选择解码方式。`"auto"`：VA-API 能硬解任一编码时只声明硬件解码的编码（只有一个输出时才用 GPU 解码，以便直接扫描输出其 dma-buf），否则声明软件 H.264 与 HEVC 4:2:0。`"hw"`：只用硬件解码，不论输出数量；只声明 VA-API 实际能解的编码，没有可用的渲染节点或 VA-API 既不能解 H.264 也不能解 HEVC 时拒绝本次会话，并在配对界面说明原因。`"sw"`：只在沙箱内用 CPU 解码。
 
 在 macOS 上通过 `niuyuanzhao/locachy` Homebrew tap 安装并启动后台发送端服务：
 
@@ -53,7 +53,8 @@ Thunderbolt/USB4 网络支持线缆直连，或经过兼容的雷电／USB4 Hub�
 - 活动扩展屏获得焦点期间，本机键盘全局动作（回首页、全局搜索、锁屏、`Ctrl+Alt+Del`）与三指首页/切换手势均被屏蔽（`base_session_hold`）；物理电源键与合盖开关仍由进程 1 带外处理。
 - 合盖会强制退出 `extdisplay`（在挂起前先结束解码工作进程并归还雷电接口租约，不再自动重连），锁屏策略取合盖与拔线退出既有规则的并集。
 - 扩展屏活动期间不触发空闲自动锁屏；若本机空闲已达锁屏时长，在拔出线缆或退出会话后立即锁屏。
-- 拔出线缆或发送端重启后，会话结束且 `extdisplay` 回到等待状态，线缆重新接入时自动重新连接，无需重启或重新打开；等待界面下 `Esc` 取消配对、`Super+Esc` 返回首页、`Ctrl+Q` 退出。
+- 拔出线缆或发送端重启后，会话结束且 `extdisplay` 回到等待状态，线缆重新接入时自动重新连接，无需重启或重新打开。配对界面显示上次会话结束的原因，直到下一次会话开始或按下 `Enter`、`F5`；若该原因不会因重试同一链路而改变（没有解码器、所选的纯硬件解码不可用），自动配对会等待 `Enter`、`F5` 或链路变化。等待界面下 `Esc` 取消配对、`Super+Esc` 返回首页、`Ctrl+Q` 退出。
+- `extdisplay` 打开期间，若一次尝试结束（取消、超时、握手失败、会话关闭）时线缆仍有载波，接口留在其会话网络命名空间中供下一次尝试使用；退出 `extdisplay`、拔出线缆或租用在准备阶段失败时，接口回到 `locachy-net`。防火墙为雷电链路开放的端口取自 `extdisplay-broker --print-port` 的输出，与监听端口是同一处定义。broker 对每个拒绝标明类别：`error retry TEXT` 表示前端可在短时间内自行重试（上次租用尚未结束、链路尚未就绪），`error TEXT` 表示最终拒绝，原样显示。
 - `extdisplay` 打开期间，其 broker 让雷电／USB4 主控制器不进入自动休眠（`power/control` 设为 `on`），避免控制器休眠时漏掉线缆重插事件；退出时恢复为 `auto`。`extdisplay` 关闭时不保持任何控制器唤醒。Type-C 设备接入时（`90-locachy-network.rules`），若后台雷电模式开启（`extdisplay_tb_shared="1"`，或 `service_compute` 且 `compute_bind_tb="1"`），`network-client --wake-tb` 会通过 sysfs 属性对主控制器做一次只读唤醒，从不写入 `power/control`。
 
 ## 测试

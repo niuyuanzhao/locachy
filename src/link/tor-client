@@ -26,70 +26,49 @@
 #   tor-client --status                  what Tor does, in one line (settings)
 set -u
 
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "tor-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
 STATE=${LOCACHY_TOR_STATE:-/var/lib/locachy/tor}
 RUN=${LOCACHY_TOR_RUN:-/run/locachy/tor}
 DATA=${LOCACHY_TOR_DATA:-/var/lib/tor}
-RC=${LOCACHY_TOR_RC:-/etc/locachy/rc.conf}
 TOR=${LOCACHY_TOR:-/usr/bin/tor}
 LYREBIRD=${LOCACHY_LYREBIRD:-/usr/bin/lyrebird}
 ENFORCE=${LOCACHY_TOR_ENFORCE:-/usr/local/lib/locachy/tor-enforce}
-export LOCACHY_TOR_NETNS=${LOCACHY_TOR_NETNS:-locachy-net} LOCACHY_TOR_USER=${LOCACHY_TOR_USER:-tor}
+export LOCACHY_TOR_NETNS=${LOCACHY_TOR_NETNS:-$LOCACHY_NETNS_DEFAULT} LOCACHY_TOR_USER=${LOCACHY_TOR_USER:-tor}
 NS=$LOCACHY_TOR_NETNS
 USER_=$LOCACHY_TOR_USER
-# What tor-enforce sends where, the SocksPort it lets through, and mihomo's
-# port for Tor (clash-client).
-TRANS=127.0.0.1:9040
-DNS=127.0.0.1:5353
-SOCKS=127.0.0.1:9050
-MIHOMO_TOR=127.0.0.1:7891
+# Shared port numbers from locachy_rc.sh (matching tor-enforce and clash-client).
+TRANS=127.0.0.1:$LOCACHY_TOR_TRANS_PORT
+DNS=127.0.0.1:$LOCACHY_TOR_DNS_PORT
+SOCKS=127.0.0.1:$LOCACHY_TOR_SOCKS_PORT
+MIHOMO_TOR=127.0.0.1:$LOCACHY_CLASH_TOR_PORT
 
+# The network layers in rc.conf (rc_tor_on, rc_clash_on, rc_tor_front,
+# rc_clash_mode). When they cannot be read (said), what was read last stays:
+# nothing is started or ended on a failed read.
+rc_tor_on=0 rc_clash_on=0 rc_tor_front=none rc_clash_mode=tun
 read_rc_state() {
-    local line val
-    rc_tor_on=0
-    rc_clash_on=0
-    rc_tor_front=none
-    [ -r "$RC" ] || return 0
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line#"${line%%[![:space:]]*}"}
-        case $line in
-        service_tor=*)
-            rc_tor_on=1
-            ;;
-        service_clash=*)
-            rc_clash_on=1
-            ;;
-        tor_front=\"*\"*)
-            val=${line#tor_front=\"}
-            val=${val%%\"*}
-            case $val in mihomo | bridges) rc_tor_front=$val ;; *) rc_tor_front=none ;; esac
-            ;;
-        esac
-    done <"$RC"
+    locachy_read_network_rc || :
 }
 
 on() {
-    local rc_tor_on rc_clash_on rc_tor_front
+    local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
     read_rc_state
     [ "$rc_tor_on" = 1 ]
 }
 
-rc_value() {
-    local line val found=
-    [ -r "$RC" ] || return 0
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line#"${line%%[![:space:]]*}"}
-        case $line in
-        "$1=\""*\"*)
-            val=${line#"$1=\""}
-            found=${val%%\"*}
-            ;;
-        esac
-    done <"$RC"
-    [ -z "$found" ] || printf '%s\n' "$found"
-}
-
 front() {
-    local rc_tor_on rc_clash_on rc_tor_front
+    local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
     read_rc_state
     echo "$rc_tor_front"
 }
@@ -186,8 +165,7 @@ case "${1:-}" in
     ;;
 esac
 
-NETWORK=${LOCACHY_NETWORK_HELPER:-$(dirname "$0")/locachy_network.py}
-export LOCACHY_NETWORK_RC=${LOCACHY_NETWORK_RC:-$RC}
+NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
 export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
 POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
 policy() { python3 "$NETWORK" "$@"; }
@@ -258,7 +236,7 @@ bridges_changed() {
 
 # What it waits for, saying so (RUN/state): tor, its front, locachy-net.
 ready() {
-    local rc_tor_on rc_clash_on rc_tor_front
+    local rc_tor_on=$rc_tor_on rc_clash_on=$rc_clash_on rc_tor_front=$rc_tor_front rc_clash_mode=$rc_clash_mode
     read_rc_state
     if [ ! -x "$TOR" ] || ! id -u "$USER_" >/dev/null 2>&1; then
         echo "waiting for tor to be installed"
@@ -332,6 +310,7 @@ exec 7< <(exec ip netns exec "$NS" setpriv --pdeathsig KILL -- ip -4 -o monitor 
 route_mon_pid=$!
 route_mon_open=1
 seen=$(routes)
+lan_dirty=0
 while kill -0 "$pid" 2>/dev/null; do
     route_event=0
     if [ "$route_mon_open" = 1 ]; then
@@ -360,11 +339,18 @@ while kill -0 "$pid" 2>/dev/null; do
         pid=
         exit 0
     fi
-    if [ "$route_event" = 1 ]; then
+    if [ "$route_event" = 1 ] || [ "$lan_dirty" = 1 ]; then
         now=$(routes)
-        if [ "$now" != "$seen" ]; then
-            seen=$now
-            "$ENFORCE" lan
+        if [ "$now" != "$seen" ] || [ "$lan_dirty" = 1 ]; then
+            # The light refresh under policy.lock: only Tor's set of local
+            # networks, never a whole-policy transition (locachy_network.py lan).
+            if policy lan; then
+                seen=$now
+                lan_dirty=0
+            else
+                lan_dirty=1
+                echo "tor-client: failed to refresh LAN nftables rules; will retry" >&2
+            fi
         fi
     fi
 done

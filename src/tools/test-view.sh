@@ -13,28 +13,30 @@ chmod 755 "$b"
 trap 'rm -rf "$b"' EXIT
 cd "$src"
 
-FT_CFLAGS="-DCONFIG_FREETYPE $(pkg-config --cflags freetype2 fontconfig)"
-NM_CFLAGS="-DCONFIG_NETWORKMANAGER $(pkg-config --cflags libnm)"
-INPUT_CFLAGS="-DCONFIG_LIBINPUT $(pkg-config --cflags libinput)"
-LIBS="$(pkg-config --libs freetype2 fontconfig) $(pkg-config --libs libnm) $(pkg-config --libs libinput) -lm"
-GCC="gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/base/include -I$src/base $FT_CFLAGS $NM_CFLAGS $INPUT_CFLAGS"
+# The base library (tools/base-library.sh), as make.sh links every program.
+. "$src/tools/base-library.sh"
+base_for_tests "$b/base-lib"
+GCC="gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
+# The input method's programs: Rime before the shared libraries (make.sh's LIB_IME).
+IME_LINK="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
+# A program that also opens as a window: its data device and the theme's watch.
+WIN="$HOOK_THEME"
+[ -z "$BASE_WAYLAND" ] || WIN="$HOOK_THEME_WATCH $HOOK_WIN"
 
-# The program itself, linked as make.sh links the others (a build check).
-for f in base/*.c; do
-    [ "$(basename "$f")" = ime.c ] && continue
-    $GCC -c -o "$b/glibc-base-$(basename "$f" .c).o" "$f"
-done
-$GCC -o "$b/view" progs/view.c progs/view-layout.c progs/files.c progs/view-client.c "$b"/glibc-base-*.o $LIBS
+# The program itself, as make.sh builds it (a build check).
+$GCC $IME_CFLAGS -o "$b/view" progs/view.c progs/view-layout.c progs/view-client.c progs/files.c \
+    $WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN $IME_LINK
 echo "PASS view builds with -Werror"
 
-# view-render, as its own tests build it, where uid 1000 can run it.
-gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE progs/view-render.c progs/view-image.c -o "$b/view-render" \
-    $(pkg-config --cflags --libs libspectre libheif libjxl libwebp libwebpdemux libarchive ddjvuapi MagickWand libraw) \
-    -lmupdf -lchm -lm
+# view-render, as make.sh builds it, where uid 1000 can run it.
+VIEW_PKGS="libspectre libheif libjxl libwebp libwebpdemux libarchive ddjvuapi MagickWand libraw"
+$GCC $(pkg-config --cflags $VIEW_PKGS) -o "$b/view-render" progs/view-render.c progs/view-image.c \
+    $BASE_TEST_LINK $(pkg-config --libs $VIEW_PKGS) -lmupdf -lchm
 sh tools/make-view-samples.sh "$b/samples" >/dev/null
 # The PDF fixtures of test-view-pdf (forms, an encrypted copy, a signature
 # placeholder) and, with OpenSSL, the generated CMS-signed copy.
-gcc -std=c11 -O2 -Wall -Wextra -Werror progs/view-pdf.c tools/test-view-pdf.c -o "$b/test-view-pdf" -lmupdf -lm
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"$src/base/include" progs/view-pdf.c tools/test-view-pdf.c \
+    $BASE_TEST_LINK -lmupdf -o "$b/test-view-pdf"
 mkdir -p "$b/pdf"
 "$b/test-view-pdf" fixture "$b/pdf"
 if command -v python3 >/dev/null && command -v openssl >/dev/null; then
@@ -52,17 +54,17 @@ for mode in normal sanitizer; do
         flags="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
         run_env="ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1"
     fi
-    gcc $flags -Wall -Wextra -Werror -D_GNU_SOURCE -Iprogs -o "$b/test-view-layout-$mode" \
-        tools/test-view-layout.c progs/view-layout.c -lm
+    gcc $flags -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -Iprogs -o "$b/test-view-layout-$mode" \
+        tools/test-view-layout.c progs/view-layout.c $BASE_TEST_LINK
     if env $run_env "$b/test-view-layout-$mode"; then
         echo "PASS test-view-layout ($mode)"
     else
         echo "FAIL test-view-layout ($mode)"
         status=1
     fi
-    gcc $flags -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -Iprogs \
+    gcc $flags -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS -I"$src/base/include" -I"$src/base" -Iprogs \
         -DVIEW_RENDER_TEST_PATH="\"$b/view-render\"" -o "$b/test-view-$mode" \
-        tools/test-view.c progs/view-layout.c progs/view-client.c base/ui.c base/key-action.c base/help.c -lm
+        tools/test-view.c progs/view-layout.c progs/view-client.c $BASE_TEST_LINK
     if env $run_env "$b/test-view-$mode" "$b/samples" "$b/work-$mode" "$b/pdf"; then
         echo "PASS test-view ($mode)"
     else
@@ -73,12 +75,17 @@ done
 
 # Exercise the same handle() path with the real Rime engine, not a commit
 # stub. Its schema/user data are this disposable development root's only.
-if pkg-config --exists rime; then
-    lua=$(ldd /usr/lib/rime-plugins/librime-lua.so 2>/dev/null | sed -n 's/^[[:space:]]*\(liblua[^ ]*\) => .*/\1/p' | head -n 1)
-    gcc -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -DCONFIG_IME -I"$src/base/include" -I"$src/base" -Iprogs \
+if [ -n "$IME_CFLAGS" ] && [ -e /etc/locachy/rc.conf ]; then
+    echo "SKIP real Rime IME: the base library's rc_read reads this root's /etc/locachy/rc.conf; test-view.c's own startup file cannot replace it"
+elif [ -n "$IME_CFLAGS" ]; then
+    # The state file's locked writer is the library's conf_transaction, in
+    # rc.c with rc_read: the input method reads this root's rc.conf (it has
+    # none) with the library's rc_read, so test-view.c's own, kept for its
+    # CONFIG_IME build, is renamed out of the way.
+    gcc -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS $IME_CFLAGS -Drc_read=test_view_rc_read \
+        -I"$src/base/include" -I"$src/base" -Iprogs \
         -DVIEW_RENDER_TEST_PATH="\"$b/view-render\"" -o "$b/test-view-ime" \
-        tools/test-view.c progs/view-layout.c progs/view-client.c base/ui.c base/key-action.c base/help.c base/ime.c \
-        $(pkg-config --cflags --libs rime) ${lua:+-Wl,--push-state,--no-as-needed -l:$lua -Wl,--pop-state} -lm
+        tools/test-view.c progs/view-layout.c progs/view-client.c $IME_LINK
     if "$b/test-view-ime" "$b/samples" "$b/work-ime" "$b/pdf"; then
         echo "PASS test-view (real Rime IME)"
     else

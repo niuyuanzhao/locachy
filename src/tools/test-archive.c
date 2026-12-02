@@ -5,7 +5,7 @@
  * extraction dialog and defaults, adding, removing, testing, finding, a new
  * encrypted zip and its password, and the file manager's batch actions.
  *   test-archive DIR   (DIR: a new directory; run as a user, not root)
- * Build with base/ui.c, base/key-action.c and -DARCHIVE_WORKER_TEST_PATH='"WORKER"'
+ * Build with base/ui.c, base/text.c, base/sandbox.c, base/key-action.c and -DARCHIVE_WORKER_TEST_PATH='"WORKER"'
  * (test-interaction-regressions.sh, with the worker it builds).
  */
 #define main archive_main
@@ -22,6 +22,14 @@ static const int *script;
 static int step, mods;
 static char dir[256], picked[PATH_MAX], opened_with[PATH_MAX], opened[PATH_MAX];
 static struct pointer_event mouse;
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
+void screen_cursor(int shape) { (void)shape; }
+void key_close_kept(void) {}
 
 void say(const char *fmt, ...) { (void)fmt; }
 int screen_open(const char *font) { (void)font; return 1; }

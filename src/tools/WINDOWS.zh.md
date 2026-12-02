@@ -68,7 +68,7 @@ settings、packages、firmware、混音器、bluetooth 和 network 各只有一�
 - 交给容器的文件发往顶栏的打开 socket（`/run/locachy/open/socket`，`with NAME TARGET`，即 xdg-open 的协议）。顶栏和 files 都把容器限制在共享文件夹内；
 - 文件夹在窗口内浏览；
 - 其他直连程序（admin）被拒绝，并提示它们只能从 home 打开；
-- 留给 home 的请求（`/run/locachy/files-request`、`open-request`）仍归 home 处理。
+- 留给 home 的请求（`/run/locachy/open-request`）仍归 home 处理。
 
 ## 复制
 

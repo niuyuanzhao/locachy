@@ -14,40 +14,33 @@ Confirm firmware changes with a second Enter. `locachy-gpu-graphics status --jso
 
 ## 0. NVIDIA DKMS Driver Management (`locachy-nvidia`)
 
-LOCachy manages NVIDIA drivers strictly through **DKMS** (never prebuilt kernel-flavor module packages), ordered `auto` → `open` → `580xx` → `off` to match Arch Wiki guidance and LOCachy's multi-kernel selector (`locachy-pkg kernel select`):
+LOCachy manages NVIDIA drivers strictly through **DKMS** (never prebuilt kernel-flavor module packages), in coordination with its multi-kernel selector (`locachy-pkg kernel select`):
 
-- **`auto`**: reads PCI sysfs (`/sys/bus/pci/devices/*/vendor`, `device`, `class`) and resolves NVIDIA (`10de`) device descriptions from `/usr/share/hwdata/pci.ids` (falling back to `lspci -nn -d 10de:`), classifies each GPU against the Arch Wiki NVIDIA family table, installs the recommended branch's DKMS + utils packages (if the recommended branch is missing from the enabled repositories, the next supported branch is used and the fallback is printed), and records `nvidia_driver="auto"` in `rc.conf`.
-- **`open`** (new, Arch Wiki default for Turing RTX 20+ / Ampere / Ada / Blackwell+): `nvidia-open-dkms` + `nvidia-utils` + `dkms` + active kernel headers. Open kernel modules always run with GSP-RM firmware.
-- **`580xx`** (legacy / GSP-off fallback: Maxwell / Pascal / Volta, or a manual fallback for Turing / Ampere / Ada laptops where GSP-RM fails, with GSP firmware off via `NVreg_EnableGpuFirmware=0`): `nvidia-580xx-dkms` + `nvidia-580xx-utils` + `dkms` + active kernel headers. Note that `cachyos/nvidia-580xx-utils` depends on `lib32-nvidia-580xx-utils` from `[multilib]`; `locachy-nvidia` verifies `[multilib]` is enabled before modifying an installed driver.
-- **`off`**: removes installed NVIDIA driver packages, clears manifest leaves, removes `/etc/modprobe.d/40-locachy-nvidia.conf`, and rebuilds the UKI.
+- **Repository candidates**: reads the enabled package repositories and discovers every complete NVIDIA DKMS + user-space `utils` package pair. The candidate set is dynamic and is not limited to `open`, `580xx`, or any other named branch. A pair is not a candidate until both packages for the same branch and driver version are available.
+- **`auto`**: tries open modules before proprietary ones, newest first within each group. A branch must support every detected NVIDIA GPU. An unavailable compatibility list stops selection rather than silently skipping to a lower-priority branch. On success it records `nvidia_driver="auto"` in `rc.conf`.
+- **Selected branch**: installs that branch's complete DKMS + `utils` pair, `dkms`, and active kernel headers.
+- **`off`**: removes installed NVIDIA driver packages, clears manifest leaves, removes `/etc/modprobe.d/40-locachy-nvidia.conf`, and rebuilds the UKI. Removal does not require compatibility data.
 
-### Automatic PCI family-to-branch mapping (Arch Wiki table)
+### Compatibility checks for exact driver versions
 
-| GPU family (codename in `pci.ids`) | Supported branches | `auto` recommendation | Notes |
-| --- | --- | --- | --- |
-| Blackwell / Hopper (`GB*`, `GH*`) and newer | `open` | `open` | `580xx` does not support Blackwell; manual `set 580xx` is refused unless `--force` is passed. |
-| Ada Lovelace (`AD*`), Ampere (`GA*`), Turing (`TU*`) | `open`, `580xx` | `open` (desktop and laptop; still `open` when `gpu_unlock_targets` is active) | Ampere laptop GPUs (`GA*M`, mobile/laptop name, or laptop DMI chassis) get the Arch Wiki note: on some Ampere laptops GSP-RM causes complete failure; if this machine is affected, switch manually to `580xx` with GSP off. |
-| Volta (`GV*`), Pascal (`GP*`), Maxwell (`GM*`) | `580xx` | `580xx` | Pre-Turing GPUs lack GSP; manual `set open` is refused unless `--force` is passed. |
-| Kepler (`GK*`), Fermi (`GF*`), Tesla (`G8*`/`G9*`/`GT2*`), Curie (`G7*`/`NV4*`) | none | `off` (refused by `set auto`) | Unsupported by `open` and `580xx`; use `nouveau` or AUR `470xx`/`390xx`. |
-| Unknown NVIDIA PCI ID (unlisted future card) | `open`, `580xx` | `open` | Treated as a newer card until `pci.ids` adds its entry. |
+`locachy-nvidia` reads PCI IDs from sysfs. For releases that ship both module types, it verifies the SHA-256 of the exact NVIDIA release archive and reads its support JSON without running the installer. It also reads the release's module documentation when an older JSON format does not record proprietary GSP support. For releases that ship only proprietary modules, it uses the current-device table in the same release's `supportedchips.html`. A full subsystem match takes precedence over the old subsystem-device-only format and the generic device entry. Product names and chip codenames are display information, not compatibility evidence.
 
-When multiple NVIDIA GPUs are present, `locachy-nvidia` intersects their supported branches: if every GPU supports `open` and `580xx`, the single-GPU rules apply; if only one branch supports all GPUs, that branch is recommended; if one requires `open` while another requires `580xx` (or is legacy/unsupported), `status` reports the conflict and `set auto` refuses cleanly.
+`status` can report the installed driver offline without fetching support data. When the exact-version data is unavailable locally, compatibility that cannot be checked remains unverified. Applying a driver choice can retrieve official NVIDIA support data for that same version. If the required data is unavailable, or no branch can be confirmed for every GPU in `auto`, the tool gives the reason and stops before changing packages. It does not guess a branch for an unrecognized PCI ID or substitute a list from a different driver version.
 
 Settings exposes two rows at the top of **Input & Output → NVIDIA GPU**:
 
-- **NVIDIA driver (DKMS)** (`nvidia_driver="auto"|"open"|"580xx"|"off"`): picker row (`Enter` → `Left`/`Right` → `Enter` applies via `gpu-driver-set`), showing detected GPU family and recommended branch from `locachy-nvidia status --tsv`.
-- **NVIDIA GSP firmware** (`nvidia_gsp="auto"|"off"|"on"`): applies to `580xx` via `gpu-driver-gsp`. `auto` writes `options nvidia NVreg_EnableGpuFirmware=0` whenever `gpu_unlock_targets` is active; `off` forces it off; `on` forces GSP on. `open` requires GSP-RM, so `locachy-nvidia` leaves GSP enabled on `open`; when `gpu-unlock` is also active, `status` shows an informational note (GSP-RM does not block `gpu-unlock`, and branch 615+ restored probe-time init after the 595 `NVreg_GpuInitOnProbe` regression, per `Zagitta/gpu-unlock` #135 — on an affected 595 build or on unstable GSP hardware, set `NVreg_GpuInitOnProbe=1` or switch manually to `580xx`).
+- **NVIDIA driver (DKMS)** (`nvidia_driver="auto"|BRANCH|"off"`): press `Enter`, use `Left`/`Right` to change the selection, and press `Enter` again to apply via `gpu-driver-set`. `BRANCH` is one of the complete candidates discovered from enabled repositories.
+- **NVIDIA GSP firmware** (`nvidia_gsp="auto"|"off"|"on"`): applies through `gpu-driver-gsp`. `auto` leaves the driver's default; where adjustable, `off` writes `options nvidia NVreg_EnableGpuFirmware=0` and `on` forces GSP on. Open kernel modules require GSP-RM, so GSP remains enabled with them.
 
 CLI interface:
 
 ```sh
 locachy-nvidia status [--json | --tsv]
-locachy-nvidia set auto|open|580xx|off [--force]
+locachy-nvidia set auto|BRANCH|off [--force]
 locachy-nvidia gsp auto|off|on
-locachy-nvidia sync-dropin
 ```
 
-Manual overrides (`set open` on Maxwell/Pascal/Volta or `set 580xx` on Blackwell) are refused before touching packages unless `--force` is given. Switching between `open` and `580xx` replaces conflicting packages atomically (`pacman -S --needed --noconfirm --ask 4`), updates `/etc/locachy/packages` (and `locachy-pkg`'s Vulkan detection recognizes `nvidia-580xx-utils` as well as `nvidia-utils`), writes `/etc/modprobe.d/40-locachy-nvidia.conf` (`blacklist nouveau`, `options nouveau modeset=0`, `options nvidia-drm modeset=1`, `softdep nvidia post: nvidia-uvm`, and optional `NVreg_EnableGpuFirmware`), refreshes `nvidia-powerd` when enabled, and rebuilds the UKI. `locachy-gpu-unlock` calls `locachy-nvidia sync-dropin` automatically whenever `gpu-unlock` is installed, toggled, or removed.
+An explicit `set BRANCH` requires confirmed compatibility unless `--force` is given to bypass that check. `--force` does not make an unverified driver compatible or make `auto` guess a branch. Switching candidates resolves dependencies and replaces conflicting packages in a single pacman transaction without importing signing keys. After checking the installed versions, it updates `/etc/locachy/packages`, writes `/etc/modprobe.d/40-locachy-nvidia.conf` (`blacklist nouveau`, `options nouveau modeset=0`, `options nvidia-drm modeset=1`, `softdep nvidia post: nvidia-uvm`, and any feature data required by the selected candidate), refreshes `nvidia-powerd` when enabled, and rebuilds the UKI. It uses the selected candidate's package metadata and exact-version feature data; it does not assume a fixed branch or package name.
 
 ## 1. Pre-driver NVIDIA GPU Unlock (`locachy-gpu-unlock`)
 
@@ -62,11 +55,11 @@ locachy-gpu-unlock remove
 
 How it works:
 
-1. **Upstream tracking and minimal PCI ID overlay**: Upstream source metadata lives in `/usr/local/share/locachy/gpu-unlock/upstream.json`. On `install`, `locachy-gpu-unlock` clones the upstream repository through `locachy-net` (when active), idempotently inserts any missing PCI IDs listed in `extra_pci_ids` (such as `GA103(0x2460)` for RTX 3080 Ti Laptop) into `kernel/gpu_unlock/recipes.c`, and runs `makepkg` as an unprivileged build user (`locachy-builder` / `builder` / `nobody`) via `setpriv`. Upstream's own `PKGBUILD` downloads the pinned NVIDIA firmware inputs and verifies their SHA-256 checksums.
-2. **Package manifest and DKMS**: `locachy-gpu-unlock` ensures kernel headers and build dependencies (`dkms`, `git`, `python`, `zstd`, `openssl`) are installed via `locachy-pkg`, installs `gpu-unlock-dkms` and `gpu-unlock-firmware`, and records both names in `/etc/locachy/packages`.
+1. **A recipe, built like every local package**: `pkgbuilds/gpu-unlock` (`upstream.json`, provider `git`: the upstream repository, its branch, its packages) is the recipe. On `install`, `locachy-gpu-unlock` has `locachy_upstream` fetch the upstream recipe files at one commit through `locachy-net` (nothing is checked out or run on the host), makes that candidate the effective recipe, and runs `locachy-build -i --local gpu-unlock`: the disposable build root, the build user and the build record of every local package. The recipe's `adapter.sh` sources upstream's `PKGBUILD` with its first source pinned to that commit, and its `prepare()` inserts the PCI IDs of the patch input `extra-pci-ids.tsv` (such as `GA103(0x2460)` for RTX 3080 Ti Laptop) that upstream's `kernel/gpu_unlock/recipes.c` does not list yet, once. Upstream's own `PKGBUILD` downloads the pinned NVIDIA firmware inputs and verifies their SHA-256 checksums.
+2. **Package manifest and DKMS**: `locachy-gpu-unlock` has the selected kernel's headers declared and installed via `locachy-pkg` (the build dependencies are the recipe's, installed in the disposable build root only), and records the recipe's packages `gpu-unlock-dkms` and `gpu-unlock-firmware` in `/etc/locachy/packages` with the shared locked manifest editor.
 3. **Native boot ordering without modifying initramfs**: LOCachy does not bundle `nvidia` into the initramfs. After `switch_root`, process 1 calls `modules_start()` (`src/base/modload.c`), which loads `/etc/modules-load.d/*.conf` strictly before PCI `coldplug()` loads `nvidia`, and also honors `softdep` rules in `/etc/modprobe.d/`. `locachy-gpu-unlock` writes:
    - `/etc/modules-load.d/50-locachy-gpu-unlock.conf` (`gpu_unlock`)
-   - `/etc/modprobe.d/50-locachy-gpu-unlock.conf` (`softdep nvidia pre: gpu_unlock` and `options nvidia NVreg_DynamicPowerManagement=0x00`, keeping the dGPU powered so RTD3 power-off does not reset unlocked speed selectors)
+   - `/etc/modprobe.d/50-locachy-gpu-unlock.conf` (`softdep nvidia pre: gpu_unlock` and `options nvidia NVreg_DynamicPowerManagement=0x00`, keeping the dGPU powered so RTD3 power-off does not reset unlocked speed selectors; modload merges these options with `locachy-nvidia`'s drop-in, so neither tool names the other)
    - `gpu_unlock_targets="..."` in `/etc/locachy/rc.conf`
 4. **UKI kernel command line**: `locachy-boot` reads layered `gpu_unlock_targets` (`all` or comma-separated `DDDD:BB:DD.F` PCI BDFs) and appends `gpu_unlock.targets=...` to the unified kernel image command line, then rebuilds the boot image.
 5. **Removal**: Pressing `Delete` twice on the Settings row (or running `locachy-gpu-unlock remove`) removes the drop-in files, clears `gpu_unlock_targets`, removes the packages and manifest entries, and rebuilds the UKI.
@@ -77,37 +70,78 @@ Driver compatibility note: upstream reports (`Zagitta/gpu-unlock` #135) show tha
 
 ## 2. Machine GPU Power Profiles (`locachy-gpu-power`)
 
-Machine-specific discrete GPU power controls are declared in machine profiles under `src/machines/` (installed to `/usr/local/share/locachy/machines/`), alongside display card defaults and `boot_cmdline`.
+Machine-specific discrete GPU power control is data in the machine profile, alongside display card defaults and `boot_cmdline`: `src/machines/PROFILE.conf`, installed to `/usr/local/share/locachy/machines/` and layered under `/etc/locachy/rc.conf` (a non-empty `rc.conf` value overrides the profile's). `locachy-gpu-power` names no machine, driver or module; everything comes from the profile and from the driver package's own `dkms.conf`.
 
-### HP OMEN 17-ck1xxx (`hp-omen-17-ck1.conf`)
+### Profile Keys
+
+| Key | Meaning |
+|---|---|
+| `gpu_power_method="module"` | The only method: an out-of-tree kernel module whose parameters select the power mode. Unset: the machine has no GPU power control. Any other value is an error. |
+| `gpu_power_driver="PKG"` | The module's driver package, the directory `machines/PKG/`. |
+| `gpu_power_modes="A B ..."` | The modes the machine offers, in order. Names: `a-z`, `0-9` and `_`, starting with a letter, at most 32 characters, never `auto`. `auto` is always offered in addition. |
+| `gpu_power_params_MODE="k=v ..."` | The module parameters of each mode (required). Each token is `name=value`: the name a C identifier, the value only letters, digits and `_ . , : + -`; a name given twice is refused. |
+| `gpu_power_label_MODE="..."` | Optional English description of a mode: printable ASCII, at most 80 characters. Settings shows it next to the mode name as it is (machine data like `description=`, not translated). |
+| `gpu_power_auto="performance=A balanced=B power=C ac=B battery=C"` | What `auto` resolves to: the mode mapped to the current `power_profile` (`performance`, `balanced`, `power`), otherwise the one for AC or battery. `ac=` and `battery=` are required; every target must be one of `gpu_power_modes`. |
+
+`gpu_power_mode` (the default mode) and `nvidia_powerd` are ordinary layered keys a profile may set too. A profile that breaks any of these rules is refused with a clear error: `status` reports it in `error`, and `apply` fails before changing anything.
+
+### Driver Packages
+
+Every subdirectory `src/machines/PKG/` is an out-of-tree kernel module in standard DKMS form: a `dkms.conf` with `PACKAGE_NAME`, `PACKAGE_VERSION` and `BUILT_MODULE_NAME[0]`, plus its sources. `make.sh` installs every `machines/*.conf` and every `machines/*/` directory that has a `dkms.conf` (folders 755, regular files 644; symlinks and other kinds are left out); a subdirectory without `dkms.conf` is reported and skipped.
+
+`locachy-gpu-power` reads only those three keys, with a strict reader: one `KEY="value"` or `KEY=value` line each with a plain value; `dkms.conf` is never sourced as shell. When `apply` succeeds it records the applied module and package in `/var/lib/locachy/gpu-power.json` through the shared locked writer (`locachy_config.py`). An unreadable or malformed record is reported as an error, never guessed. `apply`:
+
+1. if a previously applied module is recorded and differs from the new profile's module, unloads it with `rmmod` when it is still loaded (`/sys/module/MODULE` exists, with `-` as `_`, as the kernel names it), logging the unload and recording it for `status`. If `rmmod` fails (for instance because the module is in use), `apply` reports why, leaves the record intact (with `unload_error`) so the next `apply` or `remove` retries, and stops before touching the new driver. The older package's DKMS registration and `/usr/src` copy stay in place (`make.sh` installs every driver package);
+2. copies the package (regular files only, no symlinks) to `/usr/src/PACKAGE_NAME-PACKAGE_VERSION`, installs the active kernel's headers and `dkms` through `locachy-pkg` when needed, and runs `dkms add`/`build`/`install` unless that version is already installed for the running kernel;
+3. writes `/etc/modules-load.d/50-locachy-PACKAGE_NAME.conf` (the module name) and `/etc/modprobe.d/50-locachy-PACKAGE_NAME.conf` (`options MODULE PARAMS` of the effective mode), both starting with the line `# Managed by locachy-gpu-power`, and removes any other drop-in carrying that line, so a previous profile's driver does not load at the next start;
+4. changes the running module: `modprobe -r MODULE` when `/sys/module/MODULE` exists (loading a loaded module keeps its old parameters), then `modprobe MODULE PARAMS`, and records the applied module and package in `/var/lib/locachy/gpu-power.json`;
+5. syncs `service_nvidia_powerd` with `nvidia_powerd`.
+
+On a machine without `gpu_power_method`, `apply` unloads any previously applied module that is still loaded (leaving the record to retry if `rmmod` fails), removes the managed drop-ins and syncs `nvidia-powerd`; `apply MODE` is refused there.
+
+`remove` deletes every managed drop-in and disables `service_nvidia_powerd` (`nvidia_powerd="0"`), unloads any previously applied module recorded in `/var/lib/locachy/gpu-power.json` with `rmmod` (keeping the record on failure so a later call retries), then unloads the current profile driver's module if still loaded and removes its DKMS registration and `/usr/src` copy; when that driver cannot be read (say its `dkms.conf` is missing), the first part is done and the error is reported. An older package's DKMS registration and `/usr/src` copy stay in place, while its drop-ins are removed and its module is unloaded.
+
+### Adding a Machine
+
+Write `machines/PROFILE.conf` with the keys above (besides `description=`, `brand=` and its other hardware defaults). If its GPU power control needs a module of its own, add `machines/PKG/` in DKMS form and name it in `gpu_power_driver`. No code changes: Settings, `locachy-gpu-power` and `make.sh` take both from there.
+
+### Example: HP OMEN 17-ck1xxx (`hp-omen-17-ck1.conf`)
 
 Board `8A1A` (Intel i9-12900HX + NVIDIA RTX 3080 Ti Laptop):
 
 - `display_card="xe"`, `extdisplay_card="xe"` — keeps the direct framebuffer and extended display on the Intel iGPU without waking the dGPU.
-- `boot_cmdline="nouveau.modeset=0 nvidia_drm.modeset=1 i915.force_probe=!4688 xe.force_probe=4688"` — hands PCI ID `0x4688` to the `xe` driver (`i915` is excluded for it) and keeps `nouveau` disabled. (`locachy-boot` layers `boot_cmdline` from the active machine profile unless overridden in `/etc/locachy/rc.conf`, and permits `!` for `force_probe` exclusions.)
-- `gpu_power_method="hp-omen-wmi"`, `gpu_power_mode="full"`, `nvidia_powerd="1"` — unlocks the BIOS WMI GPU thermal/power modes via the in-tree DKMS module `src/machines/hp-omen-gpu/` (`hp_omen_gpu`), raising the RTX 3080 Ti Laptop from the 115 W factory cap to 150 W cTGP and up to 175 W with Dynamic Boost (`nvidia-powerd`).
+- `boot_cmdline="i915.force_probe=!4688 xe.force_probe=4688"` — hands PCI ID `0x4688` to the `xe` driver (`i915` is excluded for it). (`locachy-boot` layers `boot_cmdline` from the active machine profile unless overridden in `/etc/locachy/rc.conf`, and permits `!` for `force_probe` exclusions. `nouveau` and `nvidia-drm` options stay in `locachy-nvidia`'s `/etc/modprobe.d/40-locachy-nvidia.conf`, so switching NVIDIA to `off` leaves the dGPU unblocked.)
+- `gpu_power_method="module"`, `gpu_power_driver="hp-omen-gpu"`, `gpu_power_mode="full"`, `nvidia_powerd="1"` — sets the BIOS WMI GPU power modes through the in-tree driver package `src/machines/hp-omen-gpu/` (module `hp_omen_gpu`, parameters `ctgp`, `ppab`, `dstate`; drop-ins `50-locachy-hp-omen-gpu.conf`), raising the RTX 3080 Ti Laptop from the 115 W factory cap to 150 W cTGP and up to 175 W with Dynamic Boost (`nvidia-powerd`).
 
 `hp_omen_gpu` calls the same HP BIOS WMI query as upstream `hp-wmi` (`GUID 5FB7F034-2C63-45E9-BE91-3D44E2C707E4`, `HPWMI_GM 0x20008`, query `0x21` read / `0x22` write), always reads back and preserves `gpu_slowdown_temp` verbatim, exports no `MODULE_ALIAS`, and leaves no polling daemon or background timer running.
 
-### Modes and Settings Controls
+The modes this profile declares (`gpu_power_modes="full ctgp stock eco"`):
+
+| Mode | `gpu_power_params_MODE` | Meaning |
+|---|---|---|
+| `full` | `ctgp=1 ppab=1 dstate=1` | 150 W cTGP + PPAB Dynamic Boost (+25 W, to 175 W), D1 100% |
+| `ctgp` | `ctgp=1 ppab=0 dstate=1` | 150 W cTGP fixed, D1 100% |
+| `stock` | `ctgp=0 ppab=0 dstate=1` | factory 115 W TGP, D1 100% |
+| `eco` | `ctgp=0 ppab=0 dstate=2` | factory TGP, D2 50% |
+
+With `gpu_power_auto="performance=full balanced=ctgp power=eco ac=ctgp battery=stock"`, `auto` is `full` under `power_profile="performance"`, `ctgp` under `balanced`, `eco` under `power`, and otherwise `ctgp` on AC and `stock` on battery.
+
+### Settings and CLI
 
 Settings exposes two rows under `Power & Battery -> NVIDIA GPU power`:
 
-- **GPU power mode** (`gpu_power_mode`):
-  - `auto` — follows LOCachy's `power_profile` (`performance` -> `full`, `balanced` -> `ctgp`, `power` -> `eco`, `auto` -> `ctgp` on AC / `stock` on battery)
-  - `full` — `ctgp=1 ppab=1 dstate=1` (150 W cTGP + Dynamic Boost to 175 W, D1 100%)
-  - `ctgp` — `ctgp=1 ppab=0 dstate=1` (150 W cTGP fixed, D1 100%)
-  - `stock` — `ctgp=0 ppab=0 dstate=1` (factory 115 W TGP, D1 100%)
-  - `eco` — `ctgp=0 ppab=0 dstate=2` (factory TGP, D2 50%)
+- **GPU power mode** (`gpu_power_mode`): cycles through `auto` and the profile's modes, read from `locachy-gpu-power status --json`, each shown as its name with its label, e.g. `full (cTGP 150 W + Dynamic Boost to 175 W)`; `auto` shows `Auto (follow power profile)`. Without a method the row shows `not on this machine`; with a refused profile, `profile error`, and adjusting the row shows the error; when the status gives no modes at all (the tool missing), `unavailable`. A configured mode the profile does not offer also shows `profile error`; the next step from it is `auto`. While the mode is `auto`, changing `power_profile` applies it again (`gpu-power-apply`).
 - **NVIDIA Dynamic Boost (nvidia-powerd)** (`nvidia_powerd`): toggles `service_nvidia_powerd="/usr/bin/nvidia-powerd"` under process 1 when `/usr/bin/nvidia-powerd` is installed.
+
+Choosing a machine profile in Settings (`System -> About This System -> Machine profile`) applies GPU power (`gpu-power-apply`) when the new or the previous profile has a `gpu_power_method`, so a previous driver's drop-ins go, and rebuilds the boot image when `boot_cmdline` changes.
 
 CLI interface:
 
 ```sh
 locachy-gpu-power status [--json]
-locachy-gpu-power apply [auto|full|ctgp|stock|eco]
+locachy-gpu-power apply [auto|MODE]     # MODE: one the machine profile offers
 locachy-gpu-power nvidia-powerd on|off
 locachy-gpu-power remove
 ```
 
-Selecting `hp-omen-17-ck1` in Settings (`System -> About This System -> Machine profile`) automatically applies its GPU power profile and rebuilds the boot image with its `boot_cmdline`.
+`status --json` reports `method` (`none` when unset), `driver`, `module`, `modes` (a list of `{name, label, params}`), `mode`, `effective_mode`, `params` (the effective mode's parameters), `module_loaded`, `modprobe_configured`, `applied_module`, `applied_package`, `applied_module_loaded`, `unloaded_module` (the previously applied module unloaded by the last switch or removal), `stale_module` (a previously applied module that still differs from the active profile and is loaded or failed to unload), `unload_error`, `error` (empty when the profile and applied-state record are valid; the exit status is 1 otherwise), `nvidia_powerd`, `nvidia_powerd_service` and `nvidia_powerd_available`.

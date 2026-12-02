@@ -2,7 +2,7 @@
 #ifndef EDIT_WORKSPACE_HARNESS
 #error Build with test-edit-workspace.sh
 #endif
-#include "base.h"
+/* The harness first: it renames its stand-ins before base.h is read. */
 #include "i18n-stub.h"
 #include EDIT_WORKSPACE_HARNESS
 

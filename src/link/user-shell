@@ -4,8 +4,10 @@
 # --reset-env), in its home. On the network (locachy-net, through the network
 # layers that are on) unless rc.conf has term_network="0" (settings: Network in
 # the terminal). root is sudo's, with the user's password; the admin terminal
-# (program_admin) is root's, without the network.
+# (program_admin) is root's, without the network. An optional DIR argument is
+# where the shell starts, entered as the user (home if that is refused).
 set -eu
+dir=${1:-}
 entry=$(getent passwd 1000) || { echo "user-shell: no user with uid 1000" >&2; exit 1; }
 gid=$(printf '%s\n' "$entry" | cut -d: -f4)
 home=$(printf '%s\n' "$entry" | cut -d: -f6)
@@ -29,5 +31,6 @@ exec "$@" sh -euc '
         mount -t tmpfs -o mode=0755,size=4k,nosuid,nodev,noexec hidden /run/locachy/docs
     fi
     cd "$home"
-    exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --reset-env -- "$shell" -l
-' sh 1000 "$gid" "$home" "${shell:-/bin/bash}"
+    exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --reset-env -- \
+        /bin/sh -c '"'"'[ -z "$1" ] || cd -- "$1" 2>/dev/null; exec "$2" -l'"'"' sh "$5" "$shell"
+' sh 1000 "$gid" "$home" "${shell:-/bin/bash}" "$dir"

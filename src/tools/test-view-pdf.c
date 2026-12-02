@@ -168,7 +168,7 @@ static void forms_test(const char *dir)
     view_pdf_drop_widgets(ctx, &current);
     view_pdf_save(p, path(dir, "forms-saved.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_undo(p); CHECK(view_pdf_get_status(p).dirty); view_pdf_redo(p); CHECK(!view_pdf_get_status(p).dirty);
-    view_pdf_signatures sigs = view_pdf_list_signatures(p, NULL); CHECK(sigs.count == 1 && !sigs.items[0].signed_value);
+    view_pdf_signatures sigs = view_pdf_list_signatures(p); CHECK(sigs.count == 1 && !sigs.items[0].signed_value);
     CHECK(sigs.items[0].digest_status == PDF_SIGNATURE_ERROR_NOT_SIGNED); view_pdf_drop_signatures(ctx, &sigs);
     view_pdf_drop_widgets(ctx, &ws); view_pdf_drop(p); fz_drop_document(ctx, doc);
     doc = open_pdf(dir, "forms-saved.pdf", NULL); p = view_pdf_attach(ctx, doc);
@@ -311,15 +311,15 @@ static void new_document_test(const char *dir)
 static void signatures_test(const char *dir)
 {
     fz_document *doc = open_pdf(dir, "signed.pdf", NULL); view_pdf *p = view_pdf_attach(ctx, doc);
-    view_pdf_signatures sigs = view_pdf_list_signatures(p, NULL); CHECK(sigs.count == 1);
+    view_pdf_signatures sigs = view_pdf_list_signatures(p); CHECK(sigs.count == 1);
     CHECK(sigs.items[0].signed_value && sigs.items[0].id.page == 0 && !sigs.items[0].document_modified);
     CHECK(sigs.items[0].digest_status == VIEW_PDF_SIGNATURE_UNAVAILABLE && sigs.items[0].certificate_status == VIEW_PDF_SIGNATURE_UNAVAILABLE);
-    CHECK(!strcmp(sigs.items[0].name, "Generated test signer") && !sigs.items[0].signatory);
+    CHECK(!strcmp(sigs.items[0].name, "Generated test signer"));
     CHECK(sigs.items[0].change_status == 0); view_pdf_drop_signatures(ctx, &sigs);
     view_pdf_save(p, path(dir, "signed-copy.pdf"), 0);
     view_pdf_annotation_spec s = view_pdf_default_annotation(PDF_ANNOT_TEXT, fz_make_rect(50,50,80,80));
     s.contents = "post-signature change"; view_pdf_create_annotation(p, 0, &s);
-    sigs = view_pdf_list_signatures(p, NULL); CHECK(sigs.items[0].document_modified && sigs.items[0].digest_status == VIEW_PDF_SIGNATURE_UNAVAILABLE); view_pdf_drop_signatures(ctx, &sigs);
+    sigs = view_pdf_list_signatures(p); CHECK(sigs.items[0].document_modified && sigs.items[0].digest_status == VIEW_PDF_SIGNATURE_UNAVAILABLE); view_pdf_drop_signatures(ctx, &sigs);
     REJECT(view_pdf_save(p, path(dir, "must-not-exist.pdf"), 0)); CHECK(access(path(dir, "must-not-exist.pdf"), F_OK) < 0);
     view_pdf_save(p, path(dir, "signed-consented.pdf"), VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION);
     view_pdf_drop(p); fz_drop_document(ctx, doc);

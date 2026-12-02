@@ -1,0 +1,4 @@
+# PCI device IDs added to upstream's recipe table (kernel/gpu_unlock/recipes.c)
+# until upstream lists them: FAMILY_MACRO DEVICE_ID ANCHOR (the existing entry
+# the new one follows). An ID upstream already has is left as it is.
+GA103	0x2460	GA103(0x2414),

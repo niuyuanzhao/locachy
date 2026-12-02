@@ -44,6 +44,8 @@
 #define ACCENT_TEXT  theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
 #define ERROR        theme_rgb(THEME_ERROR, 0xFF9080)
 
+#define LOCK_BIOMETRIC_WAY(kind, rc, service, label, prompt, bus) \
+    { label, service, rc, 0, { 0 }, 0, 0, 0, bus, 0 },
 static struct way {
     const char *label, *service, *rc; /* rc: the rc.conf switch; NULL: always */
     int on;
@@ -55,9 +57,9 @@ static struct way {
     int idle;                         /* a device stopped: nobody at the lock */
 } ways[] = {
     { N_("Password"), "locachy-lock", NULL, 1, { 0 }, 0, 0, 0, 0, 0 },
-    { N_("Fingerprint"), "locachy-lock-fingerprint", "unlock_fingerprint", 0, { 0 }, 0, 0, 0, 1, 0 },
-    { N_("Face"), "locachy-lock-face", "unlock_face", 0, { 0 }, 0, 0, 0, 0, 0 },
+    AUTH_BIOMETRIC_WAYS(LOCK_BIOMETRIC_WAY)
 };
+#undef LOCK_BIOMETRIC_WAY
 static const char *system_bus = "/run/dbus/system_bus_socket"; /* D-Bus's default */
 static double idle_ms = 2 * 60 * 1000; /* GNOME's IDLE_TIMEOUT (unlockDialog.js) */
 static double active_at;               /* the lock's start or its last input (ms) */
@@ -209,9 +211,9 @@ static void draw_output(void)
 
 static void draw(void)
 {
-    int extended = screen_is_extended && screen_is_extended() && screen_output_count && screen_output_select;
+    int extended = screen_is_extended();
     int count = extended ? screen_output_count() : 1;
-    int previous = extended && screen_output_current ? screen_output_current() : 0;
+    int previous = extended ? screen_output_current() : 0;
     for (int i = 0; i < count; i++) {
         if (extended && screen_output_select(i) < 0) continue;
         draw_output();
@@ -295,7 +297,7 @@ int main(void)
     if (!screen_open(BASE_FONT)) {
         return 1;
     }
-    if (screen_extended) screen_extended(1); /* a failure keeps the safe mirrored canvas */
+    screen_extended(1); /* a failure keeps the safe mirrored canvas */
     keys_open();
     if (!user[0]) {
         snprintf(status_line, sizeof status_line, "%s", _("There is no user (uid 1000) to unlock for."));

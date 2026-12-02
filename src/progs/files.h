@@ -11,12 +11,12 @@ void files_view(void);
  * (or the window's close) leaves. Before files_view or files_view_at. */
 void files_standalone(void);
 
-/* The same at folder (or at a file, selected in its folder), checked as a
- * container's request is: only inside the user's home. */
+/* The same at folder (or at a file, selected in its folder): only inside
+ * the user's home, a folder's newest file selected. */
 void files_view_at(const char *folder);
 
-/* Has a container asked home to show a folder (FILES_REQUEST), or a program
- * to open a file (OPEN_REQUEST)? Not for one of home's programs to run. */
+/* Has a program asked home to open a file (OPEN_REQUEST)? Not for one of
+ * home's programs to run. */
 int files_request(void);
 
 /* Has a program asked home to run one of its programs (open_in_home with

@@ -27,11 +27,15 @@ if [ "$(uname -s)" != Linux ]; then
     echo "SKIP: extdisplay-broker needs Linux (rtnetlink, namespaces, Landlock, seccomp)"
     exit 77
 fi
-if ! pkg-config --exists openssl avahi-core; then
-    echo "SKIP: OpenSSL and Avahi development files are not installed"
+if ! pkg-config --exists openssl avahi-core json-c; then
+    echo "SKIP: OpenSSL, Avahi and json-c development files are not installed"
     exit 77
 fi
-cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE"
+# The base library (tools/base-library.sh), which every program and test here
+# links; the programs with the flags make.sh gives them.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+cflags="-O2 -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
 broker_src="$src/progs/extdisplay-broker.c $src/progs/extdisplay-broker-net.c $src/progs/extdisplay-broker-pump.c $src/progs/extdisplay-broker-tls.c $src/progs/extdisplay-discovery.c"
 fails=0
 note() { # PASS|FAIL text
@@ -40,23 +44,40 @@ note() { # PASS|FAIL text
 }
 
 # build
-if cc $cflags $(pkg-config --cflags openssl) -o "$out/extdisplay-broker" $broker_src $(pkg-config --libs openssl) \
+if gcc $cflags $(pkg-config --cflags openssl json-c) -o "$out/extdisplay-broker" $broker_src $BASE_TEST_LINK $(pkg-config --libs openssl json-c) \
     2>"$out/build.log"; then
     note PASS "build: extdisplay-broker builds with the production flags"
 else
     note FAIL "build: extdisplay-broker does not build: $(head -c 400 "$out/build.log" | tr '\n' ' ')"
 fi
-cc $cflags $(pkg-config --cflags openssl) -o "$out/test-extdisplay-broker-tls" "$src/tools/test-extdisplay-broker-tls.c" \
-    "$src/progs/extdisplay-broker-tls.c" $(pkg-config --libs openssl)
-cc $cflags $(pkg-config --cflags avahi-core) -o "$out/extdisplay-advertise-test" \
-    "$src/progs/extdisplay-advertise.c" $(pkg-config --libs avahi-core)
-cc $cflags -o "$out/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c"
+# The port the firewall opens comes from the broker itself (network-client).
+want_port=$(sed -n 's/^#define EXTDISPLAY_BROKER_PORT \([0-9][0-9]*\).*/\1/p' "$src/progs/extdisplay-broker-protocol.h")
+got_port=$("$out/extdisplay-broker" --print-port 2>&1) || got_port="exit $?: $got_port"
+if [ -n "$want_port" ] && [ "$got_port" = "$want_port" ]; then
+    note PASS "port: --print-port prints EXTDISPLAY_BROKER_PORT ($got_port)"
+else
+    note FAIL "port: --print-port printed '$got_port', the header has '$want_port'"
+fi
+gcc $cflags $(pkg-config --cflags openssl) -o "$out/test-extdisplay-broker-tls" "$src/tools/test-extdisplay-broker-tls.c" \
+    "$src/progs/extdisplay-broker-tls.c" $BASE_TEST_LINK $(pkg-config --libs openssl)
+gcc $cflags $(pkg-config --cflags avahi-core) -o "$out/extdisplay-advertise-test" \
+    "$src/progs/extdisplay-advertise.c" $BASE_TEST_LINK $(pkg-config --libs avahi-core)
+gcc $cflags -o "$out/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
 
 # code
-"$out/test-extdisplay-broker-tls" code >"$out/code.log" 2>&1 || :
-grep -E '^(PASS|FAIL): ' "$out/code.log" || :
-fails=$((fails + $(grep -c '^FAIL: ' "$out/code.log" || :)))
-grep -q '^code: 0 failure' "$out/code.log" || note FAIL "code: the code cases did not all run"
+code_rc=0
+"$out/test-extdisplay-broker-tls" code >"$out/code.log" 2>&1 || code_rc=$?
+grep -E '^(PASS|FAIL): ' "$out/code.log" || cat "$out/code.log"
+code_fails=$(awk '/^FAIL: /{n++} END{print n+0}' "$out/code.log")
+code_passes=$(awk '/^PASS: /{n++} END{print n+0}' "$out/code.log")
+fails=$((fails + code_fails))
+if [ "$code_rc" -ne 0 ] && [ "$code_fails" -eq 0 ]; then
+    note FAIL "code: test-extdisplay-broker-tls exited $code_rc: $(tail -n 5 "$out/code.log" | tr '\n' ' ')"
+elif [ "$code_passes" -eq 0 ]; then
+    note FAIL "code: no PASS lines produced (exit $code_rc)"
+elif [ "$code_fails" -eq 0 ] && ! grep -q '^code: 0 failure' "$out/code.log"; then
+    note FAIL "code: the code cases did not all run"
+fi
 
 # tls
 if ! python3 -I -c 'import ssl, sys; sys.exit(0 if hasattr(ssl.SSLContext, "set_psk_client_callback") else 1)' \
@@ -140,26 +161,30 @@ tls_case() { # NAME COUNT EXPECT(refused|ok|echo|twice) TEXT CLIENT-ARGS...
         sleep 0.1
         i=$((i + 1))
     done
-    client=$(timeout 30 python3 -I "$out/tls-client.py" "$port" "$@" 2>&1 || :)
-    wait "$server" || :
+    client_rc=0
+    client=$(timeout 30 python3 -I "$out/tls-client.py" "$port" "$@" 2>&1) || client_rc=$?
+    server_rc=0
+    wait "$server" || server_rc=$?
     ok=0
-    case $expect in
-    refused)
-        grep -q '^HANDSHAKE refused' "$log" && ! grep -q '^HANDSHAKE ok' "$log" &&
-            echo "$client" | grep -q '^CLIENT error' && ok=1 ;;
-    ok)
-        grep -qx "$profile" "$log" && echo "$client" | grep -q '^CLIENT handshake TLSv1.2 PSK-AES128-GCM-SHA256$' &&
-            ok=1 ;;
-    echo)
-        grep -qx "$profile" "$log" && grep -qx 'PUMP bytes=11 end=orderly' "$log" &&
-            echo "$client" | grep -qx 'CLIENT echo ok' && ok=1 ;;
-    twice)
-        [ "$(grep -cx "$profile" "$log")" -eq 2 ] && echo "$client" | grep -qx 'CLIENT second reused=False' && ok=1 ;;
-    esac
+    if [ "$client_rc" -eq 0 ] && [ "$server_rc" -eq 0 ]; then
+        case $expect in
+        refused)
+            grep -q '^HANDSHAKE refused' "$log" && ! grep -q '^HANDSHAKE ok' "$log" &&
+                echo "$client" | grep -q '^CLIENT error' && ok=1 ;;
+        ok)
+            grep -qx "$profile" "$log" && echo "$client" | grep -q '^CLIENT handshake TLSv1.2 PSK-AES128-GCM-SHA256$' &&
+                ok=1 ;;
+        echo)
+            grep -qx "$profile" "$log" && grep -qx 'PUMP bytes=11 end=orderly' "$log" &&
+                echo "$client" | grep -qx 'CLIENT echo ok' && ok=1 ;;
+        twice)
+            [ "$(grep -cx "$profile" "$log")" -eq 2 ] && echo "$client" | grep -qx 'CLIENT second reused=False' && ok=1 ;;
+        esac
+    fi
     if [ $ok -eq 1 ]; then
         note PASS "tls: $text"
     else
-        note FAIL "tls: $text -- server: $(tr '\n' ' ' <"$log") client: $(echo "$client" | tr '\n' ' ')"
+        note FAIL "tls: $text (client_rc=$client_rc server_rc=$server_rc) -- server: $(tr '\n' ' ' <"$log") client: $(echo "$client" | tr '\n' ' ')"
     fi
 }
 tls_case tls13 1 refused "a TLS 1.3 peer is refused" "$key" $id $id - 1.3 hs
@@ -363,10 +388,11 @@ def scenario_lease():
         check("session namespace: no other devices", "extdisplaypeer" not in lo and "dum0" not in lo, lo)
     b.send("cancel")
     check("cancel answers ended cancelled", b.expect("< ended ") == "< ended cancelled")
-    check("device returned to the home namespace", home_has("extdisplay0"))
+    check("cancel with carrier keeps the lease in the session namespace", not home_has("extdisplay0"))
     b.send("release")
     check("release answers ended released", b.expect("< ended ") == "< ended released")
     check("broker exits after release", b.expect("exit ") == "exit 0")
+    check("release returns the kept lease to the home namespace", home_has("extdisplay0"))
     time.sleep(0.3)
     b.stderr_drain()
     probe = [x for x in b.stderr_lines if "pump probe" in x]
@@ -426,17 +452,20 @@ def scenario_pair():
           "CLIENT handshake TLSv1.2 PSK-AES128-GCM-SHA256 alpn=locachy-extdisplay-v1" in out, out)
     check("plaintext from the device reaches the peer", "CLIENT received" in out and "to-mac" in out, out)
     check("peer close ends the attempt: ended error", b.expect("< ended ") == "< ended error")
-    check("device returned to the home namespace", home_has("extdisplay0"))
+    check("a closed session with carrier keeps the lease", not home_has("extdisplay0"))
     b.send("release")
     check("release answers ended released", b.expect("< ended ") == "< ended released")
     check("broker exits after release", b.expect("exit ") == "exit 0")
+    check("release returns the kept lease", home_has("extdisplay0"))
     b.p.stdin.close()
 
 
-def finish(b):
+def finish(b, device=None):
     b.send("release")
     check("release answers ended released", b.expect("< ended ") == "< ended released")
     check("broker exits after release", b.expect("exit ") == "exit 0")
+    if device:
+        check("release returns " + device + " to the home namespace", home_has(device))
     b.p.stdin.close()
 
 
@@ -448,12 +477,12 @@ def scenario_refuse():
     check("a wrong code fails the peer's handshake", "CLIENT error" in out, out)
     check("a failed handshake ends the attempt: ended handshake-failed",
           b.expect("< ended ") == "< ended handshake-failed")
-    check("the device is back in the home namespace", home_has("extdisplay0"))
+    check("a failed handshake with carrier keeps the lease", not home_has("extdisplay0"))
     _, _, code2 = lease_and_code(b)
-    check("the next pairing shows a new code", code2 != code)
+    check("the next pairing over the kept lease shows a new code", code2 != code)
     b.send("cancel")
     check("cancel of an open attempt: ended cancelled", b.expect("< ended ") == "< ended cancelled")
-    finish(b)
+    finish(b, "extdisplay0")
 
 
 def scenario_cancel_paired():
@@ -466,16 +495,16 @@ def scenario_cancel_paired():
     check("cancel while paired: ended cancelled", b.expect("< ended ") == "< ended cancelled")
     out, _ = c.communicate(timeout=20)
     check("the peer sees the stream end", "CLIENT" in out, out)
-    check("device returned after the cancel", home_has("extdisplay0"))
-    finish(b)
+    check("cancel while paired keeps the lease", not home_has("extdisplay0"))
+    finish(b, "extdisplay0")
 
 
 def scenario_timeout():
     b = Broker()
     lease_and_code(b)
     check("no peer: the attempt times out", b.expect("< ended ", timeout=25) == "< ended timeout")
-    check("device returned after the timeout", home_has("extdisplay0"))
-    finish(b)
+    check("a timeout with carrier keeps the lease", not home_has("extdisplay0"))
+    finish(b, "extdisplay0")
 
 
 def scenario_carrier():
@@ -512,14 +541,14 @@ def scenario_protocol():
     check("unknown command is refused", b.expect("< ") == "< error unknown command")
     lease_and_code(b)
     b.send("pair extdisplaypeer")
-    check("second pair while leased: error busy", b.expect("< ") == "< error busy")
+    check("second pair while leased: error retry busy", b.expect("< ") == "< error retry busy")
     b.send("scan")
-    check("scan while leased: error busy", b.expect("< ") == "< error busy")
+    check("scan while leased: error retry busy", b.expect("< ") == "< error retry busy")
     b.send("x" * 600)
     check("an overlong line is refused", b.expect("< ") == "< error line too long")
     b.send("cancel")
     check("cancel: ended cancelled", b.expect("< ended ") == "< ended cancelled")
-    finish(b)
+    finish(b, "extdisplay0")
 
 
 def mac_of(name):
@@ -570,7 +599,7 @@ def scenario_kill():
     check("the device can be leased again", addr2.startswith("fe80:"), addr2)
     b2.send("cancel")
     check("cancel after the new lease", b2.expect("< ended ") == "< ended cancelled")
-    finish(b2)
+    finish(b2, "extdisplay0")
 
 
 def scenario_watch():
@@ -623,19 +652,19 @@ def scenario_rename():
     rc, text = sh("ip", "link", "add", "extdisplay0", "address", "02:00:00:00:00:99", "type", "dummy")
     check("another device takes the name in the home namespace", rc == 0, text)
     b.send("cancel")
-    check("cancel returns the leased device: ended cancelled", b.expect("< ended ") == "< ended cancelled")
+    check("cancel with carrier keeps the lease: ended cancelled", b.expect("< ended ") == "< ended cancelled")
     c.communicate(timeout=20)
+    finish(b)
     check("the device that took the name is untouched", mac_of("extdisplay0") == "02:00:00:00:00:99", str(mac_of("extdisplay0")))
     lines = [x for x in sh("ip", "-o", "link")[1].splitlines() if mac in x]
     name = lines[0].split(":")[1].strip().split("@")[0] if len(lines) == 1 else ""
-    check("the leased device came back under a free name", len(lines) == 1 and name not in ("", "extdisplay0"), str(lines))
+    check("release returns the leased device under a free name", len(lines) == 1 and name not in ("", "extdisplay0"), str(lines))
     check("its record is gone", not [f for f in os.listdir(W + "/state") if f.startswith("lease-")])
     sh("ip", "link", "del", "extdisplay0")
     if name:
         sh("ip", "link", "set", "dev", name, "down")
         sh("ip", "link", "set", "dev", name, "name", "extdisplay0")
         sh("ip", "link", "set", "dev", "extdisplay0", "up")
-    finish(b)
 
 
 def scenario_hotplug():
@@ -731,7 +760,9 @@ def scenario_hotplug():
     b.send("scan")
     listing3 = b.collect("< end")
     f3 = next((x.split() for x in listing3 if x.startswith("< iface extdisplay1 ")), None)
-    if f3 is not None and not os.path.exists(record):
+    check("hotplug: the closed session's lease and record are kept while carrier stays",
+          f3 is not None and not home_has("extdisplay1") and os.path.exists(record), str(listing3))
+    if f3 is not None:
         b.send("pair " + f3[2] + " " + f3[5] + " " + f3[6])
         b.expect("< lease ")
         b.expect("< code ")
@@ -818,10 +849,9 @@ def scenario_carrier_kick():
         check("carrier_kick: produces pairing code after recovery", code.startswith("< code "), code)
     b.send("cancel")
     check("carrier_kick: cancel ends cleanly", b.expect("< ended ") == "< ended cancelled")
-    check("carrier_kick: device returns to home namespace", home_has("extdisplay0"))
+    finish(b, "extdisplay0")
     sh("ip", "link", "set", "dev", "extdisplay0", "up")
     sh("ip", "link", "set", "dev", "extdisplaypeer", "up")
-    finish(b)
 
 
 def scenario_tb_pm():
@@ -921,6 +951,7 @@ if __name__ == "__main__":
         print("== " + name)
         globals()["scenario_" + name]()
     print("SUMMARY: %d PASS, %d FAIL" % (sum(results), len(results) - sum(results)))
+    sys.exit(0 if results and all(results) else 1)
 PYEOF
     cat >"$lw/ll-client.py" <<'PYEOF'
 # Scratch link-local TLS client for the lease scenarios (not part of the repository).
@@ -979,23 +1010,26 @@ rm -rf "$W/state"
 exec python3 -I "$W/driver.py" "$W" "$@"
 SHEOF
     cp "$out/extdisplay-advertise-test" "$lw/extdisplay-advertise-test"
-    cc $cflags $(pkg-config --cflags openssl) \
+    gcc $cflags $(pkg-config --cflags openssl json-c) \
         -DEXTDISPLAY_DISCOVERY_PATH=\"$lw/extdisplay-advertise-test\" \
         -DEXTDISPLAY_BROKER_TEST_DRIVER=\"veth\" -DEXTDISPLAY_BROKER_TEST_HOME_NETNS=\"$lw/home\" \
         -DEXTDISPLAY_BROKER_TEST_STATE_DIR=\"$lw/state\" -DEXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS=8 \
         -DEXTDISPLAY_BROKER_TEST_CARRIER_KICK_MS=600 -DEXTDISPLAY_BROKER_TEST_CARRIER_BOUNCE_MS=150 \
         -DEXTDISPLAY_BROKER_TEST_TB_PCI_DIR=\"$lw/tb-pci\" -DEXTDISPLAY_BROKER_TEST_TB_BUS_DIR=\"$lw/tb-bus\" \
-        -DEXTDISPLAY_BROKER_TEST_PROBES -o "$lw/extdisplay-broker-test" $broker_src $(pkg-config --libs openssl)
+        -DEXTDISPLAY_BROKER_TEST_PROBES -o "$lw/extdisplay-broker-test" $broker_src $BASE_TEST_LINK $(pkg-config --libs openssl json-c)
     cp "$out/test-extdisplay-broker-ctl" "$lw/test-extdisplay-broker-ctl"
     scenarios="lease pair refuse cancel_paired timeout carrier eof protocol watch kill rename hotplug carrier_kick tb_pm"
+    lease_rc=0
     unshare --user --map-auto --map-root-user --net --mount --propagation private \
-        sh "$lw/inner.sh" "$lw" $scenarios >"$lw/driver.log" 2>&1 || :
-    grep -E '^(== |PASS: |FAIL: |SUMMARY: )' "$lw/driver.log" || :
-    if grep -q '^SUMMARY: ' "$lw/driver.log"; then
-        lease_fails=$(grep -c '^FAIL: ' "$lw/driver.log" || :)
-        fails=$((fails + lease_fails))
-    else
-        note FAIL "lease: the scenario driver did not finish: $(tail -n 8 "$lw/driver.log" | tr '\n' ' ')"
+        sh "$lw/inner.sh" "$lw" $scenarios >"$lw/driver.log" 2>&1 || lease_rc=$?
+    grep -E '^(== |PASS: |FAIL: |SUMMARY: )' "$lw/driver.log" || cat "$lw/driver.log"
+    lease_fails=$(awk '/^FAIL: /{n++} END{print n+0}' "$lw/driver.log")
+    lease_passes=$(awk '/^PASS: /{n++} END{print n+0}' "$lw/driver.log")
+    fails=$((fails + lease_fails))
+    if [ "$lease_rc" -ne 0 ] && [ "$lease_fails" -eq 0 ]; then
+        note FAIL "lease: the scenario driver exited $lease_rc without FAIL lines: $(tail -n 8 "$lw/driver.log" | tr '\n' ' ')"
+    elif [ "$lease_passes" -eq 0 ] || ! grep -q '^SUMMARY: ' "$lw/driver.log"; then
+        note FAIL "lease: the scenario driver did not finish (exit $lease_rc): $(tail -n 8 "$lw/driver.log" | tr '\n' ' ')"
     fi
 fi
 echo "extdisplay-broker tests: $fails failed"

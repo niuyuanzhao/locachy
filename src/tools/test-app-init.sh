@@ -8,7 +8,12 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-app-init.sh OUT}
 rm -rf "$out"
 mkdir -p "$out"
-cc -O2 -Wall -Wextra -Werror -o "$out/app-init" "$src/progs/app-init.c" || { echo "FAIL app-init does not build"; exit 1; }
+# It links the base library (tools/base-library.sh), as every program does.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || { echo "FAIL the base library does not build"; exit 1; }
+# shellcheck disable=SC2086
+gcc -O2 -Wall -Wextra -Werror -flto=auto -I"$src/base/include" -I"$src/base" -o "$out/app-init" \
+    "$src/progs/app-init.c" $BASE_TEST_LINK || { echo "FAIL app-init does not build"; exit 1; }
 log=$out/log
 cat >"$out/app" <<'EOF'
 #!/bin/sh

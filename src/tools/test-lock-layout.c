@@ -1,10 +1,23 @@
 /* Lock painting on native outputs of different sizes/scales, without PAM,
  * DRM, input devices or a running lock. Build with gc-sections: only draw
- * and the shared state it reads are linked from progs/lock.c. */
+ * and the shared state it reads are linked from progs/lock.c. The screen's
+ * stand-ins take test_ names so the base library's screen.o linked beside
+ * them keeps its own. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#define screen_cols test_screen_cols
+#define screen_rows test_screen_rows
+#define screen_pixels test_screen_pixels
+#define screen_is_extended test_screen_is_extended
+#define screen_output_count test_screen_output_count
+#define screen_output_current test_screen_output_current
+#define screen_output_select test_screen_output_select
+#define screen_fill_px test_screen_fill_px
+#define screen_text test_screen_text
+#define screen_bar test_screen_bar
+#define screen_flush test_screen_flush
 #define main lock_main
 #include "../progs/lock.c"
 #include "i18n-stub.h"
@@ -25,7 +38,6 @@ int screen_output_select(int i) {
     if (i < 0 || i >= count) return -1;
     int was = selected; selected = i; return was;
 }
-int ui_cells(const char *s) { return (int)strlen(s); }
 void screen_fill_px(int x, int y, int w, int h, uint32_t color) {
     assert(x == 0 && y == 0 && w == pixels_w[selected] && h == pixels_h[selected] && color == BG);
     memset(picture[selected], ' ', sizeof picture[selected]);

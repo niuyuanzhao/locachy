@@ -12,12 +12,10 @@
 #endif
 #include "extdisplay-ipc.h"
 #include "extdisplay-decode.h"
+#include "sandbox.h"
+#include <linux/seccomp.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/audit.h>
-#include <linux/filter.h>
-#include <linux/landlock.h>
-#include <linux/seccomp.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -70,9 +68,37 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
-static int status_reason(uint32_t op, const char *reason)
+/* m to extdisplay with nfds descriptors, closed here: sendmsg's result. */
+static ssize_t ipc_out(struct extdisplay_ipc *m, const int *fds, unsigned nfds)
 {
-    struct extdisplay_ipc m = { .magic = EXTDISPLAY_IPC_MAGIC, .op = op };
+    struct iovec iov = { m, sizeof *m };
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(EXTDISPLAY_DMABUF_MAX_PLANES * sizeof(int))]; } c;
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    if (nfds > EXTDISPLAY_DMABUF_MAX_PLANES) {
+        errno = EINVAL;
+        return -1;
+    }
+    m->magic = EXTDISPLAY_IPC_MAGIC;
+    if (nfds) {
+        memset(&c, 0, sizeof c);
+        msg.msg_control = c.bytes;
+        msg.msg_controllen = CMSG_SPACE(nfds * sizeof(int));
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(nfds * sizeof(int));
+        memcpy(CMSG_DATA(cm), fds, nfds * sizeof(int));
+    }
+    ssize_t n = sendmsg(EXTDISPLAY_IPC_FD, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    for (unsigned i = 0; i < nfds; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+    return n;
+}
+
+static int status(uint32_t op, const char *reason)
+{
+    struct extdisplay_ipc m = { .op = op };
     if (op == EXTDISPLAY_IPC_READY) {
         m.width = (extdisplay_decoder_available(EXTDISPLAY_CODEC_H264) ? 1u : 0u) |
                   (extdisplay_decoder_available(EXTDISPLAY_CODEC_HEVC) ? 2u : 0u) |
@@ -85,12 +111,7 @@ static int status_reason(uint32_t op, const char *reason)
         memcpy(m.text, reason, len);
         m.length = (uint32_t)len;
     }
-    return send(EXTDISPLAY_IPC_FD, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof m ? 0 : -1;
-}
-
-static int status(uint32_t op)
-{
-    return status_reason(op, NULL);
+    return ipc_out(&m, NULL, 0) == (ssize_t)sizeof m ? 0 : -1;
 }
 
 /* The Mac's latest absolute Caps Lock state, for the frontend. Only the newest
@@ -100,9 +121,8 @@ static int status(uint32_t op)
 static int flush_pending_caps(int strict)
 {
     if (session.pending_caps < 0) return 0;
-    struct extdisplay_ipc m = { .magic = EXTDISPLAY_IPC_MAGIC, .op = EXTDISPLAY_IPC_CAPS_LOCK_STATE,
-                                .width = (uint32_t)session.pending_caps };
-    ssize_t n = send(EXTDISPLAY_IPC_FD, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_CAPS_LOCK_STATE, .width = (uint32_t)session.pending_caps };
+    ssize_t n = ipc_out(&m, NULL, 0);
     if (n == (ssize_t)sizeof m) {
         session.pending_caps = -1;
         return 0;
@@ -165,36 +185,16 @@ static int send_cancel(void)
     return enqueue(cancel, sizeof cancel - 1) == 0 && flush_all() == 0 ? 0 : -1;
 }
 
-static int send_fds_msg(struct extdisplay_ipc *m, const int *fds, unsigned nfds)
+/* A picture to extdisplay, one in flight: 0, or -1. */
+static int send_picture(struct extdisplay_ipc *m, const int *fds, unsigned nfds)
 {
-    struct iovec iov = { m, sizeof *m };
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(EXTDISPLAY_DMABUF_MAX_PLANES * sizeof(int))]; } c;
-    memset(&c, 0, sizeof c);
-    if (!nfds || nfds > EXTDISPLAY_DMABUF_MAX_PLANES) return -1;
-    struct msghdr msg = {
-        .msg_iov = &iov, .msg_iovlen = 1,
-        .msg_control = c.bytes, .msg_controllen = CMSG_SPACE(nfds * sizeof(int)),
-    };
-    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-    cm->cmsg_level = SOL_SOCKET;
-    cm->cmsg_type = SCM_RIGHTS;
-    cm->cmsg_len = CMSG_LEN(nfds * sizeof(int));
-    memcpy(CMSG_DATA(cm), fds, nfds * sizeof(int));
-    ssize_t n = sendmsg(EXTDISPLAY_IPC_FD, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-    for (unsigned i = 0; i < nfds; i++) {
-        if (fds[i] >= 0) close(fds[i]);
-    }
+    ssize_t n = ipc_out(m, fds, nfds);
     if (n == (ssize_t)sizeof *m) {
         session.frame_pending = 1;
         return 0;
     }
     /* A full channel keeps the loop going; not an error. */
     return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
-}
-
-static int send_fd_msg(struct extdisplay_ipc *m, int fd)
-{
-    return send_fds_msg(m, &fd, 1);
 }
 
 static void reset_dmabuf_slots(void)
@@ -242,9 +242,10 @@ static int send_ready_slot(void)
         session.ready_slot = -1;
         return 0;
     }
+    struct extdisplay_dmabuf info = { .slot = (uint32_t)s, .generation = gen };
+    int dmabuf_fds[EXTDISPLAY_DMABUF_MAX_PLANES] = { -1, -1, -1, -1 };
+    unsigned nfds = 0;
     if (!session.slot_exported[s]) {
-        int dmabuf_fds[EXTDISPLAY_DMABUF_MAX_PLANES] = { -1, -1, -1, -1 };
-        struct extdisplay_dmabuf info;
         if (extdisplay_decoder_export_slot(session.decoder, (uint32_t)s, dmabuf_fds, &info) <= 0 ||
             info.num_objects < 1 || info.num_objects > EXTDISPLAY_DMABUF_MAX_PLANES) {
             for (unsigned i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) {
@@ -254,38 +255,19 @@ static int send_ready_slot(void)
             reset_dmabuf_slots();
             return send_latest();
         }
-        struct extdisplay_ipc m = {
-            .magic = EXTDISPLAY_IPC_MAGIC, .op = EXTDISPLAY_IPC_DMABUF,
-            .width = session.width, .height = session.height, .length = sizeof info,
-        };
-        memcpy(m.text, &info, sizeof info);
-        if (send_fds_msg(&m, dmabuf_fds, info.num_objects) < 0) return -1;
-        if (session.frame_pending) {
-            session.ready_slot = -1;
-            session.slot_exported[s] = 1;
-            session.slot_busy[s] = 1;
-            session.last_sent_slot = s;
-        }
-        return 0;
+        nfds = info.num_objects;
     }
-    struct extdisplay_dmabuf info = {
-        .slot = (uint32_t)s,
-        .generation = gen,
-    };
-    struct extdisplay_ipc m = {
-        .magic = EXTDISPLAY_IPC_MAGIC, .op = EXTDISPLAY_IPC_DMABUF,
-        .width = session.width, .height = session.height, .length = sizeof info,
-    };
+    struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_DMABUF, .width = session.width, .height = session.height,
+                                .length = sizeof info };
     memcpy(m.text, &info, sizeof info);
-    ssize_t n = send(EXTDISPLAY_IPC_FD, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (n == (ssize_t)sizeof m) {
-        session.frame_pending = 1;
+    if (send_picture(&m, dmabuf_fds, nfds) < 0) return -1;
+    if (session.frame_pending) {
         session.ready_slot = -1;
+        if (nfds) session.slot_exported[s] = 1;
         session.slot_busy[s] = 1;
         session.last_sent_slot = s;
-        return 0;
     }
-    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+    return 0;
 }
 
 static int send_latest(void)
@@ -317,8 +299,8 @@ static int send_latest(void)
         close(fd);
         return -1;
     }
-    struct extdisplay_ipc m = { .magic = EXTDISPLAY_IPC_MAGIC, .op = EXTDISPLAY_IPC_FRAME, .width = w, .height = h, .bytes = size };
-    return send_fd_msg(&m, fd);
+    struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_FRAME, .width = w, .height = h, .bytes = size };
+    return send_picture(&m, &fd, 1);
 }
 
 static int receive(void *unused, const unsigned char *data, size_t n)
@@ -355,7 +337,7 @@ static int receive(void *unused, const unsigned char *data, size_t n)
         /* The Mac's state is with the frontend before ACTIVE opens its input. */
         if (flush_pending_caps(1) < 0) return -1;
         session.active = 1;
-        if (status(EXTDISPLAY_IPC_ACTIVE) < 0) return fail_with("frontend-err");
+        if (status(EXTDISPLAY_IPC_ACTIVE, NULL) < 0) return fail_with("frontend-err");
         return 0;
     case EXTDISPLAY_MSG_VIDEO: {
         if (!session.active) return fail_with("parse-err"); /* video before streamConfig */
@@ -394,32 +376,6 @@ static int receive(void *unused, const unsigned char *data, size_t n)
 }
 
 #ifndef EXTDISPLAY_WORKER_TEST_NO_SANDBOX
-static int landlock(void)
-{
-    struct landlock_ruleset_attr rules = { .handled_access_fs =
-        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
-        LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
-        LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
-        LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-        LANDLOCK_ACCESS_FS_MAKE_SYM };
-    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-    if (abi < 1) return -1;
-#ifdef LANDLOCK_ACCESS_FS_REFER
-    if (abi >= 2) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
-    if (abi >= 3) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
-    if (abi >= 5) rules.handled_access_fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-#endif
-    int fd = (int)syscall(SYS_landlock_create_ruleset, &rules, sizeof rules, 0);
-    if (fd < 0) return -1;
-    int r = (int)syscall(SYS_landlock_restrict_self, fd, 0);
-    close(fd);
-    return r;
-}
-
 /* No new sockets, connections, programs, processes, threads or signals to
  * others: the two inherited AF_UNIX descriptors are all it talks through. */
 static int seccomp(void)
@@ -427,20 +383,6 @@ static int seccomp(void)
 #define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
     struct sock_filter filter[] = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
-#if defined(__x86_64__)
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
-#elif defined(__aarch64__)
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
-#else
-#error "extdisplay-worker: no seccomp filter for this architecture"
-#endif
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-#if defined(__x86_64__)
-        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1), /* x32 */
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-#endif
         DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
         DENY(accept), DENY(accept4), DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
 #ifdef SYS_fork
@@ -451,8 +393,7 @@ static int seccomp(void)
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
 #undef DENY
-    struct sock_fprog program = { .len = sizeof filter / sizeof filter[0], .filter = filter };
-    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
 }
 #endif
 
@@ -476,7 +417,7 @@ static int sandbox(int hw)
         setrlimit(RLIMIT_FSIZE, &frame) < 0) {
         return -1;
     }
-    return landlock() == 0 && seccomp() == 0 ? 0 : -1;
+    return base_landlock_deny_all() == 0 && seccomp() == 0 ? 0 : -1;
 #endif
 }
 
@@ -512,7 +453,7 @@ static int frontend(void)
             /* Answered only once the cancel is in the stream; else the stream
              * ends here, which the peer treats as a release as well. */
             if (send_cancel() != 0) return -1;
-            if (status(EXTDISPLAY_IPC_CANCELLED) != 0) return fail_with("frontend-err");
+            if (status(EXTDISPLAY_IPC_CANCELLED, NULL) != 0) return fail_with("frontend-err");
             break;
         case EXTDISPLAY_IPC_FRAME_ACK:
             session.frame_pending = 0;
@@ -522,11 +463,7 @@ static int frontend(void)
                 session.slot_busy[m.width - 1] = 0;
             }
             if (session.active && flush_pending_caps(0) < 0) return -1;
-            if (session.ready_slot >= 0) {
-                if (send_ready_slot() < 0) return fail_with("frontend-err");
-            } else if (send_latest() < 0) {
-                return fail_with("frontend-err");
-            }
+            if (send_latest() < 0) return fail_with("frontend-err"); /* the ready slot first */
             break;
         case EXTDISPLAY_IPC_DMABUF_OFF:
             session.dmabuf_off = 1;
@@ -541,12 +478,8 @@ static int frontend(void)
             if (m.width >= 1 && m.width <= EXTDISPLAY_DMABUF_SLOTS && (int)(m.width - 1) != target) {
                 session.slot_busy[m.width - 1] = 1;
             }
-            if (target >= 0) {
-                session.ready_slot = target;
-                if (send_ready_slot() < 0) return fail_with("frontend-err");
-            } else if (send_latest() < 0) {
-                return fail_with("frontend-err");
-            }
+            if (target >= 0) session.ready_slot = target;
+            if (send_latest() < 0) return fail_with("frontend-err");
             break;
         }
         case EXTDISPLAY_IPC_HELLO:
@@ -587,7 +520,7 @@ int main(void)
     int render_fd = fcntl(EXTDISPLAY_RENDER_FD, F_GETFD) >= 0 ? EXTDISPLAY_RENDER_FD : -1;
     if (channel(EXTDISPLAY_IPC_FD, SOCK_SEQPACKET) < 0 || channel(EXTDISPLAY_TRANSPORT_FD, SOCK_STREAM) < 0) {
         if (render_fd >= 0) close(render_fd);
-        status(EXTDISPLAY_IPC_UNAVAILABLE);
+        status(EXTDISPLAY_IPC_UNAVAILABLE, NULL);
         return 78;
     }
     if (render_fd >= 0 && extdisplay_vaapi_init(render_fd, &session.hw_caps) < 0) {
@@ -596,10 +529,10 @@ int main(void)
     }
     if (sandbox(render_fd >= 0) < 0 ||
         (!extdisplay_decoder_available(EXTDISPLAY_CODEC_H264) && !extdisplay_decoder_available(EXTDISPLAY_CODEC_HEVC))) {
-        status(EXTDISPLAY_IPC_UNAVAILABLE);
+        status(EXTDISPLAY_IPC_UNAVAILABLE, NULL);
         return 78;
     }
-    if (status(EXTDISPLAY_IPC_READY) < 0) return 1;
+    if (status(EXTDISPLAY_IPC_READY, NULL) < 0) return 1;
     session.last_rx = session.last_ping = now();
     for (;;) {
         int ipc_want_out = session.active &&
@@ -667,7 +600,7 @@ int main(void)
         }
         if (flush() < 0) break;
     }
-    status_reason(EXTDISPLAY_IPC_FAILED, fail_reason);
+    status(EXTDISPLAY_IPC_FAILED, fail_reason);
     extdisplay_decoder_close(session.decoder);
     extdisplay_parser_clear(&session.parser);
     return 1;

@@ -47,7 +47,7 @@ echo "$id $(ls /proc/$$/fd | sort -n | tr '\n' ' ')" >>"$t/fds"
 # As locachy-pkg does inside a job (locachy_transaction.hold_domain with
 # inside_job): the domain its runner passed down, or a refusal without one.
 if [ "$name" = locachy-app ] && [ "${1:-}" = build ] && [ -n "${TEST_SRC:-}" ]; then
-    if python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import locachy_transaction as t; t.hold_domain(sys.argv[2], inside_job=True)' \
+    if python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import locachy_transaction as t; t.hold_domain(sys.argv[2], inside_job=True)' \
         "$TEST_SRC/link" "$t/pkg.lock" 2>/dev/null; then
         echo "$id held" >>"$t/pkguse"
     else

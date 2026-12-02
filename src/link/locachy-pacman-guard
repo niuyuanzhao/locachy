@@ -28,39 +28,29 @@ Boundaries, by design:
 - pacman -Sy alone (a database refresh) runs no transaction, so no hook: it
   is not guarded, and neither is anything that writes to the host without pacman.
 """
-import fcntl
-import importlib.util
 import os
 from pathlib import Path
 import select
-import stat
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+# LOCachy's helper modules (locachy_*.py): beside this file in the source tree,
+# else /usr/local/lib/locachy (also on every python3's path: locachy.pth).
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
+                if d not in sys.path]
 LOCK = "/run/locachy/pkg.lock"  # the same domain locachy-pkg and the jobs runner use
 PACMAN_CONF = "/etc/pacman.conf"
 PACMAN_SYNC = "/var/lib/pacman/sync"
 
 
 def jobs():
-    path = Path(__file__).with_name("locachy_jobs.py")
-    if not path.is_file():
-        path = Path("/usr/local/lib/locachy/locachy_jobs.py")
-    spec = importlib.util.spec_from_file_location("locachy_jobs", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import locachy_jobs
+    return locachy_jobs
 
 
 def stack():
-    path = Path(__file__).with_name("locachy_stack.py")
-    if not path.is_file():
-        path = Path("/usr/local/lib/locachy/locachy_stack.py")
-    spec = importlib.util.spec_from_file_location("locachy_stack", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import locachy_stack
+    return locachy_stack
 
 
 def published_mismatch():
@@ -70,11 +60,9 @@ def published_mismatch():
     A record that cannot be checked refuses (fails closed)."""
     try:
         module = stack()
-        if not os.path.exists(module.RECORD):
-            return None
-        return module.check(PACMAN_SYNC, module.repositories(PACMAN_CONF), module.RECORD)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+    except ImportError as e:
         return f"the published repository databases cannot be checked ({e})"
+    return module.published_mismatch(PACMAN_SYNC, PACMAN_CONF, module.RECORD)
 
 
 def comm(pid):
@@ -143,15 +131,13 @@ def pre():
     pid = pacman_pid()
     if pid is None or not module.pacman_ancestor():
         return fail("not run by pacman; the transaction is refused")
-    os.makedirs(os.path.dirname(LOCK), mode=0o755, exist_ok=True)
-    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-            raise OSError("the package domain is not an owned regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
+        import locachy_transaction as transaction
+    except ImportError as e:
+        return fail(f"cannot take the host package domain ({e}); the transaction is refused")
+    try:
+        fd = transaction.hold_domain(LOCK, inside_job=False)
+    except (OSError, transaction.DomainBusy):
         return fail("the host package domain is busy (a LOCachy job or package operation runs); "
                     "nothing changed, try again later")
     # Checked under the domain: no LOCachy transaction can publish meanwhile.

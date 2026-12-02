@@ -10,6 +10,9 @@ out=$(realpath -m "$1")
 mkdir -p "$out"
 src=$(cd "$(dirname "$0")/.." && pwd)
 install -m 755 "$src/tools/test-apps-lifecycle-tool.sh" "$out/locachy-app"
+# The base library (tools/base-library.sh), as every program links it.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || { echo "FAIL apps-lifecycle: the base library does not build"; exit 1; }
 status=0
 for build in plain san; do
     flags=
@@ -19,7 +22,7 @@ for build in plain san; do
     # shellcheck disable=SC2086
     gcc -O2 -g -Wall -Wextra -Werror -Wno-format-truncation -D_GNU_SOURCE $flags -I"$src/base/include" -I"$src/init" \
         -DFX="\"$out/fx-$build\"" -DTOOL="\"$out/locachy-app\"" \
-        "$src/tools/test-apps-lifecycle.c" -o "$out/apps-lifecycle-$build" ||
+        "$src/tools/test-apps-lifecycle.c" $BASE_TEST_LINK -o "$out/apps-lifecycle-$build" ||
         { echo "FAIL apps-lifecycle ($build) does not build"; exit 1; }
     result=0
     timeout 240 "$out/apps-lifecycle-$build" >"$out/$build.log" 2>&1 || result=1

@@ -8,15 +8,19 @@ out=${1:-/tmp/test-settings-tor}
 rm -rf "$out"
 mkdir -p "$out"
 out=$(realpath "$out")
-cc=${CC:-cc}
+json_cflags=$(pkg-config --cflags json-c)
+json_libs=$(pkg-config --libs json-c)
+# The rest of base comes from the base library (tools/base-library.sh), whose
+# LTO objects only gcc links.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
 for kind in plain sanitized; do
     extra=
     [ "$kind" = plain ] || extra='-g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all'
     # shellcheck disable=SC2086
-    "$cc" -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections $extra \
-        -I"$src/base/include" -I"$src/base" "-DTOR_TEST_DIR=\"$out/$kind\"" \
-        "$src/tools/test-settings-tor.c" "$src/base/key-action.c" "$src/base/help.c" \
-        -Wl,--gc-sections -o "$out/test-settings-tor-$kind"
+    gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto $extra \
+        $json_cflags -I"$src/base/include" -I"$src/base" "-DTOR_TEST_DIR=\"$out/$kind\"" \
+        "$src/tools/test-settings-tor.c" $BASE_TEST_LINK $json_libs -o "$out/test-settings-tor-$kind"
     ASAN_OPTIONS=detect_leaks=0 "$out/test-settings-tor-$kind"
 done
 echo 'PASS settings: Tor rows, plain and AddressSanitizer/UBSan'

@@ -1,5 +1,5 @@
 /*
- * term [PROGRAM ARG...]: a terminal for LOCachy (TERM=linux). It opens a
+ * term [PROGRAM ARG...]: a terminal for LOCachy (TERM=xterm-256color). It opens a
  * pseudo-terminal sized to the screen, and runs PROGRAM ARG... in it, or
  * /bin/bash -l when given none. The shell and all it starts live in this
  * program's cgroup: Super+Esc freezes the whole session and pushes its
@@ -8,11 +8,8 @@
  * are kept (HISTORY of them) to scroll back to with the wheel or Shift+PgUp.
  */
 #define _XOPEN_SOURCE 600
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <poll.h>
@@ -21,7 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -122,8 +118,8 @@ static int saved_bold, saved_rev;
 
 static enum { ST_NORM, ST_ESC, ST_CSI, ST_OSC, ST_OSC_P, ST_CHARSET } state;
 static int csi_priv, param[MAX_PARAMS], nparam, osc_n;
-static uint32_t utf_cp;
-static int utf_need;
+static unsigned char utf_seq[4]; /* a UTF-8 sequence being received */
+static int utf_len, utf_need;
 
 /* Transient HUD toast for IME mode changes (disappears after ~0.8s) */
 static char toast_msg[64];
@@ -134,19 +130,6 @@ static int toast_col, toast_row, toast_w;
 static int clamp(int v, int lo, int hi)
 {
     return v < lo ? lo : v > hi ? hi : v;
-}
-
-static int is_wide(uint32_t cp)
-{
-    return (cp >= 0x1100 && cp <= 0x11FF) ||
-           (cp >= 0x2E80 && cp <= 0xA4CF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF) ||
-           (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0xFE10 && cp <= 0xFE4F) ||
-           (cp >= 0xFF01 && cp <= 0xFF60) ||
-           (cp >= 0xFFE0 && cp <= 0xFFE6) ||
-           (cp >= 0x1F300 && cp <= 0x1FAFF) ||
-           (cp >= 0x20000 && cp <= 0x2FA1F);
 }
 
 static uint32_t eff_fg(void)
@@ -208,7 +191,10 @@ static void keep_line(int r)
     if (view > 0 && view < hist_len) view++; /* what is looked at stays */
 }
 
-static void scroll_up(int r0, int r1, int n)
+/* Rows r0..r1 move n rows up (up) or down; the rows they leave are cleared.
+ * Only an upward scroll of the main screen from its top row keeps the rows
+ * leaving it in the history. */
+static void scroll_rows(int r0, int r1, int n, int up)
 {
     if (n <= 0 || r0 > r1) {
         return;
@@ -217,37 +203,15 @@ static void scroll_up(int r0, int r1, int n)
         n = r1 - r0 + 1;
     }
     selection_clear();
-    if (r0 == 0 && !in_alt) {
+    if (up && r0 == 0 && !in_alt) {
         for (int r = 0; r < n; r++) keep_line(r);
     }
-    if (soft) memmove(soft + r0, soft + r0 + n, (size_t)(r1 + 1 - r0 - n));
-    if (r1 + 1 - r0 > n) {
-        memmove(&grid[r0 * cols], &grid[(r0 + n) * cols],
-                sizeof *grid * (size_t)((r1 + 1 - r0 - n) * cols));
+    int keep = r1 + 1 - r0 - n, from = up ? r0 + n : r0, to = up ? r0 : r0 + n;
+    if (soft) memmove(soft + to, soft + from, (size_t)keep);
+    if (keep > 0) {
+        memmove(&grid[to * cols], &grid[from * cols], sizeof *grid * (size_t)(keep * cols));
     }
-    for (int r = r1 + 1 - n; r <= r1; r++) {
-        clear_span(r, 0, cols);
-    }
-    for (int r = r0; r <= r1; r++) {
-        dirty[r] = 1;
-    }
-}
-
-static void scroll_down(int r0, int r1, int n)
-{
-    if (n <= 0 || r0 > r1) {
-        return;
-    }
-    if (n > r1 - r0 + 1) {
-        n = r1 - r0 + 1;
-    }
-    selection_clear();
-    if (soft) memmove(soft + r0 + n, soft + r0, (size_t)(r1 + 1 - r0 - n));
-    if (r1 + 1 - r0 > n) {
-        memmove(&grid[(r0 + n) * cols], &grid[r0 * cols],
-                sizeof *grid * (size_t)((r1 + 1 - r0 - n) * cols));
-    }
-    for (int r = r0; r < r0 + n; r++) {
+    for (int r = up ? r1 + 1 - n : r0; r < (up ? r1 + 1 : r0 + n); r++) {
         clear_span(r, 0, cols);
     }
     for (int r = r0; r <= r1; r++) {
@@ -259,7 +223,7 @@ static void newline(void)
 {
     wrap = 0;
     if (cy == bot) {
-        scroll_up(top, bot, 1);
+        scroll_rows(top, bot, 1, 1);
     } else if (cy < rows - 1) {
         cy++;
     }
@@ -273,14 +237,14 @@ static void put_cp(uint32_t cp)
         cx = 0;
         newline();
     }
-    if (is_wide(cp) && cx == cols - 1 && autowrap) {
+    int wide = base_unicode_is_wide(cp);
+    if (wide && cx == cols - 1 && autowrap) {
         if (soft) soft[cy] = 1;
         cx = 0;
         newline();
     }
     grid[cy * cols + cx] = (struct cell){ cp, eff_fg(), eff_bg() };
     dirty[cy] = 1;
-    int wide = is_wide(cp);
     if (wide && cx < cols - 1) {
         cx++;
         grid[cy * cols + cx] = (struct cell){ 0, eff_fg(), eff_bg() }; /* wide placeholder */
@@ -317,6 +281,7 @@ static uint32_t terminal_rgb(uint32_t color)
     return color;
 }
 
+/* SGR: the attributes and colours (16 indexed, 256 indexed, direct RGB). */
 static void sgr(void)
 {
     if (nparam == 0) {
@@ -324,6 +289,7 @@ static void sgr(void)
     }
     for (int i = 0; i < nparam; i++) {
         int p = param[i];
+        uint32_t *target = p == 38 || (p >= 30 && p <= 39) || (p >= 90 && p <= 97) ? &cur_fg : &cur_bg;
         if (p == 0) {
             cur_fg = DEF_FG;
             cur_bg = DEF_BG;
@@ -334,36 +300,21 @@ static void sgr(void)
             else if (cur_fg >= INDEXED && cur_fg < INDEXED + 8) cur_fg += 8;
         } else if (p == 2 || p == 22) {
             bold = 0;
-        } else if (p == 7) {
-            rev = 1;
-        } else if (p == 27) {
-            rev = 0;
-        } else if (p >= 30 && p <= 37) {
-            cur_fg = INDEXED + (p - 30) + (bold ? 8 : 0);
-        } else if (p == 38 && i + 2 < nparam && param[i + 1] == 5) {
-            cur_fg = INDEXED + clamp(param[i + 2], 0, 255);
+        } else if (p == 7 || p == 27) {
+            rev = p == 7;
+        } else if (p == 39 || p == 49) {
+            *target = p == 39 ? DEF_FG : DEF_BG;
+        } else if ((p == 38 || p == 48) && i + 2 < nparam && param[i + 1] == 5) {
+            *target = INDEXED + clamp(param[i + 2], 0, 255);
             i += 2;
-        } else if (p == 38 && i + 4 < nparam && param[i + 1] == 2) {
-            cur_fg = ((uint32_t)(param[i + 2] & 0xFF) << 16) |
-                     ((uint32_t)(param[i + 3] & 0xFF) << 8) | (uint32_t)(param[i + 4] & 0xFF);
+        } else if ((p == 38 || p == 48) && i + 4 < nparam && param[i + 1] == 2) {
+            *target = ((uint32_t)(param[i + 2] & 0xFF) << 16) | ((uint32_t)(param[i + 3] & 0xFF) << 8) |
+                      (uint32_t)(param[i + 4] & 0xFF);
             i += 4;
-        } else if (p == 39) {
-            cur_fg = DEF_FG;
-        } else if (p >= 40 && p <= 47) {
-            cur_bg = INDEXED + (p - 40);
-        } else if (p == 48 && i + 2 < nparam && param[i + 1] == 5) {
-            cur_bg = INDEXED + clamp(param[i + 2], 0, 255);
-            i += 2;
-        } else if (p == 48 && i + 4 < nparam && param[i + 1] == 2) {
-            cur_bg = ((uint32_t)(param[i + 2] & 0xFF) << 16) |
-                     ((uint32_t)(param[i + 3] & 0xFF) << 8) | (uint32_t)(param[i + 4] & 0xFF);
-            i += 4;
-        } else if (p == 49) {
-            cur_bg = DEF_BG;
-        } else if (p >= 90 && p <= 97) {
-            cur_fg = INDEXED + (p - 90) + 8;
-        } else if (p >= 100 && p <= 107) {
-            cur_bg = INDEXED + (p - 100) + 8;
+        } else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) {
+            cur_fg = INDEXED + p % 10 + (p >= 90 || bold ? 8 : 0);
+        } else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) {
+            cur_bg = INDEXED + p % 10 + (p >= 100 ? 8 : 0);
         }
     }
 }
@@ -431,6 +382,37 @@ static void resize(int pty)
     say("term: resized to %dx%d", cols, rows);
 }
 
+/* DEC private modes (CSI ? N h/l): the cursor, autowrap, mouse reports,
+ * bracketed paste, the alternate screen. */
+static void dec_mode(int p, int on)
+{
+    if (p == 25) {
+        cursor_vis = on;
+    } else if (p == 7) {
+        autowrap = on;
+    } else if (p == 1000 || p == 1002 || p == 1003) {
+        if (on) mouse_tracking = p;
+        else if (mouse_tracking == p) mouse_tracking = 0;
+    } else if (p == 1006 || p == 2004) {
+        *(p == 1006 ? &mouse_sgr : &bracketed_paste) = on;
+    } else if ((p == 1049 || p == 47 || p == 1047) && on != in_alt) {
+        /* on: the main screen kept in alt_grid, the alternate one cleared; off: back */
+        selection_clear();
+        memcpy(on ? alt_grid : grid, on ? grid : alt_grid, sizeof *grid * (size_t)(cols * rows));
+        if (soft && alt_soft) memcpy(on ? alt_soft : soft, on ? soft : alt_soft, (size_t)rows);
+        if (soft && alt_soft && on) memset(soft, 0, (size_t)rows);
+        if (on) {
+            alt_cx = cx;
+            alt_cy = cy;
+            for (int r = 0; r < rows; r++) clear_span(r, 0, cols);
+        }
+        cx = on ? 0 : alt_cx;
+        cy = on ? 0 : alt_cy;
+        in_alt = on;
+        memset(dirty, 1, (size_t)rows);
+    }
+}
+
 static void csi(uint8_t c, int pty)
 {
     (void)pty;
@@ -438,143 +420,52 @@ static void csi(uint8_t c, int pty)
     int n = p0 > 0 ? p0 : 1;
 
     if (csi_priv) {
-        if (csi_priv != '?' || (c != 'h' && c != 'l')) return;
-        int on = c == 'h';
-        for (int i = 0; i < nparam; i++) {
-            int p = param[i];
-            if (p == 25) {
-                cursor_vis = on;
-            } else if (p == 7) {
-                autowrap = on;
-            } else if (p == 1000 || p == 1002 || p == 1003) {
-                if (on) mouse_tracking = p;
-                else if (mouse_tracking == p) mouse_tracking = 0;
-            } else if (p == 1006) {
-                mouse_sgr = on;
-            } else if (p == 2004) {
-                bracketed_paste = on;
-            } else if (p == 1049 || p == 47 || p == 1047) {
-                if (on && !in_alt) {
-                    selection_clear();
-                    memcpy(alt_grid, grid, sizeof *grid * (size_t)(cols * rows));
-                    if (soft && alt_soft) { memcpy(alt_soft, soft, (size_t)rows); memset(soft, 0, (size_t)rows); }
-                    alt_cx = cx;
-                    alt_cy = cy;
-                    in_alt = 1;
-                    for (int r = 0; r < rows; r++) {
-                        clear_span(r, 0, cols);
-                    }
-                    cx = cy = 0;
-                } else if (!on && in_alt) {
-                    selection_clear();
-                    memcpy(grid, alt_grid, sizeof *grid * (size_t)(cols * rows));
-                    if (soft && alt_soft) memcpy(soft, alt_soft, (size_t)rows);
-                    memset(dirty, 1, (size_t)rows);
-                    cx = alt_cx;
-                    cy = alt_cy;
-                    in_alt = 0;
-                }
-            }
-        }
+        for (int i = 0; csi_priv == '?' && (c == 'h' || c == 'l') && i < nparam; i++) dec_mode(param[i], c == 'h');
         return;
     }
     wrap = 0;
     switch (c) {
-    case 'A':
-        cy = clamp(cy - n, 0, rows - 1);
+    case 'A': case 'B': case 'E': case 'F': /* up, down; E and F to the line's start */
+        cy = clamp(cy + (c == 'A' || c == 'F' ? -n : n), 0, rows - 1);
+        if (c == 'E' || c == 'F') cx = 0;
         break;
-    case 'B':
-        cy = clamp(cy + n, 0, rows - 1);
+    case 'C': case 'D':
+        cx = clamp(cx + (c == 'C' ? n : -n), 0, cols - 1);
         break;
-    case 'C':
-        cx = clamp(cx + n, 0, cols - 1);
-        break;
-    case 'D':
-        cx = clamp(cx - n, 0, cols - 1);
-        break;
-    case 'E':
-        cx = 0;
-        cy = clamp(cy + n, 0, rows - 1);
-        break;
-    case 'F':
-        cx = 0;
-        cy = clamp(cy - n, 0, rows - 1);
-        break;
-    case 'G':
-    case '`':
+    case 'G': case '`':
         cx = clamp(n - 1, 0, cols - 1);
         break;
     case 'd':
         cy = clamp(n - 1, 0, rows - 1);
         break;
-    case 'H':
-    case 'f':
-        cy = clamp((p0 > 0 ? p0 : 1) - 1, 0, rows - 1);
+    case 'H': case 'f':
+        cy = clamp(n - 1, 0, rows - 1);
         cx = clamp((p1 > 0 ? p1 : 1) - 1, 0, cols - 1);
         break;
-    case 'J':
-        if (p0 == 0) {
-            clear_span(cy, cx, cols);
-            for (int r = cy + 1; r < rows; r++) {
-                clear_span(r, 0, cols);
-            }
-        } else if (p0 == 1) {
-            for (int r = 0; r < cy; r++) {
-                clear_span(r, 0, cols);
-            }
-            clear_span(cy, 0, cx + 1);
-        } else if (p0 == 2 || p0 == 3) {
-            for (int r = 0; r < rows; r++) {
-                clear_span(r, 0, cols);
-            }
-        }
+    case 'J': /* 0: to the end, 1: from the start, 2 and 3: all */
+        for (int r = p0 == 0 ? cy + 1 : 0; p0 <= 3 && r < (p0 == 1 ? cy : rows); r++) clear_span(r, 0, cols);
+        if (p0 < 2) clear_span(cy, p0 ? 0 : cx, p0 ? cx + 1 : cols);
         break;
     case 'K':
-        if (p0 == 0) {
-            clear_span(cy, cx, cols);
-        } else if (p0 == 1) {
-            clear_span(cy, 0, cx + 1);
-        } else if (p0 == 2) {
-            clear_span(cy, 0, cols);
-        }
+        if (p0 <= 2) clear_span(cy, p0 == 0 ? cx : 0, p0 == 1 ? cx + 1 : cols);
         break;
-    case 'L':
-        if (cy >= top && cy <= bot) {
-            scroll_down(cy, bot, n);
-        }
+    case 'L': case 'M': /* insert or delete lines at the cursor */
+        if (cy >= top && cy <= bot) scroll_rows(cy, bot, n, c == 'M');
         break;
-    case 'M':
-        if (cy >= top && cy <= bot) {
-            scroll_up(cy, bot, n);
-        }
-        break;
-    case '@':
-        if (n > cols - cx) {
-            n = cols - cx;
-        }
-        memmove(&grid[cy * cols + cx + n], &grid[cy * cols + cx],
+    case '@': case 'P': /* insert or delete characters at the cursor */
+        if (n > cols - cx) n = cols - cx;
+        memmove(&grid[cy * cols + cx + (c == '@' ? n : 0)], &grid[cy * cols + cx + (c == 'P' ? n : 0)],
                 sizeof *grid * (size_t)(cols - cx - n));
-        clear_span(cy, cx, cx + n);
-        break;
-    case 'P':
-        if (n > cols - cx) {
-            n = cols - cx;
-        }
-        memmove(&grid[cy * cols + cx], &grid[cy * cols + cx + n],
-                sizeof *grid * (size_t)(cols - cx - n));
-        clear_span(cy, cols - n, cols);
+        clear_span(cy, c == '@' ? cx : cols - n, c == '@' ? cx + n : cols);
         break;
     case 'X':
         clear_span(cy, cx, cx + n);
         break;
-    case 'S':
-        scroll_up(top, bot, n);
-        break;
-    case 'T':
-        scroll_down(top, bot, n);
+    case 'S': case 'T':
+        scroll_rows(top, bot, n, c == 'S');
         break;
     case 'r':
-        top = clamp((p0 > 0 ? p0 : 1) - 1, 0, rows - 1);
+        top = clamp(n - 1, 0, rows - 1);
         bot = clamp((p1 > 0 ? p1 : rows) - 1, top, rows - 1);
         cx = cy = 0;
         break;
@@ -598,11 +489,6 @@ static void csi(uint8_t c, int pty)
         break;
     case 'c':
         queue_output("\033[?6c", 5);
-        break;
-    case 'q':
-        if (csi_priv == ' ') {
-            queue_output("\033[1;0;0c", 8);
-        }
         break;
     }
 }
@@ -675,7 +561,7 @@ static void feed(uint8_t b, int pty)
         } else if (b == 'M') {
             wrap = 0;
             if (cy == top) {
-                scroll_down(top, bot, 1);
+                scroll_rows(top, bot, 1, 0);
             } else if (cy > 0) {
                 cy--;
             }
@@ -720,77 +606,35 @@ static void feed(uint8_t b, int pty)
         }
         return;
     }
+    /* A sequence may be split across reads: its bytes are kept until it is
+     * complete, then decoded as everywhere else (base_utf8_decode). */
     if (utf_need > 0) {
         if ((b & 0xC0) == 0x80) {
-            utf_cp = (utf_cp << 6) | (b & 0x3F);
+            utf_seq[utf_len++] = b;
             if (--utf_need == 0) {
-                put_cp(utf_cp);
+                const unsigned char *s = utf_seq;
+                put_cp(base_utf8_decode(&s, utf_seq + utf_len));
             }
             return;
         }
         utf_need = 0;
     }
-    if (b < 0x80) {
+    int more = b < 0x80 ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : -1;
+    if (more == 0) {
         put_cp(b);
-    } else if ((b & 0xE0) == 0xC0) {
-        utf_cp = b & 0x1F;
-        utf_need = 1;
-    } else if ((b & 0xF0) == 0xE0) {
-        utf_cp = b & 0x0F;
-        utf_need = 2;
-    } else if ((b & 0xF8) == 0xF0) {
-        utf_cp = b & 0x07;
-        utf_need = 3;
+    } else if (more > 0) {
+        utf_seq[0] = b;
+        utf_len = 1;
+        utf_need = more;
     } else {
         put_cp('?');
     }
 }
 
+/* An empty cell (a wide character's placeholder) is no bytes. */
 static size_t put_utf8(char *out, uint32_t cp)
 {
-    if (cp == 0) {
-        return 0;
-    }
-    if (cp < 0x80) {
-        out[0] = (char)cp;
-        return 1;
-    }
-    if (cp < 0x800) {
-        out[0] = (char)(0xC0 | (cp >> 6));
-        out[1] = (char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp < 0x10000) {
-        out[0] = (char)(0xE0 | (cp >> 12));
-        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[2] = (char)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    if (cp <= 0x10ffff) {
-        out[0] = (char)(0xf0 | (cp >> 18));
-        out[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
-        out[2] = (char)(0x80 | ((cp >> 6) & 0x3f));
-        out[3] = (char)(0x80 | (cp & 0x3f));
-        return 4;
-    }
-    out[0] = '?';
-    return 1;
-}
-
-static int str_cells(const char *s)
-{
-    int w = 0;
-    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
-    while (p < end) {
-        uint8_t b = *p++;
-        int n = (b < 0x80) ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-        uint32_t cp = b & (0x3Fu >> n);
-        for (int i = 0; i < n && p < end; i++) {
-            cp = (cp << 6) | (*p++ & 0x3F);
-        }
-        w += is_wide(cp) ? 2 : 1;
-    }
-    return w;
+    return cp ? (size_t)base_utf8_encode(cp, out) : 0;
 }
 
 static void show_toast(const char *msg)
@@ -799,7 +643,7 @@ static void show_toast(const char *msg)
     toast_expire = uptime() + 0.8; /* Disappear after 0.8s */
     toast_active = 1;
 
-    toast_w = str_cells(toast_msg);
+    toast_w = ui_cells(toast_msg);
     toast_col = (cols > toast_w) ? (cols - toast_w) / 2 : 0;
     toast_row = (rows > 5) ? rows - 4 : (rows > 1 ? rows - 1 : 0);
     if (toast_row >= 0 && toast_row < rows) {
@@ -973,7 +817,7 @@ static void draw(void)
     last_view = view;
     last_cursor_vis = cursor_vis;
     if (view > 0) {
-        screen_text(cols - str_cells(note), 1, note, theme_rgb(THEME_ON_ACCENT, 0x101820), theme_rgb(THEME_ACCENT, 0xB8D8FF));
+        screen_text(cols - ui_cells(note), 1, note, theme_rgb(THEME_ON_ACCENT, 0x101820), theme_rgb(THEME_ACCENT, 0xB8D8FF));
     }
     if (toast_active) {
         uint32_t bg = theme_rgb(THEME_PANEL, 0x183860);
@@ -1206,149 +1050,54 @@ static int pointer_input(const struct pointer_event *event)
     }
 }
 
+/* What a key sends, as xterm sends it: a key that types nothing its CSI (or
+ * F1..F4's SS3) sequence, with modifiers xterm's parameter 1 + Shift + 2 Alt
+ * + 4 Ctrl (CSI 1;M letter, or CSI number;M ~); a character its byte (Ctrl's
+ * control character), after ESC with Alt. Shift+PgUp/PgDn scroll back. */
 static void send_key(int pty, int key)
 {
     (void)pty;
-    const char *s = NULL;
-    char ch;
-
-    if ((key == K_PGUP || key == K_PGDN) && keys_modifiers() == KEYS_SHIFT && !in_alt) {
+    static const struct { int key; char letter, ss3; int number; } seqs[] = {
+        { K_UP, 'A', 0, 0 }, { K_DOWN, 'B', 0, 0 }, { K_RIGHT, 'C', 0, 0 }, { K_LEFT, 'D', 0, 0 },
+        { K_BOL, 'H', 0, 1 }, { K_EOL, 'F', 0, 4 }, { K_INS, 0, 0, 2 }, { K_DEL, 0, 0, 3 },
+        { K_PGUP, 0, 0, 5 }, { K_PGDN, 0, 0, 6 }, { K_F1, 'P', 1, 0 }, { K_F1 + 1, 'Q', 1, 0 },
+        { K_F1 + 2, 'R', 1, 0 }, { K_F1 + 3, 'S', 1, 0 }, { K_F1 + 4, 0, 0, 15 }, { K_F1 + 5, 0, 0, 17 },
+        { K_F1 + 6, 0, 0, 18 }, { K_F1 + 7, 0, 0, 19 }, { K_F1 + 8, 0, 0, 20 }, { K_F1 + 9, 0, 0, 21 },
+        { K_F1 + 10, 0, 0, 23 }, { K_F1 + 11, 0, 0, 24 },
+    };
+    static const short ctrl_digit[10] = { -1, -1, 0, 033, 034, 035, 036, 037, 0177, -1 }; /* Ctrl+0..Ctrl+9 */
+    int mods = keys_modifiers();
+    int modifier = 1 + !!(mods & KEYS_SHIFT) + 2 * !!(mods & KEYS_ALT) + 4 * !!(mods & KEYS_CTRL);
+    char seq[24];
+    if ((key == K_PGUP || key == K_PGDN) && mods == KEYS_SHIFT && !in_alt) {
         scroll_view((key == K_PGUP ? 1 : -1) * (rows - 1));
         return;
     }
     scroll_view(-view); /* typing shows the screen again */
-    int mods = keys_modifiers();
-    if ((mods & KEYS_ALT) && (key < 0x80 || key == K_TEXT ||
-                              (key >= K_CTRL_0 && key <= K_CTRL_0 + 9))) queue_output("\033", 1);
-    if (key == K_CTRL_0 + 2) { queue_output("\0", 1); return; }
-    if (key == K_CTRL_0 + 3) { queue_output("\033", 1); return; }
-    if (key == K_CTRL_0 + 4) { queue_output("\034", 1); return; }
-    if (key == K_CTRL_0 + 5) { queue_output("\035", 1); return; }
-    if (key == K_CTRL_0 + 6) { queue_output("\036", 1); return; }
-    if (key == K_CTRL_0 + 7) { queue_output("\037", 1); return; }
-    if (key == K_CTRL_0 + 8) { queue_output("\177", 1); return; }
-    if ((mods & KEYS_CTRL) && (key == '@' || key == ' ')) { queue_output("\0", 1); return; }
-    if ((mods & KEYS_CTRL) && (key == '^' || key == '~')) { queue_output("\036", 1); return; }
-    if ((mods & KEYS_CTRL) && key == '?') { queue_output("\177", 1); return; }
-    if ((mods & KEYS_CTRL) && key == '\b') { queue_output("\b", 1); return; }
-    if (key == '\t' && (mods & KEYS_SHIFT)) { queue_output("\033[Z", 3); return; }
-    int modifier = 1 + !!(mods & KEYS_SHIFT) + 2 * !!(mods & KEYS_ALT) + 4 * !!(mods & KEYS_CTRL);
-    if (modifier > 1) {
-        const char *final = key == K_UP ? "A" : key == K_DOWN ? "B" : key == K_RIGHT ? "C" :
-                            key == K_LEFT ? "D" : key == K_BOL ? "H" : key == K_EOL ? "F" : NULL;
-        if (final) {
-            char sequence[24];
-            int n = snprintf(sequence, sizeof sequence, "\033[1;%d%s", modifier, final);
-            queue_output(sequence, (size_t)n);
-            return;
-        }
-        int number = key == K_INS ? 2 : key == K_DEL ? 3 : key == K_PGUP ? 5 : key == K_PGDN ? 6 : 0;
-        if (key >= K_F1 && key < K_F1 + 12) {
-            static const int numbers[] = { 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24 };
-            number = numbers[key - K_F1];
-            if (key < K_F1 + 4) {
-                char sequence[24];
-                int n = snprintf(sequence, sizeof sequence, "\033[1;%d%c", modifier, 'P' + key - K_F1);
-                queue_output(sequence, (size_t)n);
-                return;
-            }
-        }
-        if (number) {
-            char sequence[24];
-            int n = snprintf(sequence, sizeof sequence, "\033[%d;%d~", number, modifier);
-            queue_output(sequence, (size_t)n);
-            return;
-        }
-    }
-
-    switch (key) {
-    case '\n':
-        s = "\r";
-        break;
-    case '\b':
-        s = "\177";
-        break;
-    case K_UP:
-        s = "\033[A";
-        break;
-    case K_DOWN:
-        s = "\033[B";
-        break;
-    case K_RIGHT:
-        s = "\033[C";
-        break;
-    case K_LEFT:
-        s = "\033[D";
-        break;
-    case K_BOL:
-        s = "\033[1~";
-        break;
-    case K_DEL:
-        s = "\033[3~";
-        break;
-    case K_EOL:
-        s = "\033[4~";
-        break;
-    case K_PGUP:
-        s = "\033[5~";
-        break;
-    case K_PGDN:
-        s = "\033[6~";
-        break;
-    case K_INS:
-        s = "\033[2~";
-        break;
-    default:
-        if (key >= K_F1 && key < K_F1 + 12) { /* as xterm sends them */
-            static const char *const fkeys[12] = { "\033OP", "\033OQ", "\033OR", "\033OS", "\033[15~",
-                "\033[17~", "\033[18~", "\033[19~", "\033[20~", "\033[21~", "\033[23~", "\033[24~" };
-            s = fkeys[key - K_F1];
-            break;
-        }
-        if (key > 0 && key < 0x80) {
-            ch = (char)key;
-            queue_output(&ch, 1);
-        } else if (key == K_TEXT) {
-            queue_output(keys_text(), strlen(keys_text()));
-        }
+    for (size_t i = 0; i < sizeof seqs / sizeof seqs[0]; i++) {
+        if (seqs[i].key != key) continue;
+        int n = modifier > 1 && seqs[i].letter ? snprintf(seq, sizeof seq, "\033[1;%d%c", modifier, seqs[i].letter) :
+                modifier > 1 ? snprintf(seq, sizeof seq, "\033[%d;%d~", seqs[i].number, modifier) :
+                seqs[i].ss3 ? snprintf(seq, sizeof seq, "\033O%c", seqs[i].letter) :
+                seqs[i].number ? snprintf(seq, sizeof seq, "\033[%d~", seqs[i].number) :
+                snprintf(seq, sizeof seq, "\033[%c", seqs[i].letter);
+        queue_output(seq, (size_t)n);
         return;
     }
-    queue_output(s, strlen(s));
-}
-
-/* Wi-Fi phys moved into locachy-net leave dangling rfkill symlinks in the
- * host root network namespace, which abort bluetui on startup. Hide only
- * unreadable rfkill entries in a private mount namespace while keeping
- * bluetui in the host network namespace with no network access. */
-static void filter_rfkill_for_bluetui(const char *prog)
-{
-    const char *base = strrchr(prog, '/');
-    base = base ? base + 1 : prog;
-    if (strcmp(base, "bluetui") != 0) return;
-    char names[16][64], targets[16][PATH_MAX];
-    int n = 0;
-    DIR *d = opendir("/sys/class/rfkill");
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL && n < 16) {
-        if (strncmp(e->d_name, "rfkill", 6) != 0) continue;
-        char path[128], type[160];
-        snprintf(path, sizeof path, "/sys/class/rfkill/%.63s", e->d_name);
-        snprintf(type, sizeof type, "%s/type", path);
-        if (access(type, R_OK) == 0 && realpath(path, targets[n]) != NULL) {
-            snprintf(names[n], sizeof names[n], "%.63s", e->d_name);
-            n++;
+    int digit = key >= K_CTRL_0 && key <= K_CTRL_0 + 9 ? ctrl_digit[key - K_CTRL_0] : -2;
+    if ((mods & KEYS_ALT) && (key < 0x80 || key == K_TEXT || digit > -2)) queue_output("\033", 1);
+    if (key == '\t' && (mods & KEYS_SHIFT)) {
+        queue_output("\033[Z", 3);
+    } else if (key == K_TEXT) {
+        queue_output(keys_text(), strlen(keys_text()));
+    } else if (digit >= 0 || (key > 0 && key < 0x80)) {
+        char ch = digit >= 0 ? (char)digit : key == '\n' ? '\r' : (char)key;
+        if (digit < 0 && (mods & KEYS_CTRL)) {
+            ch = key == '@' || key == ' ' ? 0 : key == '^' || key == '~' ? 036 : key == '?' ? 0177 : ch;
+        } else if (digit < 0 && key == '\b') {
+            ch = 0177;
         }
-    }
-    closedir(d);
-    if (unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 &&
-        mount("tmpfs", "/sys/class/rfkill", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755,size=64k") == 0) {
-        for (int i = 0; i < n; i++) {
-            char dst[128];
-            snprintf(dst, sizeof dst, "/sys/class/rfkill/%.63s", names[i]);
-            int r = symlink(targets[i], dst);
-            (void)r;
-        }
+        queue_output(&ch, 1);
     }
 }
 
@@ -1409,7 +1158,6 @@ int main(int argc, char **argv)
         unsetenv("LOCACHY_REQUEST_FD");
         unsetenv("LOCACHY_KEYMAP_TABLE");
         setenv("TERM", "xterm-256color", 1); /* what this terminal is; the rest as process 1 set it */
-        filter_rfkill_for_bluetui(cmd[0]);
         execvp(cmd[0], cmd);
         dprintf(2, "term: %s: %s\n", cmd[0], strerror(errno));
         _exit(127);

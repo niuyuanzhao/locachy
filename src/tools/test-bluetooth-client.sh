@@ -44,7 +44,10 @@ exec unshare --mount --propagation private --pid --fork --kill-child --mount-pro
     client=$!
     sleep 0.2
     kill -0 "$client"
-    ! grep -q "Bluetooth daemon" /run/bluetooth-test/late.log
+    if grep -q "Bluetooth daemon" /run/bluetooth-test/late.log; then
+        echo "FAIL stale socket started BlueZ unexpectedly" >&2
+        exit 1
+    fi
     bash "$src/link/bus-client" system &
     system=$!
     ready
@@ -62,7 +65,10 @@ exec unshare --mount --propagation private --pid --fork --kill-child --mount-pro
     kill "$client" 2>/dev/null || true
     wait "$client" 2>/dev/null || true
     client=
-    ! owner
+    if owner; then
+        echo "FAIL org.bluez still owned after isolated daemon exit" >&2
+        exit 1
+    fi
     echo "PASS BlueZ exits without an adapter when its management socket is unavailable (isolated network)"
 
     # A standard dbus-python service stands in for the daemon only for
@@ -97,13 +103,19 @@ PY
     kill -TERM "$client"
     wait "$client"
     client=
-    ! owner
+    if owner; then
+        echo "FAIL org.bluez still owned after SIGTERM" >&2
+        exit 1
+    fi
     if timeout 3 dbus-send --system --print-reply --reply-timeout=1000 \
         --dest=org.bluez / org.freedesktop.DBus.ObjectManager.GetManagedObjects >/dev/null 2>&1; then
         echo "FAIL stopped BlueZ was activated unexpectedly" >&2
         exit 1
     fi
-    ! owner
+    if owner; then
+        echo "FAIL org.bluez became owned after client request" >&2
+        exit 1
+    fi
     echo "PASS a client request cannot activate BlueZ after its service is stopped"
     rm /run/bluetooth-test/started
     bash "$src/link/bluetooth-client" >/run/bluetooth-test/restart.log 2>&1 &
@@ -114,7 +126,10 @@ PY
     wait "$system"
     system=
     for _ in $(seq 1 50); do kill -0 "$client" 2>/dev/null || break; sleep 0.1; done
-    ! kill -0 "$client" 2>/dev/null
+    if kill -0 "$client" 2>/dev/null; then
+        echo "FAIL foreground service did not exit after bus disconnect" >&2
+        exit 1
+    fi
     status=0
     wait "$client" || status=$?
     client=

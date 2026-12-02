@@ -1,20 +1,15 @@
 /*
  * test-screen-blit: screen.c's pictures without a screen: screen_blit and
  * screen_fill_px clipped to its shadow buffer at every edge, the alpha byte
- * dropped, and screen_char_cells as screen_text draws (2 for CJK, else 1).
- * Build with -DCONFIG_FREETYPE and base/fontmatch.c (fontconfig) as make.sh does.
+ * dropped, and screen_char_cells as screen_text draws (the base's Unicode
+ * widths: 2 for East Asian wide, 0 for combining marks, else 1). Built by
+ * test-interaction-regressions.sh with the base library's features
+ * (BASE_CFLAGS, with FreeType and fontconfig), as the base library builds
+ * screen.c, so that the library's screen.o is not linked as well; the rest
+ * of the base comes from the library.
  */
 #include "../base/screen.c"
 #include <assert.h>
-
-int monitor_conf(const char *name, struct monitor_conf *out)
-{
-    (void)name;
-    memset(out, 0, sizeof *out);
-    return 0;
-}
-int monitor_internal(const char *name) { (void)name; return 0; }
-int monitor_profiles_select_sysfs(void) { return 0; }
 
 static uint32_t at(int x, int y) { return shadow[(size_t)y * width + (size_t)x]; }
 
@@ -58,6 +53,7 @@ int main(void)
     assert(screen_char_cells(0x4E2D) == 2 && screen_char_cells(0xFF0C) == 2 && screen_char_cells(0x1F600) == 2);
 #endif
     assert(screen_char_cells('a') == 1 && screen_char_cells(0xE9) == 1 && screen_char_cells(0x2500) == 1);
+    assert(screen_char_cells(0x0301) == 0 && screen_char_cells(0x200D) == 0); /* combining acute, ZWJ */
     puts("PASS character cells as screen_text draws them");
     puts("ALL PASSED");
     return 0;

@@ -22,6 +22,10 @@
 #include <unistd.h>
 
 static char dir[256];
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+void screen_cursor(int shape) { (void)shape; }
 #define D(rel) (dir_path(rel))
 static char *dir_path(const char *rel);
 
@@ -38,6 +42,7 @@ static void test_leave(void);
 #define LEAVE_SETUP() test_leave()
 #define main installer_main
 #include "../progs/installer.c"
+#include "clipboard.h" /* the clipboard doubles below */
 #include "i18n-stub.h"
 #undef main
 

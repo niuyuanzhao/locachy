@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -20,6 +21,19 @@
 #include "clipboard.h"
 #include "include/wayland-data.h"
 #include "include/tty-backend.h"
+
+/* UTF-8 by name first; UTF8_STRING and TEXT are the X11 targets Xwayland
+ * maps (UTF8_STRING is UTF-8, TEXT the owner's choice: ours is UTF-8). The
+ * order is the preference for reading and the order of our own offers. */
+const char *const clipboard_text_mimes[] = { "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", NULL };
+
+int clipboard_text_mime_rank(const char *mime)
+{
+    for (int i = 0; mime && clipboard_text_mimes[i]; i++) {
+        if (strcasecmp(mime, clipboard_text_mimes[i]) == 0) return i;
+    }
+    return -1;
+}
 
 /* A program drawn in a Wayland window uses that window's standard data
  * device; everything else (and binaries without it) the host service. */
@@ -156,7 +170,7 @@ static int get_as(uint32_t operation, int primary, int *fd, size_t *size)
 int clipboard_get(int primary, int *fd, size_t *size)
 {
     if (wayland_selection()) {
-        return wl_data_clipboard_get(primary, "text/plain;charset=utf-8", fd, size);
+        return wl_data_clipboard_get(primary, clipboard_text_mimes[0], fd, size);
     }
     return get_as(CLIPBOARD_GET, primary, fd, size);
 }
@@ -196,12 +210,19 @@ static int set_as(uint32_t operation, int primary, const void *text, size_t size
 int clipboard_set(int primary, const void *text, size_t size)
 {
     if (tty_backend_active && tty_backend_active() && tty_backend_clipboard_set) {
-        int rc = tty_backend_clipboard_set((const char *)text, size);
-        (void)set_as(CLIPBOARD_SET, primary, text, size);
-        return rc == 0 ? CLIPBOARD_OK : CLIPBOARD_FAILED;
+        /* A mouse selection stays here: the terminal's clipboard is the
+         * person's real one (OSC 52 "c"), not a primary selection. */
+        if (primary) return set_as(CLIPBOARD_SET, 1, text, size);
+        /* The terminal, then the host service that in-program paste reads.
+         * The host is always set; a failure of either is reported. */
+        int sent = tty_backend_clipboard_set((const char *)text, size);
+        int host = set_as(CLIPBOARD_SET, 0, text, size);
+        if (sent < 0) return CLIPBOARD_FAILED;
+        if (sent > 0) return host == CLIPBOARD_OK ? CLIPBOARD_TRUNCATED : CLIPBOARD_FAILED;
+        return host == CLIPBOARD_OK ? CLIPBOARD_OK : CLIPBOARD_TERMINAL_ONLY;
     }
     if (wayland_selection()) {
-        return wl_data_clipboard_set(primary, "text/plain;charset=utf-8", text, size);
+        return wl_data_clipboard_set(primary, clipboard_text_mimes[0], text, size);
     }
     return set_as(CLIPBOARD_SET, primary, text, size);
 }
@@ -335,6 +356,12 @@ const char *clipboard_error(int status)
     case CLIPBOARD_EMPTY: return N_("clipboard is empty");
     case CLIPBOARD_NO_TEXT: return N_("clipboard has no text");
     case CLIPBOARD_BUSY: return N_("clipboard transfer is not complete");
+    /* Partial copies: shown on their own (or after "Partly copied: "), never
+     * after "Not copied: ". */
+    case CLIPBOARD_TRUNCATED:
+        return N_("the terminal clipboard got only the beginning; the text is too long for the terminal");
+    case CLIPBOARD_TERMINAL_ONLY:
+        return N_("the terminal clipboard has it, but paste inside this program does not: the clipboard service did not take it");
     default: return N_("clipboard service unavailable or transfer failed");
     }
 }

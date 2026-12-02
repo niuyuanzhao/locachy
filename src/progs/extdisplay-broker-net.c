@@ -25,6 +25,7 @@
 #endif
 
 #include "extdisplay-broker.h"
+#include "file-io.h"
 
 static unsigned sequence;
 static char buffer[65536];
@@ -156,12 +157,20 @@ static int link_one(struct nlmsghdr *h, void *context)
     return 0;
 }
 
+static void link_req_init(struct request *r, unsigned short type, unsigned short flags, int ifindex)
+{
+    memset(r, 0, sizeof *r);
+    r->header.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    r->header.nlmsg_type = type;
+    r->header.nlmsg_flags = flags;
+    r->link.ifi_family = AF_UNSPEC;
+    r->link.ifi_index = ifindex;
+}
+
 int nl_link_get(int nl, int ifindex, struct link_info *info)
 {
-    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-                                     .nlmsg_type = RTM_GETLINK, .nlmsg_flags = NLM_F_REQUEST } };
-    r.link.ifi_family = AF_UNSPEC;
-    r.link.ifi_index = ifindex;
+    struct request r;
+    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST, ifindex);
     memset(info, 0, sizeof *info);
     if (send_request(nl, &r) < 0) return -1;
     int e = replies(nl, r.header.nlmsg_seq, 0, link_one, info);
@@ -187,46 +196,29 @@ static int link_each(struct nlmsghdr *h, void *context)
 
 int nl_link_list(int nl, struct link_info *links, int max)
 {
-    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-                                     .nlmsg_type = RTM_GETLINK, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP } };
+    struct request r;
     struct link_list list = { links, 0, max };
-    r.link.ifi_family = AF_UNSPEC;
+    link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 0);
     if (send_request(nl, &r) < 0) return -1;
     return replies(nl, r.header.nlmsg_seq, 1, link_each, &list) < 0 ? -1 : list.count;
 }
 
 int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern)
 {
-    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-                                     .nlmsg_type = RTM_NEWLINK, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK } };
+    struct request r;
     unsigned fd = (unsigned)netns_fd;
-    r.link.ifi_family = AF_UNSPEC;
-    r.link.ifi_index = ifindex;
+    link_req_init(&r, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, ifindex);
     add_attribute(&r, IFLA_NET_NS_FD, &fd, sizeof fd);
     if (pattern) add_attribute(&r, IFLA_IFNAME, pattern, strlen(pattern) + 1);
     if (send_request(nl, &r) < 0) return -errno;
     return replies(nl, r.header.nlmsg_seq, 0, NULL, NULL);
 }
 
-int nl_link_up(int nl, int ifindex)
+int nl_link_set(int nl, int ifindex, int up)
 {
-    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-                                     .nlmsg_type = RTM_NEWLINK, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK } };
-    r.link.ifi_family = AF_UNSPEC;
-    r.link.ifi_index = ifindex;
-    r.link.ifi_flags = IFF_UP;
-    r.link.ifi_change = IFF_UP;
-    if (send_request(nl, &r) < 0) return -1;
-    return replies(nl, r.header.nlmsg_seq, 0, NULL, NULL) == 0 ? 0 : -1;
-}
-
-int nl_link_down(int nl, int ifindex)
-{
-    struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-                                     .nlmsg_type = RTM_NEWLINK, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK } };
-    r.link.ifi_family = AF_UNSPEC;
-    r.link.ifi_index = ifindex;
-    r.link.ifi_flags = 0;
+    struct request r;
+    link_req_init(&r, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, ifindex);
+    r.link.ifi_flags = up ? IFF_UP : 0;
     r.link.ifi_change = IFF_UP;
     if (send_request(nl, &r) < 0) return -1;
     return replies(nl, r.header.nlmsg_seq, 0, NULL, NULL) == 0 ? 0 : -1;
@@ -350,19 +342,6 @@ static int drain_events(int nl, int ifindex, int addresses)
 int nl_prepare_event(int nl, int ifindex) { return drain_events(nl, ifindex, 1); }
 int nl_link_event(int nl) { return drain_events(nl, 0, 0); }
 
-static int read_line(const char *path, char *out, size_t size)
-{
-    FILE *f = fopen(path, "re");
-    if (!f) return -1;
-    if (!fgets(out, (int)size, f)) {
-        fclose(f);
-        return -1;
-    }
-    fclose(f);
-    out[strcspn(out, "\n")] = 0;
-    return 0;
-}
-
 int valid_ifname(const char *name)
 {
     size_t n = strlen(name);
@@ -417,37 +396,42 @@ int sysfs_carrier(const char *name)
     char path[PATH_MAX], value[16];
     if (!valid_ifname(name)) return 0;
     snprintf(path, sizeof path, "/sys/class/net/%s/carrier", name);
-    return read_line(path, value, sizeof value) == 0 && !strcmp(value, "1");
+    return base_read_line(path, value, sizeof value) >= 0 && !strcmp(value, "1");
 }
 
 int sysfs_ifindex(const char *name)
 {
-    char path[PATH_MAX], value[32], *end;
+    char path[PATH_MAX];
+    long long v = 0;
     if (!valid_ifname(name)) return -1;
     snprintf(path, sizeof path, "/sys/class/net/%s/ifindex", name);
-    if (read_line(path, value, sizeof value) < 0) return -1;
-    long v = strtol(value, &end, 10);
-    return *end || v <= 0 || v > INT_MAX ? -1 : (int)v;
+    if (base_read_ll(path, &v) < 0 || v <= 0 || v > INT_MAX) return -1;
+    return (int)v;
 }
 
-static void format_address(const unsigned char *a, int length, char *out)
+int format_hwaddr(const struct link_info *info, char *out, size_t size)
 {
+    const unsigned char *a = info->perm;
+    int length = info->perm_len, any = 0;
+    for (int i = 0; i < length; i++) any |= a[i];
+    if (!any) {
+        a = info->address;
+        length = info->address_len;
+    }
+    if (length <= 0 || (size_t)length * 3 > size) return -1;
     size_t used = 0;
     out[0] = 0;
     for (int i = 0; i < length; i++) used += (size_t)sprintf(out + used, i ? ":%02x" : "%02x", a[i]);
+    return 0;
 }
 
 int identity_of(int nl, const char *name, int ifindex, struct identity *id)
 {
     struct link_info info;
     char path[PATH_MAX], real[PATH_MAX];
-    int perm = 0;
     memset(id, 0, sizeof *id);
     if (!valid_ifname(name) || nl_link_get(nl, ifindex, &info) < 0 || strcmp(info.name, name) != 0) return -1;
-    for (int i = 0; i < info.perm_len; i++) perm |= info.perm[i];
-    if (perm) format_address(info.perm, info.perm_len, id->address);
-    else if (info.address_len > 0) format_address(info.address, info.address_len, id->address);
-    else return -1;
+    if (format_hwaddr(&info, id->address, sizeof id->address) < 0) return -1;
     snprintf(path, sizeof path, "/sys/class/net/%s/device", name);
     if (!realpath(path, real)) strcpy(id->device, "-");
     else if (strlen(real) < sizeof id->device) strcpy(id->device, real);

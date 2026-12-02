@@ -336,6 +336,8 @@ def run(tmp):
     prog = tmp / "prog"
     prog.mkdir()
     shutil.copy(SOURCE / "link/locachy-winiso", prog / "locachy-winiso")
+    # The real configuration module (the program imports it from its own directory under -I).
+    shutil.copy(SOURCE / "link/locachy_config.py", prog / "locachy_config.py")
     (prog / "locachy_jobs.py").write_text('''import json, os
 def execution_mode():
     return os.environ.get("TEST_JOBS_MODE", "offline").split("-")[0]
@@ -375,6 +377,25 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     check("path windows before any fetch: status 3", r.returncode == 3 and r.stdout == "", f"{r.returncode} {r.stdout!r}")
     r = winiso("fetch", "windows", "--lang", "eo")
     check("fetch --lang in a language Microsoft has no ISO in: status 2", r.returncode == 2, f"{r.returncode} {r.stderr!r}")
+
+    # --- languages ---
+    r = winiso("languages", "--tsv")
+    tsv_rows = [line.split("\t") for line in r.stdout.splitlines()]
+    check("languages --tsv returns all 38 supported BCP-47 tags sorted with labels",
+          r.returncode == 0 and not r.stderr and len(tsv_rows) == 38
+          and all(len(row) == 2 and re.fullmatch(r"[a-z]{2}-[A-Z]{2}", row[0]) and row[1] for row in tsv_rows)
+          and [row[0] for row in tsv_rows] == sorted(row[0] for row in tsv_rows)
+          and ["en-US", "English (United States)"] in tsv_rows
+          and ["zh-CN", "Chinese (Simplified)"] in tsv_rows
+          and ["zh-TW", "Chinese (Traditional)"] in tsv_rows,
+          f"rc={r.returncode} n={len(tsv_rows)} err={r.stderr!r}")
+    r = winiso("languages", "--json")
+    lang_json = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []
+    check("languages --json returns all 38 entries with tag, label and published_row",
+          r.returncode == 0 and not r.stderr and len(lang_json) == 38
+          and [it["tag"] for it in lang_json] == [row[0] for row in tsv_rows]
+          and all(it.get("published_row", "").endswith(" 64-bit") for it in lang_json),
+          f"rc={r.returncode} n={len(lang_json)} err={r.stderr!r}")
 
     # --- check: no ISO directory, no system job, one bounded range request ---
     chain = ["page", "tags", "mdt", "ovdf", "sku", "link"]
@@ -561,6 +582,36 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     check("path windows --lang: that ISO", r.returncode == 0 and r.stdout.splitlines() == [str(final.resolve())],
           f"{r.returncode} {r.stdout!r}")
 
+    # --- a same-size change to the verified ISO is refused: the quick check (size, mtime, inode, device) notices an
+    # in-place write, and --verify (a full SHA-256) notices any change even when the modification time is put back ---
+    record_now = json.loads((isos / "windows-11-en-US.iso.json").read_text())
+    final_st = os.stat(final)
+    check("good download: the record holds the file's size, modification time, inode and device for the quick check",
+          record_now.get("mtime_ns") == final_st.st_mtime_ns and record_now.get("ino") == final_st.st_ino
+          and record_now.get("dev") == final_st.st_dev and record_now.get("size") == final_st.st_size, repr(record_now))
+    verified_bytes = final.read_bytes()
+    tampered = bytes([verified_bytes[0] ^ 0xFF]) + verified_bytes[1:]
+    with open(final, "r+b") as f:
+        f.write(tampered)
+    os.utime(final, ns=(final_st.st_atime_ns, final_st.st_mtime_ns + 1_000_000_000))
+    r = winiso("path", "windows")
+    check("same-size tampering (new bytes, changed mtime): path windows refuses it, nothing printed",
+          r.returncode == 3 and r.stdout == "", f"{r.returncode} {r.stdout!r}")
+    r = winiso("path", "windows", "--verify")
+    check("same-size tampering (new bytes, changed mtime): path windows --verify refuses it, nothing printed",
+          r.returncode == 3 and r.stdout == "", f"{r.returncode} {r.stdout!r}")
+    os.utime(final, ns=(final_st.st_atime_ns, final_st.st_mtime_ns))
+    r = winiso("path", "windows", "--verify")
+    check("same-size tampering with the modification time put back: path windows --verify refuses it",
+          r.returncode == 3 and r.stdout == "", f"{r.returncode} {r.stdout!r}")
+    with open(final, "r+b") as f:
+        f.write(verified_bytes)
+    os.utime(final, ns=(final_st.st_atime_ns, final_st.st_mtime_ns))
+    r = winiso("path", "windows")
+    check("the verified bytes back with the record's identity: path windows gives the ISO again",
+          r.returncode == 0 and r.stdout.splitlines() == [str(final.resolve())] and final.read_bytes() == verified_bytes,
+          f"{r.returncode} {r.stdout!r}")
+
     # --- the same ISO again: nothing requested ---
     mark = len(world.log)
     r = winiso("fetch", "windows", "--lang", "en-US")
@@ -574,7 +625,9 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     de = final_of("11", "de-DE")
     check("checksum mismatch: status 5, the download deleted, nothing kept",
           r.returncode == 5 and "not the" in r.stderr and not de.exists()
-          and not any(p.name.startswith("windows-11-de-DE") for p in (isos / ".partial").iterdir())
+          # (TARGET.lock of the shared transaction stays by design: it holds no data)
+          and not any(p.name.startswith("windows-11-de-DE") and not p.name.endswith(".lock")
+                      for p in (isos / ".partial").iterdir())
           and not any(p.name.startswith("windows-11-de-DE") for p in (isos / ".partial/dl").iterdir()),
           f"{r.returncode} {r.stderr!r}")
     r = winiso("path", "windows")
@@ -865,8 +918,7 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
     check("static: as_nobody puts setpriv inside in_net when real_root() and curl_download uses as_nobody",
           as_nobody_block is not None and curl_dl_block is not None
           and "if real_root():" in as_nobody_block.group(0)
-          and '"setpriv"' in as_nobody_block.group(0)
-          and "--no-new-privs" in as_nobody_block.group(0)
+          and "locachy_sys.nobody_argv(cmd)" in as_nobody_block.group(0)
           and "return in_net(cmd)" in as_nobody_block.group(0)
           and "as_nobody(cmd)" in curl_dl_block.group(0),
           "as_nobody/curl_download privilege-drop structure mismatch")

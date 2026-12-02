@@ -32,8 +32,7 @@ int base_raw_next(struct base_raw_key *out);
 /* Fractional scroll samples in pointer_last(), independently opt-in from the
  * existing pointer_scroll_events boundary API. Returns the previous setting. */
 int pointer_scroll_precision(int on);
-/* Backend hooks are weak so existing standalone keyboard tests need not link
- * this optional consumer. Programs use the strong API above. */
+/* Optional, HOOK_RAW in tools/base-library.sh: weak, so a program without raw input links none. */
 __attribute__((weak)) int base_raw_pending(void);
 __attribute__((weak)) int base_raw_exclusive(void);
 __attribute__((weak)) void base_raw_emit(uint32_t device, uint32_t code, uint32_t keysym,

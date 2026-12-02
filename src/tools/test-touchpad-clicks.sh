@@ -12,22 +12,31 @@ set -euo pipefail
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-touchpad-clicks.sh NEW_OUTPUT_DIRECTORY}
 [[ "$out" = /* && ! -e "$out" ]] || { echo 'Output must be a new absolute directory' >&2; exit 2; }
+# Source-text gates, not behaviour: they only check that the shipped labwc-rc.xml
+# and settings.c carry the lines settings writes. The verdict of this script is the
+# real libinput run below (its PASS line in the program's output), not these gates.
 grep -q '^      <tap>yes</tap>$' "$src/link/labwc-rc.xml" &&
     grep -q '^      <clickMethod></clickMethod>$' "$src/link/labwc-rc.xml" ||
     { echo 'FAIL labwc-rc.xml lacks the tap and clickMethod lines settings writes'; exit 1; }
 [ "$(grep -c '<tap>\|<clickMethod>' "$src/link/labwc-rc.xml")" = 2 ] ||
     { echo 'FAIL labwc-rc.xml names tap or clickMethod elsewhere (settings rewrites every such line)'; exit 1; }
-echo 'PASS labwc-rc.xml: one tap line (yes, as labwc defaults) and one empty clickMethod line for settings'
+echo 'source text (not behaviour) OK: labwc-rc.xml has one tap line (yes, as labwc defaults) and one empty clickMethod line for settings'
 # labwc reads the acceleration as pointerSpeed (src/config/rcxml.c) and
 # ignores unknown elements silently.
 [ "$(grep -c '^      <pointerSpeed>0\.4</pointerSpeed>$' "$src/link/labwc-rc.xml")" = 1 ] &&
     ! grep -q 'pointerAcceleration' "$src/link/labwc-rc.xml" "$src/progs/settings.c" ||
     { echo 'FAIL labwc-rc.xml or settings does not use labwc pointerSpeed for the acceleration'; exit 1; }
-echo 'PASS labwc-rc.xml and settings write the acceleration as pointerSpeed, the element labwc reads'
+echo 'source text (not behaviour) OK: labwc-rc.xml and settings write the acceleration as pointerSpeed, the element labwc reads (labwc parsing itself is not exercised here)'
 mkdir -p "$out/dev/input" "$out/etc-libinput" "$out/quirks"
-read -r -a libinput_flags <<<"$(pkg-config --cflags --libs libinput)"
-gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" \
-    "$src/tools/test-touchpad-clicks.c" "${libinput_flags[@]}" -lm -o "$out/touchpad-clicks"
+read -r -a libinput_cflags <<<"$(pkg-config --cflags libinput)"
+read -r -a libinput_libs <<<"$(pkg-config --libs libinput)"
+# The rest of base comes from the base library (tools/base-library.sh).
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+read -r -a base_link <<<"$BASE_TEST_LINK"
+gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" \
+    "${libinput_cflags[@]}" "$src/tools/test-touchpad-clicks.c" "${base_link[@]}" "${libinput_libs[@]}" \
+    -o "$out/touchpad-clicks"
 for n in 100 101 102; do touch "$out/dev/input/event$n"; done
 for n in null zero full; do touch "$out/dev/$n"; done
 ln -s /proc/self/fd "$out/dev/fd"

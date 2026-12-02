@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "base.h"
+#include "exec.h"
 #include "edit-filesearch.h"
 #include "edit-search.h"
 #include <glib.h>
@@ -80,20 +81,12 @@ static uint64_t get64(const unsigned char *p)
     for (int i = 0; i < 8; i++) n = (n << 8) | p[i];
     return n;
 }
-static void checksum(const char *text, size_t len, uint8_t out[20])
-{
-    GChecksum *c = g_checksum_new(G_CHECKSUM_SHA1);
-    char header[40];
-    int n = snprintf(header, sizeof header, "blob %zu", len);
-    g_checksum_update(c, (const guchar *)header, (gssize)n + 1);
-    g_checksum_update(c, (const guchar *)text, (gssize)len);
-    gsize size = 20;
-    g_checksum_get_digest(c, out, &size);
-    g_checksum_free(c);
-}
 
 /* No fsuid-only impersonation: supplementary groups and saved IDs are dropped
- * too. Filesystem enumeration starts only after this succeeds. */
+ * too. Filesystem enumeration starts only after this succeeds. Root takes
+ * the user's identity with the base library's drop (initgroups, all IDs, no
+ * new privileges, checked); any other caller must already be the user, with
+ * no group the user lacks. */
 static int drop_user(void)
 {
     struct passwd *pw = getpwuid(EDIT_USER);
@@ -110,24 +103,21 @@ static int drop_user(void)
         if (getgrouplist(pw->pw_name, gid, groups, &n) < 0) { free(groups); return EACCES; }
     }
     if (geteuid() == 0) {
-        if (setgroups((size_t)n, groups) < 0 || setresgid(gid, gid, gid) < 0 ||
-            setresuid(EDIT_USER, EDIT_USER, EDIT_USER) < 0) {
-            int e = errno; free(groups); return e;
-        }
-    } else {
-        int have = getgroups(0, NULL);
-        gid_t *actual = have > 0 ? malloc((size_t)have * sizeof *actual) : NULL;
-        int ok = getuid() == EDIT_USER && geteuid() == EDIT_USER && getgid() == gid && getegid() == gid;
-        if (have < 0 || (have && (!actual || getgroups(have, actual) < 0))) ok = 0;
-        for (int i = 0; i < have && ok; i++) {
-            int found = 0;
-            for (int j = 0; j < n; j++) if (actual[i] == groups[j]) found = 1;
-            if (!found) ok = 0;
-        }
-        free(actual);
-        if (!ok || setresgid(gid, gid, gid) < 0 || setresuid(EDIT_USER, EDIT_USER, EDIT_USER) < 0) {
-            free(groups); return EACCES;
-        }
+        free(groups);
+        return base_drop_to_user(pw->pw_name, EDIT_USER, gid) < 0 ? errno : 0;
+    }
+    int have = getgroups(0, NULL);
+    gid_t *actual = have > 0 ? malloc((size_t)have * sizeof *actual) : NULL;
+    int ok = getuid() == EDIT_USER && geteuid() == EDIT_USER && getgid() == gid && getegid() == gid;
+    if (have < 0 || (have && (!actual || getgroups(have, actual) < 0))) ok = 0;
+    for (int i = 0; i < have && ok; i++) {
+        int found = 0;
+        for (int j = 0; j < n; j++) if (actual[i] == groups[j]) found = 1;
+        if (!found) ok = 0;
+    }
+    free(actual);
+    if (!ok || setresgid(gid, gid, gid) < 0 || setresuid(EDIT_USER, EDIT_USER, EDIT_USER) < 0) {
+        free(groups); return EACCES;
     }
     free(groups);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return errno;
@@ -319,7 +309,7 @@ static void scan_text(struct worker *w, const char *path, const char *text, size
     if (buffer_init(&b) < 0 || buffer_set(&b, text, len) < 0) {
         buffer_free(&b); warning(w, path, ENOMEM); return;
     }
-    uint8_t td[20]; checksum(text, len, td);
+    uint8_t td[20]; file_blob_digest(text, len, td);
     size_t at = 0, cursor = 0, line = 1, col = 1, start, end;
     while (!w->stopped && search_find(&w->search, &b, at, 0, 0, len, &start, &end)) {
         while (cursor < start) {
@@ -352,7 +342,7 @@ static void scan_file(struct worker *w, const char *path, const char *source, si
     uint8_t digest[20];
     if (source) {
         if (len > FILE_MAX) { w->stats.skipped++; warning(w, path, EFBIG); return; }
-        checksum(source, len, digest);
+        file_blob_digest(source, len, digest);
     } else {
         struct file_format format;
         int flags;
@@ -691,6 +681,23 @@ static int user_snapshot(const char *path, char **text, size_t *len, struct file
     memcpy(digest, header + 24, 20);
     return 0;
 }
+/* The text a replacement is checked against: *CURRENT (an open buffer) or
+ * PATH's disk snapshot (user_snapshot, then owned by *OWNED). Its disk and
+ * normalized digests must still be WANT and WANT_TEXT: 0, ESTALE or an errno. */
+static int recheck(const char *path, const char **current, size_t *len, char **owned, struct file_format *format,
+                   const uint8_t want[20], const uint8_t want_text[20], uint8_t digest[20], uint8_t td[20])
+{
+    if (*current) {
+        if (*len > FILE_MAX) return EFBIG;
+        file_blob_digest(*current, *len, digest);
+    } else {
+        int err = user_snapshot(path, owned, len, format, digest);
+        *current = *owned;
+        if (err) return err;
+    }
+    file_blob_digest(*current, *len, td);
+    return memcmp(want, digest, 20) || memcmp(want_text, td, 20) ? ESTALE : 0;
+}
 int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const char *replace,
                             const char *current, size_t len, struct edit_filesearch_plan *plan, char *error, size_t size)
 {
@@ -711,18 +718,7 @@ int edit_filesearch_prepare(struct edit_filesearch *s, const char *path, const c
     char *owned = NULL;
     struct file_format format = {ENC_UTF8, 0, EOL_LF};
     uint8_t digest[20], td[20];
-    int err = 0;
-    if (current) {
-        if (len > FILE_MAX) err = EFBIG;
-        else checksum(current, len, digest);
-    } else {
-        err = user_snapshot(path, &owned, &len, &format, digest);
-        current = owned;
-    }
-    if (!err) {
-        checksum(current, len, td);
-        if (memcmp(first->digest, digest, 20) || memcmp(first->text_digest, td, 20)) err = ESTALE;
-    }
+    int err = recheck(path, &current, &len, &owned, &format, first->digest, first->text_digest, digest, td);
     struct buffer b = {0}; struct search search = {0};
     struct replacement *r = NULL;
     if (!err && (buffer_init(&b) < 0 || buffer_set(&b, current, len) < 0)) err = ENOMEM;
@@ -765,17 +761,7 @@ int edit_filesearch_plan_validate(const struct edit_filesearch_plan *p, const ch
     if (!p || !p->path || !p->text || !!current != p->from_buffer) return EINVAL;
     uint8_t digest[20], td[20];
     char *owned = NULL; struct file_format f;
-    int err = 0;
-    if (current) {
-        if (len > FILE_MAX) return EFBIG;
-        checksum(current, len, digest);
-    } else {
-        err = user_snapshot(p->path, &owned, &len, &f, digest); current = owned;
-    }
-    if (!err) {
-        checksum(current, len, td);
-        if (memcmp(p->digest, digest, 20) || memcmp(p->text_digest, td, 20)) err = ESTALE;
-    }
+    int err = recheck(p->path, &current, &len, &owned, &f, p->digest, p->text_digest, digest, td);
     free(owned); return err;
 }
 void edit_filesearch_plan_free(struct edit_filesearch_plan *p)

@@ -2,8 +2,8 @@
  * test-search-index.c: unit tests for the portable SQLite/FTS5 search engine
  * (progs/search-index.h, progs/search-index.c).
  *
- * Uses a temporary directory created via mkdtemp under $CLAUDE_JOB_DIR/tmp
- * (falling back to /tmp) and removes all temporary files on exit.
+ * Uses a temporary directory created via mkdtemp under $TMPDIR (or /tmp) and
+ * removes all temporary files on exit.
  */
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
@@ -39,20 +39,10 @@ static char g_tmpdir[256];
 
 static void make_tmpdir(void)
 {
-    const char *job = getenv("CLAUDE_JOB_DIR");
-    if (job && job[0]) {
-        char base[200];
-        int n = snprintf(base, sizeof base, "%s/tmp", job);
-        if (n > 0 && (size_t)n < sizeof base) {
-            (void)mkdir(base, 0700);
-            n = snprintf(g_tmpdir, sizeof g_tmpdir, "%s/search-idx-test-XXXXXX", base);
-            if (n > 0 && (size_t)n < sizeof g_tmpdir && mkdtemp(g_tmpdir) != NULL) {
-                return;
-            }
-        }
-    }
-    snprintf(g_tmpdir, sizeof g_tmpdir, "/tmp/search-idx-test-XXXXXX");
-    if (!mkdtemp(g_tmpdir)) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    int n = snprintf(g_tmpdir, sizeof g_tmpdir, "%s/search-idx-test-XXXXXX", tmp);
+    if (n < 0 || (size_t)n >= sizeof g_tmpdir || !mkdtemp(g_tmpdir)) {
         perror("mkdtemp");
         exit(2);
     }
@@ -185,6 +175,16 @@ static void test_dirs_moves_and_subtrees(void)
     CHECK(search_index_set_text(idx, f1, "alpha beta quarterly revenue summary", 36) == SEARCH_OK);
     CHECK(search_index_set_text(idx, f2, "meeting notes for architecture review", 37) == SEARCH_OK);
     CHECK(search_index_commit(idx) == SEARCH_OK);
+
+    int64_t f_count = -1, d_count = -1;
+    CHECK(search_index_counts(idx, &f_count, &d_count) == SEARCH_OK);
+    CHECK(f_count == 2 && d_count == 2);
+
+    char joined[64];
+    CHECK(search_join_path("/home/alice", "notes.md", joined, sizeof joined) == 0);
+    CHECK(strcmp(joined, "/home/alice/notes.md") == 0);
+    CHECK(search_join_path("/", "notes.md", joined, sizeof joined) == 0);
+    CHECK(strcmp(joined, "/notes.md") == 0);
 
     char path[SEARCH_PATH_MAX];
     CHECK(search_index_dir_path(idx, work, path, sizeof path) == SEARCH_OK);

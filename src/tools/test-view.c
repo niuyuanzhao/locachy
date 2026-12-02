@@ -37,6 +37,10 @@ int screen_open(const char *font) { (void)font; return 1; }
 int screen_cols(void) { return COLS; }
 int screen_rows(void) { return ROWS; }
 int screen_window_top(void) { return window_top; }
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
 void screen_pixels(int *w, int *h) { *w = screen_w; *h = screen_h; }
 void screen_cells(int *w, int *h, int *t) { *w = CW; *h = CH; *t = TOP; }
 double screen_scale(void) { return 1; }
@@ -135,16 +139,6 @@ int open_in_home(const char *with, const char *target_)
 {
     assert(with == NULL);
     snprintf(opened_target, sizeof opened_target, "%s", target_);
-    return 0;
-}
-
-/* Process 1's control socket: home asked to the front. */
-static int home_asked;
-int control_fd(void) { return 5; }
-int control_send_fields(int sock, const char *const *fields)
-{
-    assert(sock == 5 && fields[0] && !fields[1]);
-    home_asked += !strcmp(fields[0], "home");
     return 0;
 }
 
@@ -2282,7 +2276,31 @@ static void colors_saved(void)
     settings.paper = 0;
     state_load(NULL, &s);
     assert(settings.render_mode == CM_PAPER && settings.paper == 0xF0E0C0);
-    do_action(A_COLOR_NORMAL);
+    color_mode(-1);
+}
+
+/* Two view windows saving at once (each was a fixed ".new" file and no lock):
+ * every save is built on the other's under the state file's lock, so both
+ * documents' places are there at the end. */
+static void state_two_writers(void)
+{
+    static const char other[] = "/nonexistent/other-window.pdf";
+    char mine[PATH_MAX + 2];
+    snprintf(mine, sizeof mine, "\t%s\n", doc.path);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        snprintf(doc.path, sizeof doc.path, "%s", other);
+        for (int i = 0; i < 40; i++) state_save();
+        _exit(0);
+    }
+    for (int i = 0; i < 40; i++) state_save();
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    char *stored = state_read();
+    assert(stored && strstr(stored, "\t/nonexistent/other-window.pdf\n") && strstr(stored, mine));
+    free(stored);
+    printf("PASS two windows saving the state file at once: both documents' places kept (locked, atomic)\n");
 }
 
 /* Overview: columns 1 to 8 (here 4, of pages.pdf's ten), right to left. */
@@ -2360,16 +2378,11 @@ static void recent_kept(void)
 
 static void folder_asked(void)
 {
-    char want[PATH_MAX], got[PATH_MAX] = "";
+    char want[PATH_MAX];
     snprintf(want, sizeof want, "%s", doc.path);
     *strrchr(want, '/') = '\0';
-    FILE *f = fopen(FILES_REQUEST, "r");
-    assert(f && fgets(got, sizeof got, f));
-    fclose(f);
-    unlink(FILES_REQUEST);
-    got[strcspn(got, "\n")] = '\0';
-    assert(!strcmp(got, want) && home_asked == 1);
-    printf("PASS File > Open Containing Folder: %s for home's file manager (FILES_REQUEST), home asked to the front\n", got);
+    assert(!strcmp(opened_target, want));
+    printf("PASS File > Open Containing Folder: open_in_home(NULL, \"%s\"), home's own request queue\n", opened_target);
 }
 
 static void tab_a_ready(void)
@@ -3330,7 +3343,7 @@ int main(int argc, char **argv)
     color_keys(2); until(paper_drawn); idle(); check(colors_paper);
     key('v', KEYS_ALT); downs(19); key('\n', 0); until(paper_drawn); idle(); check(colors_toggle_off);
     key('v', KEYS_ALT); downs(19); key('\n', 0); until(paper_drawn); idle(); check(colors_toggle_on);
-    check(colors_saved); idle(); check(colors_normal);
+    check(colors_saved); check(state_two_writers); idle(); check(colors_normal);
     run("sample.pdf: colour modes", sample("sample.pdf"));
 
     /* Overview columns and the reading direction. */

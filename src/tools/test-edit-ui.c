@@ -5,15 +5,76 @@
  * scripted, the clipboard is captured, files_pick and Rime are stubs. As
  * root it checks that files are the user's (uid 1000).
  *   test-edit-ui DIR   (DIR: made for the files)
- * Build with CONFIG_IME (the stubbed input method), base/ui.c and edit's
- * modules; run in the development root (git, inotify).
+ * Build with CONFIG_IME (the stubbed input method) and edit's modules,
+ * linked with the base library; run in the development root (git, inotify).
+ * The suites built on this fixture (test-edit-*-ui, -multicursor,
+ * -workspace, -kate) include it before anything else.
  */
+
+/* The stand-ins below replace base library functions whose modules (screen.c,
+ * keys.c, pointer.c, ...) are linked all the same for their other functions.
+ * Each is test_NAME, and edit.c and the base routines included below call it
+ * by that name (the linker's --wrap does not reach LTO code). */
+#define say test_say
+#define uptime test_uptime
+#define screen_open test_screen_open
+#define screen_cols test_screen_cols
+#define screen_rows test_screen_rows
+#define screen_cells test_screen_cells
+#define screen_char_cells test_screen_char_cells
+#define screen_fill test_screen_fill
+#define screen_text test_screen_text
+#define screen_fill_px test_screen_fill_px
+#define screen_blit test_screen_blit
+#define screen_flush test_screen_flush
+#define screen_bar test_screen_bar
+#define screen_cursor test_screen_cursor
+#define screen_is_extended test_screen_is_extended
+#define screen_output_current test_screen_output_current
+#define keys_open test_keys_open
+#define content_font_new test_content_font_new
+#define content_font_free test_content_font_free
+#define content_font_set_size_px test_content_font_set_size_px
+#define content_font_metrics test_content_font_metrics
+#define content_font_draw test_content_font_draw
+#define keys_modifiers test_keys_modifiers
+#define keys_last_name test_keys_last_name
+#define pointer_last test_pointer_last
+#define key_poll_timeout test_key_poll_timeout
+#define key_poll_many test_key_poll_many
+#define clipboard_set test_clipboard_set
+#define clipboard_get test_clipboard_get
+#define clipboard_error test_clipboard_error
+#define files_pick test_files_pick
+#define open_user_dirs test_open_user_dirs
+#define ime_init test_ime_init
+#define ime_done test_ime_done
+#define ime_set_focus test_ime_set_focus
+#define ime_has_focus test_ime_has_focus
+#define ime_cycle_mode test_ime_cycle_mode
+#define ime_set_mode test_ime_set_mode
+#define ime_mode test_ime_mode
+#define ime_mode_label test_ime_mode_label
+#define ime_mode_desc test_ime_mode_desc
+#define ime_width_key test_ime_width_key
+#define key_close_kept test_key_close_kept
+#define ime_toggle_width test_ime_toggle_width
+#define ime_action test_ime_action
+#define ime_process_key test_ime_process_key
+#define ime_get_commit test_ime_get_commit
+#define ime_get_overlay test_ime_get_overlay
+
 #define main edit_main
 #ifndef EDIT_TEST_SOURCE
 #define EDIT_TEST_SOURCE "../progs/edit.c"
 #endif
 #include EDIT_TEST_SOURCE
 #undef main
+/* The base routines edit draws and reads keys through (buttons, menus, the
+ * line editor, F1's help), compiled here so that they reach the stand-ins;
+ * the library's own ui.o and help.o are then not linked. */
+#include "ui.c"
+#include "help.c"
 #ifndef LOCACHY_I18N_STUB_H
 #include "i18n-stub.h"
 #endif
@@ -38,6 +99,10 @@ static struct theme_palette test_theme = {
     .rgb = { [THEME_BG] = 0xF6F8FB, [THEME_FG] = 0x202934, [THEME_SURFACE] = 0xE9EEF5,
              [THEME_PANEL] = 0xE4EBF4, [THEME_SELECTION] = 0xABC0D9, [THEME_ACCENT] = 0x3172C0 },
 };
+/* Not renamed: theme_get is theme.h's weak hook and the tests do not link
+ * theme.o (no HOOK_THEME), so this definition is the one the separately
+ * compiled edit modules call; under another name they would get none and
+ * draw only the fallback colours. */
 const struct theme_palette *theme_get(void) { return &test_theme; }
 
 void say(const char *fmt, ...)
@@ -129,6 +194,15 @@ void screen_bar(const char *title, const char *ime)
 void screen_cursor(int shape)
 {
     (void)shape;
+}
+/* One screen: hit places and menus are on no output of their own. */
+int screen_is_extended(void)
+{
+    return 0;
+}
+int screen_output_current(void)
+{
+    return 0;
 }
 int keys_open(void)
 {
@@ -292,6 +366,7 @@ int clipboard_get(int primary, int *fd, size_t *size)
 {
     int f = memfd_create("clip", 0);
     CHECK(f >= 0 && write(f, clip[primary], clip_len[primary]) == (ssize_t)clip_len[primary]);
+    CHECK(lseek(f, 0, SEEK_SET) == 0); /* as the clipboard service hands it: read from the start */
     *fd = f;
     *size = clip_len[primary];
     return CLIPBOARD_OK;
@@ -368,7 +443,11 @@ int ime_width_key(int key, int mods) /* no width keys: Rime's are not set up her
     (void)key; (void)mods;
     return 0;
 }
-void key_close_kept(void) {}
+static int close_kept_calls; /* key_close_kept calls: a close read is kept at once */
+void key_close_kept(void)
+{
+    close_kept_calls++;
+}
 const char *ime_toggle_width(void)
 {
     return NULL;
@@ -422,6 +501,17 @@ int ime_get_overlay(char *row1, char *row2, size_t size)
 
 /* Helpers. */
 static int is_root;
+
+/* d's highlighting, parsed whole; without it (a grammar not installed, a
+ * query that does not compile) a FAIL line with edit-syntax.c's reason. */
+static void parse_syntax(struct doc *d)
+{
+    if (!d->syntax) {
+        printf("FAIL %s: no highlighting: %s\n", d->path, d->syntax_why);
+        exit(1);
+    }
+    CHECK(syntax_parse(d->syntax, &d->buf, 0) == 1);
+}
 
 /* A key as keys.c gives it: Ctrl with a letter as its control character,
  * the name of the key for keys_last_name. */
@@ -727,8 +817,7 @@ static void test_brackets_comments(void)
     struct tab *t = open_text("b.c", "f(\"(\", a[1]);\n  int x;\n  int y;\n");
     struct doc *d = t->doc;
     size_t a, b;
-    CHECK(d->syntax);
-    syntax_parse(d->syntax, &d->buf, 0);
+    parse_syntax(d);
     t->cursor = t->anchor = 1;
     CHECK(bracket_pair(t, &a, &b) && a == 1 && b == 11); /* not the ( in the string */
     key(K_CTRL_0 + 6, KEYS_CTRL);
@@ -774,7 +863,7 @@ static void test_light_theme(void)
     reset();
     struct tab *t = open_text("theme.c", "int a = 1;\nchar *s = \"hi\";\n");
     struct doc *d = t->doc;
-    CHECK(d->syntax && syntax_parse(d->syntax, &d->buf, 0) == 1);
+    parse_syntax(d);
     t->scrollbar = t->minimap = 1;
     draw();
     int y, h, x = gutter(t);
@@ -1560,6 +1649,23 @@ static void test_correctness(const char *which)
         keys("X");
         key('a', KEYS_ALT);
         CHECK(text_is(t->doc, "one\ntwo\n") && !doc_modified(t->doc) && bar.match == MATCH_MISMATCH);
+    } else if (strcmp(which, "close-in-question") == 0) {
+        /* The window's close read inside the Save Documents question cancels
+         * that question (and is kept at once); the question is asked again. */
+        reset();
+        struct tab *t = open_text("close-question.txt", "one\n");
+        keys("x");
+        close_kept_calls = 0;
+        push(K_CLOSE, 0, NULL);
+        push('c', 0, NULL); /* Cancel, the second time it is asked */
+        key('q', KEYS_CTRL);
+        CHECK(!quitting && qhead == qtail && close_kept_calls >= 1 && doc_modified(t->doc));
+        push(K_CLOSE, 0, NULL);
+        push('d', 0, NULL); /* Discard, asked again after that close */
+        key('q', KEYS_CTRL);
+        CHECK(quitting && qhead == qtail && strcmp(file_bytes(at_dir("close-question.txt")), "one\n") == 0);
+        quitting = 0;
+        puts("PASS a window close inside the quit question: kept at once, the question asked again, then the choice");
     } else {
         CHECK(!"unknown correctness case");
     }

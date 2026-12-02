@@ -31,6 +31,37 @@ the CPU `energy_performance_preference` (intel_pstate or amd_pstate) and the ACP
 `platform_profile` when the setting changes and on an AC/battery change, and
 re-applies it on SIGHUP. Not verified on hardware yet.
 
+## Hooks around a sleep
+
+Process 1 runs every executable in `/usr/local/lib/locachy/system-sleep/`
+around each write to `/sys/power/state`, as systemd-sleep runs the hooks in
+`/usr/lib/systemd/system-sleep/` (systemd-suspend.service(8)), with the same
+arguments:
+
+- first: `pre` just before the sleep, `post` just after it, also when the
+  kernel refused to sleep;
+- second: the sleep asked for: `suspend`, `hibernate`, or
+  `suspend-then-hibernate` (a lid-closed sleep that hibernates after
+  `hibernate_after`);
+- `SYSTEMD_SLEEP_ACTION`: what this write is, `suspend` or `hibernate`.
+
+The hooks run at the same time, each in a session of its own, their output in
+the kernel log. Process 1 goes on once all have exited, at most 10 s later
+(systemd-sleep waits 90 s; process 1 also keeps the lock and the screens
+meanwhile). A hook's exit is its acknowledgement: a service that must release
+or save something before the machine sleeps is asked inside its hook, which
+waits for the service's answer and exits non-zero when the answer is an error
+or does not come in time. A non-zero exit, and a hook still running after
+10 s (it is ended with its session), are logged; the sleep goes on. Hidden
+files and files without the execute bit are not run.
+
+Hooks that packages install in `/usr/lib/systemd/system-sleep/` are not run:
+they pair with systemd units that never run here (the NVIDIA one's `post`
+resumes what `nvidia-suspend.service` suspended).
+
+Status: `tools/test-init-services.c` runs real hooks (arguments, environment,
+skipped files, a failing hook, a hook that hangs). Not verified on hardware.
+
 ## Kernel and driver defaults
 
 make.sh installs these LOCachy defaults. Each is replaced by a file of the same

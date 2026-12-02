@@ -11,6 +11,13 @@
   <core>
     <xwaylandPersistence>yes</xwaylandPersistence>
   </core>
+  <!-- Window frames keep labwc's own geometry (a 1 pixel border, rounded
+       top corners). A soft drop shadow marks the focused window instead
+       of a colored outline; its size and the frames' colors come from
+       themerc-override, which settings writes from the color scheme. -->
+  <theme>
+    <dropShadows>yes</dropShadows>
+  </theme>
   <libinput>
     <!-- One device profile for all: labwc gives a device only the profile
          that matches it best, so a touchpad one would leave this one out.

@@ -68,6 +68,12 @@ void screen_pixels(int *w, int *h)
     else { *w = 1000; *h = 800; }
 }
 void screen_cell_at(int x, int y, int *col, int *row) { *col = x / 10; *row = y / 20 - 1; }
+int screen_output_cell_at(int output, int lx, int ly, int *col, int *row) {
+    int prev = screen_output_select(output);
+    screen_cell_at(lx, ly, col, row);
+    if (prev >= 0) screen_output_select(prev);
+    return 0;
+}
 void screen_cursor_move(int x, int y) { cursor_x = x; cursor_y = y; }
 void screen_cursor_visible(int on) { cursor_shown = on; }
 double screen_scale(void) { return 1.0; }

@@ -1,20 +1,28 @@
-#!/bin/sh
+#!/bin/bash
 # Network time (service_ntp, which settings' Network time switch adds and
 # removes): systemd-timesyncd as packaged, run on its own, in locachy-net where
 # the network is. The clock it sets is the system's; the kernel copies it to
 # the hardware clock once it is synchronized.
 set -eu
 
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "ntp-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
 # Wait briefly at boot for network-client to create locachy-net instead of
-# exiting immediately into process 1's 5 s restart backoff.
-_i=0
-while [ ! -e /run/netns/locachy-net ] && [ "$_i" -lt 50 ]; do
-    sleep 0.1
-    _i=$((_i + 1))
-done
-if [ ! -e /run/netns/locachy-net ]; then
+# exiting immediately into process 1's 5 s restart backoff. Never on the
+# host's namespace: without locachy-net, nothing is started.
+if ! locachy_wait_netns "$LOCACHY_NETNS_DEFAULT" 50; then
     exit 0 # started again in 5 s
 fi
 # Its last time, which it starts from when the network is not there yet.
 mkdir -p /var/lib/systemd/timesync
-exec ip netns exec locachy-net /usr/lib/systemd/systemd-timesyncd
+exec ip netns exec "$LOCACHY_NETNS_DEFAULT" /usr/lib/systemd/systemd-timesyncd

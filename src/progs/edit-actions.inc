@@ -394,7 +394,7 @@ static void editor_menu_at(int menu, int x, int y)
         if (cells > wide) wide = cells;
     }
     lines[n] = NULL;
-    int selected = ui_menu(x, y, lines);
+    int selected = edit_menu(x, y, lines);
     if (selected < 0 || selected >= n || !items[selected].enabled) return;
     if (items[selected].action >= EA_SUBMENU && items[selected].action < EA_BOOKMARK) {
         /* Where ui_menu put this one: kept on the screen. */

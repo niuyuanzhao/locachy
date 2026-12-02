@@ -9,15 +9,28 @@
 # the host). One that cannot go stays on the host, down, and is said.
 set -eu
 
-NS=locachy-net
-RC=${LOCACHY_NETWORK_RC:-/etc/locachy/rc.conf}
-NETWORK=${LOCACHY_NETWORK_HELPER:-$(dirname "$0")/locachy_network.py}
-export LOCACHY_NETWORK_RC=$RC LOCACHY_NETWORK_NETNS=$NS
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -r "$SELF_DIR/locachy_rc.sh" ]; then
+    # shellcheck source=locachy_rc.sh
+    . "$SELF_DIR/locachy_rc.sh"
+elif [ -r /usr/local/lib/locachy/locachy_rc.sh ]; then
+    # shellcheck source=/usr/local/lib/locachy/locachy_rc.sh
+    . /usr/local/lib/locachy/locachy_rc.sh
+else
+    echo "network-client: locachy_rc.sh is not installed" >&2
+    exit 1
+fi
+
+NS=${LOCACHY_NETWORK_NETNS:-$LOCACHY_NETNS_DEFAULT}
+NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
+export LOCACHY_NETWORK_NETNS=$NS
 policy() { python3 "$NETWORK" "$@"; }
 
-rc_value() {
-    sed -n "s/^[[:space:]]*$1=\"\([^\"]*\)\".*/\1/p" "$RC" | tail -n 1
-}
+# What it reads of rc.conf, in one read (locachy-config rc get: rc_read's
+# values, the machine profile under them). Unreadable (said by the library):
+# all unset, so every card goes to locachy-net and no Thunderbolt port opens.
+rc_service_link='' rc_debug_link_mac='' rc_extdisplay_tb_shared='' rc_compute_bind_tb='' rc_service_compute='' rc_compute_port=''
+locachy_rc_values service_link debug_link_mac extdisplay_tb_shared compute_bind_tb service_compute compute_port || :
 
 # The debug link's port, while service_link is on: the card whose permanent
 # address is debug_link_mac (locachy-setup debug-link on records it), as
@@ -25,9 +38,8 @@ rc_value() {
 # a card; never a kernel name, which the kernel gives to whichever card it
 # finds first.
 link_on=
-! grep -qE '^[[:space:]]*service_link=' "$RC" || link_on=1
-debug_mac=$(rc_value debug_link_mac)
-debug_mac=${debug_mac,,}
+[ -z "$rc_service_link" ] || link_on=1
+debug_mac=${rc_debug_link_mac,,}
 
 # The index of interface $1 here; nothing when it is not here.
 ifindex() {
@@ -55,50 +67,123 @@ debug_port() {
 # and receive narrow link-local IPv6 inbound rules for extdisplay and/or
 # compute. Non-TB interfaces (Wi-Fi, Ethernet) are never added to @tb_ifaces.
 tb_shared_enabled() {
-    local exp_shared compute_tb
-    exp_shared=$(rc_value extdisplay_tb_shared)
-    [ "$exp_shared" = 1 ] && return 0
-    [ "$exp_shared" = 0 ] && return 1
-    compute_tb=$(rc_value compute_bind_tb)
-    grep -qE '^[[:space:]]*service_compute=' "$RC" 2>/dev/null && [ "$compute_tb" = 1 ]
+    [ "$rc_extdisplay_tb_shared" = 1 ] && return 0
+    [ "$rc_extdisplay_tb_shared" = 0 ] && return 1
+    tb_compute_enabled
 }
 
 tb_compute_enabled() {
-    grep -qE '^[[:space:]]*service_compute=' "$RC" 2>/dev/null &&
-        [ "$(rc_value compute_bind_tb)" = 1 ]
+    [ -n "$rc_service_compute" ] && [ "$rc_compute_bind_tb" = 1 ]
+}
+
+valid_tcp_port() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# The compute API's port, the one locachy-compute listens on: the one passed
+# (compute-client's), else rc.conf's compute_port (its default is written
+# there, layered over the profile), else LOCACHY_COMPUTE_DEFAULT_PORT, said.
+compute_tb_port() {
+    local raw=${1:-$rc_compute_port}
+    if valid_tcp_port "$raw"; then
+        printf '%s\n' "$raw"
+    else
+        printf '<4>network-client: compute_port is not a port (%s): the default %s is opened on Thunderbolt, as locachy-compute listens on it\n' \
+            "${raw:-unset}" "$LOCACHY_COMPUTE_DEFAULT_PORT" >/dev/kmsg
+        printf '%s\n' "$LOCACHY_COMPUTE_DEFAULT_PORT"
+    fi
+}
+
+# The extended display broker's port, as the broker itself defines it
+# (EXTDISPLAY_BROKER_PORT, extdisplay-broker --print-port); nothing when the
+# broker is not installed or does not say: then it stays closed, said.
+EXTDISPLAY_BROKER=${LOCACHY_EXTDISPLAY_BROKER:-/usr/local/lib/locachy/extdisplay-broker}
+extdisplay_tb_port() {
+    local port
+    port=$("$EXTDISPLAY_BROKER" --print-port 2>/dev/null) || port=
+    if valid_tcp_port "$port"; then
+        printf '%s\n' "$port"
+    else
+        printf '<4>network-client: %s gives no port: the extended display port stays closed on Thunderbolt\n' \
+            "$EXTDISPLAY_BROKER" >/dev/kmsg
+    fi
 }
 
 sync_tb_filter() {
     [ -e /run/netns/"$NS" ] || return 0
-    local want_ext=0 want_comp=0
-    if tb_shared_enabled; then want_ext=1; fi
-    if tb_compute_enabled; then want_comp=1; fi
-    ip netns exec "$NS" bash -euc '
-        want_ext=$1; want_comp=$2
+    local override_port=${1:-}
+    if [ -n "$override_port" ] && ! valid_tcp_port "$override_port"; then
+        echo "network-client: invalid compute port for --sync-tb-filter: $override_port" >&2
+        return 2
+    fi
+    local want_ext=0 want_comp=0 comp_port='' ext_port=''
+    if tb_shared_enabled; then
+        ext_port=$(extdisplay_tb_port)
+        [ -z "$ext_port" ] || want_ext=1
+    fi
+    if tb_compute_enabled; then
+        comp_port=$(compute_tb_port "$override_port")
+        [ -z "$comp_port" ] || want_comp=1
+    fi
+    locachy_netns_run "$NS" bash -euc '
+        want_ext=$1; want_comp=$2; ext_port=$3; comp_port=$4
         nft list table inet locachy-filter >/dev/null 2>&1 || exit 0
+        warn() {
+            printf "network-client: warning: %s\n" "$1" >&2
+            if [ -w /dev/kmsg ]; then
+                printf "<4>network-client: warning: %s\n" "$1" >/dev/kmsg 2>/dev/null || true
+            fi
+        }
+        status=0
         ifaces=()
         for p in /sys/class/net/*; do
+            [ -e "$p" ] || continue
             dev=${p##*/}
             [ "$dev" != lo ] || continue
             drv=$(readlink -f "$p/device/driver" 2>/dev/null || true)
             [ "${drv##*/}" = thunderbolt-net ] || continue
-            ifaces+=("$dev")
+            if [[ ! "$dev" =~ ^[A-Za-z0-9_.-]+$ ]] || [ "$dev" = . ] || [ "$dev" = .. ]; then
+                warn "refusing unsafe interface name: $dev"
+                status=1
+                continue
+            fi
+            sysctl_ok=1
             if [ "$want_ext" = 1 ] || [ "$want_comp" = 1 ]; then
                 for key in accept_ra autoconf forwarding accept_redirects; do
-                    [ -w "/proc/sys/net/ipv6/conf/$dev/$key" ] &&
-                        printf "0\n" >"/proc/sys/net/ipv6/conf/$dev/$key" 2>/dev/null || true
+                    if [[ "$dev" == *.* ]]; then
+                        sysctl_key="net/ipv6/conf/$dev/$key"
+                    else
+                        sysctl_key="net.ipv6.conf.$dev.$key"
+                    fi
+                    if ! sysctl -q -w "$sysctl_key=0"; then
+                        warn "cannot set $sysctl_key=0"
+                        if [ "$key" = accept_ra ] || [ "$key" = autoconf ] || [ "$key" = forwarding ]; then
+                            sysctl_ok=0
+                            status=1
+                        fi
+                    fi
                 done
-                ip link set dev "$dev" up 2>/dev/null || true
+                if [ "$sysctl_ok" = 1 ]; then
+                    ip link set dev "$dev" up || {
+                        warn "cannot bring interface $dev up"
+                        status=1
+                    }
+                fi
+            fi
+            if [ "$sysctl_ok" = 1 ]; then
+                ifaces+=("$dev")
             fi
         done
         tcp_ports=()
         udp_ports=()
         if [ "$want_ext" = 1 ]; then
-            tcp_ports+=(27183)
+            tcp_ports+=("$ext_port")
             udp_ports+=(5353)
         fi
         if [ "$want_comp" = 1 ]; then
-            tcp_ports+=(27184)
+            if [ "$want_ext" != 1 ] || [ "$comp_port" != "$ext_port" ]; then
+                tcp_ports+=("$comp_port")
+            fi
         fi
         {
             echo "flush set inet locachy-filter tb_ifaces"
@@ -117,7 +202,8 @@ sync_tb_filter() {
                 echo "add element inet locachy-filter tb_udp_ports { ${elems%, } }"
             fi
         } | nft -f -
-    ' bash "$want_ext" "$want_comp" 2>/dev/null || :
+        exit "$status"
+    ' bash "$want_ext" "$want_comp" "$ext_port" "$comp_port"
 }
 
 # Interface dev of the host to locachy-net: a wireless one with its phy
@@ -157,7 +243,7 @@ move_interface() {
     fi
     # Moved, or gone (a move of it by another of these, or unplugged).
     if [ "$(ifindex "$dev")" != "$index" ]; then
-        sync_tb_filter
+        sync_tb_filter || :
         return 0
     fi
     ip link set dev "$dev" down 2>/dev/null || :
@@ -179,8 +265,47 @@ move_interfaces() {
 # On the host, with locachy-net there (before locachy-net is made, its start
 # moves them all).
 on_host() {
-    [ -e /run/netns/"$NS" ] &&
-        [ "$(stat -L -c %i /proc/self/ns/net)" != "$(stat -L -c %i /run/netns/"$NS")" ]
+    [ -e /run/netns/"$NS" ] && ! locachy_in_netns "$NS"
+}
+
+# Wireless cards unblocked (rfkill soft), as at the start; a card that
+# refuses is said, never the end of the caller.
+unblock_wlan() {
+    local r
+    for r in /sys/class/rfkill/rfkill*; do
+        [ "$(cat "$r/type" 2>/dev/null)" = wlan ] || continue
+        printf '0\n' 2>/dev/null >"$r/soft" ||
+            printf '<4>network-client: cannot unblock %s\n' "${r##*/}" >/dev/kmsg
+    done
+}
+
+# NetworkManager's sleep state (its D-Bus Sleep method, for suspend and
+# resume tracking): true, its devices deactivated; false, available again.
+# Already in that state is success; so is no NetworkManager (not started).
+nm_sleep() {
+    local out
+    out=$(dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.NetworkManager \
+        /org/freedesktop/NetworkManager org.freedesktop.NetworkManager.Sleep "boolean:$1" 2>&1) && return 0
+    case $out in
+    *AlreadyAsleepOrAwake* | *ServiceUnknown* | *NameHasNoOwner*) return 0 ;;
+    esac
+    printf 'network-client: NetworkManager Sleep %s: %s\n' "$1" "${out//$'\n'/ }" >&2
+    return 1
+}
+
+# The running service (its pid, recorded before the last exec of a start):
+# ended as process 1 ends it, which starts it again. Only that process, a
+# session leader of process 1's.
+PIDFILE=${LOCACHY_NETWORK_PIDFILE:-/run/locachy/network-client.pid}
+end_service() {
+    local pid stat rest ppid session
+    IFS= read -r pid <"$PIDFILE" 2>/dev/null || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
+    rest=${stat##*) }
+    read -r _ ppid _ session _ <<<"$rest"
+    [ "$ppid" = 1 ] && [ "$session" = "$pid" ] || return 1
+    kill -TERM "$pid"
 }
 
 # The rules of the udevd of locachy-net: those of network interfaces, which
@@ -244,9 +369,41 @@ case "${1:-}" in
     done
     exit 1
     ;;
---sync-tb-filter) # refresh Thunderbolt link-local inbound sets in locachy-net
-    sync_tb_filter
-    exit 0
+--sync-tb-filter) # refresh Thunderbolt link-local inbound sets in locachy-net [COMPUTE_PORT]
+    sync_tb_filter "${2:-}"
+    exit $?
+    ;;
+--sleep) # pre|post ACTION: process 1's system-sleep hook (link/network-client-sleep)
+    case ${2:-} in
+    pre)
+        # NetworkManager deactivates its devices cleanly before the sleep,
+        # through its own suspend/resume interface (Sleep, which pm-utils'
+        # hook called where there is no logind). Not running: nothing to do.
+        nm_sleep true || printf '<4>network-client: NetworkManager did not go to sleep before %s\n' \
+            "${3:-the sleep}" >/dev/kmsg
+        exit 0
+        ;;
+    post)
+        # What a start would do again after a resume: a card the driver
+        # brought back on the host goes to locachy-net, Wi-Fi unblocked,
+        # the Thunderbolt sets refreshed; then NetworkManager wakes and
+        # activates again. If it does not answer, the service is ended
+        # and process 1 starts it again, as on every wake before.
+        if on_host; then move_interfaces || :; fi
+        unblock_wlan
+        sync_tb_filter || :
+        if ! nm_sleep false; then
+            printf '<4>network-client: NetworkManager did not wake after %s: starting the network again\n' \
+                "${3:-the sleep}" >/dev/kmsg
+            end_service || :
+        fi
+        exit 0
+        ;;
+    *)
+        echo "usage: network-client --sleep pre|post ACTION" >&2
+        exit 2
+        ;;
+    esac
     ;;
 --wake-tb) # one-shot read-only runtime-PM wake of Thunderbolt/USB4 host routers (Type-C partner add)
     # Never writes power/control: extdisplay-broker holds that while it is open,
@@ -278,8 +435,7 @@ case "${1:-}" in
     ;;
 --udevd) # the udevd of locachy-net, in a mount namespace of its own (below)
     # Only there, over the /run/udev of locachy-net: never the host's.
-    [ "$(stat -L -c %i /proc/self/ns/net)" = "$(stat -L -c %i /run/netns/"$NS")" ] &&
-        mountpoint -q /run/udev || exit 2
+    locachy_in_netns "$NS" && mountpoint -q /run/udev || exit 2
     # Each of its rules files as udev takes it (src/udev/udev-rules.c,
     # conf_files_list_strv_full): the first of /etc, /run (this one, empty),
     # /usr/local/lib and /usr/lib; empty or a link to /dev/null, none. Read
@@ -318,15 +474,33 @@ case "${1:-}" in
 esac
 
 mkdir -p /etc/netns/"$NS" /run/NetworkManager /run/udev
-: >/etc/resolv.conf
+# Never truncate through a symlink (e.g. a systemd-resolved stub link).
+if [ -L /etc/resolv.conf ]; then
+    rm -f /etc/resolv.conf
+fi
+if [ ! -e /etc/resolv.conf ]; then
+    ( umask 022; set -C; : >/etc/resolv.conf )
+elif [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+    : >/etc/resolv.conf
+else
+    echo "network-client: refusing to overwrite non-regular /etc/resolv.conf" >&2
+    exit 1
+fi
 ip netns list | grep -qw "^$NS" || ip netns add "$NS"
 # ip netns exec bind-mounts this resolver, never the host's empty resolver.
 # A file of its own (it was a link to NetworkManager's, which NetworkManager
 # replaces at each change): openresolv writes it in place for NetworkManager
 # and tailscaled, so the bind mounts of it (ip netns exec, containers) follow.
 # Its header tells tailscaled to use openresolv too.
-[ ! -L /etc/netns/"$NS"/resolv.conf ] || rm -f /etc/netns/"$NS"/resolv.conf
-touch /etc/netns/"$NS"/resolv.conf
+if [ -L /etc/netns/"$NS"/resolv.conf ]; then
+    rm -f /etc/netns/"$NS"/resolv.conf
+fi
+if [ ! -e /etc/netns/"$NS"/resolv.conf ]; then
+    ( umask 022; set -C; : >/etc/netns/"$NS"/resolv.conf )
+elif [ ! -f /etc/netns/"$NS"/resolv.conf ] || [ -L /etc/netns/"$NS"/resolv.conf ]; then
+    echo "network-client: refusing to use non-regular /etc/netns/$NS/resolv.conf" >&2
+    exit 1
+fi
 ip netns exec "$NS" resolvconf -u
 ip netns exec "$NS" ip link set lo up
 # Inbound filter: unsolicited traffic from local networks is dropped; loopback,
@@ -378,7 +552,7 @@ table inet locachy-filter {
     }
 }
 EOF
-sync_tb_filter
+sync_tb_filter || :
 # Full-system network policy is reconciled by the common helper before any
 # interface is exposed. The helper installs its transition block first and
 # leaves it in place on failure; no service is allowed to go direct.
@@ -387,13 +561,11 @@ policy reconcile || {
     exit 1
 }
 
-for r in /sys/class/rfkill/rfkill*; do
-    [ "$(cat "$r/type" 2>/dev/null)" != wlan ] || printf '0\n' >"$r/soft"
-done
+unblock_wlan
 
 # One that stays (said) does not keep NetworkManager from the others.
 move_interfaces || :
-sync_tb_filter
+sync_tb_filter || :
 
 # The system bus, service_system_bus's (bus-client): NetworkManager and
 # wpa_supplicant cannot do without it; until it is there, process 1 starts
@@ -406,6 +578,11 @@ done
     printf '<4>network-client: no system bus (service_system_bus) yet\n' >/dev/kmsg
     exit 1
 }
+
+# This process (the execs below keep its pid): the one the sleep hook ends
+# when NetworkManager does not wake (end_service).
+mkdir -p "${PIDFILE%/*}"
+printf '%s\n' "$$" >"$PIDFILE.new" && mv -f "$PIDFILE.new" "$PIDFILE"
 
 printf '<6>network-client: starting udevd, wpa_supplicant and NetworkManager in %s\n' "$NS" >/dev/kmsg
 # udevd of locachy-net and NetworkManager, sharing a /run/udev of their own,

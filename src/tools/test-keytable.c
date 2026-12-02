@@ -11,6 +11,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* the doubles below stand in for the base library's own (it is linked too) */
+#define rc_read test_rc_read
+#define say test_say
+#define conf_transaction test_conf_transaction
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #define KEYS_TABLE table_path
@@ -26,13 +30,84 @@ static int fixture_ioctl(int fd, unsigned long request, ...);
 #include <sys/wait.h>
 
 static const char *rc_width = NULL; /* rc.conf's key_ime_width, when it has one */
+static const char *rc_home = NULL;  /* key_home, as a machine profile gives it */
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     if (rc_width) fn("key_ime_width", rc_width, arg);
+    if (rc_home) fn("key_home", rc_home, arg);
     return 0;
 }
 
-void say(const char *fmt, ...) { (void)fmt; }
+/* Fixture conf_transaction for keys_set_keyboard (test-keytable provides its
+ * own rc_read stub and does not link base/rc.c). Runs the real transform
+ * callback against the fixture path and atomically replaces it via temp+rename. */
+int conf_transaction(const char *path, conf_transform transform, void *arg)
+{
+    if (!path || !transform) { errno = EINVAL; return -1; }
+    char *orig = NULL;
+    size_t len = 0;
+    int exists = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        exists = 1;
+        size_t cap = 256;
+        orig = malloc(cap);
+        if (!orig) { fclose(f); return -1; }
+        for (;;) {
+            if (len + 1 >= cap) {
+                cap *= 2;
+                char *p = realloc(orig, cap);
+                if (!p) { free(orig); fclose(f); return -1; }
+                orig = p;
+            }
+            size_t n = fread(orig + len, 1, cap - len - 1, f);
+            len += n;
+            if (n == 0) break;
+        }
+        int ferr = ferror(f);
+        fclose(f);
+        if (ferr) { free(orig); errno = EIO; return -1; }
+        orig[len] = '\0';
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    char *rep = NULL;
+    size_t rlen = 0;
+    int action = transform(orig ? orig : "", len, exists, &rep, &rlen, arg);
+    free(orig);
+    if (action < 0) { free(rep); return -1; }
+    if (action == 1) { free(rep); return 0; }
+    char tmp[1024];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) {
+        free(rep);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    FILE *w = fopen(tmp, "wb");
+    if (!w) { free(rep); return -1; }
+    int err = 0;
+    if (rlen > 0 && fwrite(rep, 1, rlen, w) != rlen) err = EIO;
+    if (fclose(w) != 0 && !err) err = errno ? errno : EIO;
+    free(rep);
+    if (err) { unlink(tmp); errno = err; return -1; }
+    if (rename(tmp, path) < 0) {
+        int saved = errno;
+        unlink(tmp);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+static char said[2048]; /* what keys.c reported */
+void say(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    size_t n = strlen(said);
+    vsnprintf(said + n, sizeof said - n, fmt, ap);
+    va_end(ap);
+}
 
 /* Two keyboards, as evdev names them: the built-in one, and a USB one with
  * white space around its name. */
@@ -170,6 +245,37 @@ int main(int argc, char **argv)
      * left of 1 types ` (Zenkaku_Hankaku is jp's). */
     assert(tap(KEY_GRAVE) == '`' && tap(KEY_HENKAN) == K_ACT_IME_CN);
     puts("PASS us: every key of the old table the same; kbd-model-map's model, terminate: dropped");
+    /* Keys past code 255 are in the table by keysym name: KEY_VENDOR is
+     * xkeyboard-config's XF86VendorLogo. Bound by that name (a machine
+     * profile's key_home), it goes home alone; the default binds it to
+     * nothing; with names on, it is named for settings to record. */
+    struct keys_spec spec;
+    assert(keys_parse("XF86VendorLogo", &spec) == 0 && spec.sym == 0x10081168);
+    assert(tap(KEY_VENDOR) == 0 && keys_alone_action(KEY_VENDOR) == 0);
+    keys_name_any(1);
+    assert(tap(KEY_VENDOR) == K_NAMED && keys_last_name(name, sizeof name) == 0 && !strcmp(name, "XF86VendorLogo"));
+    keys_name_any(0);
+    rc_home = "Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super XF86VendorLogo";
+    keys_reload();
+    assert(make("us") == 0);
+    assert(key(KEY_VENDOR, 1) == K_ACT_HOME && key(KEY_VENDOR, 2) == 0 && key(KEY_VENDOR, 0) == 0);
+    assert(keys_alone_action(KEY_VENDOR) == K_ACT_HOME && keys_alone_action(KEY_PROG1) == 0);
+    rc_home = NULL;
+    keys_reload();
+    assert(make("us") == 0);
+    puts("PASS a key past code 255 by its keysym name: XF86VendorLogo (KEY_VENDOR) home only where key_home names it");
+    /* A name that is no keysym name is reported once at load; a valid name
+     * the keyboard has no key for (Zenkaku_Hankaku on us) is not. */
+    rc_home = "Super+Esc NoSuchKey Ctrl+NoSuchKey Zenkaku_Hankaku";
+    said[0] = '\0';
+    assert(make("us") == 0);
+    assert(key(KEY_LEFTMETA, 1) == 0 && tap(KEY_ESC) == K_ACT_HOME && key(KEY_LEFTMETA, 0) == 0);
+    const char *first = strstr(said, "unknown key name NoSuchKey (misspelled, or not a key name)");
+    assert(first && !strstr(first + 1, "unknown key name NoSuchKey") && !strstr(said, "Zenkaku_Hankaku"));
+    rc_home = NULL;
+    assert(make("us") == 0);
+    puts("PASS an unknown key name is reported once at load (misspelled, or not a key name); a valid name "
+         "without a key here (Zenkaku_Hankaku on us) is not; the other keys still bind");
 
     /* JIS: its symbols where its keys print them, the keys of its own. */
     assert(make("jp106") == 0);
@@ -190,7 +296,7 @@ int main(int argc, char **argv)
     assert(key(KEY_CAPSLOCK, 0) == 0 && !caps && !caps_code && tap(KEY_A) == 'a'); /* Shift let go first */
     /* Num Lock as in US: keypad navigation, digits while it is locked. */
     num = 0;
-    assert(keys_modifier(KEY_NUMLOCK) == ROLE_NUM && tap(KEY_KP1) == K_EOL && tap(KEY_KP2) == K_DOWN);
+    assert(keys_modifier(KEY_NUMLOCK) == KEYS_NUM && tap(KEY_KP1) == K_EOL && tap(KEY_KP2) == K_DOWN);
     assert(tap(KEY_NUMLOCK) == 0 && num && tap(KEY_KP1) == '1' && tap(KEY_KP2) == '2');
     assert(tap(KEY_NUMLOCK) == 0 && !num && tap(KEY_KP1) == K_EOL);
     puts("PASS jp106: its Caps Lock key locks alone and with Shift (caps:capslock in the table); Num Lock as US");

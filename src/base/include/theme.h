@@ -35,8 +35,7 @@ int theme_watch_read(int fd); /* drain notifications; 1 for a changed palette */
 int theme_apply_desktop(void); /* labwc's derived configuration */
 int theme_publish_appearance(void); /* the two read-only portal preferences */
 
-/* Most standalone program fixtures include one C file without the rest of
- * the base; keep its historical colors when the palette is not linked. */
+/* Optional, HOOK_THEME in tools/base-library.sh: weak, so a program without it keeps its fallback colors. */
 #ifndef LOCACHY_THEME_IMPLEMENTATION
 extern const struct theme_palette *theme_get(void) __attribute__((weak));
 extern int theme_reload(void) __attribute__((weak));

@@ -5,14 +5,6 @@
 
 #include "base.h"
 
-/* Weak, as in settings.c: a test that links this without keys.c reads no
- * modifiers and no pointer. One strong reference here would make the symbol
- * strong for every object it is linked with, also where settings.c asks
- * whether it is there. */
-__attribute__((weak)) int keys_modifiers(void);
-__attribute__((weak)) const struct pointer_event *pointer_last(void);
-__attribute__((weak)) void screen_cursor(int shape);
-
 static const struct ui_help_line every_program[] = {
     { "Ctrl+Q", N_("Quit, asking first when work would be lost") },
     { "Esc", N_("Close the innermost menu, dialog or search; else back one level") },
@@ -41,7 +33,7 @@ int ui_help(const char *title, const struct ui_help_line *lines)
     int keyw = 0, own = help_count(lines, &keyw), all = help_count(every_program, &keyw);
     int gap = own ? 1 : 0, total = own + gap + 1 + all, top = 0;
     int dirty = 1, drawn_top = -1, drawn_cols = 0, drawn_rows = 0;
-    if (screen_cursor) screen_cursor(CURSOR_ARROW);
+    screen_cursor(CURSOR_ARROW);
     for (;;) {
         int cols = screen_cols(), rows = screen_rows(), body = rows > 3 ? rows - 3 : 0;
         int close_col = cols > 1 ? 1 : 0;
@@ -84,7 +76,7 @@ int ui_help(const char *title, const struct ui_help_line *lines)
         errno = 0;
         int key = key_poll_timeout(-1, -1);
         if (key == 0 && errno == EINTR) return ACT_NONE;
-        int mods = keys_modifiers ? keys_modifiers() : 0;
+        int mods = keys_modifiers();
         if (key == K_UP) {
             top--;
         } else if (key == K_DOWN) {
@@ -100,9 +92,9 @@ int ui_help(const char *title, const struct ui_help_line *lines)
         } else if (key == K_SHOWN || key == K_REPAINT) {
             dirty = 1;
         } else if (key == K_POINTER) {
-            const struct pointer_event *e = pointer_last ? pointer_last() : NULL;
+            const struct pointer_event *e = pointer_last();
             if (!e) continue;
-            int output = screen_is_extended && screen_is_extended() && screen_output_current ? screen_output_current() : 0;
+            int output = screen_is_extended() ? screen_output_current() : 0;
             int inside = e->output == output && e->col >= 0 && e->col < cols && e->row >= 1 && e->row < rows;
             if (e->pressed && !inside) return ACT_NONE;
             if (!inside) continue;

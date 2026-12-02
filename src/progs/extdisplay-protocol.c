@@ -1,8 +1,11 @@
 /* The sender protocol (extdisplay-protocol.h). Runs in extdisplay-worker for anything
  * the peer sent; the receiver itself only formats its own messages. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* memmem */
+#endif
 #include "extdisplay-protocol.h"
+#include "json-helpers.h"
 #include <errno.h>
-#include <json-c/json.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -77,8 +80,8 @@ int extdisplay_parser_eof(const struct extdisplay_parser *p)
 /* A string field must not hide a NUL (json-c keeps the length). */
 static struct json_object *field(struct json_object *o, const char *name, enum json_type t)
 {
-    struct json_object *v = NULL;
-    if (!json_object_object_get_ex(o, name, &v) || !json_object_is_type(v, t)) return NULL;
+    struct json_object *v = jobj_get(o, name);
+    if (!v || !json_object_is_type(v, t)) return NULL;
     if (t == json_type_string && strlen(json_object_get_string(v)) != (size_t)json_object_get_string_len(v)) return NULL;
     return v;
 }
@@ -209,6 +212,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         out->fps = (uint32_t)fps;
     } else if (strcmp(t, "ping") == 0 || strcmp(t, "pong") == 0) {
         out->type = strcmp(t, "ping") == 0 ? EXTDISPLAY_MSG_PING : EXTDISPLAY_MSG_PONG;
+        /* Present (a JSON null too): an integer. */
         if (json_object_object_get_ex(o, "t", NULL) && integer(o, "t", 0, INT64_MAX, &out->timestamp) < 0) goto done;
     } else if (strcmp(t, "capsLockState") == 0) {
         if (!(v = field(o, "caps", json_type_boolean)) || json_object_object_length(o) != 2) goto done;
@@ -262,6 +266,15 @@ uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_m
         if (sw_hevc) out |= EXTDISPLAY_VCAP_HEVC | EXTDISPLAY_VCAP_HEVC420 | EXTDISPLAY_VCAP_HEVC444;
         return out;
     }
+    if (decode_mode && strcmp(decode_mode, "hw") == 0) {
+        /* Hardware only: exactly the profiles VA-API decodes (FFmpeg drives
+         * them, so its decoder must be there too); none at all without VA-API,
+         * and the frontend then refuses the session with that reason. */
+        if (hw_h264 && sw_h264) out |= EXTDISPLAY_VCAP_H264;
+        if (hw_hevc420 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC420;
+        if (hw_hevc444 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC;
+        return out;
+    }
     if (any_hw) {
         /* Hardware decode active: advertise exact hardware-decoded profiles so
          * senders never send HEVC 4:4:4 to a GPU that only decodes 4:2:0.
@@ -270,12 +283,6 @@ uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_m
         if (hw_h264 || sw_h264) out |= EXTDISPLAY_VCAP_H264;
         if (hw_hevc420 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC420;
         if (hw_hevc444 && sw_hevc) out |= EXTDISPLAY_VCAP_HEVC444 | EXTDISPLAY_VCAP_HEVC;
-        return out;
-    }
-    if (decode_mode && strcmp(decode_mode, "hw") == 0) {
-        /* Explicit hw mode without VA-API: still keep H.264 available as last
-         * resort if FFmpeg has it, without claiming 4:4:4 HEVC. */
-        if (sw_h264) out |= EXTDISPLAY_VCAP_H264;
         return out;
     }
     /* No VA-API available (e.g. VM or very old GPU): keep software H.264 and
@@ -331,31 +338,6 @@ int extdisplay_hello_full(char *s, size_t size, uint32_t w, uint32_t h, double s
         "\"videoCaps\":[%s],\"input\":[%s]}",
         EXTDISPLAY_SENDER_VERSION, extra, w, h, scale, w, h, scale, EXTDISPLAY_FPS_MAX, EXTDISPLAY_DIM_MAX, EXTDISPLAY_DIM_MAX,
         vcaps, input + 1), size);
-}
-
-int extdisplay_hello_caps(char *s, size_t size, uint32_t w, uint32_t h, double scale,
-                    int h264, int hevc, const char *host, const char *model, uint32_t input_caps)
-{
-    uint32_t vcaps = (h264 ? EXTDISPLAY_VCAP_H264 : 0u) | (hevc ? EXTDISPLAY_VCAP_HEVC : 0u);
-    return extdisplay_hello_full(s, size, w, h, scale, vcaps, host, model, input_caps);
-}
-
-int extdisplay_hello_named(char *s, size_t size, uint32_t w, uint32_t h, double scale,
-                    int h264, int hevc, const char *host, const char *model)
-{
-    return extdisplay_hello_caps(s, size, w, h, scale, h264, hevc, host, model, 0);
-}
-
-int extdisplay_hello(char *s, size_t size, uint32_t w, uint32_t h, double scale, int h264, int hevc)
-{
-    return extdisplay_hello_named(s, size, w, h, scale, h264, hevc, NULL, NULL);
-}
-
-
-int extdisplay_caps_lock_state_json(char *s, size_t size, int state)
-{
-    if (state != 0 && state != 1) return -1;
-    return fits(snprintf(s, size, "{\"type\":\"capsLockState\",\"caps\":%s}", state ? "true" : "false"), size);
 }
 
 int extdisplay_caps_lock_toggle_json(char *s, size_t size)
@@ -515,11 +497,7 @@ int extdisplay_touch_frame_droppable(const struct extdisplay_touch_point *points
 /* Whether the n bytes at s contain the NUL-terminated needle. */
 static int contains(const char *s, size_t n, const char *needle)
 {
-    size_t m = strlen(needle);
-    for (size_t i = 0; m <= n && i <= n - m; i++) {
-        if (memcmp(s + i, needle, m) == 0) return 1;
-    }
-    return 0;
+    return memmem(s, n, needle, strlen(needle)) != NULL;
 }
 
 static int starts(const char *s, size_t n, const char *prefix)
@@ -540,4 +518,3 @@ int extdisplay_input_droppable(const char *s, size_t n)
     }
     return 0;
 }
-

@@ -16,14 +16,6 @@
 static int ready;
 static char language[32];
 
-static void on_language(const char *name, const char *value, void *arg)
-{
-    (void)arg;
-    if (strcmp(name, "language") == 0) {
-        snprintf(language, sizeof language, "%s", value);
-    }
-}
-
 static int english(const char *l)
 {
     return !l[0] || strncmp(l, "en", 2) == 0 || strcmp(l, "C") == 0 || strncmp(l, "C.", 2) == 0 ||
@@ -49,7 +41,7 @@ void base_language_reload(void)
     if (env && env[0]) {
         snprintf(language, sizeof language, "%s", env);
     } else {
-        rc_read(on_language, NULL);
+        rc_get("language", language, sizeof language);
     }
     if (english(language)) {
         language[0] = '\0';

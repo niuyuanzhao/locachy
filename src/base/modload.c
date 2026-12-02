@@ -21,7 +21,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
-#include <linux/netlink.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -622,12 +621,12 @@ static int cmp_conf_entry(const void *a, const void *b)
     return strcmp(x->base, y->base);
 }
 
-static void parse_modprobe_file(const char *path)
+/* Split line parser for modprobe.d-style text (changed in place): blank and
+ * # comment lines are skipped, a # comment is cut off. softdep_only: the
+ * softdep keyword alone, as modules.softdep has it; else options and blacklist
+ * too, as a modprobe.d file has them. */
+static void parse_modprobe_text(char *text, int softdep_only)
 {
-    char *text = read_conf_file(path);
-    if (text == NULL) {
-        return;
-    }
     for (char *line = text; *line;) {
         char *nl = strchr(line, '\n');
         if (nl != NULL) {
@@ -639,7 +638,7 @@ static void parse_modprobe_file(const char *path)
             if (hash != NULL) {
                 *hash = '\0';
             }
-            if (strncmp(s, "options", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
+            if (!softdep_only && strncmp(s, "options", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
                 char *m = s + 7;
                 m += strspn(m, " \t");
                 size_t mlen = strcspn(m, " \t\r");
@@ -647,7 +646,7 @@ static void parse_modprobe_file(const char *path)
                     m[mlen] = '\0';
                     add_module_options(m, m + mlen + 1);
                 }
-            } else if (strncmp(s, "blacklist", 9) == 0 && (s[9] == ' ' || s[9] == '\t')) {
+            } else if (!softdep_only && strncmp(s, "blacklist", 9) == 0 && (s[9] == ' ' || s[9] == '\t')) {
                 char *m = s + 9;
                 m += strspn(m, " \t");
                 size_t mlen = strcspn(m, " \t\r");
@@ -664,6 +663,15 @@ static void parse_modprobe_file(const char *path)
         }
         line = nl + 1;
     }
+}
+
+static void parse_modprobe_file(const char *path)
+{
+    char *text = read_conf_file(path);
+    if (text == NULL) {
+        return;
+    }
+    parse_modprobe_text(text, 0);
     free(text);
 }
 
@@ -840,37 +848,6 @@ static void load_modprobe_config(const char *root)
     load_cmdline_config(modload_cmdline_path);
 }
 
-static void load_modules_softdep(void)
-{
-    char path[600];
-    snprintf(path, sizeof path, "%s/modules.softdep", dir);
-    char *text = read_file(path);
-    if (text == NULL) {
-        return;
-    }
-    for (char *line = text; *line;) {
-        char *nl = strchr(line, '\n');
-        if (nl != NULL) {
-            *nl = '\0';
-        }
-        char *s = line + strspn(line, " \t\r");
-        if (*s != '\0' && *s != '#') {
-            char *hash = strchr(s, '#');
-            if (hash != NULL) {
-                *hash = '\0';
-            }
-            if (strncmp(s, "softdep", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
-                parse_softdep_line(s + 7);
-            }
-        }
-        if (nl == NULL) {
-            break;
-        }
-        line = nl + 1;
-    }
-    free(text);
-}
-
 static int load_tables(void)
 {
     char path[600];
@@ -957,7 +934,12 @@ static int load_tables(void)
     }
     build_module_index();
     build_alias_buckets();
-    load_modules_softdep();
+    snprintf(path, sizeof path, "%s/modules.softdep", dir);
+    char *softdep = read_file(path);
+    if (softdep != NULL) {
+        parse_modprobe_text(softdep, 1);
+        free(softdep);
+    }
     return 0;
 }
 
@@ -1394,9 +1376,6 @@ static void __attribute__((unused)) modload_reset_for_test(void)
 int modules_start(const char *root)
 {
     struct utsname u;
-    /* Kernel events load drivers; udev's processed events make newly tagged
-     * devices available to libinput in an already-running framebuffer front. */
-    struct sockaddr_nl addr = { .nl_family = AF_NETLINK, .nl_groups = 1 | 2 };
 
     uname(&u);
     snprintf(dir, sizeof dir, "%s/lib/modules/%s", root, u.release);
@@ -1404,11 +1383,13 @@ int modules_start(const char *root)
     if (load_tables() < 0) {
         return -1;
     }
-    /* Listen first, so that nothing that appears while we walk is missed. */
-    uevents = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
-    if (uevents >= 0 && bind(uevents, (struct sockaddr *)&addr, sizeof addr) < 0) {
-        close(uevents);
-        uevents = -1;
+    /* Listen first, so that nothing that appears while we walk is missed:
+     * kernel events load drivers (group 1); udev's processed events (group 2)
+     * make newly tagged devices available to libinput in an already-running
+     * framebuffer front (base/uevent.c's socket). */
+    uevents = open_uevent_socket_groups(1u | 2u);
+    if (uevents < 0) {
+        say("modules: no uevent socket (%s): devices that appear later get no driver", strerror(errno));
     }
     load_configured_modules(root);
     double t0 = uptime();

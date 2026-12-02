@@ -7,12 +7,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <json-c/json.h>
 #include <linux/input-event-codes.h>
 #include <linux/kd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +53,9 @@
 #ifndef RESCUE_KEYMAP_TMP
 #define RESCUE_KEYMAP_TMP RESCUE_RUN_DIR "/keymap.table.tmp"
 #endif
+#ifndef RESCUE_KBD_KEYMAPS
+#define RESCUE_KBD_KEYMAPS "/usr/share/kbd/keymaps"
+#endif
 #ifndef RESCUE_TIMEOUT_MS
 #define RESCUE_TIMEOUT_MS 300000
 #endif
@@ -59,6 +64,8 @@
 #endif
 #define REPLY_MAX (1024 * 1024)
 #define ITEMS_MAX 128
+#define KEYMAPS_MAX 512
+#define KEYMAP_NAME_MAX 48
 #define SECRET_MAX 4096
 #define LOG_MAX 512
 #define LINE_MAXIMUM 1024
@@ -103,6 +110,8 @@ static int text_all; /* Ctrl+A: the text being edited is all selected (a modal o
 static int reveal, exiting, done, notice_error, own_keyboard;
 static int boot_session, session_closed, closed_selected, power_confirmation, signal_exit;
 static char notice[1024], ssh[768], keyboard[128], next_keyboard[128];
+static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX];
+static int nkeymap_names, keymaps_loaded;
 static char log_lines[LOG_MAX][LINE_MAXIMUM], partial[LINE_MAXIMUM];
 static int log_count;
 static char status_lines[128][LINE_MAXIMUM];
@@ -572,86 +581,12 @@ static void terminal(void)
     tell(0, "%s", _("Target terminal is open. Exit it to return to Rescue."));
     log_text(notice);
 }
-/* UTF-8 boundaries are preserved both while editing and while wrapping. */
-static size_t next_char(const char *s, size_t at)
-{
-    if (!s[at]) return at;
-    at++;
-    while (((unsigned char)s[at] & 0xC0) == 0x80) at++;
-    return at;
-}
-static size_t prev_char(const char *s, size_t at)
-{
-    if (!at) return 0;
-    at--;
-    while (at && ((unsigned char)s[at] & 0xC0) == 0x80) at--;
-    return at;
-}
-static size_t characters(const char *s)
+/* The characters (code points) in the first len bytes of s. */
+static size_t characters(const char *s, size_t len)
 {
     size_t n = 0;
-    for (size_t at = 0; s[at]; at = next_char(s, at)) n++;
+    for (const unsigned char *p = (const unsigned char *)s, *end = p + len; p < end; n++) base_utf8_decode(&p, end);
     return n;
-}
-/* The keys that edit a line of text (a filter, a secret, a layout name):
- * Left/Right, Home/End (^E), Backspace, Delete (^D), ^U, ^K, ^W (a field
- * takes it before the table's close-tab: the word before the cursor), what
- * keys type. Ctrl+A selects it all (text_all: what is typed, Backspace or
- * Delete then replaces it; no copy or cut: a secret is not copied). */
-static int edit(int key, int mods, char *text, size_t size, size_t *pos)
-{
-    size_t len = strlen(text);
-    const char *typed = keys_typed(key);
-    int act = key_action(key, mods);
-    if (*pos > len) *pos = len;
-    if (act == ACT_SELECT_ALL) {
-        text_all = len > 0;
-        *pos = len;
-        return 1;
-    }
-    if (text_all && (key == K_LEFT || key == K_RIGHT || key == K_BOL || key == K_EOL || key == 5)) {
-        *pos = key == K_LEFT || key == K_BOL ? 0 : len; /* the selection ends where it goes */
-        text_all = 0;
-        return 1;
-    }
-    if (text_all && (typed || key == '\b' || key == 127 || key == K_DEL || key == 4 || key == 21 || key == 11 ||
-                     act == ACT_CLOSE_TAB)) {
-        text[0] = '\0'; /* the selection goes; what is typed takes its place */
-        len = *pos = 0;
-        text_all = 0;
-        if (!typed) return 1;
-    }
-    if (key == K_LEFT) *pos = prev_char(text, *pos);
-    else if (key == K_RIGHT) *pos = next_char(text, *pos);
-    else if (key == K_BOL) *pos = 0;
-    else if (key == K_EOL || key == 5) *pos = len;
-    else if (key == '\b' || key == 127) {
-        size_t p = prev_char(text, *pos);
-        memmove(text + p, text + *pos, len - *pos + 1);
-        *pos = p;
-    } else if (key == K_DEL || key == 4) {
-        size_t p = next_char(text, *pos);
-        memmove(text + *pos, text + p, len - p + 1);
-    } else if (key == 21) {
-        memmove(text, text + *pos, len - *pos + 1);
-        *pos = 0;
-    } else if (key == 11) {
-        text[*pos] = '\0';
-    } else if (act == ACT_CLOSE_TAB) { /* Ctrl+W */
-        size_t p = *pos;
-        while (p && text[p - 1] == ' ') p = prev_char(text, p);
-        while (p && text[p - 1] != ' ') p = prev_char(text, p);
-        memmove(text + p, text + *pos, len - *pos + 1);
-        *pos = p;
-    } else {
-        if (!typed) return 0;
-        size_t n = strlen(typed);
-        if (len + n >= size) { tell(1, "%s", _("Input is too long; nothing was added.")); return 0; }
-        memmove(text + *pos + n, text + *pos, len - *pos + 1);
-        memcpy(text + *pos, typed, n);
-        *pos += n;
-    }
-    return 1;
 }
 static void secret_prompt(int which)
 {
@@ -660,6 +595,76 @@ static void secret_prompt(int which)
     text_all = 0;
     modal = which;
     notice[0] = '\0';
+}
+static int cmp_keymap_name(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+static int add_keymap_name(const char *path, const struct stat *st, int kind, struct FTW *ftw)
+{
+    (void)st;
+    const char *base = path + ftw->base, *dot = strstr(base, ".map");
+    if (kind != FTW_F || !dot || (dot[4] && strcmp(dot + 4, ".gz") != 0) || nkeymap_names >= KEYMAPS_MAX ||
+        dot <= base || dot - base >= KEYMAP_NAME_MAX) {
+        return 0;
+    }
+    char name[KEYMAP_NAME_MAX];
+    snprintf(name, sizeof name, "%.*s", (int)(dot - base), base);
+    if (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.") != strlen(name)) {
+        return 0;
+    }
+    for (int i = 0; i < nkeymap_names; i++) {
+        if (strcmp(keymap_names[i], name) == 0) return 0;
+    }
+    snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "%s", name);
+    return 0;
+}
+static void load_keymap_names(void)
+{
+    if (keymaps_loaded) return;
+    keymaps_loaded = 1;
+    nkeymap_names = 0;
+    const char *dir = getenv("LOCACHY_KEYMAPS_DIR");
+    if (!dir || !dir[0]) dir = RESCUE_KBD_KEYMAPS;
+    nftw(dir, add_keymap_name, 16, FTW_PHYS);
+    int has_us = 0;
+    for (int i = 0; i < nkeymap_names; i++) {
+        if (strcmp(keymap_names[i], "us") == 0) has_us = 1;
+    }
+    if (!has_us && nkeymap_names < KEYMAPS_MAX) {
+        snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "us");
+    }
+    if (nkeymap_names > 1) {
+        qsort(keymap_names, (size_t)nkeymap_names, sizeof keymap_names[0], cmp_keymap_name);
+    }
+}
+static int keymap_matches(int match[KEYMAPS_MAX])
+{
+    int count = 0;
+    if (filter[0]) {
+        /* Place exact match first so typing a layout name (e.g. "de") and
+         * pressing Enter selects that layout instead of an alphabetical prefix
+         * such as "amiga-de". */
+        for (int i = 0; i < nkeymap_names; i++) {
+            if (strcmp(keymap_names[i], filter) == 0) match[count++] = i;
+        }
+    }
+    for (int i = 0; i < nkeymap_names; i++) {
+        if (filter[0] && (strcmp(keymap_names[i], filter) == 0 || !strcasestr(keymap_names[i], filter))) continue;
+        match[count++] = i;
+    }
+    return count;
+}
+static void apply_layout_name(const char *name)
+{
+    if (!name || !name[0] || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(name)) {
+        tell(1, "%s", _("Enter a standard console or XKB layout name."));
+        return;
+    }
+    snprintf(next_keyboard, sizeof next_keyboard, "%s", name);
+    unlink(RESCUE_KEYMAP_TMP);
+    start_helper("keytable", next_keyboard, NULL);
+    modal = M_NONE;
 }
 static void do_action(int which)
 {
@@ -670,7 +675,11 @@ static void do_action(int which)
         if (windowed()) {
             tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
         } else {
-            modal = M_LAYOUT; filter[0] = '\0'; text_all = 0; textsel_clear();
+            load_keymap_names();
+            modal = M_LAYOUT; filter[0] = '\0'; pick_sel = pick_top = pick_offset = 0; text_all = 0; textsel_clear();
+            for (int i = 0; i < nkeymap_names; i++) {
+                if (strcmp(keymap_names[i], "us") == 0) { pick_sel = i; break; }
+            }
         }
         return;
     }
@@ -704,7 +713,7 @@ static void submit_secret(void)
 {
     if (!secret[0]) { tell(1, "%s", _("A nonempty secret is required.")); return; }
     if (modal == M_LINK) {
-        if (characters(secret) < 12) { tell(1, "%s", _("The debug-link password needs at least 12 characters.")); return; }
+        if (characters(secret, strlen(secret)) < 12) { tell(1, "%s", _("The debug-link password needs at least 12 characters.")); return; }
         memcpy(first_secret, secret, sizeof secret);
         explicit_bzero(secret, sizeof secret);
         secret_pos = 0; reveal = 0; modal = M_LINK_AGAIN;
@@ -720,14 +729,10 @@ static void submit_secret(void)
     start_helper(command, arg, secret);
     wipe_secrets(); modal = M_NONE;
 }
-static void human_size(long long bytes, char *out, size_t size)
-{
-    snprintf(out, size, "%.1f GiB (%lld B)", (double)bytes / 1073741824, bytes);
-}
 static void device_text(int index, char *out, size_t size)
 {
     const struct device *d = &state.devices[index];
-    char sz[64]; human_size(d->size, sz, sizeof sz);
+    char sz[64]; text_human_size(d->size, sz, sizeof sz);
     snprintf(out, size, "%s | %s | %s | %s | UUID %s", d->path, sz, d->label, d->model, d->uuid);
 }
 static void interface_text(int index, char *out, size_t size)
@@ -754,22 +759,20 @@ static void choose_pick(void)
     secret_prompt(which == M_DEVICE ? M_UNLOCK : M_LINK);
 }
 /* Wrap text at character boundaries, keeping long UUIDs, addresses and output
- * reachable on narrow screens instead of silently clipping their ends. */
+ * reachable on narrow screens instead of silently clipping their ends: the
+ * bytes of s that fill one row of cells (at least one character). */
 static size_t cut_cells(const char *s, int cells)
 {
-    size_t at = 0;
+    const unsigned char *at = (const unsigned char *)s, *end = at + strlen(s);
     int used = 0;
-    while (s[at]) {
-        size_t next = next_char(s, at);
-        char ch[8] = "";
-        if (next - at >= sizeof ch) break;
-        memcpy(ch, s + at, next - at);
-        int w = ui_cells(ch);
-        if (used + w > cells && at) break;
+    while (at < end) {
+        const unsigned char *next = at;
+        int w = screen_char_cells(base_utf8_decode(&next, end)); /* as ui_cells counts it */
+        if (used + w > cells && at != (const unsigned char *)s) break;
         at = next; used += w;
         if (used >= cells) break;
     }
-    return at;
+    return (size_t)(at - (const unsigned char *)s);
 }
 static void status_line(int width, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void status_line(int width, const char *fmt, ...)
@@ -792,7 +795,7 @@ static void build_status(int width)
     status_line(width, _("Device: %s   UUID: %s"), state.device[0] ? state.device : "-", state.uuid[0] ? state.uuid : "-");
     for (int i = 0; i < state.ndevices; i++) {
         if (strcmp(state.devices[i].path, state.device)) continue;
-        char sz[64]; human_size(state.devices[i].size, sz, sizeof sz);
+        char sz[64]; text_human_size(state.devices[i].size, sz, sizeof sz);
         status_line(width, _("Identity: %s | %s | %s"), state.devices[i].label, state.devices[i].model, sz);
     }
     status_line(width, _("Mount: %s   Swap: %s   ESP: %s"), state.mount[0] ? state.mount : "-",
@@ -890,18 +893,34 @@ static void draw_modal(void)
             int k = pick_top + i, on = k == pick_sel;
             if (modal == M_DEVICE) device_text(match[k], line, sizeof line); else interface_text(match[k], line, sizeof line);
             screen_fill(1, 5 + i, cols - 2, 1, on ? ACCENT : BG);
-            size_t from = 0;
-            for (int offset = 0; line[from] && offset < pick_offset; offset++) from = next_char(line, from);
-            screen_text(2, 5 + i, line + from, on ? ON_ACCENT : FG, on ? ACCENT : BG);
+            const unsigned char *from = (const unsigned char *)line, *end = from + strlen(line);
+            for (int offset = 0; from < end && offset < pick_offset; offset++) base_utf8_decode(&from, end);
+            screen_text(2, 5 + i, (const char *)from, on ? ON_ACCENT : FG, on ? ACCENT : BG);
             ui_hit(1, 5 + i, cols - 2, 1, HIT_PICK + k);
         }
         int x = ui_button(1, rows - 3, _("Enter: choose"), HIT_KEY + '\n');
         ui_button(x, rows - 3, _("Esc: cancel"), HIT_KEY + 27);
     } else if (modal == M_LAYOUT) {
-        screen_text(2, 2, _("Keyboard layout"), ACCENT_TEXT, BG);
-        screen_text(2, 4, _("Choose US or Japanese JIS, or type a standard console/XKB layout name."), FG, BG);
-        snprintf(line, sizeof line, _("Layout: %s_"), filter);
-        screen_text(2, 6, line, FG, BG);
+        static int match[KEYMAPS_MAX];
+        int n = keymap_matches(match), height = rows - 9;
+        if (height < 1) height = 1;
+        pick_sel = clamp(pick_sel, n - 1);
+        if (pick_sel < pick_top) pick_top = pick_sel;
+        if (pick_sel >= pick_top + height) pick_top = pick_sel - height + 1;
+        screen_text(2, 2, _("Keyboard layout (Up/Down/PgUp/PgDn: list; type to filter or enter a layout)"), ACCENT_TEXT, BG);
+        snprintf(line, sizeof line, _("Filter / layout: %s_   %d matches"), filter, n);
+        screen_text(2, 3, line, FG, BG);
+        if (n == 0) {
+            screen_text(2, 5, _("No installed keymap matches; press Enter to try the typed layout name."), DIM, BG);
+        }
+        for (int i = 0; i < height && pick_top + i < n; i++) {
+            int k = pick_top + i, on = k == pick_sel;
+            const char *name = keymap_names[match[k]];
+            snprintf(line, sizeof line, "%s%s", name, strcmp(name, keyboard) == 0 ? _("  (current)") : "");
+            screen_fill(1, 5 + i, cols - 2, 1, on ? ACCENT : BG);
+            screen_text(2, 5 + i, line, on ? ON_ACCENT : FG, on ? ACCENT : BG);
+            ui_hit(1, 5 + i, cols - 2, 1, HIT_PICK + k);
+        }
         int x = ui_button(1, rows - 4, _("US"), HIT_KEY + K_F1 + 1);
         ui_button(x, rows - 4, _("Japanese JIS"), HIT_KEY + K_F1 + 2);
         x = ui_button(1, rows - 3, _("Enter: apply"), HIT_KEY + '\n');
@@ -925,12 +944,14 @@ static void draw_modal(void)
         char shown[SECRET_MAX + 1];
         size_t cursor;
         if (reveal) { memcpy(shown, secret, sizeof shown); cursor = secret_pos; }
-        else { cursor = 0; size_t n = characters(secret); memset(shown, '*', n); shown[n] = '\0';
-               for (size_t at = 0; at < secret_pos; at = next_char(secret, at)) cursor++; }
+        else { size_t n = characters(secret, strlen(secret)); memset(shown, '*', n); shown[n] = '\0';
+               cursor = characters(secret, secret_pos); }
         /* Keep the cursor visible without ever giving secret text to textsel. */
-        size_t from = 0;
-        while (from < cursor && ui_cells(shown + from) > cols - 5) from = next_char(shown, from);
-        snprintf(line, sizeof line, "%.*s_%s", (int)(cursor - from), shown + from, shown + cursor);
+        const unsigned char *from = (const unsigned char *)shown, *end = from + strlen(shown);
+        while ((size_t)((const char *)from - shown) < cursor && ui_cells((const char *)from) > cols - 5)
+            base_utf8_decode(&from, end);
+        size_t skip = (size_t)((const char *)from - shown);
+        snprintf(line, sizeof line, "%.*s_%s", (int)(cursor - skip), shown + skip, shown + cursor);
         screen_text(2, 5, line, FG, BG);
         explicit_bzero(shown, sizeof shown); explicit_bzero(line, sizeof line);
         int x = ui_button(1, rows - 3, _("Enter: submit"), HIT_KEY + '\n');
@@ -1004,8 +1025,25 @@ static void draw(void)
 static void copy_value(int primary, const char *text)
 {
     char msg[512];
-    int error = textsel_copy(primary, text, msg, sizeof msg);
+    int error = textsel_copy(primary, text, msg, sizeof msg) == 1; /* 2: partly copied, said in msg */
     if (msg[0]) tell(error, "%s", msg);
+}
+/* A typed line's Ctrl+C or Ctrl+X (ui_line_edit_key's copy): a filter is
+ * copied as the panes are; a secret (text NULL) never is. */
+static void line_copy(const char *text, int cut)
+{
+    (void)cut;
+    if (text) copy_value(0, text);
+    else tell(1, "%s", _("A password is never copied."));
+}
+/* One key of a line being typed (a filter, a secret, a layout name): the keys
+ * of every typed line (ui_line_edit_key; Ctrl+A selects it all: text_all);
+ * what keys type that does not fit is refused aloud. */
+static int edit(int key, int mods, char *text, size_t size, size_t *pos, unsigned flags)
+{
+    if (ui_line_edit_key(key, mods, text, size, pos, &text_all, flags, line_copy)) return 1;
+    if (keys_typed(key)) tell(1, "%s", _("Input is too long; nothing was added."));
+    return 0;
 }
 static void copy_key(int key)
 {
@@ -1028,7 +1066,7 @@ static int pointer_key(void)
     int hit = ui_hit_at(e->col, e->row);
     if (e->wheel) {
         if (session_closed) closed_selected = clamp(closed_selected - e->wheel, 2);
-        else if (modal == M_DEVICE || modal == M_INTERFACE) pick_sel -= e->wheel;
+        else if (modal == M_DEVICE || modal == M_INTERFACE || modal == M_LAYOUT) pick_sel -= e->wheel;
         else if (!modal && hit == HIT_STATUS) status_scroll = clamp(status_scroll - e->wheel * 3, nstatus - status_h);
         else if (!modal && hit == HIT_OUTPUT) output_scroll = clamp(output_scroll + e->wheel * 3, LOG_MAX * 64);
         else if (!modal) selected = clamp(selected - e->wheel, NACTIONS - 1);
@@ -1042,7 +1080,7 @@ static int pointer_key(void)
         if (got != TEXTSEL_NONE) return 0;
     }
     if (!e->pressed || e->button != BTN_LEFT) return 0;
-    if (hit >= HIT_PICK && (modal == M_DEVICE || modal == M_INTERFACE)) {
+    if (hit >= HIT_PICK && (modal == M_DEVICE || modal == M_INTERFACE || modal == M_LAYOUT)) {
         pick_sel = hit - HIT_PICK;
         return e->clicks >= 2 ? '\n' : 0;
     }
@@ -1132,7 +1170,7 @@ static void handle(int key)
     if (exiting) return;
     if (session_closed) { handle_closed(key, mods, act); return; }
     if (modal) {
-        int picker = modal == M_DEVICE || modal == M_INTERFACE;
+        int picker = modal == M_DEVICE || modal == M_INTERFACE || modal == M_LAYOUT;
         if (act == ACT_CANCEL && picker && filter[0]) { /* Esc: the filter goes first */
             filter[0] = '\0';
             pick_sel = pick_top = 0;
@@ -1145,19 +1183,26 @@ static void handle(int key)
         if (modal == M_CONFIRM) { if (plain && (key == 'y' || key == 'Y')) secret_prompt(M_REPAIR); return; }
         if (modal == M_LAYOUT) {
             if (key == K_F1 + 1 || key == K_F1 + 2) {
-                snprintf(filter, sizeof filter, "%s", key == K_F1 + 1 ? "us" : "jp");
-                key = '\n';
+                apply_layout_name(key == K_F1 + 1 ? "us" : "jp");
+                return;
             }
             if (key == '\n') {
-                if (!filter[0] || strspn(filter, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,") != strlen(filter)) {
-                    tell(1, "%s", _("Enter a standard console or XKB layout name."));
+                static int match[KEYMAPS_MAX];
+                int n = keymap_matches(match);
+                if (n > 0) {
+                    apply_layout_name(keymap_names[match[clamp(pick_sel, n - 1)]]);
                 } else {
-                    snprintf(next_keyboard, sizeof next_keyboard, "%s", filter);
-                    unlink(RESCUE_KEYMAP_TMP);
-                    start_helper("keytable", next_keyboard, NULL);
-                    modal = M_NONE;
+                    apply_layout_name(filter);
                 }
-            } else { size_t pos = strlen(filter); edit(key, mods, filter, sizeof filter, &pos); }
+                return;
+            }
+            if (key == K_UP) pick_sel--;
+            else if (key == K_DOWN) pick_sel++;
+            else if (key == K_PGUP) pick_sel -= screen_rows() - 9;
+            else if (key == K_PGDN) pick_sel += screen_rows() - 9;
+            else if (key == K_BOL) pick_sel = 0;
+            else if (key == K_EOL) pick_sel = KEYMAPS_MAX;
+            else { size_t pos = strlen(filter); if (edit(key, mods, filter, sizeof filter, &pos, 0)) pick_sel = pick_top = 0; }
             return;
         }
         if (picker) {
@@ -1170,10 +1215,10 @@ static void handle(int key)
             else if (key == K_EOL) pick_sel = ITEMS_MAX;
             else if (key == K_LEFT) pick_offset = clamp(pick_offset - 8, LINE_MAXIMUM);
             else if (key == K_RIGHT) pick_offset = clamp(pick_offset + 8, LINE_MAXIMUM);
-            else { size_t pos = strlen(filter); if (edit(key, mods, filter, sizeof filter, &pos)) pick_sel = pick_top = 0; }
+            else { size_t pos = strlen(filter); if (edit(key, mods, filter, sizeof filter, &pos, 0)) pick_sel = pick_top = 0; }
         } else if (key == '\n') submit_secret();
         else if (key == K_F1 + 1) reveal = !reveal;
-        else edit(key, mods, secret, sizeof secret, &secret_pos);
+        else edit(key, mods, secret, sizeof secret, &secret_pos, UI_LINE_HIDDEN);
         return;
     }
     if (act == ACT_CANCEL) { textsel_clear(); return; } /* at the top, nothing: q is Esc too */

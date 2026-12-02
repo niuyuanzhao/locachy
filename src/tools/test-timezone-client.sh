@@ -10,14 +10,24 @@
 #      ipinfo.io direct
 #   3. Tor turned off (the route the same): asked then; Tor turned on while
 #      it is asked: the answer is not taken
+# In user and mount namespaces of its own: rc.conf is read as installed
+# (locachy-config rc get, /etc/locachy/rc.conf DIR/rc.conf: test-network-root.sh).
 set -u
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-/var/tmp/locachy-timezone-test}
+if [ "${LOCACHY_TIMEZONE_TEST:-}" != inner ]; then
+    mkdir -p "$out"
+    out=$(cd "$out" && pwd)
+    LOCACHY_TIMEZONE_TEST=inner exec timeout 300 unshare --user --map-root-user --mount bash "$0" "$out"
+fi
 fail=0
 check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 rm -rf "$out"
 mkdir -p "$out/bin" "$out/zoneinfo/Asia" "$out/zoneinfo/Europe" "$out/zoneinfo/America"
 out=$(cd "$out" && pwd)
+mount -t tmpfs tmpfs /run
+. "$src/tools/test-network-root.sh"
+network_root "$src" "$out" "$out/rc.conf" || { echo "FAIL the test's rc.conf root (overlays, locachy-config)"; exit 1; }
 : >"$out/zoneinfo/Asia/Tokyo"
 : >"$out/zoneinfo/Europe/Berlin"
 : >"$out/zoneinfo/America/New_York"
@@ -66,7 +76,7 @@ run() {
     : >"$out/calls"
     ln -sfn "$out/zoneinfo/Asia/Tokyo" "$out/localtime"
     # Its output in T/log; the shell's word of it being ended, nowhere.
-    (T=$out PATH=$out/bin:$PATH LOCACHY_TIMEZONE_RC=$out/rc.conf LOCACHY_TIMEZONE_ZONES=$out/zoneinfo \
+    (T=$out PATH=$out/bin:$PATH LOCACHY_TIMEZONE_ZONES=$out/zoneinfo \
         LOCACHY_TIMEZONE_LOCALTIME=$out/localtime timeout 20 bash "$src/link/timezone-client" >"$out/log" 2>&1 ||
         :) 2>/dev/null
 }

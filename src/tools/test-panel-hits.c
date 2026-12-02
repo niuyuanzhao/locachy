@@ -6,6 +6,10 @@
 #include <string.h>
 
 #include "../base/panel.c"
+/* The base functions panel.c calls, from their own files. */
+#include "../base/font.c"
+#include "../base/psf.c"
+#include "../base/text.c"
 
 static int with_bluetooth = 1;
 
@@ -41,15 +45,15 @@ static uint8_t blank[256 * 4 * 64];
 
 static void memory_fonts(void)
 {
-    for (int k = 0; k < 2 * NSIZES; k++) {
+    for (int k = 0; k < 2 * PSF_TERMINUS_SIZES; k++) {
         struct panel_font *f = &fonts[k];
         memset(f, 0, sizeof *f);
         f->loaded = 1;
-        f->size = sizes[k / 2];
+        f->size = psf_terminus_px(k / 2);
         f->bold = k % 2;
         f->mag = 1;
-        f->w = (uint32_t)sizes[k / 2] / 2;
-        f->h = (uint32_t)sizes[k / 2];
+        f->w = (uint32_t)f->size / 2;
+        f->h = (uint32_t)f->size;
         f->row_bytes = (f->w + 7) / 8;
         f->bytes = f->row_bytes * f->h;
         f->count = 256;

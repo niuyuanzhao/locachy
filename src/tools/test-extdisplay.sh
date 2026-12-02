@@ -13,13 +13,21 @@ if ! pkg-config --exists $pkgs; then
     echo "SKIP: $pkgs are not all installed" >&2
     exit 77
 fi
-cflags="-std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/progs"
-extra=
+cflags="-std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/progs -I$src/base/include"
+cc=cc extra= link=
 if [ "$(uname -s)" = Linux ]; then
+    # The base library (tools/base-library.sh): every program and test here
+    # links it, the programs with the flags make.sh gives them ($prog).
+    . "$src/tools/base-library.sh"
+    base_for_tests "$out/base-lib"
+    cc=gcc
+    cflags="$cflags $BASE_LTO -I$src/base -I$BASE_TEST_PROTO"
+    prog="$BASE_SEC $BASE_CFLAGS"
     extra="$src/progs/extdisplay-client.c"
+    link=$BASE_TEST_LINK
 fi
-cc $cflags -DCONFIG_EXTDISPLAY_FFMPEG $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
-    "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay"
+$cc $cflags -DCONFIG_EXTDISPLAY_FFMPEG $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
+    "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay"
 "$out/test-extdisplay"
 if [ "$(uname -s)" = Linux ]; then
     va_flags= va_libs=
@@ -31,18 +39,18 @@ if [ "$(uname -s)" = Linux ]; then
             va_libs="$va_libs $(pkg-config --libs gbm)"
         fi
     fi
-    cc $cflags -O3 -DCONFIG_EXTDISPLAY_FFMPEG $va_flags $(pkg-config --cflags $pkgs) "$src/progs/extdisplay-worker.c" \
-        "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker"
-    cc $cflags -c "$src/progs/extdisplay-client.c" -o "$out/extdisplay-client.o"
+    $cc $cflags $prog -O3 -DCONFIG_EXTDISPLAY_FFMPEG $va_flags $(pkg-config --cflags $pkgs) "$src/progs/extdisplay-worker.c" \
+        "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker"
+    $cc $cflags $prog -c "$src/progs/extdisplay-client.c" -o "$out/extdisplay-client.o"
     echo "PASS: extdisplay-worker and extdisplay-client build"
     # The worker's Caps Lock and framing cases: the same worker built for tests only (no
     # sandbox, so an unprivileged runner can start it), driven over real channels.
-    cc $cflags -O2 -DEXTDISPLAY_WORKER_TEST_NO_SANDBOX -DCONFIG_EXTDISPLAY_FFMPEG $va_flags $(pkg-config --cflags $pkgs) \
+    $cc $cflags $prog -O2 -DEXTDISPLAY_WORKER_TEST_NO_SANDBOX -DCONFIG_EXTDISPLAY_FFMPEG $va_flags $(pkg-config --cflags $pkgs) \
         "$src/progs/extdisplay-worker.c" "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" \
-        $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker-test"
+        $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker-test"
     "$out/test-extdisplay" worker "$out/extdisplay-worker-test"
     # The pairing client against a stub broker: a real child process, fd 3 only.
-    cc $cflags -I"$src/base/include" -I"$src/base" "$src/tools/test-extdisplay-setup.c" "$src/progs/extdisplay-setup.c" \
+    $cc $cflags "$src/tools/test-extdisplay-setup.c" "$src/progs/extdisplay-setup.c" $link \
         -o "$out/test-extdisplay-setup"
     "$out/test-extdisplay-setup"
     # Without its two channels the worker must refuse to run (exit 78), never decode.
@@ -56,6 +64,14 @@ if [ "$(uname -s)" = Linux ]; then
     fi
     # Raw input: local bindings, autorepeat and cancellation through evdev.
     cat >"$out/raw.c" <<'EOF'
+/* keys.c itself (its keysym table: none, so US), with the test's log and
+ * rc.conf (both silent and empty) in place of the base library's. */
+#define KEYS_TABLE "/nonexistent/keymap.table"
+#define say raw_say
+#define rc_read raw_rc_read
+#include "keys.c"
+#undef rc_read
+#undef say
 #include "base.h"
 #include "input-raw.h"
 #include "internal.h"
@@ -63,8 +79,8 @@ if [ "$(uname -s)" = Linux ]; then
 #include <linux/input.h>
 #include <stdio.h>
 #include <unistd.h>
-void say(const char *fmt, ...) { (void)fmt; }
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
+void raw_say(const char *fmt, ...) { (void)fmt; }
+int raw_rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
 static int key(const int p[2], unsigned short code, int value)
 {
     struct input_event ev = { .type = EV_KEY, .code = code, .value = value };
@@ -106,7 +122,8 @@ int main(void) {
         { {0}, KEY_MICMUTE, 0, K_MIC_MUTE, 1 },
         { {0}, KEY_BRIGHTNESSUP, 0, K_BRI_UP, 1 },
         { {0}, KEY_BRIGHTNESSDOWN, 0, K_BRI_DOWN, 1 },
-        { {0}, KEY_VENDOR, 0, K_ACT_HOME, 1 },
+        /* No key of one vendor is Home by default: a machine profile binds it (key_home). */
+        { {0}, KEY_VENDOR, 0, 0, 0 },
         { {0}, KEY_A, 0, 'a', 0 },
     };
     int p[2];
@@ -217,15 +234,12 @@ int main(void) {
     return 0;
 }
 EOF
-    cc $cflags -DKEYS_TABLE=\"/nonexistent/keymap.table\" -ffunction-sections -fdata-sections \
-        -I"$src/base/include" -I"$src/base" "$out/raw.c" "$src/base/keys.c" "$src/base/input-raw.c" \
-        "$src/base/key-action.c" -Wl,--gc-sections -lm -o "$out/raw"
+    # keys.c with the library's features ($prog), so no other base module needs keys.o.
+    $cc $cflags $prog "$out/raw.c" $link -o "$out/raw"
     "$out/raw"
-    cc $cflags -DCONFIG_EXTDISPLAY_FFMPEG -DEXTDISPLAY_DECODE_TEST -ffunction-sections -fdata-sections \
-        -I"$src/base/include" -I"$src/base" $(pkg-config --cflags $pkgs) \
+    $cc $cflags -DCONFIG_EXTDISPLAY_FFMPEG -DEXTDISPLAY_DECODE_TEST $(pkg-config --cflags $pkgs) \
         "$src/tools/test-extdisplay-dmabuf.c" "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
-        "$src/base/key-action.c" "$src/base/help.c" \
-        $(pkg-config --libs $pkgs) -lm -Wl,--gc-sections -o "$out/test-extdisplay-dmabuf"
+        $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay-dmabuf"
     "$out/test-extdisplay-dmabuf"
 else
     echo "SKIP: extdisplay-worker, extdisplay-client and the IPC cases need Linux (Landlock, seccomp, memfd seals)"

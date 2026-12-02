@@ -31,13 +31,13 @@ if [ $# -gt 0 ]; then
     printf 'arguments="%s"\n' "$*" >>"$out/conf/t$name.conf"
 fi
 cd "$out"
-for p in wlr-screencopy-unstable-v1 virtual-keyboard-unstable-v1 wlr-virtual-pointer-unstable-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$p-protocol.c"
-done
-gcc -O2 -I"$out" -o test-screenshot "$src/tools/test-screenshot.c" wlr-screencopy-unstable-v1-protocol.c -lwayland-client || exit 1
-gcc -O2 -I"$out" -o test-seat "$src/tools/test-seat.c" virtual-keyboard-unstable-v1-protocol.c \
-    wlr-virtual-pointer-unstable-v1-protocol.c -lwayland-client -lxkbcommon || exit 1
+# The base library (tools/base-library.sh), with the Wayland protocols' code.
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib" || exit 1
+# shellcheck disable=SC2086
+gcc -O2 -I"$BASE_TEST_PROTO" -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
+# shellcheck disable=SC2086
+gcc -O2 -I"$BASE_TEST_PROTO" -o test-seat "$src/tools/test-seat.c" $BASE_TEST_LINK || exit 1
 touch kmsg
 
 export out src name

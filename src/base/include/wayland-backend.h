@@ -24,58 +24,65 @@ static inline int wl_backend_requested(void)
 #define WL_EXIT_CONFIG 78      /* an unknown backend, or not built in */
 #define WL_EXIT_UNAVAILABLE 69 /* no compositor, or no window from it */
 
-/* The pixel rows of the canvas above the window (the hidden top bar's). */
-__attribute__((weak)) int screen_window_top(void);
-
 #ifdef CONFIG_WAYLAND
 struct wl_display;
 struct wl_seat;
 struct wl_surface;
+/* Only a program that links the backend (make.sh's HOOK_WIN anchors it) has
+ * these: callers outside wayland-backend.c see weak declarations, NULL in a
+ * direct-only program (home, lock), which then refuses a window request.
+ * Every call is behind wl_backend_active() or a check of the function. */
+#ifdef WL_BACKEND_IMPLEMENTATION
+#define WL_BACKEND_WEAK
+#else
+#define WL_BACKEND_WEAK __attribute__((weak))
+#endif
 /* Connect and wait for the window's first configure. resize(w, h, scale)
  * gets the buffer size in pixels and the preferred scale, for each change;
  * frame() is called when a picture held back by an unfinished frame can be
  * shown. 0, or -1 (all undone). */
-int wl_backend_open(int (*resize)(int width, int height, double scale), void (*frame)(void));
-int wl_backend_active(void);
-void wl_backend_close(void);
+WL_BACKEND_WEAK int wl_backend_open(int (*resize)(int width, int height, double scale), void (*frame)(void));
+WL_BACKEND_WEAK int wl_backend_window(void); /* the window is configured */
+#ifndef WL_BACKEND_IMPLEMENTATION
+static inline int wl_backend_active(void) { return wl_backend_window && wl_backend_window(); }
+#endif
+WL_BACKEND_WEAK void wl_backend_close(void);
 /* Show the picture (w x h, XRGB), changed in [x0, x1) x [y0, y1): 0 shown,
  * 1 held back until the compositor finishes the frame it shows (frame()),
  * -1 failed. The first picture shown tells the launcher the window is ready. */
-int wl_backend_flush(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1);
+WL_BACKEND_WEAK int wl_backend_flush(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1);
 /* Wait at most timeout_ms (-1: no limit) for window events or extra fds,
  * which keep their events and receive revents. 1 window events handled, 2
  * an extra fd is ready, 0 the time passed, -1 the window was closed or the
  * compositor has gone. */
-int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms);
-int wl_backend_theme_changed(void); /* consume the pending repaint */
+WL_BACKEND_WEAK int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms);
+WL_BACKEND_WEAK int wl_backend_theme_changed(void); /* consume the pending repaint */
 /* The next key typed, as base.h's codes (0: none), with the text it typed
  * (K_TEXT's) and its keysym name; the modifiers held. */
-int wl_backend_next_key(void);
-const char *wl_backend_text(void);
-const char *wl_backend_key_name(void);
-int wl_backend_modifiers(void);
-void wl_backend_live_modifiers(void);
+WL_BACKEND_WEAK int wl_backend_next_key(void);
+WL_BACKEND_WEAK const char *wl_backend_text(void);
+WL_BACKEND_WEAK const char *wl_backend_key_name(void);
+WL_BACKEND_WEAK int wl_backend_modifiers(void);
+WL_BACKEND_WEAK void wl_backend_live_modifiers(void);
 /* While on, a key that types nothing (Henkan_Mode) comes as K_NAMED (keys_name_any). */
-void wl_backend_name_keys(int on);
+WL_BACKEND_WEAK void wl_backend_name_keys(int on);
 /* A close request is K_CLOSE (base.h); after reading it the program stays
  * open on purpose (key_close_kept). wl_backend_wait's -1 after a second close
  * within 3 s of an unanswered K_CLOSE: wl_backend_close_forced() is 1 (else
  * the compositor has gone). */
-void wl_backend_close_kept(void);
-int wl_backend_close_forced(void);
+WL_BACKEND_WEAK void wl_backend_close_kept(void);
+WL_BACKEND_WEAK int wl_backend_close_forced(void);
 /* The frame the compositor draws: 0 not answered, 1 none (client side), 2 its own. */
-int wl_backend_decoration(void);
-void wl_backend_cursor(int shape);
-/* For the data device (wayland-data.c): the connection, the seat, the
- * window's surface, and the serials of the last key, button and press events. */
-struct wl_display *wl_backend_display(void);
-struct wl_seat *wl_backend_seat(void);
-struct wl_surface *wl_backend_surface(void);
-uint32_t wl_backend_keyboard_serial(void);
-uint32_t wl_backend_button_serial(void);
-uint32_t wl_backend_press_serial(void);
-int wl_backend_keyboard_focused(void);
-unsigned wl_backend_keyboard_focus_generation(void);
+WL_BACKEND_WEAK int wl_backend_decoration(void);
+WL_BACKEND_WEAK void wl_backend_cursor(int shape);
+/* For the data device (wayland-data.c, which wl_data_init gives the
+ * connection, the seat and the surface): the serials of the last key,
+ * button and press events, and the keyboard focus. */
+WL_BACKEND_WEAK uint32_t wl_backend_keyboard_serial(void);
+WL_BACKEND_WEAK uint32_t wl_backend_button_serial(void);
+WL_BACKEND_WEAK uint32_t wl_backend_press_serial(void);
+WL_BACKEND_WEAK int wl_backend_keyboard_focused(void);
+WL_BACKEND_WEAK unsigned wl_backend_keyboard_focus_generation(void);
 /* A fresh pointer press cannot arrive during the compositor's drag grab. */
 void wl_data_pointer_pressed(void);
 

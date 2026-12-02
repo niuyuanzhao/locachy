@@ -1,27 +1,44 @@
 /*
- * Drive packages (the TUI of installs and updates) by its keys, with the
- * screen and keyboard as test doubles and locachy-pkg and locachy-app as
- * scripts that answer from fixed text and write down how they were called;
- * files (choosing a folder) and the user's home as doubles too; the pointer
- * as synthetic events on what is shown. The presets: the system's (DIR/presets)
- * and the app presets' catalog (DIR/catalog); rc.conf and the source's
- * commit as DIR's files; locachy-build's untrusted-keys and LOCachy's
- * recipes (DIR/pkgbuilds) too; the clipboard as a double that keeps what
- * was copied; the system jobs' queue (locachy-jobs) as a double that runs
- * its jobs at once, or queued behind another program's (test-jobs.sh tests
- * the queue).
+ * Drive packages (the TUI of installs and updates) by its keys, on the base
+ * library's own screen, keys and pointer: its terminal backend in cell mode
+ * (base/tty-backend.c), given a pipe for the keyboard and a file for the
+ * screen (tty_backend_use_fds). The test is the terminal: when the program
+ * asks for a key it types the script's next one as a terminal sends it (the
+ * pointer as SGR mouse reports), and it reads back what the library drew.
+ * locachy-pkg and locachy-app are scripts that answer from fixed text and
+ * write down how they were called; files (choosing a folder, another
+ * program's module) and the user's home (base reads uid 1000's) are doubles.
+ * The presets: the system's (DIR/presets) and the app presets' catalog
+ * (DIR/catalog); rc.conf and the source's commit as DIR's files;
+ * locachy-build's untrusted-keys and LOCachy's recipes (DIR/pkgbuilds) too.
+ * Sockets the library talks to: the host clipboard service is a thread on
+ * DIR/clipboard.sock (LOCACHY_CLIPBOARD_SOCKET) that keeps what was copied;
+ * the system jobs' queue (locachy-jobs, a fixed socket) is a double that
+ * runs its jobs at once, or queued behind another program's (test-jobs.sh
+ * tests the queue).
  *   test-packages DIR   (DIR: a new directory for the doubles' files)
- * Build with base/ui.c, base/rc.c and base/textsel.c.
+ * Linked with the base library, as tools/test-interaction-regressions.sh
+ * builds it (its log goes to stderr, never /dev/kmsg, as a user).
  */
+#define CONFIG_TTY 1 /* the terminal backend: tools/base-library.sh builds the library with it always */
 #include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+/* The library's key_get and key_poll_timeout; packages' own calls of them
+ * are renamed below to the terminal's typing, which then calls these. */
+#include "base.h"
 
 static char dir[256];
 #define D(rel) (dir_path(rel))
@@ -40,11 +57,17 @@ static void put(const char *rel, const char *text);
 #define UNTRUSTED_KEYS D("untrusted-keys")
 #define RECIPES D("pkgbuilds")
 #define APP_RUNTIME D("run")
+static int typed_key_poll_timeout(int fd, int timeout_ms);
+static int typed_key_get(void);
+#define key_poll_timeout typed_key_poll_timeout
+#define key_get typed_key_get
 #define main packages_main
 #include "../progs/packages.c"
-#include "i18n-stub.h"
 #undef main
+#undef key_get
+#undef key_poll_timeout
 #include "clipboard.h"
+#include "tty-backend.h"
 
 static char *dir_path(const char *rel)
 {
@@ -121,7 +144,10 @@ int jobs_submit(const char *kind, const char *const args[], int *id, int *positi
     jobs_log_path(r->id, log, sizeof log);
     pid_t pid = fork();
     if (pid == 0) {
-        if (!freopen(log, "w", stdout) || dup2(STDOUT_FILENO, STDERR_FILENO) < 0) _exit(126);
+        /* No stdio after fork (the clipboard service is a thread; stdout's
+         * buffer is the test's): the log on fds 1 and 2, then the program. */
+        int out = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (out < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(out, STDERR_FILENO) < 0) _exit(126);
         execv(argv[0], (char *const *)argv);
         _exit(127);
     }
@@ -177,41 +203,111 @@ int jobs_ended(const struct jobs_row *row)
 void jobs_log_path(int id, char *out, size_t size) { snprintf(out, size, "%s/jobs/%d.log", dir, id); }
 const char *jobs_state_label(const char *state) { return state; }
 
-/* The screen: what was last flushed, a text line per row. */
+/* The terminal: its keyboard a pipe (keys are typed into typed[1]), its
+ * screen a file the library writes (read from screen_done on), COLS x ROWS
+ * cells unless a step resizes it. shown is the screen as a terminal shows
+ * it now, a text line per row; drawn, every frame of this run, row by row. */
 #define COLS 140
 #define ROWS 40
-static char grid[ROWS][COLS + 1], shown[ROWS][COLS + 1];
-static int current_cols = COLS, current_rows = ROWS;
+static int typed[2] = { -1, -1 }, screen_fd = -1;
+static off_t screen_done;
+static char shown[ROWS][COLS + 1];
+static int cursor_row, cursor_col;
+static char *drawn;
+static size_t drawn_len, drawn_size;
 
-void say(const char *fmt, ...) { (void)fmt; }
-int screen_open(const char *font) { (void)font; return 1; }
-int keys_open(void) { return 1; }
-int screen_cols(void) { return current_cols; }
-int screen_rows(void) { return current_rows; }
-int screen_char_cells(uint32_t cp) { (void)cp; return 1; }
-void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
-void screen_fill(int col, int row, int cols, int rows, uint32_t rgb)
+static void screen_clear(void)
 {
-    (void)rgb;
-    assert(col >= 0 && row >= 0);
-    for (int r = row; r < row + rows && r < current_rows; r++) {
-        for (int c = col; c < col + cols && c < current_cols; c++) {
-            grid[r][c] = ' ';
+    for (int r = 0; r < ROWS; r++) {
+        memset(shown[r], ' ', COLS);
+        shown[r][COLS] = '\0';
+    }
+}
+
+/* A frame ended (CSI ? 2026 l): the screen as it is, added to drawn. */
+static void frame_drawn(void)
+{
+    size_t need = drawn_len + sizeof shown + ROWS + 1;
+    if (need > drawn_size) {
+        drawn_size = need * 2;
+        drawn = realloc(drawn, drawn_size);
+        assert(drawn);
+    }
+    for (int r = 0; r < ROWS; r++) {
+        drawn_len += (size_t)sprintf(drawn + drawn_len, "%s\n", shown[r]);
+    }
+}
+
+static int was_drawn(const char *text)
+{
+    return drawn_len > 0 && strstr(drawn, text) != NULL;
+}
+
+/* What the library has written since, applied as a terminal does: the
+ * cursor's moves (CSI row;col H), the clear (CSI 2 J), each character in a
+ * cell (a wide one in two; one that is not ASCII shows as '?'); colours,
+ * modes and strings (the clipboard's OSC 52) change no cell. */
+static void screen_update(void)
+{
+    struct stat st;
+    assert(fstat(screen_fd, &st) == 0);
+    size_t n = (size_t)(st.st_size - screen_done);
+    if (n == 0) return;
+    unsigned char *s = malloc(n);
+    assert(s && pread(screen_fd, s, n, screen_done) == (ssize_t)n);
+    screen_done = st.st_size;
+    for (size_t i = 0; i < n;) {
+        if (s[i] == 0x1b && i + 1 < n && s[i + 1] == '[') {
+            size_t j = i + 2;
+            while (j < n && !(s[j] >= 0x40 && s[j] <= 0x7e)) j++;
+            assert(j < n); /* the library writes whole sequences */
+            char params[32];
+            snprintf(params, sizeof params, "%.*s", (int)(j - i - 2), (const char *)s + i + 2);
+            if (s[j] == 'H') {
+                char *end;
+                long r = strtol(params, &end, 10), c = *end == ';' ? strtol(end + 1, NULL, 10) : 1;
+                cursor_row = (int)(r > 0 ? r : 1) - 1;
+                cursor_col = (int)(c > 0 ? c : 1) - 1;
+            } else if (s[j] == 'J' && strcmp(params, "2") == 0) {
+                screen_clear();
+            } else if (s[j] == 'l' && strcmp(params, "?2026") == 0) {
+                frame_drawn();
+            }
+            i = j + 1;
+        } else if (s[i] == 0x1b && i + 1 < n && (s[i + 1] == ']' || s[i + 1] == 'P' || s[i + 1] == '_')) {
+            size_t j = i + 2; /* a string: to BEL or ST */
+            while (j < n && s[j] != 0x07 && !(s[j] == 0x1b && j + 1 < n && s[j + 1] == '\\')) j++;
+            i = j < n && s[j] == 0x07 ? j + 1 : j + 2;
+        } else if (s[i] == 0x1b) {
+            i += 2;
+        } else if (s[i] < 0x20 || s[i] == 0x7f) {
+            i++;
+        } else {
+            const unsigned char *p = s + i;
+            uint32_t cp = base_utf8_decode(&p, s + n);
+            for (int k = 0; k <= base_unicode_is_wide(cp); k++, cursor_col++) {
+                if (cursor_row < ROWS && cursor_col < COLS) shown[cursor_row][cursor_col] = cp < 0x80 ? (char)cp : '?';
+            }
+            i = (size_t)(p - s);
         }
     }
+    free(s);
 }
-void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
+
+/* A new terminal of cols x rows, its screen empty; the program's
+ * screen_open opens the library's backend on it. The one open before is
+ * closed (its last frames are read first). The library's backend has no
+ * resize signal on fds it was given (tty-backend.c: no SIGWINCH pipe with
+ * tty_backend_use_fds), so a resize is a new terminal of the new size. */
+static void terminal_new(int cols, int rows)
 {
-    (void)fg;
-    (void)bg;
-    assert(col >= 0 && row >= 0);
-    for (int c = col; *s && c < current_cols && row < current_rows; c++, s++) {
-        grid[row][c] = *s;
-    }
-}
-void screen_flush(void)
-{
-    memcpy(shown, grid, sizeof shown);
+    screen_update();
+    tty_backend_close();
+    assert(ftruncate(screen_fd, 0) == 0 && lseek(screen_fd, 0, SEEK_SET) == 0);
+    screen_done = 0;
+    cursor_row = cursor_col = 0;
+    screen_clear();
+    tty_backend_use_fds(typed[0], screen_fd, cols, rows, 0, 0, TTY_MODE_CELL);
 }
 
 static int on_screen(const char *text)
@@ -224,22 +320,65 @@ static int on_screen(const char *text)
     return 0;
 }
 
-/* The clipboard: what was copied last, to the clipboard [0] and to the
- * primary selection [1]. */
+/* The host clipboard service (base/clipboard.c's socket, a thread here):
+ * what was copied last to the clipboard [0] and to the primary selection
+ * [1], each set answered as the service does; a get finds it empty. The
+ * library writes the regular one to the terminal too (OSC 52). */
 static char copied[2][4096];
-int clipboard_set(int primary, const void *text, size_t size)
+static void *clipboard_service(void *arg)
 {
-    snprintf(copied[primary ? 1 : 0], sizeof copied[0], "%.*s", (int)size, (const char *)text);
-    return CLIPBOARD_OK;
+    int listener = (int)(intptr_t)arg;
+    for (;;) {
+        int c = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+        if (c < 0) continue;
+        struct clipboard_message m;
+        char space[CMSG_SPACE(sizeof(int))];
+        struct iovec iov = { .iov_base = &m, .iov_len = sizeof m };
+        struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = space, .msg_controllen = sizeof space };
+        int data = -1;
+        ssize_t n = recvmsg(c, &h, MSG_CMSG_CLOEXEC);
+        struct cmsghdr *cm = n > 0 ? CMSG_FIRSTHDR(&h) : NULL;
+        if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&data, CMSG_DATA(cm), sizeof data);
+        if (n == sizeof m && m.operation == CLIPBOARD_SET && data >= 0 && m.selection < 2) {
+            char *to = copied[m.selection == CLIPBOARD_PRIMARY];
+            size_t want = m.length < sizeof copied[0] - 1 ? (size_t)m.length : sizeof copied[0] - 1;
+            ssize_t got = pread(data, to, want, 0);
+            to[got > 0 ? got : 0] = '\0';
+            m.status = CLIPBOARD_OK;
+        } else {
+            m.status = CLIPBOARD_EMPTY;
+        }
+        m.version = CLIPBOARD_VERSION;
+        m.length = 0;
+        if (send(c, &m, sizeof m, MSG_NOSIGNAL) != sizeof m) perror("clipboard service: send");
+        if (data >= 0) close(data);
+        close(c);
+    }
+    return NULL;
 }
-const char *clipboard_error(int status) { return status == CLIPBOARD_OK ? "ok" : "failed"; }
 
-/* The keys: a script; WAIT lets time pass (a job ends); SNAP keeps what is
- * on the screen then (snapped looks there); CLICK(i) is clicks[i], on the
- * first place its text is shown (none: a motion); DRAG(i) is drags[i], so
- * and offset cells into it, the left button pressed, held (a motion) or
- * released; KEY(k, m) is key k with modifiers m, as the key layer gives it
- * (Ctrl+Q: 17 with KEYS_CTRL); at its end, Ctrl+Q. */
+static void clipboard_service_start(void)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", D("clipboard.sock"));
+    int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    assert(listener >= 0 && bind(listener, (struct sockaddr *)&a, sizeof a) == 0 && listen(listener, 8) == 0);
+    assert(setenv("LOCACHY_CLIPBOARD_SOCKET", a.sun_path, 1) == 0);
+    pthread_t t;
+    assert(pthread_create(&t, NULL, clipboard_service, (void *)(intptr_t)listener) == 0);
+    pthread_detach(t);
+}
+
+/* The keys: a script, a step typed each time the program asks for a key
+ * and has read all the terminal sent before (keys, the pointer's reports);
+ * WAIT lets time pass (a job ends); SNAP keeps what is on the screen then
+ * (snapped looks there); CLICK(i) is clicks[i], on the first place its text
+ * is shown (none: a motion); DRAG(i) is drags[i], so and offset cells into
+ * it, the left button pressed, held (a motion) or released; KEY(k, m) is key
+ * k with modifiers m, as the key layer gives it (Ctrl+Q: 17 with KEYS_CTRL);
+ * AHEAD types the keys after it up to the next other step at once, as a
+ * person types ahead (for the library's own screens, such as F1's ui_help,
+ * which read the terminal themselves); at its end, Ctrl+Q. */
 #define END 0
 #define WAIT (-1)
 #define SNAP (-2)
@@ -247,12 +386,12 @@ const char *clipboard_error(int status) { return status == CLIPBOARD_OK ? "ok" :
 #define NARROW (-4)
 #define FREE_QUEUE (-5) /* the job before it has ended: DIR/queue-busy goes */
 #define TOUCH (-6) /* another writer changes conf/racer.conf here, as the form is open */
+#define AHEAD (-7)
 #define CLICK(i) (-100 - (i))
 #define DRAG(i) (-200 - (i))
 #define KEY(k, m) (-1000000 - ((m) << 16) - (k))
 static const int *script;
-static int step, mods;
-int keys_modifiers(void) { return mods; }
+static int step;
 static char snaps[8][ROWS][COLS + 1];
 static int nsnaps;
 
@@ -267,96 +406,160 @@ struct drag {
 };
 static const struct drag *drags;
 static const struct click *clicks;
-static struct pointer_event mouse;
-const struct pointer_event *pointer_last(void) { return &mouse; }
 
-static void point(const struct click *c)
+static void type(const char *bytes, size_t n)
 {
-    int col = 0, row = 0;
-    for (row = 0; c->text && row < ROWS; row++) {
-        const char *at = strstr(shown[row], c->text);
+    assert(write(typed[1], bytes, n) == (ssize_t)n);
+}
+
+/* Key k with modifiers m as a terminal sends it, in xterm's encoding
+ * (tty-backend.c decodes it): Enter a carriage return, Esc a lone ESC. */
+static size_t key_bytes(int k, int m, char *out)
+{
+    static const struct {
+        int key;
+        const char *bytes;
+    } named[] = {
+        { K_UP, "\x1b[A" }, { K_DOWN, "\x1b[B" }, { K_RIGHT, "\x1b[C" }, { K_LEFT, "\x1b[D" },
+        { K_BOL, "\x1b[H" }, { K_EOL, "\x1b[F" }, { K_PGUP, "\x1b[5~" }, { K_PGDN, "\x1b[6~" },
+        { K_DEL, "\x1b[3~" }, { K_F1, "\x1bOP" },
+    };
+    if (m == KEYS_SHIFT && k == '\t') return (size_t)sprintf(out, "\x1b[Z");
+    if (m == KEYS_SHIFT && k == K_DEL) return (size_t)sprintf(out, "\x1b[3;2~");
+    if (m == KEYS_ALT && k >= 0x20 && k < 0x7f) return (size_t)sprintf(out, "\x1b%c", k);
+    if (m == KEYS_CTRL && k >= 1 && k <= 26) return (size_t)sprintf(out, "%c", k);
+    for (size_t i = 0; m == 0 && i < sizeof named / sizeof named[0]; i++) {
+        if (named[i].key == k) return (size_t)sprintf(out, "%s", named[i].bytes);
+    }
+    if (m == 0 && (k == '\n' || k == '\t' || k == 27 || (k >= 0x20 && k < 0x7f))) {
+        return (size_t)sprintf(out, "%c", k == '\n' ? '\r' : k);
+    }
+    fprintf(stderr, "no terminal sends key %d with modifiers %d\n", k, m);
+    abort();
+}
+
+static int is_key(int s) { return s > 0 || s <= KEY(0, 0); }
+
+static size_t step_bytes(int s, char *out)
+{
+    if (s <= KEY(0, 0)) {
+        s = KEY(0, 0) - s;
+        return key_bytes(s & 0xFFFF, s >> 16, out);
+    }
+    return key_bytes(s, 0, out);
+}
+
+/* The cell where text is first shown. */
+static void find(const char *text, int *col, int *row)
+{
+    screen_update();
+    for (*row = 0; *row < ROWS; (*row)++) {
+        const char *at = strstr(shown[*row], text);
         if (at) {
-            col = (int)(at - shown[row]);
-            break;
+            *col = (int)(at - shown[*row]);
+            return;
         }
     }
-    if (row == ROWS) {
-        fprintf(stderr, "click target not shown: %s\n", c->text ? c->text : "(motion)");
-        for (int r = 0; r < current_rows; r++) fprintf(stderr, "%s\n", shown[r]);
+    fprintf(stderr, "click target not shown: %s\n", text);
+    for (int r = 0; r < ROWS; r++) fprintf(stderr, "%s\n", shown[r]);
+    abort();
+}
+
+/* The pointer: SGR mouse reports (CSI < b;x;y M, m for a release). A
+ * person's next click comes after the time a double click takes
+ * (base/pointer.c's 0.4 s): sooner, it would be one with the last. */
+static double last_press = -1;
+static double seconds(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void report(int b, int col, int row, char how)
+{
+    char bytes[32];
+    type(bytes, (size_t)snprintf(bytes, sizeof bytes, "\x1b[<%d;%d;%d%c", b, col + 1, row + 1, how));
+}
+
+static void new_click(void)
+{
+    double wait = last_press + 0.45 - seconds();
+    if (last_press >= 0 && wait > 0) usleep((useconds_t)(wait * 1e6));
+    last_press = seconds();
+}
+
+static void click(const struct click *c)
+{
+    int col = 0, row = 0;
+    if (c->text) find(c->text, &col, &row);
+    if (c->wheel) {
+        for (int i = 0; i < abs(c->wheel); i++) report(c->wheel > 0 ? 64 : 65, col, row, 'M');
+    } else if (!c->button) {
+        report(35, col, row, 'M'); /* a motion, no button held */
+    } else {
+        new_click();
+        for (int i = 0; i < c->clicks; i++) {
+            report(0, col, row, 'M');
+            report(0, col, row, 'm');
+        }
     }
-    assert(row < ROWS);
-    mouse = (struct pointer_event){ .col = col, .row = row, .button = c->button, .pressed = c->button != 0,
-                                    .clicks = c->clicks, .wheel = c->wheel };
 }
 
 static void drag(const struct drag *d)
 {
-    struct click at = { d->text, BTN_LEFT, 1, 0 };
-    point(&at);
-    mouse.col += d->offset;
-    mouse.button = d->how == HOLD ? 0 : BTN_LEFT;
-    mouse.pressed = d->how == PRESS;
-    mouse.clicks = d->how == PRESS;
-    mouse.buttons = d->how != RELEASE;
+    int col, row;
+    find(d->text, &col, &row);
+    col += d->offset;
+    if (d->how == PRESS) new_click();
+    report(d->how == HOLD ? 32 : 0, col, row, d->how == RELEASE ? 'm' : 'M');
 }
 
-int key_poll_timeout(int fd, int ms)
+/* packages asks for a key (its key_poll_timeout and key_get, renamed). */
+static int typed_key_poll_timeout(int fd, int timeout_ms)
 {
-    (void)fd;
-    (void)ms;
-    int key = script[step];
-    mods = 0;
-    if (key == END) {
-        mods = KEYS_CTRL;
-        return 'q' & 0x1F;
+    int got = key_poll_timeout(fd, 0); /* what the terminal sent before comes first */
+    if (got) return got;
+    int s = script[step];
+    char bytes[512];
+    size_t n = 0;
+    if (s == END) {
+        type("\x11", 1); /* Ctrl+Q */
+        return key_poll_timeout(fd, timeout_ms);
     }
     step++;
-    if (key <= KEY(0, 0)) {
-        key = KEY(0, 0) - key;
-        mods = key >> 16;
-        return key & 0xFFFF;
-    }
-    if (key <= DRAG(0)) {
-        drag(&drags[DRAG(0) - key]);
-        return K_POINTER;
-    }
-    if (key <= CLICK(0)) {
-        point(&clicks[CLICK(0) - key]);
-        return K_POINTER;
-    }
-    if (key == RESIZE || key == NARROW) {
-        current_cols = key == NARROW ? 71 : 110;
-        current_rows = key == NARROW ? 27 : 28;
-        for (int r = 0; r < ROWS; r++) {
-            memset(grid[r], ' ', COLS);
-            grid[r][COLS] = '\0';
+    if (s == AHEAD) {
+        for (; is_key(script[step]); step++) n += step_bytes(script[step], bytes + n);
+        type(bytes, n);
+    } else if (is_key(s)) {
+        type(bytes, step_bytes(s, bytes));
+    } else if (s <= DRAG(0)) {
+        drag(&drags[DRAG(0) - s]);
+    } else if (s <= CLICK(0)) {
+        click(&clicks[CLICK(0) - s]);
+    } else if (s == RESIZE || s == NARROW) {
+        terminal_new(s == NARROW ? 71 : 110, s == NARROW ? 27 : 28);
+        screen_open(BASE_FONT);
+    } else {
+        if (s == WAIT) {
+            usleep(300000);
+        } else if (s == FREE_QUEUE) {
+            unlink(D("queue-busy"));
+        } else if (s == TOUCH) {
+            put("conf/racer.conf", "package=\"sl\"\ncommand=\"/usr/bin/other\"\nnetwork=\"0\"\n");
+        } else {
+            assert(s == SNAP && nsnaps < 8);
+            screen_update();
+            memcpy(snaps[nsnaps++], shown, sizeof shown);
         }
-        memcpy(shown, grid, sizeof shown);
-        return K_SHOWN;
+        return key_poll_timeout(fd, 0); /* time passed, nothing typed */
     }
-    if (key == WAIT) {
-        usleep(300000);
-        return 0;
-    }
-    if (key == FREE_QUEUE) {
-        unlink(D("queue-busy"));
-        return 0;
-    }
-    if (key == TOUCH) {
-        put("conf/racer.conf", "package=\"sl\"\ncommand=\"/usr/bin/other\"\nnetwork=\"0\"\n");
-        return 0;
-    }
-    if (key == SNAP) {
-        assert(nsnaps < 8);
-        memcpy(snaps[nsnaps++], shown, sizeof shown);
-        return 0;
-    }
-    return key;
+    return key_poll_timeout(fd, timeout_ms);
 }
 
-int key_get(void)
+static int typed_key_get(void)
 {
-    return key_poll_timeout(-1, -1);
+    return typed_key_poll_timeout(-1, -1);
 }
 
 static int snap_has(int s, const char *text)
@@ -386,7 +589,10 @@ static int snap_row(int s, const char *text)
     return -1;
 }
 
-/* files: the folders it answers, one each time it is asked ("": none chosen). */
+/* files (progs/files.c, the file manager: another program's module, not
+ * base's): the folders it answers, one each time it is asked ("": none
+ * chosen). The user's home: base/open.c's open_user_dirs reads uid 1000's
+ * from the password database, with no way to point it at DIR/home. */
 static const char *picks[4];
 static int npicks;
 
@@ -413,8 +619,8 @@ static void run(const char *what, const int *keys)
     printf("== %s\n", what);
     script = keys;
     step = nsnaps = npicks = quit_asked = 0;
-    current_cols = COLS;
-    current_rows = ROWS;
+    terminal_new(COLS, ROWS);
+    drawn_len = 0;
     page = UPDATES;
     memset(sel, 0, sizeof sel);
     show_log = details_from = 0;
@@ -426,11 +632,9 @@ static void run(const char *what, const int *keys)
     job_argv[0] = NULL;
     job_result = -1;
     textsel_clear();
-    for (int i = 0; i < ROWS; i++) {
-        memset(grid[i], ' ', COLS);
-        grid[i][COLS] = '\0';
-    }
-    assert(packages_main() == 0);
+    char *argv[] = { "packages", NULL };
+    assert(packages_main(1, argv) == 0);
+    screen_update();
     assert(script[step] == END);
 }
 
@@ -501,6 +705,15 @@ int main(int argc, char **argv)
     mkdir(D("home/Projects"), 0755);
     mkdir(D("home/Downloads"), 0755);
     mkdir(D("jobs"), 0755);
+    /* The library's terminal backend on the test's terminal (never the one
+     * the test runs in, never a window); its interface in English. */
+    assert(setenv("LOCACHY_BACKEND", "tty", 1) == 0 && setenv("LOCACHY_LANG", "en", 1) == 0);
+    unsetenv("LOCACHY_CONTROL");
+    unsetenv("WAYLAND_DISPLAY");
+    assert(pipe2(typed, O_CLOEXEC) == 0);
+    screen_fd = open(D("terminal"), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(screen_fd >= 0);
+    clipboard_service_start();
     put("plan.txt", "checked\t2026-10-20 09:57\n"
                     "host\trepo\tmesa\t1:26.2.4-1.1\t1:26.2.5-1.1\n"
                     "host\taur\trime-wanxiang-gram-zh-hans\t2:1-1\t2:2-1\n"
@@ -604,19 +817,23 @@ int main(int argc, char **argv)
     assert(on_screen("done"));
 
     /* Esc, q and Alt+q at the top: nothing; F1: the keys (Esc closes them);
-     * only Ctrl+Q (the script's end) quits. Shift+Tab: the page before. */
+     * only Ctrl+Q (the script's end) quits. Shift+Tab: the page before.
+     * F1's screen is the library's (ui_help), reading the terminal itself:
+     * the Esc after F1 is typed ahead, and what it showed is in drawn. */
     run("Esc, q and Alt+q do not quit; F1 shows the keys; Shift+Tab goes back a page",
-        (const int[]){ 27, 'q', KEY('q', KEYS_ALT), K_F1, SNAP, 27, SNAP, KEY('\t', KEYS_SHIFT), END });
-    assert(snap_has(0, "Packages keys") && snap_has(0, "Ctrl+Q") && !snap_has(1, "Packages keys"));
-    assert(snap_has(1, "[Ctrl+Q: quit]") && snap_has(1, "[F1: help]") && !snap_has(1, "q: back") && page == HOST);
-    /* A question waits through home's key, Alt+y and other keys; Enter is
-     * no; y after them is yes. */
+        (const int[]){ 27, 'q', KEY('q', KEYS_ALT), AHEAD, K_F1, 27, SNAP, KEY('\t', KEYS_SHIFT), END });
+    assert(was_drawn("Packages keys") && was_drawn("Next or previous page: Updates, Containers, Host"));
+    assert(!snap_has(0, "Packages keys") && snap_has(0, "[Ctrl+Q: quit]") && snap_has(0, "[F1: help]"));
+    assert(!snap_has(0, "q: back") && page == HOST);
+    /* A question waits through Alt+y and other keys; Enter is no; y after
+     * them is yes. (Home's key is process 1's: none reaches a program on a
+     * terminal.) */
     unlink(D("calls"));
-    run("a question: home's key, Alt+y and x are no answer, Enter is no",
-        (const int[]){ 'a', K_ACT_HOME, KEY('y', KEYS_ALT), 'x', SNAP, '\n', WAIT, END });
+    run("a question: Alt+y and x are no answer, Enter is no",
+        (const int[]){ 'a', KEY('y', KEYS_ALT), 'x', SNAP, '\n', WAIT, END });
     assert(snap_has(0, "Apply: host locachy edge [y/N]") && !has("calls", "pkg apply"));
-    run("a question: y after home's key is yes",
-        (const int[]){ 'a', K_ACT_HOME, 'y', WAIT, WAIT, WAIT, END });
+    run("a question: y after another key is yes",
+        (const int[]){ 'a', 'x', 'y', WAIT, WAIT, WAIT, END });
     assert(has("calls", "pkg apply host locachy edge\n"));
     /* Ctrl+Q in a question quits, with nothing done. */
     unlink(D("calls"));
@@ -830,13 +1047,14 @@ int main(int argc, char **argv)
 
     run("new: from the edge preset, saved as it is: there is an edge already",
         (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                       K_DOWN, K_DOWN, '\n', SNAP, END });
+                       K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, END });
     assert(snapped("There is a container edge already") && has("conf/edge.conf", "network=\"1\""));
 
     unlink(D("calls"));
     run("new: from the edge preset, named edge2, sl as an extra, saved and built",
         (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, '\n', '2', '\n', K_DOWN, K_DOWN, '\n', 's', 'l', '\n',
-                       SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_RIGHT, '\n', WAIT, WAIT, END });
+                       SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_RIGHT, '\n', WAIT, WAIT,
+                       END });
     assert(snapped("A new container: edge2") && snapped("extra-x86-64-v2 5.05-6.1"));
     assert(has("calls", "pkg info microsoft-edge-stable-bin sl\n") && has("calls", "app build edge2\n"));
     assert(has("conf/edge2.conf", "package=\"microsoft-edge-stable-bin\"") && has("conf/edge2.conf", "extras=\"sl\""));
@@ -952,6 +1170,15 @@ int main(int argc, char **argv)
     run("host: Ctrl+A selects the line, what is typed replaces it; Home goes to the start",
         (const int[]){ '\t', '\t', 'i', 'x', 'y', KEY('a' & 0x1F, KEYS_CTRL), 'z', K_BOL, 'a', '\n', WAIT, WAIT, END });
     assert(has("calls", "pkg install az\n"));
+    /* The library's line editor (ui_line_edit_key, UI_LINE_NO_QUOTE): a quote
+     * is not typed; Ctrl+W takes the word before the cursor; Ctrl+A then
+     * Ctrl+C copies the line, through packages' copy (the clipboard). */
+    unlink(D("calls"));
+    run("host: a typed quote is dropped, Ctrl+W takes a word, Ctrl+A and Ctrl+C copy the line",
+        (const int[]){ '\t', '\t', 'i', 'f', '"', 'o', 'o', ' ', 'b', 'a', 'r', KEY('w' & 0x1F, KEYS_CTRL),
+                       KEY('a' & 0x1F, KEYS_CTRL), KEY('c' & 0x1F, KEYS_CTRL), K_EOL, '\n', WAIT, WAIT, END });
+    assert(strcmp(copied[0], "foo ") == 0 && has("calls", "pkg install foo\n"));
+    puts("PASS the prompt edits with base's line editor: no quote, Ctrl+W a word, Ctrl+A then Ctrl+C copies");
 
     unlink(D("calls"));
     run("containers: / searches recipes/repos/AUR, Enter picks firefox, Enter saves and builds it",
@@ -961,6 +1188,9 @@ int main(int argc, char **argv)
     assert(has("calls", script_text));
     assert(has("conf/firefox.conf", "# Mozilla Firefox\n") && has("conf/firefox.conf", "package=\"firefox\""));
     assert(has("conf/firefox.conf", "extras=\"libnotify\""));
+    /* Each key the form has written out, its default too (own_tor_port). */
+    assert(has("conf/firefox.conf", "\ntor=\"0\"\n") && has("conf/firefox.conf", "\nown_tor=\"0\"\n"));
+    assert(has("conf/firefox.conf", "\nown_tor_port=\"9150\"\n"));
 
     run("resize: the main page lays out the new rows and hit map",
         (const int[]){ RESIZE, SNAP, END });
@@ -1192,6 +1422,85 @@ int main(int argc, char **argv)
     unlink(D("presets/foot.conf"));
     unlink(D("catalog/foot.conf"));
     unlink(D("catalog/chatgpt.conf"));
+
+    /* Its own Tor (own_tor="1", only with tor="1") is a grant, as real system
+     * access is: a recipe asking for it shows so on the Tor row, and Save asks
+     * on a screen of its own; refused, nothing is saved or built. The grant
+     * is the configuration's key (base/own-tor.c reads it), never a name. */
+    put("catalog/onion.conf", "# Onion browser recipe\npackage=\"onion-browser\"\ncommand=\"/usr/bin/onion\"\n"
+                              "network=\"1\"\ntor=\"1\"\nown_tor=\"1\"\nown_tor_port=\"9151\"\n");
+    put("search.txt", "onion\trecipe\tonion-browser\t\t/usr/bin/onion\t\t1\tOnion browser recipe\n");
+    assert(own_tor_port("") == OWN_TOR_DEFAULT_PORT && own_tor_port("9151") == 9151 && own_tor_port("65535") == 65535);
+    assert(!own_tor_port("9050") && !own_tor_port("09150") && !own_tor_port("0") && !own_tor_port("65536"));
+    assert(!own_tor_port("9x") && !own_tor_port("1234567"));
+    puts("PASS own_tor_port: empty is 9150; 1-65535 without a leading zero; never 9050");
+    unlink(D("calls"));
+    run("store recipe asking for its own Tor: the Tor row shows it; refusing the grant saves and builds nothing",
+        (const int[]){ '\t', '/', 'o', 'n', '\n', '\n', SNAP, '\n', SNAP, 'n', SNAP, 27, END });
+    assert(snap_has(0, "full-system Tor, or its own Tor") &&
+           snap_has(0, "Enter: switch; full-system Tor off: its own Tor, without the host Tor firewall"));
+    assert(snap_has(0, "Tor port") && snap_has(0, "9151") && snap_has(0, "its own Tor's SOCKS port: 1-65535, not 9050"));
+    assert(snap_has(1, "Allow onion to run its own Tor?") && snap_has(1, "runs without the host Tor firewall"));
+    assert(snap_has(1, "never full-system Tor's 9050.") && snap_has(1, "Y: allow and save"));
+    assert(snap_has(2, "onion: its own Tor not granted; nothing saved or installed."));
+    struct stat onion_conf;
+    assert(stat(D("conf/onion.conf"), &onion_conf) != 0 && !has("calls", "app build onion"));
+    puts("PASS a recipe's own_tor=\"1\" is shown and needs a person's grant; refused, nothing saved or built");
+
+    run("store recipe asking for its own Tor: granted, saved with the recipe's keys, built",
+        (const int[]){ '\t', '/', 'o', 'n', '\n', '\n', '\n', 'y', WAIT, WAIT, END });
+    assert(has("conf/onion.conf", "# Onion browser recipe\n") && has("conf/onion.conf", "\ntor=\"1\"\n"));
+    assert(has("conf/onion.conf", "\nown_tor=\"1\"\n") && has("conf/onion.conf", "\nown_tor_port=\"9151\"\n"));
+    assert(has("calls", "app build onion\n") && own_tor_supported(D("conf/onion.conf")));
+    puts("PASS granted, the configuration has own_tor=\"1\" as base/own-tor.c accepts it, and it is built");
+
+    struct click onion_edit[] = {
+        { "onion   ", BTN_LEFT, 2, 0 },
+        { "Arguments", BTN_LEFT, 2, 0 },
+        { "[ Save ]", BTN_LEFT, 1, 0 },
+    };
+    clicks = onion_edit;
+    run("its own Tor granted already: an ordinary edit saves without asking again",
+        (const int[]){ '\t', CLICK(0), CLICK(1), '-', 'p', '\n', CLICK(2), SNAP, END });
+    assert(has("conf/onion.conf", "arguments=\"-p\"") && has("conf/onion.conf", "\nown_tor=\"1\"\n"));
+    assert(!snapped("Allow onion"));
+    /* Its own Tor's port (own_tor_port, base's own_tor_port): a row of its
+     * own while its own Tor is granted; 9050 refused, another saved. */
+    run("the Tor port row: 9050 refused, 9152 saved",
+        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n',
+                       KEY('a' & 0x1F, KEYS_CTRL), '9', '0', '5', '0', '\n', SNAP, '\n', KEY('a' & 0x1F, KEYS_CTRL),
+                       '9', '1', '5', '2', '\n', SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    assert(snap_has(0, "9050 is not a port for its own Tor: 1-65535, never full-system Tor's 9050."));
+    assert(snap_has(1, "9152") && !snapped("Allow onion") && has("conf/onion.conf", "\nown_tor_port=\"9152\"\n"));
+    assert(own_tor_supported(D("conf/onion.conf")));
+    puts("PASS the Tor port row edits own_tor_port through base's own_tor_port check: 9050 refused, 9152 saved");
+    /* The Tor row: no, full-system Tor only, its own Tor too (never own_tor
+     * without tor). Taking a grant back or Tor alone asks nothing; its own
+     * Tor again asks, and refused keeps what was saved. Its form lines: Name,
+     * Package, Extras, Command, Arguments, Network, Tor, (Tor port, with its
+     * own Tor), Camera, Directories, Access, Always, buttons. */
+    run("the Tor row: its own Tor taken back saves without asking",
+        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    assert(snap_has(0, "Enter: switch; with Tor, it reaches the network only through Tor") && !snapped("Allow onion"));
+    assert(has("conf/onion.conf", "\ntor=\"0\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
+    assert(!own_tor_supported(D("conf/onion.conf")));
+    run("the Tor row: its own Tor asked for again, refused: what was saved stays",
+        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', '\n', SNAP,
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, 'n', 27, END });
+    assert(snap_has(0, "full-system Tor, or its own Tor") && snap_has(1, "Allow onion to run its own Tor?"));
+    assert(has("conf/onion.conf", "\ntor=\"0\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
+    run("the Tor row: full-system Tor only saves without asking",
+        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+    assert(snap_has(0, "Enter: switch; it does not start while full-system Tor is off") && !snapped("Allow onion"));
+    assert(has("conf/onion.conf", "\ntor=\"1\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
+    run("the Tor row is offered only with the network",
+        (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, SNAP, '\n', SNAP, 27, END });
+    assert(snap_has(0, "full-system Tor only") && !snap_has(1, "full-system Tor only") && snap_has(1, "Camera"));
+    puts("PASS the Tor row offers no / full-system Tor / its own Tor, only with the network; only its own Tor asks");
+    unlink(D("conf/onion.conf"));
+    unlink(D("catalog/onion.conf"));
 
     /* A Save over a change another writer made since the form was opened is
      * refused and that change kept; a Save while locachy-app holds the

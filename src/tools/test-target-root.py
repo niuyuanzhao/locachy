@@ -5,6 +5,7 @@ No real mount, package transaction, user mapping or block device is used.
 """
 import fcntl
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -248,8 +249,16 @@ class TargetRoot(unittest.TestCase):
         self.assertLess(finish.index('if [ -n "$target" ]; then'), finish.index('bsdtar --numeric-owner'))
         self.assertIn('ESP unchanged', finish)
 
+    def _makepkg_cpu_conf_block(self):
+        """Extract the 99-locachy-cpu.conf heredoc from make-root.sh's atomic writer."""
+        writer = self.text.split('makepkg_conf=$root/etc/makepkg.conf.d/99-locachy-cpu.conf\n', 1)[1]
+        writer = writer.split(') || die "could not write $makepkg_conf"', 1)[0]
+        self.assertIn('mktemp -- "$root/etc/makepkg.conf.d/.99-locachy-cpu.conf.XXXXXX"', writer)
+        self.assertIn('mv -f -- "$tmp" "$makepkg_conf"', writer)
+        return writer.split('    cat >"$tmp" <<EOF\n', 1)[1].split('\nEOF', 1)[0]
+
     def test_makepkg_flags_keep_hardening_and_replace_only_cpu_choices(self):
-        block = self.text.split('cat >"$root/etc/makepkg.conf.d/99-locachy-cpu.conf" <<EOF\n', 1)[1].split('\nEOF', 1)[0]
+        block = self._makepkg_cpu_conf_block()
         # Expand only the CPU placeholder, as the production heredoc does.
         block = block.replace('\\$', '$').replace('$level', 'x86-64-v3').replace('$cpu$tune', 'x86-64-v3 -mtune=generic') \
             .replace('$cpu', 'x86-64-v3')
@@ -270,7 +279,7 @@ class TargetRoot(unittest.TestCase):
 
     def test_makepkg_flags_for_a_cpu_model_tune_for_it(self):
         self.assertIn('[ "$cpu" != "$level" ] || tune=" -mtune=generic"', self.text)
-        block = self.text.split('cat >"$root/etc/makepkg.conf.d/99-locachy-cpu.conf" <<EOF\n', 1)[1].split('\nEOF', 1)[0]
+        block = self._makepkg_cpu_conf_block()
         block = block.replace('\\$', '$').replace('$level', 'x86-64-v2').replace('$cpu$tune', 'ivybridge') \
             .replace('$cpu', 'ivybridge')
         script = 'CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe"\nCXXFLAGS="$CFLAGS"\n' + block + \
@@ -280,6 +289,62 @@ class TargetRoot(unittest.TestCase):
         c, rust = result.stdout.splitlines()
         self.assertEqual(c, '-O2 -pipe -march=ivybridge')
         self.assertEqual(rust, '-C target-cpu=ivybridge')
+
+    def test_cpu_drop_in_is_published_by_rename_or_not_at_all(self):
+        """make-root.sh writes 99-locachy-cpu.conf in its own subshell: a temporary file beside
+        it, chmod, sync, rename into place, sync of the directory. Run as written, a success
+        replaces the drop-in whole (GOAMD64 only below x86-64); a failed sync before the rename
+        leaves the old drop-in byte for byte, its inode unchanged, and no temporary behind."""
+        after_path = self.text.split('makepkg_conf=$root/etc/makepkg.conf.d/99-locachy-cpu.conf\n', 1)[1]
+        group = after_path.split('\n) || die "could not write $makepkg_conf"', 1)[0] + \
+            '\n) || die "could not write $makepkg_conf"\n'
+        self.assertTrue(group.startswith('(\n    tmp=$(mktemp -- "$root/etc/makepkg.conf.d/.99-locachy-cpu.conf.XXXXXX") || exit 1\n'))
+        script = ('set -euo pipefail\n'
+                  'die() {\n    echo "make-root: $*" >&2\n    exit 1\n}\n'
+                  'makepkg_conf=$root/etc/makepkg.conf.d/99-locachy-cpu.conf\n' + group)
+        real_sync = shutil.which("sync")
+        self.assertIsNotNone(real_sync)
+        shim = self.root / "sync-shim"
+        shim.mkdir()
+        (shim / "sync").write_text('#!/bin/sh\ncase "$*" in *.99-locachy-cpu.conf.*) exit 1 ;; esac\n'
+                                   f'exec "{real_sync}" "$@"\n')
+        (shim / "sync").chmod(0o755)
+        failing_path = f"{shim}{os.pathsep}{os.environ['PATH']}"
+        for number, (cpu, level) in enumerate((("x86-64-v3", "x86-64-v3"), ("x86-64", "x86-64"),
+                                               ("ivybridge", "x86-64-v2"))):
+            tune = " -mtune=generic" if cpu == level else ""
+            case_root = self.root / f"case-{number}"
+            drop_dir = case_root / "etc/makepkg.conf.d"
+            drop_dir.mkdir(parents=True)
+            drop = drop_dir / "99-locachy-cpu.conf"
+            env = dict(os.environ, root=str(case_root), cpu=cpu, level=level, tune=tune)
+            with self.subTest(cpu=cpu, level=level):
+                # A successful write replaces the older drop-in with a new file.
+                drop.write_text("OLD\n")
+                old_inode = drop.stat().st_ino
+                result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = drop.read_text()
+                self.assertIn(f"# LOCachy local builds target {cpu} (CPU level {level}).\n", text)
+                self.assertIn(f"    printf '%s' '-march={cpu}{tune}'\n", text)
+                self.assertIn(f'RUSTFLAGS="${{RUSTFLAGS:+$RUSTFLAGS }}-C target-cpu={cpu}"\n', text)
+                if level == "x86-64":
+                    self.assertNotIn("GOAMD64", text)
+                else:
+                    self.assertTrue(text.endswith(f"export GOAMD64=v{level[len('x86-64-v'):]}\n"), text)
+                self.assertNotEqual(drop.stat().st_ino, old_inode)
+                self.assertEqual(drop.stat().st_mode & 0o777, 0o644)
+                self.assertEqual([p.name for p in drop_dir.iterdir()], ["99-locachy-cpu.conf"])
+                # A failed sync before the rename: the old drop-in stays, nothing temporary is left.
+                drop.write_text("OLD\n")
+                old_inode = drop.stat().st_ino
+                result = subprocess.run(["bash", "-c", script], env=dict(env, PATH=failing_path),
+                                        text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not write", result.stderr)
+                self.assertEqual(drop.read_text(), "OLD\n")
+                self.assertEqual(drop.stat().st_ino, old_inode)
+                self.assertEqual([p.name for p in drop_dir.iterdir()], ["99-locachy-cpu.conf"])
 
 
 if __name__ == "__main__":

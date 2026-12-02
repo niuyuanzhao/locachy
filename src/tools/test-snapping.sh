@@ -7,57 +7,37 @@ set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: test-snapping.sh NEW_ABSOLUTE_OUTPUT_DIRECTORY}
 [[ $out = /* && ! -e $out ]] || exit 2
-mkdir -p "$out/gen" "$out/etc/labwc"
-for p in security-context-v1 wlr-foreign-toplevel-management-unstable-v1 \
-         wlr-output-management-unstable-v1 wlr-layer-shell-unstable-v1 virtual-keyboard-unstable-v1 \
-         xdg-shell wlr-screencopy-unstable-v1 wlr-virtual-pointer-unstable-v1 \
-         fractional-scale-v1 viewporter relative-pointer-unstable-v1 wlr-output-power-management-unstable-v1 ext-idle-notify-v1; do
-    wayland-scanner client-header "$src/base/protocols/$p.xml" "$out/gen/$p-client-protocol.h"
-    wayland-scanner private-code "$src/base/protocols/$p.xml" "$out/gen/$p-protocol.c"
-done
-dec=$src/base/protocols/xdg-decoration-unstable-v1.xml
-wayland-scanner client-header "$dec" "$out/gen/xdg-decoration-unstable-v1-client-protocol.h"
-wayland-scanner private-code "$dec" "$out/gen/xdg-decoration-unstable-v1-protocol.c"
-cc=(gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$out/gen")
-mapfile -t base < <(find "$src/base" -maxdepth 1 -name '*.c' ! -name ime.c | sort)
-read -r -a flags <<<"$(pkg-config --cflags freetype2 fontconfig libnm)"
-read -r -a libs <<<"$(pkg-config --libs freetype2 fontconfig libnm)"
-"${cc[@]}" "${flags[@]}" -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER \
-    "$src/progs/labwc-control.c" "${base[@]}" "$out/gen/security-context-v1-protocol.c" \
-    "$out/gen/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
-    "$out/gen/wlr-output-management-unstable-v1-protocol.c" "$out/gen/wlr-output-power-management-unstable-v1-protocol.c" "$out/gen/ext-idle-notify-v1-protocol.c" \
-    "${libs[@]}" -lwayland-client -lm -o "$out/control"
-"${cc[@]}" "${flags[@]}" -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER \
-    "$src/tools/test-output-state.c" "${base[@]}" "$out/gen/security-context-v1-protocol.c" \
-    "$out/gen/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
-    "$out/gen/wlr-output-management-unstable-v1-protocol.c" "$out/gen/wlr-output-power-management-unstable-v1-protocol.c" "$out/gen/ext-idle-notify-v1-protocol.c" \
-    "${libs[@]}" -lwayland-client -lm -o "$out/outputs"
-# Rime is optional on the target host; snapping does not need an input method.
-ime_flags=() ime_libs=() bar_flags=()
+mkdir -p "$out/etc/labwc"
+# The base library (tools/base-library.sh), with the Wayland protocols' code
+# and, where Rime is installed, the input method (snapping does not need it).
+. "$src/tools/base-library.sh"
+base_for_tests "$out/base-lib"
+# The input method's programs, as make.sh's LIB_IME: Rime before the shared
+# libraries.
+ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
+cc=(gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
+# labwc-control as make.sh links it; test-output-state.c includes it whole.
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/progs/labwc-control.c" $BASE_TEST_LINK -o "$out/control"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS "$src/tools/test-output-state.c" $BASE_TEST_LINK -o "$out/outputs"
+bar_flags=()
 if [ "${2:-}" = --corner ]; then
     bar_flags=("-DOVERVIEW=\"$out/overview-marker\"" -DCORNER_TEST_MOTION)
     printf '#!/bin/sh\nprintf "trigger\\n" >>"%s/triggers"\n' "$out" >"$out/overview-marker"
     chmod 755 "$out/overview-marker"
 fi
-if [ -f /usr/include/rime_api.h ] && [ -f /usr/lib/librime.so ]; then
-    ime_flags=(-DCONFIG_IME)
-    rime_lua=$({ ldd /usr/lib/rime-plugins/librime-lua.so 2>/dev/null || true; } | sed -n 's/^[[:space:]]*\(liblua[^ ]*\) => .*/\1/p' | head -n 1)
-    ime_libs=(-lrime ${rime_lua:+-Wl,--push-state,--no-as-needed -l:$rime_lua -Wl,--pop-state})
-fi
-"${cc[@]}" "${flags[@]}" -DCONFIG_FREETYPE -DCONFIG_NETWORKMANAGER "${ime_flags[@]}" "${bar_flags[@]}" \
-    "$src/progs/bar.c" "${base[@]}" "$src/base/ime.c" \
-    "$out/gen/wlr-layer-shell-unstable-v1-protocol.c" "$out/gen/virtual-keyboard-unstable-v1-protocol.c" \
-    "$out/gen/xdg-shell-protocol.c" "$out/gen/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
-    "$out/gen/fractional-scale-v1-protocol.c" "$out/gen/viewporter-protocol.c" \
-    "$out/gen/relative-pointer-unstable-v1-protocol.c" "${libs[@]}" -lwayland-client -lm "${ime_libs[@]}" \
-    -lxkbcommon -lwayland-cursor -o "$out/bar"
+# The bar as make.sh builds locachy-bar.
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS $IME_CFLAGS "${bar_flags[@]}" "$src/progs/bar.c" \
+    $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $ime_link -o "$out/bar"
 # These two clients define _GNU_SOURCE themselves.
-"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-snap-window.c" "$out/gen/xdg-shell-protocol.c" \
-    "$out/gen/xdg-decoration-unstable-v1-protocol.c" -lwayland-client -o "$out/window"
-"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-snap-drag.c" "$out/gen/wlr-virtual-pointer-unstable-v1-protocol.c" \
-    -lwayland-client -lm -o "$out/drag"
-"${cc[@]}" "$src/tools/test-screenshot.c" "$out/gen/wlr-screencopy-unstable-v1-protocol.c" \
-    -lwayland-client -o "$out/shot"
+# shellcheck disable=SC2086
+"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-snap-window.c" $BASE_TEST_LINK -o "$out/window"
+# shellcheck disable=SC2086
+"${cc[@]}" -U_GNU_SOURCE "$src/tools/test-snap-drag.c" $BASE_TEST_LINK -o "$out/drag"
+# shellcheck disable=SC2086
+"${cc[@]}" "$src/tools/test-screenshot.c" $BASE_TEST_LINK -o "$out/shot"
 cp "$src/rc.conf" "$out/etc/rc.conf"
 printf '\nlock_after="0"\n' >>"$out/etc/rc.conf"
 mkdir -p "$out/etc/containers"

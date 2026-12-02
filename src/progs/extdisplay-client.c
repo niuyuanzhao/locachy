@@ -9,19 +9,19 @@
 #endif
 #include "extdisplay-ipc.h"
 #include "extdisplay-protocol.h"
+#include "exec.h"
+#include "sandbox.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 /* In the child, before exec: every step works, or it exits. */
-static void child(int ipc, int transport, int render_fd)
+static void child(int ipc, int transport, int render_fd, uid_t uid, gid_t gid)
 {
     int s = fcntl(ipc, F_DUPFD_CLOEXEC, 10);
     int t = fcntl(transport, F_DUPFD_CLOEXEC, 10);
@@ -37,9 +37,7 @@ static void child(int ipc, int transport, int render_fd)
     }
     sigemptyset(&none);
     if (setsid() < 0 || sigprocmask(SIG_SETMASK, &none, NULL) < 0 ||
-        setgroups(0, NULL) < 0 || setgid(EXTDISPLAY_WORKER_USER) < 0 || setuid(EXTDISPLAY_WORKER_USER) < 0 ||
-        getuid() != EXTDISPLAY_WORKER_USER || geteuid() != EXTDISPLAY_WORKER_USER || setuid(0) == 0 ||
-        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || chdir("/") < 0) {
+        base_drop_to_user(NULL, uid, gid) < 0 || setuid(0) == 0 || chdir("/") < 0) {
         _exit(127);
     }
     char *const argv[] = { "extdisplay-worker", NULL };
@@ -51,8 +49,14 @@ static void child(int ipc, int transport, int render_fd)
 pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
 {
     int sv[2];
+    uid_t uid;
+    gid_t gid;
     if (geteuid() != 0) {
         errno = EPERM; /* it could not drop to nobody */
+        return -1;
+    }
+    if (base_sandbox_nobody(&uid, &gid) < 0) {
+        errno = ESRCH; /* no unprivileged user to run it as */
         return -1;
     }
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv) < 0) return -1;
@@ -62,7 +66,7 @@ pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
         (void)setsockopt(sv[i], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     }
     pid_t pid = fork();
-    if (pid == 0) child(sv[1], transport, render_fd);
+    if (pid == 0) child(sv[1], transport, render_fd, uid, gid);
     close(sv[1]);
     if (pid < 0) {
         close(sv[0]);
@@ -70,11 +74,6 @@ pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
     }
     *ipc = sv[0];
     return pid;
-}
-
-pid_t extdisplay_worker_spawn(int transport, int *ipc)
-{
-    return extdisplay_worker_spawn_hw(transport, -1, ipc);
 }
 
 int extdisplay_ipc_send(int fd, struct extdisplay_ipc *m)
@@ -162,16 +161,6 @@ int extdisplay_ipc_recv_fds(int fd, struct extdisplay_ipc *m, int *fds, unsigned
     }
     if (nfds_out) *nfds_out = nfds;
     return 0;
-}
-
-int extdisplay_ipc_recv(int fd, struct extdisplay_ipc *m, int *pixels)
-{
-    int fds[1] = { -1 };
-    unsigned nfds = 0;
-    int r = extdisplay_ipc_recv_fds(fd, m, fds, 1, &nfds);
-    if (pixels) *pixels = r == 0 && nfds >= 1 ? fds[0] : -1;
-    else if (r == 0 && nfds >= 1 && fds[0] >= 0) close(fds[0]);
-    return r;
 }
 
 void *extdisplay_frame_map(int fd, const struct extdisplay_ipc *m)

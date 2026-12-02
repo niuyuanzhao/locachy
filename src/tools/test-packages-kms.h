@@ -1,5 +1,6 @@
 /* packages' actual drawing and modal loops on the VKMS lease. Only keyboard
- * events and package metadata are supplied here; screen.c draws and modesets. */
+ * events and package metadata are supplied here; screen.c draws and modesets.
+ * pointer_last aborts: no pointer event is expected. */
 #define rows packages_rows
 #define main packages_main
 #include "../progs/packages.c"
@@ -7,8 +8,7 @@
 #undef rows
 
 const char *base_language(void) { return ""; }
-double uptime(void) { return (double)now_ms() / 1000; }
-void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
+void test_open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
 {
     snprintf(home, hsize, "/home/tester");
     snprintf(dirs, dsize, "Documents Pictures");
@@ -18,7 +18,7 @@ const char *base_trc(const char *context, const char *s) { (void)context; return
 const char *base_trn(const char *one, const char *many, unsigned long n) { return n == 1 ? one : many; }
 
 static int kms_keys[8], kms_key_at;
-int key_get(void)
+int test_key_get(void)
 {
     CHECK(kms_key_at < (int)(sizeof kms_keys / sizeof kms_keys[0]));
     int key = kms_keys[kms_key_at++];
@@ -30,7 +30,7 @@ int key_get(void)
     }
     return key;
 }
-const struct pointer_event *pointer_last(void) { abort(); }
+const struct pointer_event *test_pointer_last(void) { abort(); }
 
 static void kms_ui_mode(int w, int h)
 {

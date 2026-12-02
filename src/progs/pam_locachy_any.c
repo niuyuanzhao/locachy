@@ -17,8 +17,10 @@
  * named, it does nothing (PAM_IGNORE). settings writes its line into
  * /etc/pam.d/sudo with the services switched on.
  *   auth  sufficient  pam_locachy_any.so locachy-lock-fingerprint [...]
- * Tests build it with AUTH_TEST: an argument confdir=DIR names the
- * directory of the services (pam_start_confdir).
+ * Each argument names a PAM service (its prompt phrase comes from auth.h's
+ * AUTH_BIOMETRIC_WAYS table) or service=PROMPT (bracketed in pam.d if PROMPT
+ * contains spaces). Tests build it with AUTH_TEST: an argument confdir=DIR
+ * names the directory of the services (pam_start_confdir).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -59,7 +61,9 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
 {
     (void)flags;
     const char *user = NULL;
+    char service_buf[MAX_WAYS][64];
     const char *services[MAX_WAYS];
+    const char *prompts[MAX_WAYS];
     int n = 0;
     for (int i = 0; i < argc; i++) {
 #ifdef AUTH_TEST
@@ -69,7 +73,21 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         }
 #endif
         if (n < MAX_WAYS) {
-            services[n++] = argv[i];
+            const char *eq = strchr(argv[i], '=');
+            if (eq && eq > argv[i]) {
+                size_t len = (size_t)(eq - argv[i]);
+                if (len >= sizeof service_buf[n]) {
+                    continue;
+                }
+                memcpy(service_buf[n], argv[i], len);
+                service_buf[n][len] = '\0';
+                services[n] = service_buf[n];
+                prompts[n] = eq[1] ? eq + 1 : NULL;
+            } else {
+                services[n] = argv[i];
+                prompts[n] = NULL;
+            }
+            n++;
         }
     }
     if (n == 0 || pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || user == NULL) {
@@ -99,8 +117,18 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     struct termios quiet = was;
     quiet.c_lflag &= (tcflag_t)~ECHO;
     tcsetattr(tty, TCSAFLUSH, &quiet);
-    dprintf(tty, "Password for %s (or %s): ", user, n > 1 ? "another way" :
-            strstr(services[0], "face") ? "your face" : "a fingerprint");
+    const char *alt = "another way";
+    if (n == 1) {
+        if (prompts[0]) {
+            alt = prompts[0];
+        } else {
+            const struct auth_way *way = auth_biometric_for(services[0]);
+            if (way) {
+                alt = way->prompt;
+            }
+        }
+    }
+    dprintf(tty, "Password for %s (or %s): ", user, alt);
 
     int result = PAM_IGNORE;
     char typed[512];

@@ -10,13 +10,17 @@
  *
  * duress_wipe overwrites the LUKS2 headers and key slots of the partitions
  * labelled locachy-crypt and locachy-swap-crypt (every key slot: passphrase
- * and TPM), clears the TPM 2.0 storage hierarchy where its lockout
- * authorization is empty, and powers off. Without the headers the data
- * cannot be decrypted by anyone, the passphrase included. On a system
- * without those LUKS2 partitions it does nothing (settings refuses to arm it
- * there: deleting files is neither quick nor final). */
+ * and TPM), destroys the keys that sign boot images, and powers off. It
+ * does not clear the TPM: the sealed key lived in those key slots, and a
+ * clear would also cost any other system's sealed keys (tools/DURESS.md).
+ * Without the headers the data cannot be decrypted by anyone, the
+ * passphrase included. On a system without those LUKS2 partitions it does
+ * nothing (settings refuses to arm it there: deleting files is neither quick
+ * nor final). */
 #ifndef LOCACHY_DURESS_H
 #define LOCACHY_DURESS_H
+
+#include <stddef.h>
 
 #ifndef DURESS_FILE
 #define DURESS_FILE "/etc/locachy/duress"
@@ -46,6 +50,10 @@
 int duress_configured(void);            /* 1: a valid verifier is there */
 int duress_has_luks(void);              /* 1: a locachy-crypt or locachy-swap-crypt LUKS2 partition */
 int duress_luks_paths(char paths[][160], int max); /* their device paths; their count */
+/* The label of the LUKS2 header on dev (its magic, version 2 and the 48-byte
+ * label at offset 24, read at once) into label (at least 49 bytes): 0, or -1
+ * when dev has no LUKS2 header. Process 1 finds its partitions with it. */
+int luks2_label(const char *dev, char *label, size_t size);
 int duress_set(const char *secret);     /* 0, or -1 (too short, cannot write) */
 int duress_clear(void);                 /* 0, or -1 */
 int duress_matches(const char *secret); /* 1: it is the duress password */

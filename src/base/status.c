@@ -13,12 +13,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "base.h"
+#include "power-supply.h"
 
 static char cached_network[128] = N_("Network: --");
 static char cached_bt[64];
@@ -36,24 +39,8 @@ static double last_bt_poll = -10.0;
 static int audio_dirty = 1;
 static char last_lang[32];
 
-static int read_first_line(const char *path, char *buf, size_t size)
-{
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -1;
-    }
-    ssize_t n = read(fd, buf, size - 1);
-    close(fd);
-    if (n <= 0) {
-        return -1;
-    }
-    buf[n] = '\0';
-    char *nl = strchr(buf, '\n');
-    if (nl) {
-        *nl = '\0';
-    }
-    return 0;
-}
+/* Sysfs attributes are read with the base's attribute readers,
+ * power_supply_read_line and power_supply_read_ll (base/power-supply.c). */
 
 static void update_network(void)
 {
@@ -97,72 +84,67 @@ static void update_network(void)
 #else
     /* TRANSLATORS: status bar: keep short. */
     snprintf(cached_network, sizeof cached_network, "%s", _("Network: --"));
+    snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
+    snprintf(fields.address, sizeof fields.address, "%s", "--");
 #endif
 }
 
 #ifndef POWER_SUPPLY_DIR
-#define POWER_SUPPLY_DIR "/sys/class/power_supply"
+#define POWER_SUPPLY_DIR power_supply_root()
 #endif
 
-static int supply_text(const char *name, const char *attribute, char *out, size_t size)
+/* power_supply_read_ll as a double. Negative means unavailable, not zero:
+ * missing energy must not imply empty. */
+static double battery_value(const char *root, const char *name, const char *attribute)
 {
-    char path[512];
-    int n = snprintf(path, sizeof path, "%s/%s/%s", POWER_SUPPLY_DIR, name, attribute);
-    return n > 0 && (size_t)n < sizeof path ? read_first_line(path, out, size) : -1;
+    int ok = 0;
+    long long n = power_supply_read_ll(root, name, attribute, &ok);
+    return ok && n >= 0 ? (double)n : -1;
 }
 
-/* Negative means unavailable, not zero: missing energy must not imply empty. */
-static double supply_number(const char *name, const char *attribute)
-{
-    char text[64], *end;
-    if (supply_text(name, attribute, text, sizeof text) != 0) return -1;
-    errno = 0;
-    long long n = strtoll(text, &end, 10);
-    return errno || end == text || *end || n < 0 ? -1 : (double)n;
-}
-
+/* AC comes from the canonical reader (base/power-supply.c). The battery
+ * aggregation below moves there once power-supply.c gains a battery reader. */
 static void update_battery(void)
 {
-    DIR *dir = opendir(POWER_SUPPLY_DIR);
+    const char *root = POWER_SUPPLY_DIR;
+    DIR *dir = opendir(root);
     struct dirent *entry;
-    int ac = 0, online_known = 0, charging = 0, full = 0;
+    struct power_supply_ac adapters;
+    int ac = 0, charging = 0, full = 0;
     int batteries = 0, capacities = 0, energies = 0, weighted = 0, powers = 0;
     double capacity = 0, energy = 0, energy_full = 0, power = 0;
     char type[32], scope[32], state[32] = "";
 
+    (void)power_supply_scan_ac(root, &adapters, 0);
     while (dir && (entry = readdir(dir)) != NULL) {
         const char *name = entry->d_name;
-        if (name[0] == '.' || supply_text(name, "type", type, sizeof type) != 0) continue;
-        if (supply_text(name, "scope", scope, sizeof scope) == 0 && strcmp(scope, "Device") == 0) continue;
-        if (strcmp(type, "Battery") != 0) {
-            double online = supply_number(name, "online");
-            if (online >= 0) {
-                online_known = 1;
-                ac |= online > 0;
-            }
-            continue;
-        }
-        if (supply_number(name, "present") == 0) continue;
+        if (!power_supply_safe_name(name) ||
+            power_supply_read_line(root, name, "type", type, sizeof type) != 0 ||
+            strcmp(type, "Battery") != 0) continue;
+        /* A peripheral's battery (scope Device: a mouse, a headset) is not the system's. */
+        if (power_supply_read_line(root, name, "scope", scope, sizeof scope) == 0 &&
+            strcmp(scope, "Device") == 0) continue;
+        if (battery_value(root, name, "present") == 0) continue;
         batteries++;
-        if (supply_text(name, "status", state, sizeof state) == 0) {
+        if (power_supply_read_line(root, name, "status", state, sizeof state) == 0) {
             charging += strcmp(state, "Charging") == 0;
             full += strcmp(state, "Full") == 0;
         }
-        double now = supply_number(name, "energy_now");
-        double total = supply_number(name, "energy_full");
-        double volts = supply_number(name, "voltage_now");
+        double now = battery_value(root, name, "energy_now");
+        double total = battery_value(root, name, "energy_full");
+        double volts = battery_value(root, name, "voltage_now");
         /* Charge-only drivers need a common voltage to compare battery energy. */
         if (now < 0 || total <= 0) {
-            double charge = supply_number(name, "charge_now");
-            double charge_full = supply_number(name, "charge_full");
-            double reference = supply_number(name, "voltage_min_design");
+            double charge = battery_value(root, name, "charge_now");
+            double charge_full = battery_value(root, name, "charge_full");
+            double reference = battery_value(root, name, "voltage_min_design");
             if (reference <= 0) reference = volts;
             if (charge >= 0 && charge_full > 0 && reference > 0) {
                 now = charge * reference / 1e6;
                 total = charge_full * reference / 1e6;
             }
         }
-        double cap = supply_number(name, "capacity");
+        double cap = battery_value(root, name, "capacity");
         if (cap < 0 && now >= 0 && total > 0) cap = now * 100.0 / total;
         if (cap >= 0 && cap <= 100) {
             capacity += cap;
@@ -176,9 +158,9 @@ static void update_battery(void)
                 weighted++;
             }
         }
-        double rate = supply_number(name, "power_now");
+        double rate = battery_value(root, name, "power_now");
         if (rate < 0) {
-            double current = supply_number(name, "current_now");
+            double current = battery_value(root, name, "current_now");
             if (current >= 0 && volts > 0) rate = current * volts / 1e6;
         }
         if (rate >= 0) {
@@ -187,7 +169,14 @@ static void update_battery(void)
         }
     }
     if (dir) closedir(dir);
-    if (!online_known) ac = charging || (batteries > 0 && full == batteries);
+    if (adapters.system == POWER_AC_ONLINE) {
+        ac = 1;
+    } else if (adapters.system == POWER_AC_OFFLINE) {
+        ac = 0;
+    } else {
+        /* No system input reported a usable online value: infer from the batteries. */
+        ac = charging || (batteries > 0 && full == batteries);
+    }
     snprintf(state, sizeof state, "%s", charging ? "Charging" :
              batteries > 0 && full == batteries ? "Full" : "");
     int cap = weighted == batteries && batteries > 0 && energy_full > 0 ?
@@ -249,10 +238,25 @@ static int wpctl_parse_line(const char *out, int *pct, int *muted)
     return -1;
 }
 
+static void wpctl_reset(int which)
+{
+    if (which == 0) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(cached_audio, sizeof cached_audio, "%s", _("Vol: --"));
+        snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol --"));
+    } else {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.mic, sizeof fields.mic, "%s", _("Mic --"));
+    }
+}
+
 static void wpctl_apply(int which, const char *out)
 {
     int pct = 0, muted = 0;
-    if (wpctl_parse_line(out, &pct, &muted) != 0) return;
+    if (wpctl_parse_line(out, &pct, &muted) != 0) {
+        wpctl_reset(which);
+        return;
+    }
     if (which == 0) {
         if (muted) {
             /* TRANSLATORS: status bar: keep short. */
@@ -330,6 +334,7 @@ static void wpctl_async_step(double now)
             close(wp_fd);
             wp_fd = -1;
             if (wp_len > 0) wpctl_apply(wp_which, wp_buf);
+            else wpctl_reset(wp_which);
             wp_len = 0;
             wp_buf[0] = '\0';
         }
@@ -339,11 +344,15 @@ static void wpctl_async_step(double now)
             pid_t reaped = waitpid(wp_pid, &st, WNOHANG);
             if (reaped == wp_pid || (reaped < 0 && errno == ECHILD)) {
                 int finished_which = wp_which;
+                pid_t finished_pid = wp_pid;
                 wp_pid = -1;
+                if (reaped == finished_pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+                    wpctl_reset(finished_which);
+                }
                 if (finished_which == 0 && want_fields &&
                     access("/run/user/0/pipewire-0", F_OK) == 0 &&
                     access("/usr/bin/wpctl", X_OK) == 0) {
-                    (void)wpctl_async_start(1);
+                    if (wpctl_async_start(1) < 0) wpctl_reset(1);
                 }
             }
         }
@@ -362,7 +371,10 @@ static void wpctl_async_step(double now)
     last_audio_poll = now;
     audio_dirty = 0;
     if (access("/usr/bin/wpctl", X_OK) == 0) {
-        (void)wpctl_async_start(0);
+        if (wpctl_async_start(0) < 0) wpctl_reset(0);
+    } else {
+        wpctl_reset(0);
+        if (want_fields) wpctl_reset(1);
     }
 }
 
@@ -429,12 +441,110 @@ static void update_memory(void)
     }
 }
 
+#ifndef HWMON_CLASS_DIR
+#define HWMON_CLASS_DIR "/sys/class/hwmon"
+#endif
+#ifndef THERMAL_CLASS_DIR
+#define THERMAL_CLASS_DIR "/sys/class/thermal"
+#endif
+
+static char cpu_temp_dir[512]; /* the chosen sensor's directory, or "" */
+static char cpu_temp_attr[32]; /* and its millidegree attribute */
+static int cpu_temp_probed;
+static double cpu_temp_probed_at;
+
+/* Millidegrees outside -300..1000 °C are not a reading. */
+static int read_millidegrees(const char *dir, const char *attr, long long *out)
+{
+    int ok = 0;
+    long long mdeg = power_supply_read_ll(dir, NULL, attr, &ok);
+    if (!ok || mdeg <= -300000 || mdeg >= 1000000) return -1;
+    *out = mdeg;
+    return 0;
+}
+
+/* N of a sysfs entry named PREFIX<N>SUFFIX, or -1. */
+static long sysfs_index(const char *name, const char *prefix, const char *suffix)
+{
+    size_t len = strlen(prefix);
+    char *end = NULL;
+    if (strncmp(name, prefix, len) != 0 || name[len] < '0' || name[len] > '9') return -1;
+    errno = 0;
+    long n = strtol(name + len, &end, 10);
+    return errno || strcmp(end, suffix) != 0 ? -1 : n;
+}
+
+/* The CPU package temperature has no vendor-neutral marker in the kernel ABI:
+ * coretemp's platform device and the x86_pkg_temp thermal zone carry only
+ * names their drivers chose. The channel labels the hwmon drivers write are
+ * the narrowest data there is, the same ones htop's linux/LibSensors.c maps
+ * to the CPU package:
+ *  - "Package id N": the package sensor of drivers/hwmon/coretemp.c (its
+ *    other channels are "Core N"); the first package wins;
+ *  - "Tdie": the real die temperature of drivers/hwmon/k10temp.c, preferred
+ *    to "Tctl", a control value that may carry an offset
+ *    (Documentation/hwmon/k10temp.rst).
+ * Chip names are not matched. Without such a label, a thermal zone whose type
+ * contains "cpu" (device-tree CPU zones: cpu-thermal, cpu0-thermal) is used.
+ * hwmon devices, channels and zones go in numeric order. */
+static int cpu_temp_label_rank(const char *label)
+{
+    if (strncmp(label, "Package id ", 11) == 0) return 3;
+    if (strcmp(label, "Tdie") == 0) return 2;
+    if (strcmp(label, "Tctl") == 0) return 1;
+    return 0;
+}
+
+static void cpu_temp_probe(void)
+{
+    long best_rank = 0, best_dev = -1, best_chan = -1, best_zone = -1;
+    long long mdeg;
+    char dir[sizeof cpu_temp_dir], attr[sizeof cpu_temp_attr], text[64];
+    struct dirent *e, *f;
+    cpu_temp_dir[0] = '\0';
+    DIR *hwmon = opendir(HWMON_CLASS_DIR);
+    while (hwmon && (e = readdir(hwmon)) != NULL) {
+        long dev = sysfs_index(e->d_name, "hwmon", "");
+        int n = snprintf(dir, sizeof dir, "%s/%s", HWMON_CLASS_DIR, e->d_name);
+        if (dev < 0 || n <= 0 || (size_t)n >= sizeof dir) continue;
+        DIR *chip = opendir(dir);
+        while (chip && (f = readdir(chip)) != NULL) {
+            long chan = sysfs_index(f->d_name, "temp", "_label");
+            if (chan < 0 || power_supply_read_line(dir, NULL, f->d_name, text, sizeof text) != 0) continue;
+            long rank = cpu_temp_label_rank(text);
+            if (rank == 0 || rank < best_rank ||
+                (rank == best_rank && (dev > best_dev || (dev == best_dev && chan > best_chan)))) continue;
+            int m = snprintf(attr, sizeof attr, "temp%ld_input", chan);
+            if (m <= 0 || (size_t)m >= sizeof attr || read_millidegrees(dir, attr, &mdeg) != 0) continue;
+            best_rank = rank;
+            best_dev = dev;
+            best_chan = chan;
+            memcpy(cpu_temp_dir, dir, (size_t)n + 1);
+            memcpy(cpu_temp_attr, attr, (size_t)m + 1);
+        }
+        if (chip) closedir(chip);
+    }
+    if (hwmon) closedir(hwmon);
+    if (cpu_temp_dir[0]) return;
+    DIR *thermal = opendir(THERMAL_CLASS_DIR);
+    while (thermal && (e = readdir(thermal)) != NULL) {
+        long zone = sysfs_index(e->d_name, "thermal_zone", "");
+        if (zone < 0 || (best_zone >= 0 && zone > best_zone)) continue;
+        int n = snprintf(dir, sizeof dir, "%s/%s", THERMAL_CLASS_DIR, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof dir ||
+            power_supply_read_line(dir, NULL, "type", text, sizeof text) != 0 ||
+            strstr(text, "cpu") == NULL || read_millidegrees(dir, "temp", &mdeg) != 0) continue;
+        best_zone = zone;
+        memcpy(cpu_temp_dir, dir, (size_t)n + 1);
+        snprintf(cpu_temp_attr, sizeof cpu_temp_attr, "%s", "temp");
+    }
+    if (thermal) closedir(thermal);
+}
+
 /* CPU use since the last poll, and the package temperature. */
-static void update_cpu(void)
+static void update_cpu(double now)
 {
     static unsigned long long last_total, last_idle;
-    static char zone[64];
-    static int zone_probed;
     unsigned long long v[8];
     FILE *in = fopen("/proc/stat", "re");
     if (in && fscanf(in, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
@@ -456,29 +566,21 @@ static void update_cpu(void)
     if (in) {
         fclose(in);
     }
-    if (!zone_probed) {
-        zone_probed = 1;
-        for (int i = 0; !zone[0] && i < 16; i++) {
-            char path[64], type[32];
-            snprintf(path, sizeof path, "/sys/class/thermal/thermal_zone%d/type", i);
-            if (read_first_line(path, type, sizeof type) < 0) {
-                break;
-            }
-            if (strcmp(type, "x86_pkg_temp") == 0) {
-                snprintf(zone, sizeof zone, "/sys/class/thermal/thermal_zone%d/temp", i);
-            }
-        }
+    /* Found once; while nothing is found (a driver not loaded yet), probed
+     * again at most every 60 s, not on every poll. */
+    if (!cpu_temp_dir[0] && (!cpu_temp_probed || now - cpu_temp_probed_at >= 60.0)) {
+        cpu_temp_probed = 1;
+        cpu_temp_probed_at = now;
+        cpu_temp_probe();
     }
-    char temp[16];
-    if (zone[0] && read_first_line(zone, temp, sizeof temp) == 0) {
-        snprintf(fields.temp, sizeof fields.temp, "%d°C", atoi(temp) / 1000);
-    }
-}
-
-static void bt_rc(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "service_bluetooth") == 0 && value[0]) {
-        *(int *)arg = 1;
+    long long mdeg;
+    if (cpu_temp_dir[0] && read_millidegrees(cpu_temp_dir, cpu_temp_attr, &mdeg) == 0) {
+        snprintf(fields.temp, sizeof fields.temp, "%d°C", (int)(mdeg / 1000));
+    } else {
+        /* No reading: show nothing; a vanished sensor (driver unbound,
+         * hwmon renumbered) is looked for again at the next probe. */
+        cpu_temp_dir[0] = '\0';
+        fields.temp[0] = '\0';
     }
 }
 
@@ -569,12 +671,84 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
                  dev_name[0] ? dev_name : _("connected"));
     }
 }
+#else
+/* Read actual adapter power state without D-Bus/libnm: enumerate /sys/class/bluetooth
+ * hciN adapters and query each via HCI GETDEVINFO (or rfkill soft/hard block if HCI
+ * socket is unavailable). Returns 1 powered, 0 off/no adapter, -1 indeterminate. */
+#ifndef AF_BLUETOOTH
+#define AF_BLUETOOTH 31 /* Linux's protocol family number (libc headers may lack it) */
+#endif
+#ifndef BTPROTO_HCI
+#define BTPROTO_HCI 1
+#endif
+
+static int bt_sysfs_state(int *has_adapter_out)
+{
+    DIR *d = opendir("/sys/class/bluetooth");
+    if (!d) {
+        if (errno == ENOENT) {
+            *has_adapter_out = 0;
+            return 0;
+        }
+        return -1;
+    }
+    int has_adapter = 0, any_up = 0, known = 0;
+    int hci_fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "hci", 3) != 0) continue;
+        char *end = NULL;
+        errno = 0;
+        unsigned long id = strtoul(e->d_name + 3, &end, 10);
+        if (errno || end == e->d_name + 3 || *end != '\0' || id > 0xFFFFu) continue;
+        has_adapter = 1;
+        if (hci_fd >= 0) {
+            /* The kernel's HCIGETDEVINFO ioctl (the BlueZ HCI socket): its struct
+             * hci_dev_info is 92 bytes, dev_id, name, bdaddr, then flags (bit 0 =
+             * HCI_UP). The buffer below is larger, so the kernel's copy fits. */
+            struct {
+                uint16_t dev_id;
+                char name[8];
+                uint8_t bdaddr[6];
+                uint32_t flags;
+                uint8_t pad[96];
+            } di;
+            memset(&di, 0, sizeof di);
+            di.dev_id = (uint16_t)id;
+            if (ioctl(hci_fd, _IOR('H', 211, int), &di) == 0) {
+                known = 1;
+                if (di.flags & 1u) any_up = 1;
+                continue;
+            }
+        }
+        /* Fallback when AF_BLUETOOTH is unavailable: check adapter rfkill state. */
+        char rfdir[320];
+        snprintf(rfdir, sizeof rfdir, "/sys/class/bluetooth/%.240s", e->d_name);
+        DIR *ad = opendir(rfdir);
+        struct dirent *ae;
+        while (ad && (ae = readdir(ad)) != NULL) {
+            if (strncmp(ae->d_name, "rfkill", 6) != 0) continue;
+            char sbuf[16], hbuf[16];
+            if (power_supply_read_line(rfdir, ae->d_name, "soft", sbuf, sizeof sbuf) == 0 &&
+                power_supply_read_line(rfdir, ae->d_name, "hard", hbuf, sizeof hbuf) == 0 &&
+                (strcmp(sbuf, "1") == 0 || strcmp(hbuf, "1") == 0)) {
+                known = 1; /* definitely off when rfkill-blocked */
+            }
+        }
+        if (ad) closedir(ad);
+    }
+    if (hci_fd >= 0) close(hci_fd);
+    closedir(d);
+    *has_adapter_out = has_adapter;
+    if (!has_adapter) return 0;
+    if (any_up) return 1;
+    return known ? 0 : -1;
+}
 #endif
 
 static void update_bluetooth(double now)
 {
-    int enabled = 0;
-    rc_read(bt_rc, &enabled);
+    int enabled = rc_has("service_bluetooth");
     if (!enabled || access("/usr/lib/bluetooth/bluetoothd", X_OK) != 0) {
 #ifdef CONFIG_NETWORKMANAGER
         bt_wanted = 0;
@@ -611,11 +785,29 @@ static void update_bluetooth(double now)
         g_main_context_iteration(NULL, FALSE);
     }
 #else
+    if (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0) {
+        return;
+    }
     last_bt_poll = now;
-    /* TRANSLATORS: status bar: keep short. */
-    snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
-    snprintf(fields.bt_device, sizeof fields.bt_device, "%s", _("enabled"));
-    snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: on"));
+    int has_adapter = 0;
+    int st = bt_sysfs_state(&has_adapter);
+    if (st == 1) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
+        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", _("enabled")); /* no BlueZ: devices unknown */
+        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: on"));
+    } else if (st == 0) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT off"));
+        snprintf(fields.bt_device, sizeof fields.bt_device, "%s",
+                 has_adapter ? _("unpowered") : _("no adapter"));
+        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: off"));
+    } else {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT --"));
+        fields.bt_device[0] = '\0';
+        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: --"));
+    }
 #endif
 }
 
@@ -650,7 +842,7 @@ static void poll_status(void)
         }
         if (want_fields) {
             update_memory();
-            update_cpu();
+            update_cpu(now);
         }
     }
 }
@@ -703,6 +895,8 @@ int base_audio_key(int action_key, char *toast, size_t size)
             char line[64];
             snprintf(line, sizeof line, "Volume: %.2f%s", pct / 100.0, muted ? " [MUTED]" : "");
             wpctl_apply(action_key == K_MIC_MUTE ? 1 : 0, line);
+        } else {
+            wpctl_reset(action_key == K_MIC_MUTE ? 1 : 0);
         }
         audio_dirty = 1;
         last_audio_poll = uptime();

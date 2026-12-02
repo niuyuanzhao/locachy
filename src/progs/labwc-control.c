@@ -42,7 +42,6 @@
  * events to process 1 and resets the timers on a seat handover. Display-off
  * uses retained output-power objects to restore only outputs switched off here.
  */
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -67,6 +66,7 @@
 #include "base.h"
 #include "monitor-layout.h"
 #include "monitor-profile.h"
+#include "wl-toplevel.h"
 
 #define MAX_IDS 16
 #define BAR_SOCKET "locachy-bar.sock"
@@ -74,7 +74,7 @@
 static struct wl_display *display;
 static struct wl_seat *seat;
 static struct wp_security_context_manager_v1 *security;
-static struct zwlr_foreign_toplevel_manager_v1 *toplevels;
+static struct wl_toplevel_list windows; /* wl-toplevel.c keeps them */
 static struct zwlr_output_manager_v1 *outputs;
 static uint32_t output_version;
 static struct ext_idle_notifier_v1 *idle_notifier;
@@ -95,94 +95,31 @@ static int idle_report(const char *event)
 /* Windows */
 
 struct window {
-    struct zwlr_foreign_toplevel_handle_v1 *handle;
-    struct zwlr_foreign_toplevel_handle_v1 *parent; /* the window it is a dialog of */
-    char app_id[128];
-    char title[256];
-    int minimized, activated, announced;
-    struct window *next;
+    struct wl_toplevel tl; /* first: wl-toplevel.c's view of it */
+    int announced;
 };
 
-static struct window *windows;
+#define FIRST_WIN ((struct window *)windows.first)
+#define WIN_NEXT(w) ((struct window *)(w)->tl.next)
 
-static void window_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *title)
+static void window_done(struct wl_toplevel *t)
 {
-    struct window *w = data;
-    (void)h;
-    snprintf(w->title, sizeof w->title, "%s", title ? title : "");
-}
-
-static void window_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *id)
-{
-    struct window *w = data;
-    (void)h;
-    snprintf(w->app_id, sizeof w->app_id, "%s", id);
-}
-
-static void window_output(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
-                          struct wl_output *output)
-{
-    (void)data;
-    (void)h;
-    (void)output;
-}
-
-static void window_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
-                         struct wl_array *states)
-{
-    struct window *w = data;
-    uint32_t *state;
-    (void)h;
-    w->minimized = w->activated = 0;
-    wl_array_for_each(state, states) {
-        if (*state == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) {
-            w->minimized = 1;
-        } else if (*state == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) {
-            w->activated = 1;
-        }
-    }
-}
-
-static void window_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
-{
-    struct window *w = data;
-    (void)h;
-    if (!w->announced && w->app_id[0]) {
+    struct window *w = (struct window *)t;
+    if (!w->announced && w->tl.app_id[0]) {
         w->announced = 1;
-        say("labwc-control: window opened, app_id %s", w->app_id);
+        say("labwc-control: window opened, app_id %s", w->tl.app_id);
     }
 }
 
-static void window_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
-{
-    struct window *w = data;
-    for (struct window **p = &windows; *p; p = &(*p)->next) {
-        if (*p == w) {
-            *p = w->next;
-            break;
-        }
-    }
-    for (struct window *o = windows; o; o = o->next) {
-        if (o->parent == h) {
-            o->parent = NULL; /* its handle is gone with it */
-        }
-    }
-    zwlr_foreign_toplevel_handle_v1_destroy(h);
-    free(w);
-}
-
-static void window_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
-                          struct zwlr_foreign_toplevel_handle_v1 *parent)
-{
-    struct window *w = data;
-    (void)h;
-    w->parent = parent;
-}
+/* New windows first; a closed one's handle and memory go with it. */
+static const struct wl_toplevel_ops window_ops = {
+    .elem_size = sizeof(struct window), .prepend = 1, .on_done = window_done,
+};
 
 static const struct window *parent_of(const struct window *w)
 {
-    for (const struct window *o = windows; o && w->parent; o = o->next) {
-        if (o->handle == w->parent) {
+    for (const struct window *o = FIRST_WIN; o && w->tl.parent; o = WIN_NEXT(o)) {
+        if (o->tl.handle == w->tl.parent) {
             return o;
         }
     }
@@ -192,7 +129,7 @@ static const struct window *parent_of(const struct window *w)
 /* Does container or VM app name match window w (by app_id or VM window title)? */
 static int named_by(const struct window *w, const char *name)
 {
-    return open_window_matches(name, w->app_id, w->title);
+    return open_window_matches(name, w->tl.app_id, w->tl.title);
 }
 
 /* The container of window w: the first whose app ids name its own, else its
@@ -225,81 +162,39 @@ static int window_of(const struct window *w, const char *name)
     return strcmp(owner, name) == 0;
 }
 
-static const struct zwlr_foreign_toplevel_handle_v1_listener window_listener = {
-    .title = window_title,
-    .app_id = window_app_id,
-    .output_enter = window_output,
-    .output_leave = window_output,
-    .state = window_state,
-    .done = window_done,
-    .closed = window_closed,
-    .parent = window_parent,
-};
-
-static void new_window(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
-                       struct zwlr_foreign_toplevel_handle_v1 *handle)
-{
-    (void)data;
-    (void)m;
-    struct window *w = calloc(1, sizeof *w);
-    if (!w) {
-        zwlr_foreign_toplevel_handle_v1_destroy(handle);
-        return;
-    }
-    w->handle = handle;
-    w->next = windows;
-    windows = w;
-    zwlr_foreign_toplevel_handle_v1_add_listener(handle, &window_listener, w);
-}
-
-static void windows_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *m)
-{
-    (void)data;
-    zwlr_foreign_toplevel_manager_v1_destroy(m);
-    toplevels = NULL;
-}
-
-static const struct zwlr_foreign_toplevel_manager_v1_listener windows_listener = {
-    .toplevel = new_window,
-    .finished = windows_finished,
-};
-
-static int valid_name(const char *name)
-{
-    if (!isalnum((unsigned char)name[0]) || strlen(name) > 63) {
-        return 0;
-    }
-    for (const char *p = name; *p; p++) {
-        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /* With no window of container name: locachy-bar, "ok WHAT" (the tray item
  * was asked for the window, or the user is asked whether to start the
  * program again); -1 if it cannot help. */
-static int ask_bar(const char *name, char *reply, size_t size)
+/* msg sent on a new SEQPACKET connection to path (flags: SOCK_NONBLOCK or 0)
+ * and its reply, within timeout_ms, into reply (NUL-terminated): its
+ * length, or -1. */
+static ssize_t ask(const char *path, int flags, const char *msg, char *reply, size_t size, int timeout_ms)
 {
     struct sockaddr_un address = { .sun_family = AF_UNIX };
-    char request[96], answer[128];
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), n;
-    snprintf(address.sun_path, sizeof address.sun_path, "%s", bar_path);
-    n = snprintf(request, sizeof request, "show %.63s", name);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | flags, 0);
+    size_t len = strlen(msg);
+    if (strlen(path) >= sizeof address.sun_path) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    memcpy(address.sun_path, path, strlen(path) + 1);
     if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        send(fd, request, (size_t)n, MSG_NOSIGNAL) != n) {
+        send(fd, msg, len, MSG_NOSIGNAL) != (ssize_t)len) {
         if (fd >= 0) close(fd);
         return -1;
     }
     struct pollfd wait = { .fd = fd, .events = POLLIN };
-    ssize_t got = poll(&wait, 1, 100) > 0 ? recv(fd, answer, sizeof answer - 1, 0) : -1;
+    ssize_t got = poll(&wait, 1, timeout_ms) > 0 ? recv(fd, reply, size - 1, 0) : -1;
     close(fd);
-    if (got <= 3) {
-        return -1;
-    }
-    answer[got] = '\0';
-    if (strncmp(answer, "ok ", 3) != 0) {
+    if (got >= 0) reply[got] = '\0';
+    return got;
+}
+
+static int ask_bar(const char *name, char *reply, size_t size)
+{
+    char request[96], answer[128];
+    snprintf(request, sizeof request, "show %.63s", name);
+    if (ask(bar_path, 0, request, answer, sizeof answer, 100) <= 3 || strncmp(answer, "ok ", 3) != 0) {
         return -1;
     }
     snprintf(reply, size, "ok shown 0, %s", answer + 3);
@@ -309,11 +204,11 @@ static int ask_bar(const char *name, char *reply, size_t size)
 static void show(const char *name, char *reply, size_t size, int bar)
 {
     char ids[MAX_IDS][OPEN_WINDOW_ID];
-    if (!valid_name(name)) {
+    if (!base_valid_app_name(name, 1)) {
         snprintf(reply, size, "error invalid container name");
         return;
     }
-    if (!toplevels || !seat) {
+    if (!windows.mgr || !seat) {
         snprintf(reply, size, "error the compositor offers no window control");
         return;
     }
@@ -323,12 +218,12 @@ static void show(const char *name, char *reply, size_t size, int bar)
     int vm = !native && open_vm(name);
     int nids = (native || vm) ? 1 : open_window_ids(name, ids, MAX_IDS);
     int shown = 0;
-    for (struct window *w = windows; w; w = w->next) {
-        if (native ? strcmp(w->app_id, name) == 0 : window_of(w, name)) {
-            if (w->minimized) {
-                zwlr_foreign_toplevel_handle_v1_unset_minimized(w->handle);
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+        if (native ? strcmp(w->tl.app_id, name) == 0 : window_of(w, name)) {
+            if (w->tl.minimized) {
+                zwlr_foreign_toplevel_handle_v1_unset_minimized(w->tl.handle);
             }
-            zwlr_foreign_toplevel_handle_v1_activate(w->handle, seat);
+            zwlr_foreign_toplevel_handle_v1_activate(w->tl.handle, seat);
             shown++;
         }
     }
@@ -343,18 +238,18 @@ static void show(const char *name, char *reply, size_t size, int bar)
 
 static void close_windows(const char *name, char *reply, size_t size)
 {
-    if (!valid_name(name)) {
+    if (!base_valid_app_name(name, 1)) {
         snprintf(reply, size, "error invalid container name");
         return;
     }
-    if (!toplevels) {
+    if (!windows.mgr) {
         snprintf(reply, size, "ok closed 0");
         return;
     }
     int closed = 0;
-    for (struct window *w = windows; w; w = w->next) {
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
         if (window_of(w, name)) {
-            zwlr_foreign_toplevel_handle_v1_close(w->handle);
+            zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
             closed++;
         }
     }
@@ -364,9 +259,9 @@ static void close_windows(const char *name, char *reply, size_t size)
 
 static void focused(char *reply, size_t size)
 {
-    struct window *w = windows;
-    while (w && !w->activated) {
-        w = w->next;
+    struct window *w = FIRST_WIN;
+    while (w && !w->tl.activated) {
+        w = WIN_NEXT(w);
     }
     char name[OPEN_NAME] = "";
     if (w) {
@@ -623,40 +518,39 @@ struct monitor_transaction {
 static struct monitor_transaction *pending_monitors;
 static void send_monitor_transaction(struct monitor_transaction *t);
 
+/* Transaction t over (its configuration c gone); reselect: the layout chosen
+ * again on an event deadline. */
+static void monitors_done(struct monitor_transaction *t, struct zwlr_output_configuration_v1 *c, int reselect)
+{
+    zwlr_output_configuration_v1_destroy(c);
+    if (reselect) reload_wanted = 1;
+    pending_monitors = NULL;
+    if (reload_wanted) apply_at = uptime() + 0.1;
+    free(t);
+}
+
 static void config_succeeded(void *data, struct zwlr_output_configuration_v1 *c)
 {
     struct monitor_transaction *t = data;
-    zwlr_output_configuration_v1_destroy(c);
     if (!t->applying && t->serial == output_serial && !heads_changed && seat_active) {
+        zwlr_output_configuration_v1_destroy(c);
         t->applying = 1;
         send_monitor_transaction(t);
         return;
     }
     if (t->applying) say("labwc-control: screens configured");
-    else { reload_wanted = 1; apply_at = uptime() + 0.1; }
-    pending_monitors = NULL;
-    if (reload_wanted) apply_at = uptime() + 0.1;
-    free(t);
+    monitors_done(t, c, !t->applying);
 }
 
 static void config_failed(void *data, struct zwlr_output_configuration_v1 *c)
 {
-    struct monitor_transaction *t = data;
     say("labwc-control: the compositor refused the screen configuration; active layout kept");
-    zwlr_output_configuration_v1_destroy(c);
-    pending_monitors = NULL;
-    if (reload_wanted) apply_at = uptime() + 0.1;
-    free(t);
+    monitors_done(data, c, 0);
 }
 
 static void config_cancelled(void *data, struct zwlr_output_configuration_v1 *c)
 {
-    struct monitor_transaction *t = data;
-    reload_wanted = 1;
-    apply_at = uptime() + 0.1;
-    zwlr_output_configuration_v1_destroy(c);
-    pending_monitors = NULL;
-    free(t);
+    monitors_done(data, c, 1);
 }
 
 static const struct zwlr_output_configuration_v1_listener config_listener = {
@@ -717,11 +611,8 @@ static int apply_monitors(void)
         configured += monitor_conf(hd->name, &pl[n]);
         mode[n] = pick_mode(hd, &pl[n]);
         scale[n] = pl[n].scale > 0 ? pl[n].scale : hd->scale;
-        int place = MONITOR_RIGHT;
-        if (strcmp(pl[n].place, "origin") == 0) place = MONITOR_ORIGIN;
-        else if (strcmp(pl[n].place, "left") == 0) place = MONITOR_LEFT;
-        else if (strcmp(pl[n].place, "above") == 0) place = MONITOR_ABOVE;
-        else if (strcmp(pl[n].place, "below") == 0) place = MONITOR_BELOW;
+        int place = monitor_place_from_name(pl[n].place);
+        if (place < 0) place = MONITOR_RIGHT;
         rect[n] = (struct monitor_rect){ .name = hd->name, .place = place,
             .width = mode[n] ? (int)(mode[n]->width / scale[n]) : 0,
             .height = mode[n] ? (int)(mode[n]->height / scale[n]) : 0,
@@ -1110,10 +1001,8 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
         idle_notifier = wl_registry_bind(registry, name, &ext_idle_notifier_v1_interface, version < 2 ? version : 2);
     } else if (strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
         security = wl_registry_bind(registry, name, &wp_security_context_manager_v1_interface, 1);
-    } else if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
-        toplevels = wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface,
-                                     version < 3 ? version : 3);
-        zwlr_foreign_toplevel_manager_v1_add_listener(toplevels, &windows_listener, NULL);
+    } else if (wl_toplevel_list_bind(&windows, registry, name, interface, version)) {
+        return;
     } else if (strcmp(interface, zwlr_output_manager_v1_interface.name) == 0) {
         output_version = version < 4 ? version : 4;
         outputs = wl_registry_bind(registry, name, &zwlr_output_manager_v1_interface,
@@ -1147,28 +1036,17 @@ static void global_remove(void *data, struct wl_registry *registry, uint32_t nam
 
 static const struct wl_registry_listener registry_listener = { global, global_remove };
 
-static int unix_listener(const char *path, int type, mode_t mode)
-{
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    snprintf(address.sun_path, sizeof address.sun_path, "%s", path);
-    unlink(path);
-    int fd = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        chmod(path, mode) < 0 || listen(fd, 16) < 0) {
-        say("labwc-control: cannot listen on %s: %s", path, strerror(errno));
-        if (fd >= 0) {
-            close(fd);
-        }
-        return -1;
-    }
-    return fd;
-}
-
 /* The containers' display; returns the end that keeps it open, or -1. */
 static int open_container_display(void)
 {
-    int fd = unix_listener(container_path, SOCK_STREAM, 0666), keep[2];
-    if (fd < 0 || pipe2(keep, O_CLOEXEC) < 0) {
+    int fd = base_unix_listen(container_path, SOCK_STREAM, 0666), keep[2];
+    if (fd < 0) {
+        say("labwc-control: cannot listen on %s: %s", container_path, strerror(errno));
+        return -1;
+    }
+    if (pipe2(keep, O_CLOEXEC) < 0) {
+        say("labwc-control: no pipe for the containers' display: %s", strerror(errno));
+        close(fd);
         return -1;
     }
     struct wp_security_context_v1 *context =
@@ -1185,6 +1063,13 @@ static int open_container_display(void)
         return -1;
     }
     return keep[1];
+}
+
+/* msg (n bytes) to the seat, without waiting: reply ok, or why not. */
+static void seat_pass(const char *msg, int n, const char *ok, char *reply, size_t size)
+{
+    int sent = send(seat_requests, msg, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) == n;
+    snprintf(reply, size, "%s", sent ? ok : "error the seat does not take window requests now");
 }
 
 /* window PROGRAM [TARGET] (locachy-seat --window): a host program as a
@@ -1208,11 +1093,7 @@ static void window_request(const char *args, char *reply, size_t size)
     if (target[0]) {
         n += snprintf(msg + n + 1, sizeof msg - (size_t)n - 1, "%s", target) + 1;
     }
-    if (send(seat_requests, msg, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) != n) {
-        snprintf(reply, size, "error the seat does not take window requests now");
-        return;
-    }
-    snprintf(reply, size, "ok window requested");
+    seat_pass(msg, n, "ok window requested", reply, size);
 }
 
 static void open_request(const char *name, int own_tor, char *reply, size_t size)
@@ -1222,16 +1103,12 @@ static void open_request(const char *name, int own_tor, char *reply, size_t size
         snprintf(reply, size, "error no seat to pass window requests to");
         return;
     }
-    if (!valid_name(name) || strncmp(name, "window-", 7) == 0) {
+    if (!base_valid_app_name(name, 0)) {
         snprintf(reply, size, "error malformed container request");
         return;
     }
     int n = snprintf(msg, sizeof msg, "app%c%s%c%s", '\0', own_tor ? "open-own-tor" : "open", '\0', name);
-    if (send(seat_requests, msg, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) != n) {
-        snprintf(reply, size, "error the seat does not take window requests now");
-        return;
-    }
-    snprintf(reply, size, "ok open requested");
+    seat_pass(msg, n, "ok open requested", reply, size);
 }
 
 static void serve(int listener)
@@ -1296,23 +1173,11 @@ static void on_term(int sig)
 static int send_request(const char *msg, char *reply, size_t rsize)
 {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char path[sizeof ((struct sockaddr_un *)0)->sun_path];
     if (!runtime || runtime[0] != '/') return 1;
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    int n = snprintf(address.sun_path, sizeof address.sun_path, "%s/locachy-control.sock", runtime);
-    if (n < 0 || n >= (int)sizeof address.sun_path) return 1;
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return 1;
-    if (connect(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        send(fd, msg, strlen(msg), MSG_NOSIGNAL) != (ssize_t)strlen(msg)) {
-        close(fd);
-        return 1;
-    }
-    struct pollfd wait = { .fd = fd, .events = POLLIN };
-    ssize_t got = poll(&wait, 1, 1000) > 0 ? recv(fd, reply, rsize - 1, 0) : -1;
-    close(fd);
-    if (got <= 0) return 1;
-    reply[got] = '\0';
-    return strncmp(reply, "ok ", 3) == 0 ? 0 : 1;
+    int n = snprintf(path, sizeof path, "%s/locachy-control.sock", runtime);
+    if (n < 0 || n >= (int)sizeof path) return 1;
+    return ask(path, SOCK_NONBLOCK, msg, reply, rsize, 1000) > 0 && strncmp(reply, "ok ", 3) == 0 ? 0 : 1;
 }
 
 static int send_action(const char *action)
@@ -1328,7 +1193,7 @@ static int send_action(const char *action)
 static int send_close(const char *name)
 {
     char msg[96], reply[64] = "";
-    if (!valid_name(name)) return 2;
+    if (!base_valid_app_name(name, 1)) return 2;
     snprintf(msg, sizeof msg, "close %.63s", name);
     if (send_request(msg, reply, sizeof reply) != 0) return 1;
     int count = 0;
@@ -1366,6 +1231,7 @@ int main(int argc, char **argv)
         say("labwc-control: cannot connect to the compositor");
         return 1;
     }
+    windows.ops = &window_ops;
     struct wl_registry *registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
@@ -1375,7 +1241,8 @@ int main(int argc, char **argv)
         return 1;
     }
     int keep = open_container_display();
-    int listener = unix_listener(control_path, SOCK_SEQPACKET, 0600);
+    int listener = base_unix_listen(control_path, SOCK_SEQPACKET, 0600);
+    if (listener < 0) say("labwc-control: cannot listen on %s: %s", control_path, strerror(errno));
     if (keep < 0 || listener < 0) {
         unlink(container_path);
         unlink(control_path);
@@ -1388,7 +1255,7 @@ int main(int argc, char **argv)
     }
     watch_idle();
     say("labwc-control: containers' display %s (window control %s, output management %s, idle notify %s, output power %s)",
-        container_path, toplevels ? "yes" : "no", outputs ? "yes" : "no", idle_notifier ? "yes" : "no",
+        container_path, windows.mgr ? "yes" : "no", outputs ? "yes" : "no", idle_notifier ? "yes" : "no",
         power_manager ? "yes" : "no");
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);

@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     struct extdisplay_discovery d = { .pid = -1, .status = -1 };
     int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
     if (fd < 0 || inet_pton(AF_INET6, argv[4], &ip) != 1 ||
-        extdisplay_discovery_start(&d, fd, atoi(argv[3]), "rx", &ip, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA") < 0) return 1;
+        extdisplay_discovery_start_ex(&d, fd, atoi(argv[3]), "rx", &ip, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA", NULL, 0) < 0) return 1;
     close(fd);
     int ready = 0;
     for (int i = 0; i < 100 && !ready; i++) {

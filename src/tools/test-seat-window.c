@@ -3,6 +3,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* The stand-in control socket functions take test_ names so the base
+ * library's control-io.o linked beside them keeps its own. */
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
+#define control_recv test_control_recv
+#define control_fields test_control_fields
 #define main seat_main
 #include "../progs/seat.c"
 #undef main
@@ -180,9 +186,71 @@ static void desktop_bridge(void)
     puts("PASS private desktop wait reports closed or unavailable bar without restarting it");
 }
 
+/* Process 1's container states ("apps" and home's rows) as the seat gets
+ * them: fds is a descriptor sent with them, or -1. */
+static void apps_command(const char *packet, size_t len, int fd)
+{
+    static char msg[CONTROL_MAX];
+    int fds[1] = { fd };
+    assert(len < sizeof msg);
+    memcpy(msg, packet, len);
+    msg[len] = '\0';
+    forwarded[0] = '\0';
+    seat_control_message(fake_ctl, msg, (int)len, fds, fd >= 0, 0);
+}
+
+static void apps_bridge(void)
+{
+    static const char rows[] = "apps\0edge\topening\t0\t0\t\nwechat\tfailed\t0\t0\tapplication exited\n";
+    static const char stopping[] = "apps\0edge\tstopping\t0\t0\t\n", empty[] = "apps";
+    static const char inner[] = "apps\0edge\0opening", query[] = "apps?";
+    int bp[2], pipe_fds[2];
+    bar_keys = -1;
+    bar_apps_len = 0;
+    apps_command(rows, sizeof rows - 1, -1); /* before the bar has a link: kept */
+    assert(bar_apps_len == (int)sizeof rows - 1 && forwarded[0] == '\0');
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, bp) == 0);
+    bar_keys = bp[0];
+    active_seat = 1;
+    desktop_report(bp[1], query, sizeof query - 1, "");
+    expect_packet(bp[1], rows, sizeof rows - 1);
+    apps_command(stopping, sizeof stopping - 1, -1);
+    expect_packet(bp[1], stopping, sizeof stopping - 1);
+    seat_release(fake_ctl);
+    desktop_report(bp[1], query, sizeof query - 1, "");
+    expect_packet(bp[1], stopping, sizeof stopping - 1); /* not the seat's: replayed while released */
+    seat_activate(fake_ctl);
+    expect_packet(bp[1], NULL, 0);
+    apps_command(empty, sizeof empty, -1); /* no containers: "apps" and its NUL */
+    expect_packet(bp[1], empty, sizeof empty);
+    puts("PASS process 1's container states reach the bar at once and are replayed whenever it asks");
+
+    apps_command(inner, sizeof inner - 1, -1);
+    expect_packet(bp[1], NULL, 0);
+    assert(pipe(pipe_fds) == 0);
+    apps_command(rows, sizeof rows - 1, pipe_fds[0]);
+    expect_packet(bp[1], NULL, 0);
+    assert(fcntl(pipe_fds[0], F_GETFD) < 0); /* closed by the seat */
+    close(pipe_fds[1]);
+    static char huge[CONTROL_MAX];
+    memcpy(huge, "apps", sizeof "apps");
+    memset(huge + sizeof "apps", 'a', CONTROL_MAX - 1 - sizeof "apps");
+    apps_command(huge, CONTROL_MAX - 1, -1);
+    expect_packet(bp[1], NULL, 0);
+    desktop_report(bp[1], query, sizeof query - 1, "");
+    expect_packet(bp[1], empty, sizeof empty); /* still the last valid one */
+    puts("PASS container states with an inner NUL, a descriptor or too long are not passed on");
+
+    close(bp[1]);
+    apps_command(rows, sizeof rows - 1, -1);
+    assert(bar_keys == -1 && strcmp(forwarded, "desktop-wait-lost") == 0);
+    puts("PASS container states to a closed bar report the bar lost");
+}
+
 int main(void)
 {
     desktop_bridge();
+    apps_bridge();
     assert(window_request_valid("settings", ""));
     static const char *const pages[] = { "network", "power", "devices", "date-time", "hardware" };
     for (size_t i = 0; i < sizeof pages / sizeof *pages; i++) assert(window_request_valid("settings", pages[i]));
@@ -202,8 +270,9 @@ int main(void)
     assert(window_request_valid("packages", "") && !window_request_valid("packages", "/x"));
     assert(window_request_valid("firmware", "") && !window_request_valid("firmware", "/x"));
     assert(!window_request_valid("admin", "") && !window_request_valid("sh", "") && !window_request_valid("", ""));
-    assert(app_request_valid("edge") && app_request_valid("tor-browser") && !app_request_valid("window-view-1") &&
-           !app_request_valid("../edge") && !app_request_valid(""));
+    assert(base_valid_app_name("edge", 0) && base_valid_app_name("tor-browser", 0) &&
+           !base_valid_app_name("window-view-1", 0) && !base_valid_app_name("../edge", 0) &&
+           !base_valid_app_name("", 0));
     char long_target[WINDOW_TARGET_MAX + 2];
     long_target[0] = '/';
     memset(long_target + 1, 'a', WINDOW_TARGET_MAX);

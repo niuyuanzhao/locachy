@@ -6,16 +6,41 @@
 
 static char session_name[EDIT_SESSION_MAX_NAME + 1] = "default";
 static int session_enabled, session_blocked, session_last_error;
+static int session_owner = -1; /* edit_session_own's claim on session_name */
 static double session_next, session_max_due;
 static char session_digest[65];
 
-static void session_error(const char *operation, const char *fmt, int error)
+static void session_error(const char *target, const char *operation, const char *fmt, int error)
 {
+    const char *name = target && *target ? target : session_name;
     char message[768];
-    snprintf(message, sizeof message, fmt, session_name, strerror(error));
-    say("edit: session %s: %s: %s", session_name, operation, strerror(error));
+    snprintf(message, sizeof message, fmt, name, strerror(error));
+    say("edit: session %s: %s: %s", name, operation, strerror(error));
     error_box(message);
 }
+
+/* One edit window per session: claim NAME before recording it. A refusal
+ * has been shown (BUSY, with the session's name, when another window
+ * records it); *fd is -1 then. */
+static int session_claim(const char *name, int *fd, const char *busy)
+{
+    int e = edit_session_own(name, fd);
+    if (e) session_error(name, "claim", e == EBUSY ? busy :
+        _("Could not claim session '%s' for this window: %s.\n"
+          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+    return e;
+}
+
+/* FD (a claim on the session about to become session_name, or -1) replaces
+ * the window's claim on the old one. */
+static void session_own(int fd)
+{
+    edit_session_disown(session_owner);
+    session_owner = fd;
+}
+
+#define SESSION_BUSY_KEPT N_("Session '%s' is open in another edit window.\n" \
+    "Close it there or choose another session. Nothing in this window was changed.")
 
 static int session_capture(struct edit_session_state *out, int discard_modified)
 {
@@ -287,7 +312,7 @@ static void session_fingerprint(char digest[65])
 static int session_checkpoint_ex(int clean, int report, int discard_modified)
 {
     if (session_blocked) {
-        if (report) session_error("save (recovery is protected)",
+        if (report) session_error(NULL, "save (recovery is protected)",
             _("Could not save (recovery is protected) session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), EBUSY);
         return EBUSY;
@@ -299,7 +324,7 @@ static int session_checkpoint_ex(int clean, int report, int discard_modified)
     if (!e) { session_fingerprint(session_digest); session_last_error = 0; }
     else if (report || e != session_last_error) {
         session_last_error = e;
-        session_error("save",
+        session_error(NULL, "save",
             _("Could not save session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
     }
@@ -349,14 +374,28 @@ static void session_startup(void)
 {
     struct edit_session_state state = {0};
     char *selected = NULL;
+    session_own(-1); /* a window starts with no claim */
     int e = edit_session_selected(&selected);
     if (!e) snprintf(session_name, sizeof session_name, "%s", selected);
     free(selected);
     if (e != 0 && e != ENOENT) {
         session_enabled = session_blocked = 1;
-        session_error("read selected",
+        session_error(NULL, "read selected",
             _("Could not read selected session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        return;
+    }
+    /* Another window records this session: this one records none rather
+     * than overwrite that window's checkpoints with its own. */
+    e = session_claim(session_name, &session_owner,
+        _("Session '%s' is open in another edit window.\n"
+          "This window does not record a session; close the other window or switch to another session."));
+    if (e == EBUSY) {
+        session_enabled = session_blocked = 0;
+        return;
+    }
+    if (e) {
+        session_enabled = session_blocked = 1;
         return;
     }
     e = edit_session_load(session_name, &state);
@@ -365,7 +404,7 @@ static void session_startup(void)
     session_max_due = 0.0;
     if (e != 0 && e != ENOENT) {
         session_blocked = 1;
-        session_error("load",
+        session_error(NULL, "load",
             _("Could not load session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         return;
@@ -385,7 +424,7 @@ static void session_startup(void)
         e = session_apply(&state);
         if (e) {
             session_blocked = 1;
-            session_error("restore",
+            session_error(NULL, "restore",
                 _("Could not restore session '%s': %s.\n"
                   "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         } else if (state.recovered) say_toast(_("Recovered unsaved documents and views"));
@@ -445,7 +484,7 @@ static char *session_choose(const char *title)
     size_t count = 0, page = 0;
     int e = edit_session_list(&names, &count);
     if (e) {
-        session_error("list",
+        session_error(NULL, "list",
             _("Could not list session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         return NULL;
@@ -460,14 +499,15 @@ static char *session_choose(const char *title)
         size_t base = page * per, shown = min_z(per, count - base), n = 0;
         lines[n++] = title;
         for (size_t i = 0; i < shown; i++) {
-            snprintf(text[i], sizeof text[i], "%c %s", !strcmp(names[base + i], session_name) ? '*' : ' ', names[base + i]);
+            snprintf(text[i], sizeof text[i], "%c %s",
+                     session_enabled && !strcmp(names[base + i], session_name) ? '*' : ' ', names[base + i]);
             lines[n++] = text[i];
         }
         int previous = -1, next = -1;
         if (page) { previous = (int)n; lines[n++] = _("Previous page"); }
         if (base + shown < count) { next = (int)n; lines[n++] = _("Next page"); }
         lines[n] = NULL;
-        int selected = ui_menu(2, 3, lines);
+        int selected = edit_menu(2, 3, lines);
         if (selected < 0) break;
         if (selected == previous) { page--; continue; }
         if (selected == next) { page++; continue; }
@@ -492,7 +532,7 @@ static int session_unused_name(char name[EDIT_SESSION_MAX_NAME + 1])
     for (size_t i = 0; !e && i < count; i++) if (!strcmp(names[i], name)) exists = 1;
     edit_session_list_free(names, count);
     if (e) {
-        session_error("list",
+        session_error(name, "list",
             _("Could not list session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         return 0;
@@ -501,73 +541,98 @@ static int session_unused_name(char name[EDIT_SESSION_MAX_NAME + 1])
     return 1;
 }
 
+/* The window records NAME from now on, claimed as FD (session_own), and
+ * remembers it for the next launch. With CHECKPOINT the restored state is
+ * recorded at once; otherwise the next checkpoint follows the usual idle
+ * delay. TOAST says what happened. */
+static void session_adopt(int fd, const char *name, int checkpoint, const char *toast)
+{
+    session_own(fd);
+    session_enabled = 1;
+    session_last_error = 0;
+    snprintf(session_name, sizeof session_name, "%s", name);
+    session_next = now() + 2.0;
+    session_max_due = 0.0;
+    if (checkpoint) (void)session_checkpoint(0, 1);
+    int e = edit_session_select(session_name);
+    if (e) session_error(session_name, "remember selected",
+        _("Could not remember selected session '%s': %s.\n"
+          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+    say_toast(toast);
+}
+
 static void session_save_as(void)
 {
     char name[EDIT_SESSION_MAX_NAME + 1];
-    if (!session_unused_name(name)) return;
+    int owner = -1;
+    if (!session_unused_name(name) || session_claim(name, &owner, _(SESSION_BUSY_KEPT))) return;
     struct edit_session_state state = {0};
     int e = session_capture(&state, 0);
     if (!e) e = edit_session_create(name, &state, 0);
     edit_session_free(&state);
     if (e) {
-        session_error("create",
+        edit_session_disown(owner);
+        session_error(name, "create",
             _("Could not create session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         return;
     }
-    if (!session_blocked && session_enabled && session_checkpoint(1, 1)) return;
-    snprintf(session_name, sizeof session_name, "%s", name);
-    session_enabled = 1;
-    session_blocked = session_last_error = 0;
+    if (!session_blocked && session_enabled && session_checkpoint(1, 1)) {
+        edit_session_disown(owner);
+        return;
+    }
+    session_blocked = 0;
     session_fingerprint(session_digest);
-    session_next = now() + 2.0;
-    session_max_due = 0.0;
-    e = edit_session_select(session_name);
-    if (e) session_error("remember selected",
-        _("Could not remember selected session '%s': %s.\n"
-          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
-    say_toast(_("Session saved under the new name"));
+    session_adopt(owner, name, 0, _("Session saved under the new name"));
+}
+
+/* New and Switch replace the window's documents: they must be recorded in
+ * the current session first, or have nothing unsaved to lose. */
+static int session_may_replace(void)
+{
+    if (session_blocked) {
+        error_box(_("The previous recovery is protected. Use Save Session As to preserve current work first."));
+        return 0;
+    }
+    if (!session_enabled && any_modified()) {
+        error_box(_("This window does not record a session, so its unsaved changes would be lost.\n"
+                    "Use Save Session As to keep them in a new session first."));
+        return 0;
+    }
+    return 1;
 }
 
 static void session_new(void)
 {
     char name[EDIT_SESSION_MAX_NAME + 1];
-    if (!session_unused_name(name)) return;
-    if (session_blocked) {
-        error_box(_("The previous recovery is protected. Use Save Session As to preserve current work first."));
-        return;
-    }
+    int owner = -1;
+    if (!session_unused_name(name) || !session_may_replace() ||
+        session_claim(name, &owner, _(SESSION_BUSY_KEPT))) return;
     struct edit_session_space empty = { .current = -1 };
     /* The new session's window as this one's: its tool views stay as they are. */
     struct edit_session_state state = { .spaces = &empty, .nspaces = 1, .sidebar = sidebar, .sidebar_width = SIDE_DEFAULT,
                                         .layout = "0" };
-    int e = session_checkpoint(1, 1);
+    int e = session_enabled ? session_checkpoint(1, 1) : 0;
     if (!e) e = edit_session_create(name, &state, 0);
     if (!e) e = session_apply(&state);
     if (e) {
-        session_error("create",
+        edit_session_disown(owner);
+        session_error(name, "create",
             _("Could not create session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         return;
     }
-    snprintf(session_name, sizeof session_name, "%s", name);
     session_fingerprint(session_digest);
-    session_next = now() + 2.0;
-    session_max_due = 0.0;
-    e = edit_session_select(session_name);
-    if (e) session_error("remember selected",
-        _("Could not remember selected session '%s': %s.\n"
-          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
-    say_toast(_("New session"));
+    session_adopt(owner, name, 0, _("New session"));
 }
 
 static void session_switch(void)
 {
     char *name = session_choose(_("Switch session"));
     if (!name) return;
-    if (!strcmp(name, session_name)) { free(name); return; }
-    if (session_blocked) {
-        error_box(_("The previous recovery is protected. Use Save Session As to preserve current work first."));
+    int owner = -1;
+    if ((session_enabled && !strcmp(name, session_name)) || !session_may_replace() ||
+        session_claim(name, &owner, _(SESSION_BUSY_KEPT))) {
         free(name);
         return;
     }
@@ -576,24 +641,23 @@ static void session_switch(void)
     if (!e && target.recovered) {
         const char *const buttons[] = { _("&Restore"), _("&Cancel") };
         if (ask(_("Recover Session"), _("This session has an unclean checkpoint. Restore all its unsaved documents?"),
-                buttons, 2, 0, 1) != 0) { edit_session_free(&target); free(name); return; }
+                buttons, 2, 0, 1) != 0) {
+            edit_session_free(&target);
+            edit_session_disown(owner);
+            free(name);
+            return;
+        }
     }
-    if (!e) e = session_checkpoint(1, 1);
+    if (!e && session_enabled) e = session_checkpoint(1, 1);
     if (!e) e = session_apply(&target);
     edit_session_free(&target);
-    if (e) session_error("switch",
-        _("Could not switch session '%s': %s.\n"
-          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
-    else {
-        snprintf(session_name, sizeof session_name, "%s", name);
-        session_next = now() + 2.0;
-        session_max_due = 0.0;
-        (void)session_checkpoint(0, 1);
-        e = edit_session_select(session_name);
-        if (e) session_error("remember selected",
-            _("Could not remember selected session '%s': %s.\n"
+    if (e) {
+        edit_session_disown(owner);
+        session_error(name, "switch",
+            _("Could not switch session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
-        say_toast(_("Session switched"));
+    } else {
+        session_adopt(owner, name, 1, _("Session switched"));
     }
     free(name);
 }
@@ -602,8 +666,15 @@ static void session_remove_ui(void)
 {
     char *name = session_choose(_("Delete saved session"));
     if (!name) return;
-    if (!strcmp(name, session_name)) {
+    if (session_enabled && !strcmp(name, session_name)) {
         error_box(_("The active session cannot be deleted. Switch to another session first."));
+        free(name);
+        return;
+    }
+    /* Held until the removal: no window can start recording it meanwhile. */
+    int owner = -1;
+    if (session_claim(name, &owner, _("Session '%s' is open in another edit window and cannot be deleted.\n"
+                                      "Close that window first."))) {
         free(name);
         return;
     }
@@ -613,11 +684,12 @@ static void session_remove_ui(void)
              "This does not delete any document files."), name);
     if (ask(_("Delete Session"), text, buttons, 2, 1, 1) == 0) {
         int e = edit_session_remove(name);
-        if (e) session_error("delete",
+        if (e) session_error(name, "delete",
             _("Could not delete session '%s': %s.\n"
               "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
         else say_toast(_("Session deleted"));
     }
+    edit_session_disown(owner);
     free(name);
 }
 
@@ -626,7 +698,7 @@ static void session_menu(void)
     const char *const actions[] = {
         _("New Session..."), _("Switch Session..."), _("Save Session"), _("Save Session As..."), _("Delete Session..."), NULL
     };
-    switch (ui_menu(2, 2, actions)) {
+    switch (edit_menu(2, 2, actions)) {
     case 0: session_new(); break;
     case 1: session_switch(); break;
     case 2: if (!session_checkpoint(0, 1)) say_toast(_("Session saved")); break;

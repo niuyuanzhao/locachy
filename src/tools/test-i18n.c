@@ -23,6 +23,15 @@ void screen_text(int c, int r, const char *s, uint32_t fg, uint32_t bg) { (void)
 void screen_flush(void) {}
 int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; return 27; }
 const struct pointer_event *pointer_last(void) { return NULL; }
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int keys_modifiers(void) { return 0; }
+const char *keys_text(void) { return NULL; }
+void key_close_kept(void) {}
+void screen_cursor(int shape) { (void)shape; }
+int screen_is_extended(void) { return 0; }
+int screen_output_current(void) { return 0; }
+int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
+int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
 
 static void language(const char *l)
 {

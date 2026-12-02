@@ -31,7 +31,12 @@ until [ -S /run/udev/control ]; do
 done
 udevadm trigger --type=subsystems --action=add --subsystem-nomatch=net
 udevadm trigger --type=devices --action=add
-udevadm settle --timeout=30 || true
-: >/run/udev/locachy-settled
-printf '<6>udev-client: devices described\n' >/dev/kmsg
+settle_rc=0
+udevadm settle --timeout=30 || settle_rc=$?
+if [ "$settle_rc" -eq 0 ]; then
+    : >/run/udev/locachy-settled
+    printf '<6>udev-client: devices described\n' >/dev/kmsg
+else
+    printf '<4>udev-client: udevadm settle failed or timed out (status %d); not marking settled\n' "$settle_rc" >/dev/kmsg
+fi
 wait "$udevd"

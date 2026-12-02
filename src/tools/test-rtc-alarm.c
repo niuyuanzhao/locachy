@@ -1,7 +1,9 @@
 /* The wake alarm (init.c's wake_alarm, wake_alarm_fired): a timerfd on the
  * kernel's alarm timer, which sets the RTC itself at suspend; the timerfd
  * syscalls are doubled, so no RTC, privilege or sleep is involved. The sysfs
- * wakealarm it replaced is never written. */
+ * wakealarm it replaced is never written. Process 1's log (say) is read
+ * back: its stand-in takes a test_ name, so the base library linked beside
+ * it keeps its own. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -30,6 +32,7 @@ static int fixture_timerfd_settime(int, int, const struct itimerspec *, struct i
 #define clock_getres fixture_clock_getres
 #define timerfd_create fixture_timerfd_create
 #define timerfd_settime fixture_timerfd_settime
+#define say test_say
 #define main init_main
 #include "../init/init.c"
 #undef main

@@ -3,8 +3,10 @@
  *   2. Kitty graphics pixel framebuffer flush (dirty cell-row strip, ping-pong IDs, zlib).
  *   3. Sixel graphics pixel framebuffer flush (adaptive exact palette + >256-color fallback).
  *   4. ANSI cell grid diff renderer (TrueColor, xterm-256, wide CJK orphan cleanup, no-op diff).
- *   5. Keyboard & SGR mouse decoding (ASCII, UTF-8, Ctrl/Alt/Shift, Esc timeout, CSI/SS3, CSI u, mouse).
- *   6. OSC 52 clipboard and tty_backend_run() suspend/resume. */
+ *   5. Keyboard & SGR mouse decoding (ASCII, UTF-8, Ctrl/Alt/Shift, Esc timeout, CSI/SS3, CSI u, mouse),
+ *      Ctrl+[ \ ] and Ctrl+Alt+letter in CSI u, modifyOtherKeys and legacy bytes.
+ *   6. OSC 52 clipboard (cut at a UTF-8 boundary) and tty_backend_run() suspend/resume.
+ *   7. The DECRQSS truecolor probe, and tty_backend_maybe_sudo under LOCACHY_NO_SUDO. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -16,12 +18,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#include "base.h"
-#include "tty-backend.h"
+/* The pointer and control stand-ins take test_ names so liblocachy.a's
+ * pointer.o and control-io.o linked beside tty-backend.c keep their own. */
+#define control_fd test_control_fd
+#define pointer_window_motion test_pointer_window_motion
+#define pointer_window_button test_pointer_window_button
+#define pointer_window_scroll test_pointer_window_scroll
+#define pointer_window_present test_pointer_window_present
+#define pointer_window_leave test_pointer_window_leave
+#include "../base/tty-backend.c"
 
 static int got_px_w, got_px_h, got_cell_c, got_cell_r;
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 static double got_scale;
 static int ptr_x, ptr_y, ptr_btn, ptr_pressed, ptr_present;
 static int scroll_src, scroll_axes;
@@ -151,6 +162,62 @@ static void test_probes(void)
     printf("PASS probe falls back to ANSI cell mode and preserves typeahead\n");
 }
 
+static void test_truecolor_probe(void)
+{
+    int in_p[2], out_p[2];
+    static char out[16384];
+    /* DECRQSS SGR replies that keep RGB 1;2;3 (three forms), none, an invalid one, another colour */
+    static const char *const dcs[] = {
+        "\x1bP1$r0;48:2:1:2:3m\x1b\\",
+        "\x1bP1$r48:2::1:2:3m\x1b\\",
+        "\x1bP1$r48;2;1;2;3m\x1b\\",
+        "",
+        "\x1bP0$r\x1b\\",
+        "\x1bP1$r48:2:9:9:9m\x1b\\",
+    };
+    unsetenv("COLORTERM");
+    setenv("TERM", "xterm-kitty", 1); /* a terminal's name decides nothing */
+    setenv("LOCACHY_TTY_MODE", "cell", 1);
+    for (size_t i = 0; i < sizeof dcs / sizeof *dcs; i++) {
+        int want = i < 3;
+        char reply[128];
+        snprintf(reply, sizeof reply, "%s\x1b[?1;2cz", dcs[i]);
+        make_pipes(in_p, out_p);
+        write_str(in_p[1], reply);
+        tty_backend_use_fds(in_p[0], out_p[1], 40, 10, 0, 0, 0);
+        assert(tty_backend_open(on_px_resize, on_cell_resize) == 0);
+        assert(tty_backend_active() == TTY_MODE_CELL);
+        drain_fd(out_p[0], out, sizeof out);
+        assert(strstr(out, "\x1b[48;2;1;2;3m\x1bP$qm\x1b\\\x1b[0m") != NULL);
+        /* The reply is never a key: only the typed z comes */
+        assert(tty_backend_shown() == 1);
+        assert(tty_backend_wait(NULL, 0, 50) == 1);
+        assert(tty_backend_next_key() == 'z');
+        assert(tty_backend_next_key() == 0);
+        tty_cell_text(1, 1, "Hi", 0x80C0FFu, 0x101820u);
+        tty_cell_flush();
+        drain_fd(out_p[0], out, sizeof out);
+        assert((strstr(out, "38;2;128;192;255m") != NULL) == want);
+        assert((strstr(out, "38;5;") != NULL) == !want);
+        tty_backend_close();
+        close_pipes(in_p, out_p);
+    }
+
+    /* COLORTERM already says so: no probe */
+    setenv("COLORTERM", "truecolor", 1);
+    make_pipes(in_p, out_p);
+    write_str(in_p[1], "\x1b[?1;2c");
+    tty_backend_use_fds(in_p[0], out_p[1], 40, 10, 0, 0, 0);
+    assert(tty_backend_open(on_px_resize, on_cell_resize) == 0);
+    drain_fd(out_p[0], out, sizeof out);
+    assert(strstr(out, "\x1bP$qm") == NULL);
+    tty_backend_close();
+    close_pipes(in_p, out_p);
+    unsetenv("COLORTERM");
+    unsetenv("LOCACHY_TTY_MODE");
+    printf("PASS DECRQSS reply with RGB 1;2;3 sets truecolor and is no key; no reply or another one leaves 256 colours\n");
+}
+
 static void test_kitty_and_sixel_flush(void)
 {
     int in_p[2], out_p[2];
@@ -264,6 +331,7 @@ static void test_cell_rendering(void)
     tty_backend_use_fds(in_p[0], out_p[1], 40, 10, 0, 0, TTY_MODE_CELL);
     assert(tty_backend_open(on_px_resize, on_cell_resize) == 0);
     drain_fd(out_p[0], out, sizeof out);
+    assert(strstr(out, "\x1bP$qm") == NULL); /* a forced mode probes nothing */
     tty_cell_text(1, 1, "Hi", 0x80C0FFu, 0x101820u);
     tty_cell_flush();
     drain_fd(out_p[0], out, sizeof out);
@@ -385,6 +453,130 @@ static void test_input_clipboard_and_run(void)
     printf("PASS keyboard, mouse, Esc timeout, OSC 52 clipboard and tty_backend_run\n");
 }
 
+static void expect_key(int key, int mods)
+{
+    int k = next_key_wait();
+    if (k != key || tty_backend_modifiers() != mods) {
+        printf("FAIL key %#x mods %d, expected %#x mods %d\n", k, tty_backend_modifiers(), key, mods);
+        exit(1);
+    }
+}
+
+static void test_ctrl_punctuation(void)
+{
+    int in_p[2], out_p[2];
+    char out[16384];
+
+    make_pipes(in_p, out_p);
+    tty_backend_use_fds(in_p[0], out_p[1], 80, 24, 0, 0, TTY_MODE_CELL);
+    assert(tty_backend_open(on_px_resize, on_cell_resize) == 0);
+    assert(tty_backend_shown() == 1);
+    drain_fd(out_p[0], out, sizeof out);
+
+    write_str(in_p[1],
+              "\x1b[91;5u\x1b[92;5u\x1b[93;5u\x1b[113;7u\x1b[32;5u\x1b[51;6u" /* CSI u */
+              "\x1b[27;5;91~\x1b[27;5;92~\x1b[27;7;113~\x1b[27;5;51~"     /* modifyOtherKeys */
+              "\x1c\x1d\x1e\x1f\x1b\x1c");                              /* legacy bytes, Alt prefix */
+    /* CSI u: Ctrl+[ is Esc's 27 (Cancel), Ctrl+\ and Ctrl+] their control characters,
+     * Ctrl+Alt+Q 17 with both modifiers, Ctrl+Space the input method's key,
+     * Ctrl+Shift+3 no Ctrl+3 (keys_sym_to_key: Ctrl alone) */
+    expect_key(27, KEYS_CTRL);
+    assert(key_action(27, KEYS_CTRL) == ACT_CANCEL);
+    expect_key(0x1c, KEYS_CTRL);
+    expect_key(0x1d, KEYS_CTRL);
+    expect_key(17, KEYS_CTRL | KEYS_ALT);
+    expect_key(K_CTRL_SPACE, KEYS_CTRL);
+    expect_key('3', KEYS_CTRL | KEYS_SHIFT);
+    /* modifyOtherKeys: the same mapping */
+    expect_key(27, KEYS_CTRL);
+    expect_key(0x1c, KEYS_CTRL);
+    expect_key(17, KEYS_CTRL | KEYS_ALT);
+    expect_key(K_CTRL_0 + 3, KEYS_CTRL);
+    /* Legacy Ctrl+\ ] ^ _ bytes, and Alt+Ctrl+\ (ESC 0x1c) */
+    expect_key(0x1c, KEYS_CTRL);
+    expect_key(0x1d, KEYS_CTRL);
+    expect_key(0x1e, KEYS_CTRL);
+    expect_key(0x1f, KEYS_CTRL);
+    expect_key(0x1c, KEYS_CTRL | KEYS_ALT);
+    assert(tty_backend_next_key() == 0);
+
+    tty_backend_close();
+    close_pipes(in_p, out_p);
+    printf("PASS Ctrl+[ is Esc and Ctrl+\\ ] ^ _ and Ctrl+Alt+letter are control characters in CSI u, modifyOtherKeys and legacy bytes\n");
+}
+
+static void test_osc52_cut(void)
+{
+    int in_p[2], out_p[2];
+    static char big[TTY_OSC52_MAX_BYTES + 16];
+    static char out[TTY_OSC52_MAX_BYTES * 2];
+
+    make_pipes(in_p, out_p);
+    assert(fcntl(out_p[1], F_SETPIPE_SZ, 1 << 18) >= (1 << 18)); /* the whole sequence fits unread */
+    tty_backend_use_fds(in_p[0], out_p[1], 80, 24, 0, 0, TTY_MODE_CELL);
+    assert(tty_backend_open(on_px_resize, on_cell_resize) == 0);
+    drain_fd(out_p[0], out, sizeof out);
+
+    /* 中 is 3 bytes: the 65536-byte limit splits the 21846th, which is left out whole */
+    size_t n = 0;
+    while (n + 3 < sizeof big) {
+        memcpy(big + n, "中", 3);
+        n += 3;
+    }
+    assert(n > TTY_OSC52_MAX_BYTES);
+    assert(tty_backend_clipboard_set(big, n) == 1);
+    size_t got = drain_fd(out_p[0], out, sizeof out);
+    const char *b64 = strstr(out, "\x1b]52;c;");
+    assert(b64 != NULL);
+    b64 += 7;
+    const char *bel = memchr(b64, '\x07', got - (size_t)(b64 - out));
+    assert(bel != NULL);
+    size_t sent = TTY_OSC52_MAX_BYTES / 3 * 3;            /* 65535: whole characters only */
+    assert((size_t)(bel - b64) == sent / 3 * 4);           /* no padding: no partial group */
+    assert(memcmp(bel - 4, "5Lit", 4) == 0);               /* base64 of the last whole 中 */
+
+    /* A text that fits is sent whole */
+    assert(tty_backend_clipboard_set(big, 3000) == 0);
+    drain_fd(out_p[0], out, sizeof out);
+
+    tty_backend_close();
+    assert(tty_backend_clipboard_set("x", 1) == -1); /* no terminal */
+    close_pipes(in_p, out_p);
+    printf("PASS OSC 52 cuts long text at a UTF-8 boundary (1), sends short text whole (0), -1 without a terminal\n");
+}
+
+static void test_maybe_sudo(char *self)
+{
+    int in_p[2], out_p[2], done[2];
+
+    make_pipes(in_p, out_p);
+    tty_backend_use_fds(in_p[0], out_p[1], 80, 24, 0, 0, TTY_MODE_CELL);
+    unsetenv("LOCACHY_BACKEND");
+    setenv("LOCACHY_NO_SUDO", "1", 1);
+    assert(tty_backend_wanted() == 1); /* the terminal backend would draw: only LOCACHY_NO_SUDO stops it */
+    assert(pipe2(done, O_CLOEXEC) == 0);
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char *args[] = { self, "--an-argument", NULL };
+        tty_backend_maybe_sudo(2, args);
+        /* Returned: an exec would have closed this close-on-exec pipe unwritten */
+        _exit(write(done[1], "r", 1) == 1 ? 0 : 2);
+    }
+    close(done[1]);
+    char c = 0;
+    ssize_t r = read(done[0], &c, 1);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(r == 1 && c == 'r' && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(done[0]);
+    close_pipes(in_p, out_p);
+    unsetenv("LOCACHY_NO_SUDO");
+    printf("PASS tty_backend_maybe_sudo returns without exec under LOCACHY_NO_SUDO%s\n",
+           geteuid() == 0 ? " (as root: euid 0 stops it as well)" : "");
+}
+
 static void test_cell_sanitize(void)
 {
     int in_p[2], out_p[2];
@@ -409,19 +601,39 @@ static void test_cell_sanitize(void)
     assert(memchr(out, 0xed, n) == NULL);
     assert(memchr(out, 0xf5, n) == NULL);
     assert(strstr(out, "\xef\xbf\xbd") != NULL);
+    /* The overlong A goes out canonical; a surrogate and a value above U+10FFFF are one U+FFFD each */
+    assert(strstr(out, "dAe\xef\xbf\xbd" "f\xef\xbf\xbd") != NULL);
+    /* An overlong control character (ESC as C0 9B) is still a control: never printed */
+    tty_cell_text(1, 2, "g\xc0\x9bh", 0xFFFFFFu, 0x101820u);
+    tty_cell_flush();
+    n = drain_fd(out_p[0], out, sizeof out);
+    assert(strstr(out, "gh") != NULL && memchr(out, 0xc0, n) == NULL && memchr(out, 0x9b, n) == NULL);
+
+    /* Width from the Unicode table: U+30000 (CJK Extension G) takes two cells, so the
+     * Q two columns on follows it with no cursor move */
+    tty_cell_text(1, 3, "\xf0\xb0\x80\x80", 0xFFFFFFu, 0x101820u);
+    tty_cell_text(3, 3, "Q", 0xFFFFFFu, 0x101820u);
+    tty_cell_flush();
+    drain_fd(out_p[0], out, sizeof out);
+    assert(strstr(out, "\xf0\xb0\x80\x80Q") != NULL);
 
     tty_backend_close();
     close_pipes(in_p, out_p);
-    printf("PASS cell renderer keeps C1 controls and invalid UTF-8 off the terminal\n");
+    printf("PASS cell renderer keeps C1 controls and invalid UTF-8 off the terminal, re-encodes canonically, Unicode widths\n");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argc;
     test_probes();
+    test_truecolor_probe();
     test_kitty_and_sixel_flush();
     test_cell_rendering();
     test_cell_sanitize();
     test_input_clipboard_and_run();
+    test_ctrl_punctuation();
+    test_osc52_cut();
+    test_maybe_sudo(argv[0]);
     tty_backend_reset_fds();
     printf("test-tty-backend: all checks passed.\n");
     return 0;

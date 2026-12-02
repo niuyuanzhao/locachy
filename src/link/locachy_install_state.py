@@ -37,7 +37,7 @@ PACKAGE_INPUTS = ("packages", "link/modules.json", "link/declare-packages", "lin
                   "link/install-pkg-tools", "link/locachy-build", "link/locachy-pkg", "link/locachy-repos",
                   "link/locachy_upstream.py", "link/locachy_transaction.py", "link/locachy_stack.py",
                   "link/local-package-gate", "pkgbuilds", "aur-patches", "make-root.sh")
-SYSTEM_INPUTS = ("base", "init", "progs", "edit", "link", "po", "make.sh", "rc.conf")
+SYSTEM_INPUTS = ("base", "init", "progs", "edit", "link", "po", "make.sh", "tools/base-library.sh", "rc.conf")
 SOURCE_INPUTS = SYSTEM_INPUTS + ("tools", "containers", "pkgbuilds", "aur-patches", "machines", "packages", "make-root.sh")
 BUILD_ENV = ("WITH_IME", "WITH_FEATURES", "WITH_EXTRA_PACKAGES", "WITH_REPOS", "LOCACHY_INSTALLER")
 

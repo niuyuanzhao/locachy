@@ -242,6 +242,62 @@ static void roundtrips(struct edit_session_state *s)
     puts("PASS clean/unclean, named/empty sessions, complete byte-counted recovery, views/font/layout/encoding/EOL, private uid1000 state");
 }
 
+/* One edit window per session: the owner lock conflicts with any other open
+ * of the same lock file (flock belongs to the open file description, so a
+ * second claim in this process conflicts like another window's). */
+static void owners(struct edit_session_state *s)
+{
+    int first = -1, second = 7;
+    CHECK(edit_session_own("owned", &first) == 0 && first >= 0);
+    CHECK(edit_session_own("owned", &second) == EBUSY && second == -1);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        int fd = 7;
+        _exit(edit_session_own("owned", &fd) == EBUSY && fd == -1 ? 0 : 1);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* Another session is independent. */
+    CHECK(edit_session_own(NULL, &second) == 0);
+    edit_session_disown(second);
+    /* The lock file is private, kept, and never a session. */
+    CHECK(edit_session_save("owned", s, 0) == 0);
+    char **names = NULL;
+    size_t count = 0;
+    CHECK(edit_session_list(&names, &count) == 0 && count == 2);
+    CHECK(!strcmp(names[0], "default") && !strcmp(names[1], "owned"));
+    edit_session_list_free(names, count);
+    char lock[4200];
+    snprintf(lock, sizeof lock, "%s/.owned.owner", directory);
+    struct stat st;
+    CHECK(!lstat(lock, &st) && S_ISREG(st.st_mode) && st.st_uid == EDIT_USER && (st.st_mode & 0777) == 0600);
+    edit_session_disown(first);
+    CHECK(edit_session_own("owned", &second) == 0);
+    pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        int fd = 7;
+        _exit(edit_session_own("owned", &fd) == EBUSY && fd == -1 ? 0 : 1);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    edit_session_disown(second);
+    CHECK(!lstat(lock, &st));
+    /* Unsafe names and lock files are refused, never followed. */
+    CHECK(edit_session_own("../owned", &second) == EINVAL && second == -1);
+    CHECK(edit_session_own(".owned", &second) == EINVAL && second == -1);
+    CHECK(!chmod(lock, 0644));
+    CHECK(edit_session_own("owned", &second) == EACCES && second == -1);
+    CHECK(!chmod(lock, 0600));
+    char linked[4200];
+    snprintf(linked, sizeof linked, "%s/.linked.owner", directory);
+    CHECK(!symlink(lock, linked) && !lchown(linked, EDIT_USER, EDIT_USER));
+    CHECK(edit_session_own("linked", &second) == ELOOP && second == -1);
+    CHECK(!unlink(linked));
+    CHECK(edit_session_remove("owned") == 0);
+    puts("PASS one owner per session: a second claim (same process or another) is EBUSY until released; private lock file, kept, never listed");
+}
+
 static JsonObject *first_document(JsonObject *o)
 {
     return json_array_get_object_element(json_object_get_array_member(o, "documents"), 0);
@@ -453,18 +509,24 @@ static void failures(struct edit_session_state *s)
     CHECK(!chown(path, EDIT_USER, EDIT_USER));
     free(path);
     same_checkpoint("default", old, n);
-    file_as_user(1);
-    int locked = open(directory, O_RDONLY | O_DIRECTORY);
-    CHECK(locked >= 0 && flock(locked, LOCK_EX | LOCK_NB) == 0);
-    file_as_user(0);
-    CHECK(edit_session_save(NULL, s, 0) == EWOULDBLOCK);
-    CHECK(edit_session_load(NULL, &loaded) == EWOULDBLOCK);
-    CHECK(edit_session_remove(NULL) == EWOULDBLOCK);
-    CHECK(close(locked) == 0);
-    same_checkpoint("default", old, n);
     s->sidebar_width = oldwidth;
     free(old);
-    puts("PASS uid1000 permissions, unsafe path refusal, EINTR/short writes, directory locking and atomic failure rollback");
+    /* Each checkpoint has its own lock: another session's checkpoint lock and
+     * the directory held by someone else never stop this session's save or
+     * load (no EWOULDBLOCK between windows of different sessions). */
+    char other_lock[sizeof directory + 32];
+    snprintf(other_lock, sizeof other_lock, "%s/.other.json.lock", directory);
+    file_as_user(1);
+    int other = open(other_lock, O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+    int dirlock = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(other >= 0 && flock(other, LOCK_EX | LOCK_NB) == 0);
+    CHECK(dirlock >= 0 && flock(dirlock, LOCK_EX | LOCK_NB) == 0);
+    file_as_user(0);
+    CHECK(edit_session_save(NULL, s, 0) == 0);
+    CHECK(edit_session_load(NULL, &loaded) == 0 && loaded.sidebar_width == oldwidth);
+    edit_session_free(&loaded);
+    CHECK(close(other) == 0 && close(dirlock) == 0);
+    puts("PASS uid1000 permissions, unsafe path refusal, EINTR/short writes, per-session locking and atomic failure rollback");
 }
 
 static void crash(struct edit_session_state *s)
@@ -543,7 +605,6 @@ static void user_home(struct edit_session_state *s)
 
 int main(void)
 {
-    CHECK(getuid() == 0);
     struct passwd *pw = __real_getpwuid(EDIT_USER);
     CHECK(pw);
     /* getpwuid is wrapped only in this test binary: root callers still test
@@ -555,6 +616,7 @@ int main(void)
     CHECK(setenv("HOME", "/root/never-use-edit-session-root-home", 1) == 0);
     struct edit_session_state s = sample();
     roundtrips(&s);
+    owners(&s);
     malformed(&s);
     failures(&s);
     crash(&s);

@@ -1,5 +1,7 @@
 /* labwc-control's part of window requests (window PROGRAM [TARGET]): passed
- * to the seat as process 1 takes them, bounded; without a compositor. */
+ * to the seat as process 1 takes them, bounded; without a compositor. The
+ * startup file is an empty fixture (base/rc.c built with -DRC_CONF ahead of
+ * the base library, tools/test-window-routing.sh): no settings. */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -10,7 +12,6 @@
 #undef main
 void say(const char *fmt, ...) { (void)fmt; }
 double uptime(void) { return 100; }
-int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
 
 static void request(int pair[2], const char *args, const char *reply_start, const char *msg, size_t len)
 {

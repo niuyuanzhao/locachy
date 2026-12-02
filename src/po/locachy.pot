@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 10:00+0800\n"
+"POT-Creation-Date: 2026-12-01 23:56-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -17,6 +17,38 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
+
+#: base/app-state.c
+msgid "closed"
+msgstr ""
+
+#: base/app-state.c
+msgid "opening"
+msgstr ""
+
+#: base/app-state.c base/jobs.c
+msgid "running"
+msgstr ""
+
+#: base/app-state.c base/status.c
+msgid "starting"
+msgstr ""
+
+#: base/app-state.c base/jobs.c progs/packages.c
+msgid "failed"
+msgstr ""
+
+#: base/app-state.c
+msgid "freezing"
+msgstr ""
+
+#: base/app-state.c
+msgid "frozen"
+msgstr ""
+
+#: base/app-state.c base/jobs.c
+msgid "stopping"
+msgstr ""
 
 #: base/backlight.c
 #, c-format
@@ -33,6 +65,18 @@ msgstr ""
 
 #: base/clipboard.c
 msgid "clipboard transfer is not complete"
+msgstr ""
+
+#: base/clipboard.c
+msgid ""
+"the terminal clipboard got only the beginning; the text is too long for the "
+"terminal"
+msgstr ""
+
+#: base/clipboard.c
+msgid ""
+"the terminal clipboard has it, but paste inside this program does not: the "
+"clipboard service did not take it"
 msgstr ""
 
 #: base/clipboard.c
@@ -113,20 +157,8 @@ msgstr ""
 msgid "queued"
 msgstr ""
 
-#: base/jobs.c progs/bar.c progs/home.c progs/packages.c
-msgid "running"
-msgstr ""
-
-#: base/jobs.c progs/home.c
-msgid "stopping"
-msgstr ""
-
 #: base/jobs.c progs/packages.c progs/settings.c
 msgid "done"
-msgstr ""
-
-#: base/jobs.c progs/home.c progs/packages.c
-msgid "failed"
 msgstr ""
 
 #: base/jobs.c
@@ -277,6 +309,11 @@ msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
+msgid "Mic --"
+msgstr ""
+
+#. TRANSLATORS: status bar: keep short.
+#: base/status.c
 #, c-format
 msgid "Vol: MUTE(%d%%)"
 msgstr ""
@@ -335,10 +372,6 @@ msgstr ""
 msgid "BT off"
 msgstr ""
 
-#: base/status.c progs/bar.c progs/home.c
-msgid "starting"
-msgstr ""
-
 #: base/status.c
 msgid "BT: off"
 msgstr ""
@@ -389,8 +422,22 @@ msgstr ""
 msgid "enabled"
 msgstr ""
 
+#. TRANSLATORS: status bar: keep short.
+#: base/status.c
+msgid "BT --"
+msgstr ""
+
+#: base/status.c
+msgid "BT: --"
+msgstr ""
+
 #: base/status.c
 msgid "IME"
+msgstr ""
+
+#: base/textsel.c progs/view.c
+#, c-format
+msgid "Partly copied: %s"
 msgstr ""
 
 #: base/textsel.c
@@ -409,6 +456,199 @@ msgid "Copied %d line: %.*s ..."
 msgid_plural "Copied %d lines: %.*s ..."
 msgstr[0] ""
 msgstr[1] ""
+
+#: base/ui-form.c progs/view.c
+msgid "Back"
+msgstr ""
+
+#: base/ui-form.c
+msgid "Enter: confirm   Esc: cancel"
+msgstr ""
+
+#: base/ui-form.c
+msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
+msgstr ""
+
+#: base/ui-form.c
+msgid "No"
+msgstr ""
+
+#: base/ui-form.c
+msgid "Yes"
+msgstr ""
+
+#: base/ui-form.c progs/settings.c
+#, c-format
+msgid "Filter: %s_"
+msgstr ""
+
+#: base/ui-form.c
+msgid "Nothing matches."
+msgstr ""
+
+#: base/ui-form.c
+msgid "   (now)"
+msgstr ""
+
+#: base/ui-form.c
+msgid "Up/Down: move   Enter: choose   Esc: back"
+msgstr ""
+
+#: base/ui-form.c progs/edit-actions.inc progs/edit-documents.inc
+#: progs/packages.c progs/shot.c progs/view-pdf-ui.inc
+msgid "Save"
+msgstr ""
+
+#: base/ui-form.c progs/archive.c progs/packages.c progs/settings-compute.inc
+#: progs/settings-vm.inc
+msgid "(none)"
+msgstr ""
+
+#: base/ui-form.c
+msgid "  (fixed)"
+msgstr ""
+
+#: base/ui-form.c progs/settings-compute.inc progs/settings-vm.inc
+#: progs/settings.c
+msgid "ON"
+msgstr ""
+
+#: base/ui-form.c progs/settings-compute.inc progs/settings-vm.inc
+#: progs/settings.c
+msgid "OFF"
+msgstr ""
+
+#: base/ui-form.c progs/settings-vm.inc
+msgid "Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"
+msgstr ""
+
+#: base/ui-form.c progs/edit-actions.inc progs/files.c progs/shot.c
+#: progs/view.c
+msgid "Copy"
+msgstr ""
+
+#: base/ui-form.c
+msgid "Up/Down/PgUp/PgDn   Ctrl+C: copy   Esc: back"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module desktop
+#: po/modules.json.c
+msgid ""
+"Shared Wayland compositor & container display (labwc, Xwayland, gestures, "
+"notifications, screen sharing, file chooser)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module audio
+#: po/modules.json.c
+msgid "Audio server & mixer (PipeWire, WirePlumber, wiremix)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module view
+#: po/modules.json.c
+msgid ""
+"Framebuffer document & image viewer (PDF, EPUB, Markdown, DjVu, PostScript, "
+"WebP/AVIF/JXL)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module view-dvi
+#: po/modules.json.c
+msgid "TeX DVI document support in viewer (texlive-bin, texlive-basic)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module edit
+#: po/modules.json.c
+msgid ""
+"Framebuffer code editor with syntax highlighting & LSP (tree-sitter, PCRE2)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module 7zip
+#: po/modules.json.c
+msgid ""
+"7-Zip for the archive manager: encrypted 7z and RAR, 7z with a password "
+"(7zip)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module cjk-fonts
+#: po/modules.json.c
+msgid "CJK fonts (noto-fonts-cjk)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module bluetooth
+#: po/modules.json.c
+msgid "Bluetooth stack & TUI manager (BlueZ, bluetui)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module extdisplay
+#: po/modules.json.c
+msgid ""
+"Extended display receiver over Thunderbolt/USB4 networking, with automatic "
+"discovery and FFmpeg decoding"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module fwupd
+#: po/modules.json.c
+msgid "LVFS device firmware update daemon (fwupd)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module flashrom
+#: po/modules.json.c
+msgid "SPI flash chip programmer (flashrom)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module fprintd
+#: po/modules.json.c
+msgid "Fingerprint reader unlock (fprintd)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module howdy
+#: po/modules.json.c
+msgid "Infrared face recognition unlock (howdy)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module tailscale
+#: po/modules.json.c
+msgid "Tailscale mesh VPN"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module clash
+#: po/modules.json.c
+msgid "Clash TUN/HTTP proxy (mihomo)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module tor
+#: po/modules.json.c
+msgid "Full-system Tor anonymity layer (tor, lyrebird-proxy)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module rclone
+#: po/modules.json.c
+msgid "Cloud drive mounts under ~/Drives (rclone, fuse3)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module ime
+#: po/modules.json.c
+msgid "Input method: English completion (librime, words)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module ime-zh
+#: po/modules.json.c
+msgid "Chinese Pinyin input (rime-frost), with CJK fonts"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module winmaint
+#: po/modules.json.c
+msgid ""
+"Maintenance Windows tail partition and in-OS QEMU/KVM runner (qemu-desktop, "
+"edk2-ovmf, swtpm, virtiofsd, passt, mtools, dosfstools), virtio-win drivers "
+"for Windows guests (virtio-win)"
+msgstr ""
+
+#. TRANSLATORS: link/modules.json, module compute
+#: po/modules.json.c
+msgid ""
+"Headless compute node with rootless system containers (Podman, crun), micro-"
+"VMs (qemu-base, virtiofsd) and YAML CDI GPU specs (python-yaml)"
+msgstr ""
 
 #: progs/archive-proto.h
 msgid "Tar archive (gzip-compressed)"
@@ -456,6 +696,12 @@ msgstr ""
 
 #: progs/archive.c
 msgid "archive"
+msgstr ""
+
+#. TRANSLATORS: %s is a size, such as "3.2 MiB"; "so far" means until now.
+#: progs/archive.c
+#, c-format
+msgid "%s so far"
 msgstr ""
 
 #. TRANSLATORS: Esc is the key; keep it.
@@ -650,6 +896,17 @@ msgstr ""
 msgid "no password: not opened."
 msgstr ""
 
+#: progs/archive.c
+msgid "Opened with warnings."
+msgstr ""
+
+#: progs/archive.c
+#, c-format
+msgid "Opened with %d warning."
+msgid_plural "Opened with %d warnings."
+msgstr[0] ""
+msgstr[1] ""
+
 #: progs/archive.c progs/edit-documents.inc progs/files.c progs/home.c
 msgid "Open"
 msgstr ""
@@ -771,6 +1028,10 @@ msgstr ""
 msgid "It could not be extracted."
 msgstr ""
 
+#: progs/archive.c
+msgid "Extracted with warnings."
+msgstr ""
+
 #. TRANSLATORS: o is the key; keep it.
 #: progs/archive.c
 #, c-format
@@ -792,7 +1053,8 @@ msgstr ""
 msgid "Open request accepted for %s."
 msgstr ""
 
-#: progs/archive.c progs/edit-filesearch-ui.inc progs/packages.c progs/shot.c
+#: progs/archive.c progs/edit-filesearch-ui.inc progs/packages.c
+#: progs/settings-compute.inc progs/shot.c
 msgid "Cancel"
 msgstr ""
 
@@ -848,6 +1110,13 @@ msgstr ""
 
 #: progs/archive.c
 #, c-format
+msgid "Extracted to %s (%d warning)."
+msgid_plural "Extracted to %s (%d warnings)."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/archive.c
+#, c-format
 msgid "Extracted to %s."
 msgstr ""
 
@@ -881,10 +1150,6 @@ msgstr ""
 
 #: progs/archive.c
 msgid "Compression level:"
-msgstr ""
-
-#: progs/archive.c progs/packages.c progs/settings-vm.inc
-msgid "(none)"
 msgstr ""
 
 #: progs/archive.c progs/lock.c
@@ -945,6 +1210,10 @@ msgid "Compressing into %s..."
 msgstr ""
 
 #: progs/archive.c
+msgid "Archive made with warnings."
+msgstr ""
+
+#: progs/archive.c
 msgid "The archive could not be made."
 msgstr ""
 
@@ -982,6 +1251,17 @@ msgid "Adding %s..."
 msgstr ""
 
 #: progs/archive.c
+msgid "Added with warnings."
+msgstr ""
+
+#: progs/archive.c
+#, c-format
+msgid "%s added (%d warning)."
+msgid_plural "%s added (%d warnings)."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/archive.c
 #, c-format
 msgid "%s added."
 msgstr ""
@@ -1002,6 +1282,17 @@ msgid "Removing..."
 msgstr ""
 
 #: progs/archive.c
+msgid "Removed with warnings."
+msgstr ""
+
+#: progs/archive.c
+#, c-format
+msgid "Removed with %d warning."
+msgid_plural "Removed with %d warnings."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/archive.c
 #, c-format
 msgid "%d entry removed."
 msgid_plural "%d entries removed."
@@ -1015,6 +1306,17 @@ msgstr ""
 #: progs/archive.c
 msgid "Testing the archive..."
 msgstr ""
+
+#: progs/archive.c
+msgid "The archive passed the integrity test with warnings."
+msgstr ""
+
+#: progs/archive.c
+#, c-format
+msgid "Integrity test finished with %d warning."
+msgid_plural "Integrity test finished with %d warnings."
+msgstr[0] ""
+msgstr[1] ""
 
 #: progs/archive.c
 msgid "The archive passed the integrity test."
@@ -1166,6 +1468,14 @@ msgstr ""
 msgid "Compress"
 msgstr ""
 
+#: progs/auth.h
+msgid "Fingerprint"
+msgstr ""
+
+#: progs/auth.h
+msgid "Face"
+msgstr ""
+
 #: progs/bar.c
 msgid "Its tray item would not show a window."
 msgstr ""
@@ -1297,7 +1607,7 @@ msgstr ""
 msgid "Up/Down: select   Enter: open   F: full screen   Esc: close"
 msgstr ""
 
-#: progs/bar.c progs/home.c progs/packages.c progs/settings-compute.inc
+#: progs/bar.c progs/home.c progs/packages.c
 msgid "Containers"
 msgstr ""
 
@@ -1307,14 +1617,6 @@ msgstr ""
 
 #: progs/bar.c progs/home.c
 msgid "System and hardware"
-msgstr ""
-
-#: progs/bar.c progs/home.c progs/packages.c
-msgid "frozen"
-msgstr ""
-
-#: progs/bar.c progs/home.c progs/packages.c
-msgid "closed"
 msgstr ""
 
 #: progs/bar.c progs/home.c
@@ -1416,11 +1718,6 @@ msgstr ""
 msgid "Open..."
 msgstr ""
 
-#: progs/edit-actions.inc progs/edit-documents.inc progs/packages.c
-#: progs/shot.c progs/view-pdf-ui.inc
-msgid "Save"
-msgstr ""
-
 #: progs/edit-actions.inc progs/view-pdf-ui.inc
 msgid "Save As..."
 msgstr ""
@@ -1451,10 +1748,6 @@ msgstr ""
 
 #: progs/edit-actions.inc progs/files.c
 msgid "Cut"
-msgstr ""
-
-#: progs/edit-actions.inc progs/files.c progs/shot.c progs/view.c
-msgid "Copy"
 msgstr ""
 
 #: progs/edit-actions.inc progs/files.c
@@ -1842,7 +2135,17 @@ msgid "Not enough memory for open-document snapshots."
 msgstr ""
 
 #: progs/edit-filesearch-ui.inc
+#, c-format
+msgid "Search was not started: the current folder cannot be read (%s)."
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
 msgid "There is no current project. Choose Folder or Open Documents."
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+#, c-format
+msgid "Search was not started as directory '%.*s' to search in doesn't exist."
 msgstr ""
 
 #: progs/edit-filesearch-ui.inc
@@ -2116,8 +2419,64 @@ msgid "File or buffer changed since the search; search again"
 msgstr ""
 
 #: progs/edit-language.inc
+msgid "Automatic Completion"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Automatic Signature Help"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Hover Information"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Format on Save"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Diagnostic Notifications"
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "Format on Typing"
+msgstr ""
+
+#: progs/edit-language.inc
 #, c-format
-msgid "Cannot save language settings: %s"
+msgid ""
+"Language catalog %s is not an object with \"languages\" and \"servers\"; no "
+"language server is offered."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Language catalog %s cannot be read (%s); no language server is offered."
+msgstr ""
+
+#: progs/edit-language.inc
+msgid "it is empty"
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid ""
+"%s is not a JSON object; its language settings are not used. Fix or move it."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "%s is not valid JSON; fix or move it; nothing was changed."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "%s: \"%s\" is not a JSON object; fix or move it; nothing was changed."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot save language settings to %s: %s"
 msgstr ""
 
 #: progs/edit-language.inc
@@ -2219,11 +2578,6 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot create %s: it already exists."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
 msgid "Cannot overwrite %s: it is a folder."
 msgstr ""
 
@@ -2234,7 +2588,12 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot overwrite %s: %s."
+msgid "Cannot create %s: it is open with unsaved changes."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot create %s: it already exists."
 msgstr ""
 
 #: progs/edit-language.inc
@@ -2244,7 +2603,7 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot create %s: it is open with unsaved changes."
+msgid "Cannot overwrite %s: %s."
 msgstr ""
 
 #: progs/edit-language.inc
@@ -2259,11 +2618,6 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot rename %s to %s: the target already exists."
-msgstr ""
-
-#: progs/edit-language.inc
-#, c-format
 msgid "Cannot rename onto %s: it is a folder."
 msgstr ""
 
@@ -2274,12 +2628,17 @@ msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
-msgid "Cannot replace %s: %s."
+msgid "Cannot rename %s to %s: the target already exists."
 msgstr ""
 
 #: progs/edit-language.inc
 #, c-format
 msgid "Cannot rename %s to %s: %s."
+msgstr ""
+
+#: progs/edit-language.inc
+#, c-format
+msgid "Cannot replace %s: %s."
 msgstr ""
 
 #: progs/edit-language.inc
@@ -2587,30 +2946,6 @@ msgid "Switch Source / Header"
 msgstr ""
 
 #: progs/edit-language.inc
-msgid "Automatic Completion"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Automatic Signature Help"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Diagnostic Notifications"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Format on Save"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Format on Typing"
-msgstr ""
-
-#: progs/edit-language.inc
-msgid "Hover Information"
-msgstr ""
-
-#: progs/edit-language.inc
 msgid "Language Server"
 msgstr ""
 
@@ -2755,11 +3090,11 @@ msgid "Language server shutting down"
 msgstr ""
 
 #: progs/edit-lsp.c
-msgid "Language server initialization timed out"
+msgid "Language server request timed out"
 msgstr ""
 
 #: progs/edit-lsp.c
-msgid "Language server request timed out"
+msgid "Language server initialization timed out"
 msgstr ""
 
 #: progs/edit-lsp.c
@@ -2784,6 +3119,30 @@ msgstr ""
 
 #: progs/edit-lsp.c
 msgid "Language server stdout closed"
+msgstr ""
+
+#: progs/edit-quickopen.inc
+msgid "Quick Open: not enough memory to list the project's files."
+msgstr ""
+
+#: progs/edit-quickopen.inc
+#, c-format
+msgid "Quick Open lists the first %d files only."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+#, c-format
+msgid ""
+"Could not claim session '%s' for this window: %s.\n"
+"The existing checkpoint has been kept. Use another session name to continue "
+"without replacing it."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+#, c-format
+msgid ""
+"Session '%s' is open in another edit window.\n"
+"Close it there or choose another session. Nothing in this window was changed."
 msgstr ""
 
 #. TRANSLATORS: %1$s is the document's path or "Untitled", %2$s is the session name.
@@ -2827,6 +3186,14 @@ msgid ""
 "Could not read selected session '%s': %s.\n"
 "The existing checkpoint has been kept. Use another session name to continue "
 "without replacing it."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+#, c-format
+msgid ""
+"Session '%s' is open in another edit window.\n"
+"This window does not record a session; close the other window or switch to "
+"another session."
 msgstr ""
 
 #: progs/edit-session-ui.inc
@@ -2912,7 +3279,7 @@ msgstr ""
 #: progs/edit-session-ui.inc
 #, c-format
 msgid ""
-"Could not create session '%s': %s.\n"
+"Could not remember selected session '%s': %s.\n"
 "The existing checkpoint has been kept. Use another session name to continue "
 "without replacing it."
 msgstr ""
@@ -2920,7 +3287,7 @@ msgstr ""
 #: progs/edit-session-ui.inc
 #, c-format
 msgid ""
-"Could not remember selected session '%s': %s.\n"
+"Could not create session '%s': %s.\n"
 "The existing checkpoint has been kept. Use another session name to continue "
 "without replacing it."
 msgstr ""
@@ -2933,6 +3300,13 @@ msgstr ""
 msgid ""
 "The previous recovery is protected. Use Save Session As to preserve current "
 "work first."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+msgid ""
+"This window does not record a session, so its unsaved changes would be "
+"lost.\n"
+"Use Save Session As to keep them in a new session first."
 msgstr ""
 
 #: progs/edit-session-ui.inc
@@ -2966,6 +3340,13 @@ msgstr ""
 
 #: progs/edit-session-ui.inc
 msgid "The active session cannot be deleted. Switch to another session first."
+msgstr ""
+
+#: progs/edit-session-ui.inc
+#, c-format
+msgid ""
+"Session '%s' is open in another edit window and cannot be deleted.\n"
+"Close that window first."
 msgstr ""
 
 #: progs/edit-session-ui.inc
@@ -3281,6 +3662,10 @@ msgid "Invalid regular expression: %.120s"
 msgstr ""
 
 #: progs/edit.c
+msgid "Replace failed: not enough memory. No text was changed."
+msgstr ""
+
+#: progs/edit.c
 msgid "Search wrapped"
 msgstr ""
 
@@ -3290,6 +3675,10 @@ msgid "%zu match found"
 msgid_plural "%zu matches found"
 msgstr[0] ""
 msgstr[1] ""
+
+#: progs/edit.c
+msgid "Replace All failed: not enough memory. No text was changed."
+msgstr ""
 
 #: progs/edit.c
 #, c-format
@@ -3607,10 +3996,6 @@ msgid "Edit keys"
 msgstr ""
 
 #: progs/extdisplay-setup.c
-msgid "The broker ended the pairing."
-msgstr ""
-
-#: progs/extdisplay-setup.c
 msgid "The sender failed the handshake. Check the code and try again."
 msgstr ""
 
@@ -3634,12 +4019,8 @@ msgstr ""
 msgid "The connection ended, or the broker failed."
 msgstr ""
 
-#: progs/extdisplay.c
-msgid "Unavailable"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Waiting for the sender."
+#: progs/extdisplay-setup.c
+msgid "The broker ended the pairing."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -3647,11 +4028,25 @@ msgid "Disconnected"
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "The decoder channel ended."
+msgstr ""
+
+#: progs/extdisplay.c
 msgid "Remote input could not be released in time; the stream was closed."
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "The decoder channel ended."
+msgid "Unavailable"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"GPU hardware decoding is selected, but VA-API decodes neither H.264 nor HEVC "
+"here. Choose auto or CPU in Settings, Input & Output."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "The decoder offers no video codec."
 msgstr ""
 
 #: progs/extdisplay.c
@@ -3679,6 +4074,20 @@ msgid "The sender handshake or the stream failed."
 msgstr ""
 
 #: progs/extdisplay.c
+msgid "Connecting"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Waiting for the sender."
+msgstr ""
+
+#: progs/extdisplay.c
+msgid ""
+"GPU hardware decoding is selected, but no GPU render node can be opened. "
+"Choose auto or CPU in Settings, Input & Output."
+msgstr ""
+
+#: progs/extdisplay.c
 msgid "No session control channel."
 msgstr ""
 
@@ -3692,10 +4101,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "The decoder worker could not be started."
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Connecting"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4361,8 +4766,14 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: progs/files.c
+msgid "No terminal is configured (program_term in rc.conf)."
+msgstr ""
+
+#: progs/files.c
 #, c-format
-msgid "Opened with %s in a window."
+msgid ""
+"Opened with %s in a window (a window cannot take a folder: it starts in "
+"home)."
 msgstr ""
 
 #. TRANSLATORS: first %s is a program's name, second %s why it did not open.
@@ -4524,6 +4935,87 @@ msgstr ""
 msgid "-> move"
 msgstr ""
 
+#: progs/files.c
+msgid ".: hidden"
+msgstr ""
+
+#: progs/files.c
+msgid "/: filter"
+msgstr ""
+
+#: progs/files.c
+msgid "s: sort"
+msgstr ""
+
+#: progs/files.c
+msgid "Esc: back, nothing chosen"
+msgstr ""
+
+#: progs/files.c
+msgid "Del: delete permanently"
+msgstr ""
+
+#: progs/files.c
+msgid "r: restore"
+msgstr ""
+
+#: progs/files.c
+msgid "Ctrl+Z: undo"
+msgstr ""
+
+#: progs/files.c
+msgid "e: empty Trash"
+msgstr ""
+
+#: progs/files.c
+msgid "i: properties"
+msgstr ""
+
+#: progs/files.c
+msgid "o: open with"
+msgstr ""
+
+#. TRANSLATORS: Ctrl+C is a key name; keep it.
+#: progs/files.c progs/home.c progs/installer.c progs/packages.c
+msgid "Ctrl+C: copy"
+msgstr ""
+
+#: progs/files.c
+msgid "Ctrl+X: cut"
+msgstr ""
+
+#: progs/files.c
+msgid "Ctrl+V: paste"
+msgstr ""
+
+#: progs/files.c
+msgid "Del: trash"
+msgstr ""
+
+#: progs/files.c
+msgid "F2: rename"
+msgstr ""
+
+#: progs/files.c
+msgid "Ctrl+Shift+N: new folder"
+msgstr ""
+
+#: progs/files.c
+msgid "F3: split"
+msgstr ""
+
+#: progs/files.c
+msgid "i: props"
+msgstr ""
+
+#: progs/files.c
+msgid "w: wallpaper"
+msgstr ""
+
+#: progs/files.c
+msgid "e: eject"
+msgstr ""
+
 #. TRANSLATORS: the part before the colon is a key; keep it and ": ".
 #. The buttons send the keys they name: Ctrl+Q with its modifier, as
 #. * packages' does. There is no quit button while it installs (refused).
@@ -4531,32 +5023,10 @@ msgstr ""
 msgid "Enter: choose"
 msgstr ""
 
-#. TRANSLATORS: o and Enter are keys; keep them.
 #: progs/files.c
 msgid "o: choose this folder"
 msgstr ""
 
-#. TRANSLATORS: / is the key; keep it.
-#: progs/files.c
-msgid "/: filter"
-msgstr ""
-
-#. TRANSLATORS: . is the key; keep it.
-#: progs/files.c
-msgid ".: hidden"
-msgstr ""
-
-#. TRANSLATORS: s is the key; keep it.
-#: progs/files.c
-msgid "s: sort"
-msgstr ""
-
-#. TRANSLATORS: Esc is the key; keep it.
-#: progs/files.c
-msgid "Esc: back, nothing chosen"
-msgstr ""
-
-#. TRANSLATORS: Enter and Tab are keys; keep them.
 #: progs/files.c
 msgid "Enter or a double click: go in   Tab: places"
 msgstr ""
@@ -4565,68 +5035,6 @@ msgstr ""
 msgid "a double click: choose (a folder: go in)   Tab: places"
 msgstr ""
 
-#. TRANSLATORS: r is the key; keep it.
-#: progs/files.c
-msgid "r: restore"
-msgstr ""
-
-#. TRANSLATORS: Del is the Delete key; keep it.
-#: progs/files.c
-msgid "Del: delete permanently"
-msgstr ""
-
-#. TRANSLATORS: e is the key; keep it.
-#: progs/files.c
-msgid "e: empty Trash"
-msgstr ""
-
-#. TRANSLATORS: Ctrl+Z is the key; keep it.
-#: progs/files.c
-msgid "Ctrl+Z: undo"
-msgstr ""
-
-#. TRANSLATORS: i is the key; keep it.
-#: progs/files.c
-msgid "i: properties"
-msgstr ""
-
-#. TRANSLATORS: o is the key; keep it.
-#: progs/files.c
-msgid "o: open with"
-msgstr ""
-
-#. TRANSLATORS: Ctrl+C is the key; keep it.
-#. TRANSLATORS: Ctrl+C is a key name; keep it.
-#: progs/files.c progs/home.c progs/installer.c progs/packages.c
-msgid "Ctrl+C: copy"
-msgstr ""
-
-#. TRANSLATORS: Ctrl+X is the key; keep it.
-#: progs/files.c
-msgid "Ctrl+X: cut"
-msgstr ""
-
-#. TRANSLATORS: Ctrl+V is the key; keep it.
-#: progs/files.c
-msgid "Ctrl+V: paste"
-msgstr ""
-
-#. TRANSLATORS: F2 is the key; keep it.
-#: progs/files.c
-msgid "F2: rename"
-msgstr ""
-
-#. TRANSLATORS: Del is the Delete key; keep it.
-#: progs/files.c
-msgid "Del: trash"
-msgstr ""
-
-#. TRANSLATORS: Ctrl+Shift+N is the key; keep it.
-#: progs/files.c
-msgid "Ctrl+Shift+N: new folder"
-msgstr ""
-
-#. TRANSLATORS: Esc and Ctrl+Q are keys; keep them.
 #. TRANSLATORS: Ctrl+Q and F1 are key names; keep them.
 #: progs/files.c progs/firmware.c progs/installer.c progs/packages.c
 msgid "Ctrl+Q: quit"
@@ -4635,26 +5043,6 @@ msgstr ""
 #. TRANSLATORS: Esc is the Esc key; keep it.
 #: progs/files.c progs/home.c progs/packages.c progs/settings.c
 msgid "Esc: back"
-msgstr ""
-
-#. TRANSLATORS: i is the key; keep it.
-#: progs/files.c
-msgid "i: props"
-msgstr ""
-
-#. TRANSLATORS: F3 is the key; keep it.
-#: progs/files.c
-msgid "F3: split"
-msgstr ""
-
-#. TRANSLATORS: w is the key; keep it.
-#: progs/files.c
-msgid "w: wallpaper"
-msgstr ""
-
-#. TRANSLATORS: e is the key; keep it.
-#: progs/files.c
-msgid "e: eject"
 msgstr ""
 
 #: progs/files.c
@@ -4688,6 +5076,11 @@ msgstr ""
 
 #: progs/files.c
 msgid "Folder Properties"
+msgstr ""
+
+#: progs/files.c
+#, c-format
+msgid "%s free of %s"
 msgstr ""
 
 #: progs/files.c
@@ -4736,11 +5129,6 @@ msgstr ""
 
 #: progs/files.c
 msgid "Permissions:"
-msgstr ""
-
-#: progs/files.c
-#, c-format
-msgid "%s%s free of %s"
 msgstr ""
 
 #: progs/files.c
@@ -4867,6 +5255,11 @@ msgstr ""
 
 #: progs/files.c
 msgid "Folders are browsed here in a window."
+msgstr ""
+
+#: progs/files.c
+#, c-format
+msgid "Opened with %s in a window."
 msgstr ""
 
 #: progs/files.c
@@ -5334,12 +5727,36 @@ msgstr ""
 msgid "e ejects a drive in Drives (or empties the Trash)."
 msgstr ""
 
-#: progs/firmware.c
-msgid "full chip"
+#: progs/firmware.c progs/settings-power.inc
+msgid "Device"
+msgstr ""
+
+#: progs/firmware.c progs/settings-hwinfo.inc
+msgid "Vendor"
 msgstr ""
 
 #: progs/firmware.c
-msgid "IFD: fd + gbe + bios (skip locked ME)"
+msgid "Status"
+msgstr ""
+
+#: progs/firmware.c progs/packages.c progs/view.c
+msgid "Version"
+msgstr ""
+
+#: progs/firmware.c
+msgid "BIOS Setting"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Current Value"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Allowed Values"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Failed to probe SPI programmers."
 msgstr ""
 
 #: progs/firmware.c
@@ -5352,6 +5769,29 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "IFD: Ethernet NVM (gbe) only"
+msgstr ""
+
+#: progs/firmware.c
+msgid "IFD: Management Engine (me) only"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Full chip"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "IFD: %.60s (all readable)"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "IFD: %.48s region only"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "custom: %.63s"
 msgstr ""
 
 #: progs/firmware.c
@@ -5467,8 +5907,29 @@ msgstr ""
 msgid "no job yet"
 msgstr ""
 
-#: progs/firmware.c progs/installer.c progs/packages.c
-msgid "F1: help"
+#: progs/firmware.c
+msgid " [USB connected]"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Failed to probe SPI programmers (press c for custom -p)"
+msgstr ""
+
+#: progs/firmware.c
+msgid "none detected (press c for custom -p)"
+msgstr ""
+
+#: progs/firmware.c
+msgid "auto-detect (Enter to specify)"
+msgstr ""
+
+#: progs/firmware.c
+msgid "   IFD readable: "
+msgstr ""
+
+#. TRANSLATORS: p is the key; keep it.
+#: progs/firmware.c
+msgid "not probed yet (press p to probe)"
 msgstr ""
 
 #: progs/firmware.c
@@ -5487,30 +5948,18 @@ msgstr ""
 msgid "SPI Flash (flashrom)"
 msgstr ""
 
-#: progs/firmware.c progs/settings-power.inc
-msgid "Device"
-msgstr ""
-
-#: progs/firmware.c progs/settings-hwinfo.inc
-msgid "Vendor"
-msgstr ""
-
-#: progs/firmware.c progs/packages.c progs/view.c
-msgid "Version"
-msgstr ""
-
-#: progs/firmware.c
-msgid "Status"
-msgstr ""
-
-#. TRANSLATORS: P is the key; keep it.
+#. TRANSLATORS: %s is fwupd's or the helper's reason; P and r are keys, keep them.
 #: progs/firmware.c
 msgid "fwupd is not installed. Press P to install fwupd with locachy-pkg."
 msgstr ""
 
-#. TRANSLATORS: r is the key; keep it.
 #: progs/firmware.c
 msgid "No updatable devices reported yet (press r to refresh LVFS metadata)."
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "fwupd failed: %s"
 msgstr ""
 
 #: progs/firmware.c
@@ -5518,22 +5967,21 @@ msgstr ""
 msgid " Releases for %.50s (current %s) — Esc: back "
 msgstr ""
 
-#. TRANSLATORS: r is the key; keep it.
+#. TRANSLATORS: %s is fwupd's reason; r is the key, keep it.
+#: progs/firmware.c
+#, c-format
+msgid "Releases not read: %s (refresh metadata with r)"
+msgstr ""
+
 #: progs/firmware.c
 msgid ""
 "No LVFS releases listed for this device (refresh metadata with r first)."
 msgstr ""
 
+#. TRANSLATORS: %s is the reason.
 #: progs/firmware.c
-msgid "BIOS Setting"
-msgstr ""
-
-#: progs/firmware.c
-msgid "Current Value"
-msgstr ""
-
-#: progs/firmware.c
-msgid "Allowed Values"
+#, c-format
+msgid "BIOS settings not read: %s"
 msgstr ""
 
 #: progs/firmware.c
@@ -5546,17 +5994,10 @@ msgid ""
 "writing "
 msgstr ""
 
+#. TRANSLATORS: P is the key; keep it.
 #: progs/firmware.c
 msgid ""
 "flashrom is not installed. Press P to install flashrom with locachy-pkg."
-msgstr ""
-
-#: progs/firmware.c
-msgid "Programmer (-p)"
-msgstr ""
-
-#: progs/firmware.c
-msgid " [USB connected]"
 msgstr ""
 
 #: progs/firmware.c
@@ -5564,7 +6005,7 @@ msgid "Chip model (-c)"
 msgstr ""
 
 #: progs/firmware.c
-msgid "auto-detect (Enter to specify)"
+msgid "Programmer (-p)"
 msgstr ""
 
 #: progs/firmware.c
@@ -5572,34 +6013,19 @@ msgid "Target region"
 msgstr ""
 
 #: progs/firmware.c
-msgid "Last probed chip"
-msgstr ""
-
-#: progs/firmware.c
-msgid "   IFD readable: "
-msgstr ""
-
-#. TRANSLATORS: p is the key; keep it.
-#: progs/firmware.c
-msgid "not probed yet (press p to probe)"
-msgstr ""
-
-#: progs/firmware.c
 msgid "Backup directory"
 msgstr ""
 
-#. TRANSLATORS: Y and N are the confirmation keys; keep them.
-#: progs/firmware.c progs/home.c progs/rescue.c
-msgid "Y: confirm"
+#: progs/firmware.c
+msgid "Last probed chip"
 msgstr ""
 
 #: progs/firmware.c progs/home.c progs/rescue.c
 msgid "N: cancel"
 msgstr ""
 
-#. TRANSLATORS: N, Esc and Enter are key names; keep them.
-#: progs/firmware.c
-msgid "Flashing firmware is irreversible; N, Esc or Enter cancels."
+#: progs/firmware.c progs/home.c progs/rescue.c
+msgid "Y: confirm"
 msgstr ""
 
 #: progs/firmware.c
@@ -5607,19 +6033,11 @@ msgid "Enter: install release"
 msgstr ""
 
 #: progs/firmware.c
-msgid "l: output"
-msgstr ""
-
-#: progs/firmware.c
 msgid "Esc: back to devices"
 msgstr ""
 
 #: progs/firmware.c
-msgid "Tab: switch page   Up/Down: select release"
-msgstr ""
-
-#: progs/firmware.c
-msgid "P: install fwupd"
+msgid "l: output"
 msgstr ""
 
 #: progs/firmware.c
@@ -5639,15 +6057,15 @@ msgid "i: install .cab"
 msgstr ""
 
 #: progs/firmware.c
-msgid "v: verify"
-msgstr ""
-
-#: progs/firmware.c
 msgid "k: unlock"
 msgstr ""
 
 #: progs/firmware.c
-msgid "Tab: BIOS Settings / SPI Flash"
+msgid "v: verify"
+msgstr ""
+
+#: progs/firmware.c
+msgid "P: install fwupd"
 msgstr ""
 
 #: progs/firmware.c
@@ -5659,11 +6077,7 @@ msgid "r: reload"
 msgstr ""
 
 #: progs/firmware.c
-msgid "Left/Right: cycle option   Tab: switch page"
-msgstr ""
-
-#: progs/firmware.c
-msgid "P: install flashrom"
+msgid "b: 3x backup"
 msgstr ""
 
 #: progs/firmware.c
@@ -5671,15 +6085,7 @@ msgid "p: probe chip"
 msgstr ""
 
 #: progs/firmware.c
-msgid "b: 3x backup"
-msgstr ""
-
-#: progs/firmware.c
 msgid "v: verify file"
-msgstr ""
-
-#: progs/firmware.c
-msgid "w: write image"
 msgstr ""
 
 #: progs/firmware.c
@@ -5687,7 +6093,36 @@ msgid "c: custom -p"
 msgstr ""
 
 #: progs/firmware.c
+msgid "w: write image"
+msgstr ""
+
+#: progs/firmware.c
+msgid "P: install flashrom"
+msgstr ""
+
+#. TRANSLATORS: N, Esc and Enter are key names; keep them.
+#: progs/firmware.c
+msgid "Flashing firmware is irreversible; N, Esc or Enter cancels."
+msgstr ""
+
+#: progs/firmware.c
+msgid "Tab: switch page   Up/Down: select release"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Tab: BIOS Settings / SPI Flash"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Left/Right: cycle option   Tab: switch page"
+msgstr ""
+
+#: progs/firmware.c
 msgid "Left/Right/Enter: configure programmer & region   Tab: switch page"
+msgstr ""
+
+#: progs/firmware.c progs/installer.c progs/packages.c
+msgid "F1: help"
 msgstr ""
 
 #: progs/firmware.c
@@ -5699,9 +6134,10 @@ msgstr ""
 msgid "BIOS setting updated."
 msgstr ""
 
+#. TRANSLATORS: the first %s is a firmware setting's name, the second the reason.
 #: progs/firmware.c
 #, c-format
-msgid "Could not change %s."
+msgid "Could not change %s: %s"
 msgstr ""
 
 #: progs/firmware.c
@@ -5725,20 +6161,16 @@ msgid "SPI write & verify"
 msgstr ""
 
 #: progs/firmware.c
-msgid ""
-"Tab switches between fwupd Devices, BIOS Settings and SPI Flash (flashrom)."
-msgstr ""
-
-#: progs/firmware.c
-msgid "Firmware keys"
-msgstr ""
-
-#: progs/firmware.c
 msgid "Install fwupd"
 msgstr ""
 
 #: progs/firmware.c
 msgid "Refresh LVFS metadata"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Y/N: %s %.60s to version %s?"
 msgstr ""
 
 #: progs/firmware.c
@@ -5764,15 +6196,6 @@ msgid "Y/N: Unlock device %.80s for firmware updates?"
 msgstr ""
 
 #: progs/firmware.c
-#, c-format
-msgid "Y/N: %s %.60s to version %s?"
-msgstr ""
-
-#: progs/firmware.c
-msgid "BIOS settings reloaded."
-msgstr ""
-
-#: progs/firmware.c
 msgid "Install flashrom"
 msgstr ""
 
@@ -5782,6 +6205,10 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "Chip name (-c, empty for auto):"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Target region(s) (comma-separated, empty for full chip):"
 msgstr ""
 
 #: progs/firmware.c
@@ -5814,16 +6241,23 @@ msgstr ""
 msgid "Y/N: Write %.100s (%lld KiB) to %s [%s]?"
 msgstr ""
 
-#: progs/home.c
-msgid "Container actions stay here; state refreshes every 500 ms."
+#: progs/firmware.c
+msgid ""
+"Tab switches between fwupd Devices, BIOS Settings and SPI Flash (flashrom)."
+msgstr ""
+
+#: progs/firmware.c
+msgid "Firmware keys"
+msgstr ""
+
+#: progs/firmware.c
+msgid "BIOS settings reloaded."
 msgstr ""
 
 #: progs/home.c
-msgid "opening"
-msgstr ""
-
-#: progs/home.c
-msgid "freezing"
+msgid ""
+"Container actions stay here; state refreshes every 500 ms while busy, every "
+"5 s when idle."
 msgstr ""
 
 #: progs/home.c
@@ -6346,8 +6780,7 @@ msgstr ""
 msgid "auto (follow system)"
 msgstr ""
 
-#: progs/installer.c progs/packages.c progs/settings-compute.inc
-#: progs/settings.c
+#: progs/installer.c progs/packages.c progs/settings.c
 msgid "none"
 msgstr ""
 
@@ -6796,8 +7229,9 @@ msgid "Passphrase"
 msgstr ""
 
 #: progs/installer.c
+#, c-format
 msgid ""
-"Typed at every power-on, with the keyboard as here (the US layout). Ten "
+"Typed at every power-on, with the keyboard as here (layout %s). Ten "
 "characters or more."
 msgstr ""
 
@@ -6831,7 +7265,6 @@ msgstr ""
 msgid "Full name"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/installer.c progs/lock.c progs/settings.c
 msgid "Password"
 msgstr ""
@@ -7103,7 +7536,7 @@ msgid ""
 "chroot, locachy-install --help. exit comes back here."
 msgstr ""
 
-#: progs/installer.c
+#: progs/installer.c progs/rescue.c
 msgid "A password is never copied."
 msgstr ""
 
@@ -7601,14 +8034,6 @@ msgid ""
 msgstr ""
 
 #: progs/lock.c
-msgid "Fingerprint"
-msgstr ""
-
-#: progs/lock.c
-msgid "Face"
-msgstr ""
-
-#: progs/lock.c
 msgid "waiting for the system bus"
 msgstr ""
 
@@ -7749,6 +8174,10 @@ msgstr ""
 #: progs/packages.c
 #, c-format
 msgid "local package %.180s"
+msgstr ""
+
+#: progs/packages.c
+msgid "Installed: unknown (locachy-pkg status failed)"
 msgstr ""
 
 #: progs/packages.c
@@ -7948,6 +8377,10 @@ msgid "%d configuration follows its new preset"
 msgid_plural "%d configurations follow their new presets"
 msgstr[0] ""
 msgstr[1] ""
+
+#: progs/packages.c
+msgid "unavailable (locachy-pkg plan failed)"
+msgstr ""
 
 #: progs/packages.c
 msgid "not checked yet"
@@ -8175,6 +8608,10 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: progs/packages.c
+msgid "Could not read host package status (locachy-pkg status failed)."
+msgstr ""
+
+#: progs/packages.c
 msgid "The system is as the manifest says."
 msgstr ""
 
@@ -8276,6 +8713,10 @@ msgid ""
 msgstr ""
 
 #: progs/packages.c
+msgid "Updates: reboot the machine cleanly (waits for any running system job)"
+msgstr ""
+
+#: progs/packages.c
 msgid "Containers: new, build, roll back, remove"
 msgstr ""
 
@@ -8311,6 +8752,10 @@ msgstr ""
 
 #: progs/packages.c
 msgid "packages"
+msgstr ""
+
+#: progs/packages.c
+msgid "plan unavailable (locachy-pkg failed)"
 msgstr ""
 
 #. TRANSLATORS: c is the c key; keep it.
@@ -8356,10 +8801,6 @@ msgid "Arguments"
 msgstr ""
 
 #: progs/packages.c
-msgid "Camera"
-msgstr ""
-
-#: progs/packages.c
 msgid "Command"
 msgstr ""
 
@@ -8371,12 +8812,24 @@ msgstr ""
 msgid "Preset"
 msgstr ""
 
+#: progs/packages.c progs/settings.c
+msgid "Tor"
+msgstr ""
+
 #: progs/packages.c
 msgid "Always"
 msgstr ""
 
 #: progs/packages.c
+msgid "Camera"
+msgstr ""
+
+#: progs/packages.c
 msgid "Directories"
+msgstr ""
+
+#: progs/packages.c
+msgid "Tor port"
 msgstr ""
 
 #: progs/packages.c
@@ -8465,6 +8918,39 @@ msgstr ""
 msgid "Enter: switch"
 msgstr ""
 
+#: progs/packages.c
+msgid "full-system Tor only"
+msgstr ""
+
+#: progs/packages.c
+msgid "full-system Tor, or its own Tor"
+msgstr ""
+
+#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/packages.c
+msgid "Enter: switch; with Tor, it reaches the network only through Tor"
+msgstr ""
+
+#: progs/packages.c
+msgid "Enter: switch; it does not start while full-system Tor is off"
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"Enter: switch; full-system Tor off: its own Tor, without the host Tor "
+"firewall"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "%s (not a port)"
+msgstr ""
+
+#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/packages.c
+msgid "Enter: edit; its own Tor's SOCKS port: 1-65535, not 9050"
+msgstr ""
+
 #. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/packages.c
 msgid ""
@@ -8546,6 +9032,10 @@ msgid "Looking up %s %s in the repositories and the AUR..."
 msgstr ""
 
 #: progs/packages.c
+msgid "Package lookup failed (locachy-pkg info failed)."
+msgstr ""
+
+#: progs/packages.c
 #, c-format
 msgid "Neither the repositories nor the AUR have %s."
 msgstr ""
@@ -8567,6 +9057,10 @@ msgstr ""
 #. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/packages.c
 msgid "Once it is built, Enter here lists what its packages run."
+msgstr ""
+
+#: progs/packages.c
+msgid "Could not list container commands (locachy-pkg commands failed)."
 msgstr ""
 
 #: progs/packages.c
@@ -8654,8 +9148,27 @@ msgid "Home still starts, freezes, resumes and stops its whole process tree."
 msgstr ""
 
 #: progs/packages.c
-#, c-format
-msgid "Allow %s to access your real system?"
+msgid ""
+"While full-system Tor is off, it may run its own Tor, each time only after a "
+"warning you confirm."
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"Its own Tor runs without the host Tor firewall: nothing on the host keeps "
+"the app to Tor then."
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"It is told its own SOCKS port, the form's Tor port, never full-system Tor's "
+"9050."
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"While full-system Tor is on, it uses only full-system Tor, as every app with "
+"Tor does."
 msgstr ""
 
 #. TRANSLATORS: Y, N, Esc and Enter are key names; keep them.
@@ -8692,7 +9205,28 @@ msgstr ""
 
 #: progs/packages.c
 #, c-format
+msgid ""
+"Its own Tor's port %s is not a port: 1-65535, never full-system Tor's 9050."
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "Allow %s to access your real system?"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
 msgid "%s: access not granted; nothing saved or installed."
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "Allow %s to run its own Tor?"
+msgstr ""
+
+#: progs/packages.c
+#, c-format
+msgid "%s: its own Tor not granted; nothing saved or installed."
 msgstr ""
 
 #: progs/packages.c
@@ -8733,6 +9267,12 @@ msgstr[1] ""
 
 #: progs/packages.c
 #, c-format
+msgid ""
+"%s is not a port for its own Tor: 1-65535, never full-system Tor's 9050."
+msgstr ""
+
+#: progs/packages.c
+#, c-format
 msgid "%s: not saved."
 msgstr ""
 
@@ -8753,6 +9293,10 @@ msgstr ""
 #: progs/packages.c
 #, c-format
 msgid "Searching recipes, repositories and the AUR for %s..."
+msgstr ""
+
+#: progs/packages.c
+msgid "Search failed (could not query package catalog)."
 msgstr ""
 
 #: progs/packages.c
@@ -8831,6 +9375,26 @@ msgstr ""
 
 #: progs/packages.c
 msgid "Update LOCachy source and updater now (without host packages)?"
+msgstr ""
+
+#. TRANSLATORS: Home and SSH reach process 1; a window of this program cannot.
+#: progs/packages.c
+msgid "Restart from home or over SSH: this window cannot reach the system."
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"Reboot the machine now? (If a system job is running, init waits for it to "
+"finish.)"
+msgstr ""
+
+#: progs/packages.c
+msgid ""
+"Could not read package status or cached update plan (locachy-pkg failed)."
+msgstr ""
+
+#: progs/packages.c
+msgid "Could not read cached update plan (locachy-pkg plan failed)."
 msgstr ""
 
 #: progs/packages.c
@@ -8966,7 +9530,7 @@ msgid "Target terminal is open. Exit it to return to Rescue."
 msgstr ""
 
 #: progs/rescue.c
-msgid "Input is too long; nothing was added."
+msgid "Enter a standard console or XKB layout name."
 msgstr ""
 
 #: progs/rescue.c
@@ -9133,12 +9697,21 @@ msgid "Filter: %s_   %d matches"
 msgstr ""
 
 #: progs/rescue.c
-msgid "Choose US or Japanese JIS, or type a standard console/XKB layout name."
+msgid ""
+"Keyboard layout (Up/Down/PgUp/PgDn: list; type to filter or enter a layout)"
 msgstr ""
 
 #: progs/rescue.c
 #, c-format
-msgid "Layout: %s_"
+msgid "Filter / layout: %s_   %d matches"
+msgstr ""
+
+#: progs/rescue.c
+msgid "No installed keymap matches; press Enter to try the typed layout name."
+msgstr ""
+
+#: progs/rescue.c
+msgid "  (current)"
 msgstr ""
 
 #: progs/rescue.c
@@ -9257,6 +9830,10 @@ msgid "Rescue"
 msgstr ""
 
 #: progs/rescue.c
+msgid "Input is too long; nothing was added."
+msgstr ""
+
+#: progs/rescue.c
 msgid ""
 "Select status or output text with the pointer; a copies SSH, f copies the "
 "fingerprint."
@@ -9308,10 +9885,6 @@ msgstr ""
 
 #: progs/rescue.c
 msgid "Cancelled; nothing was requested."
-msgstr ""
-
-#: progs/rescue.c
-msgid "Enter a standard console or XKB layout name."
 msgstr ""
 
 #: progs/rescue.c
@@ -9523,6 +10096,21 @@ msgstr ""
 
 #: progs/search.c
 #, c-format
+msgid "%s files · document content off · indexing..."
+msgstr ""
+
+#: progs/search.c
+#, c-format
+msgid "%s files · document content off"
+msgstr ""
+
+#: progs/search.c
+#, c-format
+msgid "%s files · %s docs · document scan paused on low battery"
+msgstr ""
+
+#: progs/search.c
+#, c-format
 msgid "%s files · %s docs · indexing..."
 msgstr ""
 
@@ -9540,8 +10128,10 @@ msgstr[1] ""
 
 #: progs/search.c
 #, c-format
-msgid "Ready · %zu programs · file & document index active"
-msgstr ""
+msgid "%zu program · search service connected"
+msgid_plural "%zu programs · search service connected"
+msgstr[0] ""
+msgstr[1] ""
 
 #: progs/search.c
 msgid "Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"
@@ -9552,27 +10142,63 @@ msgid "Search keys"
 msgstr ""
 
 #: progs/settings-compute.inc
+msgid "Compute storage is not mounted."
+msgstr ""
+
+#: progs/settings-compute.inc progs/settings.c
+msgid "RUNNING"
+msgstr ""
+
+#: progs/settings-compute.inc progs/settings.c
+msgid "status unavailable"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Container '%.40s' status unavailable; press r to refresh."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%d envs (running count unavailable)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%d/%d envs"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "envs:%d/%d"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "locachy-compute failed (exit %d) and gave no reason."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "View / copy message"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Container '%.40s' is running"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Stopping it ends all guest sessions and processes."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "locachy-compute refused this while the container runs:"
+msgstr ""
+
+#: progs/settings-compute.inc
 msgid ""
 "No secondary compute storage volume selected (using root disk /var/lib/"
 "locachy/compute)."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Up/Down/PgUp/PgDn: scroll   c: copy to clipboard   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Up/Down/PgUp/PgDn: scroll   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-hwinfo.inc
-#, c-format
-msgid "Copied %s to clipboard."
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-hwinfo.inc
-#: progs/settings-power.inc
-msgid "Clipboard service is not running."
 msgstr ""
 
 #: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
@@ -9581,11 +10207,21 @@ msgid "%s is not installed."
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Compute Client SSH Config"
+#, c-format
+msgid "SSH config failed: %.200s"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "SSH config"
+#, c-format
+msgid "locachy-compute ssh-config failed (exit %d)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "locachy-compute ssh-config returned no output."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Host and VM SSH Config"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9594,27 +10230,44 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "GPU test (nvidia-smi) succeeded in '%.40s'."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "GPU test failed in '%.40s' (check driver & GPU passthrough)."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Download / Import Base Rootfs Image"
-msgstr ""
-
-#: progs/settings-compute.inc
 msgid ""
-"Native Linux base rootfs (no Docker daemon; downloads over HTTPS + SHA-256 "
-"check)."
+"GPU test succeeded in '%.40s': every CDI device node and mount is there."
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Target storage: %s   (imported images: %d)"
+msgid ""
+"GPU test failed in '%.40s' (exit %d): see its output; check the CDI spec and "
+"the driver."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Failed to fetch Simplestreams catalog (check network or retry with F5)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Catalog returned no matching rootfs images for this architecture."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Catalog error: %.180s  (F5 or Refresh to retry)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid ""
+"Warning: compute storage volume is UNMOUNTED — mount it before downloading."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Imported image count unavailable; catalog: %d"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Target storage: %s   (imported: %d, catalog: %d)"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9622,26 +10275,45 @@ msgid "root disk (/var/lib/locachy/compute)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid ""
-"Warning: compute storage volume is UNMOUNTED — mount it before downloading."
+#, c-format
+msgid "%d version"
+msgid_plural "%d versions"
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%-24.24s  %-12s  newest: %.40s"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid ""
-"Pick an official distribution preset below, or import a custom URL / local "
-"archive."
+msgid "[ Refresh catalog from upstream ]"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "[ Download from custom HTTPS URL (.tar.gz / .tar.xz / .tar.zst)... ]"
+msgid "[ Search all images... ]"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "[ Import from local tarball or directory path... ]"
+msgid "[ Download from custom HTTPS URL... ]"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Up/Down: choose   Enter: download / import   Esc: back"
+msgid "[ Import from local image archive... ]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "  (imported)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Refreshed catalog (%d images)."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Catalog refresh failed: %.160s"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9658,7 +10330,7 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Downloaded and verified image '%.40s'."
+msgid "Downloaded image '%.40s' (catalog SHA-256 checked)."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9667,28 +10339,7 @@ msgid "Image download failed for '%.40s'."
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Image name (e.g. debian-12): "
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "HTTPS rootfs tarball URL (https://...): "
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "URL must start with https://."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Expected SHA-256 (optional, Enter to skip): "
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Downloaded image '%.40s'."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Image name (e.g. ubuntu-custom): "
+msgid "Image name (letters, digits, . _ -): "
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9696,7 +10347,15 @@ msgid "Import cancelled."
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Local rootfs path (directory or .tar/.tar.gz/.tar.zst): "
+msgid "HTTPS rootfs tarball URL (https://...): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Local image archive path: "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "URL must start with https://."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9704,8 +10363,25 @@ msgid "Source path must be an absolute path."
 msgstr ""
 
 #: progs/settings-compute.inc
+msgid "Expected SHA-256 (required): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Expected SHA-256 for image archive (required): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "A trusted SHA-256 is required for a custom image."
+msgstr ""
+
+#: progs/settings-compute.inc
 #, c-format
-msgid "Imported image '%.40s'."
+msgid "Downloaded image '%.40s' (user SHA-256 checked)."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Imported image '%.40s' (user SHA-256 checked)."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9714,48 +10390,56 @@ msgid "Image import failed for '%.40s'."
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Download or import a base image first."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Container Settings: %.40s"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "New Compute Container"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Host GPU: %s   NVIDIA: %s   (devs=%d, libs=%d)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "disabled"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
 msgid ""
-"Editing container settings keeps all installed packages and files in its OS "
-"layer intact."
+"Downloads over HTTPS; catalog images checked against index SHA-256 (custom "
+"images require a SHA-256)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Download / Import Base Rootfs Image: Choose a Distribution"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Type to filter   Up/Down: choose   Enter: open / download / import   F5: "
+"refresh   Esc: back"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Download Base Rootfs Image: All Images"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
+msgid "Download Base Rootfs Image: %.48s Versions"
+msgstr ""
+
+#: progs/settings-compute.inc
 msgid ""
-"Configure one container below: pick image, GPU, network, and mounted storage "
-"volumes, then Save."
+"Type to filter   Up/Down: choose   Enter: download   F5: refresh   Esc: back "
+"to distributions"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid ""
-"Tip: Left/Right toggles options, Enter edits or runs action, d downloads "
-"another image."
+msgid "Removed %.140s from this form."
 msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "This list is full (%d entries)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "unlimited"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%llu core (%s)"
+msgid_plural "%llu cores (%s)"
+msgstr[0] ""
+msgstr[1] ""
 
 #: progs/settings-compute.inc
 #, c-format
@@ -9787,7 +10471,7 @@ msgid "OFF (CPU only)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "ON (NVIDIA devices + libs + nvidia-smi)"
+msgid "ON (the CDI specs' GPU devices)"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9809,22 +10493,35 @@ msgid "Memory limit:       < %s >"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "unlimited"
-msgstr ""
-
-#: progs/settings-compute.inc
 #, c-format
 msgid "CPU limit:          < %s >"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Working directory:  %.100s"
+msgid "Local command working directory: %.100s"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Storage volume:     [%c] %-18.18s -> /volumes/%-18.18s (%s, %s)"
+msgid "Start at boot:      < %s >"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Guest init path:"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Storage volume:     [%c] %-18.18s -> %-24.24s %s (%s, %s)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "read-only"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "read-write"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9836,30 +10533,11 @@ msgid "UNMOUNTED - m: mount"
 msgstr ""
 
 #: progs/settings-compute.inc
-#, c-format
-msgid "Host mount:         %.140s  (Delete: remove)"
+msgid "not listed by storage"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "[ + Add extra host directory mount (host:container:rw)... ]"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "[ Save & Create Container ]"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "[ Save Container Settings ]"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid ""
-"Up/Down: move   Left/Right: change   Enter: edit/save   d: download image   "
-"Esc: cancel"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Removed extra mount (press Save to apply)."
+msgid "[after a stop]"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9879,7 +10557,7 @@ msgid "CPU quota (e.g. '800000 100000', empty = unlimited): "
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Working directory inside container (absolute path): "
+msgid "Working directory for local commands (absolute guest path): "
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9892,15 +10570,8 @@ msgid "Volume '%.32s' is not mounted yet — press m to mount it before saving."
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Maximum extra mounts reached."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Mount spec (/host/path:/container/path[:ro|:rw]): "
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Expected /host/path:/container/path[:ro|:rw]."
+#, c-format
+msgid "Volume '%.32s' becomes %s at %.60s (press Save to apply)."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9909,6 +10580,15 @@ msgstr ""
 
 #: progs/settings-compute.inc
 msgid "Select or download a base rootfs image first."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Guest init must be an absolute path inside the container."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Nothing changed in container '%.40s'."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9927,7 +10607,115 @@ msgid "Save failed: %.140s"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "check storage mount and inputs"
+msgid "Stop, then save"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Blank for an image with its own startup command; a rootfs with no init found "
+"at import needs an absolute guest init path."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Save & Create Container"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Save Container Settings"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Download or import a base image first."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Host mount:         %.140s  (Delete: remove)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "[ + Add extra host directory mount (host:container:rw)... ]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Mount spec (/host/path:/container/path[:ro|:rw], read-only unless :rw): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Expected /host/path:/container/path[:ro|:rw]."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Device:             %.140s  (Delete: remove)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "[ + Add host character device (/dev/host[:/dev/container])... ]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Character device (/dev/host[:/dev/container]; the same path if no container "
+"path): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Expected an absolute device path: /dev/host[:/dev/container]."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Container Settings: %.40s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "New Compute Container"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Host GPU: %s   CDI GPU devices: %d (%.60s)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "disabled"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "no CDI spec in /etc/cdi or /var/run/cdi"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Memory and CPU limits apply to the whole container. Stop it to change "
+"instance settings (Save offers it)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Editing container settings keeps all installed packages and files in its OS "
+"layer intact."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Configure one container below: pick image, GPU, network, and mounted storage "
+"volumes, then Save."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Tip: Left/Right toggles options, Enter edits or runs action, d downloads "
+"another image."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Up/Down: move   Left/Right: change   Enter: edit/save   r: volume read-"
+"only   d: download image   Esc: cancel"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -9954,6 +10742,149 @@ msgid "Default working container set to '%.40s'."
 msgstr ""
 
 #: progs/settings-compute.inc
+msgid "Compute HTTPS API port (1..65535): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "The port must be a number from 1 to 65535."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid ""
+"Compute HTTPS API port set to %ld (served from the API's next start); "
+"updating firewall..."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "VM name:            %.64s"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "(Enter: path to read-only .qcow2)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Base qcow2 disk:    %.120s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Memory:             < %d MiB >"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "vCPUs:              < %d >"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Network:            < %s >"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "user (loopback SSH forwarded)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "(auto)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "SSH user (opt.):    %.64s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Storage volume:     [%c] %-18.18s (virtiofs tag: %-18.18s, %s)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "VM name: "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Absolute path to base qcow2 image: "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Base disk path must be an absolute path starting with '/'."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Memory in MiB (256..1048576): "
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Warning: %d MiB exceeds host RAM (%llu MiB)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Memory must be between 256 and 1048576 MiB."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "vCPU count (1..256): "
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Warning: %d vCPUs exceeds host CPUs (%d)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "vCPUs must be between 1 and 256."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "SSH login username (empty = auto): "
+msgstr ""
+
+#: progs/settings-compute.inc progs/settings-vm.inc
+msgid "Invalid VM name."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Specify an absolute path to a base qcow2 disk first."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Create VM failed: %.140s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Created compute micro-VM '%.40s'."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Create Compute Micro-VM"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Host share:         %.140s  (Delete: remove)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "[ + Add virtiofs directory share (/host/dir:tag[:ro|:rw])... ]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Share spec (/host/dir:tag[:ro|:rw], read-only unless :rw): "
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Expected /host/dir:tag[:ro|:rw]."
+msgstr ""
+
+#: progs/settings-compute.inc
 msgid "New Compute Micro-VM"
 msgstr ""
 
@@ -9976,177 +10907,117 @@ msgid ""
 msgstr ""
 
 #: progs/settings-compute.inc
-#, c-format
-msgid "VM name:            %.64s"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "(Enter: path to read-only .qcow2)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Base qcow2 disk:    %.120s"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc
-#, c-format
-msgid "Memory:             < %d MiB >"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc
-#, c-format
-msgid "vCPUs:              < %d >"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc
-#, c-format
-msgid "Network:            < %s >"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "user (loopback SSH forwarded)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "(auto)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "SSH user (opt.):    %.64s"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Storage volume:     [%c] %-18.18s (virtiofs tag: vol-%-14.14s, %s)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Host share:         %.140s  (Delete: remove)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "[ + Add virtiofs directory share (/host/dir:tag[:ro|:rw])... ]"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "[ Create Compute Micro-VM ]"
-msgstr ""
-
-#: progs/settings-compute.inc
 msgid "Up/Down: move   Left/Right: change   Enter: edit/create   Esc: cancel"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Removed share."
+msgid "Status unavailable (locachy-compute status failed)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "VM name: "
+msgid "Storage: status unavailable   GPU: status unavailable"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Absolute path to base qcow2 image: "
+msgid "Inventory: status unavailable"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Base disk path must be an absolute path starting with '/'."
+msgid "unknown (root required)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Memory in MiB (256..262144): "
+msgid "ON (daemon not running)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Memory must be between 256 and 262144 MiB."
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc
-msgid "vCPU count (1..128): "
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc
-msgid "vCPUs must be between 1 and 128."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "SSH login username (empty = auto): "
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Maximum shares reached."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Share spec (/host/dir:tag[:ro|:rw]): "
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Expected /host/dir:tag[:ro|:rw]."
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc
-msgid "Invalid VM name."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Specify an absolute path to a base qcow2 disk first."
+msgid "ON / running"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Created compute micro-VM '%.40s'."
+msgid "API: %s (port %d, %s)   Paired: %s   Host SSH: ssh -p %d %.32s"
+msgstr ""
+
+#: progs/settings-compute.inc progs/settings.c
+msgid "Tailscale"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Tailscale+TB"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Create VM failed: %.140s"
+msgid "Storage: root disk (%s free / %s)   base: %.80s"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "check base disk path and storage"
+msgid "Storage: root disk (/var/lib/locachy/compute)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Default working container"
+#, c-format
+msgid "Storage: %.32s [MOUNTED]  %s free / %s  (%.70s)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Images"
+#, c-format
+msgid "Storage: %.32s [UNMOUNTED]  press m to mount   %.80s"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Micro-VMs"
+#, c-format
+msgid "GPU:%s (%d CDI: %.40s)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Jobs"
+#, c-format
+msgid "GPU:%s (CDI err: %.50s)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Storage and access"
+#, c-format
+msgid "GPU:%s (no CDI spec)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%s   Inventory unavailable: %.90s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%s   Inventory: %d images, %s, %d/%d jobs, %d/%d VMs"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%d connection"
+msgid_plural "%d connections"
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings-compute.inc
+msgid "connections unknown"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "pid %d since %.24s"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
 msgid ""
-"> %-18.18s  img=%-18.18s  GPU:%-3s  net=%-11.11s  (Left/Right: switch "
-"default)"
+"Default   > %-18.18s  %-7s  %-19.19s  img=%-16.16s  GPU:%-3s  net=%-11.11s  "
+"(Left/Right: switch)"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "> %-18.18s  img=%-18.18s  GPU:%-3s  net=%-11.11s"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
-msgid "OFF"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
-msgid "ON"
+msgid ""
+"Default   > %-18.18s  %-7s  %-19.19s  img=%-16.16s  GPU:%-3s  net=%-11.11s"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10154,19 +11025,56 @@ msgid "+ Set up the default working container..."
 msgstr ""
 
 #: progs/settings-compute.inc
+#, c-format
+msgid ""
+"Env       %c %-18.18s  %-7s  %-19.19s  img=%-16.16s  GPU:%-3s  net=%-11.11s  "
+"mem=%-6.6s  %-38.38s  dev=%.80s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "          Container status unavailable: %.160s  (Enter: view and copy)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "          Start at boot failed: %.160s  (Enter: view and copy)"
+msgstr ""
+
+#: progs/settings-compute.inc
 msgid "+ New container..."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Image     %-20.20s  [%-14.14s]  %-19.19s  %.45s"
 msgstr ""
 
 #: progs/settings-compute.inc
 msgid "+ Download or import a rootfs image..."
 msgstr ""
 
-#: progs/settings-compute.inc progs/settings.c
-msgid "RUNNING"
+#: progs/settings-compute.inc
+#, c-format
+msgid "Micro-VM  %-18.18s  %-7s  %5d MiB  %2d vCPU  ssh=127.0.0.1:%d"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Micro-VM  %-18.18s  %-7s  %5d MiB  %2d vCPU"
 msgstr ""
 
 #: progs/settings-compute.inc
 msgid "+ Create compute micro-VM..."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Job       %-16.16s  %-14.14s  %-9.9s  exit=%-4.4s  %.45s"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Storage: status unavailable"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10184,149 +11092,36 @@ msgid "Storage volume '%.32s' [UNMOUNTED]  (Enter: mount)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "View / copy client SSH config"
+msgid "View / copy host and VM SSH config"
 msgstr ""
 
 #: progs/settings-compute.inc
 msgid "Pair a compute client (locachy-pair)..."
 msgstr ""
 
-#: progs/settings-compute.inc progs/settings.c
-msgid "Compute Node Manager"
+#: progs/settings-compute.inc
+#, c-format
+msgid "HTTPS API port: %d  (rc.conf compute_port; Enter: change)"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "API: %s (port %d, %s)   Paired: %d   SSH: ssh %.32s -p %d"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "ON / running"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "ON / starting"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings.c
-msgid "Tailscale"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Tailscale+TB"
+msgid "Container status unavailable: %.40s"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Storage: root disk (%s free / %s)   base: %.80s"
+msgid "Start at boot failed: %.40s"
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Storage: root disk (/var/lib/locachy/compute)"
+msgid "Image '%.32s' [%s, sha256=%.16s] (imported %.20s, from %.50s)."
 msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Storage: %.32s [MOUNTED]  %s free / %s  (%.70s)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Storage: %.32s [UNMOUNTED]  press m to mount"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "GPU: passthrough %s   NVIDIA %s   (%d devs, %d CUDA libs)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "GPU: passthrough %s   %d GPU device(s), %d NVIDIA libs"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid ""
-"GPU: passthrough %s   no NVIDIA driver loaded (see Input & Output > NVIDIA "
-"GPU)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid ""
-"Default: %.24s   Inventory: %d images, %d envs, %d/%d jobs running, %d/%d "
-"VMs running"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid ""
-"No default container yet.   Inventory: %d images, %d envs, %d/%d jobs "
-"running, %d/%d VMs running"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "No compute jobs recorded yet."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Container: %.24s%s   image=%.24s   memory=%s   cpu=%s   workdir=%.40s"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "  [default]"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Volumes: %.80s   Extra mounts: %.80s"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid ""
-"Left/Right: switch default   Enter: open shell   e: settings   t: GPU test   "
-"r: refresh   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid ""
-"Enter: open shell   e: settings   p: make default   t: GPU test   x: reset   "
-"Del: remove   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid ""
-"Enter: start or shell   s: stop   a: export to Home   x: reset   Del: "
-"remove   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Enter: view log   s: stop job   r: refresh   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Enter: details   Del: remove unused image   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Up/Down: move   Enter: run action   r: refresh   Esc: back"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Compute Node: %d images, %d envs, %d jobs, %d VMs."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Refreshed Compute Node status."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Image '%.32s' (imported %.20s, from %.60s)."
+msgid "Image '%.32s' [%s] (imported %.20s, from %.60s)."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10349,7 +11144,11 @@ msgid "(no log output)"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "job log"
+msgid "Compute Node status unavailable."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Refreshed Compute Node status."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10367,6 +11166,10 @@ msgstr ""
 #: progs/settings-compute.inc
 #, c-format
 msgid "Reset failed: %.120s"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Stop, then reset"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10390,6 +11193,35 @@ msgid "Removed '%.32s'."
 msgstr ""
 
 #: progs/settings-compute.inc
+msgid "Stop, then remove"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Press s again to stop '%.32s' and end all guest sessions and processes."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Container '%.32s' is stopped."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Stop failed: %.120s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Container '%.32s' is running."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Start failed: %.120s"
+msgstr ""
+
+#: progs/settings-compute.inc
 #, c-format
 msgid "Stop VM failed: %.120s"
 msgstr ""
@@ -10401,12 +11233,7 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Stop failed: %.120s"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Stopped compute job %.32s."
+msgid "Compute job %.32s has already ended."
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10419,12 +11246,32 @@ msgstr ""
 msgid "Export failed: %.120s"
 msgstr ""
 
-#: progs/settings-hwinfo.inc
-msgid "Processor"
+#: progs/settings-compute.inc progs/settings.c
+msgid "Compute Node Manager"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid ""
+"Enter: open (local shell for containers)  e: edit  p: default  t: GPU  s: "
+"start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: back"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Compute Node inventory unavailable: %.160s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Compute Node: %d images, %d envs, %d jobs, %d VMs."
 msgstr ""
 
 #: progs/settings-hwinfo.inc
 msgid "Memory & Slots"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "Processor"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -10436,15 +11283,15 @@ msgid "Graphics & Displays"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-msgid "Sensors (Live)"
-msgstr ""
-
-#: progs/settings-hwinfo.inc
 msgid "PCI & PCIe Bus"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-msgid "USB Devices"
+msgid "Sensors (Live)"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "Firmware & DMI"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -10452,7 +11299,7 @@ msgid "Network Adapters"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-msgid "Firmware & DMI"
+msgid "USB Devices"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -10684,12 +11531,28 @@ msgid "Media / integrity errors"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
+msgid "SMART"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "not read: smartctl (smartmontools) is not installed"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "not available from this drive"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
 #, c-format
-msgid "%d%% life remaining"
+msgid "%d%% remaining (%d%% endurance used)"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
 msgid "SMART SSD life"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+msgid "not reported by the drive"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -10940,7 +11803,6 @@ msgstr ""
 msgid "Operating system"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings-hwinfo.inc progs/settings.c
 msgid "Hostname"
 msgstr ""
@@ -10993,17 +11855,21 @@ msgstr ""
 msgid "%d.%d%% (%s), health %.1f%% (%.1f / %.1f Wh)"
 msgstr ""
 
+#: progs/settings-hwinfo.inc progs/settings-power.inc
+msgid "Clipboard service is not running."
+msgstr ""
+
 #: progs/settings-hwinfo.inc
 msgid "Copied system summary to clipboard."
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-msgid "settings — Hardware Information"
+#, c-format
+msgid "Live curve: %.28s / %.36s = %.1f %s  (min %.1f, max %.1f %s)"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
-#, c-format
-msgid "Live curve: %.28s / %.36s = %.1f %s  (min %.1f, max %.1f %s)"
+msgid "settings — Hardware Information"
 msgstr ""
 
 #. TRANSLATORS: Tab, r, Ctrl+C and Esc are key names; keep them.
@@ -11015,6 +11881,11 @@ msgstr ""
 msgid ""
 "Up/Down: select   Tab / Left / Right: switch pane   r: refresh   Ctrl+C: "
 "copy page   Esc: back"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+#, c-format
+msgid "Copied %s to clipboard."
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -11031,14 +11902,6 @@ msgstr ""
 
 #: progs/settings-power.inc
 msgid "Learning usage"
-msgstr ""
-
-#: progs/settings-power.inc
-msgid "Mostly plugged in"
-msgstr ""
-
-#: progs/settings-power.inc
-msgid "Ready for portable use"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -11248,11 +12111,11 @@ msgid "Saved, but could not notify the battery service."
 msgstr ""
 
 #: progs/settings-power.inc
-msgid "Adaptive charging model removed."
+msgid "Adaptive charging model downloaded and verified."
 msgstr ""
 
 #: progs/settings-power.inc
-msgid "Adaptive charging model downloaded and verified."
+msgid "Adaptive charging model removed."
 msgstr ""
 
 #: progs/settings-power.inc
@@ -11378,11 +12241,7 @@ msgid " (%dh %02dm remaining)"
 msgstr ""
 
 #: progs/settings-power.inc
-msgid "settings — Power & Battery"
-msgstr ""
-
-#: progs/settings-power.inc
-msgid "Window too small for battery curves."
+msgid "Copied battery report to clipboard."
 msgstr ""
 
 #: progs/settings-power.inc
@@ -11438,6 +12297,11 @@ msgstr ""
 
 #: progs/settings-power.inc
 #, c-format
+msgid "Cursor %s: no data recorded at this time"
+msgstr ""
+
+#: progs/settings-power.inc
+#, c-format
 msgid "Cursor %s: [%s — last %d.%d%%]"
 msgstr ""
 
@@ -11448,11 +12312,6 @@ msgstr ""
 
 #: progs/settings-power.inc
 msgid " — sleep/off gap"
-msgstr ""
-
-#: progs/settings-power.inc
-#, c-format
-msgid "Cursor %s: no data recorded at this time"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -11474,12 +12333,12 @@ msgid "%s — %s [%s]"
 msgstr ""
 
 #: progs/settings-power.inc
-msgid "State"
+#, c-format
+msgid "Removed (last in %.24s at %.20s)"
 msgstr ""
 
 #: progs/settings-power.inc
-#, c-format
-msgid "Removed (last in %.24s at %.20s)"
+msgid "State"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -11519,12 +12378,12 @@ msgid "Power rate"
 msgstr ""
 
 #: progs/settings-power.inc
-msgid "Voltage"
+#, c-format
+msgid "%.2f V (design %.2f V)"
 msgstr ""
 
 #: progs/settings-power.inc
-#, c-format
-msgid "%.2f V (design %.2f V)"
+msgid "Voltage"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -11570,7 +12429,7 @@ msgstr ""
 msgid "start %d%%, stop %d%%"
 msgstr ""
 
-#: progs/settings-power.inc progs/settings.c progs/view.c
+#: progs/settings-power.inc progs/settings-vm.inc progs/settings.c progs/view.c
 msgid "auto"
 msgstr ""
 
@@ -11625,6 +12484,14 @@ msgstr ""
 msgid "Energy & Handoff"
 msgstr ""
 
+#: progs/settings-power.inc
+msgid "settings — Power & Battery"
+msgstr ""
+
+#: progs/settings-power.inc
+msgid "Window too small for battery curves."
+msgstr ""
+
 #. TRANSLATORS: m, Tab, Left/Right, r, Ctrl+C and Esc are key names; keep them.
 #: progs/settings-power.inc
 msgid "m: %/W  1-6: span  Arrows: cursor  r: refresh  Esc: back"
@@ -11638,10 +12505,6 @@ msgstr ""
 
 #: progs/settings-power.inc
 msgid "Battery readings refreshed."
-msgstr ""
-
-#: progs/settings-power.inc
-msgid "Copied battery report to clipboard."
 msgstr ""
 
 #: progs/settings-theme.inc
@@ -11738,10 +12601,6 @@ msgid "invalid VM name"
 msgstr ""
 
 #: progs/settings-vm.inc
-msgid "write error"
-msgstr ""
-
-#: progs/settings-vm.inc
 msgid "disk path is too long"
 msgstr ""
 
@@ -11752,6 +12611,276 @@ msgstr ""
 
 #: progs/settings-vm.inc
 msgid "qemu-img create failed"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Memory in MiB (1024..262144): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Memory in MiB (512..262144): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Memory must be between 512 and 262144 MiB."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "vCPU count (1..128): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "vCPUs must be between 1 and 128."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Graphics / Audio:   < %s > / audio %s  (Enter: toggle audio)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "2D (virtio-vga)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "OpenGL (virgl)"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Display / Freeze:   < %s > / freeze %s  (Enter: toggle freeze)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "OpenGL (virgl) is Linux guests only; press Enter to toggle audio."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Path must be absolute without '..' or quotes."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Linux (virtio)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Windows (UEFI + TPM + Hyper-V)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "OFF (SeaBIOS)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "ON (OVMF)"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Create blank qcow2 (%d GiB)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "CoW overlay on read-only base (vm_base)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Direct writable disk image (vm_disk)"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid " GiB  (%.64s/%.32s.qcow2)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "VM app name:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "VM app name: "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Guest OS profile:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Disk mode:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "New disk size:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(Enter: path to read-only qcow2/raw)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Base disk path (read-only qcow2/raw): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Base disk path:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(Enter: path to qcow2/raw disk)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Writable disk path (qcow2/raw): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Writable disk path:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Install ISO path (empty = auto/none): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Install ISO:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(auto from locachy-winiso / Enter: custom)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(none / Enter: path to .iso)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO path (empty = auto/none): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Memory:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "vCPUs:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "UEFI firmware:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "TPM 2.0 (swtpm):"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Disk bus:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Network:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "OFF (isolated)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "ON (locachy-net)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "NIC model:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "ON (tag: home)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Share Home (virtiofs):"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Save & Register VM App in Home"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Save VM App Settings"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Freeze on switch:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Display backend:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Custom Windows ISO path (empty = auto): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Custom virtio-win ISO path (empty = auto): "
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Save Maintenance Windows VM Settings"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Compute VM app:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Save Compute VM App Settings"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Could not create disk: %.120s"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Set a valid absolute base disk path first."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Set a valid absolute writable disk path first."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Save winmaint.conf failed: %.120s"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Save VM config failed: %.120s"
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Save failed: %.120s"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Saved Maintenance Windows VM settings."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Created VM app '%.40s' (now visible in Home)."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Saved VM app '%.40s'."
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -11774,9 +12903,18 @@ msgid ""
 msgstr ""
 
 #: progs/settings-vm.inc
+#, c-format
 msgid ""
-"Leave ISO fields empty to use locachy-winiso automatically when installing "
-"onto a blank partition."
+"Auto ISOs: Windows 11 %s, virtio-win %s (leave ISO fields blank to use "
+"automatically)."
+msgstr ""
+
+#: progs/settings-vm.inc progs/settings.c
+msgid "installed"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "missing"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -11786,9 +12924,17 @@ msgid ""
 msgstr ""
 
 #: progs/settings-vm.inc
+#, c-format
 msgid ""
-"Windows VMs automatically use verified Windows 11 & virtio-win ISOs when ISO "
-"paths are left blank."
+"Windows ISOs ready (Win11 %s + virtio-win); blank ISO fields use them "
+"automatically."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid ""
+"Auto ISOs: Windows 11 %s, virtio-win %s (download under Windows Installation "
+"Media or set paths below)."
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -11805,279 +12951,13 @@ msgstr ""
 msgid "Tip: Left/Right toggles options, Enter edits or saves, Esc cancels."
 msgstr ""
 
-#: progs/settings-vm.inc
-#, c-format
-msgid "VM app name:        %.64s"
+#: progs/settings-vm.inc progs/settings.c
+msgid "desktop session unavailable"
 msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "VM app name:        %.64s  (fixed)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Guest OS profile:   < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Linux (virtio)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Windows (UEFI + TPM + Hyper-V)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Disk mode:          < Create blank qcow2 (%d GiB) >"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Disk mode:          < CoW overlay on read-only base (vm_base) >"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Disk mode:          < Direct writable disk image (vm_disk) >"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "New disk size:      < %d GiB >  (%.64s/%.32s.qcow2)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "(Enter: path to read-only qcow2/raw)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Base disk path:     %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "(Enter: path to qcow2/raw disk)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Writable disk path: %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Install ISO:        %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "(auto from locachy-winiso / Enter: custom)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "(none / Enter: path to .iso)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "virtio-win ISO:     %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "OFF (SeaBIOS)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "ON (OVMF)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "UEFI firmware:      < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "TPM 2.0 (swtpm):    < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Disk bus:           < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Network:            < %s >  (NIC: %s)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "OFF (isolated)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "ON (locachy-net)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "NIC model:          < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "ON (tag: home)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Share Home (virtiofs): < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Graphics / Audio:   < %s > / audio %s  (Enter: toggle audio)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "2D (virtio-vga)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "OpenGL (virgl)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Display / Freeze:   < %s > / freeze %s  (Enter: toggle freeze)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "[ Save & Register VM App in Home ]"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "[ Save VM App Settings ]"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Disk bus:           < %s >  (nvme recommended for bare-metal parity)"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Freeze on switch:   < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Display backend:    < %s >"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "[ Save Maintenance Windows VM Settings ]"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Compute VM app:     %.64s -> %.64s (fixed)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "[ Save Compute VM App Settings ]"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "OpenGL (virgl) is Linux guests only; press Enter to toggle audio."
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "VM app name: "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Base disk path (read-only qcow2/raw): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Writable disk path (qcow2/raw): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Path must be absolute without '..' or quotes."
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Install ISO path (empty = auto/none): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "virtio-win ISO path (empty = auto/none): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Memory in MiB (512..262144): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Memory must be between 512 and 262144 MiB."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Could not create disk: %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Set a valid absolute base disk path first."
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Set a valid absolute writable disk path first."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Save VM config failed: %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Created VM app '%.40s' (now visible in Home)."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Saved VM app '%.40s'."
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Memory in MiB (1024..262144): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Custom Windows ISO path (empty = auto): "
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Custom virtio-win ISO path (empty = auto): "
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Save winmaint.conf failed: %.120s"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Saved Maintenance Windows VM settings."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Save failed: %.120s"
+msgid "Cannot start VM app '%.40s': %.100s"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12087,21 +12967,12 @@ msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Cannot start VM app '%.40s': %.100s"
-msgstr ""
-
-#: progs/settings-vm.inc progs/settings.c
-msgid "desktop session unavailable"
+msgid "Cannot stop VM '%.40s': %.100s"
 msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
 msgid "Requested graceful shutdown for VM '%.40s'."
-msgstr ""
-
-#: progs/settings-vm.inc
-#, c-format
-msgid "Cannot stop VM '%.40s': %.100s"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12131,7 +13002,7 @@ msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "%d MiB, %d vCPU, %s, %s, freeze:%s  (Enter)"
+msgid "%d MiB, %d vCPU, disk %s, NIC %s, freeze:%s  (Enter)"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12141,6 +13012,15 @@ msgstr ""
 #: progs/settings-vm.inc
 #, c-format
 msgid "Cannot stop Maintenance Windows VM: %.100s"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid ""
+"locachy-winiso is not installed: it lists the languages Microsoft offers."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "locachy-winiso listed no languages."
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12204,7 +13084,7 @@ msgid "CPU sandbox only"
 msgstr ""
 
 #: progs/settings.c
-msgid "GPU hardware (prefer H.264)"
+msgid "GPU hardware only"
 msgstr ""
 
 #: progs/settings.c
@@ -12253,26 +13133,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "On"
-msgstr ""
-
-#: progs/settings.c
-msgid "Auto (follow power profile)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Full (cTGP + Dynamic Boost)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Eco (reduced D-state)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Stock (factory TGP)"
-msgstr ""
-
-#: progs/settings.c
-msgid "cTGP (extended TGP)"
 msgstr ""
 
 #: progs/settings.c
@@ -12338,6 +13198,41 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Saved; the shared display applies the layout when it is shown."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "cannot write %s: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "cannot write %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s; not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s and applied."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "cannot read %.120s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "%s: no %s line in %.200s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Cannot write %s: %s."
 msgstr ""
 
 #: progs/settings.c
@@ -12510,75 +13405,32 @@ msgid "Camera test or save failed; check the reported result."
 msgstr ""
 
 #: progs/settings.c
-msgid "Audio (PipeWire)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Wayland display (labwc)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Document viewer (view)"
-msgstr ""
-
-#: progs/settings.c
-msgid "TeX DVI support (texlive)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Text editor (edit)"
-msgstr ""
-
-#: progs/settings.c
-msgid "7-Zip (encrypted 7z, RAR)"
-msgstr ""
-
-#: progs/settings.c
-msgid "CJK fonts (noto-cjk)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Firmware updates (fwupd)"
-msgstr ""
-
-#: progs/settings.c
-msgid "SPI programmer (flashrom)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Extended display (extdisplay)"
-msgstr ""
-
-#: progs/settings.c
 msgid "Kernel packages"
 msgstr ""
 
 #: progs/settings.c
-msgid "Clash (mihomo)"
+#, c-format
+msgid "%s: too many packages for one job."
 msgstr ""
 
 #: progs/settings.c
-msgid "Tor (tor, lyrebird)"
+#, c-format
+msgid "%s: the package job could not be queued."
 msgstr ""
 
 #: progs/settings.c
-msgid "Bluetooth tools"
+#, c-format
+msgid "%s: installing %s."
 msgstr ""
 
 #: progs/settings.c
-msgid "Cloud drives (rclone)"
+#, c-format
+msgid "%s: removing %s."
 msgstr ""
 
 #: progs/settings.c
-msgid "Input method (Rime)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Fingerprint reader (fprintd)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Face recognition (howdy)"
+#, c-format
+msgid "%s: not in %.200s%s%.160s."
 msgstr ""
 
 #: progs/settings.c
@@ -12684,13 +13536,7 @@ msgid "Multilib (32-bit) repositories"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
 msgid "Mirrors ranked."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Some mirror lists were not ranked; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -12700,6 +13546,11 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Could not change the repositories; see %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Some mirror lists were not ranked; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -12721,12 +13572,10 @@ msgstr ""
 msgid "no address yet"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "logged out  (Enter: log in with a QR code)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "stopped  (Enter: connect)"
 msgstr ""
@@ -12879,6 +13728,13 @@ msgstr ""
 #, c-format
 msgid ""
 "%.60s: its own MAC address, the same each time, from when it next connects."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid ""
+"Saved MAC policy (%s), but nmcli reload failed; applies when NetworkManager "
+"restarts."
 msgstr ""
 
 #: progs/settings.c
@@ -13075,6 +13931,11 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
+msgid "%s: %s, saved; not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
 msgid "%s: %s, saved and applied."
 msgstr ""
 
@@ -13139,15 +14000,15 @@ msgid "Time zone %s: programs started from now on use it."
 msgstr ""
 
 #: progs/settings.c
+msgid "settings"
+msgstr ""
+
+#: progs/settings.c
 msgid "Automatic: paused while Tor carries the network"
 msgstr ""
 
 #: progs/settings.c
 msgid "Automatic: from where the network is"
-msgstr ""
-
-#: progs/settings.c
-msgid "settings"
 msgstr ""
 
 #. TRANSLATORS: Up/Down/PgUp/PgDn, Enter and Esc are key names; keep them.
@@ -13157,16 +14018,7 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Filter: %s_"
-msgstr ""
-
-#: progs/settings.c
 msgid "No time zone has that in its name."
-msgstr ""
-
-#: progs/settings.c
-msgid "   (now)"
 msgstr ""
 
 #. TRANSLATORS: %s is a keyboard layout's name (a console keymap's).
@@ -13201,6 +14053,12 @@ msgstr ""
 msgid "%.60s: the system's layout again."
 msgstr ""
 
+#. TRANSLATORS: %s is the system's keyboard layout (jp106).
+#: progs/settings.c
+#, c-format
+msgid "The system's: %s"
+msgstr ""
+
 #. TRANSLATORS: %s is a keyboard's name; Up/Down/PgUp/PgDn, Enter and Esc are key names; keep them.
 #: progs/settings.c
 #, c-format
@@ -13215,12 +14073,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "No layout has that in its name."
-msgstr ""
-
-#. TRANSLATORS: %s is the system's keyboard layout (jp106).
-#: progs/settings.c
-#, c-format
-msgid "The system's: %s"
 msgstr ""
 
 #. TRANSLATORS: Network time is the name of the line above; keep it as its translation.
@@ -13476,10 +14328,6 @@ msgid "Clash"
 msgstr ""
 
 #: progs/settings.c
-msgid "Tor"
-msgstr ""
-
-#: progs/settings.c
 msgid "Storage Volumes"
 msgstr ""
 
@@ -13627,13 +14475,7 @@ msgid "Update repository unchanged."
 msgstr ""
 
 #: progs/settings.c
-msgid "Not an https://, ssh:// or git@ URL (or off)."
-msgstr ""
-
-#. TRANSLATORS: packages is the program's name, c the c key; keep them.
-#: progs/settings.c
-#, c-format
-msgid "Source updates off."
+msgid "Branch to follow: "
 msgstr ""
 
 #: progs/settings.c
@@ -13642,21 +14484,16 @@ msgid "Source updates from %.120s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
-msgid "Branch to follow: "
+msgid "Source updates off."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Following branch %.100s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
 msgid "Update branch unchanged."
-msgstr ""
-
-#: progs/settings.c
-msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
-msgstr ""
-
-#. TRANSLATORS: packages is the program's name, c the c key; keep them.
-#: progs/settings.c
-#, c-format
-msgid "Following branch %.100s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
@@ -13667,9 +14504,7 @@ msgstr ""
 msgid "App presets repository unchanged."
 msgstr ""
 
-#. TRANSLATORS: packages is the program's name, c the c key; keep them.
 #: progs/settings.c
-#, c-format
 msgid "App preset updates off."
 msgstr ""
 
@@ -13686,10 +14521,17 @@ msgstr ""
 msgid "App presets branch unchanged."
 msgstr ""
 
-#. TRANSLATORS: packages is the program's name, c the c key; keep them.
 #: progs/settings.c
 #, c-format
 msgid "App presets follow branch %.100s: c in packages checks it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Not an https://, ssh:// or git@ URL (or off)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
 msgstr ""
 
 #: progs/settings.c
@@ -13824,6 +14666,10 @@ msgid "sshd host key regenerated (%.48s); update clients' known_hosts."
 msgstr ""
 
 #: progs/settings.c
+msgid "ok"
+msgstr ""
+
+#: progs/settings.c
 #, c-format
 msgid "Cannot add SSH public key: %.120s"
 msgstr ""
@@ -13835,10 +14681,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Added SSH public key (%.48s)."
-msgstr ""
-
-#: progs/settings.c
-msgid "ok"
 msgstr ""
 
 #: progs/settings.c
@@ -13861,6 +14703,14 @@ msgid "Imported SSH public key (%.48s)."
 msgstr ""
 
 #: progs/settings.c
+msgid "(no comment)"
+msgstr ""
+
+#: progs/settings.c
+msgid "No pending keys in ~/.ssh/authorized_keys."
+msgstr ""
+
+#: progs/settings.c
 msgid "Cannot read pending keys from ~/.ssh/authorized_keys."
 msgstr ""
 
@@ -13868,13 +14718,23 @@ msgstr ""
 msgid "Pending keys (approve)"
 msgstr ""
 
-#. TRANSLATORS: Enter and Esc are key names; keep them.
 #: progs/settings.c
-msgid "Enter: approve selected key   Esc: back"
+msgid ""
+"Host comes from each key's own comment (written by its owner) and is not "
+"verified."
 msgstr ""
 
 #: progs/settings.c
-msgid "No pending keys in ~/.ssh/authorized_keys."
+msgid ""
+"On that host, compare the fingerprint: ssh-keygen -lf ~/.ssh/id_ed25519.pub"
+msgstr ""
+
+#: progs/settings.c
+msgid "  #  Host (from comment)        Type            Fingerprint"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: approve selected key   Esc: back"
 msgstr ""
 
 #: progs/settings.c
@@ -13912,6 +14772,50 @@ msgid "SSH key receive failed: %.120s"
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "Sent from:   %s  (Tailscale device of %s)\n"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Sent from:   %s  (Tailscale device)\n"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Sent from:   unknown (not a Tailscale address, or Tailscale has no record of "
+"it)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid ""
+"Peer IP:     %s\n"
+"Key type:    %s\n"
+"Fingerprint: %s\n"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Comment:     %s\n"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid ""
+"\n"
+"The key comment names %s, but Tailscale says %s: check before approving."
+msgstr ""
+
+#: progs/settings.c
+msgid "Approve and add key"
+msgstr ""
+
+#: progs/settings.c
+msgid "Reject"
+msgstr ""
+
+#: progs/settings.c
 msgid "Confirm received SSH public key"
 msgstr ""
 
@@ -13920,41 +14824,7 @@ msgid "Verify this key before approving:"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Peer IP:     %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Key type:    %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Comment:     %s"
-msgstr ""
-
-#. TRANSLATORS: Enter and Esc are key names; keep them.
-#: progs/settings.c
-msgid "Enter: approve and add key   Esc: reject"
-msgstr ""
-
-#: progs/settings.c
 msgid "Received SSH public key rejected."
-msgstr ""
-
-#: progs/settings.c
-msgid "No regular local user (uid 1000) found."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "sshd AuthorizedKeys (%.40s)"
-msgstr ""
-
-#. TRANSLATORS: Enter, a, Delete and Esc are key names; keep them.
-#: progs/settings.c
-msgid "Enter: run action   a: paste key   Delete: remove selected   Esc: back"
 msgstr ""
 
 #: progs/settings.c
@@ -13978,11 +14848,12 @@ msgid "No authorized public keys yet."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "sshd AuthorizedKeys: %d key."
-msgid_plural "sshd AuthorizedKeys: %d keys."
-msgstr[0] ""
-msgstr[1] ""
+msgid "Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "
+msgstr ""
+
+#: progs/settings.c
+msgid "No key added."
+msgstr ""
 
 #: progs/settings.c
 msgid "Path to SSH public key file (e.g. /home/user/.ssh/id_ed25519.pub): "
@@ -13997,35 +14868,50 @@ msgid "Enter an absolute path to a public key file."
 msgstr ""
 
 #: progs/settings.c
-msgid "Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "
-msgstr ""
-
-#: progs/settings.c
-msgid "No key added."
-msgstr ""
-
-#: progs/settings.c
 msgid "Select a key below to remove it."
 msgstr ""
 
-#. TRANSLATORS: Delete is the Delete key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "Delete again: remove key #%d (%.48s)."
 msgstr ""
 
 #: progs/settings.c
-msgid "Wait: a Maintenance Windows job is still running."
+msgid "No regular local user (uid 1000) found."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Could not create Maintenance Windows: %s"
+msgid "sshd AuthorizedKeys (%.40s)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: run action   a: paste key   Delete: remove selected   Esc: back"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "sshd AuthorizedKeys: %d key."
+msgid_plural "sshd AuthorizedKeys: %d keys."
+msgstr[0] ""
+msgstr[1] ""
+
+#: progs/settings.c
+msgid "Wait: a Maintenance Windows job is still running."
+msgstr ""
+
+#: progs/settings.c
+msgid "Maintenance Windows is not created yet."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
 msgid "Creating Maintenance Windows partition (%d GiB)..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not create Maintenance Windows: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -14043,21 +14929,17 @@ msgid "Reclaiming Maintenance Windows partition..."
 msgstr ""
 
 #: progs/settings.c
-msgid "Maintenance Windows is not created yet."
-msgstr ""
-
-#: progs/settings.c
 msgid ""
 "Enter again: arm one-shot bare-metal Windows boot (LOCachy stays default)."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Could not arm one-shot Windows boot: %s"
+msgid "Arming one-shot Windows boot..."
 msgstr ""
 
 #: progs/settings.c
-msgid "Arming one-shot Windows boot..."
+#, c-format
+msgid "Could not arm one-shot Windows boot: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -14130,6 +15012,11 @@ msgid "Cannot open Maintenance Windows on the desktop: %.100s"
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "Maintenance Windows job failed: %s"
+msgstr ""
+
+#: progs/settings.c
 msgid "Maintenance Windows partition created."
 msgstr ""
 
@@ -14173,11 +15060,6 @@ msgid "Maintenance Windows job finished."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Maintenance Windows job failed: %s"
-msgstr ""
-
-#: progs/settings.c
 msgid "NVIDIA driver updated; the boot image was rebuilt. Restart to use it."
 msgstr ""
 
@@ -14215,7 +15097,7 @@ msgid "NVIDIA GPU unlock failed: %s"
 msgstr ""
 
 #: progs/settings.c
-msgid "GPU power setting applied."
+msgid "Auto (follow power profile)"
 msgstr ""
 
 #: progs/settings.c
@@ -14224,16 +15106,20 @@ msgid "GPU power change failed: %s"
 msgstr ""
 
 #: progs/settings.c
-msgid "Graphics setting saved in firmware. Restart to apply it."
-msgstr ""
-
-#: progs/settings.c
-msgid "Graphics setting updated."
+msgid "GPU power setting applied."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
 msgid "Graphics change failed: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "Graphics setting saved in firmware. Restart to apply it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Graphics setting updated."
 msgstr ""
 
 #: progs/settings.c
@@ -14408,15 +15294,12 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Could not %s %.32s: %s"
+msgid "Could not mount %.32s: %s"
 msgstr ""
 
 #: progs/settings.c
-msgid "mount"
-msgstr ""
-
-#: progs/settings.c
-msgid "unmount"
+#, c-format
+msgid "Could not unmount %.32s: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -14501,6 +15384,11 @@ msgid "Machine profile: %s."
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid " Not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
 msgid "Machine profile: arrows to select; Enter: apply; Esc: back"
 msgstr ""
 
@@ -14524,6 +15412,23 @@ msgid "Settings with \"%.40s\"   Esc: back to the categories"
 msgstr ""
 
 #: progs/settings.c
+msgid "ON "
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "switching: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "NO "
+msgstr ""
+
+#: progs/settings.c
+msgid "YES"
+msgstr ""
+
+#: progs/settings.c
 msgid "TrackPoint Sensitivity"
 msgstr ""
 
@@ -14533,10 +15438,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "TrackPoint Press-to-Select"
-msgstr ""
-
-#: progs/settings.c
-msgid "ON "
 msgstr ""
 
 #: progs/settings.c
@@ -14561,14 +15462,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Tailscale installed"
-msgstr ""
-
-#: progs/settings.c
-msgid "NO "
-msgstr ""
-
-#: progs/settings.c
-msgid "YES"
 msgstr ""
 
 #: progs/settings.c
@@ -14619,7 +15512,6 @@ msgstr ""
 msgid "  over Tor: no UDP (UDP-only proxies fail)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Clash subscription"
 msgstr ""
@@ -14678,7 +15570,6 @@ msgstr ""
 msgid "Bluetooth service"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Bluetooth devices"
 msgstr ""
@@ -14700,33 +15591,29 @@ msgstr ""
 msgid "MAC on %.24s"
 msgstr ""
 
-#. TRANSLATORS: %s is a keyboard layout's name (jp106, a console keymap's).
 #: progs/settings.c
 #, c-format
 msgid "%s, the system's"
 msgstr ""
 
-#. TRANSLATORS: %s is a keyboard layout's name (us, a console keymap's).
-#: progs/settings.c
-#, c-format
-msgid "%s, its own: no key table, types as the system's"
-msgstr ""
-
-#. TRANSLATORS: %s is a keyboard layout's name (us, a console keymap's).
 #: progs/settings.c
 #, c-format
 msgid "%s, its own"
 msgstr ""
 
 #: progs/settings.c
-msgid "Terminal key (shared display)"
+#, c-format
+msgid "%s, its own: no key table, types as the system's"
 msgstr ""
 
 #: progs/settings.c
 msgid "  (foot is not installed)"
 msgstr ""
 
-#. TRANSLATORS: %s is a time zone (Europe/Berlin).
+#: progs/settings.c
+msgid "Terminal key (shared display)"
+msgstr ""
+
 #: progs/settings.c
 #, c-format
 msgid "Automatic paused (Tor): %.60s"
@@ -14763,18 +15650,17 @@ msgid "on"
 msgstr ""
 
 #: progs/settings.c
-msgid "Thunderbolt shared link"
+msgid "working..."
 msgstr ""
 
 #: progs/settings.c
-msgid "working..."
+msgid "Thunderbolt shared link"
 msgstr ""
 
 #: progs/settings.c
 msgid "Extended display paired only"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "%d paired  (Enter: manage)"
@@ -14782,14 +15668,12 @@ msgid_plural "%d paired  (Enter: manage)"
 msgstr[0] ""
 msgstr[1] ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "none  (Enter: manage)"
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Manage  (Enter)"
+msgstr ""
+
+#: progs/settings.c
+msgid "none  (Enter: manage)"
 msgstr ""
 
 #: progs/settings.c
@@ -14803,11 +15687,11 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "port %d, starting"
+msgid "port %d, daemon not running"
 msgstr ""
 
 #: progs/settings.c
-msgid "Compute HTTPS API (optional)"
+msgid "Compute service"
 msgstr ""
 
 #: progs/settings.c
@@ -14815,11 +15699,11 @@ msgid "Compute API over Thunderbolt"
 msgstr ""
 
 #: progs/settings.c
-msgid "Compute GPU passthrough"
+msgid "no CDI GPU spec (tools/COMPUTE.md)"
 msgstr ""
 
 #: progs/settings.c
-msgid "no NVIDIA driver"
+msgid "Compute GPU passthrough"
 msgstr ""
 
 #: progs/settings.c
@@ -14840,30 +15724,30 @@ msgstr ""
 msgid "Compute storage volume"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
-msgid "imgs:%d  envs:%d  jobs:%d/%d  vms:%d/%d   (Enter: manage)"
+msgid "imgs:%d  envs:%d/%d  jobs:%d/%d  vms:%d/%d   (Enter: manage)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Enter: open Compute Node Manager"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "ssh %.32s -p %d   (Enter: view / copy)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Enter: view / copy SSH config"
 msgstr ""
 
 #: progs/settings.c
 msgid "Client SSH config"
+msgstr ""
+
+#: progs/settings.c
+msgid "Start in Windows by default (until switched back)"
 msgstr ""
 
 #: progs/settings.c
@@ -14878,7 +15762,6 @@ msgstr ""
 msgid "[ON] Windows from the next restart"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "[ON] LOCachy was picked in the firmware menu; Enter: switch back"
 msgstr ""
@@ -14887,11 +15770,6 @@ msgstr ""
 msgid "[ON] Windows starts first"
 msgstr ""
 
-#: progs/settings.c
-msgid "Start in Windows by default (until switched back)"
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Reboot into Windows now"
 msgstr ""
@@ -14942,11 +15820,11 @@ msgid "Windows virtual machine"
 msgstr ""
 
 #: progs/settings.c
-msgid "RUNNING   (s: QMP stop)"
+msgid "Enter: open on the desktop"
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: open on the desktop"
+msgid "RUNNING   (s: QMP stop)"
 msgstr ""
 
 #: progs/settings.c
@@ -15020,11 +15898,11 @@ msgid "Search index service"
 msgstr ""
 
 #: progs/settings.c
-msgid "Document content indexing"
+msgid "  (search service off)"
 msgstr ""
 
 #: progs/settings.c
-msgid "  (search service off)"
+msgid "Document content indexing"
 msgstr ""
 
 #: progs/settings.c
@@ -15037,13 +15915,11 @@ msgstr ""
 msgid "installed %s  (Enter: apply)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
-msgid "detected %.24s, rec %.12s (Enter: apply)"
+msgid "detected %.24s, rec %s"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "not installed  (Enter: apply)"
 msgstr ""
@@ -15053,11 +15929,16 @@ msgid "NVIDIA driver (DKMS)"
 msgstr ""
 
 #: progs/settings.c
-msgid "(open requires GSP; use 580xx to disable)"
+msgid "(open requires GSP)"
 msgstr ""
 
 #: progs/settings.c
-msgid "(NVreg_EnableGpuFirmware=0 active)"
+msgid "(NVreg_EnableGpuFirmware=0 configured)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
 msgstr ""
 
 #: progs/settings.c
@@ -15093,6 +15974,10 @@ msgid "hybrid"
 msgstr ""
 
 #: progs/settings.c
+msgid " (firmware change pending restart)"
+msgstr ""
+
+#: progs/settings.c
 msgid "Firmware display routing"
 msgstr ""
 
@@ -15101,19 +15986,23 @@ msgid "NVIDIA discrete GPU"
 msgstr ""
 
 #: progs/settings.c
-msgid " (firmware change pending restart)"
-msgstr ""
-
-#: progs/settings.c
 msgid "NVIDIA GPU unlock (gpu-unlock)"
 msgstr ""
 
 #: progs/settings.c
-msgid "GPU power mode"
+msgid "not on this machine"
 msgstr ""
 
 #: progs/settings.c
-msgid "not on this machine"
+msgid "profile error"
+msgstr ""
+
+#: progs/settings.c
+msgid "unavailable"
+msgstr ""
+
+#: progs/settings.c
+msgid "GPU power mode"
 msgstr ""
 
 #: progs/settings.c
@@ -15125,14 +16014,13 @@ msgid "mounted"
 msgstr ""
 
 #: progs/settings.c
-msgid "plain"
-msgstr ""
-
-#: progs/settings.c
 msgid "manual"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/settings.c
+msgid "plain"
+msgstr ""
+
 #: progs/settings.c
 msgid "none  (Enter: manage via CLI)"
 msgstr ""
@@ -15164,10 +16052,6 @@ msgid "Tailscale only"
 msgstr ""
 
 #: progs/settings.c
-msgid "SSH server (sshd)"
-msgstr ""
-
-#: progs/settings.c
 msgid "  (Tailscale is off)"
 msgstr ""
 
@@ -15175,7 +16059,10 @@ msgstr ""
 msgid "  (blocked while Tor is on)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/settings.c
+msgid "SSH server (sshd)"
+msgstr ""
+
 #: progs/settings.c
 #, c-format
 msgid "%d   (Enter)"
@@ -15189,7 +16076,6 @@ msgstr ""
 msgid "sshd password login"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "%d key   (Enter)"
@@ -15201,13 +16087,11 @@ msgstr[1] ""
 msgid "sshd AuthorizedKeys"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "%.64s   (Enter: regenerate)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "not generated yet   (Enter: generate)"
 msgstr ""
@@ -15216,13 +16100,12 @@ msgstr ""
 msgid "sshd host key"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
-msgid "New virtual machine app"
+msgid "Enter: create Windows or Linux VM for Home"
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: create Windows or Linux VM for Home"
+msgid "New virtual machine app"
 msgstr ""
 
 #: progs/settings.c
@@ -15239,7 +16122,6 @@ msgstr ""
 msgid "READY [%s, %s]   (Enter: re-download %s)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "not downloaded   (Enter: download %s)"
@@ -15253,19 +16135,21 @@ msgstr ""
 msgid "Windows 11 ISO language"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "READY (%s)   (Enter: check Microsoft download)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "not installed (Optional Components > winmaint)   (Enter: check)"
 msgstr ""
 
 #: progs/settings.c
 msgid "virtio-win ISO & check"
+msgstr ""
+
+#: progs/settings.c
+msgid "Fingerprint reader (fprintd)"
 msgstr ""
 
 #: progs/settings.c
@@ -15280,7 +16164,6 @@ msgstr ""
 msgid "Fingerprints"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "< %s >  Enter: add"
@@ -15288,6 +16171,10 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Add a fingerprint"
+msgstr ""
+
+#: progs/settings.c
+msgid "Face recognition (howdy)"
 msgstr ""
 
 #: progs/settings.c
@@ -15312,11 +16199,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Infrared emitter"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "switching: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -15368,11 +16250,11 @@ msgid "Input method (Rime, English)"
 msgstr ""
 
 #: progs/settings.c
-msgid "Chinese Pinyin (rime-frost)"
+msgid "  (installs Rime too)"
 msgstr ""
 
 #: progs/settings.c
-msgid "  (installs Rime too)"
+msgid "Chinese Pinyin (rime-frost)"
 msgstr ""
 
 #: progs/settings.c
@@ -15415,17 +16297,16 @@ msgstr ""
 msgid "Screen brightness"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Update repository"
 msgstr ""
 
 #: progs/settings.c
-msgid "Update branch"
+msgid "(updates off)"
 msgstr ""
 
 #: progs/settings.c
-msgid "(updates off)"
+msgid "Update branch"
 msgstr ""
 
 #: progs/settings.c
@@ -15444,7 +16325,6 @@ msgstr ""
 msgid "shown"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Kernel options"
 msgstr ""
@@ -15458,10 +16338,6 @@ msgid "Kernel headers"
 msgstr ""
 
 #: progs/settings.c
-msgid "installed"
-msgstr ""
-
-#: progs/settings.c
 #, c-format
 msgid "made %s"
 msgstr ""
@@ -15470,13 +16346,12 @@ msgstr ""
 msgid "not made yet"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
-msgid "Boot image"
+msgid "(Enter: make it again)"
 msgstr ""
 
 #: progs/settings.c
-msgid "(Enter: make it again)"
+msgid "Boot image"
 msgstr ""
 
 #: progs/settings.c
@@ -15542,9 +16417,12 @@ msgstr ""
 msgid "ranking: %s"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Mirrors"
+msgstr ""
+
+#: progs/settings.c
+msgid "not ranked here yet"
 msgstr ""
 
 #: progs/settings.c
@@ -15553,11 +16431,11 @@ msgid "ranked %s"
 msgstr ""
 
 #: progs/settings.c
-msgid "not ranked here yet"
+msgid "(Enter: rank them again)"
 msgstr ""
 
 #: progs/settings.c
-msgid "(Enter: rank them again)"
+msgid "Optional components"
 msgstr ""
 
 #: progs/settings.c
@@ -15576,7 +16454,6 @@ msgstr ""
 msgid "Adaptive Charging"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Charge to Full Now"
 msgstr ""
@@ -15585,16 +16462,14 @@ msgstr ""
 msgid "Enter: request full charge"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Hardware & system information"
-msgstr ""
-
 #: progs/settings.c
 msgid "CPU, memory, storage SMART, sensors, PCI, USB   (Enter: open)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/settings.c
+msgid "Hardware & system information"
+msgstr ""
+
 #: progs/settings.c
 msgid "Connections (Wi-Fi, Ethernet)"
 msgstr ""
@@ -15613,10 +16488,6 @@ msgid "baseline (%s)"
 msgstr ""
 
 #: progs/settings.c
-msgid "CPU build optimization"
-msgstr ""
-
-#: progs/settings.c
 msgid "Enter: rebuild"
 msgstr ""
 
@@ -15624,16 +16495,18 @@ msgstr ""
 msgid "rebuilding..."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
-msgid "Copy system summary"
+msgid "CPU build optimization"
 msgstr ""
 
 #: progs/settings.c
 msgid "(Enter: copy to clipboard)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/settings.c
+msgid "Copy system summary"
+msgstr ""
+
 #: progs/settings.c
 msgid "Arrange screens...  [Enter]"
 msgstr ""
@@ -15680,18 +16553,6 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid "Tailscale: installing it; switch it on below when it is in."
-msgstr ""
-
-#: progs/settings.c
-msgid "Tailscale: switched off; removing it."
-msgstr ""
-
-#: progs/settings.c
-msgid "Tailscale: cannot run locachy-pkg."
-msgstr ""
-
-#: progs/settings.c
 msgid "Tailscale is not installed: the line above installs it."
 msgstr ""
 
@@ -15710,18 +16571,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Clash is Tor's front: put Tor through bridges or off first."
-msgstr ""
-
-#: progs/settings.c
-msgid "Clash: installing it; choose its mode below when it is in."
-msgstr ""
-
-#: progs/settings.c
-msgid "Clash: switched off; removing it."
-msgstr ""
-
-#: progs/settings.c
-msgid "Clash: cannot run locachy-pkg."
 msgstr ""
 
 #: progs/settings.c
@@ -15746,32 +16595,8 @@ msgid ""
 "running ones again)."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: type the subscription's URL"
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"The panel: open its address in Edge (on the network), with the secret shown."
-msgstr ""
-
 #: progs/settings.c
 msgid "Tor is on: switch it off on the line below before removing it."
-msgstr ""
-
-#: progs/settings.c
-msgid "Tor: cannot run locachy-pkg."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Tor: installing it (lyrebird is built from the AUR: a while); choose its way "
-"out below when it is in."
-msgstr ""
-
-#: progs/settings.c
-msgid "Tor: removing it."
 msgstr ""
 
 #: progs/settings.c
@@ -15784,32 +16609,22 @@ msgid ""
 "WebTunnel) with lyrebird installed."
 msgstr ""
 
-#. TRANSLATORS: Enter and Delete are key names; keep them.
-#: progs/settings.c
-msgid ""
-"Enter: add a bridge line (bridges.torproject.org)   Delete: remove them all"
-msgstr ""
-
-#: progs/settings.c
-msgid "Tor's state: tor-client --status"
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Bluetooth tools: installing them; switch the service on below when they are "
-"in."
-msgstr ""
-
-#: progs/settings.c
-msgid "Bluetooth tools: service off; removing them."
-msgstr ""
-
-#: progs/settings.c
-msgid "Bluetooth tools: cannot run locachy-pkg."
-msgstr ""
-
 #: progs/settings.c
 msgid "Bluetooth tools are not installed: the line above installs them."
+msgstr ""
+
+#: progs/settings.c
+msgid "rclone is not installed: the line above installs it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Bluetooth service on."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Cloud drives are being mounted under ~/Drives/<remote>; their state is shown "
+"below."
 msgstr ""
 
 #: progs/settings.c
@@ -15817,30 +16632,11 @@ msgid "Bluetooth service off."
 msgstr ""
 
 #: progs/settings.c
-msgid "Bluetooth service on."
+msgid ""
+"Cloud drives stop; files with uploads pending keep their drive until they "
+"are done."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: choose a color"
-msgstr ""
-
-#. TRANSLATORS: Enter and Delete are key names; keep them.
-#: progs/settings.c
-msgid "Enter: choose a picture in the file manager   Delete: no wallpaper"
-msgstr ""
-
-#. TRANSLATORS: Enter and Delete are key names; keep them.
-#: progs/settings.c
-msgid "Enter: press a new key (a window of foot, the terminal)   Delete: none"
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Network time on: the clock is set from the network."
 msgstr ""
@@ -15871,16 +16667,11 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"Enter: list paired devices in a terminal (pair or revoke with locachy-pair)."
+msgid "Compute service disabled."
 msgstr ""
 
 #: progs/settings.c
-msgid "Compute HTTPS API disabled."
-msgstr ""
-
-#: progs/settings.c
-msgid "Compute HTTPS API enabled."
+msgid "Compute service enabled."
 msgstr ""
 
 #: progs/settings.c
@@ -15902,34 +16693,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Windows partition size set to %d GiB (used when creating)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter, twice: reclaim the Windows partition and return its space."
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: create the Maintenance Windows partition with the size above."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default)."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: restore LOCachy first in UEFI boot order."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter: open Maintenance Windows on the desktop (also available from Home)."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: a new password for the user (it unlocks the screen, and sudo)."
 msgstr ""
 
 #: progs/settings.c
@@ -15964,31 +16727,9 @@ msgid "At boot: home at once."
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: press a new lock key   Delete: none (auto-lock still locks)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: press a new lock key   Delete: none"
-msgstr ""
-
-#: progs/settings.c
 msgid ""
 "No camera: face recognition needs one (an infrared one, as for Windows "
 "Hello)."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Face recognition: building dlib, howdy and linux-enable-ir-emitter (it takes "
-"long); then add a face."
-msgstr ""
-
-#: progs/settings.c
-msgid "Face recognition: switched off; removing them."
-msgstr ""
-
-#: progs/settings.c
-msgid "Face recognition: cannot run locachy-pkg."
 msgstr ""
 
 #: progs/settings.c
@@ -16024,16 +16765,11 @@ msgid "howdy is not installed: the Face recognition line installs it."
 msgstr ""
 
 #: progs/settings.c
-msgid "Your face no longer unlocks."
-msgstr ""
-
-#: progs/settings.c
 msgid "The lock screen and sudo take your face as well as the password."
 msgstr ""
 
-#. TRANSLATORS: Delete is the Delete key; keep it.
 #: progs/settings.c
-msgid "Delete: forget these faces (asks once more)."
+msgid "Your face no longer unlocks."
 msgstr ""
 
 #: progs/settings.c
@@ -16051,96 +16787,8 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: record your face (howdy add)."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter: find and switch on the camera's infrared emitter (linux-enable-ir-"
-"emitter configure)."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Cloud drives (rclone): installing rclone and fuse3; configure remotes below "
-"when they are in."
-msgstr ""
-
-#: progs/settings.c
-msgid "Cloud drives (rclone): unmounted; removing rclone."
-msgstr ""
-
-#: progs/settings.c
-msgid "Cloud drives (rclone): cannot run locachy-pkg."
-msgstr ""
-
-#: progs/settings.c
-msgid "rclone is not installed: the line above installs it."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Cloud drives are being mounted under ~/Drives/<remote>; their state is shown "
-"below."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Cloud drives stop; files with uploads pending keep their drive until they "
-"are done."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid ""
-"Enter: open rclone config in a terminal (iCloud, Google Drive, OneDrive, "
-"WebDAV)."
-msgstr ""
-
-#: progs/settings.c
 #, c-format
 msgid "Language: %s."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: set this computer's hostname (/etc/hostname)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Input method: installing librime and English words, then rebuilding."
-msgstr ""
-
-#: progs/settings.c
-msgid "Input method: removing Rime and its dictionaries, then rebuilding."
-msgstr ""
-
-#: progs/settings.c
-msgid "Input method: cannot run locachy-pkg."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Chinese Pinyin: installing rime-frost, its grammar model and CJK fonts, then "
-"rebuilding."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Chinese Pinyin: installing rime-frost and grammar model, then rebuilding."
-msgstr ""
-
-#: progs/settings.c
-msgid "Chinese Pinyin: removing rime-frost (English completion kept)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Chinese Pinyin: cannot run locachy-pkg."
-msgstr ""
-
-#. TRANSLATORS: Enter and Delete are key names; keep them.
-#: progs/settings.c
-msgid "Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"
 msgstr ""
 
 #: progs/settings.c
@@ -16161,12 +16809,6 @@ msgid ""
 "passphrase at power-on (no TPM key slot). Making the boot image..."
 msgstr ""
 
-#. TRANSLATORS: Enter and Delete are key names; keep them.
-#: progs/settings.c
-msgid ""
-"Enter: set the duress password (in a terminal)   Delete, twice: remove it"
-msgstr ""
-
 #: progs/settings.c
 msgid "Duress needs the duress password set and an encrypted disk."
 msgstr ""
@@ -16179,18 +16821,6 @@ msgstr ""
 msgid ""
 "Duress on: the duress password wipes the disk at power-on, on the lock "
 "screen and in sudo. Making the boot image..."
-msgstr ""
-
-#. TRANSLATORS: Enter and M are key names; keep them.
-#: progs/settings.c
-msgid ""
-"Enter: this computer's own Secure Boot keys into the firmware (setup mode)   "
-"M: Microsoft's too (Windows, Microsoft-signed boot media)"
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: fwupd's report (fwupdmgr security), with the fixes it offers"
 msgstr ""
 
 #: progs/settings.c
@@ -16206,33 +16836,6 @@ msgstr ""
 msgid "Cannot set screen brightness."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: choose a machine profile by brand."
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: the git repository LOCachy's source updates come from (or off)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: the branch of that repository to follow (main by default)."
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter: the git repository the app presets come from (or off)."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter: the branch of the app presets' repository to follow (main by default)."
-msgstr ""
-
-#. TRANSLATORS: packages is the program's name, c the c key; keep them.
-#: progs/settings.c
-msgid "The app presets installed: c in packages checks for newer ones."
-msgstr ""
-
 #: progs/settings.c
 msgid ""
 "Enter: install and select this kernel; the previous kernel stays available."
@@ -16240,17 +16843,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Applying the headers choice through the host package manifest..."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter: options added to the kernel's command line, made into the boot image."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter: make the boot image again (locachy-boot), as pacman's hooks do after "
-"updates."
 msgstr ""
 
 #: progs/settings.c
@@ -16309,11 +16901,6 @@ msgid ""
 "display from its next start."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
-msgstr ""
-
 #: progs/settings.c
 #, c-format
 msgid "Checking the declared packages against the repositories..."
@@ -16321,30 +16908,7 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "%s: installing packages in background."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s: removing packages in background."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "%s: cannot run locachy-pkg."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Fingerprint reader: installing fprintd; switch it on below when it is in."
-msgstr ""
-
-#: progs/settings.c
-msgid "Fingerprint reader: switched off; removing fprintd."
-msgstr ""
-
-#: progs/settings.c
-msgid "Fingerprint reader: cannot run locachy-pkg."
+msgid "Optional components: %s."
 msgstr ""
 
 #: progs/settings.c
@@ -16359,11 +16923,6 @@ msgstr ""
 msgid "The lock screen and sudo take a fingerprint as well as the password."
 msgstr ""
 
-#. TRANSLATORS: Delete is the Delete key; keep it.
-#: progs/settings.c
-msgid "Delete: delete these fingerprints (asks once more)."
-msgstr ""
-
 #: progs/settings.c
 msgid "Mirrors are ranked by hand only (Enter on Mirrors ranks them now)."
 msgstr ""
@@ -16375,7 +16934,6 @@ msgid_plural "Mirrors are ranked again every %d days."
 msgstr[0] ""
 msgstr[1] ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "NVIDIA driver: %s. Press Enter to apply."
@@ -16405,6 +16963,15 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
+msgid "Machine profile error: %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "No GPU power modes: locachy-gpu-power status gave none."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
 msgid "Could not change the GPU power mode: %s"
 msgstr ""
 
@@ -16420,12 +16987,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Saving the NVIDIA Dynamic Boost setting..."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter: open storage manager in a terminal (attach, format, or create btrfs "
-"array)."
 msgstr ""
 
 #: progs/settings.c
@@ -16454,11 +17015,6 @@ msgstr ""
 msgid "SSH server (sshd) enabled on Tailscale only."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: set sshd port (1-65535)."
-msgstr ""
-
 #: progs/settings.c
 msgid "sshd password login enabled (root login stays disabled)."
 msgstr ""
@@ -16467,44 +17023,13 @@ msgstr ""
 msgid "sshd password login disabled (public key only)."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: manage sshd AuthorizedKeys (add or remove public keys)."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter, twice: regenerate sshd host key."
-msgstr ""
-
-#. TRANSLATORS: Enter, e, s and Delete are key names; keep them.
-#: progs/settings.c
-msgid "Enter: open on desktop   e: settings   s: stop   Delete, twice: remove"
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: create a new Windows or Linux VM app for Home."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: configure Maintenance Windows VM hardware, ISO, and freeze."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: download and verify the Windows 11 ISO in the background."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: test the Microsoft Windows 11 download link without downloading."
-msgstr ""
-
 #: progs/settings.c
 #, c-format
 msgid "Power profile: %s."
+msgstr ""
+
+#: progs/settings.c
+msgid "Compressed RAM swap (zram) off."
 msgstr ""
 
 #: progs/settings.c
@@ -16512,12 +17037,7 @@ msgid "Compressed RAM swap (zram) on."
 msgstr ""
 
 #: progs/settings.c
-msgid "Compressed RAM swap (zram) off."
-msgstr ""
-
-#. TRANSLATORS: Enter and Delete are key names; keep them.
-#: progs/settings.c
-msgid "Enter: press a new global search key   Delete: none"
+msgid "Global search index service off."
 msgstr ""
 
 #: progs/settings.c
@@ -16525,15 +17045,11 @@ msgid "Global search index service on."
 msgstr ""
 
 #: progs/settings.c
-msgid "Global search index service off."
+msgid "Document content indexing off (file names only)."
 msgstr ""
 
 #: progs/settings.c
 msgid "Document content indexing on."
-msgstr ""
-
-#: progs/settings.c
-msgid "Document content indexing off (file names only)."
 msgstr ""
 
 #: progs/settings.c
@@ -16581,31 +17097,6 @@ msgstr[1] ""
 msgid "Never locked for want of input (the lock key and the lid still lock)."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: choose the time zone."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: set the date and time."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: open battery curves, health and handoff history."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: open hardware, storage SMART and live sensor browser."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: set up Wi-Fi or wired connections in nmtui."
-msgstr ""
-
 #: progs/settings.c
 msgid ""
 "Extended display uses GPU VA-API when supported and crisp 4:4:4; applies on "
@@ -16614,8 +17105,8 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"Extended display prefers GPU hardware decoding (H.264 if GPU lacks 4:4:4 "
-"HEVC); applies on next session."
+"Extended display decodes on the GPU only (VA-API); refused without it; "
+"applies on next session."
 msgstr ""
 
 #: progs/settings.c
@@ -16631,19 +17122,26 @@ msgstr ""
 msgid "Saved portable baseline ISA; press Enter to rebuild LOCachy now."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
-msgid "Enter: copy system and hardware summary to clipboard."
-msgstr ""
-
-#. TRANSLATORS: Enter is the Enter key; keep it.
-#: progs/settings.c
-msgid "Enter: arrange the screens with the direction buttons."
+msgid "Enter: type the subscription's URL"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Saved to %s and applied."
+msgid ""
+"The panel: open its address in Edge (on the network), with the secret shown."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: add a bridge line (bridges.torproject.org)   Delete: remove them all"
+msgstr ""
+
+#: progs/settings.c
+msgid "Tor's state: tor-client --status"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
 msgstr ""
 
 #: progs/settings.c
@@ -16656,14 +17154,6 @@ msgstr ""
 msgid ""
 "Auto disables GSP when gpu-unlock is on (580xx); Open DKMS always uses GSP "
 "firmware."
-msgstr ""
-
-#: progs/settings.c
-msgid "automatic; keeps explicit display-card choices"
-msgstr ""
-
-#: progs/settings.c
-msgid "off; leaves existing routing unchanged"
 msgstr ""
 
 #: progs/settings.c
@@ -16685,7 +17175,127 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid "Enter: allow a full charge until unplugged or for up to 24 hours."
+msgid "Enter: choose a color"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: choose a picture in the file manager   Delete: no wallpaper"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: press a new key (a window of foot, the terminal)   Delete: none"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: press a new global search key   Delete: none"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: set the date and time."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: set this computer's hostname (/etc/hostname)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: choose a machine profile by brand."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: the git repository LOCachy's source updates come from (or off)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: the branch of that repository to follow (main by default)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: the git repository the app presets come from (or off)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: the branch of the app presets' repository to follow (main by default)."
+msgstr ""
+
+#: progs/settings.c
+msgid "The app presets installed: c in packages checks for newer ones."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: options added to the kernel's command line, made into the boot image."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: make the boot image again (locachy-boot), as pacman's hooks do after "
+"updates."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: a new password for the user (it unlocks the screen, and sudo)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Delete: delete these fingerprints (asks once more)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Delete: forget these faces (asks once more)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: record your face (howdy add)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: find and switch on the camera's infrared emitter (linux-enable-ir-"
+"emitter configure)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: open rclone config in a terminal (iCloud, Google Drive, OneDrive, "
+"WebDAV)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: this computer's own Secure Boot keys into the firmware (setup mode)   "
+"M: Microsoft's too (Windows, Microsoft-signed boot media)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: fwupd's report (fwupdmgr security), with the fixes it offers"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: set the duress password (in a terminal)   Delete, twice: remove it"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: open hardware, storage SMART and live sensor browser."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: copy system and hardware summary to clipboard."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: set up Wi-Fi or wired connections in nmtui."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: open battery curves, health and handoff history."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: list paired devices in a terminal (pair or revoke with locachy-pair)."
 msgstr ""
 
 #: progs/settings.c
@@ -16705,19 +17315,100 @@ msgid ""
 "Enter: view and copy generated OpenSSH client config for this compute node."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
+#: progs/settings.c
+msgid ""
+"Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: restore LOCachy first in UEFI boot order."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: open Maintenance Windows on the desktop (also available from Home)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter: open storage manager in a terminal (attach, format, or create btrfs "
+"array)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: set sshd port (1-65535)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: manage sshd AuthorizedKeys (add or remove public keys)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter, twice: regenerate sshd host key."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: create a new Windows or Linux VM app for Home."
+msgstr ""
+
 #: progs/settings.c
 msgid "Enter: configure Maintenance Windows VM settings (winmaint.conf)."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Enter: download official Windows 11 ISO with SHA-256 verification."
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid "Enter: check Microsoft Windows 11 download service (no download)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: arrange the screens with the direction buttons."
+msgstr ""
+
+#: progs/settings.c
+msgid "automatic; keeps explicit display-card choices"
+msgstr ""
+
+#: progs/settings.c
+msgid "off; leaves existing routing unchanged"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: choose the time zone."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: press a new lock key   Delete: none"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: press a new lock key   Delete: none (auto-lock still locks)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: allow a full charge until unplugged or for up to 24 hours."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter, twice: reclaim the Windows partition and return its space."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: create the Maintenance Windows partition with the size above."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: open on desktop   e: settings   s: stop   Delete, twice: remove"
 msgstr ""
 
 #. TRANSLATORS: Enter and Delete are key names; keep them.
@@ -16796,7 +17487,17 @@ msgid "No wallpaper; the shared display shows that when it is next shown."
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "No terminal key: saved; not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
 msgid "No terminal key: saved and applied."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "No global search key: saved; not in effect: %s."
 msgstr ""
 
 #: progs/settings.c
@@ -16804,7 +17505,8 @@ msgid "No global search key: saved and applied."
 msgstr ""
 
 #: progs/settings.c
-msgid "Cannot write rc.conf."
+#, c-format
+msgid "%s: none, saved; not in effect: %s."
 msgstr ""
 
 #: progs/settings.c
@@ -16870,6 +17572,11 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
+msgid "Could not clear faces (howdy exited %d)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
 msgid "Faces: %.100s."
 msgstr ""
 
@@ -16877,6 +17584,11 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Delete again: delete every fingerprint of %.40s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not delete fingerprints (fprintd-delete exited %d)."
 msgstr ""
 
 #: progs/settings.c
@@ -17373,6 +18085,10 @@ msgid "Typewriter text:"
 msgstr ""
 
 #: progs/view-pdf-ui.inc
+msgid "Annotations can be added to PDF documents."
+msgstr ""
+
+#: progs/view-pdf-ui.inc
 msgid "This document does not allow annotations."
 msgstr ""
 
@@ -17390,6 +18106,11 @@ msgstr ""
 
 #: progs/view-pdf-ui.inc
 msgid "Author:"
+msgstr ""
+
+#: progs/view-pdf-ui.inc
+#, c-format
+msgid "Width %g"
 msgstr ""
 
 #: progs/view-pdf-ui.inc
@@ -17417,11 +18138,6 @@ msgid "Stamp symbol: %.60s"
 msgstr ""
 
 #: progs/view-pdf-ui.inc
-#, c-format
-msgid "Width %g"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
 msgid "Open Pop-up Note"
 msgstr ""
 
@@ -17431,10 +18147,6 @@ msgstr ""
 
 #: progs/view-pdf-ui.inc
 msgid "Delete"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Annotations can be added to PDF documents."
 msgstr ""
 
 #: progs/view-pdf-ui.inc
@@ -17470,18 +18182,6 @@ msgstr ""
 msgid "The Arrow tool needs line endings, which cannot be set yet."
 msgstr ""
 
-#. TRANSLATORS: %.200s is the invalid file name typed by the user.
-#: progs/view-pdf-ui.inc progs/view.c
-#, c-format
-msgid "%.200s cannot be a file's name here."
-msgstr ""
-
-#. TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N.
-#: progs/view-pdf-ui.inc progs/view.c
-#, c-format
-msgid "A file named %.300s already exists. Overwrite it? y/N"
-msgstr ""
-
 #: progs/view-pdf-ui.inc progs/view.c
 msgid "Not saved."
 msgstr ""
@@ -17491,39 +18191,11 @@ msgid "Validity: unavailable (no signature verifier here: not checked)"
 msgstr ""
 
 #: progs/view-pdf-ui.inc
-msgid "Validity: the check failed"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "The signature is cryptographically valid."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Digest Mismatch occurred."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "The requested signature is not present in the document."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
 msgid "The signature could not be verified."
 msgstr ""
 
 #: progs/view-pdf-ui.inc
 msgid "Certificate has not yet been verified."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Certificate is Trusted."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Certificate issuer isn't Trusted."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Certificate issuer is unknown."
 msgstr ""
 
 #: progs/view-pdf-ui.inc
@@ -17566,6 +18238,7 @@ msgstr ""
 msgid "Changes: none since signing"
 msgstr ""
 
+#. TRANSLATORS: %d is the number of saved revisions after the signature.
 #: progs/view-pdf-ui.inc
 #, c-format
 msgid "Changes: changed (by the revision saved %d later)"
@@ -17641,6 +18314,15 @@ msgstr ""
 #: progs/view.c
 #, c-format
 msgid "Cannot start the document renderer: %s."
+msgstr ""
+
+#: progs/view.c
+msgid ""
+"The document renderer has too many requests waiting; try again in a moment."
+msgstr ""
+
+#: progs/view.c
+msgid "Out of memory queuing request to the document renderer."
 msgstr ""
 
 #: progs/view.c
@@ -17762,6 +18444,16 @@ msgstr ""
 msgid "Cannot write %.200s: %s."
 msgstr ""
 
+#. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
+#: progs/view.c
+#, c-format
+msgid "Page %d cannot be shown: %.200s"
+msgstr ""
+
+#: progs/view.c
+msgid "invalid page size"
+msgstr ""
+
 #. TRANSLATORS: %.200s is the reason from the renderer.
 #: progs/view.c
 #, c-format
@@ -17774,12 +18466,6 @@ msgid "No memory for %d page."
 msgid_plural "No memory for %d pages."
 msgstr[0] ""
 msgstr[1] ""
-
-#. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
-#: progs/view.c
-#, c-format
-msgid "Page %d cannot be shown: %.200s"
-msgstr ""
 
 #. TRANSLATORS: %d is the page number; %.200s is the reason from the renderer.
 #: progs/view.c
@@ -17895,10 +18581,26 @@ msgstr ""
 msgid "No document.   Ctrl+O: open a file   Ctrl+Q: quit"
 msgstr ""
 
-#. TRANSLATORS: %.200s is the file name.
 #: progs/view.c
 #, c-format
 msgid "Exporting to %.200s ..."
+msgstr ""
+
+#. TRANSLATORS: %.200s is the invalid file name typed by the user.
+#: progs/view.c
+#, c-format
+msgid "File not saved: %.200s cannot be a file's name here."
+msgstr ""
+
+#: progs/view.c
+#, c-format
+msgid "%.200s cannot be a file's name here."
+msgstr ""
+
+#. TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N.
+#: progs/view.c
+#, c-format
+msgid "A file named %.300s already exists. Overwrite it? y/N"
 msgstr ""
 
 #. TRANSLATORS: %.200s is the file name.
@@ -17932,6 +18634,7 @@ msgid "Save the embedded file as:"
 msgstr ""
 
 #. TRANSLATORS: %.200s is the external URL or target.
+#. TRANSLATORS: %.200s is the folder path.
 #: progs/view.c
 #, c-format
 msgid "Cannot open %.200s."
@@ -18054,10 +18757,6 @@ msgid "End of the document"
 msgstr ""
 
 #: progs/view.c
-msgid "Back"
-msgstr ""
-
-#: progs/view.c
 msgid "Forward"
 msgstr ""
 
@@ -18156,18 +18855,7 @@ msgstr ""
 #. TRANSLATORS: %.200s is the folder path.
 #: progs/view.c
 #, c-format
-msgid "%.200s shown in the file manager."
-msgstr ""
-
-#: progs/view.c
-#, c-format
-msgid "Cannot open a files window for %.200s."
-msgstr ""
-
-#. TRANSLATORS: %.200s is the folder path; %s is the system error message.
-#: progs/view.c
-#, c-format
-msgid "Cannot open the folder %.200s: %s."
+msgid "Opening %.200s in the file manager."
 msgstr ""
 
 #. TRANSLATORS: follows the current page number in the presentation bar; %d is the total page count.
@@ -18316,12 +19004,6 @@ msgstr ""
 #: progs/view.c
 #, c-format
 msgid "File not saved: %.200s: %s."
-msgstr ""
-
-#. TRANSLATORS: %.200s is the invalid file name typed by the user.
-#: progs/view.c
-#, c-format
-msgid "File not saved: %.200s cannot be a file's name here."
 msgstr ""
 
 #: progs/view.c
@@ -18534,29 +19216,6 @@ msgstr ""
 msgid "Focal Length"
 msgstr ""
 
-#: progs/view.c
-#, c-format
-msgid "%.0f byte"
-msgid_plural "%.0f bytes"
-msgstr[0] ""
-msgstr[1] ""
-
-#. TRANSLATORS: file sizes, KDE's binary units.
-#: progs/view.c
-#, c-format
-msgid "%.1f KiB"
-msgstr ""
-
-#: progs/view.c
-#, c-format
-msgid "%.1f MiB"
-msgstr ""
-
-#: progs/view.c
-#, c-format
-msgid "%.1f GiB"
-msgstr ""
-
 #. TRANSLATORS: an image's size in pixels and its megapixels.
 #: progs/view.c
 #, c-format
@@ -18597,16 +19256,4 @@ msgstr ""
 
 #: progs/view.c
 msgid "Show more details..."
-msgstr ""
-
-#: progs/packages.c
-msgid "Updates: reboot the machine cleanly (waits for any running system job)"
-msgstr ""
-
-#: progs/packages.c
-msgid "Reboot the machine now? (If a system job is running, init waits for it to finish.)"
-msgstr ""
-
-#: progs/packages.c
-msgid "Restart from home or over SSH: this window cannot reach the system."
 msgstr ""

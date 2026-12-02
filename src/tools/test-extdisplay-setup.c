@@ -202,8 +202,8 @@ static void crossing(void)
     /* A scan refused while a lease is active: an error shown, not a broken channel. */
     extdisplay_setup_init(&s, -1);
     s.state = EXTDISPLAY_SETUP_SCANNING;
-    CHECK(extdisplay_setup_line(&s, "error busy", NULL, 0) == EXTDISPLAY_SETUP_EV_SCAN_ERROR && s.state == EXTDISPLAY_SETUP_LIST);
-    CHECK(strcmp(s.error, "busy") == 0 && s.count == 0);
+    CHECK(extdisplay_setup_line(&s, "error retry busy", NULL, 0) == EXTDISPLAY_SETUP_EV_SCAN_ERROR && s.state == EXTDISPLAY_SETUP_LIST);
+    CHECK(strcmp(s.error, "busy") == 0 && s.error_retry && s.count == 0);
     /* A lease with another name, while cancelling, is still a broken channel. */
     extdisplay_setup_init(&s, -1);
     s.state = EXTDISPLAY_SETUP_CANCELLING;
@@ -298,6 +298,8 @@ static void refusals(void)
     }
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
     CHECK(extdisplay_setup_line(&s, "error ", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
+    CHECK(extdisplay_setup_line(&s, "error retry ", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING;
     CHECK(extdisplay_setup_line(&s, "paired", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
 
@@ -522,7 +524,7 @@ static void auto_request(struct extdisplay_auto *a, struct extdisplay_setup *s, 
 static const char tb_up[] = "iface tb0 thunderbolt-net up 8 02:00:00:00:00:01";
 static const char tb_down[] = "iface tb0 thunderbolt-net down 8 02:00:00:00:00:01";
 static const char tb_pair[] = "pair tb0 8 02:00:00:00:00:01";
-static const char prep_address[] = "error the cable has carrier but no usable IPv6 link-local address";
+static const char prep_address[] = "error retry the cable has carrier but no usable IPv6 link-local address";
 
 static void scan_recovery(void)
 {
@@ -538,17 +540,17 @@ static void scan_recovery(void)
 
     /* Scan errors never immediately scan again or suppress a future pair.
      * A refused initial watch did not subscribe on the broker side. */
-    auto_reply(&a, &s, "error busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 10.0);
+    auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 10.0);
     auto_request(&a, &s, sv[1], 10.0, "");
     auto_request(&a, &s, sv[1], 10.49, "");
     auto_request(&a, &s, sv[1], 10.5, "watch");
-    auto_reply(&a, &s, "error busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 10.5);
+    auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 10.5);
     auto_request(&a, &s, sv[1], 11.49, "");
     auto_request(&a, &s, sv[1], 11.5, "watch");
-    auto_reply(&a, &s, "error busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 11.5);
+    auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 11.5);
     auto_request(&a, &s, sv[1], 13.49, "");
     auto_request(&a, &s, sv[1], 13.5, "watch");
-    auto_reply(&a, &s, "error busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 13.5);
+    auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 13.5);
     auto_request(&a, &s, sv[1], 1000.0, "");
     CHECK(s.count == 0 && !s.watching && !a.suppressed && !strcmp(s.error, "busy"));
 
@@ -561,7 +563,7 @@ static void scan_recovery(void)
     auto_request(&a, &s, sv[1], 2000.0, "");
     auto_reply(&a, &s, "changed", EXTDISPLAY_SETUP_EV_CHANGED, 2000.0);
     auto_request(&a, &s, sv[1], 2000.0, "scan");
-    auto_reply(&a, &s, "error busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 2000.0);
+    auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 2000.0);
     auto_request(&a, &s, sv[1], 2000.49, "");
     auto_request(&a, &s, sv[1], 2000.5, "scan");
     auto_list(&a, &s, tb_up, 2000.5);
@@ -595,7 +597,7 @@ static void preparation_recovery(void)
 
     /* A stale lease and two empty snapshots, without any netlink event.
      * The original name, identity and carrier are unchanged on return. */
-    auto_reply(&a, &s, "error the previous lease of this device did not end cleanly; it is not back in locachy-net yet",
+    auto_reply(&a, &s, "error retry the previous lease of this device did not end cleanly; it is not back in locachy-net yet",
                EXTDISPLAY_SETUP_EV_ERROR, 20.0);
     auto_request(&a, &s, sv[1], 20.49, "");
     auto_request(&a, &s, sv[1], 20.5, "scan");
@@ -614,7 +616,7 @@ static void preparation_recovery(void)
     auto_reply(&a, &s, "preparing tb0 address", EXTDISPLAY_SETUP_EV_PROGRESS, 23.5);
     auto_reply(&a, &s, prep_address, EXTDISPLAY_SETUP_EV_ERROR, 33.5);
     CHECK(!strcmp(request(sv[1]), "scan"));
-    CHECK(a.suppressed && !strcmp(s.error, prep_address + 6));
+    CHECK(a.suppressed && !strcmp(s.error, prep_address + strlen("error retry ")));
     auto_list(&a, &s, tb_up, 1000.0);
     auto_request(&a, &s, sv[1], 1000.0, "");
     CHECK(s.count == 1 && a.suppressed);
@@ -632,7 +634,7 @@ static void preparation_recovery(void)
     auto_request(&a, &s, sv[1], 1003.0, tb_pair);
 
     /* The first post-retry snapshot may already find the same restored link. */
-    auto_reply(&a, &s, "error the cable interface disappeared", EXTDISPLAY_SETUP_EV_ERROR, 1004.0);
+    auto_reply(&a, &s, "error retry the cable interface disappeared", EXTDISPLAY_SETUP_EV_ERROR, 1004.0);
     auto_request(&a, &s, sv[1], 1004.0, "");
     auto_request(&a, &s, sv[1], 1004.5, "scan");
     auto_list(&a, &s, tb_up, 1004.5);
@@ -653,6 +655,8 @@ static void manual_and_auth_refusals(void)
     } cases[] = {
         { "error the selected interface changed; choose it again", EXTDISPLAY_SETUP_EV_ERROR, 0, 0 },
         { "error the session namespace is not link-local only", EXTDISPLAY_SETUP_EV_ERROR, 0, 0 },
+        /* The class decides, not the wording: a final refusal is never retried. */
+        { "error the cable interface disappeared", EXTDISPLAY_SETUP_EV_ERROR, 0, 0 },
         { "ended handshake-failed", EXTDISPLAY_SETUP_EV_ENDED, 0, 0 },
         { "ended error", EXTDISPLAY_SETUP_EV_ENDED, 0, 0 },
         { "ended carrier-lost", EXTDISPLAY_SETUP_EV_ENDED, 0, 1 }, /* old result crossed Esc */

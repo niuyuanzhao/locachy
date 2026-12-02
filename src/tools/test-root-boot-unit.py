@@ -5,6 +5,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,122 @@ class RootBoot(unittest.TestCase):
             self.assertEqual(line, quiet)
             self.assertIn("left out", err)
             self.assertEqual(cmdline('boot_cmdline="$(id)"\n')[0], quiet)
+
+    def test_initramfs_modules_are_packed_indexed_and_loaded_by_device(self):
+        """locachy-boot's module packing on this machine's real kernel, then the
+        initramfs's coldplug (modload, test-init-initramfs.c) over that image:
+        a disk and a USB keyboard get their packed drivers; a GPU gets nothing
+        (its driver is not in the image); a driver modprobe.d blacklists stays
+        out."""
+        release = os.uname().release
+        modules = Path("/usr/lib/modules") / release
+        tools = [shutil.which(t) for t in ("depmod", "modprobe", "cc")]
+        if not (modules / "modules.dep").is_file() or not all(tools):
+            self.skipTest("needs a Linux kernel's modules, kmod and cc (harness on the build host)")
+        source = Path(__file__).resolve().parents[1]
+        script = (source / "link/locachy-boot").read_text()
+        functions = script[script.index("# Whether kernel module $1 is built into"):script.index("# intel_iommu=on")]
+        block = script[script.index("    # The kernel's modules in the image"):script.index("\nfi\n# The key table")]
+        with tempfile.TemporaryDirectory(prefix="initramfs-modules-", dir=SCRATCH) as temp:
+            temp = Path(temp)
+            conf = temp / "modprobe.d"
+            conf.mkdir()
+            (conf / "keep-out.conf").write_text("blacklist uas\n")
+            body = block.replace("/etc/modprobe.d", str(conf)) \
+                        .replace("/usr/local/lib/modprobe.d", str(temp / "none-1")) \
+                        .replace("/usr/lib/modprobe.d", str(temp / "none-2"))
+
+            def pack(work, luks, required=()):
+                work.mkdir()
+                (work / "initramfs.list").write_text("")
+                (work / "req.list").write_text("".join(r + "\n" for r in required))
+                run = subprocess.run(["sh", "-euc", 'version="$1"; work="$2"; want_luks="$3"\n' + functions + body,
+                                      "sh", release, str(work), luks], capture_output=True, text=True, timeout=300)
+                return run
+
+            work = temp / "work"
+            run = pack(work, "1")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            entries = (work / "initramfs.list").read_text().splitlines()
+            packed = {Path(line.split()[1]).name.split(".")[0].replace("-", "_") for line in entries
+                      if line.startswith("file /usr/lib/modules/") and ".ko" in line}
+            self.assertTrue(packed, "no module packed")
+            self.assertFalse([e for e in entries if "/kernel/drivers/gpu/" in e], "a GPU driver was packed")
+            self.assertTrue([e for e in entries if "/kernel/drivers/hid/" in e], "no keyboard (HID) driver packed")
+            skipped = [e for e in entries if "/kernel/drivers/usb/host/" in e and
+                       any(s in e.replace("-", "_") for s in ("_cs.", "sl811_hcd", "isp116x_hcd"))]
+            self.assertFalse(skipped, "mkinitcpio's usb/host filter was not applied")
+            self.assertIn(f"file {conf}/keep-out.conf {conf}/keep-out.conf 0644 0 0", entries)
+            for index in ("modules.dep", "modules.alias", "modules.dep.bin", "modules.devname"):
+                self.assertIn(f"file /usr/lib/modules/{release}/{index} {work}/modules/usr/lib/modules/{release}/"
+                              f"{index} 0644 0 0", entries)
+            # The image root as the cpio list lays it out: the index and modules
+            # (already in the stage), modprobe.d at its own path.
+            image = work / "modules"
+            (image / "etc/modprobe.d").mkdir(parents=True)
+            shutil.copy(conf / "keep-out.conf", image / "etc/modprobe.d/keep-out.conf")
+            # Devices by their modaliases: an NVMe controller, a USB disk's
+            # interface (UAS and Bulk-Only), a GPU.
+            aliases = {
+                "nvme": "pci:v0000144Dd0000A808sv0000144Dsd0000A801bc01sc08i02",
+                "uas": "usb:v174Cp55AAd0100dc00dsc00dp00ic08isc06ip62in00",
+                "bot": "usb:v174Cp55AAd0100dc00dsc00dp00ic08isc06ip50in01",
+                "gpu": "pci:v000010DEd00002520sv0000103Csd000088D1bc03sc00i00",
+                "keyboard": "usb:v046DpC31Cd6400dc00dsc00dp00ic03isc01ip01in00",
+                "hid": "hid:b0003g0001v0000046Dp0000C31C",
+            }
+            sysfs = temp / "sysfs"
+            for name, alias in aliases.items():
+                (sysfs / "devices" / name).mkdir(parents=True)
+                (sysfs / "devices" / name / "modalias").write_text(alias + "\n")
+            (sysfs / "cmdline").write_text("quiet\n")
+            harness = temp / "initramfs-coldplug"
+            # Linked with the base library as every C test (tools/base-library.sh:
+            # the runner's LOCACHY_BASE_LIB, else one built here).
+            link = subprocess.run(["sh", "-c", 'src=$0; . "$src/tools/base-library.sh" && base_for_tests "$1" >&2 && '
+                                   'printf "%s" "$BASE_TEST_LINK"', str(source), str(temp / "base-lib")],
+                                  check=True, capture_output=True, text=True, timeout=1800).stdout.split()
+            subprocess.run(["cc", "-O2", "-flto=auto", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE",
+                            f"-I{source}/base/include", f"-I{source}/base", str(source / "tools/test-init-initramfs.c"),
+                            *link, "-o", str(harness)],
+                           check=True, timeout=600)
+
+            def coldplug():
+                out = subprocess.run([str(harness), str(image), str(sysfs)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                return {line.split()[1] for line in out.stdout.splitlines() if line.startswith("loaded ")}
+
+            def wants(alias):
+                out = subprocess.run(["modprobe", "-S", release, "-R", alias], capture_output=True, text=True)
+                return {m.replace("-", "_") for m in out.stdout.split()}
+
+            loaded = coldplug()
+            uas = {"uas"} & wants(aliases["uas"]) & packed  # the driver keep-out.conf names
+            self.assertTrue(uas, "this kernel packs no uas module for a UAS disk")
+            builtin = {Path(line).name.split(".")[0].replace("-", "_")
+                       for line in (modules / "modules.builtin").read_text().split()}
+            self.assertTrue(wants(aliases["keyboard"]) & (packed | builtin), "no driver for a USB keyboard")
+            self.assertTrue(loaded <= packed, loaded - packed)
+            for name in ("nvme", "bot", "keyboard", "hid"):
+                for module in (wants(aliases[name]) & packed) - uas:
+                    self.assertIn(module, loaded, f"{name}: its packed driver {module} was not loaded")
+            self.assertFalse(wants(aliases["gpu"]) & loaded, "a GPU driver was loaded in the initramfs")
+            self.assertFalse(uas & loaded, "a driver modprobe.d blacklists was loaded")
+            # Without the blacklist the same device gets that driver: the
+            # blacklist is what kept it out.
+            (image / "etc/modprobe.d/keep-out.conf").unlink()
+            self.assertTrue(uas <= coldplug())
+
+            # Without LUKS2 no device-mapper or crypto module is packed; a
+            # required driver this kernel cannot provide stops the build.
+            plain = temp / "plain"
+            run = pack(plain, "0")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("/kernel/drivers/md/", (plain / "initramfs.list").read_text())
+            self.assertNotIn("/kernel/drivers/hid/", (plain / "initramfs.list").read_text())
+            run = pack(temp / "missing", "0", required=["pci:v0000FFFFd0000FFFFsv0000FFFFsd0000FFFFbcFFscFFiFF"])
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("the boot image is not made", run.stderr)
 
     def test_harness_boots_built_esp_without_host_network_or_disks(self):
         text = Path(__file__).with_name("test-root-boot.sh").read_text()

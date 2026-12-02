@@ -130,16 +130,12 @@ int extdisplay_hello_input_caps(const char *data, size_t size, uint32_t *caps);
 
 /* Derive hello videoCaps bitmask from worker READY flags (bit 0 sw H.264,
  * bit 1 sw HEVC, bit 2 hw H.264, bit 3 hw HEVC 4:2:0, bit 4 hw HEVC 4:4:4)
- * and decode_mode ("auto", "hw", "sw"). */
+ * and decode_mode: "auto" (hardware profiles when VA-API decodes any, else
+ * software H.264 and HEVC 4:2:0), "hw" (hardware-decoded profiles only; 0 when
+ * VA-API decodes none), "sw" (every software codec). */
 uint32_t extdisplay_select_video_caps(uint32_t worker_caps, const char *decode_mode);
 
 /* The receiver's messages: their length, or -1 (invalid or does not fit). */
-int extdisplay_hello(char *out, size_t size, uint32_t width, uint32_t height, double scale,
-              int h264, int hevc);
-int extdisplay_hello_named(char *out, size_t size, uint32_t width, uint32_t height, double scale,
-                    int h264, int hevc, const char *host, const char *model);
-int extdisplay_hello_caps(char *out, size_t size, uint32_t width, uint32_t height, double scale,
-                    int h264, int hevc, const char *host, const char *model, uint32_t input_caps);
 int extdisplay_hello_full(char *out, size_t size, uint32_t width, uint32_t height, double scale,
                     uint32_t video_caps, const char *host, const char *model, uint32_t input_caps);
 int extdisplay_key_json(char *out, size_t size, uint32_t device, uint32_t code,
@@ -153,7 +149,6 @@ int extdisplay_cancel_json(char *out, size_t size);
 /* With capsLock negotiated, the Mac sends absolute capsLockState (after welcome,
  * before streamConfig, then on each change) and the receiver sends only
  * capsLockToggle. Neither is ever dropped under backpressure. */
-int extdisplay_caps_lock_state_json(char *out, size_t size, int state);
 int extdisplay_caps_lock_toggle_json(char *out, size_t size);
 
 /* Additive tablet and multi-touch wire formatters (used only when the peer's

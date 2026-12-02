@@ -14,10 +14,51 @@
 #include "include/base.h"
 #include "include/monitor-mode.h"
 
-static const char *const mode_connector_types[] = {
-    "Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS", "Component",
-    "DIN", "DP", "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI", "Writeback", "SPI", "USB"
-};
+const char *drm_connector_type_name(uint32_t type)
+{
+    static const char *const names[] = {
+        "Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS", "Component",
+        "DIN", "DP", "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI", "Writeback", "SPI", "USB"
+    };
+    return type < sizeof names / sizeof names[0] ? names[type] : "Unknown";
+}
+
+int monitor_mode_millihz(const struct drm_mode_modeinfo *mode)
+{
+    if (!mode->htotal || !mode->vtotal) return (int)mode->vrefresh * 1000;
+    int64_t refresh = ((int64_t)mode->clock * 1000000 / mode->htotal + mode->vtotal / 2) / mode->vtotal;
+    if (mode->flags & DRM_MODE_FLAG_INTERLACE) refresh *= 2;
+    if (mode->flags & DRM_MODE_FLAG_DBLSCAN) refresh /= 2;
+    if (mode->vscan > 1) refresh /= mode->vscan;
+    return refresh > 0 && refresh <= INT32_MAX ? (int)refresh : 0;
+}
+
+int monitor_mode_same(const struct drm_mode_modeinfo *a, const struct drm_mode_modeinfo *b)
+{
+    return a->hdisplay == b->hdisplay && a->vdisplay == b->vdisplay &&
+           monitor_mode_millihz(a) == monitor_mode_millihz(b) &&
+           !!(a->flags & DRM_MODE_FLAG_INTERLACE) == !!(b->flags & DRM_MODE_FLAG_INTERLACE);
+}
+
+int monitor_mode_choose(const struct drm_mode_modeinfo *modes, unsigned count,
+                        const struct drm_mode_modeinfo *current,
+                        int width, int height, int refresh_mhz)
+{
+    int best = -1, rank = -1;
+    for (unsigned i = 0; i < count; i++) {
+        const struct drm_mode_modeinfo *m = &modes[i];
+        if (!m->hdisplay || !m->vdisplay) continue;
+        if (width > 0 && (m->hdisplay != width || m->vdisplay != height)) continue;
+        if (refresh_mhz > 0 && monitor_mode_millihz(m) != refresh_mhz) continue;
+        int score = current && current->hdisplay && monitor_mode_same(m, current) ? 2 :
+                    (m->type & DRM_MODE_TYPE_PREFERRED) ? 1 : 0;
+        if (score > rank) {
+            rank = score;
+            best = (int)i;
+        }
+    }
+    return best;
+}
 
 static int connector_modes(int fd, uint32_t id, const char *name, struct monitor_mode *out, int max)
 {
@@ -25,8 +66,7 @@ static int connector_modes(int fd, uint32_t id, const char *name, struct monitor
         struct drm_mode_get_connector c = { .connector_id = id };
         if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
         char actual[64];
-        snprintf(actual, sizeof actual, "%s-%u", c.connector_type < sizeof mode_connector_types / sizeof *mode_connector_types ?
-                 mode_connector_types[c.connector_type] : "Unknown", c.connector_type_id);
+        snprintf(actual, sizeof actual, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
         if (strcmp(name, actual)) return -2;
         if (c.connection != 1 || !c.count_modes) return 0;
         uint32_t count = c.count_modes;

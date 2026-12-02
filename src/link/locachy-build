@@ -1,5 +1,5 @@
 #!/bin/bash
-# locachy-build [-b] [-i] [-r] PKG...: build AUR packages, with pikaur, in a
+# locachy-build [-i] [-r] PKG...: build AUR packages, with pikaur, in a
 # build root of their own, as a container is: an overlay over / made for this
 # run and thrown away after it, in locachy-net, where builds run as the build
 # user, locachy-builder (make.sh makes it). Its home, /var/lib/locachy/builder/
@@ -17,14 +17,12 @@
 # bootstrap them). An AUR package LOCachy changes is the AUR's recipe with a
 # sed script of LOCachy's applied (aur-patches/NAME.sed), whether asked for
 # or needed by another. One run at a time.
-#   -b   run detached in the root cgroup (idle priority, never frozen on switch;
-#        logs to /var/log/locachy/build.log)
 #   -i   install the built package(s) into the system root when done
 #   -r   build again even an AUR package already built (pikaur --rebuild)
 # locachy-build --files ROOT PKG...: the files of /var/cache/locachy-pkgs to
 # install for PKG... into ROOT: each one's newest package, and those of the
 # dependencies that neither ROOT nor the repositories have.
-# locachy-build [-b] [-i] [-r] --local NAME: the local recipe
+# locachy-build [-i] [-r] --local NAME: the local recipe
 # /usr/local/src/locachy/pkgbuilds/NAME, copied into this build root and run
 # as the build user (never sourced by root). Dependencies are installed only
 # in that root. Its root-owned build record follows the packages into the
@@ -227,11 +225,12 @@ def shown(text):
 local, local_info = {}, {}
 if installation:
     from pathlib import Path
-    import importlib.util, tempfile
-    spec = importlib.util.spec_from_file_location('locachy_upstream', Path(source) / 'link/locachy_upstream.py')
-    upstream = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(upstream)
+    import tempfile
+    sys.path.insert(0, str(Path(source) / 'link'))
+    import locachy_upstream as upstream
     for metadata in (Path(source) / 'pkgbuilds').glob('*/upstream.json'):
+        if upstream.is_git_tracked(metadata.parent):
+            continue  # built by its own tool (locachy-build --local), not an install-time overlay
         local[metadata.parent.name] = json.loads(metadata.read_text())
     requested = []
     for name in sys.argv[1:]:
@@ -328,11 +327,11 @@ check_jobserver() {
         if check_option makeflags n; then printf disabled; fi
     ') || die 'could not check makepkg jobserver configuration'
     [ "$flags_option" != disabled ] || defer_jobserver 'makepkg configuration disables MAKEFLAGS'
-    # Only audited tracked recipes can use the pool. Neither GNU Make nor
-    # Ninja joins it if the recipe forces its own -j; the known MuPDF -j1
-    # is safe and is not changed here.
-    case "$name" in
-        libmupdf|libpaper)
+    # Only recipes whose reviewed upstream.json declares their build tool
+    # ("jobserver": "make" or "ninja") can use the pool. Neither GNU Make nor
+    # Ninja joins it if the recipe forces its own -j.
+    case "${LOCACHY_BUILD_JOBSERVER_KIND:-}" in
+        make)
             features=$(as_builder /usr/bin/make --no-print-directory -f - <<'MAKE'
 probe:
 	@printf '%s\n' '$(.FEATURES)'
@@ -340,12 +339,12 @@ MAKE
             ) || defer_jobserver 'could not query target GNU Make features'
             [[ " $features " == *' jobserver-fifo '* ]] || defer_jobserver 'target GNU Make lacks FIFO jobserver support'
             ;;
-        labwc-locachy|libinput|libinput-tools)
+        ninja)
             version=$(as_builder /usr/bin/ninja --version) || defer_jobserver 'could not query target Ninja version'
             [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(vercmp "$version" 1.13.0)" -ge 0 ] ||
                 defer_jobserver "target Ninja $version lacks supported FIFO jobserver (need 1.13 or newer)"
             ;;
-        *) defer_jobserver 'recipe is not approved for the shared jobserver' ;;
+        *) defer_jobserver 'its upstream.json declares no shared jobserver build tool' ;;
     esac
 }
 
@@ -799,7 +798,20 @@ PY
     fi
     # The newest file of package $1, built before (root's cache) or now.
     built() {
-        ls -t "$out/$1"-[0-9]*.pkg.tar.zst "$handover/$1"-[0-9]*.pkg.tar.zst 2>/dev/null | head -1 || true
+        local want=$1 f pkginfo name version best_ver= best_file=
+        for f in "$handover"/*.pkg.tar.zst "$out"/*.pkg.tar.zst; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            pkginfo=$(bsdtar -xOf "$f" .PKGINFO 2>/dev/null) || continue
+            name=$(awk '/^pkgname = / { sub(/^pkgname = /, ""); print; exit }' <<<"$pkginfo")
+            [ "$name" = "$want" ] || continue
+            version=$(awk '/^pkgver = / { sub(/^pkgver = /, ""); print; exit }' <<<"$pkginfo")
+            [ -n "$version" ] || continue
+            if [ -z "$best_ver" ] || [ "$(vercmp "$version" "$best_ver")" -gt 0 ]; then
+                best_ver=$version
+                best_file=$f
+            fi
+        done
+        [ -z "$best_file" ] || printf '%s\n' "$best_file"
     }
     build_one() {
         local pkg=$1 d f deps info repo_deps=() aur_deps=() src="$home/bootstrap/$1"
@@ -829,7 +841,14 @@ PY
         done
         if [ "$pkg" = "pikaur-static" ]; then
             # pikaur-static as root builds as the build user unless told otherwise.
-            sed -i '/make standalone/i sed -i '\''s/mode="r|gz"/mode="r|*"/'\'' pikaur_static/pypyalpm.py; sed -i '\''/import os/a import sys\\nif os.geteuid() == 0 and not any(a.startswith("--user-id") for a in sys.argv): sys.argv[1:1] = ["--user-id='"$uid"'", "--group-id='"$gid"'"]'\'' pikaur_static/pikaur-static.py' "$src/PKGBUILD"
+            # Fail closed if upstream refactored PKGBUILD or either target Python
+            # file so an inline sed silently matching nothing cannot pass.
+            cp "$src/PKGBUILD" "$src/PKGBUILD.aur"
+            sed -i '/make standalone/i cp pikaur_static/pypyalpm.py pikaur_static/pypyalpm.py.orig && sed -i '\''s/mode="r|gz"/mode="r|*"/'\'' pikaur_static/pypyalpm.py && ! cmp -s pikaur_static/pypyalpm.py pikaur_static/pypyalpm.py.orig && rm -f pikaur_static/pypyalpm.py.orig || { echo "locachy-build: pikaur-static patch no longer matches pikaur_static/pypyalpm.py" >&2; exit 1; }\ncp pikaur_static/pikaur-static.py pikaur_static/pikaur-static.py.orig && sed -i '\''/import os/a import sys\\nif os.geteuid() == 0 and not any(a.startswith("--user-id") for a in sys.argv): sys.argv[1:1] = ["--user-id='"$uid"'", "--group-id='"$gid"'"]'\'' pikaur_static/pikaur-static.py && ! cmp -s pikaur_static/pikaur-static.py pikaur_static/pikaur-static.py.orig && rm -f pikaur_static/pikaur-static.py.orig || { echo "locachy-build: pikaur-static patch no longer matches pikaur_static/pikaur-static.py" >&2; exit 1; }' "$src/PKGBUILD"
+            if cmp -s "$src/PKGBUILD" "$src/PKGBUILD.aur"; then
+                die "pikaur-static: inline patch no longer matches the AUR PKGBUILD (no 'make standalone' line)"
+            fi
+            rm -f "$src/PKGBUILD.aur"
         fi
         as_builder env PKGDEST="$handover" bash -c "cd '$src' && makepkg -f --noconfirm --nocheck"
     }
@@ -927,9 +946,11 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         mount --bind /var/cache/pacman/pkg "$root/var/cache/pacman/pkg"
     fi
     if [ -f /etc/netns/locachy-net/resolv.conf ]; then
-        cp -f /etc/netns/locachy-net/resolv.conf "$root/etc/resolv.conf" 2>/dev/null || true
+        cp -f /etc/netns/locachy-net/resolv.conf "$root/etc/resolv.conf" ||
+            die "cannot copy /etc/netns/locachy-net/resolv.conf into the build root"
     else
-        cp -f /etc/resolv.conf "$root/etc/resolv.conf" 2>/dev/null || true
+        cp -f /etc/resolv.conf "$root/etc/resolv.conf" ||
+            die "cannot copy /etc/resolv.conf into the build root"
     fi
     cp -f "$0" "$root/usr/local/bin/locachy-build"
     # Its own environment, none of the caller's: root's home there (pikaur
@@ -939,6 +960,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         ${prepare:+LOCACHY_BUILD_PREPARE=/run/locachy-update}
         ${build_jobserver:+LOCACHY_BUILD_JOBSERVER=$root_jobserver}
         ${build_jobs:+LOCACHY_BUILD_JOBS=$build_jobs}
+        ${LOCACHY_BUILD_JOBSERVER_KIND:+LOCACHY_BUILD_JOBSERVER_KIND=$LOCACHY_BUILD_JOBSERVER_KIND}
         LOCACHY_BUILD_REPO_ONLY="${LOCACHY_BUILD_REPO_ONLY:-0}")
     net=()
     [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
@@ -1176,18 +1198,147 @@ if deps:
         sys.stderr.write((p.stdout or '') + (p.stderr or ''))
         sys.exit(p.returncode or 1)
 PY
+                # Refresh ld.so.cache inside the disposable target root (hooks
+                # were suppressed during pacman -Su/-U) so libraries configured
+                # via /etc/ld.so.conf.d resolve accurately during ELF checks.
+                chroot "$root" ldconfig -X >/dev/null ||
+                    die "cannot refresh the ld.so cache of the target root"
                 for name in "${aur_names[@]}"; do
                     [ -n "$name" ] || continue
                     mkdir -p "$run/gate/$name"
                     chroot "$root" pacman -Qi "$name" >"$run/gate/$name/runner.log" 2>&1 ||
                         die "$name: prepared AUR package is not installed in target root"
+                    if ! python3 -I - "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1 <<'PY'
+import json, os, struct, subprocess, sys
+
+root, pkg, builds_path = sys.argv[1], sys.argv[2], sys.argv[3]
+pkg_names = [pkg]
+if os.path.isfile(builds_path):
+    try:
+        with open(builds_path, encoding='utf-8') as f:
+            builds = json.load(f)
+        for extra in builds.get(pkg, {}).get('extra_artifacts', []):
+            ename = extra.get('name')
+            if ename and ename not in pkg_names:
+                pkg_names.append(ename)
+    except (OSError, ValueError):
+        pass
+
+host_arch = os.uname().machine
+
+def elf_arch_info(host_path):
+    """Return (ei_class, e_machine) for regular ET_EXEC/ET_DYN ELF files, else None."""
+    if os.path.islink(host_path) or not os.path.isfile(host_path):
+        return None
+    # Kernel modules (.ko / compressed .ko.*) are relocatable objects (ET_REL)
+    # and never dynamically linked via the userspace loader.
+    base = os.path.basename(host_path)
+    if base.endswith('.ko') or '.ko.' in base:
+        return None
+    try:
+        with open(host_path, 'rb') as f:
+            hdr = f.read(20)
+    except OSError:
+        return None
+    if len(hdr) < 20 or hdr[:4] != b'\x7fELF':
+        return None
+    ei_class, ei_data = hdr[4], hdr[5]
+    if ei_data == 1:
+        e_type, e_machine = struct.unpack('<HH', hdr[16:20])
+    elif ei_data == 2:
+        e_type, e_machine = struct.unpack('>HH', hdr[16:20])
+    else:
+        return None
+    # 2 = ET_EXEC, 3 = ET_DYN (skip ET_REL=1 / ET_CORE=4).
+    if e_type not in (2, 3):
+        return None
+    return ei_class, e_machine
+
+def resolve_cmd(ei_class, e_machine, guest_path):
+    if host_arch == 'x86_64':
+        if ei_class == 2 and e_machine == 62:
+            if os.path.exists(os.path.join(root, 'usr/lib/ld-linux-x86-64.so.2')):
+                return ['chroot', root, '/usr/lib/ld-linux-x86-64.so.2', '--list', guest_path]
+            return ['chroot', root, 'ldd', guest_path]
+        if ei_class == 1 and e_machine == 3:
+            if os.path.exists(os.path.join(root, 'usr/lib/ld-linux.so.2')):
+                return ['chroot', root, '/usr/lib/ld-linux.so.2', '--list', guest_path]
+            return None
+        return None
+    if host_arch == 'aarch64':
+        if ei_class == 2 and e_machine == 183:
+            if os.path.exists(os.path.join(root, 'usr/lib/ld-linux-aarch64.so.1')):
+                return ['chroot', root, '/usr/lib/ld-linux-aarch64.so.1', '--list', guest_path]
+            return ['chroot', root, 'ldd', guest_path]
+        return None
+    return ['chroot', root, 'ldd', guest_path]
+
+def has_dynamic_needed(guest_path):
+    p = subprocess.run(['chroot', root, 'readelf', '-d', guest_path], capture_output=True, text=True)
+    if p.returncode != 0:
+        # Fall back to dynamic resolution if readelf is unavailable or could not inspect it.
+        return True
+    return '(NEEDED)' in p.stdout
+
+root_real = os.path.realpath(root)
+checked = 0
+failures = []
+for target_pkg in pkg_names:
+    listed = subprocess.run(['chroot', root, 'pacman', '-Qlq', target_pkg], capture_output=True, text=True)
+    if listed.returncode != 0:
+        sys.stderr.write((listed.stdout or '') + (listed.stderr or ''))
+        sys.exit(listed.returncode or 1)
+    for raw in listed.stdout.splitlines():
+        guest_path = raw.strip()
+        if not guest_path.startswith('/') or guest_path.endswith('/'):
+            continue
+        rel = guest_path.lstrip('/')
+        host_path = os.path.join(root, rel)
+        if os.path.islink(host_path):
+            continue
+        if os.path.commonpath([root_real, os.path.realpath(host_path)]) != root_real:
+            continue
+        arch = elf_arch_info(host_path)
+        if arch is None:
+            continue
+        if not has_dynamic_needed(guest_path):
+            continue
+        cmd = resolve_cmd(arch[0], arch[1], guest_path)
+        if cmd is None:
+            failures.append((target_pkg, guest_path, ['no dynamic loader in the target for this ELF class and machine']))
+            continue
+        checked += 1
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        output = (res.stdout or '') + (res.stderr or '')
+        missing = [line.strip() for line in output.splitlines() if '=> not found' in line]
+        if missing:
+            failures.append((target_pkg, guest_path, missing))
+        elif res.returncode != 0:
+            low = output.lower()
+            # Static executables / non-dynamic PIEs return non-zero with
+            # these messages; anything else is a real resolution failure.
+            if ('not a dynamic executable' not in low and
+                    'statically linked' not in low):
+                failures.append((target_pkg, guest_path, [output.strip() or f'{cmd[2]} exited {res.returncode}']))
+
+print(f'aur-coinstall-elf-check: {pkg}: checked {checked} dynamic ELF file(s) across {", ".join(pkg_names)}')
+if failures:
+    for target_pkg, path, lines in failures:
+        for line in lines:
+            sys.stderr.write(f'{target_pkg}: {path}: {line}\n')
+    sys.exit(1)
+PY
+                    then
+                        tail -n 50 "$run/gate/$name/runner.log" >&2
+                        die "$name: prepared AUR package has unresolved ELF shared libraries in target root"
+                    fi
                     python3 -B - "$name" "$run/gate/$name/gate.json" <<'PY'
 import json, sys
 with open(sys.argv[2], 'w', encoding='utf-8') as f:
     json.dump({'name': sys.argv[1], 'id': 'aur-coinstall-smoke-v1', 'passed': True}, f, sort_keys=True)
     f.write('\n')
 PY
-                    echo "== locachy-build: $name: AUR co-install dependency check passed"
+                    echo "== locachy-build: $name: AUR co-install dependency and ELF check passed"
                 done
             fi
             chroot "$root" pacman -Q >"$run/out/target-after-tests.txt"
@@ -1367,11 +1518,10 @@ if [ "${1:-}" = --trust-key ]; then
     exit "$status"
 fi
 
-bg=0
 inst=0
 local_recipe=0
 aur_prepared=0
-usage="usage: locachy-build [-b] [-i] [-r] [--local] PKG... | --files ROOT PKG... | --run COMMAND... | --check-keys PKG... | --trust-key FINGERPRINT..."
+usage="usage: locachy-build [-i] [-r] [--local] PKG... | --files ROOT PKG... | --run COMMAND... | --check-keys PKG... | --trust-key FINGERPRINT..."
 if [ "${1:-}" = --prepare-batch ]; then
     [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] || die "--prepare-batch needs a pinned update directory and SHA256"
     batch=1
@@ -1383,7 +1533,6 @@ if [ "${1:-}" = --prepare-batch ]; then
 elif [ "${1:-}" != --run ]; then
     while [ $# -gt 0 ]; do
         case "$1" in
-        -b) bg=1; shift ;;
         -i) inst=1; shift ;;
         -r) export LOCACHY_BUILD_REBUILD=1; shift ;;
         --local) local_recipe=1; shift ;;
@@ -1421,13 +1570,13 @@ if [ "$validate" = 1 ]; then
 fi
 [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
 if [ "$aur_prepared" = 1 ]; then
-    [ -n "$prepare" ] && [ "$local_recipe" = 0 ] && [ "$validate" = 0 ] && [ "$inst" = 0 ] && [ "$bg" = 0 ] ||
-        die "--aur needs --prepare without --local, -i or -b"
+    [ -n "$prepare" ] && [ "$local_recipe" = 0 ] && [ "$validate" = 0 ] && [ "$inst" = 0 ] ||
+        die "--aur needs --prepare without --local or -i"
     [ $# -eq 1 ] && [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]] || die "--aur takes one package name"
 fi
 if [ -n "$prepare" ] && [ "$batch" = 0 ]; then
-    { [ "$local_recipe" = 1 ] || [ "$aur_prepared" = 1 ] || [ "$validate" = 1 ]; } && [ "$inst" = 0 ] && [ "$bg" = 0 ] ||
-        die "--prepare needs --local or --aur without -i or -b"
+    { [ "$local_recipe" = 1 ] || [ "$aur_prepared" = 1 ] || [ "$validate" = 1 ]; } && [ "$inst" = 0 ] ||
+        die "--prepare needs --local or --aur without -i"
     [[ "$prepare" = /* ]] && [ -d "$prepare" ] && [ ! -L "$prepare" ] || die "prepare directory must be an absolute pinned directory"
     prepare=$(realpath -e -- "$prepare")
     export LOCACHY_BUILD_PREPARE=$prepare
@@ -1441,22 +1590,10 @@ elif [ "$aur_prepared" = 1 ]; then
     set -- --aur "$1"
 fi
 
-if [ "$bg" = 1 ]; then
-    mkdir -p /var/log/locachy
-    args=()
-    [ "$inst" = 1 ] && args+=(-i)
-    (
-        echo 0 >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true
-        exec nice -n 19 ionice -c 3 "$0" "${args[@]}" "$@"
-    ) >>/var/log/locachy/build.log 2>&1 </dev/null &
-    echo "locachy-build: building $* in background (pid $!, log /var/log/locachy/build.log)"
-    exit 0
-fi
-
 getent passwd "$user" >/dev/null && [ -d "$home" ] || die "no build user $user with its home $home: make.sh makes them"
 install -d -m 0755 -o root -g root "$out"
 if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
-    [ -n "$prepare" ] && [ "$inst" = 0 ] && [ "$bg" = 0 ] && [ "$batch" = 0 ] &&
+    [ -n "$prepare" ] && [ "$inst" = 0 ] && [ "$batch" = 0 ] &&
         [ "$regress" = 0 ] && { [ "$local_recipe" = 1 ] || [ "$aur_prepared" = 1 ] || [ "$validate" = 1 ]; } ||
         die "invalid batch worker action"
     if [ -n "$build_jobserver" ]; then
@@ -1560,6 +1697,34 @@ if [ "${1:-}" = --local ]; then
     # the compiler cannot change the recipe used for the build record.
     [ -z "$(find "$recipes/$2" -type l -print -quit)" ] || die "local recipes must not contain symlinks"
     recipe=$recipes/$2
+    # The build tool a reviewed recipe declares for the shared jobserver.
+    # The packages a git-tracked recipe declares ("provider": "git",
+    # "packages"): all of them are its outputs. Any other recipe has one.
+    LOCACHY_BUILD_JOBSERVER_KIND=
+    outputs=("$2")
+    if [ -f "$recipe/upstream.json" ]; then
+        mapfile -t recipe_meta < <(python3 -I - "$recipe/upstream.json" <<'PY'
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        cfg = json.load(f)
+except (OSError, ValueError):
+    cfg = {}
+if not isinstance(cfg, dict):
+    cfg = {}
+kind = cfg.get('jobserver', '')
+print(kind if kind in ('make', 'ninja') else '')
+names = cfg.get('packages') if cfg.get('provider') == 'git' else None
+if isinstance(names, list):
+    for n in names:
+        if isinstance(n, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._+-]*', n):
+            print(n)
+PY
+        )
+        LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]:-}
+        [ "${#recipe_meta[@]}" -le 1 ] || outputs=("${recipe_meta[@]:1}")
+    fi
+    export LOCACHY_BUILD_JOBSERVER_KIND
     if [ -n "$prepare" ]; then
         recipe=$(python3 -B - "$prepare" "$2" <<'PY'
 import json, os, sys
@@ -1572,12 +1737,11 @@ PY
         [ -d "$recipe" ] && [ ! -L "$recipe" ] || die "pinned recipe disappeared"
     elif [ -f "$recipe/upstream.json" ]; then
         recipe=$(python3 -B - "$recipes" "$records" "$2" <<'PY'
-import importlib.util, os, sys
+import os, sys
 recipes, state, name=sys.argv[1:]
-p='/usr/local/src/locachy/link/locachy_upstream.py'
-s=importlib.util.spec_from_file_location('locachy_upstream',p)
-m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
-print(m.effective_recipe(name,os.path.join(recipes,name),state))
+sys.path.insert(0, '/usr/local/src/locachy/link')
+import locachy_upstream
+print(locachy_upstream.effective_recipe(name, os.path.join(recipes, name), state))
 PY
         )
     fi
@@ -1585,27 +1749,17 @@ PY
     [ -f "$recipe/PKGBUILD" ] || die "effective recipe has no PKGBUILD; prepare the tracked upstream candidate first"
     cp -a -- "$recipe" "$run/recipe"
     python3 -B - "$run/recipe" "$recipes" "$records" "$2" >"$run/local-record.json" <<'PY'
-import hashlib, json, os, subprocess, sys, time
+import json, os, sys, time
 path, recipes, record_dir, name = sys.argv[1:]
-h = hashlib.sha256()
-for base, dirs, files in os.walk(path):
-    dirs.sort()
-    for filename in sorted(files):
-        full = os.path.join(base, filename)
-        h.update(os.path.relpath(full, path).encode() + b"\0")
-        with open(full, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(chunk)
-        h.update(b"\0")
+sys.path.insert(0, '/usr/local/src/locachy/link')
+import locachy_transaction, locachy_upstream
 local = {n for n in os.listdir(recipes)
          if any(os.path.isfile(os.path.join(recipes, n, marker)) for marker in ("PKGBUILD", "upstream.json"))}
 if os.path.isdir(record_dir):
     local |= {n[:-5] for n in os.listdir(record_dir) if n.endswith(".json") and not n.endswith(".build.json")}
-import importlib.util
-spec = importlib.util.spec_from_file_location("locachy_upstream", "/usr/local/src/locachy/link/locachy_upstream.py")
-upstream = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(upstream)
-json.dump({"name": name, "recipe": h.hexdigest(), "host": upstream.build_fingerprint(path, local),
+# The recipe tree's hash as locachy-pkg compares it (locachy_transaction.tree_hash).
+json.dump({"name": name, "recipe": locachy_transaction.tree_hash(path),
+           "host": locachy_upstream.build_fingerprint(path, local),
            "date": time.strftime("%Y-%m-%d %H:%M:%S")}, sys.stdout)
 PY
 fi
@@ -1663,12 +1817,12 @@ if [ -n "$prepare" ]; then
         validation_base=$run/sealed/target-base-packages.txt
         [ -f "$validation_base" ] || validation_base=$run/out/target-base-packages.txt
         python3 -B - "$prepare" "$run" "$validation_base" <<'PY'
-import importlib.util, json, pathlib, shutil, sys
+import json, pathlib, shutil, sys
 plan, run, base_manifest = map(pathlib.Path, sys.argv[1:])
 data = json.loads((plan / 'plan.json').read_text())
 source = pathlib.Path(data['test_source']['snapshot'])
-spec = importlib.util.spec_from_file_location('locachy_transaction', source / 'link/locachy_transaction.py')
-tx = importlib.util.module_from_spec(spec); spec.loader.exec_module(tx)
+sys.path.insert(0, str(source / 'link'))  # the pinned trusted sources' own helpers
+import locachy_transaction as tx
 if tx.test_source_hash(source) != data['test_source']['sha256']:
     raise RuntimeError('trusted test sources changed')
 builds = json.loads((run / 'sealed/builds.json').read_text())
@@ -1803,12 +1957,18 @@ fi
 if [ "$status" = 0 ] && [ "$local_recipe" = 1 ]; then
     name=$2
     artifact=
-    for f in "$run"/out/*.pkg.tar.zst; do
-        [ -f "$f" ] && [ ! -L "$f" ] || continue
-        pkg=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgname = //p')
-        [ "$pkg" != "$name" ] || artifact=$out/${f##*/}
+    artifacts=()
+    for want in "${outputs[@]}"; do
+        found=
+        for f in "$run"/out/*.pkg.tar.zst; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            pkg=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgname = //p')
+            [ "$pkg" != "$want" ] || found=$out/${f##*/}
+        done
+        [ -n "$found" ] || { rm -rf "$run"; die "local recipe did not produce $want"; }
+        artifacts+=("$found")
+        [ -n "$artifact" ] || artifact=$found
     done
-    [ -n "$artifact" ] || { rm -rf "$run"; die "local recipe did not produce $name"; }
     install -d -m 0755 -o root -g root "$records"
     python3 - "$run/local-record.json" "$artifact" "$records/$name.build.json" <<'PY'
 import hashlib, json, os, subprocess, sys
@@ -1839,8 +1999,9 @@ if [ "$local_recipe" = 1 ]; then
         # (a deliberate recipe rollback is valid). pacman -U resolves missing
         # runtime dependencies from sync repositories; only AUR deps need
         # additional package files. Keep version constraints for the checks.
-        files=("$artifact")
-        for dep in $(bsdtar -xOf "$artifact" .PKGINFO | sed -n 's/^depend = //p'); do
+        files=("${artifacts[@]}")
+        for dep in $(for a in "${artifacts[@]}"; do bsdtar -xOf "$a" .PKGINFO | sed -n 's/^depend = //p'; done); do
+            case " ${outputs[*]} " in *" ${dep%%[<>=]*} "*) continue ;; esac  # built together
             pacman -T "$dep" >/dev/null 2>&1 && continue
             pacman -Sp "$dep" >/dev/null 2>&1 && continue
             bare=${dep%%[\<\>\=]*}
@@ -1855,7 +2016,7 @@ if [ "$local_recipe" = 1 ]; then
         [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
         # Reinstall even the same version: a changed local patch is meaningful.
         "${net[@]}" pacman -U --noconfirm --asdeps "${files[@]}"
-        pacman -D --asexplicit "$name" >/dev/null
+        pacman -D --asexplicit "${outputs[@]}" >/dev/null
         install -m 0644 -o root -g root "$records/$name.build.json" "$records/$name.json.new"
         mv -f "$records/$name.json.new" "$records/$name.json"
     fi

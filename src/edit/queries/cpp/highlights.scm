@@ -1,3 +1,4 @@
+; inherits: c
 ; The highlights query of tree-sitter/tree-sitter-cpp, bundled with LOCachy's edit: the package
 ; (Arch tree-sitter-cpp 0.23.4, AUR) does not ship it.
 ; Source: https://github.com/tree-sitter/tree-sitter-cpp/blob/v0.23.4/queries/highlights.scm

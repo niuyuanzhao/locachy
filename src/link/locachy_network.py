@@ -36,17 +36,21 @@ generation, nothing touched; 4 failed and the block could not be loaded.
 """
 import argparse
 import contextlib
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
-import tempfile
 import uuid
 
+sys.dont_write_bytecode = True
+import locachy_config  # noqa: E402 (after the bytecode switch: nothing cached in the library)
+import locachy_sys  # noqa: E402 (netns_argv: the one way into a network namespace)
+
 HERE = Path(__file__).resolve().parent
+LIB_DIR = Path("/usr/local/lib/locachy")
 RC = Path(os.environ.get("LOCACHY_NETWORK_RC", "/etc/locachy/rc.conf"))
 STATE = Path(os.environ.get("LOCACHY_NETWORK_STATE", "/var/lib/locachy/network"))
 NS = os.environ.get("LOCACHY_NETWORK_NETNS", "locachy-net")
@@ -58,8 +62,44 @@ CLASH_SERVICE = "/usr/local/lib/locachy/clash-client"
 FRONTS = ("mihomo", "bridges")
 MODES = ("tun", "proxy")
 TRANSITION = "locachy-transition"
-# clash-client's: mihomo's routing table and rule priorities, its interface.
-CLASH_TABLE, CLASH_RULES, OVER_TOR_RULE, CLASH_DEVICE = "2022", range(9000, 9100), 8999, "mihomo"
+_SHARED = None
+
+
+def _sibling(name):
+    """A data file beside this module (source tree) or in LOCachy's library."""
+    for directory in (HERE, LIB_DIR):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    raise RuntimeError(f"{name} is not installed")
+
+
+def shared(name):
+    """A network-layer number of locachy_rc.sh (LOCACHY_*), the one place the
+    shell scripts and this helper take them from: mihomo's table, rules and
+    interface, Tor's ports."""
+    global _SHARED
+    if _SHARED is None:
+        _SHARED = locachy_config.read_rc(_sibling("locachy_rc.sh"))
+    try:
+        return _SHARED[name]
+    except KeyError:
+        raise RuntimeError(f"locachy_rc.sh has no {name}") from None
+
+def drain_fd(fd, bufsize=65536):
+    """Read a non-blocking wakeup pipe or inotify descriptor until it is empty.
+    EAGAIN and EINTR end the drain; any other error is raised, never hidden
+    (the shared drain of the link/ services: gestures, rclone-client)."""
+    while True:
+        try:
+            if not os.read(fd, bufsize):
+                break
+        except BlockingIOError:
+            break
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                break
+            raise
 
 
 class Failed(Exception):
@@ -76,27 +116,18 @@ def run(argv, text=None):
 
 
 def in_ns(*argv, text=None):
-    return run(["ip", "netns", "exec", NS, *argv], text)
-
-
-def read_rc():
-    try:
-        text = RC.read_text()
-    except FileNotFoundError:
-        text = ""
-    values = dict(re.findall(r'^[ \t]*([A-Za-z0-9_]+)="([^"\n]*)"', text, re.MULTILINE))
-    present = set(re.findall(r"^[ \t]*([A-Za-z0-9_]+)=", text, re.MULTILINE))
-    return values, present
+    return run(locachy_sys.netns_argv(argv, NS, required=True), text)
 
 
 def configured():
-    """The policy rc.conf has, as the daemons read it (tor-client, clash-client)."""
-    values, present = read_rc()
+    """The policy rc.conf has, as the daemons read it (tor-client, clash-client,
+    locachy_rc.sh): a layer is on when its service line has a command."""
+    values = locachy_config.read_rc(RC)
     tor = "off"
-    if "service_tor" in present:
+    if values.get("service_tor", ""):
         tor = values.get("tor_front") if values.get("tor_front") in FRONTS else "none"
     clash = "off"
-    if "service_clash" in present:
+    if values.get("service_clash", ""):
         clash = "proxy" if values.get("clash_mode") == "proxy" else "tun"
     return {"tor": tor, "clash": clash}
 
@@ -142,11 +173,15 @@ def rc_changes(target):
 @contextlib.contextmanager
 def locked():
     STATE.mkdir(mode=0o755, parents=True, exist_ok=True)
-    # Opened for append, never renamed or unlinked: one inode for every writer
-    # (tor-enforce lan takes it with flock too).
-    with open(STATE / "policy.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # Never renamed or unlinked: one inode for every writer. Opened as
+    # locachy_config opens its locks: O_NOFOLLOW, a private regular file of
+    # this user with one link, 0600.
+    fd = locachy_config._open_lock(str(STATE / "policy.lock"))
+    try:
         yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def boot_id():
@@ -168,24 +203,8 @@ def load_state():
 
 
 def save_state(state):
-    fd, name = tempfile.mkstemp(prefix=".status.json.", dir=STATE)
-    try:
-        with os.fdopen(fd, "w") as out:
-            os.fchmod(out.fileno(), 0o644)
-            json.dump(state, out, sort_keys=True)
-            out.write("\n")
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(name, STATE / "status.json")
-        name = ""
-        directory = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if name:
-            os.unlink(name)
+    payload = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
+    locachy_config.transaction(STATE / "status.json", lambda _original: payload)
 
 
 def have_ns():
@@ -252,8 +271,7 @@ def transition(target, commit):
             in_ns("nft", "-f", "-", text=target_rules(target))
         if commit:
             step = str(RC)
-            from locachy_config import update
-            update(RC, rc_changes(target))
+            locachy_config.update(RC, rc_changes(target))
         if have_ns():
             step = "removing the transition block"
             in_ns("nft", "-f", "-", text=drop_table(TRANSITION))
@@ -279,15 +297,19 @@ def clean_routes():
     generation, with its lifecycle lock held (no other mihomo exists)."""
     if not have_ns():
         return
+    table = shared("LOCACHY_CLASH_TABLE")
+    first_rule = int(shared("LOCACHY_CLASH_RULE"))
+    clash_rules = range(first_rule, first_rule + 100)
+    over_tor_rule = int(shared("LOCACHY_CLASH_OVER_TOR_RULE"))
     for family in ("-4", "-6"):
         for line in in_ns("ip", family, "rule", "show").stdout.splitlines():
             priority = int(line.split(":", 1)[0])
-            if priority in CLASH_RULES or priority == OVER_TOR_RULE:
+            if priority in clash_rules or priority == over_tor_rule:
                 in_ns("ip", family, "rule", "del", "priority", str(priority))
         with contextlib.suppress(subprocess.CalledProcessError):
-            in_ns("ip", family, "route", "flush", "table", CLASH_TABLE)
+            in_ns("ip", family, "route", "flush", "table", table)
     with contextlib.suppress(subprocess.CalledProcessError):
-        in_ns("ip", "link", "del", CLASH_DEVICE)
+        in_ns("ip", "link", "del", shared("LOCACHY_CLASH_DEVICE"))
 
 
 def daemon(args):
@@ -295,8 +317,9 @@ def daemon(args):
         if args.operation == "claim":
             try:
                 transition(configured(), commit=False)
-            except Failed:
-                pass  # blocked: the daemon may start, nothing leaves
+            except Failed as error:
+                # Blocked: the daemon may start while the guard table holds traffic.
+                print(f"network policy: daemon claim {args.layer}: keeping block: {error}", file=sys.stderr)
             state = load_state()
             token = uuid.uuid4().hex
             state["daemons"][args.layer] = {"token": token, "state": "running", "error": ""}
@@ -310,8 +333,11 @@ def daemon(args):
             return 3
         # The configured policy, whatever this generation started with: an
         # old daemon's exit never removes a newer choice's rules.
-        with contextlib.suppress(Failed):
+        try:
             transition(configured(), commit=False)
+        except Failed as error:
+            # Blocked: still finish releasing this daemon generation and cleaning routes.
+            print(f"network policy: daemon release {args.layer}: keeping block: {error}", file=sys.stderr)
         if args.layer == "clash":
             clean_routes()
         else:

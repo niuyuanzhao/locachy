@@ -10,6 +10,9 @@
 #include <unistd.h>
 #include "apps.h"
 
+int init_session_caps(int desired) { (void)desired; return -1; }
+void init_session_caps_release(void) {}
+
 static void tick_for(int milliseconds)
 {
     for (int i = 0; i < milliseconds / 10; i++) {

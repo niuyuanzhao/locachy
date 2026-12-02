@@ -4,11 +4,39 @@
  * messages, the release acknowledgements answered at once; screen and input
  * operations are doubles recording their ordering and their leases. Frozen
  * frames write their cgroup files in a scratch directory only
- * (test-init-screen DIR). */
+ * (test-init-screen DIR). The screen, keyboard, pointer and control socket
+ * stand-ins and process 1's log (say, read back) take test_ names, so the
+ * base library linked beside them keeps its own; messages are received and
+ * split by the library's control_recv and control_fields. */
 /* start()'s cgroups (the lock started in the grace tests): in the scratch
  * directory the test runs in, never under /sys/fs/cgroup. */
 #define CGROUP "."
 #define DESKTOP_RUNTIME "init-fixtures/runtime-unused"
+#define say test_say
+#define screen_fill test_screen_fill
+#define screen_text test_screen_text
+#define screen_cols test_screen_cols
+#define screen_rows test_screen_rows
+#define screen_flush test_screen_flush
+#define screen_refresh test_screen_refresh
+#define screen_idle_power test_screen_idle_power
+#define screen_places test_screen_places
+#define screen_lend test_screen_lend
+#define screen_lend_outputs test_screen_lend_outputs
+#define screen_take_back test_screen_take_back
+#define screen_drop_master test_screen_drop_master
+#define keys_lend test_keys_lend
+#define keys_take_back test_keys_take_back
+#define keys_leds test_keys_leds
+#define keys_modifiers test_keys_modifiers
+#define keys_locks test_keys_locks
+#define keys_set_locks test_keys_set_locks
+#define keys_caps_owner test_keys_caps_owner
+#define keys_set_caps test_keys_set_caps
+#define pointer_lend test_pointer_lend
+#define pointer_take_back test_pointer_take_back
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
 #define main init_main
 #include "../init/init.c"
 #undef main
@@ -43,7 +71,10 @@ void say(const char *fmt, ...)
  * its cgroup; none for NULL. */
 static const char *holding;
 int apps_session_holding(const char *cgroup) { return holding && cgroup && strcmp(cgroup, holding) == 0; }
-void apps_list(char *buf, size_t size) { if (size) buf[0] = 0; }
+void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
+void apps_sessions_locked(int locked) { (void)locked; }
+static const char *app_rows = ""; /* what apps_list gives: home's rows */
+void apps_list(char *buf, size_t size) { if (size) snprintf(buf, size, "%s", app_rows); }
 
 static const char *who(int fd)
 {
@@ -189,15 +220,6 @@ int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
     note(fd, text);
     return 0;
 }
-int control_recv(int fd, char *msg, size_t size, int *fds, int *nfds)
-{ (void)fds; *nfds = 0; ssize_t n = recv(fd, msg, size - 1, 0); if (n >= 0) msg[n] = 0; return (int)n; }
-/* As base/control.c splits a message into its NUL-separated fields. */
-int control_fields(char *msg, int len, char **fields, int max)
-{
-    int n = 0;
-    for (int i = 0; i < len && n < max; i += (int)strlen(msg + i) + 1) fields[n++] = msg + i;
-    return n;
-}
 /* Containers: none here (message's app requests are not sent). */
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
@@ -243,6 +265,10 @@ static void frame(struct frame *f, const char *name)
     snprintf(path, sizeof path, "%s/cgroup.kill", f->cgroup);
     FILE *kill_file = fopen(path, "w");
     assert(kill_file && fputc('0', kill_file) == '0' && fclose(kill_file) == 0);
+    /* A cgroup v2 directory always has cgroup.freeze; freeze() reports a failed write. */
+    snprintf(path, sizeof path, "%s/cgroup.freeze", f->cgroup);
+    FILE *freeze_file = fopen(path, "w");
+    assert(freeze_file && fputc('0', freeze_file) == '0' && fclose(freeze_file) == 0);
     snprintf(path, sizeof path, "%s/cgroup.events", f->cgroup);
     FILE *events = fopen(path, "w");
     assert(events && fputs("populated 1\nfrozen 1\n", events) >= 0 && fclose(events) == 0);
@@ -1094,6 +1120,71 @@ static void desktop_session(void)
     puts("PASS cold desktop start waits for readiness, and exec/watch failure returns Home without a pin");
 }
 
+/* What the seat was sent of the containers' states (apps_publish), or
+ * nothing. */
+static void bar_states_sent(struct frame *seat, const char *rows)
+{
+    char got[512], want[512];
+    ssize_t n = recv(peer[seat->ctl], got, sizeof got, MSG_DONTWAIT);
+    if (!rows) {
+        assert(n < 0 && errno == EAGAIN);
+        return;
+    }
+    int len = snprintf(want, sizeof want, "apps%c%s", 0, rows);
+    assert(n == len && memcmp(got, want, (size_t)len) == 0);
+}
+
+/* The shared display's bar has no control socket: process 1 pushes the
+ * containers' states to its seat when a name, state or error changed (also
+ * the states only process 1 knows), never for memory figures alone, and
+ * only while the seat reads its socket (display-ready, not frozen). */
+static void bar_states(void)
+{
+    reset(1, 0, 0);
+    struct frame *seat = desktop_fixture(0);
+    seat->frozen = 0;
+    app_rows = "edge\topening\t0\t0\t\n";
+    apps_publish();
+    bar_states_sent(seat, NULL); /* not started yet */
+    seat->display_ready = 1;
+    apps_publish();
+    bar_states_sent(seat, "edge\topening\t0\t0\t\n");
+    apps_publish();
+    bar_states_sent(seat, NULL);
+    app_rows = "edge\topening\t52428800\t4096\t\n";
+    apps_publish();
+    bar_states_sent(seat, NULL); /* memory only */
+    app_rows = "edge\trunning\t52428800\t4096\t\n";
+    apps_publish();
+    bar_states_sent(seat, "edge\trunning\t52428800\t4096\t\n");
+    puts("PASS container states go to the started seat when a state changes, not for memory figures");
+
+    seat->frozen = 1;
+    app_rows = "edge\tstopping\t0\t0\t\n";
+    apps_publish();
+    bar_states_sent(seat, NULL);
+    thaw(seat);
+    assert(apps_publish_due);
+    apps_publish();
+    assert(!apps_publish_due);
+    bar_states_sent(seat, "edge\tstopping\t0\t0\t\n");
+    app_rows = "edge\tfailed\t0\t0\tapplication exited\n";
+    apps_publish();
+    bar_states_sent(seat, "edge\tfailed\t0\t0\tapplication exited\n");
+    app_rows = "edge\tfailed\t0\t0\ttimed out\n";
+    apps_publish();
+    bar_states_sent(seat, "edge\tfailed\t0\t0\ttimed out\n");
+    app_rows = "";
+    apps_publish();
+    bar_states_sent(seat, "");
+    seat->reaped = 1;
+    app_rows = "edge\tfreezing\t0\t0\t\n";
+    apps_publish();
+    bar_states_sent(seat, NULL);
+    app_rows = "";
+    puts("PASS a frozen seat gets what changed once it is thawed; errors and an empty list are sent; none to an ended seat");
+}
+
 static void extdisplay_caps_owner_test(void)
 {
     reset(2, 0, 0);
@@ -1170,6 +1261,7 @@ int main(int argc, char **argv)
     idle_link();
     idle_power();
     desktop_session();
+    bar_states();
     extdisplay_caps_owner_test();
     puts("ALL PASSED");
     return 0;

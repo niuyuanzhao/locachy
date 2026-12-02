@@ -11,6 +11,15 @@
 #define EXTDISPLAY_BROKER_LINE_MAX 512
 #define EXTDISPLAY_BROKER_SCAN_MAX 16
 
+/* A refusal is "error TEXT". Its class comes first: a refusal the frontend
+ * may retry on its own (a lease still settling, a link not ready yet) is
+ * "error retry TEXT"; every other refusal (identity, isolation, configuration)
+ * is final and shown with its TEXT. The frontend decides on the class token,
+ * never on the wording of TEXT. Broker code writes a retryable reason as
+ * EXTDISPLAY_BROKER_RETRY "text". */
+#define EXTDISPLAY_BROKER_ERROR "error "
+#define EXTDISPLAY_BROKER_RETRY "retry "
+
 /* The listener's TCP port inside the session namespace. The sender is run
  * with --port; this is the value the frontend shows next to the address. */
 #define EXTDISPLAY_BROKER_PORT 27183

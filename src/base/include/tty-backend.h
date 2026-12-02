@@ -27,13 +27,26 @@ enum {
     TTY_MODE_CELL = 3,
 };
 
-/* Weak hooks so core modules (control.c, clipboard.c) and programs link cleanly
- * whether or not the TTY backend is compiled in (e.g. musl init, unit tests). */
+/* Optional, HOOK_TTY in tools/base-library.sh: weak, so process 1 and the static tools link none. */
 __attribute__((weak)) int tty_backend_wanted(void);
 __attribute__((weak)) int tty_backend_active(void);
 __attribute__((weak)) int tty_backend_run(char *const argv[]);
 __attribute__((weak)) void tty_backend_close(void);
 __attribute__((weak)) int tty_backend_clipboard_set(const char *text, size_t len);
+
+/* The most clipboard text tty_backend_clipboard_set sends in one OSC 52. */
+#define TTY_OSC52_MAX_BYTES (64 * 1024)
+
+/* For a program that needs root (settings, packages, firmware), first thing in
+ * main: started unprivileged where the terminal backend would draw (an SSH or
+ * PTY session, tty_backend_wanted), re-run it as root through /usr/bin/sudo
+ * with the same arguments (/proc/self/exe, else argv[0]); this returns only
+ * when it does not. It does not when the program already runs as root, when
+ * LOCACHY_BACKEND is set (sudo would drop it), when LOCACHY_NO_SUDO is set,
+ * or when /usr/bin/sudo is not executable; a failed re-run is logged with its
+ * reason and the program goes on unprivileged. Without CONFIG_TTY it does
+ * nothing. */
+void tty_backend_maybe_sudo(int argc, char **argv);
 
 #ifdef CONFIG_TTY
 /* 1 if LOCACHY_BACKEND explicitly asks for "tty", 0 otherwise. */
@@ -59,9 +72,10 @@ void tty_backend_close(void);
  * [x0, x1) x [y0, y1) of the w x h XRGB8888 canvas. Returns 0 on success. */
 int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1);
 
-/* Cell-grid drawing primitives (ANSI Cell fallback mode). */
-int tty_cell_cols(void);
-int tty_cell_rows(void);
+/* Cell-grid drawing primitives (ANSI Cell fallback mode). tty_cell_text shows
+ * a byte that is not UTF-8, a surrogate or a value above U+10FFFF as U+FFFD,
+ * never prints C0, DEL or C1 controls, and gives wide characters
+ * (base_unicode_is_wide) two cells. */
 void tty_cell_fill(int col, int row, int ncols, int nrows, uint32_t rgb);
 void tty_cell_text(int col, int row, const char *s, uint32_t fg, uint32_t bg);
 void tty_cell_bar(const char *title, const char *ime);
@@ -81,7 +95,12 @@ int tty_backend_modifiers(void);
  * full repaint. Returns WEXITSTATUS or -1. */
 int tty_backend_run(char *const argv[]);
 
-/* Send clipboard text to the remote terminal via OSC 52. Returns 0 on success. */
+/* Send len bytes of UTF-8 text to the remote terminal's clipboard as one
+ * OSC 52 (selection "c"). At most TTY_OSC52_MAX_BYTES bytes go: a longer text
+ * is cut back to the start of the character that limit splits, never in the
+ * middle of a UTF-8 sequence. Returns 0 when all of text was sent, 1 when only
+ * its first part was (cut), -1 when nothing was sent (no terminal open, text
+ * NULL, or no memory). Whether the terminal accepts OSC 52 cannot be known. */
 int tty_backend_clipboard_set(const char *text, size_t len);
 
 /* Test hook: bypass stdio/termios/signal handlers with custom fds and geometry.

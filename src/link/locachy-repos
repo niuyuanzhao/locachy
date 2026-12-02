@@ -51,10 +51,11 @@ are to be dealt with first.
   locachy-repos cachyos-levels --level L --cpu C   (for make-root.sh)
       the CachyOS mirror lists the stack uses: v3, v4
   locachy-repos alhp-mirrors                       (for make-root.sh)
-      ALHP's known mirrors as a list, before any ranking
+      ALHP's mirror list as upstream publishes it (alhp_upstream), before
+      any ranking
   locachy-repos fix-modes                          (for make.sh)
       its files (pacman.conf, the mirror lists, rc.conf) 0644 again where an
-      earlier version left them root's alone; apply, rank and status do it too
+      earlier version left them root's alone; apply and rank do it too
 
 What it writes is 0644 whatever its caller's umask: pacman as the build user
 (makepkg) reads pacman.conf and the mirror lists it includes.
@@ -64,9 +65,7 @@ import contextlib
 import ctypes
 import datetime
 import email.utils
-import fcntl
 import json
-import importlib.util
 import math
 import os
 import re
@@ -79,6 +78,12 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+# LOCachy's helper modules (locachy_*.py): beside this tool in the source tree
+# (make-root.sh runs it from there), else /usr/local/lib/locachy.
+sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
+                if d not in sys.path]
+import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
 
 RC_CONF = "/etc/locachy/rc.conf"
 LIB = "/usr/local/lib/locachy"
@@ -87,45 +92,25 @@ PACMAN_CONF = "/etc/pacman.conf"
 LEVELS = ("x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4")
 ZEN4 = ("znver4", "znver5")  # CachyOS's znver4 repositories are for these
 SECTIONS = ("core", "extra", "multilib")
-# ALHP ships its mirror list only in the AUR (alhp-mirrorlist): its mirrors,
-# the CDN first, as candidates for ranking.
-ALHP_MIRRORS = (
-    "https://cdn.alhp.dev/",
-    "https://mirrors.shanghaitech.edu.cn/alhp/",
-    "https://mirror.nju.edu.cn/alhp/",
-    "https://mirror.sjtu.edu.cn/alhp/",
-    "https://alhp.dev/",
-)
+# ALHP publishes its mirror list in its own repository, packaged for pacman as
+# the AUR's alhp-mirrorlist (its PKGBUILD installs that repository's
+# "mirrorlist" at the tag pkgver). The AUR says which tag; the list is read
+# from there at rank time, in locachy-net.
+ALHP_AUR_PACKAGE = "alhp-mirrorlist"
+AUR_INFO = "https://aur.archlinux.org/rpc/v5/info"
+ALHP_UPSTREAM_COPY = ".alhp-mirrorlist.upstream"  # the last list fetched, beside the lists
 
 
 def read_conf(path):
-    """NAME="VALUE" lines, as in rc.conf; the last of a name counts."""
-    values = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                m = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)="(.*)"\s*$', line)
-                if m:
-                    values[m.group(1)] = m.group(2)
-    except OSError:
-        pass
-    return values
-
-
-def config_helper():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "locachy_config.py")
-    if not os.path.isfile(path):
-        path = "/usr/local/lib/locachy/locachy_config.py"
-    spec = importlib.util.spec_from_file_location("locachy_config", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """rc.conf as base/rc.c reads it (locachy_config.read_rc): its machine
+    profile's values under it, the last of a name counting."""
+    return locachy_config.read_rc(path)
 
 
 def conf_set(path, name, value):
     """As base/rc.c's conf_set: NAME="VALUE" in place of NAME's line, or
     added; None removes it."""
-    config_helper().update(path, [(name, value)])
+    locachy_config.update(path, [(name, value)])
     os.chmod(path, 0o644)
 
 
@@ -133,7 +118,7 @@ def write_public(path, text):
     """text replaces path whole, 0644 whatever the umask: pacman.conf, the
     mirror lists and rc.conf are read by others (makepkg's pacman as the
     build user, the programs)."""
-    config_helper().transaction(path, lambda _old: text.encode())
+    locachy_config.transaction(path, lambda _old: text.encode())
     os.chmod(path, 0o644)
 
 
@@ -143,12 +128,16 @@ def keep_old(path):
     os.chmod(path + ".locachy-old", 0o644)
 
 
+def mirror_list_names():
+    """Every mirror list a stack of any level and CPU includes (stack())."""
+    return sorted({f for level in LEVELS for cpu in (level,) + ZEN4 for _, f in stack(level, cpu, SECTIONS)})
+
+
 def owned_files(mirrors="/etc/pacman.d"):
     """The files this program writes, each one's copy, and rc.conf."""
-    lists = ["mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist", "cachyos-v4-mirrorlist",
-             "alhp-mirrorlist"]
-    files = [PACMAN_CONF] + [os.path.join(mirrors, name) for name in lists]
-    return files + [f + ".locachy-old" for f in files] + [os.path.join(mirrors, ".locachy-ranked"), RC_CONF]
+    files = [PACMAN_CONF] + [os.path.join(mirrors, name) for name in mirror_list_names()]
+    return files + [f + ".locachy-old" for f in files] + \
+        [os.path.join(mirrors, ".locachy-ranked"), os.path.join(mirrors, ALHP_UPSTREAM_COPY), RC_CONF]
 
 
 def fix_modes(mirrors="/etc/pacman.d"):
@@ -229,36 +218,16 @@ def config(level, cpu, mirrors, rc):
 
 
 def recorded(name, default=""):
-    try:
-        with open(os.path.join(LIB, name), encoding="utf-8") as f:
-            return f.read().strip() or default
-    except OSError:
-        return default
+    return lsys.read_text_or(os.path.join(LIB, name)) or default
 
 
-def in_net(cmd):
-    if os.path.exists("/run/netns/locachy-net"):
-        return ["ip", "netns", "exec", "locachy-net"] + cmd
-    return cmd
+in_net = lsys.in_net
 
 
 def declared():
     """The manifest's leaves (a line may hold several, whitespace apart)."""
-    leaves = []
     with open(MANIFEST, encoding="utf-8") as f:
-        for line in f:
-            leaves.extend(line.split("#", 1)[0].split())
-    return leaves
-
-
-def stack_module():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "locachy_stack.py")
-    if not os.path.isfile(path):
-        path = "/usr/local/lib/locachy/locachy_stack.py"
-    spec = importlib.util.spec_from_file_location("locachy_stack", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+        return locachy_config.manifest_names(f.read())
 
 
 def resolvable(conf_text, leaves, dbpath):
@@ -276,7 +245,7 @@ def resolvable(conf_text, leaves, dbpath):
         fetch = ["pacman", "--config", conf, "--dbpath", raw, "--logfile", "/dev/null"]
         if subprocess.run(in_net(fetch + ["-Sy"]), stdout=subprocess.DEVNULL).returncode != 0:
             raise RuntimeError("the repositories' databases could not be fetched")
-        stack = stack_module()
+        import locachy_stack as stack
         stack.merge(os.path.join(raw, "sync"), os.path.join(dbpath, "sync"), stack.repositories(conf))
         base = ["pacman", "--config", conf, "--dbpath", dbpath, "--logfile", "/dev/null"]
         if subprocess.run(base + ["-Sp", "--print-format", "%n"] + list(leaves),
@@ -371,7 +340,10 @@ def servers(text):
 
 def install_list(path, text, what):
     """text replaces the list at path when it has mirrors (the old one is
-    kept as PATH.locachy-old). Whether the list at path has ranked mirrors now.
+    kept as PATH.locachy-old). Returns True when text replaced the list; "kept"
+    when this ranking gave fewer than half the mirrors of the list an earlier
+    ranking wrote, so that list stays (it has mirrors, but this ranking is not a
+    fresh one: ranked_time does not count it); False when there were no mirrors.
     A list an earlier ranking wrote stays when this ranking gave fewer than
     half as many mirrors: one test round in which most mirrors timed out
     once cut CachyOS's list from 16 mirrors to 1. A list from a package (no
@@ -390,7 +362,7 @@ def install_list(path, text, what):
         if old.startswith(f"# {what}, ranked by locachy-repos ") and count * 2 < had:
             print(f"locachy-repos: {what}: this ranking gave {count} mirrors where the last one gave {had}; "
                   f"{path} left as it is", file=sys.stderr)
-            return True
+            return "kept"
         keep_old(path)
     write_public(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n" + text)
     print(f"locachy-repos: {what}: {count} mirrors in {path}")
@@ -491,12 +463,13 @@ def rank_cachyos(d, country, levels):
         return (None, "sync delay unknown") if delay is None else (-delay, f"{delay} s behind")
 
     text = "\n".join(window_order(servers(text), measured_speeds(text), freshness)) + "\n"
-    if not install_list(path, text, "CachyOS"):
+    status = install_list(path, text, "CachyOS")
+    if not status:
         return False
-    for lv in levels:
-        install_list(os.path.join(d, f"cachyos-{lv}-mirrorlist"), text.replace("/$arch/", f"/$arch_{lv}/"),
-                     f"CachyOS {lv}")
-    return True
+    level_status = [install_list(os.path.join(d, f"cachyos-{lv}-mirrorlist"),
+                                 text.replace("/$arch/", f"/$arch_{lv}/"), f"CachyOS {lv}")
+                    for lv in levels]
+    return status if all(level_status) else False
 
 
 ALHP_TEST = "extra-x86-64-v2/os/x86_64/extra-x86-64-v2.db"  # what rate-mirrors times
@@ -589,17 +562,61 @@ def alhp_order(lines, speeds):
     return window_order(lines, speeds, freshness)
 
 
+def alhp_upstream():
+    """ALHP's mirror list as upstream publishes it: the AUR's alhp-mirrorlist
+    names the tag and repository; the list is that tag's "mirrorlist". Raises
+    RuntimeError with what failed."""
+    try:
+        info = json.loads(run_tool(["curl", "-fsS", "--max-time", "20",
+                                    f"{AUR_INFO}?arg[]={ALHP_AUR_PACKAGE}"], timeout=40) or "{}")
+        package = info["results"][0]
+        tag = package["Version"].rsplit("-", 1)[0].split(":")[-1]
+        url = package["URL"].rstrip("/")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        raise RuntimeError(f"the AUR did not say where {ALHP_AUR_PACKAGE} is ({e!r})") from None
+    if not url.startswith("https://") or not re.fullmatch(r"[0-9A-Za-z._+-]+", tag):
+        raise RuntimeError(f"the AUR's {ALHP_AUR_PACKAGE} names no https repository or tag")
+    text = run_tool(["curl", "-fsS", "--proto", "=https", "--max-time", "30", "--max-filesize", "1048576",
+                     f"{url}/raw/tag/{tag}/mirrorlist"], timeout=60)
+    if not servers(text):
+        raise RuntimeError(f"{url} tag {tag} gave no mirror list")
+    return text
+
+
+def alhp_candidates(d):
+    """ALHP's mirrors to rank (base URLs): upstream's list, saved as the last
+    one fetched; when it cannot be fetched, that last list, or the present
+    list, saying why."""
+    copy = os.path.join(d, ALHP_UPSTREAM_COPY)
+    try:
+        text = alhp_upstream()
+        write_public(copy, text)
+    except RuntimeError as e:
+        text = ""
+        for source in (copy, os.path.join(d, "alhp-mirrorlist")):
+            try:
+                with open(source, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            if servers(text):
+                print(f"locachy-repos: ALHP: {e}; ranking the mirrors of {source}", file=sys.stderr)
+                break
+        else:
+            print(f"locachy-repos: ALHP: {e}; no earlier list to rank", file=sys.stderr)
+    known = []
+    for line in servers(text):
+        url = line.split("=", 1)[1].strip().split("$repo")[0]
+        if url not in known:
+            known.append(url)
+    return known
+
+
 def rank_alhp(d, country):
     path = os.path.join(d, "alhp-mirrorlist")
-    known = list(ALHP_MIRRORS)
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in servers(f.read()):
-                url = line.split("=", 1)[1].strip().split("$repo")[0]
-                if url not in known:
-                    known.append(url)
-    except OSError:
-        pass
+    known = alhp_candidates(d)
+    if not known:
+        return install_list(path, "", "ALHP")
     text = run_tool(["rate-mirrors", "stdin", "--path-to-test", ALHP_TEST,
                      "--path-to-return", "$repo/os/$arch/", "--output-prefix", "Server = "],
                     env=rate_mirrors_env(country), stdin="\n".join(known) + "\n")
@@ -615,7 +632,7 @@ def ranked_time(d):
             r = json.load(f)
     except (OSError, ValueError):
         return None
-    if not all(r.get(k) for k in ("arch", "cachyos", "alhp")):
+    if not all(r.get(k) is True for k in ("arch", "cachyos", "alhp")):  # "kept" is not a fresh ranking
         return None
     when = r.get("time")
     if when is None:  # a record from before "time" was written
@@ -809,24 +826,9 @@ PKG_LOCK_FD = -1
 DOMAIN_LOCK_PATH = "/run/locachy/pkg.lock"
 
 
-def transaction_helper():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "locachy_transaction.py")
-    if not os.path.isfile(path):
-        path = "/usr/local/lib/locachy/locachy_transaction.py"
-    spec = importlib.util.spec_from_file_location("locachy_transaction", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def jobs_helper():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "locachy_jobs.py")
-    if not os.path.isfile(path):
-        path = "/usr/local/lib/locachy/locachy_jobs.py"
-    spec = importlib.util.spec_from_file_location("locachy_jobs", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import locachy_jobs
+    return locachy_jobs
 
 
 def job_route(args):
@@ -854,7 +856,8 @@ def acquire_pkg_lock(custom_dir=False, mode=None):
     global PKG_LOCK_FD
     if custom_dir:
         return
-    PKG_LOCK_FD = transaction_helper().hold_domain(DOMAIN_LOCK_PATH, inside_job=mode == "job")
+    import locachy_transaction
+    PKG_LOCK_FD = locachy_transaction.hold_domain(DOMAIN_LOCK_PATH, inside_job=mode == "job")
 
 
 def main():
@@ -882,7 +885,7 @@ def main():
     sub.add_parser("fix-modes")
     args = parser.parse_args()
     try:
-        if args.command in ("apply", "rank", "status", "fix-modes"):
+        if args.command in ("apply", "rank", "fix-modes"):
             fix_modes(getattr(args, "dir", "/etc/pacman.d"))
         if args.command == "fix-modes":
             return 0
@@ -908,7 +911,7 @@ def main():
             print(" ".join(cachyos_mirror_levels(args.level, args.cpu)))
             return 0
         if args.command == "alhp-mirrors":
-            print("\n".join(f"Server = {url}$repo/os/$arch/" for url in ALHP_MIRRORS))
+            print("\n".join(servers(alhp_upstream())))
             return 0
         return cmd_status(args)
     except (OSError, ValueError, RuntimeError) as e:

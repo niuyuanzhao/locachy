@@ -1,9 +1,11 @@
 /* Versioned session checkpoints, independent of edit's screen and buffers.
  * json-glib handles JSON; byte-counted recovery buffers use canonical base64.
- * The directory is locked for each operation, never by a background service. */
+ * The directory is locked for each operation, never by a background service;
+ * the window recording a session holds its owner lock for as long as it does. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "edit-layout.h"
 #include "edit-session.h"
 #include <json-glib/json-glib.h>
 #include <dirent.h>
@@ -24,6 +26,10 @@
 #define MAX_POSITION (1u << 30)
 #define MAX_NAMES 4096u
 #define SESSION_SUFFIX ".json"
+/* ".NAME.owner": a name never starts with '.', so it is never a session. */
+#define OWNER_PREFIX "."
+#define OWNER_SUFFIX ".owner"
+#define FILENAME_SIZE (EDIT_SESSION_MAX_NAME + sizeof OWNER_PREFIX OWNER_SUFFIX)
 
 static int valid_name(const char *s)
 {
@@ -34,11 +40,11 @@ static int valid_name(const char *s)
     return 1;
 }
 
-static int filename(const char *name, char out[EDIT_SESSION_MAX_NAME + 6])
+static int filename(const char *name, const char *prefix, const char *suffix, char out[FILENAME_SIZE])
 {
     if (!name) name = "default";
     if (!valid_name(name)) return EINVAL;
-    snprintf(out, EDIT_SESSION_MAX_NAME + 6, "%s%s", name, SESSION_SUFFIX);
+    snprintf(out, FILENAME_SIZE, "%s%s%s", prefix, name, suffix);
     return 0;
 }
 
@@ -108,22 +114,61 @@ static int session_directory(int create, int *out)
     return e;
 }
 
-static int locked_directory(int create, int exclusive, int *out)
+/* A session's file: regular, the user's, one link, private. */
+static int private_file(const struct stat *st)
 {
-    int e = session_directory(create, out);
-    if (!e && flock(*out, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB)) {
+    return S_ISREG(st->st_mode) && st->st_uid == EDIT_USER && st->st_nlink == 1 && !(st->st_mode & 0077);
+}
+
+/* A private lock file in dir, locked as how (LOCK_EX or LOCK_SH, maybe
+ * LOCK_NB): its descriptor, or -1 with errno. The file stays: unlinking it
+ * would let a later locker take a new inode while an older one still holds
+ * the old. O_CLOEXEC keeps programs that edit starts from inheriting it. */
+static int lock_file(int dir, const char *lockname, int how)
+{
+    int fd = openat(dir, lockname, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    int e = 0;
+    if (fstat(fd, &st)) e = errno;
+    else if (!private_file(&st)) e = EACCES;
+    else while (flock(fd, how)) { if (errno != EINTR) { e = errno; break; } }
+    if (e) { close(fd); errno = e; return -1; }
+    return fd;
+}
+
+/* The sessions directory and the lock of one of its files (".FILE.lock"),
+ * held for one read or write. Each checkpoint has its own lock, so windows of
+ * different sessions never wait for each other; one session has one writer
+ * (its owner, edit_session_own), so the wait on its own lock is a reader's.
+ * Files are accessed as the user (file_as_user) from here until unlock_file,
+ * also when this fails. */
+static int locked_file(int create, const char *file, int exclusive, int *dir, int *lock)
+{
+    char lockname[FILENAME_SIZE + 8];
+    file_as_user(1);
+    *lock = -1;
+    if (snprintf(lockname, sizeof lockname, ".%s.lock", file) >= (int)sizeof lockname) return ENAMETOOLONG;
+    int e = session_directory(create, dir);
+    if (!e && (*lock = lock_file(*dir, lockname, exclusive ? LOCK_EX : LOCK_SH)) < 0) {
         e = errno;
-        close(*out);
-        *out = -1;
+        close(*dir);
+        *dir = -1;
     }
     return e;
+}
+
+static void unlock_file(int dir, int lock)
+{
+    if (lock >= 0) close(lock);
+    if (dir >= 0) close(dir);
+    file_as_user(0);
 }
 
 static int regular_file(int fd, struct stat *st)
 {
     if (fstat(fd, st)) return errno;
-    if (!S_ISREG(st->st_mode) || st->st_uid != EDIT_USER || st->st_nlink != 1 ||
-        (st->st_mode & 0077)) return EACCES;
+    if (!private_file(st)) return EACCES;
     if (st->st_size <= 0) return EINVAL;
     if ((uint64_t)st->st_size > EDIT_SESSION_MAX_FILE) return EFBIG;
     return 0;
@@ -162,46 +207,13 @@ static int read_checkpoint(int dir, const char *name, char **out, size_t *length
     return e;
 }
 
-static int decimal(const char **p, unsigned limit, unsigned *out)
-{
-    const char *s = *p;
-    if (*s < '0' || *s > '9') return 0;
-    unsigned n = 0;
-    do {
-        unsigned d = (unsigned)(*s++ - '0');
-        if (n > limit / 10 || (n == limit / 10 && d > limit % 10)) return 0;
-        n = 10 * n + d;
-    } while (*s >= '0' && *s <= '9');
-    if (**p == '0' && s != *p + 1) return 0;
-    *p = s;
-    *out = n;
-    return 1;
-}
-
-static int layout_node(const char **p, size_t count, uint64_t *seen, unsigned depth)
-{
-    if (depth >= EDIT_SESSION_MAX_SPACES) return 0;
-    unsigned value;
-    if (**p >= '0' && **p <= '9') {
-        if (!decimal(p, (unsigned)count - 1, &value) || (*seen & (UINT64_C(1) << value))) return 0;
-        *seen |= UINT64_C(1) << value;
-        return 1;
-    }
-    char kind = *(*p)++;
-    if ((kind != 'V' && kind != 'H') || *(*p)++ != '(' ||
-        !decimal(p, 9999, &value) || !value || *(*p)++ != ',') return 0;
-    if (!layout_node(p, count, seen, depth + 1) || *(*p)++ != ',') return 0;
-    if (!layout_node(p, count, seen, depth + 1) || *(*p)++ != ')') return 0;
-    return 1;
-}
-
 static int valid_layout(const char *s, size_t spaces)
 {
     if (!s || !*s || strlen(s) > MAX_LAYOUT || !spaces || spaces > EDIT_SESSION_MAX_SPACES) return 0;
-    const char *p = s;
-    uint64_t seen = 0;
-    uint64_t all = spaces == 64 ? UINT64_MAX : (UINT64_C(1) << spaces) - 1;
-    return layout_node(&p, spaces, &seen, 0) && !*p && seen == all;
+    struct edit_layout tmp = {0};
+    int ok = edit_layout_decode(&tmp, s, (int)spaces) == 0;
+    edit_layout_free(&tmp);
+    return ok;
 }
 
 static int bit(int n) { return n == 0 || n == 1; }
@@ -551,21 +563,29 @@ static void temporary_name(char out[80], const char *kind)
     snprintf(out, 80, ".%s-%lu-%08x%08x", kind, (unsigned long)getpid(), g_random_int(), g_random_int());
 }
 
-static int atomic_write(int dir, const char *name, const char *data, size_t length,
-                        const char *previous, size_t previous_length)
+/* A new private file ".KIND-..." in DIR, its name in NAME: the descriptor,
+ * or -1 with errno (EEXIST when 32 random names were all taken). */
+static int create_temporary(int dir, const char *kind, char name[80])
 {
-    char temp[80] = "", backup[80] = "";
-    int fd = -1, e = EEXIST;
+    int fd = -1;
     for (int tries = 0; tries < 32; tries++) {
-        temporary_name(temp, "checkpoint");
-        fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0) break;
-        e = errno;
-        if (e != EEXIST) return e;
+        temporary_name(name, kind);
+        fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0 || errno != EEXIST) break;
     }
-    if (fd < 0) return e;
+    return fd;
+}
+
+/* A new temporary (create_temporary) holding DATA, private and synced: 0 or
+ * an errno. *CREATED is set once the file exists; the caller removes it. */
+static int write_temporary(int dir, const char *kind, char name[80], const char *data, size_t length,
+                           int *created)
+{
+    int fd = create_temporary(dir, kind, name);
+    if (fd < 0) return errno;
+    *created = 1;
     size_t at = 0;
-    e = 0;
+    int e = 0;
     while (at < length) {
         ssize_t put = write(fd, data + at, length - at);
         if (put < 0 && errno == EINTR) continue;
@@ -575,30 +595,18 @@ static int atomic_write(int dir, const char *name, const char *data, size_t leng
     if (!e && fchmod(fd, 0600)) e = errno;
     if (!e && fsync(fd)) e = errno;
     if (close(fd) && !e) e = errno;
-    int have_backup = 0;
+    return e;
+}
+
+static int atomic_write(int dir, const char *name, const char *data, size_t length,
+                        const char *previous, size_t previous_length)
+{
+    char temp[80] = "", backup[80] = "";
+    int written = 0, have_backup = 0;
+    int e = write_temporary(dir, "checkpoint", temp, data, length, &written);
+    if (!written) return e;
     if (!e && previous) {
-        int old = -1;
-        for (int tries = 0; tries < 32; tries++) {
-            temporary_name(backup, "previous");
-            old = openat(dir, backup, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (old >= 0) break;
-            e = errno;
-            if (e != EEXIST) break;
-        }
-        if (old >= 0) {
-            have_backup = 1;
-            e = 0;
-            size_t pos = 0;
-            while (pos < previous_length) {
-                ssize_t put = write(old, previous + pos, previous_length - pos);
-                if (put < 0 && errno == EINTR) continue;
-                if (put <= 0) { e = put ? errno : EIO; break; }
-                pos += (size_t)put;
-            }
-            if (!e && fchmod(old, 0600)) e = errno;
-            if (!e && fsync(old)) e = errno;
-            if (close(old) && !e) e = errno;
-        }
+        e = write_temporary(dir, "previous", backup, previous, previous_length, &have_backup);
         if (!e && fsync(dir)) e = errno;
     }
     int renamed = 0;
@@ -623,15 +631,14 @@ static int atomic_write(int dir, const char *name, const char *data, size_t leng
 
 static int save_session(const char *name, const struct edit_session_state *state, int clean, int create)
 {
-    char namebuf[EDIT_SESSION_MAX_NAME + 6];
-    int e = filename(name, namebuf);
+    char namebuf[FILENAME_SIZE];
+    int e = filename(name, "", SESSION_SUFFIX, namebuf);
     char *data = NULL;
     size_t length;
     if (!e) e = encode(state, clean, &data, &length);
     if (e) return e;
-    file_as_user(1);
-    int dir = -1;
-    e = locked_directory(1, 1, &dir);
+    int dir = -1, lock = -1;
+    e = locked_file(1, namebuf, 1, &dir, &lock);
     char *previous = NULL;
     size_t previous_length = 0;
     if (!e && create) {
@@ -650,8 +657,7 @@ static int save_session(const char *name, const struct edit_session_state *state
     }
     if (!e) e = atomic_write(dir, namebuf, data, length, previous, previous_length);
     free(previous);
-    if (dir >= 0) close(dir);
-    file_as_user(0);
+    unlock_file(dir, lock);
     g_free(data);
     return e;
 }
@@ -669,17 +675,15 @@ int edit_session_create(const char *name, const struct edit_session_state *state
 int edit_session_load(const char *name, struct edit_session_state *state)
 {
     if (!state) return EINVAL;
-    char namebuf[EDIT_SESSION_MAX_NAME + 6];
-    int e = filename(name, namebuf);
+    char namebuf[FILENAME_SIZE];
+    int e = filename(name, "", SESSION_SUFFIX, namebuf);
     if (e) return e;
-    file_as_user(1);
-    int dir = -1;
+    int dir = -1, lock = -1;
     char *data = NULL;
     size_t n = 0;
-    e = locked_directory(0, 0, &dir);
+    e = locked_file(0, namebuf, 0, &dir, &lock);
     if (!e) e = read_checkpoint(dir, namebuf, &data, &n, 0);
-    if (dir >= 0) close(dir);
-    file_as_user(0);
+    unlock_file(dir, lock);
     struct edit_session_state loaded = {0};
     if (!e) e = decode(data, n, &loaded);
     free(data);
@@ -689,24 +693,18 @@ int edit_session_load(const char *name, struct edit_session_state *state)
 
 int edit_session_remove(const char *name)
 {
-    char namebuf[EDIT_SESSION_MAX_NAME + 6];
-    int e = filename(name, namebuf);
+    char namebuf[FILENAME_SIZE];
+    int e = filename(name, "", SESSION_SUFFIX, namebuf);
     if (e) return e;
-    file_as_user(1);
-    int dir = -1;
-    e = locked_directory(0, 1, &dir);
+    int dir = -1, lock = -1;
+    e = locked_file(0, namebuf, 1, &dir, &lock);
     if (!e) {
         struct stat st;
         if (fstatat(dir, namebuf, &st, AT_SYMLINK_NOFOLLOW)) e = errno;
-        else if (!S_ISREG(st.st_mode) || st.st_uid != EDIT_USER || st.st_nlink != 1 || (st.st_mode & 0077)) e = EACCES;
+        else if (!private_file(&st)) e = EACCES;
         else {
             char removed[80];
-            int fd = -1;
-            for (int tries = 0; tries < 32; tries++) {
-                temporary_name(removed, "removed");
-                fd = openat(dir, removed, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-                if (fd >= 0 || errno != EEXIST) break;
-            }
+            int fd = create_temporary(dir, "removed", removed);
             if (fd < 0) e = errno;
             else {
                 close(fd);
@@ -716,8 +714,7 @@ int edit_session_remove(const char *name)
                     if (renameat(dir, removed, dir, namebuf)) {
                         /* Keep the last copy if a failing filesystem also
                          * rejects rollback. Never unlink it on error. */
-                        close(dir);
-                        file_as_user(0);
+                        unlock_file(dir, lock);
                         return e;
                     }
                     (void)fsync(dir);
@@ -729,9 +726,33 @@ int edit_session_remove(const char *name)
             }
         }
     }
+    unlock_file(dir, lock);
+    return e;
+}
+
+/* The owner's claim for the process's lifetime (lock_file, without waiting). */
+int edit_session_own(const char *name, int *fd)
+{
+    if (!fd) return EINVAL;
+    *fd = -1;
+    char lockname[FILENAME_SIZE];
+    int e = filename(name, OWNER_PREFIX, OWNER_SUFFIX, lockname);
+    if (e) return e;
+    file_as_user(1);
+    int dir = -1, owner = -1;
+    e = session_directory(1, &dir);
+    if (!e && (owner = lock_file(dir, lockname, LOCK_EX | LOCK_NB)) < 0) e = errno == EWOULDBLOCK ? EBUSY : errno;
     if (dir >= 0) close(dir);
     file_as_user(0);
+    if (!e) *fd = owner;
     return e;
+}
+
+void edit_session_disown(int fd)
+{
+    if (fd < 0) return;
+    (void)flock(fd, LOCK_UN);
+    close(fd);
 }
 
 static int decode_selection(const char *data, size_t length, char **out)
@@ -769,14 +790,12 @@ int edit_session_selected(char **name)
 {
     if (!name) return EINVAL;
     *name = NULL;
-    file_as_user(1);
-    int dir = -1;
-    int e = locked_directory(0, 0, &dir);
+    int dir = -1, lock = -1;
+    int e = locked_file(0, ".selected", 0, &dir, &lock);
     char *data = NULL;
     size_t length = 0;
     if (!e) e = read_checkpoint(dir, ".selected", &data, &length, 0);
-    if (dir >= 0) close(dir);
-    file_as_user(0);
+    unlock_file(dir, lock);
     if (!e) e = decode_selection(data, length, name);
     free(data);
     return e;
@@ -800,9 +819,8 @@ int edit_session_select(const char *name)
     g_object_unref(generator);
     g_object_unref(builder);
     if (!data) return ENOMEM;
-    file_as_user(1);
-    int dir = -1;
-    int e = locked_directory(1, 1, &dir);
+    int dir = -1, lock = -1;
+    int e = locked_file(1, ".selected", 1, &dir, &lock);
     char *previous = NULL, *old_name = NULL;
     size_t old_length = 0;
     if (!e) {
@@ -813,8 +831,7 @@ int edit_session_select(const char *name)
     if (!e) e = atomic_write(dir, ".selected", data, length, previous, old_length);
     free(previous);
     free(old_name);
-    if (dir >= 0) close(dir);
-    file_as_user(0);
+    unlock_file(dir, lock);
     g_free(data);
     return e;
 }
@@ -837,7 +854,7 @@ int edit_session_list(char ***names, size_t *count)
     *count = 0;
     file_as_user(1);
     int dir = -1;
-    int e = locked_directory(0, 0, &dir);
+    int e = session_directory(0, &dir); /* reading the names takes no lock */
     if (e == ENOENT) { file_as_user(0); return 0; }
     DIR *stream = NULL;
     char **items = NULL;
@@ -859,7 +876,7 @@ int edit_session_list(char ***names, size_t *count)
         if (!valid_name(name)) continue;
         struct stat st;
         if (fstatat(dirfd(stream), entry->d_name, &st, AT_SYMLINK_NOFOLLOW)) { e = errno; break; }
-        if (!S_ISREG(st.st_mode) || st.st_uid != EDIT_USER || st.st_nlink != 1 || (st.st_mode & 0077)) { e = EACCES; break; }
+        if (!private_file(&st)) { e = EACCES; break; }
         if (n == MAX_NAMES) { e = EFBIG; break; }
         char **grown = realloc(items, (n + 1) * sizeof(*items));
         if (!grown) { e = ENOMEM; break; }
