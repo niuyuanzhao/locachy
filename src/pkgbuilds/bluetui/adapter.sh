@@ -1,5 +1,5 @@
 # Isolated makepkg sources the locked official recipe, not a copied recipe.
-# Preserve its package, dependencies, sources and build/test functions.
+# Preserve the upstream recipe except for the rfkill fix and toolchain choice.
 _locachy_recipe_error() {
     printf 'LOCachy bluetui adapter: %s\n' "$*" >&2
     return 1
@@ -23,6 +23,18 @@ for _locachy_function in prepare build package; do
         return 1
     }
 done
+# Edition 2024 needs Rust 1.85 or later. The unversioned cargo dependency
+# can select rustup, whose shims have no toolchain in the build user's home.
+_locachy_cargo=0
+for _locachy_dep in "${!makedepends[@]}"; do
+    [[ ${makedepends[_locachy_dep]} == cargo ]] || continue
+    makedepends[_locachy_dep]='rust>=1.85'
+    _locachy_cargo=1
+done
+(( _locachy_cargo )) || {
+    _locachy_recipe_error 'upstream cargo build dependency changed; review toolchain selection'
+    return 1
+}
 _locachy_definition=$(declare -f prepare)
 eval "${_locachy_definition/#prepare /_locachy_upstream_prepare }"
 _locachy_original_sources=${#source[@]}

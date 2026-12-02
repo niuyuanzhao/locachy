@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise prepared builds and gate proof handling without mounts or pacman."""
+"""Exercise prepared builds, recipe adapters and gate proofs without host changes."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import unittest
 
 s = importlib.util.spec_from_file_location('local_build_tests', Path(__file__).with_name('test-local-build.py'))
@@ -180,6 +182,82 @@ class PreparedBuilder(m.LocalBuild):
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn('no local recipe or tracked overlay', res.stderr)
         self.assertFalse(self.log.exists())
+
+    def test_bluetui_adapter_selects_distro_rust(self):
+        adapter = m.SOURCE.parents[1] / 'pkgbuilds/bluetui/adapter.sh'
+        upstream = self.recipe / '.locachy-upstream.PKGBUILD'
+        env = dict(os.environ, LC_ALL='C')
+
+        def expand(make_deps):
+            upstream.write_text(
+                'pkgname=bluetui\npkgver=0.8.3\npkgrel=1\n'
+                'depends=(bluez-libs gcc-libs)\n' + make_deps + '\n'
+                'checkdepends=(dbus)\nsource=(bluetui.tar.gz)\nsha256sums=(fixture)\n'
+                'prepare() { :; }\nbuild() { :; }\npackage() { :; }\n')
+            return subprocess.run(['bash', '-ec', r'''
+                startdir=$PWD
+                _locachy_upstream_pkgver=0.8.3
+                _locachy_upstream_pkgrel=1
+                _locachy_upstream_epoch=0
+                _locachy_extra_sources=(rfkill-skip-unreadable.patch)
+                _locachy_extra_sha256sums=(fixture-patch)
+                source "$1"
+                printf 'depends=%s\n' "${depends[@]}"
+                printf 'makedepends=%s\n' "${makedepends[@]}"
+                printf 'checkdepends=%s\n' "${checkdepends[@]}"
+            ''', 'bash', str(adapter)], cwd=self.recipe, env=env, text=True, capture_output=True, timeout=10)
+
+        expanded = expand('makedepends=(pkgconf cargo git)')
+        self.assertEqual(expanded.returncode, 0, expanded.stderr)
+        fields = expanded.stdout.splitlines()
+        self.assertEqual(fields, ['depends=bluez-libs', 'depends=gcc-libs', 'makedepends=pkgconf',
+                                  'makedepends=rust>=1.85', 'makedepends=git', 'checkdepends=dbus'])
+        rust_requirement = fields[3].split('=', 1)[1]
+        for changed in ("makedepends=(pkgconf 'cargo>=1.85' git)",
+                        'makedepends=(pkgconf git)\nmakedepends_x86_64=(cargo)'):
+            with self.subTest(upstream=changed):
+                refused = expand(changed)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('upstream cargo build dependency changed', refused.stderr)
+
+        with self.subTest(check='pacman resolver'):
+            if not shutil.which('pacman'):
+                self.skipTest('pacman is not installed here')
+            db = self.root / 'db'
+            (db / 'local').mkdir(parents=True)
+            (db / 'sync').mkdir()
+            conf = self.root / 'pacman.conf'
+            conf.write_text('[options]\nArchitecture = x86_64\nSigLevel = Never\n'
+                            f'[extra]\nServer = {self.root.as_uri()}\n')
+            pacman = ['pacman', '--config', str(conf), '--root', str(self.root), '--dbpath', str(db),
+                      '--logfile', str(self.root / 'pacman.log'), '--noconfirm', '-Sp', '--print-format', '%n %v']
+
+            def resolve(dependency):
+                return subprocess.run(pacman + [dependency], env=env, text=True, capture_output=True, timeout=10)
+
+            # The sync DB is enough for -Sp; no download, package install or live DB.
+            def write_db(*packages):
+                with tarfile.open(db / 'sync/extra.db', 'w:gz') as archive:
+                    for name, version, provides in packages:
+                        data = (f'%FILENAME%\n{name}-{version}-x86_64.pkg.tar.zst\n\n%NAME%\n{name}\n\n'
+                                f'%VERSION%\n{version}\n\n%ARCH%\nx86_64\n\n%PROVIDES%\n{provides}\n\n').encode()
+                        entry = tarfile.TarInfo(f'{name}-{version}/desc')
+                        entry.size = len(data)
+                        archive.addfile(entry, io.BytesIO(data))
+
+            # rustup's own version is deliberately high: it doesn't version its provides.
+            rustup = ('rustup', '2.0.0-1', 'cargo\nrust')
+            write_db(rustup)
+            old = resolve('cargo')
+            self.assertEqual(old.returncode, 0, old.stderr)
+            self.assertEqual(old.stdout.splitlines(), ['rustup 2.0.0-1'])
+            refused = resolve(rust_requirement)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(f'target not found: {rust_requirement}', refused.stderr)
+            write_db(rustup, ('rust', '1.85.0-1', 'cargo'))
+            selected = resolve(rust_requirement)
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            self.assertEqual(selected.stdout.splitlines(), ['rust 1.85.0-1'])
 
     def test_the_gate_takes_its_contracts_from_the_recipes_own_tests(self):
         """A tracked recipe's contract is its tools/test-NAME.sh, its update-smoke
