@@ -496,7 +496,8 @@ static int check_args(const struct kind *k, char **a, int n, char *why, size_t s
         ok = n == 2 && storage_name(a[0]) && one_of(a[1], k->check == C_STORAGE_ROLE ? STORAGE_ROLES : "on off");
         break;
     case C_STORAGE_COMPUTE:
-        ok = n == 1 && (strcmp(a[0], "none") == 0 || storage_name(a[0]));
+        ok = (n == 1 || (n == 2 && strcmp(a[1], "--stop-envs") == 0)) &&
+             (strcmp(a[0], "none") == 0 || storage_name(a[0]));
         break;
     case C_STORAGE_ATTACH:
         ok = options(a, n, attach, 3);

@@ -62,7 +62,7 @@ Schema version `1`, written atomically with mode `0644`. Kernel device paths (`/
 
 - `~/Drives` is prepared idempotently with `drives.c:setup_top()` as a root-owned `0755` shared mountpoint so containers see projections via shared/rslave propagation.
 - Because `drives.c` ignores `DISK_SYSTEM` disks and rejects eject requests for paths not in its removable `drives[]` table, users cannot accidentally eject an internal volume.
-- `locachy-storage set-role NAME ROLE` updates `volumes.json` and immediately adds or removes the `~/Drives/<name>` bind projection on a mounted volume. Downgrading the active `compute_storage` volume to `data` is refused until `compute_storage` is cleared.
+- `locachy-storage set-role NAME ROLE` updates `volumes.json` and immediately adds or removes the `~/Drives/<name>` bind projection on a mounted volume. To change the active `compute_storage` volume's role to `data`, first [migrate compute storage](COMPUTE.md#migrate-compute-storage) elsewhere.
 
 ## Encryption and Keyfiles
 
@@ -79,6 +79,7 @@ Schema version `1`, written atomically with mode `0644`. Kernel device paths (`/
 - A disk is formatted only while nothing uses it. Any mount point on the disk or on one of its partitions (`/`, `/efi`, `/boot`, the live medium under `/run/archiso` or `/run/initramfs`, or any other), active swap there, or a holder below it that is not a partition (LVM, dm-crypt, MD RAID) refuses the format, and the refusal names it. `busy_nodes()` in `link/locachy_storage.py` is this one in-use rule, shared with `locachy-install`; it also keeps a partition in use from being attached. A disk holding an already-registered volume or Maintenance Windows partitions (`locachy-winmaint`), and a read-only disk, are refused too. Maintenance Windows partitions (identified by GPT names `LOCACHY_WIN_ESP`, `LOCACHY_WIN_MSR`, `LOCACHY_WIN_C`, or by `PARTUUID`s in `/var/lib/locachy/winmaint/state.json`) are never attachable and are refused by `remove --wipe`; other partitions on a shared disk can still be attached, and the disk remains protected from formatting even after its storage volume is removed.
 - `list-disks` offers only the computer's own disks. Which those are is decided by `drives` (`progs/drives.c`, the removable-drives service), which publishes its verdict in `/run/locachy/drives-disks`: one line per non-virtual disk, `NAME<TAB>KIND<TAB>DISKSEQ`, with `KIND` one of `system`, `usb`, `firewire`, `removable`, `esata` or `sd`. The service replaces the file atomically after every rescan and removes it when it stops. `locachy-storage` takes only `system` disks; an entry whose `DISKSEQ` no longer matches `/sys/block/NAME/diskseq` (another disk took the name) is ignored, and a disk without a current entry is classified by `drives --classify`. Only when neither answers does it fall back to `lsblk`'s `RM` and `TRAN` columns.
 - Btrfs arrays unlock all present LUKS members and run `btrfs device scan` before mounting. Missing members are never silently mounted degraded; `status` reports `degraded`, and an operator must pass `mount NAME --degraded` explicitly.
+- On a running system, `locachy-storage remove` refuses to detach or wipe the active `compute_storage` volume. [Migrate compute storage](COMPUTE.md#migrate-compute-storage) elsewhere before removing the volume.
 
 ## CLI Reference
 
@@ -94,7 +95,7 @@ locachy-storage mount pool [--degraded]
 locachy-storage umount pool
 locachy-storage mount-all
 locachy-storage umount-all
-locachy-storage set-compute-storage pool
+locachy-storage set-compute-storage <name|none> [--stop-envs]
 locachy-storage remove pool [--wipe] [--delete-key]
 ```
 
@@ -119,7 +120,9 @@ Freshly formatted `ext4` and `btrfs` root directories are chowned to uid/gid `10
 
 ## Settings integration
 
-**Settings → Storage → Storage Volumes** lists the managed volumes and the unmanaged internal disks. The compute storage volume (`compute_storage`) is chosen under **Settings → Compute & VMs → Compute Node → Compute storage volume**.
+**Settings → Storage → Storage Volumes** lists the managed volumes and unmanaged internal disks. Choose the compute store under **Settings → Compute & VMs → Compute Node → Compute storage volume**. The default `compute_storage=""` in `/etc/locachy/rc.conf` uses `/var/lib/locachy/compute` on the root disk. A mounted `compute` or `shared` volume can provide more space, but managed secondary volumes retain `nosuid,nodev`. Guest setuid helpers (`sudo`, `newuidmap`) and nested rootless containers need a store without `nosuid`, such as the root-disk store when its filesystem is mounted without that option. Settings and `locachy-compute status` report the active store's `nosuid` state (`storage.nosuid` in JSON, `storage_nosuid` in TSV).
+
+Changing the store opens one form showing the current and target stores, the active store's `nosuid` state, and the running containers and VMs. You can let migration stop the containers cleanly (`--stop-envs` on the command line), but must shut down running VMs cleanly first. Both `set-compute-storage` and `locachy-compute storage migrate <name|none> [--stop-envs]` accept `none` for the root disk. The destination store must be empty; only after the copy is verified does migration switch `rc.conf` atomically. The old store remains intact as a rollback copy and is never auto-deleted. See [Migrate compute storage](COMPUTE.md#migrate-compute-storage) for what is copied, checked, and updated, and [Unprivileged containers](COMPUTE.md#unprivileged-containers) for nested-container support.
 
 ## Tests
 

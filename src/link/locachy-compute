@@ -18,9 +18,12 @@ Manages:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from contextlib import contextmanager
+from contextvars import ContextVar
 import errno
 import fcntl
+from functools import wraps
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler
@@ -103,14 +106,15 @@ def _abs_env(name: str, default: str) -> Path:
     return Path(val)
 
 
+_ROOT_STORE = Path("/var/lib/locachy/compute")
+_MIGRATION_BASE = ContextVar("compute_migration_base", default=None)
+_MIGRATION_LOCK = ContextVar("compute_migration_lock", default=None)
+
+
 def configured_compute_storage_volume() -> str:
     """Return configured rc.conf compute_storage volume name, or '' if unset."""
-    if os.environ.get("LOCACHY_COMPUTE_BASE"):
-        return ""
-    val = read_rc_conf().get("compute_storage", "").strip()
-    if val in ("", "none", "off"):
-        return ""
-    return val
+    val = "" if os.environ.get("LOCACHY_COMPUTE_BASE") else read_rc_conf().get("compute_storage", "").strip()
+    return "" if val in ("none", "off") else val
 
 
 def _ensure_public_dir(path: Path, mode: int = 0o755, dir_fd: int | None = None, *,
@@ -158,11 +162,11 @@ def _ensure_public_dir(path: Path, mode: int = 0o755, dir_fd: int | None = None,
     return fd if new else None
 
 
-def _open_store_dir(*names: str) -> int:
+def _open_store_dir(*names: str, base: Path | None = None) -> int:
     """The store base, or a directory below it, opened through directory fds with
     no-follow calls: the operator owns the base and what is under it, so root
     never resolves a path there by name."""
-    fd = os.open(compute_base(), _DIR_FLAGS)
+    fd = os.open(compute_base() if base is None else base, _DIR_FLAGS)
     try:
         for name in names:
             nxt = os.open(name, _DIR_FLAGS, dir_fd=fd)
@@ -203,26 +207,37 @@ def _remove_fresh_at(dirfd: int, name: str, fd: int) -> None:
         print(f"locachy-compute: cannot remove the unfinished {name}: {exc}", file=sys.stderr, flush=True)
 
 
+def _configured_store(volume: str) -> Path:
+    if not volume:
+        return _ROOT_STORE
+    try:
+        _, mp = storage_mod.resolve_compute_volume(volume, require_mounted=True)
+    except storage_mod.StorageError as exc:
+        raise ComputeError(f"compute_storage volume {volume!r} unavailable: {exc}") from exc
+    return mp / "locachy-compute"
+
+
 def compute_base() -> Path:
+    if (base := _MIGRATION_BASE.get()) is not None:
+        return base
     explicit = os.environ.get("LOCACHY_COMPUTE_BASE", "").strip()
     if explicit:
         if not os.path.isabs(explicit):
             raise ComputeError(f"LOCACHY_COMPUTE_BASE must be an absolute path: {explicit!r}")
         return Path(explicit)
-    vol_name = configured_compute_storage_volume()
-    if vol_name:
+    volume = configured_compute_storage_volume()
+    base = _configured_store(volume)
+    if volume and (os.geteuid() == 0 or os.access(base if base.exists() else base.parent, os.W_OK)):
+        # Read-only callers must not initialize the store while it is moving.
         try:
-            _, mp = storage_mod.resolve_compute_volume(vol_name, require_mounted=True)
-        except storage_mod.StorageError as exc:
-            raise ComputeError(f"compute_storage volume {vol_name!r} unavailable: {exc}") from exc
-        base = mp / "locachy-compute"
-        if os.geteuid() == 0 or os.access(base if base.exists() else mp, os.W_OK):
-            _ensure_public_dir(base, 0o755)
-            for sub in ("images", "envs", "jobs", "vms"):
-                os.close(_open_store_kind(sub, base))
-            _ensure_public_dir(base / "data", 0o755)
-        return base
-    return Path("/var/lib/locachy/compute")
+            with _migration_guard():
+                _ensure_public_dir(base, 0o755)
+                for sub in ("images", "envs", "jobs", "vms"):
+                    os.close(_open_store_kind(sub, base))
+                _ensure_public_dir(base / "data", 0o755)
+        except _MigrationBusy:
+            pass
+    return base
 
 
 def compute_run() -> Path:
@@ -344,9 +359,10 @@ class _FileLock:
     stale-lock cleanup is needed.
     """
 
-    def __init__(self, fd: int, dir_st: os.stat_result | None = None):
+    def __init__(self, fd: int, dir_st: os.stat_result | None = None, *, exclusive: bool = False):
         self.fd = fd
         self.dir_st = dir_st  # the state directory the lock is in (env reset and remove check it)
+        self.exclusive = exclusive
 
     def release(self) -> None:
         """Close this process's descriptor without calling LOCK_UN.
@@ -367,6 +383,63 @@ class _FileLock:
 
     def __exit__(self, _exc_type, _exc, _tb) -> None:
         self.release()
+
+
+class _MigrationBusy(ComputeError):
+    pass
+
+
+@contextmanager
+def _migration_guard(*, exclusive: bool = False):
+    """Shared for short store operations, exclusive for migration. Never held by an SSH session."""
+    current = _MIGRATION_LOCK.get()
+    if current is not None and current.fd >= 0:
+        if not exclusive or current.exclusive:
+            yield current
+            return
+        raise _MigrationBusy("compute store operations are in progress; retry migration when they finish")
+    path = compute_run() / "migrate.lock"
+    try:
+        if not path.parent.exists():
+            _ensure_public_dir(path.parent, 0o711 if os.geteuid() == 0 else 0o700)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            fd = os.open(path, flags | os.O_CREAT, 0o644)
+    except OSError as exc:
+        raise ComputeError(f"compute migration lock {path} cannot be created or opened by uid {os.geteuid()}: {exc}") from exc
+    with _FileLock(fd, exclusive=exclusive) as lock:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ComputeError(f"refusing non-regular or hard-linked migration lock: {path}")
+        if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) != 0o644:
+            os.fchmod(fd, 0o644)
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            message = "compute storage migration is in progress"
+            if exclusive and not current:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    message = "compute store operations are in progress; retry migration when they finish"
+            raise _MigrationBusy(message) from None
+        token = _MIGRATION_LOCK.set(lock)
+        try:
+            yield lock
+        finally:
+            _MIGRATION_LOCK.reset(token)
+
+
+def _store_operation(func):
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        with _migration_guard():
+            return func(*args, **kwargs)
+    return guarded
 
 
 def _read_lock_holder_pid(fd: int) -> int | None:
@@ -749,6 +822,539 @@ def _storage_summary() -> dict:
     return info
 
 
+_STORE_SCAFFOLD = frozenset(("data", "envs", "images", "jobs", "vms", "podman"))
+_STORE_EXCLUDES = ("./podman", "./*.lock")
+
+
+def _empty_compute_store(path: Path) -> bool:
+    return not os.path.lexists(path) or (not path.is_symlink() and path.is_dir() and all(
+        child.name in _STORE_SCAFFOLD and not child.is_symlink() and child.is_dir()
+        and not any(child.iterdir()) and not storage_mod.is_mountpoint(child)
+        for child in path.iterdir()))
+
+
+def _migration_command(*argv: str, cwd: Path | None = None, env=None) -> str:
+    res = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, env=_stage_env() if env is None else env, capture_output=True,
+                         text=True, errors="replace")
+    if res.returncode:
+        raise ComputeError(f"{' '.join(argv)} failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+    return res.stdout.strip()
+
+
+def _publish_migration_dir(source: Path, target: Path) -> None:
+    """Same-filesystem atomic rename; even an empty target must not be clobbered."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1):  # AT_FDCWD, RENAME_NOREPLACE
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(target))
+
+
+def _migration_manifest(path: Path, *, store: bool = False) -> dict:
+    """Verify contents, inode metadata and link topology, not directory sizes or block counts."""
+    result, inodes = {}, {}
+    root = path.lstat()
+    if not stat.S_ISDIR(root.st_mode):
+        raise ComputeError(f"not a directory: {path}")
+    root_dev = root.st_dev
+    # Same-filesystem bind mounts are not excluded by GNU tar's --one-file-system.
+    absolute = Path(os.getcwd()) / path
+    mounts = {mp.relative_to(absolute) for entry in storage_mod._parse_mountinfo()
+              if (mp := Path(entry["mountpoint"])) != absolute and mp.is_relative_to(absolute)}
+
+    def walk(node: Path, rel: Path) -> None:
+        st = node.lstat()
+        if st.st_dev != root_dev or rel in mounts:
+            raise ComputeError(f"nested mount {node} is not part of the compute store; unmount it before migrating")
+        mode = st.st_mode
+        detail = None
+        if stat.S_ISDIR(mode):
+            for child in sorted(node.iterdir()):
+                if store and rel == Path(".") and (child.name == "podman" or child.name.endswith(".lock")):
+                    continue
+                walk(child, rel / child.name)
+        elif stat.S_ISLNK(mode):
+            detail = os.readlink(node)
+        elif stat.S_ISREG(mode):
+            key = st.st_dev, st.st_ino
+            if key not in inodes:
+                fd = os.open(node, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                with os.fdopen(fd, "rb") as file:
+                    if not os.path.samestat(st, os.fstat(file.fileno())):
+                        raise ComputeError(f"{node} changed while being read")
+                    inodes[key] = rel, hashlib.file_digest(file, "sha256").hexdigest()
+            detail = st.st_size, inodes[key]
+        elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+            detail = st.st_rdev
+        elif stat.S_ISSOCK(mode):
+            return
+        elif not stat.S_ISFIFO(mode):
+            raise ComputeError(f"cannot copy special entry {node}")
+        attrs = {key: os.getxattr(node, key, follow_symlinks=False)
+                 for key in os.listxattr(node, follow_symlinks=False)}
+        result[rel] = (mode, st.st_uid, st.st_gid, detail, attrs)
+
+    walk(path, Path("."))
+    return result
+
+
+def _verify_migration_tree(expected: dict, path: Path, *, store: bool = False) -> None:
+    actual = _migration_manifest(path, store=store)
+    if actual != expected:
+        bad = next(rel for rel in sorted(expected.keys() | actual.keys()) if expected.get(rel) != actual.get(rel))
+        raise ComputeError(f"verification mismatch at {path / bad}")
+
+
+def _copy_migration_tree(src: Path, dst: Path, *, store: bool = False) -> None:
+    expected = _migration_manifest(src, store=store)
+    flags = ["tar", "--acls", "--xattrs", "--xattrs-include=*", "--numeric-owner"]
+    excludes = ["--anchored", "--no-wildcards-match-slash", *(f"--exclude={p}" for p in _STORE_EXCLUDES)] if store else []
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            [*flags, "--format=pax", "--one-file-system", "--sparse", *excludes, "-cf", "-", "-C", str(src), "."],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, env=_stage_env()) as archive:
+        assert archive.stdout is not None
+        try:
+            res = subprocess.run([*flags, "--same-owner", "-xpf", "-", "-C", str(dst)], stdin=archive.stdout,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", env=_stage_env())
+        finally:
+            archive.stdout.close()
+        if archive.wait() or res.returncode:
+            errors.seek(0)
+            raise ComputeError(f"tar copy of {src} failed: {errors.read().decode(errors='replace').strip()} {res.stderr.strip()}")
+    _verify_migration_tree(expected, dst, store=store)
+
+
+def _migration_root_worker(action: str, cid: str, path: Path, mount_argv: list[str]) -> None:
+    if action not in ("export", "import") or not SHA256_RE.fullmatch(cid):
+        raise ComputeError("invalid Podman rootfs migration request")
+    if action == "import" and (path.is_symlink() or not path.is_dir()):
+        raise ComputeError(f"invalid staged rootfs {path}")
+    mounted = _migration_command(*mount_argv, "mount", cid, env=os.environ)
+    try:
+        root = Path(mounted)
+        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+            raise ComputeError(f"Podman did not return a root mount for {cid}: {mounted!r}")
+        if action == "export":
+            path.mkdir(mode=0o700)
+            _copy_migration_tree(root, path)
+        else:
+            expected = _migration_manifest(path)
+            _migration_manifest(root)  # refuse submounts before removing anything
+            for entry in root.iterdir():
+                if entry.is_symlink() or not entry.is_dir():
+                    entry.unlink()
+                else:
+                    shutil.rmtree(entry)
+            for entry in path.iterdir():
+                entry.rename(root / entry.name)
+            mode, uid, gid, _, attrs = expected[Path(".")]
+            os.chown(root, uid, gid)
+            os.chmod(root, stat.S_IMODE(mode))
+            for key in set(os.listxattr(root)) - attrs.keys():
+                os.removexattr(root, key)
+            for key, value in attrs.items():
+                os.setxattr(root, key, value)
+            _verify_migration_tree(expected, root)
+    finally:
+        failure = sys.exc_info()[1]
+        try:
+            _migration_command(*mount_argv, "umount", cid, env=os.environ)
+        except (ComputeError, OSError) as exc:
+            if failure is not None:
+                raise ComputeError(f"{failure}; also could not unmount {cid}: {exc}") from exc
+            raise
+
+
+def _migrate_root(action: str, cid: str, path: Path, podman_root: Path) -> None:
+    # Already inside Podman's namespace: keep the same storage/runtime options,
+    # without invoking setpriv or changing to the operator's home a second time.
+    argv = _podman_argv(operator_child=True, podman_root=podman_root, cwd=path.parent)
+    argv = argv[argv.index("/usr/bin/podman"):]
+    _podman("unshare", "--", sys.executable, str(Path(__file__).resolve()), "_storage-root",
+            action, cid, path.name, *argv, podman_root=podman_root, cwd=path.parent, timeout=DOWNLOAD_MAX_SECONDS)
+
+
+def _migration_podman_inventory(root: Path) -> tuple[list[str], dict[str, tuple[str, str, str | None]]]:
+    def inventory(*args: str) -> list:
+        rows = json.loads(_podman(*args, "--format", "json", podman_root=root) or "null")
+        if rows is None:  # Podman also emits JSON null for an empty inventory.
+            return []
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ComputeError(f"invalid Podman {' '.join(args)} inventory")
+        return rows
+
+    containers, unmanaged = {}, []
+    for row in inventory("ps", "--all", "--no-trunc"):
+        labels = row.get("Labels") or {}
+        names = row.get("Names") or []
+        cid = str(row.get("Id", ""))
+        if not isinstance(labels, dict) or not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ComputeError(f"invalid source Podman container inventory for {cid}")
+        name = str(labels.get(_PODMAN_LABEL, ""))
+        if not NAME_RE.fullmatch(name) or _podman_name(name) not in names or not SHA256_RE.fullmatch(cid):
+            unmanaged.append(f"container {', '.join(names) or cid}")
+        elif name in containers:
+            raise ComputeError(f"duplicate Podman container for env {name}")
+        else:
+            raw_cfg = labels.get(f"{_PODMAN_LABEL}.config")
+            containers[name] = (cid, str(row.get("State", "")).lower(), raw_cfg if isinstance(raw_cfg, str) else None)
+    for kind, command in (("pod", ("pod", "ps")), ("volume", ("volume", "ls"))):
+        unmanaged.extend(f"{kind} {row.get('Name') or row.get('Id') or '(unnamed)'}" for row in inventory(*command))
+    if unmanaged:
+        raise ComputeError(f"unmanaged Podman objects cannot be migrated: {', '.join(unmanaged)}")
+    ids = sorted({str(row.get("Id", "")).removeprefix("sha256:")
+                  for row in inventory("image", "list", "--all", "--no-trunc")})
+    if not all(SHA256_RE.fullmatch(i) for i in ids):
+        raise ComputeError("invalid image ID in source Podman inventory")
+    return ids, containers
+
+
+def _migration_records(base: Path, *, jobs_live: bool = False) -> dict:
+    records = {}
+    for kind, filename in (("envs", "env.json"), ("images", "image.json"), ("vms", "vm.json"), ("jobs", "")):
+        rows = _list_records(kind, filename, kind, raw=True, read=_job_read if jobs_live and kind == "jobs" else None,
+                             base=base)
+        records[kind] = {}
+        for entry, record in rows:
+            name = entry if filename else entry.removesuffix(".json")
+            validate_name(name, f"{kind} record name")
+            if not isinstance(record, dict):
+                raise ComputeError(f"cannot read {kind} record {name}: {record}")
+            records[kind][name] = record
+    return records
+
+
+def _rewrite_migration_paths(tree: Path, src: Path, dst: Path) -> list[Path]:
+    def rewrite(record: dict, key: str, prefix: Path) -> None:
+        raw = record.get(key)
+        if isinstance(raw, str) and Path(raw).is_relative_to(prefix):
+            rel = Path(raw).relative_to(src)
+            if ".." in rel.parts:
+                raise ComputeError(f"non-canonical managed path: {raw}")
+            record[key] = str(dst / rel)
+
+    overlays, rebased = [], set()
+    qemu = _operator_argv(vm=True)
+    records = _migration_records(tree)
+    for kind, singular in (("envs", "env"), ("vms", "vm"), ("jobs", "job")):
+        for name, record in records[kind].items():
+            original = json.dumps(record, sort_keys=True)
+            rel = Path(kind) / (f"{name}.json" if singular == "job" else f"{name}/{singular}.json")
+            if kind == "envs":
+                for mount in record.get("mounts") or []:
+                    rewrite(mount, "host", src / "data")
+            elif kind == "jobs":
+                rewrite(record, "log", src)
+            else:
+                overlay = record.get("overlay_disk")
+                if overlay and Path(overlay).is_relative_to(src):
+                    relative = Path(overlay).relative_to(src)
+                    st = (tree / relative).lstat() if relative == Path("vms") / name / VM_OVERLAY else None
+                    if st is None or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        raise ComputeError(f"VM {name}: invalid staged overlay path {relative}")
+                    cur_rel, seen = relative, set()
+                    while cur_rel not in rebased:
+                        if cur_rel in seen:
+                            raise ComputeError(f"VM {name}: circular backing chain at {cur_rel}")
+                        seen.add(cur_rel)
+                        info = json.loads(_migration_command(*qemu, "qemu-img", "info", "--output=json", str(cur_rel), cwd=tree))
+                        backing = info.get("backing-filename")
+                        if not backing:
+                            break
+                        old_backing = Path(os.path.normpath((src / cur_rel).parent / backing))
+                        if not old_backing.is_relative_to(src):
+                            if not Path(backing).is_absolute():
+                                raise ComputeError(f"VM {name}: external backing file {backing!r} must be absolute")
+                            break
+                        backing_rel = old_backing.relative_to(src)
+                        if not (tree / backing_rel).resolve().is_relative_to(tree) or not (tree / backing_rel).is_file():
+                            raise ComputeError(f"VM {name}: backing file does not belong to the staged store: {old_backing}")
+                        cur_st = (tree / cur_rel).lstat()
+                        if not stat.S_ISREG(cur_st.st_mode) or cur_st.st_nlink != 1:
+                            raise ComputeError(f"VM {name}: refusing to rebase hard-linked or non-regular disk {cur_rel}")
+                        fmt = info.get("backing-filename-format") or "qcow2"
+                        # Every link of the chain that names the old store is rewritten, not only the top overlay's.
+                        _migration_command(*qemu, "qemu-img", "rebase", "-u", "-F", fmt, "-b", str(dst / backing_rel),
+                                           str(cur_rel), cwd=tree)
+                        rebased.add(cur_rel)
+                        cur_rel = backing_rel
+                    overlays.append(relative)
+                for key in ("overlay_disk", "cloud_init", "base_disk"):
+                    rewrite(record, key, src)
+                for share in record.get("shares") or []:
+                    rewrite(share, "host", src)
+            if json.dumps(record, sort_keys=True) != original:
+                st = (tree / rel).lstat()
+                config_mod.write_json_atomic(tree / rel, record, stat.S_IMODE(st.st_mode), locked=False,
+                                             owner=(st.st_uid, st.st_gid))
+    return overlays
+
+
+def _clear_podman_runroot() -> None:
+    # Remove only the operator's runtime, never data or any directory a symlink names.
+    path = _instances_dir() / "podman"
+    try:
+        fd = os.open(path, _DIR_FLAGS)
+    except FileNotFoundError:
+        return
+    try:
+        for name in ("storage", "libpod"):
+            try:
+                shutil.rmtree(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=None, rc_update=None) -> dict:
+    """Copy, verify and publish an idle store before making it the configured store."""
+    live = src_override is None and dst_override is None and rc_update is None
+    if live and "LOCACHY_COMPUTE_BASE" in os.environ:
+        raise ComputeError("unset LOCACHY_COMPUTE_BASE before migrating compute storage")
+    if live and not _is_real_host_root():
+        raise ComputeError("compute storage migration requires host root")
+    target = validate_name(target, "storage target")
+    new_value = "" if target == "none" else target
+    phase, stage, published, saved_dst, podman_used, switched = "preflight", None, False, False, False, False
+    with _migration_guard(exclusive=True):
+        try:
+            rc = rc_conf_path()
+            snapshot = config_mod._snapshot(str(rc))[0] if rc_update is None else None
+            expected = read_rc_conf().get("compute_storage", "")
+            current = "" if expected.strip() in ("", "none", "off") else expected.strip()
+            src = Path(src_override) if src_override is not None else _configured_store(current)
+            dst = Path(dst_override) if dst_override is not None else _configured_store(new_value)
+            if src.is_symlink() or dst.is_symlink():
+                raise ComputeError(f"compute storage paths must not be symlinks: {src}, {dst}")
+            src, dst = src.resolve(), dst.resolve()
+            result = dict(compute_storage=target, changed=False, previous_base=str(src), new_base=str(dst),
+                          rollback_kept=False, nosuid=storage_mod.path_has_nosuid(dst), stopped_envs=[], migrated_envs=[],
+                          migrated_images=[], migrated_vms=[])
+            if src == dst and current == new_value:
+                return result
+            if src.is_relative_to(dst) or dst.is_relative_to(src):
+                raise ComputeError(f"source and destination must not overlap: {src}, {dst}")
+            for path in (src, dst):
+                if not path.parent.is_dir() or (path.exists() and not path.is_dir()):
+                    raise ComputeError(f"invalid compute storage directory or parent mountpoint: {path}")
+                if storage_mod.is_mountpoint(path):
+                    raise ComputeError(f"compute store must be a directory within its parent mount: {path}")
+            if any(compute_run().resolve().is_relative_to(p) for p in (src, dst)):
+                raise ComputeError("the compute runtime and migration lock must be outside both stores")
+            if not _empty_compute_store(dst):
+                raise ComputeError(f"destination {dst} is not empty; move the existing store aside first")
+            if result["nosuid"]:
+                # A system container is one Linux machine: its setuid tools and nested user namespaces must work.
+                raise ComputeError(f"destination {dst} is on a filesystem mounted nosuid; guest setuid tools (sudo, "
+                                   "newuidmap) and nested containers would stop working there. Choose a store "
+                                   "without nosuid, such as the root disk")
+            empty_src = _empty_compute_store(src)
+            records = _migration_records(src, jobs_live=True)
+            names = set(records["vms"]) | {p.name.removeprefix("vm-") for p in compute_run().glob("vm-*")
+                                            if NAME_RE.fullmatch(p.name.removeprefix("vm-"))}
+            if jobs := [n for n, rec in records["jobs"].items() if rec.get("state") in _JOB_ACTIVE]:
+                raise ComputeError(f"running jobs: {', '.join(jobs)}; wait for them to finish or stop them")
+            src_root, dst_root = src / "podman", dst / "podman"
+            if src_root.is_symlink() or (src_root.exists() and not src_root.is_dir()):
+                raise ComputeError(f"invalid Podman store: {src_root}")
+            have_podman = src_root.is_dir() and any(src_root.iterdir())
+            ids, containers = _migration_podman_inventory(src_root) if have_podman else ([], {})
+            if missing := sorted(containers.keys() - records["envs"].keys()):
+                raise ComputeError(f"Podman containers without env records: {', '.join(missing)}")
+            # Use the same stopped-state verification as env stop, with the source
+            # selected without creating scaffolding or changing rc.conf.
+            token = _MIGRATION_BASE.set(src)
+            try:
+                # A VM is active while its QEMU record, its cgroup or its vm.lock (held by QEMU) says so.
+                active_vms = []
+                for vm_name in sorted(names):
+                    busy_vm = _vm_is_running(vm_name) or not _cgroup_wait_empty(cgroup_root() / f"vm-{vm_name}", 0)
+                    if not busy_vm and vm_name in records["vms"]:
+                        try:
+                            with _acquire_state_lock("vm", vm_name):
+                                pass
+                        except ComputeError:
+                            busy_vm = True
+                    if busy_vm:
+                        active_vms.append(vm_name)
+                if active_vms:
+                    raise ComputeError(f"running VMs: {', '.join(active_vms)}; shut them down cleanly first")
+                # Containers are re-created from env.json; one started with other settings would lose them.
+                for name, (_, _, cfg_raw) in sorted(containers.items()):
+                    try:
+                        old_cfg = json.loads(cfg_raw or "")
+                    except ValueError:
+                        old_cfg = None
+                    if not isinstance(old_cfg, dict):
+                        raise ComputeError(f"env {name}: its Podman instance has no readable LOCachy startup record")
+                    if old_cfg.get("fingerprint") != _prepare_instance(name, LaunchOverrides())[0]["fingerprint"]:
+                        raise ComputeError(f"env {name}: its Podman instance was started with settings other than "
+                                           f"env.json (for example a one-off --volume); save them with "
+                                           f"locachy-compute env set {name}, or reset it, before migrating")
+                env_names = set(records["envs"]) | {p.stem for p in _instances_dir().glob("*.json")
+                                                    if NAME_RE.fullmatch(p.stem)}
+                legacy = sorted(n for n in env_names if _legacy_instance(n))
+                if legacy:
+                    raise ComputeError(f"running legacy envs: {', '.join(legacy)}; stop them with the previous version")
+                stopped = ("created", "configured", "stopped", "exited")
+                running = sorted(n for n in records["envs"] if (n in containers and containers[n][1] not in stopped)
+                                 or _instance_running(n))
+                if running and not stop_envs:
+                    raise ComputeError(f"running envs: {', '.join(running)}; stop them first or pass --stop-envs")
+                for name in running:
+                    if env_stop(name).get("running") is not False or _instance_running(name):
+                        raise ComputeError(f"env {name} did not stop")
+                    result["stopped_envs"].append(name)
+                busy = [n for n in sorted(env_names) if not _cgroup_wait_empty(_instance_cgroup(n), 0)]
+                if busy:
+                    raise ComputeError(f"envs still have runtime processes: {', '.join(busy)}")
+            finally:
+                _MIGRATION_BASE.reset(token)
+
+            if not empty_src:
+                phase = "phase 1 (stage and verify)"
+                used = int(_migration_command("du", "-sxB1", "--", str(src)).split()[0])
+                free = os.statvfs(dst.parent)
+                available, required = free.f_bavail * free.f_frsize, used + max(64 << 20, used // 10)
+                if available < required:
+                    raise ComputeError(f"not enough space at {dst.parent}: {available / (1 << 30):.2f} GiB free, "
+                                       f"{required / (1 << 30):.2f} GiB required including safety margin")
+                stage = Path(tempfile.mkdtemp(prefix=f".locachy-compute-migrate.{os.getpid()}.", dir=dst.parent))
+                if live:
+                    # Keep tree/ and podman-images/ root-only (0700) while letting the
+                    # unprivileged Podman operator traverse stage into podman-roots/.
+                    os.chmod(stage, 0o711)
+                tree, images, roots = stage / "tree", stage / "podman-images", stage / "podman-roots"
+                tree.mkdir(mode=0o700)
+                _copy_migration_tree(src, tree, store=True)
+                overlays = _rewrite_migration_paths(tree, src, dst)
+                if have_podman:
+                    images.mkdir(mode=0o700)
+                    _ensure_public_dir(roots, 0o700, owner=_operator() if live else None)
+                    for image in ids:
+                        with (images / f"{image}.tar").open("xb") as archive:
+                            _podman("image", "save", "--format", "oci-archive", image,
+                                    podman_root=src_root, stdout=archive, timeout=DOWNLOAD_MAX_SECONDS)
+                    for name, (cid, _, _) in containers.items():
+                        _migrate_root("export", cid, roots / name, src_root)
+
+            phase = "phase 2 (publish and verify)"
+            if live and (_configured_store(current).resolve() != src or _configured_store(new_value).resolve() != dst):
+                raise ComputeError("a managed compute volume changed during staging")
+            if not _empty_compute_store(dst):
+                raise ComputeError(f"destination {dst} is no longer empty")
+            if not empty_src:
+                if dst.exists():
+                    dst.rename(stage / "empty-dst")
+                    saved_dst = True
+                    if not _empty_compute_store(stage / "empty-dst"):
+                        raise ComputeError(f"destination {dst} changed before publication")
+                _publish_migration_dir(tree, dst)
+                published = True
+                for overlay in overlays:
+                    _migration_command(*_operator_argv(vm=True), "qemu-img", "check", str(dst / overlay))
+                if have_podman:
+                    podman_used = True
+                    token = _MIGRATION_BASE.set(src)
+                    try:
+                        if live:
+                            _ensure_operator_subids()
+                    finally:
+                        _MIGRATION_BASE.reset(token)
+                    _clear_podman_runroot()
+                    for image in ids:
+                        with (images / f"{image}.tar").open("rb") as archive:
+                            _podman("image", "load", podman_root=dst_root, stdin=archive, timeout=DOWNLOAD_MAX_SECONDS)
+                        if _podman("image", "exists", image, podman_root=dst_root, missing=True) is None:
+                            raise ComputeError(f"loaded Podman store is missing image {image}")
+                    token = _MIGRATION_BASE.set(dst)
+                    try:
+                        for name in containers:
+                            launch, args, _, _ = _prepare_instance(name, LaunchOverrides())
+                            prefix = launch.pop("net_prefix")
+                            parent = launch["cgroup_parent"] = _instance_parent(name)
+                            cid = _podman("create", *_instance_create_args(name, _podman_name(name), launch, parent, args),
+                                          net_prefix=prefix, podman_root=dst_root)
+                            _migrate_root("import", cid, roots / name, dst_root)
+                    finally:
+                        _MIGRATION_BASE.reset(token)
+                    _podman("system", "check", podman_root=dst_root, timeout=DOWNLOAD_MAX_SECONDS)
+            elif not dst.exists():
+                dst.mkdir(mode=0o755)
+                published = True
+            _migration_command("sync", "-f", str(dst))
+            phase = "phase 2 (switch configuration)"
+            if rc_update is None:
+                volumes_lock = storage_mod._lock_volumes(storage_mod.volumes_file_path()) if live and (current or new_value) else None
+                try:
+                    if live and _configured_store(new_value).resolve() != dst:
+                        raise ComputeError("destination volume changed before switching configuration")
+                    if read_rc_conf().get("compute_storage", "") != expected:
+                        raise ComputeError("compute_storage changed concurrently; retry with the current setting")
+                    config_mod.update(rc, {"compute_storage": new_value}, expected=snapshot)
+                    switched = True
+                except config_mod.ConflictError as exc:
+                    raise ComputeError(f"{rc} changed concurrently; retry with the current setting") from exc
+                except OSError as exc:
+                    if config_mod.read_conf_file(rc).get("compute_storage") != new_value:
+                        raise
+                    switched = True
+                    # rename may have succeeded even if the directory fsync failed.
+                    _print_notes([f"storage switched, but rc.conf publication reported: {exc}"])
+                finally:
+                    if volumes_lock is not None:
+                        storage_mod._unlock_fd(volumes_lock)
+            else:
+                rc_update(expected, new_value)
+                switched = True
+        except BaseException as exc:
+            if not switched and phase == "phase 2 (switch configuration)":
+                try:  # an interrupt may land after rc.conf was replaced
+                    switched = config_mod.read_conf_file(rc).get("compute_storage") == new_value
+                except OSError:
+                    pass
+            if switched:
+                # The new store is the configured one: never move it aside or touch the source.
+                left = ""
+                if stage is not None:
+                    try:
+                        shutil.rmtree(stage)
+                    except OSError as err:
+                        left = f"; remove the temporary staging {stage} ({err})"
+                raise ComputeError(f"compute storage switched to {dst}; the previous store {src} is kept as the "
+                                   f"rollback copy, but finishing was interrupted: {exc}{left}") from exc
+            cleanup_errors, notes = [], []
+            failed = dst.with_name(f"{dst.name}.failed-{time.time_ns()}") if published and not empty_src else None
+            for enabled, action in (
+                (published, lambda: _publish_migration_dir(dst, failed) if failed is not None else dst.rmdir()),
+                (saved_dst, lambda: _publish_migration_dir(stage / "empty-dst", dst)),
+                (podman_used, _clear_podman_runroot),
+            ):
+                if enabled:
+                    try:
+                        action()
+                    except OSError as err:
+                        cleanup_errors.append(str(err))
+            if stage is not None and not (saved_dst and (stage / "empty-dst").exists()):
+                try:
+                    shutil.rmtree(stage)
+                except OSError as err:
+                    cleanup_errors.append(str(err))
+            if failed is not None and failed.exists():
+                notes.append(f"incomplete destination kept at {failed}")
+            if cleanup_errors:
+                notes.append(f"rollback cleanup failed: {'; '.join(cleanup_errors)}")
+            raise ComputeError(f"compute storage migration {phase}: {exc}" + "".join(f"; {note}" for note in notes)) from exc
+        if stage is not None:
+            try:
+                shutil.rmtree(stage)
+            except OSError as exc:
+                _print_notes([f"storage switched but temporary staging {stage} could not be removed: {exc}"])
+        result.update(changed=True, rollback_kept=not empty_src, migrated_envs=sorted(records["envs"]),
+                      migrated_images=ids or sorted(records["images"]), migrated_vms=sorted(records["vms"]))
+        return result
+
+
 def _serve_pid_path() -> Path:
     return compute_run() / "serve.pid"
 
@@ -885,6 +1491,7 @@ def node_status() -> dict:
     storage_free = 0
     storage_total = 0
     storage_error = ""
+    storage_nosuid = False
     inventory_error = ""
     images: list[dict] = []
     envs: list[dict] = []
@@ -899,9 +1506,14 @@ def node_status() -> dict:
             sv = os.statvfs(base)
             storage_free = int(sv.f_bavail) * int(sv.f_frsize)
             storage_total = int(sv.f_blocks) * int(sv.f_frsize)
-    except ComputeError as exc:
+    except (ComputeError, OSError) as exc:
         storage_mounted = False
         storage_error = str(exc)
+    if base is not None:
+        try:
+            storage_nosuid = storage_mod.path_has_nosuid(base)
+        except (ComputeError, OSError, storage_mod.StorageError) as exc:
+            storage_error = "; ".join(filter(None, (storage_error, f"nosuid check failed: {exc}")))
 
     inv: dict[str, list[dict]] = {"images": [], "envs": [], "jobs": [], "vms": []}
     if base is not None:
@@ -935,6 +1547,7 @@ def node_status() -> dict:
         "storage": {
             "volume": vol_name,
             "mounted": storage_mounted,
+            "nosuid": bool(storage_nosuid),
             "base": storage_base,
             "free_bytes": storage_free,
             "total_bytes": storage_total,
@@ -1237,6 +1850,7 @@ def _import_archive(archive, label: str) -> tuple[str, str, str]:
     return image_id, kind, guest_init
 
 
+@_store_operation
 def image_import(
     name: str,
     source: str,
@@ -1580,6 +2194,7 @@ def _read_catalog_cache(catalog_url: str, *, ttl: int = CATALOG_CACHE_TTL) -> di
     return images_obj
 
 
+@_store_operation
 def _write_catalog_cache(catalog_url: str, images_obj: dict) -> None:
     cpath = _catalog_cache_path()
     if cpath is None:
@@ -1769,6 +2384,7 @@ def _download_https(url: str, dest: Path, *, progress: bool = False) -> None:
         raise ComputeError(f"download failed (curl exit {res.returncode}): {url}")
 
 
+@_store_operation
 def image_fetch(
     ref_or_none: str | None,
     *,
@@ -1895,7 +2511,8 @@ def _read_json_at(dirfd: int | None, name: str, *, own: bool = False):
         return json.loads(fh.read().decode("utf-8"))
 
 
-def _list_records(subdir: str, filename: str, kind: str, *, raw: bool = False, read=None) -> list:
+def _list_records(subdir: str, filename: str, kind: str, *, raw: bool = False, read=None,
+                  base: Path | None = None) -> list:
     """The JSON records <compute base>/SUBDIR/*/FILENAME (FILENAME "": the files
     SUBDIR/*.json themselves, as job records are), read through directory fds with
     no-follow, non-blocking calls (read(dirfd, name), _read_json_at by default): a
@@ -1906,11 +2523,11 @@ def _list_records(subdir: str, filename: str, kind: str, *, raw: bool = False, r
     OSError/ValueError reading it) of every entry, for a caller that fails closed."""
     read = read or _read_json_at
     try:
-        kind_fd = _open_store_dir(subdir)
+        kind_fd = _open_store_dir(subdir, base=base) if base is not None else _open_store_dir(subdir)
     except FileNotFoundError:
         return []
     except OSError as exc:
-        raise ComputeError(f"cannot read {compute_base() / subdir}: {exc.strerror} (a symlink or another file "
+        raise ComputeError(f"cannot read {(compute_base() if base is None else base) / subdir}: {exc.strerror} (a symlink or another file "
                            "there is refused)") from exc
     found: list[tuple[str, object]] = []
     try:
@@ -1971,6 +2588,7 @@ def _image_users(name: str) -> list[str]:
     return users
 
 
+@_store_operation
 def image_remove(name: str) -> None:
     validate_name(name, "image name")
     with _store_lock():
@@ -2064,6 +2682,7 @@ def parse_cpu_limit(raw: object) -> str:
     return f"{quota} {period}"
 
 
+@_store_operation
 def env_create(
     name: str,
     image: str,
@@ -2152,6 +2771,7 @@ def env_create(
             os.close(envs_fd)
 
 
+@_store_operation
 def env_set(
     name: str,
     *,
@@ -2316,7 +2936,7 @@ def _autostart_envs(stop_event: threading.Event) -> None:
             del pending[name]
             print(f"locachy-compute: autostart: env {name} did not start: {error}", file=sys.stderr, flush=True)
             try:
-                with _acquire_state_lock("env", name):
+                with _migration_guard(), _acquire_state_lock("env", name):
                     if _instance_running(name) is None:
                         _autostart_note(name, error)
             except (ComputeError, OSError) as exc:
@@ -2649,6 +3269,7 @@ def job_log(job_id: str) -> str:
         os.close(fd)
 
 
+@_store_operation
 def job_stop(job_id: str) -> dict:
     rec = job_load(job_id)
     if rec["state"] in (*_JOB_ACTIVE, "exited"):
@@ -2657,6 +3278,7 @@ def job_stop(job_id: str) -> dict:
     return rec
 
 
+@_store_operation
 def env_reset(name: str) -> dict:
     """Discard only the Podman instance and its new writable root; keep old layers and data."""
     with _acquire_state_lock("env", name) as lock:
@@ -2680,6 +3302,7 @@ def env_reset(name: str) -> dict:
         return meta
 
 
+@_store_operation
 def env_remove(name: str) -> None:
     with _acquire_state_lock("env", name) as lock:
         env_load(name)
@@ -2904,7 +3527,7 @@ def _copy_until_exit(proc: subprocess.Popen, sinks: tuple) -> None:
         os.close(exited)
 
 
-def _supervise_job(spec: dict, reply=None) -> dict:
+def _supervise_job(spec: dict, reply=None, *, guard: _FileLock | None = None) -> dict:
     """Record the output and exit status of a Podman management command."""
     rec = spec["record"]
     jid = rec["job_id"]
@@ -2927,6 +3550,8 @@ def _supervise_job(spec: dict, reply=None) -> dict:
     jobs_fd = os.open(path.parent, _DIR_FLAGS)
     try:
         _write_job_record(jobs_fd, path.name, rec, exclusive=True)
+        if guard is not None:
+            guard.release()  # the live supervisor record now keeps migration out
     except FileExistsError as exc:
         os.close(jobs_fd)
         raise ComputeError(f"job already exists: {jid}") from exc
@@ -2980,7 +3605,7 @@ def _supervise_job(spec: dict, reply=None) -> dict:
     return rec
 
 
-def _job_supervisor_main() -> int:
+def _job_supervisor_main(lock_fd: int | None = None) -> int:
     # The private request/reply pipes disappear once launch is acknowledged.
     # Losing the submitter after its complete request does not cancel the job.
     reply_fd = os.dup(sys.stdout.fileno())
@@ -3003,7 +3628,12 @@ def _job_supervisor_main() -> int:
     try:
         spec = json.load(sys.stdin)
         sys.stdin.close()
-        rec = _supervise_job(spec, reply)
+        if lock_fd is None:
+            with _migration_guard() as guard:
+                rec = _supervise_job(spec, reply, guard=guard)
+        else:
+            with _FileLock(lock_fd) as guard:
+                rec = _supervise_job(spec, reply, guard=guard)
         if "launch_error" in rec:
             reply({"error": rec["launch_error"]})
     except (ComputeError, OSError, ValueError) as exc:
@@ -3171,7 +3801,7 @@ def _instances_dir_ready() -> Path:
 
 
 def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | None = None,
-                 operator_child: bool = False) -> list[str]:
+                 operator_child: bool = False, podman_root: Path | None = None, cwd: Path | None = None) -> list[str]:
     """One daemonless operator-owned storage/runtime, started in the operator's home."""
     uid, gid = _operator()
     root = _is_real_host_root()
@@ -3179,8 +3809,9 @@ def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | Non
         raise ComputeError(f"Podman must run as the unprivileged compute operator (uid {uid})")
     if not os.access("/usr/bin/podman", os.X_OK) or not os.access("/usr/bin/crun", os.X_OK):
         raise ComputeError("rootless compute requires the compute module's Podman and crun packages")
-    base = compute_base() / "podman"
-    _ensure_public_dir(base, 0o700, owner=(uid, gid) if root else None)
+    base = compute_base() / "podman" if podman_root is None else podman_root
+    if podman_root is None or not os.path.lexists(base):
+        _ensure_public_dir(base, 0o700, owner=(uid, gid) if root else None)
     runtime = _instances_dir_ready() / "podman"
     # Podman requires an existing private XDG_RUNTIME_DIR. Open beneath the
     # initialized run directory by fd so root never follows an operator symlink.
@@ -3191,7 +3822,7 @@ def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | Non
         os.close(fd)
     home = pwd.getpwuid(uid).pw_dir
     enter, drop = _cgroup_exec_argv(cg), ([] if operator_child else _operator_argv())
-    return [*(net_prefix or []), *enter, *drop, "/usr/bin/env", "-i", "-C", home,
+    return [*(net_prefix or []), *enter, *drop, "/usr/bin/env", "-i", *(["-C", home] if cwd is None else []),
             f"PATH={INSTANCE_PATH}", f"HOME={home}", f"XDG_RUNTIME_DIR={runtime}",
             f"TERM={os.environ.get('TERM', 'dumb')}", "/usr/bin/podman", "--remote=false", "--runtime=/usr/bin/crun",
             "--log-level=warn",
@@ -3201,22 +3832,24 @@ def _podman_argv(*args: str, net_prefix: list[str] | None = None, cg: Path | Non
 
 
 def _podman(*args: str, timeout: float = 30, missing: bool = False, warnings: list[str] | None = None,
-            stdin=None, **argv_kw) -> str | None:
+            stdin=None, stdout=None, cwd: Path | None = None, **argv_kw) -> str | None:
     try:
-        res = subprocess.run(_podman_argv(*args, **argv_kw), env=_stage_env(),
+        res = subprocess.run(_podman_argv(*args, **({"cwd": cwd} if cwd is not None else {}), **argv_kw),
+                             env=_stage_env(), cwd=cwd,
                              stdin=subprocess.DEVNULL if stdin is None else stdin,
-                             capture_output=True, text=True, errors="replace", timeout=timeout)
+                             stdout=subprocess.PIPE if stdout is None else stdout, stderr=subprocess.PIPE,
+                             text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise ComputeError(f"podman {' '.join(args[:2])} timed out after {timeout:g} s; check instance status") from exc
     if res.returncode == 1 and missing:
         return None
     if res.returncode:
-        raise ComputeError(f"podman {' '.join(args[:2])} failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+        raise ComputeError(f"podman {' '.join(args[:2])} failed ({res.returncode}): {res.stderr.strip() or (res.stdout or "").strip()}")
     if detail := res.stderr.strip():
         if warnings is not None:
             warnings.append(detail)
         print(detail, file=sys.stderr)
-    return res.stdout.strip()
+    return (res.stdout or "").strip()
 
 
 def _podman_name(name: str) -> str:
@@ -3264,14 +3897,17 @@ def _delegate_instance(name: str) -> None:
                     raise ComputeError(f"cannot delegate {path}: {exc}") from exc
 
 
+@_store_operation
 def _podman_inspect(name: str, *, deadline: float | None = None) -> dict | None:
-    if not (compute_base() / "podman").exists():
+    graphroot = compute_base() / "podman"
+    if not graphroot.exists():
         return None
     target = _podman_name(name)
-    if _podman("container", "exists", target, missing=True, timeout=_remaining(deadline, 8)) is None:
+    explicit_root = {"podman_root": graphroot} if _MIGRATION_BASE.get() is not None else {}
+    if _podman("container", "exists", target, missing=True, timeout=_remaining(deadline, 8), **explicit_root) is None:
         return None
     try:
-        item, = json.loads(_podman("container", "inspect", target, timeout=_remaining(deadline, 8)))
+        item, = json.loads(_podman("container", "inspect", target, timeout=_remaining(deadline, 8), **explicit_root))
         labels = item["Config"]["Labels"]
         if item["Name"].lstrip("/") != target or labels.get(_PODMAN_LABEL) != name:
             raise ComputeError(f"refusing to manage non-LOCachy Podman container {target}")
@@ -3393,6 +4029,26 @@ def _reap_later(proc: subprocess.Popen, what: str) -> None:
         threading.Thread(target=proc.wait, name=f"reap-{what}", daemon=True).start()
 
 
+def _instance_create_args(name: str, target: str, launch: dict, parent: str, args: list[str]) -> list[str]:
+    return [
+        "--name", target, "--label", f"{_PODMAN_LABEL}={name}",
+        "--label", f"{_PODMAN_LABEL}.config={json.dumps(launch, separators=(',', ':'))}",
+        "--cgroup-parent", parent, "--cgroups=enabled", "--cgroupns=private", "--restart=no",
+        "--userns=host", "--pid=private", "--ipc=private", "--uts=private",
+        "--security-opt=no-new-privileges=false", "--security-opt=unmask=/proc/*",
+        "--security-opt=seccomp=unconfined",
+        "--systemd=true", "--init=false", "--privileged=false", "--read-only=false", "--pids-limit=-1",
+        "--log-driver=k8s-file", "--log-opt=max-size=10mb", *args,
+    ]
+
+
+def _instance_parent(name: str) -> str:
+    cg = mount = _instance_cgroup(name)
+    while mount.parent != mount and (mount.parent / "cgroup.controllers").is_file():
+        mount = mount.parent
+    return "/" + str(cg.relative_to(mount))
+
+
 def _instance_start(name: str, opts: LaunchOverrides) -> dict:
     """Keep the env lock through launch, the store lock only through the bind reservation."""
     _refuse_if_running(name, "another instance cannot be started")
@@ -3430,10 +4086,7 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
         else:
             _control_request({"op": "prepare", "name": name})
         cg = _instance_cgroup(name)
-        cgroup_mount = cg
-        while cgroup_mount.parent != cgroup_mount and (cgroup_mount.parent / "cgroup.controllers").is_file():
-            cgroup_mount = cgroup_mount.parent
-        parent = "/" + str(cg.relative_to(cgroup_mount))
+        parent = _instance_parent(name)
         launch["cgroup_parent"] = parent
         old = _podman_inspect(name)
         if old is not None and any(old["locachy"].get(k) != launch[k] for k in ("fingerprint", "cgroup_parent")):
@@ -3446,12 +4099,7 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
         keep_reservation = True
         try:
             command = ["container", "start", target] if old is not None else [
-                "run", "--detach", "--name", target, "--label", f"{_PODMAN_LABEL}={name}",
-                "--label", f"{_PODMAN_LABEL}.config={json.dumps(launch, separators=(',', ':'))}",
-                "--cgroup-parent", parent, "--cgroups=enabled", "--cgroupns=private", "--restart=no",
-                "--userns=host", "--pid=private", "--ipc=private", "--uts=private", "--security-opt=no-new-privileges=false",
-                "--systemd=true", "--init=false", "--privileged=false", "--read-only=false", "--pids-limit=-1",
-                "--log-driver=k8s-file", "--log-opt=max-size=10mb", *args,
+                "run", "--detach", *_instance_create_args(name, target, launch, parent, args),
             ]
             _podman(*command, net_prefix=net_prefix, cg=cg / "launcher")
             inst = _instance_running(name)
@@ -3527,6 +4175,7 @@ def _instance_check(env_name: str, inst: dict, opts: LaunchOverrides) -> None:
             refuse(f"--volume {spec}", f"mounts {running}")
 
 
+@_store_operation
 def _instance_ensure(env_name: str, opts: LaunchOverrides) -> dict:
     """The running instance of env_name for a connection, started now (under the
     env's lock, which a concurrent start makes this wait for) when none runs.
@@ -3558,6 +4207,7 @@ def _remaining(deadline: float | None, cap: float) -> float:
     return remaining
 
 
+@_store_operation
 def env_stop(name: str, *, deadline: float | None = None) -> dict:
     with _acquire_state_lock("env", name, deadline=deadline):
         if _legacy_instance(name):
@@ -3590,6 +4240,7 @@ def env_stop(name: str, *, deadline: float | None = None) -> dict:
                 "guest_exit_code": state["ExitCode"] if inst and state else None}
 
 
+@_store_operation
 def _stop_all(timeout: int) -> int:
     """Called only by the host stop hook. Prevent new starts and stop under env locks."""
     if not _is_real_host_root() or not 1 <= timeout <= 30:
@@ -3658,93 +4309,94 @@ def run_container(
     detach: bool = False,
     peer: bool = False,
 ) -> dict:
-    if not command:
-        raise ComputeError("a command is required to run inside the compute container")
-    if opts and (opts.cpu or opts.memory):
-        raise ComputeError(f"memory and CPU limits apply to the instance: use locachy-compute env set {env_name}")
-    # A detached job's log and final status are recorded as the operator.
-    opts = opts or LaunchOverrides()
-    jid = validate_name(job_id, "job id") if job_id else f"j{int(time.time())}-{uuid.uuid4().hex}"
-    # A peer (the API) never sets what the instance is: it starts with the env's own
-    # settings, and the peer's gpu and net must match the instance or are refused,
-    # with the CLI's message.
-    if peer:
-        _peer_check(env_name, opts)
-    inst = _instance_ensure(env_name, LaunchOverrides() if peer else opts)
-    if peer:
-        _instance_check(env_name, inst, opts)
-    net_prefix, argv = _connection(env_name, inst, opts, detached=detach)
-    # jobs/, made when missing through the store's fds (the operator's, as images/ and
-    # envs/); the supervisor writes the record and log in it through its fd.
-    os.close(_open_store_kind("jobs"))
-    jobs = compute_base() / "jobs"
-    spec = {
-        "record": {
-            "version": 1,
-            "job_id": jid,
-            "env": env_name,
-            "image": inst.get("image", ""),
-            "command": command,
-            "gpu": bool(inst.get("gpu")),
-            "gpu_devices": inst.get("gpu_devices") or [],
-            "net": inst.get("net", ""),
-            "cgroup": inst.get("cgroup", ""),
-            "log": str(jobs / f"{jid}.log"),
-            "state": "starting",
-            "started_at": _utc_now(),
-            "ended_at": "",
-            "exit_code": None,
-            "pid": 0,
-        },
-        "path": str(jobs / f"{jid}.json"),
-        "argv": argv if detach else [*net_prefix, *argv],
-        "env": _stage_env(),
-    }
+    with _migration_guard() as guard:
+        if not command:
+            raise ComputeError("a command is required to run inside the compute container")
+        if opts and (opts.cpu or opts.memory):
+            raise ComputeError(f"memory and CPU limits apply to the instance: use locachy-compute env set {env_name}")
+        # A detached job's log and final status are recorded as the operator.
+        opts = opts or LaunchOverrides()
+        jid = validate_name(job_id, "job id") if job_id else f"j{int(time.time())}-{uuid.uuid4().hex}"
+        # A peer (the API) never sets what the instance is: it starts with the env's own
+        # settings, and the peer's gpu and net must match the instance or are refused,
+        # with the CLI's message.
+        if peer:
+            _peer_check(env_name, opts)
+        inst = _instance_ensure(env_name, LaunchOverrides() if peer else opts)
+        if peer:
+            _instance_check(env_name, inst, opts)
+        net_prefix, argv = _connection(env_name, inst, opts, detached=detach)
+        # jobs/, made when missing through the store's fds (the operator's, as images/ and
+        # envs/); the supervisor writes the record and log in it through its fd.
+        os.close(_open_store_kind("jobs"))
+        jobs = compute_base() / "jobs"
+        spec = {
+            "record": {
+                "version": 1,
+                "job_id": jid,
+                "env": env_name,
+                "image": inst.get("image", ""),
+                "command": command,
+                "gpu": bool(inst.get("gpu")),
+                "gpu_devices": inst.get("gpu_devices") or [],
+                "net": inst.get("net", ""),
+                "cgroup": inst.get("cgroup", ""),
+                "log": str(jobs / f"{jid}.log"),
+                "state": "starting",
+                "started_at": _utc_now(),
+                "ended_at": "",
+                "exit_code": None,
+                "pid": 0,
+            },
+            "path": str(jobs / f"{jid}.json"),
+            "argv": argv if detach else [*net_prefix, *argv],
+            "env": _stage_env(),
+        }
 
-    if not detach:
-        return _supervise_job(spec)
+        if not detach:
+            return _supervise_job(spec, guard=guard)
 
-    # The log supervisor is independent of the caller's terminal, not a guest
-    # session. For inherited networking, enter the named namespace before drop.
-    proc = subprocess.Popen(
-        [*net_prefix, *_operator_argv(), sys.executable, str(Path(__file__).resolve()), "_supervise-job"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        start_new_session=True, env=_stage_env(),
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        proc.stdin.write(json.dumps(spec).encode("utf-8"))
-        proc.stdin.close()
-        with selectors.DefaultSelector() as sel:
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            if not sel.select(_JOB_START_TIMEOUT + 5):
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                raise ComputeError(f"job {jid} supervisor did not report startup; check job status")
-        reply = proc.stdout.readline()
-    finally:
+        # The log supervisor is independent of the caller's terminal, not a guest
+        # session. For inherited networking, enter the named namespace before drop.
+        proc = subprocess.Popen(
+            [*net_prefix, *_operator_argv(), sys.executable, str(Path(__file__).resolve()), "_supervise-job", str(guard.fd)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(guard.fd,),
+            start_new_session=True, env=_stage_env(),
+        )
+        assert proc.stdin is not None and proc.stdout is not None
         try:
+            proc.stdin.write(json.dumps(spec).encode("utf-8"))
             proc.stdin.close()
-        except OSError:
-            pass
-        proc.stdout.close()
-    if not reply:
-        proc.wait()
-        raise ComputeError(f"job {jid} supervisor exited ({proc.returncode}) before reporting startup")
-    result = json.loads(reply)
-    if "error" in result:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                if not sel.select(_JOB_START_TIMEOUT + 5):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    raise ComputeError(f"job {jid} supervisor did not report startup; check job status")
+            reply = proc.stdout.readline()
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            proc.stdout.close()
+        if not reply:
             proc.wait()
-        raise ComputeError(result["error"])
-    _reap_later(proc, f"job-{jid}")
-    return result
+            raise ComputeError(f"job {jid} supervisor exited ({proc.returncode}) before reporting startup")
+        result = json.loads(reply)
+        if "error" in result:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise ComputeError(result["error"])
+        _reap_later(proc, f"job-{jid}")
+        return result
 
 
 def shell_container(env_name: str, command: list[str] | None = None, opts: LaunchOverrides | None = None) -> int:
@@ -3993,6 +4645,7 @@ def _vm_resolve_ssh_port(net: str, ssh_port: int | None) -> int:
     return port
 
 
+@_store_operation
 def vm_create(
     name: str,
     base_disk: str,
@@ -4262,6 +4915,7 @@ def _vm_run_dir_open(name: str) -> int:
         raise
 
 
+@_store_operation
 def vm_start(name: str) -> dict:
     with _acquire_state_lock("vm", name) as vm_lock:
         meta = vm_load(name)
@@ -4394,6 +5048,7 @@ def _cgroup_stop_named(cg: Path, comm: str, timeout: float) -> bool:
             os.close(fd)
 
 
+@_store_operation
 def vm_stop(name: str) -> dict:
     """QEMU first, so the guest's writes reach its disk and shares: TERM (then
     CONT) and up to 5 s to exit. Then its virtiofsd daemons (TERM, then CONT, up to
@@ -4489,24 +5144,27 @@ def _operator() -> tuple[int, int]:
 # The fewest subordinate ids a container needs (container ids 1..65535 and one
 # more); a longer range is mapped whole, which leaves an env room for its own.
 _SUBID_MIN = 65536
+_SUBID_PREFERRED = 262144
+
+
+def _subid_ranges(path: str) -> list[tuple[str, int, int]]:
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    rows = (line.strip().split(":") for line in lines)
+    return [(owner, int(start), int(count)) for owner, start, count in
+            (row for row in rows if len(row) == 3) if start.isdigit() and count.isdigit()]
 
 
 def _subid_range(path: str, uid: int) -> tuple[int, int] | None:
-    """(first id, count) of uid's first subordinate range in /etc/subuid or
-    /etc/subgid, the block unshare --map-auto maps whole; None when uid has none."""
+    """(first id, count) of the range unshare --map-auto maps whole."""
     try:
         name = pwd.getpwuid(uid).pw_name
     except KeyError:
         name = ""
-    try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    for ln in lines:
-        parts = ln.strip().split(":")
-        if len(parts) == 3 and parts[0] in (name, str(uid)) and parts[1].isdigit() and parts[2].isdigit():
-            return int(parts[1]), int(parts[2])
-    return None
+    return next(((start, count) for who, start, count in _subid_ranges(path)
+                 if who in (name, str(uid))), None)
 
 
 def _subid_start(path: str, uid: int) -> int | None:
@@ -4646,46 +5304,94 @@ def _map_tree_fd(top: int, fresh: tuple[str, ...] = (), marker_dir: int | None =
 
 
 
+def _operator_subid_firsts(name: str, uid: int) -> tuple[dict, dict]:
+    ranges = {kind: _subid_ranges(f"/etc/sub{kind}") for kind in ("uid", "gid")}
+    return ranges, {kind: next(((s, n) for who, s, n in rows if who in (name, str(uid))), None)
+                    for kind, rows in ranges.items()}
+
+
 def _ensure_operator_subids() -> None:
-    """Real root gives the operator a block of subordinate uids and gids when it has
-    none: shadow's usermod, the first free block of login.defs SUB_UID_COUNT ids
-    from SUB_UID_MIN (as useradd allocates). A first range that is too small is
-    the administrator's to enlarge: a second one would not be mapped."""
+    """Allocate new ranges or extend only free tails, keeping existing inode IDs.
+    The idle check, usermod and podman system migrate run under the exclusive
+    migration lock, so no store operation can start a container in between."""
     uid, _ = _operator()
-    small = [p for p in ("/etc/subuid", "/etc/subgid")
-             if _subid_range(p, uid) is not None and _subid_start(p, uid) is None]
-    if small:
-        raise ComputeError(f"the first subordinate id range of uid {uid} in {' and '.join(small)} holds fewer "
-                           f"than {_SUBID_MIN} ids; enlarge it (usermod --del-subuids/--add-subuids)")
-    missing = [k for k, p in (("uid", "/etc/subuid"), ("gid", "/etc/subgid")) if _subid_range(p, uid) is None]
-    if not missing:
+    name = pwd.getpwuid(uid).pw_name
+    _, first = _operator_subid_firsts(name, uid)
+    if all(found and found[1] >= _SUBID_PREFERRED for found in first.values()):
         return
-    defs = {"SUB_UID_MIN": 100000, "SUB_UID_COUNT": _SUBID_MIN}  # shadow's defaults
     try:
-        for ln in Path("/etc/login.defs").read_text(encoding="utf-8").splitlines():
-            parts = ln.split()
-            if len(parts) == 2 and parts[0] in defs and parts[1].isdigit():
-                defs[parts[0]] = int(parts[1])
-    except FileNotFoundError:
-        pass
-    start, count, taken = defs["SUB_UID_MIN"], max(defs["SUB_UID_COUNT"], _SUBID_MIN), []
-    for path in ("/etc/subuid", "/etc/subgid"):
+        with _migration_guard(exclusive=True):
+            _change_operator_subids(name, uid)
+    except _MigrationBusy as exc:
+        if any(found is None for found in first.values()):
+            raise ComputeError(f"cannot allocate subordinate IDs for uid {uid} now: {exc}") from exc
+        _print_notes([f"keeping the current subordinate ID ranges for now: {exc}"])
+
+
+def _change_operator_subids(name: str, uid: int) -> None:
+    ranges, first = _operator_subid_firsts(name, uid)
+    for kind, found in first.items():
+        if found and found[1] < _SUBID_MIN:
+            raise ComputeError(f"the first subordinate id range of uid {uid} in /etc/sub{kind} holds fewer "
+                               f"than {_SUBID_MIN} ids; enlarge it (usermod --del-subuids/--add-subuids)")
+    taken = [(start, start + count) for rows in ranges.values() for _, start, count in rows]
+    missing = [kind for kind, found in first.items() if found is None]
+    short = [(kind, *found) for kind, found in first.items() if found and found[1] < _SUBID_PREFERRED]
+    extend = bool(short) and all(
+        not any(s < start + _SUBID_PREFERRED and start + count < end for s, end in taken)
+        for _, start, count in short)
+    runtime = _instances_dir() / "podman"
+    if extend:
         try:
-            lines = Path(path).read_text(encoding="utf-8").splitlines()
+            # Do not create or open a Podman store just to decide whether it is idle.
+            extend = all(_cgroup_wait_empty(cg, 0) for cg in cgroup_root().glob("env-*")) and not any(
+                _cgroup_pids(cg) for cg in cgroup_root().glob("env-*/podman/libpod-*"))
+            if extend and runtime.is_dir():
+                extend = not any(_legacy_instance(p.stem) or _instance_running(p.stem)
+                                 for p in _instances_dir().glob("*.mounts"))
+        except (ComputeError, OSError) as exc:
+            _print_notes([f"cannot confirm compute is idle; keeping subordinate ranges: {exc}"])
+            extend = False
+    flags = [arg for kind, start, count in short for arg in
+             (f"--del-sub{kind}s", f"{start}-{start + count - 1}",
+              f"--add-sub{kind}s", f"{start}-{start + _SUBID_PREFERRED - 1}")] if extend else []
+    if missing:
+        defs = {"SUB_UID_MIN": 100000, "SUB_UID_COUNT": _SUBID_MIN, "SUB_UID_MAX": 600100000}
+        try:
+            for ln in Path("/etc/login.defs").read_text(encoding="utf-8").splitlines():
+                parts = ln.partition("#")[0].split()
+                if len(parts) == 2 and parts[0] in defs and parts[1].isdigit():
+                    defs[parts[0]] = int(parts[1])
         except FileNotFoundError:
-            lines = []
-        for ln in lines:
-            parts = ln.strip().split(":")
-            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-                taken.append((int(parts[1]), int(parts[1]) + int(parts[2])))
-    while clash := [e for s, e in taken if s < start + count and start < e]:
-        start = max(clash)
-    block = f"{start}-{start + count - 1}"
-    argv = ["usermod", *(a for k in missing for a in (f"--add-sub{k}s", block)), pwd.getpwuid(uid).pw_name]
-    res = subprocess.run(argv, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise ComputeError(f"{' '.join(argv)} failed: {res.stderr.strip()}")
-    print(f"locachy-compute: uid {uid} now has subordinate {' and '.join(missing)}s {block}", file=sys.stderr)
+            pass
+        start, count = defs["SUB_UID_MIN"], max(defs["SUB_UID_COUNT"], _SUBID_PREFERRED)
+        reserved = [(s, s + _SUBID_PREFERRED) for _, s, _ in short] if extend else []
+        while clash := [end for s, end in (*taken, *reserved) if s < start + count and start < end]:
+            start = max(clash)
+        if start + count - 1 > defs["SUB_UID_MAX"]:
+            raise ComputeError(f"no free block of {count} subordinate IDs for uid {uid}")
+        flags.extend(arg for kind in missing for arg in (f"--add-sub{kind}s", f"{start}-{start + count - 1}"))
+    if not flags:
+        return
+    try:
+        res = subprocess.run(["usermod", *flags, name], capture_output=True, text=True)
+        if res.returncode:
+            _, now = _operator_subid_firsts(name, uid)
+            state = "" if now == first else (f"; /etc/subuid now has {now['uid']} and /etc/subgid {now['gid']} "
+                                             f"for {name}; check both tables match")
+            raise ComputeError(f"usermod refused subordinate ID changes for {name}: {res.stderr.strip()}{state}")
+    except (ComputeError, OSError) as exc:
+        if missing:
+            raise ComputeError(str(exc)) from exc
+        _print_notes([str(exc)])
+        return
+    if extend and runtime.is_dir() and any((runtime / key).exists() for key in ("storage", "libpod", "pause.pid")):
+        root = compute_base() / "podman"
+        if root.is_dir() and any(root.iterdir()):
+            try:
+                _podman("system", "migrate", podman_root=root)
+            except (ComputeError, OSError) as exc:
+                _print_notes([f"could not refresh the Podman namespace after extending subordinate IDs: {exc}"])
 
 
 def _hand_store_to_operator() -> None:
@@ -4696,7 +5402,6 @@ def _hand_store_to_operator() -> None:
     (vm create: _own_fd_for_app), never mapped."""
     if not _is_real_host_root() or os.environ.get("LOCACHY_COMPUTE_USERNS") == "root":
         return
-    _ensure_operator_subids()
     uid, gid = _operator()
     _instances_dir_ready()  # the operator owns the Podman runtime store
     path = compute_base()
@@ -4872,7 +5577,7 @@ def vm_run(name: str, *, display: str = "none", qmp_sock: str = "") -> int:
     real root, QEMU and virtiofsd run as that uid all the same (_operator_argv,
     _vm_run_dir_open).
     """
-    with _acquire_state_lock("vm", name):
+    with _migration_guard() as guard, _acquire_state_lock("vm", name):
         meta = vm_load(name)
         if not shutil.which("qemu-system-x86_64"):
             raise ComputeError("qemu-system-x86_64 is not installed")
@@ -4937,6 +5642,7 @@ def _containers_dir() -> Path:
     return _abs_env("LOCACHY_CONTAINERS_DIR", "/etc/locachy/containers")
 
 
+@_store_operation
 def vm_export_app(
     name: str,
     *,
@@ -4990,6 +5696,7 @@ def vm_export_app(
     return {"app": app, "path": str(path), **config_mod.read_rc(str(path))}
 
 
+@_store_operation
 def vm_reset(name: str) -> dict:
     """A fresh overlay over the VM's base disk (locachy_vm.create_qcow2_overlay: made
     through the VM directory its lock is in, qemu-img as the app uid under real root,
@@ -5022,6 +5729,7 @@ def vm_reset(name: str) -> dict:
         return meta
 
 
+@_store_operation
 def vm_remove(name: str) -> None:
     """Remove the VM directory its lock is in, by fd in vms/ (the operator's), and
     its run directory. No path is taken from its record, so a VM whose record
@@ -5652,43 +6360,44 @@ def serve_daemon(
     tb_ifaces_override: list[str] | None = None,
     ready_file: str | None = None,
 ) -> int:
-    pbase = peers_dir()
-    peers_mod.init_host(pbase)
-    if _is_real_host_root():
-        try:
-            with _store_lock():
-                for kind in ("images", "envs", "jobs"):
-                    os.close(_open_store_kind(kind))
-        except (OSError, ComputeError) as exc:
-            print(f"locachy-compute: cannot prepare the operator's store: {exc}", file=sys.stderr, flush=True)
-    if _cgroup_direct():
-        # The controllers the instance memory and CPU limits need (repair-modes
-        # does the same); a failure stops the service with its reason.
-        _cgroup_controllers_enable()
-    cg = _cgroup_prepare("service")
-    if cg is not None and (cg / "cgroup.procs").exists():
-        try:
-            (cg / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
-        except OSError as exc:
-            if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") != "1":
-                raise ComputeError(f"cannot enter service cgroup {cg}: {exc}") from exc
+    with _migration_guard():
+        pbase = peers_dir()
+        peers_mod.init_host(pbase)
+        if _is_real_host_root():
+            try:
+                with _store_lock():
+                    for kind in ("images", "envs", "jobs"):
+                        os.close(_open_store_kind(kind))
+            except (OSError, ComputeError) as exc:
+                print(f"locachy-compute: cannot prepare the operator's store: {exc}", file=sys.stderr, flush=True)
+        if _cgroup_direct():
+            # The controllers the instance memory and CPU limits need (repair-modes
+            # does the same); a failure stops the service with its reason.
+            _cgroup_controllers_enable()
+        cg = _cgroup_prepare("service")
+        if cg is not None and (cg / "cgroup.procs").exists():
+            try:
+                (cg / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            except OSError as exc:
+                if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") != "1":
+                    raise ComputeError(f"cannot enter service cgroup {cg}: {exc}") from exc
 
-    pid_fd: int | None = None
-    pid_path = _serve_pid_path()
-    try:
-        pid_path.parent.mkdir(parents=True, exist_ok=True)
-        pid_fd = os.open(str(pid_path), os.O_CREAT | os.O_RDWR, 0o644)
+        pid_fd: int | None = None
+        pid_path = _serve_pid_path()
         try:
-            fcntl.flock(pid_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.ftruncate(pid_fd, 0)
-            os.write(pid_fd, f"{os.getpid()}\n".encode("ascii"))
+            pid_path.parent.mkdir(parents=True, exist_ok=True)
+            pid_fd = os.open(str(pid_path), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(pid_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.ftruncate(pid_fd, 0)
+                os.write(pid_fd, f"{os.getpid()}\n".encode("ascii"))
+            except OSError:
+                os.close(pid_fd)
+                pid_fd = None
         except OSError:
-            os.close(pid_fd)
             pid_fd = None
-    except OSError:
-        pid_fd = None
-    if pid_fd is None:
-        raise ComputeError(f"compute service is already running (serve lock {pid_path} is held)")
+        if pid_fd is None:
+            raise ComputeError(f"compute service is already running (serve lock {pid_path} is held)")
 
     cache = _PeerSSLContextCache(pbase)
     stop_event = threading.Event()
@@ -6048,8 +6757,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("port", help="Print the control-plane port (rc.conf compute_port, else the default)")
 
     # storage
-    sp = sub.add_parser("storage", help="Show active compute_storage volume, compute base, and bindable volumes")
+    sp = sub.add_parser("storage", help="Show or migrate compute storage")
     sp.add_argument("--json", action="store_true")
+    migrate = sp.add_subparsers(dest="storage_cmd").add_parser("migrate", help="Copy and verify a stopped store")
+    migrate.add_argument("target", help="Managed compute/shared volume name, or none for the root disk")
+    migrate.add_argument("--stop-envs", action="store_true")
+    migrate.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # repair-modes
     sub.add_parser("repair-modes", help="Normalize compute store directory and metadata file permissions")
@@ -6120,6 +6833,7 @@ def _cli_overrides(args: argparse.Namespace) -> LaunchOverrides:
                            workdir=args.workdir, env=list(args.env), memory=args.memory, cpu=args.cpu)
 
 
+@_store_operation
 def _normalize_store_modes() -> None:
     """Root CLI runs: give existing stores the modes and owners the operator needs.
 
@@ -6226,22 +6940,32 @@ def _is_mutating_cli(args: argparse.Namespace) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     tokens = sys.argv[1:] if argv is None else argv
-    if tokens == ["_supervise-job"]:
-        return _job_supervisor_main()
+    if tokens[:1] == ["_supervise-job"]:
+        lock_fd = int(tokens[1]) if len(tokens) == 2 and tokens[1].isdigit() else None
+        return _job_supervisor_main(lock_fd)
     if tokens[:1] == ["_enter-cgroup"]:
         return _cgroup_exec_main(tokens[1:])
     try:
+        if tokens[:1] == ["_storage-root"]:
+            if _is_real_host_root() or len(tokens) < 5:
+                raise ComputeError("the Podman rootfs worker requires a rootless user namespace")
+            action, cid, path, *mount_argv = tokens[1:]
+            _migration_root_worker(action, cid, Path(path), mount_argv)
+            return 0
         args = _parse_cli(build_parser(), tokens)
         if args.cmd == "stop-all":
             return _stop_all(args.timeout)
         if args.cmd == "repair-modes":
+            if _is_real_host_root() and os.environ.get("LOCACHY_COMPUTE_USERNS") != "root":
+                _ensure_operator_subids()  # takes the exclusive store lock itself
             _normalize_store_modes()
             if _cgroup_direct():
                 _cgroup_controllers_enable()
             return 0
         if _is_real_host_root() and args.cmd in ("serve", "image", "env") and _is_mutating_cli(args):
-            _ensure_operator_subids()
-            _instances_dir_ready()
+            _ensure_operator_subids()  # takes the exclusive store lock itself, before the shared one below
+            with _migration_guard():
+                _instances_dir_ready()
 
         if args.cmd == "image":
             if args.img_cmd == "import":
@@ -6505,6 +7229,7 @@ def main(argv: list[str] | None = None) -> int:
                     ("host_cpus", host["cpus"]),
                     ("storage_volume", stor["volume"]),
                     ("storage_mounted", int(stor["mounted"])),
+                    ("storage_nosuid", int(bool(stor["nosuid"]))),
                     ("storage_base", stor["base"]),
                     ("storage_free", stor["free_bytes"]),
                     ("storage_total", stor["total_bytes"]),
@@ -6611,6 +7336,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "storage":
+            if args.storage_cmd == "migrate":
+                result = migrate_storage(args.target, stop_envs=args.stop_envs)
+                if args.json:
+                    print(json.dumps(result, indent=2, sort_keys=True))
+                elif result["changed"]:
+                    print(f"compute storage switched to {result['new_base']}")
+                    if result["rollback_kept"]:
+                        print(f"rollback copy kept at {result['previous_base']}")
+                else:
+                    print(f"compute storage is already at {result['new_base']}")
+                if not args.json and result["nosuid"]:
+                    _print_notes(["the destination mount uses nosuid; guest set-id helpers cannot elevate there"])
+                return 0
             info = _storage_summary()
             if args.json:
                 print(json.dumps(info, indent=2, sort_keys=True))

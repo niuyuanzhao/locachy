@@ -32,10 +32,12 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
+from unittest.mock import patch
 
 OUT = Path(sys.argv[1])
 SRC = Path(sys.argv[2])
@@ -416,6 +418,80 @@ check("cli: set-role, set-auto, and status JSON report expected fields",
       and vol_map.get("pool", {}).get("keyfile_on_encrypted_root") is True
       and st_data.get("compute_storage") == "pool",
       r_st.stdout + r_st.stderr)
+
+# Selecting the root disk must override, not reveal, a machine profile default.
+rc_path = st.rc_conf_path(root=target_root)
+profile = target_root / st.locachy_config.MACHINES_DIR.lstrip("/") / "fixture.conf"
+profile.parent.mkdir(parents=True)
+profile.write_text('compute_storage="pool"\n', encoding="utf-8")
+rc_path.write_text('machine="fixture"\n', encoding="utf-8")
+check("offline: reads the profile's compute_storage before overriding it",
+      st.read_rc_value("compute_storage", root=target_root) == "pool")
+check("offline: selecting none writes an explicit empty compute_storage over the profile",
+      st.set_compute_storage("none", root=target_root) == {"compute_storage": ""}
+      and 'compute_storage=""' in rc_path.read_text(encoding="utf-8").splitlines()
+      and st.read_rc_value("compute_storage", root=target_root) == "")
+
+# Exercise live code against isolated files and a substitute compute executable.
+mountinfo = OUT / "compute-mountinfo"
+mountpoint = OUT.resolve() / "compute-srv" / "pool"
+child = mountpoint / "store"
+child.mkdir(parents=True)
+mountinfo_path = str(mountpoint).replace(" ", "\\040")
+mount_prefix = f"101 1 0:23 / {mountinfo_path}"
+compute_bin = OUT / "fake-compute"
+compute_bin.write_text(
+    "#!/bin/sh\n"
+    "case \"$#:$*\" in\n"
+    "  '5:storage migrate pool --stop-envs --json') printf '%s\\n' '{\"compute_storage\":\"pool\",\"changed\":true}' ;;\n"
+    "  '4:storage migrate none --json') printf '%s\\n' 'migration refused' >&2; exit 1 ;;\n"
+    "  *) printf 'unexpected arguments: %s\\n' \"$*\" >&2; exit 2 ;;\n"
+    "esac\n", encoding="utf-8",
+)
+compute_bin.chmod(0o755)
+with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAGE_RC=str(rc_path),
+                LOCACHY_STORAGE_ROOT=str(mountpoint.parent), LOCACHY_STORAGE_MOUNTINFO=str(mountinfo)), \
+     patch.object(st, "COMPUTE_BIN", str(compute_bin)):
+    for mount_opts, super_opts, expected in (("rw,nosuid", "rw", True), ("rw", "rw,nosuid", True),
+                                             ("rw", "rw,example=nosuid", False)):
+        mountinfo.write_text(f"{mount_prefix} {mount_opts} - btrfs /dev/fixture {super_opts}\n", encoding="utf-8")
+        check(f"nosuid: mount={mount_opts} super={super_opts} (direct, descendant and missing leaf)",
+              all(st.path_has_nosuid(p) is expected for p in (mountpoint, child, str(child / "missing" / "leaf"))))
+    mountinfo.write_text(f"{mount_prefix} rw,nosuid - btrfs /dev/fixture rw\n"
+                         f"102 101 0:24 / {mountinfo_path}/store rw - tmpfs tmpfs rw\n", encoding="utf-8")
+    check("nosuid: a nested mount overrides its parent", not st.path_has_nosuid(child / "future"))
+
+    mountinfo.write_text("", encoding="utf-8")
+    check("nosuid: no mountinfo entry returns false", not st.path_has_nosuid(mountpoint))
+    mountinfo.write_text("100 1 0:22 / / rw - ext4 /dev/fixture rw\n", encoding="utf-8")
+    expect_error("live: refuses an unmounted compute target even on a mounted filesystem",
+                 lambda: st.set_compute_storage("pool"), "not mounted")
+    mountinfo.write_text(f"{mount_prefix} rw - btrfs /dev/fixture rw\n", encoding="utf-8")
+    # Call the CLI entrypoint to check its option is forwarded, and fail if the volume lock is taken.
+    with patch.dict(sys.modules, locachy_storage=st), \
+         patch.object(st, "_lock_volumes", side_effect=AssertionError("migration must not hold volumes lock")):
+        storage_main = runpy.run_path(CLI)["main"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            live_rc = storage_main(["set-compute-storage", "pool", "--stop-envs"])
+        check("live: CLI forwards storage migrate pool --stop-envs --json and returns its JSON",
+              live_rc == 0 and json.loads(output.getvalue()) == {"compute_storage": "pool", "changed": True})
+    check("live: delegation leaves the rc.conf write to compute", st.read_rc_value("compute_storage") == "")
+    st.write_rc_value("compute_storage", "pool", root=target_root)
+    expect_error("live: migration stderr on nonzero exit becomes StorageError",
+                 lambda: st.set_compute_storage("off", root="/"), "migration refused")
+
+    with patch.object(st, "umount_volume", side_effect=AssertionError("reached unmount")):
+        expect_error("live: refuses to remove the active compute volume",
+                     lambda: st.remove_volume("pool"), "is the active compute_storage; migrate")
+    check("live: migration failure and refused removal left rc.conf and volumes intact",
+          st.read_rc_value("compute_storage") == "pool" and st.get_volume("pool") is not None)
+    with patch.object(st, "COMPUTE_BIN", str(OUT / "missing-compute")), contextlib.redirect_stderr(io.StringIO()) as log:
+        check("live: without compute installed, writes the explicit root setting and warns no data moved",
+              st.set_compute_storage("none") == {"compute_storage": "", "changed": True}
+              and 'compute_storage=""' in rc_path.read_text(encoding="utf-8").splitlines()
+              and "without moving data" in log.getvalue())
+rc_path.write_text(rc_text, encoding="utf-8")
 
 # remove default keeps LUKS keyfile intact (and clears compute_storage)
 r_rm = run_cli("remove", "pool", "--root", str(target_root))

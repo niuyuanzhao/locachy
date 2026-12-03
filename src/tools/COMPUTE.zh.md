@@ -53,7 +53,7 @@ LOCachy 的交互式程序（`settings`、`packages`、`firmware`、`files`，�
 1. **Compute service**：开关 `service_compute`。它准备计算实例的运行条件（见下文[无特权容器](#无特权容器)），也提供可选的 HTTPS 接口；服务开启时，该行显示端口和守护进程状态（`port N, running` 或 `port N, daemon not running`；读不到 `status` 时显示 `status unavailable`）。
 2. **Compute API over Thunderbolt**：开关 `compute_bind_tb` 并同步雷电放行规则（`tb-sync`）。
 3. **Compute GPU passthrough**：开关 `compute_gpu`，并显示 `--gpu` 会交给容器的 CDI GPU 设备数（见下文 [GPU](#gpu)）。
-4. **Compute storage volume**：按 `Left`/`Right` 切换 `compute_storage` 存储卷，显示 `root disk`、卷名及其剩余空间，或 `[UNMOUNTED]`；按 `m` 可直接挂载或卸载当前卷。
+4. **Compute storage volume**：显示 `root disk` 或当前卷名、剩余空间或 `[UNMOUNTED]`，以及当前计算存储是否以 `nosuid` 挂载。更改存储卷时会打开一张[迁移表单](#迁移计算存储)，不会立即切换。按 `m` 可挂载或卸载所选卷。
 5. **计算节点管理（Compute Node Manager）**：该行概括清单。进入管理界面后，存储或清单无法读取时，页眉显示 `Inventory unavailable: REASON`，不会用 0 代替未知值。按 `Enter` 打开单页管理界面（无标签页；依次为默认工作容器、容器、镜像、微型虚拟机和作业，其中容器、镜像和微型虚拟机列表各以一行 `+` 结尾，用来新增；最后是存储、客户端 SSH 配置、配对和 API 端口几行），上方是三行实时状态区：API（含配对数与宿主 SSH 命令）、存储挂载与剩余空间、CDI GPU 状态与资源计数（`Inventory: N images, R/T envs, R/T jobs, R/T VMs`）。顶部状态行在无法读取状态时显示 `Status unavailable (locachy-compute status failed)`，无法统计已配对设备时显示 `Paired: unknown (root required)`，服务已启用但守护进程未运行时显示 `ON (daemon not running)`；按 `r` 重新读取状态。默认工作容器（`compute_default_env`）置顶：多于一个容器时，在该行按 `Left`/`Right` 切换；在列表中的容器上按 `p` 可将其设为默认（以 `*` 标出）。每个容器行显示状态（`RUNNING` 或 `stopped`）、连接数（未提供时显示未知）、镜像、GPU、网络、内存限额、实例的进程号与启动时间，以及设备（`dev=`）。在默认行或容器行上：`Enter` 打开本地维护终端（不是 SSH 登录），`e` 打开容器配置表单（见下文），`t` 运行与厂商无关的 GPU 测试（`locachy-compute gpu-test`：在容器内逐一检查 CDI 给出的设备节点与挂载），`s` 启动已停止的实例；停止运行中的实例须按两次，停止会结束所有客体会话和进程，连按两次 `x` 重置容器（丢弃可写改动，保留镜像与存储卷），连按两次 `Delete` 删除容器。开机启动失败的容器（见下文[开机启动](#开机启动)）下方会多出一行 `Start at boot failed: REASON  (Enter: view and copy)`；在这一行按 `Enter`，会在查看器中打开完整原因，可以选中和复制。容器运行期间重置、删除或保存失败时（这些改动此时会被工具拒绝），会弹出标题为 `Container 'NAME' is running` 的对话框，显示工具给出的消息，并提供 **Stop, then reset**（或 **Stop, then remove**、**Stop, then save**）、**View / copy message** 和 **Cancel**：第一个按钮先执行 `env stop 名称`（这会结束所有客体会话和进程），再重新执行这次改动；第二个按钮在查看器中打开消息，可以选中和复制。镜像列表中新导入的镜像显示 `catalog-sha256` 或 `user-sha256`。旧记录可能显示 `unverified` 或 `not recorded`，但不能用来创建或启动 Podman 实例。内置镜像下载界面（`+ Download or import a rootfs image...` 一行）展示 Simplestreams 目录（通过 `locachy-compute image catalog --tsv` 获取），按目录自身的 `os` 名称分两级：第一级每个操作系统一行，按目录原有顺序排列，显示版本数；若它的发行版本带有版本号（见[Simplestreams 目录](#simplestreams-目录)中的**排序与缓存**），再显示最新的一个，标题不以版本号开头时写作 `版本号 (标题)`；发行版本都不带版本号的操作系统只显示数量，不对新旧作任何判断。这些行之后是 **Search all images**（全部条目列在一个列表里，与以前相同）、**Refresh catalog**、**Download from custom HTTPS URL** 和 **Import from local image archive**；在某个操作系统上按 `Enter` 只列出它的各个版本，最新的在前，每行显示发行版本（已知版本号时以版本号开头）、别名、大小和构建版本，在这一级按 `Esc` 回到操作系统列表。目录条目已经导入过的，标为 `(imported)`。按键：直接输入即按子串过滤（第一级按操作系统名称，其他列表按全部字段），`Up`/`Down` 移动，`Enter` 打开、下载或导入，`F5` 或 **Refresh catalog** 一行在任一级刷新目录，`Esc` 清除过滤或返回。下载界面的页眉提示 `"Downloads over HTTPS; catalog images checked against index SHA-256 (custom images require a SHA-256)"`，下载前绝不显示 `"verified"`；若目录拉取失败，界面显示实际错误信息，自定义链接与本地导入条目仍可正常使用，按 `F5` 可重试。页面还可创建微型虚拟机；在虚拟机行上，`Enter` 启动它（已运行时进入它的终端），`s` 停止，连按两次 `x` 重置，连按两次 `Delete` 删除已停止的虚拟机，`a` 导出到主屏幕。在作业行上，`Enter` 查看日志。宿主不能单独停止一条仍在运行的 Podman 命令；请在客体内管理进程。此外还有存储卷挂载/卸载（`m`，或在存储行上按 `Enter`）、客户端 SSH 配置查看（`c`）、客户端配对（`locachy-pair`），以及 HTTPS API 端口（`compute_port`：按 `Enter` 输入 1 到 65535 的端口，写入配置并刷新雷电防火墙规则；API 在下次启动时改用该端口）。容器与微型虚拟机表单中的内存与 CPU 限额选项根据宿主机实际内存与 CPU 核心数生成（容器仍保留不限选项）；虚拟机表单允许输入 `256` 到 `1048576` MiB 内存与 `1` 到 `256` 个 vCPU，超过宿主机硬件规格时会给出警告。
 6. **Client SSH config**：在该行按 `Enter`（或在管理界面按 `c`）打开可滚动的 `locachy-compute ssh-config` 预览，内容仅为宿主和虚拟机条目；按 `Ctrl+C` 或 **Copy** 按钮，把全文或选中部分复制到剪贴板。`locachy-compute ssh-config` 失败时（例如 `compute_storage` 未挂载，无法列出虚拟机记录），提示行显示其标准错误输出中的错误信息，不打开查看器，也绝不展示拼凑的假配置。
 
@@ -63,12 +63,11 @@ LOCachy 的交互式程序（`settings`、`packages`、`firmware`、`files`，�
 
 ### 准备存储、运行并取回结果
 
-使用有足够空间的 `compute` 或 `shared` 卷，容纳镜像、可写根文件系统、数据集、模型权重、检查点、结果和日志。本例卷名为 `experiments`。放入文件前要确认卷确实已挂载；`scp` 和 `sftp` 本身不会检查路径是否位于预期磁盘。SSH 用户的暂存目录应位于 `locachy-compute/` 之外（那里保存受管状态），并且只绑定工作负载真正需要的目录。
+在设置中选择计算存储（见[迁移计算存储](#迁移计算存储)）。操作者须有写入权限，并为镜像和可写根文件系统留足空间。即使计算存储留在系统盘上，也可以将数据集、模型权重、检查点、结果和日志另放在已挂载的 `compute` 或 `shared` 卷上。本例把暂存用的卷称为 `experiments`。暂存目录不要放进 `locachy-compute/`（那里存放系统管理的数据），也只需绑定任务实际用到的目录。
 
-从节点上的 SSH shell 执行 `findmnt --mountpoint /srv/storage/experiments`。如果输出没有显示预期的已挂载卷就停止。计算节点操作者需要对计算存储有写入权限。配置存储，并准备由 SSH 用户写入的目录：
+放入文件前，先在节点上运行 `findmnt --mountpoint /srv/storage/experiments`。如果没有显示预期的挂载，就先不要继续；`scp` 和 `sftp` 不会检查路径实际落在哪块盘上。准备操作者有权写入的目录：
 
 ```sh
-sudo locachy-storage set-compute-storage experiments
 locachy-compute storage
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
   /srv/storage/experiments/work \
@@ -76,7 +75,7 @@ sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
   /srv/storage/experiments/work/probe-001/out
 ```
 
-本例使用可信、可启动的 Linux rootfs 归档，其中包含 OpenSSH、Python 和与节点 NVIDIA 驱动兼容的 CUDA 版 PyTorch。这是验收步骤，不代表迁移后的 CUDA 已验证。在客户端保存下面的 `probe.py`：
+为本例选用可信、可启动的根文件系统归档，其中应有 OpenSSH、Python 和与宿主驱动兼容的 CUDA 版 PyTorch。以下是检查任务能否正常运行的步骤，不代表迁移后已确认 CUDA 可用。在客户端保存下面的 `probe.py`：
 
 ```python
 from pathlib import Path
@@ -250,13 +249,23 @@ Podman 以计算节点操作者的身份在用户命名空间中运行。客体 
 客体 setuid 工具不能因此取得新的宿主身份。宿主服务准备运行目录并下放实例
 cgroup；Podman 自己管理镜像和容器存储中的文件。服务不使用特权或 rootful
 Podman，也不为登录配置宿主 `sudo` 规则。LOCachy 不强制给客体根文件系统加
-`nosuid`，也不强制整个客体使用 `no_new_privs`。客体 setuid 工具
-和嵌套用户命名空间仍取决于镜像、可用的 ID 映射以及内核；客体内配置的从属 ID
-段必须落在映射范围内。应用容器的加固设置不变。
+`nosuid`，也不强制整个客体使用 `no_new_privs`。要让客体内的 `sudo`、`newuidmap`
+等 setuid 工具生效，或在客体内以普通用户身份再运行容器，[计算存储](#迁移计算存储)
+须位于未使用 `nosuid` 的文件系统上。能否使用这些功能还取决于镜像、ID 映射和内核支持。
 
-客体对挂载的宿主路径和设备的访问受操作者的宿主权限和绑定配置限制。不要将旧的
-映射根目录、数据或 ID 标记移入新的运行时存储。存储卷仍由管理员配置
-（`locachy-storage set-compute-storage`）。
+系统容器启动时使用 `--security-opt=unmask=/proc/*` 和
+`--security-opt=seccomp=unconfined`，让容器内新建的用户、UTS 和 PID 命名空间可以挂载
+自己的 `/proc`、设置主机名并正常使用常规内核系统调用（如 `io_uring`）。
+`--privileged=false` 和独立的 PID、IPC、UTS、cgroup 命名空间均保留，原先屏蔽的
+`/sys/*` 路径也继续屏蔽。应用容器的安全设置不变。
+
+计算服务首次为操作者分配或扩充从属 UID 和 GID 范围时，按 262,144 个 ID 配置
+（至少 65,536 个）。扩充已有范围时，只要紧接原范围的 ID 未被占用，且没有实例在运行，
+起始 ID 就保持不变。这样，客体用户常用的从属 ID 范围能落在外层用户命名空间的映射内，
+又不会与客体系统账号或动态分配的 UID 重叠。
+
+客体对挂载的宿主路径和设备的访问受操作者的宿主权限和绑定配置限制。不要手动将旧的
+映射根目录、数据或 ID 标记移入新的运行时存储。
 
 ## 锁
 
@@ -266,7 +275,7 @@ Podman，也不为登录配置宿主 `sudo` 规则。LOCachy 不强制给客体�
 - **客体会话不持有生命周期锁。** 直连 SSH 和客体进程不持有宿主的环境锁。
 - **由内核释放。** 持有锁的进程一旦退出（包括被强制结束），锁就随之释放，因此没有需要清理的残留锁。
 - **运行中拒绝。** 实例运行时，`env reset`、`env remove`，以及修改实例设置（`env set --gpu`、`--net`、`--memory`、`--cpu`、`--init`、`--mount`、`--volume`、`--device` 及适用的 `--clear-` 选项；同样的列表换个顺序不算修改）都会被拒绝，并说明原因：`env 名称 is running ... stop it first: locachy-compute env stop 名称`（即先执行 `env stop`）。运行中的虚拟机，`vm reset` 与 `vm remove` 仍会先停止它。
-- **只读命令不取锁：** `status`、`env list`、`image list`、`job list`、`job status`、`job log`、`vm list`、`ssh-config`、`gpu-probe`、`storage`、`remote`。实例运行时它们照常可用。
+- **只读命令不取锁：** `status`、`env list`、`image list`、`job list`、`job status`、`job log`、`vm list`、`ssh-config`、`gpu-probe`、`storage [--json]`（不包括 `storage migrate`）、`remote`。实例运行时它们照常可用。
 - **每条命令最多持有一把环境锁。** 镜像导入与删除、创建环境和虚拟机，以及可写绑定检查，使用存储锁 `<计算根目录>/images.lock`，而不是第二把环境锁。取锁顺序固定为先环境或虚拟机的锁，再存储锁。将通过校验的归档交给 Podman 导入时也持有存储锁。客体会话不持有这些锁。
 
 ### 可写的主机绑定
@@ -280,8 +289,47 @@ Podman，也不为登录配置宿主 `sudo` 规则。LOCachy 不强制给客体�
 - `locachy-compute env reset 名称` 丢弃已停止实例的可写根文件系统，不改变基础镜像或挂载的数据集。先用 `env stop 名称` 停止实例，再备份客体数据，然后重置。不要用重置迁移旧启动器的环境：重置可能删除其旧 `rootfs` 目录。
 - 主机数据用 `--mount 主机路径:容器路径[:ro|:rw]` 挂载（未写 `:rw` 时只读），或在创建环境时用 `env create --mount` 写入配置。与其他可写绑定重叠的可写绑定会被拒绝（见上文**锁**）。允许任何已存在的绝对路径，例如 `/mnt/nvme/...`、`/data/...`、角色为 `shared`/`compute` 的 `/srv/storage/<卷名>` 或 `<计算根目录>/data/...`。以下位置禁止挂载：`/`、`/proc`、`/sys`、`/dev`、`/srv/storage` 根目录及其下仅限桌面的 `data` 卷、对端存储、计算根目录（其 `data/` 子目录除外）、`/run/locachy/compute`，以及扩展显示代理的状态目录。两个路径都不能含制表符、换行、NUL 字节或 `..` 路径段。
 - 由 `locachy-storage` 管理的多盘存储卷（见 `tools/STORAGE.zh.md`）可在 `env create` 或 `run` 中按卷名绑定：`--volume 卷名[:容器路径[:ro|rw]]`（默认容器路径为 `/volumes/卷名`，默认 `rw`）。绑定时按 `/etc/locachy/volumes.json` 校验，仅允许角色为 `shared` 或 `compute` 且已挂载在 `/srv/storage/卷名` 的卷，仅桌面使用的 `data` 卷会被拒绝。
-- 在 `/etc/locachy/rc.conf` 中设置 `compute_storage="卷名"`（通过 `locachy-storage set-compute-storage 卷名`）后，除非显式设置了 `LOCACHY_COMPUTE_BASE`，`images/`、`envs/`、`jobs/`、`vms/`、`data/` 和 Podman 持久存储（`podman/`）会使用 `/srv/storage/卷名/locachy-compute`，而不是 `/var/lib/locachy/compute`。该设置不会迁移已有文件。如果所配置的卷未挂载，`locachy-compute` 直接报错中止，绝不写入根分区。`locachy-compute storage [--json]` 与可选 API 的 `GET /v1/health`（`storage_volume`、`compute_base` 字段）会报告当前使用的存储卷。
 - 使用可选 API 的对端无法指定运行中实例的网络、GPU、挂载、存储卷或设备：作业请求的 `gpu` 或 `net` 若与环境设置或正在运行的实例不同，会被拒绝，并给出与命令行相同的提示（当前运行的值，以及先执行 `env stop 名称`）。挂载和存储卷由节点操作者在环境上设置，绝不按作业指定。通过 SSH 运行命令行工具的操作者使用与节点本地操作者相同的挂载控制。
+
+### 迁移计算存储
+
+`/etc/locachy/rc.conf` 默认设为 `compute_storage=""`，因此 `images/`、`envs/`、
+`jobs/`、`vms/`、`data/` 和 Podman 的持久存储（`podman/`）都在系统盘的
+`/var/lib/locachy/compute` 下。选择已挂载的 `compute` 或 `shared` 卷后，存储目录为
+`/srv/storage/<卷名>/locachy-compute`。显式设置了 `LOCACHY_COMPUTE_BASE` 时以它为准。
+所选卷未挂载时会报错，不会退回系统盘。
+`locachy-compute storage [--json]` 和可选 API 的 `GET /v1/health`（`storage_volume`、
+`compute_base` 字段）会报告当前使用的存储位置。
+
+系统管理的副盘卷继续以 `nosuid,nodev` 挂载。副盘可以提供更多空间，但客体内的
+`sudo`、`newuidmap` 等 setuid 工具，以及客体内由普通用户运行的容器，需要计算存储所在
+的文件系统未使用 `nosuid`，例如没有启用该选项的系统盘。设置界面和 `locachy-compute status`
+都会报告当前计算存储是否以 `nosuid` 挂载（JSON 字段 `storage.nosuid`，TSV 字段 `storage_nosuid`）。
+因此，迁移会拒绝以 `nosuid` 挂载的目标位置。
+
+在 **设置 → 计算与虚拟机 → 计算节点 → 计算存储卷** 中更改存储位置时，会打开一张迁移表单，
+列出当前和目标位置、当前位置是否以 `nosuid` 挂载，以及正在运行的容器和虚拟机。可以让迁移程序
+正常停止容器；虚拟机必须先正常关机。也可使用以下命令迁移：
+
+```sh
+locachy-storage set-compute-storage <卷名|none> [--stop-envs]
+locachy-compute storage migrate <卷名|none> [--stop-envs]
+```
+
+`none` 表示迁往系统盘。不加 `--stop-envs` 时须先停止容器；此选项不会停止虚拟机。
+虚拟机的 QEMU 记录、cgroup 或 `vm.lock` 任一表明它仍在运行，就视为正在运行。
+迁移按 `env.json` 重新创建容器，因此以一次性设置启动的容器（例如 `env start 名称 --volume ...`）
+会被拒绝；须先用 `env set` 保存这些设置，或重置该容器。
+
+目标存储目录必须为空，迁移不会覆盖或合并已有内容。迁移会复制 Podman 存储之外的目录，
+保留数字形式的属主和属组 ID、权限位、扩展属性、访问控制列表（ACL）、稀疏文件和硬链接，
+并用 SHA-256 校验复制的文件。只在新副本中改写受管的 `<base>/data` 路径，以及虚拟机覆盖层和后备文件
+链上每一处指向旧存储的路径，外部挂载保持不变。随后导出 Podman 镜像并在目标位置加载，在目标 Podman 存储目录
+（graphroot）中重新创建已停止的容器，同步并核验每个容器的可写根文件系统，再运行 `podman system check`。
+
+全部检查通过后才会原子更新 `rc.conf`，切换存储位置。原目录完整保留，以便需要时恢复，不会自动删除。
+切换前失败时，未完成的目标目录会改名为 `<目录>.failed-<时间>`；切换后才中断时，新存储保持选中，并会说明这一点。
+`locachy-storage umount` 会等切换完成再卸载；系统运行时，`locachy-storage remove` 不会解绑或擦除当前使用的卷；要移除它，须先迁走计算存储。
 
 ## 设备
 
@@ -460,7 +508,7 @@ LOCachy 通过真实 Tailscale 和 Thunderbolt 的完整工作流仍未验收。
 | `compute_port="27184"` | 控制接口端口（默认 27184，见 `locachy-compute port`）；`compute-client` 在此端口提供服务，`network-client` 在雷电接口上放行它。 |
 | `compute_bind_tb="1"` | 同时监听雷电链路本地地址。 |
 | `compute_gpu="0"` | 从不把 GPU 交给容器（此时显式的 `--gpu` 会被拒绝）。 |
-| `compute_storage="卷名"` | 将计算镜像、环境、作业与虚拟机存放在 `/srv/storage/卷名/locachy-compute`（要求卷角色为 `compute` 或 `shared`，未挂载时报错中止）。 |
+| `compute_storage=""` 或 `"卷名"` | 默认为 `""`，使用系统盘上的 `/var/lib/locachy/compute`。指定 `compute` 或 `shared` 卷时，使用 `/srv/storage/卷名/locachy-compute`，且该卷必须已挂载。请通过[迁移表单或命令](#迁移计算存储)更改存储位置。 |
 | `compute_default_env="容器名"` | 在 `设置 → 计算与虚拟机 → 计算节点 → 计算节点管理` 顶部作为默认工作容器显示与直接进入的容器（未设置时默认取第一个容器）。 |
 | `compute_image_catalog="URL"` | Simplestreams v1 镜像目录的 HTTPS 基础 URL（末尾斜杠会被去除；默认 `https://images.linuxcontainers.org`）。覆盖顺序：`--catalog URL`，其次环境变量 `LOCACHY_COMPUTE_CATALOG_URL`，再次 `rc.conf`，最后为默认值。 |
 | `extdisplay_tb_shared="1"` 或 `"0"` | 共享链路（计算绑定雷电时的默认值），或专用会话命名空间。 |

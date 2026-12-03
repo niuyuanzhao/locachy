@@ -46,6 +46,7 @@ DEFAULT_VOLUMES_FILE = "/etc/locachy/volumes.json"
 DEFAULT_KEYS_DIR = "/etc/locachy/keys"
 DEFAULT_STORAGE_ROOT = "/srv/storage"
 DEFAULT_RC_CONF = "/etc/locachy/rc.conf"
+COMPUTE_BIN = "/usr/local/bin/locachy-compute"
 DEFAULT_COMPUTE_BASE = "/var/lib/locachy/compute"
 DEFAULT_WINMAINT_STATE = "/var/lib/locachy/winmaint/state.json"
 DEFAULT_DRIVES_DISKS = "/run/locachy/drives-disks"
@@ -763,20 +764,29 @@ def _unescape_mount_path(raw: str) -> str:
 
 
 def is_mountpoint(path: Path | str) -> bool:
-    target = os.path.normpath(str(path))
-    for entry in _parse_mountinfo():
-        if os.path.normpath(entry["mountpoint"]) == target:
-            return True
-    return False
+    return mountinfo_for(path, exact=True) is not None
 
 
-def mountinfo_for(path: Path | str) -> dict[str, Any] | None:
-    target = os.path.normpath(str(path))
-    found = None
+def mountinfo_for(path: Path | str, *, exact: bool = False) -> dict[str, Any] | None:
+    """Look up the deepest containing mount, or only an exact mountpoint."""
+    target = os.path.normpath(path) if exact else os.path.realpath(path)
+    found, best = None, 0
     for entry in _parse_mountinfo():
-        if os.path.normpath(entry["mountpoint"]) == target:
-            found = entry
+        mp = os.path.normpath(entry["mountpoint"])
+        if len(mp) >= best and (mp == target or (not exact and target.startswith(mp.rstrip("/") + "/"))):
+            found, best = entry, len(mp)
     return found
+
+
+def path_has_nosuid(path: str | os.PathLike[str]) -> bool:
+    """Check both mount option fields for the nearest existing path."""
+    cur = Path(path)
+    while not os.path.exists(cur):
+        if cur == cur.parent:
+            return False
+        cur = cur.parent
+    mi = mountinfo_for(cur)
+    return mi is not None and any("nosuid" in mi.get(key, "").split(",") for key in ("mount_opts", "super_opts"))
 
 
 def root_is_encrypted(blockdevices: list[dict[str, Any]] | None = None) -> bool:
@@ -1284,7 +1294,7 @@ def ensure_drives_top(root: str | os.PathLike[str] | None = None) -> Path:
 
 def _mountinfo_vfs_flags(path: Path) -> int:
     """Read current per-mount VFS flags from mountinfo so MS_BIND|MS_REMOUNT preserves locked flags."""
-    mi = mountinfo_for(path)
+    mi = mountinfo_for(path, exact=True)
     if not mi:
         return 0
     opts = set(tok.strip() for tok in mi.get("mount_opts", "").split(",") if tok.strip())
@@ -1627,22 +1637,27 @@ def mount_volume(
         raise
 
 
-def umount_volume(name: str, *, close_luks: bool = True) -> dict[str, Any]:
+def umount_volume(name: str, *, close_luks: bool = True, _locked: bool = False) -> dict[str, Any]:
     """Unproject ~/Drives/<name>, unmount /srv/storage/<name>, and close LUKS mappers."""
-    vol = get_volume(name)
-    if vol is None:
-        raise StorageError(f"volume not found: {name}")
+    lock_fd = None if _locked else _lock_volumes(volumes_file_path())
+    try:
+        vol = get_volume(name)
+        if vol is None:
+            raise StorageError(f"volume not found: {name}")
 
-    unproject_from_drives(name)
-    mp = volume_mountpoint(name)
-    if is_mountpoint(mp):
-        _run(["umount", str(mp)], check=True, timeout=60)
+        unproject_from_drives(name)
+        mp = volume_mountpoint(name)
+        if is_mountpoint(mp):
+            _run(["umount", str(mp)], check=True, timeout=60)
 
-    if close_luks and vol["encrypt"] == "luks":
-        for mem in vol["members"]:
-            _close_luks_member(mem.get("mapper", ""))
+        if close_luks and vol["encrypt"] == "luks":
+            for mem in vol["members"]:
+                _close_luks_member(mem.get("mapper", ""))
 
-    return {"name": name, "unmounted": True}
+        return {"name": name, "unmounted": True}
+    finally:
+        if lock_fd is not None:
+            _unlock_fd(lock_fd)
 
 
 def mount_all() -> dict[str, Any]:
@@ -2352,25 +2367,48 @@ def set_auto_mount(name: str, enabled: bool, *, root: str | os.PathLike[str] | N
         _unlock_fd(lock_fd)
 
 
-def set_compute_storage(name: str, *, root: str | os.PathLike[str] | None = None) -> dict[str, str]:
-    """Configure compute_storage in rc.conf, enforcing role in ('compute', 'shared')."""
-    vfile = volumes_file_path(root=root)
-    lock_fd = _lock_volumes(vfile)
+def set_compute_storage(
+    name: str, *, root: str | os.PathLike[str] | None = None, stop_envs: bool = False,
+) -> dict[str, Any]:
+    """Migrate the live compute store, or only write its configuration offline."""
+    target = "" if name in ("", "none", "off") else name
+    is_live = root is None or str(Path(root)) == "/"
+    migrate = is_live and shutil.which(COMPUTE_BIN) is not None
+    # Direct writes validate under the volumes lock. Migration must revalidate
+    # at commit under its own transaction, since a target may change mid-copy.
+    lock_fd = None if migrate else _lock_volumes(volumes_file_path(root=root))
     try:
-        if name in ("", "none", "off"):
-            write_rc_value("compute_storage", None, root=root)
-            return {"compute_storage": ""}
-        vol = get_volume(name, root=root)
-        if vol is None:
-            raise StorageError(f"volume not found: {name}")
-        if vol["role"] not in ("compute", "shared"):
-            raise StorageError(
-                f"volume {name!r} has role={vol['role']!r}; compute_storage requires role 'compute' or 'shared'"
-            )
-        write_rc_value("compute_storage", name, root=root)
-        return {"compute_storage": name}
+        if target:
+            resolve_compute_volume(target, require_mounted=is_live, root=root)
+        if not migrate:
+            if is_live and os.path.lexists(COMPUTE_BIN):
+                raise StorageError(f"cannot execute {COMPUTE_BIN}; repair the installation before migrating compute storage")
+            write_rc_value("compute_storage", target, root=root)
+            if is_live:
+                print(f"locachy-storage: {COMPUTE_BIN} is not installed; updated the setting without moving data",
+                      file=sys.stderr)
+                return {"compute_storage": target, "changed": True}
+            return {"compute_storage": target}
     finally:
-        _unlock_fd(lock_fd)
+        if lock_fd is not None:
+            _unlock_fd(lock_fd)
+
+    proc = subprocess.run(
+        [COMPUTE_BIN, "storage", "migrate", target or "none", *(["--stop-envs"] if stop_envs else []), "--json"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise StorageError(detail or f"compute storage migration exited {proc.returncode}")
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    try:
+        result = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise StorageError(f"compute storage migration returned invalid JSON: {exc}") from exc
+    if not isinstance(result, dict):
+        raise StorageError("compute storage migration did not return a JSON object")
+    return result
 
 
 def remove_volume(
@@ -2397,6 +2435,14 @@ def remove_volume(
         if idx < 0:
             raise StorageError(f"volume not found: {name}")
         vol = cfg["volumes"][idx]
+        active_compute = read_rc_value("compute_storage", root=root)
+        if active_compute == name:
+            if is_live:
+                raise StorageError(
+                    f"volume {name!r} is the active compute_storage; "
+                    "migrate compute storage to another volume or root disk first"
+                )
+            write_rc_value("compute_storage", None, root=root)
 
         resolved_before: list[dict[str, Any]] = []
         if wipe and is_live:
@@ -2409,12 +2455,8 @@ def remove_volume(
                 if node and is_winmaint_partition(node, recorded):
                     raise StorageError(f"refusing to wipe {m['device_path']}: it is a Maintenance Windows partition")
 
-        active_compute = read_rc_value("compute_storage", root=root)
-        if active_compute == name:
-            write_rc_value("compute_storage", None, root=root)
-
         if is_live:
-            umount_volume(name, close_luks=True)
+            umount_volume(name, close_luks=True, _locked=True)
 
         wiped_devs: list[str] = []
         if wipe and is_live:
@@ -2648,7 +2690,6 @@ def resolve_compute_volume(
     root: str | os.PathLike[str] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Validate that a named volume exists, allows compute access, and is mounted."""
-    validate_volume_name(name)
     vol = get_volume(name, root=root)
     if vol is None:
         raise StorageError(f"storage volume not found: {name!r}")

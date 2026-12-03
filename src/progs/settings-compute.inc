@@ -44,7 +44,7 @@ struct compute_snapshot {
     int loaded, daemon_running, port, gpu_enabled, host_cpus;
     unsigned long long host_mem_bytes, storage_free, storage_total;
     char storage_volume[40], storage_base[160], storage_error[160], inventory_error[160];
-    int storage_mounted, gpu_devices, paired_peers, ssh_port;
+    int storage_mounted, storage_nosuid, gpu_devices, paired_peers, ssh_port;
     char gpu_kinds[96], gpu_error[160], ssh_prefix[64];
     struct compute_img_row images[MAX_COMPUTE_ITEMS];
     int nimages;
@@ -131,6 +131,7 @@ static void compute_parse_status_tsv(const char *tsv)
             else if (strcmp(k, "host_mem_bytes") == 0) compute_snap.host_mem_bytes = strtoull(v, NULL, 10);
             else if (strcmp(k, "host_cpus") == 0 && atoi(v) > 0) compute_snap.host_cpus = atoi(v);
             else if (strcmp(k, "storage_mounted") == 0) { compute_snap.storage_mounted = atoi(v) != 0; saw_storage_mounted = 1; }
+            else if (strcmp(k, "storage_nosuid") == 0) compute_snap.storage_nosuid = atoi(v) != 0;
             else if (strcmp(k, "storage_free") == 0) compute_snap.storage_free = strtoull(v, NULL, 10);
             else if (strcmp(k, "storage_total") == 0) compute_snap.storage_total = strtoull(v, NULL, 10);
             else if (strcmp(k, "gpu_devices") == 0) compute_snap.gpu_devices = atoi(v);
@@ -340,9 +341,28 @@ static int compute_run_notice(char *const argv[], const char *ok_fmt, const char
     return rc;
 }
 
+/* The storage command treats these target names as the root disk. */
+static int compute_root_storage(const char *name)
+{
+    return !name[0] || strcmp(name, "none") == 0 || strcmp(name, "off") == 0;
+}
+
+static const char *compute_storage_name(void)
+{
+    const char *name = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
+    return compute_root_storage(name) ? "" : name;
+}
+
+static int compute_volume_eligible(const struct storage_vol *v)
+{
+    return strcmp(v->role, "shared") == 0 || strcmp(v->role, "compute") == 0;
+}
+
+static const char compute_root_store[] = "/var/lib/locachy/compute";
+
 static int compute_storage_vol_index(void)
 {
-    const char *want = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
+    const char *want = compute_storage_name();
     if (!want[0]) return -1;
     for (int i = 0; i < nstorage_vols; i++) {
         if (strcmp(storage_vols[i].name, want) == 0) return i;
@@ -355,11 +375,127 @@ static void compute_mount_storage_action(void)
     load_storage_status();
     int vi = compute_storage_vol_index();
     if (vi < 0) {
-        snprintf(notice, sizeof notice, "%s",
-                 _("No secondary compute storage volume selected (using root disk /var/lib/locachy/compute)."));
+        snprintf(notice, sizeof notice,
+                 _("No secondary compute storage volume selected (using root disk %s)."), compute_root_store);
         return;
     }
     storage_toggle_mount(vi);
+}
+
+static void compute_storage_path(char *out, size_t size, const char *name, const struct storage_vol *v)
+{
+    if (!name[0]) compute_copy_field(out, size, compute_root_store);
+    else if (v && v->mountpoint[0]) snprintf(out, size, "%s/locachy-compute", v->mountpoint);
+    else snprintf(out, size, "/srv/storage/%.32s/locachy-compute", name);
+}
+
+struct compute_storage_ctx {
+    const struct storage_vol *vols[MAX_STORAGE_VOLS + 1]; /* NULL: root disk */
+    const char *labels[MAX_STORAGE_VOLS + 1];
+    int nchoices, current, target, stop_envs;
+};
+
+static int compute_storage_cancel(int idx, int key, int dir, void *arg)
+{
+    (void)idx; (void)dir; (void)arg;
+    return key == '\n' ? -1 : 0;
+}
+
+static int compute_storage_rebuild(struct ui_field *fields, int max, void *arg)
+{
+    struct compute_storage_ctx *c = arg;
+    if (max < 4) return 0;
+    fields[0] = (struct ui_field){ .kind = UI_FIELD_CHOICE, .label = _("Target storage:"),
+        .ival = &c->target, .choices = c->labels, .nchoices = c->nchoices };
+    fields[1] = (struct ui_field){
+        .kind = compute_snap.nenvs_running && c->target != c->current ? UI_FIELD_TOGGLE : UI_FIELD_STATIC,
+        .label = _("Stop running containers:"), .ival = &c->stop_envs, .on_label = _("Yes"), .off_label = _("No"),
+        .empty_hint = compute_snap.nenvs_running ? _("(choose a different target)") :
+            compute_snap.nenvs_unknown || compute_snap.inventory_error[0] ? _("(container status unavailable)") :
+            _("(no containers running)"),
+    };
+    fields[2] = (struct ui_field){ .kind = UI_FIELD_SUBMIT, .label = _("Migrate & Save") };
+    fields[3] = (struct ui_field){ .kind = UI_FIELD_SUBMIT, .label = _("Cancel"), .on_act = compute_storage_cancel };
+    return 4;
+}
+
+static int compute_storage_submit(void *arg)
+{
+    const struct compute_storage_ctx *c = arg;
+    const struct storage_vol *v = c->vols[c->target];
+    const char *label = v ? v->name : _("root disk");
+    if (c->target == c->current) {
+        snprintf(notice, sizeof notice, _("Compute storage is already set to %s."), label);
+        return 1;
+    }
+    if (v && !v->mounted) {
+        snprintf(notice, sizeof notice, _("Volume '%.32s' is not mounted; mount it first in Storage settings."), v->name);
+        return 0;
+    }
+    if (compute_snap.nvms_running) {
+        snprintf(notice, sizeof notice, "%s", _("Running compute VMs must be shut down before migrating storage."));
+        return 0;
+    }
+    const char *args[] = { v ? v->name : "none", c->stop_envs ? "--stop-envs" : NULL, NULL };
+    if (!storage_free() || storage_submit("storage-set-compute", args, "set-compute",
+                                          _("Could not migrate compute storage: %s"), NULL) < 0) return 0;
+    snprintf(notice, sizeof notice, _("Migrating compute storage to %s (previous store kept as rollback)..."), label);
+    return 1;
+}
+
+static void compute_storage_form(void)
+{
+    storage_remove_asked = -1;
+    if (!storage_free()) return;
+    load_storage_status();
+    entries_dirty = 1;
+    load_compute_status();
+    if (!compute_snap.loaded) {
+        snprintf(notice, sizeof notice, "%s", _("Compute status is unavailable; cannot migrate storage."));
+        return;
+    }
+    const char *name = compute_storage_name();
+    struct compute_storage_ctx c = { .nchoices = 1, .current = name[0] ? -1 : 0,
+                                     .stop_envs = compute_snap.nenvs_running > 0 };
+    char labels[MAX_STORAGE_VOLS + 1][256], path[160], info[320];
+    c.labels[0] = labels[0];
+    snprintf(labels[0], sizeof labels[0], _("root disk (%s)"), compute_root_store);
+    for (int i = 0; i < nstorage_vols; i++) {
+        const struct storage_vol *v = &storage_vols[i];
+        if (!compute_volume_eligible(v) || compute_root_storage(v->name)) continue;
+        int k = c.nchoices++;
+        c.vols[k] = v;
+        c.labels[k] = labels[k];
+        if (strcmp(name, v->name) == 0) c.current = c.target = k;
+        compute_storage_path(path, sizeof path, v->name, v);
+        char bytes[24], free_s[40];
+        if (v->mounted && v->avail_known) {
+            text_human_size((long long)v->avail_bytes, bytes, sizeof bytes);
+            snprintf(free_s, sizeof free_s, _("%s free"), bytes);
+        } else compute_copy_field(free_s, sizeof free_s, _("free space unknown"));
+        snprintf(labels[k], sizeof labels[k], _("%.32s [%s] (%s, %s)"), v->name,
+                 v->mounted ? _("MOUNTED") : _("UNMOUNTED"), path, free_s);
+    }
+    int vi = compute_storage_vol_index();
+    compute_storage_path(path, sizeof path, name, vi >= 0 ? &storage_vols[vi] : NULL);
+    if (compute_snap.storage_base[0] && strcmp(name, compute_snap.storage_volume) == 0)
+        compute_copy_field(path, sizeof path, compute_snap.storage_base);
+    snprintf(info, sizeof info, _("Current storage: %s%s%s (%s)"), name[0] ? name : _("root disk"),
+             !compute_snap.storage_mounted ? _(" [UNMOUNTED]") : name[0] ? _(" [MOUNTED]") : "",
+             compute_snap.storage_nosuid ? _(" [nosuid]") : "", path);
+    notice[0] = '\0';
+    struct ui_form f = {
+        .bar_title = _("Compute Storage Migration"),
+        .info = { info, _("The previous store is kept intact as a rollback copy; running VMs must be shut down first.") },
+        .footer = _("Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"),
+        .label_width = 24, .notice = notice, .notice_size = sizeof notice,
+        .rebuild = compute_storage_rebuild, .on_submit = compute_storage_submit,
+        .on_help = pick_wrap_help, .arg = &c,
+    };
+    int r = ui_form_run(&f);
+    if (r == UI_FORM_QUIT) closing = 1;
+    else if (!r && !notice[0]) snprintf(notice, sizeof notice, "%s", _("Compute storage migration canceled."));
+    full_redraw = 1;
 }
 
 static void compute_view_ssh_config(void)
@@ -545,7 +681,7 @@ static int compute_cat_imported(const struct compute_catalog_entry *e)
 
 static void compute_cat_update_sub(struct compute_cat_ctx *ctx)
 {
-    const char *svol = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
+    const char *svol = compute_storage_name();
     if (ctx->msg[0]) {
         compute_copy_field(ctx->subtitle, sizeof ctx->subtitle, ctx->msg);
     } else if (compute_catalog_err[0]) {
@@ -882,7 +1018,7 @@ static int compute_vol_choices(const char *csv, struct compute_vol_choice *out, 
 {
     int n = 0;
     for (int i = 0; i < nstorage_vols && n < max; i++) {
-        if (strcmp(storage_vols[i].role, "shared") != 0 && strcmp(storage_vols[i].role, "compute") != 0) continue;
+        if (!compute_volume_eligible(&storage_vols[i])) continue;
         struct compute_vol_choice *c = &out[n++];
         memset(c, 0, sizeof *c);
         compute_copy_field(c->name, sizeof c->name, storage_vols[i].name);
@@ -1327,7 +1463,7 @@ static int compute_env_form(const struct compute_env_row *existing)
         else snprintf(ctx.ename, sizeof ctx.ename, "compute%d", compute_snap.nenvs + 1);
         int first = compute_env_next_image(&ctx, 0);
         if (first >= 0) compute_env_set_image(&ctx, first);
-        const char *cvol = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
+        const char *cvol = compute_storage_name();
         for (int i = 0; i < ctx.nelig; i++) {
             if (ctx.vols[i].mounted && ((cvol[0] && strcmp(ctx.vols[i].name, cvol) == 0) || strcmp(ctx.vols[i].role, "compute") == 0)) {
                 ctx.vols[i].on = 1;
@@ -1590,7 +1726,7 @@ static int compute_vm_create_form(void)
     ctx.net_user = 1;
     load_storage_status();
     for (int i = 0; i < nstorage_vols && ctx.nvols < MAX_STORAGE_VOLS; i++) {
-        if (strcmp(storage_vols[i].role, "shared") == 0 || strcmp(storage_vols[i].role, "compute") == 0) {
+        if (compute_volume_eligible(&storage_vols[i])) {
             ctx.vol_idx[ctx.nvols++] = i;
         }
     }
@@ -1638,7 +1774,7 @@ struct compute_mgr_ctx {
 
 static void compute_mgr_update_info(struct compute_mgr_ctx *c)
 {
-    const char *svol = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
+    const char *svol = compute_storage_name();
     char sz1[24], sz2[24], env_count[64];
     compute_env_count(env_count, sizeof env_count, 0);
     if (!compute_snap.loaded) {
@@ -1692,7 +1828,7 @@ static int compute_mgr_format(int idx, char *buf, size_t size, void *arg)
 {
     const struct compute_mgr_ctx *c = arg;
     const struct compute_mgr_row *mr = &c->rows[idx];
-    const char *svol = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
+    const char *svol = compute_storage_name();
     /* An env's instance (status columns 10-13): its connections, pid and start. */
     const struct compute_env_row *e = mr->kind == CMR_DEFAULT || mr->kind == CMR_ENV || mr->kind == CMR_ENV_ERROR ? &compute_snap.envs[mr->arg] : NULL;
     char conns[48] = "", since[64] = "";

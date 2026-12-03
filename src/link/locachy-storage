@@ -76,8 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--delete-key", action="store_true", help="Delete LUKS keyfile(s) when detaching")
     sp.add_argument("--root", default=None)
 
-    sp = sub.add_parser("set-compute-storage", help="Set or clear rc.conf compute_storage volume")
-    sp.add_argument("name", help="Volume name (role compute or shared), or 'none' to clear")
+    sp = sub.add_parser("set-compute-storage", help="Move the compute store to another volume or the root disk")
+    sp.add_argument("name", help="Volume name (role compute or shared), or 'none' for the root disk")
+    sp.add_argument("--stop-envs", action="store_true", help="Stop running compute containers before migrating the compute store")
     sp.add_argument("--root", default=None)
     return p
 
@@ -161,7 +162,7 @@ def _dispatch(args) -> int:
         "mount": lambda: st.mount_volume(args.name, degraded=args.degraded, passphrase_file=args.passphrase_file),
         "umount": lambda: st.umount_volume(args.name, close_luks=not args.keep_luks),
         "remove": lambda: st.remove_volume(args.name, wipe=args.wipe, delete_key=args.delete_key, root=args.root),
-        "set-compute-storage": lambda: st.set_compute_storage(args.name, root=args.root),
+        "set-compute-storage": lambda: st.set_compute_storage(args.name, root=args.root, stop_envs=args.stop_envs),
     }
     res = simple[cmd]()
     if cmd == "remove" and res.get("keys_kept"):

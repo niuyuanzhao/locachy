@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-01 23:56-0500\n"
+"POT-Creation-Date: 2026-12-03 16:11+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -469,11 +469,11 @@ msgstr ""
 msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
 msgstr ""
 
-#: base/ui-form.c
+#: base/ui-form.c progs/settings-compute.inc
 msgid "No"
 msgstr ""
 
-#: base/ui-form.c
+#: base/ui-form.c progs/settings-compute.inc
 msgid "Yes"
 msgstr ""
 
@@ -10196,9 +10196,126 @@ msgid "locachy-compute refused this while the container runs:"
 msgstr ""
 
 #: progs/settings-compute.inc
+#, c-format
+msgid "No secondary compute storage volume selected (using root disk %s)."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Target storage:"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Stop running containers:"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "(choose a different target)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "(container status unavailable)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "(no containers running)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Migrate & Save"
+msgstr ""
+
+#: progs/settings-compute.inc progs/settings.c
+msgid "root disk"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Compute storage is already set to %s."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Volume '%.32s' is not mounted; mount it first in Storage settings."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Running compute VMs must be shut down before migrating storage."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Could not migrate compute storage: %s"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Migrating compute storage to %s (previous store kept as rollback)..."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Compute status is unavailable; cannot migrate storage."
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "root disk (%s)"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%s free"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "free space unknown"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%.32s [%s] (%s, %s)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "MOUNTED"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "UNMOUNTED"
+msgstr ""
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Current storage: %s%s%s (%s)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid " [MOUNTED]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid " [UNMOUNTED]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid " [nosuid]"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Compute Storage Migration"
+msgstr ""
+
+#: progs/settings-compute.inc
 msgid ""
-"No secondary compute storage volume selected (using root disk /var/lib/"
-"locachy/compute)."
+"The previous store is kept intact as a rollback copy; running VMs must be "
+"shut down first."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Compute storage migration canceled."
 msgstr ""
 
 #: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
@@ -10522,10 +10639,6 @@ msgstr ""
 
 #: progs/settings-compute.inc
 msgid "read-write"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "MOUNTED"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -13108,27 +13221,11 @@ msgid "Power saver"
 msgstr ""
 
 #: progs/settings.c
-msgid "Auto (by detected GPU)"
+msgid "Auto"
 msgstr ""
 
 #: progs/settings.c
-msgid "Open DKMS (new, RTX 20+)"
-msgstr ""
-
-#: progs/settings.c
-msgid "580xx DKMS (legacy / GSP off)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Off (not installed)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Auto (off with gpu-unlock on 580xx)"
-msgstr ""
-
-#: progs/settings.c
-msgid "Off (580xx only)"
+msgid "Off"
 msgstr ""
 
 #: progs/settings.c
@@ -15060,6 +15157,18 @@ msgid "Maintenance Windows job finished."
 msgstr ""
 
 #: progs/settings.c
+msgid "Auto (by detected GPU)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Off (not installed)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Open DKMS"
+msgstr ""
+
+#: progs/settings.c
 msgid "NVIDIA driver updated; the boot image was rebuilt. Restart to use it."
 msgstr ""
 
@@ -15070,6 +15179,11 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Wait: an NVIDIA driver job is still running."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
 msgstr ""
 
 #: progs/settings.c
@@ -15219,7 +15333,7 @@ msgid "Storage volume auto-mount updated."
 msgstr ""
 
 #: progs/settings.c
-msgid "Default compute storage updated."
+msgid "Compute storage migrated."
 msgstr ""
 
 #: progs/settings.c
@@ -15259,27 +15373,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Wait: a storage job is still running."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"No storage volume has role shared or compute; add one or change a volume "
-"role first."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not change compute storage: %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Clearing default compute storage..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Setting default compute storage to %.32s..."
 msgstr ""
 
 #: progs/settings.c
@@ -15707,17 +15800,17 @@ msgid "Compute GPU passthrough"
 msgstr ""
 
 #: progs/settings.c
-msgid "root disk"
+msgid " [nosuid: no guest setuid/nested containers]"
 msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "%.32s  [UNMOUNTED]  m: mount"
+msgid "%.32s%s [UNMOUNTED]  m: mount"
 msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "%.32s  (%s free, m: unmount)"
+msgid "%.32s%s (%s free, m: unmount)"
 msgstr ""
 
 #: progs/settings.c
@@ -15906,22 +15999,12 @@ msgid "Document content indexing"
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "installed %s %.24s  (Enter: apply)"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "installed %s  (Enter: apply)"
+msgid "unavailable"
 msgstr ""
 
 #: progs/settings.c
 #, c-format
 msgid "detected %.24s, rec %s"
-msgstr ""
-
-#: progs/settings.c
-msgid "not installed  (Enter: apply)"
 msgstr ""
 
 #: progs/settings.c
@@ -15934,11 +16017,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "(NVreg_EnableGpuFirmware=0 configured)"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
 msgstr ""
 
 #: progs/settings.c
@@ -15998,10 +16076,6 @@ msgid "profile error"
 msgstr ""
 
 #: progs/settings.c
-msgid "unavailable"
-msgstr ""
-
-#: progs/settings.c
 msgid "GPU power mode"
 msgstr ""
 
@@ -16041,10 +16115,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "LAN & Tailscale"
-msgstr ""
-
-#: progs/settings.c
-msgid "Off"
 msgstr ""
 
 #: progs/settings.c
@@ -17145,15 +17215,11 @@ msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"Choose Auto (by detected GPU), Open DKMS (new, RTX 20+), 580xx DKMS "
-"(legacy / GSP off), or Off; Enter applies."
+msgid "Choose Auto, a packaged DKMS branch, or Off; Enter applies."
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"Auto disables GSP when gpu-unlock is on (580xx); Open DKMS always uses GSP "
-"firmware."
+msgid "Open DKMS always uses GSP firmware."
 msgstr ""
 
 #: progs/settings.c
@@ -17300,8 +17366,7 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"Left/Right: choose compute storage volume   m: mount or unmount selected "
-"volume."
+"Enter or Left/Right: open storage migration   m: mount/unmount current volume"
 msgstr ""
 
 #: progs/settings.c
@@ -17432,10 +17497,6 @@ msgstr ""
 #: progs/settings.c
 msgid ""
 "Enter+Left/Right: on/off   r: download model   Delete, twice: remove model"
-msgstr ""
-
-#: progs/settings.c
-msgid "Enter+Left/Right: choose storage volume   m: mount/unmount"
 msgstr ""
 
 #: progs/settings.c

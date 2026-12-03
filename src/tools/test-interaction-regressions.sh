@@ -537,6 +537,7 @@ SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root 
     check peers bash "$src/tools/test-peers.sh" "$out/peers"
 SERIAL='the compute service cgroup /sys/fs/cgroup/locachy-compute/service (root pass; peers uses it too)' \
     check compute bash "$src/tools/test-compute.sh" "$out/compute"
+check storage sh "$src/tools/test-storage.sh" "$out/storage" # volumes, compute storage migration delegation (rootless)
 check sshd-config python3 -B "$src/tools/test-sshd-config.py" "$out/sshd-config"
 check winmaint bash "$src/tools/test-winmaint.sh"
 check gpu-hardware bash "$src/tools/test-gpu-hardware.sh" "$out/gpu-hardware"

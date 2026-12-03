@@ -402,14 +402,15 @@ static char compute_default_env[64];
 #define MAX_STORAGE_DISKS 16
 struct storage_vol {
     char name[40];
+    char mountpoint[128];
     char fs[16];
     char raid[16];
     char role[16];
     char encrypt[16];
     int auto_mount;
     int mounted;
-    unsigned long long total_bytes;
-    unsigned long long used_bytes;
+    unsigned long long total_bytes, used_bytes, avail_bytes;
+    int avail_known;
     char health[32];
 };
 struct storage_disk {
@@ -7256,6 +7257,7 @@ static void storage_vol_from_json(struct json_object *o, struct storage_vol *v)
 {
     memset(v, 0, sizeof *v);
     js_string(o, "name", v->name, sizeof v->name);
+    js_string(o, "mountpoint", v->mountpoint, sizeof v->mountpoint);
     js_string(o, "fs", v->fs, sizeof v->fs);
     js_string(o, "raid", v->raid, sizeof v->raid);
     js_string(o, "role", v->role, sizeof v->role);
@@ -7266,6 +7268,7 @@ static void storage_vol_from_json(struct json_object *o, struct storage_vol *v)
     struct json_object *usage = js_member(o, "usage", json_type_object);
     js_u64(usage, "total_bytes", &v->total_bytes);
     js_u64(usage, "used_bytes", &v->used_bytes);
+    v->avail_known = js_u64(usage, "avail_bytes", &v->avail_bytes) && v->total_bytes > 0;
 }
 
 /* A disk of locachy-storage's available_disks or locachy-winmaint's
@@ -7360,7 +7363,7 @@ static void storage_check(void)
             { "umount", N_("Storage volume unmounted.") },
             { "set-role", N_("Storage volume role updated.") },
             { "set-auto", N_("Storage volume auto-mount updated.") },
-            { "set-compute", N_("Default compute storage updated.") },
+            { "set-compute", N_("Compute storage migrated.") },
             { "remove", N_("Storage volume detached from LOCachy (disk data kept).") },
         };
         const char *msg = N_("Storage operation finished.");
@@ -7497,41 +7500,6 @@ static int storage_submit(const char *kind, const char *const args[], const char
     if (submit_job(kind, args, &storage_job, failed, subject) < 0) return -1;
     snprintf(storage_what, sizeof storage_what, "%s", what);
     return 0;
-}
-
-static void storage_cycle_compute(int dir)
-{
-    storage_remove_asked = -1;
-    if (!storage_free()) return;
-    const char *choices[MAX_STORAGE_VOLS + 1];
-    int n = 0;
-    choices[n++] = "";
-    for (int i = 0; i < nstorage_vols; i++) {
-        if (strcmp(storage_vols[i].role, "shared") == 0 || strcmp(storage_vols[i].role, "compute") == 0) {
-            choices[n++] = storage_vols[i].name;
-        }
-    }
-    if (n == 1 && !compute_storage_cfg[0]) {
-        snprintf(notice, sizeof notice, "%s",
-                 _("No storage volume has role shared or compute; add one or change a volume role first."));
-        return;
-    }
-    int cur = -1;
-    for (int i = 0; i < n; i++) {
-        if (strcmp(choices[i], compute_storage_cfg) == 0) {
-            cur = i;
-            break;
-        }
-    }
-    int next = cur < 0 ? 0 : (cur + (dir > 0 ? 1 : n - 1)) % n;
-    const char *target = choices[next][0] ? choices[next] : "none";
-    const char *args[] = { target, NULL };
-    if (storage_submit("storage-set-compute", args, "set-compute", _("Could not change compute storage: %s"),
-                       NULL) < 0) {
-        return;
-    }
-    snprintf(notice, sizeof notice, choices[next][0] ?
-             _("Setting default compute storage to %.32s...") : _("Clearing default compute storage..."), target);
 }
 
 static void storage_cycle_role(int vol_idx, int dir)
@@ -7918,7 +7886,7 @@ static int enter_row(int idx)
            idx == duress_index() ||
            idx == tz_index() || idx == tz_index() + 2 || (idx >= imek_index() && idx < imek_index() + NIME_KEYS) ||
            idx == paired_devices_index() ||
-           idx == compute_index() + 4 || idx == compute_index() + 5 ||
+           (idx >= compute_index() + 3 && idx < compute_index() + 6) ||
            (idx >= winmaint_index() + 1 && idx < winmaint_index() + 5) ||
            idx == winmaint_mode_index() || idx == winmaint_mode_index() + 1 ||
            (idx >= system_keymap_index() && idx < kb_index() + nkeyboards_seen) ||
@@ -8462,16 +8430,17 @@ static void item_text(int idx, char *line, size_t size)
                 snprintf(note, sizeof note, "  %s", _("no CDI GPU spec (tools/COMPUTE.md)"));
             fmt_toggle(line, size, 1, _("Compute GPU passthrough"), compute_gpu, note);
         } else if (i == 3) {
-            const char *svol = compute_storage_cfg[0] ? compute_storage_cfg : compute_snap.storage_volume;
-            if (storage_job && (!strcmp(storage_what, "set-compute") || !strcmp(storage_what, "mount") || !strcmp(storage_what, "umount")))
-                snprintf(vbuf, sizeof vbuf, "%s", _("working..."));
-            else if (!svol[0]) snprintf(vbuf, sizeof vbuf, "%s", _("root disk"));
-            else if (compute_snap.loaded && !compute_snap.storage_mounted) snprintf(vbuf, sizeof vbuf, _("%.32s  [UNMOUNTED]  m: mount"), svol);
+            const char *svol = compute_storage_name();
+            const char *warning = compute_snap.storage_nosuid ? _(" [nosuid: no guest setuid/nested containers]") : "";
+            if (storage_job) snprintf(vbuf, sizeof vbuf, "%s", _("working..."));
+            else if (!svol[0]) snprintf(vbuf, sizeof vbuf, "%s%s", _("root disk"), warning);
+            else if (compute_snap.loaded && !compute_snap.storage_mounted)
+                snprintf(vbuf, sizeof vbuf, _("%.32s%s [UNMOUNTED]  m: mount"), svol, warning);
             else if (compute_snap.loaded && compute_snap.storage_total > 0) {
                 char free_s[24];
                 text_human_size((long long)compute_snap.storage_free, free_s, sizeof free_s);
-                snprintf(vbuf, sizeof vbuf, _("%.32s  (%s free, m: unmount)"), svol, free_s);
-            } else snprintf(vbuf, sizeof vbuf, "%.32s", svol);
+                snprintf(vbuf, sizeof vbuf, _("%.32s%s (%s free, m: unmount)"), svol, warning, free_s);
+            } else snprintf(vbuf, sizeof vbuf, "%.32s%s", svol, warning);
             fmt_choice(line, size, 1, _("Compute storage volume"), vbuf, NULL);
         } else if (i == 4) {
             if (compute_snap.loaded)
@@ -9329,7 +9298,6 @@ static void adjust(int dir)
             _("Compute GPU passthrough off; applies to new compute jobs."));
         return;
     }
-    if (selected == compute_index() + 3) { storage_cycle_compute(dir); return; }
     if (selected == winmaint_index() + 5) { winmaint_cycle_disk(dir); return; }
     if (selected == winmaint_index()) {
         int val = cycle_int_choice(winmaint_size_gib, winmaint_sizes, 0, NWINMAINT_SIZES - 1, dir);
@@ -9842,7 +9810,7 @@ static void row_hint_text(int idx, char *out, size_t size)
         { RG_NMTUI, 0, N_("Enter: set up Wi-Fi or wired connections in nmtui.") },
         { RG_BAT_PAGE, 0, N_("Enter: open battery curves, health and handoff history.") },
         { RG_PAIRED_DEVICES, 0, N_("Enter: list paired devices in a terminal (pair or revoke with locachy-pair).") },
-        { RG_COMPUTE, 3, N_("Left/Right: choose compute storage volume   m: mount or unmount selected volume.") },
+        { RG_COMPUTE, 3, N_("Enter or Left/Right: open storage migration   m: mount/unmount current volume") },
         { RG_COMPUTE, 4, N_("Enter: open interactive Compute Node Manager (storage, envs, jobs, VMs, images, pairing).") },
         { RG_COMPUTE, 5, N_("Enter: view and copy generated OpenSSH client config for this compute node.") },
         { RG_WINMAINT, 2, N_("Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default).") },
@@ -9908,10 +9876,6 @@ static void row_hint(void)
         /* TRANSLATORS: Enter, Left/Right, r and Delete are key names; keep them. */
         snprintf(notice, sizeof notice, "%s",
                  _("Enter+Left/Right: on/off   r: download model   Delete, twice: remove model"));
-    } else if (selected == compute_index() + 3) {
-        /* TRANSLATORS: Enter, Left/Right and m are key names; keep them. */
-        snprintf(notice, sizeof notice, "%s",
-                 _("Enter+Left/Right: choose storage volume   m: mount/unmount"));
     } else if (selected >= storage_vols_index() && selected < storage_vols_index() + nstorage_vols) {
         /* TRANSLATORS: Enter, Left/Right, m, a and Delete are key names; keep them. */
         snprintf(notice, sizeof notice, "%s",
@@ -9956,6 +9920,12 @@ static void picker_cancel(void)
  * own Enter and Delete have it. */
 static int page_key(int key)
 {
+    if (selected == compute_index() + 3 &&
+        (key == '\n' || key == K_LEFT || key == K_RIGHT)) {
+        editing = 0;
+        compute_storage_form();
+        return 1;
+    }
     int component = component_row(selected, NULL, NULL);
     if (editing) {
         if (key == K_LEFT || key == '-') {

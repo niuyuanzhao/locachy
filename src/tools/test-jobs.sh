@@ -295,6 +295,8 @@ check "storage-umount refuses missing name" refuse storage-umount
 check "storage-set-role refuses unknown role" refuse storage-set-role data root
 check "storage-set-auto refuses invalid toggle" refuse storage-set-auto data yes
 check "storage-set-compute refuses invalid name" refuse storage-set-compute /dev/sda
+check "storage-set-compute refuses --force" refuse storage-set-compute none --force
+check "storage-set-compute refuses extra arguments after --stop-envs" refuse storage-set-compute data --stop-envs extra
 check "storage-remove refuses invalid name" refuse storage-remove .hidden
 check "storage-attach refuses device outside /dev" refuse storage-attach --name data --dev /etc/passwd --role shared
 check "storage-attach refuses device subdirectory" refuse storage-attach --name data --dev /dev/disk/by-id/x --role shared
@@ -312,6 +314,8 @@ check "storage-set-role accepts valid args" accept storage-set-role data compute
 check "storage-set-auto accepts valid args" accept storage-set-auto data off
 check "storage-set-compute accepts volume name" accept storage-set-compute data
 check "storage-set-compute accepts none" accept storage-set-compute none
+check "storage-set-compute accepts a volume with --stop-envs" accept storage-set-compute data --stop-envs
+check "storage-set-compute accepts none with --stop-envs" accept storage-set-compute none --stop-envs
 check "storage-remove accepts valid name" accept storage-remove data
 check "storage-attach accepts valid args" accept storage-attach --name bulk --dev /dev/nvme1n1p1 --role shared
 check "storage-format accepts valid args" accept storage-format --name scratch --dev /dev/nvme2n1 --fs btrfs --role compute --encrypt luks
@@ -323,6 +327,8 @@ check "storage-set-role ran locachy-storage set-role" grep -q "locachy-storage s
 check "storage-set-auto ran locachy-storage set-auto" grep -q "locachy-storage set-auto data off \[3\]" "$t/calls"
 check "storage-set-compute ran locachy-storage set-compute-storage data" grep -q "locachy-storage set-compute-storage data \[2\]" "$t/calls"
 check "storage-set-compute ran locachy-storage set-compute-storage none" grep -q "locachy-storage set-compute-storage none \[2\]" "$t/calls"
+check "storage-set-compute forwards --stop-envs for data" grep -q "locachy-storage set-compute-storage data --stop-envs \[3\]" "$t/calls"
+check "storage-set-compute forwards --stop-envs for none" grep -q "locachy-storage set-compute-storage none --stop-envs \[3\]" "$t/calls"
 check "storage-remove ran locachy-storage remove" grep -q "locachy-storage remove data \[2\]" "$t/calls"
 check "storage-attach ran locachy-storage create --mode attach" grep -q "locachy-storage create --mode attach --name bulk --dev /dev/nvme1n1p1 --role shared \[9\]" "$t/calls"
 check "storage-format ran locachy-storage create --mode format" grep -q "locachy-storage create --mode format --name scratch --dev /dev/nvme2n1 --fs btrfs --role compute --encrypt luks \[13\]" "$t/calls"

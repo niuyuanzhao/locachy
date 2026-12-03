@@ -93,11 +93,13 @@ static int rc_count;
 static int fake_storage_installed, fake_winmaint_installed;
 static const char *fake_winmaint_json = "";
 static const char *fake_storage_json = "";
+static const char *fake_compute_status = "";
+static int fake_keys[64], nfake_keys, fake_key_pos;
 static int term_calls, term_status;
 static char term_last[512];
 
 void key_close_kept(void) {}
-int key_get(void) { abort(); }
+int key_get(void) { assert(fake_key_pos < nfake_keys); return fake_keys[fake_key_pos++]; }
 void say(const char *fmt, ...) { (void)fmt; }
 
 static void command_output(char *const argv[], char *buf, size_t size)
@@ -106,6 +108,9 @@ static void command_output(char *const argv[], char *buf, size_t size)
     if (argv[0] && strcmp(argv[0], LOCACHY_STORAGE) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
         argv[2] && strcmp(argv[2], "--json") == 0 && argv[3] == NULL) {
         snprintf(buf, size, "%s", fake_storage_json);
+    } else if (argv[0] && strcmp(argv[0], LOCACHY_COMPUTE) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
+               argv[2] && strcmp(argv[2], "--tsv") == 0 && argv[3] == NULL) {
+        snprintf(buf, size, "%s", fake_compute_status);
     } else if (argv[0] && strcmp(argv[0], LOCACHY_WINMAINT) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
                argv[2] && strcmp(argv[2], "--json") == 0 && argv[3] == NULL) {
         snprintf(buf, size, "%s", fake_winmaint_json);
@@ -169,6 +174,7 @@ int settings_access(const char *path, int mode)
         errno = ENOENT;
         return -1;
     }
+    if (strcmp(path, LOCACHY_COMPUTE) == 0) return 0;
     if (strcmp(path, LOCACHY_WINMAINT) == 0) {
         if (fake_winmaint_installed) return 0;
         errno = ENOENT;
@@ -207,7 +213,7 @@ void screen_fill(int x, int y, int w, int h, uint32_t color) { (void)x; (void)y;
 void screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
 { (void)x; (void)y; (void)text; (void)fg; (void)bg; }
 void screen_flush(void) {}
-void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; abort(); }
+void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; abort(); }
 int key_poll_many(struct pollfd *extra, size_t count, int timeout) { (void)extra; (void)count; (void)timeout; abort(); }
 int screen_rescale(void) { abort(); }
@@ -373,29 +379,29 @@ int main(void)
     assert(strstr(line, "1 unmanaged disk: /dev/nvme1n1 (1.8 TiB)"));
     puts("PASS status JSON parsing, dynamic row indexing, Compute Node note, and row formatting");
 
-    /* 4. Cycle Compute storage volume: skips data-only volume "media" (only none, data, scratch). */
+    /* 4. Compute storage volume opens a migration form rather than blindly
+     * switching on adjust(): skips data-only "media" (only root disk, data,
+     * scratch), refuses unmounted "scratch", and wraps from scratch to root disk. */
     selected = compute_index() + 3;
+    fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t1\n";
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
     adjust(+1);
-    assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-compute scratch") == 0);
-    assert(rc_set("compute_storage", "scratch") == 0);
-    fake_storage_json =
-        "{\"compute_storage\":\"scratch\",\"volumes\":["
-        "{\"name\":\"data\",\"fs\":\"ext4\",\"role\":\"shared\",\"encrypt\":\"luks\",\"auto_mount\":true,\"mounted\":true,\"total_bytes\":2199023255552,\"used_bytes\":128849018880,\"health\":\"ok\"},"
-        "{\"name\":\"scratch\",\"fs\":\"btrfs\",\"raid\":\"raid1\",\"role\":\"compute\",\"encrypt\":\"none\",\"auto_mount\":false,\"mounted\":false,\"health\":\"degraded\"},"
-        "{\"name\":\"media\",\"fs\":\"ext4\",\"role\":\"data\",\"encrypt\":\"none\",\"auto_mount\":true,\"mounted\":true,\"health\":\"ok\"}"
-        "],\"available_disks\":[]}";
-    jobs_double_ended = 1;
-    storage_check();
-    assert(storage_job == 0 && strcmp(compute_storage_cfg, "scratch") == 0);
-
-    /* Next +1 wraps around from scratch to none (never picks media whose role is data). */
-    jobs_double_ended = 0;
-    jobs_double_last[0] = '\0';
-    adjust(+1);
+    assert(storage_job == 0 && jobs_double_last[0] == '\0');
+    {
+        const int try_unmounted_then_wrap[] = {
+            K_RIGHT, K_DOWN, K_DOWN, '\n', /* scratch (unmounted): refused */
+            K_UP, K_UP, K_RIGHT,           /* wraps past scratch to root disk, skipping media */
+            K_DOWN, K_DOWN, '\n'           /* Migrate & Save -> none */
+        };
+        memcpy(fake_keys, try_unmounted_then_wrap, sizeof try_unmounted_then_wrap);
+        nfake_keys = (int)(sizeof try_unmounted_then_wrap / sizeof *try_unmounted_then_wrap);
+        fake_key_pos = 0;
+    }
+    assert(page_key('\n') && fake_key_pos == nfake_keys);
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-compute none") == 0);
-    assert(rc_set("compute_storage", NULL) == 0);
+    assert(rc_set("compute_storage", "") == 0);
+    fake_compute_status = "meta\tstorage_volume\t\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t0\n";
     fake_storage_json =
         "{\"compute_storage\":\"\",\"volumes\":["
         "{\"name\":\"data\",\"fs\":\"ext4\",\"role\":\"shared\",\"encrypt\":\"luks\",\"auto_mount\":true,\"mounted\":true,\"total_bytes\":2199023255552,\"used_bytes\":128849018880,\"health\":\"ok\"},"
@@ -404,7 +410,7 @@ int main(void)
     jobs_double_ended = 1;
     storage_check();
     assert(storage_job == 0 && compute_storage_cfg[0] == '\0' && nstorage_vols == 2);
-    puts("PASS compute default storage cycles eligible shared/compute volumes and none");
+    puts("PASS compute storage migration form skips data-only volumes, refuses unmounted target, and migrates to root disk");
 
     /* 5. Role cycling on volume row (shared -> data -> compute). */
     selected = storage_vols_index();

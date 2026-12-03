@@ -118,6 +118,7 @@ static const char *fake_nvidia_status = "";
 static const char *fake_gpu_power_status = "";
 static int fake_gpu_power_installed = 1;
 static const char *fake_compute_status = "";
+static const char *fake_storage_status = "";
 static const char *fake_compute_ssh_config = "";
 static const char *fake_compute_exec_err = "";
 static int fake_compute_exec_rc;
@@ -137,6 +138,8 @@ static struct screen_card_info fake_cards[4];
 static int nfake_cards;
 static int fake_keys[256];
 static int nfake_keys, fake_key_pos;
+static int capture_storage_form;
+static char storage_form_text[4096];
 
 static void push_keys_str(const char *s, int trailing_key)
 {
@@ -315,6 +318,10 @@ static void command_output(char *const argv[], char *buf, size_t size)
         argv[2] && strcmp(argv[2], "--tsv") == 0 && argv[3] == NULL) {
         snprintf(buf, size, "%s", fake_compute_status);
     }
+    if (argv[0] && strcmp(argv[0], LOCACHY_STORAGE) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
+        argv[2] && strcmp(argv[2], "--json") == 0 && argv[3] == NULL) {
+        snprintf(buf, size, "%s", fake_storage_status);
+    }
     if (argv[0] && strcmp(argv[0], LOCACHY_GPU_POWER) == 0 && argv[1] && strcmp(argv[1], "status") == 0 &&
         argv[2] && strcmp(argv[2], "--json") == 0 && argv[3] == NULL) {
         snprintf(buf, size, "%s", fake_gpu_power_status);
@@ -415,6 +422,7 @@ int settings_access(const char *path, int mode)
         errno = ENOENT;
         return -1;
     }
+    if (strcmp(path, LOCACHY_STORAGE) == 0) return 0;
     if (strcmp(path, LOCACHY_COMPUTE) == 0) {
         if (fake_compute_installed) return 0;
         errno = ENOENT;
@@ -461,7 +469,13 @@ int screen_rows(void) { return 30; }
 int screen_char_cells(uint32_t cp) { return cp ? 1 : 0; }
 void screen_fill(int x, int y, int w, int h, uint32_t color) { (void)x; (void)y; (void)w; (void)h; (void)color; }
 void screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
-{ (void)x; (void)y; (void)text; (void)fg; (void)bg; }
+{
+    (void)x; (void)y; (void)fg; (void)bg;
+    if (capture_storage_form) {
+        size_t len = strlen(storage_form_text);
+        snprintf(storage_form_text + len, sizeof storage_form_text - len, "%s\n", text);
+    }
+}
 void screen_flush(void) {}
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; abort(); }
@@ -831,7 +845,7 @@ int main(void)
     assert(category_of(compute_index() + 3) == CAT_COMPUTE &&
            category_of(compute_index() + 4) == CAT_COMPUTE &&
            category_of(compute_index() + 5) == CAT_COMPUTE);
-    assert(enter_row(compute_index() + 4) && enter_row(compute_index() + 5));
+    assert(enter_row(compute_index() + 3) && enter_row(compute_index() + 4) && enter_row(compute_index() + 5));
     fake_compute_status =
         "meta\tservice_enabled\t1\n"
         "meta\tdaemon_running\t1\n"
@@ -840,6 +854,7 @@ int main(void)
         "meta\tgpu_enabled\t1\n"
         "meta\tstorage_volume\tdata\n"
         "meta\tstorage_mounted\t1\n"
+        "meta\tstorage_nosuid\t1\n"
         "meta\tstorage_base\t/srv/storage/data/locachy-compute\n"
         "meta\tstorage_free\t536870912000\n"
         "meta\tstorage_total\t1073741824000\n"
@@ -879,11 +894,103 @@ int main(void)
     item_text(compute_index() + 2, line, sizeof line);
     assert(strstr(line, "3 CDI GPU device(s): example.test/gpu"));
     item_text(compute_index() + 3, line, sizeof line);
-    assert(strstr(line, "data") && strstr(line, "m: unmount"));
+    assert(compute_snap.storage_nosuid == 1 && strstr(line, "data") && strstr(line, "m: unmount") &&
+           strstr(line, "nosuid: no guest setuid/nested containers"));
     item_text(compute_index() + 4, line, sizeof line);
     assert(strstr(line, "imgs:1") && strstr(line, "envs:1/1") && strstr(line, "jobs:1/1") && strstr(line, "vms:0/1"));
     item_text(compute_index() + 5, line, sizeof line);
     assert(strstr(line, "ssh compute-node -p 22222"));
+
+    /* The Settings row opens a form; only Save on a different, mounted target
+     * can enqueue a migration. Drive the same form engine as the compute manager. */
+    fake_storage_status = "{\"compute_storage\":\"data\",\"volumes\":["
+        "{\"name\":\"data\",\"role\":\"shared\",\"mountpoint\":\"/srv/storage/data\",\"mounted\":true,"
+            "\"usage\":{\"total_bytes\":1073741824000,\"used_bytes\":1000,\"avail_bytes\":536870912000}},"
+        "{\"name\":\"offline\",\"role\":\"compute\",\"mountpoint\":\"/srv/storage/offline\",\"mounted\":false},"
+        "{\"name\":\"bulk\",\"role\":\"data\",\"mounted\":true}]}";
+    const char *storage_compute_running = fake_compute_status;
+    selected = compute_index() + 3;
+    jobs_double_last[0] = '\0';
+    const int cancel_storage[] = { K_RIGHT, K_RIGHT, K_EOL, '\n' };
+    memcpy(fake_keys, cancel_storage, sizeof cancel_storage);
+    nfake_keys = sizeof cancel_storage / sizeof *cancel_storage;
+    fake_key_pos = 0;
+    capture_storage_form = 1;
+    assert(page_key('\n') && fake_key_pos == nfake_keys && !storage_job && !jobs_double_last[0]);
+    capture_storage_form = 0;
+    assert(strstr(storage_form_text, "Current storage: data") && strstr(storage_form_text, "nosuid") &&
+           strstr(storage_form_text, "kept intact as a rollback copy") &&
+           strstr(storage_form_text, "data [MOUNTED] (/srv/storage/data/locachy-compute, 500.0 GiB free)") &&
+           strstr(storage_form_text, "offline [UNMOUNTED] (/srv/storage/offline/locachy-compute") &&
+           strstr(storage_form_text, "root disk (/var/lib/locachy/compute)") &&
+           strstr(storage_form_text, "Stop running containers:") && strstr(storage_form_text, "< Yes >") &&
+           strstr(storage_form_text, "[ Migrate & Save ]") && strstr(storage_form_text, "[ Cancel ]") &&
+           !strstr(storage_form_text, "< bulk"));
+
+    fake_keys[0] = K_EOL; fake_keys[1] = K_UP; fake_keys[2] = '\n';
+    nfake_keys = 3; fake_key_pos = 0;
+    assert(page_key(K_LEFT) && fake_key_pos == nfake_keys && !storage_job && !jobs_double_last[0] &&
+           strstr(notice, "already set to data"));
+
+    /* Submit a mounted or unmounted destination and leave on Esc if refused. */
+    const int change_storage[] = { K_RIGHT, K_DOWN, K_DOWN, '\n', 27 };
+    memcpy(fake_keys, change_storage, sizeof change_storage);
+    nfake_keys = sizeof change_storage / sizeof *change_storage;
+    fake_key_pos = 0;
+    assert(page_key(K_RIGHT) && fake_key_pos == nfake_keys && !storage_job && !jobs_double_last[0] &&
+           strstr(notice, "Volume 'offline' is not mounted; mount it first"));
+    fake_keys[0] = K_LEFT;
+    fake_key_pos = 0;
+    fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nvm\tdevvm\t1\t4096\t4\t2222\troot\n";
+    assert(page_key('\n') && fake_key_pos == nfake_keys && !storage_job && !jobs_double_last[0] &&
+           strstr(notice, "Running compute VMs must be shut down"));
+
+    fake_compute_status = storage_compute_running;
+    fake_key_pos = 0;
+    nfake_keys = 4;
+    jobs_double_ended = 0;
+    assert(page_key('\n') && fake_key_pos == nfake_keys && storage_job &&
+           !strcmp(jobs_double_last, "storage-set-compute none --stop-envs") &&
+           strstr(notice, "Migrating compute storage to root disk"));
+    fake_key_pos = 0;
+    assert(page_key(K_RIGHT) && fake_key_pos == 0 && strstr(notice, "storage job is still running"));
+    fake_storage_status = "{\"volumes\":[{\"name\":\"data\",\"role\":\"shared\",\"mounted\":true}]}";
+    fake_compute_status = "meta\tstorage_volume\t\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t0\n";
+    assert(rc_set("compute_storage", "") == 0);
+    jobs_double_ended = 1;
+    storage_check();
+    item_text(selected, line, sizeof line);
+    assert(!storage_job && !compute_storage_cfg[0] && nstorage_vols == 1 && !compute_snap.storage_nosuid &&
+           strstr(line, "root disk") && !strstr(line, "nosuid") && strstr(notice, "Compute storage migrated"));
+
+    /* No containers running: an unavailable toggle and no stop flag. A failed
+     * job still reports its original reason and leaves the store selected. */
+    memcpy(fake_keys, change_storage, sizeof change_storage);
+    nfake_keys = 4; fake_key_pos = 0;
+    storage_form_text[0] = '\0';
+    capture_storage_form = 1;
+    assert(page_key('\n') && fake_key_pos == nfake_keys && storage_job &&
+           !strcmp(jobs_double_last, "storage-set-compute data"));
+    capture_storage_form = 0;
+    assert(strstr(storage_form_text, "(no containers running)"));
+    jobs_double_status = 1;
+    storage_check();
+    assert(!storage_job && !compute_storage_cfg[0] && strstr(notice, "Storage operation failed: working"));
+    jobs_double_status = 0;
+    fake_storage_status = "{\"compute_storage\":\"data\"}";
+    fake_compute_status = storage_compute_running;
+    const int migrate_without_stopping[] = { K_LEFT, K_DOWN, K_RIGHT, K_DOWN, '\n' };
+    memcpy(fake_keys, migrate_without_stopping, sizeof migrate_without_stopping);
+    nfake_keys = sizeof migrate_without_stopping / sizeof *migrate_without_stopping;
+    fake_key_pos = 0;
+    assert(page_key('\n') && fake_key_pos == nfake_keys && storage_job &&
+           !strcmp(jobs_double_last, "storage-set-compute none"));
+    jobs_double_status = 1;
+    storage_check();
+    assert(!storage_job && !strcmp(compute_storage_cfg, "data"));
+    jobs_double_status = 0;
+    assert(rc_set("compute_storage", NULL) == 0);
+    fake_storage_status = "";
 
     /* Client SSH config viewer copies to clipboard on Ctrl+C (the shared copy
      * action; the viewer shows "Copied") and exits cleanly on Esc. */

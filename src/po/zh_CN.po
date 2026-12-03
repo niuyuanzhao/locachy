@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-01 23:56-0500\n"
+"POT-Creation-Date: 2026-12-03 16:11+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -462,11 +462,11 @@ msgstr "Enter：确定   Esc：取消"
 msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
 msgstr "左右键：选择   Enter：确定   Esc：取消"
 
-#: base/ui-form.c
+#: base/ui-form.c progs/settings-compute.inc
 msgid "No"
 msgstr "否"
 
-#: base/ui-form.c
+#: base/ui-form.c progs/settings-compute.inc
 msgid "Yes"
 msgstr "是"
 
@@ -10266,10 +10266,127 @@ msgid "locachy-compute refused this while the container runs:"
 msgstr "容器运行期间，locachy-compute 拒绝了此操作："
 
 #: progs/settings-compute.inc
+#, c-format
+msgid "No secondary compute storage volume selected (using root disk %s)."
+msgstr "未选择副计算存储卷（当前使用系统盘 %s）。"
+
+#: progs/settings-compute.inc
+msgid "Target storage:"
+msgstr "目标存储："
+
+#: progs/settings-compute.inc
+msgid "Stop running containers:"
+msgstr "停止运行中的容器："
+
+#: progs/settings-compute.inc
+msgid "(choose a different target)"
+msgstr "（请选择其他目标）"
+
+#: progs/settings-compute.inc
+msgid "(container status unavailable)"
+msgstr "（容器状态不可用）"
+
+#: progs/settings-compute.inc
+msgid "(no containers running)"
+msgstr "（没有运行中的容器）"
+
+#: progs/settings-compute.inc
+msgid "Migrate & Save"
+msgstr "迁移并保存"
+
+#: progs/settings-compute.inc progs/settings.c
+msgid "root disk"
+msgstr "根盘"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Compute storage is already set to %s."
+msgstr "计算存储当前已是 %s。"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Volume '%.32s' is not mounted; mount it first in Storage settings."
+msgstr "存储卷“%.32s”未挂载，请先在存储设置中挂载。"
+
+#: progs/settings-compute.inc
+msgid "Running compute VMs must be shut down before migrating storage."
+msgstr "迁移存储前必须先关闭运行中的计算虚拟机。"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Could not migrate compute storage: %s"
+msgstr "无法迁移计算存储：%s"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Migrating compute storage to %s (previous store kept as rollback)..."
+msgstr "正在将计算存储迁移到 %s（原目录将保留用于回退）..."
+
+#: progs/settings-compute.inc
+msgid "Compute status is unavailable; cannot migrate storage."
+msgstr "计算状态不可用，无法迁移存储。"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "root disk (%s)"
+msgstr "系统盘（%s）"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%s free"
+msgstr "剩余 %s"
+
+#: progs/settings-compute.inc
+msgid "free space unknown"
+msgstr "剩余空间未知"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "%.32s [%s] (%s, %s)"
+msgstr "%.32s [%s]（%s，%s）"
+
+#: progs/settings-compute.inc
+msgid "MOUNTED"
+msgstr "已挂载"
+
+#: progs/settings-compute.inc
+msgid "UNMOUNTED"
+msgstr "未挂载"
+
+#: progs/settings-compute.inc
+#, c-format
+msgid "Current storage: %s%s%s (%s)"
+msgstr "当前存储：%s%s%s（%s）"
+
+#: progs/settings-compute.inc
+msgid " [MOUNTED]"
+msgstr " [已挂载]"
+
+#: progs/settings-compute.inc
+msgid " [UNMOUNTED]"
+msgstr " [未挂载]"
+
+#: progs/settings-compute.inc
+msgid " [nosuid]"
+msgstr " [nosuid]"
+
+#: progs/settings-compute.inc
+msgid "Compute Storage Migration"
+msgstr "迁移计算存储"
+
+#: progs/settings-compute.inc
 msgid ""
-"No secondary compute storage volume selected (using root disk /var/lib/"
-"locachy/compute)."
-msgstr "未选择附加计算存储卷（当前使用根盘 /var/lib/locachy/compute）。"
+"The previous store is kept intact as a rollback copy; running VMs must be "
+"shut down first."
+msgstr "原存储目录将完整保留用于回退；运行中的虚拟机必须先关机。"
+
+#: progs/settings-compute.inc
+msgid "Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"
+msgstr "上下键：移动   左右键：切换   Enter：执行   Esc：取消"
+
+#: progs/settings-compute.inc
+msgid "Compute storage migration canceled."
+msgstr "已取消计算存储迁移。"
 
 #: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
 #, c-format
@@ -10474,7 +10591,8 @@ msgstr "下载 / 导入基础 Rootfs 镜像：选择发行版"
 msgid ""
 "Type to filter   Up/Down: choose   Enter: open / download / import   F5: "
 "refresh   Esc: back"
-msgstr "输入以筛选   上下键：选择   Enter：打开 / 下载 / 导入   F5：刷新   Esc：返回"
+msgstr ""
+"输入以筛选   上下键：选择   Enter：打开 / 下载 / 导入   F5：刷新   Esc：返回"
 
 #: progs/settings-compute.inc
 msgid "Download Base Rootfs Image: All Images"
@@ -10489,7 +10607,8 @@ msgstr "下载基础 Rootfs 镜像：%.48s 的各个版本"
 msgid ""
 "Type to filter   Up/Down: choose   Enter: download   F5: refresh   Esc: back "
 "to distributions"
-msgstr "输入以筛选   上下键：选择   Enter：下载   F5：刷新   Esc：返回发行版列表"
+msgstr ""
+"输入以筛选   上下键：选择   Enter：下载   F5：刷新   Esc：返回发行版列表"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -10595,10 +10714,6 @@ msgid "read-write"
 msgstr "读写"
 
 #: progs/settings-compute.inc
-msgid "MOUNTED"
-msgstr "已挂载"
-
-#: progs/settings-compute.inc
 msgid "UNMOUNTED - m: mount"
 msgstr "未挂载 - m：挂载"
 
@@ -10684,7 +10799,9 @@ msgstr "先停止，再保存"
 msgid ""
 "Blank for an image with its own startup command; a rootfs with no init found "
 "at import needs an absolute guest init path."
-msgstr "镜像自带启动命令时留空；导入时未找到 init 的 rootfs 需要填写客体 init 的绝对路径。"
+msgstr ""
+"镜像自带启动命令时留空；导入时未找到 init 的 rootfs 需要填写客体 init 的绝对"
+"路径。"
 
 #: progs/settings-compute.inc
 msgid "Save & Create Container"
@@ -13199,28 +13316,12 @@ msgid "Power saver"
 msgstr "省电"
 
 #: progs/settings.c
-msgid "Auto (by detected GPU)"
-msgstr "自动（按检测到的显卡）"
+msgid "Auto"
+msgstr "自动"
 
 #: progs/settings.c
-msgid "Open DKMS (new, RTX 20+)"
-msgstr "Open DKMS（新版，RTX 20+）"
-
-#: progs/settings.c
-msgid "580xx DKMS (legacy / GSP off)"
-msgstr "580xx DKMS（旧版 / 可关 GSP）"
-
-#: progs/settings.c
-msgid "Off (not installed)"
-msgstr "关闭（未安装）"
-
-#: progs/settings.c
-msgid "Auto (off with gpu-unlock on 580xx)"
-msgstr "自动（580xx 开启解锁时关闭 GSP）"
-
-#: progs/settings.c
-msgid "Off (580xx only)"
-msgstr "关闭（仅 580xx）"
+msgid "Off"
+msgstr "关闭"
 
 #: progs/settings.c
 msgid "On"
@@ -15164,6 +15265,18 @@ msgid "Maintenance Windows job finished."
 msgstr "维护用 Windows 任务已完成。"
 
 #: progs/settings.c
+msgid "Auto (by detected GPU)"
+msgstr "自动（按检测到的显卡）"
+
+#: progs/settings.c
+msgid "Off (not installed)"
+msgstr "关闭（未安装）"
+
+#: progs/settings.c
+msgid "Open DKMS"
+msgstr "Open DKMS"
+
+#: progs/settings.c
 msgid "NVIDIA driver updated; the boot image was rebuilt. Restart to use it."
 msgstr "NVIDIA 驱动已更新并重建启动镜像，重启后生效。"
 
@@ -15175,6 +15288,11 @@ msgstr "NVIDIA 驱动切换失败：%s"
 #: progs/settings.c
 msgid "Wait: an NVIDIA driver job is still running."
 msgstr "请稍候：NVIDIA 驱动任务仍在运行。"
+
+#: progs/settings.c
+#, c-format
+msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
+msgstr "NVIDIA 驱动分支 %s 不可用，请选择其他分支。"
 
 #: progs/settings.c
 #, c-format
@@ -15323,8 +15441,8 @@ msgid "Storage volume auto-mount updated."
 msgstr "存储卷自动挂载设置已更新。"
 
 #: progs/settings.c
-msgid "Default compute storage updated."
-msgstr "默认计算存储已更新。"
+msgid "Compute storage migrated."
+msgstr "计算存储已迁移。"
 
 #: progs/settings.c
 msgid "Storage volume detached from LOCachy (disk data kept)."
@@ -15364,28 +15482,6 @@ msgstr "维护用 Windows 位置：%s。"
 #: progs/settings.c
 msgid "Wait: a storage job is still running."
 msgstr "请稍候：存储任务仍在运行。"
-
-#: progs/settings.c
-msgid ""
-"No storage volume has role shared or compute; add one or change a volume "
-"role first."
-msgstr ""
-"没有角色为 shared 或 compute 的存储卷；请先添加一个，或更改某个卷的角色。"
-
-#: progs/settings.c
-#, c-format
-msgid "Could not change compute storage: %s"
-msgstr "无法更改计算存储：%s"
-
-#: progs/settings.c
-#, c-format
-msgid "Clearing default compute storage..."
-msgstr "正在清除默认计算存储..."
-
-#: progs/settings.c
-#, c-format
-msgid "Setting default compute storage to %.32s..."
-msgstr "正在将默认计算存储设为 %.32s..."
 
 #: progs/settings.c
 #, c-format
@@ -15811,18 +15907,18 @@ msgid "Compute GPU passthrough"
 msgstr "计算容器直通 GPU"
 
 #: progs/settings.c
-msgid "root disk"
-msgstr "根盘"
+msgid " [nosuid: no guest setuid/nested containers]"
+msgstr " [nosuid：客体无法使用 setuid 或嵌套容器]"
 
 #: progs/settings.c
 #, c-format
-msgid "%.32s  [UNMOUNTED]  m: mount"
-msgstr "%.32s  [未挂载]  m: 挂载"
+msgid "%.32s%s [UNMOUNTED]  m: mount"
+msgstr "%.32s%s [未挂载]  m：挂载"
 
 #: progs/settings.c
 #, c-format
-msgid "%.32s  (%s free, m: unmount)"
-msgstr "%.32s  （剩余 %s，m: 卸载）"
+msgid "%.32s%s (%s free, m: unmount)"
+msgstr "%.32s%s（剩余 %s，m：卸载）"
 
 #: progs/settings.c
 msgid "Compute storage volume"
@@ -16008,23 +16104,13 @@ msgid "Document content indexing"
 msgstr "文档内容索引"
 
 #: progs/settings.c
-#, c-format
-msgid "installed %s %.24s  (Enter: apply)"
-msgstr "已安装 %s %.24s  (Enter: 应用)"
-
-#: progs/settings.c
-#, c-format
-msgid "installed %s  (Enter: apply)"
-msgstr "已安装 %s  (Enter: 应用)"
+msgid "unavailable"
+msgstr "不可用"
 
 #: progs/settings.c
 #, c-format
 msgid "detected %.24s, rec %s"
 msgstr "检测到 %.24s，推荐 %s"
-
-#: progs/settings.c
-msgid "not installed  (Enter: apply)"
-msgstr "未安装  (Enter: 应用)"
 
 #: progs/settings.c
 msgid "NVIDIA driver (DKMS)"
@@ -16037,11 +16123,6 @@ msgstr "（开源模块必须启用 GSP）"
 #: progs/settings.c
 msgid "(NVreg_EnableGpuFirmware=0 configured)"
 msgstr "（已配置 NVreg_EnableGpuFirmware=0）"
-
-#: progs/settings.c
-#, c-format
-msgid "NVIDIA driver branch %s is unavailable. Choose another branch."
-msgstr "NVIDIA 驱动分支 %s 不可用，请选择其他分支。"
 
 #: progs/settings.c
 msgid "NVIDIA GSP firmware"
@@ -16100,10 +16181,6 @@ msgid "profile error"
 msgstr "机型配置有误"
 
 #: progs/settings.c
-msgid "unavailable"
-msgstr "不可用"
-
-#: progs/settings.c
 msgid "GPU power mode"
 msgstr "独显功耗模式"
 
@@ -16144,10 +16221,6 @@ msgstr "未管理的磁盘"
 #: progs/settings.c
 msgid "LAN & Tailscale"
 msgstr "局域网与 Tailscale"
-
-#: progs/settings.c
-msgid "Off"
-msgstr "关闭"
 
 #: progs/settings.c
 msgid "Tailscale only"
@@ -17263,18 +17336,12 @@ msgid "Enter: open Bluetooth devices in bluetui (the service must be on)."
 msgstr "Enter: 在 bluetui 中打开蓝牙设备（需先开启服务）。"
 
 #: progs/settings.c
-msgid ""
-"Choose Auto (by detected GPU), Open DKMS (new, RTX 20+), 580xx DKMS "
-"(legacy / GSP off), or Off; Enter applies."
-msgstr ""
-"选择自动（按检测到的显卡）、Open DKMS（新版，RTX 20+）、580xx DKMS（旧版 / 可"
-"关 GSP）或关闭；按 Enter 应用。"
+msgid "Choose Auto, a packaged DKMS branch, or Off; Enter applies."
+msgstr "选择自动、已打包的 DKMS 分支或关闭；按 Enter 应用。"
 
 #: progs/settings.c
-msgid ""
-"Auto disables GSP when gpu-unlock is on (580xx); Open DKMS always uses GSP "
-"firmware."
-msgstr "自动模式下 580xx 开启独显解锁时关闭 GSP；Open DKMS 始终使用 GSP 固件。"
+msgid "Open DKMS always uses GSP firmware."
+msgstr "Open DKMS 始终使用 GSP 固件。"
 
 #: progs/settings.c
 msgid ""
@@ -17425,9 +17492,8 @@ msgstr "Enter：在终端中列出已配对设备（可用 locachy-pair 配对�
 
 #: progs/settings.c
 msgid ""
-"Left/Right: choose compute storage volume   m: mount or unmount selected "
-"volume."
-msgstr "Left/Right: 选择计算存储卷   m: 挂载或卸载所选卷。"
+"Enter or Left/Right: open storage migration   m: mount/unmount current volume"
+msgstr "Enter 或左右键：打开存储迁移   m：挂载/卸载当前卷"
 
 #: progs/settings.c
 msgid ""
@@ -17559,10 +17625,6 @@ msgstr "Enter 后用 Left/Right 选择   再按 Enter: 执行"
 msgid ""
 "Enter+Left/Right: on/off   r: download model   Delete, twice: remove model"
 msgstr "Enter+Left/Right: 开关   r: 下载模型   连按两次 Delete: 删除模型"
-
-#: progs/settings.c
-msgid "Enter+Left/Right: choose storage volume   m: mount/unmount"
-msgstr "Enter+Left/Right: 选择存储卷   m: 挂载/卸载"
 
 #: progs/settings.c
 msgid ""
@@ -19380,6 +19442,64 @@ msgstr "显示较少详情"
 msgid "Show more details..."
 msgstr "显示更多详情..."
 
+#~ msgid "Open DKMS (new, RTX 20+)"
+#~ msgstr "Open DKMS（新版，RTX 20+）"
+
+#~ msgid "580xx DKMS (legacy / GSP off)"
+#~ msgstr "580xx DKMS（旧版 / 可关 GSP）"
+
+#~ msgid "Auto (off with gpu-unlock on 580xx)"
+#~ msgstr "自动（580xx 开启解锁时关闭 GSP）"
+
+#~ msgid "Off (580xx only)"
+#~ msgstr "关闭（仅 580xx）"
+
+#~ msgid "Default compute storage updated."
+#~ msgstr "默认计算存储已更新。"
+
+#~ msgid ""
+#~ "No storage volume has role shared or compute; add one or change a volume "
+#~ "role first."
+#~ msgstr ""
+#~ "没有角色为 shared 或 compute 的存储卷；请先添加一个，或更改某个卷的角色。"
+
+#, c-format
+#~ msgid "Clearing default compute storage..."
+#~ msgstr "正在清除默认计算存储..."
+
+#, c-format
+#~ msgid "Setting default compute storage to %.32s..."
+#~ msgstr "正在将默认计算存储设为 %.32s..."
+
+#, c-format
+#~ msgid "installed %s %.24s  (Enter: apply)"
+#~ msgstr "已安装 %s %.24s  (Enter: 应用)"
+
+#, c-format
+#~ msgid "installed %s  (Enter: apply)"
+#~ msgstr "已安装 %s  (Enter: 应用)"
+
+#~ msgid "not installed  (Enter: apply)"
+#~ msgstr "未安装  (Enter: 应用)"
+
+#~ msgid ""
+#~ "Choose Auto (by detected GPU), Open DKMS (new, RTX 20+), 580xx DKMS "
+#~ "(legacy / GSP off), or Off; Enter applies."
+#~ msgstr ""
+#~ "选择自动（按检测到的显卡）、Open DKMS（新版，RTX 20+）、580xx DKMS（旧"
+#~ "版 / 可关 GSP）或关闭；按 Enter 应用。"
+
+#~ msgid ""
+#~ "Auto disables GSP when gpu-unlock is on (580xx); Open DKMS always uses "
+#~ "GSP firmware."
+#~ msgstr ""
+#~ "自动模式下 580xx 开启独显解锁时关闭 GSP；Open DKMS 始终使用 GSP 固件。"
+
+#~ msgid ""
+#~ "Left/Right: choose compute storage volume   m: mount or unmount selected "
+#~ "volume."
+#~ msgstr "Left/Right: 选择计算存储卷   m: 挂载或卸载所选卷。"
+
 #~ msgid "Image name (e.g. debian-13): "
 #~ msgstr "镜像名称（例如 debian-13）："
 
@@ -19439,9 +19559,6 @@ msgstr "显示更多详情..."
 
 #~ msgid "Container state is unavailable; refresh before changing it."
 #~ msgstr "容器状态不可用；修改前请先刷新。"
-
-#~ msgid "Default working container"
-#~ msgstr "默认工作容器"
 
 #~ msgid "Images"
 #~ msgstr "镜像"

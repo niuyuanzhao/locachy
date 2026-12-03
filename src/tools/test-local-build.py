@@ -4,10 +4,12 @@ The stage's /run and state paths are rewritten only in a scratch script;
 no mount, user switch, package manager or PKGBUILD execution takes place.
   python3 -B tools/test-local-build.py SCRATCH_PARENT
 """
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -434,14 +436,9 @@ class AurCoinstallElfCheck(unittest.TestCase):
     """Run locachy-build's exact embedded AUR co-install ELF check against a
     fixture root with compiled dynamic ELFs and shimmed chroot/pacman.
 
-    The embedded program runs `chroot ROOT pacman -Qlq PKG`,
-    `chroot ROOT readelf -d PATH`, and `chroot ROOT ldd PATH` (falling back
-    from /usr/lib/ld-linux-*.so.* --list when that loader is absent inside
-    the fixture root). A private bin directory prepended to PATH supplies:
-      - `chroot`: drops ROOT, maps absolute guest paths into ROOT for
-        readelf/ldd, and sets LD_LIBRARY_PATH to ROOT/usr/lib only for ldd
-        so the host loader resolves the fixture's own shared-object stub;
-      - `pacman`: handles `-Qlq PKG` by printing the fixture's listing file.
+    The chroot shim maps guest paths for real readelf and ldd, and sets
+    LD_LIBRARY_PATH to the fixture's library directory for ldd. It also
+    supplies deterministic pacman listings, loader errors and ldconfig caches.
     """
 
     OPENER = 'python3 -I - "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1 <<\'PY\'\n'
@@ -462,35 +459,33 @@ class AurCoinstallElfCheck(unittest.TestCase):
         self.bin_dir.mkdir(parents=True)
         self.shim_bin = self.base / "shim-bin"
         self.shim_bin.mkdir()
-        self.listing = self.base / "pacman-files.txt"
         self.builds_json = self.base / "builds.json"
         self.builds_json.write_text("{}\n")
-        self.soname = "liblocachy_test_stub.so.1"
+        self.soname = "liboptional.so.1"
         self.stub = self.lib_dir / self.soname
+        self.plugin = "/usr/lib/demo-app/plugin.so"
         self.prog = self.bin_dir / "demo"
-        self.build_fixture_elfs()
+        self.compile_elf(self.stub, "int backend(void) { return 42; }", "-shared", "-fPIC",
+                         f"-Wl,-soname,{self.soname}")
+        self.compile_elf(self.prog, "int backend(void);\nint main(void) { return backend() - 42; }",
+                         "-fPIE", "-pie", str(self.stub))
         self.install_shims()
         text = SOURCE.read_text()
         start = text.index(self.OPENER) + len(self.OPENER)
         self.check_program = text[start:text.index("\nPY\n", start)]
 
-    def build_fixture_elfs(self):
-        stub_c = self.base / "stub.c"
-        stub_c.write_text("int locachy_test_stub(void) { return 42; }\n")
-        prog_c = self.base / "prog.c"
-        prog_c.write_text("int locachy_test_stub(void);\nint main(void) { return locachy_test_stub() - 42; }\n")
-        stub_res = subprocess.run(
-            [self.cc, "-shared", "-fPIC", f"-Wl,-soname,{self.soname}", str(stub_c), "-o", str(self.stub)],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(stub_res.returncode, 0, stub_res.stderr)
-        # Disable --as-needed and RPATH so DT_NEEDED records only the soname and
-        # resolution depends strictly on the fixture library directory.
-        prog_res = subprocess.run(
-            [self.cc, str(prog_c), "-Wl,--no-as-needed", str(self.stub), "-o", str(self.prog)],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(prog_res.returncode, 0, prog_res.stderr)
+    def compile_elf(self, path, source, *flags):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        c_file = self.base / "fixture.c"
+        c_file.write_text(source)
+        result = subprocess.run([self.cc, str(c_file), "-Wl,--no-as-needed", *flags, "-o", str(path)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def build_plugin(self, guest_path, *flags):
+        self.compile_elf(self.root / guest_path.lstrip("/"),
+                         "int backend(void);\nint plugin(void) { return backend(); }",
+                         "-shared", "-fPIC", str(self.stub), *flags)
 
     def install_shims(self):
         # Use bash so mapped argument arrays preserve paths verbatim.
@@ -500,9 +495,14 @@ class AurCoinstallElfCheck(unittest.TestCase):
             "set -euo pipefail\n"
             'root=$1; shift\n'
             'cmd=$1; shift\n'
-            'if [ "$cmd" = pacman ]; then\n'
-            '    exec "$cmd" "$@"\n'
-            'fi\n'
+            'case "$cmd" in\n'
+            '    pacman) test "$1" = -Qlq; exec cat "$TEST_BASE/$2.files" ;;\n'
+            '    ldconfig) test "$1" = -p; exec cat "$TEST_BASE/target.cache" ;;\n'
+            '    ldd|*/ld-linux*.so.*)\n'
+            '        if [ -n "$TEST_LOADER_ERROR" ]; then\n'
+            '            printf "%s\\n" "$TEST_LOADER_ERROR" >&2; exit 127\n'
+            '        fi ;;\n'
+            'esac\n'
             'args=()\n'
             'for a in "$@"; do\n'
             '    if [[ "$a" == /* ]]; then\n'
@@ -518,26 +518,36 @@ class AurCoinstallElfCheck(unittest.TestCase):
             'esac\n'
         )
         chroot_shim.chmod(0o755)
-        pacman_shim = self.shim_bin / "pacman"
-        pacman_shim.write_text(
-            "#!/bin/sh\n"
-            "set -eu\n"
-            'if [ "${1:-}" = -Qlq ] && [ "${2:-}" = demo-aur ]; then\n'
-            '    exec cat "$TEST_PACMAN_FILES"\n'
-            'fi\n'
-            'echo "unexpected pacman args: $*" >&2\n'
-            'exit 97\n'
-        )
-        pacman_shim.chmod(0o755)
+        ldconfig_shim = self.shim_bin / "ldconfig"
+        ldconfig_shim.write_text('#!/bin/sh\nset -eu\ntest "$1" = -p\nexec cat "$TEST_BASE/host.cache"\n')
+        ldconfig_shim.chmod(0o755)
 
-    def run_check(self, guest_paths):
-        self.listing.write_text("".join(p + "\n" for p in guest_paths))
+    def run_check(self, guest_paths, *, host_sonames="", target_sonames=(), loader_error=""):
+        (self.base / "demo-aur.files").write_text("".join(p + "\n" for p in guest_paths))
+        (self.base / "target.cache").write_text("".join(f"\t{s} (ELF) => /usr/lib/{s}\n" for s in target_sonames))
         env = dict(os.environ, PATH=str(self.shim_bin) + os.pathsep + os.environ["PATH"],
-                   TEST_PACMAN_FILES=str(self.listing))
+                   TEST_BASE=str(self.base), TEST_LOADER_ERROR=loader_error)
+        if host_sonames is None:
+            env.pop("LOCACHY_ELF_CHECK_HOST_SONAMES", None)
+        else:
+            env["LOCACHY_ELF_CHECK_HOST_SONAMES"] = host_sonames
         return subprocess.run(
             [sys.executable, "-I", "-", str(self.root), "demo-aur", str(self.builds_json)],
             input=self.check_program, env=env, text=True, capture_output=True,
         )
+
+    def assert_rejected(self, result, guest_path, reason, pkg="demo-aur"):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("skipped optional private plugin", result.stdout)
+        self.assertIn(f"{pkg}: {guest_path}: {reason}", result.stderr)
+
+    def assert_skipped(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertIn(f"aur-coinstall-elf-check: demo-aur: skipped optional private plugin {self.plugin} "
+                      f"(uninstalled backend: {self.soname})", result.stdout)
+        self.assertIn("aur-coinstall-elf-check: demo-aur: checked 0 dynamic ELF file(s) across demo-aur",
+                      result.stdout)
 
     def test_resolved_elf_passes_and_skips_symlinks_and_non_elf_files(self):
         note = self.root / "usr/share/demo/readme.txt"
@@ -557,13 +567,162 @@ class AurCoinstallElfCheck(unittest.TestCase):
                       result.stdout)
         self.assertEqual(result.stderr, "")
 
+    def test_corrupt_private_elf_fails_closed(self):
+        path = self.root / self.plugin.lstrip("/")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"\x7fELF\x02\x01")
+        self.assert_rejected(self.run_check([self.plugin]), self.plugin, "cannot inspect ELF header:")
+
     def test_unresolved_dt_needed_fails_and_names_file_and_library(self):
         self.stub.unlink()
         result = self.run_check(["/usr/bin/demo"])
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_rejected(result, "/usr/bin/demo", f"{self.soname} => not found")
         self.assertIn("aur-coinstall-elf-check: demo-aur: checked 1 dynamic ELF file(s) across demo-aur",
                       result.stdout)
-        self.assertIn(f"demo-aur: /usr/bin/demo: {self.soname} => not found", result.stderr)
+
+    def test_et_exec_without_interp_is_still_required(self):
+        # Change only the ELF header of the linked PIE, then supply its loader error.
+        # This isolates ET_EXEC from PT_INTERP without requiring a custom linker script.
+        elf = bytearray(self.prog.read_bytes())
+        endian = "<" if elf[5] == 1 else ">"
+        phoff = struct.unpack_from(endian + ("I" if elf[4] == 1 else "Q"), elf, 28 if elf[4] == 1 else 32)[0]
+        phsize, phnum = struct.unpack_from(endian + "HH", elf, 42 if elf[4] == 1 else 54)
+        struct.pack_into(endian + "H", elf, 16, 2)  # ET_EXEC
+        for offset in range(phoff, phoff + phsize * phnum, phsize):
+            if struct.unpack_from(endian + "I", elf, offset)[0] == 3:  # PT_INTERP
+                struct.pack_into(endian + "I", elf, offset, 0)  # PT_NULL
+        self.prog.write_bytes(elf)
+        self.stub.unlink()
+        reason = f"{self.soname} => not found"
+        self.assert_rejected(self.run_check(["/usr/bin/demo"], loader_error=reason), "/usr/bin/demo", reason)
+
+    def test_private_plugin_resolves_or_skips_only_an_uninstalled_backend(self):
+        self.build_plugin(self.plugin)
+        result = self.run_check([self.plugin])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("checked 1 dynamic ELF file(s) across demo-aur", result.stdout)
+        self.assertNotIn("skipped optional private plugin", result.stdout)
+        self.stub.unlink()
+        self.assert_skipped(self.run_check([self.plugin]))
+        result = self.run_check([self.plugin], host_sonames=self.soname)
+        self.assert_rejected(result, self.plugin, f"{self.soname} => not found")
+        (self.base / "host.cache").write_text(f"\t{self.soname} (ELF) => /usr/lib/{self.soname}\n")
+        result = self.run_check([self.plugin], host_sonames=None)
+        self.assert_rejected(result, self.plugin, f"pre-update host provided: {self.soname}")
+
+    def test_loader_missing_backend_diagnostic_with_exit_127(self):
+        self.build_plugin(self.plugin)
+        self.stub.unlink()
+        error = (f"{self.plugin}: error while loading shared libraries: {self.soname}: "
+                 "cannot open shared object file: No such file or directory")
+        # On glibc hosts with a direct loader, use its --list test hook.
+        loader = {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1"}.get(os.uname().machine)
+        if loader:
+            (self.lib_dir / loader).touch()
+        self.assert_skipped(self.run_check([self.plugin], loader_error=error))
+        result = self.run_check([self.plugin], host_sonames=self.soname, loader_error=error)
+        self.assert_rejected(result, self.plugin, error)
+
+    def test_missing_backend_with_other_loader_errors_is_not_optional(self):
+        self.build_plugin(self.plugin)
+        self.stub.unlink()
+        for error in (f"{self.plugin}: undefined symbol: backend",
+                      f"{self.soname} => not found\n{self.plugin}: wrong ELF class: ELFCLASS32"):
+            with self.subTest(error=error):
+                self.assert_rejected(self.run_check([self.plugin], loader_error=error), self.plugin,
+                                     error.splitlines()[-1])
+
+    def test_unresolved_public_library_and_configured_search_dirs_fail(self):
+        etc = self.root / "etc"
+        (etc / "ld.so.conf.d").mkdir(parents=True)
+        (etc / "extra").mkdir()
+        (etc / "ld.so.conf").write_text("/opt/main/lib  # comment\ninclude /etc/extra/*.conf\n")
+        (etc / "extra/nested.conf").write_text("include ../ld.so.conf\n/opt/include/lib/\n")
+        (etc / "ld.so.conf.d/local.conf").write_text("/opt/drop-in/lib\n")
+        paths = [directory + "/libdemo.so.1" for directory in
+                 ("/usr/lib", "/opt/main/lib", "/opt/include/lib", "/opt/drop-in/lib")]
+        for path in paths:
+            self.build_plugin(path)
+        self.stub.unlink()
+        result = self.run_check(paths)
+        for path in paths:
+            with self.subTest(path=path):
+                self.assert_rejected(result, path, f"{self.soname} => not found")
+
+    def test_linker_config_includes_cannot_escape_the_root(self):
+        self.build_plugin(self.plugin)
+        self.stub.unlink()
+        etc = self.root / "etc"
+        etc.mkdir()
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "private.conf").write_text("/usr/lib/demo-app\n")
+        (etc / "outside").symlink_to(outside, target_is_directory=True)
+        (etc / "ld.so.conf").write_text("include /etc/outside/*.conf\ninclude /../outside/*.conf\n")
+        self.assert_skipped(self.run_check([self.plugin]))
+
+    def test_private_helper_referenced_by_basename_or_soname_is_required(self):
+        for name, flags in (("libhelper.so", ()), ("different-filename.so", ("-Wl,-soname,libhelper.so",))):
+            with self.subTest(name=name):
+                helper_path = self.lib_dir / "demo-app" / name
+                helper = "/" + helper_path.relative_to(self.root).as_posix()
+                self.build_plugin(helper, *flags)
+                if flags:
+                    (helper_path.parent / "libhelper.so").symlink_to(name)
+                self.compile_elf(self.prog, "int plugin(void);\nint main(void) { return plugin(); }",
+                                 "-L" + str(helper_path.parent), "-l:" + name,
+                                 "-Wl,-rpath,$ORIGIN/../lib/demo-app", "-Wl,-rpath-link," + str(self.lib_dir))
+                # The linked executable in the main package protects the helper in an extra artifact.
+                self.builds_json.write_text(json.dumps({"demo-aur": {"extra_artifacts": [{"name": "demo-extra"}]}}))
+                (self.base / "demo-extra.files").write_text(helper + "\n")
+                missing = self.stub.with_suffix(".unused")
+                self.stub.rename(missing)
+                result = self.run_check(["/usr/bin/demo"])
+                self.assert_rejected(result, helper, f"{self.soname} => not found", pkg="demo-extra")
+                missing.rename(self.stub)
+                helper_path.unlink()
+
+    def test_missing_backend_listed_in_target_is_not_an_uninstalled_backend(self):
+        self.build_plugin(self.plugin)
+        sibling = (self.root / self.plugin.lstrip("/")).with_name(self.soname)
+        self.stub.rename(sibling)
+        reason = f"{self.soname} => not found"
+        self.assert_rejected(self.run_check([self.plugin]), self.plugin, reason)
+        sibling.unlink()
+        result = self.run_check([self.plugin], target_sonames=[self.soname])
+        self.assert_rejected(result, self.plugin, reason)
+
+    def test_direct_needed_regression_hidden_by_the_first_loader_error(self):
+        extra_name = "libprevious.so.1"
+        extra = self.lib_dir / extra_name
+        self.compile_elf(extra, "int previous(void) { return 1; }", "-shared", "-fPIC", f"-Wl,-soname,{extra_name}")
+        self.build_plugin(self.plugin, str(extra))
+        self.stub.unlink()
+        extra.unlink()
+        error = (f"{self.plugin}: error while loading shared libraries: {self.soname}: "
+                 "cannot open shared object file: No such file or directory")
+        result = self.run_check([self.plugin], host_sonames=extra_name, loader_error=error)
+        self.assert_rejected(result, self.plugin, f"pre-update host provided: {extra_name}")
+        self.assert_skipped(self.run_check([self.plugin], host_sonames=extra_name, target_sonames=[extra_name],
+                                          loader_error=error))
+
+    def test_elf_program_headers_in_both_classes_and_byte_orders(self):
+        # These minimal headers isolate PT_INTERP parsing from the host's toolchain and ABI.
+        namespace = {"os": os, "struct": struct}
+        start = self.check_program.index("def elf_info(")
+        end = self.check_program.index("\ndef resolve_cmd(", start)
+        exec(self.check_program[start:end], namespace)
+        elf_info = namespace["elf_info"]
+        path = self.base / "elf"
+        for ei_class, layout, header_size, entry_size in ((1, "I", 52, 32), (2, "Q", 64, 56)):
+            for encoding, endian in ((1, "<"), (2, ">")):
+                for p_type in (1, 3):
+                    with self.subTest(ei_class=ei_class, endian=endian, p_type=p_type):
+                        ident = b"\x7fELF" + bytes((ei_class, encoding, 1)) + bytes(9)
+                        header = struct.pack(endian + "HHI" + layout * 3 + "IHHHHHH", 3, 62, 1,
+                                             0, header_size, 0, 0, header_size, entry_size, 1, 0, 0, 0)
+                        path.write_bytes(ident + header + struct.pack(endian + "I", p_type) + bytes(entry_size - 4))
+                        self.assertEqual(elf_info(path), (ei_class, 62, 3, p_type == 3))
 
 
 if __name__ == "__main__":
