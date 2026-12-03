@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 16:11+0000\n"
+"POT-Creation-Date: 2026-12-03 19:02+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -10275,8 +10275,8 @@ msgid "Target storage:"
 msgstr "目标存储："
 
 #: progs/settings-compute.inc
-msgid "Stop running containers:"
-msgstr "停止运行中的容器："
+msgid "Stop containers to move:"
+msgstr "迁移时停止容器："
 
 #: progs/settings-compute.inc
 msgid "(choose a different target)"
@@ -10355,8 +10355,8 @@ msgstr "未挂载"
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Current storage: %s%s%s (%s)"
-msgstr "当前存储：%s%s%s（%s）"
+msgid "Current storage: %s%s (%s)"
+msgstr "当前存储：%s%s（%s）"
 
 #: progs/settings-compute.inc
 msgid " [MOUNTED]"
@@ -10367,18 +10367,29 @@ msgid " [UNMOUNTED]"
 msgstr " [未挂载]"
 
 #: progs/settings-compute.inc
-msgid " [nosuid]"
-msgstr " [nosuid]"
+msgid "Podman store: status unavailable"
+msgstr "Podman 存储：状态不可用"
 
 #: progs/settings-compute.inc
-msgid "Compute Storage Migration"
-msgstr "迁移计算存储"
+msgid "Podman store: unmounted"
+msgstr "Podman 存储：未挂载"
+
+#: progs/settings-compute.inc
+msgid "Podman store: nosuid (nested containers unavailable)"
+msgstr "Podman 存储：nosuid（无法嵌套容器）"
+
+#: progs/settings-compute.inc
+msgid "Podman store: ready"
+msgstr "Podman 存储：就绪"
 
 #: progs/settings-compute.inc
 msgid ""
-"The previous store is kept intact as a rollback copy; running VMs must be "
-"shut down first."
-msgstr "原存储目录将完整保留用于回退；运行中的虚拟机必须先关机。"
+"Optional move (space/disk); nested containers work in place; old store kept."
+msgstr "换盘或扩容时才需要迁移；嵌套容器在原位生效，原目录完整保留。"
+
+#: progs/settings-compute.inc
+msgid "Compute Storage Migration (Optional)"
+msgstr "迁移计算存储（可选）"
 
 #: progs/settings-compute.inc
 msgid "Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"
@@ -15907,8 +15918,8 @@ msgid "Compute GPU passthrough"
 msgstr "计算容器直通 GPU"
 
 #: progs/settings.c
-msgid " [nosuid: no guest setuid/nested containers]"
-msgstr " [nosuid：客体无法使用 setuid 或嵌套容器]"
+msgid " [Podman store nosuid]"
+msgstr " [Podman 存储为 nosuid]"
 
 #: progs/settings.c
 #, c-format
@@ -17492,8 +17503,9 @@ msgstr "Enter：在终端中列出已配对设备（可用 locachy-pair 配对�
 
 #: progs/settings.c
 msgid ""
-"Enter or Left/Right: open storage migration   m: mount/unmount current volume"
-msgstr "Enter 或左右键：打开存储迁移   m：挂载/卸载当前卷"
+"Enter or Left/Right: optional storage move (Podman nosuid is repaired in "
+"place)   m: mount/unmount"
+msgstr "Enter 或左右键：可选存储迁移（Podman nosuid 原位自动处理）   m：挂载/卸载"
 
 #: progs/settings.c
 msgid ""
@@ -19441,6 +19453,17 @@ msgstr "显示较少详情"
 #: progs/view.c
 msgid "Show more details..."
 msgstr "显示更多详情..."
+
+#~ msgid " [nosuid]"
+#~ msgstr " [nosuid]"
+
+#~ msgid ""
+#~ "The previous store is kept intact as a rollback copy; running VMs must be "
+#~ "shut down first."
+#~ msgstr "原存储目录将完整保留用于回退；运行中的虚拟机必须先关机。"
+
+#~ msgid " [nosuid: no guest setuid/nested containers]"
+#~ msgstr " [nosuid：客体无法使用 setuid 或嵌套容器]"
 
 #~ msgid "Open DKMS (new, RTX 20+)"
 #~ msgstr "Open DKMS（新版，RTX 20+）"

@@ -16,6 +16,7 @@ optionally bind-projected into ~/Drives/<name> depending on its role:
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 import ctypes
 import errno
 import fcntl
@@ -27,6 +28,7 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,6 +50,7 @@ DEFAULT_STORAGE_ROOT = "/srv/storage"
 DEFAULT_RC_CONF = "/etc/locachy/rc.conf"
 COMPUTE_BIN = "/usr/local/bin/locachy-compute"
 DEFAULT_COMPUTE_BASE = "/var/lib/locachy/compute"
+_VOLUME_PODMAN_SUBDIR = Path("locachy-compute/podman")
 DEFAULT_WINMAINT_STATE = "/var/lib/locachy/winmaint/state.json"
 DEFAULT_DRIVES_DISKS = "/run/locachy/drives-disks"
 DEFAULT_DRIVES_BIN = "/usr/local/lib/locachy/drives"
@@ -74,6 +77,7 @@ UUID_RE = re.compile(r"^[0-9A-Za-z-]{4,64}$")
 
 VALID_TOPOLOGIES = ("single", "btrfs-array")
 VALID_FS = ("ext4", "btrfs", "xfs", "ntfs", "exfat", "vfat")
+NON_POSIX_COMPUTE_FS = frozenset(("vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"))
 VALID_FORMAT_FS = ("ext4", "btrfs")
 VALID_RAIDS = ("single", "raid0", "raid1", "raid10")
 VALID_ROLES = ("data", "shared", "compute")
@@ -92,10 +96,12 @@ MS_NOSUID = 2
 MS_NODEV = 4
 MS_NOEXEC = 8
 MS_REMOUNT = 32
+MS_NOSYMFOLLOW = 256
 MS_NOATIME = 1024
 MS_NODIRATIME = 2048
 MS_BIND = 4096
 MS_REC = 16384
+MS_PRIVATE = 1 << 18
 MS_SHARED = 1 << 20
 MS_RELATIME = 1 << 21
 MS_STRICTATIME = 1 << 24
@@ -723,13 +729,17 @@ def flatten_blockdevices(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return flat
 
 
-def _parse_mountinfo() -> list[dict[str, Any]]:
-    """Parse /proc/self/mountinfo (or injectable test fixture)."""
-    mi_path = os.environ.get("LOCACHY_STORAGE_MOUNTINFO", "/proc/self/mountinfo")
+def _parse_mountinfo(
+    path: str | os.PathLike[str] | None = None, *, strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Parse mountinfo for this or another process, or an injectable fixture."""
+    mi_path = path if path is not None else os.environ.get("LOCACHY_STORAGE_MOUNTINFO", "/proc/self/mountinfo")
     entries: list[dict[str, Any]] = []
     try:
         lines = Path(mi_path).read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise StorageError(f"cannot read mountinfo {mi_path}: {exc}") from exc
         return entries
     for line in lines:
         sep = line.find(" - ")
@@ -751,6 +761,7 @@ def _parse_mountinfo() -> list[dict[str, Any]]:
                 "root": _unescape_mount_path(left[3]),
                 "mountpoint": mp,
                 "mount_opts": left[5] if len(left) > 5 else "",
+                "opt_fields": left[6:],
                 "fstype": fstype,
                 "source": source,
                 "super_opts": opts,
@@ -767,26 +778,43 @@ def is_mountpoint(path: Path | str) -> bool:
     return mountinfo_for(path, exact=True) is not None
 
 
-def mountinfo_for(path: Path | str, *, exact: bool = False) -> dict[str, Any] | None:
+def mountinfo_for(
+    path: Path | str, *, exact: bool = False, mountinfo: str | os.PathLike[str] | None = None,
+    strict: bool = False,
+) -> dict[str, Any] | None:
     """Look up the deepest containing mount, or only an exact mountpoint."""
     target = os.path.normpath(path) if exact else os.path.realpath(path)
+    return _mountinfo_at(target, exact=exact, mountinfo=mountinfo, strict=strict)
+
+
+def _mountinfo_at(
+    target: str, *, exact: bool = False, mountinfo: str | os.PathLike[str] | None = None, strict: bool = False,
+) -> dict[str, Any] | None:
+    """Find a mount by an already-normalized path, without following symlinks."""
     found, best = None, 0
-    for entry in _parse_mountinfo():
+    for entry in _parse_mountinfo(mountinfo, strict=strict):
         mp = os.path.normpath(entry["mountpoint"])
         if len(mp) >= best and (mp == target or (not exact and target.startswith(mp.rstrip("/") + "/"))):
             found, best = entry, len(mp)
     return found
 
 
-def path_has_nosuid(path: str | os.PathLike[str]) -> bool:
+def path_has_nosuid(
+    path: str | os.PathLike[str], *, mountinfo: str | os.PathLike[str] | None = None,
+    strict: bool = False,
+) -> bool:
     """Check both mount option fields for the nearest existing path."""
     cur = Path(path)
     while not os.path.exists(cur):
         if cur == cur.parent:
             return False
         cur = cur.parent
-    mi = mountinfo_for(cur)
-    return mi is not None and any("nosuid" in mi.get(key, "").split(",") for key in ("mount_opts", "super_opts"))
+    mi = mountinfo_for(cur, mountinfo=mountinfo, strict=strict)
+    return mi is not None and _mount_has_nosuid(mi)
+
+
+def _mount_has_nosuid(mi: dict[str, Any]) -> bool:
+    return any("nosuid" in mi.get(key, "").split(",") for key in ("mount_opts", "super_opts"))
 
 
 def root_is_encrypted(blockdevices: list[dict[str, Any]] | None = None) -> bool:
@@ -1292,12 +1320,9 @@ def ensure_drives_top(root: str | os.PathLike[str] | None = None) -> Path:
     return top
 
 
-def _mountinfo_vfs_flags(path: Path) -> int:
-    """Read current per-mount VFS flags from mountinfo so MS_BIND|MS_REMOUNT preserves locked flags."""
-    mi = mountinfo_for(path, exact=True)
-    if not mi:
-        return 0
-    opts = set(tok.strip() for tok in mi.get("mount_opts", "").split(",") if tok.strip())
+def _mountinfo_vfs_flags(mi: dict[str, Any] | None) -> int:
+    """Read per-mount VFS flags from a mountinfo record for MS_BIND|MS_REMOUNT."""
+    opts = set(tok.strip() for tok in (mi or {}).get("mount_opts", "").split(",") if tok.strip())
     flags = 0
     if "ro" in opts:
         flags |= MS_RDONLY
@@ -1307,6 +1332,8 @@ def _mountinfo_vfs_flags(path: Path) -> int:
         flags |= MS_NODEV
     if "noexec" in opts:
         flags |= MS_NOEXEC
+    if "nosymfollow" in opts:
+        flags |= MS_NOSYMFOLLOW
     if "noatime" in opts:
         flags |= MS_NOATIME
     if "nodiratime" in opts:
@@ -1316,6 +1343,163 @@ def _mountinfo_vfs_flags(path: Path) -> int:
     if "strictatime" in opts:
         flags |= MS_STRICTATIME
     return flags
+
+
+def _open_dir_nofollow_path(path: Path) -> int:
+    """Pin an absolute directory without traversing symlinks in any component."""
+    if not path.is_absolute():
+        raise StorageError(f"directory path must be absolute: {path}")
+    if ".." in path.parts:
+        raise StorageError(f"refusing parent traversal in {path}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    try:
+        cur = os.open("/", flags)
+        for part in path.parts[1:]:
+            try:
+                next_fd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=cur)
+            finally:
+                os.close(cur)
+            cur = next_fd
+        return cur
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise StorageError(f"refusing symlink or non-directory component in {path}") from exc
+        raise
+
+
+def _verify_podman_tree_safe(root_fd: int, target_path: Path, owner_uid: int) -> None:
+    """Refuse nested mounts and privileges outside the rootless ID mapping."""
+    root_st = os.fstat(root_fd)
+    try:
+        owner_gid = pwd.getpwuid(owner_uid).pw_gid
+    except KeyError:
+        owner_gid = root_st.st_gid
+    uid_ranges = lsys.operator_subid_bounds(owner_uid, "uid")
+    gid_ranges = lsys.operator_subid_bounds(owner_uid, "gid")
+
+    def in_allowed(val: int, base: int, ranges: list[tuple[int, int]]) -> bool:
+        return val == base or any(lo <= val < hi for lo, hi in ranges)
+
+    def walk_error(exc: OSError) -> None:
+        raise exc  # An unreadable subtree is not a verified subtree.
+
+    for top, dirs, files, dfd in os.fwalk(".", dir_fd=root_fd, follow_symlinks=False, onerror=walk_error):
+        for entry in dirs + files:
+            rel = Path(top) / entry
+            st = os.stat(entry, dir_fd=dfd, follow_symlinks=False)
+            if st.st_dev != root_st.st_dev:
+                raise StorageError(f"nested mount at {target_path / rel} inside Podman store; refusing to clear nosuid")
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_mode & stat.S_ISUID and not in_allowed(st.st_uid, owner_uid, uid_ranges):
+                raise StorageError(f"refusing to clear nosuid: {target_path / rel} is setuid for uid {st.st_uid}")
+            if st.st_mode & stat.S_ISGID and not in_allowed(st.st_gid, owner_gid, gid_ranges):
+                raise StorageError(f"refusing to clear nosuid: {target_path / rel} is setgid for gid {st.st_gid}")
+            efd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+            try:
+                opened = os.fstat(efd)
+                if ((opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid, opened.st_gid)
+                        != (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid)):
+                    raise StorageError(f"{target_path / rel} changed during Podman store verification")
+                try:
+                    val = os.getxattr(efd, "security.capability")
+                except OSError as exc:
+                    if exc.errno not in (errno.ENODATA, errno.EOPNOTSUPP, errno.ENOSYS):
+                        raise StorageError(f"cannot read security.capability on {target_path / rel}: {exc}") from exc
+                    val = None
+                if val is not None and (len(val) != 24 or struct.unpack_from("<I", val, 0)[0] >> 24 != 3
+                                        or struct.unpack_from("<I", val, 20)[0] != owner_uid):
+                    raise StorageError(f"refusing to clear nosuid: {target_path / rel} carries host file capabilities")
+            finally:
+                os.close(efd)
+
+
+def ensure_podman_suid_mount(podman_dir: Path | str, *, owner_uid: int) -> bool:
+    """Enable setuid on a private Podman store without relaxing its backing mount."""
+    target_path = Path(podman_dir)
+    created_bind = False
+    try:
+        fd = _open_dir_nofollow_path(target_path)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner_uid or stat.S_IMODE(st.st_mode) != 0o700:
+                raise StorageError(f"{target_path} must be a mode 0700 directory owned by UID {owner_uid}")
+
+            target_path = Path(os.path.normpath(str(podman_dir)))
+            mi = _mountinfo_at(str(target_path), strict=True)
+            if mi is None:
+                return False
+            if mi.get("fstype", "") in NON_POSIX_COMPUTE_FS:
+                raise StorageError(
+                    f"{target_path} is on non-POSIX filesystem {mi['fstype']!r}; "
+                    "compute containers require a Linux POSIX filesystem"
+                )
+            already_mounted = os.path.normpath(mi["mountpoint"]) == str(target_path)
+            if already_mounted and mi.get("root", "/") == "/":
+                raise StorageError(f"refusing to clear nosuid on whole-volume mount {target_path}; use a subdirectory bind mount")
+            if not _mount_has_nosuid(mi):
+                return False
+            if "nosuid" in mi.get("super_opts", "").split(","):
+                raise StorageError(f"{target_path} is on a filesystem mounted nosuid at superblock level; cannot clear nosuid")
+
+            _verify_podman_tree_safe(fd, target_path, owner_uid)
+
+            if not already_mounted:
+                if any(tag.startswith("shared:") for tag in mi.get("opt_fields", [])):
+                    parent = mi["mountpoint"]
+                    storage_root = storage_root_path().resolve()
+                    if Path(parent) == storage_root or not Path(parent).is_relative_to(storage_root):
+                        raise StorageError(f"parent mount {parent} is shared; "
+                                           "refusing to create a suid submount that would propagate")
+                    _syscall_mount(None, parent, None, MS_PRIVATE, None)
+                at = f"/proc/self/fd/{fd}"
+                _syscall_mount(at, at, None, MS_BIND, None)
+                created_bind = True
+
+            # Reopen onto the bind mount: the original fd still refers to its backing mount.
+            remount_fd = _open_dir_nofollow_path(target_path)
+            try:
+                st2 = os.fstat(remount_fd)
+                if (
+                    (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino)
+                    or st2.st_uid != owner_uid
+                    or stat.S_IMODE(st2.st_mode) != 0o700
+                ):
+                    raise StorageError(f"{target_path} changed unexpectedly during mount setup")
+                at = f"/proc/self/fd/{remount_fd}"
+                remount_mi = mountinfo_for(target_path, exact=True, strict=True)
+                if remount_mi is None or remount_mi.get("root", "/") == "/":
+                    raise StorageError(f"{target_path} is not a subdirectory bind mount; refusing to clear nosuid")
+                if created_bind or any(tag.startswith("shared:") for tag in remount_mi.get("opt_fields", [])):
+                    _syscall_mount(None, at, None, MS_PRIVATE, None)
+                new_flags = (_mountinfo_vfs_flags(remount_mi) & ~MS_NOSUID) | MS_NODEV | MS_BIND | MS_REMOUNT
+                _syscall_mount(None, at, None, new_flags, None)
+                remounted = mountinfo_for(target_path, exact=True, strict=True)
+                if remounted is None or remounted["mount_id"] != remount_mi["mount_id"] or _mount_has_nosuid(remounted):
+                    raise StorageError(f"remount did not clear nosuid on {target_path}")
+            finally:
+                os.close(remount_fd)
+        finally:
+            os.close(fd)
+    except BaseException as exc:
+        if created_bind:
+            try:
+                _syscall_umount2(str(target_path), UMOUNT_NOFOLLOW)
+            except StorageError as rollback_exc:
+                exc.add_note(f"Cannot roll back Podman bind mount: {rollback_exc}")
+        if isinstance(exc, OSError):
+            raise StorageError(f"cannot prepare Podman mount at {target_path}: {exc}") from exc
+        raise
+    return True
+
+
+def unmount_podman_suid_mount(podman_dir: Path | str) -> bool:
+    """Remove a Podman store mount without following a final symlink."""
+    target = Path(os.path.normpath(str(podman_dir)))
+    if not is_mountpoint(target):
+        return False
+    _syscall_umount2(str(target), UMOUNT_NOFOLLOW)
+    return True
 
 
 def project_to_drives(name: str, src_mount: Path) -> Path:
@@ -1339,7 +1523,7 @@ def project_to_drives(name: str, src_mount: Path) -> Path:
             # preserving existing mount flags (required in user namespaces too).
             remount_fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=topfd)
             try:
-                cur_flags = _mountinfo_vfs_flags(leaf_path)
+                cur_flags = _mountinfo_vfs_flags(mountinfo_for(leaf_path, exact=True))
                 _syscall_mount(
                     None,
                     f"/proc/self/fd/{remount_fd}",
@@ -1571,6 +1755,18 @@ def _close_luks_member(mapper: str) -> None:
     _run(["cryptsetup", "close", mapper], check=True, timeout=60)
 
 
+def _integrate_volume_mount(name: str, mp: Path, role: str) -> str:
+    projected = str(project_to_drives(name, mp)) if role in ("data", "shared") else ""
+    if os.geteuid() == 0 and role in ("shared", "compute"):
+        podman_dir = mp / _VOLUME_PODMAN_SUBDIR
+        try:
+            if read_rc_value("compute_storage") == name and podman_dir.is_dir() and not podman_dir.is_symlink():
+                ensure_podman_suid_mount(podman_dir, owner_uid=_primary_user_uid_gid()[0])
+        except StorageError as exc:
+            print(f"locachy-storage: warning: cannot prepare Podman store on {name}: {exc}", file=sys.stderr)
+    return projected
+
+
 def mount_volume(
     name: str,
     *,
@@ -1584,10 +1780,8 @@ def mount_volume(
 
     mp = volume_mountpoint(name)
     if is_mountpoint(mp):
-        projected = None
-        if vol["role"] in ("data", "shared"):
-            projected = str(project_to_drives(name, mp))
-        return {"name": name, "mountpoint": str(mp), "drives_path": projected or "", "already_mounted": True}
+        projected = _integrate_volume_mount(name, mp, vol["role"])
+        return {"name": name, "mountpoint": str(mp), "drives_path": projected, "already_mounted": True}
 
     resolved = resolve_volume_members(vol)
     present = [m for m in resolved if m["present"]]
@@ -1618,10 +1812,10 @@ def mount_volume(
         os.chmod(mp, 0o755)
         fstype, opts = build_mount_args(vol, degraded=degraded)
         _run(["mount", "-t", fstype, "-o", opts, dev_paths[0], str(mp)], check=True, timeout=60)
+        if os.geteuid() == 0:
+            _syscall_mount(None, str(mp), None, MS_PRIVATE, None)
 
-        projected = ""
-        if vol["role"] in ("data", "shared"):
-            projected = str(project_to_drives(name, mp))
+        projected = _integrate_volume_mount(name, mp, vol["role"])
         return {"name": name, "mountpoint": str(mp), "drives_path": projected, "already_mounted": False}
     except Exception:
         if is_mountpoint(mp):
@@ -1637,16 +1831,74 @@ def mount_volume(
         raise
 
 
-def umount_volume(name: str, *, close_luks: bool = True, _locked: bool = False) -> dict[str, Any]:
+def _compute_workloads_active() -> bool:
+    """Read live cgroup state rather than stored process records."""
+    root = _abs_env("LOCACHY_COMPUTE_CGROUP", "/sys/fs/cgroup/locachy-compute")
+
+    def groups(path: Path, prefixes: tuple[str, ...]) -> Iterator[Path]:
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if entry.name.startswith(prefixes) and entry.is_dir(follow_symlinks=False):
+                        yield Path(entry.path)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENODEV):
+                raise
+
+    def read(path: Path) -> str:
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENODEV):
+                raise
+            return ""
+
+    try:
+        for group in groups(root, ("env-", "vm-")):
+            if any(line.split() == ["populated", "1"] for line in read(group / "cgroup.events").splitlines()):
+                return True
+            if read(group / "cgroup.procs") or any(read(child / "cgroup.procs")
+                                                  for child in groups(group / "podman", ("libpod-",))):
+                return True
+    except OSError as exc:
+        raise StorageError(f"cannot check for active compute workloads under {root}: {exc}") from exc
+    return False
+
+
+def umount_volume(
+    name: str, *, close_luks: bool = True, _locked: bool = False, _for_shutdown: bool = False,
+) -> dict[str, Any]:
     """Unproject ~/Drives/<name>, unmount /srv/storage/<name>, and close LUKS mappers."""
     lock_fd = None if _locked else _lock_volumes(volumes_file_path())
+    migration_fd = None
     try:
         vol = get_volume(name)
         if vol is None:
             raise StorageError(f"volume not found: {name}")
 
-        unproject_from_drives(name)
         mp = volume_mountpoint(name)
+        podman_dir = mp / _VOLUME_PODMAN_SUBDIR
+        if not _for_shutdown:
+            migrate_lock = _abs_env("LOCACHY_COMPUTE_RUN", "/run/locachy/compute") / "migrate.lock"
+            try:
+                try:
+                    migration_fd = os.open(migrate_lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    pass  # Compute has not created its lock yet.
+                if migration_fd is not None:
+                    if not stat.S_ISREG(os.fstat(migration_fd).st_mode):
+                        raise StorageError(f"compute migration lock is not a regular file: {migrate_lock}")
+                    fcntl.flock(migration_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise StorageError("compute storage migration is in progress; retry unmount after it finishes") from exc
+            except OSError as exc:
+                raise StorageError(f"cannot check compute migration lock {migrate_lock}: {exc}") from exc
+            backs_compute = (read_rc_value("compute_storage") == name
+                             or mountinfo_for(podman_dir, exact=True, strict=True) is not None)
+            if backs_compute and _compute_workloads_active():
+                raise StorageError(f"volume {name!r} backs active compute workloads; stop running containers and VMs before unmounting")
+        unmount_podman_suid_mount(podman_dir)
+        unproject_from_drives(name)
         if is_mountpoint(mp):
             _run(["umount", str(mp)], check=True, timeout=60)
 
@@ -1656,8 +1908,12 @@ def umount_volume(name: str, *, close_luks: bool = True, _locked: bool = False) 
 
         return {"name": name, "unmounted": True}
     finally:
-        if lock_fd is not None:
-            _unlock_fd(lock_fd)
+        try:
+            if migration_fd is not None:
+                os.close(migration_fd)
+        finally:
+            if lock_fd is not None:
+                _unlock_fd(lock_fd)
 
 
 def mount_all() -> dict[str, Any]:
@@ -1711,7 +1967,7 @@ def umount_all() -> dict[str, Any]:
     errors: dict[str, str] = {}
     for vol in reversed(cfg["volumes"]):
         try:
-            umount_volume(vol["name"], close_luks=True)
+            umount_volume(vol["name"], close_luks=True, _for_shutdown=True)
             unmounted.append(vol["name"])
         except Exception as exc:
             errors[vol["name"]] = str(exc)

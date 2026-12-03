@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import errno
 import fcntl
@@ -826,10 +826,10 @@ _STORE_SCAFFOLD = frozenset(("data", "envs", "images", "jobs", "vms", "podman"))
 _STORE_EXCLUDES = ("./podman", "./*.lock")
 
 
-def _empty_compute_store(path: Path) -> bool:
+def _empty_compute_store(path: Path, *, allow_podman_mount: bool = False) -> bool:
     return not os.path.lexists(path) or (not path.is_symlink() and path.is_dir() and all(
-        child.name in _STORE_SCAFFOLD and not child.is_symlink() and child.is_dir()
-        and not any(child.iterdir()) and not storage_mod.is_mountpoint(child)
+        child.name in _STORE_SCAFFOLD and not child.is_symlink() and child.is_dir() and not any(child.iterdir())
+        and ((allow_podman_mount and child.name == "podman") or not storage_mod.is_mountpoint(child))
         for child in path.iterdir()))
 
 
@@ -923,27 +923,64 @@ def _copy_migration_tree(src: Path, dst: Path, *, store: bool = False) -> None:
     _verify_migration_tree(expected, dst, store=store)
 
 
+def _require_migration_space(src: Path, dst: Path) -> None:
+    used = int(_migration_command("du", "-sxB1", "--", str(src)).split()[0])
+    free = os.statvfs(dst)
+    available, required = free.f_bavail * free.f_frsize, used + max(64 << 20, used // 10)
+    if available < required:
+        raise ComputeError(f"not enough space at {dst}: {available / (1 << 30):.2f} GiB free, "
+                           f"{required / (1 << 30):.2f} GiB required including safety margin")
+
+
 def _migration_root_worker(action: str, cid: str, path: Path, mount_argv: list[str]) -> None:
-    if action not in ("export", "import") or not SHA256_RE.fullmatch(cid):
+    dst_cid = str(path) if action == "sync" else None
+    if (action not in ("export", "import", "sync") or not SHA256_RE.fullmatch(cid) or
+            (dst_cid is not None and (not SHA256_RE.fullmatch(dst_cid) or dst_cid.lower() == cid.lower()))):
         raise ComputeError("invalid Podman rootfs migration request")
     if action == "import" and (path.is_symlink() or not path.is_dir()):
         raise ComputeError(f"invalid staged rootfs {path}")
-    mounted = _migration_command(*mount_argv, "mount", cid, env=os.environ)
-    try:
-        root = Path(mounted)
-        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
-            raise ComputeError(f"Podman did not return a root mount for {cid}: {mounted!r}")
+
+    @contextmanager
+    def mounted_root(container: str):
+        mounted = _migration_command(*mount_argv, "mount", container, env=os.environ)
+        try:
+            root = Path(mounted)
+            if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+                raise ComputeError(f"Podman did not return a root mount for {container}: {mounted!r}")
+            yield root
+        finally:
+            failure = sys.exc_info()[1]
+            try:
+                _migration_command(*mount_argv, "umount", container, env=os.environ)
+            except (ComputeError, OSError) as exc:
+                if failure is not None:
+                    raise ComputeError(f"{failure}; also could not unmount {container}: {exc}") from exc
+                raise
+
+    with ExitStack() as mounts:
+        root = mounts.enter_context(mounted_root(cid))
         if action == "export":
             path.mkdir(mode=0o700)
             _copy_migration_tree(root, path)
+            return
+        if dst_cid is not None:
+            src, root = root, mounts.enter_context(mounted_root(dst_cid))
+            if src.samefile(root):
+                raise ComputeError("Podman returned the same root mount for both containers")
         else:
             expected = _migration_manifest(path)
-            _migration_manifest(root)  # refuse submounts before removing anything
-            for entry in root.iterdir():
-                if entry.is_symlink() or not entry.is_dir():
-                    entry.unlink()
-                else:
-                    shutil.rmtree(entry)
+        _migration_manifest(root)  # refuse submounts before removing anything
+        for entry in root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                shutil.rmtree(entry)
+        if dst_cid is not None:
+            for key in os.listxattr(root):
+                os.removexattr(root, key)
+            _require_migration_space(src, root)
+            _copy_migration_tree(src, root)
+        else:
             for entry in path.iterdir():
                 entry.rename(root / entry.name)
             mode, uid, gid, _, attrs = expected[Path(".")]
@@ -954,23 +991,17 @@ def _migration_root_worker(action: str, cid: str, path: Path, mount_argv: list[s
             for key, value in attrs.items():
                 os.setxattr(root, key, value)
             _verify_migration_tree(expected, root)
-    finally:
-        failure = sys.exc_info()[1]
-        try:
-            _migration_command(*mount_argv, "umount", cid, env=os.environ)
-        except (ComputeError, OSError) as exc:
-            if failure is not None:
-                raise ComputeError(f"{failure}; also could not unmount {cid}: {exc}") from exc
-            raise
 
 
 def _migrate_root(action: str, cid: str, path: Path, podman_root: Path) -> None:
     # Already inside Podman's namespace: keep the same storage/runtime options,
     # without invoking setpriv or changing to the operator's home a second time.
-    argv = _podman_argv(operator_child=True, podman_root=podman_root, cwd=path.parent)
+    cwd = podman_root if action == "sync" else path.parent
+    argv = _podman_argv(operator_child=True, podman_root=podman_root, cwd=cwd)
     argv = argv[argv.index("/usr/bin/podman"):]
     _podman("unshare", "--", sys.executable, str(Path(__file__).resolve()), "_storage-root",
-            action, cid, path.name, *argv, podman_root=podman_root, cwd=path.parent, timeout=DOWNLOAD_MAX_SECONDS)
+            action, cid, str(path) if action == "sync" else path.name, *argv,
+            podman_root=podman_root, cwd=cwd, timeout=DOWNLOAD_MAX_SECONDS)
 
 
 def _migration_podman_inventory(root: Path) -> tuple[list[str], dict[str, tuple[str, str, str | None]]]:
@@ -1106,6 +1137,11 @@ def _clear_podman_runroot() -> None:
         os.close(fd)
 
 
+def _mount_identity(path: Path) -> tuple[str | None, int]:
+    mi = storage_mod.mountinfo_for(path, strict=True)
+    return (mi["mount_id"] if mi else None, path.parent.stat().st_dev)
+
+
 def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=None, rc_update=None) -> dict:
     """Copy, verify and publish an idle store before making it the configured store."""
     live = src_override is None and dst_override is None and rc_update is None
@@ -1115,7 +1151,8 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
         raise ComputeError("compute storage migration requires host root")
     target = validate_name(target, "storage target")
     new_value = "" if target == "none" else target
-    phase, stage, published, saved_dst, podman_used, switched = "preflight", None, False, False, False, False
+    phase, stage = "preflight", None
+    published = saved_dst = podman_used = podman_mounted = switched = False
     with _migration_guard(exclusive=True):
         try:
             rc = rc_conf_path()
@@ -1128,27 +1165,32 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                 raise ComputeError(f"compute storage paths must not be symlinks: {src}, {dst}")
             src, dst = src.resolve(), dst.resolve()
             result = dict(compute_storage=target, changed=False, previous_base=str(src), new_base=str(dst),
-                          rollback_kept=False, nosuid=storage_mod.path_has_nosuid(dst), stopped_envs=[], migrated_envs=[],
-                          migrated_images=[], migrated_vms=[])
+                          rollback_kept=False, stopped_envs=[], migrated_envs=[], migrated_images=[], migrated_vms=[])
             if src == dst and current == new_value:
+                result["nosuid"] = _podman_store_has_nosuid(dst)
                 return result
             if src.is_relative_to(dst) or dst.is_relative_to(src):
                 raise ComputeError(f"source and destination must not overlap: {src}, {dst}")
             for path in (src, dst):
                 if not path.parent.is_dir() or (path.exists() and not path.is_dir()):
                     raise ComputeError(f"invalid compute storage directory or parent mountpoint: {path}")
-                if storage_mod.is_mountpoint(path):
+                if storage_mod.mountinfo_for(path, exact=True, strict=live) is not None:
                     raise ComputeError(f"compute store must be a directory within its parent mount: {path}")
+            if live:
+                src_mid, dst_mid = _mount_identity(src), _mount_identity(dst)
             if any(compute_run().resolve().is_relative_to(p) for p in (src, dst)):
                 raise ComputeError("the compute runtime and migration lock must be outside both stores")
             if not _empty_compute_store(dst):
                 raise ComputeError(f"destination {dst} is not empty; move the existing store aside first")
-            if result["nosuid"]:
-                # A system container is one Linux machine: its setuid tools and nested user namespaces must work.
-                raise ComputeError(f"destination {dst} is on a filesystem mounted nosuid; guest setuid tools (sudo, "
-                                   "newuidmap) and nested containers would stop working there. Choose a store "
-                                   "without nosuid, such as the root disk")
-            empty_src = _empty_compute_store(src)
+            dst_mi = storage_mod.mountinfo_for(dst)
+            if dst_mi is not None:
+                if dst_mi.get("fstype", "") in storage_mod.NON_POSIX_COMPUTE_FS:
+                    raise ComputeError(f"destination {dst} is on non-POSIX filesystem {dst_mi['fstype']!r}; "
+                                       "compute containers require a Linux POSIX filesystem")
+                if "nosuid" in dst_mi.get("super_opts", "").split(","):
+                    raise ComputeError(f"destination {dst} is on a filesystem mounted nosuid at superblock level; "
+                                       "choose a POSIX store whose podman/ directory can drop nosuid")
+            empty_src = _empty_compute_store(src, allow_podman_mount=True)
             records = _migration_records(src, jobs_live=True)
             names = set(records["vms"]) | {p.name.removeprefix("vm-") for p in compute_run().glob("vm-*")
                                             if NAME_RE.fullmatch(p.name.removeprefix("vm-"))}
@@ -1213,12 +1255,7 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
 
             if not empty_src:
                 phase = "phase 1 (stage and verify)"
-                used = int(_migration_command("du", "-sxB1", "--", str(src)).split()[0])
-                free = os.statvfs(dst.parent)
-                available, required = free.f_bavail * free.f_frsize, used + max(64 << 20, used // 10)
-                if available < required:
-                    raise ComputeError(f"not enough space at {dst.parent}: {available / (1 << 30):.2f} GiB free, "
-                                       f"{required / (1 << 30):.2f} GiB required including safety margin")
+                _require_migration_space(src, dst.parent)
                 stage = Path(tempfile.mkdtemp(prefix=f".locachy-compute-migrate.{os.getpid()}.", dir=dst.parent))
                 if live:
                     # Keep tree/ and podman-images/ root-only (0700) while letting the
@@ -1239,8 +1276,9 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                         _migrate_root("export", cid, roots / name, src_root)
 
             phase = "phase 2 (publish and verify)"
-            if live and (_configured_store(current).resolve() != src or _configured_store(new_value).resolve() != dst):
-                raise ComputeError("a managed compute volume changed during staging")
+            if live and (_configured_store(current).resolve() != src or _configured_store(new_value).resolve() != dst
+                         or _mount_identity(src) != src_mid or _mount_identity(dst) != dst_mid):
+                raise ComputeError("a managed compute volume or its mount changed during staging")
             if not _empty_compute_store(dst):
                 raise ComputeError(f"destination {dst} is no longer empty")
             if not empty_src:
@@ -1251,16 +1289,25 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                         raise ComputeError(f"destination {dst} changed before publication")
                 _publish_migration_dir(tree, dst)
                 published = True
+            elif not dst.exists():
+                dst.mkdir(mode=0o755)
+                published = True
+            if live:
+                podman_mounted = _ensure_podman_store_mount(dst_root, refresh_namespace=False)
+            if not empty_src:
                 for overlay in overlays:
                     _migration_command(*_operator_argv(vm=True), "qemu-img", "check", str(dst / overlay))
                 if have_podman:
-                    podman_used = True
                     token = _MIGRATION_BASE.set(src)
                     try:
                         if live:
                             _ensure_operator_subids()
                     finally:
                         _MIGRATION_BASE.reset(token)
+                    # Drop the source pause mount namespace before reusing the runtime directory.
+                    if live and _podman_pause_pid() is not None:
+                        _podman("system", "migrate", podman_root=src_root)
+                    podman_used = True
                     _clear_podman_runroot()
                     for image in ids:
                         with (images / f"{image}.tar").open("rb") as archive:
@@ -1279,9 +1326,6 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                     finally:
                         _MIGRATION_BASE.reset(token)
                     _podman("system", "check", podman_root=dst_root, timeout=DOWNLOAD_MAX_SECONDS)
-            elif not dst.exists():
-                dst.mkdir(mode=0o755)
-                published = True
             _migration_command("sync", "-f", str(dst))
             phase = "phase 2 (switch configuration)"
             if rc_update is None:
@@ -1291,6 +1335,8 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                         raise ComputeError("destination volume changed before switching configuration")
                     if read_rc_conf().get("compute_storage", "") != expected:
                         raise ComputeError("compute_storage changed concurrently; retry with the current setting")
+                    if live and _mount_identity(dst) != dst_mid:
+                        raise ComputeError("destination mount changed before switching configuration")
                     config_mod.update(rc, {"compute_storage": new_value}, expected=snapshot)
                     switched = True
                 except config_mod.ConflictError as exc:
@@ -1323,11 +1369,40 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                         left = f"; remove the temporary staging {stage} ({err})"
                 raise ComputeError(f"compute storage switched to {dst}; the previous store {src} is kept as the "
                                    f"rollback copy, but finishing was interrupted: {exc}{left}") from exc
+            if live and (stage is not None or published or podman_mounted):
+                try:
+                    if _mount_identity(dst) != dst_mid:
+                        raise ComputeError(f"destination mount changed: {dst}")
+                except (ComputeError, OSError, storage_mod.StorageError) as err:
+                    # These paths now may refer to somebody else's files or mounts.
+                    left = f"; staging may remain at {stage} on the original mount" if stage is not None else ""
+                    raise ComputeError(f"compute storage migration {phase}: {exc}; "
+                                       f"rollback deferred: {err}{left}") from exc
             cleanup_errors, notes = [], []
             failed = dst.with_name(f"{dst.name}.failed-{time.time_ns()}") if published and not empty_src else None
+            if podman_used and live:
+                try:
+                    if _podman_pause_pid() is not None:
+                        _podman("system", "migrate", podman_root=dst_root)
+                except (ComputeError, OSError) as err:
+                    podman_used = False  # keep the runtime record for the namespace that could not be stopped
+                    cleanup_errors.append(f"could not release destination Podman namespace: {err}")
+            if podman_mounted or (published and live and storage_mod.is_mountpoint(dst_root)):
+                try:
+                    storage_mod.unmount_podman_suid_mount(dst_root)
+                except (storage_mod.StorageError, OSError) as err:
+                    cleanup_errors.append(f"could not unmount {dst_root}: {err}")
+            if not cleanup_errors and published and empty_src and live:
+                try:
+                    if dst_root.is_dir():
+                        dst_root.rmdir()
+                except OSError as err:
+                    cleanup_errors.append(str(err))
+            can_move = not cleanup_errors
             for enabled, action in (
-                (published, lambda: _publish_migration_dir(dst, failed) if failed is not None else dst.rmdir()),
-                (saved_dst, lambda: _publish_migration_dir(stage / "empty-dst", dst)),
+                (published and can_move, lambda: (_publish_migration_dir(dst, failed) if failed is not None
+                                                  else dst.rmdir())),
+                (saved_dst and can_move, lambda: _publish_migration_dir(stage / "empty-dst", dst)),
                 (podman_used, _clear_podman_runroot),
             ):
                 if enabled:
@@ -1344,13 +1419,25 @@ def migrate_storage(target, *, stop_envs=False, src_override=None, dst_override=
                 notes.append(f"incomplete destination kept at {failed}")
             if cleanup_errors:
                 notes.append(f"rollback cleanup failed: {'; '.join(cleanup_errors)}")
+                if saved_dst and (saved := stage / "empty-dst").exists():
+                    notes.append(f"previous destination directory kept at {saved}")
             raise ComputeError(f"compute storage migration {phase}: {exc}" + "".join(f"; {note}" for note in notes)) from exc
+        if live:
+            try:
+                storage_mod.unmount_podman_suid_mount(src_root)
+            except (storage_mod.StorageError, OSError) as exc:
+                _print_notes([f"storage switched but {src_root} could not be unmounted: {exc}"])
         if stage is not None:
             try:
                 shutil.rmtree(stage)
             except OSError as exc:
                 _print_notes([f"storage switched but temporary staging {stage} could not be removed: {exc}"])
-        result.update(changed=True, rollback_kept=not empty_src, migrated_envs=sorted(records["envs"]),
+        try:
+            nosuid = _podman_store_has_nosuid(dst)
+        except (ComputeError, OSError, storage_mod.StorageError) as exc:
+            _print_notes([f"storage switched but could not check nosuid on {dst}: {exc}"])
+            nosuid = None
+        result.update(changed=True, nosuid=nosuid, rollback_kept=not empty_src, migrated_envs=sorted(records["envs"]),
                       migrated_images=ids or sorted(records["images"]), migrated_vms=sorted(records["vms"]))
         return result
 
@@ -1511,7 +1598,7 @@ def node_status() -> dict:
         storage_error = str(exc)
     if base is not None:
         try:
-            storage_nosuid = storage_mod.path_has_nosuid(base)
+            storage_nosuid = _podman_store_has_nosuid(base)
         except (ComputeError, OSError, storage_mod.StorageError) as exc:
             storage_error = "; ".join(filter(None, (storage_error, f"nosuid check failed: {exc}")))
 
@@ -3750,7 +3837,8 @@ def _prepare_instance(name: str, opts: LaunchOverrides) -> tuple[dict, list[str]
     launch = {"env": name, "image": image, "podman_image": image_id, "gpu": gpu, "gpu_devices": cdi, "net": net,
               "mounts": mounts,
               "rw_mounts": [m["host"] for m in mounts if m["mode"] == "rw"],
-              "raw_rw_mounts": [m["host"] for m in raw_mounts if m["mode"] == "rw"], "fingerprint": fingerprint}
+              "raw_rw_mounts": [m["host"] for m in raw_mounts if m["mode"] == "rw"], "fingerprint": fingerprint,
+              "security_opts": list(_INSTANCE_SECURITY_OPTS)}
     launch["net_prefix"] = prefix
     return launch, args, raw_mounts, [m["host"] for m in volumes if m["mode"] == "rw"]
 
@@ -3767,6 +3855,7 @@ def _print_notes(notes: list[str]) -> None:
 INSTANCE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Env settings that change the instance itself: they apply when it starts.
 _INSTANCE_KEYS = ("gpu", "net", "mounts", "volumes", "devices", "memory_max", "cpu_max", "init")
+_INSTANCE_SECURITY_OPTS = ("no-new-privileges=false", "unmask=/proc/*", "seccomp=unconfined")
 _PODMAN_LABEL = "org.locachy.compute.instance"
 _PODMAN_STOP_SECONDS = 10
 
@@ -3779,6 +3868,103 @@ def _stage_env() -> dict[str, str]:
 def _instances_dir() -> Path:
     """Instance records and launcher logs: the run directory, gone after a reboot."""
     return compute_run() / "envs"
+
+
+def _podman_pause_pid() -> int | None:
+    """Read the live operator's Podman pause PID without following runtime symlinks."""
+    try:
+        with ExitStack() as opened:
+            fd = os.open(_instances_dir(), _DIR_FLAGS)
+            opened.callback(os.close, fd)
+            for part in ("podman", "libpod", "tmp"):
+                fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
+                opened.callback(os.close, fd)
+            fd = os.open("pause.pid", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            opened.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or (pid := _read_lock_holder_pid(fd)) is None:
+                return None
+        proc = f"/proc/{pid}"
+        if Path(proc).exists() and (not _is_real_host_root() or os.stat(proc).st_uid == _operator()[0]):
+            return pid
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ESRCH, errno.ENOTDIR, errno.EACCES, errno.ELOOP):
+            raise
+    return None
+
+
+def _podman_pause_has_nosuid(root: Path) -> bool:
+    if (pid := _podman_pause_pid()) is None:
+        return False
+    try:
+        return storage_mod.path_has_nosuid(root, mountinfo=f"/proc/{pid}/mountinfo", strict=True)
+    except storage_mod.StorageError:
+        if not Path(f"/proc/{pid}").exists():
+            return False
+        raise
+
+
+def _podman_store_has_nosuid(base: Path) -> bool:
+    root = base / "podman"
+    if not root.is_dir():
+        return storage_mod.path_has_nosuid(base)
+    return storage_mod.path_has_nosuid(root) or _podman_pause_has_nosuid(root)
+
+
+def _ensure_podman_store_mount(podman_root: Path | None = None, *, refresh_namespace: bool = True) -> bool:
+    """Enable guest set-ID in the private graphroot and refresh an idle Podman namespace."""
+    if os.environ.get("LOCACHY_COMPUTE_USERNS") == "root":
+        return False
+    host_root = _is_real_host_root()
+    if not host_root and (podman_root is not None or not refresh_namespace):
+        return False
+    current = _MIGRATION_LOCK.get()
+    # An instance start already holds the shared migration lock and the store
+    # lock, in that order. Never upgrade; other starts reserve under the same
+    # store lock before launching, so an in-flight start also makes us busy.
+    try:
+        with _migration_guard(exclusive=current is None or current.fd < 0) as guard:
+            root = compute_base() / "podman" if podman_root is None else podman_root
+            try:
+                changed = False
+                if host_root:
+                    owner = _operator()
+                    if podman_root is None:
+                        os.close(_open_store_kind("podman", root.parent))
+                    else:
+                        _ensure_public_dir(root, 0o700, owner=owner)
+                    changed = storage_mod.ensure_podman_suid_mount(root, owner_uid=owner[0])
+                    if not refresh_namespace:
+                        return changed
+                elif not root.is_dir() or storage_mod.path_has_nosuid(root):
+                    return False  # The operator cannot fix host mounts.
+                stale_pause = _podman_pause_has_nosuid(root)
+            except storage_mod.StorageError as exc:
+                if host_root:
+                    raise ComputeError(str(exc)) from exc
+                _print_notes([f"could not check the Podman mount namespace: {exc}"])
+                return False
+            if not (changed or stale_pause):
+                return False
+            if not _compute_is_idle():
+                if stale_pause:
+                    _print_notes(["stop any running compute envs once so Podman's mount namespace can pick up "
+                                  "the set-ID-enabled store mount on the next start"])
+            elif not host_root or (
+                (_podman_pause_pid() is not None or (root.is_dir() and any(root.iterdir())))
+                and (_instances_dir() / "podman").is_dir()
+            ):
+                try:
+                    _podman("system", "migrate", podman_root=root)
+                except (ComputeError, OSError) as exc:
+                    if host_root and guard.exclusive:
+                        raise
+                    _print_notes([f"could not refresh the Podman mount namespace: {exc}"])
+            return changed
+    except _MigrationBusy as exc:
+        if podman_root is not None:
+            raise
+        _print_notes([f"Podman mount setup deferred: {exc}"])
+        return False
 
 
 def _instances_dir_ready() -> Path:
@@ -3856,6 +4042,14 @@ def _podman_name(name: str) -> str:
     return f"locachy-compute-{validate_name(name, 'env name')}"
 
 
+def _podman_recreate_tmp(name: str) -> str:
+    return f"{_podman_name(name)}-recreate-tmp"
+
+
+def _podman_recreate_backup(name: str) -> str:
+    return f"{_podman_name(name)}-recreate-backup"
+
+
 def _instance_cgroup(name: str) -> Path:
     return cgroup_root() / f"env-{validate_name(name, 'env name')}" / "podman"
 
@@ -3898,18 +4092,21 @@ def _delegate_instance(name: str) -> None:
 
 
 @_store_operation
-def _podman_inspect(name: str, *, deadline: float | None = None) -> dict | None:
+def _podman_inspect(name: str, *, deadline: float | None = None, target: str | None = None) -> dict | None:
     graphroot = compute_base() / "podman"
     if not graphroot.exists():
         return None
-    target = _podman_name(name)
+    recovery = target is not None
+    target = _podman_name(name) if target is None else target
     explicit_root = {"podman_root": graphroot} if _MIGRATION_BASE.get() is not None else {}
     if _podman("container", "exists", target, missing=True, timeout=_remaining(deadline, 8), **explicit_root) is None:
         return None
     try:
         item, = json.loads(_podman("container", "inspect", target, timeout=_remaining(deadline, 8), **explicit_root))
         labels = item["Config"]["Labels"]
-        if item["Name"].lstrip("/") != target or labels.get(_PODMAN_LABEL) != name:
+        if item["Name"].lstrip("/") != target or (labels or {}).get(_PODMAN_LABEL) != name:
+            if recovery:
+                return None  # The suffix can also be part of another valid env name.
             raise ComputeError(f"refusing to manage non-LOCachy Podman container {target}")
         item["locachy"] = json.loads(labels[f"{_PODMAN_LABEL}.config"])
         if item["locachy"]["env"] != name or not re.fullmatch(r"[a-f0-9]{64}", item["Id"]):
@@ -4035,8 +4232,7 @@ def _instance_create_args(name: str, target: str, launch: dict, parent: str, arg
         "--label", f"{_PODMAN_LABEL}.config={json.dumps(launch, separators=(',', ':'))}",
         "--cgroup-parent", parent, "--cgroups=enabled", "--cgroupns=private", "--restart=no",
         "--userns=host", "--pid=private", "--ipc=private", "--uts=private",
-        "--security-opt=no-new-privileges=false", "--security-opt=unmask=/proc/*",
-        "--security-opt=seccomp=unconfined",
+        *(f"--security-opt={opt}" for opt in _INSTANCE_SECURITY_OPTS),
         "--systemd=true", "--init=false", "--privileged=false", "--read-only=false", "--pids-limit=-1",
         "--log-driver=k8s-file", "--log-opt=max-size=10mb", *args,
     ]
@@ -4049,10 +4245,64 @@ def _instance_parent(name: str) -> str:
     return "/" + str(cg.relative_to(mount))
 
 
+def _container_security_opts(item: dict) -> list[str] | None:
+    if isinstance(opts := item["locachy"].get("security_opts"), list):
+        return list(opts)
+    cmd = (item.get("Config") or {}).get("CreateCommand")
+    if isinstance(cmd, list) and cmd:
+        return [arg.removeprefix("--security-opt=") for arg in cmd
+                if isinstance(arg, str) and arg.startswith("--security-opt=")]
+    return None
+
+
+def _recover_recreate_instance(name: str) -> None:
+    """Recover an interrupted swap under the env lock; never touch foreign containers."""
+    if backup := _podman_inspect(name, target=_podman_recreate_backup(name)):
+        if _podman_inspect(name) is None:
+            _podman("container", "rename", backup["Id"], _podman_name(name))
+            _print_notes([f"env {name}: recovered original Podman container from interrupted in-place update"])
+        else:
+            _podman("container", "rm", backup["Id"])
+            _print_notes([f"env {name}: cleaned up old backup container from completed in-place update"])
+    if tmp := _podman_inspect(name, target=_podman_recreate_tmp(name)):
+        _podman("container", "rm", "--ignore", tmp["Id"])
+
+
+def _recreate_instance_in_place(name: str, old: dict, launch: dict, parent: str,
+                                args: list[str], net_prefix: list[str]) -> str:
+    """Replace a stopped instance with matching settings under its env lock."""
+    target = _podman_name(name)
+    tmp_target, backup_target = _podman_recreate_tmp(name), _podman_recreate_backup(name)
+    _recover_recreate_instance(name)
+    for pending in (tmp_target, backup_target):
+        if _podman("container", "exists", pending, missing=True) is not None:
+            raise ComputeError(f"env {name}: in-place update needs the Podman name {pending}, but it is already in use")
+    try:
+        new_cid = _podman("create", *_instance_create_args(name, tmp_target, launch, parent, args), net_prefix=net_prefix)
+        if not SHA256_RE.fullmatch(new_cid or "") or new_cid.lower() == old["Id"].lower():
+            raise ComputeError(f"env {name}: Podman create did not return a new container ID: {new_cid!r}")
+        _migrate_root("sync", old["Id"], Path(new_cid), compute_base() / "podman")
+        _podman("container", "rename", old["Id"], backup_target)
+        _podman("container", "rename", new_cid, target)
+    except BaseException:
+        # A rename may have succeeded even if Podman was interrupted before replying.
+        try:
+            _recover_recreate_instance(name)
+        except (ComputeError, OSError) as exc:
+            _print_notes([f"env {name}: could not finish recovering the container swap: {exc}"])
+        raise
+    try:
+        _podman("container", "rm", old["Id"])
+    except (ComputeError, OSError) as exc:
+        _print_notes([f"env {name}: could not remove old Podman container {backup_target}: {exc}"])
+    _print_notes([f"env {name}: recreated Podman container in place for updated runtime policy (writable root preserved)"])
+    return new_cid
+
+
 def _instance_start(name: str, opts: LaunchOverrides) -> dict:
     """Keep the env lock through launch, the store lock only through the bind reservation."""
-    _refuse_if_running(name, "another instance cannot be started")
-    if _reserved_mounts(name):
+    pending = _reserved_mounts(name)
+    if pending and pending.get("preparing") is not True:
         raise ComputeError(f"env {name}: verify its last start with locachy-compute env stop {name} first")
     if (compute_run() / "stopping").exists():
         raise ComputeError("the compute service is stopping; new instances are refused")
@@ -4074,8 +4324,13 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
     with _store_lock():
         if (compute_run() / "stopping").exists():
             raise ComputeError("the compute service is stopping; new instances are refused")
+        _ensure_podman_store_mount()
+        _refuse_if_running(name, "another instance cannot be started")
         _check_writable_mounts(name, raw_mounts, volume_hosts=volume_hosts)
-        _atomic_write_json(reservation, {k: launch[k] for k in ("env", "rw_mounts", "raw_rw_mounts")}, 0o644)
+        reserved = {k: launch[k] for k in ("env", "rw_mounts", "raw_rw_mounts")}
+        # A crash before Podman start (including during a swap) can retry under
+        # the env lock. After start is attempted, require the usual stop check.
+        _atomic_write_json(reservation, {**reserved, "preparing": True}, 0o644)
     # Close the race with a shutdown marker written just after the lock check.
     keep_reservation = False
     try:
@@ -4088,6 +4343,7 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
         cg = _instance_cgroup(name)
         parent = _instance_parent(name)
         launch["cgroup_parent"] = parent
+        _recover_recreate_instance(name)
         old = _podman_inspect(name)
         if old is not None and any(old["locachy"].get(k) != launch[k] for k in ("fingerprint", "cgroup_parent")):
             raise ComputeError(f"env {name}: the existing Podman instance's startup configuration differs; "
@@ -4096,6 +4352,9 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
         if (compute_run() / "stopping").exists():
             raise ComputeError("the compute service is stopping; new instances are refused")
         target = old["Id"] if old is not None else _podman_name(name)
+        if old is not None and _container_security_opts(old) != list(_INSTANCE_SECURITY_OPTS):
+            target = _recreate_instance_in_place(name, old, launch, parent, args, net_prefix)
+        _atomic_write_json(reservation, reserved, 0o644)
         keep_reservation = True
         try:
             command = ["container", "start", target] if old is not None else [
@@ -5147,23 +5406,13 @@ _SUBID_MIN = 65536
 _SUBID_PREFERRED = 262144
 
 
-def _subid_ranges(path: str) -> list[tuple[str, int, int]]:
-    try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return []
-    rows = (line.strip().split(":") for line in lines)
-    return [(owner, int(start), int(count)) for owner, start, count in
-            (row for row in rows if len(row) == 3) if start.isdigit() and count.isdigit()]
-
-
 def _subid_range(path: str, uid: int) -> tuple[int, int] | None:
     """(first id, count) of the range unshare --map-auto maps whole."""
     try:
         name = pwd.getpwuid(uid).pw_name
     except KeyError:
         name = ""
-    return next(((start, count) for who, start, count in _subid_ranges(path)
+    return next(((start, count) for who, start, count in locachy_sys.subid_ranges(path)
                  if who in (name, str(uid))), None)
 
 
@@ -5305,7 +5554,7 @@ def _map_tree_fd(top: int, fresh: tuple[str, ...] = (), marker_dir: int | None =
 
 
 def _operator_subid_firsts(name: str, uid: int) -> tuple[dict, dict]:
-    ranges = {kind: _subid_ranges(f"/etc/sub{kind}") for kind in ("uid", "gid")}
+    ranges = {kind: locachy_sys.subid_ranges(f"/etc/sub{kind}") for kind in ("uid", "gid")}
     return ranges, {kind: next(((s, n) for who, s, n in rows if who in (name, str(uid))), None)
                     for kind, rows in ranges.items()}
 
@@ -5328,6 +5577,21 @@ def _ensure_operator_subids() -> None:
         _print_notes([f"keeping the current subordinate ID ranges for now: {exc}"])
 
 
+def _compute_is_idle() -> bool:
+    """Check running guests and start reservations without opening the Podman store."""
+    try:
+        instances = _instances_dir()
+        if any(instances.glob("*.mounts")) or any(_legacy_instance(p.stem) for p in instances.glob("*.json")
+                                                  if NAME_RE.fullmatch(p.stem)):
+            return False
+        root = cgroup_root()
+        return all(_cgroup_wait_empty(cg, 0) for cg in root.glob("env-*")) and not any(
+            _cgroup_pids(cg) for cg in root.glob("env-*/podman/libpod-*"))
+    except (ComputeError, OSError) as exc:
+        _print_notes([f"cannot confirm compute is idle: {exc}"])
+        return False
+
+
 def _change_operator_subids(name: str, uid: int) -> None:
     ranges, first = _operator_subid_firsts(name, uid)
     for kind, found in first.items():
@@ -5339,19 +5603,8 @@ def _change_operator_subids(name: str, uid: int) -> None:
     short = [(kind, *found) for kind, found in first.items() if found and found[1] < _SUBID_PREFERRED]
     extend = bool(short) and all(
         not any(s < start + _SUBID_PREFERRED and start + count < end for s, end in taken)
-        for _, start, count in short)
+        for _, start, count in short) and _compute_is_idle()
     runtime = _instances_dir() / "podman"
-    if extend:
-        try:
-            # Do not create or open a Podman store just to decide whether it is idle.
-            extend = all(_cgroup_wait_empty(cg, 0) for cg in cgroup_root().glob("env-*")) and not any(
-                _cgroup_pids(cg) for cg in cgroup_root().glob("env-*/podman/libpod-*"))
-            if extend and runtime.is_dir():
-                extend = not any(_legacy_instance(p.stem) or _instance_running(p.stem)
-                                 for p in _instances_dir().glob("*.mounts"))
-        except (ComputeError, OSError) as exc:
-            _print_notes([f"cannot confirm compute is idle; keeping subordinate ranges: {exc}"])
-            extend = False
     flags = [arg for kind, start, count in short for arg in
              (f"--del-sub{kind}s", f"{start}-{start + count - 1}",
               f"--add-sub{kind}s", f"{start}-{start + _SUBID_PREFERRED - 1}")] if extend else []
@@ -6958,12 +7211,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "repair-modes":
             if _is_real_host_root() and os.environ.get("LOCACHY_COMPUTE_USERNS") != "root":
                 _ensure_operator_subids()  # takes the exclusive store lock itself
+                _ensure_podman_store_mount()
             _normalize_store_modes()
             if _cgroup_direct():
                 _cgroup_controllers_enable()
             return 0
         if _is_real_host_root() and args.cmd in ("serve", "image", "env") and _is_mutating_cli(args):
             _ensure_operator_subids()  # takes the exclusive store lock itself, before the shared one below
+            _ensure_podman_store_mount()
             with _migration_guard():
                 _instances_dir_ready()
 

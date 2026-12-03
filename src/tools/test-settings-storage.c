@@ -384,6 +384,11 @@ int main(void)
      * scratch), refuses unmounted "scratch", and wraps from scratch to root disk. */
     selected = compute_index() + 3;
     fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t1\n";
+    load_compute_status();
+    item_text(compute_index() + 3, line, sizeof line);
+    assert(strstr(line, "Podman store nosuid"));
+    row_hint_text(compute_index() + 3, hint, sizeof hint);
+    assert(strstr(hint, "optional storage move") && strstr(hint, "repaired in place"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
     adjust(+1);
@@ -409,7 +414,9 @@ int main(void)
         "],\"available_disks\":[]}";
     jobs_double_ended = 1;
     storage_check();
-    assert(storage_job == 0 && compute_storage_cfg[0] == '\0' && nstorage_vols == 2);
+    item_text(compute_index() + 3, line, sizeof line);
+    assert(storage_job == 0 && compute_storage_cfg[0] == '\0' && nstorage_vols == 2 &&
+           !compute_snap.storage_nosuid && !strstr(line, "nosuid"));
     puts("PASS compute storage migration form skips data-only volumes, refuses unmounted target, and migrates to root disk");
 
     /* 5. Role cycling on volume row (shared -> data -> compute). */

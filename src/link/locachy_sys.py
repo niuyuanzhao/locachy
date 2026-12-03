@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import subprocess
@@ -99,6 +100,45 @@ def env_path(var: str, default: Union[str, os.PathLike[str]]) -> Path:
 def env_str(var: str, default: str) -> str:
     """Return string from environment override var, else default."""
     return os.environ.get(var, default)
+
+
+def subid_ranges(path: str | os.PathLike[str]) -> list[tuple[str, int, int]]:
+    """Read valid owner, start and count entries from a subordinate ID file."""
+    ranges = []
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return ranges
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split(":")
+        if len(fields) != 3 or not fields[0]:
+            continue
+        who, raw_start, raw_count = fields
+        if not all(field.isascii() and field.isdecimal() for field in (raw_start, raw_count)):
+            continue
+        try:
+            start, count = int(raw_start), int(raw_count)
+        except ValueError:
+            continue
+        if count > 0:
+            ranges.append((who, start, count))
+    return ranges
+
+
+def operator_subid_bounds(
+    uid: int, kind: str, *, path: str | os.PathLike[str] | None = None,
+) -> list[tuple[int, int]]:
+    """Return half-open subordinate ID intervals for this account name or UID."""
+    uid_text = str(uid)
+    try:
+        name = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        name = uid_text
+    return [(start, start + count) for who, start, count in subid_ranges(path or f"/etc/sub{kind}")
+            if who in (name, uid_text)]
 
 
 def machines_dir(root: Union[str, os.PathLike[str]] = "/") -> Path:

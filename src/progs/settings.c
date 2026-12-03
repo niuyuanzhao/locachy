@@ -8204,7 +8204,7 @@ static void fmt_toggle(char *line, size_t size, int ind, const char *lbl, int on
 
 static void fmt_choice(char *line, size_t size, int ind, const char *lbl, const char *val, const char *note)
 {
-    char buf[224];
+    char buf[320];
     snprintf(buf, sizeof buf, "< %s >%s", val, note ? note : "");
     fmt_row(line, size, ind, lbl, buf);
 }
@@ -8226,7 +8226,7 @@ static void fmt_mod(char *line, size_t size, int ind, const char *lbl, const cha
 
 static void item_text(int idx, char *line, size_t size)
 {
-    char bar[32], label[96], vbuf[160];
+    char bar[32], label[96], vbuf[256];
     int hw = num_hw_items(), i;
     line[0] = '\0';
     if (!in_ui_loop) {
@@ -8431,7 +8431,7 @@ static void item_text(int idx, char *line, size_t size)
             fmt_toggle(line, size, 1, _("Compute GPU passthrough"), compute_gpu, note);
         } else if (i == 3) {
             const char *svol = compute_storage_name();
-            const char *warning = compute_snap.storage_nosuid ? _(" [nosuid: no guest setuid/nested containers]") : "";
+            const char *warning = compute_snap.storage_nosuid ? _(" [Podman store nosuid]") : "";
             if (storage_job) snprintf(vbuf, sizeof vbuf, "%s", _("working..."));
             else if (!svol[0]) snprintf(vbuf, sizeof vbuf, "%s%s", _("root disk"), warning);
             else if (compute_snap.loaded && !compute_snap.storage_mounted)
@@ -9810,7 +9810,7 @@ static void row_hint_text(int idx, char *out, size_t size)
         { RG_NMTUI, 0, N_("Enter: set up Wi-Fi or wired connections in nmtui.") },
         { RG_BAT_PAGE, 0, N_("Enter: open battery curves, health and handoff history.") },
         { RG_PAIRED_DEVICES, 0, N_("Enter: list paired devices in a terminal (pair or revoke with locachy-pair).") },
-        { RG_COMPUTE, 3, N_("Enter or Left/Right: open storage migration   m: mount/unmount current volume") },
+        { RG_COMPUTE, 3, N_("Enter or Left/Right: optional storage move (Podman nosuid is repaired in place)   m: mount/unmount") },
         { RG_COMPUTE, 4, N_("Enter: open interactive Compute Node Manager (storage, envs, jobs, VMs, images, pairing).") },
         { RG_COMPUTE, 5, N_("Enter: view and copy generated OpenSSH client config for this compute node.") },
         { RG_WINMAINT, 2, N_("Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default).") },

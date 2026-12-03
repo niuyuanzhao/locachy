@@ -101,7 +101,7 @@ Settings exposes six rows under **Compute & VMs → Compute Node**, backed by `l
 1. **Compute service** — toggles `service_compute`, which sets up compute instances (see [Unprivileged containers](#unprivileged-containers)) and also serves the optional HTTPS API; while it is on, the row shows the port and the daemon's state (`port N, running` or `port N, daemon not running`, or `status unavailable` when `status` cannot be read).
 2. **Compute API over Thunderbolt** — toggles `compute_bind_tb` and runs `tb-sync`.
 3. **Compute GPU passthrough** — toggles `compute_gpu`, showing the number of CDI GPU devices `--gpu` passes (see [GPU](#gpu)).
-4. **Compute storage volume** — shows `root disk` or the active volume, its free space or `[UNMOUNTED]`, and whether the active store is mounted `nosuid`. Changing the volume opens a single [migration form](#migrate-compute-storage) instead of switching stores immediately. Press `m` to mount or unmount the selected volume.
+4. **Compute storage volume** — shows `root disk` or the active volume, its free space or `[UNMOUNTED]`, and whether the active Podman store still sees `nosuid`. Changing the volume opens a single [migration form](#migrate-compute-storage) instead of switching stores immediately. Press `m` to mount or unmount the selected volume.
 5. **Compute Node Manager** — its value summarizes the inventory. Inside the manager, if storage or the inventory cannot be read, the header says `Inventory unavailable: REASON` rather than showing zeroes. `Enter` opens a single page (no tabs; in order: the default working container, containers, images, micro-VMs and jobs, where the containers, images and micro-VMs lists each end with a `+` row that adds one, then the storage, client SSH config, pairing and API port rows) under a live status region of three lines: the API (with pairing and the host SSH command), the storage mount and free space, and the CDI GPU state with the inventory (`Inventory: N images, R/T envs, R/T jobs, R/T VMs`). The top status line says `Status unavailable (locachy-compute status failed)` when status cannot be read, `Paired: unknown (root required)` when peers cannot be counted, and `ON (daemon not running)` when the service is enabled but no daemon runs; `r` reads the status again. The default working container (`compute_default_env`) sits at the top: `Left`/`Right` on that row switches it when more than one container exists, and `p` on a container in the list makes it the default (marked `*`). Each container row shows its state (`RUNNING` or `stopped`), its connection count (unknown when not reported), image, GPU, network, memory limit, the instance's pid and start time, and its devices (`dev=`). On the default row or a container row, `Enter` opens a local maintenance shell (not SSH), `e` the Container Settings form (below), `t` the vendor-neutral GPU test (`locachy-compute gpu-test`: every CDI device node and mount checked inside the container), `s` starts a stopped instance; press it twice to stop a running one, which ends all guest sessions and processes, `x` (pressed twice) resets the container (discards its writable changes and keeps its image and volumes), and `Delete` (pressed twice) removes it. A container whose start at boot failed (see [Start at boot](#start-at-boot)) gets an extra row under its own: `Start at boot failed: REASON  (Enter: view and copy)`; `Enter` there opens the whole reason in a viewer where it can be selected and copied. When a reset, a removal or a save fails while the container runs (the tool refuses those changes then), a dialog titled `Container 'NAME' is running` shows the tool's message with **Stop, then reset** (or **Stop, then remove**, **Stop, then save**), **View / copy message** and **Cancel**: the first runs `env stop NAME`, which ends all guest sessions and processes, and then the change again; the second opens the message in a viewer where it can be selected and copied. New imports show `catalog-sha256` or `user-sha256` in the image list. Legacy records may show `unverified` or `not recorded`; they cannot be used to create or start a Podman instance. The built-in image downloader (the `+ Download or import a rootfs image...` row) lists the Simplestreams catalog (fetched with `locachy-compute image catalog --tsv`) in two levels, grouped by the catalog's own `os` names: first one row per OS, in the catalog's order, with its number of versions and, when its releases carry a version (see **Ordering and cache** under [Simplestreams catalog](#simplestreams-catalog)), its newest one, shown as `VERSION (TITLE)` when the title does not already start with the version; an OS whose releases carry no version shows only its count, with no claim about their age. These rows are followed by **Search all images** (every entry in one list, as before), **Refresh catalog**, **Download from custom HTTPS URL** and **Import from local image archive**; `Enter` on an OS lists only its versions, newest first, each with its release (led by its version where one is known), alias, size and build version, and `Esc` there goes back to the OS list. An entry whose catalog product is already imported is marked `(imported)`. Keys: typing filters by substring (OS names in the first level, every field in the others), `Up`/`Down` to move, `Enter` to open, download or import, `F5` or the **Refresh catalog** row to refresh the catalog at either level, `Esc` to clear the filter or go back. The downloader runs under the header `"Downloads over HTTPS; catalog images checked against index SHA-256 (custom images require a SHA-256)"` and never shows `"verified"` before a download; if the catalog cannot be fetched, the real error message is shown, custom URL and local import entries still work, and `F5` retries. The page also creates micro-VMs; on a micro-VM row `Enter` starts it or, when it runs, opens its shell, `s` stops it, `x` (twice) resets it, `Delete` (twice) removes a stopped one, and `a` exports it to Home. On a job row `Enter` opens its log. The host cannot cancel an individual active Podman command; use the guest’s process controls. Storage mount and unmount (`m`, or `Enter` on the storage row), the client SSH config viewer (`c`), client pairing (`locachy-pair`), and the HTTPS API port (`compute_port`: `Enter` asks for a port 1..65535, writes it, and refreshes the Thunderbolt firewall; the API serves on it from its next start) complete the page. Memory and CPU limit options in the container and micro-VM forms are generated from the host's RAM and CPU count (unlimited stays available for containers); the VM form accepts `256` to `1048576` MiB of memory and `1` to `256` vCPUs, and warns when a value is above the host's hardware.
 6. **Client SSH config** — `Enter` on the row (or `c` in the manager) opens a scrollable viewer for host and VM entries from `locachy-compute ssh-config`; `Ctrl+C` or the **Copy** button copies it, or the selected part, to the clipboard. When `locachy-compute ssh-config` fails (for example, when `compute_storage` is unmounted and VM records cannot be listed), the notice line shows the error from its stderr, no viewer opens, and no made-up config is ever displayed.
 
@@ -228,8 +228,15 @@ override; such an archive gets no `guest_init`. A tarball that merely contains
 a shell is not necessarily bootable.
 
 A normal stop and start preserve the writable root; reset and removal discard
-it. Old launcher roots and data are not migrated. Import a checked archive
-under a new image name and create a new environment to replace an old one.
+it. If LOCachy changes the container runtime security policy (for example,
+`/proc/*` masking or seccomp), the next start of a stopped container applies the
+new policy in place, provided its `env.json` startup fingerprint still matches.
+`locachy-compute` recreates the Podman container in the same store, copies its
+writable root and verifies the copy with SHA-256, atomically swaps the container
+name, then starts it. No reset or storage migration is needed.
+
+Old launcher roots and data are not migrated. Import a checked archive under a
+new image name and create a new environment to replace an old launcher environment.
 
 Start and stop the instance with `locachy-compute env start NAME` and
 `locachy-compute env stop NAME`. A stop affects the whole instance, including
@@ -242,8 +249,8 @@ Memory (`--memory`) and CPU (`--cpu`) limits cover the whole instance. CPU can
 be specified in cores (for example `2` or `1.5`) or with a cgroup v2 `cpu.max`
 `QUOTA PERIOD` pair in microseconds. A configured limit that cannot be applied
 is an error. Changes to instance settings can be saved only while stopped. If
-the saved settings would change an existing Podman instance's startup
-configuration, the next start fails without replacing its writable root. Restore
+changes to `env.json` cause a startup fingerprint mismatch, the next start is
+refused without recreating the container or changing its writable root. Restore
 the previous settings, or back up guest data and explicitly run
 `locachy-compute env reset NAME` before starting with the new settings. The
 working directory applies to local commands, not guest SSH logins, which follow
@@ -353,10 +360,29 @@ through its own setuid tools. The host service prepares the runtime directory
 and delegates the instance cgroup; Podman manages files in its own image and
 container storage. The service does not use privileged or rootful Podman or
 a host `sudo` rule for logins. LOCachy does not force `nosuid` on the guest
-rootfs or `no_new_privs` on the whole guest. Guest setuid helpers such as `sudo`
-and `newuidmap`, and rootless containers running inside the guest, require a
-[compute store](#migrate-compute-storage) on a filesystem without `nosuid`.
-They also depend on the guest image, ID mappings, and kernel support.
+rootfs or `no_new_privs` on the whole guest.
+
+Guest setuid helpers such as `sudo` and `newuidmap`, and rootless containers
+running inside the guest, work in place on the root disk or a POSIX Linux volume
+(`btrfs`, `ext4`, `xfs`), subject to the guest image, ID mappings, and kernel
+support. No storage migration is needed. Managed secondary mounts at
+`/srv/storage/<name>` and their `~/Drives/<name>` projections stay `nosuid,nodev`.
+On such a secondary volume, LOCachy makes only `<base>/podman` a
+[private bind mount onto itself](STORAGE.md#mount-options) with `nodev` but
+without `nosuid`. Before clearing `nosuid`, LOCachy walks every path component
+without following symlinks, verifies the directory is `0700` owned by the
+operator, and scans the tree to refuse nested mounts, host-root or foreign
+setuid/setgid files outside the operator's ID ranges, and host-namespace file
+capabilities (allowing only VFS revision-3 capabilities scoped to the operator).
+The rest of the volume (`data/`, `vms/`, `jobs/`, and other user files) remains
+`nosuid,nodev`.
+
+If the operator's Podman mount namespace was already live before the mount
+changed, stop its running containers once so Podman can refresh that namespace
+with `podman system migrate`. This refresh does not move the store. Settings
+and `locachy-compute status` report whether the active Podman store still sees
+`nosuid`, checking its live namespace when present (`storage.nosuid` in JSON,
+`storage_nosuid` in TSV).
 
 System containers launch with `--security-opt=unmask=/proc/*` and
 `--security-opt=seccomp=unconfined` so nested user, UTS, and PID namespaces
@@ -411,19 +437,19 @@ configured volume is unmounted, LOCachy reports an error rather than falling
 back to the root disk. `locachy-compute storage [--json]` and the optional
 API's `GET /v1/health` (`storage_volume`, `compute_base`) report the active store.
 
-Managed secondary volumes stay mounted `nosuid,nodev`. A secondary volume can
-provide more space, but guest setuid helpers (`sudo`, `newuidmap`) and nested
-rootless containers need a store without `nosuid`, such as the root-disk store
-when its filesystem is mounted without that option. Migration therefore refuses
-a destination mounted `nosuid`. Settings reports whether
-the active store is mounted `nosuid`, as does `locachy-compute status`
-(`storage.nosuid` in JSON, `storage_nosuid` in TSV).
+Migration is optional: use it to move the store to another disk or volume, for
+example to gain space or before detaching a volume. It is not needed to fix
+`nosuid` on a managed Linux volume or to apply a container runtime policy update.
+You can move in either direction between the root disk and any mounted POSIX
+Linux `compute` or `shared` volume. Non-POSIX filesystems (`vfat`, `exfat`,
+`ntfs`) and filesystems with superblock-level `nosuid` are refused; a managed
+volume's per-mount `nosuid` does not prevent migration.
 
 Changing the store in **Settings → Compute & VMs → Compute Node → Compute storage volume**
 opens one migration form showing the current and target stores, whether the
-current store is mounted `nosuid`, and any running containers and VMs. You can
-let the migration stop running containers cleanly; running VMs must be shut
-down cleanly before migration. The command-line equivalents are:
+active Podman store still sees `nosuid`, and any running containers and VMs.
+You can let the migration stop running containers cleanly; running VMs must be
+shut down cleanly before migration. The command-line equivalents are:
 
 ```sh
 locachy-storage set-compute-storage <name|none> [--stop-envs]
@@ -438,20 +464,23 @@ QEMU record, its cgroup or its `vm.lock` says so. Containers are recreated from
 `env set` or the container is reset.
 
 The destination store must be empty: migration never overwrites or merges an
-existing store. It copies the non-Podman trees, preserving numeric owners and
-groups, permission modes, extended attributes, ACLs, sparse files, and hard
-links, and verifies the copied files with SHA-256. In the new copy it rewrites
-managed `<base>/data` paths and every VM overlay and backing-file path in the
-chain that points into the old store, leaving
-external mounts untouched. It exports and loads Podman images, recreates
-stopped containers in the destination Podman graphroot, syncs and verifies
-each container's writable root, and runs `podman system check`.
+existing store. It sets up the private `<dst>/podman` bind mount where needed,
+copies the non-Podman trees, preserving numeric owners and groups, permission
+modes, extended attributes, ACLs, sparse files, and hard links, and verifies the
+copied files with SHA-256. In the new copy it rewrites managed `<base>/data`
+paths and every VM overlay and backing-file path in the chain that points into
+the old store, leaving external mounts untouched. It exports and loads Podman
+images, recreates stopped containers in the destination Podman graphroot, syncs
+and verifies each container's writable root, and runs `podman system check`.
 
-Only after all checks pass does migration switch `rc.conf` atomically. The old
-store directory stays intact as a rollback copy and is never auto-deleted.
-A failure before the switch moves the incomplete destination aside as
-`<dir>.failed-<time>`; an interruption after the switch keeps the new store
-selected and says so. `locachy-storage umount` waits for the switch to finish, and
+Only after all checks pass does migration switch `rc.conf` atomically. It then
+unmounts the old `<src>/podman` bind mount, if present, so the old volume can be
+unmounted. The old store directory stays intact as a rollback copy and is never
+auto-deleted. On rollback before the switch, migration unmounts any destination
+bind mount and moves the incomplete store aside as `<dir>.failed-<time>`.
+An interruption after the switch keeps the new store selected and says so.
+`locachy-storage umount` waits for the switch to finish, refuses while containers
+are still running, and unmounts `<base>/podman` before the volume itself.
 `locachy-storage remove` refuses to detach or wipe the active volume on a
 running system; migrate the store elsewhere first.
 

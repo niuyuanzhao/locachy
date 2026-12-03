@@ -1177,21 +1177,15 @@ PY
                 # libraries inside this target root. Using pacman -T over
                 # local/*/desc checks full dependency and soname closure without
                 # choking on non-package marker files such as CACHY_UPDATE_NOTICE.
-                python3 -I - "$root" <<'PY' || die "co-installed target packages have unsatisfied dependencies"
+                python3 -IB - "$root" "$test_source/link" <<'PY' || die "co-installed target packages have unsatisfied dependencies"
 import glob, os, re, subprocess, sys
-root = sys.argv[1]
-deps = set()
-for desc in glob.glob(os.path.join(root, 'var/lib/pacman/local/*/desc')):
-    with open(desc, encoding='utf-8', errors='replace') as f:
-        lines = f.read().splitlines()
-    if '%DEPENDS%' not in lines:
-        continue
-    for line in lines[lines.index('%DEPENDS%') + 1:]:
-        if not line or line.startswith('%'):
-            break
-        dep = line.strip()
-        if dep and re.split(r'[<>=]', dep, maxsplit=1)[0] != 'initramfs':
-            deps.add(dep)
+root, helper_dir = sys.argv[1:]
+sys.path.insert(0, helper_dir)
+from locachy_stack import parse_desc_file
+
+deps = {dep for desc in glob.glob(os.path.join(root, 'var/lib/pacman/local/*/desc'))
+        for line in parse_desc_file(desc).get('DEPENDS', ())
+        if (dep := line.strip()) and re.split(r'[<>=]', dep, maxsplit=1)[0] != 'initramfs'}
 if deps:
     p = subprocess.run(['chroot', root, 'pacman', '-T', *sorted(deps)], capture_output=True, text=True)
     if p.returncode != 0:
@@ -1208,11 +1202,16 @@ PY
                     mkdir -p "$run/gate/$name"
                     chroot "$root" pacman -Qi "$name" >"$run/gate/$name/runner.log" 2>&1 ||
                         die "$name: prepared AUR package is not installed in target root"
-                    if ! python3 -I - "$root" "$name" "$run/sealed/builds.json" >>"$run/gate/$name/runner.log" 2>&1 <<'PY'
-import glob, json, os, re, struct, subprocess, sys
+                    if ! python3 -IB - "$root" "$name" "$run/sealed/builds.json" "$test_source/link" >>"$run/gate/$name/runner.log" 2>&1 <<'PY'
+import json, os, re, struct, subprocess, sys
 
-root, pkg, builds_path = sys.argv[1:4]
+root, pkg, builds_path, helper_dir = sys.argv[1:]
+sys.path.insert(0, helper_dir)
+from locachy_stack import parse_desc_file
+
 root_real = os.path.realpath(root)
+host_root = os.environ.get('LOCACHY_ELF_CHECK_HOST_ROOT', '/')
+host_root_real = os.path.realpath(host_root)
 english = dict(os.environ, LC_ALL='C')
 pkg_names = [pkg]
 if os.path.isfile(builds_path):
@@ -1224,8 +1223,8 @@ if os.path.isfile(builds_path):
 
 host_arch = os.uname().machine
 
-def in_root(path):
-    return os.path.commonpath([root_real, os.path.realpath(path)]) == root_real
+def in_root(base_real, path):
+    return os.path.commonpath([base_real, os.path.realpath(path)]) == base_real
 
 
 def elf_info(host_path):
@@ -1266,7 +1265,11 @@ def elf_info(host_path):
                 return ei_class, e_machine, e_type, True
     return ei_class, e_machine, e_type, False
 
-def resolve_cmd(ei_class, e_machine, guest_path):
+def root_cmd(base_root, *args):
+    return list(args) if os.path.realpath(base_root) == '/' else ['chroot', base_root, *args]
+
+
+def resolve_cmd(base_root, ei_class, e_machine, guest_path):
     loaders = {
         'x86_64': {(2, 62): 'ld-linux-x86-64.so.2', (1, 3): 'ld-linux.so.2'},
         'aarch64': {(2, 183): 'ld-linux-aarch64.so.1'},
@@ -1276,51 +1279,130 @@ def resolve_cmd(ei_class, e_machine, guest_path):
         if loader is None:
             return None
         loader = '/usr/lib/' + loader
-        if os.path.exists(os.path.join(root, loader.lstrip('/'))):
-            return ['chroot', root, loader, '--list', guest_path]
+        if os.path.exists(os.path.join(base_root, loader.lstrip('/'))):
+            return root_cmd(base_root, loader, '--list', guest_path)
         if ei_class == 1:
             return None
-    return ['chroot', root, 'ldd', guest_path]
+    return root_cmd(base_root, 'ldd', guest_path)
 
 
-def library_dirs():
-    dirs = {'/lib', '/lib64', '/usr/lib', '/usr/lib32', '/usr/lib64'}
-    pending = ['/etc/ld.so.conf', '/etc/ld.so.conf.d/*.conf']
-    seen = set()
-    while pending:
-        paths = [root_real]
-        # Check each component before globbing below it, including symlinked directories.
-        pattern = os.path.normpath('/' + pending.pop().lstrip('/'))
-        for part in pattern.lstrip('/').split('/'):
-            paths = [path for parent in paths for path in glob.iglob(os.path.join(glob.escape(parent), part))
-                     if in_root(path)]
-        for path in paths:
-            real = os.path.realpath(path)
-            if real in seen or not os.path.isfile(real):
-                continue
-            seen.add(real)
-            with open(real, encoding='utf-8', errors='surrogateescape') as conf:
-                for raw in conf:
-                    line = raw.partition('#')[0].strip()
-                    fields = line.split()
-                    if fields and fields[0] == 'include':
-                        guest_dir = '/' + os.path.relpath(os.path.dirname(path), root_real)
-                        pending.extend(os.path.join(guest_dir, pattern) for pattern in fields[1:])
-                    elif line.startswith('/'):
-                        dirs.add(os.path.normpath('/' + line.partition('=')[0].rstrip().lstrip('/')))
-    return dirs
+trace_entry = re.compile(r'(?:\S+\s+=>\s+)?(?:/[^:]*|\S+)\s+\(0x[0-9a-fA-F]+\)')
+resolved_entry = re.compile(r'(\S+)\s+=>\s+/[^:]*\s+\(0x[0-9a-fA-F]+\)')
+missing_entry = re.compile(r'(\S+)\s+=>\s+not found')
+missing_error = re.compile(r'.*error while loading shared libraries: ([^:\s]+): '
+                           r'cannot open shared object file: No such file or directory')
 
 
-def cached_sonames(cmd, *, allow_failure=False):
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, env=english)
-    except FileNotFoundError:
-        return set()
-    if result.returncode:
-        if allow_failure:
-            return set()
-        raise RuntimeError(f'cannot read pre-update linker cache: {result.stderr.strip() or result.returncode}')
+def parse_loader_output(result):
+    details, missing_names, resolved = [], set(), set()
+    only_missing = True
+    for line in (result.stdout + '\n' + result.stderr).splitlines():
+        line = line.strip()
+        if not line or line.startswith('ldd: warning: you do not have execution permission for '):
+            continue
+        if trace_entry.fullmatch(line):
+            if match := resolved_entry.fullmatch(line):
+                resolved.add(match[1])
+            continue
+        details.append(line)
+        match = missing_entry.fullmatch(line) or missing_error.fullmatch(line)
+        if match:
+            missing_names.add(match[1])
+        else:
+            only_missing = False
+    return details, missing_names, only_missing and bool(missing_names), resolved
+
+
+def read_dynamic(base_root, guest_path):
+    result = subprocess.run(root_cmd(base_root, 'readelf', '-d', guest_path),
+                            capture_output=True, text=True, env=english)
+    if result.returncode or result.stderr:
+        raise RuntimeError(result.stderr.strip() or f'readelf exited {result.returncode}')
+    needed = set(re.findall(r'Shared library: \[([^\n]+)\]', result.stdout))
+    soname = re.search(r'Library soname: \[([^\n]+)\]', result.stdout)
+    return needed, soname[1] if soname else None
+
+
+def cached_sonames(base_root):
+    result = subprocess.run(root_cmd(base_root, 'ldconfig', '-p'), capture_output=True, text=True, env=english)
+    if result.returncode or result.stderr:
+        raise RuntimeError(f'cannot read linker cache for {base_root}: {result.stderr.strip() or result.returncode}')
     return set(re.findall(r'^\s*(\S+)\s+\([^\n]*\)\s+=>\s+', result.stdout, re.M))
+
+
+def available_sonames(base_real, path, names, cache):
+    return cache | {name for name in names if name == os.path.basename(name)
+                    if in_root(base_real, sibling := os.path.join(os.path.dirname(path), name))
+                    and os.path.isfile(sibling)}
+
+
+def host_elf_state(guest_path, ei_class, e_machine, host_sonames) -> tuple[set[str], set[str]]:
+    host_live = os.path.join(host_root, guest_path.lstrip('/'))
+    if not in_root(host_root_real, host_live) or elf_info(host_live) != (ei_class, e_machine, 3, False):
+        return set(), set()
+    cmd = resolve_cmd(host_root, ei_class, e_machine, guest_path)
+    if cmd is None:
+        raise RuntimeError('no pre-update loader for this ELF class and machine')
+    result = subprocess.run(cmd, capture_output=True, text=True, env=english)
+    details, missing, only_missing, resolved = parse_loader_output(result)
+    if not only_missing:
+        if result.returncode or details:
+            raise RuntimeError('; '.join(details) or f'loader exited {result.returncode}')
+        return set(), resolved
+    direct, _ = read_dynamic(host_root, guest_path)
+    prev_avail = available_sonames(host_root_real, host_live, direct, host_sonames) | resolved
+    return missing | (direct - prev_avail), resolved
+
+
+soname_entry = re.compile(r'([^\s=<>/]+\.so(?:\.[^\s=<>/]+)?)(?:=([^\s=<>/]+))?')
+
+
+def provided_soname(entry, *, ei_class=None):
+    s = entry.strip()
+    if s.startswith('lib:'):
+        s = s[4:]
+    match = soname_entry.fullmatch(s)
+    if not match:
+        return None
+    base, ver = match.groups()
+    # Legacy ALPM soname versions may include the ELF class as a suffix.
+    if ver and ver.endswith(('-32', '-64')):
+        arch = 1 if ver.endswith('-32') else 2
+        if ei_class is not None and arch != ei_class:
+            return None
+        ver = ver[:-3]
+    return f'{base}.{ver}' if ver else base
+
+
+def matches_soname(name, sonames):
+    return name in sonames or any(name[:m.end()] in sonames for m in re.finditer(r'\.so(?=\.)', name))
+
+
+def optdepend_sonames(optdeps, ei_class):
+    sonames, packages = set(), set()
+    for optdep in optdeps:
+        dep = re.split(r':\s', optdep.strip(), maxsplit=1)[0]
+        if provided_soname(dep):
+            if soname := provided_soname(dep, ei_class=ei_class):
+                sonames.add(soname)
+        elif not dep.startswith('lib:') and (name := re.split(r'[:<>=\s]', dep, maxsplit=1)[0]):
+            packages.add(name)
+    if not packages:
+        return sonames
+    # Keep the raw tokens so another ELF class can reuse the same query.
+    names = tuple(sorted(packages))
+    if names not in opt_provides:
+        result = subprocess.run(['chroot', root, 'pacman', '-Si', '--', *names],
+                                capture_output=True, text=True, env=english)
+        # pacman emits available packages' records even if other names are unknown.
+        errors = [line for line in result.stderr.splitlines() if line.strip() and
+                  not re.fullmatch(r"error: package '[^']+' was not found", line.strip())]
+        if errors or (result.returncode and not result.stderr.strip()):
+            raise RuntimeError('; '.join(errors) or f'pacman -Si exited {result.returncode}')
+        provides = re.findall(r'^Provides[^\S\n]*:[ \t]*(.*(?:\n[ \t]+\S[^\n]*)*)', result.stdout, re.M)
+        opt_provides[names] = ' '.join(provides).split()
+    return sonames | {name for token in opt_provides[names]
+                      if (name := provided_soname(token, ei_class=ei_class))}
 
 
 elfs, failures = [], []
@@ -1337,84 +1419,100 @@ for target_pkg in pkg_names:
             continue
         guest_path = '/' + os.path.normpath(guest_path).lstrip('/')
         host_path = os.path.join(root, guest_path.lstrip('/'))
-        if not in_root(host_path):
+        if not in_root(root_real, host_path):
             continue
         try:
             info = elf_info(host_path)
         except (OSError, ValueError, struct.error) as exc:
+            metadata_complete = False
             failures.append((target_pkg, guest_path, [f'cannot inspect ELF header: {exc}']))
             continue
         if info is None:
             continue
-        dynamic = subprocess.run(['chroot', root, 'readelf', '-d', guest_path],
-                                 capture_output=True, text=True, env=english)
-        if dynamic.returncode or dynamic.stderr:
-            # Keep the loader fallback, but do not assume any private ELF is unreferenced.
+        try:
+            direct, soname = read_dynamic(root, guest_path)
+        except (OSError, RuntimeError) as exc:
+            # Keep the loader fallback, but do not assume any ELF is unreferenced.
             metadata_complete = False
-            needed, soname = [], None
+            print(f'{target_pkg}: {guest_path}: cannot read ELF dependencies: {exc}', file=sys.stderr)
+            direct, soname = set(), None
         else:
-            needed = re.findall(r'Shared library: \[([^\n]+)\]', dynamic.stdout)
-            soname = re.search(r'Library soname: \[([^\n]+)\]', dynamic.stdout)
-            pkg_needed.update(needed)
-            if not needed:
+            pkg_needed.update(direct)
+            if not direct:
                 continue
-        elfs.append((target_pkg, guest_path, host_path, info, needed, soname[1] if soname else None))
+        elfs.append((target_pkg, guest_path, host_path, info, direct, soname))
 
-system_dirs = library_dirs() if elfs else set()
-host_sonames = None  # Fetch the two caches only if an optional plugin reports a missing backend.
-attempted = skipped_plugins = 0
-trace_entry = re.compile(r'(?:\S+\s+=>\s+)?(?:/[^:]*|\S+)\s+\(0x[0-9a-fA-F]+\)')
-missing_entry = re.compile(r'(\S+)\s+=>\s+not found')
-missing_error = re.compile(r'.*error while loading shared libraries: ([^:\s]+): '
-                           r'cannot open shared object file: No such file or directory')
-for target_pkg, guest_path, host_path, info, needed, soname in elfs:
+installed_needed = host_sonames = None  # Read local metadata and linker caches only when needed.
+optdeps, opt_provides = {}, {}
+attempted = skipped_modules = 0
+for target_pkg, guest_path, host_path, info, direct, soname in elfs:
     ei_class, e_machine, e_type, has_interp = info
-    cmd = resolve_cmd(ei_class, e_machine, guest_path)
+    cmd = resolve_cmd(root, ei_class, e_machine, guest_path)
     if cmd is None:
         failures.append((target_pkg, guest_path, ['no dynamic loader in the target for this ELF class and machine']))
         continue
     attempted += 1
     res = subprocess.run(cmd, capture_output=True, text=True, env=english)
-    details, missing_names = [], set()
-    only_missing = True
-    for line in (res.stdout + '\n' + res.stderr).splitlines():
-        line = line.strip()
-        if not line or trace_entry.fullmatch(line):
-            continue
-        details.append(line)
-        match = missing_entry.fullmatch(line) or missing_error.fullmatch(line)
-        if match:
-            missing_names.add(match[1])
-        else:
-            only_missing = False
-    if not missing_names and not res.returncode:
+    details, missing_names, only_missing, resolved = parse_loader_output(res)
+    if not details and not res.returncode:
         continue
-    required = (not metadata_complete or has_interp or e_type == 2 or
-                os.path.dirname(guest_path) in system_dirs or
-                os.path.basename(guest_path) in pkg_needed or soname in pkg_needed)
-    if not required and missing_names and only_missing:
-        if host_sonames is None:
-            override = os.environ.get('LOCACHY_ELF_CHECK_HOST_SONAMES')
-            host_sonames = (cached_sonames(['ldconfig', '-p']) if override is None
-                            else set(override.replace(',', ' ').split()))
-            target_sonames = cached_sonames(['chroot', root, 'ldconfig', '-p'], allow_failure=True)
-        direct = set(needed)
-        siblings = {name for name in direct | missing_names if name == os.path.basename(name)
-                    if in_root(sibling := os.path.join(os.path.dirname(host_path), name)) and os.path.isfile(sibling)}
-        available = target_sonames | siblings
-        # The loader may stop at the first absent backend, hiding another lost dependency.
-        regressed = host_sonames & (missing_names | (direct - available))
-        if not regressed and missing_names.isdisjoint(available):
-            skipped_plugins += 1
-            print(f'aur-coinstall-elf-check: {pkg}: skipped optional private plugin {guest_path} '
-                  f'(uninstalled backend: {", ".join(sorted(missing_names))})')
-            continue
-        if regressed:
-            details.append(f'pre-update host provided: {", ".join(sorted(regressed))}')
-    failures.append((target_pkg, guest_path, details or [f'{cmd[2]} exited {res.returncode}']))
+    names = {os.path.basename(guest_path), soname} - {None}
+    if metadata_complete and only_missing and not has_interp and e_type == 3 and names.isdisjoint(pkg_needed):
+        if installed_needed is None:
+            installed_needed, installed_bases = set(), set()
+            local_db = os.path.join(root_real, 'var/lib/pacman/local')
+            for entry in os.scandir(local_db):
+                if not entry.is_dir(follow_symlinks=False):  # Pacman's non-package marker files.
+                    continue
+                desc = os.path.join(entry.path, 'desc')
+                fields = parse_desc_file(desc)
+                if len(fields.get('NAME', ())) != 1 or not fields['NAME'][0]:
+                    raise RuntimeError(f'invalid %NAME% in pacman record {desc}')
+                installed = fields['NAME'][0]
+                if installed in pkg_names:
+                    optdeps[installed] = fields.get('OPTDEPENDS', ())
+                else:
+                    for dep in fields.get('DEPENDS', ()):
+                        base = re.split(r'[<>=]', dep.strip().removeprefix('lib:'), maxsplit=1)[0]
+                        # Protect the on-disk basename as well, without assuming the consumer's ELF class.
+                        installed_bases.add(base)
+                        installed_needed.add(provided_soname(dep) or base)
+        if not names.isdisjoint(installed_bases) or any(matches_soname(name, installed_needed) for name in names):
+            details.append('required by another installed package')
+        else:
+            if host_sonames is None:
+                host_sonames = cached_sonames(host_root)
+                target_sonames = cached_sonames(root)
+            available = available_sonames(root_real, host_path, direct | missing_names, target_sonames) | resolved
+            # The loader may stop at the first absent backend, hiding another lost dependency.
+            missing_all = missing_names | (direct - available)
+            prev_missing, prev_resolved = set(), set()
+            host_err = None
+            try:
+                prev_missing, prev_resolved = host_elf_state(guest_path, ei_class, e_machine, host_sonames)
+            except (OSError, RuntimeError, ValueError, struct.error) as exc:
+                host_err = f'cannot compare pre-update ELF: {exc}'
+                details.append(host_err)
+            regressed = (host_sonames | prev_resolved) & missing_all
+            if regressed:
+                details.append(f'pre-update host provided: {", ".join(sorted(regressed))}')
+            elif host_err is None and missing_names.isdisjoint(available):
+                if missing_all <= prev_missing:
+                    proof = 'already-absent backend'
+                elif missing_all <= optdepend_sonames(optdeps.get(target_pkg, ()), ei_class):
+                    proof = 'uninstalled optdepend backend'
+                else:
+                    proof = None
+                if proof is not None:
+                    skipped_modules += 1
+                    print(f'aur-coinstall-elf-check: {pkg}: skipped optional module {guest_path} '
+                          f'({proof}: {", ".join(sorted(missing_names))})')
+                    continue
+                details.append('not already absent on pre-update host and not provided by optdepends')
+    failures.append((target_pkg, guest_path, details or [f'dynamic loader exited {res.returncode}']))
 
-# Keep failed checks in the count, but exclude explicitly skipped plugins.
-checked = attempted - skipped_plugins
+# Keep failed checks in the count, but exclude explicitly skipped modules.
+checked = attempted - skipped_modules
 print(f'aur-coinstall-elf-check: {pkg}: checked {checked} dynamic ELF file(s) across {", ".join(pkg_names)}')
 if failures:
     for target_pkg, path, lines in failures:

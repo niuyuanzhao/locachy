@@ -22,11 +22,13 @@ note() {
     [ "$1" != FAIL ] || fails=$((fails + 1))
 }
 
-python3 -m py_compile "$src/link/locachy_storage.py" "$src/link/locachy-storage" "$src/link/locachy-compute"
-note PASS "syntax: locachy_storage.py, locachy-storage, locachy-compute compile cleanly"
+python3 -m py_compile "$src/link/locachy_sys.py" "$src/link/locachy_storage.py" "$src/link/locachy-storage" "$src/link/locachy-compute"
+note PASS "syntax: locachy_sys.py, locachy_storage.py, locachy-storage, locachy-compute compile cleanly"
 
 cat >"$out/driver.py" <<'PYEOF'
 import contextlib
+import errno
+import fcntl
 import importlib.util
 import io
 import json
@@ -35,9 +37,10 @@ from pathlib import Path
 import runpy
 import shutil
 import stat
+import struct
 import subprocess
 import sys
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, call, patch
 
 OUT = Path(sys.argv[1])
 SRC = Path(sys.argv[2])
@@ -69,6 +72,20 @@ def expect_error(name, fn, substr=""):
         return
     check(name, False, "expected StorageError, succeeded instead")
 
+
+subid_file = OUT / "subid-fixture"
+subid_file.write_text("\n#ignored:1:2\noperator:100000:10\n1234:200000:20\n"
+                      "other:300000:30\noperator:-1:1\noperator:9:0\noperator:invalid:9\n"
+                      "operator:9:9:extra\n", encoding="utf-8")
+check("subids: accepts valid ranges only and treats a missing file as empty",
+      st.lsys.subid_ranges(subid_file) == [("operator", 100000, 10), ("1234", 200000, 20), ("other", 300000, 30)]
+      and st.lsys.subid_ranges(OUT / "no-subid-file") == [])
+with patch.object(st.lsys.pwd, "getpwuid", return_value=Mock(pw_name="operator")):
+    check("subids: matches username and numeric UID, returning half-open bounds",
+          st.lsys.operator_subid_bounds(1234, "uid", path=subid_file) == [(100000, 100010), (200000, 200020)])
+with patch.object(st.lsys.pwd, "getpwuid", side_effect=KeyError):
+    check("subids: unknown account still matches its numeric UID",
+          st.lsys.operator_subid_bounds(1234, "gid", path=subid_file) == [(200000, 200020)])
 
 # 1. Schema validation: invalid names, roles, topologies, RAID constraints
 expect_error("schema: rejects uppercase/slash volume name",
@@ -463,6 +480,11 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAG
 
     mountinfo.write_text("", encoding="utf-8")
     check("nosuid: no mountinfo entry returns false", not st.path_has_nosuid(mountpoint))
+    for bad_mi in (OUT / "no-mountinfo-file", mountpoint):
+        expect_error(f"nosuid: strict mode reports unreadable mountinfo {bad_mi.name}",
+                     lambda: st.path_has_nosuid(mountpoint, mountinfo=bad_mi, strict=True), f"cannot read mountinfo {bad_mi}")
+        check(f"nosuid: default mode tolerates unreadable mountinfo {bad_mi.name}",
+              not st.path_has_nosuid(mountpoint, mountinfo=bad_mi))
     mountinfo.write_text("100 1 0:22 / / rw - ext4 /dev/fixture rw\n", encoding="utf-8")
     expect_error("live: refuses an unmounted compute target even on a mounted filesystem",
                  lambda: st.set_compute_storage("pool"), "not mounted")
@@ -499,6 +521,278 @@ rc_after = (target_root / "etc/locachy/rc.conf").read_text(encoding="utf-8")
 check("remove: default detach preserves LUKS keyfile and clears compute_storage",
       r_rm.returncode == 0 and kf_path.is_file() and "compute_storage=" not in rc_after,
       r_rm.stdout + r_rm.stderr)
+
+# Private Podman bind mount: real directory descriptors, simulated mount table and syscalls.
+podman_root = OUT.resolve() / "podman fixture" / "srv" / "storage"
+podman_volume = podman_root / "pool"
+podman_dir = podman_volume / "locachy-compute" / "podman"
+podman_dir.mkdir(parents=True)
+podman_dir.chmod(0o700)
+podman_uid = podman_dir.stat().st_uid
+podman_link = podman_dir.with_name("symlink")
+podman_link.symlink_to(podman_dir, target_is_directory=True)
+podman_file = podman_dir.with_name("file")
+podman_file.touch()
+symlink_volume = podman_root / "symlink-volume"
+symlink_volume.mkdir()
+(symlink_volume / "locachy-compute").symlink_to(podman_dir.parent, target_is_directory=True)
+podman_mi = OUT / "podman-mountinfo"
+other_mi = OUT / "pause-mountinfo"
+
+
+def storage_mi(target, opts, *, mount_id=201, parent_id=1, root="/", tags="", fstype="ext4", super_opts="rw"):
+    escaped = str(target).replace("\\", "\\134").replace(" ", "\\040")
+    fields = f" {tags}" if tags else ""
+    return f"{mount_id} {parent_id} 0:25 {root} {escaped} {opts}{fields} - {fstype} /dev/fixture {super_opts}\n"
+
+
+volume_opts = "rw,nosuid,nodev,noatime"
+podman_parent_mi = storage_mi(podman_volume, volume_opts)
+podman_root_field = "/locachy-compute/podman"
+podman_bind_mi = storage_mi(podman_dir, volume_opts, mount_id=202, parent_id=201, root=podman_root_field)
+podman_suid_mi = storage_mi(podman_dir, "rw,nodev,noatime", mount_id=202, parent_id=201, root=podman_root_field)
+with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORAGE_MOUNTINFO=str(podman_mi)), \
+     patch.object(st.lsys, "operator_subid_bounds", return_value=[]), \
+     patch.object(st, "_syscall_mount") as mount_syscall, patch.object(st, "_syscall_umount2") as umount_syscall:
+    podman_mi.write_text(storage_mi(podman_volume, "rw,noatime"), encoding="utf-8")
+    other_mi.write_text(podman_parent_mi, encoding="utf-8")
+    check("Podman mount: explicit mountinfo overrides the environment fixture",
+          not st.path_has_nosuid(podman_dir) and st.path_has_nosuid(podman_dir / "future", mountinfo=other_mi))
+    check("Podman mount: already suid is a no-op",
+          st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid) is False)
+    podman_mi.unlink()
+    expect_error("Podman mount: refuses unavailable mountinfo",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "cannot read mountinfo")
+    podman_mi.write_text("", encoding="utf-8")
+    check("Podman mount: no mountinfo entry is a no-op",
+          st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid) is False)
+    podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+    for invalid_path in (podman_link, podman_file, podman_dir / "missing"):
+        expect_error(f"Podman mount: refuses {invalid_path.name}",
+                     lambda: st.ensure_podman_suid_mount(invalid_path, owner_uid=podman_uid))
+    expect_error("Podman mount: refuses an intermediate symlink",
+                 lambda: st.ensure_podman_suid_mount(symlink_volume / "locachy-compute/podman", owner_uid=podman_uid),
+                 "refusing symlink or non-directory component")
+    podman_mi.write_text(podman_parent_mi + storage_mi(podman_dir, volume_opts, mount_id=202, parent_id=201),
+                         encoding="utf-8")
+    expect_error("Podman mount: refuses a pre-existing whole-volume mount",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "whole-volume mount")
+    podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+    expect_error("Podman mount: refuses a wrong owner",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid + 1), "owned by UID")
+    podman_dir.chmod(0o755)
+    expect_error("Podman mount: refuses mode 0755",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "0700")
+    podman_dir.chmod(0o700)
+
+    for fstype in ("vfat", "ntfs3"):
+        podman_mi.write_text(storage_mi(podman_volume, "rw", fstype=fstype), encoding="utf-8")
+        expect_error(f"Podman mount: refuses non-POSIX {fstype} even without nosuid",
+                     lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid),
+                     f"non-POSIX filesystem {fstype!r}")
+    podman_mi.write_text(storage_mi(podman_volume, "rw", super_opts="rw,nosuid"), encoding="utf-8")
+    expect_error("Podman mount: refuses superblock nosuid",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "superblock level")
+    podman_mi.write_text(storage_mi(podman_root.parent, volume_opts, tags="shared:17"), encoding="utf-8")
+    expect_error("Podman mount: refuses a shared parent outside the storage root",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "suid submount that would propagate")
+    check("Podman mount: unmount skips a directory that is not a mountpoint",
+          st.unmount_podman_suid_mount(podman_dir) is False)
+
+    podman_mi.write_text(podman_parent_mi + podman_bind_mi, encoding="utf-8")
+    privileged_file = podman_dir / "vfs/entry"
+    privileged_file.parent.mkdir()
+    privileged_file.touch()
+    privileged_file.chmod(0o4755)
+    foreign_uid = podman_uid + 999
+    entry_ino = privileged_file.stat().st_ino
+    real_stat = os.stat
+
+    def foreign_file_owner(path, **kwargs):
+        info = real_stat(path, **kwargs)
+        if info.st_ino == entry_ino:
+            return os.stat_result((*info[:4], foreign_uid, *info[5:]))
+        return info
+
+    with patch.object(st.os, "stat", side_effect=foreign_file_owner):
+        expect_error("Podman mount: refuses setuid to a foreign UID",
+                     lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), f"setuid for uid {foreign_uid}")
+    for cap in (struct.pack("<5I", 2 << 24, 0, 0, 0, 0),
+                struct.pack("<6I", 3 << 24, 0, 0, 0, 0, foreign_uid)):
+        with patch.object(st.os, "getxattr", return_value=cap):
+            expect_error(f"Podman mount: refuses host capabilities (revision {cap[3]})",
+                         lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "host file capabilities")
+    with patch.object(st.os, "getxattr", side_effect=PermissionError(errno.EACCES, "permission denied")):
+        expect_error("Podman mount: refuses to proceed when capability metadata cannot be read",
+                     lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "cannot read security.capability")
+    check("Podman mount: no mount or rollback calls on no-op or rejected paths",
+          not mount_syscall.called and not umount_syscall.called)
+
+    remount_flags = st.MS_BIND | st.MS_REMOUNT | st.MS_NODEV | st.MS_NOATIME
+    podman_mount_calls = [call(ANY, ANY, None, st.MS_BIND, None), call(None, ANY, None, st.MS_PRIVATE, None),
+                          call(None, ANY, None, remount_flags, None)]
+
+    def simulate_podman_mount(source, target, fstype, flags, data):
+        if flags == st.MS_BIND:
+            if source != target or not target.startswith("/proc/self/fd/"):
+                raise AssertionError(f"expected fd-pinned self-bind: {source} -> {target}")
+            podman_mi.write_text(podman_parent_mi + podman_bind_mi, encoding="utf-8")
+        elif flags == remount_flags:
+            podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
+
+    mount_syscall.side_effect = simulate_podman_mount
+    podman_mi.write_text(podman_parent_mi + podman_bind_mi, encoding="utf-8")
+    rootless_cap = struct.pack("<6I", 3 << 24, 0, 0, 0, 0, podman_uid)
+    with patch.object(st.os, "getxattr", return_value=rootless_cap) as getxattr:
+        check("Podman mount: allows operator-owned setuid and operator-rooted v3 capabilities",
+              st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid) is True
+              and getxattr.call_args_list == [call(ANY, "security.capability")]
+              and mount_syscall.call_args_list == [call(None, ANY, None, remount_flags, None)])
+    privileged_file.unlink()
+    privileged_file.parent.rmdir()
+
+    for shared in (False, True):
+        tags = "master:2 shared:17" if shared else "master:2"
+        podman_mi.write_text(storage_mi(podman_volume, volume_opts, tags=tags), encoding="utf-8")
+        mount_syscall.reset_mock()
+        expected = ([call(None, str(podman_volume), None, st.MS_PRIVATE, None)] if shared else []) + podman_mount_calls
+        check(f"Podman mount: private suid/nodev bind preserves noatime (shared parent: {shared})",
+              st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid) is True
+              and mount_syscall.call_args_list == expected and not umount_syscall.called
+              and st.path_has_nosuid(podman_volume) and not st.path_has_nosuid(podman_dir))
+
+    hardened = storage_mi(podman_dir, volume_opts + ",nosymfollow", mount_id=202, parent_id=201, root=podman_root_field)
+    podman_mi.write_text(podman_parent_mi + hardened, encoding="utf-8")
+    mount_syscall.side_effect = None
+    mount_syscall.reset_mock()
+    expect_error("Podman mount: detects a failed remount on a pre-existing mountpoint",
+                 lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), "remount did not clear nosuid")
+    check("Podman mount: preserves nosymfollow and does not stack or roll back an existing mount",
+          mount_syscall.call_args_list == [call(None, ANY, None, remount_flags | st.MS_NOSYMFOLLOW, None)]
+          and not umount_syscall.called)
+
+    for remount_error in (True, False):
+        def fail_podman_remount(source, target, fstype, flags, data):
+            if flags == remount_flags:
+                if remount_error:
+                    raise st.StorageError("bind remount failed")
+                return  # The kernel accepted the call, but the fixture still reports nosuid.
+            simulate_podman_mount(source, target, fstype, flags, data)
+
+        podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+        mount_syscall.side_effect = fail_podman_remount
+        mount_syscall.reset_mock()
+        umount_syscall.reset_mock()
+        reason = "bind remount failed" if remount_error else "remount did not clear nosuid"
+        expect_error(f"Podman mount: {reason}",
+                     lambda: st.ensure_podman_suid_mount(podman_dir, owner_uid=podman_uid), reason)
+        check(f"Podman mount: {reason} rolls back the new bind",
+              mount_syscall.call_args_list == podman_mount_calls
+              and umount_syscall.call_args_list == [call(str(podman_dir), st.UMOUNT_NOFOLLOW)])
+
+# Exercise the volume lifecycle against the same mount table with all side effects mocked.
+volume_ops = Mock()
+volume_cmd = ["mount", "-t", "ext4", "-o", "noatime,nosuid,nodev", "/dev/fixture", str(podman_volume)]
+volume_private = call.mount(None, str(podman_volume), None, st.MS_PRIVATE, None)
+volume_projection = call.project("pool", podman_volume)
+volume_ensure = call.ensure(podman_dir, owner_uid=podman_uid)
+compute_run = OUT / "unmount-compute-run"
+compute_run.mkdir()
+compute_cgroups = OUT / "unmount-compute-cgroups"
+migration_lock = compute_run / "migrate.lock"
+with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORAGE_MOUNTINFO=str(podman_mi),
+                LOCACHY_COMPUTE_RUN=str(compute_run), LOCACHY_COMPUTE_CGROUP=str(compute_cgroups)), \
+     patch.object(st, "get_volume", return_value={"role": "shared", "encrypt": "none", "topology": "single", "fs": "ext4"}), \
+     patch.object(st, "resolve_volume_members", return_value=[{"present": True, "device_path": "/dev/fixture"}]), \
+     patch.object(st.os, "geteuid", return_value=0), patch.object(st, "_primary_user_uid_gid", return_value=(podman_uid, 0)), \
+     patch.object(st, "read_rc_value", return_value="pool") as compute_setting, \
+     patch.object(st, "_run", volume_ops.run), patch.object(st, "_syscall_mount", volume_ops.mount), \
+     patch.object(st, "project_to_drives", volume_ops.project), patch.object(st, "ensure_podman_suid_mount", volume_ops.ensure), \
+     patch.object(st, "_syscall_umount2", volume_ops.umount), patch.object(st, "unproject_from_drives", volume_ops.unproject), \
+     patch.object(st, "_lock_volumes", volume_ops.lock), patch.object(st, "_unlock_fd", volume_ops.unlock):
+    volume_ops.project.return_value = podman_volume
+    volume_ops.lock.return_value = 55
+    podman_mi.write_text("", encoding="utf-8")
+    fresh = st.mount_volume("pool")
+    check("Volume mount: makes a fresh mount private before projection and Podman setup",
+          fresh["already_mounted"] is False
+          and volume_ops.mock_calls == [call.run(volume_cmd, check=True, timeout=60),
+                                        volume_private, volume_projection, volume_ensure]
+          and compute_setting.call_args_list == [call("compute_storage")])
+
+    podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+    volume_ops.reset_mock()
+    volume_ops.ensure.side_effect = st.StorageError("cannot clear nosuid")
+    with contextlib.redirect_stderr(io.StringIO()) as log:
+        existing = st.mount_volume("pool")
+    check("Volume mount: already mounted still prepares Podman and reports failure as a warning",
+          existing["already_mounted"] is True and volume_ops.mock_calls == [volume_projection, volume_ensure]
+          and "warning:" in log.getvalue() and "cannot clear nosuid" in log.getvalue())
+
+    volume_ops.reset_mock()
+    compute_setting.return_value = "other"
+    st.mount_volume("pool")
+    check("Volume mount: no Podman setup on an inactive storage volume", volume_ops.mock_calls == [volume_projection])
+
+    volume_unmount = call.run(["umount", str(podman_volume)], check=True, timeout=60)
+    podman_unmount = call.umount(str(podman_dir), st.UMOUNT_NOFOLLOW)
+    locked = call.lock(st.volumes_file_path())
+    podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
+    volume_ops.reset_mock()
+    with migration_lock.open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        expect_error("Volume unmount: refuses while storage migration holds the exclusive lock",
+                     lambda: st.umount_volume("pool"), "compute storage migration is in progress")
+        check("Volume unmount: blocked migration leaves the volume untouched and releases the volume lock",
+              volume_ops.mock_calls == [locked, call.unlock(55)])
+
+    env_group = compute_cgroups / "env-fixture"
+    env_group.mkdir(parents=True)
+    populated = env_group / "cgroup.events"
+    populated.write_text("populated 1\nfrozen 0\n", encoding="utf-8")
+    volume_ops.reset_mock()
+    expect_error("Volume unmount: refuses active workloads on the mounted Podman store, even if rc.conf differs",
+                 lambda: st.umount_volume("pool"), "backs active compute workloads")
+    check("Volume unmount: active workloads leave the volume untouched and release the volume lock",
+          volume_ops.mock_calls == [locked, call.unlock(55)])
+    podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+    compute_setting.return_value = "pool"
+    expect_error("Volume unmount: refuses active workloads on the configured compute store without a Podman bind",
+                 lambda: st.umount_volume("pool"), "backs active compute workloads")
+    populated.write_text("populated 0\n", encoding="utf-8")
+    for proc_path in (compute_cgroups / "vm-fixture/cgroup.procs", env_group / "podman/libpod-fixture/cgroup.procs"):
+        proc_path.parent.mkdir(parents=True)
+        proc_path.write_text("12345\n", encoding="utf-8")
+        expect_error(f"Volume unmount: refuses a live PID in {proc_path.parent.name}",
+                     lambda: st.umount_volume("pool"), "backs active compute workloads")
+        proc_path.unlink()
+    populated.write_text("populated 1\n", encoding="utf-8")
+    podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
+    volume_ops.reset_mock()
+    with patch.object(st, "load_config", return_value={"volumes": [{"name": "pool"}]}):
+        check("Volume unmount: shutdown skips the interactive workload check",
+              st.umount_all() == {"unmounted": ["pool"], "errors": {}}
+              and volume_ops.mock_calls == [locked, podman_unmount, call.unproject("pool"), volume_unmount, call.unlock(55)])
+    populated.unlink()
+    volume_ops.reset_mock()
+
+    def check_migration_lock(*args):
+        with migration_lock.open("r") as competing:
+            try:
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+        raise AssertionError("storage unmount released its migration lock too early")
+
+    volume_ops.umount.side_effect = check_migration_lock
+    check("Volume unmount: removes the nested Podman mount before the volume under both locks",
+          st.umount_volume("pool")["unmounted"] is True
+          and volume_ops.mock_calls == [locked, podman_unmount, call.unproject("pool"), volume_unmount, call.unlock(55)])
+    volume_ops.reset_mock()
+    volume_ops.umount.side_effect = st.StorageError("Device or resource busy")
+    expect_error("Volume unmount: reports a busy Podman mount", lambda: st.umount_volume("pool"), "resource busy")
+    check("Volume unmount: a busy Podman mount leaves the volume and projection alone, and releases the lock",
+          volume_ops.mock_calls == [locked, podman_unmount, call.unlock(55)])
 
 # 5. Real mkfs.ext4 and mkfs.btrfs -d raid1 -m raid1 on sparse image files
 if shutil.which("mkfs.ext4"):

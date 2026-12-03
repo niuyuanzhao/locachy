@@ -118,11 +118,22 @@ locachy-storage remove pool [--wipe] [--delete-key]
 
 新格式化的 `ext4` 与 `btrfs` 根目录会自动把属主设为 `1000:1000`。
 
+受管副盘卷 `/srv/storage/<名称>` 及其在 `~/Drives/<名称>` 下的投影仍以 `nosuid,nodev`
+挂载。计算存储位于支持 POSIX 的 Linux 卷（`btrfs`、`ext4`、`xfs`）时，LOCachy 只把
+`<base>/podman` 绑定挂载到它自身，设为私有挂载点，保留 `nodev`，去掉 `nosuid`。
+去掉 `nosuid` 前，LOCachy 会检查路径各段不含符号链接、目录属主为操作者且权限为 `0700`，
+并扫描目录树，拒绝嵌套挂载、操作者及其从属 ID 之外的 setuid/setgid 文件以及宿主级文件能力。
+卷上的 `data/`、`vms/`、`jobs/` 和其他用户文件仍受 `nosuid,nodev` 限制。
+
+非 POSIX 文件系统（`vfat`、`exfat`、`ntfs`）和在超级块层面启用 `nosuid` 的文件系统
+不能用作计算存储；绑定挂载也无法让它们满足要求。还有容器在运行时，`locachy-storage umount`
+会拒绝卸载；卸载卷之前，它会先卸载 `<base>/podman`。
+
 ## 设置界面入口
 
-**设置 → 存储 → 存储卷** 列出已登记的存储卷和尚未登记的内置磁盘。在 **设置 → 计算与虚拟机 → 计算节点 → 计算存储卷** 中选择计算存储位置。`/etc/locachy/rc.conf` 默认设为 `compute_storage=""`，使用系统盘上的 `/var/lib/locachy/compute`。已挂载的 `compute` 或 `shared` 卷可以提供更多空间，但系统管理的副盘卷仍以 `nosuid,nodev` 挂载。客体中的 `sudo`、`newuidmap` 等 setuid 工具，以及客体内由普通用户运行的容器，需要计算存储所在的文件系统未使用 `nosuid`，例如没有启用该选项的系统盘。设置界面和 `locachy-compute status` 都会报告当前存储是否以 `nosuid` 挂载（JSON 字段 `storage.nosuid`，TSV 字段 `storage_nosuid`）。
+**设置 → 存储 → 存储卷** 列出已登记的存储卷和尚未登记的内置磁盘。在 **设置 → 计算与虚拟机 → 计算节点 → 计算存储卷** 中选择计算存储位置。`/etc/locachy/rc.conf` 默认设为 `compute_storage=""`，使用系统盘上的 `/var/lib/locachy/compute`。有了这个私有挂载，客体内的 `sudo`、`newuidmap` 等 setuid 工具和嵌套的无特权容器，既可在符合条件的 Linux 卷上就地使用，也可在系统盘上使用，详见[无特权容器](COMPUTE.zh.md#无特权容器)。设置界面和 `locachy-compute status` 会报告当前 Podman 存储是否仍受 `nosuid` 限制；若 Podman 的挂载命名空间仍在，则以其中看到的状态为准（JSON 字段 `storage.nosuid`，TSV 字段 `storage_nosuid`）。
 
-更改存储位置时，会打开一张迁移表单，列出当前和目标位置、当前位置是否以 `nosuid` 挂载，以及正在运行的容器和虚拟机。可以让迁移程序正常停止容器（命令行选项 `--stop-envs`），但正在运行的虚拟机必须先正常关机。`set-compute-storage` 和 `locachy-compute storage migrate <卷名|none> [--stop-envs]` 都用 `none` 表示迁往系统盘。目标存储目录必须为空；只有校验通过后，才会原子更新 `rc.conf` 以切换存储位置。原目录完整保留，以便需要时恢复，不会自动删除。复制、校验和路径更新的细节见[迁移计算存储](COMPUTE.zh.md#迁移计算存储)；在容器内再运行容器的条件见[无特权容器](COMPUTE.zh.md#无特权容器)。
+只有要换盘或换卷时才需要迁移存储，不必为了处理 `nosuid` 或更新容器运行时策略而迁移。只要卷已挂载、角色为 `compute` 或 `shared`，且使用支持 POSIX、未在超级块层面启用 `nosuid` 的 Linux 文件系统，就能在它和系统盘之间双向迁移。设置表单会列出当前和目标位置、当前 Podman 存储是否仍受 `nosuid` 限制，以及正在运行的容器和虚拟机。可以让迁移程序正常停止容器（命令行选项 `--stop-envs`），但正在运行的虚拟机须先正常关机。`locachy-storage set-compute-storage` 和 `locachy-compute storage migrate` 都用 `none` 表示迁往系统盘。目标存储目录必须为空。迁移时按需为目标位置建立私有 Podman 挂载；若切换前失败，会卸载该挂载点。副本校验通过并原子更新 `rc.conf` 后，迁移程序会卸载旧位置的 Podman 绑定挂载，让旧卷可以正常卸载；原目录完整保留，以便需要时恢复。详见[迁移计算存储](COMPUTE.zh.md#迁移计算存储)。
 
 ## 测试
 

@@ -409,7 +409,7 @@ static int compute_storage_rebuild(struct ui_field *fields, int max, void *arg)
         .ival = &c->target, .choices = c->labels, .nchoices = c->nchoices };
     fields[1] = (struct ui_field){
         .kind = compute_snap.nenvs_running && c->target != c->current ? UI_FIELD_TOGGLE : UI_FIELD_STATIC,
-        .label = _("Stop running containers:"), .ival = &c->stop_envs, .on_label = _("Yes"), .off_label = _("No"),
+        .label = _("Stop containers to move:"), .ival = &c->stop_envs, .on_label = _("Yes"), .off_label = _("No"),
         .empty_hint = compute_snap.nenvs_running ? _("(choose a different target)") :
             compute_snap.nenvs_unknown || compute_snap.inventory_error[0] ? _("(container status unavailable)") :
             _("(no containers running)"),
@@ -457,7 +457,7 @@ static void compute_storage_form(void)
     const char *name = compute_storage_name();
     struct compute_storage_ctx c = { .nchoices = 1, .current = name[0] ? -1 : 0,
                                      .stop_envs = compute_snap.nenvs_running > 0 };
-    char labels[MAX_STORAGE_VOLS + 1][256], path[160], info[320];
+    char labels[MAX_STORAGE_VOLS + 1][256], path[160], info[320], podman_info[160], move_info[256];
     c.labels[0] = labels[0];
     snprintf(labels[0], sizeof labels[0], _("root disk (%s)"), compute_root_store);
     for (int i = 0; i < nstorage_vols; i++) {
@@ -480,13 +480,21 @@ static void compute_storage_form(void)
     compute_storage_path(path, sizeof path, name, vi >= 0 ? &storage_vols[vi] : NULL);
     if (compute_snap.storage_base[0] && strcmp(name, compute_snap.storage_volume) == 0)
         compute_copy_field(path, sizeof path, compute_snap.storage_base);
-    snprintf(info, sizeof info, _("Current storage: %s%s%s (%s)"), name[0] ? name : _("root disk"),
+    snprintf(info, sizeof info, _("Current storage: %s%s (%s)"), name[0] ? name : _("root disk"),
              !compute_snap.storage_mounted ? _(" [UNMOUNTED]") : name[0] ? _(" [MOUNTED]") : "",
-             compute_snap.storage_nosuid ? _(" [nosuid]") : "", path);
+             path);
+    snprintf(podman_info, sizeof podman_info, "%s",
+             !compute_snap.loaded ? _("Podman store: status unavailable") :
+             !compute_snap.storage_mounted ? _("Podman store: unmounted") :
+             compute_snap.storage_error[0] ? _("Podman store: status unavailable") :
+             compute_snap.storage_nosuid ? _("Podman store: nosuid (nested containers unavailable)") :
+             _("Podman store: ready"));
+    snprintf(move_info, sizeof move_info, "%s",
+             _("Optional move (space/disk); nested containers work in place; old store kept."));
     notice[0] = '\0';
     struct ui_form f = {
-        .bar_title = _("Compute Storage Migration"),
-        .info = { info, _("The previous store is kept intact as a rollback copy; running VMs must be shut down first.") },
+        .bar_title = _("Compute Storage Migration (Optional)"),
+        .info = { info, podman_info, move_info },
         .footer = _("Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"),
         .label_width = 24, .notice = notice, .notice_size = sizeof notice,
         .rebuild = compute_storage_rebuild, .on_submit = compute_storage_submit,

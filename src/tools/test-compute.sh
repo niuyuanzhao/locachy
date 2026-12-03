@@ -32,6 +32,7 @@ note() {
 
 cat >"$out/driver.py" <<'PYEOF'
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib as _hashlib
 import importlib.machinery
 import importlib.util
@@ -193,8 +194,8 @@ def t_nested_launch(mod, fixture, archive):
 
     def engine(*args, **kwargs):
         nonlocal item
-        if args[:2] == ("container", "exists") and args[-1] == target:
-            return "" if item else None
+        if args[:2] == ("container", "exists"):
+            return "" if item and args[-1] == target else None
         if args[:2] == ("container", "inspect") and args[-1] in (target, cid):
             return json.dumps([item])
         if args[0] == "run" or args[:2] == ("container", "create") or args[0] == "create":
@@ -227,7 +228,8 @@ def t_nested_launch(mod, fixture, archive):
         check("system container launch: unmasks only /proc and disables app seccomp for nested namespaces while keeping other isolation",
               not err and launch.get("id") == cid and "--security-opt=unmask=/proc/*" in create
               and "--security-opt=seccomp=unconfined" in create
-              and not any("unmask=" in arg and arg != "--security-opt=unmask=/proc/*" for arg in create)
+              and not any(arg.startswith("--security-opt=") and "unmask=" in arg
+                          and arg != "--security-opt=unmask=/proc/*" for arg in create)
               and all(arg in create for arg in ("--privileged=false", "--read-only=false", "--userns=host",
                                                "--pid=private", "--ipc=private", "--uts=private", "--cgroupns=private",
                                                "--security-opt=no-new-privileges=false")), err or repr(create))
@@ -334,6 +336,117 @@ def t_storage_nosuid(mod, fixture):
               mod.storage_mod.path_has_nosuid(base) and not mod.storage_mod.path_has_nosuid(graph / "future"))
 
 
+def t_podman_store_mount(mod, fixture):
+    """Use real runtime files and mountinfo; stub only mount publication and Podman."""
+    base, run_dir, cg = (fixture / name for name in ("store", "run", "cgroups"))
+    graph = base / "podman"
+    (graph / "vfs").mkdir(parents=True)
+    pause = run_dir / "envs/podman/libpod/tmp/pause.pid"
+    pause.parent.mkdir(parents=True)
+    pause.write_text(f"{os.getpid()}\n")  # use a real live /proc entry owned by the fixture operator
+    host_mi, pause_mi = fixture / "host-mountinfo", fixture / "pause-mountinfo"
+    backing = f"1 0 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:2 / {base} rw,nosuid,nodev - ext4 /dev/fixture rw\n"
+    suid = backing + f"3 2 0:2 /podman {graph} rw,nodev - ext4 /dev/fixture rw\n"
+    host_mi.write_text(suid)
+    pause_mi.write_text(suid)
+    pids = cg / "env-fixture/podman/libpod-instance/cgroup.procs"
+    pids.parent.mkdir(parents=True)
+    pids.touch()
+    owner = (os.getuid(), os.getgid())
+    real_read_text = Path.read_text
+    deny_pause_read = False
+
+    def read_mountinfo(path, *args, **kwargs):
+        if path != Path(f"/proc/{os.getpid()}/mountinfo"):
+            return real_read_text(path, *args, **kwargs)
+        if deny_pause_read:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_read_text(pause_mi, *args, **kwargs)
+
+    def publish_mount(root, *, owner_uid):
+        if root != graph or mode_owner(root) != (0o700, owner_uid):
+            raise AssertionError(f"Podman mount called before preparing its private graphroot: {root}")
+        changed = host_mi.read_text() != suid
+        host_mi.write_text(suid)
+        return changed
+
+    lock_states = []
+
+    def migrate(*args, **kwargs):
+        if args != ("system", "migrate") or kwargs != {"podman_root": graph}:
+            raise AssertionError(f"wrong Podman namespace refresh: {args!r} {kwargs!r}")
+        lock_states.append(mod._MIGRATION_LOCK.get().exclusive)
+        pause_mi.write_text(suid)
+        return ""
+
+    with (patch.dict(os.environ, LOCACHY_COMPUTE_BASE=str(base), LOCACHY_COMPUTE_RUN=str(run_dir),
+                     LOCACHY_COMPUTE_CGROUP=str(cg), LOCACHY_COMPUTE_USERNS="operator",
+                     LOCACHY_STORAGE_MOUNTINFO=str(host_mi)),
+          patch.object(mod, "_is_real_host_root", return_value=True), patch.object(mod, "_operator", return_value=owner),
+          patch.object(Path, "read_text", new=read_mountinfo),
+          patch.object(mod.storage_mod, "ensure_podman_suid_mount", side_effect=publish_mount) as ensure,
+          patch.object(mod, "_podman", side_effect=migrate), patch.object(mod, "_print_notes") as notes):
+        check("Podman store status: the graphroot submount overrides its nosuid backing mount",
+              mod._podman_pause_pid() == os.getpid() and not mod._podman_store_has_nosuid(base))
+        pause_mi.write_text(backing)
+        check("Podman store status: the stale pause namespace still reports nosuid", mod._podman_store_has_nosuid(base))
+        pause.unlink()
+        pause.symlink_to(pause_mi)
+        symlink_refused = mod._podman_pause_pid() is None
+        pause.unlink()
+        os.mkfifo(pause)
+        check("Podman pause PID: symlinks and FIFOs are refused", symlink_refused and mod._podman_pause_pid() is None)
+        pause.unlink()
+        pause.write_text(f"{os.getpid()}\n")
+        deny_pause_read = True
+        err = ""
+        try:
+            mod._podman_store_has_nosuid(base)
+        except mod.storage_mod.StorageError as exc:
+            if isinstance(exc.__cause__, PermissionError) and exc.__cause__.errno == errno.EACCES:
+                err = str(exc)
+        check("Podman store status: unreadable mountinfo for a live pause PID is reported as an error",
+              "cannot read mountinfo" in err, err)
+        deny_pause_read = False
+
+        host_mi.write_text(backing)
+        changed = mod._ensure_podman_store_mount()
+        check("Podman store mount: idle setup publishes the submount and refreshes under the exclusive lock",
+              changed and ensure.call_count == 1 and lock_states == [True] and not mod._podman_store_has_nosuid(base))
+        pause_mi.write_text(backing)
+        pids.write_text("12345\n")
+        changed = mod._ensure_podman_store_mount()
+        check("Podman store mount: a busy guest prevents namespace refresh and reports the required stop",
+              not changed and lock_states == [True] and mod._podman_store_has_nosuid(base)
+              and any("stop any running compute envs" in str(call.args) for call in notes.call_args_list))
+        pids.write_text("")
+        with mod._migration_guard(), mod._store_lock():
+            changed = mod._ensure_podman_store_mount()
+        check("Podman store mount: a stale namespace refreshes after guests stop without upgrading the shared lock",
+              not changed and lock_states == [True, False] and not mod._podman_store_has_nosuid(base))
+        pause_mi.write_text(backing)
+        notes.reset_mock()
+        with (mod._migration_guard(), mod._store_lock(),
+              patch.object(mod, "_podman", side_effect=mod.ComputeError("fixture refresh failed"))):
+            changed = mod._ensure_podman_store_mount()
+        check("Podman store mount: shared-lock refresh failure is reported without failing startup",
+              not changed and mod._podman_store_has_nosuid(base)
+              and any("fixture refresh failed" in str(call.args) for call in notes.call_args_list))
+        ensure.reset_mock()
+        with patch.object(mod, "_is_real_host_root", return_value=False), mod._migration_guard(), mod._store_lock():
+            pids.write_text("12345\n")
+            notes.reset_mock()
+            changed = mod._ensure_podman_store_mount()
+            check("Podman store mount: the operator does not refresh while an env is running",
+                  not changed and lock_states == [True, False] and mod._podman_store_has_nosuid(base)
+                  and any("stop any running compute envs" in str(call.args) for call in notes.call_args_list))
+            pids.write_text("")
+            changed = mod._ensure_podman_store_mount()
+        check("Podman store mount: the idle operator refreshes the stale namespace without changing host mounts",
+              not changed and lock_states == [True, False, False] and not mod._podman_store_has_nosuid(base)
+              and host_mi.read_text() == suid and not ensure.called)
+
+
 def t_operator_subid_allocation(mod, fixture):
     """Read private shadow-format tables; usermod is observed, never executed."""
     fixture.mkdir()
@@ -372,6 +485,7 @@ def t_operator_subid_allocation(mod, fixture):
         err = ""
         with (patch.dict(os.environ, LOCACHY_COMPUTE_CGROUP=str(cg), LOCACHY_COMPUTE_RUN=str(run_dir),
                          LOCACHY_COMPUTE_BASE=str(base)), patch.object(mod, "Path", side_effect=private_path),
+              patch.object(mod.locachy_sys, "Path", side_effect=private_path),
               patch.object(mod, "_operator", return_value=(OPERATOR_UID, os.getgid())),
               patch.object(mod, "_podman", return_value="") as podman,
               patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run):
@@ -396,25 +510,31 @@ def t_empty_storage_migration(mod, fixture):
     rc.write_text('compute_storage=""\n')
     (src / "data").mkdir(parents=True)
     mountinfo = fixture / "mountinfo"
-    plain = f"1 0 0:1 / / rw - tmpfs tmpfs rw\n"
-    mountinfo.write_text(plain + f"2 1 0:2 / {fixture} rw,nosuid,nodev - tmpfs tmpfs rw\n")
+    plain = "1 0 0:1 / / rw - tmpfs tmpfs rw\n"
     with patch.dict(os.environ, LOCACHY_COMPUTE_RC=str(rc), LOCACHY_COMPUTE_RUN=str(fixture / "run"),
                     LOCACHY_STORAGE_MOUNTINFO=str(mountinfo)):
-        try:
-            mod.migrate_storage("new-volume", src_override=src, dst_override=dst)
+        for fs, super_opts, reason in (("vfat", "rw", "non-POSIX filesystem 'vfat'"),
+                                       ("btrfs", "rw,nosuid", "nosuid at superblock level")):
+            mountinfo.write_text(plain + f"2 1 0:2 / {fixture} rw,nosuid,nodev - {fs} /dev/fixture {super_opts}\n")
             err = ""
-        except mod.ComputeError as exc:
-            err = str(exc)
-        check("migration: a nosuid destination is refused before anything is copied or rc.conf changes",
-              "nosuid" in err and not dst.exists() and rc.read_text() == 'compute_storage=""\n', err)
-        mountinfo.write_text(plain)
+            try:
+                mod.migrate_storage("new-volume", src_override=src, dst_override=dst)
+            except mod.ComputeError as exc:
+                err = str(exc)
+            check(f"migration: refuses {reason} before copying or changing rc.conf",
+                  reason in err and not dst.exists() and rc.read_text() == 'compute_storage=""\n', err)
         noop = mod.migrate_storage("none", src_override=src, dst_override=src)
         check("migration: same configured store is unchanged", not noop["changed"] and not noop["rollback_kept"]
               and list(src.iterdir()) == [src / "data"] and rc.read_text() == 'compute_storage=""\n')
-        moved = mod.migrate_storage("new-volume", src_override=src, dst_override=dst)
-        check("migration: empty source switches directly without a rollback copy",
-              moved["changed"] and not moved["rollback_kept"] and dst.is_dir()
-              and mod.config_mod.read_rc(rc).get("compute_storage") == "new-volume")
+        mountinfo.write_text(plain + f"2 1 0:2 / {fixture} rw,nosuid,nodev - ext4 /dev/fixture rw\n")
+        err, moved = "", {}
+        try:
+            moved = mod.migrate_storage("new-volume", src_override=src, dst_override=dst)
+        except mod.ComputeError as exc:
+            err = str(exc)
+        check("migration: empty source switches to an ext4 store with per-mount nosuid without a rollback copy",
+              not err and moved.get("changed") and not moved.get("rollback_kept") and dst.is_dir()
+              and mod.config_mod.read_rc(rc).get("compute_storage") == "new-volume", err)
 
 
 def t_storage_migration(mod, fixture, archive):
@@ -454,10 +574,14 @@ def t_storage_migration(mod, fixture, archive):
     (old_root / "writable-marker").write_text("Installed in the guest, not in the base image\n")
     real_tar_worker_argv = migration_mount_argv(fixture)
     mountinfo = fixture / "mountinfo"
-    mountinfo.write_text(f"1 0 0:1 / / rw - tmpfs tmpfs rw\n"
-                         f"2 1 0:2 / {source.parent} rw,nosuid,nodev - tmpfs tmpfs rw\n")
+    src_graph, dst_graph = source / "podman", target / "podman"
+    mounts = (f"1 0 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:2 / {fixture} rw,nosuid,nodev - ext4 /dev/fixture rw\n"
+              f"3 2 0:3 / {source.parent} rw,nosuid,nodev - btrfs /dev/source rw\n")
+    src_mount = f"4 3 0:3 /podman {src_graph} rw,nodev - btrfs /dev/source rw\n"
+    dst_mount = f"5 2 0:2 /podman {dst_graph} rw,nodev - ext4 /dev/fixture rw\n"
+    mountinfo.write_text(mounts + src_mount)
     fixture_env = {**os.environ, "LOCACHY_COMPUTE_RC": str(rc), "LOCACHY_COMPUTE_RUN": str(RUN / "migrate"),
-                   "LOCACHY_COMPUTE_CGROUP": str(fixture / "cgroups"),
+                   "LOCACHY_COMPUTE_CGROUP": str(fixture / "cgroups"), "LOCACHY_COMPUTE_USERNS": "root",
                    "LOCACHY_STORAGE_MOUNTINFO": str(mountinfo)}
     fixture_env.pop("LOCACHY_COMPUTE_BASE", None)
     with (patch.dict(os.environ, fixture_env, clear=True), patch.object(mod, "_ROOT_STORE", target),
@@ -543,6 +667,8 @@ def t_storage_migration(mod, fixture, archive):
             if args[:2] == ("system", "check"):
                 if is_source:
                     raise AssertionError("checked the source graphroot instead of the destination")
+                if mod.storage_mod.path_has_nosuid(dst_graph):
+                    raise AssertionError("Podman verification ran before enabling guest set-ID")
                 if fail_check:
                     raise mod.ComputeError("fixture system check failed")
                 return ""
@@ -562,29 +688,59 @@ def t_storage_migration(mod, fixture, archive):
             mod._migration_root_worker(action, cid, Path(kwargs["cwd"]) / path, real_tar_worker_argv)
             return ""
 
-        def rc_update(expected_raw_value, new_value):
-            edits.append((expected_raw_value, new_value))
+        real_update = mod.config_mod.update
+        mount_steps, result = [], {}
+
+        def rc_update(path, values, **kwargs):
+            if "compute_storage" not in values:
+                return real_update(path, values, **kwargs)
+            edits.append((mod.config_mod.read_rc(rc).get("compute_storage"), values["compute_storage"]))
             if not any(args[:2] == ("system", "check") for args, _ in phases):
                 raise AssertionError("rc.conf changed before Podman system check")
-            before = rc.read_bytes()
-            got = mod.config_mod.read_rc(rc).get("compute_storage", "")
-            if got != expected_raw_value:
-                raise mod.ComputeError(f"fixture rc conflict: expected {expected_raw_value!r}, got {got!r}")
             if rc_conflict:
-                mod.config_mod.update(rc, {"compute_gpu": "1"})
-            return mod.config_mod.update(rc, {"compute_storage": new_value}, expected=before)
+                real_update(rc, {"compute_gpu": "1"})
+            return real_update(path, values, **kwargs)
+
+        def mount_graph(root, *, owner_uid):
+            if root != dst_graph or mode_owner(root) != (0o700, owner_uid):
+                raise AssertionError(f"migration did not prepare the destination graphroot: {root}")
+            mount_steps.append(("mount", root))
+            mountinfo.write_text(mounts + src_mount + dst_mount)
+            return True
+
+        def unmount_graph(root):
+            mount_steps.append(("unmount", root))
+            if root == dst_graph:
+                if not root.is_dir() or mod.config_mod.read_rc(rc).get("compute_storage") != "old-volume":
+                    raise AssertionError("failed destination mount was not removed before rollback")
+                mountinfo.write_text(mounts + src_mount)
+            elif root == src_graph:
+                if mod.config_mod.read_rc(rc).get("compute_storage") != "":
+                    raise AssertionError("source mount was removed before switching rc.conf")
+                mountinfo.write_text(mounts + dst_mount)
+            else:
+                raise AssertionError(f"unexpected migration unmount: {root}")
+            return True
 
         def migrate(*, stop_envs=False):
+            nonlocal result
             try:
-                mod.migrate_storage("none", stop_envs=stop_envs, rc_update=rc_update)
+                result = mod.migrate_storage("none", stop_envs=stop_envs)
             except (mod.ComputeError, OSError, mod.storage_mod.StorageError) as exc:
                 return str(exc)
             return ""
 
-        # Keep the real unshare request construction without probing for engine binaries or entering a namespace.
-        with (patch.object(mod, "_podman", side_effect=podman),
+        # Run the live migration control flow on fixture files without entering a namespace or editing host state.
+        with (patch.dict(os.environ, LOCACHY_COMPUTE_USERNS="operator"),
+              patch.object(mod, "_podman", side_effect=podman),
               patch.object(mod, "_podman_argv", return_value=["/usr/bin/podman"]) as argv_builder,
-              patch.object(mod, "_is_real_host_root", return_value=False)):
+              patch.object(mod, "_is_real_host_root", return_value=True),
+              patch.object(mod, "_operator", return_value=(os.getuid(), os.getgid())),
+              patch.object(mod, "_operator_argv", return_value=[]), patch.object(mod, "_ensure_operator_subids"),
+              patch.object(mod.config_mod, "update", side_effect=rc_update),
+              patch.object(mod.storage_mod, "volumes_file_path", return_value=fixture / "volumes.json"),
+              patch.object(mod.storage_mod, "ensure_podman_suid_mount", side_effect=mount_graph),
+              patch.object(mod.storage_mod, "unmount_podman_suid_mount", side_effect=unmount_graph)):
             with mod._migration_guard():
                 err = migrate()
             check("migration: an in-progress store operation blocks the exclusive move before Podman or rc changes",
@@ -642,7 +798,8 @@ def t_storage_migration(mod, fixture, archive):
                   and (source / "envs" / name / "env.json").read_bytes() == saved
                   and mod.config_mod.read_rc(rc).get("compute_storage") == "old-volume"
                   and target.is_dir() and not list(target.iterdir())
-                  and len(list(target.parent.glob(f"{target.name}.failed-*"))) == 1, err)
+                  and len(list(target.parent.glob(f"{target.name}.failed-*"))) == 1
+                  and mount_steps == [("mount", dst_graph), ("unmount", dst_graph)], err)
             new_container = None
             phases.clear()
             fail_check = False
@@ -656,6 +813,7 @@ def t_storage_migration(mod, fixture, archive):
             new_container = None
             phases.clear()
             edits.clear()
+            mount_steps.clear()
             rc_conflict = False
             argv_builder.reset_mock()
             err = migrate()
@@ -670,6 +828,9 @@ def t_storage_migration(mod, fixture, archive):
               and [mount["host"] for mount in moved.get("mounts", [])] == [str(copied.parent), str(external)]
               and (source / "envs" / name / "env.json").read_bytes() == saved, err or repr(edits))
         moved_job = target / "jobs" / rec.name
+        check("migration: reports the effective destination mount and removes the source submount after switching",
+              not err and result.get("nosuid") is False and mount_steps == [("mount", dst_graph), ("unmount", src_graph)]
+              and mod.storage_mod.path_has_nosuid(src_graph) and not mod.storage_mod.path_has_nosuid(dst_graph), err)
         check("migration: rewrites managed job log paths without changing the source record",
               moved_job.is_file() and json.loads(moved_job.read_text()).get("log") == str(moved_job.with_suffix(".log"))
               and moved_job.with_suffix(".log").read_bytes() == log.read_bytes() and rec.read_text() == saved_job)
@@ -718,6 +879,248 @@ def t_storage_migration(mod, fixture, archive):
               and all(call.kwargs.get("operator_child") is True for call in argv_builder.call_args_list)
               and any(args[:2] == ("system", "check") for args, _ in phases)
               and not any(args[:2] == ("container", "start") for args, _ in phases), err)
+
+
+def t_migration_mount_change(mod, fixture):
+    src, dst = fixture / "source" / "locachy-compute", fixture / "target" / "locachy-compute"
+    src.mkdir(parents=True)
+    dst.parent.mkdir()
+    rc, mountinfo = fixture / "rc.conf", fixture / "mountinfo"
+    original = 'compute_storage="old-volume"\n'
+    base_mounts = (f"1 0 0:1 / / rw - tmpfs tmpfs rw\n"
+                   f"2 1 0:2 / {src.parent} rw - ext4 /dev/source rw\n")
+
+    def set_dst_mount(mount_id):
+        mountinfo.write_text(base_mounts + f"{mount_id} 1 0:3 / {dst.parent} rw - ext4 /dev/target rw\n")
+
+    fixture_env = {**os.environ, "LOCACHY_COMPUTE_RC": str(rc), "LOCACHY_COMPUTE_RUN": str(RUN / "remount"),
+                   "LOCACHY_COMPUTE_USERNS": "root", "LOCACHY_STORAGE_MOUNTINFO": str(mountinfo)}
+    fixture_env.pop("LOCACHY_COMPUTE_BASE", None)
+    for point, reason in (("stage", "mount changed during staging"),
+                          ("switch", "destination mount changed before switching configuration")):
+        rc.write_text(original)
+        set_dst_mount(3)
+        err = ""
+        with (patch.dict(os.environ, fixture_env, clear=True), patch.object(mod, "_is_real_host_root", return_value=True),
+              patch.object(mod.storage_mod, "resolve_compute_volume", side_effect=lambda name, **kw:
+                           ({"name": name}, {"old-volume": src.parent, "new-volume": dst.parent}[name])),
+              patch.object(mod.storage_mod, "volumes_file_path", return_value=fixture / "volumes.json"),
+              patch.object(mod.config_mod, "update") as update):
+            if point == "stage":
+                real_records = mod._migration_records
+
+                def remount_after_preflight(*args, **kwargs):
+                    recs = real_records(*args, **kwargs)
+                    set_dst_mount(4)
+                    return recs
+
+                seam = patch.object(mod, "_migration_records", side_effect=remount_after_preflight)
+            else:
+                real_lock = mod.storage_mod._lock_volumes
+
+                def remount_before_switch(*args, **kwargs):
+                    fd = real_lock(*args, **kwargs)
+                    set_dst_mount(4)
+                    return fd
+
+                seam = patch.object(mod.storage_mod, "_lock_volumes", side_effect=remount_before_switch)
+            with seam:
+                try:
+                    mod.migrate_storage("new-volume")
+                except mod.ComputeError as exc:
+                    err = str(exc)
+        check(f"migration: destination mount ID change before {point} is refused without switching rc.conf",
+              reason in err and not update.called and rc.read_text() == original and src.is_dir()
+              and dst.exists() == (point == "switch"), err)
+
+
+def t_recreate_instance_in_place(mod, fixture, archive):
+    """Start a stopped old-policy instance; only the Podman engine and cgroups are faked."""
+    base, cg = fixture / "store", fixture / "cgroups"
+    graph = base / "podman"
+    name, old_id, new_id = "existing-env", "a" * 64, "b" * 64
+    target = mod._podman_name(name)
+    tmp, backup = f"{target}-recreate-tmp", f"{target}-recreate-backup"
+    graph.mkdir(parents=True)
+    old_root, new_root = fixture / old_id, fixture / new_id
+    old_root.mkdir()
+    old_root.chmod(0o750)
+    payload = old_root / "payload"
+    payload.write_bytes(b"kept guest data\n")
+    payload.chmod(0o6750)
+    os.link(payload, old_root / "hardlink")
+    (old_root / "symlink").symlink_to("payload")
+    try:
+        os.setxattr(payload, "user.locachy_fixture", b"guest metadata")
+        os.setxattr(old_root, "user.locachy_fixture", b"root metadata")
+        have_xattrs = True
+    except OSError as exc:
+        have_xattrs = False
+        skip("in-place recreation: xattrs", str(exc))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale_sock:
+        # A relative bind path keeps Linux's socket path limit independent of OUT.
+        previous = Path.cwd()
+        os.chdir(old_root)
+        try:
+            stale_sock.bind("stale.sock")
+        finally:
+            os.chdir(previous)
+    mountinfo, mountlog = fixture / "mountinfo", fixture / "mount.log"
+    plain = "1 0 0:1 / / rw - tmpfs tmpfs rw\n"
+    mountinfo.write_text(plain)
+    mount_argv = migration_mount_argv(fixture)
+    with patch.dict(os.environ, LOCACHY_COMPUTE_BASE=str(base), LOCACHY_COMPUTE_CGROUP=str(cg),
+                    LOCACHY_COMPUTE_RUN=str(RUN / "recreate"), LOCACHY_COMPUTE_USERNS="root",
+                    LOCACHY_STORAGE_MOUNTINFO=str(mountinfo)):
+        image_metadata(mod, "fixture", archive)
+        with patch.object(mod, "_podman", return_value=None):
+            mod.env_create(name, "fixture", net="none")
+        launch, args, *_ = mod._prepare_instance(name, mod.LaunchOverrides())
+        security_opts = launch.pop("security_opts")
+        launch.pop("net_prefix")
+        launch["cgroup_parent"] = mod._instance_parent(name)
+        check("runtime security policy is recorded outside the env settings fingerprint",
+              security_opts == list(mod._INSTANCE_SECURITY_OPTS)
+              and not any(arg.startswith("--security-opt=") for arg in args)
+              and launch["fingerprint"] == _hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest())
+        cfg_label = f"{mod._PODMAN_LABEL}.config"
+
+        for case, reason in (("success", ""), ("sync failure", "nested mount"),
+                             ("rename failure", "fixture second rename failed"),
+                             ("fingerprint mismatch", "startup configuration differs"),
+                             ("interrupted before swap", ""), ("interrupted after swap", ""),
+                             ("matching CreateCommand", ""), ("foreign tmp", "is already in use")):
+            interrupted = case.startswith("interrupted")
+            old_cfg = {**launch, "fingerprint": "old-settings"} if case == "fingerprint mismatch" else launch
+            state = {"Status": "exited", "Running": False, "Paused": False, "Pid": 0, "ExitCode": 0,
+                     "StartedAt": "2026-01-01T00:00:00Z"}
+            labels = {mod._PODMAN_LABEL: name, cfg_label: json.dumps(old_cfg)}
+            cfg = {"Labels": labels}
+            if case in ("matching CreateCommand", "interrupted before swap"):
+                cfg["CreateCommand"] = ["podman", "create", "--name", target,
+                                        *(f"--security-opt={opt}" for opt in security_opts), launch["podman_image"]]
+            items = {old_id: {"Name": backup if interrupted else target, "Id": old_id, "Image": launch["podman_image"],
+                              "HostConfig": {}, "State": dict(state), "Config": cfg}}
+            if interrupted:
+                swapped = case == "interrupted after swap"
+                new_cfg = {**launch, "security_opts": security_opts}
+                items[new_id] = {**items[old_id], "Name": target if swapped else tmp, "Id": new_id,
+                                 "State": dict(state), "Config": {"Labels": {**labels, cfg_label: json.dumps(new_cfg)}}}
+                new_root.mkdir()
+                (new_root / "payload").write_bytes(payload.read_bytes())
+                # A killed launcher leaves this reservation as well as the incomplete swap.
+                mod._instances_dir_ready()
+                reservation = {k: launch[k] for k in ("env", "rw_mounts", "raw_rw_mounts")}
+                mod._atomic_write_json(mod._mount_reservation(name), {**reservation, "preparing": True}, 0o644)
+            elif case == "foreign tmp":
+                items[new_id] = {**items[old_id], "Name": tmp, "Id": new_id,
+                                 "Config": {"Labels": {mod._PODMAN_LABEL: "another-env"}}}
+            steps = []
+            mountlog.write_text("")
+            mountinfo.write_text(plain)
+            if case == "sync failure":
+                mountinfo.write_text(plain + f"2 1 0:2 / {new_root / 'nested'} rw - tmpfs tmpfs rw\n")
+
+            def engine(*argv, **kw):
+                if argv[:2] in (("container", "exists"), ("container", "inspect")):
+                    item = next((item for item in items.values() if item["Name"] == argv[-1]), None)
+                    return ("" if item else None) if argv[1] == "exists" else json.dumps([item])
+                if argv[0] == "create":
+                    new_name = argv[argv.index("--name") + 1]
+                    new_labels = dict(argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "--label")
+                    if new_name != tmp or json.loads(new_labels[cfg_label]) != {**launch, "security_opts": security_opts}:
+                        raise AssertionError(f"invalid recreation arguments: {argv!r}")
+                    new_root.mkdir()
+                    (new_root / "nested").mkdir()
+                    (new_root / "base-only").touch()
+                    if have_xattrs:
+                        os.setxattr(new_root, "user.stale", b"removed root attribute")
+                    items[new_id] = {**items[old_id], "Name": new_name, "Id": new_id, "State": dict(state),
+                                     "Config": {"Labels": new_labels}}
+                    steps.append("create")
+                    return new_id
+                if argv[:2] == ("unshare", "--"):
+                    action, src, dst = argv[5:8]
+                    if (argv[4] != "_storage-root" or (action, src, dst) != ("sync", old_id, new_id)
+                            or kw["cwd"] != graph or kw["podman_root"] != graph or argv[8:] != ("/usr/bin/podman",)):
+                        raise AssertionError(f"invalid recreation unshare request: {argv!r} {kw!r}")
+                    steps.append("sync")
+                    mod._migration_root_worker(action, src, Path(dst), mount_argv)
+                    return ""
+                if argv[:2] == ("container", "rename"):
+                    cid, new_name = argv[2:]
+                    steps.append(("rename", cid, new_name))
+                    if new_name not in (target, backup):
+                        raise AssertionError(f"old container not renamed to backup: {argv!r}")
+                    if cid == new_id and case == "rename failure":
+                        raise mod.ComputeError("fixture second rename failed")
+                    if any(item["Name"] == new_name for item in items.values()):
+                        raise AssertionError(f"container name already in use: {new_name}")
+                    items[cid]["Name"] = new_name
+                    return ""
+                if argv[:2] == ("container", "rm"):
+                    cid = argv[-1]
+                    steps.append(("rm", cid))
+                    del items[cid]
+                    if cid == new_id:
+                        shutil.rmtree(new_root)
+                    return ""
+                if argv[:2] == ("container", "start"):
+                    cid = argv[-1]
+                    steps.append(("start", cid))
+                    items[cid]["State"].update(Running=True, Status="running", Pid=12345,
+                                               CgroupPath=launch["cgroup_parent"] + "/guest")
+                    return cid
+                raise AssertionError(f"unexpected recreation Podman call: {argv!r} {kw!r}")
+
+            err, inst = "", {}
+            with (patch.object(mod, "_podman", side_effect=engine),
+                  patch.object(mod, "_podman_argv", return_value=["/usr/bin/podman"]),
+                  patch.object(mod, "_cgroup_direct", return_value=False), patch.object(mod, "_control_request")):
+                try:
+                    inst = mod.env_start(name)
+                except (mod.ComputeError, OSError) as exc:
+                    err = str(exc)
+            swap = ["create", "sync", ("rename", old_id, backup), ("rename", new_id, target)]
+            if interrupted or case == "matching CreateCommand":
+                expected, cid = {
+                    "interrupted before swap": ([("rename", old_id, target), ("rm", new_id)], old_id),
+                    "interrupted after swap": ([("rm", old_id)], new_id),
+                    "matching CreateCommand": ([], old_id),
+                }[case]
+                check(f"in-place recreation: {case} starts the preserved container without creating another root",
+                      not err and steps == [*expected, ("start", cid)] and inst.get("id") == cid
+                      and set(items) == {cid} and items[cid]["Name"] == target
+                      and (fixture / cid / "payload").read_bytes() == b"kept guest data\n"
+                      and not mod._mount_reservation(name).exists() and not mountlog.read_text(), err or repr(steps))
+                if new_root.exists():
+                    shutil.rmtree(new_root)
+                continue
+            if case == "foreign tmp":
+                check("in-place recreation: a different env's temporary name collision is never removed",
+                      reason in err and not steps and set(items) == {old_id, new_id}
+                      and not mod._mount_reservation(name).exists(), err or repr(steps))
+                continue
+            if case == "success":
+                check("in-place recreation starts the new ID only after swapping names and removing the old container",
+                      not err and steps == [*swap, ("rm", old_id), ("start", new_id)] and inst.get("id") == new_id
+                      and set(items) == {new_id} and items[new_id]["Name"] == target, err or repr(steps))
+                check("in-place recreation preserves the verified writable root and removes stale base files",
+                      not err and mod._migration_manifest(old_root) == mod._migration_manifest(new_root)
+                      and not (new_root / "stale.sock").exists() and not (new_root / "base-only").exists(), err)
+                shutil.rmtree(new_root, ignore_errors=True)
+            else:
+                expected = {"sync failure": ["create", "sync", ("rm", new_id)],
+                            "rename failure": [*swap, ("rename", old_id, target), ("rm", new_id)],
+                            "fingerprint mismatch": []}[case]
+                check(f"in-place recreation: {case} leaves the old container under its original name",
+                      reason in err and steps == expected and set(items) == {old_id}
+                      and items[old_id]["Name"] == target and not new_root.exists()
+                      and payload.read_bytes() == b"kept guest data\n" and not mod._mount_reservation(name).exists(),
+                      err or repr(steps))
+            check(f"in-place recreation: {case} leaves no temporary root mounts",
+                  mountlog.read_text().splitlines() == ([] if case == "fingerprint mismatch" else
+                  [f"mount {old_id}", f"mount {new_id}", f"unmount {new_id}", f"unmount {old_id}"]))
 
 
 def t_store_paths(ra, op, compute, renv, root_cli):
@@ -3255,10 +3658,13 @@ shutil.rmtree(bad_env_dir)
 # Isolated fixtures for nested namespaces, subordinate IDs and store migrations.
 t_nested_launch(_cm0, OUT / "nested-launch", tar_path)
 t_storage_nosuid(_cm0, OUT / "nosuid")
+t_podman_store_mount(_cm0, OUT / "podman-store-mount")
 t_operator_subid_allocation(_cm0, OUT / "subid-allocation")
 t_migration_root_worker(_cm0, OUT / "migration-root-worker")
 t_empty_storage_migration(_cm0, OUT / "empty-storage-migration")
 t_storage_migration(_cm0, OUT / "storage-migration", tar_path)
+t_migration_mount_change(_cm0, OUT / "migration-mount-change")
+t_recreate_instance_in_place(_cm0, OUT / "recreate-instance", tar_path)
 
 print("DRIVER-DONE", flush=True)
 sys.exit(0 if fails == 0 else 1)

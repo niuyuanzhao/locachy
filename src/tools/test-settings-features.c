@@ -895,7 +895,10 @@ int main(void)
     assert(strstr(line, "3 CDI GPU device(s): example.test/gpu"));
     item_text(compute_index() + 3, line, sizeof line);
     assert(compute_snap.storage_nosuid == 1 && strstr(line, "data") && strstr(line, "m: unmount") &&
-           strstr(line, "nosuid: no guest setuid/nested containers"));
+           strstr(line, "Podman store nosuid") &&
+           !strstr(line, "no guest setuid/nested containers"));
+    row_hint_text(compute_index() + 3, line, sizeof line);
+    assert(strstr(line, "optional storage move") && strstr(line, "repaired in place"));
     item_text(compute_index() + 4, line, sizeof line);
     assert(strstr(line, "imgs:1") && strstr(line, "envs:1/1") && strstr(line, "jobs:1/1") && strstr(line, "vms:0/1"));
     item_text(compute_index() + 5, line, sizeof line);
@@ -918,14 +921,16 @@ int main(void)
     capture_storage_form = 1;
     assert(page_key('\n') && fake_key_pos == nfake_keys && !storage_job && !jobs_double_last[0]);
     capture_storage_form = 0;
-    assert(strstr(storage_form_text, "Current storage: data") && strstr(storage_form_text, "nosuid") &&
-           strstr(storage_form_text, "kept intact as a rollback copy") &&
+    assert(strstr(storage_form_text, "Current storage: data [MOUNTED] (/srv/storage/data/locachy-compute)") &&
+           !strstr(storage_form_text, "[MOUNTED] [nosuid]") &&
+           strstr(storage_form_text, "Podman store: nosuid (nested containers unavailable)") &&
+           strstr(storage_form_text, "Optional move (space/disk); nested containers work in place; old store kept.") &&
            strstr(storage_form_text, "data [MOUNTED] (/srv/storage/data/locachy-compute, 500.0 GiB free)") &&
            strstr(storage_form_text, "offline [UNMOUNTED] (/srv/storage/offline/locachy-compute") &&
            strstr(storage_form_text, "root disk (/var/lib/locachy/compute)") &&
-           strstr(storage_form_text, "Stop running containers:") && strstr(storage_form_text, "< Yes >") &&
+           strstr(storage_form_text, "Stop containers to move:") && strstr(storage_form_text, "< Yes >") &&
            strstr(storage_form_text, "[ Migrate & Save ]") && strstr(storage_form_text, "[ Cancel ]") &&
-           !strstr(storage_form_text, "< bulk"));
+           !strstr(storage_form_text, "fix nosuid") && !strstr(storage_form_text, "< bulk"));
 
     fake_keys[0] = K_EOL; fake_keys[1] = K_UP; fake_keys[2] = '\n';
     nfake_keys = 3; fake_key_pos = 0;
@@ -972,11 +977,20 @@ int main(void)
     assert(page_key('\n') && fake_key_pos == nfake_keys && storage_job &&
            !strcmp(jobs_double_last, "storage-set-compute data"));
     capture_storage_form = 0;
-    assert(strstr(storage_form_text, "(no containers running)"));
+    assert(strstr(storage_form_text, "Podman store: ready") &&
+           strstr(storage_form_text, "old store kept") &&
+           strstr(storage_form_text, "(no containers running)"));
     jobs_double_status = 1;
     storage_check();
     assert(!storage_job && !compute_storage_cfg[0] && strstr(notice, "Storage operation failed: working"));
     jobs_double_status = 0;
+    fake_compute_status = "meta\tstorage_volume\t\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t0\nmeta\tstorage_error\tnosuid check failed\n";
+    fake_keys[0] = 27; nfake_keys = 1; fake_key_pos = 0;
+    storage_form_text[0] = '\0';
+    capture_storage_form = 1;
+    assert(page_key('\n') && fake_key_pos == 1);
+    capture_storage_form = 0;
+    assert(strstr(storage_form_text, "Podman store: status unavailable") && !strstr(storage_form_text, "Podman store: ready"));
     fake_storage_status = "{\"compute_storage\":\"data\"}";
     fake_compute_status = storage_compute_running;
     const int migrate_without_stopping[] = { K_LEFT, K_DOWN, K_RIGHT, K_DOWN, '\n' };

@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 16:11+0000\n"
+"POT-Creation-Date: 2026-12-03 19:02+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -10205,7 +10205,7 @@ msgid "Target storage:"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Stop running containers:"
+msgid "Stop containers to move:"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10285,7 +10285,7 @@ msgstr ""
 
 #: progs/settings-compute.inc
 #, c-format
-msgid "Current storage: %s%s%s (%s)"
+msgid "Current storage: %s%s (%s)"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -10297,17 +10297,28 @@ msgid " [UNMOUNTED]"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid " [nosuid]"
+msgid "Podman store: status unavailable"
 msgstr ""
 
 #: progs/settings-compute.inc
-msgid "Compute Storage Migration"
+msgid "Podman store: unmounted"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Podman store: nosuid (nested containers unavailable)"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Podman store: ready"
 msgstr ""
 
 #: progs/settings-compute.inc
 msgid ""
-"The previous store is kept intact as a rollback copy; running VMs must be "
-"shut down first."
+"Optional move (space/disk); nested containers work in place; old store kept."
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Compute Storage Migration (Optional)"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -15800,7 +15811,7 @@ msgid "Compute GPU passthrough"
 msgstr ""
 
 #: progs/settings.c
-msgid " [nosuid: no guest setuid/nested containers]"
+msgid " [Podman store nosuid]"
 msgstr ""
 
 #: progs/settings.c
@@ -17366,7 +17377,8 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"Enter or Left/Right: open storage migration   m: mount/unmount current volume"
+"Enter or Left/Right: optional storage move (Podman nosuid is repaired in "
+"place)   m: mount/unmount"
 msgstr ""
 
 #: progs/settings.c

@@ -118,11 +118,27 @@ locachy-storage remove pool [--wipe] [--delete-key]
 
 Freshly formatted `ext4` and `btrfs` root directories are chowned to uid/gid `1000:1000`.
 
+Managed secondary volumes at `/srv/storage/<name>` and their `~/Drives/<name>`
+projections stay mounted `nosuid,nodev`. When a POSIX Linux volume (`btrfs`,
+`ext4`, `xfs`) hosts the compute store, LOCachy makes a private bind mount of
+`<base>/podman` onto itself, retaining `nodev` but dropping `nosuid` only there.
+Before clearing `nosuid`, LOCachy verifies every path component has no symlinks,
+that `<base>/podman` is mode `0700` owned by the operator, and that the tree
+contains no nested mounts, no setuid/setgid files outside the operator's UID/GID
+and subordinate ranges, and no host-namespace file capabilities. The rest of the
+volume, including `data/`, `vms/`, `jobs/` and other user files, retains
+`nosuid,nodev`.
+
+Non-POSIX filesystems (`vfat`, `exfat`, `ntfs`) and filesystems with
+superblock-level `nosuid` are refused for compute storage: a bind mount cannot
+make a usable store there. `locachy-storage umount` refuses while containers are
+still running and unmounts `<base>/podman` before unmounting the volume.
+
 ## Settings integration
 
-**Settings → Storage → Storage Volumes** lists the managed volumes and unmanaged internal disks. Choose the compute store under **Settings → Compute & VMs → Compute Node → Compute storage volume**. The default `compute_storage=""` in `/etc/locachy/rc.conf` uses `/var/lib/locachy/compute` on the root disk. A mounted `compute` or `shared` volume can provide more space, but managed secondary volumes retain `nosuid,nodev`. Guest setuid helpers (`sudo`, `newuidmap`) and nested rootless containers need a store without `nosuid`, such as the root-disk store when its filesystem is mounted without that option. Settings and `locachy-compute status` report the active store's `nosuid` state (`storage.nosuid` in JSON, `storage_nosuid` in TSV).
+**Settings → Storage → Storage Volumes** lists the managed volumes and unmanaged internal disks. Choose the compute store under **Settings → Compute & VMs → Compute Node → Compute storage volume**. The default `compute_storage=""` in `/etc/locachy/rc.conf` uses `/var/lib/locachy/compute` on the root disk. The private mount lets guest setuid helpers (`sudo`, `newuidmap`) and nested rootless containers work in place on an eligible Linux volume as on the root disk; see [Unprivileged containers](COMPUTE.md#unprivileged-containers). Settings and `locachy-compute status` report whether the active Podman store still sees `nosuid`, checking its live mount namespace when present (`storage.nosuid` in JSON, `storage_nosuid` in TSV).
 
-Changing the store opens one form showing the current and target stores, the active store's `nosuid` state, and the running containers and VMs. You can let migration stop the containers cleanly (`--stop-envs` on the command line), but must shut down running VMs cleanly first. Both `set-compute-storage` and `locachy-compute storage migrate <name|none> [--stop-envs]` accept `none` for the root disk. The destination store must be empty; only after the copy is verified does migration switch `rc.conf` atomically. The old store remains intact as a rollback copy and is never auto-deleted. See [Migrate compute storage](COMPUTE.md#migrate-compute-storage) for what is copied, checked, and updated, and [Unprivileged containers](COMPUTE.md#unprivileged-containers) for nested-container support.
+Migration is for moving the store, not for fixing `nosuid` or applying container runtime policy updates. It works in either direction between the root disk and any mounted POSIX Linux `compute` or `shared` volume without superblock-level `nosuid`. The Settings form shows the current and target stores, the active store's `nosuid` state, and running containers and VMs. You can let migration stop the containers cleanly (`--stop-envs`); shut down running VMs first. Both `locachy-storage set-compute-storage` and `locachy-compute storage migrate` accept `none` for the root disk. The destination store must be empty. Migration prepares the destination's private Podman mount where needed and removes it on rollback. After verifying the copy and switching `rc.conf` atomically, it unmounts the old Podman bind mount so the old volume can be unmounted, without deleting the rollback copy. See [Migrate compute storage](COMPUTE.md#migrate-compute-storage) for details.
 
 ## Tests
 
