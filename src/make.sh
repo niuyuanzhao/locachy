@@ -801,6 +801,9 @@ install -m 755 "$src/link/locachy-efi" /usr/local/bin/locachy-efi
 install -m 755 "$src/link/locachy-storage" /usr/local/bin/locachy-storage
 install -m 755 "$src/link/locachy-pair" /usr/local/bin/locachy-pair
 install -m 755 "$src/link/locachy-compute" /usr/local/bin/locachy-compute
+if [ -d /run/locachy/compute ] && [ ! -L /run/locachy/compute ] && [ ! -e /run/locachy/compute/migrate.lock ]; then
+    python3 -I -c 'import os; fd = os.open("/run/locachy/compute/migrate.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644); os.fchmod(fd, 0o644); os.close(fd)'
+fi
 install -m 755 "$src/link/compute-client" "$lib/compute-client"
 install -d -m 755 "$lib/shutdown.d"
 install -m 755 "$src/link/compute-shutdown" "$lib/shutdown.d/compute"

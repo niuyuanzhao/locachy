@@ -229,11 +229,12 @@ a shell is not necessarily bootable.
 
 A normal stop and start preserve the writable root; reset and removal discard
 it. If LOCachy changes the container runtime security policy (for example,
-`/proc/*` masking or seccomp), the next start of a stopped container applies the
-new policy in place, provided its `env.json` startup fingerprint still matches.
-`locachy-compute` recreates the Podman container in the same store, copies its
-writable root and verifies the copy with SHA-256, atomically swaps the container
-name, then starts it. No reset or storage migration is needed.
+`/proc/*` masking, seccomp, or user-namespace capabilities), the next start of
+a stopped container applies the new policy in place, provided its `env.json`
+startup fingerprint still matches. `locachy-compute` recreates the Podman
+container in the same store, copies its writable root and verifies the copy
+with SHA-256, atomically swaps the container name, then starts it. No reset or
+storage migration is needed.
 
 Old launcher roots and data are not migrated. Import a checked archive under a
 new image name and create a new environment to replace an old launcher environment.
@@ -384,19 +385,25 @@ and `locachy-compute status` report whether the active Podman store still sees
 `nosuid`, checking its live namespace when present (`storage.nosuid` in JSON,
 `storage_nosuid` in TSV).
 
-System containers launch with `--security-opt=unmask=/proc/*` and
-`--security-opt=seccomp=unconfined` so nested user, UTS, and PID namespaces
-can mount their own `/proc`, set hostnames, and use normal Linux syscalls
-(such as `io_uring`) inside the guest. They keep `--privileged=false`,
-private PID, IPC, UTS, and cgroup namespaces, and all `/sys/*` masks.
+System containers launch with `--security-opt=unmask=/proc/*`,
+`--security-opt=seccomp=unconfined`, and `--cap-add=SYS_ADMIN` (scoped strictly
+to the rootless user namespace) so guest `newuidmap`/`newgidmap` can map
+non-root users' nested user namespaces, nested PID/mount namespaces can mount
+their own `/proc`, and normal Linux syscalls (such as `io_uring`) work inside
+the guest. They keep `--privileged=false`, private PID, IPC, UTS, and cgroup
+namespaces, and all `/sys/*` masks, and receive the `pids` cgroup v2 controller
+alongside `cpu` and `memory` whenever the parent cgroup offers it.
 Application-container hardening is unchanged.
 
 When the compute service initializes or extends the operator's subordinate
 UID and GID ranges, it provisions 262,144 IDs (minimum 65,536). When extending
-an existing range, it keeps the start unchanged if the space immediately
-after it is free and no instances are running. The larger mapping lets guest
-users' standard subordinate ID ranges fit within the outer user namespace
-without overlapping the guest's system or dynamically allocated UIDs.
+existing ranges while no instances are running, it leaves the existing lines
+untouched and appends additional free subordinate IDs (`usermod --add-subuids`
+and `--add-subgids`, which also works while non-compute operator processes such
+as `locachy-docs` are running), so existing inode IDs never move and rootless
+Podman maps all entries in order. The larger mapping lets guest users' standard
+subordinate ID ranges fit within the outer user namespace without overlapping
+the guest's system or dynamically allocated UIDs.
 
 Host paths and devices exposed to the guest are limited by the operator's
 host permissions and the configured bindings. Do not move old mapped roots,

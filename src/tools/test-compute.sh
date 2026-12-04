@@ -225,14 +225,53 @@ def t_nested_launch(mod, fixture, archive):
                 err = str(exc)
         calls = [call.args for call in podman.call_args_list]
         create = next((args for args in calls if args[0] in ("run", "create") or args[:2] == ("container", "create")), ())
-        check("system container launch: unmasks only /proc and disables app seccomp for nested namespaces while keeping other isolation",
+        check("system container launch: unmasks only /proc, adds userns SYS_ADMIN, and disables app seccomp while keeping other isolation",
               not err and launch.get("id") == cid and "--security-opt=unmask=/proc/*" in create
-              and "--security-opt=seccomp=unconfined" in create
+              and "--security-opt=seccomp=unconfined" in create and "--cap-add=SYS_ADMIN" in create
               and not any(arg.startswith("--security-opt=") and "unmask=" in arg
                           and arg != "--security-opt=unmask=/proc/*" for arg in create)
               and all(arg in create for arg in ("--privileged=false", "--read-only=false", "--userns=host",
                                                "--pid=private", "--ipc=private", "--uts=private", "--cgroupns=private",
                                                "--security-opt=no-new-privileges=false")), err or repr(create))
+        for cg_case, avail, want in (("delegates pids when parent offers it", "cpuset cpu memory pids", "+cpu +memory +pids\n"),
+                                     ("uses required controllers when parent omits pids", "cpu memory", "+cpu +memory\n")):
+            croot = fixture / f"cg-ctrl-{avail.replace(' ', '-')}"
+            csub = croot / "locachy-compute"
+            csub.mkdir(parents=True)
+            (croot / "cgroup.controllers").write_text(avail + "\n")
+            (croot / "cgroup.subtree_control").write_text("")
+            (csub / "cgroup.controllers").write_text(avail + "\n")
+            (csub / "cgroup.subtree_control").write_text("")
+            (csub / f"env-{name}/podman").mkdir(parents=True)
+            (csub / f"env-{name}/cgroup.subtree_control").write_text("")
+            (csub / f"env-{name}/podman/cgroup.subtree_control").write_text("")
+            with (patch.dict(os.environ, LOCACHY_COMPUTE_CGROUP=str(csub)),
+                  patch.object(mod, "_is_real_host_root", return_value=False),
+                  patch.object(mod, "_cgroup_set_limits")):
+                mod._delegate_instance(name)
+            got = [(csub / p).read_text() for p in ("cgroup.subtree_control",
+                                                    f"env-{name}/cgroup.subtree_control",
+                                                    f"env-{name}/podman/cgroup.subtree_control")]
+            check(f"cgroup delegation: {cg_case}", got == [want, want, want], repr(got))
+        ro_run = fixture / "ro-run"
+        ro_run.mkdir()
+        err = ""
+        real_open = mod.os.open
+        def deny_missing_lock(p, flags, *a, **kw):
+            if str(p) == str(ro_run / "migrate.lock"):
+                raise (PermissionError(errno.EACCES, "Permission denied", str(p))
+                       if flags & os.O_CREAT else FileNotFoundError(errno.ENOENT, "No such file", str(p)))
+            return real_open(p, flags, *a, **kw)
+        with (patch.dict(os.environ, LOCACHY_COMPUTE_RUN=str(ro_run)),
+              patch.object(mod.os, "geteuid", return_value=1000),
+              patch.object(mod.os, "open", side_effect=deny_missing_lock)):
+            try:
+                with mod._migration_guard():
+                    pass
+            except mod.ComputeError as exc:
+                err = str(exc)
+        check("migration lock: non-root missing lock reports actionable repair hint",
+              "locachy-compute repair-modes" in err and "reboot" in err, err)
 
 
 def migration_mount_argv(fixture):
@@ -467,17 +506,23 @@ def t_operator_subid_allocation(mod, fixture):
     base = fixture / "store"
     (base / "podman/vfs").mkdir(parents=True)
     short = f"{user}:500000:65536\n"
-    for case, uid_lines, gid_lines, live, new, old, error in (
+    for case, uid_lines, gid_lines, live, new, refresh, error in (
         ("provisions 262144 IDs in each table", "other:100000:300000\n", "other:100000:300000\n", False,
-         "400000-662143", None, ""),
-        ("extends in place and refreshes an existing idle Podman namespace", short, short, False,
-         "500000-762143", "500000-565535", ""),
-        ("does not extend while a container cgroup is populated", short, short, True, None, None, ""),
-        ("does not move a blocked range", short, short + "other:565536:65536\n", False, None, None, ""),
+         "400000-662143", False, ""),
+        ("appends adjacent IDs without --del-subuids and refreshes an existing idle Podman namespace",
+         short, short, False, "565536-762143", True, ""),
+        ("does not extend while a container cgroup is populated", short, short, True, None, False, ""),
+        ("appends the next free block without moving a blocked first range",
+         short, short + "other:565536:65536\n", False, "631072-827679", True, ""),
+        ("skips extension when SUB_UID_MAX leaves no free block",
+         short, short + "other:565536:600000000\n", False, None, False, ""),
         ("leaves sufficiently large ranges alone", f"{user}:500000:262144\n", f"{user}:500000:262144\n",
-         False, None, None, ""),
+         False, None, False, ""),
+        ("treats multiple entries totaling 262144 IDs as already sufficient",
+         f"{user}:500000:65536\n{user}:565536:196608\n", f"{user}:500000:65536\n{user}:565536:196608\n",
+         False, None, False, ""),
         ("refuses a first range below the minimum despite a later range", short,
-         f"{user}:500000:65535\n{user}:900000:262144\n", False, None, None, "/etc/subgid"),
+         f"{user}:500000:65535\n{user}:900000:262144\n", False, None, False, "/etc/subgid"),
     ):
         subuid.write_text(uid_lines)
         subgid.write_text(gid_lines)
@@ -494,13 +539,13 @@ def t_operator_subid_allocation(mod, fixture):
             except mod.ComputeError as exc:
                 err = str(exc)
         edits = [tuple(call.args[0]) for call in run.call_args_list]
-        expected = {f"--{op}-sub{kind}s": block for op, block in (("add", new), ("del", old)) if block
-                    for kind in ("uid", "gid")}
+        expected = {f"--add-sub{kind}s": new for kind in ("uid", "gid")} if new else {}
         got = {argv[i]: argv[i + 1] for argv in edits for i in range(1, len(argv) - 1, 2)}
         check(f"operator subids: {case}",
               (error in err if error else not err) and got == expected and len(edits) == bool(expected)
               and all(Path(argv[0]).name == "usermod" and argv[-1] == user for argv in edits)
-              and [call.args for call in podman.call_args_list] == ([("system", "migrate")] if old else [])
+              and not any(arg.startswith("--del-sub") for argv in edits for arg in argv)
+              and [call.args for call in podman.call_args_list] == ([("system", "migrate")] if refresh else [])
               and subuid.read_text() == uid_lines and subgid.read_text() == gid_lines, err or repr(edits))
 
 
@@ -977,33 +1022,40 @@ def t_recreate_instance_in_place(mod, fixture, archive):
             mod.env_create(name, "fixture", net="none")
         launch, args, *_ = mod._prepare_instance(name, mod.LaunchOverrides())
         security_opts = launch.pop("security_opts")
+        cap_adds = launch.pop("cap_adds")
         launch.pop("net_prefix")
         launch["cgroup_parent"] = mod._instance_parent(name)
         check("runtime security policy is recorded outside the env settings fingerprint",
-              security_opts == list(mod._INSTANCE_SECURITY_OPTS)
-              and not any(arg.startswith("--security-opt=") for arg in args)
+              security_opts == list(mod._INSTANCE_SECURITY_OPTS) and cap_adds == list(mod._INSTANCE_CAP_ADDS)
+              and not any(arg.startswith(("--security-opt=", "--cap-add=")) for arg in args)
               and launch["fingerprint"] == _hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest())
         cfg_label = f"{mod._PODMAN_LABEL}.config"
+        full_policy = {"security_opts": security_opts, "cap_adds": cap_adds}
 
-        for case, reason in (("success", ""), ("sync failure", "nested mount"),
+        for case, reason in (("success", ""), ("missing cap_adds", ""), ("sync failure", "nested mount"),
                              ("rename failure", "fixture second rename failed"),
                              ("fingerprint mismatch", "startup configuration differs"),
                              ("interrupted before swap", ""), ("interrupted after swap", ""),
                              ("matching CreateCommand", ""), ("foreign tmp", "is already in use")):
             interrupted = case.startswith("interrupted")
-            old_cfg = {**launch, "fingerprint": "old-settings"} if case == "fingerprint mismatch" else launch
+            old_cfg = {**launch, "fingerprint": "old-settings"} if case == "fingerprint mismatch" else (
+                {**launch, "security_opts": security_opts} if case == "missing cap_adds" else launch)
             state = {"Status": "exited", "Running": False, "Paused": False, "Pid": 0, "ExitCode": 0,
                      "StartedAt": "2026-01-01T00:00:00Z"}
             labels = {mod._PODMAN_LABEL: name, cfg_label: json.dumps(old_cfg)}
             cfg = {"Labels": labels}
             if case in ("matching CreateCommand", "interrupted before swap"):
                 cfg["CreateCommand"] = ["podman", "create", "--name", target,
+                                        *(f"--security-opt={opt}" for opt in security_opts),
+                                        *(f"--cap-add={cap}" for cap in cap_adds), launch["podman_image"]]
+            elif case == "missing cap_adds":
+                cfg["CreateCommand"] = ["podman", "create", "--name", target,
                                         *(f"--security-opt={opt}" for opt in security_opts), launch["podman_image"]]
             items = {old_id: {"Name": backup if interrupted else target, "Id": old_id, "Image": launch["podman_image"],
                               "HostConfig": {}, "State": dict(state), "Config": cfg}}
             if interrupted:
                 swapped = case == "interrupted after swap"
-                new_cfg = {**launch, "security_opts": security_opts}
+                new_cfg = {**launch, **full_policy}
                 items[new_id] = {**items[old_id], "Name": target if swapped else tmp, "Id": new_id,
                                  "State": dict(state), "Config": {"Labels": {**labels, cfg_label: json.dumps(new_cfg)}}}
                 new_root.mkdir()
@@ -1028,7 +1080,7 @@ def t_recreate_instance_in_place(mod, fixture, archive):
                 if argv[0] == "create":
                     new_name = argv[argv.index("--name") + 1]
                     new_labels = dict(argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "--label")
-                    if new_name != tmp or json.loads(new_labels[cfg_label]) != {**launch, "security_opts": security_opts}:
+                    if new_name != tmp or json.loads(new_labels[cfg_label]) != {**launch, **full_policy}:
                         raise AssertionError(f"invalid recreation arguments: {argv!r}")
                     new_root.mkdir()
                     (new_root / "nested").mkdir()
@@ -1101,11 +1153,11 @@ def t_recreate_instance_in_place(mod, fixture, archive):
                       reason in err and not steps and set(items) == {old_id, new_id}
                       and not mod._mount_reservation(name).exists(), err or repr(steps))
                 continue
-            if case == "success":
-                check("in-place recreation starts the new ID only after swapping names and removing the old container",
+            if case in ("success", "missing cap_adds"):
+                check(f"in-place recreation ({case}) starts the new ID only after swapping names and removing the old container",
                       not err and steps == [*swap, ("rm", old_id), ("start", new_id)] and inst.get("id") == new_id
                       and set(items) == {new_id} and items[new_id]["Name"] == target, err or repr(steps))
-                check("in-place recreation preserves the verified writable root and removes stale base files",
+                check(f"in-place recreation ({case}) preserves the verified writable root and removes stale base files",
                       not err and mod._migration_manifest(old_root) == mod._migration_manifest(new_root)
                       and not (new_root / "stale.sock").exists() and not (new_root / "base-only").exists(), err)
                 shutil.rmtree(new_root, ignore_errors=True)

@@ -408,7 +408,9 @@ def _migration_guard(*, exclusive: bool = False):
         except FileNotFoundError:
             fd = os.open(path, flags | os.O_CREAT, 0o644)
     except OSError as exc:
-        raise ComputeError(f"compute migration lock {path} cannot be created or opened by uid {os.geteuid()}: {exc}") from exc
+        hint = ("; run 'locachy-compute repair-modes' as root or reboot"
+                if exc.errno in (errno.EACCES, errno.EPERM) and os.geteuid() != 0 and not path.exists() else "")
+        raise ComputeError(f"compute migration lock {path} cannot be created or opened by uid {os.geteuid()}: {exc}{hint}") from exc
     with _FileLock(fd, exclusive=exclusive) as lock:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -3069,12 +3071,13 @@ def _cgroup_set_limits(cg: Path, memory: str = "", cpu: str = "") -> None:
 
 def _cgroup_controllers_enable() -> None:
     """Root, in serve and repair-modes: the compute cgroup hands its groups the cpu
-    and memory controllers that connections' memory.max and cpu.max need, asking its
-    parent to pass them down first when it does not yet. ComputeError with the
-    reason when that fails (only a test's plain directory, with
-    LOCACHY_COMPUTE_ALLOW_NO_CGROUP=1, is left as it is)."""
+    and memory controllers that connections' memory.max and cpu.max need (plus pids
+    when the parent cgroup offers it for nested containers), asking its parent to
+    pass them down first when it does not yet. ComputeError with the reason when
+    that fails (only a test's plain directory, with LOCACHY_COMPUTE_ALLOW_NO_CGROUP=1,
+    is left as it is)."""
     root = cgroup_root()
-    wanted = " ".join(f"+{c}" for c in _CGROUP_CONTROLLERS) + "\n"
+    controllers = _CGROUP_CONTROLLERS
     try:
         # Keep the same traversal permissions when the first command comes
         # from a restrictive SSH umask. The controller files remain root's.
@@ -3083,11 +3086,15 @@ def _cgroup_controllers_enable() -> None:
             if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") == "1":
                 return
             raise ComputeError(f"{root} is not a cgroup v2 directory")
-        if not set(_CGROUP_CONTROLLERS) <= set((root / "cgroup.controllers").read_text(encoding="utf-8").split()):
+        parent_ctrl = root.parent / "cgroup.controllers"
+        avail = set(parent_ctrl.read_text(encoding="utf-8").split()) if parent_ctrl.is_file() else set()
+        controllers = (*_CGROUP_CONTROLLERS, *(c for c in _CGROUP_OPTIONAL_CONTROLLERS if c in avail))
+        wanted = " ".join(f"+{c}" for c in controllers) + "\n"
+        if not set(controllers) <= set((root / "cgroup.controllers").read_text(encoding="utf-8").split()):
             (root.parent / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
         (root / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
     except OSError as exc:
-        raise ComputeError(f"cannot enable the {' and '.join(_CGROUP_CONTROLLERS)} controllers on {root}: "
+        raise ComputeError(f"cannot enable the {', '.join(controllers)} controllers on {root}: "
                            f"{exc}") from exc
 
 
@@ -3405,8 +3412,9 @@ def env_remove(name: str) -> None:
 _CGROUP_LAUNCHER_RE = re.compile(r"env-[A-Za-z0-9][A-Za-z0-9._-]{0,63}/podman/launcher")
 # A VM's cgroup gets this grace after TERM before cgroup.kill.
 _CGROUP_STOP_GRACE = 2.0
-# The controllers the compute cgroup and an instance hand on (memory.max, cpu.max).
+# Required controllers for limits; optional controllers delegated when offered by the parent.
 _CGROUP_CONTROLLERS = ("cpu", "memory")
+_CGROUP_OPTIONAL_CONTROLLERS = ("pids",)
 # What a group gone meanwhile gives: ENOENT by path, ENODEV on an open file.
 _CGROUP_GONE = (errno.ENOENT, errno.ENODEV)
 
@@ -3838,7 +3846,7 @@ def _prepare_instance(name: str, opts: LaunchOverrides) -> tuple[dict, list[str]
               "mounts": mounts,
               "rw_mounts": [m["host"] for m in mounts if m["mode"] == "rw"],
               "raw_rw_mounts": [m["host"] for m in raw_mounts if m["mode"] == "rw"], "fingerprint": fingerprint,
-              "security_opts": list(_INSTANCE_SECURITY_OPTS)}
+              "security_opts": list(_INSTANCE_SECURITY_OPTS), "cap_adds": list(_INSTANCE_CAP_ADDS)}
     launch["net_prefix"] = prefix
     return launch, args, raw_mounts, [m["host"] for m in volumes if m["mode"] == "rw"]
 
@@ -3856,6 +3864,7 @@ INSTANCE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Env settings that change the instance itself: they apply when it starts.
 _INSTANCE_KEYS = ("gpu", "net", "mounts", "volumes", "devices", "memory_max", "cpu_max", "init")
 _INSTANCE_SECURITY_OPTS = ("no-new-privileges=false", "unmask=/proc/*", "seccomp=unconfined")
+_INSTANCE_CAP_ADDS = ("SYS_ADMIN",)
 _PODMAN_LABEL = "org.locachy.compute.instance"
 _PODMAN_STOP_SECONDS = 10
 
@@ -4074,7 +4083,9 @@ def _delegate_instance(name: str) -> None:
     if not isinstance(memory, str) or not MEM_RE.fullmatch(memory):
         raise ComputeError(f"invalid instance memory limit: {memory!r}")
     _cgroup_set_limits(cg.parent, memory, parse_cpu_limit(meta.get("cpu_max")) or "max 100000")
-    wanted = " ".join(f"+{c}" for c in _CGROUP_CONTROLLERS) + "\n"
+    root_ctrl = cg.parent.parent / "cgroup.controllers"
+    avail = set(root_ctrl.read_text(encoding="utf-8").split()) if root_ctrl.is_file() else set()
+    wanted = " ".join(f"+{c}" for c in (*_CGROUP_CONTROLLERS, *(c for c in _CGROUP_OPTIONAL_CONTROLLERS if c in avail))) + "\n"
     (cg.parent / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
     cg.mkdir(exist_ok=True)
     (cg / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
@@ -4233,6 +4244,7 @@ def _instance_create_args(name: str, target: str, launch: dict, parent: str, arg
         "--cgroup-parent", parent, "--cgroups=enabled", "--cgroupns=private", "--restart=no",
         "--userns=host", "--pid=private", "--ipc=private", "--uts=private",
         *(f"--security-opt={opt}" for opt in _INSTANCE_SECURITY_OPTS),
+        *(f"--cap-add={cap}" for cap in _INSTANCE_CAP_ADDS),
         "--systemd=true", "--init=false", "--privileged=false", "--read-only=false", "--pids-limit=-1",
         "--log-driver=k8s-file", "--log-opt=max-size=10mb", *args,
     ]
@@ -4245,14 +4257,25 @@ def _instance_parent(name: str) -> str:
     return "/" + str(cg.relative_to(mount))
 
 
-def _container_security_opts(item: dict) -> list[str] | None:
-    if isinstance(opts := item["locachy"].get("security_opts"), list):
-        return list(opts)
+def _container_runtime_policy(item: dict) -> tuple[list[str], list[str]] | None:
     cmd = (item.get("Config") or {}).get("CreateCommand")
-    if isinstance(cmd, list) and cmd:
-        return [arg.removeprefix("--security-opt=") for arg in cmd
-                if isinstance(arg, str) and arg.startswith("--security-opt=")]
-    return None
+    cmd_list = (cmd[:cmd.index("--")] if "--" in cmd else cmd) if isinstance(cmd, list) and cmd else None
+    sec = item["locachy"].get("security_opts")
+    caps = item["locachy"].get("cap_adds")
+    if not isinstance(sec, list):
+        if cmd_list is None:
+            return None
+        sec = [arg.removeprefix("--security-opt=") for arg in cmd_list
+               if isinstance(arg, str) and arg.startswith("--security-opt=")]
+    if not isinstance(caps, list):
+        if cmd_list is None:
+            return None
+        caps = [arg.removeprefix("--cap-add=") if arg.startswith("--cap-add=") else cmd_list[i + 1]
+                for i, arg in enumerate(cmd_list)
+                if isinstance(arg, str) and (arg.startswith("--cap-add=")
+                                             or (arg == "--cap-add" and i + 1 < len(cmd_list)
+                                                 and isinstance(cmd_list[i + 1], str)))]
+    return list(sec), list(caps)
 
 
 def _recover_recreate_instance(name: str) -> None:
@@ -4352,7 +4375,7 @@ def _instance_start(name: str, opts: LaunchOverrides) -> dict:
         if (compute_run() / "stopping").exists():
             raise ComputeError("the compute service is stopping; new instances are refused")
         target = old["Id"] if old is not None else _podman_name(name)
-        if old is not None and _container_security_opts(old) != list(_INSTANCE_SECURITY_OPTS):
+        if old is not None and _container_runtime_policy(old) != (list(_INSTANCE_SECURITY_OPTS), list(_INSTANCE_CAP_ADDS)):
             target = _recreate_instance_in_place(name, old, launch, parent, args, net_prefix)
         _atomic_write_json(reservation, reserved, 0o644)
         keep_reservation = True
@@ -5553,26 +5576,27 @@ def _map_tree_fd(top: int, fresh: tuple[str, ...] = (), marker_dir: int | None =
 
 
 
-def _operator_subid_firsts(name: str, uid: int) -> tuple[dict, dict]:
+def _operator_subid_state(name: str, uid: int) -> tuple[dict, dict]:
     ranges = {kind: locachy_sys.subid_ranges(f"/etc/sub{kind}") for kind in ("uid", "gid")}
-    return ranges, {kind: next(((s, n) for who, s, n in rows if who in (name, str(uid))), None)
+    return ranges, {kind: [(s, n) for who, s, n in rows if who in (name, str(uid))]
                     for kind, rows in ranges.items()}
 
 
 def _ensure_operator_subids() -> None:
-    """Allocate new ranges or extend only free tails, keeping existing inode IDs.
+    """Allocate new ranges or append subordinate IDs, keeping existing inode IDs.
     The idle check, usermod and podman system migrate run under the exclusive
     migration lock, so no store operation can start a container in between."""
     uid, _ = _operator()
     name = pwd.getpwuid(uid).pw_name
-    _, first = _operator_subid_firsts(name, uid)
-    if all(found and found[1] >= _SUBID_PREFERRED for found in first.values()):
+    _, owned = _operator_subid_state(name, uid)
+    if all(entries and entries[0][1] >= _SUBID_MIN and sum(n for _, n in entries) >= _SUBID_PREFERRED
+           for entries in owned.values()):
         return
     try:
         with _migration_guard(exclusive=True):
             _change_operator_subids(name, uid)
     except _MigrationBusy as exc:
-        if any(found is None for found in first.values()):
+        if any(not entries for entries in owned.values()):
             raise ComputeError(f"cannot allocate subordinate IDs for uid {uid} now: {exc}") from exc
         _print_notes([f"keeping the current subordinate ID ranges for now: {exc}"])
 
@@ -5593,35 +5617,62 @@ def _compute_is_idle() -> bool:
 
 
 def _change_operator_subids(name: str, uid: int) -> None:
-    ranges, first = _operator_subid_firsts(name, uid)
-    for kind, found in first.items():
-        if found and found[1] < _SUBID_MIN:
+    ranges, owned = _operator_subid_state(name, uid)
+    for kind, entries in owned.items():
+        if entries and entries[0][1] < _SUBID_MIN:
             raise ComputeError(f"the first subordinate id range of uid {uid} in /etc/sub{kind} holds fewer "
                                f"than {_SUBID_MIN} ids; enlarge it (usermod --del-subuids/--add-subuids)")
+    missing = [kind for kind, entries in owned.items() if not entries]
+    short = [(kind, entries[-1][0] + entries[-1][1], _SUBID_PREFERRED - sum(n for _, n in entries))
+             for kind, entries in owned.items() if entries and sum(n for _, n in entries) < _SUBID_PREFERRED]
+    extend = bool(short) and _compute_is_idle()
+    defs = {"SUB_UID_MIN": 100000, "SUB_UID_COUNT": _SUBID_MIN, "SUB_UID_MAX": 600100000,
+            "SUB_GID_MIN": 100000, "SUB_GID_COUNT": _SUBID_MIN, "SUB_GID_MAX": 600100000}
+    try:
+        for ln in Path("/etc/login.defs").read_text(encoding="utf-8").splitlines():
+            parts = ln.partition("#")[0].split()
+            if len(parts) == 2 and parts[0] in defs and parts[1].isdigit():
+                defs[parts[0]] = int(parts[1])
+    except FileNotFoundError:
+        pass
     taken = [(start, start + count) for rows in ranges.values() for _, start, count in rows]
-    missing = [kind for kind, found in first.items() if found is None]
-    short = [(kind, *found) for kind, found in first.items() if found and found[1] < _SUBID_PREFERRED]
-    extend = bool(short) and all(
-        not any(s < start + _SUBID_PREFERRED and start + count < end for s, end in taken)
-        for _, start, count in short) and _compute_is_idle()
-    runtime = _instances_dir() / "podman"
-    flags = [arg for kind, start, count in short for arg in
-             (f"--del-sub{kind}s", f"{start}-{start + count - 1}",
-              f"--add-sub{kind}s", f"{start}-{start + _SUBID_PREFERRED - 1}")] if extend else []
+    flags: list[str] = []
+    reserved: list[tuple[int, int]] = []
+    if extend:
+        # Append subordinate IDs instead of passing --del-subuids: shadow's
+        # usermod refuses deletion whenever any process of the operator is
+        # running (such as locachy-docs at boot), whereas --add-subuids
+        # succeeds and Podman maps every entry in order without moving inodes.
+        adds: list[tuple[str, int, int]] = []
+        ok = True
+        for kind, tail, need in short:
+            start = max(tail, defs[f"SUB_{kind.upper()}_MIN"])
+            limit = defs[f"SUB_{kind.upper()}_MAX"]
+            while clash := [end for s, end in taken if s < start + need and start < end]:
+                start = max(clash)
+            if start + need - 1 > limit:
+                ok = False
+                break
+            adds.append((kind, start, need))
+        if ok:
+            if len(adds) == 2 and adds[0][2] == adds[1][2] and adds[0][1] != adds[1][1]:
+                start, need = max(adds[0][1], adds[1][1]), adds[0][2]
+                while clash := [end for s, end in taken if s < start + need and start < end]:
+                    start = max(clash)
+                if start + need - 1 <= min(defs["SUB_UID_MAX"], defs["SUB_GID_MAX"]):
+                    adds = [(kind, start, need) for kind, _, _ in adds]
+            for kind, start, need in adds:
+                flags.extend((f"--add-sub{kind}s", f"{start}-{start + need - 1}"))
+                reserved.append((start, start + need))
+        else:
+            extend = False
     if missing:
-        defs = {"SUB_UID_MIN": 100000, "SUB_UID_COUNT": _SUBID_MIN, "SUB_UID_MAX": 600100000}
-        try:
-            for ln in Path("/etc/login.defs").read_text(encoding="utf-8").splitlines():
-                parts = ln.partition("#")[0].split()
-                if len(parts) == 2 and parts[0] in defs and parts[1].isdigit():
-                    defs[parts[0]] = int(parts[1])
-        except FileNotFoundError:
-            pass
-        start, count = defs["SUB_UID_MIN"], max(defs["SUB_UID_COUNT"], _SUBID_PREFERRED)
-        reserved = [(s, s + _SUBID_PREFERRED) for _, s, _ in short] if extend else []
+        start = max(defs[f"SUB_{kind.upper()}_MIN"] for kind in missing)
+        count = max(max(defs[f"SUB_{kind.upper()}_COUNT"] for kind in missing), _SUBID_PREFERRED)
+        limit = min(defs[f"SUB_{kind.upper()}_MAX"] for kind in missing)
         while clash := [end for s, end in (*taken, *reserved) if s < start + count and start < end]:
             start = max(clash)
-        if start + count - 1 > defs["SUB_UID_MAX"]:
+        if start + count - 1 > limit:
             raise ComputeError(f"no free block of {count} subordinate IDs for uid {uid}")
         flags.extend(arg for kind in missing for arg in (f"--add-sub{kind}s", f"{start}-{start + count - 1}"))
     if not flags:
@@ -5629,8 +5680,8 @@ def _change_operator_subids(name: str, uid: int) -> None:
     try:
         res = subprocess.run(["usermod", *flags, name], capture_output=True, text=True)
         if res.returncode:
-            _, now = _operator_subid_firsts(name, uid)
-            state = "" if now == first else (f"; /etc/subuid now has {now['uid']} and /etc/subgid {now['gid']} "
+            _, now = _operator_subid_state(name, uid)
+            state = "" if now == owned else (f"; /etc/subuid now has {now['uid']} and /etc/subgid {now['gid']} "
                                              f"for {name}; check both tables match")
             raise ComputeError(f"usermod refused subordinate ID changes for {name}: {res.stderr.strip()}{state}")
     except (ComputeError, OSError) as exc:
@@ -5638,6 +5689,7 @@ def _change_operator_subids(name: str, uid: int) -> None:
             raise ComputeError(str(exc)) from exc
         _print_notes([str(exc)])
         return
+    runtime = _instances_dir() / "podman"
     if extend and runtime.is_dir() and any((runtime / key).exists() for key in ("storage", "libpod", "pause.pid")):
         root = compute_base() / "podman"
         if root.is_dir() and any(root.iterdir()):
