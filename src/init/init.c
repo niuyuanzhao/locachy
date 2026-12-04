@@ -112,7 +112,6 @@
 #include "internal.h"
 #include "duress.h"
 #include "apps.h"
-#include "session.h"
 #include "power-supply.h" /* power_supply_scan_ac: the one system AC rule */
 #include "file-io.h" /* base_read_line, base_read_text, base_read_ll */
 #include "jobs.h" /* JOBS_CGROUP, JOBS_DIR: where system jobs run; process 1 speaks none of their protocol */
@@ -481,32 +480,27 @@ static int ctrl_alt_del(int key)
            (keys_modifiers() & (KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META)) == (KEYS_CTRL | KEYS_ALT);
 }
 
+static int read_dev_at(const char *dev, off_t offset, void *buf, size_t len)
+{
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = pread(fd, buf, len, offset);
+    close(fd);
+    return n >= 0 && (size_t)n == len;
+}
+
 static int has_signature(const char *dev, off_t offset, const char *sig)
 {
     char buf[16] = { 0 };
     size_t len = strlen(sig);
-    int fd = open(dev, O_RDONLY | O_CLOEXEC);
-
-    if (fd < 0) {
-        return 0;
-    }
-    ssize_t n = pread(fd, buf, len, offset);
-    close(fd);
-    return n == (ssize_t)len && memcmp(buf, sig, len) == 0;
+    return len <= sizeof buf && read_dev_at(dev, offset, buf, len) && memcmp(buf, sig, len) == 0;
 }
 
 /* Whether the 16-byte label field at offset holds label. */
 static int has_label(const char *dev, off_t offset, const char *label)
 {
     char buf[17] = { 0 };
-    int fd = open(dev, O_RDONLY | O_CLOEXEC);
-
-    if (fd < 0) {
-        return 0;
-    }
-    ssize_t n = pread(fd, buf, 16, offset);
-    close(fd);
-    return n == 16 && strcmp(buf, label) == 0;
+    return read_dev_at(dev, offset, buf, sizeof buf - 1) && strcmp(buf, label) == 0;
 }
 
 /* Call fn("/dev/NAME") for every block device in /sys/class/block (SATA,

@@ -68,7 +68,7 @@
 | `storage-mount`、`storage-umount`、`storage-remove` | `locachy-storage mount` / `umount` / `remove` | 一个卷名（`^[a-z0-9][a-z0-9._-]{0,31}$`） |
 | `storage-set-role` | `locachy-storage set-role` | 一个卷名与一个角色（`data`、`shared` 或 `compute`） |
 | `storage-set-auto` | `locachy-storage set-auto` | 一个卷名与 `on` 或 `off` |
-| `storage-set-compute` | `locachy-storage set-compute-storage` | `none` 或一个卷名 |
+| `storage-set-compute` | `locachy-storage set-compute-storage` | 只接受一个参数：`NAME`（卷名）或 `none`（系统盘）；只选择默认的计算存储位置，不搬动数据 |
 | `storage-attach` | `locachy-storage create --mode attach` | `--name NAME --dev /dev/DEV --role data\|shared\|compute`（参数顺序固定；`DEV` 为 1–64 字符 `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`） |
 | `storage-format` | `locachy-storage create --mode format` | `--name NAME --dev /dev/DEV --fs ext4\|btrfs --role data\|shared\|compute --encrypt auto\|none\|luks`（参数顺序固定） |
 | `storage-array` | `locachy-storage create --mode array` | `--name NAME --devs /dev/D1,/dev/D2,... --raid single\|raid0\|raid1\|raid10 --role data\|shared\|compute --encrypt auto\|none\|luks`（参数顺序固定；2–16 个逗号分隔的 `/dev/DEV` 路径） |

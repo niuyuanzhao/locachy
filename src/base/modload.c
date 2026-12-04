@@ -724,6 +724,30 @@ static void collect_conf_dir(const char *dirpath, struct conf_entry **entries, i
     closedir(d);
 }
 
+/* Collect in priority order (empty files and /dev/null links also mask),
+ * then parse in lexicographical basename order. */
+static void load_conf_dir_set(const char *root, const char *subdir, void (*parse)(const char *))
+{
+    static const char *const dirs[] = { "etc", "usr/local/lib", "usr/lib" };
+    struct conf_entry *entries = NULL;
+    int n = 0, cap = 0;
+    char path[1024];
+
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        snprintf(path, sizeof path, "%s/%s/%s", root, dirs[i], subdir);
+        collect_conf_dir(path, &entries, &n, &cap);
+    }
+    if (n > 1) {
+        qsort(entries, (size_t)n, sizeof *entries, cmp_conf_entry);
+    }
+    for (int i = 0; i < n; i++) {
+        parse(entries[i].path);
+        free(entries[i].base);
+        free(entries[i].path);
+    }
+    free(entries);
+}
+
 static int valid_mod_ident(const char *s, size_t len)
 {
     if (len == 0) {
@@ -819,32 +843,9 @@ static void load_cmdline_config(const char *cmdline_path)
     free(buf);
 }
 
-/* Load modprobe.d configuration (options, blacklist, softdep) matching kmod
- * precedence: /etc/modprobe.d > /usr/local/lib/modprobe.d > /usr/lib/modprobe.d
- * (earlier matching basenames shadow later ones, so an empty file or /dev/null
- * symlink masks lower-priority files), parsed in lexicographical basename
- * order, plus modprobe.blacklist= and mod.param=val from the kernel command line. */
 static void load_modprobe_config(const char *root)
 {
-    struct conf_entry *entries = NULL;
-    int n = 0, cap = 0;
-    char path[1024];
-
-    snprintf(path, sizeof path, "%s/etc/modprobe.d", root);
-    collect_conf_dir(path, &entries, &n, &cap);
-    snprintf(path, sizeof path, "%s/usr/local/lib/modprobe.d", root);
-    collect_conf_dir(path, &entries, &n, &cap);
-    snprintf(path, sizeof path, "%s/usr/lib/modprobe.d", root);
-    collect_conf_dir(path, &entries, &n, &cap);
-    if (n > 1) {
-        qsort(entries, (size_t)n, sizeof *entries, cmp_conf_entry);
-    }
-    for (int i = 0; i < n; i++) {
-        parse_modprobe_file(entries[i].path);
-        free(entries[i].base);
-        free(entries[i].path);
-    }
-    free(entries);
+    load_conf_dir_set(root, "modprobe.d", parse_modprobe_file);
     load_cmdline_config(modload_cmdline_path);
 }
 
@@ -1127,33 +1128,6 @@ static void parse_modules_load_file(const char *path)
     free(text);
 }
 
-/* Load modules listed in modules-load.d (.conf files) following
- * systemd-modules-load precedence: /etc/modules-load.d >
- * /usr/local/lib/modules-load.d > /usr/lib/modules-load.d (basename shadowing,
- * lexicographical order). */
-static void load_configured_modules(const char *root)
-{
-    struct conf_entry *entries = NULL;
-    int n = 0, cap = 0;
-    char path[1024];
-
-    snprintf(path, sizeof path, "%s/etc/modules-load.d", root);
-    collect_conf_dir(path, &entries, &n, &cap);
-    snprintf(path, sizeof path, "%s/usr/local/lib/modules-load.d", root);
-    collect_conf_dir(path, &entries, &n, &cap);
-    snprintf(path, sizeof path, "%s/usr/lib/modules-load.d", root);
-    collect_conf_dir(path, &entries, &n, &cap);
-    if (n > 1) {
-        qsort(entries, (size_t)n, sizeof *entries, cmp_conf_entry);
-    }
-    for (int i = 0; i < n; i++) {
-        parse_modules_load_file(entries[i].path);
-        free(entries[i].base);
-        free(entries[i].path);
-    }
-    free(entries);
-}
-
 /* Every modalias file under path. */
 static void coldplug(const char *path, int depth)
 {
@@ -1391,7 +1365,7 @@ int modules_start(const char *root)
     if (uevents < 0) {
         say("modules: no uevent socket (%s): devices that appear later get no driver", strerror(errno));
     }
-    load_configured_modules(root);
+    load_conf_dir_set(root, "modules-load.d", parse_modules_load_file);
     double t0 = uptime();
     coldplug(modload_sysfs_devices, 0);
     double t1 = uptime();

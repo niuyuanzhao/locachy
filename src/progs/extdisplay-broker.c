@@ -48,7 +48,6 @@
 #include <linux/rtnetlink.h>
 #include <net/if_arp.h>
 
-#include <json-c/json.h>
 #include <openssl/crypto.h>
 
 #include "base.h"
@@ -585,21 +584,6 @@ static int parse_hex_bytes(const char *hex, unsigned char *out, size_t nbytes)
     return 0;
 }
 
-/* A root-only peer store file (host.json, peers/NAME.json), parsed strictly
- * by json-c as one object; NULL when it is not one. */
-static struct json_object *store_json(const char *text, size_t length)
-{
-    struct json_tokener *tok = json_tokener_new_ex(8);
-    if (!tok) return NULL;
-    json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    struct json_object *o = json_tokener_parse_ex(tok, text, (int)length);
-    int ok = o && json_tokener_get_error(tok) == json_tokener_success && json_object_is_type(o, json_type_object);
-    json_tokener_free(tok);
-    if (ok) return o;
-    json_object_put(o);
-    return NULL;
-}
-
 /* A string member without a hidden NUL; NULL when absent or not a string. */
 static const char *store_string(struct json_object *o, const char *name)
 {
@@ -698,7 +682,7 @@ static void load_peer_keys(struct extdisplay_broker_key *dst)
         if (fstat(hfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) &&
             st.st_size > 0 && st.st_size < (off_t)sizeof buf) {
             ssize_t r = read(hfd, buf, (size_t)st.st_size);
-            struct json_object *host = r > 0 ? store_json(buf, (size_t)r) : NULL;
+            struct json_object *host = r > 0 ? jobj_parse_strict(buf, (size_t)r, 8, 0) : NULL;
             const char *hid = host ? store_string(host, "host_id") : NULL;
             if (hid && lower_hex(hid, 16, EXTDISPLAY_BROKER_HOST_ID_MAX - 1)) memcpy(host_id, hid, strlen(hid) + 1);
             else broker_log("host.json has no valid host_id; discovery omits it");
@@ -722,7 +706,7 @@ static void load_peer_keys(struct extdisplay_broker_key *dst)
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) &&
             st.st_size > 0 && st.st_size < (off_t)sizeof buf) {
             ssize_t r = read(fd, buf, (size_t)st.st_size);
-            struct json_object *rec = r > 0 ? store_json(buf, (size_t)r) : NULL;
+            struct json_object *rec = r > 0 ? jobj_parse_strict(buf, (size_t)r, 8, 0) : NULL;
             /* Records without the extdisplay scope are compute's; others the store refuses too. */
             if (rec && peer_key(rec, &dst->peers[dst->peer_count]) == 0) dst->peer_count++;
             if (rec) {

@@ -358,8 +358,6 @@ static int compute_volume_eligible(const struct storage_vol *v)
     return strcmp(v->role, "shared") == 0 || strcmp(v->role, "compute") == 0;
 }
 
-static const char compute_root_store[] = "/var/lib/locachy/compute";
-
 static int compute_storage_vol_index(void)
 {
     const char *want = compute_storage_name();
@@ -376,134 +374,11 @@ static void compute_mount_storage_action(void)
     int vi = compute_storage_vol_index();
     if (vi < 0) {
         snprintf(notice, sizeof notice,
-                 _("No secondary compute storage volume selected (using root disk %s)."), compute_root_store);
+                 _("No secondary compute storage volume selected (using root disk %s)."),
+                 "/var/lib/locachy/compute");
         return;
     }
     storage_toggle_mount(vi);
-}
-
-static void compute_storage_path(char *out, size_t size, const char *name, const struct storage_vol *v)
-{
-    if (!name[0]) compute_copy_field(out, size, compute_root_store);
-    else if (v && v->mountpoint[0]) snprintf(out, size, "%s/locachy-compute", v->mountpoint);
-    else snprintf(out, size, "/srv/storage/%.32s/locachy-compute", name);
-}
-
-struct compute_storage_ctx {
-    const struct storage_vol *vols[MAX_STORAGE_VOLS + 1]; /* NULL: root disk */
-    const char *labels[MAX_STORAGE_VOLS + 1];
-    int nchoices, current, target, stop_envs;
-};
-
-static int compute_storage_cancel(int idx, int key, int dir, void *arg)
-{
-    (void)idx; (void)dir; (void)arg;
-    return key == '\n' ? -1 : 0;
-}
-
-static int compute_storage_rebuild(struct ui_field *fields, int max, void *arg)
-{
-    struct compute_storage_ctx *c = arg;
-    if (max < 4) return 0;
-    fields[0] = (struct ui_field){ .kind = UI_FIELD_CHOICE, .label = _("Target storage:"),
-        .ival = &c->target, .choices = c->labels, .nchoices = c->nchoices };
-    fields[1] = (struct ui_field){
-        .kind = compute_snap.nenvs_running && c->target != c->current ? UI_FIELD_TOGGLE : UI_FIELD_STATIC,
-        .label = _("Stop containers to move:"), .ival = &c->stop_envs, .on_label = _("Yes"), .off_label = _("No"),
-        .empty_hint = compute_snap.nenvs_running ? _("(choose a different target)") :
-            compute_snap.nenvs_unknown || compute_snap.inventory_error[0] ? _("(container status unavailable)") :
-            _("(no containers running)"),
-    };
-    fields[2] = (struct ui_field){ .kind = UI_FIELD_SUBMIT, .label = _("Migrate & Save") };
-    fields[3] = (struct ui_field){ .kind = UI_FIELD_SUBMIT, .label = _("Cancel"), .on_act = compute_storage_cancel };
-    return 4;
-}
-
-static int compute_storage_submit(void *arg)
-{
-    const struct compute_storage_ctx *c = arg;
-    const struct storage_vol *v = c->vols[c->target];
-    const char *label = v ? v->name : _("root disk");
-    if (c->target == c->current) {
-        snprintf(notice, sizeof notice, _("Compute storage is already set to %s."), label);
-        return 1;
-    }
-    if (v && !v->mounted) {
-        snprintf(notice, sizeof notice, _("Volume '%.32s' is not mounted; mount it first in Storage settings."), v->name);
-        return 0;
-    }
-    if (compute_snap.nvms_running) {
-        snprintf(notice, sizeof notice, "%s", _("Running compute VMs must be shut down before migrating storage."));
-        return 0;
-    }
-    const char *args[] = { v ? v->name : "none", c->stop_envs ? "--stop-envs" : NULL, NULL };
-    if (!storage_free() || storage_submit("storage-set-compute", args, "set-compute",
-                                          _("Could not migrate compute storage: %s"), NULL) < 0) return 0;
-    snprintf(notice, sizeof notice, _("Migrating compute storage to %s (previous store kept as rollback)..."), label);
-    return 1;
-}
-
-static void compute_storage_form(void)
-{
-    storage_remove_asked = -1;
-    if (!storage_free()) return;
-    load_storage_status();
-    entries_dirty = 1;
-    load_compute_status();
-    if (!compute_snap.loaded) {
-        snprintf(notice, sizeof notice, "%s", _("Compute status is unavailable; cannot migrate storage."));
-        return;
-    }
-    const char *name = compute_storage_name();
-    struct compute_storage_ctx c = { .nchoices = 1, .current = name[0] ? -1 : 0,
-                                     .stop_envs = compute_snap.nenvs_running > 0 };
-    char labels[MAX_STORAGE_VOLS + 1][256], path[160], info[320], podman_info[160], move_info[256];
-    c.labels[0] = labels[0];
-    snprintf(labels[0], sizeof labels[0], _("root disk (%s)"), compute_root_store);
-    for (int i = 0; i < nstorage_vols; i++) {
-        const struct storage_vol *v = &storage_vols[i];
-        if (!compute_volume_eligible(v) || compute_root_storage(v->name)) continue;
-        int k = c.nchoices++;
-        c.vols[k] = v;
-        c.labels[k] = labels[k];
-        if (strcmp(name, v->name) == 0) c.current = c.target = k;
-        compute_storage_path(path, sizeof path, v->name, v);
-        char bytes[24], free_s[40];
-        if (v->mounted && v->avail_known) {
-            text_human_size((long long)v->avail_bytes, bytes, sizeof bytes);
-            snprintf(free_s, sizeof free_s, _("%s free"), bytes);
-        } else compute_copy_field(free_s, sizeof free_s, _("free space unknown"));
-        snprintf(labels[k], sizeof labels[k], _("%.32s [%s] (%s, %s)"), v->name,
-                 v->mounted ? _("MOUNTED") : _("UNMOUNTED"), path, free_s);
-    }
-    int vi = compute_storage_vol_index();
-    compute_storage_path(path, sizeof path, name, vi >= 0 ? &storage_vols[vi] : NULL);
-    if (compute_snap.storage_base[0] && strcmp(name, compute_snap.storage_volume) == 0)
-        compute_copy_field(path, sizeof path, compute_snap.storage_base);
-    snprintf(info, sizeof info, _("Current storage: %s%s (%s)"), name[0] ? name : _("root disk"),
-             !compute_snap.storage_mounted ? _(" [UNMOUNTED]") : name[0] ? _(" [MOUNTED]") : "",
-             path);
-    snprintf(podman_info, sizeof podman_info, "%s",
-             !compute_snap.loaded ? _("Podman store: status unavailable") :
-             !compute_snap.storage_mounted ? _("Podman store: unmounted") :
-             compute_snap.storage_error[0] ? _("Podman store: status unavailable") :
-             compute_snap.storage_nosuid ? _("Podman store: nosuid (nested containers unavailable)") :
-             _("Podman store: ready"));
-    snprintf(move_info, sizeof move_info, "%s",
-             _("Optional move (space/disk); nested containers work in place; old store kept."));
-    notice[0] = '\0';
-    struct ui_form f = {
-        .bar_title = _("Compute Storage Migration (Optional)"),
-        .info = { info, podman_info, move_info },
-        .footer = _("Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"),
-        .label_width = 24, .notice = notice, .notice_size = sizeof notice,
-        .rebuild = compute_storage_rebuild, .on_submit = compute_storage_submit,
-        .on_help = pick_wrap_help, .arg = &c,
-    };
-    int r = ui_form_run(&f);
-    if (r == UI_FORM_QUIT) closing = 1;
-    else if (!r && !notice[0]) snprintf(notice, sizeof notice, "%s", _("Compute storage migration canceled."));
-    full_redraw = 1;
 }
 
 static void compute_view_ssh_config(void)
@@ -1091,19 +966,24 @@ static int compute_build_mem_presets(char out[][16], int max)
     return n;
 }
 
+static int compute_build_int_presets(const int *cands, size_t ncands, int cap, int min_val, int add_cap, int *out, int max)
+{
+    if (max <= 0) return 0;
+    int n = 0;
+    if (cap < min_val) cap = min_val;
+    for (size_t i = 0; i < ncands && n < max; i++) {
+        if (cands[i] <= cap) out[n++] = cands[i];
+    }
+    if (n == 0) out[n++] = min_val;
+    else if (add_cap && out[n - 1] < cap && n < max) out[n++] = cap;
+    return n;
+}
+
 static int compute_build_vm_cpu_presets(int *out, int max)
 {
     static const int cands[] = { 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
-    if (max <= 0) return 0;
-    int n = 0, host_cpus = compute_host_cpus();
-    if (host_cpus < 1) host_cpus = 1;
-    if (host_cpus > 256) host_cpus = 256;
-    for (size_t i = 0; i < sizeof cands / sizeof *cands && n < max; i++) {
-        if (cands[i] <= host_cpus) out[n++] = cands[i];
-    }
-    if (n == 0) out[n++] = 1;
-    else if (out[n - 1] < host_cpus && n < max) out[n++] = host_cpus;
-    return n;
+    int host_cpus = compute_host_cpus();
+    return compute_build_int_presets(cands, sizeof cands / sizeof *cands, host_cpus > 256 ? 256 : host_cpus, 1, 1, out, max);
 }
 
 static int compute_build_cpu_presets(char out[][24], int max)
@@ -1121,16 +1001,9 @@ static int compute_build_vm_mem_presets(int *out, int max)
     static const int cands[] = {
         512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 131072, 262144, 524288, 1048576
     };
-    if (max <= 0) return 0;
-    int n = 0;
     unsigned long long cap_mb = compute_host_mem_bytes() / (1024ULL * 1024ULL);
-    if (cap_mb < 512) cap_mb = 512;
-    if (cap_mb > 1048576ULL) cap_mb = 1048576ULL;
-    for (size_t i = 0; i < sizeof cands / sizeof *cands && n < max; i++) {
-        if ((unsigned long long)cands[i] <= cap_mb) out[n++] = cands[i];
-    }
-    if (n == 0) out[n++] = 512;
-    return n;
+    return compute_build_int_presets(cands, sizeof cands / sizeof *cands,
+                                     cap_mb > 1048576ULL ? 1048576 : (int)cap_mb, 512, 0, out, max);
 }
 
 static void compute_format_cpu(const char *val, char *buf, size_t size)
@@ -1799,20 +1672,29 @@ static void compute_mgr_update_info(struct compute_mgr_ctx *c)
              api_s, compute_snap.port, compute_bind_tb ? _("Tailscale+TB") : _("Tailscale"), paired_s,
              compute_snap.ssh_port, compute_snap.ssh_prefix[0] ? compute_snap.ssh_prefix : "locachy");
 
+    char *storage = c->info[1];
+    size_t storage_size = sizeof c->info[1];
+    if (compute_snap.storage_error[0] || compute_snap.storage_nosuid) {
+        snprintf(storage, storage_size, "%s   ", compute_snap.storage_error[0] ?
+                 _("Podman store: status unavailable") : _("Podman store: nosuid"));
+        size_t len = strlen(storage);
+        storage += len;
+        storage_size -= len;
+    }
     if (!svol[0]) {
         if (compute_snap.storage_total > 0) {
             text_human_size((long long)compute_snap.storage_free, sz1, sizeof sz1);
             text_human_size((long long)compute_snap.storage_total, sz2, sizeof sz2);
-            snprintf(c->info[1], sizeof c->info[1], _("Storage: root disk (%s free / %s)   base: %.80s"), sz1, sz2, compute_snap.storage_base);
+            snprintf(storage, storage_size, _("Storage: root disk (%s free / %s)   base: %.80s"), sz1, sz2, compute_snap.storage_base);
         } else {
-            snprintf(c->info[1], sizeof c->info[1], "%s", _("Storage: root disk (/var/lib/locachy/compute)"));
+            snprintf(storage, storage_size, "%s", _("Storage: root disk (/var/lib/locachy/compute)"));
         }
     } else if (compute_snap.storage_mounted) {
         text_human_size((long long)compute_snap.storage_free, sz1, sizeof sz1);
         text_human_size((long long)compute_snap.storage_total, sz2, sizeof sz2);
-        snprintf(c->info[1], sizeof c->info[1], _("Storage: %.32s [MOUNTED]  %s free / %s  (%.70s)"), svol, sz1, sz2, compute_snap.storage_base);
+        snprintf(storage, storage_size, _("Storage: %.32s [MOUNTED]  %s free / %s  (%.70s)"), svol, sz1, sz2, compute_snap.storage_base);
     } else {
-        snprintf(c->info[1], sizeof c->info[1], _("Storage: %.32s [UNMOUNTED]  press m to mount   %.80s"), svol, compute_snap.storage_error);
+        snprintf(storage, storage_size, _("Storage: %.32s [UNMOUNTED]  press m to mount   %.80s"), svol, compute_snap.storage_error);
     }
 
     char gpubuf[128];
@@ -2139,7 +2021,7 @@ static void manage_compute_node(void)
     struct ui_form f = {
         .bar_title = _("Compute Node Manager"),
         .info = { ctx.info[0], ctx.info[1], ctx.info[2] },
-        .footer = _("Enter: open (local shell for containers)  e: edit  p: default  t: GPU  s: start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: back"),
+        .footer = _("Enter: open (local shell for containers)  m: mount/unmount  e: edit  p: default  t: GPU  s: start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: back"),
         .show_back = 1, .notice = notice, .notice_size = sizeof notice,
         .rebuild = compute_mgr_rebuild, .on_key = compute_mgr_key, .on_help = pick_wrap_help, .arg = &ctx,
     };

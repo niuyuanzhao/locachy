@@ -402,15 +402,13 @@ static char compute_default_env[64];
 #define MAX_STORAGE_DISKS 16
 struct storage_vol {
     char name[40];
-    char mountpoint[128];
     char fs[16];
     char raid[16];
     char role[16];
     char encrypt[16];
     int auto_mount;
     int mounted;
-    unsigned long long total_bytes, used_bytes, avail_bytes;
-    int avail_known;
+    unsigned long long total_bytes, used_bytes;
     char health[32];
 };
 struct storage_disk {
@@ -5863,46 +5861,34 @@ static const struct source_setting apps_source = {
     N_("App presets follow branch %.100s: c in packages checks it."),
 };
 
-static void change_source_repo(const struct source_setting *src)
+static void change_source_field(const struct source_setting *src, int is_branch)
 {
     char text[256];
-    snprintf(text, sizeof text, "%s", src->repo[0] ? src->repo : src->default_repo);
-    if (!prompt(_(src->repo_prompt), text, sizeof text) || !text[0]) {
-        snprintf(notice, sizeof notice, "%s", _(src->repo_unchanged));
+    const char *cur = is_branch ? src->branch : src->repo;
+    snprintf(text, is_branch ? 128 : sizeof text, "%s", cur[0] ? cur : (is_branch ? "main" : src->default_repo));
+    if (!prompt(_(is_branch ? src->branch_prompt : src->repo_prompt), text, is_branch ? 128 : sizeof text) || !text[0]) {
+        snprintf(notice, sizeof notice, "%s", _(is_branch ? src->branch_unchanged : src->repo_unchanged));
         return;
     }
-    if (strcmp(text, "off") != 0 && !valid_update_repo(text)) {
-        snprintf(notice, sizeof notice, "%s", _("Not an https://, ssh:// or git@ URL (or off)."));
+    if (is_branch ? !valid_update_branch(text) : (strcmp(text, "off") != 0 && !valid_update_repo(text))) {
+        snprintf(notice, sizeof notice, "%s", is_branch
+                 ? _("Not a branch name: letters, digits, . _ / - (from a letter or digit).")
+                 : _("Not an https://, ssh:// or git@ URL (or off)."));
         return;
     }
-    if (rc_set(src->repo_key, text) < 0) {
+    int clear_branch = is_branch && strcmp(text, "main") == 0;
+    if (rc_set(is_branch ? src->branch_key : src->repo_key, clear_branch ? NULL : text) < 0) {
         snprintf(notice, sizeof notice, _("Cannot write %s."), RC_CONF);
         return;
     }
-    snprintf(src->repo, src->repo_size, "%s", text);
-    if (strcmp(text, "off") == 0) snprintf(notice, sizeof notice, "%s", _(src->off));
-    else snprintf(notice, sizeof notice, _(src->from), text);
+    snprintf(is_branch ? src->branch : src->repo, is_branch ? src->branch_size : src->repo_size, "%s",
+             clear_branch ? "" : text);
+    if (!is_branch && strcmp(text, "off") == 0) snprintf(notice, sizeof notice, "%s", _(src->off));
+    else snprintf(notice, sizeof notice, _(is_branch ? src->follows : src->from), text);
 }
 
-static void change_source_branch(const struct source_setting *src)
-{
-    char text[128];
-    snprintf(text, sizeof text, "%s", src->branch[0] ? src->branch : "main");
-    if (!prompt(_(src->branch_prompt), text, sizeof text) || !text[0]) {
-        snprintf(notice, sizeof notice, "%s", _(src->branch_unchanged));
-        return;
-    }
-    if (!valid_update_branch(text)) {
-        snprintf(notice, sizeof notice, "%s", _("Not a branch name: letters, digits, . _ / - (from a letter or digit)."));
-        return;
-    }
-    if (rc_set(src->branch_key, strcmp(text, "main") == 0 ? NULL : text) < 0) {
-        snprintf(notice, sizeof notice, _("Cannot write %s."), RC_CONF);
-        return;
-    }
-    snprintf(src->branch, src->branch_size, "%s", strcmp(text, "main") == 0 ? "" : text);
-    snprintf(notice, sizeof notice, _(src->follows), text);
-}
+static void change_source_repo(const struct source_setting *src) { change_source_field(src, 0); }
+static void change_source_branch(const struct source_setting *src) { change_source_field(src, 1); }
 
 /* The app presets installed, as their catalog's CATALOG says: its commit
  * and where it came from (the bootstrap one: the system's presets, before
@@ -7257,7 +7243,6 @@ static void storage_vol_from_json(struct json_object *o, struct storage_vol *v)
 {
     memset(v, 0, sizeof *v);
     js_string(o, "name", v->name, sizeof v->name);
-    js_string(o, "mountpoint", v->mountpoint, sizeof v->mountpoint);
     js_string(o, "fs", v->fs, sizeof v->fs);
     js_string(o, "raid", v->raid, sizeof v->raid);
     js_string(o, "role", v->role, sizeof v->role);
@@ -7268,7 +7253,6 @@ static void storage_vol_from_json(struct json_object *o, struct storage_vol *v)
     struct json_object *usage = js_member(o, "usage", json_type_object);
     js_u64(usage, "total_bytes", &v->total_bytes);
     js_u64(usage, "used_bytes", &v->used_bytes);
-    v->avail_known = js_u64(usage, "avail_bytes", &v->avail_bytes) && v->total_bytes > 0;
 }
 
 /* A disk of locachy-storage's available_disks or locachy-winmaint's
@@ -7363,7 +7347,7 @@ static void storage_check(void)
             { "umount", N_("Storage volume unmounted.") },
             { "set-role", N_("Storage volume role updated.") },
             { "set-auto", N_("Storage volume auto-mount updated.") },
-            { "set-compute", N_("Compute storage migrated.") },
+            { "set-compute", N_("Default compute storage updated.") },
             { "remove", N_("Storage volume detached from LOCachy (disk data kept).") },
         };
         const char *msg = N_("Storage operation finished.");
@@ -7518,32 +7502,24 @@ static void storage_cycle_role(int vol_idx, int dir)
     snprintf(notice, sizeof notice, _("Setting role of %.32s to %s..."), v->name, next);
 }
 
-static void storage_toggle_mount(int vol_idx)
+static void storage_toggle_vol(int vol_idx, int auto_mode)
 {
     storage_remove_asked = -1;
     const struct storage_vol *v = storage_vol_for_job(vol_idx);
     if (!v) return;
-    const char *args[] = { v->name, NULL };
-    if (storage_submit(v->mounted ? "storage-umount" : "storage-mount", args, v->mounted ? "umount" : "mount",
-                       v->mounted ? _("Could not unmount %.32s: %s") : _("Could not mount %.32s: %s"), v->name) < 0) {
-        return;
-    }
-    snprintf(notice, sizeof notice, v->mounted ? _("Unmounting %.32s...") : _("Mounting %.32s..."), v->name);
+    const char *args[] = { v->name, auto_mode ? (v->auto_mount ? "off" : "on") : NULL, NULL };
+    const char *job = auto_mode ? "storage-set-auto" : (v->mounted ? "storage-umount" : "storage-mount");
+    const char *what = auto_mode ? "set-auto" : (v->mounted ? "umount" : "mount");
+    const char *err = auto_mode ? _("Could not change auto-mount for %.32s: %s")
+                                : (v->mounted ? _("Could not unmount %.32s: %s") : _("Could not mount %.32s: %s"));
+    if (storage_submit(job, args, what, err, v->name) < 0) return;
+    snprintf(notice, sizeof notice, auto_mode
+             ? (v->auto_mount ? _("Disabling auto-mount for %.32s...") : _("Enabling auto-mount for %.32s..."))
+             : (v->mounted ? _("Unmounting %.32s...") : _("Mounting %.32s...")), v->name);
 }
 
-static void storage_toggle_auto(int vol_idx)
-{
-    storage_remove_asked = -1;
-    const struct storage_vol *v = storage_vol_for_job(vol_idx);
-    if (!v) return;
-    const char *args[] = { v->name, v->auto_mount ? "off" : "on", NULL };
-    if (storage_submit("storage-set-auto", args, "set-auto", _("Could not change auto-mount for %.32s: %s"),
-                       v->name) < 0) {
-        return;
-    }
-    snprintf(notice, sizeof notice, v->auto_mount ?
-             _("Disabling auto-mount for %.32s...") : _("Enabling auto-mount for %.32s..."), v->name);
-}
+static void storage_toggle_mount(int vol_idx) { storage_toggle_vol(vol_idx, 0); }
+static void storage_toggle_auto(int vol_idx) { storage_toggle_vol(vol_idx, 1); }
 
 static void storage_remove_row(int vol_idx)
 {
@@ -7587,6 +7563,31 @@ static void storage_manage_disks_row(void)
 
 #include "settings-compute.inc"
 #include "settings-vm.inc"
+
+static void storage_cycle_compute(int dir)
+{
+    storage_remove_asked = -1;
+    if (!storage_free()) return;
+    const char *name = compute_storage_name();
+    const char *choices[MAX_STORAGE_VOLS + 1] = { "" };
+    int n = 1, cur = name[0] ? -1 : 0;
+    for (int i = 0; i < nstorage_vols; i++) {
+        if (!compute_volume_eligible(&storage_vols[i]) || compute_root_storage(storage_vols[i].name)) continue;
+        if (strcmp(name, storage_vols[i].name) == 0) cur = n;
+        choices[n++] = storage_vols[i].name;
+    }
+    if (n == 1 && cur == 0) {
+        snprintf(notice, sizeof notice, "%s",
+                 _("No storage volume has role shared or compute; add one or change a volume role first."));
+        return;
+    }
+    const char *target = choices[cur < 0 ? 0 : (cur + (dir > 0 ? 1 : n - 1)) % n];
+    const char *args[] = { target[0] ? target : "none", NULL };
+    if (storage_submit("storage-set-compute", args, "set-compute", _("Could not change compute storage: %s"),
+                       NULL) < 0) return;
+    if (target[0]) snprintf(notice, sizeof notice, _("Setting default compute storage to %.32s..."), target);
+    else snprintf(notice, sizeof notice, "%s", _("Clearing default compute storage..."));
+}
 
 /* Reopened or polled: the active system jobs (including ones started from
  * packages or firmware, or another settings window), followed while they run
@@ -7886,7 +7887,7 @@ static int enter_row(int idx)
            idx == duress_index() ||
            idx == tz_index() || idx == tz_index() + 2 || (idx >= imek_index() && idx < imek_index() + NIME_KEYS) ||
            idx == paired_devices_index() ||
-           (idx >= compute_index() + 3 && idx < compute_index() + 6) ||
+           idx == compute_index() + 4 || idx == compute_index() + 5 ||
            (idx >= winmaint_index() + 1 && idx < winmaint_index() + 5) ||
            idx == winmaint_mode_index() || idx == winmaint_mode_index() + 1 ||
            (idx >= system_keymap_index() && idx < kb_index() + nkeyboards_seen) ||
@@ -8431,11 +8432,12 @@ static void item_text(int idx, char *line, size_t size)
             fmt_toggle(line, size, 1, _("Compute GPU passthrough"), compute_gpu, note);
         } else if (i == 3) {
             const char *svol = compute_storage_name();
-            const char *warning = compute_snap.storage_nosuid ? _(" [Podman store nosuid]") : "";
+            const char *warning = compute_snap.storage_error[0] ? _(" [Podman store: status unavailable]") :
+                                  compute_snap.storage_nosuid ? _(" [Podman store nosuid]") : "";
             if (storage_job) snprintf(vbuf, sizeof vbuf, "%s", _("working..."));
             else if (!svol[0]) snprintf(vbuf, sizeof vbuf, "%s%s", _("root disk"), warning);
             else if (compute_snap.loaded && !compute_snap.storage_mounted)
-                snprintf(vbuf, sizeof vbuf, _("%.32s%s [UNMOUNTED]  m: mount"), svol, warning);
+                snprintf(vbuf, sizeof vbuf, _("%.32s [UNMOUNTED]  m: mount%s"), svol, warning);
             else if (compute_snap.loaded && compute_snap.storage_total > 0) {
                 char free_s[24];
                 text_human_size((long long)compute_snap.storage_free, free_s, sizeof free_s);
@@ -9298,6 +9300,7 @@ static void adjust(int dir)
             _("Compute GPU passthrough off; applies to new compute jobs."));
         return;
     }
+    if (selected == compute_index() + 3) { storage_cycle_compute(dir); return; }
     if (selected == winmaint_index() + 5) { winmaint_cycle_disk(dir); return; }
     if (selected == winmaint_index()) {
         int val = cycle_int_choice(winmaint_size_gib, winmaint_sizes, 0, NWINMAINT_SIZES - 1, dir);
@@ -9810,7 +9813,7 @@ static void row_hint_text(int idx, char *out, size_t size)
         { RG_NMTUI, 0, N_("Enter: set up Wi-Fi or wired connections in nmtui.") },
         { RG_BAT_PAGE, 0, N_("Enter: open battery curves, health and handoff history.") },
         { RG_PAIRED_DEVICES, 0, N_("Enter: list paired devices in a terminal (pair or revoke with locachy-pair).") },
-        { RG_COMPUTE, 3, N_("Enter or Left/Right: optional storage move (Podman nosuid is repaired in place)   m: mount/unmount") },
+        { RG_COMPUTE, 3, N_("Left/Right: choose compute storage volume   m: mount or unmount selected volume.") },
         { RG_COMPUTE, 4, N_("Enter: open interactive Compute Node Manager (storage, envs, jobs, VMs, images, pairing).") },
         { RG_COMPUTE, 5, N_("Enter: view and copy generated OpenSSH client config for this compute node.") },
         { RG_WINMAINT, 2, N_("Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default).") },
@@ -9864,6 +9867,10 @@ static void row_hint(void)
     } else if (picker_row(selected)) {
         /* TRANSLATORS: Enter and Left/Right are key names; keep them. */
         snprintf(notice, sizeof notice, "%s", _("Enter, then Left/Right: choose   Enter again: do it"));
+    } else if (selected == compute_index() + 3) {
+        snprintf(notice, sizeof notice, "%s   ", _("Enter: edit"));
+        size_t len = strlen(notice);
+        row_hint_text(selected, notice + len, sizeof notice - len);
     } else if (enter_row(selected) || info_row(selected)) {
         char hint[512];
         row_hint_text(selected, hint, sizeof hint);
@@ -9920,12 +9927,6 @@ static void picker_cancel(void)
  * own Enter and Delete have it. */
 static int page_key(int key)
 {
-    if (selected == compute_index() + 3 &&
-        (key == '\n' || key == K_LEFT || key == K_RIGHT)) {
-        editing = 0;
-        compute_storage_form();
-        return 1;
-    }
     int component = component_row(selected, NULL, NULL);
     if (editing) {
         if (key == K_LEFT || key == '-') {

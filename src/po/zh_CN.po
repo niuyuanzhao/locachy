@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 19:02+0000\n"
+"POT-Creation-Date: 2026-12-04 18:50+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -462,11 +462,11 @@ msgstr "Enter：确定   Esc：取消"
 msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
 msgstr "左右键：选择   Enter：确定   Esc：取消"
 
-#: base/ui-form.c progs/settings-compute.inc
+#: base/ui-form.c
 msgid "No"
 msgstr "否"
 
-#: base/ui-form.c progs/settings-compute.inc
+#: base/ui-form.c
 msgid "Yes"
 msgstr "是"
 
@@ -8716,7 +8716,7 @@ msgstr "l: 输出/详情"
 msgid "/: search & install"
 msgstr "/: 搜索并安装"
 
-#: progs/packages.c
+#: progs/packages.c progs/settings.c
 msgid "Enter: edit"
 msgstr "Enter: 编辑"
 
@@ -10270,135 +10270,6 @@ msgstr "容器运行期间，locachy-compute 拒绝了此操作："
 msgid "No secondary compute storage volume selected (using root disk %s)."
 msgstr "未选择副计算存储卷（当前使用系统盘 %s）。"
 
-#: progs/settings-compute.inc
-msgid "Target storage:"
-msgstr "目标存储："
-
-#: progs/settings-compute.inc
-msgid "Stop containers to move:"
-msgstr "迁移时停止容器："
-
-#: progs/settings-compute.inc
-msgid "(choose a different target)"
-msgstr "（请选择其他目标）"
-
-#: progs/settings-compute.inc
-msgid "(container status unavailable)"
-msgstr "（容器状态不可用）"
-
-#: progs/settings-compute.inc
-msgid "(no containers running)"
-msgstr "（没有运行中的容器）"
-
-#: progs/settings-compute.inc
-msgid "Migrate & Save"
-msgstr "迁移并保存"
-
-#: progs/settings-compute.inc progs/settings.c
-msgid "root disk"
-msgstr "根盘"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Compute storage is already set to %s."
-msgstr "计算存储当前已是 %s。"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Volume '%.32s' is not mounted; mount it first in Storage settings."
-msgstr "存储卷“%.32s”未挂载，请先在存储设置中挂载。"
-
-#: progs/settings-compute.inc
-msgid "Running compute VMs must be shut down before migrating storage."
-msgstr "迁移存储前必须先关闭运行中的计算虚拟机。"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Could not migrate compute storage: %s"
-msgstr "无法迁移计算存储：%s"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Migrating compute storage to %s (previous store kept as rollback)..."
-msgstr "正在将计算存储迁移到 %s（原目录将保留用于回退）..."
-
-#: progs/settings-compute.inc
-msgid "Compute status is unavailable; cannot migrate storage."
-msgstr "计算状态不可用，无法迁移存储。"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "root disk (%s)"
-msgstr "系统盘（%s）"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "%s free"
-msgstr "剩余 %s"
-
-#: progs/settings-compute.inc
-msgid "free space unknown"
-msgstr "剩余空间未知"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "%.32s [%s] (%s, %s)"
-msgstr "%.32s [%s]（%s，%s）"
-
-#: progs/settings-compute.inc
-msgid "MOUNTED"
-msgstr "已挂载"
-
-#: progs/settings-compute.inc
-msgid "UNMOUNTED"
-msgstr "未挂载"
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Current storage: %s%s (%s)"
-msgstr "当前存储：%s%s（%s）"
-
-#: progs/settings-compute.inc
-msgid " [MOUNTED]"
-msgstr " [已挂载]"
-
-#: progs/settings-compute.inc
-msgid " [UNMOUNTED]"
-msgstr " [未挂载]"
-
-#: progs/settings-compute.inc
-msgid "Podman store: status unavailable"
-msgstr "Podman 存储：状态不可用"
-
-#: progs/settings-compute.inc
-msgid "Podman store: unmounted"
-msgstr "Podman 存储：未挂载"
-
-#: progs/settings-compute.inc
-msgid "Podman store: nosuid (nested containers unavailable)"
-msgstr "Podman 存储：nosuid（无法嵌套容器）"
-
-#: progs/settings-compute.inc
-msgid "Podman store: ready"
-msgstr "Podman 存储：就绪"
-
-#: progs/settings-compute.inc
-msgid ""
-"Optional move (space/disk); nested containers work in place; old store kept."
-msgstr "换盘或扩容时才需要迁移；嵌套容器在原位生效，原目录完整保留。"
-
-#: progs/settings-compute.inc
-msgid "Compute Storage Migration (Optional)"
-msgstr "迁移计算存储（可选）"
-
-#: progs/settings-compute.inc
-msgid "Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"
-msgstr "上下键：移动   左右键：切换   Enter：执行   Esc：取消"
-
-#: progs/settings-compute.inc
-msgid "Compute storage migration canceled."
-msgstr "已取消计算存储迁移。"
-
 #: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
 #, c-format
 msgid "%s is not installed."
@@ -10723,6 +10594,10 @@ msgstr "只读"
 #: progs/settings-compute.inc
 msgid "read-write"
 msgstr "读写"
+
+#: progs/settings-compute.inc
+msgid "MOUNTED"
+msgstr "已挂载"
 
 #: progs/settings-compute.inc
 msgid "UNMOUNTED - m: mount"
@@ -11153,6 +11028,14 @@ msgid "Tailscale+TB"
 msgstr "Tailscale+雷电"
 
 #: progs/settings-compute.inc
+msgid "Podman store: nosuid"
+msgstr "Podman 存储：nosuid"
+
+#: progs/settings-compute.inc
+msgid "Podman store: status unavailable"
+msgstr "Podman 存储：状态不可用"
+
+#: progs/settings-compute.inc
 #, c-format
 msgid "Storage: root disk (%s free / %s)   base: %.80s"
 msgstr "存储：根盘（剩余 %s / 共 %s）  目录：%.80s"
@@ -11461,11 +11344,12 @@ msgstr "计算节点管理"
 
 #: progs/settings-compute.inc
 msgid ""
-"Enter: open (local shell for containers)  e: edit  p: default  t: GPU  s: "
-"start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: back"
+"Enter: open (local shell for containers)  m: mount/unmount  e: edit  p: "
+"default  t: GPU  s: start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: "
+"back"
 msgstr ""
-"Enter：打开（容器为本地 shell）  e：编辑  p：设为默认  t：GPU  s：启动/停止  "
-"a：Home  x：重置  Del：删除  r：刷新  Esc：返回"
+"Enter：打开（容器为本地 shell）  m：挂载/卸载  e：编辑  p：设为默认  t：GPU  "
+"s：启动/停止  a：Home  x：重置  Del：删除  r：刷新  Esc：返回"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -14736,12 +14620,12 @@ msgid "App presets follow branch %.100s: c in packages checks it."
 msgstr "应用预设模板改为跟随分支 %.100s：在 packages 中按 c 检查。"
 
 #: progs/settings.c
-msgid "Not an https://, ssh:// or git@ URL (or off)."
-msgstr "不是 https://、ssh:// 或 git@ 地址（也可填 off）。"
-
-#: progs/settings.c
 msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
 msgstr "不是有效的分支名：仅限字母、数字与 . _ / -（须以字母或数字开头）。"
+
+#: progs/settings.c
+msgid "Not an https://, ssh:// or git@ URL (or off)."
+msgstr "不是 https://、ssh:// 或 git@ 地址（也可填 off）。"
 
 #: progs/settings.c
 #, c-format
@@ -15452,8 +15336,8 @@ msgid "Storage volume auto-mount updated."
 msgstr "存储卷自动挂载设置已更新。"
 
 #: progs/settings.c
-msgid "Compute storage migrated."
-msgstr "计算存储已迁移。"
+msgid "Default compute storage updated."
+msgstr "默认计算存储已更新。"
 
 #: progs/settings.c
 msgid "Storage volume detached from LOCachy (disk data kept)."
@@ -15506,6 +15390,11 @@ msgstr "正在将 %.32s 的角色设为 %s..."
 
 #: progs/settings.c
 #, c-format
+msgid "Could not change auto-mount for %.32s: %s"
+msgstr "无法更改 %.32s 的自动挂载设置：%s"
+
+#: progs/settings.c
+#, c-format
 msgid "Could not mount %.32s: %s"
 msgstr "无法挂载 %.32s：%s"
 
@@ -15516,21 +15405,6 @@ msgstr "无法卸载 %.32s：%s"
 
 #: progs/settings.c
 #, c-format
-msgid "Mounting %.32s..."
-msgstr "正在挂载 %.32s..."
-
-#: progs/settings.c
-#, c-format
-msgid "Unmounting %.32s..."
-msgstr "正在卸载 %.32s..."
-
-#: progs/settings.c
-#, c-format
-msgid "Could not change auto-mount for %.32s: %s"
-msgstr "无法更改 %.32s 的自动挂载设置：%s"
-
-#: progs/settings.c
-#, c-format
 msgid "Disabling auto-mount for %.32s..."
 msgstr "正在关闭 %.32s 的自动挂载..."
 
@@ -15538,6 +15412,16 @@ msgstr "正在关闭 %.32s 的自动挂载..."
 #, c-format
 msgid "Enabling auto-mount for %.32s..."
 msgstr "正在开启 %.32s 的自动挂载..."
+
+#: progs/settings.c
+#, c-format
+msgid "Mounting %.32s..."
+msgstr "正在挂载 %.32s..."
+
+#: progs/settings.c
+#, c-format
+msgid "Unmounting %.32s..."
+msgstr "正在卸载 %.32s..."
 
 #: progs/settings.c
 #, c-format
@@ -15562,6 +15446,27 @@ msgstr "存储管理器已关闭。"
 #: progs/settings.c
 msgid "Storage manager did not finish."
 msgstr "存储管理器未正常结束。"
+
+#: progs/settings.c
+msgid ""
+"No storage volume has role shared or compute; add one or change a volume "
+"role first."
+msgstr ""
+"没有角色为 shared 或 compute 的存储卷；请先添加一个，或更改某个卷的角色。"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not change compute storage: %s"
+msgstr "无法更改计算存储：%s"
+
+#: progs/settings.c
+#, c-format
+msgid "Setting default compute storage to %.32s..."
+msgstr "正在将默认计算存储设为 %.32s..."
+
+#: progs/settings.c
+msgid "Clearing default compute storage..."
+msgstr "正在清除默认计算存储..."
 
 #: progs/settings.c
 msgid "Kernel options (added to the command line; empty: none): "
@@ -15918,13 +15823,21 @@ msgid "Compute GPU passthrough"
 msgstr "计算容器直通 GPU"
 
 #: progs/settings.c
+msgid " [Podman store: status unavailable]"
+msgstr " [Podman 存储：状态不可用]"
+
+#: progs/settings.c
 msgid " [Podman store nosuid]"
 msgstr " [Podman 存储为 nosuid]"
 
 #: progs/settings.c
+msgid "root disk"
+msgstr "根盘"
+
+#: progs/settings.c
 #, c-format
-msgid "%.32s%s [UNMOUNTED]  m: mount"
-msgstr "%.32s%s [未挂载]  m：挂载"
+msgid "%.32s [UNMOUNTED]  m: mount%s"
+msgstr "%.32s [未挂载]  m：挂载%s"
 
 #: progs/settings.c
 #, c-format
@@ -17503,9 +17416,9 @@ msgstr "Enter：在终端中列出已配对设备（可用 locachy-pair 配对�
 
 #: progs/settings.c
 msgid ""
-"Enter or Left/Right: optional storage move (Podman nosuid is repaired in "
-"place)   m: mount/unmount"
-msgstr "Enter 或左右键：可选存储迁移（Podman nosuid 原位自动处理）   m：挂载/卸载"
+"Left/Right: choose compute storage volume   m: mount or unmount selected "
+"volume."
+msgstr "Left/Right: 选择计算存储卷   m: 挂载或卸载所选卷。"
 
 #: progs/settings.c
 msgid ""
@@ -19454,6 +19367,102 @@ msgstr "显示较少详情"
 msgid "Show more details..."
 msgstr "显示更多详情..."
 
+#~ msgid "Target storage:"
+#~ msgstr "目标存储："
+
+#~ msgid "Stop containers to move:"
+#~ msgstr "迁移时停止容器："
+
+#~ msgid "(choose a different target)"
+#~ msgstr "（请选择其他目标）"
+
+#~ msgid "(container status unavailable)"
+#~ msgstr "（容器状态不可用）"
+
+#~ msgid "(no containers running)"
+#~ msgstr "（没有运行中的容器）"
+
+#~ msgid "Migrate & Save"
+#~ msgstr "迁移并保存"
+
+#, c-format
+#~ msgid "Compute storage is already set to %s."
+#~ msgstr "计算存储当前已是 %s。"
+
+#, c-format
+#~ msgid "Volume '%.32s' is not mounted; mount it first in Storage settings."
+#~ msgstr "存储卷“%.32s”未挂载，请先在存储设置中挂载。"
+
+#~ msgid "Running compute VMs must be shut down before migrating storage."
+#~ msgstr "迁移存储前必须先关闭运行中的计算虚拟机。"
+
+#, c-format
+#~ msgid "Migrating compute storage to %s (previous store kept as rollback)..."
+#~ msgstr "正在将计算存储迁移到 %s（原目录将保留用于回退）..."
+
+#~ msgid "Compute status is unavailable; cannot migrate storage."
+#~ msgstr "计算状态不可用，无法迁移存储。"
+
+#, c-format
+#~ msgid "root disk (%s)"
+#~ msgstr "系统盘（%s）"
+
+#, c-format
+#~ msgid "%s free"
+#~ msgstr "剩余 %s"
+
+#~ msgid "free space unknown"
+#~ msgstr "剩余空间未知"
+
+#, c-format
+#~ msgid "%.32s [%s] (%s, %s)"
+#~ msgstr "%.32s [%s]（%s，%s）"
+
+#~ msgid "UNMOUNTED"
+#~ msgstr "未挂载"
+
+#, c-format
+#~ msgid "Current storage: %s%s (%s)"
+#~ msgstr "当前存储：%s%s（%s）"
+
+#~ msgid " [MOUNTED]"
+#~ msgstr " [已挂载]"
+
+#~ msgid " [UNMOUNTED]"
+#~ msgstr " [未挂载]"
+
+#~ msgid "Podman store: unmounted"
+#~ msgstr "Podman 存储：未挂载"
+
+#~ msgid "Podman store: nosuid (nested containers unavailable)"
+#~ msgstr "Podman 存储：nosuid（无法嵌套容器）"
+
+#~ msgid "Podman store: ready"
+#~ msgstr "Podman 存储：就绪"
+
+#~ msgid ""
+#~ "Optional move (space/disk); nested containers work in place; old store "
+#~ "kept."
+#~ msgstr "换盘或扩容时才需要迁移；嵌套容器在原位生效，原目录完整保留。"
+
+#~ msgid "Compute Storage Migration (Optional)"
+#~ msgstr "迁移计算存储（可选）"
+
+#~ msgid "Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"
+#~ msgstr "上下键：移动   左右键：切换   Enter：执行   Esc：取消"
+
+#~ msgid "Compute storage migration canceled."
+#~ msgstr "已取消计算存储迁移。"
+
+#~ msgid "Compute storage migrated."
+#~ msgstr "计算存储已迁移。"
+
+#~ msgid ""
+#~ "Enter or Left/Right: optional storage move (Podman nosuid is repaired in "
+#~ "place)   m: mount/unmount"
+#~ msgstr ""
+#~ "Enter 或左右键：可选存储迁移（Podman nosuid 原位自动处理）   m：挂载/卸载"
+
 #~ msgid " [nosuid]"
 #~ msgstr " [nosuid]"
 
@@ -19476,23 +19485,6 @@ msgstr "显示更多详情..."
 
 #~ msgid "Off (580xx only)"
 #~ msgstr "关闭（仅 580xx）"
-
-#~ msgid "Default compute storage updated."
-#~ msgstr "默认计算存储已更新。"
-
-#~ msgid ""
-#~ "No storage volume has role shared or compute; add one or change a volume "
-#~ "role first."
-#~ msgstr ""
-#~ "没有角色为 shared 或 compute 的存储卷；请先添加一个，或更改某个卷的角色。"
-
-#, c-format
-#~ msgid "Clearing default compute storage..."
-#~ msgstr "正在清除默认计算存储..."
-
-#, c-format
-#~ msgid "Setting default compute storage to %.32s..."
-#~ msgstr "正在将默认计算存储设为 %.32s..."
 
 #, c-format
 #~ msgid "installed %s %.24s  (Enter: apply)"
@@ -19517,11 +19509,6 @@ msgstr "显示更多详情..."
 #~ "GSP firmware."
 #~ msgstr ""
 #~ "自动模式下 580xx 开启独显解锁时关闭 GSP；Open DKMS 始终使用 GSP 固件。"
-
-#~ msgid ""
-#~ "Left/Right: choose compute storage volume   m: mount or unmount selected "
-#~ "volume."
-#~ msgstr "Left/Right: 选择计算存储卷   m: 挂载或卸载所选卷。"
 
 #~ msgid "Image name (e.g. debian-13): "
 #~ msgstr "镜像名称（例如 debian-13）："

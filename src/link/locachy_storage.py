@@ -17,6 +17,7 @@ optionally bind-projected into ~/Drives/<name> depending on its role:
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 import ctypes
 import errno
 import fcntl
@@ -48,7 +49,6 @@ DEFAULT_VOLUMES_FILE = "/etc/locachy/volumes.json"
 DEFAULT_KEYS_DIR = "/etc/locachy/keys"
 DEFAULT_STORAGE_ROOT = "/srv/storage"
 DEFAULT_RC_CONF = "/etc/locachy/rc.conf"
-COMPUTE_BIN = "/usr/local/bin/locachy-compute"
 DEFAULT_COMPUTE_BASE = "/var/lib/locachy/compute"
 _VOLUME_PODMAN_SUBDIR = Path("locachy-compute/podman")
 DEFAULT_WINMAINT_STATE = "/var/lib/locachy/winmaint/state.json"
@@ -1865,12 +1865,38 @@ def _compute_workloads_active() -> bool:
     return False
 
 
+@contextmanager
+def _compute_maintenance_lock(action: str) -> Iterator[None]:
+    """Exclude compute operations while holding the volumes lock; never wait."""
+    # Keep the inode shared by compute processes across live upgrades.
+    path = _abs_env("LOCACHY_COMPUTE_RUN", "/run/locachy/compute") / "migrate.lock"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        yield  # Compute has not created its lock yet.
+        return
+    except OSError as exc:
+        raise StorageError(f"cannot open compute maintenance lock {path}: {exc}") from exc
+    try:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StorageError(f"compute maintenance lock must be a single-link regular file: {path}")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StorageError(f"compute operations are in progress; retry {action} when they finish") from exc
+        except OSError as exc:
+            raise StorageError(f"cannot acquire compute maintenance lock {path}: {exc}") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def umount_volume(
     name: str, *, close_luks: bool = True, _locked: bool = False, _for_shutdown: bool = False,
 ) -> dict[str, Any]:
     """Unproject ~/Drives/<name>, unmount /srv/storage/<name>, and close LUKS mappers."""
     lock_fd = None if _locked else _lock_volumes(volumes_file_path())
-    migration_fd = None
     try:
         vol = get_volume(name)
         if vol is None:
@@ -1878,42 +1904,25 @@ def umount_volume(
 
         mp = volume_mountpoint(name)
         podman_dir = mp / _VOLUME_PODMAN_SUBDIR
-        if not _for_shutdown:
-            migrate_lock = _abs_env("LOCACHY_COMPUTE_RUN", "/run/locachy/compute") / "migrate.lock"
-            try:
-                try:
-                    migration_fd = os.open(migrate_lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-                except FileNotFoundError:
-                    pass  # Compute has not created its lock yet.
-                if migration_fd is not None:
-                    if not stat.S_ISREG(os.fstat(migration_fd).st_mode):
-                        raise StorageError(f"compute migration lock is not a regular file: {migrate_lock}")
-                    fcntl.flock(migration_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise StorageError("compute storage migration is in progress; retry unmount after it finishes") from exc
-            except OSError as exc:
-                raise StorageError(f"cannot check compute migration lock {migrate_lock}: {exc}") from exc
-            backs_compute = (read_rc_value("compute_storage") == name
-                             or mountinfo_for(podman_dir, exact=True, strict=True) is not None)
-            if backs_compute and _compute_workloads_active():
-                raise StorageError(f"volume {name!r} backs active compute workloads; stop running containers and VMs before unmounting")
-        unmount_podman_suid_mount(podman_dir)
-        unproject_from_drives(name)
-        if is_mountpoint(mp):
-            _run(["umount", str(mp)], check=True, timeout=60)
+        with nullcontext() if _for_shutdown else _compute_maintenance_lock("unmount"):
+            if not _for_shutdown:
+                backs_compute = (read_rc_value("compute_storage") == name
+                                 or mountinfo_for(podman_dir, exact=True, strict=True) is not None)
+                if backs_compute and _compute_workloads_active():
+                    raise StorageError(f"volume {name!r} backs active compute workloads; stop running containers and VMs before unmounting")
+            unmount_podman_suid_mount(podman_dir)
+            unproject_from_drives(name)
+            if is_mountpoint(mp):
+                _run(["umount", str(mp)], check=True, timeout=60)
 
-        if close_luks and vol["encrypt"] == "luks":
-            for mem in vol["members"]:
-                _close_luks_member(mem.get("mapper", ""))
+            if close_luks and vol["encrypt"] == "luks":
+                for mem in vol["members"]:
+                    _close_luks_member(mem.get("mapper", ""))
 
         return {"name": name, "unmounted": True}
     finally:
-        try:
-            if migration_fd is not None:
-                os.close(migration_fd)
-        finally:
-            if lock_fd is not None:
-                _unlock_fd(lock_fd)
+        if lock_fd is not None:
+            _unlock_fd(lock_fd)
 
 
 def mount_all() -> dict[str, Any]:
@@ -2586,7 +2595,7 @@ def set_role(name: str, new_role: str, *, root: str | os.PathLike[str] | None = 
         active_compute = read_rc_value("compute_storage", root=root)
         if active_compute == name and new_role == "data":
             raise StorageError(
-                f"volume {name!r} is configured as compute_storage; clear compute_storage before setting role='data'"
+                f"volume {name!r} is configured as compute_storage; clear or change compute_storage before setting role='data'"
             )
         target["role"] = new_role
         save_config(cfg, root=root)
@@ -2623,48 +2632,67 @@ def set_auto_mount(name: str, enabled: bool, *, root: str | os.PathLike[str] | N
         _unlock_fd(lock_fd)
 
 
-def set_compute_storage(
-    name: str, *, root: str | os.PathLike[str] | None = None, stop_envs: bool = False,
-) -> dict[str, Any]:
-    """Migrate the live compute store, or only write its configuration offline."""
-    target = "" if name in ("", "none", "off") else name
-    is_live = root is None or str(Path(root)) == "/"
-    migrate = is_live and shutil.which(COMPUTE_BIN) is not None
-    # Direct writes validate under the volumes lock. Migration must revalidate
-    # at commit under its own transaction, since a target may change mid-copy.
-    lock_fd = None if migrate else _lock_volumes(volumes_file_path(root=root))
+def _compute_store_has_data(base: Path) -> bool:
+    """Check store contents without following links in the operator-owned tree."""
+    kinds = {"images", "envs", "vms", "jobs", "podman"}
     try:
-        if target:
-            resolve_compute_volume(target, require_mounted=is_live, root=root)
-        if not migrate:
-            if is_live and os.path.lexists(COMPUTE_BIN):
-                raise StorageError(f"cannot execute {COMPUTE_BIN}; repair the installation before migrating compute storage")
-            write_rc_value("compute_storage", target, root=root)
-            if is_live:
-                print(f"locachy-storage: {COMPUTE_BIN} is not installed; updated the setting without moving data",
-                      file=sys.stderr)
-                return {"compute_storage": target, "changed": True}
-            return {"compute_storage": target}
+        base_fd = _open_dir_nofollow_path(base)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise StorageError(f"cannot inspect compute storage at {base}: {exc}") from exc
+    errors: list[OSError] = []
+    try:
+        for path, dirs, files, fd in os.fwalk(".", dir_fd=base_fd, onerror=errors.append):
+            if path == ".":
+                dirs[:] = [name for name in dirs if name in kinds]
+                if kinds.intersection(files):
+                    return True
+                files = []
+            for name in dirs:
+                if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    return True
+            for name in files:
+                if ((name != "catalog-cache.json" and not name.endswith(".lock"))
+                        or not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)):
+                    return True
+        if errors:
+            raise errors[0]
+    except OSError as exc:
+        raise StorageError(f"cannot inspect compute storage at {base}: {exc}") from exc
     finally:
-        if lock_fd is not None:
-            _unlock_fd(lock_fd)
+        os.close(base_fd)
+    return False
 
-    proc = subprocess.run(
-        [COMPUTE_BIN, "storage", "migrate", target or "none", *(["--stop-envs"] if stop_envs else []), "--json"],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise StorageError(detail or f"compute storage migration exited {proc.returncode}")
-    if proc.stderr:
-        sys.stderr.write(proc.stderr)
+
+def set_compute_storage(name: str, *, root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Select the default compute store without moving any data."""
+    is_live = root is None or str(Path(root)) == "/"
+    lock_fd = _lock_volumes(volumes_file_path(root=root))
     try:
-        result = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise StorageError(f"compute storage migration returned invalid JSON: {exc}") from exc
-    if not isinstance(result, dict):
-        raise StorageError("compute storage migration did not return a JSON object")
-    return result
+        target = "" if name in ("", "none") else name
+        if target:
+            resolve_compute_volume(target, root=root, require_mounted=is_live)
+        current = read_rc_value("compute_storage", root=root)
+        if target == current:
+            return {"compute_storage": target, "changed": False}
+
+        with _compute_maintenance_lock("set-compute-storage") if is_live else nullcontext():
+            if is_live:
+                if _compute_workloads_active():
+                    raise StorageError("stop running compute environments and VMs before changing compute_storage")
+                mp = volume_mountpoint(current) if current else None
+                base = Path(DEFAULT_COMPUTE_BASE) if mp is None else mp / _VOLUME_PODMAN_SUBDIR.parent
+                mounted = mp is None or mountinfo_for(mp, exact=True, strict=True) is not None
+                if mounted and _compute_store_has_data(base):
+                    raise StorageError(
+                        f"compute storage at {base} already holds data; set-compute-storage only selects the default store "
+                        "before it is populated and does not move existing data; back up or remove existing compute data first"
+                    )
+            write_rc_value("compute_storage", target, root=root)
+        return {"compute_storage": target, "changed": True}
+    finally:
+        _unlock_fd(lock_fd)
 
 
 def remove_volume(
@@ -2696,7 +2724,7 @@ def remove_volume(
             if is_live:
                 raise StorageError(
                     f"volume {name!r} is the active compute_storage; "
-                    "migrate compute storage to another volume or root disk first"
+                    "clear or change compute_storage before removing the volume"
                 )
             write_rc_value("compute_storage", None, root=root)
 

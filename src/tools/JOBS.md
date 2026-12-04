@@ -87,7 +87,7 @@ checks every argument; anything else is refused.
 | `storage-mount`, `storage-umount`, `storage-remove` | `locachy-storage mount` / `umount` / `remove` | a volume name (`^[a-z0-9][a-z0-9._-]{0,31}$`) |
 | `storage-set-role` | `locachy-storage set-role` | a volume name and a role (`data`, `shared`, or `compute`) |
 | `storage-set-auto` | `locachy-storage set-auto` | a volume name and `on` or `off` |
-| `storage-set-compute` | `locachy-storage set-compute-storage` | `none` or a volume name |
+| `storage-set-compute` | `locachy-storage set-compute-storage` | exactly one argument: `NAME` (a volume name) or `none` (root disk); sets the default compute storage location without moving data |
 | `storage-attach` | `locachy-storage create --mode attach` | `--name NAME --dev /dev/DEV --role data\|shared\|compute` (exact flag order; `DEV` 1–64 chars `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`) |
 | `storage-format` | `locachy-storage create --mode format` | `--name NAME --dev /dev/DEV --fs ext4\|btrfs --role data\|shared\|compute --encrypt auto\|none\|luks` (exact flag order) |
 | `storage-array` | `locachy-storage create --mode array` | `--name NAME --devs /dev/D1,/dev/D2,... --raid single\|raid0\|raid1\|raid10 --role data\|shared\|compute --encrypt auto\|none\|luks` (exact flag order; 2–16 comma-separated `/dev/DEV` paths) |

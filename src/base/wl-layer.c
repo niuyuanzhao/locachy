@@ -6,21 +6,15 @@
  * Window builds only (CONFIG_WAYLAND, as wayland-backend.c): process 1's musl
  * build and the live medium compile it to nothing.
  */
-#ifdef CONFIG_WAYLAND
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
+#if defined(CONFIG_WAYLAND) && CONFIG_WAYLAND
 #include <string.h>
 #include <wayland-client.h>
-#include <wayland-cursor.h>
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
-#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
-#include "base.h"
 #include "wl-client.h"
 #include "wl-layer.h"
 
@@ -134,13 +128,16 @@ struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, wl_lay
 
 struct wl_layer_output *wl_layer_pointer_enter(struct wl_layer_output *first, wl_layer_next_fn next,
                                                const struct wl_surface *s, double x, double y, double *pointer_x,
-                                               double *pointer_y, void (*on_enter)(struct wl_layer_output *o))
+                                               double *pointer_y, void (*on_enter)(struct wl_layer_output *o),
+                                               struct wl_cursor_state *cursor, struct wl_shm *shm, struct wl_pointer *p,
+                                               uint32_t serial, const char *const *cursor_names)
 {
     struct wl_layer_output *o = wl_layer_output_of(first, next, s);
     if (!o) return NULL;
     *pointer_x = x;
     *pointer_y = y;
     if (on_enter) on_enter(o);
+    wl_cursor_apply(cursor, shm, p, serial, o->scale120, cursor_names);
     return o;
 }
 

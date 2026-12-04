@@ -6,7 +6,6 @@
 #include "extdisplay-protocol.h"
 #include "json-helpers.h"
 #include <errno.h>
-#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,24 +147,10 @@ static int welcome(struct json_object *o, uint32_t *caps_out)
     return input_capabilities(o, caps_out);
 }
 
-static struct json_object *parse_json(const char *s, size_t n)
-{
-    struct json_tokener *tok = json_tokener_new_ex(16);
-    if (!tok) return NULL;
-    json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    struct json_object *o = json_tokener_parse_ex(tok, s, (int)n);
-    int ok = o && json_tokener_get_error(tok) == json_tokener_success &&
-             json_tokener_get_parse_end(tok) == n && json_object_is_type(o, json_type_object);
-    json_tokener_free(tok);
-    if (ok) return o;
-    json_object_put(o);
-    return NULL;
-}
-
 int extdisplay_hello_input_caps(const char *s, size_t n, uint32_t *caps)
 {
     if (!s || !n || n > EXTDISPLAY_CONTROL_MAX || s[0] != '{' || memchr(s, 0, n)) return -1;
-    struct json_object *o = parse_json(s, n);
+    struct json_object *o = jobj_parse_strict(s, n, 16, 1);
     if (!o) return -1;
     struct json_object *type = field(o, "type", json_type_string);
     int r = type && strcmp(json_object_get_string(type), "hello") == 0 ? input_capabilities(o, caps) : -1;
@@ -183,7 +168,7 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
         out->type = EXTDISPLAY_MSG_VIDEO;
         return 0;
     }
-    struct json_object *o = parse_json((const char *)s, n);
+    struct json_object *o = jobj_parse_strict((const char *)s, n, 16, 1);
     if (!o) return -1;
     int r = -1;
     struct json_object *v = field(o, "type", json_type_string);

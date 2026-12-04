@@ -10,8 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #define SETTINGS_COMMAND_OUTPUT
@@ -94,12 +92,11 @@ static int fake_storage_installed, fake_winmaint_installed;
 static const char *fake_winmaint_json = "";
 static const char *fake_storage_json = "";
 static const char *fake_compute_status = "";
-static int fake_keys[64], nfake_keys, fake_key_pos;
 static int term_calls, term_status;
 static char term_last[512];
 
 void key_close_kept(void) {}
-int key_get(void) { assert(fake_key_pos < nfake_keys); return fake_keys[fake_key_pos++]; }
+int key_get(void) { abort(); }
 void say(const char *fmt, ...) { (void)fmt; }
 
 static void command_output(char *const argv[], char *buf, size_t size)
@@ -213,7 +210,7 @@ void screen_fill(int x, int y, int w, int h, uint32_t color) { (void)x; (void)y;
 void screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
 { (void)x; (void)y; (void)text; (void)fg; (void)bg; }
 void screen_flush(void) {}
-void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
+void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; abort(); }
 int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; abort(); }
 int key_poll_many(struct pollfd *extra, size_t count, int timeout) { (void)extra; (void)count; (void)timeout; abort(); }
 int screen_rescale(void) { abort(); }
@@ -379,45 +376,58 @@ int main(void)
     assert(strstr(line, "1 unmanaged disk: /dev/nvme1n1 (1.8 TiB)"));
     puts("PASS status JSON parsing, dynamic row indexing, Compute Node note, and row formatting");
 
-    /* 4. Compute storage volume opens a migration form rather than blindly
-     * switching on adjust(): skips data-only "media" (only root disk, data,
-     * scratch), refuses unmounted "scratch", and wraps from scratch to root disk. */
+    /* 4. Enter edits the storage row; the arrows queue a default selection,
+     * with exactly one argument and no migration form. */
     selected = compute_index() + 3;
-    fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t1\n";
+    fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t1\n"
+                          "meta\tstorage_free\t536870912000\nmeta\tstorage_total\t1073741824000\n";
     load_compute_status();
-    item_text(compute_index() + 3, line, sizeof line);
-    assert(strstr(line, "Podman store nosuid"));
-    row_hint_text(compute_index() + 3, hint, sizeof hint);
-    assert(strstr(hint, "optional storage move") && strstr(hint, "repaired in place"));
+    item_text(selected, line, sizeof line);
+    assert(strstr(line, "Podman store nosuid") && strstr(line, "500.0 GiB free") && strstr(line, "m: unmount"));
+    row_hint_text(selected, hint, sizeof hint);
+    assert(!strcmp(hint, "Left/Right: choose compute storage volume   m: mount or unmount selected volume."));
+    row_hint();
+    assert(strstr(notice, "Enter: edit") && strstr(notice, hint));
+
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(+1);
-    assert(storage_job == 0 && jobs_double_last[0] == '\0');
-    {
-        const int try_unmounted_then_wrap[] = {
-            K_RIGHT, K_DOWN, K_DOWN, '\n', /* scratch (unmounted): refused */
-            K_UP, K_UP, K_RIGHT,           /* wraps past scratch to root disk, skipping media */
-            K_DOWN, K_DOWN, '\n'           /* Migrate & Save -> none */
-        };
-        memcpy(fake_keys, try_unmounted_then_wrap, sizeof try_unmounted_then_wrap);
-        nfake_keys = (int)(sizeof try_unmounted_then_wrap / sizeof *try_unmounted_then_wrap);
-        fake_key_pos = 0;
-    }
-    assert(page_key('\n') && fake_key_pos == nfake_keys);
-    assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-compute none") == 0);
+    assert(!enter_row(selected) && !editing && page_key('\n') && editing);
+    assert(!storage_job && !jobs_double_last[0]);
+    assert(page_key(K_RIGHT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
+           strstr(notice, "Setting default compute storage to scratch"));
+    assert(page_key(K_LEFT) && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
+           strstr(notice, "storage job is still running"));
+    jobs_double_ended = jobs_double_status = 1;
+    storage_check();
+    assert(!storage_job && !strcmp(compute_storage_cfg, "data") && strstr(notice, "Storage operation failed:"));
+
+    jobs_double_ended = jobs_double_status = 0;
+    assert(page_key(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute none") &&
+           strstr(notice, "Clearing default compute storage"));
     assert(rc_set("compute_storage", "") == 0);
     fake_compute_status = "meta\tstorage_volume\t\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t0\n";
     fake_storage_json =
         "{\"compute_storage\":\"\",\"volumes\":["
         "{\"name\":\"data\",\"fs\":\"ext4\",\"role\":\"shared\",\"encrypt\":\"luks\",\"auto_mount\":true,\"mounted\":true,\"total_bytes\":2199023255552,\"used_bytes\":128849018880,\"health\":\"ok\"},"
-        "{\"name\":\"scratch\",\"fs\":\"btrfs\",\"raid\":\"raid1\",\"role\":\"compute\",\"encrypt\":\"none\",\"auto_mount\":false,\"mounted\":false,\"health\":\"degraded\"}"
+        "{\"name\":\"scratch\",\"fs\":\"btrfs\",\"raid\":\"raid1\",\"role\":\"compute\",\"encrypt\":\"none\",\"auto_mount\":false,\"mounted\":false,\"health\":\"degraded\"},"
+        "{\"name\":\"media\",\"role\":\"data\",\"mounted\":true}"
         "],\"available_disks\":[]}";
     jobs_double_ended = 1;
     storage_check();
-    item_text(compute_index() + 3, line, sizeof line);
-    assert(storage_job == 0 && compute_storage_cfg[0] == '\0' && nstorage_vols == 2 &&
-           !compute_snap.storage_nosuid && !strstr(line, "nosuid"));
-    puts("PASS compute storage migration form skips data-only volumes, refuses unmounted target, and migrates to root disk");
+    item_text(selected, line, sizeof line);
+    assert(!storage_job && !compute_storage_cfg[0] && !compute_snap.storage_nosuid && nstorage_vols == 3 &&
+           strstr(line, "root disk") && !strstr(line, "nosuid") && strstr(notice, "Default compute storage updated."));
+
+    /* Left wraps from the root disk to scratch, skipping the data-only media. */
+    assert(page_key(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch"));
+    fake_compute_status = "meta\tstorage_mounted\t1\nmeta\tstorage_error\tnosuid check failed\n";
+    jobs_double_status = 1;
+    storage_check();
+    jobs_double_status = 0;
+    item_text(selected, line, sizeof line);
+    assert(!storage_job && !compute_storage_cfg[0] && strstr(line, "Podman store: status unavailable"));
+    assert(page_key('\n') && !editing);
+    puts("PASS compute storage cycles eligible volumes and root disk with single-argument jobs and reports store status");
 
     /* 5. Role cycling on volume row (shared -> data -> compute). */
     selected = storage_vols_index();

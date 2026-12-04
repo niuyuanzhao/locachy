@@ -34,7 +34,6 @@ import io
 import json
 import os
 from pathlib import Path
-import runpy
 import shutil
 import stat
 import struct
@@ -58,6 +57,15 @@ def check(name, ok, detail=""):
     print(("PASS" if ok else "FAIL") + ": " + name + ("" if ok or not detail else " -- " + detail), flush=True)
     if not ok:
         fails += 1
+
+
+def shared_lock_available(path):
+    with path.open("r") as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
 
 
 def expect_error(name, fn, substr=""):
@@ -444,31 +452,33 @@ profile.write_text('compute_storage="pool"\n', encoding="utf-8")
 rc_path.write_text('machine="fixture"\n', encoding="utf-8")
 check("offline: reads the profile's compute_storage before overriding it",
       st.read_rc_value("compute_storage", root=target_root) == "pool")
-check("offline: selecting none writes an explicit empty compute_storage over the profile",
-      st.set_compute_storage("none", root=target_root) == {"compute_storage": ""}
-      and 'compute_storage=""' in rc_path.read_text(encoding="utf-8").splitlines()
-      and st.read_rc_value("compute_storage", root=target_root) == "")
+with patch.dict(cli_env, LOCACHY_COMPUTE_RUN="not-an-absolute-path",
+                LOCACHY_COMPUTE_CGROUP="not-an-absolute-path"):
+    r_cs_none = run_cli("set-compute-storage", "none", "--root", str(target_root))
+    check("offline: --root writes an explicit empty setting over the profile without inspecting host compute state",
+          r_cs_none.returncode == 0 and json.loads(r_cs_none.stdout) == {"compute_storage": "", "changed": True}
+          and 'compute_storage=""' in rc_path.read_text(encoding="utf-8").splitlines()
+          and st.read_rc_value("compute_storage", root=target_root) == "", r_cs_none.stdout + r_cs_none.stderr)
+    r_cs_stop = run_cli("set-compute-storage", "pool", "--root", str(target_root), "--stop-envs")
+    check("cli: set-compute-storage rejects --stop-envs without changing the setting",
+          r_cs_stop.returncode != 0 and "unrecognized arguments: --stop-envs" in r_cs_stop.stderr
+          and st.read_rc_value("compute_storage", root=target_root) == "", r_cs_stop.stdout + r_cs_stop.stderr)
 
-# Exercise live code against isolated files and a substitute compute executable.
+# Exercise live code against isolated storage, mountinfo and runtime state.
 mountinfo = OUT / "compute-mountinfo"
 mountpoint = OUT.resolve() / "compute-srv" / "pool"
 child = mountpoint / "store"
 child.mkdir(parents=True)
 mountinfo_path = str(mountpoint).replace(" ", "\\040")
 mount_prefix = f"101 1 0:23 / {mountinfo_path}"
-compute_bin = OUT / "fake-compute"
-compute_bin.write_text(
-    "#!/bin/sh\n"
-    "case \"$#:$*\" in\n"
-    "  '5:storage migrate pool --stop-envs --json') printf '%s\\n' '{\"compute_storage\":\"pool\",\"changed\":true}' ;;\n"
-    "  '4:storage migrate none --json') printf '%s\\n' 'migration refused' >&2; exit 1 ;;\n"
-    "  *) printf 'unexpected arguments: %s\\n' \"$*\" >&2; exit 2 ;;\n"
-    "esac\n", encoding="utf-8",
-)
-compute_bin.chmod(0o755)
+setter_run = OUT / "setter-compute-run"
+setter_cgroups = OUT / "setter-compute-cgroups"
+root_compute = OUT.resolve() / "root-compute"
+volume_compute = mountpoint / "locachy-compute"
 with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAGE_RC=str(rc_path),
-                LOCACHY_STORAGE_ROOT=str(mountpoint.parent), LOCACHY_STORAGE_MOUNTINFO=str(mountinfo)), \
-     patch.object(st, "COMPUTE_BIN", str(compute_bin)):
+                LOCACHY_STORAGE_ROOT=str(mountpoint.parent), LOCACHY_STORAGE_MOUNTINFO=str(mountinfo),
+                LOCACHY_COMPUTE_RUN=str(setter_run), LOCACHY_COMPUTE_CGROUP=str(setter_cgroups)), \
+     patch.object(st, "DEFAULT_COMPUTE_BASE", str(root_compute)):
     for mount_opts, super_opts, expected in (("rw,nosuid", "rw", True), ("rw", "rw,nosuid", True),
                                              ("rw", "rw,example=nosuid", False)):
         mountinfo.write_text(f"{mount_prefix} {mount_opts} - btrfs /dev/fixture {super_opts}\n", encoding="utf-8")
@@ -489,30 +499,86 @@ with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(vjson_path), LOCACHY_STORAG
     expect_error("live: refuses an unmounted compute target even on a mounted filesystem",
                  lambda: st.set_compute_storage("pool"), "not mounted")
     mountinfo.write_text(f"{mount_prefix} rw - btrfs /dev/fixture rw\n", encoding="utf-8")
-    # Call the CLI entrypoint to check its option is forwarded, and fail if the volume lock is taken.
-    with patch.dict(sys.modules, locachy_storage=st), \
-         patch.object(st, "_lock_volumes", side_effect=AssertionError("migration must not hold volumes lock")):
-        storage_main = runpy.run_path(CLI)["main"]
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            live_rc = storage_main(["set-compute-storage", "pool", "--stop-envs"])
-        check("live: CLI forwards storage migrate pool --stop-envs --json and returns its JSON",
-              live_rc == 0 and json.loads(output.getvalue()) == {"compute_storage": "pool", "changed": True})
-    check("live: delegation leaves the rc.conf write to compute", st.read_rc_value("compute_storage") == "")
-    st.write_rc_value("compute_storage", "pool", root=target_root)
-    expect_error("live: migration stderr on nonzero exit becomes StorageError",
-                 lambda: st.set_compute_storage("off", root="/"), "migration refused")
+    for name in ("off", "None"):
+        expect_error(f"live: {name!r} is not an alias for the root store",
+                     lambda: st.set_compute_storage(name))
+    check("live: selects the mounted volume from an empty root store",
+          st.set_compute_storage("pool") == {"compute_storage": "pool", "changed": True}
+          and 'compute_storage="pool"' in rc_path.read_text(encoding="utf-8").splitlines()
+          and not setter_run.exists() and not root_compute.exists())
 
     with patch.object(st, "umount_volume", side_effect=AssertionError("reached unmount")):
         expect_error("live: refuses to remove the active compute volume",
-                     lambda: st.remove_volume("pool"), "is the active compute_storage; migrate")
-    check("live: migration failure and refused removal left rc.conf and volumes intact",
+                     lambda: st.remove_volume("pool"), "clear or change compute_storage")
+    check("live: refused removal leaves the active setting and volume intact",
           st.read_rc_value("compute_storage") == "pool" and st.get_volume("pool") is not None)
-    with patch.object(st, "COMPUTE_BIN", str(OUT / "missing-compute")), contextlib.redirect_stderr(io.StringIO()) as log:
-        check("live: without compute installed, writes the explicit root setting and warns no data moved",
+
+    (volume_compute / "podman" / "empty").mkdir(parents=True)
+    (volume_compute / "images").mkdir()
+    (volume_compute / "images.lock").touch()
+    (volume_compute / "catalog-cache.json").touch()
+    (volume_compute / "images" / "cache.lock").touch()
+    original_rc = rc_path.read_bytes()
+    for kind in ("images", "envs", "vms", "jobs", "podman"):
+        data = volume_compute / kind / "fixture"
+        data.parent.mkdir(exist_ok=True)
+        data.write_text("compute data", encoding="utf-8")
+        expect_error(f"live: refuses to switch away from a volume with data in {kind}/",
+                     lambda: st.set_compute_storage("none"), "does not move existing data")
+        check(f"live: refusal preserves rc.conf and {kind}/ data",
+              rc_path.read_bytes() == original_rc and data.read_text(encoding="utf-8") == "compute data")
+        data.unlink()
+
+    setter_env = setter_cgroups / "env-setter"
+    setter_env.mkdir(parents=True)
+    active = setter_env / "cgroup.events"
+    active.write_text("populated 1\n", encoding="utf-8")
+    expect_error("live: refuses to change the store while workloads are active",
+                 lambda: st.set_compute_storage("none"), "stop running compute environments and VMs")
+    check("live: active workload refusal preserves rc.conf", rc_path.read_bytes() == original_rc)
+
+    setter_run.mkdir()
+    setter_lock = setter_run / "migrate.lock"
+    with setter_lock.open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        original_inode = setter_lock.stat().st_ino
+        with patch.object(st, "write_rc_value", side_effect=AssertionError("a no-op must not write rc.conf")):
+            check("live: unchanged setting is a no-op even with a workload and a shared lock",
+                  st.set_compute_storage("pool") == {"compute_storage": "pool", "changed": False}
+                  and rc_path.read_bytes() == original_rc)
+        active.unlink()
+        expect_error("live: refuses to change the store while a compute operation holds the shared lock",
+                     lambda: st.set_compute_storage("none"), "compute operations are in progress")
+        check("live: lock refusal preserves rc.conf", rc_path.read_bytes() == original_rc)
+
+    setter_alias = setter_run / "other-link"
+    os.link(setter_lock, setter_alias)
+    expect_error("live: refuses a hard-linked maintenance lock",
+                 lambda: st.set_compute_storage("none"), "single-link regular file")
+    check("live: invalid maintenance lock refusal preserves rc.conf", rc_path.read_bytes() == original_rc)
+    setter_alias.unlink()
+
+    def write_under_maintenance_lock(key, value, *, root):
+        check("live: holds the exclusive maintenance lock while updating rc.conf",
+              not shared_lock_available(setter_lock))
+        write_rc(key, value, root=root)
+
+    write_rc = st.write_rc_value
+    with patch.object(st, "write_rc_value", side_effect=write_under_maintenance_lock):
+        check("live: switches from an empty volume to the root disk and preserves the maintenance lock inode",
               st.set_compute_storage("none") == {"compute_storage": "", "changed": True}
               and 'compute_storage=""' in rc_path.read_text(encoding="utf-8").splitlines()
-              and "without moving data" in log.getvalue())
+              and setter_lock.stat().st_ino == original_inode
+              and shared_lock_available(setter_lock)
+              and not root_compute.exists())
+    root_data = root_compute / "envs" / "fixture" / "rootfs" / "data"
+    root_data.parent.mkdir(parents=True)
+    root_data.touch()
+    original_rc = rc_path.read_bytes()
+    expect_error("live: refuses to switch away from a populated root store",
+                 lambda: st.set_compute_storage("pool"), "back up or remove existing compute data first")
+    check("live: populated root store refusal preserves rc.conf and data",
+          rc_path.read_bytes() == original_rc and root_data.is_file())
 rc_path.write_text(rc_text, encoding="utf-8")
 
 # remove default keeps LUKS keyfile intact (and clears compute_storage)
@@ -740,10 +806,10 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
     podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
     volume_ops.reset_mock()
     with migration_lock.open("a+") as held:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        expect_error("Volume unmount: refuses while storage migration holds the exclusive lock",
-                     lambda: st.umount_volume("pool"), "compute storage migration is in progress")
-        check("Volume unmount: blocked migration leaves the volume untouched and releases the volume lock",
+        fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        expect_error("Volume unmount: refuses while a compute start holds the shared lock",
+                     lambda: st.umount_volume("pool"), "compute operations are in progress; retry unmount when they finish")
+        check("Volume unmount: blocked by a shared holder leaves the volume untouched and releases the volume lock",
               volume_ops.mock_calls == [locked, call.unlock(55)])
 
     env_group = compute_cgroups / "env-fixture"
@@ -776,23 +842,29 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
     populated.unlink()
     volume_ops.reset_mock()
 
-    def check_migration_lock(*args):
-        with migration_lock.open("r") as competing:
-            try:
-                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-        raise AssertionError("storage unmount released its migration lock too early")
+    def check_maintenance_lock(*args, **kwargs):
+        if shared_lock_available(migration_lock):
+            raise AssertionError("a compute start could acquire the maintenance lock before unmount finished")
 
-    volume_ops.umount.side_effect = check_migration_lock
-    check("Volume unmount: removes the nested Podman mount before the volume under both locks",
-          st.umount_volume("pool")["unmounted"] is True
-          and volume_ops.mock_calls == [locked, podman_unmount, call.unproject("pool"), volume_unmount, call.unlock(55)])
+    def check_active_under_lock():
+        check_maintenance_lock()
+        return workloads_active()
+
+    volume_ops.umount.side_effect = check_maintenance_lock
+    volume_ops.run.side_effect = check_maintenance_lock
+    workloads_active = st._compute_workloads_active
+    with patch.object(st, "_compute_workloads_active", side_effect=check_active_under_lock) as active_check:
+        check("Volume unmount: checks workloads and unmounts Podman before the volume under both locks",
+              st.umount_volume("pool")["unmounted"] is True
+              and active_check.call_count == 1
+              and volume_ops.mock_calls == [locked, podman_unmount, call.unproject("pool"), volume_unmount, call.unlock(55)])
+    check("Volume unmount: a compute start can acquire the shared lock after unmount completes",
+          shared_lock_available(migration_lock))
     volume_ops.reset_mock()
     volume_ops.umount.side_effect = st.StorageError("Device or resource busy")
     expect_error("Volume unmount: reports a busy Podman mount", lambda: st.umount_volume("pool"), "resource busy")
     check("Volume unmount: a busy Podman mount leaves the volume and projection alone, and releases the lock",
-          volume_ops.mock_calls == [locked, podman_unmount, call.unlock(55)])
+          volume_ops.mock_calls == [locked, podman_unmount, call.unlock(55)] and shared_lock_available(migration_lock))
 
 # 5. Real mkfs.ext4 and mkfs.btrfs -d raid1 -m raid1 on sparse image files
 if shutil.which("mkfs.ext4"):

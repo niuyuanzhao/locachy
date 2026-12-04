@@ -48,7 +48,6 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <linux/input.h>
 #include <math.h>
@@ -60,23 +59,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
-#include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
-#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-output-management-unstable-v1-client-protocol.h"
-#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
-#include "ext-image-copy-capture-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
-#include "viewporter-client-protocol.h"
 #include "base.h"
 #include "clipboard.h"
 #include "wl-capture.h"
@@ -1437,9 +1430,8 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, str
     (void)data;
     pointer_output = (struct output *)wl_layer_pointer_enter(outputs ? &outputs->lo : NULL, wl_layer_next, s,
                                                              wl_fixed_to_double(x), wl_fixed_to_double(y),
-                                                             &pointer_x, &pointer_y, NULL);
-    if (!pointer_output) return;
-    wl_cursor_apply(&cursor, g.shm, p, serial, pointer_output->lo.scale120, names);
+                                                             &pointer_x, &pointer_y, NULL,
+                                                             &cursor, g.shm, p, serial, names);
 }
 
 static void pointer_reset(void)

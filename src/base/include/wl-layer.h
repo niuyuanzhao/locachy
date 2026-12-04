@@ -8,13 +8,14 @@
 #ifndef LOCACHY_WL_LAYER_H
 #define LOCACHY_WL_LAYER_H
 
-#include <stddef.h>
 #include <stdint.h>
 
 #include "wl-capture.h"
 
 struct wl_compositor;
+struct wl_cursor_state;
 struct wl_output;
+struct wl_pointer;
 struct wl_registry;
 struct wl_seat;
 struct wl_shm;
@@ -91,11 +92,12 @@ void wl_layer_keyboard_to(struct wl_layer_output *first, wl_layer_next_fn next, 
 struct wl_layer_output *wl_layer_output_of(struct wl_layer_output *first, wl_layer_next_fn next,
                                            const struct wl_surface *s);
 
-/* The pointer entered surface s at (x, y): its screen, with *pointer_x and
- * *pointer_y set and then on_enter(o) run (NULL: nothing more); NULL when s
- * is no screen's (the pointer is on none then). */
+/* Return the entered screen, setting the pointer position, running on_enter
+ * if set, and applying the cursor at that screen's scale. Return NULL if unmatched. */
 struct wl_layer_output *wl_layer_pointer_enter(struct wl_layer_output *first, wl_layer_next_fn next,
                                                const struct wl_surface *s, double x, double y, double *pointer_x,
-                                               double *pointer_y, void (*on_enter)(struct wl_layer_output *o));
+                                               double *pointer_y, void (*on_enter)(struct wl_layer_output *o),
+                                               struct wl_cursor_state *cursor, struct wl_shm *shm, struct wl_pointer *p,
+                                               uint32_t serial, const char *const *cursor_names);
 
 #endif

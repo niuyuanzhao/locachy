@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 19:02+0000\n"
+"POT-Creation-Date: 2026-12-04 18:50+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -469,11 +469,11 @@ msgstr ""
 msgid "Left/Right: choose   Enter: confirm   Esc: cancel"
 msgstr ""
 
-#: base/ui-form.c progs/settings-compute.inc
+#: base/ui-form.c
 msgid "No"
 msgstr ""
 
-#: base/ui-form.c progs/settings-compute.inc
+#: base/ui-form.c
 msgid "Yes"
 msgstr ""
 
@@ -8650,7 +8650,7 @@ msgstr ""
 msgid "/: search & install"
 msgstr ""
 
-#: progs/packages.c
+#: progs/packages.c progs/settings.c
 msgid "Enter: edit"
 msgstr ""
 
@@ -10200,135 +10200,6 @@ msgstr ""
 msgid "No secondary compute storage volume selected (using root disk %s)."
 msgstr ""
 
-#: progs/settings-compute.inc
-msgid "Target storage:"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Stop containers to move:"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "(choose a different target)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "(container status unavailable)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "(no containers running)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Migrate & Save"
-msgstr ""
-
-#: progs/settings-compute.inc progs/settings.c
-msgid "root disk"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Compute storage is already set to %s."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Volume '%.32s' is not mounted; mount it first in Storage settings."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Running compute VMs must be shut down before migrating storage."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Could not migrate compute storage: %s"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Migrating compute storage to %s (previous store kept as rollback)..."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Compute status is unavailable; cannot migrate storage."
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "root disk (%s)"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "%s free"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "free space unknown"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "%.32s [%s] (%s, %s)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "MOUNTED"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "UNMOUNTED"
-msgstr ""
-
-#: progs/settings-compute.inc
-#, c-format
-msgid "Current storage: %s%s (%s)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid " [MOUNTED]"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid " [UNMOUNTED]"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Podman store: status unavailable"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Podman store: unmounted"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Podman store: nosuid (nested containers unavailable)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Podman store: ready"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid ""
-"Optional move (space/disk); nested containers work in place; old store kept."
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Compute Storage Migration (Optional)"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Up/Down: move   Left/Right: change   Enter: activate   Esc: cancel"
-msgstr ""
-
-#: progs/settings-compute.inc
-msgid "Compute storage migration canceled."
-msgstr ""
-
 #: progs/settings-compute.inc progs/settings-vm.inc progs/settings.c
 #, c-format
 msgid "%s is not installed."
@@ -10650,6 +10521,10 @@ msgstr ""
 
 #: progs/settings-compute.inc
 msgid "read-write"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "MOUNTED"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -11072,6 +10947,14 @@ msgid "Tailscale+TB"
 msgstr ""
 
 #: progs/settings-compute.inc
+msgid "Podman store: nosuid"
+msgstr ""
+
+#: progs/settings-compute.inc
+msgid "Podman store: status unavailable"
+msgstr ""
+
+#: progs/settings-compute.inc
 #, c-format
 msgid "Storage: root disk (%s free / %s)   base: %.80s"
 msgstr ""
@@ -11376,8 +11259,9 @@ msgstr ""
 
 #: progs/settings-compute.inc
 msgid ""
-"Enter: open (local shell for containers)  e: edit  p: default  t: GPU  s: "
-"start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: back"
+"Enter: open (local shell for containers)  m: mount/unmount  e: edit  p: "
+"default  t: GPU  s: start/stop  a: Home  x: reset  Del: rm  r: refresh  Esc: "
+"back"
 msgstr ""
 
 #: progs/settings-compute.inc
@@ -14635,11 +14519,11 @@ msgid "App presets follow branch %.100s: c in packages checks it."
 msgstr ""
 
 #: progs/settings.c
-msgid "Not an https://, ssh:// or git@ URL (or off)."
+msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
 msgstr ""
 
 #: progs/settings.c
-msgid "Not a branch name: letters, digits, . _ / - (from a letter or digit)."
+msgid "Not an https://, ssh:// or git@ URL (or off)."
 msgstr ""
 
 #: progs/settings.c
@@ -15344,7 +15228,7 @@ msgid "Storage volume auto-mount updated."
 msgstr ""
 
 #: progs/settings.c
-msgid "Compute storage migrated."
+msgid "Default compute storage updated."
 msgstr ""
 
 #: progs/settings.c
@@ -15398,6 +15282,11 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
+msgid "Could not change auto-mount for %.32s: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
 msgid "Could not mount %.32s: %s"
 msgstr ""
 
@@ -15408,27 +15297,22 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Mounting %.32s..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Unmounting %.32s..."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Could not change auto-mount for %.32s: %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
 msgid "Disabling auto-mount for %.32s..."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
 msgid "Enabling auto-mount for %.32s..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Mounting %.32s..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Unmounting %.32s..."
 msgstr ""
 
 #: progs/settings.c
@@ -15453,6 +15337,26 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Storage manager did not finish."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"No storage volume has role shared or compute; add one or change a volume "
+"role first."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not change compute storage: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Setting default compute storage to %.32s..."
+msgstr ""
+
+#: progs/settings.c
+msgid "Clearing default compute storage..."
 msgstr ""
 
 #: progs/settings.c
@@ -15811,12 +15715,20 @@ msgid "Compute GPU passthrough"
 msgstr ""
 
 #: progs/settings.c
+msgid " [Podman store: status unavailable]"
+msgstr ""
+
+#: progs/settings.c
 msgid " [Podman store nosuid]"
 msgstr ""
 
 #: progs/settings.c
+msgid "root disk"
+msgstr ""
+
+#: progs/settings.c
 #, c-format
-msgid "%.32s%s [UNMOUNTED]  m: mount"
+msgid "%.32s [UNMOUNTED]  m: mount%s"
 msgstr ""
 
 #: progs/settings.c
@@ -17377,8 +17289,8 @@ msgstr ""
 
 #: progs/settings.c
 msgid ""
-"Enter or Left/Right: optional storage move (Podman nosuid is repaired in "
-"place)   m: mount/unmount"
+"Left/Right: choose compute storage volume   m: mount or unmount selected "
+"volume."
 msgstr ""
 
 #: progs/settings.c

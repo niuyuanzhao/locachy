@@ -1,9 +1,27 @@
-/* Thin typed accessors over json-c (only for programs that already link json-c). */
+/* Thin helpers over json-c (only for programs that already link json-c). */
 #ifndef LOCACHY_JSON_HELPERS_H
 #define LOCACHY_JSON_HELPERS_H
 
 #include <json-c/json.h>
+#include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
+
+/* Return an owned object or NULL. With exact, all length bytes must be consumed. */
+static inline struct json_object *jobj_parse_strict(const char *text, size_t length, int depth, int exact)
+{
+    if (!text || length > (size_t)INT_MAX) return NULL;
+    struct json_tokener *tok = json_tokener_new_ex(depth);
+    if (!tok) return NULL;
+    json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+    struct json_object *o = json_tokener_parse_ex(tok, text, (int)length);
+    int ok = o && json_tokener_get_error(tok) == json_tokener_success && json_object_is_type(o, json_type_object) &&
+             (!exact || json_tokener_get_parse_end(tok) == length);
+    json_tokener_free(tok);
+    if (ok) return o;
+    json_object_put(o);
+    return NULL;
+}
 
 static inline struct json_object *jobj_get(struct json_object *obj, const char *key)
 {

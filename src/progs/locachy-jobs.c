@@ -124,7 +124,7 @@ enum check {
     C_TPM, C_TPM_ENROLL, C_SECURE_BOOT, C_BOOT, C_REBUILD, C_BIOS_SET, C_SECURITY,
     C_WINMAINT_CREATE, C_WINMAINT_BOOT_DEFAULT, C_WINISO_FETCH, C_GPU_DRIVER, C_GPU_GSP,
     C_GPU_TARGET, C_GPU_MODE, C_GPU_MUX,
-    C_STORAGE_NAME, C_STORAGE_ROLE, C_STORAGE_AUTO, C_STORAGE_COMPUTE,
+    C_STORAGE_NAME, C_STORAGE_ROLE, C_STORAGE_AUTO,
     C_STORAGE_ATTACH, C_STORAGE_FORMAT, C_STORAGE_ARRAY,
 };
 
@@ -211,7 +211,7 @@ static const struct kind kinds[] = {
     { "storage-umount", "locachy-storage", { "umount" }, C_STORAGE_NAME, KF_NONE },
     { "storage-set-role", "locachy-storage", { "set-role" }, C_STORAGE_ROLE, KF_NONE },
     { "storage-set-auto", "locachy-storage", { "set-auto" }, C_STORAGE_AUTO, KF_NONE },
-    { "storage-set-compute", "locachy-storage", { "set-compute-storage" }, C_STORAGE_COMPUTE, KF_NONE },
+    { "storage-set-compute", "locachy-storage", { "set-compute-storage" }, C_STORAGE_NAME, KF_NONE },
     { "storage-remove", "locachy-storage", { "remove" }, C_STORAGE_NAME, KF_NONE },
     { "storage-attach", "locachy-storage", { "create", "--mode", "attach" }, C_STORAGE_ATTACH, KF_NONE },
     { "storage-format", "locachy-storage", { "create", "--mode", "format" }, C_STORAGE_FORMAT, KF_NONE },
@@ -494,10 +494,6 @@ static int check_args(const struct kind *k, char **a, int n, char *why, size_t s
     case C_STORAGE_ROLE:
     case C_STORAGE_AUTO:
         ok = n == 2 && storage_name(a[0]) && one_of(a[1], k->check == C_STORAGE_ROLE ? STORAGE_ROLES : "on off");
-        break;
-    case C_STORAGE_COMPUTE:
-        ok = (n == 1 || (n == 2 && strcmp(a[1], "--stop-envs") == 0)) &&
-             (strcmp(a[0], "none") == 0 || storage_name(a[0]));
         break;
     case C_STORAGE_ATTACH:
         ok = options(a, n, attach, 3);

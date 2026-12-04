@@ -10,7 +10,7 @@
 |---|---|
 | `link/locachy_storage.py` | Shared pure-Python library: schema validation, UUID/PARTUUID resolution, partitioning/LUKS2/mkfs, mount/unmount, `~/Drives` bind projection, `rc.conf` `compute_storage` policy, and installer spec parsing. |
 | `link/locachy-storage` | CLI executable (`list-disks`, `status`, `create`, `set-role`, `set-auto`, `mount`, `umount`, `mount-all`, `umount-all`, `remove`, `set-compute-storage`). |
-| `init/init.c` | Runs `locachy-storage mount-all` after drivers load (non-fatal if a secondary disk is missing) and `locachy-storage umount-all` with a 5-second bounded wait at shutdown before swap wipe and root remount. |
+| `init/init.c` | Runs `locachy-storage mount-all` after drivers load (non-fatal if a secondary disk is missing) and `locachy-storage umount-all` at shutdown after stopping processes, with a 5-second wait limit, before wiping swap and remounting the root filesystem read-only. |
 | `link/locachy-compute` | Enforces volume role policy for `--volume` bindings and `compute_storage` compute base routing. |
 
 ## Configuration (`/etc/locachy/volumes.json`)
@@ -62,7 +62,7 @@ Schema version `1`, written atomically with mode `0644`. Kernel device paths (`/
 
 - `~/Drives` is prepared idempotently with `drives.c:setup_top()` as a root-owned `0755` shared mountpoint so containers see projections via shared/rslave propagation.
 - Because `drives.c` ignores `DISK_SYSTEM` disks and rejects eject requests for paths not in its removable `drives[]` table, users cannot accidentally eject an internal volume.
-- `locachy-storage set-role NAME ROLE` updates `volumes.json` and immediately adds or removes the `~/Drives/<name>` bind projection on a mounted volume. To change the active `compute_storage` volume's role to `data`, first [migrate compute storage](COMPUTE.md#migrate-compute-storage) elsewhere.
+- `locachy-storage set-role NAME ROLE` updates `volumes.json` and immediately adds or removes the `~/Drives/<name>` bind projection on a mounted volume. Changing a volume named in `compute_storage` to `data` is refused until you [clear or change the setting](COMPUTE.md#compute-storage).
 
 ## Encryption and Keyfiles
 
@@ -79,7 +79,7 @@ Schema version `1`, written atomically with mode `0644`. Kernel device paths (`/
 - A disk is formatted only while nothing uses it. Any mount point on the disk or on one of its partitions (`/`, `/efi`, `/boot`, the live medium under `/run/archiso` or `/run/initramfs`, or any other), active swap there, or a holder below it that is not a partition (LVM, dm-crypt, MD RAID) refuses the format, and the refusal names it. `busy_nodes()` in `link/locachy_storage.py` is this one in-use rule, shared with `locachy-install`; it also keeps a partition in use from being attached. A disk holding an already-registered volume or Maintenance Windows partitions (`locachy-winmaint`), and a read-only disk, are refused too. Maintenance Windows partitions (identified by GPT names `LOCACHY_WIN_ESP`, `LOCACHY_WIN_MSR`, `LOCACHY_WIN_C`, or by `PARTUUID`s in `/var/lib/locachy/winmaint/state.json`) are never attachable and are refused by `remove --wipe`; other partitions on a shared disk can still be attached, and the disk remains protected from formatting even after its storage volume is removed.
 - `list-disks` offers only the computer's own disks. Which those are is decided by `drives` (`progs/drives.c`, the removable-drives service), which publishes its verdict in `/run/locachy/drives-disks`: one line per non-virtual disk, `NAME<TAB>KIND<TAB>DISKSEQ`, with `KIND` one of `system`, `usb`, `firewire`, `removable`, `esata` or `sd`. The service replaces the file atomically after every rescan and removes it when it stops. `locachy-storage` takes only `system` disks; an entry whose `DISKSEQ` no longer matches `/sys/block/NAME/diskseq` (another disk took the name) is ignored, and a disk without a current entry is classified by `drives --classify`. Only when neither answers does it fall back to `lsblk`'s `RM` and `TRAN` columns.
 - Btrfs arrays unlock all present LUKS members and run `btrfs device scan` before mounting. Missing members are never silently mounted degraded; `status` reports `degraded`, and an operator must pass `mount NAME --degraded` explicitly.
-- On a running system, `locachy-storage remove` refuses to detach or wipe the active `compute_storage` volume. [Migrate compute storage](COMPUTE.md#migrate-compute-storage) elsewhere before removing the volume.
+- On a running system, `locachy-storage remove` refuses to detach or wipe a volume still named in `compute_storage`. [Clear or change the setting](COMPUTE.md#compute-storage) first.
 
 ## CLI Reference
 
@@ -95,9 +95,12 @@ locachy-storage mount pool [--degraded]
 locachy-storage umount pool
 locachy-storage mount-all
 locachy-storage umount-all
-locachy-storage set-compute-storage <name|none> [--stop-envs]
+locachy-storage set-compute-storage NAME
+locachy-storage set-compute-storage none
 locachy-storage remove pool [--wipe] [--delete-key]
 ```
+
+`set-compute-storage NAME|none` selects the default compute storage location before the store is populated. `NAME` is a volume name; `none` selects the root disk. The command does not move data and refuses to change the location if the live store is populated or any compute workloads are active. See [Compute storage](COMPUTE.md#compute-storage).
 
 `create` accepts `--root TARGET_ROOT --no-mount` so the installer can partition, format, or attach volumes and write `TARGET_ROOT/etc/locachy/volumes.json` and `TARGET_ROOT/etc/locachy/keys/*.key` offline. `locachy_storage.parse_install_spec()` parses installer `--volume` specifications (`name=...,mode=format|attach|array,...`).
 
@@ -131,14 +134,14 @@ volume, including `data/`, `vms/`, `jobs/` and other user files, retains
 
 Non-POSIX filesystems (`vfat`, `exfat`, `ntfs`) and filesystems with
 superblock-level `nosuid` are refused for compute storage: a bind mount cannot
-make a usable store there. `locachy-storage umount` refuses while containers are
-still running and unmounts `<base>/podman` before unmounting the volume.
+make a usable store there. To unmount a volume hosting the store interactively,
+`locachy-storage umount` takes the maintenance lock exclusively. It refuses if any
+compute containers or VMs are active; otherwise it unmounts `<base>/podman` before
+the volume itself.
 
 ## Settings integration
 
-**Settings → Storage → Storage Volumes** lists the managed volumes and unmanaged internal disks. Choose the compute store under **Settings → Compute & VMs → Compute Node → Compute storage volume**. The default `compute_storage=""` in `/etc/locachy/rc.conf` uses `/var/lib/locachy/compute` on the root disk. The private mount lets guest setuid helpers (`sudo`, `newuidmap`) and nested rootless containers work in place on an eligible Linux volume as on the root disk; see [Unprivileged containers](COMPUTE.md#unprivileged-containers). Settings and `locachy-compute status` report whether the active Podman store still sees `nosuid`, checking its live mount namespace when present (`storage.nosuid` in JSON, `storage_nosuid` in TSV).
-
-Migration is for moving the store, not for fixing `nosuid` or applying container runtime policy updates. It works in either direction between the root disk and any mounted POSIX Linux `compute` or `shared` volume without superblock-level `nosuid`. The Settings form shows the current and target stores, the active store's `nosuid` state, and running containers and VMs. You can let migration stop the containers cleanly (`--stop-envs`); shut down running VMs first. Both `locachy-storage set-compute-storage` and `locachy-compute storage migrate` accept `none` for the root disk. The destination store must be empty. Migration prepares the destination's private Podman mount where needed and removes it on rollback. After verifying the copy and switching `rc.conf` atomically, it unmounts the old Podman bind mount so the old volume can be unmounted, without deleting the rollback copy. See [Migrate compute storage](COMPUTE.md#migrate-compute-storage) for details.
+**Settings → Storage → Storage Volumes** lists the managed volumes and unmanaged internal disks. Under **Settings → Compute & VMs → Compute Node → Compute storage volume**, use `Left`/`Right` to choose the default location before the store is populated and while no compute workloads are active. Press `m` to mount or unmount the selected volume. The default `compute_storage=""` in `/etc/locachy/rc.conf` uses `/var/lib/locachy/compute` on the root disk. The private mount lets guest setuid helpers (`sudo`, `newuidmap`) and nested rootless containers work in place on an eligible Linux volume as on the root disk; see [Unprivileged containers](COMPUTE.md#unprivileged-containers). Settings and `locachy-compute status` report whether the active Podman store still sees `nosuid`, checking its live mount namespace when present (`storage.nosuid` in JSON, `storage_nosuid` in TSV).
 
 ## Tests
 
