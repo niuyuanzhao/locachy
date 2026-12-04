@@ -274,12 +274,18 @@ v3 命名空间文件能力）。卷上的 `data/`、`vms/`、`jobs/` 和其他�
 命名空间仍在，则以其中看到的状态为准（JSON 字段 `storage.nosuid`，TSV 字段 `storage_nosuid`）。
 
 系统容器启动时使用 `--security-opt=unmask=/proc/*`、
-`--security-opt=seccomp=unconfined` 和 `--cap-add=SYS_ADMIN`（仅限无特权用户命名空间内），
-让客体内的 `newuidmap`/`newgidmap` 可以为非 root 客体用户的子用户命名空间写入映射，
-让新建的 PID 和挂载命名空间可以挂载自己的 `/proc`，并正常使用常规内核系统调用（如
-`io_uring`）。`--privileged=false` 和独立的 PID、IPC、UTS、cgroup 命名空间均保留，
-原先屏蔽的 `/sys/*` 路径也继续屏蔽；只要上级 cgroup 提供 `pids` 控制器，宿主也会与
-`cpu`、`memory` 一并下发。应用容器的安全设置不变。
+`--security-opt=seccomp=unconfined`、`--cap-add=SYS_ADMIN` 和
+`--cap-add=NET_ADMIN`（均仅限无特权用户命名空间内），让客体内的
+`newuidmap`/`newgidmap` 可以为非 root 客体用户的子用户命名空间写入映射，让新建的
+PID、挂载和网络命名空间可以挂载自己的 `/proc` 并拉起回环接口，并正常使用常规内核
+系统调用（如 `io_uring`），同时不赋予对宿主或 `locachy-net` 网络命名空间的修改权限。
+`--privileged=false` 和独立的 PID、IPC、UTS、cgroup 命名空间均保留，原先屏蔽的
+`/sys/*` 路径也继续屏蔽；只要上级 cgroup 提供 `pids` 控制器，宿主也会与
+`cpu`、`memory` 一并下发。对于会在 `/proc/*` 上叠加挂载文件的厂商 CDI 生成器（例如
+NVIDIA 的 `disable-device-node-modification` 钩子覆盖 `/proc/driver/nvidia/params`，
+会导致内核 `mnt_already_visible()` 拒绝子用户命名空间挂载 `/proc`），已在
+`link/gpu-drivers.json` 中跳过该钩子，因为无特权客体本来就无法创建设备节点。应用
+容器的安全设置不变。
 
 计算服务首次为操作者分配或扩充从属 UID 和 GID 范围时，按 262,144 个 ID 配置
 （至少 65,536 个）。在没有实例运行时扩充已有范围，会保持既有条目不变，仅用

@@ -399,6 +399,7 @@ def _migration_guard(*, exclusive: bool = False):
             return
         raise _MigrationBusy("compute store operations are in progress; retry migration when they finish")
     path = compute_run() / "migrate.lock"
+    missing = False
     try:
         if not path.parent.exists():
             _ensure_public_dir(path.parent, 0o711 if os.geteuid() == 0 else 0o700)
@@ -406,10 +407,11 @@ def _migration_guard(*, exclusive: bool = False):
         try:
             fd = os.open(path, flags)
         except FileNotFoundError:
+            missing = True
             fd = os.open(path, flags | os.O_CREAT, 0o644)
     except OSError as exc:
         hint = ("; run 'locachy-compute repair-modes' as root or reboot"
-                if exc.errno in (errno.EACCES, errno.EPERM) and os.geteuid() != 0 and not path.exists() else "")
+                if missing and exc.errno in (errno.EACCES, errno.EPERM) and os.geteuid() != 0 else "")
         raise ComputeError(f"compute migration lock {path} cannot be created or opened by uid {os.geteuid()}: {exc}{hint}") from exc
     with _FileLock(fd, exclusive=exclusive) as lock:
         st = os.fstat(fd)
@@ -3077,7 +3079,7 @@ def _cgroup_controllers_enable() -> None:
     that fails (only a test's plain directory, with LOCACHY_COMPUTE_ALLOW_NO_CGROUP=1,
     is left as it is)."""
     root = cgroup_root()
-    controllers = _CGROUP_CONTROLLERS
+    wanted = " ".join(f"+{c}" for c in _CGROUP_CONTROLLERS) + "\n"
     try:
         # Keep the same traversal permissions when the first command comes
         # from a restrictive SSH umask. The controller files remain root's.
@@ -3086,16 +3088,23 @@ def _cgroup_controllers_enable() -> None:
             if os.environ.get("LOCACHY_COMPUTE_ALLOW_NO_CGROUP") == "1":
                 return
             raise ComputeError(f"{root} is not a cgroup v2 directory")
-        parent_ctrl = root.parent / "cgroup.controllers"
-        avail = set(parent_ctrl.read_text(encoding="utf-8").split()) if parent_ctrl.is_file() else set()
-        controllers = (*_CGROUP_CONTROLLERS, *(c for c in _CGROUP_OPTIONAL_CONTROLLERS if c in avail))
-        wanted = " ".join(f"+{c}" for c in controllers) + "\n"
-        if not set(controllers) <= set((root / "cgroup.controllers").read_text(encoding="utf-8").split()):
+        if not set(_CGROUP_CONTROLLERS) <= set((root / "cgroup.controllers").read_text(encoding="utf-8").split()):
             (root.parent / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
         (root / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
     except OSError as exc:
-        raise ComputeError(f"cannot enable the {', '.join(controllers)} controllers on {root}: "
+        raise ComputeError(f"cannot enable the {' and '.join(_CGROUP_CONTROLLERS)} controllers on {root}: "
                            f"{exc}") from exc
+    parent_ctrl = root.parent / "cgroup.controllers"
+    parent_avail = set(parent_ctrl.read_text(encoding="utf-8").split()) if parent_ctrl.is_file() else set()
+    opt = [ctrl for ctrl in _CGROUP_OPTIONAL_CONTROLLERS if ctrl in parent_avail]
+    if opt:
+        full = " ".join(f"+{c}" for c in (*_CGROUP_CONTROLLERS, *opt)) + "\n"
+        try:
+            if not set(opt) <= set((root / "cgroup.controllers").read_text(encoding="utf-8").split()):
+                (root.parent / "cgroup.subtree_control").write_text(full, encoding="utf-8")
+            (root / "cgroup.subtree_control").write_text(full, encoding="utf-8")
+        except OSError:
+            pass
 
 
 def _cgroup_pids(cg: Path) -> list[int]:
@@ -3864,7 +3873,7 @@ INSTANCE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Env settings that change the instance itself: they apply when it starts.
 _INSTANCE_KEYS = ("gpu", "net", "mounts", "volumes", "devices", "memory_max", "cpu_max", "init")
 _INSTANCE_SECURITY_OPTS = ("no-new-privileges=false", "unmask=/proc/*", "seccomp=unconfined")
-_INSTANCE_CAP_ADDS = ("SYS_ADMIN",)
+_INSTANCE_CAP_ADDS = ("SYS_ADMIN", "NET_ADMIN")
 _PODMAN_LABEL = "org.locachy.compute.instance"
 _PODMAN_STOP_SECONDS = 10
 
@@ -4083,12 +4092,22 @@ def _delegate_instance(name: str) -> None:
     if not isinstance(memory, str) or not MEM_RE.fullmatch(memory):
         raise ComputeError(f"invalid instance memory limit: {memory!r}")
     _cgroup_set_limits(cg.parent, memory, parse_cpu_limit(meta.get("cpu_max")) or "max 100000")
-    root_ctrl = cg.parent.parent / "cgroup.controllers"
-    avail = set(root_ctrl.read_text(encoding="utf-8").split()) if root_ctrl.is_file() else set()
-    wanted = " ".join(f"+{c}" for c in (*_CGROUP_CONTROLLERS, *(c for c in _CGROUP_OPTIONAL_CONTROLLERS if c in avail))) + "\n"
+    ctrl_file = cg.parent / "cgroup.controllers"
+    if not ctrl_file.is_file():
+        ctrl_file = cg.parent.parent / "cgroup.controllers"
+    avail = set(ctrl_file.read_text(encoding="utf-8").split()) if ctrl_file.is_file() else set()
+    wanted = " ".join(f"+{c}" for c in _CGROUP_CONTROLLERS) + "\n"
     (cg.parent / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
     cg.mkdir(exist_ok=True)
     (cg / "cgroup.subtree_control").write_text(wanted, encoding="utf-8")
+    opt = [ctrl for ctrl in _CGROUP_OPTIONAL_CONTROLLERS if ctrl in avail]
+    if opt:
+        full = " ".join(f"+{c}" for c in (*_CGROUP_CONTROLLERS, *opt)) + "\n"
+        for target_cg in (cg.parent, cg):
+            try:
+                (target_cg / "cgroup.subtree_control").write_text(full, encoding="utf-8")
+            except OSError:
+                pass
     (cg / "launcher").mkdir(exist_ok=True)
     if _is_real_host_root():
         uid, gid = _operator()

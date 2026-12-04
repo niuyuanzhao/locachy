@@ -225,9 +225,10 @@ def t_nested_launch(mod, fixture, archive):
                 err = str(exc)
         calls = [call.args for call in podman.call_args_list]
         create = next((args for args in calls if args[0] in ("run", "create") or args[:2] == ("container", "create")), ())
-        check("system container launch: unmasks only /proc, adds userns SYS_ADMIN, and disables app seccomp while keeping other isolation",
+        check("system container launch: unmasks only /proc, adds userns SYS_ADMIN/NET_ADMIN, and disables app seccomp while keeping other isolation",
               not err and launch.get("id") == cid and "--security-opt=unmask=/proc/*" in create
               and "--security-opt=seccomp=unconfined" in create and "--cap-add=SYS_ADMIN" in create
+              and "--cap-add=NET_ADMIN" in create
               and not any(arg.startswith("--security-opt=") and "unmask=" in arg
                           and arg != "--security-opt=unmask=/proc/*" for arg in create)
               and all(arg in create for arg in ("--privileged=false", "--read-only=false", "--userns=host",

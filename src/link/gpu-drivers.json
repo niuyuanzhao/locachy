@@ -17,7 +17,7 @@
     "nouveau": ["mesa"],
     "nvidia": ["libva-nvidia-driver"]
   },
-  "cdi_comment": "Each GPU's Container Device Interface (CDI) spec generator by the kernel driver bound to it (tools/COMPUTE.md, GPU). cdi: the package that provides it, installed and kept while a module that names this section is declared (modules.json \"gpu\": the compute module). cdi_refresh: how locachy-pkg cdi-refresh runs it, when the compute service starts and after each package transaction while it is on. Where the vendor ships a refresh of its own, it is copied: NVIDIA Container Toolkit's nvidia-cdi-refresh.service runs its ExecStart lines in order (a leading - lets a step fail, as there), with its EnvironmentFile, Restart=on-failure up to StartLimitBurst=5 RestartSec=1s, within TimeoutStartSec=90s. AMD Container Toolkit: no refresh unit of its own was found in the package file list on archlinux.org (that list was read partly), so only its generator runs. {output} is a private file the generator writes; once complete it replaces spec (CDI's /var/run/cdi) through the shared transaction.",
+  "cdi_comment": "Each GPU's Container Device Interface (CDI) spec generator by the kernel driver bound to it (tools/COMPUTE.md, GPU). cdi: the package that provides it, installed and kept while a module that names this section is declared (modules.json \"gpu\": the compute module). cdi_refresh: how locachy-pkg cdi-refresh runs it, when the compute service starts and after each package transaction while it is on. Where the vendor ships a refresh of its own, it is copied: NVIDIA Container Toolkit's nvidia-cdi-refresh.service runs its ExecStart lines in order (a leading - lets a step fail, as there), with its EnvironmentFile, Restart=on-failure up to StartLimitBurst=5 RestartSec=1s, within TimeoutStartSec=90s. NVIDIA's disable-device-node-modification hook is disabled because it bind-mounts a tmpfs file over /proc/driver/nvidia/params, which causes Linux mnt_already_visible() to block nested user namespaces inside the guest from mounting /proc; rootless guests already cannot mknod character devices and receive host-created nodes. AMD Container Toolkit: no refresh unit of its own was found in the package file list on archlinux.org (that list was read partly), so only its generator runs. {output} is a private file the generator writes; once complete it replaces spec (CDI's /var/run/cdi) through the shared transaction.",
   "cdi": {
     "nvidia": ["nvidia-container-toolkit"],
     "amdgpu": ["amd-container-toolkit"]
@@ -29,7 +29,7 @@
       "run": [
         ["sh", "-c", "/usr/bin/nvidia-smi -L || /usr/sbin/nvidia-smi -L || /usr/lib/wsl/lib/nvidia-smi -L"],
         ["-sh", "-c", "[ -e /dev/dxg ] || /usr/bin/grep -q \"^nvgpu \" /proc/modules || /usr/bin/nvidia-ctk system create-device-nodes --control-devices --load-kernel-modules || /usr/bin/nvidia-ctk system create-device-nodes --control-devices"],
-        ["nvidia-ctk", "cdi", "generate", "--output={output}"]
+        ["nvidia-ctk", "cdi", "generate", "--disable-hook=disable-device-node-modification", "--output={output}"]
       ],
       "attempts": 5,
       "retry_seconds": 1,

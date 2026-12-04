@@ -386,14 +386,20 @@ and `locachy-compute status` report whether the active Podman store still sees
 `storage_nosuid` in TSV).
 
 System containers launch with `--security-opt=unmask=/proc/*`,
-`--security-opt=seccomp=unconfined`, and `--cap-add=SYS_ADMIN` (scoped strictly
-to the rootless user namespace) so guest `newuidmap`/`newgidmap` can map
-non-root users' nested user namespaces, nested PID/mount namespaces can mount
-their own `/proc`, and normal Linux syscalls (such as `io_uring`) work inside
-the guest. They keep `--privileged=false`, private PID, IPC, UTS, and cgroup
-namespaces, and all `/sys/*` masks, and receive the `pids` cgroup v2 controller
-alongside `cpu` and `memory` whenever the parent cgroup offers it.
-Application-container hardening is unchanged.
+`--security-opt=seccomp=unconfined`, `--cap-add=SYS_ADMIN`, and
+`--cap-add=NET_ADMIN` (both scoped strictly to the rootless user namespace) so
+guest `newuidmap`/`newgidmap` can map non-root users' nested user namespaces,
+nested PID/mount/network namespaces can mount their own `/proc` and bring up
+loopback, and normal Linux syscalls (such as `io_uring`) work inside the guest
+without granting control over the host or `locachy-net` network namespaces.
+They keep `--privileged=false`, private PID, IPC, UTS, and cgroup namespaces,
+and all `/sys/*` masks, and receive the `pids` cgroup v2 controller alongside
+`cpu` and `memory` whenever the parent cgroup offers it. Vendor CDI generators
+that would overmount `/proc/*` (such as NVIDIA's
+`disable-device-node-modification` hook on `/proc/driver/nvidia/params`, which
+blocks nested `/proc` mounts under Linux `mnt_already_visible()`) are configured
+in `link/gpu-drivers.json` to skip that overmount, since rootless guests cannot
+create host device nodes. Application-container hardening is unchanged.
 
 When the compute service initializes or extends the operator's subordinate
 UID and GID ranges, it provisions 262,144 IDs (minimum 65,536). When extending
