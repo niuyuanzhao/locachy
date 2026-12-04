@@ -111,6 +111,56 @@ int main(int argc, char **argv)
     }
     printf("PASS 1 chooses it: %s\n", chosen);
 
+    /* Ctrl+1..0 on page 1 and page 2 (via =, ] and Page_Down), hijack on empty
+     * composition, and passthrough when idle. */
+    ime_process_key('n');
+    ime_process_key('i');
+    chosen = ime_process_key(K_CTRL_0 + 1) ? ime_get_commit() : NULL;
+    if (!chosen || !*chosen) {
+        fputs("FAIL Ctrl+1 does not choose candidate 11 on page 1 of ni\n", stderr);
+        fail();
+    }
+    static const int page_keys[] = { '=', ']', K_PGDN };
+    for (size_t i = 0; i < sizeof page_keys / sizeof page_keys[0]; i++) {
+        ime_process_key('n');
+        ime_process_key('i');
+        if (!ime_process_key(page_keys[i]) || !ime_get_overlay(row1, row2, sizeof row1) || !strstr(row1, "p.2")) {
+            fprintf(stderr, "FAIL page key %zu did not reach page 2: [%s]\n", i, row1);
+            fail();
+        }
+        chosen = ime_process_key(i == 2 ? K_CTRL_0 : K_CTRL_0 + 1) ? ime_get_commit() : NULL;
+        if (!chosen || !*chosen) {
+            fprintf(stderr, "FAIL Ctrl+digit on page 2 (key %zu) did not commit\n", i);
+            fail();
+        }
+    }
+    for (const char *p = "vvvxxx"; *p; p++) ime_process_key(*p);
+    if (!ime_get_overlay(row1, row2, sizeof row1) || row2[0] != '\0') {
+        fprintf(stderr, "FAIL expected single-row menu for vvvxxx, got: [%s] / [%s]\n", row1, row2);
+        fail();
+    }
+    if (ime_process_key(K_CTRL_0 + 1) != 1 || ime_get_commit() != NULL || !ime_get_overlay(row1, row2, sizeof row1)) {
+        fprintf(stderr, "FAIL Ctrl+1 leaked or cleared short-menu composition: [%s]\n", row1);
+        fail();
+    }
+    ime_process_key(27);
+    ime_get_commit();
+    /* Non-letter preedit ("3." digit separator): Ctrl+1 is hijacked while composing. */
+    ime_process_key('3');
+    ime_process_key('.');
+    if (!ime_get_overlay(row1, row2, sizeof row1) || ime_process_key(K_CTRL_0 + 1) != 1 ||
+        ime_get_commit() != NULL || !ime_get_overlay(row1, row2, sizeof row1)) {
+        fprintf(stderr, "FAIL Ctrl+1 leaked or cleared non-letter composition: [%s]\n", row1);
+        fail();
+    }
+    ime_process_key(27);
+    ime_get_commit();
+    if (ime_process_key(K_CTRL_0 + 1) != 0) {
+        fputs("FAIL Ctrl+1 did not pass through when idle\n", stderr);
+        fail();
+    }
+    puts("PASS Ctrl+1..0 selects on page 1 and page 2 (=, ], Page_Down), hijacks empty composition, passes when idle");
+
     static const struct { int key; const char *text; } table[] = {
         { ',', "，" }, { '.', "。" }, { '<', "《" }, { '>', "》" }, { '?', "？" }, { ';', "；" },
         { ':', "：" }, { '\'', "‘" }, { '\'', "’" }, { '"', "“" }, { '"', "”" }, { '\\', "、" },

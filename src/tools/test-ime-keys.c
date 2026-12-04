@@ -67,6 +67,14 @@ static struct {
     int nkeys;
 } rd;
 
+#define RD_PAGE_SIZE 20
+static const char *const pg_cands[35] = {
+    "p1-01", "p1-02", "p1-03", "p1-04", "p1-05", "p1-06", "p1-07", "p1-08", "p1-09", "p1-10",
+    "p1-11", "p1-12", "p1-13", "p1-14", "p1-15", "p1-16", "p1-17", "p1-18", "p1-19", "p1-20",
+    "p2-01", "p2-02", "p2-03", "p2-04", "p2-05", "p2-06", "p2-07", "p2-08", "p2-09", "p2-10",
+    "p2-11", "p2-12", "p2-13", "p2-14", "p2-15",
+};
+
 static const struct {
     const char *schema, *input, *candidates[4];
 } words[] = {
@@ -83,6 +91,10 @@ static const struct {
 static const char *const *candidates(int *n)
 {
     *n = 0;
+    if (strcmp(rd.schema, "rime_frost") == 0 && strcmp(rd.input, "pg") == 0) {
+        *n = (int)(sizeof pg_cands / sizeof pg_cands[0]);
+        return pg_cands;
+    }
     for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
         if (strcmp(words[i].schema, rd.schema) == 0 && strcmp(words[i].input, rd.input) == 0) {
             while (*n < 4 && words[i].candidates[*n]) ++*n;
@@ -141,7 +153,7 @@ static Bool rd_free_commit(RimeCommit *c)
     return True;
 }
 
-static RimeCandidate shown[4];
+static RimeCandidate shown[RD_PAGE_SIZE];
 static Bool rd_get_context(RimeSessionId s, RimeContext *ctx)
 {
     (void)s;
@@ -150,10 +162,15 @@ static Bool rd_get_context(RimeSessionId s, RimeContext *ctx)
     memset(&ctx->composition, 0, sizeof ctx->composition);
     memset(&ctx->menu, 0, sizeof ctx->menu);
     ctx->composition.preedit = rd.input[0] ? rd.input : NULL;
-    for (int i = 0; i < n; i++) shown[i].text = (char *)c[i];
-    ctx->menu.num_candidates = rd.input[0] ? n : 0;
+    int page_no = rd.highlighted / RD_PAGE_SIZE;
+    int start = page_no * RD_PAGE_SIZE;
+    int count = rd.input[0] && start < n ? (n - start > RD_PAGE_SIZE ? RD_PAGE_SIZE : n - start) : 0;
+    for (int i = 0; i < count; i++) shown[i].text = (char *)c[start + i];
+    ctx->menu.page_size = RD_PAGE_SIZE;
+    ctx->menu.page_no = page_no;
+    ctx->menu.num_candidates = count;
     ctx->menu.candidates = shown;
-    ctx->menu.highlighted_candidate_index = rd.highlighted;
+    ctx->menu.highlighted_candidate_index = count > 0 ? rd.highlighted % RD_PAGE_SIZE : 0;
     return True;
 }
 
@@ -164,8 +181,10 @@ static Bool rd_select_on_page(RimeSessionId s, size_t index)
     (void)s;
     int n;
     candidates(&n);
-    if (!rd.input[0] || (int)index >= n) return False;
-    rd_select((int)index);
+    int page_start = (rd.highlighted / RD_PAGE_SIZE) * RD_PAGE_SIZE;
+    int abs_idx = page_start + (int)index;
+    if (!rd.input[0] || (int)index >= RD_PAGE_SIZE || abs_idx >= n) return False;
+    rd_select(abs_idx);
     return True;
 }
 
@@ -185,11 +204,29 @@ static Bool rd_process_key(RimeSessionId s, int sym, int mask)
     }
     if (!rd.input[0]) return False;
     if (sym == 0xff08) { rd.input[strlen(rd.input) - 1] = '\0'; rd.highlighted = 0; return True; }
-    if (sym == 0xff1b) { rd.input[0] = '\0'; return True; }
+    if (sym == 0xff1b) { rd.input[0] = '\0'; rd.highlighted = 0; return True; }
     if (sym == ' ') { rd_select(rd.highlighted); return True; }     /* selector: confirm */
     if (sym == 0xff0d) { rd_commit(rd.input); return True; }        /* express_editor: raw */
-    if (sym >= '0' && sym <= '9') { if ((sym - '0' + 9) % 10 < n) rd_select((sym - '0' + 9) % 10); return True; }
-    if (sym >= 0xffb0 && sym <= 0xffb9) { if ((sym - 0xffb0 + 9) % 10 < n) rd_select((sym - 0xffb0 + 9) % 10); return True; }
+    if ((sym == '=' || sym == ']' || sym == 0xff56) && n > 0) {
+        int next = ((rd.highlighted / RD_PAGE_SIZE) + 1) * RD_PAGE_SIZE;
+        if (next < n) rd.highlighted = next;
+        return True;
+    }
+    if ((sym == '-' || sym == '[' || sym == 0xff55) && n > 0) {
+        int prev = ((rd.highlighted / RD_PAGE_SIZE) - 1) * RD_PAGE_SIZE;
+        if (prev >= 0) rd.highlighted = prev;
+        return True;
+    }
+    if (sym >= '0' && sym <= '9') {
+        int idx = (rd.highlighted / RD_PAGE_SIZE) * RD_PAGE_SIZE + (sym - '0' + 9) % 10;
+        if (idx < n) rd_select(idx);
+        return True;
+    }
+    if (sym >= 0xffb0 && sym <= 0xffb9) {
+        int idx = (rd.highlighted / RD_PAGE_SIZE) * RD_PAGE_SIZE + (sym - 0xffb0 + 9) % 10;
+        if (idx < n) rd_select(idx);
+        return True;
+    }
     if (sym == 0xff09 || sym == 0xff54) { if (rd.highlighted + 1 < n) rd.highlighted++; return True; }
     if (sym == 0xfe20 || sym == 0xff52) { if (rd.highlighted > 0) rd.highlighted--; return True; }
     if (sym > 0x20 && sym < 0x7f) { rd_select(rd.highlighted); return False; } /* commits, the key goes on */
@@ -429,6 +466,39 @@ int main(void)
     c = ime_get_commit();
     ime_set_caps(0);
     check("CN Caps Lock drops the pinyin (as before)", c == NULL && !ime_get_overlay(row1, row2, sizeof row1));
+
+    /* Chinese: Ctrl+1..0 selects 11..20 on page 1 and page 2, always hijacks
+     * while composing (even on a short page or empty menu), and passes when idle. */
+    typed[0] = '\0';
+    direct_text("pg");
+    direct(K_CTRL_0 + 1, "^1");
+    direct_text("pg");
+    direct(K_CTRL_0 + 0, "^0");
+    direct_text("pg");
+    direct('=', "=");
+    direct(K_CTRL_0 + 1, "^1");
+    direct_text("pg");
+    direct(K_PGDN, "<PgDn>");
+    direct(K_CTRL_0 + 5, "^5");
+    check("CN Ctrl+1..0 selects candidates 11..20 on page 1 and page 2",
+          strcmp(typed, "p1-11p1-20p2-11p2-15") == 0);
+    if (strcmp(typed, "p1-11p1-20p2-11p2-15") != 0) printf("     typed: \"%s\"\n", typed);
+
+    /* Out-of-range row-2 slot on page 2 (15 candidates -> Ctrl+9) and 0-candidate
+     * composition ("zzzz" -> Ctrl+1) are hijacked without leaking or clearing. */
+    typed[0] = '\0';
+    direct_text("pg");
+    direct('=', "=");
+    int short_taken = ime_process_key(K_CTRL_0 + 9);
+    int short_still = ime_get_overlay(row1, row2, sizeof row1);
+    direct(27, "<Esc>");
+    direct_text("zzzz");
+    int empty_taken = ime_process_key(K_CTRL_0 + 1);
+    int empty_still = ime_get_overlay(row1, row2, sizeof row1);
+    direct(27, "<Esc>");
+    int idle_taken = ime_process_key(K_CTRL_0 + 1);
+    check("CN Ctrl+digit hijacked while composing (short/empty menu) and passes when idle",
+          short_taken == 1 && short_still && empty_taken == 1 && empty_still && idle_taken == 0 && typed[0] == '\0');
 
     /* Direct input: every key passes, Rime is given none. */
     ime_set_mode(IME_MODE_RAW);

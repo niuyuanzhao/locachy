@@ -107,6 +107,7 @@ int main(void)
     check(keys_sym_to_key('A', 0, KEYS_CTRL | KEYS_SHIFT), 1, "Ctrl+Shift+A: the same control character");
     check(keys_sym_to_key('&', 2, KEYS_CTRL), K_CTRL_0 + 1, "Ctrl with the first digit key types K_CTRL_0+1 (AZERTY's &)");
     check(keys_sym_to_key('7', 0, KEYS_CTRL), K_CTRL_0 + 7, "Ctrl+7 by keysym where no evdev code is known");
+    check(keys_sym_to_key(0xffb7, 71, KEYS_CTRL), K_CTRL_0 + 7, "Ctrl+KP_7 types K_CTRL_0+7");
     check(keys_sym_to_key('7', 0, KEYS_CTRL | KEYS_SHIFT), 0, "Ctrl+Shift+7 is no K_CTRL_0 key");
     check(keys_sym_to_key(0xff1b, 0, 0), 27, "Escape");
     check(keys_sym_to_key(0xff8d, 0, 0), '\n', "KP_Enter is Return's");

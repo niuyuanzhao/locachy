@@ -43,6 +43,8 @@
 #define XKB_KEY_KP_End           0xff9c
 #define XKB_KEY_KP_Insert        0xff9e
 #define XKB_KEY_KP_Delete        0xff9f
+#define XKB_KEY_KP_0             0xffb0
+#define XKB_KEY_KP_9             0xffb9
 #define XKB_KEY_F1               0xffbe
 #define XKB_KEY_F12              0xffc9
 #define XKB_KEY_Shift_L          0xffe1
@@ -112,6 +114,7 @@ int keys_sym_to_key(uint32_t sym, int code, int mods)
     if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) return K_F1 + (int)(sym - XKB_KEY_F1);
     if (ctrl && !alt && !shift) {
         if (code >= EVDEV_KEY_1 && code <= EVDEV_KEY_0) return K_CTRL_0 + (code == EVDEV_KEY_0 ? 0 : code - 1);
+        if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) return K_CTRL_0 + (int)(sym - XKB_KEY_KP_0);
         if (!code && sym >= '0' && sym <= '9') return K_CTRL_0 + (int)(sym - '0');
     }
     /* Latin-1 keysyms are their characters; the others' are 0x01000000 + code point. */

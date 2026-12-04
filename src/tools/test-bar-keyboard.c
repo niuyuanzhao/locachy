@@ -271,6 +271,11 @@ static void write_schema(const char *directory)
     snprintf(path, sizeof path, "%s/default.yaml", directory);
     FILE *f = fopen(path, "w");
     assert(f && fputs("config_version: '1'\nschema_list:\n  - schema: easy_en\n  - schema: rime_frost\n"
+                      "menu:\n  page_size: 20\n"
+                      "key_binder:\n  bindings:\n"
+                      "    - {when: has_menu, accept: equal, send: Page_Down}\n"
+                      "    - {when: has_menu, accept: bracketright, send: Page_Down}\n"
+                      "    - {when: has_menu, accept: minus, send: Page_Up}\n"
                       "ascii_composer:\n  good_old_caps_lock: true\n  switch_key:\n    Caps_Lock: clear\n    Shift_R: commit_text\n", f) >= 0 && fclose(f) == 0);
     static const char *const schemas[] = { "easy_en", "rime_frost" };
     for (int i = 0; i < 2; i++) {
@@ -278,8 +283,10 @@ static void write_schema(const char *directory)
         f = fopen(path, "w");
         assert(f);
         fprintf(f, "schema:\n  schema_id: %s\n  name: Test\n  version: '1'\n"
+                "menu:\n  page_size: 20\n"
+                "key_binder:\n  import_preset: default\n"
                 "switches:\n  - name: ascii_mode\n    reset: 0\n"
-                "engine:\n  processors: [ascii_composer, recognizer, speller, punctuator, selector, express_editor]\n"
+                "engine:\n  processors: [ascii_composer, recognizer, key_binder, speller, punctuator, selector, express_editor]\n"
                 "  segmentors: [ascii_segmentor, matcher, abc_segmentor, punct_segmentor, fallback_segmentor]\n"
                 "  translators: [punct_translator, table_translator]\n"
                 "punctuator:\n  half_shape:\n    ',': {commit: '\xeF\xbc\x8c'}\n"
@@ -289,7 +296,14 @@ static void write_schema(const char *directory)
     }
     snprintf(path, sizeof path, "%s/test.dict.yaml", directory);
     f = fopen(path, "w");
-    assert(f && fputs("---\nname: test\nversion: '1'\nsort: by_weight\n...\n\xe4\xbd\xa0\xe5\xa5\xbd\tnihao\t100\nhello\thello\t100\n", f) >= 0 && fclose(f) == 0);
+    assert(f && fputs("---\nname: test\nversion: '1'\nsort: by_weight\n...\n\xe4\xbd\xa0\xe5\xa5\xbd\tnihao\t100\nhello\thello\t100\n", f) >= 0);
+    for (int i = 0; i < 35; i++) {
+        char utf8[8] = "";
+        int n = base_utf8_encode((uint32_t)(0x4E00 + i), utf8);
+        utf8[n] = '\0';
+        assert(fprintf(f, "%s\tpg\t%d\n", utf8, 350 - i * 10) > 0);
+    }
+    assert(fclose(f) == 0);
 }
 #endif
 
@@ -1471,11 +1485,54 @@ int main(int argc, char **argv)
         assert(!ime_get_overlay(row1_en, row2_en, sizeof row1_en));
         puts("PASS real Rime English through the bar: Space, digits, -, Return and keypad digits typed as typed; "
              "Tab chooses the completion");
+        /* Chinese Ctrl+1..0 on page 1 and page 2 through real labwc + text_vkbd
+         * after an earlier commit (when text_vkbd is already the seat keyboard):
+         * Ctrl must never remain active on the client during text_vkbd typing,
+         * short/empty composing Ctrl+digits must be hijacked, and idle Ctrl+1
+         * must pass through. Framed between F2 and F12 (test-input-delivery.sh). */
+        ime_set_mode(IME_MODE_CN);
+        okey(KEY_F2, 1); okey(KEY_F2, 0);
+        committed[0] = '\0';
+        okey(KEY_P, 1); okey(KEY_P, 0); okey(KEY_G, 1); okey(KEY_G, 0);
+        okey(KEY_1, 1); okey(KEY_1, 0);
+        assert(!strcmp(committed, "\xe4\xb8\x80")); /* U+4E00: candidate 1 (page 1) */
+        committed[0] = '\0';
+        okey(KEY_P, 1); okey(KEY_P, 0); okey(KEY_G, 1); okey(KEY_G, 0);
+        okey(KEY_LEFTCTRL, 1); okey(KEY_1, 1); okey(KEY_1, 0); okey(KEY_LEFTCTRL, 0);
+        assert(!strcmp(committed, "\xe4\xb8\x8a")); /* U+4E0A: candidate 11 (page 1) */
+        committed[0] = '\0';
+        okey(KEY_P, 1); okey(KEY_P, 0); okey(KEY_G, 1); okey(KEY_G, 0);
+        okey(KEY_EQUAL, 1); okey(KEY_EQUAL, 0);
+        okey(KEY_LEFTCTRL, 1); okey(KEY_1, 1); okey(KEY_1, 0); okey(KEY_LEFTCTRL, 0);
+        assert(!strcmp(committed, "\xe4\xb8\x9e")); /* U+4E1E: candidate 31 (page 2 Ctrl+1) */
+        committed[0] = '\0';
+        okey(KEY_P, 1); okey(KEY_P, 0); okey(KEY_G, 1); okey(KEY_G, 0);
+        okey(KEY_EQUAL, 1); okey(KEY_EQUAL, 0);
+        okey(KEY_LEFTCTRL, 1); okey(KEY_5, 1); okey(KEY_5, 0); okey(KEY_LEFTCTRL, 0);
+        assert(!strcmp(committed, "\xe4\xb8\xa2")); /* U+4E22: candidate 35 (page 2 Ctrl+5) */
+        /* Out-of-range page-2 Ctrl+9 (only 15 candidates) and empty-menu Ctrl+1
+         * stay hijacked without leaking Ctrl or digits to the client. */
+        okey(KEY_P, 1); okey(KEY_P, 0); okey(KEY_G, 1); okey(KEY_G, 0);
+        okey(KEY_EQUAL, 1); okey(KEY_EQUAL, 0);
+        okey(KEY_LEFTCTRL, 1); okey(KEY_9, 1); okey(KEY_9, 0); okey(KEY_LEFTCTRL, 0);
+        assert(ime_get_overlay(row1_en, row2_en, sizeof row1_en) && !layouts[0].down[KEY_9]);
+        okey(KEY_ESC, 1); okey(KEY_ESC, 0);
+        for (int i = 0; i < 4; i++) { okey(KEY_Z, 1); okey(KEY_Z, 0); }
+        okey(KEY_LEFTCTRL, 1); okey(KEY_1, 1); okey(KEY_1, 0); okey(KEY_LEFTCTRL, 0);
+        assert(ime_get_overlay(row1_en, row2_en, sizeof row1_en) && !layouts[0].down[KEY_1]);
+        okey(KEY_ESC, 1); okey(KEY_ESC, 0);
+        assert(!ime_get_overlay(row1_en, row2_en, sizeof row1_en));
+        /* Idle CN mode: Ctrl+1 passes through normally to the client. */
+        okey(KEY_LEFTCTRL, 1); okey(KEY_1, 1); okey(KEY_1, 0); okey(KEY_LEFTCTRL, 0);
+        okey(KEY_F12, 1); okey(KEY_F12, 0);
+        puts("PASS real Rime CN Ctrl+1..0 on page 1 and page 2 commits cleanly without Ctrl leak; idle passes through");
         own_jis = 0;
+        kbd_layout[0] = 0;
         ime_set_mode(IME_MODE_RAW);
 #endif
         grabbed = want_grab = 0;
         text_vkbd = NULL;
+        vkbd_mgr = NULL;
         for (int l = 0; l < MAX_LAYOUTS; l++) layouts[l].vkbd = NULL;
     }
     key(KEY_CAPSLOCK, 1);

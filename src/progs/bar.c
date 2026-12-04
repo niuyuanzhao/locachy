@@ -2372,10 +2372,46 @@ static void vkbd_type_utf8(const char *s)
     while (p < end && ncps < 120) {
         cps[ncps++] = base_utf8_decode(&p, end);
     }
+    /* Clear depressed/latched modifiers on layout virtual keyboards before
+     * typing via text_vkbd: once text_vkbd is already the seat's keyboard,
+     * wlroots drops redundant zero modifiers on text_vkbd, leaving a held
+     * Ctrl (e.g. Ctrl+1..0 candidate pick) active while text_vkbd presses
+     * KEY_1..KEY_0. */
+    for (int l = 0; l < nlayouts; l++) {
+        struct layout *y = &layouts[l];
+        if (!y->vkbd || !y->st || (y->sent_valid && !y->sent[0] && !y->sent[1])) continue;
+        xkb_mod_mask_t lck = xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED);
+        xkb_layout_index_t grp = xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE);
+        zwp_virtual_keyboard_v1_modifiers(y->vkbd, 0, 0, lck, grp);
+        y->sent[0] = 0;
+        y->sent[1] = 0;
+        y->sent[2] = lck;
+        y->sent_group = grp;
+        y->sent_valid = 1;
+    }
     for (int i = 0; i < ncps && epoch == input_epoch; i += NTEXT_KEYS) {
         vkbd_type_chunk(cps + i, ncps - i < NTEXT_KEYS ? ncps - i : NTEXT_KEYS);
     }
-    if (epoch == input_epoch) restore_passthrough_keymap();
+    if (epoch == input_epoch) {
+        /* Restore the active layout's keymap and locks without re-sending
+         * depressed modifiers (such as Ctrl still held after Ctrl+1..0); if a
+         * key is forwarded later, use_layout() sends the live modifiers first. */
+        struct layout *y = &layouts[active_layout];
+        if (y->st) {
+            y->keymap_sent = 0;
+            struct zwp_virtual_keyboard_v1 *k = layout_vkbd(y);
+            if (k) {
+                xkb_mod_mask_t lck = xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED);
+                xkb_layout_index_t grp = xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE);
+                zwp_virtual_keyboard_v1_modifiers(k, 0, 0, lck, grp);
+                y->sent[0] = 0;
+                y->sent[1] = 0;
+                y->sent[2] = lck;
+                y->sent_group = grp;
+                y->sent_valid = 1;
+            }
+        }
+    }
     wl_display_flush(display);
 }
 
@@ -5097,10 +5133,17 @@ static void handle_kbd_event(int fd)
         }
 
         /* The modifiers, to the seat's layout; another layout gets them
-         * with its next key. */
+         * with its next key. While composing in Chinese mode, suppress new
+         * depressed modifiers (e.g. Ctrl for Ctrl+1..0 selection) so the
+         * focused client does not see them; any forwarded combo sends live
+         * modifiers through use_layout() right before its key. */
         if (grabbed && is_mod && layouts[active_layout].vkbd) {
-            use_layout(active_layout);
-            wl_display_flush(display);
+            int suppress = ev.value != 0 && ime_mode() == IME_MODE_CN && ime_overlay_active() &&
+                           !(caps_key || (role & KEYS_CAPS));
+            if (!suppress) {
+                use_layout(active_layout);
+                wl_display_flush(display);
+            }
         }
 
         if (ev.value == 0) {
@@ -5253,6 +5296,9 @@ static void handle_kbd_event(int fd)
 
         int epoch = input_epoch;
         int k = translate_code(fd, ev.code);
+        if (!k && ctrl && !alt && !shift && sym_before >= XKB_KEY_KP_0 && sym_before <= XKB_KEY_KP_9) {
+            k = K_CTRL_0 + (int)(sym_before - XKB_KEY_KP_0);
+        }
         int candidate = !alt && !meta && !altgr &&
                         ((!ctrl && k >= '0' && k <= '9') || (k >= K_CTRL_0 && k <= K_CTRL_0 + 9));
         int taken = candidate ? ime_process_key(k) : ime_key_event(sym_before, mask_before);

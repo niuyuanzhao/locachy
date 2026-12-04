@@ -639,16 +639,20 @@ int ime_process_key(int key)
     // Chinese mode's candidate selection when composing:
     //   1..9, 0       -> candidates 1..10 (index 0..9)
     //   Ctrl+1..9, 0  -> candidates 11..20 (index 10..19)
-    if (composing && ncands > 0 && input_has_letter()) {
-        int idx = -1;
-        if (key >= '1' && key <= '9') {
-            idx = key - '1';
-        } else if (key == '0') {
-            idx = 9;
-        } else if (key >= K_CTRL_0 && key <= K_CTRL_0 + 9) {
-            int digit = key - K_CTRL_0;
-            idx = 10 + (digit == 0 ? 9 : digit - 1);
+    // Ctrl+0..9 is always consumed while composing so it never leaks to the
+    // focused application (e.g. browser tab shortcuts) even on a short page or
+    // empty candidate list.
+    if (composing && key >= K_CTRL_0 && key <= K_CTRL_0 + 9) {
+        int digit = key - K_CTRL_0;
+        int idx = 10 + (digit == 0 ? 9 : digit - 1);
+        if (ncands > 0 && input_has_letter() && idx < ncands && rime->select_candidate_on_current_page) {
+            rime->select_candidate_on_current_page(session, (size_t)idx);
+            collect_commit();
         }
+        return 1;
+    }
+    if (composing && ncands > 0 && input_has_letter()) {
+        int idx = (key >= '1' && key <= '9') ? key - '1' : (key == '0' ? 9 : -1);
         if (idx >= 0) {
             if (idx < ncands && rime->select_candidate_on_current_page) {
                 rime->select_candidate_on_current_page(session, (size_t)idx);

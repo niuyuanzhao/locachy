@@ -8,6 +8,9 @@
 #define RC_CONF "/nonexistent/rc.conf" /* never found: the width keys are read each time */
 #include "../base/ime.c"
 
+uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
+int keys_modifiers(void) { return 0; }
+
 static int enabled;
 static const char *width_keys_rc; /* key_ime_width_cn; NULL: not in rc.conf */
 

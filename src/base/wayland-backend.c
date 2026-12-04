@@ -306,6 +306,7 @@ static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
     xkb_keymap_unref(w.keymap);
     w.keymap = keymap;
     w.state = state;
+    w.mods = 0;
     if (base_raw_cancel) base_raw_cancel();
     stop_repeat();
 }

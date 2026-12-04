@@ -1,11 +1,7 @@
 /* Actual keytable-generated US/JIS input through keys.c and real Rime.
  * Only the two keyboards' identity ioctls and event queues are supplied. */
 #define main keytable_suite_main
-#define keys_release direct_keys_release
-#define keys_take direct_keys_take
 #include "test-keytable.c"
-#undef keys_release
-#undef keys_take
 #undef main
 #include "ime.h"
 
@@ -60,7 +56,7 @@ int main(int argc, char **argv)
         assert(pipe(board[i]) == 0);
         fake_fd[i] = board[i][0];
     }
-    direct_keys_take(fake_fd, 2);
+    keys_take(fake_fd, 2);
     assert(keys_set_keyboard("1:1:AT_Translated_Set_2_keyboard", "jp106") == 0);
     keys_reload();
     assert(!strcmp(keys_device_layout(fake_fd[0], "layout"), "jp"));
@@ -109,7 +105,7 @@ int main(int argc, char **argv)
         printf("PASS direct real Rime Num Lock mode %d: shared keypad digits and navigation\n", mode);
     }
     ime_done();
-    direct_keys_release();
+    keys_release();
     close(board[0][1]); close(board[1][1]);
     return 0;
 }

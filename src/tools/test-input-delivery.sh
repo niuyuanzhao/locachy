@@ -43,7 +43,8 @@ if [ -f "$runtime/usr/include/rime_api.h" ] && [ -f "$runtime/usr/lib/librime.so
     gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-bar-keyboard.c" "${ime_link[@]}" \
         -o "$out/bin/rime-driver"
     # The input method's modes and its key_ime_width_cn, with the runtime's Rime.
-    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-modes.c" "${ime_link[@]}" \
+    # test-ime-modes.c includes base/ime.c directly to stub rc_read, so skip $out/ime.o.
+    gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-modes.c" "${ime_link[@]:1}" \
         -o "$out/bin/ime-modes"
     for mode in enabled disabled; do
         bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
@@ -224,6 +225,24 @@ if actual_rime:
     print('PASS native Rime modifier/release commits reach the focused client without a following key')
     print('PASS idle English punctuation passes through the native bar Rime path unchanged')
     print('PASS Caps produces actual shared uppercase text on JIS and US in RAW/CN/EN; composition resumes')
+    ctrl_sec = text.split('KEY 60 1', 1)[1].split('KEY 88 1', 1)[0]
+    dep = 0
+    ctrl_commits = []
+    ctrl_leaks = []
+    for line in ctrl_sec.splitlines():
+        parts = line.split(' ', 3)
+        if parts[0] == 'MOD':
+            dep = int(parts[1])
+        elif parts[0] == 'KEY' and len(parts) >= 3 and parts[2] == '1':
+            ch = parts[3] if len(parts) == 4 else ''
+            if dep & 4:
+                ctrl_leaks.append((int(parts[1]), ch, len(ctrl_commits)))
+            elif ch:
+                ctrl_commits.append(ch)
+    assert ''.join(ctrl_commits) == '一上丞丢', ('CN page 1/2 Ctrl+digit commits wrong or had Ctrl held', ctrl_commits, ctrl_leaks)
+    assert ctrl_leaks == [(2, '1', 4)], ('unexpected Ctrl+digit leak while composing or missing idle Ctrl+1', ctrl_leaks)
+    assert 'PASS real Rime CN Ctrl+1..0 on page 1 and page 2' in (root / 'rime.log').read_text()
+    print('PASS CN Ctrl+1..0 on page 1 and page 2 commits cleanly to the focused client with zero Ctrl leak; idle passes through')
 (root / 'result.json').write_text(json.dumps({'passed': True, 'global_shortcut': True,
     'balanced_keyboard': True, 'plain_click': True, 'actual_rime': actual_rime, 'two_layouts': True},
     sort_keys=True) + '\n')
