@@ -9,7 +9,6 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +20,7 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "exec.h"
 #include "power-supply.h"
 
 static char cached_network[128] = N_("Network: --");
@@ -38,9 +38,6 @@ static double last_audio_poll = -10.0;
 static double last_bt_poll = -10.0;
 static int audio_dirty = 1;
 static char last_lang[32];
-
-/* Sysfs attributes are read with the base's attribute readers,
- * power_supply_read_line and power_supply_read_ll (base/power-supply.c). */
 
 static void update_network(void)
 {
@@ -89,102 +86,19 @@ static void update_network(void)
 #endif
 }
 
-#ifndef POWER_SUPPLY_DIR
-#define POWER_SUPPLY_DIR power_supply_root()
-#endif
-
-/* power_supply_read_ll as a double. Negative means unavailable, not zero:
- * missing energy must not imply empty. */
-static double battery_value(const char *root, const char *name, const char *attribute)
-{
-    int ok = 0;
-    long long n = power_supply_read_ll(root, name, attribute, &ok);
-    return ok && n >= 0 ? (double)n : -1;
-}
-
-/* AC comes from the canonical reader (base/power-supply.c). The battery
- * aggregation below moves there once power-supply.c gains a battery reader. */
+/* Only the display may infer AC when none of the inputs provides an answer. */
 static void update_battery(void)
 {
-    const char *root = POWER_SUPPLY_DIR;
-    DIR *dir = opendir(root);
-    struct dirent *entry;
-    struct power_supply_ac adapters;
-    int ac = 0, charging = 0, full = 0;
-    int batteries = 0, capacities = 0, energies = 0, weighted = 0, powers = 0;
-    double capacity = 0, energy = 0, energy_full = 0, power = 0;
-    char type[32], scope[32], state[32] = "";
-
-    (void)power_supply_scan_ac(root, &adapters, 0);
-    while (dir && (entry = readdir(dir)) != NULL) {
-        const char *name = entry->d_name;
-        if (!power_supply_safe_name(name) ||
-            power_supply_read_line(root, name, "type", type, sizeof type) != 0 ||
-            strcmp(type, "Battery") != 0) continue;
-        /* A peripheral's battery (scope Device: a mouse, a headset) is not the system's. */
-        if (power_supply_read_line(root, name, "scope", scope, sizeof scope) == 0 &&
-            strcmp(scope, "Device") == 0) continue;
-        if (battery_value(root, name, "present") == 0) continue;
-        batteries++;
-        if (power_supply_read_line(root, name, "status", state, sizeof state) == 0) {
-            charging += strcmp(state, "Charging") == 0;
-            full += strcmp(state, "Full") == 0;
-        }
-        double now = battery_value(root, name, "energy_now");
-        double total = battery_value(root, name, "energy_full");
-        double volts = battery_value(root, name, "voltage_now");
-        /* Charge-only drivers need a common voltage to compare battery energy. */
-        if (now < 0 || total <= 0) {
-            double charge = battery_value(root, name, "charge_now");
-            double charge_full = battery_value(root, name, "charge_full");
-            double reference = battery_value(root, name, "voltage_min_design");
-            if (reference <= 0) reference = volts;
-            if (charge >= 0 && charge_full > 0 && reference > 0) {
-                now = charge * reference / 1e6;
-                total = charge_full * reference / 1e6;
-            }
-        }
-        double cap = battery_value(root, name, "capacity");
-        if (cap < 0 && now >= 0 && total > 0) cap = now * 100.0 / total;
-        if (cap >= 0 && cap <= 100) {
-            capacity += cap;
-            capacities++;
-        }
-        if (now >= 0) {
-            energy += now;
-            energies++;
-            if (total > 0) {
-                energy_full += total;
-                weighted++;
-            }
-        }
-        double rate = battery_value(root, name, "power_now");
-        if (rate < 0) {
-            double current = battery_value(root, name, "current_now");
-            if (current >= 0 && volts > 0) rate = current * volts / 1e6;
-        }
-        if (rate >= 0) {
-            power += rate;
-            powers++;
-        }
-    }
-    if (dir) closedir(dir);
-    if (adapters.system == POWER_AC_ONLINE) {
-        ac = 1;
-    } else if (adapters.system == POWER_AC_OFFLINE) {
-        ac = 0;
-    } else {
-        /* No system input reported a usable online value: infer from the batteries. */
-        ac = charging || (batteries > 0 && full == batteries);
-    }
-    snprintf(state, sizeof state, "%s", charging ? "Charging" :
-             batteries > 0 && full == batteries ? "Full" : "");
-    int cap = weighted == batteries && batteries > 0 && energy_full > 0 ?
-        (int)(energy * 100.0 / energy_full + 0.5) :
-        capacities > 0 ? (int)(capacity / capacities + 0.5) : -1;
-    if (cap > 100) cap = 100;
-    double w = powers == batteries ? power / 1e6 : 0;
-    long mins = !ac && w > 0.1 && energies == batteries ? (long)(energy * 60.0 / power + 0.5) : 0;
+    struct power_supply_snapshot s;
+    (void)power_supply_snapshot(NULL, POWER_SCAN_PACKS | POWER_SCAN_NORMALIZED, &s, NULL, NULL);
+    int full = s.batteries > 0 && s.full == s.batteries;
+    int ac = s.ac.system == POWER_AC_ONLINE ||
+             (s.ac.system == POWER_AC_UNKNOWN && (s.charging || full));
+    double percent = s.weighted == s.batteries && s.full_uwh > 0 ? s.energy_uwh * 100.0 / s.full_uwh :
+                     s.capacities > 0 ? s.capacity_sum / s.capacities : -1;
+    int cap = percent < 0 ? -1 : percent >= 100 ? 100 : (int)(percent + 0.5);
+    double w = s.powers == s.batteries ? s.power_uw / 1e6 : 0;
+    long mins = !ac && w > 0.1 && s.energies == s.batteries ? (long)(s.energy_uwh * 60.0 / s.power_uw + 0.5) : 0;
     if (cap < 0) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(cached_bat, sizeof cached_bat, "%s", ac ? _("AC: on") : _("AC: off"));
@@ -197,13 +111,13 @@ static void update_battery(void)
     if (ac) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(cached_bat, sizeof cached_bat, _("Bat: %d%% (AC)"), cap);
-        if (strcmp(state, "Charging") == 0) {
+        if (s.charging) {
             /* TRANSLATORS: status bar: keep short. */
             snprintf(fields.power, sizeof fields.power, w > 0.1 ? _("charging, %.1f W") : _("charging"), w);
         } else {
             /* TRANSLATORS: status bar: keep short. */
             snprintf(fields.power, sizeof fields.power, "%s",
-                     strcmp(state, "Full") == 0 ? _("AC, full") : _("AC"));
+                     full ? _("AC, full") : _("AC"));
         }
     } else if (w > 0.1 && mins > 0) {
         /* TRANSLATORS: status bar: keep short. */
@@ -221,11 +135,11 @@ static void update_battery(void)
     }
 }
 
-static pid_t wp_pid = -1;
-static int wp_fd = -1;
+static struct base_child wp_child = { .pid = -1, .phase = BC_DONE };
+static int wp_stale; /* a key press superseded this in-flight query */
 static int wp_which; /* 0: sink, 1: source */
 static char wp_buf[64];
-static size_t wp_len;
+static const char *const wp_nodes[] = { "@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@" };
 
 static int wpctl_parse_line(const char *out, int *pct, int *muted)
 {
@@ -273,89 +187,52 @@ static void wpctl_apply(int which, const char *out)
     }
 }
 
+/* A supplied child state starts a nonblocking draw query; key presses run
+ * synchronously so their toast reflects the level just set. */
+static int wpctl_run(struct base_child *state, char *const argv[], char *out, size_t cap)
+{
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 2000 };
+    const struct base_child_spec child = {
+        .path = "/usr/bin/wpctl", .argv = argv, .deadline = &deadline,
+        .flags = BASE_CHILD_GROUP | BASE_CHILD_DEFAULT_NULL,
+        .out = { .buf = out, .cap = cap },
+    };
+    return state ? base_child_start(state, &child) : base_child_run(&child);
+}
+
 static int wpctl_async_start(int which)
 {
-    int p[2];
-    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(p[0]);
-        int flags = fcntl(p[1], F_GETFL);
-        if (flags >= 0) (void)fcntl(p[1], F_SETFL, flags & ~O_NONBLOCK);
-        dup2(p[1], STDOUT_FILENO);
-        close(p[1]);
-        const char *node = which == 0 ? "@DEFAULT_AUDIO_SINK@" : "@DEFAULT_AUDIO_SOURCE@";
-        execl("/usr/bin/wpctl", "wpctl", "get-volume", node, (char *)NULL);
-        _exit(127);
-    }
-    close(p[1]);
-    if (pid < 0) {
-        close(p[0]);
-        return -1;
-    }
-    wp_pid = pid;
-    wp_fd = p[0];
+    char *const argv[] = { "wpctl", "get-volume", (char *)wp_nodes[which], NULL };
+    if (wpctl_run(&wp_child, argv, wp_buf, sizeof wp_buf) < 0) return -1;
+    wp_stale = 0;
     wp_which = which;
-    wp_len = 0;
-    wp_buf[0] = '\0';
     return 0;
 }
 
 static void wpctl_async_step(double now)
 {
-    if (wp_pid > 0) {
-        int eof = 0;
-        if (wp_fd >= 0) for (;;) {
-            if (wp_len + 1 >= sizeof wp_buf) {
-                char discard[64];
-                ssize_t d = read(wp_fd, discard, sizeof discard);
-                if (d == 0) { eof = 1; break; }
-                if (d < 0) {
-                    if (errno == EINTR) continue;
-                    if (errno != EAGAIN && errno != EWOULDBLOCK) eof = 1;
-                    break;
-                }
-                continue;
-            }
-            ssize_t n = read(wp_fd, wp_buf + wp_len, sizeof wp_buf - 1 - wp_len);
-            if (n > 0) {
-                wp_len += (size_t)n;
-                wp_buf[wp_len] = '\0';
-            } else if (n == 0) {
-                eof = 1;
-                break;
-            } else {
-                if (errno == EINTR) continue;
-                if (errno != EAGAIN && errno != EWOULDBLOCK) eof = 1;
-                break;
-            }
+    if (wp_child.pid > 0) {
+        struct pollfd fds[BASE_CHILD_POLL_MAX];
+        size_t n = base_child_pollfds(&wp_child, fds, NULL);
+        int ready = poll(fds, n, 0);
+        int rc = base_child_step(&wp_child, fds, ready > 0 ? n : 0);
+        if (!rc) return;
+        /* If SIGKILL could not end an uninterruptible child in time, keep
+         * polling only our PID. base_child_close must not wait in a draw. */
+        if (!wp_child.reaped) {
+            pid_t pid = waitpid(wp_child.pid, NULL, WNOHANG);
+            if (pid != wp_child.pid && !(pid < 0 && errno == ECHILD)) return;
+            wp_child.reaped = 1;
         }
-        if (eof && wp_fd >= 0) {
-            close(wp_fd);
-            wp_fd = -1;
-            if (wp_len > 0) wpctl_apply(wp_which, wp_buf);
-            else wpctl_reset(wp_which);
-            wp_len = 0;
-            wp_buf[0] = '\0';
-        }
-        if (wp_fd < 0) {
-            /* Output read: reap the child once it has exited, never wait for it. */
-            int st = 0;
-            pid_t reaped = waitpid(wp_pid, &st, WNOHANG);
-            if (reaped == wp_pid || (reaped < 0 && errno == ECHILD)) {
-                int finished_which = wp_which;
-                pid_t finished_pid = wp_pid;
-                wp_pid = -1;
-                if (reaped == finished_pid && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
-                    wpctl_reset(finished_which);
-                }
-                if (finished_which == 0 && want_fields &&
-                    access("/run/user/0/pipewire-0", F_OK) == 0 &&
-                    access("/usr/bin/wpctl", X_OK) == 0) {
-                    if (wpctl_async_start(1) < 0) wpctl_reset(1);
-                }
-            }
-        }
+        int ok = rc > 0 && WIFEXITED(wp_child.status) && WEXITSTATUS(wp_child.status) == 0;
+        base_child_close(&wp_child);
+        wp_child.pid = -1;
+        if (wp_stale) return;
+        if (ok) wpctl_apply(wp_which, wp_buf);
+        else wpctl_reset(wp_which);
+        if (wp_which == 0 && want_fields && access("/run/user/0/pipewire-0", F_OK) == 0 &&
+            access("/usr/bin/wpctl", X_OK) == 0 && wpctl_async_start(1) < 0)
+            wpctl_reset(1);
         return;
     }
     if (access("/run/user/0/pipewire-0", F_OK) != 0) {
@@ -376,34 +253,6 @@ static void wpctl_async_step(double now)
         wpctl_reset(0);
         if (want_fields) wpctl_reset(1);
     }
-}
-
-/* Synchronous single-node query used only after an explicit volume key press
- * so the immediate toast reflects the new level without blocking regular draws. */
-static int wpctl_volume_sync(const char *node, int *pct, int *muted)
-{
-    char out[64] = "";
-    int p[2], got = -1;
-    if (pipe2(p, O_CLOEXEC) < 0) return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(p[0]);
-        dup2(p[1], STDOUT_FILENO);
-        close(p[1]);
-        execl("/usr/bin/wpctl", "wpctl", "get-volume", node, (char *)NULL);
-        _exit(127);
-    }
-    close(p[1]);
-    if (pid > 0) {
-        ssize_t n = read(p[0], out, sizeof out - 1);
-        if (n > 0) {
-            out[n] = '\0';
-            got = wpctl_parse_line(out, pct, muted);
-        }
-        waitpid(pid, NULL, 0);
-    }
-    close(p[0]);
-    return got;
 }
 
 static void update_memory(void)
@@ -456,8 +305,8 @@ static double cpu_temp_probed_at;
 /* Millidegrees outside -300..1000 °C are not a reading. */
 static int read_millidegrees(const char *dir, const char *attr, long long *out)
 {
-    int ok = 0;
-    long long mdeg = power_supply_read_ll(dir, NULL, attr, &ok);
+    long long mdeg;
+    int ok = base_read_attr_ll(dir, NULL, attr, &mdeg) == 0;
     if (!ok || mdeg <= -300000 || mdeg >= 1000000) return -1;
     *out = mdeg;
     return 0;
@@ -510,7 +359,7 @@ static void cpu_temp_probe(void)
         DIR *chip = opendir(dir);
         while (chip && (f = readdir(chip)) != NULL) {
             long chan = sysfs_index(f->d_name, "temp", "_label");
-            if (chan < 0 || power_supply_read_line(dir, NULL, f->d_name, text, sizeof text) != 0) continue;
+            if (chan < 0 || base_read_attr(dir, NULL, f->d_name, text, sizeof text) != 0) continue;
             long rank = cpu_temp_label_rank(text);
             if (rank == 0 || rank < best_rank ||
                 (rank == best_rank && (dev > best_dev || (dev == best_dev && chan > best_chan)))) continue;
@@ -532,7 +381,7 @@ static void cpu_temp_probe(void)
         if (zone < 0 || (best_zone >= 0 && zone > best_zone)) continue;
         int n = snprintf(dir, sizeof dir, "%s/%s", THERMAL_CLASS_DIR, e->d_name);
         if (n <= 0 || (size_t)n >= sizeof dir ||
-            power_supply_read_line(dir, NULL, "type", text, sizeof text) != 0 ||
+            base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
             strstr(text, "cpu") == NULL || read_millidegrees(dir, "temp", &mdeg) != 0) continue;
         best_zone = zone;
         memcpy(cpu_temp_dir, dir, (size_t)n + 1);
@@ -729,8 +578,8 @@ static int bt_sysfs_state(int *has_adapter_out)
         while (ad && (ae = readdir(ad)) != NULL) {
             if (strncmp(ae->d_name, "rfkill", 6) != 0) continue;
             char sbuf[16], hbuf[16];
-            if (power_supply_read_line(rfdir, ae->d_name, "soft", sbuf, sizeof sbuf) == 0 &&
-                power_supply_read_line(rfdir, ae->d_name, "hard", hbuf, sizeof hbuf) == 0 &&
+            if (base_read_attr(rfdir, ae->d_name, "soft", sbuf, sizeof sbuf) == 0 &&
+                base_read_attr(rfdir, ae->d_name, "hard", hbuf, sizeof hbuf) == 0 &&
                 (strcmp(sbuf, "1") == 0 || strcmp(hbuf, "1") == 0)) {
                 known = 1; /* definitely off when rfkill-blocked */
             }
@@ -852,60 +701,42 @@ int base_audio_key(int action_key, char *toast, size_t size)
     if (access("/run/user/0/pipewire-0", F_OK) != 0) {
         return -1;
     }
-    const char *args[5] = { "wpctl", NULL, "@DEFAULT_AUDIO_SINK@", NULL, NULL };
-    if (action_key == K_VOL_UP) {
-        pid_t upid = fork();
-        if (upid == 0) {
-            execl("/usr/bin/wpctl", "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0", (char *)NULL);
-            _exit(127);
-        }
-        if (upid > 0) waitpid(upid, NULL, 0);
-        args[1] = "set-volume";
-        args[2] = "-l";
-        args[3] = "1.0";
-        args[4] = "@DEFAULT_AUDIO_SINK@";
-    } else if (action_key == K_VOL_DOWN) {
-        args[1] = "set-volume";
-        args[3] = "5%-";
-    } else if (action_key == K_VOL_MUTE) {
-        args[1] = "set-mute";
-        args[3] = "toggle";
-    } else if (action_key == K_MIC_MUTE) {
-        args[1] = "set-mute";
-        args[2] = "@DEFAULT_AUDIO_SOURCE@";
-        args[3] = "toggle";
-    } else {
+    int which = action_key == K_MIC_MUTE;
+    char *node = (char *)wp_nodes[which];
+    char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL, NULL, NULL };
+    switch (action_key) {
+    case K_VOL_UP:
+        (void)wpctl_run(NULL, (char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
+        argv[1] = "set-volume";
+        argv[2] = "-l";
+        argv[3] = "1.0";
+        argv[4] = node;
+        argv[5] = "5%+";
+        break;
+    case K_VOL_DOWN:
+        argv[1] = "set-volume";
+        argv[3] = "5%-";
+        break;
+    case K_VOL_MUTE:
+    case K_MIC_MUTE:
+        break;
+    default:
         return -1;
     }
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (action_key == K_VOL_UP) {
-            execl("/usr/bin/wpctl", "wpctl", "set-volume", "-l", "1.0",
-                  "@DEFAULT_AUDIO_SINK@", "5%+", (char *)NULL);
-        } else {
-            execl("/usr/bin/wpctl", args[0], args[1], args[2], args[3], (char *)NULL);
-        }
-        _exit(127);
-    }
-    if (pid > 0) {
-        waitpid(pid, NULL, 0);
-        int pct = 0, muted = 0;
-        const char *node = action_key == K_MIC_MUTE ? "@DEFAULT_AUDIO_SOURCE@" : "@DEFAULT_AUDIO_SINK@";
-        if (wpctl_volume_sync(node, &pct, &muted) == 0) {
-            char line[64];
-            snprintf(line, sizeof line, "Volume: %.2f%s", pct / 100.0, muted ? " [MUTED]" : "");
-            wpctl_apply(action_key == K_MIC_MUTE ? 1 : 0, line);
-        } else {
-            wpctl_reset(action_key == K_MIC_MUTE ? 1 : 0);
-        }
-        audio_dirty = 1;
-        last_audio_poll = uptime();
-    }
+    int rc = wpctl_run(NULL, argv, NULL, 0);
+    char line[64];
+    if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
+        wpctl_apply(which, line);
+    else
+        wpctl_reset(which);
+    wp_stale = wp_child.pid > 0;
+    audio_dirty = 1;
+    last_audio_poll = uptime();
     if (toast && size) {
         snprintf(toast, size, " [%s] ",
                  action_key == K_MIC_MUTE && fields.mic[0] ? fields.mic : cached_audio);
     }
-    return pid > 0 ? 0 : -1;
+    return rc < 0 ? -1 : 0;
 }
 
 /* The local time, in the time zone of /etc/localtime as it is now: tzset

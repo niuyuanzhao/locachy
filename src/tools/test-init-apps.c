@@ -30,13 +30,6 @@
 
 static int failed;
 
-double uptime(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
-
 void say(const char *fmt, ...)
 {
     (void)fmt;

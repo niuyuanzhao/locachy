@@ -159,17 +159,18 @@ static bool test_learning_gate_ratio(void)
 static bool test_cdf_buckets(void)
 {
     struct bat_ctrl c;
-    CHECK(setup_controller_with_history(&c, 15, 5, 2, 1, 15, BASE_DAY_UTC, 1000.0));
+    CHECK(setup_controller_with_history(&c, 15, 5, 2, 1, 15, BASE_DAY_UTC, 0.0));
     struct bat_ctrl_power plug = { true, false, 60.0, 60.0 };
-    (void)bat_ctrl_on_power(&c, &plug, BASE_DAY_UTC, 1000.0);
+    struct bat_ctrl_decision d = bat_ctrl_on_power(&c, &plug, BASE_DAY_UTC, 0.0);
     CHECK(c.state == BAT_CTRL_STATE_ACTIVE);
+    CHECK(near(d.target_full_at, -1.0));
 
     /* Bucket 0 == 0.35 (>= min_probability 0.35) -> target_delay = 0 h -> RESUME. */
     double p0[BAT_ADAPTIVE_OUTPUTS] = { 0.35, 0.05, 0.1, 0.1, 0.1, 0.1, 0.1, 0.05, 0.05 };
-    struct bat_ctrl_decision d = bat_ctrl_on_prediction(&c, true, p0, BASE_DAY_UTC, 1000.0);
+    d = bat_ctrl_on_prediction(&c, true, p0, BASE_DAY_UTC, 0.0);
     CHECK(d.action == BAT_CTRL_ACTION_RESUME);
     CHECK(c.state == BAT_CTRL_STATE_INACTIVE);
-    CHECK(near(d.target_full_at, 1000.0)); /* not holding -> now + 0 h */
+    CHECK(near(d.target_full_at, 0.0)); /* Boot time zero is a set target. */
     CHECK(near(d.release_at, -1.0));
     CHECK(!bat_ctrl_is_running(&c));
 
@@ -233,7 +234,7 @@ static bool test_percentile_cap_and_no_pushout(void)
     double p8[BAT_ADAPTIVE_OUTPUTS] = { 0, 0, 0, 0, 0, 0, 0, 0, 1.0 };
     struct bat_ctrl_decision d = bat_ctrl_on_prediction(&c, true, p8, BASE_DAY_UTC, 100.0);
     CHECK(d.action == BAT_CTRL_ACTION_HOLD);
-    CHECK(c.hold_start_valid && near(c.hold_start_boot_sec, 100.0));
+    CHECK(near(c.hold_start_boot_sec, 100.0));
 
     /* Next recheck at t=1900 (30 min later): bucket 8 is clamped by 6h cap from
      * hold_start (100 + 6h = 21700), so release_at = 21700 - 2h = 14500. */
@@ -261,11 +262,19 @@ static bool test_percentile_cap_and_no_pushout(void)
     CHECK(near(d.target_full_at, 1900.0 + 3.0 * 3600.0));
     CHECK(near(d.release_at, 1900.0 + 1.0 * 3600.0));
 
-    /* When charge_alarm expires, tick emits RESUME and transitions to INACTIVE. */
+    /* A transient dip below the hold threshold must not postpone release either. */
+    struct bat_ctrl_power dip = { true, false, 78.0, 78.0 };
+    (void)bat_ctrl_on_power(&c, &dip, BASE_DAY_UTC + 1800, 1900.0);
+    d = bat_ctrl_on_prediction(&c, true, p8, BASE_DAY_UTC + 1800, 1900.0);
+    CHECK(near(d.release_at, 1900.0 + 3600.0));
+
+    /* Both alarms are due (e.g. after sleep); release wins over prediction. */
     d = bat_ctrl_tick(&c, BASE_DAY_UTC + 1800 + 3600, 1900.0 + 3600.0);
     CHECK(d.action == BAT_CTRL_ACTION_RESUME);
     CHECK(c.state == BAT_CTRL_STATE_INACTIVE);
     CHECK(!c.is_sustain_set);
+    CHECK(!c.prediction_requested && !bat_ctrl_is_running(&c));
+    CHECK(near(d.release_at, -1.0) && near(d.target_full_at, 1900.0 + 3.0 * 3600.0));
 
     /* Short percentile history (2h): target_delay <= 2h -> immediate RESUME. */
     struct bat_ctrl c2;
@@ -287,13 +296,13 @@ static bool test_percentile_cap_and_no_pushout(void)
         };
     }
     struct bat_ctrl_power off_ac = { false, false, 80.0, 80.0 };
-    CHECK(bat_ctrl_import_history(&c2, &snap, &off_ac, BASE_DAY_UTC, 50.0) == 0);
-    (void)bat_ctrl_on_power(&c2, &plug80, BASE_DAY_UTC, 50.0);
-    d = bat_ctrl_on_prediction(&c2, true, p8, BASE_DAY_UTC, 50.0);
-    CHECK(d.action == BAT_CTRL_ACTION_HOLD); /* hold_start recorded at 50.0 */
-    d = bat_ctrl_on_prediction(&c2, true, p8, BASE_DAY_UTC + 10, 60.0); /* 50 + 2h - 60 = 7190 <= 7200 */
+    CHECK(bat_ctrl_import_history(&c2, &snap, &off_ac, BASE_DAY_UTC, 0.0) == 0);
+    (void)bat_ctrl_on_power(&c2, &plug80, BASE_DAY_UTC, 0.0);
+    d = bat_ctrl_on_prediction(&c2, true, p8, BASE_DAY_UTC, 0.0);
+    CHECK(d.action == BAT_CTRL_ACTION_HOLD); /* Hold begins at boot time zero. */
+    d = bat_ctrl_on_prediction(&c2, true, p8, BASE_DAY_UTC + 10, 10.0); /* 7190 s left <= 2 h */
     CHECK(d.action == BAT_CTRL_ACTION_RESUME);
-    CHECK(near(d.target_full_at, 60.0 + 2.0 * 3600.0));
+    CHECK(near(d.target_full_at, 10.0 + 2.0 * 3600.0));
     return true;
 }
 
@@ -358,7 +367,7 @@ static bool test_charge_now(void)
     CHECK(d.action == BAT_CTRL_ACTION_RESUME);
     CHECK(!c.is_sustain_set);
     CHECK(!bat_ctrl_is_running(&c));
-    CHECK(!c.charge_alarm_running);
+    CHECK(near(d.release_at, -1.0));
 
     /* Subsequent power updates and ticks while still plugged stay USER_CANCELED. */
     struct bat_ctrl_power climb = { true, false, 85.0, 85.0 };
@@ -400,7 +409,7 @@ static bool test_shutdown(void)
     CHECK(d.action == BAT_CTRL_ACTION_RESUME);
     CHECK(!c.is_sustain_set);
     CHECK(!bat_ctrl_is_running(&c));
-    CHECK(!c.charge_alarm_running);
+    CHECK(near(d.release_at, -1.0));
     CHECK(!c.cfg.enabled);
 
     /* Re-enabling via config or unplug/replug must stay SHUTDOWN. */
@@ -442,13 +451,13 @@ static bool test_support_user_disabled_and_suspend(void)
     double p7[BAT_ADAPTIVE_OUTPUTS] = { 0, 0, 0, 0, 0, 0, 0, 1.0, 0 };
     (void)bat_ctrl_on_prediction(&c, true, p7, BASE_DAY_UTC, 100.0);
     /* Hold tracking started immediately in bat_ctrl_on_prediction. */
-    CHECK(c.history.has_hold_charge);
+    CHECK(c.history.intervals[HIST_FIELD_HOLD].active);
 
-    int64_t hold_before = c.history.hold_duration_on_ac_sec;
+    int64_t hold_before = c.history.totals[HIST_FIELD_HOLD];
     (void)bat_ctrl_on_suspend(&c, BASE_DAY_UTC + H(1), 100.0 + 3600.0);
     CHECK(c.prediction_requested);
     CHECK(c.prediction_reason == BAT_CTRL_REASON_SUSPEND);
-    CHECK(c.history.hold_duration_on_ac_sec == hold_before + H(1));
+    CHECK(c.history.totals[HIST_FIELD_HOLD] == hold_before + H(1));
 
     bat_ctrl_on_resume(&c, BASE_DAY_UTC + H(2), 100.0 + 7200.0);
     return true;
@@ -466,10 +475,10 @@ static bool test_history_flooring_cap_retention(void)
     struct bat_ctrl_power on  = { true, false, 50.0, 50.0 };
     struct bat_ctrl_power off = { false, false, 60.0, 60.0 };
     bat_hist_update(&h, &on, false, BASE_DAY_UTC + M(7), 100.0);
-    CHECK(h.has_ac_connect);
-    CHECK(h.ac_connect_wall_sec == BASE_DAY_UTC);
+    CHECK(h.intervals[HIST_FIELD_ON_AC].active);
+    CHECK(h.intervals[HIST_FIELD_ON_AC].wall == BASE_DAY_UTC);
     bat_hist_update(&h, &off, false, BASE_DAY_UTC + M(50), 100.0 + (double)M(43));
-    CHECK(!h.has_ac_connect);
+    CHECK(!h.intervals[HIST_FIELD_ON_AC].active);
     CHECK(h.event_count == 1);
     CHECK(h.events[0].start_wall_sec == BASE_DAY_UTC);
     CHECK(h.events[0].duration_sec == M(30));
@@ -499,7 +508,7 @@ static bool test_history_flooring_cap_retention(void)
 
     /* Plugging in drops completed count from 50 to 49. */
     bat_hist_update(&h, &on, false, t, b);
-    CHECK(h.has_ac_connect);
+    CHECK(h.intervals[HIST_FIELD_ON_AC].active);
     CHECK(h.event_count == 49);
     CHECK(h.events[0].start_wall_sec == BASE_DAY_UTC + H(11));
 
@@ -574,7 +583,7 @@ static bool test_percentile_and_clock_step(void)
     int64_t old_wall = BASE_DAY_UTC - D(3);
     struct bat_ctrl_power on = { true, false, 60.0, 60.0 };
     bat_hist_update(&h, &on, false, old_wall, 500.0);
-    CHECK(h.ac_connect_wall_sec == old_wall);
+    CHECK(h.intervals[HIST_FIELD_ON_AC].wall == old_wall);
 
     /* Wall jumps +3 days while boot stays 500.0 -> disconnect records 0 duration at BASE_DAY_UTC. */
     bat_hist_update(&h, &off, false, BASE_DAY_UTC, 500.0);
@@ -782,8 +791,8 @@ static bool test_export_import_roundtrip_and_validation(void)
                                   BASE_DAY_UTC + H(1) + M(30), 10.0) == 0);
 
     /* Active session offset preserves the 30 min elapsed before reboot. */
-    CHECK(c2.history.has_ac_connect);
-    CHECK(c2.history.ac_connect_wall_sec == BASE_DAY_UTC + H(1));
+    CHECK(c2.history.intervals[HIST_FIELD_ON_AC].active);
+    CHECK(c2.history.intervals[HIST_FIELD_ON_AC].wall == BASE_DAY_UTC + H(1));
     CHECK(bat_hist_time_on_ac_sec(&c2.history, 10.0) == 16 * H(6) + M(30));
 
     struct bat_history_snapshot snap2;
@@ -849,7 +858,7 @@ static bool test_export_import_roundtrip_and_validation(void)
                                        BASE_DAY_UTC + H(1) + M(30), 10.0) == 0);
     CHECK(c3.history.event_count == 12);
     CHECK(c3.history.day_count == 16);
-    CHECK(c3.history.has_ac_connect);
+    CHECK(c3.history.intervals[HIST_FIELD_ON_AC].active);
     CHECK(bat_hist_time_on_ac_sec(&c3.history, 10.0) == 16 * H(6) + M(30));
 
     /* Reject bad version, truncated buffer, and out-of-range event count. */

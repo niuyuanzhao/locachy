@@ -28,6 +28,7 @@ int screen_output_current(void) { return 0; }
 const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
 int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
 int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
+const char *clipboard_error(int status) { (void)status; return ""; }
 void screen_cursor(int shape) { (void)shape; }
 void key_close_kept(void) {}
 
@@ -144,10 +145,15 @@ static void run(const char *what, const int *keys)
     step = 0;
     quit = 0;
     while (script[step] != END && !quit) {
-        draw();
+        sync_app();
+        ui_app_draw(&main_app);
+        sel = main_app.list_sel;
+        top = main_app.list_top;
         int key = key_get();
-        if (key == K_POINTER) pointer();
-        else handle(key | MODS(mods));
+        int r = ui_app_step(&main_app, key, mods);
+        if (r == UI_APP_QUIT) quit = 1;
+        sel = main_app.list_sel;
+        top = main_app.list_top;
     }
 }
 
@@ -190,8 +196,12 @@ int main(int argc, char **argv)
     run("preview", (const int[]){ K_DOWN, K_DOWN, '\n', END });
     check(strcmp(opened_with, "program:viewer") == 0 && strstr(opened, "/home/.cache/locachy/archive/"));
     check(strcmp(text_of(opened), "alpha\n") == 0);
-    run("open with: home asks", (const int[]){ 'O', END });
+    run("open with: home asks", (const int[]){ KEY('O', KEYS_SHIFT), END });
     check(strcmp(opened_with, "ask") == 0);
+    opened[0] = opened_with[0] = '\0';
+    run("context menu invokes the same Open With command",
+        (const int[]){ KEY(K_F1 + 9, KEYS_SHIFT), K_DOWN, K_DOWN, '\n', END });
+    check(strcmp(opened_with, "ask") == 0 && strcmp(text_of(opened), "alpha\n") == 0);
 
     /* Ctrl+E: Ark's defaults, a subfolder named as the archive (two things
      * at its top); Down to the buttons, Enter: Extract. */
@@ -246,12 +256,14 @@ int main(int argc, char **argv)
     check(quit);
     run("the window's close quits", (const int[]){ K_CLOSE, END });
     check(quit);
-    int cur = 0, button = 0;
-    script = (const int[]){ KEY('\t', KEYS_SHIFT), '\t', END };
-    step = 0;
-    int back = dialog_key(&cur, &button, 3), on = dialog_key(&cur, &button, 3);
-    check(back == K_UP && on == '\t'); /* Shift+Tab: the line before, as K_UP is */
     quit = 0;
+    /* Tab / Shift+Tab navigate form fields through ui_form_run (tab_nav = 1). */
+    struct extraction tx;
+    extraction_defaults(&tx, 0);
+    script = (const int[]){ '\t', KEY('\t', KEYS_SHIFT), '\t', '\t', '\t', '\t', '\t', '\n', END };
+    step = 0;
+    int extract_ok = extraction_dialog(&tx, 0) == 1; /* once: check() evaluates twice */
+    check(extract_ok && !quit);
 
     /* Ctrl+N: a zip (Right nine times from tar.gz) with a password, made
      * of top.txt; the password kept for the session, then asked again. */

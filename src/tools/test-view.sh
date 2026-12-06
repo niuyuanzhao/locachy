@@ -16,6 +16,7 @@ cd "$src"
 # The base library (tools/base-library.sh), as make.sh links every program.
 . "$src/tools/base-library.sh"
 base_for_tests "$b/base-lib"
+pkg-config --exists libpng || { echo "FAIL test-view: libpng is not installed" >&2; exit 1; }
 GCC="gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -I$src/base/include -I$src/base -I$BASE_TEST_PROTO $BASE_CFLAGS"
 # The input method's programs: Rime before the shared libraries (make.sh's LIB_IME).
 IME_LINK="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"

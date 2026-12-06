@@ -124,6 +124,35 @@ static int reload(void)
     return 0;
 }
 
+static void bitmap_coverage(FT_Library library, FT_Face face)
+{
+    assert(!FT_Load_Char(face, 'A', FT_LOAD_TARGET_MONO));
+    assert(!FT_Render_Glyph(face->glyph, FT_RENDER_MODE_MONO));
+    FT_Bitmap *mono = &face->glyph->bitmap;
+    assert(mono->pixel_mode == FT_PIXEL_MODE_MONO);
+    uint8_t *alpha = NULL;
+    assert(!normalize_bitmap(library, mono, &alpha) && alpha);
+    int ink = 0;
+    for (size_t i = 0; i < (size_t)mono->width * mono->rows; i++) {
+        assert(alpha[i] == 0 || alpha[i] == 255);
+        ink += alpha[i] != 0;
+    }
+    assert(ink > 0);
+    free(alpha);
+
+    unsigned char reverse[] = { 5, 1, 99, 0, 3, 99 };
+    FT_Bitmap gray = { .rows = 2, .width = 2, .pitch = -3, .buffer = reverse,
+                       .num_grays = 7, .pixel_mode = FT_PIXEL_MODE_GRAY };
+    assert(!normalize_bitmap(library, &gray, &alpha) && alpha);
+    assert(!memcmp(alpha, (uint8_t[]){ 0, 127, 212, 42 }, 4));
+    free(alpha);
+    gray.pixel_mode = FT_PIXEL_MODE_LCD;
+    assert(!normalize_bitmap(library, &gray, &alpha) && alpha);
+    assert(!memcmp(alpha, (uint8_t[4]){0}, 4));
+    free(alpha);
+    puts("PASS bitmap coverage: real mono, padded bottom-up grayscale, and unsupported mode");
+}
+
 int main(int argc, char **argv)
 {
     /* Release fontconfig's process-wide config on exit so LeakSanitizer reports real leaks only. */
@@ -147,6 +176,7 @@ int main(int argc, char **argv)
     FT_UInt glyph;
     assert(font_set_face(mono, 'A', 18, &glyph) == primary && glyph);
     assert(primary->size->metrics.y_ppem == 18);
+    bitmap_coverage(library, primary);
     printf("PASS %s: the primary face is the configuration's monospace (%s)\n", name, primary_family);
 
     FT_Face cjk = font_set_face(mono, 0x4E2D, 20, &glyph);

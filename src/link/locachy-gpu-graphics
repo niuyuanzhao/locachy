@@ -81,9 +81,6 @@ class Graphics:
     def attrs(self):
         return self._provider()[0]
 
-    def current_path(self, attribute):
-        return (self.attrs or self.firmware_class) / attribute / "current_value"
-
     def attribute(self, name):
         attrs_dir = self.attrs
         if attrs_dir is None:

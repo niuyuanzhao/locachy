@@ -32,8 +32,10 @@ class Generation(unittest.TestCase):
         self.cbase.mkdir()
 
     def tool(self, op):
-        script = "set -euo pipefail\n" + GENERATION + '\ngeneration_tool "$@"\n'
+        script = 'set -euo pipefail\npy_helper() { printf "%s/%s\\n" "$LOCACHY_TEST_LINK" "$1"; }\n'
+        script += GENERATION + '\ngeneration_tool "$@"\n'
         return subprocess.run(["bash", "-c", script, "bash", op, str(self.cbase)],
+                              env=dict(os.environ, LOCACHY_TEST_LINK=str(SOURCE / "link")),
                               capture_output=True, text=True, timeout=30)
 
     def put(self, name, text):

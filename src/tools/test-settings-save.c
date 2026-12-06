@@ -1,16 +1,18 @@
 /* Settings must preserve every service and unrelated line when saving its
  * own keys: previously its fixed array silently truncated a long rc.conf.
  * test-settings-save FILE: a new scratch file, built in as RC_CONF (with
- * base/rc.c), so rc_read and rc_update never reach the host rc.conf. */
+ * base/rc.c), so reads and transactions never reach the host rc.conf. */
 #include <signal.h>
 #include <stddef.h>
 
 static int settings_kill(pid_t pid, int sig);
 #define kill settings_kill
 #define rc_set settings_rc_set
-struct conf_change;
-int settings_rc_update(const struct conf_change *changes, size_t count);
-#define rc_update settings_rc_update
+#include "config.h"
+static int settings_transaction(const char *path, conf_transform transform, void *arg);
+static int settings_profile_fields(const char *path, struct conf_field *fields, size_t count);
+#define conf_read_fields settings_profile_fields
+#define conf_transaction settings_transaction
 #define main settings_main
 /* The services' lines as link/modules.json gives them (settings reads that file). */
 #define TAILSCALE_SERVICE "/usr/local/lib/locachy/tailscale-client"
@@ -25,12 +27,20 @@ int settings_font_lang_present(const char *lang);
 #include "jobs-double.h"
 #undef main
 #undef rc_set
-#undef rc_update
+#undef conf_transaction
+#undef conf_read_fields
 #undef kill
 #undef font_lang_present
 #include <assert.h>
 
 static const char *path;
+static char fixture_profile[1024];
+
+static int settings_profile_fields(const char *file, struct conf_field *fields, size_t count)
+{
+    assert(!strcmp(file, MACHINES_DIR "/save-fixture.conf"));
+    return conf_read_fields(fixture_profile, fields, count);
+}
 static int reloads, writes_left = -1;
 
 int settings_font_lang_present(const char *lang)
@@ -57,10 +67,11 @@ int settings_rc_set(const char *name, const char *value)
     return write_allowed() ? conf_set(path, name, value) : -1;
 }
 
-int rc_update(const struct conf_change *changes, size_t count);
-int settings_rc_update(const struct conf_change *changes, size_t count)
+int conf_transaction(const char *path, conf_transform transform, void *arg);
+static int settings_transaction(const char *file, conf_transform transform, void *arg)
 {
-    return write_allowed() ? rc_update(changes, count) : -1;
+    assert(!strcmp(file, path));
+    return write_allowed() ? conf_transaction(file, transform, arg) : -1;
 }
 
 static int settings_kill(pid_t pid, int sig)
@@ -153,6 +164,37 @@ int main(int argc, char **argv)
     save_rc();
     assert(reloads == 4 && strstr(notice, "Cannot write"));
     check_saved(0, 0);
+    /* The locked snapshot chooses the profile; stale UI state must not. */
+    writes_left = -1;
+    snprintf(fixture_profile, sizeof fixture_profile, "%s.profile", path);
+    FILE *profile = fopen(fixture_profile, "wx");
+    assert(profile);
+    fputs("service_tailnet_ssh=\"" TAILNET_SSH_SERVICE "\"\n" "hibernate_after=\"45\"\n", profile);
+    assert(fclose(profile) == 0);
+    assert(conf_set(path, "machine", "save-fixture") == 0);
+    tailscale_enabled = ssh_service_on = 0;
+    hib_after = 45;
+    assert(save_rc() == 0 && reloads == 5);
+    char value_buf[32];
+    struct conf_field shadow = { "service_tailnet_ssh", value_buf, sizeof value_buf, 0 };
+    assert(conf_read_fields(path, &shadow, 1) == 0 && shadow.found && !value_buf[0]);
+    assert(conf_set(path, "hibernate_after", "60") == 0);
+    assert(save_rc() == 0 && reloads == 6);
+    struct conf_field inherited = { "hibernate_after", value_buf, sizeof value_buf, 0 };
+    assert(conf_read_fields(path, &inherited, 1) == 0 && !inherited.found);
+    assert(save_rc() == 0 && reloads == 6);
+    assert(unlink(fixture_profile) == 0);
+    int previous = rc_lid_holdoff;
+    on_rc("lid_holdoff", "40", NULL); /* profile value */
+    on_rc("lid_holdoff", "999", NULL); /* invalid overlay preserves it */
+    assert(rc_lid_holdoff == 40);
+    rc_lid_holdoff = previous;
+    on_rc("lock_grace", "100", NULL);
+    on_rc("lock_grace", "99999", NULL);
+    assert(lock_grace == 5);
+    on_rc("service_tailnet_ssh", "", NULL);
+    on_rc("service_compute", "", NULL);
+    assert(!ssh_service_on && !compute_on);
     assert(unlink(path) == 0);
     puts("PASS settings save: long rc.conf kept; only changed keys written, process 1 told only then; Bluetooth "
          "service line untouched; Tailscale switch; failed write reported.");

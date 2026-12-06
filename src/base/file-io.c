@@ -4,71 +4,176 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "file-io.h"
 
-int base_read_line(const char *path, char *out, size_t size)
+static int lines_valid(const struct base_lines *s)
 {
-    if (!out || size == 0) return -1;
+    if (s && s->buf && s->cap && s->len < s->cap && s->line &&
+        (s->flags & (BASE_LINES_DROP | BASE_LINES_KEEP_PREFIX)) != (BASE_LINES_DROP | BASE_LINES_KEEP_PREFIX))
+        return 1;
+    errno = EINVAL;
+    return 0;
+}
+
+static int lines_emit(struct base_lines *s)
+{
+    size_t n = s->len;
+    int drop = s->overflow && (s->flags & BASE_LINES_DROP);
+    s->buf[n] = '\0';
+    s->len = 0;
+    s->overflow = 0;
+    return drop ? 0 : s->line(s->buf, n, s->arg);
+}
+
+int base_lines_feed(struct base_lines *s, const void *buf, size_t n)
+{
+    if (!lines_valid(s)) return -1;
+    if (!buf && n) { errno = EINVAL; return -1; }
+    const unsigned char *p = buf;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = p[i];
+        int crlf = s->after_cr && c == '\n' && (s->flags & BASE_LINES_LF);
+        s->after_cr = c == '\r' && (s->flags & BASE_LINES_CR);
+        if (crlf) continue;
+        if (s->after_cr || (c == '\n' && (s->flags & BASE_LINES_LF))) {
+            int rc = lines_emit(s);
+            if (rc) return rc;
+        } else if (s->len < s->cap - 1) s->buf[s->len++] = (char)c;
+        else if (s->flags & (BASE_LINES_DROP | BASE_LINES_KEEP_PREFIX)) s->overflow = 1;
+        else { errno = EMSGSIZE; return -1; }
+    }
+    return 0;
+}
+
+int base_lines_finish(struct base_lines *s)
+{
+    if (!lines_valid(s)) return -1;
+    s->after_cr = 0;
+    if ((s->flags & BASE_LINES_EOF) && (s->len || s->overflow)) return lines_emit(s);
+    s->len = 0;
+    s->overflow = 0;
+    return 0;
+}
+
+static int read_first_line(const char *path, char *out, size_t size, int attr)
+{
+    if (!out || size == 0) { errno = EINVAL; return -1; }
     out[0] = '\0';
-    if (!path || !path[0]) return -1;
-    FILE *f = fopen(path, "r");
+    if (!path || !path[0]) { errno = EINVAL; return -1; }
+    FILE *f = fopen(path, "re");
     if (!f) return -1;
     if (!fgets(out, (int)(size > INT_MAX ? INT_MAX : size), f)) {
+        int saved = ferror(f) ? errno : ENODATA;
         fclose(f);
         out[0] = '\0';
+        errno = saved;
         return -1;
     }
     fclose(f);
+    if (attr) {
+        out[strcspn(out, "\r\n")] = '\0';
+        size_t leading = strspn(out, " \t");
+        if (leading) memmove(out, out + leading, strlen(out + leading) + 1);
+    }
     size_t n = strlen(out);
-    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = '\0';
+    const char *trailing = attr ? " \t" : "\r\n";
+    while (n > 0 && strchr(trailing, out[n - 1])) out[--n] = '\0';
     return (int)n;
+}
+
+int base_read_line(const char *path, char *out, size_t size)
+{
+    return read_first_line(path, out, size, 0);
+}
+
+int base_read_attr(const char *root, const char *sub, const char *attr, char *out, size_t size)
+{
+    char path[PATH_MAX];
+    if (!root || !attr || !out || size == 0) { errno = EINVAL; return -1; }
+    int n = sub ? snprintf(path, sizeof path, "%s/%s/%s", root, sub, attr)
+                : snprintf(path, sizeof path, "%s/%s", root, attr);
+    if (n < 0 || (size_t)n >= sizeof path) { out[0] = '\0'; errno = ENAMETOOLONG; return -1; }
+    return read_first_line(path, out, size, 1) < 0 ? -1 : 0;
+}
+
+static int parse_decimal(const char *p, long long *out)
+{
+    char *end;
+    errno = 0;
+    long long v = strtoll(p, &end, 10);
+    if (errno) return -1;
+    if (end == p || end[strspn(end, " \t")]) { errno = EINVAL; return -1; }
+    *out = v;
+    return 0;
 }
 
 int base_read_ll(const char *path, long long *out)
 {
     char buf[64];
-    if (!out || base_read_line(path, buf, sizeof buf) <= 0) return -1;
-    const char *p = buf;
-    while (*p == ' ' || *p == '\t') p++;
-    if (!*p) return -1;
-    errno = 0;
-    char *end = NULL;
-    long long v = strtoll(p, &end, 10);
-    if (errno || end == p) return -1;
-    while (*end == ' ' || *end == '\t') end++;
-    if (*end != '\0') return -1;
-    *out = v;
-    return 0;
+    return !out || base_read_line(path, buf, sizeof buf) < 0 ? -1 : parse_decimal(buf, out);
 }
 
-ssize_t base_read_bytes(const char *path, void *buf, size_t max)
+int base_read_attr_ll(const char *root, const char *sub, const char *attr, long long *out)
 {
-    if (!path || !path[0] || (!buf && max > 0)) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
+    char buf[64];
+    return !out || base_read_attr(root, sub, attr, buf, sizeof buf) < 0 ? -1 : parse_decimal(buf, out);
+}
+
+ssize_t base_read_bytes_fd(int fd, void *buf, size_t max)
+{
+    if ((!buf && max) || max > SSIZE_MAX) { errno = EINVAL; return -1; }
     size_t total = 0;
     unsigned char *dst = buf;
     while (total < max) {
         ssize_t r = read(fd, dst + total, max - total);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
-            close(fd);
-            errno = e;
-            return -1;
-        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
         if (r == 0) break;
         total += (size_t)r;
     }
-    close(fd);
     return (ssize_t)total;
+}
+
+ssize_t base_read_regular_fd(int fd, char *out, size_t size)
+{
+    if (!out || !size || size - 1 > SSIZE_MAX) { errno = EINVAL; return -1; }
+    out[0] = '\0';
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
+    if (st.st_size < 0 || (uintmax_t)st.st_size >= size) { errno = EFBIG; return -1; }
+    ssize_t n = base_read_bytes_fd(fd, out, size - 1);
+    if (n == (ssize_t)(size - 1)) {
+        char more;
+        ssize_t extra = base_read_bytes_fd(fd, &more, 1);
+        if (extra > 0) errno = EFBIG;
+        if (extra != 0) n = -1;
+    }
+    out[n < 0 ? 0 : (size_t)n] = '\0';
+    return n;
+}
+
+ssize_t base_read_bytes(const char *path, void *buf, size_t max)
+{
+    if (!path || !path[0]) { errno = EINVAL; return -1; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = base_read_bytes_fd(fd, buf, max);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return n;
 }
 
 ssize_t base_read_text(const char *path, char *out, size_t size)
@@ -85,36 +190,126 @@ int base_memfd_sealed(const char *name, size_t size, const void *data)
 {
     int fd = memfd_create(name ? name : "locachy", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return -1;
+    if ((off_t)size < 0 || (uintmax_t)(off_t)size != size) { errno = EFBIG; goto fail; }
     if (data && size > 0) {
-        const unsigned char *p = data;
-        size_t off = 0;
-        while (off < size) {
-            ssize_t w = write(fd, p + off, size - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                int e = errno;
-                close(fd);
-                errno = e;
-                return -1;
-            }
-            off += (size_t)w;
-        }
-        if (lseek(fd, 0, SEEK_SET) < 0) {
-            int e = errno;
-            close(fd);
-            errno = e;
-            return -1;
-        }
-    } else if (ftruncate(fd, (off_t)size) < 0) {
-        int e = errno;
-        close(fd);
-        errno = e;
-        return -1;
-    }
+        if (base_write_all(fd, data, size, 0) < 0 || lseek(fd, 0, SEEK_SET) < 0) goto fail;
+    } else if (ftruncate(fd, (off_t)size) < 0) goto fail;
     int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
     if (data) seals |= F_SEAL_WRITE;
-    (void)fcntl(fd, F_ADD_SEALS, seals);
+    if (fcntl(fd, F_ADD_SEALS, seals) < 0) goto fail;
     return fd;
+fail: {
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+}
+}
+
+int base_memfd_check(int fd, size_t bytes, unsigned int seals, unsigned int flags)
+{
+    if (flags & ~BASE_MEMFD_AT_LEAST) { errno = EINVAL; return -1; }
+    int have = fcntl(fd, F_GET_SEALS);
+    if (have < 0) return -1;
+    if (((unsigned int)have & seals) != seals) { errno = EPERM; return -1; }
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -1;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
+        ((flags & BASE_MEMFD_AT_LEAST) ? (uintmax_t)st.st_size < bytes : (uintmax_t)st.st_size != bytes)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+void *base_memfd_map_sealed(int fd, size_t bytes, unsigned int seals, unsigned int flags)
+{
+    if (!bytes) { errno = EINVAL; return NULL; }
+    if (base_memfd_check(fd, bytes, seals | F_SEAL_SHRINK | F_SEAL_GROW, flags) < 0) return NULL;
+    void *p = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static size_t path_length(const char *path)
+{
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/') n--;
+    return n;
+}
+
+static int path_copy(char *out, size_t size, const char *path, size_t n)
+{
+    if (n >= size) { errno = ENAMETOOLONG; return -1; }
+    memmove(out, path, n);
+    out[n] = '\0';
+    return 0;
+}
+
+int base_path_parent(const char *path, char *out, size_t size)
+{
+    if (!path || !*path || !out) { errno = EINVAL; return -1; }
+    size_t n = path_length(path);
+    while (n && path[n - 1] != '/') n--;
+    if (!n) return path_copy(out, size, ".", 1);
+    while (n > 1 && path[n - 1] == '/') n--;
+    return path_copy(out, size, path, n);
+}
+
+int base_path_join(char *out, size_t size, const char *dir, const char *name)
+{
+    if (!out || !dir || !*dir || !name) { errno = EINVAL; return -1; }
+    size_t n = path_length(dir);
+    if (*name) name += strspn(name, "/");
+    size_t len = strlen(name), sep = n && dir[n - 1] != '/' && len;
+    if (n >= size || sep + len >= size - n) { errno = ENAMETOOLONG; return -1; }
+    memmove(out, dir, n);
+    if (sep) out[n++] = '/';
+    memmove(out + n, name, len + 1);
+    return 0;
+}
+
+int base_path_has_prefix(const char *path, const char *prefix)
+{
+    if (!path || !prefix || !*prefix) return 0;
+    size_t n = path_length(prefix);
+    return strncmp(path, prefix, n) == 0 && (prefix[n - 1] == '/' || !path[n] || path[n] == '/');
+}
+
+int base_mkdir_p(const char *path, mode_t mode)
+{
+    if (!path || !*path) { errno = EINVAL; return -1; }
+    char dir[PATH_MAX];
+    if (path_copy(dir, sizeof dir, path, path_length(path)) < 0) return -1;
+    for (char *p = dir + 1;; p++) {
+        if (*p && *p != '/') continue;
+        char sep = *p;
+        *p = '\0';
+        if (mkdir(dir, mode) < 0) {
+            struct stat st;
+            if (errno != EEXIST || stat(dir, &st) < 0) return -1;
+            if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
+        }
+        if (!sep) return 0;
+        *p = sep;
+    }
+}
+
+static int remove_tree_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw)
+{
+    (void)st;
+    (void)ftw;
+    return flag == FTW_DP ? rmdir(path) : unlink(path);
+}
+
+int base_remove_tree(const char *path)
+{
+    if (!path || !*path) { errno = EINVAL; return -1; }
+    char root[PATH_MAX];
+    if (path_copy(root, sizeof root, path, path_length(path)) < 0) return -1;
+    const char *name = strrchr(root, '/');
+    name = name ? name + 1 : root;
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) { errno = EINVAL; return -1; }
+    return nftw(root, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
 
 static void mount_unescape(const char *src, size_t slen, char *dst, size_t dsize)
@@ -138,16 +333,9 @@ static void mount_unescape(const char *src, size_t slen, char *dst, size_t dsize
 
 static const char *next_tok(const char *p, const char **tok, size_t *len)
 {
-    while (*p == ' ' || *p == '\t') p++;
-    if (!*p || *p == '\n' || *p == '\r') {
-        *tok = p;
-        *len = 0;
-        return NULL;
-    }
-    *tok = p;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
-    *len = (size_t)(p - *tok);
-    return p;
+    *tok = p + strspn(p, " \t");
+    *len = strcspn(*tok, " \t\r\n");
+    return *len ? *tok + *len : NULL;
 }
 
 static void copy_tok(const char *tok, size_t len, char *dst, size_t dsize)
@@ -158,16 +346,21 @@ static void copy_tok(const char *tok, size_t len, char *dst, size_t dsize)
     dst[len] = '\0';
 }
 
-int base_mountinfo_each_path(const char *path,
-                             int (*fn)(const struct base_mount_entry *e, void *arg),
-                             void *arg)
+struct base_mounts {
+    struct base_mount_entry *entries;
+    size_t count, cap;
+};
+
+struct base_mounts *base_mount_load(const char *path)
 {
-    if (!fn) return -1;
-    FILE *f = fopen(path && path[0] ? path : "/proc/self/mountinfo", "re");
-    if (!f) return -1;
-    char line[4096];
-    int rc = 0;
-    while (fgets(line, sizeof line, f)) {
+    FILE *f = fopen(path && *path ? path : "/proc/self/mountinfo", "re");
+    if (!f) return NULL;
+    struct base_mounts *m = calloc(1, sizeof *m);
+    char *line = NULL;
+    size_t cap = 0;
+    int ok = 0;
+    if (!m) goto done;
+    while (getline(&line, &cap, f) >= 0) {
         struct base_mount_entry e;
         memset(&e, 0, sizeof e);
         const char *p = line, *tok;
@@ -185,29 +378,100 @@ int base_mountinfo_each_path(const char *path,
         if (!(p = next_tok(p, &tok, &len))) continue;
         copy_tok(tok, len, e.opts, sizeof e.opts);
         /* Skip optional tagged fields up to "-" separator. */
-        int found_sep = 0;
-        while ((p = next_tok(p, &tok, &len)) != NULL) {
-            if (len == 1 && tok[0] == '-') {
-                found_sep = 1;
-                break;
-            }
-        }
-        if (!found_sep) continue;
+        while ((p = next_tok(p, &tok, &len)) != NULL && !(len == 1 && tok[0] == '-')) {}
+        if (!p) continue;
         if (!(p = next_tok(p, &tok, &len))) continue;
         copy_tok(tok, len, e.fstype, sizeof e.fstype);
         if (!(p = next_tok(p, &tok, &len))) continue;
         mount_unescape(tok, len, e.source, sizeof e.source);
-        if ((p = next_tok(p, &tok, &len)) != NULL) {
-            copy_tok(tok, len, e.super_opts, sizeof e.super_opts);
+        if (next_tok(p, &tok, &len)) copy_tok(tok, len, e.super_opts, sizeof e.super_opts);
+        if (m->count == m->cap) {
+            if (m->cap > SIZE_MAX / 2 / sizeof *m->entries) { errno = ENOMEM; goto done; }
+            size_t next = m->cap ? m->cap * 2 : 32;
+            void *more = realloc(m->entries, next * sizeof *m->entries);
+            if (!more) goto done;
+            m->entries = more;
+            m->cap = next;
         }
-        rc = fn(&e, arg);
-        if (rc != 0) break;
+        m->entries[m->count++] = e;
     }
+    ok = feof(f) && !ferror(f);
+done: {
+    int error = errno;
+    free(line);
     fclose(f);
-    return rc;
+    if (!ok) { base_mount_free(m); m = NULL; }
+    errno = error;
+    return m;
+}
 }
 
-int base_mountinfo_each(int (*fn)(const struct base_mount_entry *e, void *arg), void *arg)
+int base_mount_query(const struct base_mounts *m, const char *path, struct base_mount_entry *out)
 {
-    return base_mountinfo_each_path(NULL, fn, arg);
+    if (!m || !path || *path != '/' || !out) { errno = EINVAL; return -1; }
+    const struct base_mount_entry *best = NULL;
+    size_t longest = 0;
+    for (size_t i = 0; i < m->count; i++) {
+        const struct base_mount_entry *e = &m->entries[i];
+        size_t n = strlen(e->mountpoint);
+        if (n >= longest && base_path_has_prefix(path, e->mountpoint)) { longest = n; best = e; }
+    }
+    if (!best) return 0;
+    *out = *best;
+    return 1;
+}
+
+int base_mount_each(const struct base_mounts *m, base_mount_visit visit, void *arg)
+{
+    if (!m || !visit) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < m->count; i++) {
+        int rc = visit(&m->entries[i], arg);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+enum base_mount_kind base_mount_kind(const struct base_mount_entry *e)
+{
+    const char *type = e->fstype;
+    if (!strcmp(type, "autofs")) return BASE_MOUNT_AUTOMOUNT;
+    if (!strcmp(type, "fuse") || !strcmp(type, "fuseblk") || !strncmp(type, "fuse.", 5))
+        return !strncmp(e->source, "/dev/", 5) ? BASE_MOUNT_LOCAL : BASE_MOUNT_FUSE;
+    /* util-linux libmount/src/utils.c (mnt_fstype_is_{netfs,pseudofs}),
+     * excluding FUSE handled above; retain sshfs/davfs from the legacy parser. */
+    static const char *const net[] = { "cifs", "smb3", "smbfs", "afs", "ncpfs", "glusterfs", "ceph", "sshfs", "davfs" };
+    static const char *const pseudo[] = {
+        "anon_inodefs", "apparmorfs", "bdev", "binder", "binfmt_misc", "bpf", "cgroup", "cgroup2",
+        "configfs", "cpuset", "debugfs", "devfs", "devpts", "devtmpfs", "dlmfs", "dmabuf", "drm",
+        "efivarfs", "fusectl", "hugetlbfs", "ipathfs", "mqueue", "none", "nsfs", "overlay", "pidfs",
+        "pipefs", "proc", "pstore", "ramfs", "resctrl", "rootfs", "rpc_pipefs", "securityfs", "selinuxfs",
+        "smackfs", "sockfs", "spufs", "sysfs", "tmpfs", "tracefs", "usbfs", "vboxsf", "virtiofs",
+    };
+    if (!strncmp(type, "nfs", 3) || !strncmp(type, "9p", 2)) return BASE_MOUNT_NETWORK;
+    for (size_t i = 0; i < sizeof net / sizeof *net; i++)
+        if (!strcmp(type, net[i])) return BASE_MOUNT_NETWORK;
+    for (size_t i = 0; i < sizeof pseudo / sizeof *pseudo; i++)
+        if (!strcmp(type, pseudo[i])) return BASE_MOUNT_PSEUDO;
+    return BASE_MOUNT_LOCAL;
+}
+
+void base_mount_free(struct base_mounts *m)
+{
+    if (!m) return;
+    free(m->entries);
+    free(m);
+}
+
+int base_write_all(int fd, const void *data, size_t n, int is_socket)
+{
+    const unsigned char *p = data;
+    while (n) {
+        ssize_t w = is_socket ? send(fd, p, n, MSG_NOSIGNAL) : write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) return -1;
+        if (w == 0) { errno = EIO; return -1; }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
 }

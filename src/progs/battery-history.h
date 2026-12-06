@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "file-io.h"
 #include "power-supply.h"
 
 #ifndef BATTERY_HISTORY_DIR
@@ -85,7 +86,6 @@ struct bat_device {
     int cycles;              /* > 0 when reported, else -1 */
     int has_start_thresh, has_end_thresh;
     int start_thresh, end_thresh;
-    char start_attr[40], end_attr[40];
     int has_charge_behaviour;              /* 1: charge_behaviour exposes auto + inhibit-charge */
     enum bat_charge_behaviour charge_behaviour;
     char charge_behaviour_active[32];      /* active token without brackets */
@@ -121,11 +121,6 @@ static inline const char *bat_history_dir(void)
 {
     const char *env = getenv("LOCACHY_BATTERY_HISTORY_DIR");
     return env && env[0] ? env : BATTERY_HISTORY_DIR;
-}
-
-static inline const char *bat_supply_root(void)
-{
-    return power_supply_root();
 }
 
 /* The one path builder (a checked snprintf): 0, or -1 when empty or cut short. */
@@ -266,20 +261,6 @@ static inline void bat_compute_pack_id(struct bat_device *b)
     if (!bat_safe_name(b->pack_id)) snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
 }
 
-static inline int bat_read_line(const char *dir, const char *sub, const char *attr,
-                                char *out, size_t size)
-{
-    return power_supply_read_line(dir, sub, attr, out, size);
-}
-
-/* <root>/<slot>/<attr> in micro-units, scaled to units; -1 when unreadable or below min. */
-static inline double bat_read_micro(const char *root, const char *name, const char *attr, long long min)
-{
-    int ok;
-    long long v = power_supply_read_ll(root, name, attr, &ok);
-    return ok && v >= min ? (double)v / 1e6 : -1.0;
-}
-
 /* Durability of an unlink in the history directory (writes go through
  * conf_write_atomic, which syncs the directory itself). */
 static inline int bat_sync_history_dir(void)
@@ -291,64 +272,20 @@ static inline int bat_sync_history_dir(void)
     return rc;
 }
 
-static inline int bat_read_threshold(const struct bat_device *b, const char *attr, int min, int *out)
-{
-    int ok;
-    long long val = power_supply_read_ll(bat_supply_root(), b->name, attr, &ok);
-    *out = ok && val >= min && val <= 100 ? (int)val : -1;
-    return *out < 0 ? -1 : 0;
-}
-
-/* The one sysfs attribute writer: "<value>\n" into <supply root>/<slot>/<attr>,
- * which must exist (never created); path receives its path. 0, or -1. */
-static inline int bat_write_attr(const struct bat_device *b, const char *attr, const char *value,
-                                 char *path, size_t size)
+/* charge_behaviour has a separate software hysteresis and sleep-release policy. */
+static inline int bat_write_charge_mode(const struct bat_device *b, const char *value,
+                                        char *path, size_t size)
 {
     char buf[40];
     int n = snprintf(buf, sizeof buf, "%s\n", value);
-    if (n <= 0 || (size_t)n >= sizeof buf || bat_path(path, size, "%s/%s/%s", bat_supply_root(), b->name, attr) != 0)
+    if (n <= 0 || (size_t)n >= sizeof buf ||
+        bat_path(path, size, "%s/%s/charge_behaviour", power_supply_root(), b->name) != 0)
         return -1;
     int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
     ssize_t written = write(fd, buf, (size_t)n);
     int closed = close(fd);
     return written == n && closed == 0 ? 0 : -1;
-}
-
-/* A threshold write counts only when it reads back. */
-static inline int bat_write_threshold(const struct bat_device *b, const char *attr, int val)
-{
-    char path[512], text[16];
-    int actual;
-    snprintf(text, sizeof text, "%d", val);
-    return bat_write_attr(b, attr, text, path, sizeof path) == 0 &&
-           bat_read_threshold(b, attr, 0, &actual) == 0 && actual == val ? 0 : -1;
-}
-
-/* Write only changed values in EC-safe order, then report the actual readback.
- * The manual path still allows batteries exposing just one threshold. */
-static inline int bat_apply_thresholds_to(struct bat_device *b, int new_start, int new_end)
-{
-    if (!b->present || b->is_offline_pack || b->is_peripheral ||
-        new_start > 100 || new_end > 100) return -1;
-    int ret = 0;
-    if (b->has_start_thresh && bat_read_threshold(b, b->start_attr, 0, &b->start_thresh) != 0) return -1;
-    if (b->has_end_thresh && bat_read_threshold(b, b->end_attr, 1, &b->end_thresh) != 0) return -1;
-    int s = new_start >= 0 && b->has_start_thresh ? new_start : b->start_thresh;
-    int e = new_end > 0 && b->has_end_thresh ? new_end : b->end_thresh;
-    if (b->has_start_thresh && b->has_end_thresh && s >= e) return -1;
-
-    if (b->has_end_thresh && e > b->end_thresh && bat_write_threshold(b, b->end_attr, e) != 0)
-        ret = -1;
-    if (!ret && b->has_start_thresh && s != b->start_thresh && bat_write_threshold(b, b->start_attr, s) != 0)
-        ret = -1;
-    if (!ret && b->has_end_thresh && e < b->end_thresh && bat_write_threshold(b, b->end_attr, e) != 0)
-        ret = -1;
-    if (b->has_start_thresh && (bat_read_threshold(b, b->start_attr, 0, &b->start_thresh) != 0 || b->start_thresh != s))
-        ret = -1;
-    if (b->has_end_thresh && (bat_read_threshold(b, b->end_attr, 1, &b->end_thresh) != 0 || b->end_thresh != e))
-        ret = -1;
-    return ret;
 }
 
 static inline const char *bat_charge_behaviour_name(enum bat_charge_behaviour bh)
@@ -426,9 +363,11 @@ static inline int bat_read_charge_behaviour(const struct bat_device *b,
     if (active_out && active_size > 0) active_out[0] = '\0';
     if (!b || !b->name[0]) return -1;
     char buf[256];
-    if (bat_read_line(bat_supply_root(), b->name, "charge_behaviour", buf, sizeof buf) != 0)
+    if (base_read_attr(power_supply_root(), b->name, "charge_behaviour", buf, sizeof buf) != 0)
         return -1;
-    return bat_parse_charge_behaviour(buf, behav_out, active_out, active_size);
+    int rc = bat_parse_charge_behaviour(buf, behav_out, active_out, active_size);
+    if (rc < 0) errno = EINVAL;
+    return rc;
 }
 
 /* Read charge_behaviour into b's cached fields; returns the parse result.
@@ -468,7 +407,7 @@ static inline int bat_write_charge_behaviour(struct bat_device *b,
         bat_probe_charge_behaviour(b, 1) != 0)
         return -1;
     if (b->charge_behaviour == target) return 0;
-    if (bat_write_attr(b, "charge_behaviour", mode, path, sizeof path) != 0) return -1;
+    if (bat_write_charge_mode(b, mode, path, sizeof path) != 0) return -1;
     BAT_CHARGE_BEHAVIOUR_AFTER_WRITE(path, mode);
     return bat_probe_charge_behaviour(b, 0) == 0 && b->charge_behaviour == target ? 0 : -1;
 }
@@ -481,18 +420,6 @@ static inline enum bat_charge_control_kind bat_charge_control_kind(const struct 
     if (b->has_end_thresh) return BAT_CTL_HW_THRESHOLD;
     if (!b->has_end_thresh && b->has_charge_behaviour) return BAT_CTL_SW_BEHAVIOUR;
     return BAT_CTL_NONE;
-}
-
-/* Check whether <power_supply>/<slot>/<attr> exists as a regular file.
- * Returns 1 if regular file, 0 if ENOENT, -1 on error or non-regular file. */
-static inline int bat_present_charge_attr(const struct bat_device *b, const char *attr)
-{
-    if (!b || !b->name[0] || !attr || !attr[0]) return -1;
-    char path[512];
-    struct stat st;
-    if (bat_path(path, sizeof path, "%s/%s/%s", bat_supply_root(), b->name, attr) != 0) return -1;
-    if (stat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
-    return S_ISREG(st.st_mode) ? 1 : -1;
 }
 
 /* Single authoritative managed-charging support policy (shared by
@@ -508,22 +435,16 @@ static inline const char *bat_charge_support(const struct bat_device *b)
 {
     if (!b || !b->serial[0] || !strcmp(b->serial, "0") || !strcasecmp(b->serial, "unknown"))
         return "unsupported";
-    if (b->has_end_thresh) {
-        if (!b->has_start_thresh && bat_present_charge_attr(b, "charge_control_start_threshold") != 0)
-            return "error";
-        return NULL;
-    }
-    if (bat_present_charge_attr(b, "charge_control_end_threshold") != 0)
+    struct power_supply_limits limits;
+    if (power_supply_read_limits(NULL, b->name, &limits) < 0 ||
+        ((limits.present & ~limits.valid) & (POWER_LIMIT_START | POWER_LIMIT_END)))
         return "error";
+    if (limits.valid & POWER_LIMIT_END) return NULL;
     if (b->has_charge_behaviour)
         return NULL;
-    int behav_present = bat_present_charge_attr(b, "charge_behaviour");
-    if (behav_present == 0) return "unsupported";
-    if (behav_present < 0) return "error";
-    enum bat_charge_behaviour bh = BAT_BEHAV_UNKNOWN;
-    int rc = bat_read_charge_behaviour(b, &bh, NULL, 0);
+    int rc = bat_read_charge_behaviour(b, NULL, NULL, 0);
     if (rc == 0) return NULL;
-    return rc > 0 ? "unsupported" : "error";
+    return rc > 0 || errno == ENOENT ? "unsupported" : "error";
 }
 
 static inline char bat_state_code(const char *status)
@@ -548,58 +469,44 @@ static inline int bat_cmp_devices(const void *a, const void *b)
     return c != 0 ? c : strcmp(x->pack_id, y->pack_id);
 }
 
-/* Shared dynamic attribute decoder used by both bat_scan_live() and
- * bat_refresh_dynamic(): status, voltage_now, energy_now/charge_now,
- * power_now/current_now, capacity, and charge_behaviour.
- * Caller has already populated b->name and (when known) b->voltage_design_v
- * and b->energy_full_wh. */
-static inline void bat_read_dynamic(const char *root, struct bat_device *b, int64_t now_ts)
+static inline double bat_pack_pos(const struct power_supply_pack *p, enum power_supply_sample key)
 {
-    if (bat_read_line(root, b->name, "status", b->status, sizeof b->status) != 0)
-        snprintf(b->status, sizeof b->status, "Unknown");
-    b->present = 1;
-    b->last_seen_ts = now_ts;
-
-    b->voltage_v = bat_read_micro(root, b->name, "voltage_now", 1);
-    double ref_v = b->voltage_design_v > 0 ? b->voltage_design_v : b->voltage_v;
-    /* A pack that reports charge only: charge_now at its design voltage. */
-    b->energy_now_wh = bat_read_micro(root, b->name, "energy_now", 0);
-    double cnow = b->energy_now_wh < 0 && ref_v > 0 ? bat_read_micro(root, b->name, "charge_now", 0) : -1.0;
-    if (cnow >= 0) b->energy_now_wh = cnow * ref_v;
-
-    b->power_w = bat_read_micro(root, b->name, "power_now", 0);
-    if (b->power_w < 0) {
-        int iok = 0;
-        long long ua = power_supply_read_ll(root, b->name, "current_now", &iok);
-        double v = b->voltage_v > 0 ? b->voltage_v : ref_v;
-        if (iok && ua < 0) ua = -ua;
-        if (iok && ua >= 0 && v > 0) b->power_w = ((double)ua / 1e6) * v;
-    }
-
-    if (b->energy_now_wh >= 0 && b->energy_full_wh > 0.01) {
-        double dp = (b->energy_now_wh / b->energy_full_wh) * 1000.0;
-        if (dp < 0) dp = 0;
-        if (dp > 1000) dp = 1000;
-        b->capacity_decipct = (int)(dp + 0.5);
-        b->capacity_pct = (b->capacity_decipct + 5) / 10;
-    } else {
-        int cap_ok = 0;
-        long long cap = power_supply_read_ll(root, b->name, "capacity", &cap_ok);
-        if (cap_ok && cap >= 0) {
-            if (cap > 100) cap = 100;
-            b->capacity_pct = (int)cap;
-            b->capacity_decipct = (int)cap * 10;
-        }
-    }
-    (void)bat_probe_charge_behaviour(b, 0);
+    return (p->valid & (1u << key)) && p->raw[key] >= 1 ? (double)p->raw[key] / 1e6 : -1.0;
 }
 
-/* A supply that reports present=0 has no pack in its slot. */
-static inline int bat_pack_present(const char *root, const char *name)
+/* History keeps its cached design voltage/full charge between full scans.
+ * Use the shared sample except where the cached reference or signed current
+ * is needed for a charge-only pack. */
+static inline void bat_decode_dynamic(const struct power_supply_pack *p, struct bat_device *b, int64_t now_ts)
 {
-    int ok = 0;
-    long long present = power_supply_read_ll(root, name, "present", &ok);
-    return !(ok && present == 0);
+    snprintf(b->status, sizeof b->status, "%s", p->status[0] ? p->status : "Unknown");
+    b->present = 1;
+    b->last_seen_ts = now_ts;
+    b->voltage_v = bat_pack_pos(p, POWER_PACK_VOLTAGE_NOW);
+    double ref_v = b->voltage_design_v > 0 ? b->voltage_design_v : b->voltage_v;
+    b->energy_now_wh = p->energy_uwh < 0 ? -1 : p->energy_uwh / 1e6;
+    if ((p->valid & (1u << POWER_PACK_ENERGY_NOW)) && p->raw[POWER_PACK_ENERGY_NOW] >= 0) {
+        /* Keep valid energy_now even when this sample had no energy_full. */
+        b->energy_now_wh = (double)p->raw[POWER_PACK_ENERGY_NOW] / 1e6;
+    } else if (ref_v > 0 && (p->valid & (1u << POWER_PACK_CHARGE_NOW)) && p->raw[POWER_PACK_CHARGE_NOW] >= 0) {
+        b->energy_now_wh = (double)p->raw[POWER_PACK_CHARGE_NOW] * ref_v / 1e6;
+    }
+    b->power_w = p->power_uw < 0 ? -1 : p->power_uw / 1e6;
+    if (b->power_w < 0 && (p->valid & (1u << POWER_PACK_CURRENT_NOW))) {
+        double ua = (double)p->raw[POWER_PACK_CURRENT_NOW];
+        double v = b->voltage_v > 0 ? b->voltage_v : ref_v;
+        if (v > 0) b->power_w = (ua < 0 ? -ua : ua) * v / 1e6;
+    }
+    if (b->energy_now_wh >= 0 && b->energy_full_wh > 0.01) {
+        double dp = (b->energy_now_wh / b->energy_full_wh) * 1000.0;
+        b->capacity_decipct = dp < 0 ? 0 : dp > 1000 ? 1000 : (int)(dp + 0.5);
+        b->capacity_pct = (b->capacity_decipct + 5) / 10;
+    } else if ((p->valid & (1u << POWER_PACK_CAPACITY)) && p->raw[POWER_PACK_CAPACITY] >= 0) {
+        long long cap = p->raw[POWER_PACK_CAPACITY] > 100 ? 100 : p->raw[POWER_PACK_CAPACITY];
+        b->capacity_pct = (int)cap;
+        b->capacity_decipct = (int)cap * 10;
+    }
+    (void)bat_probe_charge_behaviour(b, 0);
 }
 
 /* Refresh only the dynamic attributes of a live battery pack already discovered
@@ -607,12 +514,10 @@ static inline int bat_pack_present(const char *root, const char *name)
  * Returns 0, or -1 if the pack is no longer present. */
 static inline int bat_refresh_dynamic(struct bat_device *b, int64_t now_ts)
 {
-    const char *root = bat_supply_root();
-    char dir[512];
-    if (bat_path(dir, sizeof dir, "%s/%s", root, b->name) != 0 || access(dir, F_OK) != 0 ||
-        !bat_pack_present(root, b->name))
+    struct power_supply_pack p;
+    if (power_supply_sample(NULL, b->name, POWER_SCAN_PERIPHERALS | POWER_SCAN_RAW, &p) != 0)
         return -1;
-    bat_read_dynamic(root, b, now_ts);
+    bat_decode_dynamic(&p, b, now_ts);
     return 0;
 }
 
@@ -634,9 +539,9 @@ static inline void bat_infer_ac_from_packs(struct power_supply_ac *ac,
 /* Pack identity as sysfs reports it (vendor, model, serial), and its comparison. */
 static inline void bat_read_identity(const char *root, const char *name, struct bat_device *b)
 {
-    bat_read_line(root, name, "manufacturer", b->vendor, sizeof b->vendor);
-    bat_read_line(root, name, "model_name", b->model, sizeof b->model);
-    bat_read_line(root, name, "serial_number", b->serial, sizeof b->serial);
+    base_read_attr(root, name, "manufacturer", b->vendor, sizeof b->vendor);
+    base_read_attr(root, name, "model_name", b->model, sizeof b->model);
+    base_read_attr(root, name, "serial_number", b->serial, sizeof b->serial);
 }
 
 static inline int bat_same_identity(const struct bat_device *a, const struct bat_device *b)
@@ -644,77 +549,71 @@ static inline int bat_same_identity(const struct bat_device *a, const struct bat
     return !strcmp(a->vendor, b->vendor) && !strcmp(a->model, b->model) && !strcmp(a->serial, b->serial);
 }
 
-/* Scan live /sys/class/power_supply batteries; the system AC state and adapter
- * telemetry come from the shared reader (power_supply_scan_ac). */
+struct bat_live_scan {
+    const char *root;
+    struct bat_device *devs;
+    int count, max;
+    int64_t now_ts;
+};
+
+static inline void bat_scan_visit(const char *name, const struct power_supply_pack *p, void *arg)
+{
+    struct bat_live_scan *s = arg;
+    if (s->count >= s->max) return;
+    const char *root = s->root;
+    struct bat_device *b = &s->devs[s->count++];
+    bat_device_init(b);
+    snprintf(b->name, sizeof b->name, "%.47s", name);
+    b->is_peripheral = p->peripheral;
+    bat_read_identity(root, name, b);
+    base_read_attr(root, name, "technology", b->technology, sizeof b->technology);
+    if (b->technology[0] && strcasecmp(b->technology, "Unknown") == 0) b->technology[0] = '\0';
+
+    b->voltage_v = bat_pack_pos(p, POWER_PACK_VOLTAGE_NOW);
+    b->voltage_design_v = bat_pack_pos(p, POWER_PACK_VOLTAGE_MIN_DESIGN);
+    if (b->voltage_design_v < 0) b->voltage_design_v = bat_pack_pos(p, POWER_PACK_VOLTAGE_MAX_DESIGN);
+    double ref_v = b->voltage_design_v > 0 ? b->voltage_design_v : b->voltage_v;
+    b->energy_full_wh = bat_pack_pos(p, POWER_PACK_ENERGY_FULL);
+    b->energy_design_wh = bat_pack_pos(p, POWER_PACK_ENERGY_FULL_DESIGN);
+    double cfull = bat_pack_pos(p, POWER_PACK_CHARGE_FULL), cdes = bat_pack_pos(p, POWER_PACK_CHARGE_FULL_DESIGN);
+    if (b->energy_full_wh < 0 && ref_v > 0) {
+        if (cfull > 0) b->energy_full_wh = cfull * ref_v;
+        if (cdes > 0) b->energy_design_wh = cdes * ref_v;
+    }
+    b->health_pct = bat_health(b->energy_full_wh, b->energy_design_wh);
+    if (!(b->energy_full_wh > 0 && b->energy_design_wh > 0) && cfull > 0 && cdes > 0)
+        b->health_pct = bat_health(cfull, cdes);
+
+    bat_decode_dynamic(p, b, s->now_ts);
+
+    int ok = 0;
+    long long cyc = power_supply_read_ll(root, name, "cycle_count", &ok);
+    if (ok && cyc > 0 && cyc < 60000) b->cycles = (int)cyc;
+    long long t10 = power_supply_read_ll(root, name, "temp", &ok);
+    if (ok && t10 > -400 && t10 < 1200) b->temp_c = (double)t10 / 10.0;
+    struct power_supply_limits limits;
+    if (power_supply_read_limits(root, name, &limits) == 0) {
+        b->has_start_thresh = (limits.valid & POWER_LIMIT_START) != 0;
+        b->has_end_thresh = (limits.valid & POWER_LIMIT_END) != 0;
+        b->start_thresh = limits.start_pct;
+        b->end_thresh = limits.end_pct;
+    }
+    bat_compute_pack_id(b);
+}
+
+/* Scan live /sys/class/power_supply batteries and system AC in one pass. */
 static inline int bat_scan_live(struct bat_device *devs, int max, struct power_supply_ac *ac)
 {
-    const char *root = bat_supply_root();
-    if (ac) (void)power_supply_scan_ac(root, ac, 1);
-    DIR *d = opendir(root);
-    if (!d) return 0;
-    int count = 0;
-    int64_t now_ts = bat_now_ts();
-    struct dirent *e;
-    while (count < max && (e = readdir(d)) != NULL) {
-        const char *name = e->d_name;
-        char type[32] = "", scope[32] = "";
-        if (!power_supply_safe_name(name) || bat_read_line(root, name, "type", type, sizeof type) != 0 ||
-            strcmp(type, "Battery") != 0 || !bat_pack_present(root, name))
-            continue;
-        struct bat_device *b = &devs[count];
-        bat_device_init(b);
-        snprintf(b->name, sizeof b->name, "%.47s", name);
-        b->is_peripheral = bat_read_line(root, name, "scope", scope, sizeof scope) == 0 && strcmp(scope, "Device") == 0;
-        bat_read_identity(root, name, b);
-        bat_read_line(root, name, "technology", b->technology, sizeof b->technology);
-        if (b->technology[0] && strcasecmp(b->technology, "Unknown") == 0) b->technology[0] = '\0';
-
-        b->voltage_v = bat_read_micro(root, name, "voltage_now", 1);
-        b->voltage_design_v = bat_read_micro(root, name, "voltage_min_design", 1);
-        if (b->voltage_design_v < 0) b->voltage_design_v = bat_read_micro(root, name, "voltage_max_design", 1);
-        double ref_v = b->voltage_design_v > 0 ? b->voltage_design_v : b->voltage_v;
-        b->energy_full_wh = bat_read_micro(root, name, "energy_full", 1);
-        b->energy_design_wh = bat_read_micro(root, name, "energy_full_design", 1);
-        if (b->energy_full_wh < 0 && ref_v > 0) { /* charge_* at the reference voltage */
-            double cfull = bat_read_micro(root, name, "charge_full", 1);
-            double cdes = bat_read_micro(root, name, "charge_full_design", 1);
-            if (cfull > 0) b->energy_full_wh = cfull * ref_v;
-            if (cdes > 0) b->energy_design_wh = cdes * ref_v;
-        }
-        b->health_pct = bat_health(b->energy_full_wh, b->energy_design_wh);
-        if (!(b->energy_full_wh > 0 && b->energy_design_wh > 0)) {
-            int cfok = 0, cdok = 0;
-            long long cfull = power_supply_read_ll(root, name, "charge_full", &cfok);
-            long long cdes = power_supply_read_ll(root, name, "charge_full_design", &cdok);
-            if (cfok && cdok && cfull > 0 && cdes > 0) b->health_pct = bat_health((double)cfull, (double)cdes);
-        }
-
-        bat_read_dynamic(root, b, now_ts);
-
-        int ok = 0;
-        long long cyc = power_supply_read_ll(root, name, "cycle_count", &ok);
-        if (ok && cyc > 0 && cyc < 60000) b->cycles = (int)cyc;
-        long long t10 = power_supply_read_ll(root, name, "temp", &ok);
-        if (ok && t10 > -400 && t10 < 1200) b->temp_c = (double)t10 / 10.0;
-        long long sv = power_supply_read_ll(root, name, "charge_control_start_threshold", &ok);
-        if (ok && sv >= 0 && sv <= 100) {
-            b->has_start_thresh = 1;
-            b->start_thresh = (int)sv;
-            snprintf(b->start_attr, sizeof b->start_attr, "charge_control_start_threshold");
-        }
-        long long ev = power_supply_read_ll(root, name, "charge_control_end_threshold", &ok);
-        if (ok && ev > 0 && ev <= 100) {
-            b->has_end_thresh = 1;
-            b->end_thresh = (int)ev;
-            snprintf(b->end_attr, sizeof b->end_attr, "charge_control_end_threshold");
-        }
-        bat_compute_pack_id(b);
-        count++;
-    }
-    closedir(d);
-    if (count > 1) qsort(devs, (size_t)count, sizeof devs[0], bat_cmp_devices);
-    bat_infer_ac_from_packs(ac, devs, count);
-    return count;
+    struct power_supply_snapshot snap;
+    struct bat_live_scan s = { power_supply_root(), devs, 0, max, bat_now_ts() };
+    unsigned flags = POWER_SCAN_PACKS | POWER_SCAN_PERIPHERALS | POWER_SCAN_RAW | POWER_SCAN_DESIGN |
+                     (ac ? POWER_SCAN_AC_TELEMETRY : 0u);
+    int rc = power_supply_snapshot(s.root, flags, &snap, bat_scan_visit, &s);
+    if (ac) *ac = snap.ac;
+    if (rc < 0) return 0;
+    if (s.count > 1) qsort(devs, (size_t)s.count, sizeof devs[0], bat_cmp_devices);
+    bat_infer_ac_from_packs(ac, devs, s.count);
+    return s.count;
 }
 
 /* --- Persistent Pack Metadata (.meta) for Removable Pack Tracking --- */
@@ -994,11 +893,9 @@ static inline void bat_sample_from_device(const struct bat_device *b, int ac_onl
     out->ac_verified = 0;
 }
 
-/* Curves need chronological samples; charging needs the actual append order
- * so clock reversals cannot disappear. */
-static inline int bat_load_samples(const char *pack_id, const char *slot_fallback,
-                                   int64_t since_ts, struct bat_sample *out, int max,
-                                   int append_order)
+/* Curves need chronological samples: skip rows backdated by a clock reversal. */
+static inline int bat_load_history(const char *pack_id, const char *slot_fallback,
+                                   int64_t since_ts, struct bat_sample *out, int max)
 {
     if (!bat_safe_name(pack_id) || max <= 0) return 0;
     char path[560], line[256];
@@ -1013,11 +910,6 @@ static inline int bat_load_samples(const char *pack_id, const char *slot_fallbac
     while (fgets(line, sizeof line, f)) {
         struct bat_sample s;
         if (bat_parse_sample_line(line, &s) != 0) continue;
-        if (append_order && s.ts < since_ts) {
-            /* A backdated observation invalidates any eligible earlier rows. */
-            count = 0;
-            continue;
-        }
         if (s.ts < since_ts) {
             prev = s;
             has_prev = 1;
@@ -1027,7 +919,7 @@ static inline int bat_load_samples(const char *pack_id, const char *slot_fallbac
             out[count++] = prev;
             has_prev = 0;
         }
-        if (!append_order && count > 0 && s.ts < out[count - 1].ts) continue;
+        if (count > 0 && s.ts < out[count - 1].ts) continue;
         if (count == max) {
             memmove(out, out + 1, (size_t)(max - 1) * sizeof out[0]);
             count = max - 1;
@@ -1035,15 +927,8 @@ static inline int bat_load_samples(const char *pack_id, const char *slot_fallbac
         out[count++] = s;
     }
     if (count == 0 && has_prev && prev.state == 'R') out[count++] = prev;
-    if (append_order && ferror(f)) count = 0;
     fclose(f);
     return count;
-}
-
-static inline int bat_load_history(const char *pack_id, const char *slot_fallback,
-                                   int64_t since_ts, struct bat_sample *out, int max)
-{
-    return bat_load_samples(pack_id, slot_fallback, since_ts, out, max, 0);
 }
 
 #endif

@@ -22,13 +22,17 @@ note() {
     [ "$1" != FAIL ] || fails=$((fails + 1))
 }
 
-python3 -m py_compile "$src/link/locachy_sys.py" "$src/link/locachy_storage.py" "$src/link/locachy-storage" "$src/link/locachy-compute"
-note PASS "syntax: locachy_sys.py, locachy_storage.py, locachy-storage, locachy-compute compile cleanly"
+python3 -I -B -c 'import ast, sys
+for path in sys.argv[1:]:
+    ast.parse(open(path, encoding="utf-8").read(), path)' \
+    "$src/link/locachy_sys.py" "$src/link/locachy_storage.py" "$src/link/locachy-storage" "$src/link/locachy-compute"
+note PASS "syntax: locachy_sys.py, locachy_storage.py, locachy-storage, locachy-compute parse cleanly"
 
 cat >"$out/driver.py" <<'PYEOF'
 import contextlib
 import errno
 import fcntl
+from functools import partial
 import importlib.util
 import io
 import json
@@ -39,6 +43,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 from unittest.mock import ANY, Mock, call, patch
 
 OUT = Path(sys.argv[1])
@@ -80,6 +85,31 @@ def expect_error(name, fn, substr=""):
         return
     check(name, False, "expected StorageError, succeeded instead")
 
+
+manifest = OUT / "owned-volumes.json"
+manifest.unlink(missing_ok=True)
+owned = [sys.executable, CLI, "owned-uuids", "--manifest", str(manifest)]
+res = subprocess.run(owned, capture_output=True, text=True, timeout=5)
+check("owned-uuids: missing manifest is empty", res.returncode == 0 and res.stdout == "", res.stderr)
+manifest.write_text(json.dumps({"schema": 1, "volumes": [{
+    "name": "archive", "role": "data", "topology": "single", "fs": "ext4", "encrypt": "luks",
+    "auto_mount": False, "fs_uuid": "CCCC-0003",
+    "members": [{"part_uuid": "AAAA-0001", "luks_uuid": "BBBB-0002", "mapper": "locachy-vol-archive-1"}],
+}]}))
+res = subprocess.run(owned, capture_output=True, text=True, timeout=5)
+check("owned-uuids: all three identifiers, one per line, even with auto_mount=false",
+      res.returncode == 0 and res.stdout == "aaaa-0001\nbbbb-0002\ncccc-0003\n", res.stderr)
+for message, payload in (
+    ("duplicate key", '{"schema":1,"volumes":[{}],"volumes":[]}'),
+    ("must be a list", '{"schema":1,"volumes":{}}'),
+    ("invalid fs_uuid", '{"schema":1,"volumes":[{"name":"v","role":"data","topology":"single",'
+                        '"fs":"ext4","fs_uuid":1234,"members":[{}]}]}'),
+    ("exceeds", " " * (st.VOLUMES_MAX_BYTES + 1)),
+):
+    manifest.write_text(payload)
+    res = subprocess.run(owned, capture_output=True, text=True, timeout=5)
+    check(f"owned-uuids: {message} is reported without partial output",
+          res.returncode != 0 and res.stdout == "" and message in res.stderr, res.stderr)
 
 subid_file = OUT / "subid-fixture"
 subid_file.write_text("\n#ignored:1:2\noperator:100000:10\n1234:200000:20\n"
@@ -333,6 +363,68 @@ expect_error("install-spec: rejects unknown key",
              lambda: st.parse_install_spec("name=x,mode=format,dev=/dev/nvme1n1,bogus=1"), "unknown key")
 expect_error("install-spec: rejects raid10 with only 2 devices",
              lambda: st.parse_install_spec("name=x,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1,raid=raid10"), "at least 4")
+
+volume_spec = st.parse_volume_spec("name=data,mode=format,dev=/dev/vdb,compute_storage=1,auto_mount=no,"
+                                   "mount_options=noatime,reserve_tail_mib=1024", encrypt_root=True)
+check("volume spec resolves root encryption and retains installer and storage fields",
+      volume_spec["encrypt"] == "auto" and volume_spec["effective_encrypt"] == "luks"
+      and volume_spec["compute_storage"] and not volume_spec["auto_mount"]
+      and volume_spec["mount_options"] == "noatime" and volume_spec["reserve_tail_mib"] == 1024)
+expect_error("volume spec rejects duplicate array devices",
+             lambda: st.parse_volume_spec("name=a,mode=array,devs=/dev/vdb+/dev/vdb"), "duplicate device")
+expect_error("volume spec prevents filesystem changes on attach",
+             lambda: st.parse_volume_spec("name=a,mode=attach,dev=/dev/vdb1,fs=ext4"), "preserves")
+
+# Use the real volume lock and config publication but double destructive disk I/O.
+fixture_root = OUT / "create-fixture"
+volume_lock_file = fixture_root / "etc/locachy/.volumes.json.lock"
+first = dict(path="/dev/vdb", size=8 * 1024**3, fstype="ext4", uuid="aaaaaaaa-0000-0000-0000-000000000001")
+second = dict(path="/dev/vdc", size=8 * 1024**3)
+fs_id = "bbbbbbbb-0000-0000-0000-000000000001"
+
+def partition(disk, label, *_plan):
+    if shared_lock_available(volume_lock_file):
+        raise AssertionError("partitioning ran outside the volume lock")
+    return disk + "1", "cccccccc-0000-0000-0000-00000000000" + ("1" if disk == first["path"] else "2")
+
+with patch.object(st, "_ensure_safe_target_disks") as safe, \
+     patch.object(st, "_partition_single_gpt", side_effect=partition) as gpt, \
+     patch.object(st, "_run") as cmd, patch.object(st, "_format_luks_member", return_value="") as luks, \
+     patch.object(st, "_blkid_value", return_value=fs_id), patch.object(st, "_chown_fresh_filesystem") as chown, \
+     patch.object(st, "_close_luks_member") as close, patch.object(st, "save_config", wraps=st.save_config) as save:
+    opts = dict(blockdevices=[], root=fixture_root, role="shared", no_mount=True)
+    safe.return_value = ([first], [])
+    attach = st.create_volume(name="attach-fixture", mode="attach", devs=[first["path"]], **opts)
+    check("volume attach publishes the existing filesystem without partitioning or formatting",
+          attach["fs_uuid"] == first["uuid"] and not gpt.called and not cmd.called and not chown.called
+          and save.call_count == 1)
+    single = st.create_volume(name="single-fixture", mode="format", devs=[first["path"]], encrypt="luks", **opts)
+    check("single-format uses the unsuffixed GPT/LUKS labels and publishes once",
+          single["encrypt"] == "luks" and gpt.call_args.args[1] == "locachy-single-fixture"
+          and luks.call_args.kwargs["label"] == "locachy-vol-single-fixture"
+          and cmd.call_args.args[0][0] == "mkfs.ext4" and save.call_count == 2)
+    safe.return_value = ([first, second], [])
+    array = st.create_volume(name="array-fixture", mode="array", devs=[first["path"], second["path"]],
+                             encrypt="luks", **opts)
+    check("array formats indexed members and publishes once",
+          array["topology"] == "btrfs-array" and len(array["members"]) == 2 and save.call_count == 3
+          and [call.args[1] for call in gpt.call_args_list[-2:]] == ["locachy-array-fixture-0", "locachy-array-fixture-1"]
+          and [call.kwargs["label"] for call in luks.call_args_list[-2:]] ==
+          ["locachy-vol-array-fixture-0", "locachy-vol-array-fixture-1"])
+    close.reset_mock()
+    cmd.side_effect = st.StorageError("fixture mkfs failure")
+    expect_error("array failure is surfaced without publishing", lambda: st.create_volume(
+        name="failed-array", mode="array", devs=[first["path"], second["path"]], encrypt="luks", **opts), "mkfs failure")
+    check("array failure closes opened mappers in member order",
+          close.call_args_list == [call("locachy-vol-failed-array-0"), call("locachy-vol-failed-array-1")]
+          and save.call_count == 3)
+    cmd.side_effect = None
+    safe.return_value = ([first], [])
+    close.side_effect = st.StorageError("fixture mapper busy")
+    expect_error("post-publish mapper close failure says the volume remains registered", lambda: st.create_volume(
+        name="busy-mapper", mode="format", devs=[first["path"]], encrypt="luks", **opts), "is registered")
+    check("post-publish failure preserves the registered volume",
+          st.get_volume("busy-mapper", root=fixture_root) is not None and save.call_count == 4)
 
 # 4. --root target creation + keyfile permissions (0700 dir / 0600 keyfile) + CLI status/list-disks/set-role/set-compute-storage/remove
 fixture_file = OUT / "lsblk.json"
@@ -756,7 +848,7 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
               mount_syscall.call_args_list == podman_mount_calls
               and umount_syscall.call_args_list == [call(str(podman_dir), st.UMOUNT_NOFOLLOW)])
 
-# Exercise the volume lifecycle against the same mount table with all side effects mocked.
+# Exercise the volume lifecycle against the same mount table with real locks and mocked mount operations.
 volume_ops = Mock()
 volume_cmd = ["mount", "-t", "ext4", "-o", "noatime,nosuid,nodev", "/dev/fixture", str(podman_volume)]
 volume_private = call.mount(None, str(podman_volume), None, st.MS_PRIVATE, None)
@@ -766,43 +858,56 @@ compute_run = OUT / "unmount-compute-run"
 compute_run.mkdir()
 compute_cgroups = OUT / "unmount-compute-cgroups"
 migration_lock = compute_run / "migrate.lock"
-with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORAGE_MOUNTINFO=str(podman_mi),
+volume_file = OUT / "unmount-volumes.json"
+volume_lock = volume_file.with_name(f".{volume_file.name}.lock")
+volume_lock.touch()
+with patch.dict(os.environ, LOCACHY_VOLUMES_FILE=str(volume_file),
+                LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORAGE_MOUNTINFO=str(podman_mi),
                 LOCACHY_COMPUTE_RUN=str(compute_run), LOCACHY_COMPUTE_CGROUP=str(compute_cgroups)), \
-     patch.object(st, "get_volume", return_value={"role": "shared", "encrypt": "none", "topology": "single", "fs": "ext4"}), \
+     patch.object(st, "get_volume", return_value={"role": "shared", "encrypt": "none", "topology": "single", "fs": "ext4"}) as get_volume, \
      patch.object(st, "resolve_volume_members", return_value=[{"present": True, "device_path": "/dev/fixture"}]), \
-     patch.object(st.os, "geteuid", return_value=0), patch.object(st, "_primary_user_uid_gid", return_value=(podman_uid, 0)), \
+     patch.object(st, "_primary_user_uid_gid", return_value=(podman_uid, 0)), \
      patch.object(st, "read_rc_value", return_value="pool") as compute_setting, \
      patch.object(st, "_run", volume_ops.run), patch.object(st, "_syscall_mount", volume_ops.mount), \
      patch.object(st, "project_to_drives", volume_ops.project), patch.object(st, "ensure_podman_suid_mount", volume_ops.ensure), \
-     patch.object(st, "_syscall_umount2", volume_ops.umount), patch.object(st, "unproject_from_drives", volume_ops.unproject), \
-     patch.object(st, "_lock_volumes", volume_ops.lock), patch.object(st, "_unlock_fd", volume_ops.unlock):
+     patch.object(st, "_syscall_umount2", volume_ops.umount), patch.object(st, "unproject_from_drives", volume_ops.unproject):
     volume_ops.project.return_value = podman_volume
-    volume_ops.lock.return_value = 55
-    podman_mi.write_text("", encoding="utf-8")
-    fresh = st.mount_volume("pool")
-    check("Volume mount: makes a fresh mount private before projection and Podman setup",
-          fresh["already_mounted"] is False
-          and volume_ops.mock_calls == [call.run(volume_cmd, check=True, timeout=60),
-                                        volume_private, volume_projection, volume_ensure]
-          and compute_setting.call_args_list == [call("compute_storage")])
+    with patch.object(st.os, "geteuid", return_value=0):  # Simulate root only for mount, not for lock ownership checks.
+        podman_mi.write_text("", encoding="utf-8")
+        fresh = st.mount_volume("pool")
+        check("Volume mount: makes a fresh mount private before projection and Podman setup",
+              fresh["already_mounted"] is False
+              and volume_ops.mock_calls == [call.run(volume_cmd, check=True, timeout=60),
+                                            volume_private, volume_projection, volume_ensure]
+              and compute_setting.call_args_list == [call("compute_storage")])
 
-    podman_mi.write_text(podman_parent_mi, encoding="utf-8")
-    volume_ops.reset_mock()
-    volume_ops.ensure.side_effect = st.StorageError("cannot clear nosuid")
-    with contextlib.redirect_stderr(io.StringIO()) as log:
-        existing = st.mount_volume("pool")
-    check("Volume mount: already mounted still prepares Podman and reports failure as a warning",
-          existing["already_mounted"] is True and volume_ops.mock_calls == [volume_projection, volume_ensure]
-          and "warning:" in log.getvalue() and "cannot clear nosuid" in log.getvalue())
+        podman_mi.write_text(podman_parent_mi, encoding="utf-8")
+        volume_ops.reset_mock()
+        volume_ops.ensure.side_effect = st.StorageError("cannot clear nosuid")
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            existing = st.mount_volume("pool")
+        check("Volume mount: already mounted still prepares Podman and reports failure as a warning",
+              existing["already_mounted"] is True and volume_ops.mock_calls == [volume_projection, volume_ensure]
+              and "warning:" in log.getvalue() and "cannot clear nosuid" in log.getvalue())
 
-    volume_ops.reset_mock()
-    compute_setting.return_value = "other"
-    st.mount_volume("pool")
-    check("Volume mount: no Podman setup on an inactive storage volume", volume_ops.mock_calls == [volume_projection])
+        volume_ops.reset_mock()
+        compute_setting.return_value = "other"
+        st.mount_volume("pool")
+        check("Volume mount: no Podman setup on an inactive storage volume", volume_ops.mock_calls == [volume_projection])
 
     volume_unmount = call.run(["umount", str(podman_volume)], check=True, timeout=60)
     podman_unmount = call.umount(str(podman_dir), st.UMOUNT_NOFOLLOW)
-    locked = call.lock(st.volumes_file_path())
+    volume = get_volume.return_value
+
+    def require_volume_lock():
+        if shared_lock_available(volume_lock):
+            raise AssertionError("a competing volume operation could acquire the lock")
+
+    def get_locked_volume(_name):
+        require_volume_lock()
+        return volume
+
+    get_volume.side_effect = get_locked_volume
     podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
     volume_ops.reset_mock()
     with migration_lock.open("a+") as held:
@@ -810,7 +915,7 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
         expect_error("Volume unmount: refuses while a compute start holds the shared lock",
                      lambda: st.umount_volume("pool"), "compute operations are in progress; retry unmount when they finish")
         check("Volume unmount: blocked by a shared holder leaves the volume untouched and releases the volume lock",
-              volume_ops.mock_calls == [locked, call.unlock(55)])
+              not volume_ops.mock_calls and shared_lock_available(volume_lock))
 
     env_group = compute_cgroups / "env-fixture"
     env_group.mkdir(parents=True)
@@ -820,12 +925,21 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
     expect_error("Volume unmount: refuses active workloads on the mounted Podman store, even if rc.conf differs",
                  lambda: st.umount_volume("pool"), "backs active compute workloads")
     check("Volume unmount: active workloads leave the volume untouched and release the volume lock",
-          volume_ops.mock_calls == [locked, call.unlock(55)])
+          not volume_ops.mock_calls and shared_lock_available(volume_lock) and shared_lock_available(migration_lock))
     podman_mi.write_text(podman_parent_mi, encoding="utf-8")
     compute_setting.return_value = "pool"
     expect_error("Volume unmount: refuses active workloads on the configured compute store without a Podman bind",
                  lambda: st.umount_volume("pool"), "backs active compute workloads")
+    lsys = st.lsys
+    check("cgroup wait times out while the subtree is populated",
+          not lsys.cgroup_wait_empty(env_group, deadline=time.monotonic() + 0.01))
     populated.write_text("populated 0\n", encoding="utf-8")
+    check("cgroup wait sees an empty group and permits only explicitly absent groups",
+          lsys.cgroup_wait_empty(env_group, deadline=time.monotonic())
+          and lsys.cgroup_wait_empty(env_group / "removed", deadline=time.monotonic(), missing="gone"))
+    with patch.object(lsys, "_read_cgroup_events", side_effect=PermissionError(errno.EACCES, "denied")):
+        expect_error("cgroup permission errors do not permit unmount", lambda: st.umount_volume("pool"),
+                     "cannot check for active compute workloads")
     for proc_path in (compute_cgroups / "vm-fixture/cgroup.procs", env_group / "podman/libpod-fixture/cgroup.procs"):
         proc_path.parent.mkdir(parents=True)
         proc_path.write_text("12345\n", encoding="utf-8")
@@ -835,36 +949,46 @@ with patch.dict(os.environ, LOCACHY_STORAGE_ROOT=str(podman_root), LOCACHY_STORA
     populated.write_text("populated 1\n", encoding="utf-8")
     podman_mi.write_text(podman_parent_mi + podman_suid_mi, encoding="utf-8")
     volume_ops.reset_mock()
+    unmount_calls = [podman_unmount, call.unproject("pool"), volume_unmount]
+
+    def check_unmount_locks(*args, maintenance=True, **kwargs):
+        require_volume_lock()
+        if maintenance and shared_lock_available(migration_lock):
+            raise AssertionError("a compute start could acquire the maintenance lock before unmount finished")
+
+    for op in (volume_ops.umount, volume_ops.unproject, volume_ops.run):
+        op.side_effect = partial(check_unmount_locks, maintenance=False)
     with patch.object(st, "load_config", return_value={"volumes": [{"name": "pool"}]}):
         check("Volume unmount: shutdown skips the interactive workload check",
               st.umount_all() == {"unmounted": ["pool"], "errors": {}}
-              and volume_ops.mock_calls == [locked, podman_unmount, call.unproject("pool"), volume_unmount, call.unlock(55)])
+              and volume_ops.mock_calls == unmount_calls and shared_lock_available(volume_lock))
     populated.unlink()
     volume_ops.reset_mock()
 
-    def check_maintenance_lock(*args, **kwargs):
-        if shared_lock_available(migration_lock):
-            raise AssertionError("a compute start could acquire the maintenance lock before unmount finished")
-
     def check_active_under_lock():
-        check_maintenance_lock()
+        check_unmount_locks()
         return workloads_active()
 
-    volume_ops.umount.side_effect = check_maintenance_lock
-    volume_ops.run.side_effect = check_maintenance_lock
+    for op in (volume_ops.umount, volume_ops.unproject, volume_ops.run):
+        op.side_effect = check_unmount_locks
     workloads_active = st._compute_workloads_active
     with patch.object(st, "_compute_workloads_active", side_effect=check_active_under_lock) as active_check:
         check("Volume unmount: checks workloads and unmounts Podman before the volume under both locks",
               st.umount_volume("pool")["unmounted"] is True
-              and active_check.call_count == 1
-              and volume_ops.mock_calls == [locked, podman_unmount, call.unproject("pool"), volume_unmount, call.unlock(55)])
-    check("Volume unmount: a compute start can acquire the shared lock after unmount completes",
-          shared_lock_available(migration_lock))
+              and active_check.call_count == 1 and volume_ops.mock_calls == unmount_calls)
+    check("Volume unmount: both locks can be acquired after unmount completes",
+          shared_lock_available(volume_lock) and shared_lock_available(migration_lock))
     volume_ops.reset_mock()
-    volume_ops.umount.side_effect = st.StorageError("Device or resource busy")
+
+    def busy_podman(*args):
+        check_unmount_locks()
+        raise st.StorageError("Device or resource busy")
+
+    volume_ops.umount.side_effect = busy_podman
     expect_error("Volume unmount: reports a busy Podman mount", lambda: st.umount_volume("pool"), "resource busy")
-    check("Volume unmount: a busy Podman mount leaves the volume and projection alone, and releases the lock",
-          volume_ops.mock_calls == [locked, podman_unmount, call.unlock(55)] and shared_lock_available(migration_lock))
+    check("Volume unmount: a busy Podman mount leaves the volume and projection alone, and releases both locks",
+          volume_ops.mock_calls == [podman_unmount]
+          and shared_lock_available(volume_lock) and shared_lock_available(migration_lock))
 
 # 5. Real mkfs.ext4 and mkfs.btrfs -d raid1 -m raid1 on sparse image files
 if shutil.which("mkfs.ext4"):

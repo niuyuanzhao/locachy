@@ -12,20 +12,8 @@
 #include <unistd.h>
 #include <gio/gio.h>
 
+#include "file-io.h"
 #include "files-cloud.h"
-
-static int write_all(const void *data, size_t size)
-{
-    const char *p = data;
-    while (size) {
-        ssize_t n = write(STDOUT_FILENO, p, size);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        p += n;
-        size -= (size_t)n;
-    }
-    return 0;
-}
 
 int main(int argc, char **argv)
 {
@@ -63,7 +51,7 @@ int main(int argc, char **argv)
         gchar *type = row.dir ? NULL : g_content_type_guess(entry->d_name, NULL, 0, NULL);
         snprintf(row.type, sizeof row.type, "%s", row.dir ? "inode/directory" : type ? type : "application/octet-stream");
         g_free(type);
-        if (write_all(&row, sizeof row) < 0) {
+        if (base_write_all(STDOUT_FILENO, &row, sizeof row, 0) < 0) {
             failed = 1;
             break;
         }

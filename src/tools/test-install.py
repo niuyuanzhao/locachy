@@ -119,7 +119,7 @@ class Install(unittest.TestCase):
 
     def test_resume_never_replaces_an_explicit_empty_catalog_with_the_medium(self):
         args = self.args("--disk", "/dev/vdb")
-        record = i.write_resume_record("a" * 32, "", i.safe_arguments(args), args, phase="preflight")
+        record = i.write_resume_record("a" * 32, "", i.installation_argv(args, phase="preflight"), args, phase="preflight")
         self.assertIsNone(record["apps_catalog_path"])
         self.assertIsNone(record["apps_catalog_digest"])
         bundled = self.make_catalog({"medium-app": 'package="hello"\ncommand="/usr/bin/hello"\n'})
@@ -132,7 +132,7 @@ class Install(unittest.TestCase):
     def test_resume_rejects_a_changed_catalog_before_key_check(self):
         self.make_catalog({"demo": 'package="hello"\ncommand="/usr/bin/hello"\n'})
         args = self.args("--disk", "/dev/vdb")
-        record = i.write_resume_record("a" * 32, "", i.safe_arguments(args), args, phase="preflight")
+        record = i.write_resume_record("a" * 32, "", i.installation_argv(args, phase="preflight"), args, phase="preflight")
         (Path(record["apps_catalog_path"]) / "demo.conf").write_text('package="fish"\ncommand="/usr/bin/fish"\n')
         with mock.patch.object(sys, "argv", ["locachy-install", "--resume"]), \
              mock.patch.object(i.os, "geteuid", return_value=0), \
@@ -171,7 +171,8 @@ with backend.installation_lock(private=True) as inherited:
         args = self.args("--root", str(self.root), "--esp", str(self.esp))
         install_id = "a" * 32
         i.INSTALL_STATE.write_text(self.root / ".locachy-installer/install-id", install_id + "\n")
-        i.write_resume_record(install_id, self.root, i.safe_arguments(args), args,
+        argv = i.installation_argv(args, phase="target", root=self.root, esp=self.esp)
+        i.write_resume_record(install_id, self.root, argv, args,
                               mounts=i.target_identities(self.root_fs, self.esp_fs))
         self.uuids[self.esp_fs["source"]] = "different-esp-uuid"
         with mock.patch.object(sys, "argv", ["locachy-install", "--resume"]), \
@@ -195,7 +196,7 @@ with backend.installation_lock(private=True) as inherited:
         partition.assert_not_called()
         run.assert_not_called()
         args = self.args("--disk=/dev/vdb")
-        i.write_resume_record("a" * 32, "", i.safe_arguments(args), args, phase="preflight")
+        i.write_resume_record("a" * 32, "", i.installation_argv(args, phase="preflight"), args, phase="preflight")
         key = "A" * 40
         with mock.patch.object(sys, "argv", ["locachy-install", "--trust-key", key]), \
              mock.patch.object(i.os, "geteuid", return_value=0), mock.patch.object(i, "resumed_target") as target, \
@@ -203,6 +204,22 @@ with backend.installation_lock(private=True) as inherited:
             self.assertEqual(i.main(), 0)
         target.assert_not_called()
         trust.assert_called_once_with([key], None)
+
+    def test_resume_arguments_project_choices_for_each_phase(self):
+        parser = i.make_parser()
+        args = parser.parse_args(["--disk=/dev/vdb", "--format-root=/dev/vdb2", "--format-swap=/dev/vdb3",
+                                  "--format-esp=/dev/vdb1", "--swap-gib=16", "--language=zh_CN.UTF-8",
+                                  "--no-ime", "--hibernate-after=0", "--no-copy-network", "--resume",
+                                  "--password-file=/secrets/user", "--luks-passphrase-file=/secrets/luks"])
+        preflight = parser.parse_args(i.installation_argv(args, phase="preflight"))
+        target = parser.parse_args(i.installation_argv(args, phase="target", root=self.root, esp=self.esp))
+        self.assertEqual((preflight.disk, preflight.swap_gib, preflight.ime), ("/dev/vdb", 16, "auto"))
+        self.assertEqual((target.root, target.esp, target.ime), (str(self.root), str(self.esp), "off"))
+        self.assertEqual((target.disk, target.format_root, target.format_esp, target.format_swap), (None,) * 4)
+        for saved in (preflight, target):
+            self.assertEqual((saved.password_file, saved.luks_passphrase_file), (None, None))
+            self.assertEqual((saved.no_ime, saved.copy_network, saved.hibernate_after), (True, False, 0))
+            self.assertFalse(saved.resume)  # only the live worker gets the internal --resume flag
 
     def test_target_resume_record_cannot_smuggle_partition_or_format_options(self):
         args = self.args("--root=" + str(self.root), "--esp=" + str(self.esp))
@@ -217,7 +234,7 @@ with backend.installation_lock(private=True) as inherited:
 
     def test_partitioning_resume_refuses_to_repeat_after_formatter_interruption(self):
         args = self.args("--disk=/dev/vdb", "--yes")
-        i.write_resume_record("a" * 32, "", i.safe_arguments(args), args, phase="partitioning")
+        i.write_resume_record("a" * 32, "", i.installation_argv(args, phase="partitioning"), args, phase="partitioning")
         with mock.patch.object(sys, "argv", ["locachy-install", "--resume"]), \
              mock.patch.object(i.os, "geteuid", return_value=0), \
              mock.patch.object(i, "prepare_partitions") as partition, \
@@ -540,7 +557,7 @@ with backend.installation_lock(private=True) as inherited:
         self.assertEqual([p for p in i.MODULES["howdy"]["packages"] if p != "python-dlib"], face)
         settings = (SOURCE / "progs/settings.c").read_text(encoding="utf-8")
         self.assertIn('#define MODULES_JSON_PATH "/usr/local/share/locachy/modules.json"', settings)
-        self.assertIn('module_id_complete("howdy")', settings)
+        self.assertIn('module_complete(module_find("howdy"))', settings)
         for package in face:
             self.assertNotIn(f'"{package}', settings)
         pam = (SOURCE / "link/pam.d/locachy-lock-face").read_text(encoding="utf-8")
@@ -869,7 +886,7 @@ with backend.installation_lock(private=True) as inherited:
             seen.append(command)
             return subprocess.CompletedProcess(command, 0, report, "")
         with mock.patch.object(i.shutil, "which", lambda name: "/usr/bin/" + name), \
-                mock.patch.object(i.subprocess, "run", fwupdmgr):
+                mock.patch.object(i.lsys, "capture_command", fwupdmgr):
             self.assertEqual(i.host_security(), {"id": "HSI:1 (v2.0.16)", "checks": [
                 "\u2714 BIOS firmware updates:     Enabled", "\u2718 Secure Boot:                Disabled"]})
         self.assertEqual(seen, [["fwupdmgr", "security", "--no-unreported-check", "--no-security-fix",
@@ -1068,7 +1085,8 @@ with backend.installation_lock(private=True) as inherited:
         catalog = self.root / i.APPS_CATALOG
         self.assertEqual(sorted(i.APPS.read_catalog(str(catalog))), ["firefox", "qq"])
         self.assertEqual(i.APPS.read_meta(str(catalog))["commit"], "c" * 40)
-        self.assertIn(f'apps_repo="{self.APPS_URL}"\napps_branch="next"\n', rc)
+        configured = i.config_helper().parse_conf_text(rc)
+        self.assertEqual((configured["apps_repo"], configured["apps_branch"]), (self.APPS_URL, "next"))
 
         # Minimal install: zero optional features or containers adds nothing beyond core base.
         min_root = self.root.parent / "min-target"
@@ -1202,9 +1220,9 @@ with backend.installation_lock(private=True) as inherited:
                 (["--disk", "/dev/nvme0n1", "--extra-volume", "name=sw,mode=attach,dev=/dev/nvme1n1p3,role=shared"],
                  "swap or EFI"),
                 (["--disk", "/dev/nvme0n1", "--extra-volume", "name=pool,mode=array,devs=/dev/nvme1n1,raid=raid1,role=compute"],
-                 "at least 2 disks"),
+                 "at least 2 member disks"),
                 (["--disk", "/dev/nvme0n1", "--extra-volume", "name=pool,mode=array,devs=/dev/nvme1n1+/dev/nvme2n1+/dev/nvme3n1,raid=raid10,role=compute"],
-                 "at least 4 disks"),
+                 "at least 4 member disks"),
                 (["--disk", "/dev/nvme0n1", "--extra-volume", "name=data,mode=format,dev=/dev/nvme1n1,fs=ext4,role=data,compute_storage=1"],
                  "compute_storage=1 requires role"),
                 (["--disk", "/dev/nvme0n1",
@@ -1366,10 +1384,9 @@ with backend.installation_lock(private=True) as inherited:
         install_once()
         self.assertEqual([c for c in calls if any("locachy-storage" in str(x) for x in c)], [])
 
-        # Also verify safe_arguments preserves repeatable --extra-volume entries.
-        safe = i.safe_arguments(args)
-        self.assertEqual(safe.count("--extra-volume"), 2)
-        self.assertIn("name=archive,mode=attach,dev=/dev/nvme1n1p1,role=data", safe)
+        # Repeatable --extra-volume entries retain their order and values.
+        safe = i.installation_argv(args, phase="target", root=self.root, esp=self.esp)
+        self.assertEqual(i.make_parser().parse_args(safe).extra_volume, args.extra_volume)
 
     def test_winmaint_disk_validation_tail_reservation_and_install(self):
         with mock.patch.object(i, "output", self.multi_block_output), \

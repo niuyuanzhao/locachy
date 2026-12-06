@@ -14,8 +14,9 @@
 
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wl-toplevel.h"
+#include "wl-client.h"
 
-void wl_toplevel_decode_state(struct wl_array *states, int *activated, int *minimized)
+static void wl_toplevel_decode_state(struct wl_array *states, int *activated, int *minimized)
 {
     uint32_t *s;
     *activated = *minimized = 0;
@@ -25,18 +26,18 @@ void wl_toplevel_decode_state(struct wl_array *states, int *activated, int *mini
     }
 }
 
-int wl_toplevel_set_title(struct wl_toplevel *t, const char *title)
+static int wl_toplevel_set_title(struct wl_toplevel *t, const char *title)
 {
     snprintf(t->title, sizeof t->title, "%s", title ? title : "");
     return open_window_qemu(t->app_id);
 }
 
-void wl_toplevel_set_app_id(struct wl_toplevel *t, const char *app_id)
+static void wl_toplevel_set_app_id(struct wl_toplevel *t, const char *app_id)
 {
     snprintf(t->app_id, sizeof t->app_id, "%s", app_id ? app_id : "");
 }
 
-void wl_toplevel_output_enter(struct wl_toplevel *t, struct wl_output *o)
+static void wl_toplevel_output_enter(struct wl_toplevel *t, struct wl_output *o)
 {
     for (int i = 0; i < t->noutputs; i++) {
         if (t->outputs[i] == o) return;
@@ -44,7 +45,7 @@ void wl_toplevel_output_enter(struct wl_toplevel *t, struct wl_output *o)
     if (t->noutputs < WL_TOPLEVEL_OUTPUTS) t->outputs[t->noutputs++] = o;
 }
 
-void wl_toplevel_output_leave(struct wl_toplevel *t, struct wl_output *o)
+static void wl_toplevel_output_leave(struct wl_toplevel *t, struct wl_output *o)
 {
     for (int i = 0; i < t->noutputs; i++) {
         if (t->outputs[i] == o) {
@@ -175,17 +176,14 @@ static void new_toplevel(void *data, struct zwlr_foreign_toplevel_manager_v1 *m,
 {
     struct wl_toplevel_list *l = data;
     (void)m;
-    struct wl_toplevel *t = calloc(1, l->ops->elem_size), **tail = &l->first;
+    struct wl_toplevel *t = wl_node_listen(&l->first, l->ops->elem_size, offsetof(struct wl_toplevel, next),
+                                          l->ops->prepend, h, &handle_listener);
     if (!t) {
         zwlr_foreign_toplevel_handle_v1_destroy(h);
         return;
     }
     t->handle = h;
     t->owner = l;
-    while (!l->ops->prepend && *tail) tail = &(*tail)->next;
-    t->next = *tail;
-    *tail = t;
-    zwlr_foreign_toplevel_handle_v1_add_listener(h, &handle_listener, t);
     HOOK(t, on_new, t);
 }
 
@@ -208,12 +206,8 @@ static const struct zwlr_foreign_toplevel_manager_v1_listener manager_listener =
 int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uint32_t name, const char *iface,
                           uint32_t version)
 {
-    if (strcmp(iface, zwlr_foreign_toplevel_manager_v1_interface.name) != 0) return 0;
-    if (!l->mgr) {
-        l->mgr = wl_registry_bind(r, name, &zwlr_foreign_toplevel_manager_v1_interface, version < 3 ? version : 3);
-        if (l->mgr) zwlr_foreign_toplevel_manager_v1_add_listener(l->mgr, &manager_listener, l);
-    }
-    return 1;
+    return wl_bind_once(r, name, iface, version, &zwlr_foreign_toplevel_manager_v1_interface, 3,
+                        &l->mgr, &manager_listener, l);
 }
 #else
 typedef int wl_toplevel_not_built;

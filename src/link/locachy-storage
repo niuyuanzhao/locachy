@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
@@ -20,66 +20,50 @@ def build_parser() -> argparse.ArgumentParser:
         description="Manage LOCachy secondary storage volumes and multi-disk Btrfs arrays.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
-
-    sp = sub.add_parser("list-disks", help="List available internal disks and partitions")
-    sp.add_argument("--json", action="store_true")
-    sp.add_argument("--include-system", action="store_true")
-    sp.add_argument("--root", default=None)
-
-    sp = sub.add_parser("status", help="Show registered volumes, health, usage, and available disks")
-    sp.add_argument("--json", action="store_true")
-    sp.add_argument("--root", default=None)
-
-    sp = sub.add_parser("create", help="Create (format/array) or attach an existing partition as a volume")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--mode", required=True, choices=st.VALID_MODES)
-    sp.add_argument("--role", required=True, choices=st.VALID_ROLES)
-    sp.add_argument("--dev", default="", help="Single target disk (format) or partition (attach)")
-    sp.add_argument("--devs", default="", help="Comma- or '+'-separated disk list (array)")
-    sp.add_argument("--fs", default="ext4", choices=st.VALID_FORMAT_FS)
-    sp.add_argument("--raid", default="raid1", choices=st.VALID_RAIDS)
-    sp.add_argument("--encrypt", default="auto", choices=("auto", "none", "luks"))
-    sp.add_argument("--passphrase-file", default="")
-    sp.add_argument("--keyfile", default="")
-    sp.add_argument("--mount-options", default="")
-    sp.add_argument("--root", default=None, help="Target root directory for offline/installer writes")
-    sp.add_argument("--no-mount", action="store_true", help="Do not mount after creating")
-    sp.add_argument("--no-auto-mount", action="store_true", help="Set auto_mount=false in volumes.json")
-    sp.add_argument("--reserve-tail-mib", type=int, default=0,
-                    help="mode=format only: leave this many MiB unallocated at the end of the disk")
-
-    sp = sub.add_parser("set-role", help="Change volume access role (data, shared, or compute)")
-    sp.add_argument("name")
-    sp.add_argument("role", choices=st.VALID_ROLES)
-    sp.add_argument("--root", default=None)
-
-    sp = sub.add_parser("set-auto", help="Toggle automatic boot mounting for a volume")
-    sp.add_argument("name")
-    sp.add_argument("state", choices=("on", "off"))
-    sp.add_argument("--root", default=None)
-
-    sp = sub.add_parser("mount", help="Unlock (if LUKS), mount, and project a volume")
-    sp.add_argument("name")
-    sp.add_argument("--degraded", action="store_true", help="Explicitly allow degraded btrfs-array mount")
-    sp.add_argument("--passphrase-file", default="")
-
-    sp = sub.add_parser("umount", help="Unproject, unmount, and close LUKS mappers for a volume")
-    sp.add_argument("name")
-    sp.add_argument("--keep-luks", action="store_true", help="Leave LUKS mapper open after unmounting")
-
-    sub.add_parser("mount-all", help="Mount all auto_mount volumes (used by init at boot)")
-    sub.add_parser("umount-all", help="Unmount all managed volumes and close LUKS mappers (used at shutdown)")
-
-    sp = sub.add_parser("remove", help="Detach (or wipe) a registered volume")
-    sp.add_argument("name")
-    sp.add_argument("--wipe", action="store_true", help="Wipe member signatures and delete keyfiles")
-    sp.add_argument("--delete-key", action="store_true", help="Delete LUKS keyfile(s) when detaching")
-    sp.add_argument("--root", default=None)
-
-    sp = sub.add_parser("set-compute-storage", help="Select the default compute store without moving data",
-                        description="Select the default compute store before it is populated. This does not move data.")
-    sp.add_argument("name", help="Volume name (role compute or shared), or 'none' for the root disk")
-    sp.add_argument("--root", default=None)
+    root = ("--root",)
+    passphrase = ("--passphrase-file", dict(default=""))
+    lsys.add_subcommands(sub, {
+        "list-disks": dict(help="List available internal disks and partitions", json=True,
+                           args=(("--include-system", dict(action="store_true")), root)),
+        "status": dict(help="Show registered volumes, health, usage, and available disks", json=True, args=(root,)),
+        "owned-uuids": dict(args=(("--manifest", dict(required=True, type=Path)),)),
+        "create": dict(help="Create (format/array) or attach an existing partition as a volume", args=(
+            ("--name", dict(required=True)),
+            ("--mode", dict(required=True, choices=st.VALID_MODES)),
+            ("--role", dict(required=True, choices=st.VALID_ROLES)),
+            ("--dev", dict(default="", help="Single target disk (format) or partition (attach)")),
+            ("--devs", dict(default="", help="Comma- or '+'-separated disk list (array)")),
+            ("--fs", dict(default="ext4", choices=st.VALID_FORMAT_FS)),
+            ("--raid", dict(default="raid1", choices=st.VALID_RAIDS)),
+            ("--encrypt", dict(default="auto", choices=("auto", "none", "luks"))),
+            passphrase, ("--keyfile", dict(default="")), ("--mount-options", dict(default="")),
+            ("--root", dict(help="Target root directory for offline/installer writes")),
+            ("--no-mount", dict(action="store_true", help="Do not mount after creating")),
+            ("--no-auto-mount", dict(action="store_true", help="Set auto_mount=false in volumes.json")),
+            ("--reserve-tail-mib", dict(type=int, default=0,
+                                      help="mode=format only: leave this many MiB unallocated at the end of the disk")),
+        )),
+        "set-role": dict(help="Change volume access role (data, shared, or compute)",
+                         args=(("name",), ("role", dict(choices=st.VALID_ROLES)), root)),
+        "set-auto": dict(help="Toggle automatic boot mounting for a volume",
+                         args=(("name",), ("state", dict(choices=("on", "off"))), root)),
+        "mount": dict(help="Unlock (if LUKS), mount, and project a volume", args=(
+            ("name",), ("--degraded", dict(action="store_true", help="Explicitly allow degraded btrfs-array mount")),
+            passphrase,
+        )),
+        "umount": dict(help="Unproject, unmount, and close LUKS mappers for a volume", args=(
+            ("name",), ("--keep-luks", dict(action="store_true", help="Leave LUKS mapper open after unmounting")),
+        )),
+        "mount-all": dict(help="Mount all auto_mount volumes (used by init at boot)"),
+        "umount-all": dict(help="Unmount all managed volumes and close LUKS mappers (used at shutdown)"),
+        "remove": dict(help="Detach (or wipe) a registered volume", args=(
+            ("name",), ("--wipe", dict(action="store_true", help="Wipe member signatures and delete keyfiles")),
+            ("--delete-key", dict(action="store_true", help="Delete LUKS keyfile(s) when detaching")), root,
+        )),
+        "set-compute-storage": dict(help="Select the default compute store without moving data",
+            description="Select the default compute store before it is populated. This does not move data.",
+            args=(("name", dict(help="Volume name (role compute or shared), or 'none' for the root disk")), root)),
+    })
     return p
 
 
@@ -132,6 +116,13 @@ def _dispatch(args) -> int:
         report = st.status_report(root=args.root)
         lsys.print_json(report, sort_keys=False) if args.json else _print_status_text(report)
         return 0
+    if cmd == "owned-uuids":
+        # The capture helper gives the child a nonblocking pipe; the reader
+        # drains it while we write, including manifests larger than one pipe buffer.
+        os.set_blocking(sys.stdout.fileno(), True)
+        for uuid in st.owned_uuids(args.manifest):
+            print(uuid)
+        return 0
     if cmd == "create":
         if args.dev and args.devs:
             raise st.StorageError("specify either --dev or --devs, not both")
@@ -148,13 +139,13 @@ def _dispatch(args) -> int:
             root=args.root, no_mount=args.no_mount, auto_mount=not args.no_auto_mount,
             mount_options=args.mount_options, reserve_tail_mib=args.reserve_tail_mib,
         )
-        print(json.dumps(res, sort_keys=False))
+        lsys.print_json(res, indent=None, sort_keys=False)
         return 0
     if cmd in ("mount-all", "umount-all"):
         res = st.mount_all() if cmd == "mount-all" else st.umount_all()
         for vname, err in res["errors"].items():
             print(f"locachy-storage: {cmd}: {vname}: {err}", file=sys.stderr)
-        print(json.dumps(res, sort_keys=False))
+        lsys.print_json(res, indent=None, sort_keys=False)
         return 0 if not res["errors"] else 1
     simple = {
         "set-role": lambda: st.set_role(args.name, args.role, root=args.root),
@@ -167,7 +158,7 @@ def _dispatch(args) -> int:
     res = simple[cmd]()
     if cmd == "remove" and res.get("keys_kept"):
         print(f"locachy-storage: preserved keyfile(s): {', '.join(res['keys_kept'])}", file=sys.stderr)
-    print(json.dumps(res, sort_keys=False))
+    lsys.print_json(res, indent=None, sort_keys=False)
     return 0
 
 

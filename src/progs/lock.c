@@ -38,6 +38,8 @@
 #include "internal.h"
 #include "duress.h"
 #include "auth.h"
+#include "file-io.h"
+#include "ui-app.h"
 
 #define FG           theme_rgb(THEME_FG, 0xD0D0D0)
 #define BG           theme_rgb(THEME_BG, 0x101820)
@@ -50,9 +52,9 @@ static struct way {
     const char *label, *service, *rc; /* rc: the rc.conf switch; NULL: always */
     int on;
     struct auth a;
-    double again_at;                  /* start it again then (ms), after a failure */
+    int64_t again_at;                 /* start it again then (ms), after a failure */
     int answered;                     /* the password typed in this transaction */
-    double started_at;                /* this transaction (ms) */
+    int64_t started_at;               /* this transaction (ms) */
     int bus;                          /* its module needs the system bus */
     int idle;                         /* a device stopped: nobody at the lock */
 } ways[] = {
@@ -61,8 +63,8 @@ static struct way {
 };
 #undef LOCK_BIOMETRIC_WAY
 static const char *system_bus = "/run/dbus/system_bus_socket"; /* D-Bus's default */
-static double idle_ms = 2 * 60 * 1000; /* GNOME's IDLE_TIMEOUT (unlockDialog.js) */
-static double active_at;               /* the lock's start or its last input (ms) */
+static int64_t idle_ms = 2 * 60 * 1000; /* GNOME's IDLE_TIMEOUT (unlockDialog.js) */
+static int64_t active_at;               /* the lock's start or its last input (ms) */
 #define NWAYS ((int)(sizeof ways / sizeof ways[0]))
 
 static char user[64];
@@ -71,16 +73,10 @@ static int password_only;    /* rc.conf lock_mode="high": the password only, no 
 static int duress_on;        /* rc.conf duress_enabled="1": check duress after PAM rejection */
 static char typed[256];      /* the password as typed */
 static char pending_pw[256]; /* the password currently being checked by PAM */
-static size_t ntyped;
+static const struct ui_edit_spec password_spec = { .flags = UI_EDIT_PASSWORD | UI_EDIT_NO_COPY };
+static struct ui_edit password = { .spec = &password_spec, .text = typed, .size = sizeof typed };
 static int submitted;        /* Enter pressed: give it when the password is asked */
 static char status_line[256];
-
-static double now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
-}
 
 static void on_rc(const char *name, const char *value, void *arg)
 {
@@ -122,26 +118,20 @@ static void start_way(struct way *w)
 {
     if (w->bus && !system_bus_up()) {
         snprintf(w->a.message, sizeof w->a.message, "%s", _("waiting for the system bus"));
-        w->again_at = now_ms() + 250;
+        w->again_at = base_monotonic_ms() + 250;
         return;
     }
     w->again_at = 0;
     w->answered = 0;
-    w->started_at = now_ms();
+    w->started_at = base_monotonic_ms();
     if (auth_start(&w->a, setting && w == &ways[0] ? "passwd" : w->service, user,
                    setting && w == &ways[0] ? AUTH_CHANGE : AUTH_AUTHENTICATE) < 0) {
         snprintf(w->a.message, sizeof w->a.message, "%s", _("cannot start (PAM)"));
         if (w == &ways[0]) {
             snprintf(status_line, sizeof status_line, "%s", w->a.message);
         }
-        w->again_at = now_ms() + 2000;
+        w->again_at = base_monotonic_ms() + 2000;
     }
-}
-
-static void forget_typed(void)
-{
-    explicit_bzero(typed, sizeof typed);
-    ntyped = 0;
 }
 
 static void centered(int row, const char *text, uint32_t fg)
@@ -151,8 +141,9 @@ static void centered(int row, const char *text, uint32_t fg)
 }
 
 /* Every output lays out the same authentication state in its own cells. */
-static void draw_output(void)
+static void draw_output(int output, int is_input, void *arg)
 {
+    (void)output; (void)is_input; (void)arg;
     char line[512], when[64];
     int rows = screen_rows(), width, height, devices = 0;
     for (int i = 1; i < NWAYS; i++) devices += ways[i].on != 0;
@@ -188,7 +179,8 @@ static void draw_output(void)
     const char *ask = p->asking ? p->prompt : setting ? _("New password:") : _("Password:");
     char stars[33];
     size_t n = 0;
-    for (size_t i = 0; i < ntyped && n < 32; i++) n += ((unsigned char)typed[i] & 0xC0) != 0x80;
+    for (const unsigned char *p = (const unsigned char *)typed; *p && n < 32; p++)
+        n += (*p & 0xC0) != 0x80;
     memset(stars, '*', n);
     stars[n] = '\0';
     snprintf(line, sizeof line, "%s %s_", ask, stars);
@@ -207,19 +199,6 @@ static void draw_output(void)
     /* TRANSLATORS: Enter and Esc are key names; keep them. */
     centered(footer, setting ? _("There is no password yet: type one, then again.   Esc: clear") :
              _("Enter: unlock   Esc: clear"), FG);
-}
-
-static void draw(void)
-{
-    int extended = screen_is_extended();
-    int count = extended ? screen_output_count() : 1;
-    int previous = extended ? screen_output_current() : 0;
-    for (int i = 0; i < count; i++) {
-        if (extended && screen_output_select(i) < 0) continue;
-        draw_output();
-    }
-    if (extended && previous >= 0 && previous < count) screen_output_select(previous);
-    screen_flush();
 }
 
 /* A way has ended: unlocked (1), or what to show and when to try again: the
@@ -247,7 +226,7 @@ static int way_ended(struct way *w)
     if (w == &ways[0] && w->answered) {
         start_way(w);
     } else {
-        w->again_at = now_ms() + (w != &ways[0] && now_ms() - w->started_at < 2000 ? 30000 : 2000);
+        w->again_at = base_monotonic_ms() + (w != &ways[0] && base_monotonic_ms() - w->started_at < 2000 ? 30000 : 2000);
     }
     return 0;
 }
@@ -260,24 +239,22 @@ static void type_key(int key)
             snprintf(pending_pw, sizeof pending_pw, "%s", typed);
             auth_answer(p, typed);
             ways[0].answered = 1;
-            forget_typed();
+            ui_edit_wipe(&password);
             snprintf(status_line, sizeof status_line, "%s", _("Checking..."));
         } else {
             submitted = 1;
         }
-    } else if (key == '\b' || key == 0x7F) {
-        while (ntyped > 1 && ((unsigned char)typed[ntyped - 1] & 0xC0) == 0x80) ntyped--; /* a whole character */
-        if (ntyped > 0) {
-            typed[--ntyped] = '\0';
-        }
     } else if (key == 27 || key == 0x15) { /* Esc, Ctrl+U */
-        forget_typed();
+        ui_edit_wipe(&password);
         submitted = 0;
-    } else if (keys_typed(key) && ntyped + strlen(keys_typed(key)) < sizeof typed) {
-        memcpy(typed + ntyped, keys_typed(key), strlen(keys_typed(key)));
-        ntyped += strlen(keys_typed(key));
-        typed[ntyped] = '\0';
-        status_line[0] = '\0';
+    } else {
+        /* Remain append-only, and do not accept a partial input commit. */
+        const char *input = keys_typed(key);
+        if (input && strlen(input) >= sizeof typed - password.caret) return;
+        if (input || key == '\b' || key == 0x7F) {
+            if (ui_edit_step(&password, &(struct ui_input){ .key = key }) && input)
+                status_line[0] = '\0';
+        }
     }
 }
 
@@ -302,13 +279,13 @@ int main(void)
     if (!user[0]) {
         snprintf(status_line, sizeof status_line, "%s", _("There is no user (uid 1000) to unlock for."));
     }
-    active_at = now_ms();
+    active_at = base_monotonic_ms();
     for (int i = 0; i < NWAYS && user[0]; i++) {
         if (ways[i].on) {
             start_way(&ways[i]);
         }
     }
-    draw();
+    screen_draw_outputs(screen_output_current(), draw_output, NULL);
     int ctl = control_fd();
     if (ctl >= 0) {
         control_send(ctl, "locked", 6, NULL, 0); /* on the screen: process 1 may let the machine sleep */
@@ -323,13 +300,13 @@ int main(void)
                 of[n] = &ways[i];
                 extra[n++] = (struct pollfd){ .fd = ways[i].a.from, .events = POLLIN };
             } else if (ways[i].on && ways[i].again_at > 0) {
-                int left = (int)(ways[i].again_at - now_ms());
+                int left = (int)(ways[i].again_at - base_monotonic_ms());
                 wait = left < wait ? (left > 0 ? left : 0) : wait;
             }
         }
         int key = key_poll_many(extra, n, wait);
         if (key != 0 && key != K_SHOWN) {
-            active_at = now_ms();
+            active_at = base_monotonic_ms();
         }
         for (size_t i = 0; i < n; i++) {
             struct way *w = of[i];
@@ -337,7 +314,7 @@ int main(void)
                 for (int k = 0; k < NWAYS; k++) {
                     auth_stop(&ways[k].a);
                 }
-                forget_typed();
+                ui_edit_wipe(&password);
                 return 0;
             }
         }
@@ -346,7 +323,7 @@ int main(void)
             if (!w->on || !user[0]) {
                 continue;
             }
-            if (w != &ways[0] && now_ms() - active_at >= idle_ms) {
+            if (w != &ways[0] && base_monotonic_ms() - active_at >= idle_ms) {
                 if (!w->idle) {
                     auth_stop(&w->a);
                     w->again_at = 0;
@@ -355,7 +332,7 @@ int main(void)
             } else if (w->idle) {
                 w->idle = 0;
                 start_way(w);
-            } else if (!w->a.pid && w->again_at > 0 && now_ms() >= w->again_at) {
+            } else if (!w->a.pid && w->again_at > 0 && base_monotonic_ms() >= w->again_at) {
                 start_way(w);
             }
         }
@@ -366,6 +343,6 @@ int main(void)
         if (key != 0 && key != K_SHOWN && key != K_POINTER) {
             type_key(key);
         }
-        draw();
+        screen_draw_outputs(screen_output_current(), draw_output, NULL);
     }
 }

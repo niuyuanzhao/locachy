@@ -135,22 +135,20 @@ def submit(kind, args=(), secret=None, wait=True, startup_wait=0):
         time.sleep(0.2)
 
 
-def pacman_ancestor():
-    """Hooks run below pacman through one or more shell processes."""
+def pacman_ancestor(*, target=None) -> int | None:
+    """Nearest pacman ancestor, or recheck the exact PID after pidfd_open."""
     pid = os.getppid()
     for _ in range(32):
+        if pid <= 1:
+            break
         try:
-            comm = Path(f"/proc/{pid}/comm").read_text().strip()
-            if comm == "pacman":
-                return True
-            text = Path(f"/proc/{pid}/stat").read_text()
-            tail = text.rsplit(")", 1)[-1].split()
+            if (target is None or pid == target) and Path(f"/proc/{pid}/comm").read_text().strip() == "pacman":
+                return pid
+            tail = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()
             pid = int(tail[1])
         except (OSError, ValueError, IndexError):
-            return False
-        if pid <= 1:
-            return False
-    return False
+            break
+    return None
 
 
 def boot_route(args):

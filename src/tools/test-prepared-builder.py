@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import unittest
+from unittest import mock
 
 s = importlib.util.spec_from_file_location('local_build_tests', Path(__file__).with_name('test-local-build.py'))
 m = importlib.util.module_from_spec(s)
@@ -114,9 +115,10 @@ class PreparedBuilder(m.LocalBuild):
         }))
 
         fp_seen = self.root / 'fingerprint-seen.json'
+        real_upstream = m.SOURCE.with_name('locachy_upstream.py')
         stub_upstream = self.root / 'locachy_upstream.py'
         stub_upstream.write_text(
-            'import json, os\n'
+            real_upstream.read_text() + '\n'
             'def effective_recipe(name, baseline, state):\n'
             '    return os.environ["TEST_EFFECTIVE_RECIPE"]\n'
             'def build_fingerprint(path, local):\n'
@@ -129,7 +131,7 @@ class PreparedBuilder(m.LocalBuild):
         text = text.replace('records=/var/lib/locachy/local-packages', f'records={records_dir}')
         # The heredocs import the installed source's helpers: here the stub
         # locachy_upstream and the real tree hash (locachy_transaction).
-        for sibling in ('locachy_transaction.py', 'locachy_config.py', 'locachy_stack.py'):
+        for sibling in ('locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_stack.py'):
             shutil.copyfile(m.SOURCE.with_name(sibling), self.root / sibling)
         text = text.replace("sys.path.insert(0, '/usr/local/src/locachy/link')",
                             f"sys.path.insert(0, {str(self.root)!r})")
@@ -184,6 +186,7 @@ class PreparedBuilder(m.LocalBuild):
         self.assertFalse(self.log.exists())
 
     def test_bluetui_adapter_selects_distro_rust(self):
+        adapter_lib = m.SOURCE.parents[1] / 'pkgbuilds/adapter-lib.sh'
         adapter = m.SOURCE.parents[1] / 'pkgbuilds/bluetui/adapter.sh'
         upstream = self.recipe / '.locachy-upstream.PKGBUILD'
         env = dict(os.environ, LC_ALL='C')
@@ -201,11 +204,12 @@ class PreparedBuilder(m.LocalBuild):
                 _locachy_upstream_epoch=0
                 _locachy_extra_sources=(rfkill-skip-unreadable.patch)
                 _locachy_extra_sha256sums=(fixture-patch)
+                source "$2"
                 source "$1"
                 printf 'depends=%s\n' "${depends[@]}"
                 printf 'makedepends=%s\n' "${makedepends[@]}"
                 printf 'checkdepends=%s\n' "${checkdepends[@]}"
-            ''', 'bash', str(adapter)], cwd=self.recipe, env=env, text=True, capture_output=True, timeout=10)
+            ''', 'bash', str(adapter), str(adapter_lib)], cwd=self.recipe, env=env, text=True, capture_output=True, timeout=10)
 
         expanded = expand('makedepends=(pkgconf cargo git)')
         self.assertEqual(expanded.returncode, 0, expanded.stderr)
@@ -412,14 +416,12 @@ class PreparedBuilder(m.LocalBuild):
         source = plan / 'test-source'
         (source / 'link').mkdir(parents=True)
         transaction = source / 'link/locachy_transaction.py'
-        # The transaction module loads its siblings (the shared loader, the
-        # configuration writer, the stack) as installed beside it.
-        siblings = ('locachy_transaction.py', 'locachy_config.py', 'locachy_stack.py')
+        siblings = ('locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_stack.py', 'locachy_upstream.py')
         for sibling in siblings:
             shutil.copyfile(m.SOURCE.with_name(sibling), source / 'link' / sibling)
-        # Its siblings import normally, as from the installed package.
-        if str(source / 'link') not in sys.path:
-            sys.path.insert(0, str(source / 'link'))
+        # Start without the copied helpers on sys.path; the module adds its siblings.
+        self.enterContext(mock.patch.object(sys, 'path', sys.path.copy()))
+        self.enterContext(mock.patch.dict(sys.modules))
         tx = runpy.run_path(str(transaction))
         for directory in ('base', 'init', 'progs', 'tools'):
             (source / directory).mkdir()
@@ -576,14 +578,34 @@ class PreparedBuilder(m.LocalBuild):
 
     def test_tampered_sealed_artifact_fails_validation_before_install_or_gate(self):
         plan, data, tx = self.sealed_validation_fixture()
-        (self.prepared / f'{self.name}-1-1-x86_64.pkg.tar.zst').write_text('tampered candidate')
+        archive = self.prepared / f'{self.name}-1-1-x86_64.pkg.tar.zst'
+        sealed_bytes = archive.read_bytes()
+        archive.write_text('tampered candidate')
         run = self.run_validation('--validate-prepared', plan)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertIn(f'{self.name}: built artifact changed', run.stderr)
+        self.assertIn(f'{self.name}: candidate artifact hash changed', run.stderr)
+        archive.unlink()
+        target = archive.with_suffix('.target')
+        target.write_bytes(sealed_bytes)
+        archive.symlink_to(target)
+        run = self.run_validation('--validate-prepared', plan)
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(archive.name, run.stderr)
         calls = self.log.read_text() if self.log.exists() else ''
         self.assertNotIn('install pacman -U', calls)
         self.assertNotIn('gate ', calls)
         self.assertFalse(self.proof.exists())
+        self.assertIsNone(tx['reusable_results'](plan, data))
+
+    def test_missing_build_evidence_fails_before_any_gate(self):
+        plan, data, tx = self.sealed_validation_fixture()
+        (self.prepared / 'build.json').unlink()
+        run = self.run_validation('--validate-prepared', plan)
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('build.json', run.stderr)
+        calls = self.log.read_text() if self.log.exists() else ''
+        self.assertNotIn('install pacman -U', calls)
+        self.assertNotIn('gate ', calls)
         self.assertIsNone(tx['reusable_results'](plan, data))
 
     def test_zero_exit_without_matching_passed_smoke_proof_fails_validation(self):
@@ -637,9 +659,14 @@ class PreparedBuilder(m.LocalBuild):
         (plan / 'prepared/example').mkdir(parents=True)
         local_art = plan / 'prepared/example/example-1-1-x86_64.pkg.tar.zst'
         local_art.write_text('sealed local')
-        (plan / 'prepared/example/build.json').write_text(json.dumps({'artifact': str(local_art)}))
+        (plan / 'prepared/example/build.json').write_text(json.dumps({
+            'name': 'example', 'artifact': str(local_art), 'sha256': hashlib.sha256(local_art.read_bytes()).hexdigest(),
+            'recipe_sha256': 'recipe', 'source_host_sha256': 'host',
+            'target_base_sha256': hashlib.sha256(b'libjxl 0.13.0-1.1\n').hexdigest(),
+        }))
         (plan / 'plan.json').write_text(json.dumps({
-            'recipes': {'example': {'candidate': {'package_version': '1-1'}}},
+            'host_sha256': 'host', 'recipes': {'example': {'recipe_sha256': 'recipe',
+                                                          'candidate': {'package_version': '1-1'}}},
             'aur': {'python-dlib': {
                 'installed_version': '20.1-1', 'target_version': '20.1-1',
                 'reason': 'rebuilt for libjxl (0.13.0-1.1) (libjxl.so=0.12-64)',
@@ -648,8 +675,13 @@ class PreparedBuilder(m.LocalBuild):
         }))
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.env['LOCACHY_BUILD_JOBS'] = '6'
-        self.script.write_text(self.script.read_text().replace('/run/locachy-makepkg.conf',
-                                                               str(self.root / 'makepkg.conf')))
+        # The scratch builder must find its source-tree helpers just as the real one does.
+        for sibling in ('locachy_aur.py', 'locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_upstream.py'):
+            shutil.copyfile(m.SOURCE.with_name(sibling), self.script.with_name(sibling))
+        self.script.write_text(self.script.read_text()
+                               .replace('/run/locachy-makepkg.conf', str(self.root / 'makepkg.conf'))
+                               .replace('patches=/usr/local/src/locachy/aur-patches',
+                                        f'patches={self.root / "patches"}'))
         self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
                      'case "$1:${2:-}" in -Qq:) printf "example\\npython-dlib\\n" ;; '
                      '-Q:) echo "libjxl 0.13.0-1.1" ;; *) exit 0 ;; esac')

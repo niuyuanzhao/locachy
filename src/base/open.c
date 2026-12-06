@@ -18,10 +18,11 @@
  * Builds with GIO only (CONFIG_GIO, glibc's base library): the musl build
  * for process 1 and the static binaries, which open nothing, has none of it.
  */
-#ifdef CONFIG_GIO
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+
+#ifdef CONFIG_GIO
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -36,29 +37,24 @@
 #include <unistd.h>
 
 #include <gio/gio.h>
-#include <mntent.h>
 #include <limits.h>
 
 #include "base.h"
 #include "config.h"
+#include "file-io.h"
+#include "session.h"
 
 #ifndef OPEN_CONTAINERS
 #define OPEN_CONTAINERS "/var/lib/locachy/containers" /* their state: locachy-app's CONT_BASE */
 #endif
 
-static void user_dirs_setting(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "user_dirs") == 0) {
-        snprintf(arg, 256, "%s", value);
-    }
-}
-
 void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
 {
     struct passwd *pw = getpwuid(1000);
     char list[256] = "Documents Downloads Music Pictures Videos";
+    struct conf_field f = { "user_dirs", list, sizeof list, 0 };
     snprintf(home, hsize, "%s", pw && pw->pw_dir ? pw->pw_dir : "");
-    rc_read(user_dirs_setting, list);
+    rc_read_fields(&f, 1);
     snprintf(dirs, dsize, "%s Drives", list); /* USB drives (drives.c), shared too */
 }
 
@@ -86,51 +82,18 @@ int open_shared(const char *path, char *why, size_t size)
     return 0;
 }
 
-/* file:///a%20b -> /a b */
-static int file_url_path(const char *url, char *path, size_t size)
-{
-    const char *s = url + 7;
-    size_t n = 0;
-    if (strncmp(s, "localhost/", 10) == 0) {
-        s += 9;
-    }
-    if (*s != '/') {
-        return -1;
-    }
-    for (; *s && n + 1 < size; s++) {
-        if (s[0] == '%' && isxdigit((unsigned char)s[1]) && isxdigit((unsigned char)s[2])) {
-            char hex[3] = { s[1], s[2], 0 };
-            unsigned long v = strtoul(hex, NULL, 16);
-            if (v == 0) {
-                return -1;
-            }
-            path[n++] = (char)v;
-            s += 2;
-        } else {
-            path[n++] = *s;
-        }
-    }
-    path[n] = '\0';
-    return 0;
-}
-
 int open_normalize(const char *target, char *out, size_t size)
 {
     int r = -1;
     if (strncmp(target, "file://", 7) == 0) {
-        r = file_url_path(target, out, size);
+        const char *s = target + 7;
+        if (strncmp(s, "localhost/", 10) == 0) s += 9;
+        if (*s == '/') r = base_percent_path_decode(s, out, size);
     } else if (target[0] == '/' || isalpha((unsigned char)target[0])) {
-        snprintf(out, size, "%s", target);
+        base_copy_z(out, size, target);
         r = 0;
     }
     return r == 0 && !strpbrk(out, "\r\n") ? 0 : -1;
-}
-
-static double mono_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 struct dir_stamp {
@@ -143,17 +106,16 @@ struct dir_stamp {
     long ctime_nsec;
 };
 
+static struct dir_stamp make_stamp(const struct stat *st)
+{
+    return (struct dir_stamp){ 1, st->st_dev, st->st_ino,
+        st->st_mtim.tv_sec, st->st_mtim.tv_nsec, st->st_ctim.tv_sec, st->st_ctim.tv_nsec };
+}
+
 static struct dir_stamp read_stamp(const char *path)
 {
     struct stat st;
-    if (stat(path, &st) != 0) {
-        return (struct dir_stamp){ 0 };
-    }
-    return (struct dir_stamp){
-        1, st.st_dev, st.st_ino,
-        st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
-        st.st_ctim.tv_sec, st.st_ctim.tv_nsec
-    };
+    return stat(path, &st) == 0 ? make_stamp(&st) : (struct dir_stamp){ 0 };
 }
 
 static int stamp_same(const struct dir_stamp *a, const struct dir_stamp *b)
@@ -175,14 +137,8 @@ static int stamp_racy(const struct dir_stamp *s)
 
 /* Cached mount table for slow-mount detection, refreshed at most every 5 s or
  * when /proc/self/mounts signals a mount-table change via POLLERR/POLLPRI. */
-struct mount_entry {
-    char *dir;
-    size_t len;
-    int slow;
-};
 static struct {
-    struct mount_entry *entries;
-    size_t n, cap;
+    struct base_mounts *mounts;
     double loaded_at;
     int loaded;
     int watch_fd;
@@ -205,55 +161,31 @@ static void mount_cache_refresh(double now)
         close(mount_cache.watch_fd);
     }
     mount_cache.watch_fd = open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
-    for (size_t i = 0; i < mount_cache.n; i++) {
-        free(mount_cache.entries[i].dir);
-    }
-    mount_cache.n = 0;
-    char buffer[8192];
-    FILE *mounts = setmntent("/proc/self/mounts", "re");
-    struct mntent entry, *mount;
-    static const char *const network[] = { "nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "9p", "autofs" };
-    while (mounts && (mount = getmntent_r(mounts, &entry, buffer, sizeof buffer)) != NULL) {
-        int slow = strncmp(mount->mnt_type, "fuse.", 5) == 0 && strncmp(mount->mnt_fsname, "/dev/", 5) != 0;
-        for (size_t i = 0; !slow && i < sizeof network / sizeof network[0]; i++) {
-            slow = strcmp(mount->mnt_type, network[i]) == 0;
-        }
-        if (mount_cache.n == mount_cache.cap) {
-            size_t cap = mount_cache.cap ? mount_cache.cap * 2 : 32;
-            struct mount_entry *more = realloc(mount_cache.entries, cap * sizeof *more);
-            if (!more) break;
-            mount_cache.entries = more;
-            mount_cache.cap = cap;
-        }
-        char *dir = strdup(mount->mnt_dir);
-        if (!dir) break;
-        mount_cache.entries[mount_cache.n++] = (struct mount_entry){ dir, strlen(dir), slow };
-    }
-    if (mounts) endmntent(mounts);
+    base_mount_free(mount_cache.mounts);
+    mount_cache.mounts = base_mount_load(NULL);
+    if (!mount_cache.mounts) say("open: cannot read mount table; not sniffing files: %s", strerror(errno));
     mount_cache.loaded = 1;
     mount_cache.loaded_at = now;
 }
 
 static int path_is_slow_mount(const char *path)
 {
-    double now = mono_now();
+    double now = base_monotonic();
     if (!mount_cache.loaded || now - mount_cache.loaded_at >= 5.0 || mount_table_changed()) {
         mount_cache_refresh(now);
     }
-    int slow = 0;
-    size_t longest = 0;
-    char resolved[PATH_MAX];
-    const char *target = realpath(path, resolved) ? resolved : path;
-    for (size_t i = 0; i < mount_cache.n; i++) {
-        const struct mount_entry *m = &mount_cache.entries[i];
-        if (m->len < longest || strncmp(target, m->dir, m->len) != 0 ||
-            (m->len != 1 && target[m->len] && target[m->len] != '/')) {
-            continue;
-        }
-        longest = m->len;
-        slow = m->slow;
+    if (!mount_cache.mounts) return 1;
+    struct base_mount_entry entry;
+    /* Avoid resolving a path already known to be on a slow mount. */
+    if (base_mount_query(mount_cache.mounts, path, &entry) == 1) {
+        enum base_mount_kind kind = base_mount_kind(&entry);
+        if (kind == BASE_MOUNT_FUSE || kind == BASE_MOUNT_NETWORK || kind == BASE_MOUNT_AUTOMOUNT) return 1;
     }
-    return slow;
+    char resolved[PATH_MAX];
+    if (base_mount_query(mount_cache.mounts, realpath(path, resolved) ? resolved : path, &entry) != 1)
+        return 1;
+    enum base_mount_kind kind = base_mount_kind(&entry);
+    return kind == BASE_MOUNT_FUSE || kind == BASE_MOUNT_NETWORK || kind == BASE_MOUNT_AUTOMOUNT;
 }
 
 /* The type GIO gives a local file (g_file_query_info's content type): its
@@ -312,53 +244,25 @@ int open_type(const char *target, char *type, size_t size)
 /* Does the MimeType line (a;b;c;) list type, a type it is a kind of (GIO's
  * g_content_type_is_a: aliases, subclasses, a major type with a star), or a
  * URL's scheme? */
-static int lists(const char *mimetypes, const char *type)
+static int lists(char *const *entries, const char *type)
 {
-    int scheme = strncmp(type, "x-scheme-handler/", 17) == 0, found = 0;
-    gchar **entries = g_strsplit(mimetypes, ";", -1);
-    for (gchar **e = entries; *e && !found; e++) {
-        found = **e && (scheme ? strcmp(*e, type) == 0 : g_content_type_is_a(type, *e));
-    }
-    g_strfreev(entries);
-    return found;
+    int scheme = strncmp(type, "x-scheme-handler/", 17) == 0;
+    for (; entries && *entries; entries++)
+        if (**entries && (scheme ? !strcmp(*entries, type) : g_content_type_is_a(type, *entries))) return 1;
+    return 0;
 }
 
-struct program_conf {
-    int host;
-    int vm;
-    char desktop[256], command[256];
-    char vm_kind[32], vm_name[OPEN_NAME];
-};
-
-static void on_program(const char *key, const char *value, void *arg)
-{
-    struct program_conf *c = arg;
-    if (strcmp(key, "host") == 0) {
-        c->host = strcmp(value, "1") == 0;
-    } else if (strcmp(key, "vm") == 0) {
-        c->vm = strcmp(value, "1") == 0;
-    } else if (strcmp(key, "desktop") == 0) {
-        snprintf(c->desktop, sizeof c->desktop, "%s", value);
-    } else if (strcmp(key, "command") == 0) {
-        snprintf(c->command, sizeof c->command, "%s", value);
-    } else if (strcmp(key, "vm_kind") == 0) {
-        snprintf(c->vm_kind, sizeof c->vm_kind, "%s", value);
-    } else if (strcmp(key, "vm_name") == 0) {
-        snprintf(c->vm_name, sizeof c->vm_name, "%s", value);
-    }
-}
-
-static void program_conf(const char *name, struct program_conf *c)
+static void program_conf(const char *name, struct base_container_conf *c)
 {
     char path[256];
     memset(c, 0, sizeof *c);
     snprintf(path, sizeof path, CONTAINERS_CONF "/%s.conf", name);
-    conf_read(path, on_program, c);
+    base_container_conf_read(path, c);
 }
 
 int open_host(const char *name)
 {
-    struct program_conf c;
+    struct base_container_conf c;
     if (!base_valid_app_name(name, 0)) {
         return 0;
     }
@@ -368,7 +272,7 @@ int open_host(const char *name)
 
 int open_vm(const char *name)
 {
-    struct program_conf c;
+    struct base_container_conf c;
     if (!base_valid_app_name(name, 0)) {
         return 0;
     }
@@ -386,31 +290,19 @@ static const char *program_name(const char *name)
            strcmp(p, "desktop") != 0 && strcmp(p, "files") != 0 ? p : NULL;
 }
 
-struct command {
-    const char *name; /* program_NAME's */
-    char *spec;
-    size_t size;
-    int found;
-};
-
-static void on_command(const char *key, const char *value, void *arg)
-{
-    struct command *c = arg;
-    if (strncmp(key, "program_", 8) == 0 && strcmp(key + 8, c->name) == 0 && value[0]) {
-        snprintf(c->spec, c->size, "%s", value);
-        c->found = 1;
-    }
-}
-
 int open_program(const char *name, const char *target, char *spec, size_t size, char *argv[], int max)
 {
-    struct command c = { program_name(name), spec, size, 0 };
+    const char *prog = program_name(name);
+    char key[OPEN_NAME + 8];
     int argc = 0;
-    if (c.name == NULL || max < 3) {
+    if (!prog || max < 3 || snprintf(key, sizeof key, "program_%s", prog) >= (int)sizeof key) {
         return 0;
     }
-    rc_read(on_command, &c);
-    for (char *w = c.found ? strtok(spec, " \t") : NULL; w && argc < max - 2; w = strtok(NULL, " \t")) {
+    struct conf_field f = { key, spec, size, 0 };
+    if (rc_read_fields(&f, 1) < 0 || !f.found || !spec[0]) {
+        return 0;
+    }
+    for (char *w = strtok(spec, " \t"); w && argc < max - 2; w = strtok(NULL, " \t")) {
         argv[argc++] = w;
     }
     if (argc == 0) {
@@ -427,11 +319,13 @@ int open_program(const char *name, const char *target, char *spec, size_t size, 
  * framebuffer program's, its own in OPEN_PROGRAM_DESKTOP. */
 static int desktop_files(const char *name, char paths[][512], int max)
 {
-    struct program_conf c;
+    struct base_container_conf c;
     int n = 0;
-    if (program_name(name)) {
-        snprintf(paths[0], 512, OPEN_PROGRAM_DESKTOP "/%s.desktop", program_name(name));
-        return max > 0;
+    const char *program = program_name(name);
+    if (max <= 0) return 0;
+    if (program) {
+        snprintf(paths[0], 512, OPEN_PROGRAM_DESKTOP "/%s.desktop", program);
+        return 1;
     }
     program_conf(name, &c);
     if (c.host) {
@@ -460,25 +354,76 @@ static int desktop_files(const char *name, char paths[][512], int max)
     return n;
 }
 
-/* In-memory cache for desktop_entry() and container listings: invalidated on
- * open_rules(), after 5 s TTL, or whenever a watched directory/file stamp changes. */
-#define OPEN_LABEL_CACHE_SIZE 64
-#define OPEN_DEP_MAX 40 /* the paths one cached lookup depends on, at most */
-struct cache_dep {
-    char path[512];
-    struct dir_stamp st;
-};
-struct label_cache_entry {
-    int used, has_type, found;
-    char name[OPEN_NAME];
-    char type[OPEN_TYPE];
-    char label[128];
-    int ndeps;
-    struct cache_dep *deps; /* what the answer was read from, stamped */
-};
+/* A bounded cache keyed by the opened file, shared by MIME and window lookups.
+ * Read from that same descriptor: a concurrent rename cannot associate metadata
+ * from one file with the stamp of another. */
+static struct desktop_slot { struct dir_stamp stamp; struct base_desktop_entry entry; } desktops[64];
+static size_t desktop_next;
+
+void base_desktop_clear(struct base_desktop_entry *e)
+{
+    if (!e) return;
+    g_free(e->name);
+    g_free(e->startup_wm_class);
+    g_strfreev(e->mime_types);
+    *e = (struct base_desktop_entry){ 0 };
+}
+
+int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry *out)
+{
+    if (!path || !*path || !out) { errno = EINVAL; return -1; }
+    *out = (struct base_desktop_entry){ 0 };
+    int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    int error = 0;
+    if (fstat(fd, &st) < 0) error = errno;
+    else if (!S_ISREG(st.st_mode)) error = EINVAL;
+    else if (st.st_size < 0 || st.st_size > 1024 * 1024) error = EFBIG;
+    if (error) goto fail;
+    struct dir_stamp stamp = make_stamp(&st);
+    int cacheable = !stamp_racy(&stamp);
+    for (size_t i = 0; cacheable && i < sizeof desktops / sizeof desktops[0]; i++) {
+        const struct desktop_slot *slot = &desktops[i];
+        if (!stamp_same(&stamp, &slot->stamp)) continue;
+        out->name = g_strdup(slot->entry.name);
+        out->startup_wm_class = g_strdup(slot->entry.startup_wm_class);
+        out->mime_types = g_strdupv(slot->entry.mime_types);
+        close(fd);
+        return 0;
+    }
+    size_t cap = (size_t)st.st_size + 1;
+    char *text = malloc(cap);
+    if (!text) { error = errno; goto fail; }
+    ssize_t len = base_read_regular_fd(fd, text, cap);
+    if (len < 0) { error = errno; free(text); goto fail; }
+    GKeyFile *key = g_key_file_new();
+    const char *group = G_KEY_FILE_DESKTOP_GROUP;
+    if (!memchr(text, '\0', (size_t)len) &&
+        g_key_file_load_from_data(key, text, (size_t)len, G_KEY_FILE_NONE, NULL) && g_key_file_has_group(key, group)) {
+        out->name = g_key_file_get_string(key, group, G_KEY_FILE_DESKTOP_KEY_NAME, NULL);
+        out->mime_types = g_key_file_get_string_list(key, group, G_KEY_FILE_DESKTOP_KEY_MIME_TYPE, NULL, NULL);
+        out->startup_wm_class = g_key_file_get_string(key, group, G_KEY_FILE_DESKTOP_KEY_STARTUP_WM_CLASS, NULL);
+    } else error = EINVAL;
+    g_key_file_unref(key);
+    free(text);
+    struct stat after;
+    if (!error && cacheable && fstat(fd, &after) == 0) {
+        struct dir_stamp end = make_stamp(&after);
+        if (stamp_same(&end, &stamp)) {
+            struct desktop_slot *slot = &desktops[desktop_next++ % (sizeof desktops / sizeof desktops[0])];
+            base_desktop_clear(&slot->entry);
+            *slot = (struct desktop_slot){ stamp, { g_strdup(out->name), g_strdup(out->startup_wm_class),
+                                                  g_strdupv(out->mime_types) } };
+        }
+    }
+fail:
+    close(fd);
+    if (error) { errno = error; return -1; }
+    return 0;
+}
+
 static struct {
-    struct label_cache_entry entries[OPEN_LABEL_CACHE_SIZE];
-    unsigned next_slot;
     double valid_since;
     int valid;
     struct dir_stamp conf_dir_stamp;
@@ -489,27 +434,20 @@ static struct {
     int containers_valid;
 } open_cache;
 
-static void label_entry_drop(struct label_cache_entry *e)
+void base_window_owner_invalidate(void)
 {
-    free(e->deps);
-    e->deps = NULL;
-    e->ndeps = 0;
-    e->used = 0;
-}
-
-static void open_cache_invalidate(void)
-{
-    for (int i = 0; i < OPEN_LABEL_CACHE_SIZE; i++) {
-        label_entry_drop(&open_cache.entries[i]);
+    for (size_t i = 0; i < sizeof desktops / sizeof desktops[0]; i++) {
+        base_desktop_clear(&desktops[i].entry);
+        desktops[i].stamp.exists = 0;
     }
-    open_cache.next_slot = 0;
+    desktop_next = 0;
     open_cache.valid = 0;
     open_cache.containers_valid = 0;
 }
 
 static void open_cache_check(void)
 {
-    double now = mono_now();
+    double now = base_monotonic();
     struct dir_stamp conf_st = read_stamp(CONTAINERS_CONF);
     struct dir_stamp apps_st = read_stamp("/usr/share/applications");
     struct dir_stamp prog_st = read_stamp(OPEN_PROGRAM_DESKTOP);
@@ -517,7 +455,7 @@ static void open_cache_check(void)
         !stamp_same(&conf_st, &open_cache.conf_dir_stamp) ||
         !stamp_same(&apps_st, &open_cache.apps_dir_stamp) ||
         !stamp_same(&prog_st, &open_cache.prog_dir_stamp)) {
-        open_cache_invalidate();
+        open_cache.containers_valid = 0;
         open_cache.conf_dir_stamp = conf_st;
         open_cache.apps_dir_stamp = apps_st;
         open_cache.prog_dir_stamp = prog_st;
@@ -526,166 +464,47 @@ static void open_cache_check(void)
     }
 }
 
-/* The Name of the first .desktop file of name that lists type (any .desktop
- * file if type is NULL); 1 if there is one. paths: the files listed (npaths). */
-static int desktop_entry_uncached(const char *name, const char *type, char *label, size_t size,
-                                  char paths[][512], int *npaths)
+/* Name of the first desktop entry matching type (or any if type is NULL). */
+static int desktop_entry(const char *name, const char *type, char *label, size_t size)
 {
-    int n = desktop_files(name, paths, 32), found = 0;
-    *npaths = n;
-    for (int i = 0; i < n && !found; i++) {
-        char line[2048], entry_name[128] = "";
-        int in_entry = 0, matches = type == NULL;
-        FILE *in = fopen(paths[i], "re");
-        while (in && fgets(line, sizeof line, in)) {
-            line[strcspn(line, "\r\n")] = '\0';
-            if (line[0] == '[') {
-                in_entry = strcmp(line, "[Desktop Entry]") == 0;
-            } else if (in_entry && strncmp(line, "Name=", 5) == 0 && !entry_name[0]) {
-                snprintf(entry_name, sizeof entry_name, "%.127s", line + 5);
-            } else if (in_entry && type && strncmp(line, "MimeType=", 9) == 0) {
-                matches = lists(line + 9, type);
-            }
-        }
-        if (in) {
-            fclose(in);
-            if (matches) {
-                snprintf(label, size, "%s", entry_name[0] ? entry_name : name);
-                found = 1;
-            }
-        }
-    }
-    return found;
-}
-
-static int open_label_cache_lookup(const char *name, const char *type, char *label, size_t size, int *out_found)
-{
-    open_cache_check();
-    int has_type = type != NULL;
-    if (strlen(name) >= OPEN_NAME || (has_type && strlen(type) >= OPEN_TYPE)) {
-        return 0;
-    }
-    for (int i = 0; i < OPEN_LABEL_CACHE_SIZE; i++) {
-        struct label_cache_entry *e = &open_cache.entries[i];
-        if (!e->used || e->has_type != has_type || strcmp(e->name, name) != 0) continue;
-        if (has_type && strcmp(e->type, type) != 0) continue;
-        /* Every path the answer came from must still have the stamp it had:
-         * a file added, removed or changed (a fresh fixture included) misses. */
-        for (int k = 0; k < e->ndeps; k++) {
-            struct dir_stamp cur = read_stamp(e->deps[k].path);
-            if (!stamp_same(&cur, &e->deps[k].st)) {
-                label_entry_drop(e);
-                return 0;
-            }
-        }
-        if (e->found) snprintf(label, size, "%s", e->label);
-        *out_found = e->found;
-        return 1;
+    char paths[32][512];
+    int n = desktop_files(name, paths, 32);
+    for (int i = 0; i < n; i++) {
+        struct base_desktop_entry e;
+        if (base_desktop_load_at(AT_FDCWD, paths[i], &e) < 0) continue;
+        int matches = !type || lists(e.mime_types, type);
+        if (matches) snprintf(label, size, "%s", e.name && *e.name ? e.name : name);
+        base_desktop_clear(&e);
+        if (matches) return 1;
     }
     return 0;
 }
 
-static void open_label_cache_store(const char *name, const char *type, int found, const char *label,
-                                   char paths[][512], int npaths)
+static int cache_container(const char *name, const char *path, void *arg)
 {
-    if (strlen(name) >= OPEN_NAME || (type && strlen(type) >= OPEN_TYPE) || 3 + npaths > OPEN_DEP_MAX) {
-        return;
+    (void)path;
+    int *cap = arg, n = open_cache.ncontainers;
+    if (n == *cap) {
+        int next = *cap ? *cap * 2 : 16;
+        char (*more)[OPEN_NAME] = realloc(open_cache.containers, (size_t)next * sizeof *more);
+        if (!more) return -1;
+        open_cache.containers = more;
+        *cap = next;
     }
-    struct cache_dep *deps = malloc((size_t)(3 + npaths) * sizeof *deps);
-    if (!deps) return;
-    int k = 0;
-    /* The containers' list, and for a container its own configuration (the
-     * host flag and its desktop= list) and the folder its packages add to. */
-    snprintf(deps[k++].path, sizeof deps[0].path, "%s", CONTAINERS_CONF);
-    if (program_name(name)) {
-        snprintf(deps[k++].path, sizeof deps[0].path, "%s", OPEN_PROGRAM_DESKTOP);
-    } else {
-        snprintf(deps[k++].path, sizeof deps[0].path, CONTAINERS_CONF "/%s.conf", name);
-        snprintf(deps[k++].path, sizeof deps[0].path, OPEN_CONTAINERS "/%s/upper/usr/share/applications", name);
-    }
-    for (int i = 0; i < npaths; i++) {
-        size_t plen = strlen(paths[i]);
-        if (plen >= sizeof deps[0].path) {
-            free(deps);
-            return;
-        }
-        memcpy(deps[k++].path, paths[i], plen + 1);
-    }
-    for (int i = 0; i < k; i++) {
-        deps[i].st = read_stamp(deps[i].path);
-        if (stamp_racy(&deps[i].st)) {
-            free(deps);
-            return;
-        }
-    }
-    struct label_cache_entry *slot = &open_cache.entries[open_cache.next_slot % OPEN_LABEL_CACHE_SIZE];
-    open_cache.next_slot++;
-    label_entry_drop(slot);
-    slot->deps = deps;
-    slot->ndeps = k;
-    slot->has_type = type != NULL;
-    snprintf(slot->name, sizeof slot->name, "%s", name);
-    snprintf(slot->type, sizeof slot->type, "%s", type ? type : "");
-    slot->found = found;
-    snprintf(slot->label, sizeof slot->label, "%s", found ? label : "");
-    slot->used = 1;
-}
-
-static int desktop_entry(const char *name, const char *type, char *label, size_t size)
-{
-    int cached_found = 0;
-    if (open_label_cache_lookup(name, type, label, size, &cached_found)) {
-        return cached_found;
-    }
-    char out[128] = "", paths[32][512];
-    int npaths = 0;
-    int found = desktop_entry_uncached(name, type, out, sizeof out, paths, &npaths);
-    if (found) snprintf(label, size, "%s", out);
-    open_label_cache_store(name, type, found, out, paths, npaths);
-    return found;
-}
-
-static int by_name(const void *a, const void *b)
-{
-    return strcmp(a, b);
+    snprintf(open_cache.containers[open_cache.ncontainers++], OPEN_NAME, "%s", name);
+    return 0;
 }
 
 static void refresh_container_list(void)
 {
     open_cache_check();
     if (open_cache.containers_valid) return;
-    DIR *dir = opendir(CONTAINERS_CONF);
-    struct dirent *e;
-    int n = 0, cap = 0;
-    char (*list)[OPEN_NAME] = NULL;
-    while (dir && (e = readdir(dir)) != NULL) {
-        char name[OPEN_NAME];
-        size_t len = strlen(e->d_name);
-        if (len <= 5 || len - 5 >= OPEN_NAME || strcmp(e->d_name + len - 5, ".conf") != 0) {
-            continue;
-        }
-        snprintf(name, sizeof name, "%.*s", (int)(len - 5), e->d_name);
-        if (!base_valid_app_name(name, 0)) {
-            continue;
-        }
-        if (n == cap) {
-            int ncap = cap ? cap * 2 : 16;
-            char (*more)[OPEN_NAME] = realloc(list, (size_t)ncap * sizeof *more);
-            if (!more) break;
-            list = more;
-            cap = ncap;
-        }
-        memcpy(list[n++], name, OPEN_NAME);
-    }
-    if (dir) {
-        closedir(dir);
-    }
-    /* A stable order: by name. */
-    if (n > 1) qsort(list, (size_t)n, OPEN_NAME, by_name);
     free(open_cache.containers);
-    open_cache.containers = list;
-    open_cache.ncontainers = n;
-    open_cache.containers_valid = !stamp_racy(&open_cache.conf_dir_stamp);
+    open_cache.containers = NULL;
+    open_cache.ncontainers = 0;
+    int cap = 0, rc = base_presets_each(CONTAINERS_CONF, cache_container, &cap);
+    if (rc < 0) say("%s: cannot list presets: %s", CONTAINERS_CONF, strerror(errno));
+    open_cache.containers_valid = rc == 0 && !stamp_racy(&open_cache.conf_dir_stamp);
 }
 
 /* The containers there are (CONTAINERS_CONF/NAME.conf), those that open
@@ -749,26 +568,18 @@ int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
     }
     int files = desktop_files(name, paths, 32), n = 0;
     for (int i = 0; i < files && n < max; i++) {
-        FILE *in = fopen(paths[i], "re");
-        if (!in) {
-            continue;
-        }
+        struct base_desktop_entry e;
+        if (base_desktop_load_at(AT_FDCWD, paths[i], &e) < 0) continue;
         const char *slash = strrchr(paths[i], '/'), *base = slash ? slash + 1 : paths[i];
         snprintf(ids[n++], OPEN_WINDOW_ID, "%.*s", (int)(strlen(base) - 8), base);
-        char line[256];
-        while (fgets(line, sizeof line, in) && n < max) {
-            if (strncmp(line, "StartupWMClass=", 15) == 0) {
-                line[strcspn(line, "\r\n")] = '\0';
-                snprintf(ids[n++], OPEN_WINDOW_ID, "%.127s", line + 15);
-                break;
-            }
-        }
-        fclose(in);
+        if (n < max && e.startup_wm_class && *e.startup_wm_class)
+            snprintf(ids[n++], OPEN_WINDOW_ID, "%.127s", e.startup_wm_class);
+        base_desktop_clear(&e);
     }
     /* Its command's name: the app id GTK and Qt give a window when the
      * program sets none (g_get_prgname, QCoreApplication::applicationName:
      * argv[0]'s base name), as its dialogs have. */
-    struct program_conf c;
+    struct base_container_conf c;
     const char *slash;
     if (!program_name(name) && n < max) {
         program_conf(name, &c);
@@ -816,7 +627,7 @@ int open_window_vm_tagged(const char *app_id, const char *title)
 
 /* VM app name's tag (its launcher's -name), or 0 if it has none: a compute
  * VM's name (vm_name, else the app's) as locachy-compute accepts names. */
-static int vm_tag(const char *name, const struct program_conf *c, char *tag, size_t size)
+static int vm_tag(const char *name, const struct base_container_conf *c, char *tag, size_t size)
 {
     if (strcmp(c->vm_kind, "winmaint") == 0) {
         return snprintf(tag, size, "locachy-winmaint") < (int)size;
@@ -862,7 +673,7 @@ int open_window_matches(const char *name, const char *app_id, const char *title)
     if (!base_valid_app_name(name, 0)) {
         return 0;
     }
-    struct program_conf c;
+    struct base_container_conf c;
     program_conf(name, &c);
     if (open_window_vm_tagged(app_id, title)) {
         /* A managed VM's window: that VM's alone, never an app id's. */
@@ -878,6 +689,23 @@ int open_window_matches(const char *name, const char *app_id, const char *title)
     int n = open_window_ids(name, ids, 16);
     for (int i = 0; i < n; i++) {
         if (strcasecmp(app_id, ids[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int base_window_owner(const struct base_window_ref *window, char *out, size_t size)
+{
+    if (!out || !size) { errno = EINVAL; return -1; }
+    out[0] = '\0';
+    refresh_container_list();
+    for (int depth = 0; window && depth < 8; window = window->parent, depth++) {
+        for (int i = 0; i < open_cache.ncontainers; i++) {
+            const char *name = open_cache.containers[i];
+            if (!open_window_matches(name, window->app_id, window->title)) continue;
+            if (strlen(name) >= size) { errno = ENAMETOOLONG; return -1; }
+            strcpy(out, name);
             return 1;
         }
     }
@@ -925,6 +753,56 @@ int open_rule(const char *type, char *name, size_t size)
         fclose(in);
     }
     return found;
+}
+
+void base_open_choice_clear(struct base_open_choice *out)
+{
+    if (!out) return;
+    for (size_t i = 0; i < out->count; i++) {
+        free(out->items[i].name);
+        free(out->items[i].label);
+    }
+    free(out->items);
+    free(out->preferred);
+    *out = (struct base_open_choice){ 0 };
+}
+
+int base_open_choose(const char *type, size_t max, int all, struct base_open_choice *out)
+{
+    if (!type || !*type || !out || !max || max > INT_MAX || max > SIZE_MAX / OPEN_NAME) {
+        errno = EINVAL;
+        return -1;
+    }
+    *out = (struct base_open_choice){ 0 };
+    char (*names)[OPEN_NAME] = calloc(max < 2 ? 2 : max, sizeof *names);
+    if (!names) return -1;
+    char preferred[OPEN_NAME] = "";
+    out->rule = open_rule(type, preferred, sizeof preferred);
+    int n = open_candidates(type, names, max < 2 ? 2 : (int)max);
+    if (out->rule == OPEN_NO_RULE && n == 1) strcpy(preferred, names[0]);
+    if (preferred[0] && !(out->preferred = strdup(preferred))) goto fail;
+    out->ask = !out->preferred;
+    out->all = all || n == 0;
+    if (out->all) n = open_containers(names, (int)max);
+    if ((size_t)n > max) n = (int)max;
+    if (n && !(out->items = calloc((size_t)n, sizeof *out->items))) goto fail;
+    for (int i = 0; i < n; i++) {
+        struct base_open_candidate *candidate = &out->items[out->count++];
+        char label[256];
+        open_label(names[i], type, label, sizeof label);
+        candidate->name = strdup(names[i]);
+        candidate->label = strdup(label);
+        if (!candidate->name || !candidate->label) goto fail;
+    }
+    free(names);
+    return 0;
+fail: {
+    int error = errno;
+    free(names);
+    base_open_choice_clear(out);
+    errno = error;
+    return -1;
+}
 }
 
 struct rule_change { const char *type, *value; };
@@ -1039,7 +917,7 @@ int open_request_publish(const char *with, const char *target)
 
 int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max)
 {
-    open_cache_invalidate();
+    base_window_owner_invalidate();
     FILE *in = fopen(OPEN_RULES, "re");
     char line[256];
     int n = 0;

@@ -35,6 +35,7 @@ void key_close_kept(void) {}
 const char *keys_text(void) { return NULL; } /* absent: K_TEXT types nothing */
 int clipboard_get(int primary, int *fd, size_t *size) { (void)primary; (void)fd; (void)size; return -1; }
 int clipboard_set(int primary, const void *text, size_t size) { (void)primary; (void)text; (void)size; return -1; }
+const char *clipboard_error(int status) { (void)status; return "unavailable"; }
 void tty_backend_maybe_sudo(int argc, char **argv) { (void)argc; (void)argv; }
 
 static char *dpath(const char *rel)
@@ -125,6 +126,30 @@ int jobs_status(int id, struct jobs_row *row, char *why, size_t size)
 }
 
 int jobs_ended(const struct jobs_row *row) { return strcmp(row->state, "running") != 0; }
+unsigned jobs_state_flags(const char *state)
+{
+    if (!state) return 0;
+    if (!strcmp(state, "running")) return JOBS_STATE_RUNNING;
+    if (!strcmp(state, "done")) return JOBS_STATE_TERMINAL | JOBS_STATE_DONE;
+    if (!strcmp(state, "failed")) return JOBS_STATE_TERMINAL | JOBS_STATE_FAILED;
+    if (!strcmp(state, "cancelled")) return JOBS_STATE_TERMINAL | JOBS_STATE_CANCELLED;
+    return 0;
+}
+int jobs_watch_step(struct jobs_watch *watch, double now, unsigned attach_policy, struct jobs_watch_event *event)
+{
+    (void)attach_policy;
+    event->kind = JOBS_WATCH_IDLE;
+    if (now < watch->next) return 0;
+    watch->next = now + watch->interval;
+    if (watch->id > 0) {
+        char why[128];
+        if (jobs_status(watch->id, &event->row, why, sizeof why) < 0) return -1;
+        event->kind = jobs_ended(&event->row) ? JOBS_WATCH_END : JOBS_WATCH_ACTIVE;
+        if (event->kind == JOBS_WATCH_END) watch->id = 0;
+        return 1;
+    }
+    return 0;
+}
 void jobs_log_path(int id, char *out, size_t size) { snprintf(out, size, "%s/job-%d.log", dir, id); }
 int jobs_mine(struct jobs_row *rows, int max) { (void)rows; (void)max; return 0; }
 const char *jobs_state_label(const char *state) { return state; }
@@ -207,6 +232,14 @@ int key_poll_timeout(int fd, int timeout)
     return k;
 }
 
+int key_get(void) { return key_poll_timeout(-1, -1); }
+int key_poll_many(struct pollfd *extra, size_t count, int timeout)
+{
+    (void)extra;
+    (void)count;
+    return key_poll_timeout(-1, timeout);
+}
+
 static int count_of(const char *haystack, const char *needle)
 {
     int n = 0;
@@ -260,7 +293,7 @@ int main(int argc, char **argv)
             "  bios-list) printf 'SecurityChip\\tInactive\\tActive;Inactive;Disable\\tenumeration\\tTPM\\n' ;;\n"
             "  bios-set) printf '%%s = %%s\\n' \"$2\" \"$3\" ;;\n"
             "  spi-programmers) printf 'internal\\t1\\tInternal SPI\\nch341a_spi\\t1\\tWCH CH341A\\n' ;;\n"
-            "  spi-probe) printf 'CHIP\\tW25Q64.V\\t4096\\tfd,gbe,bios\\nProbed OK\\n' ;;\n"
+            "  spi-probe) printf 'CHIP\\tW25Q64.V\\t4096\\tfd,gbe,bios\\nProbing...\\rProbed OK\\n' ;;\n"
             "  *) echo \"done $*\" ;;\n"
             "esac\n", dir);
     fclose(hf);
@@ -295,40 +328,46 @@ int main(int argc, char **argv)
     assert(firmware_main(1, fw_argv) == 0 && step == 1);
     puts("PASS firmware: Esc, q, Alt+q and home's key at the top stay; F1 helps; Ctrl+Q and the window's close quit");
 
-    /* 1. Devices page -> Enter releases -> select downgrade -> N cancel -> Y confirm -> wait -> Esc -> Tab BIOS -> Right cycles -> Tab SPI -> Right selects ch341a_spi -> 'p' probe -> wait;
-     * q in the releases goes back as Esc does; Shift+Tab goes back a page. */
+    /* 1. Devices page -> Enter releases -> select downgrade -> n cancel -> y confirm -> wait -> Esc ->
+     * Ctrl+Shift+Tab twice to BIOS -> Right cycles -> Ctrl+Tab SPI -> Right selects ch341a_spi -> 'p' probe -> wait;
+     * q in the releases goes back as Esc does. */
+    #define CTRL_TAB KEY('\t', KEYS_CTRL)
+    #define CTRL_STAB KEY('\t', KEYS_CTRL | KEYS_SHIFT)
     script = (const int[]){
         '\n', K_DOWN, '\n', 'n', '\n', 'y', -1, -1, 27,
-        '\n', 'q', KEY('\t', KEYS_SHIFT), KEY('\t', KEYS_SHIFT), K_RIGHT,
-        '\t', K_RIGHT, 'p', -1, -1,
+        '\n', 'q', CTRL_STAB, CTRL_STAB, K_RIGHT,
+        CTRL_TAB, K_RIGHT, 'p', -1, -1,
         CTRL_Q, 0
     };
     step = 0;
     assert(firmware_main(1, fw_argv) == 0);
     assert(detected_bytes == 4096 && strstr(detected_chip, "W25Q64.V") != NULL);
+    assert(screen_contains("Probed OK") && !screen_contains("Probing..."));
     assert(page == PAGE_SPI && !in_releases);
 
-    /* 2. SPI write guard: wrong-sized 2048B image is refused before confirmation; 4096B image asks Y/N, N cancels, Y writes */
+    /* 2. SPI write guard: wrong-sized 2048B image is refused before confirmation; 4096B image asks y/n, n cancels, y writes */
     snprintf(picked_file, sizeof picked_file, "%s", bad_rom);
     script = (const int[]){ 'w', CTRL_Q, 0 };
     step = 0;
     assert(firmware_main(1, fw_argv) == 0);
     assert(screen_contains("Refused: image is 2048 B, but probed chip is 4096 B."));
 
-    /* The question: Alt+y, home's key, q and other keys are no answer; it
-     * waits (Ctrl+Q quits with it unanswered, nothing written); Enter is no. */
+    /* The confirmation dialog waits through Space, Alt+y, home's key, q, x and K_SHOWN;
+     * Ctrl+Q quits with it unanswered and nothing written; Enter and Esc cancel cleanly. */
     char calls[4096] = "";
     snprintf(picked_file, sizeof picked_file, "%s", good_rom);
-    script = (const int[]){ 'w', KEY('y', KEYS_ALT), K_ACT_HOME, 'q', 'x', K_SHOWN, CTRL_Q, 0 };
+    script = (const int[]){ 'w', ' ', KEY('y', KEYS_ALT), K_ACT_HOME, 'q', 'x', K_SHOWN, CTRL_Q, 0 };
     step = 0;
-    assert(firmware_main(1, fw_argv) == 0 && confirming == CONF_SPI_WRITE);
-    confirming = CONF_NONE;
+    assert(firmware_main(1, fw_argv) == 0 && step == 8);
     script = (const int[]){ 'w', '\n', CTRL_Q, 0 };
     step = 0;
-    assert(firmware_main(1, fw_argv) == 0 && confirming == CONF_NONE && screen_contains("Cancelled; nothing written."));
+    assert(firmware_main(1, fw_argv) == 0 && screen_contains("Cancelled; nothing written."));
+    script = (const int[]){ 'w', 27, CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && screen_contains("Cancelled; nothing written."));
     read_calls(calls, sizeof calls);
     assert(count_of(calls, "spi-write") == 0);
-    puts("PASS firmware: a question waits through Alt+y, home's key, q and a return to the screen; Enter is no");
+    puts("PASS firmware: confirmation waits through Space, Alt+y, home's key, q and K_SHOWN; Enter and Esc cancel");
 
     script = (const int[]){ 'w', 'n', 'w', 'y', -1, -1, CTRL_Q, 0 };
     step = 0;
@@ -361,12 +400,12 @@ int main(int argc, char **argv)
     assert(firmware_main(1, fw_argv) == 0);
     assert(screen_contains("fwupd failed: locachy-firmware: fwupd: daemon is broken (code 14)"));
     assert(!screen_contains("No updatable devices reported yet"));
-    script = (const int[]){ '\t', CTRL_Q, 0 };
+    script = (const int[]){ CTRL_TAB, CTRL_Q, 0 };
     step = 0;
     assert(firmware_main(1, fw_argv) == 0 && page == PAGE_BIOS);
     assert(screen_contains("BIOS settings not read: No kernel firmware attributes, and fwupd: denied"));
     assert(!screen_contains("No kernel firmware-attributes exposed"));
-    script = (const int[]){ '\t', CTRL_Q, 0 };
+    script = (const int[]){ CTRL_TAB, CTRL_Q, 0 };
     step = 0;
     assert(firmware_main(1, fw_argv) == 0 && page == PAGE_SPI && nprogs >= 1 && strcmp(progs[0].spec, "internal") == 0);
     assert(screen_contains("USB programmers not listed: flashrom -L failed"));

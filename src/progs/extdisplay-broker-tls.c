@@ -7,12 +7,10 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdarg.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <openssl/crypto.h>
@@ -20,6 +18,7 @@
 #include <openssl/ssl.h>
 
 #include "extdisplay-broker-protocol.h"
+#include "file-io.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -53,47 +52,6 @@ int extdisplay_broker_code_encode(const unsigned char key[EXTDISPLAY_BROKER_KEY_
     text[out] = 0;
     OPENSSL_cleanse(&buffer, sizeof buffer);
     return symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS ? 0 : -1;
-}
-
-int extdisplay_broker_code_decode(const char *text, size_t length, unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES])
-{
-    unsigned char output[EXTDISPLAY_BROKER_KEY_BYTES];
-    uint32_t accumulator = 0;
-    int pending = 0, symbols = 0, count = 0, status = -1;
-    if (!text || !key) return -1;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char byte = (unsigned char)text[i];
-        uint32_t value;
-        if (byte == '-' || byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n') continue;
-        if (byte >= 'A' && byte <= 'Z') value = byte - 'A';
-        else if (byte >= 'a' && byte <= 'z') value = byte - 'a';
-        else if (byte >= '2' && byte <= '7') value = byte - '2' + 26;
-        else goto done;
-        if (++symbols > EXTDISPLAY_BROKER_CODE_SYMBOLS) goto done;
-        accumulator = (accumulator << 5) | value;
-        pending += 5;
-        if (pending >= 8) {
-            pending -= 8;
-            output[count++] = (unsigned char)((accumulator >> pending) & 0xff);
-            accumulator &= (1u << pending) - 1;
-        }
-    }
-    if (symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS && count == EXTDISPLAY_BROKER_KEY_BYTES && pending == 2 &&
-        accumulator == 0) {
-        memcpy(key, output, EXTDISPLAY_BROKER_KEY_BYTES);
-        status = 0;
-    }
-done:
-    OPENSSL_cleanse(output, sizeof output);
-    OPENSSL_cleanse(&accumulator, sizeof accumulator);
-    return status;
-}
-
-long long extdisplay_broker_now_ms(void)
-{
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 int extdisplay_broker_tls_init(void)
@@ -226,7 +184,7 @@ int extdisplay_broker_tls_verify(SSL *ssl)
 static int wait_fd(int fd, short events, long long deadline_ms)
 {
     for (;;) {
-        long long left = deadline_ms < 0 ? -1 : deadline_ms - extdisplay_broker_now_ms();
+        long long left = deadline_ms < 0 ? -1 : deadline_ms - base_monotonic_ms();
         struct pollfd p = { fd, events, 0 };
         if (deadline_ms >= 0 && left <= 0) return -1;
         int n = poll(&p, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);

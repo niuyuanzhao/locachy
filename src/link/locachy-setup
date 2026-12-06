@@ -11,24 +11,11 @@ RC=${LOCACHY_SETUP_RC:-/etc/locachy/rc.conf}
 NETWORK=${LOCACHY_NETWORK_CLIENT:-/usr/local/lib/locachy/network-client}
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
-rc_update() {
-    python3 -IB - "$SCRIPT_DIR" "$RC" "$@" <<'PY'
-import os, sys
-sys.path[:0] = [d for d in (sys.argv[1], "/usr/local/lib/locachy") if d not in sys.path]
-import locachy_config
-changes = [tuple(a.split("=", 1)) if "=" in a else (a, None) for a in sys.argv[3:]]
-locachy_config.update(os.path.abspath(sys.argv[2]), changes)
-PY
-}
+config=$SCRIPT_DIR/locachy_config.py
+[ -f "$config" ] || config=/usr/local/lib/locachy/locachy_config.py
 
-rc_get() {
-    python3 -IB - "$SCRIPT_DIR" "$RC" "$1" <<'PY'
-import sys
-sys.path[:0] = [d for d in (sys.argv[1], "/usr/local/lib/locachy") if d not in sys.path]
-import locachy_config
-print(locachy_config.read_conf_file(sys.argv[2]).get(sys.argv[3], ""))
-PY
-}
+rc_update() { python3 -IB "$config" change "$RC" "$@"; }
+rc_get() { python3 -IB "$config" get --path "$RC" --unlayered --default '' "$1"; }
 
 validate_ipv6_addr() {
     python3 -IB - "$1" <<'PY'

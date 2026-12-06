@@ -77,7 +77,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     CHECK(ui_apply(s, d)); CHECK(ui_exists("created.c")); CHECK(file_bytes(at_dir("created.c"))[0] == '\0');
     struct stat st; CHECK(stat(at_dir("created.c"), &st) == 0); if (is_root) CHECK(st.st_uid == EDIT_USER);
     struct doc *created = ui_doc("created.c"); CHECK(created && text_is(created, "int created;\n") && doc_modified(created));
-    language_close_now(created);
+    close_doc_views(created);
     put_file(at_dir("exists.txt"), "kept\n");
     ui_change(ED_LSP_EDIT_CREATE, "exists.txt", NULL); CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "already exists"));
     ui_change(ED_LSP_EDIT_CREATE, "exists.txt", NULL)->ignore_if_exists = TRUE; CHECK(ui_apply(s, d)); CHECK(!strcmp(file_bytes(at_dir("exists.txt")), "kept\n"));
@@ -121,7 +121,7 @@ static void lsp_ui_resources(struct language_server *s, struct doc *d)
     struct doc *target = open_file(at_dir("exists.txt")); CHECK(target && doc_insert(target, 0, "x", 1) == 0); show_doc(active, d);
     ui_change(ED_LSP_EDIT_RENAME, "exists.txt", "b.txt")->overwrite = TRUE; CHECK(!ui_apply(s, d)); CHECK(strstr(language_failure, "unsaved changes"));
     CHECK(!strcmp(file_bytes(at_dir("b.txt")), "bee\n") && !strcmp(file_bytes(at_dir("exists.txt")), "kept\n") && text_is(target, "xkept\n"));
-    CHECK(doc_undo(target, &c, &a)); language_close_now(target); CHECK(ui_leftovers() == 0);
+    CHECK(doc_undo(target, &c, &a)); close_doc_views(target); CHECK(ui_leftovers() == 0);
 
     /* DeleteFile of an open modified document asks as closing does: Cancel
      * aborts the whole edit (the earlier CreateFile is undone), Discard applies. */
@@ -248,7 +248,9 @@ int main(int argc, char **argv)
     char *real = realpath(argv[1], NULL); snprintf(test_dir, sizeof test_dir, "%s", real); free(real);
     snprintf(lsp_test_home, sizeof lsp_test_home, "%s-home", test_dir);
     CHECK(mkdir(lsp_test_home, 0700) == 0); if (is_root) CHECK(chown(lsp_test_home, EDIT_USER, EDIT_USER) == 0);
-    ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); spaces[0] = (struct space){.cur = -1, .share = 1000}; CHECK(edit_layout_init(&view_layout) == 0);
+    ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    spaces[0] = (struct space){.cur = -1};
+    CHECK(edit_layout_init(&view_layout) == 0);
     char path[PATH_MAX]; snprintf(path, sizeof path, "%s/sample.cpp", test_dir);
     const char *code = "// Unicode 😀 中\nint add(int a, int b) { return a+b; }\nint main() { int value=add(1, 2); return value; }\n";
     CHECK(chmod(test_dir, 0755) == 0); /* mktemp parent must also be searchable by EDIT_USER. */

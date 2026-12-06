@@ -85,27 +85,33 @@ locachy_in_netns() {
     [ -n "$self_id" ] && [ "$self_id" = "$ns_id" ]
 }
 
+# A FIFO held open by this shell lets the read builtin do bounded waits
+# without a sleep process. Discard its name after opening it.
+locachy_idle_fd() { # TEMP_PREFIX FD
+    local wait_dir status=0
+    wait_dir=$(mktemp -d "$1.XXXXXXXX") || return 1
+    case "$2" in
+    4) mkfifo -m 0600 "$wait_dir/fifo" && exec 4<>"$wait_dir/fifo" || status=1 ;;
+    8) mkfifo -m 0600 "$wait_dir/fifo" && exec 8<>"$wait_dir/fifo" || status=1 ;;
+    *) status=1 ;;
+    esac
+    rm -f "$wait_dir/fifo"
+    rmdir "$wait_dir"
+    return "$status"
+}
+
+idle_wait() { IFS= read -r -t "$1" -u "${2:-8}" _ || true; }
+
 # Wait up to TENTHS * 0.1 s (default 50 = 5 s) for /run/netns/NS to exist.
 locachy_wait_netns() {
-    local ns=${1:-$LOCACHY_NETNS_DEFAULT} limit=${2:-50} i=0 wait_dir=
+    local ns=${1:-$LOCACHY_NETNS_DEFAULT} limit=${2:-50} i=0 fifo=0
     [ -e "/run/netns/$ns" ] && return 0
-    if wait_dir=$(mktemp -d "${TMPDIR:-/tmp}/locachy-netns-wait.XXXXXXXX" 2>/dev/null); then
-        if mkfifo -m 0600 "$wait_dir/fifo" 2>/dev/null && exec 4<>"$wait_dir/fifo"; then
-            rm -rf "$wait_dir"
-            while [ ! -e "/run/netns/$ns" ] && [ "$i" -lt "$limit" ]; do
-                IFS= read -r -t 0.1 -u 4 _ || true
-                i=$((i + 1))
-            done
-            exec 4<&-
-            [ -e "/run/netns/$ns" ]
-            return
-        fi
-        rm -rf "$wait_dir"
-    fi
+    locachy_idle_fd "${TMPDIR:-/tmp}/locachy-netns-wait" 4 2>/dev/null && fifo=1
     while [ ! -e "/run/netns/$ns" ] && [ "$i" -lt "$limit" ]; do
-        sleep 0.1
+        if [ "$fifo" = 1 ]; then idle_wait 0.1 4; else sleep 0.1; fi
         i=$((i + 1))
     done
+    [ "$fifo" = 0 ] || exec 4<&-
     [ -e "/run/netns/$ns" ]
 }
 
@@ -119,4 +125,62 @@ locachy_netns_run() {
     else
         ip netns exec "$ns" "$@"
     fi
+}
+
+# fd 9 stays open in the actual daemon for its entire lifetime. The short
+# Python policy lock is never held while a daemon is started or stopped.
+layer_policy() { python3 "${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}" "$@"; }
+
+layer_claim() {
+    layer=$1
+    export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
+    POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
+    mkdir -p "$POLICY_STATE" && exec 9>"$POLICY_STATE/$layer.lifecycle.lock" || return 1
+    flock -x 9 && TOKEN=$(layer_policy daemon claim "$layer")
+}
+
+layer_finish() {
+    trap - EXIT
+    [ "${idle_open:-0}" = 0 ] || exec 8<&-
+    layer_policy daemon release "$layer" "$TOKEN" "$@"
+}
+
+idle_setup() {
+    locachy_idle_fd "$POLICY_STATE/.$layer-idle" 8 && idle_open=1
+}
+
+layer_stop_child() {
+    [ -z "$1" ] || { kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
+}
+
+layer_watch_file() { # PATH STAMP
+    [ -z "${layer_stamp:-}" ] || rm -f "$layer_stamp"
+    layer_stamp= layer_body= layer_present=0 layer_file=$1
+    [ -r "$layer_file" ] || return 0
+    layer_present=1
+    IFS= read -r -d '' layer_body <"$layer_file" || true
+    if touch -r "$layer_file" "$2"; then
+        layer_stamp=$2
+    fi
+}
+
+layer_file_changed() {
+    local body=
+    if [ "$layer_present" = 0 ]; then
+        [ -r "$layer_file" ]
+        return
+    fi
+    [ -r "$layer_file" ] || return 0
+    if [ -n "$layer_stamp" ] && { [ "$layer_file" -nt "$layer_stamp" ] || [ "$layer_file" -ot "$layer_stamp" ]; }; then
+        return 0
+    fi
+    IFS= read -r -d '' body <"$layer_file" || true
+    [ "$body" != "$layer_body" ]
+}
+
+layer_exit() { # PID [--failed REASON]
+    layer_stop_child "$1"
+    shift
+    [ -z "${layer_stamp:-}" ] || rm -f "$layer_stamp"
+    layer_finish "$@"
 }

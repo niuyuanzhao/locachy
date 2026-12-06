@@ -27,7 +27,15 @@ for path in sys.argv[1:]:
 echo "PASS syntax checks (locachy-boot, locachy-winmaint, locachy-winiso, locachy-efi)"
 
 echo "=== [2/7] Python unit, GPT, dm-linear, seed, EFI & lock tests ==="
-python3 -B - "$SRC" "$TMP" <<'PY'
+missing=()
+for tool in mkfs.fat mcopy mdel mdir mmd mtype; do
+    command -v "$tool" >/dev/null || missing+=("$tool")
+done
+if ((${#missing[@]})); then
+    printf 'FAIL Winmaint FAT image prerequisites missing: %s. Install dosfstools and mtools, then rerun.\n' "${missing[*]}" >&2
+    exit 1
+fi
+python3 -u -B - "$SRC" "$TMP" <<'PY'
 import contextlib
 import fcntl
 import importlib.machinery
@@ -60,6 +68,13 @@ efi = load_script("locachy_efi", SRC / "link/locachy-efi")
 
 
 class WinmaintTests(unittest.TestCase):
+    # Fixture values are independent of the production descriptor so a change to
+    # a published partition name or GPT type cannot silently update expectations.
+    LABEL_ESP, LABEL_MSR, LABEL_C = "LOCACHY_WIN_ESP", "LOCACHY_WIN_MSR", "LOCACHY_WIN_C"
+    GPT_TYPE_ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+    GPT_TYPE_MSR = "e3c9e316-0b5c-4db8-817d-f92df00215ae"
+    GPT_TYPE_BASIC = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+
     def make_phys_disk(self, name, size_gib=64, root_gib=8):
         img = TMP / name
         with open(img, "wb") as f:
@@ -117,14 +132,18 @@ class WinmaintTests(unittest.TestCase):
         # Build virtual GPT head/tail blobs and assemble a sparse dm-linear equivalent image.
         head_out = TMP / "gpt-head.img"
         tail_out = TMP / "gpt-tail.img"
+        triplet["esp"]["attributes"] = 1  # Preserve a nonzero physical GPT attribute in the VM.
         head_bytes, tail_bytes, layout = wm.build_virtual_gpt_blobs(gpt_after["disk_guid"], triplet)
         head_out.write_bytes(head_bytes)
         tail_out.write_bytes(tail_bytes)
 
         # Verify dm-linear table mentions ONLY loop head, p4, p5, p6, loop tail (never p1/p2/p3).
         table = wm.dm_linear_table("/dev/loop0", "/dev/nvme0n1p4", "/dev/nvme0n1p5", "/dev/nvme0n1p6", "/dev/loop1", layout)
-        lines = table.strip().splitlines()
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(table, "0 2048 linear /dev/loop0 0\n"
+                               "2048 262144 linear /dev/nvme0n1p4 0\n"
+                               "264192 32768 linear /dev/nvme0n1p5 0\n"
+                               "296960 100663296 linear /dev/nvme0n1p6 0\n"
+                               "100960256 2048 linear /dev/loop1 0\n")
         for forbidden in ("nvme0n1p1", "nvme0n1p2", "nvme0n1p3"):
             self.assertNotIn(forbidden, table)
 
@@ -154,7 +173,9 @@ class WinmaintTests(unittest.TestCase):
         self.assertEqual(vg["disk_guid"], gpt_after["disk_guid"])
         vt = wm.find_winmaint_triplet(vg)
         self.assertIsNotNone(vt)
-        for key in ("esp", "msr", "c"):
+        for partn, key in enumerate(("esp", "msr", "c"), 1):
+            self.assertEqual(vt[key]["partn"], partn)
+            self.assertEqual(vt[key]["attributes"], triplet[key]["attributes"])
             self.assertEqual(vt[key]["part_guid"], triplet[key]["part_guid"])
             self.assertEqual(vt[key]["type_guid"], triplet[key]["type_guid"])
             self.assertEqual(vt[key]["sectors"], triplet[key]["sectors"])
@@ -176,19 +197,42 @@ class WinmaintTests(unittest.TestCase):
         phys = self.make_phys_disk("phys-esp.img", size_gib=64, root_gib=8)
         gpt, triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
         wm.format_winmaint_esp_and_msr(phys, triplet, is_image=True)
-        spec = f"{phys}@@{triplet['esp']['start_lba'] * 512}"
+        offset = triplet["esp"]["start_lba"]
+        spec = f"{phys}@@{offset * 512}"
+        self.assertIs(wm.esp_boot_files(phys, offset_bytes=offset * 512)["bootmgfw_present"], False)
+        self.assertIsNone(wm.esp_boot_files(phys)["bootmgfw_present"])
         subprocess.run(["mmd", "-i", spec, "::/EFI", "::/EFI/BOOT", "::/EFI/Microsoft", "::/EFI/Microsoft/Boot"], check=True)
         stub = TMP / "stub.efi"
         stub.write_bytes(b"MZ-stub")
         subprocess.run(["mcopy", "-i", spec, str(stub), "::/EFI/BOOT/BOOTX64.EFI"], check=True)
         subprocess.run(["mcopy", "-i", spec, str(stub), "::/EFI/Microsoft/Boot/bootmgfw.efi"], check=True)
 
-        info = wm.sanitize_esp_image(phys, triplet["esp"]["start_lba"])
+        argv = ["sanitize-esp", "--image", str(phys)]
+        with wm.winmaint_lock(phys.with_name(phys.name + ".winmaint.lock")), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(wm.main(argv), 1)
+        # QEMU also holds an fcntl byte-range lock on its raw backing file.
+        with subprocess.Popen([sys.executable, "-c", "import fcntl,sys; f=open(sys.argv[1],'rb'); "
+                               "fcntl.lockf(f,fcntl.LOCK_SH); print('held',flush=True); sys.stdin.read()", str(phys)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "held")
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(wm.main(argv), 1)
+                self.assertIn("is in use", errors.getvalue())
+            finally:
+                holder.stdin.close()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(wm.main(argv), 0)
+        info = json.loads(out.getvalue())
         self.assertTrue(any(p.lower().endswith("/bootx64.efi") for p in info["removed"]), info)
         self.assertTrue(info["bootmgfw_present"])
 
         # Second call is idempotent: nothing left to remove, bootmgfw still present.
-        info2 = wm.sanitize_esp_image(phys, triplet["esp"]["start_lba"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(wm.main(argv), 0)
+        info2 = json.loads(out.getvalue())
         self.assertEqual(info2["removed"], [])
         self.assertTrue(info2["bootmgfw_present"])
         print("PASS Layer-1 sanitize-esp strips p4 \\EFI\\BOOT\\BOOTX64.EFI while keeping bootmgfw.efi")
@@ -632,8 +676,8 @@ class WinmaintTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("-display") + 1], "gtk,gl=off,window-close=off")
             argv_gtk = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display_spec="gtk,zoom-to-fit=on")
             self.assertEqual(argv_gtk[argv_gtk.index("-display") + 1], "gtk,zoom-to-fit=on,window-close=off")
-            self.assertEqual(wm.qemu_gtk_display("gtk,window-close=on"), "gtk,window-close=on")
-            self.assertEqual(wm.qemu_gtk_display("none"), "none")
+            self.assertEqual(wm.locachy_vm.qemu_gtk_display("gtk,window-close=on"), "gtk,window-close=on")
+            self.assertEqual(wm.locachy_vm.qemu_gtk_display("none"), "none")
             self.assertEqual(argv[argv.index("-qmp") + 1], "unix:/tmp/q.sock,server=on,wait=off")
             argv_no_qmp = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars")
             self.assertNotIn("-qmp", argv_no_qmp)
@@ -777,8 +821,8 @@ class WinmaintTests(unittest.TestCase):
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o755)
         with mock.patch.dict(os.environ, {"LOCACHY_VIRTIOFSD": str(stub)}):
-            self.assertEqual(wm.find_virtiofsd(), str(stub))
-        vargv = wm.virtiofsd_argv("/usr/lib/virtiofsd", "/srv/data", "/run/x/virtiofs-0.sock")
+            self.assertEqual(wm.locachy_vm.find_virtiofsd(), str(stub))
+        vargv = wm.locachy_vm.virtiofsd_argv("/srv/data", "/run/x/virtiofs-0.sock", binary="/usr/lib/virtiofsd", sandbox="namespace")
         self.assertEqual(vargv[0], "/usr/lib/virtiofsd")
         for need in ("--socket-path=/run/x/virtiofs-0.sock", "--shared-dir=/srv/data",
                      "--sandbox=namespace", "--cache=auto"):
@@ -818,8 +862,8 @@ class WinmaintTests(unittest.TestCase):
              mock.patch.object(wm, "LOCK_PATH", TMP / "vm-cli.lock"), \
              mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)), \
              mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)), \
-             mock.patch.object(wm, "qemu_device_names", return_value={"virtio-vga", "virtio-blk-pci"}), \
-             mock.patch.object(wm, "choose_netdev", return_value="passt"), \
+             mock.patch.object(wm.locachy_vm, "qemu_device_names", return_value={"virtio-vga", "virtio-blk-pci"}), \
+             mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="passt"), \
              mock.patch.object(wm, "winiso_helper_path", return_value=None), \
              mock.patch.dict(os.environ, {"LOCACHY_VIRTIOFSD": str(stub)}), \
              contextlib.redirect_stdout(out):
@@ -843,6 +887,9 @@ class WinmaintTests(unittest.TestCase):
         self.assertIn("-device vhost-user-fs-pci,queue-size=1024,chardev=vfs0,tag=work", s)
         self.assertEqual(info["virtiofsd"][0][0], str(stub))
         self.assertIn(f"--shared-dir={share}", info["virtiofsd"][0])
+        sock = wm.RUN_DIR / "virtiofs-0.sock"
+        self.assertIn(f"--socket-path={sock}", info["virtiofsd"][0])
+        self.assertIn(f"socket,id=vfs0,path={sock}", info["qemu_argv"])
         print("PASS vm --dry-run: --disk-bus, --nic, --share-dir (virtiofsd argv too), --virtio-iso, "
               "passt wired; std GPU by default, virtio-vga with --gpu virtio-vga")
 
@@ -854,8 +901,8 @@ class WinmaintTests(unittest.TestCase):
 
         if not shutil.which("qemu-system-x86_64") or not os.access("/dev/kvm", os.R_OK | os.W_OK):
             self.skipTest("needs qemu-system-x86_64 and /dev/kvm")
-        code = wm.pick_first_existing(wm.OVMF_CODE_CANDIDATES)
-        vars_tpl = wm.pick_first_existing(wm.OVMF_VARS_CANDIDATES)
+        code = wm.locachy_vm.pick_first_existing(wm.OVMF_CODE_CANDIDATES)
+        vars_tpl = wm.locachy_vm.pick_first_existing(wm.OVMF_VARS_CANDIDATES)
         if not code or not vars_tpl:
             self.skipTest("no OVMF firmware")
         disk = TMP / "qemu-parse-disk.raw"
@@ -1034,7 +1081,7 @@ class WinmaintTests(unittest.TestCase):
                             "partn": 1,
                             "partuuid": "aaaa0000-2222-4333-8444-555555555500",
                             "partlabel": "LOCACHY_EFI",
-                            "parttype": wm.GPT_TYPE_ESP,
+                            "parttype": self.GPT_TYPE_ESP,
                         },
                         {
                             "path": "/dev/nvme0n1p2",
@@ -1095,8 +1142,8 @@ class WinmaintTests(unittest.TestCase):
                             "start": 2048 + (16 * gib // 512),
                             "partn": 2,
                             "partuuid": esp_part_guid,
-                            "partlabel": wm.LABEL_ESP,
-                            "parttype": wm.GPT_TYPE_ESP,
+                            "partlabel": self.LABEL_ESP,
+                            "parttype": self.GPT_TYPE_ESP,
                         },
                         {
                             "path": "/dev/nvme1n1p3",
@@ -1110,8 +1157,8 @@ class WinmaintTests(unittest.TestCase):
                             "start": 2048 + ((16 * gib + 128 * mib) // 512),
                             "partn": 3,
                             "partuuid": msr_part_guid,
-                            "partlabel": wm.LABEL_MSR,
-                            "parttype": wm.GPT_TYPE_MSR,
+                            "partlabel": self.LABEL_MSR,
+                            "parttype": self.GPT_TYPE_MSR,
                         },
                         {
                             "path": "/dev/nvme1n1p4",
@@ -1125,8 +1172,8 @@ class WinmaintTests(unittest.TestCase):
                             "start": 2048 + ((16 * gib + 144 * mib) // 512),
                             "partn": 4,
                             "partuuid": winc_part_guid,
-                            "partlabel": wm.LABEL_C,
-                            "parttype": wm.GPT_TYPE_BASIC,
+                            "partlabel": self.LABEL_C,
+                            "parttype": self.GPT_TYPE_BASIC,
                         },
                     ],
                 },
@@ -1251,19 +1298,22 @@ class WinmaintTests(unittest.TestCase):
             "on_root_disk": False,
             "root_part_uuid": "",
             "partitions": {
-                "esp": {"partn": 2, "part_guid": esp_part_guid, "type_guid": wm.GPT_TYPE_ESP,
-                        "start_lba": 2048 + (16 * gib // 512), "sectors": 128 * mib // 512, "name": wm.LABEL_ESP},
-                "msr": {"partn": 3, "part_guid": msr_part_guid, "type_guid": wm.GPT_TYPE_MSR,
-                        "start_lba": 2048 + ((16 * gib + 128 * mib) // 512), "sectors": 16 * mib // 512, "name": wm.LABEL_MSR},
-                "c": {"partn": 4, "part_guid": winc_part_guid, "type_guid": wm.GPT_TYPE_BASIC,
-                      "start_lba": 2048 + ((16 * gib + 144 * mib) // 512), "sectors": 64 * gib // 512, "name": wm.LABEL_C},
+                "esp": {"partn": 2, "part_guid": esp_part_guid, "type_guid": self.GPT_TYPE_ESP,
+                        "start_lba": 2048 + (16 * gib // 512), "sectors": 128 * mib // 512, "name": self.LABEL_ESP},
+                "msr": {"partn": 3, "part_guid": msr_part_guid, "type_guid": self.GPT_TYPE_MSR,
+                        "start_lba": 2048 + ((16 * gib + 128 * mib) // 512), "sectors": 16 * mib // 512, "name": self.LABEL_MSR},
+                "c": {"partn": 4, "part_guid": winc_part_guid, "type_guid": self.GPT_TYPE_BASIC,
+                      "start_lba": 2048 + ((16 * gib + 144 * mib) // 512), "sectors": 64 * gib // 512, "name": self.LABEL_C},
             },
         }
         state_file = TMP / "r23-nonroot-state.json"
         wm.save_state(state, state_file)
 
+        # The shared live-medium probe and Winmaint's own probes both run subprocesses.
         with mock.patch.object(wm, "parse_gpt_disk", side_effect=PermissionError(13, "Permission denied")), \
-             mock.patch.object(wm, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(wm.locachy_sys, "capture_command", side_effect=fake_run_cmd), \
+             mock.patch.object(subprocess, "run", side_effect=fake_run_cmd), \
+             mock.patch.object(wm, "is_root", return_value=False), \
              mock.patch.object(wm, "STATE_FILE", state_file), \
              mock.patch.object(wm, "SHRINK_PLAN_FILE", TMP / "r23-no-plan"), \
              mock.patch.object(wm, "SHRINK_STATUS_VAR", TMP / "r23-no-status"), \
@@ -1382,7 +1432,7 @@ class WinmaintTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(wm, "run_cmd", side_effect=fake_run))
             stack.enter_context(mock.patch.object(wm, "detect_root_layout", side_effect=RuntimeError("no root")))
             stack.enter_context(mock.patch.object(wm, "candidate_disks", return_value=[]))
-            stack.enter_context(mock.patch.object(wm, "sanitize_esp_blockdev",
+            stack.enter_context(mock.patch.object(wm, "esp_boot_files",
                                                   return_value={"removed": [], "bootmgfw_present": True}))
             stack.enter_context(mock.patch.object(wm, "request_reboot", side_effect=lambda: reboots.append(1)))
             stack.enter_context(mock.patch.object(wm, "is_root", return_value=True))
@@ -1459,7 +1509,7 @@ class WinmaintTests(unittest.TestCase):
             self.assertEqual(reboots, [1])
 
             # The VM (or another disk operation) holding the lock refuses.
-            with wm.WinmaintLock():
+            with wm.winmaint_lock():
                 rc, _, err = run(["boot-default", "locachy", "--esp", str(esp)])
             self.assertEqual(rc, 1)
             self.assertIn("lock is busy", err)
@@ -1829,10 +1879,10 @@ Bezeichner {wf_id}
                  mock.patch.object(wm, "LOCK_PATH", TMP / "r27.lock"), \
                  mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)), \
                  mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)), \
-                 mock.patch.object(wm, "qemu_device_names", return_value={"virtio-vga"}), \
-                 mock.patch.object(wm, "choose_netdev", return_value="user"), \
+                 mock.patch.object(wm.locachy_vm, "qemu_device_names", return_value={"virtio-vga"}), \
+                 mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="user"), \
                  mock.patch.object(wm, "winiso_helper_path", return_value=helper_path), \
-                 mock.patch.object(wm, "windows_installed", return_value=installed), \
+                 mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": installed}), \
                  contextlib.redirect_stdout(out):
                 self.assertEqual(wm.main(["vm", "--dry-run", "--no-tpm", "--display", "none", *extra]), 0)
             asked = log.read_text().splitlines() if log.exists() else []
@@ -1968,9 +2018,9 @@ Bezeichner {wf_id}
             with contextlib.ExitStack() as stack:
                 for name, value in common.items():
                     stack.enter_context(mock.patch.object(wm, name, value))
-                stack.enter_context(mock.patch.object(wm, "qemu_device_names", return_value={"virtio-vga"}))
+                stack.enter_context(mock.patch.object(wm.locachy_vm, "qemu_device_names", return_value={"virtio-vga"}))
                 stack.enter_context(mock.patch.object(wm, "winiso_helper_path", return_value=None))
-                stack.enter_context(mock.patch.object(wm, "windows_installed", return_value=True))
+                stack.enter_context(mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": True}))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 stack.enter_context(contextlib.redirect_stderr(err))
                 rc = wm.main(["vm", "--dry-run", "--no-tpm", "--display", "none", *extra])
@@ -2204,8 +2254,8 @@ Bezeichner {wf_id}
             stack.enter_context(mock.patch.object(wm, "STATE_FILE", state_file))
             stack.enter_context(mock.patch.object(wm, "run_cmd", side_effect=fake_run))
             stack.enter_context(mock.patch.object(wm, "own_dm_node", side_effect=lambda u, g: owned.append((u, g))))
-            stack.enter_context(mock.patch.object(wm, "sanitize_esp_blockdev",
-                                                  side_effect=lambda dev: sanitized.append(dev) or
+            stack.enter_context(mock.patch.object(wm, "esp_boot_files",
+                                                  side_effect=lambda dev, *, strip_fallback: sanitized.append((dev, strip_fallback)) or
                                                   {"removed": [], "bootmgfw_present": False}))
             is_root = stack.enter_context(mock.patch.object(wm, "is_root", return_value=False))
             rc, err = run(["vm-attach", "--owner", f"{uid}:{gid}"])
@@ -2254,7 +2304,7 @@ Bezeichner {wf_id}
                               ["losetup", "--associated", str(paths["TAIL_IMG"])], ["losetup", "--detach", "/dev/loop72"]])
             self.assertFalse(any(p.exists() for p in (paths["DM_DEV"], paths["HEAD_IMG"], paths["TAIL_IMG"],
                                                       paths["ATTACH_RECORD"])))
-            self.assertEqual(sanitized, [esp])
+            self.assertEqual(sanitized, [(esp, True)])
             self.assertEqual(run(["vm-detach"])[0], 0)  # nothing attached: nothing to do
 
             # A disk a killed VM left (attached, no holder) is detached by the next attach.
@@ -2335,8 +2385,8 @@ Bezeichner {wf_id}
                 stack.enter_context(mock.patch.object(wm, name, value))
             stack.enter_context(mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)))
             stack.enter_context(mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)))
-            stack.enter_context(mock.patch.object(wm, "windows_installed", return_value=True))
-            stack.enter_context(mock.patch.object(wm, "choose_netdev", return_value="user"))
+            stack.enter_context(mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": True}))
+            stack.enter_context(mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="user"))
             stack.enter_context(mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}))
             stack.enter_context(mock.patch.dict(os.environ, {"LOCACHY_VM_QMP_SOCK": ""}))
             write_record()
@@ -2449,8 +2499,29 @@ Bezeichner {wf_id}
         print("PASS firmware entry descriptions in the Windows scripts are locachy-efi's; heal-boot waits for the "
               "mutation lock before it reads and writes state.json")
 
+    def test_35_mutation_commands_read_state_under_the_lock(self):
+        lock = TMP / "r35.lock"
 
-suite =unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)
+        def absent_state():
+            self.assertTrue(wm.is_lock_held(), "state was read before the mutation lock was taken")
+            return None
+
+        with mock.patch.object(wm, "LOCK_PATH", lock), \
+             mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "load_state", side_effect=absent_state) as read_state, \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detach_vm_disk"):
+            for argv, expected in ((["vm-attach", "--owner", "1000:1000"], 1),
+                                   (["vm-detach"], 0), (["boot-guard"], 0)):
+                with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as err:
+                    read_state.reset_mock()
+                    self.assertEqual(wm.main(argv), expected, err.getvalue())
+                    read_state.assert_called_once_with()
+                    self.assertFalse(wm.is_lock_held())
+        print("PASS vm-attach, vm-detach and boot-guard read state under the mutation lock and release it on exit")
+
+
+suite = unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)
 result = unittest.TextTestRunner(verbosity=0).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
 PY
@@ -2525,7 +2596,7 @@ static int mock_mkdir(const char *path, mode_t m) {{ (void)path; (void)m; return
 
 /* Scenario control for ESP disambiguation test. */
 static int scenario;
-static char mounted_efi_dev[64];
+static char mounted_efi_dev[512];
 
 static int has_signature(const char *dev, off_t offset, const char *sig) {{
     if (offset == 82 && strcmp(sig, "FAT32   ") == 0) {{

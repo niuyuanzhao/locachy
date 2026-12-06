@@ -25,6 +25,20 @@ struct file_format {
 /* A file's checksum, as KTextEditor's: the git blob SHA-1 of its bytes. */
 #define DIGEST_SIZE 20
 
+struct edit_file_image {
+    char *text;
+    size_t length, longest;
+    struct file_format format;
+    int flags;
+    struct stat st;
+    uint8_t digest[DIGEST_SIZE];
+};
+/* Read a regular file from an already open fd positioned at its start;
+ * never reopen, close or change credentials. max_bytes bounds raw and decoded bytes
+ * (SIZE_MAX for no policy limit), before optional line wrapping. A negative
+ * encoding selects automatic detection. Returns 0 with malloc'd text or an errno. */
+int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, struct edit_file_image *out);
+
 /* The file system calls that follow are the user's (on), or root's again. */
 void file_as_user(int on);
 

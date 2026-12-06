@@ -24,6 +24,10 @@ static void text_is(const char *text, size_t size, int primary)
     int fd;
     size_t got;
     assert(clipboard_get(primary, &fd, &got) == CLIPBOARD_OK && got == size && fd >= 0);
+    assert(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    int seals = fcntl(fd, F_GET_SEALS);
+    assert(seals >= 0 && (seals & required) == required);
     char *buf = malloc(size + 1);
     assert(buf && pread(fd, buf, size, 0) == (ssize_t)size && memcmp(buf, text, size) == 0);
     close(fd); free(buf);
@@ -147,6 +151,15 @@ int main(int argc, char **argv)
     assert(clipboard_sync(&token) == CLIPBOARD_OK && clipboard_check(token) == CLIPBOARD_OK);
     assert(clipboard_set(0, text, sizeof text - 1) == CLIPBOARD_OK);
     assert(clipboard_check(token) == CLIPBOARD_BUSY);
+    struct clipboard_message restore = { .version = CLIPBOARD_VERSION, .operation = CLIPBOARD_RESTORE,
+                                         .generation = token };
+    fd = -1;
+    assert(clipboard_request(&restore, &fd, CLIPBOARD_TIMEOUT_MS) == CLIPBOARD_OK && fd == -1);
+    text_is("", 0, 0);
+    text_is("primary", 7, 1);
+    assert(clipboard_request(&restore, &fd, CLIPBOARD_TIMEOUT_MS) == CLIPBOARD_FAILED && fd == -1);
+    puts("PASS restore recovers the held snapshot once and leaves the other selection intact");
+    assert(clipboard_set(0, text, sizeof text - 1) == CLIPBOARD_OK);
     assert(clipboard_clear(0) == CLIPBOARD_OK);
     assert(clipboard_get(0, &fd, &size) == CLIPBOARD_EMPTY);
     puts("PASS private root-only socket, UTF-8, empty text, clear, independent primary and generation check");

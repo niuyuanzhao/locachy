@@ -211,9 +211,9 @@ char *project_git(const char *root, char *const args[], size_t *len)
         /* As root (the framebuffer program) the user's identity is taken for
          * good (the base library's drop: no supplementary groups, no new
          * privileges); a program already running as the user keeps its own. */
-        if ((geteuid() == 0 && base_drop_to_user(NULL, EDIT_USER, EDIT_USER) < 0) || chdir(root) < 0) {
-            _exit(127);
-        }
+        const struct base_child_sandbox sandbox = { .uid = EDIT_USER, .gid = EDIT_USER,
+            .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
+        if ((geteuid() == 0 && base_child_apply_sandbox(&sandbox, 0) < 0) || chdir(root) < 0) _exit(127);
         execve(EDIT_GIT, args, env);
         _exit(127);
     }

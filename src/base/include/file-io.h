@@ -3,7 +3,37 @@
 #define LOCACHY_FILE_IO_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
+
+int64_t base_monotonic_ms(void);
+double base_monotonic(void);
+struct base_deadline { clockid_t clock; int64_t at_ms; };
+/* NULL means unbounded (-1); invalid clock returns -1 with errno. */
+int base_deadline_left_ms(const struct base_deadline *d);
+uint64_t base_fnv1a(uint64_t state, const void *buf, size_t n);
+
+enum base_line_flags {
+    BASE_LINES_LF = 1, BASE_LINES_CR = 2, BASE_LINES_EOF = 4,
+    BASE_LINES_DROP = 8, BASE_LINES_KEEP_PREFIX = 16
+};
+/* Caller-owned buffer (including NUL), zero-initialize the stream state.
+ * Default overlong policy is reject. CRLF is one delimiter with CR enabled. */
+struct base_lines {
+    char *buf;
+    size_t cap, len;
+    unsigned flags;
+    int overflow, after_cr;
+    int (*line)(const char *, size_t, void *);
+    void *arg;
+};
+int base_lines_feed(struct base_lines *s, const void *buf, size_t n);
+int base_lines_finish(struct base_lines *s);
+
+struct base_watch_spec { const char *path; uint32_t mask; };
+/* All requested watches or none; wds may be NULL. */
+int base_inotify_open(const struct base_watch_spec *spec, size_t n, int *wds);
 
 /* Read the first line of path into out (trailing CR/LF stripped, NUL-terminated).
  * Returns byte length (>= 0) on success, or -1 if path cannot be opened or read
@@ -13,6 +43,16 @@ int base_read_line(const char *path, char *out, size_t size);
 /* Read a signed base-10 integer from the first line of path (whitespace trimmed).
  * Returns 0 on success, or -1 on read/parse error. */
 int base_read_ll(const char *path, long long *out);
+
+/* Trim spaces/tabs and stop at the first CR/LF in root/[sub/]attr. */
+int base_read_attr(const char *root, const char *sub, const char *attr, char *out, size_t size);
+int base_read_attr_ll(const char *root, const char *sub, const char *attr, long long *out);
+
+/* Read up to max bytes at fd's current offset, retrying interrupted reads. */
+ssize_t base_read_bytes_fd(int fd, void *buf, size_t max);
+/* Read a complete regular file at fd's current offset, with a spare NUL byte.
+ * Caller keeps fd. Reject oversized files (EFBIG), even if they grow while read. */
+ssize_t base_read_regular_fd(int fd, char *out, size_t size);
 
 /* Read up to max raw bytes from path into buf. Returns bytes read (>= 0) or -1. */
 ssize_t base_read_bytes(const char *path, void *buf, size_t max);
@@ -26,8 +66,25 @@ ssize_t base_read_text(const char *path, char *out, size_t size);
  * and seals shrink/grow/seal. Returns fd (>= 0) or -1 with errno. */
 int base_memfd_sealed(const char *name, size_t size, const void *data);
 
+/* Size must be exact unless BASE_MEMFD_AT_LEAST is set. Verify the seals
+ * before checking the size. Mapping returns NULL on failure, never owns fd,
+ * and always also requires the shrink/grow seals for a stable mapping. */
+#define BASE_MEMFD_AT_LEAST 1u
+int base_memfd_check(int fd, size_t bytes, unsigned int seals, unsigned int flags);
+void *base_memfd_map_sealed(int fd, size_t bytes, unsigned int seals, unsigned int flags);
+
+/* Lexical only: no symlink traversal, canonicalization or containment check.
+ * Parent of a single relative component is "."; join adds one separator.
+ * Writing helpers return 0 or -1 (including ENAMETOOLONG, no truncated path). */
+int base_path_parent(const char *path, char *out, size_t size);
+int base_path_join(char *out, size_t size, const char *dir, const char *name);
+int base_path_has_prefix(const char *path, const char *prefix);
+int base_mkdir_p(const char *path, mode_t mode);
+/* Postorder removal without following symlinks below the supplied path. */
+int base_remove_tree(const char *path);
+
 /* One parsed row of /proc/self/mountinfo (octal escapes in root/mountpoint/source
- * decoded). Passed to base_mountinfo_each callbacks. */
+ * decoded). Passed to mount visitors. */
 struct base_mount_entry {
     int mount_id, parent_id;
     unsigned major, minor;
@@ -39,12 +96,22 @@ struct base_mount_entry {
     char super_opts[256];
 };
 
-/* Walk path (or /proc/self/mountinfo when path is NULL/empty). Calls fn(entry, arg)
- * for each valid line until fn returns nonzero (stops early and returns that nonzero
- * value). Returns 0 after scanning all lines, or -1 (fail-closed) if opening fails. */
-int base_mountinfo_each_path(const char *path,
-                             int (*fn)(const struct base_mount_entry *e, void *arg),
-                             void *arg);
-int base_mountinfo_each(int (*fn)(const struct base_mount_entry *e, void *arg), void *arg);
+enum base_mount_kind {
+    BASE_MOUNT_LOCAL, BASE_MOUNT_NETWORK, BASE_MOUNT_FUSE,
+    BASE_MOUNT_PSEUDO, BASE_MOUNT_AUTOMOUNT
+};
+struct base_mounts;
+typedef int (*base_mount_visit)(const struct base_mount_entry *, void *);
+/* Load a point-in-time snapshot. Query an absolute, normalized path without
+ * resolving it on disk: 1 matched, 0 absent, -1 invalid input. Last mount wins
+ * for equal mountpoints. */
+struct base_mounts *base_mount_load(const char *path);
+int base_mount_query(const struct base_mounts *m, const char *path, struct base_mount_entry *out);
+int base_mount_each(const struct base_mounts *m, base_mount_visit visit, void *arg);
+enum base_mount_kind base_mount_kind(const struct base_mount_entry *e);
+void base_mount_free(struct base_mounts *m);
+
+/* Write every byte, retrying EINTR and short writes; is_socket uses MSG_NOSIGNAL. */
+int base_write_all(int fd, const void *data, size_t n, int is_socket);
 
 #endif

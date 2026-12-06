@@ -245,7 +245,7 @@ static void test_documents(void)
     CHECK(open_file(at_dir("docs/a/x.txt")));
     key('n', KEYS_CTRL);
     CHECK(open_file(at_dir("docs/b/z.txt")));
-    editor_action(EA_DOCUMENTS); /* View > Tool Views > Documents */
+    editor_dispatch(EA_DOCUMENTS, active, 0); /* View > Tool Views > Documents */
     CHECK(sidebar && side_view == SIDE_DOCUMENTS && !tree_focus);
     draw();
     /* At the left of the editing area, its toolbar, Tree Mode: the folders
@@ -379,7 +379,7 @@ static void test_switcher(void)
     key(K_EOL, 0);
     CHECK(!switcher_open() && cur_tab()->doc == a && cur_tab()->cursor == 1);
     /* From View > Last Used Views: no Ctrl to release; Enter switches. */
-    editor_action(EA_LAST_USED);
+    editor_dispatch(EA_LAST_USED, active, 0);
     CHECK(switcher_open() && doc_switcher.sel == 1);
     release_ctrl();
     CHECK(switcher_open());
@@ -476,7 +476,7 @@ static void test_scrollbar(void)
     int bmark = (int)((26 - 1) * 200.0 / 300 + 0.5);
     draw();
     CHECK(grid[g.y + bmark][g.x + 2].bg != C_BOOKMARK);
-    editor_action(EA_SCROLLBAR_MARKS);
+    editor_dispatch(EA_SCROLLBAR_MARKS, active, 0);
     CHECK(t->marks);
     draw();
     CHECK(grid[g.y + bmark][g.x + 2].bg == C_BOOKMARK);
@@ -495,7 +495,7 @@ static void test_scrollbar(void)
          "Show Scrollbar Marks (off by default): bookmarks and Find All's matches on the mini-map");
 
     /* Without the mini-map: the scrollbar's column, its slider and marks. */
-    editor_action(EA_MINIMAP);
+    editor_dispatch(EA_MINIMAP, active, 0);
     CHECK(!t->minimap && scroll_cols(0, t) == 1 && text_width(0, t) == COLS - 1 - gutter(t));
     draw();
     scroll_geometry(0, t, &g);
@@ -515,7 +515,7 @@ static void test_scrollbar(void)
     pointer_at(g.x, g.y + g.slider_a + 10, 0, 0, 0, 1, 0, 0);
     pointer_at(g.x, g.y + g.slider_a + 10, BTN_LEFT, 0, 0, 0, 0, 0);
     CHECK(line_of(d, t->top) >= before + 100);
-    editor_action(EA_MINIMAP);
+    editor_dispatch(EA_MINIMAP, active, 0);
     puts("PASS the scrollbar without the mini-map: one column, its slider and marks, a click and the middle "
          "button jump, the slider drags");
 
@@ -754,12 +754,13 @@ static void test_menus_views_zoom(void)
         { SUB_WORD_WRAP, EA_WRAP, "Dynamic Word Wrap", "" }, { MENU_TOOLS, EA_INDENT, "Indent", "Ctrl+I" },
         { MENU_LSP, EA_LANGUAGE, "Language Server...", "Ctrl+Alt+K" }, { MENU_SESSIONS, EA_SESSION_MANAGE, "Manage Sessions...", "" },
     };
-    struct editor_item list[EDITOR_ITEMS];
     for (size_t i = 0; i < sizeof where / sizeof where[0]; i++) {
-        int n = editor_items(where[i].menu, list), found = 0;
-        for (int k = 0; k < n; k++) {
-            found |= list[k].action == where[i].action && strcmp(list[k].label, where[i].label) == 0 &&
-                     strcmp(list[k].shortcut, where[i].keys) == 0;
+        const struct ui_command_set *menu = editor_menu_set(where[i].menu);
+        int found = 0;
+        for (size_t k = 0; k < menu->count; k++) {
+            const struct ui_command *c = &menu->commands[k];
+            found |= c->id == where[i].action && strcmp(command_label(menu, c), where[i].label) == 0 &&
+                     strcmp(c->shortcut, where[i].keys) == 0;
         }
         if (!found) printf("  %s is not in menu %d with %s\n", where[i].label, where[i].menu, where[i].keys);
         CHECK(found);
@@ -767,8 +768,8 @@ static void test_menus_views_zoom(void)
     for (int action = EA_NEW; action <= EA_PREV_TAB; action++) {
         int found = 0;
         for (int menu = 0; menu <= SUB_CODE_FOLDING && !found; menu++) {
-            int n = editor_items(menu, list);
-            for (int k = 0; k < n; k++) found |= list[k].action == action;
+            const struct ui_command_set *set = editor_menu_set(menu);
+            for (size_t k = 0; k < set->count; k++) found |= set->commands[k].id == action;
         }
         if (!found) printf("  action %d is in no menu\n", action);
         CHECK(found);
@@ -789,8 +790,9 @@ static void test_menus_views_zoom(void)
     push('\n', 0, NULL);
     key('v', KEYS_ALT);
     CHECK(qhead == qtail && t->wrap != wrap);
-    int n = editor_items(SUB_BOOKMARKS, list);
-    CHECK(n == 6 && strcmp(list[4].label, "1 - \"one\"") == 0 && strcmp(list[5].label, "4 - \"four\"") == 0);
+    const struct ui_command_set *bookmarks = editor_menu_set(SUB_BOOKMARKS);
+    CHECK(bookmarks->count == 6 && strcmp(command_label(bookmarks, &bookmarks->commands[4]), "1 - \"one\"") == 0 &&
+          strcmp(command_label(bookmarks, &bookmarks->commands[5]), "4 - \"four\"") == 0);
     for (int i = 0; i < 12; i++) push(K_DOWN, 0, NULL); /* to Bookmarks */
     push('\n', 0, NULL);
     for (int i = 0; i < 5; i++) push(K_DOWN, 0, NULL); /* to "4 - "four"" */
@@ -907,7 +909,7 @@ static void test_default_tool_view(void)
         session_startup();
         CHECK(!session_blocked && ndocs == 1 && !sidebar);
         /* Shown again from View > Tool Views: so at the next start. */
-        editor_action(EA_DOCUMENTS);
+        editor_dispatch(EA_DOCUMENTS, active, 0);
         CHECK(sidebar && side_view == SIDE_DOCUMENTS && session_quit());
         reset();
         sidebar = 0; /* whatever it was: the session's applies */
@@ -1033,31 +1035,31 @@ static void test_line_markers(void)
     /* Go to Next and Previous Modified Line (no default shortcut, KTextEditor
      * has none): modified and saved lines, from the cursor's line, the
      * selection cleared, no cycling. */
-    struct editor_item list[EDITOR_ITEMS];
-    int n = editor_items(MENU_GO, list);
-    for (int k = 0; k < n; k++) {
-        if (list[k].action == EA_PREV_MODIFIED || list[k].action == EA_NEXT_MODIFIED) CHECK(!list[k].shortcut[0]);
+    const struct ui_command_set *menu = editor_menu_set(MENU_GO);
+    for (size_t k = 0; k < menu->count; k++) {
+        const struct ui_command *c = &menu->commands[k];
+        if (c->id == EA_PREV_MODIFIED || c->id == EA_NEXT_MODIFIED) CHECK(!c->shortcut[0]);
     }
     t->cursor = line_start(d, 1);
     t->anchor = line_start(d, 1) + 1;
-    editor_action(EA_NEXT_MODIFIED);
+    editor_dispatch(EA_NEXT_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 2) && !has_sel(t));
-    editor_action(EA_NEXT_MODIFIED);
+    editor_dispatch(EA_NEXT_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 5));
-    editor_action(EA_NEXT_MODIFIED);
+    editor_dispatch(EA_NEXT_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 7));
-    editor_action(EA_NEXT_MODIFIED);
+    editor_dispatch(EA_NEXT_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 7)); /* the last: it stays */
-    editor_action(EA_PREV_MODIFIED);
+    editor_dispatch(EA_PREV_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 5));
     /* From the Go menu (its 9th item). */
     for (int i = 0; i < 8; i++) push(K_DOWN, 0, NULL);
     push('\n', 0, NULL);
     key('g', KEYS_ALT);
     CHECK(qhead == qtail && t->cursor == line_start(d, 2));
-    editor_action(EA_PREV_MODIFIED);
+    editor_dispatch(EA_PREV_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 0)); /* the long line typed into */
-    editor_action(EA_PREV_MODIFIED);
+    editor_dispatch(EA_PREV_MODIFIED, active, 0);
     CHECK(t->cursor == line_start(d, 0));
     puts("PASS line modification markers (on by default): ModifiedLines and SavedLines colours right after the line "
          "numbers, on each row of a line, their own column without numbers, none without a file; Go to Previous/Next "
@@ -1129,7 +1131,7 @@ static void test_scroll_preview(void)
     draw();
     CHECK(preview.space < 0 && grid[11][x].bg != C_SEPARATOR);
     /* Over the scrollbar without the mini-map. */
-    editor_action(EA_MINIMAP);
+    editor_dispatch(EA_MINIMAP, active, 0);
     key(K_BOL, KEYS_CTRL);
     draw();
     scroll_geometry(0, t, &g);
@@ -1150,7 +1152,7 @@ static void test_scroll_preview(void)
     CHECK(preview_timeout() > 0);
     hover(-1, -1, -1);
     CHECK(preview.space < 0 && preview_timeout() < 0);
-    editor_action(EA_MINIMAP);
+    editor_dispatch(EA_MINIMAP, active, 0);
     /* A document that fits has no range to preview. */
     t = open_text("fits.c", "int a;\nint b;\n");
     draw();

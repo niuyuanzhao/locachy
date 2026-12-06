@@ -12,6 +12,11 @@
 #define IME_MODE_CN  1 /* Chinese pinyin */
 #define IME_MODE_EN  2 /* English word completion */
 
+/* Compare the keyboard layout's level-0 keysym against key_ime_width_cn. */
+int ime_width_match(uint32_t unshifted_sym, int mods);
+/* Force a reparse after reloading the key table. */
+void ime_width_reload(void);
+
 #ifdef CONFIG_IME
 
 /* Initialize Rime with shared_dir and user_dir. Returns 0 on success. In a

@@ -8,6 +8,22 @@
 #include <sys/types.h>
 #include <linux/filter.h>
 
+enum base_child_sandbox_flags {
+    BASE_SANDBOX_IDS = 1, BASE_SANDBOX_CLEAR_GROUPS = 2, BASE_SANDBOX_INITGROUPS = 4,
+    BASE_SANDBOX_CLEAR_CAPS = 8, BASE_SANDBOX_PDEATHSIG = 16, BASE_SANDBOX_NNP = 32,
+    BASE_SANDBOX_NETNS = 64, BASE_SANDBOX_CGROUP = 128,
+    BASE_SANDBOX_GROUP = 256, BASE_SANDBOX_SESSION = 512
+};
+struct base_child_sandbox {
+    uid_t uid;
+    gid_t gid;
+    const char *user, *cwd;
+    unsigned flags;
+    int netns_fd, cgroup_dirfd;
+};
+/* Irreversible operations in the child. Discard the child on failure. */
+int base_child_apply_sandbox(const struct base_child_sandbox *s, pid_t parent);
+
 /* nobody's uid and gid from the user database (never uid or gid 0): 0, or -1. */
 int base_sandbox_nobody(uid_t *uid, gid_t *gid);
 /* 1 when the process has no effective, permitted or inheritable capability. */

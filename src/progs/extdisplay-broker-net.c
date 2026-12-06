@@ -292,55 +292,45 @@ int nl_default_route(int nl)
     return found;
 }
 
-int nl_carrier_event(int nl, int ifindex)
-{
-    int lost = 0;
-    for (;;) {
-        ssize_t got = recv(nl, buffer, sizeof buffer, MSG_DONTWAIT);
-        if (got < 0 && errno == EINTR) continue;
-        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return lost;
-        if (got <= 0) return -1; /* ENOBUFS: events were lost */
-        int n = (int)got;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buffer; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
-            struct ifinfomsg *ifi = NLMSG_DATA(h);
-            if ((h->nlmsg_type != RTM_NEWLINK && h->nlmsg_type != RTM_DELLINK) ||
-                h->nlmsg_len < NLMSG_LENGTH(sizeof *ifi) || ifi->ifi_index != ifindex) {
-                continue;
-            }
-            if (h->nlmsg_type == RTM_DELLINK || !(ifi->ifi_flags & IFF_LOWER_UP) || !(ifi->ifi_flags & IFF_UP)) lost = 1;
-        }
-    }
-}
+enum { EVENT_LINK = 1, EVENT_ADDRESS = 2, EVENT_CARRIER_LOST = 4 };
 
-/* Event sockets never share the request/reply socket. On loss the caller
- * takes another kernel snapshot; a truncated event is not trusted. */
-static int drain_events(int nl, int ifindex, int addresses)
+/* Separate monitor socket; -1 asks the caller to recheck the kernel snapshot. */
+static int drain_events(int nl, int ifindex, unsigned mask)
 {
-    int changed = 0;
+    unsigned events = 0, up = IFF_UP | IFF_LOWER_UP;
     for (;;) {
         ssize_t got = recv(nl, buffer, sizeof buffer, MSG_DONTWAIT | MSG_TRUNC);
         if (got < 0 && errno == EINTR) continue;
-        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return changed;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return (events & mask) != 0;
         if (got <= 0 || got > (ssize_t)sizeof buffer) return -1;
         int n = (int)got;
         for (struct nlmsghdr *h = (struct nlmsghdr *)buffer; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
-            if (h->nlmsg_type == NLMSG_OVERRUN || h->nlmsg_type == NLMSG_ERROR) return -1;
-            if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK) {
-                if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return -1;
+            switch (h->nlmsg_type) {
+            case RTM_NEWLINK: case RTM_DELLINK: {
                 const struct ifinfomsg *i = NLMSG_DATA(h);
-                if (!ifindex || i->ifi_index == ifindex) changed = 1;
-            } else if (addresses && (h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR)) {
-                if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) return -1;
+                if (h->nlmsg_len < NLMSG_LENGTH(sizeof *i)) return -1;
+                if (ifindex && i->ifi_index != ifindex) break;
+                events |= EVENT_LINK;
+                if (h->nlmsg_type == RTM_DELLINK || (i->ifi_flags & up) != up) events |= EVENT_CARRIER_LOST;
+                break;
+            }
+            case RTM_NEWADDR: case RTM_DELADDR: {
                 const struct ifaddrmsg *a = NLMSG_DATA(h);
-                if ((int)a->ifa_index == ifindex) changed = 1;
+                if (!(mask & EVENT_ADDRESS)) break;
+                if (h->nlmsg_len < NLMSG_LENGTH(sizeof *a)) return -1;
+                if ((int)a->ifa_index == ifindex) events |= EVENT_ADDRESS;
+                break;
+            }
+            case NLMSG_OVERRUN: case NLMSG_ERROR: return -1;
             }
         }
         if (n) return -1;
     }
 }
 
-int nl_prepare_event(int nl, int ifindex) { return drain_events(nl, ifindex, 1); }
-int nl_link_event(int nl) { return drain_events(nl, 0, 0); }
+int nl_carrier_event(int nl, int ifindex) { return drain_events(nl, ifindex, EVENT_CARRIER_LOST); }
+int nl_prepare_event(int nl, int ifindex) { return drain_events(nl, ifindex, EVENT_LINK | EVENT_ADDRESS); }
+int nl_link_event(int nl) { return drain_events(nl, 0, EVENT_LINK); }
 
 int valid_ifname(const char *name)
 {

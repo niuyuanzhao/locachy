@@ -43,7 +43,8 @@ class RootBoot(unittest.TestCase):
 
     def test_boot_image_command_line_from_rc_conf(self):
         """locachy-boot's own lines: settings' Boot rows (rc.conf) each time."""
-        script = (Path(__file__).resolve().parents[1] / "link/locachy-boot").read_text()
+        link = Path(__file__).resolve().parents[1] / "link"
+        script = (link / "locachy-boot").read_text()
         block = script.split("rc=/etc/locachy/rc.conf\n", 1)[1].split('mkdir -p "$boot"', 1)[0]
         with tempfile.TemporaryDirectory(prefix="boot-cmdline-", dir=SCRATCH) as temp:
             rc = Path(temp) / "rc.conf"
@@ -60,7 +61,8 @@ class RootBoot(unittest.TestCase):
                         (mdir / name).write_text(content)
                 env = dict(os.environ)
                 env["LOCACHY_MACHINES_DIR"] = str(mdir)
-                run = subprocess.run(["sh", "-euc", 'rc="$1"\n' + block + 'printf "%s\\n" "$cmdline"', "sh", str(rc)],
+                run = subprocess.run(["sh", "-euc", 'rc="$1"\nlib="$2"\n' + block + 'printf "%s\\n" "$cmdline"',
+                                      str(link / "locachy-boot"), str(rc), str(link)],
                                      capture_output=True, text=True, env=env)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 return run.stdout.strip(), run.stderr

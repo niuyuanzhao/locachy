@@ -58,8 +58,6 @@ void apps_list(char *buf, size_t size) { if (size) buf[0] = 0; }
 int apps_display_state(void) { return APPS_DISPLAY_ACTIVE; }
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; (void)why; (void)size; abort(); }
-int apps_open(const char *name, const char *target, char *why, size_t size)
-{ (void)name; (void)target; (void)why; (void)size; abort(); }
 int apps_action(const char *action, const char *name, char *why, size_t size)
 { (void)action; (void)name; (void)why; (void)size; abort(); }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
@@ -328,13 +326,13 @@ int main(int argc, char **argv)
     pid_t killed = locker.pid;
     cgroup_file(locker.cgroup, "cgroup.events", "populated 0\n");
     assert(kill(killed, SIGTERM) == 0);
-    for (double t0 = now_ms(); kill(killed, 0) == 0; usleep(1000)) { /* until no longer a zombie */
-        assert(now_ms() - t0 < 5000);
+    for (double t0 = base_monotonic_ms(); kill(killed, 0) == 0; usleep(1000)) { /* until no longer a zombie */
+        assert(base_monotonic_ms() - t0 < 5000);
         reap();
     }
     assert(locker.reaped && WIFSIGNALED(locker.status) && WTERMSIG(locker.status) == SIGTERM);
     lock_closes();
-    assert(locked && locker.pid == 0 && only(NULL) && home.frozen && lock_start_at > now_ms());
+    assert(locked && locker.pid == 0 && only(NULL) && home.frozen && lock_start_at > base_monotonic_ms());
     lock_start(); /* the main loop, at lock_start_at */
     assert(locked && locker.pid > 0 && locker.pid != killed && only(&locker));
     pid_t lost = locker.pid;
@@ -343,7 +341,7 @@ int main(int argc, char **argv)
     int status;
     assert(waitpid(lost, &status, 0) == lost && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     lock_closes();
-    assert(locked && locker.pid == 0 && only(NULL) && home.frozen && lock_start_at > now_ms());
+    assert(locked && locker.pid == 0 && only(NULL) && home.frozen && lock_start_at > base_monotonic_ms());
     lock_start();
     assert(locked && locker.pid > 0 && locker.pid != lost && only(&locker));
     lock_ends(0);
@@ -366,7 +364,7 @@ int main(int argc, char **argv)
     assert(strcmp(last_told(tp, "returned"), "returned /usr/bin/y -1") == 0 && tasks[0].depth == 1);
     pid_t first = locker.pid;
     lock_ends(1);
-    assert(locked && locker.pid == 0 && only(NULL) && lock_start_at > now_ms());
+    assert(locked && locker.pid == 0 && only(NULL) && lock_start_at > base_monotonic_ms());
     lock_start(); /* the main loop, at lock_start_at */
     assert(locked && locker.pid > 0 && locker.pid != first && only(&locker));
     lock_ends(0);
@@ -402,13 +400,13 @@ int main(int argc, char **argv)
     assert(!locked && only(&tasks[2].f[0]) && display_front == &tasks[2] && !tasks[2].f[0].frozen);
     puts("PASS the shared display asks (seat): released, not frozen; no switch while locked; back to it after");
 
-    assert(now_ms() - active_at < 1000); /* unlocking was input */
+    assert(base_monotonic_ms() - active_at < 1000); /* unlocking was input */
     lock_after = 2;
     assert(idle_lock_at() < 0); /* the shared display has the screen: labwc knows */
     go_home(0);
     assert(display_front == NULL && only(&home));
-    active_at = now_ms() - 2500;
-    assert(idle_lock_at() >= 0 && idle_lock_at() <= now_ms());
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_lock_at() >= 0 && idle_lock_at() <= base_monotonic_ms());
     lock_after = 0;
     assert(idle_lock_at() < 0);
     lock_after = 2;

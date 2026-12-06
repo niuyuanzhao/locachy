@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,9 +27,11 @@
 #include <unistd.h>
 
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
 
 #include "../progs/extdisplay-broker-protocol.h"
+#include "file-io.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -45,6 +48,41 @@ static void check_in(const char *group, int ok, const char *what)
 static void check(int ok, const char *what)
 {
     check_in("code", ok, what);
+}
+
+/* Test reference for the Mac sender's normalization and trailing bits. */
+static int extdisplay_broker_code_decode(const char *text, size_t length, unsigned char key[EXTDISPLAY_BROKER_KEY_BYTES])
+{
+    unsigned char output[EXTDISPLAY_BROKER_KEY_BYTES];
+    uint32_t accumulator = 0;
+    int pending = 0, symbols = 0, count = 0, status = -1;
+    if (!text || !key) return -1;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char)text[i];
+        uint32_t value;
+        if (byte == '-' || byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n') continue;
+        if (byte >= 'A' && byte <= 'Z') value = byte - 'A';
+        else if (byte >= 'a' && byte <= 'z') value = byte - 'a';
+        else if (byte >= '2' && byte <= '7') value = byte - '2' + 26;
+        else goto done;
+        if (++symbols > EXTDISPLAY_BROKER_CODE_SYMBOLS) goto done;
+        accumulator = (accumulator << 5) | value;
+        pending += 5;
+        if (pending >= 8) {
+            pending -= 8;
+            output[count++] = (unsigned char)((accumulator >> pending) & 0xff);
+            accumulator &= (1u << pending) - 1;
+        }
+    }
+    if (symbols == EXTDISPLAY_BROKER_CODE_SYMBOLS && count == EXTDISPLAY_BROKER_KEY_BYTES && pending == 2 &&
+        accumulator == 0) {
+        memcpy(key, output, EXTDISPLAY_BROKER_KEY_BYTES);
+        status = 0;
+    }
+done:
+    OPENSSL_cleanse(output, sizeof output);
+    OPENSSL_cleanse(&accumulator, sizeof accumulator);
+    return status;
 }
 
 static int decodes(const char *text)
@@ -206,7 +244,7 @@ static int write_all_fd(int fd, const unsigned char *buf, size_t len, long long 
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            long long left = deadline_ms - extdisplay_broker_now_ms();
+            long long left = deadline_ms - base_monotonic_ms();
             struct pollfd p = { fd, POLLOUT, 0 };
             if (left <= 0 || poll(&p, 1, (int)left) <= 0) return -1;
             continue;
@@ -227,7 +265,7 @@ static int read_exact_fd(int fd, unsigned char *buf, size_t len, long long deadl
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            long long left = deadline_ms - extdisplay_broker_now_ms();
+            long long left = deadline_ms - base_monotonic_ms();
             struct pollfd p = { fd, POLLIN, 0 };
             if (left <= 0 || poll(&p, 1, (int)left) <= 0) return -1;
             continue;
@@ -255,7 +293,7 @@ static int feed_rbio_once(BIO *rbio, int fd, long long deadline_ms)
         if (n > 0) return BIO_write(rbio, buf, (int)n) == (int)n ? 0 : -1;
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            long long left = deadline_ms - extdisplay_broker_now_ms();
+            long long left = deadline_ms - base_monotonic_ms();
             struct pollfd p = { fd, POLLIN, 0 };
             if (left <= 0 || poll(&p, 1, (int)left) <= 0) return -1;
             continue;
@@ -331,7 +369,7 @@ static int pump_partial_record_test(void)
         close(plain[0]);
         close(report[0]);
         if (srv && set_nonblocking(tcp[1]) == 0 &&
-            extdisplay_broker_tls_accept(srv, tcp[1], extdisplay_broker_now_ms() + 5000) == 0) {
+            extdisplay_broker_tls_accept(srv, tcp[1], base_monotonic_ms() + 5000) == 0) {
             getrusage(RUSAGE_SELF, &before);
             res.rc = extdisplay_broker_pump(srv, tcp[1], plain[1], -1, res.detail, sizeof res.detail);
             getrusage(RUSAGE_SELF, &after);
@@ -356,7 +394,7 @@ static int pump_partial_record_test(void)
     wbio = BIO_up_ref(wbio) ? wbio : NULL;
     if (!rbio || !wbio) goto fail;
 
-    long long deadline = extdisplay_broker_now_ms() + 5000;
+    long long deadline = base_monotonic_ms() + 5000;
     if (client_handshake_bio(cli, rbio, wbio, tcp[0], deadline) < 0) goto fail;
 
     unsigned char msg[256], rec[1024], got[256];
@@ -441,7 +479,7 @@ static int serve(const char *port_text, const char *key_text, int count)
         int tcp = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK), plain[2];
         SSL *ssl = SSL_new(ctx);
         if (tcp < 0 || !ssl) return 1;
-        if (extdisplay_broker_tls_accept(ssl, tcp, extdisplay_broker_now_ms() + 5000) < 0) {
+        if (extdisplay_broker_tls_accept(ssl, tcp, base_monotonic_ms() + 5000) < 0) {
             printf("HANDSHAKE refused\n");
             fflush(stdout);
             SSL_free(ssl);

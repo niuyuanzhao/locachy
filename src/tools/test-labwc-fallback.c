@@ -62,6 +62,8 @@ int main(int argc, char **argv)
     const char *missing = "/nonexistent/template.xml";
     check(labwc_fallback_from(missing, out_path) == missing,
           "a missing template falls back to the template path (labwc then reports it)");
+    check(labwc_fallback_from(template_path, "/nonexistent/labwc-rc.xml") == template_path,
+          "an unwritable generated file leaves the template available");
     puts(failed ? "FAIL labwc fallback" : "PASS labwc fallback: Super+Esc stays home without a generated configuration");
     return failed;
 }

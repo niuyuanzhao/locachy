@@ -25,7 +25,6 @@ struct theme_palette {
     uint32_t ansi[16];
 };
 
-void theme_read(struct theme_config *config);
 int theme_parse_accent(const char *value, uint32_t *rgb); /* 0 valid RGB, -1 invalid */
 void theme_resolve(const struct theme_config *config, struct theme_palette *palette);
 const struct theme_palette *theme_get(void);

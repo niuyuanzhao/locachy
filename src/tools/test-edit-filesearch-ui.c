@@ -23,6 +23,7 @@ int main(int argc, char **argv)
     char *real = realpath(argv[1], NULL); snprintf(test_dir, sizeof test_dir, "%s", real); free(real);
     if (is_root) CHECK(chown(test_dir, EDIT_USER, EDIT_USER) == 0);
     ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    reset();
     struct tab *t = open_text("filesearch-open.txt", "needle one\nneedle two\n");
     filesearch_init();
     /* Kate's readSessionConfig defaults: In Open Files, an empty folder,

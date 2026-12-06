@@ -130,8 +130,10 @@ static void test_sizes_and_ownership(void)
     reset_screen(0, 0, WIDTH, HEIGHT);
     draw(font, 20, 20, "Ag 123", 0);
     assert(image_hash() != small && ink_count() > small_ink);
-    assert(content_font_set_size_px(font, INT_MIN) == 0 && content_font_size_px(font) == 12);
-    assert(content_font_set_size_px(font, INT_MAX) == 0 && content_font_size_px(font) == 96);
+    assert(content_font_set_size_px(font, INT_MIN) == 0);
+    assert(font->faces[0]->size->metrics.y_ppem == 12);
+    assert(content_font_set_size_px(font, INT_MAX) == 0);
+    assert(font->faces[0]->size->metrics.y_ppem == 96);
     assert(content_font_set_size_px(NULL, 18) == -1);
     assert(!content_font_new("/nonexistent/DejaVuSansMono.ttf", 18));
     /* An explicit file, and its family's real styles as fontconfig has them. */
@@ -144,7 +146,7 @@ static void test_sizes_and_ownership(void)
     content_font_free(other);
     content_font_free(NULL);
     content_font_metrics(NULL, &w0, &h0, &b0);
-    assert(w0 == 0 && h0 == 0 && b0 == 0 && content_font_size_px(NULL) == 0);
+    assert(w0 == 0 && h0 == 0 && b0 == 0);
     printf("PASS independent real FT_Faces and resizing: 18px %dx%d baseline %d; 36px %dx%d baseline %d\n",
            old_w, old_h, old_baseline, w1, h1, b1);
 }
@@ -247,42 +249,28 @@ static void test_styles_and_raster(struct content_font *font)
         hashes[style] = image_hash();
         for (unsigned other = 0; other < style; other++) assert(hashes[style] != hashes[other]);
     }
-    assert(blend(0xFF0000, 0x0000FF, 128) == 0x80007F);
-    assert(blend(FG, BG, 0) == BG && blend(FG, BG, 255) == FG);
+    assert(glyph_mask_mix(0xFF0000, 0x0000FF, 128) == 0x80007F);
+    assert(glyph_mask_mix(FG, BG, 0) == BG && glyph_mask_mix(FG, BG, 255) == FG);
     reset_screen(0, 0, WIDTH, HEIGHT);
     draw(font, 20, 20, "A", 0);
     FT_Face face = font->faces[0];
     assert(!FT_Load_Char(face, 'A', FT_LOAD_RENDER));
     FT_GlyphSlot slot = face->glyph;
+    assert(slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY && slot->bitmap.num_grays == 256);
+    assert(slot->bitmap.pitch > 0);
     int gray = 0;
     for (unsigned y = 0; y < slot->bitmap.rows; y++) {
         for (unsigned x = 0; x < slot->bitmap.width; x++) {
-            unsigned alpha = coverage(&slot->bitmap, x, y);
+            unsigned alpha = slot->bitmap.buffer[y * (size_t)slot->bitmap.pitch + x];
             int px = 20 + slot->bitmap_left + (int)x;
             int py = 20 + font->baseline - slot->bitmap_top + (int)y;
             if (px < 20 || px >= 20 + font->cell_w || py < 20 || py >= 20 + font->cell_h) continue;
-            assert(picture[py * WIDTH + px] == blend(FG, BG, alpha));
+            assert(picture[py * WIDTH + px] == glyph_mask_mix(FG, BG, alpha));
             if (alpha && alpha != 255) gray++;
         }
     }
     assert(gray > 0);
-    assert(!FT_Load_Char(face, 'A', FT_LOAD_TARGET_MONO));
-    assert(!FT_Render_Glyph(face->glyph, FT_RENDER_MODE_MONO));
-    assert(face->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_MONO);
-    int mono_ink = 0;
-    for (unsigned y = 0; y < face->glyph->bitmap.rows; y++)
-        for (unsigned x = 0; x < face->glyph->bitmap.width; x++) {
-            unsigned alpha = coverage(&face->glyph->bitmap, x, y);
-            assert(alpha == 0 || alpha == 255);
-            mono_ink += alpha != 0;
-        }
-    assert(mono_ink > 0);
-    unsigned char reverse[] = { 255, 0, 0, 255 };
-    FT_Bitmap bitmap = { .rows = 2, .width = 2, .pitch = -2, .buffer = reverse,
-                         .num_grays = 256, .pixel_mode = FT_PIXEL_MODE_GRAY };
-    assert(coverage(&bitmap, 0, 0) == 0 && coverage(&bitmap, 1, 0) == 255);
-    assert(coverage(&bitmap, 0, 1) == 255 && coverage(&bitmap, 1, 1) == 0);
-    puts("PASS actual regular/bold/italic/bold-italic faces, underline, exact alpha blend, gray/mono and negative pitch");
+    puts("PASS actual regular/bold/italic/bold-italic faces, underline, and exact grayscale alpha blend");
 }
 
 static void test_without_cjk(void)
@@ -331,7 +319,6 @@ int main(int argc, char **argv)
     (void)argv;
     assert(!content_font_new(NULL, 24));
     assert(content_font_set_size_px(NULL, 24) == -1);
-    assert(content_font_size_px(NULL) == 0);
     int w = -1, h = -1, b = -1;
     content_font_metrics(NULL, &w, &h, &b);
     assert(w == 0 && h == 0 && b == 0);

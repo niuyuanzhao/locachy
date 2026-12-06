@@ -8,6 +8,7 @@ and size/AC-checked write).
 """
 import argparse
 from contextlib import contextmanager
+from gettext import gettext as _
 import hashlib
 import html
 import json
@@ -25,6 +26,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_config  # noqa: E402
+import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 GRAPHICS_INTERLOCKED_ATTRS = frozenset({"gpu_mux_mode", "dgpu_disable"})
@@ -297,38 +299,6 @@ def cmd_fwupd_action(args):
     return run_mutation("fw-" + args.action, job_args, body)
 
 
-def fetch_https(url, dest, max_bytes, algorithm):
-    if not url.startswith("https://"):
-        raise RuntimeError(f"{url}: only https:// addresses are fetched; nothing installed")
-    cmd = [CURL_BIN, "--disable", "--fail", "--silent", "--show-error", "--location",
-           "--max-redirs", str(FETCH_MAX_REDIRS), "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
-           "--connect-timeout", "20", "--max-time", "900", "--max-filesize", str(max_bytes), "--", url]
-    if os.geteuid() == 0:
-        cmd = lsys.nobody_argv(cmd)
-    h, total = hashlib.new(algorithm), 0
-    with tempfile.TemporaryFile() as err, open(dest, "xb") as out:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, cwd="/")
-        try:
-            for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise RuntimeError(f"{url}: more than the {max_bytes} bytes fwupd lists; nothing installed")
-                h.update(chunk)
-                out.write(chunk)
-        finally:
-            if proc.poll() is None and total > max_bytes:
-                proc.kill()
-            proc.stdout.close()
-            rc = proc.wait()
-        if rc != 0:
-            err.seek(0)
-            why = err.read().decode(errors="replace").strip().splitlines()
-            raise RuntimeError(f"{url}: download failed ({why[-1] if why else f'curl exited {rc}'}); nothing installed")
-        out.flush()
-        os.fsync(out.fileno())
-    return h.hexdigest()
-
-
 def install_release_archive(exe, device_id, uri):
     rels = run_json([exe, "get-releases", device_id, "--json"], empty_ok=True).get("Releases") or []
     rel = next((r for r in rels if uri in (r.get("Locations") or ([r["Uri"]] if r.get("Uri") else []))), None)
@@ -353,10 +323,20 @@ def install_release_archive(exe, device_id, uri):
     with tempfile.TemporaryDirectory(prefix="locachy-cab-") as td:
         cab = Path(td) / "firmware.cab"
         print(f"Downloading {uri} ...", flush=True)
-        got = fetch_https(uri, cab, max_bytes, algorithm)
-        if got != expected:
-            raise RuntimeError(f"{uri}: {algorithm.upper()} {got}, but fwupd's metadata lists {expected}; nothing installed")
-        print(f"{algorithm.upper()} {got} matches fwupd's metadata; installing {cab.stat().st_size} bytes with fwupdmgr...", flush=True)
+        if not uri.startswith("https://"):
+            raise RuntimeError(_("{url}: only https:// addresses are fetched; nothing installed").format(url=uri))
+        # _cmd_fwupd_action has already entered locachy-net when it is active.
+        policy = locachy_network.HttpsPolicy(curl=CURL_BIN, max_redirs=FETCH_MAX_REDIRS, max_bytes=max_bytes,
+                                             connect_timeout=20, max_time=900, cwd="/", drop=os.geteuid() == 0)
+        with cab.open("xb") as out:
+            try:
+                result = locachy_network.stream_https(uri, out, policy=policy, digest=(algorithm, expected))
+            except locachy_network.TransferError as exc:
+                raise RuntimeError(_("{url}: {error}; nothing installed").format(url=uri, error=exc)) from exc
+            out.flush()
+            os.fsync(out.fileno())
+        print(_("{algorithm} {digest} matches fwupd's metadata; installing {size} bytes with fwupdmgr...").format(
+            algorithm=algorithm.upper(), digest=result.hexdigest, size=result.size), flush=True)
         return subprocess.call([exe, "local-install", str(cab), device_id,
                                 "--allow-reinstall", "--allow-older", "--assume-yes", "--no-reboot-check"])
 
@@ -419,8 +399,7 @@ def bios_attrs_dirs():
     return [drv / "attributes" for drv in drivers if (drv / "attributes").is_dir()]
 
 
-def write_sysfs_attr(path: Path, text: str) -> None:
-    lsys.write_sysfs_attr(path, text)
+write_sysfs_attr = lsys.write_sysfs_attr
 
 
 def cmd_bios_list(_args):
@@ -781,39 +760,26 @@ def _cmd_spi_write_snapshot(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("fwupd-devices").set_defaults(func=cmd_fwupd_devices)
-    pr = sub.add_parser("fwupd-releases")
-    pr.add_argument("device_id")
-    pr.add_argument("--current-version", default="")
-    pr.set_defaults(func=cmd_fwupd_releases)
-    pa = sub.add_parser("fwupd-action")
-    pa.add_argument("action", choices=tuple(FWUPD_JOB_ARGS))
-    pa.add_argument("target", nargs="?", default="")
-    pa.add_argument("extra", nargs="?", default="")
-    pa.set_defaults(func=cmd_fwupd_action)
-    sub.add_parser("bios-list").set_defaults(func=cmd_bios_list)
-    bs = sub.add_parser("bios-set")
-    bs.add_argument("name")
-    bs.add_argument("value")
-    bs.set_defaults(func=cmd_bios_set)
-    sub.add_parser("spi-programmers").set_defaults(func=cmd_spi_programmers)
-    for name, fn, extra in (
-        ("spi-probe", cmd_spi_probe, ()),
-        ("spi-backup", cmd_spi_backup, ("out_dir", "--regions")),
-        ("spi-verify", cmd_spi_verify, ("image", "--regions")),
-        ("spi-write", cmd_spi_write, ("image", "--regions", "--expected-size")),
-    ):
-        sp = sub.add_parser(name)
-        sp.add_argument("programmer")
-        for opt in extra:
-            if opt == "--expected-size":
-                sp.add_argument(opt, type=int, default=0)
-            elif opt.startswith("--"):
-                sp.add_argument(opt, default="")
-            else:
-                sp.add_argument(opt)
-        sp.add_argument("--chip", default="")
-        sp.set_defaults(func=fn)
+    regions = ("--regions", dict(default=""))
+    image = (("image",), regions)
+    lsys.add_subcommands(sub, {
+        "fwupd-devices": dict(func=cmd_fwupd_devices),
+        "fwupd-releases": dict(func=cmd_fwupd_releases, args=(("device_id",), ("--current-version", dict(default="")))),
+        "fwupd-action": dict(func=cmd_fwupd_action, args=(
+            ("action", dict(choices=tuple(FWUPD_JOB_ARGS))),
+            ("target", dict(nargs="?", default="")), ("extra", dict(nargs="?", default="")),
+        )),
+        "bios-list": dict(func=cmd_bios_list),
+        "bios-set": dict(func=cmd_bios_set, args=(("name",), ("value",))),
+        "spi-programmers": dict(func=cmd_spi_programmers),
+        **{name: dict(func=fn, args=(("programmer",), *extra, ("--chip", dict(default=""))))
+           for name, fn, extra in (
+               ("spi-probe", cmd_spi_probe, ()),
+               ("spi-backup", cmd_spi_backup, (("out_dir",), regions)),
+               ("spi-verify", cmd_spi_verify, image),
+               ("spi-write", cmd_spi_write, (*image, ("--expected-size", dict(type=int, default=0)))),
+           )},
+    })
     args = p.parse_args()
     return lsys.run_cli("locachy-firmware", args.func, args)
 

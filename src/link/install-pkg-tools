@@ -8,8 +8,8 @@ install -d /usr/local/bin "$lib" /etc/locachy
 for tool in locachy-build locachy-pkg locachy-repos; do
     install -m 755 "$src/link/$tool" "/usr/local/bin/$tool"
 done
-# Every helper module (link/locachy_*.py, one package) and the shell helpers'
-# one sourced library (link/locachy_rc.sh).
+# Install the shared modules, including direct Python entrypoints for
+# locachy-build and locachy-app, and the one sourced shell library.
 for module in "$src"/link/locachy_*.py "$src/link/locachy_rc.sh"; do
     install -m 644 "$module" "$lib/${module##*/}"
 done

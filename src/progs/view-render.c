@@ -47,7 +47,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -57,6 +56,7 @@
 
 #include "base.h"
 #include "file-io.h"
+#include "session.h"
 #include "view-image.h"
 #include "view-proto.h"
 
@@ -228,14 +228,11 @@ static int ext_is(const char *e, const char *list)
  * given it as UTF-8 with a BOM. */
 static int valid_utf8(const unsigned char *s, size_t n)
 {
-    for (size_t i = 0; i < n;) {
-        unsigned c = s[i];
-        size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
-        if (!len || i + len > n || (len == 2 && c < 0xC2)) return 0;
-        for (size_t k = 1; k < len; k++) if ((s[i + k] & 0xC0) != 0x80) return 0;
-        if (len == 3 && ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] >= 0xA0))) return 0;
-        if (len == 4 && ((c == 0xF0 && s[i + 1] < 0x90) || c > 0xF4 || (c == 0xF4 && s[i + 1] >= 0x90))) return 0;
-        i += len;
+    if (!n) return 1;
+    const unsigned char *end = s + n;
+    while (s < end) {
+        const unsigned char *start = s;
+        if (base_utf8_next(&s, end, BASE_UTF8_STRICT) == 0xFFFD && s - start == 1) return 0;
     }
     return 1;
 }
@@ -2379,15 +2376,10 @@ static void mupdf_save(const struct view_request *q, struct view_reply *r, struc
         size_t n = fz_buffer_storage(ctx, c, &data);
         int fd = open(q->text, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666);
         if (fd < 0) throw_errno(errno, q->text);
-        for (size_t done = 0; done < n;) {
-            ssize_t w = write(fd, data + done, n - done);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) {
-                int err = w < 0 ? errno : EIO;
-                close(fd);
-                throw_errno(err, q->text);
-            }
-            done += (size_t)w;
+        if (base_write_all(fd, data, n, 0) < 0) {
+            int err = errno;
+            close(fd);
+            throw_errno(err, q->text);
         }
         if (close(fd) < 0) throw_errno(errno, q->text);
         r->size = 0;
@@ -2409,14 +2401,12 @@ static void mupdf_save(const struct view_request *q, struct view_reply *r, struc
 #include "view-pdf.c"
 
 static view_pdf *vp_session;
-static fz_document *vp_session_doc; /* kept by the session: not reused while attached */
 static int vp_signatures, vp_signed; /* signature fields, and those signed */
 
 static void vp_detach(void)
 {
     view_pdf_drop(vp_session);
     vp_session = NULL;
-    vp_session_doc = NULL;
     vp_signatures = vp_signed = 0;
 }
 
@@ -2430,10 +2420,8 @@ static view_pdf *vp_attached(struct view_reply *r)
         fail(r, ENOTSUP, "A compressed PDF cannot be annotated or filled in");
         return NULL;
     }
-    if (vp_session && vp_session_doc != doc) vp_detach();
     if (vp_session) return vp_session;
     vp_session = view_pdf_attach(ctx, doc);
-    vp_session_doc = doc;
     view_pdf_signatures s = { 0 };
     fz_var(s);
     fz_try(ctx) {
@@ -2463,143 +2451,138 @@ static void vp_status(view_pdf *p, struct view_reply *r)
     r->revision = s.revision;
 }
 
-static const struct { int view; enum pdf_annot_type mupdf; } vp_types[] = {
-    { VIEW_ANNOT_TEXT, PDF_ANNOT_TEXT }, { VIEW_ANNOT_FREE_TEXT, PDF_ANNOT_FREE_TEXT },
-    { VIEW_ANNOT_LINE, PDF_ANNOT_LINE }, { VIEW_ANNOT_SQUARE, PDF_ANNOT_SQUARE },
-    { VIEW_ANNOT_CIRCLE, PDF_ANNOT_CIRCLE }, { VIEW_ANNOT_POLYGON, PDF_ANNOT_POLYGON },
-    { VIEW_ANNOT_POLY_LINE, PDF_ANNOT_POLY_LINE }, { VIEW_ANNOT_HIGHLIGHT, PDF_ANNOT_HIGHLIGHT },
-    { VIEW_ANNOT_UNDERLINE, PDF_ANNOT_UNDERLINE }, { VIEW_ANNOT_SQUIGGLY, PDF_ANNOT_SQUIGGLY },
-    { VIEW_ANNOT_STRIKE_OUT, PDF_ANNOT_STRIKE_OUT }, { VIEW_ANNOT_STAMP, PDF_ANNOT_STAMP },
-    { VIEW_ANNOT_INK, PDF_ANNOT_INK },
-};
-
-static int vp_view_type(enum pdf_annot_type t)
-{
-    for (size_t i = 0; i < sizeof vp_types / sizeof *vp_types; i++) if (vp_types[i].mupdf == t) return vp_types[i].view;
-    return VIEW_ANNOT_OTHER;
-}
-
 static int vp_markup(int view_type)
 {
     return view_type == VIEW_ANNOT_HIGHLIGHT || view_type == VIEW_ANNOT_UNDERLINE ||
            view_type == VIEW_ANNOT_SQUIGGLY || view_type == VIEW_ANNOT_STRIKE_OUT;
 }
 
-static void vp_annots(view_pdf *p, const struct view_request *q, struct view_reply *r, struct out *o)
+static void vp_annot_record(pdf_annot *a, enum pdf_annot_type type, fz_point origin, fz_buffer *buf)
 {
-    load_page(q->page);
-    fz_point at = { page_box.x0, page_box.y0 };
-    view_pdf_annotations list = view_pdf_list_annotations(p, q->page);
-    fz_try(ctx) {
-        o->buf = fz_new_buffer(ctx, 1024);
-        for (int i = 0; i < list.count; i++) {
-            const view_pdf_annotation *a = &list.items[i];
-            /* Okular lists neither pop-up windows nor links and widgets. */
-            if (a->type == PDF_ANNOT_POPUP || a->type == PDF_ANNOT_LINK || a->type == PDF_ANNOT_WIDGET) continue;
-            if (r->count == VIEW_PDF_ITEMS) {
-                r->flags |= VIEW_PDF_MORE;
-                break;
-            }
-            struct view_annot v;
-            memset(&v, 0, sizeof v);
-            v.object = a->id.object;
-            v.generation = a->id.generation;
-            v.type = vp_view_type(a->type);
-            v.flags = a->flags;
-            v.x0 = or_zero(a->rect.x0 - at.x);
-            v.y0 = or_zero(a->rect.y0 - at.y);
-            v.x1 = or_zero(a->rect.x1 - at.x);
-            v.y1 = or_zero(a->rect.y1 - at.y);
-            v.color_n = a->color_n >= 0 && a->color_n <= 4 ? a->color_n : 0;
-            for (int k = 0; k < 4; k++) v.color[k] = or_zero(a->color[k]);
-            v.opacity = or_zero(a->opacity);
-            v.width = or_zero(a->width);
-            v.editable = a->editable;
-            copy_text(v.subtype, sizeof v.subtype, pdf_string_from_annot_type(ctx, a->type), 0);
-            copy_text(v.icon, sizeof v.icon, a->icon, 0);
-            v.truncated = copy_text(v.author, sizeof v.author, a->author, 0) | copy_text(v.contents, sizeof v.contents, a->contents, 0);
-            put(o->buf, &v, sizeof v);
-            r->count++;
-        }
-    }
-    fz_always(ctx) view_pdf_drop_annotations(ctx, &list);
-    fz_catch(ctx) fz_rethrow(ctx);
+    struct view_annot v;
+    memset(&v, 0, sizeof v);
+    pdf_obj *obj = pdf_annot_obj(ctx, a);
+    fz_rect rect = annotation_bounds(ctx, a);
+    v.object = pdf_to_num(ctx, obj);
+    v.generation = pdf_to_gen(ctx, obj);
+    v.type = view_pdf_annotation_wire(type);
+    v.flags = pdf_annot_flags(ctx, a);
+    v.x0 = or_zero(rect.x0 - origin.x);
+    v.y0 = or_zero(rect.y0 - origin.y);
+    v.x1 = or_zero(rect.x1 - origin.x);
+    v.y1 = or_zero(rect.y1 - origin.y);
+    int nc = 0;
+    pdf_annot_color(ctx, a, &nc, v.color);
+    v.color_n = nc >= 0 && nc <= 4 ? nc : 0;
+    for (int k = 0; k < 4; k++) v.color[k] = or_zero(v.color[k]);
+    v.opacity = or_zero(pdf_annot_opacity(ctx, a));
+    if (pdf_annot_has_border(ctx, a)) v.width = or_zero(pdf_annot_border_width(ctx, a));
+    v.editable = v.type != VIEW_ANNOT_OTHER;
+    copy_text(v.subtype, sizeof v.subtype, pdf_string_from_annot_type(ctx, type), 0);
+    if (pdf_annot_has_icon_name(ctx, a)) copy_text(v.icon, sizeof v.icon, pdf_annot_icon_name(ctx, a), 0);
+    if (pdf_annot_has_author(ctx, a)) v.truncated = copy_text(v.author, sizeof v.author, pdf_annot_author(ctx, a), 0);
+    v.truncated |= copy_text(v.contents, sizeof v.contents, pdf_annot_contents(ctx, a), 0);
+    put(buf, &v, sizeof v);
 }
 
 static int vp_field_type(enum pdf_widget_type t)
 {
-    switch (t) {
-    case PDF_WIDGET_TYPE_TEXT: return VIEW_FIELD_TEXT;
-    case PDF_WIDGET_TYPE_CHECKBOX: return VIEW_FIELD_CHECKBOX;
-    case PDF_WIDGET_TYPE_RADIOBUTTON: return VIEW_FIELD_RADIO;
-    case PDF_WIDGET_TYPE_COMBOBOX: return VIEW_FIELD_COMBO;
-    case PDF_WIDGET_TYPE_LISTBOX: return VIEW_FIELD_LIST;
-    case PDF_WIDGET_TYPE_BUTTON: return VIEW_FIELD_BUTTON;
-    case PDF_WIDGET_TYPE_SIGNATURE: return VIEW_FIELD_SIGNATURE;
-    default: return VIEW_FIELD_OTHER;
-    }
+    /* Store types plus one, so unlisted MuPDF values are not text fields. */
+    static const unsigned char widget_types[] = {
+        [PDF_WIDGET_TYPE_TEXT] = VIEW_FIELD_TEXT + 1, [PDF_WIDGET_TYPE_CHECKBOX] = VIEW_FIELD_CHECKBOX + 1,
+        [PDF_WIDGET_TYPE_RADIOBUTTON] = VIEW_FIELD_RADIO + 1, [PDF_WIDGET_TYPE_COMBOBOX] = VIEW_FIELD_COMBO + 1,
+        [PDF_WIDGET_TYPE_LISTBOX] = VIEW_FIELD_LIST + 1, [PDF_WIDGET_TYPE_BUTTON] = VIEW_FIELD_BUTTON + 1,
+        [PDF_WIDGET_TYPE_SIGNATURE] = VIEW_FIELD_SIGNATURE + 1,
+    };
+    int wire = (unsigned)t < sizeof widget_types / sizeof *widget_types ? widget_types[t] : 0;
+    return wire ? wire - 1 : VIEW_FIELD_OTHER;
 }
 
-static void vp_fields(view_pdf *p, const struct view_request *q, struct view_reply *r, struct out *o)
+static void vp_field_record(pdf_annot *a, fz_point origin, struct view_reply *r, fz_buffer *buf, fz_buffer *options)
 {
-    load_page(q->page);
-    fz_point at = { page_box.x0, page_box.y0 };
-    view_pdf_widgets list = view_pdf_list_widgets(p, q->page);
+    struct view_field f;
+    memset(&f, 0, sizeof f);
+    pdf_obj *obj = pdf_annot_obj(ctx, a);
+    fz_rect rect = pdf_bound_widget(ctx, a);
+    f.object = pdf_to_num(ctx, obj);
+    f.generation = pdf_to_gen(ctx, obj);
+    f.type = vp_field_type(pdf_widget_type(ctx, a));
+    f.flags = pdf_field_flags(ctx, obj);
+    f.x0 = or_zero(rect.x0 - origin.x);
+    f.y0 = or_zero(rect.y0 - origin.y);
+    f.x1 = or_zero(rect.x1 - origin.x);
+    f.y1 = or_zero(rect.y1 - origin.y);
+    f.readonly = !!pdf_widget_is_readonly(ctx, a);
+    f.required = !!(f.flags & PDF_FIELD_IS_REQUIRED);
+    if (f.type == VIEW_FIELD_TEXT) {
+        int max = pdf_text_widget_max_len(ctx, a);
+        f.max_length = max > 0 ? max : 0;
+    }
+    char *name = pdf_load_field_name(ctx, obj);
+    f.truncated = copy_text(f.name, sizeof f.name, name, 0);
+    fz_free(ctx, name);
+    f.truncated |= copy_text(f.value, sizeof f.value, pdf_annot_field_value(ctx, a), 0);
+    if (f.type == VIEW_FIELD_CHECKBOX || f.type == VIEW_FIELD_RADIO)
+        f.truncated |= copy_text(f.on_value, sizeof f.on_value, pdf_to_name(ctx, pdf_button_field_on_state(ctx, obj)), 0);
+    f.first_option = r->w;
+    if (f.type == VIEW_FIELD_COMBO || f.type == VIEW_FIELD_LIST) {
+        f.multiselect = pdf_choice_widget_is_multiselect(ctx, a);
+        f.editable_choice = f.type == VIEW_FIELD_COMBO && (f.flags & PDF_CH_FIELD_IS_EDIT);
+        int n = pdf_choice_field_option_count(ctx, obj);
+        pdf_obj *selected = pdf_dict_get_inheritable(ctx, obj, PDF_NAME(V));
+        int array = pdf_is_array(ctx, selected);
+        int nv = array ? pdf_array_len(ctx, selected) : (pdf_is_string(ctx, selected) ? 1 : 0);
+        for (int k = 0; k < n; k++) {
+            if (r->w == VIEW_PDF_OPTIONS) {
+                f.truncated = 1; /* not all its options: not chosen from here */
+                r->flags |= VIEW_PDF_MORE;
+                break;
+            }
+            struct view_option v;
+            memset(&v, 0, sizeof v);
+            v.truncated = copy_text(v.label, sizeof v.label, pdf_choice_field_option(ctx, obj, 0, k), 0);
+            const char *value = pdf_choice_field_option(ctx, obj, 1, k);
+            v.truncated |= copy_text(v.value, sizeof v.value, value, 0);
+            for (int s = 0; s < nv && !v.selected; s++) {
+                const char *chosen = pdf_to_text_string(ctx, array ? pdf_array_get(ctx, selected, s) : selected);
+                v.selected = !strcmp(chosen ? chosen : "", value ? value : "");
+            }
+            put(options, &v, sizeof v);
+            f.options++;
+            r->w++;
+        }
+    }
+    put(buf, &f, sizeof f);
+}
+
+static void vp_page_records(pdf_page *pg, fz_point origin, const struct view_request *q, struct view_reply *r, struct out *o)
+{
+    int fields = q->op == VIEW_PDF_FIELDS;
     fz_buffer *options = NULL;
     fz_var(options);
     fz_try(ctx) {
         o->buf = fz_new_buffer(ctx, 1024);
-        options = fz_new_buffer(ctx, 256);
-        for (int i = 0; i < list.count; i++) {
-            const view_pdf_widget *w = &list.items[i];
+        if (fields) options = fz_new_buffer(ctx, 256);
+        for (pdf_annot *a = fields ? pdf_first_widget(ctx, pg) : pdf_first_annot(ctx, pg); a;
+             a = fields ? pdf_next_widget(ctx, a) : pdf_next_annot(ctx, a)) {
+            enum pdf_annot_type type = fields ? PDF_ANNOT_WIDGET : pdf_annot_type(ctx, a);
+            /* Okular lists neither pop-up windows nor links and widgets as annotations. */
+            if (!fields && (type == PDF_ANNOT_POPUP || type == PDF_ANNOT_LINK || type == PDF_ANNOT_WIDGET)) continue;
             if (r->count == VIEW_PDF_ITEMS) {
                 r->flags |= VIEW_PDF_MORE;
                 break;
             }
-            struct view_field f;
-            memset(&f, 0, sizeof f);
-            f.object = w->id.object;
-            f.generation = w->id.generation;
-            f.type = vp_field_type(w->type);
-            f.flags = w->flags;
-            f.x0 = or_zero(w->rect.x0 - at.x);
-            f.y0 = or_zero(w->rect.y0 - at.y);
-            f.x1 = or_zero(w->rect.x1 - at.x);
-            f.y1 = or_zero(w->rect.y1 - at.y);
-            f.readonly = w->readonly;
-            f.required = w->required;
-            f.max_length = w->max_length > 0 ? w->max_length : 0;
-            f.multiselect = w->multiselect;
-            f.editable_choice = f.type == VIEW_FIELD_COMBO && (w->flags & PDF_CH_FIELD_IS_EDIT);
-            f.truncated = copy_text(f.name, sizeof f.name, w->name, 0) | copy_text(f.on_value, sizeof f.on_value, w->on_value, 0) |
-                          copy_text(f.value, sizeof f.value, w->value, 0);
-            f.first_option = r->w;
-            for (int k = 0; k < w->option_count; k++) {
-                if (r->w == VIEW_PDF_OPTIONS) {
-                    f.truncated = 1; /* not all its options: not chosen from here */
-                    r->flags |= VIEW_PDF_MORE;
-                    break;
-                }
-                struct view_option v;
-                memset(&v, 0, sizeof v);
-                v.truncated = copy_text(v.label, sizeof v.label, w->options[k].label, 0) |
-                              copy_text(v.value, sizeof v.value, w->options[k].value, 0);
-                for (int s = 0; s < w->value_count; s++) v.selected |= !strcmp(w->values[s], w->options[k].value);
-                put(options, &v, sizeof v);
-                f.options++;
-                r->w++;
-            }
-            put(o->buf, &f, sizeof f);
+            if (fields) vp_field_record(a, origin, r, o->buf, options);
+            else vp_annot_record(a, type, origin, o->buf);
             r->count++;
         }
-        unsigned char *data;
-        size_t n = fz_buffer_storage(ctx, options, &data);
-        put(o->buf, data, n);
+        if (options) {
+            unsigned char *data;
+            size_t n = fz_buffer_storage(ctx, options, &data);
+            put(o->buf, data, n);
+        }
     }
-    fz_always(ctx) {
-        fz_drop_buffer(ctx, options);
-        view_pdf_drop_widgets(ctx, &list);
-    }
+    fz_always(ctx) fz_drop_buffer(ctx, options);
     fz_catch(ctx) fz_rethrow(ctx);
 }
 
@@ -2630,8 +2613,6 @@ static void vp_signature_list(view_pdf *p, struct view_reply *r, struct out *o)
             struct view_signature v;
             memset(&v, 0, sizeof v);
             v.page = s->id.page;
-            v.object = s->id.object;
-            v.generation = s->id.generation;
             v.is_signed = s->signed_value != 0;
             v.digest = vp_sig_status(s->digest_status);
             v.certificate = vp_sig_status(s->certificate_status);
@@ -2713,23 +2694,14 @@ static fz_rect vp_rect(const struct view_request *q, fz_point at)
                         fmaxf(q->ax, q->bx) + at.x, fmaxf(q->ay, q->by) + at.y);
 }
 
-/* VIEW_ANNOT_* as vp_types' index: -1 if it is not one made here. Not
- * inlined into vp_create's fz_try, where its loop would be clobbered. */
-__attribute__((noinline))
-static int vp_type_index(int view_type)
-{
-    for (size_t i = 0; i < sizeof vp_types / sizeof *vp_types; i++) if (vp_types[i].view == view_type) return (int)i;
-    return -1;
-}
-
 static void vp_create(view_pdf *p, const struct view_request *q, struct view_reply *r)
 {
-    const int t = vp_type_index(q->mode);
-    if (t < 0) {
-        fail(r, EINVAL, "No such annotation type %d", q->mode);
+    const int view_type = q->mode, n = q->count;
+    const enum pdf_annot_type type = view_pdf_annotation_mupdf(view_type);
+    if (type == (enum pdf_annot_type)-1) {
+        fail(r, EINVAL, "No such annotation type %d", view_type);
         return;
     }
-    const int view_type = vp_types[t].view, n = q->count;
     load_page(q->page);
     fz_point at = { page_box.x0, page_box.y0 };
     fz_rect rect = vp_rect(q, at);
@@ -2738,7 +2710,7 @@ static void vp_create(view_pdf *p, const struct view_request *q, struct view_rep
     fz_var(quads);
     fz_var(points);
     fz_try(ctx) {
-        view_pdf_annotation_spec s = view_pdf_default_annotation(vp_types[t].mupdf, rect);
+        view_pdf_annotation_spec s = view_pdf_default_annotation(type, rect);
         int whole = n; /* ink of one stroke */
         points = fz_malloc_array(ctx, n > 0 ? n : 1, fz_point);
         for (int i = 0; i < n; i++) points[i] = fz_make_point(q->points[2 * i] + at.x, q->points[2 * i + 1] + at.y);
@@ -2862,8 +2834,11 @@ static void vp_request(const struct view_request *q, struct view_reply *r, struc
     fz_try(ctx) {
         switch (q->op) {
         case VIEW_PDF_STATUS: r->count = vp_signatures; break;
-        case VIEW_PDF_ANNOTS: vp_annots(p, q, r, o); break;
-        case VIEW_PDF_FIELDS: vp_fields(p, q, r, o); break;
+        case VIEW_PDF_ANNOTS:
+        case VIEW_PDF_FIELDS:
+            load_page(q->page);
+            vp_page_records(pdf_page_from_fz_page(ctx, page), fz_make_point(page_box.x0, page_box.y0), q, r, o);
+            break;
         case VIEW_PDF_SIGNATURES: vp_signature_list(p, r, o); break;
         case VIEW_PDF_CREATE: vp_create(p, q, r); break;
         case VIEW_PDF_UPDATE: vp_update(p, q); break;
@@ -4574,26 +4549,6 @@ static void handle(const struct view_request *q, struct view_reply *r, struct ou
     if (r->status && q->op == VIEW_LAYOUT) drop_page();
 }
 
-static int reply(const struct view_reply *r, int fd)
-{
-    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } control;
-    struct iovec iov = { (void *)r, sizeof *r };
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
-    if (fd >= 0) {
-        msg.msg_control = control.buf;
-        msg.msg_controllen = sizeof control.buf;
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &fd, sizeof fd);
-    }
-    ssize_t n;
-    do n = sendmsg(VIEW_RENDER_FD, &msg, MSG_NOSIGNAL);
-    while (n < 0 && errno == EINTR);
-    return n == (ssize_t)sizeof *r ? 0 : -1;
-}
-
 /* The bulk result as a sealed memfd for the reply: its fd, or -1. */
 static int finish_out(struct view_reply *r, struct out *o)
 {
@@ -4649,9 +4604,7 @@ int main(int argc, char **argv)
     static struct view_request q;
     static struct view_reply r;
     for (;;) {
-        ssize_t n;
-        do n = recv(VIEW_RENDER_FD, &q, sizeof q, MSG_TRUNC);
-        while (n < 0 && errno == EINTR);
+        ssize_t n = base_packet_recv(VIEW_RENDER_FD, &q, sizeof q, NULL, 0, NULL, 0);
         if (n == 0) break;
         if (n != (ssize_t)sizeof q) {
             say(n < 0 ? "cannot read requests: %s" : "a garbled request%s", n < 0 ? strerror(errno) : "");
@@ -4664,7 +4617,7 @@ int main(int argc, char **argv)
         struct out o = { NULL, -1, NULL, 0 };
         handle(&q, &r, &o);
         int fd = finish_out(&r, &o);
-        int sent = reply(&r, fd);
+        int sent = base_packet_send(VIEW_RENDER_FD, &r, sizeof r, &fd, fd >= 0, 0);
         if (fd >= 0) close(fd);
         if (sent < 0) break;
     }

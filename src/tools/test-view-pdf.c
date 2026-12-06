@@ -122,65 +122,106 @@ static fz_document *open_pdf(const char *dir, const char *name, const char *pass
     if (fz_needs_password(ctx, doc)) CHECK(fz_authenticate_password(ctx, doc, password));
     return doc;
 }
-static view_pdf_widget *widget(view_pdf_widgets *ws, const char *name)
+static pdf_page *first_page(fz_document *doc)
+{
+    return pdf_load_page(ctx, pdf_specifics(ctx, doc), 0);
+}
+static pdf_annot *widget(pdf_page *page, const char *name)
 {
     int radio_index = !strcmp(name, "radio.first") ? 0 : !strcmp(name, "radio.second") ? 1 : -1;
-    for (int i = 0; i < ws->count; ++i) {
-        if (radio_index >= 0 && !strcmp(ws->items[i].name, "radio")) { if (!radio_index--) return &ws->items[i]; }
-        else if (!strcmp(ws->items[i].name, name)) return &ws->items[i];
+    const char *field = radio_index >= 0 ? "radio" : name;
+    for (pdf_annot *a = pdf_first_widget(ctx, page); a; a = pdf_next_widget(ctx, a)) {
+        char *actual = pdf_load_field_name(ctx, pdf_annot_obj(ctx, a));
+        int found = actual && !strcmp(actual, field);
+        fz_free(ctx, actual);
+        if (found && radio_index-- <= 0) return a;
     }
     fprintf(stderr, "missing widget %s\n", name); exit(1);
 }
-static void check_value(view_pdf *p, const char *name, const char *value)
+static view_pdf_id widget_id(pdf_page *page, const char *name)
 {
-    view_pdf_widgets ws = view_pdf_list_widgets(p, 0);
-    if (strcmp(widget(&ws, name)->value, value)) fprintf(stderr, "widget %s: actual [%s], expected [%s]\n", name, widget(&ws, name)->value, value);
-    CHECK(!strcmp(widget(&ws, name)->value, value)); view_pdf_drop_widgets(ctx, &ws);
+    pdf_obj *obj = pdf_annot_obj(ctx, widget(page, name));
+    return (view_pdf_id){ 0, pdf_to_num(ctx, obj), pdf_to_gen(ctx, obj) };
+}
+static void check_value(fz_document *doc, const char *name, const char *value)
+{
+    pdf_page *page = first_page(doc);
+    const char *actual = pdf_annot_field_value(ctx, widget(page, name));
+    if (!actual || strcmp(actual, value)) fprintf(stderr, "widget %s: actual [%s], expected [%s]\n", name, actual ? actual : "", value);
+    CHECK(actual && !strcmp(actual, value));
+    fz_drop_page(ctx, (fz_page *)page);
+}
+static void check_choices(fz_document *doc, const char *second)
+{
+    pdf_page *page = first_page(doc);
+    pdf_obj *values = pdf_dict_get_inheritable(ctx, pdf_annot_obj(ctx, widget(page, "list")), PDF_NAME(V));
+    CHECK(pdf_array_len(ctx, values) == 2);
+    if (second) CHECK(!strcmp(pdf_to_text_string(ctx, pdf_array_get(ctx, values, 1)), second));
+    fz_drop_page(ctx, (fz_page *)page);
 }
 static void forms_test(const char *dir)
 {
     fz_document *doc = open_pdf(dir, "forms.pdf", NULL); view_pdf *p = view_pdf_attach(ctx, doc);
     CHECK(p && !view_pdf_get_status(p).dirty && view_pdf_get_status(p).javascript);
-    view_pdf_widgets ws = view_pdf_list_widgets(p, 0); CHECK(ws.count == 9);
-    view_pdf_widget *text = widget(&ws, "text"), *list = widget(&ws, "list");
-    CHECK(text->required && text->max_length == 16 && widget(&ws, "readonly")->readonly);
-    CHECK(list->multiselect && list->option_count == 3 && !strcmp(list->options[1].label, "Beta") && !strcmp(list->options[1].value, "b"));
-    const char *value[] = {"after"}; view_pdf_set_widget(p, text->id, 1, value); check_value(p, "text", "after");
-    CHECK(view_pdf_get_status(p).dirty); view_pdf_undo(p); check_value(p, "text", "before");
-    CHECK(!view_pdf_get_status(p).dirty); view_pdf_redo(p); check_value(p, "text", "after");
-    value[0] = "bad"; REJECT(view_pdf_set_widget(p, text->id, 1, value)); check_value(p, "text", "after");
-    value[0] = "keybad"; REJECT(view_pdf_set_widget(p, text->id, 1, value)); check_value(p, "text", "after");
-    value[0] = "much-longer-than-sixteen"; REJECT(view_pdf_set_widget(p, text->id, 1, value));
-    value[0] = "write"; REJECT(view_pdf_set_widget(p, widget(&ws, "readonly")->id, 1, value));
-    value[0] = "Yes"; view_pdf_set_widget(p, widget(&ws, "check")->id, 1, value); check_value(p, "check", "Yes");
-    value[0] = "Off"; view_pdf_set_widget(p, widget(&ws, "check")->id, 1, value); check_value(p, "check", "Off");
-    value[0] = "One"; view_pdf_set_widget(p, widget(&ws, "radio.first")->id, 1, value);
-    value[0] = "Two"; view_pdf_set_widget(p, widget(&ws, "radio.second")->id, 1, value);
-    check_value(p, "radio.first", "Two"); check_value(p, "radio.second", "Two");
-    value[0] = "Off"; REJECT(view_pdf_set_widget(p, widget(&ws, "radio.second")->id, 1, value));
-    value[0] = "b"; view_pdf_set_widget(p, widget(&ws, "combo")->id, 1, value); check_value(p, "combo", "b");
-    value[0] = "c"; REJECT(view_pdf_set_widget(p, widget(&ws, "combo")->id, 1, value)); check_value(p, "combo", "b");
-    value[0] = "Beta"; REJECT(view_pdf_set_widget(p, widget(&ws, "combo")->id, 1, value));
-    const char *many[] = {"a", "c"}; view_pdf_set_widget(p, list->id, 2, many);
-    REJECT(view_pdf_set_widget(p, widget(&ws, "validated-list")->id, 2, many));
-    view_pdf_widgets current = view_pdf_list_widgets(p, 0);
-    CHECK(widget(&current, "list")->value_count == 2 && !strcmp(widget(&current, "list")->values[1], "c"));
-    view_pdf_drop_widgets(ctx, &current);
+    pdf_page *page = first_page(doc);
+    int count = 0;
+    for (pdf_annot *a = pdf_first_widget(ctx, page); a; a = pdf_next_widget(ctx, a)) count++;
+    CHECK(count == 9);
+    pdf_annot *text = widget(page, "text"), *list = widget(page, "list");
+    CHECK(pdf_field_flags(ctx, pdf_annot_obj(ctx, text)) & PDF_FIELD_IS_REQUIRED);
+    CHECK(pdf_text_widget_max_len(ctx, text) == 16 && pdf_widget_is_readonly(ctx, widget(page, "readonly")));
+    pdf_obj *options = pdf_annot_obj(ctx, list);
+    CHECK(pdf_choice_widget_is_multiselect(ctx, list) && pdf_choice_field_option_count(ctx, options) == 3);
+    CHECK(!strcmp(pdf_choice_field_option(ctx, options, 0, 1), "Beta") && !strcmp(pdf_choice_field_option(ctx, options, 1, 1), "b"));
+    view_pdf_id txt = widget_id(page, "text"), ro = widget_id(page, "readonly"), box = widget_id(page, "check");
+    view_pdf_id first = widget_id(page, "radio.first"), second = widget_id(page, "radio.second"), combo = widget_id(page, "combo");
+    view_pdf_id multi = widget_id(page, "list"), validated = widget_id(page, "validated-list");
+    fz_drop_page(ctx, (fz_page *)page);
+    const char *value[] = {"after"}; view_pdf_set_widget(p, txt, 1, value); check_value(doc, "text", "after");
+    CHECK(view_pdf_get_status(p).dirty); view_pdf_undo(p); check_value(doc, "text", "before");
+    CHECK(!view_pdf_get_status(p).dirty); view_pdf_redo(p); check_value(doc, "text", "after");
+    value[0] = "bad"; REJECT(view_pdf_set_widget(p, txt, 1, value)); check_value(doc, "text", "after");
+    value[0] = "keybad"; REJECT(view_pdf_set_widget(p, txt, 1, value)); check_value(doc, "text", "after");
+    value[0] = "much-longer-than-sixteen"; REJECT(view_pdf_set_widget(p, txt, 1, value));
+    value[0] = "write"; REJECT(view_pdf_set_widget(p, ro, 1, value));
+    value[0] = "Yes"; view_pdf_set_widget(p, box, 1, value); check_value(doc, "check", "Yes");
+    value[0] = "Off"; view_pdf_set_widget(p, box, 1, value); check_value(doc, "check", "Off");
+    value[0] = "One"; view_pdf_set_widget(p, first, 1, value);
+    value[0] = "Two"; view_pdf_set_widget(p, second, 1, value);
+    check_value(doc, "radio.first", "Two"); check_value(doc, "radio.second", "Two");
+    value[0] = "Off"; REJECT(view_pdf_set_widget(p, second, 1, value));
+    value[0] = "b"; view_pdf_set_widget(p, combo, 1, value); check_value(doc, "combo", "b");
+    value[0] = "c"; REJECT(view_pdf_set_widget(p, combo, 1, value)); check_value(doc, "combo", "b");
+    value[0] = "Beta"; REJECT(view_pdf_set_widget(p, combo, 1, value));
+    const char *many[] = {"a", "c"}; view_pdf_set_widget(p, multi, 2, many);
+    REJECT(view_pdf_set_widget(p, validated, 2, many));
+    check_choices(doc, "c");
     view_pdf_save(p, path(dir, "forms-saved.pdf"), 0); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_undo(p); CHECK(view_pdf_get_status(p).dirty); view_pdf_redo(p); CHECK(!view_pdf_get_status(p).dirty);
     view_pdf_signatures sigs = view_pdf_list_signatures(p); CHECK(sigs.count == 1 && !sigs.items[0].signed_value);
     CHECK(sigs.items[0].digest_status == PDF_SIGNATURE_ERROR_NOT_SIGNED); view_pdf_drop_signatures(ctx, &sigs);
-    view_pdf_drop_widgets(ctx, &ws); view_pdf_drop(p); fz_drop_document(ctx, doc);
+    view_pdf_drop(p); fz_drop_document(ctx, doc);
     doc = open_pdf(dir, "forms-saved.pdf", NULL); p = view_pdf_attach(ctx, doc);
-    check_value(p, "text", "after"); check_value(p, "combo", "b"); check_value(p, "radio.first", "Two");
-    current = view_pdf_list_widgets(p, 0); CHECK(widget(&current, "list")->value_count == 2); view_pdf_drop_widgets(ctx, &current);
+    check_value(doc, "text", "after"); check_value(doc, "combo", "b"); check_value(doc, "radio.first", "Two");
+    check_choices(doc, NULL);
     view_pdf_drop(p); fz_drop_document(ctx, doc);
     puts("PASS forms: text, JS keystroke/validation rejection, readonly, check/radio, combo, multi-select, save/reopen/undo");
 }
-static view_pdf_annotation *annotation(view_pdf_annotations *list, view_pdf_id id)
+static pdf_annot *annotation(pdf_page *page, view_pdf_id id)
 {
-    for (int i = 0; i < list->count; ++i) if (list->items[i].id.object == id.object) return &list->items[i];
+    for (pdf_annot *a = pdf_first_annot(ctx, page); a; a = pdf_next_annot(ctx, a)) {
+        pdf_obj *obj = pdf_annot_obj(ctx, a);
+        if (pdf_to_num(ctx, obj) == id.object && pdf_to_gen(ctx, obj) == id.generation) return a;
+    }
     CHECK(0); return NULL;
+}
+static void check_annot_count(fz_document *doc, int expected)
+{
+    pdf_page *page = first_page(doc);
+    int count = 0;
+    for (pdf_annot *a = pdf_first_annot(ctx, page); a; a = pdf_next_annot(ctx, a)) count++;
+    CHECK(count == expected);
+    fz_drop_page(ctx, (fz_page *)page);
 }
 static void annotations_test(const char *dir)
 {
@@ -198,21 +239,35 @@ static void annotations_test(const char *dir)
         s.stroke_count = 1; s.stroke_sizes = sizes; s.point_count = 3; s.points = points;
         ids[i] = view_pdf_create_annotation(p, 0, &s);
     }
-    view_pdf_annotations list = view_pdf_list_annotations(p, 0); CHECK(list.count == 13);
-    for (int i = 0; i < list.count; ++i) {
-        CHECK(list.items[i].editable && !strcmp(list.items[i].contents, "Annotation sample") && !strcmp(list.items[i].author, "Tester"));
-        CHECK(fabsf(list.items[i].opacity-0.75f) < .001 && list.items[i].name[0]);
+    pdf_page *pg = first_page(doc);
+    int count = 0;
+    for (pdf_annot *a = pdf_first_annot(ctx, pg); a; a = pdf_next_annot(ctx, a)) {
+        count++;
+        CHECK(view_pdf_annotation_supported(pdf_annot_type(ctx, a)));
+        CHECK(!strcmp(pdf_annot_contents(ctx, a), "Annotation sample") && !strcmp(pdf_annot_author(ctx, a), "Tester"));
+        CHECK(fabsf(pdf_annot_opacity(ctx, a) - 0.75f) < .001 && pdf_annot_name(ctx, a)[0]);
     }
-    CHECK(annotation(&list, ids[1])->quad_count == 1 && annotation(&list, ids[5])->point_count == 3);
-    fz_rect before = annotation(&list, ids[1])->rect;
-    view_pdf_drop_annotations(ctx, &list);
+    CHECK(count == 13);
+    pdf_annot *highlight = annotation(pg, ids[1]), *ink = annotation(pg, ids[5]);
+    CHECK(pdf_annot_quad_point_count(ctx, highlight) == 1);
+    int points_total = 0;
+    for (int i = 0; i < pdf_annot_ink_list_count(ctx, ink); i++) points_total += pdf_annot_ink_list_stroke_count(ctx, ink, i);
+    CHECK(points_total == 3);
+    fz_rect before = pdf_annot_has_rect(ctx, highlight) ? pdf_annot_rect(ctx, highlight) : pdf_bound_annot(ctx, highlight);
+    fz_point ink_before = pdf_annot_ink_list_stroke_vertex(ctx, ink, 0, 0);
+    fz_drop_page(ctx, (fz_page *)pg);
     view_pdf_annotation_spec update = view_pdf_default_annotation(PDF_ANNOT_TEXT, r); update.contents = "Updated note";
     view_pdf_update_annotation(p, ids[0], VIEW_PDF_CONTENTS, &update);
-    list = view_pdf_list_annotations(p, 0); CHECK(!strcmp(annotation(&list, ids[0])->contents, "Updated note")); view_pdf_drop_annotations(ctx, &list);
+    pg = first_page(doc);
+    CHECK(!strcmp(pdf_annot_contents(ctx, annotation(pg, ids[0])), "Updated note"));
+    fz_drop_page(ctx, (fz_page *)pg);
     for (int i = 0; i < 13; ++i) view_pdf_transform_annotation(p, ids[i], fz_make_rect(200, 100, 400, 180));
-    list = view_pdf_list_annotations(p, 0); CHECK(annotation(&list, ids[1])->quads[0].ul.x > before.x0 + 100); view_pdf_drop_annotations(ctx, &list);
-    view_pdf_delete_annotation(p, ids[0]); list = view_pdf_list_annotations(p, 0); CHECK(list.count == 12); view_pdf_drop_annotations(ctx, &list);
-    view_pdf_undo(p); list = view_pdf_list_annotations(p, 0); CHECK(list.count == 13); view_pdf_drop_annotations(ctx, &list);
+    pg = first_page(doc);
+    CHECK(pdf_annot_quad_point(ctx, annotation(pg, ids[1]), 0).ul.x > before.x0 + 100);
+    CHECK(pdf_annot_ink_list_stroke_vertex(ctx, annotation(pg, ids[5]), 0, 0).x > ink_before.x + 100);
+    fz_drop_page(ctx, (fz_page *)pg);
+    view_pdf_delete_annotation(p, ids[0]); check_annot_count(doc, 12);
+    view_pdf_undo(p); check_annot_count(doc, 13);
     view_pdf_redo(p); REJECT(view_pdf_delete_annotation(p, ids[0]));
     update.type = PDF_ANNOT_MOVIE; REJECT(view_pdf_create_annotation(p, 0, &update));
     int pos = view_pdf_get_status(p).position;
@@ -225,7 +280,7 @@ static void annotations_test(const char *dir)
     view_pdf_undo(p); CHECK(view_pdf_get_status(p).dirty);
     view_pdf_drop(p); fz_drop_document(ctx, doc);
     doc = open_pdf(dir, "annotations.pdf", NULL); p = view_pdf_attach(ctx, doc);
-    list = view_pdf_list_annotations(p, 0); CHECK(list.count == 12); view_pdf_drop_annotations(ctx, &list);
+    check_annot_count(doc, 12);
     /* A complete snapshot can be opened independently and is visibly renderable. */
     fz_page *page = fz_load_page(ctx, doc, 0); fz_pixmap *pix = fz_new_pixmap_from_page(ctx, page, fz_identity, fz_device_rgb(ctx), 0);
     CHECK(fz_pixmap_width(ctx, pix) == 612); fz_drop_pixmap(ctx, pix); fz_drop_page(ctx, page);
@@ -235,12 +290,14 @@ static void annotations_test(const char *dir)
 static void encryption_test(const char *dir)
 {
     fz_document *doc = open_pdf(dir, "encrypted.pdf", "owner-secret"); view_pdf *p = view_pdf_attach(ctx, doc);
-    view_pdf_widgets ws = view_pdf_list_widgets(p, 0); const char *v[] = {"encrypted edit"};
-    view_pdf_set_widget(p, widget(&ws, "text")->id, 1, v); view_pdf_drop_widgets(ctx, &ws);
+    pdf_page *page = first_page(doc);
+    view_pdf_id id = widget_id(page, "text");
+    fz_drop_page(ctx, (fz_page *)page);
+    const char *v[] = {"encrypted edit"}; view_pdf_set_widget(p, id, 1, v);
     view_pdf_save(p, path(dir, "encrypted-saved.pdf"), 0); view_pdf_drop(p); fz_drop_document(ctx, doc);
     doc = fz_open_document(ctx, path(dir, "encrypted-saved.pdf")); CHECK(fz_needs_password(ctx, doc));
     CHECK(!fz_authenticate_password(ctx, doc, "wrong")); CHECK(fz_authenticate_password(ctx, doc, "user-secret"));
-    p = view_pdf_attach(ctx, doc); check_value(p, "text", "encrypted edit"); view_pdf_drop(p); fz_drop_document(ctx, doc);
+    p = view_pdf_attach(ctx, doc); check_value(doc, "text", "encrypted edit"); view_pdf_drop(p); fz_drop_document(ctx, doc);
     puts("PASS encryption: AES-256 and existing passwords retained by snapshot save");
 }
 static void bytes(const char *filename, char *out, size_t n)
@@ -294,15 +351,18 @@ static void new_document_test(const char *dir)
     view_pdf_save(p, path(dir, "new-document.pdf"), 0);
     CHECK(!view_pdf_get_status(p).dirty && view_pdf_get_status(p).can_undo);
     view_pdf_undo(p);
-    view_pdf_annotations list = view_pdf_list_annotations(p, 0); CHECK(list.count == 0); view_pdf_drop_annotations(ctx, &list);
+    check_annot_count((fz_document *)pdf, 0);
     view_pdf_redo(p); CHECK(!view_pdf_get_status(p).dirty);
     s.contents = "After initial save"; view_pdf_update_annotation(p, id, VIEW_PDF_CONTENTS, &s);
     view_pdf_save(p, path(dir, "new-document.pdf"), 0);
     view_pdf_drop(p); pdf_drop_document(ctx, pdf);
     fz_document *doc = open_pdf(dir, "new-document.pdf", NULL); p = view_pdf_attach(ctx, doc);
-    list = view_pdf_list_annotations(p, 0); CHECK(list.count == 1 && !strcmp(list.items[0].contents, "After initial save"));
-    CHECK(fabsf(list.items[0].rect.x0-50) < .01 && fabsf(list.items[0].rect.y1-100) < .01);
-    view_pdf_drop_annotations(ctx, &list); view_pdf_drop(p); fz_drop_document(ctx, doc);
+    pdf_page *page = first_page(doc);
+    pdf_annot *a = pdf_first_annot(ctx, page);
+    CHECK(a && !pdf_next_annot(ctx, a) && !strcmp(pdf_annot_contents(ctx, a), "After initial save"));
+    fz_rect rect = pdf_annot_rect(ctx, a);
+    CHECK(fabsf(rect.x0-50) < .01 && fabsf(rect.y1-100) < .01);
+    fz_drop_page(ctx, (fz_page *)page); view_pdf_drop(p); fz_drop_document(ctx, doc);
     fz_buffer *buf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)"<html><body>Not PDF</body></html>", 33);
     fz_stream *stream = fz_open_buffer(ctx, buf); doc = fz_open_document_with_stream(ctx, "text/html", stream);
     CHECK(!view_pdf_attach(ctx, doc)); fz_drop_document(ctx, doc); fz_drop_stream(ctx, stream); fz_drop_buffer(ctx, buf);

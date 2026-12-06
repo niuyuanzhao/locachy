@@ -865,26 +865,6 @@ done:
     return 1;
 }
 
-static int mc_action(int s, struct tab *t, int key, int mods)
-{
-    if (t->mc && t->mc->busy) return 0;
-    int ctrl = !!(mods & KEYS_CTRL), alt = !!(mods & KEYS_ALT), shift = !!(mods & KEYS_SHIFT);
-    if (ctrl && alt && !shift && (key == K_UP || key == K_DOWN)) {
-        mc_add_vertical(s, t, key == K_UP ? -1 : 1); return 1;
-    }
-    if (alt && shift && !ctrl && key == 'i') { mc_line_ends(s, t); return 1; }
-    if (alt && key == 'j' && ((!ctrl && !shift) || (ctrl && shift))) {
-        mc_occurrence(s, t, ctrl && shift); return 1;
-    }
-    if (alt && !ctrl && !shift && key == 'k') { mc_skip(t); return 1; }
-    if (ctrl && shift && !alt && key == 'b') { mc_toggle_block(t); return 1; }
-    int act = key_meaning(key, mods);
-    if (act == ACT_SELECT_ALL || act == ACT_DESELECT) { /* Ctrl+A, Ctrl+Shift+A */
-        if (act == ACT_DESELECT) mc_deselect(t); else mc_select_all(t);
-        return 1;
-    }
-    return 0;
-}
 static int mc_view_key(int s, struct tab *t, int key, int mods)
 {
     if (t->mc && t->mc->busy) return 0;
@@ -997,7 +977,7 @@ static int mc_selected(const struct tab *t, size_t at)
         int x = mc_column(t->doc, at), w; uint32_t cp;
         cluster(t->doc, at, line_end(t->doc, line), x, &w, &cp);
         int lo = m->acol < m->ccol ? m->acol : m->ccol, hi = m->acol > m->ccol ? m->acol : m->ccol;
-        /* Partial tabs are painted cell-by-cell in mc_draw_carets. */
+        /* Partial tabs are painted cell-by-cell with the rectangle. */
         return cp == '\t' ? x >= lo && x + w <= hi : x < hi && x + w > lo;
     }
     if (at >= min_z(t->cursor, t->anchor) && at < max_z(t->cursor, t->anchor)) return 1;
@@ -1007,66 +987,62 @@ static int mc_selected(const struct tab *t, size_t at)
     }
     return 0;
 }
-static void mc_draw_carets(int s, struct tab *t, int x0, int y0, int width, int height, int focus)
+static void mc_draw_carets(const struct edit_paint_context *p, const struct edit_visual_row *rows, int n, int focus)
 {
-    if (!t->mc) return;
-    struct edit_multicursor *m = t->mc;
-    for (size_t i = m->rectangle ? 0 : 1; i < m->n; i++) {
-        struct mc_caret c = m->carets[i];
-        if (i == 0) c.cursor = t->cursor;
-        size_t target = line_of(t->doc, c.cursor), line = line_of(t->doc, t->top);
-        int row = t->sub, want_row, x;
-        place_of(t, width, c.cursor, &want_row, &x);
-        if (m->rectangle && c.column > mc_column(t->doc, c.cursor)) x += c.column - mc_column(t->doc, c.cursor);
-        x -= t->left;
-        for (int y = 0; y < height; y++) {
-            if (line == target && row == want_row) {
-                if (m->rectangle) {
-                    int lo = m->acol < m->ccol ? m->acol : m->ccol;
-                    int hi = m->acol > m->ccol ? m->acol : m->ccol;
-                    int end_col = mc_column(t->doc, line_end(t->doc, line));
-                    /* Correct the background of partial tabs without changing
-                     * document bytes merely because a block is selected. */
-                    int logical = 0;
-                    size_t le = line_end(t->doc, line);
-                    for (size_t p = line_start(t->doc, line); p < le;) {
-                        int pw; uint32_t cp;
-                        size_t next = cluster(t->doc, p, le, logical, &pw, &cp);
-                        if (cp == '\t' && logical < hi && logical + pw > lo &&
-                            !(logical >= lo && logical + pw <= hi)) {
-                            int pr, px; place_of(t, width, p, &pr, &px);
-                            if (pr == row) {
-                                int a = (lo > logical ? lo : logical) - logical;
-                                int b = (hi < logical + pw ? hi : logical + pw) - logical;
-                                a += px - t->left; b += px - t->left;
-                                a = a < 0 ? 0 : a; b = b > width ? width : b;
-                                if (b > a) content_fill(x0 + a, y0 + y, b - a, 1, C_SELECT);
-                            }
-                        }
-                        logical += pw; p = next;
-                    }
-                    int from = lo > end_col ? lo : end_col;
-                    if (row == line_rows(t, width, line) - 1 && hi > from) {
-                        int caret_col = mc_column(t->doc, c.cursor);
-                        if (c.column > caret_col) caret_col = c.column;
-                        int base = caret_col - (x + t->left);
-                        int a = from - base - t->left, b = hi - base - t->left;
-                        a = a < 0 ? 0 : a; b = b > width ? width : b;
-                        if (b > a) content_fill(x0 + a, y0 + y, b - a, 1, C_SELECT);
-                    }
+    struct tab *t = p->tab;
+    struct doc *d = t->doc;
+    const struct edit_multicursor *m = t->mc;
+    int rectangle = m && m->rectangle;
+    if (!focus && !rectangle) return;
+    size_t count = mc_count(t);
+    for (size_t i = 0; i < count; i++) {
+        size_t at = i ? m->carets[i].cursor : t->cursor;
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (rows[mid].from <= at) lo = mid + 1;
+            else hi = mid;
+        }
+        if (!lo) continue;
+        const struct edit_visual_row *v = &rows[lo - 1];
+        if (at > v->to || (at == v->to && !v->last)) continue;
+        int x = v->indent + cells_between(d, v->from, at) - t->left;
+        if (rectangle) {
+            int a = MIN(m->acol, m->ccol), b = MAX(m->acol, m->ccol);
+            int logical = mc_column(d, v->from), visual = v->indent - t->left;
+            /* Partial selection of a tab uses the logical stops of the
+             * unwrapped line, but the screen cells of this visible row. */
+            for (size_t q = v->from; q < v->to;) {
+                int w, shown; uint32_t cp;
+                size_t next = cluster(d, q, v->to, logical, &w, &cp);
+                if (cp == '\t' && logical < b && logical + w > a && !(logical >= a && logical + w <= b)) {
+                    int left = MAX(0, visual + MAX(0, a - logical));
+                    int right = MIN(p->w, visual + MIN(w, b - logical));
+                    if (right > left) content_fill(p, p->x + left, v->y, right - left, 1, p->selected);
                 }
-                if (focus && x >= 0 && x < width && (i || m->rectangle)) {
-                    char glyph[8] = " "; size_t n;
-                    uint32_t cp = buffer_char(&t->doc->buf, c.cursor, &n);
-                    if (n && cp >= 0x20 && cp != 0x7f && c.cursor < line_end(t->doc, line)) glyph[text_put(glyph, cp)] = '\0';
-                    content_caret(x0 + x, y0 + y, t->doc->overwrite, glyph, mc_selected(t, c.cursor) ? C_SELECT : C_BG);
-                }
-                break;
+                if (cp == '\t') cluster(d, q, v->to, visual - v->indent + t->left, &shown, &cp);
+                else shown = w;
+                visual += shown;
+                logical += w;
+                q = next;
             }
-            size_t old = line; int oldrow = row;
-            move_rows(t, width, &line, &row, 1);
-            if (line == old && row == oldrow) break;
+            if (v->last && b > logical) {
+                int left = MAX(0, visual + MAX(0, a - logical));
+                int right = MIN(p->w, visual + b - logical);
+                if (right > left) content_fill(p, p->x + left, v->y, right - left, 1, p->selected);
+            }
+            x += MAX(0, m->carets[i].column - mc_column(d, at));
+        }
+        if (focus && x >= 0 && x < p->w) {
+            uint32_t bg = i || rectangle ? C_BG : C_LINE;
+            if (i || rectangle ? mc_selected(t, at) : at < t->anchor) bg = p->selected;
+            char glyph[8] = " ";
+            if (d->overwrite || p->cw <= 0) {
+                size_t bytes;
+                uint32_t cp = buffer_char(&d->buf, at, &bytes);
+                if (bytes && cp >= 0x20 && cp != 0x7F && at < line_end(d, v->line)) glyph[text_put(glyph, cp)] = '\0';
+            }
+            content_caret(p, p->x + x, v->y, d->overwrite, glyph, bg);
         }
     }
-    (void)s;
 }

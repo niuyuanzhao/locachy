@@ -27,14 +27,13 @@
 #define pointer_window_motion test_pointer_window_motion
 #define pointer_window_button test_pointer_window_button
 #define pointer_window_scroll test_pointer_window_scroll
-#define pointer_window_present test_pointer_window_present
 #define pointer_window_leave test_pointer_window_leave
 #include "../base/tty-backend.c"
 
 static int got_px_w, got_px_h, got_cell_c, got_cell_r;
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 static double got_scale;
-static int ptr_x, ptr_y, ptr_btn, ptr_pressed, ptr_present;
+static int ptr_x, ptr_y, ptr_btn, ptr_pressed;
 static int scroll_src, scroll_axes;
 static double scroll_v, scroll_h;
 
@@ -47,7 +46,6 @@ void pointer_window_scroll(int source, double v, double h, int axes)
     scroll_h = h;
     scroll_axes = axes;
 }
-void pointer_window_present(int on) { ptr_present = on; }
 void pointer_window_leave(void) {}
 int control_fd(void) { return -1; }
 
@@ -119,12 +117,12 @@ static void test_probes(void)
     assert(tty_backend_active() == TTY_MODE_PIXEL_KITTY);
     assert(got_px_w == 1280 && got_px_h == 720);
     assert(got_scale > 1.70 && got_scale < 1.80); /* 30/18 -> 1.75 */
-    assert(ptr_present == 1);
     drain_fd(out_p[0], out, sizeof out);
     assert(strstr(out, "\x1b[>1u") != NULL);
     assert(strstr(out, "\x1b[?1016h") != NULL);
     tty_backend_close();
-    assert(ptr_present == 0);
+    drain_fd(out_p[0], out, sizeof out);
+    assert(strstr(out, "\x1b[?1016l") != NULL);
     close_pipes(in_p, out_p);
     printf("PASS probe selects Kitty pixel framebuffer + CSI u + HiDPI scale\n");
 
@@ -414,6 +412,24 @@ static void test_input_clipboard_and_run(void)
     assert(key_action(k, tty_backend_modifiers()) == ACT_QUIT);
     assert(next_key_wait() == K_CTRL_0 + 3);
     assert(next_key_wait() == K_CTRL_SPACE);
+
+    /* SS3 and CSI navigation agree, but Shift+Tab is CSI-only. */
+    static const int nav[] = {
+        K_UP, K_DOWN, K_RIGHT, K_LEFT, K_BOL, K_EOL,
+        K_F1, K_F1 + 1, K_F1 + 2, K_F1 + 3,
+    };
+    const char *final = "ABCDHFPQRS";
+    for (size_t i = 0; i < sizeof nav / sizeof *nav; i++) {
+        char frames[] = "\x1b[?\x1bO?";
+        frames[2] = frames[5] = final[i];
+        write_str(in_p[1], frames);
+        assert(next_key_wait() == nav[i] && tty_backend_modifiers() == 0);
+        assert(next_key_wait() == nav[i] && tty_backend_modifiers() == 0);
+    }
+    const char legacy[] = "\x1bOZ\x1b\0\x1b\t\0";
+    assert(write(in_p[1], legacy, sizeof legacy - 1) == (ssize_t)(sizeof legacy - 1));
+    assert(next_key_wait() == '\t' && tty_backend_modifiers() == (KEYS_CTRL | KEYS_ALT));
+    assert(next_key_wait() == K_CTRL_SPACE && tty_backend_modifiers() == KEYS_CTRL);
 
     /* Lone ESC disambiguation via 40 ms timeout */
     write_str(in_p[1], "\x1b");

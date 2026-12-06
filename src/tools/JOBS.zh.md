@@ -187,6 +187,6 @@ SIGTERM（进程 1 结束该服务、其行从 rc.conf 删除时）只结束服�
 
 - `tools/test-jobs.sh`（在 `test-interaction-regressions.sh` 中）：在用户命名空间中以 root 运行服务，使用私有的 `/run`、作为夹具的 cgroup 和对端 `/proc/PID/cgroup`，并以 `test-jobs-tool.sh` 代替各程序；分别以普通方式和 AddressSanitizer/UBSan 构建运行。检查种类及其参数、一次一个且按顺序、重复请求各自登记、因密钥停下的状态、文件及其权限、任务比发起请求的客户端活得更久、移除和停止（SIGINT 发给步骤运行的程序、宽限期后杀死）、对端（容器、窗口、直接程序、用户）、服务被结束（SIGTERM）和被杀死后重新启动、服务不在时仍能看到队列。排空（drain）：只有当它接受的每个任务都已结束（排队的先运行，确认等待它）时才确认；等待期间以及确认之后都不接受新任务；被杀死的服务留下的排空仍然有效（保留其 epoch，拒绝更早的 epoch，凭锁找到运行中的任务，之后是排队的任务）。
 - `tools/test-home.c`：列出队列，只有按 Y 后才停止或移除，任务运行或排队时拒绝重启和关机。
-- `tools/test-init-shutdown.c`（在 `test-interaction-regressions.sh` 中）：用作为夹具的任务 cgroup 和状态文件测试进程 1：没有任务时立即进行；有任务时等待（屏幕、日志、无定时器的监视），看到下一个排队任务启动，最后一个结束 1 秒后才继续，并且到那时才结束一切；再次按 Ctrl+Alt+Del 和电源键、`--force`；电量严重不足时休眠，或最多等 60 秒；`link/poweroff` 和 `link/reboot` 在用户与 PID 命名空间中以 root 运行，由该命名空间的进程 1 检查各自发送的信号。
+- `tools/test-init-shutdown.c`（在 `test-interaction-regressions.sh` 中）：用作为夹具的任务 cgroup 和状态文件测试进程 1：没有任务时立即进行；有任务时等待（屏幕、日志、无定时器的监视），看到下一个排队任务启动，最后一个结束 1 秒后才继续，并且到那时才结束一切；再次按 Ctrl+Alt+Del 和电源键、`--force`；电量严重不足时休眠，或最多等 60 秒；`progs/poweroff.c`（构建为 `poweroff` 并软链为 `reboot`）在用户与 PID 命名空间中以 root 运行，由该命名空间的进程 1 检查各自发送的信号。
 - `tools/test-settings-close.c`：有任务时 settings 立即退出，按种类和参数请求任务，再次打开时重新跟进其任务。
 - `tools/test-packages.c`、`tools/test-firmware.c`、`tools/test-settings-*.c`：各程序使用队列替身（`tools/jobs-double.h`，或运行其工具替身的替身）。

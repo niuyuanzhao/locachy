@@ -354,7 +354,7 @@ def t_podman_store_mount(mod, fixture):
     def migrate(*args, **kwargs):
         if args != ("system", "migrate") or kwargs:
             raise AssertionError(f"wrong Podman namespace refresh: {args!r} {kwargs!r}")
-        lock_states.append(mod._MAINTENANCE_LOCK.get().exclusive)
+        lock_states.append(mod._MAINTENANCE_LOCK.get())
         pause_mi.write_text(suid)
         return ""
 
@@ -473,7 +473,7 @@ def t_operator_subid_allocation(mod, fixture):
               patch.object(mod.locachy_sys, "Path", side_effect=private_path),
               patch.object(mod, "_operator", return_value=(OPERATOR_UID, os.getgid())),
               patch.object(mod, "_podman", return_value="") as podman,
-              patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run):
+              patch.object(mod.locachy_sys, "capture_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as run):
             try:
                 mod._ensure_operator_subids()
             except mod.ComputeError as exc:
@@ -576,7 +576,7 @@ def t_recreate_instance_in_place(mod, fixture, archive):
                 # A killed launcher leaves this reservation as well as the incomplete swap.
                 mod._instances_dir_ready()
                 reservation = {k: launch[k] for k in ("env", "rw_mounts", "raw_rw_mounts")}
-                mod._atomic_write_json(mod._mount_reservation(name), {**reservation, "preparing": True}, 0o644)
+                mod.config_mod.write_json_atomic(mod._mount_reservation(name), {**reservation, "preparing": True}, locked=False)
             elif case == "foreign tmp":
                 items[new_id] = {**items[old_id], "Name": tmp, "Id": new_id,
                                  "Config": {"Labels": {mod._PODMAN_LABEL: "another-env"}}}
@@ -776,8 +776,8 @@ def t_store_paths(ra, op, compute, renv, root_cli):
     finally:
         shutil.rmtree(envs / "rfifo")
     check("root: store paths: a FIFO planted as another env's env.json does not hang env create (bounded at 20 s): "
-          "it is refused, saying the record is not a regular file, and nothing is created",
-          rc not in (0, 124, 137) and "not a regular file" in out and not os.path.lexists(envs / "rfc"),
+          "it is refused as an unsafe record, and nothing is created",
+          rc not in (0, 124, 137) and "unsafe record file" in out and not os.path.lexists(envs / "rfc"),
           f"rc={rc} after {time.monotonic() - t0:.1f}s out={out!r}")
 
     # A symlink planted as an env's env.lock: never opened through.
@@ -836,18 +836,16 @@ def t_store_paths(ra, op, compute, renv, root_cli):
           r.returncode == 0 and not os.path.lexists(images / "rfetch"), f"rc={r.returncode} out={r.stdout + r.stderr!r}")
 
 
-def t_vm_job_paths(ra, op, compute, renv, root_cli):
-    """Real root in the operator's vms/ and jobs/ (both the operator's, as images/ and
-    envs/ are): what an unprivileged process of the operator could plant there (a
-    vm.json naming a root file, a symlink as vms/NAME or as a VM's overlay, a FIFO as
-    a job record, a symlink as a job's log) is refused or never followed by root.
-    No QEMU runs: each refusal comes before one would start."""
+def t_vm_paths(ra, op, compute, renv, root_cli):
+    """Real root in the operator's vms/: what an unprivileged process of the operator
+    could plant there (a vm.json naming a root file, a symlink as vms/NAME or as a
+    VM's overlay) is refused or never followed by root. No QEMU runs: each refusal
+    comes before one would start."""
     base, victim = ra / "base", ra / "victim"
-    vms, jobs = base / "vms", base / "jobs"
+    vms = base / "vms"
     victim.mkdir(exist_ok=True)
-    for d in (vms, jobs):
-        d.mkdir(mode=0o700, exist_ok=True)
-        os.chown(d, op.pw_uid, op.pw_gid)
+    vms.mkdir(mode=0o700, exist_ok=True)
+    os.chown(vms, op.pw_uid, op.pw_gid)
 
     def kept(p, text):
         """p as root made it: (content, mode, owner, group)."""
@@ -930,41 +928,6 @@ def t_vm_job_paths(ra, op, compute, renv, root_cli):
         check("root: VM paths: vm remove as real root removes the VM through the store's fds",
               r_rm2.returncode == 0 and not os.path.lexists(good), f"rc={r_rm2.returncode} out={r_rm2.stdout + r_rm2.stderr!r}")
 
-    # A FIFO planted as a job record: job list reads every record and must not wait on
-    # it (bounded at 20 s); it names the record and lists the rest.
-    fifo = jobs / "rfifo.json"
-    os.mkfifo(fifo)
-    t0 = time.monotonic()
-    try:
-        r = subprocess.run(["timeout", "-k", "5", "20", "python3", compute, "job", "list"],
-                           env=renv, capture_output=True, text=True, timeout=60)
-        rc, out, err = r.returncode, r.stdout, r.stderr
-    except subprocess.TimeoutExpired:
-        rc, out, err = 124, "", "still running after 60 s"
-    finally:
-        fifo.unlink()
-    check("root: job paths: a FIFO planted as a job record does not hang job list (bounded at 20 s): it returns and "
-          "names the record as not a regular file",
-          rc == 0 and "rfifo.json" in err and "not a regular file" in err,
-          f"rc={rc} after {time.monotonic() - t0:.1f}s out={out!r} err={err!r}")
-
-    # A symlink planted as a job's log, pointing at a root-only file: job log never reads it.
-    secret = victim / "job-secret"
-    secret.write_text("root-only-secret\n")
-    os.chmod(secret, 0o600)
-    (jobs / "rlog.json").write_text(json.dumps({"version": 1, "job_id": "rlog", "env": "r1", "state": "succeeded",
-                                                "exit_code": 0, "command": ["true"]}))
-    os.symlink(secret, jobs / "rlog.log")
-    try:
-        r = root_cli("job", "log", "rlog")
-    finally:
-        (jobs / "rlog.log").unlink()
-        (jobs / "rlog.json").unlink()
-    check("root: job paths: job log never reads through a symlink planted as a job's log (nothing of the root-only "
-          "file it points at is printed)",
-          r.returncode == 0 and "root-only-secret" not in r.stdout + r.stderr,
-          f"rc={r.returncode} out={r.stdout + r.stderr!r}")
-
 
 def root_mode():
     """Check store and VM paths as host root, with private subordinate-id fixtures."""
@@ -1043,7 +1006,32 @@ def root_mode():
           f"operator (uid {op.pw_uid})",
           all(v == (0o700, op.pw_uid) for v in store_modes.values()), f"got={store_modes}")
     t_store_paths(ra, op, compute, renv, root_cli)
-    t_vm_job_paths(ra, op, compute, renv, root_cli)
+    t_vm_paths(ra, op, compute, renv, root_cli)
+
+    # Metadata handover must not follow links or enter temporary records or VM data.
+    image = ra / "base/images/rimg"
+    os.chown(image, 0, 0)
+    image.chmod(0o755)
+    os.chown(record, 0, 0)
+    record.chmod(0o000)
+    hidden = ra / "base/images/.repair-probe"
+    hidden.mkdir(mode=0o755)
+    target = ra / "repair-external"
+    target.write_text("leave this inode alone")
+    target.chmod(0o644)
+    vm_data = ra / "base/vms/repair-data"
+    vm_data.mkdir(parents=True, mode=0o755)
+    (vm_data / "overlay.qcow2").write_text("not metadata")
+    for name, make_link in (("hard-link", os.link), ("symlink", os.symlink)):
+        entry = hidden.parent / name
+        entry.mkdir()
+        make_link(target, entry / "image.json")
+    untouched = {path: mode_owner(path) for path in (hidden, target, vm_data, vm_data / "overlay.qcow2")}
+    probe = root_cli("repair-modes", extra=repair_env)
+    check("repair-modes: hands over real metadata but leaves links, temporary records and VM data alone",
+          probe.returncode == 0 and mode_owner(image) == (0o700, op.pw_uid)
+          and mode_owner(record) == (0o600, op.pw_uid)
+          and all(mode_owner(path) == before for path, before in untouched.items()), probe.stderr)
 
 
 def engine_mode():
@@ -2192,24 +2180,25 @@ try:
     rr = run_cli(COMPUTE, "remote", "--creds-dir", str(mac_dir), "--host", "127.0.0.1", "--port", str(port),
                  "reset", "train0")
     check("mtls: a paired peer can reset a stopped env", rr.returncode == 0, rr.stdout + rr.stderr)
+    vm_reset_path = "/v1/vms//missing-mtls-fixture/reset/?ignored=1"
+    r_vm_reset = _cm0.remote_request(mac_dir, "127.0.0.1", port, "POST", vm_reset_path, {})
+    r_vm_get = _cm0.remote_request(mac_dir, "127.0.0.1", port, "GET", vm_reset_path)
+    r_vm_body = _cm0.remote_request(mac_dir, "127.0.0.1", port, "POST", vm_reset_path, [])
+    r_vm_cli = run_cli(COMPUTE, "remote", "--creds-dir", str(mac_dir), "--host", "127.0.0.1",
+                       "--port", str(port), "vm-reset", "missing-mtls-fixture")
+    check("mtls: VM reset matches only POST, validates the body and has no CLI alias",
+          r_vm_reset == (400, {"error": "compute VM not found: missing-mtls-fixture"})
+          and r_vm_get[0] == 404 and r_vm_body == (400, {"error": "JSON object expected"})
+          and r_vm_cli.returncode == 2,
+          repr((r_vm_reset, r_vm_get, r_vm_body, r_vm_cli.stderr)))
 
-    # A peer never sets what the instance is: its gpu and net must match the env's own
-    # settings (refused before anything starts) or the running instance's.
-    def peer_job(body):
-        try:
-            return _cm0.remote_request(mac_dir, "127.0.0.1", port, "POST", "/v1/jobs", body)
-        except (OSError, ssl.SSLError, _cm0.ComputeError) as exc:
-            return 0, {"error": f"request failed: {exc}"}
-
-    run_cli(COMPUTE, "env", "create", "netsys", "--image", "mini-ubuntu", "--net", "locachy-net", check_rc=True)
-    p_net = peer_job({"env": "netsys", "command": ["/bin/true"], "net": "none"})
-    p_gpu = peer_job({"env": "netsys", "command": ["/bin/true"], "gpu": True})
-    p_mount = peer_job({"env": "netsys", "command": ["/bin/true"], "mounts": [str(data_dir)]})
-    check("peer: a peer's net or gpu that differs from a stopped env's settings, or peer host mounts, are refused",
-          all(res[0] == 400 for res in (p_net, p_gpu, p_mount))
-          and all("must match" in str(res[1].get("error")) for res in (p_net, p_gpu))
-          and "node operator" in str(p_mount[1].get("error")),
-          f"net={p_net!r} gpu={p_gpu!r} mounts={p_mount!r}")
+    # Rule 4.4: the retired job queue (/v1/jobs) is gone; both GET and POST return 404.
+    r_jobs_get = _cm0.remote_request(mac_dir, "127.0.0.1", port, "GET", "/v1/jobs")
+    r_jobs_post = _cm0.remote_request(mac_dir, "127.0.0.1", port, "POST", "/v1/jobs", {"env": "train0", "command": ["/bin/true"]})
+    r_job_cli = run_cli(COMPUTE, "job", "list")
+    check("api/cli: retired job queue (/v1/jobs and 'job' subcommand) is removed",
+          r_jobs_get[0] == 404 and r_jobs_post[0] == 404 and r_job_cli.returncode != 0,
+          f"get={r_jobs_get!r} post={r_jobs_post!r} cli={r_job_cli.returncode}")
 
 
     # Revoke peer -> subsequent mTLS request MUST fail immediately (without restarting server!)
@@ -2241,6 +2230,13 @@ if MODE == "network":
                                  capture_output=True, text=True, timeout=20)
     check("compute-client: /run/netns/locachy-net is the namespace the service enters",
           nsenter_net.returncode == 0 and nsenter_net.stdout.strip() == os.readlink("/proc/self/ns/net"), nsenter_net.stdout)
+
+    tb_index = socket.if_nametoindex("tb-fixture")
+    tb_endpoint = (socket.AF_INET6, ("fe80::42", 27184, 0, tb_index))
+    enabled = _cm0.discover_bind_endpoints(27184, True, ["tb-fixture"])
+    disabled = _cm0.discover_bind_endpoints(27184, False, ["tb-fixture"])
+    check("bind discovery: optional Thunderbolt IPv6 is link-local and scoped to its interface",
+          set(enabled) - set(disabled) == {tb_endpoint}, repr(enabled))
 
     r_cc = run_cli(PAIR, "add", "--yes", "--name", "ClusterMac", "--scope", "compute", "--out-dir", str(OUT / "cluster-creds"), check_rc=True)
     cc_env = dict(env)
@@ -2481,12 +2477,12 @@ gfx_meta = {"name": "gfx", "memory_mb": 512, "cpus": 1, "overlay_disk": str(OUT 
             "shares": [], "volumes": [], "cloud_init": "", "net": "none"}
 gfx = lc.vm_build_argv(gfx_meta, kvm=False, display="gtk", qmp_sock="/tmp/locachy-qmp.sock")
 check("vm-argv: display gtk adds virtio-vga, qemu-xhci, usb-tablet and the gtk backend with window-close=off",
-      after_flag(gfx, "-display") == "gtk,window-close=off" and "virtio-vga" in gfx and "qemu-xhci" in gfx
-      and "usb-tablet" in gfx,
+      after_flag(gfx, "-display") == "gtk,gl=off,window-close=off" and "virtio-vga" in gfx
+      and any(a.startswith("qemu-xhci") for a in gfx) and any(a.startswith("usb-tablet") for a in gfx),
       str(gfx))
 sdl = lc.vm_build_argv(gfx_meta, kvm=False, display="sdl")
 check("vm-argv: display sdl is the sdl backend with window-close=off",
-      after_flag(sdl, "-display") == "sdl,window-close=off" and "virtio-vga" in sdl, str(sdl))
+      after_flag(sdl, "-display") == "sdl,gl=off,window-close=off" and "virtio-vga" in sdl, str(sdl))
 check("vm-argv: -name is the window tag locachy-compute[NAME]",
       after_flag(gfx, "-name") == "locachy-compute[gfx]" and after_flag(sdl, "-name") == "locachy-compute[gfx]",
       str(gfx))
@@ -2551,7 +2547,7 @@ if shutil.which("qemu-img"):
           and "vhost-user-fs-pci,queue-size=1024,chardev=vfs0,tag=vol-shared" in vargv_s
           and "vhost-user-fs-pci,queue-size=1024,chardev=vfs1,tag=cstore" in vargv_s
           and "virtio-vga" in vargv
-          and after_flag(vargv, "-display") == "gtk,window-close=off",
+          and after_flag(vargv, "-display") == "gtk,gl=off,window-close=off",
           r_vc.stdout + r_vc.stderr)
 
     # Missing virtiofsd fails clearly before launching QEMU
@@ -2680,6 +2676,29 @@ if shutil.which("qemu-img"):
             if p2.poll() is None:
                 p2.kill()
                 p2.wait()
+
+        # The background CLI exits after QMP is ready, but QEMU still owns vm.lock.
+        import fcntl
+        started = run_vol_cli("vm", "start", "qmpvm", extra_env={"LOCACHY_COMPUTE_KVM": "0", "LOCACHY_COMPUTE_AIO": "threads"})
+        check("vm-start: detached QEMU starts successfully", started.returncode == 0, started.stderr)
+        if started.returncode == 0:
+            try:
+                lock_path = Path(vol_env["LOCACHY_COMPUTE_BASE"]) / "vms/qmpvm/vm.lock"
+                with lock_path.open("rb") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        held = False
+                    except BlockingIOError:
+                        held = True
+                qmp = RUN / "compute-run/vm-qmpvm/qmp.sock"
+                try:
+                    status = lc.vm_mod.qmp_command(qmp, "query-status")
+                finally:
+                    lc.vm_mod.qmp_command(qmp, "quit")
+                check("vm-start: detached QEMU answers QMP and keeps vm.lock after the CLI returns",
+                      held and "status" in status, started.stdout)
+            finally:
+                run_vol_cli("vm", "stop", "qmpvm")
     else:
         print("SKIP: qemu-system-x86_64 not installed; skipping real QEMU vm run test", flush=True)
 
@@ -2723,7 +2742,7 @@ if shutil.which("qemu-img"):
         "d=$(dirname \"$0\")\n"
         "printf '%s\\n' \"$@\" >\"$d/argv.txt\"\n"
         "present=yes\n"
-        "for p in $(sed -n 's/^socket,id=[^,]*,path=//p' \"$d/argv.txt\"); do\n"
+        "for p in $(sed -n 's/^socket,id=vfs[^,]*,path=//p' \"$d/argv.txt\"); do\n"
         "    [ -S \"$p\" ] || present=no\n"
         "done\n"
         "printf '%s' \"$present\" >\"$d/vfs-present.txt\"\n"
@@ -2769,9 +2788,12 @@ if shutil.which("qemu-img"):
         except OSError:
             pass
     left_socks = [s.name for s in (RUN / "compute-run" / "vm-vfsvm").glob("vfs-*.sock")]
-    check("vm-virtiofs: one virtiofsd per share starts before QEMU, sockets exist when QEMU starts",
-          ready3 and vfs_present == "yes" and len(stub_pids) == 2,
-          f"ready={ready3} present={vfs_present!r} pids={stub_pids} err={err3}")
+    dry_vfs_vm = run_vol_cli("vm", "cmd", "vfsvm", "--json")
+    dry_socks = [arg.split(",path=", 1)[1] for arg in json_of(dry_vfs_vm) or [] if arg.startswith("socket,id=vfs")]
+    live_socks = [arg.split("=", 1)[1] for arg in vfsd_log.split() if arg.startswith("--socket-path=")]
+    check("vm-virtiofs: one virtiofsd per share starts before QEMU, using sockets in dry-run order",
+          ready3 and vfs_present == "yes" and len(stub_pids) == 2 and dry_socks == live_socks,
+          f"ready={ready3} present={vfs_present!r} pids={stub_pids} dry={dry_socks} live={live_socks} err={err3}")
     check("vm-virtiofs: virtiofsd argv has --socket-path, --shared-dir, --sandbox=namespace, --cache=auto, and --readonly only for ro",
           vfsd_log.count("--sandbox=namespace") == 2 and vfsd_log.count("--cache=auto") == 2
           and any(f"--shared-dir={data_dir}" in ln and "--readonly" in ln for ln in vfsd_log.splitlines())
@@ -3253,6 +3275,12 @@ if command -v ip >/dev/null && ns_error=$(unshare --user --map-root-user --net -
             ip addr add 100.64.0.1/32 dev tailscale0
             ip link set tailscale0 up
             ip link set tailscale-peer up
+            ip link add tb-fixture type veth peer name tb-peer
+            ip link set tb-fixture addrgenmode none
+            ip link set tb-fixture up
+            ip link set tb-peer up
+            ip -6 addr add fe80::42/64 dev tb-fixture nodad
+            ip -6 addr add fd00::42/64 dev tb-fixture nodad
             exec python3 "$1" "$2" "$3" "$4" network
         ' bash "$out/driver.py" "$out" "$src" "$run" >"$out/run.log" 2>&1 || logic_rc=$?
 else
@@ -3372,7 +3400,7 @@ PYEOF
     rc_run=0
     wait "$run_pid" || rc_run=$?
     if [ "$rc_run" -eq 0 ] && [ -f "$nr/shim/term.txt" ] \
-        && grep -qx -- '-display' "$nr/shim/argv.txt" && grep -qx -- 'gtk,window-close=off' "$nr/shim/argv.txt" \
+        && grep -qx -- '-display' "$nr/shim/argv.txt" && grep -qx -- 'gtk,gl=off,window-close=off' "$nr/shim/argv.txt" \
         && grep -qxF -- 'locachy-compute[nrvm]' "$nr/shim/argv.txt" \
         && grep -q -- '^unix:.*nr-qmp.sock' "$nr/shim/argv.txt" \
         && [ ! -e "$nr_run/vm-nrvm/qemu.pid" ]; then
@@ -3429,7 +3457,7 @@ PYEOF
 d=$(dirname "$0")
 printf '%s\n' "$@" >"$d/argv.txt"
 present=yes
-for p in $(sed -n 's/^socket,id=[^,]*,path=//p' "$d/argv.txt"); do
+for p in $(sed -n 's/^socket,id=vfs[^,]*,path=//p' "$d/argv.txt"); do
     [ -S "$p" ] || present=no
 done
 printf '%s' "$present" >"$d/vfs-present.txt"
@@ -3518,10 +3546,11 @@ struct passwd *settings_getpwuid(uid_t uid);
 #include "rc.c"
 #undef rc_set
 #undef rc_read
-/* The base library's pickers and forms (ui_pick_run, ui_form_run), compiled here
- * so that the keys they read and the text they draw are the harness's doubles
- * (the -D renames below reach only this file, not the library's own ui-form.o). */
+/* The base library's pickers, forms, and app shell (ui_pick_run, ui_form_run, ui_app_run),
+ * compiled here so that the keys they read and the text they draw are the harness's doubles
+ * (the -D renames below reach only this file, not the library's own objects). */
 #include "ui-form.c"
+#include "ui-app.c"
 
 int base_app_action(const char *action, const char *name, char *why, size_t size)
 {
@@ -3675,7 +3704,7 @@ void ui_hits_clear(void) {}
 void ui_hit(int col, int row, int ncols, int nrows, int id) { (void)col; (void)row; (void)ncols; (void)nrows; (void)id; }
 int ui_hit_at(int col, int row) { (void)col; (void)row; return -1; }
 int ui_button(int col, int row, const char *label, int id) { (void)col; (void)row; (void)label; (void)id; return 0; }
-int test_key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; abort(); }
+int test_key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; return test_key_get(); }
 int test_key_poll_many(struct pollfd *extra, size_t count, int timeout) { (void)extra; (void)count; (void)timeout; abort(); }
 int test_screen_rescale(void) { abort(); }
 int test_open_candidates(const char *type, char names[][OPEN_NAME], int max) { (void)type; (void)names; (void)max; abort(); }
@@ -3688,8 +3717,6 @@ const char *test_keys_layout_name(const char *field) { (void)field; return "us";
 int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, int *all, unsigned flags,
                      void (*copy)(const char *text, int cut))
 { (void)key; (void)mods; (void)text; (void)size; (void)pos; (void)all; (void)flags; (void)copy; return 0; }
-void ui_paste_line(char *text, size_t size, size_t *pos, int primary, const char *forbid)
-{ (void)text; (void)size; (void)pos; (void)primary; (void)forbid; }
 void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int i))
 { (void)k; (void)n; (void)rows; (void)scroll; (void)is_title; }
 
@@ -4045,7 +4072,7 @@ CEOF
 # (-DNAME=test_NAME), while the library's modules that define NAME are linked
 # for their other functions. (The linker's --wrap does not reach LTO code.)
 settings_doubles=""
-for s in screen_text screen_rows screen_rescale screen_flush screen_fill screen_cols screen_bar open_set_rule open_label open_host open_containers open_candidates monitor_profiles_save monitor_profiles_connected monitor_internal keys_layout_name key_poll_timeout key_poll_many key_get key_close_kept base_call base_app_action ui_hits_clear ui_hit ui_hit_at ui_button ui_cells ui_pad ui_line_edit_key ui_paste_line ui_scroll_to_entry; do
+for s in screen_text screen_rows screen_rescale screen_flush screen_fill screen_cols screen_bar open_set_rule open_label open_host open_containers open_candidates monitor_profiles_save monitor_profiles_connected monitor_internal keys_layout_name key_poll_timeout key_poll_many key_get key_close_kept base_call base_app_action ui_hits_clear ui_hit ui_hit_at ui_button ui_cells ui_pad ui_line_edit_key ui_scroll_to_entry; do
     settings_doubles="$settings_doubles -D$s=test_$s"
 done
 # As make.sh builds settings: with json-c's parsers whenever json-c is installed.

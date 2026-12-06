@@ -232,24 +232,11 @@ table $ENFORCE_TABLE {
 EOF
 }
 
-NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
-export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
-POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
-policy() { python3 "$NETWORK" "$@"; }
-sync_enforce() { policy reconcile; }
-
 case "${1:-}" in
 --rules) enforce_rules; exit 0 ;;
 esac
 
-# This lifetime lock is NOT the short policy lock. The child inherits it:
-# even SIGKILL of this wrapper cannot let its auto-route cleanup overlap
-# another generation using mihomo's fixed interface/routing table.
-mkdir -p "$POLICY_STATE"
-exec 9>"$POLICY_STATE/clash.lifecycle.lock"
-flock -x 9
-TOKEN=$(policy daemon claim clash) || exit 1
-release() { policy daemon release clash "$TOKEN" "$@"; }
+layer_claim clash || exit 1
 
 # The subscription, asked as a Clash client (which most give their
 # configuration to), into subscription.yaml.
@@ -260,27 +247,10 @@ fetch() {
 }
 
 pid=
-sub_stamp=
 idle_open=0
-on_exit() {
-    [ -z "$pid" ] || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
-    [ -z "$sub_stamp" ] || rm -f "$sub_stamp"
-    [ "$idle_open" = 0 ] || exec 8<&-
-    release
-}
-trap on_exit EXIT
+trap 'layer_exit "$pid"' EXIT
 trap 'exit 0' TERM INT
-
-idle_dir=$(mktemp -d "$POLICY_STATE/.clash-idle.XXXXXXXX")
-mkfifo -m 0600 "$idle_dir/fifo"
-exec 8<>"$idle_dir/fifo"
-idle_open=1
-rm -f "$idle_dir/fifo"
-rmdir "$idle_dir"
-
-idle_wait() {
-    IFS= read -r -t "$1" -u 8 _ || true
-}
+idle_setup || exit 1
 
 epoch_now() {
     if ! printf -v "$1" '%(%s)T' -1 2>/dev/null; then
@@ -291,14 +261,14 @@ epoch_now() {
 until [ -e "/run/netns/$NS" ]; do
     idle_wait 1
 done
-sync_enforce || exit 1
+layer_policy reconcile || exit 1
 read_rc_state
 wait_policy="$rc_clash_mode:$rc_tor_front"
 
 until [ -x "$MIHOMO" ] && [ -s "$STATE/subscription" ]; do
     read_rc_state
     if [ "$rc_clash_mode:$rc_tor_front" != "$wait_policy" ]; then
-        sync_enforce || exit 1
+        layer_policy reconcile || exit 1
         wait_policy="$rc_clash_mode:$rc_tor_front"
     fi
     idle_wait 2
@@ -307,14 +277,11 @@ umask 077
 mkdir -p "$STATE"
 [ -s "$STATE/secret" ] || od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$STATE/secret"
 while :; do
-    sync_enforce || exit 1
+    layer_policy reconcile || exit 1
     read_rc_state
     mode=$rc_clash_mode
     tor=$rc_tor_front
-    sub_body=
-    IFS= read -r -d '' sub_body <"$STATE/subscription" || true
-    sub_stamp="$POLICY_STATE/clash-sub.$$.stamp"
-    touch -r "$STATE/subscription" "$sub_stamp" 2>/dev/null || sub_stamp=
+    layer_watch_file "$STATE/subscription" "$POLICY_STATE/clash-sub.$$.stamp"
     # As Tor's front, a fetch now would wait for Tor, which waits for mihomo.
     if [ "$tor" = mihomo ] && [ -s "$STATE/subscription.yaml" ]; then
         :
@@ -355,14 +322,11 @@ while :; do
     break
 done
 
-sync_enforce || exit 1
+layer_policy reconcile || exit 1
 if [ "$tor" = bridges ] && [ "$mode" = tun ]; then
     if ! in_ns ip -4 rule add fwmark "$OVER_TOR_MARK" lookup main priority "$OVER_TOR_RULE"; then
         echo "clash-client: failed to add policy rule $OVER_TOR_RULE in $NS" >&2
-        [ -z "$sub_stamp" ] || rm -f "$sub_stamp"
-        [ "$idle_open" = 0 ] || exec 8<&-
-        release --failed "failed to add policy rule $OVER_TOR_RULE"
-        trap - EXIT
+        layer_exit "$pid" --failed "failed to add policy rule $OVER_TOR_RULE"
         exit 1
     fi
 fi
@@ -383,14 +347,8 @@ while kill -0 "$pid" 2>/dev/null; do
     read_rc_state
     [ "$rc_clash_mode" = "$mode" ] || changed="the mode"
     [ "$rc_tor_front" = "$tor" ] || changed="Tor's arrangement"
-    if [ ! -r "$STATE/subscription" ]; then
+    if [ ! -r "$STATE/subscription" ] || layer_file_changed; then
         changed="the subscription"
-    elif [ -n "$sub_stamp" ] && { [ "$STATE/subscription" -nt "$sub_stamp" ] || [ "$STATE/subscription" -ot "$sub_stamp" ]; }; then
-        changed="the subscription"
-    else
-        cur_sub=
-        IFS= read -r -d '' cur_sub <"$STATE/subscription" || true
-        [ "$cur_sub" = "$sub_body" ] || changed="the subscription"
     fi
     if [ -z "$changed" ]; then
         epoch_now now_ts
@@ -405,16 +363,13 @@ while kill -0 "$pid" 2>/dev/null; do
         kill "$pid"
         wait "$pid"
         pid=
-        sync_enforce || exit 1
+        layer_policy reconcile || exit 1
         exit 0
     fi
 done
 wait "$pid"
 status=$?
 pid=
-[ -z "$sub_stamp" ] || rm -f "$sub_stamp"
-[ "$idle_open" = 0 ] || exec 8<&-
-release --failed "mihomo ended (status $status)"
-trap - EXIT
+layer_exit "$pid" --failed "mihomo ended (status $status)"
 echo "clash-client: mihomo ended (status $status)" >&2
 exit 1

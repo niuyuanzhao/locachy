@@ -232,8 +232,8 @@ int main(int argc, char **argv)
     /* US: what keys.c typed before there were tables, key for key. */
     assert(make("us") == 0);
     for (int code = 1; code < (int)sizeof normal - 1; code++) {
-        assert(keys_char(code, 0) == (unsigned char)normal[code]);
-        assert(keys_char(code, 1) == (unsigned char)shifted[code]);
+        assert(tap(code) == (unsigned char)normal[code]);
+        assert(with(KEY_RIGHTSHIFT, code) == (unsigned char)shifted[code]);
     }
     assert(!strcmp(keys_layout_name("layout"), "us") && !strcmp(keys_layout_name("console"), "us"));
     assert(tap(KEY_KP1) == K_EOL && tap(KEY_KP2) == K_DOWN);
@@ -288,7 +288,7 @@ int main(int argc, char **argv)
     /* Its Caps Lock key is Caps Lock alone (caps:capslock, not jp's Eisu), and
      * with Shift as jp has it. */
     const char *jp_options = keys_layout_name("options");
-    assert(jp_options && !strcmp(jp_options, "caps:capslock") && keys_modifier(KEY_CAPSLOCK) == KEYS_CAPS);
+    assert(jp_options && !strcmp(jp_options, "caps:capslock"));
     caps = 0;
     assert(tap(KEY_CAPSLOCK) == 0 && caps && tap(KEY_A) == 'A' && tap(KEY_CAPSLOCK) == 0 && !caps && tap(KEY_A) == 'a');
     assert(with(KEY_LEFTSHIFT, KEY_CAPSLOCK) == 0 && caps && tap(KEY_A) == 'A');
@@ -296,7 +296,7 @@ int main(int argc, char **argv)
     assert(key(KEY_CAPSLOCK, 0) == 0 && !caps && !caps_code && tap(KEY_A) == 'a'); /* Shift let go first */
     /* Num Lock as in US: keypad navigation, digits while it is locked. */
     num = 0;
-    assert(keys_modifier(KEY_NUMLOCK) == KEYS_NUM && tap(KEY_KP1) == K_EOL && tap(KEY_KP2) == K_DOWN);
+    assert(tap(KEY_KP1) == K_EOL && tap(KEY_KP2) == K_DOWN);
     assert(tap(KEY_NUMLOCK) == 0 && num && tap(KEY_KP1) == '1' && tap(KEY_KP2) == '2');
     assert(tap(KEY_NUMLOCK) == 0 && !num && tap(KEY_KP1) == K_EOL);
     puts("PASS jp106: its Caps Lock key locks alone and with Shift (caps:capslock in the table); Num Lock as US");
@@ -390,7 +390,6 @@ int main(int argc, char **argv)
     assert(map && fputs("jp-swap jp jp106 - ctrl:swapcaps\n", map) >= 0 && fclose(map) == 0);
     assert(setenv("LOCACHY_KBD_MODEL_MAP", model_map, 1) == 0);
     assert(make("jp-swap") == 0);
-    assert(keys_modifier(KEY_CAPSLOCK) == KEYS_CTRL && keys_modifier(KEY_LEFTCTRL) == KEYS_CAPS);
     caps = 0;
     assert(with(KEY_CAPSLOCK, KEY_C) == 3 && !caps && keys_modifiers() == 0);
     assert(tap(KEY_LEFTCTRL) == 0 && caps && tap(KEY_A) == 'A');

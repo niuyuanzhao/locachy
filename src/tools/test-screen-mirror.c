@@ -25,8 +25,15 @@ static int mock_open(const char *path, int flags, ...);
 #define close mock_close
 #define usleep mock_usleep
 #define open mock_open
+#define monitor_conf(n, o) test_monitor_conf(n, o)
+#define monitor_internal test_monitor_internal
+#define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
 #include "../base/screen.c"
 #include "../base/psf.c" /* screen.c's font reads, through the same mocks */
+#include "../base/monitor-modes.c"
+#undef monitor_profiles_select_sysfs
+#undef monitor_internal
+#undef monitor_conf
 #undef ioctl
 #undef mmap
 #undef munmap
@@ -36,7 +43,6 @@ static int mock_open(const char *path, int flags, ...);
 /* The base functions screen.c calls, from their own files. */
 #include "../base/font.c"
 #include "../base/monitor-layout.c"
-#include "../base/monitor-modes.c"
 #include "../base/text.c"
 
 static unsigned long fail_request;
@@ -78,12 +84,12 @@ static void write_test_font(void)
     snprintf(font_fallback, sizeof font_fallback, "%s", test_font);
 }
 static const char *named_internal; /* rc.conf's internal_screen */
-int monitor_profiles_select_sysfs(void) { return 0; }
-int monitor_internal(const char *name)
+int test_monitor_profiles_select_sysfs(void) { return 0; }
+int test_monitor_internal(const char *name)
 {
     return named_internal ? strcmp(name, named_internal) == 0 : strncmp(name, "eDP", 3) == 0;
 }
-int monitor_conf(const char *name, struct monitor_conf *out)
+int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
     if (extended_conf) {
@@ -591,7 +597,7 @@ static void test_lifecycle(void)
     assert(nasked == 1 && strstr(asked[0], "/ter-u20b.psf"));
     uint32_t top_was = top;
     top = 0;
-    glyph(0, 0, 'A', 0xFFFFFF, 0);
+    screen_text(0, 0, "A", 0xFFFFFF, 0);
     top = top_was;
     for (uint32_t y = 0; y < 4; y++)
         for (uint32_t x = 0; x < 4; x++)
@@ -793,6 +799,21 @@ static void test_present_diff(void)
     dirties = 0;
     screen_hover(-1);
     assert(dirties == 1 && *(uint32_t *)outputs[1].map == 0x101820);
+    assert(*(uint32_t *)(outputs[1].map + 9 * outputs[1].pitch) == 0); /* letterbox */
+    no_cursor_plane = 1;
+    screen_cursor_move(0, 0);
+    screen_hover(1);
+    screen_cursor_visible(1);
+    struct output *hovered = &outputs[1];
+    assert(hovered->soft_cursor && hovered->cursor_at.x1 == 0 && hovered->cursor_at.y1 == 0 &&
+           hovered->cursor_at.x2 > 0 && hovered->cursor_at.y2 > 0);
+    screen_cursor_visible(0);
+    assert(*(uint32_t *)hovered->map == HOVER_GREEN);
+    uint32_t *interior = (uint32_t *)(hovered->map + 5 * hovered->pitch) + 6;
+    *interior = 0xA0B0C0;
+    screen_hover(-1);
+    assert(*(uint32_t *)hovered->map == 0x101820 && *interior == 0xA0B0C0);
+    no_cursor_plane = 0;
     ndesk = 0;
 
     /* Extended mode keeps independent per-output snapshots. */

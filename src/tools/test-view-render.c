@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "session.h"
 #include "../progs/view-image.h"
 #include "../progs/view-proto.h"
 
@@ -1393,6 +1394,15 @@ static void test_garbled(void)
     send(sock, "short", 5, MSG_NOSIGNAL);
     check(view_recv(sock, &r, &fd) < 0, "a garbled request: view-render stops (EOF)");
     start();
+
+    int pair[2];
+    if (!check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0, "protocol test socket")) return;
+    r = (struct view_reply){ .size = 1 };
+    int fds[] = { pair[0], pair[0] };
+    if (check(base_packet_send(pair[0], &r, sizeof r, fds, 2, 0) == 0, "send a reply with two descriptors"))
+        check(view_recv(pair[1], &r, &fd) < 0 && fd == -1, "a reply with two descriptors is rejected");
+    close(pair[0]);
+    close(pair[1]);
 }
 
 /* PDF interaction (VIEW_PDF_*) on a copy of sample.pdf the user owns: the

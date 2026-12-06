@@ -118,6 +118,14 @@ mount -t tmpfs -o mode=0755 tmpfs /run/user
 mkdir -m 0700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0
 mount -t tmpfs -o mode=0755 tmpfs /run/locachy
+"$out/xdg-open" >"$out/open-usage.err" 2>&1; usage=$?
+"$out/xdg-open" /run/locachy/no-such-file >"$out/open-missing.err" 2>&1; missing=$?
+"$out/xdg-open" https://example.org >"$out/open-offline.err" 2>&1; offline=$?
+check "static xdg-open preserves usage, missing file and unavailable-host statuses" \
+    "[ $usage = 1 ] && [ $missing = 2 ] && [ $offline = 3 ] && \
+    grep -qxF \"usage: xdg-open [--with CONTAINER] FILE|URL\" $out/open-usage.err && \
+    grep -qF \"/run/locachy/no-such-file:\" $out/open-missing.err && \
+    grep -qxF \"xdg-open: the host is not listening (/run/locachy-open/socket)\" $out/open-offline.err"
 # The home of the user, with the shared folders the containers get.
 mount -t tmpfs -o mode=0700,uid=$uid,gid=$gid tmpfs "$uhome"
 install -d -o "$uid" -g "$gid" "$docs"

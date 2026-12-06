@@ -6,10 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef CONFIG_EXTDISPLAY_FFMPEG
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
-#include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 #ifdef CONFIG_EXTDISPLAY_VAAPI
 #include <drm/drm_fourcc.h>
@@ -35,7 +33,6 @@ struct extdisplay_decoder {
     struct SwsContext *scale;
     uint32_t width, height;
     int has_ready, dmabuf_off;
-    uint32_t *pixels;
 #ifdef CONFIG_EXTDISPLAY_VAAPI
     VASurfaceID vpp_surf[EXTDISPLAY_DMABUF_SLOTS];
     /* Non-negative when VPP destination slots are backed by driver-agnostic
@@ -48,7 +45,6 @@ struct extdisplay_decoder {
     uint32_t vpp_offset[EXTDISPLAY_DMABUF_SLOTS];
     uint64_t vpp_modifier[EXTDISPLAY_DMABUF_SLOTS];
     int vpp_using_scanout_bo;
-    AVFrame *vpp_src[EXTDISPLAY_DMABUF_SLOTS]; /* holds DPB decode surface ref until slot is reused */
     VAConfigID vpp_cfg;
     VAContextID vpp_ctx;
     uint32_t vpp_gen;
@@ -192,11 +188,6 @@ void extdisplay_decoder_disable_dmabuf(struct extdisplay_decoder *d)
 {
     if (!d) return;
     d->dmabuf_off = 1;
-#ifdef CONFIG_EXTDISPLAY_VAAPI
-    for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-        if (d->vpp_src[i]) av_frame_unref(d->vpp_src[i]);
-    }
-#endif
 }
 #ifdef CONFIG_EXTDISPLAY_VAAPI
 static void destroy_vpp_resources(struct extdisplay_decoder *d);
@@ -210,7 +201,6 @@ void extdisplay_decoder_close(struct extdisplay_decoder *d)
             if (d->vpp_surf[i] != VA_INVALID_ID) (void)vaSyncSurface(va_disp, d->vpp_surf[i]);
         }
     }
-    for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) av_frame_free(&d->vpp_src[i]);
     destroy_vpp_resources(d);
 #endif
     sws_freeContext(d->scale);
@@ -218,13 +208,12 @@ void extdisplay_decoder_close(struct extdisplay_decoder *d)
     av_frame_free(&d->ready);
     av_frame_free(&d->frame);
     avcodec_free_context(&d->context);
-    free(d->pixels); free(d);
+    free(d);
 }
 struct extdisplay_decoder *extdisplay_decoder_open(enum extdisplay_codec codec, uint32_t w, uint32_t h)
 {
-    size_t bytes;
     const AVCodec *c = codec_for(codec);
-    if (!c || extdisplay_dimensions(w, h, &bytes) < 0) { errno = ENOTSUP; return NULL; }
+    if (!c || extdisplay_dimensions(w, h, NULL) < 0) { errno = ENOTSUP; return NULL; }
     struct extdisplay_decoder *d = calloc(1, sizeof *d);
     if (!d) return NULL;
 #ifdef CONFIG_EXTDISPLAY_VAAPI
@@ -501,36 +490,14 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         d->dmabuf_off = 1;
         return 0;
     }
-    /* Hold the decoded DPB surface reference across VPP submission and explicit
-     * vaSyncSurface completion so the decoder never recycles src while VPP reads
-     * it, and DRM never scans out dst before VPP finishes writing regardless of
-     * whether the kernel driver attaches implicit dma_resv fences. Keep d->ready
-     * untouched until VPP succeeds so a mid-session VPP failure still falls back
-     * cleanly to CPU rendering of the current frame. */
-    if (!d->vpp_src[slot]) d->vpp_src[slot] = av_frame_alloc();
-    if (!d->vpp_src[slot]) {
-        vaDestroyBuffer(va_disp, vbuf);
-        d->dmabuf_off = 1;
-        return 0;
-    }
-    /* Ensure any earlier VPP batch targeting this slot has finished before we
-     * drop its source DPB reference and submit the new frame into dst. */
-    (void)vaSyncSurface(va_disp, dst);
-    av_frame_unref(d->vpp_src[slot]);
-    if (av_frame_ref(d->vpp_src[slot], d->ready) < 0) {
-        vaDestroyBuffer(va_disp, vbuf);
-        d->dmabuf_off = 1;
-        return 0;
-    }
-
+    /* d->ready keeps the decoded surface alive through VPP submission and
+     * explicit completion. Sync before scanout even without implicit dma_resv
+     * fences; on failure keep the frame for CPU rendering. */
     VAStatus st = vaBeginPicture(va_disp, d->vpp_ctx, dst);
     if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(va_disp, d->vpp_ctx, &vbuf, 1);
     if (st == VA_STATUS_SUCCESS) st = vaEndPicture(va_disp, d->vpp_ctx);
     vaDestroyBuffer(va_disp, vbuf);
     if (st == VA_STATUS_SUCCESS) st = vaSyncSurface(va_disp, dst);
-    /* VPP has completed (or failed): release the DPB source ref promptly so the
-     * decoder's surface pool never starves while dst is displayed on screen. */
-    av_frame_unref(d->vpp_src[slot]);
     if (st != VA_STATUS_SUCCESS) {
         d->dmabuf_off = 1;
         return 0;
@@ -590,42 +557,3 @@ int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
     d->has_ready = 0;
     return r;
 }
-int extdisplay_decoder_push(struct extdisplay_decoder *d, const void *data, size_t n,
-                     extdisplay_pixels_fn receive, void *opaque)
-{
-    if (!d || !receive) return -1;
-    if (!d->pixels) {
-        size_t bytes;
-        if (extdisplay_dimensions(d->width, d->height, &bytes) < 0 || !(d->pixels = malloc(bytes))) return -1;
-    }
-    if (send_packet(d, data, n) < 0) return -1;
-    int r;
-    while ((r = avcodec_receive_frame(d->context, d->frame)) >= 0) {
-        if (validate_frame(d->frame, d) < 0 || render_frame(d, d->frame, d->pixels) < 0) return -1;
-        if (receive(opaque, d->pixels, d->width, d->height) < 0) return -1;
-        av_frame_unref(d->frame);
-    }
-    return r == AVERROR(EAGAIN) || r == AVERROR(EOF) ? 0 : -1;
-}
-#else
-struct extdisplay_decoder { int unavailable; };
-int extdisplay_vaapi_init(int render_fd, unsigned *hw_caps) { (void)render_fd; if (hw_caps) *hw_caps = 0; return -1; }
-int extdisplay_decoder_available(enum extdisplay_codec c) { (void)c; return 0; }
-struct extdisplay_decoder *extdisplay_decoder_open(enum extdisplay_codec c, uint32_t w, uint32_t h)
-{ (void)c; (void)w; (void)h; errno = ENOTSUP; return NULL; }
-int extdisplay_decoder_push(struct extdisplay_decoder *d, const void *p, size_t n, extdisplay_pixels_fn fn, void *o)
-{ (void)d; (void)p; (void)n; (void)fn; (void)o; errno = ENOTSUP; return -1; }
-int extdisplay_decoder_step(struct extdisplay_decoder *d, const void *p, size_t n)
-{ (void)d; (void)p; (void)n; errno = ENOTSUP; return -1; }
-int extdisplay_decoder_size(const struct extdisplay_decoder *d, uint32_t *w, uint32_t *h)
-{ (void)d; (void)w; (void)h; return 0; }
-int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot)
-{ (void)d; (void)slot; return 0; }
-int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
-{ (void)d; (void)slot; (void)fds; (void)info; return 0; }
-uint32_t extdisplay_decoder_dmabuf_gen(const struct extdisplay_decoder *d) { (void)d; return 0; }
-int extdisplay_decoder_render(struct extdisplay_decoder *d, uint32_t *dst)
-{ (void)d; (void)dst; errno = ENOTSUP; return -1; }
-void extdisplay_decoder_disable_dmabuf(struct extdisplay_decoder *d) { (void)d; }
-void extdisplay_decoder_close(struct extdisplay_decoder *d) { (void)d; }
-#endif

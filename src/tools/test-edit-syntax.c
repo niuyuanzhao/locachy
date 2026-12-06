@@ -98,7 +98,7 @@ static void check_sample(const struct sample *s)
         size_t off = (size_t)(at - s->text);
         const char *got = syntax_capture_at(sx, &b, off);
         uint32_t colour;
-        syntax_colours(sx, &b, off, off + 1, &colour);
+        CHECK(syntax_paint(sx, &b, off, off + 1, &colour, NULL) == 1);
         if (strcmp(got, c[i]) != 0 || colour != want[i]) {
             printf("FAIL %s: \"%s\" is @%s (#%06X), not @%s (#%06X)\n", s->lang, w[i], got, colour, c[i], want[i]);
             exit(1);
@@ -123,10 +123,16 @@ int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    CHECK(syntax_count() == (int)(sizeof samples / sizeof samples[0]));
-    for (size_t i = 0; i < sizeof samples / sizeof samples[0]; i++) {
-        check_sample(&samples[i]);
+    size_t count = sizeof samples / sizeof samples[0];
+    for (size_t i = 0; i < count; i++) {
+        int lang = syntax_by_name(syntax_name((int)i));
+        CHECK(lang == (int)i);
+        size_t j = 0;
+        while (j < count && syntax_by_name(samples[j].lang) != lang) j++;
+        CHECK(j < count);
+        check_sample(&samples[j]);
     }
+    CHECK(syntax_by_name(syntax_name((int)count)) == -1);
 
     CHECK(detect("/h/a.c", "") == syntax_by_name("C") && detect("/h/a.hpp", "") == syntax_by_name("C++"));
     CHECK(detect("/h/PKGBUILD", "") == syntax_by_name("Bash") && detect("/h/x", "#!/usr/bin/env python3\n") ==

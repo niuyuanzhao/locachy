@@ -79,7 +79,16 @@ int main(void)
     assert(strcmp(owner(all, "qemu", "QEMU (locachy-vm[debian-12]): virtio-vga"), "debian-12") == 0);
     assert(strcmp(owner(all, "qemu-system-x86_64", "QEMU (locachy-vm[debian]-0)"), "debian") == 0);
     assert(strcmp(owner(all, "qemu-system-x86_64", "QEMU (locachy-vm[debian-12]-0)"), "debian-12") == 0);
-    puts("PASS debian and debian-12 each claim only their own GTK and SDL windows");
+    char resolved[OPEN_NAME];
+    const struct base_window_ref vm = { .app_id = "qemu-system-x86_64", .title = "QEMU (locachy-vm[debian-12]-0)" };
+    const struct base_window_ref dialog = { .app_id = "unmatched-dialog", .parent = &vm };
+    assert(base_window_owner(&vm, resolved, sizeof resolved) == 1 && !strcmp(resolved, "debian-12"));
+    assert(base_window_owner(&dialog, resolved, sizeof resolved) == 1 && !strcmp(resolved, "debian-12"));
+    const struct base_window_ref impostor = { .app_id = "firefox", .title = vm.title };
+    assert(base_window_owner(&impostor, resolved, sizeof resolved) == 0 && !resolved[0]);
+    base_window_owner_invalidate();
+    assert(base_window_owner(&vm, resolved, sizeof resolved) == 1 && !strcmp(resolved, "debian-12"));
+    puts("PASS debian and debian-12 each claim only their own GTK and SDL windows; dialogs inherit the VM owner");
 
     /* A VM's title under another app id (a browser tab, a terminal) is no VM's. */
     assert(!open_window_matches("vmbox", "firefox", "QEMU (locachy-vm[vmbox])"));

@@ -3,7 +3,8 @@
  * programs' helper), with the peer it should look like:
  *   test-jobs [--cgroup LINE] [--uid N] COMMAND ARG...
  *     --cgroup LINE  JOBS_PROC/PID/cgroup of this process says LINE first
- *                    (the service reads who it is there); none: "0::/p1"
+ *                    (the service reads who it is there); default: "0::/p1"
+ *     --comm NAME    set the process name, mirrored into JOBS_PROC/PID/comm
  *     --uid N        connect as uid N (setuid before connecting)
  *   submit KIND ARG...    "ok ID POSITION" or "error WHY"
  *   list                  a ROW a line (jobs.h)
@@ -30,6 +31,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "file-io.h"
 #include "jobs.h"
 #include "i18n-stub.h"
 
@@ -88,10 +90,12 @@ int main(int argc, char **argv)
     mkdir(path, 0755);
     snprintf(path, sizeof path, "%s/%d/cgroup", JOBS_PROC, (int)getpid());
     FILE *f = fopen(path, "w");
-    if (f) {
-        if (line[0]) fprintf(f, "%s\n", line);
-        fclose(f);
-    }
+    if (!f || (line[0] && fprintf(f, "%s\n", line) < 0) || fclose(f) < 0) return 2;
+    char name[32];
+    if (base_read_line("/proc/self/comm", name, sizeof name) < 0) return 2;
+    snprintf(path, sizeof path, "%s/%d/comm", JOBS_PROC, (int)getpid());
+    f = fopen(path, "w");
+    if (!f || fprintf(f, "%s\n", name) < 0 || fclose(f) < 0) return 2;
     if (uid >= 0 && (setgroups(0, NULL) < 0 || setgid((gid_t)uid) < 0 || setuid((uid_t)uid) < 0)) {
         printf("setuid %s\n", strerror(errno));
         return 3;

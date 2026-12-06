@@ -28,10 +28,10 @@ for kind in plain sanitized; do
         [ "$query" = packaged ] || query_flags="$grammar_flags -DPACKAGED_QUERIES=\"$out/query-fixture\""
         # shellcheck disable=SC2086
         "$cc" -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror $extra $BASE_CFLAGS \
-            -I"$src/base/include" -I"$src/base" \
+            -I"$src/base/include" -I"$src/base" $(pkg-config --cflags glib-2.0) \
             "-DEDIT_QUERIES=\"$src/edit/queries\"" $query_flags \
             "$src/tools/test-edit-folding.c" "$src/progs/edit-syntax.c" "$src/progs/edit-buffer.c" \
-            -o "$out/test-edit-folding-$query-$kind" $BASE_TEST_LINK -ltree-sitter -lpcre2-8 -ldl
+            -o "$out/test-edit-folding-$query-$kind" $BASE_TEST_LINK -ltree-sitter -lpcre2-8 -ldl $(pkg-config --libs glib-2.0)
         if [ "$query" = packaged ]; then
             ASAN_OPTIONS=detect_leaks=0 "$out/test-edit-folding-$query-$kind"
         else

@@ -1,7 +1,7 @@
 /*
  * The pairing client (progs/extdisplay-setup.c) against a stub broker on a real
  * SOCK_SEQPACKET channel: the reply sequences, the refusals, the descriptor
- * rules, the wiping of the code. Linux only (the client uses MSG_NOSIGNAL and
+ * rules, the clearing of endpoint diagnostics. Linux only (the client uses MSG_NOSIGNAL and
  * SOCK_CLOEXEC). Build and run by tools/test-extdisplay.sh.
  */
 #ifndef _GNU_SOURCE
@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -62,32 +63,29 @@ static void flow(void)
     if (failures) return;
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, sv[0]);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == -1);          /* not listed yet, not in LIST */
-    CHECK(extdisplay_setup_scan(&s) == 0 && s.state == EXTDISPLAY_SETUP_SCANNING);
-    CHECK(strcmp(request(sv[1]), "scan") == 0);
-    CHECK(reply(sv[1], "iface eth0 e1000e up") == 0);
-    CHECK(reply(sv[1], "iface wlan0 iwlwifi down") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == -1);          /* not listed yet, not in LIST */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0 && s.state == EXTDISPLAY_SETUP_SCANNING);
+    CHECK(strcmp(request(sv[1]), "snapshot") == 0);
+    CHECK(reply(sv[1], "iface eth0 e1000e up 2 02:00:00:00:00:01") == 0);
+    CHECK(reply(sv[1], "iface wlan0 iwlwifi down 3 02:00:00:00:00:02") == 0);
     CHECK(reply(sv[1], "end\n") == 0);                /* one trailing newline is accepted */
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_LIST && s.state == EXTDISPLAY_SETUP_LIST);
     CHECK(s.count == 2 && strcmp(s.ifaces[0].name, "eth0") == 0 && strcmp(s.ifaces[0].driver, "e1000e") == 0);
     CHECK(s.ifaces[0].carrier == 1 && s.ifaces[1].carrier == 0);
-    CHECK(extdisplay_setup_pair(&s, "enp9s0") == -1);        /* not listed */
-    CHECK(extdisplay_setup_pair(&s, "eth 0") == -1);         /* not an interface name */
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0 && s.state == EXTDISPLAY_SETUP_PAIRING);
-    CHECK(strcmp(request(sv[1]), "pair eth0") == 0);
-    CHECK(reply(sv[1], "lease eth0 fe80::a8bb:ccff:fedd:eeff 27183") == 0);
-    CHECK(reply(sv[1], "code ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YQ") == 0);
-    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE);
-    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_CODE && s.state == EXTDISPLAY_SETUP_WAITING);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, s.count) == -1);        /* not listed */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, -1) == -1);         /* invalid selection */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0 && s.state == EXTDISPLAY_SETUP_PAIRING);
+    CHECK(strcmp(request(sv[1]), "pair eth0 2 02:00:00:00:00:01") == 0);
+    CHECK(reply(sv[1], "ready eth0 fe80::a8bb:ccff:fedd:eeff 27183") == 0);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_READY && s.state == EXTDISPLAY_SETUP_WAITING);
     CHECK(strcmp(s.linklocal, "fe80::a8bb:ccff:fedd:eeff") == 0 && strcmp(s.port, "27183") == 0);
-    CHECK(strcmp(s.code, "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YQ") == 0);
     int pair[2];
     CHECK(stream_pair(pair) == 0);
     CHECK(reply_len(sv[1], "paired", 6, &pair[1], 1) == 0);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_PAIRED && s.state == EXTDISPLAY_SETUP_PAIRED);
-    CHECK(s.stream >= 0 && s.code[0] == '\0' && s.linklocal[0] == '\0' && s.port[0] == '\0');
+    CHECK(s.stream >= 0 && s.linklocal[0] == '\0' && s.port[0] == '\0');
     if (s.stream >= 0) close(s.stream);
     close(pair[0]);
     close(pair[1]);
@@ -102,40 +100,38 @@ static void cancelled(void)
     if (failures) return;
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, sv[0]);
-    extdisplay_setup_scan(&s);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
-    reply(sv[1], "iface eth0 e1000e up");
+    reply(sv[1], "iface eth0 e1000e up 2 02:00:00:00:00:01");
     reply(sv[1], "end");
     extdisplay_setup_read(&s);
     extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
-    reply(sv[1], "lease eth0 fe80::1%eth0 9000");
-    reply(sv[1], "code ABCDE-FGHIJ");
-    extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_CODE);
-    CHECK(extdisplay_setup_cancel(&s) == 0 && s.state == EXTDISPLAY_SETUP_CANCELLING && s.code[0] == '\0');
+    reply(sv[1], "ready eth0 fe80::1%eth0 9000");
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_READY);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0 && s.state == EXTDISPLAY_SETUP_CANCELLING && s.port[0] == '\0');
     CHECK(strcmp(request(sv[1]), "cancel") == 0);
     reply(sv[1], "ended cancelled");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_LIST);
     CHECK(strcmp(s.reason, "cancelled") == 0 && s.linklocal[0] == '\0');
     /* A pairing that completes as the cancel goes out: its stream is refused. */
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
-    reply(sv[1], "lease eth0 fe80::1%eth0 9000");
-    reply(sv[1], "code ABCDE-FGHIJ");
-    extdisplay_setup_read(&s);
-    extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_cancel(&s) == 0);
-    request(sv[1]);
+    reply(sv[1], "ready eth0 fe80::1%eth0 9000");
     int pair[2];
     CHECK(stream_pair(pair) == 0);
     reply_len(sv[1], "paired", 6, &pair[1], 1);
+    close(pair[1]);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0);
+    request(sv[1]);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.linklocal[0] == '\0');
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_CANCELLING && s.stream == -1);
+    char unused;
+    CHECK(recv(pair[0], &unused, 1, MSG_DONTWAIT) == 0);
     reply(sv[1], "ended cancelled");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_LIST);
     close(pair[0]);
-    close(pair[1]);
     close(sv[0]);
     close(sv[1]);
 }
@@ -147,24 +143,38 @@ static void released(void)
     if (failures) return;
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, sv[0]);
-    extdisplay_setup_scan(&s);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
+    reply(sv[1], "iface eth0 e1000e up 2 02:00:00:00:00:01");
     reply(sv[1], "end");
     extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_release(&s) == 0 && s.state == EXTDISPLAY_SETUP_RELEASING);
+    extdisplay_setup_read(&s);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
+    request(sv[1]);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_RELEASE, -1) == 0 && s.state == EXTDISPLAY_SETUP_RELEASING);
     CHECK(strcmp(request(sv[1]), "release") == 0);
+    reply(sv[1], "ready eth0 fe80::1 27183");
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE);
+    int pair[2];
+    CHECK(stream_pair(pair) == 0);
+    reply_len(sv[1], "paired", 6, &pair[1], 1);
+    close(pair[1]);
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.stream == -1);
+    char unused;
+    CHECK(recv(pair[0], &unused, 1, MSG_DONTWAIT) == 0);
+    close(pair[0]);
     reply(sv[1], "ended carrier-lost");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_RELEASING);
     reply(sv[1], "ended released");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_RELEASED);
-    CHECK(extdisplay_setup_release(&s) == -1);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_RELEASE, -1) == -1);
     close(sv[1]);                                   /* the broker exits */
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_RELEASED);
     close(sv[0]);
 }
 
 /* The broker answers "pair" before it reads a cancel sent meanwhile: the
- * lease and code (or the error) come first, the cancel's answer after. */
+ * ready record (or the error) come first, the cancel's answer after. */
 static void crossing(void)
 {
     int sv[2];
@@ -172,27 +182,25 @@ static void crossing(void)
     if (failures) return;
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, sv[0]);
-    extdisplay_setup_scan(&s);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
-    reply(sv[1], "iface eth0 e1000e up");
+    reply(sv[1], "iface eth0 e1000e up 2 02:00:00:00:00:01");
     reply(sv[1], "end");
     extdisplay_setup_read(&s);
     extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
-    CHECK(extdisplay_setup_cancel(&s) == 0 && s.state == EXTDISPLAY_SETUP_CANCELLING);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0 && s.state == EXTDISPLAY_SETUP_CANCELLING);
     request(sv[1]);
-    reply(sv[1], "lease eth0 fe80::1%eth0 9000");
-    reply(sv[1], "code ABCDE-FGHIJ");
+    reply(sv[1], "ready eth0 fe80::1%eth0 9000");
     reply(sv[1], "ended cancelled");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_CANCELLING);
-    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_CANCELLING);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_LIST);
-    CHECK(s.linklocal[0] == '\0' && s.code[0] == '\0');
+    CHECK(s.linklocal[0] == '\0' && s.port[0] == '\0');
     /* A pair refused as the cancel goes out: the error is the attempt's end. */
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
-    CHECK(extdisplay_setup_cancel(&s) == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0);
     request(sv[1]);
     reply(sv[1], "error no link on eth0 yet");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_LIST);
@@ -204,11 +212,11 @@ static void crossing(void)
     s.state = EXTDISPLAY_SETUP_SCANNING;
     CHECK(extdisplay_setup_line(&s, "error retry busy", NULL, 0) == EXTDISPLAY_SETUP_EV_SCAN_ERROR && s.state == EXTDISPLAY_SETUP_LIST);
     CHECK(strcmp(s.error, "busy") == 0 && s.error_retry && s.count == 0);
-    /* A lease with another name, while cancelling, is still a broken channel. */
+    /* A ready record with another name, while cancelling, is still a broken channel. */
     extdisplay_setup_init(&s, -1);
     s.state = EXTDISPLAY_SETUP_CANCELLING;
     snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
-    CHECK(extdisplay_setup_line(&s, "lease eth1 fe80::1%eth1 9000", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    CHECK(extdisplay_setup_line(&s, "ready eth1 fe80::1%eth1 9000", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
 }
 
 static void errors_and_eof(void)
@@ -218,23 +226,23 @@ static void errors_and_eof(void)
     if (failures) return;
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, sv[0]);
-    extdisplay_setup_scan(&s);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
     reply(sv[1], "end");
     extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == -1 && s.state == EXTDISPLAY_SETUP_LIST); /* nothing listed */
-    extdisplay_setup_scan(&s);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == -1 && s.state == EXTDISPLAY_SETUP_LIST); /* nothing listed */
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
-    reply(sv[1], "iface eth0 e1000e up");
+    reply(sv[1], "iface eth0 e1000e up 2 02:00:00:00:00:01");
     reply(sv[1], "end");
     extdisplay_setup_read(&s);
     extdisplay_setup_read(&s);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
     reply(sv[1], "error no link on eth0 yet, plug the cable");
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_ERROR && s.state == EXTDISPLAY_SETUP_LIST);
     CHECK(strcmp(s.error, "no link on eth0 yet, plug the cable") == 0);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     request(sv[1]);
     close(sv[1]);                                   /* the broker is gone mid-pairing */
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_BROKEN && s.state == EXTDISPLAY_SETUP_BROKEN);
@@ -248,9 +256,9 @@ static void refusals(void)
     int fds[2];
     extdisplay_setup_init(&s, -1);
     s.state = EXTDISPLAY_SETUP_SCANNING;
-    CHECK(extdisplay_setup_line(&s, "iface eth0 e1000e sideways", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    CHECK(extdisplay_setup_line(&s, "iface eth0 e1000e sideways 2 02:00:00:00:00:01", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_SCANNING;
-    CHECK(extdisplay_setup_line(&s, "iface bad!name e1000e up", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    CHECK(extdisplay_setup_line(&s, "iface bad!name e1000e up 2 02:00:00:00:00:01", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_SCANNING;
     CHECK(extdisplay_setup_line(&s, "iface eth0 e1000e", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_SCANNING;
@@ -264,20 +272,20 @@ static void refusals(void)
     CHECK(s.state == EXTDISPLAY_SETUP_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_SCANNING;
     CHECK(stream_pair(fds) == 0);
-    CHECK(extdisplay_setup_line(&s, "iface eth0 e1000e up", &fds[0], 1) == EXTDISPLAY_SETUP_EV_BROKEN);
+    CHECK(extdisplay_setup_line(&s, "iface eth0 e1000e up 2 02:00:00:00:00:01", &fds[0], 1) == EXTDISPLAY_SETUP_EV_BROKEN);
     close(fds[1]);
 
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_SCANNING;
     for (int i = 0; i < 20; i++) {
         char line[64];
-        snprintf(line, sizeof line, "iface n%d e1000e up", i);
+        snprintf(line, sizeof line, "iface n%d e1000e up %d 02:00:00:00:00:01", i, i + 1);
         CHECK(extdisplay_setup_line(&s, line, NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     }
     CHECK(s.count == EXTDISPLAY_SETUP_IFACES && s.state == EXTDISPLAY_SETUP_SCANNING);
 
     struct { const char *line; } lease_bad[] = {
-        { "lease eth1 fe80::1%eth0 9000" }, { "lease eth0 fe80::1 0" }, { "lease eth0 fe80::1 65536" },
-        { "lease eth0 fe80::1 09" }, { "lease eth0 fe80::1 9000 extra" }, { "lease eth0 fe80::1/64 9000" },
+        { "ready eth1 fe80::1%eth0 9000" }, { "ready eth0 fe80::1 0" }, { "ready eth0 fe80::1 65536" },
+        { "ready eth0 fe80::1 09" }, { "ready eth0 fe80::1 9000 extra" }, { "ready eth0 fe80::1/64 9000" },
     };
     for (size_t i = 0; i < sizeof lease_bad / sizeof lease_bad[0]; i++) {
         extdisplay_setup_init(&s, -1);
@@ -288,21 +296,21 @@ static void refusals(void)
 
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
     CHECK(extdisplay_setup_line(&s, "code ABCDE-FGHIJ", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
-    const char *codes[] = { "abcde", "ABCD1", "-ABCDE", "ABCDE--FGHIJ", "ABCDE-", "ABCDE FGHIJ" };
-    for (size_t i = 0; i < sizeof codes / sizeof codes[0]; i++) {
-        extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
-        CHECK(extdisplay_setup_line(&s, "lease eth0 fe80::1%eth0 9000", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
-        char line[80];
-        snprintf(line, sizeof line, "code %s", codes[i]);
-        CHECK(extdisplay_setup_line(&s, line, NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
-    }
+    extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; strcpy(s.pairing, "eth0");
+    CHECK(extdisplay_setup_line(&s, "ready eth0 fe80::1 9000", NULL, 0) == EXTDISPLAY_SETUP_EV_READY);
+    CHECK(extdisplay_setup_line(&s, "ready eth0 fe80::1 9000", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
     CHECK(extdisplay_setup_line(&s, "error ", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING; snprintf(s.pairing, sizeof s.pairing, "%s", "eth0");
     CHECK(extdisplay_setup_line(&s, "error retry ", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRING;
-    CHECK(extdisplay_setup_line(&s, "paired", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
+    CHECK(stream_pair(fds) == 0);
+    CHECK(extdisplay_setup_line(&s, "paired", &fds[0], 1) == EXTDISPLAY_SETUP_EV_BROKEN && s.stream == -1);
+    CHECK(fcntl(fds[0], F_GETFD) == -1);
+    close(fds[1]);
 
+    extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_WAITING;
+    CHECK(extdisplay_setup_line(&s, "paired", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_WAITING;
     CHECK(stream_pair(fds) == 0);
     int two[2] = { fds[0], fds[1] };
@@ -326,7 +334,7 @@ static void refusals(void)
     CHECK(extdisplay_setup_line(&s, "ended cancelled", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE && s.state == EXTDISPLAY_SETUP_SCANNING);
     /* The session ended here first: cancel is allowed while paired. */
     extdisplay_setup_init(&s, -1); s.state = EXTDISPLAY_SETUP_PAIRED;
-    CHECK(extdisplay_setup_cancel(&s) == -1 && s.state == EXTDISPLAY_SETUP_BROKEN); /* no channel to send on */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == -1 && s.state == EXTDISPLAY_SETUP_BROKEN); /* no channel to send on */
 }
 
 /* Over the channel: an overlong line, and a line with a control character. */
@@ -340,7 +348,7 @@ static void framing(void)
     memset(big, 'x', sizeof big - 1);
     big[sizeof big - 1] = '\0';
     extdisplay_setup_init(&s, sv[0]);
-    extdisplay_setup_scan(&s);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
     reply_len(sv[1], big, EXTDISPLAY_SETUP_LINE + 1, NULL, 0);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_BROKEN && s.state == EXTDISPLAY_SETUP_BROKEN);
@@ -348,9 +356,15 @@ static void framing(void)
     close(sv[1]);
     CHECK(channel(sv) == 0);
     extdisplay_setup_init(&s, sv[0]);
-    extdisplay_setup_scan(&s);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
     request(sv[1]);
-    reply_len(sv[1], "iface eth0\x07 e1000e up", 23, NULL, 0);
+    reply(sv[1], "iface eth0\x07 e1000e up 2 02:00:00:00:00:01");
+    CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_BROKEN);
+    extdisplay_setup_init(&s, sv[0]);
+    extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
+    request(sv[1]);
+    const char nul[] = "end\0extra";
+    reply_len(sv[1], nul, sizeof nul - 1, NULL, 0);
     CHECK(extdisplay_setup_read(&s) == EXTDISPLAY_SETUP_EV_BROKEN);
     close(sv[0]);
     close(sv[1]);
@@ -365,6 +379,12 @@ static int stub_send(const char *text)
 
 static int stub(void)
 {
+    struct stat null_device, stdio;
+    if (stat("/dev/null", &null_device) < 0) return 9;
+    for (int fd = 0; fd < EXTDISPLAY_BROKER_FD; fd++) {
+        if (fstat(fd, &stdio) < 0 || !S_ISCHR(stdio.st_mode) || stdio.st_rdev != null_device.st_rdev) return 9;
+    }
+    if (fcntl(EXTDISPLAY_BROKER_FD, F_GETFD) != 0) return 4;
     for (int fd = EXTDISPLAY_BROKER_FD + 1; fd < 256; fd++) {
         if (fcntl(fd, F_GETFD) != -1) return 3; /* a descriptor leaked into the broker */
     }
@@ -377,13 +397,12 @@ static int stub(void)
         ssize_t n = recv(EXTDISPLAY_BROKER_FD, buf, sizeof buf - 1, 0);
         if (n <= 0) return held >= 0 ? 6 : 0;
         buf[n] = '\0';
-        if (strcmp(buf, "scan") == 0) {
-            stub_send("iface eth0 thunderbolt-net up");
-            stub_send("iface eth1 thunderbolt-net down");
+        if (strcmp(buf, "snapshot") == 0) {
+            stub_send("iface eth0 thunderbolt-net up 2 02:00:00:00:00:01");
+            stub_send("iface eth1 thunderbolt-net down 3 02:00:00:00:00:02");
             stub_send("end");
-        } else if (strcmp(buf, "pair eth0") == 0) {
-            stub_send("lease eth0 fe80::a8bb:ccff:fedd:eeff 27183");
-            stub_send("code ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YQ");
+        } else if (strcmp(buf, "pair eth0 2 02:00:00:00:00:01") == 0) {
+            stub_send("ready eth0 fe80::a8bb:ccff:fedd:eeff 27183");
             if (++pairs == 2) {
                 int sv[2];
                 if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) return 7;
@@ -432,20 +451,20 @@ static void spawned(const char *self)
     if (pid <= 0) return;
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, ctl);
-    CHECK(extdisplay_setup_scan(&s) == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
     CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_LIST && s.count == 2 && s.ifaces[1].carrier == 0);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
-    CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_CODE && strcmp(s.port, "27183") == 0);
-    CHECK(extdisplay_setup_cancel(&s) == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
+    CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_READY && strcmp(s.port, "27183") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0);
     CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_LIST);
-    CHECK(extdisplay_setup_pair(&s, "eth0") == 0);
-    CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_CODE);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
+    CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_READY);
     CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_PAIRED && s.stream >= 0);
     if (s.stream >= 0) {
         CHECK(write(s.stream, "ping", 4) == 4);
         close(s.stream);
     }
-    CHECK(extdisplay_setup_release(&s) == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_RELEASE, -1) == 0);
     CHECK(wait_event(&s) == EXTDISPLAY_SETUP_EV_ENDED && s.state == EXTDISPLAY_SETUP_RELEASED);
     close(ctl);
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -459,24 +478,24 @@ static void automatic_flow(void)
     CHECK(channel(sv) == 0);
     struct extdisplay_setup s;
     extdisplay_setup_init(&s, sv[0]);
-    CHECK(extdisplay_setup_watch(&s) == 0);
-    CHECK(!strcmp(request(sv[1]), "watch"));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
+    CHECK(!strcmp(request(sv[1]), "snapshot"));
     CHECK(extdisplay_setup_line(&s, "iface cable0 thunderbolt-net down 8 02:00:00:00:00:01", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "end", NULL, 0) == EXTDISPLAY_SETUP_EV_LIST);
     CHECK(extdisplay_setup_automatic(&s) == 0); /* bring up the only candidate even without carrier */
-    CHECK(extdisplay_setup_pair(&s, "cable0") == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
     CHECK(!strcmp(request(sv[1]), "pair cable0 8 02:00:00:00:00:01"));
     CHECK(extdisplay_setup_line(&s, "preparing cable0 carrier", NULL, 0) == EXTDISPLAY_SETUP_EV_PROGRESS);
     CHECK(!strcmp(s.progress, "carrier"));
     CHECK(extdisplay_setup_line(&s, "preparing cable0 address", NULL, 0) == EXTDISPLAY_SETUP_EV_PROGRESS);
     CHECK(extdisplay_setup_line(&s, "preparing cable0 discovery", NULL, 0) == EXTDISPLAY_SETUP_EV_PROGRESS);
-    CHECK(extdisplay_setup_cancel(&s) == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0);
     CHECK(extdisplay_setup_line(&s, "preparing cable0 listener", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "ended cancelled", NULL, 0) == EXTDISPLAY_SETUP_EV_ENDED);
     CHECK(extdisplay_setup_line(&s, "changed", NULL, 0) == EXTDISPLAY_SETUP_EV_CHANGED);
     CHECK(s.changed && extdisplay_setup_automatic(&s) == -1);
-    CHECK(extdisplay_setup_pair(&s, "cable0") == -1); /* stale list cannot select a new same-name device */
-    CHECK(extdisplay_setup_scan(&s) == 0);
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == -1); /* stale list cannot select a new same-name device */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
     CHECK(extdisplay_setup_line(&s, "iface cable0 thunderbolt-net down 9 02:00:00:00:00:02", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "iface cable1 thunderbolt-net up 10 02:00:00:00:00:03", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "end", NULL, 0) == EXTDISPLAY_SETUP_EV_LIST);
@@ -490,10 +509,10 @@ static void automatic_flow(void)
     extdisplay_setup_init(&s, -1);
     CHECK(extdisplay_setup_line(&s, "changed", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1);
-    s.watching = 1; s.state = EXTDISPLAY_SETUP_SCANNING;
+    s.state = EXTDISPLAY_SETUP_SCANNING;
     CHECK(extdisplay_setup_line(&s, "iface cable0 thunderbolt-net up 0 02:00", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1);
-    s.watching = 1; s.state = EXTDISPLAY_SETUP_SCANNING;
+    s.state = EXTDISPLAY_SETUP_SCANNING;
     CHECK(extdisplay_setup_line(&s, "iface cable0 thunderbolt-net up 8 invalid", NULL, 0) == EXTDISPLAY_SETUP_EV_BROKEN);
     extdisplay_setup_init(&s, -1);
     s.state = EXTDISPLAY_SETUP_PAIRING; strcpy(s.pairing, "cable0");
@@ -535,46 +554,45 @@ static void scan_recovery(void)
     struct extdisplay_auto a;
     extdisplay_setup_init(&s, sv[0]);
     extdisplay_auto_init(&a);
-    CHECK(extdisplay_setup_watch(&s) == 0);
-    CHECK(!strcmp(request(sv[1]), "watch"));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
+    CHECK(!strcmp(request(sv[1]), "snapshot"));
 
     /* Scan errors never immediately scan again or suppress a future pair.
-     * A refused initial watch did not subscribe on the broker side. */
+     * A refused initial snapshot did not subscribe on the broker side. */
     auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 10.0);
     auto_request(&a, &s, sv[1], 10.0, "");
     auto_request(&a, &s, sv[1], 10.49, "");
-    auto_request(&a, &s, sv[1], 10.5, "watch");
+    auto_request(&a, &s, sv[1], 10.5, "snapshot");
     auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 10.5);
     auto_request(&a, &s, sv[1], 11.49, "");
-    auto_request(&a, &s, sv[1], 11.5, "watch");
+    auto_request(&a, &s, sv[1], 11.5, "snapshot");
     auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 11.5);
     auto_request(&a, &s, sv[1], 13.49, "");
-    auto_request(&a, &s, sv[1], 13.5, "watch");
+    auto_request(&a, &s, sv[1], 13.5, "snapshot");
     auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 13.5);
     auto_request(&a, &s, sv[1], 1000.0, "");
-    CHECK(s.count == 0 && !s.watching && !a.suppressed && !strcmp(s.error, "busy"));
+    CHECK(s.count == 0 && !a.suppressed && !strcmp(s.error, "busy"));
 
     /* F5 can retry the initial subscription after the bounded burst ends. */
     extdisplay_auto_pause(&a, 1);
-    CHECK(extdisplay_setup_scan(&s) == 0);
-    CHECK(!strcmp(request(sv[1]), "watch"));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
+    CHECK(!strcmp(request(sv[1]), "snapshot"));
     auto_list(&a, &s, NULL, 1001.0);
-    CHECK(s.watching && !s.watch_pending && !s.error[0]);
+    CHECK(s.scanned && !s.error[0]);
     auto_request(&a, &s, sv[1], 2000.0, "");
     auto_reply(&a, &s, "changed", EXTDISPLAY_SETUP_EV_CHANGED, 2000.0);
-    auto_request(&a, &s, sv[1], 2000.0, "scan");
+    auto_request(&a, &s, sv[1], 2000.0, "snapshot");
     auto_reply(&a, &s, "error retry busy", EXTDISPLAY_SETUP_EV_SCAN_ERROR, 2000.0);
     auto_request(&a, &s, sv[1], 2000.49, "");
-    auto_request(&a, &s, sv[1], 2000.5, "scan");
+    auto_request(&a, &s, sv[1], 2000.5, "snapshot");
     auto_list(&a, &s, tb_up, 2000.5);
     auto_request(&a, &s, sv[1], 2000.5, tb_pair);
 
     /* A timeout waiting for a sender is not an authentication failure: keep
      * the established long-running availability on the same connected link. */
-    auto_reply(&a, &s, "lease tb0 fe80::1 27183", EXTDISPLAY_SETUP_EV_NONE, 2001.0);
-    auto_reply(&a, &s, "code ABCD-EFGH", EXTDISPLAY_SETUP_EV_CODE, 2001.0);
+    auto_reply(&a, &s, "ready tb0 fe80::1 27183", EXTDISPLAY_SETUP_EV_READY, 2001.0);
     auto_reply(&a, &s, "ended timeout", EXTDISPLAY_SETUP_EV_ENDED, 2301.0);
-    CHECK(!strcmp(request(sv[1]), "scan"));
+    CHECK(!strcmp(request(sv[1]), "snapshot"));
     auto_list(&a, &s, tb_up, 2301.0);
     auto_request(&a, &s, sv[1], 2301.0, tb_pair);
     close(sv[0]);
@@ -590,8 +608,8 @@ static void preparation_recovery(void)
     struct extdisplay_auto a;
     extdisplay_setup_init(&s, sv[0]);
     extdisplay_auto_init(&a);
-    CHECK(extdisplay_setup_watch(&s) == 0);
-    CHECK(!strcmp(request(sv[1]), "watch"));
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
+    CHECK(!strcmp(request(sv[1]), "snapshot"));
     auto_list(&a, &s, tb_up, 0.0);
     auto_request(&a, &s, sv[1], 0.0, tb_pair);
 
@@ -600,14 +618,14 @@ static void preparation_recovery(void)
     auto_reply(&a, &s, "error retry the previous lease of this device did not end cleanly; it is not back in locachy-net yet",
                EXTDISPLAY_SETUP_EV_ERROR, 20.0);
     auto_request(&a, &s, sv[1], 20.49, "");
-    auto_request(&a, &s, sv[1], 20.5, "scan");
+    auto_request(&a, &s, sv[1], 20.5, "snapshot");
     auto_list(&a, &s, NULL, 20.5);
     CHECK(s.error[0] && s.count == 0);
     auto_request(&a, &s, sv[1], 21.49, "");
-    auto_request(&a, &s, sv[1], 21.5, "scan");
+    auto_request(&a, &s, sv[1], 21.5, "snapshot");
     auto_list(&a, &s, NULL, 21.5);
     auto_request(&a, &s, sv[1], 23.49, "");
-    auto_request(&a, &s, sv[1], 23.5, "scan");
+    auto_request(&a, &s, sv[1], 23.5, "snapshot");
     auto_list(&a, &s, tb_up, 23.5);
     auto_request(&a, &s, sv[1], 23.5, tb_pair);
 
@@ -615,32 +633,31 @@ static void preparation_recovery(void)
      * budget just because the same interface is present. */
     auto_reply(&a, &s, "preparing tb0 address", EXTDISPLAY_SETUP_EV_PROGRESS, 23.5);
     auto_reply(&a, &s, prep_address, EXTDISPLAY_SETUP_EV_ERROR, 33.5);
-    CHECK(!strcmp(request(sv[1]), "scan"));
+    CHECK(!strcmp(request(sv[1]), "snapshot"));
     CHECK(a.suppressed && !strcmp(s.error, prep_address + strlen("error retry ")));
     auto_list(&a, &s, tb_up, 1000.0);
     auto_request(&a, &s, sv[1], 1000.0, "");
     CHECK(s.count == 1 && a.suppressed);
     auto_reply(&a, &s, "changed", EXTDISPLAY_SETUP_EV_CHANGED, 1001.0);
-    auto_request(&a, &s, sv[1], 1001.0, "scan");
+    auto_request(&a, &s, sv[1], 1001.0, "snapshot");
     auto_list(&a, &s, tb_up, 1001.0);
     auto_request(&a, &s, sv[1], 1001.0, "");
     auto_reply(&a, &s, "changed", EXTDISPLAY_SETUP_EV_CHANGED, 1002.0);
-    auto_request(&a, &s, sv[1], 1002.0, "scan");
+    auto_request(&a, &s, sv[1], 1002.0, "snapshot");
     auto_list(&a, &s, tb_down, 1002.0);
     auto_request(&a, &s, sv[1], 1002.0, "");
     auto_reply(&a, &s, "changed", EXTDISPLAY_SETUP_EV_CHANGED, 1003.0);
-    auto_request(&a, &s, sv[1], 1003.0, "scan");
+    auto_request(&a, &s, sv[1], 1003.0, "snapshot");
     auto_list(&a, &s, tb_up, 1003.0);
     auto_request(&a, &s, sv[1], 1003.0, tb_pair);
 
     /* The first post-retry snapshot may already find the same restored link. */
     auto_reply(&a, &s, "error retry the cable interface disappeared", EXTDISPLAY_SETUP_EV_ERROR, 1004.0);
     auto_request(&a, &s, sv[1], 1004.0, "");
-    auto_request(&a, &s, sv[1], 1004.5, "scan");
+    auto_request(&a, &s, sv[1], 1004.5, "snapshot");
     auto_list(&a, &s, tb_up, 1004.5);
     auto_request(&a, &s, sv[1], 1004.5, tb_pair);
-    auto_reply(&a, &s, "lease tb0 fe80::1 27183", EXTDISPLAY_SETUP_EV_NONE, 1004.5);
-    auto_reply(&a, &s, "code ABCD-EFGH", EXTDISPLAY_SETUP_EV_CODE, 1004.5);
+    auto_reply(&a, &s, "ready tb0 fe80::1 27183", EXTDISPLAY_SETUP_EV_READY, 1004.5);
     CHECK(s.state == EXTDISPLAY_SETUP_WAITING);
     close(sv[0]);
     close(sv[1]);
@@ -670,25 +687,25 @@ static void manual_and_auth_refusals(void)
         struct extdisplay_auto a;
         extdisplay_setup_init(&s, sv[0]);
         extdisplay_auto_init(&a);
-        CHECK(extdisplay_setup_watch(&s) == 0);
-        CHECK(!strcmp(request(sv[1]), "watch"));
+        CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
+        CHECK(!strcmp(request(sv[1]), "snapshot"));
         auto_list(&a, &s, tb_up, 0.0);
         if (cases[i].manual) {
             extdisplay_auto_pause(&a, 0);
             a.selection = s.ifaces[0];
-            CHECK(extdisplay_setup_pair(&s, a.selection.name) == 0);
+            CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_PAIR, 0) == 0);
             CHECK(!strcmp(request(sv[1]), tb_pair));
         } else {
             auto_request(&a, &s, sv[1], 0.0, tb_pair);
         }
         if (cases[i].cancel) {
             extdisplay_auto_pause(&a, 1);
-            CHECK(extdisplay_setup_cancel(&s) == 0);
+            CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_CANCEL, -1) == 0);
             CHECK(!strcmp(request(sv[1]), "cancel"));
         }
         auto_reply(&a, &s, cases[i].line, cases[i].ev, 1.0);
         if (cases[i].cancel) CHECK(!strcmp(s.reason, "cancelled"));
-        CHECK(!strcmp(request(sv[1]), "scan"));
+        CHECK(!strcmp(request(sv[1]), "snapshot"));
         auto_list(&a, &s, tb_up, 1.0);
         auto_request(&a, &s, sv[1], 1000.0, "");
         CHECK(a.suppressed && s.count == 1);
@@ -707,16 +724,15 @@ static void carrier_lost_hotplug(void)
     extdisplay_setup_init(&s, sv[0]);
     extdisplay_auto_init(&a);
 
-    /* Initial watch -> single candidate -> automatic pair -> paired session. */
-    CHECK(extdisplay_setup_watch(&s) == 0);
-    CHECK(strcmp(request(sv[1]), "watch") == 0);
+    /* initial snapshot -> single candidate -> automatic pair -> paired session. */
+    CHECK(extdisplay_setup_request(&s, EXTDISPLAY_SETUP_SNAPSHOT, -1) == 0);
+    CHECK(strcmp(request(sv[1]), "snapshot") == 0);
     CHECK(extdisplay_setup_line(&s, "iface tb0 thunderbolt-net up 8 02:00:00:00:00:01", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "end", NULL, 0) == EXTDISPLAY_SETUP_EV_LIST);
     extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_LIST, 0.0);
     CHECK(extdisplay_auto_step(&a, &s, 0.0) == 1 && s.state == EXTDISPLAY_SETUP_PAIRING);
     CHECK(strcmp(request(sv[1]), "pair tb0 8 02:00:00:00:00:01") == 0);
-    CHECK(extdisplay_setup_line(&s, "lease tb0 fe80::1 27183", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
-    CHECK(extdisplay_setup_line(&s, "code ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YQ", NULL, 0) == EXTDISPLAY_SETUP_EV_CODE);
+    CHECK(extdisplay_setup_line(&s, "ready tb0 fe80::1 27183", NULL, 0) == EXTDISPLAY_SETUP_EV_READY);
     int pair[2];
     CHECK(stream_pair(pair) == 0);
     CHECK(extdisplay_setup_line(&s, "paired", &pair[1], 1) == EXTDISPLAY_SETUP_EV_PAIRED);
@@ -730,7 +746,7 @@ static void carrier_lost_hotplug(void)
     CHECK(strstr(extdisplay_setup_reason_text(s.reason), "Waiting for the cable") != NULL);
     extdisplay_auto_after_session(&a, &s);
     CHECK(a.enabled == 1 && a.suppressed == 0 && s.state == EXTDISPLAY_SETUP_SCANNING);
-    CHECK(strcmp(request(sv[1]), "scan") == 0);
+    CHECK(strcmp(request(sv[1]), "snapshot") == 0);
     /* Empty scan while cable is out: stays waiting, does not close or pair. */
     CHECK(extdisplay_setup_line(&s, "end", NULL, 0) == EXTDISPLAY_SETUP_EV_LIST);
     extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_LIST, 0.0);
@@ -740,7 +756,7 @@ static void carrier_lost_hotplug(void)
     CHECK(extdisplay_setup_line(&s, "changed", NULL, 0) == EXTDISPLAY_SETUP_EV_CHANGED);
     extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_CHANGED, 0.0);
     CHECK(extdisplay_auto_step(&a, &s, 0.0) == 1 && s.state == EXTDISPLAY_SETUP_SCANNING);
-    CHECK(strcmp(request(sv[1]), "scan") == 0);
+    CHECK(strcmp(request(sv[1]), "snapshot") == 0);
     CHECK(extdisplay_setup_line(&s, "iface tb1 thunderbolt-net up 11 02:00:00:00:00:01", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "end", NULL, 0) == EXTDISPLAY_SETUP_EV_LIST);
     extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_LIST, 0.0);
@@ -752,7 +768,7 @@ static void carrier_lost_hotplug(void)
     CHECK(extdisplay_setup_line(&s, "ended carrier-lost", NULL, 0) == EXTDISPLAY_SETUP_EV_ENDED);
     extdisplay_auto_on_event(&a, &s, EXTDISPLAY_SETUP_EV_ENDED, 0.0);
     CHECK(a.enabled == 1 && a.suppressed == 0 && s.state == EXTDISPLAY_SETUP_SCANNING);
-    CHECK(strcmp(request(sv[1]), "scan") == 0);
+    CHECK(strcmp(request(sv[1]), "snapshot") == 0);
     CHECK(extdisplay_setup_line(&s, "iface tb1 thunderbolt-net up 12 02:00:00:00:00:01", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "iface tb2 thunderbolt-net up 13 02:00:00:00:00:02", NULL, 0) == EXTDISPLAY_SETUP_EV_NONE);
     CHECK(extdisplay_setup_line(&s, "end", NULL, 0) == EXTDISPLAY_SETUP_EV_LIST);

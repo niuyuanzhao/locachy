@@ -25,6 +25,8 @@
 #include "../base/wayland-data.c"
 #include <assert.h>
 #include <linux/input-event-codes.h>
+#include <signal.h>
+#include <sys/mman.h>
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
@@ -218,15 +220,15 @@ static int pump(int timeout_ms, int with_stdin)
 
 static int wait_until(int *flag, int want, int ms)
 {
-    int64_t until = now_ms() + ms;
-    while (*flag < want && now_ms() < until) pump(20, 0);
+    int64_t until = base_monotonic_ms() + ms;
+    while (*flag < want && base_monotonic_ms() < until) pump(20, 0);
     return *flag >= want;
 }
 
 static void settle(int ms)
 {
-    int64_t until = now_ms() + ms;
-    while (now_ms() < until) pump(10, 0);
+    int64_t until = base_monotonic_ms() + ms;
+    while (base_monotonic_ms() < until) pump(10, 0);
 }
 
 static void pointer_to(int x, int y)
@@ -247,9 +249,9 @@ static void print_get(int primary, const char *mime)
 {
     int fd;
     size_t size;
-    int64_t t0 = now_ms();
+    int64_t t0 = base_monotonic_ms();
     int status = wl_data_clipboard_get(primary, mime, &fd, &size);
-    printf("get status=%d size=%zu ms=%lld", status, size, (long long)(now_ms() - t0));
+    printf("get status=%d size=%zu ms=%lld", status, size, (long long)(base_monotonic_ms() - t0));
     if (status == CLIPBOARD_OK) {
         int seals = fcntl(fd, F_GET_SEALS);
         unsigned char c;
@@ -321,10 +323,10 @@ static int command(char *line)
         watched_offer[primary] = current_offer_id(primary);
         printf("watch-offer\n");
     } else if (!strcmp(line, "wait-offer")) {
-        int64_t until = now_ms() + 2000;
+        int64_t until = base_monotonic_ms() + 2000;
         uint32_t id;
         while ((!(id = current_offer_id(primary)) || id == watched_offer[primary]) &&
-               now_ms() < until) pump(20, 0);
+               base_monotonic_ms() < until) pump(20, 0);
         printf("wait-offer ok=%d\n", id != 0 && id != watched_offer[primary]);
     } else if (!strcmp(line, "where")) {
         entered = 0;
@@ -350,8 +352,8 @@ static int command(char *line)
         for (int i = 1; i <= 10; i++) pointer_to(x + (x2 - x) * i / 10, y + (y2 - y) * i / 10);
         settle(200);
         button(0);
-        int64_t until = now_ms() + 5000;
-        while (ds.drag_active && now_ms() < until) pump(20, 0);
+        int64_t until = base_monotonic_ms() + 5000;
+        while (ds.drag_active && base_monotonic_ms() < until) pump(20, 0);
         settle(500);
         printf("drag pressed=%d started=%d active=%d finished=%d writes=%zu\n", pressed, started,
                ds.drag_active, ds.drag_finished, ds.nwrites);
@@ -419,16 +421,16 @@ static void unit(void)
 
     assert(pipe2(p, O_CLOEXEC) == 0);
     queue_write(p[1], b);
-    ds.writes[0].until = now_ms() + 100;
-    int64_t t0 = now_ms();
-    while (ds.nwrites && now_ms() - t0 < 2000) {
+    ds.writes[0].until = base_monotonic_ms() + 100;
+    int64_t t0 = base_monotonic_ms();
+    while (ds.nwrites && base_monotonic_ms() - t0 < 2000) {
         n = wl_data_poll(f, WRITES_MAX);
         int t = wl_data_timeout();
         assert(t >= 0 && t <= 100);
         poll(f, (nfds_t)n, t);
         wl_data_dispatch(f, (size_t)n);
     }
-    int64_t took = now_ms() - t0;
+    int64_t took = base_monotonic_ms() - t0;
     assert(ds.nwrites == 0 && took < 1000 && b->refs == 1);
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     while (read(p[0], &c, 1) == 1) {}

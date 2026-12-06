@@ -15,9 +15,6 @@ enum {
 /* Dedicated policy owner channels, bound by process 1 to a frontend PID and
  * an open cgroup directory. The returned descriptor belongs to the child. */
 #define APPS_SESSION_POLL_MAX 128
-int apps_session_create(const char *cgroup, int *child);
-void apps_session_bind(int owner, pid_t pid);
-void apps_session_close(int owner);
 void apps_sessions_revoke(const char *cgroup); /* NULL: every owner */
 void apps_sessions_locked(int locked);
 int apps_sessions_poll(struct pollfd *p, int max);
@@ -33,7 +30,6 @@ void init_session_caps_release(void);
 /* Lid close: stop every managed native extdisplay window (and cancel pending
  * starts). Returns 1 while any native extdisplay cgroup or stop job remains. */
 int apps_stop_program(const char *program);
-int apps_program_active(const char *program);
 
 void apps_init(void);
 void apps_tick(void);
@@ -57,12 +53,10 @@ int apps_display_watch_drain(int fd);
 void apps_list(char *buf, size_t size);
 /* Process 1 may stop a native window on a power/lid boundary. */
 int apps_action(const char *action, const char *name, char *why, size_t size);
-int apps_open(const char *name, const char *target, char *why, size_t size);
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size);
-/* Open a whitelisted host tool as a managed Wayland window on the shared
- * display: view, files, settings, mixer, bluetooth, network, term, search. For
- * an already running settings window, updates its page via its request channel
- * without spawning a second instance. */
+/* Open an authorized program from the shared native catalog as a managed
+ * window. Process 1 validates the filesystem target and controls the launch;
+ * repeated settings requests update the page without a second instance. */
 int apps_window_open(const char *program, const char *target, char *why, size_t size);
 
 #endif

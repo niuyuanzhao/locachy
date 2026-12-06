@@ -122,9 +122,7 @@ static struct {
         int what, page, object, gen; /* the text itself: prompt.in */
         struct job create;
     } ed;
-    /* unsaved changes: the action waiting for them, a save going */
-    int resume, resume_arg, saving, discard, save_as;
-    char save_path[PATH_MAX];
+    int discard;                  /* the user approved leaving, or their save finished */
     /* the sidebar panels */
     int asel, atop, ssel, stop;
 } pdf;
@@ -155,24 +153,12 @@ static void tool_settings(void)
     pdf.set_init = 1;
 }
 
-/* The bytes of the valid UTF-8 character at s (left bytes there): 0 if none. */
-static int utf8_char(const char *s, size_t left)
-{
-    unsigned char b = (unsigned char)s[0];
-    size_t n = b < 0x80 ? 1 : b >= 0xC2 && b < 0xE0 ? 2 : b >= 0xE0 && b < 0xF0 ? 3 : b >= 0xF0 && b <= 0xF4 ? 4 : 0;
-    if (!n || n > left) return 0;
-    for (size_t k = 1; k < n; k++) if (((unsigned char)s[k] & 0xC0) != 0x80) return 0;
-    if (n == 3 && ((b == 0xE0 && (unsigned char)s[1] < 0xA0) || (b == 0xED && (unsigned char)s[1] >= 0xA0))) return 0;
-    if (n == 4 && ((b == 0xF0 && (unsigned char)s[1] < 0x90) || (b == 0xF4 && (unsigned char)s[1] >= 0x90))) return 0;
-    return (int)n;
-}
-
 static int utf8_valid(const char *s)
 {
-    for (size_t n = strlen(s), i = 0; i < n;) {
-        int k = utf8_char(s + i, n - i);
-        if (!k) return 0;
-        i += (size_t)k;
+    const unsigned char *p = (const unsigned char *)s, *end = p + strlen(s);
+    while (p < end) {
+        const unsigned char *start = p;
+        if (base_utf8_next(&p, end, BASE_UTF8_STRICT) == 0xFFFD && p - start == 1) return 0;
     }
     return 1;
 }
@@ -699,7 +685,7 @@ static void pdf_forget(void)
     pdf.drag = pdf.npts = 0;
     pdf.sobject = pdf.pending = pdf.fobject = 0;
     pdf.forms = pdf.forms_closed = pdf.sigbar_closed = 0;
-    pdf.saving = pdf.discard = 0;
+    pdf.discard = 0;
     pdf.asel = pdf.atop = pdf.ssel = pdf.stop = 0;
     /* The toolbar and its tool stay, as Okular's, for the next document. */
 }
@@ -716,7 +702,7 @@ static void pdf_opened(int again)
         pdf.attached = 0;
         pdf.flags = 0;
         pdf.sigs = 0;
-        pdf.drag = pdf.pending = pdf.saving = pdf.resume = 0;
+        pdf.drag = pdf.pending = 0;
         if (pdf_rows() != rows) pdf_relayout();
     }
     struct job j = new_job(J_PDF_STATUS, VIEW_PDF_STATUS);
@@ -863,44 +849,6 @@ static void got_edit(const struct job *j, const struct view_reply *rep)
     if (op == VIEW_PDF_CREATE && !pdf.keep) pdf.tool = T_NONE;
 }
 
-static void pdf_resume(void);
-
-static void got_write(const struct job *j, const struct view_reply *rep)
-{
-    pdf.saving = 0;
-    if (rep->status == EPERM) {
-        char q[600];
-        str_copy(pdf.save_path, sizeof pdf.save_path, j->req.text);
-        pdf.save_as = j->tx;
-        /* TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N. */
-        snprintf(q, sizeof q, _("Saving the changes will invalidate the digital signatures of %.300s. Save anyway? y/N"),
-                 base_name(doc.path));
-        prompt_open(P_PDF_CONSENT, q, "", 0);
-        return;
-    }
-    if (rep->status) {
-        /* TRANSLATORS: the first %.200s is the file path; the second is the reason. */
-        toast(1, _("File could not be saved in '%.200s': %.200s. Try to save it to another location."), j->req.text, rep->text);
-        pdf.resume = 0;
-        return;
-    }
-    pdf_state(rep);
-    if (j->tx) {
-        /* Save As: the document is that file now, as in Okular. */
-        str_copy(doc.path, sizeof doc.path, j->req.text);
-        if (tabs.n && tabs.current < tabs.n) {
-            char *p = strdup(doc.path);
-            if (p) {
-                free(tabs.path[tabs.current]);
-                tabs.path[tabs.current] = p;
-            }
-        }
-        ui.changed = now();
-    }
-    toast(0, _("Saved %.200s."), base_name(j->req.text));
-    if (pdf.resume) pdf_resume();
-}
-
 static void pdf_reply(const struct job *j, const struct view_reply *rep, const void *data, size_t size)
 {
     if (j->gen != doc.gen || !doc.open) return;
@@ -926,26 +874,12 @@ static void pdf_reply(const struct job *j, const struct view_reply *rep, const v
     case J_PDF_EDIT:
         got_edit(j, rep);
         break;
-    case J_PDF_WRITE:
-        got_write(j, rep);
+    case J_PDF_WRITE: {
+        struct view_save result = { .job = *j };
+        save_step(&result, SAVE_REPLY, rep);
         break;
     }
-}
-
-/* Saving: to path, as the document's new file (as) or not. */
-static void pdf_write(const char *path, int consent, int as)
-{
-    if (strlen(path) >= VIEW_TEXT) {
-        /* TRANSLATORS: %.200s is the file path. */
-        toast(1, _("The path %.200s is too long."), path);
-        pdf.resume = 0;
-        return;
     }
-    struct job j = new_job(J_PDF_WRITE, VIEW_PDF_WRITE);
-    str_copy(j.req.text, sizeof j.req.text, path);
-    j.req.mode = consent ? VIEW_PDF_INVALIDATE_SIGNATURES : 0;
-    j.tx = as;
-    if (push_job(&j, 0) == 0) pdf.saving = 1;
 }
 
 /* An action closing the document with unsaved changes: held, and asked
@@ -953,10 +887,12 @@ static void pdf_write(const char *path, int consent, int as)
 static int pdf_guard(int action, int arg)
 {
     if (!pdf_modified() || pdf.discard) return 0;
-    if (prompt.kind == P_PDF_UNSAVED || pdf.saving) return 1;
+    if (prompt.kind == P_PDF_UNSAVED || prompt.kind == P_PDF_CONSENT || pdf_writes) return 1;
     char q[600];
-    pdf.resume = action;
-    pdf.resume_arg = arg;
+    save.kind = P_PDF_UNSAVED;
+    save.job = new_job(J_PDF_WRITE, VIEW_PDF_WRITE);
+    save.job.resume = action;
+    save.job.resume_arg = arg;
     /* TRANSLATORS: %.300s is the file name; s, d and Esc are keys; keep them. */
     snprintf(q, sizeof q, _("Do you want to save your changes to \"%.300s\" or discard them? s: Save, d: Discard, Esc: Cancel"),
              base_name(doc.path));
@@ -965,10 +901,8 @@ static int pdf_guard(int action, int arg)
 }
 
 /* The action held, now the changes are saved or discarded. */
-static void pdf_resume(void)
+static void pdf_resume(int a, int arg)
 {
-    int a = pdf.resume, arg = pdf.resume_arg;
-    pdf.resume = 0;
     pdf.discard = 1;
     if (a == A_TAB_SWITCH) tab_switch(arg);
     else if (a == A_CLOSE_TAB) {
@@ -978,28 +912,100 @@ static void pdf_resume(void)
     pdf.discard = 0;
 }
 
-/* What is typed: the bottom row, view's line editor (view.c's struct line:
- * UTF-8, selection, the clipboard and the input method). */
+/* The editor owns only the pending question. Each queued write owns its path,
+ * document generation and continuation; consent retries just that write. */
+static int save_step(struct view_save *s, enum save_event event, const struct view_reply *rep)
+{
+    struct job *j = &s->job;
+    const char *path = j->req.text;
+    if (event == SAVE_REPLY) {
+        if (pdf_writes) pdf_writes--;
+        if (rep->status == EPERM && !j->req.mode) {
+            consent_job = *j;
+            if (!prompt.kind) return save_step(&save, SAVE_ASK, NULL);
+            return 1;
+        }
+        if (rep->status) {
+            /* TRANSLATORS: the first %.200s is the file path; the second is the reason. */
+            toast(1, _("File could not be saved in '%.200s': %.200s. Try to save it to another location."), path, rep->text);
+            return 0;
+        }
+        pdf_state(rep);
+        if (j->tx) {
+            /* Save As: the document is that file now, as in Okular. */
+            str_copy(doc.path, sizeof doc.path, path);
+            if (tabs.n && tabs.current < tabs.n) {
+                char *p = strdup(doc.path);
+                if (p) {
+                    free(tabs.path[tabs.current]);
+                    tabs.path[tabs.current] = p;
+                }
+            }
+            ui.changed = base_monotonic();
+        }
+        toast(0, _("Saved %.200s."), base_name(path));
+        if (j->resume) pdf_resume(j->resume, j->resume_arg);
+        return 1;
+    }
+
+    if (event == SAVE_ASK) {
+        char q[600];
+        *j = consent_job;
+        s->kind = P_PDF_CONSENT;
+        /* TRANSLATORS: %.300s is the file name; y and N are keys; keep y/N. */
+        snprintf(q, sizeof q, _("Saving the changes will invalidate the digital signatures of %.300s. Save anyway? y/N"),
+                 base_name(doc.path));
+        prompt_open(P_PDF_CONSENT, q, "", 0);
+        return 1;
+    }
+    if (event == SAVE_NAME) {
+        int ready = named_target(s);
+        if (ready <= 0) {
+            if (ready < 0) s->kind = 0;
+            return 0;
+        }
+    }
+    int question = prompt.kind, kind = s->kind;
+    if (event != SAVE_NAME && event != SAVE_WRITE) prompt_close();
+    s->kind = 0;
+    if (kind == P_PDF_CONSENT) consent_job.kind = 0;
+    if (event == SAVE_NO) {
+        if (kind == P_PDF_SAVE_AS || kind == P_PDF_CONSENT || question == P_OVERWRITE) toast(0, _("Not saved."));
+        return 0;
+    }
+    if (j->gen != doc.gen) return 0;
+    if (event == SAVE_DISCARD) {
+        pdf_resume(j->resume, j->resume_arg);
+        return 1;
+    }
+    if (kind == P_IMAGE) {
+        save_image(path);
+        return 1;
+    }
+    if (event == SAVE_CONSENT) j->req.mode = VIEW_PDF_INVALIDATE_SIGNATURES;
+    if (kind == P_PDF_UNSAVED || event == SAVE_WRITE) {
+        if (snprintf(j->req.text, sizeof j->req.text, "%s", doc.path) >= (int)sizeof j->req.text) {
+            /* TRANSLATORS: %.200s is the file path. */
+            toast(1, _("The path %.200s is too long."), doc.path);
+            return 0;
+        }
+    }
+    if (push_job(j, event == SAVE_CONSENT) < 0) return 0;
+    if (j->kind == J_PDF_WRITE) pdf_writes++;
+    if (j->kind == J_EXPORT) toast(0, _("Exporting to %.200s ..."), base_name(path));
+    return 1;
+}
+
 static void edit_open(int what, const char *question, const char *initial, size_t limit, int max, int multiline)
 {
     pdf.ed.what = what;
     prompt_open(P_PDF_TEXT, question, "", 0);
-    prompt.in.limit = limit < sizeof prompt.in.text ? limit : sizeof prompt.in.text - 1;
-    /* What is there already is kept whole (else it is not edited here):
-     * no MaxLen while it is set, then the cursor at its end. */
-    char kept[VIEW_TEXT];
-    str_copy(kept, prompt.in.limit + 1, initial ? initial : "");
-    prompt.in.multiline = 1;
-    line_set(&prompt.in, kept, 0);
-    prompt.in.max = max;
-    prompt.in.multiline = multiline;
-}
-
-/* Typed or pasted, at most MaxLen characters (Okular's
- * QLineEdit::setMaxLength: what goes over is not taken). */
-static void pdf_insert(const char *s, size_t len)
-{
-    if (pdf_editing()) line_insert(&prompt.in, s, len);
+    prompt_edit.max_bytes = limit;
+    /* Preserve existing newlines and over-MaxLen values until the user edits. */
+    prompt_edit.flags |= UI_EDIT_SHIFT_ENTER;
+    line_set(&prompt.in, initial, 0);
+    if (!multiline) prompt_edit.flags &= ~UI_EDIT_SHIFT_ENTER;
+    prompt_edit.max_chars = (size_t)max;
 }
 
 static void edit_commit(void)
@@ -1027,7 +1033,7 @@ static int pdf_draw_bottom(int row)
     fit(question, sizeof question, prompt.question, ncols / 3 > 8 ? ncols / 3 : 8);
     screen_text(1, row, question, LINK, BG);
     int col = 2 + utf_cells(question, 0, strlen(question));
-    if (prompt.in.max) snprintf(counter, sizeof counter, "%d/%d", utf8_count(prompt.in.text), prompt.in.max);
+    if (prompt_edit.max_chars) snprintf(counter, sizeof counter, "%d/%d", utf8_count(prompt.in.text), (int)prompt_edit.max_chars);
     int width = ncols - col - (int)strlen(counter) - 2;
     if (width < 4) width = 4;
     line_draw(&prompt.in, col, row, width, ui.focus == FOCUS_PROMPT, FG, FIELD);
@@ -1039,7 +1045,7 @@ static int pdf_draw_bottom(int row)
 static void edit_key(int key, int mods)
 {
     if (key == '\n') {
-        if ((mods & KEYS_SHIFT) && prompt.in.multiline) pdf_insert("\n", 1);
+        if ((mods & KEYS_SHIFT) && (prompt_edit.flags & UI_EDIT_SHIFT_ENTER)) line_key(&prompt.in, key, mods);
         else edit_commit();
     } else if (key_action(key, mods) == ACT_CANCEL) {
         pdf.ed.what = E_NONE;
@@ -1060,6 +1066,7 @@ static int can_fill(void)
 
 static void field_set(int page, const struct view_field *f, int count, const char *const *values)
 {
+    if (f->truncated) return; /* Never send a value cut short by the renderer. */
     struct job j = annot_job(VIEW_PDF_SET, page, f->object, f->generation);
     size_t at = 0;
     j.req.count = count;
@@ -1137,7 +1144,9 @@ static void choice_menu(int page, const struct view_field *f, int col, int row)
     int count = 0;
     for (int k = 0; k < f->options && count < 64; k++) {
         const struct view_option *o = &pg->option[f->first_option + k];
-        if ((o == chosen) != (o->selected != 0)) v[count++] = o->value;
+        if ((o == chosen) == (o->selected != 0)) continue;
+        if (o->truncated) return; /* Do not resubmit a shortened selected value. */
+        v[count++] = o->value;
     }
     field_set(page, f, count, v);
 }
@@ -1194,8 +1203,8 @@ static void field_cell(int page, const struct view_field *f, int *col, int *row)
 {
     int X0, Y0, X1, Y1;
     screen_box(page, f->x0, f->y0, f->x1, f->y1, &X0, &Y0, &X1, &Y1);
-    *col = clampi(X0 / cw, 0, ncols - 1);
-    *row = clampi((Y1 - top) / ch, 0, nrows - 1);
+    *col = base_clamp(X0 / cw, 0, ncols - 1);
+    *row = base_clamp((Y1 - top) / ch, 0, nrows - 1);
 }
 
 /* Tab and Shift+Tab: the next or previous field, round (Qt's focus chain). */
@@ -1245,11 +1254,7 @@ static int field_key(int key, int mods)
             /* Tabbed into, a line edit has its text selected: typing replaces it. */
             field_activate(page, index, col, row);
             if (pdf_editing()) {
-                prompt.in.text[0] = '\0';
-                prompt.in.cursor = prompt.in.mark = 0;
-                if (typed) {
-                    pdf_insert(typed, strlen(typed));
-                }
+                ui_edit_reset(&prompt.in.edit, typed);
             }
             return 1;
         }
@@ -1264,10 +1269,11 @@ static int field_key(int key, int mods)
         const struct page *pg = &doc.page[page];
         int cur = -1;
         for (int k = 0; k < f->options; k++) if (pg->option[f->first_option + k].selected) cur = k;
-        int next = clampi(cur + (key == K_DOWN ? 1 : -1), 0, f->options - 1);
+        int next = base_clamp(cur + (key == K_DOWN ? 1 : -1), 0, f->options - 1);
         if (f->options && next != cur && can_fill() && !f->truncated) {
-            const char *v[] = { pg->option[f->first_option + next].value };
-            field_set(page, f, 1, v);
+            const struct view_option *option = &pg->option[f->first_option + next];
+            const char *v[] = { option->value };
+            if (!option->truncated) field_set(page, f, 1, v);
         }
         return 1;
     }
@@ -1756,12 +1762,15 @@ static void pdf_action(int a)
     }
     switch (a) {
     case A_SAVE:
-        if (pdf_modified() && !pdf.saving) pdf_write(doc.path, 0, 0);
+        if (pdf_modified() && !pdf_writes) {
+            struct view_save direct = { .job = new_job(J_PDF_WRITE, VIEW_PDF_WRITE) };
+            save_step(&direct, SAVE_WRITE, NULL);
+        }
         break;
     case A_SAVE_AS:
         /* TRANSLATORS: o is the key in the file manager; keep it. */
-        if (!choose_folder(_("Choose the folder to save the document into (o on it)."))) break;
-        prompt_open(P_PDF_SAVE_AS, _("Save As, the file's name:"), base_name(doc.path), 0);
+        save_named(P_PDF_SAVE_AS, 0, _("Choose the folder to save the document into (o on it)."),
+                   _("Save As, the file's name:"), base_name(doc.path));
         break;
     case A_UNDO:
     case A_REDO:
@@ -1861,52 +1870,6 @@ static int pdf_key_doc(int key, int mods)
         return 1;
     }
     if (pdf.forms && pdf.fobject) return field_key(key, mods);
-    return 0;
-}
-
-static int pdf_key_prompt(int key, int mods)
-{
-    int yes = key == 'y' || key == 'Y', act = key_action(key, mods);
-    if (key == K_ACT_HOME) return 0; /* process 1's: every question waits */
-    switch (prompt.kind) {
-    case P_PDF_TEXT:
-        edit_key(key, mods);
-        return 1;
-    case P_PDF_SAVE_AS:
-        if (key == '\n') {
-            if (named_target(P_PDF_SAVE_AS, pdf.save_path, sizeof pdf.save_path, 0)) pdf_write(pdf.save_path, 0, 1);
-        } else if (act == ACT_CANCEL) {
-            prompt_close();
-            toast(0, _("Not saved."));
-        } else return 0;
-        return 1;
-    case P_OVERWRITE:
-        if (prompt.then != P_PDF_SAVE_AS) return 0;
-        prompt_close();
-        if (yes) pdf_write(pdf.save_path, 0, 1);
-        else toast(0, _("Not saved."));
-        return 1;
-    case P_PDF_CONSENT:
-        prompt_close();
-        if (yes) pdf_write(pdf.save_path, 1, pdf.save_as);
-        else {
-            toast(0, _("Not saved."));
-            pdf.resume = 0;
-        }
-        return 1;
-    case P_PDF_UNSAVED:
-        if (key == 's' || key == 'S') {
-            prompt_close();
-            pdf_write(doc.path, 0, 0); /* the action goes on when it is saved */
-        } else if (key == 'd' || key == 'D') {
-            prompt_close();
-            pdf_resume();
-        } else if (act == ACT_CANCEL || key == 'c' || key == 'C') {
-            prompt_close();
-            pdf.resume = 0;
-        }
-        return 1;
-    }
     return 0;
 }
 
@@ -2088,7 +2051,7 @@ static int pdf_draw_sidebar(void)
                     loading ? _("Looking for annotations...") : _("No annotations"), DIM, BG);
         return 1;
     }
-    *sel = clampi(*sel, 0, n - 1);
+    *sel = base_clamp(*sel, 0, n - 1);
     *first = side_follow(*sel, *first, n);
     for (int r = 3, last = side_last(); r <= last && *first + r - 3 < n; r++) {
         int k = *first + r - 3, mark = 0;
@@ -2121,7 +2084,7 @@ static int pdf_key_sidebar(int key, int mods)
                (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD || act == ACT_CANCEL)) {
         ui.focus = FOCUS_DOC;
     }
-    *sel = clampi(*sel, 0, n > 0 ? n - 1 : 0);
+    *sel = base_clamp(*sel, 0, n > 0 ? n - 1 : 0);
     ui.dirty = 1;
     return 1;
 }

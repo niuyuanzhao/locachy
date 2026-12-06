@@ -2,18 +2,8 @@
  * extdisplay's end of the broker's control socket (tools/EXTDISPLAY.md): a SOCK_SEQPACKET
  * channel of ASCII lines, one per message, at most EXTDISPLAY_SETUP_LINE bytes.
  *
- *   extdisplay -> broker   scan | watch | pair NAME [INDEX ADDRESS] | cancel | release
- *   broker -> extdisplay   iface NAME DRIVER CARRIER [INDEX ADDRESS] ... end
- *                   changed, preparing NAME carrier|address|discovery|listener
- *                   lease NAME LINKLOCAL PORT, code GROUPS (after pair)
- *                   error [retry] TEXT (retry: the broker's class for a refusal
- *                         the frontend may repeat on its own)
- *                   paired      with exactly one SCM_RIGHTS stream
- *                   ended REASON
- *
+ * The private records are described in extdisplay-broker-protocol.h.
  * Everything the broker sends is checked; anything else is a broken channel.
- * The pairing code and address stay in this structure only and are wiped
- * when they are no longer shown: never logged, never in argv or environment.
  */
 #ifndef LOCACHY_EXTDISPLAY_SETUP_H
 #define LOCACHY_EXTDISPLAY_SETUP_H
@@ -27,12 +17,19 @@
 #define EXTDISPLAY_SETUP_IFACES EXTDISPLAY_BROKER_SCAN_MAX
 #define EXTDISPLAY_SETUP_NAME 16   /* an interface name with its NUL */
 
+enum extdisplay_setup_command {
+    EXTDISPLAY_SETUP_SNAPSHOT,
+    EXTDISPLAY_SETUP_PAIR,
+    EXTDISPLAY_SETUP_CANCEL,
+    EXTDISPLAY_SETUP_RELEASE,
+};
+
 enum extdisplay_setup_state {
     EXTDISPLAY_SETUP_IDLE,       /* nothing asked */
     EXTDISPLAY_SETUP_SCANNING,   /* scan sent, iface lines coming */
     EXTDISPLAY_SETUP_LIST,       /* candidates known */
-    EXTDISPLAY_SETUP_PAIRING,    /* pair sent, lease and code coming */
-    EXTDISPLAY_SETUP_WAITING,    /* code shown, waiting for the sender */
+    EXTDISPLAY_SETUP_PAIRING,    /* pair sent, ready coming */
+    EXTDISPLAY_SETUP_WAITING,    /* endpoint ready, waiting for the sender */
     EXTDISPLAY_SETUP_PAIRED,     /* the stream arrived */
     EXTDISPLAY_SETUP_CANCELLING, /* cancel sent */
     EXTDISPLAY_SETUP_RELEASING,  /* release sent */
@@ -45,8 +42,8 @@ enum extdisplay_setup_event {
     EXTDISPLAY_SETUP_EV_LIST,    /* the scan is complete */
     EXTDISPLAY_SETUP_EV_CHANGED, /* subscribed candidates changed; rescan when idle */
     EXTDISPLAY_SETUP_EV_PROGRESS,/* carrier/address/discovery preparation changed */
-    EXTDISPLAY_SETUP_EV_CODE,    /* lease and code are there to show */
-    EXTDISPLAY_SETUP_EV_SCAN_ERROR, /* the scan/watch was refused: error[] */
+    EXTDISPLAY_SETUP_EV_READY,   /* the cable endpoint is ready */
+    EXTDISPLAY_SETUP_EV_SCAN_ERROR, /* the snapshot was refused: error[] */
     EXTDISPLAY_SETUP_EV_ERROR,   /* the pair was refused: error[] */
     EXTDISPLAY_SETUP_EV_PAIRED,  /* stream is the plaintext stream, now the caller's */
     EXTDISPLAY_SETUP_EV_ENDED,   /* reason[] */
@@ -56,43 +53,35 @@ enum extdisplay_setup_event {
 struct extdisplay_iface {
     char name[EXTDISPLAY_SETUP_NAME], driver[33];
     int carrier; /* 1 up, 0 down */
-    int ifindex; /* watch snapshots bind a choice to its kernel identity */
-    char address[96]; /* permanent hardware address; empty for a legacy scan */
+    int ifindex; /* bind the choice to its kernel identity */
+    char address[96]; /* permanent hardware address */
 };
 
 struct extdisplay_setup {
     int fd;
     enum extdisplay_setup_state state;
     struct extdisplay_iface ifaces[EXTDISPLAY_SETUP_IFACES];
-    int count, scanned, scanning, watching, watch_pending, changed;
+    int count, scanned, scanning, changed;
     int scan_error; /* clear this diagnostic when a later snapshot succeeds */
     char progress[16]; /* carrier, address, discovery or listener */
     char pairing[EXTDISPLAY_SETUP_NAME];  /* the interface asked for */
-    char linklocal[65], port[8], code[65]; /* shown while waiting; wiped after */
+    char linklocal[65], port[8]; /* diagnostics while waiting; cleared after */
     char reason[24], error[201];
     int error_retry;               /* error[] came with the broker's retry class */
     int stream;                    /* EXTDISPLAY_SETUP_EV_PAIRED: its descriptor */
 };
 
 void extdisplay_setup_init(struct extdisplay_setup *s, int fd);
-/* Request a snapshot, repeating a refused initial watch if needed.
- * Returns 0, or -1 when not allowed in this state or not sent. */
-int extdisplay_setup_scan(struct extdisplay_setup *s);
-/* Subscribe before taking the first snapshot; changes are coalesced until
- * the caller asks for another scan. Does not auto-pair by itself. */
-int extdisplay_setup_watch(struct extdisplay_setup *s);
+/* For PAIR, selected is an index in the current snapshot; otherwise ignored.
+ * Returns -1 if the command is not allowed in this state or was not sent. */
+int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_command command, int selected);
 /* Index of the only candidate, or the only one with carrier, otherwise -1. */
 int extdisplay_setup_automatic(const struct extdisplay_setup *s);
-int extdisplay_setup_pair(struct extdisplay_setup *s, const char *name);
-int extdisplay_setup_cancel(struct extdisplay_setup *s);
-int extdisplay_setup_release(struct extdisplay_setup *s);
 /* One message from the broker, if there is one (non-blocking). */
 enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s);
 /* The same for a line already received, with the descriptors it carried
  * (owned by the call: kept as the stream or closed). For tests. */
 enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, const char *line, const int *fds, int nfds);
-/* Wipes the code and the address. */
-void extdisplay_setup_forget(struct extdisplay_setup *s);
 /* "carrier lost" and the like, for the status line; NULL if unknown. */
 const char *extdisplay_setup_reason_text(const char *reason);
 

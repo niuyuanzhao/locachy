@@ -1,284 +1,557 @@
-/* Bounded subprocess execution with stdout/stderr capture (exec.h). */
+/* Subprocess setup, I/O and lifetime (exec.h). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
-#include <poll.h>
-#include <signal.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "exec.h"
+#include "internal.h"
 
-static long long mono_ms(void)
+static void close_fd(int *fd)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
 }
 
-static void drain_into(int *fd, char *buf, size_t cap, size_t *len)
+static int map_ceiling(const struct base_fd_map *map, size_t n)
 {
-    char sink[512];
+    int floor = 3;
+    if ((n && !map) || n > SIZE_MAX / sizeof(int)) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < n; i++) {
+        if (map[i].dst < 0 || map[i].dst == INT_MAX || map[i].src < BASE_FD_NULL) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (map[i].dst >= floor) floor = map[i].dst + 1;
+        for (size_t j = 0; j < i; j++) {
+            if (map[j].dst == map[i].dst) { errno = EINVAL; return -1; }
+        }
+    }
+    return floor;
+}
+
+static int close_unmapped(const struct base_fd_map *map, size_t n, int from, int protected)
+{
+    if (from < 0) return 0;
+#ifdef SYS_close_range
+    for (unsigned first = (unsigned)from;;) {
+        unsigned next = UINT_MAX;
+        if (protected >= 0 && (unsigned)protected >= first) next = (unsigned)protected;
+        for (size_t i = 0; i < n; i++) {
+            unsigned dst = (unsigned)map[i].dst;
+            if (dst >= first && dst < next) next = dst;
+        }
+        if (next > first && syscall(SYS_close_range, first, next == UINT_MAX ? next : next - 1, 0) < 0) {
+            if (errno != ENOSYS && errno != EINVAL) return -1;
+            break;
+        }
+        if (next == UINT_MAX) return 0;
+        first = next + 1;
+    }
+#endif
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int error = 0, scan = dirfd(d);
     for (;;) {
-        ssize_t r;
-        if (buf && cap > 1 && *len + 1 < cap) {
-            r = read(*fd, buf + *len, cap - 1 - *len);
-        } else {
-            r = read(*fd, sink, sizeof sink);
-        }
-        if (r > 0) {
-            if (buf && cap > 1 && *len + 1 < cap) {
-                *len += (size_t)r;
-                if (*len >= cap) *len = cap - 1;
-                buf[*len] = '\0';
-            }
-            continue;
-        }
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        close(*fd);
-        *fd = -1;
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { error = errno; break; }
+        char *end;
+        long fd = strtol(e->d_name, &end, 10);
+        if (end == e->d_name || *end || fd < from || fd > INT_MAX || fd == scan || fd == protected) continue;
+        size_t i = 0;
+        while (i < n && map[i].dst != fd) i++;
+        if (i == n) close((int)fd);
+    }
+    closedir(d);
+    if (error) { errno = error; return -1; }
+    return 0;
+}
+
+static int prepare_fds(const struct base_fd_map *map, size_t n, int from, int protected)
+{
+    int floor = map_ceiling(map, n);
+    if (floor < 0) return -1;
+    for (size_t i = 0; i < n; i++)
+        if (map[i].src >= 0 && fcntl(map[i].src, F_GETFD) < 0) return -1;
+    /* Open /dev/null only after saving caller descriptors; in a process with
+     * closed stdio it can itself be assigned one of the mapped targets. */
+    int *copies = n ? malloc(n * sizeof *copies) : NULL;
+    if (n && !copies) return -1;
+    size_t saved = 0;
+    int nullfd = -1, rc = -1;
+    for (; saved < n; saved++) {
+        int src = map[saved].src;
+        copies[saved] = src;
+        if (src >= 0 && (copies[saved] = fcntl(src, F_DUPFD_CLOEXEC, floor)) < 0) goto done;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (copies[i] != BASE_FD_NULL) continue;
+        int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (fd < 0) goto done;
+        nullfd = fcntl(fd, F_DUPFD_CLOEXEC, floor);
+        int error = errno;
+        close(fd);
+        errno = error;
+        if (nullfd < 0) goto done;
         break;
     }
+    for (size_t i = 0; i < n; i++) {
+        int src = copies[i] == BASE_FD_NULL ? nullfd : copies[i];
+        if (src >= 0 && dup2(src, map[i].dst) < 0) goto done;
+    }
+    rc = 0;
+done: {
+    int error = errno;
+    if (nullfd >= 0) close(nullfd);
+    while (saved) if (copies[--saved] >= 0) close(copies[saved]);
+    free(copies);
+    if (rc < 0) { errno = error; return -1; }
+    return close_unmapped(map, n, from, protected);
+}
 }
 
-/* Keep the tail of a full buffer (BASE_RUN_TAIL): shift out the oldest bytes. */
-static void drain_tail(int *fd, char *buf, size_t cap, size_t *len)
+int base_child_prepare_fds(const struct base_fd_map *map, size_t count, int close_from)
 {
-    char chunk[512];
-    if (cap < 2) {
-        drain_into(fd, buf, cap, len);
-        return;
+    return prepare_fds(map, count, close_from, -1);
+}
+
+static void child_launch(const struct base_child_spec *s, const struct base_child_setup *old,
+                         pid_t parent, int report, const int pipes[3])
+{
+    struct base_child_sandbox sandbox = s->sandbox ? *s->sandbox : (struct base_child_sandbox){ 0 };
+    if (s->flags & BASE_CHILD_SESSION) sandbox.flags |= BASE_SANDBOX_SESSION;
+    if (s->flags & BASE_CHILD_GROUP) sandbox.flags |= BASE_SANDBOX_GROUP;
+    if (s->mask && sigprocmask(SIG_SETMASK, s->mask, NULL) < 0) goto failed;
+    if (old && old->unblock && sigprocmask(SIG_UNBLOCK, old->unblock, NULL) < 0) goto failed;
+    if (base_child_apply_sandbox(&sandbox, parent) < 0) goto failed;
+    int close_from = s->flags & BASE_CHILD_CLOSE_FDS ? 3 : -1;
+    if (prepare_fds(s->map, s->nmaps, close_from, report) < 0) goto failed;
+    if (pipes && close_from < 0) {
+        for (size_t i = 0; i < 3; i++) {
+            if (pipes[i] < 0) continue;
+            size_t j = 0;
+            while (j < s->nmaps && s->map[j].dst != pipes[i]) j++;
+            if (j == s->nmaps) close(pipes[i]);
+        }
     }
+    if (old && old->env_name && setenv(old->env_name, old->env_value, 1) < 0) goto failed;
+    if (s->entry) {
+        close_fd(&report);
+        _exit(s->entry(s->entry_arg));
+    }
+    const char *path = s->path ? s->path : s->argv[0];
+    if (!s->path && !strchr(path, '/')) {
+        if (s->envp) {
+            /* execvp searches PATH from the selected environment. */
+            extern char **environ;
+            environ = (char **)s->envp;
+        }
+        execvp(path, s->argv);
+    } else if (s->envp) execve(path, s->argv, s->envp);
+    else execv(path, s->argv);
+failed:
+    if (report >= 0) {
+        int error = errno;
+        while (write(report, &error, sizeof error) < 0 && errno == EINTR) { }
+    }
+    _exit(127);
+}
+
+pid_t base_child_spawn(const char *path, char *const argv[], const struct base_child_setup *setup)
+{
+    if (!argv || !argv[0]) { errno = EINVAL; return -1; }
+    struct base_fd_map map[3];
+    struct base_child_spec s = { .path = path, .argv = argv, .map = map };
+    if (setup) {
+        for (int i = 0; i < 3; i++) map[i] = (struct base_fd_map){ setup->fd[i], i };
+        s.nmaps = 3;
+        s.flags = setup->flags & (BASE_CHILD_GROUP | BASE_CHILD_SESSION);
+    }
+    pid_t pid = fork();
+    if (pid == 0) child_launch(&s, setup, 0, -1, NULL);
+    return pid;
+}
+
+static void child_signal(pid_t pid, unsigned flags, int sig)
+{
+    if ((flags & (BASE_CHILD_GROUP | BASE_CHILD_SESSION)) && kill(-pid, sig) == 0) return;
+    /* The fork may not yet have reached setsid/setpgid. */
+    (void)kill(pid, sig);
+}
+
+static int wait_until(pid_t pid, const struct base_deadline *d, int *status)
+{
     for (;;) {
-        ssize_t r = read(*fd, chunk, sizeof chunk);
-        if (r > 0) {
-            size_t n = (size_t)r < sizeof chunk ? (size_t)r : sizeof chunk, keep = cap - 1;
-            if (n >= keep) {
-                memcpy(buf, chunk + (n - keep), keep);
-                *len = keep;
-            } else {
-                if (*len + n > keep) {
-                    size_t drop = *len + n - keep;
-                    memmove(buf, buf + drop, *len - drop);
-                    *len -= drop;
+        pid_t done = waitpid(pid, status, d ? WNOHANG : 0);
+        if (done == pid) return 0;
+        if (done < 0 && errno != EINTR) return -1;
+        if (!d) continue;
+        int left = base_deadline_left_ms(d);
+        if (left <= 0) { if (!left) errno = ETIMEDOUT; return -1; }
+        if (poll(NULL, 0, left < 10 ? left : 10) < 0 && errno != EINTR) return -1;
+    }
+}
+
+int base_child_wait(pid_t pid, int timeout_ms, unsigned flags, int *status)
+{
+    if (pid <= 0) { errno = EINVAL; return -1; }
+    struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
+    int rc = wait_until(pid, timeout_ms > 0 ? &d : NULL, status);
+    if (rc < 0 && errno == ETIMEDOUT) {
+        child_signal(pid, flags, SIGKILL);
+        d.at_ms = base_monotonic_ms() + 500;
+        (void)wait_until(pid, &d, NULL);
+        errno = ETIMEDOUT;
+    }
+    return rc;
+}
+
+enum child_fd { CHILD_IN, CHILD_OUT, CHILD_ERR, CHILD_REPORT };
+/* Preserve base_run_io's historical 127 for failed exec/setup. */
+enum { CHILD_LEGACY_EXIT = 32u };
+
+static int child_pipe(int pipefd[2], int floor)
+{
+    if (pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
+    /* Keep internal pipes clear of every target, including an inherited fd
+     * that was deliberately closed in the parent. */
+    for (int i = 0; i < 2; i++) {
+        if (pipefd[i] >= floor) continue;
+        int fd = fcntl(pipefd[i], F_DUPFD_CLOEXEC, floor);
+        if (fd < 0) return -1;
+        close(pipefd[i]);
+        pipefd[i] = fd;
+    }
+    return 0;
+}
+
+static int wants_sink(const struct base_child_sink *s)
+{
+    return (s->buf && s->cap) || s->feed;
+}
+
+int base_child_start(struct base_child *c, const struct base_child_spec *s)
+{
+    if (!c || !s || (!s->entry && (!s->argv || !s->argv[0])) || (!s->input && s->input_len) ||
+        s->nmaps > SIZE_MAX / sizeof(struct base_fd_map) - 3 || s->grace_ms < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int floor = map_ceiling(s->map, s->nmaps);
+    if (floor < 0) return -1;
+    unsigned stdio = 0;
+    int stdout_src = -1;
+    for (size_t i = 0; i < s->nmaps; i++) {
+        if (s->map[i].src >= 0 && fcntl(s->map[i].src, F_GETFD) < 0) return -1;
+        if (s->map[i].dst < 3) stdio |= 1u << s->map[i].dst;
+        if (s->map[i].dst == STDOUT_FILENO) stdout_src = s->map[i].src;
+    }
+    if (s->sandbox) {
+        const struct base_child_sandbox *b = s->sandbox;
+        if (((b->flags & BASE_SANDBOX_NETNS) && fcntl(b->netns_fd, F_GETFD) < 0) ||
+            ((b->flags & BASE_SANDBOX_CGROUP) && fcntl(b->cgroup_dirfd, F_GETFD) < 0)) return -1;
+    }
+    int wanted[] = { s->input != NULL, wants_sink(&s->out), wants_sink(&s->err), 1 };
+    if (s->flags & BASE_CHILD_MERGE_ERR) {
+        if (wanted[CHILD_ERR] || (stdio & 4)) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    if (stdio & ((unsigned)wanted[CHILD_IN] | (unsigned)wanted[CHILD_OUT] << 1 |
+                 (unsigned)wanted[CHILD_ERR] << 2)) { errno = EINVAL; return -1; }
+    *c = (struct base_child){ .pid = -1, .phase = BC_DONE, .spec = *s,
+                              .fd = { -1, -1, -1, -1 } };
+    if (s->sandbox) {
+        if (s->sandbox->flags & BASE_SANDBOX_GROUP) c->spec.flags |= BASE_CHILD_GROUP;
+        if (s->sandbox->flags & BASE_SANDBOX_SESSION) c->spec.flags |= BASE_CHILD_SESSION;
+    }
+    if (s->deadline) { c->deadline = *s->deadline; c->spec.deadline = &c->deadline; }
+    struct base_fd_map *map = malloc((s->nmaps + 3) * sizeof *map);
+    if (!map) return -1;
+    if (s->nmaps) memcpy(map, s->map, s->nmaps * sizeof *map);
+    size_t nmaps = s->nmaps;
+    int pipes[BASE_CHILD_POLL_MAX][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 }, { -1, -1 } };
+    int report = -1, error = 0;
+    for (int i = 0; i < BASE_CHILD_POLL_MAX; i++) {
+        if (wanted[i] && child_pipe(pipes[i], floor) < 0) { error = errno; break; }
+        if (i == CHILD_REPORT) break;
+        int fd = pipes[i][i != CHILD_IN];
+        if (wanted[i] && fcntl(fd, F_SETFL, 0) < 0) { error = errno; break; }
+        if (i == CHILD_ERR && (s->flags & BASE_CHILD_MERGE_ERR)) {
+            if (wanted[CHILD_OUT]) fd = pipes[CHILD_OUT][1];
+            else if (stdio & 2) fd = stdout_src == BASE_FD_INHERIT ? STDOUT_FILENO : stdout_src;
+            else fd = s->flags & BASE_CHILD_DEFAULT_NULL ? BASE_FD_NULL : STDOUT_FILENO;
+        }
+        if (!(stdio & (1u << i)) && (fd != -1 || (s->flags & BASE_CHILD_DEFAULT_NULL)))
+            map[nmaps++] = (struct base_fd_map){ fd != -1 ? fd : BASE_FD_NULL, i };
+    }
+    if (!error) {
+        report = pipes[CHILD_REPORT][1];
+        pipes[CHILD_REPORT][1] = -1;
+        struct base_child_spec child = *s;
+        child.map = map;
+        child.nmaps = nmaps;
+        pid_t parent = getpid();
+        c->pid = fork();
+        if (c->pid == 0) {
+            for (int i = 0; i < BASE_CHILD_POLL_MAX; i++) close_fd(&pipes[i][i == CHILD_IN]);
+            const int child_pipes[] = { pipes[CHILD_IN][0], pipes[CHILD_OUT][1], pipes[CHILD_ERR][1] };
+            child_launch(&child, NULL, parent, report, child_pipes);
+        }
+        if (c->pid < 0) error = errno;
+    }
+    close_fd(&report);
+    free(map);
+    for (int i = 0; i < BASE_CHILD_POLL_MAX; i++) {
+        int parent_end = i == CHILD_IN;
+        close_fd(&pipes[i][!parent_end]);
+        if (error || (i == CHILD_IN && !s->input_len)) close_fd(&pipes[i][parent_end]);
+        c->fd[i] = pipes[i][parent_end];
+    }
+    if (error) { errno = error; return -1; }
+    c->phase = BC_RUNNING;
+    if (s->out.buf && s->out.cap) ((char *)s->out.buf)[0] = '\0';
+    if (s->err.buf && s->err.cap) ((char *)s->err.buf)[0] = '\0';
+    return 0;
+}
+
+static int drain_output(int *fd, const struct base_child_sink *sink, size_t *used)
+{
+    char chunk[4096];
+    /* Bound work per wakeup so input and deadlines cannot starve. */
+    for (int i = 0; i < 16; i++) {
+        ssize_t n = read(*fd, chunk, sizeof chunk);
+        if (n > 0) {
+            if (sink->feed && sink->feed(chunk, (size_t)n, sink->arg)) { errno = ECANCELED; return -1; }
+            if (!sink->buf || !sink->cap) continue;
+            char *buf = sink->buf;
+            size_t size = (size_t)n, limit = sink->cap - 1, room = limit - *used;
+            const char *src = chunk;
+            if (sink->keep & BASE_RUN_TAIL) {
+                if (size > limit) { src += size - limit; size = limit; }
+                if (size > room) {
+                    size_t drop = size - room;
+                    *used -= drop;
+                    memmove(buf, buf + drop, *used);
                 }
-                memcpy(buf + *len, chunk, n);
-                *len += n;
-            }
-            buf[*len] = '\0';
+            } else if (size > room) size = room;
+            memcpy(buf + *used, src, size);
+            *used += size;
+            buf[*used] = '\0';
             continue;
         }
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        close(*fd);
-        *fd = -1;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) return 0;
+        if (n < 0) return -1;
+        close_fd(fd);
         break;
     }
+    return 0;
+}
+
+ssize_t base_write_no_sigpipe(int fd, const void *buf, size_t n)
+{
+    sigset_t block, old, pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+    int error = pthread_sigmask(SIG_BLOCK, &block, &old);
+    if (error) { errno = error; return -1; }
+    int had_pipe = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+    ssize_t w = write(fd, buf, n > SSIZE_MAX ? SSIZE_MAX : n);
+    error = errno;
+    if (w < 0 && error == EPIPE && !had_pipe) {
+        const struct timespec zero = { 0 };
+        while (sigtimedwait(&block, NULL, &zero) < 0 && errno == EINTR) { }
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = error;
+    return w;
+}
+
+size_t base_child_pollfds(const struct base_child *c, struct pollfd fds[BASE_CHILD_POLL_MAX], int *timeout_ms)
+{
+    size_t n = 0;
+    /* No SIGCHLD handler or pidfd dependency: poll waitpid on platforms where
+     * the caller's signal loop does not provide a child-exit wakeup. */
+    int timeout = c->phase == BC_DONE ? 0 : 20;
+    for (size_t i = 0; i < BASE_CHILD_POLL_MAX; i++) {
+        if (c->fd[i] >= 0) fds[n++] = (struct pollfd){ .fd = c->fd[i],
+                                                       .events = i == CHILD_IN ? POLLOUT : POLLIN };
+    }
+    if (c->phase == BC_RUNNING || c->phase == BC_DRAINING) {
+        if (c->spec.deadline) {
+            int left = base_deadline_left_ms(c->spec.deadline);
+            if (left < timeout) timeout = left < 0 ? 0 : left;
+        }
+    } else if (c->phase != BC_DONE) {
+        struct base_deadline d = { CLOCK_MONOTONIC, c->phase_until };
+        int left = base_deadline_left_ms(&d);
+        if (left < timeout) timeout = left < 0 ? 0 : left;
+    }
+    if (timeout_ms) *timeout_ms = timeout;
+    return n;
+}
+
+static void child_end_io(struct base_child *c)
+{
+    for (size_t i = 0; i < BASE_CHILD_POLL_MAX; i++) close_fd(&c->fd[i]);
+}
+
+void base_child_terminate(struct base_child *c)
+{
+    if (!c || c->pid <= 0 || c->reaped || c->phase == BC_TERM_SENT || c->phase == BC_KILL_SENT) return;
+    close_fd(&c->fd[CHILD_IN]);
+    int grace = c->spec.grace_ms;
+    child_signal(c->pid, c->spec.flags, grace ? SIGTERM : SIGKILL);
+    c->phase = grace ? BC_TERM_SENT : BC_KILL_SENT;
+    c->phase_until = base_monotonic_ms() + (grace ? grace : 500);
+}
+
+int base_child_step(struct base_child *c, const struct pollfd *fds, size_t n)
+{
+    if (!c || (n && !fds)) { errno = EINVAL; return -1; }
+    if (c->phase == BC_DONE) goto done;
+    /* In particular, surface a queued pre-exec errno before checking deadline. */
+    if (c->fd[CHILD_REPORT] >= 0) {
+        int error;
+        ssize_t r;
+        do { r = read(c->fd[CHILD_REPORT], &error, sizeof error); } while (r < 0 && errno == EINTR);
+        if (r >= 0 || errno != EAGAIN) {
+            if (r && !c->error && !(r == (ssize_t)sizeof error && (c->spec.flags & CHILD_LEGACY_EXIT)))
+                c->error = r == (ssize_t)sizeof error ? error : r < 0 ? errno : EIO;
+            close_fd(&c->fd[CHILD_REPORT]);
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!fds[i].revents || fds[i].fd < 0) continue;
+        int slot = 0;
+        while (slot < BASE_CHILD_POLL_MAX && c->fd[slot] != fds[i].fd) slot++;
+        if (slot == CHILD_IN) {
+            const unsigned char *buf = c->spec.input;
+            ssize_t w = base_write_no_sigpipe(c->fd[slot], buf + c->in_off, c->spec.input_len - c->in_off);
+            if (w > 0) {
+                c->in_off += (size_t)w;
+                if (c->in_off == c->spec.input_len) close_fd(&c->fd[slot]);
+            } else if (w < 0 && errno != EINTR && errno != EAGAIN) {
+                if (errno != EPIPE && !c->error) c->error = errno;
+                close_fd(&c->fd[slot]);
+            }
+        } else if (slot == CHILD_OUT || slot == CHILD_ERR) {
+            if (drain_output(&c->fd[slot], slot == CHILD_OUT ? &c->spec.out : &c->spec.err,
+                             slot == CHILD_OUT ? &c->out_len : &c->err_len) < 0) {
+                if (!c->error) c->error = errno;
+                close_fd(&c->fd[slot]);
+            }
+        }
+    }
+    if (c->phase == BC_RUNNING || c->phase == BC_DRAINING) {
+        int left = c->spec.deadline ? base_deadline_left_ms(c->spec.deadline) : 1;
+        if (!c->error && left <= 0) c->error = left == 0 ? ETIMEDOUT : errno;
+        if (c->error) base_child_terminate(c);
+    }
+    int64_t now = base_monotonic_ms();
+    if (c->phase == BC_TERM_SENT && now >= c->phase_until) {
+        child_signal(c->pid, c->spec.flags, SIGKILL);
+        c->phase = BC_KILL_SENT;
+        c->phase_until = now + 500;
+    }
+    /* Keep the child unreaped until the drain is complete: it pins its PID
+     * for group signalling even if a descendant holds an I/O pipe open. */
+    if (c->phase == BC_RUNNING && !(c->spec.flags & CHILD_LEGACY_EXIT)) {
+        siginfo_t info = { 0 };
+        if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+            if (info.si_pid) { c->phase = BC_DRAINING; close_fd(&c->fd[CHILD_IN]); }
+        } else if (errno != EINTR) {
+            c->error = errno;
+            c->reaped = errno == ECHILD;
+            goto finish;
+        }
+    }
+    int pending = 0;
+    for (size_t i = 0; i < BASE_CHILD_POLL_MAX; i++) pending |= c->fd[i] >= 0;
+    if (c->phase != BC_TERM_SENT && (!pending || c->phase == BC_KILL_SENT)) {
+        pid_t pid = waitpid(c->pid, &c->status, WNOHANG);
+        if (pid == c->pid) { c->reaped = 1; goto finish; }
+        if (pid < 0 && errno != EINTR) {
+            if (!c->error) c->error = errno;
+            c->reaped = errno == ECHILD;
+            goto finish;
+        }
+    }
+    if (c->phase != BC_KILL_SENT || now < c->phase_until) return 0;
+    if (!c->error) c->error = ETIMEDOUT;
+finish:
+    child_end_io(c);
+    c->phase = BC_DONE;
+done:
+    if (c->error) { errno = c->error; return -1; }
+    return 1;
+}
+
+void base_child_close(struct base_child *c)
+{
+    if (!c) return;
+    int error = errno;
+    child_end_io(c);
+    if (c->pid > 0 && !c->reaped) {
+        child_signal(c->pid, c->spec.flags, SIGKILL);
+        struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + 500 };
+        c->reaped = wait_until(c->pid, &d, &c->status) == 0 || errno == ECHILD;
+    }
+    c->phase = BC_DONE;
+    errno = error;
+}
+
+int base_child_run(const struct base_child_spec *s)
+{
+    struct base_child c;
+    if (base_child_start(&c, s) < 0) return -1;
+    int rc;
+    do {
+        struct pollfd fds[BASE_CHILD_POLL_MAX];
+        int timeout;
+        size_t n = base_child_pollfds(&c, fds, &timeout);
+        if (poll(fds, n, timeout) < 0) {
+            if (errno != EINTR) { rc = -1; break; }
+            n = 0;
+        }
+        rc = base_child_step(&c, fds, n);
+    } while (rc == 0);
+    base_child_close(&c);
+    if (rc < 0) return -1;
+    if (WIFEXITED(c.status)) return WEXITSTATUS(c.status);
+    if (WIFSIGNALED(c.status)) return 128 + WTERMSIG(c.status);
+    errno = ECHILD;
+    return -1;
 }
 
 int base_run_io(char *const argv[], const void *stdin_data, size_t stdin_len,
                 char *out, size_t out_size, char *err, size_t err_size, int timeout_ms,
                 unsigned flags)
 {
-    if (!argv || !argv[0]) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (out && out_size > 0) out[0] = '\0';
-    int merged = (err && err == out && out_size > 0);
-    if (err && err_size > 0 && !merged) err[0] = '\0';
-
-    int ip[2] = { -1, -1 }, op[2] = { -1, -1 }, ep[2] = { -1, -1 };
-    int want_in = (stdin_data != NULL);
-    int want_out = (out != NULL && out_size > 0);
-    int want_err = (!merged && err != NULL && err_size > 0);
-    if (want_in && pipe2(ip, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
-    if (want_out && pipe2(op, O_CLOEXEC | O_NONBLOCK) < 0) {
-        if (ip[0] >= 0) { close(ip[0]); close(ip[1]); }
-        return -1;
-    }
-    if (want_err && pipe2(ep, O_CLOEXEC | O_NONBLOCK) < 0) {
-        if (ip[0] >= 0) { close(ip[0]); close(ip[1]); }
-        if (op[0] >= 0) { close(op[0]); close(op[1]); }
-        return -1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        int e = errno;
-        if (ip[0] >= 0) { close(ip[0]); close(ip[1]); }
-        if (op[0] >= 0) { close(op[0]); close(op[1]); }
-        if (ep[0] >= 0) { close(ep[0]); close(ep[1]); }
-        errno = e;
-        return -1;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        int nullfd = open("/dev/null", O_RDWR);
-        if (nullfd >= 0) {
-            if (!want_in) dup2(nullfd, STDIN_FILENO);
-            if (!want_out) dup2(nullfd, STDOUT_FILENO);
-            if (!want_err && !merged) dup2(nullfd, STDERR_FILENO);
-            if (nullfd > STDERR_FILENO) close(nullfd);
-        }
-        if (want_in) {
-            int fl = fcntl(ip[0], F_GETFL);
-            if (fl >= 0) fcntl(ip[0], F_SETFL, fl & ~O_NONBLOCK);
-            dup2(ip[0], STDIN_FILENO);
-        }
-        if (want_out) {
-            dup2(op[1], STDOUT_FILENO);
-            if (merged) dup2(op[1], STDERR_FILENO);
-        }
-        if (want_err) dup2(ep[1], STDERR_FILENO);
-        if (strchr(argv[0], '/')) execv(argv[0], argv);
-        else execvp(argv[0], argv);
-        _exit(127);
-    }
-
-    if (ip[0] >= 0) close(ip[0]);
-    if (op[1] >= 0) close(op[1]);
-    if (ep[1] >= 0) close(ep[1]);
-    if (want_in && stdin_len == 0) {
-        close(ip[1]);
-        ip[1] = -1;
-    }
-
-    const unsigned char *ibuf = stdin_data;
-    size_t ioff = 0, olen = 0, elen = 0;
-    /* A child that closes stdin early must not kill us with SIGPIPE. */
-    struct sigaction ignore_pipe = { .sa_handler = SIG_IGN }, saved_pipe;
-    if (want_in) sigaction(SIGPIPE, &ignore_pipe, &saved_pipe);
-    long long deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
-    int timed_out = 0;
-
-    while (ip[1] >= 0 || op[0] >= 0 || ep[0] >= 0) {
-        struct pollfd pfds[3];
-        int nf = 0, ii = -1, oi = -1, ei = -1;
-        if (ip[1] >= 0) { ii = nf; pfds[nf++] = (struct pollfd){ .fd = ip[1], .events = POLLOUT }; }
-        if (op[0] >= 0) { oi = nf; pfds[nf++] = (struct pollfd){ .fd = op[0], .events = POLLIN }; }
-        if (ep[0] >= 0) { ei = nf; pfds[nf++] = (struct pollfd){ .fd = ep[0], .events = POLLIN }; }
-        int wait_ms = -1;
-        if (timeout_ms > 0) {
-            long long rem = deadline - mono_ms();
-            if (rem <= 0) {
-                timed_out = 1;
-                break;
-            }
-            wait_ms = rem > 30000 ? 30000 : (int)rem;
-        }
-        int pr = poll(pfds, (nfds_t)nf, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) {
-            if (timeout_ms > 0 && mono_ms() >= deadline) {
-                timed_out = 1;
-                break;
-            }
-            continue;
-        }
-        if (ii >= 0 && pfds[ii].revents) {
-            if (pfds[ii].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(ip[1]);
-                ip[1] = -1;
-            } else {
-                ssize_t w = write(ip[1], ibuf + ioff, stdin_len - ioff);
-                if (w > 0) {
-                    ioff += (size_t)w;
-                    if (ioff >= stdin_len) { close(ip[1]); ip[1] = -1; }
-                } else if (w < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-                    close(ip[1]);
-                    ip[1] = -1;
-                }
-            }
-        }
-        if (oi >= 0 && pfds[oi].revents) {
-            if (flags & BASE_RUN_TAIL) drain_tail(&op[0], out, out_size, &olen);
-            else drain_into(&op[0], out, out_size, &olen);
-        }
-        if (ei >= 0 && pfds[ei].revents) {
-            if (flags & (BASE_RUN_TAIL | BASE_RUN_ERR_TAIL)) drain_tail(&ep[0], err, err_size, &elen);
-            else drain_into(&ep[0], err, err_size, &elen);
-        }
-    }
-
-    if (ip[1] >= 0) close(ip[1]);
-    if (op[0] >= 0) close(op[0]);
-    if (ep[0] >= 0) close(ep[0]);
-    if (want_in) sigaction(SIGPIPE, &saved_pipe, NULL);
-
-    int status = 0;
-    if (timed_out) {
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        errno = ETIMEDOUT;
-        return -1;
-    }
-
-    for (;;) {
-        pid_t w = waitpid(pid, &status, timeout_ms > 0 ? WNOHANG : 0);
-        if (w == pid) break;
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (timeout_ms > 0 && mono_ms() >= deadline) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            errno = ETIMEDOUT;
-            return -1;
-        }
-        struct timespec sl = { 0, 10 * 1000 * 1000 };
-        nanosleep(&sl, NULL);
-    }
-
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    return -1;
-}
-
-int base_run_capture(char *const argv[], char *out, size_t out_size,
-                     char *err, size_t err_size, int timeout_ms)
-{
-    return base_run_io(argv, NULL, 0, out, out_size, err, err_size, timeout_ms, 0);
-}
-
-int base_run_status(char *const argv[], int timeout_ms)
-{
-    return base_run_capture(argv, NULL, 0, NULL, 0, timeout_ms);
-}
-
-int base_drop_to_user(const char *user, uid_t uid, gid_t gid)
-{
-    uid_t ru, eu, su;
-    gid_t rg, eg, sg;
-    if (uid == 0 || gid == 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (user && user[0]) {
-        if (initgroups(user, gid) < 0) return -1;
-    } else {
-        if (setgroups(0, NULL) < 0) return -1;
-    }
-    if (setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0) return -1;
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
-    if (getresuid(&ru, &eu, &su) < 0 || ru != uid || eu != uid || su != uid ||
-        getresgid(&rg, &eg, &sg) < 0 || rg != gid || eg != gid || sg != gid) {
-        errno = EPERM;
-        return -1;
-    }
-    return 0;
+    struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
+    int merged = err && err == out && out_size;
+    if (out && out_size) out[0] = '\0';
+    if (err && err_size && !merged) err[0] = '\0';
+    const struct base_child_spec s = {
+        .argv = argv, .flags = BASE_CHILD_GROUP | BASE_CHILD_DEFAULT_NULL | CHILD_LEGACY_EXIT |
+                               (merged ? BASE_CHILD_MERGE_ERR : 0),
+        .input = stdin_data, .input_len = stdin_data ? stdin_len : 0,
+        .out = { .buf = out, .cap = out_size, .keep = flags & BASE_RUN_TAIL },
+        .err = { .buf = merged ? NULL : err, .cap = err_size,
+                 .keep = (flags & (BASE_RUN_TAIL | BASE_RUN_ERR_TAIL)) ? BASE_RUN_TAIL : 0 },
+        .deadline = timeout_ms > 0 ? &d : NULL,
+    };
+    return base_child_run(&s);
 }

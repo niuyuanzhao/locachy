@@ -120,28 +120,27 @@ def marker():
 
 
 def apply_pam(values):
-    any_auth = values.get("lock_mode") != "high" and any(values.get(rc) == "1" for _, rc, _, _ in BIOMETRIC_WAYS)
-    duress = values.get("duress_enabled") == "1"
-
-    def transform(original):
-        if original is None:
-            raise RuntimeError("sudo PAM policy is missing")
-        lines = [line for line in original.decode("utf-8").splitlines(keepends=True)
-                 if "pam_locachy_any.so" not in line and "pam_locachy_duress.so" not in line]
-        first = next((i for i, line in enumerate(lines) if re.match(r"\s*auth\s", line)), None)
-        if (any_auth or duress) and first is None:
-            raise RuntimeError("sudo PAM policy has no auth line")
-        insert = []
-        if any_auth:
-            methods = [service for _, rc, service, _ in BIOMETRIC_WAYS if values.get(rc) == "1"]
+    insert = []
+    if values.get("lock_mode") != "high":
+        methods = [service for _, rc, service, _ in BIOMETRIC_WAYS if values.get(rc) == "1"]
+        if methods:
             insert.append("auth\t\tsufficient\tpam_locachy_any.so " + " ".join(methods) + "\n")
-        if duress:
-            insert.append("auth\t\toptional\tpam_locachy_duress.so\n")
-        if insert:
-            lines[first:first] = insert
-        return "".join(lines).encode()
+    if values.get("duress_enabled") == "1":
+        insert.append("auth\t\toptional\tpam_locachy_duress.so\n")
+    helper("locachy_config").transaction(SUDO_PAM, lambda original: transform_pam(original, insert))
 
-    helper("locachy_config").transaction(SUDO_PAM, transform)
+
+def transform_pam(original, insert):
+    if original is None:
+        raise RuntimeError("sudo PAM policy is missing")
+    lines = [line for line in original.decode("utf-8").splitlines(keepends=True)
+             if "pam_locachy_any.so" not in line and "pam_locachy_duress.so" not in line]
+    if insert:
+        first = next((i for i, line in enumerate(lines) if re.match(r"\s*auth\s", line)), None)
+        if first is None:
+            raise RuntimeError("sudo PAM policy has no auth line")
+        lines[first:first] = insert
+    return "".join(lines).encode()
 
 
 def duress_state():
@@ -217,27 +216,28 @@ def apply_policy(kind, value):
         print("Security policy applied")
 
 
+def dispatch(args):
+    jobs = helper("locachy_jobs")
+    if jobs.execution_mode() == "queue":
+        command = [args.action, args.kind, args.value] if args.action == "set" else [args.action]
+        return jobs.submit("security-policy", command)
+    apply_policy(args.kind, args.value)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="action", required=True)
-    change = sub.add_parser("set")
-    change.add_argument("kind", choices=("login-skip", "auto-lock", "lock-mode", "duress", *BIOMETRIC_KINDS))
-    change.add_argument("value", choices=("on", "off", "low", "high"))
-    sub.add_parser("remove-duress")
-    sub.add_parser("refresh")
+    lsys.add_subcommands(parser.add_subparsers(dest="action", required=True), {
+        "set": {"args": (("kind", {"choices": ("login-skip", "auto-lock", "lock-mode", "duress", *BIOMETRIC_KINDS)}),
+                         ("value", {"choices": ("on", "off", "low", "high")}))},
+        **{action: {"defaults": {"kind": action, "value": "off"}} for action in ("remove-duress", "refresh")},
+    })
     args = parser.parse_args(argv)
     if args.action == "set" and args.value not in (("low", "high") if args.kind == "lock-mode" else ("on", "off")):
         parser.error("invalid value for this policy")
     if os.geteuid() != 0:
         parser.error("root is required")
-    def _run(a):
-        jobs = helper("locachy_jobs")
-        command = ["set", a.kind, a.value] if a.action == "set" else [a.action]
-        if jobs.execution_mode() == "queue":
-            return jobs.submit("security-policy", command)
-        apply_policy(a.kind if a.action == "set" else a.action, a.value if a.action == "set" else "off")
-        return 0
-    return lsys.run_cli("locachy-security", _run, args)
+    return lsys.run_cli("locachy-security", dispatch, args)
 
 
 if __name__ == "__main__":

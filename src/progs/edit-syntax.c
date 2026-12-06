@@ -19,7 +19,7 @@
  *
  * Dark mode uses Kate's default Breeze Dark styles. Light mode keeps the
  * same capture categories, using darker inks on the light canvas.
- * syntax_styles separately reports font attributes.
+ * syntax_paint can report font attributes independently of foreground colours.
  *
  * Folding uses the SAME completed tree, never a brace scan. Packaged
  * folds.scm takes precedence over the explicit per-grammar node rules.
@@ -31,16 +31,17 @@
 #endif
 #include <ctype.h>
 #include <dlfcn.h>
+#include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 #include <tree_sitter/api.h>
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
 #include "edit-syntax.h"
+#include "file-io.h"
 #include "theme.h"
 
 /* Larger texts are not highlighted: tree-sitter keeps a tree of all of the
@@ -212,11 +213,6 @@ static void invalidate_folds(struct syntax *s)
 uint64_t syntax_epoch(const struct syntax *s)
 {
     return s ? s->epoch : 0;
-}
-
-int syntax_count(void)
-{
-    return NLANGS;
 }
 
 const char *syntax_name(int lang)
@@ -395,45 +391,14 @@ int syntax_detect(const char *path, const struct buffer *b)
     return -1;
 }
 
-static char *read_file(const char *path, size_t *len)
-{
-    FILE *in = fopen(path, "re");
-    if (!in) {
-        return NULL;
-    }
-    char *s = NULL;
-    size_t size = 0, n = 0;
-    for (;;) {
-        if (n + 4096 > size) {
-            size = size * 2 + 8192;
-            char *bigger = realloc(s, size);
-            if (!bigger) {
-                free(s);
-                fclose(in);
-                return NULL;
-            }
-            s = bigger;
-        }
-        size_t got = fread(s + n, 1, size - n - 1, in);
-        n += got;
-        if (got == 0) {
-            break;
-        }
-    }
-    fclose(in);
-    s[n] = '\0';
-    *len = n;
-    return s;
-}
-
 /* The package's query, else edit's own copy. */
 static char *read_named_query(const char *folder, const char *name, size_t *len, char *from, size_t size)
 {
+    char *s = NULL;
     snprintf(from, size, "%s/%s/%s", PACKAGED_QUERIES, folder, name);
-    char *s = read_file(from, len);
-    if (!s) {
+    if (!g_file_get_contents(from, &s, len, NULL)) {
         snprintf(from, size, "%s/%s/%s", EDIT_QUERIES, folder, name);
-        s = read_file(from, len);
+        g_file_get_contents(from, &s, len, NULL);
     }
     return s;
 }
@@ -594,16 +559,16 @@ static char *read_inherited_query(const char *folder, const char *name, size_t *
         for (char *save, *p = strtok_r(parents, ", ()\t", &save); p; p = strtok_r(NULL, ", ()\t", &save)) {
             size_t pn = 0;
             char *parent = read_inherited_query(p, name, &pn, NULL, 0, depth + 1);
-            char *both = parent ? malloc(pn + *len + 2) : NULL;
+            char *both = parent ? g_try_malloc(pn + *len + 2) : NULL;
             if (both) {
                 memcpy(both, parent, pn);
                 both[pn] = '\n';
                 memcpy(both + pn + 1, source, *len + 1);
-                free(source);
+                g_free(source);
                 source = both;
                 *len += pn + 1;
             }
-            free(parent);
+            g_free(parent);
         }
     }
     return source;
@@ -623,7 +588,7 @@ static int load_query(struct loaded *l, const TSLanguage *language, const char *
     uint32_t offset;
     TSQueryError error;
     l->query = ts_query_new(language, source, (uint32_t)len, &offset, &error);
-    free(source);
+    g_free(source);
     if (!l->query) {
         snprintf(l->why, sizeof l->why, "%.500s: query error %d at byte %u", from, (int)error, offset);
         return -1;
@@ -824,16 +789,9 @@ static const char *read_text(void *payload, uint32_t at, TSPoint point, uint32_t
     return p;
 }
 
-static double now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
-}
-
 static bool parse_progress(TSParseState *state)
 {
-    return now_ms() > *(double *)state->payload; /* true: stop */
+    return base_monotonic() > *(double *)state->payload; /* true: stop */
 }
 
 int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
@@ -856,7 +814,7 @@ int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
     TSInput input = { .payload = &r, .read = read_text, .encoding = TSInputEncodingUTF8 };
     /* With a budget, the parse stops when it is spent, and the next call
      * goes on where it stopped (tree-sitter resumes a cancelled parse). */
-    double deadline = now_ms() + (budget_ms > 0 ? budget_ms : 1e12);
+    double deadline = base_monotonic() + (budget_ms > 0 ? budget_ms / 1000.0 : 1e9);
     TSParseOptions options = { .payload = &deadline, .progress_callback = parse_progress };
     TSTree *tree = ts_parser_parse_with_options(s->parser, s->tree, input, options);
     if (!tree) {
@@ -1052,20 +1010,17 @@ static void query_folds(struct syntax *s, struct buffer *b, struct folding *f)
     ts_query_cursor_delete(cur);
 }
 
+/* Order nested intervals from their start, with the containing range first. */
+static int range_order(size_t a, size_t z, size_t b, size_t y)
+{
+    return a != b ? (a < b ? -1 : 1) : z > y ? -1 : z < y;
+}
+
 static int fold_order(const void *a, const void *b)
 {
     const struct syntax_fold *x = a, *y = b;
-    if (x->start_line != y->start_line) {
-        return x->start_line < y->start_line ? -1 : 1;
-    }
-    /* The UI has one toggle per line: prefer its largest containing range. */
-    if (x->end_line != y->end_line) {
-        return x->end_line > y->end_line ? -1 : 1;
-    }
-    if (x->start_byte != y->start_byte) {
-        return x->start_byte < y->start_byte ? -1 : 1;
-    }
-    return x->end_byte > y->end_byte ? -1 : x->end_byte < y->end_byte;
+    int lines = range_order(x->start_line, x->end_line, y->start_line, y->end_line);
+    return lines ? lines : range_order(x->start_byte, x->end_byte, y->start_byte, y->end_byte);
 }
 
 size_t syntax_folds(struct syntax *s, struct buffer *b, const struct syntax_fold **out)
@@ -1143,13 +1098,8 @@ struct span {
 static int by_place(const void *a, const void *b)
 {
     const struct span *x = a, *y = b;
-    if (x->start != y->start) {
-        return x->start < y->start ? -1 : 1;
-    }
-    if (x->end != y->end) {
-        return x->end > y->end ? -1 : 1;
-    }
-    return x->seq < y->seq ? -1 : x->seq > y->seq;
+    int place = range_order(x->start, x->end, y->start, y->end);
+    return place ? place : x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
 /* The spans of query l over the tree's root in [start, end), node by node
@@ -1322,13 +1272,6 @@ int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t
 void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end, uint32_t *colour)
 {
     syntax_paint(s, b, start, end, colour, NULL);
-}
-
-void syntax_styles(struct syntax *s, struct buffer *b, size_t start, size_t end, uint8_t *styles)
-{
-    if (styles) {
-        syntax_paint(s, b, start, end, NULL, styles);
-    }
 }
 
 const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at)

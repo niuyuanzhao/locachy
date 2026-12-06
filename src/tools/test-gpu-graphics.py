@@ -172,7 +172,7 @@ class GraphicsTest(unittest.TestCase):
                 rc, out, err = self.cli("set-mux", wanted)
                 self.assertEqual((rc, err), (0, ""))
                 self.assertIn("reboot required", out)
-                self.write.assert_called_once_with(self.graphics.current_path("gpu_mux_mode"), raw)
+                self.write.assert_called_once_with(self.graphics.attrs / "gpu_mux_mode" / "current_value", raw)
                 self.write.reset_mock()
                 self.assertEqual(self.mux.read_text(), raw + "\n")
                 self.assertEqual(self.dgpu.read_text(), "0\n")
@@ -246,7 +246,7 @@ class GraphicsTest(unittest.TestCase):
         for wanted, raw in (("off", "1"), ("on", "0")):
             with self.subTest(wanted=wanted):
                 self.assertEqual(self.cli("set-dgpu", wanted), (0, f"dgpu configured as {wanted}\n", ""))
-                self.write.assert_called_once_with(self.graphics.current_path("dgpu_disable"), raw)
+                self.write.assert_called_once_with(self.graphics.attrs / "dgpu_disable" / "current_value", raw)
                 self.write.reset_mock()
                 self.assertEqual(self.mux.read_text(), "1\n")
                 self.assertEqual(self.pending.read_text(), "0\n")

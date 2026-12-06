@@ -11,13 +11,15 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "fractional-scale-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
@@ -25,6 +27,35 @@
 #include "file-io.h"
 #include "wl-client.h"
 #include "wl-xkb.h"
+
+int wl_bind_once(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version,
+                 const struct wl_interface *type, uint32_t max, void *slot, const void *listener, void *data)
+{
+    if (strcmp(iface, type->name)) return 0;
+    void *proxy;
+    memcpy(&proxy, slot, sizeof proxy);
+    if (!proxy) {
+        proxy = wl_registry_bind(r, name, type, version < max ? version : max);
+        if (proxy && listener) wl_proxy_add_listener(proxy, (void (**)(void))listener, data);
+        memcpy(slot, &proxy, sizeof proxy);
+    }
+    return 1;
+}
+
+void *wl_node_listen(void *slot, size_t size, size_t next, int prepend, void *proxy, const void *listener)
+{
+    void *node = calloc(1, size), *old;
+    if (!node) return NULL;
+    if (wl_proxy_add_listener(proxy, (void (**)(void))listener, node) < 0) { free(node); return NULL; }
+    for (;;) {
+        memcpy(&old, slot, sizeof old);
+        if (prepend || !old) break;
+        slot = (char *)old + next;
+    }
+    memcpy((char *)node + next, &old, sizeof old);
+    memcpy(slot, &node, sizeof node);
+    return node;
+}
 
 uint32_t argb_blend(uint32_t dst, uint32_t src)
 {
@@ -35,13 +66,6 @@ uint32_t argb_blend(uint32_t dst, uint32_t src)
         out |= (((src >> s & 255) * a + (dst >> s & 255) * (255 - a) + 127) / 255) << s;
     }
     return out;
-}
-
-int64_t wl_now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 void wl_noop_pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, int32_t value)
@@ -187,22 +211,31 @@ struct wl_buffer *wl_shm_alloc_buffer(struct wl_shm *shm, int w, int h, uint32_t
                                       int auto_release, uint32_t **out_px)
 {
     if (out_px) *out_px = NULL;
-    if (!shm || w < 1 || h < 1) return NULL;
+    if (!shm || w < 1 || h < 1 || (uint64_t)w * h * 4 > INT32_MAX) { errno = EINVAL; return NULL; }
     int stride = w * 4;
     size_t size = (size_t)stride * (size_t)h;
     int fd = base_memfd_sealed(label && label[0] ? label : "locachy-shm", size, NULL);
-    uint32_t *px = fd < 0 ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd < 0) return NULL;
+    uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) {
-        if (fd >= 0) close(fd);
+        int error = errno;
+        close(fd);
+        errno = error;
         return NULL;
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
     struct wl_buffer *buffer = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, stride, format) : NULL;
+    int error = errno;
     if (pool) wl_shm_pool_destroy(pool);
     close(fd);
     if (!buffer || !out_px) munmap(px, size);
-    if (!buffer) return NULL;
-    if (auto_release) wl_buffer_add_listener(buffer, &one_shot_listener, NULL);
+    if (!buffer) { errno = error ? error : ENOMEM; return NULL; }
+    if (auto_release && wl_buffer_add_listener(buffer, &one_shot_listener, NULL) < 0) {
+        wl_buffer_destroy(buffer);
+        if (out_px) munmap(px, size);
+        errno = EIO;
+        return NULL;
+    }
     if (out_px) *out_px = px;
     return buffer;
 }
@@ -211,7 +244,8 @@ static void shm_buf_release(void *data, struct wl_buffer *wl_buffer)
 {
     struct wl_shm_buf *s = data;
     (void)wl_buffer;
-    if (s) s->busy = 0;
+    s->busy = 0;
+    if (s->on_release) s->on_release();
 }
 
 static const struct wl_buffer_listener shm_buf_listener = { .release = shm_buf_release };
@@ -230,51 +264,170 @@ void wl_shm_buf_free_pair(struct wl_shm_buf bufs[2])
     shm_buf_free(&bufs[1]);
 }
 
-struct wl_shm_buf *wl_shm_buf_acquire(struct wl_shm *shm, struct wl_shm_buf bufs[2], int w, int h, uint32_t format,
-                                      const char *label)
+static int shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf *pool, size_t count, int w, int h,
+                            uint32_t format, const char *label, struct wl_shm_buf **out)
 {
-    if (!shm || !bufs || w < 1 || h < 1) return NULL;
+    *out = NULL;
+    if (!shm || !pool || !count || w < 1 || h < 1 || (uint64_t)w * h * 4 > INT32_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
     struct wl_shm_buf *s = NULL;
-    for (int i = 0; i < 2 && !s; i++) {
-        if (!bufs[i].busy && bufs[i].buf && bufs[i].w == w && bufs[i].h == h) s = &bufs[i];
+    for (size_t i = 0; i < count; i++) {
+        struct wl_shm_buf *slot = &pool[i];
+        if (slot->busy || slot->reserved) continue;
+        if (slot->buf && slot->w == w && slot->h == h && slot->format == format) {
+            *out = slot;
+            return 0;
+        }
+        if (!s) s = slot;
     }
-    for (int i = 0; i < 2 && !s; i++) {
-        if (!bufs[i].busy) s = &bufs[i];
-    }
-    if (!s) return NULL;
-    if (s->buf && s->w == w && s->h == h) return s;
-    shm_buf_free(s);
+    if (!s) return 1;
     uint32_t *px;
     struct wl_buffer *buffer = wl_shm_alloc_buffer(shm, w, h, format, label, 0, &px);
-    if (!buffer) return NULL;
-    s->buf = buffer;
-    s->px = px;
-    s->size = (size_t)w * (size_t)h * 4;
-    s->w = w;
-    s->h = h;
-    s->busy = 0;
-    wl_buffer_add_listener(s->buf, &shm_buf_listener, s);
-    return s;
+    if (!buffer) return -1;
+    shm_buf_free(s);
+    *s = (struct wl_shm_buf){ .buf = buffer, .px = px, .size = (size_t)w * h * 4, .w = w, .h = h,
+                             .format = format };
+    if (wl_buffer_add_listener(buffer, &shm_buf_listener, s) < 0) {
+        shm_buf_free(s);
+        errno = EIO;
+        return -1;
+    }
+    *out = s;
+    return 0;
+}
+
+int wl_shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf pair[2], int w, int h, uint32_t format,
+                        const char *label, struct wl_shm_buf **out)
+{
+    if (!out) { errno = EINVAL; return -1; }
+    return shm_pool_acquire(shm, pair, 2, w, h, format, label, out);
+}
+
+static void commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
+                          int lw, int lh, const int damage[4])
+{
+    wl_surface_attach(surf, buf, 0, 0);
+    if (viewport) wp_viewport_set_destination(viewport, lw, lh);
+    wl_surface_damage_buffer(surf, damage[0], damage[1], damage[2], damage[3]);
+    wl_surface_commit(surf);
 }
 
 void wl_surface_commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
                               int lw, int lh, int bw, int bh)
 {
-    wl_surface_attach(surf, buf, 0, 0);
-    if (viewport) wp_viewport_set_destination(viewport, lw, lh);
-    wl_surface_damage_buffer(surf, 0, 0, bw, bh);
-    wl_surface_commit(surf);
+    commit_buffer(surf, viewport, buf, lw, lh, (int[]){ 0, 0, bw, bh });
+}
+
+static void shm_frame_done(void *data, struct wl_callback *cb, uint32_t time)
+{
+    struct wl_shm_frame_pace *pace = data;
+    (void)time;
+    wl_callback_destroy(cb);
+    *pace->pending = NULL;
+    if (pace->ready) pace->ready();
+}
+
+int wl_shm_frame_begin(struct wl_shm_frame *frame, const struct wl_shm_frame_spec *spec,
+                       struct wl_shm_frame_pace *pace)
+{
+    *frame = (struct wl_shm_frame){0};
+    if (!(spec->flags & WL_SHM_FRAME_THROTTLE)) pace = NULL;
+    else if (!pace || !pace->pending) { errno = EINVAL; return -1; }
+    if (!spec->surface || spec->logical_w < 1 || spec->logical_h < 1 ||
+        (spec->pool != NULL) != (spec->pool_count != 0)) { errno = EINVAL; return -1; }
+    if (pace && *pace->pending) return 1;
+    struct wl_shm_buf *slot = NULL;
+    struct wl_buffer *buffer;
+    uint32_t *px;
+    if (spec->pool) {
+        int r = shm_pool_acquire(spec->shm, spec->pool, spec->pool_count, spec->w, spec->h,
+                                 spec->format, spec->label, &slot);
+        if (r) return r;
+        slot->reserved = 1;
+        buffer = slot->buf;
+        px = slot->px;
+    } else {
+        buffer = wl_shm_alloc_buffer(spec->shm, spec->w, spec->h, spec->format, spec->label, 1, &px);
+        if (!buffer) return -1;
+    }
+    *frame = (struct wl_shm_frame){
+        .slot = slot, .buffer = buffer, .px = px, .size = (size_t)spec->w * spec->h * 4,
+        .w = spec->w, .h = spec->h, .surface = spec->surface, .viewport = spec->viewport,
+        .logical_w = spec->logical_w, .logical_h = spec->logical_h, .pace = pace,
+    };
+    return 0;
+}
+
+void wl_shm_frame_end(struct wl_shm_frame *frame, const int damage[4])
+{
+    static const struct wl_callback_listener listener = { .done = shm_frame_done };
+    if (!frame->buffer) return;
+    if (frame->pace) {
+        struct wl_callback *cb = wl_surface_frame(frame->surface);
+        if (cb && wl_callback_add_listener(cb, &listener, frame->pace) < 0) {
+            wl_callback_destroy(cb);
+            cb = NULL;
+            errno = EIO;
+        }
+        if (!cb) say("Wayland: cannot request a frame callback: %s; committing without pacing", strerror(errno));
+        *frame->pace->pending = cb;
+    }
+    if (frame->slot) {
+        frame->slot->reserved = 0;
+        frame->slot->busy = 1;
+    } else {
+        munmap(frame->px, frame->size);
+    }
+    int full[] = { 0, 0, frame->w, frame->h };
+    commit_buffer(frame->surface, frame->viewport, frame->buffer, frame->logical_w, frame->logical_h,
+                  damage ? damage : full);
+    *frame = (struct wl_shm_frame){0};
+}
+
+void wl_shm_frame_abort(struct wl_shm_frame *frame)
+{
+    if (frame->slot) {
+        frame->slot->reserved = 0;
+    } else if (frame->buffer) {
+        wl_buffer_destroy(frame->buffer);
+        munmap(frame->px, frame->size);
+    }
+    *frame = (struct wl_shm_frame){0};
+}
+
+/* Logical hotspot and the matching buffer scale, even for odd image sizes. */
+static int cursor_geometry(const struct wl_cursor_image *image, int scale, int logical,
+                           int viewport, int lazy_surface, int *x, int *y)
+{
+    if (viewport) {
+        *x = (int)((uint64_t)image->hotspot_x * logical / image->width);
+        *y = (int)((uint64_t)image->hotspot_y * logical / image->height);
+        return 1;
+    }
+    /* Windows find the largest divisor; overlays retain their 1x fallback. */
+    while (image->width % scale || image->height % scale) scale = lazy_surface ? scale - 1 : 1;
+    *x = (int)(image->hotspot_x / scale);
+    *y = (int)(image->hotspot_y / scale);
+    return scale;
 }
 
 void wl_cursor_apply(struct wl_cursor_state *st, struct wl_shm *shm, struct wl_pointer *p, uint32_t serial,
                      uint32_t scale120, const char *const *names)
 {
-    if (!st || !st->surface || !shm || !p || !names) return;
-    int scale = (int)((scale120 + 119) / 120);
+    if (!st || !p) return;
+    if (!names) {
+        wl_pointer_set_cursor(p, serial, NULL, 0, 0);
+        return;
+    }
+    if (!shm || (!st->surface && !st->compositor)) return;
+    int scale = (int)(scale120 / 120 + (scale120 % 120 != 0));
     scale = scale < 1 ? 1 : scale > 4 ? 4 : scale;
     const char *env = getenv("XCURSOR_SIZE");
-    int size = env ? atoi(env) : 0;
-    size = (size > 0 && size <= 128 ? size : 24) * scale;
+    int logical = env ? atoi(env) : 0;
+    if (logical < 1 || logical > 128) logical = 24;
+    int size = logical * scale;
     if (!st->theme || st->size != size) {
         if (st->theme) wl_cursor_theme_destroy(st->theme);
         st->theme = wl_cursor_theme_load(getenv("XCURSOR_THEME"), size, shm);
@@ -285,43 +438,79 @@ void wl_cursor_apply(struct wl_cursor_state *st, struct wl_shm *shm, struct wl_p
     for (int i = 0; names[i] && !cursor; i++) cursor = wl_cursor_theme_get_cursor(st->theme, names[i]);
     if (!cursor || !cursor->image_count) return;
     struct wl_cursor_image *image = cursor->images[0];
+    if (!image->width || !image->height) return;
     struct wl_buffer *buffer = wl_cursor_image_get_buffer(image);
     if (!buffer) return;
-    if (image->width % scale || image->height % scale) scale = 1;
+    if (!st->surface) st->surface = wl_compositor_create_surface(st->compositor);
+    if (!st->surface) return;
+    if (st->viewporter && !st->viewport)
+        st->viewport = wp_viewporter_get_viewport(st->viewporter, st->surface);
+    int x, y;
+    scale = cursor_geometry(image, scale, logical, st->viewport != NULL, st->compositor != NULL, &x, &y);
     wl_surface_set_buffer_scale(st->surface, scale);
-    wl_surface_commit_buffer(st->surface, NULL, buffer, 0, 0, (int)image->width, (int)image->height);
-    wl_pointer_set_cursor(p, serial, st->surface, (int32_t)image->hotspot_x / scale,
-                          (int32_t)image->hotspot_y / scale);
+    wl_surface_commit_buffer(st->surface, st->viewport, buffer, logical, logical, (int)image->width, (int)image->height);
+    wl_pointer_set_cursor(p, serial, st->surface, x, y);
 }
 
-void wl_seat_apply_caps(struct wl_seat_devices *dev, struct wl_seat *seat, uint32_t caps)
+int wl_poll_prepare(struct wl_display *display, struct pollfd *slot)
 {
-    if (!dev || !seat) return;
-    if (dev->pointer_listener && (caps & WL_SEAT_CAPABILITY_POINTER) && !dev->pointer) {
+    if (wl_display_prepare_read(display) < 0) return errno == EAGAIN ? 1 : -1;
+    *slot = (struct pollfd){ .fd = wl_display_get_fd(display), .events = POLLIN };
+    if (wl_display_flush(display) < 0) {
+        if (errno == EAGAIN || errno == EINTR) slot->events |= POLLOUT;
+        else return wl_poll_finish(display, 0, -1);
+    }
+    return 0;
+}
+
+int wl_poll_finish(struct wl_display *display, short revents, int poll_result)
+{
+    if (poll_result > 0 && (revents & (POLLIN | POLLHUP | POLLERR))) return wl_display_read_events(display);
+    int error = errno;
+    wl_display_cancel_read(display);
+    if (revents & POLLNVAL) { errno = EBADF; return -1; }
+    errno = error;
+    return poll_result < 0 ? -1 : 0;
+}
+
+static void wl_seat_apply_caps(struct wl_seat_devices *dev, struct wl_seat *seat, uint32_t caps)
+{
+    if (!dev) return;
+    if (seat && dev->pointer_listener && (caps & WL_SEAT_CAPABILITY_POINTER) && !dev->pointer) {
         dev->pointer = wl_seat_get_pointer(seat);
         if (dev->pointer) {
-            wl_pointer_add_listener(dev->pointer, dev->pointer_listener, NULL);
+            wl_pointer_add_listener(dev->pointer, dev->pointer_listener, dev->pointer_data);
             if (dev->on_pointer_made) dev->on_pointer_made(dev->pointer);
         }
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && dev->pointer) {
         if (dev->on_pointer_lost) dev->on_pointer_lost();
-        wl_pointer_destroy(dev->pointer);
+        if (wl_pointer_get_version(dev->pointer) >= WL_POINTER_RELEASE_SINCE_VERSION) wl_pointer_release(dev->pointer);
+        else wl_pointer_destroy(dev->pointer);
         dev->pointer = NULL;
     }
-    if (dev->keyboard_listener && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !dev->keyboard) {
+    if (seat && dev->keyboard_listener && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !dev->keyboard) {
         dev->keyboard = wl_seat_get_keyboard(seat);
         if (dev->keyboard) wl_keyboard_add_listener(dev->keyboard, dev->keyboard_listener, dev->keyboard_data);
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && dev->keyboard) {
-        wl_keyboard_destroy(dev->keyboard);
+        if (dev->on_keyboard_lost) dev->on_keyboard_lost();
+        if (wl_keyboard_get_version(dev->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) wl_keyboard_release(dev->keyboard);
+        else wl_keyboard_destroy(dev->keyboard);
         dev->keyboard = NULL;
     }
-    if (dev->touch_listener && (caps & WL_SEAT_CAPABILITY_TOUCH) && !dev->touch) {
+    if (seat && dev->touch_listener && (caps & WL_SEAT_CAPABILITY_TOUCH) && !dev->touch) {
         dev->touch = wl_seat_get_touch(seat);
         if (dev->touch) wl_touch_add_listener(dev->touch, dev->touch_listener, NULL);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && dev->touch) {
-        wl_touch_destroy(dev->touch);
+        if (dev->on_touch_lost) dev->on_touch_lost();
+        if (wl_touch_get_version(dev->touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(dev->touch);
+        else wl_touch_destroy(dev->touch);
         dev->touch = NULL;
     }
+}
+
+void wl_seat_devices_clear(struct wl_seat_devices *dev)
+{
+    wl_seat_apply_caps(dev, NULL, 0);
 }
 
 static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
@@ -357,7 +546,13 @@ static void kb_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t 
 {
     struct wl_xkb_keyboard *kb = data;
     (void)k; (void)serial; (void)time;
-    if (kb && kb->on_key) kb->on_key(kb->ctx, key, state);
+    struct xkb_state *st = kb && kb->xkb ? kb->xkb->st : NULL;
+    if (!st || !kb->on_key || state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    int mods = wl_xkb_effective_mods(st);
+    char utf8[16] = "";
+    if (kb->text && !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)))
+        xkb_state_key_get_utf8(st, key + 8, utf8, sizeof utf8);
+    kb->on_key(xkb_state_key_get_one_sym(st, key + 8), mods, utf8);
 }
 
 static void kb_modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat,

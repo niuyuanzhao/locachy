@@ -15,7 +15,7 @@
  *      - Exact 1:1 per-pixel conversion with no horizontal chroma shift.
  *
  * Build on Linux:
- *   gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -DCONFIG_EXTDISPLAY_FFMPEG \
+ *   gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE \
  *       -DEXTDISPLAY_DECODE_TEST -ffunction-sections -fdata-sections \
  *       -Isrc/base/include -Isrc/base -Isrc/progs \
  *       $(pkg-config --cflags libavcodec libavutil libswscale json-c) \
@@ -53,7 +53,14 @@ static int mock_fcntl(int fd, int cmd, ...);
 #define open mock_open
 #define read mock_read
 #define fcntl mock_fcntl
+#define monitor_conf(n, o) test_monitor_conf(n, o)
+#define monitor_internal test_monitor_internal
+#define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
 #include "../base/screen.c"
+#include "../base/monitor-modes.c"
+#undef monitor_profiles_select_sysfs
+#undef monitor_internal
+#undef monitor_conf
 #undef ioctl
 #undef mmap
 #undef munmap
@@ -238,9 +245,9 @@ void say(const char *fmt, ...) { (void)fmt; }
 int control_fd(void) { return -1; }
 void control_wait_take(void) { abort(); }
 void base_language_reload(void) {}
-int monitor_profiles_select_sysfs(void) { return 0; }
-int monitor_internal(const char *name) { return strncmp(name, "eDP", 3) == 0; }
-int monitor_conf(const char *name, struct monitor_conf *out)
+int test_monitor_profiles_select_sysfs(void) { return 0; }
+int test_monitor_internal(const char *name) { return strncmp(name, "eDP", 3) == 0; }
+int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     (void)name;
     memset(out, 0, sizeof *out);

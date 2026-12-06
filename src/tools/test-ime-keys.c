@@ -19,9 +19,18 @@
 #include <unistd.h>
 
 static int fixture_access(const char *path, int mode);
+static int fixture_rc_get(const char *key, char *out, size_t size);
 #define access fixture_access
+#define rc_get fixture_rc_get
 #include "../base/ime.c"
+#undef rc_get
 #undef access
+
+static int fixture_rc_get(const char *key, char *out, size_t size)
+{
+    (void)key; (void)out; (void)size;
+    return 0;
+}
 
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 

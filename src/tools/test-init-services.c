@@ -67,7 +67,7 @@ static struct service *find(const char *command)
 static void start_waiting(void)
 {
     for (size_t i = 0; i < nservices; i++) {
-        if (service_due(&services[i], now_ms())) {
+        if (service_due(&services[i], base_monotonic_ms())) {
             service_start(&services[i]);
         }
     }
@@ -192,7 +192,7 @@ static int restart_waits(const char *dir, const char *script, const char *tag)
         usleep(10000);
         reap();
         struct service *s = find(command);
-        if (s && s->pid == 0 && s->restart_at > now_ms()) {
+        if (s && s->pid == 0 && s->restart_at > base_monotonic_ms()) {
             s->restart_at = 0; /* its 5 s are not this test's */
         }
         start_waiting();
@@ -244,9 +244,9 @@ static int sleep_hooks_run(const char *dir)
 {
     char cmd[1400];
     snprintf(hook_dir, sizeof hook_dir, "%s/no-such-hooks", dir);
-    double t0 = now_ms();
+    double t0 = base_monotonic_ms();
     sleep_hooks("pre", "suspend", "suspend"); /* none there: at once */
-    int ok = now_ms() - t0 < 100;
+    int ok = base_monotonic_ms() - t0 < 100;
     snprintf(hook_dir, sizeof hook_dir, "%s/system-sleep", dir);
     assert(mkdir(hook_dir, 0700) == 0);
     snprintf(cmd, sizeof cmd, "printf '%%s %%s %%s\\n' \"$1\" \"$2\" \"$SYSTEMD_SLEEP_ACTION\" >%s/record-10", dir);
@@ -258,9 +258,9 @@ static int sleep_hooks_run(const char *dir)
     hook(".hidden", cmd, 0755);
     snprintf(cmd, sizeof cmd, "touch %s/record-plain", dir);
     hook("40-plain", cmd, 0644);
-    t0 = now_ms();
+    t0 = base_monotonic_ms();
     sleep_hooks("pre", "suspend-then-hibernate", "suspend");
-    double took = now_ms() - t0;
+    double took = base_monotonic_ms() - t0;
     char pre[256] = "";
     const char *record = text_of(dir, "record-10"), *child;
     if (record) snprintf(pre, sizeof pre, "%s", record);
@@ -287,10 +287,10 @@ static int run_hooks_regression(const char *dir)
 
     /* The absent directory is not trusted: it is a clean no-op, not a pass. */
     snprintf(hook_dir, sizeof hook_dir, "%s/absent-hooks-dir", dir);
-    double t0 = now_ms();
+    double t0 = base_monotonic_ms();
     int absent_trusted = shutdown_hook_dir_trusted(hook_dir);
     run_hooks(hook_dir, "trusted", 500, 1, NULL, NULL, NULL);
-    int ok = !absent_trusted && now_ms() - t0 < 100;
+    int ok = !absent_trusted && base_monotonic_ms() - t0 < 100;
 
     /* Trusted hooks: executable regular file no args (assert $# == 0), group-writable/symlink rejected, slow hook bounded with deadline.
      * Trust is checked on every directory from /, so the hooks cannot live
@@ -326,9 +326,9 @@ static int run_hooks_regression(const char *dir)
     snprintf(cmd, sizeof cmd, "sleep 10 & echo $! >%s/trusted-hang; wait", dir);
     hook("40-slow", cmd, 0755);
 
-    t0 = now_ms();
+    t0 = base_monotonic_ms();
     run_hooks(hook_dir, "trusted", 300, 1, NULL, NULL, NULL);
-    double took = now_ms() - t0;
+    double took = base_monotonic_ms() - t0;
 
     const char *child = text_of(dir, "trusted-hang");
     pid_t hung = child ? (pid_t)atoi(child) : 0;
@@ -438,14 +438,14 @@ int main(int argc, char **argv)
         usleep(10000);
         reap();
     }
-    assert(first_pid > 0 && last->pid == 0 && last->restart_at > now_ms());
+    assert(first_pid > 0 && last->pid == 0 && last->restart_at > base_monotonic_ms());
     last->restart_at = 0;
     start_waiting();
     for (int i = 0; last->pid != 0 && i < 100; i++) {
         usleep(10000);
         reap();
     }
-    assert(last->pid == 0 && last->restart_at > now_ms());
+    assert(last->pid == 0 && last->restart_at > base_monotonic_ms());
     struct service *old = services;
     assert(unlink(RC_CONF) == 0); /* rc.conf gone: it cannot be read */
     read_settings();
@@ -489,7 +489,7 @@ int main(int argc, char **argv)
         usleep(10000);
         reap();
     }
-    assert(find("sleep 104")->pid == 0 && find("sleep 104")->restart_at > now_ms());
+    assert(find("sleep 104")->pid == 0 && find("sleep 104")->restart_at > base_monotonic_ms());
     use_rc(c);
     read_settings();
     assert(nservices == 0 && services == NULL);

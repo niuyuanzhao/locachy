@@ -26,6 +26,7 @@ import time
 sys.dont_write_bytecode = True
 import locachy_config  # noqa: E402 (after the bytecode switch: nothing cached in the library)
 import locachy_network  # noqa: E402
+import locachy_storage  # noqa: E402
 import locachy_sys  # noqa: E402
 
 RCLONE = "/usr/bin/rclone"
@@ -80,19 +81,12 @@ def safe_name(name):
         and not any(ord(c) < 32 or ord(c) == 127 or c in "/\\:" for c in name)
 
 
-def unescape_mount(value):
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
-
-
 def mounts():
-    rows = {}
-    with open("/proc/self/mountinfo", encoding="utf-8") as f:
-        for line in f:
-            before, sep, after = line.partition(" - ")
-            a, b = before.split(), after.split()
-            if sep and len(a) >= 6 and len(b) >= 2:
-                rows[unescape_mount(a[4])] = (b[0], unescape_mount(b[1]))
-    return rows
+    try:
+        return {e["mountpoint"]: (e["fstype"], e["source"])
+                for e in locachy_storage.mountinfo_entries("/proc/self/mountinfo")}
+    except locachy_storage.StorageError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def ensure_fuse_conf(path=None):
@@ -349,13 +343,9 @@ class Service:
 
     def write_status(self):
         rows = [public_row(r) for r in sorted(self.remotes.values(), key=lambda r: r.name)]
-        temporary = STATUS.with_suffix(".new")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o644)
-            for row in rows:
-                f.write("\t".join(str(row[k]) for k in ("name", "path", "state", "last_success", "reason")) + "\n")
-        os.replace(temporary, STATUS)
+        text = "".join("\t".join(str(row[k]) for k in ("name", "path", "state", "last_success", "reason")) + "\n"
+                       for row in rows)
+        locachy_config.atomic_write_bytes(STATUS, text.encode("utf-8"), 0o644, dir_fsync=False)
 
     def notify(self, remote):
         if remote.state == "ready":
@@ -395,12 +385,10 @@ class Service:
         lockfd = os.open(RUNTIME / "service.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         self.lock = os.fdopen(lockfd, "w")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # root's, as the drives service keeps it: a folder the user owned could
-        # be swapped for a link under a mount (udisks2 mounts only below one of root's).
-        make_directory(self.drives, 0, 0, 0o755)
-        if str(self.drives) not in mounts():
-            run(["mount", "--bind", str(self.drives), str(self.drives)])
-        run(["mount", "--make-shared", str(self.drives)])
+        try:
+            locachy_storage.ensure_drives_top(top=self.drives)
+        except (OSError, locachy_storage.StorageError) as exc:
+            raise CloudError(f"cannot prepare Drives mount: {exc}") from exc
         ensure_fuse_conf()
         CONTROL.unlink(missing_ok=True)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)

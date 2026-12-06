@@ -225,6 +225,13 @@ int key_poll_timeout(int fd, int ms)
     return key;
 }
 
+int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
+{
+    (void)extra;
+    (void)count;
+    return key_poll_timeout(-1, timeout_ms);
+}
+
 int key_get(void)
 {
     return key_poll_timeout(-1, -1);
@@ -340,7 +347,7 @@ static const char fake_install[] =
     "echo 'Root: /dev/sda3 at /run/locachy-install-target'\n"
     "echo 'Ranking the mirrors (reflector, rate-mirrors)...'\n"
     "echo '== x86-64-v2: build mounted target'\n"
-    "echo '(1/3) downloading a-1'; echo '(1/3) installing a'; echo '(3/3) installing c'\n"
+    "printf '(1/3) downloading a-1\\r(1/3) installing a\\r(3/3) installing c\\n'\n"
     "if [ -e \"$d/install-fail\" ]; then echo 'locachy-install: Target build failed; see the log' >&2; exit 1; fi\n"
     "echo '== sources and package helpers'; echo '== our part: make.sh'\n"
     "echo 'make-root: target built and verified'\n"
@@ -365,8 +372,11 @@ static void run(const char *what)
     described = 0;
     mode = M_START;
     job = 0;
-    step = scroll = log_from = log_all = 0;
-    in_page = 1;
+    step = log_all = 0;
+    log_follow = 1;
+    out_pane.top = 0;
+    memset(&app, 0, sizeof app);
+    app.focus = UI_FOCUS_LIST;
     notice[0] = '\0';
     unsetenv("LOCACHY_LANG");
     setenv("LOCACHY_INSTALLER_INPUT_HASH", "fixture", 1); /* this binary already matches the refreshed one */
@@ -416,27 +426,27 @@ static void test_session_handoff(void)
     assert(load_description() == 0);
     memset(&c, 0, sizeof c);
     set_defaults();
-    copy(c.password, sizeof c.password, "fixture-user-secret");
-    copy(c.passphrase, sizeof c.passphrase, "fixture-disk-secret");
-    copy(c.disk, sizeof c.disk, "/dev/sda");
+    base_copy_z(c.password, sizeof c.password, "fixture-user-secret");
+    base_copy_z(c.passphrase, sizeof c.passphrase, "fixture-disk-secret");
+    base_copy_z(c.disk, sizeof c.disk, "/dev/sda");
     c.nextra = 2;
-    copy(c.extra[0].disk, sizeof c.extra[0].disk, "/dev/nvme1n1");
-    copy(c.extra[0].part, sizeof c.extra[0].part, "/dev/nvme1n1p1");
-    copy(c.extra[0].name, sizeof c.extra[0].name, "archive");
+    base_copy_z(c.extra[0].disk, sizeof c.extra[0].disk, "/dev/nvme1n1");
+    base_copy_z(c.extra[0].part, sizeof c.extra[0].part, "/dev/nvme1n1p1");
+    base_copy_z(c.extra[0].name, sizeof c.extra[0].name, "archive");
     c.extra[0].action = EXTRA_ATTACH;
-    c.extra[0].role = role_index("data");
+    c.extra[0].role = vocab_index(&storage_roles, "data");
     c.extra[0].encrypt = VENC_NONE;
-    copy(c.extra[1].disk, sizeof c.extra[1].disk, "/dev/nvme2n1");
-    copy(c.extra[1].name, sizeof c.extra[1].name, "data");
+    base_copy_z(c.extra[1].disk, sizeof c.extra[1].disk, "/dev/nvme2n1");
+    base_copy_z(c.extra[1].name, sizeof c.extra[1].name, "data");
     c.extra[1].action = EXTRA_FMT_BTRFS;
-    c.extra[1].role = role_index("shared");
+    c.extra[1].role = vocab_index(&storage_roles, "shared");
     c.extra[1].encrypt = VENC_LUKS;
     c.extra[1].compute_storage = 1;
-    copy(c.array_name, sizeof c.array_name, "fastpool");
-    c.array_raid = raid_index("raid0");
-    c.array_role = role_index("compute");
+    base_copy_z(c.array_name, sizeof c.array_name, "fastpool");
+    c.array_raid = vocab_index(&storage_raids, "raid0");
+    c.array_role = vocab_index(&storage_roles, "compute");
     c.array_encrypt = VENC_NONE;
-    copy(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/sda");
+    base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/sda");
     c.winmaint_gib = 64;
     c.lang = ui_lang = 1;
     recovered_installation = 1;
@@ -460,13 +470,13 @@ static void test_session_handoff(void)
         struct json_object *bad = json_tokener_parse(text);
         if (test == 0) json_object_object_del(bad, "disk_mode");
         if (test == 1) json_object_object_add(bad, "encrypt", json_object_new_string("2"));
-        if (test == 2) json_object_array_add(jget(bad, "modules"), json_object_new_string("removed-module"));
+        if (test == 2) json_object_array_add(jobj_get(bad, "modules"), json_object_new_string("removed-module"));
         if (test == 3) json_object_object_add(bad, "password", json_object_new_string_len(text, 300));
         if (test == 4) json_object_object_add(bad, "action", json_object_new_string("other"));
         if (test == 6) json_object_object_add(bad, "array_raid_name", json_object_new_string("raid99"));
         if (test == 7) json_object_object_add(bad, "winmaint_gib", json_object_new_int(5));
         fd = fixture_session(bad, test != 5);
-        copy(action, sizeof action, "unchanged");
+        base_copy_z(action, sizeof action, "unchanged");
         assert(restore_session(fd, action, sizeof action) == -1);
         assert(!memcmp(&c, &expected, sizeof c) && !strcmp(action, "unchanged") && ui_lang == 1 && recovered_installation);
         assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
@@ -685,12 +695,12 @@ static void test_multi_disk_storage_and_winmaint(void)
      *     1 GiB + tail + 4 MiB (ignoring old partitions), rejected when undersized;
      * (e) empty c.disk at defaults. */
     char why[256];
-    c.array_raid = raid_index("raid10");
+    c.array_raid = vocab_index(&storage_raids, "raid10");
     assert(problem(S_DISK, why, sizeof why) && strstr(why, "at least 4 disks"));
-    c.array_raid = raid_index("raid1");
+    c.array_raid = vocab_index(&storage_raids, "raid1");
     assert(!problem(S_DISK, why, sizeof why));
     /* Maintenance Windows on a secondary disk with free tail space (nvme1n1: 500.5 GiB used of 1000 GiB). */
-    copy(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme1n1");
+    base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme1n1");
     c.winmaint_gib = 48;
     assert(!problem(S_DISK, why, sizeof why));
     {
@@ -698,7 +708,7 @@ static void test_multi_disk_storage_and_winmaint(void)
          * appends there): 220 GiB unallocated in all but 20 GiB at the end is refused; exactly
          * C: + 256 MiB there is enough, a sector less is not. */
         c.disk_mode = WHOLE;
-        copy(c.disk, sizeof c.disk, "/dev/nvme0n1");
+        base_copy_z(c.disk, sizeof c.disk, "/dev/nvme0n1");
         struct disk *w = &disks[disk_index("/dev/nvme1n1")], saved = *w;
         w->free_tail = 20LL << 30;
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "unallocated after its last partition"));
@@ -709,7 +719,7 @@ static void test_multi_disk_storage_and_winmaint(void)
         w->free_tail = -1;
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "cannot be measured"));
         *w = saved;
-        copy(w->pttype, sizeof w->pttype, "dos");
+        base_copy_z(w->pttype, sizeof w->pttype, "dos");
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "has a partition table of type MBR (dos); Maintenance Windows needs GPT"));
         *w = saved;
         w->log_sec = 4096;
@@ -720,7 +730,7 @@ static void test_multi_disk_storage_and_winmaint(void)
         *w = saved;
         w->nparts = 0;
         w->pttype[0] = '\0';
-        copy(w->fstype, sizeof w->fstype, "ext4");
+        base_copy_z(w->fstype, sizeof w->fstype, "ext4");
         w->free_tail = -1;
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "has a whole-disk filesystem (ext4); Maintenance Windows would overwrite it"));
         *w = saved;
@@ -741,8 +751,8 @@ static void test_multi_disk_storage_and_winmaint(void)
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "installing here would erase them"));
         s->winmaint = 0;
         c.disk_mode = PARTS;
-        copy(c.esp, sizeof c.esp, "/dev/nvme1n1p2");
-        copy(c.root, sizeof c.root, "/dev/nvme1n1p1");
+        base_copy_z(c.esp, sizeof c.esp, "/dev/nvme1n1p2");
+        base_copy_z(c.root, sizeof c.root, "/dev/nvme1n1p1");
         w->parts[1].winmaint = 1;
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "/dev/nvme1n1p2 is a Maintenance Windows partition"));
         w->parts[1].winmaint = 0;
@@ -757,7 +767,7 @@ static void test_multi_disk_storage_and_winmaint(void)
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "is too small"));
         s->size = least;
         assert(!problem(S_DISK, why, sizeof why));
-        copy(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme0n1");
+        base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme0n1");
         assert(disk_needs() == least + (48LL << 30) + (256LL << 20));
         assert(problem(S_DISK, why, sizeof why) && strstr(why, "is too small"));
         s->size = size;
@@ -765,19 +775,19 @@ static void test_multi_disk_storage_and_winmaint(void)
     }
     c.winmaint_disk[0] = '\0';
     c.winmaint_gib = 48;
-    copy(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme2n1");
+    base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme2n1");
     assert(problem(S_DISK, why, sizeof why) && strstr(why, "cannot host both Maintenance Windows and a Btrfs array"));
     c.winmaint_disk[0] = '\0';
 
     /* Formatted secondary disk + Maintenance Windows on /dev/nvme1n1 (1000 GiB with 500.5 GiB old partitions). */
     int ei = c.nextra++;
     memset(&c.extra[ei], 0, sizeof c.extra[ei]);
-    copy(c.extra[ei].disk, sizeof c.extra[ei].disk, "/dev/nvme1n1");
-    copy(c.extra[ei].name, sizeof c.extra[ei].name, "data");
+    base_copy_z(c.extra[ei].disk, sizeof c.extra[ei].disk, "/dev/nvme1n1");
+    base_copy_z(c.extra[ei].name, sizeof c.extra[ei].name, "data");
     c.extra[ei].action = EXTRA_FMT_EXT4;
-    c.extra[ei].role = role_index("shared");
+    c.extra[ei].role = vocab_index(&storage_roles, "shared");
     c.extra[ei].encrypt = VENC_AUTO;
-    copy(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme1n1");
+    base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/nvme1n1");
     c.winmaint_gib = 48;
     assert(!problem(S_DISK, why, sizeof why));
     /* Old partitions on nvme1n1 are wiped by format, so 900 GiB C: fits on the 1000 GiB disk. */
@@ -812,7 +822,7 @@ static void test_multi_disk_storage_and_winmaint(void)
     c.winmaint_disk[0] = '\0';
 
     act(R_DISK + 2, '\n'); /* switch primary to /dev/nvme2n1 -> clears its array membership */
-    assert(extra_for_disk("/dev/nvme2n1") < 0);
+    assert(FIND(c.extra, c.nextra, "/dev/nvme2n1") < 0);
     assert(problem(S_DISK, why, sizeof why) && strstr(why, "at least 2 disks"));
     memset(&c, 0, sizeof c);
     set_defaults();
@@ -911,9 +921,10 @@ int main(int argc, char **argv)
     k(K_CLOSE);
     run("start: the window's close leaves");
     assert(left == 1);
-    /* The button sends Ctrl+Q itself (its modifier with it): it leaves. */
+    /* The button sends Ctrl+Q itself: it leaves (ui_app footer is on row ROWS - 1;
+     * buttons are [Enter: choose] (cols 1..15), [F1: help] (cols 17..26), [Ctrl+Q: quit] (cols 28..41)). */
     left = 0;
-    ptr(30, ROWS - 2, BTN_LEFT, 1, 1);
+    ptr(30, ROWS - 1, BTN_LEFT, 1, 1);
     run("start: a click on [Ctrl+Q: quit] leaves");
     assert(left == 1);
     /* On the steps it asks (the choices would be lost): n stays, and so do
@@ -928,7 +939,7 @@ int main(int argc, char **argv)
      * the steps to the start. */
     k('\n'); k(KEY('\t', KEYS_SHIFT));
     run("steps: Shift+Tab to the steps");
-    assert(mode == M_STEPS && !in_page);
+    assert(mode == M_STEPS && app.focus != UI_FOCUS_LIST);
     k('\n'); k(KEY('\t', KEYS_SHIFT)); k(KEY('\t', KEYS_SHIFT)); k(KEY('\t', KEYS_SHIFT)); k('q');
     run("steps: Shift+Tab back and forth, q to the start");
     assert(mode == M_START);
@@ -1081,6 +1092,7 @@ int main(int argc, char **argv)
     k(KEY('a' & 0x1F, KEYS_CTRL)); k(SNAP); k(KEY('c' & 0x1F, KEYS_CTRL));
     run("done: the output's F1; Ctrl+A, then Ctrl+C copies all of the output");
     assert(mode == M_DONE && snapped("LOCachy is installed"));
+    assert(pkg_fetched == 1 && pkg_done == 3 && pkg_total == 3);
     assert(snapped("Copy the whole output") && snapped("Reboot (asks first)") && !snapped("The step before or after"));
     assert(snapped("The whole output is selected: Ctrl+C copies it.") && snapped("Ctrl+A, Ctrl+C: copy all"));
     assert(snapped("[Ctrl+Q: quit]"));

@@ -35,6 +35,7 @@ PREFIX = r'''
 #ifdef __linux__
 #include <sys/sysmacros.h>
 #endif
+#include "exec.h"
 static char luks_root_dev[64], luks_swap_dev[64], resume_dev[16];
 static const char *cryptsetup_path;
 static int root_open, swap_open, resume_image, luks_only, luks_passphrase_entered;
@@ -106,17 +107,14 @@ static void duress_wipe(void) {
 }
 /* The boot policy's lock_mode, as init's high_mode reads it. */
 static int high_mode(void) { return high; }
-/* has_tpm_token really forks and reads this metadata through its pipe. It
- * cannot authorize the cryptsetup fixture, whose root token result is independent. */
-static int fixture_execl(const char *path, const char *arg, ...) {
-    (void)path; (void)arg;
-    size_t size = strlen(metadata);
-    ssize_t n = write(STDOUT_FILENO, metadata, size);
-    _exit(n == (ssize_t)size ? 0 : 1);
+/* has_tpm_token reads this metadata via base_child_run. It cannot authorize
+ * the cryptsetup fixture, whose root token result is independent. */
+int base_child_run(const struct base_child_spec *s) {
+    if (s->out.buf && s->out.cap) snprintf(s->out.buf, s->out.cap, "%s", metadata ? metadata : "");
+    return 0;
 }
 #define access fixture_access
 #define mkdir fixture_mkdir
-#define execl fixture_execl
 #define stat(dev, st) fixture_stat(dev, st)
 '''
 
@@ -216,12 +214,19 @@ int main(void) {
 
 CRYPTSETUP_PREFIX = r'''
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "exec.h"
+#define SPAWN_SESSION BASE_CHILD_SESSION
+#define SPAWN_LOG 4u
+#define SPAWN_QUIET 8u
+void say(const char *fmt, ...) { (void)fmt; }
 static int mapper_nodes;
 static void ensure_mapper_nodes(const char *mapper) {
     assert(!strcmp(mapper, "locachy-crypt") || !strcmp(mapper, "locachy-swap-crypt"));
@@ -295,17 +300,27 @@ int main(int argc, char **argv) {
 source = (SOURCE / "init/init.c").read_text()
 functions = ["static int has_tpm_token(", "static void unlock_with_passphrase(",
              "static const char *unlock_with_tpm(", "static void unlock_luks(", "static int check_resume_dev("]
+inc = [f"-I{SOURCE / 'base/include'}", f"-I{SOURCE / 'base'}"]
+base_lib = os.environ.get("LOCACHY_BASE_LIB")
+if base_lib and (Path(base_lib) / "liblocachy.a").is_file():
+    cmd_link = ["-flto=auto", "-Wl,--gc-sections", str(Path(base_lib) / "liblocachy.a"), "-lm"]
+else:
+    cmd_link = [str(SOURCE / "base/exec.c"), str(SOURCE / "base/sandbox.c"), str(SOURCE / "base/time.c"), "-lm"]
 with tempfile.TemporaryDirectory(prefix="init-unlock-", dir=SCRATCH) as tmp:
     root = Path(tmp)
     c = root / "test.c"
     c.write_text(PREFIX + "\n".join(function(source, name) for name in functions) + SUFFIX)
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(root / "test")],
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE", *inc,
+                    str(c), "-o", str(root / "test")],
                    check=True, timeout=60)
     subprocess.run([str(root / "test")], check=True, timeout=30)
     command_c = root / "cryptsetup-command.c"
-    command_c.write_text(CRYPTSETUP_PREFIX + function(source, "static int run_cryptsetup(") + CRYPTSETUP_SUFFIX)
+    cmd_funcs = ["static int helper_output(", "static int run(", "static int run_cryptsetup("]
+    command_c.write_text(CRYPTSETUP_PREFIX + "\n".join(function(source, name) for name in cmd_funcs) + CRYPTSETUP_SUFFIX)
     executable = root / "cryptsetup-command"
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(command_c), "-o", str(executable)],
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE",
+                    "-ffunction-sections", "-fdata-sections", *inc,
+                    str(command_c), *cmd_link, "-o", str(executable)],
                    check=True, timeout=60)
     subprocess.run([str(executable)], env=dict(os.environ, FIXTURE_LOG=str(root / "cryptsetup-argv.log")),
                    check=True, timeout=30)

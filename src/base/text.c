@@ -1,24 +1,54 @@
 /* Text (base.h): UTF-8, natural order, case-insensitive search, URL schemes,
  * human-readable sizes and TSV splitting. */
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include "base.h"
+#include "internal.h"
 
-uint32_t base_utf8_decode(const unsigned char **p, const unsigned char *end)
+uint32_t base_utf8_next(const unsigned char **p, const unsigned char *end, enum base_utf8_policy policy)
 {
+    static const uint32_t minimum[] = { 0, 0x80, 0x800, 0x10000 };
+    uint32_t bad = policy == BASE_UTF8_STRICT ? 0xFFFD : '?';
+    if (*p >= end) return bad;
     unsigned char b = *(*p)++;
     if (b < 0x80) return b;
     int n = (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-    if (n == 0 || end - *p < n) return '?';
+    if (!n || end - *p < n) return bad;
     uint32_t cp = b & (0x3Fu >> n);
     for (int i = 0; i < n; i++) {
-        if (((*p)[i] & 0xC0) != 0x80) return '?';
+        if (((*p)[i] & 0xC0) != 0x80) return bad;
         cp = (cp << 6) | ((*p)[i] & 0x3F);
     }
+    if (policy == BASE_UTF8_STRICT && (cp < minimum[n] || cp > 0x10FFFF ||
+                                      (cp >= 0xD800 && cp <= 0xDFFF))) return bad;
     *p += n;
     return cp;
+}
+
+uint32_t base_utf8_decode(const unsigned char **p, const unsigned char *end)
+{
+    return base_utf8_next(p, end, BASE_UTF8_TOLERANT);
+}
+
+int base_utf8_measure(const char *text, enum base_utf8_policy policy, int (*width)(uint32_t))
+{
+    if (!text) return 0;
+    const unsigned char *p = (const unsigned char *)text, *end = p + strlen(text);
+    int cells = 0;
+    while (p < end) {
+        int n = width(base_utf8_next(&p, end, policy));
+        if (cells > INT_MAX - n) return INT_MAX;
+        cells += n;
+    }
+    return cells;
+}
+
+int base_utf8_cells(const char *text, enum base_utf8_policy policy)
+{
+    return base_utf8_measure(text, policy, base_unicode_char_cells);
 }
 
 int base_utf8_encode(uint32_t cp, char *out)
@@ -66,6 +96,13 @@ const char *str_find_ci(const char *haystack, const char *needle)
         if (j == nlen) return h;
     }
     return NULL;
+}
+
+const char *base_label_lookup(const struct base_label *table, size_t n, const char *key, const char *fallback)
+{
+    for (size_t i = 0; key && i < n; i++)
+        if (!strcmp(key, table[i].key)) return table[i].label;
+    return fallback;
 }
 
 int url_has_scheme(const char *s)
@@ -129,4 +166,68 @@ int base_split_tsv(char *line, char **out, int max)
         p = tab + 1;
     }
     return n;
+}
+
+int base_tsv_next(char **cursor, char **fields, int cap)
+{
+    if (!cursor || !*cursor || !**cursor || !fields || cap <= 0) return 0;
+    char *line = *cursor, *nl = strchr(line, '\n');
+    *cursor = nl ? nl + 1 : NULL;
+    return base_split_tsv(line, fields, cap);
+}
+
+size_t base_copy_z(char *dst, size_t size, const char *src)
+{
+    if (!size) return 0;
+    size_t n = 0;
+    if (src) {
+        while (n < size - 1 && src[n]) n++;
+        memmove(dst, src, n);
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+int base_clamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+int base_percent_path_encode(const char *src, char *out, size_t cap)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = 0;
+    if (!cap) return -1;
+    for (; *src; src++) {
+        unsigned char c = (unsigned char)*src;
+        int plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || strchr("/-._~", c) != NULL;
+        if (cap - n <= (plain ? 1u : 3u)) { out[0] = '\0'; return -1; }
+        if (plain) out[n++] = (char)c;
+        else {
+            out[n++] = '%';
+            out[n++] = hex[c >> 4];
+            out[n++] = hex[c & 15];
+        }
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+int base_percent_path_decode(const char *src, char *out, size_t cap)
+{
+    size_t n = 0;
+    if (!cap) return -1;
+    for (; *src; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c == '%' && isxdigit((unsigned char)src[1]) && isxdigit((unsigned char)src[2])) {
+            char hex[] = { src[1], src[2], '\0' };
+            c = (unsigned char)strtoul(hex, NULL, 16);
+            src += 2;
+        }
+        if (!c || cap - n <= 1) { out[0] = '\0'; return -1; }
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    return 0;
 }

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <grp.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -18,6 +19,7 @@
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
 
+#include "internal.h"
 #include "sandbox.h"
 
 int base_sandbox_nobody(uid_t *uid, gid_t *gid)
@@ -41,24 +43,64 @@ int base_sandbox_no_caps(void)
     return 1;
 }
 
+int base_child_apply_sandbox(const struct base_child_sandbox *s, pid_t parent)
+{
+    if (!s) return 0;
+    unsigned flags = s->flags;
+    if ((flags & ~(BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_INITGROUPS |
+                   BASE_SANDBOX_CLEAR_CAPS | BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NNP |
+                   BASE_SANDBOX_NETNS | BASE_SANDBOX_CGROUP | BASE_SANDBOX_GROUP | BASE_SANDBOX_SESSION)) ||
+        ((flags & BASE_SANDBOX_IDS) &&
+        (s->uid == (uid_t)-1 || s->gid == (gid_t)-1)) ||
+        ((flags & BASE_SANDBOX_INITGROUPS) && (!s->user || !*s->user || (flags & BASE_SANDBOX_CLEAR_GROUPS))) ||
+        ((flags & BASE_SANDBOX_PDEATHSIG) && parent <= 0)) { errno = EINVAL; return -1; }
+    if (flags & BASE_SANDBOX_SESSION) {
+        if (setsid() < 0) return -1;
+    } else if ((flags & BASE_SANDBOX_GROUP) && setpgid(0, 0) < 0) return -1;
+    if ((flags & BASE_SANDBOX_CGROUP) && cgroup_write(s->cgroup_dirfd, "cgroup.procs", "0\n") < 0) return -1;
+    if ((flags & BASE_SANDBOX_NETNS) && setns(s->netns_fd, CLONE_NEWNET) < 0) return -1;
+    if (flags & BASE_SANDBOX_CLEAR_CAPS) {
+        for (int cap = 0; cap < 64; cap++) {
+            int present = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+            if (present < 0) { if (errno != EINVAL) return -1; break; }
+            if (present && prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) return -1;
+        }
+        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) return -1;
+    }
+    if ((flags & BASE_SANDBOX_INITGROUPS) && initgroups(s->user, s->gid) < 0) return -1;
+    if ((flags & BASE_SANDBOX_CLEAR_GROUPS) && setgroups(0, NULL) < 0) return -1;
+    if (flags & BASE_SANDBOX_IDS) {
+        uid_t ru, eu, su;
+        gid_t rg, eg, sg;
+        if (setresgid(s->gid, s->gid, s->gid) < 0 || setresuid(s->uid, s->uid, s->uid) < 0 ||
+            getresuid(&ru, &eu, &su) < 0 || getresgid(&rg, &eg, &sg) < 0) return -1;
+        if (ru != s->uid || eu != s->uid || su != s->uid || rg != s->gid || eg != s->gid || sg != s->gid) {
+            errno = EPERM;
+            return -1;
+        }
+    }
+    if (flags & BASE_SANDBOX_CLEAR_CAPS) {
+        struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
+        struct __user_cap_data_struct data[2] = { { 0 } };
+        if (syscall(SYS_capset, &header, data) < 0 || !base_sandbox_no_caps()) { errno = EPERM; return -1; }
+    }
+    if ((flags & BASE_SANDBOX_CLEAR_GROUPS) && getgroups(0, NULL) != 0) { errno = EPERM; return -1; }
+    if ((flags & BASE_SANDBOX_NNP) && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
+    /* Credential changes clear PDEATHSIG; arm and verify only after dropping privileges. */
+    if (flags & BASE_SANDBOX_PDEATHSIG) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0) return -1;
+        if (getppid() != parent) { errno = ESRCH; return -1; }
+    }
+    return s->cwd ? chdir(s->cwd) : 0;
+}
+
 int base_sandbox_drop(uid_t uid, gid_t gid, pid_t parent)
 {
-    uid_t ru, eu, su;
-    gid_t rg, eg, sg;
-    if (!uid || !gid) return -1;
-    for (int cap = 0; cap < 64; cap++) {
-        if (prctl(PR_CAPBSET_READ, cap, 0, 0, 0) < 0) break;
-        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) return -1;
-    }
-    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) return -1;
-    if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0) return -1;
-    if (getresuid(&ru, &eu, &su) < 0 || ru != uid || eu != uid || su != uid ||
-        getresgid(&rg, &eg, &sg) < 0 || rg != gid || eg != gid || sg != gid ||
-        getgroups(0, NULL) != 0 || !base_sandbox_no_caps()) {
-        return -1;
-    }
-    if (parent > 0 && (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent)) return -1;
-    return 0;
+    if (!uid || !gid) { errno = EINVAL; return -1; }
+    const struct base_child_sandbox s = { .uid = uid, .gid = gid,
+        .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_CLEAR_CAPS |
+                 (parent > 0 ? BASE_SANDBOX_PDEATHSIG : 0) };
+    return base_child_apply_sandbox(&s, parent);
 }
 
 int base_landlock_deny_all(void)

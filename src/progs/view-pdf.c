@@ -3,7 +3,6 @@
 #define _GNU_SOURCE
 #endif
 #include "view-pdf.h"
-#include "view-proto.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -82,17 +81,28 @@ view_pdf_status view_pdf_get_status(view_pdf *p)
     s.revision = p->revision;
     return s;
 }
-int view_pdf_annotation_supported(enum pdf_annot_type type)
+static const enum pdf_annot_type annotation_types[VIEW_ANNOT_OTHER] = {
+    [VIEW_ANNOT_TEXT] = PDF_ANNOT_TEXT, [VIEW_ANNOT_FREE_TEXT] = PDF_ANNOT_FREE_TEXT,
+    [VIEW_ANNOT_LINE] = PDF_ANNOT_LINE, [VIEW_ANNOT_SQUARE] = PDF_ANNOT_SQUARE,
+    [VIEW_ANNOT_CIRCLE] = PDF_ANNOT_CIRCLE, [VIEW_ANNOT_POLYGON] = PDF_ANNOT_POLYGON,
+    [VIEW_ANNOT_POLY_LINE] = PDF_ANNOT_POLY_LINE, [VIEW_ANNOT_HIGHLIGHT] = PDF_ANNOT_HIGHLIGHT,
+    [VIEW_ANNOT_UNDERLINE] = PDF_ANNOT_UNDERLINE, [VIEW_ANNOT_SQUIGGLY] = PDF_ANNOT_SQUIGGLY,
+    [VIEW_ANNOT_STRIKE_OUT] = PDF_ANNOT_STRIKE_OUT, [VIEW_ANNOT_STAMP] = PDF_ANNOT_STAMP,
+    [VIEW_ANNOT_INK] = PDF_ANNOT_INK,
+};
+/* Keep the lookup loop outside callers' MuPDF exception frames. */
+__attribute__((noinline))
+int view_pdf_annotation_wire(enum pdf_annot_type type)
 {
-    switch (type) {
-    case PDF_ANNOT_TEXT: case PDF_ANNOT_HIGHLIGHT: case PDF_ANNOT_UNDERLINE:
-    case PDF_ANNOT_STRIKE_OUT: case PDF_ANNOT_SQUIGGLY: case PDF_ANNOT_INK:
-    case PDF_ANNOT_LINE: case PDF_ANNOT_SQUARE: case PDF_ANNOT_CIRCLE:
-    case PDF_ANNOT_POLYGON: case PDF_ANNOT_POLY_LINE: case PDF_ANNOT_STAMP:
-    case PDF_ANNOT_FREE_TEXT: return 1;
-    default: return 0;
-    }
+    for (int i = 0; i < VIEW_ANNOT_OTHER; i++)
+        if (annotation_types[i] == type) return i;
+    return VIEW_ANNOT_OTHER;
 }
+enum pdf_annot_type view_pdf_annotation_mupdf(int wire_type)
+{
+    return (unsigned)wire_type < VIEW_ANNOT_OTHER ? annotation_types[wire_type] : (enum pdf_annot_type)-1;
+}
+int view_pdf_annotation_supported(enum pdf_annot_type type) { return view_pdf_annotation_wire(type) != VIEW_ANNOT_OTHER; }
 view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, fz_rect rect)
 {
     view_pdf_annotation_spec s = {0};
@@ -104,72 +114,9 @@ view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, f
     s.line[0] = fz_make_point(rect.x0, rect.y0); s.line[1] = fz_make_point(rect.x1, rect.y1);
     return s;
 }
-static void read_annotation(view_pdf *p, pdf_annot *a, int page, view_pdf_annotation *out)
+static fz_rect annotation_bounds(fz_context *ctx, pdf_annot *a)
 {
-    fz_context *ctx = p->ctx;
-    out->id = object_id(ctx, page, pdf_annot_obj(ctx, a));
-    out->type = pdf_annot_type(ctx, a);
-    out->editable = view_pdf_annotation_supported(out->type);
-    out->rect = pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a);
-    out->name = copy(ctx, pdf_annot_name(ctx, a));
-    out->contents = copy(ctx, pdf_annot_contents(ctx, a));
-    out->author = copy(ctx, pdf_annot_has_author(ctx, a) ? pdf_annot_author(ctx, a) : "");
-    out->icon = copy(ctx, pdf_annot_has_icon_name(ctx, a) ? pdf_annot_icon_name(ctx, a) : "");
-    out->flags = pdf_annot_flags(ctx, a);
-    out->opacity = pdf_annot_opacity(ctx, a);
-    pdf_annot_color(ctx, a, &out->color_n, out->color);
-    if (pdf_annot_has_border(ctx, a)) out->width = pdf_annot_border_width(ctx, a);
-    if (pdf_annot_has_quad_points(ctx, a)) {
-        out->quad_count = pdf_annot_quad_point_count(ctx, a);
-        out->quads = fz_calloc(ctx, out->quad_count, sizeof(*out->quads));
-        for (int i = 0; i < out->quad_count; ++i) out->quads[i] = pdf_annot_quad_point(ctx, a, i);
-    }
-    if (pdf_annot_has_vertices(ctx, a)) {
-        out->vertex_count = pdf_annot_vertex_count(ctx, a);
-        out->vertices = fz_calloc(ctx, out->vertex_count, sizeof(*out->vertices));
-        for (int i = 0; i < out->vertex_count; ++i) out->vertices[i] = pdf_annot_vertex(ctx, a, i);
-    }
-    if (pdf_annot_has_line(ctx, a)) pdf_annot_line(ctx, a, &out->line[0], &out->line[1]);
-    if (pdf_annot_has_ink_list(ctx, a)) {
-        out->stroke_count = pdf_annot_ink_list_count(ctx, a);
-        out->stroke_sizes = fz_calloc(ctx, out->stroke_count, sizeof(int));
-        for (int i = 0; i < out->stroke_count; ++i) {
-            int n = pdf_annot_ink_list_stroke_count(ctx, a, i);
-            if (n > INT_MAX - out->point_count) fz_throw(ctx, FZ_ERROR_LIMIT, "too many ink points");
-            out->stroke_sizes[i] = n; out->point_count += n;
-        }
-        out->points = fz_calloc(ctx, out->point_count, sizeof(*out->points));
-        for (int i = 0, k = 0; i < out->stroke_count; ++i)
-            for (int j = 0; j < out->stroke_sizes[i]; ++j)
-                out->points[k++] = pdf_annot_ink_list_stroke_vertex(ctx, a, i, j);
-    }
-}
-void view_pdf_drop_annotations(fz_context *ctx, view_pdf_annotations *list)
-{
-    for (int i = 0; i < list->count; ++i) {
-        view_pdf_annotation *a = &list->items[i];
-        fz_free(ctx, a->name); fz_free(ctx, a->author); fz_free(ctx, a->contents); fz_free(ctx, a->icon);
-        fz_free(ctx, a->quads); fz_free(ctx, a->vertices); fz_free(ctx, a->stroke_sizes); fz_free(ctx, a->points);
-    }
-    fz_free(ctx, list->items); *list = (view_pdf_annotations){0};
-}
-view_pdf_annotations view_pdf_list_annotations(view_pdf *p, int page_number)
-{
-    fz_context *ctx = p->ctx;
-    pdf_page *page = NULL;
-    view_pdf_annotations list = {0};
-    fz_var(page); fz_var(list);
-    fz_try(ctx) {
-        page = pdf_load_page(ctx, p->doc, page_number);
-        int n = 0;
-        for (pdf_annot *a = pdf_first_annot(ctx, page); a; a = pdf_next_annot(ctx, a)) ++n;
-        list.items = fz_calloc(ctx, n, sizeof(*list.items));
-        for (pdf_annot *a = pdf_first_annot(ctx, page); a; a = pdf_next_annot(ctx, a))
-            read_annotation(p, a, page_number, &list.items[list.count++]);
-    }
-    fz_always(ctx) { fz_drop_page(ctx, (fz_page *)page); }
-    fz_catch(ctx) { view_pdf_drop_annotations(ctx, &list); fz_rethrow(ctx); }
-    return list;
+    return pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a);
 }
 static pdf_annot *find_annot(view_pdf *p, pdf_page *page, view_pdf_id id, int widget)
 {
@@ -317,27 +264,46 @@ void view_pdf_update_annotation(view_pdf *p, view_pdf_id id, unsigned mask, cons
 static void transform_annotation(view_pdf *p, pdf_annot *a, void *arg)
 {
     fz_context *ctx = p->ctx;
-    view_pdf_annotations list = {0};
-    fz_rect target = *(fz_rect *)arg;
-    fz_var(list);
+    fz_rect target = *(fz_rect *)arg, rect = annotation_bounds(ctx, a);
+    if (!valid_rect(rect)) argument(ctx, "cannot transform degenerate annotation");
+    float sx = (target.x1-target.x0)/(rect.x1-rect.x0), sy = (target.y1-target.y0)/(rect.y1-rect.y0);
+    fz_matrix m = {sx, 0, 0, sy, target.x0-rect.x0*sx, target.y0-rect.y0*sy};
+    view_pdf_annotation_spec s = { .rect = target };
+    void *geometry = NULL;
+    int *sizes = NULL;
+    fz_var(geometry); fz_var(sizes);
     fz_try(ctx) {
-        list.items = fz_calloc(ctx, 1, sizeof(*list.items)); list.count = 1;
-        view_pdf_annotation *r = list.items;
-        read_annotation(p, a, 0, r);
-        if (!valid_rect(r->rect)) argument(ctx, "cannot transform degenerate annotation");
-        float sx = (target.x1-target.x0)/(r->rect.x1-r->rect.x0), sy = (target.y1-target.y0)/(r->rect.y1-r->rect.y0);
-        fz_matrix m = {sx, 0, 0, sy, target.x0-r->rect.x0*sx, target.y0-r->rect.y0*sy};
-        view_pdf_annotation_spec s = view_pdf_default_annotation(r->type, target);
-        for (int i = 0; i < r->quad_count; ++i) r->quads[i] = fz_transform_quad(r->quads[i], m);
-        for (int i = 0; i < r->vertex_count; ++i) r->vertices[i] = fz_transform_point(r->vertices[i], m);
-        for (int i = 0; i < r->point_count; ++i) r->points[i] = fz_transform_point(r->points[i], m);
-        s.quad_count = r->quad_count; s.quads = r->quads;
-        s.vertex_count = r->vertex_count; s.vertices = r->vertices;
-        s.stroke_count = r->stroke_count; s.stroke_sizes = r->stroke_sizes; s.point_count = r->point_count; s.points = r->points;
-        s.line[0] = fz_transform_point(r->line[0], m); s.line[1] = fz_transform_point(r->line[1], m);
+        if (pdf_annot_has_quad_points(ctx, a)) {
+            s.quad_count = pdf_annot_quad_point_count(ctx, a);
+            fz_quad *quads = geometry = fz_calloc(ctx, s.quad_count, sizeof *quads);
+            for (int i = 0; i < s.quad_count; i++) quads[i] = fz_transform_quad(pdf_annot_quad_point(ctx, a, i), m);
+            s.quads = quads;
+        } else if (pdf_annot_has_ink_list(ctx, a)) {
+            s.stroke_count = pdf_annot_ink_list_count(ctx, a);
+            s.stroke_sizes = sizes = fz_calloc(ctx, s.stroke_count, sizeof *sizes);
+            for (int i = 0; i < s.stroke_count; i++) {
+                int n = pdf_annot_ink_list_stroke_count(ctx, a, i);
+                if (n < 0 || n > INT_MAX - s.point_count) fz_throw(ctx, FZ_ERROR_LIMIT, "invalid ink point count");
+                sizes[i] = n;
+                s.point_count += n;
+            }
+            fz_point *points = geometry = fz_calloc(ctx, s.point_count, sizeof *points);
+            for (int i = 0, k = 0; i < s.stroke_count; i++)
+                for (int j = 0; j < sizes[i]; j++) points[k++] = fz_transform_point(pdf_annot_ink_list_stroke_vertex(ctx, a, i, j), m);
+            s.points = points;
+        } else if (pdf_annot_has_vertices(ctx, a)) {
+            s.vertex_count = pdf_annot_vertex_count(ctx, a);
+            fz_point *vertices = geometry = fz_calloc(ctx, s.vertex_count, sizeof *vertices);
+            for (int i = 0; i < s.vertex_count; i++) vertices[i] = fz_transform_point(pdf_annot_vertex(ctx, a, i), m);
+            s.vertices = vertices;
+        } else if (pdf_annot_has_line(ctx, a)) {
+            pdf_annot_line(ctx, a, &s.line[0], &s.line[1]);
+            s.line[0] = fz_transform_point(s.line[0], m);
+            s.line[1] = fz_transform_point(s.line[1], m);
+        }
         apply_spec(p, a, VIEW_PDF_GEOMETRY, &s);
     }
-    fz_always(ctx) { view_pdf_drop_annotations(ctx, &list); }
+    fz_always(ctx) { fz_free(ctx, geometry); fz_free(ctx, sizes); }
     fz_catch(ctx) { fz_rethrow(ctx); }
 }
 void view_pdf_transform_annotation(view_pdf *p, view_pdf_id id, fz_rect target)
@@ -353,57 +319,6 @@ void view_pdf_delete_annotation(view_pdf *p, view_pdf_id id) { edit_annotation(p
 void view_pdf_undo(view_pdf *p) { pdf_undo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
 void view_pdf_redo(view_pdf *p) { pdf_redo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
 
-void view_pdf_drop_widgets(fz_context *ctx, view_pdf_widgets *list)
-{
-    for (int i = 0; i < list->count; ++i) {
-        view_pdf_widget *w = &list->items[i];
-        fz_free(ctx, w->name); fz_free(ctx, w->value); fz_free(ctx, w->on_value);
-        for (int j = 0; j < w->option_count; ++j) { fz_free(ctx, w->options[j].label); fz_free(ctx, w->options[j].value); }
-        for (int j = 0; j < w->value_count; ++j) fz_free(ctx, w->values[j]);
-        fz_free(ctx, w->options); fz_free(ctx, w->values);
-    }
-    fz_free(ctx, list->items); *list = (view_pdf_widgets){0};
-}
-view_pdf_widgets view_pdf_list_widgets(view_pdf *p, int number)
-{
-    fz_context *ctx = p->ctx; pdf_page *page = NULL;
-    view_pdf_widgets list = {0};
-    fz_var(page); fz_var(list);
-    fz_try(ctx) {
-        page = pdf_load_page(ctx, p->doc, number);
-        int n = 0;
-        for (pdf_annot *a = pdf_first_widget(ctx, page); a; a = pdf_next_widget(ctx, a)) ++n;
-        list.items = fz_calloc(ctx, n, sizeof(*list.items));
-        for (pdf_annot *a = pdf_first_widget(ctx, page); a; a = pdf_next_widget(ctx, a)) {
-            view_pdf_widget *w = &list.items[list.count++];
-            pdf_obj *o = pdf_annot_obj(ctx, a);
-            w->id = object_id(ctx, number, o); w->type = pdf_widget_type(ctx, a);
-            w->rect = pdf_bound_widget(ctx, a); w->name = pdf_load_field_name(ctx, o);
-            w->value = copy(ctx, pdf_annot_field_value(ctx, a));
-            w->flags = pdf_field_flags(ctx, o); w->readonly = !!pdf_widget_is_readonly(ctx, a);
-            w->required = !!(w->flags & PDF_FIELD_IS_REQUIRED);
-            if (w->type == PDF_WIDGET_TYPE_TEXT) w->max_length = pdf_text_widget_max_len(ctx, a);
-            if (w->type == PDF_WIDGET_TYPE_CHECKBOX || w->type == PDF_WIDGET_TYPE_RADIOBUTTON)
-                w->on_value = copy(ctx, pdf_to_name(ctx, pdf_button_field_on_state(ctx, o)));
-            if (w->type == PDF_WIDGET_TYPE_COMBOBOX || w->type == PDF_WIDGET_TYPE_LISTBOX) {
-                w->multiselect = pdf_choice_widget_is_multiselect(ctx, a);
-                n = pdf_choice_field_option_count(ctx, o);
-                w->options = fz_calloc(ctx, n, sizeof(*w->options)); w->option_count = n;
-                for (int i = 0; i < n; ++i) {
-                    w->options[i].label = copy(ctx, pdf_choice_field_option(ctx, o, 0, i));
-                    w->options[i].value = copy(ctx, pdf_choice_field_option(ctx, o, 1, i));
-                }
-                pdf_obj *v = pdf_dict_get_inheritable(ctx, o, PDF_NAME(V));
-                n = pdf_is_array(ctx, v) ? pdf_array_len(ctx, v) : (pdf_is_string(ctx, v) ? 1 : 0);
-                w->values = fz_calloc(ctx, n, sizeof(*w->values)); w->value_count = n;
-                for (int i = 0; i < n; ++i) w->values[i] = copy(ctx, pdf_to_text_string(ctx, pdf_is_array(ctx, v) ? pdf_array_get(ctx, v, i) : v));
-            }
-        }
-    }
-    fz_always(ctx) { fz_drop_page(ctx, (fz_page *)page); }
-    fz_catch(ctx) { view_pdf_drop_widgets(ctx, &list); fz_rethrow(ctx); }
-    return list;
-}
 static int has_choice_value(fz_context *ctx, pdf_obj *o, const char *value)
 {
     int n = pdf_choice_field_option_count(ctx, o);

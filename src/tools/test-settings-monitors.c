@@ -27,6 +27,7 @@ static int fixture_rename(const char *, const char *);
 static int fixture_unlink(const char *);
 static int fixture_link(const char *, const char *);
 static int fixture_lstat(const char *, struct stat *);
+static ssize_t fixture_readlink(const char *, char *, size_t);
 static int fixture_fclose(FILE *);
 static int make_keymap_table_at(const char *, const char *);
 static int fixture_kill(pid_t, int);
@@ -39,6 +40,7 @@ static struct passwd *fixture_getpwuid(uid_t);
 #define unlink fixture_unlink
 #define link fixture_link
 #define lstat fixture_lstat
+#define readlink fixture_readlink
 #define fclose fixture_fclose
 #define kill fixture_kill
 #define sethostname fixture_sethostname
@@ -47,22 +49,81 @@ static struct passwd *fixture_getpwuid(uid_t);
 #define waitpid fixture_waitpid
 #define main settings_main
 #define SETTINGS_COMMAND_OUTPUT
+#define SETTINGS_RUN_COMMAND_STATUS
 #define SETTINGS_KEYMAP_GENERATOR
 #define SETTINGS_NETWORK_SET /* network_set below stands in for locachy_network.py */
 #define HW_DISABLE_DEV_IOCTL 1
 #define PACMAN_LOCAL "/fixture/pacman-local"
 static char modules_json[1024]; /* the source's link/modules.json (main) */
 #define MODULES_JSON_PATH modules_json
+#include "config.h"
+static int fixture_save_transaction(const char *path, conf_transform transform, void *arg);
+static int fixture_rc_fields(struct conf_field *fields, size_t count);
+static int fixture_conf_fields(const char *path, struct conf_field *fields, size_t count);
+#define conf_transaction fixture_save_transaction
+#define rc_read_fields fixture_rc_fields
+#define conf_read_fields fixture_conf_fields
 #include "../progs/settings.c"
+#undef conf_read_fields
+#undef rc_read_fields
+#undef conf_transaction
+#include "../progs/battery-model-pins.h"
+#include "settings-modules-double.h"
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "../base/ui.c"
 #include "../base/text.c"
 #include "../base/file-io.c" /* base_read_line and the rest read the fixture files too */
+/* Render the fixture template; the unused idle reader must not bind host RC. */
+#define rc_read_fields fixture_rc_fields
+#include "../base/labwc-config.c"
+#undef rc_read_fields
 /* base_run_status and the rest fork through the doubles above (nmcli for a
  * network's MAC): the library's own copy would start real processes. */
 #include "../base/exec.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
+
+static void fixture_unique_rows(void)
+{
+    int saved = category;
+    int counts[SR_COUNT + 512] = { 0 };
+    for (category = 0; category < NCATS; category++) {
+        build_entries();
+        assert(nruntime < 512);
+        for (int k = 0; k < nentries; k++) {
+            int idx = entries[k].idx;
+            if (idx < 0) continue;
+            assert(setting_category(idx) == category);
+            counts[idx]++;
+        }
+    }
+    for (int idx = 0; idx < SR_COUNT + nruntime; idx++) {
+        const struct setting_row *r = idx < SR_COUNT ? setting_spec(idx) : setting_row_at(idx);
+        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE &&
+                      (!(r->flags & SF_TRACKPOINT) || tp_present));
+        assert(counts[idx] == visible);
+    }
+    category = saved;
+    build_entries();
+}
+
+static int fixture_row(enum setting_id id, int slot)
+{
+    build_entries();
+    for (int i = 0; i < nruntime; i++)
+        if (runtime_rows[i].id == id && runtime_rows[i].slot == slot) return SR_COUNT + i;
+    assert(!"runtime row not projected");
+    return -1;
+}
+
+/* Exercise the commit stage directly when testing a backend transition. */
+static void fixture_commit(int dir)
+{
+    const struct setting_row *r = setting_row_at(selected);
+    const struct row_ref *ref = setting_ref(selected);
+    assert(r);
+    setting_commit(r, ref ? ref->slot : 0, dir);
+}
 
 int screen_open(const char *font)
 {
@@ -93,6 +154,7 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 #undef sethostname
 #undef kill
 #undef fclose
+#undef readlink
 #undef lstat
 #undef unlink
 #undef link
@@ -198,6 +260,7 @@ static int fake_fwupd, fwupd_asked;
 static const char *fake_tpm_status; /* locachy-tpm status --json, as it says it (NULL: not installed) */
 static const char *fake_duress_status; /* locachy-duress status, as it says it (NULL: not installed) */
 static const char *fake_storage_status; /* locachy-storage status --json (NULL: not installed) */
+static const char *fake_model_status; /* locachy-battery-model status --json (NULL: unavailable) */
 static int duress_clears, duress_term_calls;
 
 static void command_output(char *const argv[], char *buf, size_t size)
@@ -244,6 +307,75 @@ static void command_output(char *const argv[], char *buf, size_t size)
     }
 }
 
+static int run_command_status(char *const argv[], char *out, size_t size, int timeout_ms)
+{
+    (void)timeout_ms;
+    if (out && size) out[0] = '\0';
+    if (!argv || !argv[0]) return -1;
+    if (!strcmp(argv[0], LOCACHY_BATTERY_MODEL)) {
+        assert(argv[1] && !strcmp(argv[1], "status") && argv[2] && !strcmp(argv[2], "--json") && !argv[3]);
+        assert(fake_model_status);
+        snprintf(out, size, "%s", fake_model_status);
+        return 0;
+    }
+    if (!strcmp(argv[0], HW_DMIDECODE)) {
+        snprintf(out, size,
+            "Handle 0x0010, DMI type 16, 23 bytes\n"
+            "Physical Memory Array\n"
+            "\tMaximum Capacity: 32 GB\n"
+            "\tNumber Of Devices: 2\n"
+            "\tError Correction Type: None\n\n"
+            "Handle 0x0011, DMI type 17, 40 bytes\n"
+            "Memory Device\n"
+            "\tSize: 16 GiB\n"
+            "\tForm Factor: Row Of Chips\n"
+            "\tLocator: ChannelA-DIMM0\n"
+            "\tType: LPDDR4\n"
+            "\tConfigured Memory Speed: 4267 MT/s\n"
+            "\tManufacturer: Samsung\n"
+            "\tPart Number: K4U6E3S4AA-MGCL\n\n"
+            "Handle 0x0012, DMI type 17, 40 bytes\n"
+            "Memory Device\n"
+            "\tSize: No Module Installed\n"
+            "\tLocator: ChannelB-DIMM0\n");
+        return 0;
+    }
+    if (!strcmp(argv[0], HW_SMARTCTL)) {
+        snprintf(out, size,
+            "{\"temperature\":{\"current\":38},"
+            "\"power_on_time\":{\"hours\":1850},"
+            "\"power_cycle_count\":412,"
+            "\"nvme_smart_health_information_log\":{"
+            "\"critical_warning\":0,\"temperature\":38,\"available_spare\":100,"
+            "\"percentage_used\":3,\"data_units_read\":25000000,\"data_units_written\":18000000,"
+            "\"power_cycles\":412,\"power_on_hours\":1850,\"unsafe_shutdowns\":5,\"media_errors\":0}}\n");
+        return 0;
+    }
+    if (!strcmp(argv[0], HW_LSPCI)) {
+        char p2[1400];
+        snprintf(p2, sizeof p2, "%s/sys/bus/pci/devices/0000:ff:00.0/class", root);
+        int has_gpu2 = access(p2, F_OK) == 0;
+        snprintf(out, size,
+            "0000:00:02.0 \"VGA compatible controller\" \"Intel Corporation\" \"TigerLake-LP GT2 [Iris Xe Graphics]\" -r01 \"\" \"\"\n"
+            "%s",
+            has_gpu2 ? "0000:ff:00.0 \"3D controller\" \"Intel Corporation\" \"TigerLake-LP GT2 [Iris Xe Graphics]\" -r01 \"\" \"\"\n" : "");
+        return 0;
+    }
+    if (!strcmp(argv[0], HW_LSUSB)) {
+        snprintf(out, size, "Bus 001 Device 004: ID 04f2:b6d9 Chicony Electronics Co., Ltd Integrated IR Camera\n");
+        return 0;
+    }
+    if (!strcmp(argv[0], HW_SENSORS)) {
+        snprintf(out, size,
+            "{\"coretemp-isa-0000\":{"
+            "\"Package id 0\":{\"temp1_input\":47.5,\"temp1_crit\":100.0},"
+            "\"CPU Fan\":{\"fan1_input\":2650.0}}}\n");
+        return 0;
+    }
+    command_output(argv, out, size);
+    return 0;
+}
+
 static const char *map_path(const char *path, char *out, size_t size)
 {
     size_t root_len = strlen(root);
@@ -275,6 +407,8 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/howdy.ini", root);
     else if (strcmp(path, "/etc/locachy/labwc/rc.xml") == 0)
         snprintf(out, size, "%s/absent-labwc.xml", root);
+    else if (!strcmp(path, "/fixture/labwc-fragment.xml"))
+        snprintf(out, size, "%s/labwc-fragment.xml", root);
     else if (strncmp(path, LABWC_ENV, strlen(LABWC_ENV)) == 0)
         snprintf(out, size, "%s/labwc-environment%s", root, path + strlen(LABWC_ENV));
     else if (strcmp(path, LABWC_RC) == 0 || strcmp(path, LABWC_RC ".tmp") == 0)
@@ -376,6 +510,15 @@ static int fixture_lstat(const char *path, struct stat *st)
 {
     char mapped[1400];
     return lstat(map_path(path, mapped, sizeof mapped), st);
+}
+
+static ssize_t fixture_readlink(const char *path, char *buf, size_t size)
+{
+    if (!strncmp(path, "/sys/", 5) || !strncmp(path, "/proc/", 6)) {
+        char mapped[1400];
+        return readlink(map_path(path, mapped, sizeof mapped), buf, size);
+    }
+    return readlink(path, buf, size);
 }
 
 static int fixture_fclose(FILE *f)
@@ -511,10 +654,13 @@ static int fixture_access(const char *path, int mode)
         char mapped[1400];
         return access(map_path(path, mapped, sizeof mapped), mode);
     }
-    if (!strcmp(path, HW_LD_SO)) return 0; /* glibc's loader: command_output answers for it */
+    if (!strcmp(path, HW_LD_SO) || !strcmp(path, HW_DMIDECODE) || !strcmp(path, HW_SMARTCTL) ||
+        !strcmp(path, HW_LSPCI) || !strcmp(path, HW_LSUSB) || !strcmp(path, HW_SENSORS))
+        return 0; /* upstream hardware tools: command_output / run_command_status answer for them */
     if (!strcmp(path, "/usr/local/bin/locachy-tpm")) return fake_tpm_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_DURESS)) return fake_duress_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_STORAGE)) return fake_storage_status ? 0 : -1;
+    if (!strcmp(path, LOCACHY_BATTERY_MODEL)) return fake_model_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_WINISO)) return -1;
     if (!strcmp(path, SSH_ADMIN_CMD)) return -1;
     if (!strcmp(path, FWUPDMGR)) return fake_fwupd ? 0 : -1;
@@ -713,7 +859,7 @@ int monitor_modes(const char *name, struct monitor_mode *out, int max)
     (void)name; (void)out; (void)max;
     return -1; /* sysfs fixture only; advertised-mode selection has its own tests */
 }
-/* adjust() reaches these for other rows only; the screen rows must not. */
+/* fixture_commit() reaches these for other rows only; the screen rows must not. */
 int rc_set(const char *name, const char *value)
 {
     if (!allow_rc) abort();
@@ -745,6 +891,53 @@ int rc_update(const struct conf_change *changes, size_t count)
                  changes[i].value ? changes[i].value : "(none)");
     }
     return 0;
+}
+
+static int fixture_conf_fields(const char *path, struct conf_field *fields, size_t count)
+{
+    char mapped[1400];
+    return conf_read_fields(fixture_path(path, mapped, sizeof mapped), fields, count);
+}
+
+static int fixture_rc_fields(struct conf_field *fields, size_t count)
+{
+    struct conf_fields ctx = { fields, count };
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
+    return rc_read(take_field, &ctx);
+}
+
+static void fixture_snapshot_line(const char *name, const char *value, void *arg)
+{
+    fprintf(arg, "%s=\"%s\"\n", name, value);
+}
+
+static int fixture_save_transaction(const char *path, conf_transform transform, void *arg)
+{
+    assert(allow_rc && !strcmp(path, RC_CONF));
+    char *old = NULL, *out = NULL;
+    size_t oldlen = 0, outlen = 0;
+    FILE *stream = open_memstream(&old, &oldlen);
+    assert(stream && rc_read(fixture_snapshot_line, stream) == 0 && fclose(stream) == 0);
+    int rc = transform(old, oldlen, 1, &out, &outlen, arg);
+    if (rc == 0) {
+        struct conf_change changes[SETTINGS_SAVE_KEYS];
+        char before[SETTINGS_SAVE_KEYS][160], after[SETTINGS_SAVE_KEYS][160];
+        size_t count = 0;
+        for (size_t i = 0; i < sizeof rc_bindings / sizeof *rc_bindings; i++) {
+            const struct rc_binding *b = &rc_bindings[i];
+            if (!(b->flags & RC_SAVE)) continue;
+            struct conf_field a = { b->key, before[count], sizeof before[count], 0 };
+            struct conf_field z = { b->key, after[count], sizeof after[count], 0 };
+            assert(conf_read_fields_text(old, oldlen, &a, 1) == 0);
+            assert(conf_read_fields_text(out, outlen, &z, 1) == 0);
+            if (a.found == z.found && (!a.found || !strcmp(a.out, z.out))) continue;
+            changes[count++] = (struct conf_change){ b->key, z.found ? z.out : NULL };
+        }
+        if (count) rc = rc_update(changes, count);
+    }
+    free(old);
+    free(out);
+    return rc < 0 ? -1 : 0;
 }
 int base_call(char *const argv[])
 {
@@ -788,6 +981,8 @@ int open_containers(char names[][OPEN_NAME], int max) { (void)names; (void)max; 
 int open_host(const char *name) { return strcmp(name, "foot") == 0; }
 void open_label(const char *name, const char *type, char *label, size_t size)
 { (void)name; (void)type; (void)label; (void)size; abort(); }
+void open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
+{ snprintf(home, hsize, "/tmp"); snprintf(dirs, dsize, "Pictures"); }
 int screen_cols(void) { return test_cols; }
 int screen_char_cells(uint32_t cp) { return cp >= 0x2E80 && cp <= 0xA4CF ? 2 : 1; }
 int screen_rows(void) { return test_rows; }
@@ -895,7 +1090,41 @@ static int monitor_index(const char *name)
 static int item_row(int idx)
 {
     int k = entry_of(idx);
-    return k < page_scroll || k >= page_scroll + page_rows() ? -1 : PAGE_TOP + k - page_scroll;
+    const struct ui_rect *body = &settings_ui.layout.body;
+    int offset = k - settings_ui.list_top;
+    return offset < 0 || offset >= body->rows || body->cols <= 0 ? -1 : body->row + offset;
+}
+
+static int text_x(void)
+{
+    int col = settings_ui.layout.body.col;
+    return col + (col ? 1 : 2);
+}
+
+static int sidebar_cat_at(int row)
+{
+    int hit = ui_hit_at(1, row);
+    return hit >= UI_APP_HIT_SIDEBAR && hit < UI_APP_HIT_TAB ?
+           settings_category_at(settings_ui.sidebar_top + hit - UI_APP_HIT_SIDEBAR) : -1;
+}
+
+static int sidebar_row(int c)
+{
+    for (int row = 0; row < screen_rows(); row++)
+        if (sidebar_cat_at(row) == c) return row;
+    return -1;
+}
+
+static int fixture_settings_pointer(void)
+{
+    struct ui_input input = ui_input_decode(K_POINTER, 0, 1);
+    return settings_pointer(&input);
+}
+
+static void arrangement_draw(void)
+{
+    struct ui_app app = { .custom_frame = 1, .on_frame = arrangement_frame };
+    ui_app_draw(&app);
 }
 
 static void check_geometry(int place)
@@ -924,9 +1153,9 @@ static void enter_direction(int place)
     for (int i = 0; i < (place - current + 4) % 4; i++) keys[nkeys++] = K_RIGHT;
     keys[nkeys++] = '\n';
     keys[nkeys++] = 27;
-    selected = num_hw_items();
+    selected = SR_ARRANGE;
     int before = frames;
-    assert(screen_settings_key('\n') == 1);
+    assert(setting_dispatch('\n') == 1);
     assert(keypos == nkeys && frames > before);
 }
 
@@ -960,7 +1189,7 @@ static void circular_step(int dir, const char *rc, const char *note, const char 
 {
     char text[1024], expected[1024];
     rc_log[0] = '\0';
-    adjust(dir);
+    fixture_commit(dir);
     quirks_text(text, sizeof text);
     snprintf(expected, sizeof expected, "%s\n%s", theirs, section);
     assert(strstr(rc_log, rc) && strstr(notice, note) && !strcmp(text, expected));
@@ -975,29 +1204,7 @@ static void test_circular(void)
     static const char on[] = CIRCULAR_TEXT("1"), off[] = CIRCULAR_TEXT("0");
     char text[1024], path[1400];
     snprintf(path, sizeof path, "%s/local-overrides.quirks", root);
-    assert(circ_index() == tnet_index() + 1 && clicks_index() == circ_index() + 3 &&
-           imek_index() == clicks_index() + 1 &&
-           system_keymap_index() == imek_index() + NIME_KEYS && kb_index() == system_keymap_index() + 1 &&
-           bat_page_index() == kb_index() + nkeyboards_seen && bat_adaptive_index() == bat_page_index() + 1 &&
-           bat_full_index() == bat_adaptive_index() + 1 && bat_thresh_index() == bat_full_index() + 1 &&
-           hwinfo_index() == bat_thresh_index() + power_thresh_count() && hwcopy_index() == hwinfo_index() + 1 &&
-           nmtui_index() == hwcopy_index() + 1 && extd_index() == nmtui_index() + 1 &&
-           cpu_opt_index() == extd_index() + 1 && blank_index() == cpu_opt_index() + 1 &&
-           power_profile_index() == blank_index() + 2 && zram_index() == power_profile_index() + 1 &&
-           search_key_index() == zram_index() + 1 && search_svc_index() == search_key_index() + 1 &&
-           search_docs_index() == search_svc_index() + 1 &&
-           gpu_driver_index() == search_docs_index() + 1 && gpu_gsp_index() == gpu_driver_index() + 1 &&
-           gpu_unlock_index() == gpu_gsp_index() + 1 && gpu_power_index() == gpu_unlock_index() + 1 &&
-           nvidia_powerd_index() == gpu_power_index() + 1 &&
-           gpu_graphics_index() == nvidia_powerd_index() + 1 &&
-           storage_vols_index() == gpu_graphics_index() + 3 &&
-           storage_disks_index() == storage_vols_index() + nstorage_vols &&
-           ssh_index() == storage_disks_index() + 1 &&
-           vm_apps_index() == ssh_index() + 5 &&
-           vm_new_index() == vm_apps_index() + nvm_apps &&
-           winmaint_conf_index() == vm_new_index() + 1 &&
-           winiso_index() == winmaint_conf_index() + 1 &&
-           num_hw_items() == winiso_index() + 3);
+    assert(setting_category(SR_CIRC) == CAT_INPUT && setting_category(SR_BLANK) == CAT_POWER);
     on_rc("touchpad_circular", "0", NULL);
     assert(circular == 0);
     on_rc("touchpad_circular", "yes", NULL);
@@ -1006,7 +1213,7 @@ static void test_circular(void)
     quirks_text(text, sizeof text);
     assert(!text[0]); /* round touchpads: no file made */
     file_text("local-overrides.quirks", theirs);
-    selected = circ_index();
+    selected = SR_CIRC;
     circular_step(+1, "touchpad_circular=1;", "Every touchpad scrolls around", theirs, on);
     assert(apply_circular() == 0); /* at boot: the same file */
     quirks_text(text, sizeof text);
@@ -1016,7 +1223,7 @@ static void test_circular(void)
     circular_step(-1, "touchpad_circular=0;", "two fingers", theirs, off); /* no second blank line */
     circular_step(-1, "touchpad_circular=1;", "Every touchpad", theirs, on);
     file_text("local-overrides.quirks", on);
-    adjust(-1);
+    fixture_commit(-1);
     assert(circular == -1 && access(path, F_OK) != 0);
     int page_before = settings_page;
     settings_page = 1;
@@ -1027,19 +1234,19 @@ static void test_circular(void)
     in_page = 0;
     settings_page = page_before;
     assert(circular_width == 25 && circular_delay == 300);
-    selected = circ_index() + 1;
-    adjust(-1);
+    selected = SR_CIRC_WIDTH;
+    fixture_commit(-1);
     assert(circular_width == 24 && circular_width_set);
     quirks_text(text, sizeof text);
     assert(strstr(text, "AttrCircularScrollRingWidth=24") && !strstr(text, "ModelCircularTouchpad="));
-    selected = circ_index() + 2;
-    adjust(+1);
+    selected = SR_CIRC_DWELL;
+    fixture_commit(+1);
     assert(circular_delay == 350 && circular_delay_set);
     quirks_text(text, sizeof text);
     assert(strstr(text, "AttrCircularScrollDwell=350") && strstr(text, "AttrCircularScrollRingWidth=24"));
-    selected = circ_index() + 1;
+    selected = SR_CIRC_WIDTH;
     fail_open = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_open = 0;
     assert(circular_width == 24 && circular_width_set && strstr(notice, "Cannot write"));
     circular_width = 25; circular_delay = 300;
@@ -1102,9 +1309,9 @@ static void test_pointing_stick(void)
     /* A write that does not take: saved, but never "applied". */
     snprintf(path, sizeof path, "%s/sys/class/input/event6/device/device/speed", root);
     assert(unlink(path) == 0 && mkdir(path, 0755) == 0);
-    selected = 0;
+    selected = SR_TP_SENS;
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(tp_sens == 240 && strstr(rc_log, "trackpoint_sensitivity=240;") && strstr(notice, "not in effect") &&
            strstr(notice, "speed") && !strstr(notice, "applied"));
     assert(rmdir(path) == 0);
@@ -1116,15 +1323,19 @@ static void test_pointing_stick(void)
          "a write that fails is reported, never \"applied\"");
 }
 
-/* What labwc_line writes for line. */
-static void labwc_written(const char *line, char *out, size_t size)
+/* Render a real template fragment with the Settings input state. */
+static char *labwc_fragment(const char *template)
 {
     char *text = NULL;
     size_t len = 0;
-    FILE *f = open_memstream(&text, &len);
-    assert(f);
-    labwc_line(f, line);
-    assert(fclose(f) == 0);
+    file_text("labwc-fragment.xml", template);
+    assert(render_desktop("/fixture/labwc-fragment.xml", &text, &len) == 0);
+    return text;
+}
+
+static void labwc_written(const char *line, char *out, size_t size)
+{
+    char *text = labwc_fragment(line);
     snprintf(out, size, "%s", text);
     free(text);
 }
@@ -1134,7 +1345,7 @@ static void clicks_step(int dir, const char *rc, const char *note, const char *w
 {
     char text[2048], line[128];
     rc_log[0] = '\0';
-    adjust(dir);
+    fixture_commit(dir);
     quirks_text(text, sizeof text);
     assert(!strcmp(rc_log, rc) && strstr(notice, note) && strstr(notice, when) && !strcmp(text, file));
     labwc_written("      <tap>yes</tap>\n", line, sizeof line);
@@ -1184,7 +1395,7 @@ static void test_touchpad_clicks(void)
     quirks_text(text, sizeof text);
     assert(!text[0]);
     file_text("local-overrides.quirks", theirs);
-    selected = clicks_index();
+    selected = SR_CLICKS;
     clicks_step(+1, "touchpad_clicks=press;", "Touchpads click when pressed, not when tapped", at_once, theirs,
                 tap_no, "");
     snprintf(expected, sizeof expected, "%s\n%s", theirs, CLICKPAD_TEXT);
@@ -1227,7 +1438,7 @@ static void test_touchpad_clicks(void)
     assert(apply_clicks(NULL) == 0); /* not pointing only: nothing kept of the second */
     fail_open = 1;
     rc_log[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     fail_open = 0;
     assert(clicks == CLICKS_TAP && !strcmp(rc_log, "touchpad_clicks=pointing;touchpad_clicks=(none);") &&
            strstr(notice, "Cannot write") && strstr(notice, "local-overrides.quirks"));
@@ -1347,7 +1558,7 @@ static void test_ime_keys(void)
     assert(!strcmp(notice, "Lock key left as it is.") && !strcmp(lock_key, "Super+L") && !name_any);
     assert(!strcmp(rc_log, "key_ime_cn=Hiragana_Katakana;key_ime_raw=Muhenkan;") && bar_hups == 2);
 
-    selected = imek_index() + 1;
+    selected = fixture_row(SR_IMEK, 1);
     in_page = 1;
     draw();
     assert(category == CAT_INPUT && canvas_has("Chinese input key") && canvas_has("Hiragana_Katakana") && canvas_has("Punctuation width key"));
@@ -1420,7 +1631,7 @@ static void test_keyboards(void)
 {
     int page_before = settings_page, hups_before = hups, bar_before = bar_hups;
     settings_page = 1;
-    selected = kb_index() + 1;
+    selected = fixture_row(SR_KB, 1);
     in_page = 1;
     draw();
     assert(nkeyboards_seen == 2 && category == CAT_INPUT);
@@ -1505,9 +1716,9 @@ static void test_display_off(void)
 {
     int expected_hups = hups, saved_lock_after = lock_after, saved_auto_lock = auto_lock;
     char line[512], expected[32];
-    int toggle = blank_index(), timeout = toggle + 1, title = entry_of(toggle) - 1;
+    int toggle = SR_BLANK, timeout = SR_BLANK_AFTER, title = entry_of(toggle) - 1;
     assert(title >= 0 && entries[title].idx == E_TITLE && !strcmp(entries[title].text, "Display"));
-    assert(entry_of(timeout) == title + 2 && !enter_row(toggle) && !enter_row(timeout));
+    assert(entry_of(timeout) == title + 2 && !setting_opens(setting_row_at(toggle)) && !setting_opens(setting_row_at(timeout)));
     assert(!auto_blank && blank_after == 5);
     selected = timeout;
     draw();
@@ -1522,16 +1733,16 @@ static void test_display_off(void)
     const int presets[] = { 10, 15, 30, 60, 1, 2, 5, 10 };
     for (size_t i = 0; i < sizeof presets / sizeof presets[0]; i++) {
         rc_log[0] = '\0';
-        adjust(+1);
+        fixture_commit(+1);
         snprintf(expected, sizeof expected, "blank_after=%d;", presets[i]);
         expected_hups++;
         assert(!auto_blank && blank_after == presets[i] && !strcmp(rc_log, expected) && hups == expected_hups);
     }
     selected = toggle;
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(auto_blank && blank_after == 10 && !strcmp(rc_log, "auto_blank=1;") && hups == expected_hups + 1);
-    adjust(-1);
+    fixture_commit(-1);
     expected_hups += 2;
     assert(!auto_blank && blank_after == 10 && !strcmp(rc_log, "auto_blank=1;auto_blank=0;") && hups == expected_hups);
     item_text(timeout, line, sizeof line);
@@ -1540,10 +1751,10 @@ static void test_display_off(void)
 
     rc_log[0] = '\0';
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!auto_blank && !rc_log[0] && hups == expected_hups && strstr(notice, "Cannot write"));
     selected = timeout;
-    adjust(+1);
+    fixture_commit(+1);
     assert(blank_after == 10 && !rc_log[0] && hups == expected_hups && strstr(notice, "Cannot write"));
     fail_rc = 0;
 
@@ -1657,17 +1868,17 @@ static void test_power_and_hwinfo(void)
 
     /* Power management: lid holdoff, critical battery */
     rc_log[0] = '\0';
-    selected = tp_present ? 5 : 2; /* lid holdoff: 30 s -> 35 s */
-    adjust(+1);
+    selected = SR_LID_HOLDOFF; /* lid holdoff: 30 s -> 35 s */
+    fixture_commit(+1);
     assert(rc_lid_holdoff == 35 && strstr(rc_log, "lid_holdoff=35;"));
-    selected = tp_present ? 6 : 3; /* critical battery: 5% -> 6% */
-    adjust(+1);
+    selected = SR_BAT_CRITICAL; /* critical battery: 5% -> 6% */
+    fixture_commit(+1);
     assert(rc_battery_critical == 6 && strstr(rc_log, "battery_critical=6;"));
 
     /* Search '/' finds both battery curves and SMART */
     snprintf(search, sizeof search, "%s", "SMART");
     build_entries();
-    assert(first_setting() == hwinfo_index());
+    assert(first_setting() == SR_HWINFO);
     search[0] = '\0';
 
     /* Settings saves manual limits and notifies the sole writer. */
@@ -1675,18 +1886,18 @@ static void test_power_and_hwinfo(void)
     const char *start_path = "sys/class/power_supply/BAT0/charge_control_start_threshold";
     int hup_before = hups;
     rc_log[0] = '\0';
-    selected = bat_thresh_index() + 1; /* stop threshold: 80% -> 85% */
+    selected = fixture_row(SR_BAT_THRESH, 1); /* stop threshold: 80% -> 85% */
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_rc = 0;
     assert(rc_bat_end != 85 && hups == hup_before && !rc_log[0]);
-    adjust(+1);
+    fixture_commit(+1);
     char th_val[32];
     read_fixture(end_path, th_val, sizeof th_val);
     assert(atoi(th_val) == 80 && rc_bat_end == 85 && hups == hup_before + 1 &&
            strstr(rc_log, "battery_charge_end=85;"));
-    selected = bat_thresh_index(); /* start threshold: 75% -> 80% */
-    adjust(+1);
+    selected = fixture_row(SR_BAT_THRESH, 0); /* start threshold: 75% -> 80% */
+    fixture_commit(+1);
     read_fixture(start_path, th_val, sizeof th_val);
     assert(atoi(th_val) == 75 && rc_bat_start == 80 && hups == hup_before + 2 &&
            strstr(rc_log, "battery_charge_start=80;"));
@@ -1894,7 +2105,7 @@ static void test_power_and_hwinfo(void)
     assert(!hw_cache[HWCAT_MEMORY].valid);
     hw_cat = HWCAT_MEMORY;
     hwinfo_draw();
-    assert(canvas_has("16 GiB LPDDR4-4267") && canvas_has("Samsung K4U6E3S4AA-MGCL") && canvas_has("Empty"));
+    assert(canvas_has("16 GiB LPDDR4 @ 4267") && canvas_has("Samsung K4U6E3S4AA-MGCL") && canvas_has("Empty"));
 
     hw_populate_category(HWCAT_STORAGE);
     hw_cat = HWCAT_STORAGE;
@@ -1905,8 +2116,8 @@ static void test_power_and_hwinfo(void)
     hw_populate_category(HWCAT_GRAPHICS);
     hw_cat = HWCAT_GRAPHICS;
     hwinfo_draw();
-    assert(canvas_has("Iris Xe Graphics") && canvas_has("Panasonic Industry Company") &&
-           canvas_has("VVX14P048M00") && canvas_has("2160x1440 @ 60.00 Hz"));
+    assert(canvas_has("Iris Xe Graphics") && canvas_has("MEI (0xA096)") &&
+           canvas_has("VVX14P048M00") && canvas_has("30 x 20 cm"));
 
     hw_populate_category(HWCAT_SENSORS);
     hw_cat = HWCAT_SENSORS;
@@ -1978,20 +2189,20 @@ static void test_adaptive_charging(void)
     on_rc("battery_charge_end", "85", NULL);
     show_category(CAT_POWER, 1);
     power_refresh_devices();
-    selected = bat_adaptive_index();
+    selected = SR_BAT_ADAPTIVE;
     rc_log[0] = '\0';
     int jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    assert(page_key(K_RIGHT) && !rc_log[0] && hups == hup_before && jobs_double_count == jobs_before);
-    assert(page_key('\n') && editing && page_key(K_RIGHT));
+    assert(setting_dispatch(K_RIGHT) && !rc_log[0] && hups == hup_before && jobs_double_count == jobs_before);
+    assert(setting_dispatch('\n') && editing && setting_dispatch(K_RIGHT));
     assert(rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=1;") && hups == hup_before + 1);
     assert(bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-fetch") &&
            strstr(notice, "downloading model in background"));
-    item_text(bat_adaptive_index(), line, sizeof line);
+    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "Downloading model..."));
-    assert(page_key('\n') && !editing);
+    assert(setting_dispatch('\n') && !editing);
     jobs_double_ended = 1;
     bat_model_check();
     assert(!bat_model_job && strstr(notice, "downloaded and verified"));
@@ -2013,12 +2224,12 @@ static void test_adaptive_charging(void)
     power_refresh_devices();
     draw();
     assert(canvas_has("Adaptive Charging") && canvas_has("Manual charging (limit 60%)"));
-    item_text(bat_thresh_index() + 1, line, sizeof line);
+    item_text(fixture_row(SR_BAT_THRESH, 1), line, sizeof line);
     assert(strstr(line, "85% saved for manual charging"));
     rc_log[0] = '\0';
-    selected = bat_thresh_index() + 1;
-    assert(info_row(selected));
-    adjust(+1);
+    selected = fixture_row(SR_BAT_THRESH, 1);
+    assert(setting_readonly(selected));
+    fixture_commit(+1);
     read_fixture(end_path, line, sizeof line);
     assert(atoi(line) == 60 && !rc_log[0] && rc_bat_end == 85);
 
@@ -2080,10 +2291,10 @@ static void test_adaptive_charging(void)
     file_text("battery/charge-status", hold);
     power_refresh_devices();
 
-    selected = bat_adaptive_index();
+    selected = SR_BAT_ADAPTIVE;
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     assert(!rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=0;") && hups == hup_before + 2);
     assert(jobs_double_count == jobs_before && !jobs_double_last[0] && !bat_model_job);
     draw();
@@ -2092,24 +2303,24 @@ static void test_adaptive_charging(void)
     puts("PASS Adaptive Charging forecast: local release time, stale and invalid forecasts hidden");
     item_text(selected, line, sizeof line);
     assert(strstr(line, "< off >") && strstr(line, "Waiting for battery service"));
-    assert(info_row(bat_thresh_index() + 1));
+    assert(setting_readonly(fixture_row(SR_BAT_THRESH, 1)));
 
     file_text(end_path, "85\n");
     file_text("battery/charge-status", "0 0 1\nBAT0 LGC_45N1111_4102 manual 85 85 0\n");
     power_refresh_devices();
-    assert(!info_row(bat_thresh_index() + 1));
-    selected = bat_full_index();
+    assert(!setting_readonly(fixture_row(SR_BAT_THRESH, 1)));
+    selected = SR_BAT_FULL;
     rc_log[0] = '\0';
-    assert(page_key(K_RIGHT) && !rc_log[0] && !page_key('\n'));
+    assert(setting_dispatch(K_RIGHT) && !rc_log[0]);
     assert(setenv("LOCACHY_NOW_TS", "1800000000", 1) == 0);
-    charge_to_full_now();
+    assert(setting_dispatch('\n'));
     assert(!strcmp(rc_log, "battery_charge_full_until=1800086400;") && hups == hup_before + 3);
     read_fixture(end_path, line, sizeof line);
     assert(atoi(line) == 85 && rc_bat_start == 80 && rc_bat_end == 85);
     file_text("battery/charge-status", "0 1800086400 1\nBAT0 LGC_45N1111_4102 full 100 100 0\n");
     power_refresh_devices();
     item_text(selected, line, sizeof line);
-    assert(strstr(line, "Full charge override active") && info_row(bat_thresh_index() + 1));
+    assert(strstr(line, "Full charge override active") && setting_readonly(fixture_row(SR_BAT_THRESH, 1)));
     assert(unsetenv("LOCACHY_NOW_TS") == 0);
 
     file_text("sys/class/power_supply/AC/online", "0\n");
@@ -2118,9 +2329,9 @@ static void test_adaptive_charging(void)
     assert(strstr(notice, "Plug in AC power first") && !rc_log[0] && hups == hup_before + 3);
     assert(fixture_unlink("/sys/class/power_supply/BAT0/charge_control_end_threshold") == 0);
     power_refresh_devices();
-    item_text(bat_adaptive_index(), line, sizeof line);
+    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "unsupported"));
-    item_text(bat_full_index(), line, sizeof line);
+    item_text(SR_BAT_FULL, line, sizeof line);
     assert(strstr(line, "unsupported"));
     charge_to_full_now();
     assert(strstr(notice, "unsupported") && !rc_log[0] && hups == hup_before + 3);
@@ -2135,17 +2346,17 @@ static void test_adaptive_charging(void)
     on_rc("battery_charge_end", "80", NULL);
     power_refresh_devices();
     assert(power_can_manage_charge() && power_thresh_count() == 2);
-    item_text(bat_adaptive_index(), line, sizeof line);
+    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(!strstr(line, "unsupported"));
-    item_text(bat_thresh_index(), line, sizeof line);
+    item_text(fixture_row(SR_BAT_THRESH, 0), line, sizeof line);
     assert(strstr(line, "Charge start threshold") && strstr(line, "< 75% >"));
-    item_text(bat_thresh_index() + 1, line, sizeof line);
+    item_text(fixture_row(SR_BAT_THRESH, 1), line, sizeof line);
     assert(strstr(line, "Charge stop threshold") && strstr(line, "< 80% >"));
     draw();
     assert(canvas_has("Software limit: applies while running; charging resumes in sleep or off."));
     rc_log[0] = '\0';
-    selected = bat_thresh_index() + 1;
-    adjust(+1);
+    selected = fixture_row(SR_BAT_THRESH, 1);
+    fixture_commit(+1);
     assert(rc_bat_end == 85 && strstr(rc_log, "battery_charge_end=85;"));
     /* Restore hardware threshold fixture for subsequent model-fetch assertions. */
     assert(fixture_unlink("/sys/class/power_supply/BAT0/charge_behaviour") == 0);
@@ -2158,7 +2369,7 @@ static void test_adaptive_charging(void)
 
     /* Manual retry while off refuses to download; queue failure on opt-in keeps
      * adaptive enabled without rolling back. */
-    selected = bat_adaptive_index();
+    selected = SR_BAT_ADAPTIVE;
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     power_model_fetch_row();
@@ -2167,32 +2378,32 @@ static void test_adaptive_charging(void)
 
     rc_log[0] = '\0';
     fail_jobs_submit = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_jobs_submit = 0;
     assert(rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=1;") &&
            !bat_model_job && strstr(notice, "model download unavailable"));
     rc_log[0] = '\0';
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     assert(!rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=0;") &&
            jobs_double_count == jobs_before && !jobs_double_last[0]);
 
-    /* Model files of the right size on disk are not a verified model: only
-     * locachy-battery-model's SHA-512 check is (no process runs here, so it is
-     * unverified), and enabling fetches it again. */
+    /* Correct file sizes alone do not establish verification. With no helper
+     * status available the user sees unknown and enabling queues a fetch. */
     mkp("battery/model");
     file_sized("battery/model/" BAT_MODEL_TFLITE_NAME, BAT_MODEL_TFLITE_SIZE);
     file_sized("battery/model/" BAT_MODEL_PREPROC_NAME, BAT_MODEL_PREPROC_SIZE);
-    assert(power_model_files_present() && power_model_verified() == -1 && !power_model_ready());
+    assert(power_model_status() == MODEL_UNKNOWN);
     rc_log[0] = '\0';
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(rc_bat_adaptive && !strcmp(rc_log, "battery_charge_adaptive=1;") &&
            jobs_double_count == jobs_before + 1 && !strcmp(jobs_double_last, "battery-model-fetch") &&
-           bat_model_job != 0 && strstr(notice, "downloading model"));
+           bat_model_job != 0 && strstr(notice, "model status unknown") && strstr(notice, "downloading model") &&
+           !strstr(notice, "verified"));
     jobs_double_ended = 1;
     bat_model_check();
     assert(!bat_model_job);
@@ -2218,33 +2429,32 @@ static void test_adaptive_charging(void)
     bat_model_check();
     assert(!bat_model_job);
 
-    /* Symlink is rejected by power_model_files_present() (lstat regular-file check). */
-    char tfl_real[1400], tfl_link[1400], pb_path[1400], mdir_path[1400];
-    snprintf(tfl_real, sizeof tfl_real, "%s/battery/model/real.tflite", root);
-    snprintf(tfl_link, sizeof tfl_link, "%s/battery/model/" BAT_MODEL_TFLITE_NAME, root);
-    snprintf(pb_path, sizeof pb_path, "%s/battery/model/" BAT_MODEL_PREPROC_NAME, root);
-    snprintf(mdir_path, sizeof mdir_path, "%s/battery/model", root);
-    assert(rename(tfl_link, tfl_real) == 0);
-    assert(symlink(tfl_real, tfl_link) == 0);
-    assert(!power_model_files_present());
-    assert(unlink(tfl_link) == 0 && rename(tfl_real, tfl_link) == 0);
-    assert(power_model_files_present());
+    /* The helper rejects actual symlinks in test-battery-model.py; Settings
+     * consumes that result instead of making a second verification decision. */
+    fake_model_status = "{\"state\":\"invalid\",\"artifacts\":{\"model\":{\"state\":\"invalid\",\"reason\":\"symlink\"}}}";
+    assert(power_model_status() == MODEL_RESIDUAL);
 
-    /* Delete twice submits battery-model-remove and refreshes on completion. */
+    /* A verified model is not fetched again unless the service disagrees. */
     file_text("battery/charge-status", "1 0 1\nBAT0 LGC_45N1111_4102 inactive 85 85 0\n");
-    power_refresh_devices();
-    bat_model_remove_asked = 0;
+    fake_model_status = "{\"state\":\"ready\"}";
+    jobs_before = jobs_double_count;
+    power_model_fetch_row();
+    assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "already installed"));
+
+    /* An invalid installation can still be removed. */
+    fake_model_status = "{\"state\":\"incomplete\"}";
+    repeat_reset();
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     power_model_remove_row();
-    assert(bat_model_remove_asked == 1 && !bat_model_job && jobs_double_count == jobs_before &&
+    assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && !bat_model_job && jobs_double_count == jobs_before &&
            strstr(notice, "Delete again"));
     jobs_double_ended = 0;
     power_model_remove_row();
-    assert(bat_model_remove_asked == 0 && bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
+    assert(!settings_repeat.action && bat_model_job != 0 && jobs_double_count == jobs_before + 1 &&
            !strcmp(jobs_double_last, "battery-model-remove") &&
            strstr(notice, "Removing adaptive charging model"));
-    item_text(bat_adaptive_index(), line, sizeof line);
+    item_text(SR_BAT_ADAPTIVE, line, sizeof line);
     assert(strstr(line, "Removing model..."));
     jobs_double_ended = 1;
     bat_model_check();
@@ -2264,14 +2474,29 @@ static void test_adaptive_charging(void)
     bat_model_what[0] = '\0';
     jobs_double_nmine = 0;
 
+    /* Missing artifacts can leave metadata behind; it remains removable. */
+    fake_model_status = "{\"state\":\"missing\"}";
+    char model_dir[1400], metadata[1400];
+    snprintf(model_dir, sizeof model_dir, "%s/battery/model", root);
+    snprintf(metadata, sizeof metadata, "%s/battery/model/manifest.installed.json", root);
+    assert(fixture_unlink("/var/lib/locachy/battery/model/" BAT_MODEL_TFLITE_NAME) == 0);
+    assert(fixture_unlink("/var/lib/locachy/battery/model/" BAT_MODEL_PREPROC_NAME) == 0);
+    file_text("battery/model/manifest.installed.json", "{}\n");
+    power_model_remove_row();
+    assert(settings_repeat.action == REP_BAT_MODEL_REMOVE && strstr(notice, "Delete again"));
+    repeat_reset();
+    assert(unlink(metadata) == 0 && rmdir(model_dir) == 0);
+
     /* Remove when absent submits nothing; clean up fixture state. */
-    assert(unlink(tfl_link) == 0 && unlink(pb_path) == 0 && rmdir(mdir_path) == 0);
-    assert(!power_model_files_present() && !power_model_any_present());
     jobs_before = jobs_double_count;
     jobs_double_last[0] = '\0';
     power_model_remove_row();
     assert(!bat_model_job && jobs_double_count == jobs_before && !jobs_double_last[0] &&
            strstr(notice, "not installed"));
+    fake_model_status = NULL;
+    power_model_remove_row();
+    assert(!bat_model_job && jobs_double_count == jobs_before && strstr(notice, "Model status unknown"));
+    repeat_reset();
     assert(fixture_unlink("/var/lib/locachy/battery/charge-status") == 0);
     rc_bat_adaptive = 0;
     rc_bat_full_until = 0;
@@ -2293,10 +2518,10 @@ static void test_system_keymap(void)
     file_text("vconsole.conf", original_console);
     set_keyboard_keymap(&fake_keyboards[1], NULL);
     int before = keys_reloads, hup_before = hups, bar_before = bar_hups, labwc_before = labwc_hups;
-    selected = system_keymap_index();
+    selected = SR_SYSTEM_KEYMAP;
     in_page = 1;
     draw();
-    assert(canvas_has("System keyboard layout") && enter_row(system_keymap_index()));
+    assert(canvas_has("System keyboard layout") && setting_opens(setting_row_at(SR_SYSTEM_KEYMAP)));
     assert(fake_keyboards[0].own && !fake_keyboards[1].own);
 
     fail_keymap = 1;
@@ -2389,74 +2614,74 @@ static void test_apps_rows(void)
     snprintf(path, sizeof path, "%s/apps-CATALOG", root);
     unlink(path);
     apps_repo[0] = apps_branch[0] = update_repo[0] = update_branch[0] = '\0';
-    assert(enter_row(upd_index() + 2) && enter_row(upd_index() + 3) && !enter_row(upd_index() + 4));
-    item_text(upd_index() + 2, line, sizeof line);
+    assert(setting_opens(setting_row_at(SR_APPS_SOURCE)) && setting_opens(setting_row_at(SR_APPS_BRANCH)) && !setting_opens(setting_row_at(SR_APPS_CATALOG)));
+    item_text(SR_APPS_SOURCE, line, sizeof line);
     assert(strstr(line, "App presets from") && strstr(line, " https://github.com/niuyuanzhao/locachy-apps.git   (Enter: change)"));
-    item_text(upd_index() + 3, line, sizeof line);
+    item_text(SR_APPS_BRANCH, line, sizeof line);
     assert(!strncmp(line, "  App presets branch", 20) && strstr(line, " main   (Enter: change)"));
-    item_text(upd_index() + 4, line, sizeof line);
+    item_text(SR_APPS_CATALOG, line, sizeof line);
     assert(!strncmp(line, "  App presets installed", 23) && !strcmp(line + strlen(line) - 5, " none"));
     file_text("apps-CATALOG", "format=\"1\"\norigin=\"bootstrap\"\nrepo=\"\"\nbranch=\"\"\ncommit=\"\"\n"
                               "installed=\"2026-10-30 10:00\"\nsystem_commit=\"0123456789abcdef0123456789abcdef01234567\"\n");
-    item_text(upd_index() + 4, line, sizeof line);
+    item_text(SR_APPS_CATALOG, line, sizeof line);
     assert(strstr(line, " from the system, not yet from the apps repository") && !strstr(line, "0123456"));
     file_text("apps-CATALOG", "format=\"1\"\norigin=\"medium\"\nrepo=\"https://example.org/apps.git\"\nbranch=\"main\"\n"
                               "commit=\"fedcba9876543210fedcba9876543210fedcba98\"\ninstalled=\"2026-10-30 10:00\"\n");
-    item_text(upd_index() + 4, line, sizeof line);
+    item_text(SR_APPS_CATALOG, line, sizeof line);
     assert(strstr(line, " fedcba9 from the installation medium") && !strstr(line, "fedcba98"));
     file_text("apps-CATALOG", "format=\"1\"\norigin=\"repository\"\nrepo=\"https://example.org/apps.git\"\nbranch=\"main\"\n"
                               "commit=\"89abcdef0123456789abcdef0123456789abcdef\"\ninstalled=\"2026-10-30 10:00\"\n");
-    selected = upd_index() + 4; /* scrolled down to it: the source's rows above */
+    selected = SR_APPS_CATALOG; /* scrolled down to it: the source's rows above */
     draw();
     assert(category == CAT_SOFTWARE && canvas_has("Update repository") && canvas_has("App presets from") &&
            canvas_has("App presets branch") && canvas_has("App presets installed") &&
            canvas_has("89abcde from the apps repository"));
-    assert(item_row(upd_index() + 2) == item_row(upd_index() + 1) + 1 && item_row(upd_index() + 4) > 0);
+    assert(item_row(SR_APPS_SOURCE) == item_row(SR_UPD_BRANCH) + 1 && item_row(SR_APPS_CATALOG) > 0);
     /* Off: its branch says so; the source's rows are not the app presets'. */
     on_rc("apps_repo", "off", NULL);
     on_rc("apps_branch", "next", NULL);
-    item_text(upd_index() + 2, line, sizeof line);
+    item_text(SR_APPS_SOURCE, line, sizeof line);
     assert(strstr(line, " off   (Enter: change)"));
-    item_text(upd_index() + 3, line, sizeof line);
+    item_text(SR_APPS_BRANCH, line, sizeof line);
     assert(strstr(line, " next   (updates off)"));
-    item_text(upd_index() + 1, line, sizeof line);
+    item_text(SR_UPD_BRANCH, line, sizeof line);
     assert(strstr(line, " main   (Enter: change)"));
     events[0] = rc_log[0] = '\0';
-    selected = upd_index() + 2;
-    adjust(+1);
+    selected = SR_APPS_SOURCE;
+    fixture_commit(+1);
     assert(!rc_log[0] && strstr(notice, "Enter: the git repository the app presets come from (or off)."));
-    selected = upd_index() + 4;
-    adjust(-1);
+    selected = SR_APPS_CATALOG;
+    fixture_commit(-1);
     assert(!rc_log[0] && strstr(notice, "The app presets installed: c in packages checks for newer ones."));
     /* Typed: a git URL, off, or nothing written; a branch name as the source's. */
     apps_repo[0] = apps_branch[0] = '\0';
     type_answer("https://example.org/me/apps.git");
-    change_source_repo(&apps_source);
+    change_source_field(&apps_source, 0);
     assert(!strcmp(rc_log, "apps_repo=https://example.org/me/apps.git;") && !strcmp(apps_repo, "https://example.org/me/apps.git"));
     assert(!strcmp(notice, "App presets from https://example.org/me/apps.git: c in packages checks it."));
     events[0] = rc_log[0] = '\0';
     type_answer("file:///x");
-    change_source_repo(&apps_source);
+    change_source_field(&apps_source, 0);
     assert(!rc_log[0] && !strcmp(apps_repo, "https://example.org/me/apps.git") && strstr(notice, "Not an https://"));
     nkeys = keypos = 0;
     press(27, 0, NULL);
-    change_source_repo(&apps_source);
+    change_source_field(&apps_source, 0);
     assert(!rc_log[0] && !strcmp(notice, "App presets repository unchanged."));
     type_answer("off");
-    change_source_repo(&apps_source);
+    change_source_field(&apps_source, 0);
     assert(!strcmp(rc_log, "apps_repo=off;") && !strcmp(apps_repo, "off") && !strcmp(notice, "App preset updates off."));
     events[0] = rc_log[0] = '\0';
     type_answer("next");
-    change_source_branch(&apps_source);
+    change_source_field(&apps_source, 1);
     assert(!strcmp(rc_log, "apps_branch=next;") && !strcmp(apps_branch, "next") &&
            !strcmp(notice, "App presets follow branch next: c in packages checks it."));
     events[0] = rc_log[0] = '\0';
     type_answer("main");
-    change_source_branch(&apps_source);
+    change_source_field(&apps_source, 1);
     assert(!strcmp(rc_log, "apps_branch=(none);") && !apps_branch[0]);
     events[0] = rc_log[0] = '\0';
     type_answer("a..b");
-    change_source_branch(&apps_source);
+    change_source_field(&apps_source, 1);
     assert(!rc_log[0] && !apps_branch[0] && strstr(notice, "Not a branch name"));
     assert(!update_repo[0] && !update_branch[0]); /* the source's are their own */
     nkeys = keypos = 0;
@@ -2467,7 +2692,7 @@ static void test_apps_rows(void)
          "on the branch; the catalog installed: none, from the system (bootstrap), the medium's or the repository's commit");
 }
 
-/* The page's keys (page_key): nothing changes before Enter. A component's
+/* The page's keys: nothing changes before Enter. A component's
  * line installs on Enter and is removed only by Delete pressed twice;
  * Left/Right never do either. A setting opens on Enter, Left/Right change
  * it then, Enter or Esc close it; Left goes back to the categories. */
@@ -2499,71 +2724,71 @@ static void test_lock_mode(void)
     char line[512];
     show_category(CAT_SECURITY, 1);
     build_entries();
-    assert(entry_of(lock_mode_index()) >= 0 && !enter_row(lock_mode_index()));
+    assert(entry_of(SR_LOCK_MODE) >= 0 && !setting_opens(setting_row_at(SR_LOCK_MODE)));
     fake_fprintd = fake_howdy = 1;
     packages_changed();
     fingerprint_on = face_on = 1;
     lock_high = duress_on = 0;
-    item_text(lock_mode_index(), line, sizeof line);
+    item_text(SR_LOCK_MODE, line, sizeof line);
     assert(strstr(line, "Threat level") && strstr(line, "[low]"));
     rc_log[0] = '\0';
     int hups_before = hups;
     jobs_double_ended = 0;
-    selected = lock_mode_index();
-    adjust(+1);
+    selected = SR_LOCK_MODE;
+    fixture_commit(+1);
     assert(!lock_high && !rc_log[0] && hups == hups_before && security_job &&
            !strcmp(jobs_double_last, "security-policy set lock-mode high") &&
            strstr(notice, "Threat level high") && strstr(notice, "boot image"));
     /* One security change at a time. */
     int count = jobs_double_count;
-    adjust(-1);
+    fixture_commit(-1);
     assert(jobs_double_count == count && strstr(notice, "still being applied"));
     /* Failed: nothing shown changed, the job's last words said. */
     security_job_ends(before, 1);
     assert(!security_job && !lock_high && fingerprint_on && strstr(notice, "Security settings not applied: working"));
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     security_job_ends(high, 0);
     assert(!security_job && lock_high && fingerprint_on && face_on && strstr(notice, "Security settings applied"));
-    item_text(lock_mode_index(), line, sizeof line);
+    item_text(SR_LOCK_MODE, line, sizeof line);
     assert(strstr(line, "[high]"));
-    item_text(sec_index() + 1, line, sizeof line);
+    item_text(SR_AUTO_LOCK, line, sizeof line);
     assert(strstr(line, "Auto-lock") && strstr(line, "on (high threat level)"));
     count = jobs_double_count;
-    selected = sec_index() + 1;
-    adjust(+1);
+    selected = SR_AUTO_LOCK;
+    fixture_commit(+1);
     assert(auto_lock && !rc_log[0] && jobs_double_count == count &&
            strstr(notice, "requires automatic locking"));
-    item_text(fp_index() + 1, line, sizeof line);
+    item_text(SR_FP_ENABLE, line, sizeof line);
     assert(strstr(line, "Unlock with a fingerprint") && strstr(line, "off (high threat level)") && !strstr(line, "ON"));
-    item_text(fc_index() + 2, line, sizeof line);
+    item_text(SR_FC_ENABLE, line, sizeof line);
     assert(strstr(line, "Unlock with your face") && strstr(line, "off (high threat level)") && !strstr(line, "ON"));
-    item_text(tpm_index(), line, sizeof line);
+    item_text(SR_TPM, line, sizeof line);
     assert(strstr(line, "off at high threat level (the passphrase at power-on)"));
     count = jobs_double_count;
-    selected = fp_index() + 1;
-    adjust(+1);
+    selected = SR_FP_ENABLE;
+    fixture_commit(+1);
     assert(fingerprint_on && !rc_log[0] && jobs_double_count == count &&
            strstr(notice, "High threat level: only the password"));
-    selected = fc_index() + 2;
-    adjust(-1);
+    selected = SR_FC_ENABLE;
+    fixture_commit(-1);
     assert(face_on && !rc_log[0] && jobs_double_count == count &&
            strstr(notice, "High threat level: only the password"));
-    selected = tpm_index();
+    selected = SR_TPM;
     notice[0] = '\0';
     row_hint();
     assert(strstr(notice, "off at high threat level") && strstr(notice, "passphrase at power-on"));
     assert(tpm_high_refused() && strstr(notice, "off at high threat level"));
-    selected = lock_mode_index();
+    selected = SR_LOCK_MODE;
     jobs_double_ended = 0;
-    adjust(-1);
+    fixture_commit(-1);
     assert(lock_high && !rc_log[0] && !strcmp(jobs_double_last, "security-policy set lock-mode low") &&
            strstr(notice, "Threat level low"));
     security_job_ends(low, 0);
     assert(!lock_high && fingerprint_on && face_on && hups == hups_before);
-    item_text(fp_index() + 1, line, sizeof line);
+    item_text(SR_FP_ENABLE, line, sizeof line);
     assert(strstr(line, "[ON ]") && !strstr(line, "high threat level"));
-    item_text(tpm_index(), line, sizeof line);
+    item_text(SR_TPM, line, sizeof line);
     assert(!strstr(line, "high threat level") && !tpm_high_refused());
     fingerprint_on = face_on = fake_fprintd = fake_howdy = 0;
     packages_changed();
@@ -2586,22 +2811,22 @@ static void test_duress(void)
     int notes = 0;
     show_category(CAT_SECURITY, 1);
     build_entries();
-    assert(entry_of(duress_index()) >= 0 && entry_of(duress_index() + 1) >= 0);
-    assert(enter_row(duress_index()) && !enter_row(duress_index() + 1));
-    for (int k = entry_of(duress_index() + 1) + 1; k < nentries && entries[k].idx == E_NOTE; k++) notes++;
+    assert(entry_of(SR_DURESS) >= 0 && entry_of(SR_DURESS_ENABLE) >= 0);
+    assert(setting_opens(setting_row_at(SR_DURESS)) && !setting_opens(setting_row_at(SR_DURESS_ENABLE)));
+    for (int k = entry_of(SR_DURESS_ENABLE) + 1; k < nentries && entries[k].idx == E_NOTE; k++) notes++;
     assert(notes == 2);
-    assert(strstr(entries[entry_of(duress_index() + 1) + 1].text, "wipes the encrypted disk at once and powers off"));
-    assert(strstr(entries[entry_of(duress_index() + 1) + 2].text, "must differ from both") &&
-           strstr(entries[entry_of(duress_index() + 1) + 2].text, "Needs an encrypted disk"));
+    assert(strstr(entries[entry_of(SR_DURESS_ENABLE) + 1].text, "wipes the encrypted disk at once and powers off"));
+    assert(strstr(entries[entry_of(SR_DURESS_ENABLE) + 2].text, "must differ from both") &&
+           strstr(entries[entry_of(SR_DURESS_ENABLE) + 2].text, "Needs an encrypted disk"));
     lock_high = duress_on = fingerprint_on = face_on = 0;
     /* Not installed: not set, nothing to arm. */
     fake_duress_status = NULL;
     load_duress_status();
-    item_text(duress_index(), line, sizeof line);
+    item_text(SR_DURESS, line, sizeof line);
     assert(strstr(line, "Duress password") && strstr(line, "not set"));
     rc_log[0] = '\0';
-    selected = duress_index() + 1;
-    adjust(+1);
+    selected = SR_DURESS_ENABLE;
+    fixture_commit(+1);
     assert(!duress_on && !rc_log[0] && !security_job && strstr(notice, "password set and an encrypted disk"));
     duress_set_row();
     assert(duress_term_calls == 0 && strstr(notice, "locachy-duress is not installed"));
@@ -2612,7 +2837,7 @@ static void test_duress(void)
     assert(duress_term_calls == 1 && strstr(notice, "locachy-duress set did not finish") && !duress_pw_set);
     term_status = 0;
     fake_duress_status = "set no-luks"; /* only an encrypted disk can be wiped at once */
-    adjust(+1);
+    fixture_commit(+1);
     assert(!duress_on && !rc_log[0] && !security_job && strstr(notice, "encrypted disk"));
     /* Set on an encrypted disk while off: the password only; no job, no image. */
     fake_duress_status = "not-set luks";
@@ -2620,24 +2845,24 @@ static void test_duress(void)
     duress_set_row();
     assert(duress_term_calls == 2 && duress_pw_set && duress_luks && !security_job && !boot_job &&
            strstr(notice, "Duress password set"));
-    item_text(duress_index(), line, sizeof line);
+    item_text(SR_DURESS, line, sizeof line);
     assert(strstr(line, "set") && !strstr(line, "not set"));
-    item_text(duress_index() + 1, line, sizeof line);
+    item_text(SR_DURESS_ENABLE, line, sizeof line);
     assert(strstr(line, "Duress wipes the disk") && strstr(line, "[OFF]"));
     /* Armed: one security-policy job; settings writes nothing itself. */
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!duress_on && !rc_log[0] && security_job && strstr(notice, "Duress on") &&
            !strcmp(jobs_double_last, "security-policy set duress on"));
     security_job_ends(armed, 0);
     assert(duress_on && !security_job && !rc_log[0] && strstr(notice, "applied"));
     /* While the job runs, nothing else changes: a second change, or the password. */
     jobs_double_ended = 0;
-    adjust(-1);
+    fixture_commit(-1);
     assert(duress_on && security_job && !strcmp(jobs_double_last, "security-policy set duress off") &&
            strstr(notice, "Duress off"));
     int count = jobs_double_count;
-    adjust(+1);
+    fixture_commit(+1);
     assert(duress_on && jobs_double_count == count && strstr(notice, "still being applied"));
     duress_set_row();
     assert(duress_term_calls == 2 && strstr(notice, "still being applied"));
@@ -2645,28 +2870,28 @@ static void test_duress(void)
     assert(!duress_on && !security_job && strstr(notice, "applied"));
     /* Armed again; then the password set again: the boot image carries it, so it is made again. */
     jobs_double_ended = 1;
-    adjust(+1);
+    fixture_commit(+1);
     security_job_ends(armed, 0);
     assert(duress_on && !security_job);
     duress_set_row();
     assert(duress_term_calls == 3 && boot_job && strstr(notice, "it carries the password"));
-    boot_check();
+    poll_settings_jobs(&boot_job);
     assert(!boot_job);
     /* Delete once asks again; twice: the job removes the password, duress and sudo's line. */
-    duress_clear_asked = 0;
+    repeat_reset();
     duress_clear_row();
-    assert(duress_clear_asked && !security_job && duress_on && strstr(notice, "Delete again"));
+    assert(settings_repeat.action == REP_DURESS_CLEAR && !security_job && duress_on && strstr(notice, "Delete again"));
     jobs_double_ended = 0;
     duress_clear_row();
-    assert(!duress_clear_asked && security_job && duress_clears == 0 &&
+    assert(!settings_repeat.action && security_job && duress_clears == 0 &&
            !strcmp(jobs_double_last, "security-policy remove-duress") && strstr(notice, "queued"));
     fake_duress_status = "not-set luks"; /* what the job's locachy-duress clear leaves */
     security_job_ends(disarmed, 0);
     assert(!duress_on && !duress_pw_set && duress_clears == 0 && strstr(notice, "Duress password removed"));
-    item_text(duress_index(), line, sizeof line);
+    item_text(SR_DURESS, line, sizeof line);
     assert(strstr(line, "not set"));
     /* The row's hint changes nothing. */
-    selected = duress_index();
+    selected = SR_DURESS;
     int f = forks;
     notice[0] = rc_log[0] = '\0';
     row_hint();
@@ -2686,65 +2911,65 @@ static void test_page_keys(void)
     bluetooth_on = 0;
     in_page = 1;
     editing = 0;
-    selected = bt_index();
+    selected = SR_BT;
     draw();
     assert(category == CAT_DEVICES);
     forks_before = forks;
     events[0] = rc_log[0] = '\0';
-    assert(page_key(K_RIGHT) && forks == forks_before && !events[0] && strstr(notice, "Enter: install it"));
-    assert(page_key('+') && page_key('-') && page_key('=') && page_key(' ') && forks == forks_before && !rc_log[0]);
-    assert(!editing && page_key(K_LEFT) && !in_page && forks == forks_before);
+    assert(setting_dispatch(K_RIGHT) && forks == forks_before && !events[0] && strstr(notice, "Enter: install it"));
+    assert(setting_dispatch('+') && setting_dispatch('-') && setting_dispatch('=') && setting_dispatch(' ') && forks == forks_before && !rc_log[0]);
+    assert(!editing && setting_dispatch(K_LEFT) && !in_page && forks == forks_before);
     in_page = 1;
-    assert(page_key(K_DEL) && forks == forks_before && strstr(notice, "Not installed"));
-    assert(page_key('\n') && forks == forks_before + 1 && !strcmp(pkg_action, "install") && !editing);
+    assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Not installed"));
+    assert(setting_dispatch('\n') && forks == forks_before + 1 && !strcmp(pkg_action, "install") && !editing);
     pkg_check();
     /* Installed: Enter only says so; Delete asks once, then removes. */
     fake_bluetooth = 7;
     packages_changed();
     forks_before = forks;
-    assert(page_key('\n') && forks == forks_before && strstr(notice, "Installed"));
-    assert(page_key(K_RIGHT) && forks == forks_before && page_key(K_LEFT) && !in_page && forks == forks_before);
+    assert(setting_dispatch('\n') && forks == forks_before && strstr(notice, "Installed"));
+    assert(setting_dispatch(K_RIGHT) && forks == forks_before && setting_dispatch(K_LEFT) && !in_page && forks == forks_before);
     in_page = 1;
-    assert(page_key(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
-    remove_asked = -1; /* another key between them (main) asks again */
-    assert(page_key(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
-    assert(page_key(K_DEL) && forks == forks_before + 1 && !strcmp(pkg_action, "remove"));
+    assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
+    repeat_reset(); /* another key between them (main) asks again */
+    assert(setting_dispatch(K_DEL) && forks == forks_before && strstr(notice, "Delete again"));
+    assert(setting_dispatch(K_DEL) && forks == forks_before + 1 && !strcmp(pkg_action, "remove"));
     pkg_check();
 
     /* A setting: closed, Right only says; Enter opens it (amber), Left/Right
      * change it, Enter closes it; Esc closes it, Esc again goes back. */
     bluetooth_on = 0;
-    selected = bt_index() + 1;
+    selected = SR_BT_ENABLE;
     rc_log[0] = '\0';
     hups_before = hups;
-    assert(page_key(K_RIGHT) && !bluetooth_on && !rc_log[0] && hups == hups_before && strstr(notice, "Enter, then"));
-    assert(page_key('\n') && editing && strstr(notice, "Left/Right: change"));
+    assert(setting_dispatch(K_RIGHT) && !bluetooth_on && !rc_log[0] && hups == hups_before && strstr(notice, "Enter, then"));
+    assert(setting_dispatch('\n') && editing && strstr(notice, "Left/Right: change"));
     draw();
     assert(colors[item_row(selected)][text_x()] == EDIT_BG);
-    assert(page_key(K_RIGHT) && bluetooth_on && editing && strstr(rc_log, "service_bluetooth=") &&
+    assert(setting_dispatch(K_RIGHT) && bluetooth_on && editing && strstr(rc_log, "service_bluetooth=") &&
            strstr(rc_log, module_rc_value("bluetooth", "service_bluetooth")));
-    assert(page_key('\n') && !editing && in_page);
+    assert(setting_dispatch('\n') && !editing && in_page);
     draw();
     assert(colors[item_row(selected)][text_x()] == ACCENT);
-    assert(page_key(K_RIGHT) && page_key('+') && bluetooth_on); /* closed again */
-    assert(page_key('\n') && page_key(K_LEFT) && !bluetooth_on && editing && in_page);
-    assert(page_key(27) && !editing && in_page);
-    assert(page_key(27) && !in_page);
+    assert(setting_dispatch(K_RIGHT) && setting_dispatch('+') && bluetooth_on); /* closed again */
+    assert(setting_dispatch('\n') && setting_dispatch(K_LEFT) && !bluetooth_on && editing && in_page);
+    assert(setting_dispatch(27) && !editing && in_page);
+    assert(setting_dispatch(27) && !in_page);
     in_page = 1;
-    /* Up/Down close it and move; a line of its own Enter leaves Enter to main. */
-    assert(page_key('\n') && editing && page_key(K_DOWN) && !editing && selected == bt_index() + 2);
-    assert(!page_key('\n') && !editing && page_key(K_RIGHT) && strstr(notice, "Enter: open Bluetooth"));
+    /* Up/Down close it and move; Enter activates a row with its own action. */
+    assert(setting_dispatch('\n') && editing && setting_dispatch(K_DOWN) && !editing && selected == SR_BT_DEVICES);
+    assert(setting_dispatch('\n') && !editing && setting_dispatch(K_RIGHT) && strstr(notice, "Enter: open Bluetooth"));
     fake_bluetooth = 0;
     packages_changed();
     bluetooth_on = 0;
 
-    /* A chooser: Enter opens it, Left/Right choose, Enter does it (main). */
-    selected = fp_index() + 3;
+    /* A chooser: Enter opens it, Left/Right choose, Enter applies. */
+    selected = SR_FP_ADD;
     int finger = fp_next;
-    assert(page_key(K_RIGHT) && fp_next == finger && strstr(notice, "Enter, then Left/Right: choose"));
-    assert(page_key('\n') && editing && fp_next == finger && strstr(notice, "Enter: do it"));
-    assert(page_key(K_RIGHT) && fp_next == (finger + 1) % NFINGERS);
-    assert(!page_key('\n') && !editing);
+    assert(setting_dispatch(K_RIGHT) && fp_next == finger && strstr(notice, "Enter, then Left/Right: choose"));
+    assert(setting_dispatch('\n') && editing && fp_next == finger && strstr(notice, "Enter: do it"));
+    assert(setting_dispatch(K_RIGHT) && fp_next == (finger + 1) % NFINGERS);
+    assert(setting_dispatch('\n') && !editing);
     fp_next = finger;
     fake_fprintd = 1;
     packages_changed();
@@ -2753,8 +2978,8 @@ static void test_page_keys(void)
     assert(picker_y >= PAGE_TOP);
     mouse = (struct pointer_event){ .col = text_x() + 33, .row = picker_y,
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    int key = settings_pointer();
-    assert(key == K_LEFT && editing && page_key(key));
+    int key = fixture_settings_pointer();
+    assert(key == K_LEFT && editing && setting_dispatch(key));
     assert(fp_next == (finger + NFINGERS - 1) % NFINGERS);
     draw();
     char picker_text[512];
@@ -2762,13 +2987,13 @@ static void test_page_keys(void)
     const char *arrow = strchr(picker_text, '>');
     assert(arrow);
     mouse.col = text_x() + (int)(arrow - picker_text);
-    key = settings_pointer();
-    assert(key == K_RIGHT && editing && page_key(key) && fp_next == finger);
+    key = fixture_settings_pointer();
+    assert(key == K_RIGHT && editing && setting_dispatch(key) && fp_next == finger);
     mouse.clicks = 2;
-    key = settings_pointer();
-    assert(key == '\n' && editing && !page_key(key) && !editing);
+    key = fixture_settings_pointer();
+    assert(key == '\n' && editing && setting_dispatch(key) && !editing);
     mouse.col = text_x() + 3;
-    assert(settings_pointer() == '\n' && editing && !page_key('\n') && !editing);
+    assert(fixture_settings_pointer() == '\n' && editing && setting_dispatch('\n') && !editing);
     fake_fprintd = 0;
     packages_changed();
 
@@ -2778,7 +3003,7 @@ static void test_page_keys(void)
         show_category(c, 1);
         for (int k = 0; k < nentries; k++) {
             int idx = entries[k].idx;
-            if (idx < 0 || picker_row(idx) || !(enter_row(idx) || info_row(idx))) continue;
+            if (idx < 0 || setting_picker(idx) || !(setting_opens(setting_row_at(idx)) || setting_readonly(idx))) continue;
             selected = idx;
             int f = forks, h = hups, t = term_calls;
             events[0] = rc_log[0] = notice[0] = '\0';
@@ -2797,10 +3022,10 @@ static void test_bluetooth(void)
     /* All three packages' required executables, not merely bluetui. */
     for (fake_bluetooth = 0; fake_bluetooth < 7; fake_bluetooth++) {
         packages_changed();
-        assert(!bluetooth_installed());
+        assert(!module_id_installed("bluetooth"));
     }
     packages_changed();
-    assert(bluetooth_installed());
+    assert(module_id_installed("bluetooth"));
     bluetooth_on = 0;
     on_rc("bluetooth_enabled", "1", NULL);
     assert(!bluetooth_on);
@@ -2814,8 +3039,8 @@ static void test_bluetooth(void)
     /* Every row's placement, hit testing and highlight use the same indices,
      * both with and without the three extra TrackPoint rows. */
     for (tp_present = 0; tp_present < 2; tp_present++) {
-        assert(tr_index() == cl_index() + 4 && bt_index() == tr_index() + 4 && nw_index() == bt_index() + 3);
-        selected = bt_index();
+        assert(setting_category(SR_TR) == CAT_NETWORK && setting_category(SR_BT) == CAT_DEVICES);
+        selected = SR_BT;
         in_page = 1;
         notice[0] = '\0';
         draw();
@@ -2823,17 +3048,19 @@ static void test_bluetooth(void)
         assert(category == CAT_DEVICES && canvas_has("Connected Devices") && canvas_has("Bluetooth"));
         assert(canvas_has("Bluetooth tools installed") && canvas_has("Bluetooth service"));
         assert(canvas_has("Bluetooth devices") && canvas_has("not installed") && !canvas_has("Tailscale"));
-        assert(item_row(bt_index()) > PAGE_TOP && colors[item_row(bt_index())][text_x()] == ACCENT);
-        assert(colors[item_row(bt_index())][0] != ACCENT); /* the sidebar is not selected: the page is */
+        assert(item_row(SR_BT) > PAGE_TOP && colors[item_row(SR_BT)][text_x()] == ACCENT);
+        assert(colors[item_row(SR_BT)][0] != ACCENT); /* the sidebar is not selected: the page is */
         /* A click on a value opens it and changes it; the component's line
          * (installed) never changes by a click, a double click is its Enter. */
-        for (int i = 0; i < 3; i++) {
-            mouse = (struct pointer_event){ .col = text_x() + 37, .row = item_row(bt_index() + i),
+        const int rows[] = { SR_BT, SR_BT_ENABLE, SR_BT_DEVICES };
+        for (int i = 0; i < ROWS(rows); i++) {
+            mouse = (struct pointer_event){ .col = text_x() + 37, .row = item_row(rows[i]),
                                             .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-            assert(item_at(mouse.row) == bt_index() + i);
-            assert(settings_pointer() == (i == 1 ? K_RIGHT : -1) && editing == (i == 1));
+            assert(mouse.row >= settings_ui.layout.body.row &&
+                   entries[settings_ui.list_top + mouse.row - settings_ui.layout.body.row].idx == rows[i]);
+            assert(fixture_settings_pointer() == (i == 1 ? K_RIGHT : -1) && editing == (i == 1));
             mouse.clicks = 2;
-            assert(settings_pointer() == (i == 1 ? K_RIGHT : '\n') && editing == (i == 1));
+            assert(fixture_settings_pointer() == (i == 1 ? K_RIGHT : '\n') && editing == (i == 1));
         }
         editing = 0;
     }
@@ -2841,81 +3068,82 @@ static void test_bluetooth(void)
     int forks_before = forks, hups_before = hups;
     track_events = 1;
     events[0] = rc_log[0] = '\0';
-    selected = bt_index() + 1;
-    adjust(+1);
+    selected = SR_BT_ENABLE;
+    fixture_commit(+1);
     assert(!bluetooth_on && !events[0] && strstr(notice, "not installed"));
-    selected = bt_index() + 2;
-    assert(!bluetooth_settings_key(K_RIGHT) && bluetooth_settings_key('\n'));
+    selected = SR_BT_DEVICES;
+    assert(setting_dispatch(K_RIGHT) && setting_dispatch('\n'));
     assert(term_calls == 0 && !bluetooth_on && strstr(notice, "not installed"));
     /* Installing writes the module's program line (home lists it), not its
      * service switch: one transaction, process 1 told, then the job. */
     char want_log[512];
     const char *bt_label = module_label(module_find("bluetooth"));
     snprintf(want_log, sizeof want_log, "program_bluetooth=%s;", module_rc_value("bluetooth", "program_bluetooth"));
-    selected = bt_index();
-    adjust(+1);
+    selected = SR_BT;
+    fixture_commit(+1);
     assert(forks == forks_before + 1 && hups == hups_before + 1 && !bluetooth_on && !strcmp(events, "RHF"));
     assert(!strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("bluetooth")));
     assert(!strcmp(pkg_title(), bt_label) && !strcmp(rc_log, want_log));
     hups_before = hups;
-    selected = bt_index() + 1;
-    adjust(+1);
+    selected = SR_BT_ENABLE;
+    fixture_commit(+1);
     assert(!bluetooth_on && strstr(notice, bt_label) && strstr(notice, "is still being installed"));
     pkg_check();
     assert(!pkg_job && strstr(notice, bt_label) && strstr(notice, "installed") && !strstr(notice, "Tailscale"));
     fake_bluetooth = 7;
     packages_changed();
-    selected = bt_index() + 2;
-    assert(bluetooth_settings_key('\n') && term_calls == 0 && !bluetooth_on && strstr(notice, "service is off"));
+    selected = SR_BT_DEVICES;
+    assert(setting_dispatch('\n') && term_calls == 0 && !bluetooth_on && strstr(notice, "service is off"));
     draw();
     assert(canvas_has("service off"));
-    selected = bt_index() + 1;
+    selected = SR_BT_ENABLE;
     fail_rc = 1;
     events[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(!bluetooth_on && !strcmp(events, "R") && hups == hups_before && strstr(notice, "Cannot write"));
     fail_rc = 0;
     events[0] = rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     snprintf(want_log, sizeof want_log, "service_bluetooth=%s;", module_rc_value("bluetooth", "service_bluetooth"));
     assert(bluetooth_on && !strcmp(events, "RH") && !strcmp(rc_log, want_log));
-    selected = bt_index() + 2;
+    selected = SR_BT_DEVICES;
     draw();
     assert(canvas_has("Enter: open bluetui"));
     mouse = (struct pointer_event){ .col = text_x() + 38, .row = item_row(selected),
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 2 };
-    assert(bluetooth_settings_key(settings_pointer()) && term_calls == 1 && strstr(notice, "bluetui closed"));
+    int key = fixture_settings_pointer();
+    assert(setting_dispatch(key) && term_calls == 1 && strstr(notice, "bluetui closed"));
     term_status = 7;
-    assert(bluetooth_settings_key('\n') && term_calls == 2 && strstr(notice, "did not finish"));
+    assert(setting_dispatch('\n') && term_calls == 2 && strstr(notice, "did not finish"));
     term_status = 0;
     events[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(!events[0] && strstr(notice, "Enter: open Bluetooth"));
     /* Turning off also fails without changing memory or notifying process 1. */
-    selected = bt_index() + 1;
+    selected = SR_BT_ENABLE;
     fail_rc = 1;
     hups_before = hups;
-    adjust(-1);
+    fixture_commit(-1);
     assert(bluetooth_on && hups == hups_before && !strcmp(events, "R"));
     fail_rc = 0;
     events[0] = rc_log[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     assert(!bluetooth_on && !strcmp(events, "RH") && !strcmp(rc_log, "service_bluetooth=(none);"));
     /* Removing always writes off, then notifies process 1, then starts the
      * package job. A failed write must abort all later steps. */
     for (int enabled = 0; enabled < 2; enabled++) {
         bluetooth_on = enabled;
-        selected = bt_index();
+        selected = SR_BT;
         forks_before = forks;
         hups_before = hups;
         fail_rc = 1;
         events[0] = rc_log[0] = '\0';
-        adjust(+1);
+        fixture_commit(+1);
         assert(bluetooth_on == enabled && !pkg_job && forks == forks_before && hups == hups_before);
         assert(!strcmp(events, "R") && !rc_log[0] && strstr(notice, "Cannot write"));
         fail_rc = 0;
         events[0] = '\0';
-        adjust(+1);
+        fixture_commit(+1);
         /* The switch first (its row's), then the module's program line with the job. */
         assert(!bluetooth_on && !strcmp(events, "RHRHF") &&
                !strcmp(rc_log, "service_bluetooth=(none);program_bluetooth=(none);"));
@@ -2928,8 +3156,8 @@ static void test_bluetooth(void)
     fake_bluetooth = 0;
     packages_changed();
     bluetooth_on = 1;
-    selected = bt_index() + 1;
-    adjust(-1);
+    selected = SR_BT_ENABLE;
+    fixture_commit(-1);
     assert(!bluetooth_on);
 
     /* Optional modules (modules.json's audio here): install/remove + rc sync. */
@@ -2938,9 +3166,9 @@ static void test_bluetooth(void)
     assert(audio < opt_count());
     fake_opt = 0;
     packages_changed();
-    selected = opt_index() + audio;
+    selected = fixture_row(SR_OPT, audio);
     events[0] = rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("audio")));
     snprintf(want_log, sizeof want_log, "service_audio=%s;", module_rc_value("audio", "service_audio"));
     assert(strstr(rc_log, want_log));
@@ -2950,7 +3178,7 @@ static void test_bluetooth(void)
     fake_opt = 1 << audio;
     packages_changed();
     events[0] = rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(pkg_action, "remove") && strstr(rc_log, "service_audio=(none)") && strstr(rc_log, "program_mixer=(none)"));
     pkg_check();
     fake_opt = 0;
@@ -2975,56 +3203,56 @@ static void test_bluetooth(void)
     assert(!valid_update_branch("x/") && !valid_update_branch("x//y") && !valid_update_branch("") &&
            !valid_update_branch("a b"));
     update_repo[0] = update_branch[0] = '\0';
-    assert(upd_index() == mach_index() + 1);
-    selected = upd_index() + 1; /* scrolled down to it: both rows shown */
+    assert(setting_category(SR_UPD) == CAT_SOFTWARE && setting_category(SR_MACH) == CAT_SYSTEM);
+    selected = SR_UPD_BRANCH; /* scrolled down to it: both rows shown */
     draw();
     assert(canvas_has("Update repository") && canvas_has("github.com/niuyuanzhao/locachy.git"));
     assert(canvas_has("Update branch") && canvas_has("main"));
-    assert(enter_row(upd_index()) && enter_row(upd_index() + 1));
+    assert(setting_opens(setting_row_at(SR_UPD)) && setting_opens(setting_row_at(SR_UPD_BRANCH)));
     on_rc("update_repo", "off", NULL);
     on_rc("update_branch", "next", NULL);
-    selected = upd_index() + 1;
+    selected = SR_UPD_BRANCH;
     draw();
     assert(canvas_has("next") && canvas_has("(updates off)"));
     events[0] = rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(!rc_log[0] && strstr(notice, "Enter: the branch"));
     update_repo[0] = update_branch[0] = '\0';
     test_apps_rows();
 
     /* Boot: the kernel's messages and options in rc.conf, and the image made
      * at once (locachy-boot), as pacman's hooks make it after updates. */
-    assert(boot_index() == upd_index() + 5 && opt_index() == boot_index() + 5);
+    assert(setting_category(SR_BOOT) == CAT_SYSTEM && setting_category(fixture_row(SR_OPT, 0)) == CAT_SOFTWARE);
     assert(valid_boot_cmdline("i915.enable_psr=0 mitigations=off") &&
            valid_boot_cmdline("i915.force_probe=!4688 xe.force_probe=4688") && valid_boot_cmdline(""));
     assert(!valid_boot_cmdline("a\"b") && !valid_boot_cmdline("$(id)") && !valid_boot_cmdline("a;b") &&
            !valid_boot_cmdline("a\nb") && !valid_boot_cmdline("a\\b"));
     boot_verbose = 0;
     boot_cmdline[0] = notice[0] = '\0';
-    selected = boot_index() + 2;
+    selected = SR_BOOT_IMAGE;
     draw();
     assert(category == CAT_SYSTEM);
     char boot_line[512];
-    item_text(boot_index(), boot_line, sizeof boot_line);
+    item_text(SR_BOOT, boot_line, sizeof boot_line);
     assert(strstr(boot_line, "Boot messages") && strstr(boot_line, "hidden (quiet)"));
-    item_text(boot_index() + 1, boot_line, sizeof boot_line);
+    item_text(SR_BOOT_ARGS, boot_line, sizeof boot_line);
     assert(strstr(boot_line, "Kernel options"));
-    item_text(boot_index() + 2, boot_line, sizeof boot_line);
+    item_text(SR_BOOT_IMAGE, boot_line, sizeof boot_line);
     assert(strstr(boot_line, "Boot image") && strstr(boot_line, "Enter: make it again"));
-    assert(enter_row(boot_index() + 1) && enter_row(boot_index() + 2) && !enter_row(boot_index()));
+    assert(setting_opens(setting_row_at(SR_BOOT_ARGS)) && setting_opens(setting_row_at(SR_BOOT_IMAGE)) && !setting_opens(setting_row_at(SR_BOOT)));
     int forks_boot = forks;
     events[0] = rc_log[0] = '\0';
-    selected = boot_index();
-    adjust(+1);
+    selected = SR_BOOT;
+    fixture_commit(+1);
     assert(boot_verbose && strstr(rc_log, "boot_verbose=1;") && forks == forks_boot + 1);
     assert(boot_job && strstr(notice, "Making the boot image") && !strcmp(jobs_double_last, "boot"));
-    boot_check(); /* the queue's job has ended (jobs-double.h) */
+    poll_settings_jobs(&boot_job); /* the queue's job has ended (jobs-double.h) */
     assert(!boot_job && strstr(notice, "Boot image made"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(!boot_verbose && strstr(rc_log, "boot_verbose=(none);") && forks == forks_boot + 2);
-    boot_check();
+    poll_settings_jobs(&boot_job);
     on_rc("boot_cmdline", "i915.enable_psr=0", NULL);
-    selected = boot_index() + 1;
+    selected = SR_BOOT_ARGS;
     draw();
     assert(canvas_has("i915.enable_psr=0"));
     boot_cmdline[0] = '\0';
@@ -3044,11 +3272,11 @@ static void test_bluetooth(void)
     kernel_choice = 0;
     snprintf(kernel_choices[0], sizeof kernel_choices[0], "linux-cachyos-bore");
     snprintf(kernel_choices[1], sizeof kernel_choices[1], "linux-lts");
-    selected = boot_index() + 4;
+    selected = SR_BOOT_HEADERS;
     draw();
     assert(canvas_has("Kernel headers") && canvas_has("[OFF]"));
     forks_boot = forks;
-    adjust(+1);
+    fixture_commit(+1);
     assert(forks == forks_boot + 1 && !strcmp(pkg_action, "kernel") && !strcmp(pkg_name, "headers on"));
     pkg_job = 0;
     file_text("packages", "base\nlinux-cachyos-bore\nlinux-cachyos-bore-headers\n");
@@ -3056,13 +3284,13 @@ static void test_bluetooth(void)
     assert(kernel_headers_declared && !kernel_headers_installed);
     draw();
     assert(canvas_has("[ON ]") && canvas_has("not installed"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(!strcmp(pkg_action, "kernel") && !strcmp(pkg_name, "headers off"));
     pkg_job = 0;
-    selected = boot_index() + 3;
-    adjust(+1);
+    selected = SR_BOOT_KERNEL;
+    fixture_commit(+1);
     assert(kernel_choice == 1 && !strcmp(kernel_choices[kernel_choice], "linux-lts"));
-    assert(enter_row(selected));
+    assert(setting_opens(setting_row_at(selected)));
     file_text("packages", "base\nlinux-cachyos-bore\n");
     puts("PASS kernel headers ON/OFF follows manifest, jobs use normal package control; kernel choice is separate");
 
@@ -3076,14 +3304,9 @@ static void test_bluetooth(void)
     assert(nmachines == 4 && !machine_profiles[0][0] && !strcmp(machine_brands[0], "Generic"));
     assert(!strcmp(machine_brands[1], "HP") && !strcmp(machine_labels[1], "HP OMEN 17-ck1xxx (8A1A)"));
     assert(!strcmp(machine_brands[2], "Lenovo") && !strcmp(machine_labels[2], "ThinkPad fixture"));
-    selected = mach_index(); rc_log[0] = '\0';
-    adjust(+1);
-    assert(!rc_log[0] && enter_row(selected));
-    int matches[] = { 0, 1, 2 };
-    test_cols = 160; machine_grid(matches, 3); assert(machine_columns() == 5);
-    assert(machine_cells[0].row < machine_cells[1].row && machine_cells[1].row < machine_cells[2].row);
-    test_cols = 110; assert(machine_columns() == 3);
-    test_cols = 24; assert(machine_columns() == 1);
+    selected = SR_MACH; rc_log[0] = '\0';
+    fixture_commit(+1);
+    assert(!rc_log[0] && setting_opens(setting_row_at(selected)));
     test_cols = 100;
     nkeys = keypos = 0; keys[nkeys++] = 'P'; keys[nkeys++] = 27; keys[nkeys++] = 27; /* the filter, then the list */
     pick_machine();
@@ -3095,7 +3318,7 @@ static void test_bluetooth(void)
     assert(!canvas_has("hp-omen-17-ck1"));
     snprintf(active_machine, sizeof active_machine, "%s", "hp-omen-17-ck1");
     char profile_line[512];
-    item_text(mach_index(), profile_line, sizeof profile_line);
+    item_text(SR_MACH, profile_line, sizeof profile_line);
     assert(strstr(profile_line, "HP OMEN 17-ck1xxx (8A1A)"));
     active_machine[0] = '\0';
     nkeys = keypos = 0; keys[nkeys++] = 'P'; keys[nkeys++] = 'a'; keys[nkeys++] = 'n'; keys[nkeys++] = '\n';
@@ -3159,12 +3382,12 @@ static void test_time_zone(void)
     tz_auto = 1;
     tor_on = clash_proxy = 0;
     for (clash_on = 0; clash_on < 2; clash_on++) { /* none, Clash's TUN */
-        item_text(tz_index(), line, sizeof line);
+        item_text(SR_TZ, line, sizeof line);
         assert(strstr(line, "Automatic: ") && !strstr(line, "paused"));
     }
     clash_on = 1;
-    selected = tz_index();
-    adjust(+1);
+    selected = SR_TZ;
+    fixture_commit(+1);
     assert(!strcmp(notice, "Enter: choose the time zone."));
     rc_log[0] = '\0';
     choose_zone("Automatic");
@@ -3184,9 +3407,9 @@ static void test_time_zone(void)
     pick_zone();
     assert(canvas_has("Automatic: from where the network is   (now)") && canvas_has("UTC"));
     tor_on = 1; /* through Clash or not */
-    item_text(tz_index(), line, sizeof line);
+    item_text(SR_TZ, line, sizeof line);
     assert(strstr(line, "Automatic paused (Tor): "));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(notice, "Automatic paused: Tor carries the network, so ipinfo.io is not asked. "
                            "Enter: choose a zone."));
     notice[0] = '\0';
@@ -3210,7 +3433,7 @@ static void test_time_zone(void)
 /* At the page's real keyboard/pointer dispatch, play the modal picker events. */
 static void pick_color(int key)
 {
-    assert(!page_key(key) && colors_settings_key(key));
+    assert(setting_dispatch(key));
     assert(keypos == nkeys);
 }
 
@@ -3228,15 +3451,15 @@ static void test_colors(void)
     draw();
     mouse = (struct pointer_event){ .col = 1, .row = sidebar_row(CAT_APPEARANCE),
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    assert(settings_pointer() == -1);
+    assert(fixture_settings_pointer() == -1);
     draw();
-    assert(category == CAT_APPEARANCE && in_page && selected == scheme_index());
+    assert(category == CAT_APPEARANCE && in_page && selected == SR_SCHEME);
     assert(canvas_has("Colors") && canvas_has("LOCachy Dark") && canvas_has("Scheme default #80C0FF") &&
            canvas_has("Wallpaper") && canvas_has("Lake.jpg"));
     int swatch = text_x() + THEME_LABEL_CELLS + 1;
-    assert(colors[item_row(scheme_index())][swatch] == BG && colors[item_row(scheme_index())][swatch + 1] == FG);
-    assert(colors[item_row(accent_index())][swatch] == ACCENT);
-    assert(page_key(K_RIGHT) && !rc_log[0]); /* selection is not a change */
+    assert(colors[item_row(SR_SCHEME)][swatch] == BG && colors[item_row(SR_SCHEME)][swatch + 1] == FG);
+    assert(colors[item_row(SR_ACCENT)][swatch] == ACCENT);
+    assert(setting_dispatch(K_RIGHT) && !rc_log[0]); /* selection is not a change */
 
     nkeys = keypos = 0;
     press(K_DOWN, 0, NULL);
@@ -3245,15 +3468,15 @@ static void test_colors(void)
     draw();
     assert(theme_get()->config.scheme == THEME_LIGHT && !theme_get()->config.custom_accent &&
            canvas_has("LOCachy Light") && colors[0][0] == theme_get()->rgb[THEME_BG] &&
-           colors[item_row(accent_index())][swatch] == theme_get()->config.accent);
+           colors[item_row(SR_ACCENT)][swatch] == theme_get()->config.accent);
     assert(!strcmp(rc_log, "color_scheme=light;") && strstr(notice, "Reopen foot"));
 
     /* A click on the accent's swatch opens the chooser, a click on its
      * Blue row applies exactly that preset. */
-    mouse.row = item_row(accent_index());
+    mouse.row = item_row(SR_ACCENT);
     mouse.col = swatch;
-    int key = settings_pointer();
-    assert(key == '\n' && selected == accent_index());
+    int key = fixture_settings_pointer();
+    assert(key == '\n' && selected == SR_ACCENT);
     mouse.row = 4;
     mouse.col = 3;
     nkeys = keypos = 0;
@@ -3261,7 +3484,7 @@ static void test_colors(void)
     pick_color(key);
     assert(theme_get()->config.accent == 0x3478D4 && theme_get()->config.custom_accent);
     draw();
-    assert(canvas_has("Blue #3478D4") && colors[item_row(accent_index())][swatch] == 0x3478D4);
+    assert(canvas_has("Blue #3478D4") && colors[item_row(SR_ACCENT)][swatch] == 0x3478D4);
 
     type_answer("#ab12ef");
     for (int i = nkeys - 1; i >= 0; i--) keys[i + 2] = keys[i];
@@ -3270,8 +3493,8 @@ static void test_colors(void)
     nkeys += 2;
     pick_color('\n');
     draw();
-    assert(canvas_has("Custom #AB12EF") && colors[item_row(accent_index())][swatch] == 0xAB12EF);
-    assert(page_key(K_UP) && selected == scheme_index());
+    assert(canvas_has("Custom #AB12EF") && colors[item_row(SR_ACCENT)][swatch] == 0xAB12EF);
+    assert(setting_dispatch(K_UP) && selected == SR_SCHEME);
     nkeys = keypos = 0;
     press(K_UP, 0, NULL);
     press('\n', 0, NULL);
@@ -3285,7 +3508,7 @@ static void test_colors(void)
     loaded = 0;
     draw();
     assert(canvas_has("LOCachy Dark") && canvas_has("Custom #AB12EF") && canvas_has("Lake.jpg"));
-    assert(page_key(K_DOWN) && selected == accent_index());
+    assert(setting_dispatch(K_DOWN) && selected == SR_ACCENT);
     rc_log[0] = '\0';
     type_answer("#abc");
     for (int i = nkeys - 1; i >= 0; i--) keys[i + 1] = keys[i];
@@ -3336,23 +3559,23 @@ static void test_pages(void)
     int page_before = settings_page;
     settings_page = 1;
     fake_nmtui = 0;
-    assert(open_page("network") && category == CAT_NETWORK && in_page && selected == nmtui_index());
-    assert(enter_row(nmtui_index()) && !network_settings_key(K_RIGHT));
+    assert(open_page("network") && category == CAT_NETWORK && in_page && selected == SR_NMTUI);
+    assert(setting_opens(setting_row_at(SR_NMTUI)) && setting_dispatch(K_RIGHT));
     draw();
     assert(canvas_has("Connections (Wi-Fi, Ethernet)") && canvas_has("not installed"));
-    assert(network_settings_key('\n') && nmtui_term_calls == 0 && strstr(notice, "nmtui is not installed"));
+    assert(setting_dispatch('\n') && nmtui_term_calls == 0 && strstr(notice, "nmtui is not installed"));
     fake_nmtui = 1;
     draw();
     assert(canvas_has("Enter: open nmtui"));
-    assert(network_settings_key('\n') && nmtui_term_calls == 1 && strstr(notice, "nmtui closed"));
+    assert(setting_dispatch('\n') && nmtui_term_calls == 1 && strstr(notice, "nmtui closed"));
     term_status = 7;
-    assert(network_settings_key('\n') && nmtui_term_calls == 2 && strstr(notice, "nmtui did not finish"));
+    assert(setting_dispatch('\n') && nmtui_term_calls == 2 && strstr(notice, "nmtui did not finish"));
     term_status = 0;
     settings_page = page_before;
     assert(open_page("power") && category == CAT_POWER && entry_of(selected) >= 0);
-    assert(open_page("devices") && category == CAT_DEVICES && selected == bt_index());
-    assert(open_page("date-time") && category == CAT_TIME && selected == tz_index());
-    assert(open_page("hardware") && category == CAT_SYSTEM && selected == hwinfo_index());
+    assert(open_page("devices") && category == CAT_DEVICES && selected == SR_BT);
+    assert(open_page("date-time") && category == CAT_TIME && selected == SR_TZ);
+    assert(open_page("hardware") && category == CAT_SYSTEM && selected == SR_HWINFO);
     assert(!open_page("../etc") && !open_page("") && !open_page("Network") && category == CAT_SYSTEM);
     int fds[2];
     char number[16];
@@ -3397,9 +3620,9 @@ static void test_power_profile_zram_search(void)
     assert(power_profile == PPROF_AUTO);
 
     show_category(CAT_POWER, 1);
-    selected = power_profile_index();
+    selected = SR_POWER_PROFILE;
     draw();
-    assert(category == CAT_POWER && !enter_row(power_profile_index()));
+    assert(category == CAT_POWER && !setting_opens(setting_row_at(SR_POWER_PROFILE)));
     assert(canvas_has("Power profile") && canvas_has("< Auto (battery power-saving) >"));
 
     static const char *const expected_rc[NPPROFS] = {
@@ -3411,21 +3634,21 @@ static void test_power_profile_zram_search(void)
     };
     for (int i = 0; i < NPPROFS; i++) {
         rc_log[0] = '\0';
-        adjust(+1);
+        fixture_commit(+1);
         hups_before++;
         assert(power_profile == expected_val[i] && !strcmp(rc_log, expected_rc[i]) && hups == hups_before);
     }
     rc_log[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     hups_before++;
     assert(power_profile == PPROF_PERF && !strcmp(rc_log, "power_profile=performance;") && hups == hups_before);
     rc_log[0] = '\0';
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_rc = 0;
     assert(power_profile == PPROF_PERF && !rc_log[0] && hups == hups_before && strstr(notice, "Cannot write"));
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     hups_before++;
     assert(power_profile == PPROF_AUTO && !strcmp(rc_log, "power_profile=auto;") && hups == hups_before);
 
@@ -3435,23 +3658,23 @@ static void test_power_profile_zram_search(void)
     assert(zram_on == 0);
     on_rc("zram", "1", NULL);
     assert(zram_on == 1);
-    selected = zram_index();
-    assert(!enter_row(zram_index()));
+    selected = SR_ZRAM;
+    assert(!setting_opens(setting_row_at(SR_ZRAM)));
     draw();
     assert(canvas_has("Compressed RAM swap (zram)") && canvas_has("[ON ]"));
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     hups_before++;
     assert(zram_on == 0 && !strcmp(rc_log, "zram=0;") && hups == hups_before);
-    item_text(zram_index(), line, sizeof line);
+    item_text(SR_ZRAM, line, sizeof line);
     assert(strstr(line, "Compressed RAM swap (zram)") && strstr(line, "[OFF]"));
     rc_log[0] = '\0';
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_rc = 0;
     assert(zram_on == 0 && !rc_log[0] && hups == hups_before && strstr(notice, "Cannot write"));
     rc_log[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     hups_before++;
     assert(zram_on == 1 && !strcmp(rc_log, "zram=1;") && hups == hups_before);
     puts("PASS Power profile and zram: on_rc parsing, cycling/toggling, rc.conf writes (including auto) and SIGHUP");
@@ -3460,7 +3683,7 @@ static void test_power_profile_zram_search(void)
      *    service_search, and search_docs. */
     static const char search_bind[] =
         "    <keybind key=\"SEARCH-KEY\"><action name=\"Execute\" command=\"/usr/local/bin/locachy-seat --window search\" /></keybind>\n";
-    assert(!strcmp(search_key, "Super+Space") && enter_row(search_key_index()));
+    assert(!strcmp(search_key, "Super+Space") && setting_opens(setting_row_at(SR_SEARCH_KEY)));
     labwc_written(search_bind, labwc_out, sizeof labwc_out);
     assert(strstr(labwc_out, "key=\"W-space\"") && !strstr(labwc_out, "SEARCH-KEY"));
 
@@ -3470,7 +3693,7 @@ static void test_power_profile_zram_search(void)
     assert(strstr(labwc_out, "key=\"A-space\"") && !strstr(labwc_out, "SEARCH-KEY"));
 
     show_category(CAT_APPEARANCE, 1);
-    selected = search_key_index();
+    selected = SR_SEARCH_KEY;
     draw();
     assert(category == CAT_APPEARANCE && canvas_has("Shortcuts") && canvas_has("Global search key") &&
            canvas_has("Alt+Space") && canvas_has("Global Search") &&
@@ -3512,21 +3735,21 @@ static void test_power_profile_zram_search(void)
     search_on = 0;
     on_rc("service_search", SEARCH_SERVICE, NULL);
     assert(search_on == 1);
-    selected = search_svc_index();
-    assert(!enter_row(search_svc_index()));
+    selected = SR_SEARCH_SVC;
+    assert(!setting_opens(setting_row_at(SR_SEARCH_SVC)));
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     hups_before++;
     assert(search_on == 0 && !strcmp(rc_log, "service_search=(none);") && hups == hups_before);
-    item_text(search_docs_index(), line, sizeof line);
+    item_text(SR_SEARCH_DOCS, line, sizeof line);
     assert(strstr(line, "(search service off)"));
     rc_log[0] = '\0';
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_rc = 0;
     assert(search_on == 0 && !rc_log[0] && hups == hups_before && strstr(notice, "Cannot write"));
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     hups_before++;
     assert(search_on == 1 && !strcmp(rc_log, "service_search=" SEARCH_SERVICE ";") && hups == hups_before);
 
@@ -3536,21 +3759,21 @@ static void test_power_profile_zram_search(void)
     assert(search_docs == 0);
     on_rc("search_docs", "1", NULL);
     assert(search_docs == 1);
-    selected = search_docs_index();
-    assert(!enter_row(search_docs_index()));
+    selected = SR_SEARCH_DOCS;
+    assert(!setting_opens(setting_row_at(SR_SEARCH_DOCS)));
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     hups_before++;
     assert(search_docs == 0 && !strcmp(rc_log, "search_docs=0;") && hups == hups_before);
-    item_text(search_docs_index(), line, sizeof line);
+    item_text(SR_SEARCH_DOCS, line, sizeof line);
     assert(strstr(line, "Document content indexing") && strstr(line, "[OFF]"));
     rc_log[0] = '\0';
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_rc = 0;
     assert(search_docs == 0 && !rc_log[0] && hups == hups_before && strstr(notice, "Cannot write"));
     rc_log[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     hups_before++;
     assert(search_docs == 1 && !strcmp(rc_log, "search_docs=1;") && hups == hups_before);
 
@@ -3569,8 +3792,10 @@ static void test_power_profile_zram_search(void)
     int hits_after_full = nhits;
     assert(hits_after_full > 0);
     for (int step = 0; step < 6; step++) {
-        page_move(step % 2 == 0 ? 1 : -1);
-        draw();
+        /* Drive row navigation and painting without polling jobs. */
+        setting_dispatch(step % 2 == 0 ? K_DOWN : K_UP);
+        settings_ui.dirty = UI_APP_ROW_DIRTY;
+        ui_app_draw(&settings_ui);
         assert(nhits == hits_after_full);
     }
     in_ui_loop = 0;
@@ -3625,8 +3850,8 @@ int main(int argc, char **argv)
     }
     int frame_before = frames;
     keys[0] = 27; nkeys = 1; keypos = 0;
-    selected = num_hw_items();
-    assert(screen_settings_key('\n') && frames > frame_before);
+    selected = SR_ARRANGE;
+    assert(setting_dispatch('\n') && frames > frame_before);
     assert(arrangement_button == MONITOR_BELOW && canvas_has("Below of HEADLESS-1"));
     puts("PASS key entry, four direction buttons, saved reload, reopen and fractional geometry");
     int b = monitor_index("HEADLESS-2");
@@ -3654,8 +3879,8 @@ int main(int argc, char **argv)
         mouse = (struct pointer_event){ .col = h.x, .row = h.y, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     }
     nkeys = 2; keypos = 0; keys[0] = -2; keys[1] = 27;
-    selected = num_hw_items();
-    assert(screen_settings_key('\n'));
+    selected = SR_ARRANGE;
+    assert(setting_dispatch('\n'));
     load_monitors();
     assert(monitors[monitor_index("HEADLESS-2")].place == MONITOR_LEFT);
     assert(arrangement_pointer_seen);
@@ -3784,9 +4009,10 @@ int main(int argc, char **argv)
     /* The main page: a click selects a row, on its value it changes it, the
      * wheel moves; a double click is Enter only where Enter acts. */
     build_row_maps();
-    int scale_item = -1;
-    for (int i = 0; i < nrow_maps; i++)
-        if (row_maps[i].field == 2) scale_item = num_hw_items() + 1 + i;
+    int scale_slot = nmonitors - 1;
+    while (scale_slot >= 0 && !m_is_connected(&monitors[scale_slot])) scale_slot--;
+    assert(scale_slot >= 0);
+    int scale_item = fixture_row(SR_MONITOR_SCALE, scale_slot);
     assert(scale_item > 0);
     settings_page = 1;
     selected = scale_item; /* the page of its category: Input & Output */
@@ -3794,62 +4020,60 @@ int main(int argc, char **argv)
     draw();
     assert(category == CAT_INPUT && canvas_has("Display & Monitor") && canvas_has("Mouse & Touchpad"));
     int phys = item_row(scale_item);
-    selected = bri_index();
+    selected = SR_BRI;
     mouse = (struct pointer_event){ .col = text_x() + 3, .row = phys, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    double scale_before = monitors[row_maps[scale_item - num_hw_items() - 1].mon_idx].scale;
-    assert(settings_pointer() == -1 && selected == scale_item && !editing);
+    double scale_before = monitors[setting_ref(scale_item)->slot].scale;
+    assert(fixture_settings_pointer() == -1 && selected == scale_item && !editing);
     mouse.col = text_x() + 43; /* (text and windows) */
-    selected = bri_index();
-    assert(settings_pointer() == -1 && selected == scale_item && !editing);
+    selected = SR_BRI;
+    assert(fixture_settings_pointer() == -1 && selected == scale_item && !editing);
     mouse.col = screen_cols() - 1; /* blank past the hint */
-    assert(settings_pointer() == -1 && !editing);
-    assert(monitors[row_maps[scale_item - num_hw_items() - 1].mon_idx].scale == scale_before);
+    assert(fixture_settings_pointer() == -1 && !editing);
+    assert(monitors[setting_ref(scale_item)->slot].scale == scale_before);
     mouse.col = text_x() + 38;
-    assert(settings_pointer() == K_RIGHT);
+    assert(fixture_settings_pointer() == K_RIGHT);
     mouse.col = text_x() + 33;
-    assert(settings_pointer() == K_LEFT);
+    assert(fixture_settings_pointer() == K_LEFT);
     mouse.clicks = 2;
-    assert(settings_pointer() == K_LEFT); /* not Enter: Enter here would leave */
-    mouse = (struct pointer_event){ .col = text_x() + 3, .row = item_row(num_hw_items()),
+    assert(fixture_settings_pointer() == K_LEFT); /* not Enter: Enter here would leave */
+    mouse = (struct pointer_event){ .col = text_x() + 3, .row = item_row(SR_ARRANGE),
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 2 };
-    assert(settings_pointer() == '\n' && selected == num_hw_items());
-    mouse = (struct pointer_event){ .col = text_x() + 3, .row = item_row(num_hw_items()), .wheel = -2 };
-    assert(settings_pointer() == -1 && selected == num_hw_items() + 2);
+    assert(fixture_settings_pointer() == '\n' && selected == SR_ARRANGE);
+    mouse = (struct pointer_event){ .col = text_x() + 3, .row = item_row(SR_ARRANGE), .wheel = -2 };
+    assert(fixture_settings_pointer() == -1);
+    int arranged = entry_of(SR_ARRANGE), advanced = 0;
+    for (int k = arranged + 1; k <= entry_of(selected); k++) advanced += entries[k].idx >= 0;
+    assert(advanced == 2);
     mouse = (struct pointer_event){ .col = 5, .row = 7 }; /* a motion */
-    assert(settings_pointer() == 0);
+    assert(fixture_settings_pointer() == 0);
     test_cols = 48;
     draw();
-    assert(!sidebar_width() && canvas_has("[Esc: back]"));
+    assert(!settings_ui.layout.sidebar.cols && canvas_has("[Esc: back]"));
     mouse = (struct pointer_event){ .col = 3, .row = screen_rows() - 1,
                                     .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
-    assert(settings_pointer() == 27 && page_key(27) && !in_page);
+    assert(fixture_settings_pointer() == 27 && setting_dispatch(27) && !in_page);
     test_cols = 100;
     draw();
     puts("PASS settings clicks: labels, hints and blank space only select; controls change; double click enters; "
          "wheel moves; narrow page has Back");
     /* The sidebar: every setting is in exactly one category; a click on a
      * category opens its page; keys go to the sidebar or the page. */
-    int counted[512] = { 0 }, total = num_hw_items() + 1 + nrow_maps + nrules;
-    for (int c = 0; c < NCATS; c++) {
-        nentries = 0;
-        category_entries(c);
-        for (int k = 0; k < nentries; k++) if (entries[k].idx >= 0) counted[entries[k].idx]++;
-    }
-    for (int i = 0; i < total; i++) assert(counted[i] == 1);
+    fixture_unique_rows();
     mouse = (struct pointer_event){ .col = 1, .row = sidebar_row(CAT_SYSTEM), .button = BTN_LEFT, .pressed = 1,
                                     .clicks = 1 };
-    assert(settings_pointer() == -1 && category == CAT_SYSTEM && in_page && selected == host_index());
+    assert(fixture_settings_pointer() == -1 && category == CAT_SYSTEM && in_page && selected == SR_HOST);
     draw();
     assert(canvas_has("About This System") && canvas_has("Hostname") && !canvas_has("Mouse & Touchpad"));
-    assert(colors[sidebar_row(CAT_SYSTEM)][1] != BG); /* the category shown is marked */
+    assert(colors[sidebar_row(CAT_SYSTEM)][1] != colors[sidebar_row(CAT_INPUT)][1]); /* selected category is marked */
     /* Clicking a sidebar visual separator row does nothing. */
     assert(sidebar_row(CAT_NETWORK) == sidebar_row(CAT_POWER) + 2);
     assert(sidebar_cat_at(sidebar_row(CAT_NETWORK) - 1) == -1);
     mouse = (struct pointer_event){ .col = 1, .row = sidebar_row(CAT_NETWORK) - 1, .button = BTN_LEFT, .pressed = 1,
                                     .clicks = 1 };
-    assert(settings_pointer() == 0 && category == CAT_SYSTEM && in_page && selected == host_index());
+    assert(fixture_settings_pointer() == 0 && category == CAT_SYSTEM && in_page && selected == SR_HOST);
     /* Short screen (< 21 rows): sidebar omits gaps and maps every category consecutively. */
     test_rows = 18;
+    draw();
     assert(page_rows() < NCATS + 5 && sidebar_row(0) == PAGE_TOP);
     for (int c = 0; c < NCATS; c++) {
         if (c > 0) assert(sidebar_row(c) == sidebar_row(c - 1) + 1);
@@ -3858,6 +4082,7 @@ int main(int argc, char **argv)
     assert(sidebar_cat_at(sidebar_row(NCATS - 1) + 1) == -1);
     /* Tall screen (>= 24 rows): sidebar inserts all 5 group gaps and round-trips every category. */
     test_rows = 24;
+    draw();
     assert(page_rows() >= NCATS + 5 && sidebar_row(0) == PAGE_TOP);
     assert(sidebar_row(NCATS - 1) - sidebar_row(0) == NCATS - 1 + 5);
     for (int c = 0; c < NCATS; c++) {
@@ -3868,32 +4093,32 @@ int main(int argc, char **argv)
     draw();
     in_page = 0;
     sidebar_key(K_UP);
-    assert(category == CAT_SOFTWARE && !in_page && selected == upd_index());
+    assert(category == CAT_SOFTWARE && !in_page && selected == SR_UPD);
     draw();
     assert(colors[sidebar_row(CAT_SOFTWARE)][1] == ACCENT && canvas_has("Software Update") &&
            canvas_has("Software Sources"));
     sidebar_key('\n');
     assert(in_page);
     show_category(CAT_TIME, 1);
-    assert(selected == lang_index());
+    assert(selected == SR_LANG);
     page_move(1);
-    assert(selected == tz_index());
+    assert(selected == SR_TZ);
     page_move(100);
-    assert(selected == tz_index() + 2);
+    assert(selected == SR_CLOCK);
     page_move(-100);
-    assert(selected == lang_index());
+    assert(selected == SR_LANG);
     /* / : every category's settings with the text, under "Category: Group". */
     snprintf(search, sizeof search, "%s", "bluetooth");
     build_entries();
-    assert(first_setting() == bt_index() && entry_of(bt_index() + 2) >= 0 && entry_of(ts_index()) < 0);
+    assert(first_setting() == SR_BT && entry_of(SR_BT_DEVICES) >= 0 && entry_of(SR_TS) < 0);
     assert(entries[0].idx == E_TITLE && strstr(entries[0].text, "Connected Devices: Bluetooth"));
     snprintf(search, sizeof search, "%s", "MAC on");
     build_entries();
-    assert(first_setting() == nw_index()); /* a saved network's, else new networks' */
+    assert(first_setting() == (nnets ? fixture_row(SR_NW, 0) : SR_MAC_DEFAULT)); /* a saved network's, else new networks' */
     search[0] = '\0';
-    selected = fc_index() + 4;
+    selected = SR_FC_CAMERA;
     draw();
-    assert(category == CAT_USERS && item_row(fc_index() + 4) >= PAGE_TOP && canvas_has("Camera for faces"));
+    assert(category == CAT_USERS && item_row(SR_FC_CAMERA) >= PAGE_TOP && canvas_has("Camera for faces"));
     load_repos(); /* as settings starts: locachy-repos status, above */
     for (int c = 0; c < NCATS; c++) { /* each page as it is shown: ROOT/page-N.txt */
         snprintf(snapshot, sizeof snapshot, "page-%d", c);
@@ -4002,8 +4227,8 @@ int main(int argc, char **argv)
     arrangement_selected = -1; arrangement_select(1); arrangement_draw();
     assert(arrangement_selected == monitor_anchor() && canvas_has("Selected:"));
     keys[0] = '\n'; keys[1] = 27; nkeys = 2; keypos = 0;
-    selected = num_hw_items();
-    assert(screen_settings_key('\n'));
+    selected = SR_ARRANGE;
+    assert(setting_dispatch('\n'));
     puts("PASS disconnected and origin protection; single screen page opens and returns");
     connector("HEADLESS-1", "disconnected\n", "1280x720\n");
     load_monitors();
@@ -4064,18 +4289,16 @@ int main(int argc, char **argv)
     load_monitors();
     puts("PASS settings saves each connected set independently; cable races do not save an incomplete topology");
     build_row_maps();
-    int scale_row = -1, h1 = monitor_index("HEADLESS-1");
-    for (int i = 0; i < nrow_maps; i++)
-        if (row_maps[i].mon_idx == h1 && row_maps[i].field == 2) scale_row = i;
+    int h1 = monitor_index("HEADLESS-1"), scale_row = fixture_row(SR_MONITOR_SCALE, h1);
     assert(scale_row >= 0 && monitors[h1].scale == 1.25);
-    selected = num_hw_items() + 1 + scale_row;
+    selected = scale_row;
     int before_rescales = rescales;
-    adjust(+1);
+    fixture_commit(+1);
     assert(rescales == before_rescales + 1 && strstr(notice, "Saved"));
     load_monitors();
     assert(monitors[monitor_index("HEADLESS-1")].scale == 1.5);
     fail_rename = 1;
-    adjust(+1);
+    fixture_commit(+1);
     fail_rename = 0;
     assert(rescales == before_rescales + 1 && strstr(notice, "Cannot save"));
     load_monitors();
@@ -4091,60 +4314,57 @@ int main(int argc, char **argv)
     build_row_maps();
     test_rows = 10;
     settings_page = 1;
-    selected = num_hw_items() + nrow_maps;
+    int last = nmonitors - 1;
+    while (last >= 0 && !m_is_connected(&monitors[last])) last--;
+    assert(last >= 0);
+    selected = fixture_row(SR_MONITOR_SCALE, last);
     draw();
     int physical_row = item_row(selected);
     assert(physical_row >= 2 && physical_row < test_rows - 2 && page_scroll > 0);
-    selected = 0;
+    selected = SR_POINTER;
     draw();
-    assert(page_scroll == 0 && item_row(0) == PAGE_TOP + 1); /* under its group's title */
+    assert(page_scroll == 0 && item_row(SR_POINTER) == PAGE_TOP + 1); /* under its group's title */
     settings_page = 0;
     test_rows = 35;
     puts("PASS internal-screen anchor preference and main-page selected-row scrolling");
     /* The labwc configuration: touch screens and pens on the internal screen. */
-    char *text = NULL;
-    size_t size = 0;
-    FILE *written = open_memstream(&text, &size);
-    assert(written);
-    labwc_line(written, "    <mapToOutput></mapToOutput>\n"); /* DP-3, the internal one, is connected */
+    char rendered[128];
+    const char *mapping = "    <mapToOutput></mapToOutput>\n";
+    labwc_written(mapping, rendered, sizeof rendered);
+    assert(!strcmp(rendered, "    <mapToOutput>DP-3</mapToOutput>\n"));
     connector("DP-3", "disconnected\n", "2560x1600\n");
     load_monitors();
-    labwc_line(written, "    <mapToOutput></mapToOutput>\n"); /* two external ones: left out */
+    labwc_written(mapping, rendered, sizeof rendered);
+    assert(!rendered[0]);
     connector("HEADLESS-2", "disconnected\n", "1280x720\n");
     connector("HEADLESS-3", "disconnected\n", "1920x1080\n");
     load_monitors();
-    labwc_line(written, "    <mapToOutput></mapToOutput>\n"); /* the only one */
-    labwc_line(written, "  <touch>\n");
-    assert(fclose(written) == 0);
-    assert(strcmp(text, "    <mapToOutput>DP-3</mapToOutput>\n    <mapToOutput>HEADLESS-1</mapToOutput>\n"
-                        "  <touch>\n") == 0);
-    free(text);
+    labwc_written("    <mapToOutput></mapToOutput>\n  <touch>\n", rendered, sizeof rendered);
+    assert(!strcmp(rendered, "    <mapToOutput>HEADLESS-1</mapToOutput>\n  <touch>\n"));
     puts("PASS labwc maps touch screens and pens to the internal screen, else the only one, else all");
     /* The terminal keys: a keybind each in labwc's names (base/key-action.c's
      * keys_to_labwc: a media key too; one that is two keys, none); no key, no
      * line. */
 #define RUN "><action name=\"Execute\" command=\"/usr/local/bin/locachy-app new foot\" /></keybind>\n"
     const char *bind = "    <keybind key=\"TERMINAL-KEY\"" RUN;
-    written = open_memstream(&text, &size);
-    assert(written);
-    labwc_line(written, bind); /* rc.conf has none: Ctrl+Alt+T */
+    char *text = labwc_fragment(bind); /* rc.conf has none: Ctrl+Alt+T */
+    assert(!strcmp(text, "    <keybind key=\"C-A-t\"" RUN));
+    free(text);
     snprintf(terminal_key, sizeof terminal_key, "Super+7,Ctrl+Shift+Enter Alt+Space Ctrl+VolumeUp Ctrl+Alt+T+Y");
-    labwc_line(written, bind);
+    text = labwc_fragment(bind);
+    assert(strcmp(text, "    <keybind key=\"W-7\"" RUN "    <keybind key=\"C-S-Return\"" RUN
+                        "    <keybind key=\"A-space\"" RUN "    <keybind key=\"C-XF86AudioRaiseVolume\"" RUN) == 0);
+    free(text);
     terminal_key[0] = '\0';
-    labwc_line(written, bind);
-    assert(fclose(written) == 0);
-    assert(strcmp(text, "    <keybind key=\"C-A-t\"" RUN "    <keybind key=\"W-7\"" RUN
-                        "    <keybind key=\"C-S-Return\"" RUN "    <keybind key=\"A-space\"" RUN
-                        "    <keybind key=\"C-XF86AudioRaiseVolume\"" RUN) == 0);
+    text = labwc_fragment(bind);
+    assert(!text[0]);
     free(text);
     puts("PASS labwc opens a window of foot for each of rc.conf's terminal keys, in its names");
-    written = open_memstream(&text, &size);
-    assert(written);
-    labwc_line(written, "<keybind key=\"HOME-KEY\"><action name=\"Execute\" command=\"/usr/local/lib/locachy/labwc-control --action home\" /></keybind>\n");
-    labwc_line(written, "<keybind key=\"LOCK-KEY\"><action name=\"Execute\" command=\"/usr/local/lib/locachy/labwc-control --action lock\" /></keybind>\n");
-    labwc_line(written, "<keybind key=\"SEARCH-KEY\"><action name=\"Execute\" command=\"/usr/local/bin/locachy-seat --window search\" /></keybind>\n");
-    labwc_line(written, "<keybind key=\"IME-KEY\"><action name=\"Execute\" command=\"/usr/bin/true\" /></keybind>\n");
-    assert(fclose(written) == 0);
+    text = labwc_fragment(
+        "<keybind key=\"HOME-KEY\"><action name=\"Execute\" command=\"/usr/local/lib/locachy/labwc-control --action home\" /></keybind>\n"
+        "<keybind key=\"LOCK-KEY\"><action name=\"Execute\" command=\"/usr/local/lib/locachy/labwc-control --action lock\" /></keybind>\n"
+        "<keybind key=\"SEARCH-KEY\"><action name=\"Execute\" command=\"/usr/local/bin/locachy-seat --window search\" /></keybind>\n"
+        "<keybind key=\"IME-KEY\"><action name=\"Execute\" command=\"/usr/bin/true\" /></keybind>\n");
     assert(strstr(text, "key=\"W-Escape\"") && strstr(text, "key=\"C-A-Escape\"") &&
            strstr(text, "key=\"C-A-Super_L\"") && strstr(text, "key=\"W-l\"") &&
            strstr(text, "key=\"W-space\"><action name=\"Execute\" command=\"/usr/local/bin/locachy-seat --window search\""));
@@ -4163,44 +4383,44 @@ int main(int argc, char **argv)
     /* Installed and on are two rows: on only once installed (off: the network
      * goes direct); removing switches it off first. Then a network's MAC. */
     allow_rc = 1;
-    selected = ts_index() + 1;
-    adjust(+1);
+    selected = SR_TS_ENABLE;
+    fixture_commit(+1);
     assert(!tailscale_enabled && strstr(notice, "not installed") && forks == 0);
-    selected = ts_index();
-    adjust(+1);
+    selected = SR_TS;
+    fixture_commit(+1);
     assert(forks == 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("tailscale")) &&
            !tailscale_enabled);
     pkg_job = 0;
     fake_tailscale = 1;
     packages_changed();
-    selected = ts_index() + 1;
-    adjust(+1);
+    selected = SR_TS_ENABLE;
+    fixture_commit(+1);
     char ts_log[256];
     snprintf(ts_log, sizeof ts_log, "service_tailscale=%s;", module_rc_value("tailscale", "service_tailscale"));
     assert(tailscale_enabled && !strcmp(rc_log, ts_log) && hups == 1); /* that key alone */
     rc_log[0] = '\0';
     const char *ts_line[] = { "service_tailscale", module_rc_value("tailscale", "service_tailscale"), NULL };
     rc_policy = ts_line; /* rc.conf has the line now */
-    selected = ts_index();
-    adjust(+1);
+    selected = SR_TS;
+    fixture_commit(+1);
     rc_policy = NULL;
     assert(!tailscale_enabled && !strcmp(rc_log, "service_tailscale=(none);") && hups == 2);
     assert(forks == 2 && !strcmp(pkg_action, "remove"));
     pkg_job = 0;
-    selected = cl_index() + 1;
-    adjust(+1);
+    selected = SR_CL_MODE;
+    fixture_commit(+1);
     assert(!clash_on && strstr(notice, "not installed"));
     fake_mihomo = 1;
     packages_changed();
     rc_log[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(clash_on && !clash_proxy && !strcmp(net_last, "tor=- clash=tun") && !rc_log[0]);
-    adjust(-1);
+    fixture_commit(-1);
     assert(!clash_on && !strcmp(net_last, "tor=- clash=off") && !rc_log[0] && strstr(notice, "direct"));
-    adjust(+1);
-    selected = cl_index();
+    fixture_commit(+1);
+    selected = SR_CL;
     net_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(!clash_on && !strcmp(net_last, "tor=- clash=off") && !rc_log[0] && forks == 3 &&
            !strcmp(pkg_action, "remove"));
     pkg_job = 0;
@@ -4208,106 +4428,107 @@ int main(int argc, char **argv)
          "(settings writes no rc.conf line), off goes direct, removing switches off first");
     nnets = 1;
     snprintf(nets[0].name, sizeof nets[0].name, "Home");
-    selected = nw_index();
-    adjust(+1);
+    selected = fixture_row(SR_NW, 0);
+    fixture_commit(+1);
     assert(nets[0].mac == 1 && forks == 4 && strstr(notice, "a new MAC address each time"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(nets[0].mac == 2 && forks == 5 && strstr(notice, "the card's real MAC address"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(nets[0].mac == 0 && forks == 6 && strstr(notice, "the same each time"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(nets[0].mac == 2 && forks == 7);
-    adjust(+1);
-    assert(wp_index() == nw_index() + 2);
+    fixture_commit(+1);
+    assert(setting_category(SR_WP) == CAT_APPEARANCE);
     puts("PASS a saved network's MAC: its own, a new one each time or the card's real one, through nmcli");
     /* New networks (and saved ones that name none): NetworkManager's drop-in. */
     char nmconf[1400], nmtext[512] = "";
     snprintf(nmconf, sizeof nmconf, "%s/nm-mac.conf", root);
-    selected = nw_index() + nnets;
-    adjust(+1);
+    selected = SR_MAC_DEFAULT;
+    fixture_commit(+1);
     int nmfd = open(nmconf, O_RDONLY);
     ssize_t got = nmfd >= 0 ? read(nmfd, nmtext, sizeof nmtext - 1) : 0;
     nmtext[got > 0 ? got : 0] = '\0';
     if (nmfd >= 0) close(nmfd);
     assert(mac_default == 1 && strstr(nmtext, "wifi.cloned-mac-address=random\nethernet.cloned-mac-address=random\n") &&
            strstr(notice, "a new one each time"));
-    selected = nw_index() + nnets;
-    adjust(-1);
+    selected = SR_MAC_DEFAULT;
+    fixture_commit(-1);
     assert(mac_default == 0 && access(nmconf, F_OK) != 0 && strstr(notice, "the same each time"));
     nnets = 0;
     puts("PASS new networks' MAC: a drop-in for NetworkManager, none for the default");
     int hups_before = hups;
     rc_log[0] = '\0';
-    selected = sec_index() + 1;
+    selected = SR_AUTO_LOCK;
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(auto_lock && !rc_log[0] && hups == hups_before && security_job &&
            !strcmp(jobs_double_last, "security-policy set auto-lock off"));
     static const char *const auto_off[] = { "auto_lock", "0", NULL };
     security_job_ends(auto_off, 0);
     assert(!auto_lock && hups == hups_before && strstr(notice, "do not lock"));
     char auto_line[512];
-    int lock_row = sec_index() + 4, category_before_lock = category;
+    int lock_row = SR_LOCK_AFTER, category_before_lock = category;
     show_category(CAT_SECURITY, 1);
-    int screen_locking = entry_of(sec_index() + 1) - 1;
+    int screen_locking = entry_of(SR_AUTO_LOCK) - 1;
     assert(screen_locking >= 0 && entries[screen_locking].idx == E_TITLE &&
            !strcmp(entries[screen_locking].text, "Screen Locking") && entry_of(lock_row) == screen_locking + 4);
-    item_text(sec_index() + 1, auto_line, sizeof auto_line);
+    item_text(SR_AUTO_LOCK, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "Auto-lock") && strstr(auto_line, "[OFF]"));
     item_text(lock_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "Lock screen after") && strstr(auto_line, "< 10 min >"));
     selected = lock_row;
-    adjust(-1);
+    fixture_commit(-1);
     assert(!auto_lock && lock_after == 5 && !strcmp(rc_log, "lock_after=5;") && hups == hups_before + 1);
     item_text(lock_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< 5 min >"));
     show_category(category_before_lock, 1);
     rc_log[0] = '\0';
     hups_before = hups;
-    selected = lock_mode_index();
+    selected = SR_LOCK_MODE;
     int jobs_before = jobs_double_count;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!lock_high && jobs_double_count == jobs_before && strstr(notice, "Turn Auto-lock on first"));
-    selected = sec_index() + 1;
+    selected = SR_AUTO_LOCK;
     jobs_double_ended = 0;
-    adjust(-1);
+    fixture_commit(-1);
     assert(!auto_lock && !rc_log[0] && security_job &&
            !strcmp(jobs_double_last, "security-policy set auto-lock on"));
     static const char *const auto_on[] = { "auto_lock", "1", NULL };
     security_job_ends(auto_on, 0);
     assert(auto_lock && lock_after == 5 && hups == hups_before && strstr(notice, "lock the screen"));
     puts("PASS Auto-lock: off and on are one security-policy job each; off retains its editable idle timeout");
-    selected = sec_index() + 2;
+    selected = SR_LOGIN;
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!login_skip && !rc_log[0] && hups == hups_before && security_job &&
            !strcmp(jobs_double_last, "security-policy set login-skip on"));
     static const char *const skip[] = { "login_skip", "1", NULL };
     security_job_ends(skip, 0);
     assert(login_skip && hups == hups_before && strstr(notice, "home at once"));
     jobs_double_ended = 0;
-    adjust(-1);
+    fixture_commit(-1);
     assert(login_skip && !rc_log[0] && security_job &&
            !strcmp(jobs_double_last, "security-policy set login-skip off"));
     security_job_ends(NULL, 0);
     assert(!login_skip && hups == hups_before && strstr(notice, "the lock screen first"));
-    assert(sec_index() == link_index() + 1 && fp_index() == sec_index() + 6 && fc_index() == fp_index() + 4);
+    assert(setting_spec(SR_SEC)->section == setting_spec(SR_FP)->section &&
+           setting_spec(SR_FP)->section == setting_spec(SR_FC)->section);
     puts("PASS Password at boot: off and on are one security-policy job each; the job writes login_skip and tells "
          "process 1, the settings window writes nothing");
     rc_log[0] = '\0';
     selected = lock_row;
-    adjust(+1);
+    fixture_commit(+1);
     assert(lock_after == 10 && !strcmp(rc_log, "lock_after=10;") && hups == hups_before + 1);
-    for (int i = 0; i < 4; i++) adjust(-1);
+    for (int i = 0; i < 4; i++) fixture_commit(-1);
     assert(lock_after == 0 && strstr(rc_log, "lock_after=0;") && strstr(notice, "Never"));
     on_rc("lock_after", "0", NULL);
     item_text(lock_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< never >"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(lock_after == 60 && strstr(rc_log, "lock_after=60;") && hups == hups_before + 6);
     puts("PASS Lock screen after: 10 min by default, presets include never, written as lock_after");
 
-    int grace_row = sec_index() + 5;
+    int grace_row = SR_LOCK_GRACE;
     show_category(CAT_SECURITY, 1);
     assert(entry_of(grace_row) == entry_of(lock_row) + 1);
     assert(lock_grace == 5);
@@ -4316,14 +4537,14 @@ int main(int argc, char **argv)
     rc_log[0] = '\0';
     hups_before = hups;
     selected = grace_row;
-    adjust(-1);
+    fixture_commit(-1);
     assert(lock_grace == 0 && !strcmp(rc_log, "lock_grace=0;") && hups == hups_before + 1);
     item_text(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< no >"));
-    adjust(+1);
-    adjust(+1);
+    fixture_commit(+1);
+    fixture_commit(+1);
     assert(lock_grace == 30 && strstr(rc_log, "lock_grace=30;") && strstr(notice, "30 seconds"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(lock_grace == 60);
     item_text(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "< 1 min >"));
@@ -4332,7 +4553,7 @@ int main(int argc, char **argv)
     lock_high = 1;
     item_text(grace_row, auto_line, sizeof auto_line);
     assert(strstr(auto_line, "high threat level"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(lock_grace == 5 && strstr(notice, "high threat level"));
     lock_high = 0;
     show_category(category_before_lock, 1);
@@ -4340,27 +4561,27 @@ int main(int argc, char **argv)
     /* Software sources: the automatic ranking row cycles rc.conf's repos_rank_days
      * (by hand, 1, 2, 3, 5, 7, 14, and round again); its line says when the next is. */
     rc_log[0] = '\0';
-    selected = rank_auto_index();
-    assert(repos_rank_days == 1 && tnet_index() == rank_auto_index() + 1 && repo_index() + NREPO_SECTIONS + 2 == tnet_index());
-    adjust(+1);
+    selected = SR_RANK_AUTO;
+    assert(repos_rank_days == 1 && setting_spec(SR_REPO)->section == setting_spec(SR_RANK_AUTO)->section);
+    fixture_commit(+1);
     assert(repos_rank_days == 2 && !strcmp(rc_log, "repos_rank_days=2;") && strstr(notice, "every 2 days"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(repos_rank_days == 1 && !strcmp(rc_log, "repos_rank_days=2;repos_rank_days=1;"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(repos_rank_days == 0 && strstr(rc_log, "repos_rank_days=0;") && strstr(notice, "by hand only"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(repos_rank_days == 14); /* past the first, the last */
-    adjust(+1);
+    fixture_commit(+1);
     assert(repos_rank_days == 0);
     fail_rc = 1;
     snprintf(notice, sizeof notice, "%s", "untouched");
-    adjust(+1);
+    fixture_commit(+1);
     assert(repos_rank_days == 0 && strstr(notice, "Cannot write") && strstr(notice, "rc.conf"));
     fail_rc = 0;
     int category_before = category, page_before_rank = settings_page;
     settings_page = 1;
     show_category(CAT_SOFTWARE, 1);
-    selected = rank_auto_index();
+    selected = SR_RANK_AUTO;
     draw();
     assert(canvas_has("Rank mirrors automatically") && canvas_has("< only by hand >") && canvas_has("next 2026-11-12 03:14"));
     repos_rank_days = 1;
@@ -4372,32 +4593,32 @@ int main(int argc, char **argv)
     /* Fingerprints: installed and on are two rows, as for Tailscale. */
     rc_log[0] = '\0';
     int forks_before = forks;
-    selected = fp_index() + 1;
-    adjust(+1);
+    selected = SR_FP_ENABLE;
+    fixture_commit(+1);
     assert(!fingerprint_on && strstr(notice, "not installed") && !rc_log[0]);
-    selected = fp_index();
-    adjust(+1);
+    selected = SR_FP;
+    fixture_commit(+1);
     assert(forks == forks_before + 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("fprintd")));
-    selected = fp_index() + 1;
-    adjust(+1);
+    selected = SR_FP_ENABLE;
+    fixture_commit(+1);
     assert(strstr(notice, "still being installed") && !fingerprint_on);
     pkg_job = 0;
     fake_fprintd = 1;
     packages_changed();
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!fingerprint_on && !rc_log[0] && security_job &&
            !strcmp(jobs_double_last, "security-policy set fingerprint on"));
     static const char *const fp_on[] = { "unlock_fingerprint", "1", NULL };
     security_job_ends(fp_on, 0);
     assert(fingerprint_on && strstr(notice, "take a fingerprint"));
-    selected = fp_index() + 3;
+    selected = SR_FP_ADD;
     assert(fp_next == 0);
-    adjust(-1);
+    fixture_commit(-1);
     assert(fp_next == NFINGERS - 1 && !strcmp(fingers[fp_next], "left-little-finger"));
     rc_log[0] = '\0';
-    selected = fp_index();
-    adjust(+1);
+    selected = SR_FP;
+    fixture_commit(+1);
     char fp_job[256];
     snprintf(fp_job, sizeof fp_job, "pkg-remove %s", module_packages("fprintd"));
     assert(security_job && !rc_log[0] && !strcmp(pkg_action, "remove") && !strcmp(jobs_double_last, fp_job));
@@ -4417,7 +4638,7 @@ int main(int argc, char **argv)
     assert(next_face_camera(+1) == 0 && !strcmp(face_choice, "/dev/video128"));
     assert(next_face_camera(+1) == 0 && !face_choice[0]);
     assert(next_face_camera(-1) == 0 && !strcmp(face_choice, "/dev/video128"));
-    assert(enter_row(fc_index() + 4));
+    assert(setting_opens(setting_row_at(SR_FC_CAMERA)));
     file_text("howdy.ini", "[video]\ndevice_path=/dev/missing\n");
     face_choice_loaded = 0;
     load_face_camera();
@@ -4441,59 +4662,28 @@ int main(int argc, char **argv)
     face_choice[0] = '\0';
     puts("PASS camera candidates from capture enumeration, automatic choice and preview without configuration writes");
     /* With both unlock ways on, sudo names both PAM services. */
-    assert(fc_index() == fp_index() + 4 && rclone_index() == fc_index() + 7 &&
-           lang_index() == rclone_index() + 3 && host_index() == lang_index() + 1 &&
-           ime_index() == host_index() + 1 && tpm_index() == ime_index() + 2 &&
-           sb_index() == tpm_index() + 1 && hsi_index() == sb_index() + 1 &&
-           lock_mode_index() == hsi_index() + 1 && duress_index() == lock_mode_index() + 1 &&
-           bri_index() == duress_index() + 2 && mach_index() == bri_index() + 1 &&
-           upd_index() == mach_index() + 1 && boot_index() == upd_index() + 5 && opt_index() == boot_index() + 5 &&
-           repo_index() == opt_index() + opt_count() && rank_auto_index() == repo_index() + NREPO_SECTIONS + 1 &&
-           tnet_index() == rank_auto_index() + 1 &&
-           circ_index() == tnet_index() + 1 && clicks_index() == circ_index() + 3 &&
-           imek_index() == clicks_index() + 1 &&
-           system_keymap_index() == imek_index() + NIME_KEYS && kb_index() == system_keymap_index() + 1 &&
-           bat_page_index() == kb_index() + nkeyboards_seen && bat_adaptive_index() == bat_page_index() + 1 &&
-           bat_full_index() == bat_adaptive_index() + 1 && bat_thresh_index() == bat_full_index() + 1 &&
-           hwinfo_index() == bat_thresh_index() + power_thresh_count() && hwcopy_index() == hwinfo_index() + 1 &&
-           nmtui_index() == hwcopy_index() + 1 && extd_index() == nmtui_index() + 1 &&
-           cpu_opt_index() == extd_index() + 1 && blank_index() == cpu_opt_index() + 1 &&
-           power_profile_index() == blank_index() + 2 && zram_index() == power_profile_index() + 1 &&
-           search_key_index() == zram_index() + 1 && search_svc_index() == search_key_index() + 1 &&
-           search_docs_index() == search_svc_index() + 1 &&
-           gpu_driver_index() == search_docs_index() + 1 && gpu_gsp_index() == gpu_driver_index() + 1 &&
-           gpu_unlock_index() == gpu_gsp_index() + 1 && gpu_power_index() == gpu_unlock_index() + 1 &&
-           nvidia_powerd_index() == gpu_power_index() + 1 &&
-           gpu_graphics_index() == nvidia_powerd_index() + 1 &&
-           storage_vols_index() == gpu_graphics_index() + 3 &&
-           storage_disks_index() == storage_vols_index() + nstorage_vols &&
-           ssh_index() == storage_disks_index() + 1 &&
-           vm_apps_index() == ssh_index() + 5 &&
-           vm_new_index() == vm_apps_index() + nvm_apps &&
-           winmaint_conf_index() == vm_new_index() + 1 &&
-           winiso_index() == winmaint_conf_index() + 1 &&
-           num_hw_items() == winiso_index() + 3);
-    selected = extd_index();
-    adjust(+1);
+    assert(setting_category(SR_FP) == CAT_USERS && setting_category(SR_FC) == CAT_USERS);
+    selected = SR_EXTD;
+    fixture_commit(+1);
     assert(extd_decode == EXTD_HW);
-    adjust(+1);
+    fixture_commit(+1);
     assert(extd_decode == EXTD_SW);
-    adjust(+1);
+    fixture_commit(+1);
     assert(extd_decode == EXTD_AUTO);
-    selected = cpu_opt_index();
-    adjust(+1);
+    selected = SR_CPU_OPT;
+    fixture_commit(+1);
     assert(cpu_opt_auto >= 0);
     cpu_opt_auto = -1;
     rc_set("cpu_opt", NULL);
     rc_set("extdisplay_decode", NULL);
     puts("PASS extended display video mode and CPU optimization settings rows toggle cleanly");
     forks_before = forks;
-    selected = ime_index();
-    adjust(+1);
+    selected = SR_IME;
+    fixture_commit(+1);
     assert(forks == forks_before + 1 && !strcmp(pkg_action, "install") && !strcmp(pkg_name, module_packages("ime")));
     pkg_job = 0;
-    selected = ime_index() + 1;
-    adjust(+1);
+    selected = SR_IME_ZH;
+    fixture_commit(+1);
     /* fontconfig has no font for Chinese here: Pinyin brings the CJK fonts, and the input method. */
     char ime_all[512];
     snprintf(ime_all, sizeof ime_all, "%s ", module_packages("cjk-fonts"));
@@ -4505,13 +4695,13 @@ int main(int argc, char **argv)
     packages_changed();
     fake_rime_zh = 1;
     packages_changed();
-    adjust(+1);
+    fixture_commit(+1);
     assert(forks == forks_before + 3 && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, module_packages("ime-zh")));
     pkg_job = 0;
     fake_rime_zh = 0;
     packages_changed();
-    selected = ime_index();
-    adjust(+1);
+    selected = SR_IME;
+    fixture_commit(+1);
     /* Pinyin is gone already: removing the input method is its packages alone. */
     assert(forks == forks_before + 4 && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, module_packages("ime")));
     pkg_job = 0;
@@ -4521,8 +4711,8 @@ int main(int argc, char **argv)
     char cam[32], local[1400];
     int has_camera = camera(cam, sizeof cam);
     forks_before = forks;
-    selected = fc_index();
-    adjust(+1);
+    selected = SR_FC;
+    fixture_commit(+1);
     assert(has_camera ? forks == forks_before + 1 && !strcmp(pkg_name, module_packages("howdy")) &&
                         !strcmp(pkg_action, "install")
                       : forks == forks_before && strstr(notice, "No camera"));
@@ -4530,22 +4720,22 @@ int main(int argc, char **argv)
     /* What computes them: without NVIDIA's driver the CPU, nothing to choose. */
     snprintf(local, sizeof local, "%s/pacman-local", root);
     assert(mkdir(local, 0755) == 0 || errno == EEXIST);
-    selected = fc_index() + 1;
+    selected = SR_FC_ENGINE;
     rc_log[0] = '\0';
     forks_before = forks;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!face_cuda() && !rc_log[0] && forks == forks_before && strstr(notice, "NVIDIA's driver"));
     /* With it: CUDA unless rc.conf says the CPU; the row goes between them,
      * and once a dlib is installed, the other takes its place. */
     fake_nvidia = 1;
     assert(face_cuda() && !strcmp(dlib_package(face_cuda()), "python-dlib-cuda"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!face_cuda() && !strcmp(rc_log, "face_dlib=cpu;") && forks == forks_before && strstr(notice, "the CPU"));
     snprintf(local, sizeof local, "%s/pacman-local/python-dlib-20.0.1-2", root);
     assert(mkdir(local, 0755) == 0);
     pkg_db_forget();
     assert(dlib_installed() == 1);
-    adjust(-1);
+    fixture_commit(-1);
     assert(face_cuda() && strstr(rc_log, "face_dlib=cuda;") && forks == forks_before + 1 &&
            !strcmp(pkg_action, "swap") && !strcmp(pkg_name, "python-dlib python-dlib-cuda") &&
            strstr(notice, "python-dlib-cuda"));
@@ -4554,16 +4744,16 @@ int main(int argc, char **argv)
     pkg_db_forget();
     fake_nvidia = 0;
     face_dlib[0] = '\0';
-    selected = fc_index() + 2;
-    adjust(+1);
+    selected = SR_FC_ENABLE;
+    fixture_commit(+1);
     assert(!face_on && strstr(notice, "not installed"));
     fingerprint_on = face_on = 1;
     fake_howdy = 1;
     packages_changed();
     rc_log[0] = '\0';
     jobs_double_ended = 0;
-    selected = fc_index() + 2;
-    adjust(+1);
+    selected = SR_FC_ENABLE;
+    fixture_commit(+1);
     assert(face_on && !rc_log[0] && security_job && !strcmp(jobs_double_last, "security-policy set face off"));
     security_job_ends(NULL, 0);
     assert(!face_on && strstr(notice, "no longer unlocks"));

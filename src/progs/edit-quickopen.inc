@@ -151,7 +151,6 @@ static struct {
     struct qo_entry *e;
     int n, size;
     int *shown, nshown;      /* the entries filtered, in order */
-    int sel, top;
     char base[PATH_MAX + 1]; /* the project's folder and its "/" */
 } qo;
 
@@ -296,14 +295,12 @@ static void qo_filter(const char *text)
     qsort(qo.shown, (size_t)qo.nshown, sizeof *qo.shown, pattern[0] ? qo_by_score : qo_by_opened);
 }
 
-/* reselectFirst: the previous document when nothing is typed and there are
- * views of more than one, else the first. */
-static void qo_reselect(const char *text)
+/* The previous document is selected first until a filter is entered. */
+static int qo_initial(const char *text)
 {
     int views = 0;
     for (int s = 0; s < nspaces; s++) views += spaces[s].ntabs;
-    qo.sel = views > 1 && qo.nshown > 1 && !text[0] ? 1 : 0;
-    qo.top = 0;
+    return views > 1 && qo.nshown > 1 && !*text;
 }
 
 struct qo_box {
@@ -326,49 +323,34 @@ static void qo_geometry(struct qo_box *b)
     b->list = b->h - 1;
 }
 
-static void qo_draw(const struct field *f)
+static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
 {
-    struct qo_box b;
-    draw();
-    ui_hits_clear();
-    qo_geometry(&b);
-    screen_fill(b.x, b.y, b.w, b.h, C_WINDOW);
-    draw_field(b.x + 1, b.y, b.w - 2, f, 1, C_FIELD);
-    if (qo.sel < qo.top) qo.top = qo.sel;
-    if (qo.sel >= qo.top + b.list) qo.top = qo.sel - b.list + 1;
-    char pattern[1024];
-    qo_pattern(f->s, pattern, sizeof pattern);
-    const char *name_pattern = strrchr(pattern, '/') ? strrchr(pattern, '/') + 1 : pattern;
-    for (int r = 0; r < b.list && qo.top + r < qo.nshown; r++) {
-        int i = qo.top + r, row = b.y + 1 + r, on = i == qo.sel;
-        struct qo_entry *e = &qo.e[qo.shown[i]];
-        uint32_t bg = on ? C_FOCUS : C_WINDOW;
-        screen_fill(b.x, row, b.w, 1, bg);
-        /* The name (an open document's as Kate's bold: the window text, a
-         * project file's dimmer), the matched characters in the link colour,
-         * then the folder in grey. */
-        int m[FUZZY_MAX], nm = 0, score, x = b.x + 1, k = 0, c = 0;
-        if (name_pattern[0]) fuzzy_match(name_pattern, e->name, &score, m, &nm);
-        for (const char *p = e->name; *p && x < b.x + b.w - 1; c++) {
-            size_t n;
-            uint32_t cp = text_decode(p, strlen(p), &n);
-            char one[8];
-            one[text_put(one, cp)] = '\0';
-            while (k < nm && m[k] < c) k++;
-            uint32_t fg = k < nm && m[k] == c ? (on ? C_ON_FOCUS(0xFFFFFF) : C_LINK) :
-                          on ? C_ON_FOCUS(0x2A2E32) : e->doc ? C_WTEXT : theme_rgb(THEME_DIM, 0xBDC3C7);
-            put_text(x, row, b.x + b.w - 1, one, fg, bg);
-            x += screen_char_cells(cp);
-            p += n ? n : 1;
-        }
-        char folder[PATH_MAX];
-        snprintf(folder, sizeof folder, "%s", e->rel);
-        size_t fl = strlen(folder), nl = strlen(e->name);
-        if (fl > nl && folder[fl - nl - 1] == '/' && strcmp(folder + fl - nl, e->name) == 0) folder[fl - nl - 1] = '\0';
-        put_text(x + 1, row, b.x + b.w - 1, folder, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
-        ui_hit(b.x, row, b.w, 1, HIT_QUICKOPEN + i);
+    const char *name_pattern = arg;
+    struct qo_entry *e = &qo.e[qo.shown[i]];
+    uint32_t bg = on ? C_FOCUS : C_WINDOW;
+    screen_fill(r.col, r.row, r.cols, 1, bg);
+    /* The name (an open document's as Kate's bold: the window text, a
+     * project file's dimmer), the matched characters in the link colour,
+     * then the folder in grey. */
+    int m[FUZZY_MAX], nm = 0, score, x = r.col + 1, k = 0, c = 0;
+    if (name_pattern[0]) fuzzy_match(name_pattern, e->name, &score, m, &nm);
+    for (const char *p = e->name; *p && x < r.col + r.cols - 1; c++) {
+        size_t n;
+        uint32_t cp = text_decode(p, strlen(p), &n);
+        char one[8];
+        one[text_put(one, cp)] = '\0';
+        while (k < nm && m[k] < c) k++;
+        uint32_t fg = k < nm && m[k] == c ? (on ? C_ON_FOCUS(0xFFFFFF) : C_LINK) :
+                      on ? C_ON_FOCUS(0x2A2E32) : e->doc ? C_WTEXT : theme_rgb(THEME_DIM, 0xBDC3C7);
+        put_text(x, r.row, r.col + r.cols - 1, one, fg, bg);
+        x += screen_char_cells(cp);
+        p += n ? n : 1;
     }
-    screen_flush();
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof folder, "%s", e->rel);
+    size_t fl = strlen(folder), nl = strlen(e->name);
+    if (fl > nl && folder[fl - nl - 1] == '/' && strcmp(folder + fl - nl, e->name) == 0) folder[fl - nl - 1] = '\0';
+    put_text(x + 1, r.row, r.col + r.cols - 1, folder, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
 }
 
 /* slotReturnPressed: the document shown, or the file opened, in the active
@@ -407,68 +389,57 @@ static void qo_open(int i, const char *text)
 static void quick_open(void)
 {
     struct field f = { 0 };
+    struct qo_box b;
+    char pattern[sizeof f.s] = "";
     qo_build();
-    qo_filter("");
-    qo_reselect("");
+    qo_filter(pattern);
+    struct ui_list rows = { .selected = qo_initial(pattern), .wheel_rows = WHEEL_LINES,
+        .hit_base = HIT_QUICKOPEN, .draw = qo_draw_row };
+    ime_set_focus(1);
     for (;;) {
-        qo_draw(&f);
-        struct qo_box b;
-        qo_geometry(&b);
+        draw(); ui_hits_clear(); qo_geometry(&b);
+        rows.area = (struct ui_rect){ b.x, b.y + 1, b.w, b.list };
+        rows.page_rows = b.list - 1;
+        rows.count = qo.nshown;
+        const char *slash = strrchr(pattern, '/');
+        rows.arg = (void *)(slash ? slash + 1 : pattern);
+        screen_fill(b.x, b.y, b.w, b.h, C_WINDOW);
+        draw_field(b.x + 1, b.y, b.w - 2, &f, 1, C_FIELD);
+        ui_list_draw(&rows); screen_flush();
         int key = key_poll_timeout(-1, -1), mods = keys_modifiers();
-        if (key == K_SHOWN || key == 0) continue;
+        if (quit_key(key, mods) || key == 27) break;
+        if (!key || key == K_SHOWN) continue;
+        struct ui_input in = ui_input_decode(key, mods, 0);
         if (key == K_POINTER) {
-            const struct pointer_event *e = pointer_last();
-            if ((e->button == BTN_LEFT || e->button == BTN_RIGHT) && e->pressed) {
-                int id = ui_hit_at(e->col, e->row);
-                if (e->button == BTN_LEFT && id >= HIT_QUICKOPEN && id < HIT_QUICKOPEN + qo.nshown) {
-                    qo.sel = id - HIT_QUICKOPEN; /* a click opens (Kate's clicked) */
-                    qo_open(qo.sel, f.s);
-                    break;
-                }
-                if (e->col < b.x || e->col >= b.x + b.w || e->row < b.y || e->row >= b.y + b.h) break; /* focus out */
-            } else if (e->wheel) {
-                qo.sel = (int)list_clamp(qo.sel - e->wheel * WHEEL_LINES, qo.nshown);
+            const struct pointer_event *e = in.pointer.event;
+            if (ui_list_step(&rows, &in) && (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) {
+                qo_open(rows.selected, f.s);
+                break;
             }
+            if (e && e->pressed && (e->button == BTN_LEFT || e->button == BTN_RIGHT) &&
+                (e->col < b.x || e->col >= b.x + b.w || e->row < b.y || e->row >= b.y + b.h)) break;
             continue;
         }
-        if (key == K_CTRL_SPACE) {
-            ime_cycle_mode();
-            say_toast(ime_mode_desc());
-            continue;
+        const char *commit = NULL, *notice = NULL;
+        int taken = prompt_ime(&in, &commit, &notice, NULL), changed = commit && *commit;
+        if (notice) say_toast(notice);
+        if (changed) ui_edit_replace(&f.edit, commit);
+        if (!taken) {
+            if (key == '\n') { qo_open(rows.selected, f.s); break; }
+            if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
+                ui_list_step(&rows, &in);
+                continue;
+            }
+            field_key(&f, real_key(key, mods), mods, &changed);
         }
-        ime_set_focus(1);
-        int taken = ime_process_key(key);
-        const char *commit = ime_get_commit();
-        if (commit && commit[0]) {
-            field_insert(&f, commit, strlen(commit));
-            qo_filter(f.s);
-            qo_reselect(f.s);
-        }
-        if (taken) continue;
-        if (key == 27) break;
-        if (key == '\n') {
-            qo_open(qo.sel, f.s);
-            break;
-        }
-        key = real_key(key, mods);
-        if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
-            int page = b.list > 1 ? b.list - 1 : 1;
-            qo.sel = key == K_UP ? qo.sel - 1 : key == K_DOWN ? qo.sel + 1 : key == K_PGUP ? qo.sel - page :
-                     qo.sel + page;
-            qo.sel = qo.sel >= qo.nshown ? qo.nshown - 1 : qo.sel;
-            qo.sel = qo.sel < 0 ? 0 : qo.sel;
-            continue;
-        }
-        int changed;
-        char before[sizeof f.s];
-        snprintf(before, sizeof before, "%s", f.s);
-        field_key(&f, key, mods, &changed);
         if (changed) {
-            char a[1024], b2[1024];
-            qo_pattern(before, a, sizeof a);
-            qo_pattern(f.s, b2, sizeof b2);
-            if (strcmp(a, b2) != 0) qo_filter(f.s); /* line:column typed: the list stays */
-            qo_reselect(f.s);
+            size_t len = strcspn(f.s, ":");
+            if (strlen(pattern) != len || strncmp(pattern, f.s, len)) {
+                qo_pattern(f.s, pattern, sizeof pattern);
+                qo_filter(pattern);
+            }
+            rows.selected = qo_initial(f.s);
+            rows.top = 0;
         }
     }
     qo_free();

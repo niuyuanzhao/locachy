@@ -105,7 +105,7 @@ def desc_fields(path):
     return out
 
 
-def local_db_records(db_path="/var/lib/pacman/local"):
+def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False):
     """Read every installed package entry from a pacman local database directory.
 
     Returns {name: {version, size, reason, depends, raw_depends, provides, raw_provides, path}}
@@ -119,6 +119,8 @@ def local_db_records(db_path="/var/lib/pacman/local"):
     except OSError:
         return records
     for entry in entries_list:
+        if name is not None and not entry.startswith(name + "-"):
+            continue
         entry_dir = os.path.join(db_path, entry)
         desc = os.path.join(entry_dir, "desc")
         if not os.path.isfile(desc):
@@ -126,17 +128,19 @@ def local_db_records(db_path="/var/lib/pacman/local"):
         try:
             sec = parse_desc_file(desc)
         except OSError:
+            if strict:
+                raise
             continue
-        name = (sec.get("NAME") or [""])[0]
-        if not name:
+        package = (sec.get("NAME") or [""])[0]
+        if not package or (name is not None and package != name):
             continue
         version = (sec.get("VERSION") or [""])[0]
         raw_size = (sec.get("SIZE") or [""])[0]
-        size = int(raw_size) if raw_size.isdigit() else 0
+        size = int(raw_size) if raw_size.strip().isdigit() else (None if name is not None else 0)
         reason = (sec.get("REASON") or ["0"])[0]
         raw_deps = [d.strip() for d in sec.get("DEPENDS", []) if d.strip()]
         raw_provs = [p.strip() for p in sec.get("PROVIDES", []) if p.strip()]
-        records[name] = {
+        records[package] = {
             "version": version,
             "size": size,
             "reason": reason,
@@ -146,30 +150,22 @@ def local_db_records(db_path="/var/lib/pacman/local"):
             "provides": [re.split(r"[<>=]", p, maxsplit=1)[0] for p in raw_provs],
             "path": entry_dir,
         }
+        if name is not None:
+            break
     return records
 
 
 def installed_pkg_version(name, db_path="/var/lib/pacman/local"):
-    """Return installed version string for package name in local pacman DB, or ''."""
-    db_dir = os.fspath(db_path)
-    if not os.path.isdir(db_dir):
-        return ""
-    prefix = name + "-"
-    try:
-        candidates = sorted(e for e in os.listdir(db_dir) if e.startswith(prefix))
-    except OSError:
-        return ""
-    for entry in candidates:
-        desc = os.path.join(db_dir, entry, "desc")
-        if not os.path.isfile(desc):
-            continue
-        try:
-            fields = desc_fields(desc)
-        except OSError:
-            continue
-        if fields.get("NAME") == name:
-            return fields.get("VERSION", "")
-    return ""
+    return local_db_records(db_path, name=name).get(name, {}).get("version", "")
+
+
+def package_files(name, roots):
+    """Files and corresponding root from the first database with this package."""
+    for root in roots:
+        record = local_db_records(os.path.join(root, "var/lib/pacman/local"), name=name, strict=True).get(name)
+        if record:
+            return [(root, path) for path in parse_desc_file(os.path.join(record["path"], "files")).get("FILES", [])]
+    return []
 
 
 def place_file(source, target):
@@ -322,38 +318,55 @@ def record(sync, path=RECORD):
 
 
 def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
-                 disable_sandbox_filesystem=False, epoch_date=False, repos=None):
-    """Fetch raw repository databases with pacman -Sy into raw_dir and merge them
-    into dbpath/sync via merge(). Returns the merge summary."""
-    raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(os.fspath(dbpath), "raw")
-    dbpath_s = os.fspath(dbpath)
+                 disable_sandbox_filesystem=False, epoch_date=False, repos=None,
+                 local_db=None, gpgdir=None, show_output=False, merge_view=None):
+    """Refresh private raw databases, then merge; keep the raw view for lookups.
+
+    With a local_db link the raw view must never contain an independent local
+    database; merge_view may provide the caller's private merge policy.
+    """
+    raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync = os.path.join(raw, "sync")
-    os.makedirs(os.path.join(raw, "local"), mode=0o755, exist_ok=True)
     os.makedirs(raw_sync, mode=0o755, exist_ok=True)
-    os.makedirs(os.path.join(dbpath_s, "local"), mode=0o755, exist_ok=True)
+    raw_local = os.path.join(raw, "local")
+    if local_db is None:
+        for path in (raw_local, os.path.join(dbpath, "local")):
+            os.makedirs(path, mode=0o755, exist_ok=True)
+    elif not os.path.lexists(raw_local):
+        os.symlink(local_db, raw_local)
+    elif not os.path.islink(raw_local) or os.path.realpath(raw_local) != os.path.realpath(local_db):
+        raise RuntimeError(f"{raw_local} is not the checked view's local database link")
     if epoch_date:
+        # Do not verify an older mirror's signature against retained newer bytes.
         for name in os.listdir(raw_sync):
-            if name.endswith(".db") or name.endswith(".db.sig"):
+            if name.endswith((".db", ".db.sig")):
                 os.utime(os.path.join(raw_sync, name), (0, 0))
     cmd = ["pacman", "-Sy"]
     if disable_sandbox_filesystem:
         cmd.append("--disable-sandbox-filesystem")
-    cmd += ["--config", os.fspath(config), "--dbpath", raw, "--logfile", "/dev/null"]
-    if net is not None:
-        cmd = net(cmd)
-    run_kwargs = {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True,
-                  "env": dict(os.environ, LC_ALL="C")}
-    if timeout is not None:
-        run_kwargs["timeout"] = timeout
-    p = subprocess.run(cmd, **run_kwargs)
-    if p.returncode != 0:
-        output = "\n".join(x for x in (p.stdout or "", p.stderr or "") if x).strip()
-        raise RuntimeError("repository refresh failed" + (":\n" + output if output else
-                                                          f" (pacman exit {p.returncode})"))
+    cmd += ["--dbpath", raw, "--logfile", "/dev/null", "--config", os.fspath(config)]
+    if gpgdir is not None:
+        cmd += ["--gpgdir", os.fspath(gpgdir)]
+    try:
+        p = subprocess.run(net(cmd) if net else cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, env=dict(os.environ, LC_ALL="C"), timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        partial = "\n".join(x.decode(errors="replace") if isinstance(x, bytes) else x
+                            for x in (e.stdout, e.stderr) if x).strip()
+        raise RuntimeError(f"repository refresh timed out after {timeout} s" +
+                           (":\n" + partial if partial else "")) from e
+    output = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
+    if p.returncode:
+        raise RuntimeError("repository refresh failed" + (":\n" + output if output else f" (pacman exit {p.returncode})"))
+    if output and show_output:
+        print(output, file=sys.stderr, flush=True)
     if not any(name.endswith(".db") for name in os.listdir(raw_sync)):
         raise RuntimeError("repository refresh returned success but no repository databases were written")
-    repo_list = list(repos) if repos is not None else repositories(os.fspath(config))
-    return merge(raw_sync, os.path.join(dbpath_s, "sync"), repo_list)
+    if merge_view is not None:
+        return merge_view()
+    if local_db is not None:
+        raise ValueError("a linked local database requires an explicit merge policy")
+    return merge(raw_sync, os.path.join(dbpath, "sync"), repos if repos is not None else repositories(config))
 
 
 def check(sync, repos, path=RECORD):

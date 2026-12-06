@@ -37,6 +37,10 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "exec.h"
+#include "config.h"
+#include "labwc-config.h"
+#include "session.h"
 #include "internal.h"
 
 #define CLIENT_EVENT(opcode) (opcode)
@@ -137,29 +141,11 @@ static void describe_devices(void)
     /* init already ran settings --apply at boot; skip duplicating it when the
      * generated labwc config is already in place. */
     if (access(LABWC_RC, R_OK) != 0) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            execl("/usr/local/bin/settings", "settings", "--apply", (char *)NULL);
-            _exit(127);
-        }
-        if (pid < 0) {
-            say("seat: cannot run settings --apply: %s", strerror(errno));
-        } else {
-            int st = 0;
-            pid_t r;
-            do {
-                r = waitpid(pid, &st, 0);
-            } while (r < 0 && errno == EINTR);
-            if (r != pid) {
-                say("seat: waitpid for settings --apply failed: %s", strerror(errno));
-            } else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-                if (WIFEXITED(st)) {
-                    say("seat: settings --apply failed (exit %d)", WEXITSTATUS(st));
-                } else {
-                    say("seat: settings --apply terminated by signal %d", WTERMSIG(st));
-                }
-            }
-        }
+        char *const argv[] = { "settings", "--apply", NULL };
+        int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/settings", .argv = argv });
+        if (rc < 0) say("seat: cannot run settings --apply: %s", strerror(errno));
+        else if (rc >= 128) say("seat: settings --apply terminated by signal %d", rc - 128);
+        else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
     }
 }
 
@@ -823,62 +809,35 @@ static void on_sigusr2(int sig)
     wake();
 }
 
-/* Window requests: a host program as a managed window on the shared display
- * (process 1's apps_window_open checks them again, with the files). Only
- * these programs; a page for settings, a file for view, a folder for files
- * (none: the home) and nothing for the mixer. */
-#define WINDOW_TARGET_MAX 1024
+/* The path check that authorizes launch remains in process 1. A live display
+ * link is only requested from home, never through the compositor. */
 static int window_request_valid(const char *program, const char *target)
 {
-    static const char *const pages[] = { "network", "power", "devices", "date-time", "hardware" };
-    size_t len = strlen(target);
-    if (len >= WINDOW_TARGET_MAX) {
-        return 0;
-    }
-    for (const char *c = target; *c; c++) {
-        if ((unsigned char)*c < 32 || *c == 127) {
-            return 0;
-        }
-    }
-    if (strcmp(program, "settings") == 0) {
-        for (size_t i = 0; len && i < sizeof pages / sizeof *pages; i++) {
-            if (strcmp(target, pages[i]) == 0) return 1;
-        }
-        return !len;
-    }
-    if (strcmp(program, "view") == 0 || strcmp(program, "edit") == 0 ||
-        strcmp(program, "archive") == 0 || strcmp(program, "files") == 0) {
-        return !len || target[0] == '/';
-    }
-    return (strcmp(program, "packages") == 0 || strcmp(program, "firmware") == 0 ||
-            strcmp(program, "mixer") == 0 || strcmp(program, "bluetooth") == 0 ||
-            strcmp(program, "network") == 0 || strcmp(program, "term") == 0 ||
-            strcmp(program, "search") == 0) && !len;
+    const struct base_native_program *p = base_native_find(program);
+    return p && !(p->flags & BASE_NATIVE_DIRECT_ONLY) && base_native_validate(p, target, 0);
 }
 
 static int control_client(const char *request, int n)
 {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    char reply[160];
-    snprintf(address.sun_path, sizeof address.sun_path, "%s/locachy-control.sock",
-             runtime && runtime[0] == '/' ? runtime : "/run/user/0");
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        send(fd, request, (size_t)n, MSG_NOSIGNAL) != n) {
+    char path[sizeof ((struct sockaddr_un *)0)->sun_path], reply[160];
+    struct base_deadline deadline = { CLOCK_MONOTONIC, base_monotonic_ms() + 1000 };
+    int len = snprintf(path, sizeof path, "%s/locachy-control.sock",
+                       runtime && runtime[0] == '/' ? runtime : "/run/user/0");
+    int fd = len < 0 || (size_t)len >= sizeof path ? -1 : base_unix_connect(path, SOCK_SEQPACKET, &deadline);
+    if (fd < 0) {
         fprintf(stderr, "locachy-seat: the shared display's window control is not running\n");
-        if (fd >= 0) close(fd);
         return 1;
     }
-    struct pollfd wait = { .fd = fd, .events = POLLIN };
-    ssize_t got = poll(&wait, 1, 1000) > 0 ? recv(fd, reply, sizeof reply - 1, 0) : -1;
+    ssize_t got = base_packet_exchange(fd, request, (size_t)n, -1, reply, sizeof reply - 1,
+                                       NULL, &deadline, 0);
     close(fd);
     if (got <= 0) {
         fprintf(stderr, "locachy-seat: no answer from the window control\n");
         return 1;
     }
     reply[got] = '\0';
-    if (got < 2 || reply[0] != 'o' || reply[1] != 'k') {
+    if (got < 2 || strncmp(reply, "ok", 2) != 0) {
         fprintf(stderr, "locachy-seat: %s\n", reply);
         return 1;
     }
@@ -892,7 +851,7 @@ static int control_client(const char *request, int n)
 static int window_client(int argc, char **argv)
 {
     const char *program = argc > 0 ? argv[0] : "", *target = argc > 1 ? argv[1] : "";
-    char request[16 + 64 + WINDOW_TARGET_MAX];
+    char request[16 + 64 + BASE_NATIVE_TARGET_MAX];
     if (argc < 1 || argc > 2 || !window_request_valid(program, target)) {
         fprintf(stderr, "usage: locachy-seat --window view|edit|archive [FILE] | files [FOLDER] | "
                         "settings [network|power|devices|date-time|hardware] | packages | firmware | "
@@ -924,7 +883,7 @@ static int idle_blanked;
 static int window_forward(int requests, int ctl)
 {
     for (int count = 0; count < 64; count++) {
-        char msg[16 + 64 + WINDOW_TARGET_MAX + 1], *fields[4];
+        char msg[16 + 64 + BASE_NATIVE_TARGET_MAX + 1], *fields[4];
         ssize_t len = recv(requests, msg, sizeof msg - 1, MSG_DONTWAIT | MSG_TRUNC);
         if (len <= 0) return len < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
         if ((size_t)len >= sizeof msg) continue;
@@ -945,10 +904,7 @@ static int window_forward(int requests, int ctl)
             if (ctl >= 0) control_send_fields(ctl, (const char *const[]){ msg, NULL });
             continue;
         }
-        int n = 0;
-        for (ssize_t i = 0; i < len && n < 4; i += (ssize_t)strlen(msg + i) + 1) {
-            fields[n++] = msg + i;
-        }
+        int n = base_packet_fields(msg, (size_t)len, fields, 4);
         int ok = (n >= 2 && n <= 3 && strcmp(fields[0], "window") == 0 &&
                   window_request_valid(fields[1], n == 3 ? fields[2] : "")) ||
                  (n == 3 && strcmp(fields[0], "app") == 0 &&
@@ -966,91 +922,40 @@ static int window_forward(int requests, int ctl)
     return 0;
 }
 
-/* Without the configuration settings --apply writes (the apply failed), labwc
- * would read the template's HOME-KEY, LOCK-KEY, SEARCH-KEY and TERMINAL-KEY
- * placeholders and drop those bindings: Super+Esc would reach a window as a
- * plain Esc. This writes the template with rc.conf's keys instead (over the
- * machine profile's; keys_default where neither has one), each key of a
- * value on a line of its own, in labwc's spelling (keys_to_labwc). The input
- * method keys stay the bar's, as settings leaves them. Runs in the child
- * before labwc starts. */
-static const struct {
-    const char *placeholder, *rc_key;
-} fallback_keys[] = {
-    { "HOME-KEY", "key_home" }, { "LOCK-KEY", "key_lock" },
-    { "SEARCH-KEY", "key_search" }, { "TERMINAL-KEY", "key_terminal" },
-};
-#define NFALLBACK_KEYS (sizeof fallback_keys / sizeof fallback_keys[0])
-
-static void on_fallback_key(const char *name, const char *value, void *arg)
+static void fallback_bad_key(const char *rc_key, const char *key, void *arg)
 {
-    char (*values)[256] = arg;
-    for (size_t i = 0; i < NFALLBACK_KEYS; i++) {
-        if (strcmp(name, fallback_keys[i].rc_key) == 0) snprintf(values[i], sizeof values[i], "%s", value);
-    }
+    (void)arg;
+    say("seat: %s: \"%s\" is not a key; not bound in the fallback labwc configuration", rc_key, key);
 }
 
-/* The line once for each key of value, the placeholder replaced by it. */
-static void emit_keybinds(FILE *out, const char *line, const char *placeholder, const char *rc_key, const char *value)
-{
-    const char *at = strstr(line, placeholder);
-    char keys[256], *save = NULL;
-    snprintf(keys, sizeof keys, "%s", value);
-    for (char *p = keys; *p; p++) {
-        if (*p == ',') *p = ' ';
-    }
-    for (char *tok = strtok_r(keys, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
-        char key[96];
-        if (keys_to_labwc(tok, key, sizeof key) < 0) {
-            say("seat: %s: \"%s\" is not a key; not bound in the fallback labwc configuration", rc_key, tok);
-            continue;
-        }
-        fwrite(line, 1, (size_t)(at - line), out);
-        fputs(key, out);
-        fputs(at + strlen(placeholder), out);
-    }
-}
-
+/* Keep the four compositor hotkeys even if settings --apply failed. The
+ * input method bindings belong to the bar, so leave IME unset here. */
 static const char *labwc_fallback_from(const char *template_path, const char *out_path)
 {
-    char values[NFALLBACK_KEYS][256], tmp_path[256], line[2048];
-    for (size_t i = 0; i < NFALLBACK_KEYS; i++) {
-        snprintf(values[i], sizeof values[i], "%s", keys_default(fallback_keys[i].rc_key));
-    }
-    rc_read(on_fallback_key, values);
-    if (snprintf(tmp_path, sizeof tmp_path, "%s.tmp", out_path) >= (int)sizeof tmp_path) return template_path;
-    FILE *in = fopen(template_path, "re");
-    if (!in) {
-        say("seat: cannot read %s: %s", template_path, strerror(errno));
+    char keys[4][256];
+    struct conf_field fields[] = {
+        { "key_terminal", keys[0], sizeof keys[0], 0 }, { "key_home", keys[1], sizeof keys[1], 0 },
+        { "key_lock", keys[2], sizeof keys[2], 0 }, { "key_search", keys[3], sizeof keys[3], 0 },
+    };
+    int read = rc_read_fields(fields, sizeof fields / sizeof *fields);
+    if (read < 0) say("seat: cannot read fallback key settings: %s; using defaults", strerror(errno));
+    const struct labwc_render_spec spec = {
+        .template_path = template_path, .bad_key = fallback_bad_key,
+        .terminal = read == 0 && fields[0].found ? keys[0] : NULL,
+        .home = read == 0 && fields[1].found ? keys[1] : NULL,
+        .lock = read == 0 && fields[2].found ? keys[2] : NULL,
+        .search = read == 0 && fields[3].found ? keys[3] : NULL,
+    };
+    char *xml;
+    size_t len;
+    if (labwc_render(&spec, &xml, &len) < 0) {
+        say("seat: cannot render %s: %s; labwc reads the template", template_path, strerror(errno));
         return template_path;
     }
-    FILE *out = fopen(tmp_path, "we");
-    if (!out) {
-        say("seat: cannot write %s: %s; labwc reads the template", tmp_path, strerror(errno));
-        fclose(in);
-        return template_path;
-    }
-    while (fgets(line, sizeof line, in)) {
-        if (strstr(line, "IME-KEY")) continue;
-        size_t i = 0;
-        char quoted[64];
-        for (; i < NFALLBACK_KEYS; i++) {
-            snprintf(quoted, sizeof quoted, "key=\"%s\"", fallback_keys[i].placeholder);
-            if (strstr(line, quoted)) break;
-        }
-        if (i < NFALLBACK_KEYS) {
-            emit_keybinds(out, line, fallback_keys[i].placeholder, fallback_keys[i].rc_key, values[i]);
-        } else {
-            fputs(line, out);
-        }
-    }
-    fclose(in);
-    if (fclose(out) != 0 || rename(tmp_path, out_path) != 0) {
-        say("seat: cannot write %s: %s; labwc reads the template", out_path, strerror(errno));
-        unlink(tmp_path);
-        return template_path;
-    }
-    return out_path;
+    int rc = conf_write_atomic(out_path, xml, len, 0644);
+    if (rc < 0) say("seat: cannot write %s: %s; labwc reads the template", out_path, strerror(errno));
+    free(xml);
+    return rc == 0 ? out_path : template_path;
 }
 
 static const char *labwc_fallback_rc(void)

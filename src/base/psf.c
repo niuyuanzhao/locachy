@@ -107,3 +107,32 @@ uint32_t psf_glyph(const struct psf_unimap *m, uint32_t count, uint32_t cp)
     if (g == PSF_NO_GLYPH) g = psf_glyph_find(m, count, '?');
     return g < count ? g : 0;
 }
+
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline void psf_expand(uint32_t *dst, uint32_t stride, const uint8_t *bits, uint32_t row_bytes,
+                              uint32_t mag, uint32_t top, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg)
+{
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *row = bits + (size_t)((y + top) / mag) * row_bytes;
+        uint32_t *line = dst + (size_t)y * stride;
+        for (uint32_t x = 0, fx = 0, repeat = 0; x < w; x++) {
+            uint32_t sx = mag <= 2 ? x / mag : fx;
+            line[x] = (row[sx >> 3] >> (7u - (sx & 7u))) & 1u ? fg : bg;
+            if (mag > 2 && ++repeat == mag) { repeat = 0; fx++; }
+        }
+    }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+void psf_blit(uint32_t *dst, uint32_t stride, const uint8_t *bits, uint32_t row_bytes,
+              uint32_t mag, uint32_t top, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg)
+{
+    /* Constants specialize the common loop for the two usual magnifications. */
+    if (mag == 1) psf_expand(dst, stride, bits, row_bytes, 1, top, w, h, fg, bg);
+    else if (mag == 2) psf_expand(dst, stride, bits, row_bytes, 2, top, w, h, fg, bg);
+    else if (mag) psf_expand(dst, stride, bits, row_bytes, mag, top, w, h, fg, bg);
+}

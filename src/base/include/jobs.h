@@ -57,6 +57,9 @@
 #define JOBS_LOG_TAIL 8192
 #define JOBS_INPUT_MAX 4096 /* complete anonymous input pipe, writer closed */
 #define JOBS_ARGS_MAX 64     /* arguments of one job */
+/* systemd's immediate power signals by number (glibc and musl differ on SIGRTMIN). */
+#define SIG_POWEROFF_NOW 48
+#define SIG_REBOOT_NOW 49
 #define JOBS_ROWS_MAX 96     /* what list answers at most: the queue and the jobs kept */
 
 struct jobs_row {
@@ -94,6 +97,35 @@ int jobs_mine(struct jobs_row *rows, int max);
  * whose cgroups still have processes (a job outlives its service; running
  * then has only its id). */
 int jobs_pending(struct jobs_row *running);
+enum jobs_state_flag {
+    JOBS_STATE_QUEUED = 1u, JOBS_STATE_RUNNING = 2u, JOBS_STATE_STOPPING = 4u,
+    JOBS_STATE_TERMINAL = 8u, JOBS_STATE_DONE = 16u, JOBS_STATE_FAILED = 32u,
+    JOBS_STATE_CANCELLED = 64u, JOBS_STATE_KEYS = 128u
+};
+unsigned jobs_state_flags(const char *state);
+/* Count populated job cgroups, recording the lowest confirmed ID (else 0).
+ * If watchfd >= 0, watch each events file before reading it. A failed scan,
+ * watch or unknown state returns -1 (a confirmed ID may still be available). */
+int jobs_running_cgroups(int watchfd, int *id);
+int jobs_running_cgroups_at(const char *root, int watchfd, int *id);
+/* The bounded first line of ID.state, without kind=. 0 if found, -1 with
+ * empty output otherwise. _at selects the state directory explicitly. */
+int jobs_read_kind(int id, char *out, size_t size);
+int jobs_read_kind_at(const char *dir, int id, char *out, size_t size);
+
+struct jobs_watch {
+    int id;          /* set by the caller when attaching a newly submitted job */
+    double next;     /* next allowed check, in the caller's time base */
+    double interval; /* seconds; 0 means the caller controls cadence */
+};
+#define JOBS_WATCH_NEWEST 1u   /* newest active job rather than running then earliest queued */
+#define JOBS_WATCH_LAST_ENDED 2u /* also recover the latest ended job when idle */
+
+enum jobs_watch_kind { JOBS_WATCH_IDLE, JOBS_WATCH_ATTACH, JOBS_WATCH_ACTIVE, JOBS_WATCH_END };
+struct jobs_watch_event { enum jobs_watch_kind kind; struct jobs_row row; };
+/* Return 0 if skipped/no job, 1 with an event, -1 on query failure (keeps id).
+ * A terminal job detaches automatically; use LAST_ENDED only at startup. */
+int jobs_watch_step(struct jobs_watch *watch, double now, unsigned attach_policy, struct jobs_watch_event *event);
 const char *jobs_state_label(const char *state); /* translated */
 
 #endif

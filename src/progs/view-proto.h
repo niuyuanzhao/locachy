@@ -283,7 +283,7 @@ struct view_option {
  * the revisions, not cryptographic), -1 an unsaved change breaks it, N > 0
  * broken by the revision N saves later, -2 unknown. */
 struct view_signature {
-    int32_t page, object, generation;   /* page -1: no widget */
+    int32_t page;                       /* -1: no widget */
     int32_t is_signed, digest, certificate, changes, modified;
     char field[256], name[256], reason[256], location[256], date[64], error[256];
 };

@@ -24,6 +24,7 @@
 #define EXTDISPLAY_BROKER_NO_OPENSSL
 #include "extdisplay-broker-protocol.h"
 #include "sandbox.h"
+#include "session.h"
 #include <linux/seccomp.h>
 #include <avahi-common/address.h>
 #include <avahi-common/malloc.h>
@@ -171,8 +172,6 @@ int main(int argc, char **argv)
     uid_t uid = 0;
     gid_t gid = 0;
     unsigned char token[8];
-    int type, domain;
-    socklen_t size = sizeof type;
     int arg_idx = 1;
     while (arg_idx < argc) {
         if (!strcmp(argv[arg_idx], "--host-id") && arg_idx + 1 < argc) {
@@ -195,8 +194,7 @@ int main(int argc, char **argv)
         if_nametoindex(argv[arg_idx + 3]) != (unsigned)interface_index ||
         inet_pton(AF_INET6, argv[arg_idx + 4], &ip) != 1 || !IN6_IS_ADDR_LINKLOCAL(&ip) ||
         number(argv[arg_idx + 5]) != getppid() || geteuid() != 0 ||
-        getsockopt(STATUS, SOL_SOCKET, SO_TYPE, &type, &size) < 0 || type != SOCK_SEQPACKET ||
-        getsockopt(STATUS, SOL_SOCKET, SO_DOMAIN, &domain, &size) < 0 || domain != AF_UNIX ||
+        !base_socket_is(STATUS, AF_UNIX, SOCK_SEQPACKET) ||
         base_sandbox_nobody(&uid, &gid) < 0) return 78;
     const char *ifname = argv[arg_idx + 3];
     pid_t parent = getppid();

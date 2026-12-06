@@ -306,7 +306,6 @@ int main(void)
     }
     tables[0].modifier_role[KEY_CAPSLOCK] = KEYS_CTRL;
     tables[0].modifier_role[KEY_LEFTCTRL] = KEYS_CAPS;
-    assert(keys_modifier(KEY_CAPSLOCK) == KEYS_CTRL && keys_modifier(KEY_LEFTCTRL) == KEYS_CAPS);
     int events[2];
     assert(pipe2(events, O_CLOEXEC | O_NONBLOCK) == 0);
     struct input_event e = { .type = EV_KEY, .code = KEY_CAPSLOCK, .value = 1 };

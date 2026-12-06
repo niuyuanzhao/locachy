@@ -1,4 +1,4 @@
-/* MuPDF PDF editing backend, independent of the renderer and protocol.
+/* MuPDF PDF editing backend, independent of the renderer.
  * All fallible calls throw MuPDF exceptions. Arrays/strings are owned by the
  * caller and released by the matching drop call (using the same fz_context).
  * Page numbers are zero-based; geometry is MuPDF unscaled page/document space,
@@ -18,31 +18,10 @@
 #include <mupdf/pdf.h>
 #include <stdint.h>
 
+#include "view-proto.h"
+
 typedef struct view_pdf view_pdf;
 typedef struct { int page, object, generation; } view_pdf_id;
-
-typedef struct {
-    view_pdf_id id;
-    enum pdf_annot_type type;
-    fz_rect rect;
-    char *name, *author, *contents, *icon;
-    int flags, color_n;
-    float color[4], opacity, width;
-    int quad_count;
-    fz_quad *quads;
-    int vertex_count;
-    fz_point *vertices;
-    int stroke_count, point_count;
-    int *stroke_sizes;
-    fz_point *points;
-    fz_point line[2];
-    int editable; /* Known creation/editing type; other annotations still listed. */
-} view_pdf_annotation;
-
-typedef struct {
-    view_pdf_annotation *items;
-    int count;
-} view_pdf_annotations;
 
 /* Only fields selected in mask are used on update. Creation always uses rect,
  * contents/author, color/opacity/width/flags and type-specific geometry. Use
@@ -75,19 +54,6 @@ typedef struct {
     float font_size;
 } view_pdf_annotation_spec;
 
-typedef struct { char *label, *value; } view_pdf_option;
-typedef struct {
-    view_pdf_id id;
-    enum pdf_widget_type type;
-    char *name, *value, *on_value;
-    fz_rect rect;
-    int readonly, required, flags, max_length, multiselect;
-    int option_count, value_count;
-    view_pdf_option *options;
-    char **values; /* All selected export values, including multi-select. */
-} view_pdf_widget;
-typedef struct { view_pdf_widget *items; int count; } view_pdf_widgets;
-
 /* The standard libmupdf package has no signature verifier (no PKCS7
  * implementation): nothing is verified. A signed field's digest and
  * certificate are UNAVAILABLE, never OKAY; an unsigned one's are
@@ -117,10 +83,12 @@ typedef struct {
 view_pdf *view_pdf_attach(fz_context *ctx, fz_document *document);
 void view_pdf_drop(view_pdf *pdf);
 view_pdf_status view_pdf_get_status(view_pdf *pdf);
+/* Convert editable annotation types. Unknowns map to VIEW_ANNOT_OTHER or
+ * (enum pdf_annot_type)-1, respectively. */
+int view_pdf_annotation_wire(enum pdf_annot_type type);
+enum pdf_annot_type view_pdf_annotation_mupdf(int wire_type);
 int view_pdf_annotation_supported(enum pdf_annot_type type);
 view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, fz_rect rect);
-view_pdf_annotations view_pdf_list_annotations(view_pdf *pdf, int page);
-void view_pdf_drop_annotations(fz_context *ctx, view_pdf_annotations *list);
 view_pdf_id view_pdf_create_annotation(view_pdf *pdf, int page, const view_pdf_annotation_spec *spec);
 void view_pdf_update_annotation(view_pdf *pdf, view_pdf_id id, unsigned mask, const view_pdf_annotation_spec *spec);
 /* Affine move/resize also transforms quads, ink strokes, vertices and line ends.
@@ -129,8 +97,6 @@ void view_pdf_transform_annotation(view_pdf *pdf, view_pdf_id id, fz_rect target
 void view_pdf_delete_annotation(view_pdf *pdf, view_pdf_id id);
 void view_pdf_undo(view_pdf *pdf);
 void view_pdf_redo(view_pdf *pdf);
-view_pdf_widgets view_pdf_list_widgets(view_pdf *pdf, int page);
-void view_pdf_drop_widgets(fz_context *ctx, view_pdf_widgets *list);
 /* Export values, not option labels. Text/check/radio/combo require one value;
  * multi-select list accepts zero or more. Off turns off a checkbox/radio unless
  * the radio has NoToggleToOff. Rejected event validation throws and rolls back.

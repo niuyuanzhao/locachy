@@ -384,14 +384,18 @@ for test in rtc-alarm status-battery backlight; do
     run "$test" "$out/$test" "$out/$test-fixtures"
 done
 # Process 1 with an rc.conf of its own: base/rc.c with a path in the test's directory, ahead of the library.
-# init-shutdown: a power off waiting for a system job; link/poweroff and reboot in user and PID namespaces.
+# init-shutdown: a power off waiting for a system job; the built poweroff CLI (also as reboot) in user and PID
+# namespaces, found in $out.
 # init-services: process 1's rc.conf reload (SIGHUP), its growth, restarts and a failed reload.
+build poweroff "$src/progs/poweroff.c"
+ln -sfn poweroff "$out/reboot"
 for test in suspend-hibernate init-lid init-shutdown init-services; do
     build "$test" -DRC_CONF="\"$out/$test-fixtures/rc.conf\"" "$src/base/rc.c" "$src/tools/test-$test.c"
-    why=
+    why= extra=()
     # init-services: pgrep -x -f 'sleep 102' over the shared process IDs (another pass's copy matches); sethostname as root.
     [[ $test != init-services ]] || why="pgrep 'sleep 102' over all process IDs; sethostname as root"
-    SERIAL=$why run "$test" "$out/$test" "$out/$test-fixtures"
+    [[ $test != init-shutdown ]] || extra=("$out")
+    SERIAL=$why run "$test" "$out/$test" "$out/$test-fixtures" "${extra[@]}"
 done
 # Adaptive charging and battery handoff: the controller, the TFLite engine, and the handoff and adaptive suites
 # (normal + ASan/UBSan); the TFLite run needs LOCACHY_BATTERY_ARTIFACTS (the ChromiumOS model and preprocessor).
@@ -445,16 +449,16 @@ run init-apps "$out/init-apps"
 mapfile -t bar_libs < <(pkg --libs gio-2.0 xkbcommon wayland-client wayland-cursor)
 # The bar never reads this host's rc.conf: base/rc.c with a fixture path, ahead of the library.
 : >"$out/bar-keyboard-rc.conf"
-build bar-keyboard -DRC_CONF="\"$out/bar-keyboard-rc.conf\"" "${gio_cflags[@]}" "$src/base/rc.c" \
-    "$src/tools/test-bar-keyboard.c" "${bar_libs[@]}"
+build bar-keyboard -DRC_CONF="\"$out/bar-keyboard-rc.conf\"" -DWIDTH_CONFIG_FIXTURE -DCONFIG_GIO "${gio_cflags[@]}" \
+    "$src/base/rc.c" "$src/tools/test-bar-keyboard.c" "${bar_libs[@]}"
 run bar-keyboard "$out/bar-keyboard"
 check bar-corner bash "$src/tools/test-bar-corner.sh" "$out/bar-corner"
-build host-notify "${gio_cflags[@]}" "$src/tools/test-host-notify.c" "${bar_libs[@]}"
+build host-notify -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-host-notify.c" "${bar_libs[@]}"
 run host-notify timeout 30 dbus-run-session -- "$out/host-notify"
-build drives-state "$src/tools/test-drives-state.c"
+build drives-state "$src/tools/test-drives-state.c" -lblkid
 run drives-state "$out/drives-state" "$out/drives-fixtures"
-build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c"
-run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures"
+build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c" -lblkid
+run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures" "$src/link/locachy-storage"
 for test in gestures libinput audio-packages audio-client audio-isolation face-camera container-migration kernel-choice \
             boot-kernel root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper rclone \
             local-packages local-build repos firmware pkg-sync; do
@@ -570,13 +574,15 @@ mapfile -t libinput_cflags < <(pkg --cflags libinput)
 build input-libinput-hotplug "${libinput_cflags[@]}" "$src/tools/test-input-libinput-hotplug.c"
 run input-libinput-hotplug "$out/input-libinput-hotplug"
 # The base library's shared helpers (text, names, Unicode, transactions, events, line editor).
-build base-helpers "$src/tools/test-base-helpers.c"
+build base-helpers "${base_cflags[@]}" "$src/tools/test-base-helpers.c"
 run base-helpers "$out/base-helpers" "$out/base-helpers-fixtures"
 # The clipboard service's socket protocol, and the window data device (its live part only where labwc,
 # foot and user namespaces are; SKIP lines say what is missing).
 check clipboard-ipc bash "$src/tools/test-clipboard-ipc.sh" "$out/clipboard-ipc"
 SERIAL='/tmp/locachy-dragged.txt and /tmp/locachy-dropped.1 (PID 1 of its namespace) in the shared /tmp' \
     check wayland-data bash "$src/tools/test-wayland-data.sh" "$out/wayland-data"
+# The window backend for framebuffer programs: its input/cursor/SHM units, then a real window under labwc.
+check window-backend bash "$src/tools/test-window-backend.sh" "$out/window-backend"
 # The terminal backend (Kitty, Sixel, cell grid) over a PTY; given build-check.sh's candidates
 # (LOCACHY_CANDIDATES, an output directory of tools/build-check.sh), also the real programs.
 check tty-backend bash "$src/tools/test-tty-backend.sh" ${LOCACHY_CANDIDATES:+"$LOCACHY_CANDIDATES"}

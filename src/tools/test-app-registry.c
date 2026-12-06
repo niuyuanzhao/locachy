@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "apps.h"
+#include "session.h"
 
 int init_session_caps(int desired) { (void)desired; return -1; }
 void init_session_caps_release(void) {}
@@ -93,6 +94,11 @@ static void display_watch(void)
     idle = (struct pollfd){ .fd = fd, .events = POLLIN };
     assert(apps_display_watch_drain(fd) == 0 && poll(&idle, 1, 0) == 0);
     assert(apps_display_state() == APPS_DISPLAY_STOPPED);
+    const struct base_native_program *settings_window = base_native_find("settings");
+    assert(settings_window && strcmp(settings_window->binary, ROOT "/bin/settings") == 0);
+    unsigned direct_link = BASE_NATIVE_DIRECT_ONLY | BASE_NATIVE_HOLD_LINK;
+    const struct base_native_program *display = base_native_find("extdisplay");
+    assert(!(settings_window->flags & direct_link) && display && (display->flags & direct_link) == direct_link);
 
     /* An app invoked outside PID 1: no tracked launch or reap. An existing
      * group can cycle through all occupancy states without directory changes. */
@@ -231,6 +237,11 @@ static void native_windows(void)
     assert(apps_action("freeze", "window-settings-1", why, sizeof why) == 0);
     tick_for(300);
     contains("window-settings-1\tfrozen\t");
+    assert(unlink(ROOT "/cgroup/app_window-settings-1/cgroup.freeze") == 0);
+    assert(apps_action("resume", "window-settings-1", why, sizeof why) == -1);
+    assert(strstr(why, "cannot confirm window thaw"));
+    contains("window-settings-1\tfrozen\t");
+    put(ROOT "/cgroup/app_window-settings-1/cgroup.freeze", "1");
     assert(apps_action("resume", "window-settings-1", why, sizeof why) == 0);
     assert(strcmp(text_of(ROOT "/cgroup/app_window-settings-1/cgroup.freeze"), "0") == 0);
     put(ROOT "/cgroup/app_window-settings-1/cgroup.events", "populated 1\nfrozen 0\n"); /* the kernel thaws */
@@ -344,7 +355,7 @@ static void native_windows(void)
     puts("PASS floating search overlay: LOCACHY_WINDOW_FLOATING=1 and second open toggles closed");
 
     /* A container may not be opened as a window, nor a window as one. */
-    assert(apps_open("window-mixer-1", "/x", why, sizeof why) == -1);
+    assert(apps_open_mode("window-mixer-1", "/x", 0, why, sizeof why) == -1);
     unsetenv("LOCACHY_CONTROL");
 }
 
@@ -397,13 +408,13 @@ int main(void)
     contains("alpha\tclosed\t");
     /* Open: a closed container starts with the target, a running one is
      * handed it; nothing to open or an unknown container is refused. */
-    assert(apps_open("alpha", "", why, sizeof why) == -1);
-    assert(apps_open("nosuch", "/x", why, sizeof why) == -1);
-    assert(apps_open("alpha", "/home/u/Documents/a.txt", why, sizeof why) == 0);
+    assert(apps_open_mode("alpha", "", 0, why, sizeof why) == -1);
+    assert(apps_open_mode("nosuch", "/x", 0, why, sizeof why) == -1);
+    assert(apps_open_mode("alpha", "/home/u/Documents/a.txt", 0, why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\trunning\t");
     opened("/home/u/Documents/a.txt\n");
-    assert(apps_open("alpha", "https://example.org/", why, sizeof why) == 0);
+    assert(apps_open_mode("alpha", "https://example.org/", 0, why, sizeof why) == 0);
     tick_for(200);
     contains("alpha\trunning\t");
     opened("/home/u/Documents/a.txt\nhttps://example.org/\n");

@@ -185,124 +185,66 @@ check_keys() {
         fi
     done
 }
+publish_untrusted() {
+    python3 -IB - "${aur_helper%/*}" "$bdir/untrusted-keys" "$1" "${2:-}" <<'PYCODE'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from locachy_transaction import write_untrusted_keys
+write_untrusted_keys(sys.argv[2], Path(sys.argv[3]).read_text().splitlines(), quiet=bool(sys.argv[4]))
+PYCODE
+}
 keys_stop() {
     [ "$untrusted" = 0 ] || exit 3
 }
-# The validpgpkeys of the AUR packages NAME... and of those of their
-# dependencies the AUR has to give (neither installed nor in a repository),
-# from each one's .SRCINFO: "BASE FINGERPRINT NEEDED UPSTREAM SIGNED..." lines
-# (NEEDED: those of NAME... it is needed for, comma-separated; UPSTREAM: the
-# recipe's url; SIGNED: its signed sources; "-": none). What the AUR says is
-# shown to a person as it is, printable characters only.
+# Source check on the installer can run the checked-out tool before installation.
+aur_helper=${0%/*}/locachy_aur.py
+[ -f "$aur_helper" ] || aur_helper=/usr/local/lib/locachy/locachy_aur.py
 aur_keys() {
-    "${aur_runner[@]}" python3 -I - "$@" <<'PY'
-import json, os, re, subprocess, sys, urllib.parse, urllib.request
-# Installation queries use fresh private sync databases, never the live
-# system's installed set: a dependency present on the medium may be built
-# from the AUR on the target.
-installation = len(sys.argv) > 1 and sys.argv[1] == '--installation-db'
-config = db = source = ''
-if installation:
-    config, db, source = sys.argv[2:5]
-    sys.argv = [sys.argv[0]] + sys.argv[5:]
-def found(*cmd):
-    if installation and cmd[:2] == ('pacman', '-T'):
-        return False
-    if installation and cmd[:2] == ('pacman', '-Sp'):
-        cmd = ('pacman', '--config', config, '--dbpath', db, '-Sp', '--', *cmd[2:])
-    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-def get(url):
-    with urllib.request.urlopen(url, timeout=30) as r:
-        return r.read().decode("utf-8", "replace")
-def info(batch):
-    return json.loads(get("https://aur.archlinux.org/rpc/v5/info?" +
-                          urllib.parse.urlencode([("arg[]", n) for n in batch])))["results"]
-def shown(text):
-    text = "".join(c for c in text if c.isprintable() and not c.isspace())[:300]
-    return text or "-"
-# Repository packages need no source build. Tracked overlays do: inspect
-# their validated, version-locked metadata too, not an AUR namesake.
-local, local_info = {}, {}
-if installation:
-    from pathlib import Path
-    import tempfile
-    sys.path.insert(0, str(Path(source) / 'link'))
-    import locachy_upstream as upstream
-    for metadata in (Path(source) / 'pkgbuilds').glob('*/upstream.json'):
-        if upstream.is_git_tracked(metadata.parent):
-            continue  # built by its own tool (locachy-build --local), not an install-time overlay
-        local[metadata.parent.name] = json.loads(metadata.read_text())
-    requested = []
-    for name in sys.argv[1:]:
-        if name in local:
-            package = local[name]['package']
-            # The raw extra DB preserves the stable authority even when a
-            # newer optimized package wins the merged repository view.
-            raw = str(Path(db).parent / 'raw')
-            details = subprocess.run(['pacman', '--config', config, '--dbpath', raw, '-Si', 'extra/' + package],
-                                     check=True, capture_output=True, text=True, env=dict(os.environ, LC_ALL='C')).stdout
-            version = re.search(r'^Version\s*:\s*(\S+)', details, re.M)
-            if not version:
-                raise RuntimeError('no stable metadata for tracked package: ' + name)
-            with tempfile.TemporaryDirectory(prefix='locachy-key-recipe-') as state:
-                lock = upstream.prepare_candidate(name, Path(source) / 'pkgbuilds' / name,
-                         'extra', version[1], state, stable_version=version[1])
-                local_info[name] = upstream.read_srcinfo((lock.parent / 'upstream/.SRCINFO').read_bytes())
-        elif not found('pacman', '-Sp', name):
-            requested.append(name)
-else:
-    requested = sys.argv[1:]
-roots = {n: {n} for n in requested}
-for name, fields in local_info.items():
-    for kind in ('depends', 'makedepends', 'checkdepends'):
-        for dep in fields.get(kind, []) + fields.get(kind + '_x86_64', []):
-            if not found('pacman', '-Sp', dep):
-                dep = re.split(r'[<>=]', dep, maxsplit=1)[0]
-                roots.setdefault(dep, set()).add(name)
-                requested.append(dep)
-seen, bases, base_of, todo = set(), {}, {}, list(requested)
-while todo:
-    batch = sorted(set(todo) - seen)
-    todo = []
-    if not batch:
-        break
-    seen |= set(batch)
-    answers = info(batch)
-    if installation and set(batch) - {p['Name'] for p in answers}:
-        raise RuntimeError('the AUR returned no recipe for: ' + ', '.join(sorted(set(batch) - {p['Name'] for p in answers})))
-    for pkg in answers:
-        name, base = pkg["Name"], pkg["PackageBase"]
-        base_of[name] = base
-        bases.setdefault(base, set()).update(roots.get(name, {name}))
-        for dep in pkg.get("Depends", []) + pkg.get("MakeDepends", []) + pkg.get("CheckDepends", []):
-            if not found("pacman", "-T", dep) and not found("pacman", "-Sp", dep):
-                dep = re.split(r"[<>=]", dep, maxsplit=1)[0]
-                roots.setdefault(dep, set()).update(roots.get(name, {name}))
-                if dep in base_of:
-                    bases[base_of[dep]].update(roots[dep])
-                todo.append(dep)
-for name, fields in sorted(local_info.items()):
-    url = shown(fields.get('url', ['-'])[0])
-    signed = [shown(value) for key, values in fields.items() if re.fullmatch(r'source(_[A-Za-z0-9_]+)?', key)
-              for value in values if re.search(r'\.(sig|asc|sign)$|[?&]signed$', value)]
-    for key in fields.get('validpgpkeys', []):
-        print(name, key, name, url, ' '.join(signed) or '-')
-for base in sorted(bases):
-    keys, url, signed, in_base = [], "-", [], True
-    for line in get("https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h=" + urllib.parse.quote(base)).splitlines():
-        in_base = in_base and not line.startswith("pkgname = ")  # the recipe's own url is pkgbase's
-        key, _, value = line.strip().partition(" = ")
-        value = value.strip()
-        if key == "validpgpkeys":
-            keys.append(value)
-        elif key == "url" and in_base:
-            url = shown(value)
-        elif re.fullmatch(r"source(_[A-Za-z0-9_]+)?", key) and \
-                (re.search(r"\.(sig|asc|sign)$", value) or re.search(r"[?&]signed$", value)):
-            signed.append(shown(value))
-    for value in keys:
-        print(shown(base), value, ",".join(sorted(bases[base])), url, " ".join(signed) or "-")
+    local helper=$aur_helper
+    [ "${1:-}" != --installation-db ] || helper=$4/link/locachy_aur.py
+    "${aur_runner[@]}" python3 -I "$helper" keys "$@"
+}
+aur_patched() { python3 -I "$aur_helper" patched "$patches" "$@"; }
+
+build_plan_values() { # PLAN FIELD... (blank line separates the fields)
+    python3 -IB - "${aur_helper%/*}" "$@" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from locachy_transaction import build_inputs
+inputs = build_inputs(sys.argv[2])
+for key in sys.argv[3:]:
+    values = inputs[key]
+    if values is None:
+        raise ValueError(f'missing build input: {key}')
+    for value in ([values] if isinstance(values, str) else values):
+        print(value)
+    print()
 PY
+}
+
+build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
+    local pname=$1 base=$2 install_deps=$3 dir="$home/patched/$2" f
+    shift 3
+    rm -rf "$dir"
+    (cd "$home/patched" && as_builder "$tool" -G --home-dir "$home" "$base") >/dev/null
+    [ -f "$dir/PKGBUILD" ] || die "$pname: the AUR has no recipe $base"
+    cp "$dir/PKGBUILD" "$dir/PKGBUILD.aur"
+    sed -i -f "$patches/$pname.sed" "$dir/PKGBUILD"
+    if cmp -s "$dir/PKGBUILD" "$dir/PKGBUILD.aur"; then
+        die "$pname: $patches/$pname.sed no longer changes the AUR's PKGBUILD of $base: it changed, review it"
+    fi
+    echo "== locachy-build: $pname: the AUR's $base with $pname.sed:"
+    diff -u "$dir/PKGBUILD.aur" "$dir/PKGBUILD" || true
+    chown -R "$user:$user" "$dir"
+    "$tool" -P --noedit --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" \
+        "${keyring[@]}" "$@" "$dir/PKGBUILD"
+    if [ "$install_deps" = 1 ]; then
+        for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
+            case $f in *-debug-*) continue ;; esac
+            [ ! -f "$f" ] || pacman -U --noconfirm --ask 4 --asdeps "$f"
+        done
+    fi
 }
 
 defer_jobserver() {
@@ -372,76 +314,29 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # restored together before tests.
         base_started=$SECONDS
         echo "== locachy-build: preparing the pinned repository base"
-        local_names=()
-        while read -r name; do [ -z "$name" ] || local_names+=("$name"); done < <(python3 -I - "$prepare/plan.json" <<'PY'
-import json, re, sys
-with open(sys.argv[1]) as f: data = json.load(f)
-names = sorted(set(data.get('recipes', {})) | set(data.get('aur', {})))
-if not names or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._+\-]*', n) for n in names):
-    raise RuntimeError('invalid prepared package names')
-print('\n'.join(names))
-PY
-        )
-        [ "${#local_names[@]}" -gt 0 ] || die "prepared update has no package names"
+        plan_values=$(build_plan_values "$prepare/plan.json" names providers assume missing) ||
+            die "cannot read the prepared package inputs"
+        {
+            local_names=() providers=() declared=()
+            # LOCachy generates its own initramfs after package reconciliation.
+            assume=(--assume-installed initramfs)
+            while IFS= read -r name && [ -n "$name" ]; do local_names+=("$name"); done
+            while IFS= read -r name && [ -n "$name" ]; do providers+=("$name"); done
+            while IFS= read -r name && [ -n "$name" ]; do assume+=(--assume-installed "$name"); done
+            while IFS= read -r name && [ -n "$name" ]; do declared+=("$name"); done
+        } <<<"$plan_values"
         remove=()
         installed=$(pacman -Qq)
-        for name in "${local_names[@]}"; do
+        # Bootstrap may still have the stock provider. Remove only exact
+        # identities, not a replacement pacman may resolve an alias to.
+        for name in "${local_names[@]}" "${providers[@]}"; do
             grep -Fxq "$name" <<<"$installed" && remove+=("$name")
         done
-        # Bootstrap may still have the stock provider. It is not part of
-        # the common base once its selected patched replacement is in plan.
-        while read -r provider; do
-            [ -n "$provider" ] || continue
-            # Some pacman variants resolve a queried provider to its local
-            # replacement; remove only exact installed identities.
-            grep -Fxq "$provider" <<<"$installed" && remove+=("$provider")
-        done < <(python3 -I - "$prepare/plan.json" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f: recipes=json.load(f).get('recipes', {})
-for name, entry in sorted(recipes.items()):
-    provider=entry.get('candidate', {}).get('upstream_package')
-    if provider and provider != name: print(provider)
-PY
-        )
         [ "${#remove[@]}" -eq 0 ] || pacman -Rdd --noscriptlet --noconfirm "${remove[@]}"
         ignored=$(IFS=,; echo "${local_names[*]}")
-        # LOCachy generates its own initramfs after package reconciliation.
-        assume=(--assume-installed initramfs)
-        while read -r package; do
-            [ -z "$package" ] || assume+=(--assume-installed "$package")
-        done < <(python3 -I - "$prepare/plan.json" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f: data=json.load(f)
-for name, entry in sorted(data.get('recipes', {}).items()):
-    candidate=entry.get('candidate', {})
-    version=candidate.get('package_version')
-    print(name + ('=' + version if version else ''))
-    provider=candidate.get('upstream_package')
-    if provider and provider != name:
-        version=candidate.get('source_version')
-        print(provider + ('=' + version if version else ''))
-for name, entry in sorted(data.get('aur', {}).items()):
-    version=entry.get('target_version') or entry.get('installed_version')
-    print(name + ('=' + version if version else ''))
-    for provide in entry.get('provides', ()):
-        if provide:
-            print(provide)
-PY
-        )
         pacman -Su --noscriptlet --noconfirm --ignore "$ignored" "${assume[@]}"
         # Declared packages the host lacks: the host's transaction installs
         # them with the candidates, so every build and contract root has them.
-        declared=()
-        while read -r package; do
-            [ -z "$package" ] || declared+=("$package")
-        done < <(python3 -I - "$prepare/plan.json" <<'PY'
-import json, re, sys
-with open(sys.argv[1]) as f: names = json.load(f).get('missing', [])
-if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._+\-]*', n) for n in names):
-    raise RuntimeError('invalid declared package names')
-for name in names: print(name)
-PY
-        )
         [ "${#declared[@]}" -eq 0 ] || pacman -S --needed --noscriptlet --noconfirm "${assume[@]}" "${declared[@]}"
         pacman -Q >"${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}"
         echo "== locachy-build: pinned repository base ready ($((SECONDS - base_started)) s)"
@@ -455,39 +350,36 @@ PY
         # were sealed before this AUR build. Installing them here lets the AUR
         # package link the exact new libraries and avoids rebuilding a planned
         # AUR dependency twice.
-        candidates=()
-        while read -r candidate; do [ -z "$candidate" ] || candidates+=("$candidate"); done < <(python3 -I - "$prepare/plan.json" "$name" "${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}" <<'PY'
-import hashlib, json, os, sys
-plan_path, current, base_path = sys.argv[1:4]
-prepare = os.path.dirname(plan_path)
-with open(plan_path) as f: data = json.load(f)
-with open(base_path, 'rb') as f: base_sha = hashlib.file_digest(f, 'sha256').hexdigest()
-seen = set()
-def emit(pkg_dir, artifact_path):
-    full = os.path.join(prepare, 'prepared', pkg_dir, os.path.basename(artifact_path))
-    if full not in seen:
-        seen.add(full)
-        print(full)
-for name in sorted(data.get('recipes', {})):
-    item = os.path.join(prepare, 'prepared', name, 'build.json')
-    if not os.path.isfile(item):
-        raise RuntimeError(name + ': local candidate is not sealed before the AUR build')
-    with open(item) as f: info = json.load(f)
-    emit(name, info['artifact'])
-for name in sorted(data.get('aur', {})):
-    if name == current:
-        continue
-    item = os.path.join(prepare, 'prepared', name, 'build.json')
-    if not os.path.isfile(item):
-        continue
-    with open(item) as f: info = json.load(f)
-    if info.get('source_host_sha256') != data.get('host_sha256') or info.get('target_base_sha256') != base_sha:
-        continue
-    for extra in info.get('extra_artifacts', []):
-        emit(name, extra['artifact'])
-    emit(name, info['artifact'])
+        candidate_list=$(python3 -IB - "${aur_helper%/*}" "$prepare/plan.json" "$name" \
+            "${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from locachy_transaction import file_hash, read_build_evidence, read_json
+
+plan_path, current, base_path = sys.argv[2:]
+root = Path(plan_path).parent
+plan = read_json(plan_path)
+base = file_hash(base_path)
+candidates = {}
+for name in sorted(plan.get('recipes', {})) + sorted(plan.get('aur', {})):
+    optional = name in plan.get('aur', {})
+    if name == current or (optional and not (root / 'prepared' / name / 'build.json').exists()):
+        continue  # AUR peers may not have been built yet.
+    info = read_build_evidence(root, name, plan, rebound=str(root) == '/run/locachy-update')
+    if info.get('target_base_sha256') != base:
+        if optional:
+            print(f'{name}: not using earlier AUR output from a different repository base', file=sys.stderr)
+            continue
+        raise RuntimeError(f'{name}: candidate was not built on the pinned repository base')
+    for item in [*info.get('extra_artifacts', []), info]:
+        candidates[item['artifact']] = None
+for path in candidates:
+    print(path)
 PY
-        )
+        ) || die "cannot read sealed dependencies for $name"
+        candidates=()
+        [ -z "$candidate_list" ] || mapfile -t candidates <<<"$candidate_list"
         if [ "${#candidates[@]}" -gt 0 ]; then
             pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${candidates[@]}"
         fi
@@ -508,64 +400,6 @@ PY
             aur_makepkg_args=(--makepkg-config "$config")
             echo "== locachy-build: $name: prepared AUR build with $build_jobs job slot(s)"
         fi
-        aur_patched() { # MODE NAME...: "NAME BASE" lines
-            python3 -I - "$patches" "$@" <<'PY'
-import json, os, re, subprocess, sys, urllib.parse, urllib.request
-patches, mode, names = sys.argv[1], sys.argv[2], sys.argv[3:]
-patched = {f[:-4] for f in (os.listdir(patches) if os.path.isdir(patches) else []) if f.endswith(".sed")}
-def found(*cmd):
-    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-def info(batch):
-    query = urllib.parse.urlencode([("arg[]", n) for n in batch])
-    with urllib.request.urlopen("https://aur.archlinux.org/rpc/v5/info?" + query, timeout=30) as r:
-        return json.load(r)["results"]
-if mode == "asked":
-    want = [n for n in names if n in patched]
-    for pkg in info(want) if want else []:
-        print(pkg["Name"], pkg["PackageBase"])
-    sys.exit(0)
-seen, need, todo = set(), set(), list(names)
-while todo:
-    batch = sorted(set(todo) - seen)
-    todo = []
-    if not batch:
-        break
-    seen |= set(batch)
-    for pkg in info(batch):
-        for dep in pkg.get("Depends", []) + pkg.get("MakeDepends", []):
-            name = re.split(r"[<>=]", dep, maxsplit=1)[0]
-            if found("pacman", "-T", dep):
-                continue
-            if name in patched:
-                need.add(name)
-            elif not found("pacman", "-Sp", dep):
-                todo.append(name)
-for pkg in info(sorted(need)) if need else []:
-    print(pkg["Name"], pkg["PackageBase"])
-PY
-        }
-        build_patched_prepared() { # NAME BASE
-            local pname=$1 base=$2 dir="$home/patched/$2" f
-            rm -rf "$dir"
-            (cd "$home/patched" && as_builder "$tool" -G --home-dir "$home" "$base") >/dev/null
-            [ -f "$dir/PKGBUILD" ] || die "$pname: the AUR has no recipe $base"
-            cp "$dir/PKGBUILD" "$dir/PKGBUILD.aur"
-            sed -i -f "$patches/$pname.sed" "$dir/PKGBUILD"
-            if cmp -s "$dir/PKGBUILD" "$dir/PKGBUILD.aur"; then
-                die "$pname: $patches/$pname.sed no longer changes the AUR's PKGBUILD of $base: it changed, review it"
-            fi
-            echo "== locachy-build: $pname: the AUR's $base with $pname.sed:"
-            diff -u "$dir/PKGBUILD.aur" "$dir/PKGBUILD" || true
-            chown -R "$user:$user" "$dir"
-            "$tool" -P --noedit --noconfirm --rebuild --user-id "$uid" --group-id "$gid" --home-dir "$home" \
-                "${keyring[@]}" "${aur_makepkg_args[@]}" "$dir/PKGBUILD"
-            if [ "$pname" != "$name" ]; then
-                for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
-                    case $f in *-debug-*) continue ;; esac
-                    [ -f "$f" ] && pacman -U --noconfirm --ask 4 --asdeps "$f"
-                done
-            fi
-        }
         keys=$(aur_keys "$name") || die "the AUR did not answer for: $name"
         check_keys <<<"$keys"
         keys_stop
@@ -574,25 +408,35 @@ PY
         # upgraded repository base (never reusing an old cached archive).
         deps=$(aur_patched deps "$name") || die "the AUR did not answer for the dependencies of: $name"
         while read -r dname dbase; do
-            [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched_prepared "$dname" "$dbase"
+            [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched "$dname" "$dbase" 1 --rebuild "${aur_makepkg_args[@]}"
         done <<<"$deps"
-        pinned_patch=$(python3 -I - "$prepare/plan.json" "$name" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f: entry = json.load(f).get('aur', {}).get(sys.argv[2], {})
-print(entry.get('patch_path') or '')
-PY
+        pinned_patch=$(python3 -IB - "$prepare/plan.json" "$name" "$patches/$name.sed" "${aur_helper%/*}" <<'PYCODE'
+from pathlib import Path
+import sys
+
+plan, name, path, helper_dir = sys.argv[1:]
+sys.path.insert(0, helper_dir)
+from locachy_transaction import build_inputs, file_hash, TransactionError
+
+entry = build_inputs(plan, name=name)
+patch = Path(path)
+if entry.get("patch_path"):
+    if patch.is_symlink() or not patch.is_file() or file_hash(patch) != entry.get("patch_sha256"):
+        raise TransactionError(f"{name}: pinned AUR patch disappeared or changed; check again")
+    print(patch)
+elif patch.exists() or patch.is_symlink():
+    raise TransactionError(f"{name}: unpinned AUR patch appeared after Check; check again")
+PYCODE
         )
-        if [ -n "$pinned_patch" ]; then
-            [ -f "$patches/$name.sed" ] && [ ! -L "$patches/$name.sed" ] || die "$name: pinned AUR patch disappeared"
-        elif [ -e "$patches/$name.sed" ]; then
-            die "$name: unpinned AUR patch appeared after check; check again"
-        fi
         asked=$(aur_patched asked "$name") || die "the AUR did not answer for: $name"
+        if [ -n "$pinned_patch" ] && [ -z "$asked" ]; then
+            die "$name: pinned AUR patch was not selected; check again"
+        fi
         build_started=$SECONDS
         printf '== locachy-build: %s: aur build start %s\n' "$name" "$(date +%s.%N)"
         if [ -n "$asked" ]; then
             while read -r aname abase; do
-                [ -z "$aname" ] || build_patched_prepared "$aname" "$abase"
+                [ -z "$aname" ] || build_patched "$aname" "$abase" 0 --rebuild "${aur_makepkg_args[@]}"
             done <<<"$asked"
         else
             "$tool" -Sw --aur --noconfirm --rebuild --user-id "$uid" --group-id "$gid" --home-dir "$home" \
@@ -715,62 +559,6 @@ PY
         # in this root, so that pikaur then builds the rest against it. A
         # script that no longer changes the recipe stops the build: the AUR
         # changed what it was written for, and it needs a look.
-        aur_patched() { # MODE NAME...: "NAME BASE" lines (asked: those of NAME...; deps: of their dependencies)
-            python3 -I - "$patches" "$@" <<'PY'
-import json, os, re, subprocess, sys, urllib.parse, urllib.request
-patches, mode, names = sys.argv[1], sys.argv[2], sys.argv[3:]
-patched = {f[:-4] for f in (os.listdir(patches) if os.path.isdir(patches) else []) if f.endswith(".sed")}
-def found(*cmd):
-    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-def info(batch):
-    query = urllib.parse.urlencode([("arg[]", n) for n in batch])
-    with urllib.request.urlopen("https://aur.archlinux.org/rpc/v5/info?" + query, timeout=30) as r:
-        return json.load(r)["results"]
-if mode == "asked":
-    want = [n for n in names if n in patched]
-    for pkg in info(want) if want else []:
-        print(pkg["Name"], pkg["PackageBase"])
-    sys.exit(0)
-seen, need, todo = set(), set(), list(names)
-while todo:
-    batch = sorted(set(todo) - seen)
-    todo = []
-    if not batch:
-        break
-    seen |= set(batch)
-    for pkg in info(batch):
-        for dep in pkg.get("Depends", []) + pkg.get("MakeDepends", []):
-            name = re.split(r"[<>=]", dep, maxsplit=1)[0]
-            if found("pacman", "-T", dep):
-                continue  # in this root already (or a variant providing it)
-            if name in patched:
-                need.add(name)
-            elif not found("pacman", "-Sp", dep):
-                todo.append(name)
-for pkg in info(sorted(need)) if need else []:
-    print(pkg["Name"], pkg["PackageBase"])
-PY
-        }
-        build_patched() { # NAME BASE
-            local name=$1 base=$2 dir="$home/patched/$2" f
-            rm -rf "$dir"
-            (cd "$home/patched" && as_builder "$tool" -G --home-dir "$home" "$base") >/dev/null
-            [ -f "$dir/PKGBUILD" ] || die "$name: the AUR has no recipe $base"
-            cp "$dir/PKGBUILD" "$dir/PKGBUILD.aur"
-            sed -i -f "$patches/$name.sed" "$dir/PKGBUILD"
-            if cmp -s "$dir/PKGBUILD" "$dir/PKGBUILD.aur"; then
-                die "$name: $patches/$name.sed no longer changes the AUR's PKGBUILD of $base: it changed, review it"
-            fi
-            echo "== locachy-build: $name: the AUR's $base with $name.sed:"
-            diff -u "$dir/PKGBUILD.aur" "$dir/PKGBUILD" || true
-            chown -R "$user:$user" "$dir"
-            "$tool" -P --noedit --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
-                "$dir/PKGBUILD"
-            for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
-                case $f in *-debug-*) continue ;; esac
-                [ -f "$f" ] && pacman -U --noconfirm --ask 4 --asdeps "$f"
-            done
-        }
         keys=$(aur_keys "$@") || die "the AUR did not answer for: $*"
         check_keys <<<"$keys"
         keys_stop
@@ -783,11 +571,11 @@ PY
             esac
         done
         while read -r name base; do
-            [ -z "$name" ] || build_patched "$name" "$base"
+            [ -z "$name" ] || build_patched "$name" "$base" 1
         done <<<"$asked"
         deps=$(aur_patched deps "$@") || die "the AUR did not answer for the dependencies of: $*"
         while read -r name base; do
-            [ -z "$name" ] || build_patched "$name" "$base"
+            [ -z "$name" ] || build_patched "$name" "$base" 1
         done <<<"$deps"
         if [ "${#rest[@]}" -gt 0 ]; then
             "$tool" -Sw --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
@@ -796,22 +584,15 @@ PY
         cp -f "$home"/.cache/pikaur/pkg/*.pkg.tar.zst "$handover"/
         exit 0
     fi
-    # The newest file of package $1, built before (root's cache) or now.
+    # The newest file of package $1, built before or now.
     built() {
-        local want=$1 f pkginfo name version best_ver= best_file=
-        for f in "$handover"/*.pkg.tar.zst "$out"/*.pkg.tar.zst; do
-            [ -f "$f" ] && [ ! -L "$f" ] || continue
-            pkginfo=$(bsdtar -xOf "$f" .PKGINFO 2>/dev/null) || continue
-            name=$(awk '/^pkgname = / { sub(/^pkgname = /, ""); print; exit }' <<<"$pkginfo")
-            [ "$name" = "$want" ] || continue
-            version=$(awk '/^pkgver = / { sub(/^pkgver = /, ""); print; exit }' <<<"$pkginfo")
-            [ -n "$version" ] || continue
-            if [ -z "$best_ver" ] || [ "$(vercmp "$version" "$best_ver")" -gt 0 ]; then
-                best_ver=$version
-                best_file=$f
-            fi
-        done
-        [ -z "$best_file" ] || printf '%s\n' "$best_file"
+        python3 -I - "$1" "$handover" "$out" <<'PYCODE'
+import sys
+from locachy_transaction import package_outputs
+name, *dirs = sys.argv[1:]
+for path, info in package_outputs(dirs, newest=True, strict=False, names=[name]).values():
+    print(path)
+PYCODE
     }
     build_one() {
         local pkg=$1 d f deps info repo_deps=() aur_deps=() src="$home/bootstrap/$1"
@@ -981,45 +762,36 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         if [ "${1:-}" = --local ]; then
             # The split recipe may also build a library. Seal only the exact
             # requested output, never a sibling that could replace distro code.
-            artifact=
-            for f in "$run"/out/*.pkg.tar.zst; do
-                [ -f "$f" ] && [ ! -L "$f" ] || continue
-                built_name=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgname = //p')
-                [ "$built_name" = "$2" ] || continue
-                [ -z "$artifact" ] || die "prepared build produced duplicate $2 outputs"
-                install -m 0600 -o root -g root "$f" "$run/sealed/"
-                artifact=$run/sealed/${f##*/}
-            done
-            [ -n "$artifact" ] || die "prepared build did not produce $2"
+            artifact=$(python3 -I - "$run" "$2" <<'PYCODE'
+from pathlib import Path
+from shutil import copyfile
+import sys
+from locachy_transaction import package_outputs, TransactionError
+run, name = Path(sys.argv[1]), sys.argv[2]
+output = package_outputs([run / "out"], names=[name]).get(name)
+if not output:
+    raise TransactionError(f"prepared build did not produce {name}")
+path = run / "sealed" / output[0].name
+copyfile(output[0], path)
+path.chmod(0o600)
+print(path)
+PYCODE
+            )
             bsdtar -xOf "$artifact" .BUILDINFO >"$run/sealed/BUILDINFO"
         elif [ "${1:-}" = --aur ]; then
             # Seal the requested AUR package and the built AUR packages it needs
             # at run time (its depend closure within this build). Build-only
             # makedepends and -debug packages stay out of the host repository.
             python3 -B - "$run/out" "$run/sealed" "$2" <<'PY'
-import glob, os, re, shutil, subprocess, sys
+import os, re, shutil, sys
+from locachy_transaction import package_outputs
 out, sealed, requested = sys.argv[1:]
-built = {}
-for path in sorted(glob.glob(os.path.join(out, '*.pkg.tar.zst'))):
-    if os.path.islink(path):
-        continue
-    info = subprocess.run(['bsdtar', '-xOf', path, '.PKGINFO'], check=True, capture_output=True, text=True).stdout
-    fields = {'name': '', 'depend': [], 'provides': []}
-    for line in info.splitlines():
-        if ' = ' not in line:
-            continue
-        key, value = line.split(' = ', 1)
-        if key == 'pkgname': fields['name'] = value
-        elif key == 'depend': fields['depend'].append(value)
-        elif key == 'provides': fields['provides'].append(value)
-    if not fields['name'] or fields['name'].endswith('-debug'):
-        continue
-    built.setdefault(fields['name'], []).append((path, fields))
-if len(built.get(requested, [])) != 1:
-    sys.exit(f'locachy-build: prepared AUR build produced {len(built.get(requested, []))} outputs named {requested}')
+built = package_outputs([out])
+if requested not in built:
+    sys.exit(f'locachy-build: prepared AUR build did not produce {requested}')
 def provider_names(entry):
     names = {entry[1]['name']}
-    for prov in entry[1]['provides']:
+    for prov in entry[1].get('provides', []):
         names.add(re.split(r'[<>=]', prov, maxsplit=1)[0])
     return names
 selected, todo = {}, [requested]
@@ -1027,11 +799,11 @@ while todo:
     name = todo.pop()
     if name in selected:
         continue
-    selected[name] = built[name][0]
-    for dep in selected[name][1]['depend']:
+    selected[name] = built[name]
+    for dep in selected[name][1].get('depend', []):
         dep_name = re.split(r'[<>=:]', dep, maxsplit=1)[0]
-        for candidate, entries in built.items():
-            if candidate not in selected and any(dep_name in provider_names(e) for e in entries):
+        for candidate, entry in built.items():
+            if candidate not in selected and dep_name in provider_names(entry):
                 todo.append(candidate)
 for name, (path, _) in sorted(selected.items()):
     target = os.path.join(sealed, os.path.basename(path))
@@ -1045,11 +817,13 @@ PY
         else
             # All unprivileged builds have ended. Copy their sealed exact
             # outputs, checking bytes and the common repository base first.
-            python3 -B - "$prepare" "$run" "$base_manifest" <<'PY'
-import hashlib, json, os, pathlib, shutil, sys
-plan, run, manifest = map(pathlib.Path, sys.argv[1:])
-data = json.loads((plan / 'plan.json').read_text())
-base = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            python3 -IB - "${aur_helper%/*}" "$prepare" "$run" "$base_manifest" <<'PY'
+import json, pathlib, shutil, sys
+sys.path.insert(0, sys.argv[1])
+from locachy_transaction import file_hash, read_build_evidence, read_json
+plan, run, manifest = map(pathlib.Path, sys.argv[2:])
+data = read_json(plan / 'plan.json')
+base = file_hash(manifest)
 builds = {}
 sealed_by_name = {}
 order = []
@@ -1057,8 +831,6 @@ order = []
 def seal_file(pkg_name, artifact, digest, directory):
     if artifact.is_symlink() or not artifact.is_file() or artifact.parent.resolve() != directory.resolve():
         raise RuntimeError(pkg_name + ': artifact outside prepared directory')
-    if hashlib.sha256(artifact.read_bytes()).hexdigest() != digest:
-        raise RuntimeError(pkg_name + ': built artifact changed')
     if pkg_name in sealed_by_name:
         if sealed_by_name[pkg_name][0] != digest:
             raise RuntimeError(pkg_name + ': conflicting sealed artifact hashes')
@@ -1071,27 +843,11 @@ def seal_file(pkg_name, artifact, digest, directory):
     sealed_by_name[pkg_name] = (digest, artifact.name)
     order.append(artifact.name)
 
-for name in sorted(data.get('recipes', {})):
-    directory = plan / 'prepared' / name
-    item = json.loads((directory / 'build.json').read_text())
-    artifact = pathlib.Path(item['artifact'])
-    if item.get('name') != name or item.get('source_host_sha256') != data['host_sha256'] or \
-            item.get('recipe_sha256') != data['recipes'][name]['recipe_sha256'] or \
-            item.get('target_base_sha256') != base:
+for name in sorted(data.get('recipes', {})) + sorted(data.get('aur', {})):
+    item = read_build_evidence(plan, name, data)
+    if item.get('target_base_sha256') != base:
         raise RuntimeError(name + ': build differs from the common target')
-    seal_file(name, artifact, item['sha256'], directory)
-    builds[name] = item
-
-for name in sorted(data.get('aur', {})):
-    directory = plan / 'prepared' / name
-    item = json.loads((directory / 'build.json').read_text())
-    artifact = pathlib.Path(item['artifact'])
-    if item.get('name') != name or item.get('kind') != 'aur' or \
-            item.get('source_host_sha256') != data['host_sha256'] or \
-            item.get('patch_sha256') != data['aur'][name].get('patch_sha256') or \
-            item.get('target_base_sha256') != base:
-        raise RuntimeError(name + ': AUR build differs from the common target')
-    seal_file(name, artifact, item['sha256'], directory)
+    seal_file(name, pathlib.Path(item['artifact']), item['sha256'], plan / 'prepared' / name)
     builds[name] = item
 
 for name in sorted(data.get('aur', {})):
@@ -1120,27 +876,18 @@ PY
                 chroot "$root" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 \
                 pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${artifacts[@]}"
             chroot "$root" pacman -Q >"$run/out/target-packages.txt"
-            test_source=$(python3 -I - "$prepare/plan.json" <<'PY'
-import json, sys
-from pathlib import Path
-plan_path = Path(sys.argv[1])
-with plan_path.open() as f:
-    plan = json.load(f)
-source = plan.get('test_source', {}).get('snapshot')
-if source != str(plan_path.parent / 'test-source'):
-    raise RuntimeError('update plan has no pinned test-source directory')
-print(source)
-PY
-            )
+            plan_values=$(build_plan_values "$prepare/plan.json" test_source recipes aur) ||
+                die "cannot read the prepared gate inputs"
+            {
+                IFS= read -r test_source
+                IFS= read -r _
+                names=() aur_names=()
+                while IFS= read -r name && [ -n "$name" ]; do names+=("$name"); done
+                while IFS= read -r name && [ -n "$name" ]; do aur_names+=("$name"); done
+            } <<<"$plan_values"
+            [ "$test_source" = "$prepare/test-source" ] || die "update plan has no pinned test-source directory"
             gate=$test_source/link/local-package-gate
             [ -f "$gate" ] || die "no trusted test gate"
-            mapfile -t names < <(python3 -I - "$prepare/plan.json" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    for name in sorted(json.load(f).get('recipes', {})):
-        print(name)
-PY
-            )
             gate_mode=()
             gate_label='update smoke'
             gate_timeout=30
@@ -1163,13 +910,6 @@ PY
                     exit 1
                 fi
             done
-            mapfile -t aur_names < <(python3 -I - "$prepare/plan.json" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    for name in sorted(json.load(f).get('aur', {})):
-        print(name)
-PY
-            )
             if [ "${#aur_names[@]}" -gt 0 ]; then
                 # Every dependency recorded across the target database (other
                 # than initramfs) must still be satisfied after co-installing the
@@ -1540,46 +1280,28 @@ PY
     exit 0
 fi
 
-# The newest file of each package in $out: "NAME FILE" lines.
-newest() {
-    local f name version
-    declare -A have=() file=()
-    for f in "$out"/*.pkg.tar.zst; do
-        [ -f "$f" ] || continue
-        name=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgname = //p')
-        version=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgver = //p')
-        case "$name" in *-debug) continue ;; esac
-        if [ -z "${have[$name]:-}" ] || [ "$(vercmp "$version" "${have[$name]}")" -gt 0 ]; then
-            have[$name]=$version
-            file[$name]=$f
-        fi
-    done
-    for name in "${!file[@]}"; do
-        printf '%s %s\n' "$name" "${file[$name]}"
-    done
-}
-
 if [ "${1:-}" = --files ]; then
-    root=$2
-    shift 2
-    declare -A files=() seen=()
-    while read -r name f; do
-        files[$name]=$f
-    done < <(newest)
-    queue=("$@")
-    while [ "${#queue[@]}" -gt 0 ]; do
-        p=${queue[0]}
-        queue=("${queue[@]:1}")
-        [ -z "${seen[$p]:-}" ] || continue
-        seen[$p]=1
-        [ -n "${files[$p]:-}" ] || { echo "locachy-build: $p is not built in $out" >&2; exit 1; }
-        echo "${files[$p]}"
-        for dep in $(bsdtar -xOf "${files[$p]}" .PKGINFO | sed -n 's/^depend = //p' | sed 's/[<>=].*//'); do
-            chroot "$root" pacman -T "$dep" >/dev/null 2>&1 && continue
-            pacman -Sp "$dep" >/dev/null 2>&1 && continue
-            queue+=("$dep")
-        done
-    done
+    python3 -IB - "$out" "$2" "${@:3}" <<'PYCODE'
+import re, subprocess, sys
+from locachy_transaction import package_outputs, TransactionError
+cache, root, *queue = sys.argv[1:]
+outputs = package_outputs([cache], newest=True)
+seen = set()
+for name in queue:
+    if name in seen:
+        continue
+    seen.add(name)
+    if name not in outputs:
+        raise TransactionError(f"locachy-build: {name} is not built in {cache}")
+    path, info = outputs[name]
+    print(path)
+    for dependency in info.get("depend", []):
+        dep = re.split(r"[<>=]", dependency, maxsplit=1)[0]
+        if not any(subprocess.run([*prefix, "--", dep], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0
+                   for prefix in (["chroot", root, "pacman", "-T"], ["pacman", "-Sp"])):
+            queue.append(dep)
+PYCODE
     exit 0
 fi
 
@@ -1623,8 +1345,7 @@ if [ "${1:-}" = --check-keys ]; then
     fi
     # Listed as a build that stopped lists them: --trust-key takes each one
     # it trusts out of the list, and the packages interface follows that.
-    sort -u "$handover/untrusted-keys" >"$bdir/untrusted-keys"
-    chmod 0644 "$bdir/untrusted-keys"
+    publish_untrusted "$handover/untrusted-keys" quiet
     cat "$sources_out"
     exit 3
 fi
@@ -1823,7 +1544,7 @@ if [ "$regress" = 1 ]; then
 import hashlib, os, re, stat, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, '/usr/local/lib/locachy')
-from locachy_transaction import load_snapshot, read_json, TransactionError
+from locachy_transaction import load_snapshot, read_build_evidence, prepared_names, TransactionError
 try:
     directory = Path(sys.argv[1])
     # Check's plans and their snapshots must not be writable by the builder.
@@ -1843,29 +1564,20 @@ try:
         protected(tree, stat.S_ISDIR, owner)
         for path in tree.rglob('*'):
             protected(path, lambda mode: stat.S_ISDIR(mode) or stat.S_ISREG(mode), owner)
-    host = hashlib.sha256(subprocess.check_output(['pacman', '-Q'])).hexdigest()
+    from locachy_transaction import host_hash
+    host = host_hash()
     directory, data = load_snapshot({'directory': str(directory), 'sha256': sys.argv[2]}, host)
     if data.get('test_source', {}).get('snapshot') != str(directory / 'test-source'):
         raise TransactionError('update plan has no pinned test sources in its own directory')
     prepared = directory / 'prepared'
     protected(prepared, stat.S_ISDIR, owner)
-    for name in sorted(set(data.get('recipes', {})) | set(data.get('aur', {}))):
+    for name in prepared_names(data):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._+-]*', name):
             raise TransactionError(f'invalid package name: {name}')
         package = prepared / name
         protected(package, stat.S_ISDIR, owner)
-        metadata = package / 'build.json'
-        protected(metadata, stat.S_ISREG, owner)
-        item = read_json(metadata)
-        archive = Path(item['artifact'])
-        if archive.parent != package or not archive.name.endswith('.pkg.tar.zst'):
-            raise TransactionError(f'{name}: regression input is not a sealed package archive')
-        protected(archive, stat.S_ISREG, owner)
-        for extra in item.get('extra_artifacts', []):
-            extra_archive = Path(extra['artifact'])
-            if extra_archive.parent != package or not extra_archive.name.endswith('.pkg.tar.zst'):
-                raise TransactionError(f'{name}: regression extra input is not a sealed package archive')
-            protected(extra_archive, stat.S_ISREG, owner)
+        protected(package / 'build.json', stat.S_ISREG, owner)
+        read_build_evidence(directory, name, data, owner=owner)
 except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, TransactionError) as e:
     sys.exit(f'locachy-build: {e}')
 PY
@@ -1892,40 +1604,26 @@ if [ "${1:-}" = --local ]; then
     # The build tool a reviewed recipe declares for the shared jobserver.
     # The packages a git-tracked recipe declares ("provider": "git",
     # "packages"): all of them are its outputs. Any other recipe has one.
-    LOCACHY_BUILD_JOBSERVER_KIND=
-    outputs=("$2")
-    if [ -f "$recipe/upstream.json" ]; then
-        mapfile -t recipe_meta < <(python3 -I - "$recipe/upstream.json" <<'PY'
-import json, re, sys
-try:
-    with open(sys.argv[1], encoding='utf-8') as f:
-        cfg = json.load(f)
-except (OSError, ValueError):
-    cfg = {}
-if not isinstance(cfg, dict):
-    cfg = {}
-kind = cfg.get('jobserver', '')
-print(kind if kind in ('make', 'ninja') else '')
-names = cfg.get('packages') if cfg.get('provider') == 'git' else None
-if isinstance(names, list):
-    for n in names:
-        if isinstance(n, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._+-]*', n):
-            print(n)
+    recipe_meta=$(python3 -IB - "${aur_helper%/*}" "$recipe" "$2" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from locachy_upstream import recipe_build_metadata
+kind, outputs = recipe_build_metadata(*sys.argv[2:])
+print(kind, *outputs, sep='\n')
 PY
-        )
-        LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]:-}
-        [ "${#recipe_meta[@]}" -le 1 ] || outputs=("${recipe_meta[@]:1}")
-    fi
+    ) || die "cannot read recipe build metadata"
+    mapfile -t recipe_meta <<<"$recipe_meta"
+    LOCACHY_BUILD_JOBSERVER_KIND=${recipe_meta[0]}
+    outputs=("${recipe_meta[@]:1}")
     export LOCACHY_BUILD_JOBSERVER_KIND
     if [ -n "$prepare" ]; then
-        recipe=$(python3 -B - "$prepare" "$2" <<'PY'
-import json, os, sys
-lock, name = sys.argv[1:]
-with open(os.path.join(lock, "plan.json")) as f: data=json.load(f)
-item=data["recipes"][name]
-print(item["recipe_dir"])
+        recipe=$(python3 -IB - "${aur_helper%/*}" "$prepare/plan.json" "$2" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from locachy_transaction import build_inputs
+print(build_inputs(sys.argv[2], name=sys.argv[3])['recipe_dir'])
 PY
-        )
+        ) || die "cannot read pinned recipe"
         [ -d "$recipe" ] && [ ! -L "$recipe" ] || die "pinned recipe disappeared"
     elif [ -f "$recipe/upstream.json" ]; then
         recipe=$(python3 -B - "$recipes" "$records" "$2" <<'PY'
@@ -1945,10 +1643,7 @@ import json, os, sys, time
 path, recipes, record_dir, name = sys.argv[1:]
 sys.path.insert(0, '/usr/local/src/locachy/link')
 import locachy_transaction, locachy_upstream
-local = {n for n in os.listdir(recipes)
-         if any(os.path.isfile(os.path.join(recipes, n, marker)) for marker in ("PKGBUILD", "upstream.json"))}
-if os.path.isdir(record_dir):
-    local |= {n[:-5] for n in os.listdir(record_dir) if n.endswith(".json") and not n.endswith(".build.json")}
+local = locachy_upstream.recipe_inventory(recipes).keys() | locachy_upstream.recipe_record_names(record_dir)
 # The recipe tree's hash as locachy-pkg compares it (locachy_transaction.tree_hash).
 json.dump({"name": name, "recipe": locachy_transaction.tree_hash(path),
            "host": locachy_upstream.build_fingerprint(path, local),
@@ -1965,14 +1660,9 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = batch-worker ]; then
     if [ "$status" = 76 ] && [ "${LOCACHY_BUILD_REPO_ONLY:-0}" = 1 ]; then exit 76; fi
 fi
 if [ "$regress" = 0 ] && [ "${LOCACHY_BUILD_STAGE:-}" != batch-worker ] && [ -s "$run/out/untrusted-keys" ]; then
-    sort -u "$run/out/untrusted-keys" >"$bdir/untrusted-keys"
-    chmod 0644 "$bdir/untrusted-keys"
     echo "locachy-build: source signing keys not trusted yet; none is added by itself. Nothing was built:"
-    while read -r name key; do
-        echo "Source key to trust: $name $key"
-    done <"$bdir/untrusted-keys"
     echo "locachy-build: check each with its upstream project, then (as root):"
-    echo "Trust them: locachy-build --trust-key $(awk '{print $2}' "$bdir/untrusted-keys" | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    publish_untrusted "$run/out/untrusted-keys"
     status=3
 elif [ "$regress" = 0 ] && [ "${LOCACHY_BUILD_STAGE:-}" != batch-worker ] && [ "$status" = 0 ]; then
     rm -f "$bdir/untrusted-keys"
@@ -2008,177 +1698,30 @@ if [ -n "$prepare" ]; then
     if [ "$validate" = 1 ]; then
         validation_base=$run/sealed/target-base-packages.txt
         [ -f "$validation_base" ] || validation_base=$run/out/target-base-packages.txt
-        python3 -B - "$prepare" "$run" "$validation_base" <<'PY'
-import json, pathlib, shutil, sys
-plan, run, base_manifest = map(pathlib.Path, sys.argv[1:])
-data = json.loads((plan / 'plan.json').read_text())
-source = pathlib.Path(data['test_source']['snapshot'])
-sys.path.insert(0, str(source / 'link'))  # the pinned trusted sources' own helpers
-import locachy_transaction as tx
-if tx.test_source_hash(source) != data['test_source']['sha256']:
-    raise RuntimeError('trusted test sources changed')
-builds = json.loads((run / 'sealed/builds.json').read_text())
-# Every proof binds the entire co-installed set. Changing any candidate
-# invalidates every contract, even if its own archive is still unchanged.
-artifacts = {name: item['sha256'] for name, item in builds.items()}
-for name, item in builds.items():
-    directory = plan / 'prepared' / name
-    artifact = pathlib.Path(item['artifact'])
-    if tx.file_hash(artifact) != item['sha256'] or tx.file_hash(run / 'sealed' / artifact.name) != item['sha256']:
-        raise RuntimeError(name + ': artifact changed while testing')
-    gate = json.loads((run / 'gate' / name / 'gate.json').read_text())
-    if name in data.get('aur', {}):
-        expected = tx.AUR_SMOKE_GATE
-    else:
-        expected = data['recipes'][name].get('candidate', {}).get('gate')
-    if not expected or gate.get('name') != name or gate.get('id') != expected or gate.get('passed') is not True:
-        raise RuntimeError(f"{name}: package contract did not pass: expected id={expected!r}, "
-                           f"got name={gate.get('name')!r}, id={gate.get('id')!r}, "
-                           f"passed={gate.get('passed')!r}; trusted source {data['test_source']['sha256']}")
-    shutil.copyfile(run / 'out' / 'target-packages.txt', directory / 'target-packages.txt')
-    shutil.copyfile(base_manifest, directory / 'target-base-packages.txt')
-    old = directory / 'gate'
-    if old.exists(): shutil.rmtree(old)
-    shutil.copytree(run / 'gate' / name, old)
-    gate.update(artifact_sha256=item['sha256'], artifacts=artifacts,
-                test_hash=data['test_source']['sha256'], source_sha256=data['test_source']['sha256'])
-    item.update(tests=gate, target_packages_sha256=tx.file_hash(directory / 'target-packages.txt'),
-                target_base_sha256=tx.file_hash(directory / 'target-base-packages.txt'))
-    tx.write_json(directory / 'result.json', item)
-PY
+        python3 -IB "${aur_helper%/*}/locachy_transaction.py" validate-builds "$prepare" "$run" "$validation_base"
         echo "== locachy-build: all prepared outputs tested together (host packages unchanged)"
-    elif [ "$aur_prepared" = 1 ]; then
-        destination=$prepare/prepared/$2
-        install -d -m 0700 -o root -g root "$destination"
-        rm -f "$destination/result.json" "$destination/build.json"
-        find "$destination" -maxdepth 1 -type f -name '*.pkg.tar.zst' -delete
-        cp -a "$run/sealed/"*.pkg.tar.zst "$destination/"
-        for metadata in target-base-packages.txt BUILDINFO; do
-            case "$metadata" in
-                BUILDINFO) cp "$run/sealed/BUILDINFO" "$destination/$metadata" ;;
-                target-base-packages.txt)
-                    if [ -f "$run/sealed/target-base-packages.txt" ]; then
-                        cp "$run/sealed/target-base-packages.txt" "$destination/$metadata"
-                    else
-                        cp "$run/out/$metadata" "$destination/$metadata"
-                    fi ;;
-            esac
-        done
-        python3 -B - "$destination" "$2" "$prepare" <<'PY'
-import glob, hashlib, json, os, subprocess, sys
-out, name, lock = sys.argv[1:]
-with open(os.path.join(lock, 'plan.json')) as f: plan = json.load(f)
-aur_entry = plan.get('aur', {}).get(name)
-if not isinstance(aur_entry, dict):
-    raise RuntimeError(f'{name}: not a pinned AUR package in plan.json')
-def digest(path):
-    with open(path, 'rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
-matching = []
-extras = []
-for path in sorted(glob.glob(os.path.join(out, '*.pkg.tar.zst'))):
-    text = subprocess.run(['bsdtar', '-xOf', path, '.PKGINFO'], check=True, capture_output=True, text=True).stdout
-    fields = dict(line.split(' = ', 1) for line in text.splitlines() if ' = ' in line)
-    pkg = fields.get('pkgname')
-    if pkg == name:
-        matching.append((path, fields['pkgver']))
-    elif pkg and not pkg.endswith('-debug'):
-        extras.append({'name': pkg, 'version': fields['pkgver'], 'artifact': path, 'sha256': digest(path)})
-if len(matching) != 1:
-    raise RuntimeError('prepared AUR exact artifact is missing or duplicated')
-artifact, version = matching[0]
-item = {'name': name, 'kind': 'aur', 'version': version, 'artifact': artifact, 'sha256': digest(artifact),
-        'source_host_sha256': plan['host_sha256'], 'aur': aur_entry,
-        'patch_sha256': aur_entry.get('patch_sha256'),
-        'extra_artifacts': extras,
-        'target_base_sha256': digest(os.path.join(out, 'target-base-packages.txt'))}
-with open(os.path.join(out, 'build.json.new'), 'w') as f: json.dump(item, f, sort_keys=True)
-os.replace(os.path.join(out, 'build.json.new'), os.path.join(out, 'build.json'))
-PY
-        echo "== locachy-build: sealed AUR $2; waiting for combined contracts (host packages unchanged)"
     else
-        destination=$prepare/prepared/$2
-        install -d -m 0700 -o root -g root "$destination"
-        rm -f "$destination/result.json" "$destination/build.json"
-        find "$destination" -maxdepth 1 -type f -name '*.pkg.tar.zst' -delete
-        cp -a "$run/sealed/"*.pkg.tar.zst "$destination/"
-        for metadata in target-base-packages.txt BUILDINFO; do
-            case "$metadata" in
-                BUILDINFO) cp "$run/sealed/BUILDINFO" "$destination/$metadata" ;;
-                target-base-packages.txt)
-                    if [ -f "$run/sealed/target-base-packages.txt" ]; then
-                        cp "$run/sealed/target-base-packages.txt" "$destination/$metadata"
-                    else
-                        cp "$run/out/$metadata" "$destination/$metadata"
-                    fi ;;
-            esac
-        done
-        cp "$run/local-record.json" "$destination/build-record.json"
-        python3 -B - "$destination" "$2" "$prepare" <<'PY'
-import glob, hashlib, json, os, subprocess, sys
-out, name, lock = sys.argv[1:]
-with open(os.path.join(lock, 'plan.json')) as f: plan=json.load(f)
-matching = []
-for path in glob.glob(os.path.join(out, '*.pkg.tar.zst')):
-    text = subprocess.run(['bsdtar', '-xOf', path, '.PKGINFO'], check=True, capture_output=True, text=True).stdout
-    fields = dict(line.split(' = ', 1) for line in text.splitlines() if ' = ' in line)
-    if fields.get('pkgname') == name: matching.append((path, fields['pkgver']))
-if len(matching) != 1: raise RuntimeError('prepared exact artifact is missing or duplicated')
-artifact, version = matching[0]
-def digest(path):
-    with open(path, 'rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
-item = {'name': name, 'version': version, 'artifact': artifact, 'sha256': digest(artifact),
-        'source_host_sha256': plan['host_sha256'], 'recipe': plan['recipes'][name],
-        'recipe_sha256': plan['recipes'][name]['recipe_sha256'],
-        'target_base_sha256': digest(os.path.join(out, 'target-base-packages.txt')),
-        'record': json.load(open(os.path.join(out, 'build-record.json')))}
-with open(os.path.join(out, 'build.json.new'), 'w') as f: json.dump(item, f, sort_keys=True)
-os.replace(os.path.join(out, 'build.json.new'), os.path.join(out, 'build.json'))
-PY
-        echo "== locachy-build: sealed $2; waiting for combined contracts (host packages unchanged)"
+        kind=local
+        if [ "$aur_prepared" = 1 ]; then kind=aur; fi
+        python3 -I /usr/local/lib/locachy/locachy_transaction.py seal-build "$run" "$prepare" "$2" "$kind"
+        echo "== locachy-build: sealed $kind $2; waiting for combined contracts (host packages unchanged)"
     fi
     rm -rf "$run"
     exit 0
 fi
 # Only a successful local build may replace the package that its record
 # describes. Failed local builds leave the previous cache and record intact.
-if [ "$status" = 0 ] || [ "$local_recipe" = 0 ]; then
+if [ "$local_recipe" = 0 ]; then
     for f in "$run"/out/*.pkg.tar.zst; do
         [ ! -f "$f" ] || [ -L "$f" ] || install -m 0644 -o root -g root "$f" "$out/"
     done
 fi
 if [ "$status" = 0 ] && [ "$local_recipe" = 1 ]; then
-    name=$2
-    artifact=
-    artifacts=()
-    for want in "${outputs[@]}"; do
-        found=
-        for f in "$run"/out/*.pkg.tar.zst; do
-            [ -f "$f" ] && [ ! -L "$f" ] || continue
-            pkg=$(bsdtar -xOf "$f" .PKGINFO | sed -n 's/^pkgname = //p')
-            [ "$pkg" != "$want" ] || found=$out/${f##*/}
-        done
-        [ -n "$found" ] || { rm -rf "$run"; die "local recipe did not produce $want"; }
-        artifacts+=("$found")
-        [ -n "$artifact" ] || artifact=$found
-    done
     install -d -m 0755 -o root -g root "$records"
-    python3 - "$run/local-record.json" "$artifact" "$records/$name.build.json" <<'PY'
-import hashlib, json, os, subprocess, sys
-record, artifact, target = sys.argv[1:]
-with open(record) as f:
-    data = json.load(f)
-h = hashlib.sha256()
-with open(artifact, "rb") as f:
-    for chunk in iter(lambda: f.read(1024 * 1024), b""):
-        h.update(chunk)
-info = subprocess.run(["bsdtar", "-xOf", artifact, ".PKGINFO"], check=True, capture_output=True, text=True).stdout
-fields = dict(line.split(" = ", 1) for line in info.splitlines() if " = " in line)
-data.update(artifact=os.path.basename(artifact), sha256=h.hexdigest(), version=fields["pkgver"])
-with open(target + ".new", "w") as f:
-    json.dump(data, f, sort_keys=True)
-os.chmod(target + ".new", 0o644)
-os.replace(target + ".new", target)
-PY
+    archive_list=$(python3 -I /usr/local/lib/locachy/locachy_transaction.py cache-build \
+        "$run" "$out" "$records/$2.build.json" "${outputs[@]}"
+    ) || { rm -rf "$run"; die "local build record was not saved"; }
+    mapfile -t artifacts <<<"$archive_list"
 fi
 rm -rf "$run"
 [ "$status" = 0 ] || exit "$status"

@@ -259,8 +259,8 @@ class LocalPackages(unittest.TestCase):
         (tree / "tools").mkdir()
         (tree / "tools/contract-id").write_text(gate + "\n")
         (tree / "link").mkdir()
-        for helper in ("declare-packages", "locachy_config.py"):
-            (tree / "link" / helper).write_text((SOURCE.parent / helper).read_text())
+        for helper in ("declare-packages", "locachy_config.py", "locachy_sys.py", "locachy_upstream.py"):
+            shutil.copyfile(SOURCE.parent / helper, tree / "link" / helper)
         (tree / "link/modules.json").write_text(json.dumps({"view": {"packages": ["libmupdf", "libraw"]}}))
         (tree / "link/declared-packages-baseline.json").write_text(
             json.dumps({"base": ["base"], "modules": {"view": ["libmupdf"]}}))
@@ -311,7 +311,8 @@ class LocalPackages(unittest.TestCase):
         def run(cmd, net=False):
             commands.append(cmd)
             if cmd[0] == "python3":  # declare-packages itself, its record in the scratch tree
-                return subprocess.run([sys.executable] + cmd[1:] + [str(record)], capture_output=True).returncode == 0
+                result = subprocess.run([sys.executable] + cmd[1:] + [str(record)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return True
         self.patch("run", run)
 
@@ -348,7 +349,7 @@ class LocalPackages(unittest.TestCase):
         self.assertEqual(contracts[1], ("libinput-circular-scroll-v2", "libinput-circular-scroll-v2", ["libraw"]))
         self.assertEqual(applied, ["host", "locachy"])
         self.assertEqual(len(contracts), 3)  # Check, phase two, the plan after it
-        rows, _ = pkg.load_plan()
+        rows, _ = pkg.read_plan(pkg.PLAN_FILE)
         self.assertIn(("locachy", "rebuild",
                        "its programs: not yet built from the installed LOCachy source (make.sh --boot)", "", ""), rows)
 
@@ -373,7 +374,7 @@ class LocalPackages(unittest.TestCase):
         self.patch("run", run)
         self.patch("apply_source_update", lambda c: pkg.write_commit(pkg.SOURCE_PENDING_FILE, c))
         rows = [("host", "repo", "base", "1", "2"), ("locachy", "rebuild", "new source", "old", commit)]
-        pkg.save_plan(rows)
+        pkg.save_plan(pkg.Plan(rows, pkg.plan_inputs()))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply([]), 1)
         self.assertEqual(Path(pkg.SOURCE_PENDING_FILE).read_text(), commit + "\n")
@@ -388,7 +389,7 @@ class LocalPackages(unittest.TestCase):
         self.patch("repo_updates", lambda: self.fail("Check did repository work before setup finished"))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_plan([]), 0)
-        pending, _ = pkg.load_plan()
+        pending, _ = pkg.read_plan(pkg.PLAN_FILE)
         self.assertEqual(pkg.targets_of(pending), ["host", "locachy"])
         self.assertTrue(any("source setup did not finish" in r[2] for r in pending))
         commands.clear()
@@ -444,7 +445,7 @@ class LocalPackages(unittest.TestCase):
         self.assertEqual([t for t, _ in applied], ["locachy"])
         self.assertFalse(any(r[4] == newer for _, rows in applied for r in rows))
         self.assertEqual(fetched, [newer])  # the final Check offers it for a later Apply
-        remaining, _ = pkg.load_plan()
+        remaining, _ = pkg.read_plan(pkg.PLAN_FILE)
         self.assertTrue(any(r[:2] == ("locachy", "rebuild") and r[4] == newer for r in remaining))
         self.assertEqual(self.source_commit.read_text(), installed + "\n")
 
@@ -479,11 +480,10 @@ class LocalPackages(unittest.TestCase):
         rows = [("host", "repo", "base", "1", "2"), ("locachy", "repo", "locachy-src", "old", "new"),
                 ("locachy", "rebuild", "new source", "old", "c" * 40)]
         applied = []
-        self.patch("load_plan", lambda: (rows, "checked"))
+        self.patch("read_plan", lambda path, **kwargs: (rows, "checked"))
         self.patch("apply_target", lambda target, r: applied.append(target) or True)
         self.patch("plan", lambda: [])
         self.patch("save_plan", lambda r: None)
-        self.patch("validate_plan_inputs", lambda: None)  # binding is tested in test-update-transaction
         self.patch("install_source_first", lambda c: self.fail("the source was installed for a host-only apply"))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_apply(["host"]), 0)
@@ -748,7 +748,7 @@ class LocalPackages(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_plan([]), 0)
         self.assertEqual(self.source_commit.read_text(), c1 + "\n")
-        rows, _ = pkg.load_plan()
+        rows, _ = pkg.read_plan(pkg.PLAN_FILE)
         self.assertEqual(pkg.targets_of(rows), ["host", "locachy"])
         self.assertIn(("locachy", "note", f"source {c2[:7]} installed, its update not finished "
                        f"(last applied: {c1[:7]})", "", ""), rows)
@@ -769,7 +769,7 @@ class LocalPackages(unittest.TestCase):
         self.assertIn(f"===> locachy: source {c2[:7]} applied\n", out.getvalue())
         self.assertEqual(self.source_commit.read_text(), c2 + "\n")
         self.assertFalse(Path(pkg.SOURCE_PENDING_FILE).exists())
-        self.assertEqual(pkg.load_plan()[0], [])
+        self.assertEqual(pkg.read_plan(pkg.PLAN_FILE)[0], [])
 
     def test_github_source_and_recipe_update_and_trusted_signers(self):
         self.record()
@@ -958,7 +958,7 @@ class LocalPackages(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pkg.cmd_source_update([]), 0)
         with self.assertRaisesRegex(RuntimeError, "update plan inputs changed"):
-            pkg.validate_plan_inputs()
+            pkg.read_plan(pkg.PLAN_FILE, validate=True)
 
     def test_source_update_says_why_the_repository_is_unreachable_and_changes_nothing(self):
         self.record()
@@ -998,14 +998,15 @@ class LocalPackages(unittest.TestCase):
 
     def test_upstream_requests_are_made_again_and_say_why_they_failed(self):
         self.patch("in_net", lambda cmd: cmd)
-        self.patch("time", types.SimpleNamespace(sleep=lambda s: None))
+        self.patch("time", types.SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 0))
         answers = []
 
         def curl(command, **kwargs):
             self.assertEqual(command[0], "curl")
             self.assertIn("--max-time", command)
+            self.assertEqual((kwargs["deadline"], kwargs["max_output"], kwargs["check"]), (7, 10, False))
             return answers.pop(0)
-        self.patch("subprocess", types.SimpleNamespace(run=curl, TimeoutExpired=subprocess.TimeoutExpired))
+        self.enterContext(mock.patch.object(pkg.lsys, "capture_command", curl))
         dropped = subprocess.CompletedProcess([], 35, b"", b"curl: (35) TLS connect error\n")
         answers[:] = [dropped, dropped, subprocess.CompletedProcess([], 0, b"{}", b"")]
         self.assertEqual(pkg.fetch_upstream("https://example.org/a", max_bytes=10, timeout=5), b"{}")

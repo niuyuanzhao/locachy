@@ -35,9 +35,58 @@ struct passwd *settings_getpwuid(uid_t uid);
 #undef getpwuid
 #undef kill
 #undef access
+#include "settings-modules-double.h"
 #include "../base/fontmatch.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
+
+static void fixture_category(int cat)
+{
+    category = cat;
+    build_entries();
+}
+
+static void fixture_unique_rows(void)
+{
+    int saved = category;
+    int counts[SR_COUNT + 512] = { 0 };
+    for (category = 0; category < NCATS; category++) {
+        build_entries();
+        assert(nruntime < 512);
+        for (int k = 0; k < nentries; k++) {
+            int idx = entries[k].idx;
+            if (idx < 0) continue;
+            assert(setting_category(idx) == category);
+            counts[idx]++;
+        }
+    }
+    for (int idx = 0; idx < SR_COUNT + nruntime; idx++) {
+        const struct setting_row *r = idx < SR_COUNT ? setting_spec(idx) : setting_row_at(idx);
+        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE &&
+                      (!(r->flags & SF_TRACKPOINT) || tp_present));
+        assert(counts[idx] == visible);
+    }
+    category = saved;
+    build_entries();
+}
+
+static int fixture_row(enum setting_id id, int slot)
+{
+    build_entries();
+    for (int i = 0; i < nruntime; i++)
+        if (runtime_rows[i].id == id && runtime_rows[i].slot == slot) return SR_COUNT + i;
+    assert(!"runtime row not projected");
+    return -1;
+}
+
+/* Exercise the commit stage directly when testing a backend transition. */
+static void fixture_commit(int dir)
+{
+    const struct setting_row *r = setting_row_at(selected);
+    const struct row_ref *ref = setting_ref(selected);
+    assert(r);
+    setting_commit(r, ref ? ref->slot : 0, dir);
+}
 /* The base library's conf_read, conf_update and base_valid_app_name; rc.conf
  * itself is this test's (rc_read, rc_set, rc_update below). */
 #define rc_read fixture_unused_rc_read
@@ -463,7 +512,7 @@ void screen_text(int x, int y, const char *text, uint32_t fg, uint32_t bg)
 { (void)x; (void)y; (void)text; (void)fg; (void)bg; }
 void screen_flush(void) {}
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
-int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; abort(); }
+int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; return key_get(); }
 int key_poll_many(struct pollfd *extra, size_t count, int timeout) { (void)extra; (void)count; (void)timeout; abort(); }
 int screen_rescale(void) { abort(); }
 int open_candidates(const char *type, char names[][OPEN_NAME], int max) { (void)type; (void)names; (void)max; abort(); }
@@ -487,30 +536,20 @@ int main(void)
     mkdir(fake_vm_run_dir, 0755);
 
     /* 1. Category coverage: every setting index appears exactly once. */
-    int counted[512] = { 0 };
-    int total = num_hw_items();
-    assert(total < 512);
-    for (int c = 0; c < NCATS; c++) {
-        nentries = 0;
-        category_entries(c);
-        for (int k = 0; k < nentries; k++) {
-            if (entries[k].idx >= 0 && entries[k].idx < total) counted[entries[k].idx]++;
-        }
-    }
-    for (int i = 0; i < total; i++) assert(counted[i] == 1);
-    assert(category_of(display_card_index()) == CAT_INPUT);
-    assert(category_of(extd_card_index()) == CAT_INPUT);
-    assert(category_of(extd_tb_shared_index()) == CAT_INPUT);
-    assert(category_of(extd_paired_only_index()) == CAT_INPUT);
-    assert(category_of(paired_devices_index()) == CAT_DEVICES);
-    assert(category_of(compute_index()) == CAT_COMPUTE);
-    assert(category_of(winmaint_index()) == CAT_COMPUTE);
+    fixture_unique_rows();
+    assert(setting_category(SR_DISPLAY_CARD) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_CARD) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_TB_SHARED) == CAT_INPUT);
+    assert(setting_category(SR_EXTD_PAIRED_ONLY) == CAT_INPUT);
+    assert(setting_category(SR_PAIRED_DEVICES) == CAT_DEVICES);
+    assert(setting_category(SR_COMPUTE) == CAT_COMPUTE);
+    assert(setting_category(SR_WINMAINT) == CAT_COMPUTE);
     puts("PASS category placement and unique index chain for all new rows");
 
     /* 2. Display GPU and Extended display GPU selectors. */
     nfake_cards = 0;
-    selected = display_card_index();
-    adjust(+1);
+    selected = SR_DISPLAY_CARD;
+    fixture_commit(+1);
     assert(strstr(notice, "no DRM cards found") && reloads == 0);
 
     nfake_cards = 2;
@@ -523,53 +562,53 @@ int main(void)
     snprintf(fake_cards[1].pci, sizeof fake_cards[1].pci, "0000:01:00.0");
     fake_cards[1].connected_outputs = 0;
 
-    item_text(display_card_index(), line, sizeof line);
+    item_text(SR_DISPLAY_CARD, line, sizeof line);
     assert(strstr(line, "Display GPU") && strstr(line, "< auto >"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(display_card_cfg, "card0") && test_rc("display_card") && !strcmp(test_rc("display_card"), "card0"));
     assert(reloads == 0); /* takes effect on next start */
-    item_text(display_card_index(), line, sizeof line);
+    item_text(SR_DISPLAY_CARD, line, sizeof line);
     assert(strstr(line, "< card0 (i915) >"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(display_card_cfg, "card1") && !strcmp(test_rc("display_card"), "card1"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(display_card_cfg, "auto") && !strcmp(test_rc("display_card"), "auto"));
 
     on_rc("extdisplay_card", "i915", NULL);
-    item_text(extd_card_index(), line, sizeof line);
+    item_text(SR_EXTD_CARD, line, sizeof line);
     assert(strstr(line, "Extended display GPU") && strstr(line, "< i915 (card0) >"));
-    selected = extd_card_index();
-    adjust(+1);
+    selected = SR_EXTD_CARD;
+    fixture_commit(+1);
     assert(!strcmp(extdisplay_card_cfg, "card1") && !strcmp(test_rc("extdisplay_card"), "card1"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(!strcmp(extdisplay_card_cfg, "card0") && !strcmp(test_rc("extdisplay_card"), "card0"));
     puts("PASS display_card and extdisplay_card cycle auto and sysfs DRM cards");
 
     /* 3. extdisplay_tb_shared (cycles auto/on/off + queues tb-sync) and extdisplay_paired_only. */
-    selected = extd_tb_shared_index();
+    selected = SR_EXTD_TB_SHARED;
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(extd_tb_shared == 1 && test_rc("extdisplay_tb_shared") && !strcmp(test_rc("extdisplay_tb_shared"), "1"));
     assert(tb_sync_job != 0 && !strcmp(jobs_double_last, "tb-sync"));
-    item_text(extd_tb_shared_index(), line, sizeof line);
+    item_text(SR_EXTD_TB_SHARED, line, sizeof line);
     assert(strstr(line, "< on >") && strstr(line, "working..."));
     jobs_double_ended = 1;
-    tb_sync_check();
+    poll_settings_jobs(&tb_sync_job);
     assert(tb_sync_job == 0 && strstr(notice, "Thunderbolt filter updated"));
 
-    adjust(+1);
+    fixture_commit(+1);
     assert(extd_tb_shared == 0 && !strcmp(test_rc("extdisplay_tb_shared"), "0") && !strcmp(jobs_double_last, "tb-sync"));
-    tb_sync_check();
-    adjust(+1);
+    poll_settings_jobs(&tb_sync_job);
+    fixture_commit(+1);
     assert(extd_tb_shared == -1 && test_rc("extdisplay_tb_shared") == NULL && !strcmp(jobs_double_last, "tb-sync"));
-    tb_sync_check();
+    poll_settings_jobs(&tb_sync_job);
 
-    selected = extd_paired_only_index();
+    selected = SR_EXTD_PAIRED_ONLY;
     assert(!extd_paired_only);
-    adjust(+1);
+    fixture_commit(+1);
     assert(extd_paired_only == 1 && test_rc("extdisplay_paired_only") && !strcmp(test_rc("extdisplay_paired_only"), "1"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(extd_paired_only == 0 && !strcmp(test_rc("extdisplay_paired_only"), "0"));
     puts("PASS extdisplay_tb_shared triggers tb-sync and extdisplay_paired_only toggles cleanly");
 
@@ -577,7 +616,7 @@ int main(void)
     fake_pair_installed = 0;
     load_paired_peers();
     assert(paired_peers_count == -1);
-    item_text(paired_devices_index(), line, sizeof line);
+    item_text(SR_PAIRED_DEVICES, line, sizeof line);
     assert(strstr(line, "Paired devices") && strstr(line, "Manage"));
     manage_paired_devices();
     assert(term_calls == 0 && strstr(notice, "locachy-pair is not installed"));
@@ -587,9 +626,9 @@ int main(void)
                        "fedcba9876543210\tStudio\tcompute\t2026-11-23T01:00:00Z\t11223344\n";
     load_paired_peers();
     assert(paired_peers_count == 2);
-    item_text(paired_devices_index(), line, sizeof line);
+    item_text(SR_PAIRED_DEVICES, line, sizeof line);
     assert(strstr(line, "2 paired"));
-    assert(enter_row(paired_devices_index()));
+    assert(setting_opens(setting_row_at(SR_PAIRED_DEVICES)));
     manage_paired_devices();
     assert(term_calls == 1 && strstr(term_last, "/usr/bin/sudo " LOCACHY_PAIR " list"));
     assert(!strstr(term_last, "psk") && !strstr(notice, "psk"));
@@ -597,25 +636,24 @@ int main(void)
 
     /* 4b. Dedicated 5-row SSH Server (sshd) section under CAT_NETWORK, cleanly
      * separated from Tailscale (3 rows). */
-    assert(cl_index() == ts_index() + 3);
-    assert(category_of(ssh_index()) == CAT_NETWORK);
-    assert(category_of(ssh_index() + 4) == CAT_NETWORK);
-    nentries = 0;
-    category_entries(CAT_NETWORK);
+
+    assert(setting_category(SR_SSH) == CAT_NETWORK);
+    assert(setting_category(SR_SSH_HOST) == CAT_NETWORK);
+    fixture_category(CAT_NETWORK);
     int ts_title_k = -1, ssh_title_k = -1, ts_rows = 0, ssh_rows = 0;
     for (int k = 0; k < nentries; k++) {
         if (entries[k].idx == E_TITLE && strcmp(entries[k].text, "Tailscale") == 0) ts_title_k = k;
         if (entries[k].idx == E_TITLE && strcmp(entries[k].text, "SSH Server (sshd)") == 0) ssh_title_k = k;
-        if (entries[k].idx >= ts_index() && entries[k].idx < ts_index() + 3) ts_rows++;
-        if (entries[k].idx >= ssh_index() && entries[k].idx < ssh_index() + 5) ssh_rows++;
+        if (setting_row_at(entries[k].idx) && setting_row_at(entries[k].idx)->section == SS_TS) ts_rows++;
+        if (setting_row_at(entries[k].idx) && setting_row_at(entries[k].idx)->section == SS_SSH) ssh_rows++;
     }
     assert(ts_title_k >= 0 && entries[ts_title_k + 4].idx == E_GAP &&
            ssh_title_k == ts_title_k + 5 && ts_rows == 3 && ssh_rows == 5);
-    assert(!enter_row(ssh_index()) && enter_row(ssh_index() + 1) && !enter_row(ssh_index() + 2) &&
-           enter_row(ssh_index() + 3) && enter_row(ssh_index() + 4));
+    assert(!setting_opens(setting_row_at(SR_SSH)) && setting_opens(setting_row_at(SR_SSH_PORT)) && !setting_opens(setting_row_at(SR_SSH_PASSWORD)) &&
+           setting_opens(setting_row_at(SR_SSH_KEYS)) && setting_opens(setting_row_at(SR_SSH_HOST)));
 
     /* Row 0: SSH server (sshd) mode cycling: Off -> Tailscale only -> LAN & Tailscale -> Off. */
-    selected = ssh_index();
+    selected = SR_SSH;
     reloads = ssh_reload_calls = 0;
     tailscale_enabled = 0;
     tor_on = 0;
@@ -624,11 +662,11 @@ int main(void)
     assert(strstr(line, "SSH server (sshd)") && strstr(line, "< Off >"));
 
     fail_rc = 1;
-    adjust(+1);
+    fixture_commit(+1);
     assert(!ssh_service_on && !test_rc("service_tailnet_ssh") && reloads == 0 && ssh_reload_calls == 0);
     fail_rc = 0;
 
-    adjust(+1); /* Off -> Tailscale only (even while Tailscale is off: fail-closed note shown) */
+    fixture_commit(+1); /* Off -> Tailscale only (even while Tailscale is off: fail-closed note shown) */
     assert(ssh_service_on == 1 && ssh_listen_lan == 0 && ssh_mode_value() == 1);
     assert(!strcmp(test_rc("service_tailnet_ssh"), TAILNET_SSH_SERVICE));
     assert(!strcmp(test_rc("ssh_listen"), "tailscale"));
@@ -643,7 +681,7 @@ int main(void)
     assert(strstr(line, "< Tailscale only >") && !strstr(line, "(Tailscale is off)") &&
            strstr(line, "(blocked while Tor is on)"));
 
-    adjust(+1); /* Tailscale only -> LAN & Tailscale */
+    fixture_commit(+1); /* Tailscale only -> LAN & Tailscale */
     assert(ssh_service_on == 1 && ssh_listen_lan == 1 && ssh_mode_value() == 2);
     assert(!strcmp(test_rc("service_tailnet_ssh"), TAILNET_SSH_SERVICE));
     assert(!strcmp(test_rc("ssh_listen"), "lan"));
@@ -654,14 +692,14 @@ int main(void)
     item_text(selected, line, sizeof line);
     assert(strstr(line, "< LAN & Tailscale >") && !strstr(line, "blocked while Tor"));
 
-    adjust(+1); /* LAN & Tailscale -> Off */
+    fixture_commit(+1); /* LAN & Tailscale -> Off */
     assert(ssh_service_on == 0 && ssh_mode_value() == 0 && !test_rc("service_tailnet_ssh"));
     assert(reloads == 3 && ssh_reload_calls == 3);
-    adjust(-1); /* Off -> LAN & Tailscale via Left */
+    fixture_commit(-1); /* Off -> LAN & Tailscale via Left */
     assert(ssh_service_on == 1 && ssh_listen_lan == 1 && ssh_mode_value() == 2);
-    adjust(-1); /* LAN & Tailscale -> Tailscale only */
+    fixture_commit(-1); /* LAN & Tailscale -> Tailscale only */
     assert(ssh_service_on == 1 && ssh_listen_lan == 0 && ssh_mode_value() == 1);
-    adjust(-1); /* Tailscale only -> Off */
+    fixture_commit(-1); /* Tailscale only -> Off */
     assert(ssh_service_on == 0 && ssh_mode_value() == 0);
     on_rc("service_tailnet_ssh", TAILNET_SSH_SERVICE, NULL);
     on_rc("ssh_listen", "lan", NULL);
@@ -672,7 +710,7 @@ int main(void)
     assert(ssh_service_on == 0 && ssh_mode_value() == 0);
 
     /* Row 1: sshd port validation and persistence. */
-    selected = ssh_index() + 1;
+    selected = SR_SSH_PORT;
     assert(ssh_port == 22);
     item_text(selected, line, sizeof line);
     assert(strstr(line, "sshd port") && strstr(line, "22   (Enter)"));
@@ -699,17 +737,17 @@ int main(void)
     assert(ssh_port == 22);
 
     /* Row 2: sshd password login toggle. */
-    selected = ssh_index() + 2;
+    selected = SR_SSH_PASSWORD;
     assert(ssh_password == 0);
     item_text(selected, line, sizeof line);
     assert(strstr(line, "sshd password login") && strstr(line, "[OFF]"));
     int reloads_before_pw = ssh_reload_calls;
-    adjust(+1);
+    fixture_commit(+1);
     assert(ssh_password == 1 && !strcmp(test_rc("ssh_password"), "1") &&
            ssh_reload_calls == reloads_before_pw + 1 && strstr(notice, "root login stays disabled"));
     item_text(selected, line, sizeof line);
     assert(strstr(line, "[ON ]"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(ssh_password == 0 && !strcmp(test_rc("ssh_password"), "0") &&
            ssh_reload_calls == reloads_before_pw + 2 && strstr(notice, "public key only"));
     on_rc("ssh_password", "1", NULL);
@@ -721,7 +759,7 @@ int main(void)
     fake_ssh_installed = 1;
     fake_ssh_keys_list[0] = '\0';
     nssh_keys = -1;
-    item_text(ssh_index() + 3, line, sizeof line);
+    item_text(SR_SSH_KEYS, line, sizeof line);
     assert(nssh_keys == 0 && strstr(line, "sshd AuthorizedKeys") && strstr(line, "0 keys   (Enter)"));
     /* Open modal, move down to "[ + Add public key ]" (row 3), paste an ed25519 key, then Esc back. */
     nfake_keys = fake_key_pos = 0;
@@ -738,7 +776,7 @@ int main(void)
     assert(ssh_keys_add_calls == 1 && !strcmp(ssh_last_user, "testuser") && strstr(ssh_last_added, "ssh-ed25519"));
     assert(nssh_keys == 1 && !strcmp(ssh_keys[0].type, "ssh-ed25519") &&
            !strcmp(ssh_keys[0].fingerprint, "SHA256:addedkey1"));
-    item_text(ssh_index() + 3, line, sizeof line);
+    item_text(SR_SSH_KEYS, line, sizeof line);
     assert(strstr(line, "1 key   (Enter)"));
     /* Open modal, move down to key 1 (row 4), press Delete twice to remove, then q (cancel) back. */
     nfake_keys = fake_key_pos = 0;
@@ -752,74 +790,73 @@ int main(void)
     manage_ssh_authorized_keys();
     assert(fake_key_pos == nfake_keys);
     assert(ssh_keys_remove_calls == 1 && !strcmp(ssh_last_removed, "1") && nssh_keys == 0);
-    item_text(ssh_index() + 3, line, sizeof line);
+    item_text(SR_SSH_KEYS, line, sizeof line);
     assert(strstr(line, "0 keys   (Enter)"));
 
     /* Row 4: sshd host key fingerprint display + two-Enter regen + reset on cursor move. */
     fake_ssh_host_fp[0] = '\0';
     ssh_host_fp_loaded = 0;
-    ssh_hostkey_regen_asked = 0;
-    item_text(ssh_index() + 4, line, sizeof line);
+    repeat_reset();
+    item_text(SR_SSH_HOST, line, sizeof line);
     assert(strstr(line, "sshd host key") && strstr(line, "not generated yet   (Enter: generate)"));
     snprintf(fake_ssh_host_fp, sizeof fake_ssh_host_fp, "SHA256:initialhostfp");
     load_ssh_host_fp();
-    item_text(ssh_index() + 4, line, sizeof line);
+    item_text(SR_SSH_HOST, line, sizeof line);
     assert(strstr(line, "SHA256:initialhostfp   (Enter: regenerate)"));
     /* First Enter asks confirmation; cursor move clears confirmation. */
-    selected = ssh_index() + 4;
+    selected = SR_SSH_HOST;
     ssh_regen_calls = 0;
     ssh_regen_host_key_row();
-    assert(ssh_hostkey_regen_asked == 1 && ssh_regen_calls == 0 && strstr(notice, "Enter again"));
-    nentries = 0;
-    category_entries(CAT_NETWORK);
+    assert(settings_repeat.action == REP_SSH_HOSTKEY && ssh_regen_calls == 0 && strstr(notice, "Enter again"));
+    fixture_category(CAT_NETWORK);
     page_move(-1);
-    assert(selected == ssh_index() + 3 && ssh_hostkey_regen_asked == 0);
+    assert(selected == SR_SSH_KEYS && settings_repeat.action == 0);
     /* A failed regeneration keeps the fingerprint and clears the confirmation. */
-    selected = ssh_index() + 4;
+    selected = SR_SSH_HOST;
     ssh_regen_host_key_row();
     ssh_admin_fail_next = 1;
     ssh_regen_host_key_row();
-    assert(ssh_regen_calls == 0 && ssh_hostkey_regen_asked == 0 && strstr(notice, "Cannot regenerate sshd host key"));
+    assert(ssh_regen_calls == 0 && settings_repeat.action == 0 && strstr(notice, "Cannot regenerate sshd host key"));
     assert(!strcmp(ssh_host_fp, "SHA256:initialhostfp"));
     /* Two consecutive Enters regenerate and update cached fingerprint. */
-    selected = ssh_index() + 4;
+    selected = SR_SSH_HOST;
     ssh_regen_host_key_row();
-    assert(ssh_hostkey_regen_asked == 1 && ssh_regen_calls == 0);
+    assert(settings_repeat.action == REP_SSH_HOSTKEY && ssh_regen_calls == 0);
     ssh_regen_host_key_row();
-    assert(ssh_hostkey_regen_asked == 0 && ssh_regen_calls == 1 &&
+    assert(settings_repeat.action == 0 && ssh_regen_calls == 1 &&
            !strcmp(ssh_host_fp, "SHA256:regenfp1") && strstr(notice, "known_hosts"));
-    item_text(ssh_index() + 4, line, sizeof line);
+    item_text(SR_SSH_HOST, line, sizeof line);
     assert(strstr(line, "SHA256:regenfp1   (Enter: regenerate)"));
     /* Verify sshd row hints are non-empty and match actions. */
     char ssh_hint[256];
-    row_hint_text(ssh_index() + 1, ssh_hint, sizeof ssh_hint);
+    row_hint_text(SR_SSH_PORT, ssh_hint, sizeof ssh_hint);
     assert(strstr(ssh_hint, "port"));
-    row_hint_text(ssh_index() + 3, ssh_hint, sizeof ssh_hint);
+    row_hint_text(SR_SSH_KEYS, ssh_hint, sizeof ssh_hint);
     assert(strstr(ssh_hint, "AuthorizedKeys"));
-    row_hint_text(ssh_index() + 4, ssh_hint, sizeof ssh_hint);
+    row_hint_text(SR_SSH_HOST, ssh_hint, sizeof ssh_hint);
     assert(strstr(ssh_hint, "host key"));
     puts("PASS dedicated 5-row SSH Server (sshd) section: mode, port, password, AuthorizedKeys, host key");
 
     /* 5. Compute node rows: service_compute (SIGHUP), compute_bind_tb (tb-sync), compute_gpu. */
     reloads = 0;
-    selected = compute_index();
-    adjust(+1);
+    selected = SR_COMPUTE;
+    fixture_commit(+1);
     assert(compute_on == 1 && test_rc("service_compute") && !strcmp(test_rc("service_compute"), COMPUTE_SERVICE));
     assert(reloads == 1);
-    adjust(-1);
+    fixture_commit(-1);
     assert(compute_on == 0 && test_rc("service_compute") == NULL && reloads == 2);
 
-    selected = compute_index() + 1;
+    selected = SR_COMPUTE_TB;
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(compute_bind_tb == 1 && !strcmp(test_rc("compute_bind_tb"), "1") && !strcmp(jobs_double_last, "tb-sync"));
-    tb_sync_check();
+    poll_settings_jobs(&tb_sync_job);
 
-    selected = compute_index() + 2;
+    selected = SR_COMPUTE_GPU;
     assert(compute_gpu == 1);
-    adjust(+1);
+    fixture_commit(+1);
     assert(compute_gpu == 0 && !strcmp(test_rc("compute_gpu"), "0"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(compute_gpu == 1 && !strcmp(test_rc("compute_gpu"), "1"));
     on_rc("compute_gpu", "0", NULL);
     assert(compute_gpu == 0);
@@ -827,10 +864,10 @@ int main(void)
     assert(compute_gpu == 1);
 
     /* Compute status TSV parsing, 6-row rendering, SSH config viewer + clipboard copy, and Compute Node Manager TUI. */
-    assert(category_of(compute_index() + 3) == CAT_COMPUTE &&
-           category_of(compute_index() + 4) == CAT_COMPUTE &&
-           category_of(compute_index() + 5) == CAT_COMPUTE);
-    assert(!enter_row(compute_index() + 3) && enter_row(compute_index() + 4) && enter_row(compute_index() + 5));
+    assert(setting_category(SR_COMPUTE_STORAGE) == CAT_COMPUTE &&
+           setting_category(SR_COMPUTE_MANAGER) == CAT_COMPUTE &&
+           setting_category(SR_COMPUTE_SSH) == CAT_COMPUTE);
+    assert(!setting_opens(setting_row_at(SR_COMPUTE_STORAGE)) && setting_opens(setting_row_at(SR_COMPUTE_MANAGER)) && setting_opens(setting_row_at(SR_COMPUTE_SSH)));
     fake_compute_status =
         "meta\tservice_enabled\t1\n"
         "meta\tdaemon_running\t1\n"
@@ -854,14 +891,13 @@ int main(void)
         /* A verified import with the init found in it (guest init, then catalog product). */
         "image\tpytorch-cu12\t2026-11-26T00:00:00Z\t/tmp/pt.tar.zst\tuser-sha256\t0123456789ab\t/sbin/init\t\n"
         "env\ttrain1\tpytorch-cu12\t1\tnone\tdata:/volumes/data:rw\t\t16G\t800000 100000\t/root"
-        "\t1\t4242\t2026-11-29T10:00:00Z\t2\t/dev/net/tun:/dev/net/tun\n"
-        "job\tjob-42\ttrain1\trunning\t\tpython train.py\n"
+        "\t1\t4242\t2026-11-29T10:00:00Z\t\t/dev/net/tun:/dev/net/tun\n"
         "vm\tdevvm\t0\t4096\t4\t2222\troot\n";
     compute_on = 1;
     snprintf(compute_storage_cfg, sizeof compute_storage_cfg, "data");
     load_compute_status();
     assert(compute_snap.loaded && compute_snap.daemon_running && compute_snap.nimages == 1 &&
-           compute_snap.nenvs == 1 && compute_snap.njobs == 1 && compute_snap.njobs_running == 1 &&
+           compute_snap.nenvs == 1 &&
            compute_snap.nvms == 1 && compute_snap.nvms_running == 0 &&
            strcmp(compute_snap.envs[0].volumes, "data:/volumes/data:rw") == 0 &&
            strcmp(compute_snap.envs[0].memory_max, "16G") == 0 &&
@@ -869,24 +905,24 @@ int main(void)
            strcmp(compute_snap.envs[0].workdir, "/root") == 0 &&
            strcmp(compute_snap.images[0].verification, "user-sha256") == 0 &&
            strcmp(compute_snap.images[0].guest_init, "/sbin/init") == 0 && !compute_snap.images[0].catalog_product[0]);
-    /* The instance's columns (10-13) and the env's devices (14). */
+    /* The instance's columns (10-12) and fields after the reserved column (13). */
     assert(compute_snap.envs[0].running && compute_snap.envs[0].pid == 4242 &&
            strcmp(compute_snap.envs[0].since, "2026-11-29T10:00:00Z") == 0 &&
-           compute_snap.envs[0].connections == 2 && compute_snap.nenvs_running == 1 &&
+           compute_snap.nenvs_running == 1 &&
            strcmp(compute_snap.envs[0].devices, "/dev/net/tun:/dev/net/tun") == 0);
-    item_text(compute_index(), line, sizeof line);
+    item_text(SR_COMPUTE, line, sizeof line);
     assert(strstr(line, "port 27184, running"));
-    item_text(compute_index() + 2, line, sizeof line);
+    item_text(SR_COMPUTE_GPU, line, sizeof line);
     assert(strstr(line, "3 CDI GPU device(s): example.test/gpu"));
-    item_text(compute_index() + 3, line, sizeof line);
+    item_text(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(compute_snap.storage_nosuid == 1 && strstr(line, "data") && strstr(line, "m: unmount") &&
            strstr(line, "Podman store nosuid") &&
            !strstr(line, "no guest setuid/nested containers"));
-    row_hint_text(compute_index() + 3, line, sizeof line);
+    row_hint_text(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(!strcmp(line, "Left/Right: choose compute storage volume   m: mount or unmount selected volume."));
-    item_text(compute_index() + 4, line, sizeof line);
-    assert(strstr(line, "imgs:1") && strstr(line, "envs:1/1") && strstr(line, "jobs:1/1") && strstr(line, "vms:0/1"));
-    item_text(compute_index() + 5, line, sizeof line);
+    item_text(SR_COMPUTE_MANAGER, line, sizeof line);
+    assert(strstr(line, "imgs:1") && strstr(line, "envs:1/1") && !strstr(line, "jobs:") && strstr(line, "vms:0/1"));
+    item_text(SR_COMPUTE_SSH, line, sizeof line);
     assert(strstr(line, "ssh compute-node -p 22222"));
 
     {
@@ -897,7 +933,7 @@ int main(void)
                                  "meta\tstorage_nosuid\t0\nmeta\tstorage_error\tnosuid check failed\n");
         compute_mgr_update_info(&mctx);
         assert(strstr(mctx.info[1], "Podman store: status unavailable") && !strstr(mctx.info[1], "Podman store: ready"));
-        item_text(compute_index() + 3, line, sizeof line);
+        item_text(SR_COMPUTE_STORAGE, line, sizeof line);
         assert(strstr(line, "Podman store: status unavailable") && !strstr(line, "Podman store nosuid"));
         load_compute_status();
     }
@@ -912,15 +948,11 @@ int main(void)
     compute_view_ssh_config();
     assert(clip_calls == 1 && strstr(clip_last, "Host compute-node") && strstr(notice, "Closed client SSH config"));
 
-    /* Single-page sectioned Compute Node Manager TUI (zero tabs). Its rows are found
-     * as compute_mgr_rebuild lays them out for this status (the default env, each env,
-     * + New container, each image, + Download, each VM, + Create, each job, then
-     * storage, SSH config, pairing and the API port), never counted by hand.
-     * On the job: Enter views its log, Esc leaves it, s runs job stop (the tool reports a
-     * job that has ended and refuses an active one with the reason: the host cannot cancel
-     * an individual Podman exec session); then up to env(train1): x twice resets it; Esc
-     * leaves the manager. */
-    int mgr_env = -1, mgr_new_env = -1, mgr_vm = -1, mgr_new_vm = -1, mgr_job = -1;
+    /* Single-page Compute Node Manager TUI (ui_app_run, zero tabs). Rows come
+     * directly from compute_mgr_rebuild (default env, envs, + New container,
+     * images, + Download, VMs, + Create, storage, SSH config, pairing, API port).
+     * On env(train1): x twice resets it; on vm(devvm): s stops it; Esc leaves. */
+    int mgr_env = -1, mgr_new_env = -1, mgr_vm = -1, mgr_new_vm = -1;
     {
         struct compute_mgr_ctx mctx;
         struct ui_field mf[UI_FORM_MAX_FIELDS];
@@ -932,25 +964,22 @@ int main(void)
             else if (kind == CMR_NEW_ENV) mgr_new_env = i;
             else if (kind == CMR_VM && mgr_vm < 0) mgr_vm = i;
             else if (kind == CMR_NEW_VM) mgr_new_vm = i;
-            else if (kind == CMR_JOB && mgr_job < 0) mgr_job = i;
         }
         assert(mctx.rows[0].kind == CMR_DEFAULT && mgr_env > 0 && mgr_env < mgr_new_env &&
-               mgr_new_env < mgr_vm && mgr_vm < mgr_new_vm && mgr_new_vm < mgr_job);
+               mgr_new_env < mgr_vm && mgr_vm < mgr_new_vm);
     }
     compute_exec_calls = 0;
     compute_exec_log[0] = '\0';
     nfake_keys = fake_key_pos = 0;
-    for (int d = 0; d < mgr_job; d++) fake_keys[nfake_keys++] = K_DOWN;
-    fake_keys[nfake_keys++] = '\n';
-    fake_keys[nfake_keys++] = 27;
+    for (int d = 0; d < mgr_env; d++) fake_keys[nfake_keys++] = K_DOWN;
+    fake_keys[nfake_keys++] = 'x';
+    fake_keys[nfake_keys++] = 'x';
+    for (int d = mgr_env; d < mgr_vm; d++) fake_keys[nfake_keys++] = K_DOWN;
     fake_keys[nfake_keys++] = 's';
-    for (int u = mgr_env; u < mgr_job; u++) fake_keys[nfake_keys++] = K_UP;
-    fake_keys[nfake_keys++] = 'x';
-    fake_keys[nfake_keys++] = 'x';
     fake_keys[nfake_keys++] = 27;
     manage_compute_node();
-    assert(compute_exec_calls == 3 && fake_key_pos == nfake_keys &&
-           strcmp(compute_exec_log, "job log job-42;job stop job-42;env reset train1") == 0);
+    assert(compute_exec_calls == 2 && fake_key_pos == nfake_keys &&
+           strcmp(compute_exec_log, "env reset train1;vm stop devvm") == 0);
 
     /* Interactive Container Settings form (Edit mode via 'e' on the default row). Its rows
      * are the form's own: 2 GPU, 3 network, 4 memory, 5 CPU, 6 workdir, 7 start at boot,
@@ -1083,8 +1112,8 @@ int main(void)
     manage_compute_node();
     assert(compute_exec_calls == 1 && strstr(compute_exec_last, want_vm_create));
 
-    /* Env rows show the instance (running, connections, pid, since) and the
-     * devices; the inventory line counts running envs. */
+    /* Env rows show running status, PID, start time and devices; the
+     * inventory line counts running envs, not sessions. */
     const char *status_running = fake_compute_status;
     const char *status_stopped =
         "meta\tservice_enabled\t1\n"
@@ -1100,12 +1129,12 @@ int main(void)
         load_compute_status();
         compute_mgr_rebuild(mf, UI_FORM_MAX_FIELDS, &mctx);
         compute_mgr_format(mgr_env, line, sizeof line, &mctx);
-        assert(strstr(line, "train1") && strstr(line, "RUNNING") && strstr(line, "2 connections") &&
+        assert(strstr(line, "train1") && strstr(line, "RUNNING") && !strstr(line, "connection") &&
                strstr(line, "pid 4242 since 2026-11-29T10:00:00Z") && strstr(line, "dev=/dev/net/tun:/dev/net/tun"));
         assert(strstr(mctx.info[2], "1/1 envs"));
     }
 
-    /* s on a running env with connections asks first, then env stop. */
+    /* s on a running env asks first, then env stop. */
     fake_compute_status_stopped = NULL;
     compute_exec_calls = 0;
     compute_exec_log[0] = '\0';
@@ -1236,7 +1265,7 @@ int main(void)
         "meta\tssh_port\t22222\n"
         "meta\tssh_prefix\tcompute-node\n";
     load_compute_status();
-    item_text(compute_index() + 3, line, sizeof line);
+    item_text(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(strstr(line, "UNMOUNTED") && strstr(line, "m: mount"));
     fake_compute_exec_rc = 1;
     fake_compute_exec_err = "compute storage volume 'data' is not mounted";
@@ -1259,17 +1288,17 @@ int main(void)
     puts("PASS compute rows, live status, Compute Node Manager TUI, and client SSH config viewer");
 
     /* 6. Maintenance Windows: size cycling, state.json parsing, create/reclaim, boot-once, heal-boot, vm. */
-    selected = winmaint_index();
+    selected = SR_WINMAINT;
     assert(winmaint_size_gib == 48);
-    adjust(+1);
+    fixture_commit(+1);
     assert(winmaint_size_gib == 64 && !strcmp(test_rc("winmaint_size_gib"), "64"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(winmaint_size_gib == 96);
-    adjust(+1);
+    fixture_commit(+1);
     assert(winmaint_size_gib == 128);
-    adjust(+1);
+    fixture_commit(+1);
     assert(winmaint_size_gib == 40);
-    adjust(-1);
+    fixture_commit(-1);
     assert(winmaint_size_gib == 128);
     on_rc("winmaint_size_gib", "64", NULL);
     assert(winmaint_size_gib == 64);
@@ -1279,13 +1308,13 @@ int main(void)
     /* Not created -> Enter queues winmaint-create --size-gib 64. */
     fake_winmaint_installed = 1;
     fake_winmaint_status = "{\"configured\": false, \"candidate_disks\": [], \"resolved_disk\": null}";
-    item_text(winmaint_index() + 1, line, sizeof line);
+    item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "Maintenance Windows") && strstr(line, "not created"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
     winmaint_status_row();
     assert(winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-create --size-gib 64"));
-    item_text(winmaint_index() + 1, line, sizeof line);
+    item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "working..."));
 
     /* locachy-winmaint status --json once it is made: C: of 48 GiB, checked against the GPT. */
@@ -1294,17 +1323,17 @@ int main(void)
     jobs_double_ended = 1;
     winmaint_check();
     assert(winmaint_job == 0 && winmaint_created == 1 && winmaint_created_gib == 48);
-    item_text(winmaint_index() + 1, line, sizeof line);
+    item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "created, 48 GiB") && !strstr(line, "11111111"));
 
     /* Reclaim requires two consecutive Enters. */
     jobs_double_last[0] = '\0';
     winmaint_status_row();
-    assert(winmaint_reclaim_asked == 1 && winmaint_job == 0 && jobs_double_last[0] == '\0');
+    assert(settings_repeat.action == REP_WINMAINT_RECLAIM && winmaint_job == 0 && jobs_double_last[0] == '\0');
     assert(!strcmp(notice, "Enter again: reclaim the Windows partition (the second Enter removes it)"));
     jobs_double_ended = 0;
     winmaint_status_row();
-    assert(winmaint_reclaim_asked == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
+    assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
     jobs_double_ended = 1;
     winmaint_check();
     assert(winmaint_job == 0);
@@ -1312,10 +1341,10 @@ int main(void)
     /* Boot once requires two consecutive Enters (and created state). */
     jobs_double_last[0] = '\0';
     winmaint_boot_once_row();
-    assert(winmaint_boot_once_asked == 1 && winmaint_job == 0 && jobs_double_last[0] == '\0');
+    assert(settings_repeat.action == REP_WINMAINT_BOOT_ONCE && winmaint_job == 0 && jobs_double_last[0] == '\0');
     jobs_double_ended = 0;
     winmaint_boot_once_row();
-    assert(winmaint_boot_once_asked == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-once"));
+    assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-once"));
     jobs_double_ended = 1;
     winmaint_check();
     assert(winmaint_job == 0);
@@ -1341,43 +1370,42 @@ int main(void)
     winmaint_vm_row();
     assert(strstr(notice, "Cannot open Maintenance Windows on the desktop"));
     char hint[256];
-    row_hint_text(winmaint_index() + 4, hint, sizeof hint);
+    row_hint_text(SR_WIN_VM, hint, sizeof hint);
     assert(strstr(hint, "on the desktop") && !strstr(hint, "sudo") && !strstr(hint, "terminal"));
     puts("PASS Maintenance Windows size, status --json, create, two-step reclaim/boot-once, heal-boot, and VM");
 
     /* 6b. Start in Windows by default (boot-default) and Reboot into Windows now: in the
      * Maintenance Windows group after "Boot Windows once", routed as boot-once is (a
      * winmaint-* job); status --json gives the mode, pending and overridden. */
-    assert(category_of(winmaint_mode_index()) == CAT_COMPUTE && category_of(winmaint_mode_index() + 1) == CAT_COMPUTE);
-    nentries = 0;
-    category_entries(CAT_COMPUTE);
-    int k_once = entry_of(winmaint_index() + 2), k_mode = entry_of(winmaint_mode_index());
-    int k_reboot = entry_of(winmaint_mode_index() + 1), k_heal = entry_of(winmaint_index() + 3);
+    assert(setting_category(SR_WINMAINT_MODE) == CAT_COMPUTE && setting_category(SR_WIN_REBOOT) == CAT_COMPUTE);
+    fixture_category(CAT_COMPUTE);
+    int k_once = entry_of(SR_WIN_BOOT_ONCE), k_mode = entry_of(SR_WINMAINT_MODE);
+    int k_reboot = entry_of(SR_WIN_REBOOT), k_heal = entry_of(SR_WIN_HEAL);
     assert(k_once >= 0 && k_mode == k_once + 1 && k_reboot == k_mode + 1 && k_heal == k_reboot + 1);
     build_entries();
-    assert(enter_row(winmaint_mode_index()) && enter_row(winmaint_mode_index() + 1));
+    assert(setting_opens(setting_row_at(SR_WINMAINT_MODE)) && setting_opens(setting_row_at(SR_WIN_REBOOT)));
 
     fake_winmaint_status = "{\"configured\": true, \"boot_default\": \"locachy\", \"boot_default_overridden\": false, "
                            "\"boot_default_pending_reboot\": false, \"candidate_disks\": [], \"resolved_disk\": null}";
     winmaint_load_targets();
-    item_text(winmaint_mode_index(), line, sizeof line);
+    item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "Start in Windows by default (until switched back)") && strstr(line, "[OFF]"));
-    item_text(winmaint_mode_index() + 1, line, sizeof line);
+    item_text(SR_WIN_REBOOT, line, sizeof line);
     assert(strstr(line, "Reboot into Windows now") && strstr(line, "Enter, twice"));
-    row_hint_text(winmaint_mode_index(), hint, sizeof hint);
+    row_hint_text(SR_WINMAINT_MODE, hint, sizeof hint);
     assert(strstr(hint, "Enter, twice") && strstr(hint, "until switched back"));
-    selected = winmaint_mode_index();
+    selected = SR_WINMAINT_MODE;
     jobs_double_last[0] = '\0';
-    adjust(+1); /* Left/Right only say what Enter does */
+    fixture_commit(+1); /* Left/Right only say what Enter does */
     assert(jobs_double_last[0] == '\0' && winmaint_job == 0 && strstr(notice, "Enter, twice"));
 
     /* Off -> on takes two Enters. */
     jobs_double_ended = 0;
     winmaint_default_row();
-    assert(winmaint_default_asked == 1 && winmaint_job == 0 && jobs_double_last[0] == '\0');
+    assert(settings_repeat.action == REP_WINMAINT_DEFAULT && winmaint_job == 0 && jobs_double_last[0] == '\0');
     winmaint_default_row();
-    assert(winmaint_default_asked == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-default windows"));
-    item_text(winmaint_mode_index(), line, sizeof line);
+    assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-boot-default windows"));
+    item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "working..."));
     fake_winmaint_status = "{\"configured\": true, \"boot_default\": \"windows\", \"boot_default_overridden\": false, "
                            "\"boot_default_pending_reboot\": true, \"candidate_disks\": [], \"resolved_disk\": null}";
@@ -1385,16 +1413,16 @@ int main(void)
     winmaint_check();
     assert(winmaint_job == 0 && winmaint_windows_first == 1 && winmaint_first_pending == 1);
     assert(strstr(notice, "Windows starts first until switched back"));
-    item_text(winmaint_mode_index(), line, sizeof line);
+    item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "[ON] Windows from the next restart"));
 
     /* LOCachy picked in the firmware menu: shown, and one Enter switches back. */
     fake_winmaint_status = "{\"configured\": true, \"boot_default\": \"windows\", \"boot_default_overridden\": true, "
                            "\"boot_default_pending_reboot\": false, \"candidate_disks\": [], \"resolved_disk\": null}";
     winmaint_load_targets();
-    item_text(winmaint_mode_index(), line, sizeof line);
+    item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "[ON] LOCachy was picked in the firmware menu") && strstr(line, "switch back"));
-    row_hint_text(winmaint_mode_index(), hint, sizeof hint);
+    row_hint_text(SR_WINMAINT_MODE, hint, sizeof hint);
     assert(strstr(hint, "LOCachy starts first again"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
@@ -1411,12 +1439,12 @@ int main(void)
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
     winmaint_reboot_row();
-    assert(winmaint_reboot_asked == 1 && winmaint_job == 0 && jobs_double_last[0] == '\0' &&
+    assert(settings_repeat.action == REP_WINMAINT_REBOOT && winmaint_job == 0 && jobs_double_last[0] == '\0' &&
            strstr(notice, "restarts now"));
     winmaint_reboot_row();
-    assert(winmaint_reboot_asked == 0 && winmaint_job != 0 &&
+    assert(settings_repeat.action == 0 && winmaint_job != 0 &&
            !strcmp(jobs_double_last, "winmaint-boot-default windows --reboot"));
-    item_text(winmaint_mode_index() + 1, line, sizeof line);
+    item_text(SR_WIN_REBOOT, line, sizeof line);
     assert(strstr(line, "working..."));
     jobs_double_ended = 1;
     winmaint_check();
@@ -1424,11 +1452,11 @@ int main(void)
 
     /* A pending confirmation is dropped by another row's Enter; not created refuses. */
     winmaint_default_row();
-    assert(winmaint_default_asked == 1);
+    assert(settings_repeat.action == REP_WINMAINT_DEFAULT);
     winmaint_reboot_row();
-    assert(winmaint_default_asked == 0 && winmaint_reboot_asked == 1);
+    assert(settings_repeat.action == REP_WINMAINT_REBOOT);
     winmaint_heal_boot_row();
-    assert(winmaint_reboot_asked == 0);
+    assert(settings_repeat.action == 0);
     jobs_double_ended = 1;
     fake_winmaint_status = "{\"configured\": false}";
     winmaint_check();
@@ -1436,7 +1464,7 @@ int main(void)
     winmaint_default_row();
     winmaint_reboot_row();
     assert(jobs_double_last[0] == '\0' && strstr(notice, "not created"));
-    item_text(winmaint_mode_index(), line, sizeof line);
+    item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "not created"));
 
     /* An adopted winmaint-boot-default job shows working... on the mode rows. */
@@ -1445,7 +1473,7 @@ int main(void)
     jobs_double_nmine = 1;
     adopt_jobs();
     assert(winmaint_job == 7301 && !strcmp(winmaint_what, "boot-default"));
-    item_text(winmaint_mode_index(), line, sizeof line);
+    item_text(SR_WINMAINT_MODE, line, sizeof line);
     assert(strstr(line, "working..."));
     winmaint_job = 0;
     winmaint_what[0] = '\0';
@@ -1454,10 +1482,10 @@ int main(void)
     puts("PASS Maintenance Windows start mode: two-step on, one-step back, pending/overridden shown, reboot now");
 
     /* 6c. Inline Virtual Machines, Maintenance VM settings, and Windows Installation Media. */
-    assert(category_of(vm_new_index()) == CAT_COMPUTE && category_of(winmaint_conf_index()) == CAT_COMPUTE &&
-           category_of(winiso_index()) == CAT_COMPUTE && category_of(winiso_index() + 2) == CAT_COMPUTE);
-    assert(enter_row(vm_new_index()) && enter_row(winmaint_conf_index()) &&
-           enter_row(winiso_index()) && !enter_row(winiso_index() + 1) && enter_row(winiso_index() + 2));
+    assert(setting_category(SR_VM_NEW) == CAT_COMPUTE && setting_category(SR_WINMAINT_CONF) == CAT_COMPUTE &&
+           setting_category(SR_WINISO) == CAT_COMPUTE && setting_category(SR_WINISO_CHECK) == CAT_COMPUTE);
+    assert(setting_opens(setting_row_at(SR_VM_NEW)) && setting_opens(setting_row_at(SR_WINMAINT_CONF)) &&
+           setting_opens(setting_row_at(SR_WINISO)) && !setting_opens(setting_row_at(SR_WINISO_LANG)) && setting_opens(setting_row_at(SR_WINISO_CHECK)));
 
     /* Create a new custom Windows VM app via vm_new_app_row(): default profile is win11 (Windows),
      * disk mode 0 (create blank 64 GiB qcow2); move from row 0 to Save (row 16) and press Enter. */
@@ -1474,8 +1502,8 @@ int main(void)
            !strcmp(vm_apps[0].vm_os, "windows") && vm_apps[0].vm_uefi == -1 && vm_apps[0].vm_tpm == -1 &&
            !vm_apps[0].vm_disk_bus[0] && !vm_apps[0].vm_nic[0] &&
            vm_apps[0].running == 0);
-    assert(category_of(vm_apps_index()) == CAT_COMPUTE && enter_row(vm_apps_index()));
-    item_text(vm_apps_index(), line, sizeof line);
+    assert(setting_category(fixture_row(SR_VM_APPS, 0)) == CAT_COMPUTE && setting_opens(setting_row_at(fixture_row(SR_VM_APPS, 0))));
+    item_text(fixture_row(SR_VM_APPS, 0), line, sizeof line);
     assert(strstr(line, "VM: win11") && strstr(line, "stopped") && strstr(line, "windows"));
 
     /* Start, stop, running-marker check (.ready blocks removal), then two-press remove. */
@@ -1498,11 +1526,11 @@ int main(void)
     load_vm_apps();
     assert(vm_apps[0].running == 0);
     vm_app_remove_row(0);
-    assert(vm_apps_remove_asked == 0 && !jobs_double_last[0]);
+    assert(settings_repeat.action == REP_VM_REMOVE && settings_repeat.id && !strcmp(settings_repeat.id, "win11") && !jobs_double_last[0]);
     vm_app_remove_row(0);
     assert(vm_remove_job != 0 && !strcmp(jobs_double_last, "app-remove win11"));
     jobs_double_ended = 1;
-    winiso_check();
+    poll_settings_jobs(&vm_remove_job);
     assert(vm_remove_job == 0);
 
     /* Maintenance Windows VM settings form writes winmaint.conf with ONLY closed winmaint keys,
@@ -1536,15 +1564,15 @@ int main(void)
     assert(strstr(wm_text, "vm=\"1\"") && strstr(wm_text, "vm_kind=\"winmaint\"") &&
            strstr(wm_text, want_wm_kv) && !strstr(wm_text, "vm_os=") &&
            !strstr(wm_text, "vm_disk=\"") && !strstr(wm_text, "vm_uefi="));
-    item_text(winmaint_conf_index(), line, sizeof line);
+    item_text(SR_WINMAINT_CONF, line, sizeof line);
     assert(strstr(line, want_wm_lbl));
     fake_winmaint_status = "{\"shrink_plan_armed\": true, \"lock_held\": true}";
     winmaint_load_targets();
     assert(winmaint_shrink_armed == 1 && winmaint_vm_locked == 1);
-    item_text(winmaint_index() + 1, line, sizeof line);
+    item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "shrink plan armed"));
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"lock_held\": true}";
-    item_text(winmaint_index() + 4, line, sizeof line);
+    item_text(SR_WIN_VM, line, sizeof line);
     assert(strstr(line, "RUNNING") && strstr(line, "QMP stop"));
     winmaint_stop_vm_row();
     assert(!strcmp(app_last, "stop winmaint"));
@@ -1557,14 +1585,14 @@ int main(void)
     fake_winiso_win_path = "";
     fake_winiso_virtio_path = "";
     load_winiso_status();
-    selected = winiso_index() + 1;
+    selected = SR_WINISO_LANG;
     assert(!strcmp(winiso_lang_sel, "en-US"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(winiso_lang_sel, "zh-CN"));
     jobs_double_last[0] = '\0';
     winiso_fetch_row();
     assert(winiso_job != 0 && !strcmp(jobs_double_last, "winiso-fetch --lang zh-CN"));
-    item_text(winiso_index(), line, sizeof line);
+    item_text(SR_WINISO, line, sizeof line);
     assert(strstr(line, "downloading") && strstr(line, "zh-CN"));
     char fake_iso[320];
     snprintf(fake_iso, sizeof fake_iso, "%s/windows-11-zh-CN.iso", tmpdir);
@@ -1574,9 +1602,9 @@ int main(void)
     fclose(isf);
     fake_winiso_win_path = fake_iso;
     jobs_double_ended = 1;
-    winiso_check();
+    poll_settings_jobs(&winiso_job);
     assert(winiso_job == 0 && !strcmp(winiso_st.win_lang, "zh-CN"));
-    item_text(winiso_index(), line, sizeof line);
+    item_text(SR_WINISO, line, sizeof line);
     assert(strstr(line, "READY") && strstr(line, "zh-CN"));
     /* Verify adopt_jobs picks up a running winiso-fetch job after restart. */
     jobs_double_mine[0] = (struct jobs_row){ .id = 7401, .kind = "winiso-fetch", .args = "--lang ja-JP", .state = "running", .position = 0 };
@@ -1607,44 +1635,44 @@ int main(void)
     adopt_jobs();
     assert(winmaint_job == 7201 && !strcmp(winmaint_what, "create") && tb_sync_job == 7202 &&
            gpu_unlock_job == 7203 && gpu_power_job == 7204 && gpu_driver_job == 7205);
-    item_text(winmaint_index() + 1, line, sizeof line);
+    item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "working..."));
-    item_text(extd_tb_shared_index(), line, sizeof line);
+    item_text(SR_EXTD_TB_SHARED, line, sizeof line);
     assert(strstr(line, "working..."));
-    item_text(gpu_driver_index(), line, sizeof line);
+    item_text(SR_GPU_DRIVER, line, sizeof line);
     assert(strstr(line, "working..."));
-    item_text(gpu_unlock_index(), line, sizeof line);
+    item_text(SR_GPU_UNLOCK, line, sizeof line);
     assert(strstr(line, "working..."));
-    item_text(gpu_power_index(), line, sizeof line);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "working..."));
     gpu_unlock_job = gpu_power_job = gpu_driver_job = 0;
     puts("PASS adopt_jobs follows winmaint-*, tb-sync, gpu-driver-*, gpu-unlock-*, and gpu-power* jobs");
 
     /* 7b. The NVIDIA picker uses only the branch IDs advertised by the backend. */
-    assert(category_of(gpu_driver_index()) == CAT_INPUT && category_of(gpu_gsp_index()) == CAT_INPUT);
-    assert(picker_row(gpu_driver_index()) && enter_row(gpu_driver_index()));
+    assert(setting_category(SR_GPU_DRIVER) == CAT_INPUT && setting_category(SR_GPU_GSP) == CAT_INPUT);
+    assert(setting_picker(SR_GPU_DRIVER) && setting_opens(setting_row_at(SR_GPU_DRIVER)));
     assert(rc_set("nvidia_driver", "auto") == 0);
     fake_nvidia_status = "branches\tauto,open,580xx-open,proprietary,470xx,off\n"
                          "configured\tauto\ninstalled\toff\nrecommended\topen\ngpu_family\tGA103M\n";
     gpu_driver_refresh();
-    item_text(gpu_driver_index(), line, sizeof line);
+    item_text(SR_GPU_DRIVER, line, sizeof line);
     assert(strstr(line, "Auto (by detected GPU)") && strstr(line, "detected GA103M, rec open"));
-    item_text(gpu_gsp_index(), line, sizeof line);
+    item_text(SR_GPU_GSP, line, sizeof line);
     assert(strstr(line, "open requires GSP"));
-    selected = gpu_driver_index();
+    selected = SR_GPU_DRIVER;
     jobs_double_last[0] = '\0';
     const char *const choices[] = {"open", "580xx-open", "proprietary", "470xx", "off", "auto"};
     for (size_t i = 0; i < sizeof choices / sizeof *choices; ++i) {
-        adjust(+1);
+        fixture_commit(+1);
         assert(!strcmp(gpu_driver_values[gpu_driver_choice], choices[i]) && !gpu_driver_job && !jobs_double_last[0]);
     }
-    adjust(-1);
-    adjust(-1);
+    fixture_commit(-1);
+    fixture_commit(-1);
     assert(!strcmp(gpu_driver_values[gpu_driver_choice], "470xx"));
     picker_cancel();
     assert(!strcmp(gpu_driver_values[gpu_driver_choice], "auto"));
-    adjust(-1);
-    adjust(-1);
+    fixture_commit(-1);
+    fixture_commit(-1);
     jobs_double_ended = 0;
     gpu_driver_apply_row();
     assert(gpu_driver_job != 0 && !strcmp(jobs_double_last, "gpu-driver-set 470xx"));
@@ -1652,25 +1680,25 @@ int main(void)
                          "dkms_version\t470.256.02-1\ngsp_disabled\t1\n";
     assert(rc_set("nvidia_driver", "470xx") == 0);
     jobs_double_ended = 1;
-    gpu_driver_check();
+    poll_settings_jobs(&gpu_driver_job);
     assert(!gpu_driver_job && !strcmp(gpu_driver_installed, "470xx") && gpu_gsp_disabled == 1);
-    item_text(gpu_driver_index(), line, sizeof line);
+    item_text(SR_GPU_DRIVER, line, sizeof line);
     assert(strstr(line, "installed 470xx 470.256.02-1") && strstr(line, "unavailable"));
     gpu_driver_apply_row();
     assert(!gpu_driver_job);
-    item_text(gpu_gsp_index(), line, sizeof line);
+    item_text(SR_GPU_GSP, line, sizeof line);
     assert(strstr(line, "NVreg_EnableGpuFirmware=0 configured"));
 
     /* GSP row cycles auto -> off -> on and queues gpu-driver-gsp. */
-    selected = gpu_gsp_index();
+    selected = SR_GPU_GSP;
     gpu_gsp_mode = NVGSP_AUTO;
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_driver_job != 0 && gpu_gsp_mode == NVGSP_OFF && !strcmp(jobs_double_last, "gpu-driver-gsp off"));
     assert(rc_set("nvidia_gsp", "off") == 0);
     jobs_double_ended = 1;
-    gpu_driver_check();
+    poll_settings_jobs(&gpu_driver_job);
     assert(gpu_driver_job == 0 && gpu_gsp_mode == NVGSP_OFF);
     puts("PASS dynamic NVIDIA DKMS picker and GSP firmware settings rows");
 
@@ -1678,7 +1706,7 @@ int main(void)
      * and machine GPU power mode + Dynamic Boost (nvidia-powerd). */
     fake_gpu_unlock_installed = 0;
     snprintf(gpu_unlock_cfg, sizeof gpu_unlock_cfg, "off");
-    item_text(gpu_unlock_index(), line, sizeof line);
+    item_text(SR_GPU_UNLOCK, line, sizeof line);
     assert(strstr(line, "NVIDIA GPU unlock") && strstr(line, "not installed"));
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
@@ -1687,9 +1715,9 @@ int main(void)
     fake_gpu_unlock_installed = 1;
     assert(rc_set("gpu_unlock_targets", "all") == 0);
     jobs_double_ended = 1;
-    gpu_unlock_check();
+    poll_settings_jobs(&gpu_unlock_job);
     assert(gpu_unlock_job == 0 && !strcmp(gpu_unlock_cfg, "all"));
-    item_text(gpu_unlock_index(), line, sizeof line);
+    item_text(SR_GPU_UNLOCK, line, sizeof line);
     assert(strstr(line, "[ON]"));
     /* Toggle off once installed. */
     jobs_double_ended = 0;
@@ -1698,24 +1726,24 @@ int main(void)
     assert(gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-set off"));
     assert(rc_set("gpu_unlock_targets", NULL) == 0);
     jobs_double_ended = 1;
-    gpu_unlock_check();
+    poll_settings_jobs(&gpu_unlock_job);
     assert(gpu_unlock_job == 0 && !strcmp(gpu_unlock_cfg, "off"));
-    item_text(gpu_unlock_index(), line, sizeof line);
+    item_text(SR_GPU_UNLOCK, line, sizeof line);
     assert(strstr(line, "[OFF]"));
     /* Custom PCI BDF displays explicitly. */
     on_rc("gpu_unlock_targets", "0000:01:00.0", NULL);
-    item_text(gpu_unlock_index(), line, sizeof line);
+    item_text(SR_GPU_UNLOCK, line, sizeof line);
     assert(strstr(line, "ON: 0000:01:00.0"));
     /* Double-Delete confirmation before gpu-unlock-remove. */
     jobs_double_last[0] = '\0';
     gpu_unlock_remove_row();
-    assert(gpu_unlock_remove_asked == 1 && gpu_unlock_job == 0 && jobs_double_last[0] == '\0');
+    assert(settings_repeat.action == REP_GPU_UNLOCK_REMOVE && gpu_unlock_job == 0 && jobs_double_last[0] == '\0');
     jobs_double_ended = 0;
     gpu_unlock_remove_row();
-    assert(gpu_unlock_remove_asked == 0 && gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-remove"));
+    assert(settings_repeat.action == 0 && gpu_unlock_job != 0 && !strcmp(jobs_double_last, "gpu-unlock-remove"));
     fake_gpu_unlock_installed = 0;
     jobs_double_ended = 1;
-    gpu_unlock_check();
+    poll_settings_jobs(&gpu_unlock_job);
     assert(gpu_unlock_job == 0);
 
     /* GPU power mode: disabled when machine has no method; with one it cycles through
@@ -1726,11 +1754,11 @@ int main(void)
                             "  \"method\": \"none\",\n  \"mode\": \"auto\",\n  \"modes\": [],\n  \"module\": \"\"\n}\n";
     load_gpu_power_status();
     assert(ngpu_power_choices == 0);
-    selected = gpu_power_index();
-    item_text(gpu_power_index(), line, sizeof line);
+    selected = SR_GPU_POWER;
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "not on this machine"));
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job == 0 && jobs_double_last[0] == '\0');
 
     /* Any driver and modes: nothing in settings names a machine or its modes. A
@@ -1749,64 +1777,64 @@ int main(void)
     load_gpu_power_status();
     assert(ngpu_power_choices == 3 && !strcmp(gpu_power_choices[0].name, "auto") &&
            !strcmp(gpu_power_choices[1].name, "quiet") && !strcmp(gpu_power_choices[2].name, "turbo_2"));
-    item_text(gpu_power_index(), line, sizeof line);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "< Auto (follow power profile) >"));
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-power-apply quiet"));
     assert(strstr(notice, "quiet (limit 50 W, \"quiet\" fan)"));
     assert(rc_set("gpu_power_mode", "quiet") == 0);
     jobs_double_ended = 1;
-    gpu_power_check();
+    poll_settings_jobs(&gpu_power_job);
     assert(gpu_power_job == 0 && !strcmp(gpu_power_mode, "quiet"));
-    item_text(gpu_power_index(), line, sizeof line);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "< quiet (limit 50 W, \"quiet\" fan) >"));
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-power-apply turbo_2"));
     assert(rc_set("gpu_power_mode", "turbo_2") == 0);
     jobs_double_ended = 1;
-    gpu_power_check();
-    item_text(gpu_power_index(), line, sizeof line);
+    poll_settings_jobs(&gpu_power_job);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "< turbo_2 >"));
     jobs_double_ended = 0;
-    adjust(+1); /* wraps to auto */
+    fixture_commit(+1); /* wraps to auto */
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-power-apply auto"));
     jobs_double_ended = 1;
-    gpu_power_check(); /* rc.conf still says turbo_2 */
+    poll_settings_jobs(&gpu_power_job); /* rc.conf still says turbo_2 */
     jobs_double_ended = 0;
-    adjust(-1);
+    fixture_commit(-1);
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-power-apply quiet"));
     jobs_double_ended = 1;
-    gpu_power_check();
+    poll_settings_jobs(&gpu_power_job);
 
     /* A mode the profile does not offer: shown as a profile error, the next step is auto. */
     assert(rc_set("gpu_power_mode", "eco") == 0);
     rc_read(on_rc, NULL);
-    item_text(gpu_power_index(), line, sizeof line);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "profile error"));
     jobs_double_ended = 0;
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-power-apply auto"));
     jobs_double_ended = 1;
-    gpu_power_check();
+    poll_settings_jobs(&gpu_power_job);
 
     /* A profile locachy-gpu-power refuses: its error, no job. */
     fake_gpu_power_status = "{\n  \"error\": \"gpu_power_params_quiet: 'limit=$(id)' is not name=value\",\n"
                             "  \"method\": \"module\",\n  \"mode\": \"auto\",\n  \"modes\": []\n}\n";
     load_gpu_power_status();
     assert(ngpu_power_choices == 0 && strstr(gpu_power_error, "limit=$(id)"));
-    item_text(gpu_power_index(), line, sizeof line);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(strstr(line, "profile error"));
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job == 0 && jobs_double_last[0] == '\0' && strstr(notice, "gpu_power_params_quiet"));
     /* No status at all (the tool missing): unavailable, no job. */
     fake_gpu_power_installed = 0;
     load_gpu_power_status();
-    item_text(gpu_power_index(), line, sizeof line);
+    item_text(SR_GPU_POWER, line, sizeof line);
     assert(ngpu_power_choices == 0 && strstr(line, "unavailable"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job == 0 && jobs_double_last[0] == '\0' && strstr(notice, "gave none"));
     fake_gpu_power_installed = 1;
     fake_gpu_power_status = "{\"method\": \"module\", \"mode\": \"auto\", \"error\": \"\", "
@@ -1815,71 +1843,71 @@ int main(void)
     assert(ngpu_power_choices == 2);
 
     /* nvidia-powerd toggle queues gpu-powerd on/off. */
-    selected = nvidia_powerd_index();
+    selected = SR_NVIDIA_POWERD;
     nvidia_powerd_on = 0;
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-powerd on"));
     assert(rc_set("nvidia_powerd", "1") == 0);
     jobs_double_ended = 1;
-    gpu_power_check();
+    poll_settings_jobs(&gpu_power_job);
     assert(gpu_power_job == 0 && nvidia_powerd_on == 1);
-    item_text(nvidia_powerd_index(), line, sizeof line);
+    item_text(SR_NVIDIA_POWERD, line, sizeof line);
     assert(strstr(line, "[ON ]"));
 
     /* Changing power_profile when gpu_power_mode is auto triggers gpu-power-apply. */
     assert(rc_set("gpu_power_mode", "auto") == 0);
     snprintf(gpu_power_mode, sizeof gpu_power_mode, "auto");
-    selected = power_profile_index();
+    selected = SR_POWER_PROFILE;
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(gpu_power_job != 0 && !strcmp(jobs_double_last, "gpu-power-apply"));
     jobs_double_ended = 1;
-    gpu_power_check();
+    poll_settings_jobs(&gpu_power_job);
     assert(gpu_power_job == 0);
     puts("PASS NVIDIA GPU unlock, machine GPU power mode, and nvidia-powerd settings rows");
 
-    int graphics = gpu_graphics_index();
-    assert(category_of(graphics) == CAT_INPUT && enter_row(graphics + 1) && enter_row(graphics + 2));
+    int graphics = SR_GPU_GRAPHICS;
+    assert(setting_category(graphics) == CAT_INPUT && setting_opens(setting_row_at(SR_GPU_MUX)) && setting_opens(setting_row_at(SR_GPU_DGPU)));
     selected = graphics;
     gpu_graphics_auto = 1;
     fail_rc = 1;
-    adjust(1);
+    fixture_commit(1);
     assert(gpu_graphics_auto);
     fail_rc = 0;
-    adjust(1);
+    fixture_commit(1);
     assert(!gpu_graphics_auto);
     item_text(graphics, line, sizeof line);
     assert(strstr(line, "leave unchanged"));
 
     jobs_double_last[0] = '\0';
     fake_graphics_status = "mux\tunsupported\ndgpu\tunsupported\nreboot\tunknown\n";
-    gpu_graphics_action(graphics + 1);
-    assert(gpu_graphics_asked == -1 && !jobs_double_last[0]);
-    item_text(graphics + 1, line, sizeof line);
+    gpu_graphics_action(SR_GPU_MUX);
+    assert(settings_repeat.action == 0 && !jobs_double_last[0]);
+    item_text(SR_GPU_MUX, line, sizeof line);
     assert(strstr(line, "not supported"));
 
     fake_graphics_status = "mux\thybrid\ndgpu\ton\nreboot\t0\n";
     jobs_double_ended = 0;
-    gpu_graphics_action(graphics + 1);
-    assert(gpu_graphics_asked == graphics + 1 && !jobs_double_last[0]);
-    gpu_graphics_action(graphics + 1);
+    gpu_graphics_action(SR_GPU_MUX);
+    assert(settings_repeat.action == REP_GPU_GRAPHICS && !jobs_double_last[0]);
+    gpu_graphics_action(SR_GPU_MUX);
     assert(gpu_graphics_job && !strcmp(jobs_double_last, "gpu-graphics-mux discrete"));
     fake_graphics_status = "mux\tdiscrete\ndgpu\ton\nreboot\t1\n";
     jobs_double_ended = 1;
     gpu_graphics_check();
-    item_text(graphics + 1, line, sizeof line);
+    item_text(SR_GPU_MUX, line, sizeof line);
     assert(!gpu_graphics_job && strstr(line, "direct NVIDIA") && strstr(line, "pending restart"));
     jobs_double_last[0] = '\0';
-    gpu_graphics_action(graphics + 2);
-    assert(gpu_graphics_asked == -1 && !jobs_double_last[0]);
+    gpu_graphics_action(SR_GPU_DGPU);
+    assert(settings_repeat.action == 0 && !jobs_double_last[0]);
 
     fake_graphics_status = "mux\thybrid\ndgpu\ton\nreboot\t0\n";
-    gpu_graphics_action(graphics + 2);
-    assert(gpu_graphics_asked == graphics + 2 && !jobs_double_last[0] && strstr(notice, "CUDA"));
-    gpu_graphics_action(graphics + 2);
+    gpu_graphics_action(SR_GPU_DGPU);
+    assert(settings_repeat.action == REP_GPU_GRAPHICS && !jobs_double_last[0] && strstr(notice, "CUDA"));
+    gpu_graphics_action(SR_GPU_DGPU);
     assert(gpu_graphics_job && !strcmp(jobs_double_last, "gpu-graphics-dgpu off"));
     puts("PASS hybrid policy and separate firmware MUX/dGPU choices with confirmation and reboot state");
 

@@ -142,6 +142,7 @@ root = out / "unlock-root"
 (root / "etc/locachy/packages").write_text("base\nlinux-cachyos\n", encoding="utf-8")
 (root / "var/lib/pacman/local").mkdir(parents=True)
 shutil.copytree(recipe_src, root / "usr/local/src/locachy/pkgbuilds/gpu-unlock")
+shutil.copy2(recipe_src.parent / "adapter-lib.sh", root / "usr/local/src/locachy/pkgbuilds/adapter-lib.sh")
 sys_pci = out / "sys-pci"
 dev = sys_pci / "0000:01:00.0"
 dev.mkdir(parents=True)

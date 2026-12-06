@@ -7,6 +7,10 @@
 #include "base.h"
 #include <sys/stat.h>
 
+/* One write, preserving errno and without changing the process SIGPIPE handler. */
+ssize_t base_write_no_sigpipe(int fd, const void *buf, size_t size);
+int base_utf8_measure(const char *text, enum base_utf8_policy policy, int (*width)(uint32_t));
+
 /* The head of every key a transport keeps queued (keys.c's evdev keys,
  * wayland-backend.c's window keys): the key, the modifiers held at it, its
  * evdev code and whether it is a repeat. keys_purge_repeats (keys.c): the
@@ -146,6 +150,26 @@ void keys_refresh(void); /* process 1: rescan, preserving live queues */
 int keys_sync(int *fds, int *n, int max); /* reconcile leases; nonzero if changed */
 int keys_lend(int *fds, int max);
 void keys_take_back(const int *fds, int n);
+
+/* Missing/unrecognised keys have value -1, not confirmed zero. A missing or
+ * unreadable file returns -1 with errno. NULL path means "cgroup.events".
+ * Keep the opened cgroup directory for the whole operation. */
+struct cgroup_events { int populated, frozen; };
+int cgroup_events_at(int dirfd, const char *path, struct cgroup_events *out);
+int cgroup_write(int dirfd, const char *path, const char *value);
+/* Wait for a confirmed 0/1 for "populated" or "frozen"; ETIMEDOUT on expiry.
+ * Kill writes cgroup.kill and waits for confirmed empty. */
+int cgroup_wait_event(int dirfd, const char *key, int want, int timeout_ms);
+/* Write and confirm frozen=want on cgroup2; ordinary fixtures only write. */
+int cgroup_set_frozen(int dirfd, int want, int timeout_ms);
+int cgroup_kill_wait(int dirfd, int timeout_ms);
+
+/* Drain bounded uevent messages until the queue is empty. The callback gets
+ * each complete property, then field == NULL once at the end of each packet.
+ * A kernel header is supplied if present, otherwise NULL.
+ * Lost/truncated messages set *overflow; nonrecoverable receive errors return -1. */
+typedef void (*base_uevent_visit)(const char *header, int udev, const char *field, void *arg);
+int base_uevent_drain(int fd, base_uevent_visit visit, void *arg, int *overflow);
 
 /* Process 1: load the drivers for the devices there are, from the modules
  * under root/lib/modules/VERSION (modload.c); then keep doing so for devices

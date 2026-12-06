@@ -23,6 +23,10 @@ void textsel_draw(uint32_t fg, uint32_t bg);
  * starts one only where may_start), TEXTSEL_ON when it is, TEXTSEL_MADE when
  * it made one (a release after a drag, a double or triple click). */
 int textsel_pointer(const struct pointer_event *e, int may_start);
+/* Like textsel_pointer, also publish a completed selection to PRIMARY.
+ * notice receives the clipboard.h status and a message valid during the call. */
+int textsel_pointer_copy(const struct pointer_event *, int may_start,
+                         void (*notice)(int status, const char *msg, void *), void *);
 /* The selected text, rows without their trailing blanks, joined by newlines
  * (malloc'd), or NULL with nothing selected. */
 char *textsel_get(void);

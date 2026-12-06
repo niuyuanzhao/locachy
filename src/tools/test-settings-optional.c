@@ -34,9 +34,28 @@ int settings_kill(pid_t pid, int sig);
 #undef main
 #undef kill
 #undef access
+#include "settings-modules-double.h"
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "i18n-stub.h"
 #include "jobs-double.h"
+
+static int fixture_row(enum setting_id id, int slot)
+{
+    build_entries();
+    for (int i = 0; i < nruntime; i++)
+        if (runtime_rows[i].id == id && runtime_rows[i].slot == slot) return SR_COUNT + i;
+    assert(!"runtime row not projected");
+    return -1;
+}
+
+/* Exercise the commit stage directly when testing a backend transition. */
+static void fixture_commit(int dir)
+{
+    const struct setting_row *r = setting_row_at(selected);
+    const struct row_ref *ref = setting_ref(selected);
+    assert(r);
+    setting_commit(r, ref ? ref->slot : 0, dir);
+}
 /* The base library's conf_read, conf_update and base_valid_app_name; rc.conf
  * itself is this test's (rc_read, rc_set, rc_update below). rc_get and
  * rc_has are this test's too (below, over rc_read). */
@@ -298,7 +317,7 @@ int main(void)
     for (int i = 0; i < nmodule_tab; i++) {
         assert((opt_row_of(module_tab[i].id) < 0) == (module_row_of(&module_tab[i]) != NULL));
     }
-    item_text(opt_index() + ext, line, sizeof line);
+    item_text(fixture_row(SR_OPT, ext), line, sizeof line);
     assert(strstr(line, "extdisplay") && strstr(line, "not installed") &&
            strstr(line, module_find("extdisplay")->description));
     puts("PASS the generic rows are modules.json's modules without rows of their own, each with its description");
@@ -311,22 +330,31 @@ int main(void)
     assert(module_complete(extm) && !module_installed(extm));
     puts("PASS FFmpeg present without program_extdisplay is not the extended display installed");
 
-    /* Enter turns it on: nothing is removed. */
-    selected = opt_index() + ext;
-    adjust(+1);
+    /* Enter installs the missing program line without removing anything. */
+    selected = fixture_row(SR_OPT, ext);
+    assert(setting_dispatch('\n'));
     assert(test_rc("program_extdisplay") &&
            strcmp(test_rc("program_extdisplay"), module_rc_value("extdisplay", "program_extdisplay")) == 0);
     assert(!strncmp(jobs_double_last, "pkg-install ", 12) && job_has_module("extdisplay") && reloads == 1);
     assert(module_installed(extm) && !strcmp(pkg_module, "extdisplay") && !strcmp(pkg_title(), module_label(extm)));
     puts("PASS Enter on it then writes the program line, asks for the package job and reloads process 1");
 
-    /* Installed: Enter turns it off, the line first, then the package job. */
+    /* The low-level toggle removes the line before requesting package removal.
+     * UI Enter is informational once installed; only a second Delete removes. */
     pkg_job = 0;
     pkg_action[0] = pkg_name[0] = pkg_module[0] = '\0';
-    adjust(+1);
+    assert(setting_dispatch('\n') && strstr(notice, "Installed") && reloads == 1);
+    assert(setting_dispatch(K_DEL) && strstr(notice, "Delete again") && reloads == 1);
+    repeat_reset();
+    fixture_commit(+1);
     assert(!test_rc("program_extdisplay"));
     assert(!strncmp(jobs_double_last, "pkg-remove ", 11) && job_has_module("extdisplay") && reloads == 2);
-    puts("PASS with its packages and its program line it is installed, and Enter turns it off");
+    fake_module(extm, 1);
+    rc_set("program_extdisplay", module_rc_value("extdisplay", "program_extdisplay"));
+    pkg_job = 0;
+    assert(setting_dispatch(K_DEL) && test_rc("program_extdisplay"));
+    assert(setting_dispatch(K_DEL) && !test_rc("program_extdisplay") && reloads == 3);
+    puts("PASS low-level toggle removes; UI Enter gives a hint and Delete twice removes");
 
     /* The program line without FFmpeg: not installed either. */
     fake_pkg(extm->packages[0], 0, NULL);
@@ -379,10 +407,10 @@ int main(void)
     load_modules();
     nopt_rows = -1;
     assert(nmodule_tab == 0 && opt_count() == 1 && !opt_module(0) && strstr(modules_error, "absent.json"));
-    item_text(opt_index(), line, sizeof line);
+    item_text(fixture_row(SR_OPT, 0), line, sizeof line);
     assert(strstr(line, "cannot read") && strstr(line, "absent.json"));
-    selected = opt_index();
-    adjust(+1);
+    selected = fixture_row(SR_OPT, 0);
+    fixture_commit(+1);
     assert(strstr(notice, "cannot read"));
     puts("PASS without modules.json the list says it cannot be read, and Enter installs nothing");
     nftw(tmp, remove_entry, 16, FTW_DEPTH | FTW_PHYS);

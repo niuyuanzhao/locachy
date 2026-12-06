@@ -9,7 +9,6 @@ import hashlib
 import os
 from pathlib import Path
 import pwd
-import re
 import shutil
 import subprocess
 import sys
@@ -20,8 +19,7 @@ sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/l
 
 import locachy_sys as lsys  # noqa: E402
 
-KEYS_REFUSED = 3
-FINGERPRINT = re.compile(r"[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}")
+from locachy_transaction import FINGERPRINT, KEYS_REFUSED, print_source_key_report, source_key_report
 PACKAGE = lsys.PACKAGE_NAME_RE
 BUILDER = "locachy-builder"
 HOME = Path("/var/lib/locachy/builder/home")
@@ -34,10 +32,6 @@ ALHP_KEYRING_B2SUM = (
     "1d12ae599d9da533aff66304f3111a19a80c1d132c933488549dd7fc7964a660d"
     "58e4d143a88a85f16cb6ef8dc28bab980f8f1702bdf17609e60fa603084bf81"
 )
-
-
-def in_net(command):
-    return lsys.in_net(command)
 
 
 def verify_fingerprint(gnupg, fingerprint):
@@ -64,7 +58,7 @@ def prepare_preflight_keyring(directory, level):
         else:
             last_err = ""
             for ks in CACHYOS_KEYSERVERS:
-                r = subprocess.run(in_net(["pacman-key", "--gpgdir", str(gnupg), "--keyserver", ks, "--recv-keys", CACHYOS_SIGNING_KEY]),
+                r = subprocess.run(lsys.in_net(["pacman-key", "--gpgdir", str(gnupg), "--keyserver", ks, "--recv-keys", CACHYOS_SIGNING_KEY]),
                                    capture_output=True, text=True, timeout=120)
                 if r.returncode == 0:
                     break
@@ -76,7 +70,7 @@ def prepare_preflight_keyring(directory, level):
         if level != "x86-64":
             tarball = directory / f"{ALHP_KEYRING_NAME}.tar.gz"
             r = subprocess.run(
-                in_net(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "3", "-o", str(tarball), ALHP_KEYRING_URL]),
+                lsys.in_net(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "3", "-o", str(tarball), ALHP_KEYRING_URL]),
                 capture_output=True, text=True, timeout=120,
             )
             if r.returncode != 0:
@@ -145,7 +139,10 @@ def query_view(source, directory, level, cpu, sections):
         elif name == "mirrorlist":
             raise ValueError("the live system has no Arch mirror list")
         elif name == "alhp-mirrorlist":
-            text = "\n".join("Server = " + url + "$repo/os/$arch/" for url in repos.ALHP_MIRRORS) + "\n"
+            if level == "x86-64":
+                continue  # no ALHP repositories are configured for this level
+            print("Installation key preflight: no usable local ALHP mirror list; fetching upstream.", file=sys.stderr)
+            text = repos.alhp_upstream()
         elif name == "cachyos-mirrorlist":
             cachyos_bases = cachyos_bases or cachyos_mirror_bases(repos)
             text = "\n".join("Server = " + url + "$arch/$repo" for url in cachyos_bases) + "\n"
@@ -165,20 +162,12 @@ def query_view(source, directory, level, cpu, sections):
         raise RuntimeError("locachy-repos produced a pacman.conf without an [options] section")
     config.write_text(conf_text.replace("\n[options]\n", f"\n[options]\nGPGDir = {gnupg}\n", 1))
     raw, merged = directory / "raw", directory / "merged"
-    for path in (raw / "local", merged / "local"):
-        path.mkdir(parents=True)
+    stack = lsys.load_helper("locachy_stack.py", extra_dirs=(link_dir,))
     try:
-        result = subprocess.run(
-            in_net(["pacman", "--config", str(config), "--dbpath", str(raw), "--gpgdir", str(gnupg), "--logfile", "/dev/null", "-Sy"]),
-            capture_output=True, text=True, timeout=300,
-        )
+        stack.fetch_merged(config, merged, raw_dir=raw, gpgdir=gnupg, net=lsys.in_net, timeout=300)
     finally:
         subprocess.run(["gpgconf", "--homedir", str(gnupg), "--kill", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode:
-        raise RuntimeError("installation repository lookup failed: " + (result.stderr or result.stdout)[-2000:])
     shutil.copyfile(raw / "local/ALPM_DB_VERSION", merged / "local/ALPM_DB_VERSION")
-    stack = lsys.load_helper("locachy_stack.py", extra_dirs=(link_dir,))
-    stack.merge(str(raw / "sync"), str(merged / "sync"), stack.repositories(str(config)))
     for secret_dir in (gnupg / "private-keys-v1.d", gnupg / "openpgp-revocs.d"):
         shutil.rmtree(secret_dir, ignore_errors=True)
     for sock in list(gnupg.glob("S.*")):
@@ -198,7 +187,8 @@ def query_view(source, directory, level, cpu, sections):
 def recipe_view(source, directory):
     source, view = Path(source), directory / "source"
     (view / "link").mkdir(parents=True)
-    shutil.copyfile(source / "link/locachy_upstream.py", view / "link/locachy_upstream.py")
+    for name in ("locachy_aur.py", "locachy_upstream.py"):
+        shutil.copyfile(source / "link" / name, view / "link" / name)
     shutil.copytree(source / "pkgbuilds", view / "pkgbuilds", symlinks=True)
     for path in sorted(view.rglob("*")):
         if not path.is_symlink():
@@ -224,20 +214,11 @@ def check(source, runtime, packages, level, cpu, repos, target=None):
     if result.returncode == 0:
         print("Installation source-key preflight passed.", flush=True)
         return 0
-    keys = []
-    if result.returncode == KEYS_REFUSED:
-        for line in result.stdout.splitlines():
-            fields = line.split("\t")
-            if len(fields) == 5 and PACKAGE.fullmatch(fields[1]) and FINGERPRINT.fullmatch(fields[2]):
-                keys.append(fields)
+    keys = source_key_report(result, PACKAGE)
     if not keys:
         raise RuntimeError("source signing keys could not be checked: " + (result.stderr or result.stdout)[-2000:])
-    for needed, recipe, fingerprint, upstream, signed in keys:
-        print(f"Source key to trust: {recipe} {fingerprint.upper()}")
-        print(f"  Packages: {needed}\n  Upstream: {upstream}\n  Signed sources: {signed}")
-        print("  Recipe: https://aur.archlinux.org/cgit/aur.git/tree/.SRCINFO?h=" + recipe)
     print("Check each fingerprint with its upstream project. No key was added automatically.")
-    print("Trust them: locachy-install --trust-key " + " ".join(sorted({k[2].upper() for k in keys})))
+    print_source_key_report(keys, "locachy-install")
     return KEYS_REFUSED
 
 

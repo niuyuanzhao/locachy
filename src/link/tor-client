@@ -165,74 +165,24 @@ case "${1:-}" in
     ;;
 esac
 
-NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
-export LOCACHY_NETWORK_NETNS=${LOCACHY_NETWORK_NETNS:-$NS}
-POLICY_STATE=${LOCACHY_NETWORK_STATE:-/run/locachy/network}
-policy() { python3 "$NETWORK" "$@"; }
-
 umask 022
 install -d -m 0700 "$STATE" "$RUN"
-mkdir -p "$POLICY_STATE"
-# Separate from policy.lock: a slow daemon never holds the transition lock.
-# Inherited by tor, so a killed wrapper cannot overlap a new generation.
-exec 9>"$POLICY_STATE/tor.lifecycle.lock"
-flock -x 9
-TOKEN=$(policy daemon claim tor) || exit 1
+layer_claim tor || exit 1
 read_rc_state
 front=$rc_tor_front
 pid=
 route_mon_pid=
 route_mon_open=0
 idle_open=0
-bridges_stamp=
 on_exit() {
-    [ -z "$pid" ] || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
-    [ -z "$route_mon_pid" ] || { kill "$route_mon_pid" 2>/dev/null; wait "$route_mon_pid" 2>/dev/null; }
+    layer_stop_child "$pid"
+    layer_stop_child "$route_mon_pid"
     [ "$route_mon_open" = 0 ] || exec 7<&-
-    [ "$idle_open" = 0 ] || exec 8<&-
-    [ -z "$bridges_stamp" ] || rm -f "$bridges_stamp"
-    policy daemon release tor "$TOKEN"
+    layer_exit "" "$@"
 }
 trap on_exit EXIT
 trap 'exit 0' TERM INT
-
-idle_dir=$(mktemp -d "$POLICY_STATE/.tor-idle.XXXXXXXX")
-mkfifo -m 0600 "$idle_dir/fifo"
-exec 8<>"$idle_dir/fifo"
-idle_open=1
-rm -f "$idle_dir/fifo"
-rmdir "$idle_dir"
-
-idle_wait() {
-    IFS= read -r -t "$1" -u 8 _ || true
-}
-
-bridges_snapshot() {
-    bridges_present=0
-    bridges_body=
-    [ -z "$bridges_stamp" ] || rm -f "$bridges_stamp"
-    bridges_stamp=
-    if [ -r "$STATE/bridges" ]; then
-        bridges_present=1
-        IFS= read -r -d '' bridges_body <"$STATE/bridges" || true
-        bridges_stamp="$POLICY_STATE/tor-bridges.$$.stamp"
-        touch -r "$STATE/bridges" "$bridges_stamp" 2>/dev/null || bridges_stamp=
-    fi
-}
-
-bridges_changed() {
-    local cur_body=
-    if [ "$bridges_present" = 0 ]; then
-        [ -r "$STATE/bridges" ]
-        return
-    fi
-    [ -r "$STATE/bridges" ] || return 0
-    if [ -n "$bridges_stamp" ] && { [ "$STATE/bridges" -nt "$bridges_stamp" ] || [ "$STATE/bridges" -ot "$bridges_stamp" ]; }; then
-        return 0
-    fi
-    IFS= read -r -d '' cur_body <"$STATE/bridges" || true
-    [ "$cur_body" != "$bridges_body" ]
-}
+idle_setup || exit 1
 
 # What it waits for, saying so (RUN/state): tor, its front, locachy-net.
 ready() {
@@ -252,18 +202,18 @@ ready() {
         echo "waiting for the network ($NS)"
     fi
 }
-bridges_snapshot
+layer_watch_file "$STATE/bridges" "$POLICY_STATE/tor-bridges.$$.stamp"
 while why=$(ready) && [ -n "$why" ]; do
     state "$why"
     idle_wait 2
     read_rc_state
-    if [ "$rc_tor_on" != 1 ] || [ "$rc_tor_front" != "$front" ] || bridges_changed; then
+    if [ "$rc_tor_on" != 1 ] || [ "$rc_tor_front" != "$front" ] || layer_file_changed; then
         exit 0
     fi
 done
 
 # Again, now that the tor user is there (installed while it waited).
-policy reconcile || exit 1
+layer_policy reconcile || exit 1
 # A predecessor cannot still run: it inherits the lifecycle lock.
 rm -f "$RUN/tor.pid"
 chown "$USER_:$USER_" "$RUN"
@@ -286,9 +236,7 @@ ip netns exec "$NS" setpriv --reuid="$USER_" --regid="$USER_" --init-groups --no
     --bounding-set=-all --pdeathsig KILL "$TOR" -f "$RUN/torrc" 8<&- >/dev/null 2>&1 &
 pid=$!
 stop() {
-    kill "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-    rm -f "$RUN/tor.pid"
+    layer_stop_child "$pid"
     if on; then
         state "tor-client ended"
     else
@@ -332,7 +280,7 @@ while kill -0 "$pid" 2>/dev/null; do
     read_rc_state
     [ "$rc_tor_on" = 1 ] || changed="Tor (off)"
     [ "$rc_tor_front" = "$front" ] || changed="its front"
-    bridges_changed && changed="the bridges"
+    layer_file_changed && changed="the bridges"
     if [ -n "$changed" ]; then
         echo "tor-client: $changed changed: starting again"
         stop
@@ -344,7 +292,7 @@ while kill -0 "$pid" 2>/dev/null; do
         if [ "$now" != "$seen" ] || [ "$lan_dirty" = 1 ]; then
             # The light refresh under policy.lock: only Tor's set of local
             # networks, never a whole-policy transition (locachy_network.py lan).
-            if policy lan; then
+            if layer_policy lan; then
                 seen=$now
                 lan_dirty=0
             else
@@ -357,13 +305,7 @@ done
 wait "$pid"
 status=$?
 pid=
-[ -z "$route_mon_pid" ] || { kill "$route_mon_pid" 2>/dev/null; wait "$route_mon_pid" 2>/dev/null; route_mon_pid=; }
-[ "$route_mon_open" = 0 ] || { exec 7<&-; route_mon_open=0; }
-[ "$idle_open" = 0 ] || { exec 8<&-; idle_open=0; }
-[ -z "$bridges_stamp" ] || { rm -f "$bridges_stamp"; bridges_stamp=; }
-policy daemon release tor "$TOKEN" --failed "tor ended (status $status)"
-trap - EXIT
-rm -f "$RUN/tor.pid"
+on_exit --failed "tor ended (status $status)"
 state "tor ended (status $status)"
 printf '<4>tor-client: tor ended (status %d); nothing goes out until it is back\n' "$status" 2>/dev/null >/dev/kmsg
 echo "tor-client: tor ended (status $status)" >&2

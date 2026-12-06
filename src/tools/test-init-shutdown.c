@@ -5,9 +5,9 @@
  * when none has run for JOBS_QUIET_MS; asked again it goes ahead at once; the
  * critical battery hibernates, or without a resume device waits
  * BATTERY_JOB_WAIT_MS at most. The job cgroups, state files and batteries
- * are files in a scratch directory (test-init-shutdown DIR); the clock,
- * reboot, kill, mount and the sleep state file are doubled. Last, poweroff
- * and reboot (link/) run as root of a user and PID namespace, whose process
+ * are files in a scratch directory (test-init-shutdown DIR BIN_DIR); the clock,
+ * reboot, kill, mount and the sleep state file are doubled. Last, the built
+ * poweroff and reboot run as root of a user and PID namespace, whose process
  * 1 here says which signal each sent. No device, no real shutdown. Which
  * connector is the built-in panel is the library's monitor_internal; its
  * rc.conf is DIR's (none): the build compiles base/rc.c with
@@ -52,10 +52,12 @@
 static int fixture_open(const char *, int, ...);
 static ssize_t fixture_write(int, const void *, size_t);
 static int fixture_close(int);
-static int fixture_clock_gettime(clockid_t, struct timespec *);
+static int64_t fixture_monotonic_ms(void);
 static int fixture_klogctl(int, char *, int);
 static void fixture_sync(void);
 static pid_t fixture_fork(void);
+#include "exec.h"
+static pid_t fixture_child_spawn(const char *, char *const [], const struct base_child_setup *);
 static int fixture_mkdir(const char *, mode_t);
 static int fixture_kill(pid_t, int);
 static int fixture_reboot(int);
@@ -68,10 +70,12 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define open fixture_open
 #define write fixture_write
 #define close fixture_close
-#define clock_gettime fixture_clock_gettime
+#define base_monotonic_ms fixture_monotonic_ms
+#define uptime fixture_uptime
 #define klogctl fixture_klogctl
 #define sync fixture_sync
 #define fork fixture_fork
+#define base_child_spawn fixture_child_spawn
 #define mkdir fixture_mkdir
 #define kill fixture_kill
 #define reboot fixture_reboot
@@ -104,15 +108,17 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define main init_main
 #include "../init/init.c"
 #undef main
+#undef base_monotonic_ms
 #undef mount
 #undef swapoff
 #undef reboot
 #undef kill
 #undef mkdir
+#undef base_child_spawn
 #undef fork
 #undef sync
 #undef klogctl
-#undef clock_gettime
+#undef uptime
 #undef close
 #undef write
 #undef open
@@ -120,6 +126,7 @@ static char root[1024], supply_root[1200], jobs_cgroup[1200], jobs_dir[1200];
 #define STATE_FD 10001
 
 static double mono_s, boot_s;
+double fixture_uptime(void) { return boot_s; }
 static int reboots, last_how, terms, disk_writes, refreshes;
 static char log_text[32768], screen_lines[4096];
 
@@ -170,13 +177,12 @@ int control_send(int sock, const char *msg, size_t len, const int *fds, int nfds
 int control_send_fields(int sock, const char *const *fields) { (void)sock; (void)fields; return 0; }
 void apps_list(char *buf, size_t size) { if (size) buf[0] = '\0'; }
 int apps_display_state(void) { return APPS_DISPLAY_STOPPED; } /* no shared display here */
-int apps_display_watch_drain(int fd) { (void)fd; abort(); }    /* nor its watch */
+int apps_display_watch_open(void) { abort(); }                /* nor its watch */
+int apps_display_watch_drain(int fd) { (void)fd; abort(); }
 void apps_display_ready(void) {}
 void apps_tick(void) {}
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
-int apps_open(const char *name, const char *target, char *why, size_t size)
-{ (void)name; (void)target; (void)why; (void)size; return -1; }
 int apps_action(const char *action, const char *name, char *why, size_t size)
 { (void)action; (void)name; (void)why; (void)size; return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
@@ -201,16 +207,15 @@ static ssize_t fixture_write(int fd, const void *bytes, size_t size)
     return (ssize_t)size;
 }
 static int fixture_close(int fd) { return fd == STATE_FD ? 0 : close(fd); }
-static int fixture_clock_gettime(clockid_t id, struct timespec *out)
-{
-    double t = id == CLOCK_MONOTONIC ? mono_s : boot_s;
-    out->tv_sec = (time_t)t;
-    out->tv_nsec = (long)((t - (double)out->tv_sec) * 1e9);
-    return 0;
-}
+static int64_t fixture_monotonic_ms(void) { return (int64_t)(mono_s * 1e3 + 0.5); }
 static int fixture_klogctl(int action, char *buf, int size) { (void)action; (void)buf; (void)size; return -1; }
 static void fixture_sync(void) {}
-static pid_t fixture_fork(void) { return -1; }
+static pid_t fixture_fork(void) { errno = EAGAIN; return -1; }
+static pid_t fixture_child_spawn(const char *path, char *const argv[], const struct base_child_setup *setup)
+{
+    (void)path; (void)argv; (void)setup;
+    return fixture_fork();
+}
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; errno = EACCES; return -1; }
 static int fixture_kill(pid_t pid, int sig) { if (pid == -1 && sig == SIGTERM) terms++; return 0; }
 static int fixture_reboot(int how) { reboots++; last_how = how; return 0; }
@@ -293,12 +298,12 @@ static void reset_case(void)
     locked = 0;
 }
 
-/* link/NAME [ARG] as root of a user and PID namespace: the signal its
- * process 1 got (0: none), else 100 + the script's exit status. */
-static int script_signal(const char *link, const char *name, const char *arg)
+/* Power CLI under NAME [ARG] as root of a user and PID namespace: the
+ * signal its process 1 got, else 100 + the CLI's exit status. */
+static int cli_signal(const char *bin, const char *name, const char *arg)
 {
-    char script[1400];
-    snprintf(script, sizeof script, "%s/%s", link, name);
+    char path[1400];
+    snprintf(path, sizeof path, "%s/%s", bin, name);
     pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
@@ -326,7 +331,7 @@ static int script_signal(const char *link, const char *name, const char *arg)
             pid_t sh = fork();
             if (sh == 0) {
                 sigprocmask(SIG_UNBLOCK, &all, NULL);
-                execl("/bin/sh", "sh", script, arg, (char *)NULL);
+                execl(path, name, arg, (char *)NULL);
                 _exit(127);
             }
             int status = 0, got = 0;
@@ -348,7 +353,7 @@ static int script_signal(const char *link, const char *name, const char *arg)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 3);
     size_t dir_len = strlen(argv[1]);
     if (strncmp(RC_CONF, argv[1], dir_len) != 0 || strcmp(RC_CONF + dir_len, "/rc.conf") != 0) {
         printf("FAIL init-shutdown: build it with base/rc.c and -DRC_CONF='\"%s/rc.conf\"' (it has %s)\n",
@@ -433,6 +438,26 @@ int main(int argc, char **argv)
     shutdown_look(); /* shutdown_at */
     assert(reboots == 1 && last_how == RB_POWER_OFF && terms == 1 && shutdown_how < 0 && jobs_watch < 0);
     puts("PASS none has run for 1 s: only then is everything ended (SIGTERM) and the machine powered off");
+
+    reset_case(); job(7, 1);
+    job(10, 1);
+    power_off();
+    shutdown_look();
+    assert(shown("System job 7 runs: pkg-install.")); /* numeric, not lexical order */
+    job_gone(10);
+    file_text("cgroup/job-7/cgroup.events", "frozen 0\n");
+    shutdown_look();
+    assert(!reboots && jobs_quiet_at < 0 && shown("Cannot confirm system jobs have ended; checking again."));
+    mono_s += 2;
+    shutdown_look();
+    assert(!reboots && jobs_quiet_at < 0);
+    job(7, 0);
+    shutdown_look();
+    assert(!reboots && jobs_quiet_at > mono_s * 1e3);
+    mono_s += 1;
+    shutdown_look();
+    assert(reboots == 1);
+    puts("PASS unknown job state never advances the quiet window");
 
     reset_case(); job(7, 1);
     restart();
@@ -543,18 +568,13 @@ int main(int argc, char **argv)
          "machine powers off, logging the cut; ended sooner, no cut; none: at once; a waiting power off gets "
          "the bound");
 
-    char link[1400];
-    snprintf(link, sizeof link, "%s", __FILE__);
-    char *slash = strrchr(link, '/');
-    assert(slash && slash - link >= 6 && !strncmp(slash - 6, "/tools", 6));
-    snprintf(slash - 6, sizeof link - (size_t)(slash - 6 - link), "/link");
-    assert(script_signal(link, "poweroff", NULL) == SIGUSR2);
-    assert(script_signal(link, "reboot", NULL) == SIGTERM);
-    assert(script_signal(link, "poweroff", "--force") == SIG_POWEROFF_NOW);
-    assert(script_signal(link, "poweroff", "-f") == SIG_POWEROFF_NOW);
-    assert(script_signal(link, "reboot", "--force") == SIG_REBOOT_NOW);
-    assert(script_signal(link, "reboot", "--now") == 102);
-    puts("PASS poweroff, reboot as root (/bin/sh): SIGUSR2, SIGTERM; --force, -f: 48, 49, the numbers process 1 "
+    assert(cli_signal(argv[2], "poweroff", NULL) == SIGUSR2);
+    assert(cli_signal(argv[2], "reboot", NULL) == SIGTERM);
+    assert(cli_signal(argv[2], "poweroff", "--force") == SIG_POWEROFF_NOW);
+    assert(cli_signal(argv[2], "poweroff", "-f") == SIG_POWEROFF_NOW);
+    assert(cli_signal(argv[2], "reboot", "--force") == SIG_REBOOT_NOW);
+    assert(cli_signal(argv[2], "reboot", "--now") == 102);
+    puts("PASS poweroff, reboot as root: SIGUSR2, SIGTERM; --force, -f: 48, 49, the numbers process 1 "
          "reads; anything else: usage, exit 2");
 
     reset_case();

@@ -91,11 +91,6 @@ static inline const char *search_kind_name(int kind)
     return (unsigned)kind < sizeof names / sizeof names[0] ? names[kind] : "file";
 }
 
-/* Join a directory path and child name into out without duplicating '/'.
- * Returns 0 on success, -1 if the result does not fit in out_size. */
-int search_join_path(const char *dir_path, const char *name,
-                     char *out, size_t out_size);
-
 /* Counts of indexed files and Layer-2 indexed documents. */
 int search_index_counts(struct search_index *idx, int64_t *files_out,
                         int64_t *docs_out);

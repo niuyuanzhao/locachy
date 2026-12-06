@@ -36,6 +36,7 @@
 #include <libinput.h>
 #endif
 
+#include "file-io.h"
 #include "internal.h"
 #include "include/wayland-backend.h"
 
@@ -108,7 +109,7 @@ struct device {
 };
 static struct device *devices;
 static size_t ndevices;
-static int wanted, npointers;
+static int wanted;
 static double px, py;                /* where the pointer is, in pixels */
 static int held;                     /* buttons held: 1 left, 2 right, 4 middle */
 static double scroll_v, scroll_h;    /* scrolling not yet a whole step */
@@ -138,13 +139,6 @@ static int touch_first, touch_second; /* their slots */
 static double touch_x0, touch_y0, touch_xmm0, touch_ymm0; /* where the first went down */
 static int touch_col, touch_row;     /* the cell its scrolling has reached */
 static double pinch_last;            /* finger distance (mm), or libinput's scale, last reported */
-
-static double now(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
 
 static int extended_screen(void)
 {
@@ -560,7 +554,7 @@ EVENTS static void press(int code, int pressed, int slack)
     held = pressed ? held | mask : held & ~mask;
     struct pointer_event e = { .x = (int)px, .y = (int)py, .button = code, .pressed = pressed };
     if (pressed) {
-        double t = now();
+        double t = base_monotonic();
         int near = abs(e.x - click_x) <= slack && abs(e.y - click_y) <= slack;
         click_count = code == click_button && near && t - click_at < CLICK_S && click_count < 3 ?
                       click_count + 1 : 1;
@@ -826,13 +820,6 @@ static void on_setting(const char *name, const char *value, void *arg)
     }
 }
 
-static int is_pointer(struct libinput_device *d)
-{
-    return libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_POINTER) ||
-           libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_TOUCH) ||
-           libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_TABLET_TOOL);
-}
-
 /* As labwc sets it up: its defaults, and rc.conf's acceleration and touchpad
  * clicks (settings writes the same into labwc's rc.xml): tap to click, and
  * for "pointing" no soft button areas either, so that all of a clickpad
@@ -977,7 +964,6 @@ static void handle(struct libinput_event *ev)
             absolute_area(&ax, &ay, &w, &hgt);
             touch_ppmm = w / w_mm;
         }
-        npointers += sign * is_pointer(d);
         nmice += sign * libinput_device_has_capability(d, LIBINPUT_DEVICE_CAP_POINTER);
         show_cursor();
         hover(); /* the frame, once the pointer that came over has its devices */
@@ -1028,7 +1014,7 @@ static void handle(struct libinput_event *ev)
         double ymm = libinput_event_touch_get_y(t);
         if (raw_direct & POINTER_RAW_TOUCH) {
             /* Suppress palm touches while stylus is in proximity or just left. */
-            if (pen_near || (pen_out_at > 0 && now() - pen_out_at < PALM_GRACE_S)) break;
+            if (pen_near || (pen_out_at > 0 && base_monotonic() - pen_out_at < PALM_GRACE_S)) break;
             raw_touch_event(type == LIBINPUT_EVENT_TOUCH_DOWN ? POINTER_RAW_TOUCH_DOWN : POINTER_RAW_TOUCH_MOVE,
                             slot, tx, ty, xmm, ymm, ax, ay, w, hgt);
             if (slot >= 0 && slot < TOUCHES) touches[slot] = (struct touch){ 1, tx, ty, xmm, ymm };
@@ -1105,7 +1091,7 @@ static void handle(struct libinput_event *ev)
         absolute_area(&ax, &ay, &w, &hgt);
         int in = libinput_event_tablet_tool_get_proximity_state(pen) == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN;
         pen_near = in;
-        if (!in) pen_out_at = now();
+        if (!in) pen_out_at = base_monotonic();
         else pen_out_at = 0;
         /* Cancel any active palm touches when the pen enters proximity. */
         if (in && (raw_direct & POINTER_RAW_TOUCH)) {
@@ -1323,7 +1309,7 @@ void pointer_release(void)
     free(devices);
     devices = NULL;
     ndevices = 0;
-    npointers = nmice = 0;
+    nmice = 0;
     touch_hid = pen_near = 0;
     held = 0;
     scroll_v = scroll_h = 0;
@@ -1429,11 +1415,6 @@ const struct pointer_event *pointer_last(void)
     return &last;
 }
 
-int pointer_present(void)
-{
-    return npointers > 0;
-}
-
 #if defined(CONFIG_WAYLAND) || defined(CONFIG_TTY)
 /* A window's or terminal's pointer (wayland-backend.c, tty-backend.c): events
  * in canvas coordinates become this program's as a device's would; the
@@ -1461,11 +1442,6 @@ void pointer_window_scroll(int source, double v, double h, int axes)
 {
     static int window_device; /* one scrolling device: the seat's pointer */
     scroll_input(source, v, h, axes, &window_device);
-}
-
-void pointer_window_present(int on)
-{
-    npointers = on ? 1 : 0;
 }
 
 void pointer_window_leave(void)

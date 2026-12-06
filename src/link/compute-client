@@ -34,7 +34,7 @@ if [ ! -x "$PKG_BIN" ] && [ -x "$SELF_DIR/locachy-pkg" ]; then
     PKG_BIN="$SELF_DIR/locachy-pkg"
 fi
 
-# The images, envs, jobs and VMs directories are locachy-compute's own (on
+# The images, envs and VMs directories are locachy-compute's own (on
 # compute_storage when set); only the run directory is made here. Traverse
 # only: a VM app's QEMU (uid 1000) reaches its own vm-NAME (0700) without
 # listing the others.

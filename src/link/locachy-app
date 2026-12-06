@@ -222,13 +222,20 @@ vm_read_argv() {
     wait "$_ppid"
 }
 
+# Run a locachy_vm.py CLI subcommand (the one shared VM engine).
+vm_tool() {
+    python3 -I "$(py_helper locachy_vm.py)" "$@"
+}
+
+vm_tool_as_user() {
+    ${vm_drop[@]+"${vm_drop[@]}"} python3 -I "$(py_helper locachy_vm.py)" "$@"
+}
+
 # Send one QMP command to SOCK (greeting -> qmp_capabilities -> COMMAND).
 # Bounded timeout so a stalled or absent monitor never hangs freeze/resume/stop.
 vm_qmp() { # SOCK COMMAND [TIMEOUT_SECONDS]
-    local sock="$1" cmd="$2" timeout="${3:-3}" vm_py
-    [ -S "$sock" ] || return 1
-    vm_py=$(py_helper locachy_vm.py)
-    python3 -I "$vm_py" qmp "$sock" "$cmd" "$timeout"
+    [ -S "$1" ] || return 1
+    vm_tool qmp "$1" "$2" "${3:-3}"
 }
 
 # Build the foreground launcher command for a vm="1" app into vm_cmd.
@@ -454,10 +461,9 @@ vm_app_can() { # NAME KEY r|w PATH
 
 # The format qemu-img reads for an image (raw or qcow2 only), as the VM's uid.
 vm_disk_format() { # NAME KEY PATH
-    local name="$1" key="$2" path="$3" fmt vm_py
-    vm_py=$(py_helper locachy_vm.py)
-    fmt=$(${vm_drop[@]+"${vm_drop[@]}"} python3 -I "$vm_py" disk-format "$path" 2>/dev/null) ||
-        die "$name: $key is not a raw or qcow2 image qemu-img can read: $path"
+    local fmt
+    fmt=$(vm_tool_as_user disk-format "$3" 2>/dev/null) ||
+        die "$1: $2 is not a raw or qcow2 image qemu-img can read: $3"
     printf '%s\n' "$fmt"
 }
 
@@ -479,35 +485,34 @@ vm_state_dir() { # NAME
 # DIR/disk.qcow2: a copy-on-write overlay over the read-only BASE, made once
 # (the base is only ever read). Prints the overlay's path.
 vm_overlay() { # NAME BASE DIR
-    local name="$1" base="$2" dir="$3" overlay="$3/disk.qcow2" vm_py
+    local overlay="$3/disk.qcow2"
     if [ ! -e "$overlay" ]; then
-        vm_py=$(py_helper locachy_vm.py)
-        ${vm_drop[@]+"${vm_drop[@]}"} python3 -I "$vm_py" qcow2-overlay "$base" "$overlay" >/dev/null ||
-            die "$name: cannot create its overlay over $base"
+        vm_tool_as_user qcow2-overlay "$2" "$overlay" >/dev/null ||
+            die "$1: cannot create its overlay over $2"
     fi
     printf '%s\n' "$overlay"
 }
 
 # Helpers of a VM (swtpm, virtiofsd) run as the VM's uid, in its cgroup; they
-# are stopped when the launcher ends, and cgroup.kill covers them on stop.
+# are stopped through locachy_vm.py helpers-stop (SIGTERM -> grace -> SIGKILL),
+# then reaped here, and cgroup.kill covers them on forced stop.
 vm_helper_stop() {
+    [ "${#vm_helpers[@]}" -gt 0 ] || return 0
+    vm_tool helpers-stop --grace 2 "${vm_helpers[@]}" 2>/dev/null || true
     local p
-    for p in ${vm_helpers[@]+"${vm_helpers[@]}"}; do kill -TERM "$p" 2>/dev/null || true; done
-    for p in ${vm_helpers[@]+"${vm_helpers[@]}"}; do wait "$p" 2>/dev/null || true; done
+    for p in "${vm_helpers[@]}"; do wait "$p" 2>/dev/null || true; done
     vm_helpers=()
 }
 
-vm_wait_socket() { # NAME PID PATH: the helper made its socket, or it ended
-    local name="$1" pid="$2" sock="$3" vm_py err
-    vm_py=$(py_helper locachy_vm.py)
-    err=$(python3 -I "$vm_py" wait-socket "$sock" --pid "$pid" --timeout 5 --label "a helper" 2>&1) ||
+vm_start_helper() { # NAME SOCK ERR_MSG ARGV_SUBCMD...
+    local name="$1" sock="$2" err_msg="$3" helper_argv=() err
+    shift 3
+    vm_read_argv helper_argv vm_tool "$@" || die "$name: $err_msg"
+    ${vm_drop[@]+"${vm_drop[@]}"} "${helper_argv[@]}" \
+        </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 {APP_LOCK_FD}>&- {READY_FD}>&- &
+    vm_helpers+=("$!")
+    err=$(vm_tool wait-socket "$sock" --pid "$!" --timeout 5 --label "a helper" 2>&1) ||
         die "$name: ${err#locachy_vm: }"
-}
-
-vm_virtiofsd_bin() {
-    local vm_py
-    vm_py=$(py_helper locachy_vm.py)
-    python3 -I "$vm_py" find-virtiofsd 2>/dev/null
 }
 
 vm_note() {
@@ -534,9 +539,7 @@ vm_winiso_path() { # NAME KIND
 
 # Nothing is on the disk yet (qemu-img map, its backing chain included).
 vm_disk_blank() { # PATH FORMAT
-    local vm_py
-    vm_py=$(py_helper locachy_vm.py)
-    ${vm_drop[@]+"${vm_drop[@]}"} python3 -I "$vm_py" disk-blank "$1" "$2" 2>/dev/null
+    vm_tool_as_user disk-blank "$1" "$2" 2>/dev/null
 }
 
 # DIR/drivers.img: viostor and NetKVM as $WinPEDriver$, which Windows Setup
@@ -696,7 +699,7 @@ vm_custom_build() { # NAME QMP_SOCK WANT_NET
         local uhome
         uhome=$(getent passwd "$APP_UID" | cut -d: -f6 || true)
         [ -n "$uhome" ] && [ -d "$uhome" ] || die "$name: vm_share_home=\"1\" but uid $APP_UID has no home directory"
-        vm_virtiofsd_bin >/dev/null || die "$name: vm_share_home=\"1\" requires virtiofsd"
+        vm_tool find-virtiofsd >/dev/null 2>&1 || die "$name: vm_share_home=\"1\" requires virtiofsd"
         vm_need_vfs=1
         vm_vfs_dir=$uhome
     fi
@@ -709,8 +712,7 @@ vm_custom_build() { # NAME QMP_SOCK WANT_NET
         die "$name: vm_audio=\"1\" needs the sound server (no restricted socket at $PULSE_SOCKETS/native)"
     fi
 
-    local vm_py build_args=()
-    vm_py=$(py_helper locachy_vm.py)
+    local build_args=()
     build_args=(custom-argv --name "$name" --qemu "$qemu" --os "$os" --memory "$mem" --cpus "$cpus"
                 --display "$display" --gpu "$gpu" --disk-path "$disk_path" --disk-fmt "$disk_fmt"
                 --disk-bus "$bus" --qmp-sock "$qmp_sock" --nic "${nic:-virtio}")
@@ -723,7 +725,7 @@ vm_custom_build() { # NAME QMP_SOCK WANT_NET
     [ "$audio" = 1 ] && build_args+=(--audio)
     [ "$vm_need_tpm" = 1 ] && build_args+=(--tpm-sock "$state_dir/swtpm.sock")
     [ "$vm_need_vfs" = 1 ] && build_args+=(--vfs-sock "$state_dir/vfs-home.sock")
-    vm_read_argv vm_cmd ${vm_drop[@]+"${vm_drop[@]}"} python3 -I "$vm_py" "${build_args[@]}" ||
+    vm_read_argv vm_cmd vm_tool_as_user "${build_args[@]}" ||
         die "$name: cannot build QEMU command"
 }
 
@@ -736,12 +738,9 @@ conf_value() {
 # one build/start then uses the same complete snapshot, never per-key rereads.
 # parse and read-rc print KEY NUL VALUE NUL pairs via locachy_config.py.
 config_action() {
-    local action="$1" target="$2" cfg="" base
+    local action="$1" target="$2" cfg
     shift 2
-    for base in "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" "$(dirname "$(readlink -f "$0")")" /usr/local/lib/locachy; do
-        [ -f "$base/locachy_config.py" ] && { cfg="$base/locachy_config.py"; break; }
-    done
-    [ -n "$cfg" ] || die "locachy_config.py is not installed"
+    cfg=$(py_helper locachy_config.py) || return
     case "$action" in
     parse)   python3 -I "$cfg" parse "$target" ;;
     read-rc) python3 -I "$cfg" read-rc "$target" "${1:-$MACHINES_DIR}" ;;
@@ -754,28 +753,9 @@ config_action() {
 # Installed build/rollback/remove are fixed jobs. A job or offline root runs
 # inline below; a queued caller never holds app/config locks while waiting.
 route_app_job() { # KIND NAME [--data]
-    local status=0 cfg
-    cfg=$(py_helper locachy_config.py)
-    python3 -I - "$cfg" "$0" "$@" <<'PY' || status=$?
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("locachy_config", sys.argv[1])
-cfg = importlib.util.module_from_spec(spec); spec.loader.exec_module(cfg)
-try:
-    jobs = cfg.load_helper("locachy_jobs", sys.argv[2])
-except RuntimeError as e:
-    sys.exit(f"locachy-app: {e}")
-try:
-    if jobs.execution_mode() in ("job", "offline"):
-        sys.exit(100)
-    sys.exit(jobs.submit(sys.argv[3], sys.argv[4:]))
-except RuntimeError as e:
-    msg = str(e)
-    if msg.startswith("job service: "):
-        sys.exit(f"locachy-app: {sys.argv[3]}: refused: {msg[len('job service: '):]}")
-    sys.exit(f"locachy-app: {sys.argv[3]}: {e}; not run outside the job queue")
-except OSError as e:
-    sys.exit(f"locachy-app: {sys.argv[3]}: {e}; not run outside the job queue")
-PY
+    local status=0 helper
+    helper=$(py_helper locachy_apps.py) || exit "$?"
+    python3 -I "$helper" route-job "$0" "$@" || status=$?
     [ "$status" = 100 ] && return 0
     exit "$status"
 }
@@ -953,152 +933,9 @@ is_frozen() {
 # stages; rollback compares recorded inodes, so a crash between an exchange
 # and the next state write is never guessed. Start refuses pending state.
 generation_tool() { # build|rollback|recover CBASE
-    python3 -I - "$@" <<'PY'
-import ctypes
-import os
-import shutil
-import sys
-
-op, cbase = sys.argv[1:3]
-state = os.path.join(cbase, "generation.state")
-libc = ctypes.CDLL(None, use_errno=True)
-
-
-def p(name):
-    return os.path.join(cbase, name)
-
-
-def exists(name):
-    return os.path.lexists(p(name))
-
-
-def ino(name):
-    try:
-        return str(os.lstat(p(name)).st_ino)
-    except FileNotFoundError:
-        return "-"
-
-
-def sync_dir(full=False):
-    fd = os.open(cbase, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        if full and libc.syncfs(fd) != 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), cbase)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def write_state(text):
-    tmp = state + ".new"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.write(fd, text.encode())
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, state)
-    sync_dir()
-
-
-def remove(name):
-    path = p(name)
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path)
-    elif os.path.lexists(path):
-        os.unlink(path)
-
-
-def exchange(a, b):
-    if libc.renameat2(-100, os.fsencode(p(a)), -100, os.fsencode(p(b)), 2) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), p(a))
-
-
-def done():
-    os.unlink(state)
-    sync_dir()
-
-
-def finish_build():
-    for part in ("upper", "work", "built"):
-        if exists(part + ".new"):
-            if exists(part):
-                if exists(part + ".old"):
-                    raise RuntimeError(f"{part}: current and old generations both exist")
-                os.rename(p(part), p(part + ".old"))
-            os.rename(p(part + ".new"), p(part))
-    if not all(exists(part) for part in ("upper", "work", "built")):
-        raise RuntimeError("the pending build is incomplete")
-    sync_dir()
-    for part in ("upper", "built"):
-        if exists(part + ".old"):
-            remove(part + ".prev")
-            os.rename(p(part + ".old"), p(part + ".prev"))
-    remove("work.old")
-    sync_dir()
-    done()
-
-
-def finish_rollback(upper, upper_prev, built, built_prev):
-    current = (ino("upper"), ino("upper.prev"))
-    if current == (upper, upper_prev):
-        if upper == "-":
-            os.rename(p("upper.prev"), p("upper"))
-        else:
-            exchange("upper", "upper.prev")
-    elif ino("upper") != upper_prev:
-        raise RuntimeError("upper does not match the pending rollback")
-    current = (ino("built"), ino("built.prev"))
-    if current == (built, built_prev) and current != (built_prev, built):
-        if built != "-" and built_prev != "-":
-            exchange("built", "built.prev")
-        elif built != "-":
-            os.rename(p("built"), p("built.prev"))
-        else:
-            os.rename(p("built.prev"), p("built"))
-    elif current != (built_prev, built):
-        raise RuntimeError("build record does not match the pending rollback")
-    remove("work")
-    os.mkdir(p("work"), 0o700)
-    sync_dir()
-    done()
-
-
-def recover():
-    try:
-        with open(state, encoding="ascii") as f:
-            fields = f.read().split()
-    except FileNotFoundError:
-        return
-    if fields == ["build"]:
-        finish_build()
-    elif len(fields) == 5 and fields[0] == "rollback":
-        finish_rollback(*fields[1:])
-    else:
-        raise RuntimeError("unknown pending generation state")
-
-
-if op == "recover":
-    recover()
-elif op == "build":
-    recover()
-    if not all(exists(part + ".new") for part in ("upper", "work", "built")):
-        raise RuntimeError("the new build is incomplete")
-    sync_dir(full=True)
-    write_state("build\n")
-    finish_build()
-elif op == "rollback":
-    recover()
-    if not os.path.isdir(p("upper.prev")):
-        raise RuntimeError("no previous build")
-    write_state(f"rollback {ino('upper')} {ino('upper.prev')} {ino('built')} {ino('built.prev')}\n")
-    with open(state, encoding="ascii") as f:
-        finish_rollback(*f.read().split()[1:])
-else:
-    raise ValueError("unknown generation operation")
-PY
+    local helper
+    helper=$(py_helper locachy_apps.py) || return
+    python3 -I "$helper" generation "$@"
 }
 
 # cgroup.events accounts for the entire subtree, even with no direct procs.
@@ -1150,72 +987,83 @@ stop_reclaim() {
         rm -f "$APP_RUNTIME/$1/reclaim.pid"
     fi
 }
+# A pause remains recorded until QEMU acknowledges cont, including if its
+# socket disappeared after cgroup thaw. The running fast path can retry it.
+vm_continue() {
+    local qmp_sock="$1" paused_file="$2"
+    [ -e "$paused_file" ] || return 0
+    [ -S "$qmp_sock" ] && vm_qmp "$qmp_sock" cont && rm -f "$paused_file"
+}
+
+app_thaw() {
+    stop_reclaim "$1"
+    printf '0\n' >"$2/cgroup.freeze"
+}
+
+app_transition() { # ACTION NAME [TARGET]: only a stopped app falls through to launch
+    local action="$1" name="$2" target="${3:-}" vm=0 paused_file=
+    if is_vm "$name"; then
+        vm=1
+        paused_file=$(vm_paused_file "$name")
+    elif [ "$action" != start ]; then
+        saved_command "$name"
+    fi
+    if is_running "$name"; then
+        if [ "$action" = start ] && { [ "$vm" = 0 ] || { ! is_frozen "$name" && [ ! -e "$paused_file" ]; }; }; then
+            printf 'locachy-app: %s is already running; window activation is not requested\n' "$name" >&2
+        else
+            if is_frozen "$name" || [ -e "$paused_file" ]; then
+                do_resume "$name"
+            fi
+            [ "$vm" = 1 ] || do_open_running "$name" "$target" "${saved_cmd[@]}"
+        fi
+        exit 0
+    fi
+    [ "$action" != again ] || die "$name is not running"
+}
+
 do_resume() {
-    local name="$1" cg qmp_sock paused_file
+    local name="$1" cg
     cg=$(cg_path "$name")
     is_running "$name" || die "$name is not running"
-    stop_reclaim "$name"
-    printf '0\n' >"$cg/cgroup.freeze"
+    app_thaw "$name" "$cg"
     wait_event "$cg" frozen 0 || die "timed out resuming $name"
     is_running "$name" || die "$name exited while resuming"
     if is_vm "$name"; then
-        qmp_sock=$(vm_qmp_sock "$name")
-        paused_file=$(vm_paused_file "$name")
-        if [ -e "$paused_file" ]; then
-            if [ -S "$qmp_sock" ]; then
-                vm_qmp "$qmp_sock" cont || die "$name: QMP cont failed while resuming"
-            fi
-            rm -f "$paused_file"
-        fi
+        vm_continue "$(vm_qmp_sock "$name")" "$(vm_paused_file "$name")" ||
+            die "$name: QMP cont failed while resuming"
     fi
 }
 
 do_freeze() {
-    local name="$1" cg bytes clipboard=$CLIPBOARD mode qmp_sock paused_file qmp_paused=0
+    local name="$1" cg bytes clipboard=$CLIPBOARD qmp_sock= paused_file= vm=0
     cg=$(cg_path "$name")
     is_running "$name" || die "$name is not running"
     if is_vm "$name"; then
+        vm=1
+        local mode
         mode=$(vm_freeze_mode "$name")
-        if [ "$mode" = none ]; then
-            return 0
-        fi
-        is_frozen "$name" && return 0
-        qmp_sock=$(vm_qmp_sock "$name")
-        paused_file=$(vm_paused_file "$name")
-        # Sync clipboard before pausing vCPUs, then pause QEMU cleanly via QMP
-        # BEFORE freezing the cgroup so guest virtual clocks and virtio queues
-        # halt at a clean boundary and zero host wakeups occur while frozen.
-        if [ -x "$clipboard" ]; then
-            "$clipboard" sync >/dev/null 2>&1 || true
-        fi
-        if [ -S "$qmp_sock" ]; then
-            vm_qmp "$qmp_sock" stop || die "$name: QMP stop failed; not frozen"
-            : >"$paused_file"
-            qmp_paused=1
-        fi
-        # The compositor gates the cgroup through the clipboard handover, as for
-        # containers. Failing that, the VM is resumed rather than frozen unguarded.
-        if [ ! -x "$clipboard" ] || ! "$clipboard" freeze "$cg"; then
-            if [ "$qmp_paused" = 1 ]; then
-                if vm_qmp "$qmp_sock" cont; then
-                    rm -f "$paused_file"
-                else
-                    printf 'locachy-app: %s: QMP cont failed during freeze rollback; VM may remain paused\n' "$name" >&2
-                fi
-            fi
-            die "clipboard handover failed; $name was not frozen"
-        fi
-        is_running "$name" || die "$name exited while freezing"
-        return 0
+        [ "$mode" != none ] || return 0
     fi
     is_frozen "$name" && return 0
-    # The operation runs outside app_NAME, not in process 1. Its pending job
-    # keeps the shared display active until the clipboard owns all bytes.
-    [ -x "$clipboard" ] || die "clipboard service is not installed; $name was not frozen"
-    # The compositor gates this cgroup before capture and keeps it gated
-    # until the kernel reports thaw. No cross-client sync guesswork.
-    "$clipboard" freeze "$cg" || die "clipboard handover failed; $name was not frozen"
+    if [ "$vm" = 1 ]; then
+        qmp_sock=$(vm_qmp_sock "$name")
+        paused_file=$(vm_paused_file "$name")
+        # Sync before QMP pause; the compositor then gates the whole cgroup.
+        [ ! -x "$clipboard" ] || "$clipboard" sync >/dev/null 2>&1 || true
+        [ -S "$qmp_sock" ] && vm_qmp "$qmp_sock" stop || die "$name: QMP stop failed; not frozen"
+        : >"$paused_file"
+    else
+        [ -x "$clipboard" ] || die "clipboard service is not installed; $name was not frozen"
+    fi
+    if [ ! -x "$clipboard" ] || ! "$clipboard" freeze "$cg"; then
+        if [ "$vm" = 1 ] && ! vm_continue "$qmp_sock" "$paused_file"; then
+            printf 'locachy-app: %s: QMP cont failed during freeze rollback; VM may remain paused\n' "$name" >&2
+        fi
+        die "clipboard handover failed; $name was not frozen"
+    fi
     is_running "$name" || die "$name exited while freezing"
+    [ "$vm" = 0 ] || return 0
     bytes=$(bytes_of "$cg/memory.current")
     if [ "$bytes" -gt 0 ] && [ -w "$cg/memory.reclaim" ]; then
         # Its memory out to swap, in the background: frozen it is already, and
@@ -1251,69 +1099,48 @@ request_term() {
 }
 
 do_stop() {
-    local name="$1" cg qmp_sock paused_file
+    local name="$1" cg qmp_sock vm=0
     cg=$(cg_path "$name")
-    stop_reclaim "$name"
     if is_running "$name"; then
         [ -w "$cg/cgroup.kill" ] || die "cgroup.kill is required to stop $name safely"
-        # A frozen PID 1 must run before it can process TERM. cgroup.kill
-        # below also covers frozen descendants and separate sessions.
-        printf '0\n' >"$cg/cgroup.freeze"
-        # Stopping remains possible if the source or clipboard service is
-        # broken; warn rather than keeping an unwanted application alive.
+        # A frozen PID 1 must run before it can process TERM.
+        app_thaw "$name" "$cg"
         if [ -x "$CLIPBOARD" ]; then
             "$CLIPBOARD" sync >/dev/null ||
                 printf 'locachy-app: %s: clipboard was not saved before stopping\n' "$name" >&2
         fi
         if is_vm "$name"; then
+            vm=1
             wait_event "$cg" frozen 0 || true
             qmp_sock=$(vm_qmp_sock "$name")
-            paused_file=$(vm_paused_file "$name")
-            if [ -e "$paused_file" ]; then
-                if [ -S "$qmp_sock" ]; then
-                    if vm_qmp "$qmp_sock" cont; then
-                        rm -f "$paused_file"
-                    else
-                        printf 'locachy-app: %s: QMP cont failed before shutdown\n' "$name" >&2
-                    fi
-                else
-                    rm -f "$paused_file"
+            vm_continue "$qmp_sock" "$(vm_paused_file "$name")" ||
+                printf 'locachy-app: %s: QMP cont failed before shutdown\n' "$name" >&2
+            # Up to eight seconds for the guest to flush disks and shut down.
+            if [ -S "$qmp_sock" ]; then
+                vm_tool qmp-shutdown "$qmp_sock" --wait 8 --timeout 3 2>/dev/null || true
+                wait_event "$cg" populated 0 20 || true
+            fi
+        elif [ -x /usr/local/lib/locachy/labwc-control ] && [ -S "$RUNTIME_DIR/locachy-control.sock" ] &&
+             /usr/local/lib/locachy/labwc-control --close "$name" 2>/dev/null; then
+            wait_event "$cg" populated 0 || true
+        fi
+        if is_running "$name"; then
+            request_term "$name"
+            wait_event "$cg" populated 0 || true
+            # Apps always reap the whole subtree; let a VM that shut down
+            # during TERM finish its own detach rather than running it twice.
+            if [ "$vm" = 0 ] || is_running "$name"; then
+                printf '1\n' >"$cg/cgroup.kill"
+                wait_event "$cg" populated 0 || die "timed out stopping $name after cgroup.kill"
+                if [ "$vm" = 1 ]; then
+                    vm_hook "$name" vm_detach
+                    vm_detach_cmd=("${vm_hook_cmd[@]}")
+                    vm_run_detach "$name" || exit 1
                 fi
             fi
-            # Graceful ACPI power button via QMP so Windows/Linux guests flush
-            # disks and run shutdown hooks (up to ~8 s), then SIGTERM so the
-            # launcher's finally block tears down dm-linear/loop/swtpm cleanly.
-            if [ -S "$qmp_sock" ]; then
-                vm_qmp "$qmp_sock" system_powerdown 2>/dev/null || true
-                wait_event "$cg" populated 0 160 || true
-            fi
-            if is_running "$name"; then
-                request_term "$name"
-                wait_event "$cg" populated 0 60 || true
-            fi
-            if is_running "$name"; then
-                printf '1\n' >"$cg/cgroup.kill"
-                wait_event "$cg" populated 0 || die "timed out stopping $name after cgroup.kill"
-                # The start that would have detached its disk was killed too.
-                vm_hook "$name" vm_detach
-                vm_detach_cmd=("${vm_hook_cmd[@]}")
-                vm_run_detach "$name" || exit 1
-            fi
-        else
-            # Ask open Wayland windows to close cleanly first so browsers flush
-            # cookies and storage to disk before falling back to SIGTERM.
-            if [ -x /usr/local/lib/locachy/labwc-control ] && [ -S "$RUNTIME_DIR/locachy-control.sock" ] &&
-               /usr/local/lib/locachy/labwc-control --close "$name" 2>/dev/null; then
-                wait_event "$cg" populated 0 || true
-            fi
-            if is_running "$name"; then
-                request_term "$name"
-                # Allow up to three seconds for the reaper and launcher to exit.
-                wait_event "$cg" populated 0 || true
-                printf '1\n' >"$cg/cgroup.kill"
-                wait_event "$cg" populated 0 || die "timed out stopping $name after cgroup.kill"
-            fi
         fi
+    else
+        stop_reclaim "$name"
     fi
     rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/tor-mode" "$APP_RUNTIME/$name.ready" \
           "$APP_RUNTIME/$name/vm-paused" "$(vm_qmp_sock "$name")" "$VM_STATE/$name/swtpm.sock" "$VM_STATE/$name/vfs-home.sock"
@@ -1335,11 +1162,6 @@ do_stop() {
 do_open_running() { # NAME TARGET COMMAND...
     local name=$1 target=$2 pid= ticks= kv uid= gid= home=/ nnp=
     shift 2
-    if is_vm "$name"; then
-        # A VM is a single-instance machine: never spawn a second QEMU on its disk.
-        is_frozen "$name" && do_resume "$name"
-        return 0
-    fi
     if [ "$(conf_value "$name" network)" = 1 ] && [ "$(conf_value "$name" tor)" = 1 ]; then
         local tor_mode=system
         [ ! -r "$APP_RUNTIME/$name/tor-mode" ] || IFS= read -r tor_mode <"$APP_RUNTIME/$name/tor-mode" || tor_mode=system
@@ -1634,7 +1456,7 @@ do_list() {
         state=closed; mark=' '
         if is_running "$name"; then
             state=running; mark='*'
-            if is_frozen "$name"; then
+            if is_frozen "$name" || [ -e "$(vm_paused_file "$name")" ]; then
                 state=frozen; mark='~'
             fi
         fi
@@ -1696,6 +1518,33 @@ wait_ready() { # FD PID
     done
     return 1
 }
+
+# Start is serialized until the same readiness handshake completes for each
+# launch kind. The caller retains its own cleanup, status and lock timing.
+launch_ready() { # NAME PID
+    local name="$1" launcher="$2" ready_why= status=0
+    if wait_ready "$READY_FD" "$launcher"; then
+        exec {READY_FD}>&-
+        touch "$APP_RUNTIME/$name.ready" || return 1
+        return 0
+    fi
+    exec {READY_FD}>&-
+    case $ready_why in
+    ended)
+        wait "$launcher" || status=$?
+        printf 'locachy-app: %s ended before it was ready (status %s)\n' "$name" "$status" >&2 ;;
+    line) printf 'locachy-app: %s wrote a malformed readiness line\n' "$name" >&2 ;;
+    *) printf 'locachy-app: %s failed to initialize within six seconds\n' "$name" >&2 ;;
+    esac
+    return 1
+}
+
+leave_failed_launch() {
+    [ ! -w "$1/cgroup.procs" ] || printf '%s\n' "$$" >"$1/cgroup.procs" 2>/dev/null || true
+    printf '1\n' >"$2/cgroup.kill"
+    wait_event "$2" populated 0 || true
+}
+
 
 # Create a private ready FIFO in APP_RUNTIME/NAME and open READY_FD on it.
 open_ready_fifo() { # NAME
@@ -1957,75 +1806,20 @@ remove)
     do_remove "$name" "$@"
     exit 0
     ;;
-again)
-    if is_vm "$name"; then
-        is_running "$name" || die "$name is not running"
-        is_frozen "$name" && do_resume "$name"
-        exit 0
+again|new|open|start)
+    [ "$operation" != new ] || exec >>"$APP_RUNTIME/$name.log" 2>&1
+    app_transition "$operation" "$name" "${1:-}"
+    if [ "$operation" = open ]; then
+        if is_vm "$name"; then
+            set --
+        else
+            set -- "${saved_cmd[@]}" "$1"
+            cmd_from_config=1
+        fi
     fi
-    # Its own command once more, in the running container: asked first by
-    # locachy-bar, since a program that runs more than once starts a second
-    # copy rather than showing its window.
-    saved_command "$name"
-    is_running "$name" || die "$name is not running"
-    is_frozen "$name" && do_resume "$name"
-    do_open_running "$name" "" "${saved_cmd[@]}"
-    exit 0
-    ;;
-new)
-    # A window of it, as the shared display's terminal key asks: its command
-    # once more in it if it runs (a terminal: another one), else it starts.
-    exec >>"$APP_RUNTIME/$name.log" 2>&1
-    if is_vm "$name"; then
-        if is_running "$name"; then
-            is_frozen "$name" && do_resume "$name"
-            exit 0
-        fi
-        operation=start
-    else
-        saved_command "$name"
-        if is_running "$name"; then
-            is_frozen "$name" && do_resume "$name"
-            do_open_running "$name" "" "${saved_cmd[@]}"
-            exit 0
-        fi
-        operation=start
-    fi
-    ;;
-open)
-    # The container's own command with TARGET (a path or URL): run in the
-    # container if it runs (a single-instance program hands it to its
-    # window), else the container starts with it, below.
-    target=$1
-    if is_vm "$name"; then
-        if is_running "$name"; then
-            is_frozen "$name" && do_resume "$name"
-            exit 0
-        fi
-        set --
-        operation=start
-    else
-        saved_command "$name"
-        if is_running "$name"; then
-            is_frozen "$name" && do_resume "$name"
-            do_open_running "$name" "$target" "${saved_cmd[@]}"
-            exit 0
-        fi
-        set -- "${saved_cmd[@]}" "$target"
-        cmd_from_config=1
-        operation=start
-    fi
+    operation=start
     ;;
 esac
-
-if is_running "$name"; then
-    if is_vm "$name" && is_frozen "$name"; then
-        do_resume "$name"
-        exit 0
-    fi
-    printf 'locachy-app: %s is already running; window activation is not requested\n' "$name" >&2
-    exit 0
-fi
 
 # locachy-0 is the compositor's socket for containers (labwc-control): it
 # hides the privileged interfaces; wayland-0 is for host programs only.
@@ -2137,22 +1931,12 @@ if is_vm "$name"; then
         else
             mkdir -p -m 0700 "$tpm_state"
         fi
-        vm_py=$(py_helper locachy_vm.py)
-        vm_read_argv swtpm_argv python3 -I "$vm_py" swtpm-argv --state-dir "$tpm_state" --sock "$vm_sdir/swtpm.sock" ||
-            die "$name: cannot build the swtpm command"
-        ${vm_drop[@]+"${vm_drop[@]}"} "${swtpm_argv[@]}" \
-            </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 {APP_LOCK_FD}>&- {READY_FD}>&- &
-        vm_helpers+=("$!")
-        vm_wait_socket "$name" "$!" "$vm_sdir/swtpm.sock"
+        vm_start_helper "$name" "$vm_sdir/swtpm.sock" "cannot build the swtpm command" \
+            swtpm-argv --state-dir "$tpm_state" --sock "$vm_sdir/swtpm.sock"
     fi
     if [ "$vm_need_vfs" = 1 ]; then
-        vm_py=$(py_helper locachy_vm.py)
-        vm_read_argv vfs_argv python3 -I "$vm_py" virtiofsd-argv --host-dir "$vm_vfs_dir" --sock "$vm_sdir/vfs-home.sock" ||
-            die "$name: virtiofsd is not installed"
-        ${vm_drop[@]+"${vm_drop[@]}"} "${vfs_argv[@]}" \
-            </dev/null >>"$APP_RUNTIME/$name.log" 2>&1 {APP_LOCK_FD}>&- {READY_FD}>&- &
-        vm_helpers+=("$!")
-        vm_wait_socket "$name" "$!" "$vm_sdir/vfs-home.sock"
+        vm_start_helper "$name" "$vm_sdir/vfs-home.sock" "virtiofsd is not installed" \
+            virtiofsd-argv --host-dir "$vm_vfs_dir" --sock "$vm_sdir/vfs-home.sock"
     fi
     "${net_prefix[@]}" unshare --mount --pid --fork --kill-child --propagation slave "${net_args[@]}" bash -euc '
         display=$1; init=$2; ready_fd=$3; host_runtime=$4; state_dir=$5; qmp_sock=$6
@@ -2223,28 +2007,14 @@ if is_vm "$name"; then
         "$want_net" "$vm_run_as_user" "$vm_uid" "$vm_gid" "$vm_uhome" "$vm_sdir" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" \
         "${RC_CONF_MAP[language]:-}" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
     launcher=$!
-    ready_why=
-    if ! wait_ready "$READY_FD" "$launcher"; then
-        exec {READY_FD}>&-
-        case $ready_why in
-        ended)
-            status=0
-            wait "$launcher" || status=$?
-            printf 'locachy-app: %s ended before it was ready (status %s)\n' "$name" "$status" >&2 ;;
-        line) printf 'locachy-app: %s wrote a malformed readiness line\n' "$name" >&2 ;;
-        *) printf 'locachy-app: %s failed to initialize within six seconds\n' "$name" >&2 ;;
-        esac
+    if ! launch_ready "$name" "$launcher"; then
         vm_helper_stop
-        [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
-        printf '1\n' >"$cg/cgroup.kill"
-        wait_event "$cg" populated 0 || true
+        leave_failed_launch "$caller_cg" "$cg"
         vm_run_detach "$name" || true
         rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/vm-paused" "$qmp_sock" \
               "$vm_sdir/swtpm.sock" "$vm_sdir/vfs-home.sock"
         exit 125
     fi
-    exec {READY_FD}>&-
-    touch "$APP_RUNTIME/$name.ready"
     unlock_app
     status=0
     wait "$launcher" || status=$?
@@ -2881,26 +2651,12 @@ launcher=$!
 
 # A bounded readiness handshake serializes start against controls. Once ready,
 # the host caller waits for the real application status without holding a lock.
-ready_why=
-if ! wait_ready "$READY_FD" "$launcher"; then
-    exec {READY_FD}>&-
-    case $ready_why in
-    ended)
-        status=0
-        wait "$launcher" || status=$?
-        printf 'locachy-app: %s ended before it was ready (status %s)\n' "$name" "$status" >&2 ;;
-    line) printf 'locachy-app: %s wrote a malformed readiness line\n' "$name" >&2 ;;
-    *) printf 'locachy-app: %s failed to initialize within six seconds\n' "$name" >&2 ;;
-    esac
-    [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
-    printf '1\n' >"$cg/cgroup.kill"
-    wait_event "$cg" populated 0 || true
+if ! launch_ready "$name" "$launcher"; then
+    leave_failed_launch "$caller_cg" "$cg"
     rm -f "$APP_RUNTIME/$name/tor-mode"
     [ "$want_tor" != 1 ] || is_running "$name" || { "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall"; } || printf 'locachy-app: %s: failed to remove Tor firewall (leaving marker)\n' "$name" >&2
     exit 125
 fi
-exec {READY_FD}>&-
-touch "$APP_RUNTIME/$name.ready"
 start_screencast "$name"
 unlock_app
 status=0

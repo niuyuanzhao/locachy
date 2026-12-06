@@ -20,13 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/input-event-codes.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
+#include "file-io.h"
+#include "wl-client.h"
+#include "wl-output.h"
+#include "wl-xkb.h"
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
 
@@ -52,22 +55,14 @@
 #define KEYS 64               /* keys typed and not read yet */
 #define DATA_FDS 16           /* transfers of the data device polled at once */
 #define SCROLL_PIXELS 15.0    /* finger and continuous scrolling per wheel step (pointer.c's) */
-#define KEYMAP_MAX (1 << 20)
 #define CLOSE_AGAIN_S 3.0     /* a second close this soon after an unanswered K_CLOSE ends the program */
 
 /* A close request becomes K_CLOSE; the program answers by leaving, or by
  * key_close_kept() when it stays open on purpose. */
 enum { CLOSE_NONE, CLOSE_QUEUED, CLOSE_READ };
 
-static double monotonic(void);
 
-struct buffer {
-    struct wl_buffer *buffer;
-    uint32_t *pixels;
-    size_t size;
-    int width, height, busy;
-    int dirty_x0, dirty_y0, dirty_x1, dirty_y1;
-};
+struct buffer_damage { int x0, y0, x1, y1; };
 
 struct key {
     struct key_queued q; /* first: keys_purge_repeats */
@@ -97,14 +92,11 @@ static struct {
     struct wp_viewport *viewport;
     struct wp_fractional_scale_v1 *scale_object;
     struct wl_callback *frame;
-    struct buffer buffers[2];
+    struct wl_shm_buf buffers[2];
+    struct buffer_damage damage[2];
 
-    struct wl_keyboard *keyboard;
-    struct wl_pointer *pointer;
-    struct wl_touch *touch;
-    struct xkb_context *xkb;
-    struct xkb_keymap *keymap;
-    struct xkb_state *state;
+    struct wl_seat_devices devices;
+    struct wl_xkb_state xkb;
     struct xkb_compose_table *compose_table;
     struct xkb_compose_state *compose;
     int mods, use_key_mods, keyboard_focused, repeat_fd, repeat_rate, repeat_delay;
@@ -112,10 +104,8 @@ static struct {
     uint32_t repeat_code, keyboard_serial, button_serial, press_serial, enter_serial;
     int theme_fd, theme_dirty;  /* rc.conf replaced or edited; request a new picture */
 
-    struct wl_cursor_theme *cursor_theme;
-    int cursor_size, cursor_shape;
-    struct wl_surface *cursor_surface;
-    struct wp_viewport *cursor_viewport;
+    struct wl_cursor_state cursor;
+    int cursor_shape;
 
     int (*resize)(int width, int height, double scale);
     void (*on_frame)(void);
@@ -124,7 +114,8 @@ static struct {
     double close_read_at;     /* when the program read the last K_CLOSE */
     int pending_w, pending_h, bounds_w, bounds_h, logical_w, logical_h, pixel_w, pixel_h;
     int integer_scale, buffer_scale_set;
-    double fractional_scale, scale;
+    uint32_t fractional_scale120;
+    double scale;
     unsigned events;          /* what a caller would see changed: keys, pointer, size, close */
 
     int last_axis_source, active_axes;
@@ -170,7 +161,7 @@ int wl_backend_next_key(void)
     w.use_key_mods = 1;
     if (last_key.q.key == K_CLOSE) {
         w.close_state = CLOSE_READ;
-        w.close_read_at = monotonic();
+        w.close_read_at = base_monotonic();
     }
     return last_key.q.key;
 }
@@ -226,19 +217,19 @@ static void put_key(int key, const char *text, xkb_keysym_t sym, uint32_t code, 
  * wl_keyboard.modifiers owns it for local text and actions. */
 static void raw_key(uint32_t code, xkb_keysym_t sym, uint32_t state, int local)
 {
-    int caps = xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0;
-    int num = xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_NUM, XKB_STATE_MODS_LOCKED) > 0;
+    int caps = xkb_state_mod_name_is_active(w.xkb.st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0;
+    int num = xkb_state_mod_name_is_active(w.xkb.st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_LOCKED) > 0;
     uint32_t locks = (caps ? 1u : 0u) | (num ? 2u : 0u);
     uint32_t mods = (caps ? KEYS_CAPS : 0u) | (num ? KEYS_NUM : 0u) |
-                    (xkb_state_mod_name_is_active(w.state, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0 ?
+                    (xkb_state_mod_name_is_active(w.xkb.st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0 ?
                      (uint32_t)KEYS_ALTGR : 0u);
     base_raw_emit(BASE_RAW_WAYLAND_DEVICE, code, sym, mods, locks, state, local);
 }
 
 static void key_pressed(uint32_t code, int is_repeat)
 {
-    if (!w.state || (base_raw_exclusive && base_raw_exclusive())) return;
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(w.state, code + 8);
+    if (!w.xkb.st || (base_raw_exclusive && base_raw_exclusive())) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(w.xkb.st, code + 8);
     if (sym == XKB_KEY_NoSymbol) return;
     int bare = !(w.mods & (KEYS_CTRL | KEYS_ALT | KEYS_META));
     int key = keys_sym_to_key(sym, (int)code, w.mods); /* as keys.c's evdev keys and the terminal's */
@@ -263,7 +254,7 @@ static void key_pressed(uint32_t code, int is_repeat)
             break;
         }
     }
-    if (!text[0]) xkb_state_key_get_utf8(w.state, code + 8, text, sizeof text);
+    if (!text[0]) xkb_state_key_get_utf8(w.xkb.st, code + 8, text, sizeof text);
     unsigned char first = (unsigned char)text[0];
     if (first >= 0x20 && first < 0x7F && text[1] == '\0') {
         put_key(first, text, sym, code, is_repeat);
@@ -283,29 +274,10 @@ static void stop_repeat(void)
 static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size)
 {
     (void)data; (void)kb;
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0 || size > KEYMAP_MAX) {
-        close(fd);
-        return;
-    }
-    char *text = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (text == MAP_FAILED) return;
-    struct xkb_keymap *keymap = xkb_keymap_new_from_buffer(w.xkb, text, strnlen(text, size),
-                                                            XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    munmap(text, size);
-    if (!keymap) {
+    if (wl_xkb_keymap(&w.xkb, format, fd, size) < 0) {
         say("window: the compositor's keymap cannot be compiled; keys stay as they were");
         return;
     }
-    struct xkb_state *state = xkb_state_new(keymap);
-    if (!state) {
-        xkb_keymap_unref(keymap);
-        return;
-    }
-    xkb_state_unref(w.state);
-    xkb_keymap_unref(w.keymap);
-    w.keymap = keymap;
-    w.state = state;
     w.mods = 0;
     if (base_raw_cancel) base_raw_cancel();
     stop_repeat();
@@ -342,8 +314,8 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
 {
     (void)data; (void)kb; (void)time;
     w.keyboard_serial = serial;
-    if (base_raw_emit && w.state) {
-        xkb_keysym_t sym = xkb_state_key_get_one_sym(w.state, code + 8);
+    if (base_raw_emit && w.xkb.st) {
+        xkb_keysym_t sym = xkb_state_key_get_one_sym(w.xkb.st, code + 8);
         int down = pressed == WL_KEYBOARD_KEY_STATE_PRESSED;
         int local = 0;
         if (down && !(base_raw_exclusive && base_raw_exclusive())) {
@@ -363,7 +335,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         return;
     }
     key_pressed(code, 0);
-    if (w.keymap && w.repeat_rate > 0 && xkb_keymap_key_repeats(w.keymap, code + 8) && w.repeat_fd >= 0) {
+    if (w.xkb.map && w.repeat_rate > 0 && xkb_keymap_key_repeats(w.xkb.map, code + 8) && w.repeat_fd >= 0) {
         long interval = 1000000000L / w.repeat_rate;
         struct itimerspec t = {
             .it_value = { w.repeat_delay / 1000, (long)(w.repeat_delay % 1000) * 1000000L },
@@ -381,13 +353,8 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t seri
     (void)data; (void)kb;
     if (klen == 0) wl_backend_live_modifiers();
     if (w.keyboard_focused) w.keyboard_serial = serial;
-    if (!w.state) return;
-    xkb_state_update_mask(w.state, depressed, latched, locked, 0, 0, group);
-    w.mods = 0;
-    if (xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) w.mods |= KEYS_SHIFT;
-    if (xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) w.mods |= KEYS_CTRL;
-    if (xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) w.mods |= KEYS_ALT;
-    if (xkb_state_mod_name_is_active(w.state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) w.mods |= KEYS_META;
+    wl_xkb_modifiers(&w.xkb, depressed, latched, locked, group);
+    w.mods = wl_xkb_effective_mods(w.xkb.st);
 }
 
 static void keyboard_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay)
@@ -424,53 +391,12 @@ static int picture_y(wl_fixed_t y)
  * cursor themes come in integer sizes). */
 static void show_cursor(void)
 {
-    if (!w.pointer || !w.enter_serial) return;
-    if (w.cursor_shape == CURSOR_NONE) {
-        wl_pointer_set_cursor(w.pointer, w.enter_serial, NULL, 0, 0);
-        return;
-    }
-    int s = (int)ceil(w.scale > 0 ? w.scale : 1.0);
-    if (s < 1) s = 1;
-    if (s > 4) s = 4;
-    const char *size_text = getenv("XCURSOR_SIZE");
-    int base_size = size_text && atoi(size_text) > 0 && atoi(size_text) <= 128 ? atoi(size_text) : 24;
-    int size = base_size * s;
-    if (!w.cursor_theme || w.cursor_size != size) {
-        if (w.cursor_theme) wl_cursor_theme_destroy(w.cursor_theme);
-        w.cursor_theme = wl_cursor_theme_load(getenv("XCURSOR_THEME"), size, w.shm);
-        w.cursor_size = size;
-    }
-    if (!w.cursor_theme) return;
-    const char *const text_names[] = { "xterm", "text", NULL }, *const arrow_names[] = { "left_ptr", "default", NULL };
-    const char *const *names = w.cursor_shape == CURSOR_TEXT ? text_names : arrow_names;
-    struct wl_cursor *cursor = NULL;
-    for (int i = 0; names[i] && !cursor; i++) cursor = wl_cursor_theme_get_cursor(w.cursor_theme, names[i]);
-    if (!cursor || cursor->image_count == 0) return;
-    struct wl_cursor_image *image = cursor->images[0];
-    if (!image->width || !image->height) return;
-    struct wl_buffer *buffer = wl_cursor_image_get_buffer(image);
-    if (!buffer) return;
-    if (!w.cursor_surface) w.cursor_surface = wl_compositor_create_surface(w.compositor);
-    if (!w.cursor_surface) return;
-    if (w.viewporter && !w.cursor_viewport)
-        w.cursor_viewport = wp_viewporter_get_viewport(w.viewporter, w.cursor_surface);
-    int d = 1, x, y;
-    if (w.cursor_viewport) {
-        wp_viewport_set_destination(w.cursor_viewport, base_size, base_size);
-        x = (int)((uint64_t)image->hotspot_x * base_size / image->width);
-        y = (int)((uint64_t)image->hotspot_y * base_size / image->height);
-    } else {
-        /* A theme's actual image need not be a multiple of its nominal scale. */
-        d = s;
-        while (image->width % d || image->height % d) d--;
-        x = (int)(image->hotspot_x / d);
-        y = (int)(image->hotspot_y / d);
-    }
-    wl_surface_set_buffer_scale(w.cursor_surface, d);
-    wl_surface_attach(w.cursor_surface, buffer, 0, 0);
-    wl_surface_damage_buffer(w.cursor_surface, 0, 0, (int32_t)image->width, (int32_t)image->height);
-    wl_surface_commit(w.cursor_surface);
-    wl_pointer_set_cursor(w.pointer, w.enter_serial, w.cursor_surface, x, y);
+    if (!w.enter_serial) return;
+    static const char *const text_names[] = { "xterm", "text", NULL };
+    static const char *const arrow_names[] = { "left_ptr", "default", NULL };
+    const char *const *names = w.cursor_shape == CURSOR_NONE ? NULL :
+                              w.cursor_shape == CURSOR_TEXT ? text_names : arrow_names;
+    wl_cursor_apply(&w.cursor, w.shm, w.devices.pointer, w.enter_serial, (uint32_t)lround(w.scale * 120), names);
 }
 
 void wl_backend_cursor(int shape)
@@ -642,11 +568,16 @@ static void touch_frame(void *data, struct wl_touch *t)
     (void)data; (void)t;
 }
 
+static void touch_unfocus(void)
+{
+    pointer_window_touch_cancel();
+    w.events++;
+}
+
 static void touch_cancel(void *data, struct wl_touch *t)
 {
     (void)data; (void)t;
-    pointer_window_touch_cancel();
-    w.events++;
+    touch_unfocus();
 }
 
 static void touch_shape(void *data, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor)
@@ -664,46 +595,6 @@ static const struct wl_touch_listener touch_listener = {
     .cancel = touch_cancel, .shape = touch_shape, .orientation = touch_orientation,
 };
 
-static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
-{
-    (void)data;
-    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !w.keyboard) {
-        w.keyboard = wl_seat_get_keyboard(seat);
-        wl_keyboard_add_listener(w.keyboard, &keyboard_listener, NULL);
-    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w.keyboard) {
-        keyboard_unfocus();
-        wl_keyboard_release(w.keyboard);
-        w.keyboard = NULL;
-    }
-    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !w.pointer) {
-        w.pointer = wl_seat_get_pointer(seat);
-        wl_pointer_add_listener(w.pointer, &pointer_listener, NULL);
-    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && w.pointer) {
-        pointer_unfocus();
-        wl_pointer_release(w.pointer);
-        w.pointer = NULL;
-    }
-    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !w.touch) {
-        w.touch = wl_seat_get_touch(seat);
-        wl_touch_add_listener(w.touch, &touch_listener, NULL);
-    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && w.touch) {
-        touch_cancel(NULL, w.touch);
-        if (wl_touch_get_version(w.touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(w.touch);
-        else wl_touch_destroy(w.touch);
-        w.touch = NULL;
-    }
-    pointer_window_present(w.pointer || w.touch);
-}
-
-static void seat_name(void *data, struct wl_seat *seat, const char *name)
-{
-    (void)data; (void)seat; (void)name;
-}
-
-static const struct wl_seat_listener seat_listener = {
-    .capabilities = seat_capabilities,
-    .name = seat_name,
-};
 
 /* ---- the window and its size ---- */
 
@@ -719,24 +610,25 @@ static void apply_size(void)
     int first_h = w.bounds_h > 0 && w.bounds_h < def_h ? w.bounds_h : def_h;
     int lw = w.pending_w > 0 ? w.pending_w : w.logical_w > 0 ? w.logical_w : first_w;
     int lh = w.pending_h > 0 ? w.pending_h : w.logical_h > 0 ? w.logical_h : first_h;
-    double s = w.viewport && w.fractional_scale > 0 ? w.fractional_scale : w.integer_scale;
-    if (s < 0.5 || s > 8) s = 1.0;
-    double pw = floor(lw * s + 0.5), ph = floor(lh * s + 0.5);
+    uint32_t scale120 = w.viewport && w.fractional_scale120 ? w.fractional_scale120 : (uint32_t)w.integer_scale * 120;
+    if (scale120 < 60 || scale120 > 960) scale120 = 120;
+    double s = scale120 / 120.0;
+    int pw = wl_scale_pixels(lw, scale120), ph = wl_scale_pixels(lh, scale120);
     if (pw < 1) pw = 1;
     if (ph < 1) ph = 1;
     if (pw > MAX_SIDE) pw = MAX_SIDE;
     if (ph > MAX_SIDE) ph = MAX_SIDE;
-    if ((int)pw == w.pixel_w && (int)ph == w.pixel_h && s == w.scale && lw == w.logical_w && lh == w.logical_h) {
+    if (pw == w.pixel_w && ph == w.pixel_h && s == w.scale && lw == w.logical_w && lh == w.logical_h) {
         return;
     }
-    if (w.resize && w.resize((int)pw, (int)ph, s) < 0) {
-        say("window: no picture of %dx%d pixels; the window keeps its size", (int)pw, (int)ph);
+    if (w.resize && w.resize(pw, ph, s) < 0) {
+        say("window: no picture of %dx%d pixels; the window keeps its size", pw, ph);
         return;
     }
     w.logical_w = lw;
     w.logical_h = lh;
-    w.pixel_w = (int)pw;
-    w.pixel_h = (int)ph;
+    w.pixel_w = pw;
+    w.pixel_h = ph;
     if (w.scale != s) {
         w.scale = s;
         show_cursor();
@@ -760,7 +652,7 @@ static void toplevel_close(void *data, struct xdg_toplevel *toplevel)
 {
     (void)data; (void)toplevel;
     if (w.close_state == CLOSE_QUEUED) return;
-    if (w.close_state == CLOSE_READ && monotonic() - w.close_read_at < CLOSE_AGAIN_S) {
+    if (w.close_state == CLOSE_READ && base_monotonic() - w.close_read_at < CLOSE_AGAIN_S) {
         w.closed = 1;
         w.events++;
         return;
@@ -842,7 +734,7 @@ static const struct xdg_wm_base_listener wm_listener = { .ping = wm_ping };
 static void preferred_scale(void *data, struct wp_fractional_scale_v1 *object, uint32_t scale)
 {
     (void)data; (void)object;
-    w.fractional_scale = scale / 120.0;
+    w.fractional_scale120 = scale;
     if (w.configured) apply_size();
 }
 
@@ -883,7 +775,7 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     (void)data;
     if (strcmp(interface, wl_compositor_interface.name) == 0 && !w.compositor && version >= 4) {
         w.compositor_version = version < 6 ? version : 6;
-        w.compositor = wl_registry_bind(registry, name, &wl_compositor_interface, w.compositor_version);
+        w.cursor.compositor = w.compositor = wl_registry_bind(registry, name, &wl_compositor_interface, w.compositor_version);
     } else if (strcmp(interface, wl_shm_interface.name) == 0 && !w.shm) {
         w.shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0 && !w.wm_base) {
@@ -896,10 +788,15 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     } else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) == 0 && !w.decorations) {
         w.decorations = wl_registry_bind(registry, name, &zxdg_decoration_manager_v1_interface, 1);
     } else if (strcmp(interface, wp_viewporter_interface.name) == 0 && !w.viewporter) {
-        w.viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
+        w.cursor.viewporter = w.viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
     } else if (strcmp(interface, wl_seat_interface.name) == 0 && !w.seat) {
         w.seat = wl_registry_bind(registry, name, &wl_seat_interface, version < 8 ? version : 8);
-        wl_seat_add_listener(w.seat, &seat_listener, NULL);
+        w.devices = (struct wl_seat_devices){
+            .pointer_listener = &pointer_listener, .on_pointer_lost = pointer_unfocus,
+            .keyboard_listener = &keyboard_listener, .on_keyboard_lost = keyboard_unfocus,
+            .touch_listener = &touch_listener, .on_touch_lost = touch_unfocus,
+        };
+        wl_seat_devices_attach(&w.devices, w.seat);
     }
     wl_data_global(registry, name, interface, version);
 }
@@ -916,67 +813,10 @@ static const struct wl_registry_listener registry_listener = {
 
 /* ---- buffers and frames ---- */
 
-static void buffer_release(void *data, struct wl_buffer *buffer)
+static void buffer_available(void)
 {
-    (void)buffer;
-    struct buffer *b = data;
-    b->busy = 0;
     if (w.held && !w.frame) w.frame_due = 1;
 }
-
-static const struct wl_buffer_listener buffer_listener = { .release = buffer_release };
-
-static void buffer_free(struct buffer *b)
-{
-    if (b->buffer) wl_buffer_destroy(b->buffer);
-    if (b->pixels) munmap(b->pixels, b->size);
-    memset(b, 0, sizeof *b);
-}
-
-static int buffer_make(struct buffer *b, int width, int height)
-{
-    if (b->buffer && b->width == width && b->height == height) return 0;
-    buffer_free(b);
-    size_t stride = (size_t)width * 4, size = stride * (size_t)height;
-    int fd = memfd_create("locachy-window", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (fd < 0) return -1;
-    if (ftruncate(fd, (off_t)size) < 0) {
-        close(fd);
-        return -1;
-    }
-    /* The compositor maps it too: it cannot shrink under either side. */
-    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL);
-    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        close(fd);
-        return -1;
-    }
-    struct wl_shm_pool *pool = wl_shm_create_pool(w.shm, fd, (int32_t)size);
-    close(fd);
-    b->buffer = wl_shm_pool_create_buffer(pool, 0, width, height, (int32_t)stride, WL_SHM_FORMAT_XRGB8888);
-    wl_shm_pool_destroy(pool);
-    b->pixels = map;
-    b->size = size;
-    b->width = width;
-    b->height = height;
-    b->busy = 0;
-    b->dirty_x0 = 0;
-    b->dirty_y0 = 0;
-    b->dirty_x1 = width;
-    b->dirty_y1 = height;
-    wl_buffer_add_listener(b->buffer, &buffer_listener, b);
-    return 0;
-}
-
-static void frame_done(void *data, struct wl_callback *callback, uint32_t time)
-{
-    (void)data; (void)time;
-    wl_callback_destroy(callback);
-    w.frame = NULL;
-    if (w.held) w.frame_due = 1;
-}
-
-static const struct wl_callback_listener frame_listener = { .done = frame_done };
 
 /* The launcher's readiness pipe: the window shows its first picture. */
 static void tell_ready(void)
@@ -997,25 +837,28 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
     if (!w.display || !w.surface || w.closed || !pixels || pw < 1 || ph < 1 || pw > MAX_SIDE || ph > MAX_SIDE) {
         return -1;
     }
-    if (w.frame) {
+    static struct wl_shm_frame_pace pace = { .pending = &w.frame, .ready = buffer_available };
+    const struct wl_shm_frame_spec spec = {
+        .shm = w.shm, .surface = w.surface, .viewport = w.viewport, .pool = w.buffers, .pool_count = 2,
+        .logical_w = w.logical_w, .logical_h = w.logical_h, .w = pw, .h = ph,
+        .format = WL_SHM_FORMAT_XRGB8888, .flags = WL_SHM_FRAME_THROTTLE, .label = "locachy-window",
+    };
+    struct wl_shm_frame frame;
+    int acquired = wl_shm_frame_begin(&frame, &spec, &pace);
+    if (acquired > 0) {
         w.held = 1;
         return 1;
     }
-    struct buffer *b = NULL;
-    for (int i = 0; i < 2 && !b; i++) {
-        if (!w.buffers[i].busy && w.buffers[i].width == pw && w.buffers[i].height == ph) b = &w.buffers[i];
-    }
-    for (int i = 0; i < 2 && !b; i++) {
-        if (!w.buffers[i].busy) b = &w.buffers[i];
-    }
-    if (!b) {
-        w.held = 1;
-        return 1;
-    }
-    if (buffer_make(b, pw, ph) < 0) {
+    if (acquired < 0) {
         say("window: no %dx%d buffer: %s", pw, ph, strerror(errno));
         return -1;
     }
+    struct wl_shm_buf *b = frame.slot;
+    int i = (int)(b - w.buffers);
+    struct buffer_damage *dirty = &w.damage[i], *other_dirty = &w.damage[1 - i];
+    /* A newly allocated slot has no hook yet and needs the whole picture. */
+    if (!b->on_release) *dirty = (struct buffer_damage){ 0, 0, pw, ph };
+    b->on_release = buffer_available;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > pw) x1 = pw;
@@ -1025,60 +868,48 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
         x1 = pw;
         y1 = ph;
     }
-    struct buffer *other = (b == &w.buffers[0]) ? &w.buffers[1] : &w.buffers[0];
-    if (other->buffer && other->width == pw && other->height == ph) {
-        if (other->dirty_x0 < other->dirty_x1 && other->dirty_y0 < other->dirty_y1) {
-            if (x0 < other->dirty_x0) other->dirty_x0 = x0;
-            if (y0 < other->dirty_y0) other->dirty_y0 = y0;
-            if (x1 > other->dirty_x1) other->dirty_x1 = x1;
-            if (y1 > other->dirty_y1) other->dirty_y1 = y1;
+    struct wl_shm_buf *other = &w.buffers[1 - i];
+    if (other->buf && other->w == pw && other->h == ph) {
+        if (other_dirty->x0 < other_dirty->x1 && other_dirty->y0 < other_dirty->y1) {
+            if (x0 < other_dirty->x0) other_dirty->x0 = x0;
+            if (y0 < other_dirty->y0) other_dirty->y0 = y0;
+            if (x1 > other_dirty->x1) other_dirty->x1 = x1;
+            if (y1 > other_dirty->y1) other_dirty->y1 = y1;
         } else {
-            other->dirty_x0 = x0;
-            other->dirty_y0 = y0;
-            other->dirty_x1 = x1;
-            other->dirty_y1 = y1;
+            *other_dirty = (struct buffer_damage){ x0, y0, x1, y1 };
         }
-    } else if (other->buffer) {
+    } else if (other->buf) {
         /* Another size now: its picture is copied in full if it is shown again at its own size. */
-        other->dirty_x0 = other->dirty_y0 = 0;
-        other->dirty_x1 = other->width;
-        other->dirty_y1 = other->height;
+        *other_dirty = (struct buffer_damage){ 0, 0, other->w, other->h };
     }
     int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
-    if (b->dirty_x0 < b->dirty_x1 && b->dirty_y0 < b->dirty_y1) {
-        if (b->dirty_x0 < cx0) cx0 = b->dirty_x0;
-        if (b->dirty_y0 < cy0) cy0 = b->dirty_y0;
-        if (b->dirty_x1 > cx1) cx1 = b->dirty_x1;
-        if (b->dirty_y1 > cy1) cy1 = b->dirty_y1;
+    if (dirty->x0 < dirty->x1 && dirty->y0 < dirty->y1) {
+        if (dirty->x0 < cx0) cx0 = dirty->x0;
+        if (dirty->y0 < cy0) cy0 = dirty->y0;
+        if (dirty->x1 > cx1) cx1 = dirty->x1;
+        if (dirty->y1 > cy1) cy1 = dirty->y1;
     }
     if (cx0 < 0) cx0 = 0;
     if (cy0 < 0) cy0 = 0;
     if (cx1 > pw) cx1 = pw;
     if (cy1 > ph) cy1 = ph;
     if (cx0 == 0 && cx1 == pw) {
-        memcpy(b->pixels + (size_t)cy0 * (size_t)pw,
+        memcpy(b->px + (size_t)cy0 * (size_t)pw,
                pixels + (size_t)cy0 * (size_t)pw,
                (size_t)(cy1 - cy0) * (size_t)pw * 4);
     } else {
         size_t row_bytes = (size_t)(cx1 - cx0) * 4;
         for (int y = cy0; y < cy1; y++) {
             size_t off = (size_t)y * (size_t)pw + (size_t)cx0;
-            memcpy(b->pixels + off, pixels + off, row_bytes);
+            memcpy(b->px + off, pixels + off, row_bytes);
         }
     }
-    b->dirty_x0 = b->dirty_y0 = b->dirty_x1 = b->dirty_y1 = 0;
-    b->busy = 1;
-    wl_surface_attach(w.surface, b->buffer, 0, 0);
-    if (w.viewport) {
-        wp_viewport_set_destination(w.viewport, w.logical_w, w.logical_h);
-    } else if (w.buffer_scale_set != w.integer_scale) {
+    *dirty = (struct buffer_damage){0};
+    if (!w.viewport && w.buffer_scale_set != w.integer_scale) {
         wl_surface_set_buffer_scale(w.surface, w.integer_scale);
         w.buffer_scale_set = w.integer_scale;
     }
-    wl_surface_damage_buffer(w.surface, x0, y0, x1 - x0, y1 - y0);
-    w.frame = wl_surface_frame(w.surface);
-    wl_callback_add_listener(w.frame, &frame_listener, NULL);
-    wl_surface_commit(w.surface);
+    wl_shm_frame_end(&frame, (int[]){ x0, y0, x1 - x0, y1 - y0 });
     w.held = 0;
     wl_display_flush(w.display);
     if (!w.ready_told) {
@@ -1090,22 +921,15 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
 
 /* ---- opening, waiting, closing ---- */
 
-static double monotonic(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
-
 static void open_compose(void)
 {
     const char *locale = getenv("LC_ALL");
     if (!locale || !*locale) locale = getenv("LC_CTYPE");
     if (!locale || !*locale) locale = getenv("LANG");
     if (!locale || !*locale) locale = "C";
-    w.compose_table = xkb_compose_table_new_from_locale(w.xkb, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    w.compose_table = xkb_compose_table_new_from_locale(w.xkb.ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
     if (!w.compose_table && strcmp(locale, "C") != 0) {
-        w.compose_table = xkb_compose_table_new_from_locale(w.xkb, "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
+        w.compose_table = xkb_compose_table_new_from_locale(w.xkb.ctx, "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
     }
     if (w.compose_table) w.compose = xkb_compose_state_new(w.compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
 }
@@ -1134,10 +958,10 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
     }
     w.resize = resize;
     w.on_frame = frame;
-    w.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    w.xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     w.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     w.display = wl_display_connect(NULL);
-    if (!w.xkb || w.repeat_fd < 0 || !w.display) {
+    if (!w.xkb.ctx || w.repeat_fd < 0 || !w.display) {
         wl_backend_close();
         return -1;
     }
@@ -1196,21 +1020,16 @@ int wl_backend_open(int (*resize)(int width, int height, double scale), void (*f
     }
     if (w.seat) wl_data_init(w.display, w.seat, w.surface);
     wl_surface_commit(w.surface); /* no buffer: asks for the first configure */
-    double deadline = monotonic() + 10.0;
+    double deadline = base_monotonic() + 10.0;
     while (!w.configured && !w.closed) {
-        int left = (int)((deadline - monotonic()) * 1000);
+        int left = (int)((deadline - base_monotonic()) * 1000);
         if (left <= 0) break;
-        while (wl_display_prepare_read(w.display) != 0) {
-            if (wl_display_dispatch_pending(w.display) < 0) break;
-        }
-        wl_display_flush(w.display);
-        struct pollfd p = { .fd = wl_display_get_fd(w.display), .events = POLLIN };
-        int r = poll(&p, 1, left);
-        if (r > 0) {
-            if (wl_display_read_events(w.display) < 0) break;
-        } else {
-            wl_display_cancel_read(w.display);
-            if (r < 0 && errno != EINTR) break;
+        struct pollfd p;
+        int prepared = wl_poll_prepare(w.display, &p);
+        if (prepared < 0) break;
+        if (!prepared) {
+            int r = poll(&p, 1, left);
+            if (wl_poll_finish(w.display, p.revents, r) < 0 && !(r < 0 && errno == EINTR)) break;
         }
         if (wl_display_dispatch_pending(w.display) < 0) break;
     }
@@ -1233,25 +1052,18 @@ int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         if (w.on_frame) w.on_frame();
     }
     unsigned before = w.events;
-    while (wl_display_prepare_read(w.display) != 0) {
-        if (wl_display_dispatch_pending(w.display) < 0) return -1;
-    }
-    if (w.events != before || w.closed) {
-        wl_display_cancel_read(w.display);
-        return w.closed ? -1 : 1;
-    }
-    short out = 0;
-    if (wl_display_flush(w.display) < 0) {
-        if (errno != EAGAIN) {
-            wl_display_cancel_read(w.display);
-            return -1;
-        }
-        out = POLLOUT;
-    }
     enum { DISPLAY, REPEAT, TOUCH, THEME, EXTRA };
     struct pollfd p[EXTRA + 64 + DATA_FDS];
+    int prepared;
+    while ((prepared = wl_poll_prepare(w.display, &p[DISPLAY])) > 0) {
+        if (wl_display_dispatch_pending(w.display) < 0) return -1;
+    }
+    if (prepared < 0) return -1;
+    if (w.events != before || w.closed) {
+        wl_poll_finish(w.display, 0, 0);
+        return w.closed ? -1 : 1;
+    }
     p[THEME] = (struct pollfd){ .fd = w.theme_fd, .events = POLLIN };
-    p[DISPLAY] = (struct pollfd){ .fd = wl_display_get_fd(w.display), .events = POLLIN | out };
     p[REPEAT] = (struct pollfd){ .fd = w.repeat_fd, .events = POLLIN };
     p[TOUCH] = (struct pollfd){ .fd = pointer_window_touch_fd(), .events = POLLIN };
     for (size_t i = 0; i < count; i++) {
@@ -1267,26 +1079,14 @@ int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         shortened = 1;
     }
     int r = poll(p, (nfds_t)(EXTRA + count + (size_t)ndata), timeout);
-    if (r < 0) {
-        int error = errno;
-        wl_display_cancel_read(w.display);
-        if (error == EINTR) {
-            errno = EINTR;
-            return 2;
-        }
-        return -1;
-    }
-    if (p[DISPLAY].revents & (POLLIN | POLLERR | POLLHUP)) {
-        if (wl_display_read_events(w.display) < 0) return -1;
-    } else {
-        wl_display_cancel_read(w.display);
-    }
+    if (wl_poll_finish(w.display, p[DISPLAY].revents, r) < 0)
+        return r < 0 && errno == EINTR ? 2 : -1;
     if (wl_display_dispatch_pending(w.display) < 0) return -1;
     if (p[REPEAT].revents & POLLIN) {
         uint64_t expired = 0;
         if (read(w.repeat_fd, &expired, sizeof expired) == (ssize_t)sizeof expired && expired > 0 && w.repeat_code) {
-            if (base_raw_emit && w.state)
-                raw_key(w.repeat_code, xkb_state_key_get_one_sym(w.state, w.repeat_code + 8), 2, 0);
+            if (base_raw_emit && w.xkb.st)
+                raw_key(w.repeat_code, xkb_state_key_get_one_sym(w.xkb.st, w.repeat_code + 8), 2, 0);
             key_pressed(w.repeat_code, 1);
         }
     }
@@ -1318,21 +1118,11 @@ void wl_backend_close(void)
     if (w.display) wl_data_close();
     stop_repeat();
     if (w.frame) wl_callback_destroy(w.frame);
-    for (int i = 0; i < 2; i++) buffer_free(&w.buffers[i]);
-    if (w.cursor_viewport) wp_viewport_destroy(w.cursor_viewport);
-    if (w.cursor_surface) wl_surface_destroy(w.cursor_surface);
-    if (w.cursor_theme) wl_cursor_theme_destroy(w.cursor_theme);
-    if (w.pointer) {
-        pointer_unfocus();
-        wl_pointer_release(w.pointer);
-    }
-    if (w.touch) {
-        pointer_window_touch_cancel();
-        if (wl_touch_get_version(w.touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(w.touch);
-        else wl_touch_destroy(w.touch);
-    }
-    pointer_window_present(0);
-    if (w.keyboard) wl_keyboard_release(w.keyboard);
+    wl_shm_buf_free_pair(w.buffers);
+    if (w.cursor.viewport) wp_viewport_destroy(w.cursor.viewport);
+    if (w.cursor.surface) wl_surface_destroy(w.cursor.surface);
+    if (w.cursor.theme) wl_cursor_theme_destroy(w.cursor.theme);
+    wl_seat_devices_clear(&w.devices);
     if (w.layer_surface) zwlr_layer_surface_v1_destroy(w.layer_surface);
     if (w.decoration) zxdg_toplevel_decoration_v1_destroy(w.decoration); /* before its toplevel */
     if (w.toplevel) xdg_toplevel_destroy(w.toplevel);
@@ -1340,7 +1130,10 @@ void wl_backend_close(void)
     if (w.scale_object) wp_fractional_scale_v1_destroy(w.scale_object);
     if (w.viewport) wp_viewport_destroy(w.viewport);
     if (w.surface) wl_surface_destroy(w.surface);
-    if (w.seat) wl_seat_release(w.seat);
+    if (w.seat) {
+        if (wl_seat_get_version(w.seat) >= WL_SEAT_RELEASE_SINCE_VERSION) wl_seat_release(w.seat);
+        else wl_seat_destroy(w.seat);
+    }
     if (w.fractional) wp_fractional_scale_manager_v1_destroy(w.fractional);
     if (w.viewporter) wp_viewporter_destroy(w.viewporter);
     if (w.decorations) zxdg_decoration_manager_v1_destroy(w.decorations);
@@ -1358,9 +1151,9 @@ void wl_backend_close(void)
     if (w.theme_fd >= 0) close(w.theme_fd);
     xkb_compose_state_unref(w.compose);
     xkb_compose_table_unref(w.compose_table);
-    xkb_state_unref(w.state);
-    xkb_keymap_unref(w.keymap);
-    xkb_context_unref(w.xkb);
+    xkb_state_unref(w.xkb.st);
+    xkb_keymap_unref(w.xkb.map);
+    xkb_context_unref(w.xkb.ctx);
     memset(&w, 0, sizeof w);
     w.repeat_fd = -1;
     w.theme_fd = -1;

@@ -312,12 +312,10 @@ int search_valid(const char *pattern, int mode)
         return pattern[0] != ' ' && pattern[0] != '\t' && pattern[n - 1] != ' ' && pattern[n - 1] != '\t';
     }
     if (mode == SEARCH_REGEX) {
-        int code;
-        PCRE2_SIZE offset;
-        pcre2_code *re = pcre2_compile((PCRE2_SPTR)pattern, n, PCRE2_UTF | PCRE2_UCP | PCRE2_MATCH_INVALID_UTF, &code,
-                                       &offset, NULL);
-        pcre2_code_free(re);
-        return re != NULL;
+        struct search s = {0};
+        int valid = search_compile(&s, pattern, mode, 1) == 0;
+        search_free(&s);
+        return valid;
     }
     return 1;
 }
@@ -483,4 +481,19 @@ int search_find(struct search *s, struct buffer *b, size_t at, int backwards, si
         *end = s->group_end[0];
     }
     return found;
+}
+
+int search_each(struct search *s, struct buffer *b, size_t lo, size_t hi,
+                int (*emit)(struct search *, size_t, size_t, void *), void *context)
+{
+    size_t a, end;
+    size_t total = buffer_length(b);
+    if (hi > total) hi = total;
+    for (size_t at = lo; at <= hi && search_find(s, b, at, 0, lo, hi, &a, &end);) {
+        int result = emit(s, a, end, context);
+        if (result) return result;
+        at = end > a ? end : buffer_next_char(b, end);
+        if (end == a && at == end) break;
+    }
+    return 0;
 }

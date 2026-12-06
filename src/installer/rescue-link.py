@@ -18,6 +18,13 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
+for _d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib/locachy",
+           "/usr/local/src/locachy/link"):
+    if _d not in sys.path and os.path.isdir(_d):
+        sys.path.append(_d)
+import locachy_config  # noqa: E402
+
 ROOT = Path("/run/locachy-rescue/link")
 STATE = ROOT / "state.json"
 NETNS = "locachy-rescue-link"
@@ -54,18 +61,28 @@ def ip_json(*args, ns=False):
     return json.loads(ip("-j", *args, ns=ns).stdout)
 
 
-def secure_directory(path):
-    if path.exists():
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-            raise LinkError("Unsafe rescue runtime directory")
-    else:
+def secure_directory(path, *, uid=0, exact=False, error=None):
+    try:
         path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        mode = stat.S_IMODE(info.st_mode)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or (mode != 0o700 if exact else mode & 0o077):
+            raise error or LinkError("Unsafe rescue runtime directory")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def runtime():
-    secure_directory(ROOT.parent)
-    secure_directory(ROOT)
+    for path in (ROOT.parent, ROOT):
+        fd = secure_directory(path)
+        if isinstance(fd, int):
+            os.close(fd)
 
 
 @contextlib.contextmanager
@@ -80,14 +97,25 @@ def locked(name):
 
 
 def write_bytes(path, data):
-    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
+    p = Path(path)
+    dir_fd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        locachy_config.atomic_write_bytes_at(dir_fd, p.name, data, mode=0o600)
+    finally:
+        os.close(dir_fd)
 
 
 def save(state):
-    write_bytes(ROOT / "state.new", (json.dumps(state) + "\n").encode())
-    os.replace(ROOT / "state.new", STATE)
+    dir_fd = os.open(STATE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise LinkError("Unsafe rescue runtime directory")
+        locachy_config.write_json_atomic(
+            STATE.name, state, mode=0o600, locked=False,
+            indent=None, sort_keys=False, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def load():
@@ -172,8 +200,10 @@ def private_auth(password):
     # OpenSSL's random salt and stdin interface need neither a plaintext
     # password file nor the global account lock.
     auth = ROOT / "auth"
-    secure_directory(auth)
-    secure_directory(auth / "etc")
+    for path in (auth, auth / "etc"):
+        fd = secure_directory(path)
+        if isinstance(fd, int):
+            os.close(fd)
     rows = Path("/etc/shadow").read_bytes().splitlines()
     if sum(row.startswith(b"root:") for row in rows) != 1:
         raise LinkError("The live root account is not uniquely defined")
@@ -421,10 +451,14 @@ def serve():
     os.execve(executable, [executable, "-D", "-e", "-f", str(ROOT / "sshd_config")], ENV)
 
 
+def empty_status(state="off"):
+    return {"active": False, "interface": "", "address": "", "port": PORT,
+            "fingerprint": "", "state": state}
+
+
 def status():
     state = load()
-    link = {"active": False, "interface": "", "address": "", "port": PORT,
-            "fingerprint": "", "state": "off"}
+    link = empty_status()
     if state:
         link.update({key: state.get(key, "") for key in ("interface", "address", "fingerprint", "state")})
         link["active"] = state["state"] == "active" and service_active() and listening()
@@ -456,13 +490,10 @@ def main():
     except Exception as exc:
         error = str(exc) if isinstance(exc, LinkError) else "Rescue cable operation failed"
     try:
-        link = status() if sys.platform == "linux" and os.geteuid() == 0 else {
-            "active": False, "interface": "", "address": "", "port": PORT,
-            "fingerprint": "", "state": "off"}
+        link = status() if sys.platform == "linux" and os.geteuid() == 0 else empty_status()
         ports = interfaces() if sys.platform == "linux" else []
     except Exception:
-        link = {"active": False, "interface": "", "address": "", "port": PORT,
-                "fingerprint": "", "state": "failed"}
+        link = empty_status("failed")
         ports = []
         error = error or "Cannot read rescue cable state"
     print(json.dumps({"ok": not bool(error), "link": link, "interfaces": ports,

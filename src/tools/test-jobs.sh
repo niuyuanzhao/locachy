@@ -1,7 +1,7 @@
 #!/bin/bash
 # test-jobs.sh NEW_OUTPUT: locachy-jobs, the system jobs' queue
 # (tools/JOBS.md), without a device: as root of a user namespace with a
-# private /run, its cgroups and the peers' /proc/PID/cgroup as fixture files,
+# private /run, its cgroups and the peers' /proc/PID/{cgroup,comm} as fixture files,
 # and test-jobs-tool.sh in place of the programs the jobs run. The client is
 # test-jobs.c through base/jobs.c, the programs' helper. Checked: the kinds
 # and their arguments, the steps' umask, the queue (one at a time, in
@@ -54,6 +54,10 @@ mkdir -p "$t/cgroup/service" "$t/proc" "$t/bin" "$t/lib" "$t/files" "$t/containe
 echo "package=\"x\"" >"$t/containers/alpha.conf"
 echo "host=\"1\"" >>"$t/containers/alpha.conf"
 echo "package=\"x\"" >"$t/containers/beta.conf"
+printf "host=1 # valid without quotes\n" >"$t/containers/unquoted.conf"
+printf "host=\"1\" junk\n" >"$t/containers/junk.conf"
+printf "host=1\0\n" >"$t/containers/invalid.conf"
+printf "host=0\n#\377\n" >"$t/containers/invalid-utf8.conf"
 echo "package=\"x\"" >"$t/containers/keys3.conf"
 touch "$t/cgroup/service/cgroup.procs"
 for i in $(seq 1 150); do
@@ -474,11 +478,15 @@ quiet() { "$@" >/dev/null 2>&1; }
 not() { ! "$@"; }
 check "a container'"'"'s process is refused" not quiet J --cgroup 0::/app_firefox list
 check "a container'"'"'s process cannot submit" not quiet J --cgroup 0::/app_firefox submit pkg-sync
+check "a process in a container subgroup is also refused" not quiet J --cgroup 0::/app_firefox/child list
 check "a native window (root, app_window-*) is a peer" quiet J --cgroup 0::/app_window-settings-1 list
 check "a direct program (pN) is a peer" quiet J --cgroup 0::/p7 list
 check "a peer whose cgroup cannot be told is refused" not quiet J --cgroup "" list
+check "a v2 entry after a non-v2 first cgroup line is refused" \
+    not quiet J --cgroup "$(printf "1:name=systemd:/\n0::/p7")" list
 check "the user (uid 1000) cannot reach the socket" sh -c "\"$run/test-jobs\" --uid 1000 list | grep -q \"Permission denied\""
 check "the refusals are in the service'"'"'s log" test "$(grep -c "refused" "$t/service.log")" -ge 2
+check "the refusal says which container subgroup was denied" grep -q "(test-jobs) refused: 0::/app_firefox/child" "$t/service.log"
 
 # The service ended (SIGTERM, as process 1 ends a service) and started again.
 r=$(id_of "$(J submit pkg-install slow)")
@@ -564,6 +572,10 @@ check "the queue goes on after the cancelled image job" wait_state "$s5" done
 check "a host app build is refused as an ordinary one" refuse app-build alpha
 check "an ordinary app build is refused as a host one" refuse app-host-build beta
 check "a build of an app that is not there is refused" refuse app-host-build nosuch
+check "unquoted host value also selects the host kind" refuse app-build unquoted
+check "trailing junk does not declare a host app" refuse app-host-build junk
+check "a binary configuration is not accepted as an ordinary app" refuse app-build invalid
+check "an invalid UTF-8 snapshot is not accepted as an ordinary app" refuse app-build invalid-utf8
 hb=$(id_of "$(J submit app-host-build alpha)")
 check "a host app build is taken as the host kind" test -n "$hb"
 check "it runs" wait_state "$hb" done

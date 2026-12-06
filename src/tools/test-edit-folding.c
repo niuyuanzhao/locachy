@@ -128,7 +128,7 @@ static void packaged_languages(void)
     printf("PASS Vim Help: real parser, %zu valid multi-line regions\n", n);
     syntax_free(s);
     buffer_free(&b);
-    CHECK(syntax_count() == 11 && syntax_by_name("COBOL") == -1);
+    CHECK(syntax_by_name(syntax_name(11)) == -1 && syntax_by_name("COBOL") == -1);
     CHECK(syntax_new(-1, (char[64]){0}, 64) == NULL);
     puts("PASS language availability is the actual 11-grammar map, not 400+ definitions");
 }
@@ -215,17 +215,17 @@ static void style(const char *lang, const char *text, const char *word, uint8_t 
     CHECK(all && before && after);
     memset(all, 0xAD, len + 2);
     syntax_colours(s, &b, 0, len, before);
-    syntax_styles(s, &b, 0, len, all + 1);
+    syntax_paint(s, &b, 0, len, NULL, all + 1);
     syntax_colours(s, &b, 0, len, after);
     CHECK(memcmp(before, after, len * sizeof *before) == 0 && all[0] == 0xAD && all[len + 1] == 0xAD);
     uint8_t one = 0xFF;
-    syntax_styles(s, &b, at, at + 1, &one);
+    syntax_paint(s, &b, at, at + 1, NULL, &one);
     if (all[at + 1] != want || one != want) {
         fprintf(stderr, "FAIL %s '%s' @%s flags=%u (one=%u), expected %u\n", lang, word,
                 syntax_capture_at(s, &b, at), all[at + 1], one, want);
         exit(1);
     }
-    syntax_styles(s, &b, at, at, &one);
+    syntax_paint(s, &b, at, at, NULL, &one);
     CHECK(one == want);
     free(all);
     free(before);
@@ -250,7 +250,7 @@ static void styles(void)
     style("Markdown", "***both***\n", "both", SYNTAX_STYLE_BOLD | SYNTAX_STYLE_ITALIC);
     style("Markdown", "[link](https://example.org)\n", "link", SYNTAX_STYLE_UNDERLINE);
     uint8_t normal[4] = { 9, 9, 9, 9 };
-    syntax_styles(NULL, NULL, 0, 4, normal);
+    syntax_paint(NULL, NULL, 0, 4, NULL, normal);
     CHECK(normal[0] == 0 && normal[3] == 0);
     puts("PASS real highlight captures: Breeze keyword/constant bold, comment/docstring/type normal; Markdown bold/italic/underline compose");
 }
@@ -299,7 +299,7 @@ static void budget_and_off(void)
     CHECK(syntax_parse(s, &b, 1) == -1 && syntax_off(s) && !syntax_pending(s));
     CHECK(syntax_folds(s, &b, &f) == 0 && f == NULL);
     uint8_t flags = 99;
-    syntax_styles(s, &b, 0, 1, &flags);
+    syntax_paint(s, &b, 0, 1, NULL, &flags);
     CHECK(flags == 0);
     CHECK(syntax_parse(s, &b, 0) == -1);
     syntax_free(s);
@@ -317,7 +317,7 @@ static void fixture_query(void)
     size_t at = buffer_line_start(&b, 3) + 3;
     CHECK(strcmp(syntax_capture_at(s, &b, at), "comment.documentation") == 0);
     uint8_t flags = 99;
-    syntax_styles(s, &b, at, at + 1, &flags);
+    syntax_paint(s, &b, at, at + 1, NULL, &flags);
     CHECK(flags == 0); /* verified Breeze Documentation is not italic */
     syntax_free(s);
     buffer_free(&b);

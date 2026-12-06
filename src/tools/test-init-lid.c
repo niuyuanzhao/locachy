@@ -42,40 +42,49 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include "file-io.h"
+static int fixture_read_line(const char *, char *, size_t);
 static int fixture_open(const char *, int, ...);
 static ssize_t fixture_write(int, const void *, size_t);
 static int fixture_close(int);
 static int fixture_ioctl(int, unsigned long, ...);
 static int fixture_poll(struct pollfd *, nfds_t, int);
 static DIR *fixture_opendir(const char *);
-static int fixture_clock_gettime(clockid_t, struct timespec *);
+static int64_t fixture_monotonic_ms(void);
 static int fixture_clock_getres(clockid_t, struct timespec *);
 static int fixture_klogctl(int, char *, int);
 static void fixture_sync(void);
 static pid_t fixture_fork(void);
+#include "exec.h"
+static pid_t fixture_child_spawn(const char *, char *const [], const struct base_child_setup *);
 static int fixture_mkdir(const char *, mode_t);
 static int fixture_kill(pid_t, int);
 static int fixture_reboot(int);
 static int fixture_swapoff(const char *);
+static int fixture_sethostname(const char *, size_t);
 static int fixture_mount(const char *, const char *, const char *, unsigned long, const void *);
 static char root[1024], supply_root[1200];
 #define POWER_SUPPLY_CLASS supply_root
 #define open fixture_open
+#define base_read_line fixture_read_line
 #define write fixture_write
 #define close fixture_close
 #define ioctl fixture_ioctl
 #define poll fixture_poll
 #define opendir fixture_opendir
-#define clock_gettime fixture_clock_gettime
+#define base_monotonic_ms fixture_monotonic_ms
+#define uptime fixture_uptime
 #define clock_getres fixture_clock_getres
 #define klogctl fixture_klogctl
 #define sync fixture_sync
 #define fork fixture_fork
+#define base_child_spawn fixture_child_spawn
 #define mkdir fixture_mkdir
 #define kill fixture_kill
 #define reboot fixture_reboot
 #define swapoff fixture_swapoff
 #define mount fixture_mount
+#define sethostname fixture_sethostname
 #define say test_say
 #define screen_flush test_screen_flush
 #define screen_refresh test_screen_refresh
@@ -99,27 +108,32 @@ static char root[1024], supply_root[1200];
 #define main init_main
 #include "../init/init.c"
 #undef main
+#undef base_monotonic_ms
+#undef sethostname
 #undef mount
 #undef swapoff
 #undef reboot
 #undef kill
 #undef mkdir
+#undef base_child_spawn
 #undef fork
 #undef sync
 #undef klogctl
 #undef clock_getres
-#undef clock_gettime
+#undef uptime
 #undef opendir
 #undef poll
 #undef ioctl
 #undef close
 #undef write
+#undef base_read_line
 #undef open
 
 #define STATE_FD 10001
 #define LID_FD 10020
 
 static double boot_s, mono_s;
+double fixture_uptime(void) { return boot_s; }
 static int lid_shut, sleeps, disk_writes, poweroffs, refuse_errno, open_on_sleep = 1, polls;
 static int sigterm_count, sigkill_count, caps_owner_state, caps_set_state = -1;
 static pid_t last_killed_pid;
@@ -205,10 +219,6 @@ static int fixture_open(const char *path, int flags, ...)
 {
     char mapped[1400];
     if (!strcmp(path, "/sys/power/state")) return STATE_FD;
-    if (!strncmp(path, "/sys/class/drm/", 15)) {
-        snprintf(mapped, sizeof mapped, "%s/drm/%s", root, path + 15);
-        return open(mapped, flags);
-    }
     if (!strncmp(path, "/sys/fs/cgroup/", 15)) {
         snprintf(mapped, sizeof mapped, "%s/%s", root, path + 15);
         return open(mapped, flags & ~O_CREAT);
@@ -217,6 +227,23 @@ static int fixture_open(const char *path, int flags, ...)
     errno = ENOENT;
     return -1;
 }
+static int fixture_read_line(const char *path, char *out, size_t size)
+{
+    char mapped[1400];
+    if (!strncmp(path, "/sys/class/drm/", 15)) {
+        snprintf(mapped, sizeof mapped, "%s/drm/%s", root, path + 15);
+    } else if (!strncmp(path, "/sys/power/", 11)) {
+        snprintf(mapped, sizeof mapped, "%s/power/%s", root, path + 11);
+    } else if (!strncmp(path, root, strlen(root))) {
+        return base_read_line(path, out, size);
+    } else {
+        out[0] = '\0';
+        errno = ENOENT;
+        return -1;
+    }
+    return base_read_line(mapped, out, size);
+}
+
 static ssize_t fixture_write(int fd, const void *bytes, size_t size)
 {
     if (fd != STATE_FD) return write(fd, bytes, size);
@@ -263,17 +290,16 @@ static DIR *fixture_opendir(const char *path)
     else { errno = ENOENT; return NULL; }
     return opendir(mapped);
 }
-static int fixture_clock_gettime(clockid_t id, struct timespec *out)
-{
-    double t = id == CLOCK_MONOTONIC ? mono_s : boot_s;
-    out->tv_sec = (time_t)t;
-    out->tv_nsec = (long)((t - (double)out->tv_sec) * 1e9);
-    return 0;
-}
+static int64_t fixture_monotonic_ms(void) { return (int64_t)(mono_s * 1e3 + 0.5); }
 static int fixture_clock_getres(clockid_t id, struct timespec *out) { (void)id; (void)out; errno = EINVAL; return -1; }
 static int fixture_klogctl(int action, char *buf, int size) { (void)action; (void)buf; (void)size; return -1; }
 static void fixture_sync(void) {}
-static pid_t fixture_fork(void) { return -1; }
+static pid_t fixture_fork(void) { errno = EAGAIN; return -1; }
+static pid_t fixture_child_spawn(const char *path, char *const argv[], const struct base_child_setup *setup)
+{
+    (void)path; (void)argv; (void)setup;
+    return fixture_fork();
+}
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; errno = EACCES; return -1; }
 static int fixture_kill(pid_t pid, int sig)
 {
@@ -284,6 +310,7 @@ static int fixture_kill(pid_t pid, int sig)
 }
 static int fixture_reboot(int how) { assert(how == RB_POWER_OFF); poweroffs++; return 0; }
 static int fixture_swapoff(const char *path) { (void)path; errno = EINVAL; return -1; }
+static int fixture_sethostname(const char *name, size_t size) { (void)name; (void)size; return 0; }
 static int fixture_mount(const char *a, const char *b, const char *c, unsigned long d, const void *e)
 { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
 
@@ -332,6 +359,9 @@ int main(int argc, char **argv)
     assert(mkdir(root, 0700) == 0);
     directory("drm"); directory("drm/card0-HDMI-A-1");
     directory("power"); directory("power/BAT0"); directory("power/AC");
+    directory("power/suspend_stats");
+    file_text("power/suspend_stats/last_failed_dev", "\n");
+    file_text("power/suspend_stats/last_failed_step", "suspend\n");
     snprintf(supply_root, sizeof supply_root, "%s/power", root);
     file_text("power/BAT0/type", "Battery\n");
     file_text("power/BAT0/energy_full", "50000000\n");
@@ -374,6 +404,7 @@ int main(int argc, char **argv)
     lid_changed(1);
     assert(sleeps == 1 && suspend_failures == 1 && disk_writes == 0 && lid_check_at == mono_s * 1e3 + 30e3);
     assert(logged("cannot sleep: Device or resource busy"));
+    assert(logged("device \"\", errno -1, step \"suspend\""));
     lid_check_at = -1;
     mono_s += 30;
     lid_changed(0);
@@ -447,6 +478,19 @@ int main(int argc, char **argv)
     puts("PASS the trip point (_BTP alarm) set to battery_critical of the full charge, only where it differs; "
          "with one, no timer");
 
+    reset_case();
+    file_text("power/BAT0/energy_now", "unavailable\n");
+    file_text("power/BAT0/charge_now", "2000000\n");
+    file_text("power/BAT0/charge_full", "4000000\n");
+    file_text("power/BAT0/current_now", "-1000000\n");
+    file_text("power/BAT0/alarm", "200000\n");
+    struct batteries charge;
+    batteries_read(&charge, 0);
+    assert(charge.percent == 50 && charge.energy_uwh < 0 && charge.seconds == 6480);
+    battery_critical = 10;
+    batteries_read(&charge, 1);
+    assert(file_number("power/BAT0/alarm") == 400000);
+    puts("PASS charge-only pack uses native units for remaining time and the alarm");
     reset_case(); file_text("power/BAT0/alarm", "0\n"); battery("Discharging", 50);
     battery_check(); /* 25 Wh, 2.5 Wh at 5 %, 10 W: 8100 s to go, a look at half of it */
     assert(battery_check_at == mono_s * 1e3 + 4050e3);
@@ -466,7 +510,7 @@ int main(int argc, char **argv)
     lid_changed(1);
     assert(!locked && sleeps == 1 && !lid_shut);
     lock_after = 2;
-    active_at = now_ms() - 5000;
+    active_at = fixture_monotonic_ms() - 5000;
     assert(idle_lock_at() < 0);
     latch_lock_due();
     assert(!lock_due);
@@ -478,15 +522,21 @@ int main(int argc, char **argv)
     auto_lock = 1;
     puts("PASS auto_lock 0: lid close, sleep, idle and critical-battery hibernate leave the screen unlocked");
 
-    struct settings_read next = { .lid_holdoff = 30, .battery_critical = 5, .auto_lock = 1 };
+    struct settings_read next = { .lid_holdoff = 30, .battery_critical = 5 };
     setting("lid_holdoff", "0", &next);
     setting("battery_critical", "7", &next);
     setting("mem_sleep", "deep", &next);
-    setting("auto_lock", "0", &next);
-    assert(next.lid_holdoff == 0 && next.battery_critical == 7 && !strcmp(next.mem_sleep, "deep") &&
-           next.auto_lock == 0);
-    setting("lock_mode", "high", &next);
-    assert(next.lock_high == 1);
+    assert(next.lid_holdoff == 0 && next.battery_critical == 7 && !strcmp(next.mem_sleep, "deep"));
+    file_text("rc.conf", "auto_lock=\"0\"\n");
+    struct rc_idle_policy policy;
+    assert(rc_idle_policy_read(&policy) == 0 && !policy.auto_lock);
+    file_text("rc.conf", "auto_lock=\"0\"\nlock_mode=\"high\"\nlock_grace=\"10\"\n");
+    assert(rc_idle_policy_read(&policy) == 0 && policy.lock_high && policy.auto_lock && !policy.grace_seconds);
+    assert(unlink(RC_CONF) == 0);
+    lock_grace_until = mono_s * 1e3 + 10000;
+    read_settings();
+    assert(auto_lock && !lock_grace && lock_grace_until < 0);
+    puts("PASS an unreadable idle policy cancels password-free grace; high threat forces locking");
     setting("lid_holdoff", "-3", &next);
     setting("lid_holdoff", "soon", &next);
     setting("battery_critical", "60", &next);
@@ -528,8 +578,8 @@ int main(int argc, char **argv)
         caps_owner_state = 1;
         lid_changed(1);
         assert(sigterm_count == 1 && last_killed_pid == 7777 && sigkill_count == 0);
-        assert(!ext->holding && !ext->caps_owned && !caps_owner_state && ext->stop_deadline > now_ms());
-        assert(locked && sleeps == 0 && lid_check_at > now_ms());
+        assert(!ext->holding && !ext->caps_owned && !caps_owner_state && ext->stop_deadline > fixture_monotonic_ms());
+        assert(locked && sleeps == 0 && lid_check_at > fixture_monotonic_ms());
         freeze(ext); /* must not freeze while stopping on lid close */
         assert(!ext->frozen && file_number("extcg/cgroup.freeze") == 0);
         /* Once extdisplay exits, the next lid check suspends cleanly. */
@@ -568,11 +618,11 @@ int main(int argc, char **argv)
         ext->pid = 7779;
         ext->holding = 1;
         lid_changed(1);
-        assert(sigterm_count == 1 && locked && sleeps == 0 && lid_check_at > now_ms());
+        assert(sigterm_count == 1 && locked && sleeps == 0 && lid_check_at > fixture_monotonic_ms());
         file_text("drm/card0-HDMI-A-1/status", "disconnected\n");
 
         reset_case();
-        lid_holdoff_until = now_ms() + 10000;
+        lid_holdoff_until = fixture_monotonic_ms() + 10000;
         lid_shut = 1;
         tasks[0].depth = 1;
         ext = &tasks[0].f[0];
@@ -581,7 +631,7 @@ int main(int argc, char **argv)
         ext->pid = 7780;
         ext->holding = 1;
         lid_changed(1);
-        assert(sigterm_count == 1 && locked && sleeps == 0 && lid_check_at <= now_ms() + 100);
+        assert(sigterm_count == 1 && locked && sleeps == 0 && lid_check_at <= fixture_monotonic_ms() + 100);
 
         /* 4. Union of lock rules:
          *    - auto_lock=0: extdisplay still stops, screen stays unlocked;
@@ -605,7 +655,7 @@ int main(int argc, char **argv)
         reset_case();
         auto_lock = 1;
         lock_after = 5;
-        active_at = now_ms() - 10000;
+        active_at = fixture_monotonic_ms() - 10000;
         file_text("drm/card0-HDMI-A-1/status", "connected\n");
         lid_shut = 1;
         nplaces = 1;
@@ -626,14 +676,16 @@ int main(int argc, char **argv)
     }
 
     char path[1400];
-    const char *files[] = { "drm/card0-HDMI-A-1/status", "power/BAT0/type", "power/BAT0/energy_full",
+    const char *files[] = { "drm/card0-HDMI-A-1/status", "power/BAT0/type", "power/BAT0/charge_now",
+                            "power/BAT0/charge_full", "power/BAT0/current_now", "power/BAT0/energy_full",
                             "power/BAT0/power_now", "power/BAT0/alarm", "power/BAT0/status",
-                            "power/BAT0/energy_now", "power/BAT0/capacity", "power/AC/online", "power/AC/type" };
+                            "power/BAT0/energy_now", "power/BAT0/capacity", "power/AC/online", "power/AC/type",
+                            "power/suspend_stats/last_failed_dev", "power/suspend_stats/last_failed_step" };
     for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
         snprintf(path, sizeof path, "%s/%s", root, files[i]);
         assert(unlink(path) == 0);
     }
-    const char *dirs[] = { "drm/card0-HDMI-A-1", "drm", "power/BAT0", "power/AC", "power" };
+    const char *dirs[] = { "drm/card0-HDMI-A-1", "drm", "power/BAT0", "power/AC", "power/suspend_stats", "power" };
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
         snprintf(path, sizeof path, "%s/%s", root, dirs[i]);
         assert(rmdir(path) == 0);

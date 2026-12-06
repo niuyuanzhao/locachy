@@ -287,7 +287,7 @@ static struct pointer_event got[256];
 static int ngot;
 static void collect(int ms)
 {
-    for (double end = now() + ms / 1000.0; now() < end;) {
+    for (double end = base_monotonic() + ms / 1000.0; base_monotonic() < end;) {
         struct pollfd p = { .fd = pointer_fd(), .events = POLLIN };
         poll(&p, 1, 5);
         pointer_dispatch();

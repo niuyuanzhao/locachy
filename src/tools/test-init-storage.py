@@ -23,6 +23,7 @@ PREFIX = r'''
 #include <errno.h>
 #include <poll.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -51,7 +52,7 @@ static int scan_calls, poll_calls, sleep_calls, recv_calls, batch_reads, max_bat
 static int interrupt_once, poll_error_once, recv_overflow_once, flood, finite_event;
 static char messages[1024];
 
-static double now_ms(void) { return clock_ms; }
+static int64_t base_monotonic_ms(void) { return (int64_t)clock_ms; }
 static void say(const char *fmt, ...) {
     size_t used = strlen(messages);
     va_list ap;

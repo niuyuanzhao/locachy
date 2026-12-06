@@ -100,6 +100,8 @@ class Registration(unittest.TestCase):
         elif "--delete-bootnum" in args:
             number = args[args.index("--bootnum") + 1]
             self.records = [r for r in self.records if not r.startswith("Boot" + number)]
+        elif "--bootnext" in args:
+            self.bootnext = args[-1]
         elif "--delete-bootnext" in args:
             self.bootnext = None
         else:
@@ -137,6 +139,20 @@ class Registration(unittest.TestCase):
         self.assertEqual(self.order, ["0001", "0002", "0003"])
         self.assertFalse(any("--create-only" in c for c in self.mutations()))
         self.assertIn(["efibootmgr", "--bootnum", "0003", "--active"], self.mutations())
+
+    def test_persistent_entry_prefers_ordered_duplicate_but_bootnext_prefers_first_exact(self):
+        self.records = [row("0007", active=False), row("0008")]
+        self.order.append("0008")
+        self.assertEqual(self.register(), 0)
+        self.assertEqual(self.mutations(), [])
+        self.records += [row(n, active=False, guid=P4, loader=efi.WINMAINT_LOADER, part=4,
+                             label=efi.WINMAINT_LABEL) for n in ("000A", "000B")]
+        self.order.append("000B")
+        self.assertEqual(efi.set_bootnext_entry(self.disk, 4, P4), "000A")
+        self.assertEqual(self.bootnext, "000A")
+        self.assertEqual(self.order, ["0001", "0002", "0008", "000B"])
+        self.assertEqual(self.mutations(), [["efibootmgr", "--bootnum", "000A", "--active"],
+                                            ["efibootmgr", "--bootnext", "000A"]])
 
     def test_same_label_elsewhere_is_not_deleted_or_hijacked(self):
         foreign = row("0009", guid="9129ca5c-784a-47e7-921a-d7a952726599")

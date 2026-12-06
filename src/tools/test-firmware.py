@@ -668,7 +668,8 @@ sys.stdout.buffer.write(open({str(payload_file)!r}, "rb").read())
         rc, err = self.install_release(fwupd, curl)
         self.assertEqual(rc, 1)
         self.assertEqual(self.installed(calls), [])
-        self.assertIn("but fwupd's metadata lists " + "0" * 64, err)
+        self.assertIn("sha256 mismatch", err)
+        self.assertIn("expected " + "0" * 64, err)
         # No checksum listed at all: refused as well (fail closed).
         fwupd, curl, calls, curl_log = self.release_fixture(b"CAB", None, 3)
         rc, err = self.install_release(fwupd, curl)
@@ -684,7 +685,7 @@ sys.stdout.buffer.write(open({str(payload_file)!r}, "rb").read())
         rc, err = self.install_release(fwupd, curl)
         self.assertEqual(rc, 1)
         self.assertEqual(self.installed(calls), [])
-        self.assertIn("more than the 100 bytes", err)
+        self.assertIn("download exceeded size limit (100 bytes)", err)
         # A release larger than the cap is not fetched at all.
         fwupd, curl, calls, curl_log = self.release_fixture(payload, [hashlib.sha256(payload).hexdigest()],
                                                             fw.FETCH_MAX_BYTES + 1)

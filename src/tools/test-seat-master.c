@@ -5,17 +5,20 @@
 #endif
 #include <stdarg.h>
 static int fake_ioctl(int fd, unsigned long request, ...);
+static double fixture_uptime(void);
 #define ioctl fake_ioctl
+#define uptime fixture_uptime
 #define main seat_main
 #include "../progs/seat.c"
 #undef main
+#undef uptime
 #undef ioctl
 #include <assert.h>
 
 static int acquire_fail, drop_fail, drops, acquires, reply_ok;
 static double ticks;
 void say(const char *fmt, ...) { (void)fmt; }
-double uptime(void) { ticks += 0.02; return ticks; }
+static double fixture_uptime(void) { ticks += 0.02; return ticks; }
 int control_send(int fd, const char *msg, size_t len, const int *fds, int n)
 { (void)fd; (void)fds; assert(n == 0 && len == 6 && strcmp(msg, "master") == 0); return 0; }
 int control_send_fields(int fd, const char *const *fields)

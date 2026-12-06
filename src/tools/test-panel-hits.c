@@ -12,15 +12,18 @@
 #include "../base/text.c"
 
 static int with_bluetooth = 1;
+static int fields_calls, compact_calls;
 
 void base_status(const char *ime, char *out, size_t size)
 {
     (void)ime;
+    compact_calls++;
     snprintf(out, size, "status");
 }
 
 void base_status_fields(struct status_fields *s)
 {
+    fields_calls++;
     memset(s, 0, sizeof *s);
     snprintf(s->volume, sizeof s->volume, "Vol 50%%");
     snprintf(s->mic, sizeof s->mic, "Mic 100%%");
@@ -50,7 +53,6 @@ static void memory_fonts(void)
         memset(f, 0, sizeof *f);
         f->loaded = 1;
         f->size = psf_terminus_px(k / 2);
-        f->bold = k % 2;
         f->mag = 1;
         f->w = (uint32_t)f->size / 2;
         f->h = (uint32_t)f->size;
@@ -139,5 +141,25 @@ int main(void)
     n = draw(1920, 36, &x0, &x1, hit);
     assert(n == 6);
     puts("PASS a narrow bar has areas only for the blocks it draws, and the next draw replaces them");
+
+    struct panel_snapshot snapshot;
+    struct panel_layout wide, narrow;
+    char title[] = "home";
+    int before = fields_calls;
+    panel_snapshot_take(&snapshot, title, "", "RAW", 0);
+    assert(fields_calls == before + 1 && compact_calls == 0 && snapshot.have_status);
+    title[0] = 'H';
+    with_bluetooth = 0; /* The drawing must still see the captured value. */
+    panel_snapshot_draw(&snapshot, px, 1920, 36, 1920, 0, &wide);
+    panel_snapshot_draw(&snapshot, px, 420, 36, 420, 0, &narrow);
+    assert(fields_calls == before + 1 && compact_calls == 0 && strcmp(snapshot.title, "home") == 0);
+    assert(wide.nhits == 6 && find(wide.hits, wide.nhits, PANEL_BLOCK_BLUETOOTH) >= 0);
+    assert(narrow.nhits < wide.nhits && find(narrow.hits, narrow.nhits, PANEL_BLOCK_TIME) >= 0);
+    assert(wide.mid_x1 > narrow.mid_x1 && panel_hits(hit, 16) == 6); /* No change to the legacy layout. */
+    panel_snapshot_take(&snapshot, NULL, NULL, NULL, 1);
+    panel_snapshot_draw(&snapshot, px, 420, 36, 420, 0, &narrow);
+    assert(fields_calls == before + 1 && compact_calls == 1 && strcmp(snapshot.compact, "status") == 0);
+    assert(narrow.nhits == 1 && narrow.hits[0].id == PANEL_BLOCK_LOCACHY);
+    puts("PASS one status sample supplies independent surface layouts; compact rendering samples only once too");
     return 0;
 }

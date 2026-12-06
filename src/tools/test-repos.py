@@ -244,18 +244,17 @@ class Rank(unittest.TestCase):
         alhp_in = next(s for c, _, s in self.calls if c[:2] == ["rate-mirrors", "stdin"] and r.ALHP_TEST in c)
         self.assertEqual(alhp_in, "https://cdn.alhp.dev/\nhttps://mirror.nju.edu.cn/alhp/\n")
         self.assertEqual((self.d / r.ALHP_UPSTREAM_COPY).read_text(), self.UPSTREAM)
-        # The AUR does not answer: the last fetched list, and why.
-        self.calls.clear()
-        with mock.patch("sys.stderr") as err:
-            def run_tool(cmd, env=None, timeout=600, stdin=None):
-                self.calls.append((cmd, env, stdin))
-                return ""
-            with mock.patch.object(r, "run_tool", run_tool):
+        # No usable AUR reply: the last fetched list, and why.
+        for reply, reason in (("", "invalid AUR RPC reply"),
+                              ('{"results": []}', "the AUR returned no recipe")):
+            with self.subTest(reply=reply), mock.patch("sys.stderr") as err, \
+                    mock.patch.object(r, "run_tool", return_value=reply):
                 self.assertEqual(r.alhp_candidates(str(self.d)), ["https://cdn.alhp.dev/",
                                                                   "https://mirror.nju.edu.cn/alhp/"])
-        said = "".join(c.args[0] for c in err.write.call_args_list)
-        self.assertIn("the AUR did not say where alhp-mirrorlist is", said)
-        self.assertIn(r.ALHP_UPSTREAM_COPY, said)
+                said = "".join(c.args[0] for c in err.write.call_args_list)
+                self.assertIn("the AUR did not say where alhp-mirrorlist is", said)
+                self.assertIn(reason, said)
+                self.assertIn(r.ALHP_UPSTREAM_COPY, said)
         self.assertNotIn("ALHP_MIRRORS", (SOURCE / "link/locachy-repos").read_text())
         self.assertEqual(r.mirror_list_names(), ["alhp-mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist",
                                                  "cachyos-v4-mirrorlist", "mirrorlist"])
@@ -574,7 +573,7 @@ class AlhpOrder(unittest.TestCase):
         when = {f"https://{m}.example/alhp/": datetime.datetime(*d, tzinfo=datetime.timezone.utc)
                 for m, d in dates.items()}
         with mock.patch.object(r, "data_time", lambda mirror: when.get(mirror)):
-            out = r.alhp_order(self.LINES, r.measured_speeds(self.RESULTS))
+            out = r.window_order(self.LINES, r.measured_speeds(self.RESULTS), r.alhp_freshness)
         return out, [line.split("//")[1].split(".")[0] for line in out if line.startswith("Server")]
 
     def test_speeds_are_read_from_the_numbered_results_only(self):
@@ -600,12 +599,12 @@ class AlhpOrder(unittest.TestCase):
     def test_only_mirrors_in_the_window_are_asked_for_their_date(self):
         asked = []
         with mock.patch.object(r, "data_time", lambda mirror: asked.append(mirror)):
-            r.alhp_order(self.LINES, r.measured_speeds(self.RESULTS))
+            r.window_order(self.LINES, r.measured_speeds(self.RESULTS), r.alhp_freshness)
         self.assertEqual(sorted(asked), [f"https://{m}.example/alhp/" for m in "abc"])
 
     def test_without_measured_speeds_the_order_stands(self):
         with mock.patch.object(r, "data_time", lambda mirror: self.fail("asked for a date")):
-            self.assertEqual(r.alhp_order(self.LINES, {}), self.LINES)
+            self.assertEqual(r.window_order(self.LINES, {}, r.alhp_freshness), self.LINES)
 
     def test_the_date_comes_from_a_one_byte_get_through_redirects(self):
         """A mirror that redirects to storage refusing HEAD (mirror.sjtu.edu.cn:

@@ -8,24 +8,20 @@
  * 4 the host could not open it.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <limits.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include "base.h"
-
-#define SOCKET "/run/locachy-open/socket"    /* in a container */
-#define HOST_SOCKET "/run/locachy/open/socket" /* in a host program */
+#include "session.h"
 
 int main(int argc, char **argv)
 {
     const char *with = NULL, *target;
-    char path[PATH_MAX], request[PATH_MAX + 128], reply[512];
+    char path[PATH_MAX], why[512];
 
     if (argc == 4 && strcmp(argv[1], "--with") == 0) {
         with = argv[2];
@@ -43,35 +39,20 @@ int main(int argc, char **argv)
         }
         target = path;
     }
-    int n = with ? snprintf(request, sizeof request, "with %s %s", with, target)
-                 : snprintf(request, sizeof request, "open %s", target);
-    if (n < 0 || (size_t)n >= sizeof request) {
+
+    const char *sock = access(BASE_OPEN_CONTAINER_SOCKET, F_OK) == 0
+                       ? BASE_OPEN_CONTAINER_SOCKET : BASE_OPEN_HOST_SOCKET;
+    /* The user may be choosing the program: wait for that. */
+    int rc = base_open_request(sock, with, target, 5 * 60 * 1000, why, sizeof why);
+    if (rc == 0) return 0;
+    if (rc == -3) {
         fprintf(stderr, "xdg-open: too long\n");
         return 1;
     }
-
-    struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = SOCKET };
-    if (access(SOCKET, F_OK) != 0) {
-        snprintf(address.sun_path, sizeof address.sun_path, "%s", HOST_SOCKET);
-    }
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        send(fd, request, (size_t)n, MSG_NOSIGNAL) != n) {
-        fprintf(stderr, "xdg-open: the host is not listening (%s)\n", SOCKET);
+    if (rc == -1) {
+        fprintf(stderr, "xdg-open: the host is not listening (%s)\n", BASE_OPEN_CONTAINER_SOCKET);
         return 3;
     }
-    /* The user may be choosing the program: wait for that. */
-    struct pollfd wait = { .fd = fd, .events = POLLIN };
-    ssize_t got = poll(&wait, 1, 5 * 60 * 1000) > 0 ? recv(fd, reply, sizeof reply - 1, 0) : -1;
-    close(fd);
-    if (got <= 0) {
-        fprintf(stderr, "xdg-open: no answer from the host\n");
-        return 4;
-    }
-    reply[got] = '\0';
-    if (strncmp(reply, "ok", 2) != 0) {
-        fprintf(stderr, "xdg-open: %s\n", strncmp(reply, "error ", 6) == 0 ? reply + 6 : reply);
-        return 4;
-    }
-    return 0;
+    fprintf(stderr, "xdg-open: %s\n", errno == EPROTO ? why : "no answer from the host");
+    return 4;
 }

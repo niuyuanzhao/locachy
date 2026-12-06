@@ -37,6 +37,10 @@ cc+=(-I"$BASE_TEST_PROTO")
 "${cc[@]}" $BASE_CFLAGS -DWINDOW_INPUT_UNIT "$src/tools/test-window-backend.c" \
     $HOOK_THEME_WATCH $HOOK_WIN $HOOK_BASE $HOOK_BAR $BASE_TEST_LINK -o "$out/window-input"
 timeout 10 "$out/window-input"
+# shellcheck disable=SC2086
+"${cc[@]}" $BASE_CFLAGS -DWINDOW_CURSOR_UNIT "$src/tools/test-window-backend.c" \
+    $BASE_TEST_LINK -o "$out/window-cursor"
+timeout 10 "$out/window-cursor"
 
 # The window in a screenshot: its colour's pixels and their box, the output's
 # size, and how many of the box's first BAND rows are of the colour.

@@ -32,6 +32,115 @@ void wl_image_free(struct wl_image *im)
     im->w = im->h = 0;
 }
 
+struct image_sample { int first, end; unsigned frac; };
+
+static struct image_sample image_sample_at(int p, int src, int dst, enum wl_image_filter filter)
+{
+    if (filter == WL_IMAGE_BILINEAR) {
+        /* Pixel centres, with Overview's 8-bit weights. Divide before the
+         * shift so even the product of two full dimensions fits in int64_t. */
+        int64_t n = ((int64_t)2 * p + 1) * src - dst, d = (int64_t)2 * dst;
+        if (n <= 0) return (struct image_sample){ 0, src > 1, 0 };
+        int first = (int)(n / d);
+        if (first >= src - 1) return (struct image_sample){ src - 1, src - 1, 0 };
+        return (struct image_sample){ first, first + 1, (unsigned)(n % d * 256 / d) };
+    }
+    int first = (int)((int64_t)p * src / dst);
+    int end = filter == WL_IMAGE_SAMPLED_BOX ? (int)(((int64_t)p + 1) * src / dst) : first;
+    return (struct image_sample){ first, end, 0 };
+}
+
+static uint32_t image_filtered(const uint32_t *src, int stride, struct image_sample x, struct image_sample y,
+                               enum wl_image_filter filter)
+{
+    const uint32_t *row = src + (size_t)y.first * stride;
+    if (filter == WL_IMAGE_NEAREST) return row[x.first];
+    if (filter == WL_IMAGE_BILINEAR) {
+        const uint32_t *next = src + (size_t)y.end * stride;
+        uint32_t pixel = 0xFF000000u;
+        for (int shift = 0; shift < 24; shift += 8) {
+            unsigned a = ((row[x.first] >> shift & 255) * (256 - x.frac) +
+                          (row[x.end] >> shift & 255) * x.frac) >> 8;
+            unsigned b = ((next[x.first] >> shift & 255) * (256 - x.frac) +
+                          (next[x.end] >> shift & 255) * x.frac) >> 8;
+            pixel |= ((a * (256 - y.frac) + b * y.frac + 128) >> 8) << shift;
+        }
+        return pixel;
+    }
+    int dx = x.end - x.first, dy = y.end - y.first;
+    unsigned r = 0, g = 0, b = 0, n = 0;
+    /* Sample at most a small grid, even across a very large footprint. */
+    for (int64_t sy = 0; sy < (dy > 0 ? dy : 1); sy += 1 + dy / 4) {
+        for (int64_t sx = 0; sx < (dx > 0 ? dx : 1); sx += 1 + dx / 4) {
+            uint32_t p = row[(size_t)sy * stride + x.first + (size_t)sx];
+            r += p >> 16 & 255; g += p >> 8 & 255; b += p & 255; n++;
+        }
+    }
+    return 0xFF000000u | (r / n) << 16 | (g / n) << 8 | b / n;
+}
+
+int wl_image_blit(const struct wl_image *src, uint32_t *dst, int dst_w, int dst_h, int dst_stride,
+                  const struct wl_blit *b)
+{
+    if (!src || !src->px || !dst || !b || b->sx < 0 || b->sy < 0 || b->sw < 1 || b->sh < 1 ||
+        (int64_t)b->sx + b->sw > src->w || (int64_t)b->sy + b->sh > src->h ||
+        b->dw < 1 || b->dh < 1 || dst_w < 1 || dst_h < 1 || dst_stride < dst_w ||
+        (size_t)src->w > SIZE_MAX / sizeof *src->px / (size_t)src->h ||
+        (size_t)dst_stride > SIZE_MAX / sizeof *dst / (size_t)dst_h ||
+        b->filter < WL_IMAGE_NEAREST || b->filter > WL_IMAGE_BILINEAR || b->alpha > 255) return -1;
+    int64_t x0 = b->dx, y0 = b->dy, x1 = x0 + b->dw, y1 = y0 + b->dh;
+    if (b->flags & WL_BLIT_CLIP) {
+        if (x0 < b->clip_x) x0 = b->clip_x;
+        if (y0 < b->clip_y) y0 = b->clip_y;
+        if (x1 > (int64_t)b->clip_x + b->clip_w) x1 = (int64_t)b->clip_x + b->clip_w;
+        if (y1 > (int64_t)b->clip_y + b->clip_h) y1 = (int64_t)b->clip_y + b->clip_h;
+    }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > dst_w) x1 = dst_w;
+    if (y1 > dst_h) y1 = dst_h;
+    if (!b->alpha || x1 <= x0 || y1 <= y0) return 0;
+    const uint32_t *in = src->px + (size_t)b->sy * src->w + b->sx;
+    int copy = b->alpha == 255 && !(b->flags & WL_BLIT_OPAQUE) && b->filter == WL_IMAGE_NEAREST &&
+        b->sw == b->dw && b->sh == b->dh;
+    for (int y = (int)y0; y < y1; y++) {
+        uint32_t *out = dst + (size_t)y * dst_stride;
+        if (copy) {
+            memcpy(out + x0, in + (size_t)(y - b->dy) * src->w + (x0 - b->dx), (size_t)(x1 - x0) * sizeof *out);
+            continue;
+        }
+        struct image_sample sy = image_sample_at(y - b->dy, b->sh, b->dh, b->filter);
+        for (int x = (int)x0; x < x1; x++) {
+            struct image_sample sx = image_sample_at(x - b->dx, b->sw, b->dw, b->filter);
+            uint32_t p = image_filtered(in, src->w, sx, sy, b->filter);
+            if (b->alpha < 255) p = argb_blend(out[x], (b->alpha << 24) | (p & 0xFFFFFFu));
+            else if (b->flags & WL_BLIT_OPAQUE) p |= 0xFF000000u;
+            out[x] = p;
+        }
+    }
+    return 0;
+}
+
+int wl_image_resize(const struct wl_image *src, struct wl_image *dst, int w, int h, enum wl_image_filter filter)
+{
+    if (dst->px && dst->w == w && dst->h == h) return 0;
+    wl_image_free(dst);
+    if (w < 1 || h < 1 || !src->px || src->w < 1 || src->h < 1 || (size_t)w > SIZE_MAX / 4 / (size_t)h)
+        return -1;
+    if (!(dst->px = malloc((size_t)w * h * 4))) return -1;
+    const struct wl_blit b = {
+        .sw = src->w, .sh = src->h, .dw = w, .dh = h, .filter = filter, .alpha = 255,
+        .flags = w == src->w && h == src->h ? 0 : WL_BLIT_OPAQUE,
+    };
+    if (wl_image_blit(src, dst->px, w, h, w, &b) < 0) {
+        wl_image_free(dst);
+        return -1;
+    }
+    dst->w = w;
+    dst->h = h;
+    return 0;
+}
+
 static void buffer_free(struct wl_capture *c)
 {
     if (c->buffer) wl_buffer_destroy(c->buffer);
@@ -49,7 +158,7 @@ void wl_capture_free(struct wl_capture *c)
     buffer_free(c);
 }
 
-int wl_capture_format_rank(uint32_t format)
+static int wl_capture_format_rank(uint32_t format)
 {
     switch (format) {
     case WL_SHM_FORMAT_XRGB8888: return 4;
@@ -266,15 +375,9 @@ static void list_toplevel(void *data, struct ext_foreign_toplevel_list_v1 *list,
 {
     struct wl_listed_list *l = data;
     (void)list;
-    struct wl_listed *e = calloc(1, sizeof *e), **tail = &l->first;
-    if (!e) {
-        ext_foreign_toplevel_handle_v1_destroy(h);
-        return;
-    }
-    e->handle = h;
-    while (*tail) tail = &(*tail)->next;
-    *tail = e;
-    ext_foreign_toplevel_handle_v1_add_listener(h, &listed_listener, e);
+    struct wl_listed *e = wl_node_listen(&l->first, sizeof *e, offsetof(struct wl_listed, next), 0, h, &listed_listener);
+    if (e) e->handle = h;
+    else ext_foreign_toplevel_handle_v1_destroy(h);
 }
 
 static void list_finished(void *data, struct ext_foreign_toplevel_list_v1 *list) { (void)data; (void)list; }
@@ -283,12 +386,7 @@ static const struct ext_foreign_toplevel_list_v1_listener list_listener = { list
 
 int wl_listed_bind(struct wl_listed_list *l, struct wl_registry *r, uint32_t name, const char *iface)
 {
-    if (strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) != 0) return 0;
-    if (!l->list) {
-        l->list = wl_registry_bind(r, name, &ext_foreign_toplevel_list_v1_interface, 1);
-        if (l->list) ext_foreign_toplevel_list_v1_add_listener(l->list, &list_listener, l);
-    }
-    return 1;
+    return wl_bind_once(r, name, iface, 1, &ext_foreign_toplevel_list_v1_interface, 1, &l->list, &list_listener, l);
 }
 
 static struct wl_listed *listed_take(struct wl_listed_list *l, const char *app_id, const char *title, int loose)

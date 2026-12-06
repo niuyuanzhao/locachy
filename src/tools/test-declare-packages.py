@@ -20,6 +20,7 @@ loader = importlib.machinery.SourceFileLoader("declare_packages", str(SOURCE / "
 spec = importlib.util.spec_from_loader(loader.name, loader)
 declare = importlib.util.module_from_spec(spec)
 loader.exec_module(declare)
+manifest_names = declare.config().manifest_names
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 
 
@@ -49,7 +50,7 @@ class DeclarePackages(unittest.TestCase):
             return declare.declare(self.src, self.manifest, self.record)
 
     def leaves(self):
-        return declare.leaves(self.manifest.read_text())
+        return manifest_names(self.manifest.read_text())
 
     def test_additions_of_declared_modules_once_and_removal_stays(self):
         # A system from before: its kernel swapped, the desktop and view modules on, audio off.
@@ -173,7 +174,7 @@ class DeclarePackages(unittest.TestCase):
         self.assertTrue(all(modules[m].get("choice") == "ime" for m in ("ime", "ime-zh")))
         # make-root.sh's module step, as the installers run it.
         script = (SOURCE / "make-root.sh").read_text()
-        step = script[script.index('python3 -I - "$s" '):]
+        step = script[script.index('python3 -I -B - "$s" '):]
         step = step[step.index("<<'PY'\n") + 7:step.index("\nPY\n")]
         self.assertTrue(step.strip(), "extracted make-root.sh module selection step is empty")
         for ime, wanted, unwanted in (("zh", {"librime", "words", "rime-frost-git", "noto-fonts-cjk"}, set()),
@@ -181,13 +182,15 @@ class DeclarePackages(unittest.TestCase):
                                       ("0", set(), {"librime", "noto-fonts-cjk"})):
             root = self.root / ("make-root-" + ime)
             (root / "link").mkdir(parents=True)
+            for helper in ("locachy_config.py", "locachy_sys.py", "locachy_upstream.py"):
+                (root / "link" / helper).symlink_to(SOURCE / "link" / helper)
             (root / "link/modules.json").write_text(json.dumps(modules))
             (root / "packages").write_text("base\n")
             (root / "rc.conf").write_text("")
             result = subprocess.run([sys.executable, "-I", "-c", step, str(root), "1", "", "", ime],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            leaves = set(declare.leaves((root / "packages").read_text()))
+            leaves = set(manifest_names((root / "packages").read_text()))
             self.assertTrue(wanted <= leaves, (ime, leaves))
             self.assertFalse(unwanted & leaves, (ime, leaves))
         # settings reads the modules (packages, requires, fontconfig_lang) from

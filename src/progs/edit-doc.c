@@ -344,7 +344,7 @@ static void raw_remove(struct doc *d, size_t at, size_t len)
 /* r applied: each r[i].at, len and text are of the text before; after it
  * they are made those of the text after, with the replaced text in text,
  * so that the same call undoes it. */
-static int raw_many(struct doc *d, struct replacement *r, size_t n)
+static int raw_many(struct doc *d, struct replacement *r, size_t n, int owns_text)
 {
     char **old = malloc((n ? n : 1) * sizeof *old);
     if (!old) {
@@ -365,7 +365,7 @@ static int raw_many(struct doc *d, struct replacement *r, size_t n)
     for (size_t i = 0; i < n; i++) {
         size_t new_at = (size_t)((long)r[i].at + shift), new_len = r[i].new_len, old_len = r[i].len;
         shift += (long)new_len - (long)old_len;
-        free((char *)r[i].text);
+        if (owns_text) free((char *)r[i].text);
         r[i] = (struct replacement){ new_at, new_len, old[i], old_len };
     }
     free(old);
@@ -436,34 +436,22 @@ int doc_replace_many(struct doc *d, struct replacement *r, size_t n)
     if (n == 0) {
         return 0;
     }
-    /* Each text is the caller's: copies, which the undo item keeps. */
-    for (size_t i = 0; i < n; i++) {
-        char *t = malloc(r[i].new_len ? r[i].new_len : 1);
-        if (!t) {
-            while (i > 0) {
-                free((char *)r[--i].text);
-            }
-            return -1;
-        }
-        memcpy(t, r[i].text, r[i].new_len);
-        r[i].text = t;
-    }
+    /* The input text belongs to the caller. The undo item owns its own
+     * replacements; failures leave the input untouched. */
+    struct replacement *copy = reallocarray(NULL, n, sizeof *copy);
+    if (!copy) return -1;
+    memcpy(copy, r, n * sizeof *copy);
     int alone = !d->open;
-    if (alone) {
-        doc_begin(d, r[0].at, r[0].at);
-    }
-    struct replacement *copy = malloc(n * sizeof *copy);
-    if (!copy || raw_many(d, r, n) < 0) {
+    if (alone) doc_begin(d, r[0].at, r[0].at);
+    if (raw_many(d, copy, n, 0) < 0) {
         free(copy);
-        for (size_t i = 0; i < n; i++) {
-            free((char *)r[i].text);
-        }
-        if (alone) {
-            doc_end(d, r[0].at, r[0].at);
-        }
+        if (alone) doc_end(d, r[0].at, r[0].at);
         return -1;
     }
-    memcpy(copy, r, n * sizeof *copy);
+    for (size_t i = 0; i < n; i++) {
+        r[i].at = copy[i].at;
+        r[i].len = copy[i].len;
+    }
     struct undo_item it = { UNDO_MANY, 0, 0, NULL, copy, n };
     if (d->open) {
         add_item(d->open, &it);
@@ -479,7 +467,7 @@ int doc_replace_many(struct doc *d, struct replacement *r, size_t n)
 static void apply(struct doc *d, struct undo_item *it, int undo)
 {
     if (it->type == UNDO_MANY) {
-        raw_many(d, it->r, it->n);
+        raw_many(d, it->r, it->n, 1);
     } else if ((it->type == UNDO_INSERT) == !undo) {
         raw_insert(d, it->at, it->text, it->len);
     } else {

@@ -21,6 +21,14 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "config.h"
+#include "exec.h"
+#include "file-io.h"
+#include "internal.h"
+#include "labwc-config.h"
+#include "png-write.h"
+#include "session.h"
+#include "ui-form.h"
 
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 void screen_cursor(int shape) { (void)shape; }
@@ -33,12 +41,16 @@ int screen_output_current(void) { return 0; }
 /* What the helpers call elsewhere in the base, as doubles. */
 void say(const char *fmt, ...) { (void)fmt; }
 const char *base_tr(const char *msgid) { return strcmp(msgid, "running") == 0 ? "RUNNING" : msgid; }
+const char *base_trc(const char *ctx, const char *msgid) { (void)ctx; return msgid; }
+const char *base_trn(const char *one, const char *many, unsigned long n) { return n == 1 ? one : many; }
 int screen_char_cells(uint32_t cp) { return base_unicode_char_cells(cp); }
 int screen_cols(void) { return 80; }
 int screen_rows(void) { return 25; }
 void screen_fill(int c, int r, int w, int h, uint32_t rgb) { (void)c; (void)r; (void)w; (void)h; (void)rgb; }
 void screen_text(int c, int r, const char *s, uint32_t fg, uint32_t bg) { (void)c; (void)r; (void)s; (void)fg; (void)bg; }
 void screen_flush(void) {}
+void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
+int key_get(void) { return 27; }
 int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; return 27; }
 static struct pointer_event mouse;
 const struct pointer_event *pointer_last(void) { return &mouse; }
@@ -62,6 +74,7 @@ int clipboard_set(int primary, const void *text, size_t size)
     snprintf(copied, sizeof copied, "%.*s", (int)size, (const char *)text);
     return 0;
 }
+const char *clipboard_error(int status) { (void)status; return ""; }
 static void copy_hook(const char *text, int cut)
 {
     (void)cut;
@@ -238,6 +251,59 @@ static void test_events(const char *dir)
     puts("PASS base_inotify_name_changed: only its name, then drained");
 }
 
+static void test_bound_cgroup(const char *root)
+{
+    char old[512], moved[512], path[600], text[64];
+    snprintf(old, sizeof old, "%s/group", root);
+    snprintf(moved, sizeof moved, "%s/moved", root);
+    CHECK(mkdir(old, 0700) == 0);
+    snprintf(path, sizeof path, "%s/cgroup.freeze", old);
+    FILE *f = fopen(path, "w");
+    CHECK(f && fputs("0\n", f) >= 0 && fclose(f) == 0);
+    int dir = open(old, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0 && rename(old, moved) == 0 && mkdir(old, 0700) == 0);
+    CHECK(cgroup_set_frozen(dir, 1, 0) == 0);
+    CHECK(access(path, F_OK) < 0);
+    snprintf(path, sizeof path, "%s/cgroup.freeze", moved);
+    CHECK(base_read_line(path, text, sizeof text) == 1 && !strcmp(text, "1"));
+    snprintf(path, sizeof path, "%s/cgroup.events", moved);
+    f = fopen(path, "w");
+    CHECK(f && fputs("populated 1\n", f) >= 0 && fclose(f) == 0);
+    CHECK(cgroup_wait_event(dir, "frozen", 0, 0) < 0 && errno == ETIMEDOUT);
+    CHECK(cgroup_set_frozen(dir, 0, 0) == 0);
+    close(dir);
+    puts("PASS cgroup transition writes stay bound to the renamed group and unknown is not confirmed thawed");
+}
+
+static void count_inotify(const struct inotify_event *event, void *arg)
+{
+    unsigned *counts = arg;
+    if (event->mask & IN_IGNORED) counts[1]++;
+    else if (event->mask & IN_CLOSE_WRITE) counts[0]++;
+}
+
+static void test_inotify_budget(const char *dir)
+{
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd = inotify_add_watch(fd, dir, IN_CLOSE_WRITE);
+    CHECK(fd >= 0 && wd >= 0);
+    for (unsigned i = 0; i < 140; i++) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/event-%u", dir, i);
+        FILE *f = fopen(path, "w");
+        CHECK(f && fclose(f) == 0);
+    }
+    CHECK(inotify_rm_watch(fd, wd) == 0);
+    unsigned counts[2] = { 0 };
+    CHECK(base_inotify_drain(fd, 1, count_inotify, counts) == 1);
+    CHECK(counts[0] > 0 && counts[0] < 140 && counts[1] == 0);
+    CHECK(base_inotify_drain(fd, 8, count_inotify, counts) == 1);
+    CHECK(counts[0] == 140 && counts[1] == 1);
+    CHECK(base_inotify_drain(fd, 8, count_inotify, counts) == 0);
+    close(fd);
+    puts("PASS inotify drain: read budget leaves pending events, including watch removal");
+}
+
 static void test_listen(const char *dir)
 {
     char path[512];
@@ -311,9 +377,8 @@ static void test_ui(void)
     snprintf(clip[0], sizeof clip[0], "xyz");
     char small[4] = "";
     pos = 0;
-    ui_paste_line(small, sizeof small, &pos, 0, NULL);
+    CHECK(ui_line_edit_key(22, KEYS_CTRL, small, sizeof small, &pos, &all, 0, NULL) == 1);
     CHECK(!strcmp(small, "xyz") && pos == 3);
-    puts("PASS ui_paste_line: control characters and forbidden ones dropped, bounded");
 
     int scroll = 0;
     ui_scroll_to_entry(6, 20, 5, &scroll, titles); CHECK(scroll == 2);
@@ -324,6 +389,383 @@ static void test_ui(void)
     scroll = 40;
     ui_scroll_to_entry(-1, 20, 5, &scroll, NULL); CHECK(scroll == 15);
     puts("PASS ui_scroll_to_entry: in view with its title, clamped");
+}
+
+static int edit_key(struct ui_edit *edit, int key, int mods)
+{
+    struct ui_input in = ui_input_decode(key, mods, 0);
+    return ui_edit_step(edit, &in);
+}
+
+static void test_ui_edit(void)
+{
+    struct ui_edit_spec spec = { .flags = UI_EDIT_RANGE | UI_EDIT_READLINE, .max_chars = 3 };
+    char text[32] = "a中";
+    struct ui_edit e;
+    ui_edit_init(&e, &spec, text, sizeof text, NULL);
+    CHECK(edit_key(&e, K_LEFT, KEYS_SHIFT) && e.caret == 1 && e.anchor == 4);
+    CHECK(edit_key(&e, 'x', 0) && !strcmp(text, "ax"));
+    CHECK(edit_key(&e, K_TEXT, 0) && !strcmp(text, "ax中"));
+    CHECK(!edit_key(&e, 'z', 0) && !strcmp(text, "ax中"));
+    CHECK(edit_key(&e, 1, KEYS_CTRL) && e.caret == 0);
+    CHECK(edit_key(&e, 5, KEYS_CTRL) && e.caret == strlen(text));
+    CHECK(edit_key(&e, 23, KEYS_CTRL) && !text[0]);
+    spec.flags |= UI_EDIT_SHIFT_ENTER;
+    CHECK(!edit_key(&e, '\n', 0) && edit_key(&e, '\n', KEYS_SHIFT) && !strcmp(text, "\n"));
+    spec.flags |= UI_EDIT_PASSWORD | UI_EDIT_PRIMARY_PASTE;
+    spec.max_chars = 0;
+    ui_edit_reset(&e, "secret");
+    CHECK(edit_key(&e, 1, KEYS_CTRL));
+    /* Ctrl+A is readline Home here; Shift+Home extends from the other end. */
+    CHECK(edit_key(&e, K_EOL, 0) && edit_key(&e, K_BOL, KEYS_SHIFT));
+    strcpy(copied, "unchanged");
+    CHECK(edit_key(&e, 3, KEYS_CTRL) && edit_key(&e, 24, KEYS_CTRL));
+    CHECK(!strcmp(copied, "unchanged") && !strcmp(text, "secret"));
+    e.area = (struct ui_rect){ 0, 0, 10, 1 };
+    mouse = (struct pointer_event){ .button = BTN_MIDDLE, .pressed = 1, .col = 3 };
+    CHECK(!edit_key(&e, K_POINTER, 0) && !strcmp(text, "secret"));
+    spec.flags |= UI_EDIT_SECRET_LINE;
+    e.reveal = 1;
+    CHECK(edit_key(&e, 1, KEYS_CTRL) && e.anchor == 0 && e.caret == strlen(text));
+    CHECK(edit_key(&e, 3, KEYS_CTRL) && !strcmp(copied, "unchanged"));
+    CHECK(edit_key(&e, 21, 0) && !text[0] && e.reveal);
+    ui_edit_wipe(&e);
+    CHECK(!e.reveal);
+    for (size_t i = 0; i < sizeof text; i++) CHECK(text[i] == 0);
+    puts("PASS ui_edit: UTF-8 range, character limit, readline, password refusal and wipe");
+}
+
+static ui_row_id test_list_id(int item, void *arg)
+{
+    return ((const ui_row_id *)arg)[item];
+}
+
+static int test_list_heading(int item, void *arg)
+{
+    return test_list_id(item, arg) == 0;
+}
+
+static void test_ui_list(void)
+{
+    ui_row_id rows[] = { 0, 11, 22, 0, 33 };
+    struct ui_list l = { .area = { 0, 0, 10, 2 }, .count = 5, .selected = 2,
+                         .flags = UI_LIST_WRAP | UI_LIST_KEEP_HEADING,
+                         .arg = rows, .id = test_list_id, .heading_of = test_list_heading };
+    ui_list_visible(&l, NULL, NULL);
+    CHECK(l.selected_id == 22);
+    rows[1] = 22;
+    rows[2] = 11;
+    ui_list_visible(&l, NULL, NULL);
+    CHECK(l.selected == 1 && l.top == 0);
+    struct ui_input in = { .key = K_UP };
+    CHECK(ui_list_step(&l, &in) && l.selected == 4 && l.top == 3);
+    const struct pointer_event wheel = { .wheel = 1 };
+    in = (struct ui_input){ .key = K_POINTER, .pointer_kind = UI_POINTER_SCROLL, .pointer.event = &wheel };
+    CHECK(ui_list_step(&l, &in) && l.selected == 1);
+    CHECK(ui_list_item_rect(&l, 0).rows == 1 && ui_list_item_rect(&l, 1).row == 1);
+    struct ui_list grid = { .area = { 2, 3, 8, 2 }, .layout = UI_LIST_ROW_GRID, .columns = 2,
+                            .count = 3, .selected = 1, .flags = UI_LIST_KEEP_COLUMN };
+    in = (struct ui_input){ .key = K_DOWN };
+    CHECK(ui_list_step(&grid, &in) && grid.selected == 1);
+    grid.layout = UI_LIST_COLUMN_GRID;
+    grid.row_height = 4;
+    struct ui_rect rect = ui_list_item_rect(&grid, 2);
+    CHECK(rect.col == 6 && rect.row == 3 && rect.cols == 4 && rect.rows == 1);
+    puts("PASS ui_list: stable ID, group heading, wheel/wrap and row/column grids");
+}
+
+static unsigned test_command_state(int id, void *arg)
+{
+    (void)id;
+    return *(const unsigned *)arg;
+}
+
+static int test_command_invoke(int id, void *arg)
+{
+    (void)arg;
+    return id;
+}
+
+static void test_ui_commands(void)
+{
+    unsigned status = 0;
+    const struct ui_command_set child = {0};
+    const struct ui_chord chord = { 'x', KEYS_ALT };
+    const struct ui_command cmds[] = {
+        { .id = 9, .action = ACT_SAVE, .state = test_command_state },
+        { .id = 10, .chords = &chord, .nchords = 1, .submenu = &child },
+    };
+    struct ui_command_set set = { cmds, sizeof cmds / sizeof cmds[0], test_command_invoke, &status };
+    CHECK(ui_command_match(&set, 19, KEYS_CTRL, 1) == &cmds[0]);
+    CHECK(ui_command_invoke(&set, 9) == 9);
+    status = UI_CMD_DISABLED;
+    CHECK(!ui_command_match(&set, 19, KEYS_CTRL, 1) && !ui_command_invoke(&set, 9));
+    CHECK(ui_command_match(&set, 'x', KEYS_ALT, 1) == &cmds[1] && !ui_command_invoke(&set, 10));
+    CHECK(!ui_command_match(&set, 'x', KEYS_ALT | KEYS_SHIFT, 1));
+    size_t next;
+    CHECK(ui_wrap_cut("a中 b", 3, 100, &next) == 4 && next == 5);
+    CHECK(ui_wrap_cut("中a", 1, 100, &next) == 0 && next == 3);
+    CHECK(ui_wrap_cut("a\nb", 9, 100, &next) == 1 && next == 2);
+    char label[32];
+    CHECK(ui_label_mnemonic("&Save && close", label, sizeof label) == 's' && !strcmp(label, "Save & close"));
+    puts("PASS ui_command and labels: shared action, exact chord, disabled/submenu, UTF-8 wrapping and mnemonic");
+}
+
+static void test_log_record(const char *record, void *arg)
+{
+    (void)record;
+    (*(int *)arg)++;
+}
+
+static void test_ui_log(const char *root)
+{
+    int records = 0;
+    struct ui_log log;
+    struct ui_log_spec spec = { .flags = UI_LOG_CR_REPLACE, .max_lines = 2,
+                                .tail_bytes = 8, .on_record = test_log_record };
+    CHECK(ui_log_init(&log, &spec, &records) == 0);
+    CHECK(ui_log_feed(&log, "a\r", 2) == 1 && ui_log_feed(&log, "b\n", 2) == 1);
+    CHECK(records == 1 && !strcmp(ui_log_text(&log, 0), "b\n"));
+    ui_log_dispose(&log);
+    spec.flags = UI_LOG_CR_RECORD;
+    CHECK(ui_log_init(&log, &spec, &records) == 0);
+    CHECK(ui_log_feed(&log, "a\rb\r\nc\n", 7) == 1 && records == 4);
+    CHECK(!strcmp(ui_log_text(&log, 0), "b\nc\n"));
+    char path[512];
+    snprintf(path, sizeof path, "%s/ui-log", root);
+    int fd = open(path, O_CREAT | O_RDWR | O_EXCL, 0600);
+    CHECK(fd >= 0 && write(fd, "first\nlast\n", 11) == 11);
+    CHECK(ui_log_tail_fd(&log, fd) == 1 && !strcmp(ui_log_text(&log, 0), "last\n"));
+    CHECK(ui_log_tail_fd(&log, fd) == 0 && lseek(fd, 0, SEEK_CUR) == 11);
+    CHECK(ui_log_tail_fd(&log, -1) == -1 && ui_log_tail_fd(&log, fd) == 0);
+    CHECK(write(fd, "new\n", 4) == 4 && ui_log_tail_fd(&log, fd) == 1);
+    CHECK(!strcmp(ui_log_text(&log, 0), "new\n"));
+    CHECK(close(fd) == 0);
+    ui_log_dispose(&log);
+    spec.flags = UI_LOG_SANITIZE | UI_LOG_KEEP_RAW_COPY;
+    CHECK(ui_log_init(&log, &spec, &records) == 0);
+    CHECK(ui_log_feed(&log, "a\033b\n\033c", 6) == 1);
+    CHECK(!strcmp(ui_log_text(&log, 0), "ab\nc"));
+    CHECK(!strcmp(ui_log_text(&log, 1), "a\033b\n\033c"));
+    ui_log_dispose(&log);
+    puts("PASS ui_log: CR modes, eviction, truncation, stat cache, borrowed fd and raw/sanitized text");
+}
+
+static int one_modal_key(void *arg)
+{
+    int *key = arg, next = *key;
+    *key = 27; /* fall back to Cancel if the test key is not consumed */
+    return next;
+}
+
+static void test_ui_form_fields(void)
+{
+    int key = '\n', quit = 0;
+    const struct ui_yes_spec yes = { .title = "Confirm?", .modal = { .wait = one_modal_key },
+                                     .arg = &key, .quit_flag = &quit };
+    CHECK(ui_ask_yes_run(&yes) == 0 && !quit);
+    key = 'Y'; CHECK(ui_ask_yes_run(&yes) == 1 && !quit);
+    key = 'n'; CHECK(ui_ask_yes_run(&yes) == 0 && !quit);
+    key = K_CLOSE; CHECK(ui_ask_yes_run(&yes) == UI_FORM_QUIT && quit);
+    puts("PASS yes/no dialog: Enter and No decline, uppercase Yes accepts, quit propagates");
+    struct draft { int count; char name[16]; } draft = { .count = 2, .name = "item" };
+    const struct ui_field_spec spec[] = {
+        { .id = 7, .group = 1, .kind = UI_FIELD_INT, .offset = offsetof(struct draft, count),
+          .size = sizeof draft.count, .min = 1, .max = 5, .step = 2, .label = "Count" },
+        { .id = 9, .kind = UI_FIELD_TEXT, .modes = 2, .offset = offsetof(struct draft, name),
+          .size = sizeof draft.name, .label = "Name", .flags = UI_FIELD_READONLY },
+    };
+    struct ui_field fields[2];
+    CHECK(ui_form_emit_fields(fields, 2, spec, 2, &draft, 1, NULL) == 1 && fields[0].ival == &draft.count);
+    CHECK(ui_form_emit_fields(fields, 2, spec, 2, &draft, 2, NULL) == 2 && fields[1].text == draft.name);
+    CHECK(fields[0].id == 7 && fields[0].spec->group == 1 && fields[1].readonly);
+    CHECK(ui_field_step(&fields[0], UI_FIELD_ADJUST_RIGHT, NULL, NULL) == 1 && draft.count == 4);
+    CHECK(ui_field_step(&fields[0], UI_FIELD_ADJUST_RIGHT, NULL, NULL) == 1 && draft.count == 5);
+    puts("PASS ui_form_emit_fields: mode, offset, stable ID, readonly and bounded adjustment");
+}
+
+static int check_preset(const char *name, const char *path, void *arg)
+{
+    static const char *const expected[] = { "a", "a-b", "z" };
+    unsigned *i = arg;
+    CHECK(*i < sizeof expected / sizeof *expected && strcmp(name, expected[(*i)++]) == 0);
+    char value[16] = "";
+    struct conf_field field = { "command", value, sizeof value, 0 };
+    CHECK(conf_read_fields(path, &field, 1) == 0 && field.found && !strcmp(value, "run"));
+    return 0;
+}
+
+static void test_presets(const char *root)
+{
+    static const char *const files[] = { "z.conf", "a-b.conf", "a.conf", "window-x.conf", "a..b.conf" };
+    char dir[512], path[600];
+    snprintf(dir, sizeof dir, "%s/presets", root);
+    CHECK(mkdir(dir, 0700) == 0);
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, files[i]);
+        FILE *f = fopen(path, "w");
+        CHECK(f && fputs("command=run\n", f) >= 0 && fclose(f) == 0);
+    }
+    snprintf(path, sizeof path, "%s/phantom.conf", dir);
+    CHECK(mkdir(path, 0700) == 0);
+    unsigned n = 0;
+    CHECK(base_presets_each(dir, check_preset, &n) == 0 && n == 3);
+    puts("PASS preset discovery: sorted stems, valid names and regular files only");
+    snprintf(path, sizeof path, "%s/a.conf", dir);
+    FILE *f = fopen(path, "w");
+    CHECK(f && fputs("host=1\nhost=yes\nnetwork=1\nown_tor_port=9150\ndirectories=\n", f) >= 0 && fclose(f) == 0);
+    struct base_container_conf conf = { .host = 1, .camera = 1, .directories = "/original", .package = "keep" };
+    CHECK(base_container_conf_read(path, &conf) == 0 && !conf.host && conf.camera && conf.network);
+    CHECK(conf.directories_found && !conf.directories[0] && !strcmp(conf.tor_port, "9150") && !strcmp(conf.package, "keep"));
+    snprintf(path, sizeof path, "%s/z.conf", dir);
+    CHECK(base_container_conf_read(path, &conf) == 0 && !conf.directories_found && !strcmp(conf.command, "run") && conf.network);
+    puts("PASS container configuration: last literal boolean wins, explicit empty clears, missing keys inherit");
+}
+
+struct line_collect {
+    char items[4][16];
+    int count;
+};
+
+static int collect_line(const char *line, size_t len, void *arg)
+{
+    struct line_collect *c = arg;
+    CHECK(c->count < 4 && len < sizeof c->items[0]);
+    memcpy(c->items[c->count], line, len);
+    c->items[c->count][len] = '\0';
+    c->count++;
+    return 0;
+}
+
+static int count_mount_visit(const struct base_mount_entry *e, void *arg)
+{
+    (void)e;
+    (*(int *)arg)++;
+    return 0;
+}
+
+static void test_sys_supersets(const char *root)
+{
+    uint64_t seed = UINT64_C(14695981039346656037);
+    uint64_t h1 = base_fnv1a(seed, "abcd", 4);
+    uint64_t h2 = base_fnv1a(base_fnv1a(seed, "ab", 2), "cd", 2);
+    CHECK(h1 == h2 && h1 != seed);
+
+    char lbuf[32];
+    struct line_collect lc = { 0 };
+    struct base_lines ls = { .buf = lbuf, .cap = sizeof lbuf,
+                             .flags = BASE_LINES_LF | BASE_LINES_CR | BASE_LINES_EOF,
+                             .line = collect_line, .arg = &lc };
+    CHECK(base_lines_feed(&ls, "a\r\nb\rc", 6) == 0 && base_lines_finish(&ls) == 0);
+    CHECK(lc.count == 3 && !strcmp(lc.items[0], "a") && !strcmp(lc.items[1], "b") && !strcmp(lc.items[2], "c"));
+
+    char missing[512];
+    snprintf(missing, sizeof missing, "%s/does-not-exist", root);
+    const struct base_watch_spec bad_ws[2] = { { root, IN_CREATE }, { missing, IN_CREATE } };
+    CHECK(base_inotify_open(bad_ws, 2, NULL) < 0);
+    const struct base_watch_spec good_ws = { root, IN_CREATE };
+    int wd = -1, ifd = base_inotify_open(&good_ws, 1, &wd);
+    CHECK(ifd >= 0 && wd >= 0);
+    close(ifd);
+
+    int sv[2], pfd[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+    CHECK(pipe(pfd) == 0);
+    struct iovec siov[2] = { { (void *)"he", 2 }, { (void *)"llo", 3 } };
+    const struct base_packet_spec sspec = { .max_bytes = 16, .max_fds = 1, .flags = BP_NONBLOCK | BP_STRICT_CMSG };
+    CHECK(base_packet_sendv(sv[0], siov, 2, &pfd[0], 1, &sspec) == 0);
+    char rbuf[16] = "";
+    int rfd = -1;
+    struct iovec riov = { rbuf, sizeof rbuf - 1 };
+    struct base_packet_result res = { 0 };
+    ssize_t rn = base_packet_recvv(sv[1], &riov, 1, &rfd, &sspec, &res);
+    CHECK(rn == 5 && !memcmp(rbuf, "hello", 5) && res.nfds == 1 && rfd >= 0);
+    close(rfd);
+    close(pfd[0]);
+    close(pfd[1]);
+
+    char proc_root[512], pid_dir[560], fpath[600];
+    snprintf(proc_root, sizeof proc_root, "%s/proc", root);
+    snprintf(pid_dir, sizeof pid_dir, "%s/%ld", proc_root, (long)getpid());
+    CHECK(mkdir(proc_root, 0700) == 0 && mkdir(pid_dir, 0700) == 0);
+    snprintf(fpath, sizeof fpath, "%s/cgroup", pid_dir);
+    FILE *f = fopen(fpath, "w");
+    CHECK(f && fputs("0::/app_firefox/sub\n", f) >= 0 && fclose(f) == 0);
+    snprintf(fpath, sizeof fpath, "%s/comm", pid_dir);
+    f = fopen(fpath, "w");
+    CHECK(f && fputs("firefox\r\n", f) >= 0 && fclose(f) == 0);
+    const struct base_unix_policy pol = { .proc_root = proc_root, .flags = BASE_UNIX_ALLOW_NO_PIDFD };
+    struct base_unix_peer peer;
+    CHECK(base_unix_peer(sv[1], &pol, &peer) == 0);
+    CHECK(peer.id.pid == getpid() && !strcmp(peer.cgroup, "/app_firefox/sub") && !strcmp(peer.comm, "firefox"));
+    char owner[64];
+    CHECK(base_cgroup_peer_name(peer.cgroup, "/app_", owner, sizeof owner) == 1 && !strcmp(owner, "firefox"));
+    CHECK(base_cgroup_peer_kind(peer.cgroup) == BASE_PEER_CONTAINER);
+    CHECK(base_cgroup_peer_kind("/app_window-files-1") == BASE_PEER_WINDOW);
+    CHECK(base_cgroup_peer_kind("/init.scope") == BASE_PEER_HOST);
+    CHECK(base_native_find("files") != NULL && base_native_window_name("window-files-1") == 1);
+    base_unix_peer_close(&peer);
+    close(sv[0]);
+    close(sv[1]);
+
+    snprintf(fpath, sizeof fpath, "%s/mountinfo", root);
+    f = fopen(fpath, "w");
+    CHECK(f && fputs("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                     "2 1 8:2 / /mnt/usb rw - vfat /dev/sdb1 rw\n"
+                     "3 1 0:42 / /mnt/ssh rw - fuse.sshfs remote:/ rw\n"
+                     "4 1 0:43 /path\\040root /mnt/net\\040share rw shared:1 - nfs4 server:/ rw\n"
+                     "5 1 0:44 / /mnt/pseudo rw - bpf bpf rw\n"
+                     "6 1 0:45 / /mnt/auto rw - autofs systemd-1 rw\n", f) >= 0 && fclose(f) == 0);
+    struct base_mounts *ms = base_mount_load(fpath);
+    CHECK(ms != NULL);
+    int mcount = 0;
+    CHECK(base_mount_each(ms, count_mount_visit, &mcount) == 0 && mcount == 6);
+    struct base_mount_entry me;
+    CHECK(base_mount_query(ms, "/mnt/usb/doc.txt", &me) == 1 && !strcmp(me.mountpoint, "/mnt/usb") &&
+          base_mount_kind(&me) == BASE_MOUNT_LOCAL);
+    CHECK(base_mount_query(ms, "/mnt/ssh/dir", &me) == 1 && !strcmp(me.mountpoint, "/mnt/ssh") &&
+          base_mount_kind(&me) == BASE_MOUNT_FUSE);
+    CHECK(base_mount_query(ms, "/mnt/net share/dir", &me) == 1 && !strcmp(me.root, "/path root") &&
+          base_mount_kind(&me) == BASE_MOUNT_NETWORK);
+    CHECK(base_mount_query(ms, "/mnt/pseudo", &me) == 1 && base_mount_kind(&me) == BASE_MOUNT_PSEUDO);
+    CHECK(base_mount_query(ms, "/mnt/auto", &me) == 1 && base_mount_kind(&me) == BASE_MOUNT_AUTOMOUNT);
+    base_mount_free(ms);
+
+#ifdef CONFIG_PNG
+    snprintf(fpath, sizeof fpath, "%s/out.png", root);
+    f = fopen(fpath, "wb");
+    const uint32_t px[4] = { 0x00ff0000u, 0x0000ff00u, 0x000000ffu, 0x00ffffffu };
+    CHECK(f && base_png_write_rgb(f, px, 2, 2, 2, -1) == 0 && fclose(f) == 0);
+    unsigned char sig[8];
+    f = fopen(fpath, "rb");
+    CHECK(f && fread(sig, 1, 8, f) == 8 && fclose(f) == 0);
+    CHECK(!memcmp(sig, "\x89PNG\r\n\x1a\n", 8));
+#endif
+
+    snprintf(fpath, sizeof fpath, "%s/rc.xml.in", root);
+    f = fopen(fpath, "w");
+    CHECK(f && fputs("<keybind key=\"TERMINAL-KEY\"/>\n"
+                     "<pointerSpeed>0.0</pointerSpeed>\n"
+                     "<tap>no</tap>\n"
+                     "<clickMethod></clickMethod>\n"
+                     "<mapToOutput></mapToOutput>\n", f) >= 0 && fclose(f) == 0);
+    char *xml = NULL;
+    size_t xlen = 0;
+    const struct labwc_render_spec lspec = {
+        .template_path = fpath, .terminal = "Ctrl+Alt+t", .full = 1,
+        .pointer_speed_tenths = -5, .clicks = LABWC_CLICK_POINTING, .touch_output = "eDP-1",
+    };
+    CHECK(labwc_render(&lspec, &xml, &xlen) == 0 && xml && xlen > 0);
+    CHECK(strstr(xml, "<pointerSpeed>-0.5</pointerSpeed>") && strstr(xml, "<clickMethod>none</clickMethod>") &&
+          strstr(xml, "<mapToOutput>eDP-1</mapToOutput>"));
+    free(xml);
+
+    char out[32] = "";
+    char *const argv[] = { "/bin/echo", "hello", NULL };
+    struct base_child_spec cspec = { .argv = argv, .flags = BASE_CHILD_DEFAULT_NULL,
+                                     .out = { .buf = out, .cap = sizeof out } };
+    CHECK(base_child_run(&cspec) == 0 && !strcmp(out, "hello\n"));
+    puts("PASS sys supersets: fnv1a, lines, inotify, packet/peer, mounts, png, labwc_render, child_run");
 }
 
 int main(int argc, char **argv)
@@ -338,8 +780,17 @@ int main(int argc, char **argv)
     test_conf_buf();
     test_write_atomic(argv[1]);
     test_events(argv[1]);
+    test_inotify_budget(argv[1]);
+    test_presets(argv[1]);
+    test_bound_cgroup(argv[1]);
     test_listen(argv[1]);
     test_ui();
+    test_ui_edit();
+    test_ui_list();
+    test_ui_commands();
+    test_ui_log(argv[1]);
+    test_ui_form_fields();
+    test_sys_supersets(argv[1]);
     puts("ALL PASSED");
     return 0;
 }

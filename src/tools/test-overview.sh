@@ -212,6 +212,18 @@ sleep 1
 up && keys Super+w
 sleep 0.8
 check "Super+W, then Super+W: it ends" "! up"
+keys Super+w
+sleep 0.8
+check "overview opens before Ctrl+Q" "up"
+keys Ctrl+q
+sleep 0.5
+check "Ctrl+Q closes the overview" "! up"
+keys Super+w
+sleep 0.8
+check "overview opens before Super+Tab" "up"
+keys Super+Tab
+sleep 0.5
+check "Super+Tab closes the overview" "! up"
 
 echo "== 5. keys"
 before=$(activations three)

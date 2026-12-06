@@ -26,8 +26,6 @@ struct edit_split *edit_layout_separator(struct edit_layout *layout, struct edit
 /* Resize from a point in the full split area; keep both sides usable. */
 void edit_layout_resize(struct edit_split *split, struct edit_rect area, int x, int y, int minimum);
 int edit_layout_toggle(struct edit_layout *layout, int view);
-/* Closest view in a cardinal direction; -1 when no view lies there. */
-int edit_layout_neighbor(const struct edit_layout *layout, int view, struct edit_rect area, int dx, int dy);
 /* Strict session encoding: leaves are indices, splits V(ratio,a,b)/H(...).
  * Decoder validates exactly views distinct leaves and leaves old state intact
  * on malformed input. Caller owns the encoded string. */

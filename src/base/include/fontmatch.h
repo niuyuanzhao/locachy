@@ -55,6 +55,17 @@ struct font_glyph {
     const uint8_t *alpha;  /* width * rows bytes, normalized 0..255; NULL when width==0 || rows==0 */
 };
 
+struct glyph_clip { int x0, y0, x1, y1; };
+/* RGB coverage blend; the caller chooses the stored alpha. */
+uint32_t glyph_mask_mix(uint32_t fg, uint32_t bg, unsigned coverage);
+/* Clip against destination pixel bounds. NULL bg blends onto each pixel;
+ * otherwise use the supplied background. Nonzero coverage sets alpha_bits
+ * (opaque ARGB or zero for XRGB); zero coverage leaves the pixel alone.
+ * Returns the clipped bounds or an empty rectangle. Stride is in pixels. */
+struct glyph_clip glyph_mask_blit(uint32_t *dst, int stride, struct glyph_clip clip,
+                                  const struct font_glyph *g, int64_t x, int64_t y,
+                                  uint32_t fg, const uint32_t *bg, uint32_t alpha_bits);
+
 const struct font_glyph *font_set_glyph(struct font_set *set, uint32_t cp, int px);
 const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_UInt glyph, int px);
 #endif

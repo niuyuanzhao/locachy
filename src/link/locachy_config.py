@@ -8,35 +8,37 @@ under the same lock and fsyncs the directory.  These locks
 coordinate LOCachy writers; arbitrary writers that ignore the lock are detected
 when possible by the target identity/metadata check but cannot be excluded.
 """
-from __future__ import annotations
-
 import argparse
 import contextlib
+import ctypes
+from dataclasses import dataclass
 import errno
-import fcntl
+import gettext
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
-import tempfile
+import time
 from typing import Any, Callable, Iterable, Mapping, Optional, Union
+
+if __name__ == "__main__":  # Direct invocation under -I.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 RC_CONF = "/etc/locachy/rc.conf"
 MACHINES_DIR = "/usr/local/share/locachy/machines"
 PACKAGE_MANIFEST = "/etc/locachy/packages"
-LIB_DIR = "/usr/local/lib/locachy"
-BIN_DIR = "/usr/local/bin"
 ANY = object()
 UNCHANGED = object()
+RAISE_IF_MISSING = object()
 _NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 _MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _APP_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,62}$")
 _PROC_FD_RE = re.compile(r"/proc/self/fd/([0-9]+)")
+_ = gettext.gettext
 
 
 class ConflictError(OSError):
@@ -65,20 +67,6 @@ def _target(path: Union[str, os.PathLike[str]]) -> tuple[str, str, str]:
     return parent, target, lock
 
 
-def _open_lock(lock_path: str, nonblocking: bool = False) -> int:
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
-            raise OSError(errno.EINVAL, "configuration lock must be a private owned regular file", lock_path)
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 @contextlib.contextmanager
 def file_lock(path: Union[str, os.PathLike[str]], *, nonblocking: bool = False):
     """Hold an exclusive flock on path for the duration of the with block.
@@ -93,14 +81,15 @@ def file_lock(path: Union[str, os.PathLike[str]], *, nonblocking: bool = False):
     parent = os.path.dirname(raw)
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, mode=0o755, exist_ok=True)
-    fd = _open_lock(raw, nonblocking=nonblocking)
-    try:
-        yield fd
-    finally:
+    from locachy_sys import LockSpec, flock_at
+    with flock_at(None, raw, LockSpec(owners=frozenset({os.geteuid()})),
+                  deadline=time.monotonic() if nonblocking else None) as lock:
+        # Keep compatibility with base/rc.c, which normalizes an owned lock.
+        os.fchmod(lock.fd, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            yield lock.fd
         finally:
-            os.close(fd)
+            lock.unlock()
 
 
 def _regular_stat(target: str) -> Optional[os.stat_result]:
@@ -162,98 +151,80 @@ def _sync_directory(parent: Union[str, int]) -> None:
     synced), or as a path, opened with no-follow."""
     if isinstance(parent, str) and _PROC_FD_RE.fullmatch(parent):
         parent = int(parent.rsplit("/", 1)[1])
-    if isinstance(parent, int):
-        os.fsync(parent)
-        return
-    dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        os.fsync(dirfd)
-    finally:
-        os.close(dirfd)
-
-
-def _publish(parent: str, target: str, data: bytes, before: Optional[os.stat_result]) -> None:
-    _still_target(target, before)
-    fd, temporary = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.tmp.", dir=parent)
-    try:
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError(errno.EIO, "incomplete configuration write", target)
-            view = view[n:]
-        if before is not None:
-            os.fchown(fd, before.st_uid, before.st_gid)
-        os.fchmod(fd, stat.S_IMODE(before.st_mode) if before is not None else 0o644)
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        _still_target(target, before)
-        os.replace(temporary, target)
-        temporary = ""
-        _sync_directory(parent)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        if temporary:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-        raise
+    from locachy_sys import sync_directory
+    sync_directory(parent, nofollow=True)
 
 
 def transaction(path: Union[str, os.PathLike[str]],
-                callback: Callable[[Optional[bytes]], Union[bytes, bytearray, memoryview, object]]) -> bool:
+                callback: Callable[[Optional[bytes]], Union[bytes, bytearray, memoryview, object]],
+                *, mode: int = 0o644, preserve_mode: bool = True, validate_staged=None,
+                expected=ANY) -> bool:
     """Run callback under the shared lock and publish its complete bytes.
 
     callback receives bytes, or None when the target is absent. Return
     UNCHANGED to skip publication. Returns True when published and False when
     unchanged. The callback must not perform I/O that can wait for another
-    LOCachy domain or reacquire this configuration lock.
+    LOCachy domain or reacquire this configuration lock. Existing mode is
+    preserved unless preserve_mode is False; mode is set before publication.
+    validate_staged(fd), if supplied, sees a borrowed read-only descriptor of
+    the actual staged inode; raising aborts before replacement. An expected
+    snapshot of None (absent) or bytes is checked before invoking callback.
     """
     parent, target, lock_path = _target(path)
-    lockfd = _open_lock(lock_path)
-    try:
+    with file_lock(lock_path):
         original, before = _snapshot(target)
+        if expected is not ANY and original != (None if expected is None else bytes(expected)):
+            raise ConflictError(os.fspath(path))
+        old_mode = stat.S_IMODE(before.st_mode) if before is not None else None
         result = callback(original)
         if result is UNCHANGED:
-            return False
+            if old_mode is None or preserve_mode or old_mode == mode:
+                return False
+            result = original
         if result is None or not isinstance(result, (bytes, bytearray, memoryview)):
             raise TypeError("configuration transaction must return bytes or UNCHANGED")
         result = bytes(result)
         if b"\0" in result:
             raise ValueError("configuration contains NUL bytes")
-        _publish(parent, target, result, before)
+        dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            atomic_write_bytes_at(dirfd, os.path.basename(target), result,
+                                  old_mode if preserve_mode and old_mode is not None else mode,
+                                  owner=(before.st_uid, before.st_gid) if before is not None else None,
+                                  _expected=before, _validate_staged=validate_staged)
+        finally:
+            os.close(dirfd)
         return True
-    finally:
-        fcntl.flock(lockfd, fcntl.LOCK_UN)
-        os.close(lockfd)
 
 
 def atomic_write_bytes(path: Union[str, os.PathLike[str]], data: Union[bytes, bytearray, memoryview],
                        mode: int = 0o644, *, dir_fsync: bool = True, exclusive: bool = False,
-                       owner: Optional[tuple[int, int]] = None) -> None:
+                       owner: Optional[tuple[int, int]] = None, parent_nofollow: bool = False,
+                       dir_sync_ignore=()) -> None:
     """Replace path with data atomically: atomic_write_bytes_at in its parent
     directory, which is made when missing. Not locked: for files that have a
     single writer under a domain lock, or use transaction() for shared state.
     Symlinks and non-regular targets are refused. exclusive: refuse to replace
-    an existing target (FileExistsError)."""
+    an existing target (FileExistsError). parent_nofollow refuses a symlinked
+    final parent as well (not suitable for a pinned /proc/self/fd path)."""
     raw = os.fspath(path)
     if not os.path.isabs(raw):
         raw = os.path.abspath(raw)
     parent, name = os.path.split(raw)
     os.makedirs(parent, mode=0o755, exist_ok=True)
-    dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    dirfd = os.open(parent, flags | (os.O_NOFOLLOW if parent_nofollow else 0))
     try:
-        atomic_write_bytes_at(dirfd, name, data, mode, dir_fsync=dir_fsync, exclusive=exclusive, owner=owner)
+        atomic_write_bytes_at(dirfd, name, data, mode, dir_fsync=dir_fsync, exclusive=exclusive, owner=owner,
+                              dir_sync_ignore=dir_sync_ignore)
     finally:
         os.close(dirfd)
 
 
 def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, memoryview],
                           mode: int = 0o644, *, dir_fsync: bool = True, exclusive: bool = False,
-                          owner: Optional[tuple[int, int]] = None) -> None:
+                          owner: Optional[tuple[int, int]] = None, _expected: object = ANY,
+                          _validate_staged=None, dir_sync_ignore=()) -> None:
     """Replace name in the open directory dir_fd with data atomically: a unique
     temporary made beside it (O_EXCL, no-follow), written and fsynced with owner
     (when root) and mode set, renamed over name, then dir_fd fsynced (dir_fsync).
@@ -263,11 +234,18 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
     targets are refused. exclusive: refuse to replace an existing target
     (FileExistsError)."""
     if not name or name in (".", "..") or "/" in name:
-        raise ValueError(f"not a file name: {name!r}")
-    try:
-        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        before = None
+        raise ValueError(_("not a file name: {name!r}").format(name=name))
+    def current():
+        try:
+            before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            before = None
+        if _expected is not ANY and not (before is _expected or (
+                isinstance(_expected, os.stat_result) and before is not None and _same(before, _expected))):
+            raise ConflictError(name)
+        return before
+
+    before = current()
     if before is not None and not stat.S_ISREG(before.st_mode):
         raise OSError(errno.EINVAL, "configuration target is not a regular file", name)
     if exclusive and before is not None:
@@ -289,20 +267,25 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
             if n <= 0:
                 raise OSError(errno.EIO, "incomplete write", name)
             view = view[n:]
-        if owner is not None and os.geteuid() == 0:
+        if owner is not None and (_expected is not ANY or os.geteuid() == 0):
             os.fchown(fd, *owner)
         os.fchmod(fd, mode)
         os.fsync(fd)
+        if _validate_staged is not None:
+            validate_staged(dir_fd, temporary, _validate_staged, expected=os.fstat(fd))
         os.close(fd)
         fd = -1
         if exclusive:
             os.link(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
             os.unlink(temporary, dir_fd=dir_fd)
         else:
+            if _expected is not ANY:
+                current()  # the snapshot may have changed while writing the temporary
             os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temporary = ""
         if dir_fsync:
-            _sync_directory(dir_fd)
+            from locachy_sys import sync_directory
+            sync_directory(dir_fd, ignore_errno=dir_sync_ignore)
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -326,10 +309,7 @@ def write_dropin(path: Union[str, os.PathLike[str]], text: Optional[str], *, mod
         return remove(raw)
     os.makedirs(parent, mode=0o755, exist_ok=True)
     payload = text.encode("utf-8")
-    changed = transaction(raw, lambda old: UNCHANGED if old == payload else payload)
-    if stat.S_IMODE(os.stat(raw).st_mode) != mode:
-        os.chmod(raw, mode)
-    return changed
+    return transaction(raw, lambda old: UNCHANGED if old == payload else payload, mode=mode, preserve_mode=False)
 
 
 def manifest_names(text: str) -> list[str]:
@@ -450,7 +430,7 @@ def _changes(changes: Union[Mapping[str, Optional[Union[str, bytes]]], Iterable[
     return out
 
 
-def _update_bytes(original: Optional[bytes], changes) -> bytes:
+def _update_bytes(original: Optional[bytes], changes, *, ensure_newline=False) -> bytes:
     data = original or b""
     changes_by_name = dict(changes)
     done = set()
@@ -476,45 +456,35 @@ def _update_bytes(original: Optional[bytes], changes) -> bytes:
             value = changes_by_name[key]
             if value is not None:
                 out.extend(key + b'=\"' + value + b'\"\n')
-    if out and not out.endswith(b"\n"):
-        out.extend(b"\n")
     for key, value in changes:
         if key not in done and value is not None:
+            if out and not out.endswith(b"\n"):
+                out.extend(b"\n")
             out.extend(key + b'=\"' + value + b'\"\n')
+    if ensure_newline and out and not out.endswith(b"\n"):
+        out.extend(b"\n")
     return bytes(out)
 
 
-def update(path: Union[str, os.PathLike[str]], changes, expected=ANY) -> bool:
+def edit_conf_bytes(original: Optional[bytes], changes) -> bytes:
+    """Edit only the named keys; preserve unrelated lines byte for byte."""
+    return _update_bytes(original, _changes(changes))
+
+
+def update(path: Union[str, os.PathLike[str]], changes, expected=ANY, *, mode=0o644, preserve_mode=True) -> bool:
     normalized = _changes(changes)
 
     def apply(original):
-        if expected is not ANY:
-            if expected is None:
-                if original is not None:
-                    raise ConflictError(os.fspath(path))
-            elif original != bytes(expected):
-                raise ConflictError(os.fspath(path))
-        result = _update_bytes(original, normalized)
-        if original is None and not result:
-            return UNCHANGED  # only removals from an absent file: nothing to create
-        return result
+        result = _update_bytes(original, normalized, ensure_newline=True)
+        return UNCHANGED if original is None and not result else result
 
-    return transaction(path, apply)
+    return transaction(path, apply, mode=mode, preserve_mode=preserve_mode, expected=expected)
 
 
 def compare_exchange(path: Union[str, os.PathLike[str]], expected, replacement: Union[bytes, bytearray, memoryview]) -> bool:
     expected_bytes = None if expected is None else bytes(expected)
     replacement_bytes = bytes(replacement)
-
-    def apply(original):
-        if expected is None:
-            if original is not None:
-                raise ConflictError(os.fspath(path))
-        elif original != expected_bytes:
-            raise ConflictError(os.fspath(path))
-        return replacement_bytes
-
-    return transaction(path, apply)
+    return transaction(path, lambda _old: replacement_bytes, expected=expected_bytes)
 
 
 def remove(path: Union[str, os.PathLike[str]], expected=ANY) -> bool:
@@ -534,8 +504,7 @@ def remove(path: Union[str, os.PathLike[str]], expected=ANY) -> bool:
     callers keep their domain lock (lock order: domain lock, then this lock).
     """
     parent, target, lock_path = _target(path)
-    lockfd = _open_lock(lock_path)
-    try:
+    with file_lock(lock_path):
         if expected is ANY:
             before = _regular_stat(target)
         else:
@@ -552,9 +521,6 @@ def remove(path: Union[str, os.PathLike[str]], expected=ANY) -> bool:
         os.unlink(target)
         _sync_directory(parent)
         return True
-    finally:
-        fcntl.flock(lockfd, fcntl.LOCK_UN)
-        os.close(lockfd)
 
 
 def _parse_conf_text(text: str) -> dict[str, str]:
@@ -633,60 +599,10 @@ def read_rc(
     return merged
 
 
-def rc_update(changes, expected=ANY) -> bool:
-    return update(RC_CONF, changes, expected=expected)
-
-
-def load_helper(
-    name: str,
-    script_file: Optional[Union[str, os.PathLike[str]]] = None,
-    *,
-    module_name: Optional[str] = None,
-    extra_dirs: Iterable[Union[str, os.PathLike[str]]] = (),
-):
-    """Load a sibling LOCachy Python module or script without relying on PYTHONPATH.
-
-    Searches Path(script_file).resolve().parent (when given), any extra_dirs,
-    then /usr/local/lib/locachy (and /usr/local/bin for extensionless tools).
-    Caches loaded modules in sys.modules under module_name (default: stem of name).
-    """
-    mod_name = module_name or Path(name).stem.replace("-", "_")
-    cached = sys.modules.get(mod_name)
-    if cached is not None:
-        return cached
-    candidates_dirs: list[Path] = []
-    if script_file is not None:
-        candidates_dirs.append(Path(os.fspath(script_file)).resolve().parent)
-    candidates_dirs.extend(Path(os.fspath(d)) for d in extra_dirs)
-    candidates_dirs.append(Path(LIB_DIR))
-    if not name.endswith(".py"):
-        candidates_dirs.append(Path(BIN_DIR))
-    filenames = [name] if name.endswith(".py") else [f"{name}.py", name]
-    seen_dirs: set[Path] = set()
-    for directory in candidates_dirs:
-        if directory in seen_dirs:
-            continue
-        seen_dirs.add(directory)
-        for fname in filenames:
-            cand = directory / fname
-            if not cand.is_file():
-                continue
-            if cand.suffix == ".py":
-                spec = importlib.util.spec_from_file_location(mod_name, str(cand))
-            else:
-                loader = importlib.machinery.SourceFileLoader(mod_name, str(cand))
-                spec = importlib.util.spec_from_loader(mod_name, loader)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except BaseException:
-                sys.modules.pop(mod_name, None)
-                raise
-            return module
-    raise RuntimeError(f"{name} is not installed")
+def load_helper(name, script_file=None, *, module_name=None, extra_dirs=()):
+    """Compatibility entry point for the firmware label reader."""
+    from locachy_sys import load_helper as load
+    return load(name, script_file, module_name=module_name, extra_dirs=extra_dirs)
 
 
 def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700) -> Path:
@@ -708,12 +624,94 @@ def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700) ->
     return p
 
 
+def exchange_paths(left, right) -> None:
+    """Swap two existing paths atomically; the caller owns locking and fsync."""
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise RuntimeError("atomic path exchange requires renameat2")
+    if renameat2(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:  # AT_FDCWD, RENAME_EXCHANGE
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), left, None, right)
+
+
+@dataclass(frozen=True)
+class RecordPolicy:
+    max_bytes: int
+    owners: frozenset[int] | None = None
+    forbidden_mode: int = 0
+    single_link: bool = True
+
+
+@contextlib.contextmanager
+def _open_record_at(dirfd, name, policy):
+    name = os.fsdecode(name)
+    if dirfd is not None and (name in ("", ".", "..") or "/" in name):
+        raise ValueError(_("not a file name: {name!r}").format(name=name))
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or (policy.single_link and info.st_nlink != 1)
+                or (policy.owners is not None and info.st_uid not in policy.owners)
+                or info.st_mode & policy.forbidden_mode):
+            raise OSError(errno.EINVAL, _("unsafe record file"), name)
+        if info.st_size > policy.max_bytes:
+            raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=name))
+        yield fd, info
+    finally:
+        os.close(fd)
+
+
+DEFAULT_RECORD_POLICY = RecordPolicy(1 << 20)
+_RECORD_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def read_json_at(dirfd, name, *, policy: RecordPolicy, object_pairs_hook=None):
+    """Read a bounded regular record; missing, unsafe and malformed raise."""
+    with _open_record_at(dirfd, name, policy) as (fd, _info):
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read(policy.max_bytes + 1)
+    if len(data) > policy.max_bytes:
+        raise ValueError(_("record exceeds {limit} bytes: {name}").format(limit=policy.max_bytes, name=name))
+    return json.loads(data.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs_hook)
+
+
+def read_json_record(path, *, policy=DEFAULT_RECORD_POLICY, err_cls=None,
+                     default=RAISE_IF_MISSING, dir_fd=None, object_pairs_hook=None):
+    """Read a bounded no-follow JSON record. Only absence uses default."""
+    try:
+        return read_json_at(dir_fd, path, policy=policy, object_pairs_hook=object_pairs_hook)
+    except (OSError, ValueError, RecursionError) as exc:
+        if isinstance(exc, FileNotFoundError) and default is not RAISE_IF_MISSING:
+            return default
+        if err_cls is None:
+            raise
+        raise err_cls(_("cannot read {path}: {error}").format(path=path, error=exc)) from exc
+
+
+def validate_staged(dirfd, name, validator, *, expected=None, policy=None):
+    """Validate a pinned-directory artifact through a borrowed read-only fd.
+
+    Reject a replaced name or changed metadata before returning. The caller
+    must keep the staging directory protected through the eventual rename.
+    """
+    with _open_record_at(dirfd, name, policy or RecordPolicy(sys.maxsize)) as (fd, before):
+        if expected is not None and not _same(before, expected):
+            raise ConflictError(name)
+        result = validator(fd)
+        after = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        if not _same(before, after) or after.st_nlink != before.st_nlink:
+            raise ConflictError(name)
+        return result
+
+
 def read_json(path: Union[str, os.PathLike[str]], default: Any = None) -> Any:
-    """Read and parse a UTF-8 JSON file, returning default when absent."""
+    """Read UTF-8 JSON; return default when absent unless it is RAISE_IF_MISSING."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh)
     except FileNotFoundError:
+        if default is RAISE_IF_MISSING:
+            raise
         return default
 
 
@@ -728,6 +726,7 @@ def write_json_atomic(
     exclusive: bool = False,
     dir_fd: Optional[int] = None,
     owner: Optional[tuple[int, int]] = None,
+    dir_sync_ignore=(),
 ) -> bool:
     """Serialize obj as UTF-8 JSON and publish it atomically.
 
@@ -739,22 +738,32 @@ def write_json_atomic(
     """
     if locked and (dir_fd is not None or owner is not None):
         raise ValueError("dir_fd and owner apply to unlocked writes: pass locked=False")
+    if locked and not exclusive and dir_sync_ignore:
+        raise ValueError(_("ignoring directory sync errors requires an unlocked write"))
     payload = (json.dumps(obj, indent=indent, sort_keys=sort_keys) + "\n").encode("utf-8")
     if dir_fd is not None:
-        atomic_write_bytes_at(dir_fd, os.fspath(path), payload, mode, exclusive=exclusive, owner=owner)
+        atomic_write_bytes_at(dir_fd, os.fspath(path), payload, mode, exclusive=exclusive, owner=owner,
+                              dir_sync_ignore=dir_sync_ignore)
         return True
     raw = os.path.abspath(os.fspath(path))
     if not locked or exclusive:
-        atomic_write_bytes(raw, payload, mode=mode, exclusive=exclusive, owner=owner)
+        atomic_write_bytes(raw, payload, mode=mode, exclusive=exclusive, owner=owner,
+                           dir_sync_ignore=dir_sync_ignore)
         return True
     parent = os.path.dirname(raw)
     if parent:
         os.makedirs(parent, mode=0o755, exist_ok=True)
-    existed = os.path.lexists(raw)
-    changed = transaction(raw, lambda _old: payload)
-    if not existed and stat.S_IMODE(os.stat(raw).st_mode) != mode:
-        os.chmod(raw, mode)
-    return changed
+    return transaction(raw, lambda _old: payload, mode=mode)
+
+
+def write_json_record(path, obj, *, mode=0o600, err_cls=None, **options):
+    """Publish a private JSON record; options are those of write_json_atomic."""
+    try:
+        return write_json_atomic(path, obj, mode=mode, **options)
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        if err_cls is None:
+            raise
+        raise err_cls(_("cannot write {path}: {error}").format(path=path, error=exc)) from exc
 
 
 def _emit_nul_pairs(values: Mapping[str, str]) -> None:
@@ -777,6 +786,7 @@ def _cli(argv: Optional[list[str]] = None) -> int:
     p_get.add_argument("--path", dest="sub_path", default=None)
     p_get.add_argument("--machine-dir", dest="sub_machine_dir", default=None)
     p_get.add_argument("--default", default=None)
+    p_get.add_argument("--unlayered", action="store_true")
     p_get.add_argument("key")
 
     p_set = sub.add_parser("set", help="Set one or more KEY VALUE pairs atomically under TARGET.lock")
@@ -787,12 +797,17 @@ def _cli(argv: Optional[list[str]] = None) -> int:
     p_unset.add_argument("--path", dest="sub_path", default=None)
     p_unset.add_argument("keys", nargs="+", metavar="KEY")
 
+    p_change = sub.add_parser("change", help="Set KEY=VALUE or remove KEY in one transaction")
+    p_change.add_argument("target")
+    p_change.add_argument("edits", nargs="+", metavar="KEY[=VALUE]")
+
     p_parse = sub.add_parser("parse", help="Read a config file under TARGET.lock and emit KEY\\0VALUE\\0")
     p_parse.add_argument("target")
 
     p_read_rc = sub.add_parser("read-rc", help="Read layered rc.conf and emit KEY\\0VALUE\\0")
     p_read_rc.add_argument("target")
     p_read_rc.add_argument("mdir", nargs="?", default=MACHINES_DIR)
+    p_read_rc.add_argument("--lines", nargs="+", metavar="KEY")
 
     p_rm = sub.add_parser("remove", help="Remove a config file under TARGET.lock")
     p_rm.add_argument("target")
@@ -803,7 +818,7 @@ def _cli(argv: Optional[list[str]] = None) -> int:
     try:
         if args.cmd == "get":
             mdir = args.sub_machine_dir if args.sub_machine_dir is not None else args.machine_dir
-            values = read_rc(target, machine_dir=mdir)
+            values = read_rc(target, machine_dir=None if args.unlayered else mdir)
             if args.key in values:
                 sys.stdout.write(values[args.key] + "\n")
                 return 0
@@ -823,7 +838,20 @@ def _cli(argv: Optional[list[str]] = None) -> int:
             _emit_nul_pairs(_parse_conf_text(seen[0].decode("utf-8")) if seen else {})
             return 0
         if args.cmd == "read-rc":
-            _emit_nul_pairs(read_rc(args.target, machine_dir=args.mdir))
+            values = read_rc(args.target, machine_dir=args.mdir)
+            if args.lines:
+                for key in args.lines:
+                    _name(key)
+                    value = values.get(key, "")
+                    if "\0" in value:
+                        raise ValueError("configuration contains NUL bytes")
+                    print(f"{key}={value}")
+            else:
+                _emit_nul_pairs(values)
+            return 0
+        if args.cmd == "change":
+            changes = [tuple(edit.split("=", 1)) if "=" in edit else (edit, None) for edit in args.edits]
+            update(os.path.abspath(args.target), changes)
             return 0
         if args.cmd == "set":
             if len(args.pairs) % 2 != 0:

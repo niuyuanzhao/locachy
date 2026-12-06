@@ -99,8 +99,8 @@ static void reset_daemon_memory(void)
 {
     adaptive_cleanup();
     memset(slots, 0, sizeof slots);
-    last_ac_online = 0;
-    last_system_ac = POWER_AC_UNKNOWN;
+    sw_near_cap_poll = 0;
+    all_packs_idle_ac = 0;
     cancelled_full_until = 0;
     intent_loaded = intent_error = 0;
     nslots = 0;
@@ -561,7 +561,7 @@ static void test_adaptive(int64_t t0)
     assert(record_snapshot(1) == 1);
     charge_status_for("BAT0", "error", -1, -1, 0);
     assert(get_int(start) == 63 && get_int("sys/BAT1/charge_control_start_threshold") == 30);
-    assert(bat_read_line(bat_supply_root(), "BAT1", "charge_behaviour", expiry, sizeof expiry) == 0 &&
+    assert(base_read_attr(power_supply_root(), "BAT1", "charge_behaviour", expiry, sizeof expiry) == 0 &&
            !strcmp(expiry, "[auto] inhibit-charge force-discharge"));
 
     /* Restore production pins and clean up heap fixtures. */
@@ -614,7 +614,7 @@ static void test_sw_single_pack_swap(int64_t t0)
     set_now(t0);
     assert(record_snapshot(0) == 1);
     charge_status_for("BAT0", "manual", 80, 80, 0);
-    assert(bat_read_line(bat_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
+    assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "auto [inhibit-charge]") == 0);
     assert(rel_exists(old_bl));
 
@@ -629,7 +629,7 @@ static void test_sw_single_pack_swap(int64_t t0)
     set_now(t0 + 60);
     assert(record_snapshot(0) == 1);
     charge_status_for("BAT0", "manual", 80, 80, 0);
-    assert(bat_read_line(bat_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
+    assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "[auto] inhibit-charge") == 0);
     assert(rel_exists(old_bl) && !rel_exists(new_bl));
 
@@ -637,7 +637,7 @@ static void test_sw_single_pack_swap(int64_t t0)
     put_txt("sys/BAT0/energy_now", "51000000\n"); /* 85% >= 80% */
     set_now(t0 + 90);
     assert(record_snapshot(0) == 1);
-    assert(bat_read_line(bat_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
+    assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "auto [inhibit-charge]") == 0);
     assert(rel_exists(old_bl) && rel_exists(new_bl));
 
@@ -654,7 +654,7 @@ static void test_sw_single_pack_swap(int64_t t0)
     set_now(t0 + 120);
     assert(record_snapshot(0) == 1);
     charge_status_for("BAT0", "manual", 80, 80, 0);
-    assert(bat_read_line(bat_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
+    assert(base_read_attr(power_supply_root(), "BAT0", "charge_behaviour", line, sizeof line) == 0 &&
            strcmp(line, "[auto] inhibit-charge") == 0);
     assert(!rel_exists(old_bl) && rel_exists(new_bl));
 }
@@ -713,6 +713,15 @@ int main(int argc, char **argv)
     struct bat_sample samps[16];
     int ns = bat_load_history("LGC_45N1025_1111", NULL, t0 - 60, samps, 16);
     assert(ns == 2 && samps[0].state == 'D' && samps[1].state == 'R' && samps[1].ts == t0 + 600);
+    assert(samps[0].ac == 0 && samps[0].ac_verified && samps[1].ac == 1);
+
+    /* A legacy slot log has no AC provenance; skip its out-of-order row. */
+    put_txt("hist/legacy-slot.tsv", "1762000100\t820\t9500\t41000\t11400\tC\t1\n"
+                                   "1762000050\t810\t9500\t41000\t11400\tD\t0\n"
+                                   "1762000200\t830\t9500\t41000\t11400\tC\t1\n");
+    ns = bat_load_history("legacy-pack", "legacy-slot", t0, samps, 16);
+    assert(ns == 2 && samps[0].ts == t0 + 100 && samps[1].ts == t0 + 200);
+    assert(samps[0].ac == 1 && !samps[0].ac_verified && samps[1].ac == 1 && !samps[1].ac_verified);
 
     /* Step 3: Hot-insert Pack B (SANYO 45N1029 #2222) into BAT0 with default 0..100 thresholds */
     put_txt("sys/BAT0/present", "1\n");

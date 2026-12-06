@@ -3,18 +3,15 @@
 #define _GNU_SOURCE
 #endif
 #include "extdisplay-discovery.h"
+#include "exec.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef EXTDISPLAY_DISCOVERY_PATH
@@ -33,15 +30,16 @@ int extdisplay_discovery_start_ex(struct extdisplay_discovery *d, int netns, int
         !inet_ntop(AF_INET6, address, ip, sizeof ip)) return -1;
     d->pid = -1;
     d->status = -1;
-    snprintf(index, sizeof index, "%d", ifindex);
-    snprintf(parent, sizeof parent, "%ld", (long)getpid());
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0) return -1;
     pid_t owner = getpid();
+    snprintf(index, sizeof index, "%d", ifindex);
+    snprintf(parent, sizeof parent, "%ld", (long)owner);
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0) return -1;
     pid_t child = fork();
     if (child == 0) {
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != owner ||
-            setns(netns, CLONE_NEWNET) < 0 || dup2(pair[1], 3) < 0) _exit(78);
-        if (fcntl(3, F_SETFD, 0) < 0 || syscall(SYS_close_range, 4, ~0U, 0) < 0) _exit(78);
+        const struct base_child_sandbox sandbox = { .netns_fd = netns,
+            .flags = BASE_SANDBOX_PDEATHSIG | BASE_SANDBOX_NETNS };
+        const struct base_fd_map map = { pair[1], 3 };
+        if (base_child_apply_sandbox(&sandbox, owner) < 0 || base_child_prepare_fds(&map, 1, 3) < 0) _exit(78);
         char *args[12];
         int n = 0;
         args[n++] = EXTDISPLAY_DISCOVERY_PATH;
@@ -71,9 +69,11 @@ int extdisplay_discovery_start_ex(struct extdisplay_discovery *d, int netns, int
     size_t code_len = strlen(wire_code);
     if (send(pair[0], wire_code, code_len, MSG_NOSIGNAL) != (ssize_t)code_len ||
         fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0) {
+        int error = errno;
         close(pair[0]);
         kill(child, SIGKILL);
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        (void)base_child_wait(child, 0, 0, NULL);
+        errno = error;
         return -1;
     }
     d->pid = child;
@@ -104,10 +104,8 @@ void extdisplay_discovery_stop(struct extdisplay_discovery *d)
         }
         close(d->status);
     }
-    if (d->pid > 0) {
-        if (waitpid(d->pid, NULL, WNOHANG) == 0) kill(d->pid, SIGKILL);
-        while (waitpid(d->pid, NULL, 0) < 0 && errno == EINTR) {}
-    }
+    if (d->pid > 0 && base_child_wait(d->pid, 1, 0, NULL) < 0 && errno == ETIMEDOUT)
+        (void)base_child_wait(d->pid, 0, 0, NULL);
     d->pid = -1;
     d->status = -1;
 }

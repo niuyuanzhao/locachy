@@ -19,8 +19,10 @@ preset it last followed, else the installed catalog's.
                                              the old system's app presets (LEGACY: its
                                              presets of containers) as the catalog, while
                                              there is none (make.sh)
+  python3 -I locachy_apps.py route-job SCRIPT KIND [ARGS ...]
+  python3 -I locachy_apps.py generation {build,rollback,recover} CBASE
 """
-import ctypes
+import gettext
 import glob
 import os
 import re
@@ -31,10 +33,13 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
 # Its sibling helper modules (link/locachy_*.py, installed together) import
 # normally wherever this module was loaded from.
 if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
-    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+_ = gettext.gettext
 
 APPS_DIR = "/var/lib/locachy/apps"
 SOURCE_COMMIT_FILE = "/usr/local/lib/locachy/source-commit"
@@ -264,10 +269,7 @@ def _exchange(new, current):
     if not os.path.lexists(current):
         os.rename(new, current)
         return
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(-100, os.fsencode(new), -100, os.fsencode(current), 2) != 0: # AT_FDCWD, RENAME_EXCHANGE
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), current)
+    config_helper().exchange_paths(new, current)
 
 
 def switch(catalog, presets, meta, before=None):
@@ -303,20 +305,13 @@ def fetch(apps_dir, url, branch, net=lambda command: command):
     """BRANCH of URL into APPS_DIR/repo.git (shallow, as the source's): its
     commit. CatalogError when it cannot be fetched."""
     repo = os.path.join(apps_dir, "repo.git")
+    import locachy_transaction as transaction
     _directory(repo)
-    if not os.path.isfile(os.path.join(repo, "HEAD")):
-        subprocess.run(["git", "init", "--bare", "--quiet", repo], check=True)
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     try:
-        p = subprocess.run(net(["git", "-C", repo, "fetch", "--depth=1", "--quiet", "--", url, branch]),
-                           capture_output=True, text=True, env=env, timeout=300)
-        why = "" if p.returncode == 0 else ((p.stderr or "").strip().splitlines() or ["git fetch failed"])[-1]
-    except subprocess.TimeoutExpired:
-        why = "no answer in 300 s"
-    if why:
-        raise CatalogError(f"could not fetch {url} ({branch}): {why}".replace("\t", " "))
-    commit = _git(repo, "rev-parse", "FETCH_HEAD").stdout.strip()
-    if not COMMIT.fullmatch(commit):
+        commit = transaction.fetch_branch(repo, url, branch, net=net)
+    except (transaction.TransactionError, subprocess.CalledProcessError) as e:
+        raise CatalogError(str(e)) from e
+    if not commit:
         raise CatalogError(f"could not fetch {url} ({branch}): no commit")
     return commit
 
@@ -381,20 +376,7 @@ def merged(text, base, new):
                if key not in GRANT_KEYS and current.get(key) == base.get(key) and new.get(key) != base.get(key)}
     if not changes:
         return text, []
-    lines, done = [], set()
-    for line in text.splitlines(keepends=True):
-        match = re.match(r"\s*([A-Za-z0-9_]+)=", line)
-        key = match[1] if match else None
-        if key not in changes:
-            lines.append(line)
-        elif key not in done:
-            done.add(key)
-            if changes[key] is not None:
-                lines.append(f'{key}="{changes[key]}"\n')
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    lines += [f'{key}="{value}"\n' for key, value in changes.items() if key not in done and value is not None]
-    return "".join(lines), sorted(changes)
+    return config_helper().edit_conf_bytes(text.encode(), changes).decode(), sorted(changes)
 
 
 def _app_lock(conf_dir, name):
@@ -403,6 +385,13 @@ def _app_lock(conf_dir, name):
     runtime = os.environ.get("LOCACHY_APP_RUNTIME", "/run/locachy/apps")
     os.makedirs(os.path.join(runtime, name), mode=0o700, exist_ok=True)
     return config_helper().file_lock(os.path.join(runtime, name, "control.lock"))
+
+
+def _preset_base(apps_dir, name, old):
+    try:
+        return _read(os.path.join(apps_dir, "baseline", name + ".conf"))
+    except (CatalogError, OSError):
+        return old.get(name)
 
 
 def merges(conf_dir, apps_dir, old, new):
@@ -417,14 +406,11 @@ def merges(conf_dir, apps_dir, old, new):
         if name not in new or os.path.islink(path) or not os.path.isfile(path):
             continue
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", newline="") as f:
                 text = f.read()
         except (OSError, UnicodeDecodeError):
             continue
-        try:
-            base = _read(os.path.join(apps_dir, "baseline", name + ".conf"))
-        except (CatalogError, OSError):
-            base = old.get(name)
+        base = _preset_base(apps_dir, name, old)
         if base is None:
             continue
         result, keys = merged(text, conf_values(base.decode("utf-8", "replace")), new[name])
@@ -432,17 +418,10 @@ def merges(conf_dir, apps_dir, old, new):
     return found
 
 
-def merge_preview(conf_dir, apps_dir, old, new):
-    """(name, keys, packages before, packages after) of each configuration
-    Apply would change."""
-    return [(name, keys, packages(conf_values(text)), packages(conf_values(result)))
-            for name, _, text, result, keys in merges(conf_dir, apps_dir, old, new) if keys]
-
-
 def compare(apps_dir, commit, conf_dir, signers):
     """commit (in repo.git) against the installed catalog, for the plan: None
     when it is the one installed; else old (its short commit or origin),
-    label, verified, and the configurations that would follow it (merge_preview).
+    label, verified, and the configurations that would follow it.
     CatalogError when it fails verification or validation."""
     verified = verify(apps_dir, commit, signers)
     catalog = os.path.join(apps_dir, "catalog")
@@ -457,18 +436,23 @@ def compare(apps_dir, commit, conf_dir, signers):
     new = {name: preset_values(name, data, fmt) for name, data in presets.items()}
     old = _installed(catalog)
     merged_list = merges(conf_dir, apps_dir, old, new)
-    reviews = [(name, conf_values(text).get("host") == "1", new[name].get("host") == "1")
-               for name, _, text, _, _ in merged_list
-               if (conf_values(text).get("host") == "1") != (new[name].get("host") == "1")]
-    tor_reviews = [(name, key, conf_values(text).get(key) == "1", new[name].get(key) == "1")
-                   for name, _, text, _, _ in merged_list
-                   for key in ("tor", "own_tor")
-                   if (conf_values(text).get(key) == "1") != (new[name].get(key) == "1")]
+    preview, reviews, tor_reviews = [], [], []
+    for name, _, text, result, keys in merged_list:
+        current = conf_values(text)
+        if keys:
+            preview.append((name, keys, packages(current), packages(conf_values(result))))
+        for key in ("host", "tor", "own_tor"):
+            before, after = current.get(key) == "1", new[name].get(key) == "1"
+            if before != after:
+                if key == "host":
+                    reviews.append((name, before, after))
+                else:
+                    tor_reviews.append((name, key, before, after))
     subject = _git(os.path.join(apps_dir, "repo.git"), "log", "-1", "--format=%s", commit).stdout.strip()
     return {"old": meta.get("commit", "")[:7] or meta.get("origin") or "none", "commit": commit,
             "label": f"{commit[:7]} ({subject[:48]})" if subject else commit[:7],
             "verified": verified,
-            "merges": merge_preview(conf_dir, apps_dir, old, new), "reviews": reviews,
+            "merges": preview, "reviews": reviews,
             "tor_reviews": tor_reviews}
 
 
@@ -507,10 +491,7 @@ def apply(apps_dir, commit, conf_dir, signers, repo, branch):
     config = config_helper()
     for name, path, *_ in todo:
         with _app_lock(conf_dir, name):
-            try:
-                base = _read(os.path.join(baseline, name + ".conf"))
-            except (CatalogError, OSError):
-                base = old.get(name)
+            base = _preset_base(apps_dir, name, old)
             if base is None:
                 continue
             keys = []
@@ -563,7 +544,140 @@ def bootstrap(legacy_dir, apps_dir=APPS_DIR, source_commit_file=SOURCE_COMMIT_FI
     return f"app presets: the {len(presets)} of the system before are the catalog until one from the apps repository"
 
 
+def route_job(script, kind, args):
+    """Route a fixed application job, returning 100 for the caller's inline path."""
+    from locachy_sys import load_helper
+    try:
+        jobs = load_helper("locachy_jobs", script)
+    except RuntimeError as exc:
+        sys.exit(_("locachy-app: {error}").format(error=exc))
+    try:
+        if jobs.execution_mode() in ("job", "offline"):
+            return 100
+        return jobs.submit(kind, args)
+    except (OSError, RuntimeError) as exc:
+        msg = str(exc)
+        if isinstance(exc, RuntimeError) and msg.startswith("job service: "):
+            sys.exit(_("locachy-app: {kind}: refused: {error}").format(kind=kind, error=msg[len("job service: "):]))
+        sys.exit(_("locachy-app: {kind}: {error}; not run outside the job queue").format(kind=kind, error=exc))
+
+
+def generation(operation, cbase):
+    """Publish or recover a generation while the caller holds the app lock."""
+    import ctypes
+    from locachy_sys import sync_directory
+    if operation not in ("build", "rollback", "recover"):
+        raise ValueError(_("unknown generation operation"))
+    cfg = config_helper()
+    state = os.path.join(cbase, "generation.state")
+
+    def p(name):
+        return os.path.join(cbase, name)
+
+    def exists(name):
+        return os.path.lexists(p(name))
+
+    def ino(name):
+        try:
+            return str(os.lstat(p(name)).st_ino)
+        except FileNotFoundError:
+            return "-"
+
+    def remove(name):
+        path = p(name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.unlink(path)
+
+    def done():
+        os.unlink(state)
+        sync_directory(cbase)
+
+    def finish_build():
+        for part in ("upper", "work", "built"):
+            if exists(part + ".new"):
+                if exists(part):
+                    if exists(part + ".old"):
+                        raise RuntimeError(_("{part}: current and old generations both exist").format(part=part))
+                    os.rename(p(part), p(part + ".old"))
+                os.rename(p(part + ".new"), p(part))
+        if not all(exists(part) for part in ("upper", "work", "built")):
+            raise RuntimeError(_("the pending build is incomplete"))
+        sync_directory(cbase)
+        for part in ("upper", "built"):
+            if exists(part + ".old"):
+                remove(part + ".prev")
+                os.rename(p(part + ".old"), p(part + ".prev"))
+        remove("work.old")
+        sync_directory(cbase)
+        done()
+
+    def finish_rollback(upper, upper_prev, built, built_prev):
+        current = (ino("upper"), ino("upper.prev"))
+        if current == (upper, upper_prev):
+            if upper == "-":
+                os.rename(p("upper.prev"), p("upper"))
+            else:
+                cfg.exchange_paths(p("upper"), p("upper.prev"))
+        elif ino("upper") != upper_prev:
+            raise RuntimeError(_("upper does not match the pending rollback"))
+        current = (ino("built"), ino("built.prev"))
+        if current == (built, built_prev) and current != (built_prev, built):
+            if built != "-" and built_prev != "-":
+                cfg.exchange_paths(p("built"), p("built.prev"))
+            elif built != "-":
+                os.rename(p("built"), p("built.prev"))
+            else:
+                os.rename(p("built.prev"), p("built"))
+        elif current != (built_prev, built):
+            raise RuntimeError(_("build record does not match the pending rollback"))
+        remove("work")
+        os.mkdir(p("work"), 0o700)
+        sync_directory(cbase)
+        done()
+
+    def recover():
+        try:
+            with open(state, encoding="ascii") as f:
+                fields = f.read().split()
+        except FileNotFoundError:
+            return
+        if fields == ["build"]:
+            finish_build()
+        elif len(fields) == 5 and fields[0] == "rollback":
+            finish_rollback(*fields[1:])
+        else:
+            raise RuntimeError(_("unknown pending generation state"))
+
+    recover()
+    if operation == "recover":
+        return
+    if operation == "build":
+        if not all(exists(part + ".new") for part in ("upper", "work", "built")):
+            raise RuntimeError(_("the new build is incomplete"))
+        fd = os.open(cbase, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), cbase)
+            sync_directory(fd)
+        finally:
+            os.close(fd)
+        cfg.atomic_write_bytes(state, b"build\n", 0o600)
+    else:
+        if not os.path.isdir(p("upper.prev")):
+            raise RuntimeError(_("no previous build"))
+        cfg.atomic_write_bytes(state, f"rollback {ino('upper')} {ino('upper.prev')} {ino('built')} {ino('built.prev')}\n".encode(), 0o600)
+    recover()
+
+
 def main(argv):
+    if argv[1:2] == ["route-job"] and len(argv) >= 4:
+        return route_job(argv[2], argv[3], argv[4:])
+    if argv[1:2] == ["generation"] and len(argv) == 4:
+        generation(*argv[2:])
+        return 0
     try:
         if argv[1:2] == ["validate"] and len(argv) == 3:
             fmt, presets = validate_tree(argv[2])

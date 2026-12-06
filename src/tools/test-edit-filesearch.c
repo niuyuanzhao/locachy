@@ -204,6 +204,59 @@ static void test_errors(void)
     o.root = longpath; s = start(o); finish(s); CHECK(s->stats.errors == 1 && *s->warning); edit_filesearch_free(s); free(longpath);
     puts("PASS malformed patterns/globs, nonexistent folder and overlong path diagnostics");
 }
+static void test_fd_load(void)
+{
+    const char bytes[] = "\xef\xbb\xbf" "a\0\xe4\xb8\xad\r\n";
+    const char text[] = "a\0\xe4\xb8\xad\n";
+    char path[1024];
+    name(path, sizeof path, "fd-load.txt");
+    file_bytes("fd-load.txt", bytes, sizeof bytes - 1, 0644);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0 && !unlink(path));
+    struct edit_file_image image;
+    CHECK(file_load_fd(fd, sizeof bytes - 1, -1, 0, &image) == 0);
+    CHECK(image.text && image.length == sizeof text - 1 && !memcmp(image.text, text, sizeof text));
+    CHECK(!image.flags && image.format.encoding == ENC_UTF8 && image.format.bom && image.format.eol == EOL_CRLF);
+    uint8_t digest[DIGEST_SIZE];
+    file_blob_digest(bytes, sizeof bytes - 1, digest);
+    CHECK(!memcmp(image.digest, digest, sizeof digest));
+    free(image.text);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && file_load_fd(fd, sizeof bytes - 2, -1, 0, &image) == EFBIG);
+    close(fd);
+
+    /* GB18030's two-byte form grows to three bytes in UTF-8. */
+    file_bytes("fd-load.txt", "\xd6\xd0", 2, 0644);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    CHECK(file_load_fd(fd, 2, -1, 0, &image) == EFBIG && !image.text);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && file_load_fd(fd, 3, -1, 0, &image) == 0);
+    CHECK(image.text && image.length == 3 && !memcmp(image.text, "\xe4\xb8\xad", 4) &&
+          !image.flags && image.format.encoding == ENC_GB18030);
+    free(image.text);
+    close(fd);
+
+    /* A cut-off UTF-16 unit must keep even the valid prefix read-only. */
+    file_bytes("fd-load.txt", "a\0b", 3, 0644);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    CHECK(file_load_fd(fd, 3, ENC_UTF16LE, 0, &image) == 0);
+    CHECK(image.text && image.length == 3 && !memcmp(image.text, "a\0b", 4) && (image.flags & FILE_BROKEN));
+    free(image.text);
+    close(fd);
+    assert(!unlink(path));
+
+    /* Validation must resume after an embedded NUL, not stop at it. */
+    file_bytes("fd-load.txt", "a\0\xff", 3, 0644);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    CHECK(file_load_fd(fd, 3, ENC_UTF8, 0, &image) == 0);
+    CHECK(image.text && image.length == 3 && !memcmp(image.text, "a\0\xff", 4) && (image.flags & FILE_BROKEN));
+    free(image.text);
+    close(fd);
+    assert(!unlink(path));
+    puts("PASS fd snapshot without a path, raw/decoded byte limits, BOM/NUL/CRLF/digest and invalid encodings");
+}
+
 static void test_limits_and_zero_width(void)
 {
     char path[1024]; name(path, sizeof path, "oversize.txt");
@@ -247,18 +300,18 @@ static void test_protocol(void)
         size_t offset = 0;
         while (offset < 92) {
             size_t n = (size_t)fragment; if (n > 92 - offset) n = 92 - offset;
-            assert(send_all(pair[1], wire + offset, n) == 0); (void)edit_filesearch_read(s); offset += n;
+            assert(base_write_all(pair[1], wire + offset, n, 1) == 0); (void)edit_filesearch_read(s); offset += n;
         }
         CHECK(s->count == 1 && !strcmp(s->matches[0].path, "/test") && !strcmp(s->matches[0].preview, "x"));
-        assert(send_all(pair[1], wire + 92, 33) == 0); CHECK(edit_filesearch_read(s) == -1); CHECK(*s->error);
+        assert(base_write_all(pair[1], wire + 92, 33, 1) == 0); CHECK(edit_filesearch_read(s) == -1); CHECK(*s->error);
         close(pair[1]); edit_filesearch_free(s);
     }
     int pair[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     struct edit_filesearch *s = calloc(1, sizeof *s); assert(s); s->fd = pair[0];
-    unsigned char header[4]; put32(header, FRAME_MAX + 1); assert(send_all(pair[1], header, 4) == 0);
+    unsigned char header[4]; put32(header, FRAME_MAX + 1); assert(base_write_all(pair[1], header, 4, 1) == 0);
     CHECK(edit_filesearch_read(s) == -1); close(pair[1]); edit_filesearch_free(s);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0); s = calloc(1, sizeof *s); assert(s); s->fd = pair[0];
-    put32(header, 10); assert(send_all(pair[1], header, 4) == 0); close(pair[1]); CHECK(edit_filesearch_read(s) == -1); edit_filesearch_free(s);
+    put32(header, 10); assert(base_write_all(pair[1], header, 4, 1) == 0); close(pair[1]); CHECK(edit_filesearch_read(s) == -1); edit_filesearch_free(s);
     puts("PASS framed transport fragmentation (1..83 bytes), malformed/oversized/truncated frames");
 }
 static void test_cancellation(void)
@@ -288,7 +341,8 @@ static void test_cancellation(void)
 int main(void)
 {
     if (getuid() != 0) { fprintf(stderr, "Run in the disposable Linux root as root\n"); return 2; }
-    fixtures(); test_tree(); test_replacement(); test_sources(); test_folder_overlays(); test_errors(); test_limits_and_zero_width(); test_protocol(); test_cancellation();
+    fixtures(); test_tree(); test_replacement(); test_sources(); test_folder_overlays(); test_errors(); test_fd_load();
+    test_limits_and_zero_width(); test_protocol(); test_cancellation();
     /* Cleanup only the exact mkdtemp fixture, using nftw would need extra test
      * scaffolding; the disposable root also removes /tmp when it exits. */
     if (failures) fprintf(stderr, "%d failures\n", failures);

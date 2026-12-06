@@ -113,7 +113,7 @@ static void read_setting(const char *name, const char *value, void *data)
         p->custom_accent = theme_parse_accent(value, &p->accent) == 0;
 }
 
-void theme_read(struct theme_config *config)
+static void theme_read(struct theme_config *config)
 {
     *config = (struct theme_config){ .scheme = THEME_DARK };
     rc_read(read_setting, config);

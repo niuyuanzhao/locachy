@@ -1,37 +1,10 @@
 /*
- * home lists three sections, each under a title that is never selected: the
- * containers, then the host's program_NAME launchers of rc.conf split into
- * the programs and the system and hardware tools (program_section says
- * which), reboot and power off ending the last section.
- * Container actions are asynchronous requests, never base_open calls. Only
- * base_apps supplies their displayed state and memory usage. Enter opens: a
- * closed container starts, a running one is shown; the compositor remains one
- * shared host session. The first two program tiles are built in: Graphical
- * Session opens the shared desktop, and files shows home's file manager
- * (files.c), also shown when a container asks for a folder. A program on the
- * shared display (the top bar's launcher) may ask home to run a configured
- * program by name (files_program_request), as Enter runs it; no command or
- * path comes with the request.
- *
- * Requires these base interfaces (implemented alongside this UI):
- *   void base_apps(char *buf, size_t size);
- *   int base_app_action(const char *action, const char *name,
- *                       char *why, size_t size);
- * Lists contain name, state, RAM bytes, swap bytes and error, tab-separated.
- * Actions start/resume/freeze/stop/show return 0 for accepted, -1 for error.
- *
- * J shows the system jobs (locachy-jobs, tools/JOBS.md): the queue of long
- * root operations the programs asked for, one at a time, each with its state
- * and the last lines of its output. K removes the selected one from the
- * queue, or stops it while it runs, after Y: a package transaction stopped
- * midway can leave the system half-changed. Reboot and power off are refused
- * while a job runs or waits.
- *
- * L shows the selected or failed container's log (/run/locachy/apps/NAME.log)
- * or the system log (LOCachy's lines in the kernel ring buffer, toggled with
- * Tab), scrolled with Up/Down/PgUp/PgDn or the wheel and copyable with Ctrl+C
- * (Ctrl+A then Ctrl+C for all) or pointer selection.
+ * home: container and host launcher, system jobs viewer (J), and logs viewer (L).
+ * Runs on base/ui-app.h (layout, header, custom grid/jobs/logs body, ui_pane
+ * with textsel_put, footer buttons, event/poll loop) with multi-output native
+ * geometry on extended displays.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/input-event-codes.h>
@@ -43,12 +16,14 @@
 #include <unistd.h>
 
 #include "base.h"
+#include "file-io.h"
 #include "files.h"
 #include "jobs.h"
+#include "own-tor.h"
 #include "program-sections.h"
 #include "textsel.h"
-#include "own-tor.h"
 #include "tty-backend.h"
+#include "ui-app.h"
 
 #ifndef HOME_APP_RUN
 #define HOME_APP_RUN "/run/locachy/apps"
@@ -60,1498 +35,85 @@
 void base_apps(char *buf, size_t size);
 int base_app_action(const char *action, const char *name, char *why, size_t size);
 
-#define FG           theme_rgb(THEME_FG, 0xD0D0D0)
-#define BG           theme_rgb(THEME_BG, 0x101820)
-#define ACCENT       theme_rgb(THEME_ACCENT, 0x80C0FF)
-#define ACCENT_TEXT  theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
-#define ON_ACCENT    theme_rgb(THEME_ON_ACCENT, 0x101820)
-#define ERROR        theme_rgb(THEME_ERROR, 0xFF9090)
-#define MAX_ENTRIES 98 /* two built-ins and up to 96 configured programs (as the top bar's launcher) */
-#define REFRESH_MS 500
-#define REFRESH_IDLE_MS 5000
-#define MIB 1048576ULL
-#define HIT_ROW 0        /* + the list position */
-#define HIT_KEY 100000   /* + the key a button stands for */
-#define HIT_JOB 200000   /* + a system job's line */
-#define HIT_LOG 300000   /* the log view's lines */
+#define FG          theme_rgb(THEME_FG, 0xD0D0D0)
+#define BG          theme_rgb(THEME_BG, 0x101820)
+#define ACCENT      theme_rgb(THEME_ACCENT, 0x80C0FF)
+#define ACCENT_TEXT theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
+#define ON_ACCENT   theme_rgb(THEME_ON_ACCENT, 0x101820)
+#define ERROR       theme_rgb(THEME_ERROR, 0xFF9090)
+
+#define MAX_ENTRIES      98
+#define REFRESH_MS       500
+#define REFRESH_IDLE_MS  5000
+#define MIB              1048576ULL
+#define HOME_LOG_LINES   2048
+#define HOME_OUTPUTS     32
+#define FOOTER_ROWS      2                       /* ui_app's notice line and footer line */
+#define HIT_ROW          UI_APP_HIT_USER         /* + list position */
+#define HIT_JOB          (UI_APP_HIT_USER + 4096) /* + system job index */
+#define HIT_LOG          (UI_APP_HIT_USER + 8192) /* log pane area */
+#define HIT_MSG          (UI_APP_HIT_USER + 8193) /* selectable footer status/error */
 
 static const char *const section_titles[SECTIONS] = {
     N_("Containers"), N_("Programs"), N_("System and hardware")
 };
-
 #define DESKTOP_NAME "graphical-session"
 static const char *const desktop_label = N_("Graphical Session");
 enum builtin_entry { BUILTIN_NONE, BUILTIN_DESKTOP, BUILTIN_FILES };
+enum confirmation { CONF_NONE, CONF_STOP, CONF_PROGRAM, CONF_REBOOT, CONF_POWEROFF, CONF_JOB, CONF_OWN_TOR };
+enum home_page { HOME_GRID, HOME_LOGS, HOME_JOBS };
 
 struct entry {
-    char name[OPEN_NAME]; /* program_NAME's NAME, as the top bar's launcher keeps it */
-    char spec[256]; /* the command, split in place */
-    char *argv[16];
-    char key[256];  /* the command joined with spaces: the task's name */
+    char name[OPEN_NAME], spec[256], *argv[16], key[256];
     enum builtin_entry builtin;
     enum section section;
 };
-
-static const char *entry_label(const struct entry *e)
-{
-    return e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name;
-}
-
 struct app {
-    char *name, *state, *error; /* owned by app_data */
+    char *name, *state, *error;
     unsigned long long ram, swap;
-    int marked;               /* operation target, not running state */
+    int marked;
 };
 
-enum confirmation { CONF_NONE, CONF_STOP, CONF_PROGRAM, CONF_REBOOT, CONF_POWEROFF, CONF_JOB, CONF_OWN_TOR };
-
 static struct entry entries[MAX_ENTRIES];
-static int nentries, selected, scroll;
-static int sticky_col = -1, sticky_cols, sticky_pos = -1;
+static int nentries, selected, scroll, sticky_col = -1, sticky_cols, sticky_pos = -1;
 static struct app *apps;
 static char *app_data;
 static int napps;
 static char tasks[2048];
-static char last[512] = N_("Container actions stay here; state refreshes every 500 ms while busy, every 5 s when idle.");
-static int last_customized;
-static char opening[64]; /* the container home last asked to open, until it is not starting */
-static char action_error[512], list_error[160];
-static double refresh_at;
-static int refresh_changed = 1;
+static char last[512];
+static char opening[64], action_error[512], list_error[160], notice_buf[1536];
+static int64_t refresh_at;
+static int refresh_changed = 1, last_refresh_valid;
 static uint64_t last_refresh_hash;
-static int last_refresh_valid;
-static enum confirmation confirming;
-static char **stop_names;
-static int nstop, stop_program, own_tor_open, own_tor_count;
-/* The system jobs (jobs_list): shown instead of the grid (J); the one
- * selected; the one asked about (CONF_JOB), and whether it was running. */
+static struct {
+    enum confirmation kind;
+    union {
+        struct { char **names; int count, tor_open, tor_count; } apps;
+        struct { int id, running; } job;
+        int program;
+    } payload;
+} question;
+#define confirming        question.kind
+#define stop_names        question.payload.apps.names
+#define nstop             question.payload.apps.count
+#define own_tor_open      question.payload.apps.tor_open
+#define own_tor_count     question.payload.apps.tor_count
+#define stop_program      question.payload.program
+#define job_asked         question.payload.job.id
+#define job_asked_running question.payload.job.running
+
 static struct jobs_row jobs[JOBS_ROWS_MAX];
-static int njobs, jobs_shown, job_selected, job_asked, job_asked_running;
-static int cached_job_id = -1;
-static char cached_job_tail[JOBS_LOG_TAIL + 64];
-static char *cached_job_lines[256];
-static int cached_job_nlines, cached_job_valid;
-/* A container's log (HOME_APP_RUN/NAME.log) or the system's (log_system:
- * LOCachy's lines in the kernel ring buffer), shown instead of the grid (L);
- * log_from: lines back from its end, log_total: how many lines it holds. */
-#define HOME_LOG_LINES 2048
-static int log_shown, log_system, log_from, log_total;
-static int log_all_selected; /* Ctrl+A in the log: the next Ctrl+C copies all of it */
-static char log_name[64], log_buf[32768], *log_all[HOME_LOG_LINES];
-static int log_dirty = 1, log_cached_system = -1;
-static char log_cached_name[64];
-#define HOME_OUTPUTS 32
-static int home_output;
-static int output_scroll[HOME_OUTPUTS];
-struct home_grid_cache {
-    int valid;
-    int cols, rows, napps, nentries, selected, scroll;
-};
-static struct home_grid_cache grid_cache[HOME_OUTPUTS];
-static int full_redraw_needed = 1;
-static int textsel_cached_valid, textsel_cached_log, textsel_cached_cols, textsel_cached_rows, textsel_cached_out;
-static char textsel_cached_last[512], textsel_cached_err[1024];
-/* The footer text the last full draw showed on every output (the same for all). */
-static char footer_drawn_last[512], footer_drawn_err[1024];
-static int footer_drawn_valid;
+static enum home_page page;
+static int njobs, job_selected, cached_job_id = -1, cached_job_valid;
+static struct ui_log cached_job_tail;
 
-static void invalidate_grid_cache(void)
-{
-    for (int i = 0; i < HOME_OUTPUTS; i++) {
-        grid_cache[i].valid = 0;
-    }
-    full_redraw_needed = 1;
-}
+static int log_system, log_from, log_all_selected, log_dirty = 1, log_cached_system = -1;
+static char log_name[64], log_cached_name[64];
+static struct ui_log app_log;
 
-static void clear_confirmation(void);
+static int home_output, output_scroll[HOME_OUTPUTS];
+static struct ui_app home_app;
 
-/* Only a container whose configuration grants its own Tor (own_tor="1") can
- * offer it as an option. */
-static int container_tor_only(const char *name)
-{
-    char path[384];
-    if (!base_valid_app_name(name, 0)) return 0;
-    snprintf(path, sizeof path, "%s/%.63s.conf", HOME_CONT_CONF, name);
-    return own_tor_supported(path);
-}
-
-/* One program_NAME="PATH ARGS" setting of rc.conf, taken when it belongs to
- * the section *arg: load reads rc.conf once per section, so entries stay in
- * section order. */
-static void program(const char *name, const char *value, void *arg)
-{
-    enum section section = *(const enum section *)arg;
-    if (strncmp(name, "program_", 8) != 0 || name[8] == '\0' ||
-        strcmp(name + 8, "desktop") == 0 || strcmp(name + 8, "files") == 0 ||
-        strcmp(name + 8, DESKTOP_NAME) == 0 ||
-        program_section(name + 8) != section || nentries == MAX_ENTRIES) {
-        return; /* The compositor and the built-ins are not configured launchers. */
-    }
-    struct entry *e = &entries[nentries];
-    memset(e, 0, sizeof *e);
-    snprintf(e->name, sizeof e->name, "%s", name + 8);
-    e->section = section;
-    snprintf(e->spec, sizeof e->spec, "%s", value);
-    int argc = 0;
-    size_t len = 0;
-    for (char *w = strtok(e->spec, " \t"); w != NULL && argc < 15;
-         w = strtok(NULL, " \t")) {
-        e->argv[argc++] = w;
-        len += (size_t)snprintf(e->key + len, sizeof e->key - len,
-                               argc > 1 ? " %s" : "%s", w);
-    }
-    e->argv[argc] = NULL;
-    if (argc > 0) {
-        nentries++;
-    }
-}
-
-static void builtin(struct entry *e, const char *name, enum builtin_entry type)
-{
-    memset(e, 0, sizeof *e);
-    snprintf(e->name, sizeof e->name, "%s", name);
-    e->builtin = type;
-    e->section = SECTION_PROGRAMS;
-}
-
-static void load(void)
-{
-    int host = selected - napps;
-    /* The reboot and power off rows follow the entries: each stays itself. */
-    int tail = host == nentries ? 0 : host == nentries + 1 ? 1 : -1;
-    char name[sizeof entries[0].name] = "";
-    if (host >= 0 && host < nentries) {
-        snprintf(name, sizeof name, "%s", entries[host].name);
-    }
-    memset(&entries[0], 0, sizeof entries[0]);
-    builtin(&entries[0], DESKTOP_NAME, BUILTIN_DESKTOP);
-    builtin(&entries[1], "files", BUILTIN_FILES);
-    nentries = 2;
-    for (enum section s = SECTION_PROGRAMS; s < SECTIONS; s++) {
-        rc_read(program, &s);
-    }
-    if (host < 0) {
-        invalidate_grid_cache();
-        return;
-    }
-    selected = napps + (tail >= 0 ? nentries + tail : 0);
-    for (int i = 0; name[0] && i < nentries; i++) {
-        if (strcmp(entries[i].name, name) == 0) {
-            selected = napps + i;
-            break;
-        }
-    }
-    invalidate_grid_cache();
-}
-
-static int bytes(const char *s, unsigned long long *out)
-{
-    unsigned long long n = 0;
-    if (!*s) {
-        return 0;
-    }
-    for (; *s; s++) {
-        if (*s < '0' || *s > '9' || n > (ULLONG_MAX - (*s - '0')) / 10) {
-            return 0;
-        }
-        n = n * 10 + (unsigned)(*s - '0');
-    }
-    *out = n;
-    return 1;
-}
-
-/* Replace one snapshot, retaining marks and focus by full, validated name. */
-static void load_apps(void)
-{
-    size_t size = 8192;
-    char *data = NULL;
-    for (;;) {
-        char *p = realloc(data, size);
-        if (p == NULL) {
-            free(data);
-            snprintf(list_error, sizeof list_error, _("Cannot refresh containers: out of memory."));
-            return; /* Keep the last good snapshot, including its marks. */
-        }
-        data = p;
-        data[0] = data[size - 1] = '\0';
-        base_apps(data, size);
-        data[size - 1] = '\0';
-        if (strlen(data) < size - 1) {
-            break;
-        }
-        if (size > (size_t)-1 / 2) {
-            free(data);
-            snprintf(list_error, sizeof list_error, _("Cannot refresh containers: list too large."));
-            return;
-        }
-        size *= 2;
-    }
-
-    size_t capacity = 1;
-    for (char *p = data; *p; p++) {
-        capacity += *p == '\n';
-    }
-    if (capacity > (size_t)(INT_MAX - MAX_ENTRIES - 2) ||
-        capacity > (size_t)-1 / sizeof(struct app)) {
-        free(data);
-        snprintf(list_error, sizeof list_error, _("Cannot refresh containers: too many rows."));
-        return;
-    }
-    struct app *next = calloc(capacity, sizeof *next);
-    if (next == NULL) {
-        free(data);
-        snprintf(list_error, sizeof list_error, _("Cannot refresh containers: out of memory."));
-        return;
-    }
-
-    int count = 0, invalid = 0, focus = -1;
-    int host = selected - napps;
-    const char *focus_name = host < 0 ? apps[selected].name : NULL;
-    for (char *line = data; line && *line;) {
-        char *end = strchr(line, '\n');
-        if (end) {
-            *end++ = '\0';
-        }
-        char *field[5];
-        int fields = base_split_tsv(line, field, 5);
-        struct app a = { 0 };
-        int valid = fields == 5 && base_valid_app_name(field[0], 1) && base_app_state_valid(field[1]) &&
-                    bytes(field[2], &a.ram) && bytes(field[3], &a.swap);
-        for (int i = 0; valid && i < count; i++) {
-            if (strcmp(next[i].name, field[0]) == 0) {
-                valid = 0;
-            }
-        }
-        if (valid) {
-            a.name = field[0];
-            a.state = field[1];
-            a.error = field[4];
-            for (char *p = a.error; *p; p++) {
-                if ((unsigned char)*p < 32 || (unsigned char)*p == 127) {
-                    *p = ' ';
-                }
-            }
-            for (int i = 0; i < napps; i++) {
-                if (strcmp(apps[i].name, a.name) == 0) {
-                    a.marked = apps[i].marked;
-                    break;
-                }
-            }
-            if (focus_name && strcmp(focus_name, a.name) == 0) {
-                focus = count;
-            }
-            next[count++] = a;
-        } else {
-            invalid++;
-        }
-        line = end;
-    }
-    if (host >= 0) {
-        selected = count + host;
-    } else if (focus >= 0) {
-        selected = focus;
-    } else {
-        selected = count; /* A vanished target must not select a different container. */
-    }
-    free(apps);
-    free(app_data);
-    apps = next;
-    app_data = data;
-    napps = count;
-    /* An open home asked for that failed says so in its own line too, not
-     * "accepted"; the line below it gives the reason. */
-    for (int i = 0; opening[0] && i < napps; i++) {
-        if (strcmp(apps[i].name, opening) != 0) {
-            continue;
-        }
-        if (strcmp(apps[i].state, "failed") == 0) {
-            snprintf(last, sizeof last, _("open %s: error"), opening);
-            last_customized = 1;
-        }
-        if (strcmp(apps[i].state, "starting") != 0 && strcmp(apps[i].state, "opening") != 0) {
-            opening[0] = '\0';
-        }
-    }
-    list_error[0] = '\0';
-    if (invalid) {
-        snprintf(list_error, sizeof list_error,
-                 P_("Ignored %d invalid container record.",
-                    "Ignored %d invalid container records.", invalid), invalid);
-    }
-}
-
-static void refresh_job_tail(int id)
-{
-    cached_job_id = id;
-    cached_job_nlines = 0;
-    if (jobs_log(id, cached_job_tail, sizeof cached_job_tail) < 0) {
-        cached_job_valid = 0;
-        return;
-    }
-    cached_job_valid = 1;
-    int n = 0;
-    for (char *p = cached_job_tail; *p && n < 256;) {
-        char *end = strchr(p, '\n');
-        if (end) *end = '\0';
-        char *cr = strrchr(p, '\r'); /* a line rewritten with \r: its last form */
-        cached_job_lines[n++] = cr ? cr + 1 : p;
-        p = end ? end + 1 : p + strlen(p);
-    }
-    cached_job_nlines = n;
-}
-
-static int log_split(void);
-
-static uint64_t home_fnv_bytes(uint64_t h, const void *data, size_t len)
-{
-    const unsigned char *p = data;
-    for (size_t i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-static uint64_t home_fnv_str(uint64_t h, const char *s)
-{
-    if (!s) s = "";
-    return home_fnv_bytes(h, s, strlen(s) + 1);
-}
-
-static int home_busy(void)
-{
-    if (opening[0] || log_shown || jobs_shown) return 1;
-    for (int i = 0; i < napps; i++) {
-        const char *st = apps[i].state;
-        if (strcmp(st, "starting") == 0 || strcmp(st, "opening") == 0 ||
-            strcmp(st, "stopping") == 0 || strcmp(st, "freezing") == 0) {
-            return 1;
-        }
-    }
-    for (int i = 0; i < njobs; i++) {
-        if (!jobs_ended(&jobs[i])) return 1;
-    }
-    return 0;
-}
-
-static uint64_t home_snapshot_hash(void)
-{
-    uint64_t h = 14695981039346656037ULL;
-    /* The top bar's clock and CPU/memory figures refresh with this bucket:
-     * at most 5 s old even while idle, so the idle redraw rate is one in 5 s. */
-    time_t tick = time(NULL) / 5;
-    h = home_fnv_bytes(h, &tick, sizeof tick);
-    h = home_fnv_bytes(h, &napps, sizeof napps);
-    for (int i = 0; i < napps; i++) {
-        h = home_fnv_str(h, apps[i].name);
-        h = home_fnv_str(h, apps[i].state);
-        h = home_fnv_str(h, apps[i].error);
-        h = home_fnv_bytes(h, &apps[i].ram, sizeof apps[i].ram);
-        h = home_fnv_bytes(h, &apps[i].swap, sizeof apps[i].swap);
-    }
-    h = home_fnv_str(h, tasks);
-    h = home_fnv_bytes(h, &njobs, sizeof njobs);
-    for (int i = 0; i < njobs; i++) {
-        h = home_fnv_bytes(h, &jobs[i].id, sizeof jobs[i].id);
-        h = home_fnv_bytes(h, &jobs[i].status, sizeof jobs[i].status);
-        h = home_fnv_str(h, jobs[i].state);
-        h = home_fnv_str(h, jobs[i].kind);
-        h = home_fnv_str(h, jobs[i].last);
-    }
-    h = home_fnv_str(h, last);
-    h = home_fnv_str(h, list_error);
-    return h;
-}
-
-static void refresh(void)
-{
-    char why[256];
-    load_apps();
-    base_tasks(tasks, sizeof tasks);
-    njobs = jobs_list(jobs, JOBS_ROWS_MAX, why, sizeof why);
-    if (njobs < 0) {
-        njobs = 0; /* no service: no jobs to show */
-    }
-    if (job_selected >= njobs) {
-        job_selected = njobs > 0 ? njobs - 1 : 0;
-    }
-    if (jobs_shown && njobs > 0) {
-        refresh_job_tail(jobs[job_selected].id);
-    } else {
-        cached_job_id = -1;
-        cached_job_valid = 0;
-    }
-    log_dirty = 1;
-    if (log_shown) {
-        log_total = log_split();
-    }
-    uint64_t hash = home_snapshot_hash();
-    if (!last_refresh_valid || hash != last_refresh_hash || log_shown || jobs_shown) {
-        last_refresh_hash = hash;
-        last_refresh_valid = 1;
-        refresh_changed = 1;
-        panel_containers_invalidate();
-        invalidate_grid_cache();
-    } else {
-        refresh_changed = 0;
-    }
-    refresh_at = uptime() + (home_busy() ? REFRESH_MS : REFRESH_IDLE_MS) / 1000.0;
-}
-
-static void text(int col, int row, const char *s, uint32_t fg, uint32_t bg);
-
-/* How many jobs run and wait, for the line over the grid. */
-static void jobs_summary(char *out, size_t size)
-{
-    int running = 0, waiting = 0;
-    for (int i = 0; i < njobs; i++) {
-        running += strcmp(jobs[i].state, "running") == 0 || strcmp(jobs[i].state, "stopping") == 0;
-        waiting += strcmp(jobs[i].state, "queued") == 0;
-    }
-    out[0] = '\0';
-    if (running || waiting) {
-        /* TRANSLATORS: J is the key name; keep it. */
-        snprintf(out, size, _("   system jobs: %d running, %d waiting (J)"), running, waiting);
-    }
-}
-
-/* The system jobs, a line each from row 3, the selected one's output under
- * them, down to the footer. */
-static void draw_jobs(int footer)
-{
-    char line[1024];
-    int cols = screen_cols(), shown = footer - 3 - 6;
-    if (shown < 1) shown = 1;
-    /* TRANSLATORS: K and Esc are key names; keep them. */
-    text(1, 2, _("System jobs, one at a time in order: id, kind, state, its arguments, who asked   "
-                 "K: remove or stop   Esc: back"), FG, BG);
-    if (!njobs) {
-        text(1, 3, _("No system job yet."), FG, BG);
-        return;
-    }
-    int first = job_selected >= shown ? job_selected - shown + 1 : 0;
-    for (int i = first; i < njobs && i - first < shown; i++) {
-        const struct jobs_row *j = &jobs[i];
-        char how[48] = "";
-        if (strcmp(j->state, "queued") == 0) {
-            snprintf(how, sizeof how, _("(%d before it)"), j->position);
-        } else if (jobs_ended(j)) {
-            snprintf(how, sizeof how, _("(status %d)"), j->status);
-        }
-        snprintf(line, sizeof line, "%5d  %-18s %-16s %-14s %.80s  [%s]", j->id, j->kind, jobs_state_label(j->state),
-                 how, j->args, j->from);
-        int row = 3 + i - first, on = i == job_selected;
-        uint32_t fg = on ? ON_ACCENT : strcmp(j->state, "failed") == 0 ? ERROR : FG;
-        screen_fill(1, row, cols - 2, 1, on ? ACCENT : BG);
-        text(1, row, line, fg, on ? ACCENT : BG);
-        ui_hit(1, row, cols - 2, 1, HIT_JOB + i);
-    }
-    const struct jobs_row *j = &jobs[job_selected];
-    int top = 3 + (njobs - first < shown ? njobs - first : shown) + 1, rows = footer - top - 1;
-    snprintf(line, sizeof line, _("Output of job %d, its last lines:"), j->id);
-    text(1, top, line, ACCENT_TEXT, BG);
-    if (rows < 1) return;
-    if (cached_job_id != j->id || !cached_job_valid) {
-        refresh_job_tail(j->id);
-    }
-    if (!cached_job_valid) return;
-    int n = cached_job_nlines;
-    for (int i = n > rows ? n - rows : 0, row = top + 1; i < n; i++, row++) {
-        text(2, row, cached_job_lines[i], FG, BG);
-    }
-}
-
-/* What runs in the task called key, from base_tasks, or "not running". */
-static const char *task_of(const char *key, char *out, size_t size)
-{
-    size_t k = strlen(key);
-    const char *line = tasks;
-
-    while (line != NULL && *line != '\0') {
-        const char *next = strchr(line, '\n');
-        size_t linelen = next ? (size_t)(next - line) : strlen(line);
-        if (linelen > k && strncmp(line, key, k) == 0 && line[k] == ':') {
-            const char *rest = line + k + 1;
-            while (rest < line + linelen && (*rest == ' ' || *rest == '\t')) {
-                rest++;
-            }
-            int rlen = (int)(line + linelen - rest);
-            snprintf(out, size, "%.*s", rlen < (int)size ? rlen : (int)size - 1, rest);
-            return out;
-        }
-        line = next ? next + 1 : NULL;
-    }
-    return _("not running");
-}
-
-static int marked_count(void)
-{
-    int count = 0;
-    for (int i = 0; i < napps; i++) {
-        count += apps[i].marked != 0;
-    }
-    return count;
-}
-
-/* All drawing is bounded by physical character cells. */
-static void text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
-{
-    if (col >= 0 && col < screen_cols() && row >= 0 && row < screen_rows()) {
-        screen_text(col, row, s, fg, bg);
-    }
-}
-
-/* A message line under the grid: s cut to the screen with an ellipsis. */
-static void message_line(int row, const char *s, uint32_t color)
-{
-    char part[512];
-    int width = screen_cols() - 2;
-    if (width <= 0 || !*s || row < 0 || row >= screen_rows()) {
-        return;
-    }
-    ui_fit(part, sizeof part, s, width, 0);
-    textsel_put(1, row, part, color, BG);
-}
-
-static int footer_rows(void)
-{
-    return 4;
-}
-
-static int visible_rows(void)
-{
-    int n = screen_rows() - footer_rows() - 3;
-    return n > 0 ? n : 1;
-}
-
-static int grid_columns(void)
-{
-    int n = (screen_cols() - 2) / 26;
-    return n < 1 ? 1 : n > 5 ? 5 : n;
-}
-
-static int grid_width(void)
-{
-    int n = (screen_cols() - 2) / grid_columns();
-    return n > 0 ? n : 1;
-}
-
-/* The grid's lines: from row 2 down to the footer. */
-static int list_rows(void)
-{
-    int n = screen_rows() - footer_rows() - 2;
-    return n > 0 ? n : 1;
-}
-
-/* The grid: each section's title on a line of its own, then its tiles,
- * columns to a tile row, each tile two lines and a blank one under it.
- * Lines count from the list's top (row 2); tile rows over all sections. The
- * list's positions run containers, then entries (load keeps them in section
- * order), then reboot and power off at the end of the last section. */
-struct grid {
-    int columns;
-    int start[SECTIONS], count[SECTIONS]; /* the section's list positions */
-    int title[SECTIONS];                  /* its title's line; -1: empty, not shown */
-    int first_row[SECTIONS];              /* the tile rows above it */
-    int rows, lines;                      /* tile rows; lines down to the last tile's end */
-};
-
-static struct grid grid_layout(void)
-{
-    struct grid g = { .columns = grid_columns() };
-    int programs = 0;
-    while (programs < nentries && entries[programs].section == SECTION_PROGRAMS) {
-        programs++;
-    }
-    g.count[SECTION_CONTAINERS] = napps;
-    g.count[SECTION_PROGRAMS] = programs;
-    g.count[SECTION_SYSTEM] = nentries - programs + 2; /* with reboot and power off */
-    int line = 0;
-    for (int s = 0; s < SECTIONS; s++) {
-        int rows = (g.count[s] + g.columns - 1) / g.columns;
-        g.start[s] = s > 0 ? g.start[s - 1] + g.count[s - 1] : 0;
-        g.first_row[s] = g.rows;
-        g.title[s] = rows > 0 ? line : -1;
-        line += rows > 0 ? 1 + 3 * rows : 0;
-        g.rows += rows;
-    }
-    g.lines = line > 0 ? line - 1 : 0;
-    return g;
-}
-
-/* Where list position pos is: its section (returned), its tile row over
- * all sections, its column, and the line its tile starts on. */
-static int grid_place(const struct grid *g, int pos, int *row, int *column, int *line)
-{
-    int last = g->start[SECTIONS - 1] + g->count[SECTIONS - 1] - 1;
-    pos = pos < 0 ? 0 : pos > last ? last : pos;
-    int s = SECTIONS - 1;
-    while (s > 0 && (pos < g->start[s] || g->count[s] == 0)) {
-        s--;
-    }
-    int k = pos - g->start[s];
-    *row = g->first_row[s] + k / g->columns;
-    *column = k % g->columns;
-    *line = g->title[s] + 1 + k / g->columns * 3;
-    return s;
-}
-
-/* First list position and item count (1..g->columns) of tile row `row`. */
-static void grid_row_info(const struct grid *g, int row, int *start, int *len)
-{
-    int s = SECTIONS - 1;
-    while (s > 0 && (row < g->first_row[s] || g->count[s] == 0)) {
-        s--;
-    }
-    int k = (row - g->first_row[s]) * g->columns;
-    int rem = g->count[s] - k;
-    *start = g->start[s] + k;
-    *len = rem < g->columns ? rem : g->columns;
-}
-
-/* Move vertically across the grid while staying in target_col whenever a row
- * further in that direction fills target_col (skipping shorter rows whose
- * target_col cell is empty). Only when no further row in that direction has
- * target_col does a step land on the adjacent/target row's last item (the
- * caller keeps target_col sticky so reversing returns to it); at the top or
- * bottom row, stay put instead of drifting sideways. Titles are skipped. */
-static int grid_move_col(const struct grid *g, int pos, int rows, int target_col)
-{
-    if (rows == 0 || g->rows <= 0) {
-        return pos;
-    }
-    int row, column, line;
-    grid_place(g, pos, &row, &column, &line);
-    if (target_col < 0 || target_col >= g->columns) {
-        target_col = column;
-    }
-    int step = rows > 0 ? 1 : -1;
-    if (rows == 1 || rows == -1) {
-        for (int r = row + step; r >= 0 && r < g->rows; r += step) {
-            int rstart, rlen;
-            grid_row_info(g, r, &rstart, &rlen);
-            if (target_col < rlen) {
-                return rstart + target_col;
-            }
-        }
-        int adj = row + step;
-        if (adj < 0 || adj >= g->rows) {
-            return pos;
-        }
-        int rstart, rlen;
-        grid_row_info(g, adj, &rstart, &rlen);
-        return rstart + rlen - 1;
-    }
-    int to = row + rows;
-    if (to < 0) to = 0;
-    if (to >= g->rows) to = g->rows - 1;
-    if (to == row) {
-        return pos;
-    }
-    for (int r = to; r >= 0 && r < g->rows; r += step) {
-        int rstart, rlen;
-        grid_row_info(g, r, &rstart, &rlen);
-        if (target_col < rlen) {
-            return rstart + target_col;
-        }
-    }
-    int rstart, rlen;
-    grid_row_info(g, to, &rstart, &rlen);
-    return rstart + rlen - 1;
-}
-
-static void grid_step_vertical(int rows)
-{
-    struct grid g = grid_layout();
-    int last_item = napps + nentries + 1;
-    if (sticky_col < 0 || sticky_cols != g.columns || sticky_pos != selected) {
-        int tile_row, column, line;
-        grid_place(&g, selected, &tile_row, &column, &line);
-        sticky_col = column;
-        sticky_cols = g.columns;
-    }
-    selected = grid_move_col(&g, selected, rows, sticky_col);
-    if (selected < 0) selected = 0;
-    if (selected > last_item) selected = last_item;
-    sticky_pos = selected;
-}
-
-static void grid_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
-{
-    char out[512];
-    ui_fit(out, sizeof out, s, grid_width() - 2, 0);
-    text(col, row, out, fg, bg);
-}
-
-/* Left/Right: the previous/next position; Up/Down: keep the grid column across
- * shorter rows and section titles; PgUp/PgDn: jump a page of tile rows. */
-static void move_selection(int key)
-{
-    int last_item = napps + nentries + 1, page = list_rows() / 3;
-    int rows = key == K_PGUP || key == K_PGDN ? (page > 0 ? page : 1) : 1;
-    if (key == K_BOL) {
-        selected = 0;
-        sticky_col = -1;
-        sticky_pos = -1;
-    } else if (key == K_EOL) {
-        selected = last_item;
-        sticky_col = -1;
-        sticky_pos = -1;
-    } else if (key == K_LEFT || key == K_RIGHT) {
-        selected += key == K_LEFT ? -1 : 1;
-        sticky_col = -1;
-        sticky_pos = -1;
-    } else {
-        grid_step_vertical(key == K_UP || key == K_PGUP ? -rows : rows);
-        return;
-    }
-    if (selected < 0) selected = 0;
-    if (selected > last_item) selected = last_item;
-}
-
-static const struct app *error_app(void)
-{
-    if (selected < napps && (apps[selected].error[0] ||
-                             strcmp(apps[selected].state, "failed") == 0)) {
-        return &apps[selected];
-    }
-    for (int i = 0; i < napps; i++) {
-        if (apps[i].error[0] || strcmp(apps[i].state, "failed") == 0) {
-            return &apps[i];
-        }
-    }
-    return NULL;
-}
-
-/* One line of the kernel ring buffer: past its "<PRI>[SECONDS] " prefix,
- * kept when a program wrote it (say.c writes /dev/kmsg; the kernel gives such
- * lines the user facility, PRI >= 8, and its own lines facility 0). */
-static char *locachy_klog_line(char *s)
-{
-    int pri = -1;
-    if (*s == '<') {
-        char *end = NULL;
-        long v = strtol(s + 1, &end, 10);
-        if (end && *end == '>' && end > s + 1 && v >= 0) pri = (int)v;
-        while (*s && *s != '>') s++;
-        if (*s == '>') s++;
-    }
-    return pri >= 8 ? s : NULL;
-}
-
-static int log_split(void)
-{
-    log_buf[0] = '\0';
-    if (log_system) {
-        int cap = klogctl(10, NULL, 0);
-        if (cap > 0) {
-            char *raw = malloc((size_t)cap + 1);
-            int got = raw ? klogctl(3, raw, cap) : -1;
-            if (raw && got > 0) {
-                int start = got > (int)sizeof log_buf - 1 ? got - ((int)sizeof log_buf - 1) : 0;
-                if (start > 0) {
-                    const char *nl = memchr(raw + start, '\n', (size_t)(got - start));
-                    if (nl) start = (int)(nl + 1 - raw);
-                }
-                memcpy(log_buf, raw + start, (size_t)(got - start));
-                log_buf[got - start] = '\0';
-            }
-            free(raw);
-        }
-    } else if (log_name[0] && base_valid_app_name(log_name, 1)) {
-        char path[384];
-        snprintf(path, sizeof path, "%s/%s.log", HOME_APP_RUN, log_name);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            off_t end = lseek(fd, 0, SEEK_END);
-            off_t start = end > (off_t)sizeof log_buf - 1 ? end - (off_t)sizeof log_buf + 1 : 0;
-            ssize_t got = pread(fd, log_buf, sizeof log_buf - 1, start);
-            close(fd);
-            if (got > 0) log_buf[got] = '\0';
-        }
-    }
-    int count = 0;
-    for (char *p = log_buf; *p && count < HOME_LOG_LINES;) {
-        char *end = strchr(p, '\n');
-        if (end) *end = '\0';
-        char *cr = strrchr(p, '\r');
-        while (cr && cr[1] == '\0' && cr > p) {
-            *cr = '\0';
-            cr = strrchr(p, '\r');
-        }
-        char *line = cr ? cr + 1 : p;
-        for (char *c = line; *c; c++) {
-            if ((unsigned char)*c < 32 || (unsigned char)*c == 127) *c = ' ';
-        }
-        if (log_system) line = locachy_klog_line(line);
-        if (line && line[0]) log_all[count++] = line;
-        p = end ? end + 1 : p + strlen(p);
-    }
-    log_cached_system = log_system;
-    snprintf(log_cached_name, sizeof log_cached_name, "%s", log_name);
-    log_dirty = 0;
-    log_total = count;
-    return count;
-}
-
-
-static void open_logs(void)
-{
-    if (log_shown) {
-        log_shown = 0;
-        textsel_clear();
-        invalidate_grid_cache();
-        return;
-    }
-    jobs_shown = 0;
-    log_shown = 1;
-    log_from = 0;
-    textsel_clear();
-    const struct app *err = error_app();
-    const char *want = selected < napps ? apps[selected].name : err ? err->name : NULL;
-    if (want && base_valid_app_name(want, 1)) {
-        snprintf(log_name, sizeof log_name, "%s", want);
-        log_system = 0;
-    } else {
-        log_name[0] = '\0';
-        log_system = 1;
-    }
-    log_dirty = 1;
-    log_total = log_split();
-    invalidate_grid_cache();
-}
-
-static void scroll_log(int delta, int page_rows)
-{
-    if (page_rows < 1) page_rows = 1;
-    int most = log_total > page_rows ? log_total - page_rows : 0;
-    log_from += delta;
-    if (log_from < 0) log_from = 0;
-    if (log_from > most) log_from = most;
-}
-
-static void draw_logs(int footer)
-{
-    char line[1024], where[96] = "", target[384];
-    int cols = screen_cols(), body_rows = footer - 3;
-    if (body_rows < 1) body_rows = 1;
-    if (log_dirty || log_cached_system != log_system ||
-        (!log_system && strcmp(log_cached_name, log_name) != 0)) {
-        log_total = log_split();
-    }
-    int most = log_total > body_rows ? log_total - body_rows : 0;
-    if (log_from < 0) log_from = 0;
-    if (log_from > most) log_from = most;
-    int last_line = log_total - log_from;
-    int first_line = last_line - body_rows < 0 ? 0 : last_line - body_rows;
-    if (last_line > first_line) {
-        snprintf(where, sizeof where, _("lines %d-%d of %d"), first_line + 1, last_line, log_total);
-    }
-    if (log_system) {
-        snprintf(target, sizeof target, "%s", _("system log"));
-    } else {
-        snprintf(target, sizeof target, "%s/%s.log", HOME_APP_RUN, log_name);
-    }
-    /* TRANSLATORS: Tab, PgUp/PgDn, Ctrl+C, Ctrl+A and Esc are key names; keep them. */
-    snprintf(line, sizeof line, _("Log: %s  %s%sTab: %s  PgUp/PgDn: scroll  Ctrl+A, Ctrl+C: copy all  Esc: back"),
-             target, where, where[0] ? "  " : "",
-             log_system && log_name[0] ? _("container log") : _("system log"));
-    text(1, 2, line, ACCENT_TEXT, BG);
-    ui_hit(1, 3, cols - 2, body_rows, HIT_LOG);
-    if (log_total == 0) {
-        textsel_put(2, 3, log_system ? _("No LOCachy system log lines found.") :
-                    _("No log yet for this container (press Tab for the system log)."), FG, BG);
-        return;
-    }
-    char clipped[512];
-    for (int i = first_line, row = 3; i < last_line && row < footer; i++, row++) {
-        ui_fit(clipped, sizeof clipped, log_all[i], cols - 3 > 0 ? cols - 3 : 1, 0);
-        textsel_put(2, row, clipped, FG, BG);
-    }
-}
-
-static void copy_log(int all)
-{
-    char msg[512], *text = NULL;
-    if (all) {
-        size_t size = 0;
-        FILE *out = open_memstream(&text, &size);
-        if (!out) return;
-        log_dirty = 1;
-        int n = log_split();
-        for (int i = 0; i < n; i++) fprintf(out, "%s\n", log_all[i]);
-        fclose(out);
-        if (!text || !text[0]) {
-            free(text);
-            last_customized = 1;
-            snprintf(last, sizeof last, "%s", _("Nothing to copy here."));
-            return;
-        }
-    } else {
-        text = textsel_get();
-        if (!text || !text[0]) {
-            free(text);
-            const struct app *a = error_app();
-            if (a && a->error[0]) {
-                textsel_copy(0, a->error, msg, sizeof msg);
-                if (msg[0]) {
-                    last_customized = 1;
-                    snprintf(last, sizeof last, "%s", msg);
-                }
-            } else {
-                last_customized = 1;
-                snprintf(last, sizeof last, "%s",
-                         _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
-            }
-            return;
-        }
-    }
-    textsel_copy(0, text, msg, sizeof msg);
-    if (msg[0]) {
-        last_customized = 1;
-        snprintf(last, sizeof last, "%s", msg);
-    }
-    free(text);
-}
-
-static int grid_scroll_for(const struct grid *g, int cur_scroll, int height)
-{
-    int tile_row, column, at;
-    int s = grid_place(g, selected, &tile_row, &column, &at);
-    int top = tile_row == g->first_row[s] ? g->title[s] : at;
-    if (cur_scroll > top) cur_scroll = top;
-    if (at + 2 > cur_scroll + height) cur_scroll = at + 2 - height;
-    int max_scroll = g->lines > height ? g->lines - height : 0;
-    if (cur_scroll > max_scroll) cur_scroll = max_scroll;
-    if (cur_scroll < 0) cur_scroll = 0;
-    return cur_scroll;
-}
-
-static void draw_tile(const struct grid *g, int pos, int width, int footer, int add_hit)
-{
-    char line[1024], state[200];
-    int tile_row, column, at;
-    grid_place(g, pos, &tile_row, &column, &at);
-    int row = 2 + at - scroll, col = 1 + column * width;
-    if (row < 2 || row + 1 >= footer) return;
-    uint32_t fg = pos == selected ? ON_ACCENT : FG, bg = pos == selected ? ACCENT : BG;
-    screen_fill(col, row, width - 1, 2, bg);
-    if (pos < napps) {
-        if (pos != selected && strcmp(apps[pos].state, "failed") == 0) fg = ERROR;
-        snprintf(line, sizeof line, "[%c] %s", apps[pos].marked ? 'x' : ' ', apps[pos].name);
-        grid_text(col + 1, row, line, fg, bg);
-        snprintf(line, sizeof line, "%s  %llu/%llu MiB", base_app_state_label(apps[pos].state),
-                 apps[pos].ram / MIB, apps[pos].swap / MIB);
-    } else if (pos < napps + nentries) {
-        const struct entry *e = &entries[pos - napps];
-        grid_text(col + 1, row, entry_label(e), fg, bg);
-        snprintf(line, sizeof line, "%s", e->builtin == BUILTIN_DESKTOP ? _("Open the shared desktop") :
-                 e->builtin == BUILTIN_FILES ? _("home and the shared folders") :
-                 task_of(e->key, state, sizeof state));
-    } else {
-        grid_text(col + 1, row, pos == napps + nentries ? _("reboot") : _("power off"), fg, bg);
-        line[0] = '\0';
-    }
-    grid_text(col + 1, row + 1, line, fg, bg);
-    if (add_hit) ui_hit(col, row, width - 1, 2, HIT_ROW + pos);
-}
-
-/* ready also tells the log that home waits for keys (drive.py's prompt). */
-static void draw_output(int ready, int out_idx, int force_full)
-{
-    char line[1024], failure[1024] = "";
-    int cols = screen_cols(), rows = screen_rows();
-    int footer = rows - footer_rows(), visible = visible_rows();
-    const struct app *a = error_app();
-    if (a) {
-        snprintf(failure, sizeof failure, "%s: %s [%.80s]", base_app_state_label(a->state),
-                 a->error[0] ? a->error : _("No failure reason reported."), a->name);
-    }
-    const char *last_msg = last_customized ? last : _(last);
-    const char *err_msg = action_error[0] ? action_error : list_error[0] ? list_error : failure;
-
-    int grid_mode = confirming == CONF_NONE && !jobs_shown && !log_shown;
-    int is_active_output = !screen_is_extended() || home_output == screen_output_current();
-
-    /* Fast path: when only the selected tile moved within the same grid layout
-     * and scroll position (and the footer, the text selection and the mode did
-     * not change), repaint only the previous and new selected tiles instead of
-     * wiping the entire screen. */
-    if (!force_full && !ready && grid_mode && out_idx >= 0 && out_idx < HOME_OUTPUTS) {
-        struct home_grid_cache *gc = &grid_cache[out_idx];
-        if (gc->valid && gc->cols == cols && gc->rows == rows &&
-            gc->napps == napps && gc->nentries == nentries &&
-            footer_drawn_valid && !textsel_active() &&
-            strcmp(footer_drawn_last, last_msg) == 0 && strcmp(footer_drawn_err, err_msg) == 0) {
-            struct grid g = grid_layout();
-            int new_scroll = grid_scroll_for(&g, scroll, list_rows());
-            if (new_scroll == gc->scroll && new_scroll == scroll) {
-                int old_sel = gc->selected;
-                if (old_sel != selected) {
-                    int width = grid_width();
-                    if (old_sel >= 0 && old_sel < napps + nentries + 2) {
-                        draw_tile(&g, old_sel, width, footer, 0);
-                    }
-                    if (selected >= 0 && selected < napps + nentries + 2) {
-                        draw_tile(&g, selected, width, footer, 0);
-                    }
-                    gc->selected = selected;
-                }
-                /* The top bar's status, which changes while the selection moves: screen_bar
-                 * draws only the fields that changed. */
-                screen_bar(_("home"), NULL);
-                screen_flush();
-                return;
-            }
-        }
-    }
-
-    if (cols > 0 && rows > 0) {
-        screen_fill(0, 0, cols, rows, BG);
-    }
-    ui_hits_clear();
-    int need_textsel = 0;
-    if (is_active_output) {
-        need_textsel = log_shown || !textsel_cached_valid || textsel_cached_log != log_shown ||
-                       textsel_cached_cols != cols || textsel_cached_rows != rows ||
-                       textsel_cached_out != home_output ||
-                       strcmp(textsel_cached_last, last_msg) != 0 ||
-                       strcmp(textsel_cached_err, err_msg) != 0;
-        if (need_textsel) {
-            textsel_frame();
-            textsel_cached_valid = 1;
-            textsel_cached_log = log_shown;
-            textsel_cached_cols = cols;
-            textsel_cached_rows = rows;
-            textsel_cached_out = home_output;
-            snprintf(textsel_cached_last, sizeof textsel_cached_last, "%s", last_msg);
-            snprintf(textsel_cached_err, sizeof textsel_cached_err, "%s", err_msg);
-        }
-    }
-    screen_bar(_("home"), NULL);
-    char summary[160];
-    jobs_summary(summary, sizeof summary);
-    snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"),
-             napps, marked_count(), summary);
-    text(1, 1, line, ACCENT_TEXT, BG);
-
-    if (confirming != CONF_NONE) {
-        if (confirming == CONF_STOP) {
-            /* TRANSLATORS: Y and N are the confirmation keys; keep them. */
-            snprintf(line, sizeof line,
-                     P_("Y/N: Stop %d container completely?",
-                        "Y/N: Stop %d containers completely?", nstop), nstop);
-        } else if (confirming == CONF_PROGRAM) {
-            /* TRANSLATORS: Y and N are the confirmation keys; keep them. %s is a host program name. */
-            snprintf(line, sizeof line, _("Y/N: Close host program %s?"), entries[stop_program].name);
-        } else if (confirming == CONF_REBOOT) {
-            /* TRANSLATORS: Y and N are the confirmation keys; keep them. */
-            snprintf(line, sizeof line, _("Y/N: Reboot the host?"));
-        } else if (confirming == CONF_JOB && job_asked_running) {
-            /* TRANSLATORS: Y and N are the confirmation keys; keep them. */
-            snprintf(line, sizeof line, _("Y/N: Stop system job %d while it runs? A package transaction stopped "
-                                          "midway can leave the system half-changed."), job_asked);
-        } else if (confirming == CONF_JOB) {
-            /* TRANSLATORS: Y and N are the confirmation keys; keep them. */
-            snprintf(line, sizeof line, _("Y/N: Remove system job %d from the queue? It has not started."), job_asked);
-        } else if (confirming == CONF_OWN_TOR) {
-            if (nstop == 1) {
-                /* TRANSLATORS: %s is a container name (e.g. tor-browser). */
-                snprintf(line, sizeof line,
-                         _("Full-system Tor is off: %s will run its own Tor without the host Tor firewall."),
-                         stop_names[0]);
-            } else {
-                snprintf(line, sizeof line,
-                         P_("Full-system Tor is off: %d container will run its own Tor without the host Tor firewall.",
-                            "Full-system Tor is off: %d containers will run their own Tor without the host Tor firewall.",
-                            own_tor_count), own_tor_count);
-            }
-        } else {
-            /* TRANSLATORS: Y and N are the confirmation keys; keep them. */
-            snprintf(line, sizeof line, _("Y/N: Power off the host?"));
-        }
-        text(1, 2, line, ERROR, BG);
-        if (confirming == CONF_OWN_TOR) {
-            text(1, 3, _("Turn Tor on in settings for full-system Tor enforcement, or confirm to start anyway."),
-                 FG, BG);
-        } else if (confirming == CONF_STOP) {
-            for (int i = 0; i < nstop && i < visible; i++) {
-                if (i == visible - 1 && nstop > visible) {
-                    snprintf(line, sizeof line,
-                             P_("... %d more container",
-                                "... %d more containers", nstop - i), nstop - i);
-                    text(1, 3 + i, line, FG, BG);
-                } else {
-                    text(1, 3 + i, stop_names[i], FG, BG);
-                }
-            }
-        }
-    } else if (jobs_shown) {
-        draw_jobs(footer);
-    } else if (log_shown) {
-        draw_logs(footer);
-    } else {
-        /* scroll: the grid's line at row 2. The selected tile stays in view,
-         * with its section's title when it is in the section's first row. */
-        struct grid g = grid_layout();
-        int width = grid_width(), height = list_rows();
-        scroll = grid_scroll_for(&g, scroll, height);
-        for (int s = 0; s < SECTIONS; s++) {
-            int row = 2 + g.title[s] - scroll;
-            if (g.title[s] < 0 || row < 2 || row >= footer) continue;
-            const char *title = _(section_titles[s]);
-            text(1, row, title, ACCENT_TEXT, BG);
-            if (s == SECTION_CONTAINERS) {
-                text(1 + ui_cells(title) + 3, row, _("state, RAM / swap MiB"), FG, BG);
-            }
-        }
-        for (int pos = 0; pos < napps + nentries + 2; pos++) {
-            draw_tile(&g, pos, width, footer, 1);
-        }
-    }
-
-    message_line(footer, last_msg, ACCENT_TEXT);
-    message_line(footer + 1, err_msg, ERROR);
-    if (confirming != CONF_NONE) {
-        /* TRANSLATORS: Y, Enter, N and Esc are confirmation keys; keep them. */
-        int c = ui_button(1, rows - 2, confirming == CONF_OWN_TOR ? _("Y / Enter: start with own Tor") :
-                          _("Y: confirm"), HIT_KEY + 'y');
-        ui_button(c, rows - 2, confirming == CONF_OWN_TOR ? _("N / Esc: cancel") : _("N: cancel"), HIT_KEY + 'n');
-        text(1, rows - 1, _("Any other key cancels without acting."), FG, BG);
-    } else if (log_shown) {
-        /* TRANSLATORS: Tab, Ctrl+C, Ctrl+A, Esc and J are key names; keep them. */
-        int c = ui_button(1, rows - 2, log_system && log_name[0] ? _("Tab: container log") : _("Tab: system log"),
-                          HIT_KEY + '\t');
-        c = ui_button(c, rows - 2, _("Ctrl+C: copy"), HIT_KEY + K_ACT_COPY);
-        c = ui_button(c, rows - 2, _("Ctrl+A: select all"), HIT_KEY + K_ACT_SELECT_ALL);
-        c = ui_button(c, rows - 2, _("J: system jobs"), HIT_KEY + 'j');
-        ui_button(c, rows - 2, _("Esc: back"), HIT_KEY + 27);
-        /* TRANSLATORS: Up/Down/PgUp/PgDn and Super+Esc are key names; keep them. */
-        text(1, rows - 1, _("Arrows/PgUp/PgDn or the wheel: scroll   drag/double-click: select   "
-                            "Super+Esc: home"), FG, BG);
-    } else {
-        /* TRANSLATORS: Enter, Space, R, F, K are key names; keep them. */
-        int c = ui_button(1, rows - 2, _("Enter: open"), HIT_KEY + '\n');
-        c = ui_button(c, rows - 2, _("Space: mark"), HIT_KEY + ' ');
-        c = ui_button(c, rows - 2, _("R: start/resume"), HIT_KEY + 'r');
-        c = ui_button(c, rows - 2, _("F: freeze"), HIT_KEY + 'f');
-        c = ui_button(c, rows - 2, _("K: stop/close"), HIT_KEY + 'k');
-        /* TRANSLATORS: J is the key name; keep it. */
-        c = ui_button(c, rows - 2, jobs_shown ? _("J: containers") : _("J: system jobs"), HIT_KEY + 'j');
-        /* TRANSLATORS: L is the key name; keep it. */
-        ui_button(c, rows - 2, log_shown ? _("L: containers") : _("L: logs"), HIT_KEY + 'l');
-        /* TRANSLATORS: Up/Down/PgUp/PgDn and Super+Esc are key names; keep them. */
-        text(1, rows - 1, _("Arrows/PgUp/PgDn or the wheel: move   double click: open   "
-                            "right click: actions   Super+Esc: home"), FG, BG);
-    }
-    if (is_active_output) {
-        textsel_draw(ON_ACCENT, ACCENT);
-    }
-    if (out_idx >= 0 && out_idx < HOME_OUTPUTS) {
-        if (grid_mode) {
-            grid_cache[out_idx] = (struct home_grid_cache){
-                .valid = 1, .cols = cols, .rows = rows,
-                .napps = napps, .nentries = nentries,
-                .selected = selected, .scroll = scroll
-            };
-        } else {
-            grid_cache[out_idx].valid = 0;
-        }
-    }
-    screen_flush();
-    if (ready) {
-        say("home> ");
-    }
-}
-
-static void draw_mode(int ready, int force_full)
-{
-    int count = screen_is_extended() ? screen_output_count() : 1;
-    char failure[1024] = "";
-    const struct app *a = error_app();
-    if (a) {
-        snprintf(failure, sizeof failure, "%s: %s [%.80s]", base_app_state_label(a->state),
-                 a->error[0] ? a->error : _("No failure reason reported."), a->name);
-    }
-    const char *last_msg = last_customized ? last : _(last);
-    const char *err_msg = action_error[0] ? action_error : list_error[0] ? list_error : failure;
-    int footer_changed = !footer_drawn_valid ||
-                         strcmp(footer_drawn_last, last_msg) != 0 ||
-                         strcmp(footer_drawn_err, err_msg) != 0;
-    int full = force_full || ready || full_redraw_needed || footer_changed;
-    full_redraw_needed = 0;
-    if (count <= 1) {
-        home_output = 0;
-        draw_output(ready, 0, full);
-    } else {
-        if (count > HOME_OUTPUTS) count = HOME_OUTPUTS;
-        if (home_output < 0 || home_output >= count) home_output = 0;
-        output_scroll[home_output] = scroll;
-        /* Every output is a launcher, not a slice of one shared list. Drawing
-         * another output must not change where an activation came from. */
-        for (int i = 0; i < count; i++) {
-            screen_output_select(i);
-            scroll = output_scroll[i];
-            draw_output(0, i, full);
-            output_scroll[i] = scroll;
-        }
-        screen_output_select(home_output);
-        scroll = output_scroll[home_output];
-        if (ready) say("home> ");
-    }
-    if (full) {
-        snprintf(footer_drawn_last, sizeof footer_drawn_last, "%s", last_msg);
-        snprintf(footer_drawn_err, sizeof footer_drawn_err, "%s", err_msg);
-        footer_drawn_valid = 1;
-    }
-}
-
-static void draw(int ready)
-{
-    draw_mode(ready, 1);
-}
-
-static void open_entry(int host);
-
-/* A program of home's that another asked home to run (files_program_request:
- * the top bar's launcher), run as Enter on it runs it; a name not among the
- * configured program_NAME entries (not the built-ins) is refused. 1 if
- * there was a request. */
-static int run_requested(void)
-{
-    char name[OPEN_NAME];
-    if (!files_program_request(name, sizeof name, 1)) {
-        return 0;
-    }
-    load(); /* rc.conf as it is now: settings may have changed it */
-    if (strcmp(name, HOME_REQUEST_REBOOT) == 0 || strcmp(name, HOME_REQUEST_POWEROFF) == 0) {
-        int reboot = strcmp(name, HOME_REQUEST_REBOOT) == 0;
-        clear_confirmation();
-        log_shown = jobs_shown = 0;
-        selected = napps + nentries + (reboot ? 0 : 1);
-        confirming = reboot ? CONF_REBOOT : CONF_POWEROFF;
-        return 1; /* only the existing Y/N confirmation may perform the action */
-    }
-    for (int i = 0; i < nentries; i++) {
-        if (!entries[i].builtin && strcmp(entries[i].name, name) == 0) {
-            say("home: run %s, as asked", entries[i].name);
-            open_entry(i);
-            return 1;
-        }
-    }
-    say("home: a request to run %s refused: not one of home's programs", base_valid_app_name(name, 1) ? name : "?");
-    last_customized = 1;
-    snprintf(last, sizeof last, _("There is no program %s."), base_valid_app_name(name, 1) ? name : "?");
-    return 1;
-}
-
-static void view_files(void)
-{
-    files_view(); /* files keeps native per-output layouts and restores our target */
-    run_requested(); /* the file manager comes back here for one */
-}
-
-/* What other programs asked home for while it was away: one of its programs
- * to run; a folder or a file for its file manager. 1 if there was any. */
-static int take_requests(void)
-{
-    int took = run_requested();
-    if (files_request()) {
-        view_files();
-        took = 1;
-    }
-    return took;
-}
-
-/* Accepted is not completed: no local state changes, including for show. */
-static int request(const char *action, const char *name)
-{
-    char why[256] = "";
-    int rc = base_app_action(action, name, why, sizeof why);
-    why[sizeof why - 1] = '\0';
-    for (char *p = why; *p; p++) {
-        if ((unsigned char)*p < 32 || (unsigned char)*p == 127) {
-            *p = ' ';
-        }
-    }
-    say("home: %s %s: %s%s%s", action, name, rc == 0 ? "accepted" : "error",
-        why[0] ? ": " : "", why);
-    if (rc != 0 && !action_error[0]) {
-        snprintf(action_error, sizeof action_error, "%s %s: %s", action, name,
-                 why[0] ? why : _("Request failed without a reason."));
-    }
-    if (rc == 0) {
-        panel_containers_invalidate();
-        double soon = uptime() + REFRESH_MS / 1000.0;
-        if (refresh_at > soon) refresh_at = soon;
-    }
-    return rc == 0;
-}
-
-static int prepare_own_tor(int is_open)
-{
-    int marked = is_open ? 0 : marked_count(), count = 0;
-    if (own_tor_service_on()) return 0;
-    for (int i = 0; i < napps; i++) {
-        if ((marked ? apps[i].marked : i == selected) &&
-            (strcmp(apps[i].state, "closed") == 0 || strcmp(apps[i].state, "failed") == 0) &&
-            container_tor_only(apps[i].name)) {
-            count++;
-        }
-    }
-    if (!count) return 0;
-    int total = marked ? marked : 1;
-    stop_names = calloc((size_t)total, sizeof *stop_names);
-    if (stop_names) {
-        for (int i = 0; i < napps; i++) {
-            if (marked ? apps[i].marked : i == selected) {
-                size_t size = strlen(apps[i].name) + 1;
-                stop_names[nstop] = malloc(size);
-                if (!stop_names[nstop]) break;
-                memcpy(stop_names[nstop++], apps[i].name, size);
-            }
-        }
-    }
-    if (nstop != total) {
-        clear_confirmation();
-        snprintf(action_error, sizeof action_error, _("Cannot prepare confirmation: out of memory."));
-        return 1;
-    }
-    own_tor_open = is_open;
-    own_tor_count = count;
-    confirming = CONF_OWN_TOR;
-    return 1;
-}
-
-static void act(const char *action)
-{
-    refresh();
-    int marked = marked_count(), accepted = 0, errors = 0;
-    if (!marked && selected >= napps) {
-        last_customized = 1;
-        snprintf(last, sizeof last, _("Select a container or mark containers first."));
-        return;
-    }
-    if (strcmp(action, "start") == 0 && prepare_own_tor(0)) {
-        return;
-    }
-    action_error[0] = '\0';
-    for (int i = 0; i < napps; i++) {
-        if (marked ? apps[i].marked : i == selected) {
-            const char *verb = strcmp(action, "start") == 0 &&
-                               strcmp(apps[i].state, "frozen") == 0 ? "resume" : action;
-            if (request(verb, apps[i].name)) {
-                accepted++;
-            } else {
-                errors++;
-            }
-        }
-    }
-    last_customized = 1;
-    if (strcmp(action, "start") == 0) {
-        snprintf(last, sizeof last,
-                 _("Start/resume: %d accepted, %d error(s); state is refreshed from base."),
-                 accepted, errors);
-    } else {
-        snprintf(last, sizeof last,
-                 _("Freeze: %d accepted, %d error(s); state is refreshed from base."),
-                 accepted, errors);
-    }
-    refresh();
-}
-
-static void clear_confirmation(void)
-{
-    for (int i = 0; i < nstop; i++) {
-        free(stop_names[i]);
-    }
-    free(stop_names);
-    stop_names = NULL;
-    nstop = own_tor_count = 0;
-    confirming = CONF_NONE;
-}
-
-/* Capture names, not row numbers: periodic refresh may reorder or remove rows. */
-static void confirm_stop(void)
-{
-    refresh();
-    int marked = marked_count();
-    if (!marked && selected >= napps) {
-        int host = selected - napps;
-        if (host < nentries && entries[host].builtin) {
-            last_customized = 1;
-            snprintf(last, sizeof last, _("%s is part of home: nothing to close."), entry_label(&entries[host]));
-        } else if (host < nentries) {
-            stop_program = host;
-            confirming = CONF_PROGRAM;
-        } else {
-            last_customized = 1;
-            /* TRANSLATORS: K is the key name; keep it. */
-            snprintf(last, sizeof last, _("K does not power off the host."));
-        }
-        return;
-    }
-    int count = marked ? marked : 1;
-    stop_names = calloc((size_t)count, sizeof *stop_names);
-    if (stop_names) {
-        for (int i = 0; i < napps; i++) {
-            if (marked ? apps[i].marked : i == selected) {
-                size_t size = strlen(apps[i].name) + 1;
-                stop_names[nstop] = malloc(size);
-                if (!stop_names[nstop]) {
-                    break;
-                }
-                memcpy(stop_names[nstop++], apps[i].name, size);
-            }
-        }
-    }
-    if (nstop != count) {
-        clear_confirmation();
-        snprintf(action_error, sizeof action_error, _("Cannot prepare stop confirmation: out of memory."));
-        return;
-    }
-    confirming = CONF_STOP;
-}
-
-/* K on the selected system job: asked about first, whatever its state. */
-static void confirm_job(void)
-{
-    refresh();
-    last_customized = 1;
-    if (job_selected >= njobs) {
-        snprintf(last, sizeof last, "%s", _("No system job is selected."));
-        return;
-    }
-    const struct jobs_row *j = &jobs[job_selected];
-    if (jobs_ended(j)) {
-        snprintf(last, sizeof last, _("System job %d has ended: nothing to stop."), j->id);
-        return;
-    }
-    job_asked = j->id;
-    job_asked_running = strcmp(j->state, "queued") != 0;
-    confirming = CONF_JOB;
-}
-
-/* Not while a system job runs or waits: rebooting would cut it (a package
- * transaction half done). 1 if refused, with why in last. */
-static int jobs_hold_power(const char *what)
-{
-    struct jobs_row running = { 0 };
-    int pending = jobs_pending(&running);
-    if (pending <= 0) {
-        return 0;
-    }
-    last_customized = 1;
-    /* TRANSLATORS: %s is "Reboot" or "Power off"; J is the key name, keep it. */
-    snprintf(last, sizeof last, P_("%s refused: %d system job runs or waits (job %d, %s). Wait for it, or stop it "
-                                   "in the system jobs (J).",
-                                   "%s refused: %d system jobs run or wait (job %d, %s). Wait for them, or stop "
-                                   "them in the system jobs (J).", pending),
-             what, pending, running.id, running.kind[0] ? running.kind : "?");
-    return 1;
-}
-
-/* F1: home's own keys (ui_help adds every program's). */
 static const struct ui_help_line home_help[] = {
     { "Arrows, Home, End", N_("Move the selection") },
     { "Enter", N_("Open the selected container or program") },
@@ -1565,16 +127,785 @@ static const struct ui_help_line home_help[] = {
     { NULL, NULL },
 };
 
-/* Consume every confirmation key, so Enter cannot fall through to power off.
- * The home key is process 1's: the question waits. */
-static void confirm_key(int key)
+static const char *entry_label(const struct entry *e)
 {
-    if (key == K_ACT_HOME) {
+    return e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name;
+}
+
+static void clear_confirmation(void)
+{
+    if (confirming == CONF_STOP || confirming == CONF_OWN_TOR) {
+        for (int i = 0; i < nstop; i++) free(stop_names[i]);
+        free(stop_names);
+    }
+    memset(&question, 0, sizeof question);
+}
+
+static int container_tor_only(const char *name)
+{
+    char path[384];
+    if (!base_valid_app_name(name, 0)) return 0;
+    snprintf(path, sizeof path, "%s/%.63s.conf", HOME_CONT_CONF, name);
+    return own_tor_supported(path);
+}
+
+static void program(const char *name, const char *value, void *arg)
+{
+    enum section section = *(const enum section *)arg;
+    if (strncmp(name, "program_", 8) != 0 || !name[8] || !strcmp(name + 8, "desktop") ||
+        !strcmp(name + 8, "files") || !strcmp(name + 8, DESKTOP_NAME) ||
+        program_section(name + 8) != section || nentries == MAX_ENTRIES) return;
+    struct entry *e = &entries[nentries];
+    memset(e, 0, sizeof *e);
+    snprintf(e->name, sizeof e->name, "%s", name + 8);
+    e->section = section;
+    snprintf(e->spec, sizeof e->spec, "%s", value);
+    int argc = 0;
+    size_t len = 0;
+    for (char *w = strtok(e->spec, " \t"); w && argc < 15; w = strtok(NULL, " \t")) {
+        e->argv[argc++] = w;
+        len += (size_t)snprintf(e->key + len, sizeof e->key - len, argc > 1 ? " %s" : "%s", w);
+    }
+    e->argv[argc] = NULL;
+    if (argc > 0) nentries++;
+}
+
+static void load(void)
+{
+    int host = selected - napps;
+    int tail = host == nentries ? 0 : host == nentries + 1 ? 1 : -1;
+    char name[sizeof entries[0].name] = "";
+    if (host >= 0 && host < nentries) snprintf(name, sizeof name, "%s", entries[host].name);
+    memset(entries, 0, 2 * sizeof entries[0]);
+    snprintf(entries[0].name, sizeof entries[0].name, "%s", DESKTOP_NAME);
+    entries[0].builtin = BUILTIN_DESKTOP; entries[0].section = SECTION_PROGRAMS;
+    snprintf(entries[1].name, sizeof entries[1].name, "files");
+    entries[1].builtin = BUILTIN_FILES; entries[1].section = SECTION_PROGRAMS;
+    nentries = 2;
+    for (enum section s = SECTION_PROGRAMS; s < SECTIONS; s++) rc_read(program, &s);
+    if (host < 0) return;
+    selected = napps + (tail >= 0 ? nentries + tail : 0);
+    for (int i = 0; name[0] && i < nentries; i++)
+        if (strcmp(entries[i].name, name) == 0) { selected = napps + i; break; }
+}
+
+static void load_apps(void)
+{
+    size_t size = 8192;
+    char *data = NULL;
+    for (;;) {
+        char *p = realloc(data, size);
+        if (!p) { free(data); snprintf(list_error, sizeof list_error, _("Cannot refresh containers: out of memory.")); return; }
+        data = p; data[0] = data[size - 1] = '\0';
+        base_apps(data, size);
+        data[size - 1] = '\0';
+        if (strlen(data) < size - 1) break;
+        if (size > (size_t)-1 / 2) { free(data); snprintf(list_error, sizeof list_error, _("Cannot refresh containers: list too large.")); return; }
+        size *= 2;
+    }
+    size_t capacity = 1;
+    for (char *p = data; *p; p++) capacity += *p == '\n';
+    if (capacity > (size_t)(INT_MAX - MAX_ENTRIES - 2) || capacity > (size_t)-1 / sizeof(struct app)) {
+        free(data); snprintf(list_error, sizeof list_error, _("Cannot refresh containers: too many rows.")); return;
+    }
+    struct app *next = calloc(capacity, sizeof *next);
+    if (!next) { free(data); snprintf(list_error, sizeof list_error, _("Cannot refresh containers: out of memory.")); return; }
+
+    int count = 0, invalid = 0, focus = -1, host = selected - napps;
+    const char *focus_name = host < 0 ? apps[selected].name : NULL;
+    for (char *line = data; line && *line;) {
+        char *end = strchr(line, '\n'), *f[5];
+        if (end) *end++ = '\0';
+        int fields = base_split_tsv(line, f, 5);
+        struct app a = { 0 };
+        int ok = fields == 5 && base_valid_app_name(f[0], 1) && base_app_state_valid(f[1]);
+        for (int k = 0; ok && k < 2; k++) {
+            const char *s = f[2 + k];
+            unsigned long long n = 0;
+            if (!*s) ok = 0;
+            for (; ok && *s; s++) {
+                if (*s < '0' || *s > '9' || n > (ULLONG_MAX - (unsigned)(*s - '0')) / 10) ok = 0;
+                else n = n * 10 + (unsigned)(*s - '0');
+            }
+            if (k == 0) a.ram = n; else a.swap = n;
+        }
+        for (int i = 0; ok && i < count; i++) if (!strcmp(next[i].name, f[0])) ok = 0;
+        if (ok) {
+            a.name = f[0]; a.state = f[1]; a.error = f[4];
+            for (char *p = a.error; *p; p++) if ((unsigned char)*p < 32 || (unsigned char)*p == 127) *p = ' ';
+            for (int i = 0; i < napps; i++) if (!strcmp(apps[i].name, a.name)) { a.marked = apps[i].marked; break; }
+            if (focus_name && !strcmp(focus_name, a.name)) focus = count;
+            next[count++] = a;
+        } else invalid++;
+        line = end;
+    }
+    selected = host >= 0 ? count + host : focus >= 0 ? focus : count;
+    free(apps); free(app_data);
+    apps = next; app_data = data; napps = count;
+    for (int i = 0; opening[0] && i < napps; i++) {
+        if (strcmp(apps[i].name, opening) != 0) continue;
+        if (strcmp(apps[i].state, "failed") == 0) snprintf(last, sizeof last, _("open %s: error"), opening);
+        if (strcmp(apps[i].state, "starting") != 0 && strcmp(apps[i].state, "opening") != 0) opening[0] = '\0';
+    }
+    list_error[0] = '\0';
+    if (invalid) snprintf(list_error, sizeof list_error, P_("Ignored %d invalid container record.", "Ignored %d invalid container records.", invalid), invalid);
+}
+
+static void refresh_job_tail(int id)
+{
+    char tail[JOBS_LOG_TAIL + 64];
+    if (!cached_job_tail.lines && ui_log_init(&cached_job_tail, &(struct ui_log_spec){
+            .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE,
+        }, NULL) < 0) {
+        cached_job_valid = 0;
         return;
     }
+    cached_job_id = id;
+    ui_log_reset(&cached_job_tail);
+    cached_job_valid = jobs_log(id, tail, sizeof tail) >= 0 &&
+                       ui_log_feed(&cached_job_tail, tail, strlen(tail)) >= 0;
+}
+
+static void refresh_log(void)
+{
+    if (!app_log.lines && ui_log_init(&app_log, &(struct ui_log_spec){
+            .tail_bytes = 32767, .max_lines = HOME_LOG_LINES,
+            .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE,
+        }, NULL) < 0) return;
+    if (log_system || log_cached_system != log_system || strcmp(log_cached_name, log_name)) ui_log_reset(&app_log);
+    if (log_system) {
+        int cap = klogctl(10, NULL, 0);
+        if (cap > 0) {
+            char *raw = malloc((size_t)cap + 1);
+            int got = raw ? klogctl(3, raw, cap) : -1;
+            if (raw && got > 0) {
+                char *line = raw + (got > 32767 ? got - 32767 : 0), *end = raw + got;
+                if (line > raw && line[-1] != '\n') {
+                    char *nl = memchr(line, '\n', (size_t)(end - line));
+                    line = nl ? nl + 1 : end;
+                }
+                *end = '\0';
+                while (line < end) {
+                    char *next = memchr(line, '\n', (size_t)(end - line)), *prefix = line;
+                    long pri = *line == '<' ? strtol(line + 1, &prefix, 10) : -1;
+                    if (pri >= 8 && *prefix == '>' && prefix < (next ? next : end))
+                        ui_log_feed(&app_log, prefix + 1, (size_t)((next ? next + 1 : end) - prefix - 1));
+                    line = next ? next + 1 : end;
+                }
+            }
+            free(raw);
+        }
+    } else if (log_name[0] && base_valid_app_name(log_name, 1)) {
+        char path[384];
+        snprintf(path, sizeof path, "%s/%s.log", HOME_APP_RUN, log_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            if (ui_log_tail_fd(&app_log, fd) < 0 && errno != EAGAIN) ui_log_reset(&app_log);
+            close(fd);
+        } else ui_log_reset(&app_log);
+    } else ui_log_reset(&app_log);
+    log_cached_system = log_system;
+    snprintf(log_cached_name, sizeof log_cached_name, "%s", log_name);
+    log_dirty = 0;
+}
+
+static int home_busy(void)
+{
+    if (opening[0] || page != HOME_GRID) return 1;
+    for (int i = 0; i < napps; i++) {
+        const char *st = apps[i].state;
+        if (!strcmp(st, "starting") || !strcmp(st, "opening") || !strcmp(st, "stopping") || !strcmp(st, "freezing")) return 1;
+    }
+    for (int i = 0; i < njobs; i++) if (!jobs_ended(&jobs[i])) return 1;
+    return 0;
+}
+
+static void refresh(void)
+{
+    char why[256];
+    load_apps();
+    base_tasks(tasks, sizeof tasks);
+    njobs = jobs_list(jobs, JOBS_ROWS_MAX, why, sizeof why);
+    if (njobs < 0) njobs = 0;
+    if (job_selected >= njobs) job_selected = njobs > 0 ? njobs - 1 : 0;
+    if (page == HOME_JOBS && njobs > 0) refresh_job_tail(jobs[job_selected].id);
+    else { cached_job_id = -1; cached_job_valid = 0; }
+    log_dirty = 1;
+    if (page == HOME_LOGS) refresh_log();
+
+    uint64_t h = 14695981039346656037ULL;
+    time_t tick = time(NULL) / 5;
+    h = base_fnv1a(h, &tick, sizeof tick);
+    h = base_fnv1a(h, &napps, sizeof napps);
+    for (int i = 0; i < napps; i++) {
+        h = base_fnv1a(h, apps[i].name, strlen(apps[i].name) + 1);
+        h = base_fnv1a(h, apps[i].state, strlen(apps[i].state) + 1);
+        h = base_fnv1a(h, apps[i].error, strlen(apps[i].error) + 1);
+        h = base_fnv1a(h, &apps[i].ram, sizeof apps[i].ram);
+        h = base_fnv1a(h, &apps[i].swap, sizeof apps[i].swap);
+    }
+    h = base_fnv1a(h, tasks, strlen(tasks) + 1);
+    h = base_fnv1a(h, &njobs, sizeof njobs);
+    for (int i = 0; i < njobs; i++) {
+        h = base_fnv1a(h, &jobs[i].id, sizeof jobs[i].id);
+        h = base_fnv1a(h, &jobs[i].status, sizeof jobs[i].status);
+        h = base_fnv1a(h, jobs[i].state, strlen(jobs[i].state) + 1);
+        h = base_fnv1a(h, jobs[i].kind, strlen(jobs[i].kind) + 1);
+        h = base_fnv1a(h, jobs[i].last, strlen(jobs[i].last) + 1);
+    }
+    h = base_fnv1a(h, last, strlen(last) + 1);
+    h = base_fnv1a(h, list_error, strlen(list_error) + 1);
+    if (!last_refresh_valid || h != last_refresh_hash || page != HOME_GRID) {
+        last_refresh_hash = h; last_refresh_valid = refresh_changed = 1;
+        panel_containers_invalidate();
+    } else refresh_changed = 0;
+    refresh_at = base_monotonic_ms() + (home_busy() ? REFRESH_MS : REFRESH_IDLE_MS);
+}
+
+static int marked_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < napps; i++) n += apps[i].marked != 0;
+    return n;
+}
+
+static const struct app *error_app(void)
+{
+    if (selected < napps && (apps[selected].error[0] || !strcmp(apps[selected].state, "failed"))) return &apps[selected];
+    for (int i = 0; i < napps; i++) if (apps[i].error[0] || !strcmp(apps[i].state, "failed")) return &apps[i];
+    return NULL;
+}
+
+static struct ui_kv_row home_pane_line(int index, char *buf, size_t size, void *arg)
+{
+    (void)buf; (void)size;
+    return (struct ui_kv_row){ .value = ui_log_line(arg, (size_t)index, NULL), .indent = 1, .right_pad = 1 };
+}
+
+static void text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
+{
+    if (col >= 0 && col < screen_cols() && row >= 0 && row < screen_rows()) screen_text(col, row, s, fg, bg);
+}
+
+/* Grid geometry across three titled sections. */
+static int grid_columns(void) { int n = (screen_cols() - 2) / 26; return n < 1 ? 1 : n > 5 ? 5 : n; }
+static int grid_width(void) { int n = (screen_cols() - 2) / grid_columns(); return n > 0 ? n : 1; }
+static int list_rows(void) { int n = screen_rows() - FOOTER_ROWS - 2; return n > 0 ? n : 1; }
+
+struct grid { int columns, start[SECTIONS], count[SECTIONS], title[SECTIONS], first_row[SECTIONS], rows, lines; };
+
+static struct grid grid_layout(void)
+{
+    struct grid g = { .columns = grid_columns() };
+    int progs = 0;
+    while (progs < nentries && entries[progs].section == SECTION_PROGRAMS) progs++;
+    g.count[SECTION_CONTAINERS] = napps;
+    g.count[SECTION_PROGRAMS] = progs;
+    g.count[SECTION_SYSTEM] = nentries - progs + 2;
+    int line = 0;
+    for (int s = 0; s < SECTIONS; s++) {
+        int rows = (g.count[s] + g.columns - 1) / g.columns;
+        g.start[s] = s > 0 ? g.start[s - 1] + g.count[s - 1] : 0;
+        g.first_row[s] = g.rows;
+        g.title[s] = rows > 0 ? line : -1;
+        line += rows > 0 ? 1 + 3 * rows : 0;
+        g.rows += rows;
+    }
+    g.lines = line > 0 ? line - 1 : 0;
+    return g;
+}
+
+static int grid_place(const struct grid *g, int pos, int *row, int *column, int *line)
+{
+    int last_pos = g->start[SECTIONS - 1] + g->count[SECTIONS - 1] - 1;
+    pos = pos < 0 ? 0 : pos > last_pos ? last_pos : pos;
+    int s = SECTIONS - 1;
+    while (s > 0 && (pos < g->start[s] || g->count[s] == 0)) s--;
+    int k = pos - g->start[s];
+    *row = g->first_row[s] + k / g->columns;
+    *column = k % g->columns;
+    *line = g->title[s] + 1 + k / g->columns * 3;
+    return s;
+}
+
+static void grid_row_info(const struct grid *g, int row, int *start, int *len)
+{
+    int s = SECTIONS - 1;
+    while (s > 0 && (row < g->first_row[s] || g->count[s] == 0)) s--;
+    int k = (row - g->first_row[s]) * g->columns, rem = g->count[s] - k;
+    *start = g->start[s] + k;
+    *len = rem < g->columns ? rem : g->columns;
+}
+
+static void grid_step_vertical(int delta)
+{
+    struct grid g = grid_layout();
+    int last_item = napps + nentries + 1;
+    if (!delta || g.rows <= 0) return;
+    int row, column, line;
+    grid_place(&g, selected, &row, &column, &line);
+    if (sticky_col < 0 || sticky_cols != g.columns || sticky_pos != selected) {
+        sticky_col = column; sticky_cols = g.columns;
+    }
+    int target_col = sticky_col < g.columns ? sticky_col : column, step = delta > 0 ? 1 : -1;
+    int to = row + delta;
+    if (to < 0) to = 0;
+    if (to >= g.rows) to = g.rows - 1;
+    if (to != row) {
+        for (int r = to; r >= 0 && r < g.rows; r += step) {
+            int rs, rl; grid_row_info(&g, r, &rs, &rl);
+            if (target_col < rl) { selected = rs + target_col; goto done; }
+        }
+        int rs, rl; grid_row_info(&g, to, &rs, &rl);
+        selected = rs + rl - 1;
+    }
+done:
+    if (selected < 0) selected = 0;
+    if (selected > last_item) selected = last_item;
+    sticky_pos = selected;
+}
+
+static void move_selection(int key)
+{
+    int last_item = napps + nentries + 1, pg = list_rows() / 3, rows = key == K_PGUP || key == K_PGDN ? (pg > 0 ? pg : 1) : 1;
+    if (key == K_BOL) { selected = 0; sticky_col = sticky_pos = -1; }
+    else if (key == K_EOL) { selected = last_item; sticky_col = sticky_pos = -1; }
+    else if (key == K_LEFT || key == K_RIGHT) { selected += key == K_LEFT ? -1 : 1; sticky_col = sticky_pos = -1; }
+    else { grid_step_vertical(key == K_UP || key == K_PGUP ? -rows : rows); return; }
+    if (selected < 0) selected = 0;
+    if (selected > last_item) selected = last_item;
+}
+
+static void open_logs(void)
+{
+    int already_open = page == HOME_LOGS;
+    textsel_clear();
+    page = already_open ? HOME_GRID : HOME_LOGS;
+    if (already_open) return;
+    log_from = 0;
+    const struct app *err = error_app();
+    const char *want = selected < napps ? apps[selected].name : err ? err->name : NULL;
+    if (want && base_valid_app_name(want, 1)) { snprintf(log_name, sizeof log_name, "%s", want); log_system = 0; }
+    else { log_name[0] = '\0'; log_system = 1; }
+    log_dirty = 1;
+    refresh_log();
+}
+
+/* App logs keep a distance from the tail across refreshes; jobs always follow it. */
+static struct ui_pane home_log_pane(struct ui_log *log, int row, int rows, int *from_tail)
+{
+    int cols = screen_cols(), n = log->count + !!log->used;
+    if (rows < 1) rows = 1;
+    int most = n > rows ? n - rows : 0;
+    if (from_tail) *from_tail = base_clamp(*from_tail, 0, most);
+    return (struct ui_pane){
+        .area = { 1, row, cols > 2 ? cols - 2 : 0, rows },
+        .top = most - (from_tail ? *from_tail : 0), .nlines = n, .hit = from_tail ? HIT_LOG : -1,
+        .flags = from_tail ? UI_PANE_WHEEL_OUTSIDE : 0, .fg = FG, .bg = BG,
+        .line = home_pane_line, .arg = log, .put = from_tail ? textsel_put : text,
+    };
+}
+
+static void scroll_log(int key, int mods)
+{
+    struct ui_pane pane = home_log_pane(&app_log, 3, screen_rows() - FOOTER_ROWS - 3, &log_from);
+    int most = pane.nlines > pane.area.rows ? pane.nlines - pane.area.rows : 0;
+    ui_pane_key(&pane, key, mods);
+    log_from = most - pane.top;
+}
+
+static void copy_log(int all)
+{
+    char msg[512], *selection = NULL;
+    const char *txt;
+    if (all) {
+        refresh_log();
+        txt = ui_log_text(&app_log, 0);
+    } else {
+        txt = selection = textsel_get();
+        const struct app *a = !txt || !txt[0] ? error_app() : NULL;
+        if (a) txt = a->error;
+    }
+    if (txt && txt[0]) textsel_copy(0, txt, msg, sizeof msg);
+    else snprintf(msg, sizeof msg, "%s", all ? _("Nothing to copy here.") :
+                  _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
+    if (msg[0]) snprintf(last, sizeof last, "%s", msg);
+    free(selection);
+}
+
+static const char *task_of(const char *key, char *out, size_t size)
+{
+    size_t k = strlen(key);
+    for (const char *line = tasks; line && *line;) {
+        const char *next = strchr(line, '\n');
+        size_t len = next ? (size_t)(next - line) : strlen(line);
+        if (len > k && !strncmp(line, key, k) && line[k] == ':') {
+            const char *rest = line + k + 1;
+            while (rest < line + len && (*rest == ' ' || *rest == '\t')) rest++;
+            int rlen = (int)(line + len - rest);
+            snprintf(out, size, "%.*s", rlen < (int)size ? rlen : (int)size - 1, rest);
+            return out;
+        }
+        line = next ? next + 1 : NULL;
+    }
+    return _("not running");
+}
+
+static void draw_header_cb(struct ui_rect area, void *arg)
+{
+    (void)arg;
+    int running = 0, waiting = 0;
+    for (int i = 0; i < njobs; i++) {
+        running += !strcmp(jobs[i].state, "running") || !strcmp(jobs[i].state, "stopping");
+        waiting += !strcmp(jobs[i].state, "queued");
+    }
+    char summary[160] = "", line[512], fit[512];
+    if (running || waiting) snprintf(summary, sizeof summary, _("   system jobs: %d running, %d waiting (J)"), running, waiting);
+    snprintf(line, sizeof line, _("%d containers   %d marked (operation targets only)%s"), napps, marked_count(), summary);
+    ui_fit(fit, sizeof fit, line, area.cols > 2 ? area.cols - 2 : 1, 0);
+    text(1, area.row, fit, ACCENT_TEXT, BG);
+}
+
+static void draw_body_cb(struct ui_rect area, int focused, void *arg)
+{
+    (void)focused; (void)arg;
+    int cols = area.cols, footer = area.row + area.rows;
+    int is_active = home_app.frame_is_input, output = home_app.frame_output;
+    int input_scroll = scroll, have_scroll = output >= 0 && output < HOME_OUTPUTS;
+    int other_scroll = screen_is_extended() && output != home_output;
+    if (is_active) textsel_frame();
+    if (other_scroll && have_scroll) scroll = output_scroll[output];
+
+    char line[1024], state_s[200];
+    if (confirming != CONF_NONE) {
+        if (confirming == CONF_STOP)
+            snprintf(line, sizeof line, P_("Y/N: Stop %d container completely?", "Y/N: Stop %d containers completely?", nstop), nstop);
+        else if (confirming == CONF_PROGRAM)
+            snprintf(line, sizeof line, _("Y/N: Close host program %s?"), entries[stop_program].name);
+        else if (confirming == CONF_REBOOT) snprintf(line, sizeof line, _("Y/N: Reboot the host?"));
+        else if (confirming == CONF_JOB && job_asked_running)
+            snprintf(line, sizeof line, _("Y/N: Stop system job %d while it runs? A package transaction stopped midway can leave the system half-changed."), job_asked);
+        else if (confirming == CONF_JOB)
+            snprintf(line, sizeof line, _("Y/N: Remove system job %d from the queue? It has not started."), job_asked);
+        else if (confirming == CONF_OWN_TOR) {
+            if (nstop == 1) snprintf(line, sizeof line, _("Full-system Tor is off: %s will run its own Tor without the host Tor firewall."), stop_names[0]);
+            else snprintf(line, sizeof line, P_("Full-system Tor is off: %d container will run its own Tor without the host Tor firewall.",
+                                                "Full-system Tor is off: %d containers will run their own Tor without the host Tor firewall.", own_tor_count), own_tor_count);
+        } else snprintf(line, sizeof line, _("Y/N: Power off the host?"));
+        text(1, area.row, line, ERROR, BG);
+        int visible = area.rows > 1 ? area.rows - 1 : 1;
+        if (confirming == CONF_OWN_TOR)
+            text(1, area.row + 1, _("Turn Tor on in settings for full-system Tor enforcement, or confirm to start anyway."), FG, BG);
+        else if (confirming == CONF_STOP) {
+            for (int i = 0; i < nstop && i < visible; i++) {
+                if (i == visible - 1 && nstop > visible) {
+                    snprintf(line, sizeof line, P_("... %d more container", "... %d more containers", nstop - i), nstop - i);
+                    text(1, area.row + 1 + i, line, FG, BG);
+                } else text(1, area.row + 1 + i, stop_names[i], FG, BG);
+            }
+        }
+    } else if (page == HOME_JOBS) {
+        int shown = area.rows > 7 ? area.rows - 7 : 1;
+        text(1, area.row, _("System jobs, one at a time in order: id, kind, state, its arguments, who asked   K: remove or stop   Esc: back"), FG, BG);
+        if (!njobs) { text(1, area.row + 1, _("No system job yet."), FG, BG); goto draw_status; }
+        int first = job_selected >= shown ? job_selected - shown + 1 : 0;
+        for (int i = first; i < njobs && i - first < shown; i++) {
+            const struct jobs_row *j = &jobs[i];
+            char how[48] = "";
+            if (!strcmp(j->state, "queued")) snprintf(how, sizeof how, _("(%d before it)"), j->position);
+            else if (jobs_ended(j)) snprintf(how, sizeof how, _("(status %d)"), j->status);
+            snprintf(line, sizeof line, "%5d  %-18s %-16s %-14s %.80s  [%s]", j->id, j->kind, jobs_state_label(j->state), how, j->args, j->from);
+            int row = area.row + 1 + i - first, on = i == job_selected;
+            screen_fill(1, row, cols - 2, 1, on ? ACCENT : BG);
+            text(1, row, line, on ? ON_ACCENT : !strcmp(j->state, "failed") ? ERROR : FG, on ? ACCENT : BG);
+            ui_hit(1, row, cols - 2, 1, HIT_JOB + i);
+        }
+        const struct jobs_row *j = &jobs[job_selected];
+        int top = area.row + 1 + (njobs - first < shown ? njobs - first : shown) + 1, rows = footer - top - 1;
+        snprintf(line, sizeof line, _("Output of job %d, its last lines:"), j->id);
+        text(1, top, line, ACCENT_TEXT, BG);
+        if (rows >= 1) {
+            if (cached_job_id != j->id || !cached_job_valid) refresh_job_tail(j->id);
+            if (cached_job_valid) {
+                struct ui_pane p = home_log_pane(&cached_job_tail, top + 1, rows, NULL);
+                ui_pane_draw(&p);
+            }
+        }
+    } else if (page == HOME_LOGS) {
+        int body_rows = area.rows > 1 ? area.rows - 1 : 1;
+        if (log_dirty || log_cached_system != log_system || (!log_system && strcmp(log_cached_name, log_name)))
+            refresh_log();
+        struct ui_pane pane = home_log_pane(&app_log, area.row + 1, body_rows, &log_from);
+        int last_ln = pane.top + body_rows < pane.nlines ? pane.top + body_rows : pane.nlines;
+        char where[96] = "", target[384];
+        if (last_ln > pane.top) snprintf(where, sizeof where, _("lines %d-%d of %d"), pane.top + 1, last_ln, pane.nlines);
+        if (log_system) snprintf(target, sizeof target, "%s", _("system log"));
+        else snprintf(target, sizeof target, "%s/%s.log", HOME_APP_RUN, log_name);
+        snprintf(line, sizeof line, _("Log: %s  %s%sTab: %s  PgUp/PgDn: scroll  Ctrl+A, Ctrl+C: copy all  Esc: back"),
+                 target, where, where[0] ? "  " : "", log_system && log_name[0] ? _("container log") : _("system log"));
+        text(1, area.row, line, ACCENT_TEXT, BG);
+        ui_pane_draw(&pane);
+        if (!pane.nlines) textsel_put(2, area.row + 1, log_system ? _("No LOCachy system log lines found.") :
+                                    _("No log yet for this container (press Tab for the system log)."), FG, BG);
+    } else {
+        struct grid g = grid_layout();
+        int width = grid_width(), height = area.rows;
+        int tile_row, column, at, s = grid_place(&g, selected, &tile_row, &column, &at);
+        int top_want = tile_row == g.first_row[s] ? g.title[s] : at;
+        if (scroll > top_want) scroll = top_want;
+        ui_scroll_to_entry(at + 1, g.lines, height, &scroll, NULL);
+        for (int sec = 0; sec < SECTIONS; sec++) {
+            int row = area.row + g.title[sec] - scroll;
+            if (g.title[sec] < 0 || row < area.row || row >= footer) continue;
+            const char *title = _(section_titles[sec]);
+            text(1, row, title, ACCENT_TEXT, BG);
+            if (sec == SECTION_CONTAINERS) text(1 + ui_cells(title) + 3, row, _("state, RAM / swap MiB"), FG, BG);
+        }
+        for (int pos = 0; pos < napps + nentries + 2; pos++) {
+            grid_place(&g, pos, &tile_row, &column, &at);
+            int row = area.row + at - scroll, col = 1 + column * width;
+            if (row < area.row || row + 1 >= footer) continue;
+            uint32_t fg = pos == selected ? ON_ACCENT : FG, bg = pos == selected ? ACCENT : BG;
+            char fit[512];
+            screen_fill(col, row, width - 1, 2, bg);
+            if (pos < napps) {
+                if (pos != selected && !strcmp(apps[pos].state, "failed")) fg = ERROR;
+                snprintf(line, sizeof line, "[%c] %s", apps[pos].marked ? 'x' : ' ', apps[pos].name);
+                ui_fit(fit, sizeof fit, line, width - 2, 0); text(col + 1, row, fit, fg, bg);
+                snprintf(line, sizeof line, "%s  %llu/%llu MiB", base_app_state_label(apps[pos].state), apps[pos].ram / MIB, apps[pos].swap / MIB);
+            } else if (pos < napps + nentries) {
+                const struct entry *e = &entries[pos - napps];
+                ui_fit(fit, sizeof fit, entry_label(e), width - 2, 0); text(col + 1, row, fit, fg, bg);
+                snprintf(line, sizeof line, "%s", e->builtin == BUILTIN_DESKTOP ? _("Open the shared desktop") :
+                         e->builtin == BUILTIN_FILES ? _("home and the shared folders") : task_of(e->key, state_s, sizeof state_s));
+            } else {
+                ui_fit(fit, sizeof fit, pos == napps + nentries ? _("reboot") : _("power off"), width - 2, 0);
+                text(col + 1, row, fit, fg, bg);
+                line[0] = '\0';
+            }
+            ui_fit(fit, sizeof fit, line, width - 2, 0); text(col + 1, row + 1, fit, fg, bg);
+            ui_hit(col, row, width - 1, 2, HIT_ROW + pos);
+        }
+    }
+draw_status:
+    if (have_scroll) output_scroll[output] = scroll;
+    if (other_scroll) scroll = input_scroll;
+    /* Put selectable status/error text into textsel on the notice row (same cell as ui_app notice). */
+    if (is_active) {
+        if (notice_buf[0] && home_app.layout.notice.rows > 0) {
+            char fit[512];
+            ui_fit(fit, sizeof fit, notice_buf, cols > 2 ? cols - 2 : 1, 0);
+            textsel_put(1, home_app.layout.notice.row, fit, action_error[0] || list_error[0] || error_app() ? ERROR : ACCENT_TEXT, BG);
+            ui_hit(0, home_app.layout.notice.row, cols, 1, HIT_MSG);
+        }
+        textsel_draw(ON_ACCENT, ACCENT);
+    }
+}
+
+static void sync_app(struct ui_app *app)
+{
+    char failure[512] = "";
+    const struct app *a = error_app();
+    if (a) snprintf(failure, sizeof failure, "%s: %s [%.80s]", base_app_state_label(a->state),
+                    a->error[0] ? a->error : _("No failure reason reported."), a->name);
+    const char *last_msg = last[0] ? last :
+        _("Container actions stay here; state refreshes every 500 ms while busy, every 5 s when idle.");
+    const char *err_msg = action_error[0] ? action_error : list_error[0] ? list_error : failure;
+    snprintf(notice_buf, sizeof notice_buf, "%s", err_msg[0] ? err_msg : last_msg);
+    app->notice = notice_buf;
+    app->notice_role = err_msg[0] ? THEME_ERROR : THEME_ACCENT_TEXT;
+
+    enum { GRID_BAR = 1, LOG_BAR = 2, QUESTION_BAR = 4 };
+    static const struct { int key, bars; const char *label; } buttons[] = {
+        { 'y', QUESTION_BAR, N_("Y: confirm") }, { 'n', QUESTION_BAR, N_("N: cancel") },
+        { '\t', LOG_BAR, N_("Tab: system log") }, { K_ACT_COPY, LOG_BAR, N_("Ctrl+C: copy") },
+        { K_ACT_SELECT_ALL, LOG_BAR, N_("Ctrl+A: select all") },
+        { '\n', GRID_BAR, N_("Enter: open") }, { ' ', GRID_BAR, N_("Space: mark") },
+        { 'r', GRID_BAR, N_("R: start/resume") }, { 'f', GRID_BAR, N_("F: freeze") },
+        { 'k', GRID_BAR, N_("K: stop/close") }, { 'j', GRID_BAR | LOG_BAR, N_("J: system jobs") },
+        { 'l', GRID_BAR, N_("L: logs") }, { 27, LOG_BAR, N_("Esc: back") },
+    };
+    static struct ui_app_button btns[sizeof buttons / sizeof *buttons];
+    int bar = confirming != CONF_NONE ? QUESTION_BAR : page == HOME_LOGS ? LOG_BAR : GRID_BAR;
+    app->nbuttons = 0;
+    for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++) {
+        if (!(buttons[i].bars & bar)) continue;
+        int key = buttons[i].key;
+        const char *label = key == 'y' && confirming == CONF_OWN_TOR ? _("Y / Enter: start with own Tor") :
+                            key == 'n' && confirming == CONF_OWN_TOR ? _("N / Esc: cancel") :
+                            key == '\t' && log_system && log_name[0] ? _("Tab: container log") :
+                            key == 'j' && page == HOME_JOBS ? _("J: containers") : _(buttons[i].label);
+        btns[app->nbuttons++] = (struct ui_app_button){ key, label, 1 };
+    }
+    app->buttons = btns;
+    app->footer = bar == QUESTION_BAR ? _("Any other key cancels without acting.") :
+                  bar == LOG_BAR ? _("Arrows/PgUp/PgDn: scroll   Super+Esc: home") : _("Super+Esc: home");
+    int interval = home_busy() ? REFRESH_MS : REFRESH_IDLE_MS;
+    int64_t rem = refresh_at - base_monotonic_ms();
+    app->timeout_ms = rem <= 0 ? 0 : rem < interval ? (int)rem : interval;
+}
+
+static void draw(int ready)
+{
+    sync_app(&home_app);
+    int count = screen_is_extended() ? screen_output_count() : 1;
+    if (home_output < 0 || home_output >= count || home_output >= HOME_OUTPUTS) home_output = 0;
+    if (screen_is_extended()) screen_output_select(home_output);
+    home_app.multi_output = screen_is_extended();
+    ui_app_draw(&home_app);
+    if (ready) say("home> ");
+}
+
+static void open_entry(int host);
+
+static int run_requested(void)
+{
+    char name[OPEN_NAME];
+    if (!files_program_request(name, sizeof name, 1)) return 0;
+    load();
+    if (!strcmp(name, HOME_REQUEST_REBOOT) || !strcmp(name, HOME_REQUEST_POWEROFF)) {
+        int reboot = !strcmp(name, HOME_REQUEST_REBOOT);
+        clear_confirmation(); page = HOME_GRID;
+        selected = napps + nentries + (reboot ? 0 : 1);
+        confirming = reboot ? CONF_REBOOT : CONF_POWEROFF;
+        return 1;
+    }
+    for (int i = 0; i < nentries; i++) {
+        if (!entries[i].builtin && !strcmp(entries[i].name, name)) {
+            say("home: run %s, as asked", entries[i].name);
+            open_entry(i);
+            return 1;
+        }
+    }
+    say("home: a request to run %s refused: not one of home's programs", base_valid_app_name(name, 1) ? name : "?");
+    snprintf(last, sizeof last, _("There is no program %s."), base_valid_app_name(name, 1) ? name : "?");
+    return 1;
+}
+
+static int take_requests(void)
+{
+    int took = run_requested();
+    if (files_request()) { files_view(); run_requested(); took = 1; }
+    return took;
+}
+
+static int request(const char *action, const char *name)
+{
+    char why[256] = "";
+    int rc = base_app_action(action, name, why, sizeof why);
+    why[sizeof why - 1] = '\0';
+    for (char *p = why; *p; p++) if ((unsigned char)*p < 32 || (unsigned char)*p == 127) *p = ' ';
+    say("home: %s %s: %s%s%s", action, name, rc == 0 ? "accepted" : "error", why[0] ? ": " : "", why);
+    if (rc != 0 && !action_error[0])
+        snprintf(action_error, sizeof action_error, "%s %s: %s", action, name, why[0] ? why : _("Request failed without a reason."));
+    if (rc == 0) {
+        panel_containers_invalidate();
+        int64_t soon = base_monotonic_ms() + REFRESH_MS;
+        if (refresh_at > soon) refresh_at = soon;
+    }
+    return rc == 0;
+}
+
+static int confirm_apps(enum confirmation kind, int marked, const char *failure)
+{
+    clear_confirmation();
+    confirming = kind;
+    stop_names = calloc((size_t)(marked ? marked : 1), sizeof *stop_names);
+    if (stop_names) {
+        for (int i = 0; i < napps; i++) {
+            if (!(marked ? apps[i].marked : i == selected)) continue;
+            if (!(stop_names[nstop] = strdup(apps[i].name))) break;
+            nstop++;
+        }
+        if (nstop == (marked ? marked : 1)) return 1;
+    }
+    clear_confirmation();
+    snprintf(action_error, sizeof action_error, "%s", failure);
+    return 0;
+}
+
+static int open_container(const char *verb, const char *name)
+{
+    action_error[0] = '\0';
+    int accepted = request(verb, name);
+    snprintf(last, sizeof last, accepted ? _("open %s: accepted") : _("open %s: error"), name);
+    snprintf(opening, sizeof opening, "%s", accepted ? name : "");
+    return accepted;
+}
+
+static int prepare_own_tor(int is_open)
+{
+    int marked = is_open ? 0 : marked_count(), count = 0;
+    if (own_tor_service_on()) return 0;
+    for (int i = 0; i < napps; i++) {
+        if ((marked ? apps[i].marked : i == selected) &&
+            (!strcmp(apps[i].state, "closed") || !strcmp(apps[i].state, "failed")) &&
+            container_tor_only(apps[i].name)) count++;
+    }
+    if (!count) return 0;
+    if (confirm_apps(CONF_OWN_TOR, marked, _("Cannot prepare confirmation: out of memory."))) {
+        own_tor_open = is_open; own_tor_count = count;
+    }
+    return 1;
+}
+
+static void act(const char *action)
+{
+    refresh();
+    int marked = marked_count(), accepted = 0, errors = 0;
+    if (!marked && selected >= napps) {
+        snprintf(last, sizeof last, _("Select a container or mark containers first."));
+        return;
+    }
+    if (!strcmp(action, "start") && prepare_own_tor(0)) return;
+    action_error[0] = '\0';
+    for (int i = 0; i < napps; i++) {
+        if (marked ? apps[i].marked : i == selected) {
+            const char *verb = !strcmp(action, "start") && !strcmp(apps[i].state, "frozen") ? "resume" : action;
+            if (request(verb, apps[i].name)) accepted++; else errors++;
+        }
+    }
+    snprintf(last, sizeof last, !strcmp(action, "start") ?
+             _("Start/resume: %d accepted, %d error(s); state is refreshed from base.") :
+             _("Freeze: %d accepted, %d error(s); state is refreshed from base."), accepted, errors);
+    refresh();
+}
+
+static void confirm_stop(void)
+{
+    refresh();
+    int marked = marked_count();
+    if (!marked && selected >= napps) {
+        int host = selected - napps;
+        if (host < nentries && entries[host].builtin) {
+            snprintf(last, sizeof last, _("%s is part of home: nothing to close."), entry_label(&entries[host]));
+        } else if (host < nentries) {
+            clear_confirmation(); stop_program = host; confirming = CONF_PROGRAM;
+        } else {
+            snprintf(last, sizeof last, _("K does not power off the host."));
+        }
+        return;
+    }
+    confirm_apps(CONF_STOP, marked, _("Cannot prepare stop confirmation: out of memory."));
+}
+
+static void confirm_job(void)
+{
+    refresh();
+    if (job_selected >= njobs) { snprintf(last, sizeof last, "%s", _("No system job is selected.")); return; }
+    const struct jobs_row *j = &jobs[job_selected];
+    if (jobs_ended(j)) { snprintf(last, sizeof last, _("System job %d has ended: nothing to stop."), j->id); return; }
+    clear_confirmation();
+    job_asked = j->id;
+    job_asked_running = strcmp(j->state, "queued") != 0;
+    confirming = CONF_JOB;
+}
+
+static void confirm_key(int key)
+{
+    if (key == K_ACT_HOME) return;
     int confirmed = key == 'y' || key == 'Y' || (confirming == CONF_OWN_TOR && key == '\n');
     if (!confirmed) {
-        last_customized = 1;
         snprintf(last, sizeof last, "%s",
                  confirming == CONF_REBOOT ? _("Reboot cancelled.") :
                  confirming == CONF_POWEROFF ? _("Power off cancelled.") :
@@ -1584,214 +915,252 @@ static void confirm_key(int key)
         return;
     }
     action_error[0] = '\0';
-    if (confirming == CONF_OWN_TOR) {
-        if (own_tor_open && nstop == 1) {
-            int accepted = request("open-own-tor", stop_names[0]);
-            last_customized = 1;
-            snprintf(last, sizeof last,
-                     accepted ? _("open %s: accepted") : _("open %s: error"), stop_names[0]);
-            snprintf(opening, sizeof opening, "%s", accepted ? stop_names[0] : "");
-            clear_confirmation();
-            if (!accepted) refresh();
-            return;
-        }
-        int accepted = 0;
+    if (confirming == CONF_OWN_TOR && own_tor_open && nstop == 1) {
+        int accepted = open_container("open-own-tor", stop_names[0]);
+        clear_confirmation();
+        if (!accepted) refresh();
+        return;
+    }
+    switch (confirming) {
+    case CONF_OWN_TOR:
+    case CONF_STOP: {
+        int stopping = confirming == CONF_STOP, accepted = 0;
         for (int i = 0; i < nstop; i++) {
-            const char *verb = "start";
-            for (int k = 0; k < napps; k++) {
-                if (strcmp(apps[k].name, stop_names[i]) == 0) {
-                    if (strcmp(apps[k].state, "frozen") == 0) verb = "resume";
-                    else if ((strcmp(apps[k].state, "closed") == 0 || strcmp(apps[k].state, "failed") == 0) &&
-                             container_tor_only(stop_names[i]) && !own_tor_service_on()) verb = "start-own-tor";
-                    break;
-                }
+            const char *verb = stopping ? "stop" : "start";
+            for (int k = 0; !stopping && k < napps; k++) {
+                if (strcmp(apps[k].name, stop_names[i]) != 0) continue;
+                if (!strcmp(apps[k].state, "frozen")) verb = "resume";
+                else if ((!strcmp(apps[k].state, "closed") || !strcmp(apps[k].state, "failed")) &&
+                         container_tor_only(stop_names[i]) && !own_tor_service_on()) verb = "start-own-tor";
+                break;
             }
             accepted += request(verb, stop_names[i]);
         }
-        last_customized = 1;
-        snprintf(last, sizeof last,
-                 _("Start/resume: %d accepted, %d error(s); state is refreshed from base."),
-                 accepted, nstop - accepted);
-        clear_confirmation();
-        refresh();
-        return;
+        snprintf(last, sizeof last, stopping ? _("Stop: %d accepted, %d error(s); state is refreshed from base.") :
+                 _("Start/resume: %d accepted, %d error(s); state is refreshed from base."), accepted, nstop - accepted);
+        break;
     }
-    if (confirming == CONF_JOB) {
+    case CONF_JOB: {
         char why[256] = "";
         int r = jobs_cancel(job_asked, job_asked_running, why, sizeof why);
-        last_customized = 1;
-        if (r == 1) {
-            /* TRANSLATORS: K is the key name; keep it. */
-            snprintf(last, sizeof last, _("System job %d has started meanwhile: K again to stop it."), job_asked);
-        } else if (r == 0) {
-            snprintf(last, sizeof last, strcmp(why, "stopping") == 0 ? _("System job %d: stopping.") :
-                     strcmp(why, "removed") == 0 ? _("System job %d: removed from the queue.") :
-                     _("System job %d had ended."), job_asked);
-        } else {
-            snprintf(action_error, sizeof action_error, _("System job %d: %s"), job_asked, why);
-        }
+        if (r == 1) snprintf(last, sizeof last, _("System job %d has started meanwhile: K again to stop it."), job_asked);
+        else if (r == 0)
+            snprintf(last, sizeof last, !strcmp(why, "stopping") ? _("System job %d: stopping.") :
+                     !strcmp(why, "removed") ? _("System job %d: removed from the queue.") : _("System job %d had ended."), job_asked);
+        else snprintf(action_error, sizeof action_error, _("System job %d: %s"), job_asked, why);
+        break;
+    }
+    case CONF_PROGRAM:
+        base_kill(entries[stop_program].argv);
+        snprintf(last, sizeof last, _("Close requested for host program %s."), entries[stop_program].name);
+        break;
+    case CONF_REBOOT:
+    case CONF_POWEROFF: {
+        int reboot = confirming == CONF_REBOOT;
         clear_confirmation();
-        refresh();
+        struct jobs_row running = { 0 };
+        int pending = jobs_pending(&running);
+        if (pending > 0) {
+            snprintf(last, sizeof last,
+                     P_("%s refused: %d system job runs or waits (job %d, %s). Wait for it, or stop it in the system jobs (J).",
+                        "%s refused: %d system jobs run or wait (job %d, %s). Wait for them, or stop them in the system jobs (J).", pending),
+                     reboot ? _("Reboot") : _("Power off"), pending, running.id, running.kind[0] ? running.kind : "?");
+        } else {
+            say("home: %s", reboot ? "reboot" : "power off");
+            if (reboot) base_reboot(); else base_poweroff();
+        }
         return;
     }
-    if (confirming == CONF_STOP) {
-        int accepted = 0;
-        for (int i = 0; i < nstop; i++) {
-            accepted += request("stop", stop_names[i]);
-        }
-        last_customized = 1;
-        snprintf(last, sizeof last,
-                 _("Stop: %d accepted, %d error(s); state is refreshed from base."),
-                 accepted, nstop - accepted);
-    } else if (confirming == CONF_PROGRAM) {
-        base_kill(entries[stop_program].argv);
-        last_customized = 1;
-        snprintf(last, sizeof last, _("Close requested for host program %s."), entries[stop_program].name);
-    } else if (confirming == CONF_REBOOT) {
-        clear_confirmation();
-        if (jobs_hold_power(_("Reboot"))) {
-            return;
-        }
-        say("home: reboot");
-        base_reboot();
-        return;
-    } else if (confirming == CONF_POWEROFF) {
-        clear_confirmation();
-        if (jobs_hold_power(_("Power off"))) {
-            return;
-        }
-        say("home: power off");
-        base_poweroff();
-        return;
+    case CONF_NONE: return;
     }
     clear_confirmation();
     refresh();
 }
 
-/* The actions for the selected row, as their keys. */
-static int row_menu(int col, int row)
+static int menu_key(int id, void *arg)
 {
-    static const int container_keys[] = { '\n', 'r', 'f', 'k', ' ', 'l' }, program_keys[] = { '\n', 'k' };
-    const char *container[] = {
-        _("Open"), _("Start / resume"), _("Freeze"), _("Stop..."), _("Mark / unmark"), _("Log"), NULL
-    };
-    const char *program[] = { _("Open"), _("Close..."), NULL };
-    const char *builtin[] = { _("Open"), NULL };
-    const char *reb[] = { _("Reboot..."), NULL };
-    const char *power[] = { _("Power off..."), NULL };
-    int choice;
-    if (selected < napps) {
-        choice = ui_menu(col + 1, row, container);
-        return choice < 0 ? -1 : container_keys[choice];
-    }
-    if (selected == napps + nentries) {
-        return ui_menu(col + 1, row, reb) == 0 ? '\n' : -1;
-    }
-    if (selected == napps + nentries + 1) {
-        return ui_menu(col + 1, row, power) == 0 ? '\n' : -1;
-    }
-    if (entries[selected - napps].builtin) {
-        return ui_menu(col + 1, row, builtin) == 0 ? '\n' : -1;
-    }
-    choice = ui_menu(col + 1, row, program);
-    return choice < 0 ? -1 : program_keys[choice];
+    (void)arg;
+    return id;
 }
 
-/* What a pointer event does: the key it stands for, -1 to redraw only, 0
- * for nothing (a motion: the screen moved the cursor). */
-static int pointer_key(void)
+static int row_menu(int col, int row)
 {
-    const struct pointer_event *e = pointer_last();
-    if (e->cancelled) return textsel_pointer(e, 0) != TEXTSEL_NONE ? -1 : 0;
-    if (screen_is_extended()) {
-        int previous = home_output;
-        if (e->output < 0 || e->output >= HOME_OUTPUTS || screen_output_select(e->output) < 0) return 0;
-        output_scroll[previous] = scroll;
-        home_output = e->output;
-        scroll = output_scroll[home_output];
-        if (!e->button && !e->wheel && !e->hwheel && !e->gesture &&
-            !(textsel_active() && e->buttons == 1)) return previous == home_output ? 0 : -1;
+    static const struct ui_command actions[] = {
+        { .id = '\n', .projections = UI_CMD_MENU, .name = N_("Open") },
+        { .id = 'r', .projections = UI_CMD_MENU, .name = N_("Start / resume") },
+        { .id = 'f', .projections = UI_CMD_MENU, .name = N_("Freeze") },
+        { .id = 'k', .projections = UI_CMD_MENU, .name = N_("Stop...") },
+        { .id = ' ', .projections = UI_CMD_MENU, .name = N_("Mark / unmark") },
+        { .id = 'l', .projections = UI_CMD_MENU, .name = N_("Log") },
+    };
+    struct ui_command_set set = { .commands = actions, .count = sizeof actions / sizeof actions[0], .invoke = menu_key };
+    struct ui_command items[] = { actions[0], { .id = 'k', .projections = UI_CMD_MENU, .name = N_("Close...") } };
+    if (selected >= napps) {
+        set.commands = items;
+        set.count = 1;
+        if (selected >= napps + nentries)
+            items[0].name = selected == napps + nentries ? N_("Reboot...") : N_("Power off...");
+        else if (!entries[selected - napps].builtin) set.count = 2;
     }
-    if (e->wheel && confirming == CONF_NONE) {
-        if (log_shown) {
-            scroll_log(3 * e->wheel, screen_rows() - footer_rows() - 3);
-            return -1;
-        }
-        grid_step_vertical(-e->wheel); /* a tile row a notch, as Up/Down */
-        return -1;
-    }
-    int id = ui_hit_at(e->col, e->row);
-    int footer = screen_rows() - footer_rows();
-    int got = confirming == CONF_NONE ?
-              textsel_pointer(e, id == HIT_LOG || e->row == footer || e->row == footer + 1) : TEXTSEL_NONE;
-    if (got == TEXTSEL_MADE) {
-        char *sel_text = textsel_get();
-        if (sel_text && sel_text[0]) {
-            char msg[512];
-            textsel_copy(1, sel_text, msg, sizeof msg);
-        }
-        free(sel_text);
-    }
-    if (got != TEXTSEL_NONE) {
-        return -1;
-    }
-    if (!e->pressed || (e->button != BTN_LEFT && e->button != BTN_RIGHT)) {
-        return 0;
-    }
-    if (id >= HIT_JOB && id < HIT_LOG) {
-        if (confirming == CONF_NONE && id - HIT_JOB < njobs) job_selected = id - HIT_JOB;
-        return -1;
-    }
-    if (id >= HIT_KEY && id < HIT_JOB) {
-        return e->button == BTN_LEFT ? id - HIT_KEY : 0;
-    }
-    if (log_shown || id < HIT_ROW || id - HIT_ROW >= napps + nentries + 2 || confirming != CONF_NONE) {
-        return 0;
-    }
-    int pos = id - HIT_ROW;
-    selected = pos;
-    sticky_col = -1;
-    sticky_pos = -1;
-    if (e->button == BTN_RIGHT) {
-        draw_mode(0, 0);
-        int choice = row_menu(e->col, e->row);
-        invalidate_grid_cache(); /* menu overlay painted over grid */
-        return choice;
-    }
-    if (pos < napps) {
-        struct grid g = grid_layout();
-        int tile_row, column, at;
-        grid_place(&g, pos, &tile_row, &column, &at);
-        if (e->col - (1 + column * grid_width()) <= 3) {
-            return ' '; /* the box marks it */
-        }
-    }
-    return e->clicks == 2 ? '\n' : -1;
+    int key = ui_command_menu(&set, col + 1, row);
+    return key > 0 ? key : -1;
 }
 
 static void open_entry(int host)
 {
     const struct entry *e = &entries[host];
-    if (e->builtin == BUILTIN_FILES) {
-        view_files();
-        refresh();
-        return;
-    }
-    last_customized = 1;
+    if (e->builtin == BUILTIN_FILES) { files_view(); run_requested(); refresh(); return; }
     snprintf(last, sizeof last, _("opening %s..."), entry_label(e));
     draw(0);
-    if (e->builtin == BUILTIN_DESKTOP) {
-        base_desktop_open(last, sizeof last);
-        say("home: %s", last);
-        return;
-    }
+    int desktop = e->builtin == BUILTIN_DESKTOP;
     struct screen_output on;
-    int several = screen_is_extended() && screen_output_count() > 1 && screen_output_get(home_output, &on) == 0;
-    base_open_on(several ? on.name : NULL, e->argv, last, sizeof last);
+    int several = !desktop && screen_is_extended() && screen_output_count() > 1 &&
+                  screen_output_get(home_output, &on) == 0;
+    if (desktop) base_desktop_open(last, sizeof last);
+    else base_open_on(several ? on.name : NULL, e->argv, last, sizeof last);
     say("home: %s", last);
-    if (several && strncmp(last, "shown ", 6) == 0) {
-        snprintf(last, sizeof last, _("%s is open on %s."), e->name, on.name);
+    if (several && !strncmp(last, "shown ", 6)) snprintf(last, sizeof last, _("%s is open on %s."), e->name, on.name);
+}
+
+static int pointer_key(void)
+{
+    const struct pointer_event *e = pointer_last();
+    if (e->cancelled) return textsel_pointer(e, 0) != TEXTSEL_NONE ? -1 : 0;
+    if (screen_is_extended()) {
+        int prev = home_output;
+        if (e->output < 0 || e->output >= HOME_OUTPUTS || screen_output_select(e->output) < 0) return 0;
+        output_scroll[prev] = scroll; home_output = e->output; scroll = output_scroll[home_output];
+        if (!e->button && !e->wheel && !e->hwheel && !e->gesture && !(textsel_active() && e->buttons == 1))
+            return prev == home_output ? 0 : -1;
     }
+    if (e->wheel && confirming == CONF_NONE) {
+        if (page == HOME_LOGS) { scroll_log(K_POINTER, 0); return -1; }
+        grid_step_vertical(-e->wheel);
+        return -1;
+    }
+    int id = ui_hit_at(e->col, e->row);
+    if (confirming == CONF_NONE && textsel_pointer_copy(e, id == HIT_LOG || id == HIT_MSG,
+                                                        NULL, NULL) != TEXTSEL_NONE) return -1;
+    if (!e->pressed || (e->button != BTN_LEFT && e->button != BTN_RIGHT)) return 0;
+    if (id >= UI_APP_HIT_BUTTON && id < UI_APP_HIT_USER) {
+        int bi = id - UI_APP_HIT_BUTTON;
+        return e->button == BTN_LEFT && bi >= 0 && bi < home_app.nbuttons ? home_app.buttons[bi].id : 0;
+    }
+    if (id >= HIT_JOB && id < HIT_LOG) { if (confirming == CONF_NONE && id - HIT_JOB < njobs) job_selected = id - HIT_JOB; return -1; }
+    if (page == HOME_LOGS || id < HIT_ROW || id - HIT_ROW >= napps + nentries + 2 || confirming != CONF_NONE) return 0;
+    int pos = id - HIT_ROW;
+    selected = pos; sticky_col = sticky_pos = -1;
+    if (e->button == BTN_RIGHT) { draw(0); return row_menu(e->col, e->row); }
+    if (pos < napps) {
+        struct grid g = grid_layout(); int tr, col, at;
+        grid_place(&g, pos, &tr, &col, &at);
+        if (e->col - (1 + col * grid_width()) <= 3) return ' ';
+    }
+    return e->clicks == 2 ? '\n' : -1;
+}
+
+static int home_dispatch(int key, int ka)
+{
+    int cancel_job = key == 'k' || key == 'K';
+    if (confirming != CONF_NONE) confirm_key(key);
+    else if (ka == ACT_HELP) ui_help(_("Home keys"), home_help);
+    else if (ka == ACT_COPY) { copy_log(page == HOME_LOGS && log_all_selected); log_all_selected = 0; }
+    else if (page == HOME_LOGS && ka == ACT_SELECT_ALL) {
+        textsel_clear(); log_all_selected = 1;
+        snprintf(last, sizeof last, "%s", _("All of the log is selected: Ctrl+C copies it."));
+    } else if (key == 'j' || key == 'J' || key == 'l' || key == 'L') {
+        if (key == 'l' || key == 'L') open_logs();
+        else page = page == HOME_JOBS ? HOME_GRID : HOME_JOBS;
+        refresh();
+    } else if (page != HOME_GRID && ka == ACT_CANCEL) page = HOME_GRID;
+    else if (page == HOME_LOGS) {
+        if (key == '\t' || ka == ACT_NEXT_TAB || ka == ACT_PREV_TAB || key == 't' || key == 'T') {
+            log_system = !log_system || !log_name[0]; log_from = 0; log_dirty = 1; refresh_log();
+        } else scroll_log(key, keys_modifiers());
+    } else if (page == HOME_JOBS) {
+        if (cancel_job) confirm_job();
+        else if (key == K_UP || key == K_DOWN) {
+            int old = job_selected, next = old + (key == K_UP ? -1 : 1);
+            job_selected = next < 0 || !njobs ? 0 : next >= njobs ? njobs - 1 : next;
+            if (njobs && job_selected != old) refresh_job_tail(jobs[job_selected].id);
+        }
+    } else if (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT ||
+               key == K_PGUP || key == K_PGDN || key == K_BOL || key == K_EOL) move_selection(key);
+    else if (key == ' ' && selected < napps) apps[selected].marked = !apps[selected].marked;
+    else if (key == 'r' || key == 'R') act("start");
+    else if (key == 'f' || key == 'F') act("freeze");
+    else if (cancel_job || (key == 'x' && !marked_count() && selected >= napps && selected < napps + nentries)) confirm_stop();
+    else if (key == '\n') {
+        if (selected < napps) {
+            refresh();
+            if (selected < napps && !prepare_own_tor(1)) {
+                if (open_container("open", apps[selected].name)) return UI_APP_CONT;
+                refresh();
+            }
+        } else if (selected >= napps + nentries) confirming = selected == napps + nentries ? CONF_REBOOT : CONF_POWEROFF;
+        else open_entry(selected - napps);
+    }
+    return UI_APP_REDRAW;
+}
+
+static int home_on_tick(struct ui_app *app, void *arg)
+{
+    (void)arg;
+    int redraw = base_monotonic_ms() >= refresh_at;
+    if (redraw) {
+        refresh();
+        if (confirming == CONF_NONE && take_requests()) { last_refresh_valid = 0; refresh(); redraw = 1; }
+        else redraw = refresh_changed;
+    }
+    sync_app(app);
+    if (redraw) { draw(0); app->dirty = 0; }
+    return UI_APP_CONT;
+}
+
+static int home_on_quit(void *arg) { (void)arg; return tty_backend_active && tty_backend_active(); }
+
+static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
+                         const struct ui_pointer *ptr, void *arg)
+{
+    (void)ptr; (void)arg;
+    if (ev == UI_APP_EV_SHOWN) {
+        if (confirming != CONF_NONE) confirm_key(0);
+        take_requests(); load(); last_refresh_valid = 0; refresh();
+        draw(1); app->dirty = 0;
+        return UI_APP_CONT;
+    }
+    if (ev == UI_APP_EV_POINTER) {
+        int k = pointer_key();
+        if (k == 0) return UI_APP_CONT;
+        if (k == -1) { draw(0); app->dirty = 0; return UI_APP_CONT; }
+        key = k; mods = 0;
+    } else if (ev == UI_APP_EV_BUTTON) {
+        if (confirming != CONF_NONE && index != 'y' && index != 'n') return UI_APP_CONT;
+        key = index; mods = 0;
+    } else if (ev == UI_APP_EV_CANCEL) {
+        if (confirming != CONF_NONE) { confirm_key(27); draw(0); app->dirty = 0; return UI_APP_CONT; }
+        if (page != HOME_GRID) { page = HOME_GRID; draw(0); app->dirty = 0; return UI_APP_CONT; }
+        if (textsel_active()) { textsel_clear(); draw(0); app->dirty = 0; return UI_APP_CONT; }
+        return UI_APP_CONT;
+    } else if (ev != UI_APP_EV_KEY) {
+        return UI_APP_CONT;
+    }
+    int ka = key_action(key, mods);
+    if (key > 0 && ka != ACT_COPY && ka != ACT_SELECT_ALL && key != K_ACT_HOME) {
+        textsel_clear(); log_all_selected = 0;
+    }
+    int r = home_dispatch(key, ka);
+    if (r == UI_APP_REDRAW) { draw(0); app->dirty = 0; return UI_APP_CONT; }
+    return r;
+}
+
+static void home_help_cb(void *arg) { (void)arg; ui_help(_("Home keys"), home_help); }
+
+static int home_on_input(struct ui_app *app, const struct ui_input *in, void *arg)
+{
+    if (in->key != K_POINTER) return UI_APP_PASS;
+    int r = home_on_event(app, UI_APP_EV_POINTER, in->pointer.hit, in->key, in->mods, &in->pointer, arg);
+    return r == UI_APP_CONT ? UI_APP_TAKEN : r;
 }
 
 int main(void)
@@ -1803,169 +1172,16 @@ int main(void)
     refresh();
     selected = 0;
     say("home: %d containers, %d host programs", napps, nentries);
+    home_app = (struct ui_app){
+        .bar_title = _("home"),
+        .header_rows = 1, .draw_header = draw_header_cb,
+        .draw_body = draw_body_cb,
+        .focus = UI_FOCUS_LIST, .timeout_ms = REFRESH_MS,
+        .on_tick = home_on_tick, .on_event = home_on_event, .on_input = home_on_input,
+        .on_help = home_help_cb, .on_quit = home_on_quit,
+    };
     draw(0);
-
-    for (;;) {
-        int interval = home_busy() ? REFRESH_MS : REFRESH_IDLE_MS;
-        double remaining = (refresh_at - uptime()) * 1000.0;
-        int timeout = remaining <= 0 ? 0 : remaining < interval ? (int)remaining + 1 : interval;
-        int key = key_poll_timeout(-1, timeout);
-        if (key == K_POINTER && pointer_last()->cancelled) {
-            if (pointer_key() == -1) draw(0);
-            continue;
-        }
-        if (key == K_SHOWN) {
-            if (confirming != CONF_NONE) {
-                confirm_key(0); /* Never preserve a destructive prompt across a switch. */
-            }
-            take_requests();
-            load();
-            last_refresh_valid = 0;
-            refresh();
-            textsel_cached_valid = 0;
-            draw(1);
-            continue;
-        }
-        int redraw = uptime() >= refresh_at;
-        if (redraw) {
-            refresh();
-            if (confirming == CONF_NONE && take_requests()) {
-                last_refresh_valid = 0;
-                refresh();
-                draw(0);
-                continue;
-            }
-            redraw = refresh_changed;
-        }
-        if (key == K_POINTER) {
-            int sel_before = selected;
-            int out_before = home_output;
-            int had_textsel = textsel_active();
-            key = pointer_key();
-            if (key == -1) {
-                int simple_sel = !redraw && confirming == CONF_NONE && !jobs_shown && !log_shown &&
-                                 !had_textsel && !textsel_active() && out_before == home_output &&
-                                 sel_before != selected;
-                draw_mode(0, !simple_sel);
-                continue;
-            }
-        }
-        if (key == 0) {
-            if (redraw) {
-                draw(0);
-            }
-            continue;
-        }
-        int ka = key_action(key, keys_modifiers()); /* the key's meaning in every program */
-        if (ka == ACT_QUIT && tty_backend_active && tty_backend_active()) {
-            return 0; /* over SSH, home is an interactive session that must be able to exit */
-        }
-        int cleared_sel = 0;
-        if (key > 0 && ka != ACT_COPY && ka != ACT_SELECT_ALL && key != K_ACT_HOME) {
-            cleared_sel = textsel_active();
-            textsel_clear(); /* the home key changes nothing: the selection stays */
-            log_all_selected = 0;
-        }
-        int sel_only = 0;
-        if (confirming != CONF_NONE) {
-            confirm_key(key);
-        } else if (ka == ACT_HELP) {
-            ui_help(_("Home keys"), home_help); /* on the shared display home never quits: Ctrl+Q does nothing there */
-            invalidate_grid_cache();
-        } else if (ka == ACT_COPY) {
-            copy_log(log_shown && log_all_selected);
-            log_all_selected = 0;
-        } else if (ka == ACT_SELECT_ALL && log_shown) {
-            textsel_clear();
-            log_all_selected = 1;
-            last_customized = 1;
-            snprintf(last, sizeof last, "%s", _("All of the log is selected: Ctrl+C copies it."));
-        } else if (key == 'j' || key == 'J') {
-            log_shown = 0;
-            jobs_shown = !jobs_shown;
-            refresh();
-        } else if (key == 'l' || key == 'L') {
-            open_logs();
-            refresh();
-        } else if (log_shown && key == '\t') {
-            if (log_system && log_name[0]) {
-                log_system = 0;
-            } else {
-                log_system = 1;
-            }
-            log_from = 0;
-            log_dirty = 1;
-            log_total = log_split();
-        } else if (log_shown && (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN ||
-                                 key == K_BOL || key == K_EOL)) {
-            int page_rows = screen_rows() - footer_rows() - 3;
-            if (page_rows < 1) page_rows = 1;
-            if (key == K_BOL) log_from = log_total;
-            else if (key == K_EOL) log_from = 0;
-            else if (key == K_UP) scroll_log(1, page_rows);
-            else if (key == K_DOWN) scroll_log(-1, page_rows);
-            else scroll_log(key == K_PGUP ? page_rows : -page_rows, page_rows);
-        } else if (log_shown && ka == ACT_CANCEL) {
-            log_shown = 0;
-            invalidate_grid_cache();
-        } else if (log_shown) {
-            /* the containers' keys act on the grid only */
-        } else if (jobs_shown && (key == K_UP || key == K_DOWN)) {
-            int prev_job = job_selected;
-            job_selected += key == K_UP ? -1 : 1;
-            job_selected = job_selected < 0 ? 0 : job_selected >= njobs ? (njobs > 0 ? njobs - 1 : 0) : job_selected;
-            if (job_selected != prev_job && njobs > 0) {
-                refresh_job_tail(jobs[job_selected].id);
-            }
-        } else if (jobs_shown && (key == 'k' || key == 'K')) {
-            confirm_job();
-        } else if (jobs_shown && ka == ACT_CANCEL) {
-            jobs_shown = 0;
-            invalidate_grid_cache();
-        } else if (jobs_shown) {
-            /* the containers' keys act on the grid only */
-        } else if (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT ||
-                   key == K_PGUP || key == K_PGDN || key == K_BOL || key == K_EOL) {
-            move_selection(key);
-            sel_only = !redraw && !cleared_sel;
-        } else if (key == ' ' && selected < napps) {
-            apps[selected].marked = !apps[selected].marked;
-            invalidate_grid_cache();
-        } else if (key == 'r' || key == 'R') {
-            act("start");
-        } else if (key == 'f' || key == 'F') {
-            act("freeze");
-        } else if (key == 'k' || key == 'K') {
-            confirm_stop();
-        } else if (key == 'x' && !marked_count() && selected >= napps && selected < napps + nentries) {
-            confirm_stop(); /* Preserve the old host-program close alias; Delete stops nothing (K does). */
-        } else if (key == '\n' && selected < napps) {
-            refresh();
-            if (selected < napps && prepare_own_tor(1)) {
-                draw(0);
-                continue;
-            }
-            if (selected >= napps) {
-                draw(0);
-                continue;
-            }
-            action_error[0] = '\0';
-            int accepted = request("open", apps[selected].name);
-            last_customized = 1;
-            snprintf(last, sizeof last,
-                     accepted ? _("open %s: accepted") : _("open %s: error"), apps[selected].name);
-            snprintf(opening, sizeof opening, "%s", accepted ? apps[selected].name : "");
-            if (accepted) {
-                continue;
-            }
-            refresh();
-        } else if (key == '\n' && selected == napps + nentries) {
-            confirming = CONF_REBOOT;
-        } else if (key == '\n' && selected == napps + nentries + 1) {
-            confirming = CONF_POWEROFF;
-        } else if (key == '\n') {
-            open_entry(selected - napps);
-        }
-        draw_mode(0, !sel_only);
-    }
+    home_app.dirty = 0;
+    ui_app_run(&home_app);
+    return 0;
 }

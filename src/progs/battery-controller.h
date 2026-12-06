@@ -167,25 +167,23 @@ struct bat_history_snapshot {
     struct bat_daily_summary days[BAT_CTRL_MAX_RETENTION_DAYS + 2];
 };
 
+enum hist_day_field {
+    HIST_FIELD_ON_AC, HIST_FIELD_FULL, HIST_FIELD_HOLD, HIST_FIELDS,
+};
+
+struct bat_hist_interval {
+    bool active;
+    int64_t wall;
+    double boot;
+    double boot_offset;
+};
+
 /* Pure in-memory port of upstream ChargeHistory. */
 struct bat_charge_history {
     bool initialized;
     bool ac_connected;
 
-    /* Active session timestamps (0 / false when not active). */
-    bool has_ac_connect;
-    int64_t ac_connect_wall_sec;
-    double ac_connect_boot_sec;
-    double ac_connect_boot_offset_sec;
-
-    bool has_full_charge;
-    int64_t full_charge_wall_sec;
-    double full_charge_boot_sec;
-    double full_charge_boot_offset_sec;
-
-    bool has_hold_charge;
-    int64_t hold_charge_wall_sec;
-    double hold_charge_boot_sec;
+    struct bat_hist_interval intervals[HIST_FIELDS];
 
     /* Completed sessions, sorted ascending by start_wall_sec. */
     size_t event_count;
@@ -197,9 +195,7 @@ struct bat_charge_history {
     struct bat_daily_summary days[BAT_CTRL_MAX_RETENTION_DAYS + 2];
 
     /* Running totals across currently retained days (15-min floored). */
-    int64_t duration_on_ac_sec;
-    int64_t duration_full_on_ac_sec;
-    int64_t hold_duration_on_ac_sec;
+    int64_t totals[HIST_FIELDS];
 };
 
 /* Pure in-memory port of upstream AdaptiveChargingController. */
@@ -212,28 +208,13 @@ struct bat_ctrl {
     bool started;
     bool is_sustain_set;
     int sustain_percent;         /* Last active sustain upper percent, or -1 */
-    int display_percent;
-    bool report_charge_time;
 
-    /* Alarm states (boot-time seconds; active flags distinguish running). */
-    bool recheck_alarm_running;
+    /* Boot-time seconds: negative means unset, zero is valid. Only the full
+     * charge target can be unbounded (+INFINITY, upstream TimeTicks::Max()). */
     double recheck_alarm_at;
-    bool charge_alarm_running;
     double charge_alarm_at;
-
-    /* Session timing (boot-time seconds; *_valid flags replace TimeTicks()). */
-    bool target_full_valid;
-    bool target_full_unbounded;  /* Upstream base::TimeTicks::Max() */
     double target_full_boot_sec;
-
-    bool hold_start_valid;
     double hold_start_boot_sec;
-
-    bool hold_end_valid;
-    double hold_end_boot_sec;
-
-    bool charge_finished_valid;
-    double charge_finished_boot_sec;
 
     /* Set true when the controller wants the caller to run the ML model and
      * feed the 9 probabilities back via bat_ctrl_on_prediction(). */
@@ -285,8 +266,6 @@ void bat_hist_check_time_change(struct bat_charge_history *h,
 
 /* Total retained durations in seconds (including active session, 15-min floored). */
 int64_t bat_hist_time_on_ac_sec(const struct bat_charge_history *h, double boot_sec);
-int64_t bat_hist_time_full_on_ac_sec(const struct bat_charge_history *h, double boot_sec);
-int64_t bat_hist_hold_time_on_ac_sec(const struct bat_charge_history *h, double boot_sec);
 
 /* Number of days currently tracked in time_on_ac daily summaries. */
 int bat_hist_days_of_history(const struct bat_charge_history *h);
@@ -302,9 +281,8 @@ int64_t bat_hist_duration_percentile_sec(const struct bat_charge_history *h,
  * Export copies completed events, optional active start, and daily summaries.
  * Import validates counts, alignment, monotonicity, and ranges; returns 0 on
  * success, -1 on invalid input (leaving *h unchanged on error).
- * After a valid import, call bat_hist_finish_import() (or pass power/time to
- * bat_ctrl_import_history()) to prune to wall_sec, fill missing days to today,
- * and establish active-session boot offsets. */
+ * A valid import prunes to wall_sec, fills missing days through today,
+ * and establishes active-session boot offsets. */
 void bat_hist_export(const struct bat_charge_history *h,
                      struct bat_history_snapshot *out);
 int bat_hist_import(struct bat_charge_history *h,

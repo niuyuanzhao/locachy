@@ -65,14 +65,15 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/un.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "base.h"
 #include "docs-proto.h"
+#include "file-io.h"
+#include "internal.h"
 
 #define USER_UID 1000
 #ifndef DOCS_CGROUP
@@ -99,13 +100,6 @@
 
 #define PORTAL "org.freedesktop.portal.Documents"
 #define PORTAL_PATH "/org/freedesktop/portal/documents"
-
-static double now_s(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
 
 /* --- Root: the views --- */
 
@@ -188,25 +182,16 @@ static int view_dir(const char *name, char *path, size_t size)
  * document portal, opened as the user. -1 when the service does not run. */
 static int ask_view(const char *name)
 {
-    struct sockaddr_un a = { .sun_family = AF_UNIX, .sun_path = DOCS_CONTROL };
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    int s = base_unix_connect(DOCS_CONTROL, SOCK_SEQPACKET, NULL);
     struct timeval limit = { .tv_sec = 10 };
-    if (s < 0 || setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) < 0 ||
-        connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
+    if (s < 0 || setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) < 0) {
         if (s >= 0) close(s);
         return -1;
     }
     char msg[128], reply[256];
-    int n = snprintf(msg, sizeof msg, "view %s", name);
-    char control[CMSG_SPACE(sizeof(int))];
-    struct iovec iov = { .iov_base = reply, .iov_len = sizeof reply - 1 };
-    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control };
-    int fd = -1;
-    ssize_t got = send(s, msg, (size_t)n, MSG_NOSIGNAL) == n ? recvmsg(s, &m, MSG_CMSG_CLOEXEC) : -1;
-    struct cmsghdr *c = got > 0 ? CMSG_FIRSTHDR(&m) : NULL;
-    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int))) {
-        memcpy(&fd, CMSG_DATA(c), sizeof fd);
-    }
+    int n = snprintf(msg, sizeof msg, "view %s", name), fd = -1;
+    ssize_t got = n > 0 && (size_t)n < sizeof msg
+                  ? base_packet_exchange(s, msg, (size_t)n, -1, reply, sizeof reply - 1, &fd, NULL, 0) : -1;
     if (got > 0) reply[got] = '\0';
     if (got <= 0 || strcmp(reply, "ok") != 0 || fd < 0) {
         say("locachy-docs: container %s: no view from the server: %s", name, got > 0 ? reply : "no answer");
@@ -299,14 +284,6 @@ static struct passwd user;
 static char user_name[64], user_home[PATH_MAX], runtime[64], doc_mount[80];
 static pid_t bus_pid, server_pid;
 
-static int write_text(const char *path, const char *text)
-{
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    ssize_t n = fd >= 0 ? write(fd, text, strlen(text)) : -1;
-    if (fd >= 0) close(fd);
-    return n == (ssize_t)strlen(text) ? 0 : -1;
-}
-
 /* /dev/fuse as the portal needs it: libfuse opens it as the user (no
  * fusermount3 fallback when that open fails), so the node must be as udevd
  * makes it (0666, the packaged rule), not as the kernel made it (0600). At
@@ -342,13 +319,21 @@ static int cgroup_enter(void)
         say("locachy-docs: cannot make %s: %s", DOCS_CGROUP, strerror(errno));
         return -1;
     }
-    if (cgroup_populated(DOCS_CGROUP "/cgroup.events")) {
-        say("locachy-docs: ending what an earlier run left in %s", DOCS_CGROUP);
-        write_text(DOCS_CGROUP "/cgroup.kill", "1");
-        for (int i = 0; i < 100 && cgroup_populated(DOCS_CGROUP "/cgroup.events"); i++) usleep(20000);
+    int dir = open(DOCS_CGROUP, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) {
+        say("locachy-docs: cannot open %s: %s", DOCS_CGROUP, strerror(errno));
+        return -1;
     }
-    if (write_text(DOCS_CGROUP "/cgroup.procs", "0") < 0) {
-        say("locachy-docs: cannot enter %s: %s", DOCS_CGROUP, strerror(errno));
+    struct cgroup_events ev;
+    if (cgroup_events_at(dir, NULL, &ev) == 0 && ev.populated == 1) {
+        say("locachy-docs: ending what an earlier run left in %s", DOCS_CGROUP);
+        (void)cgroup_kill_wait(dir, 2000);
+    }
+    int r = cgroup_write(dir, "cgroup.procs", "0");
+    int saved = errno;
+    close(dir);
+    if (r < 0) {
+        say("locachy-docs: cannot enter %s: %s", DOCS_CGROUP, strerror(saved));
         return -1;
     }
     return 0;
@@ -428,9 +413,9 @@ static pid_t spawn(char *const argv[], int fd3, int fd4, int nnp)
 static int await(int fd, double seconds, char *line, size_t size)
 {
     size_t n = 0;
-    double until = now_s() + seconds;
+    double until = uptime() + seconds;
     while (n + 1 < size) {
-        int left = (int)((until - now_s()) * 1000);
+        int left = (int)((until - uptime()) * 1000);
         struct pollfd p = { .fd = fd, .events = POLLIN };
         if (left <= 0 || poll(&p, 1, left) <= 0) break;
         ssize_t r = read(fd, line + n, size - 1 - n);
@@ -446,9 +431,9 @@ static int await(int fd, double seconds, char *line, size_t size)
 static void end_children(void)
 {
     for (int round = 0; round < 2; round++) {
-        double until = now_s() + 3;
+        double until = uptime() + 3;
         int left = 1, sig = round == 0 ? SIGTERM : SIGKILL;
-        while (left && now_s() < until) {
+        while (left && uptime() < until) {
             left = 0;
             FILE *in = fopen(DOCS_CGROUP "/cgroup.procs", "re");
             int pid;
@@ -580,9 +565,8 @@ enum { DROP_NONE, DROP_CONTAINER, DROP_HOST };
 struct conn {
     int fd;
     pid_t pid;
-    int kind;              /* docs_peer_kind */
+    enum base_cgroup_peer_kind kind;
     char comm[16];
-    struct conn *next;
 };
 
 struct session {
@@ -604,7 +588,6 @@ struct watch {
 static GDBusConnection *bus;
 static GMainLoop *loop;
 static char mountpoint[PATH_MAX], home[PATH_MAX];
-static struct conn *conns;
 static struct session *sessions;
 static struct watch *watches;
 static unsigned next_session;
@@ -639,25 +622,35 @@ static void delete_docs(struct session *s)
         if (r) g_variant_unref(r);
         else say("locachy-docs: %s", why);
     }
-    g_ptr_array_set_size(s->docs, 0);
 }
 
-static void session_free(struct session *s)
+enum lease_event { LEASE_CANCEL, LEASE_DONE };
+
+static void lease_end(struct session *s, enum lease_event event)
 {
-    for (struct session **p = &sessions; *p; p = &(*p)->next) {
-        if (*p == s) {
-            *p = s->next;
-            break;
-        }
+    if (event == LEASE_DONE && s->drop == DROP_CONTAINER) {
+        s->conn = NULL; /* Transfer ownership to the container watch. */
+        return;
     }
+    if (event != LEASE_DONE || s->drop != DROP_HOST)
+        delete_docs(s); /* A host drop retains its transient documents. */
+    struct session **p = &sessions;
+    while (*p != s) p = &(*p)->next;
+    *p = s->next;
     g_ptr_array_unref(s->docs);
     g_free(s);
 }
 
-static void session_drop(struct session *s)
+/* A container ending revokes even a grant whose source has not sent end yet. */
+static void revoke_owned_leases(struct conn *c, const char *name)
 {
-    delete_docs(s);
-    session_free(s);
+    for (struct session *s = sessions, *next; s; s = next) {
+        next = s->next;
+        if (c ? s->conn != c : s->drop != DROP_CONTAINER || strcmp(s->name, name) != 0)
+            continue;
+        if (name) say("locachy-docs: container %s ended: its %u documents deleted", name, s->docs->len);
+        lease_end(s, LEASE_CANCEL);
+    }
 }
 
 static struct session *session_of(struct conn *c, const char *id)
@@ -672,19 +665,8 @@ static struct session *session_of(struct conn *c, const char *id)
 
 static void reply(struct conn *c, const char *text, int fd)
 {
-    char control[CMSG_SPACE(sizeof(int))] = { 0 };
-    struct iovec iov = { .iov_base = (void *)text, .iov_len = strlen(text) };
-    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1 };
-    if (fd >= 0) {
-        m.msg_control = control;
-        m.msg_controllen = sizeof control;
-        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
-        h->cmsg_level = SOL_SOCKET;
-        h->cmsg_type = SCM_RIGHTS;
-        h->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(h), &fd, sizeof fd);
-    }
-    if (sendmsg(c->fd, &m, MSG_NOSIGNAL) < 0) say("locachy-docs: pid %d: reply not sent: %s", (int)c->pid, strerror(errno));
+    if (base_packet_send(c->fd, text, strlen(text), &fd, fd >= 0, 0) < 0)
+        say("locachy-docs: pid %d: reply not sent: %s", (int)c->pid, strerror(errno));
 }
 
 __attribute__((format(printf, 2, 3)))
@@ -806,7 +788,7 @@ static void begin(struct conn *c, char *text, const int *fds, int nfds)
     if (why[0]) {
         /* All or nothing: the drag's documents so far go too. */
         say("locachy-docs: pid %d: drag refused: %s", (int)c->pid, why);
-        session_drop(s);
+        lease_end(s, LEASE_CANCEL);
         replyf(c, "error %s", why);
     } else {
         reply(c, out->str, -1);
@@ -825,13 +807,7 @@ static void end(struct conn *c, const char *text)
         say("locachy-docs: pid %d: %.40s: no such drag", (int)c->pid, text);
         return;
     }
-    if (strcmp(how, "done") == 0 && s->drop == DROP_CONTAINER) {
-        s->conn = NULL; /* until the container stops */
-    } else if (strcmp(how, "done") == 0 && s->drop == DROP_HOST) {
-        session_free(s); /* the host's: transient documents, kept */
-    } else {
-        session_drop(s);
-    }
+    lease_end(s, strcmp(how, "done") == 0 ? LEASE_DONE : LEASE_CANCEL);
 }
 
 static int populated(const char *name)
@@ -870,23 +846,12 @@ static int watch_container(const char *name)
     return 0;
 }
 
-static void revoke_container(const char *name)
-{
-    for (struct session *s = sessions, *next; s; s = next) {
-        next = s->next;
-        if (s->drop == DROP_CONTAINER && strcmp(s->name, name) == 0) {
-            say("locachy-docs: container %s ended: its %u documents deleted", name, s->docs->len);
-            session_drop(s);
-        }
-    }
-}
-
 /* drop SOURCE_PID container NAME | host | xwayland, from labwc */
 static void drop(struct conn *c, const char *text)
 {
     int pid = 0, used = 0;
     char where[16] = "", name[80] = "";
-    if (c->kind != DOCS_PEER_HOST || strcmp(c->comm, "labwc") != 0) {
+    if (c->kind != BASE_PEER_HOST || strcmp(c->comm, "labwc") != 0) {
         replyf(c, "refuse only the compositor tells drops");
         return;
     }
@@ -909,7 +874,7 @@ static void drop(struct conn *c, const char *text)
         return;
     }
     char app[256], why[512] = "";
-    if (strcmp(where, "container") == 0 && base_valid_app_name(name, 1) && docs_window_name(name)) {
+    if (strcmp(where, "container") == 0 && base_valid_app_name(name, 1) && base_native_window_name(name)) {
         /* labwc asks "host" for one (locachy-drop.c): it is no container. */
         snprintf(why, sizeof why, "%s is a native window, not a container", name);
     } else if (strcmp(where, "container") != 0 || docs_app_id(name, app, sizeof app) < 0) {
@@ -935,7 +900,7 @@ static void drop(struct conn *c, const char *text)
     if (why[0]) {
         /* Refused: labwc cancels the drag; nothing of it stays readable. */
         say("locachy-docs: pid %d: drop refused: %s", pid, why);
-        session_drop(s);
+        lease_end(s, LEASE_CANCEL);
         replyf(c, "refuse %s", why);
         return;
     }
@@ -947,7 +912,7 @@ static void drop(struct conn *c, const char *text)
 static void view(struct conn *c, const char *name)
 {
     char app[256], path[PATH_MAX];
-    if (c->kind != DOCS_PEER_HOST || docs_app_id(name, app, sizeof app) < 0 ||
+    if (c->kind != BASE_PEER_HOST || docs_app_id(name, app, sizeof app) < 0 ||
         snprintf(path, sizeof path, "%s/by-app/%s", mountpoint, app) >= (int)sizeof path) {
         replyf(c, "error no view for that");
         return;
@@ -961,18 +926,10 @@ static void view(struct conn *c, const char *name)
     close(fd);
 }
 
-static void conn_close(struct conn *c)
+static void conn_close(gpointer data)
 {
-    for (struct session *s = sessions, *next; s; s = next) {
-        next = s->next;
-        if (s->conn == c) session_drop(s); /* never ended: cancelled */
-    }
-    for (struct conn **p = &conns; *p; p = &(*p)->next) {
-        if (*p == c) {
-            *p = c->next;
-            break;
-        }
-    }
+    struct conn *c = data;
+    revoke_owned_leases(c, NULL);
     close(c->fd);
     g_free(c);
 }
@@ -981,27 +938,26 @@ static gboolean on_conn(gint fd, GIOCondition cond, gpointer data)
 {
     struct conn *c = data;
     char text[DOCS_MSG_MAX + 1];
-    char control[CMSG_SPACE(sizeof(int) * (DOCS_FDS_MAX + 1))];
-    struct iovec iov = { .iov_base = text, .iov_len = DOCS_MSG_MAX };
-    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control };
-    ssize_t n = recvmsg(fd, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
-    if (n < 0 && (errno == EAGAIN || errno == EINTR) && !(cond & (G_IO_HUP | G_IO_ERR))) return G_SOURCE_CONTINUE;
-    int fds[DOCS_FDS_MAX + 1], nfds = 0;
-    for (struct cmsghdr *h = n > 0 ? CMSG_FIRSTHDR(&m) : NULL; h; h = CMSG_NXTHDR(&m, h)) {
-        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
-        int count = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-        for (int i = 0; i < count && nfds <= DOCS_FDS_MAX; i++) memcpy(&fds[nfds++], CMSG_DATA(h) + i * sizeof(int), sizeof(int));
+    int fds[DOCS_FDS_MAX];
+    size_t nfds = 0;
+    ssize_t n = base_packet_recv(fd, text, DOCS_MSG_MAX, fds, DOCS_FDS_MAX, &nfds, MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno == EMSGSIZE) {
+            replyf(c, "error malformed request");
+            return G_SOURCE_CONTINUE;
+        }
+        if (errno == EAGAIN && !(cond & (G_IO_HUP | G_IO_ERR))) return G_SOURCE_CONTINUE;
+        return G_SOURCE_REMOVE;
     }
-    if (n <= 0) {
-        for (int i = 0; i < nfds; i++) close(fds[i]);
-        conn_close(c);
+    if (n == 0) {
+        for (size_t i = 0; i < nfds; i++) close(fds[i]);
         return G_SOURCE_REMOVE;
     }
     text[n] = '\0';
-    if ((m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || nfds > DOCS_FDS_MAX || strlen(text) != (size_t)n) {
+    if (strlen(text) != (size_t)n) {
         replyf(c, "error malformed request");
     } else if (strncmp(text, "begin", 5) == 0) {
-        begin(c, text, fds, nfds);
+        begin(c, text, fds, (int)nfds);
     } else if (nfds > 0) {
         replyf(c, "error unexpected descriptors");
     } else if (strncmp(text, "end ", 4) == 0) {
@@ -1013,7 +969,7 @@ static gboolean on_conn(gint fd, GIOCondition cond, gpointer data)
     } else {
         replyf(c, "error unknown request");
     }
-    for (int i = 0; i < nfds; i++) close(fds[i]);
+    for (size_t i = 0; i < nfds; i++) close(fds[i]);
     return G_SOURCE_CONTINUE;
 }
 
@@ -1021,32 +977,21 @@ static gboolean on_conn(gint fd, GIOCondition cond, gpointer data)
  * container's process even then. */
 static int peer(int fd, struct conn *c)
 {
-    struct ucred cred;
-    socklen_t len = sizeof cred;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || cred.uid != 0 || cred.pid <= 0) return -1;
-    int pidfd = -1;
-    len = sizeof pidfd;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) < 0) pidfd = -1;
-    char path[64], line[512] = "";
-    snprintf(path, sizeof path, "/proc/%d/cgroup", (int)cred.pid);
-    FILE *in = fopen(path, "re");
-    if (!in || !fgets(line, sizeof line, in)) line[0] = '\0';
-    if (in) fclose(in);
-    snprintf(path, sizeof path, "/proc/%d/comm", (int)cred.pid);
-    in = fopen(path, "re");
-    if (!in || !fgets(c->comm, sizeof c->comm, in)) c->comm[0] = '\0';
-    if (in) fclose(in);
-    c->comm[strcspn(c->comm, "\n")] = '\0';
-    /* Still the process that connected (its pid not taken by another). */
-    int alive = pidfd < 0 || syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 || errno == EPERM;
-    if (pidfd >= 0) close(pidfd);
-    c->pid = cred.pid;
-    c->kind = docs_peer_kind(line);
-    if (!alive || c->kind == DOCS_PEER_CONTAINER || c->kind == DOCS_PEER_UNKNOWN) {
-        say("locachy-docs: pid %d (%s) refused: %s", (int)cred.pid, c->comm, alive ? line : "gone");
-        return -1;
+    const uid_t root = 0;
+    const struct base_unix_policy policy = { .uids = &root, .nuids = 1, .flags = BASE_UNIX_ALLOW_NO_PIDFD };
+    struct base_unix_peer peer;
+    int ok = base_unix_peer(fd, &policy, &peer) == 0;
+    const char *why = ok ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno);
+    c->pid = peer.id.pid;
+    c->kind = base_cgroup_peer_kind(peer.cgroup);
+    snprintf(c->comm, sizeof c->comm, "%.*s", (int)sizeof c->comm - 1, peer.comm);
+    if (!ok || c->kind == BASE_PEER_CONTAINER || c->kind == BASE_PEER_UNKNOWN) {
+        if (ok || !c->pid || peer.id.uid == root)
+            say("locachy-docs: pid %d (%s) refused: %s%s", (int)c->pid, c->comm, ok ? "0::" : "", why);
+        ok = 0;
     }
-    return 0;
+    base_unix_peer_close(&peer);
+    return ok ? 0 : -1;
 }
 
 static gboolean on_listen(gint fd, GIOCondition cond, gpointer data)
@@ -1061,33 +1006,36 @@ static gboolean on_listen(gint fd, GIOCondition cond, gpointer data)
         g_free(c);
         return G_SOURCE_CONTINUE;
     }
-    c->next = conns;
-    conns = c;
-    g_unix_fd_add(s, G_IO_IN | G_IO_HUP | G_IO_ERR, on_conn, c);
+    g_unix_fd_add_full(G_PRIORITY_DEFAULT, s, G_IO_IN | G_IO_HUP | G_IO_ERR, on_conn, c, conn_close);
     return G_SOURCE_CONTINUE;
+}
+
+static void notify_event(const struct inotify_event *event, void *data)
+{
+    (void)data;
+    /* Overflow can hide the event that emptied a watched cgroup. */
+    for (struct watch **w = &watches; *w;) {
+        struct watch *watched = *w;
+        int ignored = watched->wd == event->wd && (event->mask & IN_IGNORED);
+        if ((watched->wd == event->wd || (event->mask & IN_Q_OVERFLOW)) &&
+            (ignored || !populated(watched->name))) {
+            revoke_owned_leases(NULL, watched->name);
+            if (!ignored) inotify_rm_watch(notify, watched->wd);
+            *w = watched->next;
+            g_free(watched);
+        } else {
+            w = &watched->next;
+        }
+    }
 }
 
 static gboolean on_notify(gint fd, GIOCondition cond, gpointer data)
 {
     (void)cond; (void)data;
-    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-    ssize_t n = read(fd, buf, sizeof buf);
-    for (char *p = buf; n > 0 && p < buf + n;) {
-        struct inotify_event *e = (struct inotify_event *)p;
-        p += sizeof *e + e->len;
-        for (struct watch **w = &watches; *w; w = &(*w)->next) {
-            if ((*w)->wd != e->wd) continue;
-            if ((e->mask & IN_IGNORED) || !populated((*w)->name)) {
-                struct watch *gone = *w;
-                revoke_container(gone->name);
-                if (!(e->mask & IN_IGNORED)) inotify_rm_watch(notify, gone->wd);
-                *w = gone->next;
-                g_free(gone);
-            }
-            break;
-        }
-    }
-    return G_SOURCE_CONTINUE;
+    if (base_inotify_drain(fd, 8, notify_event, NULL) >= 0) return G_SOURCE_CONTINUE;
+    say("locachy-docs: cannot read container watches: %s; ending", strerror(errno));
+    g_main_loop_quit(loop);
+    return G_SOURCE_REMOVE;
 }
 
 static void portal_vanished(GDBusConnection *connection, const gchar *name, gpointer data)
@@ -1137,7 +1085,7 @@ static int serve(void)
     }
     loop = g_main_loop_new(NULL, FALSE);
     g_bus_watch_name_on_connection(bus, PORTAL, G_BUS_NAME_WATCHER_FLAGS_NONE, NULL, portal_vanished, NULL, NULL);
-    notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    notify = base_inotify_open(NULL, 0, NULL);
     if (notify < 0) return 1;
     g_unix_fd_add(notify, G_IO_IN, on_notify, NULL);
     g_unix_fd_add(LISTEN_FD, G_IO_IN, on_listen, NULL);

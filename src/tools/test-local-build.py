@@ -51,6 +51,8 @@ class LocalBuild(unittest.TestCase):
         text = text.replace("/run/locachy-local.srcinfo", str(self.root / "generated.srcinfo"))
         self.script = self.root / "locachy-build"
         self.script.write_text(text)
+        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
+            shutil.copyfile(SOURCE.with_name(sibling), self.script.with_name(sibling))
         self.command("id", 'case "$1" in -u|-g) echo 123 ;; *) exit 1 ;; esac')
         self.command("uname", 'echo x86_64')
         self.command("install", 'last=; for a do case "$a" in /*) mkdir -p "$a" ;; esac; done')
@@ -70,8 +72,12 @@ class LocalBuild(unittest.TestCase):
                                 'mkdir -p "$TEST_HOME/.cache/pikaur/pkg"; '
                                 'echo dependency >"$TEST_HOME/.cache/pikaur/pkg/aur-tool-1-1-x86_64.pkg.tar.zst"')
         # aur_keys (the AUR's .SRCINFO of the AUR dependencies): TEST_AUR_KEYS.
-        self.command("python3", 'case "$*" in *"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*) '
-                     'exec "$TEST_PYTHON" "$@";; esac; '
+        # Real python3 runs plan.json helpers and publish_untrusted (writing untrusted-keys).
+        link_dir = str(SOURCE.parent)
+        self.command("python3", f'case "$*" in '
+                     '*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*) exec "$TEST_PYTHON" "$@" ;; '
+                     f'*"untrusted-keys"*) exec "$TEST_PYTHON" "$1" "$2" {link_dir!r} "$4" "$5" "${{6:-}}" ;; '
+                     'esac; '
                      'cat >/dev/null; echo "aur_keys $*" >>"$TEST_LOG"; printf "%b" "${TEST_AUR_KEYS:-}"')
         # The build user's keyring: the keys listed in TEST_KEYRING.
         self.keyring = self.root / "keyring"
@@ -102,7 +108,7 @@ class LocalBuild(unittest.TestCase):
         self.assertTrue((self.handover / "example-1-1-x86_64.pkg.tar.zst").is_file())
         self.assertTrue((self.handover / "aur-tool-1-1-x86_64.pkg.tar.zst").is_file())
         self.assertIn("makepkg --printsrcinfo", calls)
-        self.assertIn("aur_keys -I - aur-tool", calls)
+        self.assertIn("locachy_aur.py keys aur-tool", calls)
 
     def test_untrusted_source_keys_stop_before_anything_is_built(self):
         own, dependency = "3C2C43D9447D5938EF4551EBE23B7E70B467F0BF", "07948FFA64160A425BCD27EAC732B1D1C28F4E2F"
@@ -205,7 +211,7 @@ class LocalBuild(unittest.TestCase):
         self.assertEqual((self.bdir / "untrusted-keys").read_text(), f"lyrebird-proxy {key}\n")
         calls = self.log.read_text()
         self.assertIn("ip netns exec locachy-net setpriv", calls)
-        self.assertIn("command=python3 -I - lyrebird-proxy", calls)  # the AUR's answers: read by the build user
+        self.assertIn("locachy_aur.py keys lyrebird-proxy", calls)  # the AUR's answers: read by the build user
         for word in ("pikaur", "makepkg", "pacman", "--recv-keys", "--import", "--lsign", "--keyserver", "--edit-key"):
             self.assertNotIn(word, calls)
         gpg = [c for c in calls.splitlines() if c.startswith("gpg ")]
@@ -235,11 +241,12 @@ class LocalBuild(unittest.TestCase):
         --check-keys mode: GnuPG only lists keys there; no keyserver, import or
         trust operation, and no variable or option that skips the lookup."""
         text = SOURCE.read_text()
-        start = text.index('\n# "NAME FINGERPRINT [NEEDED')
-        helpers = text[start:text.index("\nPY\n}\n", start) + 5]
+        start = text.index("\ncheck_keys() {")
+        helpers = text[start:text.index("\naur_patched()", start)]
+        aur_module = (SOURCE.parent / "locachy_aur.py").read_text()
         mode = text[text.index('\nif [ "${1:-}" = --check-keys ]; then'):]
         mode = mode[:mode.index("\nfi\n") + 4]
-        for region in (helpers, mode):
+        for region in (helpers, aur_module, mode):
             code = "\n".join(line for line in region.splitlines() if not line.lstrip().startswith("#"))
             for word in ("--import", "--recv-keys", "--trust", "--lsign", "--keyserver", "--edit-key",
                          "--skippgpcheck", "LOCACHY_"):

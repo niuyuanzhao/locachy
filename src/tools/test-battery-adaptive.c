@@ -159,8 +159,6 @@ static void setup_case(const char *sub)
     g_behav_fail_readback = 0;
     g_behav_extra_tokens[0] = '\0';
     last_full_scan_ts = 0;
-    last_ac_online = 0;
-    last_system_ac = POWER_AC_UNKNOWN;
     all_packs_idle_ac = 0;
     cancelled_full_until = 0;
     intent_loaded = intent_error = 0;
@@ -780,6 +778,13 @@ static bool test_model_gate_fixtures(void)
     CHECK(model_gate_check(1) == MODEL_GATE_READY);
     CHECK(adaptive_model != NULL);
 
+    char wrong_format[sizeof fm.tfl_sha];
+    memcpy(wrong_format, fm.tfl_sha, sizeof wrong_format);
+    wrong_format[sizeof wrong_format - 2] = '\0';
+    CHECK(!sha512_matches_hex(fm.tfl, fm.tfl_len, wrong_format));
+    wrong_format[sizeof wrong_format - 2] = ':';
+    CHECK(!sha512_matches_hex(fm.tfl, fm.tfl_len, wrong_format));
+
     /* 2c. Remove preprocessor only -> model-missing, cached model unloaded. */
     case_unlink("hist/model/" BAT_MODEL_PREPROC_NAME);
     CHECK(record_snapshot(1) == 1);
@@ -1372,6 +1377,20 @@ static bool test_sw_parse_and_precedence(void)
     CHECK(devs[0].has_end_thresh && devs[0].has_charge_behaviour);
     CHECK(bat_charge_control_kind(&devs[0]) == BAT_CTL_HW_THRESHOLD);
     CHECK(devs[0].charge_behaviour == BAT_BEHAV_AUTO && strcmp(devs[0].charge_behaviour_active, "auto") == 0);
+
+    /* Keep decipercent and signed-current magnitude for charge-only packs,
+     * including cached reference voltage on routine timer samples. */
+    case_unlink("sys/BAT0/energy_now");
+    case_unlink("sys/BAT0/energy_full");
+    case_unlink("sys/BAT0/energy_full_design");
+    case_put_txt("sys/BAT0/charge_full", "4000000\n");
+    case_put_txt("sys/BAT0/charge_now", "2004000\n");
+    case_put_txt("sys/BAT0/voltage_max_design", "10000000\n");
+    case_put_txt("sys/BAT0/current_now", "-1000000\n");
+    CHECK(bat_scan_live(devs, 4, &ac) == 1);
+    CHECK(devs[0].capacity_decipct == 501 && devs[0].energy_full_wh == 40 && devs[0].power_w == 10);
+    case_put_txt("sys/BAT0/charge_now", "1600000\n");
+    CHECK(bat_refresh_dynamic(&devs[0], 1) == 0 && devs[0].capacity_decipct == 400 && devs[0].power_w == 10);
 
     /* A pack without thresholds but with a valid charge_behaviour is software-controllable. */
     setup_case("sw-scan");

@@ -2,48 +2,18 @@
 #include "font.h"
 #include "base.h"
 
-#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 int content_font_char_cells(uint32_t cp)
 {
     return base_unicode_char_cells(cp);
 }
 
-/* Never read beyond the first NUL, even for a truncated multibyte sequence. */
-static uint32_t next_cp(const unsigned char **text)
-{
-    const unsigned char *p = *text;
-    uint32_t cp = *p;
-    *text = p + 1;
-    if (cp < 0x80) return cp;
-    int bytes = cp >= 0xC2 && cp <= 0xDF ? 2 : cp >= 0xE0 && cp <= 0xEF ? 3 :
-                cp >= 0xF0 && cp <= 0xF4 ? 4 : 0;
-    if (!bytes) return 0xFFFD;
-    cp &= (1u << (7 - bytes)) - 1;
-    for (int i = 1; i < bytes; i++) {
-        if (!p[i] || (p[i] & 0xC0) != 0x80) return 0xFFFD;
-        cp = (cp << 6) | (p[i] & 0x3F);
-    }
-    if ((bytes == 2 && cp < 0x80) || (bytes == 3 && cp < 0x800) ||
-        (bytes == 4 && cp < 0x10000) || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
-        return 0xFFFD;
-    *text = p + bytes;
-    return cp;
-}
-
 int content_font_text_cells(const char *utf8)
 {
-    if (!utf8) return 0;
-    const unsigned char *p = (const unsigned char *)utf8;
-    int cells = 0;
-    while (*p) {
-        int n = content_font_char_cells(next_cp(&p));
-        if (cells > INT_MAX - n) return INT_MAX;
-        cells += n;
-    }
-    return cells;
+    return base_utf8_cells(utf8, BASE_UTF8_STRICT);
 }
 
 #ifdef CONFIG_FREETYPE
@@ -51,7 +21,6 @@ int content_font_text_cells(const char *utf8)
 #include FT_FREETYPE_H
 #include FT_ADVANCES_H
 #include <stdlib.h>
-#include <string.h>
 
 #include "fontmatch.h"
 
@@ -196,8 +165,6 @@ void content_font_free(struct content_font *font)
     free(font);
 }
 
-int content_font_size_px(const struct content_font *font) { return font ? font->size_px : 0; }
-
 void content_font_metrics(const struct content_font *font, int *cell_w, int *cell_h, int *baseline)
 {
     if (cell_w) *cell_w = font ? font->cell_w : 0;
@@ -235,36 +202,6 @@ static FT_Face glyph_face(const struct content_font *font, FT_Face selected,
     return selected;                   /* glyph 0 is its real .notdef */
 }
 
-static inline unsigned div255_round(unsigned c)
-{
-    unsigned v = c + 128u;
-    return (v + (v >> 8)) >> 8;
-}
-
-static uint32_t blend(uint32_t fg, uint32_t bg, unsigned alpha)
-{
-    if (alpha == 255u) return fg & 0xFFFFFFu;
-    if (alpha == 0u) return bg & 0xFFFFFFu;
-    unsigned inv = 255u - alpha;
-    unsigned r = div255_round(((fg >> 16) & 255u) * alpha + ((bg >> 16) & 255u) * inv);
-    unsigned g = div255_round(((fg >> 8) & 255u) * alpha + ((bg >> 8) & 255u) * inv);
-    unsigned b = div255_round((fg & 255u) * alpha + (bg & 255u) * inv);
-    return (r << 16) | (g << 8) | b;
-}
-
-__attribute__((unused))
-static unsigned coverage(const FT_Bitmap *bitmap, unsigned x, unsigned y)
-{
-    /* A negative pitch means the first stored row is the bottom row. */
-    size_t pitch = bitmap->pitch < 0 ? (size_t)-(int64_t)bitmap->pitch : (size_t)bitmap->pitch;
-    const unsigned char *row = bitmap->buffer +
-        (bitmap->pitch < 0 ? bitmap->rows - 1 - y : y) * pitch;
-    if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO) return (row[x / 8] & (0x80u >> (x % 8))) ? 255 : 0;
-    if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY && bitmap->num_grays > 1)
-        return (unsigned)row[x] * 255 / (bitmap->num_grays - 1);
-    return 0;
-}
-
 static int64_t max64(int64_t a, int64_t b) { return a > b ? a : b; }
 static int64_t min64(int64_t a, int64_t b) { return a < b ? a : b; }
 
@@ -299,9 +236,9 @@ void content_font_draw(struct content_font *font, int x, int y, const char *utf8
     FT_Face selected = style_face(font, style);
     int64_t pen = x, previous = x;
     int previous_cells = 1, have_previous = 0;
-    const unsigned char *p = (const unsigned char *)utf8;
-    while (*p) {
-        uint32_t cp = next_cp(&p);
+    const unsigned char *p = (const unsigned char *)utf8, *end = p + strlen(utf8);
+    while (p < end) {
+        uint32_t cp = base_utf8_next(&p, end, BASE_UTF8_STRICT);
         if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) cp = 0xFFFD;
         int advance = content_font_char_cells(cp);
         int64_t origin = advance ? pen : previous;
@@ -327,20 +264,8 @@ void content_font_draw(struct content_font *font, int x, int y, const char *utf8
             gx += delta;
         }
         int64_t gy = (int64_t)y + font->baseline - g->top;
-        int64_t bx0 = max64(left, gx), by0 = max64(top, gy);
-        int64_t bx1 = min64(right, gx + g->width), by1 = min64(bottom, gy + g->rows);
-        if (bx0 >= bx1 || by0 >= by1) continue;
-        size_t gw = (size_t)g->width;
-        for (int64_t py = by0; py < by1; py++) {
-            const uint8_t *arow = g->alpha + (size_t)(py - gy) * gw + (size_t)(bx0 - gx);
-            uint32_t *dst = font->pixels + (size_t)(py - top) * (size_t)width + (size_t)(bx0 - left);
-            size_t span = (size_t)(bx1 - bx0);
-            for (size_t i = 0; i < span; i++) {
-                unsigned alpha = arow[i];
-                if (alpha == 255u) dst[i] = fg_rgb;
-                else if (alpha) dst[i] = blend(fg_rgb, dst[i], alpha);
-            }
-        }
+        glyph_mask_blit(font->pixels, width, (struct glyph_clip){ 0, 0, width, height },
+                        g, gx - left, gy - top, fg_rgb, NULL, 0);
     }
     if (style & CONTENT_FONT_UNDERLINE) {
         int offset = pixels_up(-FT_MulFix(selected->underline_position, selected->size->metrics.y_scale));
@@ -363,7 +288,6 @@ struct content_font *content_font_new(const char *path, int size_px)
 void content_font_free(struct content_font *font) { (void)font; }
 int content_font_set_size_px(struct content_font *font, int size_px)
 { (void)font; (void)size_px; return -1; }
-int content_font_size_px(const struct content_font *font) { (void)font; return 0; }
 void content_font_metrics(const struct content_font *font, int *cell_w, int *cell_h, int *baseline)
 {
     (void)font;

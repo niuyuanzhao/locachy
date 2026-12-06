@@ -470,108 +470,50 @@ cp -r "$here/base" "$here/init" "$here/progs" "$here/edit" "$here/link" "$here/t
     "$here/pkgbuilds" "$here/aur-patches" "$here/make.sh" "$here/make-root.sh" "$here/rc.conf" "$here/packages" "$s/"
 [ ! -d "$here/po" ] || cp -r "$here/po" "$s/"
 [ ! -d "$here/machines" ] || cp -r "$here/machines" "$s/"
-if [ "${WITH_IME:-1}" = 0 ]; then
-    sed '/^librime$/d; /^words$/d; /^rime-/d' "$s/packages" >"$s/packages.no-ime"
-    mv "$s/packages.no-ime" "$s/packages"
-fi
-# The input method (WITH_IME: en, zh) is a module of its own choice (modules.json's
-# "choice": "ime"); the Python below adds it, and what each chosen module requires.
-python3 -I - "$s" "${LOCACHY_INSTALLER:-0}" "${WITH_FEATURES-__DEFAULT__}" "${WITH_EXTRA_PACKAGES:-}" \
-    "${WITH_IME:-0}" "${WITH_REPOS:-core,extra,multilib}" "$cachy" <<'PY'
-import importlib.util, json, os, stat, sys, tempfile
+# Select the input method and any required modules from the same metadata as preflight.
+python3 -I -B - "$s" "${LOCACHY_INSTALLER:-0}" "${WITH_FEATURES-__DEFAULT__}" "${WITH_EXTRA_PACKAGES:-}" \
+    "${WITH_IME-}" "${WITH_REPOS:-core,extra,multilib}" "$cachy" <<'PY'
+import sys
 from pathlib import Path
 
 src = Path(sys.argv[1])
 from_installer = sys.argv[2] == "1"
-raw_features = sys.argv[3]
-raw_extra = sys.argv[4]
-raw_ime = sys.argv[5]
+raw_features, raw_extra, raw_ime = sys.argv[3], sys.argv[4], sys.argv[5]
 raw_repos = sys.argv[6] if len(sys.argv) > 6 else "core,extra,multilib"
 cachy_levels = sys.argv[7].split() if len(sys.argv) > 7 else []
 
-mods = json.loads((src / "link/modules.json").read_text(encoding="utf-8"))
+sys.path.insert(0, str(src / "link"))
+import locachy_config as cfg
+import locachy_upstream as upstream
+
+mods = upstream.module_definitions(src)
 listed = {k: v for k, v in mods.items() if not v.get("choice")}
 if raw_features == "__DEFAULT__":
-    chosen = [] if from_installer else [k for k, v in listed.items() if v.get("default_standalone")]
+    roots = [] if from_installer else [k for k, v in listed.items() if v.get("default_standalone")]
 else:
-    chosen = [x.strip() for x in raw_features.replace(" ", ",").split(",") if x.strip()]
+    roots = [x.strip() for x in raw_features.replace(" ", ",").split(",") if x.strip()]
 
-for m in chosen:
+for m in roots:
     if m not in listed:
         raise SystemExit(f"make-root: unknown module in WITH_FEATURES: {m}")
-ime = {"en": "ime", "zh": "ime-zh", "1": "ime-zh"}.get(raw_ime)
-if ime and ime not in chosen:
-    chosen.append(ime)
-# What they require (Chinese Pinyin: Rime and the CJK fonts), as declare-packages
-# and settings take it.
-for m in chosen:
-    chosen += [r for r in mods[m].get("requires", []) if r not in chosen]
+packages, rc_updates = upstream.module_selection(mods, roots, raw_ime)
+packages.extend(raw_extra.replace(",", " ").split())
+if not from_installer and raw_features == "__DEFAULT__" and "desktop" in roots:
+    packages.append("foot")
 
 pkg_file = src / "packages"
-pkg_text = pkg_file.read_text(encoding="utf-8")
-existing = {
-    line.split("#", 1)[0].strip()
-    for line in pkg_text.splitlines()
-    if line.split("#", 1)[0].strip()
-}
-added = []
-for m in chosen:
-    for p in mods[m].get("packages", []):
-        if p not in existing:
-            added.append(p)
-            existing.add(p)
+if raw_ime == "0":
+    cfg.update_package_manifest(pkg_file, remove=upstream.ime_packages(mods))
+cfg.update_package_manifest(pkg_file, add=packages, header="Selected optional modules")
+cfg.update_package_manifest(pkg_file, add=[f"cachyos-{lv}-mirrorlist" for lv in cachy_levels],
+                            header="Mirror lists of the CachyOS levels used")
 
-extras = [x.strip() for x in raw_extra.replace(",", " ").split() if x.strip()]
-if not from_installer and raw_features == "__DEFAULT__" and "desktop" in chosen and "foot" not in existing:
-    extras.append("foot")
-for p in extras:
-    if p not in existing:
-        added.append(p)
-        existing.add(p)
-
-pkg_extra = ""
-if added:
-    pkg_extra += "\n# Selected optional modules\n" + "".join(p + "\n" for p in added)
-if cachy_levels:
-    pkg_extra += "\n# Mirror lists of the CachyOS levels used\n" + "".join(
-        f"cachyos-{lv}-mirrorlist\n" for lv in cachy_levels
-    )
-if pkg_extra:
-    mode = stat.S_IMODE(pkg_file.stat().st_mode)
-    fd, tmp_name = tempfile.mkstemp(prefix=".packages.tmp.", dir=pkg_file.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(pkg_text + pkg_extra)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, pkg_file)
-        dirfd = os.open(pkg_file.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
-        raise
-
-rc_updates = {}
-for m in chosen:
-    for k, v in (mods[m].get("rc") or {}).items():
-        rc_updates[k] = v
-# The repositories' sections chosen, as rc.conf says them to settings.
 enabled_repos = {x.strip() for x in raw_repos.split(",") if x.strip()}
 for section in ("core", "extra", "multilib"):
     if section not in enabled_repos:
         rc_updates[f"repo_{section}"] = "0"
 if rc_updates:
-    spec = importlib.util.spec_from_file_location("locachy_config", src / "link/locachy_config.py")
-    locachy_config = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(locachy_config)
-    locachy_config.update(src / "rc.conf", rc_updates)
+    cfg.update(src / "rc.conf", rc_updates)
 PY
 python3 -I "$state" complete "$stage_dir" sources "$source_input"
 else

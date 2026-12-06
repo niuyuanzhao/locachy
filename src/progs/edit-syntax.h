@@ -31,7 +31,6 @@ int syntax_detect(const char *path, const struct buffer *b);
 /* The language of Kate's name for it (as in "kate: hl C++;"), or -1. */
 int syntax_by_name(const char *name);
 const char *syntax_name(int lang); /* "C++", ...; "Normal" for -1 */
-int syntax_count(void);
 
 /* A document's highlighting in language lang: NULL, and why in why, if its
  * grammar or query cannot be used. */
@@ -64,7 +63,6 @@ enum syntax_style {
     SYNTAX_STYLE_ITALIC = 2,
     SYNTAX_STYLE_UNDERLINE = 4,
 };
-void syntax_styles(struct syntax *s, struct buffer *b, size_t start, size_t end, uint8_t *styles);
 /* Paint both foreground colours and style flags in a single tree-sitter query
  * pass; either colour or styles may be NULL. Returns 1 when highlighted from
  * the syntax tree, 0 when only defaults were filled. */

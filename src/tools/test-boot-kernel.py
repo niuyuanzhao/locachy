@@ -24,6 +24,7 @@ class BootKernel(unittest.TestCase):
         self.lib.mkdir()
         (self.lib / "init").write_text("fixture")
         (self.lib / "init").chmod(0o755)
+        shutil.copyfile(SOURCE / "link/locachy_config.py", self.lib / "locachy_config.py")
         self.rc = self.root / "rc.conf"
         self.rc.write_text("")
         self.bin = self.root / "bin"
@@ -51,8 +52,10 @@ class BootKernel(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TEST_CALLS=str(self.calls), TEST_IMAGE=str(self.image), TEST_ROOT=str(self.root))
 
-    def run_boot(self, selection=None, mode="one"):
-        self.rc.write_text('boot_kernel="' + selection + '"\n' if selection is not None else "")
+    def run_boot(self, selection=None, mode="one", *, rc_text=None):
+        if rc_text is None:
+            rc_text = 'boot_kernel="' + selection + '"\n' if selection is not None else ""
+        self.rc.write_text(rc_text)
         return subprocess.run(["sh", str(self.script)], env=dict(self.env, TEST_MODE=mode),
                               capture_output=True, text=True, timeout=10)
 
@@ -66,6 +69,18 @@ class BootKernel(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("selected=linux-lts version=7.3-lts", r.stdout)
         self.assertEqual(self.calls.read_text().strip(), "-Qlq linux-lts")
+
+    def test_empty_override_disables_the_profile_selection(self):
+        machines = self.root / "machines"
+        machines.mkdir()
+        (machines / "profile.conf").write_text("boot_kernel=linux-lts\n")
+        self.env["LOCACHY_MACHINES_DIR"] = str(machines)
+        inherited = self.run_boot(rc_text="machine=profile\n")
+        self.assertEqual(inherited.returncode, 0, inherited.stderr)
+        self.assertIn("selected=linux-lts", inherited.stdout)
+        explicit = self.run_boot(rc_text='machine="profile"\nboot_kernel=\n')
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertIn("selected=linux-cachyos-bore", explicit.stdout)
 
     def test_bad_names_never_reach_pacman(self):
         for value in ("--help", "linux;bad", "linux-headers", "/vmlinuz", "linux foo"):
@@ -110,6 +125,7 @@ class BootTransaction(unittest.TestCase):
         # The routing suite checks real socket/descriptor handling separately.
         (self.fs / "usr/local/lib/locachy/locachy_jobs.py").write_text(
             'import sys\nprint("offline transaction fixture", file=sys.stderr)\nsys.exit(100)\n')
+        shutil.copyfile(SOURCE / "link/locachy_config.py", init.parent / "locachy_config.py")
         script = (SOURCE / "link/locachy-boot").read_text()
         # One pass, so the root inserted for one prefix is never rewritten for
         # another (a scratch directory under /var/ would be doubled).

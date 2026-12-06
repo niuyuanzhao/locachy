@@ -17,21 +17,25 @@
  * module is loaded with finit_module; the kernel decompresses .ko.zst itself.
  * Firmware is the kernel's own business (firmware_class.path on its command line).
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
 #include "internal.h"
+#include "file-io.h"
 
 #define MODULE_INIT_COMPRESSED_FILE 4
 
@@ -110,136 +114,46 @@ static unsigned int hash_str(const char *s)
     return h;
 }
 
-static char *read_file(const char *path)
-{
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    struct stat st;
+enum mod_read_policy { MOD_INDEX, MOD_CONF, MOD_PROC };
 
-    if (fd < 0 || fstat(fd, &st) < 0) {
-        if (fd >= 0) {
-            close(fd);
-        }
-        return NULL;
+/* Sized indexes, bounded regular .conf files, or a bounded procfs read
+ * independent of st_size. Non-regular .conf overrides (e.g. /dev/null)
+ * are intentionally quiet. */
+static char *mod_read_text(const char *path, enum mod_read_policy policy)
+{
+    int flags = O_RDONLY | O_CLOEXEC;
+    if (policy != MOD_INDEX) flags |= O_NONBLOCK | O_NOCTTY;
+    int fd = open(path, flags);
+    const char *action = "open";
+    char *buf = NULL;
+    if (fd < 0) {
+        if (policy == MOD_PROC && errno == ENOENT) return NULL;
+        goto failed;
     }
-    char *buf = malloc((size_t)st.st_size + 1);
-    ssize_t n = buf ? read(fd, buf, (size_t)st.st_size) : -1;
+    size_t want = 64 * 1024;
+    if (policy != MOD_PROC) {
+        struct stat st;
+        action = "stat";
+        if (fstat(fd, &st) < 0) goto failed;
+        if (policy == MOD_CONF && !S_ISREG(st.st_mode)) { close(fd); return NULL; }
+        if (st.st_size < 0 || (uintmax_t)st.st_size > SSIZE_MAX) { errno = EFBIG; goto failed; }
+        want = (size_t)st.st_size;
+        if (policy == MOD_CONF && want > 1024 * 1024) want = 1024 * 1024;
+    }
+    action = "allocate buffer for";
+    buf = malloc(want + 1);
+    if (!buf) goto failed;
+    action = "read";
+    ssize_t n = base_read_bytes_fd(fd, buf, want);
+    if (n < 0) goto failed;
     close(fd);
-    if (n < 0) {
-        free(buf);
-        return NULL;
-    }
     buf[n] = '\0';
     return buf;
-}
-
-/* Read a regular .conf file without blocking on FIFOs or device nodes.
- * Logs unreadable regular files; skips symlinks to /dev/null quietly. */
-static char *read_conf_file(const char *path)
-{
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0) {
-        say("modules: cannot open %s: %s", path, strerror(errno));
-        return NULL;
-    }
-    struct stat st;
-    if (fstat(fd, &st) < 0) {
-        say("modules: cannot stat %s: %s", path, strerror(errno));
-        close(fd);
-        return NULL;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        close(fd);
-        return NULL; /* e.g. /dev/null override or FIFO: never block boot */
-    }
-    if (st.st_size <= 0) {
-        close(fd);
-        return strdup("");
-    }
-    size_t want = (size_t)st.st_size;
-    if (want > 1024 * 1024) {
-        want = 1024 * 1024;
-    }
-    char *buf = malloc(want + 1);
-    if (buf == NULL) {
-        close(fd);
-        return NULL;
-    }
-    size_t total = 0;
-    while (total < want) {
-        ssize_t n = read(fd, buf + total, want - total);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            if (n < 0) {
-                say("modules: cannot read %s: %s", path, strerror(errno));
-                free(buf);
-                close(fd);
-                return NULL;
-            }
-            break;
-        }
-        total += (size_t)n;
-    }
-    close(fd);
-    buf[total] = '\0';
-    return buf;
-}
-
-/* Read a procfs-style file (whose st_size may be 0) up to 64 KiB. */
-static char *read_proc_file(const char *path)
-{
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0) {
-        if (errno != ENOENT) {
-            say("modules: cannot open %s: %s", path, strerror(errno));
-        }
-        return NULL;
-    }
-    const size_t max_size = 64 * 1024;
-    size_t cap = 4096;
-    size_t total = 0;
-    char *buf = malloc(cap + 1);
-    if (buf == NULL) {
-        close(fd);
-        return NULL;
-    }
-    for (;;) {
-        if (total == cap) {
-            if (cap >= max_size) {
-                break;
-            }
-            size_t next = cap * 2;
-            if (next > max_size) {
-                next = max_size;
-            }
-            char *p = realloc(buf, next + 1);
-            if (p == NULL) {
-                free(buf);
-                close(fd);
-                return NULL;
-            }
-            buf = p;
-            cap = next;
-        }
-        ssize_t n = read(fd, buf + total, cap - total);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0) {
-            say("modules: cannot read %s: %s", path, strerror(errno));
-            free(buf);
-            close(fd);
-            return NULL;
-        }
-        if (n == 0) {
-            break;
-        }
-        total += (size_t)n;
-    }
-    close(fd);
-    buf[total] = '\0';
-    return buf;
+failed:
+    if (policy != MOD_INDEX) say("modules: cannot %s %s: %s", action, path, strerror(errno));
+    if (fd >= 0) close(fd);
+    free(buf);
+    return NULL;
 }
 
 static void normalise(char *s)
@@ -667,7 +581,7 @@ static void parse_modprobe_text(char *text, int softdep_only)
 
 static void parse_modprobe_file(const char *path)
 {
-    char *text = read_conf_file(path);
+    char *text = mod_read_text(path, MOD_CONF);
     if (text == NULL) {
         return;
     }
@@ -769,7 +683,7 @@ static int valid_mod_ident(const char *s, size_t len)
  * Runs after modprobe.d so kernel command-line parameters take precedence. */
 static void load_cmdline_config(const char *cmdline_path)
 {
-    char *buf = read_proc_file(cmdline_path);
+    char *buf = mod_read_text(cmdline_path, MOD_PROC);
     if (buf == NULL) {
         return;
     }
@@ -855,9 +769,9 @@ static int load_tables(void)
     int cap_modules = 0, cap_aliases = 0;
 
     snprintf(path, sizeof path, "%s/modules.dep", dir);
-    char *dep = read_file(path);
+    char *dep = mod_read_text(path, MOD_INDEX);
     snprintf(path, sizeof path, "%s/modules.alias", dir);
-    char *alias = read_file(path);
+    char *alias = mod_read_text(path, MOD_INDEX);
     if (dep == NULL || alias == NULL) {
         free(dep);
         free(alias);
@@ -936,7 +850,7 @@ static int load_tables(void)
     build_module_index();
     build_alias_buckets();
     snprintf(path, sizeof path, "%s/modules.softdep", dir);
-    char *softdep = read_file(path);
+    char *softdep = mod_read_text(path, MOD_INDEX);
     if (softdep != NULL) {
         parse_modprobe_text(softdep, 1);
         free(softdep);
@@ -1099,7 +1013,7 @@ static int load_for(const char *modalias)
 
 static void parse_modules_load_file(const char *path)
 {
-    char *text = read_conf_file(path);
+    char *text = mod_read_text(path, MOD_CONF);
     if (text == NULL) {
         return;
     }
@@ -1161,7 +1075,7 @@ static void coldplug(const char *path, int depth)
         if (dt == DT_DIR) {
             coldplug(sub, depth + 1);
         } else if (dt == DT_REG && strcmp(e->d_name, "modalias") == 0) {
-            char *alias = read_file(sub);
+            char *alias = mod_read_text(sub, MOD_INDEX);
             if (alias != NULL) {
                 alias[strcspn(alias, "\n")] = '\0';
                 if (alias[0]) {
@@ -1174,96 +1088,55 @@ static void coldplug(const char *path, int depth)
     closedir(d);
 }
 
-static int payload_has_field(const char *buf, size_t size, const char *field)
+enum mod_event_field {
+    EVT_DRM = 1, EVT_POWER = 2, EVT_ACTION = 4, EVT_HOTPLUG = 8, EVT_LEASE = 16, EVT_SYNTHETIC = 32
+};
+
+struct mod_event { int fields, changed; };
+
+static void mod_event_field(const char *header, int udev, const char *field, void *arg)
 {
-    size_t flen = strlen(field);
-    if (size < flen + 1) {
-        return 0;
-    }
-    const char *p = buf;
-    const char *end = buf + size;
-    while (p < end) {
-        const char *z = memchr(p, '\0', (size_t)(end - p));
-        if (z == NULL) {
-            break;
+    struct mod_event *event = arg;
+    if (!field) {
+        if (!udev && header) {
+            int f = event->fields;
+            /* Leases and replays are not DRM topology changes. Replayed
+             * battery events do count and replayed adds still load modules. */
+            if ((f & EVT_DRM) && (f & (EVT_ACTION | EVT_HOTPLUG)) && !(f & (EVT_LEASE | EVT_SYNTHETIC)))
+                event->changed |= MODULES_DISPLAY;
+            if ((f & EVT_POWER) && (f & EVT_ACTION)) event->changed |= MODULES_POWER;
         }
-        if ((size_t)(z - p) == flen && memcmp(p, field, flen) == 0) {
-            return 1;
-        }
-        p = z + 1;
+        event->fields = 0;
+        return;
     }
-    return 0;
+    /* Processed udev events only wake input after rules have tagged it. */
+    if (!strcmp(field, "SUBSYSTEM=input") && (udev || header)) input_changed = 1;
+    if (udev || !header) return;
+    static const struct { const char *name; int flag; } fields[] = {
+        { "SUBSYSTEM=drm", EVT_DRM }, { "SUBSYSTEM=power_supply", EVT_POWER },
+        { "ACTION=add", EVT_ACTION }, { "ACTION=change", EVT_ACTION }, { "ACTION=remove", EVT_ACTION },
+        { "HOTPLUG=1", EVT_HOTPLUG }, { "LEASE=1", EVT_LEASE },
+    };
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+        if (!strcmp(field, fields[i].name)) { event->fields |= fields[i].flag; return; }
+    }
+    if (!strncmp(field, "SYNTH_UUID=", 11)) event->fields |= EVT_SYNTHETIC;
+    if (!strncmp(header, "add@", 4) && !strncmp(field, "MODALIAS=", 9)) load_for(field + 9);
 }
 
 int modules_event(void)
 {
-    char buf[8192];
-    ssize_t n;
-    int changed = 0;
-
+    struct mod_event event = { 0 };
+    int overflow;
     input_changed = 0;
-    while ((n = recv(uevents, buf, sizeof buf, MSG_DONTWAIT)) > 0) {
-        /* Processed udev events wake init to retry input after rule tagging.
-         * Their binary header is not a second kernel DRM/module event. */
-        if (n >= 8 && memcmp(buf, "libudev", 8) == 0) {
-            if (payload_has_field(buf + 8, (size_t)(n - 8), "SUBSYSTEM=input")) {
-                input_changed = 1;
-            } else if (n >= 40) {
-                uint32_t off = 0;
-                memcpy(&off, buf + 16, sizeof off);
-                if (off >= 24 && (size_t)off < (size_t)n &&
-                    payload_has_field(buf + off, (size_t)n - off, "SUBSYSTEM=input")) {
-                    input_changed = 1;
-                }
-            }
-            continue;
-        }
-        char *end = buf + n;
-        char *next = memchr(buf, '\0', (size_t)n);
-        if (next == NULL) {
-            continue;
-        }
-        int add = next - buf >= 4 && memcmp(buf, "add@", 4) == 0;
-        int drm = 0, power = 0, input = 0, action = 0, hotplug = 0, lease = 0, synthetic = 0;
-        for (char *k = next + 1; k < end; k = next + 1) {
-            next = memchr(k, '\0', (size_t)(end - k));
-            if (next == NULL) {
-                break; /* Ignore an incomplete trailing field. */
-            }
-            if (strcmp(k, "SUBSYSTEM=drm") == 0) {
-                drm = 1;
-            } else if (strcmp(k, "SUBSYSTEM=power_supply") == 0) {
-                power = 1;
-            } else if (strcmp(k, "SUBSYSTEM=input") == 0) {
-                input = 1;
-            } else if (strcmp(k, "ACTION=add") == 0 || strcmp(k, "ACTION=change") == 0 ||
-                       strcmp(k, "ACTION=remove") == 0) {
-                action = 1;
-            } else if (strcmp(k, "HOTPLUG=1") == 0) {
-                hotplug = 1;
-            } else if (strcmp(k, "LEASE=1") == 0) {
-                lease = 1;
-            } else if (strncmp(k, "SYNTH_UUID=", 11) == 0) {
-                synthetic = 1;
-            } else if (add && next - k >= 9 && memcmp(k, "MODALIAS=", 9) == 0) {
-                load_for(k + 9);
-            }
-        }
-        if (input) {
-            input_changed = 1;
-        }
-        /* A lease made or ended (the screen lent, taken back) is no change
-         * of displays: counting it would refresh, lend again, and loop. Nor
-         * is a replay (udevadm trigger at boot): it takes the screen back
-         * from home while home is starting. Its modules are still loaded. */
-        changed |= drm && (action || hotplug) && !lease && !synthetic ? MODULES_DISPLAY : 0;
-        /* A battery or charger changed (power_supply_changed_work's
-         * KOBJ_CHANGE, a supply added or removed): process 1 looks at the
-         * batteries for the critical-battery action. A replay too: it may
-         * be the first word of a battery there was already. */
-        changed |= power && action ? MODULES_POWER : 0;
+    if (base_uevent_drain(uevents, mod_event_field, &event, &overflow) < 0 && errno != EBADF && errno != EPROTO)
+        say("modules: cannot drain uevents: %s", strerror(errno));
+    if (overflow) {
+        say("modules: lost or truncated uevents; refreshing input, displays and power");
+        input_changed = 1;
+        event.changed |= MODULES_DISPLAY | MODULES_POWER;
     }
-    return changed;
+    return event.changed;
 }
 
 int modules_input_changed(void)

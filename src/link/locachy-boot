@@ -57,23 +57,11 @@ rc=/etc/locachy/rc.conf
 # digits, spaces and . , : = / + - _ @ ! only), and gpu_unlock_targets="..."
 # appends gpu_unlock.targets=... when set to "all" or PCI BDF address(es).
 machines_dir=${LOCACHY_MACHINES_DIR:-/usr/local/share/locachy/machines}
-rc_file_value() {
-    if [ -f "$1" ]; then
-        sed -n "s/^$2=\"\(.*\)\"\$/\1/p" "$1" | tail -n 1
-    fi
-}
-rc_value() {
-    _val=$(rc_file_value "$rc" "$1")
-    if [ -n "$_val" ]; then
-        printf '%s\n' "$_val"
-        return 0
-    fi
-    _mach=$(rc_file_value "$rc" machine)
-    case "$_mach" in
-    ""|*[!A-Za-z0-9._-]*|*..*) return 0 ;;
-    esac
-    rc_file_value "$machines_dir/$_mach.conf" "$1"
-}
+config=$(dirname "$0")/locachy_config.py
+[ -f "$config" ] || config=$lib/locachy_config.py
+rc_snapshot=$(python3 -I "$config" read-rc "$rc" "$machines_dir" --lines \
+    boot_verbose boot_cmdline gpu_unlock_targets boot_kernel lock_mode duress_enabled)
+rc_value() { printf '%s\n' "$rc_snapshot" | sed -n "s/^$1=//p"; }
 # The running system: this root is process 1's root (a chroot, such as the
 # installer's or make-root.sh's, builds boot files offline and keeps the status
 # it always had), and the machine is booted with UEFI.

@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "base.h"
 #include "edit-lsp.h"
+#include "file-io.h"
 #include <json-glib/json-glib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +44,6 @@ struct EdLsp {
     JsonNode *settings;
 };
 
-static int64_t now_ms(void) { return g_get_monotonic_time() / 1000; }
 static GQuark domain(void) { return g_quark_from_static_string("edit-lsp"); }
 static gboolean fail(GError **e, const char *message) {
     g_set_error_literal(e, domain(), 1, message); return FALSE;
@@ -422,7 +422,7 @@ static gboolean reply(EdLsp *c, JsonNode *id, JsonNode *result, int code, const 
     return send_node(c, n);
 }
 static uint64_t request_node(EdLsp *c, int method, const char *name, JsonNode *params, Document *d) {
-    Pending *p = g_new0(Pending, 1); p->id = ++c->next_id; p->method = method; p->deadline = now_ms() + c->timeout_ms;
+    Pending *p = g_new0(Pending, 1); p->id = ++c->next_id; p->method = method; p->deadline = base_monotonic_ms() + c->timeout_ms;
     p->uri = d ? g_strdup(d->uri) : NULL; p->version = d ? d->version : -1; p->revision = c->revision;
     JsonNode *n = rpc(name, params); put(n, "id", num((int64_t)p->id)); uint64_t id = p->id;
     if (!send_node(c, n)) { pending_free(p); return 0; } g_hash_table_insert(c->pending, &p->id, p); return id;
@@ -476,7 +476,7 @@ static void server_request(EdLsp *c, JsonNode *message, const char *method) {
         reply(c, id, null_node(), 0, NULL);
     } else if (!strcmp(method, "workspace/applyEdit")) {
         if (g_hash_table_size(c->applies) >= PENDING_LIMIT || c->state != ED_LSP_READY) { reply(c, id, NULL, -32603, "Editor is not accepting workspace edits"); return; }
-        ApplyRequest *a = g_new0(ApplyRequest, 1); a->token = ++c->next_id; a->id = json_node_copy(id); a->deadline = now_ms() + c->timeout_ms;
+        ApplyRequest *a = g_new0(ApplyRequest, 1); a->token = ++c->next_id; a->id = json_node_copy(id); a->deadline = base_monotonic_ms() + c->timeout_ms;
         g_hash_table_insert(c->applies, &a->token, a);
         EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_APPLY_EDIT; e->id = a->token; e->revision = c->revision;
         e->edit = workspace(get(params, "edit")); e->message = dup_member(params, "label"); queue_event(c, e);
@@ -509,7 +509,7 @@ static void dispatch(EdLsp *c, JsonNode *message) {
     if (p->method == INTERNAL_INITIALIZE) {
         if (err || !result) abort_client(c, _("Language server initialization failed")); else initialize_result(c, result);
     } else if (p->method == INTERNAL_SHUTDOWN) {
-        notify(c, "exit", NULL); c->stop_deadline = now_ms() + c->shutdown_ms;
+        notify(c, "exit", NULL); c->stop_deadline = base_monotonic_ms() + c->shutdown_ms;
     } else {
         Document *d = p->uri ? g_hash_table_lookup(c->documents, p->uri) : NULL;
         gboolean stale = (p->uri && (!d || d->version != p->version)) || (workspace_sensitive(p->method) && p->revision != c->revision);
@@ -741,11 +741,11 @@ void ed_lsp_shutdown(EdLsp *c) {
     drop_events(c, ED_LSP_EVENT_APPLY_EDIT, NULL);
     GHashTableIter it; gpointer value; g_hash_table_iter_init(&it, c->pending);
     while (g_hash_table_iter_next(&it, NULL, &value)) { Pending *p = value; result_event(c, p, ED_LSP_CANCELLED, _("Server shutting down"), 0, NULL); g_hash_table_iter_remove(&it); }
-    state_event(c, ED_LSP_STOPPING, _("Language server shutting down")); c->stop_deadline = now_ms() + c->shutdown_ms;
+    state_event(c, ED_LSP_STOPPING, _("Language server shutting down")); c->stop_deadline = base_monotonic_ms() + c->shutdown_ms;
     request_node(c, INTERNAL_SHUTDOWN, "shutdown", null_node(), NULL);
 }
 static void deadlines(EdLsp *c) {
-    int64_t now = now_ms(); GArray *expired = g_array_new(FALSE, FALSE, sizeof(uint64_t)); GHashTableIter it; gpointer value;
+    int64_t now = base_monotonic_ms(); GArray *expired = g_array_new(FALSE, FALSE, sizeof(uint64_t)); GHashTableIter it; gpointer value;
     g_hash_table_iter_init(&it, c->pending); while (g_hash_table_iter_next(&it, NULL, &value)) { Pending *p = value; if (now >= p->deadline) g_array_append_val(expired, p->id); }
     for (guint i = 0; i < expired->len; i++) {
         uint64_t id = g_array_index(expired, uint64_t, i); Pending *p = g_hash_table_lookup(c->pending, &id);
@@ -765,7 +765,7 @@ void ed_lsp_step(EdLsp *c, unsigned wait_ms) {
         abort_client(c, _("LSP event queue limit exceeded")); c->overflow = FALSE;
     }
     deadlines(c);
-    int timeout = (int)MIN(wait_ms, 1000U); int64_t now = now_ms(); GHashTableIter it; gpointer value;
+    int timeout = (int)MIN(wait_ms, 1000U); int64_t now = base_monotonic_ms(); GHashTableIter it; gpointer value;
     g_hash_table_iter_init(&it, c->pending); while (g_hash_table_iter_next(&it, NULL, &value)) timeout = MIN(timeout, (int)MAX(0, ((Pending *)value)->deadline - now));
     g_hash_table_iter_init(&it, c->applies); while (g_hash_table_iter_next(&it, NULL, &value)) timeout = MIN(timeout, (int)MAX(0, ((ApplyRequest *)value)->deadline - now));
     if (c->state == ED_LSP_STOPPING) timeout = MIN(timeout, (int)MAX(0, c->stop_deadline - now));

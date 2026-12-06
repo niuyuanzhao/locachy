@@ -146,6 +146,122 @@ elif [ -e "$signers" ] && [ ! -f "$signers" ]; then
     exit 1
 fi
 
+# Fetch, verify, materialize and publish one versioned cache (source or apps).
+# Sets sel_how, sel_path, sel_why, sel_version.
+select_version() {
+    local kind=$1 label=$2 alias=$3 repo_v=$4 branch_v=$5 key=$6 content=$7 required=$8
+    local bundled_v=$9 again_v=${10} pre_why=${11}
+    local cached why='' now=0 commit cur work err rc
+    cached=$(cached_version "$alias" "$kind" "$key" "$content") || cached=
+    if [ -n "$cached" ] && [ ! -f "$cached/$content/$required" ]; then cached=; fi
+    if [ "$repo_v" = off ]; then
+        why="updates are off"
+    elif ! [[ $repo_v =~ ^(https://|ssh://|git@)[^[:space:]]+$ ]] ||
+         ! [[ $branch_v =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+        why="no repository to fetch from ($repo_v, $branch_v)"
+    elif [ -n "$pre_why" ]; then
+        why=$pre_why
+    elif [ "$again_v" = 1 ] || [ -z "$cached" ]; then
+        echo "Fetching the newest $label: $repo_v ($branch_v)" >&2
+        local verifier repo_dir
+        if [ "$kind" = source ]; then
+            verifier=$pkg_helper repo_dir=$state/repo.git
+        else
+            verifier=$apps_verify_helper repo_dir=$state/apps-repo
+        fi
+        commit=$(python3 -IB - "$verifier" "$repo_dir" "$signers" "$repo_v" "$branch_v" "$kind" "$script_src" <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+helper_path, repo_dir, signers, url, branch, kind, source = sys.argv[1:]
+helper_path = Path(helper_path).resolve()
+sys.path[:0] = [str(helper_path.parent), *([source + "/link"] if source else []), "/usr/local/lib/locachy"]
+from locachy_sys import load_helper
+
+helper = load_helper(helper_path.name, helper_path)
+errors = ((helper.SourceNotChecked, RuntimeError, OSError, subprocess.SubprocessError) if kind == "source"
+          else (helper.CatalogError, OSError))
+try:
+    if kind == "source":
+        helper.SOURCE_REPO_DIR, helper.TRUSTED_SIGNERS, helper.RC_CONF = repo_dir, signers, os.devnull
+        os.environ.update(LOCACHY_UPDATE_REPO=url, LOCACHY_UPDATE_BRANCH=branch)
+        _, commit = helper.fetch_source_commit()
+        if not commit:
+            raise RuntimeError(f"could not fetch {url} ({branch}): no commit")
+        if not os.path.isfile(signers) or os.path.getsize(signers) == 0:
+            print(f"locachy-install: warning: skipping source signature verification for commit {commit[:12]} "
+                  f"(no trusted signers in {signers})", file=sys.stderr)
+        git = ["git", "-C", repo_dir]
+        if subprocess.run([*git, "cat-file", "-e", f"{commit}:src/link/locachy-install"], capture_output=True).returncode:
+            raise RuntimeError(f"could not fetch {url} ({branch}): no LOCachy source there")
+        subprocess.run([*git, "update-ref", "refs/locachy/verified", commit], check=True, capture_output=True)
+    else:
+        commit = helper.fetch(repo_dir, url, branch)
+        helper.verify(repo_dir, commit, signers)
+except errors as error:
+    print(str(error))
+    sys.exit(1)
+print(commit)
+PY
+        )
+        rc=$?
+        if [ "$rc" = 0 ]; then
+            cur=
+            if [ -n "$cached" ]; then
+                if [ "$kind" = source ]; then cur=$(fetched_commit "$cached/checkout"); else cur=$(cat "$cached/commit" 2>/dev/null); fi
+            fi
+            if [ -n "$cached" ] && [ "$cur" = "$commit" ]; then
+                now=1
+            elif work=$(mktemp -d "$state/$kind.XXXXXX" 2>&1); then
+                if [ "$kind" = source ]; then
+                    err=$(GIT_ALLOW_PROTOCOL=file git init -q "$work/checkout" 2>&1 &&
+                          GIT_ALLOW_PROTOCOL=file git -C "$work/checkout" fetch -q --depth=1 "$state/repo.git" refs/locachy/verified 2>&1 &&
+                          git -C "$work/checkout" checkout -q --detach FETCH_HEAD 2>&1)
+                    rc=$?
+                    if [ "$rc" = 0 ] && [ "$(fetched_commit "$work/checkout")" = "$commit" ] &&
+                       [ -f "$work/$content/$required" ] && publish_version "$alias" "$work" "$key" "$content"; then
+                        cached=$work now=1
+                    elif [ "$rc" != 0 ]; then
+                        why="could not materialize fetched $label: ${err##*$'\n'}"
+                    else
+                        why="could not publish the fetched $label"
+                    fi
+                else
+                    mkdir -p "$work/repo"
+                    if ! err=$( (git -C "$state/apps-repo/repo.git" archive --format=tar "$commit" |
+                                 tar -xf - --no-same-owner -C "$work/repo") 2>&1 ); then
+                        why="could not extract $repo_v ($branch_v): ${err##*$'\n'}"
+                    elif ! err=$(python3 -I "$helper" catalog "$work/repo" "$work/catalog" repository \
+                                 "$repo_v" "$branch_v" "$commit" 2>&1); then
+                        why="$repo_v ($branch_v): ${err##*$'\n'}"
+                    elif [ -f "$work/$content/$required" ] && printf '%s\n' "$commit" >"$work/commit" &&
+                         rm -rf -- "$work/repo" && publish_version "$alias" "$work" "$key" "$content"; then
+                        cached=$work now=1
+                    else
+                        why="could not publish the fetched $label"
+                    fi
+                fi
+                [ "$work" = "$cached" ] || rm -rf -- "$work"
+            else
+                why="could not stage the fetched $label: ${work##*$'\n'}"
+            fi
+        else
+            why=${commit##*$'\n'}
+            why=${why:-could not fetch $repo_v ($branch_v)}
+        fi
+    fi
+    sel_why=$why sel_version=$cached
+    if [ -z "$why" ]; then
+        if [ "$now" = 1 ]; then sel_how=fetched; else sel_how="fetched earlier"; fi
+        sel_path=$cached/$content
+    elif [ -n "$cached" ] && [ "$repo_v" != off ]; then
+        sel_how="fetched before: $why"
+        sel_path=$cached/$content
+    else
+        sel_how="bundled: $why"
+        sel_path=$bundled_v
+    fi
+}
+
 source_key="$repo $branch $signers_key"
 cached_source=$(cached_version "$fetched" source "$source_key" checkout) || cached_source=
 if [ -n "$cached_source" ] && [ ! -f "$cached_source/checkout/src/link/locachy-install" ]; then cached_source=; fi
@@ -167,90 +283,19 @@ if [ -z "$live_mode" ] && [ -z "${LOCACHY_INSTALL_SNAPSHOT+x}" ] &&
         legacy_bundle=1
     fi
 fi
-why='' now=0
-if [ "$repo" = off ]; then
-    why="updates are off"
-elif ! [[ $repo =~ ^(https://|ssh://|git@)[^[:space:]]+$ ]] || ! [[ $branch =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
-    why="no repository to fetch from ($repo, $branch)"
-elif [ -z "$pkg_helper" ]; then
-    why="missing source verification helper (locachy-pkg)"
-elif [ "$again" = 1 ] || [ -z "$cached_source" ]; then
-    echo "Fetching the newest LOCachy source: $repo ($branch)" >&2
-    if commit=$(python3 -I - "$pkg_helper" "$state/repo.git" "$signers" "$repo" "$branch" <<'PY'
-import importlib.machinery, importlib.util, os, subprocess, sys
-helper, repo_dir, signers, url, branch = sys.argv[1:]
-loader = importlib.machinery.SourceFileLoader("locachy_pkg", helper)
-spec = importlib.util.spec_from_loader(loader.name, loader)
-pkg = importlib.util.module_from_spec(spec)
-loader.exec_module(pkg)
-pkg.SOURCE_REPO_DIR = repo_dir
-pkg.TRUSTED_SIGNERS = signers
-pkg.RC_CONF = os.devnull
-os.environ["LOCACHY_UPDATE_REPO"] = url
-os.environ["LOCACHY_UPDATE_BRANCH"] = branch
-try:
-    _, commit = pkg.fetch_source_commit()
-    if not commit:
-        raise RuntimeError(f"could not fetch {url} ({branch}): no commit")
-    if not os.path.isfile(signers) or os.path.getsize(signers) == 0:
-        print(f"locachy-install: warning: skipping source signature verification for commit {commit[:12]} "
-              f"(no trusted signers in {signers})", file=sys.stderr)
-    check = subprocess.run(["git", "-C", repo_dir, "cat-file", "-e", f"{commit}:src/link/locachy-install"],
-                           capture_output=True)
-    if check.returncode != 0:
-        raise RuntimeError(f"could not fetch {url} ({branch}): no LOCachy source there")
-    subprocess.run(["git", "-C", repo_dir, "update-ref", "refs/locachy/verified", commit],
-                   check=True, capture_output=True)
-except (pkg.SourceNotChecked, RuntimeError, OSError, subprocess.SubprocessError) as error:
-    print(str(error))
-    sys.exit(1)
-print(commit)
-PY
-    ); then
-        if [ -n "$cached_source" ] && [ "$(fetched_commit "$cached_source/checkout")" = "$commit" ]; then
-            now=1
-        elif new=$(mktemp -d "$state/source.XXXXXX" 2>&1); then
-            err=$(GIT_ALLOW_PROTOCOL=file git init -q "$new/checkout" 2>&1 &&
-                  GIT_ALLOW_PROTOCOL=file git -C "$new/checkout" fetch -q --depth=1 "$state/repo.git" refs/locachy/verified 2>&1 &&
-                  git -C "$new/checkout" checkout -q --detach FETCH_HEAD 2>&1)
-            rc=$?
-            if [ "$rc" = 0 ] && [ "$(fetched_commit "$new/checkout")" = "$commit" ] &&
-               [ -f "$new/checkout/src/link/locachy-install" ] &&
-               publish_version "$fetched" "$new" "$source_key" checkout; then
-                cached_source=$new
-                now=1
-            else
-                rm -rf -- "$new"
-                if [ "$rc" != 0 ]; then
-                    why="could not materialize fetched LOCachy source: ${err##*$'\n'}"
-                else
-                    why="could not publish the fetched LOCachy source"
-                fi
-            fi
-        else
-            why="could not stage the fetched LOCachy source: ${new##*$'\n'}"
-        fi
-    else
-        why=${commit##*$'\n'}
-        why=${why:-could not fetch $repo ($branch)}
-    fi
-fi
 
-if [ -z "$why" ]; then
-    if [ "$now" = 1 ]; then LOCACHY_SOURCE=fetched; else LOCACHY_SOURCE="fetched earlier"; fi
-    entry=$cached_source/checkout/src
-elif [ -n "$cached_source" ] && [ "$repo" != off ]; then
-    LOCACHY_SOURCE="fetched before: $why"
-    entry=$cached_source/checkout/src
-else
-    LOCACHY_SOURCE="bundled: $why"
-    entry=$bundled
-fi
+source_pre_why=
+[ -n "$pkg_helper" ] || source_pre_why="missing source verification helper (locachy-pkg)"
+select_version source "LOCachy source" "$fetched" "$repo" "$branch" "$source_key" checkout \
+    src/link/locachy-install "$bundled" "$again" "$source_pre_why"
+LOCACHY_SOURCE=$sel_how
+entry=$sel_path
+[ "$entry" = "$bundled" ] || entry=$entry/src
 # A medium may carry local fixes over the fetched commit. Keep those bytes
 # for that revision, visibly; a newer remote commit still wins.
-if [ -z "$why" ] && [ "$medium_changed" = 1 ] &&
+if [ -z "$sel_why" ] && [ "$medium_changed" = 1 ] &&
    [ "$medium_repo $medium_branch" = "$repo $branch" ] &&
-   [ "$medium_commit" = "$(fetched_commit "$cached_source/checkout")" ]; then
+   [ "$medium_commit" = "$(fetched_commit "$sel_version/checkout")" ]; then
     LOCACHY_SOURCE="bundled: local changes over the fetched commit"
     entry=$bundled
     echo "Source: keeping this medium's recorded local changes over the same fetched commit" >&2
@@ -260,8 +305,7 @@ if [ "$legacy_bundle" = 1 ]; then
     entry=$bundled
 fi
 export LOCACHY_SOURCE
-
-if [ "$live_mode" = refresh ] && [ -n "$why" ] && [ "$repo" != off ]; then
+if [ "$live_mode" = refresh ] && [ -n "$sel_why" ] && [ "$repo" != off ]; then
     echo "Installer refresh failed: the source could not be refreshed: $LOCACHY_SOURCE" >&2
     exit 1
 fi
@@ -272,82 +316,22 @@ helper=$entry/link/locachy_apps.py
 helper_key=
 if [ -f "$helper" ]; then helper_key=$(sha256sum <"$helper") || helper_key=; fi
 apps_key="$apps_repo $apps_branch $helper_key $signers_key"
-cached_apps_version=$(cached_version "$apps_fetched" apps "$apps_key" catalog) || cached_apps_version=
-if [ -n "$cached_apps_version" ] && [ ! -f "$cached_apps_version/catalog/CATALOG" ]; then cached_apps_version=; fi
-why='' now=0
-if [ "$apps_repo" = off ]; then
-    why="updates are off"
-elif ! [[ $apps_repo =~ ^(https://|ssh://|git@)[^[:space:]]+$ ]] ||
-     ! [[ $apps_branch =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
-    why="no repository to fetch from ($apps_repo, $apps_branch)"
-elif [ -z "$helper_key" ]; then
-    why="this source has no app presets helper"
+apps_pre_why=
+if [ -z "$helper_key" ]; then
+    apps_pre_why="this source has no app presets helper"
 elif [ -z "$apps_verify_helper" ]; then
-    why="missing app presets verification helper (locachy_apps.py)"
-elif [ "$again" = 1 ] || [ -z "$cached_apps_version" ]; then
-    echo "Fetching the newest app presets: $apps_repo ($apps_branch)" >&2
-    if commit=$(python3 -I - "$apps_verify_helper" "$state/apps-repo" "$signers" "$apps_repo" "$apps_branch" <<'PY'
-import importlib.util, sys
-helper, apps_dir, signers, url, branch = sys.argv[1:]
-spec = importlib.util.spec_from_file_location("locachy_apps", helper)
-apps = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(apps)
-try:
-    commit = apps.fetch(apps_dir, url, branch)
-    apps.verify(apps_dir, commit, signers)
-except (apps.CatalogError, OSError) as error:
-    print(str(error))
-    sys.exit(1)
-print(commit)
-PY
-    ); then
-        if [ -n "$cached_apps_version" ] && [ "$(cat "$cached_apps_version/commit" 2>/dev/null)" = "$commit" ]; then
-            now=1
-        elif app_work=$(mktemp -d "$state/apps.XXXXXX" 2>&1); then
-            mkdir -p "$app_work/repo"
-            if err=$( (git -C "$state/apps-repo/repo.git" archive --format=tar "$commit" |
-                       tar -xf - --no-same-owner -C "$app_work/repo") 2>&1 ); then
-                if err=$(python3 -I "$helper" catalog "$app_work/repo" "$app_work/catalog" repository \
-                         "$apps_repo" "$apps_branch" "$commit" 2>&1); then
-                    if [ -f "$app_work/catalog/CATALOG" ] && printf '%s\n' "$commit" >"$app_work/commit" &&
-                       rm -rf -- "$app_work/repo" && publish_version "$apps_fetched" "$app_work" "$apps_key" catalog; then
-                        now=1
-                        cached_apps_version=$app_work
-                    else
-                        why="could not publish the fetched app presets"
-                    fi
-                else
-                    why="$apps_repo ($apps_branch): ${err##*$'\n'}"
-                fi
-            else
-                why="could not extract $apps_repo ($apps_branch): ${err##*$'\n'}"
-            fi
-            [ "$app_work" = "$cached_apps_version" ] || rm -rf -- "$app_work"
-        else
-            why="could not stage the fetched app presets: ${app_work##*$'\n'}"
-        fi
-    else
-        why=${commit##*$'\n'}
-        why=${why:-could not fetch $apps_repo ($apps_branch)}
-    fi
+    apps_pre_why="missing app presets verification helper (locachy_apps.py)"
 fi
-
-if [ -z "$why" ]; then
-    if [ "$now" = 1 ]; then LOCACHY_APPS=fetched; else LOCACHY_APPS="fetched earlier"; fi
-    LOCACHY_APPS_CATALOG=$cached_apps_version/catalog
-elif [ -n "$cached_apps_version" ] && [ "$apps_repo" != off ]; then
-    LOCACHY_APPS="fetched before: $why"
-    LOCACHY_APPS_CATALOG=$cached_apps_version/catalog
-else
-    LOCACHY_APPS="bundled: $why"
-    LOCACHY_APPS_CATALOG=$apps_bundled
-fi
+select_version apps "app presets" "$apps_fetched" "$apps_repo" "$apps_branch" "$apps_key" catalog \
+    CATALOG "$apps_bundled" "$again" "$apps_pre_why"
+LOCACHY_APPS=$sel_how
+LOCACHY_APPS_CATALOG=$sel_path
 export LOCACHY_APPS LOCACHY_APPS_CATALOG
 if [ -z "$live_mode" ]; then
     exec {fetch_lock}>&-
     exec python3 -I "$entry/link/locachy-install" "${forward[@]}"
 fi
-if [ "$live_mode" = refresh ] && [ -n "$why" ] && [ "$apps_repo" != off ]; then
+if [ "$live_mode" = refresh ] && [ -n "$sel_why" ] && [ "$apps_repo" != off ]; then
     echo "Installer refresh failed: the app presets could not be refreshed: $LOCACHY_APPS" >&2
     exit 1
 fi

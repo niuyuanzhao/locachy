@@ -11,7 +11,7 @@ mkdir -p "$out"
 . "$src/tools/base-library.sh"
 base_for_tests "$out/base-lib"
 cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections
-    -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
+    -Duptime=fixture_uptime -I"$src/base/include" -I"$src/base" -I"$BASE_TEST_PROTO")
 # shellcheck disable=SC2086
 "${cc[@]}" $BASE_CFLAGS "$src/tools/test-seat-window.c" $BASE_TEST_LINK -o "$out/seat-window"
 timeout 20 "$out/seat-window"

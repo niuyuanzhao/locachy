@@ -9,6 +9,7 @@
 
 #include "search-index.h"
 #include "base.h"
+#include "file-io.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -602,19 +603,12 @@ int search_index_clear_text(struct search_index *idx, int64_t file_id, int new_t
     return tx_end(idx, own_tx, rc == SEARCH_ERR_NOTFOUND ? SEARCH_OK : rc);
 }
 
-int search_join_path(const char *dir_path, const char *name, char *out, size_t out_size)
-{
-    size_t dlen = strlen(dir_path);
-    int n = snprintf(out, out_size, "%s%s%s", dir_path, dlen && dir_path[dlen - 1] != '/' ? "/" : "", name);
-    return n >= 0 && (size_t)n < out_size ? 0 : -1;
-}
-
 /* The full path of a row's (dir_id, name) into out: 0, or -1. */
 static int row_path(struct search_index *idx, int64_t dir_id, const char *name, char *out, size_t size)
 {
     char dpath[SEARCH_PATH_MAX];
     return name && name[0] && search_index_dir_path(idx, dir_id, dpath, sizeof dpath) == SEARCH_OK &&
-           search_join_path(dpath, name, out, size) == 0 ? 0 : -1;
+           base_path_join(out, size, dpath, name) == 0 ? 0 : -1;
 }
 
 int search_index_next_pending_docs(struct search_index *idx, struct search_pending_doc *out,
@@ -763,26 +757,26 @@ static int make_nocase_prefix_bounds(const char *q, size_t qlen, char *low, char
 
 static void sanitize_snippet(const char *src, char *dst, size_t dst_size)
 {
+    if (!dst || !dst_size) return;
     size_t w = 0;
     int prev_sp = 1;
-    for (const unsigned char *p = (const unsigned char *)src; *p && w + 1 < dst_size; p++) {
+    const unsigned char *p = (const unsigned char *)src, *end = p + strlen(src);
+    while (p < end && w + 1 < dst_size) {
         if (*p < 0x20u || *p == 0x7Fu) {
             if (!prev_sp) dst[w++] = ' ';
             prev_sp = 1;
-        } else {
-            dst[w++] = (char)*p;
-            prev_sp = (*p == ' ');
+            p++;
+            continue;
         }
+        const unsigned char *start = p;
+        (void)base_utf8_next(&p, end, BASE_UTF8_TOLERANT);
+        size_t clen = (size_t)(p - start);
+        if (w + clen >= dst_size) break;
+        memcpy(dst + w, start, clen);
+        prev_sp = (clen == 1 && *start == ' ');
+        w += clen;
     }
     while (w > 0 && dst[w - 1] == ' ') w--;
-    /* Do not leave a truncated UTF-8 multibyte sequence at the end. */
-    size_t back = w;
-    while (back > 0 && ((unsigned char)dst[back - 1] & 0xC0u) == 0x80u) back--;
-    if (back > 0 && ((unsigned char)dst[back - 1] & 0x80u)) {
-        unsigned char lead = (unsigned char)dst[back - 1];
-        size_t expect = (lead & 0xE0u) == 0xC0u ? 2 : (lead & 0xF0u) == 0xE0u ? 3 : (lead & 0xF8u) == 0xF0u ? 4 : 1;
-        if (w - (back - 1) < expect) w = back - 1;
-    }
     dst[w] = '\0';
 }
 

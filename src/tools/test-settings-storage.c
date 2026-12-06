@@ -22,9 +22,58 @@ int settings_kill(pid_t pid, int sig);
 #undef main
 #undef kill
 #undef access
+#include "settings-modules-double.h"
 #include "../base/fontmatch.c"
 #include "i18n-stub.h"
 #include "jobs-double.h"
+
+static void fixture_category(int cat)
+{
+    category = cat;
+    build_entries();
+}
+
+static void fixture_unique_rows(void)
+{
+    int saved = category;
+    int counts[SR_COUNT + 512] = { 0 };
+    for (category = 0; category < NCATS; category++) {
+        build_entries();
+        assert(nruntime < 512);
+        for (int k = 0; k < nentries; k++) {
+            int idx = entries[k].idx;
+            if (idx < 0) continue;
+            assert(setting_category(idx) == category);
+            counts[idx]++;
+        }
+    }
+    for (int idx = 0; idx < SR_COUNT + nruntime; idx++) {
+        const struct setting_row *r = idx < SR_COUNT ? setting_spec(idx) : setting_row_at(idx);
+        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE &&
+                      (!(r->flags & SF_TRACKPOINT) || tp_present));
+        assert(counts[idx] == visible);
+    }
+    category = saved;
+    build_entries();
+}
+
+static int fixture_row(enum setting_id id, int slot)
+{
+    build_entries();
+    for (int i = 0; i < nruntime; i++)
+        if (runtime_rows[i].id == id && runtime_rows[i].slot == slot) return SR_COUNT + i;
+    assert(!"runtime row not projected");
+    return -1;
+}
+
+/* Exercise the commit stage directly when testing a backend transition. */
+static void fixture_commit(int dir)
+{
+    const struct setting_row *r = setting_row_at(selected);
+    const struct row_ref *ref = setting_ref(selected);
+    assert(r);
+    setting_commit(r, ref ? ref->slot : 0, dir);
+}
 /* The base library's conf_read, conf_update and base_valid_app_name; rc.conf
  * itself is this test's (rc_read, rc_set, rc_update below). */
 #define rc_read fixture_unused_rc_read
@@ -224,17 +273,7 @@ const char *keys_layout_name(const char *field) { (void)field; return "us"; }
 
 static void assert_unique_category_coverage(void)
 {
-    int counted[512] = { 0 };
-    int total = num_hw_items();
-    assert(total < 512);
-    for (int c = 0; c < NCATS; c++) {
-        nentries = 0;
-        category_entries(c);
-        for (int k = 0; k < nentries; k++) {
-            if (entries[k].idx >= 0 && entries[k].idx < total) counted[entries[k].idx]++;
-        }
-    }
-    for (int i = 0; i < total; i++) assert(counted[i] == 1);
+    fixture_unique_rows();
 }
 
 int main(void)
@@ -246,12 +285,12 @@ int main(void)
     load_storage_status();
     assert(nstorage_vols == 0 && nstorage_disks == 0);
     assert_unique_category_coverage();
-    assert(category_of(compute_index() + 3) == CAT_COMPUTE);
-    assert(category_of(storage_disks_index()) == CAT_STORAGE);
-    assert(enter_row(storage_disks_index()));
-    item_text(compute_index() + 3, line, sizeof line);
+    assert(setting_category(SR_COMPUTE_STORAGE) == CAT_COMPUTE);
+    assert(setting_category(SR_STORAGE_DISKS) == CAT_STORAGE);
+    assert(setting_opens(setting_row_at(SR_STORAGE_DISKS)));
+    item_text(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(strstr(line, "Compute storage volume") && strstr(line, "< root disk >"));
-    item_text(storage_disks_index(), line, sizeof line);
+    item_text(SR_STORAGE_DISKS, line, sizeof line);
     assert(strstr(line, "Unmanaged disks") && strstr(line, "not installed"));
     storage_manage_disks_row();
     assert(term_calls == 0 && strstr(notice, "locachy-storage is not installed"));
@@ -355,30 +394,31 @@ int main(void)
     assert(strcmp(storage_disks[0].path, "/dev/nvme1n1") == 0 && storage_disks[0].size == 2000398934016ULL &&
            !storage_disks[0].in_use);
     assert_unique_category_coverage();
-    assert(category_of(storage_vols_index()) == CAT_STORAGE);
-    assert(category_of(storage_vols_index() + 2) == CAT_STORAGE);
-    assert(category_of(storage_disks_index()) == CAT_STORAGE);
-    assert(storage_disks_index() == storage_vols_index() + 3);
+    assert(setting_category(fixture_row(SR_STORAGE_VOLS, 0)) == CAT_STORAGE);
+    assert(setting_category(fixture_row(SR_STORAGE_VOLS, 2)) == CAT_STORAGE);
+    assert(setting_category(SR_STORAGE_DISKS) == CAT_STORAGE);
+    fixture_category(CAT_STORAGE);
+    assert(entry_of(SR_STORAGE_DISKS) == entry_of(fixture_row(SR_STORAGE_VOLS, 2)) + 1);
 
     /* Compute Node exposes the interactive compute storage row showing "< data >". */
-    assert(category_of(compute_index() + 3) == CAT_COMPUTE);
-    item_text(compute_index() + 3, line, sizeof line);
+    assert(setting_category(SR_COMPUTE_STORAGE) == CAT_COMPUTE);
+    item_text(SR_COMPUTE_STORAGE, line, sizeof line);
     assert(strstr(line, "Compute storage volume") && strstr(line, "< data >"));
-    item_text(storage_vols_index(), line, sizeof line);
+    item_text(fixture_row(SR_STORAGE_VOLS, 0), line, sizeof line);
     assert(strstr(line, "Volume: data") && strstr(line, "< shared >") && strstr(line, "ext4") &&
            strstr(line, "LUKS") && strstr(line, "auto") && strstr(line, "120.0 GiB / 2.0 TiB") &&
            !strstr(line, "[!"));
-    item_text(storage_vols_index() + 1, line, sizeof line);
+    item_text(fixture_row(SR_STORAGE_VOLS, 1), line, sizeof line);
     assert(strstr(line, "Volume: scratch") && strstr(line, "< compute >") && strstr(line, "btrfs raid1") &&
            strstr(line, "plain") && strstr(line, "manual") && strstr(line, "unmounted") &&
            strstr(line, "[!degraded]"));
-    item_text(storage_disks_index(), line, sizeof line);
+    item_text(SR_STORAGE_DISKS, line, sizeof line);
     assert(strstr(line, "1 unmanaged disk: /dev/nvme1n1 (1.8 TiB)"));
     puts("PASS status JSON parsing, dynamic row indexing, Compute Node note, and row formatting");
 
     /* 4. Enter edits the storage row; the arrows queue a default selection,
      * with exactly one argument and no migration form. */
-    selected = compute_index() + 3;
+    selected = SR_COMPUTE_STORAGE;
     fake_compute_status = "meta\tstorage_volume\tdata\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t1\n"
                           "meta\tstorage_free\t536870912000\nmeta\tstorage_total\t1073741824000\n";
     load_compute_status();
@@ -391,18 +431,18 @@ int main(void)
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    assert(!enter_row(selected) && !editing && page_key('\n') && editing);
+    assert(!setting_opens(setting_row_at(selected)) && !editing && setting_dispatch('\n') && editing);
     assert(!storage_job && !jobs_double_last[0]);
-    assert(page_key(K_RIGHT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
+    assert(setting_dispatch(K_RIGHT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
            strstr(notice, "Setting default compute storage to scratch"));
-    assert(page_key(K_LEFT) && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
+    assert(setting_dispatch(K_LEFT) && !strcmp(jobs_double_last, "storage-set-compute scratch") &&
            strstr(notice, "storage job is still running"));
     jobs_double_ended = jobs_double_status = 1;
     storage_check();
     assert(!storage_job && !strcmp(compute_storage_cfg, "data") && strstr(notice, "Storage operation failed:"));
 
     jobs_double_ended = jobs_double_status = 0;
-    assert(page_key(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute none") &&
+    assert(setting_dispatch(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute none") &&
            strstr(notice, "Clearing default compute storage"));
     assert(rc_set("compute_storage", "") == 0);
     fake_compute_status = "meta\tstorage_volume\t\nmeta\tstorage_mounted\t1\nmeta\tstorage_nosuid\t0\n";
@@ -419,30 +459,30 @@ int main(void)
            strstr(line, "root disk") && !strstr(line, "nosuid") && strstr(notice, "Default compute storage updated."));
 
     /* Left wraps from the root disk to scratch, skipping the data-only media. */
-    assert(page_key(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch"));
+    assert(setting_dispatch(K_LEFT) && storage_job && !strcmp(jobs_double_last, "storage-set-compute scratch"));
     fake_compute_status = "meta\tstorage_mounted\t1\nmeta\tstorage_error\tnosuid check failed\n";
     jobs_double_status = 1;
     storage_check();
     jobs_double_status = 0;
     item_text(selected, line, sizeof line);
     assert(!storage_job && !compute_storage_cfg[0] && strstr(line, "Podman store: status unavailable"));
-    assert(page_key('\n') && !editing);
+    assert(setting_dispatch('\n') && !editing);
     puts("PASS compute storage cycles eligible volumes and root disk with single-argument jobs and reports store status");
 
     /* 5. Role cycling on volume row (shared -> data -> compute). */
-    selected = storage_vols_index();
+    selected = fixture_row(SR_STORAGE_VOLS, 0);
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(+1);
+    fixture_commit(+1);
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-role data data") == 0);
     jobs_double_ended = 1;
     storage_check();
     assert(storage_job == 0);
 
-    selected = storage_vols_index();
+    selected = fixture_row(SR_STORAGE_VOLS, 0);
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    adjust(-1);
+    fixture_commit(-1);
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-role data compute") == 0);
     jobs_double_ended = 1;
     storage_check();
@@ -452,7 +492,7 @@ int main(void)
     /* 6. Mount / unmount toggle and auto-mount toggle. */
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_mount(0); /* data is mounted -> umount */
+    storage_toggle_vol(0, 0); /* data is mounted -> umount */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-umount data") == 0);
     jobs_double_ended = 1;
     storage_check();
@@ -460,7 +500,7 @@ int main(void)
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_mount(1); /* scratch is unmounted -> mount */
+    storage_toggle_vol(1, 0); /* scratch is unmounted -> mount */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-mount scratch") == 0);
     jobs_double_ended = 1;
     storage_check();
@@ -468,7 +508,7 @@ int main(void)
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_auto(0); /* auto_mount=true -> off */
+    storage_toggle_vol(0, 1); /* auto_mount=true -> off */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-auto data off") == 0);
     jobs_double_ended = 1;
     storage_check();
@@ -476,7 +516,7 @@ int main(void)
 
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
-    storage_toggle_auto(1); /* auto_mount=false -> on */
+    storage_toggle_vol(1, 1); /* auto_mount=false -> on */
     assert(storage_job != 0 && strcmp(jobs_double_last, "storage-set-auto scratch on") == 0);
     jobs_double_ended = 1;
     storage_check();
@@ -486,15 +526,17 @@ int main(void)
     /* 7. Two-press Delete confirmation before storage-remove (safe detach). */
     jobs_double_last[0] = '\0';
     storage_remove_row(0);
-    assert(storage_remove_asked == 0 && storage_job == 0 && jobs_double_last[0] == '\0');
+    assert(settings_repeat.action == REP_STORAGE_REMOVE && settings_repeat.id &&
+           strcmp(settings_repeat.id, storage_vols[0].name) == 0 && storage_job == 0 && jobs_double_last[0] == '\0');
     assert(strstr(notice, "Delete again") && strstr(notice, "NOT wiped"));
     /* Pressing Delete on a different volume resets confirmation rather than firing. */
     storage_remove_row(1);
-    assert(storage_remove_asked == 1 && storage_job == 0 && jobs_double_last[0] == '\0');
+    assert(settings_repeat.action == REP_STORAGE_REMOVE && settings_repeat.id &&
+           strcmp(settings_repeat.id, storage_vols[1].name) == 0 && storage_job == 0 && jobs_double_last[0] == '\0');
     /* Second Delete on the same volume submits storage-remove. */
     jobs_double_ended = 0;
     storage_remove_row(1);
-    assert(storage_remove_asked == -1 && storage_job != 0 && strcmp(jobs_double_last, "storage-remove scratch") == 0);
+    assert(settings_repeat.action == 0 && storage_job != 0 && strcmp(jobs_double_last, "storage-remove scratch") == 0);
     jobs_double_ended = 1;
     storage_check();
     assert(storage_job == 0 && strstr(notice, "detached"));
@@ -502,9 +544,9 @@ int main(void)
 
     /* 8. Unmanaged disks row launches terminal with sudo locachy-storage status,
      * and row hints describe all volume keys clearly. */
-    row_hint_text(storage_disks_index(), hint, sizeof hint);
+    row_hint_text(SR_STORAGE_DISKS, hint, sizeof hint);
     assert(strstr(hint, "attach, format, or create btrfs array"));
-    selected = storage_vols_index();
+    selected = fixture_row(SR_STORAGE_VOLS, 0);
     row_hint();
     assert(strstr(notice, "m: mount/unmount") && strstr(notice, "a: auto-mount") && strstr(notice, "Delete, twice: detach"));
     term_last[0] = '\0';
@@ -519,7 +561,7 @@ int main(void)
     jobs_double_nmine = 1;
     adopt_jobs();
     assert(storage_job == 7301 && strcmp(storage_what, "mount") == 0);
-    item_text(storage_vols_index(), line, sizeof line);
+    item_text(fixture_row(SR_STORAGE_VOLS, 0), line, sizeof line);
     assert(strstr(line, "working..."));
     storage_job = 0;
     puts("PASS adopt_jobs follows storage-* jobs");
@@ -543,22 +585,22 @@ int main(void)
            !strcmp(winmaint_cands[1].path, "/dev/nvme1n1") && !winmaint_cands[1].is_root &&
            winmaint_cands[1].size == 2000398934016ULL && !strcmp(winmaint_cands[1].model, "KIOXIA-EXCERIA G2 SSD") &&
            winmaint_resolved[0] == '\0');
-    assert(link_index() == winmaint_index() + 6 && sec_index() == link_index() + 1);
+    assert(setting_category(SR_LINK) == CAT_DEVICES && setting_category(SR_SEC) == CAT_USERS);
     winmaint_created = 0;
     winmaint_disk_cfg[0] = '\0';
-    selected = winmaint_index() + 5;
-    item_text(winmaint_index() + 5, line, sizeof line);
+    selected = SR_WIN_DISK;
+    item_text(SR_WIN_DISK, line, sizeof line);
     assert(strstr(line, "Windows target disk") && strstr(line, "< System disk (auto) >"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(!strcmp(winmaint_disk_cfg, "/dev/nvme1n1") && strstr(notice, "goes on /dev/nvme1n1"));
-    item_text(winmaint_index() + 5, line, sizeof line);
+    item_text(SR_WIN_DISK, line, sizeof line);
     assert(strstr(line, "/dev/nvme1n1 (KIOXIA-EXCERIA G2 SSD, 1.8 TiB)"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(winmaint_disk_cfg[0] == '\0' && strstr(notice, "System disk (auto)"));
-    adjust(-1);
+    fixture_commit(-1);
     assert(!strcmp(winmaint_disk_cfg, "/dev/nvme1n1"));
 
-    selected = winmaint_index() + 1;
+    selected = SR_WIN_STATUS;
     jobs_double_ended = 0;
     jobs_double_last[0] = '\0';
     winmaint_status_row();
@@ -581,10 +623,10 @@ int main(void)
     winmaint_load_targets();
     assert(nwinmaint_cands == 0 && !strcmp(winmaint_resolved, "/dev/nvme1n1"));
     winmaint_created = 1;
-    selected = winmaint_index() + 5;
-    item_text(winmaint_index() + 5, line, sizeof line);
+    selected = SR_WIN_DISK;
+    item_text(SR_WIN_DISK, line, sizeof line);
     assert(strstr(line, "< /dev/nvme1n1 >"));
-    adjust(+1);
+    fixture_commit(+1);
     assert(strstr(notice, "fixed once Maintenance Windows exists"));
     winmaint_created = 0;
 

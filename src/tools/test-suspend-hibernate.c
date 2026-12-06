@@ -40,19 +40,24 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include "file-io.h"
 static int fixture_open(const char *, int, ...);
+static int fixture_read_line(const char *, char *, size_t);
 static ssize_t fixture_write(int, const void *, size_t);
 static ssize_t fixture_read(int, void *, size_t);
 static int fixture_close(int);
 static int fixture_ioctl(int, unsigned long, ...);
 static DIR *fixture_opendir(const char *);
-static int fixture_clock_gettime(clockid_t, struct timespec *);
+static int64_t fixture_monotonic_ms(void);
+static double fixture_uptime(void);
 static int fixture_clock_getres(clockid_t, struct timespec *);
 static int fixture_timerfd_create(int, int);
 static int fixture_timerfd_settime(int, int, const struct itimerspec *, struct itimerspec *);
 static int fixture_klogctl(int, char *, int);
 static void fixture_sync(void);
 static pid_t fixture_fork(void);
+#include "exec.h"
+static pid_t fixture_child_spawn(const char *, char *const [], const struct base_child_setup *);
 static int fixture_mkdir(const char *, mode_t);
 static int fixture_kill(pid_t, int);
 static int fixture_reboot(int);
@@ -61,18 +66,21 @@ static int fixture_mount(const char *, const char *, const char *, unsigned long
 static char root[1024], supply_root[1200];
 #define POWER_SUPPLY_CLASS supply_root
 #define open fixture_open
+#define base_read_line fixture_read_line
 #define write fixture_write
 #define read fixture_read
 #define close fixture_close
 #define ioctl fixture_ioctl
 #define opendir fixture_opendir
-#define clock_gettime fixture_clock_gettime
+#define base_monotonic_ms fixture_monotonic_ms
+#define uptime fixture_uptime
 #define clock_getres fixture_clock_getres
 #define timerfd_create fixture_timerfd_create
 #define timerfd_settime fixture_timerfd_settime
 #define klogctl fixture_klogctl
 #define sync fixture_sync
 #define fork fixture_fork
+#define base_child_spawn fixture_child_spawn
 #define mkdir fixture_mkdir
 #define kill fixture_kill
 #define reboot fixture_reboot
@@ -82,23 +90,26 @@ static char root[1024], supply_root[1200];
 #define main init_main
 #include "../init/init.c"
 #undef main
+#undef base_monotonic_ms
 #undef mount
 #undef swapoff
 #undef reboot
 #undef kill
 #undef mkdir
+#undef base_child_spawn
 #undef fork
 #undef sync
 #undef klogctl
 #undef timerfd_settime
 #undef timerfd_create
 #undef clock_getres
-#undef clock_gettime
+#undef uptime
 #undef opendir
 #undef ioctl
 #undef close
 #undef read
 #undef write
+#undef base_read_line
 #undef open
 
 #define STATE_FD 10001
@@ -178,6 +189,22 @@ static int fixture_open(const char *path, int flags, ...)
     errno = ENOENT;
     return -1;
 }
+static int fixture_read_line(const char *path, char *out, size_t size)
+{
+    char mapped[1400];
+    if (!strncmp(path, "/sys/power/suspend_stats/", 25)) {
+        snprintf(mapped, sizeof mapped, "%s/stats/%s", root, path + 25);
+    } else if (!strncmp(path, "/sys/class/drm/", 15)) {
+        snprintf(mapped, sizeof mapped, "%s/drm/%s", root, path + 15);
+    } else if (!strncmp(path, root, strlen(root))) {
+        return base_read_line(path, out, size);
+    } else {
+        out[0] = '\0';
+        errno = ENOENT;
+        return -1;
+    }
+    return base_read_line(mapped, out, size);
+}
 static ssize_t fixture_write(int fd, const void *bytes, size_t size)
 {
     if (fd == MEM_SLEEP_FD) {
@@ -255,13 +282,8 @@ static DIR *fixture_opendir(const char *path)
     else { errno = ENOENT; return NULL; }
     return opendir(mapped);
 }
-static int fixture_clock_gettime(clockid_t id, struct timespec *out)
-{
-    double t = id == CLOCK_MONOTONIC ? mono_s : boot_s;
-    out->tv_sec = (time_t)t;
-    out->tv_nsec = (long)((t - (double)out->tv_sec) * 1e9);
-    return 0;
-}
+static int64_t fixture_monotonic_ms(void) { return (int64_t)(mono_s * 1e3 + 0.5); }
+static double fixture_uptime(void) { return boot_s; }
 static int fixture_clock_getres(clockid_t id, struct timespec *out)
 {
     assert(id == CLOCK_BOOTTIME_ALARM);
@@ -291,7 +313,12 @@ static int fixture_timerfd_settime(int fd, int flags, const struct itimerspec *v
 }
 static int fixture_klogctl(int action, char *buf, int size) { (void)action; (void)buf; (void)size; return -1; }
 static void fixture_sync(void) {}
-static pid_t fixture_fork(void) { return -1; }
+static pid_t fixture_fork(void) { errno = EAGAIN; return -1; }
+static pid_t fixture_child_spawn(const char *path, char *const argv[], const struct base_child_setup *setup)
+{
+    (void)path; (void)argv; (void)setup;
+    return fixture_fork();
+}
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; errno = EACCES; return -1; }
 static int fixture_kill(pid_t pid, int sig) { (void)pid; (void)sig; return 0; }
 static int fixture_reboot(int how) { assert(how == RB_POWER_OFF); poweroffs++; return 0; }

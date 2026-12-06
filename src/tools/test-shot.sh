@@ -36,8 +36,8 @@ ime_link="${BASE_TEST_LINK%"$BASE_LIBS"} $IME_LIBS $BASE_LIBS"
 # labwc-control, clipboard, locachy-shot and locachy-bar as make.sh builds them.
 $cc -o labwc-control "$src/progs/labwc-control.c" $BASE_TEST_LINK || exit 1
 $cc -o clipboard "$src/progs/clipboard.c" $BASE_TEST_LINK || exit 1
-$cc $(pkg-config --cflags libpng) -o locachy-shot "$src/progs/shot.c" \
-    $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $BASE_TEST_LINK $(pkg-config --libs libpng) || exit 1
+$cc -o locachy-shot "$src/progs/shot.c" \
+    $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $BASE_TEST_LINK || exit 1
 $cc -o test-window "$src/tools/test-window.c" $BASE_TEST_LINK || exit 1
 $cc -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
 $cc -o test-click "$src/tools/test-click.c" $BASE_TEST_LINK || exit 1
@@ -355,6 +355,47 @@ EOF
     dir_owner=$([ -d "$user_home/Pictures/Screenshots" ] && stat -c "%u:%g" "$user_home/Pictures/Screenshots" || echo "none")
     check "saved $saved is 300x200 ($info) and owned by 1000:1000 ($owner, dir $dir_owner)" \
         "! up && [ -n \"$saved\" ] && [ \"$dim\" = 300x200 ] && [ \"$owner\" = 1000:1000 ] && [ \"$dir_owner\" = 1000:1000 ]"
+
+    echo "-- 4b2. A failed Save keeps the selection; the Copy button exports the same image as Return"
+    $out/clipboard clear
+    mkdir -p $out/not-a-file
+    /usr/local/bin/locachy-shot -r -o $out/not-a-file >$out/shot-retry.log 2>&1 &
+    for i in $(seq 30); do up && break; sleep 0.1; done
+    sleep 0.6
+    drag 100 100 400 300 $L
+    sleep 0.3
+    keys 1
+    sleep 0.2
+    drag 150 150 300 250 $L
+    sleep 0.3
+    $out/test-screenshot $out/hud-before-retry-$SHOT_RENDERER 2>>$out/client.log
+    keys Ctrl+s
+    sleep 0.4
+    check "saving onto a directory fails without leaving the overlay" "up && [ -d $out/not-a-file ]"
+    $out/test-screenshot $out/hud-retry-$SHOT_RENDERER 2>>$out/client.log
+    check "Save failure is drawn in the HUD" \
+        "[ -s $out/hud-before-retry-$SHOT_RENDERER-HEADLESS-1.ppm ] && [ -s $out/hud-retry-$SHOT_RENDERER-HEADLESS-1.ppm ] && \
+         ! cmp -s $out/hud-before-retry-$SHOT_RENDERER-HEADLESS-1.ppm $out/hud-retry-$SHOT_RENDERER-HEADLESS-1.ppm"
+    read -r copy_x copy_y <<<"$(python3 - "$out/hud-retry-$SHOT_RENDERER-HEADLESS-1.ppm" <<"EOF"
+import sys
+p = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, p[1].split())
+# Copy is the leftmost button on the first HUD row, below this selection.
+for y in range(304, h):
+    row = p[3][y * w * 3:(y + 1) * w * 3]
+    x = row.find(bytes.fromhex("31363b") * 10)
+    if x >= 0 and x % 3 == 0:
+        print(x // 3 + 5, y + 2)
+        break
+EOF
+)"
+    check "Copy button is still visible after Save failure" "[ -n \"$copy_x\" ] && [ -n \"$copy_y\" ]"
+    if [ -n "$copy_x" ] && [ -n "$copy_y" ]; then click "$copy_x" "$copy_y" $L; fi
+    for i in $(seq 30); do ! up && break; sleep 0.1; done
+    $out/clipboard get --png >$out/clip-retry.png 2>/dev/null
+    check "clicking Copy exports exactly the same annotated PNG as Return" \
+        "! up && cmp -s $out/clip-region.png $out/clip-retry.png"
+    if up; then pkill -x locachy-shot; fi
 
     echo "-- 4c. A drag that runs into the toolbar keeps following the pointer (Spectacle hides it while pressed)"
     $out/clipboard clear

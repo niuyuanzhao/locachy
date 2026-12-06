@@ -10,11 +10,14 @@ static int session_owner = -1; /* edit_session_own's claim on session_name */
 static double session_next, session_max_due;
 static char session_digest[65];
 
-static void session_error(const char *target, const char *operation, const char *fmt, int error)
+static void session_error(const char *target, const char *operation, const char *fmt, int error, int keep_hint)
 {
     const char *name = target && *target ? target : session_name;
     char message[768];
-    snprintf(message, sizeof message, fmt, name, strerror(error));
+    int n = snprintf(message, sizeof message, fmt, name, strerror(error));
+    if (n >= 0 && (size_t)n < sizeof message && keep_hint)
+        snprintf(message + n, sizeof message - (size_t)n, "\n%s",
+                 _("The existing checkpoint has been kept. Use another session name to continue without replacing it."));
     say("edit: session %s: %s: %s", name, operation, strerror(error));
     error_box(message);
 }
@@ -25,9 +28,7 @@ static void session_error(const char *target, const char *operation, const char 
 static int session_claim(const char *name, int *fd, const char *busy)
 {
     int e = edit_session_own(name, fd);
-    if (e) session_error(name, "claim", e == EBUSY ? busy :
-        _("Could not claim session '%s' for this window: %s.\n"
-          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+    if (e) session_error(name, "claim", e == EBUSY ? busy : _("Could not claim session '%s' for this window: %s."), e, e != EBUSY);
     return e;
 }
 
@@ -179,7 +180,6 @@ static int session_apply(const struct edit_session_state *state)
         if (!next[s].tabs) goto fail;
         next[s].ntabs = next[s].size = (int)from->ntabs;
         next[s].cur = from->current;
-        next[s].share = 1000 / (int)state->nspaces;
         for (size_t j = 0; j < from->ntabs; j++) {
             const struct edit_session_view *v = &from->tabs[j];
             struct doc *d = prepared[v->document];
@@ -313,8 +313,7 @@ static int session_checkpoint_ex(int clean, int report, int discard_modified)
 {
     if (session_blocked) {
         if (report) session_error(NULL, "save (recovery is protected)",
-            _("Could not save (recovery is protected) session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), EBUSY);
+            _("Could not save (recovery is protected) session '%s': %s."), EBUSY, 1);
         return EBUSY;
     }
     struct edit_session_state state = {0};
@@ -324,9 +323,7 @@ static int session_checkpoint_ex(int clean, int report, int discard_modified)
     if (!e) { session_fingerprint(session_digest); session_last_error = 0; }
     else if (report || e != session_last_error) {
         session_last_error = e;
-        session_error(NULL, "save",
-            _("Could not save session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(NULL, "save", _("Could not save session '%s': %s."), e, 1);
     }
     return e;
 }
@@ -380,9 +377,7 @@ static void session_startup(void)
     free(selected);
     if (e != 0 && e != ENOENT) {
         session_enabled = session_blocked = 1;
-        session_error(NULL, "read selected",
-            _("Could not read selected session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(NULL, "read selected", _("Could not read selected session '%s': %s."), e, 1);
         return;
     }
     /* Another window records this session: this one records none rather
@@ -404,9 +399,7 @@ static void session_startup(void)
     session_max_due = 0.0;
     if (e != 0 && e != ENOENT) {
         session_blocked = 1;
-        session_error(NULL, "load",
-            _("Could not load session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(NULL, "load", _("Could not load session '%s': %s."), e, 1);
         return;
     }
     if (!e && state.recovered) {
@@ -424,9 +417,7 @@ static void session_startup(void)
         e = session_apply(&state);
         if (e) {
             session_blocked = 1;
-            session_error(NULL, "restore",
-                _("Could not restore session '%s': %s.\n"
-                  "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+            session_error(NULL, "restore", _("Could not restore session '%s': %s."), e, 1);
         } else if (state.recovered) say_toast(_("Recovered unsaved documents and views"));
     }
     edit_session_free(&state);
@@ -476,44 +467,36 @@ static int ask_quit(void)
     return session_quit();
 }
 
-/* Paginate because ui_menu itself has no scrolling and names may exceed the
- * screen's height. The caller always receives an owned name or NULL. */
+struct session_picker { const char *title; char **names; };
+
+static const char *session_pick_label(int i, char *buf, size_t size, void *arg)
+{
+    const struct session_picker *rows = arg;
+    if (!i) return rows->title;
+    const char *name = rows->names[i - 1];
+    snprintf(buf, size, "%c %s", session_enabled && !strcmp(name, session_name) ? '*' : ' ', name);
+    return buf;
+}
+
 static char *session_choose(const char *title)
 {
-    char **names = NULL;
-    size_t count = 0, page = 0;
-    int e = edit_session_list(&names, &count);
+    struct session_picker rows = { .title = title };
+    size_t count = 0;
+    int e = edit_session_list(&rows.names, &count), picked = 0;
     if (e) {
-        session_error(NULL, "list",
-            _("Could not list session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(NULL, "list", _("Could not list session '%s': %s."), e, 1);
         return NULL;
     }
-    if (!count) { say_toast(_("No saved sessions")); edit_session_list_free(names, count); return NULL; }
-    size_t per = screen_rows() > 8 ? (size_t)screen_rows() - 6 : 2;
-    if (per > 18) per = 18;
     char *result = NULL;
-    for (;;) {
-        const char *lines[22];
-        char text[18][EDIT_SESSION_MAX_NAME + 8];
-        size_t base = page * per, shown = min_z(per, count - base), n = 0;
-        lines[n++] = title;
-        for (size_t i = 0; i < shown; i++) {
-            snprintf(text[i], sizeof text[i], "%c %s",
-                     session_enabled && !strcmp(names[base + i], session_name) ? '*' : ' ', names[base + i]);
-            lines[n++] = text[i];
-        }
-        int previous = -1, next = -1;
-        if (page) { previous = (int)n; lines[n++] = _("Previous page"); }
-        if (base + shown < count) { next = (int)n; lines[n++] = _("Next page"); }
-        lines[n] = NULL;
-        int selected = edit_menu(2, 3, lines);
-        if (selected < 0) break;
-        if (selected == previous) { page--; continue; }
-        if (selected == next) { page++; continue; }
-        if (selected > 0 && (size_t)selected <= shown) { result = strdup(names[base + (size_t)selected - 1]); break; }
+    if (!count) say_toast(_("No saved sessions"));
+    else if (count >= INT_MAX / 2) session_error(NULL, "list", _("Could not list session '%s': %s."), EOVERFLOW, 1);
+    else {
+        /* Row zero retains the title; Down reaches the first saved session. */
+        struct ui_pick picker = { .count = (int)count + 1, .label = session_pick_label, .arg = &rows,
+            .single_click = 1, .modal.wait = edit_modal_wait, .bounds = { 2, 1, screen_cols() - 4, screen_rows() - 2 } };
+        if (edit_modal_result(ui_pick_run(&picker, &picked)) && picked) result = strdup(rows.names[picked - 1]);
     }
-    edit_session_list_free(names, count);
+    edit_session_list_free(rows.names, count);
     return result;
 }
 
@@ -521,20 +504,19 @@ static int session_unused_name(char name[EDIT_SESSION_MAX_NAME + 1])
 {
     struct field field = {0};
     if (!prompt_line(_("Session name:"), &field)) return 0;
-    if (field.len <= 0 || (size_t)field.len > EDIT_SESSION_MAX_NAME || (size_t)field.len != strlen(field.s)) {
+    size_t len = strlen(field.s);
+    if (!len || len > EDIT_SESSION_MAX_NAME) {
         error_box(_("A session name must contain 1 to 128 UTF-8 bytes."));
         return 0;
     }
-    memcpy(name, field.s, field.len + 1);
+    memcpy(name, field.s, len + 1);
     char **names = NULL;
     size_t count = 0;
     int e = edit_session_list(&names, &count), exists = 0;
     for (size_t i = 0; !e && i < count; i++) if (!strcmp(names[i], name)) exists = 1;
     edit_session_list_free(names, count);
     if (e) {
-        session_error(name, "list",
-            _("Could not list session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(name, "list", _("Could not list session '%s': %s."), e, 1);
         return 0;
     }
     if (exists) { error_box(_("A session with that name already exists. Switch to it or choose another name.")); return 0; }
@@ -555,35 +537,8 @@ static void session_adopt(int fd, const char *name, int checkpoint, const char *
     session_max_due = 0.0;
     if (checkpoint) (void)session_checkpoint(0, 1);
     int e = edit_session_select(session_name);
-    if (e) session_error(session_name, "remember selected",
-        _("Could not remember selected session '%s': %s.\n"
-          "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+    if (e) session_error(session_name, "remember selected", _("Could not remember selected session '%s': %s."), e, 1);
     say_toast(toast);
-}
-
-static void session_save_as(void)
-{
-    char name[EDIT_SESSION_MAX_NAME + 1];
-    int owner = -1;
-    if (!session_unused_name(name) || session_claim(name, &owner, _(SESSION_BUSY_KEPT))) return;
-    struct edit_session_state state = {0};
-    int e = session_capture(&state, 0);
-    if (!e) e = edit_session_create(name, &state, 0);
-    edit_session_free(&state);
-    if (e) {
-        edit_session_disown(owner);
-        session_error(name, "create",
-            _("Could not create session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
-        return;
-    }
-    if (!session_blocked && session_enabled && session_checkpoint(1, 1)) {
-        edit_session_disown(owner);
-        return;
-    }
-    session_blocked = 0;
-    session_fingerprint(session_digest);
-    session_adopt(owner, name, 0, _("Session saved under the new name"));
 }
 
 /* New and Switch replace the window's documents: they must be recorded in
@@ -602,28 +557,40 @@ static int session_may_replace(void)
     return 1;
 }
 
-static void session_new(void)
+static void session_create(int empty)
 {
     char name[EDIT_SESSION_MAX_NAME + 1];
     int owner = -1;
-    if (!session_unused_name(name) || !session_may_replace() ||
+    if (!session_unused_name(name) || (empty && !session_may_replace()) ||
         session_claim(name, &owner, _(SESSION_BUSY_KEPT))) return;
-    struct edit_session_space empty = { .current = -1 };
-    /* The new session's window as this one's: its tool views stay as they are. */
-    struct edit_session_state state = { .spaces = &empty, .nspaces = 1, .sidebar = sidebar, .sidebar_width = SIDE_DEFAULT,
-                                        .layout = "0" };
-    int e = session_enabled ? session_checkpoint(1, 1) : 0;
+    struct edit_session_space first = { .current = -1 };
+    struct edit_session_state state = {0};
+    int e;
+    if (empty) {
+        state = (struct edit_session_state){ .spaces = &first, .nspaces = 1, .sidebar = sidebar,
+                                            .sidebar_width = SIDE_DEFAULT, .layout = "0" };
+        e = session_enabled ? session_checkpoint(1, 1) : 0;
+    } else e = session_capture(&state, 0);
     if (!e) e = edit_session_create(name, &state, 0);
-    if (!e) e = session_apply(&state);
+    if (empty) { if (!e) e = session_apply(&state); }
+    else edit_session_free(&state);
     if (e) {
         edit_session_disown(owner);
-        session_error(name, "create",
-            _("Could not create session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(name, "create", _("Could not create session '%s': %s."), e, 1);
         return;
     }
+    if (!empty && !session_blocked && session_enabled && session_checkpoint(1, 1)) {
+        edit_session_disown(owner);
+        return;
+    }
+    session_blocked = 0;
     session_fingerprint(session_digest);
-    session_adopt(owner, name, 0, _("New session"));
+    session_adopt(owner, name, 0, empty ? _("New session") : _("Session saved under the new name"));
+}
+
+static void session_save_as(void)
+{
+    session_create(0);
 }
 
 static void session_switch(void)
@@ -653,9 +620,7 @@ static void session_switch(void)
     edit_session_free(&target);
     if (e) {
         edit_session_disown(owner);
-        session_error(name, "switch",
-            _("Could not switch session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        session_error(name, "switch", _("Could not switch session '%s': %s."), e, 1);
     } else {
         session_adopt(owner, name, 1, _("Session switched"));
     }
@@ -684,25 +649,34 @@ static void session_remove_ui(void)
              "This does not delete any document files."), name);
     if (ask(_("Delete Session"), text, buttons, 2, 1, 1) == 0) {
         int e = edit_session_remove(name);
-        if (e) session_error(name, "delete",
-            _("Could not delete session '%s': %s.\n"
-              "The existing checkpoint has been kept. Use another session name to continue without replacing it."), e);
+        if (e) session_error(name, "delete", _("Could not delete session '%s': %s."), e, 1);
         else say_toast(_("Session deleted"));
     }
     edit_session_disown(owner);
     free(name);
 }
 
-static void session_menu(void)
+static int session_invoke(int id, void *arg)
 {
-    const char *const actions[] = {
-        _("New Session..."), _("Switch Session..."), _("Save Session"), _("Save Session As..."), _("Delete Session..."), NULL
-    };
-    switch (edit_menu(2, 2, actions)) {
-    case 0: session_new(); break;
+    (void)arg;
+    switch (id) {
+    case 0: session_create(1); break;
     case 1: session_switch(); break;
     case 2: if (!session_checkpoint(0, 1)) say_toast(_("Session saved")); break;
     case 3: session_save_as(); break;
     case 4: session_remove_ui(); break;
     }
+    return 1;
+}
+
+static void session_menu(void)
+{
+    static const struct ui_command actions[] = {
+        { .id = 0, .projections = UI_CMD_MENU, .name = N_("New Session...") },
+        { .id = 1, .projections = UI_CMD_MENU, .name = N_("Switch Session...") },
+        { .id = 2, .projections = UI_CMD_MENU, .name = N_("Save Session") },
+        { .id = 3, .projections = UI_CMD_MENU, .name = N_("Save Session As...") },
+        { .id = 4, .projections = UI_CMD_MENU, .name = N_("Delete Session...") },
+    };
+    edit_modal_result(ui_command_menu(&(struct ui_command_set){ actions, 5, session_invoke, NULL }, 2, 2));
 }

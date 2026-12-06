@@ -171,8 +171,10 @@ static void test_undo(void)
 
     /* Replace all: one step, undone and redone. */
     doc_set_text(&d, "one two one", 11);
-    struct replacement r[] = { { 0, 3, "1", 1 }, { 8, 3, "111", 3 } };
+    char one[] = "1", three[] = "111";
+    struct replacement r[] = { { 0, 3, one, 1 }, { 8, 3, three, 3 } };
     CHECK(doc_replace_many(&d, r, 2) == 0 && text_is(&d.buf, "1 two 111") && d.count == 1);
+    CHECK(r[0].text == one && r[1].text == three && r[0].len == 1 && r[1].at == 6);
     CHECK(doc_undo(&d, &c, &a) && text_is(&d.buf, "one two one"));
     CHECK(doc_redo(&d, &c, &a) && text_is(&d.buf, "1 two 111"));
     undo_all(&d, &steps);

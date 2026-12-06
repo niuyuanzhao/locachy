@@ -18,7 +18,10 @@ struct wl_xkb_state {
     struct xkb_state *st;
 };
 
-void wl_xkb_keymap(struct wl_xkb_state *xkb, uint32_t format, int32_t fd, uint32_t size);
+/* Consumes fd. Return 0 after replacing the keymap, or -1 without changing it. */
+int wl_xkb_keymap(struct wl_xkb_state *xkb, uint32_t format, int32_t fd, uint32_t size);
+/* Shift, Ctrl, Alt and Super only; AltGr is not an accelerator modifier. */
+int wl_xkb_effective_mods(struct xkb_state *st);
 /* wl_keyboard.modifiers into the state (none yet: nothing). */
 void wl_xkb_modifiers(struct wl_xkb_state *xkb, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
 

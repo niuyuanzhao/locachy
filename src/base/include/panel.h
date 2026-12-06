@@ -1,0 +1,27 @@
+#ifndef LOCACHY_PANEL_H
+#define LOCACHY_PANEL_H
+
+#include "base.h"
+
+#define PANEL_HITS_MAX 9
+
+struct panel_snapshot {
+    struct status_fields status_fields;
+    char title[96], sub[96], ime[96], compact[200];
+    struct { uint32_t bg, fg, dim, border; } palette;
+    int have_status;
+};
+
+struct panel_layout {
+    int mid_x0, mid_x1, nhits;
+    struct panel_hit hits[PANEL_HITS_MAX];
+};
+
+/* Sample once and reuse for each surface. compact_only selects the legacy
+ * single-line status instead of the status fields. */
+void panel_snapshot_take(struct panel_snapshot *snapshot, const char *title, const char *sub,
+                         const char *ime, int compact_only);
+void panel_snapshot_draw(const struct panel_snapshot *snapshot, uint32_t *px, int w, int h, int stride,
+                         int reserve, struct panel_layout *layout);
+
+#endif

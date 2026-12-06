@@ -40,7 +40,6 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <errno.h>
 #include <limits.h>
 #include <linux/input.h>
 #include <math.h>
@@ -54,12 +53,9 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
-#include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
-#include "ext-image-capture-source-v1-client-protocol.h"
-#include "fractional-scale-v1-client-protocol.h"
-#include "viewporter-client-protocol.h"
 #include "base.h"
+#include "session.h"
 #include "wl-capture.h"
 #include "wl-client.h"
 #include "wl-layer.h"
@@ -78,12 +74,8 @@
 
 struct output {
     struct wl_layer_output lo; /* first: wl-layer.c's view of it */
-    uint32_t name;
-    struct wl_callback *frame_cb;
-    uint32_t w, h; /* logical size, from the configure */
-    int configured, frame_pending;
     struct wl_shm_buf bufs[2];
-    struct wl_image bg, veiled;  /* captured (then blurred+veiled, small), and upscaled at drawn size */
+    struct wl_image veiled;     /* blurred background upscaled at drawn size */
     int field_x, field_y, field_w, field_h; /* search field, in buffer pixels */
     int heap_bottom;          /* the windows' area's bottom, in the screen's pixels */
     int selected, hovered, hover_close;
@@ -93,27 +85,29 @@ struct output {
 };
 
 struct window {
-    struct wl_toplevel tl; /* first: wl-toplevel.c's view of it */
-    struct wl_capture cap;
-    struct wl_image thumb, scaled; /* captured, and at its place's size */
+    struct wl_overlay_window ow;
+    struct wl_image scaled;     /* at its place's size */
     int x, y, w, h;             /* its place on its screen, in the screen's pixels */
 };
 
 /* The screens and windows, linked through their first members (wl-layer.c's, wl-toplevel.c's). */
 #define OUT_NEXT(o) ((struct output *)(o)->lo.next)
 #define FIRST_WIN ((struct window *)windows.first)
-#define WIN_NEXT(w) ((struct window *)(w)->tl.next)
+#define WIN_NEXT(w) ((struct window *)(w)->ow.tl.next)
 
-static struct wl_display *display;
 static struct wl_overlay_globals g;
 static struct wl_seat_devices seat_dev;
 static struct wl_cursor_state cursor;
 static struct wl_xkb_state xkb;
 
-static struct output *outputs;
+#define OUTPUTS ((struct output *)g.outputs)
 static struct wl_toplevel_list windows;
-static struct output *pointer_output;
-static double pointer_x, pointer_y;
+static void pointer_reset(void);
+static void pointer_hover(void);
+static const char *const cursor_names[] = { "left_ptr", "default", NULL };
+static struct wl_layer_pointer ptr = { .g = &g, .cursor = &cursor, .cursor_names = cursor_names,
+    .reset = pointer_reset, .entered = pointer_hover };
+#define pointer_output ((struct output *)ptr.out)
 static struct {
     uint32_t button;
     struct output *output;
@@ -141,14 +135,9 @@ static char pid_path[128];
 
 static int window_on(const struct window *w, const struct output *o);
 
-static void dirty_all(void)
-{
-    wl_layer_dirty_all(outputs ? &outputs->lo : NULL);
-}
-
 static void invalidate_layouts(void)
 {
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
         o->layout_dirty = 1;
         o->lo.dirty = 1;
     }
@@ -156,119 +145,14 @@ static void invalidate_layouts(void)
 
 /* Pixels (rounded rectangles and text over them: wl-client.c's) */
 
-/* src scaled to w x h, each pixel the average of (some of) those it covers. */
-static int scale_image(const struct wl_image *src, struct wl_image *dst, int w, int h)
-{
-    if (dst->px && dst->w == w && dst->h == h) return 0;
-    wl_image_free(dst);
-    if (w <= 0 || h <= 0 || !src->px || !(dst->px = malloc((size_t)w * (size_t)h * 4))) return -1;
-    dst->w = w;
-    dst->h = h;
-    for (int y = 0; y < h; y++) {
-        int sy0 = (int)((long)y * src->h / h), sy1 = (int)((long)(y + 1) * src->h / h);
-        sy1 = sy1 > sy0 ? sy1 : sy0 + 1;
-        for (int x = 0; x < w; x++) {
-            int sx0 = (int)((long)x * src->w / w), sx1 = (int)((long)(x + 1) * src->w / w);
-            sx1 = sx1 > sx0 ? sx1 : sx0 + 1;
-            uint32_t r = 0, g = 0, b = 0, n = 0;
-            for (int sy = sy0; sy < sy1 && sy < src->h; sy += 1 + (sy1 - sy0) / 4) {
-                for (int sx = sx0; sx < sx1 && sx < src->w; sx += 1 + (sx1 - sx0) / 4) {
-                    uint32_t p = src->px[sy * src->w + sx];
-                    r += p >> 16 & 255;
-                    g += p >> 8 & 255;
-                    b += p & 255;
-                    n++;
-                }
-            }
-            n = n ? n : 1;
-            dst->px[y * w + x] = 0xFF000000u | (r / n) << 16 | (g / n) << 8 | b / n;
-        }
-    }
-    return 0;
-}
-
-/* src enlarged to w x h, each pixel between its four nearest (bilinear, 8-bit
- * fixed-point): the blurred background, which scale_image would show in blocks. */
-static int smooth_image(const struct wl_image *src, struct wl_image *dst, int w, int h)
-{
-    wl_image_free(dst);
-    if (w <= 0 || h <= 0 || !src->px || !(dst->px = malloc((size_t)w * (size_t)h * 4))) return -1;
-    dst->w = w;
-    dst->h = h;
-    int *x0s = malloc((size_t)w * sizeof *x0s);
-    int *x1s = malloc((size_t)w * sizeof *x1s);
-    uint32_t *txs = malloc((size_t)w * sizeof *txs);
-    if (!x0s || !x1s || !txs) {
-        free(x0s); free(x1s); free(txs);
-        wl_image_free(dst);
-        return -1;
-    }
-    for (int x = 0; x < w; x++) {
-        /* ((2*x + 1)*src->w - w) / (2*w) in 8-bit fixed-point (<< 8). */
-        int64_t num = ((int64_t)(2 * x + 1) * src->w - w) * 256;
-        int64_t fx = num <= 0 ? 0 : num / (2 * w);
-        int x0 = (int)(fx >> 8);
-        if (x0 >= src->w - 1) {
-            x0s[x] = x1s[x] = src->w - 1;
-            txs[x] = 0;
-        } else {
-            x0s[x] = x0;
-            x1s[x] = x0 + 1;
-            txs[x] = (uint32_t)(fx & 255);
-        }
-    }
-    for (int y = 0; y < h; y++) {
-        int64_t num = ((int64_t)(2 * y + 1) * src->h - h) * 256;
-        int64_t fy = num <= 0 ? 0 : num / (2 * h);
-        int y0 = (int)(fy >> 8);
-        int y1;
-        uint32_t ty;
-        if (y0 >= src->h - 1) {
-            y0 = y1 = src->h - 1;
-            ty = 0;
-        } else {
-            y1 = y0 + 1;
-            ty = (uint32_t)(fy & 255);
-        }
-        uint32_t ity = 256 - ty;
-        const uint32_t *row0 = src->px + (size_t)y0 * (size_t)src->w;
-        const uint32_t *row1 = src->px + (size_t)y1 * (size_t)src->w;
-        uint32_t *out_row = dst->px + (size_t)y * (size_t)w;
-        for (int x = 0; x < w; x++) {
-            int x0 = x0s[x], x1 = x1s[x];
-            uint32_t tx = txs[x], itx = 256 - tx;
-            uint32_t a = row0[x0], b = row0[x1], c = row1[x0], d = row1[x1];
-            uint32_t top_rb = ((a & 0x00FF00FFu) * itx + (b & 0x00FF00FFu) * tx) >> 8;
-            uint32_t bot_rb = ((c & 0x00FF00FFu) * itx + (d & 0x00FF00FFu) * tx) >> 8;
-            uint32_t rb = (((top_rb & 0x00FF00FFu) * ity + (bot_rb & 0x00FF00FFu) * ty + 0x00800080u) >> 8) & 0x00FF00FFu;
-            uint32_t top_g = (((a >> 8) & 255u) * itx + ((b >> 8) & 255u) * tx) >> 8;
-            uint32_t bot_g = (((c >> 8) & 255u) * itx + ((d >> 8) & 255u) * tx) >> 8;
-            uint32_t g = (top_g * ity + bot_g * ty + 128u) >> 8;
-            out_row[x] = 0xFF000000u | rb | (g << 8);
-        }
-    }
-    free(x0s);
-    free(x1s);
-    free(txs);
-    return 0;
-}
-
-/* src at w x h, made again only when that size or src changed: averaged
- * when smaller, bilinear when larger. */
-static int fit_image(const struct wl_image *src, struct wl_image *dst, int w, int h)
-{
-    if (dst->px && dst->w == w && dst->h == h) return 0;
-    return w > src->w ? smooth_image(src, dst, w, h) : scale_image(src, dst, w, h);
-}
-
 /* The screen's picture as KDE shows the desktop under the overview: made
  * smaller, blurred (a box blur, three passes each way), and tinted with VEIL
  * before upscaling (64x fewer pixels than tinting at native resolution). */
 static void blur(struct wl_image *im)
 {
     struct wl_image small = { 0 };
-    if (scale_image(im, &small, im->w / BLUR_DOWN > 0 ? im->w / BLUR_DOWN : 1,
-                    im->h / BLUR_DOWN > 0 ? im->h / BLUR_DOWN : 1) < 0) {
+    if (wl_image_resize(im, &small, im->w / BLUR_DOWN > 0 ? im->w / BLUR_DOWN : 1,
+                    im->h / BLUR_DOWN > 0 ? im->h / BLUR_DOWN : 1, WL_IMAGE_SAMPLED_BOX) < 0) {
         return;
     }
     uint32_t *tmp = malloc((size_t)small.w * (size_t)small.h * 4);
@@ -313,7 +197,7 @@ static void blur(struct wl_image *im)
 static void captured(struct wl_capture *c, int resized)
 {
     struct window *win = c->ctx;
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
         if (!win || window_on(win, o)) {
             if (resized) o->layout_dirty = 1;
             o->lo.dirty = 1;
@@ -343,18 +227,13 @@ static const struct wl_capture_ops capture_ops = { "locachy-overview", capture_r
 
 static void win_resolve_container(struct wl_toplevel *t)
 {
-    char names[64][OPEN_NAME];
-    t->container[0] = '\0';
-    for (int i = open_containers(names, 64) - 1; i >= 0 && !t->container[0]; i--) {
-        if (open_window_matches(names[i], t->app_id, t->title)) {
-            memcpy(t->container, names[i], sizeof t->container);
-        }
-    }
+    const struct base_window_ref ref = { .app_id = t->app_id, .title = t->title };
+    base_window_owner(&ref, t->container, sizeof t->container);
 }
 
 static void win_new(struct wl_toplevel *t)
 {
-    ((struct window *)t)->cap.done = 1;
+    ((struct window *)t)->ow.cap.done = 1;
     invalidate_layouts();
 }
 
@@ -374,28 +253,23 @@ static void win_closed(struct wl_toplevel *t)
     struct window *w = (struct window *)t;
     if (pressed.win == w) pressed.button = 0, pressed.win = NULL;
     if (touching.win == w) touching.id = -1, touching.win = NULL;
-    wl_capture_free(&w->cap);
-    wl_image_free(&w->thumb);
+    wl_capture_free(&w->ow.cap);
+    wl_image_free(&w->ow.img);
     wl_image_free(&w->scaled);
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
         o->selected = o->hovered = -1;
     }
     invalidate_layouts();
 }
 
-static void win_finished(struct wl_toplevel_list *l)
-{
-    (void)l;
-}
-
 static const struct wl_toplevel_ops win_ops = {
     .elem_size = sizeof(struct window), .on_new = win_new, .on_title = win_title,
-    .on_app_id = win_resolve_container, .on_done = win_done, .on_closed = win_closed, .on_finished = win_finished,
+    .on_app_id = win_resolve_container, .on_done = win_done, .on_closed = win_closed,
 };
 
 static const char *win_container(const struct window *w)
 {
-    return wl_toplevel_container(&w->tl, windows.first, wl_toplevel_next);
+    return wl_toplevel_container(&w->ow.tl, windows.first, wl_toplevel_next);
 }
 
 /* Screens and their surfaces */
@@ -404,12 +278,12 @@ static const char *win_container(const struct window *w)
  * (KWin: the one with most of it); on none (minimized), on the first. */
 static int window_on(const struct window *w, const struct output *o)
 {
-    return w->tl.noutputs ? w->tl.outputs[0] == o->lo.wl : o == outputs;
+    return w->ow.tl.noutputs ? w->ow.tl.outputs[0] == o->lo.wl : o == OUTPUTS;
 }
 
 static int matches(const struct window *w)
 {
-    return !search[0] || strcasestr(w->tl.title, search) || strcasestr(w->tl.app_id, search) ||
+    return !search[0] || strcasestr(w->ow.tl.title, search) || strcasestr(w->ow.tl.app_id, search) ||
            strcasestr(win_container(w), search);
 }
 
@@ -423,52 +297,15 @@ static int shown_windows(const struct output *o, struct window **list)
     return n;
 }
 
-static void layer_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h)
+static void configured(struct wl_layer_output *lo, int resized)
 {
-    struct output *o = data;
-    zwlr_layer_surface_v1_ack_configure(l, serial);
-    if (o->w != w || o->h != h) o->layout_dirty = 1;
-    o->w = w;
-    o->h = h;
-    o->configured = o->lo.dirty = 1;
-    /* Input everywhere but the top left pixel: there the pointer stays on
-     * locachy-bar, which shows and closes the overview from that corner. */
-    struct wl_region *input = wl_compositor_create_region(g.compositor);
-    wl_region_add(input, 0, 0, (int32_t)w, (int32_t)h);
-    wl_region_subtract(input, 0, 0, 1, 1);
-    wl_surface_set_input_region(o->lo.surf, input);
-    wl_region_destroy(input);
+    struct output *o = (struct output *)lo;
+    if (resized) o->layout_dirty = 1;
 }
 
-static void layer_closed(void *data, struct zwlr_layer_surface_v1 *l)
+static void scaled(struct wl_layer_output *lo)
 {
-    (void)data;
-    (void)l;
-    finished = 1;
-}
-
-static const struct zwlr_layer_surface_v1_listener layer_listener = { layer_configure, layer_closed };
-
-static void output_scale(void *data, struct wp_fractional_scale_v1 *s, uint32_t scale120)
-{
-    struct output *o = data;
-    (void)s;
-    if (o->lo.scale120 != scale120) {
-        o->lo.scale120 = scale120;
-        o->layout_dirty = 1;
-        o->lo.dirty = 1;
-    }
-}
-
-static const struct wp_fractional_scale_v1_listener scale_listener = { output_scale };
-
-static void create_surface(struct output *o, int keyboard_here)
-{
-    o->selected = o->hovered = -1;
-    o->layout_dirty = 1;
-    if (wl_layer_overlay_create(&o->lo, &g, "locachy-overview", keyboard_here, &scale_listener, &layer_listener, o) < 0) {
-        say("locachy-overview: no surface on a screen");
-    }
+    ((struct output *)lo)->layout_dirty = 1;
 }
 
 /* Layout, as KWin's ExpoLayout: the windows in order (KWin keeps them near
@@ -480,8 +317,8 @@ static void create_surface(struct output *o, int keyboard_here)
  * the layout (wlroots' scene capture), times the screen's scale sc (a window
  * not pictured counts as 400x300). */
 static double natural_px(int px, int none, double sc) { return (px > 0 ? px : none) * sc; }
-static double natural_w(const struct window *w, double sc) { return natural_px(w->thumb.w, 400, sc); }
-static double natural_h(const struct window *w, double sc) { return natural_px(w->thumb.h, 300, sc); }
+static double natural_w(const struct window *w, double sc) { return natural_px(w->ow.img.w, 400, sc); }
+static double natural_h(const struct window *w, double sc) { return natural_px(w->ow.img.h, 300, sc); }
 
 /* Row starts for the list split into at most rows rows; the number made. */
 static int split_rows(struct window **list, int n, int rows, double gap, double sc, int *starts)
@@ -506,10 +343,10 @@ static void ensure_layout(struct output *o)
 {
     if (!o->layout_dirty) return;
     o->nshown = shown_windows(o, o->shown);
-    if (!o->configured || !o->w || !o->h) return;
+    if (!o->lo.configured || !o->lo.w || !o->lo.h) return;
     o->layout_dirty = 0;
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
-    int W = (int)((o->w * s120 + 60) / 120), H = (int)((o->h * s120 + 60) / 120);
+    uint32_t s120 = wl_layer_scale(&o->lo);
+    int W = wl_scale_pixels((int)o->lo.w, s120), H = wl_scale_pixels((int)o->lo.h, s120);
     int row = text_px(s120 / 120.0), cw = row / 2, ch = row;
     const struct panel_font *font = panel_font(row, 0);
     panel_font_size(font, &cw, &ch);
@@ -578,27 +415,6 @@ static void ensure_layout(struct output *o)
 
 /* Drawing */
 
-static void output_free_buffers(struct output *o)
-{
-    if (o->frame_cb) {
-        wl_callback_destroy(o->frame_cb);
-        o->frame_cb = NULL;
-    }
-    o->frame_pending = 0;
-    wl_shm_buf_free_pair(o->bufs);
-}
-
-static void surface_frame_done(void *data, struct wl_callback *cb, uint32_t time)
-{
-    struct output *o = data;
-    (void)time;
-    wl_callback_destroy(cb);
-    if (o->frame_cb == cb) o->frame_cb = NULL;
-    o->frame_pending = 0;
-}
-
-static const struct wl_callback_listener surface_frame_listener = { surface_frame_done };
-
 static void close_button(const struct window *w, int row, int *cx, int *cy, int *r)
 {
     int inset = row / 4;
@@ -629,53 +445,36 @@ static void label(uint32_t *px, int W, int H, int cx, int y, int width, const ch
 }
 
 /* An image at (x, y), clipped to the buffer, at alpha (1: as it is). */
-static void put_image(uint32_t *px, int W, int H, const struct wl_image *im, int x, int y, double alpha)
-{
-    uint32_t a = alpha >= 1 ? 255 : alpha <= 0 ? 0 : (uint32_t)(alpha * 255);
-    int x0 = x < 0 ? -x : 0, x1 = x + im->w > W ? W - x : im->w;
-    for (int r = 0; r < im->h && x1 > x0; r++) {
-        if (y + r < 0 || y + r >= H) continue;
-        uint32_t *to = px + (size_t)(y + r) * W + x, *from = im->px + (size_t)r * im->w;
-        if (a == 255) {
-            memcpy(to + x0, from + x0, (size_t)(x1 - x0) * 4);
-        } else {
-            for (int c = x0; c < x1; c++) to[c] = argb_blend(to[c], a << 24 | (from[c] & 0xFFFFFFu));
-        }
-    }
-}
-
 /* How far a window dragged by touch is on its way down: 0 where pressed, 1
  * at the bottom of the windows' area (KDE's downGestureProgress). */
 static double down_progress(void)
 {
     struct output *o = touching.o;
-    double sc = (o->lo.viewport ? o->lo.scale120 : 120) / 120.0, bottom = o->heap_bottom / sc;
+    double sc = wl_layer_scale(&o->lo) / 120.0, bottom = o->heap_bottom / sc;
     double from = bottom - touching.y0, now = bottom - touching.y;
     return from <= 0 ? 0 : 1 - fmin(fmax(now / from, 0), 1);
 }
 
-static void draw(struct output *o)
+static void draw(struct wl_layer_output *lo, void *arg)
 {
-    if (!o->configured || !o->w || !o->h || o->frame_pending) return;
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
-    int W = (int)((o->w * s120 + 60) / 120), H = (int)((o->h * s120 + 60) / 120);
-    struct wl_shm_buf *sb = wl_shm_buf_acquire(g.shm, o->bufs, W, H, WL_SHM_FORMAT_XRGB8888, "locachy-overview");
-    if (!sb) {
-        if (!o->bufs[0].busy || !o->bufs[1].busy) o->lo.dirty = 0;
-        return;
-    }
-    o->lo.dirty = 0;
+    struct output *o = (struct output *)lo;
+    (void)arg;
+    uint32_t s120 = wl_layer_scale(&o->lo);
+    int W = wl_scale_pixels((int)o->lo.w, s120), H = wl_scale_pixels((int)o->lo.h, s120);
+    struct wl_layer_frame frame;
+    if (wl_layer_frame_begin(&o->lo, &frame, g.shm, o->bufs, W, H, "locachy-overview") < 0) return;
     int row = text_px(s120 / 120.0), cw = row / 2, ch = row;
     const struct panel_font *font = panel_font(row, 0), *bold = panel_font(row, 1);
     panel_font_size(font, &cw, &ch);
 
     /* Upscale the already-blurred, already-veiled 1/8 desktop capture once per size;
      * an absent capture uses the desktop color instead of treating it as a black image. */
-    if (o->bg.px && (!o->veiled.px || o->veiled.w != W || o->veiled.h != H)) {
-        smooth_image(&o->bg, &o->veiled, W, H);
+    if (o->lo.bg.px && (!o->veiled.px || o->veiled.w != W || o->veiled.h != H)) {
+        /* Bilinear scaling avoids visible blocks in the blurred background. */
+        wl_image_resize(&o->lo.bg, &o->veiled, W, H, WL_IMAGE_BILINEAR);
     }
-    uint32_t *px = sb->px;
-    if (o->veiled.px) memcpy(px, o->veiled.px, sb->size);
+    uint32_t *px = frame.px;
+    if (o->veiled.px) memcpy(px, o->veiled.px, frame.size);
     else panel_fill(px, W, H, W, 0, 0, W, H, theme_argb(THEME_DESKTOP, 0xFF16181Bu));
 
     /* The search field, at the top in the middle. */
@@ -702,8 +501,11 @@ static void draw(struct output *o)
             if (dragged != pass) continue;
             int dx = dragged ? (int)((touching.x - touching.x0) * sc) : 0;
             int dy = dragged ? (int)((touching.y - touching.y0) * sc) : 0;
-            if (w->thumb.px && fit_image(&w->thumb, &w->scaled, w->w, w->h) == 0) {
-                put_image(px, W, H, &w->scaled, w->x + dx, w->y + dy, dragged ? 1 - down_progress() : 1);
+            enum wl_image_filter filter = w->w > w->ow.img.w ? WL_IMAGE_BILINEAR : WL_IMAGE_SAMPLED_BOX;
+            if (w->ow.img.px && wl_image_resize(&w->ow.img, &w->scaled, w->w, w->h, filter) == 0) {
+                const struct wl_blit blit = { .sw = w->w, .sh = w->h, .dx = w->x + dx, .dy = w->y + dy,
+                    .dw = w->w, .dh = w->h, .alpha = dragged ? (unsigned)((1 - down_progress()) * 255) : 255 };
+                wl_image_blit(&w->scaled, px, W, H, W, &blit);
             } else {
                 wl_draw_round_rect(px, W, H, w->x + dx, w->y + dy, w->w, w->h, row / 4, 0, LABEL_BG);
             }
@@ -716,11 +518,11 @@ static void draw(struct output *o)
                 wl_draw_round_rect(px, W, H, w->x - 2 * line, w->y - 2 * line, w->w + 4 * line, w->h + 4 * line, row / 3,
                            line, HIGHLIGHT);
             }
-            const char *name = win_container(w)[0] ? win_container(w) : w->tl.app_id[0] ? w->tl.app_id : "?";
+            const char *name = win_container(w)[0] ? win_container(w) : w->ow.tl.app_id[0] ? w->ow.tl.app_id : "?";
             int ly = w->y + w->h - ch / 2;
             label(px, W, H, w->x + w->w / 2, ly, w->w + gap, name, bold, ch,
                   theme_argb(THEME_ON_ACCENT, 0xFF000000u), HIGHLIGHT);
-            label(px, W, H, w->x + w->w / 2, ly + ch + ch / 2, w->w + gap, w->tl.title[0] ? w->tl.title : name, font, ch,
+            label(px, W, H, w->x + w->w / 2, ly + ch + ch / 2, w->w + gap, w->ow.tl.title[0] ? w->ow.tl.title : name, font, ch,
                   TEXT, LABEL_BG);
             if (i == o->hovered || touched) {
                 int cx, cy, r;
@@ -749,16 +551,7 @@ static void draw(struct output *o)
                               font, ch, INT_MAX);
         }
     }
-    sb->busy = 1;
-    wl_surface_attach(o->lo.surf, sb->buf, 0, 0);
-    if (o->lo.viewport) wp_viewport_set_destination(o->lo.viewport, (int32_t)o->w, (int32_t)o->h);
-    wl_surface_damage_buffer(o->lo.surf, 0, 0, W, H);
-    o->frame_cb = wl_surface_frame(o->lo.surf);
-    if (o->frame_cb) {
-        wl_callback_add_listener(o->frame_cb, &surface_frame_listener, o);
-        o->frame_pending = 1;
-    }
-    wl_surface_commit(o->lo.surf);
+    wl_layer_frame_end(&o->lo, &frame);
 }
 
 /* Input */
@@ -773,7 +566,7 @@ static int search_at(const struct output *o, double lx, double ly)
 static int window_at(struct output *o, double lx, double ly, int *on_close)
 {
     ensure_layout(o);
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
+    uint32_t s120 = wl_layer_scale(&o->lo);
     double x = lx * s120 / 120.0, y = ly * s120 / 120.0;
     int n = o->nshown, row = text_px(s120 / 120.0);
     int under = row * 2 + row / 2;
@@ -795,14 +588,14 @@ static void activate(struct window *w)
     if (finished || !g.seat) return;
     /* Unmap the exclusive overlay surfaces first so labwc clears
      * seat->focused_layer before handling request_activate. */
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        output_free_buffers(o);
-        wl_layer_overlay_destroy(&o->lo);
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+        wl_layer_frame_cancel(&o->lo, o->bufs);
+        wl_layer_surface_close(&o->lo);
     }
     /* Only the compositor: this client has no channel to process 1 (as the
      * bar's window list, which activates the same way). */
-    if (w->tl.minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(w->tl.handle);
-    zwlr_foreign_toplevel_handle_v1_activate(w->tl.handle, g.seat);
+    if (w->ow.tl.minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(w->ow.tl.handle);
+    zwlr_foreign_toplevel_handle_v1_activate(w->ow.tl.handle, g.seat);
     finished = 1;
 }
 
@@ -816,7 +609,7 @@ static void pointer_hover(void)
 {
     struct output *o = pointer_output;
     if (!o) return;
-    int on_close, i = window_at(o, pointer_x, pointer_y, &on_close);
+    int on_close, i = window_at(o, ptr.x, ptr.y, &on_close);
     if (i != o->hovered || on_close != o->hover_close) {
         o->hovered = i;
         o->hover_close = on_close;
@@ -826,23 +619,6 @@ static void pointer_hover(void)
 }
 
 /* As KDE's overview: the window under the pointer framed as soon as it is on a screen. */
-static void pointer_entered(struct wl_layer_output *o)
-{
-    pointer_output = (struct output *)o;
-    pointer_hover();
-}
-
-static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x,
-                          wl_fixed_t y)
-{
-    static const char *const names[] = { "left_ptr", "default", NULL };
-    (void)data;
-    pointer_output = (struct output *)wl_layer_pointer_enter(outputs ? &outputs->lo : NULL, wl_layer_next, s,
-                                                             wl_fixed_to_double(x), wl_fixed_to_double(y),
-                                                             &pointer_x, &pointer_y, pointer_entered,
-                                                             &cursor, g.shm, p, serial, names);
-}
-
 static void pointer_reset(void)
 {
     if (pointer_output) {
@@ -850,25 +626,8 @@ static void pointer_reset(void)
         pointer_output->hover_close = 0;
         pointer_output->lo.dirty = 1;
     }
-    pointer_output = NULL;
+    ptr.out = NULL;
     memset(&pressed, 0, sizeof pressed);
-}
-
-static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
-{
-    (void)data;
-    (void)p;
-    (void)serial;
-    (void)s;
-    pointer_reset();
-}
-
-/* The keys to this screen's search and windows: KWin's active screen is
- * the one last interacted with, the pointer moved or a window activated on
- * it (the overview starts on the activated window's). */
-static void keyboard_to(struct output *o)
-{
-    wl_layer_keyboard_to(outputs ? &outputs->lo : NULL, wl_layer_next, &o->lo);
 }
 
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y)
@@ -876,14 +635,14 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_f
     (void)data;
     (void)p;
     (void)time;
-    pointer_x = wl_fixed_to_double(x);
-    pointer_y = wl_fixed_to_double(y);
+    ptr.x = wl_fixed_to_double(x);
+    ptr.y = wl_fixed_to_double(y);
     struct output *o = pointer_output;
     if (!o) return;
-    keyboard_to(o);
+    wl_layer_keyboard_to(g.outputs, &o->lo);
     if (touched) { /* KDE: the close buttons only under the pointer again */
         touched = 0;
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
     }
     pointer_hover();
 }
@@ -897,16 +656,16 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     (void)time;
     if (finished || (button != BTN_LEFT && button != BTN_MIDDLE)) return;
     struct output *o = pointer_output;
-    if (!o || !o->lo.layer || pointer_x < 0 || pointer_y < 0 || pointer_x >= o->w || pointer_y >= o->h) {
+    if (!o || !o->lo.layer || ptr.x < 0 || ptr.y < 0 || ptr.x >= o->lo.w || ptr.y >= o->lo.h) {
         if (pressed.button == button) memset(&pressed, 0, sizeof pressed);
         return;
     }
-    int on_search = search_at(o, pointer_x, pointer_y), on_close = 0;
-    int i = on_search ? -1 : window_at(o, pointer_x, pointer_y, &on_close);
+    int on_search = search_at(o, ptr.x, ptr.y), on_close = 0;
+    int i = on_search ? -1 : window_at(o, ptr.x, ptr.y, &on_close);
     struct window *w = nth_shown(o, i);
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         if (pressed.button) return;
-        keyboard_to(o);
+        wl_layer_keyboard_to(g.outputs, &o->lo);
         pressed.button = button;
         pressed.output = o;
         pressed.win = w;
@@ -922,14 +681,14 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     if (!w) {
         if (button == BTN_LEFT) finished = 1; /* a click on nothing */
     } else if (button == BTN_MIDDLE || on_close) {
-        zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
+        zwlr_foreign_toplevel_handle_v1_close(w->ow.tl.handle);
     } else {
         activate(w);
     }
 }
 
 static const struct wl_pointer_listener pointer_listener = {
-    .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion, .button = pointer_button,
+    .enter = wl_layer_pointer_enter, .leave = wl_layer_pointer_leave, .motion = pointer_motion, .button = pointer_button,
     .axis = wl_noop_pointer_axis,
 };
 
@@ -940,9 +699,9 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
     (void)t;
     (void)serial;
     (void)time;
-    struct output *o = (struct output *)wl_layer_output_of(outputs ? &outputs->lo : NULL, wl_layer_next, s);
+    struct output *o = (struct output *)wl_layer_output_of(g.outputs, s);
     if (finished || touching.id >= 0 || !o || !o->lo.layer) return; /* one finger at a time */
-    keyboard_to(o);
+    wl_layer_keyboard_to(g.outputs, &o->lo);
     touched = 1;
     touching.id = id;
     touching.o = o;
@@ -953,7 +712,7 @@ static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t
     touching.win = touching.on_search ? NULL : nth_shown(o, window_at(o, touching.x, touching.y, &touching.on_close));
     touching.dragging = 0;
     o->hovered = -1;
-    dirty_all(); /* the close buttons */
+    wl_layer_dirty_all(g.outputs); /* the close buttons */
 }
 
 static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
@@ -980,11 +739,11 @@ static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t t
     if (id != touching.id) return;
     struct window *w = touching.win;
     if (touching.dragging) {
-        if (w && down_progress() > 0.6) zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
+        if (w && down_progress() > 0.6) zwlr_foreign_toplevel_handle_v1_close(w->ow.tl.handle);
     } else if (!w) {
         if (!touching.on_search) finished = 1; /* a tap on nothing */
     } else if (touching.on_close) {
-        zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
+        zwlr_foreign_toplevel_handle_v1_close(w->ow.tl.handle);
     } else {
         activate(w);
     }
@@ -1001,7 +760,7 @@ static void touch_cancel(void *data, struct wl_touch *t)
     (void)t;
     touching.id = -1;
     touching.dragging = 0;
-    dirty_all();
+    wl_layer_dirty_all(g.outputs);
 }
 
 static const struct wl_touch_listener touch_listener = {
@@ -1026,8 +785,8 @@ static int test_touch(void)
         double x, y;
         *end = '\0';
         if (sscanf(line, "down %ux%u %lf %lf", &w, &h, &x, &y) == 4) {
-            struct output *o = outputs;
-            while (o && (o->w != w || o->h != h)) o = OUT_NEXT(o);
+            struct output *o = OUTPUTS;
+            while (o && (o->lo.w != w || o->lo.h != h)) o = OUT_NEXT(o);
             if (o) touch_down(NULL, NULL, 0, 0, o->lo.surf, 1, wl_fixed_from_double(x), wl_fixed_from_double(y));
         } else if (sscanf(line, "motion %lf %lf", &x, &y) == 2) {
             touch_motion(NULL, NULL, 0, 1, wl_fixed_from_double(x), wl_fixed_from_double(y));
@@ -1082,11 +841,9 @@ static void key_pressed(struct output *o, xkb_keysym_t sym, const char *utf8)
         }
         return;
     case XKB_KEY_space:
-        if (search[0]) goto text; /* a space in the search */
-        /* KDE: Space activates while the windows, not the search, have the keys */
-        if (o->selected >= 0 && o->selected < n) activate(list[o->selected]);
-        else if (n == 1) activate(list[0]);
-        return;
+        if (search[0]) goto text;
+        /* KDE: Space activates while the windows, not the search, have the keys. */
+        /* fall through */
     case XKB_KEY_Return:
     case XKB_KEY_KP_Enter:
         if (o->selected >= 0 && o->selected < n) activate(list[o->selected]);
@@ -1123,67 +880,23 @@ static void key_pressed(struct output *o, xkb_keysym_t sym, const char *utf8)
 }
 
 /* A key on the keyboard (wl-client.c's listener keeps xkb's keymap and modifiers). */
-static void kb_key(void *ctx, uint32_t key, uint32_t state)
+static void kb_key(uint32_t sym, int mods, const char *utf8)
 {
-    (void)ctx;
-    struct output *o = outputs;
-    for (struct output *e = outputs; e; e = OUT_NEXT(e)) {
+    if (key_action(keys_sym_to_key(sym, 0, mods), mods) == ACT_QUIT ||
+        (sym == XKB_KEY_Tab && mods == KEYS_META)) {
+        finished = 1;
+        return;
+    }
+    struct output *o = OUTPUTS;
+    for (struct output *e = OUTPUTS; e; e = OUT_NEXT(e)) {
         if (e->lo.keyboard) o = e;
     }
-    if (finished || state != WL_KEYBOARD_KEY_STATE_PRESSED || !xkb.st || !o || !o->lo.layer) return;
-    char utf8[16];
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb.st, key + 8);
-    xkb_state_key_get_utf8(xkb.st, key + 8, utf8, sizeof utf8);
-    if (xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0 ||
-        xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0 ||
-        xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) {
-        utf8[0] = '\0'; /* a shortcut, not text */
-    }
-    key_pressed(o, sym, utf8);
+    if (!finished && o && o->lo.layer) key_pressed(o, sym, utf8);
 }
 
-static struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key };
+static struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key, .text = 1 };
 
 /* Setup */
-
-static int output_global(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
-{
-    (void)version;
-    if (strcmp(iface, wl_output_interface.name) != 0) return 0;
-    struct output *o = calloc(1, sizeof *o);
-    if (!o) return 1;
-    o->name = name;
-    o->lo.wl = wl_registry_bind(r, name, &wl_output_interface, 1);
-    if (!o->lo.wl) {
-        free(o);
-        return 1;
-    }
-    if (!outputs) {
-        outputs = o;
-        return 1;
-    }
-    struct output *last = outputs;
-    while (OUT_NEXT(last)) last = OUT_NEXT(last);
-    last->lo.next = &o->lo;
-    return 1;
-}
-
-static void global(void *data, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
-{
-    (void)data;
-    wl_overlay_global(&g, r, name, iface, version);
-}
-
-static void global_remove(void *data, struct wl_registry *r, uint32_t name)
-{
-    (void)data;
-    (void)r;
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        if (o->name == name) finished = 1; /* a screen went: shown again when asked again */
-    }
-}
-
-static const struct wl_registry_listener registry_listener = { global, global_remove };
 
 static void on_stop(int sig)
 {
@@ -1199,26 +912,18 @@ static int toggle(const char *how)
 {
     int show = how && strcmp(how, "--show") == 0, hide = how && strcmp(how, "--hide") == 0;
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    char comm[64] = "", path[64];
-    int pid = 0;
+    char comm[64], path[64];
+    long long pid;
     snprintf(pid_path, sizeof pid_path, "%s/locachy-overview.pid", runtime && runtime[0] ? runtime : "/tmp");
-    FILE *f = fopen(pid_path, "r");
-    if (f) {
-        if (fscanf(f, "%d", &pid) != 1) pid = 0;
-        fclose(f);
-    }
-    snprintf(path, sizeof path, "/proc/%d/comm", pid);
-    f = pid > 0 && pid != getpid() ? fopen(path, "r") : NULL;
-    if (f) {
-        if (!fgets(comm, sizeof comm, f)) comm[0] = '\0';
-        fclose(f);
-    }
-    if (strncmp(comm, "locachy-overvie", 15) == 0) {
-        if (!show) kill(pid, SIGTERM);
-        return 1;
+    if (base_read_ll(pid_path, &pid) == 0 && pid > 0 && pid <= INT_MAX && pid != getpid()) {
+        snprintf(path, sizeof path, "/proc/%lld/comm", pid);
+        if (base_read_line(path, comm, sizeof comm) > 0 && strcmp(comm, "locachy-overvie") == 0) {
+            if (!show) kill((pid_t)pid, SIGTERM);
+            return 1;
+        }
     }
     if (hide) return 1;
-    f = fopen(pid_path, "w");
+    FILE *f = fopen(pid_path, "w");
     if (f) {
         fprintf(f, "%d\n", getpid());
         fclose(f);
@@ -1226,150 +931,103 @@ static int toggle(const char *how)
     return 0;
 }
 
+static int overview_ready(struct wl_overlay_globals *globals, void *arg)
+{
+    (void)globals; (void)arg;
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+        if (o->lo.bg.px) blur(&o->lo.bg);
+        o->selected = o->hovered = -1;
+    }
+    invalidate_layouts();
+    return 0;
+}
+
+static struct wl_layer_output *overview_focus(struct wl_overlay_globals *globals, void *arg)
+{
+    (void)arg;
+    struct wl_output *focus = NULL;
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+        if (w->ow.tl.activated && w->ow.tl.noutputs) focus = w->ow.tl.outputs[0];
+    }
+    for (struct wl_layer_output *o = globals->outputs; focus && o; o = o->next) {
+        if (o->wl == focus) return o;
+    }
+    return globals->outputs;
+}
+
+#ifdef OVERVIEW_TEST
+static int test_input = 1;
+
+static void overview_events(const struct pollfd *extra, void *arg)
+{
+    (void)arg;
+    if (extra->revents & (POLLIN | POLLHUP)) test_input = test_touch();
+}
+#endif
+
+static int overview_tick(struct wl_overlay_globals *globals, void *arg, double *deadline, struct pollfd *extra)
+{
+    (void)globals; (void)arg; (void)extra;
+    if (stopping) return 1;
+    double now = uptime(); /* the runner's absolute deadlines use CLOCK_BOOTTIME */
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+        struct wl_capture *c = &w->ow.cap;
+        if (!c->session || c->frame || c->next_at <= 0) continue;
+        if (now >= c->next_at) {
+            /* Wait until the window's output has presented its previous frame. */
+            int busy = 0;
+            for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+                if (window_on(w, o) && o->lo.frame_cb) busy = 1;
+            }
+            if (!busy) {
+                c->next_at = 0;
+                wl_capture_next_frame(c);
+            }
+        } else if (*deadline < 0 || c->next_at < *deadline) {
+            *deadline = c->next_at;
+        }
+    }
+#ifdef OVERVIEW_TEST
+    if (test_input) *extra = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
+#endif
+    return 0;
+}
+
+static void overview_cleanup(struct wl_overlay_globals *globals, void *arg)
+{
+    (void)globals; (void)arg;
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+        wl_layer_frame_cancel(&o->lo, o->bufs);
+        wl_image_free(&o->veiled);
+    }
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) wl_image_free(&w->scaled);
+}
+
 int main(int argc, char **argv)
 {
     if (toggle(argc > 1 ? argv[1] : NULL)) return 0;
     signal(SIGTERM, on_stop);
     signal(SIGINT, on_stop);
-    display = wl_display_connect(NULL);
-    if (!display) {
-        say("locachy-overview: no compositor");
-        unlink(pid_path);
-        return 1;
-    }
-    g.seat_devices = &seat_dev;
-    g.windows = &windows;
+    g = (struct wl_overlay_globals){ .seat_devices = &seat_dev, .windows = &windows, .configured = configured,
+                                     .scaled = scaled, .finished = &finished };
     windows.ops = &win_ops;
-    g.global = output_global;
-    seat_dev.pointer_listener = &pointer_listener;
-    seat_dev.on_pointer_lost = pointer_reset;
-    seat_dev.keyboard_listener = &wl_xkb_keyboard_listener;
-    seat_dev.keyboard_data = &kbd;
-    seat_dev.touch_listener = &touch_listener;
-    struct wl_registry *registry = wl_display_get_registry(display);
-    wl_registry_add_listener(registry, &registry_listener, NULL);
-    wl_display_roundtrip(display);
-    wl_display_roundtrip(display); /* the windows: titles, states, screens */
-    if (!g.compositor || !g.shm || !g.layer_shell || !windows.mgr || !outputs) {
-        say("locachy-overview: the compositor lacks the layer shell or window management");
-        unlink(pid_path);
-        return 1;
-    }
+    seat_dev = (struct wl_seat_devices){ .pointer_listener = &pointer_listener, .on_pointer_lost = ptr.reset,
+        .keyboard_listener = &wl_xkb_keyboard_listener, .keyboard_data = &kbd, .touch_listener = &touch_listener };
     xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    cursor.surface = wl_compositor_create_surface(g.compositor);
-    wl_toplevel_pair(&g.listed, windows.first, wl_toplevel_next);
-    for (struct window *w = FIRST_WIN; w && g.copier; w = WIN_NEXT(w)) {
-        wl_capture_start(&w->cap, g.copier, g.shm, w->tl.listed && g.window_sources ?
-                         ext_foreign_toplevel_image_capture_source_manager_v1_create_source(g.window_sources, w->tl.listed->handle) :
-                         NULL, &w->thumb, 1, w, &capture_ops);
-    }
-    /* The screens' pictures, before the overview covers them. */
-    struct wl_capture bg_caps[16];
-    int nbg = 0;
-    for (struct output *o = outputs; o && nbg < 16; o = OUT_NEXT(o)) {
-        wl_capture_start(&bg_caps[nbg++], g.copier, g.shm, g.copier && g.output_sources ?
-                         ext_output_image_capture_source_manager_v1_create_source(g.output_sources, o->lo.wl) : NULL,
-                         &o->bg, 0, NULL, &capture_ops);
-    }
-    /* Wait for initial screen and window captures via poll() with a bounded
-     * 500 ms deadline so overview opens as soon as they arrive. */
-    double wait_deadline = uptime() + 0.5;
-    for (;;) {
-        if (wl_display_dispatch_pending(display) < 0) break;
-        int pending = 0;
-        for (int i = 0; i < nbg; i++) pending |= !bg_caps[i].done;
-        for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) pending |= !w->cap.done;
-        if (!pending) break;
-        double left = wait_deadline - uptime();
-        if (left <= 0) break;
-        int timeout_ms = (int)(left * 1000) + 1;
-        struct pollfd wp = { .fd = wl_display_get_fd(display), .events = POLLIN };
-        if (wl_display_flush(display) < 0) {
-            if (errno == EAGAIN) wp.events |= POLLOUT;
-            else break;
-        }
-        int r = poll(&wp, 1, timeout_ms);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        if ((wp.revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
-    }
-    for (int i = 0; i < nbg; i++) wl_capture_free(&bg_caps[i]); /* one too late would picture the overview */
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        if (o->bg.px) blur(&o->bg);
-    }
-    struct wl_output *focus = NULL;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-        if (w->tl.activated && w->tl.noutputs) focus = w->tl.outputs[0];
-    }
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        create_surface(o, focus ? o->lo.wl == focus : o == outputs); /* the keys go to the focused screen's */
-    }
-    int theme_fd = theme_watch_open && theme_watch_read ? theme_watch_open() : -1;
-    if (theme_reload && theme_reload()) dirty_all();
-    while (!finished && !stopping) {
-        wl_display_dispatch_pending(display);
-        if (finished || stopping) break;
-        double now = uptime(), next_cap = -1;
-        for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-            struct wl_capture *c = &w->cap;
-            if (!c->session || c->frame || c->next_at <= 0) continue;
-            if (now >= c->next_at) {
-                /* Wait until the window's output has presented its previous frame. */
-                int busy = 0;
-                for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-                    if (window_on(w, o) && o->frame_pending) busy = 1;
-                }
-                if (!busy) {
-                    c->next_at = 0;
-                    wl_capture_next_frame(c);
-                }
-            } else if (next_cap < 0 || c->next_at < next_cap) {
-                next_cap = c->next_at;
-            }
-        }
-        for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-            if (o->lo.dirty && o->lo.surf && !o->frame_pending) draw(o);
-        }
-        int timeout_ms = -1;
-        if (next_cap > 0) {
-            double left = next_cap - uptime();
-            timeout_ms = left > 0 ? (int)(left * 1000) + 1 : 0;
-        }
-        enum { DISPLAY, THEME, TOUCH, N_POLL };
-        struct pollfd p[N_POLL] = {
-            [DISPLAY] = { .fd = wl_display_get_fd(display), .events = POLLIN },
-            [THEME] = { .fd = theme_fd, .events = POLLIN },
-            [TOUCH] = { .fd = -1 },
-        };
-        if (wl_display_flush(display) < 0) {
-            if (errno == EAGAIN) p[DISPLAY].events |= POLLOUT;
-            else break;
-        }
+    const struct wl_overlay_spec spec = {
+        .name = "locachy-overview", .required = WL_OVERLAY_SHM | WL_OVERLAY_WINDOWS,
+        .optional = WL_OVERLAY_LISTED | WL_OVERLAY_WINDOW_SOURCES | WL_OVERLAY_OUTPUT_SOURCES |
+            WL_OVERLAY_COPIER | WL_OVERLAY_SCALE | WL_OVERLAY_VIEWPORTER,
+        /* Keep the top-left pixel on locachy-bar so the next push closes us. */
+        .flags = WL_OVERLAY_LIVE_CAPTURE | WL_OVERLAY_THEME | WL_OVERLAY_INPUT_CORNER_HOLE,
+        .capture_ms = 500, .capture = &capture_ops, .output_size = sizeof(struct output),
+        .pointer = &ptr, .ready = overview_ready, .focus = overview_focus, .tick = overview_tick,
+        .draw = draw, .cleanup = overview_cleanup,
 #ifdef OVERVIEW_TEST
-        static int test_input = 1;
-        p[TOUCH] = (struct pollfd){ .fd = test_input ? 0 : -1, .events = POLLIN };
+        .events = overview_events,
 #endif
-        if (poll(p, N_POLL, timeout_ms) < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if ((p[THEME].revents & POLLIN) && theme_watch_read && theme_watch_read(theme_fd)) dirty_all();
-        if (p[THEME].revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            close(theme_fd);
-            theme_fd = -1;
-        }
-#ifdef OVERVIEW_TEST
-        if (p[TOUCH].revents & (POLLIN | POLLHUP)) test_input = test_touch();
-#endif
-        if ((p[DISPLAY].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
-    }
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) output_free_buffers(o);
-    if (theme_fd >= 0) close(theme_fd);
-    wl_display_roundtrip(display);
+    };
+    int r = wl_overlay_run(&g, &spec, NULL);
     unlink(pid_path);
-    wl_display_disconnect(display);
-    return 0;
+    return r < 0 ? 1 : r;
 }

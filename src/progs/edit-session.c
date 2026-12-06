@@ -11,7 +11,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,8 +23,11 @@
 #define MAX_PATH 4096u
 #define MAX_LAYOUT 8192u
 #define MAX_POSITION (1u << 30)
+#define MAX_SIDEBAR_WIDTH 65536
+#define MAX_FONT_PX 96
 #define MAX_NAMES 4096u
 #define SESSION_SUFFIX ".json"
+#define SESSION_VERSION 1
 /* ".NAME.owner": a name never starts with '.', so it is never a session. */
 #define OWNER_PREFIX "."
 #define OWNER_SUFFIX ".owner"
@@ -223,7 +225,7 @@ static int validate(const struct edit_session_state *s)
     if (!s || (s->ndocuments && !s->documents) || s->ndocuments > EDIT_SESSION_MAX_DOCUMENTS ||
         !s->spaces || !s->nspaces || s->nspaces > EDIT_SESSION_MAX_SPACES ||
         s->active < 0 || (size_t)s->active >= s->nspaces || !bit(s->sidebar) ||
-        s->sidebar_width < 0 || s->sidebar_width > 65536 || !valid_layout(s->layout, s->nspaces)) return EINVAL;
+        s->sidebar_width < 0 || s->sidebar_width > MAX_SIDEBAR_WIDTH || !valid_layout(s->layout, s->nspaces)) return EINVAL;
     size_t total = 0, tabs = 0;
     unsigned char used[EDIT_SESSION_MAX_DOCUMENTS] = {0};
     for (size_t i = 0; i < s->ndocuments; i++) {
@@ -255,7 +257,7 @@ static int validate(const struct edit_session_state *s)
                 v->cursor > s->documents[v->document].length || v->anchor > s->documents[v->document].length ||
                 v->top > MAX_POSITION || v->left < 0 || v->left > (int)MAX_POSITION ||
                 v->sub < 0 || v->sub > (int)MAX_POSITION || !bit(v->wrap) || !bit(v->numbers) ||
-                (v->font_px && (v->font_px < 12 || v->font_px > 96))) return EINVAL;
+                (v->font_px && (v->font_px < 12 || v->font_px > MAX_FONT_PX))) return EINVAL;
             for (size_t k = 0; k < j; k++)
                 if (sp->tabs[k].document == v->document) return EINVAL;
             used[v->document] = 1;
@@ -279,53 +281,199 @@ void edit_session_free(struct edit_session_state *s)
     memset(s, 0, sizeof(*s));
 }
 
-static int fields(JsonObject *o, const char *const *names, size_t n)
-{
-    if (!o || json_object_get_size(o) != n) return 0;
-    for (size_t i = 0; i < n; i++) if (!json_object_has_member(o, names[i])) return 0;
-    return 1;
-}
-#define FIELDS(o, ...) fields((o), (const char *const[]){__VA_ARGS__}, sizeof((const char *const[]){__VA_ARGS__}) / sizeof(char *))
+enum session_json_direction { SESSION_READ, SESSION_WRITE };
+enum session_json_type {
+    J_VERSION, J_INT, J_DOCUMENT, J_SIZE, J_BOOL, J_CLEAN, J_STRING, J_PATH, J_HEX, J_DATA, J_ARRAY, J_DOCUMENTS, J_TABS
+};
+struct session_field {
+    const char *key;
+    enum session_json_type type;
+    size_t offset;
+    gint64 min, max;
+    const struct session_field *element;
+    size_t nfields, elem_size, count_offset;
+};
 
-static int integer(JsonObject *o, const char *key, gint64 low, gint64 high, gint64 *out)
+/* Every member is required, including the nullable path, base and data. */
+#define OFF(type, member) offsetof(struct edit_session_##type, member)
+static const struct session_field view_fields[] = {
+    {.key = "document", .type = J_DOCUMENT, .offset = OFF(view, document)},
+    {.key = "cursor", .type = J_SIZE, .offset = OFF(view, cursor), .max = MAX_POSITION},
+    {.key = "anchor", .type = J_SIZE, .offset = OFF(view, anchor), .max = MAX_POSITION},
+    {.key = "top", .type = J_SIZE, .offset = OFF(view, top), .max = MAX_POSITION},
+    {.key = "left", .type = J_INT, .offset = OFF(view, left), .max = MAX_POSITION},
+    {.key = "sub", .type = J_INT, .offset = OFF(view, sub), .max = MAX_POSITION},
+    {.key = "wrap", .type = J_BOOL, .offset = OFF(view, wrap)},
+    {.key = "numbers", .type = J_BOOL, .offset = OFF(view, numbers)},
+    {.key = "font_px", .type = J_INT, .offset = OFF(view, font_px), .max = MAX_FONT_PX},
+};
+static const struct session_field space_fields[] = {
+    {.key = "current", .type = J_INT, .offset = OFF(space, current), .min = -1, .max = EDIT_SESSION_MAX_TABS - 1},
+    {.key = "tabs", .type = J_TABS, .offset = OFF(space, tabs), .max = EDIT_SESSION_MAX_TABS,
+     .element = view_fields, .nfields = G_N_ELEMENTS(view_fields), .elem_size = sizeof(struct edit_session_view),
+     .count_offset = OFF(space, ntabs)},
+};
+static const struct session_field document_fields[] = {
+    {.key = "path", .type = J_PATH, .offset = OFF(document, path), .max = MAX_PATH - 1},
+    {.key = "length", .type = J_SIZE, .offset = OFF(document, length), .max = MAX_POSITION},
+    {.key = "encoding", .type = J_INT, .offset = OFF(document, format.encoding), .max = ENC_COUNT - 1},
+    {.key = "bom", .type = J_BOOL, .offset = OFF(document, format.bom)},
+    {.key = "eol", .type = J_INT, .offset = OFF(document, format.eol), .min = EOL_LF, .max = EOL_CR},
+    {.key = "modified", .type = J_BOOL, .offset = OFF(document, modified)},
+    {.key = "readonly", .type = J_BOOL, .offset = OFF(document, readonly)},
+    {.key = "base", .type = J_HEX, .offset = OFF(document, base), .min = 2 * DIGEST_SIZE, .max = 2 * DIGEST_SIZE},
+    {.key = "data", .type = J_DATA},
+};
+static const struct session_field root_fields[] = {
+    {.key = "version", .type = J_VERSION, .min = SESSION_VERSION, .max = SESSION_VERSION},
+    {.key = "clean", .type = J_CLEAN, .offset = OFF(state, recovered)},
+    {.key = "active", .type = J_INT, .offset = OFF(state, active), .max = EDIT_SESSION_MAX_SPACES - 1},
+    {.key = "sidebar", .type = J_BOOL, .offset = OFF(state, sidebar)},
+    {.key = "sidebar_width", .type = J_INT, .offset = OFF(state, sidebar_width), .max = MAX_SIDEBAR_WIDTH},
+    {.key = "layout", .type = J_STRING, .offset = OFF(state, layout), .max = MAX_LAYOUT},
+    {.key = "documents", .type = J_DOCUMENTS, .offset = OFF(state, documents), .max = EDIT_SESSION_MAX_DOCUMENTS,
+     .element = document_fields, .nfields = G_N_ELEMENTS(document_fields), .elem_size = sizeof(struct edit_session_document),
+     .count_offset = OFF(state, ndocuments)},
+    {.key = "spaces", .type = J_ARRAY, .offset = OFF(state, spaces), .max = EDIT_SESSION_MAX_SPACES,
+     .element = space_fields, .nfields = G_N_ELEMENTS(space_fields), .elem_size = sizeof(struct edit_session_space),
+     .count_offset = OFF(state, nspaces)},
+};
+static const struct session_field selection_fields[] = {
+    {.key = "version", .type = J_VERSION, .min = SESSION_VERSION, .max = SESSION_VERSION},
+    {.key = "name", .type = J_STRING, .max = EDIT_SESSION_MAX_NAME},
+};
+#undef OFF
+
+struct session_json_budget { size_t text, tabs, documents; };
+
+static int session_json_data(JsonObject *o, const char *key, JsonNode *n, struct edit_session_document *d,
+                             enum session_json_direction direction, size_t *total)
 {
-    JsonNode *n = json_object_get_member(o, key);
-    if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_INT64) return 0;
-    gint64 value = json_node_get_int(n);
-    if (value < low || value > high) return 0;
-    *out = value;
-    return 1;
+    int stores_text = d->modified || !d->path || !*d->path;
+    if (direction == SESSION_WRITE) {
+        char *encoded = stores_text ? g_base64_encode((const guchar *)(d->text ? d->text : ""), d->length) : NULL;
+        if (encoded) json_object_set_string_member(o, key, encoded);
+        else json_object_set_null_member(o, key);
+        g_free(encoded);
+        return 0;
+    }
+    if (!stores_text) return JSON_NODE_HOLDS_NULL(n) ? 0 : EINVAL;
+    if (d->length > EDIT_SESSION_MAX_BUFFER || d->length > EDIT_SESSION_MAX_TEXT - *total) return EFBIG;
+    *total += d->length;
+    const char *encoded = JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ?
+                          json_node_get_string(n) : NULL;
+    if (!encoded || strlen(encoded) != 4 * ((d->length + 2) / 3)) return EINVAL;
+    gsize len;
+    guchar *bytes = g_base64_decode(encoded, &len);
+    char *canonical = g_base64_encode(bytes, len);
+    int e = len == d->length && !strcmp(encoded, canonical) ? 0 : EINVAL;
+    g_free(canonical);
+    if (!e) {
+        d->text = malloc(len + 1);
+        if (!d->text) e = ENOMEM;
+        else { memcpy(d->text, bytes, len); d->text[len] = 0; }
+    }
+    g_free(bytes);
+    return e;
 }
 
-static int boolean(JsonObject *o, const char *key, int *out)
+static int session_json_record(JsonObject *o, const struct session_field *fields, size_t count, void *record,
+                               enum session_json_direction direction, struct session_json_budget *budget)
 {
-    JsonNode *n = json_object_get_member(o, key);
-    if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) return 0;
-    *out = json_node_get_boolean(n);
-    return 1;
+    int reading = direction == SESSION_READ;
+    if (!o || (reading && json_object_get_size(o) != count)) return EINVAL;
+    for (size_t i = 0; reading && i < count; i++)
+        if (!json_object_has_member(o, fields[i].key)) return EINVAL;
+    for (size_t i = 0; i < count; i++) {
+        const struct session_field *f = fields + i;
+        const char *key = f->key;
+        void *p = (char *)record + f->offset;
+        JsonNode *n = reading ? json_object_get_member(o, key) : NULL;
+        if (f->element) {
+            /* Check the whole record's array shapes before allocating any child records. */
+            if (reading && (!JSON_NODE_HOLDS_ARRAY(n) || json_array_get_length(json_node_get_array(n)) > f->max))
+                return EINVAL;
+        } else if (f->type == J_DATA) {
+            int e = session_json_data(o, key, n, record, direction, &budget->text);
+            if (e) return e;
+        } else if (f->type == J_BOOL || f->type == J_CLEAN) {
+            int invert = f->type == J_CLEAN;
+            if (reading) {
+                if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) return EINVAL;
+                *(int *)p = json_node_get_boolean(n) ^ invert;
+            } else json_object_set_boolean_member(o, key, *(int *)p ^ invert);
+        } else if (f->type <= J_SIZE) {
+            if (reading) {
+                if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_INT64) return EINVAL;
+                gint64 v = json_node_get_int(n);
+                gint64 max = f->type == J_DOCUMENT ? (gint64)budget->documents - 1 : f->max;
+                if (v < f->min || v > max) return EINVAL;
+                if (f->type == J_SIZE) *(size_t *)p = (size_t)v;
+                else if (f->type != J_VERSION) *(int *)p = (int)v;
+            } else json_object_set_int_member(o, key, f->type == J_VERSION ? f->min :
+                                             f->type == J_SIZE ? (gint64)*(size_t *)p : *(int *)p);
+        } else if (reading) {
+            if (f->type != J_STRING && JSON_NODE_HOLDS_NULL(n)) continue;
+            const char *s = JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == G_TYPE_STRING ?
+                            json_node_get_string(n) : NULL;
+            if (!s || (f->type == J_PATH && s[0] != '/')) return EINVAL;
+            size_t len = strlen(s);
+            if (len < (size_t)f->min || len > (size_t)f->max) return EINVAL;
+            if (f->type == J_HEX) memcpy(p, s, len + 1);
+            else if (!(*(char **)p = strdup(s))) return ENOMEM;
+        } else {
+            const char *s = f->type == J_HEX ? p : *(char **)p;
+            if (s && (*s || f->type == J_STRING)) json_object_set_string_member(o, key, s);
+            else json_object_set_null_member(o, key);
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        const struct session_field *f = fields + i;
+        if (!f->element) continue;
+        void *slot = (char *)record + f->offset;
+        size_t *len = (size_t *)((char *)record + f->count_offset);
+        JsonArray *a;
+        void *items;
+        if (reading) {
+            a = json_object_get_array_member(o, f->key);
+            size_t n = json_array_get_length(a);
+            if (f->type == J_DOCUMENTS) budget->documents = n;
+            if (f->type == J_TABS) {
+                if (n > EDIT_SESSION_MAX_TABS - budget->tabs) return EINVAL;
+                budget->tabs += n;
+            }
+            items = calloc(n ? n : 1, f->elem_size);
+            if (!items) return ENOMEM;
+            /* Array pointer slots have different C types; don't alias them as void **. */
+            memcpy(slot, &items, sizeof items);
+            *len = n;
+        } else {
+            memcpy(&items, slot, sizeof items);
+            a = json_array_new();
+            json_object_set_array_member(o, f->key, a);
+        }
+        for (size_t j = 0; j < *len; j++) {
+            JsonObject *child;
+            if (reading) {
+                JsonNode *n = json_array_get_element(a, (guint)j);
+                if (!JSON_NODE_HOLDS_OBJECT(n)) return EINVAL;
+                child = json_node_get_object(n);
+            } else {
+                child = json_object_new();
+                json_array_add_object_element(a, child);
+            }
+            int e = session_json_record(child, f->element, f->nfields, (char *)items + j * f->elem_size, direction, budget);
+            if (e) return e;
+        }
+    }
+    return 0;
 }
 
-static const char *string(JsonObject *o, const char *key, size_t maximum)
+static int session_json_fields(JsonObject *o, const struct session_field *fields, size_t count, void *record,
+                               enum session_json_direction direction)
 {
-    JsonNode *n = json_object_get_member(o, key);
-    if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_STRING) return NULL;
-    const char *s = json_node_get_string(n);
-    return s && strlen(s) <= maximum ? s : NULL;
-}
-
-static JsonArray *array(JsonObject *o, const char *key, size_t maximum)
-{
-    JsonNode *n = json_object_get_member(o, key);
-    if (!n || !JSON_NODE_HOLDS_ARRAY(n)) return NULL;
-    JsonArray *a = json_node_get_array(n);
-    guint count = json_array_get_length(a);
-    return count <= maximum ? a : NULL;
-}
-
-static JsonObject *object_at(JsonArray *a, size_t i)
-{
-    JsonNode *n = json_array_get_element(a, (guint)i);
-    return n && JSON_NODE_HOLDS_OBJECT(n) ? json_node_get_object(n) : NULL;
+    struct session_json_budget budget = {0};
+    return session_json_record(o, fields, count, record, direction, &budget);
 }
 
 /* Reject duplicate keys rather than accepting the last interpretation. */
@@ -342,7 +490,8 @@ static void member_seen(JsonParser *parser, JsonObject *object, const char *memb
     if (!g_hash_table_add(names, g_strdup(member))) check->duplicate = 1;
 }
 
-static int decode(const char *data, size_t length, struct edit_session_state *s)
+static int session_json_decode(const char *data, size_t length, const struct session_field *fields, size_t count,
+                               void *record)
 {
     /* json-glib's string API is NUL-terminated. This format never emits NUL
      * escapes (buffer bytes are base64), so reject them before parsing rather
@@ -359,203 +508,48 @@ static int decode(const char *data, size_t length, struct edit_session_state *s)
     struct parse_check check = {g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_unref), 0};
     g_signal_connect(parser, "object-member", G_CALLBACK(member_seen), &check);
     int e = EINVAL;
-    gint64 value;
-    if (!json_parser_load_from_data(parser, data, (gssize)length, NULL) || check.duplicate) goto done;
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) goto done;
-    JsonObject *o = json_node_get_object(root);
-    int clean;
-    if (!FIELDS(o, "version", "clean", "active", "sidebar", "sidebar_width", "layout", "documents", "spaces") ||
-        !integer(o, "version", 1, 1, &value) || !boolean(o, "clean", &clean) ||
-        !integer(o, "active", 0, EDIT_SESSION_MAX_SPACES - 1, &value)) goto done;
-    s->active = (int)value;
-    s->recovered = !clean;
-    if (!boolean(o, "sidebar", &s->sidebar) || !integer(o, "sidebar_width", 0, 65536, &value)) goto done;
-    s->sidebar_width = (int)value;
-    const char *layout = string(o, "layout", MAX_LAYOUT);
-    JsonArray *docs = array(o, "documents", EDIT_SESSION_MAX_DOCUMENTS);
-    JsonArray *spaces = array(o, "spaces", EDIT_SESSION_MAX_SPACES);
-    if (!layout || !docs || !spaces) goto done;
-    s->layout = strdup(layout);
-    s->documents = calloc(json_array_get_length(docs) ? json_array_get_length(docs) : 1, sizeof(*s->documents));
-    s->spaces = calloc(json_array_get_length(spaces) ? json_array_get_length(spaces) : 1, sizeof(*s->spaces));
-    if (!s->layout || !s->documents || !s->spaces) { e = ENOMEM; goto done; }
-    s->ndocuments = json_array_get_length(docs);
-    s->nspaces = json_array_get_length(spaces);
-    size_t total = 0;
-    for (size_t i = 0; i < s->ndocuments; i++) {
-        JsonObject *d = object_at(docs, i);
-        struct edit_session_document *out = s->documents + i;
-        if (!FIELDS(d, "path", "length", "encoding", "bom", "eol", "modified", "readonly", "base", "data") ||
-            !boolean(d, "modified", &out->modified) || !boolean(d, "readonly", &out->readonly) ||
-            !integer(d, "length", 0, MAX_POSITION, &value)) goto done;
-        out->length = (size_t)value;
-        if (!integer(d, "encoding", 0, ENC_COUNT - 1, &value)) goto done;
-        out->format.encoding = (int)value;
-        if (!boolean(d, "bom", &out->format.bom) || !integer(d, "eol", EOL_LF, EOL_CR, &value)) goto done;
-        out->format.eol = (int)value;
-        JsonNode *path = json_object_get_member(d, "path");
-        if (!JSON_NODE_HOLDS_NULL(path)) {
-            const char *p = string(d, "path", MAX_PATH - 1);
-            if (!p || !*p || *p != '/') goto done;
-            out->path = strdup(p);
-            if (!out->path) { e = ENOMEM; goto done; }
-        }
-        JsonNode *base = json_object_get_member(d, "base");
-        if (!JSON_NODE_HOLDS_NULL(base)) {
-            const char *hex = string(d, "base", 2 * DIGEST_SIZE);
-            if (!hex || strlen(hex) != 2 * DIGEST_SIZE) goto done;
-            memcpy(out->base, hex, 2 * DIGEST_SIZE + 1);
-        }
-        if (out->modified || !out->path) {
-            if (out->length > EDIT_SESSION_MAX_BUFFER || out->length > EDIT_SESSION_MAX_TEXT - total) { e = EFBIG; goto done; }
-            total += out->length;
-            const char *encoded = string(d, "data", 4 * ((out->length + 2) / 3));
-            if (!encoded || strlen(encoded) != 4 * ((out->length + 2) / 3)) goto done;
-            gsize n;
-            guchar *bytes = g_base64_decode(encoded, &n);
-            char *canonical = g_base64_encode(bytes, n);
-            int valid = n == out->length && !strcmp(encoded, canonical);
-            g_free(canonical);
-            if (!valid) { g_free(bytes); goto done; }
-            out->text = malloc(n + 1);
-            if (!out->text) { g_free(bytes); e = ENOMEM; goto done; }
-            memcpy(out->text, bytes, n);
-            out->text[n] = 0;
-            g_free(bytes);
-        } else if (!JSON_NODE_HOLDS_NULL(json_object_get_member(d, "data"))) goto done;
+    if (json_parser_load_from_data(parser, data, (gssize)length, NULL) && !check.duplicate) {
+        JsonNode *root = json_parser_get_root(parser);
+        if (root && JSON_NODE_HOLDS_OBJECT(root))
+            e = session_json_fields(json_node_get_object(root), fields, count, record, SESSION_READ);
     }
-    size_t tabs = 0;
-    for (size_t i = 0; i < s->nspaces; i++) {
-        JsonObject *sp = object_at(spaces, i);
-        if (!FIELDS(sp, "current", "tabs") || !integer(sp, "current", -1, EDIT_SESSION_MAX_TABS - 1, &value)) goto done;
-        struct edit_session_space *out = s->spaces + i;
-        out->current = (int)value;
-        JsonArray *a = array(sp, "tabs", EDIT_SESSION_MAX_TABS - tabs);
-        if (!a) goto done;
-        size_t count = json_array_get_length(a);
-        out->tabs = calloc(count ? count : 1, sizeof(*out->tabs));
-        if (!out->tabs) { e = ENOMEM; goto done; }
-        out->ntabs = count;
-        tabs += count;
-        for (size_t j = 0; j < count; j++) {
-            JsonObject *v = object_at(a, j);
-            struct edit_session_view *t = out->tabs + j;
-            if (!FIELDS(v, "document", "cursor", "anchor", "top", "left", "sub", "wrap", "numbers", "font_px") ||
-                !integer(v, "document", 0, s->ndocuments ? (gint64)s->ndocuments - 1 : -1, &value)) goto done;
-            t->document = (int)value;
-            if (!integer(v, "cursor", 0, MAX_POSITION, &value)) goto done;
-            t->cursor = (size_t)value;
-            if (!integer(v, "anchor", 0, MAX_POSITION, &value)) goto done;
-            t->anchor = (size_t)value;
-            if (!integer(v, "top", 0, MAX_POSITION, &value)) goto done;
-            t->top = (size_t)value;
-            if (!integer(v, "left", 0, MAX_POSITION, &value)) goto done;
-            t->left = (int)value;
-            if (!integer(v, "sub", 0, MAX_POSITION, &value)) goto done;
-            t->sub = (int)value;
-            if (!boolean(v, "wrap", &t->wrap) || !boolean(v, "numbers", &t->numbers) ||
-                !integer(v, "font_px", 0, 96, &value)) goto done;
-            t->font_px = (int)value;
-        }
-    }
-    e = validate(s);
-done:
     g_hash_table_unref(check.objects);
     g_object_unref(parser);
+    return e;
+}
+
+static int decode(const char *data, size_t length, struct edit_session_state *s)
+{
+    int e = session_json_decode(data, length, root_fields, G_N_ELEMENTS(root_fields), s);
+    if (!e) e = validate(s);
     if (e) edit_session_free(s);
     return e;
 }
 
-static void put_int(JsonBuilder *b, const char *key, gint64 n)
+static int session_json_encode(const struct session_field *fields, size_t count, void *record,
+                               char **data, size_t *length)
 {
-    json_builder_set_member_name(b, key);
-    json_builder_add_int_value(b, n);
-}
-static void put_bool(JsonBuilder *b, const char *key, int n)
-{
-    json_builder_set_member_name(b, key);
-    json_builder_add_boolean_value(b, n);
-}
-static void put_string(JsonBuilder *b, const char *key, const char *s)
-{
-    json_builder_set_member_name(b, key);
-    if (s) json_builder_add_string_value(b, s); else json_builder_add_null_value(b);
+    JsonObject *o = json_object_new();
+    JsonNode *root = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(root, o);
+    int e = session_json_fields(o, fields, count, record, SESSION_WRITE);
+    char *bytes = e ? NULL : json_to_string(root, FALSE);
+    json_node_free(root);
+    if (e || !bytes) return e ? e : ENOMEM;
+    size_t n = strlen(bytes);
+    if (n > EDIT_SESSION_MAX_FILE) { g_free(bytes); return EFBIG; }
+    *data = bytes;
+    *length = n;
+    return 0;
 }
 
 static int encode(const struct edit_session_state *s, int clean, char **data, size_t *length)
 {
     int e = validate(s);
     if (e || !bit(clean)) return e ? e : EINVAL;
-    JsonBuilder *b = json_builder_new();
-    json_builder_begin_object(b);
-    put_int(b, "version", 1);
-    put_bool(b, "clean", clean);
-    put_int(b, "active", s->active);
-    put_bool(b, "sidebar", s->sidebar);
-    put_int(b, "sidebar_width", s->sidebar_width);
-    put_string(b, "layout", s->layout);
-    json_builder_set_member_name(b, "documents");
-    json_builder_begin_array(b);
-    for (size_t i = 0; i < s->ndocuments; i++) {
-        const struct edit_session_document *d = s->documents + i;
-        json_builder_begin_object(b);
-        put_string(b, "path", d->path && *d->path ? d->path : NULL);
-        put_int(b, "length", (gint64)d->length);
-        put_int(b, "encoding", d->format.encoding);
-        put_bool(b, "bom", d->format.bom);
-        put_int(b, "eol", d->format.eol);
-        put_bool(b, "modified", d->modified);
-        put_bool(b, "readonly", d->readonly);
-        put_string(b, "base", d->base[0] ? d->base : NULL);
-        char *encoded = NULL;
-        if (d->modified || !d->path || !*d->path)
-            encoded = g_base64_encode((const guchar *)(d->text ? d->text : ""), d->length);
-        put_string(b, "data", encoded);
-        g_free(encoded);
-        json_builder_end_object(b);
-    }
-    json_builder_end_array(b);
-    json_builder_set_member_name(b, "spaces");
-    json_builder_begin_array(b);
-    for (size_t i = 0; i < s->nspaces; i++) {
-        const struct edit_session_space *sp = s->spaces + i;
-        json_builder_begin_object(b);
-        put_int(b, "current", sp->current);
-        json_builder_set_member_name(b, "tabs");
-        json_builder_begin_array(b);
-        for (size_t j = 0; j < sp->ntabs; j++) {
-            const struct edit_session_view *v = sp->tabs + j;
-            json_builder_begin_object(b);
-            put_int(b, "document", v->document);
-            put_int(b, "cursor", (gint64)v->cursor);
-            put_int(b, "anchor", (gint64)v->anchor);
-            put_int(b, "top", (gint64)v->top);
-            put_int(b, "left", v->left);
-            put_int(b, "sub", v->sub);
-            put_bool(b, "wrap", v->wrap);
-            put_bool(b, "numbers", v->numbers);
-            put_int(b, "font_px", v->font_px);
-            json_builder_end_object(b);
-        }
-        json_builder_end_array(b);
-        json_builder_end_object(b);
-    }
-    json_builder_end_array(b);
-    json_builder_end_object(b);
-    JsonNode *root = json_builder_get_root(b);
-    JsonGenerator *generator = json_generator_new();
-    json_generator_set_root(generator, root);
-    gsize n;
-    char *bytes = json_generator_to_data(generator, &n);
-    g_object_unref(generator);
-    json_node_free(root);
-    g_object_unref(b);
-    if (!bytes) return ENOMEM;
-    if (n > EDIT_SESSION_MAX_FILE) { g_free(bytes); return EFBIG; }
-    *data = bytes;
-    *length = n;
-    return 0;
+    struct edit_session_state snapshot = *s;
+    snapshot.recovered = !clean;
+    return session_json_encode(root_fields, G_N_ELEMENTS(root_fields), &snapshot, data, length);
 }
 
 static void temporary_name(char out[80], const char *kind)
@@ -757,32 +751,11 @@ void edit_session_disown(int fd)
 
 static int decode_selection(const char *data, size_t length, char **out)
 {
-    if (length > 1024 || memchr(data, 0, length) ||
-        !g_utf8_validate(data, (gssize)length, NULL)) return EINVAL;
-    JsonParser *parser = json_parser_new();
-    json_parser_set_strict(parser, TRUE);
-    struct parse_check check = {g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_unref), 0};
-    g_signal_connect(parser, "object-member", G_CALLBACK(member_seen), &check);
-    int e = EINVAL;
-    if (json_parser_load_from_data(parser, data, (gssize)length, NULL) && !check.duplicate) {
-        JsonNode *root = json_parser_get_root(parser);
-        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
-            JsonObject *o = json_node_get_object(root);
-            gint64 version;
-            const char *name = string(o, "name", EDIT_SESSION_MAX_NAME);
-            if (FIELDS(o, "version", "name") && integer(o, "version", 1, 1, &version) && name && valid_name(name)) {
-                /* Compare against canonical output too: json-glib strings
-                 * must not let a NUL escape truncate the selected name. */
-                const char *nul = strstr(data, "\\u0000");
-                if (!nul) {
-                    *out = strdup(name);
-                    e = *out ? 0 : ENOMEM;
-                }
-            }
-        }
-    }
-    g_hash_table_unref(check.objects);
-    g_object_unref(parser);
+    if (length > 1024) return EINVAL;
+    char *name = NULL;
+    int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
+    if (!e && !valid_name(name)) e = EINVAL;
+    if (e) free(name); else *out = name;
     return e;
 }
 
@@ -805,22 +778,12 @@ int edit_session_select(const char *name)
 {
     if (!name) name = "default";
     if (!valid_name(name)) return EINVAL;
-    JsonBuilder *builder = json_builder_new();
-    json_builder_begin_object(builder);
-    put_int(builder, "version", 1);
-    put_string(builder, "name", name);
-    json_builder_end_object(builder);
-    JsonNode *root = json_builder_get_root(builder);
-    JsonGenerator *generator = json_generator_new();
-    json_generator_set_root(generator, root);
-    gsize length;
-    char *data = json_generator_to_data(generator, &length);
-    json_node_free(root);
-    g_object_unref(generator);
-    g_object_unref(builder);
-    if (!data) return ENOMEM;
+    char *data, *selected = (char *)name;
+    size_t length;
+    int e = session_json_encode(selection_fields, G_N_ELEMENTS(selection_fields), &selected, &data, &length);
+    if (e) return e;
     int dir = -1, lock = -1;
-    int e = locked_file(1, ".selected", 1, &dir, &lock);
+    e = locked_file(1, ".selected", 1, &dir, &lock);
     char *previous = NULL, *old_name = NULL;
     size_t old_length = 0;
     if (!e) {

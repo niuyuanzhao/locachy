@@ -77,6 +77,18 @@ int base_valid_app_name(const char *name, int allow_window_prefix);
 int natural_cmp(const char *a, const char *b, int case_sens);
 void text_human_size(long long n, char *out, size_t size);
 int base_split_tsv(char *line, char **out, int max);
+/* Split the next writable LF-delimited row in place; 0 at EOF. */
+int base_tsv_next(char **cursor, char **fields, int cap);
+/* Copy at most size-1 bytes, NUL-terminate if size > 0, and return bytes copied.
+ * NULL src means an empty string. */
+size_t base_copy_z(char *dst, size_t size, const char *src);
+/* v limited to lo..hi (lo wins when hi < lo). */
+int base_clamp(int v, int lo, int hi);
+/* Path bytes only (no scheme/authority). Encode all but RFC 3986 unreserved
+ * bytes and '/'. Decode nonhex/incomplete escapes literally. Return 0, or
+ * -1 on overflow or decoded NUL (out is set to "" if cap > 0). */
+int base_percent_path_encode(const char *src, char *out, size_t cap);
+int base_percent_path_decode(const char *src, char *out, size_t cap);
 
 /* Unicode (unicode.c, Unicode 17.0.0 UCD): the cells code point cp takes, 0 for
  * combining marks and format characters, 2 for East Asian Wide/Fullwidth, 1
@@ -88,13 +100,22 @@ int base_unicode_is_wide(uint32_t cp);
  * it; a bad lead byte, a cut sequence or a bad continuation gives '?' and
  * moves one byte. encode: cp into out (4 bytes room), its length; cp above
  * U+10FFFF is '?'; cp 0 is one NUL byte. */
+enum base_utf8_policy { BASE_UTF8_TOLERANT, BASE_UTF8_STRICT };
+/* Strict also rejects overlong sequences, surrogates and non-Unicode values;
+ * every error consumes one byte and emits U+FFFD instead of '?'. */
+uint32_t base_utf8_next(const unsigned char **p, const unsigned char *end, enum base_utf8_policy policy);
 uint32_t base_utf8_decode(const unsigned char **p, const unsigned char *end);
 int base_utf8_encode(uint32_t cp, char *out);
+/* Saturating sum of Unicode cells under the chosen decoding policy. */
+int base_utf8_cells(const char *text, enum base_utf8_policy policy);
 /* text.c: the first match of needle in haystack ignoring ASCII case
  * (non-ASCII bytes exact), NULL for none, an empty needle or NULL; whether s
  * starts with an RFC 3986 scheme and ':' (a URL, not a path). */
 const char *str_find_ci(const char *haystack, const char *needle);
 int url_has_scheme(const char *s);
+/* Exact key match; returns the raw label, or fallback when absent. */
+struct base_label { const char *key, *label; };
+const char *base_label_lookup(const struct base_label *table, size_t n, const char *key, const char *fallback);
 /* cgroup.c: the "populated" and "frozen" values of a cgroup v2 cgroup.events
  * file at events_path; 0 when absent or unreadable. */
 int cgroup_populated(const char *events_path);
@@ -105,11 +126,17 @@ int cgroup_frozen(const char *events_path);
  * with errno. base_drain_uevents reads all queued uevents: 1 if one was of
  * SUBSYSTEM=subsystem, 0 if none, -1 on a socket error; *overflow 1 when the
  * kernel dropped events (rescan). base_inotify_name_changed drains an
- * inotify fd: 1 if an event named name, or the queue overflowed or the watch
- * went. */
+ * inotify fd: 1 if an event named name, the queue overflowed, the watch
+ * went, or the read failed (rescan). */
 int open_uevent_socket(void);
 int open_uevent_socket_groups(unsigned int groups);
 int base_drain_uevents(int fd, const char *subsystem, int *overflow);
+struct inotify_event;
+/* Read at most max_reads batches from a nonblocking fd; visit every record
+ * including watch loss/overflow (NULL visitor just discards records).
+ * Returns 1 if read, 0 if empty, -1 on error. */
+int base_inotify_drain(int fd, unsigned max_reads,
+                       void (*visit)(const struct inotify_event *, void *), void *arg);
 int base_inotify_name_changed(int fd, const char *name);
 
 /* The interface's language (i18n.c): GNU gettext, domain
@@ -227,8 +254,6 @@ void screen_cells(int *w, int *h, int *top);
 int screen_window_top(void);
 /* Make damage on every drawn output visible, regardless of the selected target. */
 void screen_flush(void);
-/* Path to the active DRM card's render node (/dev/dri/renderD*); -1 if none. */
-int screen_render_node(char *path, size_t size);
 /* Path to a DRM render node (/dev/dri/renderD*) for decoding on the selected
  * card: selector is "auto" (or empty/NULL), "cardN", the card's driver name as
  * sysfs gives it, or a PCI slot. With a scanout card open, only that card's
@@ -250,11 +275,8 @@ struct screen_card_info {
     int connected_outputs;
 };
 int screen_list_cards(struct screen_card_info *out, int max);
-int screen_list_cards_from(const char *sysfs_drm_dir, struct screen_card_info *out, int max);
 int screen_card_matches(const char *card_name_or_path, const char *selector);
-int screen_card_matches_from(const char *sysfs_drm_dir, const char *card_name_or_path, const char *selector);
 int screen_select_card_path(const char *selector, char *out, size_t size);
-int screen_select_card_path_from(const char *sysfs_drm_dir, const char *selector, char *out, size_t size);
 /* A startup snapshot, not an open or a lease. Returns 1 with both card
  * paths for an unambiguous built-in hybrid, or 0 with empty paths: exactly
  * two display-class PCI cards under one host bridge, panel_card the one
@@ -271,8 +293,6 @@ struct screen_hybrid_route {
 int screen_hybrid_route(struct screen_hybrid_route *out);
 int screen_hybrid_route_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
                              struct screen_hybrid_route *out);
-int screen_render_node_for_from(const char *sysfs_drm_dir, const char *dev_dri_dir,
-                                const char *selector, char *path, size_t size);
 /* Present a DRM PRIME dma-buf full-screen on the primary output without copying
  * pixels through CPU memory; -1 if unsupported or multi-output. Uses non-blocking
  * DRM page flip when available (caller polls screen_flip_fd() and calls
@@ -429,7 +449,6 @@ int panel_hits(struct panel_hit *out, int max);
 #define K_SHOWN 0x1FF
 int keys_open(void);    /* the number of keyboards found */
 int key_get(void);      /* wait for the next key */
-int key_poll(int fd);   /* like key_get, or 0 when fd is ready to read */
 int key_poll_timeout(int fd, int timeout_ms); /* with millisecond timeout */
 void key_close_kept(void); /* after K_CLOSE: the program stays open on purpose */
 int keys_match_action(int ev_code, int ctrl, int alt, int shift, int meta);
@@ -475,7 +494,6 @@ int keys_layout_load(const char *path);
 /* The key table's layout: "console" (rc.conf's keymap), and the X names
  * "layout", "model", "variant", "options"; NULL when not given. */
 const char *keys_layout_name(const char *field);
-int keys_char(int code, int shift); /* what an evdev key types, ASCII; 0 for nothing */
 /* K_TEXT's text, UTF-8. */
 const char *keys_text(void);
 /* What key typed into a line of text, UTF-8: a printable ASCII character,
@@ -595,15 +613,13 @@ int key_list_action(int key, int mods);
  * The LEDs are output only, never read back for the locks: an embedded
  * controller may drive a keyboard's LED itself and not report writes. */
 void keys_leds(int on);
-/* The selected layout's modifier role for an evdev key, not its US position. */
-int keys_modifier(int code);
 /* Each keyboard types with its own keymap when keyboards.conf names one for
  * it, else with the system's. A keyboard's name there, as sway names input
  * devices: vendor:product:name (decimal; the name's spaces as _); 0, or -1
  * when fd is not an input device. */
 #define KEYS_ID_SIZE 300
 int keys_device_id(int fd, char *out, size_t size);
-/* As keys_layout_name, keys_char and keys_match_action, for the keyboard fd
+/* Layout fields, printable evdev characters and actions for the keyboard fd
  * (one of keys_fds; another: the system's layout). */
 const char *keys_device_layout(int fd, const char *field);
 int keys_device_char(int fd, int code, int shift);
@@ -660,7 +676,6 @@ enum { SCROLL_PHASE_NONE, SCROLL_BEGIN, SCROLL_UPDATE, SCROLL_END, SCROLL_CANCEL
  * before the gesture: an already running scroll has no replayed BEGIN. */
 int pointer_scroll_events(int on);
 const struct pointer_event *pointer_last(void);
-int pointer_present(void); /* a pointer device is there */
 
 /* Opt-in structured touch and tablet tool events for direct-input consumers
  * (extdisplay). pointer_raw_direct(mask) takes POINTER_RAW_TOUCH and/or
@@ -670,7 +685,7 @@ int pointer_present(void); /* a pointer device is there */
  * buttons), so nothing is reported twice. Returns the previous mask; turning a
  * flag off or on resets its TUI state, and discards its queued events (send a
  * cancel first). While any flag is on, pointer_next() also returns once with
- * last.gesture == GESTURE_RAW per raw event burst, so a key_poll wakes for it.
+ * last.gesture == GESTURE_RAW per raw event burst, so a key wait wakes for it.
  * POINTER_RAW_TOUCH_CANCEL with slot -1 ends every contact: libinput's
  * per-contact cancels carry their slot. POINTER_RAW_CANCEL ends every contact
  * and tool state (device removed, ownership lost, queue overflow on
@@ -779,7 +794,6 @@ int ui_line_edit_key(int key, int mods, char *text, size_t size, size_t *pos, in
                      void (*copy)(const char *text, int cut));
 /* The clipboard's text (primary: the primary selection) at *pos: one line,
  * control characters and those in forbid (may be NULL) dropped, up to size. */
-void ui_paste_line(char *text, size_t size, size_t *pos, int primary, const char *forbid);
 /* *scroll so that entry k of n shows in rows rows, with up to two title rows
  * just above it (is_title(i): entry i is one); clamped to 0..n-rows. k < 0:
  * only clamped. */

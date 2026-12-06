@@ -13,10 +13,45 @@
 #include "fontmatch.h"
 
 #ifdef CONFIG_FREETYPE
+#include FT_BITMAP_H
 #include <fontconfig/fontconfig.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+static inline unsigned div255_round(unsigned c)
+{
+    unsigned v = c + 128u;
+    return (v + (v >> 8)) >> 8;
+}
+
+uint32_t glyph_mask_mix(uint32_t fg, uint32_t bg, unsigned a)
+{
+    if (a == 255u) return fg & 0xFFFFFFu;
+    unsigned inv = 255u - a;
+    unsigned r = div255_round(((fg >> 16) & 255u) * a + ((bg >> 16) & 255u) * inv);
+    unsigned g = div255_round(((fg >> 8) & 255u) * a + ((bg >> 8) & 255u) * inv);
+    unsigned b = div255_round((fg & 255u) * a + (bg & 255u) * inv);
+    return (r << 16) | (g << 8) | b;
+}
+
+struct glyph_clip glyph_mask_blit(uint32_t *dst, int stride, struct glyph_clip clip,
+                                  const struct font_glyph *g, int64_t x, int64_t y,
+                                  uint32_t fg, const uint32_t *bg, uint32_t alpha_bits)
+{
+    if (!g || !g->alpha || x >= clip.x1 || y >= clip.y1) return (struct glyph_clip){ 0 };
+    int64_t l = x > clip.x0 ? x : clip.x0, t = y > clip.y0 ? y : clip.y0;
+    int64_t r = x + g->width < clip.x1 ? x + g->width : clip.x1;
+    int64_t b = y + g->rows < clip.y1 ? y + g->rows : clip.y1;
+    if (l >= r || t >= b) return (struct glyph_clip){ 0 };
+    for (int64_t py = t; py < b; py++) {
+        const uint8_t *mask = g->alpha + (size_t)(py - y) * g->width + (size_t)(l - x);
+        uint32_t *line = dst + (size_t)py * (size_t)stride + (size_t)l;
+        for (int64_t i = 0; i < r - l; i++)
+            if (mask[i]) line[i] = alpha_bits | glyph_mask_mix(fg, bg ? *bg : line[i], mask[i]);
+    }
+    return (struct glyph_clip){ (int)l, (int)t, (int)r, (int)b };
+}
 
 #define SEEN 4096        /* code points remembered per set (direct mapped by cp % SEEN) */
 #define GLYPH_CACHE 2048 /* rendered glyph bitmaps cached per set (4-way bucketed) */
@@ -194,47 +229,33 @@ static unsigned glyph_hash(FT_Face face, FT_UInt glyph, int px)
     return (unsigned)x & (GLYPH_CACHE - 1);
 }
 
-static int normalize_bitmap(const FT_Bitmap *bm, uint8_t **out_buf)
+static int normalize_bitmap(FT_Library library, const FT_Bitmap *bm, uint8_t **out_buf)
 {
     *out_buf = NULL;
     if (bm->width == 0 || bm->rows == 0 || !bm->buffer) return 0;
-    if (bm->width > UINT16_MAX || bm->rows > UINT16_MAX) return -1;
-    size_t w = (size_t)bm->width;
-    size_t r = (size_t)bm->rows;
-    if (w > SIZE_MAX / r) return -1;
-    uint8_t *buf = malloc(w * r);
+    if (bm->width > UINT16_MAX || bm->rows > UINT16_MAX || bm->width > SIZE_MAX / bm->rows) return -1;
+    size_t n = (size_t)bm->width * bm->rows;
+    uint8_t *buf = malloc(n);
     if (!buf) return -1;
-    size_t pitch = bm->pitch < 0 ? (size_t)-(int64_t)bm->pitch : (size_t)bm->pitch;
-    if (bm->pixel_mode == FT_PIXEL_MODE_GRAY && bm->num_grays == 256) {
-        if (bm->pitch >= 0 && pitch == w) {
-            memcpy(buf, bm->buffer, w * r);
-        } else {
+    unsigned denom = bm->pixel_mode == FT_PIXEL_MODE_MONO ? 1 :
+                     bm->pixel_mode == FT_PIXEL_MODE_GRAY && bm->num_grays > 1 ? bm->num_grays - 1 : 0;
+    if (denom) {
+        FT_Bitmap target = {0};
+        FT_Error error = FT_Bitmap_Convert(library, bm, &target, 1);
+        if (!error) {
+            size_t w = bm->width, r = bm->rows;
+            size_t stride = target.pitch < 0 ? (size_t)-(int64_t)target.pitch : (size_t)target.pitch;
             for (size_t y = 0; y < r; y++) {
-                size_t sy = bm->pitch < 0 ? r - 1 - y : y;
-                memcpy(buf + y * w, bm->buffer + sy * pitch, w);
+                const uint8_t *src = target.buffer + (target.pitch < 0 ? r - 1 - y : y) * stride;
+                uint8_t *dst = buf + y * w;
+                if (denom == 255) memcpy(dst, src, w);
+                else for (size_t x = 0; x < w; x++) dst[x] = (uint8_t)(src[x] * 255u / denom);
             }
         }
-    } else if (bm->pixel_mode == FT_PIXEL_MODE_GRAY && bm->num_grays > 1) {
-        unsigned denom = (unsigned)(bm->num_grays - 1);
-        for (size_t y = 0; y < r; y++) {
-            size_t sy = bm->pitch < 0 ? r - 1 - y : y;
-            const unsigned char *src = bm->buffer + sy * pitch;
-            uint8_t *dst = buf + y * w;
-            for (size_t x = 0; x < w; x++) {
-                dst[x] = (uint8_t)((unsigned)src[x] * 255u / denom);
-            }
-        }
-    } else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) {
-        for (size_t y = 0; y < r; y++) {
-            size_t sy = bm->pitch < 0 ? r - 1 - y : y;
-            const unsigned char *src = bm->buffer + sy * pitch;
-            uint8_t *dst = buf + y * w;
-            for (size_t x = 0; x < w; x++) {
-                dst[x] = (src[x >> 3] & (0x80u >> (x & 7))) ? 255u : 0u;
-            }
-        }
+        FT_Bitmap_Done(library, &target);
+        if (error) { free(buf); return -1; }
     } else {
-        memset(buf, 0, w * r);
+        memset(buf, 0, n);
     }
     *out_buf = buf;
     return 0;
@@ -281,7 +302,7 @@ const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_
     FT_GlyphSlot slot = face->glyph;
     FT_Bitmap *bm = &slot->bitmap;
     uint8_t *buf = NULL;
-    if (normalize_bitmap(bm, &buf) != 0) return NULL;
+    if (normalize_bitmap(set->library, bm, &buf) != 0) return NULL;
     free(victim->alpha_buf);
     victim->face = face;
     victim->glyph_id = glyph;

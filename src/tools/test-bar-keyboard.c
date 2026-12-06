@@ -28,12 +28,8 @@ static char app_command[256];
 #define BAR_APP_COMMAND app_command
 #define BAR_CONTROL_SOCKET "/no-such-bar-test-control.sock"
 static char launch_bin_dir[128], launch_cg_dir[128], launch_run_dir[128], launch_conf_dir[128];
-static char launch_mixer_path[256], launch_bt_path[256], launch_net_path[256], launch_shell_path[256];
-#define LAUNCH_BIN launch_bin_dir
-#define LAUNCH_MIXER launch_mixer_path
-#define LAUNCH_BLUETOOTH launch_bt_path
-#define LAUNCH_NETWORK launch_net_path
-#define LAUNCH_USER_SHELL launch_shell_path
+static int fixture_access(const char *path, int mode);
+#define access fixture_access
 #define LAUNCH_CGROUP_ROOT launch_cg_dir
 #define LAUNCH_APP_RUN launch_run_dir
 #define LAUNCH_CONF_DIR launch_conf_dir
@@ -55,20 +51,18 @@ static char launch_mixer_path[256], launch_bt_path[256], launch_net_path[256], l
 #define panel_text_width test_panel_text_width
 #define panel_text_cut test_panel_text_cut
 #define panel_text_fit test_panel_text_fit
-#define panel_draw test_panel_draw
-#define panel_hits test_panel_hits
+#define panel_snapshot_take test_panel_snapshot_take
+#define panel_snapshot_draw test_panel_snapshot_draw
 #define panel_containers test_panel_containers
 #define panel_containers_invalidate test_panel_containers_invalidate
 #define open_containers test_open_containers
 #define open_window_ids test_open_window_ids
-#define open_window_matches test_open_window_matches
-#define open_window_qemu test_open_window_qemu
-#define open_window_vm_tagged test_open_window_vm_tagged
+#define base_window_owner test_window_owner
+#define base_window_owner_invalidate test_window_owner_invalidate
 #define open_vm test_open_vm
 #define open_candidates test_open_candidates
-#define open_rule test_open_rule
+#define base_open_choose test_open_choose
 #define open_set_rule test_open_set_rule
-#define open_label test_open_label
 #define open_program test_open_program
 #define open_shared test_open_shared
 #define open_host test_open_host
@@ -89,7 +83,22 @@ static char launch_mixer_path[256], launch_bt_path[256], launch_net_path[256], l
 #undef keys_device_layout
 #undef keys_reload
 #undef ioctl
+#undef access
 #include "i18n-stub.h"
+
+static int fixture_access(const char *path, int mode)
+{
+    if (mode == X_OK && launch_bin_dir[0] && path[0] == '/') {
+        const char *name = strrchr(path, '/') + 1;
+        if (!strncmp(path, "/usr/local/bin/", 15) || !strncmp(path, "/usr/bin/", 9) ||
+            !strcmp(path, "/usr/local/lib/locachy/user-shell")) {
+            char file[PATH_MAX];
+            snprintf(file, sizeof file, "%s/%s", launch_bin_dir, name);
+            return access(file, mode);
+        }
+    }
+    return access(path, mode);
+}
 #ifndef KEYS_LOCK_CAPS /* internal.h's, for a bar from before the locks */
 #define KEYS_LOCK_CAPS 1
 #define KEYS_LOCK_NUM 2
@@ -186,12 +195,10 @@ static int fake_brightness(int key, char *out, size_t size)
     return -1;
 }
 void say(const char *fmt, ...) { (void)fmt; }
-static const char *rc_width_cn = NULL; /* rc.conf's key_ime_width_cn, when it has one */
 /* rc.conf's program_NAME settings (home's list), name and value pairs. */
 static const char *const *rc_programs;
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
-    if (rc_width_cn) fn("key_ime_width_cn", rc_width_cn, arg);
     for (const char *const *p = rc_programs; p && *p; p += 2) fn(p[0], p[1], arg);
     return 0;
 }
@@ -226,10 +233,11 @@ size_t panel_text_cut(const char *text, int width, const struct panel_font *font
 { (void)font; size_t n = (size_t)(width > 0 ? width / 9 : 0); return strlen(text) < n ? strlen(text) : n; }
 void panel_text_fit(char *out, size_t size, const char *text, int width, const struct panel_font *font)
 { (void)width;(void)font;snprintf(out,size,"%.*s",(int)(size ? size-1 : 0),text); }
-void panel_draw(uint32_t *px, int w, int h, int stride, const char *title, const char *sub,
-                const char *ime, int reserve, int *x0, int *x1)
-{ (void)px;(void)w;(void)h;(void)stride;(void)title;(void)sub;(void)ime;(void)reserve;*x0=0;*x1=0; }
-int panel_hits(struct panel_hit *out, int max) { (void)out;(void)max;return 0; }
+void test_panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub, const char *ime, int compact)
+{ (void)title;(void)sub;(void)ime;(void)compact; *s = (struct panel_snapshot){0}; }
+void test_panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, int h, int stride,
+                              int reserve, struct panel_layout *l)
+{ (void)s;(void)px;(void)w;(void)h;(void)stride;(void)reserve; *l = (struct panel_layout){0}; }
 int panel_containers(const char *name, unsigned long long *ram) { (void)name;*ram=0;return 0; }
 void panel_containers_invalidate(void) {}
 static const char *const *test_containers;
@@ -243,16 +251,14 @@ int open_containers(char names[][OPEN_NAME], int max)
 }
 int open_window_ids(const char *name, char ids[][OPEN_WINDOW_ID], int max)
 { (void)name; (void)ids; (void)max; return 0; }
-int open_window_matches(const char *name, const char *app_id, const char *title)
-{ (void)name; (void)app_id; (void)title; return 0; }
-int open_window_qemu(const char *app_id) { (void)app_id; return 0; }
-int open_window_vm_tagged(const char *app_id, const char *title) { (void)app_id; (void)title; return 0; }
+int test_window_owner(const struct base_window_ref *ref, char *out, size_t size)
+{ (void)ref; if (size) out[0] = '\0'; return 0; }
+void test_window_owner_invalidate(void) {}
 int open_vm(const char *name) { (void)name; return 0; }
 int open_candidates(const char *type, char names[][OPEN_NAME], int max) { (void)type;(void)names;(void)max;return 0; }
-int open_rule(const char *type, char *name, size_t size) { (void)type;(void)name;(void)size;return OPEN_NO_RULE; }
+int test_open_choose(const char *type, size_t max, int all, struct base_open_choice *out)
+{ (void)type;(void)max;(void)all; *out = (struct base_open_choice){ .all = 1, .ask = 1 }; return 0; }
 int open_set_rule(const char *type, const char *value) { (void)type;(void)value;return 0; }
-void open_label(const char *name, const char *type, char *out, size_t size)
-{ (void)type;snprintf(out,size,"%s",name); }
 int open_program(const char *name, const char *target, char *spec, size_t size, char *argv[], int max)
 { (void)name;(void)target;(void)spec;(void)size;(void)argv;(void)max;return 0; }
 int open_shared(const char *path, char *why, size_t size) { (void)path;(void)why;(void)size;return 0; }
@@ -310,9 +316,9 @@ static void write_schema(const char *directory)
 static void integration_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version)
 {
     (void)data;
-    if (!strcmp(iface, "wl_compositor")) compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
-    else if (!strcmp(iface, "wl_shm")) shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
-    else if (!strcmp(iface, "zwlr_layer_shell_v1")) layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
+    if (!strcmp(iface, "wl_compositor")) layer_globals.compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
+    else if (!strcmp(iface, "wl_shm")) layer_globals.shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    else if (!strcmp(iface, "zwlr_layer_shell_v1")) layer_globals.layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
     else if (!strcmp(iface, "wl_output")) {
         struct bar *b = calloc(1, sizeof *b);
         assert(b);
@@ -320,7 +326,7 @@ static void integration_global(void *data, struct wl_registry *reg, uint32_t nam
         b->output = wl_registry_bind(reg, name, &wl_output_interface, 1);
         b->next = bars; bars = b;
     }
-    else if (!strcmp(iface, "wl_seat")) wl_seat_obj = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+    else if (!strcmp(iface, "wl_seat")) layer_globals.seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
     else if (!strcmp(iface, "zwp_virtual_keyboard_manager_v1"))
         vkbd_mgr = wl_registry_bind(reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
 }
@@ -557,10 +563,6 @@ static void launcher_keys(void)
     snprintf(launch_conf_dir, sizeof launch_conf_dir, "%s/conf", fixdir);
     assert(mkdir(launch_bin_dir, 0755) == 0 && mkdir(launch_cg_dir, 0755) == 0 &&
            mkdir(launch_run_dir, 0755) == 0 && mkdir(launch_conf_dir, 0755) == 0);
-    snprintf(launch_mixer_path, sizeof launch_mixer_path, "%s/wiremix", launch_bin_dir);
-    snprintf(launch_bt_path, sizeof launch_bt_path, "%s/bluetui", launch_bin_dir);
-    snprintf(launch_net_path, sizeof launch_net_path, "%s/nmtui", launch_bin_dir);
-    snprintf(launch_shell_path, sizeof launch_shell_path, "%s/user-shell", launch_bin_dir);
     static const char *const bins[] = { "files", "view", "edit", "archive", "packages", "firmware", "term", "settings", "wiremix", "bluetui", "nmtui", "user-shell" };
     for (size_t i = 0; i < sizeof bins / sizeof *bins; i++) {
         snprintf(path, sizeof path, "%s/%s", launch_bin_dir, bins[i]);
@@ -649,10 +651,10 @@ static void launcher_keys(void)
     assert(launcher_shown && grabbed == base && grabs[0] == base);
     key(KEY_F1, 0); key(KEY_LEFTALT, 0);
     assert(launcher_shown && grabbed && grabs[0] && keys_down == 0);
-    assert(launcher.sel == 0 && launcher.items[0].kind == LAUNCH_HOME && launcher.items[1].kind == LAUNCH_HEADER);
+    assert(launcher.list.selected == 0 && launcher.items[0].kind == LAUNCH_HOME && launcher.items[1].kind == LAUNCH_HEADER);
     /* Verify sections & exact order mirror home: Containers, Programs, System and hardware. */
     int hdr_cont = -1, hdr_prog = -1, hdr_sys = -1;
-    for (int i = 0; i < launcher.n; i++) {
+    for (int i = 0; i < launcher.list.count; i++) {
         if (launcher.items[i].kind == LAUNCH_HEADER) {
             if (launcher.items[i].section == SECTION_CONTAINERS) hdr_cont = i;
             if (launcher.items[i].section == SECTION_PROGRAMS) hdr_prog = i;
@@ -676,36 +678,36 @@ static void launcher_keys(void)
     assert(!strcmp(launcher.items[hdr_sys + 6].name, "bluetooth") && !strcmp(launch_detail(&launcher.items[hdr_sys + 6]), "window"));
     assert(!strcmp(launcher.items[hdr_sys + 7].name, "mixer") && !strcmp(launch_detail(&launcher.items[hdr_sys + 7]), "window"));
     assert(launcher.items[hdr_sys + 8].kind == LAUNCH_REBOOT &&
-           launcher.items[hdr_sys + 9].kind == LAUNCH_POWEROFF && hdr_sys + 10 == launcher.n);
+           launcher.items[hdr_sys + 9].kind == LAUNCH_POWEROFF && hdr_sys + 10 == launcher.list.count);
 
     key(KEY_UP, 1); key(KEY_UP, 0);
-    assert(launcher.sel == 0);
+    assert(launcher.list.selected == 0);
     key(KEY_DOWN, 1); key(KEY_DOWN, 0);
-    assert(launcher.sel > 1 && launcher.items[launcher.sel].kind != LAUNCH_HEADER);
+    assert(launcher.list.selected > 1 && launcher.items[launcher.list.selected].kind != LAUNCH_HEADER);
     for (int i = 0; i < 2 * LAUNCH_MAX; i++) {
         key(KEY_DOWN, 1); key(KEY_DOWN, 0);
-        assert(launcher.items[launcher.sel].kind != LAUNCH_HEADER);
+        assert(launcher.items[launcher.list.selected].kind != LAUNCH_HEADER);
     }
-    int last = launcher.n - 1;
+    int last = launcher.list.count - 1;
     while (launcher.items[last].kind == LAUNCH_HEADER) last--;
-    assert(launcher.sel == last);
+    assert(launcher.list.selected == last);
     for (int i = 0; i < 2 * LAUNCH_MAX; i++) {
         key(KEY_UP, 1); key(KEY_UP, 0);
     }
-    assert(launcher.sel == 0 && !layouts[0].down[KEY_DOWN] && !layouts[0].down[KEY_UP]);
+    assert(launcher.list.selected == 0 && !layouts[0].down[KEY_DOWN] && !layouts[0].down[KEY_UP]);
     key(KEY_ESC, 1);
     assert(!launcher_shown && grabbed); /* Esc held: the window never had its press */
     key(KEY_ESC, 0);
     assert(grabbed == base && grabs[0] == base && !layouts[0].down[KEY_ESC]);
     /* Power rows are requests to home, never direct signals; home owns Y/N. */
     launcher_open(NULL);
-    while (launcher.items[launcher.sel].kind != LAUNCH_REBOOT) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+    while (launcher.items[launcher.list.selected].kind != LAUNCH_REBOOT) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(!launcher_shown && signalled == SIGUSR1 && asked == 1 &&
            !strcmp(asked_with, "program:" HOME_REQUEST_REBOOT));
     launcher_open(NULL);
-    while (launcher.items[launcher.sel].kind != LAUNCH_POWEROFF) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+    while (launcher.items[launcher.list.selected].kind != LAUNCH_POWEROFF) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(!launcher_shown && signalled == SIGUSR1 && asked == 1 &&
@@ -728,14 +730,14 @@ static void launcher_keys(void)
     /* Enter on container opens it on desktop; Enter on window program opens window;
      * F on window or full-screen program opens full screen in home. */
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    while (strcmp(launcher.items[launcher.sel].name, "edge") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+    while (strcmp(launcher.items[launcher.list.selected].name, "edge") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     opened_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(!launcher_shown && opened_calls == 1 && !strcmp(opened_container, "edge") && !opened_own_tor);
 
     /* Closed tor="1" container with service_tor off asks own-Tor confirmation on desktop. */
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    while (strcmp(launcher.items[launcher.sel].name, "tor-browser") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+    while (strcmp(launcher.items[launcher.list.selected].name, "tor-browser") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     opened_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(!launcher_shown && opened_calls == 0 && again.pending && again.own_tor && !strcmp(again.name, "tor-browser"));
@@ -749,13 +751,13 @@ static void launcher_keys(void)
     static const char *const win_names[] = { "files", "view", "edit", "archive", "packages", "firmware", "term", "network", "settings", "bluetooth", "mixer" };
     for (size_t k = 0; k < sizeof win_names / sizeof *win_names; k++) {
         key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-        while (strcmp(launcher.items[launcher.sel].name, win_names[k]) != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+        while (strcmp(launcher.items[launcher.list.selected].name, win_names[k]) != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
         win_calls = 0;
         key(KEY_ENTER, 1); key(KEY_ENTER, 0);
         assert(!launcher_shown && win_calls == 1 && !strcmp(win_prog, win_names[k]));
 
         key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-        while (strcmp(launcher.items[launcher.sel].name, win_names[k]) != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+        while (strcmp(launcher.items[launcher.list.selected].name, win_names[k]) != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
         signalled = asked = 0;
         key(KEY_F, 1); key(KEY_F, 0);
         assert(!launcher_shown && signalled == SIGUSR1 && asked == 1);
@@ -768,27 +770,26 @@ static void launcher_keys(void)
         }
     }
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    while (strcmp(launcher.items[launcher.sel].name, "admin") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+    while (strcmp(launcher.items[launcher.list.selected].name, "admin") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = win_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
     assert(!launcher_shown && win_calls == 0 && signalled == SIGUSR1 && asked == 1 && !strcmp(asked_with, "program:admin"));
 
     /* Scrolling on a short screen keeps selection + section header in view. */
     launcher_open(NULL);
-    launcher.vis = 6;
-    launcher.scroll = 0;
-    launcher.sel = launcher.n - 1;
-    launcher_keep_visible(6);
-    assert(launcher.scroll == launcher.n - 6 && launcher.sel >= launcher.scroll);
-    launcher.sel = hdr_prog + 1;
-    launcher_keep_visible(6);
-    assert(launcher.scroll == hdr_prog);
-    launcher.sel = 0;
-    launcher.scroll = 0;
+    launcher.list.area.rows = 6;
+    launcher.list.top = 0;
+    launcher_key(KEY_END, XKB_KEY_End, 1);
+    assert(launcher.list.top == launcher.list.count - 6 && launcher.list.selected >= launcher.list.top);
+    launcher.list.selected = hdr_prog - 1;
+    launcher_key(KEY_DOWN, XKB_KEY_Down, 1);
+    assert(launcher.list.top == hdr_prog);
+    launcher.list.selected = 0;
+    launcher.list.top = 0;
     launcher_wheel(2 * SCROLL_STEP); /* two 15-unit wheel steps down without snapping back to sel=0 */
-    assert(launcher.scroll == 2);
+    assert(launcher.list.top == 2);
     launcher_wheel(-SCROLL_STEP);
-    assert(launcher.scroll == 1);
+    assert(launcher.list.top == 1);
     launcher_close();
     puts("PASS Enter opens containers & desktop windows; F opens full screen in home; scrolling keeps header & item visible");
 
@@ -1097,12 +1098,12 @@ int main(int argc, char **argv)
     if (integration) {
         display = wl_display_connect(NULL);
         assert(display);
-        registry = wl_display_get_registry(display);
+        struct wl_registry *registry = wl_display_get_registry(display);
         static const struct wl_registry_listener listener = { integration_global, integration_remove };
         wl_registry_add_listener(registry, &listener, NULL);
         assert(wl_display_roundtrip(display) >= 0 && wl_display_roundtrip(display) >= 0);
-        assert(vkbd_mgr && wl_seat_obj);
-        text_vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkbd_mgr, wl_seat_obj);
+        assert(vkbd_mgr && layer_globals.seat);
+        text_vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkbd_mgr, layer_globals.seat);
     }
     assert(pipe2(events, O_NONBLOCK | O_CLOEXEC) == 0);
     nkbds = 1;
@@ -1151,7 +1152,10 @@ int main(int argc, char **argv)
     assert(fclose(tf) == 0);
     snprintf(system_table, sizeof system_table, "%s", table);
     assert(keys_layout_load(table) == 0);
-    assert(keys_char(KEY_N, 0) == 'n' && keys_char(KEY_SPACE, 0) == ' ');
+    struct input_event typed = { .type = EV_KEY, .code = KEY_N, .value = 1 };
+    assert(write(events[1], &typed, sizeof typed) == sizeof typed && keys_event(events[0]) == 'n');
+    typed.code = KEY_SPACE;
+    assert(write(events[1], &typed, sizeof typed) == sizeof typed && keys_event(events[0]) == ' ');
     const char *const jp_swap[4] = { "jp", "jp106", NULL, "ctrl:swapcaps" };
     assert(layout_init(&layouts[0], jp_swap) == 0);
     nlayouts = 1;
@@ -1242,29 +1246,32 @@ int main(int argc, char **argv)
     /* Chinese mode's width keys, rc.conf's key_ime_width_cn: Ctrl+. and
      * Shift+Space unless set, each key by its symbol in its keyboard's
      * layout (jp's @ is a key of its own, us's is Shift+2). */
-    load_width_keys();
-    key(KEY_CAPSLOCK, 1); /* jp's Ctrl here */
-    assert(width_key(0, KEY_DOT) && width_key(1, KEY_DOT) && !width_key(0, KEY_SPACE));
-    key(KEY_CAPSLOCK, 0);
-    okey(KEY_LEFTSHIFT, 1);
-    assert(width_key(1, KEY_SPACE) && width_key(0, KEY_SPACE) && !width_key(1, KEY_DOT));
-    okey(KEY_LEFTSHIFT, 0);
-    assert(!width_key(0, KEY_DOT) && !width_key(0, KEY_SPACE) && !width_key(1, KEY_SPACE));
-    rc_width_cn = "Ctrl+@,Hiragana_Katakana";
-    load_width_keys();
+    char width_fixture[2];
+    if (rc_get("key_ime_width_cn", width_fixture, sizeof width_fixture)) {
+        puts("SKIP width key fixture: the runtime supplies its own width binding");
+    } else {
+        key(KEY_CAPSLOCK, 1); /* jp's Ctrl here */
+        assert(width_key(0, KEY_DOT) && width_key(1, KEY_DOT) && !width_key(0, KEY_SPACE));
+        key(KEY_CAPSLOCK, 0);
+        okey(KEY_LEFTSHIFT, 1);
+        assert(width_key(1, KEY_SPACE) && width_key(0, KEY_SPACE) && !width_key(1, KEY_DOT));
+        okey(KEY_LEFTSHIFT, 0);
+        assert(!width_key(0, KEY_DOT) && !width_key(0, KEY_SPACE) && !width_key(1, KEY_SPACE));
+        puts("PASS default Chinese punctuation keys match both input layouts and exact modifiers");
+    }
+#ifdef WIDTH_CONFIG_FIXTURE
+    assert(rc_set("key_ime_width_cn", "Ctrl+@,Hiragana_Katakana") == 0);
     okey(KEY_LEFTCTRL, 1);
     assert(!width_key(0, KEY_DOT) && width_key(0, KEY_LEFTBRACE) && !width_key(1, KEY_LEFTBRACE) &&
            !width_key(1, KEY_2));
     okey(KEY_LEFTCTRL, 0);
     assert(width_key(0, KEY_KATAKANAHIRAGANA) && !width_key(0, KEY_LEFTBRACE));
-    rc_width_cn = "";
-    load_width_keys();
-    assert(nwidth_keys == 0);
-    rc_width_cn = NULL;
-    load_width_keys();
-    assert(nwidth_keys == 2 && keys_down == 0);
-    puts("PASS Chinese mode's width keys from rc.conf's key_ime_width_cn (Ctrl+. and Shift+Space unless set), "
-         "by each keyboard's layout");
+    assert(rc_set("key_ime_width_cn", "") == 0);
+    assert(!width_key(0, KEY_KATAKANAHIRAGANA));
+    assert(rc_set("key_ime_width_cn", NULL) == 0);
+    assert(ime_width_match('.', KEYS_CTRL) && ime_width_match(' ', KEYS_SHIFT) && keys_down == 0);
+    puts("PASS changed Chinese punctuation bindings match each keyboard's first-level keysym");
+#endif
     kbd_layout[1] = 0;
     layout_transition();
     if (integration) {

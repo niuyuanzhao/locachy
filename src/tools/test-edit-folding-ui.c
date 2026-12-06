@@ -130,9 +130,9 @@ static void test_folding_mapping_split_and_edit(void)
     }
     CHECK(fold_visible_index(t, 3) == 2 && fold_visible_index(t, 4) == 2);
     /* A separate actual editor view of the same doc has independent state. */
-    nspaces = 2;
-    spaces[1].cur = -1;
-    struct tab *other = show_doc(1, t->doc);
+    split_direction(1);
+    CHECK(nspaces == 2);
+    struct tab *other = tab_of(1);
     CHECK(other && fold_marker(other, 2) == '-' && fold_next(other, 2) == 3);
     CHECK(fold_marker(t, 2) == '+');
     /* The actual document moved callback adjusts owned range snapshots so
@@ -169,15 +169,15 @@ static void test_folding_gutter_and_actions(void)
     click(x + gutter(t) - 1, y + 2, BTN_LEFT, 0, 1);
     CHECK(fold_marker(t, 2) == '-');
     folding_position(t, 3);
-    editor_action(EA_FOLD_CURRENT);
+    editor_dispatch(EA_FOLD_CURRENT, active, 0);
     CHECK(fold_marker(t, 2) == '+' && line_of(t->doc, t->cursor) == 2);
-    editor_action(EA_UNFOLD_CURRENT);
+    editor_dispatch(EA_UNFOLD_CURRENT, active, 0);
     CHECK(fold_marker(t, 2) == '-');
-    editor_action(EA_FOLD_ALL);
+    editor_dispatch(EA_FOLD_ALL, active, 0);
     CHECK(fold_marker(t, 0) == '+' && fold_marker(t, 1) == '+' && fold_marker(t, 2) == '+');
-    editor_action(EA_UNFOLD_TOP);
+    editor_dispatch(EA_UNFOLD_TOP, active, 0);
     CHECK(fold_marker(t, 0) == '-' && fold_marker(t, 1) == '+' && fold_marker(t, 2) == '+');
-    editor_action(EA_UNFOLD_ALL);
+    editor_dispatch(EA_UNFOLD_ALL, active, 0);
     CHECK(fold_marker(t, 1) == '-' && fold_marker(t, 2) == '-');
     key('{', KEYS_CTRL | KEYS_SHIFT); /* Ctrl+Shift+[: fold the top level */
     CHECK(fold_marker(t, 0) == '+');

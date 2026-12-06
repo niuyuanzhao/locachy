@@ -528,21 +528,21 @@ def cmd_remove(_args):
     return 0
 
 
+COMMANDS = {
+    "status": {"func": cmd_status, "json": True, "help": "show machine GPU power mode and nvidia-powerd status"},
+    "apply": {"func": cmd_apply, "args": (("mode", {"nargs": "?"}),),
+              "help": "apply machine GPU power mode (auto or one the machine profile offers)"},
+    "nvidia-powerd": {"func": cmd_nvidia_powerd, "args": (("state", {"choices": ("on", "off")}),),
+                      "help": "enable or disable nvidia-powerd service"},
+    "remove": {"func": cmd_remove, "help": "remove the GPU power driver's DKMS and drop-ins, disable nvidia-powerd"},
+}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="locachy-gpu-power")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    p_st = sub.add_parser("status", help="show machine GPU power mode and nvidia-powerd status")
-    p_st.add_argument("--json", action="store_true")
-    p_st.set_defaults(func=cmd_status)
-    p_ap = sub.add_parser("apply", help="apply machine GPU power mode (auto or one the machine profile offers)")
-    p_ap.add_argument("mode", nargs="?", default=None)
-    p_ap.set_defaults(func=cmd_apply)
-    p_np = sub.add_parser("nvidia-powerd", help="enable or disable nvidia-powerd service")
-    p_np.add_argument("state", choices=("on", "off"))
-    p_np.set_defaults(func=cmd_nvidia_powerd)
-    sub.add_parser("remove", help="remove the GPU power driver's DKMS and drop-ins, disable nvidia-powerd").set_defaults(func=cmd_remove)
+    lsys.add_subcommands(ap.add_subparsers(dest="cmd", required=True), COMMANDS)
     args = ap.parse_args(argv)
-    return lsys.run_cli("locachy-gpu-power", args.func, args, exc_types=(Exception,))
+    return lsys.run_cli(ap.prog, args.func, args, exc_types=(Exception,))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -25,15 +26,27 @@
 
 #define RC_LINE 1024
 
-int conf_read(const char *path, void (*fn)(const char *name, const char *value, void *arg), void *arg)
+static int ascii_alnum(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+static int conf_key_char(unsigned char c)
+{
+    return ascii_alnum(c) || c == '_';
+}
+
+int conf_valid_key(const char *name)
+{
+    if (!name || !*name) return 0;
+    for (; *name; name++) if (!conf_key_char((unsigned char)*name)) return 0;
+    return 1;
+}
+
+static int conf_read_stream(FILE *f, const char *file,
+                            void (*fn)(const char *name, const char *value, void *arg), void *arg)
 {
     char line[RC_LINE];
-    const char *file = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
-    FILE *f = fopen(path, "re");
-
-    if (f == NULL) {
-        return -1;
-    }
     while (fgets(line, sizeof line, f) != NULL) {
         if (strchr(line, '\n') == NULL && !feof(f)) {
             say("%s: a line is longer than %d bytes; left out", file, RC_LINE - 1);
@@ -48,7 +61,7 @@ int conf_read(const char *path, void (*fn)(const char *name, const char *value, 
             continue;
         }
         char *name = s;
-        s += strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+        while (conf_key_char((unsigned char)*s)) s++;
         char *value = s + 1;
         if (s == name || *s != '=') {
             say("%s: cannot read \"%s\"", file, line);
@@ -72,14 +85,21 @@ int conf_read(const char *path, void (*fn)(const char *name, const char *value, 
         *end = '\0';
         fn(name, value, arg);
     }
-    fclose(f);
-    return 0;
+    int rc = ferror(f) ? -1 : 0, saved = errno;
+    if (fclose(f) < 0 && rc == 0) return -1;
+    errno = saved;
+    return rc;
 }
 
-static int ascii_alnum(unsigned char c)
+int conf_read(const char *path, void (*fn)(const char *name, const char *value, void *arg), void *arg)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    if (!path || !fn) { errno = EINVAL; return -1; }
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    const char *name = strrchr(path, '/');
+    return conf_read_stream(f, name ? name + 1 : path, fn, arg);
 }
+
 
 /* [A-Za-z0-9._-], 1..63 bytes, an ASCII letter or digit first (never a leading
  * '.' or '-'), no "..": a file name inside one directory, never a path. */
@@ -97,6 +117,49 @@ int base_valid_app_name(const char *name, int allow_window_prefix)
 {
     if (!safe_component(name)) return 0;
     return allow_window_prefix || strncmp(name, "window-", 7) != 0;
+}
+
+static int preset_suffix(const struct dirent *entry)
+{
+    size_t len = strlen(entry->d_name);
+    return len > 5 && len < OPEN_NAME + 5 && strcmp(entry->d_name + len - 5, ".conf") == 0;
+}
+
+static int preset_order(const struct dirent **a, const struct dirent **b)
+{
+    /* Compare the stems, not the suffix: for example, a sorts before a-b. */
+    size_t alen = strlen((*a)->d_name) - 5, blen = strlen((*b)->d_name) - 5;
+    int order = strncmp((*a)->d_name, (*b)->d_name, alen < blen ? alen : blen);
+    return order ? order : (alen > blen) - (alen < blen);
+}
+
+int base_presets_each(const char *dir, int (*visit)(const char *, const char *, void *), void *arg)
+{
+    if (!dir || !visit) { errno = EINVAL; return -1; }
+    char root[PATH_MAX];
+    if (strlen(dir) >= sizeof root) { errno = ENAMETOOLONG; return -1; }
+    strcpy(root, dir);
+    struct dirent **entries;
+    int n = scandir(root, &entries, preset_suffix, preset_order), result = 0;
+    if (n < 0) return errno == ENOENT ? 0 : -1;
+    for (int i = 0; i < n; i++) {
+        if (!result) {
+            const char *file = entries[i]->d_name;
+            char name[OPEN_NAME], path[PATH_MAX];
+            struct stat st;
+            snprintf(name, sizeof name, "%.*s", (int)strlen(file) - 5, file);
+            if (base_valid_app_name(name, 0)) {
+                int len = snprintf(path, sizeof path, "%s/%s", root, file);
+                if (len < 0 || len >= (int)sizeof path) { errno = ENAMETOOLONG; result = -1; }
+                else if (stat(path, &st) == 0) {
+                    if (S_ISREG(st.st_mode)) result = visit(name, path, arg);
+                } else if (errno != ENOENT && errno != ENOTDIR) result = -1;
+            }
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    return result;
 }
 
 static void find_machine_key(const char *name, const char *value, void *arg)
@@ -326,28 +389,97 @@ int rc_read(void (*fn)(const char *name, const char *value, void *arg), void *ar
     return 0;
 }
 
-struct rc_get_ctx {
-    const char *key;
-    char *out;
-    size_t size;
-    int found;
-};
+struct conf_fields { struct conf_field *fields; size_t count; };
 
-static void on_rc_get(const char *name, const char *value, void *arg)
+static void take_field(const char *name, const char *value, void *arg)
 {
-    struct rc_get_ctx *c = arg;
-    if (strcmp(name, c->key) != 0) return;
-    c->found = 1;
-    if (c->out && c->size > 0) snprintf(c->out, c->size, "%s", value ? value : "");
+    struct conf_fields *d = arg;
+    for (size_t i = 0; i < d->count; i++) {
+        struct conf_field *f = &d->fields[i];
+        if (!f->name || strcmp(name, f->name)) continue;
+        f->found = 1;
+        if (!f->out) continue;
+        if (f->size == CONF_FIELD_BOOL) *(int *)f->out = strcmp(value, "1") == 0;
+        else if (f->size) snprintf(f->out, f->size, "%s", value);
+    }
+}
+
+static int clear_fields(struct conf_field *fields, size_t count)
+{
+    if (count && !fields) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
+    return 0;
+}
+
+int rc_read_fields(struct conf_field *fields, size_t count)
+{
+    if (clear_fields(fields, count) < 0) return -1;
+    struct conf_fields d = { fields, count };
+    return rc_read(take_field, &d);
+}
+
+int conf_read_fields(const char *path, struct conf_field *fields, size_t count)
+{
+    if (clear_fields(fields, count) < 0) return -1;
+    struct conf_fields d = { fields, count };
+    return conf_read(path, take_field, &d);
+}
+
+int base_container_conf_read(const char *path, struct base_container_conf *out)
+{
+    if (!out) { errno = EINVAL; return -1; }
+    struct conf_field fields[] = {
+        { "directories", out->directories, sizeof out->directories, 0 },
+        { "package", out->package, sizeof out->package, 0 },
+        { "extras", out->extras, sizeof out->extras, 0 },
+        { "command", out->command, sizeof out->command, 0 },
+        { "arguments", out->arguments, sizeof out->arguments, 0 },
+        { "desktop", out->desktop, sizeof out->desktop, 0 },
+        { "vm_kind", out->vm_kind, sizeof out->vm_kind, 0 },
+        { "vm_name", out->vm_name, sizeof out->vm_name, 0 },
+        { "own_tor_port", out->tor_port, sizeof out->tor_port, 0 },
+        { "preset", out->preset, sizeof out->preset, 0 },
+        { "network", &out->network, CONF_FIELD_BOOL, 0 }, { "camera", &out->camera, CONF_FIELD_BOOL, 0 },
+        { "host", &out->host, CONF_FIELD_BOOL, 0 }, { "vm", &out->vm, CONF_FIELD_BOOL, 0 },
+        { "x11", &out->x11, CONF_FIELD_BOOL, 0 }, { "tor", &out->tor, CONF_FIELD_BOOL, 0 },
+        { "own_tor", &out->own_tor, CONF_FIELD_BOOL, 0 },
+    };
+    int r = conf_read_fields(path, fields, sizeof fields / sizeof *fields);
+    out->directories_found = r == 0 && fields[0].found;
+    return r;
+}
+
+int conf_read_fields_text(const char *text, size_t length, struct conf_field *fields, size_t count)
+{
+    if (clear_fields(fields, count) < 0) return -1;
+    if (!length) return 0;
+    if (!text || memchr(text, '\0', length)) { errno = EINVAL; return -1; }
+    /* The launcher decodes its snapshot as UTF-8 and rejects invalid bytes.
+     * Do not accept a different kind by parsing a snapshot it cannot read. */
+    const unsigned char *p = (const unsigned char *)text, *end = p + length, *line = p;
+    while (p < end) {
+        const unsigned char *start = p;
+        if (base_utf8_next(&p, end, BASE_UTF8_STRICT) == 0xfffd && p - start == 1) {
+            errno = EILSEQ;
+            return -1;
+        }
+        /* The stream parser skips overlong lines; a verified snapshot may
+         * not silently lose an assignment the launcher would see. */
+        if (p - line >= RC_LINE - 1 && *start != '\n') { errno = EOVERFLOW; return -1; }
+        if (*start == '\n') line = p;
+    }
+    FILE *f = fmemopen((void *)text, length, "r");
+    if (!f) return -1;
+    struct conf_fields d = { fields, count };
+    return conf_read_stream(f, "configuration snapshot", take_field, &d);
 }
 
 int rc_get(const char *key, char *out, size_t size)
 {
-    if (out && size > 0) out[0] = '\0';
-    if (!key || !key[0]) return 0;
-    struct rc_get_ctx c = { key, out, size, 0 };
-    if (rc_read(on_rc_get, &c) < 0) return 0;
-    return c.found;
+    if (out && size) out[0] = '\0';
+    if (!key || !*key) return 0;
+    struct conf_field f = { key, out, size, 0 };
+    return rc_read_fields(&f, 1) == 0 && f.found;
 }
 
 int rc_has(const char *key)
@@ -527,7 +659,7 @@ static int write_published(const struct path_info *info, const char *data, size_
 }
 
 static int transaction_inner(const char *path, const char *expected, size_t expected_length,
-                             int expected_exists, conf_transform transform, void *arg)
+                             int expected_exists, mode_t mode, conf_transform transform, void *arg)
 {
     struct path_info info;
     if (target_info(path, &info) < 0) return -1;
@@ -552,7 +684,7 @@ static int transaction_inner(const char *path, const char *expected, size_t expe
         goto done;
     }
     if (strcmp(path, RC_CONF) == 0) rc_cache_invalidate();
-    result = write_published(&info, replacement ? replacement : "", replacement_length, exists, &before, 0644);
+    result = write_published(&info, replacement ? replacement : "", replacement_length, exists, &before, mode);
 done:
     free(original);
     free(replacement);
@@ -560,10 +692,15 @@ done:
     return result;
 }
 
-int conf_transaction(const char *path, conf_transform transform, void *arg)
+int conf_transaction_mode(const char *path, mode_t mode, conf_transform transform, void *arg)
 {
     if (!transform) { errno = EINVAL; return -1; }
-    return transaction_inner(path, NULL, 0, -1, transform, arg);
+    return transaction_inner(path, NULL, 0, -1, mode, transform, arg);
+}
+
+int conf_transaction(const char *path, conf_transform transform, void *arg)
+{
+    return conf_transaction_mode(path, 0644, transform, arg);
 }
 
 int conf_write_atomic(const char *path, const void *data, size_t length, mode_t create_mode)
@@ -593,15 +730,6 @@ done:
 
 struct batch_arg { const struct conf_change *changes; size_t count; };
 
-static int valid_name(const char *name)
-{
-    if (!name || !name[0]) return 0;
-    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
-        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-              (*p >= '0' && *p <= '9') || *p == '_')) return 0;
-    return 1;
-}
-
 static int change_index(const struct conf_change *changes, size_t count, const char *name, size_t length)
 {
     for (size_t i = 0; i < count; i++)
@@ -618,7 +746,7 @@ int conf_changes_apply(const char *original, size_t length, int exists, const st
     unsigned char *done = calloc(batch->count ? batch->count : 1, 1);
     if (!done) return -1;
     for (size_t i = 0; i < batch->count; i++) {
-        if (!valid_name(batch->changes[i].name) ||
+        if (!conf_valid_key(batch->changes[i].name) ||
             (batch->changes[i].value && strpbrk(batch->changes[i].value, "\"\r\n"))) {
             free(done); free(out.data); errno = EINVAL; return -1;
         }
@@ -635,9 +763,7 @@ int conf_changes_apply(const char *original, size_t length, int exists, const st
         size_t s = at;
         while (s < end && (original[s] == ' ' || original[s] == '\t')) s++;
         size_t name_end = s;
-        while (name_end < end && ((original[name_end] >= 'A' && original[name_end] <= 'Z') ||
-               (original[name_end] >= 'a' && original[name_end] <= 'z') ||
-               (original[name_end] >= '0' && original[name_end] <= '9') || original[name_end] == '_')) name_end++;
+        while (name_end < end && conf_key_char((unsigned char)original[name_end])) name_end++;
         int idx = (name_end > s && name_end < end && original[name_end] == '=') ?
                   change_index(batch->changes, batch->count, original + s, name_end - s) : -1;
         if (idx < 0) {
@@ -697,7 +823,7 @@ int conf_compare_update(const char *path, const char *expected, size_t expected_
 {
     if ((expected_length && !expected) || (count && !changes)) { errno = EINVAL; return -1; }
     struct batch_arg arg = { changes, count };
-    return transaction_inner(path, expected, expected_length, expected ? 1 : 0, batch_transform, &arg);
+    return transaction_inner(path, expected, expected_length, expected ? 1 : 0, 0644, batch_transform, &arg);
 }
 
 struct exchange_arg { const char *data; size_t length; };
@@ -718,7 +844,7 @@ int conf_compare_exchange(const char *path, const char *expected, size_t expecte
 {
     if ((expected_length && !expected) || (replacement_length && !replacement)) { errno = EINVAL; return -1; }
     struct exchange_arg arg = { replacement, replacement_length };
-    return transaction_inner(path, expected, expected_length, expected ? 1 : 0, exchange_transform, &arg);
+    return transaction_inner(path, expected, expected_length, expected ? 1 : 0, 0644, exchange_transform, &arg);
 }
 
 /* Compatibility wrapper. It now has the shared lock and durable publish. */

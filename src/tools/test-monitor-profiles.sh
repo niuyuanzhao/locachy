@@ -10,7 +10,8 @@ mkdir -p "$out"
 . "$src/tools/base-library.sh"
 base_for_tests "$out/base-lib"
 read -r -a base_link <<<"$BASE_TEST_LINK"
-cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base")
+read -r -a base_cflags <<<"$BASE_CFLAGS"
+cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto "${base_cflags[@]}" -I"$src/base/include" -I"$src/base")
 "${cc[@]}" "$src/tools/test-monitor-profiles.c" "${base_link[@]}" -o "$out/profiles"
 "$out/profiles" "$out/fixtures"
 "${cc[@]}" -fsanitize=address,undefined "$src/tools/test-monitor-profiles.c" "${base_link[@]}" -o "$out/profiles-san"

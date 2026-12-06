@@ -13,10 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <sys/wait.h>
-#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,7 +24,7 @@
 
 /* A separate restricted owner channel: never the display's privileged
  * control descriptor, and never given to a network worker. */
-static int session = -2, session_allowed, session_cancelled, session_blanked;
+static int session = -2, session_allowed, session_cancelled;
 static unsigned long long session_epoch, session_request;
 
 int base_session_fd(void)
@@ -125,8 +122,6 @@ static int session_ask(const char *verb, int value, int *ok_out)
 
 int base_session_input_cancelled(void)
 {
-    if (session_blanked && base_screen_power(1) != 0) return -1;
-    session_blanked = 0;
     if (session_ask("cancelled", 0, NULL) != 0) return -1;
     session_cancelled = 1;
     return 0;
@@ -136,15 +131,6 @@ int base_sleep_inhibit(int enabled)
 {
     if (enabled && !base_session_input_allowed()) return -1;
     return session_ask("inhibit", !!enabled, NULL);
-}
-
-int base_display_power(int on)
-{
-    if (!on && !base_session_input_allowed()) return -1;
-    if (session_ask("display", !!on, NULL) != 0) return -1;
-    if (base_screen_power(!!on) != 0) return -1;
-    session_blanked = !on;
-    return 0;
 }
 
 int base_session_hold(int on)
@@ -444,37 +430,11 @@ int open_in_home(const char *with, const char *target)
             say("open_in_home: fork for locachy-seat failed: %s", strerror(errno));
             return -1;
         }
-        struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = "/run/locachy/open/socket" };
-        char req[PATH_MAX + 128], reply[512];
-        int n;
-        if (prog && prog[0]) n = snprintf(req, sizeof req, "with %s %s", prog, target ? target : "");
-        else n = snprintf(req, sizeof req, "open %s", target ? target : "");
-        if (n < 0 || n >= (int)sizeof req) {
-            say("open_in_home: open request too long");
-            return -1;
-        }
-        int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
-            say("open_in_home: socket failed: %s", strerror(errno));
-            return -1;
-        }
-        if (connect(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-            send(fd, req, (size_t)n, MSG_NOSIGNAL) != n) {
-            say("open_in_home: cannot reach %s: %s", address.sun_path, strerror(errno));
-            close(fd);
-            return -1;
-        }
+        char why[512];
         /* The bar can wait for a choice, as with xdg-open. */
-        struct pollfd wait = { .fd = fd, .events = POLLIN };
-        ssize_t got = poll(&wait, 1, 5 * 60 * 1000) > 0 ? recv(fd, reply, sizeof reply - 1, 0) : -1;
-        close(fd);
-        if (got <= 0) {
-            say("open_in_home: no reply from %s", address.sun_path);
-            return -1;
-        }
-        reply[got] = '\0';
-        if (strcmp(reply, "ok") == 0 || strncmp(reply, "ok ", 3) == 0) return 0;
-        say("open_in_home: bar refused open: %s", reply);
+        if (base_open_request(BASE_OPEN_HOST_SOCKET, prog && *prog ? prog : NULL,
+                              target, 5 * 60 * 1000, why, sizeof why) == 0) return 0;
+        say("open_in_home: %s", why);
         return -1;
     }
     /* One unique request in the queue (open.c), never a shared slot that a

@@ -3,7 +3,7 @@
 
 import ctypes
 import errno
-import fcntl
+import gettext
 import hmac
 import ipaddress
 import json
@@ -21,6 +21,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import locachy_sys as lsys
 
 CLIENT = "/usr/local/lib/locachy/tailnet-ssh-client"
 SSHD = "/usr/bin/sshd"
@@ -60,6 +64,7 @@ RECEIVE_MAX_BODY = 4096
 RECEIVE_MAX_FAILURES = 5
 RECEIVE_CONN_TIMEOUT = 5.0
 PR_SET_NO_NEW_PRIVS = 38
+_ = gettext.gettext
 
 
 def log(message):
@@ -82,23 +87,13 @@ def valid_user(user):
 
 
 def read_rc(path=None):
-    # Imported where used: --authorized-keys (sshd's, as nobody) never needs it.
+    # One layered snapshot keeps address scope, port, and password policy coherent.
     import locachy_config
     values = locachy_config.read_rc(RC if path is None else Path(path))
-
-    listen = values.get("ssh_listen", "tailscale")
-    if listen not in ("tailscale", "lan"):
-        listen = "tailscale"
-
-    port = PORT
     raw_port = values.get("ssh_port", "")
-    if raw_port.isascii() and raw_port.isdecimal():
-        parsed = int(raw_port)
-        if 1 <= parsed <= 65535:
-            port = parsed
-
-    password_auth = values.get("ssh_password") == "1"
-    return listen, port, password_auth
+    port = int(raw_port) if raw_port.isascii() and raw_port.isdecimal() else PORT
+    return ("lan" if values.get("ssh_listen") == "lan" else "tailscale",
+            port if 1 <= port <= 65535 else PORT, values.get("ssh_password") == "1")
 
 
 def ensure_dirs():
@@ -116,6 +111,18 @@ def ensure_dirs():
             raise RuntimeError(f"unsafe SSH configuration directory: {directory}")
 
 
+def publish_host_key(*, replace):
+    # Generate on the installed node, in a private staging directory, and publish atomically.
+    with tempfile.TemporaryDirectory(prefix=".key-", dir=BASE) as staging:
+        private = Path(staging) / HOST_KEY.name
+        checked("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private), stdin=subprocess.DEVNULL)
+        if replace:
+            os.chmod(private, 0o600)
+        if not owned(private.lstat(), stat.S_ISREG, 0o177):
+            raise RuntimeError(f"ssh-keygen created an unsafe host key: {private}")
+        (os.replace if replace else os.link)(private, HOST_KEY)
+
+
 def ensure_host_key():
     ensure_dirs()
     try:
@@ -123,24 +130,15 @@ def ensure_host_key():
     except FileNotFoundError:
         if os.path.lexists(HOST_PUBLIC_KEY):
             raise RuntimeError(f"public key exists without its SSH host private key: {HOST_KEY}")
-        # Generate on the installed node, not at build time. Generate in a
-        # private staging directory and publish the private key atomically.
-        with tempfile.TemporaryDirectory(prefix=".key-", dir=BASE) as staging:
-            private = Path(staging) / HOST_KEY.name
-            checked("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private),
-                    stdin=subprocess.DEVNULL)
-            info = private.lstat()
-            if not owned(info, stat.S_ISREG, 0o177):
-                raise RuntimeError(f"ssh-keygen created an unsafe host key: {private}")
-            os.link(private, HOST_KEY)
-    if not owned(info, stat.S_ISREG, 0o177):
-        raise RuntimeError(f"unsafe SSH host key: {HOST_KEY}")
+        publish_host_key(replace=False)
+    else:
+        if not owned(info, stat.S_ISREG, 0o177):
+            raise RuntimeError(f"unsafe SSH host key: {HOST_KEY}")
 
 
 def _fingerprint_pubkey(pubkey_line):
-    proc = checked("ssh-keygen", "-l", "-E", "sha256", "-f", "-",
-                   input=pubkey_line + "\n", stdout=subprocess.PIPE,
-                   stderr=subprocess.PIPE, text=True)
+    proc = lsys.capture_command(("ssh-keygen", "-l", "-E", "sha256", "-f", "-"),
+                                input_data=pubkey_line + "\n", max_output=8192, timeout=5, text=True)
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if len(lines) != 1:
         raise ValueError("expected a single public key")
@@ -241,21 +239,20 @@ def _edit_user_keys(user, edit):
         pass  # not empty: kept
 
 
-def keys_list(user):
-    raw = _read_user_keys_raw(user)
-    if raw is None:
-        return []
-    entries = []
-    for raw_line in raw.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
+def key_lines_in(raw):
+    return (line for line in map(str.strip, raw.splitlines()) if line and not line.startswith("#"))
+
+
+def iter_pubkeys(raw):
+    for line in key_lines_in(raw or ""):
         try:
-            parsed = _parse_pubkey_line(stripped, allow_tab=True)
+            yield _parse_pubkey_line(line, allow_tab=True)
         except (ValueError, subprocess.SubprocessError):
             continue
-        entries.append(parsed)
-    return entries
+
+
+def keys_list(user):
+    return list(iter_pubkeys(_read_user_keys_raw(user)))
 
 
 def keys_add(user, raw_input):
@@ -301,23 +298,17 @@ def keys_add_file(user, file_path):
             raise ValueError(f"SSH public key path is not a regular file: {file_path}")
         if info.st_size > PENDING_MAX_BYTES:
             raise ValueError("SSH public key file is too large")
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(fd, min(8192, PENDING_MAX_BYTES + 1 - total))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > PENDING_MAX_BYTES:
-                raise ValueError("SSH public key file is too large")
-            chunks.append(chunk)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(PENDING_MAX_BYTES + 1)
+        if len(data) > PENDING_MAX_BYTES:
+            raise ValueError("SSH public key file is too large")
     finally:
         os.close(fd)
     try:
-        text = b"".join(chunks).decode("utf-8")
+        text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("SSH public key file is not valid UTF-8") from exc
-    key_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    key_lines = list(key_lines_in(text))
     if len(key_lines) != 1:
         raise ValueError("SSH public key file must contain exactly one public key")
     return keys_add(user, key_lines[0])
@@ -380,17 +371,9 @@ def _safe_read_user_file(home_dir, rel_parts, allowed_uids, max_bytes=PENDING_MA
                 or bool(info.st_mode & 0o002)
                 or info.st_size > max_bytes):
             return None
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(file_fd, min(8192, max_bytes + 1 - total))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return None
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        with os.fdopen(file_fd, "rb", closefd=False) as stream:
+            data = stream.read(max_bytes + 1)
+        return data.decode("utf-8", errors="replace") if len(data) <= max_bytes else None
     except OSError:
         return None
     finally:
@@ -417,14 +400,7 @@ def keys_pending(user):
     except (OSError, RuntimeError):
         pass
     pending = []
-    for raw_line in raw.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        try:
-            parsed = _parse_pubkey_line(stripped, allow_tab=True)
-        except (ValueError, subprocess.SubprocessError):
-            continue
+    for parsed in iter_pubkeys(raw):
         ident = (parsed["type"], parsed["body"])
         if ident in seen:
             continue
@@ -539,7 +515,14 @@ def _drop_worker_privileges():
         pass
 
 
-def _http_reply(conn, status, body):
+def _http_timeout(conn, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout(_("HTTP receive deadline expired"))
+    conn.settimeout(remaining)
+
+
+def _http_reply(conn, status, body, deadline):
     data = body.encode("utf-8")
     payload = (
         f"HTTP/1.1 {status}\r\n"
@@ -548,54 +531,48 @@ def _http_reply(conn, status, body):
         f"Connection: close\r\n\r\n"
     ).encode("ascii") + data
     try:
+        _http_timeout(conn, deadline)
         conn.sendall(payload)
     except OSError:
         pass
 
 
-def _read_http_request(conn, expected_path):
-    conn.settimeout(RECEIVE_CONN_TIMEOUT)
+def _read_http_request(conn, expected_path, deadline):
     buf = bytearray()
     header_end = -1
     while header_end < 0:
-        chunk = conn.recv(4096)
+        _http_timeout(conn, deadline)
+        chunk = conn.recv(min(4096, RECEIVE_MAX_HEADERS + 4 - len(buf)))
         if not chunk:
             return None, "400 Bad Request", "Incomplete HTTP request.\n"
         buf.extend(chunk)
         header_end = buf.find(b"\r\n\r\n")
-        if header_end < 0 and len(buf) > RECEIVE_MAX_HEADERS:
+        if header_end < 0 and len(buf) == RECEIVE_MAX_HEADERS + 4:
             return None, "431 Request Header Fields Too Large", "Request headers too large.\n"
-    if header_end > RECEIVE_MAX_HEADERS:
-        return None, "431 Request Header Fields Too Large", "Request headers too large.\n"
 
-    head_bytes = bytes(buf[:header_end])
-    body_buf = bytearray(buf[header_end + 4:])
-    try:
-        head_lines = head_bytes.decode("iso-8859-1").split("\r\n")
-    except UnicodeDecodeError:
-        return None, "400 Bad Request", "Invalid HTTP headers.\n"
-    if not head_lines:
-        return None, "400 Bad Request", "Empty HTTP request.\n"
-    req_parts = head_lines[0].split(" ")
-    if len(req_parts) != 3 or not req_parts[2].startswith("HTTP/1."):
+    request_line, *fields = buf[:header_end].decode("iso-8859-1").split("\r\n")
+    body_buf = buf[header_end + 4:]
+    req_parts = request_line.split(" ")
+    if len(req_parts) != 3 or req_parts[2] not in ("HTTP/1.0", "HTTP/1.1"):
         return None, "400 Bad Request", "Malformed HTTP request line.\n"
     method, target, _version = req_parts
     headers = {}
-    for line in head_lines[1:]:
-        if ":" not in line:
+    for line in fields:
+        name, sep, value = line.partition(":")
+        if (not sep or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value)):
             return None, "400 Bad Request", "Malformed HTTP header.\n"
-        name, value = line.split(":", 1)
-        lname = name.strip().lower()
-        val = value.strip()
+        lname = name.lower()
         if lname == "content-length" and lname in headers:
             return None, "400 Bad Request", "Duplicate Content-Length header.\n"
-        headers[lname] = val
+        # Any Transfer-Encoding (including repeated headers) is rejected below.
+        headers[lname] = value.strip(" \t")
 
     if method not in ("PUT", "POST"):
         return None, "405 Method Not Allowed", "Use PUT or POST.\n"
 
     req_path = target.split("?", 1)[0]
-    if not hmac.compare_digest(req_path, expected_path):
+    if not hmac.compare_digest(req_path.encode("iso-8859-1"), expected_path.encode("ascii")):
         return None, "403 Forbidden", "Invalid token.\n"
 
     if "transfer-encoding" in headers:
@@ -603,19 +580,18 @@ def _read_http_request(conn, expected_path):
     raw_len = headers.get("content-length")
     if raw_len is None or not (raw_len.isascii() and raw_len.isdecimal()):
         return None, "411 Length Required", "Content-Length header is required.\n"
-    content_length = int(raw_len)
-    if content_length > RECEIVE_MAX_BODY:
+    digits = raw_len.lstrip("0") or "0"
+    if len(digits) > len(str(RECEIVE_MAX_BODY)) or int(digits) > RECEIVE_MAX_BODY:
         return None, "413 Payload Too Large", "Public key payload exceeds 4096 bytes.\n"
 
-    expect = headers.get("expect", "").lower()
-    if "100-continue" in expect and len(body_buf) < content_length:
-        try:
-            conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
-        except OSError:
-            return None, None, None
+    content_length = int(digits)
+    if headers.get("expect", "").lower() == "100-continue" and len(body_buf) < content_length:
+        _http_timeout(conn, deadline)
+        conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
 
     while len(body_buf) < content_length:
-        chunk = conn.recv(min(4096, content_length - len(body_buf)))
+        _http_timeout(conn, deadline)
+        chunk = conn.recv(content_length - len(body_buf))
         if not chunk:
             return None, "400 Bad Request", "Incomplete request body.\n"
         body_buf.extend(chunk)
@@ -647,17 +623,17 @@ def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
                         continue
                     peer_ip = peer[0]
                     with conn:
+                        request_deadline = min(deadline, time.monotonic() + RECEIVE_CONN_TIMEOUT)
+                        # Every accepted connection consumes one try unless it
+                        # succeeds and exits. Never start another request on it.
+                        failures += 1
                         try:
-                            req, err_status, err_body = _read_http_request(conn, expected_path)
-                        except (socket.timeout, OSError):
-                            failures += 1
-                            if failures >= RECEIVE_MAX_FAILURES:
-                                return
-                            continue
+                            req, status, body = _read_http_request(conn, expected_path, request_deadline)
+                        except OSError:
+                            req = status = body = None
                         if req is None:
-                            if err_status:
-                                _http_reply(conn, err_status, err_body)
-                            failures += 1
+                            if status:
+                                _http_reply(conn, status, body, request_deadline)
                             if failures >= RECEIVE_MAX_FAILURES:
                                 return
                             continue
@@ -665,26 +641,22 @@ def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
                         try:
                             body_text = body_bytes.decode("utf-8")
                         except UnicodeDecodeError:
-                            _http_reply(conn, "400 Bad Request", "Invalid UTF-8 public key.\n")
-                            failures += 1
+                            _http_reply(conn, "400 Bad Request", "Invalid UTF-8 public key.\n", request_deadline)
                             if failures >= RECEIVE_MAX_FAILURES:
                                 return
                             continue
-                        msg = json.dumps({"peer_ip": peer_ip, "body": body_text}) + "\n"
                         try:
-                            to_parent.write(msg)
-                            to_parent.flush()
+                            print(json.dumps({"peer_ip": peer_ip, "body": body_text}), file=to_parent, flush=True)
+                            if not select.select([from_parent], [], [], max(0, deadline - time.monotonic()))[0]:
+                                return
                             reply_line = from_parent.readline()
                         except OSError:
                             return
                         if not reply_line:
                             return
                         reply = json.loads(reply_line)
-                        _http_reply(conn, reply["status"], reply["body"])
-                        if reply.get("accepted"):
-                            return
-                        failures += 1
-                        if failures >= RECEIVE_MAX_FAILURES:
+                        _http_reply(conn, reply["status"], reply["body"], deadline)
+                        if reply.get("accepted") or failures >= RECEIVE_MAX_FAILURES:
                             return
     finally:
         for sock in listeners:
@@ -695,7 +667,7 @@ def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
 
 
 def _parse_received_pubkey(raw_body):
-    lines = [line.strip() for line in raw_body.splitlines() if line.strip() and not line.strip().startswith("#")]
+    lines = list(key_lines_in(raw_body))
     if len(lines) != 1:
         raise ValueError("expected exactly one SSH public key")
     return _parse_pubkey_line(lines[0], allow_tab=True)
@@ -725,11 +697,9 @@ def tailnet_identity(peer_ip):
     if not os.access(TAILSCALE_CLI, os.X_OK):
         return "", ""
     try:
-        proc = subprocess.run([TAILSCALE_CLI, "whois", "--json", addr],
-                              capture_output=True, text=True, timeout=5)
+        proc = lsys.capture_command([TAILSCALE_CLI, "whois", "--json", addr], max_output=1024 * 1024,
+                                    deadline=time.monotonic() + 5, text=True)
     except (OSError, subprocess.SubprocessError):
-        return "", ""
-    if proc.returncode != 0:
         return "", ""
     try:
         data = json.loads(proc.stdout)
@@ -863,8 +833,7 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                             "status": "400 Bad Request",
                             "body": f"Invalid SSH public key: {exc}\n",
                         }
-                        to_child.write(json.dumps(reply) + "\n")
-                        to_child.flush()
+                        print(json.dumps(reply), file=to_child, flush=True)
                         continue
                     reply = {
                         "accepted": True,
@@ -872,8 +841,7 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                         "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n",
                     }
                     try:
-                        to_child.write(json.dumps(reply) + "\n")
-                        to_child.flush()
+                        print(json.dumps(reply), file=to_child, flush=True)
                     except OSError:
                         pass
                     # Wait briefly for the worker to flush its HTTP 200 reply before tearing down.
@@ -949,9 +917,8 @@ def host_key_fingerprint():
         return ""
     if not owned(info, stat.S_ISREG, 0o177):
         raise RuntimeError(f"unsafe SSH host key: {HOST_KEY}")
-    pub = checked("ssh-keygen", "-y", "-f", str(HOST_KEY),
-                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                  stderr=subprocess.PIPE, text=True).stdout.strip()
+    pub = lsys.capture_command(("ssh-keygen", "-y", "-f", HOST_KEY), max_output=8192,
+                               timeout=5, text=True).stdout.strip()
     return _fingerprint_pubkey(pub)
 
 
@@ -959,15 +926,7 @@ def host_key_regen(notify=True):
     ensure_dirs()
     if os.path.lexists(HOST_KEY) and not stat.S_ISREG(HOST_KEY.lstat().st_mode):
         raise RuntimeError(f"unsafe SSH host key path: {HOST_KEY}")
-    with tempfile.TemporaryDirectory(prefix=".key-", dir=BASE) as staging:
-        private = Path(staging) / HOST_KEY.name
-        checked("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(private),
-                stdin=subprocess.DEVNULL)
-        os.chmod(private, 0o600)
-        info = private.lstat()
-        if not owned(info, stat.S_ISREG, 0o177):
-            raise RuntimeError(f"ssh-keygen created an unsafe host key: {private}")
-        os.replace(private, HOST_KEY)
+    publish_host_key(replace=True)
     try:
         HOST_PUBLIC_KEY.unlink()
     except FileNotFoundError:
@@ -1037,46 +996,21 @@ def checked(*argv, **kwargs):
     return subprocess.run(argv, check=True, timeout=5, **kwargs)
 
 
-def iface_driver(ifname):
-    drv = Path(f"/sys/class/net/{ifname}/device/driver")
-    try:
-        return os.path.basename(os.path.realpath(drv)) if drv.exists() else ""
-    except OSError:
-        return ""
-
-
 def addresses(listen_mode="tailscale"):
-    # Dump all links so a normal missing device is not confused with an ip
-    # failure. Do not infer our addresses from the host routing table or DNS.
-    links = json.loads(checked("ip", "-j", "address", "show", stdout=subprocess.PIPE).stdout)
+    from locachy_network import interface_addresses
+
     result = set()
-    for link in links:
-        ifname = link.get("ifname", "")
-        if not ifname or IFNAME_RE.fullmatch(ifname) is None or "UP" not in link.get("flags", ()):
+    prefix = () if listen_mode == "lan" else (DEVICE,)
+    for entry in interface_addresses(prefix=prefix):
+        if "UP" not in entry.link_flags or entry.scope != "global" or entry.flags & {"tentative", "dadfailed"}:
             continue
-        is_tailscale = ifname == DEVICE
-        if not is_tailscale:
-            if listen_mode != "lan":
-                continue
-            if ifname in EXCLUDED_LAN_IFACES or iface_driver(ifname) == "thunderbolt-net":
-                continue
-        for info in link.get("addr_info", ()):
-            if info.get("scope") != "global" or any(
-                info.get(flag) or flag in info.get("flags", ())
-                for flag in ("tentative", "dadfailed")
-            ):
-                continue
-            try:
-                addr = ipaddress.ip_address(info["local"])
-            except (KeyError, ValueError):
-                continue
-            if is_tailscale:
-                if any(addr in prefix for prefix in TAILNET_RANGES):
-                    result.add((ifname, addr))
-            else:
-                if (not addr.is_loopback and not addr.is_multicast
-                        and not addr.is_link_local and not addr.is_unspecified):
-                    result.add((ifname, addr))
+        ifname, addr = entry.ifname, entry.address
+        if ifname == DEVICE:
+            if any(addr in network for network in TAILNET_RANGES):
+                result.add((ifname, addr))
+        elif (listen_mode == "lan" and ifname not in EXCLUDED_LAN_IFACES and entry.driver != "thunderbolt-net"
+              and not (addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_unspecified)):
+            result.add((ifname, addr))
     return tuple(sorted(result, key=lambda item: (item[0], item[1].version, int(item[1]))))
 
 
@@ -1169,11 +1103,8 @@ def drain(server):
     (GROUP / "cgroup.kill").write_text("1\n")
     if server is not None:
         server.wait(timeout=5)
-    deadline = time.monotonic() + 5
-    while "populated 0" not in (GROUP / "cgroup.events").read_text().splitlines():
-        if time.monotonic() >= deadline:
-            raise RuntimeError("SSH cgroup did not drain; keeping its firewall in place")
-        time.sleep(0.05)
+    if not lsys.cgroup_wait_empty(GROUP, deadline=time.monotonic() + 5, missing="error"):
+        raise RuntimeError("SSH cgroup did not drain; keeping its firewall in place")
 
 
 def attach():
@@ -1204,32 +1135,21 @@ def _write_pidfile():
 
 def write_ssh_config(text, target=None):
     """Stage sshd_config in the same directory, validate with sshd -t, then replace atomically."""
-    dest = CONFIG if target is None else Path(target)
-    fd, tmp_name = tempfile.mkstemp(prefix=".sshd_config.", dir=dest.parent)
-    try:
+    import locachy_config
+
+    def validate(fd):
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as out:
-                fd = -1
-                out.write(text.encode("utf-8"))
-                out.flush()
-                os.fsync(out.fileno())
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        try:
-            checked(SSHD, "-t", "-f", tmp_name, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            # OpenSSH may close inherited descriptors at startup. The parent
+            # keeps this read-only descriptor pinned while sshd opens it.
+            lsys.capture_command((SSHD, "-t", "-f", f"/proc/{os.getpid()}/fd/{fd}"),
+                                 max_output=8192, timeout=5, text=True)
         except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or exc.stdout or "").strip()
-            raise RuntimeError(f"sshd config validation failed: {detail or exc}") from exc
-        os.replace(tmp_name, dest)
-        tmp_name = None
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+            raise RuntimeError(_("sshd config validation failed: {detail}").format(
+                detail=lsys.command_detail(exc))) from exc
+
+    dest = CONFIG if target is None else Path(target).absolute()
+    locachy_config.transaction(dest, lambda _old: text.encode("utf-8"), mode=0o600,
+                               preserve_mode=False, validate_staged=validate)
 
 
 def serve():
@@ -1243,11 +1163,12 @@ def serve():
     RUN.mkdir(mode=0o700, exist_ok=True)
     if not owned(RUN.lstat(), stat.S_ISDIR, 0o077):
         raise RuntimeError(f"unsafe runtime directory: {RUN}")
-    with (RUN / "lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("another SSH supervisor already holds the service lock") from None
+    try:
+        lock = lsys.flock_at(None, RUN / "lock", lsys.LockSpec(owners=frozenset({0}), forbidden_mode=0o7022),
+                             deadline=time.monotonic())
+    except BlockingIOError:
+        raise RuntimeError("another SSH supervisor already holds the service lock") from None
+    with lock:
         supervise(net_id, resolv_id)
 
 
@@ -1283,7 +1204,8 @@ def supervise(net_id, resolv_id):
                     last_host_key_id = identity(HOST_KEY)
                     desired = (current_bound, port, password_auth, last_host_key_id)
                     if desired != active:
-                        if current_bound and not stopping:
+                        start_listener = current_bound and not stopping
+                        if start_listener:
                             ensure_host_key()
                             last_host_key_id = identity(HOST_KEY)
                             desired = (current_bound, port, password_auth, last_host_key_id)
@@ -1295,25 +1217,19 @@ def supervise(net_id, resolv_id):
                                     raise
                                 if sync_fw and active is not None:
                                     firewall(active[0], active[1])
-                                pending = False
-                                sync_fw = False
+                                pending = sync_fw = False
                                 continue
-                            if server is not None:
-                                drain(server)
-                                os.close(pidfd)
-                                pidfd = server = None
-                            firewall(current_bound, port)
-                            active = desired
+                        if server is not None:
+                            drain(server)
+                            os.close(pidfd)
+                            pidfd = server = None
+                        firewall(current_bound, port)
+                        active = desired
+                        if start_listener:
                             server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)),
                                                       preexec_fn=attach)
                             pidfd = os.pidfd_open(server.pid)
                         else:
-                            if server is not None:
-                                drain(server)
-                                os.close(pidfd)
-                                pidfd = server = None
-                            firewall(current_bound, port)
-                            active = desired
                             CONFIG.unlink(missing_ok=True)
                     elif sync_fw:
                         firewall(current_bound, port)
@@ -1380,12 +1296,8 @@ def _need_netns_reexec():
     return net_id != identity(Path("/proc/self/ns/net"))
 
 
-def _parse_receive_args(argv):
-    if len(argv) < 2 or argv[0] != "--receive-key":
-        raise ValueError("usage: --receive-key USER [--timeout SECS]")
-    user = argv[1]
+def receive_command(user, *rest):
     timeout = RECEIVE_DEFAULT_TIMEOUT
-    rest = argv[2:]
     if len(rest) == 2 and rest[0] == "--timeout":
         if not (rest[1].isascii() and rest[1].isdecimal()):
             raise ValueError(f"invalid receive timeout: {rest[1]!r}")
@@ -1396,65 +1308,38 @@ def _parse_receive_args(argv):
         raise ValueError(f"invalid SSH user: {user!r}")
     if not 1 <= timeout <= RECEIVE_MAX_TIMEOUT:
         raise ValueError(f"invalid receive timeout: {timeout!r}")
-    return user, timeout
+    if _need_netns_reexec():
+        exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else CLIENT
+        os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", exe, "--receive-key",
+                              user, "--timeout", str(timeout)))
+    return receive_key(user, timeout=timeout)
 
 
-def main(argv):
-    if len(argv) == 3 and argv[0] == "--authorized-keys":
-        authorized_keys(argv[1], argv[2])
-        return 0
-    if len(argv) == 2 and argv[0] == "--keys-list":
-        for idx, entry in enumerate(keys_list(argv[1]), start=1):
-            print(f"{idx}\t{entry['type']}\t{entry['fingerprint']}\t{entry['comment']}")
-        return 0
-    if len(argv) == 2 and argv[0] == "--keys-pending":
-        for idx, entry in enumerate(keys_pending(argv[1]), start=1):
-            print(f"{idx}\t{entry['type']}\t{entry['fingerprint']}\t{entry['comment']}\t{entry['line']}")
-        return 0
-    if len(argv) == 1 and argv[0] == "--host-key-fingerprint":
-        fp = host_key_fingerprint()
-        if fp:
-            print(fp)
-        return 0
-    if os.geteuid() != 0 and not (
-        os.environ.get("LOCACHY_SSH_NO_NETNS") == "1"
-        and os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip()
-    ):
-        raise RuntimeError("this operation requires root privileges")
-    os.umask(0o077)
-    if len(argv) >= 2 and argv[0] == "--receive-key":
-        user, timeout = _parse_receive_args(argv)
-        if _need_netns_reexec():
-            exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else CLIENT
-            os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", exe, "--receive-key",
-                                  user, "--timeout", str(timeout)))
-        return receive_key(user, timeout=timeout)
-    if os.geteuid() != 0:
-        raise RuntimeError("this operation requires root privileges")
-    if len(argv) in (2, 3) and argv[0] == "--keys-add":
-        if len(argv) == 3:
-            fp = keys_add_file(argv[1], argv[2])
-        else:
-            raw_key = sys.stdin.read(65537)
-            if len(raw_key) > 65536:
-                raise ValueError("SSH public key input is too large")
-            fp = keys_add(argv[1], raw_key)
-        print(fp)
-        return 0
-    if len(argv) == 3 and argv[0] == "--keys-remove":
-        if not (argv[2].isascii() and argv[2].isdecimal()):
-            raise ValueError(f"invalid SSH key index: {argv[2]!r}")
-        keys_remove(argv[1], int(argv[2]))
-        return 0
-    if len(argv) == 1 and argv[0] == "--host-key-regen":
-        print(host_key_regen())
-        return 0
-    if len(argv) == 1 and argv[0] == "--reload":
-        signal_reload()
-        return 0
-    if argv not in ([], ["--serve"]):
-        raise RuntimeError("run as root from process 1's service_tailnet_ssh")
-    if not argv:
+def print_keys(user, *, pending=False):
+    entries = keys_pending(user) if pending else keys_list(user)
+    columns = ("type", "fingerprint", "comment", "line") if pending else ("type", "fingerprint", "comment")
+    for idx, entry in enumerate(entries, start=1):
+        print(idx, *(entry[key] for key in columns), sep="\t")
+
+
+def print_added_key(user, path=None):
+    if path is not None:
+        print(keys_add_file(user, path))
+    else:
+        raw_key = sys.stdin.read(PENDING_MAX_BYTES + 1)
+        if len(raw_key) > PENDING_MAX_BYTES:
+            raise ValueError("SSH public key input is too large")
+        print(keys_add(user, raw_key))
+
+
+def remove_key(user, index):
+    if not (index.isascii() and index.isdecimal()):
+        raise ValueError(f"invalid SSH key index: {index!r}")
+    keys_remove(user, int(index))
+
+
+def serve_command(*, enter_namespace=False):
+    if enter_namespace:
         # Do not start anything on the host while the network service is late.
         while not NS.exists() or not RESOLVER.is_file():
             time.sleep(1)
@@ -1467,12 +1352,48 @@ def main(argv):
         signal.signal(sig, stop)
     signal.signal(signal.SIGHUP, reload_handler)
     serve()
+
+
+# Preserve positional switches and verbatim operands, including leading dashes.
+# Malformed commands go through the same privilege gate as unknown commands.
+COMMANDS = {
+    "--authorized-keys": ((2,), "read", authorized_keys),
+    "--keys-list": ((1,), "read", print_keys),
+    "--keys-pending": ((1,), "read", lambda user: print_keys(user, pending=True)),
+    "--host-key-fingerprint": ((0,), "read", lambda: (fp := host_key_fingerprint()) and print(fp)),
+    "--receive-key": (range(1, sys.maxsize), "receive", receive_command),
+    "--keys-add": ((1, 2), "root", print_added_key),
+    "--keys-remove": ((2,), "root", remove_key),
+    "--host-key-regen": ((0,), "root", lambda: print(host_key_regen())),
+    "--reload": ((0,), "root", signal_reload),
+    "--serve": ((0,), "root", serve_command),
+    None: ((0,), "root", lambda: serve_command(enter_namespace=True)),
+}
+
+
+def main(argv):
+    command = argv[0] if argv else None
+    args = argv[1:]
+    arity, access, handler = COMMANDS.get(command, ((), "root", None))
+    matched = len(args) in arity
+    if matched and access == "read":
+        handler(*args)
+        return 0
+    root = os.geteuid() == 0
+    receive_override = (os.environ.get("LOCACHY_SSH_NO_NETNS") == "1"
+                        and os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip())
+    if not root and not receive_override:
+        raise RuntimeError("this operation requires root privileges")
+    os.umask(0o077)
+    if matched and access == "receive":
+        return handler(*args)
+    if not root:
+        raise RuntimeError("this operation requires root privileges")
+    if not matched:
+        raise RuntimeError("run as root from process 1's service_tailnet_ssh")
+    handler(*args)
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        log(exc)
-        sys.exit(1)
+    sys.exit(lsys.run_cli("tailnet-ssh-client", main, sys.argv[1:]))

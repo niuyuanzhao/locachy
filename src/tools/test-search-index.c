@@ -16,6 +16,7 @@
 #endif
 
 #include "search-index.h"
+#include "file-io.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -181,9 +182,9 @@ static void test_dirs_moves_and_subtrees(void)
     CHECK(f_count == 2 && d_count == 2);
 
     char joined[64];
-    CHECK(search_join_path("/home/alice", "notes.md", joined, sizeof joined) == 0);
+    CHECK(base_path_join(joined, sizeof joined, "/home/alice", "notes.md") == 0);
     CHECK(strcmp(joined, "/home/alice/notes.md") == 0);
-    CHECK(search_join_path("/", "notes.md", joined, sizeof joined) == 0);
+    CHECK(base_path_join(joined, sizeof joined, "/", "notes.md") == 0);
     CHECK(strcmp(joined, "/notes.md") == 0);
 
     char path[SEARCH_PATH_MAX];

@@ -198,13 +198,13 @@ static void test_live_actions(void)
     CHECK(state.ndocuments == 2 && state.documents[0].modified);
     edit_session_free(&state);
     /* The real editor's Sessions menu (Kate's: after Tools) exposes this menu. */
-    struct editor_item file_actions[EDITOR_ITEMS];
+    const struct ui_command_set *menu = editor_menu_set(MENU_SESSIONS);
     CHECK(strcmp(editor_menu_title(MENU_SESSIONS), "Sessions") == 0 && MENU_SESSIONS == EDITOR_MENUS - 1);
-    int actions = editor_items(MENU_SESSIONS, file_actions), session_action = 0;
-    for (int i = 0; i < actions; i++) if (file_actions[i].action == EA_SESSION_MANAGE) session_action = 1;
+    int session_action = 0;
+    for (size_t i = 0; i < menu->count; i++) if (menu->commands[i].id == EA_SESSION_MANAGE) session_action = 1;
     CHECK(session_action);
     choose(2);
-    editor_action(EA_SESSION_MANAGE);
+    editor_dispatch(EA_SESSION_MANAGE, active, 0);
     /* Explicit Save action and periodic view-only checkpoint. */
     choose(2);
     session_menu();
@@ -221,15 +221,21 @@ static void test_live_actions(void)
     answer("d");
     session_menu();
     CHECK(edit_session_load("alpha", &state) == ENOENT);
-    /* Ctrl+Q asks when a document has unsaved changes, even with a session:
-     * Cancel stays open; Discard drops the discarded edits and records a clean
-     * exit so the next startup does not ask to recover them. */
+    /* Both quit routes ask with an active session. Discard records a clean
+     * exit so the next startup does not recover the discarded edits. */
     push(27, 0, NULL);
     key('q', KEYS_CTRL);
-    CHECK(!quitting);
+    CHECK(!quitting && qhead == qtail);
+    push(K_UP, 0, NULL); /* File > Quit */
+    push('\n', 0, NULL);
+    push(27, 0, NULL);
+    key('f', KEYS_ALT);
+    CHECK(!quitting && qhead == qtail);
+    push(K_UP, 0, NULL);
+    push('\n', 0, NULL);
     answer("d");
-    key('q', KEYS_CTRL);
-    CHECK(quitting);
+    key('f', KEYS_ALT);
+    CHECK(quitting && qhead == qtail);
     read_saved("beta", &state, 0);
     CHECK(state.ndocuments == 0 && state.spaces[0].ntabs == 0);
     edit_session_free(&state);

@@ -13,6 +13,7 @@
 #include "i18n-stub.h"
 #undef main
 #include <assert.h>
+#include <png.h>
 
 /* The screen: 1024 by 768 pixels, cells of 8 by 16 from 8 pixels down. */
 #define SW 1024
@@ -221,9 +222,9 @@ int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
 {
     static double deadline;
     int rendering = fly.busy && fly.job.kind == J_RENDER;
-    if (was_rendering && !rendering && t_reply < 0 && t_handled >= 0) t_reply = now();
+    if (was_rendering && !rendering && t_reply < 0 && t_handled >= 0) t_reply = base_monotonic();
     was_rendering = rendering;
-    if (t_key > 0 && t_handled < 0) t_handled = now();
+    if (t_key > 0 && t_handled < 0) t_handled = base_monotonic();
     if (at_step >= nsteps) {
         /* A question left open (unsaved changes) would ask for ever. */
         static int quits;
@@ -241,8 +242,8 @@ int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
             deadline = 0;
             return 0;
         }
-        if (!deadline) deadline = now() + 30;
-        assert(now() < deadline); /* stuck */
+        if (!deadline) deadline = base_monotonic() + 30;
+        assert(base_monotonic() < deadline); /* stuck */
         int ms = timeout_ms < 0 || timeout_ms > 50 ? 50 : timeout_ms;
         poll_extra(extra, count, ms);
         return 0;
@@ -254,7 +255,7 @@ int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
     case S_KEY:
         return s->key;
     case S_TIMED_KEY:
-        t_key = now();
+        t_key = base_monotonic();
         return s->key;
     case S_POINTER:
         last_event = s->e;
@@ -681,10 +682,21 @@ static void restored(void)
     printf("PASS reopened: page 2 at 100%% again, from the state file\n");
 }
 
-static void exported(void)
+static void queue_exports(void)
+{
+    int queued = nqueue;
+    assert(prompt.kind == P_EXPORT);
+    key_prompt('\n', 0); /* default sample.txt */
+    export_text();
+    snprintf(prompt.in.text, sizeof prompt.in.text, "second.txt");
+    key_prompt('\n', 0);
+    assert(nqueue == queued + 2);
+}
+
+static void exported_file(const char *name)
 {
     char path[PATH_MAX + 128], buf[4096];
-    snprintf(path, sizeof path, "%s/sample.txt", out_dir);
+    snprintf(path, sizeof path, "%s/%s", out_dir, name);
     struct stat st;
     assert(stat(path, &st) == 0 && st.st_uid == VIEW_USER);
     FILE *f = fopen(path, "r");
@@ -694,6 +706,12 @@ static void exported(void)
     buf[n] = '\0';
     assert(strstr(buf, "Hello LOCachy viewer") && strstr(buf, "Second page marker") && !strchr(buf, '\f'));
     printf("PASS export as plain text: %s, uid %d, both pages' text\n", path, (int)st.st_uid);
+}
+
+static void exported(void)
+{
+    exported_file("sample.txt");
+    exported_file("second.txt");
 }
 
 static void listed_embedded(void)
@@ -812,9 +830,8 @@ static void thumbnails_drawn(void)
     int n = 0;
     for (int y = ay; y < SH; y++)
         for (int x = 0; x < side_cols * CW; x++) n += red(pic[y][x]);
-    int w, h;
-    double z;
-    thumb_size(0, &w, &h, &z);
+    struct preview p = preview_spec(J_THUMB, 0);
+    double z = preview_size(&p, 0).zoom;
     assert(n > 0 && abs(n - (int)lround(100 * z) * (int)lround(100 * z)) < 30 * (int)lround(100 * z));
     assert(pix_find(1, 0, v.rotate, (float)z, -1, -1) >= 0 && (on_screen("Thumbnails") || on_screen("Thumbs")));
     press_id(HIT_THUMB + 1);
@@ -972,7 +989,7 @@ static void pointer_focus_splitter(void)
     e.button = BTN_LEFT; e.pressed = 0; pointer(&e);
     struct saved persisted;
     settings.sidebar = 0; settings.side_width = 90;
-    state_load(NULL, &persisted);
+    state_load(NULL, &persisted, 0);
     assert(settings.sidebar && settings.side_width == 600);
     geometry(); layout();
     printf("PASS pointer document focus and live sidebar splitter dispatch, logical 90..600 bounds\n");
@@ -1081,7 +1098,7 @@ static void parity_selection_found(void)
     sidebar(0);
     state_save();
     settings.trim_margins = 0; settings.sidebar = 1; settings.side_width = 90;
-    state_load(NULL, &test);
+    state_load(NULL, &test, 0);
     assert(settings.trim_margins && !settings.sidebar && settings.side_width == 377);
     do_action(A_TRIM_MARGINS);
     sidebar(1);
@@ -1115,12 +1132,12 @@ static void parity_crop_link(void)
 static void parity_find_utf8(void)
 {
     find_bar(1);
-    find_insert("A中文B", strlen("A中文B"));
+    find_insert("A中文B");
     key_find(K_LEFT, 0);
     key_find('\b', 0);
     assert(!strcmp(find.in.text, "A中B"));
     key_find(K_BOL, 0); key_find(K_RIGHT, 0);
-    find_insert("文", strlen("文"));
+    find_insert("文");
     assert(!strcmp(find.in.text, "A文中B"));
     key_find(1, KEYS_CTRL); key_find(3, KEYS_CTRL);
     assert(!strcmp(clip[0], "A文中B"));
@@ -1129,16 +1146,16 @@ static void parity_find_utf8(void)
     key_find(K_BOL, 0); key_find(K_DEL, 0); assert(!strcmp(find.in.text, "文中B"));
     key_find(K_RIGHT, KEYS_SHIFT); key_find(3, KEYS_CTRL); assert(!strcmp(clip[0], "文"));
     draw();
-    struct pointer_event e = { .x = find.in.col * CW + 1, .y = TOP + (ROWS - 1) * CH + 1,
-        .col = find.in.col, .row = ROWS - 1, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
+    struct pointer_event e = { .x = find.in.edit.area.col * CW + 1, .y = TOP + (ROWS - 1) * CH + 1,
+        .col = find.in.edit.area.col, .row = ROWS - 1, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     pointer(&e);
     e.col += 2; e.x += 2 * CW; e.button = 0; pointer(&e);
     e.button = BTN_LEFT; e.pressed = 0; pointer(&e);
-    assert(ui.focus == FOCUS_FIND && find.in.cursor > find.in.mark);
+    assert(ui.focus == FOCUS_FIND && find.in.edit.caret > find.in.edit.anchor);
     key_find(3, KEYS_CTRL); assert(!strcmp(clip[0], "文中"));
     e.pressed = 1; e.clicks = 2; pointer(&e);
     e.pressed = 0; pointer(&e);
-    assert(find.in.replace && !ptr.find_drag && find.in.mark == 0 && find.in.cursor == strlen(find.in.text));
+    assert(!find.in.edit.dragging && find.in.edit.anchor == 0 && find.in.edit.caret == strlen(find.in.text));
     find_bar(0);
     printf("PASS find UTF-8 insertion cursor, codepoint backspace/delete, selection, clipboard cut/copy/paste\n");
 }
@@ -1458,6 +1475,20 @@ static void forms_radio_clicked(void)
 {
     assert(!strcmp(field_named("radio", 1, NULL)->value, "One"));
     printf("PASS forms: radio buttons chosen by Space and by a click, one of the group at a time\n");
+}
+
+static void forms_combo_cut(void)
+{
+    int page, index;
+    const struct view_field *f = focused_field(&page, &index);
+    assert(f && !strcmp(f->name, "combo") && f->options == 3 && !strcmp(f->value, "a"));
+    struct view_option *next = &doc.page[page].option[f->first_option + 1];
+    assert(!strcmp(next->label, "Beta") && !strcmp(next->value, "b"));
+    int queued = nqueue;
+    next->truncated = 1;
+    assert(field_key(K_DOWN, 0) && nqueue == queued);
+    next->truncated = 0;
+    puts("PASS forms: keyboard choice does not submit a truncated option");
 }
 
 static void forms_combo_down(void)
@@ -1883,8 +1914,8 @@ static void zoomed_rect(void)
     double side = fmin(aw, ah); /* the rectangle's longer way fills the area */
     if (fabs(100 * doc.item[0].zoom - side) >= 0.05 * side) printf("zoomed: item zoom %.3f aw %d ah %d\n", doc.item[0].zoom, aw, ah);
     assert(fabs(100 * doc.item[0].zoom - side) < 0.05 * side);
-    int sx = clampi((int)(zoom_nx * doc.full_w) - aw / 2, 0, doc.full_w - aw > 0 ? doc.full_w - aw : 0);
-    int sy = clampi((int)(zoom_ny * doc.full_h) - ah / 2, 0, doc.full_h - ah > 0 ? doc.full_h - ah : 0);
+    int sx = base_clamp((int)(zoom_nx * doc.full_w) - aw / 2, 0, doc.full_w - aw > 0 ? doc.full_w - aw : 0);
+    int sy = base_clamp((int)(zoom_ny * doc.full_h) - ah / 2, 0, doc.full_h - ah > 0 ? doc.full_h - ah : 0);
     int n = 0;
     for (int y = ay; y < ay + ah; y += 4) for (int x = ax; x < ax + aw; x += 4) n += red(pic[y][x]);
     if (abs(v.sx - sx) > 1 || abs(v.sy - sy) > 1) printf("zoom centre: sx %d want %d, sy %d want %d (X %d Y %d)\n", v.sx, sx, v.sy, sy, X, Y);
@@ -1935,40 +1966,24 @@ static void area_image_refused(void)
     printf("PASS Area Selection: Copy to Clipboard of the image: refused and shown (the clipboard carries text only)\n");
 }
 
-/* The saved PNG: its size and, decoded (stored blocks), a red middle. */
+/* Decode the saved PNG independently of the writer's filtering and compression. */
 static void area_image_saved(void)
 {
     char path[PATH_MAX + 64];
     snprintf(path, sizeof path, "%s/selection.png", out_dir);
     struct stat st;
     assert(stat(path, &st) == 0 && st.st_uid == VIEW_USER && strstr(ui.toast, "saved to PNG file"));
-    FILE *f = fopen(path, "rb");
-    assert(f);
-    unsigned char *png = malloc((size_t)st.st_size);
-    assert(png && fread(png, 1, (size_t)st.st_size, f) == (size_t)st.st_size);
-    fclose(f);
-    assert(!memcmp(png, "\x89PNG\r\n\x1a\n", 8) && !memcmp(png + 12, "IHDR", 4));
-    int w = png[16] << 24 | png[17] << 16 | png[18] << 8 | png[19], h = png[20] << 24 | png[21] << 16 | png[22] << 8 | png[23];
-    assert(w == capture.w && h == capture.h && w > 50 && h > 50);
-    size_t idat = 33;
-    assert(!memcmp(png + idat + 4, "IDAT", 4));
-    size_t len = (size_t)png[idat] << 24 | (size_t)png[idat + 1] << 16 | (size_t)png[idat + 2] << 8 | png[idat + 3];
-    const unsigned char *z = png + idat + 8 + 2;
-    size_t row = 1 + 3 * (size_t)w, raw = row * (size_t)h, got = 0;
-    unsigned char *pix = malloc(raw);
-    assert(pix);
-    while (got < raw) {
-        size_t n = z[1] | (size_t)z[2] << 8;
-        assert((z[0] & 6) == 0 && (unsigned)(z[3] | z[4] << 8) == (~n & 0xFFFF));
-        memcpy(pix + got, z + 5, n);
-        got += n;
-        z += 5 + n;
-    }
-    assert(z + 4 == png + idat + 8 + len);
-    const unsigned char *mid = pix + (size_t)(h / 2) * row + 1 + 3 * (size_t)(w / 2), *corner = pix + 1;
-    assert(mid[0] > 0xC0 && mid[1] < 0x50 && mid[2] < 0x50 && corner[0] == 0xFF && corner[1] == 0xFF);
+    png_image png = { .version = PNG_IMAGE_VERSION };
+    assert(png_image_begin_read_from_file(&png, path));
+    assert(png.width == (unsigned)capture.w && png.height == (unsigned)capture.h && png.width > 50 && png.height > 50);
+    int w = (int)png.width, h = (int)png.height;
+    png.format = PNG_FORMAT_RGB;
+    unsigned char *pix = malloc(PNG_IMAGE_SIZE(png));
+    assert(pix && png_image_finish_read(&png, NULL, pix, 0, NULL));
+    const unsigned char *mid = pix + 3 * ((size_t)(h / 2) * (size_t)w + (size_t)(w / 2));
+    assert(mid[0] > 0xC0 && mid[1] < 0x50 && mid[2] < 0x50 && pix[0] == 0xFF && pix[1] == 0xFF);
+    png_image_free(&png);
     free(pix);
-    free(png);
     printf("PASS Area Selection: Save to File: %s, %dx%d PNG as uid %d, the square red in it\n", path, w, h, (int)st.st_uid);
 }
 
@@ -2047,27 +2062,29 @@ static void magnifier_gone(void)
 /* The presentation's page: page i's point on the screen. */
 static void pres_spot(double x, double y, int *X, int *Y)
 {
-    int w, h, x0, y0;
-    double z = pres_zoom(pres.page, &w, &h, &x0, &y0), ix, iy;
-    vl_point_to_item(v.rotate, doc.pw[pres.page], doc.ph[pres.page], z, x, y, &ix, &iy);
-    *X = x0 + (int)ix;
-    *Y = y0 + (int)iy;
+    struct preview p = preview_spec(J_SLIDE, 1);
+    struct vl_item it = pres_item(&p, pres.page);
+    double ix, iy;
+    vl_point_to_item(v.rotate, doc.pw[pres.page], doc.ph[pres.page], it.zoom, x, y, &ix, &iy);
+    *X = it.x + (int)ix;
+    *Y = it.y + (int)iy;
 }
 
 static int slide_drawn(void)
 {
-    int w, h, x0, y0;
-    float z = (float)pres_zoom(pres.page, &w, &h, &x0, &y0);
+    struct preview p = preview_spec(J_SLIDE, 1);
+    float z = (float)preview_size(&p, pres.page).zoom;
     return pres.on && pix_find(2, pres.page, v.rotate, z, -1, -1) >= 0 && !fly.busy && !nqueue;
 }
 
 static void pres_first(void)
 {
-    int X, Y, w, h, x0, y0;
-    pres_zoom(0, &w, &h, &x0, &y0);
+    int X, Y;
+    struct preview p = preview_spec(J_SLIDE, 1);
+    struct vl_item it = pres_item(&p, 0);
     pres_spot(450, 142, &X, &Y);
-    assert(pres.on && pres.page == 0 && red(pic[Y][X]) && pic[2][2] == 0 && pic[y0 + 5][x0 + 5] == PAPER);
-    assert(h == SH && w == (int)(612 * (SH / 792.0) + .5) && x0 == (SW - w) / 2); /* fit to the screen */
+    assert(pres.on && pres.page == 0 && red(pic[Y][X]) && pic[2][2] == 0 && pic[it.y + 5][it.x + 5] == PAPER);
+    assert(it.h == SH && it.w == (int)(612 * (SH / 792.0) + .5) && it.x == (SW - it.w) / 2); /* fit to the screen */
     int side = SW / 16, ox = SW - side - 4, oy = 4;
     assert(pic[oy + side / 2][ox + side / 2] == 0 && pic[oy + side / 8][ox + side / 2] == SELECTED && on_screen("1"));
     printf("PASS presentation (Ctrl+Shift+P): page 1 fit to the whole screen on black, the page indicator lit in the top right\n");
@@ -2076,10 +2093,10 @@ static void pres_first(void)
 static void pres_window(void)
 {
     window_top = TOP + CH;
-    int w, h, x, y;
-    pres_zoom(0, &w, &h, &x, &y);
-    assert(y == window_top && h == SH - window_top);
-    pres.overlay_until = now() + 2.5;
+    struct preview p = preview_spec(J_SLIDE, 1);
+    struct vl_item it = pres_item(&p, 0);
+    assert(it.y == window_top && it.h == SH - window_top);
+    pres.overlay_until = base_monotonic() + 2.5;
     draw();
     int ox = SW - pres_side() / 2 - 4;
     assert(!pres_in_overlay(ox, window_top + 3) && pres_in_overlay(ox, window_top + 4));
@@ -2274,7 +2291,7 @@ static void colors_saved(void)
     struct saved s;
     settings.render_mode = 0;
     settings.paper = 0;
-    state_load(NULL, &s);
+    state_load(NULL, &s, 0);
     assert(settings.render_mode == CM_PAPER && settings.paper == 0xF0E0C0);
     color_mode(-1);
 }
@@ -2284,7 +2301,7 @@ static void colors_saved(void)
  * documents' places are there at the end. */
 static void state_two_writers(void)
 {
-    static const char other[] = "/nonexistent/other-window.pdf";
+    static const char other[] = "/nonexistent/other\twindow.pdf";
     char mine[PATH_MAX + 2];
     snprintf(mine, sizeof mine, "\t%s\n", doc.path);
     pid_t pid = fork();
@@ -2298,8 +2315,13 @@ static void state_two_writers(void)
     int status = 0;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     char *stored = state_read();
-    assert(stored && strstr(stored, "\t/nonexistent/other-window.pdf\n") && strstr(stored, mine));
+    assert(stored && strstr(stored, "\t/nonexistent/other\twindow.pdf\n") && strstr(stored, mine));
     free(stored);
+    struct saved place;
+    state_load(other, &place, 0);
+    assert(place.found);
+    struct stat st;
+    assert(stat(state_file, &st) == 0 && (st.st_mode & 0777) == 0600);
     printf("PASS two windows saving the state file at once: both documents' places kept (locked, atomic)\n");
 }
 
@@ -2417,7 +2439,8 @@ static void tab_a_history(void)
 /* Prompts: the find bar's editor (UTF-8, selection, clipboard, pointer). */
 static void prompt_rename(void)
 {
-    assert(prompt.kind == P_BOOKMARK && !strcmp(prompt.in.text, "Page 1") && prompt.in.replace && ui.focus == FOCUS_PROMPT);
+    assert(prompt.kind == P_BOOKMARK && !strcmp(prompt.in.text, "Page 1") && ui.focus == FOCUS_PROMPT);
+    assert(prompt.in.edit.anchor == 0 && prompt.in.edit.caret == strlen(prompt.in.text));
 }
 
 static void prompt_typed_utf8(void)
@@ -2443,7 +2466,7 @@ static void prompt_clicked(void)
     e.pressed = 0;
     e.buttons = 0;
     pointer(&e);
-    assert(prompt.in.cursor == 2 && !prompt.in.replace);
+    assert(prompt.in.edit.caret == 2 && prompt.in.edit.anchor == 2);
 }
 
 static void prompt_click_typed(void)
@@ -2628,12 +2651,13 @@ static int blue_px(uint32_t c)
 /* The screen's pixel at (fx, fy) of item k's thumbnail. */
 static uint32_t gal_pixel(int k, double fx, double fy)
 {
-    int X, Y, cell_w, cell_h, bw, bh, w, h;
+    int X, Y, cell_w, cell_h, bw, bh;
     gal_at(k, &X, &Y);
     gal_cell(&cell_w, &cell_h, &bw, &bh);
-    gal_zoom(k - gal.nitem, &w, &h);
-    int tx = X + (cell_w - bw) / 2 + (bw - w) / 2, ty = Y + col_margin + bh - h;
-    return pic[ty + (int)(fy * h)][tx + (int)(fx * w)];
+    struct preview p = preview_spec(J_GRID, 0);
+    struct vl_item it = preview_size(&p, k - gal.nitem);
+    int tx = X + (cell_w - bw) / 2 + (bw - it.w) / 2, ty = Y + col_margin + bh - it.h;
+    return pic[ty + (int)(fy * it.h)][tx + (int)(fx * it.w)];
 }
 
 static const char *gal_selected(void)
@@ -2772,7 +2796,7 @@ static void sort_name_back(void)
 
 static void years_browsed(void)
 {
-    assert(gal.on && gal.folder && gal.empty && !doc.open && gal.nitem == 1 && !strcmp(gal.item[0].name, "2024"));
+    assert(gal.on && gal.folder && !doc.open && gal.nitem == 1 && !strcmp(gal.item[0].name, "2024"));
     assert(on_screen("0 images") && on_screen("2024"));
     printf("PASS a folder of folders only: Browse lists them, \"0 images\"\n");
 }
@@ -2785,7 +2809,8 @@ static void year_in(void)
 
 static void year_up(void)
 {
-    assert(gal.on && gal.empty && gal.sel == 0 && !strcmp(gal_selected(), "2024"));
+    assert(gal.on && gal.folder && !doc.open && gal.sel == 0 && !strcmp(gal_selected(), "2024"));
+    assert(on_screen("0 images") && on_screen("2024"));
     printf("PASS Alt+Up: back to the folder of folders, 2024 selected\n");
 }
 
@@ -2943,7 +2968,7 @@ int main(int argc, char **argv)
     key('f', KEYS_ALT);
     for (int i = 0; i < 4; i++) key(K_DOWN, 0); /* Export As Plain Text... */
     key('\n', 0);
-    key('\n', 0);
+    check(queue_exports);
     idle();
     check(exported);
     check(before_kill);
@@ -3135,7 +3160,7 @@ int main(int argc, char **argv)
         key('\t', 0); key(' ', 0); idle(); check(forms_radio_one);
         key('\t', 0); key(' ', 0); idle(); check(forms_radio_two);
         click_point(0, 140, 171, BTN_LEFT, 1); idle(); check(forms_radio_clicked);
-        key('\t', 0); key('\t', 0); key(K_DOWN, 0); idle(); check(forms_combo_down);
+        key('\t', 0); key('\t', 0); check(forms_combo_cut); key(K_DOWN, 0); idle(); check(forms_combo_down);
         key(' ', 0); downs(2); key('\n', 0); idle(); check(forms_combo_rejected);
         key('\t', 0); key(' ', 0); downs(2); key('\n', 0); idle(); check(forms_list);
         key('\t', 0); key(' ', 0); downs(1); key('\n', 0); idle(); check(forms_list_rejected);

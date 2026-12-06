@@ -121,7 +121,7 @@ int main(void)
         opened++;
     }
     assert(ndevices == DEVICES && strcmp(devices[16].path, "/dev/input/event16") == 0);
-    assert(pointer_fd() == -1 && !pointer_present());
+    assert(pointer_fd() == -1 && cursor_shown != 1);
     puts("PASS pointer request and dynamic device list with paths");
 
     px += 20; py -= 10; moved();

@@ -10,11 +10,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "file-io.h"
 static char root[1024];
 static FILE *fixture_fopen(const char *path, const char *mode);
 static DIR *fixture_opendir(const char *path);
 static int fixture_rename(const char *from, const char *to);
 static int fixture_unlink(const char *path);
+static int fixture_read_attr(const char *base, const char *sub, const char *attr, char *out, size_t size);
 #include <dirent.h>
 #define fopen fixture_fopen
 #define opendir fixture_opendir
@@ -24,7 +26,9 @@ static int fixture_unlink(const char *path);
  * library's own rc.c is linked beside them under its real names. */
 #define rc_read test_rc_read
 #define conf_transaction test_conf_transaction
+#define base_read_attr fixture_read_attr
 #include "../base/monitors.c"
+#undef base_read_attr
 #undef conf_transaction
 #undef rc_read
 #undef unlink
@@ -44,6 +48,11 @@ static FILE *fixture_fopen(const char *p, const char *m) { char out[1400]; retur
 static DIR *fixture_opendir(const char *p) { char out[1400]; return opendir(mapped(p,out)); }
 static int fixture_rename(const char *a, const char *b) { char x[1400],y[1400]; return fail_rename ? -1 : rename(mapped(a,x),mapped(b,y)); }
 static int fixture_unlink(const char *p) { char out[1400]; return unlink(mapped(p,out)); }
+static int fixture_read_attr(const char *base, const char *sub, const char *attr, char *out, size_t size)
+{
+    char m[1400];
+    return base_read_attr(mapped(base, m), sub, attr, out, size);
+}
 /* Fixture conf_transaction for monitor_profiles_save (this test provides its
  * own rc_read stub and maps paths under /etc/locachy into root via the
  * fixture_* helpers). */

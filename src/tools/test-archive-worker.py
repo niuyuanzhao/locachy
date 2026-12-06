@@ -39,7 +39,8 @@ IFS= read -r pw || pw=
 [ "$pw" = pw7 ] || { printf 'ERROR: Wrong password : docs/a.txt\n'; exit 2; }
 case "$1" in
 l)
-    printf 'Path = docs/a.txt\nSize = 6\nModified = 2026-01-02 03:04:05\nAttributes = A\nEncrypted = +\n\n'
+    # 7-Zip can use CRLF; the final record may end at EOF instead.
+    printf 'Path = docs/a.txt\r\nSize = 6\r\nModified = 2026-01-02 03:04:05\r\nAttributes = A\r\nEncrypted = +'
     exit 0 ;;
 x)
     for a in "$@"; do case "$a" in -o*) out=${a#-o} ;; esac; done

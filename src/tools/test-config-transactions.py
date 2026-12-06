@@ -8,7 +8,6 @@ from __future__ import annotations
 import concurrent.futures
 import errno
 import fcntl
-import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -23,9 +23,9 @@ sys.dont_write_bytecode = True
 SOURCE = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else Path(__file__).resolve().parents[1]
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
 
-spec = importlib.util.spec_from_file_location("locachy_config_test", SOURCE / "link/locachy_config.py")
-config = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(config)
+sys.path.insert(0, str(SOURCE / "link"))
+import locachy_config as config
+import locachy_sys as lsys
 
 
 _BASE_LINK = []
@@ -43,6 +43,87 @@ def base_link():
              'printf "%s" "$BASE_TEST_LINK"', str(SOURCE), str(Path(scratch) / "base-lib")],
             check=True, capture_output=True, text=True, timeout=1800).stdout.split())
     return _BASE_LINK
+
+
+class PinnedFiles(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="locachy-pinned-", dir=SCRATCH)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dirfd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.dirfd)
+
+    def test_flock_fd_lifetime_and_refusals(self):
+        spec = lsys.LockSpec(owners=frozenset({os.geteuid()}), forbidden_mode=0o077)
+        with lsys.flock_at(self.dirfd, "lock", spec) as lock:
+            self.assertEqual(lock.stat.st_ino, (self.root / "lock").stat().st_ino)
+            self.assertFalse(os.get_inheritable(lock.fd))
+            duplicate = os.dup(lock.fd)
+        try:
+            with self.assertRaises(BlockingIOError):
+                lsys.flock_at(self.dirfd, "lock", spec, deadline=time.monotonic())
+        finally:
+            os.close(duplicate)
+        with lsys.flock_at(self.dirfd, "lock", spec) as lock:
+            fd = lock.detach()
+        os.close(fd)
+
+        (self.root / "sym").symlink_to("lock")
+        os.link(self.root / "lock", self.root / "alias")
+        os.mkfifo(self.root / "fifo")
+        for name in ("sym", "alias", "fifo"):
+            with self.subTest(name=name), self.assertRaises(OSError):
+                lsys.flock_at(self.dirfd, name, spec)
+
+    def test_flock_refuses_replaced_inode(self):
+        path = self.root / "lock"
+        path.touch()
+        wait = lsys.flock_wait
+
+        def replace(fd, **kwargs):
+            path.rename(self.root / "old")
+            path.touch()
+            wait(fd, **kwargs)
+
+        with mock.patch.object(lsys, "flock_wait", side_effect=replace), self.assertRaises(OSError) as err:
+            lsys.flock_at(self.dirfd, "lock", lsys.LockSpec())
+        self.assertEqual(err.exception.errno, errno.ESTALE)
+
+    def test_bounded_record_does_not_hide_missing_or_malformed(self):
+        policy = config.RecordPolicy(16, frozenset({os.geteuid()}), forbidden_mode=0o077)
+        path = self.root / "record"
+        read = lambda: config.read_json_at(self.dirfd, path.name, policy=policy)
+        with self.assertRaises(FileNotFoundError):
+            read()
+        path.write_bytes(b'{"ok": true}')
+        path.chmod(0o600)
+        self.assertEqual(read(), {"ok": True})
+        for data in (b"\xff", b"{", b" " * 17):
+            path.write_bytes(data)
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                read()
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(OSError):
+            read()
+
+    def test_staged_name_replacement_cannot_validate_a_different_inode(self):
+        path = self.root / "config"
+        path.write_bytes(b"old")
+
+        def swap(fd):
+            self.assertEqual(os.read(fd, 32), b"staged")
+            temporary, = self.root.glob(".config.tmp.*")
+            with self.assertRaises(OSError):
+                os.write(fd, b"not writable")
+            replacement = self.root / "replacement"
+            replacement.write_bytes(b"different")
+            os.replace(replacement, temporary)
+
+        with self.assertRaises(config.ConflictError):
+            config.transaction(path, lambda _old: b"staged", validate_staged=swap)
+        self.assertEqual(path.read_bytes(), b"old")
+        self.assertFalse(list(self.root.glob(".config.tmp.*")))
 
 
 class ConfigTransactions(unittest.TestCase):
@@ -196,7 +277,7 @@ class ConfigTransactions(unittest.TestCase):
         self.assertEqual(absent.read_bytes(), b'host="1"\n')
 
     def test_cross_language_concurrency_has_no_lost_updates_or_partial_reads(self):
-        self.path.write_text('c_count="0"\npy_count="0"\ncli_last="0"\n', encoding="utf-8")
+        self.path.write_text('c_count="0"\npy_count="0"\ncli_last="0"\nlegacy="present"\n', encoding="utf-8")
         stop = False
         bad_reads = []
 
@@ -219,6 +300,8 @@ class ConfigTransactions(unittest.TestCase):
                             out.append(line)
                     return "".join(out).encode()
                 config.transaction(self.path, step)
+                subprocess.run([sys.executable, "-I", str(SOURCE / "link/locachy_config.py"),
+                                "change", str(self.path), "legacy", "new=", "debug_peer=fd00::1"], check=True)
 
         def c_worker():
             for i in range(25):
@@ -241,6 +324,9 @@ class ConfigTransactions(unittest.TestCase):
         self.assertIn('py_count="25"\n', final)
         self.assertIn('cli_last="14"\n', final)
         self.assertIn('c_step="24"\n', final)
+        self.assertNotIn('legacy=', final)
+        self.assertIn('new=""\n', final)
+        self.assertIn('debug_peer="fd00::1"\n', final)
         self.assertEqual([p.name for p in self.root.iterdir() if ".tmp." in p.name], [])
 
     def test_canonical_parent_shares_one_lock_and_rejects_symlinks_or_bad_locks(self):

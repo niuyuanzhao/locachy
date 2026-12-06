@@ -25,7 +25,6 @@ struct content_font *content_font_new(const char *path, int size_px);
 void content_font_free(struct content_font *font);
 /* Clamp to 12..96; 0 on success, -1 on failure (the old size is retained). */
 int content_font_set_size_px(struct content_font *font, int size_px);
-int content_font_size_px(const struct content_font *font); /* 0 if unavailable */
 /* Pixel cell size and baseline measured down from the line's top. Any output
  * may be NULL; an unavailable font gives zeroes. Wide characters use two cells. */
 void content_font_metrics(const struct content_font *font, int *cell_w, int *cell_h, int *baseline);

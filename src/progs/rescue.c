@@ -1,5 +1,8 @@
 /*
  * Rescue full-screen interface for locachy-rescue (tools/RESCUE.md).
+ * Runs on base/ui-app.h (main layout, focus cycling, extra_fds async helper
+ * polling, bottom ui_pane with textsel_put) and base/ui-form.h (ui_pick_run,
+ * ui_ask_buttons_run, ui_prompt_line).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -29,8 +32,11 @@
 
 #include "base.h"
 #include "clipboard.h"
+#include "file-io.h"
 #include "internal.h"
+#include "json-helpers.h"
 #include "textsel.h"
+#include "ui-app.h"
 
 #ifndef RESCUE_HELPER
 #define RESCUE_HELPER "/usr/local/bin/locachy-rescue"
@@ -62,27 +68,25 @@
 #ifndef RESCUE_KILL_MS
 #define RESCUE_KILL_MS 2000
 #endif
-#define REPLY_MAX (1024 * 1024)
-#define ITEMS_MAX 128
-#define KEYMAPS_MAX 512
+
+#define REPLY_MAX       (1024 * 1024)
+#define ITEMS_MAX       128
+#define KEYMAPS_MAX     512
 #define KEYMAP_NAME_MAX 48
-#define SECRET_MAX 4096
-#define LOG_MAX 512
-#define LINE_MAXIMUM 1024
-#define FG           theme_rgb(THEME_FG, 0xD0D0D0)
-#define BG           theme_rgb(THEME_BG, 0x101820)
-#define ACCENT       theme_rgb(THEME_ACCENT, 0x80C0FF)
-#define ACCENT_TEXT  theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
-#define ON_ACCENT    theme_rgb(THEME_ON_ACCENT, 0x101820)
-#define DIM          theme_rgb(THEME_DIM, 0x808890)
-#define ERROR        theme_rgb(THEME_ERROR, 0xFF9090)
-#define PANE         theme_rgb(THEME_OUTPUT, 0x05080C)
-#define BAR          theme_rgb(THEME_PANEL, 0x304860)
-#define HIT_ACTION 100
-#define HIT_KEY 1000
-#define HIT_STATUS 2000
-#define HIT_OUTPUT 2001
-#define HIT_PICK 3000
+#define SECRET_MAX      4096
+#define LOG_MAX         512
+#define LINE_MAXIMUM    1024
+#define FG              theme_rgb(THEME_FG, 0xD0D0D0)
+#define BG              theme_rgb(THEME_BG, 0x101820)
+#define ACCENT          theme_rgb(THEME_ACCENT, 0x80C0FF)
+#define ACCENT_TEXT     theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
+#define ON_ACCENT       theme_rgb(THEME_ON_ACCENT, 0x101820)
+#define DIM             theme_rgb(THEME_DIM, 0x808890)
+#define ERROR           theme_rgb(THEME_ERROR, 0xFF9090)
+#define PANE            theme_rgb(THEME_OUTPUT, 0x05080C)
+#define BAR             theme_rgb(THEME_PANEL, 0x304860)
+#define HIT_STATUS      (UI_APP_HIT_USER + 1)
+#define HIT_CLOSED      (UI_APP_HIT_USER + 10)
 
 enum { A_SCAN, A_STATUS, A_UNLOCK, A_REPAIR, A_CLOSE, A_START_LINK, A_STOP_LINK, A_TERMINAL, A_KEYMAP, A_EXIT, NACTIONS };
 static const char *const actions[NACTIONS] = {
@@ -90,8 +94,6 @@ static const char *const actions[NACTIONS] = {
     N_("Enable repair (read/write)"), N_("Close target"), N_("Start debug link"), N_("Stop debug link"),
     N_("Target terminal"), N_("Keyboard layout"), N_("Exit Rescue"),
 };
-enum { F_ACTIONS, F_STATUS, F_OUTPUT };
-enum { M_NONE, M_DEVICE, M_INTERFACE, M_UNLOCK, M_REPAIR, M_LINK, M_LINK_AGAIN, M_CONFIRM, M_LAYOUT };
 struct device { char path[256], label[256], uuid[128], model[256]; long long size; };
 struct interface { char name[128], address[128]; int carrier; };
 struct snapshot {
@@ -103,65 +105,54 @@ struct snapshot {
     char interface[128], address[256], fingerprint[256], link_state[128];
 };
 static struct snapshot state;
-static int known, selected, action_top, focus, status_scroll, output_scroll, modal, pick_sel, pick_top, pick_offset;
-static char pending[256], filter[128], secret[SECRET_MAX + 1], first_secret[SECRET_MAX + 1];
-static size_t secret_pos;
-static int text_all; /* Ctrl+A: the text being edited is all selected (a modal opens with it empty) */
-static int reveal, exiting, done, notice_error, own_keyboard;
-static int boot_session, session_closed, closed_selected, power_confirmation, signal_exit;
-static char notice[1024], ssh[768], keyboard[128], next_keyboard[128];
-static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX];
-static int nkeymap_names, keymaps_loaded;
-static char log_lines[LOG_MAX][LINE_MAXIMUM], partial[LINE_MAXIMUM];
-static int log_count;
-static char status_lines[128][LINE_MAXIMUM];
-static int nstatus, status_h, list_y, list_h, output_x, output_y, output_h, action_w;
+static int known, exiting, done, notice_error, own_keyboard, boot_session, session_closed, closed_selected, signal_exit;
+static char pending[256], secret[SECRET_MAX + 1], first_secret[SECRET_MAX + 1];
+static char notice[1024], ssh[768], keyboard[128], next_keyboard[128], output_hdr[128];
+static char keymap_names[KEYMAPS_MAX][KEYMAP_NAME_MAX], status_lines[128][LINE_MAXIMUM];
+static struct ui_log output_log;
+static int nkeymap_names, keymaps_loaded, nstatus, status_scroll;
 static int console_fd = -1, console_kb = K_UNICODE, lock_fd = -1, handed_screen;
 static volatile sig_atomic_t interrupted;
+enum helper_kind { HELPER_JSON, HELPER_POWER, HELPER_KEYMAP, HELPER_TERMINAL };
 struct child {
     pid_t pid;
-    int in, out, err, reaped, status, stopping, failed, terminal, power;
-    double deadline, stop_at, drain_at;
+    enum helper_kind kind;
+    int in, out, err, reaped, status, stopping, failed;
+    int64_t deadline, stop_at, drain_at;
     char command[32], input[SECRET_MAX + 1];
     size_t input_len, sent, len;
     char *reply;
 };
 static struct child child = { .in = -1, .out = -1, .err = -1 };
+static struct pollfd child_fds[2];
+static struct ui_pane output_pane = { .hit = -1, .put = textsel_put };
+static struct ui_app rescue_app;
 
-static double now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec * 1000 + (double)t.tv_nsec / 1000000;
-}
-static void tell(int error, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static const struct ui_help_line rescue_keys[] = {
+    { "Tab, Shift+Tab", N_("Next or previous pane: actions, output") },
+    { "Up, Down, Home, End", N_("Choose an action; scroll the output") },
+    { "PgUp, PgDn", N_("Scroll the output") },
+    { "Enter, Space", N_("Run the chosen action; choose in a list") },
+    { "Ctrl+C", N_("Copy the text selected with the pointer") },
+    { "a, f", N_("Copy the SSH command or the fingerprint") },
+    { "Esc", N_("Cancel a question or a list; nothing at the top") },
+    { "F2", N_("Show or hide what is typed (a passphrase)") },
+    { "Ctrl+Q", N_("Exit Rescue, with its cleanup") },
+    { "Ctrl+A, Home, End", N_("In a line you type: select all, the start, the end") },
+    { "y, n", N_("A question: y yes; n, Esc or Enter no") },
+    { NULL, NULL },
+};
+
+__attribute__((format(printf, 2, 3)))
 static void tell(int error, const char *fmt, ...)
 {
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(notice, sizeof notice, fmt, ap);
-    va_end(ap);
+    va_list ap; va_start(ap, fmt); vsnprintf(notice, sizeof notice, fmt, ap); va_end(ap);
     notice_error = error;
 }
-static void wipe_secrets(void)
-{
-    explicit_bzero(secret, sizeof secret);
-    explicit_bzero(first_secret, sizeof first_secret);
-    secret_pos = 0;
-    reveal = 0;
-}
-static void close_fd(int *fd)
-{
-    if (*fd >= 0) close(*fd);
-    *fd = -1;
-}
-static void console_restore(void)
-{
-    if (console_fd < 0) return;
-    ioctl(console_fd, KDSKBMODE, console_kb);
-    ioctl(console_fd, KDSETMODE, KD_TEXT);
-    tcflush(console_fd, TCIFLUSH);
-}
+static void wipe_secrets(void) { explicit_bzero(secret, sizeof secret); explicit_bzero(first_secret, sizeof first_secret); }
+static void close_fd(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
+static int windowed(void) { const char *b = getenv("LOCACHY_BACKEND"); return b && !strcmp(b, "wayland"); }
+static void on_signal(int sig) { interrupted = sig; }
 static void console_take(void)
 {
     int mode;
@@ -171,12 +162,11 @@ static void console_take(void)
     ioctl(console_fd, KDSETMODE, KD_GRAPHICS);
     ioctl(console_fd, KDSKBMODE, K_OFF);
 }
-static void on_signal(int sig) { interrupted = sig; }
 static void restore(void)
 {
     wipe_secrets();
     explicit_bzero(child.input, sizeof child.input);
-    console_restore();
+    if (console_fd >= 0) { ioctl(console_fd, KDSKBMODE, console_kb); ioctl(console_fd, KDSETMODE, KD_TEXT); tcflush(console_fd, TCIFLUSH); }
     close_fd(&lock_fd);
 }
 /* Never unlink a held lock: another process could otherwise lock a new inode. */
@@ -186,25 +176,14 @@ static int session_lock(void)
     if (mkdir(RESCUE_RUN_DIR, 0700) < 0 && errno != EEXIST) return -1;
     int dir = open(RESCUE_RUN_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) return -1;
-    if (fstat(dir, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
-        close(dir);
-        return -1;
-    }
+    if (fstat(dir, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) { close(dir); return -1; }
     int fd = openat(dir, "ui.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     close(dir);
     if (fd < 0) return -1;
     if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
-        (st.st_mode & 0777) != 0600 || flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        close(fd);
-        return -1;
-    }
+        (st.st_mode & 0777) != 0600 || flock(fd, LOCK_EX | LOCK_NB) < 0) { close(fd); return -1; }
     lock_fd = fd;
     return 0;
-}
-static int windowed(void)
-{
-    const char *backend = getenv("LOCACHY_BACKEND");
-    return backend && !strcmp(backend, "wayland");
 }
 static void take_pointer(void)
 {
@@ -216,96 +195,65 @@ static void take_pointer(void)
     for (size_t i = 0; i < n; i++) pointer_take(fds[i], paths[i]);
     free(fds);
 }
-static void add_log(const char *text)
-{
-    if (log_count == LOG_MAX) {
-        memmove(log_lines, log_lines + 1, sizeof log_lines - sizeof log_lines[0]);
-        log_count--;
-    }
-    snprintf(log_lines[log_count++], sizeof log_lines[0], "%s", text);
-}
-/* Printable text only. Each call may be a fragment; stderr never shares the
- * JSON pipe. Work per frame is bounded even for an endlessly writing child. */
-static void log_bytes(const char *text, size_t size)
-{
-    size_t at = strlen(partial);
-    for (size_t i = 0; i < size; i++) {
-        unsigned char c = (unsigned char)text[i];
-        if (c == '\n' || c == '\r' || at + 1 == sizeof partial) {
-            partial[at] = '\0';
-            add_log(partial);
-            at = 0;
-            if (c == '\n' || c == '\r') continue;
-        }
-        partial[at++] = c == '\t' ? ' ' : c < 32 || c == 127 ? '?' : (char)c;
-    }
-    partial[at] = '\0';
-}
+/* A whole message: its last line is logged even without a newline. */
 static void log_text(const char *text)
 {
-    log_bytes(text, strlen(text));
-    if (partial[0]) { add_log(partial); partial[0] = '\0'; }
-}
-static struct json_object *field(struct json_object *obj, const char *name, enum json_type type)
-{
-    struct json_object *v = NULL;
-    return obj && json_object_object_get_ex(obj, name, &v) && json_object_is_type(v, type) ? v : NULL;
+    ui_log_feed(&output_log, text, strlen(text));
+    if (output_log.used) ui_log_feed(&output_log, "\n", 1);
+    output_pane.top = (int)output_log.count;
 }
 static int string_field(struct json_object *obj, const char *name, char *out, size_t size)
 {
-    struct json_object *v = field(obj, name, json_type_string);
-    if (!v) return 0;
+    struct json_object *v = jobj_get(obj, name);
+    if (!v || !json_object_is_type(v, json_type_string)) return 0;
     const char *s = json_object_get_string(v);
     size_t len = (size_t)json_object_get_string_len(v);
-    if (len >= size || strlen(s) != len) return 0; /* never truncate an identity */
+    if (len >= size || strlen(s) != len) return 0;
     for (size_t i = 0; i < len; i++) if ((unsigned char)s[i] < 32 || s[i] == 127) return 0;
     memcpy(out, s, len + 1);
     return 1;
 }
-/* Commit the snapshot atomically. A malformed reply cannot turn an unknown
- * or busy target into a displayed closed one, or authorize a repair. */
+/* Commit snapshot atomically; malformed replies never authorize repair. */
 static int read_snapshot(struct json_object *reply)
 {
     static struct snapshot next;
     memset(&next, 0, sizeof next);
-    struct json_object *t = field(reply, "target", json_type_object), *l = field(reply, "link", json_type_object);
-    struct json_object *d = field(reply, "devices", json_type_array), *a = field(reply, "interfaces", json_type_array);
+    struct json_object *t = jobj_obj(reply, "target"), *l = jobj_obj(reply, "link");
+    struct json_object *d = jobj_arr(reply, "devices"), *a = jobj_arr(reply, "interfaces");
     if (!t || !l || !d || !a || !string_field(t, "state", next.state, sizeof next.state)) return 0;
     if (strcmp(next.state, "closed") && strcmp(next.state, "readonly") && strcmp(next.state, "readwrite")) return 0;
 #define STR(obj, key, dest) string_field(obj, key, dest, sizeof dest)
+    struct json_object *act = jobj_get(l, "active"), *prt = jobj_get(l, "port"), *opt;
     if (!STR(t, "device", next.device) || !STR(t, "uuid", next.uuid) || !STR(t, "mount", next.mount) ||
         !STR(t, "swap", next.swap) || !STR(t, "esp", next.esp) || !STR(l, "interface", next.interface) ||
         !STR(l, "address", next.address) || !STR(l, "fingerprint", next.fingerprint) ||
-        !STR(l, "state", next.link_state) || !field(l, "active", json_type_boolean) ||
-        !field(l, "port", json_type_int)) return 0;
-    struct json_object *optional = NULL;
-    if (json_object_object_get_ex(t, "esp_reason", &optional) && !STR(t, "esp_reason", next.esp_reason)) return 0;
-    if (json_object_object_get_ex(t, "repair_blocked", &optional)) {
-        if (!json_object_is_type(optional, json_type_boolean)) return 0;
-        next.repair_blocked = json_object_get_boolean(optional);
+        !STR(l, "state", next.link_state) || !act || !json_object_is_type(act, json_type_boolean) ||
+        !prt || !json_object_is_type(prt, json_type_int)) return 0;
+    if (jobj_get(t, "esp_reason") && !STR(t, "esp_reason", next.esp_reason)) return 0;
+    if ((opt = jobj_get(t, "repair_blocked")) != NULL) {
+        if (!json_object_is_type(opt, json_type_boolean)) return 0;
+        next.repair_blocked = json_object_get_boolean(opt);
     }
-    next.active = json_object_get_boolean(field(l, "active", json_type_boolean));
-    long long port = json_object_get_int64(field(l, "port", json_type_int));
+    next.active = json_object_get_boolean(act);
+    long long port = json_object_get_int64(prt);
     if (port < 0 || port > 65535 || (next.active && (!port || !next.address[0] || !next.fingerprint[0]))) return 0;
     next.port = (int)port;
     size_t nd = json_object_array_length(d), ni = json_object_array_length(a);
     if (nd > ITEMS_MAX || ni > ITEMS_MAX) return 0;
-    next.ndevices = (int)nd;
-    next.ninterfaces = (int)ni;
+    next.ndevices = (int)nd; next.ninterfaces = (int)ni;
     for (int i = 0; i < next.ndevices; i++) {
         struct device *v = &next.devices[i];
-        struct json_object *o = json_object_array_get_idx(d, (size_t)i);
+        struct json_object *o = json_object_array_get_idx(d, (size_t)i), *sz = jobj_get(o, "size");
         if (!STR(o, "path", v->path) || !STR(o, "label", v->label) || !STR(o, "uuid", v->uuid) ||
-            !STR(o, "model", v->model) || !field(o, "size", json_type_int) || strncmp(v->path, "/dev/", 5)) return 0;
-        v->size = json_object_get_int64(field(o, "size", json_type_int));
-        if (v->size < 0) return 0;
+            !STR(o, "model", v->model) || !sz || !json_object_is_type(sz, json_type_int) || strncmp(v->path, "/dev/", 5)) return 0;
+        if ((v->size = json_object_get_int64(sz)) < 0) return 0;
     }
     for (int i = 0; i < next.ninterfaces; i++) {
         struct interface *v = &next.interfaces[i];
-        struct json_object *o = json_object_array_get_idx(a, (size_t)i);
+        struct json_object *o = json_object_array_get_idx(a, (size_t)i), *car = jobj_get(o, "carrier");
         if (!STR(o, "name", v->name) || !STR(o, "address", v->address) ||
-            !field(o, "carrier", json_type_boolean) || !v->name[0]) return 0;
-        v->carrier = json_object_get_boolean(field(o, "carrier", json_type_boolean));
+            !car || !json_object_is_type(car, json_type_boolean) || !v->name[0]) return 0;
+        v->carrier = json_object_get_boolean(car);
     }
 #undef STR
     state = next;
@@ -313,65 +261,49 @@ static int read_snapshot(struct json_object *reply)
 }
 static int parse_reply(const char *data, size_t len, int code)
 {
-    struct json_tokener *tok = json_tokener_new_ex(32);
-    if (!tok) return 0;
-    json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
-    struct json_object *reply = json_tokener_parse_ex(tok, data, (int)len);
-    size_t end = json_tokener_get_parse_end(tok);
-    int parsed = json_tokener_get_error(tok) == json_tokener_success;
-    for (; end < len && isspace((unsigned char)data[end]); end++) {}
-    parsed = parsed && end == len && reply && json_object_is_type(reply, json_type_object);
-    json_tokener_free(tok);
-    if (!parsed) { if (reply) json_object_put(reply); return 0; }
-    struct json_object *ok = field(reply, "ok", json_type_boolean);
-    struct json_object *output = field(reply, "output", json_type_string), *error = field(reply, "error", json_type_string);
-    if (output) log_text(json_object_get_string(output));
-    if (error && json_object_get_string_len(error)) log_text(json_object_get_string(error));
+    while (len > 0 && isspace((unsigned char)data[len - 1])) len--;
+    struct json_object *reply = jobj_parse_strict(data, len, 32, 1);
+    if (!reply) return 0;
+    struct json_object *ok = jobj_get(reply, "ok"), *out = jobj_get(reply, "output"), *err = jobj_get(reply, "error");
+    if (out && json_object_is_type(out, json_type_string)) log_text(json_object_get_string(out));
+    if (err && json_object_is_type(err, json_type_string) && json_object_get_string_len(err)) log_text(json_object_get_string(err));
     known = read_snapshot(reply);
-    int success = ok && output && error && known && json_object_get_boolean(ok) && code == 0;
-    if (success) {
-        tell(0, _("%s completed."), child.command);
-    } else if (error && json_object_get_string_len(error)) {
-        tell(1, "%s", json_object_get_string(error));
-    } else {
-        tell(1, _("%s failed; state may be unknown. Inspect the output before continuing."), child.command);
-    }
+    int success = ok && json_object_is_type(ok, json_type_boolean) && out && json_object_is_type(out, json_type_string) &&
+                  err && json_object_is_type(err, json_type_string) && known && json_object_get_boolean(ok) && code == 0;
+    if (success) tell(0, _("%s completed."), child.command);
+    else if (err && json_object_is_type(err, json_type_string) && json_object_get_string_len(err)) tell(1, "%s", json_object_get_string(err));
+    else tell(1, _("%s failed; state may be unknown. Inspect the output before continuing."), child.command);
     json_object_put(reply);
     return success;
 }
 static void stop_child(const char *reason)
 {
     if (!child.pid || child.stopping) return;
-    log_text(reason);
-    tell(1, "%s", reason);
+    log_text(reason); tell(1, "%s", reason);
     child.failed = child.stopping = 1;
-    child.stop_at = now_ms() + RESCUE_KILL_MS;
+    child.stop_at = base_monotonic_ms() + RESCUE_KILL_MS;
     kill(-child.pid, SIGTERM);
     close_fd(&child.in);
     explicit_bzero(child.input, sizeof child.input);
 }
-static int nonblock(int fd)
-{
-    int flags = fcntl(fd, F_GETFL);
-    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
 static int start_helper(const char *command, const char *argument, const char *password)
 {
     if (child.pid) return 0;
+    enum helper_kind kind = !strcmp(command, "reboot") || !strcmp(command, "poweroff") ? HELPER_POWER :
+                            !strcmp(command, "keytable") ? HELPER_KEYMAP : HELPER_JSON;
     int in[2] = { -1, -1 }, out[2] = { -1, -1 }, err[2] = { -1, -1 };
     char *reply = malloc(REPLY_MAX + 1);
     if (!reply || pipe2(in, O_CLOEXEC) < 0 || pipe2(out, O_CLOEXEC) < 0 || pipe2(err, O_CLOEXEC) < 0 ||
-        nonblock(in[1]) < 0 || nonblock(out[0]) < 0 || nonblock(err[0]) < 0) goto fail;
+        fcntl(in[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(out[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(err[0], F_SETFL, O_NONBLOCK) < 0) goto fail;
     pid_t pid = fork();
     if (pid == 0) {
-        setpgid(0, 0);
-        signal(SIGPIPE, SIG_DFL);
+        setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
         if (dup2(in[0], STDIN_FILENO) < 0 || dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0) _exit(126);
         close(in[0]); close(in[1]); close(out[0]); close(out[1]); close(err[0]); close(err[1]);
-        if (!strcmp(command, "reboot") || !strcmp(command, "poweroff")) {
+        if (kind == HELPER_POWER) {
             char *const argv[] = { RESCUE_SYSTEMCTL, (char *)command, NULL };
             execv(RESCUE_SYSTEMCTL, argv);
-        } else if (!strcmp(command, "keytable")) {
+        } else if (kind == HELPER_KEYMAP) {
             umask(0077);
             char *const argv[] = { RESCUE_KEYTABLE, (char *)argument, RESCUE_KEYMAP, NULL };
             execv(RESCUE_KEYTABLE, argv);
@@ -384,18 +316,15 @@ static int start_helper(const char *command, const char *argument, const char *p
     if (pid < 0) goto fail;
     setpgid(pid, pid);
     close(in[0]); close(out[1]); close(err[1]);
-    child = (struct child){ .pid = pid, .in = in[1], .out = out[0], .err = err[0], .reply = reply,
-                            .deadline = now_ms() + RESCUE_TIMEOUT_MS,
-                            .power = !strcmp(command, "reboot") || !strcmp(command, "poweroff") };
+    child = (struct child){ .pid = pid, .kind = kind, .in = in[1], .out = out[0], .err = err[0], .reply = reply,
+                            .deadline = base_monotonic_ms() + RESCUE_TIMEOUT_MS };
     snprintf(child.command, sizeof child.command, "%s", command);
     child.input_len = password ? strlen(password) : 0;
-    if (child.input_len) memcpy(child.input, password, child.input_len);
-    else close_fd(&child.in);
+    if (child.input_len) memcpy(child.input, password, child.input_len); else close_fd(&child.in);
     reply[0] = '\0';
     char line[384];
     snprintf(line, sizeof line, "> %s%s%s", command, argument ? " " : "", argument ? argument : "");
     log_text(line);
-    output_scroll = 0;
     tell(0, _("Running: %s (close requests stop it, then clean up)."), command);
     return 1;
 fail:
@@ -415,256 +344,260 @@ static void read_pipe(int *fd, int json)
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (n <= 0) { if (n < 0) child.failed = 1; close_fd(fd); return; }
-        if (json && !child.power) {
+        if (json && child.kind != HELPER_POWER) {
             if (child.len + (size_t)n > REPLY_MAX) {
                 stop_child(_("Rescue helper reply exceeded the size limit; stopping it."));
-                close_fd(fd);
-                return;
+                close_fd(fd); return;
             }
             memcpy(child.reply + child.len, buf, (size_t)n);
-            child.len += (size_t)n;
-            child.reply[child.len] = '\0';
+            child.reply[child.len += (size_t)n] = '\0';
         } else {
-            log_bytes(buf, (size_t)n);
+            ui_log_feed(&output_log, buf, (size_t)n);
+            output_pane.top = (int)output_log.count;
         }
     }
 }
-static void begin_exit(void);
 static void pump_child(void)
 {
     if (!child.pid) return;
-    double now = now_ms();
+    int64_t now = base_monotonic_ms();
     if (child.in >= 0) {
         struct pollfd p = { .fd = child.in, .events = POLLOUT };
         if (poll(&p, 1, 0) > 0) {
             ssize_t n = write(child.in, child.input + child.sent, child.input_len - child.sent);
             if (n > 0) child.sent += (size_t)n;
-            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                 stop_child(_("Rescue helper did not accept the secret; stopping it."));
-            }
-            if (child.sent == child.input_len) {
-                close_fd(&child.in); /* EOF, no added newline */
-                explicit_bzero(child.input, sizeof child.input);
-            }
+            if (child.sent == child.input_len) { close_fd(&child.in); explicit_bzero(child.input, sizeof child.input); }
         }
     }
-    read_pipe(&child.out, 1);
-    read_pipe(&child.err, 0);
+    read_pipe(&child.out, 1); read_pipe(&child.err, 0);
     if (!child.reaped) {
         pid_t rc = waitpid(child.pid, &child.status, WNOHANG);
         if (rc == child.pid || (rc < 0 && errno == ECHILD)) {
-            child.reaped = 1;
-            if (rc < 0) child.failed = 1;
+            child.reaped = 1; if (rc < 0) child.failed = 1;
             child.drain_at = now + RESCUE_KILL_MS;
         }
     }
-    if (!child.terminal && now >= child.deadline && !child.stopping) {
+    if (child.kind != HELPER_TERMINAL && now >= child.deadline && !child.stopping)
         stop_child(_("Rescue helper timed out; stopping it. State must be checked again."));
-    }
     if (child.stopping && now >= child.stop_at) kill(-child.pid, SIGKILL);
     if (child.reaped && (child.out >= 0 || child.err >= 0) && now >= child.drain_at) {
-        kill(-child.pid, SIGKILL);
-        close_fd(&child.out); close_fd(&child.err);
-        child.failed = 1;
+        kill(-child.pid, SIGKILL); close_fd(&child.out); close_fd(&child.err); child.failed = 1;
         log_text(_("A helper descendant kept its output open; the operation was not verified."));
     }
     if (!child.reaped || child.out >= 0 || child.err >= 0) return;
-    if (partial[0]) { add_log(partial); partial[0] = '\0'; }
-    int cleanup = !strcmp(child.command, "cleanup"), terminal = child.terminal;
-    int keytable = !strcmp(child.command, "keytable");
-    int code = WIFEXITED(child.status) ? WEXITSTATUS(child.status) : -1;
-    int success = 0;
-    if (child.power) {
-        if (code != 0 || child.failed) {
-            tell(1, _("%s failed (status %d); the closed rescue session remains on screen."), child.command, code);
-        } else {
-            tell(0, "%s", _("Shutdown requested. Waiting for the live system."));
-        }
+    if (output_log.used) ui_log_feed(&output_log, "\n", 1);
+    enum helper_kind kind = child.kind;
+    int cleanup = !strcmp(child.command, "cleanup");
+    int code = WIFEXITED(child.status) ? WEXITSTATUS(child.status) : -1, success = 0;
+    if (kind == HELPER_POWER) {
+        if (code != 0 || child.failed) tell(1, _("%s failed (status %d); the closed rescue session remains on screen."), child.command, code);
+        else tell(0, "%s", _("Shutdown requested. Waiting for the live system."));
         log_text(notice);
-    } else if (keytable) {
+    } else if (kind == HELPER_KEYMAP) {
         if (!child.failed && code == 0 && keys_layout_load(RESCUE_KEYMAP) == 0) {
-            snprintf(keyboard, sizeof keyboard, "%s", next_keyboard);
-            own_keyboard = 1;
+            snprintf(keyboard, sizeof keyboard, "%s", next_keyboard); own_keyboard = 1;
             tell(0, _("Rescue keyboard layout: %s. F2 can show a passphrase to check it."), keyboard);
-        } else {
-            tell(1, "%s", _("Keyboard layout was not changed; check keytable output."));
-        }
-    } else if (terminal) {
-        if (handed_screen) {
-            console_take();
-            screen_open(BASE_FONT); keys_open(); take_pointer();
-            handed_screen = 0;
-        }
-        if (code != 0 || child.failed) {
-            tell(1, _("Target terminal failed (status %d); Rescue remains open."), code);
-            log_text(notice);
-        }
+        } else tell(1, "%s", _("Keyboard layout was not changed; check keytable output."));
+    } else if (kind == HELPER_TERMINAL) {
+        if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
+        if (code != 0 || child.failed) { tell(1, _("Target terminal failed (status %d); Rescue remains open."), code); log_text(notice); }
     } else {
-        known = 0;
-        notice_error = 0;
+        known = 0; notice_error = 0;
         if (!child.failed && child.reply && child.len) success = parse_reply(child.reply, child.len, code);
-        if (!success && !notice_error) {
-            tell(1, _("%s failed (status %d); state is not verified. Inspect the output."), child.command, code);
-        }
+        if (!success && !notice_error) tell(1, _("%s failed (status %d); state is not verified. Inspect the output."), child.command, code);
     }
     if (child.stopping) kill(-child.pid, SIGKILL);
-    close_fd(&child.in);
-    explicit_bzero(child.input, sizeof child.input);
-    free(child.reply);
+    close_fd(&child.in); explicit_bzero(child.input, sizeof child.input); free(child.reply);
     child = (struct child){ .in = -1, .out = -1, .err = -1 };
     if (cleanup && exiting) {
         if (success && !strcmp(state.state, "closed") && !state.active) {
             say("rescue: session cleanup verified");
             if (boot_session && !signal_exit) {
-                session_closed = 1;
-                exiting = closed_selected = power_confirmation = 0;
-                wipe_secrets();
-                textsel_clear();
+                session_closed = 1; exiting = closed_selected = 0; wipe_secrets(); textsel_clear();
                 tell(0, "%s", _("All rescue resources are closed. Choose what to do next."));
-            } else {
-                done = 1;
-            }
+            } else done = 1;
         } else {
             exiting = 0;
             tell(1, "%s", _("Cleanup did not finish; Rescue remains open. Release busy resources and retry Exit."));
-            log_text(notice);
-            key_close_kept();
+            log_text(notice); key_close_kept();
         }
     } else if (exiting) {
         if (!start_helper("cleanup", NULL, NULL)) { exiting = 0; key_close_kept(); }
-    } else if (terminal && code == 0) {
-        start_helper("status", NULL, NULL);
-    }
+    } else if (kind == HELPER_TERMINAL && code == 0) start_helper("status", NULL, NULL);
 }
 static void begin_exit(void)
 {
-    wipe_secrets();
-    modal = M_NONE;
-    textsel_clear();
-    key_close_kept();
+    wipe_secrets(); textsel_clear(); key_close_kept();
     if (exiting) return;
-    if (session_closed && !child.pid) {
-        if (signal_exit) done = 1;
-        return;
-    }
+    if (session_closed && !child.pid) { if (signal_exit) done = 1; return; }
     exiting = 1;
-    if (child.pid) {
-        stop_child(_("Stopping the current operation before session cleanup."));
-    } else if (!start_helper("cleanup", NULL, NULL)) {
-        exiting = 0;
-    }
+    if (child.pid) stop_child(_("Stopping the current operation before session cleanup."));
+    else if (!start_helper("cleanup", NULL, NULL)) exiting = 0;
 }
-static void terminal(void)
+static void help_cb(void *arg) { (void)arg; if (ui_help(_("Rescue keys"), rescue_keys) == ACT_QUIT) begin_exit(); }
+static void copy_notice(int status, const char *msg, void *arg)
 {
-    if (!windowed()) {
-        textsel_clear();
-        pointer_release(); keys_release(); screen_release();
-        handed_screen = 1;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        char *const argv[] = { RESCUE_TERM, RESCUE_HELPER, "target-terminal", NULL };
-        if (own_keyboard) setenv("LOCACHY_KEYMAP_TABLE", RESCUE_KEYMAP, 1);
-        else unsetenv("LOCACHY_KEYMAP_TABLE");
-        execv(RESCUE_TERM, argv);
-        _exit(127);
-    }
-    if (pid < 0) {
-        if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
-        tell(1, _("Cannot start target terminal: %s"), strerror(errno));
-        return;
-    }
-    setpgid(pid, pid);
-    child = (struct child){ .pid = pid, .in = -1, .out = -1, .err = -1, .terminal = 1 };
-    snprintf(child.command, sizeof child.command, "target-terminal");
-    tell(0, "%s", _("Target terminal is open. Exit it to return to Rescue."));
-    log_text(notice);
+    (void)arg;
+    if (msg[0]) tell(status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY, "%s", msg);
 }
-/* The characters (code points) in the first len bytes of s. */
-static size_t characters(const char *s, size_t len)
+static void copy_value(int primary, const char *text)
+{
+    char msg[512];
+    int error = textsel_copy(primary, text, msg, sizeof msg) == 1;
+    if (msg[0]) tell(error, "%s", msg);
+}
+static size_t helper_pollfds(void)
 {
     size_t n = 0;
-    for (const unsigned char *p = (const unsigned char *)s, *end = p + len; p < end; n++) base_utf8_decode(&p, end);
+    const int fds[] = { child.out, child.err };
+    for (size_t i = 0; i < sizeof fds / sizeof *fds; i++)
+        if (fds[i] >= 0) child_fds[n++] = (struct pollfd){ .fd = fds[i], .events = POLLIN };
     return n;
 }
-static void secret_prompt(int which)
+
+static int modal_wait_cb(void *arg)
 {
-    wipe_secrets();
+    (void)arg;
+    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); return K_CLOSE; }
+    pump_child();
+    if (done || exiting) return K_CLOSE;
+    size_t nf = helper_pollfds();
+    int key = nf ? key_poll_many(child_fds, nf, 50) : key_poll_timeout(-1, child.pid ? 50 : 500);
+    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); return K_CLOSE; }
+    pump_child();
+    return key;
+}
+static void secret_notice(int status, const char *msg, void *arg)
+{
+    (void)status;
+    (void)arg;
+    if (msg && *msg) tell(1, "%s", msg);
+}
+
+struct secret_check { int min_chars; };
+static int secret_validate(const char *buf, void *arg)
+{
+    const struct secret_check *sc = arg;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)buf, *e = p + strlen(buf); p < e; n++) base_utf8_decode(&p, e);
+    if (!buf[0]) { tell(1, "%s", _("A nonempty secret is required.")); return 0; }
+    if (sc->min_chars > 0 && (int)n < sc->min_chars) {
+        tell(1, _("The debug-link password needs at least %d characters."), sc->min_chars);
+        return 0;
+    }
+    return 1;
+}
+
+/* Secret prompt with F2 reveal toggle; never passes secret bytes to textsel,
+ * supports full SECRET_MAX length, and wipes buffers before returning. */
+static int prompt_secret(const char *title, const char *subtitle, char *out, size_t size, int min_chars)
+{
+    char buf[SECRET_MAX + 1] = "", hint[LINE_MAXIMUM];
+    static const struct ui_edit_spec spec = {
+        .flags = UI_EDIT_PASSWORD | UI_EDIT_NO_COPY | UI_EDIT_RANGE | UI_EDIT_PASTE |
+                 UI_EDIT_READLINE | UI_EDIT_SECRET_LINE,
+        .notice = secret_notice,
+    };
+    struct secret_check sc = { .min_chars = min_chars };
+    snprintf(hint, sizeof hint, _("Keyboard: %s   F2 shows/hides the input so you can check the layout."), keyboard);
+    struct ui_prompt p = {
+        .bar_title = _("Rescue"), .title = title, .subtitle = subtitle, .hint = hint,
+        .footer = _("Enter: submit   Esc: cancel   F2: show/hide"), .notice = notice,
+        .edit = &spec, .reveal_f2 = 1, .validate = secret_validate, .on_help = help_cb,
+        .arg = &sc, .modal = { .wait = modal_wait_cb },
+    };
     textsel_clear();
-    text_all = 0;
-    modal = which;
-    notice[0] = '\0';
+    int r = ui_prompt_line(&p, buf, sizeof buf);
+    int ok = 0;
+    if (r == UI_FORM_QUIT) begin_exit();
+    else if (r == 1) { snprintf(out, size, "%s", buf); notice[0] = '\0'; ok = 1; }
+    else tell(0, "%s", _("Cancelled; nothing was requested."));
+    explicit_bzero(buf, sizeof buf);
+    return ok;
 }
-static int cmp_keymap_name(const void *a, const void *b)
-{
-    return strcmp((const char *)a, (const char *)b);
-}
+static int cmp_keymap_name(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 static int add_keymap_name(const char *path, const struct stat *st, int kind, struct FTW *ftw)
 {
     (void)st;
     const char *base = path + ftw->base, *dot = strstr(base, ".map");
     if (kind != FTW_F || !dot || (dot[4] && strcmp(dot + 4, ".gz") != 0) || nkeymap_names >= KEYMAPS_MAX ||
-        dot <= base || dot - base >= KEYMAP_NAME_MAX) {
-        return 0;
-    }
+        dot <= base || dot - base >= KEYMAP_NAME_MAX) return 0;
     char name[KEYMAP_NAME_MAX];
     snprintf(name, sizeof name, "%.*s", (int)(dot - base), base);
-    if (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.") != strlen(name)) {
-        return 0;
-    }
-    for (int i = 0; i < nkeymap_names; i++) {
-        if (strcmp(keymap_names[i], name) == 0) return 0;
-    }
+    if (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.") != strlen(name)) return 0;
+    for (int i = 0; i < nkeymap_names; i++) if (strcmp(keymap_names[i], name) == 0) return 0;
     snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "%s", name);
     return 0;
-}
-static void load_keymap_names(void)
-{
-    if (keymaps_loaded) return;
-    keymaps_loaded = 1;
-    nkeymap_names = 0;
-    const char *dir = getenv("LOCACHY_KEYMAPS_DIR");
-    if (!dir || !dir[0]) dir = RESCUE_KBD_KEYMAPS;
-    nftw(dir, add_keymap_name, 16, FTW_PHYS);
-    int has_us = 0;
-    for (int i = 0; i < nkeymap_names; i++) {
-        if (strcmp(keymap_names[i], "us") == 0) has_us = 1;
-    }
-    if (!has_us && nkeymap_names < KEYMAPS_MAX) {
-        snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "us");
-    }
-    if (nkeymap_names > 1) {
-        qsort(keymap_names, (size_t)nkeymap_names, sizeof keymap_names[0], cmp_keymap_name);
-    }
-}
-static int keymap_matches(int match[KEYMAPS_MAX])
-{
-    int count = 0;
-    if (filter[0]) {
-        /* Place exact match first so typing a layout name (e.g. "de") and
-         * pressing Enter selects that layout instead of an alphabetical prefix
-         * such as "amiga-de". */
-        for (int i = 0; i < nkeymap_names; i++) {
-            if (strcmp(keymap_names[i], filter) == 0) match[count++] = i;
-        }
-    }
-    for (int i = 0; i < nkeymap_names; i++) {
-        if (filter[0] && (strcmp(keymap_names[i], filter) == 0 || !strcasestr(keymap_names[i], filter))) continue;
-        match[count++] = i;
-    }
-    return count;
 }
 static void apply_layout_name(const char *name)
 {
     if (!name || !name[0] || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,.+") != strlen(name)) {
-        tell(1, "%s", _("Enter a standard console or XKB layout name."));
-        return;
+        tell(1, "%s", _("Enter a standard console or XKB layout name.")); return;
     }
     snprintf(next_keyboard, sizeof next_keyboard, "%s", name);
     unlink(RESCUE_KEYMAP_TMP);
     start_helper("keytable", next_keyboard, NULL);
-    modal = M_NONE;
+}
+static const char *pick_label_cb(int i, char *buf, size_t size, void *arg)
+{
+    int kind = *(const int *)arg;
+    if (kind == 0) {
+        const struct device *d = &state.devices[i];
+        char sz[64]; text_human_size(d->size, sz, sizeof sz);
+        snprintf(buf, size, "%s | %s | %s | %s | UUID %s", d->path, sz, d->label, d->model, d->uuid);
+        return buf;
+    }
+    if (kind == 1) {
+        const struct interface *v = &state.interfaces[i];
+        snprintf(buf, size, "%s | %s | %s", v->name, v->address, v->carrier ? _("carrier present") : _("no carrier"));
+        return buf;
+    }
+    return keymap_names[i];
+}
+static int keymap_is_current_cb(int i, void *arg) { (void)arg; return strcmp(keymap_names[i], keyboard) == 0; }
+struct keymap_pick_ctx { int kind; const char *quick; char typed[128]; };
+static int keymap_count_cb(void *arg)
+{
+    struct keymap_pick_ctx *ctx = arg;
+    ctx->typed[0] = '\0';
+    return nkeymap_names;
+}
+static int keymap_match_cb(int i, const char *flt, void *arg)
+{
+    struct keymap_pick_ctx *ctx = arg;
+    snprintf(ctx->typed, sizeof ctx->typed, "%s", flt);
+    return str_find_ci(keymap_names[i], flt) != NULL;
+}
+static int keymap_key_cb(int key, int mods, int sel_item, void *arg)
+{
+    (void)mods;
+    struct keymap_pick_ctx *ctx = arg;
+    if (key == K_F1 + 1 || key == K_F1 + 2) { ctx->quick = key == K_F1 + 1 ? "us" : "jp"; return -1; }
+    if (key == '\n' && sel_item < 0 && ctx->typed[0]) { ctx->quick = ctx->typed; return -1; }
+    if (key == K_F1 + 3) {
+        char custom[64] = "";
+        struct ui_prompt pr = {
+            .bar_title = _("Rescue"), .title = _("Enter console or XKB layout name"),
+            .on_help = help_cb, .modal = { .wait = modal_wait_cb },
+        };
+        int r = ui_prompt_line(&pr, custom, sizeof custom);
+        if (r == UI_FORM_QUIT) return UI_FORM_QUIT;
+        if (r == 1 && custom[0]) { snprintf(ctx->typed, sizeof ctx->typed, "%s", custom); ctx->quick = ctx->typed; return -1; }
+        return 1;
+    }
+    return 0;
+}
+static int run_confirm_yes(const char *title, const char *text, const char *yes_lbl, const char *no_lbl)
+{
+    int r = ui_ask_yes_run(&(struct ui_yes_spec){
+        .bar_title = _("Rescue"), .title = title, .text = text, .yes_label = yes_lbl, .no_label = no_lbl,
+        .footer = _("Press y to confirm, n or Esc to cancel."),
+        .on_help = help_cb, .modal = { .wait = modal_wait_cb },
+    });
+    if (r == UI_FORM_QUIT) { begin_exit(); return -1; }
+    return r;
 }
 static void do_action(int which)
 {
@@ -674,121 +607,160 @@ static void do_action(int which)
     if (which == A_KEYMAP) {
         if (windowed()) {
             tell(0, "%s", _("In a Wayland window, change the keyboard layout in desktop settings; Rescue uses that window's keys."));
-        } else {
-            load_keymap_names();
-            modal = M_LAYOUT; filter[0] = '\0'; pick_sel = pick_top = pick_offset = 0; text_all = 0; textsel_clear();
-            for (int i = 0; i < nkeymap_names; i++) {
-                if (strcmp(keymap_names[i], "us") == 0) { pick_sel = i; break; }
-            }
+            return;
         }
+        if (!keymaps_loaded) {
+            keymaps_loaded = 1; nkeymap_names = 0;
+            const char *dir = getenv("LOCACHY_KEYMAPS_DIR");
+            nftw(dir && dir[0] ? dir : RESCUE_KBD_KEYMAPS, add_keymap_name, 16, FTW_PHYS);
+            int has_us = 0;
+            for (int i = 0; i < nkeymap_names; i++) if (!strcmp(keymap_names[i], "us")) has_us = 1;
+            if (!has_us && nkeymap_names < KEYMAPS_MAX) snprintf(keymap_names[nkeymap_names++], sizeof keymap_names[0], "us");
+            if (nkeymap_names > 1) qsort(keymap_names, (size_t)nkeymap_names, sizeof keymap_names[0], cmp_keymap_name);
+        }
+        int init = 0, chosen = -1;
+        for (int i = 0; i < nkeymap_names; i++) if (!strcmp(keymap_names[i], keyboard)) { init = i; break; }
+        struct keymap_pick_ctx ctx = { .kind = 2 };
+        struct ui_pick p = {
+            .bar_title = _("Rescue"), .title = _("Keyboard layout"),
+            .subtitle = _("Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: cancel"),
+            .count_fn = keymap_count_cb, .initial = init, .filterable = 1, .show_back = 1,
+            .label = pick_label_cb, .match = keymap_match_cb, .is_current = keymap_is_current_cb,
+            .on_key = keymap_key_cb, .on_help = help_cb, .arg = &ctx, .modal = { .wait = modal_wait_cb },
+        };
+        int r = ui_pick_run(&p, &chosen);
+        if (r == UI_FORM_QUIT) { begin_exit(); return; }
+        if (ctx.quick) apply_layout_name(ctx.quick);
+        else if (r == 1 && chosen >= 0 && chosen < nkeymap_names) {
+            const char *pick = keymap_names[chosen];
+            for (int i = 0; ctx.typed[0] && i < nkeymap_names; i++)
+                if (strcmp(keymap_names[i], ctx.typed) == 0) { pick = keymap_names[i]; break; }
+            apply_layout_name(pick);
+        } else tell(0, "%s", _("Cancelled; nothing was requested."));
         return;
     }
     if (!known) { tell(1, "%s", _("State is not verified. Rescan or inspect status first.")); return; }
-    switch (which) {
-    case A_UNLOCK:
-        if (strcmp(state.state, "closed")) tell(1, "%s", _("Close the current target before selecting another."));
-        else if (!state.ndevices) tell(1, "%s", _("No encrypted target was found. Rescan after attaching its disk."));
-        else { modal = M_DEVICE; pick_sel = pick_top = 0; filter[0] = '\0'; text_all = 0; textsel_clear(); }
-        break;
-    case A_REPAIR:
-        if (state.repair_blocked) tell(1, _("Repair is blocked: %s"), state.esp_reason[0] ? state.esp_reason : _("the target ESP is not uniquely identified"));
-        else if (strcmp(state.state, "readonly")) tell(1, "%s", _("First unlock and inspect the target read-only."));
-        else { modal = M_CONFIRM; textsel_clear(); }
-        break;
-    case A_CLOSE: start_helper("close-target", NULL, NULL); break;
-    case A_START_LINK:
-        if (state.active) tell(1, "%s", _("The debug link is already active. Stop it before selecting another interface."));
-        else if (!state.ninterfaces) tell(1, "%s", _("No eligible wired interface was found. Rescan after attaching one."));
-        else { modal = M_INTERFACE; pick_sel = pick_top = 0; filter[0] = '\0'; text_all = 0; textsel_clear(); }
-        break;
-    case A_STOP_LINK: start_helper("stop-link", NULL, NULL); break;
-    case A_TERMINAL:
-        if (strcmp(state.state, "readwrite")) tell(1, "%s", _("Target terminal requires explicitly enabled read/write repair."));
-        else terminal();
-        break;
-    default: break;
+    if (which == A_CLOSE) { start_helper("close-target", NULL, NULL); return; }
+    if (which == A_STOP_LINK) { start_helper("stop-link", NULL, NULL); return; }
+    if (which == A_UNLOCK || which == A_START_LINK) {
+        int link = which == A_START_LINK, chosen = -1;
+        if (link ? state.active : strcmp(state.state, "closed") != 0) {
+            tell(1, "%s", link ? _("The debug link is already active. Stop it before selecting another interface.") :
+                                 _("Close the current target before selecting another."));
+            return;
+        }
+        int count = link ? state.ninterfaces : state.ndevices;
+        if (!count) {
+            tell(1, "%s", link ? _("No eligible wired interface was found. Rescan after attaching one.") :
+                                 _("No encrypted target was found. Rescan after attaching its disk."));
+            return;
+        }
+        int r = ui_pick_run(&(struct ui_pick){
+            .bar_title = _("Rescue"), .title = link ? _("Choose the dedicated wired debug interface") :
+                                                       _("Choose the encrypted target (read-only unlock)"),
+            .count = count, .filterable = 1, .show_back = 1, .label = pick_label_cb,
+            .on_help = help_cb, .arg = &link, .modal = { .wait = modal_wait_cb },
+        }, &chosen);
+        if (r == UI_FORM_QUIT) { begin_exit(); return; }
+        count = link ? state.ninterfaces : state.ndevices;
+        if (r != 1 || chosen < 0 || chosen >= count) { tell(0, "%s", _("Cancelled; nothing was requested.")); return; }
+        snprintf(pending, sizeof pending, "%s", link ? state.interfaces[chosen].name : state.devices[chosen].path);
+        notice[0] = '\0';
+        if (!link) {
+            if (prompt_secret(_("Disk passphrase (read-only unlock)"), pending, secret, sizeof secret, 0)) {
+                start_helper("unlock-readonly", pending, secret); wipe_secrets();
+            }
+            return;
+        }
+        for (;;) {
+            if (!prompt_secret(_("New debug-link password (at least 12 characters)"), pending, first_secret, sizeof first_secret, 12) ||
+                !prompt_secret(_("Repeat the debug-link password"), pending, secret, sizeof secret, 0)) { wipe_secrets(); return; }
+            if (strcmp(secret, first_secret) == 0) { start_helper("start-link", pending, secret); wipe_secrets(); return; }
+            wipe_secrets();
+            tell(1, "%s", _("The passwords did not match. Set the debug-link password again."));
+        }
+    } else if (which == A_REPAIR) {
+        if (state.repair_blocked) {
+            tell(1, _("Repair is blocked: %s"), state.esp_reason[0] ? state.esp_reason : _("the target ESP is not uniquely identified"));
+            return;
+        }
+        if (strcmp(state.state, "readonly")) { tell(1, "%s", _("First unlock and inspect the target read-only.")); return; }
+        char body[768];
+        snprintf(body, sizeof body, "%s | UUID %s\n\n%s\n%s", state.device, state.uuid,
+                 _("The read-only target will close and reopen read/write."),
+                 _("The next screen asks for the disk passphrase again. Y explicitly authorizes writes."));
+        int ok = run_confirm_yes(_("Enable write repairs on this target?"), body, _("Y: enable repair"), _("N: cancel"));
+        if (ok < 0) return;
+        if (!ok) { tell(0, "%s", _("Cancelled; nothing was requested.")); return; }
+        notice[0] = '\0';
+        if (prompt_secret(_("Disk passphrase (confirmed write repair)"), state.device, secret, sizeof secret, 0)) {
+            start_helper("enable-repair", "--confirm", secret); wipe_secrets();
+        }
+    } else if (which == A_TERMINAL) {
+        if (strcmp(state.state, "readwrite")) { tell(1, "%s", _("Target terminal requires explicitly enabled read/write repair.")); return; }
+        if (!windowed()) { textsel_clear(); pointer_release(); keys_release(); screen_release(); handed_screen = 1; }
+        pid_t pid = fork();
+        if (pid == 0) {
+            setpgid(0, 0);
+            char *const argv[] = { RESCUE_TERM, RESCUE_HELPER, "target-terminal", NULL };
+            if (own_keyboard) setenv("LOCACHY_KEYMAP_TABLE", RESCUE_KEYMAP, 1); else unsetenv("LOCACHY_KEYMAP_TABLE");
+            execv(RESCUE_TERM, argv); _exit(127);
+        }
+        if (pid < 0) {
+            if (handed_screen) { console_take(); screen_open(BASE_FONT); keys_open(); take_pointer(); handed_screen = 0; }
+            tell(1, _("Cannot start target terminal: %s"), strerror(errno)); return;
+        }
+        setpgid(pid, pid);
+        child = (struct child){ .pid = pid, .in = -1, .out = -1, .err = -1, .kind = HELPER_TERMINAL };
+        snprintf(child.command, sizeof child.command, "target-terminal");
+        tell(0, "%s", _("Target terminal is open. Exit it to return to Rescue."));
+        log_text(notice);
     }
 }
-static void submit_secret(void)
-{
-    if (!secret[0]) { tell(1, "%s", _("A nonempty secret is required.")); return; }
-    if (modal == M_LINK) {
-        if (characters(secret, strlen(secret)) < 12) { tell(1, "%s", _("The debug-link password needs at least 12 characters.")); return; }
-        memcpy(first_secret, secret, sizeof secret);
-        explicit_bzero(secret, sizeof secret);
-        secret_pos = 0; reveal = 0; modal = M_LINK_AGAIN;
-        return;
-    }
-    if (modal == M_LINK_AGAIN && strcmp(secret, first_secret)) {
-        wipe_secrets(); modal = M_LINK;
-        tell(1, "%s", _("The passwords did not match. Set the debug-link password again."));
-        return;
-    }
-    const char *command = modal == M_UNLOCK ? "unlock-readonly" : modal == M_REPAIR ? "enable-repair" : "start-link";
-    const char *arg = modal == M_REPAIR ? "--confirm" : pending;
-    start_helper(command, arg, secret);
-    wipe_secrets(); modal = M_NONE;
-}
-static void device_text(int index, char *out, size_t size)
-{
-    const struct device *d = &state.devices[index];
-    char sz[64]; text_human_size(d->size, sz, sizeof sz);
-    snprintf(out, size, "%s | %s | %s | %s | UUID %s", d->path, sz, d->label, d->model, d->uuid);
-}
-static void interface_text(int index, char *out, size_t size)
-{
-    const struct interface *v = &state.interfaces[index];
-    snprintf(out, size, "%s | %s | %s", v->name, v->address, v->carrier ? _("carrier present") : _("no carrier"));
-}
-static int matches(int match[ITEMS_MAX])
-{
-    int count = 0, total = modal == M_DEVICE ? state.ndevices : state.ninterfaces;
-    char line[LINE_MAXIMUM];
-    for (int i = 0; i < total; i++) {
-        if (modal == M_DEVICE) device_text(i, line, sizeof line); else interface_text(i, line, sizeof line);
-        if (!filter[0] || strcasestr(line, filter)) match[count++] = i;
-    }
-    return count;
-}
-static void choose_pick(void)
-{
-    int match[ITEMS_MAX], n = matches(match);
-    if (pick_sel < 0 || pick_sel >= n) return;
-    int which = modal, index = match[pick_sel];
-    snprintf(pending, sizeof pending, "%s", which == M_DEVICE ? state.devices[index].path : state.interfaces[index].name);
-    secret_prompt(which == M_DEVICE ? M_UNLOCK : M_LINK);
-}
-/* Wrap text at character boundaries, keeping long UUIDs, addresses and output
- * reachable on narrow screens instead of silently clipping their ends: the
- * bytes of s that fill one row of cells (at least one character). */
-static size_t cut_cells(const char *s, int cells)
-{
-    const unsigned char *at = (const unsigned char *)s, *end = at + strlen(s);
-    int used = 0;
-    while (at < end) {
-        const unsigned char *next = at;
-        int w = screen_char_cells(base_utf8_decode(&next, end)); /* as ui_cells counts it */
-        if (used + w > cells && at != (const unsigned char *)s) break;
-        at = next; used += w;
-        if (used >= cells) break;
-    }
-    return (size_t)(at - (const unsigned char *)s);
-}
-static void status_line(int width, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+__attribute__((format(printf, 2, 3)))
 static void status_line(int width, const char *fmt, ...)
 {
     char line[2048]; va_list ap;
     va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     const char *s = line;
     do {
-        size_t n = cut_cells(s, width);
+        size_t n = ui_cut(s, width > 1 ? width : 1, sizeof status_lines[0] - 1);
+        if (!n && *s) n = 1;
         if (nstatus == 128) return;
         snprintf(status_lines[nstatus++], sizeof status_lines[0], "%.*s", (int)n, s);
         s += n;
     } while (*s);
 }
-static void build_status(int width)
+static struct ui_kv_row output_line_cb(int index, char *buf, size_t size, void *arg)
 {
+    (void)buf; (void)size; (void)arg;
+    return (struct ui_kv_row){ .value = ui_log_line(&output_log, (size_t)index, NULL), .indent = 1, .right_pad = 1 };
+}
+static void draw_body_cb(struct ui_rect area, int focused, void *arg)
+{
+    (void)arg;
+    if (handed_screen) return;
+    textsel_frame();
+    if (area.rows < 4 || area.cols < 20) {
+        screen_text(area.col + 1, area.row, _("Enlarge the Rescue window. Ctrl+Q exits with cleanup."), ERROR, BG);
+        return;
+    }
+    if (session_closed) {
+        screen_text(area.col + 2, area.row, _("Rescue session closed"), ACCENT_TEXT, BG);
+        screen_text(area.col + 2, area.row + 2, _("The debug link is stopped and target filesystems are unmounted."), FG, BG);
+        const char *items[3] = { _("Start a new rescue session"), _("Reboot"), _("Power off") };
+        for (int i = 0; i < 3 && area.row + 4 + i * 2 < area.row + area.rows; i++) {
+            int on = closed_selected == i;
+            screen_fill(area.col + 1, area.row + 4 + i * 2, area.cols > 2 ? area.cols - 2 : 0, 1, on ? BAR : BG);
+            screen_text(area.col + 2, area.row + 4 + i * 2, items[i], on ? ACCENT_TEXT : FG, on ? BAR : BG);
+            ui_hit(area.col + 1, area.row + 4 + i * 2, area.cols > 2 ? area.cols - 2 : 0, 1, HIT_CLOSED + i);
+        }
+        return;
+    }
+    int status_h = area.rows / 2;
+    if (status_h > 10) status_h = 10;
+    if (status_h < 3) status_h = 3;
+    int act_y = area.row + status_h + 1, act_h = area.rows - status_h - 1, width = area.cols > 4 ? area.cols - 4 : 1;
     nstatus = 0; ssh[0] = '\0';
     status_line(width, _("Keyboard: %s"), keyboard);
     status_line(width, _("Target: %s%s"), state.state[0] ? state.state : _("unknown"), known ? "" : _(" (not verified)"));
@@ -801,442 +773,170 @@ static void build_status(int width)
     status_line(width, _("Mount: %s   Swap: %s   ESP: %s"), state.mount[0] ? state.mount : "-",
                 state.swap[0] ? state.swap : "-", state.esp[0] ? state.esp : "-");
     if (state.esp_reason[0]) status_line(width, _("ESP note: %s"), state.esp_reason);
-    if (state.repair_blocked) status_line(width, _("Repair blocked: %s"), state.esp_reason[0] ? state.esp_reason : _("the target ESP is not uniquely identified"));
+    if (state.repair_blocked)
+        status_line(width, _("Repair blocked: %s"), state.esp_reason[0] ? state.esp_reason : _("the target ESP is not uniquely identified"));
     status_line(width, _("Debug link: %s | %s | %s | %s"), state.active ? _("active") : _("off"),
                 state.link_state, state.interface, state.address);
     status_line(width, _("Host key: %s"), state.fingerprint[0] ? state.fingerprint : "-");
     if (state.active) {
-        char host[512];
-        size_t address_len = strcspn(state.address, "%");
-        snprintf(host, sizeof host, "%.*s%%<local-interface>", (int)address_len, state.address);
+        char host[512]; size_t len = strcspn(state.address, "%");
+        snprintf(host, sizeof host, "%.*s%%<local-interface>", (int)len, state.address);
         snprintf(ssh, sizeof ssh, "ssh -S none -p %d root@%s", state.port, host);
         status_line(width, "%s", ssh);
         status_line(width, _("SFTP: sftp -P %d root@[%s]"), state.port, host);
         status_line(width, "%s", _("Replace <local-interface> with the connecting computer's interface and verify the host-key fingerprint."));
     }
-    status_line(width, _("Found: %d encrypted targets, %d wired interfaces."),
-                state.ndevices, state.ninterfaces);
+    status_line(width, _("Found: %d encrypted targets, %d wired interfaces."), state.ndevices, state.ninterfaces);
+    if (status_scroll > nstatus - (status_h - 1)) status_scroll = nstatus - (status_h - 1);
+    if (status_scroll < 0) status_scroll = 0;
+    screen_fill(area.col, area.row, area.cols, 1, BAR);
+    screen_text(area.col + 1, area.row, _("Rescue status (a: copy SSH   f: copy fingerprint)"), FG, BAR);
+    ui_hit(area.col, area.row, area.cols, status_h + 1, HIT_STATUS);
+    for (int i = 0; i < status_h - 1 && status_scroll + i < nstatus; i++)
+        textsel_put(area.col + 2, area.row + 1 + i, status_lines[status_scroll + i], known ? FG : ERROR, BG);
+    if (act_h < 2) return;
+    screen_fill(area.col, act_y, area.cols, 1, focused ? ACCENT : BAR);
+    screen_text(area.col + 1, act_y, _("Actions (Enter: run)"), focused ? ON_ACCENT : FG, focused ? ACCENT : BAR);
+    int rows = act_h - 1, top = rescue_app.list_top, sel = rescue_app.list_sel;
+    if (sel < top) top = sel;
+    if (sel >= top + rows) top = sel - rows + 1;
+    if (top > NACTIONS - rows) top = NACTIONS - rows;
+    if (top < 0) top = 0;
+    rescue_app.list_top = top;
+    for (int i = 0; i < rows && top + i < NACTIONS; i++) {
+        int k = top + i, on = k == sel && focused;
+        char line[LINE_MAXIMUM];
+        snprintf(line, sizeof line, "%s%s", _(actions[k]), k == A_EXIT && (child.pid || exiting) ? _(" (cleanup required)") : "");
+        screen_fill(area.col, act_y + 1 + i, area.cols, 1, on ? BAR : BG);
+        screen_text(area.col + 1, act_y + 1 + i, line, on ? ACCENT_TEXT : FG, on ? BAR : BG);
+        ui_hit(area.col, act_y + 1 + i, area.cols, 1, UI_APP_HIT_LIST + i);
+    }
+    textsel_draw(ON_ACCENT, ACCENT);
 }
-static int clamp(int value, int max)
+static void sync_app(struct ui_app *app)
 {
-    return value < 0 ? 0 : value > max ? (max > 0 ? max : 0) : value;
-}
-static void layout(void)
-{
-    int cols = screen_cols(), rows = screen_rows();
-    status_h = rows / 3;
-    if (status_h > 12) status_h = 12;
-    if (status_h < 3) status_h = 3;
-    list_y = status_h + 3;
-    int available = rows - list_y - 3;
-    if (available < 4) available = 4;
-    if (cols >= 75) {
-        action_w = cols * 2 / 5;
-        if (action_w > 38) action_w = 38;
-        list_h = available - 1;
-        output_x = action_w + 1; output_y = list_y; output_h = available;
+    size_t nf = helper_pollfds();
+    app->extra_fds = nf ? child_fds : NULL;
+    app->nextra_fds = nf;
+    app->timeout_ms = child.pid ? 50 : 500;
+    app->notice = notice;
+    app->notice_role = notice_error ? THEME_ERROR : THEME_ACCENT_TEXT;
+    app->pane_visible = !session_closed && !handed_screen;
+    output_pane.nlines = (int)(output_log.count + !!output_log.used);
+    output_pane.bg = PANE; output_pane.fg = FG;
+    snprintf(output_hdr, sizeof output_hdr, _("Output (%d lines)%s"), output_pane.nlines, child.pid ? _(" (running)") : "");
+    app->pane_title = output_hdr;
+    static struct ui_app_button btns[3];
+    if (session_closed) {
+        btns[0] = (struct ui_app_button){ 'r', _("r: new session"), 1 };
+        btns[1] = (struct ui_app_button){ 'b', _("b: reboot"), 1 };
+        btns[2] = (struct ui_app_button){ 'p', _("p: power off"), 1 };
+        app->footer = _("Up/Down: choose   Enter: open");
     } else {
-        action_w = cols;
-        list_h = available / 3;
-        if (list_h < 2) list_h = 2;
-        output_x = 0; output_y = list_y + list_h + 1; output_h = available - list_h - 1;
+        btns[0] = (struct ui_app_button){ 'a', _("a: SSH"), 1 };
+        btns[1] = (struct ui_app_button){ 'f', _("f: fingerprint"), 1 };
+        btns[2] = (struct ui_app_button){ K_F1, _("F1: help"), 1 };
+        app->footer = _("Tab: pane  PgUp/PgDn: output  Ctrl+C: copy  Ctrl+Q: exit");
     }
+    app->buttons = btns; app->nbuttons = 3;
 }
-static void draw_output(void)
+static int rescue_on_tick(struct ui_app *app, void *arg)
 {
-    int width = screen_cols() - output_x - 3, body = output_h - 1;
-    if (width < 1 || body < 1) return;
-    /* Map wrapped visual rows without allocating a second copy of the log. */
-    static struct { int line; size_t offset, size; } rows[LOG_MAX * 64];
-    int total = 0;
-    for (int i = 0; i < log_count; i++) {
-        const char *s = log_lines[i]; size_t offset = 0;
-        do {
-            size_t n = cut_cells(s + offset, width);
-            if (total == (int)(sizeof rows / sizeof rows[0])) break;
-            rows[total].line = i; rows[total].offset = offset; rows[total++].size = n;
-            offset += n;
-        } while (s[offset]);
-    }
-    output_scroll = clamp(output_scroll, total - body);
-    int first = total - body - output_scroll;
-    if (first < 0) first = 0;
-    char line[LINE_MAXIMUM];
-    screen_fill(output_x, output_y, screen_cols() - output_x, output_h, PANE);
-    screen_fill(output_x, output_y, screen_cols() - output_x, 1, focus == F_OUTPUT ? ACCENT : BAR);
-    snprintf(line, sizeof line, _("Output: %d-%d / %d%s"), total ? first + 1 : 0,
-             first + body < total ? first + body : total, total, child.pid ? _(" (running)") : "");
-    textsel_put(output_x + 1, output_y, line, focus == F_OUTPUT ? ON_ACCENT : FG, focus == F_OUTPUT ? ACCENT : BAR);
-    ui_hit(output_x, output_y, screen_cols() - output_x, output_h, HIT_OUTPUT);
-    for (int r = 0; r < body && first + r < total; r++) {
-        int k = first + r;
-        snprintf(line, sizeof line, "%.*s", (int)rows[k].size, log_lines[rows[k].line] + rows[k].offset);
-        textsel_put(output_x + 1, output_y + 1 + r, line, FG, PANE);
-    }
+    (void)arg;
+    if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); }
+    pump_child();
+    if (done) return UI_APP_EXIT;
+    sync_app(app);
+    if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
+    return UI_APP_REDRAW;
 }
-static void draw_modal(void)
+static int rescue_on_quit(void *arg) { (void)arg; begin_exit(); return done; }
+static int rescue_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
+                           const struct ui_pointer *ptr, void *arg)
 {
-    char line[LINE_MAXIMUM];
-    int cols = screen_cols(), rows = screen_rows();
-    screen_fill(0, 1, cols, rows - 2, BG);
-    ui_hits_clear(); textsel_frame();
-    if (modal == M_DEVICE || modal == M_INTERFACE) {
-        int match[ITEMS_MAX], n = matches(match), height = rows - 8;
-        if (height < 1) height = 1;
-        pick_sel = clamp(pick_sel, n - 1);
-        if (pick_sel < pick_top) pick_top = pick_sel;
-        if (pick_sel >= pick_top + height) pick_top = pick_sel - height + 1;
-        screen_text(2, 2, modal == M_DEVICE ? _("Choose the encrypted target (read-only unlock)") : _("Choose the dedicated wired debug interface"), ACCENT_TEXT, BG);
-        snprintf(line, sizeof line, _("Filter: %s_   %d matches"), filter, n);
-        screen_text(2, 3, line, FG, BG);
-        for (int i = 0; i < height && pick_top + i < n; i++) {
-            int k = pick_top + i, on = k == pick_sel;
-            if (modal == M_DEVICE) device_text(match[k], line, sizeof line); else interface_text(match[k], line, sizeof line);
-            screen_fill(1, 5 + i, cols - 2, 1, on ? ACCENT : BG);
-            const unsigned char *from = (const unsigned char *)line, *end = from + strlen(line);
-            for (int offset = 0; from < end && offset < pick_offset; offset++) base_utf8_decode(&from, end);
-            screen_text(2, 5 + i, (const char *)from, on ? ON_ACCENT : FG, on ? ACCENT : BG);
-            ui_hit(1, 5 + i, cols - 2, 1, HIT_PICK + k);
+    (void)arg;
+    if (ev == UI_APP_EV_SHOWN) return UI_APP_REDRAW;
+    if (ev == UI_APP_EV_CANCEL) { textsel_clear(); return UI_APP_REDRAW; }
+    if (exiting) return UI_APP_CONT;
+    if (ev == UI_APP_EV_POINTER && ptr && ptr->event) {
+        const struct pointer_event *e = ptr->event;
+        if (e->cancelled) { textsel_pointer(e, 0); return UI_APP_REDRAW; }
+        if (e->wheel) {
+            if (session_closed) closed_selected = closed_selected - e->wheel < 0 ? 0 : closed_selected - e->wheel > 2 ? 2 : closed_selected - e->wheel;
+            else if (index == HIT_STATUS) status_scroll -= e->wheel * 3;
+            else { app->list_sel -= e->wheel; if (app->list_sel < 0) app->list_sel = 0; if (app->list_sel >= NACTIONS) app->list_sel = NACTIONS - 1; }
+            return UI_APP_REDRAW;
         }
-        int x = ui_button(1, rows - 3, _("Enter: choose"), HIT_KEY + '\n');
-        ui_button(x, rows - 3, _("Esc: cancel"), HIT_KEY + 27);
-    } else if (modal == M_LAYOUT) {
-        static int match[KEYMAPS_MAX];
-        int n = keymap_matches(match), height = rows - 9;
-        if (height < 1) height = 1;
-        pick_sel = clamp(pick_sel, n - 1);
-        if (pick_sel < pick_top) pick_top = pick_sel;
-        if (pick_sel >= pick_top + height) pick_top = pick_sel - height + 1;
-        screen_text(2, 2, _("Keyboard layout (Up/Down/PgUp/PgDn: list; type to filter or enter a layout)"), ACCENT_TEXT, BG);
-        snprintf(line, sizeof line, _("Filter / layout: %s_   %d matches"), filter, n);
-        screen_text(2, 3, line, FG, BG);
-        if (n == 0) {
-            screen_text(2, 5, _("No installed keymap matches; press Enter to try the typed layout name."), DIM, BG);
+        if (!session_closed && textsel_pointer_copy(e, index == HIT_STATUS,
+                                                     copy_notice, NULL) != TEXTSEL_NONE) return UI_APP_REDRAW;
+        if (e->pressed && e->button == BTN_LEFT && session_closed && index >= HIT_CLOSED && index < HIT_CLOSED + 3) {
+            closed_selected = index - HIT_CLOSED; key = '\n'; goto closed_key;
         }
-        for (int i = 0; i < height && pick_top + i < n; i++) {
-            int k = pick_top + i, on = k == pick_sel;
-            const char *name = keymap_names[match[k]];
-            snprintf(line, sizeof line, "%s%s", name, strcmp(name, keyboard) == 0 ? _("  (current)") : "");
-            screen_fill(1, 5 + i, cols - 2, 1, on ? ACCENT : BG);
-            screen_text(2, 5 + i, line, on ? ON_ACCENT : FG, on ? ACCENT : BG);
-            ui_hit(1, 5 + i, cols - 2, 1, HIT_PICK + k);
+        return UI_APP_CONT;
+    }
+    if (ev == UI_APP_EV_ACTIVATE && !session_closed) {
+        do_action(index); sync_app(app);
+        if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
+        return done ? UI_APP_EXIT : UI_APP_REDRAW;
+    }
+    if (ev == UI_APP_EV_BUTTON) { key = index; mods = 0; }
+    else if (ev != UI_APP_EV_KEY) return UI_APP_CONT;
+    if (session_closed) {
+closed_key:
+        if (child.pid) return UI_APP_CONT;
+        if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
+            closed_selected = key == K_BOL ? 0 : key == K_EOL ? 2 : closed_selected + (key == K_UP ? -1 : 1);
+            if (closed_selected < 0) closed_selected = 0;
+            if (closed_selected > 2) closed_selected = 2;
+            return UI_APP_REDRAW;
         }
-        int x = ui_button(1, rows - 4, _("US"), HIT_KEY + K_F1 + 1);
-        ui_button(x, rows - 4, _("Japanese JIS"), HIT_KEY + K_F1 + 2);
-        x = ui_button(1, rows - 3, _("Enter: apply"), HIT_KEY + '\n');
-        ui_button(x, rows - 3, _("Esc: cancel"), HIT_KEY + 27);
-    } else if (modal == M_CONFIRM) {
-        screen_text(2, 2, _("Enable write repairs on this target?"), ERROR, BG);
-        snprintf(line, sizeof line, "%s | UUID %s", state.device, state.uuid);
-        screen_text(2, 4, line, FG, BG);
-        screen_text(2, 6, _("The read-only target will close and reopen read/write."), FG, BG);
-        screen_text(2, 7, _("The next screen asks for the disk passphrase again. Y explicitly authorizes writes."), ERROR, BG);
-        int x = ui_button(1, rows - 3, _("Y: enable repair"), HIT_KEY + 'y');
-        ui_button(x, rows - 3, _("N: cancel"), HIT_KEY + 27);
-    } else {
-        const char *label = modal == M_UNLOCK ? _("Disk passphrase (read-only unlock)") : modal == M_REPAIR ?
-                            _("Disk passphrase (confirmed write repair)") : modal == M_LINK ?
-                            _("New debug-link password (at least 12 characters)") : _("Repeat the debug-link password");
-        screen_text(2, 2, label, ACCENT_TEXT, BG);
-        screen_text(2, 3, modal == M_REPAIR ? state.device : pending, DIM, BG);
-        snprintf(line, sizeof line, _("Keyboard: %s   F2 shows/hides the input so you can check the layout."), keyboard);
-        screen_text(2, 4, line, DIM, BG);
-        char shown[SECRET_MAX + 1];
-        size_t cursor;
-        if (reveal) { memcpy(shown, secret, sizeof shown); cursor = secret_pos; }
-        else { size_t n = characters(secret, strlen(secret)); memset(shown, '*', n); shown[n] = '\0';
-               cursor = characters(secret, secret_pos); }
-        /* Keep the cursor visible without ever giving secret text to textsel. */
-        const unsigned char *from = (const unsigned char *)shown, *end = from + strlen(shown);
-        while ((size_t)((const char *)from - shown) < cursor && ui_cells((const char *)from) > cols - 5)
-            base_utf8_decode(&from, end);
-        size_t skip = (size_t)((const char *)from - shown);
-        snprintf(line, sizeof line, "%.*s_%s", (int)(cursor - skip), shown + skip, shown + cursor);
-        screen_text(2, 5, line, FG, BG);
-        explicit_bzero(shown, sizeof shown); explicit_bzero(line, sizeof line);
-        int x = ui_button(1, rows - 3, _("Enter: submit"), HIT_KEY + '\n');
-        x = ui_button(x, rows - 3, _("Esc: cancel"), HIT_KEY + 27);
-        ui_button(x, rows - 3, reveal ? _("F2: hide") : _("F2: show"), HIT_KEY + K_F1 + 1);
-    }
-}
-static void draw_closed(void)
-{
-    int cols = screen_cols(), rows = screen_rows();
-    screen_text(2, 2, _("Rescue session closed"), ACCENT_TEXT, BG);
-    screen_text(2, 4, _("The debug link is stopped and target filesystems are unmounted."), FG, BG);
-    if (power_confirmation) {
-        screen_text(2, 7, power_confirmation == 1 ? _("Reboot this computer?") : _("Power off this computer?"), ERROR, BG);
-        int x = ui_button(2, 9, _("Y: confirm"), HIT_KEY + 'y');
-        ui_button(x, 9, _("N / Esc: cancel"), HIT_KEY + 'n');
-    } else {
-        const char *items[] = { _("Start a new rescue session"), _("Reboot"), _("Power off") };
-        for (int i = 0; i < 3; i++) {
-            int on = closed_selected == i;
-            screen_fill(1, 7 + i * 2, cols > 2 ? cols - 2 : 0, 1, on ? BAR : BG);
-            screen_text(2, 7 + i * 2, items[i], on ? ACCENT_TEXT : FG, on ? BAR : BG);
-            ui_hit(1, 7 + i * 2, cols > 2 ? cols - 2 : 0, 1, HIT_ACTION + i);
+        if (key == 'r') closed_selected = 0;
+        else if (key == 'b') closed_selected = 1;
+        else if (key == 'p') closed_selected = 2;
+        else if (key != '\n' && key != ' ') return UI_APP_CONT;
+        if (closed_selected) {
+            int ok = run_confirm_yes(closed_selected == 2 ? _("Power off this computer?") : _("Reboot this computer?"),
+                                     _("All rescue resources are closed."), _("Y: confirm"), _("N / Esc: cancel"));
+            if (ok > 0) start_helper(closed_selected == 2 ? "poweroff" : "reboot", NULL, NULL);
+            else if (ok == 0) tell(0, "%s", _("Cancelled; the rescue session remains closed."));
+        } else {
+            session_closed = known = status_scroll = 0;
+            app->list_sel = app->list_top = 0;
+            ui_log_reset(&output_log);
+            notice[0] = '\0';
+            say("rescue: new session"); start_helper("status", NULL, NULL);
         }
-        screen_text(2, rows - 3, _("Up/Down: choose   Enter: open   r: new session   b: reboot   p: power off"), DIM, BG);
+        sync_app(app);
+        return done ? UI_APP_EXIT : UI_APP_REDRAW;
     }
-}
-static void draw(void)
-{
-    if (handed_screen) return;
-    int cols = screen_cols(), rows = screen_rows();
-    ui_hits_clear(); textsel_frame();
-    screen_fill(0, 0, cols, rows, BG);
-    if (rows < 16 || cols < 24) {
-        screen_text(1, 2, _("Enlarge the Rescue window. Ctrl+Q exits with cleanup."), ERROR, BG);
-    } else if (session_closed) {
-        draw_closed();
-    } else if (modal != M_NONE) {
-        draw_modal();
-    } else {
-        layout(); build_status(cols - 4);
-        screen_fill(0, 1, cols, 1, focus == F_STATUS ? ACCENT : BAR);
-        screen_text(1, 1, _("Rescue status (Tab: change pane; arrows / wheel: scroll)"), focus == F_STATUS ? ON_ACCENT : FG,
-                    focus == F_STATUS ? ACCENT : BAR);
-        status_scroll = clamp(status_scroll, nstatus - status_h);
-        ui_hit(0, 1, cols, status_h + 1, HIT_STATUS);
-        for (int i = 0; i < status_h && status_scroll + i < nstatus; i++)
-            textsel_put(2, 2 + i, status_lines[status_scroll + i], known ? FG : ERROR, BG);
-        if (selected < action_top) action_top = selected;
-        if (selected >= action_top + list_h) action_top = selected - list_h + 1;
-        screen_fill(0, list_y, action_w, 1, focus == F_ACTIONS ? ACCENT : BAR);
-        screen_text(1, list_y, _("Actions (Enter: run)"), focus == F_ACTIONS ? ON_ACCENT : FG, focus == F_ACTIONS ? ACCENT : BAR);
-        char action_line[LINE_MAXIMUM];
-        for (int i = 0; i < list_h && action_top + i < NACTIONS; i++) {
-            int k = action_top + i, on = selected == k && focus == F_ACTIONS;
-            screen_fill(0, list_y + 1 + i, action_w, 1, on ? BAR : BG);
-            snprintf(action_line, sizeof action_line, "%s%s", _(actions[k]),
-                     k == A_EXIT && (child.pid || exiting) ? _(" (cleanup required)") : "");
-            screen_text(1, list_y + 1 + i, action_line, on ? ACCENT_TEXT : FG, on ? BAR : BG);
-            ui_hit(0, list_y + 1 + i, action_w, 1, HIT_ACTION + k);
-        }
-        draw_output(); textsel_draw(ON_ACCENT, ACCENT);
-        /* TRANSLATORS: Tab, PgUp, PgDn, Ctrl+C, Ctrl+Q and F1 are key names; keep them. */
-        screen_text(1, rows - 3, _("Tab: pane  PgUp/PgDn: output  Ctrl+C: copy  a: SSH  f: fingerprint  Ctrl+Q: exit  F1: help"),
-                    DIM, BG);
-    }
-    screen_text(1, rows - 1, notice, notice_error ? ERROR : ACCENT_TEXT, BG);
-    screen_bar(_("Rescue"), NULL);
-    screen_flush();
-}
-static void copy_value(int primary, const char *text)
-{
-    char msg[512];
-    int error = textsel_copy(primary, text, msg, sizeof msg) == 1; /* 2: partly copied, said in msg */
-    if (msg[0]) tell(error, "%s", msg);
-}
-/* A typed line's Ctrl+C or Ctrl+X (ui_line_edit_key's copy): a filter is
- * copied as the panes are; a secret (text NULL) never is. */
-static void line_copy(const char *text, int cut)
-{
-    (void)cut;
-    if (text) copy_value(0, text);
-    else tell(1, "%s", _("A password is never copied."));
-}
-/* One key of a line being typed (a filter, a secret, a layout name): the keys
- * of every typed line (ui_line_edit_key; Ctrl+A selects it all: text_all);
- * what keys type that does not fit is refused aloud. */
-static int edit(int key, int mods, char *text, size_t size, size_t *pos, unsigned flags)
-{
-    if (ui_line_edit_key(key, mods, text, size, pos, &text_all, flags, line_copy)) return 1;
-    if (keys_typed(key)) tell(1, "%s", _("Input is too long; nothing was added."));
-    return 0;
-}
-static void copy_key(int key)
-{
-    if (key == 'a' && known && state.active && ssh[0]) copy_value(0, ssh);
-    else if (key == 'f' && known && state.fingerprint[0]) copy_value(0, state.fingerprint);
-    else {
-        char *text = textsel_get();
-        if (text && text[0]) copy_value(0, text);
-        else tell(0, "%s", _("Select status or output text with the pointer; a copies SSH, f copies the fingerprint."));
-        free(text);
-    }
-}
-static int pointer_key(void)
-{
-    const struct pointer_event *e = pointer_last();
-    if (e->cancelled) {
-        textsel_pointer(e, 0);
-        return 0;
-    }
-    int hit = ui_hit_at(e->col, e->row);
-    if (e->wheel) {
-        if (session_closed) closed_selected = clamp(closed_selected - e->wheel, 2);
-        else if (modal == M_DEVICE || modal == M_INTERFACE || modal == M_LAYOUT) pick_sel -= e->wheel;
-        else if (!modal && hit == HIT_STATUS) status_scroll = clamp(status_scroll - e->wheel * 3, nstatus - status_h);
-        else if (!modal && hit == HIT_OUTPUT) output_scroll = clamp(output_scroll + e->wheel * 3, LOG_MAX * 64);
-        else if (!modal) selected = clamp(selected - e->wheel, NACTIONS - 1);
-        return 0;
-    }
-    if (!modal && !session_closed) {
-        int got = textsel_pointer(e, hit == HIT_STATUS || hit == HIT_OUTPUT);
-        if (got == TEXTSEL_MADE) {
-            char *text = textsel_get(); if (text && text[0]) copy_value(1, text); free(text);
-        }
-        if (got != TEXTSEL_NONE) return 0;
-    }
-    if (!e->pressed || e->button != BTN_LEFT) return 0;
-    if (hit >= HIT_PICK && (modal == M_DEVICE || modal == M_INTERFACE || modal == M_LAYOUT)) {
-        pick_sel = hit - HIT_PICK;
-        return e->clicks >= 2 ? '\n' : 0;
-    }
-    if (hit >= HIT_KEY && hit < HIT_STATUS) return hit - HIT_KEY;
-    if (session_closed && hit >= HIT_ACTION && hit < HIT_ACTION + 3) {
-        closed_selected = hit - HIT_ACTION; return '\n';
-    }
-    if (!modal && hit >= HIT_ACTION && hit < HIT_ACTION + NACTIONS) {
-        selected = hit - HIT_ACTION; focus = F_ACTIONS; return '\n';
-    }
-    if (hit == HIT_STATUS) focus = F_STATUS;
-    if (hit == HIT_OUTPUT) focus = F_OUTPUT;
-    return 0;
-}
-static void handle_closed(int key, int mods, int act)
-{
-    if (child.pid) return;
-    if (power_confirmation) {
-        /* y answers yes; n and Esc no; any other key (home's, Enter) waits */
-        int requested = power_confirmation, plain = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META));
-        if (plain && (key == 'y' || key == 'Y')) {
-            power_confirmation = 0;
-            start_helper(requested == 1 ? "reboot" : "poweroff", NULL, NULL);
-        } else if (act == ACT_CANCEL || (plain && (key == 'n' || key == 'N'))) {
-            power_confirmation = 0;
-            tell(0, "%s", _("Cancelled; the rescue session remains closed."));
-        }
-        return;
-    }
-    if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
-        closed_selected = key == K_BOL ? 0 : key == K_EOL ? 2 :
-                          clamp(closed_selected + (key == K_UP ? -1 : 1), 2);
-        return;
-    }
-    if (key == 'r') closed_selected = 0;
-    else if (key == 'b') closed_selected = 1;
-    else if (key == 'p') closed_selected = 2;
-    else if (key != '\n' && key != ' ') return;
-    if (closed_selected) {
-        power_confirmation = closed_selected;
-        textsel_clear();
-    } else {
-        session_closed = 0;
-        known = selected = action_top = focus = status_scroll = output_scroll = 0;
-        log_count = 0;
-        partial[0] = notice[0] = '\0';
-        say("rescue: new session");
-        start_helper("status", NULL, NULL);
-    }
-}
-/* F1's own keys (ui_help; every program's follow them). Rescue runs on the
- * live medium, without process 1. */
-static const struct ui_help_line rescue_keys[] = {
-    { "Tab, Shift+Tab", N_("The next or previous pane: status, actions, output") },
-    { "Up, Down, Home, End", N_("Choose an action; scroll the status or the output") },
-    { "PgUp, PgDn", N_("Scroll the output") },
-    { "Enter, Space", N_("Run the chosen action; choose in a list") },
-    { "Ctrl+C", N_("Copy the text selected with the pointer") },
-    { "a, f", N_("Copy the SSH command or the fingerprint") },
-    { "Esc", N_("Cancel a question or a list; nothing at the top") },
-    { "F2", N_("Show or hide what is typed (a passphrase)") },
-    { "Ctrl+Q", N_("Exit Rescue, with its cleanup") },
-    { "Ctrl+A, Home, End", N_("In a line you type: select all, the start, the end") },
-    { "y, n", N_("A question: y yes; n or Esc no") },
-    { NULL, NULL },
-};
-
-/* F1 over the screen; the window's close or Ctrl+Q there exits, as it does here. */
-static void help_screen(void)
-{
-    if (ui_help(_("Rescue keys"), rescue_keys) == ACT_QUIT) begin_exit();
-}
-
-/* One key, or a pointer event (as its button's key, with no modifiers). */
-static void handle(int key)
-{
-    int mods = keys_modifiers();
-    if (key == K_POINTER) {
-        key = pointer_key();
-        mods = 0;
-    }
-    if (!key || key == K_SHOWN) return;
-    /* In a question or a line typed, q is a letter: only Esc is cancel there. */
-    int act = modal ? key_action(key, mods) : key_list_action(key, mods), plain = !(mods & (KEYS_ALT | KEYS_META));
-    if (act == ACT_QUIT) { begin_exit(); return; } /* Ctrl+Q, the window's close, Alt+F4 */
-    if (act == ACT_HELP) { help_screen(); return; }
-    if (exiting) return;
-    if (session_closed) { handle_closed(key, mods, act); return; }
-    if (modal) {
-        int picker = modal == M_DEVICE || modal == M_INTERFACE || modal == M_LAYOUT;
-        if (act == ACT_CANCEL && picker && filter[0]) { /* Esc: the filter goes first */
-            filter[0] = '\0';
-            pick_sel = pick_top = 0;
-            text_all = 0;
-            return;
-        }
-        if (act == ACT_CANCEL || (modal == M_CONFIRM && plain && (key == 'n' || key == 'N'))) {
-            wipe_secrets(); modal = M_NONE; tell(0, "%s", _("Cancelled; nothing was requested.")); return;
-        }
-        if (modal == M_CONFIRM) { if (plain && (key == 'y' || key == 'Y')) secret_prompt(M_REPAIR); return; }
-        if (modal == M_LAYOUT) {
-            if (key == K_F1 + 1 || key == K_F1 + 2) {
-                apply_layout_name(key == K_F1 + 1 ? "us" : "jp");
-                return;
-            }
-            if (key == '\n') {
-                static int match[KEYMAPS_MAX];
-                int n = keymap_matches(match);
-                if (n > 0) {
-                    apply_layout_name(keymap_names[match[clamp(pick_sel, n - 1)]]);
-                } else {
-                    apply_layout_name(filter);
-                }
-                return;
-            }
-            if (key == K_UP) pick_sel--;
-            else if (key == K_DOWN) pick_sel++;
-            else if (key == K_PGUP) pick_sel -= screen_rows() - 9;
-            else if (key == K_PGDN) pick_sel += screen_rows() - 9;
-            else if (key == K_BOL) pick_sel = 0;
-            else if (key == K_EOL) pick_sel = KEYMAPS_MAX;
-            else { size_t pos = strlen(filter); if (edit(key, mods, filter, sizeof filter, &pos, 0)) pick_sel = pick_top = 0; }
-            return;
-        }
-        if (picker) {
-            if (key == '\n') choose_pick();
-            else if (key == K_UP) pick_sel--;
-            else if (key == K_DOWN) pick_sel++;
-            else if (key == K_PGUP) pick_sel -= screen_rows() - 8;
-            else if (key == K_PGDN) pick_sel += screen_rows() - 8;
-            else if (key == K_BOL) pick_sel = 0;
-            else if (key == K_EOL) pick_sel = ITEMS_MAX;
-            else if (key == K_LEFT) pick_offset = clamp(pick_offset - 8, LINE_MAXIMUM);
-            else if (key == K_RIGHT) pick_offset = clamp(pick_offset + 8, LINE_MAXIMUM);
-            else { size_t pos = strlen(filter); if (edit(key, mods, filter, sizeof filter, &pos, 0)) pick_sel = pick_top = 0; }
-        } else if (key == '\n') submit_secret();
-        else if (key == K_F1 + 1) reveal = !reveal;
-        else edit(key, mods, secret, sizeof secret, &secret_pos, UI_LINE_HIDDEN);
-        return;
-    }
-    if (act == ACT_CANCEL) { textsel_clear(); return; } /* at the top, nothing: q is Esc too */
-    if (act == ACT_NEXT_FIELD) { focus = (focus + 1) % 3; return; }
-    if (act == ACT_PREV_FIELD) { focus = (focus + 2) % 3; return; }
+    int act = key_list_action(key, mods), plain = !(mods & (KEYS_ALT | KEYS_META | KEYS_CTRL));
+    if (act == ACT_HELP) { help_cb(NULL); sync_app(app); return done ? UI_APP_EXIT : UI_APP_REDRAW; }
     if (act == ACT_COPY || (plain && (key == 'a' || key == 'f'))) {
-        copy_key(act == ACT_COPY ? 0 : key); /* 0: what is selected */
-        return;
+        if (act != ACT_COPY && key == 'a' && known && state.active && ssh[0]) copy_value(0, ssh);
+        else if (act != ACT_COPY && key == 'f' && known && state.fingerprint[0]) copy_value(0, state.fingerprint);
+        else {
+            char *t = textsel_get();
+            if (t && t[0]) copy_value(0, t);
+            else tell(0, "%s", _("Select status or output text with the pointer; a copies SSH, f copies the fingerprint."));
+            free(t);
+        }
+        return UI_APP_REDRAW;
     }
-    if (key == K_PGUP || key == K_PGDN) {
-        output_scroll = clamp(output_scroll + (key == K_PGUP ? 8 : -8), LOG_MAX * 64); return;
+    if (key == K_PGUP || key == K_PGDN) { ui_pane_key(&output_pane, key, mods); return UI_APP_REDRAW; }
+    if (app->focus == UI_FOCUS_LIST) {
+        if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
+            app->list_sel = key == K_BOL ? 0 : key == K_EOL ? NACTIONS - 1 : app->list_sel + (key == K_UP ? -1 : 1);
+            if (app->list_sel < 0) app->list_sel = 0;
+            if (app->list_sel >= NACTIONS) app->list_sel = NACTIONS - 1;
+            return UI_APP_REDRAW;
+        }
+        if (key == '\n' || key == ' ') {
+            do_action(app->list_sel); sync_app(app);
+            if (handed_screen) { app->dirty = 0; return UI_APP_CONT; }
+            return done ? UI_APP_EXIT : UI_APP_REDRAW;
+        }
     }
-    if (key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) {
-        int delta = key == K_UP ? -1 : 1;
-        if (focus == F_ACTIONS) selected = key == K_BOL ? 0 : key == K_EOL ? NACTIONS - 1 : clamp(selected + delta, NACTIONS - 1);
-        else if (focus == F_STATUS) status_scroll = key == K_BOL ? 0 : key == K_EOL ? nstatus : clamp(status_scroll + delta, nstatus - status_h);
-        else output_scroll = key == K_BOL ? LOG_MAX * 64 : key == K_EOL ? 0 : clamp(output_scroll - delta, LOG_MAX * 64);
-    } else if ((key == '\n' || key == ' ') && focus == F_ACTIONS) do_action(selected);
+    return UI_APP_CONT;
 }
 int main(void)
 {
@@ -1244,34 +944,33 @@ int main(void)
     if (setrlimit(RLIMIT_CORE, &core) < 0) return 1;
     const char *boot = getenv("LOCACHY_RESCUE_BOOT");
     boot_session = boot && !strcmp(boot, "1");
-    if (session_lock() < 0) {
-        fprintf(stderr, "rescue: cannot lock the private UI session (another Rescue may be running)\n");
-        return 1;
-    }
-    atexit(restore);
-    signal(SIGPIPE, SIG_IGN);
+    if (session_lock() < 0) { fprintf(stderr, "rescue: cannot lock the private UI session (another Rescue may be running)\n"); return 1; }
+    atexit(restore); signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal); signal(SIGINT, on_signal); signal(SIGHUP, on_signal); signal(SIGQUIT, on_signal);
-    base_language_reload();
-    console_take();
-    if (!screen_open(BASE_FONT)) {
-        fprintf(stderr, "rescue: no screen to use\n");
-        restore(); return 1;
+    base_language_reload(); console_take();
+    if (!screen_open(BASE_FONT)) { fprintf(stderr, "rescue: no screen to use\n"); restore(); return 1; }
+    if (ui_log_init(&output_log, &(struct ui_log_spec){
+            .max_lines = LOG_MAX, .max_line = LINE_MAXIMUM - 1,
+            .flags = UI_LOG_CR_RECORD | UI_LOG_SANITIZE,
+        }, NULL) < 0) {
+        fprintf(stderr, "rescue: output log: %s\n", strerror(errno));
+        restore();
+        return 1;
     }
     keys_leds(1); keys_open(); take_pointer();
     const char *layout_name = keys_layout_name("console");
     snprintf(keyboard, sizeof keyboard, "%s", windowed() ? _("desktop window layout") : layout_name ? layout_name : "us");
-    say("rescue: started");
-    start_helper("status", NULL, NULL);
-    while (!done) {
-        draw();
-        /* The helper's stdout can wake input polling; stderr and stdin use
-         * zero-time poll in pump_child, at most 50 ms later. Wayland events
-         * are always dispatched by the base, including while a helper runs. */
-        int key = key_poll_timeout(child.out, child.pid ? 50 : 500);
-        if (interrupted) { interrupted = 0; signal_exit = 1; begin_exit(); }
-        pump_child();
-        handle(key);
-    }
+    say("rescue: started"); start_helper("status", NULL, NULL);
+    output_pane.line = output_line_cb; output_pane.put = textsel_put;
+    rescue_app = (struct ui_app){
+        .bar_title = _("Rescue"), .list_count = NACTIONS, .single_click_activate = 1,
+        .draw_body = draw_body_cb, .pane = &output_pane, .pane_min_rows = 5, .pane_pct = 38,
+        .focus = UI_FOCUS_LIST, .timeout_ms = 50,
+        .on_tick = rescue_on_tick, .on_event = rescue_on_event, .on_help = help_cb, .on_quit = rescue_on_quit,
+    };
+    sync_app(&rescue_app);
+    ui_app_run(&rescue_app);
+    ui_log_dispose(&output_log);
     wipe_secrets(); textsel_clear();
     pointer_release(); keys_release(); screen_release();
     keys_leds(0); restore();

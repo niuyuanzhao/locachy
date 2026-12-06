@@ -43,9 +43,9 @@ int main(void)
     edit_layout_resize(s, area, 70, 30, 4);
     rect_is(&l, 1, 51, 0, 50, 30);
     rect_is(&l, 2, 51, 31, 50, 10);
-    assert(edit_layout_neighbor(&l, 1, full, 0, 1) == 2);
-    assert(edit_layout_neighbor(&l, 2, full, -1, 0) == 0);
-    assert(edit_layout_neighbor(&l, 0, full, -1, 0) == -1);
+    rect_is(&l, 0, 0, 0, 50, 41);
+    assert(edit_layout_separator(&l, full, 50, 35, &area) == l.root);
+    assert(!edit_layout_separator(&l, full, 0, 35, NULL));
     assert(edit_layout_toggle(&l, 1) == 1);
     assert(s->vertical);
     assert(edit_layout_remove(&l, 1) == 0);
@@ -60,5 +60,5 @@ int main(void)
     }
     edit_layout_free(&l);
     assert(!l.root);
-    puts("PASS editor recursive horizontal/vertical splits, resize, neighbors and close/reindex");
+    puts("PASS editor recursive horizontal/vertical splits, resize, separators and close/reindex");
 }

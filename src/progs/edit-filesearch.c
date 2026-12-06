@@ -9,6 +9,7 @@
 #include "edit-search.h"
 #include <glib.h>
 #include <dirent.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -20,12 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -63,24 +60,10 @@ static void message(char *out, size_t size, const char *text)
 {
     if (out && size) snprintf(out, size, "%s", text);
 }
-static void put32(unsigned char *p, uint32_t n)
-{
-    for (int i = 3; i >= 0; i--) { p[i] = (unsigned char)n; n >>= 8; }
-}
-static uint32_t get32(const unsigned char *p)
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-static void put64(unsigned char *p, uint64_t n)
-{
-    for (int i = 7; i >= 0; i--) { p[i] = (unsigned char)n; n >>= 8; }
-}
-static uint64_t get64(const unsigned char *p)
-{
-    uint64_t n = 0;
-    for (int i = 0; i < 8; i++) n = (n << 8) | p[i];
-    return n;
-}
+static void put32(unsigned char *p, uint32_t n) { n = htobe32(n); memcpy(p, &n, sizeof n); }
+static void put64(unsigned char *p, uint64_t n) { n = htobe64(n); memcpy(p, &n, sizeof n); }
+static uint32_t get32(const unsigned char *p) { uint32_t n; memcpy(&n, p, sizeof n); return be32toh(n); }
+static uint64_t get64(const unsigned char *p) { uint64_t n; memcpy(&n, p, sizeof n); return be64toh(n); }
 
 /* No fsuid-only impersonation: supplementary groups and saved IDs are dropped
  * too. Filesystem enumeration starts only after this succeeds. Root takes
@@ -92,6 +75,8 @@ static int drop_user(void)
     struct passwd *pw = getpwuid(EDIT_USER);
     if (!pw) return EACCES;
     gid_t gid = pw->pw_gid;
+    struct base_child_sandbox sandbox = { .uid = EDIT_USER, .gid = gid,
+        .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_NNP };
     int n = 16;
     gid_t *groups = malloc((size_t)n * sizeof *groups);
     if (!groups) return ENOMEM;
@@ -104,7 +89,10 @@ static int drop_user(void)
     }
     if (geteuid() == 0) {
         free(groups);
-        return base_drop_to_user(pw->pw_name, EDIT_USER, gid) < 0 ? errno : 0;
+        if (!gid) return EINVAL;
+        sandbox.user = pw->pw_name;
+        sandbox.flags |= sandbox.user && *sandbox.user ? BASE_SANDBOX_INITGROUPS : BASE_SANDBOX_CLEAR_GROUPS;
+        return base_child_apply_sandbox(&sandbox, 0) < 0 ? errno : 0;
     }
     int have = getgroups(0, NULL);
     gid_t *actual = have > 0 ? malloc((size_t)have * sizeof *actual) : NULL;
@@ -116,44 +104,15 @@ static int drop_user(void)
         if (!found) ok = 0;
     }
     free(actual);
-    if (!ok || setresgid(gid, gid, gid) < 0 || setresuid(EDIT_USER, EDIT_USER, EDIT_USER) < 0) {
-        free(groups); return EACCES;
-    }
     free(groups);
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return errno;
-    return 0;
-}
-static void close_inherited(int keep)
-{
-#ifdef SYS_close_range
-    if ((keep <= 3 || syscall(SYS_close_range, 3U, (unsigned)keep - 1, 0U) == 0) &&
-        syscall(SYS_close_range, (unsigned)keep + 1, ~0U, 0U) == 0) {
-        for (int fd = 0; fd < 3; fd++) if (fd != keep) close(fd);
-        return;
-    }
-#endif
-    struct rlimit r;
-    rlim_t max = getrlimit(RLIMIT_NOFILE, &r) == 0 ? r.rlim_cur : 65536;
-    if (max == RLIM_INFINITY) max = 1048576;
-    for (rlim_t fd = 0; fd < max; fd++) if ((int)fd != keep) close((int)fd);
-}
-static int send_all(int fd, const void *data, size_t n)
-{
-    const unsigned char *p = data;
-    while (n) {
-        ssize_t k = send(fd, p, n, MSG_NOSIGNAL);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) return -1;
-        p += k; n -= (size_t)k;
-    }
-    return 0;
+    return !ok ? EACCES : base_child_apply_sandbox(&sandbox, 0) < 0 ? errno : 0;
 }
 static int frame(int fd, const void *payload, size_t n)
 {
     unsigned char header[4];
     if (!n || n > FRAME_MAX) return -1;
     put32(header, (uint32_t)n);
-    return send_all(fd, header, 4) || send_all(fd, payload, n) ? -1 : 0;
+    return base_write_all(fd, header, 4, 1) || base_write_all(fd, payload, n, 1) ? -1 : 0;
 }
 static void text_frame(int fd, int type, const char *text)
 {
@@ -175,48 +134,15 @@ static void warning(struct worker *w, const char *path, int err)
     }
 }
 
-/* Capture regular files with O_NONBLOCK, rejecting special-file races and
- * growth beyond the bound. Decode an immutable memfd through file_load so
- * encoding/EOL semantics remain the editor's, not a second implementation. */
-static int load_snapshot(const char *path, int follow, char **text, size_t *len,
-                         struct file_format *format, uint8_t digest[20], int *flags)
+/* The worker already dropped its IDs. Keep its exact fd: O_NONBLOCK lets
+ * the loader reject a raced special file without blocking in open. */
+static int load_snapshot(const char *path, int follow, struct edit_file_image *image)
 {
-    *text = NULL;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (follow ? 0 : O_NOFOLLOW));
     if (fd < 0) return errno;
-    struct stat st;
-    int err = 0, mem = -1;
-    if (fstat(fd, &st) < 0) err = errno;
-    else if (!S_ISREG(st.st_mode)) err = EINVAL;
-    else if (st.st_size < 0 || (uintmax_t)st.st_size > FILE_MAX) err = EFBIG;
-    if (!err && (mem = memfd_create("edit-search-snapshot", MFD_CLOEXEC)) < 0) err = errno;
-    char bytes[32768];
-    size_t total = 0;
-    while (!err) {
-        ssize_t n = read(fd, bytes, sizeof bytes);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { err = errno; break; }
-        if (!n) break;
-        if ((size_t)n > FILE_MAX - total) { err = EFBIG; break; }
-        total += (size_t)n;
-        size_t at = 0;
-        while (at < (size_t)n) {
-            ssize_t k = write(mem, bytes + at, (size_t)n - at);
-            if (k < 0 && errno == EINTR) continue;
-            if (k <= 0) { err = errno ? errno : EIO; break; }
-            at += (size_t)k;
-        }
-    }
+    int err = file_load_fd(fd, FILE_MAX, -1, 0, image);
     close(fd);
-    if (!err) {
-        char proc[64];
-        snprintf(proc, sizeof proc, "/proc/self/fd/%d", mem);
-        size_t longest;
-        err = file_load(proc, text, len, format, flags, &st, digest, 0, &longest);
-        if (!err && *len > FILE_MAX) { free(*text); *text = NULL; err = EFBIG; }
-    }
-    if (mem >= 0) close(mem);
-    return err;
+    return err == EISDIR ? EINVAL : err;
 }
 static int binary_text(const char *text, size_t len)
 {
@@ -336,26 +262,21 @@ static void scan_text(struct worker *w, const char *path, const char *text, size
 }
 static void scan_file(struct worker *w, const char *path, const char *source, size_t source_len)
 {
-    char *owned = NULL;
-    const char *text = source;
-    size_t len = source_len;
-    uint8_t digest[20];
+    struct edit_file_image image = {0};
     if (source) {
-        if (len > FILE_MAX) { w->stats.skipped++; warning(w, path, EFBIG); return; }
-        file_blob_digest(source, len, digest);
+        if (source_len > FILE_MAX) { w->stats.skipped++; warning(w, path, EFBIG); return; }
+        image.length = source_len;
+        file_blob_digest(source, source_len, image.digest);
     } else {
-        struct file_format format;
-        int flags;
-        int err = load_snapshot(path, w->o->follow_links, &owned, &len, &format, digest, &flags);
+        int err = load_snapshot(path, w->o->follow_links, &image);
         if (err) { w->stats.skipped++; warning(w, path, err); return; }
-        text = owned;
-        if ((flags & FILE_BROKEN) || binary_text(text, len)) {
-            w->stats.binary++; free(owned); return;
+        if ((image.flags & FILE_BROKEN) || binary_text(image.text, image.length)) {
+            w->stats.binary++; free(image.text); return;
         }
     }
     w->stats.files++;
-    scan_text(w, path, text, len, digest, source != NULL);
-    free(owned);
+    scan_text(w, path, source ? source : image.text, image.length, image.digest, source != NULL);
+    free(image.text);
 }
 struct directory { char *path, *rel; };
 static void directory_free(gpointer p)
@@ -441,7 +362,9 @@ static void scan_tree(struct worker *w)
 }
 static void run_worker(int fd, const struct edit_filesearch_options *o)
 {
-    close_inherited(fd);
+    const struct base_fd_map keep = { fd, 3 };
+    if (base_child_prepare_fds(&keep, 1, 0) < 0) return;
+    fd = keep.dst;
     int err = drop_user();
     if (err) { text_frame(fd, MSG_ERROR, _("Cannot permanently switch file search to uid 1000")); return; }
     struct worker w = {.fd = fd, .o = o};
@@ -505,7 +428,7 @@ struct edit_filesearch *edit_filesearch_start(const struct edit_filesearch_optio
     if (s->pid < 0) {
         message(error, size, strerror(errno)); close(pair[0]); close(pair[1]); edit_filesearch_free(s); return NULL;
     }
-    if (!s->pid) { close(pair[0]); run_worker(pair[1], o); close(pair[1]); _exit(0); }
+    if (!s->pid) { run_worker(pair[1], o); _exit(0); }
     close(pair[1]); s->fd = pair[0];
     int flags = fcntl(s->fd, F_GETFL);
     if (flags < 0 || fcntl(s->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -646,17 +569,22 @@ static int user_snapshot(const char *path, char **text, size_t *len, struct file
     pid_t pid = fork();
     if (pid < 0) { int e = errno; close(pair[0]); close(pair[1]); return e; }
     if (!pid) {
-        close(pair[0]); close_inherited(pair[1]);
+        const struct base_fd_map keep = { pair[1], 3 };
+        if (base_child_prepare_fds(&keep, 1, 0) < 0) _exit(127);
+        pair[1] = keep.dst;
         unsigned char header[44] = {0};
-        char *content = NULL; size_t n = 0; struct file_format f = {0}; uint8_t d[20] = {0}; int flags = 0;
+        struct edit_file_image image = {0};
         int err = drop_user();
-        if (!err) err = load_snapshot(path, 1, &content, &n, &f, d, &flags);
-        if (!err && ((flags & FILE_BROKEN) || binary_text(content, n))) err = EILSEQ;
-        put32(header, (uint32_t)err); put64(header + 4, n);
-        put32(header + 12, (uint32_t)f.encoding); put32(header + 16, (uint32_t)f.bom); put32(header + 20, (uint32_t)f.eol);
-        memcpy(header + 24, d, 20);
-        if (!send_all(pair[1], header, sizeof header) && !err) (void)send_all(pair[1], content, n);
-        free(content); close(pair[1]); _exit(0);
+        if (!err) err = load_snapshot(path, 1, &image);
+        if (!err && ((image.flags & FILE_BROKEN) || binary_text(image.text, image.length))) err = EILSEQ;
+        put32(header, (uint32_t)err); put64(header + 4, image.length);
+        put32(header + 12, (uint32_t)image.format.encoding);
+        put32(header + 16, (uint32_t)image.format.bom);
+        put32(header + 20, (uint32_t)image.format.eol);
+        memcpy(header + 24, image.digest, DIGEST_SIZE);
+        if (!base_write_all(pair[1], header, sizeof header, 1) && !err)
+            (void)base_write_all(pair[1], image.text, image.length, 1);
+        free(image.text); close(pair[1]); _exit(0);
     }
     close(pair[1]);
     unsigned char header[44];

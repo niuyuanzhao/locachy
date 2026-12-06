@@ -336,8 +336,9 @@ def run(tmp):
     prog = tmp / "prog"
     prog.mkdir()
     shutil.copy(SOURCE / "link/locachy-winiso", prog / "locachy-winiso")
-    # The real configuration module (the program imports it from its own directory under -I).
-    shutil.copy(SOURCE / "link/locachy_config.py", prog / "locachy_config.py")
+    # The real helper modules (the program imports them from its own directory under -I).
+    for helper in ("locachy_config.py", "locachy_network.py", "locachy_sys.py"):
+        shutil.copy(SOURCE / "link" / helper, prog / helper)
     (prog / "locachy_jobs.py").write_text('''import json, os
 def execution_mode():
     return os.environ.get("TEST_JOBS_MODE", "offline").split("-")[0]

@@ -2,8 +2,8 @@
  * The private-file drag's shared pieces (tools/DOCUMENTS.md), for files,
  * locachy-docs and container-documents: the host document service's paths,
  * the FileTransfer key a drag offers, a container's document-portal app id
- * and the kinds of peers the service tells apart. Names are base_valid_app_name's
- * (base/rc.c).
+ * and the naming conventions it uses. See base_valid_app_name (base/rc.c)
+ * and base_cgroup_peer_kind (base/control-io.c).
  *
  * The control socket (SOCK_SEQPACKET, one request per message, root only):
  *   begin\nNAME...             with one O_PATH fd per NAME (at most
@@ -38,14 +38,6 @@
 #define DOCS_MIME_TRANSFER "application/vnd.portal.filetransfer"
 #define DOCS_MIME_FILES "application/vnd.portal.files" /* GTK 4.6 and older */
 #define DOCS_APP_PREFIX "org.locachy.app."
-
-/* A native window's name, window-PROGRAM-N (process 1's, init/apps.c; its
- * cgroup app_window-PROGRAM-N): a root program of the host on the host's own
- * Wayland socket, never a container (link/locachy-app refuses such names). */
-static inline int docs_window_name(const char *name)
-{
-    return strncmp(name, "window-", 7) == 0;
-}
 
 /* Container NAME's app id at the document portal: DOCS_APP_PREFIX and NAME
  * with '_' as "__" and '.' as "_d", after a '_' when NAME begins with a digit
@@ -128,19 +120,6 @@ static inline long docs_key_decode(const char *key, char *out, size_t size)
         out[len++] = (char)(v >> 2);
     }
     return (long)len;
-}
-
-/* Who a peer of the control socket is, by the first line of its
- * /proc/PID/cgroup ("0::/PATH"): a container's process (app_NAME), a native
- * window's (app_window-PROGRAM-N, root programs such as files), or
- * anything else of the host. DOCS_PEER_UNKNOWN without a cgroup v2 line. */
-enum { DOCS_PEER_HOST, DOCS_PEER_WINDOW, DOCS_PEER_CONTAINER, DOCS_PEER_UNKNOWN };
-static inline int docs_peer_kind(const char *line)
-{
-    if (strncmp(line, "0::/", 4) != 0) return DOCS_PEER_UNKNOWN;
-    const char *path = line + 4;
-    if (strncmp(path, "app_", 4) != 0) return DOCS_PEER_HOST;
-    return docs_window_name(path + 4) ? DOCS_PEER_WINDOW : DOCS_PEER_CONTAINER;
 }
 
 #endif

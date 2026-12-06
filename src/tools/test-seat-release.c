@@ -27,12 +27,6 @@ static pid_t release_getpgid(pid_t pid);
 
 static int stuck, killed, waited, fanout;
 void say(const char *fmt, ...) { (void)fmt; }
-double uptime(void)
-{
-    struct timespec t;
-    assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
-    return t.tv_sec + t.tv_nsec / 1e9;
-}
 static pid_t release_waitpid(pid_t pid, int *status, int options)
 {
     if (stuck) { assert(options == WNOHANG); waited++; return 0; }

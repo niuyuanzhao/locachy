@@ -41,6 +41,7 @@
 #define keys_last_name test_keys_last_name
 #define pointer_last test_pointer_last
 #define key_poll_timeout test_key_poll_timeout
+#define key_get test_key_get
 #define key_poll_many test_key_poll_many
 #define clipboard_set test_clipboard_set
 #define clipboard_get test_clipboard_get
@@ -72,8 +73,9 @@
 #undef main
 /* The base routines edit draws and reads keys through (buttons, menus, the
  * line editor, F1's help), compiled here so that they reach the stand-ins;
- * the library's own ui.o and help.o are then not linked. */
+ * the library's own widget objects are then not linked. */
 #include "ui.c"
+#include "ui-form.c"
 #include "help.c"
 #ifndef LOCACHY_I18N_STUB_H
 #include "i18n-stub.h"
@@ -341,6 +343,10 @@ int key_poll_timeout(int fd, int timeout)
 {
     (void)fd;
     return pop(timeout < 0);
+}
+int key_get(void)
+{
+    return key_poll_timeout(-1, -1);
 }
 int key_poll_many(struct pollfd *extra, size_t n, int timeout)
 {
@@ -644,11 +650,10 @@ static void reset(void)
     split_drag = NULL;
     sidebar_drag = 0;
     sidebar_width = SIDE_DEFAULT;
-    spaces[0] = (struct space){ .cur = -1, .share = 1000 };
+    spaces[0] = (struct space){ .cur = -1 };
     bar_kind = BAR_NONE;
     bar.focus = FOCUS_VIEW;
-    bar.find.s[0] = '\0';
-    bar.find.len = bar.find.cur = 0;
+    field_set(&bar.find, "");
     sidebar = tree_focus = 0; /* the layout these suites check: no tool view shown */
     side_view = SIDE_PROJECTS;
     docs_top = 0;
@@ -893,7 +898,8 @@ static void test_search_ui(void)
     struct tab *t = open_text("s.txt", "foo bar foo\nFoo baz\nlast line here\n");
     struct doc *d = t->doc;
     key('f', KEYS_CTRL);
-    CHECK(bar_kind == BAR_FIND && strcmp(bar.find.s, "foo") == 0 && bar.find.all);
+    CHECK(bar_kind == BAR_FIND && strcmp(bar.find.s, "foo") == 0 &&
+          bar.find.edit.anchor == 0 && bar.find.edit.caret == strlen(bar.find.s));
     keys("baz");
     CHECK(strcmp(bar.find.s, "baz") == 0 && t->anchor == 16 && t->cursor == 19 && bar.match == MATCH_FOUND);
     key('\n', 0);
@@ -985,6 +991,21 @@ static void test_search_ui(void)
     key('\n', 0);
     CHECK(t->cursor == 0);
     puts("PASS go to line (Ctrl+G): N, 0 the first, -1 the last, the cursor at the line's start");
+
+    reset();
+    t = open_text("empty-matches.txt", "文x");
+    d = t->doc;
+    key('r', KEYS_CTRL);
+    set_mode(SEARCH_REGEX);
+    keys("(?=.)|$");
+    key('l', KEYS_ALT);
+    key('a', KEYS_CTRL);
+    keys("\\#");
+    key('a', KEYS_ALT);
+    CHECK(text_is(d, "1文2x3"));
+    key('z', KEYS_CTRL);
+    CHECK(text_is(d, "文x"));
+    puts("PASS Replace All advances zero-width matches by a UTF-8 character, including end of input");
 }
 
 static void test_view(void)
@@ -1029,15 +1050,15 @@ static void test_view(void)
     puts("PASS dynamic word wrap: CJK and words, continuation rows indented (80%), Home/End by rows, the cursor's "
          "cell on the wrapped row");
 
-    editor_action(EA_NUMBERS); /* View > Show Line Numbers: the menu's only */
+    editor_dispatch(EA_NUMBERS, active, 0); /* View > Show Line Numbers: the menu's only */
     draw();
     /* Without line numbers: the folding markers' column and, the document
      * having a file, the line modification markers' (Line Modification). */
     CHECK(!t->numbers && gutter(t) == 2 && grid[y0][2].cp == 'a');
-    editor_action(EA_NUMBERS);
-    editor_action(EA_WRAP); /* View > Dynamic Word Wrap: the menu's only */
+    editor_dispatch(EA_NUMBERS, active, 0);
+    editor_dispatch(EA_WRAP, active, 0); /* View > Dynamic Word Wrap: the menu's only */
     CHECK(!t->wrap && line_rows(t, text_width(0, t), 0) == 1);
-    editor_action(EA_WRAP);
+    editor_dispatch(EA_WRAP, active, 0);
     key(K_F1 + 9, 0); /* F10 alone is no key, F11 is not line numbers */
     key(K_F1 + 10, 0);
     CHECK(t->wrap && t->numbers);
@@ -1420,7 +1441,7 @@ static void test_correctness(const char *which)
         memset(line, 'a', 400);
         line[400] = '\0';
         struct tab *t = open_text("horizontal.txt", line);
-        editor_action(EA_WRAP); /* View > Dynamic Word Wrap: F10 alone is no key */
+        editor_dispatch(EA_WRAP, active, 0); /* View > Dynamic Word Wrap: F10 alone is no key */
         key(K_EOL, 0);
         draw();
         int y, h;
@@ -1681,11 +1702,22 @@ static void test_quit(void)
     keys("y");
     push('c', 0, NULL);
     key('q', KEYS_CTRL);
-    CHECK(!quitting && qhead == qtail);
+    CHECK(!quitting && qhead == qtail && doc_modified(t->doc));
+    push(K_UP, 0, NULL); /* New wraps to Quit in File. */
+    push('\n', 0, NULL);
+    push('c', 0, NULL);
+    key('f', KEYS_ALT);
+    CHECK(!quitting && qhead == qtail && doc_modified(t->doc));
     draw();
+    push(K_UP, 0, NULL);
+    push('\n', 0, NULL);
+    push('d', 0, NULL);
+    key('f', KEYS_ALT);
+    CHECK(quitting && qhead == qtail && strcmp(file_bytes(at_dir("q1.txt")), "one\n") == 0);
+    quitting = 0;
     push('d', 0, NULL);
     key('q', KEYS_CTRL);
-    CHECK(quitting && strcmp(file_bytes(at_dir("q1.txt")), "one\n") == 0);
+    CHECK(quitting && qhead == qtail && strcmp(file_bytes(at_dir("q1.txt")), "one\n") == 0);
     quitting = 0;
     reset();
     t = open_text("q3.txt", "three\n");
@@ -1696,7 +1728,7 @@ static void test_quit(void)
     key('q', KEYS_CTRL);
     CHECK(quitting && strcmp(file_bytes(at_dir("q3.txt")), "zthree\n") == 0 && !doc_modified(t->doc));
     quitting = 0;
-    puts("PASS Ctrl+Q: Kate's Save Documents question (Cancel stays, Discard quits), and Documents Modified on "
+    puts("PASS Ctrl+Q and File > Quit: Kate's Save Documents question (Cancel stays, Discard quits), and Documents Modified on "
          "Disk first (Overwrite)");
 }
 

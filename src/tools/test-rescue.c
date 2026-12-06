@@ -275,7 +275,7 @@ int key_poll_timeout(int fd, int ms)
     assert(ms >= -1 && ms <= 500); /* -1: ui_help waits for a key */
     assert(++polls < 20000);
     if (event_at == nevents) {
-        fprintf(stderr, "Missing test event: modal=%d child=%d exiting=%d notice=%s\n", modal, (int)child.pid, exiting, notice);
+        fprintf(stderr, "Missing test event: child=%d exiting=%d notice=%s\n", (int)child.pid, exiting, notice);
         abort();
     }
     int key = events[event_at];
@@ -305,6 +305,11 @@ int key_poll_timeout(int fd, int ms)
     return key;
 }
 int key_get(void) { return key_poll_timeout(-1, 500); }
+int key_poll_many(struct pollfd *extra, size_t count, int ms)
+{
+    (void)extra; (void)count;
+    return key_poll_timeout(-1, ms);
+}
 static void action(int which)
 {
     k(K_BOL);
@@ -316,12 +321,12 @@ static void reset(void)
     assert(!child.pid);
     close_fd(&lock_fd);
     state = (struct snapshot){0};
-    known = selected = action_top = focus = status_scroll = output_scroll = modal = pick_sel = pick_top = pick_offset = 0;
-    own_keyboard = 0;
-    boot_session = session_closed = closed_selected = power_confirmation = signal_exit = 0;
+    known = status_scroll = own_keyboard = 0;
+    boot_session = session_closed = closed_selected = signal_exit = 0;
     unsetenv("LOCACHY_RESCUE_BOOT");
-    exiting = done = notice_error = log_count = nstatus = handed_screen = interrupted = 0;
-    notice[0] = ssh[0] = partial[0] = history[0] = layout_table[0] = '\0';
+    exiting = done = notice_error = nstatus = handed_screen = interrupted = 0;
+    output_pane = (struct ui_pane){ .hit = -1, .put = textsel_put };
+    notice[0] = ssh[0] = history[0] = layout_table[0] = '\0';
     wipe_secrets();
     child = (struct child){ .in = -1, .out = -1, .err = -1 };
     cols = 140; rows = 44; nevents = event_at = npointers = pointer_at = polls = resizing = 0;
@@ -403,7 +408,7 @@ int main(int argc, char **argv)
     action(A_START_LINK); type("enp2"); k('\n'); type("short"); k('\n'); k(SNAP); k(21);
     type("link-secret-12"); k('\n'); type("different-secret"); k('\n'); k(SNAP);
     type("link-secret-12"); k('\n'); type("link-secret-12"); k('\n'); k(WAIT_JOB); k(SNAP);
-    k('a'); k('f'); k(RESIZE); k('\t'); k(K_EOL); k(SNAP); k(RESIZE); k('\t'); k('\t');
+    k('a'); k('f'); k(RESIZE); k('\t'); k(K_EOL); k(SNAP); k(RESIZE); k('\t');
     action(A_TERMINAL); k(WAIT_JOB); k(SNAP); action(A_STOP_LINK); k(WAIT_JOB); exit_events();
     run("real UI disk/interface selection, hidden raw secrets, confirmation, link, target terminal");
     const char *calls = slurp("calls");
@@ -466,7 +471,7 @@ int main(int argc, char **argv)
 
     reset();
     k(WAIT_JOB); action(A_SCAN); k(WAIT_JOB); k(SNAP); k(K_PGUP); k(SNAP);
-    wheel(70, 18, -2); k(SNAP); click(3, 3, 3); k(KEY('c' & 0x1F, KEYS_CTRL)); k(SNAP); exit_events();
+    wheel(70, 32, -2); k(SNAP); click(3, 3, 3); k(KEY('c' & 0x1F, KEYS_CTRL)); k(SNAP); exit_events();
     run("separate output scroll, pointer text selection and clipboard");
     assert(strstr(history, "Scan result")); assert(copied[0][0] && copied[1][0]);
 
@@ -494,7 +499,7 @@ int main(int argc, char **argv)
     assert(strstr(history, "Target terminal failed"));
     reset(); setenv("LOCACHY_RESCUE_BOOT", "1", 1);
     k(WAIT_JOB); k(CTRL_Q); k(WAIT_JOB); k(SNAP);
-    k('b'); k(SNAP); k('\n'); k(SNAP); k('n'); k('p'); k(SNAP); k(27); k(SNAP); /* Enter waits; n, Esc: no */
+    k('b'); k(SNAP); k('\n'); k(SNAP); k('b'); k('n'); k('p'); k(SNAP); k(27); k(SNAP); /* Enter, n, Esc: no */
     k('r'); k(WAIT_JOB); k(SNAP); k(CTRL_Q); k(WAIT_JOB); k(SNAP); k(STOP_UI);
     run("dedicated boot cleanup shows a usable closed page, power needs Y, and a new session stays independent");
     assert(strstr(history, "Rescue session closed") && strstr(history, "Start a new rescue session"));
@@ -516,31 +521,31 @@ int main(int argc, char **argv)
     unsetenv("LOCACHY_RESCUE_BOOT");
 
     /* Esc and q at the top stay; F1 lists the keys (Esc closes them); Shift+Tab
-     * goes back a pane; the layout is typed over with Ctrl+A; Ctrl+Q exits. */
+     * goes back a pane; Ctrl+Q exits. */
     reset();
     k(WAIT_JOB); k(27); k('q'); k(KEY('q', KEYS_ALT)); k(K_F1); k(SNAP); k(27); k(KEY('\t', KEYS_SHIFT)); k(SNAP);
     exit_events();
     run("Esc and q at the top stay; F1 lists the keys; Shift+Tab goes back a pane; Ctrl+Q exits");
     assert(strstr(history, "Rescue keys") && strstr(history, "Exit Rescue, with its cleanup"));
-    assert(strstr(history, "Ctrl+Q: exit") && focus == F_OUTPUT && !strstr(slurp("calls"), "keytable"));
+    assert(strstr(history, "Ctrl+Q: exit") && rescue_app.focus == UI_FOCUS_PANE && !strstr(slurp("calls"), "keytable"));
     puts("PASS rescue: Esc and q at the top stay; F1 lists the keys; Shift+Tab goes back; Ctrl+Q exits");
 
     reset();
-    k(WAIT_JOB); action(A_KEYMAP); type("xx"); k(KEY('a' & 0x1F, KEYS_CTRL)); type("de"); k(K_BOL); k('\n');
+    k(WAIT_JOB); action(A_KEYMAP); k(K_F1 + 3); type("xx"); k(KEY('a' & 0x1F, KEYS_CTRL)); type("de"); k(K_BOL); k('\n');
     k(WAIT_JOB); k(SNAP); exit_events();
-    run("layout: Ctrl+A selects what is typed over, Home goes to the start");
+    run("layout: F4 custom prompt Ctrl+A selects what is typed over, Home goes to the start");
     assert(strstr(slurp("calls"), "keytable|de|") && !strstr(slurp("calls"), "xx"));
     puts("PASS rescue: Ctrl+A selects the layout text; typing replaces it");
 
-    /* The power question takes y, n and Esc: Enter, home's key and Alt+y wait. */
+    /* The power question takes y; n, Esc and Enter are no; home's key and Alt+y wait. */
     reset(); setenv("LOCACHY_RESCUE_BOOT", "1", 1);
-    k(WAIT_JOB); k(CTRL_Q); k(WAIT_JOB); k('p'); k('\n'); k(K_ACT_HOME); k(KEY('y', KEYS_ALT)); k(SNAP); k(27); k(SNAP);
+    k(WAIT_JOB); k(CTRL_Q); k(WAIT_JOB); k('p'); k(K_ACT_HOME); k(KEY('y', KEYS_ALT)); k(SNAP); k('\n'); k(SNAP);
     k(STOP_UI);
-    run("power question: Enter, home's key and Alt+y wait; Esc cancels");
+    run("power question: home's key and Alt+y wait; Enter is no");
     assert(strstr(history, "Power off this computer?") && strstr(history, "remains closed"));
     assert(!strstr(slurp("calls"), "systemctl|poweroff"));
     unsetenv("LOCACHY_RESCUE_BOOT");
-    puts("PASS rescue: the power question waits for y, n or Esc");
+    puts("PASS rescue: the power question waits for y, n, Esc or Enter (no)");
 
     /* In a line typed, q is a letter (not Esc): it goes into the passphrase,
      * and into the device filter; Esc takes the filter first, then the dialog. */

@@ -25,7 +25,9 @@
  *   D PATH                  done: where the files went, or the new archive
  *   H MD5 SHA1 SHA256       the archive file's hashes
  *   X MESSAGE               the operation failed
- * Entry paths go back to the worker (argv) as they came, escaped.
+ * Entry paths go back to the worker (argv) as they came, escaped. Answers
+ * and the initial create password end with newline on stdin: one line per
+ * local socket packet in the UI, or a stream when invoked standalone.
  * Its exit status: 0 done, 1 failed (X said why), 2 cancelled, 3 no or wrong
  * password.
  */
@@ -37,6 +39,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+
+#include "file-io.h"
 
 #define ARCHIVE_WORKER_PATH "/usr/local/lib/locachy/archive-worker"
 #define ARCHIVE_USER 1000          /* the user it runs as */
@@ -114,11 +118,7 @@ static inline const char *archive_base_name(const char *path)
 /* The folder path is in ("/" for one at the top, "." for a bare name). */
 static inline void archive_dir_of(const char *path, char *out, size_t size)
 {
-    snprintf(out, size, "%s", path);
-    char *s = strrchr(out, '/');
-    if (s == out) s[1] = '\0';
-    else if (s) *s = '\0';
-    else snprintf(out, size, ".");
+    if (base_path_parent(path, out, size) < 0 && size) snprintf(out, size, ".");
 }
 
 /* A name of one thing in a folder: not empty, no '/', not "." or "..". */

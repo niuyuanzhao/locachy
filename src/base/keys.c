@@ -22,9 +22,9 @@
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
+#include "file-io.h"
 #include "internal.h"
 #include "include/wayland-backend.h"
 #include "include/tty-backend.h"
@@ -560,12 +560,6 @@ static struct table *table_of(int fd)
     return &tables[t];
 }
 
-int keys_modifier(int code)
-{
-    read_table();
-    return code > 0 && code < 256 ? tables[0].modifier_role[code] : 0;
-}
-
 static const char *layout_name(const struct table *tb, const char *field)
 {
     for (int i = 0; i < 5; i++) {
@@ -591,31 +585,13 @@ static int table_char(const struct table *tb, int code, int with_shift)
     return c < 0x80 ? (int)c : 0;
 }
 
-int keys_char(int code, int with_shift)
-{
-    read_table();
-    return table_char(&tables[0], code, with_shift);
-}
-
 int keys_device_char(int fd, int code, int with_shift)
 {
     return table_char(table_of(fd), code, with_shift);
 }
 
-const char *keys_text(void)
-{
-    if (wl_backend_active()) {
-#ifdef CONFIG_WAYLAND
-        return wl_backend_text();
-#endif
-    }
-#ifdef CONFIG_TTY
-    if (tty_backend_active()) {
-        return tty_backend_text();
-    }
-#endif
-    return typed_text;
-}
+struct transport;
+static const struct transport *key_transport(void);
 
 /* Keys that never stand alone in a binding: the modifiers, the locks, Esc. */
 static int never_alone(uint32_t sym)
@@ -814,9 +790,8 @@ int keys_open(void)
     load_keybindings(&tables[0]);
     /* A window's or terminal's keys and pointer come from its transport: no
      * evdev device of its own, no lease from process 1. */
-    if (wl_backend_active()) return 1;
+    if (key_transport()) return 1;
 #ifdef CONFIG_TTY
-    if (tty_backend_active()) return 1;
     if (tty_backend_explicit() || tty_backend_wanted()) {
         say("keys: terminal backend requested, but none is open; no input devices are opened");
         exit(WL_EXIT_UNAVAILABLE);
@@ -1037,17 +1012,23 @@ int keys_fds(int *fds, int max)
 
 /* sysfs's file of input device event (its device/...), one line without its
  * newline; -1 when there is none. */
-static int sysfs_line(const char *event, const char *file, char *out, size_t size)
+/* Finish a keyboard record from either inventory and append each ID once. */
+static int keyboard_append(struct keys_keyboard *out, int n, int device)
 {
-    char path[512];
-    snprintf(path, sizeof path, "%s/%s/device/%s", KEYS_SYSFS_INPUT, event, file);
-    FILE *f = fopen(path, "re");
-    if (!f) return -1;
-    int ok = fgets(out, (int)size, f) != NULL;
-    fclose(f);
-    if (!ok) return -1;
-    out[strcspn(out, "\n")] = '\0';
-    return 0;
+    struct keys_keyboard *k = &out[n];
+    for (int i = 0; i < n; i++) if (!strcmp(out[i].id, k->id)) return n;
+    const char *fallback = tables[0].layout_names[0];
+    k->own = device_keymap(k->id, k->keymap, sizeof k->keymap) == 0;
+    if (!k->own) snprintf(k->keymap, sizeof k->keymap, "%s", fallback);
+    if (k->own && strcmp(k->keymap, fallback)) {
+        if (device >= 0) k->missing = device_table_of(device) == &tables[0];
+        else {
+            char table[sizeof KEYS_TABLES + 72];
+            snprintf(table, sizeof table, "%s/%s.table", KEYS_TABLES, k->keymap);
+            k->missing = access(table, R_OK) != 0;
+        }
+    }
+    return n + 1;
 }
 
 /* The keyboards (letters and Enter, as keys_refresh takes them) of sysfs's
@@ -1069,11 +1050,11 @@ static int sysfs_keyboards(struct keys_keyboard *out, int max)
     if (d) closedir(d);
     for (int i = 0; i < 64 && n < max; i++) {
         char event[16], name[256], vendor[16], product[16], bits[1024];
-        snprintf(event, sizeof event, "event%d", i);
-        if (!seen[i] || sysfs_line(event, "name", name, sizeof name) < 0 ||
-            sysfs_line(event, "id/vendor", vendor, sizeof vendor) < 0 ||
-            sysfs_line(event, "id/product", product, sizeof product) < 0 ||
-            sysfs_line(event, "capabilities/key", bits, sizeof bits) < 0) {
+        snprintf(event, sizeof event, "event%d/device", i);
+        if (!seen[i] || base_read_attr(KEYS_SYSFS_INPUT, event, "name", name, sizeof name) < 0 ||
+            base_read_attr(KEYS_SYSFS_INPUT, event, "id/vendor", vendor, sizeof vendor) < 0 ||
+            base_read_attr(KEYS_SYSFS_INPUT, event, "id/product", product, sizeof product) < 0 ||
+            base_read_attr(KEYS_SYSFS_INPUT, event, "capabilities/key", bits, sizeof bits) < 0) {
             continue;
         }
         /* The key bitmap in hex words, the highest first (the kernel's
@@ -1086,14 +1067,7 @@ static int sysfs_keyboards(struct keys_keyboard *out, int max)
         format_device_id((unsigned)strtoul(vendor, NULL, 16), (unsigned)strtoul(product, NULL, 16), name, k->id,
                          sizeof k->id);
         snprintf(k->name, sizeof k->name, "%.*s", (int)sizeof k->name - 1, name);
-        k->own = device_keymap(k->id, k->keymap, sizeof k->keymap) == 0;
-        if (!k->own) snprintf(k->keymap, sizeof k->keymap, "%s", tables[0].layout_names[0]);
-        char table[sizeof KEYS_TABLES + 72];
-        snprintf(table, sizeof table, "%s/%s.table", KEYS_TABLES, k->keymap);
-        k->missing = k->own && strcmp(k->keymap, tables[0].layout_names[0]) != 0 && access(table, R_OK) != 0;
-        int dup = 0;
-        for (int j = 0; j < n; j++) dup |= strcmp(out[j].id, k->id) == 0;
-        if (!dup) n++;
+        n = keyboard_append(out, n, -1);
     }
     return n;
 }
@@ -1114,13 +1088,7 @@ int keys_keyboards(struct keys_keyboard *out, int max)
             continue;
         }
         if (ioctl(keyboards[i], EVIOCGNAME(sizeof k->name - 1), k->name) < 0) k->name[0] = '\0';
-        int own = device_keymap(k->id, k->keymap, sizeof k->keymap) == 0;
-        if (!own) snprintf(k->keymap, sizeof k->keymap, "%s", tables[0].layout_names[0]);
-        k->own = own;
-        k->missing = own && strcmp(k->keymap, tables[0].layout_names[0]) != 0 && device_table_of(i) == &tables[0];
-        int seen = 0;
-        for (int j = 0; j < n; j++) seen |= strcmp(out[j].id, k->id) == 0;
-        if (!seen) n++;
+        n = keyboard_append(out, n, i);
     }
     return n;
 }
@@ -1320,21 +1288,6 @@ int keys_last_name(char *out, size_t size)
     return 0;
 }
 
-int keys_modifiers(void)
-{
-    if (wl_backend_active()) {
-#ifdef CONFIG_WAYLAND
-        return wl_backend_modifiers();
-#endif
-    }
-#ifdef CONFIG_TTY
-    if (tty_backend_active()) {
-        return tty_backend_modifiers();
-    }
-#endif
-    return kq_has_mods ? kq_mods : live_modifiers();
-}
-
 /* After a SYN_DROPPED: the device's keys as the kernel has them now
  * (EVIOCGKEY, which also drops the queued key events it covers), as
  * libevdev's sync_key_state takes them. A modifier held here but up there
@@ -1453,16 +1406,13 @@ int keys_event(int fd)
     return process_input_event(fd, device, &ev);
 }
 
-static int kq_coalesceable_repeat(int key)
+typedef int (*queued_control_fn)(int key, char *toast, size_t size);
+static queued_control_fn queued_control(int key)
 {
     switch (key) {
-    case K_UP: case K_DOWN: case K_LEFT: case K_RIGHT:
-    case K_PGUP: case K_PGDN:
-    case K_VOL_UP: case K_VOL_DOWN: case K_VOL_MUTE: case K_MIC_MUTE:
-    case K_BRI_UP: case K_BRI_DOWN:
-        return 1;
-    default:
-        return 0;
+    case K_VOL_UP: case K_VOL_DOWN: case K_VOL_MUTE: case K_MIC_MUTE: return base_audio_key;
+    case K_BRI_UP: case K_BRI_DOWN: return base_brightness_key;
+    default: return NULL;
     }
 }
 
@@ -1482,12 +1432,11 @@ int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint
 
 static void kq_push(int key, uint16_t code, uint8_t repeat)
 {
-    if (repeat && kq_coalesceable_repeat(key)) {
+    /* Coalesce navigation and hardware-control repeats, not printable keys. */
+    if (repeat && ((key >= K_UP && key <= K_PGDN) || queued_control(key))) {
         for (int i = 0; i < kq_len; i++) {
-            const struct kq_item *it = &kq[(kq_head + i) % KQ_CAP];
-            if (it->q.repeat && it->q.key == key && it->q.code == code) {
-                return;
-            }
+            const struct key_queued *q = &kq[(kq_head + i) % KQ_CAP].q;
+            if (q->repeat && q->key == key && q->code == code) return;
         }
     }
     if (kq_len == KQ_CAP) {
@@ -1551,29 +1500,23 @@ void key_close_kept(void)
 #endif
 }
 
-static long long keys_now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-#if defined(CONFIG_WAYLAND) || defined(CONFIG_TTY)
-/* A transport that brings its own input (a window, a terminal): what it has
- * shown or changed, its next key, its wait, and its end. */
+/* An input transport owns the display events and its last key's state. */
 struct transport {
     int (*shown)(void);    /* K_SHOWN: given (again) or a new size */
     int (*recolor)(void);  /* K_REPAINT: colors alone; NULL for none */
     int (*next_key)(void);
+    const char *(*text)(void);
+    int (*modifiers)(void);
     int (*wait)(struct pollfd *extra, size_t count, int timeout_ms); /* < 0 gone, 0 or 2 time up or extra ready */
     void (*gone)(void);    /* never returns: nothing can show the program any more */
 };
 
+#if defined(CONFIG_WAYLAND) || defined(CONFIG_TTY)
 /* A transport's input: K_SHOWN, K_REPAINT, raw keys, K_POINTER, keys (a
  * window's K_CLOSE), and 0 when an extra fd is ready or the time has passed. */
 static int transport_poll(const struct transport *t, struct pollfd *extra, size_t nextra, int timeout_ms)
 {
-    long long deadline = keys_now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    long long deadline = base_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 0);
     for (size_t i = 0; i < nextra; i++) extra[i].revents = 0;
     for (;;) {
         int shown = t->shown(), recolor = t->recolor && t->recolor(); /* a new picture has the colors too */
@@ -1585,7 +1528,7 @@ static int transport_poll(const struct transport *t, struct pollfd *extra, size_
         if (key) return key;
         int left = -1;
         if (timeout_ms >= 0) {
-            long long now = keys_now_ms();
+            long long now = base_monotonic_ms();
             left = now >= deadline ? 0 : (int)(deadline - now);
         }
         int r = t->wait(extra, nextra, left);
@@ -1610,7 +1553,7 @@ static void window_gone(void)
 
 static const struct transport window_transport = {
     .shown = screen_window_shown, .recolor = wl_backend_theme_changed, .next_key = wl_backend_next_key,
-    .wait = wl_backend_wait, .gone = window_gone,
+    .text = wl_backend_text, .modifiers = wl_backend_modifiers, .wait = wl_backend_wait, .gone = window_gone,
 };
 #endif
 
@@ -1622,9 +1565,33 @@ static void terminal_gone(void)
 }
 
 static const struct transport terminal_transport = {
-    .shown = tty_backend_shown, .next_key = tty_backend_next_key, .wait = tty_backend_wait, .gone = terminal_gone,
+    .shown = tty_backend_shown, .next_key = tty_backend_next_key,
+    .text = tty_backend_text, .modifiers = tty_backend_modifiers, .wait = tty_backend_wait, .gone = terminal_gone,
 };
 #endif
+
+static const struct transport *key_transport(void)
+{
+#ifdef CONFIG_WAYLAND
+    if (wl_backend_active()) return &window_transport;
+#endif
+#ifdef CONFIG_TTY
+    if (tty_backend_active()) return &terminal_transport;
+#endif
+    return NULL;
+}
+
+const char *keys_text(void)
+{
+    const struct transport *t = key_transport();
+    return t ? t->text() : typed_text;
+}
+
+int keys_modifiers(void)
+{
+    const struct transport *t = key_transport();
+    return t ? t->modifiers() : (kq_has_mods ? kq_mods : live_modifiers());
+}
 
 static int kq_take_key(int *handled)
 {
@@ -1637,31 +1604,24 @@ static int kq_take_key(int *handled)
     int key = kq_pop();
     if (key == 0) return 0;
     *handled = 1;
-    if (key == K_VOL_UP || key == K_VOL_DOWN || key == K_VOL_MUTE || key == K_MIC_MUTE) {
-        base_audio_key(key, NULL, 0);
-        return 0;
-    }
-    if (key == K_BRI_UP || key == K_BRI_DOWN) {
-        base_brightness_key(key, NULL, 0);
-        return 0;
-    }
-    return key;
+    queued_control_fn control = queued_control(key);
+    if (!control) return key;
+    control(key, NULL, 0);
+    return 0;
 }
 
 int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
 {
-#ifdef CONFIG_WAYLAND
-    if (wl_backend_active()) return transport_poll(&window_transport, extra, nextra, timeout_ms);
-#endif
-#ifdef CONFIG_TTY
-    if (tty_backend_active()) return transport_poll(&terminal_transport, extra, nextra, timeout_ms);
+#if defined(CONFIG_WAYLAND) || defined(CONFIG_TTY)
+    const struct transport *t = key_transport();
+    if (t) return transport_poll(t, extra, nextra, timeout_ms);
 #endif
     size_t size = MAX_KEYBOARDS + 2 + nextra;
     struct pollfd stack_p[64];
     struct pollfd *p = size <= 64 ? stack_p : calloc(size, sizeof *p);
     if (!p) return 0;
     int result = 0;
-    long long deadline = timeout_ms > 0 ? keys_now_ms() + timeout_ms : 0;
+    long long deadline = timeout_ms > 0 ? base_monotonic_ms() + timeout_ms : 0;
     for (size_t i = 0; i < nextra; i++) extra[i].revents = 0;
     kq_has_mods = 0;
     for (;;) {
@@ -1686,7 +1646,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         for (size_t i = 0; i < nextra; i++) p[n + i] = extra[i];
         int wait_ms = timeout_ms;
         if (timeout_ms > 0) {
-            long long left = deadline - keys_now_ms();
+            long long left = deadline - base_monotonic_ms();
             wait_ms = left > 0 ? (int)left : 0;
         }
         errno = 0;
@@ -1724,7 +1684,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         if (base_raw_pending && base_raw_pending()) { result = K_RAW_KEY; break; }
         if (pointer_next()) { result = K_POINTER; break; }
         if (ready) { result = 0; break; }
-        if (timeout_ms > 0 && keys_now_ms() >= deadline) { result = 0; break; }
+        if (timeout_ms > 0 && base_monotonic_ms() >= deadline) { result = 0; break; }
     }
     int saved_errno = errno;
     if (p != stack_p) free(p);
@@ -1738,12 +1698,7 @@ int key_poll_timeout(int fd, int timeout_ms)
     return key_poll_many(&p, 1, timeout_ms);
 }
 
-int key_poll(int fd)
-{
-    return key_poll_timeout(fd, -1);
-}
-
 int key_get(void)
 {
-    return key_poll(-1);
+    return key_poll_timeout(-1, -1);
 }

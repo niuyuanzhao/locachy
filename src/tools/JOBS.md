@@ -344,8 +344,8 @@ management; settings held its window's close while one ran. Both are gone.
   once; one runs, it waits (the screen, the log, the watch with no timer),
   sees the next queued one start, goes on 1 s after the last ended and only
   then ends everything; Ctrl+Alt+Del and the power button again, `--force`;
-  the critical battery hibernating, or waiting 60 s at most; `link/poweroff`
-  and `link/reboot` run as root of a user and PID namespace, whose process 1
+  the critical battery hibernating, or waiting 60 s at most; `progs/poweroff.c`
+  (built as `poweroff` and symlinked as `reboot`) runs as root of a user and PID namespace, whose process 1
   checks the signal each sends.
 - `tools/test-settings-close.c`: settings leaves at once under a job, asks
   for its kinds with their arguments, follows its jobs again when reopened.

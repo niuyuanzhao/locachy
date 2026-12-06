@@ -41,10 +41,24 @@ static int fixture_kill(pid_t, int);
 #define waitpid fixture_waitpid
 #define kill fixture_kill
 #define main settings_main
+#include "config.h"
+static int fixture_rc_fields(struct conf_field *fields, size_t count);
+#define rc_read_fields fixture_rc_fields
 #include "../progs/settings.c"
+#undef rc_read_fields
+#include "settings-modules-double.h"
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "i18n-stub.h"
 #include "jobs-double.h"
+
+/* Exercise the commit stage directly when testing a backend transition. */
+static void fixture_commit(int dir)
+{
+    const struct setting_row *r = setting_row_at(selected);
+    const struct row_ref *ref = setting_ref(selected);
+    assert(r);
+    setting_commit(r, ref ? ref->slot : 0, dir);
+}
 /* The base library's conf_read, conf_update and base_valid_app_name; rc.conf
  * itself is this test's (rc_read, rc_set, rc_update below). */
 #define rc_read fixture_unused_rc_read
@@ -226,9 +240,16 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
     }
     return 0;
 }
+
+static int fixture_rc_fields(struct conf_field *fields, size_t count)
+{
+    struct conf_fields ctx = { fields, count };
+    for (size_t i = 0; i < count; i++) fields[i].found = 0;
+    return rc_read(take_field, &ctx);
+}
 int monitor_internal(const char *name) { (void)name; return 0; } /* no screens here */
 int monitor_profiles_connected(struct monitor_identity *out, int max)
-{ (void)out; (void)max; abort(); } /* adjust() retains the screen branches, never exercised here */
+{ (void)out; (void)max; abort(); } /* fixture_commit() retains the screen branches, never exercised here */
 int monitor_profiles_save(const struct monitor_profile_entry *entries, int n)
 { (void)entries; (void)n; abort(); }
 double uptime(void) { static double t; return t += 10; }
@@ -246,7 +267,7 @@ int key_get(void)
 }
 void say(const char *fmt, ...) { (void)fmt; }
 void key_close_kept(void) {} /* no window here: K_CLOSE never comes */
-/* adjust() reaches these for other rows only. */
+/* fixture_commit() reaches these for other rows only. */
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; abort(); }
 int key_poll_timeout(int fd, int timeout) { (void)fd; (void)timeout; abort(); }
 int screen_rescale(void) { abort(); }
@@ -276,8 +297,8 @@ static void reset(void)
 
 static void choose(int dir)
 {
-    selected = tr_index() + 1;
-    adjust(dir);
+    selected = SR_TR_MODE;
+    fixture_commit(dir);
 }
 
 static void add_bridge(const char *typed)
@@ -334,8 +355,8 @@ int main(void)
     /* Installing is a package job only: it does not switch Tor on. */
     reset();
     fake_pkg_fork = 1;
-    selected = tr_index();
-    adjust(+1);
+    selected = SR_TR;
+    fixture_commit(+1);
     fake_pkg_fork = 0;
     char tor_packages[160];
     snprintf(tor_packages, sizeof tor_packages, "%s %s", module_find("tor")->packages[0], module_find("tor")->packages[1]);
@@ -374,24 +395,24 @@ int main(void)
 
     /* Clash is its front: off and removal refused; TUN to its port only allowed. */
     reset();
-    selected = cl_index() + 1;
+    selected = SR_CL_MODE;
     clash_proxy = 0;
-    adjust(+1); /* TUN to its port only */
+    fixture_commit(+1); /* TUN to its port only */
     assert(clash_on && clash_proxy && net_calls == 1 && !strcmp(net_last, "tor=- clash=proxy"));
     reset();
-    adjust(+1); /* its port only to off: refused, Tor uses it */
+    fixture_commit(+1); /* its port only to off: refused, Tor uses it */
     assert(clash_on && clash_proxy && net_calls == 0 && strstr(notice, "Clash is Tor's front"));
     reset();
     fake_pkg_fork = 1;
-    selected = cl_index();
-    adjust(+1);
+    selected = SR_CL;
+    fixture_commit(+1);
     fake_pkg_fork = 0;
     assert(clash_on && !pkg_job && net_calls == 0 && strstr(notice, "Clash is Tor's front"));
     /* Nor is Tor removed while it is on (Delete; Enter would install what is
      * missing of it, lyrebird). */
-    selected = tr_index();
+    selected = SR_TR;
     fake_pkg_fork = 1;
-    adjust(-1);
+    fixture_commit(-1);
     fake_pkg_fork = 0;
     assert(!pkg_job && strstr(notice, "Tor is on: switch it off"));
     puts("PASS a front in use: Clash off, Clash removed, Tor removed are refused");
@@ -412,8 +433,8 @@ int main(void)
     assert(!strcmp(tor_status(), "connecting through bridges: 10% conn_pt"));
     /* Clash may go now (it is on, through its port only); the bridge lines may not. */
     reset();
-    selected = cl_index() + 1;
-    adjust(+1); /* its port only to off */
+    selected = SR_CL_MODE;
+    fixture_commit(+1); /* its port only to off */
     assert(!clash_on && net_calls == 1 && !strcmp(net_last, "tor=- clash=off") && strstr(notice, "through Tor alone"));
     tor_remove_bridges();
     assert(tor_nbridges == 1 && strstr(notice, "Tor goes out through these bridges"));
@@ -456,8 +477,8 @@ int main(void)
 
     /* Removing: tor and lyrebird together, with Tor off. */
     fake_pkg_fork = 1;
-    selected = tr_index();
-    adjust(+1);
+    selected = SR_TR;
+    fixture_commit(+1);
     fake_pkg_fork = 0;
     assert(pkg_job && !strcmp(pkg_action, "remove") && !strcmp(pkg_name, tor_packages));
     pkg_check();

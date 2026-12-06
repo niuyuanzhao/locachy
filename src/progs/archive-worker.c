@@ -30,7 +30,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <getopt.h>
 #include <limits.h>
 #include <locale.h>
@@ -49,6 +48,7 @@
 #include <unistd.h>
 
 #include "archive-proto.h"
+#include "exec.h"
 
 #ifdef ARCHIVE_7Z_TEST_PATH
 #undef ARCHIVE_7Z
@@ -89,27 +89,13 @@ static void on_term(int sig)
     stop = 1;
 }
 
-static int rm_entry(const char *path, const struct stat *st, int flag, struct FTW *f)
-{
-    (void)st;
-    (void)flag;
-    (void)f;
-    remove(path);
-    return 0;
-}
-
-static void remove_tree(const char *path)
-{
-    nftw(path, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
-}
-
 /* What this run made that is not finished: the temporary file, its
  * folders, the volumes it created (only those: the same files still). */
 static void cleanup(void)
 {
     if (temp_path[0]) unlink(temp_path);
     for (int i = 0; i < 2; i++) {
-        if (scratch[i][0]) remove_tree(scratch[i]);
+        if (scratch[i][0]) base_remove_tree(scratch[i]);
     }
     for (int i = 1; !out.committed && out.vol_size && i <= out.vol; i++) {
         char path[PATH_MAX];
@@ -189,7 +175,7 @@ static void make_scratch(int slot, const char *template)
 
 static void drop_scratch(int slot)
 {
-    remove_tree(scratch[slot]);
+    base_remove_tree(scratch[slot]);
     scratch[slot][0] = '\0';
 }
 
@@ -344,33 +330,12 @@ static int clean_path(const char *in, char *out, size_t size)
     return 1;
 }
 
-/* path is entry, or inside it. */
-static int under(const char *path, const char *entry)
-{
-    size_t n = strlen(entry);
-    return strncmp(path, entry, n) == 0 && (path[n] == '\0' || path[n] == '/');
-}
-
 static int chosen(const char *path, char **entries, int n)
 {
     for (int i = 0; i < n; i++) {
-        if (under(path, entries[i])) return 1;
+        if (base_path_has_prefix(path, entries[i])) return 1;
     }
     return n == 0;
-}
-
-static int mkdirs(const char *path)
-{
-    char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s", path);
-    for (char *s = p + 1; *s; s++) {
-        if (*s == '/') {
-            *s = '\0';
-            if (mkdir(p, 0755) != 0 && errno != EEXIST) return -1;
-            *s = '/';
-        }
-    }
-    return mkdir(p, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
 
 /* ---- 7-Zip ---- */
@@ -380,50 +345,50 @@ static int have_7z(void)
     return access(ARCHIVE_7Z, X_OK) == 0;
 }
 
-/* 7-Zip with argv (after the program), in dir (NULL: here), the password on
- * its standard input; each line of its output to on_line, then "" (the end of
- * a last block). Its exit status. */
-static int run_7z(const char *const *args, const char *dir, void (*on_line)(char *, void *), void *arg)
+static int sz_feed(const void *data, size_t size, void *arg)
 {
-    int in[2], out[2];
-    if (pipe2(in, O_CLOEXEC) < 0 || pipe2(out, O_CLOEXEC) < 0) fail("pipe: %s", strerror(errno));
-    pid_t pid = fork();
-    if (pid == 0) {
-        dup2(in[0], 0);
-        dup2(out[1], 1);
-        dup2(out[1], 2);
-        if (dir && chdir(dir) != 0) _exit(127);
-        const char *argv[64];
-        int n = 0;
-        argv[n++] = ARCHIVE_7Z;
-        for (int i = 0; args[i] && n < 63; i++) argv[n++] = args[i];
-        argv[n] = NULL;
-        execv(ARCHIVE_7Z, (char *const *)argv);
-        _exit(127);
-    }
-    close(in[0]);
-    close(out[1]);
-    if (pid < 0) fail("fork: %s", strerror(errno));
+    return base_lines_feed(arg, data, size);
+}
+
+/* 7-Zip stays in the worker's group so cancellation also reaches it. */
+static int run_7z(const char *const *args, const char *dir,
+                  int (*on_line)(const char *, size_t, void *), void *arg)
+{
+    char *argv[64] = { ARCHIVE_7Z };
+    size_t n = 1;
+    for (size_t i = 0; args[i] && n < 63; i++) argv[n++] = (char *)args[i];
+    argv[n] = NULL;
+    char line[ARCHIVE_LINE], input[sizeof password + 1];
     /* One line: 7-Zip asks once (it does not ask again to verify). */
-    if (have_password) {
-        size_t n = strlen(password);
-        if (write(in[1], password, n) != (ssize_t)n || write(in[1], "\n", 1) != 1) {}
+    size_t len = have_password ? (size_t)snprintf(input, sizeof input, "%s\n", password) : 0;
+    struct base_lines lines = { .buf = line, .cap = sizeof line,
+        .flags = BASE_LINES_CR | BASE_LINES_LF | BASE_LINES_EOF | BASE_LINES_KEEP_PREFIX,
+        .line = on_line, .arg = arg };
+    struct base_child child;
+    int rc = base_child_start(&child, &(struct base_child_spec){
+        .path = ARCHIVE_7Z, .argv = argv, .flags = BASE_CHILD_CLOSE_FDS | BASE_CHILD_MERGE_ERR | BASE_CHILD_DEFAULT_NULL,
+        .sandbox = &(struct base_child_sandbox){ .cwd = dir },
+        .input = len ? input : NULL, .input_len = len,
+        .out = { .feed = sz_feed, .arg = &lines }, .grace_ms = 200,
+    });
+    if (rc == 0) {
+        while (!stop) {
+            struct pollfd fds[BASE_CHILD_POLL_MAX];
+            int timeout;
+            size_t count = base_child_pollfds(&child, fds, &timeout);
+            int ready = poll(fds, count, timeout);
+            if (ready < 0 && errno != EINTR) { rc = -1; break; }
+            rc = base_child_step(&child, fds, ready < 0 ? 0 : count);
+            if (rc) break;
+        }
+        base_child_close(&child);
     }
-    close(in[1]);
-    FILE *f = fdopen(out[0], "r");
-    char line[ARCHIVE_LINE];
-    while (f && fgets(line, sizeof line, f)) {
-        if (stop) kill(pid, SIGTERM);
-        line[strcspn(line, "\r\n")] = '\0';
-        on_line(line, arg);
-    }
-    if (f) fclose(f);
-    char end[] = "";
-    on_line(end, arg);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    explicit_bzero(input, sizeof input);
     check_stop();
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 255;
+    if (rc < 0) fail("7-Zip: %s", strerror(errno));
+    base_lines_finish(&lines);
+    on_line("", 0, arg); /* end the last block */
+    return WIFEXITED(child.status) ? WEXITSTATUS(child.status) : 255;
 }
 
 #define SZ_WARNINGS 32
@@ -441,8 +406,9 @@ struct sz_out {
  * fatal error(s))"): each block that starts with an upper-case WARNING or
  * ERROR line ("WARNINGS:", "WARNING: Cannot find 1 file", "ERROR: ...") and
  * ends at a blank line is one message, its lines joined. */
-static void sz_errors(char *line, void *arg)
+static int sz_errors(const char *line, size_t len, void *arg)
 {
+    (void)len;
     struct sz_out *o = arg;
     if (strstr(line, "Wrong password") || strstr(line, "Can not open encrypted archive")) o->wrong_password = 1;
     if ((strncmp(line, "ERROR: ", 7) == 0 || strncmp(line, "ERRORS:", 7) == 0) && !o->error[0]) {
@@ -451,7 +417,7 @@ static void sz_errors(char *line, void *arg)
     const char *text = line;
     if (!line[0]) {
         o->block = 0;
-        return;
+        return 0;
     }
     if (strncmp(line, "WARNING", 7) == 0 || strncmp(line, "ERROR", 5) == 0) {
         const char *colon = strchr(line, ':');
@@ -465,22 +431,24 @@ static void sz_errors(char *line, void *arg)
             o->block = -1;
         }
     }
-    if (o->block <= 0 || !text[0]) return;
+    if (o->block <= 0 || !text[0]) return 0;
     char *w = o->warning[o->block - 1];
     size_t n = strlen(w);
     snprintf(w + n, sizeof o->warning[0] - n, "%s%s", n ? "; " : "", text);
+    return 0;
 }
 
-static void sz_test_line(char *line, void *arg)
+static int sz_test_line(const char *line, size_t len, void *arg)
 {
-    sz_errors(line, arg);
+    sz_errors(line, len, arg);
     if (strncmp(line, "ERROR: ", 7) == 0) emit("W", "", line + 7, NULL);
+    return 0;
 }
 
 /* 7-Zip again until the password works or the user gives up: the status of
  * the last run. o (the start of what on_line takes) is what it said. */
-static int run_7z_password(const char *const *args, const char *dir, void (*on_line)(char *, void *),
-                           struct sz_out *o)
+static int run_7z_password(const char *const *args, const char *dir,
+                           int (*on_line)(const char *, size_t, void *), struct sz_out *o)
 {
     for (;;) {
         memset(o, 0, sizeof *o);
@@ -624,7 +592,7 @@ static void sz_flush(struct sz_list *l)
     memset(&l->f, 0, sizeof l->f);
 }
 
-static void sz_list_line(char *line, void *arg)
+static int sz_list_line(const char *line, size_t len, void *arg)
 {
     static const struct { const char *key; size_t at, size; } keys[] = {
 #define SZ_KEY(name, field) { name, offsetof(struct sz_fields, field), sizeof ((struct sz_fields *)0)->field }
@@ -634,14 +602,16 @@ static void sz_list_line(char *line, void *arg)
 #undef SZ_KEY
     };
     struct sz_list *l = arg;
-    char *eq = strstr(line, " = ");
-    sz_errors(line, &l->out);
+    const char *eq = strstr(line, " = ");
+    sz_errors(line, len, &l->out);
     if (!line[0] || strncmp(line, "Path = ", 7) == 0) sz_flush(l);
-    if (!eq) return;
-    *eq = '\0';
+    if (!eq) return 0;
+    size_t key_len = (size_t)(eq - line);
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-        if (strcmp(line, keys[i].key) == 0) snprintf((char *)&l->f + keys[i].at, keys[i].size, "%s", eq + 3);
+        if (strlen(keys[i].key) == key_len && memcmp(line, keys[i].key, key_len) == 0)
+            snprintf((char *)&l->f + keys[i].at, keys[i].size, "%s", eq + 3);
     }
+    return 0;
 }
 
 /* What the archive is; with show, its entries said (E). An encrypted file
@@ -746,7 +716,7 @@ struct extract {
 /* Where the entry at path goes, relative to the destination; 0: nowhere. */
 static int target_path(const struct extract *x, const char *path, int dir, char *out, size_t size)
 {
-    if (x->base && x->base[0] && under(path, x->base)) {
+    if (x->base && x->base[0] && base_path_has_prefix(path, x->base)) {
         if (path[strlen(x->base)] == '\0') return 0;
         path += strlen(x->base) + 1;
     }
@@ -797,11 +767,11 @@ static void destination(const char *dest, int auto_sub, const char *name, const 
     char sub[NAME_MAX + 1] = "", want[NAME_MAX + 1] = "";
     struct stat st;
     snprintf(out, size, "%s", dest);
-    if (mkdirs(dest) != 0) fail("%s: %s", dest, strerror(errno));
+    if (base_mkdir_p(dest, 0755) != 0) fail("%s: %s", dest, strerror(errno));
     if (name && name[0]) {
         if (!archive_plain_name(name)) fail("%s: not a folder name", name);
         path_fmt(out, size, "%s/%s", dest, name);
-        if (mkdirs(out) != 0) fail("%s: %s", out, strerror(errno));
+        if (base_mkdir_p(out, 0755) != 0) fail("%s: %s", out, strerror(errno));
         return;
     }
     if (!auto_sub || s->entries == 0) return;
@@ -1433,7 +1403,7 @@ static void update_7z(const struct scan *s, const char *dir, char **list, int n,
         char at[PATH_MAX];
         make_scratch(1, "/tmp/archive-XXXXXX");
         path_fmt(at, sizeof at, "%s/%s", scratch[1], inside);
-        if (mkdirs(at) != 0) fail("%s: %s", at, strerror(errno));
+        if (base_mkdir_p(at, 0755) != 0) fail("%s: %s", at, strerror(errno));
         if (!(named = calloc((size_t)n, sizeof *named))) fail("out of memory");
         for (int i = 0; i < n; i++) {
             char link[PATH_MAX], target[PATH_MAX];
@@ -1524,10 +1494,10 @@ static void op_remove(int argc, char **argv)
     const char *home = getenv("HOME");
     (void)argc;
     snprintf(base, sizeof base, "%s/%s", home ? home : "/nonexistent", ARCHIVE_PREVIEW_DIR);
-    if (!realpath(argv[1], real) || !realpath(base, real_base) || !under(real, real_base) || strcmp(real, real_base) == 0) {
+    if (!realpath(argv[1], real) || !realpath(base, real_base) || !base_path_has_prefix(real, real_base) || strcmp(real, real_base) == 0) {
         fail("%s: not a preview's folder", argv[1]);
     }
-    remove_tree(real);
+    base_remove_tree(real);
 }
 
 int main(int argc, char **argv)

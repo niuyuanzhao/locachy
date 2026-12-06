@@ -31,6 +31,25 @@ struct wl_image {
 /* Release im->px and zero dimensions. */
 void wl_image_free(struct wl_image *im);
 
+enum wl_image_filter { WL_IMAGE_NEAREST, WL_IMAGE_SAMPLED_BOX, WL_IMAGE_BILINEAR };
+
+enum { WL_BLIT_CLIP = 1u << 0, WL_BLIT_OPAQUE = 1u << 1 };
+struct wl_blit {
+    int sx, sy, sw, sh, dx, dy, dw, dh, clip_x, clip_y, clip_w, clip_h;
+    enum wl_image_filter filter;
+    unsigned alpha, flags; /* uniform opacity 0..255; source is XRGB */
+};
+
+/* Scale the in-bounds source rectangle into the destination rectangle,
+ * limited by destination bounds and, with CLIP, the extra clip rectangle.
+ * Stride is in pixels; source and destination must not overlap. At full
+ * opacity nearest copies exact pixels unless OPAQUE forces the high byte.
+ * Returns 0 (including an empty clip), or -1 for invalid geometry. */
+int wl_image_blit(const struct wl_image *src, uint32_t *dst, int dst_w, int dst_h, int dst_stride,
+                  const struct wl_blit *b);
+/* With distinct src/dst, reuse a matching size; invalidate dst when src changes. */
+int wl_image_resize(const struct wl_image *src, struct wl_image *dst, int w, int h, enum wl_image_filter filter);
+
 struct wl_capture;
 struct wl_capture_ops {
     const char *tag;   /* the program: its log lines' prefix, and the buffers' memfd name */
@@ -58,11 +77,6 @@ struct wl_capture {
     void *ctx;                 /* the program's (a window's capture: the window) */
     const struct wl_capture_ops *ops;
 };
-
-/* The preference among the wl_shm formats a picture is read in: the
- * images' own XRGB order, then RGBA in memory, which a GLES renderer reads
- * back (labwc on the X230's GPU offers only XBGR8888); 0: not read here. */
-int wl_capture_format_rank(uint32_t format);
 
 /* A capture of source (consumed) into into: one frame, or (live) a frame
  * each time one is asked for. No copier or source: done at once. */

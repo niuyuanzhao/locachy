@@ -21,7 +21,6 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <netinet/tcp.h>
@@ -29,9 +28,8 @@
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 
+#include "exec.h"
 #include "extdisplay-broker.h"
-#include "sandbox.h"
-#include "sandbox.h"
 #include <linux/seccomp.h>
 
 #ifndef SO_BINDTOIFINDEX
@@ -58,14 +56,12 @@ static void __attribute__((noreturn)) fail(const char *what)
  * never reach the network side. */
 static int keep_descriptors(const struct pump_args *a)
 {
-    int ns = fcntl(a->netns, F_DUPFD_CLOEXEC, 100);
-    int plain = fcntl(a->plain, F_DUPFD_CLOEXEC, 100);
-    int status = fcntl(a->status, F_DUPFD_CLOEXEC, 100);
-    if (ns < 0 || plain < 0 || status < 0 || dup3(ns, PUMP_NETNS, O_CLOEXEC) < 0 ||
-        dup3(plain, PUMP_PLAIN, O_CLOEXEC) < 0 || dup3(status, PUMP_STATUS, O_CLOEXEC) < 0) {
-        return -1;
-    }
-    return (int)syscall(SYS_close_range, PUMP_STATUS + 1, ~0U, 0);
+    const struct base_fd_map map[] = { { a->netns, PUMP_NETNS }, { a->plain, PUMP_PLAIN }, { a->status, PUMP_STATUS } };
+    if (a->netns < 0 || a->plain < 0 || a->status < 0 ||
+        base_child_prepare_fds(map, sizeof map / sizeof map[0], PUMP_NETNS) < 0) return -1;
+    for (int fd = PUMP_NETNS; fd <= PUMP_STATUS; fd++)
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
+    return 0;
 }
 
 static int make_listener(int ifindex, const struct in6_addr *address)
@@ -142,7 +138,7 @@ static void probes(void)
     int file = open("/etc/hostname", O_RDONLY | O_CLOEXEC);
     pid_t child = fork();
     if (child == 0) _exit(0);
-    if (child > 0) waitpid(child, NULL, 0);
+    if (child > 0) (void)base_child_wait(child, 0, 0, NULL);
     int root = setuid(0) == 0;
     int share = unshare(CLONE_NEWNET) == 0;
     snprintf(line, sizeof line, "probe socket=%s open-netns=%s open-file=%s fork=%s setuid0=%s unshare=%s caps=%s uid=%u",
@@ -162,8 +158,8 @@ static void drain_peer_close(int tcp)
 {
     if (shutdown(tcp, SHUT_WR) != 0) return;
     char discard[4096];
-    for (long long end = extdisplay_broker_now_ms() + 250;;) {
-        long long left = end - extdisplay_broker_now_ms();
+    for (long long end = base_monotonic_ms() + 250;;) {
+        long long left = end - base_monotonic_ms();
         struct pollfd p = { tcp, POLLIN, 0 };
         if (left <= 0 || poll(&p, 1, (int)left) <= 0) break;
         ssize_t n = read(tcp, discard, sizeof discard);
@@ -184,9 +180,10 @@ void pump_main(struct pump_args *a)
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
     signal(SIGPIPE, SIG_IGN);
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != a->parent) _exit(1);
-    if (keep_descriptors(a) < 0) _exit(1);
-    if (setns(PUMP_NETNS, CLONE_NEWNET) < 0) fail("cannot enter the session namespace");
+    const struct base_child_sandbox owner = { .flags = BASE_SANDBOX_PDEATHSIG };
+    if (base_child_apply_sandbox(&owner, a->parent) < 0 || keep_descriptors(a) < 0) _exit(1);
+    const struct base_child_sandbox net = { .flags = BASE_SANDBOX_NETNS, .netns_fd = PUMP_NETNS };
+    if (base_child_apply_sandbox(&net, 0) < 0) fail("cannot enter the session namespace");
     close(PUMP_NETNS);
     if ((listener = make_listener(a->ifindex, &a->linklocal)) < 0) fail("cannot listen on the link-local address");
     if (extdisplay_broker_tls_init() < 0 || !(ctx = extdisplay_broker_tls_context(&a->key)) || !(ssl = SSL_new(ctx)) ||
@@ -201,7 +198,7 @@ void pump_main(struct pump_args *a)
     status_send("listening");
 
     for (;;) {
-        long long left = a->deadline_ms - extdisplay_broker_now_ms();
+        long long left = a->deadline_ms - base_monotonic_ms();
         struct pollfd p = { listener, POLLIN, 0 };
         if (left <= 0) {
             status_send("timeout");
@@ -227,13 +224,13 @@ void pump_main(struct pump_args *a)
      * keeps the session namespace, and the leased device, alive. */
     struct linger abort_close = { 1, 0 };
     if (setsockopt(tcp, SOL_SOCKET, SO_LINGER, &abort_close, sizeof abort_close) < 0) fail("socket options");
-    long long deadline = extdisplay_broker_now_ms() + EXTDISPLAY_BROKER_HANDSHAKE_SECONDS * 1000LL;
+    long long deadline = base_monotonic_ms() + EXTDISPLAY_BROKER_HANDSHAKE_SECONDS * 1000LL;
     if (deadline > a->deadline_ms) deadline = a->deadline_ms;
     int handshake = extdisplay_broker_tls_accept(ssl, tcp, deadline);
     OPENSSL_cleanse(&a->key, sizeof a->key);
     if (handshake < 0) {
         drain_peer_close(tcp);
-        status_send(extdisplay_broker_now_ms() >= a->deadline_ms ? "timeout" : "handshake-failed");
+        status_send(base_monotonic_ms() >= a->deadline_ms ? "timeout" : "handshake-failed");
         _exit(0);
     }
     status_send("paired");

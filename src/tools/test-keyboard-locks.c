@@ -21,7 +21,6 @@
 #define apps_display_watch_drain test_apps_display_watch_drain
 #define apps_display_watch_open test_apps_display_watch_open
 #define apps_list test_apps_list
-#define apps_open test_apps_open
 #define apps_open_mode test_apps_open_mode
 #define apps_session_holding test_apps_session_holding
 #define apps_sessions_locked test_apps_sessions_locked
@@ -224,8 +223,6 @@ int apps_action(const char *action, const char *name, char *why, size_t size)
 { (void)action; (void)name; (void)why; (void)size; abort(); }
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
-int apps_open(const char *name, const char *target, char *why, size_t size)
-{ (void)name; (void)target; (void)why; (void)size; abort(); }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; (void)why; (void)size; abort(); }
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }

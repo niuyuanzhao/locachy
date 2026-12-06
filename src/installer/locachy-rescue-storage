@@ -19,6 +19,13 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+for _d in (str(Path(__file__).resolve().parent.parent / "link"), "/usr/local/lib/locachy",
+           "/usr/local/src/locachy/link"):
+    if _d not in sys.path and os.path.isdir(_d):
+        sys.path.append(_d)
+import locachy_config  # noqa: E402
+import locachy_sys as lsys  # noqa: E402
+
 RUNTIME = Path("/run/locachy-rescue")
 ENV = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C", "HOME": "/root"}
 LSBLK = ["lsblk", "--json", "--bytes", "--paths", "--tree", "--output",
@@ -72,9 +79,10 @@ def flatten(nodes):
 def inventory():
     command(["udevadm", "settle", "--timeout=10"])
     devices = {}
-
-    def visit(nodes, disk="", parent="", model=""):
-        for raw in nodes:
+    stack = [(json_command(LSBLK, "blockdevices"), "", "", "")]
+    while stack:
+        nodes, disk, parent, model = stack.pop()
+        for raw in reversed(nodes):
             node = {k: v for k, v in raw.items() if k != "children"}
             path = node.get("path", "")
             if not isinstance(path, str) or not path.startswith("/dev/"):
@@ -86,8 +94,8 @@ def inventory():
             if path in devices and devices[path]["parent"] != parent:
                 node["disk"] = ""
             devices[path] = node
-            visit(raw.get("children") or [], node["disk"], path, node["model"])
-    visit(json_command(LSBLK, "blockdevices"))
+            if raw.get("children"):
+                stack.append((raw["children"], node["disk"], path, node["model"]))
     return devices
 
 
@@ -139,13 +147,9 @@ def check_root(node, devices):
 
 
 def private_directory(path):
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise RescueError("Rescue runtime directory is not private; left untouched.")
+    link = lsys.load_helper("rescue-link.py", __file__)
+    return link.secure_directory(path, uid=os.geteuid(), exact=True,
+        error=RescueError("Rescue runtime directory is not private; left untouched."))
 
 
 def private_file(path, flags):
@@ -166,7 +170,9 @@ class Storage:
         self.lock_fd = None
 
     def __enter__(self):
-        private_directory(self.runtime)
+        dir_fd = private_directory(self.runtime)
+        if isinstance(dir_fd, int):
+            os.close(dir_fd)
         self.lock_fd = private_file(self.runtime / "storage.lock", os.O_RDWR | os.O_CREAT)
         try:
             fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -217,15 +223,15 @@ class Storage:
         if self.data is None:
             self.state_path.unlink(missing_ok=True)
             return
-        temporary = self.runtime / (".storage-" + secrets.token_hex(16))
+        dir_fd = private_directory(self.runtime)
+        if not isinstance(dir_fd, int):
+            dir_fd = os.open(self.runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            with os.fdopen(private_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w") as stream:
-                json.dump(self.data, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.state_path)
+            locachy_config.write_json_atomic(
+                self.state_path.name, self.data, mode=0o600, locked=False,
+                indent=None, sort_keys=False, dir_fd=dir_fd)
         finally:
-            temporary.unlink(missing_ok=True)
+            os.close(dir_fd)
 
     def mapper_name(self, role):
         return "locachy-rescue-" + self.data["session"] + "-" + role
@@ -501,7 +507,9 @@ class Storage:
         self.save()
 
     def mount_root(self, mapper, readonly):
-        private_directory(self.target)
+        dir_fd = private_directory(self.target)
+        if isinstance(dir_fd, int):
+            os.close(dir_fd)
         if any(m.get("target") == str(self.target) or m.get("target", "").startswith(str(self.target) + "/")
                for m in mounts()) or any(self.target.iterdir()):
             raise RescueError("Rescue mount directory is occupied; left untouched.")

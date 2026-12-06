@@ -21,14 +21,17 @@
 #define APP_DISPLAY_READY FX "/display-ready"
 #define APP_CLIPBOARD FX "/no-clipboard"
 #define APP_PROC FX "/proc"
-#define APP_NATIVE_DIR FX "/bin"
+#define APP_SESSION_UID getuid()
 #define APP_WAYLAND_RUNTIME FX
 #define APP_WINDOW_CONTROL "/nonexistent/locachy-control.sock"
+#define uptime fixture_uptime
 #include "../init/apps.c"
+#undef uptime
 
 int init_session_caps(int desired) { (void)desired; return -1; }
 void init_session_caps_release(void) {}
 
+#include <assert.h>
 #include <stdarg.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
@@ -41,7 +44,7 @@ static int evfd = -1, sigfd = -1, passed, failed;
 static const char *names[16];
 static int nnames;
 
-double uptime(void)
+double fixture_uptime(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -184,9 +187,9 @@ static long event_at(const char *text)
 
 static pid_t wait_event(const char *event, const char *name, int nth, int ms)
 {
-    double until = uptime() + ms / 1e3;
+    double until = fixture_uptime() + ms / 1e3;
     pid_t pid;
-    while (!(pid = event_pid(event, name, nth, NULL)) && uptime() < until) pump(20);
+    while (!(pid = event_pid(event, name, nth, NULL)) && fixture_uptime() < until) pump(20);
     return pid;
 }
 
@@ -200,8 +203,8 @@ static int reaped_status(pid_t pid)
 
 static int wait_reaped(pid_t pid, int ms)
 {
-    double until = uptime() + ms / 1e3;
-    while (reaped_status(pid) < 0 && uptime() < until) pump(20);
+    double until = fixture_uptime() + ms / 1e3;
+    while (reaped_status(pid) < 0 && fixture_uptime() < until) pump(20);
     return reaped_status(pid);
 }
 
@@ -231,12 +234,12 @@ static void state_of(const char *name, char *state, size_t size, char *error, si
 static int wait_state(const char *name, const char *want, int ms)
 {
     char st[32];
-    double until = uptime() + ms / 1e3;
+    double until = fixture_uptime() + ms / 1e3;
     for (;;) {
         reap_all();
         state_of(name, st, sizeof st, NULL, 0);
         if (!strcmp(st, want)) return 1;
-        if (uptime() >= until) return 0;
+        if (fixture_uptime() >= until) return 0;
         pump(20);
     }
 }
@@ -276,9 +279,9 @@ static void app_exit(const char *name)
     snprintf(path, sizeof path, FX "/app-exit-%s", name);
     /* The background app subshell opens the FIFO asynchronously after start;
      * retry ENXIO briefly so an immediate exit request right after ready is not dropped. */
-    double until = uptime() + 2.0;
+    double until = fixture_uptime() + 2.0;
     int fd;
-    while ((fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && errno == ENXIO && uptime() < until)
+    while ((fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && errno == ENXIO && fixture_uptime() < until)
         usleep(5000);
     if (fd >= 0) { (void)!write(fd, "\n", 1); close(fd); }
 }
@@ -341,7 +344,7 @@ static int open_refused(const char *name)
 {
     char why[256] = "";
     reap_all();
-    int r = apps_open(name, "/target", why, sizeof why);
+    int r = apps_open_mode(name, "/target", 0, why, sizeof why);
     sync_all();
     if (r == -1 && !strcmp(why, busy)) return 1;
     printf("  open %s /target: %d \"%s\"\n", name, r, why);
@@ -467,7 +470,8 @@ static void stop_while_helper(const char *n, const char *how)
     app_setup(n);
     pid_t launcher = running_app(n);
     gate(n, how);
-    int ok = launcher && (freezing ? act("freeze", n, why, sizeof why) : apps_open(n, "/target", why, sizeof why)) == 0;
+    int ok = launcher && (freezing ? act("freeze", n, why, sizeof why) :
+                          apps_open_mode(n, "/target", 0, why, sizeof why)) == 0;
     pid_t job = wait_event(freezing ? "freeze" : "open-running", n, 1, 5000);
     ok = ok && job && wait_event(freezing ? "gate-freeze" : "gate-open", n, 1, 5000) &&
          is_state(n, freezing ? "freezing" : "opening");
@@ -535,6 +539,35 @@ static void timed_out_start(void)
           "it ends closed: nothing enters app_NAME after the stop");
 }
 
+static void owner_credentials(void)
+{
+    char proc[sizeof APP_PROC + 32], resource[sizeof APP_PROC + 48];
+    snprintf(proc, sizeof proc, APP_PROC "/%ld", (long)getpid());
+    assert(mkdir(APP_PROC, 0700) == 0 && mkdir(proc, 0700) == 0);
+    snprintf(resource, sizeof resource, "%s/cgroup", proc);
+    assert(mkdir(APP_CGROUP_ROOT "/owner", 0700) == 0);
+    put_file(resource, "0::/owner\n");
+    put_file(APP_CGROUP_ROOT "/owner/cgroup.events", "populated 1\nfrozen 0\n");
+    int child;
+    int owner = apps_session_create(APP_CGROUP_ROOT "/owner", &child);
+    assert(owner >= 0);
+    apps_session_bind(owner, getpid());
+    owner_read(owner); /* nothing queued: must neither wait nor close */
+    assert(owners[owner].used);
+    static const char cancel[] = "cancelled 1 1 1";
+    assert(send(child, cancel, sizeof cancel - 1, 0) == sizeof cancel - 1);
+    owner_read(owner);
+    check(owners[owner].cancelled, "same process and cgroup: authenticated cancellation via SCM_CREDENTIALS");
+    pid_t other = fork();
+    assert(other >= 0);
+    if (!other) _exit(send(child, cancel, sizeof cancel - 1, 0) == sizeof cancel - 1 ? 0 : 1);
+    int status;
+    assert(waitpid(other, &status, 0) == other && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    owner_read(owner);
+    check(!owners[owner].used, "inherited socket from a different process: closes without accepting its packet");
+    close(child);
+}
+
 static void run_cases(void)
 {
     stop_while_starting();
@@ -572,6 +605,7 @@ int main(void)
     sigfd = signalfd(-1, &chld, SFD_NONBLOCK | SFD_CLOEXEC);
     apps_display_ready();
     apps_init();
+    owner_credentials();
     run_cases();
     /* Nothing of the fixtures is left: what still runs ends. */
     for (const char *line = evlog; *line;) {

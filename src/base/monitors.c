@@ -1,13 +1,13 @@
 /* Shared monitor settings and connected-topology profiles. */
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include "base.h"
+#include "file-io.h"
 #include "monitor-layout.h"
 #include "monitor-profile.h"
 
@@ -18,7 +18,7 @@ int monitor_internal(const char *name)
     return strncmp(name, "eDP", 3) == 0 || strncmp(name, "LVDS", 4) == 0 || strncmp(name, "DSI", 3) == 0;
 }
 
-int monitor_conf_parse(const char *value, struct monitor_conf *out)
+static int monitor_conf_parse(const char *value, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
     snprintf(out->place, sizeof out->place, "right");
@@ -50,7 +50,7 @@ int monitor_conf_parse(const char *value, struct monitor_conf *out)
     return 1;
 }
 
-int monitor_conf_format(char *out, size_t size, const struct monitor_conf *c)
+static int monitor_conf_format(char *out, size_t size, const struct monitor_conf *c)
 {
     char mode[64] = "preferred", position[48] = "";
     if (c->width > 0 && c->height > 0) {
@@ -69,30 +69,69 @@ static void hash_bytes(const unsigned char *data, size_t n, uint64_t *a, uint64_
     for (size_t i = 0; i < n; i++) { *a = (*a ^ data[i]) * UINT64_C(1099511628211); *b = (*b ^ data[i]) * UINT64_C(14029467366897019727); }
 }
 
-void monitor_identity_sysfs(const char *connector, struct monitor_identity *out)
+int drm_connected_each(const char *root, const char *card,
+                       int (*visit)(const char *, const char *, void *), void *arg)
+{
+    DIR *d = opendir(root);
+    if (!d) return -1;
+    size_t len = card ? strlen(card) : 0;
+    struct dirent *e;
+    int count = 0;
+    while ((e = readdir(d))) {
+        const char *dash = strchr(e->d_name, '-');
+        if (!dash || strncmp(e->d_name, "card", 4) ||
+            (card && ((size_t)(dash - e->d_name) != len || strncmp(e->d_name, card, len)))) continue;
+        char entry[PATH_MAX], status[32];
+        int n = snprintf(entry, sizeof entry, "%s/%s", root, e->d_name);
+        if (n < 0 || (size_t)n >= sizeof entry || base_read_attr(entry, NULL, "status", status, sizeof status) < 0 ||
+            strcmp(status, "connected")) continue;
+        count++;
+        if (visit && visit(entry, dash + 1, arg)) break;
+    }
+    closedir(d);
+    return count;
+}
+
+static void monitor_identity_at(const char *entry, const char *connector, struct monitor_identity *out)
 {
     memset(out, 0, sizeof *out);
-    snprintf(out->connector, sizeof out->connector, "%s", connector);
+    base_copy_z(out->connector, sizeof out->connector, connector);
     snprintf(out->fingerprint, sizeof out->fingerprint, "connector-%.54s", connector);
-    DIR *d = opendir("/sys/class/drm");
-    struct dirent *e;
-    char selected[256] = "";
-    while (d && (e = readdir(d))) {
-        const char *dash = strchr(e->d_name, '-');
-        if (strncmp(e->d_name, "card", 4) || !dash || strcmp(dash + 1, connector)) continue;
-        if (!selected[0] || strcmp(e->d_name, selected) < 0) snprintf(selected, sizeof selected, "%s", e->d_name);
-    }
-    if (d) closedir(d);
-    if (!selected[0]) return;
-    char path[320];
-    snprintf(path, sizeof path, "/sys/class/drm/%s/edid", selected);
-    FILE *f = fopen(path, "rb");
+    if (!entry) return;
+    char path[PATH_MAX];
+    int len = snprintf(path, sizeof path, "%s/edid", entry);
+    if (len < 0 || (size_t)len >= sizeof path) return;
+    FILE *f = fopen(path, "rbe");
     uint64_t a = UINT64_C(14695981039346656037), b = UINT64_C(7809847782465536322);
     unsigned char data[512]; size_t n, total = 0;
     while (f && total < 32768 && (n = fread(data, 1, sizeof data, f)) > 0) { hash_bytes(data, n, &a, &b); total += n; }
     int good = f && !ferror(f) && total > 0 && total < 32768;
     if (f) fclose(f);
     if (good) snprintf(out->fingerprint, sizeof out->fingerprint, "edid-%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
+}
+
+#define DRM_SYSFS "/sys/class/drm"
+void monitor_identity_sysfs(const char *connector, struct monitor_identity *out)
+{
+    DIR *d = opendir(DRM_SYSFS);
+    struct dirent *e;
+    char selected[sizeof DRM_SYSFS + 256] = "";
+    int selected_connected = 0;
+    while (d && (e = readdir(d))) {
+        const char *dash = strchr(e->d_name, '-');
+        if (strncmp(e->d_name, "card", 4) || !dash || strcmp(dash + 1, connector)) continue;
+        char entry[sizeof selected], status[32];
+        snprintf(entry, sizeof entry, DRM_SYSFS "/%s", e->d_name);
+        int connected = base_read_attr(entry, NULL, "status", status, sizeof status) == 0 &&
+                        !strcmp(status, "connected");
+        if (connected > selected_connected || (connected == selected_connected &&
+            (!selected[0] || strcmp(entry, selected) < 0))) {
+            base_copy_z(selected, sizeof selected, entry);
+            selected_connected = connected;
+        }
+    }
+    if (d) closedir(d);
+    monitor_identity_at(selected[0] ? selected : NULL, connector, out);
 }
 
 static struct monitor_identity active_ids[MONITOR_PROFILE_MAX];
@@ -120,6 +159,14 @@ static int topology_key(const struct monitor_identity *ids, int n, char *out, si
     return 1;
 }
 
+enum profile_line_kind { PROFILE_MEMBER, PROFILE_START, PROFILE_END };
+
+static enum profile_line_kind profile_line(const char *line, size_t len)
+{
+    if (len >= 8 && !memcmp(line, "profile=", 8)) return PROFILE_START;
+    return len == 3 && !memcmp(line, "end", 3) ? PROFILE_END : PROFILE_MEMBER;
+}
+
 int monitor_profiles_select(const struct monitor_identity *ids, int n)
 {
     active_match = active_n = 0;
@@ -129,18 +176,20 @@ int monitor_profiles_select(const struct monitor_identity *ids, int n)
     FILE *f = fopen(MONITOR_PROFILES_CONF, "r");
     char line[512]; int inside = 0, found[MONITOR_PROFILE_MAX] = {0};
     while (f && fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        if (!strncmp(line, "profile=", 8)) { inside = !strcmp(line + 8, wanted); memset(found, 0, sizeof found); }
-        else if (!strcmp(line, "end")) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+        enum profile_line_kind kind = profile_line(line, len);
+        if (kind == PROFILE_START) { inside = !strcmp(line + 8, wanted); memset(found, 0, sizeof found); }
+        else if (kind == PROFILE_END) {
             int count = 0; for (int i = 0; i < n; i++) count += found[i];
             if (inside && count == n) { active_match = 1; break; }
             inside = 0;
         } else if (inside) {
-            char *tab = strchr(line, '\t'); if (!tab) continue; *tab++ = '\0';
-            char *value = strchr(tab, '\t'); if (!value) continue; *value++ = '\0';
+            char *fields[4];
+            if (base_split_tsv(line, fields, 4) != 3) continue;
             for (int i = 0; i < n; i++) {
                 char key[144]; identity_key(ids, n, i, key, sizeof key);
-                if (!strcmp(key, line) && monitor_conf_parse(value, &active_conf[i])) found[i] = 1;
+                if (!strcmp(key, fields[0]) && monitor_conf_parse(fields[2], &active_conf[i])) found[i] = 1;
             }
         }
     }
@@ -148,21 +197,20 @@ int monitor_profiles_select(const struct monitor_identity *ids, int n)
     return active_match;
 }
 
+struct connected_ids { struct monitor_identity *ids; int count, max; };
+
+static int collect_connected(const char *entry, const char *name, void *arg)
+{
+    struct connected_ids *c = arg;
+    monitor_identity_at(entry, name, &c->ids[c->count++]);
+    return c->count >= c->max;
+}
+
 int monitor_profiles_connected(struct monitor_identity *ids, int max)
 {
-    int n = 0;
-    DIR *d = opendir("/sys/class/drm"); struct dirent *e;
-    while (d && n < max && (e = readdir(d))) {
-        const char *dash = strchr(e->d_name, '-');
-        if (strncmp(e->d_name, "card", 4) || !dash) continue;
-        char path[320], status[32] = "";
-        snprintf(path, sizeof path, "/sys/class/drm/%s/status", e->d_name);
-        FILE *f = fopen(path, "r"); if (f) { if (!fgets(status, sizeof status, f)) status[0] = '\0'; fclose(f); }
-        if (strncmp(status, "connected", 9)) continue;
-        monitor_identity_sysfs(dash + 1, &ids[n++]);
-    }
-    if (d) closedir(d);
-    return n;
+    struct connected_ids c = { .ids = ids, .max = max };
+    if (max > 0) drm_connected_each(DRM_SYSFS, NULL, collect_connected, &c);
+    return c.count;
 }
 
 int monitor_profiles_select_sysfs(void)
@@ -171,8 +219,6 @@ int monitor_profiles_select_sysfs(void)
     int n = monitor_profiles_connected(ids, MONITOR_PROFILE_MAX);
     return monitor_profiles_select(ids, n);
 }
-
-int monitor_profiles_matched(void) { return active_match; }
 
 int monitor_conf(const char *name, struct monitor_conf *out)
 {
@@ -210,11 +256,12 @@ static int profile_save_transform(const char *original, size_t length, int exist
         size_t trimmed = end;
         while (trimmed > at && (original[trimmed - 1] == '\r' || original[trimmed - 1] == '\n')) trimmed--;
         size_t tlen = trimmed - at;
-        if (tlen >= 8 && memcmp(original + at, "profile=", 8) == 0) {
+        enum profile_line_kind kind = profile_line(original + at, tlen);
+        if (kind == PROFILE_START) {
             skip = (tlen - 8 == key_len && memcmp(original + at + 8, sa->key, key_len) == 0);
         }
         if (!skip && conf_buf_add(&out, original + at, line_end - at) < 0) goto fail;
-        if (tlen >= 3 && memcmp(original + at, "end", 3) == 0) skip = 0;
+        if (kind == PROFILE_END) skip = 0;
         at = line_end;
     }
     if (out.len > 0 && out.data[out.len - 1] != '\n' && conf_buf_add(&out, "\n", 1) < 0) goto fail;

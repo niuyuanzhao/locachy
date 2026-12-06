@@ -12,9 +12,12 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import tempfile
+import sys
 import time
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import locachy_config  # noqa: E402  (also run directly under -I)
 
 SCHEMA = 1
 # Account creation and hardware enrollment are separate, once-only operations:
@@ -112,22 +115,7 @@ def write_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError(f"installation state must not be a symlink: {path}")
-    fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    locachy_config.atomic_write_bytes(path, text.encode("utf-8"), 0o600, parent_nofollow=True)
 
 
 class Stages:

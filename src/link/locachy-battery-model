@@ -10,17 +10,14 @@ Commands:
 """
 import argparse
 import errno
-import fcntl
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import re
-import selectors
 import signal
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +27,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_config  # noqa: E402
+import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 DEFAULT_MANIFEST = Path("/usr/local/share/locachy/battery/manifest.json")
@@ -42,7 +40,6 @@ SERVICE_COMM = "battery-history"
 
 MAX_ARTIFACT_SIZE = 64 * 1024 * 1024
 READ_CHUNK = 65536
-STDERR_LIMIT = 8192
 DOWNLOAD_WALL_TIMEOUT = 150.0
 
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -227,8 +224,8 @@ def inspect_installation(manifest, mdir=None):
     return {"state": overall, "model_id": manifest["model_id"], "dir": str(target_dir), "artifacts": arts}
 
 
-def build_download_argv(
-    url, expected_size, *, curl_bin=None, netns=None, drop_privs=None,
+def download_policy(
+    url, *, curl_bin=None, netns=None, drop_privs=None,
     allow_file_url=None, euid=None, already_in_netns=None,
 ):
     curl_bin = (os.environ.get("LOCACHY_BATTERY_CURL", "").strip() or "curl") if curl_bin is None else curl_bin
@@ -238,112 +235,38 @@ def build_download_argv(
     allow_file_url = allow_file_urls() if allow_file_url is None else allow_file_url
     euid = os.geteuid() if euid is None else euid
 
-    proto = "=file" if (allow_file_url and url.startswith("file://")) else "=https"
-    cmd = [
-        curl_bin, "--disable", "--fail", "--silent", "--show-error", "--location",
-        "--max-redirs", "5", "--proto", proto, "--proto-redir", "=https", "--tlsv1.2",
-        "--connect-timeout", "20", "--max-time", "120", "--max-filesize", str(expected_size),
-        "-o", "-", "--", url,
-    ]
-    if drop_privs and euid == 0:
-        cmd = lsys.nobody_argv(cmd)
-    if netns:
-        if not lsys.NETNS_RE.fullmatch(netns):
-            raise Failure(f"invalid network namespace name: {netns!r}")
-        in_ns = lsys.in_target_netns(netns) if already_in_netns is None else bool(already_in_netns)
-        if not in_ns:
-            cmd = ["ip", "netns", "exec", netns, *cmd]
-    return cmd
+    if netns and not lsys.NETNS_RE.fullmatch(netns):
+        raise Failure(f"invalid network namespace name: {netns!r}")
+    in_ns = lsys.in_target_netns(netns) if netns and already_in_netns is None else bool(already_in_netns)
+    # Always try `ip netns exec` when outside the configured namespace; a
+    # missing namespace fails in ip itself (including in the fixture runner).
+    prefix = ["ip", "netns", "exec", netns] if netns and not in_ns else []
+    return locachy_network.HttpsPolicy(
+        curl=curl_bin, connect_timeout=20, max_time=120, max_redirs=5,
+        deadline=time.monotonic() + DOWNLOAD_WALL_TIMEOUT, cwd="/", drop=drop_privs and euid == 0,
+        fixture_file=allow_file_url and url.startswith("file://"), netns_policy=lambda argv: prefix + argv,
+    )
 
 
 def download_to_temp(key, spec, mdir, *, allow_file_url=False):
-    expected_size, expected_sha512 = spec["size"], spec["sha512"]
-    argv = build_download_argv(spec["url"], expected_size, allow_file_url=allow_file_url)
+    policy = download_policy(spec["url"], allow_file_url=allow_file_url)
     fd, tmp_name = tempfile.mkstemp(prefix=f".fetch-{key}-", suffix=".tmp", dir=str(mdir))
     tmp_path = Path(tmp_name)
-    proc, sel = None, selectors.DefaultSelector()
     try:
         try:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/")
-        except OSError as exc:
-            raise Failure(f"{key}: cannot execute {argv[0]}: {exc}") from None
-        os.set_blocking(proc.stdout.fileno(), False)
-        os.set_blocking(proc.stderr.fileno(), False)
-        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
-        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
-
-        hasher, total, stderr_chunks = hashlib.sha512(), 0, bytearray()
-        deadline = time.monotonic() + DOWNLOAD_WALL_TIMEOUT
-        while sel.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                proc.kill()
-                raise Failure(f"{key}: download timed out after {int(DOWNLOAD_WALL_TIMEOUT)} s")
-            try:
-                events = sel.select(timeout=min(1.0, remaining))
-            except InterruptedError:
-                continue
-            for key_obj, _ in events:
-                stream, tag = key_obj.fileobj, key_obj.data
-                try:
-                    chunk = os.read(stream.fileno(), READ_CHUNK if tag == "stdout" else 4096)
-                except (BlockingIOError, InterruptedError):
-                    continue
-                if not chunk:
-                    sel.unregister(stream)
-                    stream.close()
-                    continue
-                if tag == "stdout":
-                    total += len(chunk)
-                    if total > expected_size:
-                        proc.kill()
-                        raise Failure(f"{key}: download exceeded expected size ({expected_size} bytes)")
-                    hasher.update(chunk)
-                    lsys.write_all(fd, chunk, err_cls=Failure, err_msg="short write while staging downloaded artifact")
-                elif len(stderr_chunks) < STDERR_LIMIT:
-                    stderr_chunks.extend(chunk[:STDERR_LIMIT - len(stderr_chunks)])
-
-        try:
-            rc = proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            raise Failure(f"{key}: download process did not exit cleanly") from None
-        if rc != 0:
-            err_lines = stderr_chunks.decode("utf-8", errors="replace").strip().splitlines()
-            raise Failure(f"{key}: download failed ({err_lines[-1] if err_lines else f'exit status {rc}'})")
-        if total != expected_size:
-            raise Failure(f"{key}: size mismatch (got {total}, expected {expected_size})")
-        digest = hasher.hexdigest()
-        if not hmac.compare_digest(digest, expected_sha512):
-            raise Failure(f"{key}: sha512 mismatch (got {digest}, expected {expected_sha512})")
-        os.fchmod(fd, 0o644)
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        return tmp_path
-    except BaseException:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        if fd >= 0:
+            locachy_network.stream_https(spec["url"], fd, policy=policy, expected_size=spec["size"],
+                                         digest=("sha512", spec["sha512"]))
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        finally:
             os.close(fd)
+    except (OSError, locachy_network.TransferError) as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise Failure(f"{key}: {exc}") from exc
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    finally:
-        for key_obj in list(sel.get_map().values()):
-            try:
-                sel.unregister(key_obj.fileobj)
-            except KeyError:
-                pass
-            try:
-                key_obj.fileobj.close()
-            except OSError:
-                pass
-        sel.close()
+    return tmp_path
 
 
 def ensure_model_dir():
@@ -440,7 +363,7 @@ def cmd_fetch(_args):
     mdir, dfd = ensure_model_dir()
     staged = []
     try:
-        fcntl.flock(dfd, fcntl.LOCK_EX)
+        lsys.flock_wait(dfd)
         current = inspect_installation(manifest, mdir)
         if current["state"] == "ready":
             print("Adaptive charging model already installed and verified.", flush=True)
@@ -483,7 +406,7 @@ def cmd_remove(_args):
     except OSError as exc:
         raise Failure(f"model directory {mdir} is not a real directory: {exc}") from None
     try:
-        fcntl.flock(dfd, fcntl.LOCK_EX)
+        lsys.flock_wait(dfd)
         targets = [manifest["artifacts"][k]["filename"] for k in REQUIRED_ARTIFACTS] + [INSTALLED_META_NAME]
         try:
             entries = os.listdir(dfd)

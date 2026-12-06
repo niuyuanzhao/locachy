@@ -2,14 +2,15 @@
  * extdisplay's client of the broker's control socket (extdisplay-setup.h). Each broker line
  * is checked against the state it arrives in. Anything unexpected, a line
  * over EXTDISPLAY_SETUP_LINE, or a descriptor where none belongs leaves the channel
- * broken. The pairing code and the address live here only while they are on
- * screen, and are wiped when they leave it.
+ * broken. The address is kept only while waiting for the sender.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "extdisplay-setup.h"
 #include "base.h"
+#include "exec.h"
+#include "session.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -38,8 +39,7 @@ static int printable(const char *s, size_t n)
 }
 
 /* What each broker token may hold: a kernel interface name ([A-Za-z0-9._-]),
- * a link-local address with its zone (also ':' and '%'), a decimal port, a
- * pairing code (Base32 A-Z, 2-7, in groups separated by '-') and a hardware
+ * a link-local address with its zone (also ':' and '%'), and a hardware
  * address (lowercase hex and ':'). */
 #define ALNUM_CHARS "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 #define IFNAME_CHARS ALNUM_CHARS "._-"
@@ -77,23 +77,18 @@ static int split(char *line, char *tok[], int max)
     }
 }
 
+static void clear_endpoint(struct extdisplay_setup *s)
+{
+    explicit_bzero(s->linklocal, sizeof s->linklocal);
+    explicit_bzero(s->port, sizeof s->port);
+}
+
 static enum extdisplay_setup_event broken(struct extdisplay_setup *s, const int *fds, int nfds)
 {
     for (int i = 0; i < nfds; i++) close(fds[i]);
-    extdisplay_setup_forget(s);
+    clear_endpoint(s);
     s->state = EXTDISPLAY_SETUP_BROKEN;
     return EXTDISPLAY_SETUP_EV_BROKEN;
-}
-
-static int send_line(struct extdisplay_setup *s, const char *text)
-{
-    size_t n = strlen(text);
-    ssize_t sent = n <= EXTDISPLAY_SETUP_LINE ? send(s->fd, text, n, MSG_NOSIGNAL | MSG_DONTWAIT) : -1;
-    if (sent != (ssize_t)n) {
-        s->state = EXTDISPLAY_SETUP_BROKEN;
-        return -1;
-    }
-    return 0;
 }
 
 void extdisplay_setup_init(struct extdisplay_setup *s, int fd)
@@ -104,30 +99,41 @@ void extdisplay_setup_init(struct extdisplay_setup *s, int fd)
     s->state = EXTDISPLAY_SETUP_IDLE;
 }
 
-void extdisplay_setup_forget(struct extdisplay_setup *s)
-{
-    explicit_bzero(s->linklocal, sizeof s->linklocal);
-    explicit_bzero(s->port, sizeof s->port);
-    explicit_bzero(s->code, sizeof s->code);
-}
+#define PHASE(p) (1u << EXTDISPLAY_SETUP_##p)
+#define CROSSING (PHASE(CANCELLING) | PHASE(RELEASING))
 
-int extdisplay_setup_scan(struct extdisplay_setup *s)
+int extdisplay_setup_request(struct extdisplay_setup *s, enum extdisplay_setup_command command, int selected)
 {
-    if (s->state != EXTDISPLAY_SETUP_IDLE && s->state != EXTDISPLAY_SETUP_LIST) return -1;
-    memset(s->ifaces, 0, sizeof s->ifaces);
-    s->count = 0;
-    s->scanned = 0;
-    s->changed = 0;
-    s->scanning = 1;
-    s->state = EXTDISPLAY_SETUP_SCANNING;
-    return send_line(s, s->watch_pending ? "watch" : "scan");
-}
-
-int extdisplay_setup_watch(struct extdisplay_setup *s)
-{
-    if (s->state != EXTDISPLAY_SETUP_IDLE || s->watching || s->watch_pending) return -1;
-    s->watch_pending = 1;
-    return extdisplay_setup_scan(s);
+    static const struct { const char *text; unsigned from; enum extdisplay_setup_state to; } commands[] = {
+        [EXTDISPLAY_SETUP_SNAPSHOT] = { "snapshot", PHASE(IDLE) | PHASE(LIST), EXTDISPLAY_SETUP_SCANNING },
+        [EXTDISPLAY_SETUP_PAIR] = { "pair", PHASE(LIST), EXTDISPLAY_SETUP_PAIRING },
+        [EXTDISPLAY_SETUP_CANCEL] = { "cancel", PHASE(PAIRING) | PHASE(WAITING) | PHASE(PAIRED), EXTDISPLAY_SETUP_CANCELLING },
+        [EXTDISPLAY_SETUP_RELEASE] = { "release", PHASE(RELEASING) - 1, EXTDISPLAY_SETUP_RELEASING },
+    };
+    if ((unsigned)command >= sizeof commands / sizeof commands[0] || (unsigned)s->state >= EXTDISPLAY_SETUP_RELEASED ||
+        !(commands[command].from & (1u << s->state))) return -1;
+    const char *text = commands[command].text;
+    char line[EXTDISPLAY_SETUP_LINE];
+    if (command == EXTDISPLAY_SETUP_PAIR) {
+        if (selected < 0 || selected >= s->count || s->changed) return -1;
+        const struct extdisplay_iface *i = &s->ifaces[selected];
+        snprintf(line, sizeof line, "%s %s %d %s", text, i->name, i->ifindex, i->address);
+        text = line;
+        memcpy(s->pairing, i->name, sizeof s->pairing);
+        s->progress[0] = '\0';
+    } else if (command == EXTDISPLAY_SETUP_SNAPSHOT) {
+        s->count = s->scanned = s->changed = 0;
+        s->scanning = 1;
+    }
+    clear_endpoint(s);
+    const struct iovec iov = { (void *)text, strlen(text) };
+    const struct base_packet_spec spec = { .max_bytes = iov.iov_len, .flags = BP_NONBLOCK };
+    if (base_packet_sendv(s->fd, &iov, 1, NULL, 0, &spec) < 0) {
+        s->state = EXTDISPLAY_SETUP_BROKEN;
+        return -1;
+    }
+    s->state = commands[command].to;
+    return 0;
 }
 
 int extdisplay_setup_automatic(const struct extdisplay_setup *s)
@@ -143,140 +149,119 @@ int extdisplay_setup_automatic(const struct extdisplay_setup *s)
     return choice;
 }
 
-int extdisplay_setup_pair(struct extdisplay_setup *s, const char *name)
-{
-    char line[EXTDISPLAY_SETUP_LINE];
-    if (!name || s->state != EXTDISPLAY_SETUP_LIST || !token_ok(name, 1, 15, IFNAME_CHARS)) return -1;
-    const struct extdisplay_iface *listed = NULL;
-    for (int i = 0; i < s->count; i++) {
-        if (strcmp(s->ifaces[i].name, name) == 0) listed = &s->ifaces[i];
-    }
-    if (!listed || s->changed) return -1;
-    extdisplay_setup_forget(s);
-    s->progress[0] = '\0';
-    snprintf(s->pairing, sizeof s->pairing, "%s", name);
-    if (s->watching && listed->ifindex > 0 && listed->address[0])
-        snprintf(line, sizeof line, "pair %s %d %s", name, listed->ifindex, listed->address);
-    else snprintf(line, sizeof line, "pair %s", name);
-    s->state = EXTDISPLAY_SETUP_PAIRING;
-    return send_line(s, line);
-}
+enum { REPLY_ERROR, REPLY_PAIRED, REPLY_CHANGED, REPLY_PREPARING, REPLY_IFACE,
+       REPLY_END, REPLY_READY, REPLY_ENDED };
+static const struct { const char *verb; unsigned phases; int arity, fds; } replies[] = {
+    [REPLY_ERROR]     = { EXTDISPLAY_BROKER_ERROR, PHASE(PAIRING) | CROSSING | PHASE(SCANNING), 0, 0 },
+    [REPLY_PAIRED]    = { "paired", PHASE(WAITING) | CROSSING, 1, 1 },
+    [REPLY_CHANGED]   = { "changed", ~0u, 1, 0 },
+    [REPLY_PREPARING] = { "preparing", PHASE(PAIRING) | CROSSING, 3, 0 },
+    [REPLY_IFACE]    = { "iface", PHASE(SCANNING) | PHASE(RELEASING), 6, 0 },
+    [REPLY_END]      = { "end", PHASE(SCANNING) | PHASE(RELEASING), 1, 0 },
+    [REPLY_READY]    = { "ready", PHASE(PAIRING) | CROSSING, 4, 0 },
+    [REPLY_ENDED]    = { "ended", ~0u, 2, 0 },
+};
 
-int extdisplay_setup_cancel(struct extdisplay_setup *s)
-{
-    /* PAIRED: the session ended here first; the broker goes back to idle. */
-    if (s->state != EXTDISPLAY_SETUP_PAIRING && s->state != EXTDISPLAY_SETUP_WAITING && s->state != EXTDISPLAY_SETUP_PAIRED) return -1;
-    extdisplay_setup_forget(s);
-    s->state = EXTDISPLAY_SETUP_CANCELLING;
-    return send_line(s, "cancel");
-}
+enum { REASON_RELEASED, REASON_CANCELLED };
+static const struct { const char *key, *text; } reasons[] = {
+    [REASON_RELEASED]  = { "released", N_("Disconnected.") },
+    [REASON_CANCELLED] = { "cancelled", N_("Pairing cancelled.") },
+    { "handshake-failed", N_("The sender failed the handshake. Check the code and try again.") },
+    { "timeout", N_("The sender did not answer in time.") },
+    { "carrier-lost", N_("The cable was unplugged. Waiting for the cable.") },
+    { "error", N_("The connection ended, or the broker failed.") },
+};
 
-int extdisplay_setup_release(struct extdisplay_setup *s)
+static int reason_index(const char *reason)
 {
-    if (s->state == EXTDISPLAY_SETUP_BROKEN || s->state == EXTDISPLAY_SETUP_RELEASING || s->state == EXTDISPLAY_SETUP_RELEASED) return -1;
-    extdisplay_setup_forget(s);
-    s->state = EXTDISPLAY_SETUP_RELEASING;
-    return send_line(s, "release");
+    for (size_t i = 0; reason && i < sizeof reasons / sizeof reasons[0]; i++)
+        if (!strcmp(reason, reasons[i].key)) return (int)i;
+    return -1;
 }
 
 enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, const char *text, const int *fds, int nfds)
 {
-    char line[EXTDISPLAY_SETUP_LINE + 1], *tok[8];
+    char line[EXTDISPLAY_SETUP_LINE + 1], *tok[8] = {0};
     size_t n = text ? strlen(text) : 0;
-    if (s->state == EXTDISPLAY_SETUP_BROKEN || s->state == EXTDISPLAY_SETUP_RELEASED || !text || n == 0 ||
-        n > EXTDISPLAY_SETUP_LINE || !printable(text, n)) {
+    if ((unsigned)s->state >= EXTDISPLAY_SETUP_RELEASED || !n || n > EXTDISPLAY_SETUP_LINE || !printable(text, n))
         return broken(s, fds, nfds);
+
+    size_t cmd = REPLY_ERROR;
+    int arity = 0;
+    if (strncmp(text, replies[cmd].verb, strlen(replies[cmd].verb))) {
+        memcpy(line, text, n + 1);
+        arity = split(line, tok, 8);
+        if (arity < 1) return broken(s, fds, nfds);
+        for (++cmd; cmd < sizeof replies / sizeof replies[0]; cmd++)
+            if (!strcmp(tok[0], replies[cmd].verb)) break;
     }
-    /* "error [retry] TEXT" carries spaces in its text: taken before the split. */
-    if (strncmp(text, EXTDISPLAY_BROKER_ERROR, strlen(EXTDISPLAY_BROKER_ERROR)) == 0) {
+    unsigned phase = 1u << s->state;
+    int crossing = (phase & CROSSING) != 0, releasing = phase == PHASE(RELEASING);
+    if (cmd == sizeof replies / sizeof replies[0] || !(phase & replies[cmd].phases) ||
+        nfds != replies[cmd].fds || arity != replies[cmd].arity ||
+        ((cmd == REPLY_END || cmd == REPLY_IFACE) && releasing && !s->scanning)) return broken(s, fds, nfds);
+
+    enum extdisplay_setup_event event = EXTDISPLAY_SETUP_EV_ENDED;
+    int reason = -1;
+    switch (cmd) {
+    case REPLY_ERROR: {
+        /* "error [retry] TEXT" preserves spaces in TEXT. */
         const char *reply = text + strlen(EXTDISPLAY_BROKER_ERROR);
         int retry = strncmp(reply, EXTDISPLAY_BROKER_RETRY, strlen(EXTDISPLAY_BROKER_RETRY)) == 0;
         if (retry) reply += strlen(EXTDISPLAY_BROKER_RETRY);
-        if ((s->state != EXTDISPLAY_SETUP_PAIRING && s->state != EXTDISPLAY_SETUP_CANCELLING &&
-             s->state != EXTDISPLAY_SETUP_SCANNING && s->state != EXTDISPLAY_SETUP_RELEASING) || nfds || !*reply) {
-            return broken(s, fds, nfds);
-        }
-        /* A refused scan has no usable snapshot, even if an iface line arrived. */
-        s->scan_error = s->state == EXTDISPLAY_SETUP_SCANNING;
+        if (!*reply) return broken(s, fds, nfds);
+        s->scan_error = phase == PHASE(SCANNING);
         if (s->scan_error) {
+            /* A refused snapshot is unusable even if an iface arrived. */
             s->scanned = 1;
-            s->count = 0;
-            s->changed = 0;
+            s->count = s->changed = 0;
         }
         s->scanning = 0;
-        extdisplay_setup_forget(s);
-        s->reason[0] = '\0';
-        s->error[0] = '\0';
         s->error_retry = 0;
-        if (s->state == EXTDISPLAY_SETUP_CANCELLING) {
-            /* The pair was refused as the cancel went out: that ends the
-             * attempt, and nothing else follows. */
-            snprintf(s->reason, sizeof s->reason, "%s", "cancelled");
-            s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
-            return EXTDISPLAY_SETUP_EV_ENDED;
+        if (phase == PHASE(CANCELLING)) {
+            reason = REASON_CANCELLED; /* pair refused just as cancel went out */
+            s->error[0] = '\0';
+        } else {
+            snprintf(s->error, sizeof s->error, "%.*s", REPLY_TEXT, reply);
+            s->error_retry = retry;
+            event = releasing ? EXTDISPLAY_SETUP_EV_NONE :
+                    s->scan_error ? EXTDISPLAY_SETUP_EV_SCAN_ERROR : EXTDISPLAY_SETUP_EV_ERROR;
         }
-        snprintf(s->error, sizeof s->error, "%.*s", REPLY_TEXT, reply);
-        s->error_retry = retry;
-        if (s->state == EXTDISPLAY_SETUP_RELEASING) return EXTDISPLAY_SETUP_EV_NONE;
-        s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
-        return s->scan_error ? EXTDISPLAY_SETUP_EV_SCAN_ERROR : EXTDISPLAY_SETUP_EV_ERROR;
+        break;
     }
-    memcpy(line, text, n + 1);
-    int ntok = split(line, tok, 8);
-    if (ntok < 1) return broken(s, fds, nfds);
-
-    if (strcmp(tok[0], "paired") == 0) {
-        if (ntok != 1 || nfds != 1) return broken(s, fds, nfds);
+    case REPLY_PAIRED: {
         int stream = fds[0];
-        int type = 0;
-        socklen_t size = sizeof type;
-        struct sockaddr_storage addr;
-        socklen_t length = sizeof addr;
-        int plain = getsockopt(stream, SOL_SOCKET, SO_TYPE, &type, &size) == 0 && type == SOCK_STREAM &&
-                    getsockname(stream, (struct sockaddr *)&addr, &length) == 0 && addr.ss_family == AF_UNIX;
-        if (!plain) return broken(s, fds, nfds);
-        if (s->state == EXTDISPLAY_SETUP_CANCELLING || s->state == EXTDISPLAY_SETUP_RELEASING) {
+        if (!base_socket_is(stream, AF_UNIX, SOCK_STREAM)) return broken(s, fds, nfds);
+        if (crossing) {
             /* The sender paired as cancel/release went out: refuse the stream. */
             close(stream);
             return EXTDISPLAY_SETUP_EV_NONE;
         }
-        if (s->state != EXTDISPLAY_SETUP_WAITING) return broken(s, fds, nfds);
         fcntl(stream, F_SETFD, FD_CLOEXEC);
-        extdisplay_setup_forget(s);
+        clear_endpoint(s);
         s->stream = stream;
         s->state = EXTDISPLAY_SETUP_PAIRED;
         return EXTDISPLAY_SETUP_EV_PAIRED;
     }
-    if (nfds) return broken(s, fds, nfds);
-
-    if (strcmp(tok[0], "changed") == 0) {
-        if (ntok != 1 || (!s->watching && !s->watch_pending)) return broken(s, fds, nfds);
+    case REPLY_CHANGED:
+        if (!s->scanned && !s->scanning) return broken(s, fds, nfds);
         s->changed = 1;
         return EXTDISPLAY_SETUP_EV_CHANGED;
-    }
-    if (strcmp(tok[0], "preparing") == 0) {
-        int crossing = s->state == EXTDISPLAY_SETUP_CANCELLING || s->state == EXTDISPLAY_SETUP_RELEASING;
-        if (ntok != 3 || (s->state != EXTDISPLAY_SETUP_PAIRING && !crossing) || strcmp(tok[1], s->pairing) ||
+    case REPLY_PREPARING:
+        if (strcmp(tok[1], s->pairing) ||
             (strcmp(tok[2], "carrier") && strcmp(tok[2], "address") && strcmp(tok[2], "discovery") && strcmp(tok[2], "listener")))
             return broken(s, fds, nfds);
         if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
         snprintf(s->progress, sizeof s->progress, "%s", tok[2]);
         return EXTDISPLAY_SETUP_EV_PROGRESS;
-    }
-    if (strcmp(tok[0], "iface") == 0) {
-        int releasing = s->state == EXTDISPLAY_SETUP_RELEASING && s->scanning;
-        int identified = s->watching || s->watch_pending;
-        if ((s->state != EXTDISPLAY_SETUP_SCANNING && !releasing) || ntok != (identified ? 6 : 4)) return broken(s, fds, nfds);
+    case REPLY_IFACE: {
         size_t driver = strlen(tok[2]);
         if (!token_ok(tok[1], 1, 15, IFNAME_CHARS) || driver < 1 || driver > 32) return broken(s, fds, nfds);
         int up = strcmp(tok[3], "up") == 0, down = strcmp(tok[3], "down") == 0;
         if (!up && !down) return broken(s, fds, nfds);
-        int ifindex = 0;
-        if (identified) {
-            ifindex = pos_int(tok[4], INT_MAX);
-            if (!ifindex || !token_ok(tok[5], 2, sizeof s->ifaces[0].address - 1, "0123456789abcdef:"))
-                return broken(s, fds, nfds);
-        }
+        int ifindex = pos_int(tok[4], INT_MAX);
+        if (!ifindex || !token_ok(tok[5], 2, sizeof s->ifaces[0].address - 1, "0123456789abcdef:"))
+            return broken(s, fds, nfds);
         for (int j = 0; j < s->count; j++)
             if (!strcmp(s->ifaces[j].name, tok[1])) return broken(s, fds, nfds);
         if (s->count < EXTDISPLAY_SETUP_IFACES) {
@@ -285,147 +270,78 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
             snprintf(i->driver, sizeof i->driver, "%s", tok[2]);
             i->carrier = up;
             i->ifindex = ifindex;
-            if (identified) snprintf(i->address, sizeof i->address, "%s", tok[5]);
+            snprintf(i->address, sizeof i->address, "%s", tok[5]);
         }
         return EXTDISPLAY_SETUP_EV_NONE;
     }
-    if (strcmp(tok[0], "end") == 0) {
-        int releasing = s->state == EXTDISPLAY_SETUP_RELEASING && s->scanning;
-        if ((s->state != EXTDISPLAY_SETUP_SCANNING && !releasing) || ntok != 1) return broken(s, fds, nfds);
+    case REPLY_END:
         s->scanned = 1;
         s->scanning = 0;
-        if (s->scan_error) {
-            s->scan_error = 0;
-            s->error[0] = '\0';
-        }
-        if (s->watch_pending) {
-            s->watching = 1;
-            s->watch_pending = 0;
-        }
-        if (s->state != EXTDISPLAY_SETUP_RELEASING) s->state = EXTDISPLAY_SETUP_LIST;
-        return releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_LIST;
-    }
-    /* The broker answers "pair" before it reads a cancel sent meanwhile: in
-     * CANCELLING its lease and code still come, checked and not kept. */
-    int crossing = s->state == EXTDISPLAY_SETUP_CANCELLING || s->state == EXTDISPLAY_SETUP_RELEASING;
-    if (strcmp(tok[0], "lease") == 0) {
-        if ((s->state != EXTDISPLAY_SETUP_PAIRING && !crossing) || ntok != 4 || strcmp(tok[1], s->pairing) != 0 ||
-            (!crossing && s->linklocal[0]) || !token_ok(tok[2], 1, 64, IFNAME_CHARS ":%") || !pos_int(tok[3], 65535)) {
+        if (s->scan_error) s->error[0] = '\0';
+        s->scan_error = 0;
+        event = releasing ? EXTDISPLAY_SETUP_EV_NONE : EXTDISPLAY_SETUP_EV_LIST;
+        break;
+    /* Replies crossing cancel/release are still checked but not kept. */
+    case REPLY_READY:
+        if (strcmp(tok[1], s->pairing) || !token_ok(tok[2], 1, 64, IFNAME_CHARS ":%") || !pos_int(tok[3], 65535))
             return broken(s, fds, nfds);
-        }
         if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
         snprintf(s->linklocal, sizeof s->linklocal, "%s", tok[2]);
         snprintf(s->port, sizeof s->port, "%s", tok[3]);
-        return EXTDISPLAY_SETUP_EV_NONE;
-    }
-    if (strcmp(tok[0], "code") == 0) {
-        size_t len = ntok == 2 ? strlen(tok[1]) : 0;
-        if ((s->state != EXTDISPLAY_SETUP_PAIRING && !crossing) || ntok != 2 || (!crossing && !s->linklocal[0]) ||
-            !token_ok(tok[1], 1, 64, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567-") ||
-            tok[1][0] == '-' || tok[1][len - 1] == '-' || strstr(tok[1], "--")) {
-            return broken(s, fds, nfds);
-        }
-        if (crossing) return EXTDISPLAY_SETUP_EV_NONE;
-        snprintf(s->code, sizeof s->code, "%s", tok[1]);
         s->state = EXTDISPLAY_SETUP_WAITING;
-        return EXTDISPLAY_SETUP_EV_CODE;
-    }
-    if (strcmp(tok[0], "ended") == 0) {
-        static const char *const reasons[] = { "handshake-failed", "timeout", "carrier-lost", "released",
-                                               "cancelled", "error" };
-        if (ntok != 2) return broken(s, fds, nfds);
-        int known = 0;
-        for (size_t i = 0; i < sizeof reasons / sizeof reasons[0]; i++) {
-            if (strcmp(tok[1], reasons[i]) == 0) known = 1;
-        }
-        if (!known) return broken(s, fds, nfds);
-        /* A late answer to a cancel crossing an unsolicited end: the scan
-         * that followed goes on. Likewise, only "released" completes release. */
-        int released = strcmp(tok[1], "released") == 0;
-        if (!released && (s->state == EXTDISPLAY_SETUP_SCANNING || s->state == EXTDISPLAY_SETUP_RELEASING))
-            return EXTDISPLAY_SETUP_EV_NONE;
-        /* An unsolicited end may cross our cancel. Keep the cancellation
-         * policy instead of treating it as a failed automatic attempt. */
-        snprintf(s->reason, sizeof s->reason, "%s",
-                 s->state == EXTDISPLAY_SETUP_CANCELLING && !released ? "cancelled" : tok[1]);
+        return EXTDISPLAY_SETUP_EV_READY;
+    case REPLY_ENDED:
+        reason = reason_index(tok[1]);
+        if (reason < 0) return broken(s, fds, nfds);
+        /* Late cancellation does not interrupt a new scan or a release. */
+        if (reason != REASON_RELEASED && (releasing || phase == PHASE(SCANNING))) return EXTDISPLAY_SETUP_EV_NONE;
+        if (phase == PHASE(CANCELLING) && reason != REASON_RELEASED) reason = REASON_CANCELLED;
         s->error[0] = '\0';
-        extdisplay_setup_forget(s);
-        if (released) {
-            s->state = EXTDISPLAY_SETUP_RELEASED; /* the broker exits; its end of the channel closes */
-        } else {
-            s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
-        }
-        return EXTDISPLAY_SETUP_EV_ENDED;
+        break;
     }
-    return broken(s, fds, nfds);
+    if (cmd != REPLY_END) {
+        clear_endpoint(s);
+        snprintf(s->reason, sizeof s->reason, "%s", reason < 0 ? "" : reasons[reason].key);
+    }
+    if (reason == REASON_RELEASED) s->state = EXTDISPLAY_SETUP_RELEASED;
+    else if (!releasing) s->state = s->scanned ? EXTDISPLAY_SETUP_LIST : EXTDISPLAY_SETUP_IDLE;
+    return event;
 }
 
 enum extdisplay_setup_event extdisplay_setup_read(struct extdisplay_setup *s)
 {
     char buf[EXTDISPLAY_SETUP_LINE + 1];
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(4 * sizeof(int))]; } ctl;
-    struct iovec iov = { buf, sizeof buf };
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl.bytes,
-                          .msg_controllen = sizeof ctl.bytes };
-    int fds[4], nfds = 0, total = 0;
-    ssize_t n;
+    const struct iovec iov = { buf, EXTDISPLAY_SETUP_LINE };
+    const struct base_packet_spec spec = { .max_bytes = EXTDISPLAY_SETUP_LINE, .max_fds = 1, .flags = BP_NONBLOCK };
+    struct base_packet_result got;
+    int stream;
     if (s->state == EXTDISPLAY_SETUP_BROKEN) return EXTDISPLAY_SETUP_EV_BROKEN;
-    do n = recvmsg(s->fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    while (n < 0 && errno == EINTR);
+    ssize_t n = base_packet_recvv(s->fd, &iov, 1, &stream, &spec, &got);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return EXTDISPLAY_SETUP_EV_NONE;
-        s->state = EXTDISPLAY_SETUP_BROKEN;
-        return EXTDISPLAY_SETUP_EV_BROKEN;
-    }
-    for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
-        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
-        size_t count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        for (size_t i = 0; i < count; i++) {
-            int f;
-            memcpy(&f, (char *)CMSG_DATA(h) + i * sizeof f, sizeof f);
-            if (total < 4) fds[nfds++] = f;
-            else close(f);
-            total++;
-        }
+        return broken(s, NULL, 0);
     }
     if (n == 0) { /* the broker closed its end: released, or gone */
-        for (int i = 0; i < nfds; i++) close(fds[i]);
-        s->state = s->state == EXTDISPLAY_SETUP_RELEASING || s->state == EXTDISPLAY_SETUP_RELEASED ? EXTDISPLAY_SETUP_RELEASED
-                                                                                      : EXTDISPLAY_SETUP_BROKEN;
-        return s->state == EXTDISPLAY_SETUP_RELEASED ? EXTDISPLAY_SETUP_EV_ENDED : EXTDISPLAY_SETUP_EV_BROKEN;
+        if (got.nfds || (s->state != EXTDISPLAY_SETUP_RELEASING && s->state != EXTDISPLAY_SETUP_RELEASED))
+            return broken(s, &stream, (int)got.nfds);
+        s->state = EXTDISPLAY_SETUP_RELEASED;
+        return EXTDISPLAY_SETUP_EV_ENDED;
     }
-    if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || n > (ssize_t)EXTDISPLAY_SETUP_LINE) {
-        for (int i = 0; i < nfds; i++) close(fds[i]);
-        s->state = EXTDISPLAY_SETUP_BROKEN;
-        return EXTDISPLAY_SETUP_EV_BROKEN;
-    }
-    if (n > 0 && buf[n - 1] == '\n') n--;
+    if (buf[n - 1] == '\n') n--;
+    if (memchr(buf, '\0', (size_t)n)) return broken(s, &stream, (int)got.nfds);
     buf[n] = '\0';
-    return extdisplay_setup_line(s, buf, fds, nfds);
+    return extdisplay_setup_line(s, buf, &stream, (int)got.nfds);
 }
 
 const char *extdisplay_setup_reason_text(const char *reason)
 {
-    static const struct { const char *key, *text; } table[] = {
-        { "handshake-failed", N_("The sender failed the handshake. Check the code and try again.") },
-        { "timeout",          N_("The sender did not answer in time.") },
-        { "carrier-lost",     N_("The cable was unplugged. Waiting for the cable.") },
-        { "released",         N_("Disconnected.") },
-        { "cancelled",        N_("Pairing cancelled.") },
-        { "error",            N_("The connection ended, or the broker failed.") },
-    };
-    if (reason) {
-        for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
-            if (strcmp(reason, table[i].key) == 0) return table[i].text;
-        }
-    }
-    return N_("The broker ended the pairing.");
+    int i = reason_index(reason);
+    return i < 0 ? N_("The broker ended the pairing.") : reasons[i].text;
 }
 
 static int same_iface(const struct extdisplay_iface *a, const struct extdisplay_iface *b)
 {
-    return a->ifindex == b->ifindex && strcmp(a->address, b->address) == 0 &&
-           (a->ifindex > 0 || strcmp(a->name, b->name) == 0);
+    return a->ifindex == b->ifindex && strcmp(a->address, b->address) == 0;
 }
 
 /* Only the refusals the broker classes as retry are repeated automatically
@@ -498,11 +414,11 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
                 extdisplay_auto_pause(a, 1);
                 /* The broker may already have consumed the link change while
                  * preparing. Refresh the list once even without a notification. */
-                extdisplay_setup_scan(s);
+                extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
             }
         } else {
             extdisplay_auto_pause(a, 1);
-            extdisplay_setup_scan(s);
+            extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         }
         break;
     case EXTDISPLAY_SETUP_EV_ENDED:
@@ -516,7 +432,7 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
             /* Local cancel, authentication failure, or an opaque broker
              * failure: do not run another attempt on this same link. */
             extdisplay_auto_pause(a, 1);
-            extdisplay_setup_scan(s);
+            extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         }
         break;
     default:
@@ -529,7 +445,7 @@ void extdisplay_auto_after_session(struct extdisplay_auto *a, struct extdisplay_
 {
     extdisplay_auto_pause(a, 0);
     a->enabled = 1;
-    if (s->state == EXTDISPLAY_SETUP_IDLE || s->state == EXTDISPLAY_SETUP_LIST) extdisplay_setup_scan(s);
+    if (s->state == EXTDISPLAY_SETUP_IDLE || s->state == EXTDISPLAY_SETUP_LIST) extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
 }
 
 int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, double now)
@@ -538,11 +454,11 @@ int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, 
     if (a->retry_at) {
         if (now < a->retry_at) return 0;
         a->retry_at = 0;
-        extdisplay_setup_scan(s);
+        extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         return 1;
     }
     if (s->changed) {
-        extdisplay_setup_scan(s);
+        extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         return 1;
     }
     if (a->enabled && !a->suppressed) {
@@ -555,7 +471,7 @@ int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, 
             a->enabled = 0;
             a->automatic_attempt = 1;
             a->recovering = 0;
-            extdisplay_setup_pair(s, a->selection.name);
+            extdisplay_setup_request(s, EXTDISPLAY_SETUP_PAIR, choice);
             return 1;
         }
     }
@@ -579,15 +495,13 @@ pid_t extdisplay_setup_spawn_broker(const char *path, int *control)
         return -1;
     }
     if (pid == 0) {
-        int ctl = fcntl(sv[1], F_DUPFD, 10), null = open("/dev/null", O_RDWR);
-        if (ctl < 0 || null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0 ||
-            close_range(3, ctl - 1, 0) < 0 || close_range(ctl + 1, ~0u, 0) < 0 ||
-            dup2(ctl, EXTDISPLAY_BROKER_FD) < 0 || close(ctl) < 0) {
-            _exit(127);
-        }
+        const struct base_fd_map map[] = {
+            { BASE_FD_NULL, 0 }, { BASE_FD_NULL, 1 }, { BASE_FD_NULL, 2 }, { sv[1], EXTDISPLAY_BROKER_FD },
+        };
         sigset_t none;
         sigemptyset(&none);
-        if (sigprocmask(SIG_SETMASK, &none, NULL) < 0) _exit(127);
+        if (base_child_prepare_fds(map, sizeof map / sizeof map[0], 3) < 0 ||
+            sigprocmask(SIG_SETMASK, &none, NULL) < 0) _exit(127);
         char *const argv[] = { "extdisplay-broker", "--control-fd", "3", NULL };
         char *const env[] = { "LANG=C", "PATH=/usr/bin", NULL };
         execve(path, argv, env);
@@ -603,14 +517,11 @@ void extdisplay_setup_reap_broker(pid_t pid)
     if (pid <= 0) return;
     /* 5 s: returning the device to NetworkManager polls for up to 2 s. */
     for (int i = 0; i < 500; i++) {
-        if (waitpid(pid, NULL, WNOHANG) == pid) return;
+        pid_t done = waitpid(pid, NULL, WNOHANG);
+        if (done == pid || (done < 0 && errno != EINTR)) return;
         poll(NULL, 0, 10);
     }
     kill(pid, SIGTERM);
-    for (int i = 0; i < 100; i++) {
-        if (waitpid(pid, NULL, WNOHANG) == pid) return;
-        poll(NULL, 0, 10);
-    }
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);
+    if (base_child_wait(pid, 1000, 0, NULL) < 0 && errno == ETIMEDOUT)
+        (void)base_child_wait(pid, 0, 0, NULL);
 }

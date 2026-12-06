@@ -51,6 +51,7 @@
 #include <zlib.h>
 #endif
 
+#include "file-io.h"
 #include "internal.h"
 #include "wayland-backend.h"
 #include "include/tty-backend.h"
@@ -158,13 +159,6 @@ static volatile sig_atomic_t sig_have_tio;
 static struct termios sig_orig_tio;
 static int winch_pipe[2] = { -1, -1 };
 static pid_t sig_owner_pid; /* the process that installed the handlers; children must not touch the terminal */
-
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 static void write_all_fd(int fd, const void *buf, size_t len)
 {
@@ -500,10 +494,10 @@ static void probe_capabilities(int want_mode)
     uint8_t buf[1024];
     size_t len = 0;
     int got_da1 = 0;
-    int64_t deadline = now_ms() + PROBE_TIMEOUT_MS;
+    int64_t deadline = base_monotonic_ms() + PROBE_TIMEOUT_MS;
 
     while (!got_da1 && len < sizeof buf - 1) {
-        int64_t left = deadline - now_ms();
+        int64_t left = deadline - base_monotonic_ms();
         if (left <= 0) break;
         struct pollfd pf = { .fd = T.in_fd, .events = POLLIN };
         int r = poll(&pf, 1, (int)left);
@@ -812,7 +806,6 @@ int tty_backend_open(int (*resize)(int width, int height, double scale),
         }
     }
 
-    pointer_window_present(1);
     const char *mname = T.active == TTY_MODE_PIXEL_KITTY ? "kitty-fb" :
                         T.active == TTY_MODE_PIXEL_SIXEL ? "sixel-fb" : "ansi-cell";
     say("tty: mode=%s (%dx%d cells, %dx%d px, scale %.2f, kitty-kbd=%d, truecolor=%d by %s)",
@@ -827,7 +820,6 @@ void tty_backend_close(void)
     /* A forked child that ends without exec (auth.c) must leave its parent's terminal alone. */
     if (sig_owner_pid && getpid() != sig_owner_pid) return;
     sig_active = 0;
-    pointer_window_present(0);
     emit_leave_terminal();
     restore_cooked_termios();
 
@@ -1526,6 +1518,36 @@ static void handle_kitty_u(const char *params, size_t plen)
     push_term_key(cp, shifted_cp, decode_xterm_mods(mods_param));
 }
 
+static void tty_nav_key(uint8_t final, int number, int mods, int csi)
+{
+    int key;
+    switch (final) {
+    case 'A': key = K_UP; break;
+    case 'B': key = K_DOWN; break;
+    case 'C': key = K_RIGHT; break;
+    case 'D': key = K_LEFT; break;
+    case 'H': key = K_BOL; break;
+    case 'F': key = K_EOL; break;
+    case 'P': case 'Q': case 'R': case 'S': key = K_F1 + final - 'P'; break;
+    case 'Z':
+        if (csi) kq_push('\t', mods | KEYS_SHIFT, NULL);
+        return;
+    case '~': {
+        static const int keys[] = {
+            [1] = K_BOL, [2] = K_INS, [3] = K_DEL, [4] = K_EOL,
+            [5] = K_PGUP, [6] = K_PGDN, [7] = K_BOL, [8] = K_EOL,
+            [11] = K_F1, [12] = K_F1 + 1, [13] = K_F1 + 2, [14] = K_F1 + 3,
+            [15] = K_F1 + 4, [17] = K_F1 + 5, [18] = K_F1 + 6, [19] = K_F1 + 7,
+            [20] = K_F1 + 8, [21] = K_F1 + 9, [23] = K_F1 + 10, [24] = K_F1 + 11,
+        };
+        if (!csi || (size_t)number >= sizeof keys / sizeof *keys || !(key = keys[number])) return;
+        break;
+    }
+    default: return;
+    }
+    kq_push(key, mods, NULL);
+}
+
 static void handle_csi(const uint8_t *seq, size_t len)
 {
     /* seq[0..len-1] is everything after ESC [ including final byte seq[len-1]. */
@@ -1582,57 +1604,20 @@ static void handle_csi(const uint8_t *seq, size_t len)
         return;
     }
 
-    switch (fin) {
-    case 'A': kq_push(K_UP, mods, NULL); return;
-    case 'B': kq_push(K_DOWN, mods, NULL); return;
-    case 'C': kq_push(K_RIGHT, mods, NULL); return;
-    case 'D': kq_push(K_LEFT, mods, NULL); return;
-    case 'H': kq_push(K_BOL, mods, NULL); return;
-    case 'F': kq_push(K_EOL, mods, NULL); return;
-    case 'Z': kq_push('\t', mods | KEYS_SHIFT, NULL); return;
-    case 'P': kq_push(K_F1 + 0, mods, NULL); return;
-    case 'Q': kq_push(K_F1 + 1, mods, NULL); return;
-    case 'R': kq_push(K_F1 + 2, mods, NULL); return;
-    case 'S': kq_push(K_F1 + 3, mods, NULL); return;
-    case '~':
-        switch (p[0]) {
-        case 1: case 7: kq_push(K_BOL, mods, NULL); return;
-        case 2: kq_push(K_INS, mods, NULL); return;
-        case 3: kq_push(K_DEL, mods, NULL); return;
-        case 4: case 8: kq_push(K_EOL, mods, NULL); return;
-        case 5: kq_push(K_PGUP, mods, NULL); return;
-        case 6: kq_push(K_PGDN, mods, NULL); return;
-        case 11: kq_push(K_F1 + 0, mods, NULL); return;
-        case 12: kq_push(K_F1 + 1, mods, NULL); return;
-        case 13: kq_push(K_F1 + 2, mods, NULL); return;
-        case 14: kq_push(K_F1 + 3, mods, NULL); return;
-        case 15: kq_push(K_F1 + 4, mods, NULL); return;
-        case 17: kq_push(K_F1 + 5, mods, NULL); return;
-        case 18: kq_push(K_F1 + 6, mods, NULL); return;
-        case 19: kq_push(K_F1 + 7, mods, NULL); return;
-        case 20: kq_push(K_F1 + 8, mods, NULL); return;
-        case 21: kq_push(K_F1 + 9, mods, NULL); return;
-        case 23: kq_push(K_F1 + 10, mods, NULL); return;
-        case 24: kq_push(K_F1 + 11, mods, NULL); return;
-        }
-        return;
-    }
+    tty_nav_key((uint8_t)fin, p[0], mods, 1);
 }
 
-static void handle_ss3(uint8_t ch)
+static void tty_byte_key(uint8_t byte, int alt)
 {
-    switch (ch) {
-    case 'A': kq_push(K_UP, 0, NULL); break;
-    case 'B': kq_push(K_DOWN, 0, NULL); break;
-    case 'C': kq_push(K_RIGHT, 0, NULL); break;
-    case 'D': kq_push(K_LEFT, 0, NULL); break;
-    case 'H': kq_push(K_BOL, 0, NULL); break;
-    case 'F': kq_push(K_EOL, 0, NULL); break;
-    case 'P': kq_push(K_F1 + 0, 0, NULL); break;
-    case 'Q': kq_push(K_F1 + 1, 0, NULL); break;
-    case 'R': kq_push(K_F1 + 2, 0, NULL); break;
-    case 'S': kq_push(K_F1 + 3, 0, NULL); break;
-    }
+    int key = byte, mods = alt ? KEYS_ALT : 0;
+    if (byte == '\r' || byte == '\n') key = '\n';
+    else if (byte == 0x7f || byte == '\b') key = '\b';
+    else if (byte == 0 && !alt) { key = K_CTRL_SPACE; mods = KEYS_CTRL; }
+    else if (byte == '\t' && !alt) key = '\t';
+    /* Ctrl+letter and Ctrl+\ ] ^ _ retain the control byte, as in keys_sym_to_key. */
+    else if ((byte >= 1 && byte <= 26) || (byte >= 0x1c && byte <= 0x1f)) mods |= KEYS_CTRL;
+    else if (byte < 0x20 || byte >= 0x7f) return;
+    kq_push(key, mods, NULL);
 }
 
 /* Parse as many complete tokens as possible from T.in_buf.
@@ -1650,7 +1635,7 @@ static void parse_input(int flush_esc)
                     T.esc_since_ms = 0;
                     continue;
                 }
-                if (T.esc_since_ms == 0) T.esc_since_ms = now_ms();
+                if (T.esc_since_ms == 0) T.esc_since_ms = base_monotonic_ms();
                 break;
             }
             T.esc_since_ms = 0;
@@ -1668,7 +1653,7 @@ static void parse_input(int flush_esc)
             }
             if (b1 == 'O') {
                 if (pos + 2 >= T.in_len) break;
-                handle_ss3(T.in_buf[pos + 2]);
+                tty_nav_key(T.in_buf[pos + 2], 0, 0, 0);
                 pos += 3;
                 continue;
             }
@@ -1690,39 +1675,14 @@ static void parse_input(int flush_esc)
                 pos = j;
                 continue;
             }
-            /* Alt + key */
-            if (b1 == 0x0d || b1 == 0x0a) {
-                kq_push('\n', KEYS_ALT, NULL);
-            } else if (b1 == 0x7f || b1 == 0x08) {
-                kq_push('\b', KEYS_ALT, NULL);
-            } else if (b1 >= 0x20 && b1 < 0x7f) {
-                kq_push((int)b1, KEYS_ALT, NULL);
-            } else if ((b1 >= 1 && b1 <= 26) || (b1 >= 0x1c && b1 <= 0x1f)) {
-                kq_push((int)b1, KEYS_CTRL | KEYS_ALT, NULL);
-            }
+            tty_byte_key(b1, 1);
             pos += 2;
             continue;
         }
 
         T.esc_since_ms = 0;
-        if (b == 0x00) {
-            kq_push(K_CTRL_SPACE, KEYS_CTRL, NULL);
-            pos++;
-        } else if (b == 0x7f || b == 0x08) {
-            kq_push('\b', 0, NULL);
-            pos++;
-        } else if (b == 0x09) {
-            kq_push('\t', 0, NULL);
-            pos++;
-        } else if (b == 0x0a || b == 0x0d) {
-            kq_push('\n', 0, NULL);
-            pos++;
-        } else if ((b >= 1 && b <= 26) || (b >= 0x1c && b <= 0x1f)) {
-            /* Ctrl+letter, and Ctrl+\ ] ^ _ (0x1c..0x1f): the control character, as keys_sym_to_key */
-            kq_push((int)b, KEYS_CTRL, NULL);
-            pos++;
-        } else if (b >= 0x20 && b < 0x7f) {
-            kq_push((int)b, 0, NULL);
+        if (b < 0x80) {
+            tty_byte_key(b, 0);
             pos++;
         } else if ((b & 0xE0) == 0xC0 || (b & 0xF0) == 0xE0 || (b & 0xF8) == 0xF0) {
             size_t need = (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : 4;
@@ -1777,18 +1737,18 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
     if (T.shown || T.kq_len > 0) return 1;
     if (T.eof) return -1;
 
-    int64_t deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
+    int64_t deadline = timeout_ms > 0 ? base_monotonic_ms() + timeout_ms : 0;
 
     for (;;) {
         if (T.shown || T.kq_len > 0) return 1;
 
         int wait_ms = timeout_ms;
         if (timeout_ms > 0) {
-            int64_t left = deadline - now_ms();
+            int64_t left = deadline - base_monotonic_ms();
             wait_ms = left > 0 ? (int)left : 0;
         }
         if (T.esc_since_ms > 0) {
-            int64_t esc_left = (T.esc_since_ms + ESC_TIMEOUT_MS) - now_ms();
+            int64_t esc_left = (T.esc_since_ms + ESC_TIMEOUT_MS) - base_monotonic_ms();
             if (esc_left <= 0) {
                 parse_input(1);
                 if (T.kq_len > 0) return 1;
@@ -1830,11 +1790,11 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
             return -1;
         }
         if (r == 0) {
-            if (T.esc_since_ms > 0 && now_ms() >= T.esc_since_ms + ESC_TIMEOUT_MS) {
+            if (T.esc_since_ms > 0 && base_monotonic_ms() >= T.esc_since_ms + ESC_TIMEOUT_MS) {
                 parse_input(1);
                 if (T.kq_len > 0) return 1;
             }
-            if (timeout_ms == 0 || (timeout_ms > 0 && now_ms() >= deadline)) return 0;
+            if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) return 0;
             continue;
         }
 
@@ -1869,7 +1829,7 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
 
         if (T.shown || T.kq_len > 0 || tty_event) return 1;
         if (extra_ready) return 2;
-        if (timeout_ms == 0 || (timeout_ms > 0 && now_ms() >= deadline)) return 0;
+        if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) return 0;
     }
 }
 

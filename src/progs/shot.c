@@ -51,30 +51,25 @@
 #include <limits.h>
 #include <linux/input.h>
 #include <math.h>
-#include <png.h>
-#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
-#include "wlr-layer-shell-unstable-v1-client-protocol.h"
-#include "wlr-output-management-unstable-v1-client-protocol.h"
-#include "ext-image-capture-source-v1-client-protocol.h"
-#include "fractional-scale-v1-client-protocol.h"
 #include "base.h"
 #include "clipboard.h"
+#include "png-write.h"
 #include "wl-capture.h"
 #include "wl-client.h"
 #include "wl-layer.h"
+#include "wl-output.h"
 #include "wl-xkb.h"
 
 #define TEXT       theme_argb(THEME_FG, 0xFFFCFCFCu)
@@ -147,35 +142,17 @@ struct hit {
 
 struct output {
     struct wl_layer_output lo; /* first: wl-layer.c's view of it */
-    uint32_t name;
-    char conn[64];
     int lx, ly, lw, lh;       /* layout geometry from output management or configure */
-    uint32_t w, h;            /* logical size from layer_configure */
-    int configured;
-    struct wl_image bg, scaled;  /* captured raw output image, and scaled to drawn WxH */
+    struct wl_image scaled;  /* captured output image scaled to drawn WxH */
     struct hit hits[MAX_HITS];
     int nhits, hovered_hit;
     int hud_x, hud_y, hud_w, hud_h; /* in buffer pixels */
 };
 
-struct head_info {
-    struct zwlr_output_head_v1 *head;
-    char name[64];
-    int enabled, x, y, w, h;
-    double scale;
-    struct head_info *next;
-};
-
-struct window {
-    struct wl_toplevel tl; /* first: wl-toplevel.c's view of it */
-    struct wl_capture cap;
-    struct wl_image img;
-};
-
 /* The screens and windows, linked through their first members (wl-layer.c's, wl-toplevel.c's). */
 #define OUT_NEXT(o) ((struct output *)(o)->lo.next)
-#define FIRST_WIN ((struct window *)windows.first)
-#define WIN_NEXT(w) ((struct window *)(w)->tl.next)
+#define FIRST_WIN ((struct wl_overlay_window *)windows.first)
+#define WIN_NEXT(w) ((struct wl_overlay_window *)(w)->tl.next)
 
 struct pt {
     int x, y;
@@ -184,25 +161,26 @@ struct pt {
 struct annotation {
     enum tool type;
     struct output *out;
-    struct window *win; /* NULL for screen annotations */
+    struct wl_overlay_window *win; /* NULL for screen annotations */
     int x0, y0, x1, y1; /* buffer pixels, relative to the window if any */
     int num;
     struct pt *pts;
     int npts, cap_pts;
 };
 
-static struct wl_display *display;
 static struct wl_overlay_globals g;
-static struct zwlr_output_manager_v1 *output_mgr;
+static struct wl_heads inventory;
 static struct wl_seat_devices seat_dev;
 static struct wl_cursor_state cursor;
 static struct wl_xkb_state xkb;
 
-static struct output *outputs;
-static struct head_info *heads;
+#define OUTPUTS ((struct output *)g.outputs)
 static struct wl_toplevel_list windows;
-static struct output *pointer_output;
-static double pointer_x, pointer_y;
+static void pointer_reset(void);
+static const char *const cursor_names[] = { "crosshair", "left_ptr", "default", NULL };
+static struct wl_layer_pointer ptr = { .g = &g, .cursor = &cursor, .cursor_names = cursor_names,
+    .reset = pointer_reset };
+#define pointer_output ((struct output *)ptr.out)
 static uint32_t last_click_ms;
 static int last_click_valid;
 static double last_click_x, last_click_y;
@@ -230,7 +208,7 @@ static int cur_bx, cur_by; /* pointer in buffer pixels of active output */
 
 /* Window picker mode ('W' or Window Under Cursor button) */
 static int picking_window;
-static struct window *picked_window; /* if set, Save exports this window's image */
+static struct wl_overlay_window *picked_window; /* if set, Save exports this window's image */
 
 /* Annotations */
 static enum tool active_tool = TOOL_NONE;
@@ -238,23 +216,18 @@ static struct annotation annos[MAX_ANNOS];
 static int nannos;
 static int next_badge_num = 1;
 
-static void dirty_all(void)
-{
-    wl_layer_dirty_all(outputs ? &outputs->lo : NULL);
-}
-
 static int buf_w(const struct output *o)
 {
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
-    int w = (int)((o->w * s120 + 60) / 120);
-    return w > 0 ? w : (o->bg.w > 0 ? o->bg.w : 1280);
+    uint32_t s120 = wl_layer_scale(&o->lo);
+    int w = wl_scale_pixels((int)o->lo.w, s120);
+    return w > 0 ? w : (o->lo.bg.w > 0 ? o->lo.bg.w : 1280);
 }
 
 static int buf_h(const struct output *o)
 {
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
-    int h = (int)((o->h * s120 + 60) / 120);
-    return h > 0 ? h : (o->bg.h > 0 ? o->bg.h : 720);
+    uint32_t s120 = wl_layer_scale(&o->lo);
+    int h = wl_scale_pixels((int)o->lo.h, s120);
+    return h > 0 ? h : (o->lo.bg.h > 0 ? o->lo.bg.h : 720);
 }
 
 /* Pixels and drawing primitives */
@@ -314,33 +287,9 @@ static void draw_arrow(uint32_t *px, int W, int H, int x0, int y0, int x1, int y
     draw_thick_line(px, W, H, x1, y1, bx, by, rad, argb);
 }
 
-static int scale_image(const struct wl_image *src, struct wl_image *dst, int w, int h)
+static void render_annotations(uint32_t *px, int W, int H, const struct output *o, const struct wl_overlay_window *win)
 {
-    if (dst->px && dst->w == w && dst->h == h) return 0;
-    free(dst->px);
-    dst->px = NULL;
-    if (w <= 0 || h <= 0 || !src->px || !(dst->px = malloc((size_t)w * (size_t)h * 4))) return -1;
-    dst->w = w;
-    dst->h = h;
-    if (w == src->w && h == src->h) {
-        memcpy(dst->px, src->px, (size_t)w * (size_t)h * 4);
-        return 0;
-    }
-    for (int y = 0; y < h; y++) {
-        int sy = (int)((long)y * src->h / h);
-        if (sy >= src->h) sy = src->h - 1;
-        for (int x = 0; x < w; x++) {
-            int sx = (int)((long)x * src->w / w);
-            if (sx >= src->w) sx = src->w - 1;
-            dst->px[y * w + x] = src->px[sy * src->w + sx] | 0xFF000000u;
-        }
-    }
-    return 0;
-}
-
-static void render_annotations(uint32_t *px, int W, int H, const struct output *o, const struct window *win)
-{
-    uint32_t s120 = o && o->lo.viewport ? o->lo.scale120 : 120;
+    uint32_t s120 = o ? wl_layer_scale(&o->lo) : 120;
     /* Compose into the original window capture without resampling its pixels. */
     double sx = win ? (double)W / sel_w : 1, sy = win ? (double)H / sel_h : 1;
     double scale = fmin(sx, sy);
@@ -452,45 +401,11 @@ static int default_shot_path(char *out, size_t size)
     return -1;
 }
 
-/* The image as PNG into fp, which is closed. */
+/* The image as PNG into fp, which is closed (also finalizes open_memstream). */
 static int write_png(FILE *fp, const uint32_t *px, int w, int h)
 {
-    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    if (!png) {
-        fclose(fp);
-        return -1;
-    }
-    png_infop info = png_create_info_struct(png);
-    if (!info) {
-        png_destroy_write_struct(&png, NULL);
-        fclose(fp);
-        return -1;
-    }
-    uint8_t *row = malloc((size_t)w * 3);
-    if (!row || setjmp(png_jmpbuf(png))) {
-        free(row);
-        png_destroy_write_struct(&png, &info);
-        fclose(fp);
-        return -1;
-    }
-    png_init_io(png, fp);
-    png_set_IHDR(png, info, (png_uint_32)w, (png_uint_32)h, 8, PNG_COLOR_TYPE_RGB,
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png, info);
-    for (int y = 0; y < h; y++) {
-        const uint32_t *src = px + (size_t)y * w;
-        for (int x = 0; x < w; x++) {
-            uint32_t p = src[x];
-            row[x * 3 + 0] = (uint8_t)(p >> 16 & 255);
-            row[x * 3 + 1] = (uint8_t)(p >> 8 & 255);
-            row[x * 3 + 2] = (uint8_t)(p & 255);
-        }
-        png_write_row(png, row);
-    }
-    png_write_end(png, NULL);
-    free(row);
-    png_destroy_write_struct(&png, &info);
-    return fclose(fp) == 0 ? 0 : -1;
+    int r = base_png_write_rgb(fp, px, (size_t)w, (uint32_t)w, (uint32_t)h, -1);
+    return fclose(fp) == 0 ? r : -1;
 }
 
 static int write_png_file(const char *path, const uint32_t *px, int w, int h)
@@ -534,7 +449,7 @@ static void captured(struct wl_capture *c, int resized)
 {
     (void)c;
     (void)resized;
-    dirty_all();
+    wl_layer_dirty_all(g.outputs);
 }
 
 static const struct wl_capture_ops capture_ops = { "locachy-shot", captured, NULL };
@@ -544,131 +459,47 @@ static const struct wl_capture_ops capture_ops = { "locachy-shot", captured, NUL
 
 static void win_new(struct wl_toplevel *t)
 {
-    ((struct window *)t)->cap.done = 1;
+    ((struct wl_overlay_window *)t)->cap.done = 1;
 }
 
 static const struct wl_toplevel_ops win_ops = {
-    .elem_size = sizeof(struct window), .keep_closed = 1, .on_new = win_new,
+    .elem_size = sizeof(struct wl_overlay_window), .keep_closed = 1, .on_new = win_new,
 };
 
 /* wl_output & wlr-output-management for layout coordinates */
 
-static void out_geometry(void *data, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph,
-                         int32_t sub, const char *make, const char *model, int32_t tr)
+static void output_update(const struct wl_output_snapshot *snap, void *arg)
 {
-    struct output *out = data;
-    (void)o; (void)pw; (void)ph; (void)sub; (void)make; (void)model; (void)tr;
-    out->lx = x;
-    out->ly = y;
+    struct output *o = arg;
+    o->lx = snap->x;
+    o->ly = snap->y;
+    if (!o->lw) o->lw = snap->w;
+    if (!o->lh) o->lh = snap->h;
 }
-static void out_mode(void *data, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t r)
-{
-    struct output *out = data;
-    (void)o; (void)r;
-    if (flags & WL_OUTPUT_MODE_CURRENT) {
-        if (!out->lw) out->lw = w;
-        if (!out->lh) out->lh = h;
-    }
-}
-static void out_done(void *data, struct wl_output *o) { (void)data; (void)o; }
-static void out_scale(void *data, struct wl_output *o, int32_t f) { (void)data; (void)o; (void)f; }
-static void out_name(void *data, struct wl_output *o, const char *name)
-{
-    struct output *out = data;
-    (void)o;
-    snprintf(out->conn, sizeof out->conn, "%s", name);
-}
-static void out_desc(void *data, struct wl_output *o, const char *d) { (void)data; (void)o; (void)d; }
 
-static const struct wl_output_listener wl_output_listener = {
-    out_geometry, out_mode, out_done, out_scale, out_name, out_desc,
-};
-
-static void mode_noop_sz(void *d, struct zwlr_output_mode_v1 *m, int32_t w, int32_t h) { (void)d; (void)m; (void)w; (void)h; }
-static void mode_noop_ref(void *d, struct zwlr_output_mode_v1 *m, int32_t r) { (void)d; (void)m; (void)r; }
-static void mode_noop(void *d, struct zwlr_output_mode_v1 *m) { (void)d; (void)m; }
-static const struct zwlr_output_mode_v1_listener mode_noop_listener = {
-    mode_noop_sz, mode_noop_ref, mode_noop, mode_noop,
-};
-
-static void head_name(void *data, struct zwlr_output_head_v1 *hd, const char *name)
-{
-    struct head_info *h = data;
-    (void)hd;
-    snprintf(h->name, sizeof h->name, "%s", name);
-}
-static void head_str(void *data, struct zwlr_output_head_v1 *hd, const char *s) { (void)data; (void)hd; (void)s; }
-static void head_phys(void *data, struct zwlr_output_head_v1 *hd, int32_t w, int32_t h) { (void)data; (void)hd; (void)w; (void)h; }
-static void head_mode(void *data, struct zwlr_output_head_v1 *hd, struct zwlr_output_mode_v1 *m)
-{
-    (void)data; (void)hd;
-    zwlr_output_mode_v1_add_listener(m, &mode_noop_listener, NULL);
-}
-static void head_enabled(void *data, struct zwlr_output_head_v1 *hd, int32_t en)
-{
-    struct head_info *h = data;
-    (void)hd;
-    h->enabled = en;
-}
-static void head_cur_mode(void *data, struct zwlr_output_head_v1 *hd, struct zwlr_output_mode_v1 *m) { (void)data; (void)hd; (void)m; }
-static void head_pos(void *data, struct zwlr_output_head_v1 *hd, int32_t x, int32_t y)
-{
-    struct head_info *h = data;
-    (void)hd;
-    h->x = x;
-    h->y = y;
-}
-static void head_tr(void *data, struct zwlr_output_head_v1 *hd, int32_t t) { (void)data; (void)hd; (void)t; }
-static void head_sc(void *data, struct zwlr_output_head_v1 *hd, wl_fixed_t s)
-{
-    struct head_info *h = data;
-    (void)hd;
-    h->scale = wl_fixed_to_double(s);
-}
-static void head_fin(void *data, struct zwlr_output_head_v1 *hd) { (void)data; (void)hd; }
-static void head_sync(void *data, struct zwlr_output_head_v1 *hd, uint32_t st) { (void)data; (void)hd; (void)st; }
-
-static const struct zwlr_output_head_v1_listener head_listener = {
-    head_name, head_str, head_phys, head_mode, head_enabled, head_cur_mode,
-    head_pos, head_tr, head_sc, head_fin, head_str, head_str, head_str, head_sync,
-};
-
-static void mgr_head(void *data, struct zwlr_output_manager_v1 *m, struct zwlr_output_head_v1 *hd)
-{
-    (void)data; (void)m;
-    struct head_info *h = calloc(1, sizeof *h);
-    if (!h) return;
-    h->head = hd;
-    h->scale = 1.0;
-    h->next = heads;
-    heads = h;
-    zwlr_output_head_v1_add_listener(hd, &head_listener, h);
-}
-static void mgr_done(void *data, struct zwlr_output_manager_v1 *m, uint32_t s) { (void)data; (void)m; (void)s; }
-static void mgr_fin(void *data, struct zwlr_output_manager_v1 *m) { (void)data; (void)m; }
-static const struct zwlr_output_manager_v1_listener output_mgr_listener = { mgr_head, mgr_done, mgr_fin };
+static const struct wl_output_ops output_ops = { .update = output_update };
 
 static void sync_output_geometries(void)
 {
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        for (struct head_info *h = heads; h; h = h->next) {
-            if (h->enabled && h->name[0] && strcmp(o->conn, h->name) == 0) {
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+        for (struct wl_head *h = inventory.first; h; h = h->next) {
+            if (h->enabled && h->name[0] && strcmp(o->lo.watch.snapshot.name, h->name) == 0) {
                 o->lx = h->x;
                 o->ly = h->y;
-                if (h->scale > 0 && o->bg.w > 0 && o->bg.h > 0) {
-                    o->lw = (int)(o->bg.w / h->scale + 0.5);
-                    o->lh = (int)(o->bg.h / h->scale + 0.5);
+                if (h->scale > 0 && o->lo.bg.w > 0 && o->lo.bg.h > 0) {
+                    o->lw = (int)(o->lo.bg.w / h->scale + 0.5);
+                    o->lh = (int)(o->lo.bg.h / h->scale + 0.5);
                 }
             }
         }
-        if (o->lw <= 0) o->lw = o->bg.w > 0 ? o->bg.w : 1280;
-        if (o->lh <= 0) o->lh = o->bg.h > 0 ? o->bg.h : 720;
+        if (o->lw <= 0) o->lw = o->lo.bg.w > 0 ? o->lo.bg.w : 1280;
+        if (o->lh <= 0) o->lh = o->lo.bg.h > 0 ? o->lo.bg.h : 720;
     }
 }
 
-static struct window *active_window(void)
+static struct wl_overlay_window *active_window(void)
 {
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+    for (struct wl_overlay_window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
         if (w->tl.activated) return w;
     }
     return FIRST_WIN;
@@ -677,13 +508,13 @@ static struct window *active_window(void)
 static struct output *focused_output(void)
 {
     if (pointer_output) return pointer_output;
-    struct window *w = active_window();
+    struct wl_overlay_window *w = active_window();
     if (w && w->tl.noutputs) {
-        for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
+        for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
             if (o->lo.wl == w->tl.outputs[0]) return o;
         }
     }
-    return outputs;
+    return OUTPUTS;
 }
 
 /* Composite all outputs into a single image according to layout coordinates */
@@ -691,12 +522,12 @@ static int stitch_fullscreen(struct wl_image *out)
 {
     sync_output_geometries();
     int min_x = INT_MAX, min_y = INT_MAX, max_x = INT_MIN, max_y = INT_MIN;
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        if (!o->bg.px) continue;
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+        if (!o->lo.bg.px) continue;
         if (o->lx < min_x) min_x = o->lx;
         if (o->ly < min_y) min_y = o->ly;
-        int w = o->lw > 0 ? o->lw : o->bg.w;
-        int h = o->lh > 0 ? o->lh : o->bg.h;
+        int w = o->lw > 0 ? o->lw : o->lo.bg.w;
+        int h = o->lh > 0 ? o->lh : o->lo.bg.h;
         if (o->lx + w > max_x) max_x = o->lx + w;
         if (o->ly + h > max_y) max_y = o->ly + h;
     }
@@ -706,16 +537,16 @@ static int stitch_fullscreen(struct wl_image *out)
     if (!px) return -1;
     for (int i = 0; i < W * H; i++) px[i] = 0xFF000000u;
 
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        if (!o->bg.px) continue;
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) {
+        if (!o->lo.bg.px) continue;
         int ox = o->lx - min_x, oy = o->ly - min_y;
-        int ow = o->lw > 0 ? o->lw : o->bg.w;
-        int oh = o->lh > 0 ? o->lh : o->bg.h;
+        int ow = o->lw > 0 ? o->lw : o->lo.bg.w;
+        int oh = o->lh > 0 ? o->lh : o->lo.bg.h;
         struct wl_image annotated = { 0 };
-        const struct wl_image *src = &o->bg;
+        const struct wl_image *src = &o->lo.bg;
         for (int i = 0; i < nannos; i++) {
             if (annos[i].out == o && !annos[i].win) {
-                if (scale_image(src, &annotated, buf_w(o), buf_h(o)) < 0) {
+                if (wl_image_resize(src, &annotated, buf_w(o), buf_h(o), WL_IMAGE_NEAREST) < 0) {
                     free(px);
                     return -1;
                 }
@@ -724,14 +555,14 @@ static int stitch_fullscreen(struct wl_image *out)
                 break;
             }
         }
-        for (int y = 0; y < oh; y++) {
-            int sy = (int)((long)y * src->h / oh);
-            for (int x = 0; x < ow; x++) {
-                int sx = (int)((long)x * src->w / ow);
-                px[(oy + y) * W + ox + x] = src->px[sy * src->w + sx];
-            }
+        const struct wl_blit blit = { .sw = src->w, .sh = src->h, .dx = ox, .dy = oy,
+            .dw = ow, .dh = oh, .alpha = 255 };
+        int r = wl_image_blit(src, px, W, H, W, &blit);
+        wl_image_free(&annotated);
+        if (r < 0) {
+            free(px);
+            return -1;
         }
-        free(annotated.px);
     }
     out->px = px;
     out->w = W;
@@ -749,20 +580,20 @@ static int build_export_image(struct wl_image *out)
         struct wl_image annotated = { 0 };
         for (int i = 0; i < nannos; i++) {
             if (annos[i].out == sel_out && annos[i].win == picked_window) {
-                if (scale_image(img, &annotated, sel_w, sel_h) < 0) return -1;
+                if (wl_image_resize(img, &annotated, sel_w, sel_h, WL_IMAGE_NEAREST) < 0) return -1;
                 render_annotations(annotated.px, sel_w, sel_h, sel_out, picked_window);
                 src = &annotated;
                 break;
             }
         }
-        int ret = scale_image(src, out, img->w, img->h);
+        int ret = wl_image_resize(src, out, img->w, img->h, WL_IMAGE_NEAREST);
         free(annotated.px);
         return ret;
     }
     if (sel_has) {
         int W = buf_w(sel_out), H = buf_h(sel_out);
         struct wl_image full = { 0 };
-        if (scale_image(&sel_out->bg, &full, W, H) < 0) return -1;
+        if (wl_image_resize(&sel_out->lo.bg, &full, W, H, WL_IMAGE_NEAREST) < 0) return -1;
         render_annotations(full.px, W, H, sel_out, NULL);
         int x0 = sel_x < 0 ? 0 : sel_x, y0 = sel_y < 0 ? 0 : sel_y;
         int x1 = sel_x + sel_w > W ? W : sel_x + sel_w;
@@ -777,16 +608,17 @@ static int build_export_image(struct wl_image *out)
             free(full.px);
             return -1;
         }
-        for (int y = 0; y < ch; y++) {
-            memcpy(out->px + (size_t)y * cw, full.px + (size_t)(y0 + y) * W + x0, (size_t)cw * 4);
-        }
-        free(full.px);
         out->w = cw;
         out->h = ch;
-        return 0;
+        const struct wl_blit blit = { .sx = x0, .sy = y0, .sw = cw, .sh = ch,
+            .dw = cw, .dh = ch, .alpha = 255 };
+        int r = wl_image_blit(&full, out->px, cw, ch, cw, &blit);
+        wl_image_free(&full);
+        if (r < 0) wl_image_free(out);
+        return r;
     }
     if (opt_mode == MODE_ACTIVEWIN || opt_mode == MODE_UNDERCURSOR) {
-        struct window *w = active_window();
+        struct wl_overlay_window *w = active_window();
         if (w && w->img.px) {
             out->px = malloc((size_t)w->img.w * (size_t)w->img.h * 4);
             if (!out->px) return -1;
@@ -798,11 +630,11 @@ static int build_export_image(struct wl_image *out)
     }
     if (opt_mode == MODE_CURRENT) {
         struct output *o = focused_output();
-        if (o && o->bg.px) {
-            int w = o->bg.w, h = o->bg.h;
+        if (o && o->lo.bg.px) {
+            int w = o->lo.bg.w, h = o->lo.bg.h;
             out->px = malloc((size_t)w * (size_t)h * 4);
             if (!out->px) return -1;
-            memcpy(out->px, o->bg.px, (size_t)w * (size_t)h * 4);
+            memcpy(out->px, o->lo.bg.px, (size_t)w * (size_t)h * 4);
             render_annotations(out->px, w, h, o, NULL);
             out->w = w;
             out->h = h;
@@ -812,35 +644,20 @@ static int build_export_image(struct wl_image *out)
     return stitch_fullscreen(out);
 }
 
-static int perform_save(char *saved_path, size_t path_size)
+static int export_shot(enum finish how, char *saved_path, size_t size)
 {
-    if (opt_output && opt_output[0]) {
-        snprintf(saved_path, path_size, "%s", opt_output);
-    } else if (default_shot_path(saved_path, path_size) < 0) {
-        return -1;
+    if (how != FINISH_COPY) {
+        if (opt_output && opt_output[0]) snprintf(saved_path, size, "%s", opt_output);
+        else if (default_shot_path(saved_path, size) < 0) return -1;
     }
     struct wl_image exp = { 0 };
     if (build_export_image(&exp) < 0) {
-        say("locachy-shot: nothing captured to save");
+        say("locachy-shot: nothing captured to %s", how == FINISH_COPY ? "copy" : "save");
         return -1;
     }
-    int r = write_png_file(saved_path, exp.px, exp.w, exp.h);
+    int r = how == FINISH_COPY ? copy_png(exp.px, exp.w, exp.h) : write_png_file(saved_path, exp.px, exp.w, exp.h);
     free(exp.px);
-    if (r == 0 && opt_copy_path) {
-        clipboard_set(0, saved_path, strlen(saved_path));
-    }
-    return r;
-}
-
-static int perform_copy(void)
-{
-    struct wl_image exp = { 0 };
-    if (build_export_image(&exp) < 0) {
-        say("locachy-shot: nothing captured to copy");
-        return -1;
-    }
-    int r = copy_png(exp.px, exp.w, exp.h);
-    free(exp.px);
+    if (r == 0 && how != FINISH_COPY && opt_copy_path) clipboard_set(0, saved_path, strlen(saved_path));
     return r;
 }
 
@@ -849,11 +666,10 @@ static int perform_copy(void)
 static void finish_with(enum finish how)
 {
     char path[PATH_MAX];
-    int r = how == FINISH_COPY ? perform_copy() : perform_save(path, sizeof path);
-    if (r < 0) {
+    if (export_shot(how, path, sizeof path) < 0) {
         snprintf(status_msg, sizeof status_msg, "%s",
                  how == FINISH_COPY ? _("Could not copy to the clipboard") : _("Could not save the file"));
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
         return;
     }
     if (how == FINISH_VIEW) open_in_home("view", path);
@@ -875,10 +691,10 @@ static void select_full_output(struct output *o)
     sel_y = 0;
     sel_w = buf_w(o);
     sel_h = buf_h(o);
-    dirty_all();
+    wl_layer_dirty_all(g.outputs);
 }
 
-static void select_window(struct window *w, struct output *o)
+static void select_window(struct wl_overlay_window *w, struct output *o)
 {
     if (!w || !w->img.px || !o) return;
     int W = buf_w(o), H = buf_h(o);
@@ -890,7 +706,7 @@ static void select_window(struct window *w, struct output *o)
     sel_h = w->img.h <= H ? w->img.h : H;
     sel_x = (W - sel_w) / 2;
     sel_y = (H - sel_h) / 2;
-    dirty_all();
+    wl_layer_dirty_all(g.outputs);
 }
 
 static void trigger_mode(enum mode m)
@@ -903,7 +719,7 @@ static void trigger_mode(enum mode m)
     picking_window = 0;
     if (m == MODE_FULLSCREEN) {
         sel_has = 0; /* the whole desktop, every screen: Enter copies it */
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
     } else if (m == MODE_CURRENT) {
         select_full_output(focused_output());
     } else if (m == MODE_ACTIVEWIN) {
@@ -911,56 +727,24 @@ static void trigger_mode(enum mode m)
     } else if (m == MODE_UNDERCURSOR) {
         picking_window = 1;
         sel_has = 0;
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
     } else if (m == MODE_REGION) {
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
     }
 }
 
 /* Layer shell & drawing */
 
-static void layer_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t serial, uint32_t w, uint32_t h)
+static void configured(struct wl_layer_output *lo, int resized)
 {
-    struct output *o = data;
-    zwlr_layer_surface_v1_ack_configure(l, serial);
-    o->w = w;
-    o->h = h;
-    if (!o->lw) o->lw = (int)w;
-    if (!o->lh) o->lh = (int)h;
-    o->configured = o->lo.dirty = 1;
+    struct output *o = (struct output *)lo;
+    (void)resized;
+    if (!o->lw) o->lw = (int)lo->w;
+    if (!o->lh) o->lh = (int)lo->h;
     if (opt_mode == MODE_CURRENT && !sel_has && o == focused_output()) {
         select_full_output(o);
     } else if (opt_mode == MODE_ACTIVEWIN && !sel_has && o == focused_output()) {
         trigger_mode(MODE_ACTIVEWIN);
-    }
-}
-
-static void layer_closed(void *data, struct zwlr_layer_surface_v1 *l)
-{
-    (void)data;
-    (void)l;
-    finished = 1;
-}
-
-static const struct zwlr_layer_surface_v1_listener layer_listener = { layer_configure, layer_closed };
-
-static void output_scale(void *data, struct wp_fractional_scale_v1 *s, uint32_t scale120)
-{
-    struct output *o = data;
-    (void)s;
-    if (o->lo.scale120 != scale120) {
-        o->lo.scale120 = scale120;
-        o->lo.dirty = 1;
-    }
-}
-
-static const struct wp_fractional_scale_v1_listener scale_listener = { output_scale };
-
-static void create_surface(struct output *o, int keyboard_here)
-{
-    o->hovered_hit = -1;
-    if (wl_layer_overlay_create(&o->lo, &g, "locachy-shot", keyboard_here, &scale_listener, &layer_listener, o) < 0) {
-        say("locachy-shot: no surface on a screen");
     }
 }
 
@@ -1100,7 +884,7 @@ static void draw_hud(struct output *o, uint32_t *px, int W, int H, const struct 
     }
 }
 
-static int pickable(const struct window *w, const struct output *o)
+static int pickable(const struct wl_overlay_window *w, const struct output *o)
 {
     if (!w->img.px) return 0;
     for (int i = 0; i < w->tl.noutputs; i++) {
@@ -1111,16 +895,16 @@ static int pickable(const struct window *w, const struct output *o)
 
 /* The window protocols do not expose desktop positions. Use the same grid
  * for painting and hit testing, above the HUD and on each window's output. */
-static struct window *window_picker(struct output *o, int bx, int by, uint32_t *px,
+static struct wl_overlay_window *window_picker(struct output *o, int bx, int by, uint32_t *px,
                                     const struct panel_font *font, int ch)
 {
     int n = 0, W = buf_w(o), H = buf_h(o), area_h = o->hud_y;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) n += pickable(w, o);
+    for (struct wl_overlay_window *w = FIRST_WIN; w; w = WIN_NEXT(w)) n += pickable(w, o);
     if (!n || area_h <= 0) return NULL;
     int cols = (int)ceil(sqrt((double)n * W / area_h));
     if (cols > n) cols = n;
     int rows = (n + cols - 1) / cols, i = 0, gap = ch > 4 ? ch / 4 : 1;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+    for (struct wl_overlay_window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
         if (!pickable(w, o)) continue;
         int col = i % cols, row = i++ / cols;
         int x = col * W / cols + gap, y = row * area_h / rows + gap;
@@ -1134,13 +918,9 @@ static struct window *window_picker(struct output *o, int bx, int by, uint32_t *
         double scale = fmin((double)cw / w->img.w, (double)(rh - ch) / w->img.h);
         int tw = (int)fmax(1, w->img.w * scale), th = (int)fmax(1, w->img.h * scale);
         int tx = x + (cw - tw) / 2, ty = y + (rh - ch - th) / 2;
-        for (int yy = 0; yy < th; yy++) {
-            int sy = (int)((long)yy * w->img.h / th);
-            for (int xx = 0; xx < tw; xx++) {
-                int sx = (int)((long)xx * w->img.w / tw);
-                px[(ty + yy) * W + tx + xx] = w->img.px[sy * w->img.w + sx];
-            }
-        }
+        const struct wl_blit blit = { .sw = w->img.w, .sh = w->img.h, .dx = tx, .dy = ty,
+            .dw = tw, .dh = th, .alpha = 255 };
+        wl_image_blit(&w->img, px, W, H, W, &blit);
         char title[160];
         panel_text_fit(title, sizeof title, w->tl.title[0] ? w->tl.title : w->tl.app_id, cw - 2 * gap, font);
         wl_draw_text_over(px, W, H, x + gap, y + rh - ch, title, TEXT, font, ch, cw - 2 * gap);
@@ -1183,20 +963,20 @@ static void draw_magnifier(uint32_t *px, int W, int H, const struct wl_image *sr
     wl_draw_text_over(px, W, H, lx + (box - tw) / 2, ly + box + 2, coord, TEXT, font, ch, INT_MAX);
 }
 
-static void draw(struct output *o)
+static void draw(struct wl_layer_output *lo, void *arg)
 {
-    if (!o->configured || !o->w || !o->h) return;
-    o->lo.dirty = 0;
+    struct output *o = (struct output *)lo;
+    (void)arg;
     o->nhits = 0;
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
+    uint32_t s120 = wl_layer_scale(&o->lo);
     int W = buf_w(o), H = buf_h(o);
     int row = text_px(s120 / 120.0), cw = row / 2, ch = row;
     const struct panel_font *font = panel_font(row, 0), *bold = panel_font(row, 1);
     panel_font_size(font, &cw, &ch);
     int line = s120 >= 180 ? 3 : 2;
 
-    if (o->bg.px) {
-        scale_image(&o->bg, &o->scaled, W, H);
+    if (o->lo.bg.px) {
+        wl_image_resize(&o->lo.bg, &o->scaled, W, H, WL_IMAGE_NEAREST);
     } else if (!o->scaled.px || o->scaled.w != W || o->scaled.h != H) {
         free(o->scaled.px);
         o->scaled.px = calloc((size_t)W * (size_t)H, 4);
@@ -1204,19 +984,15 @@ static void draw(struct output *o)
         o->scaled.h = H;
     }
 
-    size_t size = (size_t)W * (size_t)H * 4;
-    uint32_t *px;
-    struct wl_buffer *buffer = wl_shm_alloc_buffer(g.shm, W, H, WL_SHM_FORMAT_XRGB8888, "locachy-shot", 1, &px);
-    if (!buffer) return;
+    struct wl_layer_frame frame;
+    if (wl_layer_frame_begin(&o->lo, &frame, g.shm, NULL, W, H, "locachy-shot") < 0) return;
+    uint32_t *px = frame.px;
 
     /* Base image with annotations */
-    struct wl_image annotated = { 0 };
-    annotated.px = malloc(size);
-    annotated.w = W;
-    annotated.h = H;
+    struct wl_image annotated = { .px = malloc(frame.size), .w = W, .h = H };
     if (annotated.px) {
-        if (o->scaled.px) memcpy(annotated.px, o->scaled.px, size);
-        else memset(annotated.px, 0, size);
+        if (o->scaled.px) memcpy(annotated.px, o->scaled.px, frame.size);
+        else memset(annotated.px, 0, frame.size);
         render_annotations(annotated.px, W, H, o, NULL);
     }
 
@@ -1236,18 +1012,17 @@ static void draw(struct output *o)
         int y1 = sel_y + sel_h > H ? H : sel_y + sel_h;
         if (picked_window && picked_window->img.px) {
             struct wl_image wsc = { 0 };
-            if (scale_image(&picked_window->img, &wsc, sel_w, sel_h) == 0) {
+            if (wl_image_resize(&picked_window->img, &wsc, sel_w, sel_h, WL_IMAGE_NEAREST) == 0) {
                 render_annotations(wsc.px, wsc.w, wsc.h, o, picked_window);
-                for (int y = y0; y < y1; y++) {
-                    memcpy(px + (size_t)y * W + x0, wsc.px + (size_t)(y - sel_y) * sel_w + (x0 - sel_x),
-                           (size_t)(x1 - x0) * 4);
-                }
-                free(wsc.px);
+                const struct wl_blit blit = { .sw = sel_w, .sh = sel_h, .dx = sel_x, .dy = sel_y,
+                    .dw = sel_w, .dh = sel_h, .alpha = 255 };
+                wl_image_blit(&wsc, px, W, H, W, &blit);
+                wl_image_free(&wsc);
             }
         } else if (annotated.px) {
-            for (int y = y0; y < y1; y++) {
-                memcpy(px + (size_t)y * W + x0, annotated.px + (size_t)y * W + x0, (size_t)(x1 - x0) * 4);
-            }
+            const struct wl_blit blit = { .sx = x0, .sy = y0, .sw = x1 - x0, .sh = y1 - y0,
+                .dx = x0, .dy = y0, .dw = x1 - x0, .dh = y1 - y0, .alpha = 255 };
+            wl_image_blit(&annotated, px, W, H, W, &blit);
         }
 
         /* Selection border and 8 resize handles */
@@ -1290,8 +1065,7 @@ static void draw(struct output *o)
     }
     if (picking_window) window_picker(o, 0, 0, px, font, ch);
 
-    munmap(px, size);
-    wl_surface_commit_buffer(o->lo.surf, o->lo.viewport, buffer, (int)o->w, (int)o->h, W, H);
+    wl_layer_frame_end(&o->lo, &frame);
 }
 
 /* Input handling */
@@ -1299,11 +1073,6 @@ static void draw(struct output *o)
 static int hud_at(const struct output *o, int x, int y)
 {
     return x >= o->hud_x && x < o->hud_x + o->hud_w && y >= o->hud_y && y < o->hud_y + o->hud_h;
-}
-
-static void keyboard_to(struct output *o)
-{
-    if (o) wl_layer_keyboard_to(outputs ? &outputs->lo : NULL, wl_layer_next, &o->lo);
 }
 
 static int hit_at(const struct output *o, int bx, int by)
@@ -1320,7 +1089,7 @@ static int hit_at(const struct output *o, int bx, int by)
 static enum drag_kind handle_at(const struct output *o, int bx, int by)
 {
     if (!sel_has || sel_out != o) return DRAG_NONE;
-    uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
+    uint32_t s120 = wl_layer_scale(&o->lo);
     int r = (HANDLE_R + 4) * (s120 >= 180 ? 2 : 1);
     int hx[8], hy[8];
     get_handles(sel_x, sel_y, sel_w, sel_h, hx, hy);
@@ -1336,14 +1105,10 @@ static enum drag_kind handle_at(const struct output *o, int bx, int by)
 
 static void normalize_rect(int x0, int y0, int x1, int y1, int W, int H, int *rx, int *ry, int *rw, int *rh)
 {
-    if (x0 < 0) x0 = 0;
-    if (x0 > W) x0 = W;
-    if (x1 < 0) x1 = 0;
-    if (x1 > W) x1 = W;
-    if (y0 < 0) y0 = 0;
-    if (y0 > H) y0 = H;
-    if (y1 < 0) y1 = 0;
-    if (y1 > H) y1 = H;
+    x0 = base_clamp(x0, 0, W);
+    x1 = base_clamp(x1, 0, W);
+    y0 = base_clamp(y0, 0, H);
+    y1 = base_clamp(y1, 0, H);
     *rx = x0 < x1 ? x0 : x1;
     *ry = y0 < y1 ? y0 : y1;
     *rw = abs(x1 - x0);
@@ -1363,7 +1128,7 @@ static void undo_anno(void)
         }
         free(annos[nannos].pts);
         annos[nannos].pts = NULL;
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
     }
 }
 
@@ -1371,31 +1136,12 @@ static void undo_anno(void)
 static void toggle_tool(enum tool t)
 {
     active_tool = active_tool == t ? TOOL_NONE : t;
-    dirty_all();
-}
-
-/* The toolbar's buttons: the modes and tools are in the order of their HIT_ ids. */
-static void handle_hud_click(int id)
-{
-    static const enum mode modes[] = { MODE_REGION, MODE_FULLSCREEN, MODE_CURRENT, MODE_ACTIVEWIN, MODE_UNDERCURSOR };
-    if (id >= HIT_MODE_REGION && id <= HIT_MODE_WINDOW) {
-        if (id == HIT_MODE_REGION) active_tool = TOOL_NONE;
-        trigger_mode(modes[id - HIT_MODE_REGION]);
-    } else if (id >= HIT_TOOL_ARROW && id <= HIT_TOOL_NUMBER) {
-        toggle_tool((enum tool)(TOOL_ARROW + (id - HIT_TOOL_ARROW)));
-    } else if (id == HIT_UNDO) {
-        undo_anno();
-    } else if (id == HIT_COPY || id == HIT_SAVE || id == HIT_VIEW) {
-        finish_with(id == HIT_COPY ? FINISH_COPY : id == HIT_SAVE ? FINISH_SAVE : FINISH_VIEW);
-    } else if (id == HIT_CANCEL) {
-        exit_code = 1;
-        finished = 1;
-    }
+    wl_layer_dirty_all(g.outputs);
 }
 
 static void stop_drag(void)
 {
-    if (drag_out) dirty_all(); /* the toolbars come back on every screen */
+    if (drag_out) wl_layer_dirty_all(g.outputs); /* the toolbars come back on every screen */
     drag_out = NULL;
     drag_state = DRAG_NONE;
     cur_bx = cur_by = -1;
@@ -1420,18 +1166,43 @@ static void cancel_stage(void)
         exit_code = 1;
         finished = 1;
     }
-    dirty_all();
+    wl_layer_dirty_all(g.outputs);
 }
 
-static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s,
-                          wl_fixed_t x, wl_fixed_t y)
+/* Match HUD ids, shared list actions, or unmodified mode/tool shortcuts. */
+static void dispatch_action(int id, int action, int shortcut)
 {
-    static const char *const names[] = { "crosshair", "left_ptr", "default", NULL };
-    (void)data;
-    pointer_output = (struct output *)wl_layer_pointer_enter(outputs ? &outputs->lo : NULL, wl_layer_next, s,
-                                                             wl_fixed_to_double(x), wl_fixed_to_double(y),
-                                                             &pointer_x, &pointer_y, NULL,
-                                                             &cursor, g.shm, p, serial, names);
+    static const struct { int key, action, alternate; } bindings[] = {
+        [HIT_MODE_REGION] = { .key = 'r' }, [HIT_MODE_FULL] = { .key = 'f' }, [HIT_MODE_CURRENT] = { .key = 'm' },
+        [HIT_MODE_ACTIVE] = { .key = 'a' }, [HIT_MODE_WINDOW] = { .key = 'w' },
+        [HIT_TOOL_ARROW] = { .key = '1' }, [HIT_TOOL_RECT] = { .key = '2' }, [HIT_TOOL_PEN] = { .key = '3' },
+        [HIT_TOOL_HILITE] = { .key = '4' }, [HIT_TOOL_NUMBER] = { .key = '5' },
+        [HIT_COPY] = { .key = '\n', .action = ACT_COPY }, [HIT_SAVE] = { .action = ACT_SAVE, .alternate = ACT_SAVE_AS },
+        [HIT_VIEW] = { .key = 'v' }, [HIT_UNDO] = { .action = ACT_UNDO }, [HIT_CANCEL] = { .action = ACT_QUIT },
+        [0] = { .action = ACT_CANCEL }, /* Esc is staged; the Cancel button always leaves. */
+    };
+    int hud = id > 0;
+    if (!hud) {
+        for (id = 0; id < (int)(sizeof bindings / sizeof *bindings); id++) {
+            if ((action && (action == bindings[id].action || action == bindings[id].alternate)) ||
+                (shortcut && shortcut == bindings[id].key)) break;
+        }
+    }
+    if (id >= HIT_MODE_REGION && id <= HIT_MODE_WINDOW) {
+        if (hud && id == HIT_MODE_REGION) active_tool = TOOL_NONE;
+        trigger_mode((enum mode)(MODE_REGION + id - HIT_MODE_REGION));
+    } else if (id >= HIT_TOOL_ARROW && id <= HIT_TOOL_NUMBER) {
+        toggle_tool((enum tool)(TOOL_ARROW + id - HIT_TOOL_ARROW));
+    } else if (id == HIT_COPY || id == HIT_SAVE || id == HIT_VIEW) {
+        finish_with(id == HIT_COPY ? FINISH_COPY : id == HIT_SAVE ? FINISH_SAVE : FINISH_VIEW);
+    } else if (id == HIT_UNDO) {
+        undo_anno();
+    } else if (id == HIT_CANCEL) {
+        exit_code = 1;
+        finished = 1;
+    } else if (id == 0) {
+        cancel_stage();
+    }
 }
 
 static void pointer_reset(void)
@@ -1440,29 +1211,23 @@ static void pointer_reset(void)
         pointer_output->hovered_hit = -1;
         pointer_output->lo.dirty = 1;
     }
-    pointer_output = NULL;
+    ptr.out = NULL;
     last_click_valid = 0;
     stop_drag();
-}
-
-static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
-{
-    (void)data; (void)p; (void)serial; (void)s;
-    pointer_reset();
 }
 
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y)
 {
     (void)data; (void)p; (void)time;
-    pointer_x = wl_fixed_to_double(x);
-    pointer_y = wl_fixed_to_double(y);
+    ptr.x = wl_fixed_to_double(x);
+    ptr.y = wl_fixed_to_double(y);
     struct output *o = pointer_output;
     if (!o) return;
-    keyboard_to(o);
-    double sc = (o->lo.viewport ? o->lo.scale120 : 120) / 120.0;
-    int bx = (int)lround(pointer_x * sc), by = (int)lround(pointer_y * sc);
+    wl_layer_keyboard_to(g.outputs, &o->lo);
+    double sc = wl_layer_scale(&o->lo) / 120.0;
+    int bx = (int)lround(ptr.x * sc), by = (int)lround(ptr.y * sc);
     int W = buf_w(o), H = buf_h(o);
-    int hx = (int)floor(pointer_x * sc), hy = (int)floor(pointer_y * sc);
+    int hx = (int)floor(ptr.x * sc), hy = (int)floor(ptr.y * sc);
     /* During a drag there is no toolbar: every motion moves the drag. */
     int h = drag_state == DRAG_NONE && hud_at(o, hx, hy) ? hit_at(o, hx, hy) : -1;
     if (h != o->hovered_hit) {
@@ -1529,23 +1294,23 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
         if (button == BTN_LEFT && drag_out) {
             last_click_valid = drag_state == DRAG_MOVE && !drag_moved && o == drag_out &&
-                               pointer_x >= 0 && pointer_y >= 0 && pointer_x < o->w && pointer_y < o->h;
+                               ptr.x >= 0 && ptr.y >= 0 && ptr.x < o->lo.w && ptr.y < o->lo.h;
             last_click_ms = time;
             stop_drag();
         }
         return;
     }
-    if (finished || !o || drag_out || pointer_x < 0 || pointer_y < 0 || pointer_x >= o->w || pointer_y >= o->h) return;
-    keyboard_to(o);
-    double sc = (o->lo.viewport ? o->lo.scale120 : 120) / 120.0;
-    int bx = (int)lround(pointer_x * sc), by = (int)lround(pointer_y * sc);
+    if (finished || !o || drag_out || ptr.x < 0 || ptr.y < 0 || ptr.x >= o->lo.w || ptr.y >= o->lo.h) return;
+    wl_layer_keyboard_to(g.outputs, &o->lo);
+    double sc = wl_layer_scale(&o->lo) / 120.0;
+    int bx = (int)lround(ptr.x * sc), by = (int)lround(ptr.y * sc);
     cur_bx = bx;
     cur_by = by;
 
-    int hx = (int)floor(pointer_x * sc), hy = (int)floor(pointer_y * sc);
+    int hx = (int)floor(ptr.x * sc), hy = (int)floor(ptr.y * sc);
     if (hud_at(o, hx, hy)) {
         last_click_valid = 0;
-        if (button == BTN_LEFT) handle_hud_click(hit_at(o, hx, hy));
+        if (button == BTN_LEFT) dispatch_action(hit_at(o, hx, hy), 0, 0);
         return;
     }
     if (button == BTN_RIGHT) {
@@ -1555,7 +1320,7 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     if (button != BTN_LEFT) return;
 
     if (picking_window) {
-        uint32_t s120 = o->lo.viewport ? o->lo.scale120 : 120;
+        uint32_t s120 = wl_layer_scale(&o->lo);
         int row = text_px(s120 / 120.0), cw = row / 2, ch = row;
         panel_font_size(panel_font(row, 0), &cw, &ch);
         select_window(window_picker(o, hx, hy, NULL, NULL, ch), o);
@@ -1586,20 +1351,20 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
         }
         drag_state = DRAG_ANNO;
         drag_out = o;
-        dirty_all(); /* the toolbars leave every screen during the stroke */
+        wl_layer_dirty_all(g.outputs); /* the toolbars leave every screen during the stroke */
         return;
     }
 
     enum drag_kind hk = handle_at(o, bx, by);
     int copy = inside && hk == DRAG_NONE && last_click_valid && time - last_click_ms < 350 &&
-               hypot(pointer_x - last_click_x, pointer_y - last_click_y) < 10;
+               hypot(ptr.x - last_click_x, ptr.y - last_click_y) < 10;
     last_click_valid = 0;
     if (copy) {
         finish_with(FINISH_COPY);
         return;
     }
-    last_click_x = pointer_x;
-    last_click_y = pointer_y;
+    last_click_x = ptr.x;
+    last_click_y = ptr.y;
     drag_out = o;
     drag_moved = 0;
     drag_x0 = bx;
@@ -1612,7 +1377,7 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
         drag_orig_y = sel_y;
         drag_orig_w = sel_w;
         drag_orig_h = sel_h;
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
         return;
     }
 
@@ -1621,7 +1386,7 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
         drag_state = DRAG_MOVE;
         drag_orig_x = sel_x;
         drag_orig_y = sel_y;
-        dirty_all();
+        wl_layer_dirty_all(g.outputs);
         return;
     }
 
@@ -1631,130 +1396,35 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     picked_window = NULL;
     opt_mode = MODE_REGION;
     drag_state = DRAG_NEW;
-    dirty_all();
+    wl_layer_dirty_all(g.outputs);
 }
 
 static const struct wl_pointer_listener pointer_listener = {
-    .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion, .button = pointer_button,
+    .enter = wl_layer_pointer_enter, .leave = wl_layer_pointer_leave, .motion = pointer_motion, .button = pointer_button,
     .axis = wl_noop_pointer_axis,
 };
 
-/* A key, with the modifiers held (base.h's KEYS_*). The keys every program
- * has come from key_action, as keys.c would give them: Ctrl with a letter as
- * its control character. Nothing is typed here, so q is Esc (key_list_action);
- * the letters below are plain letters only, never with Ctrl, Alt or Super. */
-static void key_pressed(xkb_keysym_t sym, int mods)
+/* The shared list keys include q as Esc. Only plain letters and digits
+ * act as shortcuts here, never with Ctrl, Alt or Super. */
+static void kb_key(uint32_t sym, int mods, const char *utf8)
 {
-    int key = sym < 0x80 ? (int)sym : 0; /* never a keysym that is a K_ value */
-    if (sym == XKB_KEY_Escape) {
-        key = 27;
-    } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
-        key = '\n';
-    } else if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) {
-        key = K_F1 + (int)(sym - XKB_KEY_F1); /* Alt+F4 */
-    } else if ((mods & KEYS_CTRL) && (sym | 0x20) >= 'a' && (sym | 0x20) <= 'z') {
-        key = (int)((sym | 0x20) & 0x1F);
-    }
-    switch (key_list_action(key, mods)) {
-    case ACT_QUIT: /* Ctrl+Q, Alt+F4: nothing captured, as the last Esc */
-        exit_code = 1;
-        finished = 1;
-        return;
-    case ACT_CANCEL:
-        cancel_stage();
-        return;
-    case ACT_COPY:
-        finish_with(FINISH_COPY);
-        return;
-    case ACT_SAVE:
-    case ACT_SAVE_AS:
-        finish_with(FINISH_SAVE);
-        return;
-    case ACT_UNDO:
-        undo_anno();
-        return;
-    default:
-        break;
-    }
-    if (mods & (KEYS_CTRL | KEYS_ALT | KEYS_META)) {
-        return; /* Ctrl+A, Ctrl+V, Alt+q: not the letters */
-    }
-    /* The plain letters and digits: Enter copies, v views, 1..5 the tools, r f m a w the modes. */
-    static const struct { xkb_keysym_t sym; enum mode mode; } modes[] = {
-        { XKB_KEY_f, MODE_FULLSCREEN }, { XKB_KEY_m, MODE_CURRENT }, { XKB_KEY_a, MODE_ACTIVEWIN },
-        { XKB_KEY_w, MODE_UNDERCURSOR }, { XKB_KEY_r, MODE_REGION },
-    };
-    xkb_keysym_t lower = sym >= XKB_KEY_A && sym <= XKB_KEY_Z ? sym + (XKB_KEY_a - XKB_KEY_A) : sym;
-    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
-        finish_with(FINISH_COPY);
-    } else if (lower == XKB_KEY_v) {
-        finish_with(FINISH_VIEW);
-    } else if (sym >= XKB_KEY_1 && sym <= XKB_KEY_5) {
-        toggle_tool((enum tool)(TOOL_ARROW + (sym - XKB_KEY_1)));
-    }
-    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
-        if (lower == modes[i].sym) trigger_mode(modes[i].mode);
-    }
-}
-
-
-/* A key on the keyboard (wl-client.c's listener keeps xkb's keymap and modifiers). */
-static void kb_key(void *ctx, uint32_t key, uint32_t state)
-{
-    (void)ctx;
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !xkb.st) return;
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb.st, key + 8);
-    int mods = 0;
-    if (xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= KEYS_SHIFT;
-    if (xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= KEYS_CTRL;
-    if (xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= KEYS_ALT;
-    if (xkb_state_mod_name_is_active(xkb.st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) mods |= KEYS_META;
-    key_pressed(sym, mods);
+    (void)utf8;
+    int key = keys_sym_to_key(sym, 0, mods);
+    if (!key && sym < 0x80) key = (int)sym;
+    if (key == K_INS || (key == 27 && sym < 0x80)) return; /* no Insert or Ctrl+[ binding */
+    int shortcut = mods & (KEYS_CTRL | KEYS_ALT | KEYS_META) ? 0 : key;
+    if (shortcut >= 'A' && shortcut <= 'Z') shortcut += 'a' - 'A';
+    dispatch_action(0, key_list_action(key, mods), shortcut);
 }
 
 static struct wl_xkb_keyboard kbd = { .xkb = &xkb, .on_key = kb_key };
 
 /* Registry & main loop */
 
-/* The screens with their names and places, and the output manager's heads. */
 static int shot_global(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
 {
-    if (strcmp(iface, wl_output_interface.name) == 0) {
-        struct output *o = calloc(1, sizeof *o);
-        if (!o) return 1;
-        o->name = name;
-        o->lo.wl = wl_registry_bind(r, name, &wl_output_interface, version < 4 ? version : 4);
-        if (!o->lo.wl) {
-            free(o);
-            return 1;
-        }
-        wl_output_add_listener(o->lo.wl, &wl_output_listener, o);
-        struct output *last = outputs;
-        while (last && OUT_NEXT(last)) last = OUT_NEXT(last);
-        if (last) last->lo.next = &o->lo;
-        else outputs = o;
-        return 1;
-    }
-    if (strcmp(iface, zwlr_output_manager_v1_interface.name) == 0) {
-        output_mgr = wl_registry_bind(r, name, &zwlr_output_manager_v1_interface, version < 4 ? version : 4);
-        if (output_mgr) zwlr_output_manager_v1_add_listener(output_mgr, &output_mgr_listener, NULL);
-        return 1;
-    }
-    return 0;
+    return wl_heads_bind(&inventory, r, name, iface, version);
 }
-
-static void global(void *data, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
-{
-    (void)data;
-    wl_overlay_global(&g, r, name, iface, version);
-}
-
-static void global_remove(void *data, struct wl_registry *r, uint32_t name)
-{
-    (void)data; (void)r; (void)name;
-}
-
-static const struct wl_registry_listener registry_listener = { global, global_remove };
 
 static void on_stop(int sig)
 {
@@ -1796,117 +1466,59 @@ static int parse_args(int argc, char **argv)
     return 0;
 }
 
+static int shot_ready(struct wl_overlay_globals *globals, void *arg)
+{
+    (void)globals; (void)arg;
+    sync_output_geometries();
+    /* Background mode (-b): saved, or with -c (and no -o) only copied. */
+    if (opt_background) {
+        char path[PATH_MAX];
+        return export_shot(opt_copy_image && !opt_output ? FINISH_COPY : FINISH_SAVE, path, sizeof path) < 0;
+    }
+    picking_window = opt_mode == MODE_UNDERCURSOR;
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) o->hovered_hit = -1;
+    return 0;
+}
+
+static struct wl_layer_output *shot_focus(struct wl_overlay_globals *globals, void *arg)
+{
+    (void)globals; (void)arg;
+    return (struct wl_layer_output *)focused_output();
+}
+
+static int shot_tick(struct wl_overlay_globals *globals, void *arg, double *deadline, struct pollfd *extra)
+{
+    (void)globals; (void)arg; (void)deadline; (void)extra;
+    return stopping != 0;
+}
+
+static void shot_cleanup(struct wl_overlay_globals *globals, void *arg)
+{
+    (void)globals; (void)arg;
+    for (struct output *o = OUTPUTS; o; o = OUT_NEXT(o)) wl_image_free(&o->scaled);
+}
+
 int main(int argc, char **argv)
 {
     if (parse_args(argc, argv) < 0) return 2;
     signal(SIGTERM, on_stop);
     signal(SIGINT, on_stop);
 
-    display = wl_display_connect(NULL);
-    if (!display) {
-        say("locachy-shot: no compositor");
-        return 1;
-    }
     xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    g.seat_devices = &seat_dev;
-    g.windows = &windows;
+    g = (struct wl_overlay_globals){ .seat_devices = &seat_dev, .windows = &windows, .global = shot_global,
+                                     .configured = configured, .finished = &finished };
     windows.ops = &win_ops;
-    g.global = shot_global;
-    seat_dev.pointer_listener = &pointer_listener;
-    seat_dev.on_pointer_lost = pointer_reset;
-    seat_dev.keyboard_listener = &wl_xkb_keyboard_listener;
-    seat_dev.keyboard_data = &kbd;
-    struct wl_registry *registry = wl_display_get_registry(display);
-    wl_registry_add_listener(registry, &registry_listener, NULL);
-    wl_display_roundtrip(display);
-    wl_display_roundtrip(display); /* windows, outputs, output heads */
-    if (!g.compositor || !g.shm || !g.copier || !outputs) {
-        say("locachy-shot: compositor lacks required capture or shm protocols");
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    wl_toplevel_pair(&g.listed, windows.first, wl_toplevel_next);
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-        wl_capture_start(&w->cap, g.copier, g.shm, w->tl.listed && g.window_sources ?
-                         ext_foreign_toplevel_image_capture_source_manager_v1_create_source(g.window_sources, w->tl.listed->handle) :
-                         NULL, &w->img, 0, w, &capture_ops);
-    }
-    struct wl_capture bg_caps[16];
-    int nbg = 0;
-    for (struct output *o = outputs; o && nbg < 16; o = OUT_NEXT(o)) {
-        wl_capture_start(&bg_caps[nbg++], g.copier, g.shm, g.output_sources ?
-                         ext_output_image_capture_source_manager_v1_create_source(g.output_sources, o->lo.wl) : NULL,
-                         &o->bg, 0, NULL, &capture_ops);
-    }
-    for (int tries = 0; tries < 60; tries++) {
-        int pending = 0;
-        for (int i = 0; i < nbg; i++) pending |= !bg_caps[i].done;
-        for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) pending |= !w->cap.done;
-        if (!pending) break;
-        wl_display_roundtrip(display);
-        nanosleep(&(struct timespec){ 0, 10000000 }, NULL);
-    }
-    for (int i = 0; i < nbg; i++) wl_capture_free(&bg_caps[i]);
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) wl_capture_free(&w->cap);
-    sync_output_geometries();
-
-    /* Background mode (-b): saved, or with -c (and no -o) only copied */
-    if (opt_background) {
-        char path[PATH_MAX];
-        int r = opt_copy_image && !opt_output ? perform_copy() : perform_save(path, sizeof path);
-        wl_display_disconnect(display);
-        return r == 0 ? 0 : 1;
-    }
-
-    if (!g.layer_shell) {
-        say("locachy-shot: compositor lacks wlr-layer-shell");
-        wl_display_disconnect(display);
-        return 1;
-    }
-
-    cursor.surface = wl_compositor_create_surface(g.compositor);
-
-    if (opt_mode == MODE_UNDERCURSOR) {
-        picking_window = 1;
-    }
-
-    struct output *focus = focused_output();
-    for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-        create_surface(o, o == focus);
-    }
-    if (opt_mode == MODE_FULLSCREEN) {
-        /* Interactive fullscreen pre-selects the focused screen or lets user save all */
-        sel_has = 0;
-    }
-
-    int theme_fd = theme_watch_open && theme_watch_read ? theme_watch_open() : -1;
-    if (theme_reload && theme_reload()) dirty_all();
-    while (!finished && !stopping) {
-        wl_display_dispatch_pending(display);
-        if (finished || stopping) break;
-        for (struct output *o = outputs; o; o = OUT_NEXT(o)) {
-            if (o->lo.dirty && o->lo.surf) draw(o);
-        }
-        wl_display_flush(display);
-        enum { DISPLAY, THEME, N_POLL };
-        struct pollfd p[N_POLL] = {
-            [DISPLAY] = { .fd = wl_display_get_fd(display), .events = POLLIN },
-            [THEME] = { .fd = theme_fd, .events = POLLIN },
-        };
-        if (poll(p, N_POLL, -1) < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if ((p[THEME].revents & POLLIN) && theme_watch_read && theme_watch_read(theme_fd)) dirty_all();
-        if (p[THEME].revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            close(theme_fd);
-            theme_fd = -1;
-        }
-        if ((p[DISPLAY].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
-    }
-    if (theme_fd >= 0) close(theme_fd);
-    wl_display_roundtrip(display);
-    wl_display_disconnect(display);
-    return exit_code;
+    seat_dev = (struct wl_seat_devices){ .pointer_listener = &pointer_listener, .on_pointer_lost = ptr.reset,
+        .keyboard_listener = &wl_xkb_keyboard_listener, .keyboard_data = &kbd };
+    const struct wl_overlay_spec spec = {
+        .name = "locachy-shot", .required = WL_OVERLAY_COMPOSITOR | WL_OVERLAY_SHM | WL_OVERLAY_COPIER | WL_OVERLAY_OUTPUTS,
+        .optional = WL_OVERLAY_WINDOWS | WL_OVERLAY_LISTED | WL_OVERLAY_WINDOW_SOURCES |
+            WL_OVERLAY_OUTPUT_SOURCES | WL_OVERLAY_SCALE | WL_OVERLAY_VIEWPORTER,
+        .flags = opt_background ? WL_OVERLAY_CAPTURE_ONLY : WL_OVERLAY_THEME,
+        .capture_ms = 600, .capture = &capture_ops, .output_size = sizeof(struct output), .output_ops = &output_ops,
+        .pointer = &ptr, .ready = shot_ready, .focus = shot_focus, .tick = shot_tick,
+        .draw = draw, .cleanup = shot_cleanup,
+    };
+    int r = wl_overlay_run(&g, &spec, NULL);
+    return r < 0 ? 1 : r ? r : exit_code;
 }

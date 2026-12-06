@@ -31,6 +31,7 @@
 #include "battery-history.h"
 #include "battery-model-pins.h"
 #include "battery-tflite.h"
+#include "file-io.h"
 
 #define BAT_FLUSH_INTERVAL_SEC 600   /* flush buffered .tsv samples every 10 min */
 #define BAT_STATIC_REFRESH_SEC 1800  /* re-read static EC attrs every 30 min */
@@ -96,8 +97,6 @@ static int daemon_mode;
 static int sw_behaviour_allow_inhibit = 1;
 static int sw_near_cap_poll;
 static int64_t last_full_scan_ts;
-static int last_ac_online;
-static enum power_supply_ac_state last_system_ac;
 static int all_packs_idle_ac;
 static int64_t last_observation, last_monotonic, last_boot_time;
 
@@ -140,9 +139,10 @@ static const struct bat_model_pin_spec *loaded_model_pins;
 static struct bat_ctrl adaptive_ctrl;
 static int adaptive_ctrl_ready;
 static char adaptive_ctrl_pack_id[96];
-static int adaptive_held_this_plug;
-static int adaptive_released_this_plug;
-static int adaptive_pred_failed;
+enum charge_phase { PLUG_IDLE, PLUG_HOLD, PLUG_TOP_UP, PLUG_FAILED };
+static enum charge_phase plug_phase;
+/* The adaptive regression reads this diagnostic directly. */
+#define adaptive_pred_failed (plug_phase == PLUG_FAILED)
 static int alarm_wall_valid;
 static double alarm_wall_boot;
 static int64_t alarm_wall_ts;
@@ -242,17 +242,18 @@ static void read_charge_config(void)
  * Line 4 format (backwards-compatible):
  *   Hardware threshold:  <start> <end> <start_attr|-> charge_control_end_threshold
  *   Software behaviour:  -1 -1 <saved_behaviour> charge_behaviour */
+static const char charge_start_attr[] = "charge_control_start_threshold";
+static const char charge_end_attr[] = "charge_control_end_threshold";
+
 struct charge_baseline {
     int is_behaviour;
     int start, end;
-    char start_attr[40], end_attr[40];
-    char saved_behaviour[32];
 };
 
 /* Is the pack in the slot still the one the baseline was saved for? */
 static int charge_identity_matches(const struct bat_device *b)
 {
-    const char *root = bat_supply_root();
+    const char *root = power_supply_root();
     int ok;
     long long present = power_supply_read_ll(root, b->name, "present", &ok);
     if (ok && present != 1) return 0;
@@ -281,7 +282,7 @@ static int load_charge_baseline(const struct bat_device *b, char *path, size_t s
         return -1;
     FILE *f = fopen(path, "r");
     if (!f) return errno == ENOENT ? 0 : -1;
-    char identity[3][66];
+    char identity[3][66], start_attr[40], end_attr[40];
     int ok = 1;
     for (int i = 0; i < 3; i++) {
         if (!fgets(identity[i], sizeof identity[i], f) || !strchr(identity[i], '\n')) {
@@ -294,21 +295,18 @@ static int load_charge_baseline(const struct bat_device *b, char *path, size_t s
         ok = strcmp(identity[0], b->vendor) == 0 && strcmp(identity[1], b->model) == 0 &&
              strcmp(identity[2], b->serial) == 0 &&
              fscanf(f, "%d %d %39s %39s", &saved->start, &saved->end,
-                    saved->start_attr, saved->end_attr) == 4;
+                    start_attr, end_attr) == 4;
         if (ok) {
-            if (strcmp(saved->end_attr, "charge_behaviour") == 0) {
+            if (strcmp(end_attr, "charge_behaviour") == 0) {
                 saved->is_behaviour = 1;
                 ok = saved->start == -1 && saved->end == -1 &&
-                     valid_saved_behaviour_token(saved->start_attr);
-                if (ok)
-                    snprintf(saved->saved_behaviour, sizeof saved->saved_behaviour,
-                             "%.31s", saved->start_attr);
+                     valid_saved_behaviour_token(start_attr);
             } else {
                 saved->is_behaviour = 0;
                 ok = saved->start >= -1 && saved->start < saved->end &&
                      saved->end > 0 && saved->end <= 100 &&
-                     strcmp(saved->end_attr, "charge_control_end_threshold") == 0 &&
-                     strcmp(saved->start_attr, saved->start < 0 ? "-" : "charge_control_start_threshold") == 0;
+                     strcmp(end_attr, charge_end_attr) == 0 &&
+                     strcmp(start_attr, saved->start < 0 ? "-" : charge_start_attr) == 0;
             }
         }
     }
@@ -329,7 +327,7 @@ static int write_baseline(const struct bat_device *b, const char *path, int star
 
 static int save_charge_baseline(const struct bat_device *b, const char *path, int start, int end)
 {
-    return write_baseline(b, path, start, end, start < 0 ? "-" : b->start_attr, b->end_attr);
+    return write_baseline(b, path, start, end, start < 0 ? "-" : charge_start_attr, charge_end_attr);
 }
 
 static int save_charge_behaviour_baseline(const struct bat_device *b, const char *path,
@@ -341,39 +339,15 @@ static int save_charge_behaviour_baseline(const struct bat_device *b, const char
 
 /* ---- Model verification gate (fail closed) ---- */
 
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + c - 'a';
-    if (c >= 'A' && c <= 'F') return 10 + c - 'A';
-    return -1;
-}
-
-static int hex_to_sha512(const char *hex, unsigned char out[64])
-{
-    if (!hex || strlen(hex) != 128) return -1;
-    for (int i = 0; i < 64; i++) {
-        int hi = hex_nibble(hex[i * 2]), lo = hex_nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return -1;
-        out[i] = (unsigned char)((hi << 4) | lo);
-    }
-    return 0;
-}
-
 static int sha512_matches_hex(const unsigned char *buf, size_t len, const char *expected_hex)
 {
     unsigned char expected[64], actual[EVP_MAX_MD_SIZE];
-    unsigned int md_len = 0;
-    if (hex_to_sha512(expected_hex, expected) != 0) return 0;
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (!ctx) return 0;
-    int ok = EVP_DigestInit_ex(ctx, EVP_sha512(), NULL) == 1 &&
-             EVP_DigestUpdate(ctx, buf, len) == 1 &&
-             EVP_DigestFinal_ex(ctx, actual, &md_len) == 1 &&
-             md_len == 64 &&
-             CRYPTO_memcmp(actual, expected, 64) == 0;
-    EVP_MD_CTX_free(ctx);
-    return ok;
+    size_t expected_len, actual_len;
+    return expected_hex && strlen(expected_hex) == 2 * sizeof expected &&
+           OPENSSL_hexstr2buf_ex(expected, sizeof expected, &expected_len, expected_hex, '\0') &&
+           expected_len == sizeof expected &&
+           EVP_Q_digest(NULL, "SHA512", NULL, buf, len, actual, &actual_len) &&
+           actual_len == sizeof expected && CRYPTO_memcmp(actual, expected, sizeof expected) == 0;
 }
 
 /* The one reader for pinned binary state: the regular file name (relative to
@@ -391,30 +365,19 @@ static ssize_t read_regular_file(int dirfd, const char *name, void *buf, size_t 
         return -1;
     }
     struct stat st;
-    size_t got = 0, want = 0;
-    unsigned char extra;
-    ssize_t r = 0;
+    ssize_t n = -1;
     why[0] = '\0';
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         snprintf(why, whysize, "not a regular file");
     else if (st.st_size <= 0 || (uintmax_t)st.st_size > (uintmax_t)max || (size_t)st.st_size % unit)
         snprintf(why, whysize, "unexpected size %lld bytes", (long long)st.st_size);
-    else
-        want = (size_t)st.st_size;
-    while (got < want) {
-        r = read(fd, (unsigned char *)buf + got, want - got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) snprintf(why, whysize, "read error: %s", strerror(errno));
-        else if (r == 0) snprintf(why, whysize, "truncated read");
-        if (r <= 0) break;
-        got += (size_t)r;
-    }
-    if (!why[0]) {
-        do r = read(fd, &extra, 1); while (r < 0 && errno == EINTR);
-        if (r != 0) snprintf(why, whysize, "trailing bytes");
+    else {
+        n = base_read_regular_fd(fd, buf, (size_t)st.st_size + 1);
+        if (n < 0) snprintf(why, whysize, "read error: %s", strerror(errno));
+        else if (n != (ssize_t)st.st_size) snprintf(why, whysize, "truncated read");
     }
     close(fd);
-    if (!why[0]) return (ssize_t)got;
+    if (!why[0]) return n;
     errno = EINVAL;
     return -1;
 }
@@ -428,7 +391,7 @@ static enum model_gate_state read_verified_artifact(int dirfd, const char *name,
     *out_buf = NULL;
     if (!name || !name[0] || expected_size == 0)
         return MODEL_GATE_INVALID;
-    unsigned char *buf = malloc(expected_size);
+    unsigned char *buf = malloc(expected_size + 1);
     /* Without a buffer, max 0 still tells a missing file from any other. */
     ssize_t n = read_regular_file(dirfd, name, buf, buf ? expected_size : 0, 1, why, sizeof why);
     if (n < 0 && errno == ENOENT) {
@@ -456,9 +419,7 @@ static struct bat_ctrl_config ctrl_config(bool enabled)
 /* Hold, release and failed-prediction state of the current plug. */
 static void reset_plug_tracking(void)
 {
-    adaptive_held_this_plug = 0;
-    adaptive_released_this_plug = 0;
-    adaptive_pred_failed = 0;
+    plug_phase = PLUG_IDLE;
     alarm_wall_valid = 0;
 }
 
@@ -523,7 +484,7 @@ static int ctrl_history_path(const char *pack_id, char *path, size_t cap)
     return bat_path(path, cap, "%s/charge-history-%s.bin", bat_history_dir(), pack_id);
 }
 
-static int save_ctrl_history(int force)
+static int save_ctrl_history(void)
 {
     /* Persisted only while adaptive charging is opted in: users who have not
      * opted in get no new files, and their curves and limits are unchanged. */
@@ -534,7 +495,7 @@ static int save_ctrl_history(int force)
     int n = bat_ctrl_serialize_history(&adaptive_ctrl, buf, BAT_CTRL_SERIAL_MAX_I64);
     if (n <= 0)
         return -1;
-    if (!force && n == last_saved_hist_len &&
+    if (n == last_saved_hist_len &&
         memcmp(buf, last_saved_hist, (size_t)n * sizeof(int64_t)) == 0)
         return 0;
 
@@ -560,8 +521,10 @@ static int load_ctrl_history(struct bat_ctrl *c, const char *pack_id,
     char path[560], why[96];
     if (ctrl_history_path(pack_id, path, sizeof path) != 0)
         return 0;
-    int64_t buf[BAT_CTRL_SERIAL_MAX_I64];
-    ssize_t bytes = read_regular_file(AT_FDCWD, path, buf, sizeof buf, sizeof buf[0], why, sizeof why);
+    /* Extra element provides the spare NUL byte required by base_read_regular_fd. */
+    int64_t buf[BAT_CTRL_SERIAL_MAX_I64 + 1];
+    ssize_t bytes = read_regular_file(AT_FDCWD, path, buf, BAT_CTRL_SERIAL_MAX_I64 * sizeof buf[0],
+                                      sizeof buf[0], why, sizeof why);
     if (bytes < 0) {
         if (errno != ENOENT) fprintf(stderr, "battery-history: ignoring %s: %s\n", path, why);
         return 0;
@@ -579,16 +542,11 @@ static int load_ctrl_history(struct bat_ctrl *c, const char *pack_id,
 static void reset_adaptive_controller(int save_before_reset)
 {
     if (save_before_reset && adaptive_ctrl_ready)
-        (void)save_ctrl_history(0);
+        (void)save_ctrl_history();
     memset(&adaptive_ctrl, 0, sizeof adaptive_ctrl);
     adaptive_ctrl_ready = 0;
     adaptive_ctrl_pack_id[0] = '\0';
-    adaptive_held_this_plug = 0;
-    adaptive_released_this_plug = 0;
-    adaptive_pred_failed = 0;
-    alarm_wall_valid = 0;
-    alarm_wall_boot = 0.0;
-    alarm_wall_ts = 0;
+    reset_plug_tracking();
     last_saved_hist_len = 0;
 }
 
@@ -636,7 +594,11 @@ static void ensure_ctrl_for_pack(const struct bat_device *b,
     }
 }
 
-static void ctrl_disable_if_enabled(int supported, int64_t now_ts, double boot_sec);
+static void track_charge_decision(struct bat_ctrl_decision d)
+{
+    if (d.action == BAT_CTRL_ACTION_RESUME && plug_phase == PLUG_HOLD)
+        plug_phase = PLUG_TOP_UP;
+}
 
 /* Panel brightness percentage through the shared base reader (base/backlight.c:
  * the machine profile's backlight_hidraw rule first, then /sys/class/backlight
@@ -653,7 +615,7 @@ static int read_screen_brightness_pct(void)
 /* Build the 201 ChromiumOS RankerExample features, run inference, and deliver
  * the result to adaptive_ctrl. Any failure calls bat_ctrl_on_prediction(false)
  * (controller stop path -> normal/manual charging, never hold). */
-static struct bat_ctrl_decision run_adaptive_prediction(int64_t wall_sec, double boot_sec)
+static void run_adaptive_prediction(int64_t wall_sec, double boot_sec)
 {
     struct bat_ctrl_context ctx;
     bat_ctrl_default_context(&ctx);
@@ -685,14 +647,13 @@ static struct bat_ctrl_decision run_adaptive_prediction(int64_t wall_sec, double
     struct bat_ctrl_decision d = bat_ctrl_on_prediction(
         &adaptive_ctrl, ok, ok ? probs : NULL, wall_sec, boot_sec);
     if (!ok) {
-        adaptive_pred_failed = 1;
-        adaptive_held_this_plug = 0;
-        adaptive_released_this_plug = 0;
+        plug_phase = PLUG_FAILED;
         fprintf(stderr, "battery-history: adaptive prediction failed (controller=%s); "
                         "falling back to manual/baseline limits\n",
                 bat_ctrl_state_name(adaptive_ctrl.state));
+    } else {
+        track_charge_decision(d);
     }
-    return d;
 }
 
 /* The writer never edits rc.conf. A consumed request cannot re-arm after
@@ -812,17 +773,16 @@ static void flush_slot_samples(struct slot_state *sl, int64_t now_ts)
     }
 }
 
-static void flush_all_pending(int save_meta, int64_t now_ts)
+static void flush_all_pending(int64_t now_ts)
 {
     for (int j = 0; j < nslots; j++) {
         struct slot_state *sl = &slots[j];
         if (!sl->occupied) continue;
         flush_slot_samples(sl, now_ts);
-        if (save_meta && now_ts >= 946684800LL) {
+        if (now_ts >= 946684800LL)
             save_slot_meta(sl, 1, sl->dev.last_seen_ts > 0 ? sl->dev.last_seen_ts : now_ts);
-        }
     }
-    (void)save_ctrl_history(0);
+    (void)save_ctrl_history();
 }
 
 static void note_sample(struct slot_state *sl, const struct bat_sample *s)
@@ -905,16 +865,23 @@ static void ctrl_disable_if_enabled(int supported, int64_t now_ts, double boot_s
         cfg.enabled = false;
         (void)bat_ctrl_set_config(&adaptive_ctrl, &cfg, now_ts, boot_sec);
     }
-    adaptive_held_this_plug = 0;
-    adaptive_released_this_plug = 0;
-    adaptive_pred_failed = 0;
+    reset_plug_tracking();
 }
 
-/* A threshold baseline names the attributes this pack exposes now. */
-static int baseline_attrs_match(const struct charge_baseline *saved, const struct bat_device *b)
+/* Limit changes share the base transaction; keep the slot's readback for
+ * reporting even when an EC accepted only part of a requested change. */
+static int bat_apply_thresholds_to(struct bat_device *b, int start, int end)
 {
-    return !strcmp(saved->end_attr, b->end_attr) &&
-           !strcmp(saved->start_attr, b->has_start_thresh ? b->start_attr : "-");
+    if (!b->present || b->is_offline_pack || b->is_peripheral || start > 100 || end > 100) return -1;
+    struct power_supply_limits wanted = { .start_pct = start, .end_pct = end };
+    if (b->has_start_thresh && start >= 0) wanted.valid |= POWER_LIMIT_START;
+    if (b->has_end_thresh && end > 0) wanted.valid |= POWER_LIMIT_END;
+    if (!wanted.valid) return 0;
+    struct power_supply_limits actual;
+    int rc = power_supply_set_limits(NULL, b->name, &wanted, &actual);
+    b->start_thresh = actual.start_pct;
+    b->end_thresh = actual.end_pct;
+    return rc;
 }
 
 /* Restore the manual limits over the saved EC baseline of the same pack, then
@@ -923,7 +890,7 @@ static int restore_hw_baseline(struct bat_device *b, const struct charge_baselin
 {
     int start = charge_cfg.start >= 0 ? charge_cfg.start : saved->start;
     int end = charge_cfg.end >= 0 ? charge_cfg.end : saved->end;
-    if (saved->is_behaviour || !b->has_end_thresh || !baseline_attrs_match(saved, b) ||
+    if (saved->is_behaviour || !b->has_end_thresh || ((saved->start >= 0) != b->has_start_thresh) ||
         !charge_identity_matches(b) || bat_apply_thresholds_to(b, start, end) != 0)
         return -1;
     return unlink(path) != 0 || bat_sync_history_dir() != 0 ? -1 : 0;
@@ -942,12 +909,15 @@ static int apply_managed_thresholds(struct bat_device *b, int have,
     if (have && saved->is_behaviour)
         return -1;
     if (!b->has_start_thresh) start = -1;
-    if ((b->has_start_thresh && bat_read_threshold(b, b->start_attr, 0, &b->start_thresh) != 0) ||
-        bat_read_threshold(b, b->end_attr, 1, &b->end_thresh) != 0 ||
-        (b->has_start_thresh && b->start_thresh >= b->end_thresh))
+    struct power_supply_limits current;
+    unsigned required = POWER_LIMIT_END | (b->has_start_thresh ? POWER_LIMIT_START : 0);
+    if (power_supply_read_limits(NULL, b->name, &current) < 0 || (required & ~current.valid) ||
+        (b->has_start_thresh && current.start_pct >= current.end_pct))
         return -1;
+    b->start_thresh = current.start_pct;
+    b->end_thresh = current.end_pct;
     if ((b->has_start_thresh && b->start_thresh != start) || b->end_thresh != end) {
-        if (!charge_identity_matches(b) || (have && !baseline_attrs_match(saved, b)) ||
+        if (!charge_identity_matches(b) || (have && ((saved->start >= 0) != b->has_start_thresh)) ||
             (!have && save_charge_baseline(b, baseline_path,
                                            b->has_start_thresh ? b->start_thresh : -1,
                                            b->end_thresh) != 0) ||
@@ -981,20 +951,6 @@ static int sw_release_behaviour(struct bat_device *b, int have,
         if (bat_sync_history_dir() != 0)
             return -1;
     }
-    return 0;
-}
-
-/* Charge to 100 (the Charge to Full Now override, or the top-up after a hold):
- * a software cap is released to auto, a hardware pair becomes 99/100. 0, or -1. */
-static int charge_to_full(struct bat_device *b, int is_sw, int have, const struct charge_baseline *saved,
-                          const char *path, struct bat_charge_slot_status *s, int *sw_actual_end)
-{
-    if (!is_sw)
-        return apply_managed_thresholds(b, have, saved, path, 99, 100, s);
-    s->requested_end = 100;
-    if (sw_release_behaviour(b, have, saved, path, 1) != 0)
-        return -1;
-    *sw_actual_end = 100;
     return 0;
 }
 
@@ -1060,7 +1016,8 @@ static int release_all_sw_behaviour(void)
         if (!sl->occupied) continue;
         struct bat_device *b = &sl->dev;
         if (bat_charge_control_kind(b) != BAT_CTL_SW_BEHAVIOUR) continue;
-        if (bat_present_charge_attr(b, "charge_control_end_threshold") != 0) continue;
+        struct power_supply_limits limits;
+        if (power_supply_read_limits(NULL, b->name, &limits) < 0 || (limits.present & POWER_LIMIT_END)) continue;
         char path[560];
         struct charge_baseline saved = { 0 };
         int have = load_charge_baseline(b, path, sizeof path, &saved);
@@ -1125,288 +1082,185 @@ static int64_t stable_release_ts(double charge_alarm_at, int64_t now_wall, doubl
     return alarm_wall_ts;
 }
 
-/*
- * Status string mapping from controller state + daemon gate -> charge-status:
- *   adaptive=0, no full_until                  -> "manual"
- *   baseline/sysfs/write failure               -> "error"
- *   multi-pack or lacking standard ABI/serial  -> "unsupported" (BAT_CTRL_STATE_NOT_SUPPORTED)
- *   full_until > 0 on AC or USER_CANCELED      -> "full"        (BAT_CTRL_STATE_USER_CANCELED)
- *   adaptive=1, model file(s) missing          -> "model-missing"
- *   adaptive=1, bad size/hash/symlink/parse    -> "model-invalid"
- *   adaptive=1, AC offline                     -> "on-battery"
- *   adaptive=1, AC online, HEURISTIC_DISABLED  -> "learning"    (BAT_CTRL_STATE_HEURISTIC_DISABLED)
- *   adaptive=1, AC online, ACTIVE + sustain    -> "hold"        (BAT_CTRL_STATE_ACTIVE)
- *   adaptive=1, AC online, INACTIVE after hold -> "top-up"      (BAT_CTRL_STATE_INACTIVE + held_this_plug)
- *   adaptive=1, AC online, INACTIVE/SHUTDOWN   -> "inactive"    (BAT_CTRL_STATE_INACTIVE / SHUTDOWN)
- *   adaptive=1, AC unknown                     -> "inactive"
- *
- * Threshold mapping (through existing EC-safe writers and baseline restore):
- *   HOLD:           end = max(hold_percent, current percent), start = end - 5 (if start attr exists)
- *   RESUME/top-up:  99/100 only if holding on this AC plug; otherwise manual/saved baseline
- *   full_until:     99/100 while active on AC; restore manual/saved baseline on unplug/expiry
- *   all other/err:  restore manual limits or saved EC baseline and remove .charge-* marker
- */
+enum charge_event { CHARGE_SAMPLE, CHARGE_SUSPEND };
+enum charge_effect { CHARGE_NONE, CHARGE_MANUAL, CHARGE_CAP, CHARGE_FINISH, CHARGE_RELEASE, CHARGE_RESAMPLE };
+
+struct charge_snapshot {
+    const struct bat_device *dev;
+    const struct power_supply_ac *ac;
+    int64_t wall, full_until;
+    double boot;
+    bool reload_model, clock_stepped, single_pack, software_cap, broken_threshold, have_baseline, manual;
+};
+
+struct charge_plan {
+    const char *state;
+    enum charge_effect effect;
+    int start, end;
+    int64_t release_ts;
+};
+
+/* Plan from verified power and controller state before changing the pack. */
+static struct charge_plan charge_plan(const struct charge_snapshot *x, enum charge_event event)
+{
+    int64_t now = x->wall;
+    double boot = x->boot;
+    if (event == CHARGE_SUSPEND) {
+        (void)bat_ctrl_on_suspend(&adaptive_ctrl, now, boot);
+        if (!adaptive_ctrl.prediction_requested || !charge_cfg.adaptive)
+            return (struct charge_plan){0};
+        if (model_gate_check(0) == MODEL_GATE_READY) run_adaptive_prediction(now, boot);
+        else ctrl_disable_if_enabled(1, now, boot);
+        return (struct charge_plan){ .effect = CHARGE_RESAMPLE };
+    }
+
+    const struct bat_device *b = x->dev;
+    const char *state = NULL;
+    struct charge_plan plan = { .end = -1 };
+    if (charge_cfg.adaptive || x->full_until > 0)
+        state = x->single_pack ? bat_charge_support(b) : "unsupported";
+    if (state) {
+        if (x->single_pack && adaptive_ctrl_ready && strcmp(adaptive_ctrl_pack_id, b->pack_id) == 0)
+            ctrl_disable_if_enabled(0, now, boot);
+        goto manual;
+    }
+
+    struct bat_ctrl_power power = ctrl_power_from_device(b, x->ac);
+    bool bound = x->single_pack && x->ac->system != POWER_AC_UNKNOWN && bat_safe_name(b->pack_id);
+    if (bound) ensure_ctrl_for_pack(b, &power, now, boot);
+    bool full = x->full_until > 0 && power.ac_connected;
+    enum model_gate_state model = !full && charge_cfg.adaptive ? model_gate_check(x->reload_model) : MODEL_GATE_READY;
+    bool enabled = charge_cfg.adaptive && model == MODEL_GATE_READY;
+    bool adaptive_ac = !full && enabled && power.ac_connected && bound;
+
+    if (bound) {
+        if (!full && !enabled) ctrl_disable_if_enabled(1, now, boot);
+        bool enable = !full && enabled && (!adaptive_ctrl.cfg.enabled || !adaptive_ctrl.cfg.supported);
+        if (adaptive_ac && (enable || !adaptive_ctrl.power.ac_connected)) reset_plug_tracking();
+        struct bat_ctrl_decision power_dec = bat_ctrl_on_power(&adaptive_ctrl, &power, now, boot);
+        if (enable) {
+            struct bat_ctrl_config cfg = ctrl_config(true);
+            (void)bat_ctrl_set_config(&adaptive_ctrl, &cfg, now, boot);
+        } else if (adaptive_ac) {
+            track_charge_decision(power_dec);
+        }
+        if (!enable || !adaptive_ac) {
+            struct bat_ctrl_decision tick = bat_ctrl_tick(&adaptive_ctrl, now, boot);
+            if (adaptive_ac) track_charge_decision(tick);
+        }
+        if (full && adaptive_ctrl.state != BAT_CTRL_STATE_USER_CANCELED)
+            (void)bat_ctrl_charge_now(&adaptive_ctrl, now, boot);
+        if (full) reset_plug_tracking();
+        if (adaptive_ac && adaptive_ctrl.prediction_requested) run_adaptive_prediction(now, boot);
+        (void)save_ctrl_history();
+    }
+
+    state = "inactive";
+    if (full) return (struct charge_plan){ "full", CHARGE_FINISH, 99, 100, 0 };
+    if (!charge_cfg.adaptive) {
+        unload_adaptive_model();
+        state = "manual";
+    } else if (model != MODEL_GATE_READY) {
+        state = model == MODEL_GATE_MISSING ? "model-missing" : "model-invalid";
+    } else if (x->ac->system == POWER_AC_OFFLINE) {
+        reset_plug_tracking();
+        state = "on-battery";
+    } else if (!adaptive_ac) {
+        ctrl_disable_if_enabled(1, now, boot);
+    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_ACTIVE && adaptive_ctrl.is_sustain_set) {
+        int cap = x->software_cap ? adaptive_ctrl.sustain_percent : b->capacity_pct;
+        if (cap < adaptive_ctrl.cfg.hold_percent) cap = adaptive_ctrl.cfg.hold_percent;
+        if (cap > 100) cap = 100;
+        plug_phase = PLUG_HOLD;
+        return (struct charge_plan){ "hold", CHARGE_CAP, bat_default_start(cap), cap,
+            stable_release_ts(adaptive_ctrl.charge_alarm_at, now, boot, x->clock_stepped) };
+    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_INACTIVE && plug_phase == PLUG_TOP_UP) {
+        return (struct charge_plan){ "top-up", CHARGE_FINISH, 99, 100, 0 };
+    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_HEURISTIC_DISABLED) {
+        state = "learning";
+    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_USER_DISABLED) {
+        state = "manual";
+    } else if (adaptive_ctrl.state == BAT_CTRL_STATE_NOT_SUPPORTED) {
+        state = "unsupported";
+    }
+manual:
+    plan.state = state;
+    if (x->software_cap) {
+        if (strcmp(state, "error") != 0) {
+            if (charge_cfg.end == 100)
+                return (struct charge_plan){ state, CHARGE_FINISH, 99, 100, 0 };
+            if (charge_cfg.end >= 20 && charge_cfg.end <= 99) {
+                plan.end = charge_cfg.end;
+                if (x->ac->system == POWER_AC_ONLINE) {
+                    plan.effect = CHARGE_CAP;
+                    plan.start = charge_cfg.start >= 0 && charge_cfg.start < plan.end
+                                     ? charge_cfg.start : bat_default_start(plan.end);
+                    return plan;
+                }
+            }
+        }
+        if (x->have_baseline || b->charge_behaviour == BAT_BEHAV_INHIBIT)
+            plan.effect = CHARGE_RELEASE;
+    } else if (x->broken_threshold && (x->have_baseline || charge_cfg.start >= 0 || charge_cfg.end >= 0)) {
+        plan.state = "error";
+    } else if (x->have_baseline || (x->manual && (charge_cfg.start >= 0 || charge_cfg.end >= 0))) {
+        plan.effect = CHARGE_MANUAL;
+        plan.start = charge_cfg.start;
+        plan.end = charge_cfg.end;
+    }
+    return plan;
+}
+
 static void update_charge_slot(struct slot_state *sl, const struct power_supply_ac *ac,
                                int64_t now, double boot_sec, int64_t full_until,
-                               int manual, int force_model_reload, int clock_stepped,
-                               int single_pack)
+                               int manual, int force_model_reload, int clock_stepped, int single_pack)
 {
     struct bat_device *b = &sl->dev;
     struct bat_charge_slot_status *s = &sl->charge_status;
-    memset(s, 0, sizeof *s);
+    memset(s, 0, sizeof *s); /* publish_charge_status compares the complete slot. */
     snprintf(s->slot, sizeof s->slot, "%s", b->name);
     snprintf(s->pack_id, sizeof s->pack_id, "%s", b->pack_id);
-    s->requested_end = -1;
     sl->sw_target_end = -1;
 
-    const char *state = "manual";
-    int sw_actual_end = -1;
-    int managed = charge_cfg.adaptive || full_until > 0;
-    int broken_hw_end = !b->has_end_thresh &&
-                        bat_present_charge_attr(b, "charge_control_end_threshold") != 0;
-    int is_sw = !broken_hw_end && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR;
+    struct power_supply_limits limits;
+    bool broken = !b->has_end_thresh &&
+                  (power_supply_read_limits(NULL, b->name, &limits) < 0 || (limits.present & POWER_LIMIT_END));
+    bool sw = !broken && bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR;
     char path[560];
-    struct charge_baseline saved = { 0 };
-    int have = load_charge_baseline(b, path, sizeof path, &saved);
-    if (have < 0) {
-        state = "error";
-        goto done;
-    }
-
-    const char *unsupported = managed ? (single_pack ? bat_charge_support(b) : "unsupported") : NULL;
-    if (unsupported) {
-        if (single_pack && adaptive_ctrl_ready && strcmp(adaptive_ctrl_pack_id, b->pack_id) == 0)
-            ctrl_disable_if_enabled(0, now, boot_sec);
-        state = unsupported;
-        goto manual_limits;
-    }
-
-    /* The controller follows the single system pack's AC and charge state for
-     * every user, in memory. Its history reaches disk only while adaptive
-     * charging is opted in (save_ctrl_history), so opted-out users get no files. */
-    struct bat_ctrl_power pwr = ctrl_power_from_device(b, ac);
-    int ctrl_bound = 0;
-    if (single_pack && ac->system != POWER_AC_UNKNOWN && bat_safe_name(b->pack_id)) {
-        ensure_ctrl_for_pack(b, &pwr, now, boot_sec);
-        ctrl_bound = 1;
-    }
-
-    /* 1. Explicit Charge to Full Now override (works in both manual and adaptive modes). */
-    if (full_until > 0 && ac->system == POWER_AC_ONLINE) {
-        if (ctrl_bound) {
-            (void)bat_ctrl_on_power(&adaptive_ctrl, &pwr, now, boot_sec);
-            (void)bat_ctrl_tick(&adaptive_ctrl, now, boot_sec);
-            if (adaptive_ctrl.state != BAT_CTRL_STATE_USER_CANCELED)
-                (void)bat_ctrl_charge_now(&adaptive_ctrl, now, boot_sec);
-            reset_plug_tracking();
-            (void)save_ctrl_history(0);
-        }
-        state = "full";
-        if (charge_to_full(b, is_sw, have, &saved, path, s, &sw_actual_end) != 0)
-            state = "error";
-        goto done;
-    }
-
-    /* 2. Adaptive charging disabled: manual mode, never touch model or adaptive limits. */
-    if (!charge_cfg.adaptive) {
-        if (ctrl_bound) {
-            ctrl_disable_if_enabled(1, now, boot_sec);
-            (void)bat_ctrl_on_power(&adaptive_ctrl, &pwr, now, boot_sec);
-            (void)bat_ctrl_tick(&adaptive_ctrl, now, boot_sec);
-        }
-        unload_adaptive_model();
-        state = "manual";
-        goto manual_limits;
-    }
-
-    /* 3. Adaptive charging opted in: verify model gate first (fail closed). */
-    enum model_gate_state mg = model_gate_check(force_model_reload);
-    if (mg != MODEL_GATE_READY) {
-        if (ctrl_bound) {
-            ctrl_disable_if_enabled(1, now, boot_sec);
-            (void)bat_ctrl_on_power(&adaptive_ctrl, &pwr, now, boot_sec);
-            (void)bat_ctrl_tick(&adaptive_ctrl, now, boot_sec);
-            (void)save_ctrl_history(0);
-        }
-        state = (mg == MODEL_GATE_MISSING) ? "model-missing" : "model-invalid";
-        goto manual_limits;
-    }
-
-    /* 4. Verified model ready, check AC input state. Keep controller enabled
-     * while on battery so the next AC plug-in delivers CHARGER_PLUGGED_IN. */
-    if (ac->system == POWER_AC_OFFLINE) {
-        if (ctrl_bound) {
-            (void)bat_ctrl_on_power(&adaptive_ctrl, &pwr, now, boot_sec);
-            if (!adaptive_ctrl.cfg.enabled || !adaptive_ctrl.cfg.supported) {
-                struct bat_ctrl_config cfg = ctrl_config(true);
-                (void)bat_ctrl_set_config(&adaptive_ctrl, &cfg, now, boot_sec);
-            }
-            (void)bat_ctrl_tick(&adaptive_ctrl, now, boot_sec);
-            (void)save_ctrl_history(0);
-        }
-        reset_plug_tracking();
-        state = "on-battery";
-        goto manual_limits;
-    }
-    if (ac->system != POWER_AC_ONLINE || !ctrl_bound) {
-        if (adaptive_ctrl_ready)
-            ctrl_disable_if_enabled(1, now, boot_sec);
-        state = "inactive";
-        goto manual_limits;
-    }
-
-    /* 5. AC online, supported single pack, verified model ready: drive controller. */
-    struct bat_ctrl_decision dec = {
-        .action = BAT_CTRL_ACTION_NONE,
-        .sustain_percent = -1,
-        .release_at = -1.0,
-        .target_full_at = -1.0,
-        .recheck_at = -1.0,
+    struct charge_baseline saved = {0};
+    int have = load_charge_baseline(b, path, sizeof path, &saved), actual = -1, rc = 0;
+    struct charge_snapshot snapshot = {
+        .dev = b, .ac = ac, .wall = now, .full_until = full_until, .boot = boot_sec,
+        .reload_model = force_model_reload, .clock_stepped = clock_stepped, .single_pack = single_pack,
+        .software_cap = sw, .broken_threshold = broken, .have_baseline = have > 0, .manual = manual,
     };
+    struct charge_plan plan = have < 0 ? (struct charge_plan){ .state = "error", .end = -1 }
+                                      : charge_plan(&snapshot, CHARGE_SAMPLE);
+    s->release_ts = plan.release_ts;
 
-    if (!adaptive_ctrl.cfg.enabled || !adaptive_ctrl.cfg.supported) {
-        /* First ensure controller's live power snapshot is current before enabling
-         * so set_config sees ac_connected==true and evaluates immediately. */
-        (void)bat_ctrl_on_power(&adaptive_ctrl, &pwr, now, boot_sec);
-        struct bat_ctrl_config cfg = ctrl_config(true);
-        dec = bat_ctrl_set_config(&adaptive_ctrl, &cfg, now, boot_sec);
-        reset_plug_tracking();
-    } else {
-        if (!adaptive_ctrl.power.ac_connected) {
-            reset_plug_tracking();
+    s->requested_end = (sw || b->has_end_thresh) ? plan.end : -1;
+    if (sw) {
+        if (plan.effect == CHARGE_FINISH || plan.effect == CHARGE_RELEASE) {
+            rc = sw_release_behaviour(b, have, &saved, path, plan.effect == CHARGE_FINISH || have);
+            if (plan.effect == CHARGE_FINISH) actual = 100;
+        } else if (plan.effect == CHARGE_CAP) {
+            rc = sw_enforce_cap(b, ac, have, &saved, path, plan.start, plan.end, &actual);
+            if (!rc && sw_behaviour_allow_inhibit && plan.end < 100) sl->sw_target_end = plan.end;
         }
-        dec = bat_ctrl_on_power(&adaptive_ctrl, &pwr, now, boot_sec);
-        if (dec.action == BAT_CTRL_ACTION_RESUME && adaptive_held_this_plug)
-            adaptive_released_this_plug = 1;
-        struct bat_ctrl_decision tdec = bat_ctrl_tick(&adaptive_ctrl, now, boot_sec);
-        if (tdec.action != BAT_CTRL_ACTION_NONE)
-            dec = tdec;
-        if (dec.action == BAT_CTRL_ACTION_RESUME && adaptive_held_this_plug)
-            adaptive_released_this_plug = 1;
+    } else if (plan.effect == CHARGE_CAP || plan.effect == CHARGE_FINISH) {
+        rc = apply_managed_thresholds(b, have, &saved, path, plan.start, plan.end, s);
+    } else if (plan.effect == CHARGE_MANUAL) {
+        if (have) {
+            rc = restore_hw_baseline(b, &saved, path);
+            if (rc) s->requested_end = -1;
+        } else {
+            rc = !charge_identity_matches(b) || bat_apply_thresholds_to(b, plan.start, plan.end) != 0;
+        }
     }
 
-    if (adaptive_ctrl.prediction_requested) {
-        dec = run_adaptive_prediction(now, boot_sec);
-        if (dec.action == BAT_CTRL_ACTION_RESUME && adaptive_held_this_plug && !adaptive_pred_failed)
-            adaptive_released_this_plug = 1;
-    }
-    (void)save_ctrl_history(0);
-
-    /* Map controller state + hold tracking to charge-status and thresholds. */
-    switch (adaptive_ctrl.state) {
-    case BAT_CTRL_STATE_ACTIVE:
-        if (adaptive_ctrl.is_sustain_set) {
-            int end;
-            if (is_sw) {
-                end = adaptive_ctrl.sustain_percent;
-                if (end < adaptive_ctrl.cfg.hold_percent) end = adaptive_ctrl.cfg.hold_percent;
-                if (end > 100) end = 100;
-            } else {
-                /* HOLD: end = max(hold_percent, current percent). */
-                end = b->capacity_pct > adaptive_ctrl.cfg.hold_percent ?
-                      b->capacity_pct : adaptive_ctrl.cfg.hold_percent;
-                if (end > 100) end = 100;
-            }
-            int start = (is_sw || b->has_start_thresh) ? bat_default_start(end) : -1;
-            adaptive_held_this_plug = 1;
-            adaptive_released_this_plug = 0;
-            state = "hold";
-            if (adaptive_ctrl.charge_alarm_running && adaptive_ctrl.charge_alarm_at >= 0.0)
-                s->release_ts = stable_release_ts(adaptive_ctrl.charge_alarm_at, now, boot_sec, clock_stepped);
-            else
-                s->release_ts = 0;
-            if (is_sw) {
-                s->requested_end = end;
-                if (sw_enforce_cap(b, ac, have, &saved, path, start, end, &sw_actual_end) != 0)
-                    state = "error";
-                else if (sw_behaviour_allow_inhibit && end < 100)
-                    sl->sw_target_end = end;
-            } else if (apply_managed_thresholds(b, have, &saved, path, start, end, s) != 0) {
-                state = "error";
-            }
-            goto done;
-        }
-        state = "inactive";
-        goto manual_limits;
-
-    case BAT_CTRL_STATE_HEURISTIC_DISABLED:
-        state = "learning";
-        goto manual_limits;
-
-    case BAT_CTRL_STATE_USER_CANCELED:
-        /* The Charge to Full Now request has ended (its deadline, or unplug): the
-         * override is no longer applied, so this is not "full". No hold until the
-         * next plug-in; manual or saved limits apply. */
-        state = "inactive";
-        goto manual_limits;
-
-    case BAT_CTRL_STATE_INACTIVE:
-        if (adaptive_held_this_plug && adaptive_released_this_plug && !adaptive_pred_failed) {
-            state = "top-up";
-            if (charge_to_full(b, is_sw, have, &saved, path, s, &sw_actual_end) != 0)
-                state = "error";
-            goto done;
-        }
-        state = "inactive";
-        goto manual_limits;
-
-    case BAT_CTRL_STATE_NOT_SUPPORTED:
-        state = "unsupported";
-        goto manual_limits;
-
-    case BAT_CTRL_STATE_USER_DISABLED:
-        state = "manual";
-        goto manual_limits;
-
-    case BAT_CTRL_STATE_SHUTDOWN:
-        state = "inactive";
-        goto manual_limits;
-    }
-
-manual_limits:
-    if (is_sw) {
-        int can_cap = strcmp(state, "error") != 0;
-        if (can_cap && ac->system == POWER_AC_ONLINE &&
-            charge_cfg.end >= 20 && charge_cfg.end <= 99) {
-            int end = charge_cfg.end;
-            int start = (charge_cfg.start >= 0 && charge_cfg.start < end)
-                        ? charge_cfg.start : bat_default_start(end);
-            s->requested_end = end;
-            if (sw_enforce_cap(b, ac, have, &saved, path, start, end, &sw_actual_end) != 0)
-                state = "error";
-            else if (sw_behaviour_allow_inhibit)
-                sl->sw_target_end = end;
-        } else if (can_cap && charge_cfg.end == 100) {
-            if (charge_to_full(b, 1, have, &saved, path, s, &sw_actual_end) != 0)
-                state = "error";
-        } else if (have || b->charge_behaviour == BAT_BEHAV_INHIBIT) {
-            if (can_cap && charge_cfg.end >= 20 && charge_cfg.end <= 99)
-                s->requested_end = charge_cfg.end;
-            if (sw_release_behaviour(b, have, &saved, path, have) != 0)
-                state = "error";
-        } else if (can_cap && charge_cfg.end >= 20 && charge_cfg.end <= 99) {
-            s->requested_end = charge_cfg.end;
-        }
-    } else if (broken_hw_end && (have || charge_cfg.start >= 0 || charge_cfg.end >= 0)) {
-        state = "error";
-    } else if (have) {
-        if (restore_hw_baseline(b, &saved, path) != 0) {
-            state = "error";
-            goto done;
-        }
-        if (b->has_end_thresh) s->requested_end = charge_cfg.end;
-    } else if (manual && (charge_cfg.start >= 0 || charge_cfg.end >= 0)) {
-        if (b->has_end_thresh) s->requested_end = charge_cfg.end;
-        if (!charge_identity_matches(b) || bat_apply_thresholds_to(b, charge_cfg.start, charge_cfg.end) != 0)
-            state = "error";
-    }
-done:
-    if (intent_error && charge_cfg.full_until) state = "error";
-    if (is_sw)
-        s->actual_end = strcmp(state, "error") == 0 ? -1 : sw_actual_end;
-    else
-        s->actual_end = b->has_end_thresh ? b->end_thresh : -1;
-    snprintf(s->state, sizeof s->state, "%s", state);
+    if (rc || (intent_error && charge_cfg.full_until)) plan.state = "error";
+    s->actual_end = sw ? (strcmp(plan.state, "error") == 0 ? -1 : actual) : b->has_end_thresh ? b->end_thresh : -1;
+    snprintf(s->state, sizeof s->state, "%s", plan.state);
 }
 
 static int scan_for_snapshot(int full_scan, int64_t now_ts, struct bat_device *live, struct power_supply_ac *ac)
@@ -1420,7 +1274,7 @@ static int scan_for_snapshot(int full_scan, int64_t now_ts, struct bat_device *l
     /* Routine timer tick with no power_supply uevent: read only dynamic
      * attributes for tracked slots plus AC online state. Fall back to a full
      * scan immediately if any slot vanished or fails dynamic refresh. */
-    if (!full && power_supply_scan_ac(bat_supply_root(), ac, 0) == 0) {
+    if (!full && power_supply_scan_ac(NULL, ac, 0) == 0) {
         for (int j = 0; j < nslots && !full; j++) {
             if (!slots[j].occupied) continue;
             live[nlive] = slots[j].dev;
@@ -1466,17 +1320,17 @@ static int record_snapshot_ex(int force, int full_scan, int reapply_manual)
     int continuity_break = 0;
     int woke_from_sleep = 0;
     if (daemon_mode) {
-        struct timespec monotonic, boot;
-        if (clock_gettime(CLOCK_MONOTONIC, &monotonic) == 0 &&
-            clock_gettime(CLOCK_BOOTTIME, &boot) == 0) {
-            int64_t elapsed = monotonic.tv_sec - last_monotonic;
+        struct timespec boot;
+        int64_t mono_ms = base_monotonic_ms();
+        if (mono_ms >= 0 && clock_gettime(CLOCK_BOOTTIME, &boot) == 0) {
+            int64_t mono = mono_ms / 1000, elapsed = mono - last_monotonic;
             int64_t slept = boot.tv_sec - last_boot_time - elapsed;
             int64_t clock_step = now_ts - last_observation - elapsed;
             woke_from_sleep = last_observation && slept > 2;
             continuity_break = !last_observation || slept > 2 ||
                                clock_step > 2 || clock_step < -2;
             last_observation = now_ts;
-            last_monotonic = monotonic.tv_sec;
+            last_monotonic = mono;
             last_boot_time = boot.tv_sec;
         }
     }
@@ -1642,8 +1496,6 @@ static int record_snapshot_ex(int force, int full_scan, int reapply_manual)
             }
         }
     }
-    last_ac_online = ac.online;
-    last_system_ac = ac.system;
     all_packs_idle_ac = (sys_bats > 0 && idle_ac);
     sw_near_cap_poll = near_cap;
     return sys_bats;
@@ -1669,19 +1521,13 @@ static void handle_suspend_flush(void)
     int prev_allow = sw_behaviour_allow_inhibit;
     sw_behaviour_allow_inhibit = 0;
     if (adaptive_ctrl_ready) {
-        (void)bat_ctrl_on_suspend(&adaptive_ctrl, now_ts, boot_sec);
-        if (adaptive_ctrl.prediction_requested && charge_cfg.adaptive) {
-            if (model_gate_check(0) != MODEL_GATE_READY)
-                ctrl_disable_if_enabled(1, now_ts, boot_sec);
-            else if (run_adaptive_prediction(now_ts, boot_sec).action == BAT_CTRL_ACTION_RESUME &&
-                     adaptive_held_this_plug && !adaptive_pred_failed)
-                adaptive_released_this_plug = 1;
+        struct charge_snapshot snapshot = { .wall = now_ts, .boot = boot_sec };
+        if (charge_plan(&snapshot, CHARGE_SUSPEND).effect == CHARGE_RESAMPLE)
             (void)record_snapshot_ex(0, 0, 0);
-        }
-        (void)save_ctrl_history(0);
+        (void)save_ctrl_history();
     }
     sw_behaviour_allow_inhibit = prev_allow;
-    flush_all_pending(1, now_ts);
+    flush_all_pending(now_ts);
     (void)write_suspend_ack(release_failures == 0);
 }
 
@@ -1697,7 +1543,7 @@ static void handle_shutdown(void)
     (void)release_all_sw_behaviour();
     if (adaptive_ctrl_ready) {
         struct bat_ctrl_decision d = bat_ctrl_on_shutdown(&adaptive_ctrl, now_ts, boot_sec);
-        (void)save_ctrl_history(0);
+        (void)save_ctrl_history();
         if (d.action == BAT_CTRL_ACTION_RESUME) {
             for (int j = 0; j < nslots; j++) {
                 struct slot_state *sl = &slots[j];
@@ -1712,7 +1558,7 @@ static void handle_shutdown(void)
             }
         }
     }
-    flush_all_pending(1, now_ts);
+    flush_all_pending(now_ts);
     adaptive_cleanup();
 }
 
@@ -1721,12 +1567,8 @@ static void handle_shutdown(void)
 static int cap_timeout_for_alarms(int timeout_ms)
 {
     if (!adaptive_ctrl_ready) return timeout_ms;
-    double earliest = -1.0;
-    if (adaptive_ctrl.charge_alarm_running && isfinite(adaptive_ctrl.charge_alarm_at))
-        earliest = adaptive_ctrl.charge_alarm_at;
-    if (adaptive_ctrl.recheck_alarm_running && isfinite(adaptive_ctrl.recheck_alarm_at) &&
-        (earliest < 0.0 || adaptive_ctrl.recheck_alarm_at < earliest))
-        earliest = adaptive_ctrl.recheck_alarm_at;
+    double earliest = adaptive_ctrl.charge_alarm_at, recheck = adaptive_ctrl.recheck_alarm_at;
+    if (recheck >= 0.0 && (earliest < 0.0 || recheck < earliest)) earliest = recheck;
     if (earliest < 0.0) return timeout_ms;
 
     double now_bt = current_boot_sec(bat_now_ts());
@@ -1746,9 +1588,9 @@ static int compute_poll_timeout_ms(int sys_bats, int have_fds)
     int timeout_ms;
     if (sys_bats <= 0) {
         timeout_ms = have_fds ? -1 : BAT_POLL_IDLE_AC_MS;
-    } else if (sw_near_cap_poll && last_system_ac == POWER_AC_ONLINE) {
+    } else if (sw_near_cap_poll) {
         timeout_ms = BAT_POLL_SW_NEAR_CAP_MS;
-    } else if (all_packs_idle_ac && last_ac_online) {
+    } else if (all_packs_idle_ac) {
         timeout_ms = BAT_POLL_IDLE_AC_MS;
     } else {
         timeout_ms = BAT_POLL_ACTIVE_MS;
@@ -1764,15 +1606,12 @@ static int open_rc_watch(char *name, size_t size)
     const char *path = getenv("LOCACHY_RC_CONF");
     if (!path || !path[0]) path = RC_CONF;
     char dir[512];
-    int n = snprintf(dir, sizeof dir, "%s", path);
-    char *slash = n > 0 && (size_t)n < sizeof dir ? strrchr(dir, '/') : NULL;
-    if (!slash || !slash[1]) {
+    const char *slash = path[0] == '/' ? strrchr(path, '/') : NULL;
+    if (!slash || !slash[1] || base_path_parent(path, dir, sizeof dir) < 0) {
         fprintf(stderr, "battery-history: cannot watch %s: not an absolute file path\n", path);
         return -1;
     }
     snprintf(name, size, "%s", slash + 1);
-    if (slash == dir) slash[1] = '\0';
-    else *slash = '\0';
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0 || inotify_add_watch(fd, dir, IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE) < 0) {
         fprintf(stderr, "battery-history: cannot watch %s for %s changes: %s; "
@@ -1917,7 +1756,7 @@ int main(int argc, char **argv)
         if (reload_flag) {
             reload_flag = 0;
             sys_bats = record_snapshot_ex(0, 1, 1);
-            flush_all_pending(1, bat_now_ts());
+            flush_all_pending(bat_now_ts());
         } else if (need_snapshot) {
             sys_bats = record_snapshot_ex(0, full_scan, 0);
         }

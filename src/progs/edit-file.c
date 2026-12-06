@@ -31,7 +31,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
-#include <iconv.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,6 +41,7 @@
 #include <unistd.h>
 
 #include "edit-file.h"
+#include "file-io.h"
 
 void file_as_user(int on)
 {
@@ -93,83 +93,37 @@ void file_digest_hex(const uint8_t d[DIGEST_SIZE], char out[2 * DIGEST_SIZE + 1]
     }
 }
 
-/* All of it valid UTF-8 (no overlong forms, surrogates or values past
- * U+10FFFF). */
-static int valid_utf8(const unsigned char *s, size_t len)
+/* GLib rejects embedded NUL in a byte-counted span. Validate each UTF-8
+ * segment independently so a NUL counts as a character, not a decode error. */
+static int valid_utf8(const unsigned char *bytes, size_t len)
 {
-    size_t i = 0;
-    while (i < len) {
-        unsigned char c = s[i];
-        if (c < 0x80) {
-            i++;
-            continue;
-        }
-        int n = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
-        if (n < 0 || i + (size_t)n >= len) {
-            return 0;
-        }
-        uint32_t cp = c & (0x3Fu >> n);
-        for (int k = 1; k <= n; k++) {
-            if ((s[i + (size_t)k] & 0xC0) != 0x80) {
-                return 0;
-            }
-            cp = (cp << 6) | (s[i + (size_t)k] & 0x3F);
-        }
-        if ((n == 1 && cp < 0x80) || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10FFFF ||
-            (cp >= 0xD800 && cp <= 0xDFFF)) {
-            return 0;
-        }
-        i += (size_t)n + 1;
+    const char *s = (const char *)bytes, *end = s + len;
+    while (s < end) {
+        const char *nul = memchr(s, 0, (size_t)(end - s));
+        if (!g_utf8_validate(s, (gssize)((nul ? nul : end) - s), NULL)) return 0;
+        if (!nul) break;
+        s = nul + 1;
     }
     return 1;
 }
 
-/* s in encoding from as encoding to through iconv, the one converter for
- * every encoding (UTF-16 too: a lone surrogate or an odd byte is an error,
- * and the byte order mark is the caller's). 0, else EILSEQ if a byte cannot
- * be read or a character cannot be written (or a sequence is cut at the
- * end), ENOMEM, or iconv_open's error. */
+/* The BOM belongs to the caller. Do not accept partial conversions, which
+ * g_convert can return with a short bytes_read for an incomplete sequence. */
 static int convert(const char *to, const char *from, const char *s, size_t len, char **out, size_t *out_len)
 {
-    iconv_t cd = iconv_open(to, from);
-    if (cd == (iconv_t)-1) {
-        return errno ? errno : EINVAL;
+    if (len > G_MAXSSIZE) return EFBIG;
+    GError *error = NULL;
+    gsize read, written;
+    char *text = g_convert(s, (gssize)len, to, from, &read, &written, &error);
+    if (!text || read != len) {
+        int e = g_error_matches(error, G_CONVERT_ERROR, G_CONVERT_ERROR_NO_CONVERSION) ? EINVAL :
+                g_error_matches(error, G_CONVERT_ERROR, G_CONVERT_ERROR_NO_MEMORY) ? ENOMEM : EILSEQ;
+        g_clear_error(&error);
+        g_free(text);
+        return e;
     }
-    size_t size = len * 2 + 16;
-    char *o = malloc(size);
-    char *in = (char *)s, *p = o;
-    size_t left = len, room = size - 1;
-    int err = o ? 0 : ENOMEM;
-    while (!err && left > 0) {
-        if (iconv(cd, &in, &left, &p, &room) != (size_t)-1) {
-            break;
-        }
-        if (errno != E2BIG) {
-            err = EILSEQ; /* EILSEQ, or EINVAL: a sequence cut at the end */
-            break;
-        }
-        size_t used = (size_t)(p - o);
-        size *= 2;
-        char *bigger = realloc(o, size);
-        if (!bigger) {
-            err = ENOMEM;
-            break;
-        }
-        o = bigger;
-        p = o + used;
-        room = size - 1 - used;
-    }
-    if (!err && iconv(cd, NULL, NULL, &p, &room) == (size_t)-1) {
-        err = EILSEQ;
-    }
-    iconv_close(cd);
-    if (err) {
-        free(o);
-        return err;
-    }
-    *p = '\0';
-    *out = o;
-    *out_len = (size_t)(p - o);
+    *out = text;
+    *out_len = written;
     return 0;
 }
 
@@ -267,79 +221,33 @@ static char *wrap_long(const char *s, size_t len, size_t limit, size_t *out_len,
     return o;
 }
 
-int file_load(const char *path, char **text, size_t *len, struct file_format *format, int *flags, struct stat *st,
-              uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest)
+int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, struct edit_file_image *out)
 {
-    return file_load_encoding(path, text, len, format, flags, st, digest, limit, longest, -1);
-}
-
-int file_load_encoding(const char *path, char **text, size_t *len, struct file_format *format, int *flags,
-                       struct stat *st, uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest, int encoding)
-{
-    *text = NULL;
-    *len = 0;
-    *flags = 0;
-    *longest = 0;
-    *format = (struct file_format){ ENC_UTF8, 0, EOL_LF };
-    memset(st, 0, sizeof *st);
-    file_blob_digest("", 0, digest);
-    file_as_user(1);
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
-    int err = fd < 0 ? errno : 0;
-    if (fd >= 0 && fstat(fd, st) < 0) {
-        err = errno;
-    } else if (fd >= 0 && S_ISDIR(st->st_mode)) {
-        err = EISDIR;
-    } else if (fd >= 0 && !S_ISREG(st->st_mode)) {
-        err = EINVAL; /* a device or a pipe is not read as a text */
-    }
+    *out = (struct edit_file_image){0};
+    file_blob_digest("", 0, out->digest);
+    if (fstat(fd, &out->st) < 0) return errno;
+    if (S_ISDIR(out->st.st_mode)) return EISDIR;
+    if (!S_ISREG(out->st.st_mode)) return EINVAL;
+    /* Read one byte past the stat size to notice growth (or pseudo-files
+     * reporting zero). Never allocate beyond the limit plus that probe. */
+    size_t bound = max_bytes < SSIZE_MAX ? max_bytes : (size_t)SSIZE_MAX - 1;
+    if (out->st.st_size < 0 || (uintmax_t)out->st.st_size > bound) return EFBIG;
+    size_t capacity = (size_t)out->st.st_size + 1, n = 0;
     unsigned char *raw = NULL;
-    size_t n = 0;
-    if (fd >= 0 && !err) {
-        size_t size = (size_t)st->st_size + 1;
-        raw = malloc(size + 1);
-        while (raw) {
-            ssize_t got = read(fd, raw + n, size - n);
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            if (got < 0) {
-                err = errno;
-                break;
-            }
-            if (got == 0) {
-                break;
-            }
-            n += (size_t)got;
-            if (n == size) {
-                unsigned char *more = realloc(raw, size * 2 + 1);
-                if (!more) {
-                    err = ENOMEM;
-                    break;
-                }
-                raw = more;
-                size *= 2;
-            }
-        }
-        if (!raw) {
-            err = ENOMEM;
-        }
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
-    file_as_user(0);
-    if (err == ENOENT) {
-        memset(st, 0, sizeof *st);
-        *text = calloc(1, 1);
-        return *text ? 0 : ENOMEM;
-    }
-    if (err) {
-        free(raw);
-        return err;
+    for (;;) {
+        unsigned char *more = realloc(raw, capacity);
+        if (!more) { free(raw); return ENOMEM; }
+        raw = more;
+        ssize_t got = base_read_bytes_fd(fd, raw + n, capacity - n);
+        if (got < 0) { int e = errno; free(raw); return e; }
+        n += (size_t)got;
+        if (n < capacity) break;
+        if (n > bound) { free(raw); return EFBIG; }
+        capacity = capacity <= (bound + 1) / 2 ? capacity * 2 : bound + 1;
     }
     raw[n] = '\0';
-    file_blob_digest(raw, n, digest);
+    file_blob_digest(raw, n, out->digest);
+    struct file_format *format = &out->format;
 
     if (encoding >= ENC_COUNT) {
         free(raw);
@@ -368,7 +276,7 @@ int file_load_encoding(const char *path, char **text, size_t *len, struct file_f
     }
     if (!t && !as_is) {
         /* Nothing reads it: its bytes as they are, as UTF-8. */
-        *flags |= FILE_BROKEN;
+        out->flags |= FILE_BROKEN;
         *format = (struct file_format){ encoding >= 0 ? encoding : ENC_UTF8, skip != 0, EOL_LF };
     }
     if (!t) {
@@ -380,19 +288,51 @@ int file_load_encoding(const char *path, char **text, size_t *len, struct file_f
     }
     free(raw);
     tl = to_lf(t, tl, &format->eol);
-    if (limit > 0) {
+    if (tl > max_bytes) { free(t); return EFBIG; }
+    if (line_limit > 0) {
         size_t wl;
-        char *w = wrap_long(t, tl, limit, &wl, longest);
+        char *w = wrap_long(t, tl, line_limit, &wl, &out->longest);
         if (w) {
             free(t);
             t = w;
             tl = wl;
-            *flags |= FILE_WRAPPED;
+            out->flags |= FILE_WRAPPED;
         }
     }
-    *text = t;
-    *len = tl;
+    out->text = t;
+    out->length = tl;
     return 0;
+}
+
+int file_load_encoding(const char *path, char **text, size_t *len, struct file_format *format, int *flags,
+                       struct stat *st, uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest, int encoding)
+{
+    struct edit_file_image image = {0};
+    file_as_user(1);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    int err = fd < 0 ? errno : file_load_fd(fd, SIZE_MAX, encoding, limit, &image);
+    if (fd >= 0) close(fd);
+    else file_blob_digest("", 0, image.digest);
+    file_as_user(0);
+    if (err == ENOENT) {
+        memset(&image.st, 0, sizeof image.st);
+        image.text = calloc(1, 1);
+        err = image.text ? 0 : ENOMEM;
+    }
+    *text = image.text;
+    *len = image.length;
+    *format = image.format;
+    *flags = image.flags;
+    *st = image.st;
+    *longest = image.longest;
+    memcpy(digest, image.digest, DIGEST_SIZE);
+    return err;
+}
+
+int file_load(const char *path, char **text, size_t *len, struct file_format *format, int *flags, struct stat *st,
+              uint8_t digest[DIGEST_SIZE], size_t limit, size_t *longest)
+{
+    return file_load_encoding(path, text, len, format, flags, st, digest, limit, longest, -1);
 }
 
 void file_resolve(const char *path, char *out, size_t size)

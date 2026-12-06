@@ -6,8 +6,9 @@ partitioning or formatting. The installer publishes the boot image and
 registers its UEFI entry, retaining the removable-media fallback.
 """
 import argparse
+from functools import partial
 from contextlib import contextmanager, nullcontext
-import fcntl
+import gettext
 import getpass
 import json
 import os
@@ -45,14 +46,11 @@ sys.path[:0] = [d for d in (str(Path(__file__).resolve().parent), str(SOURCE / "
                 if d not in sys.path]
 import locachy_sys as lsys  # noqa: E402
 
-# The optional modules chosen as such; the input method's ("choice": "ime")
-# follow the input method choice instead (WITH_IME: make-root.sh adds them,
-# with what they require).
-MODULES = {k: v for k, v in json.loads((SOURCE / "link/modules.json").read_text(encoding="utf-8")).items()
-           if not v.get("choice")}
-FEATURE_PACKAGES = {k: list(v.get("packages") or []) for k, v in MODULES.items()}
-FEATURE_RC_MAP = {k: dict(v.get("rc") or {}) for k, v in MODULES.items()}
-FEATURE_RC = {k: next(iter(rc.items())) for k, rc in FEATURE_RC_MAP.items() if rc}
+_ = gettext.gettext
+UPSTREAM = lsys.load_helper("locachy_upstream.py", extra_dirs=(SOURCE / "link",))
+ALL_MODULES = UPSTREAM.module_definitions(SOURCE)
+# Choice modules follow their own controls, not the list of optional features.
+MODULES = {k: v for k, v in ALL_MODULES.items() if not v.get("choice")}
 APPS = lsys.load_helper("locachy_apps.py", extra_dirs=(SOURCE / "link",))
 INSTALL_STATE = lsys.load_helper("locachy_install_state.py", extra_dirs=(SOURCE / "link",))
 _STORAGE = None
@@ -80,12 +78,15 @@ def host_preset_packages(containers, presets_dir=None, known=None):
     return pkgs
 
 
-def run(command, check=True, **kwargs):
-    return subprocess.run(command, check=check, **kwargs)
+run = partial(subprocess.run, check=True)  # no logging: some installer commands carry secrets
 
 
 def output(command):
-    return subprocess.check_output(command, text=True).strip()
+    result = lsys.capture_command(command, text=True, check=False, stderr_limit=sys.maxsize)
+    if result.stderr:  # Probes report stderr, even on successful fallback.
+        print(result.stderr, end="", file=sys.stderr)
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 def supported_levels():
@@ -171,9 +172,8 @@ def host_security():
     if not shutil.which("fwupdmgr"):
         return None
     try:
-        p = subprocess.run(["fwupdmgr", "security", "--no-unreported-check", "--no-security-fix",
-                            "--no-reboot-check"], capture_output=True, text=True, timeout=90,
-                           stdin=subprocess.DEVNULL)
+        p = lsys.capture_command(["fwupdmgr", "security", "--no-unreported-check", "--no-security-fix",
+                                  "--no-reboot-check"], text=True, deadline=time.monotonic() + 90, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     text = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout)
@@ -240,13 +240,12 @@ def installation_lock(private=False):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if directory.is_symlink():
             raise ValueError(f"installation state must not be a symlink: {directory}")
-        fd = os.open(directory / "operation.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fd = lsys.flock_at(None, directory / "operation.lock", lsys.LockSpec(),
+                              deadline=time.monotonic()).detach()
+        except BlockingIOError:
+            raise ValueError("Another installation operation is already running") from None
     try:
-        if not private:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("Another installation operation is already running") from None
         yield fd
     finally:
         os.close(fd)
@@ -259,7 +258,7 @@ def private_lock_fd():
         fd = int(os.environ.pop("LOCACHY_INSTALL_LOCK_FD", ""))
         if fd < 3 or not os.path.samestat(os.fstat(fd), (RESUME_RECORD.parent / "operation.lock").lstat()):
             raise ValueError
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lsys.flock_wait(fd, deadline=time.monotonic())
         os.set_inheritable(fd, False)
         return fd
     except (OSError, ValueError):
@@ -267,8 +266,9 @@ def private_lock_fd():
 
 
 def read_resume_record():
+    config = config_helper()
     try:
-        record = json.loads(RESUME_RECORD.read_text(encoding="utf-8"))
+        record = config.read_json(RESUME_RECORD, config.RAISE_IF_MISSING)
     except (OSError, ValueError):
         raise ValueError("Nothing to continue: no installation was started in this live session")
     if not isinstance(record, dict) or not re.fullmatch(r"[0-9a-f]{32}", str(record.get("install_id", ""))) or \
@@ -305,12 +305,20 @@ def public_resume_record():
     return shown
 
 
-def safe_arguments(args):
-    """Parser choices without secret values/paths, flags internal to this run, or trust requests."""
+def installation_argv(args, *, phase, root=None, esp=None) -> list[str]:
+    """Record resumable choices, never secret paths or one-shot controls."""
     values = vars(args).copy()
-    for key in ("password_file", "luks_passphrase_file", "trust_key", "private", "describe_json", "preflight", "check",
-                "resume", "install_id", "yes", "wizard"):
+    for key in ("password_file", "password_stdin", "luks_passphrase_file", "trust_key", "private", "describe_json", "preflight", "check",
+                "resume", "install_id", "yes", "resume_info", "resume_status", "ui", "refresh_live"):
         values.pop(key, None)
+    if phase == "target":
+        for key in ("disk", "format_root", "format_esp", "format_swap", "swap_gib"):
+            values.pop(key, None)
+        if root is None or esp is None:
+            raise ValueError("Target arguments require the verified root and ESP mounts")
+        values.update(root=str(root), esp=str(esp), ime=effective_ime(args))
+    elif phase not in ("preflight", "partitioning"):
+        raise ValueError(f"Invalid installation phase: {phase}")
     argv = []
     for key, value in values.items():
         if value is None or value is False or value == "" or value == []:
@@ -424,7 +432,7 @@ def target_identities(root_fs, esp_fs):
     """Filesystem identities, independent of changing /dev names or major/minor numbers."""
     identities = {}
     for role, fs in (("root", root_fs), ("esp", esp_fs)):
-        uuid_value = output(["blkid", "-p", "-s", "UUID", "-o", "value", fs["source"]])
+        uuid_value = lsys.probe_blkid(fs["source"], tag="UUID", output=output)
         if not uuid_value:
             raise ValueError(f"Cannot identify the target {role} filesystem: {fs['source']}")
         identities[role] = uuid_value
@@ -575,8 +583,8 @@ def detect_source_git(source_dir=None, origin_file=SOURCE_ORIGIN):
 
     def git(*args):
         try:
-            return subprocess.run(["git", "-C", str(src), *args], check=True, capture_output=True,
-                                  text=True, timeout=5).stdout.strip()
+            return lsys.capture_command(["git", "-C", src, *args], text=True,
+                                        deadline=time.monotonic() + 5).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return ""
     commit = git("rev-parse", "HEAD")
@@ -764,8 +772,8 @@ def copy_network_profiles(target):
         print(f"Saved network {source.stem}: copied" + "".join("; " + n for n in notes), flush=True)
 
 
-# The choices and their defaults, one place for the wizard, the full-screen
-# installer (--describe-json) and the checks.
+# The choices and their defaults, one place for the full-screen installer
+# (--describe-json) and the checks.
 IME_LABELS = {
     "off": "OFF (no Rime packages)",
     "en": "English completion only (librime + words)",
@@ -779,13 +787,6 @@ MIN_ROOT_BYTES = 16 << 30
 # What prepare_partitions' layout takes besides its partitions: the 1 MiB
 # before the first one and the 2 MiB it keeps free at the end.
 DISK_SLACK_BYTES = 3 << 20
-STORAGE_ROLES = ("shared", "data", "compute")
-STORAGE_RAIDS = ("single", "raid0", "raid1", "raid10")
-STORAGE_MODES = ("format", "attach", "array")
-STORAGE_FORMAT_FS = ("ext4", "btrfs")
-STORAGE_ATTACH_FS = ("ext4", "btrfs", "xfs", "ntfs", "exfat", "vfat")
-STORAGE_ENCRYPT = ("auto", "luks", "none")
-VOLUME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 
 
 def winmaint_default_gib():
@@ -813,99 +814,27 @@ ZONEINFO = "/usr/share/zoneinfo"
 
 def parse_extra_volumes(specs, encrypt_root=False):
     """Parse and validate repeatable --extra-volume key=value specs."""
-    allowed_keys = {"name", "mode", "dev", "devs", "fs", "raid", "role", "encrypt", "compute_storage"}
     volumes = []
     seen_names = set()
     compute_owners = []
     for raw in specs or []:
-        text = (raw or "").strip()
-        if not text:
-            raise ValueError("--extra-volume: empty specification")
-        kv = {}
-        for part in text.split(","):
-            tok = part.strip()
-            if not tok or "=" not in tok:
-                raise ValueError(f"--extra-volume: expected key=value in {raw!r}")
-            k, v = (x.strip() for x in tok.split("=", 1))
-            if k not in allowed_keys:
-                raise ValueError(f"--extra-volume: unknown key {k!r} in {raw!r}")
-            if k in kv:
-                raise ValueError(f"--extra-volume: duplicate key {k!r} in {raw!r}")
-            kv[k] = v
-        name = kv.get("name", "")
-        if not VOLUME_NAME_RE.fullmatch(name):
-            raise ValueError(f"--extra-volume: invalid volume name {name!r}")
+        # These storage-tool options are not supported by the installer. Do not
+        # accept them only to silently drop them when creating the volume.
+        for item in (raw or "").split(","):
+            key = item.partition("=")[0].strip()
+            if key in ("auto_mount", "mount_options", "reserve_tail_mib"):
+                raise ValueError(_("--extra-volume: unknown key {key!r} in {spec!r}").format(key=key, spec=raw))
+        try:
+            volume = storage().parse_volume_spec(raw, encrypt_root=encrypt_root)
+        except storage().StorageError as exc:
+            raise ValueError(_("--extra-volume: {reason}").format(reason=exc)) from exc
+        name = volume["name"]
         if name in seen_names:
             raise ValueError(f"--extra-volume: duplicate volume name {name!r}")
         seen_names.add(name)
-
-        mode = kv.get("mode", "")
-        if mode not in STORAGE_MODES:
-            raise ValueError(f"--extra-volume {name}: mode must be one of {', '.join(STORAGE_MODES)}")
-
-        role = kv.get("role", "shared")
-        if role not in STORAGE_ROLES:
-            raise ValueError(f"--extra-volume {name}: role must be one of {', '.join(STORAGE_ROLES)}")
-
-        cs_raw = kv.get("compute_storage", "0")
-        if cs_raw not in ("0", "1"):
-            raise ValueError(f"--extra-volume {name}: compute_storage must be 0 or 1")
-        compute_storage = cs_raw == "1"
-        if compute_storage:
-            if role not in ("shared", "compute"):
-                raise ValueError(
-                    f"--extra-volume {name}: compute_storage=1 requires role 'shared' or 'compute', not {role!r}"
-                )
+        if volume["compute_storage"]:
             compute_owners.append(name)
-
-        if mode == "format":
-            if "devs" in kv or "raid" in kv:
-                raise ValueError(f"--extra-volume {name}: mode=format does not accept devs or raid")
-            dev = kv.get("dev", "")
-            if not dev.startswith("/dev/"):
-                raise ValueError(f"--extra-volume {name}: mode=format requires dev=/dev/...")
-            fs = kv.get("fs", "ext4")
-            if fs not in STORAGE_FORMAT_FS:
-                raise ValueError(f"--extra-volume {name}: mode=format fs must be ext4 or btrfs")
-            enc = kv.get("encrypt", "auto")
-            if enc not in STORAGE_ENCRYPT:
-                raise ValueError(f"--extra-volume {name}: encrypt must be auto, luks or none")
-            eff_enc = ("luks" if encrypt_root else "none") if enc == "auto" else enc
-            volumes.append({"name": name, "mode": mode, "devs": [dev], "fs": fs, "raid": "", "role": role,
-                            "encrypt": enc, "effective_encrypt": eff_enc, "compute_storage": compute_storage})
-        elif mode == "attach":
-            if "devs" in kv or "fs" in kv or "raid" in kv:
-                raise ValueError(f"--extra-volume {name}: mode=attach does not accept devs, fs or raid")
-            if "encrypt" in kv and kv["encrypt"] not in ("", "none", "auto"):
-                raise ValueError(f"--extra-volume {name}: mode=attach preserves existing data and cannot set encrypt={kv['encrypt']}")
-            dev = kv.get("dev", "")
-            if not dev.startswith("/dev/"):
-                raise ValueError(f"--extra-volume {name}: mode=attach requires dev=/dev/...")
-            volumes.append({"name": name, "mode": mode, "devs": [dev], "fs": "", "raid": "", "role": role,
-                            "encrypt": "none", "effective_encrypt": "none", "compute_storage": compute_storage})
-        else:  # array
-            if "dev" in kv:
-                raise ValueError(f"--extra-volume {name}: mode=array requires devs=DEV1+DEV2..., not dev")
-            devs = [d.strip() for d in kv.get("devs", "").split("+") if d.strip()]
-            if not devs or any(not d.startswith("/dev/") for d in devs):
-                raise ValueError(f"--extra-volume {name}: mode=array requires '+'-separated /dev/... paths in devs")
-            if len(set(devs)) != len(devs):
-                raise ValueError(f"--extra-volume {name}: duplicate device in array devs")
-            fs = kv.get("fs", "btrfs")
-            if fs != "btrfs":
-                raise ValueError(f"--extra-volume {name}: mode=array only supports fs=btrfs")
-            raid = kv.get("raid", "raid1")
-            if raid not in STORAGE_RAIDS:
-                raise ValueError(f"--extra-volume {name}: raid must be one of {', '.join(STORAGE_RAIDS)}")
-            min_devs = 4 if raid == "raid10" else 2
-            if len(devs) < min_devs:
-                raise ValueError(f"--extra-volume {name}: raid={raid} requires at least {min_devs} disks")
-            enc = kv.get("encrypt", "auto")
-            if enc not in STORAGE_ENCRYPT:
-                raise ValueError(f"--extra-volume {name}: encrypt must be auto, luks or none")
-            eff_enc = ("luks" if encrypt_root else "none") if enc == "auto" else enc
-            volumes.append({"name": name, "mode": mode, "devs": devs, "fs": "btrfs", "raid": raid, "role": role,
-                            "encrypt": enc, "effective_encrypt": eff_enc, "compute_storage": compute_storage})
+        volumes.append(volume)
 
     if len(compute_owners) > 1:
         raise ValueError("At most one --extra-volume may set compute_storage=1 (got: " + ", ".join(compute_owners) + ")")
@@ -1017,8 +946,7 @@ LSBLK_COLUMNS = ("PATH,MAJ:MIN,TYPE,SIZE,START,LOG-SEC,PTTYPE,MODEL,SERIAL,TRAN,
 
 
 def block_devices(path=None):
-    return json.loads(output(["lsblk", "--json", "--bytes", "--tree", "--output", LSBLK_COLUMNS]
-                             + ([path] if path else []))).get("blockdevices", [])
+    return lsys.lsblk_devices(LSBLK_COLUMNS, *([path] if path else []), options=("--bytes", "--tree"), output=output)
 
 
 def winmaint_partition(node):
@@ -1178,7 +1106,7 @@ def check_targets(args):
                 ptype = (dev.get("parttypename") or "").lower()
                 if fstype == "swap" or "swap" in ptype or "efi system" in ptype:
                     raise ValueError(f"--extra-volume {vol['name']}: {dev_path} cannot be attached (swap or EFI partition)")
-                if fstype not in STORAGE_ATTACH_FS:
+                if fstype not in storage().VALID_FS:
                     raise ValueError(
                         f"--extra-volume {vol['name']}: {dev_path} has unsupported or missing filesystem {fstype!r}"
                     )
@@ -1400,8 +1328,8 @@ def describe(parser):
         "container_defaults": sorted(default_containers({"desktop"})),
         "machines": [{"name": n, "description": d} for n, d in machine_profiles()],
         "repo_sections": list(REPO_SECTIONS),
-        "storage_roles": list(STORAGE_ROLES),
-        "storage_raids": list(STORAGE_RAIDS),
+        "storage_roles": sorted(storage().VALID_ROLES, key=lambda role: role != "shared"),
+        "storage_raids": list(storage().VALID_RAIDS),
         "winmaint": {"min_gib": WINMAINT_MIN_GIB, "default_gib": WINMAINT_DEFAULT_GIB, "max_gib": WINMAINT_MAX_GIB},
         "keymaps": keymaps(), "timezones": timezones(),
         "tpm": {"usable": usable, "advice": advice, "version": tpm.get("tpm_version", 0),
@@ -1428,8 +1356,9 @@ def apply_customizations(args, root):
     selected container presets into the target root before make.sh/locachy-boot."""
     features = parse_csv_items(getattr(args, "features", ""))
     for feat in features:
-        if feat not in FEATURE_PACKAGES:
+        if feat not in MODULES:
             raise ValueError("Unknown feature: " + feat)
+    feature_packages, feature_rc = UPSTREAM.module_selection(ALL_MODULES, features, effective_ime(args))
     containers = parse_csv_items(getattr(args, "containers", ""))
     for cname in containers:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", cname):
@@ -1459,32 +1388,11 @@ def apply_customizations(args, root):
         if cname not in known:
             raise ValueError("Unknown app: " + cname)
     host_pkgs = host_preset_packages(containers, known=known)
-    manifest_changed = False
     manifest = root / "etc/locachy/packages"
-    if manifest.is_file():
-        existing = {name for line in manifest.read_text().splitlines()
-                    for name in line.split("#", 1)[0].split()}
-        added = []
-        if getattr(args, "encrypt", False) and "cryptsetup" not in existing:
-            added.append("cryptsetup")
-            existing.add("cryptsetup")
-        for pkg in extra_volume_packages(args):
-            if pkg not in existing:
-                added.append(pkg)
-                existing.add(pkg)
-        for feat in features:
-            for pkg in FEATURE_PACKAGES[feat]:
-                if pkg not in existing:
-                    added.append(pkg)
-                    existing.add(pkg)
-        for pkg in host_pkgs:
-            if pkg not in existing:
-                added.append(pkg)
-                existing.add(pkg)
-        if added:
-            addition = ("\n# Selected during installation\n" + "".join(pkg + "\n" for pkg in added)).encode("utf-8")
-            config_helper().transaction(manifest, lambda original: (original or b"") + addition)
-            manifest_changed = True
+    chosen = (["cryptsetup"] if getattr(args, "encrypt", False) else []) + list(extra_volume_packages(args))
+    cfg = config_helper()
+    manifest_changed = cfg.update_package_manifest(manifest, add=[*chosen, *feature_packages, *host_pkgs],
+                                                   header="Selected during installation")
 
     if getattr(args, "encrypt", False):
         (root / "etc/locachy/luks").write_text("1\n", encoding="utf-8")
@@ -1512,56 +1420,34 @@ def apply_customizations(args, root):
     extra_vols = parse_extra_volumes(getattr(args, "extra_volume", None) or [],
                                      encrypt_root=bool(getattr(args, "encrypt", False)))
     compute_vol = next((v["name"] for v in extra_vols if v["compute_storage"]), "")
-    drop_rc = ("service_link=", "debug_peer=", "debug_port=", "debug_link_interface=", "debug_link_mac=",
-               "login_skip=", "language=", "update_repo=", "update_branch=", "apps_repo=", "apps_branch=",
-               "machine=", "keymap=")
-    if compute_vol:
-        drop_rc += ("compute_storage=",)
-    if getattr(args, "winmaint_disk", None):
-        drop_rc += ("winmaint_size_gib=",)
-    lines = [s for s in rc.read_text().splitlines() if not s.startswith(drop_rc)]
-    if tzone != "auto":
-        lines = [s for s in lines if not s.startswith("service_timezone=")]
-    if getattr(args, "no_ntp", False):
-        lines = [s for s in lines if not s.startswith("service_ntp=")]
-    if kmap != "us":
-        lines.append(f'keymap="{kmap}"')
     mach = getattr(args, "machine", "") or ""
-    if mach and mach != "generic":
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", mach):
-            raise ValueError("Invalid machine profile name: " + mach)
-        lines.append(f'machine="{mach}"')
+    if mach and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", mach):
+        raise ValueError("Invalid machine profile name: " + mach)
     repo_url, branch, detected_commit = update_source(args)
-    lines.append(f'update_repo="{repo_url}"')
-    if branch != DEFAULT_UPDATE_BRANCH:
-        lines.append(f'update_branch="{branch}"')
     if detected_commit and re.fullmatch(r"[0-9a-f]{40}", detected_commit):
         lib_dir = root / "usr/local/lib/locachy"
         lib_dir.mkdir(parents=True, exist_ok=True)
         (lib_dir / "source-commit").write_text(detected_commit + "\n", encoding="utf-8")
     apps_url, apps_br = apps_source(args)
-    lines.append(f'apps_repo="{apps_url}"')
-    if apps_br != DEFAULT_UPDATE_BRANCH:
-        lines.append(f'apps_branch="{apps_br}"')
     lang = getattr(args, "language", "")
-    if lang and lang not in ("en_US.UTF-8", "C.UTF-8"):
-        lines.append(f'language="{lang}"')
-    if getattr(args, "login_skip", False):
-        lines.append('login_skip="1"')
+    changes = dict.fromkeys(("service_link", "debug_peer", "debug_port", "debug_link_interface", "debug_link_mac"))
+    changes.update(keymap=kmap if kmap != "us" else None, machine=mach if mach not in ("", "generic") else None,
+                   update_repo=repo_url, update_branch=branch if branch != DEFAULT_UPDATE_BRANCH else None,
+                   apps_repo=apps_url, apps_branch=apps_br if apps_br != DEFAULT_UPDATE_BRANCH else None,
+                   language=lang if lang and lang not in ("en_US.UTF-8", "C.UTF-8") else None,
+                   login_skip="1" if getattr(args, "login_skip", False) else None)
+    if tzone != "auto":
+        changes["service_timezone"] = None
+    if getattr(args, "no_ntp", False):
+        changes["service_ntp"] = None
     if getattr(args, "hibernate_after", None) is not None:
-        lines = [s for s in lines if not s.startswith("hibernate_after=")]
-        lines.insert(0, f'hibernate_after="{int(args.hibernate_after)}"')
-    for feat in features:
-        for k, v in FEATURE_RC_MAP.get(feat, {}).items():
-            lines = [s for s in lines if not s.startswith(k + "=")]
-            lines.append(f'{k}="{v}"')
+        changes["hibernate_after"] = str(int(args.hibernate_after))
+    changes.update(feature_rc)
     if compute_vol:
-        lines.append(f'compute_storage="{compute_vol}"')
+        changes["compute_storage"] = compute_vol
     if getattr(args, "winmaint_disk", None):
-        lines.append(f'winmaint_size_gib="{int(args.winmaint_gib)}"')
-    rc_payload = ("\n".join(lines) + "\n").encode("utf-8")
-    config_helper().transaction(rc, lambda _old: rc_payload)
-    os.chmod(rc, 0o644)
+        changes["winmaint_size_gib"] = str(int(args.winmaint_gib))
+    cfg.update(rc, changes, mode=0o644, preserve_mode=False)
 
     # All of the catalog the installed system's (its updates start from it),
     # the chosen presets its configurations.
@@ -1598,7 +1484,7 @@ def create_maintenance_windows(args, root):
         print("Maintenance Windows: recorded partitions kept", flush=True)
     else:
         try:
-            pttype = output(["blkid", "-p", "-s", "PTTYPE", "-o", "value", args.winmaint_disk])
+            pttype = lsys.probe_blkid(args.winmaint_disk, tag="PTTYPE", output=output)
         except (OSError, subprocess.SubprocessError):
             pttype = ""
         if pttype and pttype != "gpt":
@@ -1635,9 +1521,9 @@ def validate(root_path, esp_path, install_id=None):
             raise ValueError("Writable block-device mounts are required")
     if root_fs["maj:min"] == esp_fs["maj:min"]:
         raise ValueError("Root and ESP must be different filesystems")
-    if output(["blkid", "-p", "-s", "LABEL", "-o", "value", root_fs["source"]]) != "locachy-root":
+    if lsys.probe_blkid(root_fs["source"], tag="LABEL", output=output) != "locachy-root":
         raise ValueError("The prepared ext4 root must have label locachy-root")
-    esp_version = output(["blkid", "-p", "-s", "VERSION", "-o", "value", esp_fs["source"]])
+    esp_version = lsys.probe_blkid(esp_fs["source"], tag="VERSION", output=output)
     if esp_version != "FAT32":
         raise ValueError("The ESP must be FAT32")
     marker = root / ".locachy-installer/install-id"
@@ -1679,28 +1565,12 @@ def effective_ime(args):
 
 def selected_package_roots(args):
     """The installer's effective package definitions, not the live system's installed set."""
-    modules = json.loads((SOURCE / "link/modules.json").read_text(encoding="utf-8"))
-    names = {name for line in (SOURCE / "packages").read_text(encoding="utf-8").splitlines()
-             for name in line.split("#", 1)[0].split()}
+    names = set(config_helper().manifest_names((SOURCE / "packages").read_text(encoding="utf-8")))
     ime = effective_ime(args)
     if ime == "off":
-        # The input method's packages are the ones modules.json declares for its choice.
-        ime_packages = {p for m in modules.values() if m.get("choice") == "ime" for p in m.get("packages", [])}
-        names = {name for name in names if name not in ime_packages}
-    chosen = parse_csv_items(args.features)
-    choice = {"en": "ime", "zh": "ime-zh"}.get(ime)
-    if choice:
-        chosen.append(choice)
-    seen = set()
-    while chosen:
-        name = chosen.pop()
-        if name in seen:
-            continue
-        if name not in modules:
-            raise ValueError("Unknown selected module: " + name)
-        seen.add(name)
-        names.update(modules[name].get("packages", []))
-        chosen.extend(modules[name].get("requires", []))
+        names.difference_update(UPSTREAM.ime_packages(ALL_MODULES))
+    selected, _ = UPSTREAM.module_selection(ALL_MODULES, parse_csv_items(args.features), ime)
+    names.update(selected)
     if args.encrypt:
         names.add("cryptsetup")
     names.update(extra_volume_packages(args))
@@ -1754,7 +1624,7 @@ def recorded_extra_volumes(root):
         data = json.loads(path.read_text(encoding="utf-8"))
         volumes = data["volumes"]
         if data.get("schema") != 1 or not isinstance(volumes, list) or any(
-                not isinstance(v, dict) or not VOLUME_NAME_RE.fullmatch(v.get("name") or "") for v in volumes):
+                not isinstance(v, dict) or not storage().VOLUME_NAME_RE.fullmatch(v.get("name") or "") for v in volumes):
             raise ValueError("invalid volume record")
         return {v["name"] for v in volumes}
     except (OSError, ValueError, TypeError, KeyError) as error:
@@ -1905,8 +1775,8 @@ def install(args, root, esp, root_fs, esp_fs, level):
             print("Ranking the mirrors (reflector, rate-mirrors)...", flush=True)
             repos_tool = [sys.executable, "-I", str(SOURCE / "link/locachy-repos")]
             # The CachyOS level lists this CPU level's stack uses (v3, v4, or none), as locachy-repos resolves them.
-            found = subprocess.run(repos_tool + ["cachyos-levels", "--level", level, "--cpu", cpu],
-                                   capture_output=True, text=True)
+            found = lsys.capture_command(repos_tool + ["cachyos-levels", "--level", level, "--cpu", cpu],
+                                         text=True, check=False)
             ranked = found.returncode == 0 and subprocess.run(
                 repos_tool + ["rank", "--cachyos-levels=" + ",".join(found.stdout.split())]).returncode == 0
             if not ranked:
@@ -1981,12 +1851,11 @@ def install(args, root, esp, root_fs, esp_fs, level):
         stages.run("configuration", config_inputs, configure)
         extra_vols = parse_extra_volumes(getattr(args, "extra_volume", None) or [],
                                          encrypt_root=bool(getattr(args, "encrypt", False)))
+        extra_summary = [{"name": v["name"], "mode": v["mode"], "devs": v["devs"],
+                          "fs": v["fs"], "raid": v["raid"], "role": v["role"], "encrypt": v["effective_encrypt"],
+                          "compute_storage": v["compute_storage"]} for v in extra_vols]
         if extra_vols:
-            extra_inputs = {"volumes": [{"name": v["name"], "mode": v["mode"], "devs": v["devs"],
-                                         "fs": v["fs"], "raid": v["raid"], "role": v["role"],
-                                         "encrypt": v["effective_encrypt"],
-                                         "compute_storage": v["compute_storage"]} for v in extra_vols],
-                            "winmaint_disk": getattr(args, "winmaint_disk", None) or "",
+            extra_inputs = {"volumes": extra_summary, "winmaint_disk": getattr(args, "winmaint_disk", None) or "",
                             "winmaint_gib": int(args.winmaint_gib) if getattr(args, "winmaint_disk", None) else 0}
             recorded = checked_extra_volumes(root, extra_vols)
             stages.run("extra-volumes", extra_inputs, lambda: apply_extra_volumes(args, root),
@@ -2068,9 +1937,6 @@ def install(args, root, esp, root_fs, esp_fs, level):
                        present=wm_state is not None and winmaint_container_present(root))
         state = root / "var/lib/locachy/install.json"
         repo, branch, _ = update_source(args)
-        extra_summary = [{"name": v["name"], "mode": v["mode"], "devs": v["devs"], "fs": v["fs"],
-                          "raid": v["raid"], "role": v["role"], "encrypt": v["effective_encrypt"],
-                          "compute_storage": v["compute_storage"]} for v in extra_vols]
         state.write_text(json.dumps({"cpu_level": level, "cpu": cpu,
                                      "repos": repo_sections(getattr(args, "repos", ",".join(REPO_SECTIONS))),
                                      "ime": effective_ime(args), "user": args.user,
@@ -2156,269 +2022,6 @@ def secure_boot_install(args, root, esp):
         run(["umount", str(target)])
 
 
-def interactive_wizard(args):
-    """Interactive menu-driven installer for partitioning, LUKS2 encryption,
-    CPU level, user/security settings, optional system modules and containers."""
-    all_features = list(MODULES.keys())
-    all_containers = [name for name, _ in container_presets()]
-    tpm = None # tpm_advice(), once encryption is on
-    if getattr(args, "minimal", False):
-        features = set()
-    elif args.features:
-        features = set(parse_csv_items(args.features))
-    else:
-        features = default_features(args.language)
-    if args.containers:
-        containers = set(parse_csv_items(args.containers))
-    elif getattr(args, "minimal", False):
-        containers = set()
-    else:
-        containers = default_containers(features)
-
-    while True:
-        print("\n=== LOCachy Interactive Installer ===")
-        print("  1. Target disk / mounts : " + (
-            f"auto-partition {args.disk} (swap {args.swap_gib}G)" if args.disk else
-            f"format ESP={args.format_esp} Root={args.format_root} Swap={args.format_swap or 'none'}" if args.format_root else
-            f"mounted Root={args.root or '(not set)'} ESP={args.esp or '(not set)'}"
-        ))
-        if getattr(args, "extra_volume", None):
-            print(f"     Additional storage   : {'; '.join(args.extra_volume)}")
-        fde_desc = ("ON (LUKS2 + TPM auto-unlock: guards a removed disk only)" if args.tpm
-                    else "ON (LUKS2 passphrase)") if args.encrypt else "OFF"
-        if args.encrypt and tpm is None:
-            tpm = tpm_advice()
-        print(f"  2. Full Disk Encryption : {fde_desc}")
-        if args.encrypt:
-            print(f"                            {tpm[2]}")
-        detected = cpu_level("auto")
-        print(f"  3. CPU                  : packages {args.level} (detected: {detected}); own builds "
-              + (f"{cpu_model(detected)} (detected)" if args.cpu == "auto" else args.cpu))
-        print(f"  4. Language & keymap    : {args.language}, keymap={args.keymap}")
-        print(f"  5. Host, user & lock    : host={args.hostname}, user={args.user}"
-              + (f" ({args.full_name})" if getattr(args, "full_name", "") else "")
-              + f", boot lock={'OFF' if args.login_skip else 'ON'}")
-        print(f"  6. Input method         : {IME_LABELS[effective_ime(args)]}")
-        print(f"  7. Optional modules     : {', '.join(sorted(features)) or 'none (minimal core)'}")
-        print(f"  8. Containers/host apps : {', '.join(sorted(containers)) or 'none'}")
-        print(f"  9. Machine profile      : {args.machine or 'generic PC'}")
-        print(f" 10. Timezone, NTP & Wi-Fi: tz={args.timezone}, ntp={'OFF' if args.no_ntp else 'ON'}, "
-              f"copy live Wi-Fi={'ON' if args.copy_network else 'OFF'} ({len(live_nm_connections())} profile(s))")
-        repo, branch, _ = update_source(args)
-        apps_repo, apps_branch = apps_source(args)
-        print(" 11. Updates from         : " + ("off (no source updates)" if repo == "off" else f"{repo}, branch {branch}")
-              + "; app presets " + ("off" if apps_repo == "off" else f"{apps_repo}, branch {apps_branch}"))
-        print(f" 12. Repositories         : {', '.join(repo_sections(args.repos)) or 'none'}; mirrors "
-              + ("kept as they are" if args.no_rank_mirrors else "ranked from here first"))
-        print("  i. Start installation")
-        print("  q. Cancel")
-        choice = input("Choose [1-12, i, q]: ").strip().lower()
-        if choice == "q":
-            return False
-        elif choice == "1":
-            mode = input("Partition mode: [a]uto whole disk, [p]ick partitions to format, [m]ounted paths, "
-                         "[e]xtra disks/arrays [a/p/m/e]: ").strip().lower()
-            if mode == "a":
-                subprocess.run(["lsblk", "-d", "-o", "NAME,SIZE,MODEL,TYPE"])
-                args.disk = input("Whole disk to partition (e.g. /dev/sda or /dev/nvme0n1): ").strip()
-                sg = input(f"Swap size in GiB for hibernation [{args.swap_gib}]: ").strip()
-                if sg.isdigit():
-                    args.swap_gib = int(sg)
-                args.format_esp = args.format_root = args.format_swap = None
-            elif mode == "p":
-                subprocess.run(["lsblk", "-o", "NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT"])
-                args.disk = None
-                args.format_esp = input("ESP partition to format FAT32 (e.g. /dev/sda1): ").strip()
-                args.format_root = input("Root partition to format ext4/LUKS2 (e.g. /dev/sda2): ").strip()
-                args.format_swap = input("Swap partition to format (optional, Enter for none): ").strip() or None
-            elif mode == "e":
-                subprocess.run(["lsblk", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL"])
-                if args.extra_volume:
-                    print("Configured additional volumes:")
-                    for idx, spec in enumerate(args.extra_volume, 1):
-                        print(f"  {idx}. {spec}")
-                sub = input("Extra storage: [a]dd volume/array, [c]lear all, [b]ack [a/c/b]: ").strip().lower()
-                if sub == "c":
-                    args.extra_volume = []
-                elif sub == "a":
-                    kind = input("Type: [f]ormat whole disk, [t]tach existing partition (keep data), "
-                                 "[r]aid Btrfs array [f/t/r]: ").strip().lower()
-                    if kind in ("f", "t", "r"):
-                        default_name = "pool" if kind == "r" else ("data" if not args.extra_volume else f"data{len(args.extra_volume) + 1}")
-                        vname = input(f"Volume name [{default_name}]: ").strip() or default_name
-                        role = input("Role [shared / data / compute] [shared]: ").strip() or "shared"
-                        parts = [f"name={vname}"]
-                        if kind == "f":
-                            dev = input("Whole disk to format (e.g. /dev/nvme1n1): ").strip()
-                            fs = input("Filesystem [ext4 / btrfs] [ext4]: ").strip() or "ext4"
-                            enc = input("Encryption [auto / luks / none] [auto]: ").strip() or "auto"
-                            parts += ["mode=format", f"dev={dev}", f"fs={fs}", f"role={role}", f"encrypt={enc}"]
-                        elif kind == "t":
-                            dev = input("Existing partition to attach without formatting (e.g. /dev/nvme1n1p1): ").strip()
-                            parts += ["mode=attach", f"dev={dev}", f"role={role}"]
-                        else:
-                            raw_devs = input("Whole disks separated by '+' (e.g. /dev/nvme1n1+/dev/nvme2n1): ").strip()
-                            raid = input("RAID profile [single / raid0 / raid1 / raid10] [raid1]: ").strip() or "raid1"
-                            enc = input("Encryption [auto / luks / none] [auto]: ").strip() or "auto"
-                            parts += ["mode=array", f"devs={raw_devs}", f"raid={raid}", f"role={role}", f"encrypt={enc}"]
-                        if role in ("shared", "compute"):
-                            cs = input("Use as default Compute storage? [y/N]: ").strip().lower()
-                            if cs in ("y", "yes"):
-                                parts.append("compute_storage=1")
-                        spec = ",".join(parts)
-                        try:
-                            parse_extra_volumes(list(args.extra_volume) + [spec], encrypt_root=bool(args.encrypt))
-                            args.extra_volume.append(spec)
-                        except ValueError as err:
-                            print("Invalid volume: " + str(err))
-            else:
-                args.disk = args.format_esp = args.format_root = args.format_swap = None
-                args.root = input("Mounted empty ext4 root (e.g. /mnt): ").strip()
-                args.esp = input("Mounted empty FAT32 ESP (e.g. /mnt/efi): ").strip()
-        elif choice == "2":
-            # off, then a passphrase, then a passphrase and TPM auto-unlock
-            # (that one only on request, and only with a TPM that is on:
-            # see tpm_advice)
-            tpm = tpm or tpm_advice()
-            if not args.encrypt:
-                args.encrypt = True
-                args.tpm = False
-            elif not args.tpm and tpm[0]:
-                args.tpm = True
-            else:
-                args.encrypt = args.tpm = False
-        elif choice == "3":
-            lvl = input("Packages' CPU level [auto / x86-64-v1 / x86-64-v2 / x86-64-v3 / x86-64-v4]: ").strip()
-            if lvl in ("auto", "x86-64", "x86-64-v1", "x86-64-v2", "x86-64-v3", "x86-64-v4"):
-                args.level = lvl
-            cm = input(f"Own builds' CPU (gcc -march: auto = this CPU, or a name) [{args.cpu}]: ").strip()
-            if cm == "auto" or valid_cpu(cm):
-                args.cpu = cm
-        elif choice == "4":
-            sub = input(f"[l] toggle language ({args.language}), [k] set keyboard layout ({args.keymap}) [l/k]: ").strip().lower() or "l"
-            if sub == "k":
-                km = input(f"Keyboard layout (e.g. us, dvorak, colemak, gb, de, fr, jp) [{args.keymap}]: ").strip()
-                if km and re.fullmatch(r"[A-Za-z0-9._-]+", km):
-                    args.keymap = km
-            else:
-                args.language = "zh_CN.UTF-8" if args.language == "en_US.UTF-8" else "en_US.UTF-8"
-                if args.language.startswith("zh"):
-                    features.add("cjk-fonts")
-        elif choice == "5":
-            hn = input(f"Hostname [{args.hostname}]: ").strip()
-            if hn:
-                if valid_hostname(hn):
-                    args.hostname = hn
-                else:
-                    print("Invalid hostname (use 1-63 letters, digits or hyphens).")
-            u = input(f"User name [{args.user}]: ").strip()
-            if u:
-                args.user = u
-            fn = input(f"Full name (optional) [{args.full_name}]: ").strip()
-            if fn or args.full_name:
-                args.full_name = fn
-            lk = input("Ask for password at boot? [Y/n]: ").strip().lower()
-            args.login_skip = lk == "n"
-        elif choice == "6":
-            args.no_ime = False
-            cur = effective_ime(args)
-            args.ime = "en" if cur == "off" else "zh" if cur == "en" else "off"
-            if args.ime == "zh":
-                features.add("cjk-fonts")
-        elif choice == "7":
-            print("\nOptional system modules:")
-            for idx, m in enumerate(all_features, 1):
-                mark = "x" if m in features else " "
-                print(f"  [{mark}] {idx:2d}. {m:<11s} {MODULES[m].get('description', '')}")
-            t = input("Toggle by number/name (comma-separated), or 'all' / 'none': ").strip().lower()
-            if t in ("none", "minimal"):
-                features.clear()
-            elif t == "all":
-                features = set(all_features)
-            else:
-                for tok in parse_csv_items(t):
-                    name = all_features[int(tok) - 1] if tok.isdigit() and 1 <= int(tok) <= len(all_features) else tok
-                    if name in all_features:
-                        if name in features:
-                            features.remove(name)
-                        else:
-                            features.add(name)
-            args.features = ",".join(sorted(features))
-        elif choice == "8":
-            print("\nAvailable container & host app presets:")
-            for idx, c in enumerate(all_containers, 1):
-                mark = "x" if c in containers else " "
-                print(f"  [{mark}] {idx:2d}. {c}")
-            t = input("Toggle by number/name (comma-separated), or 'all' / 'none': ").strip().lower()
-            if t == "none":
-                containers.clear()
-            elif t == "all":
-                containers = set(all_containers)
-            else:
-                for tok in parse_csv_items(t):
-                    name = all_containers[int(tok) - 1] if tok.isdigit() and 1 <= int(tok) <= len(all_containers) else tok
-                    if name in all_containers:
-                        if name in containers:
-                            containers.remove(name)
-                        else:
-                            containers.add(name)
-            args.containers = ",".join(sorted(containers))
-        elif choice == "9":
-            print("Available machine profiles: " + ", ".join(name for name, _ in machine_profiles()))
-            m = input("Machine profile [generic]: ").strip() or "generic"
-            args.machine = "" if m == "generic" else m
-        elif choice == "10":
-            tz = input(f"Timezone ('auto' for network GeoIP, or Region/City e.g. Asia/Shanghai, America/New_York, UTC) [{args.timezone}]: ").strip()
-            if tz:
-                args.timezone = tz
-            nt = input(f"Enable NTP network clock sync? [{'Y/n' if not args.no_ntp else 'y/N'}]: ").strip().lower()
-            if nt in ("y", "yes"):
-                args.no_ntp = False
-            elif nt in ("n", "no"):
-                args.no_ntp = True
-            cn = input(f"Copy live Wi-Fi / NetworkManager profiles to installed system? [{'Y/n' if args.copy_network else 'y/N'}]: ").strip().lower()
-            if cn in ("y", "yes"):
-                args.copy_network = True
-            elif cn in ("n", "no"):
-                args.copy_network = False
-        elif choice == "11":
-            rp = input(f"Git repository for LOCachy source updates ('off' disables) [{repo}]: ").strip()
-            if rp and rp != "off" and not valid_repo_url(rp):
-                print("Not an https://, ssh:// or git@ URL.")
-            elif rp:
-                args.update_repo = rp
-            br = input(f"Branch to follow [{branch}]: ").strip()
-            if br and not valid_branch(br):
-                print("Invalid branch name.")
-            elif br:
-                args.update_branch = br
-            rp = input(f"Git repository for the app presets ('off' disables) [{apps_repo}]: ").strip()
-            if rp and rp != "off" and not valid_repo_url(rp):
-                print("Not an https://, ssh:// or git@ URL.")
-            elif rp:
-                args.apps_repo = rp
-            br = input(f"Its branch to follow [{apps_branch}]: ").strip()
-            if br and not valid_branch(br):
-                print("Invalid branch name.")
-            elif br:
-                args.apps_branch = br
-        elif choice == "12":
-            on = repo_sections(args.repos)
-            t = input(f"Toggle sections (comma-separated: {', '.join(REPO_SECTIONS)}; Enter keeps) [{','.join(on)}]: ").strip().lower()
-            for tok in parse_csv_items(t):
-                if tok in REPO_SECTIONS:
-                    on = [x for x in on if x != tok] if tok in on else on + [tok]
-            args.repos = ",".join(x for x in REPO_SECTIONS if x in on)
-            rk = input(f"Rank the mirrors before building? [{'Y/n' if not args.no_rank_mirrors else 'y/N'}]: ").strip().lower()
-            if rk in ("y", "yes"):
-                args.no_rank_mirrors = False
-            elif rk in ("n", "no"):
-                args.no_rank_mirrors = True
-        elif choice == "i":
-            args.features = ",".join(sorted(features))
-            args.containers = ",".join(sorted(containers))
-            return True
-
 
 def make_parser():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2455,8 +2058,6 @@ def make_parser():
     parser.add_argument("--hibernate-after", type=int, help="seconds asleep with the lid closed before hibernation (on mains power too)")
     parser.add_argument("--features", default="",
                         help="comma-separated optional modules (" + ",".join(MODULES.keys()) + ")")
-    parser.add_argument("--minimal", action="store_true",
-                        help="start the wizard with no optional modules or containers preselected")
     parser.add_argument("--containers", default="", help="comma-separated container presets to add (foot,code,edge,firefox,...)")
     parser.add_argument("--machine", default="", help="hardware profile from machines/ (e.g. x230-agan; default: generic PC)")
     parser.add_argument("--update-repo", default="",
@@ -2494,7 +2095,6 @@ def make_parser():
     parser.add_argument("--winmaint-gib", type=int, default=WINMAINT_DEFAULT_GIB,
                         help="Windows C: size in GiB with --winmaint-disk (%d..%d, default %d)"
                              % (WINMAINT_MIN_GIB, WINMAINT_MAX_GIB, WINMAINT_DEFAULT_GIB))
-    parser.add_argument("--wizard", action="store_true", help="run the interactive configuration wizard")
     parser.add_argument("--yes", action="store_true", help="confirm the explicitly supplied empty target mounts")
     parser.add_argument("--check", action="store_true", help="validate and show targets without writing")
     parser.add_argument("--preflight", action="store_true",
@@ -2520,10 +2120,10 @@ def main():
     parser = make_parser()
     args = parser.parse_args()
     if args.describe_json:
-        print(json.dumps(describe(parser), indent=1))
+        lsys.print_json(describe(parser), indent=1, sort_keys=False)
         return 0
     if args.resume_info or args.resume_status:
-        print(json.dumps(public_resume_record(), indent=1) if public_resume_record() else "null")
+        lsys.print_json(public_resume_record(), indent=1, sort_keys=False)
         return 0
     if args.ui or args.refresh_live:
         # Older media forward these flags after fetching this backend. Enter
@@ -2578,12 +2178,10 @@ def run_installation(parser, args, lock_fd):
         stored = parser.parse_args(record["argv"])
         args = parser.parse_args(record["argv"] + [a for a in sys.argv[1:] if a != "--resume"])
         args.resume, args.install_id = not before_target, record["install_id"]
-        # A resume is a continuation, not a second configuration pass. In
-        # particular, --wizard must not be able to replace the target after
-        # the resume checks have run (the old path allowed exactly that).
+        # A resume is a continuation, not a second configuration pass.
         target_options = ("root", "esp", "disk", "format_root", "format_esp", "format_swap", "swap_gib",
                           "encrypt", "tpm", "secure_boot", "secure_boot_microsoft",
-                          "extra_volume", "winmaint_disk", "winmaint_gib", "wizard")
+                          "extra_volume", "winmaint_disk", "winmaint_gib")
         if any(getattr(args, key) != getattr(stored, key) for key in target_options):
             parser.error("A continued installation cannot change its target or storage configuration")
         if not before_target:
@@ -2601,12 +2199,8 @@ def run_installation(parser, args, lock_fd):
         args.copy_network = bool(live_nm_connections())
     if os.geteuid() != 0:
         parser.error("Run from the live installer as root")
-    if (args.wizard or (not args.root and not args.esp and not args.disk and not args.format_root)) and not args.private:
-        if not interactive_wizard(args):
-            print("Nothing changed.")
-            return 0
     if not args.root and not args.disk and not args.format_root:
-        parser.error("Specify --root and --esp, --disk, --format-root/--format-esp, or --wizard")
+        parser.error("Specify --root and --esp, --disk, or --format-root/--format-esp (or run installer for interactive setup)")
     if not args.disk and not args.format_root and not (args.root and args.esp):
         parser.error("--root and --esp go together")
     if not args.disk and bool(args.format_root) != bool(args.format_esp):
@@ -2665,7 +2259,8 @@ def run_installation(parser, args, lock_fd):
                 status = 1
             if status:
                 if not args.resume:
-                    write_resume_record(args.install_id, args.root or "", safe_arguments(args), args, phase="preflight")
+                    write_resume_record(args.install_id, args.root or "", installation_argv(args, phase="preflight"), args,
+                                        phase="preflight")
                 print("Continue with: locachy-install --resume", flush=True)
                 return status
             if args.preflight:
@@ -2687,7 +2282,8 @@ def run_installation(parser, args, lock_fd):
                 return 0
             # A crash anywhere in formatting must never leave a preflight
             # record that a later c could mistake for permission to do it again.
-            write_resume_record(args.install_id, args.root or "", safe_arguments(args), args, phase="partitioning")
+            write_resume_record(args.install_id, args.root or "", installation_argv(args, phase="partitioning"), args,
+                                phase="partitioning")
             prepare_partitions(args, passphrase)
             args.yes = True
             # Keep the partitioning record until the mounts are verified and
@@ -2710,54 +2306,14 @@ def run_installation(parser, args, lock_fd):
                 print("Nothing changed.")
                 return 0
             args.install_id = args.install_id or uuid.uuid4().hex
-            fwd = []
-            for k, v in (("--root", str(root)), ("--esp", str(esp)), ("--level", args.level),
-                         ("--cpu", args.cpu), ("--repos", args.repos),
-                         ("--language", args.language), ("--ime", effective_ime(args)), ("--user", args.user),
-                         ("--full-name", args.full_name), ("--hostname", args.hostname), ("--keymap", args.keymap),
-                         ("--timezone", args.timezone),
-                         ("--features", args.features), ("--containers", args.containers),
-                         ("--machine", args.machine), ("--update-repo", args.update_repo),
-                         ("--update-branch", args.update_branch), ("--apps-repo", args.apps_repo),
-                         ("--apps-branch", args.apps_branch)):
-                if v:
-                    fwd += [k, v]
-            fwd.append("--copy-network" if args.copy_network else "--no-copy-network")
-            if args.no_ntp:
-                fwd.append("--no-ntp")
-            if args.no_rank_mirrors:
-                fwd.append("--no-rank-mirrors")
-            if args.no_ime:
-                fwd.append("--no-ime")
-            if args.login_skip:
-                fwd.append("--login-skip")
-            if args.encrypt:
-                fwd.append("--encrypt")
-            if args.tpm:
-                fwd.append("--tpm")
-            if args.secure_boot:
-                fwd.append("--secure-boot")
-            if args.secure_boot_microsoft:
-                fwd.append("--secure-boot-microsoft")
-            if args.hibernate_after is not None:
-                fwd += ["--hibernate-after", str(args.hibernate_after)]
-            if args.work_dir:
-                fwd += ["--work-dir", args.work_dir]
-            if args.cache_dir:
-                fwd += ["--cache-dir", args.cache_dir]
-            for spec in getattr(args, "extra_volume", None) or []:
-                fwd += ["--extra-volume", spec]
-            if args.winmaint_disk:
-                fwd += ["--winmaint-disk", args.winmaint_disk, "--winmaint-gib", str(args.winmaint_gib)]
+            fwd = installation_argv(args, phase="target", root=root, esp=esp)
             if not args.resume:
                 INSTALL_STATE.write_text(root / ".locachy-installer/install-id", args.install_id + "\n")
             active = write_resume_record(args.install_id, root, fwd, args, mounts=identities)
             use_resume_catalog(active)
-            secrets = []
-            if args.luks_passphrase_file:
-                secrets += ["--luks-passphrase-file", args.luks_passphrase_file]
-            if args.password_file:
-                secrets += ["--password-file", args.password_file]
+            secrets = [part for option, value in (("--luks-passphrase-file", args.luks_passphrase_file),
+                                                  ("--password-file", args.password_file))
+                       if value for part in (option, value)]
             done = run(["unshare", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", "--mount-proc",
                         "--cgroup", sys.executable, os.path.realpath(__file__)] + fwd + secrets +
                         ["--install-id", args.install_id, "--resume", "--private", "--yes"], check=False,

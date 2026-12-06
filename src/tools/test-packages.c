@@ -66,6 +66,13 @@ static int typed_key_get(void);
 #undef main
 #undef key_get
 #undef key_poll_timeout
+/* Drive the production shell and modal loops through the same PTY script. */
+#define key_poll_timeout typed_key_poll_timeout
+#define key_get typed_key_get
+#include "../base/ui-app.c"
+#include "../base/ui-form.c"
+#undef key_get
+#undef key_poll_timeout
 #include "clipboard.h"
 #include "tty-backend.h"
 
@@ -196,10 +203,54 @@ int jobs_mine(struct jobs_row *rows, int max)
     return n;
 }
 
+unsigned jobs_state_flags(const char *state)
+{
+    if (!state) return 0;
+    if (!strcmp(state, "queued")) return JOBS_STATE_QUEUED;
+    if (!strcmp(state, "running")) return JOBS_STATE_RUNNING;
+    if (!strcmp(state, "stopping")) return JOBS_STATE_STOPPING;
+    if (!strcmp(state, "done")) return JOBS_STATE_TERMINAL | JOBS_STATE_DONE;
+    if (!strcmp(state, "failed")) return JOBS_STATE_TERMINAL | JOBS_STATE_FAILED;
+    if (!strcmp(state, "cancelled")) return JOBS_STATE_TERMINAL | JOBS_STATE_CANCELLED;
+    if (!strcmp(state, "keys")) return JOBS_STATE_TERMINAL | JOBS_STATE_KEYS;
+    return 0;
+}
+
 int jobs_ended(const struct jobs_row *row)
 {
-    return strcmp(row->state, "running") != 0 && strcmp(row->state, "queued") != 0;
+    return (jobs_state_flags(row->state) & JOBS_STATE_TERMINAL) != 0;
 }
+
+int jobs_watch_step(struct jobs_watch *watch, double now, unsigned attach_policy, struct jobs_watch_event *event)
+{
+    event->kind = JOBS_WATCH_IDLE;
+    if (now < watch->next) return 0;
+    watch->next = now + watch->interval;
+    if (watch->id > 0) {
+        char why[256];
+        if (jobs_status(watch->id, &event->row, why, sizeof why) < 0) return -1;
+        event->kind = jobs_ended(&event->row) ? JOBS_WATCH_END : JOBS_WATCH_ACTIVE;
+        if (event->kind == JOBS_WATCH_END) watch->id = 0;
+        return 1;
+    }
+    static struct jobs_row rows[JOBS_ROWS_MAX];
+    int n = jobs_mine(rows, JOBS_ROWS_MAX);
+    if (n < 0) return -1;
+    const struct jobs_row *best = NULL;
+    for (int i = 0; i < n; i++) {
+        if (jobs_ended(&rows[i])) continue;
+        if (attach_policy & JOBS_WATCH_NEWEST) best = &rows[i];
+        else if (rows[i].position == 0) { best = &rows[i]; break; }
+        else if (!best) best = &rows[i];
+    }
+    if (!best && (attach_policy & JOBS_WATCH_LAST_ENDED) && n > 0) best = &rows[n - 1];
+    if (!best) return 0;
+    event->row = *best;
+    event->kind = JOBS_WATCH_ATTACH;
+    if (!jobs_ended(best)) watch->id = best->id;
+    return 1;
+}
+
 void jobs_log_path(int id, char *out, size_t size) { snprintf(out, size, "%s/jobs/%d.log", dir, id); }
 const char *jobs_state_label(const char *state) { return state; }
 
@@ -627,7 +678,8 @@ static void run(const char *what, const int *keys)
     details_name[0] = '\0';
     /* As a new run of the program: what it knows of the last job, from its files. */
     nwanted = 0;
-    job = 0;
+    job = job_watch.id = 0;
+    job_watch.next = 0;
     job_kind[0] = job_log[0] = '\0';
     job_argv[0] = NULL;
     job_result = -1;
@@ -705,6 +757,16 @@ int main(int argc, char **argv)
     mkdir(D("home/Projects"), 0755);
     mkdir(D("home/Downloads"), 0755);
     mkdir(D("jobs"), 0755);
+    put("jobs/progress.log", "old progress\rnew progress\r\nfinal partial");
+    assert(ui_log_init(&job_output, &(struct ui_log_spec){
+        .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE | UI_LOG_KEEP_RAW_COPY,
+    }, NULL) == 0);
+    snprintf(job_log, sizeof job_log, "%s", D("jobs/progress.log"));
+    assert(refresh_log() == 1 && refresh_log() == 0);
+    assert(!strcmp(ui_log_text(&job_output, 1), "new progress\nfinal partial"));
+    ui_log_dispose(&job_output);
+    job_log[0] = '\0';
+    unlink(D("jobs/progress.log"));
     /* The library's terminal backend on the test's terminal (never the one
      * the test runs in, never a window); its interface in English. */
     assert(setenv("LOCACHY_BACKEND", "tty", 1) == 0 && setenv("LOCACHY_LANG", "en", 1) == 0);
@@ -995,7 +1057,7 @@ int main(int argc, char **argv)
     run("containers: Ctrl+Q in a form quits", (const int[]){ '\t', '\n', KEY('q' & 0x1F, KEYS_CTRL), END });
     unlink(D("calls"));
     run("containers: edge, its form (looked up), back: the list",
-        (const int[]){ '\t', '\n', SNAP, END });
+        (const int[]){ '\t', '\n', SNAP, 27, END });
     assert(snapped("Container edge") && snapped("microsoft-edge-stable-bin") && snapped("AUR 155.0.4283.62-1"));
     assert(snapped("yes (locachy-net)") && snapped("fixed once made"));
     assert(has("calls", "pkg info microsoft-edge-stable-bin\n"));
@@ -1047,13 +1109,13 @@ int main(int argc, char **argv)
 
     run("new: from the edge preset, saved as it is: there is an edge already",
         (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                       K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, END });
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, END });
     assert(snapped("There is a container edge already") && has("conf/edge.conf", "network=\"1\""));
 
     unlink(D("calls"));
     run("new: from the edge preset, named edge2, sl as an extra, saved and built",
         (const int[]){ '\t', 'n', '\n', '\n', K_DOWN, '\n', '2', '\n', K_DOWN, K_DOWN, '\n', 's', 'l', '\n',
-                       SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_RIGHT, '\n', WAIT, WAIT,
+                       SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', WAIT, WAIT,
                        END });
     assert(snapped("A new container: edge2") && snapped("extra-x86-64-v2 5.05-6.1"));
     assert(has("calls", "pkg info microsoft-edge-stable-bin sl\n") && has("calls", "app build edge2\n"));
@@ -1076,7 +1138,7 @@ int main(int argc, char **argv)
     run("edge2: its command chosen (with its arguments), more arguments, no network, the cameras, a directory; "
         "Downloads refused",
         (const int[]){ '\t', K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, '\n', '\n', K_DOWN, '\n', ' ', '-', 'x', '\n',
-                       K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', SNAP, K_DOWN, K_DOWN, '\n', END });
+                       K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', K_DOWN, '\n', SNAP, K_DOWN, K_DOWN, K_DOWN, '\n', END });
     assert(has("calls", "pkg commands edge2\n"));
     assert(snapped("which every container has already") && snapped("in its build"));
     assert(has("conf/edge2.conf", "command=\"/usr/bin/microsoft-edge-stable\""));
@@ -1086,7 +1148,7 @@ int main(int argc, char **argv)
     assert(has("conf/edge2.conf", script_text));
 
     run("edge2: its directory removed", (const int[]){ '\t', K_DOWN, '\n', K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                                                       K_DOWN, K_DOWN, K_DEL, K_DOWN, K_DOWN, '\n', END });
+                                                       K_DOWN, K_DOWN, K_DEL, K_DOWN, K_DOWN, K_DOWN, '\n', END });
     assert(has("conf/edge2.conf", "directories=\"\""));
     /* Built, with nothing in its upper's pacman database. */
     assert(on_screen("Details: edge2") && on_screen("Its build installed nothing: all its packages are the host's"));
@@ -1129,7 +1191,7 @@ int main(int argc, char **argv)
         { "[Space: mark]", BTN_LEFT, 1, 0 },
         { "[a: apply the marked]", BTN_LEFT, 1, 0 },
         { NULL, 0, 0, 0 },
-        { "[Y: yes]", BTN_LEFT, 1, 0 },
+        { "Y: yes", BTN_LEFT, 1, 0 },
     };
     clicks = applying;
     run("pointer: a row, the mark and apply buttons, yes by its button (a motion is no answer)",
@@ -1140,7 +1202,7 @@ int main(int argc, char **argv)
         { " Containers ", BTN_LEFT, 1, 0 },
         { "edge   ", BTN_LEFT, 2, 0 },
         { "Arguments", BTN_LEFT, 2, 0 },
-        { "[ Save ]", BTN_LEFT, 1, 0 },
+        { "[ Save ]", BTN_LEFT, 2, 0 },
     };
     clicks = editing;
     run("pointer: a tab, a double click opens the form, another edits a line, Save by its button",
@@ -1323,8 +1385,8 @@ int main(int argc, char **argv)
     struct click access[] = {
         { "foot       ", BTN_LEFT, 2, 0 },
         { "chatgpt       ", BTN_LEFT, 2, 0 },
-        { "[ Save ]", BTN_LEFT, 1, 0 },
-        { "[ Save and install ]", BTN_LEFT, 1, 0 },
+        { "[ Save ]", BTN_LEFT, 2, 0 },
+        { "[ Save and install ]", BTN_LEFT, 2, 0 },
         { "Access", BTN_LEFT, 2, 0 },
         { "Preset", BTN_LEFT, 2, 0 },
         { "(blank)", BTN_LEFT, 2, 0 },
@@ -1457,7 +1519,7 @@ int main(int argc, char **argv)
     struct click onion_edit[] = {
         { "onion   ", BTN_LEFT, 2, 0 },
         { "Arguments", BTN_LEFT, 2, 0 },
-        { "[ Save ]", BTN_LEFT, 1, 0 },
+        { "[ Save ]", BTN_LEFT, 2, 0 },
     };
     clicks = onion_edit;
     run("its own Tor granted already: an ordinary edit saves without asking again",
@@ -1469,7 +1531,7 @@ int main(int argc, char **argv)
     run("the Tor port row: 9050 refused, 9152 saved",
         (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n',
                        KEY('a' & 0x1F, KEYS_CTRL), '9', '0', '5', '0', '\n', SNAP, '\n', KEY('a' & 0x1F, KEYS_CTRL),
-                       '9', '1', '5', '2', '\n', SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+                       '9', '1', '5', '2', '\n', SNAP, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
     assert(snap_has(0, "9050 is not a port for its own Tor: 1-65535, never full-system Tor's 9050."));
     assert(snap_has(1, "9152") && !snapped("Allow onion") && has("conf/onion.conf", "\nown_tor_port=\"9152\"\n"));
     assert(own_tor_supported(D("conf/onion.conf")));
@@ -1478,21 +1540,21 @@ int main(int argc, char **argv)
      * without tor). Taking a grant back or Tor alone asks nothing; its own
      * Tor again asks, and refused keeps what was saved. Its form lines: Name,
      * Package, Extras, Command, Arguments, Network, Tor, (Tor port, with its
-     * own Tor), Camera, Directories, Access, Always, buttons. */
+     * own Tor), Camera, Directories, Access, Always, Save, Save and build, Cancel. */
     run("the Tor row: its own Tor taken back saves without asking",
         (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
     assert(snap_has(0, "Enter: switch; with Tor, it reaches the network only through Tor") && !snapped("Allow onion"));
     assert(has("conf/onion.conf", "\ntor=\"0\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
     assert(!own_tor_supported(D("conf/onion.conf")));
     run("the Tor row: its own Tor asked for again, refused: what was saved stays",
         (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, 'n', 27, END });
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP, 'n', 27, END });
     assert(snap_has(0, "full-system Tor, or its own Tor") && snap_has(1, "Allow onion to run its own Tor?"));
     assert(has("conf/onion.conf", "\ntor=\"0\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
     run("the Tor row: full-system Tor only saves without asking",
         (const int[]){ '\t', CLICK(0), K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', SNAP,
-                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
+                       K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n', END });
     assert(snap_has(0, "Enter: switch; it does not start while full-system Tor is off") && !snapped("Allow onion"));
     assert(has("conf/onion.conf", "\ntor=\"1\"\n") && has("conf/onion.conf", "\nown_tor=\"0\"\n"));
     run("the Tor row is offered only with the network",
@@ -1504,15 +1566,13 @@ int main(int argc, char **argv)
 
     /* A Save over a change another writer made since the form was opened is
      * refused and that change kept; a Save while locachy-app holds the
-     * container's control.lock is told so; and an unchanged one is saved. Save
-     * is the first button, Cancel the third (K_RIGHT twice). */
+     * container's control.lock is told so; and an unchanged one is saved. */
     static const char racer[] = "package=\"sl\"\ncommand=\"/usr/bin/sl\"\nnetwork=\"0\"\n";
     put("conf/racer.conf", racer);
     mkdir(D("run"), 0700);
     mkdir(D("run/racer"), 0700);
     script = (const int[]){ TOUCH, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n',
-                            K_RIGHT, K_RIGHT, '\n', END };
+                            '\n', K_DOWN, K_DOWN, '\n', END };
     step = 0;
     edit_container_with("racer", NULL);
     assert(notice_error && strstr(notice, "changed since this form was opened") &&
@@ -1522,18 +1582,16 @@ int main(int argc, char **argv)
     put("conf/racer.conf", racer);
     int busy = open(D("run/racer/control.lock"), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     assert(busy >= 0 && flock(busy, LOCK_EX) == 0);
-    script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n',
-                            K_RIGHT, K_RIGHT, '\n', END };
+    script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
+                            '\n', K_DOWN, K_DOWN, '\n', END };
     step = 0;
     edit_container_with("racer", NULL);
     assert(notice_error && strstr(notice, "is being started or built") && has("conf/racer.conf", racer));
     assert(flock(busy, LOCK_UN) == 0 && close(busy) == 0);
     puts("PASS a Save while the container's control.lock is held: told so, nothing written");
 
-    script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
-                            K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, '\n',
-                            END };
+    script = (const int[]){ K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN, K_DOWN,
+                            '\n', END };
     step = 0;
     edit_container_with("racer", NULL);
     assert(!notice_error && strstr(notice, "racer saved") && has("conf/racer.conf", "package=\"sl\""));

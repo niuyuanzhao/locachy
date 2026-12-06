@@ -19,10 +19,8 @@ static struct spwd *fixture_getspnam(const char *name);
 #define getspnam fixture_getspnam
 #define screen_open test_screen_open
 #define screen_extended test_screen_extended
-#define screen_is_extended test_screen_is_extended
-#define screen_output_count test_screen_output_count
 #define screen_output_current test_screen_output_current
-#define screen_output_select test_screen_output_select
+#define screen_draw_outputs test_screen_draw_outputs
 #define screen_cols test_screen_cols
 #define screen_rows test_screen_rows
 #define screen_pixels test_screen_pixels
@@ -70,10 +68,11 @@ static void set_devices(void)
 static char grid[ROWS][COLS + 1];
 int screen_open(const char *font) { (void)font; return 1; }
 int screen_extended(int on) { (void)on; return 0; }
-int screen_is_extended(void) { return 0; }
-int screen_output_count(void) { return 1; }
 int screen_output_current(void) { return 0; }
-int screen_output_select(int index) { (void)index; return 0; }
+void screen_draw_outputs(int output, void (*paint)(int, int, void *), void *arg)
+{
+    paint(output, 1, arg);
+}
 int keys_open(void) { return 1; }
 int screen_cols(void) { return COLS; }
 int screen_rows(void) { return ROWS; }
@@ -109,7 +108,7 @@ static double t0, step_since;
 int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
 {
     (void)timeout_ms;
-    if (now_ms() - t0 > 10000) {
+    if (base_monotonic_ms() - t0 > 10000) {
         fprintf(stderr, "stuck at step %d; the screen:\n", step_at);
         for (int r = 0; r < ROWS; r++) fprintf(stderr, "%s\n", grid[r]);
         abort();
@@ -118,17 +117,17 @@ int key_poll_many(struct pollfd *extra, size_t count, int timeout_ms)
     if (count == 0) usleep(20000);
     for (size_t i = 0; i < count; i++) extra[i].revents = 0;
     if (script[step_at].keys == NULL || (key_at == 0 && (!shown(script[step_at].when) ||
-        now_ms() - step_since < script[step_at].after_ms))) return 0;
+        base_monotonic_ms() - step_since < script[step_at].after_ms))) return 0;
     if (key_at == 0 && script[step_at].then) script[step_at].then();
     if (script[step_at].keys[0] == '\0') {
         step_at++;
-        step_since = now_ms();
+        step_since = base_monotonic_ms();
         return 0;
     }
     int key = (unsigned char)script[step_at].keys[key_at++];
     if (script[step_at].keys[key_at] == '\0') {
         step_at++;
-        step_since = now_ms();
+        step_since = base_monotonic_ms();
         key_at = 0;
     }
     return key;
@@ -162,7 +161,7 @@ static void unlock_account(void)
     char path[2 * PATH_MAX];
     snprintf(path, sizeof path, "%s/locked", dir);
     assert(unlink(path) == 0);
-    unlocked_at = now_ms();
+    unlocked_at = base_monotonic_ms();
 }
 
 static int lines_in(const char *name)
@@ -224,13 +223,14 @@ static void run(void)
     setting = 0;
     submitted = 0;
     status_line[0] = '\0';
-    forget_typed();
+    ui_edit_wipe(&password);
     set_devices();
     step_at = key_at = 0;
-    t0 = step_since = now_ms();
+    t0 = step_since = base_monotonic_ms();
     assert(lock_main() == 0);
     for (int i = 0; i < NWAYS; i++) assert(ways[i].a.pid == 0);
-    assert(ntyped == 0);
+    assert(password.caret == 0 && !memcmp(typed, (char[sizeof typed]){0}, sizeof typed));
+    assert(!memcmp(pending_pw, (char[sizeof pending_pw]){0}, sizeof pending_pw));
 }
 
 int main(int argc, char **argv)
@@ -377,7 +377,7 @@ int main(int argc, char **argv)
     script[2].keys = NULL;
     run();
     script[0].then = NULL;
-    assert(lines_in("runs") == runs + 2 && now_ms() - unlocked_at > 1000);
+    assert(lines_in("runs") == runs + 2 && base_monotonic_ms() - unlocked_at > 1000);
     puts("PASS a locked account: its module's words shown, tried again after 2 s; then the password unlocks");
 
     /* No usable password: one is set first (passwd), then it unlocks. */

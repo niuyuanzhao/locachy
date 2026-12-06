@@ -30,33 +30,27 @@ trap 'rm -rf "$b"' EXIT
 # libinput, and Wayland (the clipboard's protocol; libwayland and libxkbcommon
 # are on the medium for it and for keytable). No input method here.
 . "$src/tools/base-library.sh"
-base_features freetype networkmanager libinput gio wayland
+base_features freetype networkmanager libinput gio jsonc wayland
 base_build "$b" gcc -O2 -march=x86-64 -mtune=generic -Wall -Wextra $werror -D_GNU_SOURCE \
     -I"$src/base/include" -I"$src/base"
-cc="gcc -O2 -march=x86-64 -mtune=generic $BASE_SEC $BASE_LTO -Wall -Wextra $werror -D_GNU_SOURCE
-    -I$src/base/include -I$src/base -I$b/proto $BASE_CFLAGS"
-lib="$BASE_LINK $b/liblocachy.a $BASE_LIBS"
+base_program_flags "$b"
+cc="gcc -O2 -march=x86-64 -mtune=generic -Wall -Wextra $werror -D_GNU_SOURCE $BASE_PROGRAM_CFLAGS"
+lib=$BASE_PROGRAM_LIBS
 # The base features they have, as make.sh's direct programs.
 live_hooks="$HOOK_THEME $HOOK_RAW $HOOK_BAR"
-mkdir -p "$root/usr/local/bin" "$root/usr/local/lib/locachy" "$root/usr/local/share/locachy/terminus"
-$cc $(pkg-config --cflags json-c) -o "$root/usr/local/bin/installer" "$src/progs/installer.c" \
-    $live_hooks $lib $(pkg-config --libs json-c)
+mkdir -p "$root/usr/local/bin" "$root/usr/local/lib/locachy"
+$cc -o "$root/usr/local/bin/installer" "$src/progs/installer.c" \
+    $live_hooks $lib
 $cc -o "$root/usr/local/bin/term" "$src/progs/term.c" $live_hooks $lib
-$cc $(pkg-config --cflags json-c) -o "$root/usr/local/bin/rescue" "$src/progs/rescue.c" \
-    $live_hooks $lib $(pkg-config --libs json-c)
+$cc -o "$root/usr/local/bin/rescue" "$src/progs/rescue.c" \
+    $live_hooks $lib
 $cc $(pkg-config --cflags xkbcommon) -o "$root/usr/local/lib/locachy/keytable" "$src/progs/keytable.c" \
     $lib $(pkg-config --libs xkbcommon)
 $cc -o "$root/usr/local/lib/locachy/clipboard" "$src/progs/clipboard.c" $lib
 
-gzip -dc /usr/share/kbd/consolefonts/ter-u16b.psf.gz >"$root/usr/local/share/locachy/font.psf"
+base_fonts "$root"
 # Han text's Noto CJK variant, as on an installed system (make.sh, tools/FONTS.md).
 install -D -m 644 "$src/link/64-locachy-cjk-prefer.conf" "$root/etc/fonts/conf.d/64-locachy-cjk-prefer.conf"
-for size in 12 14 16 18 20 22 24 28 32; do
-    for style in n b; do
-        f=/usr/share/kbd/consolefonts/ter-u$size$style.psf.gz
-        [ ! -e "$f" ] || gzip -dc "$f" >"$root/usr/local/share/locachy/terminus/ter-u$size$style.psf"
-    done
-done
 
 # The translations, and their locales: the interface's language is chosen
 # by LC_MESSAGES (base/i18n.c), which needs the locale generated. Each is a
@@ -66,9 +60,6 @@ done
 # directory stays. The live system's glibc is this host's (the same
 # packages): its format.
 mkdir -p "$root/usr/lib/locale"
-localedef -i en_US -f UTF-8 "$root/usr/lib/locale/en_US.utf8"
-for lang in $(cat "$src/po/LINGUAS"); do
-    install -d "$root/usr/local/share/locale/$lang/LC_MESSAGES"
-    msgfmt --check -o "$root/usr/local/share/locale/$lang/LC_MESSAGES/locachy.mo" "$src/po/$lang.po"
-    localedef -i "$lang" -f UTF-8 "$root/usr/lib/locale/$lang.utf8"
-done
+live_locale() { localedef -i "$1" -f UTF-8 "$root/usr/lib/locale/$1.utf8"; }
+live_locale en_US
+base_translations "$root" live_locale

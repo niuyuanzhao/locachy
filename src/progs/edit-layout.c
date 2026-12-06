@@ -1,4 +1,3 @@
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -171,42 +170,6 @@ int edit_layout_toggle(struct edit_layout *layout, int view)
     if (!s) return 0;
     s->vertical = !s->vertical;
     return 1;
-}
-
-static void neighbor(const struct edit_split *s, const struct edit_layout *layout, int view,
-                     struct edit_rect area, struct edit_rect from, int dx, int dy,
-                     long long *distance, int *best)
-{
-    if (!s) return;
-    if (s->view >= 0) {
-        if (s->view == view) return;
-        struct edit_rect r;
-        if (!edit_layout_rect(layout, s->view, area, &r)) return;
-        int x = 2 * r.x + r.w, y = 2 * r.y + r.h;
-        int fx = 2 * from.x + from.w, fy = 2 * from.y + from.h;
-        if ((dx < 0 && r.x + r.w > from.x) || (dx > 0 && r.x < from.x + from.w) ||
-            (dy < 0 && r.y + r.h > from.y) || (dy > 0 && r.y < from.y + from.h)) return;
-        long long along = dx ? llabs((long long)x - fx) : llabs((long long)y - fy);
-        long long cross = dx ? llabs((long long)y - fy) : llabs((long long)x - fx);
-        int overlap = dx ? r.y < from.y + from.h && r.y + r.h > from.y :
-                           r.x < from.x + from.w && r.x + r.w > from.x;
-        long long score = (overlap ? 0 : 1000000000LL) + along * 10000 + cross;
-        if (score < *distance) { *distance = score; *best = s->view; }
-        return;
-    }
-    neighbor(s->first, layout, view, area, from, dx, dy, distance, best);
-    neighbor(s->second, layout, view, area, from, dx, dy, distance, best);
-}
-
-int edit_layout_neighbor(const struct edit_layout *layout, int view, struct edit_rect area, int dx, int dy)
-{
-    if ((!dx && !dy) || (dx && dy)) return -1;
-    struct edit_rect from;
-    if (!edit_layout_rect(layout, view, area, &from)) return -1;
-    int best = -1;
-    long long distance = LLONG_MAX;
-    neighbor(layout->root, layout, view, area, from, dx, dy, &distance, &best);
-    return best;
 }
 
 static int encode_split(const struct edit_split *s, char *buf, size_t size, size_t *at)

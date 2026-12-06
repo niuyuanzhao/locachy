@@ -44,8 +44,6 @@ static char control_path[256], locked_path[256], disks_path[256];
 #define poll fixture_poll
 #define main drives_main
 #include "../progs/drives.c"
-/* The mount table walk (base_mountinfo_each) and file reads drives.c makes
- * through the base library: compiled here so they read the fixtures too. */
 #include "../base/file-io.c"
 #undef main
 #undef fopen
@@ -119,6 +117,27 @@ static int fixture_fchown(int fd, uid_t uid, gid_t gid) { (void)fd; (void)uid; (
 static int fixture_unlinkat(int fd, const char *path, int flags) { (void)fd; (void)path; (void)flags; removals++; return 0; }
 static int fixture_poll(struct pollfd *p, nfds_t n, int ms) { (void)p; (void)n; (void)ms; stop = 1; return 0; }
 static void table(const char *text) { snprintf(mount_table, sizeof mount_table, "%s", text); }
+
+static void test_lock_watch(void)
+{
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/watch", scratch);
+    assert(mkdir(dir, 0700) == 0);
+    snprintf(locked_path, sizeof locked_path, "%s/watch/locked", scratch);
+    int fd = open_lock_watch(), due = 0;
+    assert(fd >= 0);
+    assert(rmdir(dir) == 0);
+    assert(base_inotify_drain(fd, 8, lock_watch_event, &due) > 0 && due == -1);
+    close(fd);
+    assert(open_lock_watch() < 0 && errno == ENOENT);
+    assert(mkdir(dir, 0700) == 0);
+    fd = open_lock_watch();
+    assert(fd >= 0 && mkdir(locked_path, 0700) == 0);
+    due = 0;
+    assert(base_inotify_drain(fd, 8, lock_watch_event, &due) > 0 && due == 1);
+    close(fd);
+    puts("PASS deleting the lock marker's directory invalidates the watch; rebuilding observes new marker events");
+}
 static void reset(void)
 {
     ndrives = stop = unmounts = removals = mounts = 0;
@@ -149,23 +168,30 @@ int main(int argc, char **argv)
     puts("PASS the eject control socket is root-only (0600 in a 0700 folder)");
 
     snprintf(path, sizeof path, "%s/Drives/Cloud", scratch);
-    assert(mounted(path));
-    assert(!mounted("/not/a/mount"));
+    assert(mounted(path, 0) == 1);
+    assert(mounted("/not/a/mount", 0) == 0);
+    snprintf(path, sizeof path, "%s/Drives/Cloud/child", scratch);
+    assert(mounted(path, 0) == 0);
     puts("PASS mount membership uses the exact mount table rather than probing remote directories");
 
     reset();
     snprintf(top, sizeof top, "/home/user/Drives");
     struct drive d = { .dev = "sdb1" };
     table("20 1 8:17 / /home/user/Drives/USB\\040drive rw - ext4 /dev/sdb1 rw\n");
-    assert(adopt_mount(&d) && !d.owned && strcmp(d.dir, "/home/user/Drives/USB drive") == 0);
-    assert(d.device == makedev(8, 17) && mounted_device(&d));
+    struct base_mounts *snapshot = base_mount_load(NULL);
+    assert(snapshot && adopt_mount(snapshot, &d) && !d.owned && strcmp(d.dir, "/home/user/Drives/USB drive") == 0);
+    assert(d.device == makedev(8, 17) && mounted_device(snapshot, &d));
+    base_mount_free(snapshot);
     puts("PASS an existing removable block mount is adopted without unmounting or renaming it");
 
     table("20 1 8:17 / /home/user/Drives/USB\\040drive rw - ext4 /dev/sdb1 rw\n"
           "21 20 0:77 / /home/user/Drives/USB\\040drive rw - fuse.rclone cloud: rw\n");
-    assert(!mounted_device(&d));
+    snapshot = base_mount_load(NULL);
+    assert(snapshot && !mounted_device(snapshot, &d));
+    assert(mounted(d.dir, 20) == 0 && mounted(d.dir, 21) == 1);
     d.dir[0] = '\0';
-    assert(!adopt_mount(&d));
+    assert(!adopt_mount(snapshot, &d));
+    base_mount_free(snapshot);
     puts("PASS an overmounted cloud path is not adopted as the hidden block mount");
 
     static const char *const unrelated[] = {
@@ -179,9 +205,19 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof unrelated / sizeof unrelated[0]; i++) {
         d.dir[0] = '\0';
         table(unrelated[i]);
-        assert(!adopt_mount(&d));
+        snapshot = base_mount_load(NULL);
+        assert(snapshot && !adopt_mount(snapshot, &d));
+        base_mount_free(snapshot);
     }
     puts("PASS cloud, wrong device identity, bind subtree and paths outside direct drive roots stay unrelated");
+
+    table("20 1 8:17 / /home/user/Drives/USB rw - fuseblk /dev/sdb1 rw\n"
+          "21 20 8:17 /sub /home/user/Drives/USB-bind rw - fuseblk /dev/sdb1 rw\n");
+    snapshot = base_mount_load(NULL);
+    assert(snapshot && adopt_mount(snapshot, &d) && !strcmp(d.dir, "/home/user/Drives/USB"));
+    assert(mounted_device(snapshot, &d) && mounted("/home/user/Drives/USB-bind", 0) == 1);
+    base_mount_free(snapshot);
+    puts("PASS a local fuseblk mount is adopted, and a same-device bind is still a distinct mount");
 
     reset();
     drives[0] = (struct drive){ .dev = "sdb1", .device = makedev(8, 17), .owned = 1 };
@@ -191,5 +227,6 @@ int main(int argc, char **argv)
     scan();
     assert(ndrives == 0 && unmounts == 0 && removals == 0);
     puts("PASS unplug cleanup does not unmount a replacement cloud filesystem");
+    test_lock_watch();
     return 0;
 }

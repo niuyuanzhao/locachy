@@ -24,11 +24,11 @@ int main(void)
     transfer_ms = 20;
     struct sending *s = calloc(1, sizeof *s);
     assert(s);
-    *s = (struct sending){ .fd = p[1], .blob = b, .until = now() + transfer_ms };
+    *s = (struct sending){ .fd = p[1], .blob = b, .until = base_monotonic_ms() + transfer_ms };
     sends = s;
     size_t received = 0;
     char buf[32768];
-    int64_t start = now();
+    int64_t start = base_monotonic_ms();
     while (received < size) {
         sweep();
         ssize_t n = read(p[0], buf, sizeof buf);
@@ -38,7 +38,7 @@ int main(void)
         } else assert(n < 0 && errno == EAGAIN);
         usleep(1000);
     }
-    assert(now() - start > transfer_ms);
+    assert(base_monotonic_ms() - start > transfer_ms);
     sweep();
     assert(sends == NULL);
     close(p[0]); munmap(data, size);
@@ -51,7 +51,7 @@ int main(void)
     assert(b->fd >= 0 && ftruncate(b->fd, (off_t)size) == 0);
     s = calloc(1, sizeof *s);
     assert(s);
-    *s = (struct sending){ .fd = p[1], .blob = b, .until = now() + transfer_ms };
+    *s = (struct sending){ .fd = p[1], .blob = b, .until = base_monotonic_ms() + transfer_ms };
     sends = s;
     sweep();
     usleep(50000);

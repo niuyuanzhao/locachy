@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <poll.h>
+#include <pty.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,13 +125,7 @@ static int utf_len, utf_need;
 /* Transient HUD toast for IME mode changes (disappears after ~0.8s) */
 static char toast_msg[64];
 static double toast_expire;
-static int toast_active;
 static int toast_col, toast_row, toast_w;
-
-static int clamp(int v, int lo, int hi)
-{
-    return v < lo ? lo : v > hi ? hi : v;
-}
 
 static uint32_t eff_fg(void)
 {
@@ -154,8 +149,8 @@ static void clear_span(int r, int c0, int c1)
     if (r < 0 || r >= rows) {
         return;
     }
-    c0 = clamp(c0, 0, cols);
-    c1 = clamp(c1, 0, cols);
+    c0 = base_clamp(c0, 0, cols);
+    c1 = base_clamp(c1, 0, cols);
     for (int c = c0; c < c1; c++) {
         grid[r * cols + c] = b;
     }
@@ -305,7 +300,7 @@ static void sgr(void)
         } else if (p == 39 || p == 49) {
             *target = p == 39 ? DEF_FG : DEF_BG;
         } else if ((p == 38 || p == 48) && i + 2 < nparam && param[i + 1] == 5) {
-            *target = INDEXED + clamp(param[i + 2], 0, 255);
+            *target = INDEXED + base_clamp(param[i + 2], 0, 255);
             i += 2;
         } else if ((p == 38 || p == 48) && i + 4 < nparam && param[i + 1] == 2) {
             *target = ((uint32_t)(param[i + 2] & 0xFF) << 16) | ((uint32_t)(param[i + 3] & 0xFF) << 8) |
@@ -365,12 +360,12 @@ static void resize(int pty)
     grid = ng; alt_grid = na; dirty = nd; soft = ns; alt_soft = nas;
     cols = ncols;
     rows = nrows;
-    cy = clamp(cy - shift, 0, rows - 1);
-    cx = clamp(cx, 0, cols - 1);
-    saved_cx = clamp(saved_cx, 0, cols - 1);
-    saved_cy = clamp(saved_cy, 0, rows - 1);
-    alt_cx = clamp(alt_cx, 0, cols - 1);
-    alt_cy = clamp(alt_cy, 0, rows - 1);
+    cy = base_clamp(cy - shift, 0, rows - 1);
+    cx = base_clamp(cx, 0, cols - 1);
+    saved_cx = base_clamp(saved_cx, 0, cols - 1);
+    saved_cy = base_clamp(saved_cy, 0, rows - 1);
+    alt_cx = base_clamp(alt_cx, 0, cols - 1);
+    alt_cy = base_clamp(alt_cy, 0, rows - 1);
     top = 0;
     bot = rows - 1;
     wrap = 0;
@@ -386,15 +381,16 @@ static void resize(int pty)
  * bracketed paste, the alternate screen. */
 static void dec_mode(int p, int on)
 {
-    if (p == 25) {
-        cursor_vis = on;
-    } else if (p == 7) {
-        autowrap = on;
-    } else if (p == 1000 || p == 1002 || p == 1003) {
-        if (on) mouse_tracking = p;
-        else if (mouse_tracking == p) mouse_tracking = 0;
-    } else if (p == 1006 || p == 2004) {
-        *(p == 1006 ? &mouse_sgr : &bracketed_paste) = on;
+    static const struct { int code; int *flag; } modes[] = {
+        { 7, &autowrap }, { 25, &cursor_vis }, { 1006, &mouse_sgr }, { 2004, &bracketed_paste },
+    };
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        if (p != modes[i].code) continue;
+        *modes[i].flag = on;
+        return;
+    }
+    if (p == 1000 || p == 1002 || p == 1003) {
+        if (on || mouse_tracking == p) mouse_tracking = on ? p : 0;
     } else if ((p == 1049 || p == 47 || p == 1047) && on != in_alt) {
         /* on: the main screen kept in alt_grid, the alternate one cleared; off: back */
         selection_clear();
@@ -413,9 +409,27 @@ static void dec_mode(int p, int on)
     }
 }
 
-static void csi(uint8_t c, int pty)
+static void cursor_save_restore(int save, int attrs)
 {
-    (void)pty;
+    if (save) {
+        saved_cx = cx; saved_cy = cy;
+        if (attrs) {
+            saved_fg = cur_fg; saved_bg = cur_bg;
+            saved_bold = bold; saved_rev = rev;
+        }
+    } else {
+        cx = base_clamp(saved_cx, 0, cols - 1);
+        cy = base_clamp(saved_cy, 0, rows - 1);
+        wrap = 0;
+        if (attrs) {
+            cur_fg = saved_fg; cur_bg = saved_bg;
+            bold = saved_bold; rev = saved_rev;
+        }
+    }
+}
+
+static void csi(uint8_t c)
+{
     int p0 = nparam > 0 ? param[0] : 0, p1 = nparam > 1 ? param[1] : 0;
     int n = p0 > 0 ? p0 : 1;
 
@@ -426,21 +440,21 @@ static void csi(uint8_t c, int pty)
     wrap = 0;
     switch (c) {
     case 'A': case 'B': case 'E': case 'F': /* up, down; E and F to the line's start */
-        cy = clamp(cy + (c == 'A' || c == 'F' ? -n : n), 0, rows - 1);
+        cy = base_clamp(cy + (c == 'A' || c == 'F' ? -n : n), 0, rows - 1);
         if (c == 'E' || c == 'F') cx = 0;
         break;
     case 'C': case 'D':
-        cx = clamp(cx + (c == 'C' ? n : -n), 0, cols - 1);
+        cx = base_clamp(cx + (c == 'C' ? n : -n), 0, cols - 1);
         break;
     case 'G': case '`':
-        cx = clamp(n - 1, 0, cols - 1);
+        cx = base_clamp(n - 1, 0, cols - 1);
         break;
     case 'd':
-        cy = clamp(n - 1, 0, rows - 1);
+        cy = base_clamp(n - 1, 0, rows - 1);
         break;
     case 'H': case 'f':
-        cy = clamp(n - 1, 0, rows - 1);
-        cx = clamp((p1 > 0 ? p1 : 1) - 1, 0, cols - 1);
+        cy = base_clamp(n - 1, 0, rows - 1);
+        cx = base_clamp((p1 > 0 ? p1 : 1) - 1, 0, cols - 1);
         break;
     case 'J': /* 0: to the end, 1: from the start, 2 and 3: all */
         for (int r = p0 == 0 ? cy + 1 : 0; p0 <= 3 && r < (p0 == 1 ? cy : rows); r++) clear_span(r, 0, cols);
@@ -465,17 +479,12 @@ static void csi(uint8_t c, int pty)
         scroll_rows(top, bot, n, c == 'S');
         break;
     case 'r':
-        top = clamp(n - 1, 0, rows - 1);
-        bot = clamp((p1 > 0 ? p1 : rows) - 1, top, rows - 1);
+        top = base_clamp(n - 1, 0, rows - 1);
+        bot = base_clamp((p1 > 0 ? p1 : rows) - 1, top, rows - 1);
         cx = cy = 0;
         break;
-    case 's':
-        saved_cx = cx;
-        saved_cy = cy;
-        break;
-    case 'u':
-        cx = clamp(saved_cx, 0, cols - 1);
-        cy = clamp(saved_cy, 0, rows - 1);
+    case 's': case 'u':
+        cursor_save_restore(c == 's', 0);
         break;
     case 'm':
         sgr();
@@ -493,38 +502,29 @@ static void csi(uint8_t c, int pty)
     }
 }
 
-static void feed(uint8_t b, int pty)
+static void feed(uint8_t b)
 {
-    if (state != ST_NORM && b == 0x1B) {
+    if (b == 0x1B) {
         state = ST_ESC;
         return;
     }
-    if (state == ST_OSC) {
-        if (osc_n == 0 && b == 'R') {
-            state = ST_NORM;
-        } else if (osc_n == 0 && b == 'P') {
-            state = ST_OSC_P;
-        } else if (b == '\a' || b == '\n') {
-            state = ST_NORM;
-        } else {
-            osc_n++;
-        }
+    switch (state) {
+    case ST_OSC:
+        if (b == '\a' || b == '\n' || (!osc_n && b == 'R')) state = ST_NORM;
+        else if (!osc_n && b == 'P') state = ST_OSC_P;
+        else osc_n++;
         return;
-    }
-    if (state == ST_OSC_P) {
-        if (++osc_n >= 7) {
-            state = ST_NORM;
-        }
+    case ST_OSC_P:
+        if (++osc_n >= 7) state = ST_NORM;
         return;
-    }
-    if (state == ST_CHARSET) {
+    case ST_CHARSET:
         state = ST_NORM;
         return;
+    default:
+        break;
     }
     if (b < 0x20 || b == 0x7F) {
-        if (b == 0x1B) {
-            state = ST_ESC;
-        } else if (b == '\r') {
+        if (b == '\r') {
             cx = wrap = 0;
         } else if (b == '\n' || b == '\v' || b == '\f') {
             if (soft) soft[cy] = 0;
@@ -545,43 +545,25 @@ static void feed(uint8_t b, int pty)
     }
     if (state == ST_ESC) {
         state = ST_NORM;
-        if (b == '[') {
+        switch (b) {
+        case '[':
             state = ST_CSI;
             csi_priv = nparam = param[0] = 0;
-        } else if (b == ']') {
+            break;
+        case ']':
             state = ST_OSC;
             osc_n = 0;
-        } else if (b == '(' || b == ')' || b == '#' || b == '%') {
-            state = ST_CHARSET;
-        } else if (b == 'D') {
-            newline();
-        } else if (b == 'E') {
-            cx = 0;
-            newline();
-        } else if (b == 'M') {
+            break;
+        case '(': case ')': case '#': case '%': state = ST_CHARSET; break;
+        case 'D': newline(); break;
+        case 'E': cx = 0; newline(); break;
+        case 'M':
             wrap = 0;
-            if (cy == top) {
-                scroll_rows(top, bot, 1, 0);
-            } else if (cy > 0) {
-                cy--;
-            }
-        } else if (b == '7') {
-            saved_cx = cx;
-            saved_cy = cy;
-            saved_fg = cur_fg;
-            saved_bg = cur_bg;
-            saved_bold = bold;
-            saved_rev = rev;
-        } else if (b == '8') {
-            cx = clamp(saved_cx, 0, cols - 1);
-            cy = clamp(saved_cy, 0, rows - 1);
-            cur_fg = saved_fg;
-            cur_bg = saved_bg;
-            bold = saved_bold;
-            rev = saved_rev;
-            wrap = 0;
-        } else if (b == 'c') {
-            reset_term();
+            if (cy == top) scroll_rows(top, bot, 1, 0);
+            else if (cy > 0) cy--;
+            break;
+        case '7': case '8': cursor_save_restore(b == '7', 1); break;
+        case 'c': reset_term(); break;
         }
         return;
     }
@@ -602,7 +584,7 @@ static void feed(uint8_t b, int pty)
             }
         } else if (b >= 0x40 && b <= 0x7E) {
             state = ST_NORM;
-            csi(b, pty);
+            csi(b);
         }
         return;
     }
@@ -641,24 +623,9 @@ static void show_toast(const char *msg)
 {
     snprintf(toast_msg, sizeof toast_msg, "%s", msg);
     toast_expire = uptime() + 0.8; /* Disappear after 0.8s */
-    toast_active = 1;
-
     toast_w = ui_cells(toast_msg);
     toast_col = (cols > toast_w) ? (cols - toast_w) / 2 : 0;
     toast_row = (rows > 5) ? rows - 4 : (rows > 1 ? rows - 1 : 0);
-    if (toast_row >= 0 && toast_row < rows) {
-        dirty[toast_row] = 1;
-    }
-}
-
-static void hide_toast(void)
-{
-    if (toast_active) {
-        toast_active = 0;
-        if (toast_row >= 0 && toast_row < rows) {
-            dirty[toast_row] = 1;
-        }
-    }
 }
 
 /* What row r shows: the history when scrolled back, else the screen. */
@@ -693,10 +660,13 @@ static void scroll_view(int lines)
     memset(dirty, 1, (size_t)rows);
 }
 
-static int had_overlay;
-static char last_note[64];
-static int last_cx = -1, last_cy = -1, last_view = -1, last_cursor_vis = -1;
-static int last_mouse_tracking = -1;
+static struct paint_snapshot {
+    int x, y, visible, mouse, mode, overlay_rows, toast_row;
+    double toast;
+    time_t bar_sec;
+    char overlay[2][512], note[64];
+} painted = { .y = -1, .mouse = -1 };
+
 static int sel_drawn, sel_drawn_a, sel_drawn_b;
 static int dirty_rows_any(void)
 {
@@ -720,50 +690,41 @@ static void dirty_row_range(int r0, int r1)
     }
 }
 
-static void draw(void)
+static void paint(int redraw, int is_wayland, int clock_tick)
 {
-    char buf[1024], row1[512], row2[512];
-    int active = ime_get_overlay(row1, row2, sizeof row1);
-    char note[64] = "";
-    if (view > 0) {
-        snprintf(note, sizeof note, _(" %d/%d lines back "), view, hist_len);
+    if (toast_expire && uptime() >= toast_expire) toast_expire = 0;
+    struct paint_snapshot now = {
+        .x = cx, .y = cy + view, .visible = cursor_vis, .mouse = mouse_tracking, .mode = ime_mode(),
+        .toast = toast_expire, .toast_row = toast_row,
+        .bar_sec = clock_tick && !is_wayland ? time(NULL) : painted.bar_sec,
+    };
+    if (ime_get_overlay(now.overlay[0], now.overlay[1], sizeof now.overlay[0]))
+        now.overlay_rows = now.overlay[1][0] && rows >= 2 ? 2 : 1;
+    if (view > 0) snprintf(now.note, sizeof now.note, _(" %d/%d lines back "), view, hist_len);
+    if (strcmp(now.note, painted.note)) dirty[0] = 1;
+    if (now.x != painted.x || now.y != painted.y || now.visible != painted.visible) {
+        if (painted.y >= 0 && painted.y < rows) dirty[painted.y] = 1;
+        if (now.y < rows) dirty[now.y] = 1;
     }
-    if (strcmp(note, last_note) != 0) {
-        /* The scrollback note sits on row 0: repaint that row once when it changes. */
-        dirty[0] = 1;
-        snprintf(last_note, sizeof last_note, "%s", note);
+    if (now.overlay_rows != painted.overlay_rows || strcmp(now.overlay[0], painted.overlay[0]) ||
+        strcmp(now.overlay[1], painted.overlay[1])) {
+        int n = now.overlay_rows > painted.overlay_rows ? now.overlay_rows : painted.overlay_rows;
+        if (n) dirty_row_range(rows - n, rows - 1);
     }
-
-    /* The status bar over screen row 0 */
+    if (now.toast != painted.toast || (now.toast && now.toast_row != painted.toast_row)) {
+        if (painted.toast && painted.toast_row < rows) dirty[painted.toast_row] = 1;
+        if (now.toast && now.toast_row < rows) dirty[now.toast_row] = 1;
+    }
+    if (!redraw && now.mouse == painted.mouse && now.mode == painted.mode &&
+        now.bar_sec == painted.bar_sec && !dirty_rows_any()) return;
     screen_bar("term", ime_mode_label());
-
-    if (toast_active && uptime() >= toast_expire) {
-        hide_toast();
-    }
-
-    if (had_overlay && (!active || row2[0] == '\0')) {
-        if (rows >= 2) {
-            dirty[rows - 2] = 1;
-        }
-        dirty[rows - 1] = 1;
-    }
-    had_overlay = active;
-    if (last_cy >= 0 && last_view >= 0 &&
-        (last_cx != cx || last_cy != cy || last_view != view || last_cursor_vis != cursor_vis)) {
-        int old_row = last_cy + last_view;
-        if (old_row >= 0 && old_row < rows) dirty[old_row] = 1;
-        int cur_row = cy + view;
-        if (cur_row >= 0 && cur_row < rows) dirty[cur_row] = 1;
-    }
+    char buf[1024];
     if (sel_drawn && !selection.active) {
         dirty_row_range(sel_drawn_a / cols, sel_drawn_b / cols);
         sel_drawn = 0;
     }
     /* A program that follows the mouse gets the arrow; text, the beam. */
-    if (mouse_tracking != last_mouse_tracking) {
-        screen_cursor(mouse_tracking ? CURSOR_ARROW : CURSOR_TEXT);
-        last_mouse_tracking = mouse_tracking;
-    }
+    if (now.mouse != painted.mouse) screen_cursor(now.mouse ? CURSOR_ARROW : CURSOR_TEXT);
     for (int r = 0; r < rows; r++) {
         if (!dirty[r]) {
             continue;
@@ -812,30 +773,22 @@ static void draw(void)
         buf[put_utf8(buf, cur.ch ? cur.ch : ' ')] = '\0';
         screen_text(cx, cy + view + 1, buf, terminal_rgb(cur.bg), terminal_rgb(cur.fg));
     }
-    last_cx = cx;
-    last_cy = cy;
-    last_view = view;
-    last_cursor_vis = cursor_vis;
     if (view > 0) {
-        screen_text(cols - ui_cells(note), 1, note, theme_rgb(THEME_ON_ACCENT, 0x101820), theme_rgb(THEME_ACCENT, 0xB8D8FF));
+        screen_text(cols - ui_cells(now.note), 1, now.note, theme_rgb(THEME_ON_ACCENT, 0x101820), theme_rgb(THEME_ACCENT, 0xB8D8FF));
     }
-    if (toast_active) {
+    if (now.toast) {
         uint32_t bg = theme_rgb(THEME_PANEL, 0x183860);
         screen_fill(toast_col, toast_row + 1, toast_w, 1, bg);
         screen_text(toast_col, toast_row + 1, toast_msg, theme_rgb(THEME_FG, 0xFFFFFF), bg);
     }
-    if (active) {
-        uint32_t bg = theme_rgb(THEME_PANEL, 0x182848), fg = theme_rgb(THEME_FG, 0xFFFFFF);
-        if (row2[0] != '\0' && rows >= 2) {
-            screen_fill(0, rows - 1, cols, 1, bg);
-            screen_text(1, rows - 1, row1, fg, bg);
-            screen_fill(0, rows, cols, 1, bg);
-            screen_text(1, rows, row2, theme_rgb(THEME_ACCENT_TEXT, 0xB8D8FF), bg);
-        } else {
-            screen_fill(0, rows, cols, 1, bg);
-            screen_text(1, rows, row1, fg, bg);
-        }
+    for (int i = 0; i < now.overlay_rows; i++) {
+        int r = rows - now.overlay_rows + 1 + i;
+        uint32_t bg = theme_rgb(THEME_PANEL, 0x182848);
+        screen_fill(0, r, cols, 1, bg);
+        screen_text(1, r, now.overlay[i], i ? theme_rgb(THEME_ACCENT_TEXT, 0xB8D8FF) : theme_rgb(THEME_FG, 0xFFFFFF), bg);
     }
+    if (!is_wayland) now.bar_sec = time(NULL);
+    painted = now;
     screen_flush();
 }
 
@@ -941,7 +894,7 @@ static int pointer_input(const struct pointer_event *event)
 {
     if (event->gesture || (event->hwheel && !event->wheel) ||
         (!event->button && !event->buttons && !event->wheel && (event->x < 0 || event->y < 0))) return 0;
-    int col = clamp(event->col, 0, cols - 1), row = clamp(event->row - 1, 0, rows - 1); /* row 0: the bar */
+    int col = base_clamp(event->col, 0, cols - 1), row = base_clamp(event->row - 1, 0, rows - 1); /* row 0: the bar */
     if (mouse_tracking && !(keys_modifiers() & KEYS_SHIFT)) {
         char sequence[64];
         int button = event->button == BTN_LEFT ? 0 : event->button == BTN_MIDDLE ? 1 : 2;
@@ -987,7 +940,7 @@ static int pointer_input(const struct pointer_event *event)
             return view != prev_view;
         }
     }
-    if (event->button == BTN_MIDDLE && event->pressed) { paste_clipboard(1); return toast_active; }
+    if (event->button == BTN_MIDDLE && event->pressed) { paste_clipboard(1); return toast_expire > 0; }
     if (event->button == BTN_LEFT && event->pressed) {
         int was_active = selection.active;
         int old_a = selection.anchor < selection.end ? selection.anchor : selection.end;
@@ -1054,9 +1007,8 @@ static int pointer_input(const struct pointer_event *event)
  * F1..F4's SS3) sequence, with modifiers xterm's parameter 1 + Shift + 2 Alt
  * + 4 Ctrl (CSI 1;M letter, or CSI number;M ~); a character its byte (Ctrl's
  * control character), after ESC with Alt. Shift+PgUp/PgDn scroll back. */
-static void send_key(int pty, int key)
+static void send_key(int key)
 {
-    (void)pty;
     static const struct { int key; char letter, ss3; int number; } seqs[] = {
         { K_UP, 'A', 0, 0 }, { K_DOWN, 'B', 0, 0 }, { K_RIGHT, 'C', 0, 0 }, { K_LEFT, 'D', 0, 0 },
         { K_BOL, 'H', 0, 1 }, { K_EOL, 'F', 0, 4 }, { K_INS, 0, 0, 2 }, { K_DEL, 0, 0, 3 },
@@ -1132,25 +1084,14 @@ int main(int argc, char **argv)
     if (!grid || !alt_grid || !dirty || !soft || !alt_soft) return 1;
     reset_term();
 
-    int pty = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-    char *pts = pty >= 0 && grantpt(pty) == 0 && unlockpt(pty) == 0 ? ptsname(pty) : NULL;
-    int s = pts != NULL ? open(pts, O_RDWR | O_NOCTTY) : -1;
-    if (s < 0) {
-        say("term: cannot open a pty: %s", strerror(errno));
+    int pty;
+    struct winsize ws = { .ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows };
+    pid_t pid = forkpty(&pty, NULL, NULL, &ws);
+    if (pid < 0) {
+        say("term: cannot start a pty: %s", strerror(errno));
         return 1;
     }
-    struct winsize ws = { .ws_col = (unsigned short)cols, .ws_row = (unsigned short)rows };
-    pid_t pid = fork();
     if (pid == 0) {
-        setsid();
-        ioctl(s, TIOCSCTTY, 0);
-        ioctl(s, TIOCSWINSZ, &ws);
-        dup2(s, 0);
-        dup2(s, 1);
-        dup2(s, 2);
-        if (s > 2) {
-            close(s);
-        }
         unsetenv("LOCACHY_BACKEND");
         unsetenv("LOCACHY_WINDOW_TITLE");
         unsetenv("LOCACHY_WINDOW_APP_ID");
@@ -1162,8 +1103,11 @@ int main(int argc, char **argv)
         dprintf(2, "term: %s: %s\n", cmd[0], strerror(errno));
         _exit(127);
     }
-    close(s);
-    fcntl(pty, F_SETFL, O_NONBLOCK);
+    if (fcntl(pty, F_SETFD, FD_CLOEXEC) < 0 || fcntl(pty, F_SETFL, O_NONBLOCK) < 0) {
+        say("term: cannot configure the pty master: %s", strerror(errno));
+        close(pty);
+        return 1;
+    }
     pty_fd = pty;
     say("term: started %s (pid %d), %dx%d", cmd[0], (int)pid, cols, rows);
     ime_init(NULL, NULL);
@@ -1172,25 +1116,19 @@ int main(int argc, char **argv)
     int pty_more = 0;
     const char *backend = getenv("LOCACHY_BACKEND");
     int is_wayland = backend && strcmp(backend, "wayland") == 0;
-    time_t last_bar_sec = time(NULL);
-    int prev_cx = cx, prev_cy = cy, prev_view = view, prev_cursor_vis = cursor_vis;
-    int prev_toast = toast_active;
-    int prev_ime_mode = ime_mode();
-    char prev_row1[512] = "", prev_row2[512] = "";
-    int prev_ime_overlay = 0;
-    draw();
+    paint(1, is_wayland, 0);
     for (;;) {
-        int need_draw = 0;
-        int timeout = pty_more ? 0 : (toast_active ? 40 : 2000);
+        int need_draw = 0, timeout = pty_more ? 0 : 2000;
+        if (timeout && toast_expire) {
+            double ms = (toast_expire - uptime()) * 1000;
+            timeout = ms <= 0 ? 0 : ms < timeout ? (int)ms + 1 : timeout;
+        }
         struct pollfd p = { .fd = pty, .events = POLLIN | (output.size > output.offset ? POLLOUT : 0) };
         int key = key_poll_many(&p, 1, timeout);
         if (p.revents & POLLOUT) flush_output(pty);
         const char *ime_notice = NULL;
         if (key > 0 && key != K_CTRL_SPACE && key != K_ACT_IME_CN && key != K_ACT_IME_RAW &&
-            key != K_ACT_IME_WIDTH && key != K_POINTER && key != K_REPAINT && toast_active) {
-            hide_toast();
-            need_draw = 1;
-        }
+            key != K_ACT_IME_WIDTH && key != K_POINTER && key != K_REPAINT) toast_expire = 0;
         if (key == K_CLOSE) {
             /* The window's close: as a terminal closing, the child's process
              * group is hung up (SIGHUP) and the terminal goes; whatever is
@@ -1209,16 +1147,13 @@ int main(int argc, char **argv)
             if (pointer_input(pointer_last())) {
                 need_draw = 1;
             }
-        } else if (key == K_SHOWN) {
-            say("term: shown %d (pid %d)", ++shown, (int)getpid());
-            resize(pty); /* the scale may have changed meanwhile */
+        } else if (key == K_SHOWN || key == K_REPAINT) {
+            if (key == K_SHOWN) {
+                say("term: shown %d (pid %d)", ++shown, (int)getpid());
+                resize(pty); /* the scale may have changed meanwhile */
+            }
             memset(dirty, 1, (size_t)rows);
-            last_mouse_tracking = -1;
-            need_draw = 1;
-        } else if (key == K_REPAINT) {
-            memset(dirty, 1, (size_t)rows);
-            last_mouse_tracking = -1;
-            need_draw = 1;
+            painted.mouse = -1;
         } else if (ime_action(key, &ime_notice)) {
             const char *commit = ime_get_commit(); /* English mode's word, as typed */
             if (commit != NULL && commit[0] != '\0') {
@@ -1240,7 +1175,7 @@ int main(int argc, char **argv)
             need_draw = 1;
         } else if (key == 22 && keys_modifiers() == (KEYS_CTRL | KEYS_SHIFT)) {
             paste_clipboard(0);
-            if (toast_active) need_draw = 1;
+            if (toast_expire) need_draw = 1;
         } else if (key > 0) {
             int taken = ime_process_key(key);
             const char *commit = ime_get_commit(); /* before the key, if it passes on */
@@ -1248,7 +1183,7 @@ int main(int argc, char **argv)
                 queue_output(commit, strlen(commit));
             }
             if (!taken) {
-                send_key(pty, key);
+                send_key(key);
             }
         }
         if (output.offset < output.size) flush_output(pty);
@@ -1259,7 +1194,7 @@ int main(int argc, char **argv)
             if (n > 0) {
                 if (view > 0) scroll_view(-view); /* new output shows the screen */
                 for (ssize_t i = 0; i < n; i++) {
-                    feed(buf[i], pty);
+                    feed(buf[i]);
                 }
                 need_draw = 1;
                 if (reads == 15 && n == (ssize_t)sizeof buf) {
@@ -1278,48 +1213,6 @@ int main(int argc, char **argv)
             ime_done();
             return status;
         }
-        if (toast_active && uptime() >= toast_expire) {
-            hide_toast();
-            need_draw = 1;
-        }
-        if (cx != prev_cx || cy != prev_cy || view != prev_view || cursor_vis != prev_cursor_vis) {
-            if (prev_cy + prev_view >= 0 && prev_cy + prev_view < rows) dirty[prev_cy + prev_view] = 1;
-            if (cy + view >= 0 && cy + view < rows) dirty[cy + view] = 1;
-            need_draw = 1;
-        }
-        char cur_row1[512], cur_row2[512];
-        int cur_ime_overlay = ime_get_overlay(cur_row1, cur_row2, sizeof cur_row1);
-        int cur_ime_mode = ime_mode();
-        if (cur_ime_mode != prev_ime_mode || cur_ime_overlay != prev_ime_overlay ||
-            (cur_ime_overlay && (strcmp(cur_row1, prev_row1) != 0 || strcmp(cur_row2, prev_row2) != 0))) {
-            need_draw = 1;
-        }
-        if (toast_active != prev_toast || mouse_tracking != last_mouse_tracking) {
-            need_draw = 1;
-        }
-        if (!is_wayland && key == 0) {
-            time_t now_sec = time(NULL);
-            if (now_sec != last_bar_sec) {
-                last_bar_sec = now_sec;
-                need_draw = 1;
-            }
-        }
-        if (need_draw || dirty_rows_any()) {
-            draw();
-            prev_cx = cx;
-            prev_cy = cy;
-            prev_view = view;
-            prev_cursor_vis = cursor_vis;
-            prev_toast = toast_active;
-            prev_ime_mode = cur_ime_mode;
-            prev_ime_overlay = cur_ime_overlay;
-            if (cur_ime_overlay) {
-                snprintf(prev_row1, sizeof prev_row1, "%s", cur_row1);
-                snprintf(prev_row2, sizeof prev_row2, "%s", cur_row2);
-            } else {
-                prev_row1[0] = prev_row2[0] = '\0';
-            }
-            if (!is_wayland) last_bar_sec = time(NULL);
-        }
+        paint(need_draw, is_wayland, key == 0);
     }
 }

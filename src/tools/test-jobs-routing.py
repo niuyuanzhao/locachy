@@ -6,6 +6,8 @@ import importlib.util
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import types
@@ -19,6 +21,34 @@ spec.loader.exec_module(jobs)
 
 
 class Routing(unittest.TestCase):
+    def test_isolated_loader_distinguishes_generations_and_drops_failed_imports(self):
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from locachy_sys import load_helper
+first = Path(sys.argv[2], 'old'); first.mkdir()
+second = first.with_name('new'); second.mkdir()
+name = 'locachy_fixture'
+source = 'from __future__ import annotations\\nfrom dataclasses import dataclass\\n@dataclass\\nclass C:\\n    value: str = "{}"\\n'
+(first / (name + '.py')).write_text(source.format('old'))
+(second / (name + '.py')).write_text('raise RuntimeError("broken import")\\n')
+old = load_helper(name, extra_dirs=(first,))
+try:
+    load_helper(name, extra_dirs=(second,))
+except RuntimeError as e:
+    assert str(e) == 'broken import'
+else:
+    raise AssertionError('a cached old module masked the new generation')
+(second / (name + '.py')).write_text(source.format('new'))
+new = load_helper(name, extra_dirs=(second,))
+assert old.C().value == 'old' and new.C().value == 'new'
+assert load_helper(name, extra_dirs=(first,)) is old
+assert load_helper(name, extra_dirs=(second,)) is new
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, "-I", "-B", "-c", script, str(SOURCE / "link"), tmp], check=True)
+
     def test_pid1_init_and_deleted_init_require_queue(self):
         for path in ("/init", "/init (deleted)", jobs.INIT, jobs.INIT + " (deleted)"):
             with self.subTest(path=path), \

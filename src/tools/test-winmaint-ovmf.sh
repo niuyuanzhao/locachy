@@ -17,6 +17,8 @@ code=/usr/share/edk2/x64/OVMF_CODE.4m.fd
 vars=/usr/share/edk2/x64/OVMF_VARS.4m.fd
 [[ ! -e "$out" && -r /dev/kvm && -w /dev/kvm && -r "$code" && -r "$vars" ]] ||
     { echo "Needs /dev/kvm, OVMF under /usr/share/edk2/x64 and a new output directory" >&2; exit 2; }
+[[ -x "$runtime/usr/bin/mdir" && -x "$runtime/usr/bin/mdel" ]] ||
+    { echo "Needs mtools (mdir and mdel) in the guest runtime" >&2; exit 2; }
 
 mkdir -p "$out/initroot/bin" "$out/initroot/modules" "$out/results"
 install -m755 /usr/bin/busybox "$out/initroot/bin/busybox"
@@ -82,6 +84,8 @@ umount /mnt
 
 install -m755 /source/link/locachy-efi /usr/local/bin/locachy-efi
 install -m755 /source/link/locachy-winmaint /usr/local/bin/locachy-winmaint
+install -d -m755 /usr/local/lib/locachy
+install -m644 /source/link/locachy_config.py /source/link/locachy_sys.py /usr/local/lib/locachy/
 
 python3 - <<'PY'
 import importlib.machinery, importlib.util, json, subprocess
@@ -105,7 +109,9 @@ win_guid = lsblk["blockdevices"][0]["partuuid"].lower()
 assert win_guid
 
 out = run("/usr/local/bin/locachy-winmaint", "sanitize-esp", "--part", "/dev/vda2")
-assert "BOOTX64.EFI" in out, out
+assert "bootx64.efi" in out.lower(), out
+assert not run("/usr/local/bin/locachy-winmaint", "sanitize-esp", "--part", "/dev/vda2").strip()
+assert "bootmgfw.efi" in run("mdir", "-b", "-i", "/dev/vda2", "::/EFI/Microsoft/Boot").lower()
 print("PASS OVMF Layer-1 sanitize-esp stripped rogue BOOTX64.EFI on real FAT32 partition", flush=True)
 
 run("/usr/local/bin/locachy-efi", "--first", "--esp", "/efi")

@@ -145,17 +145,6 @@ static void protocol(void)
 
 /* ---- decoding: the encoder's stream as the sender's access units ---- */
 
-static int pictures;
-static uint32_t first_pixel, last_pixel;
-static int picture(void *unused, const uint32_t *px, uint32_t w, uint32_t h)
-{
-    (void)unused;
-    if (!pictures) first_pixel = px[0];
-    last_pixel = px[(size_t)w * h - 1];
-    pictures++;
-    return 0;
-}
-
 struct nal { size_t at, len; };
 
 /* NAL units of an Annex-B byte stream with three- or four-byte codes. */
@@ -205,72 +194,34 @@ static int decode(const char *codec, uint32_t w, uint32_t h, const char *path)
     snprintf(config, sizeof config,
              "{\"type\":\"streamConfig\",\"codec\":\"%s\",\"width\":%u,\"height\":%u,\"framesPerSecond\":30}", codec, w, h);
     struct extdisplay_control c;
-    CHECK(parse(config, &c) == 0 && c.type == EXTDISPLAY_MSG_CONFIG);
-    CHECK(extdisplay_decoder_available(c.codec));
-    struct extdisplay_decoder *d = extdisplay_decoder_open(c.codec, c.width, c.height);
-    CHECK(d != NULL);
-    if (!d) return 1;
-    size_t used = 0, units = 0;
-    int has_vcl = 0;
+    if (parse(config, &c) < 0 || c.type != EXTDISPLAY_MSG_CONFIG) return 1;
+    enum extdisplay_codec selected = c.codec;
+    CHECK(extdisplay_decoder_available(selected));
+    size_t out_bytes;
+    if (extdisplay_dimensions(w, h, &out_bytes) < 0) return 1;
+    struct extdisplay_decoder *d = extdisplay_decoder_open(selected, w, h);
+    struct extdisplay_decoder *wrong = extdisplay_decoder_open(selected, w * 2, h * 2);
+    uint32_t *direct = malloc(out_bytes);
+    size_t used = 0, units = 0, got = 0;
+    int has_vcl = 0, mismatch = 0, result = 1;
+    if (!d || !wrong || !direct) goto out;
+    CHECK(extdisplay_decoder_size(d, NULL, NULL) == 0);
     for (size_t i = 0; i <= count; i++) {
         int vcl = 0, first = 0, leading = 0;
         if (i < count) kind(hevc, data + list[i].at, list[i].len, &vcl, &first, &leading);
         if (i == count || (has_vcl && (leading || first))) {
             /* One wire payload per access unit, through the worker's demux. */
-            CHECK(extdisplay_control_parse(au, used, &c) == 0 && c.type == EXTDISPLAY_MSG_VIDEO);
-            CHECK(extdisplay_decoder_push(d, au + c.video_offset, used - c.video_offset, picture, NULL) == 0);
-            units++;
-            used = 0;
-            has_vcl = 0;
-        }
-        if (i == count) break;
-        if (used + 4 + list[i].len > EXTDISPLAY_WIRE_MAX) return 1;
-        memcpy(au + used, "\0\0\0\1", 4);
-        memcpy(au + used + 4, data + list[i].at, list[i].len);
-        used += 4 + list[i].len;
-        has_vcl |= vcl;
-    }
-    extdisplay_decoder_close(d);
-    CHECK(units >= 5 && pictures >= (int)units - 1);
-    CHECK(first_pixel <= 0x00ffffff && last_pixel <= 0x00ffffff);
-
-    /* A stream of another size than its streamConfig is refused. */
-    d = extdisplay_decoder_open(hevc ? EXTDISPLAY_CODEC_HEVC : EXTDISPLAY_CODEC_H264, w * 2, h * 2);
-    size_t first_unit = 0;
-    for (size_t i = 0; i < count; i++) {
-        memcpy(au + first_unit, "\0\0\0\1", 4);
-        memcpy(au + first_unit + 4, data + list[i].at, list[i].len);
-        first_unit += 4 + list[i].len;
-        int vcl, first, leading;
-        kind(hevc, data + list[i].at, list[i].len, &vcl, &first, &leading);
-        if (vcl) break;
-    }
-    pictures = 0;
-    int r = extdisplay_decoder_push(d, au, first_unit, picture, NULL);
-    if (r == 0) r = extdisplay_decoder_push(d, au, first_unit, picture, NULL);
-    CHECK(r < 0 && pictures == 0);
-    extdisplay_decoder_close(d);
-
-    /* Corrupt slice data: an error or no picture, never a crash. */
-    d = extdisplay_decoder_open(hevc ? EXTDISPLAY_CODEC_HEVC : EXTDISPLAY_CODEC_H264, w, h);
-    for (size_t i = first_unit / 2; i < first_unit; i++) au[i] = (unsigned char)(au[i] * 33 + 7) | 1;
-    extdisplay_decoder_push(d, au, first_unit, picture, NULL);
-    extdisplay_decoder_close(d);
-
-    /* Split step + deferred direct render matches push output. */
-    d = extdisplay_decoder_open(hevc ? EXTDISPLAY_CODEC_HEVC : EXTDISPLAY_CODEC_H264, w, h);
-    size_t out_bytes = 0;
-    CHECK(extdisplay_dimensions(w, h, &out_bytes) == 0);
-    uint32_t *direct = malloc(out_bytes);
-    CHECK(direct != NULL);
-    int got = 0;
-    used = 0; has_vcl = 0;
-    for (size_t i = 0; i <= count; i++) {
-        int vcl = 0, first = 0, leading = 0;
-        if (i < count) kind(hevc, data + list[i].at, list[i].len, &vcl, &first, &leading);
-        if (i == count || (has_vcl && (leading || first))) {
-            int step = extdisplay_decoder_step(d, au, used);
+            if (extdisplay_control_parse(au, used, &c) < 0 || c.type != EXTDISPLAY_MSG_VIDEO) goto out;
+            unsigned char *video = au + c.video_offset;
+            size_t bytes = used - c.video_offset;
+            if (!mismatch) {
+                int step = extdisplay_decoder_step(wrong, video, bytes);
+                CHECK(step <= 0 && extdisplay_decoder_size(wrong, NULL, NULL) == 0);
+                mismatch = step < 0;
+            }
+            int step = extdisplay_decoder_step(d, video, bytes);
             CHECK(step >= 0);
+            units++;
             if (step > 0) {
                 uint32_t rw = 0, rh = 0;
                 CHECK(extdisplay_decoder_size(d, &rw, &rh) == 1 && rw == w && rh == h);
@@ -281,24 +232,44 @@ static int decode(const char *codec, uint32_t w, uint32_t h, const char *path)
                 CHECK(extdisplay_decoder_prepare_dmabuf(d, EXTDISPLAY_DMABUF_SLOTS) == 0);
                 CHECK(extdisplay_decoder_export_slot(d, 0, dfds, &dinfo) == 0);
                 CHECK(extdisplay_decoder_dmabuf_gen(d) == 0);
-                CHECK(extdisplay_decoder_render(d, direct) == 0);
+                if (extdisplay_decoder_render(d, direct) < 0) goto out;
                 CHECK(extdisplay_decoder_size(d, &rw, &rh) == 0);
+                /* The fixed source is red on the left and blue on the right.
+                 * Leave headroom for different encoder/rounding versions. */
+                uint32_t red = direct[(size_t)(h / 2) * w + w / 4];
+                uint32_t blue = direct[(size_t)(h / 2) * w + w * 3 / 4];
+                CHECK(red <= 0xffffff && (red >> 16) >= 230 && ((red >> 8) & 0xff) <= 24 && (red & 0xff) <= 24);
+                CHECK((blue >> 16) <= 24 && ((blue >> 8) & 0xff) <= 24 && (blue & 0xff) >= 230);
+                CHECK(direct[0] <= 0xffffff && direct[(size_t)w * h - 1] <= 0xffffff);
                 got++;
-                break;
             }
             used = 0; has_vcl = 0;
         }
         if (i == count) break;
+        if (used + 4 + list[i].len > EXTDISPLAY_WIRE_MAX) goto out;
         memcpy(au + used, "\0\0\0\1", 4);
         memcpy(au + used + 4, data + list[i].at, list[i].len);
         used += 4 + list[i].len;
         has_vcl |= vcl;
     }
-    CHECK(got == 1 && direct[0] <= 0x00ffffff && direct[(size_t)w * h - 1] <= 0x00ffffff);
+    CHECK(units == 12 && got >= units - 1 && got <= units);
+    CHECK(mismatch);
+
+    /* Reject both bad framing and a slice without the needed parameter sets. */
+    extdisplay_decoder_close(wrong);
+    wrong = extdisplay_decoder_open(selected, w, h);
+    if (!wrong) goto out;
+    CHECK(extdisplay_decoder_step(wrong, "bad packet", 10) < 0);
+    const unsigned char bad[] = { 0, 0, 0, 1, hevc ? 0x26 : 0x65, hevc ? 1 : 0x88, 0x80 };
+    CHECK(extdisplay_decoder_step(wrong, bad, sizeof bad) <= 0 &&
+          extdisplay_decoder_size(wrong, NULL, NULL) == 0);
+    result = 0;
+out:
     free(direct);
+    extdisplay_decoder_close(wrong);
     extdisplay_decoder_close(d);
-    printf("%s: %s: %zu access units, decoded and checked\n", failures ? "FAIL" : "PASS", codec, units);
-    return 0;
+    printf("%s: %s: %zu access units, decoded and checked\n", result || failures ? "FAIL" : "PASS", codec, units);
+    return result;
 }
 
 #ifdef __linux__
@@ -373,6 +344,7 @@ static void ipc(void)
     /* A sealed 2x2 picture arrives and maps to its bytes. */
     CHECK(send_raw(sv[0], &frame, &sealed, 1) == 0);
     CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_FRAME && fd >= 0);
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
     unsigned char *px = fd >= 0 ? extdisplay_frame_map(fd, &r) : NULL;
     CHECK(px != NULL && px[0] == 0x5a && px[15] == 0x5a);
     if (px) munmap(px, 16);
@@ -387,6 +359,13 @@ static void ipc(void)
     CHECK(send_raw(sv[0], &big, &sealed, 1) == 0);
     CHECK(recv_one(sv[1], &r, &fd) == 0 && fd >= 0 && extdisplay_frame_map(fd, &r) == NULL);
     if (fd >= 0) close(fd);
+    /* Even fully sealed, a larger file cannot back this picture. */
+    int oversized = picture_fd(32, 0x5a, 1);
+    CHECK(oversized >= 0 && extdisplay_frame_map(oversized, &frame) == NULL);
+    if (oversized >= 0) close(oversized);
+    /* A short packet is rejected before inspecting its header or payload. */
+    CHECK(send(sv[0], &frame, sizeof frame - 1, MSG_NOSIGNAL) == (ssize_t)sizeof frame - 1);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0);
     /* Two descriptors in one message: the whole message is refused. */
     int two[2] = { sealed, open_fd };
     CHECK(send_raw(sv[0], &frame, two, 2) == 0);
@@ -408,6 +387,12 @@ static void ipc(void)
     /* A well-formed input message round-trips; then the socket is empty. */
     CHECK(extdisplay_ipc_send(sv[0], &input) == 0);
     CHECK(recv_one(sv[1], &r, &fd) == 0 && r.op == EXTDISPLAY_IPC_INPUT && r.length == 2 && fd < 0);
+    int passcred = 1;
+    CHECK(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &passcred, sizeof passcred) == 0);
+    CHECK(extdisplay_ipc_send(sv[0], &input) == 0);
+    CHECK(recv_one(sv[1], &r, &fd) < 0 && fd < 0 && errno == EPROTO);
+    passcred = 0;
+    CHECK(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &passcred, sizeof passcred) == 0);
     /* A dma-buf frame message round-trips with one or two descriptors and slot/generation metadata. */
     CHECK(EXTDISPLAY_DMABUF_SLOTS == 3u && sizeof(struct extdisplay_dmabuf) <= EXTDISPLAY_IPC_TEXT);
     struct extdisplay_dmabuf info = {

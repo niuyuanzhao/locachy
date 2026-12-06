@@ -910,39 +910,6 @@ static int preview_timeout(void)
     return left <= 0 ? 0 : (int)(left * 1000) + 1;
 }
 
-/* A row of the preview, in its text colours. */
-static void preview_line(struct doc *d, size_t ls, size_t le, int x, int y, int w)
-{
-    size_t end = le - ls > (size_t)w * 4 + 64 ? ls + (size_t)w * 4 + 64 : le;
-    uint32_t *colour = end > ls ? colours_of(d, ls, end) : NULL;
-    int cx = 0;
-    for (size_t p = ls; p < end && cx < w;) {
-        int cells;
-        uint32_t cp;
-        size_t next = cluster(d, p, end, cx, &cells, &cp);
-        if (cx + cells > w) break;
-        char glyph[64];
-        size_t o = 0;
-        for (size_t q = p; q < next && o + 8 < sizeof glyph;) {
-            size_t k;
-            uint32_t c = buffer_char(&d->buf, q, &k);
-            if (c == '\t') {
-                /* blank, as the background */
-            } else if (c < 0x20 || c == 0x7F || (k == 1 && byte_at(d, q) >= 0x80)) {
-                glyph[o++] = '?';
-            } else {
-                o += (size_t)text_put(glyph + o, c);
-            }
-            q += k ? k : 1;
-        }
-        glyph[o] = '\0';
-        if (o) screen_text(x + cx, y, glyph, colour ? colour[p - ls] : C_TEXT, C_BG);
-        cx += cells;
-        p = next;
-    }
-    free(colour);
-}
-
 static void preview_draw(void)
 {
     if (preview.space < 0) return;
@@ -983,10 +950,15 @@ static void preview_draw(void)
     first = first < 0 ? 0 : first;
     screen_fill(x, y, w, bh, C_SEPARATOR); /* QFrame::StyledPanel */
     screen_fill(x + 1, y + 1, w - 2, n, C_BG);
+    struct edit_paint_context p = { .tab = t, .x = x + 1, .w = w - 2, .normal = C_TEXT };
     for (int i = 0; i < n && (size_t)(first + i) < g.total; i++) {
-        size_t ls, le;
-        scroll_row_range(t, &g, (size_t)(first + i), &ls, &le);
-        preview_line(t->doc, ls, le, x + 1, y + 1 + i, w - 2);
+        struct edit_visual_row v = { .y = y + 1 + i };
+        scroll_row_range(t, &g, (size_t)(first + i), &v.from, &v.to);
+        v.to = min_z(v.to, v.from + (size_t)p.w * 4 + 64);
+        uint32_t *colour = v.to > v.from ? colours_of(t->doc, v.from, v.to) : NULL;
+        struct edit_paint_style style = { .base = v.from, .bg = C_BG, .colour = colour };
+        edit_paint_row(&p, &v, &style);
+        free(colour);
     }
 }
 

@@ -301,9 +301,12 @@ class Sync(unittest.TestCase):
         missing. A sync or an update's host step installs that."""
         self.installed.update({"rime-frost-git": [], "librime": []})
         self.leaves = ["base", "librime", "rime-frost-git", "noto-fonts-cjk"]
-        self.patch("manifest_lines", lambda: [name + "\n" for name in self.leaves])
-        self.patch("write_manifest", lambda lines: setattr(self, "leaves", sorted(
-            name for line in lines for name in pkg.line_names(line))))
+        def mock_write_manifest(transform):
+            text = "".join(name + "\n" for name in self.leaves)
+            updated = transform(text)
+            self.leaves = sorted(pkg.locachy_config.manifest_names(updated))
+        self.patch("write_manifest", mock_write_manifest)
+        # cmd_sync reads the updated leaves through the load_manifest double in setUp.
         self.patch("run", lambda cmd, net=False: self.calls.append((cmd, net)) or True)
 
         def pacman(command, *, quiet=False):
@@ -911,7 +914,7 @@ class RequirementRemoval(unittest.TestCase):
         self.update(record_requires=False)
         self.assertEqual(self.call(pkg.cmd_install, ["tor"])[0], 0)
         self.assertTrue(self.manifest.read_text().endswith("noto-fonts-cjk\n\ntor\n"))
-        self.assertEqual(pkg.required_only(pkg.manifest_lines()), {"noto-fonts-cjk"})
+        self.assertEqual(pkg.required_only(self.manifest.read_text().splitlines(keepends=True)), {"noto-fonts-cjk"})
 
 
 class Lookup(unittest.TestCase):

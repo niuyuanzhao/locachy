@@ -32,13 +32,7 @@ static void filesearch_init(void)
  * file. The Documents list uses it too (edit-documents.inc, included later). */
 static void doc_dir(const struct doc *d, char *out, size_t size)
 {
-    snprintf(out, size, "%s", d->path);
-    char *slash = strrchr(out, '/');
-    if (!slash) {
-        out[0] = '\0';
-    } else {
-        slash[slash == out] = '\0';
-    }
+    if (!d->path[0] || base_path_parent(d->path, out, size) < 0) out[0] = '\0';
 }
 /* setCurrentFolder: the active document's folder (localFileDirUp of its URL;
  * an untitled document has none, which empties the folder); without an
@@ -56,10 +50,10 @@ static void filesearch_current_folder(int only_empty)
 static int filesearch_prompt(const char *label, char **value)
 {
     struct field field = {0};
-    if (*value) field_set(&field, *value, strlen(*value));
+    if (*value) field_set(&field, *value);
     int ok = prompt_line(label, &field);
     if (ok) {
-        char *next = strndup(field.s, (size_t)field.len);
+        char *next = strdup(field.s);
         if (!next) ok = 0; else { free(*value); *value = next; }
     }
     return ok;
@@ -210,14 +204,15 @@ static void filesearch_replace_checked(void)
     g_hash_table_unref(visited);
     char text[96]; snprintf(text, sizeof text, P_("Replaced %zu match; search again", "Replaced %zu matches; search again", changed), changed); say_toast(text);
 }
-/* A list index moved to "to", held in 0..n-1: the wheel and the paging of
- * the lists clamp, they do not wrap (with n = 0 a "to" of 0 or more gives -1). */
-static long list_clamp(long to, long n)
+static void filesearch_draw_row(int i, struct ui_rect r, int selected, void *arg)
 {
-    return to < 0 ? 0 : to >= n ? n - 1 : to;
+    const char *const *items = arg;
+    uint32_t bg = selected ? C_FOCUS : C_WINDOW;
+    screen_fill(r.col, r.row, r.cols, r.rows, bg);
+    put_text(r.col + 1, r.row, r.col + r.cols - 1, items[i], selected ? C_ON_FOCUS(0x2A2E32) : C_WTEXT, bg);
 }
-/* Unlike ui_menu, the results view must drain its worker while waiting. -2
- * asks its caller to rebuild the labels after progress, without losing focus. */
+
+/* While waiting, drain worker progress and return -2 to rebuild labels. */
 static int filesearch_result_menu(const char *const *items, int n, int *focus)
 {
     screen_cursor(CURSOR_ARROW);
@@ -227,14 +222,10 @@ static int filesearch_result_menu(const char *const *items, int n, int *focus)
         int x = 1, y = 3, width = screen_cols() - 2;
         int visible = screen_rows() - y - 1;
         if (visible < 1) return -1;
-        int top = *focus >= visible ? *focus - visible + 1 : 0;
+        struct ui_list rows = { .area = { x, y, width, visible }, .count = n, .selected = *focus,
+            .hit_base = HIT_DIALOG, .wheel_rows = 1, .draw = filesearch_draw_row, .arg = (void *)items };
         screen_fill(x, y, width, visible, C_WINDOW);
-        for (int row = 0; row < visible && top + row < n; row++) {
-            int index = top + row; uint32_t bg = index == *focus ? C_FOCUS : C_WINDOW;
-            screen_fill(x, y + row, width, 1, bg);
-            put_text(x + 1, y + row, x + width - 1, items[index], index == *focus ? C_ON_FOCUS(0x2A2E32) : C_WTEXT, bg);
-            ui_hit(x, y + row, width, 1, HIT_DIALOG + index);
-        }
+        ui_list_draw(&rows);
         screen_flush();
         size_t before = edit_filesearch_count(filesearch_ui.search);
         int active_before = filesearch_active();
@@ -245,22 +236,19 @@ static int filesearch_result_menu(const char *const *items, int n, int *focus)
          * asked by the main loop; Esc and q cancel (the list rule). */
         if (quit_key(key, mods) || key_list_action(key, mods) == ACT_CANCEL) return -1;
         if (key == '\n') return *focus;
-        if (key == K_UP) *focus = (*focus + n - 1) % n;
-        else if (key == K_DOWN || key == '\t') *focus = (*focus + 1) % n;
-        else if (key == K_BOL) *focus = 0;
-        else if (key == K_EOL) *focus = n - 1;
-        else if (key == K_PGUP) *focus = (int)list_clamp(*focus - visible, n);
-        else if (key == K_PGDN) *focus = (int)list_clamp(*focus + visible, n);
-        else if (key == K_POINTER) {
-            const struct pointer_event *event = pointer_last();
+        struct ui_input in = ui_input_decode(key, mods, 1);
+        if (key == '\t') in.key = K_DOWN;
+        in.action = ACT_NONE; /* Tab advances even with Shift; other field actions do not. */
+        if (in.key == K_UP || in.key == K_DOWN) rows.flags |= UI_LIST_WRAP;
+        const struct pointer_event *event = in.pointer.event;
+        if (event) {
             int inside = event->col >= x && event->col < x + width && event->row >= y && event->row < y + visible;
-            if (inside && event->wheel) {
-                *focus = (int)list_clamp(*focus - (long)event->wheel, n);
-            } else if (event->button && event->pressed) {
-                if (!inside) return -1;
-                int id = ui_hit_at(event->col, event->row) - HIT_DIALOG;
-                if (event->button == BTN_LEFT && id >= 0 && id < n) return id;
-            }
+            if (!inside && event->button && event->pressed && !event->cancelled) return -1;
+            if (!inside) in.pointer_kind = UI_POINTER_NONE;
+        }
+        if (ui_list_step(&rows, &in)) {
+            *focus = rows.selected;
+            if (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE) return *focus;
         }
         if (before != edit_filesearch_count(filesearch_ui.search) || active_before != filesearch_active()) return -2;
     }

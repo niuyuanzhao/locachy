@@ -16,13 +16,15 @@ import tempfile
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlparse
 
 SOURCE = Path(__file__).resolve().parents[1] / "link/tailnet-ssh-client"
 # The shared locachy_*.py modules, imported normally, from the source tree.
 sys.path.insert(0, str(SOURCE.parent))
 sys.dont_write_bytecode = True
+import locachy_network as network
+
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 if SCRATCH:
     Path(SCRATCH).mkdir(parents=True, exist_ok=True)
@@ -172,6 +174,8 @@ class SshdConfigTests(unittest.TestCase):
                 res = subprocess.run([mod.SSHD, "-t", "-f", str(cfg_path)],
                                      capture_output=True, text=True, timeout=10)
                 self.assertEqual(res.returncode, 0, f"sshd -t failed for {name}: {res.stderr}")
+                mod.write_ssh_config(text, target=cfg_path)
+                self.assertEqual(cfg_path.read_text(), text)
 
     def test_addresses_filtering(self):
         links = [
@@ -238,12 +242,27 @@ class SshdConfigTests(unittest.TestCase):
             },
         ]
         drivers = {"tb0": "thunderbolt-net", "eth0": "e1000e", "wlan0": "iwlwifi"}
-        fake_ip = types.SimpleNamespace(stdout=json.dumps(links))
-
-        with patch.object(mod, "checked", return_value=fake_ip), \
-                patch.object(mod, "iface_driver", side_effect=lambda name: drivers.get(name, "")):
+        fake_ip = types.SimpleNamespace(stdout=json.dumps(links).encode())
+        sys_net = self.root / "net"
+        for ifname, driver in drivers.items():
+            device = sys_net / ifname / "device"
+            device.mkdir(parents=True)
+            (device / "driver").symlink_to(f"../../../drivers/{driver}")
+        discover = network.interface_addresses
+        with patch.object(network.locachy_sys, "capture_command", return_value=fake_ip) as ip, \
+                patch.object(network, "interface_addresses", side_effect=lambda **kw: discover(sys_net=sys_net, **kw)):
             ts_only = mod.addresses("tailscale")
             lan_and_ts = mod.addresses("lan")
+            ipv6 = discover(prefix=("eth0",), family=socket.AF_INET6, sys_net=sys_net)
+        self.assertEqual(ip.call_count, 3)
+        self.assertTrue(all(entry.ifname == "eth0" and entry.driver == "e1000e"
+                            and entry.family == socket.AF_INET6 for entry in ipv6))
+        self.assertEqual(len(ipv6), 4)
+
+        failed = subprocess.CalledProcessError(1, "ip")
+        with patch.object(network.locachy_sys, "capture_command", side_effect=failed), \
+                self.assertRaises(subprocess.CalledProcessError):
+            mod.addresses("lan")
 
         self.assertEqual(ts_only, (
             ("tailscale0", ipaddress.ip_address("100.64.17.1")),
@@ -589,6 +608,41 @@ class SshdConfigTests(unittest.TestCase):
         v6_only = [("eth0", ipaddress.ip_address("2001:db8::20"), 41236, None)]
         self.assertEqual(mod._select_receive_url(v6_only, "ABCDEF"), "http://[2001:db8::20]:41236/ABCDEF")
 
+    def test_http_rejects_ambiguous_or_oversized_requests_before_continue(self):
+        for request, code in (
+            (b"PUT /ABCDEF HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 1", "400"),
+            (b"PUT /ABCDEF HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity", "411"),
+            (b"PUT /ABCDEF HTTP/1.1\r\nContent-Length: " + b"9" * 5000, "413"),
+            (b"PUT /ABCDEF HTTP/1.1\r\nX-Long: " + b"x" * mod.RECEIVE_MAX_HEADERS, "431"),
+            (b"PUT /\xff HTTP/1.1\r\nContent-Length: 1", "403"),
+            (b"GET /ABCDEF HTTP/1.1\r\nContent-Length: 1", "405"),
+        ):
+            with self.subTest(code=code):
+                request += b"\r\nExpect: 100-continue\r\n\r\n"
+                conn = Mock()
+                stream = memoryview(request)
+
+                def read(size):
+                    nonlocal stream
+                    data, stream = stream[:size], stream[size:]
+                    return bytes(data)
+
+                conn.recv.side_effect = read
+                parsed, status, _body = mod._read_http_request(conn, "/ABCDEF", time.monotonic() + 1)
+                self.assertIsNone(parsed)
+                self.assertTrue(status.startswith(code + " "), status)
+                conn.sendall.assert_not_called()
+
+    def test_http_reads_share_one_absolute_deadline(self):
+        conn = Mock()
+        conn.recv.side_effect = [b"PUT /ABCDEF ", b"HTTP/1.1"]
+        with patch.object(mod.time, "monotonic", side_effect=[10, 11, 12]), \
+                self.assertRaises(socket.timeout):
+            mod._read_http_request(conn, "/ABCDEF", 12)
+        self.assertEqual(conn.recv.call_count, 2)
+        self.assertEqual([call.args for call in conn.settimeout.call_args_list], [(2,), (1,)])
+        conn.sendall.assert_not_called()
+
     def _raw_http(self, host, port, req_bytes, body_after_100=None):
         with socket.create_connection((host, port), timeout=5) as conn:
             conn.settimeout(5)
@@ -750,8 +804,10 @@ class SshdConfigTests(unittest.TestCase):
         """sshd -t -f FILE stand-in: refuses the staged file when it holds the rejected text."""
         path = self.root / "fake-sshd"
         path.write_text("#!/bin/sh\n"
+                        'case "$3" in /proc/[0-9]*/fd/*) ;; *) exit 2;; esac\n'
+                        'grep -q "^Port " "$3" || exit 3\n'
                         f'if grep -q {rejected} "$3"; then echo "fake sshd: bad directive" >&2; exit 1; fi\n'
-                        "exit 0\n")
+                        'stat -Lc %i "$3" > "${0%/*}/validated-inode"\n')
         path.chmod(0o755)
         return path
 
@@ -764,7 +820,9 @@ class SshdConfigTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "Port 2222\n")
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
         self.assertNotEqual(target.stat().st_ino, inode)  # replaced as a whole, not rewritten in place
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["fake-sshd", "sshd_config"])
+        self.assertEqual(int((self.root / "validated-inode").read_text()), target.stat().st_ino)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         ["fake-sshd", "sshd_config", "sshd_config.lock", "validated-inode"])
 
     def test_a_failed_sshd_check_keeps_the_previous_config(self):
         target = self.root / "sshd_config"
@@ -775,8 +833,8 @@ class SshdConfigTests(unittest.TestCase):
                 mod.write_ssh_config("Port 2222\nINVALID-DIRECTIVE yes\n", target=target)
         self.assertEqual(target.read_text(), "Port 22\n")
         self.assertEqual(target.stat().st_ino, inode)
-        # The staged file is removed: only the fake sshd and the untouched config remain.
-        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["fake-sshd", "sshd_config"])
+        # The staged file is removed; the stable transaction lock stays.
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["fake-sshd", "sshd_config", "sshd_config.lock"])
 
     def _fake_tailscale(self, stdout, status=0):
         """tailscale whois --json ADDR stand-in: records its arguments, prints stdout, exits status."""

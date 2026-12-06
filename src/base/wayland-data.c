@@ -11,23 +11,23 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #define WL_DATA_IMPLEMENTATION
 #include "clipboard.h"
+#include "file-io.h"
+#include "internal.h"
 #include "include/wayland-backend.h"
 #include "include/wayland-data.h"
 
 #ifdef CONFIG_WAYLAND
 #include <wayland-client.h>
+#include "wl-client.h"
 #include "primary-selection-unstable-v1-client-protocol.h"
 
 #define WRITES_MAX 16
@@ -144,32 +144,6 @@ static struct {
     size_t nwrites;
 } ds;
 
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/* A requester may close its end first: no SIGPIPE for the program. */
-static ssize_t write_quiet(int fd, const void *buf, size_t size)
-{
-    sigset_t pipe_set, old, pending;
-    sigemptyset(&pipe_set);
-    sigaddset(&pipe_set, SIGPIPE);
-    int was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
-    sigprocmask(SIG_BLOCK, &pipe_set, &old);
-    ssize_t n = write(fd, buf, size);
-    int err = errno;
-    if (n < 0 && err == EPIPE && !was_pending) {
-        struct timespec zero = { 0, 0 };
-        while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR) {}
-    }
-    sigprocmask(SIG_SETMASK, &old, NULL);
-    errno = err;
-    return n;
-}
-
 static void queue_write(int fd, struct blob *b)
 {
     int flags = fcntl(fd, F_GETFL);
@@ -179,7 +153,7 @@ static void queue_write(int fd, struct blob *b)
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     b->refs++;
-    ds.writes[ds.nwrites++] = (struct pending){ .fd = fd, .blob = b, .until = now_ms() + WRITE_TIMEOUT_MS };
+    ds.writes[ds.nwrites++] = (struct pending){ .fd = fd, .blob = b, .until = base_monotonic_ms() + WRITE_TIMEOUT_MS };
 }
 
 static void write_end(size_t i)
@@ -520,7 +494,7 @@ int wl_data_poll(struct pollfd *out, size_t max)
 
 void wl_data_dispatch(const struct pollfd *fds, size_t count)
 {
-    int64_t now = now_ms();
+    int64_t now = base_monotonic_ms();
     for (size_t i = 0; i < ds.nwrites;) {
         struct pending *w = &ds.writes[i];
         short ready = 0;
@@ -529,7 +503,7 @@ void wl_data_dispatch(const struct pollfd *fds, size_t count)
         }
         int end = now >= w->until || (ready & (POLLERR | POLLNVAL));
         while (!end && (ready & POLLOUT) && w->done < w->blob->size) {
-            ssize_t n = write_quiet(w->fd, w->blob->data + w->done, w->blob->size - w->done);
+            ssize_t n = base_write_no_sigpipe(w->fd, w->blob->data + w->done, w->blob->size - w->done);
             if (n > 0) w->done += (size_t)n;
             else if (n < 0 && errno == EINTR) continue;
             else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
@@ -544,7 +518,7 @@ void wl_data_dispatch(const struct pollfd *fds, size_t count)
 int wl_data_timeout(void)
 {
     if (ds.nwrites == 0) return -1;
-    int64_t now = now_ms(), soonest = INT64_MAX;
+    int64_t now = base_monotonic_ms(), soonest = INT64_MAX;
     for (size_t i = 0; i < ds.nwrites; i++) {
         if (ds.writes[i].until < soonest) soonest = ds.writes[i].until;
     }
@@ -583,27 +557,19 @@ static int selection_sync_until(struct wl_display *display, int64_t until)
     while (!done) {
         if (wl_display_dispatch_pending(display) < 0) break;
         if (done) break;
-        int64_t left = until - now_ms();
+        int64_t left = until - base_monotonic_ms();
         if (left <= 0) { status = CLIPBOARD_BUSY; break; }
-        if (wl_display_prepare_read(display) < 0) continue;
-        struct pollfd fds[1 + WRITES_MAX] = { { .fd = wl_display_get_fd(display), .events = POLLIN } };
-        if (wl_display_flush(display) < 0) {
-            if (errno != EAGAIN && errno != EINTR) {
-                wl_display_cancel_read(display);
-                break;
-            }
-            fds[0].events |= POLLOUT;
-        }
+        struct pollfd fds[1 + WRITES_MAX];
+        int prepared = wl_poll_prepare(display, fds);
+        if (prepared < 0) break;
+        if (prepared > 0) continue;
         int n = wl_data_poll(fds + 1, WRITES_MAX);
         int r = poll(fds, (nfds_t)(1 + n), (int)left);
-        int error = errno;
-        if (r > 0 && (fds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
-            if (wl_display_read_events(display) < 0) break;
-        } else {
-            wl_display_cancel_read(display);
+        if (wl_poll_finish(display, fds[0].revents, r) < 0) {
+            if (r < 0 && errno == EINTR) continue;
+            break;
         }
-        if (r < 0 && error == EINTR) continue;
-        if (r < 0 || (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+        if (fds[0].revents & (POLLERR | POLLHUP)) break;
         if (!r) { status = CLIPBOARD_BUSY; break; }
         wl_data_dispatch(fds + 1, (size_t)n);
     }
@@ -712,7 +678,7 @@ static int selection_change(int which, unsigned kind, const void *data, size_t s
     if (!ds.display || !serial || !selection_ready(which, focus)) return CLIPBOARD_FAILED;
     if (ds.selection_busy) return CLIPBOARD_BUSY;
     ds.selection_busy = 1;
-    int64_t until = now_ms() + CLIPBOARD_TIMEOUT_MS;
+    int64_t until = base_monotonic_ms() + CLIPBOARD_TIMEOUT_MS;
     int status = selection_sync_until(ds.display, until);
     struct offered *o = NULL;
     if (status != CLIPBOARD_OK) goto out;
@@ -766,36 +732,16 @@ int wl_data_clipboard_clear(int primary)
     return selection_change(primary ? CLIPBOARD_PRIMARY : CLIPBOARD_REGULAR, 0, NULL, 0);
 }
 
-/* Bytes as the host clipboard service returns them: a sealed memfd. */
-static int sealed(const char *data, size_t size, int *fd)
-{
-    int m = memfd_create("clipboard-data", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    if (m < 0) return CLIPBOARD_FAILED;
-    for (size_t done = 0; done < size;) {
-        ssize_t n = write(m, data + done, size - done);
-        if (n > 0) done += (size_t)n;
-        else if (n < 0 && errno == EINTR) continue;
-        else { close(m); return CLIPBOARD_FAILED; }
-    }
-    if (fcntl(m, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) < 0 ||
-        lseek(m, 0, SEEK_SET) < 0) {
-        close(m);
-        return CLIPBOARD_FAILED;
-    }
-    *fd = m;
-    return CLIPBOARD_OK;
-}
-
 /* Another client's bytes through a pipe it writes itself: bounded by the
  * host service's deadline and size limit, never waiting for our own loop. */
 static int read_offer(int in, int *fd, size_t *size)
 {
     size_t cap = 0, len = 0;
     char *buf = NULL;
-    int64_t until = now_ms() + CLIPBOARD_TIMEOUT_MS;
+    int64_t until = base_monotonic_ms() + CLIPBOARD_TIMEOUT_MS;
     int status = CLIPBOARD_OK;
     for (;;) {
-        int64_t left = until - now_ms();
+        int64_t left = until - base_monotonic_ms();
         struct pollfd p = { .fd = in, .events = POLLIN };
         int r = left > 0 ? poll(&p, 1, (int)left) : 0;
         if (r < 0 && errno == EINTR) continue;
@@ -819,8 +765,11 @@ static int read_offer(int in, int *fd, size_t *size)
         }
     }
     close(in);
-    if (status == CLIPBOARD_OK) status = sealed(buf ? buf : "", len, fd);
-    if (status == CLIPBOARD_OK) *size = len;
+    if (status == CLIPBOARD_OK) {
+        *fd = base_memfd_sealed("clipboard-data", len, buf ? buf : "");
+        if (*fd >= 0) *size = len;
+        else status = CLIPBOARD_FAILED;
+    }
     free(buf);
     return status;
 }
@@ -837,9 +786,10 @@ int wl_data_clipboard_get(int primary, const char *mime, int *out_fd, size_t *ou
     struct offered *o = ds.own[which];
     if (o) {
         if (!(o->kind & want)) return CLIPBOARD_NO_TEXT;
-        int status = sealed(o->blob->data, o->blob->size, out_fd);
-        if (status == CLIPBOARD_OK) *out_size = o->blob->size;
-        return status;
+        *out_fd = base_memfd_sealed("clipboard-data", o->blob->size, o->blob->data);
+        if (*out_fd < 0) return CLIPBOARD_FAILED;
+        *out_size = o->blob->size;
+        return CLIPBOARD_OK;
     }
     void *offer = selection_offer(which);
     if (!offer) return CLIPBOARD_EMPTY;

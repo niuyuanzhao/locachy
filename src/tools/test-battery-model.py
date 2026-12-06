@@ -13,6 +13,7 @@ import errno
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -507,16 +509,15 @@ def run_tests(scratch):
 
     # 17. Direct module unit checks for argv construction, manifest validation, and reload signaling.
     mod = load_module()
-    argv_root_ns = mod.build_download_argv(
+    argv_root_ns = mod.download_policy(
         model_spec["url"],
-        model_spec["size"],
         curl_bin="curl",
         netns="locachy-net",
         drop_privs=True,
         allow_file_url=False,
         euid=0,
         already_in_netns=False,
-    )
+    ).argv(model_spec["url"], model_spec["size"])
     check(
         "root download argv places ip netns exec outermost and setpriv nobody before curl",
         argv_root_ns[:12] == [
@@ -528,16 +529,15 @@ def run_tests(scratch):
         f"argv={argv_root_ns!r}",
     )
 
-    argv_nonroot_ns = mod.build_download_argv(
+    argv_nonroot_ns = mod.download_policy(
         model_spec["url"],
-        model_spec["size"],
         curl_bin="curl",
         netns="locachy-net",
         drop_privs=True,
         allow_file_url=False,
         euid=1000,
         already_in_netns=False,
-    )
+    ).argv(model_spec["url"], model_spec["size"])
     check(
         "non-root download argv keeps ip netns exec and omits setpriv",
         argv_nonroot_ns[:5] == ["ip", "netns", "exec", "locachy-net", "curl"]
@@ -545,16 +545,15 @@ def run_tests(scratch):
         f"argv={argv_nonroot_ns!r}",
     )
 
-    argv_in_ns = mod.build_download_argv(
+    argv_in_ns = mod.download_policy(
         model_spec["url"],
-        model_spec["size"],
         curl_bin="curl",
         netns="locachy-net",
         drop_privs=False,
         allow_file_url=False,
         euid=0,
         already_in_netns=True,
-    )
+    ).argv(model_spec["url"], model_spec["size"])
     check(
         "already-in-netns argv skips ip netns exec",
         argv_in_ns[0] == "curl" and "ip" not in argv_in_ns,
@@ -563,9 +562,8 @@ def run_tests(scratch):
 
     bad_ns_rejected = False
     try:
-        mod.build_download_argv(
+        mod.download_policy(
             model_spec["url"],
-            model_spec["size"],
             curl_bin="curl",
             netns="../evil",
             drop_privs=False,
@@ -576,6 +574,45 @@ def run_tests(scratch):
     except mod.Failure:
         bad_ns_rejected = True
     check("invalid netns name with path traversal is rejected", bad_ns_rejected)
+
+    command = [sys.executable, "-I", "-c", "import sys; sys.stderr.buffer.write(b'x' * 100000); "
+               "sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+    payload = b"a" * 100000
+    result = mod.lsys.capture_command(command, input_data=payload, stderr_limit=32, max_output=len(payload),
+                                      deadline=time.monotonic() + 5)
+    check("capture drains bounded stderr concurrently with input and stdout",
+          result.stdout == payload and result.stderr == b"x" * 32)
+    stage = io.BytesIO()
+    try:
+        mod.lsys.capture_command(command, input_data=payload, stdout=stage,
+                                 max_output=32, deadline=time.monotonic() + 5)
+    except mod.lsys.OutputLimitExceeded:
+        check("capture refuses an oversized chunk before writing it", stage.tell() <= 32)
+    else:
+        check("capture refuses an oversized chunk before writing it", False)
+    try:
+        mod.lsys.capture_command([sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+                                 deadline=time.monotonic() + 0.1)
+    except subprocess.TimeoutExpired:
+        check("capture terminates a command that exceeds its deadline", True)
+    else:
+        check("capture terminates a command that exceeds its deadline", False)
+
+    net = mod.locachy_network
+    fixture = scratch / "stream-https-fixture"
+    fixture.write_bytes(payload)
+    receipt, progress = io.BytesIO(), []
+    streamer = scratch / "stream-curl"
+    streamer.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
+                        f"sys.stdout.buffer.write(Path({str(fixture)!r}).read_bytes())\n")
+    streamer.chmod(0o755)
+    policy = net.HttpsPolicy(curl=str(streamer), deadline=time.monotonic() + 5)
+    digest = hashlib.sha512(payload).hexdigest()
+    transfer = net.stream_https("https://fixture.invalid/artifact", receipt, policy=policy,
+                                expected_size=len(payload), digest=("sha512", digest), progress=progress.append)
+    check("stream verifies exactly the bytes written and reports cumulative progress",
+          transfer.size == len(payload) and transfer.hexdigest == digest and receipt.getvalue() == payload
+          and progress[-1:] == [len(payload)])
 
     bad_manifests = [
         ("dot-prefixed filename", dict(model_spec, filename=".hidden.tflite"), preproc_spec),

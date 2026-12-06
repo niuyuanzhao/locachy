@@ -34,6 +34,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+from gettext import bindtextdomain, textdomain, gettext as _
 import json
 import os
 from pathlib import Path
@@ -56,12 +57,14 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (str(Path(__file__).resolve().parent), "/usr/local/lib/locachy") if d not in sys.path]
 try:
     import locachy_config  # the one rc.conf reader and locked, atomic configuration/state writer
+    import locachy_storage
+    import locachy_sys
     import locachy_vm      # shared QEMU, OVMF, QMP, virtiofsd and swtpm helpers
 except ImportError as _e:
     sys.exit(f"locachy-winmaint: shared helper module is not installed ({_e})")
 
-STATE_DIR = Path("/var/lib/locachy/winmaint")
-STATE_FILE = STATE_DIR / "state.json"
+STATE_FILE = Path(locachy_storage.DEFAULT_WINMAINT_STATE)
+STATE_DIR = STATE_FILE.parent
 SHRINK_PLAN_FILE = STATE_DIR / "shrink-plan.conf"
 SHRINK_STATUS_RUN = Path("/run/winmaint-shrink.status")
 SHRINK_STATUS_VAR = STATE_DIR / "shrink-last.status"
@@ -113,13 +116,13 @@ def read_rc_int(key, default, lo, hi):
         raise WinMaintError(f'{RC_CONF_PATH}: {key}="{raw}" is not a whole number of GiB from {lo} to {hi}')
     return int(raw)
 
-GPT_TYPE_ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
-GPT_TYPE_MSR = "e3c9e316-0b5c-4db8-817d-f92df00215ae"
-GPT_TYPE_BASIC = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
-
-LABEL_ESP = "LOCACHY_WIN_ESP"
-LABEL_MSR = "LOCACHY_WIN_MSR"
-LABEL_C = "LOCACHY_WIN_C"
+# Physical labels are shared with the storage inventory. This order is also
+# the virtual GPT entry order and the order of the three partition mappings.
+WINMAINT_PARTITIONS = dict(zip(locachy_storage.WINMAINT_PART_LABELS, (
+    ("esp", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
+    ("msr", "e3c9e316-0b5c-4db8-817d-f92df00215ae"),
+    ("c", "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"),
+), strict=True))
 FAT_LABEL_ESP = "WINMAINT_EP"
 
 
@@ -136,6 +139,7 @@ _EFI = _efi_module()
 LOCACHY_EFI_LABEL = _EFI.LABEL
 WIN_EFI_LABEL = _EFI.WINMAINT_LABEL
 WIN_EFI_LOADER = _EFI.WINMAINT_LOADER
+FALLBACK_EFI_LOADER = "/EFI/BOOT/BOOTX64.EFI"
 # boot-default windows: the firmware entry that starts Windows first (locachy-efi
 # --windows-first). The Windows-side guard reads this description too.
 WIN_FIRST_LABEL = _EFI.WINFIRST_LABEL
@@ -166,24 +170,14 @@ def is_root():
 
 
 def run_cmd(args, input_text=None, check=True, timeout=120):
-    env = dict(os.environ, LC_ALL="C")
-    res = subprocess.run(
-        args,
-        input=input_text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
+    res = locachy_sys.capture_command(args, input_data=input_text, text=True, check=False,
+                                      env=dict(os.environ, LC_ALL="C"), deadline=time.monotonic() + timeout)
     if check and res.returncode != 0:
-        msg = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
-        raise RuntimeError(f"{' '.join(str(a) for a in args)}: {msg}")
+        raise RuntimeError(f"{' '.join(str(a) for a in args)}: {locachy_sys.command_detail(res)}")
     return res
 
 
-def partition_child(disk, number):
-    sep = "p" if re.search(r"[0-9]$", disk) else ""
-    return f"{disk}{sep}{int(number)}"
+partition_child = locachy_sys.partition_path
 
 
 def efi_helper_path():
@@ -228,7 +222,7 @@ def winiso_path(kind):
     except OSError:
         regular = False
     if not regular:
-        why = res.stderr.strip() or f"exit {res.returncode}, output {res.stdout.strip()!r}"
+        why = locachy_sys.command_detail(res)
         print(f"locachy-winmaint: warning: locachy-winiso path {kind} gave no usable path ({why})", file=sys.stderr)
         return None
     return path
@@ -265,50 +259,30 @@ def request_reboot():
 # Exclusive locking (blocks boot-once/reclaim while VM or mutation is active)
 # ---------------------------------------------------------------------------
 
-class WinmaintLock:
-    def __init__(self, path=None, nonblocking=True):
-        self.path = Path(os.path.abspath(path if path is not None else LOCK_PATH))
-        self.nonblocking = nonblocking
-        self._cm = None
-        self.fd = None
-
-    def __enter__(self):
-        self._cm = locachy_config.file_lock(self.path, nonblocking=self.nonblocking)
+@contextlib.contextmanager
+def winmaint_lock(path=None, *, nonblocking=True):
+    """Hold the mutation lock without misreporting errors in the mutation as contention."""
+    with contextlib.ExitStack() as stack:
         try:
-            self.fd = self._cm.__enter__()
-        except OSError as e:
-            self._cm = None
-            if e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise RuntimeError("Maintenance Windows lock is busy (VM or disk operation active)") from None
-            raise
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self._cm is not None:
-            cm, self._cm, self.fd = self._cm, None, None
-            return cm.__exit__(exc_type, exc, tb)
-        return False
+            stack.enter_context(locachy_config.file_lock(
+                os.path.abspath(path if path is not None else LOCK_PATH), nonblocking=nonblocking))
+        except BlockingIOError:
+            raise RuntimeError("Maintenance Windows lock is busy (VM or disk operation active)") from None
+        yield
 
 
 def is_lock_held(path=None):
-    p = Path(path) if path is not None else LOCK_PATH
-    if not p.exists():
-        return False
     try:
-        fd = os.open(str(p), os.O_RDWR | os.O_CLOEXEC)
+        with locachy_sys.flock_at(None, path if path is not None else LOCK_PATH,
+                                  locachy_sys.LockSpec(create=False, writable=False), deadline=time.monotonic()):
+            return False
+    except BlockingIOError:
+        return True
     except OSError:
         return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    except OSError as e:
-        return e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
-    finally:
-        os.close(fd)
 
 
-# The VM disk is attached while DM_DEV exists (vm-attach to vm-detach): the WinmaintLock is
+# The VM disk is attached while DM_DEV exists (vm-attach to vm-detach): the mutation lock is
 # a short mutation lock now, and the VM's run is told by its mapped disk.
 def vm_attached():
     return os.path.lexists(DM_DEV)
@@ -352,9 +326,9 @@ def _device_size_bytes(fd):
     return st.st_size
 
 
-def parse_gpt_disk(path):
+def parse_gpt_disk(path, *, stream=None):
     """Read and validate a GPT disk or raw disk image without requiring root."""
-    with open(path, "rb") as f:
+    with (open(path, "rb") if stream is None else contextlib.nullcontext(stream)) as f:
         size_bytes = _device_size_bytes(f.fileno())
         if size_bytes < 68 * SECTOR_SIZE:
             raise RuntimeError(f"{path}: disk too small for GPT ({size_bytes} bytes)")
@@ -538,18 +512,15 @@ def _parse_gpt_readonly(path, lsblk_cache=None):
 def find_winmaint_triplet(gpt):
     """Locate and validate the (ESP, MSR, C) triplet in a parsed GPT dict."""
     by_name = {p["name"]: p for p in gpt["partitions"]}
-    esp = by_name.get(LABEL_ESP)
-    msr = by_name.get(LABEL_MSR)
-    winc = by_name.get(LABEL_C)
-    if not (esp and msr and winc):
+    if not WINMAINT_PARTITIONS.keys() <= by_name.keys():
         return None
-    if esp["type_guid"] != GPT_TYPE_ESP:
-        raise RuntimeError(f"{LABEL_ESP} has wrong GPT type {esp['type_guid']}")
-    if msr["type_guid"] != GPT_TYPE_MSR:
-        raise RuntimeError(f"{LABEL_MSR} has wrong GPT type {msr['type_guid']}")
-    if winc["type_guid"] != GPT_TYPE_BASIC:
-        raise RuntimeError(f"{LABEL_C} has wrong GPT type {winc['type_guid']}")
-    return {"esp": esp, "msr": msr, "c": winc}
+    triplet = {}
+    for label, (key, type_guid) in WINMAINT_PARTITIONS.items():
+        part = by_name[label]
+        if part["type_guid"] != type_guid:
+            raise RuntimeError(f"{label} has wrong GPT type {part['type_guid']}")
+        triplet[key] = part
+    return triplet
 
 
 def _pack_pmbr(total_sectors):
@@ -623,50 +594,21 @@ def build_virtual_gpt_blobs(disk_guid, triplet):
     written inside QEMU matches bare-metal GPT headers 1-to-1, while exposing
     ZERO sectors of LOCachy's p1/p2/p3 partitions.
     """
-    esp_sec = int(triplet["esp"]["sectors"])
-    msr_sec = int(triplet["msr"]["sectors"])
-    c_sec = int(triplet["c"]["sectors"])
-    if esp_sec <= 0 or msr_sec <= 0 or c_sec <= 0:
-        raise ValueError("partition sector counts must be positive")
-
-    esp_start = HEAD_SECTORS
-    esp_end = esp_start + esp_sec - 1
-    msr_start = esp_end + 1
-    msr_end = msr_start + msr_sec - 1
-    c_start = msr_end + 1
-    c_end = c_start + c_sec - 1
-    tail_start = c_end + 1
+    tail_start = HEAD_SECTORS
+    virt_entries, partitions = [], {}
+    for label, (key, _) in WINMAINT_PARTITIONS.items():
+        part = triplet[key]
+        sectors = int(part["sectors"])
+        if sectors <= 0:
+            raise ValueError("partition sector counts must be positive")
+        partitions[key] = bounds = {"start_lba": tail_start, "end_lba": tail_start + sectors - 1,
+                                    "sectors": sectors, "part_guid": part["part_guid"]}
+        virt_entries.append(dict(bounds, type_guid=part["type_guid"], attributes=part.get("attributes", 0), name=label))
+        tail_start += sectors
     total_sectors = tail_start + TAIL_SECTORS
-
     first_usable = 34
     last_usable = total_sectors - 34
 
-    virt_entries = [
-        {
-            "type_guid": triplet["esp"]["type_guid"],
-            "part_guid": triplet["esp"]["part_guid"],
-            "start_lba": esp_start,
-            "end_lba": esp_end,
-            "attributes": triplet["esp"].get("attributes", 0),
-            "name": LABEL_ESP,
-        },
-        {
-            "type_guid": triplet["msr"]["type_guid"],
-            "part_guid": triplet["msr"]["part_guid"],
-            "start_lba": msr_start,
-            "end_lba": msr_end,
-            "attributes": triplet["msr"].get("attributes", 0),
-            "name": LABEL_MSR,
-        },
-        {
-            "type_guid": triplet["c"]["type_guid"],
-            "part_guid": triplet["c"]["part_guid"],
-            "start_lba": c_start,
-            "end_lba": c_end,
-            "attributes": triplet["c"].get("attributes", 0),
-            "name": LABEL_C,
-        },
-    ]
     entries_blob = _pack_gpt_entries(virt_entries)
     entries_crc = zlib.crc32(entries_blob) & 0xFFFFFFFF
 
@@ -705,23 +647,18 @@ def build_virtual_gpt_blobs(disk_guid, triplet):
         "head_sectors": HEAD_SECTORS,
         "tail_sectors": TAIL_SECTORS,
         "tail_start": tail_start,
-        "esp": {"start_lba": esp_start, "end_lba": esp_end, "sectors": esp_sec, "part_guid": triplet["esp"]["part_guid"]},
-        "msr": {"start_lba": msr_start, "end_lba": msr_end, "sectors": msr_sec, "part_guid": triplet["msr"]["part_guid"]},
-        "c": {"start_lba": c_start, "end_lba": c_end, "sectors": c_sec, "part_guid": triplet["c"]["part_guid"]},
+        **partitions,
     }
     return bytes(head), bytes(tail), layout
 
 
 def dm_linear_table(loop_head, esp_dev, msr_dev, c_dev, loop_tail, layout):
     """Build the 5-segment dm-linear table string for dmsetup create."""
-    lines = [
-        f"0 {layout['head_sectors']} linear {loop_head} 0",
-        f"{layout['esp']['start_lba']} {layout['esp']['sectors']} linear {esp_dev} 0",
-        f"{layout['msr']['start_lba']} {layout['msr']['sectors']} linear {msr_dev} 0",
-        f"{layout['c']['start_lba']} {layout['c']['sectors']} linear {c_dev} 0",
-        f"{layout['tail_start']} {layout['tail_sectors']} linear {loop_tail} 0",
-    ]
-    return "\n".join(lines) + "\n"
+    segments = [(0, layout["head_sectors"], loop_head)]
+    for (key, _), dev in zip(WINMAINT_PARTITIONS.values(), (esp_dev, msr_dev, c_dev), strict=True):
+        segments.append((layout[key]["start_lba"], layout[key]["sectors"], dev))
+    segments.append((layout["tail_start"], layout["tail_sectors"], loop_tail))
+    return "".join(f"{start} {sectors} linear {dev} 0\n" for start, sectors, dev in segments)
 
 
 # ---------------------------------------------------------------------------
@@ -830,30 +767,9 @@ def state_from_gpt(gpt, disk_path, on_root_disk=False, root_part_uuid=""):
         "on_root_disk": bool(on_root_disk),
         "root_part_uuid": root_part_uuid.lower() if root_part_uuid else "",
         "partitions": {
-            "esp": {
-                "partn": triplet["esp"]["partn"],
-                "part_guid": triplet["esp"]["part_guid"],
-                "type_guid": triplet["esp"]["type_guid"],
-                "start_lba": triplet["esp"]["start_lba"],
-                "sectors": triplet["esp"]["sectors"],
-                "name": LABEL_ESP,
-            },
-            "msr": {
-                "partn": triplet["msr"]["partn"],
-                "part_guid": triplet["msr"]["part_guid"],
-                "type_guid": triplet["msr"]["type_guid"],
-                "start_lba": triplet["msr"]["start_lba"],
-                "sectors": triplet["msr"]["sectors"],
-                "name": LABEL_MSR,
-            },
-            "c": {
-                "partn": triplet["c"]["partn"],
-                "part_guid": triplet["c"]["part_guid"],
-                "type_guid": triplet["c"]["type_guid"],
-                "start_lba": triplet["c"]["start_lba"],
-                "sectors": triplet["c"]["sectors"],
-                "name": LABEL_C,
-            },
+            key: {field: triplet[key][field]
+                  for field in ("partn", "part_guid", "type_guid", "start_lba", "sectors", "name")}
+            for key, _ in WINMAINT_PARTITIONS.values()
         },
     }
 
@@ -863,14 +779,14 @@ def load_state(path=None):
 
 
 def save_state(state, path=None):
-    """state.json through the shared locked transaction (callers hold WinmaintLock for their
+    """state.json through the shared locked transaction (callers hold winmaint_lock for their
     read-modify-write)."""
-    locachy_config.write_json_atomic(STATE_FILE if path is None else path, state, mode=0o600)
+    locachy_config.write_json_record(STATE_FILE if path is None else path, state)
 
 
 def state_path_for_root(root):
     """state.json of the system installed under root ("/" is this running system)."""
-    return Path(root) / "var/lib/locachy/winmaint/state.json"
+    return Path(root) / locachy_storage.DEFAULT_WINMAINT_STATE.lstrip("/")
 
 
 # The container entry locachy-app runs Windows by: written with the Maintenance
@@ -934,7 +850,7 @@ def verify_state_against_gpt(state, gpt):
     triplet = find_winmaint_triplet(gpt)
     if not triplet:
         raise RuntimeError("Maintenance Windows partitions missing from GPT")
-    for key in ("esp", "msr", "c"):
+    for key, _ in WINMAINT_PARTITIONS.values():
         rec = state["partitions"][key]
         live = triplet[key]
         if live["part_guid"].lower() != rec["part_guid"].lower():
@@ -1230,8 +1146,7 @@ def measure_ext4_usage(dev):
     r = run_cmd(["resize2fs", "-P", dev], check=False)
     combined = r.stdout + "\n" + r.stderr
     if r.returncode != 0:
-        detail = r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}"
-        raise WinMaintError(f"resize2fs -P failed on {dev}: {detail}")
+        raise WinMaintError(f"resize2fs -P failed on {dev}: {locachy_sys.command_detail(r)}")
     m = re.search(r"Estimated minimum size of the filesystem:\s*(\d+)", combined)
     if not m:
         raise WinMaintError(
@@ -1242,49 +1157,11 @@ def measure_ext4_usage(dev):
 
 
 def free_tail_sectors(gpt):
-    """Contiguous unallocated sectors after the last partition up to last_lba."""
-    if not gpt["partitions"]:
-        start = max(ALIGN_SECTORS, gpt["first_lba"])
-    else:
-        last_end = max(p["end_lba"] for p in gpt["partitions"])
-        start = ((last_end + ALIGN_SECTORS) // ALIGN_SECTORS) * ALIGN_SECTORS
-    if start > gpt["last_lba"]:
-        return 0, start
-    return gpt["last_lba"] - start + 1, start
+    return locachy_storage.partition_tail(gpt["first_lba"], gpt["last_lba"],
+                                          (p["end_lba"] for p in gpt["partitions"]), alignment=ALIGN_SECTORS)
 
 
-def live_medium_disks():
-    """Whole disks the live medium was started from (archiso's boot mount): never a target.
-    Fails closed: when the boot mount exists but the live disk cannot be named (findmnt or
-    lsblk fails, or the source is not a block device), this raises instead of reporting no
-    live medium, so the boot USB is never offered or partitioned on a guess."""
-    mount = "/run/archiso/bootmnt"
-    fm = run_cmd(["findmnt", "--noheadings", "--output", "SOURCE", "--mountpoint", mount], check=False)
-    src = fm.stdout.strip() if fm.returncode == 0 else ""
-    if not src:
-        if fm.returncode != 0 and not os.path.lexists(mount):
-            return set()  # no boot mount here: an installed system, no live medium to protect
-        why = (fm.stderr or fm.stdout).strip() or f"exit {fm.returncode}"
-        raise WinMaintError(f"cannot read the live medium mount {mount} ({why}); refusing to guess the live disk")
-    if not src.startswith("/dev/"):
-        raise WinMaintError(f"live medium {mount} is mounted from {src!r}, not a block device; refusing to guess the disk")
-    ls = run_cmd(["lsblk", "--json", "--nodeps", "--paths", "--output", "PATH,TYPE,PKNAME", src], check=False)
-    if ls.returncode != 0:
-        why = (ls.stderr or ls.stdout).strip() or f"exit {ls.returncode}"
-        raise WinMaintError(f"lsblk could not name the live medium {src} ({why})")
-    try:
-        devs = json.loads(ls.stdout or "{}").get("blockdevices") or []
-    except (ValueError, AttributeError) as e:
-        raise WinMaintError(f"lsblk gave no usable answer for the live medium {src}: {e}") from None
-    disks = set()
-    for dev in devs:
-        if dev.get("type") == "part" and dev.get("pkname"):
-            disks.add(dev["pkname"])
-        elif dev.get("path"):
-            disks.add(dev["path"])
-    if not disks:
-        raise WinMaintError(f"lsblk names no disk for the live medium {src}")
-    return disks
+live_medium_disks = locachy_storage.live_medium_disks
 
 
 def candidate_disks(root_disk=None):
@@ -1333,11 +1210,9 @@ def append_tail_triplet_sfdisk(disk_path, win_c_gib, win_esp_mib=WIN_ESP_MIB,
         raise RuntimeError(
             f"{disk_path}: need {need_sectors // 2048} MiB free tail space, only {avail // 2048} MiB available"
         )
-    script = (
-        f"size={int(win_esp_mib)}M,type={GPT_TYPE_ESP.upper()},name={LABEL_ESP}\n"
-        f"size={int(win_msr_mib)}M,type={GPT_TYPE_MSR.upper()},name={LABEL_MSR}\n"
-        f"size={win_c_mib}M,type={GPT_TYPE_BASIC.upper()},name={LABEL_C}\n"
-    )
+    sizes = {"esp": int(win_esp_mib), "msr": int(win_msr_mib), "c": win_c_mib}
+    script = "".join(f"size={sizes[key]}M,type={guid.upper()},name={label}\n"
+                     for label, (key, guid) in WINMAINT_PARTITIONS.items())
     cmd = ["sfdisk", "--no-reread", "--append", str(disk_path)]
     run_cmd(cmd, input_text=script)
     if not is_image:
@@ -1372,56 +1247,44 @@ def format_winmaint_esp_and_msr(disk_path, triplet, is_image=False):
         f.flush()
 
 
-def sanitize_esp_blockdev(esp_dev):
-    """Layer-1 defense on a real FAT32 partition: strip \\EFI\\BOOT\\BOOTX64.EFI."""
-    removed = []
-    bootmgfw_present = False
-    with tempfile.TemporaryDirectory(prefix="winmaint-esp-") as mnt:
-        run_cmd(["mount", "-t", "vfat", "-o", "nosuid,nodev,noexec", esp_dev, mnt])
+def esp_boot_files(device, *, offset_bytes=0, strip_fallback=False) -> dict[str, bool | list[str] | None]:
+    """Probe FAT directly. Mutations hold winmaint_lock and exclude the VM."""
+    spec = f"{device}@@{int(offset_bytes)}" if offset_bytes else str(device)
+    if strip_fallback and _is_block_device_path(device):
+        refuse_mounted((device,))  # raw mtools writes must not race the kernel FAT cache
+    removed, installed = [], None
+    loaders = [(WIN_EFI_LOADER.replace("\\", "/"), False)]
+    if strip_fallback:
+        loaders.insert(0, (FALLBACK_EFI_LOADER, True))
+    for loader, strip in loaders:
+        directory = "::" + loader.rsplit("/", 1)[0]
         try:
-            root = Path(mnt)
-            for dirpath, _dirnames, filenames in os.walk(root):
-                rel_dir = Path(dirpath).relative_to(root).as_posix().lower()
-                for fn in filenames:
-                    fn_l = fn.lower()
-                    if rel_dir == "efi/boot" and fn_l == "bootx64.efi":
-                        p = Path(dirpath) / fn
-                        p.unlink()
-                        removed.append(str(p.relative_to(root)))
-                    elif rel_dir == "efi/microsoft/boot" and fn_l == "bootmgfw.efi":
-                        bootmgfw_present = True
-            os.sync()
-        finally:
-            run_cmd(["umount", mnt], check=False)
-    return {"removed": removed, "bootmgfw_present": bootmgfw_present}
-
-
-def sanitize_esp_image(image_path, offset_sectors):
-    """Layer-1 defense on a raw disk image via mtools (rootless)."""
-    spec = f"{image_path}@@{int(offset_sectors) * SECTOR_SIZE}"
-    removed = []
-    bootmgfw_present = False
-
-    r_boot = run_cmd(["mdir", "-b", "-i", spec, "::/EFI/BOOT"], check=False)
-    if r_boot.returncode == 0:
-        for line in r_boot.stdout.splitlines():
-            item = line.strip()
-            if item.lower().endswith("/bootx64.efi"):
+            listing = run_cmd(["mdir", "-a", "-b", "-i", spec, directory], check=False)
+        except (OSError, subprocess.SubprocessError):
+            if strip_fallback:
+                raise
+            break
+        # In LC_ALL=C mtools emits this diagnostic only for an unmatched argument;
+        # I/O errors also return nonzero, but must not be mistaken for absence.
+        if listing.returncode and listing.stderr.strip() != f'mdir: File "{directory}" not found':
+            if strip_fallback:
+                raise WinMaintError(_("Cannot read the ESP at {device}: {why}").format(
+                    device=device, why=locachy_sys.command_detail(listing)))
+            break
+        files = [item for line in listing.stdout.splitlines() if (item := line.strip()).lower() == "::" + loader.lower()]
+        if strip:
+            for item in files:
                 run_cmd(["mdel", "-i", spec, item])
-                removed.append(item)
-
-    r_ms = run_cmd(["mdir", "-b", "-i", spec, "::/EFI/Microsoft/Boot"], check=False)
-    if r_ms.returncode == 0:
-        for line in r_ms.stdout.splitlines():
-            if line.strip().lower().endswith("/bootmgfw.efi"):
-                bootmgfw_present = True
-    return {"removed": removed, "bootmgfw_present": bootmgfw_present}
+                removed.append(item if offset_bytes else item.removeprefix("::/"))
+        else:
+            installed = bool(files)
+    return {"removed": removed, "bootmgfw_present": installed}
 
 
 def is_triplet_at_tail(gpt, triplet):
     """Ensure no non-managed partition lies after the Maintenance Windows triplet."""
-    managed = {triplet["esp"]["partn"], triplet["msr"]["partn"], triplet["c"]["partn"]}
-    min_start = min(triplet[k]["start_lba"] for k in ("esp", "msr", "c"))
+    managed = {triplet[key]["partn"] for key, _ in WINMAINT_PARTITIONS.values()}
+    min_start = min(triplet[key]["start_lba"] for key, _ in WINMAINT_PARTITIONS.values())
     for p in gpt["partitions"]:
         if p["partn"] in managed:
             continue
@@ -1437,27 +1300,21 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
     if not is_triplet_at_tail(gpt, triplet):
         raise RuntimeError(f"{disk_path}: Maintenance Windows partitions are not at the tail of the disk")
 
-    esp_n = triplet["esp"]["partn"]
-    msr_n = triplet["msr"]["partn"]
-    c_n = triplet["c"]["partn"]
+    managed = [triplet[key]["partn"] for key, _ in WINMAINT_PARTITIONS.values()]
     esp_start = triplet["esp"]["start_lba"]
 
     if not is_image:
         refuse_while_attached("reclaim")
-        for n in (esp_n, msr_n, c_n):
-            pdev = partition_child(disk_path, n)
-            fm = run_cmd(["findmnt", "--noheadings", "--source", pdev], check=False)
-            if fm.returncode == 0 and fm.stdout.strip():
-                raise RuntimeError(f"{pdev} is currently mounted; unmount it before reclaiming")
+        refuse_mounted((partition_child(disk_path, n) for n in managed), reclaim=True)
 
-    run_cmd(["sfdisk", "--no-reread", "--delete", str(disk_path), str(esp_n), str(msr_n), str(c_n)])
+    run_cmd(["sfdisk", "--no-reread", "--delete", str(disk_path), *map(str, managed)])
 
     grew_root = False
     if grow_root and state.get("on_root_disk"):
         root_partn = None
         root_uuid = (state.get("root_part_uuid") or "").lower()
         for p in gpt["partitions"]:
-            if p["partn"] in (esp_n, msr_n, c_n):
+            if p["partn"] in managed:
                 continue
             if root_uuid and p["part_guid"].lower() == root_uuid:
                 root_partn = p["partn"]
@@ -1480,7 +1337,7 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
                 run_cmd(["cryptsetup", "resize", mapper_name])
             run_cmd(["resize2fs", root_info["root_fs_dev"]])
 
-    return {"deleted": [esp_n, msr_n, c_n], "grew_root": grew_root}
+    return {"deleted": managed, "grew_root": grew_root}
 
 
 # ---------------------------------------------------------------------------
@@ -2049,43 +1906,12 @@ def build_seed_image(output_path, virtio_iso=None, virtio_os="w11"):
     scripts, and (with virtio_iso) the viostor and NetKVM drivers as
     $WinPEDriver$ at its root. 16 MiB FAT16 without drivers; FAT32 with drivers."""
     ET.fromstring(AUTOUNATTEND_XML)  # self-validate XML
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="winmaint-seed-") as td:
-        td_path = Path(td)
-        stage = td_path / "stage"
-        stage.mkdir()
-        if virtio_iso:
-            stage_virtio_drivers(virtio_iso, virtio_os, stage)
-        payload = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
-        if payload:
-            size_mib = max(64, payload // (1024 * 1024) + 16)
-            fat_bits = "32"
-        else:
-            size_mib = 16
-            fat_bits = "16"
-        files = {
-            "autounattend.xml": AUTOUNATTEND_XML,
-            "locachy-postinstall.cmd": POSTINSTALL_CMD.replace("\n", "\r\n"),
-            "locachy-register.ps1": REGISTER_PS1.replace("\n", "\r\n"),
-            "locachy-win-shutdown.ps1": SHUTDOWN_PS1.replace("\n", "\r\n"),
-            "locachy-storage.ps1": STORAGE_PS1.replace("\n", "\r\n"),
-            "locachy-return.ps1": RETURN_PS1.replace("\n", "\r\n"),
-        }
-        staged_files = []
-        for name, content in files.items():
-            src = td_path / name
-            src.write_text(content, encoding="utf-8")
-            staged_files.append((name, src))
-
-        def populate(part_img):
-            for name, src in staged_files:
-                run_cmd(["mcopy", "-o", "-i", str(part_img), str(src), f"::/{name}"])
-            if payload:
-                run_cmd(["mcopy", "-s", "-o", "-i", str(part_img), str(stage / "$WinPEDriver$"), "::/"])
-
-        _write_mbr_fat_image(out, size_mib, fat_bits, "WINSEED", populate)
-    return out
+    scripts = {"locachy-postinstall.cmd": POSTINSTALL_CMD, "locachy-register.ps1": REGISTER_PS1,
+               "locachy-win-shutdown.ps1": SHUTDOWN_PS1, "locachy-storage.ps1": STORAGE_PS1,
+               "locachy-return.ps1": RETURN_PS1}
+    files = {"autounattend.xml": AUTOUNATTEND_XML,
+             **{name: script.replace("\n", "\r\n") for name, script in scripts.items()}}
+    return write_seed_image(output_path, virtio_iso, virtio_os, files=files)
 
 
 def build_driver_seed(output_path, virtio_iso, virtio_os="w11"):
@@ -2094,54 +1920,43 @@ def build_driver_seed(output_path, virtio_iso, virtio_os="w11"):
     seed's are: Windows Setup loads drivers from that folder on any removable
     disk (locachy-app attaches it read-only as usb-storage,removable=on).
     Rootless. Returns the absolute path; IMG is replaced as a whole."""
-    out = Path(output_path).absolute()
+    return write_seed_image(Path(output_path).absolute(), virtio_iso, virtio_os)
+
+
+def write_seed_image(output_path, virtio_iso, virtio_os, *, files=None):
+    drivers_only = files is None
+    out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="winmaint-drivers-") as td:
+    with tempfile.TemporaryDirectory(prefix="winmaint-drivers-" if drivers_only else "winmaint-seed-") as td:
         td_path = Path(td)
         stage = td_path / "stage"
         stage.mkdir()
-        stage_virtio_drivers(virtio_iso, virtio_os, stage)
+        if drivers_only or virtio_iso:
+            stage_virtio_drivers(virtio_iso, virtio_os, stage)
         payload = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
-        size_mib = max(16, -(-payload // (1024 * 1024)) + 9)
-        img = td_path / "drivers.img"
+        for name, content in (files or {}).items():
+            (td_path / name).write_text(content, encoding="utf-8")
 
         def populate(part_img):
-            run_cmd(["mcopy", "-s", "-o", "-i", str(part_img), str(stage / "$WinPEDriver$"), "::/"])
+            copy = ["-o", "-i", str(part_img)]
+            for name in files or {}:
+                run_cmd(["mcopy", *copy, str(td_path / name), f"::/{name}"])
+            if drivers_only or payload:
+                run_cmd(["mcopy", "-s", *copy, str(stage / "$WinPEDriver$"), "::/"])
 
-        _write_mbr_fat_image(img, size_mib, "16", "LOCDRIVERS", populate)
-        locachy_config.atomic_write_bytes(out, img.read_bytes(), mode=0o644)
+        if drivers_only:
+            img = td_path / "drivers.img"
+            _write_mbr_fat_image(img, max(16, -(-payload // (1024 * 1024)) + 9), "16", "LOCDRIVERS", populate)
+            locachy_config.atomic_write_bytes(out, img.read_bytes(), mode=0o644)
+        else:
+            size_mib, fat_bits = (max(64, payload // (1024 * 1024) + 16), "32") if payload else (16, "16")
+            _write_mbr_fat_image(out, size_mib, fat_bits, "WINSEED", populate)
     return out
-
-
-def windows_installed(esp_dev, offset_bytes=0):
-    """Whether the Maintenance Windows ESP (a partition, or the attached VM disk at the ESP's
-    offset) holds \\EFI\\Microsoft\\Boot\\bootmgfw.efi, read with mtools (never mounted, never
-    written); None when it cannot be read."""
-    if not os.access(str(esp_dev), os.R_OK):
-        return None
-    spec = f"{esp_dev}@@{int(offset_bytes)}" if offset_bytes else str(esp_dev)
-    try:
-        if run_cmd(["mdir", "-b", "-i", spec, "::/"], check=False).returncode != 0:
-            return None
-        res = run_cmd(["mdir", "-b", "-i", spec, "::/EFI/Microsoft/Boot"], check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return res.returncode == 0 and any(line.strip().lower().endswith("/bootmgfw.efi")
-                                       for line in res.stdout.splitlines())
 
 
 # ---------------------------------------------------------------------------
 # QEMU / KVM in-OS runner (NVMe over dm-linear + private OVMF + swtpm)
 # ---------------------------------------------------------------------------
-
-pick_first_existing = locachy_vm.pick_first_existing
-q35_machine_type = locachy_vm.q35_machine_type
-qemu_device_names = locachy_vm.qemu_device_names
-choose_netdev = locachy_vm.choose_netdev
-qemu_gtk_display = locachy_vm.qemu_gtk_display
-qmp_execute = locachy_vm.qmp_command
-_qmp_is_listening = locachy_vm.qmp_is_listening
-
 
 def discover_ovmf_firmware():
     """Return (ovmf_code, ovmf_vars_template), preferring QEMU firmware descriptors unless
@@ -2155,14 +1970,6 @@ def discover_ovmf_firmware():
         vars_candidates=OVMF_VARS_CANDIDATES,
         prefer_descriptors=not overridden,
     )
-
-
-def find_virtiofsd():
-    return locachy_vm.find_virtiofsd(missing_msg="--share-dir needs virtiofsd (install it, for example at /usr/lib/virtiofsd)")
-
-
-def virtiofsd_argv(binary, host_dir, sock_path):
-    return locachy_vm.virtiofsd_argv(host_dir, sock_path, binary=binary, sandbox="namespace")
 
 
 def parse_share_dir(raw, index):
@@ -2198,114 +2005,43 @@ def build_qemu_argv(
     share_sockets=(),
     sandbox=True,
 ):
-    """QEMU argv for the Windows VM."""
+    """QEMU argv for the Windows VM (delegates to locachy_vm.build_vm_argv)."""
     if disk_bus not in VM_DISK_BUSES:
         raise ValueError(f"unknown disk bus {disk_bus!r}")
-    if nic not in VM_NICS:
-        raise ValueError(f"unknown NIC {nic!r}")
     if netdev not in ("user", "passt"):
         raise ValueError(f"unknown netdev {netdev!r}")
     if gpu not in VM_GPUS:
         raise ValueError(f"unknown GPU {gpu!r}")
-    nic_model = "virtio-net-pci" if nic == "virtio" else "e1000e"
-    machine = "q35,smm=on" + (",memory-backend=mem" if share_sockets else "")
-    argv = [
-        "qemu-system-x86_64",
-        "-name", locachy_vm.vm_name_tag("locachy-winmaint"),
-        "-enable-kvm",
-        "-machine", machine,
-        "-cpu", HYPERV_CPU,
-        "-smp", str(int(cpus)),
-        "-m", str(int(memory_mib)),
-        *locachy_vm.qemu_pflash_args(ovmf_code, ovmf_vars),
-    ]
-    if sandbox:
-        argv += ["-sandbox", "on,obsolete=deny,elevateprivileges=deny,"
-                 f"spawn={'allow' if netdev == 'passt' else 'deny'},resourcecontrol=deny"]
-    if share_sockets:
-        argv += locachy_vm.qemu_memfd_args(memory_mib)
-    argv += locachy_vm.qemu_disk_args(
-        dm_dev, "raw", bus=disk_bus, aio="io_uring", drive_id="disk0", iothread_id="io0",
-        serial="locachy-winmaint", discard_drive=False, discard_device=(disk_bus == "virtio"),
+    vnc = vnc_addr
+    display = display_spec
+    if not vnc and not display:
+        if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+            display = "gtk"
+        else:
+            display, vnc = "none", "127.0.0.1:0"
+    return locachy_vm.build_vm_argv(
+        "", tag_prefix="locachy-winmaint", qemu="qemu-system-x86_64", os_kind="windows",
+        memory_mib=memory_mib, cpus=cpus, disk_path=dm_dev, disk_fmt="raw", disk_bus=disk_bus,
+        disk_drive_id="disk0", disk_serial="locachy-winmaint", discard_drive=False,
+        discard_device=(disk_bus == "virtio"), aio="io_uring",
+        ovmf_code=ovmf_code, ovmf_vars=ovmf_vars, uefi=True, smm=True,
+        iso=iso_path, iso_bus="ide.0", iso_boot=True,
+        virtio_iso=virtio_iso, virtio_bus="ide.1", seed=seed_path, seed_id="seed0",
+        display=display or "none", vnc=vnc, gpu=gpu, net=netdev, nic=nic,
+        rng=True, tpm_sock=tpm_sock, share_sockets=share_sockets,
+        qmp_sock=qmp_sock, sandbox=sandbox, enable_kvm=True,
     )
-    argv += [
-        "-object", "rng-builtin,id=rng0",
-        "-device", "virtio-rng-pci,rng=rng0",
-        "-device", "qemu-xhci,id=xhci",
-        "-device", "usb-tablet,bus=xhci.0",
-        "-netdev", f"{netdev},id=net0",
-        "-device", f"{nic_model},netdev=net0",
-    ]
-    if tpm_sock:
-        argv += locachy_vm.qemu_tpm_args(tpm_sock)
-    if iso_path:
-        argv += ["-drive", f"file={iso_path},media=cdrom,readonly=on,if=none,id=cd0",
-                 "-device", "ide-cd,drive=cd0,bus=ide.0,bootindex=1"]
-    if seed_path:
-        argv += ["-drive", f"file={seed_path},format=raw,readonly=on,if=none,id=seed0",
-                 "-device", "usb-storage,drive=seed0,bus=xhci.0,removable=on"]
-    if virtio_iso:
-        argv += ["-drive", f"file={virtio_iso},media=cdrom,readonly=on,if=none,id=cd1",
-                 "-device", "ide-cd,drive=cd1,bus=ide.1"]
-    if share_sockets:
-        argv += locachy_vm.qemu_virtiofs_args(share_sockets)
-    if gpu == "virtio-vga":
-        argv += ["-vga", "none", "-device", "virtio-vga"]
-    if qmp_sock:
-        argv += locachy_vm.qemu_qmp_args(qmp_sock)
-    if vnc_addr:
-        argv += ["-display", "none", "-vnc", vnc_addr]
-    elif display_spec:
-        argv += ["-display", qemu_gtk_display(display_spec)]
-    elif os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
-        argv += ["-display", qemu_gtk_display("gtk")]
-    else:
-        argv += ["-display", "none", "-vnc", "127.0.0.1:0"]
-    return argv
 
 
 def cmd_vm_stop(args):
     """Ask a running Maintenance Windows QEMU instance to shut down cleanly via QMP."""
-    sock = Path(args.qmp_sock or os.environ.get("LOCACHY_VM_QMP_SOCK") or QMP_SOCK)
-    if not sock.exists():
-        return 0
-    if args.powerdown_only:
-        try:
-            qmp_execute(sock, "system_powerdown", timeout=args.timeout)
-        except (OSError, RuntimeError, ValueError) as e:
-            raise WinMaintError(f"QMP system_powerdown failed on {sock}: {e}") from None
-        return 0
-    deadline = time.monotonic() + float(args.wait)
     try:
-        qmp_execute(sock, "system_powerdown", timeout=args.timeout)
-    except (OSError, RuntimeError, ValueError) as e:
-        if not sock.exists():
-            return 0
-        raise WinMaintError(f"QMP system_powerdown failed on {sock}: {e}") from None
-    while sock.exists() and time.monotonic() < deadline:
-        time.sleep(0.2)
-    if not sock.exists():
-        return 0
-    if args.quit_after:
-        quit_err = None
-        try:
-            qmp_execute(sock, "quit", timeout=args.timeout)
-        except (OSError, RuntimeError, ValueError) as e:
-            quit_err = e
-        quit_deadline = time.monotonic() + min(float(args.timeout), 5.0)
-        while time.monotonic() < quit_deadline:
-            if not _qmp_is_listening(sock):
-                return 0
-            time.sleep(0.1)
-        if not _qmp_is_listening(sock):
-            return 0
-        if quit_err is not None:
-            raise WinMaintError(f"QMP quit failed on {sock}: {quit_err}") from None
-        raise WinMaintError(f"QEMU did not exit after QMP quit ({sock} is still active)")
-    if _qmp_is_listening(sock):
-        raise WinMaintError(
-            f"QEMU did not exit within {args.wait}s after QMP system_powerdown ({sock} is still active)"
+        locachy_vm.qmp_shutdown(
+            vm_qmp_sock(args), wait_s=args.wait, quit_after=args.quit_after,
+            powerdown_only=args.powerdown_only, timeout=args.timeout,
         )
+    except RuntimeError as e:
+        raise WinMaintError(str(e)) from None
     return 0
 
 
@@ -2337,24 +2073,21 @@ def require_ovmf():
 
 
 def triplet_devices(disk, triplet):
-    return tuple(partition_child(disk, triplet[k]["partn"]) for k in ("esp", "msr", "c"))
-
-
-def swtpm_argv(state_dir, sock):
-    return locachy_vm.swtpm_argv(state_dir, sock, binary="swtpm")
+    return tuple(partition_child(disk, triplet[key]["partn"]) for key, _ in WINMAINT_PARTITIONS.values())
 
 
 def vm_qmp_sock(args):
     """--qmp-sock, LOCACHY_VM_QMP_SOCK (locachy-app's), else QMP_SOCK: vm always has a monitor,
     and vm-stop without --qmp-sock finds the one vm made by default."""
-    return Path(args.qmp_sock or os.environ.get("LOCACHY_VM_QMP_SOCK") or QMP_SOCK)
+    return Path(locachy_vm.validate_sock_path(
+        args.qmp_sock or os.environ.get("LOCACHY_VM_QMP_SOCK") or QMP_SOCK, "QMP socket"))
 
 
 def vm_media(args, esp_dev, esp_offset_bytes=0):
     """(iso, virtio_iso, shares, gpu, netdev) the VM is given; esp_dev (+ offset) is where the
     Windows ESP is read to tell whether Windows is installed yet."""
     iso, virtio_arg = args.iso, args.virtio_iso
-    if not (iso and virtio_arg) and windows_installed(esp_dev, esp_offset_bytes) is not True:
+    if not (iso and virtio_arg) and esp_boot_files(esp_dev, offset_bytes=esp_offset_bytes)["bootmgfw_present"] is not True:
         # Installation media from locachy-winiso when it is there and has them (explicit
         # options win; once Windows is installed nothing is attached unasked).
         if not iso:
@@ -2368,15 +2101,16 @@ def vm_media(args, esp_dev, esp_offset_bytes=0):
     if len({s["tag"] for s in shares}) != len(shares):
         raise RuntimeError("duplicate --share-dir tag")
     gpu = args.gpu or "std"
-    if gpu == "virtio-vga" and "virtio-vga" not in qemu_device_names():
+    if gpu == "virtio-vga" and "virtio-vga" not in locachy_vm.qemu_device_names():
         raise RuntimeError("--gpu virtio-vga needs virtio-vga in this QEMU (qemu-hw-display-virtio-vga)")
-    return iso, virtio_iso, shares, gpu, choose_netdev()
+    return iso, virtio_iso, shares, gpu, locachy_vm.choose_netdev()
 
 
-def vm_qemu_argv(args, dm_dev, ovmf_code, media, *, seed_path, tpm_sock, qmp_sock):
+def vm_qemu_argv(args, dm_dev, ovmf_code, media, *, seed_path, tpm_sock, qmp_sock, share_socks=None):
     """QEMU's argv and the (tag, socket) of each share, as vm runs them."""
     iso, virtio_iso, shares, gpu, netdev = media
-    share_socks = [(s["tag"], str(RUN_DIR / f"virtiofs-{i}.sock")) for i, s in enumerate(shares)]
+    if share_socks is None:
+        share_socks = locachy_vm.virtiofs_endpoints(shares, RUN_DIR, "virtiofs")
     argv = build_qemu_argv(dm_dev, ovmf_code, str(OVMF_VARS_STATE), memory_mib=args.memory, cpus=args.cpus,
                            iso_path=iso, seed_path=seed_path, tpm_sock=tpm_sock, display_spec=args.display,
                            vnc_addr=args.vnc, qmp_sock=str(qmp_sock), disk_bus=args.disk_bus, nic=args.nic,
@@ -2402,11 +2136,14 @@ def vm_dry_run(args):
                                      qmp_sock=vm_qmp_sock(args))
     vfs_argv = []
     if shares:
-        vfs_bin = find_virtiofsd()
-        vfs_argv = [virtiofsd_argv(vfs_bin, s["host"], sock) for s, (_tag, sock) in zip(shares, share_socks)]
-    print(json.dumps({"dm_table": dm_linear_table("/dev/loopX", *devs, "/dev/loopY", layout).splitlines(),
-                      "qemu_argv": argv, "virtiofsd": vfs_argv,
-                      "swtpm": swtpm_argv(str(SWTPM_STATE_DIR), tpm_sock) if tpm_sock else None}, indent=2))
+        vfs_bin = locachy_vm.find_virtiofsd(
+            missing_msg="--share-dir needs virtiofsd (install it, for example at /usr/lib/virtiofsd)")
+        vfs_argv = [locachy_vm.virtiofsd_argv(s["host"], sock, binary=vfs_bin, sandbox="namespace")
+                    for s, (_tag, sock) in zip(shares, share_socks)]
+    locachy_sys.print_json({"dm_table": dm_linear_table("/dev/loopX", *devs, "/dev/loopY", layout).splitlines(),
+                           "qemu_argv": argv, "virtiofsd": vfs_argv,
+                           "swtpm": locachy_vm.swtpm_argv(str(SWTPM_STATE_DIR), tpm_sock, binary="swtpm")
+                           if tpm_sock else None}, sort_keys=False)
     return 0
 
 
@@ -2421,10 +2158,12 @@ def parse_owner(text):
     return uid, gid
 
 
-def refuse_mounted(devs):
+def refuse_mounted(devs, *, reclaim=False):
     for pdev in devs:
         fm = run_cmd(["findmnt", "--noheadings", "--source", pdev], check=False)
         if fm.returncode == 0 and fm.stdout.strip():
+            if reclaim:
+                raise RuntimeError(f"{pdev} is currently mounted; unmount it before reclaiming")
             raise WinMaintError(f"{pdev} is mounted; unmount it before the VM starts")
 
 
@@ -2490,27 +2229,27 @@ def own_dm_node(uid, gid):
 
 
 def detach_vm_disk():
-    """Unmap DM_DEV and free the loop devices of the virtual GPT (WinmaintLock held). The loops
+    """Unmap DM_DEV and free the loop devices of the virtual GPT (winmaint_lock held). The loops
     are found from their backing files, so a disk a killed VM left behind is freed as well."""
     errors = []
     if vm_attached():
         res = run_cmd(["dmsetup", "remove", DM_NAME], check=False)
         if res.returncode != 0:
-            errors.append(f"dmsetup remove {DM_NAME}: {(res.stderr or res.stdout).strip() or res.returncode}")
+            errors.append(f"dmsetup remove {DM_NAME}: {locachy_sys.command_detail(res)}")
     if not errors:
         for img in (HEAD_IMG, TAIL_IMG):
             if not img.exists():
                 continue
             res = run_cmd(["losetup", "--associated", str(img)], check=False)
             if res.returncode != 0:
-                errors.append(f"losetup --associated {img}: {(res.stderr or res.stdout).strip() or res.returncode}")
+                errors.append(f"losetup --associated {img}: {locachy_sys.command_detail(res)}")
                 continue
             for line in res.stdout.splitlines():
                 dev = line.split(":", 1)[0].strip()
                 if re.fullmatch(r"/dev/loop[0-9]+", dev):
                     det = run_cmd(["losetup", "--detach", dev], check=False)
                     if det.returncode != 0:
-                        errors.append(f"losetup --detach {dev}: {(det.stderr or det.stdout).strip() or det.returncode}")
+                        errors.append(f"losetup --detach {dev}: {locachy_sys.command_detail(det)}")
             if not errors:
                 img.unlink(missing_ok=True)
     if errors:
@@ -2524,10 +2263,10 @@ def cmd_vm_attach(args):
     if not is_root():
         raise WinMaintError("vm-attach must run as root: it maps the Windows partitions")
     uid, gid = parse_owner(args.owner)
-    state = load_state()
-    if not state:
-        raise RuntimeError("Maintenance Windows is not configured (run 'locachy-winmaint create' first)")
-    with WinmaintLock():
+    with winmaint_lock():
+        state = load_state()
+        if not state:
+            raise RuntimeError("Maintenance Windows is not configured (run 'locachy-winmaint create' first)")
         if vm_attached():
             opened = dm_open_count()
             if opened is None or opened > 0:
@@ -2551,7 +2290,7 @@ def cmd_vm_attach(args):
             run_cmd(["dmsetup", "create", DM_NAME], input_text=dm_linear_table(loops[0], *devs, loops[1], layout))
             own_dm_node(uid, gid)
             give_vm_dirs(uid, gid)
-            locachy_config.write_json_atomic(ATTACH_RECORD, {
+            locachy_config.write_json_record(ATTACH_RECORD, {
                 "schema": 1, "dm_dev": str(DM_DEV), "owner": [uid, gid], "boot_id": current_boot_id(),
                 "esp_offset_sectors": layout["esp"]["start_lba"], "disk": disk, "esp_dev": devs[0],
             }, mode=0o644, indent=1)
@@ -2570,8 +2309,8 @@ def cmd_vm_detach(args):
     \\EFI\\BOOT\\BOOTX64.EFI from the real ESP (Layer 1). Nothing attached: nothing to do."""
     if not is_root():
         raise WinMaintError("vm-detach must run as root")
-    state = load_state()
-    with WinmaintLock(nonblocking=False):
+    with winmaint_lock(nonblocking=False):
+        state = load_state()
         if vm_attached():
             opened = dm_open_count()
             if opened is None or opened > 0:
@@ -2583,7 +2322,7 @@ def cmd_vm_detach(args):
             return 0
         disk, gpt = resolve_state_disk(state)
         esp_dev = triplet_devices(disk, verify_state_against_gpt(state, gpt))[0]
-        info = sanitize_esp_blockdev(esp_dev)
+        info = esp_boot_files(esp_dev, strip_fallback=True)
         if info["removed"]:
             print(f"locachy-winmaint: stripped fallback from {esp_dev}: {', '.join(info['removed'])}")
     print(f"locachy-winmaint: VM disk detached from {DM_DEV}")
@@ -2592,7 +2331,7 @@ def cmd_vm_detach(args):
 
 def load_attach_record():
     try:
-        record = json.loads(ATTACH_RECORD.read_text(encoding="utf-8"))
+        record = locachy_config.read_json(ATTACH_RECORD, locachy_config.RAISE_IF_MISSING)
     except FileNotFoundError:
         raise WinMaintError("the VM disk is not attached: root runs locachy-winmaint vm-attach --owner UID:GID "
                             "first (locachy-app does when it starts Maintenance Windows)") from None
@@ -2607,15 +2346,15 @@ def load_attach_record():
     return record
 
 
+@contextlib.contextmanager
 def vm_owned_dir(path):
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
-        raise WinMaintError(f"{path} is not a directory of uid {os.geteuid()}'s (vm-attach --owner makes it)")
-
-
-def ensure_vm_vars(template):
-    """The VM's own writable UEFI variables, copied once from the firmware's template."""
-    locachy_vm.prepare_ovmf_vars(OVMF_VARS_STATE.parent, template, filename=OVMF_VARS_STATE.name, mode=0o600)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise WinMaintError(f"{path} is not a directory of uid {os.geteuid()}'s (vm-attach --owner makes it)")
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def cmd_vm(args):
@@ -2631,8 +2370,12 @@ def cmd_vm(args):
     dm_dev = record["dm_dev"]
     if not os.access(dm_dev, os.R_OK | os.W_OK):
         raise WinMaintError(f"{dm_dev} is not readable and writable by uid {os.geteuid()}")
-    vm_owned_dir(VM_DIR)
-    vm_owned_dir(RUN_DIR)
+    with vm_owned_dir(VM_DIR), vm_owned_dir(RUN_DIR) as rfd:
+        return vm_run(args, record, rfd)
+
+
+def vm_run(args, record, rfd):
+    dm_dev = record["dm_dev"]
     ovmf_code, ovmf_vars_tpl = require_ovmf()
     media = vm_media(args, dm_dev, int(record["esp_offset_sectors"]) * SECTOR_SIZE)
     iso, virtio_iso, shares, _gpu, _netdev = media
@@ -2640,7 +2383,7 @@ def cmd_vm(args):
                        ("OVMF variables template", ovmf_vars_tpl)):
         if path and not os.access(path, os.R_OK):
             raise WinMaintError(f"{what} {path} is not readable by uid {os.geteuid()}, which QEMU runs as")
-    ensure_vm_vars(ovmf_vars_tpl)
+    locachy_vm.ensure_ovmf_vars(OVMF_VARS_STATE.parent, ovmf_vars_tpl, filename=OVMF_VARS_STATE.name)
     qmp_sock = vm_qmp_sock(args)
     qmp_sock.parent.mkdir(parents=True, exist_ok=True)
     qmp_sock.unlink(missing_ok=True)
@@ -2655,7 +2398,7 @@ def cmd_vm(args):
     previous_term = signal.signal(signal.SIGTERM, _vm_sigterm(vm_state))
     swtpm_proc = None
     vfs_procs = []
-    vfs_socks = []
+    share_socks = []
     try:
         use_tpm = None
         if not args.no_tpm:
@@ -2664,14 +2407,18 @@ def cmd_vm(args):
             SWTPM_STATE_DIR.mkdir(mode=0o700, exist_ok=True)
             tpm_sock.unlink(missing_ok=True)
             use_tpm = str(tpm_sock)
-        argv, share_socks = vm_qemu_argv(args, dm_dev, ovmf_code, media, seed_path=use_seed, tpm_sock=use_tpm,
-                                         qmp_sock=qmp_sock)
         if shares:
-            vfs_procs, vfs_socks = locachy_vm.start_virtiofs_daemons(
-                shares, [sock for _tag, sock in share_socks], RUN_DIR, binary=find_virtiofsd()
-            )
+            vfs_bin = locachy_vm.find_virtiofsd(
+                missing_msg="--share-dir needs virtiofsd (install it, for example at /usr/lib/virtiofsd)")
+            endpoints = locachy_vm.virtiofs_endpoints(shares, RUN_DIR, "virtiofs")
+            vfs_procs, _ = locachy_vm.start_virtiofs_daemons(
+                shares, [sock for _, sock in endpoints], rfd, binary=vfs_bin, sandbox="namespace")
+            share_socks = endpoints
+        argv, _ = vm_qemu_argv(args, dm_dev, ovmf_code, media, seed_path=use_seed, tpm_sock=use_tpm,
+                               qmp_sock=qmp_sock, share_socks=share_socks)
         if use_tpm:
-            swtpm_proc = subprocess.Popen(swtpm_argv(str(SWTPM_STATE_DIR), use_tpm), stdin=subprocess.DEVNULL)
+            swtpm_proc = subprocess.Popen(locachy_vm.swtpm_argv(str(SWTPM_STATE_DIR), use_tpm, binary="swtpm"),
+                                          stdin=subprocess.DEVNULL)
             locachy_vm.wait_socket(tpm_sock, proc=swtpm_proc, timeout=5.0, label="swtpm")
         qemu = subprocess.Popen(argv)
         vm_state["qemu"] = qemu
@@ -2679,16 +2426,12 @@ def cmd_vm(args):
         return rc if rc >= 0 else 128 - rc
     finally:
         vm_state["cleaning"] = True
-        qemu = vm_state.get("qemu")
-        if qemu is not None and qemu.poll() is None:
-            qemu.send_signal(signal.SIGTERM)
-            try:
-                qemu.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                qemu.kill()
-                qemu.wait()
-        helpers = [*vfs_procs, *([swtpm_proc] if swtpm_proc is not None else [])]
-        locachy_vm.stop_helpers(helpers, [*vfs_socks, tpm_sock, qmp_sock, seed_path], timeout=5.0)
+        locachy_vm.stop_processes([vm_state.get("qemu")], grace=60.0)
+        locachy_vm.stop_helpers(
+            [*vfs_procs, *([swtpm_proc] if swtpm_proc is not None else [])],
+            [*[sock for _tag, sock in share_socks], tpm_sock, qmp_sock, seed_path],
+            timeout=5.0,
+        )
         # Unmapping the disk and the Layer-1 ESP sanitize are root's: vm-detach.
         signal.signal(signal.SIGTERM, previous_term)
 
@@ -2746,16 +2489,14 @@ def cmd_status(args):
             info["gpt_verified"] = gpt.get("source") == "raw_gpt"
             info["lsblk_matched"] = gpt.get("source") == "lsblk"
             info["resolved_disk"] = disk
-            info["esp_dev"] = partition_child(disk, triplet["esp"]["partn"])
-            info["msr_dev"] = partition_child(disk, triplet["msr"]["partn"])
-            info["c_dev"] = partition_child(disk, triplet["c"]["partn"])
+            info["esp_dev"], info["msr_dev"], info["c_dev"] = triplet_devices(disk, triplet)
             info["win_c_gib"] = round((triplet["c"]["sectors"] * SECTOR_SIZE) / (1024 ** 3), 2)
         except Exception as e:
             info["gpt_verified"] = False
             info["lsblk_matched"] = False
             info["gpt_error"] = str(e)
     if args.json:
-        print(json.dumps(info, indent=2, sort_keys=True))
+        locachy_sys.print_json(info)
     else:
         if state:
             shown = info["resolved_disk"] or state["disk"]
@@ -2794,7 +2535,7 @@ def cmd_create(args):
     root_arg = Path(args.root or "/")
     live = os.path.realpath(root_arg) == "/"
     state_path = state_path_for_root(root_arg)
-    lock_ctx = contextlib.nullcontext() if is_image else WinmaintLock()
+    lock_ctx = contextlib.nullcontext() if is_image else winmaint_lock()
     with lock_ctx:
         if not is_image and state_path.is_file():
             raise RuntimeError("Maintenance Windows is already configured (reclaim it first)")
@@ -2806,7 +2547,7 @@ def cmd_create(args):
             state = state_from_gpt(new_gpt, target, on_root_disk=False)
             if args.state_file:
                 save_state(state, args.state_file)
-            print(json.dumps(state, indent=2, sort_keys=True))
+            locachy_sys.print_json(state)
             return 0
 
         if live:
@@ -2873,7 +2614,7 @@ def cmd_finalize_create(args):
     if not is_root():
         raise RuntimeError("locachy-winmaint finalize-create must run as root")
     # The short mutation lock (waited for, not refused): process 1 starts this beside boot-guard.
-    with WinmaintLock(nonblocking=False):
+    with winmaint_lock(nonblocking=False):
         return _finalize_create(args)
 
 
@@ -2893,12 +2634,13 @@ def _finalize_create(args):
             triplet = find_winmaint_triplet(gpt)
             if not triplet:
                 raise RuntimeError(f"tail triplet missing on {disk} after shrink")
+            refuse_while_attached("finalize-create")
             format_winmaint_esp_and_msr(disk, triplet, is_image=False)
             state = state_from_gpt(gpt, disk, on_root_disk=(os.path.realpath(disk) == os.path.realpath(root["disk"])),
                                    root_part_uuid=root["part_uuid"])
             save_state(state)
             write_container_conf(SYSTEM_ROOT)
-            sanitize_esp_blockdev(partition_child(disk, triplet["esp"]["partn"]))
+            esp_boot_files(partition_child(disk, triplet["esp"]["partn"]), strip_fallback=True)
             print(f"locachy-winmaint: finalized tail triplet on {disk}")
         else:
             print(f"locachy-winmaint: offline shrink reported failure: {kv.get('reason', 'unknown')}", file=sys.stderr)
@@ -2908,8 +2650,8 @@ def _finalize_create(args):
         if not args.no_boot_rebuild and boot_helper_path().is_file():
             r_boot = run_cmd([str(boot_helper_path())], check=False)
             if r_boot.returncode != 0:
-                why = (r_boot.stderr or r_boot.stdout).strip() or f"exit {r_boot.returncode}"
-                print(f"locachy-winmaint: locachy-boot rebuild failed after shrink: {why}", file=sys.stderr)
+                print(f"locachy-winmaint: locachy-boot rebuild failed after shrink: {locachy_sys.command_detail(r_boot)}",
+                      file=sys.stderr)
                 ok = False
     return 0 if ok else 1
 
@@ -2919,14 +2661,14 @@ def cmd_reclaim(args):
     if not is_image and not is_root():
         raise RuntimeError("locachy-winmaint reclaim must run as root")
 
-    lock_ctx = contextlib.nullcontext() if is_image else WinmaintLock()
+    lock_ctx = contextlib.nullcontext() if is_image else winmaint_lock()
     with lock_ctx:
         if is_image:
             state = load_state(args.state_file)
             if not state:
                 raise RuntimeError("--state-file is required with --image")
             res = reclaim_tail_triplet(args.image, state, is_image=True, grow_root=True)
-            print(json.dumps(res, indent=2, sort_keys=True))
+            locachy_sys.print_json(res)
             return 0
 
         if SHRINK_PLAN_FILE.is_file() and not STATE_FILE.is_file():
@@ -2964,7 +2706,7 @@ def cmd_reclaim(args):
         if not args.force_no_efi and EFI_DIR.is_dir() and Path("/efi/EFI/locachy/locachy.efi").is_file():
             r_efi = run_cmd([str(efi_helper_path()), "--ensure-first", "--esp", "/efi"], check=False)
             if r_efi.returncode not in (0, EFI_RELEASED):
-                why = (r_efi.stderr or r_efi.stdout).strip() or f"exit {r_efi.returncode}"
+                why = locachy_sys.command_detail(r_efi)
                 raise WinMaintError(
                     f"reclaimed partitions {res['deleted']} online (grew_root={res['grew_root']}), "
                     f"but locachy-efi --ensure-first failed: {why}"
@@ -2975,32 +2717,44 @@ def cmd_reclaim(args):
 
 def cmd_sanitize_esp(args):
     if args.image:
-        if args.offset_sectors is None:
-            gpt = parse_gpt_disk(args.image)
-            triplet = find_winmaint_triplet(gpt)
-            if not triplet:
-                raise RuntimeError("No LOCACHY_WIN_ESP found in image")
-            offset = triplet["esp"]["start_lba"]
-        else:
-            offset = args.offset_sectors
-        info = sanitize_esp_image(args.image, offset)
-        print(json.dumps(info, indent=2, sort_keys=True))
+        image = Path(regular_file(args.image, "--image")).resolve()
+        with winmaint_lock(image.with_name(image.name + ".winmaint.lock")):
+            with image.open("r+b") as disk:
+                # QEMU's raw backend uses fcntl locks. Keep this lock across
+                # the FAT probe and delete (do not close another fd of the inode).
+                try:
+                    fcntl.lockf(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise WinMaintError(_("Disk image {image} is in use; stop the VM before sanitizing it")
+                                        .format(image=image)) from exc
+                offset = args.offset_sectors
+                if offset is None:
+                    triplet = find_winmaint_triplet(parse_gpt_disk(image, stream=disk))
+                    if not triplet:
+                        raise RuntimeError("No LOCACHY_WIN_ESP found in image")
+                    offset = triplet["esp"]["start_lba"]
+                pinned = f"/proc/{os.getpid()}/fd/{disk.fileno()}"
+                info = esp_boot_files(pinned, offset_bytes=offset * SECTOR_SIZE, strip_fallback=True)
+            if not offset:
+                info["removed"] = ["::/" + path for path in info["removed"]]
+        locachy_sys.print_json(info)
         return 0
 
     if not is_root():
         raise RuntimeError("locachy-winmaint sanitize-esp must run as root on block devices")
-    refuse_while_attached("sanitize-esp")  # never mount the ESP a running Windows writes
-    part = args.part
-    if not part:
-        state = load_state()
-        if not state:
-            return 0
-        disk, gpt = resolve_state_disk(state)
-        triplet = verify_state_against_gpt(state, gpt)
-        part = partition_child(disk, triplet["esp"]["partn"])
-    info = sanitize_esp_blockdev(part)
-    if info["removed"]:
-        print(f"locachy-winmaint: removed {', '.join(info['removed'])} from {part}")
+    with winmaint_lock():
+        refuse_while_attached("sanitize-esp")
+        part = args.part
+        if not part:
+            state = load_state()
+            if not state:
+                return 0
+            disk, gpt = resolve_state_disk(state)
+            triplet = verify_state_against_gpt(state, gpt)
+            part = partition_child(disk, triplet["esp"]["partn"])
+        info = esp_boot_files(part, strip_fallback=True)
+        if info["removed"]:
+            print(f"locachy-winmaint: removed {', '.join(info['removed'])} from {part}")
     return 0
 
 
@@ -3024,7 +2778,7 @@ def windows_first_released(res, state, state_path=None):
         return False
     rem = run_cmd([str(efi_helper_path()), "--remove-entry", "--label", WIN_FIRST_LABEL], check=False)
     if rem.returncode != 0:
-        why = (rem.stderr or rem.stdout).strip() or f"exit {rem.returncode}"
+        why = locachy_sys.command_detail(rem)
         raise WinMaintError(f"{WIN_FIRST_LABEL} entry could not be deleted ({why}); the Windows-first mode "
                             f"stays recorded and the next boot guard run retries")
     clear_boot_default(state)
@@ -3037,11 +2791,11 @@ def cmd_heal_boot(args):
     if not is_root():
         raise RuntimeError("locachy-winmaint heal-boot must run as root")
     # state.json is read and written back under the mutation lock (boot-guard takes it too).
-    with WinmaintLock(nonblocking=False):
+    with winmaint_lock(nonblocking=False):
         state = load_state()
         res = run_cmd(ensure_first_argv(args.esp, state), check=False)
         if res.returncode not in (0, EFI_RELEASED):
-            raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"locachy-efi exit {res.returncode}")
+            raise RuntimeError(locachy_sys.command_detail(res))
         if not windows_first_released(res, state) and boot_default_of(state) == "windows":
             print("locachy-winmaint: Windows stays first (boot-default windows), LOCachy second; "
                   "boot-default locachy switches back")
@@ -3051,17 +2805,17 @@ def cmd_heal_boot(args):
 def cmd_boot_guard(args):
     if not is_root():
         raise RuntimeError("locachy-winmaint boot-guard must run as root")
-    state = load_state()
-    if not state:
-        return 0
     errors = []
-    with WinmaintLock():
+    with winmaint_lock():
+        state = load_state()
+        if not state:
+            return 0
         disk, gpt = resolve_state_disk(state)
         triplet = verify_state_against_gpt(state, gpt)
         esp_dev = partition_child(disk, triplet["esp"]["partn"])
         try:
             refuse_while_attached("boot-guard sanitize")
-            sanitize_esp_blockdev(esp_dev)
+            esp_boot_files(esp_dev, strip_fallback=True)
         except Exception as e:
             msg = f"boot-guard sanitize failed on {esp_dev}: {e}"
             print(f"locachy-winmaint: {msg}", file=sys.stderr)
@@ -3069,8 +2823,7 @@ def cmd_boot_guard(args):
         if EFI_DIR.is_dir() and Path(args.esp, "EFI/locachy/locachy.efi").is_file():
             res = run_cmd(ensure_first_argv(args.esp, state, triplet["esp"]["part_guid"]), check=False)
             if res.returncode not in (0, EFI_RELEASED):
-                why = (res.stderr or res.stdout).strip() or f"locachy-efi exit {res.returncode}"
-                msg = f"boot-guard locachy-efi --ensure-first failed: {why}"
+                msg = f"boot-guard locachy-efi --ensure-first failed: {locachy_sys.command_detail(res)}"
                 print(f"locachy-winmaint: {msg}", file=sys.stderr)
                 errors.append(msg)
             else:
@@ -3087,93 +2840,59 @@ def cmd_boot_guard(args):
     return 1 if errors else 0
 
 
-def cmd_boot_once(args):
+def boot_transition(action, args):
+    """Arm BootNext, change BootOrder, or restore LOCachy under the mutation lock."""
+    cmd = "boot-once" if action == "once" else "boot-default"
     if not is_root() and not args.allow_unprivileged_test:
-        raise RuntimeError("locachy-winmaint boot-once must run as root")
-    with WinmaintLock():
-        refuse_while_attached("boot-once")
+        raise RuntimeError(f"locachy-winmaint {cmd} must run as root")
+    with winmaint_lock():
+        refuse_while_attached(cmd)
         state = load_state(args.state_file)
         if not state:
             raise RuntimeError("Maintenance Windows is not configured")
-        if boot_default_of(state) == "windows":
-            # Arming BootNext would heal BootOrder to LOCachy first and so end the mode.
+        if action == "once" and boot_default_of(state) == "windows":
+            # Arming BootNext would heal BootOrder and end Windows-first mode.
             print("locachy-winmaint: Windows already starts first (boot-default windows); nothing to arm")
-            if args.reboot:
-                request_reboot()
-            return 0
-        disk, gpt = resolve_state_disk(state)
-        triplet = verify_state_against_gpt(state, gpt)
-        esp_part = triplet["esp"]
-        esp_dev = partition_child(disk, esp_part["partn"])
-
-        # Layer-1 check + verify Windows Boot Manager exists before arming BootNext.
-        if not args.skip_esp_check:
-            info = sanitize_esp_blockdev(esp_dev)
-            if not info["bootmgfw_present"]:
-                raise RuntimeError(
-                    f"{esp_dev}: \\EFI\\Microsoft\\Boot\\bootmgfw.efi not found; install Windows in VM first"
-                )
-
-        # Layer-3 + Layer-4: keep LOCachy first in BootOrder, never add WinMaint
-        # to BootOrder, arm one-shot BootNext.
-        run_cmd([
-            str(efi_helper_path()),
-            "--bootnext-entry",
-            "--disk", disk,
-            "--part", str(esp_part["partn"]),
-            "--partuuid", esp_part["part_guid"],
-            "--label", WIN_EFI_LABEL,
-            "--loader", WIN_EFI_LOADER,
-            "--esp", args.esp,
-        ])
-        print("locachy-winmaint: one-shot BootNext armed for Maintenance Windows; BootOrder keeps LOCachy first")
+        else:
+            disk, gpt = resolve_state_disk(state)
+            esp = verify_state_against_gpt(state, gpt)["esp"]
+            efi = str(efi_helper_path())
+            if action == "locachy":
+                run_cmd([efi, "--ensure-first", "--esp", args.esp, "--winmaint-guid", esp["part_guid"]])
+                res = run_cmd([efi, "--remove-entry", "--label", WIN_FIRST_LABEL], check=False)
+                if res.returncode:
+                    print(f"locachy-winmaint: warning: {WIN_FIRST_LABEL} entry not deleted (it is out of BootOrder): "
+                          f"{res.stderr.strip()}", file=sys.stderr)
+                clear_boot_default(state)
+                save_state(state, args.state_file)
+                print("locachy-winmaint: LOCachy starts first again")
+            else:
+                if action == "once" or not args.skip_esp_check:
+                    esp_dev = partition_child(disk, esp["partn"])
+                    if not args.skip_esp_check and not esp_boot_files(esp_dev, strip_fallback=True)["bootmgfw_present"]:
+                        raise RuntimeError(f"{esp_dev}: {WIN_EFI_LOADER} not found; install Windows in VM first")
+                entry = ["--disk", disk, "--part", str(esp["partn"]), "--partuuid", esp["part_guid"]]
+                loader = ["--loader", WIN_EFI_LOADER, "--esp", args.esp]
+                if action == "once":
+                    run_cmd([efi, "--bootnext-entry", *entry, "--label", WIN_EFI_LABEL, *loader])
+                    print("locachy-winmaint: one-shot BootNext armed for Maintenance Windows; BootOrder keeps LOCachy first")
+                else:
+                    run_cmd([efi, "--windows-first", *entry, *loader])
+                    state.update(boot_default="windows", boot_default_boot_id=current_boot_id())
+                    save_state(state, args.state_file)
+                    print("locachy-winmaint: Windows starts first until switched back (boot-default locachy here, "
+                          "or Return to LOCachy on the Windows desktop); LOCachy stays second in BootOrder")
         if args.reboot:
             request_reboot()
     return 0
+
+
+def cmd_boot_once(args):
+    return boot_transition("once", args)
 
 
 def cmd_boot_default(args):
-    """windows: the Windows-first entry first in BootOrder, LOCachy second (never removed), the
-    mode in state.json; the Windows-side guard stands down while it precedes LOCachy.
-    locachy: LOCachy first again, the entry deleted, the mode cleared (the guard re-arms)."""
-    if not is_root() and not args.allow_unprivileged_test:
-        raise RuntimeError("locachy-winmaint boot-default must run as root")
-    with WinmaintLock():
-        refuse_while_attached("boot-default")
-        state = load_state(args.state_file)
-        if not state:
-            raise RuntimeError("Maintenance Windows is not configured")
-        disk, gpt = resolve_state_disk(state)
-        triplet = verify_state_against_gpt(state, gpt)
-        esp_part = triplet["esp"]
-        efi = str(efi_helper_path())
-        if args.mode == "windows":
-            if not args.skip_esp_check:
-                esp_dev = partition_child(disk, esp_part["partn"])
-                info = sanitize_esp_blockdev(esp_dev)
-                if not info["bootmgfw_present"]:
-                    raise RuntimeError(
-                        f"{esp_dev}: \\EFI\\Microsoft\\Boot\\bootmgfw.efi not found; install Windows in VM first"
-                    )
-            run_cmd([efi, "--windows-first", "--disk", disk, "--part", str(esp_part["partn"]),
-                     "--partuuid", esp_part["part_guid"], "--loader", WIN_EFI_LOADER, "--esp", args.esp])
-            state["boot_default"] = "windows"
-            state["boot_default_boot_id"] = current_boot_id()
-            save_state(state, args.state_file)
-            print("locachy-winmaint: Windows starts first until switched back (boot-default locachy here, "
-                  "or Return to LOCachy on the Windows desktop); LOCachy stays second in BootOrder")
-        else:
-            run_cmd([efi, "--ensure-first", "--esp", args.esp, "--winmaint-guid", esp_part["part_guid"]])
-            res = run_cmd([efi, "--remove-entry", "--label", WIN_FIRST_LABEL], check=False)
-            if res.returncode:
-                print(f"locachy-winmaint: warning: {WIN_FIRST_LABEL} entry not deleted (it is out of BootOrder): "
-                      f"{res.stderr.strip()}", file=sys.stderr)
-            clear_boot_default(state)
-            save_state(state, args.state_file)
-            print("locachy-winmaint: LOCachy starts first again")
-        if args.reboot:
-            request_reboot()
-    return 0
+    return boot_transition(args.mode, args)
 
 
 def cmd_build_seed(args):
@@ -3191,124 +2910,81 @@ def cmd_driver_seed(args):
 
 
 def main(argv=None):
+    textdomain("locachy")
+    bindtextdomain("locachy", os.environ.get("LOCACHY_LOCALE_DIR") or "/usr/local/share/locachy/locale")
     parser = argparse.ArgumentParser(prog="locachy-winmaint", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("status", help="show Maintenance Windows partition and lock state")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_status)
-
-    p = sub.add_parser("create", help="create tail partitions online or arm one-shot initramfs shrink")
-    p.add_argument("--size-gib", type=int, default=None,
-                   help=f"Windows C: in GiB (default: rc.conf winmaint_size_gib, else {DEFAULT_WIN_C_GIB})")
-    p.add_argument("--disk", default=None, help="target disk (defaults to root disk)")
-    p.add_argument("--image", default=None, help="raw disk image for offline/test creation")
-    p.add_argument("--state-file", default=None)
-    p.add_argument("--root", default="/",
-                   help="root of the system to record (default: this system); with --root --disk is required")
-    p.add_argument("--no-boot-rebuild", action="store_true")
-    p.set_defaults(func=cmd_create)
-
-    p = sub.add_parser("finalize-create", help="post-boot format/record after offline initramfs shrink")
-    p.add_argument("--no-boot-rebuild", action="store_true")
-    p.set_defaults(func=cmd_finalize_create)
-
-    p = sub.add_parser("reclaim", help="delete tail partitions and grow root online with zero reboot")
-    p.add_argument("--image", default=None)
-    p.add_argument("--state-file", default=None)
-    p.add_argument("--force-no-efi", action="store_true")
-    p.set_defaults(func=cmd_reclaim)
-
-    p = sub.add_parser("vm-attach", help="(root) map the Windows partitions as the VM disk for the VM's uid")
-    p.add_argument("--owner", required=True, metavar="UID:GID", help="the uid and gid QEMU runs as")
-    p.set_defaults(func=cmd_vm_attach)
-
-    p = sub.add_parser("vm-detach", help="(root) unmap the VM disk after the VM ended; strip the ESP fallback")
-    p.set_defaults(func=cmd_vm_detach)
-
-    p = sub.add_parser("vm", help="run Windows in QEMU/KVM, as the VM's uid, on the disk vm-attach mapped")
-    p.add_argument("--iso", default=None, help="Windows installation ISO")
-    p.add_argument("--virtio-iso", default=None,
-                   help="virtio-win.iso (a regular file) for $WinPEDriver$ on the seed and a second CD")
-    p.add_argument("--virtio-os", choices=VIRTIO_OS_CHOICES, default="w11",
-                   help="Windows tree inside virtio-win (default: w11)")
-    p.add_argument("--seed", action="store_true", help="attach autounattend/hardening seed image")
-    p.add_argument("--memory", type=int, default=4096)
-    p.add_argument("--cpus", type=int, default=4)
-    p.add_argument("--disk-bus", choices=VM_DISK_BUSES, default="nvme",
-                   help="disk controller: nvme (default, matches bare metal) or virtio (virtio-blk + iothread)")
-    p.add_argument("--nic", choices=VM_NICS, default="e1000e",
-                   help="network device: e1000e (default, Windows inbox) or virtio (NetKVM)")
-    p.add_argument("--gpu", choices=VM_GPUS, default="std",
-                   help="display adapter: std (standard VGA with UEFI GOP, the default) or "
-                        "virtio-vga (explicit opt-in; Windows needs viogpudo, unverified)")
-    p.add_argument("--share-dir", action="append", default=[], metavar="PATH[:TAG]",
-                   help="share host directory into Windows via virtiofs (repeatable)")
-    p.add_argument("--display", default=None)
-    p.add_argument("--vnc", default=None)
-    p.add_argument("--qmp-sock", default=None,
-                   help=f"QMP unix control socket (also LOCACHY_VM_QMP_SOCK; default {QMP_SOCK})")
-    p.add_argument("--no-tpm", action="store_true")
-    p.add_argument("--dry-run", action="store_true")
-    p.set_defaults(func=cmd_vm)
-
-    p = sub.add_parser("vm-stop", help="ask a running Maintenance Windows VM to shut down via QMP")
-    p.add_argument("--qmp-sock", default=None)
-    p.add_argument("--wait", type=float, default=15.0)
-    p.add_argument("--timeout", type=float, default=5.0)
-    p.add_argument("--quit-after", action="store_true", help="send QMP quit if the VM is still up after --wait")
-    p.add_argument("--powerdown-only", action="store_true", help="send system_powerdown and return immediately")
-    p.set_defaults(func=cmd_vm_stop)
-
-    p = sub.add_parser("boot-once", help="arm one-shot UEFI BootNext for bare-metal Maintenance Windows")
-    p.add_argument("--reboot", action="store_true")
-    p.add_argument("--esp", default="/efi")
-    p.add_argument("--state-file", default=None)
-    p.add_argument("--skip-esp-check", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--allow-unprivileged-test", action="store_true", help=argparse.SUPPRESS)
-    p.set_defaults(func=cmd_boot_once)
-
-    p = sub.add_parser("boot-default", help="start Windows first until switched back, or LOCachy first again")
-    p.add_argument("mode", choices=BOOT_DEFAULTS)
-    p.add_argument("--reboot", action="store_true")
-    p.add_argument("--esp", default="/efi")
-    p.add_argument("--state-file", default=None)
-    p.add_argument("--skip-esp-check", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--allow-unprivileged-test", action="store_true", help=argparse.SUPPRESS)
-    p.set_defaults(func=cmd_boot_default)
-
-    p = sub.add_parser("sanitize-esp", help="strip \\EFI\\BOOT\\BOOTX64.EFI from Maintenance Windows ESP")
-    p.add_argument("--part", default=None)
-    p.add_argument("--image", default=None)
-    p.add_argument("--offset-sectors", type=int, default=None)
-    p.set_defaults(func=cmd_sanitize_esp)
-
-    p = sub.add_parser("heal-boot", help="ensure LOCachy stays first in UEFI BootOrder")
-    p.add_argument("--esp", default="/efi")
-    p.set_defaults(func=cmd_heal_boot)
-
-    p = sub.add_parser("boot-guard", help="post-boot Layer-1 + Layer-4 protection check")
-    p.add_argument("--esp", default="/efi")
-    p.set_defaults(func=cmd_boot_guard)
-
-    p = sub.add_parser("build-seed", help="build the FAT seed image with autounattend.xml and scripts")
-    p.add_argument("--output", required=True)
-    p.add_argument("--virtio-iso", default=None, help="virtio-win ISO (a regular file) to stage $WinPEDriver$ from")
-    p.add_argument("--virtio-os", choices=VIRTIO_OS_CHOICES, default="w11")
-    p.set_defaults(func=cmd_build_seed)
-
-    p = sub.add_parser("driver-seed", help="build a FAT image with $WinPEDriver$ viostor and NetKVM; print its path")
-    p.add_argument("--virtio-iso", required=True, help="virtio-win ISO (a regular file)")
-    p.add_argument("--out", required=True, help="image to write (replaced)")
-    p.add_argument("--virtio-os", choices=VIRTIO_OS_CHOICES, default="w11")
-    p.set_defaults(func=cmd_driver_seed)
-
+    no_rebuild = ("--no-boot-rebuild", {"action": "store_true"})
+    esp = ("--esp", dict(default="/efi"))
+    virtio_os = ("--virtio-os", dict(choices=VIRTIO_OS_CHOICES, default="w11"))
+    boot_args = (("--reboot", dict(action="store_true")), esp, ("--state-file",),
+                 *((name, dict(action="store_true", help=argparse.SUPPRESS))
+                   for name in ("--skip-esp-check", "--allow-unprivileged-test")))
+    locachy_sys.add_subcommands(sub, {
+        "status": dict(func=cmd_status, help="show Maintenance Windows partition and lock state", json=True),
+        "create": dict(func=cmd_create, help="create tail partitions online or arm one-shot initramfs shrink", args=(
+            ("--size-gib", dict(type=int,
+                help=f"Windows C: in GiB (default: rc.conf winmaint_size_gib, else {DEFAULT_WIN_C_GIB})")),
+            ("--disk", dict(help="target disk (defaults to root disk)")),
+            ("--image", dict(help="raw disk image for offline/test creation")),
+            ("--state-file",),
+            ("--root", dict(default="/",
+                help="root of the system to record (default: this system); with --root --disk is required")),
+            no_rebuild,
+        )),
+        "finalize-create": dict(func=cmd_finalize_create,
+            help="post-boot format/record after offline initramfs shrink", args=(no_rebuild,)),
+        "reclaim": dict(func=cmd_reclaim, help="delete tail partitions and grow root online with zero reboot", args=(
+            ("--image",), ("--state-file",), ("--force-no-efi", dict(action="store_true")),
+        )),
+        "vm-attach": dict(func=cmd_vm_attach, help="(root) map the Windows partitions as the VM disk for the VM's uid",
+            args=(("--owner", dict(required=True, metavar="UID:GID", help="the uid and gid QEMU runs as")),)),
+        "vm-detach": dict(func=cmd_vm_detach,
+            help="(root) unmap the VM disk after the VM ended; strip the ESP fallback"),
+        "vm": dict(func=cmd_vm, help="run Windows in QEMU/KVM, as the VM's uid, on the disk vm-attach mapped", args=(
+            ("--iso", dict(help="Windows installation ISO")),
+            ("--virtio-iso", dict(help="virtio-win.iso (a regular file) for $WinPEDriver$ on the seed and a second CD")),
+            (virtio_os[0], dict(virtio_os[1], help="Windows tree inside virtio-win (default: w11)")),
+            ("--seed", dict(action="store_true", help="attach autounattend/hardening seed image")),
+            ("--memory", dict(type=int, default=4096)), ("--cpus", dict(type=int, default=4)),
+            ("--disk-bus", dict(choices=VM_DISK_BUSES, default="nvme",
+                help="disk controller: nvme (default, matches bare metal) or virtio (virtio-blk + iothread)")),
+            ("--nic", dict(choices=VM_NICS, default="e1000e",
+                help="network device: e1000e (default, Windows inbox) or virtio (NetKVM)")),
+            ("--gpu", dict(choices=VM_GPUS, default="std", help="display adapter: std (standard VGA with UEFI GOP, "
+                "the default) or virtio-vga (explicit opt-in; Windows needs viogpudo, unverified)")),
+            ("--share-dir", dict(action="append", default=[], metavar="PATH[:TAG]",
+                help="share host directory into Windows via virtiofs (repeatable)")),
+            ("--display",), ("--vnc",),
+            ("--qmp-sock", dict(help=f"QMP unix control socket (also LOCACHY_VM_QMP_SOCK; default {QMP_SOCK})")),
+            ("--no-tpm", dict(action="store_true")), ("--dry-run", dict(action="store_true")),
+        )),
+        "vm-stop": dict(func=cmd_vm_stop, help="ask a running Maintenance Windows VM to shut down via QMP", args=(
+            ("--qmp-sock",), ("--wait", dict(type=float, default=15.0)), ("--timeout", dict(type=float, default=5.0)),
+            ("--quit-after", dict(action="store_true", help="send QMP quit if the VM is still up after --wait")),
+            ("--powerdown-only", dict(action="store_true", help="send system_powerdown and return immediately")),
+        )),
+        "boot-once": dict(func=cmd_boot_once, help="arm one-shot UEFI BootNext for bare-metal Maintenance Windows",
+            args=boot_args),
+        "boot-default": dict(func=cmd_boot_default, help="start Windows first until switched back, or LOCachy first again",
+            args=(("mode", dict(choices=BOOT_DEFAULTS)), *boot_args)),
+        "sanitize-esp": dict(func=cmd_sanitize_esp, help="strip \\EFI\\BOOT\\BOOTX64.EFI from Maintenance Windows ESP",
+            args=(("--part",), ("--image",), ("--offset-sectors", dict(type=int)))),
+        "heal-boot": dict(func=cmd_heal_boot, help="ensure LOCachy stays first in UEFI BootOrder", args=(esp,)),
+        "boot-guard": dict(func=cmd_boot_guard, help="post-boot Layer-1 + Layer-4 protection check", args=(esp,)),
+        "build-seed": dict(func=cmd_build_seed, help="build the FAT seed image with autounattend.xml and scripts", args=(
+            ("--output", dict(required=True)),
+            ("--virtio-iso", dict(help="virtio-win ISO (a regular file) to stage $WinPEDriver$ from")),
+            virtio_os,
+        )),
+        "driver-seed": dict(func=cmd_driver_seed, help="build a FAT image with $WinPEDriver$ viostor and NetKVM; print its path",
+            args=(("--virtio-iso", dict(required=True, help="virtio-win ISO (a regular file)")),
+                  ("--out", dict(required=True, help="image to write (replaced)")), virtio_os)),
+    })
     args = parser.parse_args(argv)
-    try:
-        return args.func(args)
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as e:
-        print(f"locachy-winmaint: {e}", file=sys.stderr)
-        return 1
+    return locachy_sys.run_cli(parser.prog, args.func, args, exc_types=(
+        OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError))
 
 
 if __name__ == "__main__":

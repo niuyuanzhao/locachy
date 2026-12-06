@@ -45,7 +45,7 @@ _base_pkg() { # DEFINE PKG...: DEFINE and the packages' flags, where all are ins
 
 base_features() {
     BASE_CFLAGS= BASE_LIBS= BASE_HAVE= IME_CFLAGS= IME_LIBS=
-    [ "$*" != all ] || set -- freetype networkmanager libinput tty zlib gio wayland ime
+    [ "$*" != all ] || set -- freetype networkmanager libinput tty zlib gio jsonc png wayland ime
     for _feature in "$@"; do
         case $_feature in
         freetype) _base_pkg CONFIG_FREETYPE freetype2 fontconfig ;;
@@ -54,6 +54,8 @@ base_features() {
         tty) BASE_CFLAGS="$BASE_CFLAGS -DCONFIG_TTY" BASE_HAVE="$BASE_HAVE CONFIG_TTY" ;;
         zlib) _base_pkg CONFIG_ZLIB zlib ;;
         gio) _base_pkg CONFIG_GIO gio-2.0 ;;
+        jsonc) _base_pkg CONFIG_JSONC json-c ;;
+        png) _base_pkg CONFIG_PNG libpng ;;
         wayland)
             if command -v wayland-scanner >/dev/null 2>&1; then
                 _base_pkg CONFIG_WAYLAND wayland-client wayland-cursor xkbcommon
@@ -77,6 +79,45 @@ base_features() {
     done
     BASE_LIBS="$BASE_LIBS -lm"
     case " $BASE_HAVE " in *" CONFIG_WAYLAND "*) BASE_WAYLAND=1 ;; *) BASE_WAYLAND= ;; esac
+}
+
+# Supply only the Linux UAPI directories: musl provides the libc headers.
+base_musl_uapi() {
+    local d
+    mkdir -p "$1/uapi" || return 1
+    for d in linux asm asm-generic drm sound; do
+        ln -sfn "/usr/include/$d" "$1/uapi/$d" || return 1
+    done
+}
+
+base_fonts() { # ROOT (empty on the host)
+    local dest="$1/usr/local/share/locachy" size style font
+    mkdir -p "$dest/terminus"
+    gzip -dc /usr/share/kbd/consolefonts/ter-u16b.psf.gz >"$dest/font.psf"
+    for size in 12 14 16 18 20 22 24 28 32; do
+        for style in n b; do
+            font=ter-u$size$style.psf
+            [ ! -e "/usr/share/kbd/consolefonts/$font.gz" ] ||
+                gzip -dc "/usr/share/kbd/consolefonts/$font.gz" >"$dest/terminus/$font"
+        done
+    done
+}
+
+base_translations() { # ROOT [LOCALE_CALLBACK]
+    local root=$1 lang dest
+    [ -f "$src/po/LINGUAS" ] || return 0
+    for lang in $(cat "$src/po/LINGUAS"); do
+        dest="$root/usr/local/share/locale/$lang/LC_MESSAGES"
+        install -d -m 755 "$dest"
+        msgfmt --check -o "$dest/locachy.mo" "$src/po/$lang.po"
+        "${2:-:}" "$lang"
+    done
+}
+
+# Common compiler/link fragments; call after base_build has prepared protocols.
+base_program_flags() { # OUT
+    BASE_PROGRAM_CFLAGS="$BASE_SEC $BASE_LTO -I$src/base/include -I$src/base -I$1/proto $BASE_CFLAGS"
+    BASE_PROGRAM_LIBS="$BASE_LINK $1/liblocachy.a $BASE_LIBS"
 }
 
 base_build() { # OUT CC...
@@ -166,10 +207,7 @@ base_for_tests() {
 # BASE_TEST_MUSL_CC (musl-gcc with make.sh's flags; the kernel's UAPI headers
 # from OUT/uapi) and BASE_TEST_MUSL_LINK (put it after the sources).
 base_musl_for_tests() {
-    mkdir -p "$1/uapi"
-    for _d in linux asm asm-generic drm sound; do
-        ln -sfn "/usr/include/$_d" "$1/uapi/$_d"
-    done
+    base_musl_uapi "$1" || return 1
     _musl="musl-gcc -static -O2 -Wall -Wextra -Werror -I$src/base/include -I$src/base -isystem $1/uapi"
     if [ -n "${LOCACHY_BASE_MUSL_LIB:-}" ]; then
         [ -f "$LOCACHY_BASE_MUSL_LIB/liblocachy-musl.a" ] ||

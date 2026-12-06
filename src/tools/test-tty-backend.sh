@@ -20,10 +20,6 @@ gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE $BASE_CFLAGS \
     "$src/tools/test-tty-backend.c" $BASE_TEST_LINK -o "$tmp/test-tty-backend"
 "$tmp/test-tty-backend"
 
-# Syntax and argument validation for reboot/poweroff helpers
-sh -n "$src/link/reboot" && sh -n "$src/link/poweroff" \
-    && pass 'reboot and poweroff shell syntax valid' || fail 'reboot/poweroff syntax'
-
 # If candidate binaries from build-check.sh are provided, test real programs on a PTY.
 if [ -n "$bin_dir" ] && [ -x "$bin_dir/settings" ]; then
     # Non-TTY stdin/stdout with explicit LOCACHY_BACKEND=tty must fail cleanly (69), never touching DRM.

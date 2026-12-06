@@ -11,6 +11,38 @@ struct conf_change {
     const char *value; /* NULL removes every occurrence of name */
 };
 
+/* Nonempty ASCII letters, digits and underscore. */
+int conf_valid_key(const char *name);
+
+/* Visit valid NAME.conf entries that stat as regular files, in bytewise
+ * name order. Missing directory is empty; nonzero visitor result stops. */
+int base_presets_each(const char *dir, int (*visit)(const char *, const char *, void *), void *arg);
+
+/* Use CONF_FIELD_BOOL as size with an int destination; only "1" is true. */
+#define CONF_FIELD_BOOL ((size_t)-1)
+struct conf_field {
+    const char *name;
+    void *out;
+    size_t size;
+    int found;
+};
+/* Read all fields in one pass (last occurrence wins). Reset found, leave
+ * buffers untouched for missing keys, and NUL-terminate any value copied. */
+int rc_read_fields(struct conf_field *fields, size_t count);
+int conf_read_fields(const char *path, struct conf_field *fields, size_t count);
+/* Apply the same grammar to a caller-verified snapshot, without reopening
+ * it. Reject embedded NUL, invalid UTF-8 and lines over the stream limit. */
+int conf_read_fields_text(const char *text, size_t length, struct conf_field *fields, size_t count);
+
+struct base_container_conf {
+    char package[128], extras[481], command[256], arguments[256], directories[481];
+    char desktop[256], vm_kind[32], vm_name[64], tor_port[8], preset[400];
+    int network, camera, host, x11, vm, tor, own_tor, directories_found;
+};
+/* Overlay present keys onto initialized out; directories_found is per-read.
+ * tor_port reads own_tor_port. Returns 0 on success, -1 on read failure. */
+int base_container_conf_read(const char *path, struct base_container_conf *out);
+
 /* A growable byte buffer for building a replacement in a conf_transform
  * callback. data is NUL-terminated after each append and NULL while empty. */
 struct conf_buf {
@@ -43,6 +75,8 @@ int conf_buf_add(struct conf_buf *b, const char *s, size_t n);
 typedef int (*conf_transform)(const char *original, size_t length, int exists,
                               char **replacement, size_t *replacement_length, void *arg);
 int conf_transaction(const char *path, conf_transform transform, void *arg);
+/* Same transaction; only the mode used when creating a file differs. */
+int conf_transaction_mode(const char *path, mode_t mode, conf_transform transform, void *arg);
 
 /* Replace the whole file at path with length bytes of data, any bytes (NUL
  * included: binary state), under the same path.lock and the same durable

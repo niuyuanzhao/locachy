@@ -10,10 +10,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const char *supply_dir;
+static const char *fixture_supply_dir;
 static const char *hwmon_dir = "/nonexistent";
 static const char *thermal_dir = "/nonexistent";
-#define POWER_SUPPLY_DIR supply_dir
 #define HWMON_CLASS_DIR hwmon_dir
 #define THERMAL_CLASS_DIR thermal_dir
 /* No rc.conf: rc_has finds nothing, never the host's file. */
@@ -30,7 +29,8 @@ static void scenario(const char *root, const char *name)
     int n = snprintf(fixture, sizeof fixture, "%s/%s", root, name);
     assert(n > 0 && (size_t)n < sizeof fixture);
     assert(mkdir(fixture, 0700) == 0);
-    supply_dir = fixture;
+    fixture_supply_dir = fixture;
+    assert(setenv("LOCACHY_POWER_SUPPLY_DIR", fixture_supply_dir, 1) == 0);
 }
 
 static void put_at(const char *base, const char *name, const char *attribute, const char *value)
@@ -47,7 +47,7 @@ static void put_at(const char *base, const char *name, const char *attribute, co
 
 static void put(const char *name, const char *attribute, const char *value)
 {
-    put_at(supply_dir, name, attribute, value);
+    put_at(fixture_supply_dir, name, attribute, value);
 }
 
 static char hwmon_fixture[1100], thermal_fixture[1100];
@@ -86,7 +86,7 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "--live")) {
-        supply_dir = "/sys/class/power_supply";
+        assert(unsetenv("LOCACHY_POWER_SUPPLY_DIR") == 0);
         update_battery();
         printf("%s\n%s | %s\n", cached_bat, fields.battery, fields.power);
         return 0;

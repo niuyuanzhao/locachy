@@ -12,27 +12,33 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define monitor_conf(n, o) test_monitor_conf(n, o)
+#define monitor_internal test_monitor_internal
+#define monitor_profiles_select_sysfs test_monitor_profiles_select_sysfs
 #include "../base/screen.c"
+#undef monitor_profiles_select_sysfs
+#undef monitor_internal
+#undef monitor_conf
 
 void say(const char *fmt, ...)
 {
     (void)fmt;
 }
 
-int monitor_conf(const char *name, struct monitor_conf *out)
+int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     (void)name;
     memset(out, 0, sizeof *out);
     return 0;
 }
 
-int monitor_internal(const char *name)
+int test_monitor_internal(const char *name)
 {
     (void)name;
     return 0;
 }
 
-int monitor_profiles_select_sysfs(void)
+int test_monitor_profiles_select_sysfs(void)
 {
     return 0;
 }

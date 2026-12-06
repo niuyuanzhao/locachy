@@ -281,25 +281,16 @@ static struct doc *active_doc(void)
     return t ? t->doc : NULL;
 }
 
-static uint64_t docs_hash_bytes(uint64_t h, const void *p, size_t n)
-{
-    const unsigned char *b = p;
-    for (size_t i = 0; i < n; i++) {
-        h = (h ^ b[i]) * UINT64_C(1099511628211);
-    }
-    return h;
-}
-
 static uint64_t docs_list_signature(void)
 {
     uint64_t h = UINT64_C(14695981039346656037);
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         struct docui *u = ui_of(d);
-        h = docs_hash_bytes(h, &d, sizeof d);
-        h = docs_hash_bytes(h, d->path, strlen(d->path) + 1);
-        h = docs_hash_bytes(h, u->base, strlen(u->base) + 1);
-        h = docs_hash_bytes(h, &u->number, sizeof u->number);
+        h = base_fnv1a(h, &d, sizeof d);
+        h = base_fnv1a(h, d->path, strlen(d->path) + 1);
+        h = base_fnv1a(h, u->base, strlen(u->base) + 1);
+        h = base_fnv1a(h, &u->number, sizeof u->number);
     }
     return h;
 }
@@ -350,16 +341,16 @@ static void docs_shade_update(uint32_t base)
     for (int i = 0; i < ndocs; i++) {
         struct doc *d = docs[i];
         long ed = ui_of(d)->edited;
-        h = docs_hash_bytes(h, &d, sizeof d);
-        h = docs_hash_bytes(h, &ed, sizeof ed);
+        h = base_fnv1a(h, &d, sizeof d);
+        h = base_fnv1a(h, &ed, sizeof ed);
     }
     for (int s = 0; s < nspaces; s++) {
-        h = docs_hash_bytes(h, &spaces[s].ntabs, sizeof spaces[s].ntabs);
+        h = base_fnv1a(h, &spaces[s].ntabs, sizeof spaces[s].ntabs);
         for (int k = 0; k < spaces[s].ntabs; k++) {
             struct doc *d = spaces[s].tabs[k].doc;
             long used = spaces[s].tabs[k].used;
-            h = docs_hash_bytes(h, &d, sizeof d);
-            h = docs_hash_bytes(h, &used, sizeof used);
+            h = base_fnv1a(h, &d, sizeof d);
+            h = base_fnv1a(h, &used, sizeof used);
         }
     }
     if (docs_shade_cache.valid && docs_shade_cache.ndocs == ndocs && docs_shade_cache.nspaces == nspaces &&
@@ -457,38 +448,44 @@ static uint32_t docs_shade(struct doc *d, uint32_t base)
     return base;
 }
 
+static const struct { const char *label; enum editor_action action; } docs_toolbar[] = {
+    { N_("New"), EA_NEW }, { N_("Open"), EA_OPEN }, { N_("Save"), EA_SAVE },
+    { N_("Save As"), EA_SAVE_AS }, { N_("Prev"), EA_PREV_DOCUMENT }, { N_("Next"), EA_NEXT_DOCUMENT },
+};
+
+static void docs_draw_row(int i, struct ui_rect area, int selected, void *arg)
+{
+    (void)selected;
+    struct docrow *r = &docs_rows[i];
+    int on = r->doc && r->doc == arg;
+    uint32_t bg = on ? C_FOCUS : r->doc ? docs_shade(r->doc, C_WINDOW) : C_WINDOW;
+    const char *mark = !r->doc ? (docs_expanded(r->path) ? "- " : "+ ") :
+                       r->doc->disk != DISK_NONE ? "! " : doc_modified(r->doc) ? "* " : "  ";
+    char line[400];
+    snprintf(line, sizeof line, "%*s%s%s", 1 + 2 * r->depth, "", mark, r->name);
+    screen_fill(area.col, area.row, area.cols, 1, bg);
+    put_text(area.col, area.row, area.col + area.cols, line, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
+}
+
 static void docs_draw(void)
 {
-    int rows = screen_rows(), y = 3;
     docs_refresh();
-    static const char *const buttons[] = { N_("New"), N_("Open"), N_("Save"), N_("Save As"), N_("Prev"), N_("Next") };
     int x = 1;
-    for (int i = 0; i < 6; i++) {
-        const char *btn = _(buttons[i]);
+    for (size_t i = 0; i < G_N_ELEMENTS(docs_toolbar); i++) {
+        const char *btn = _(docs_toolbar[i].label);
         int n = ui_cells(btn);
         if (x + n > SIDE_W - 1) break;
-        put_text(x, y, SIDE_W, btn, C_LINK, C_WINDOW);
-        ui_hit(x, y, n, 1, HIT_DOCBAR + i);
+        put_text(x, 3, SIDE_W, btn, C_LINK, C_WINDOW);
+        ui_hit(x, 3, n, 1, HIT_DOCBAR + i);
         x += n + 1;
     }
-    y++;
-    int h = rows - y;
-    if (docs_top > ndocs_rows - h) docs_top = ndocs_rows - h;
-    if (docs_top < 0) docs_top = 0;
-    ui_hit(0, y, SIDE_W, h, HIT_DOCROW + DOCS_EMPTY);
-    struct doc *a = active_doc();
-    for (int i = docs_top; i < ndocs_rows && i < docs_top + h; i++) {
-        struct docrow *r = &docs_rows[i];
-        int row = y + i - docs_top, on = r->doc && r->doc == a;
-        uint32_t bg = on ? C_FOCUS : r->doc ? docs_shade(r->doc, C_WINDOW) : C_WINDOW;
-        const char *mark = !r->doc ? (docs_expanded(r->path) ? "- " : "+ ") :
-                           r->doc->disk != DISK_NONE ? "! " : doc_modified(r->doc) ? "* " : "  ";
-        char line[400];
-        snprintf(line, sizeof line, "%*s%s%s", 1 + 2 * r->depth, "", mark, r->name);
-        screen_fill(0, row, SIDE_W, 1, bg);
-        put_text(0, row, SIDE_W, line, on ? C_ON_FOCUS(0xFFFFFF) : !r->doc ? C_LINK : C_WTEXT, bg);
-        ui_hit(0, row, SIDE_W, 1, HIT_DOCROW + i);
-    }
+    int height = screen_rows() - 4;
+    ui_hit(0, 4, SIDE_W, height, HIT_DOCROW + DOCS_EMPTY);
+    struct ui_list rows = { .area = { 0, 4, SIDE_W, height }, .count = ndocs_rows, .top = docs_top,
+        .selected = -1, .flags = UI_LIST_WHEEL_SCROLL, .hit_base = HIT_DOCROW,
+        .draw = docs_draw_row, .arg = active_doc() };
+    ui_list_draw(&rows);
+    docs_top = rows.top;
 }
 
 static void docs_forget(struct doc *d)
@@ -553,43 +550,32 @@ static void docs_close_list(struct doc **list, int n)
 enum { DOCS_OPEN, DOCS_COPY, DOCS_RELOAD, DOCS_CLOSE, DOCS_CLOSE_OTHER, DOCS_EXPAND, DOCS_COLLAPSE, DOCS_TREE,
        DOCS_LIST, DOCS_BY_NAME, DOCS_BY_PATH, DOCS_BY_OPENING };
 
-static void docs_menu(int row, int col, int y)
+static unsigned docs_command_state(int id, void *arg)
 {
-    struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
-    const char *items[16];
-    char labels[16][64];
-    int actions[16], n = 0;
-#define DOCS_ITEM(label, action, checked) \
-    (snprintf(labels[n], sizeof labels[n], "%c %s", (checked) ? '*' : ' ', label), actions[n] = action, \
-     items[n] = labels[n], n++)
-    if (r && r->doc && r->doc->path[0]) {
-        DOCS_ITEM(_("Open..."), DOCS_OPEN, 0);
-        DOCS_ITEM(_("Copy Location"), DOCS_COPY, 0);
-        DOCS_ITEM(_("Reload"), DOCS_RELOAD, 0);
-        DOCS_ITEM(_("Close"), DOCS_CLOSE, 0);
-        DOCS_ITEM(_("Close Other"), DOCS_CLOSE_OTHER, 0);
-    } else if (r && r->doc) {
-        DOCS_ITEM(_("Close"), DOCS_CLOSE, 0);
-    } else if (r) {
-        DOCS_ITEM(_("Open..."), DOCS_OPEN, 0);
-        DOCS_ITEM(_("Reload"), DOCS_RELOAD, 0);
-        DOCS_ITEM(_("Close"), DOCS_CLOSE, 0);
-        DOCS_ITEM(_("Expand Recursively"), DOCS_EXPAND, 0);
-        DOCS_ITEM(_("Collapse Recursively"), DOCS_COLLAPSE, 0);
+    int row = *(const int *)arg;
+    const struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
+    int folder = r && !r->doc, file = r && r->doc && r->doc->path[0];
+    switch (id) {
+    case DOCS_OPEN: case DOCS_RELOAD: return folder || file ? 0 : UI_CMD_HIDDEN;
+    case DOCS_COPY: case DOCS_CLOSE_OTHER: return file ? 0 : UI_CMD_HIDDEN;
+    case DOCS_CLOSE: return r ? 0 : UI_CMD_HIDDEN;
+    case DOCS_EXPAND: case DOCS_COLLAPSE: return folder ? 0 : UI_CMD_HIDDEN;
+    default:
+        return UI_CMD_RADIO | ((id < DOCS_BY_NAME ? docs_list_mode == id - DOCS_TREE :
+                                                   docs_sort == id - DOCS_BY_NAME) ? UI_CMD_CHECKED : 0);
     }
-    DOCS_ITEM(_("Tree Mode"), DOCS_TREE, !docs_list_mode);
-    DOCS_ITEM(_("List Mode"), DOCS_LIST, docs_list_mode);
-    DOCS_ITEM(_("Sort By Document Name"), DOCS_BY_NAME, docs_sort == DOCS_SORT_NAME);
-    DOCS_ITEM(_("Sort By Document Path"), DOCS_BY_PATH, docs_sort == DOCS_SORT_PATH);
-    DOCS_ITEM(_("Sort By Opening Order"), DOCS_BY_OPENING, docs_sort == DOCS_SORT_OPENING);
-#undef DOCS_ITEM
-    items[n] = NULL;
-    int chosen = edit_menu(col, y, items);
-    if (chosen < 0) return;
+}
+
+static int docs_command(int id, void *arg)
+{
+    int row = *(const int *)arg;
+    struct docrow *r = row >= 0 && row < ndocs_rows ? &docs_rows[row] : NULL;
+    if (id >= DOCS_BY_NAME) { docs_sort = id - DOCS_BY_NAME; return 1; }
+    if (id >= DOCS_TREE) { docs_list_mode = id - DOCS_TREE; return 1; }
     struct doc *list[ndocs ? ndocs : 1];
     int count;
-    switch (actions[chosen]) {
-    case DOCS_OPEN: open_dialog(); break;
+    switch (id) {
+    case DOCS_OPEN: editor_dispatch(EA_OPEN, active, 0); break;
     case DOCS_COPY: clipboard_set(0, r->doc->path, strlen(r->doc->path)); break;
     case DOCS_RELOAD:
         count = docs_under(r, list);
@@ -619,9 +605,9 @@ static void docs_menu(int row, int col, int y)
     case DOCS_EXPAND:
     case DOCS_COLLAPSE:
         for (int i = row; i < ndocs_rows && (i == row || docs_rows[i].depth > r->depth); i++) {
-            if (!docs_rows[i].doc) docs_set_expanded(docs_rows[i].path, actions[chosen] == DOCS_EXPAND);
+            if (!docs_rows[i].doc) docs_set_expanded(docs_rows[i].path, id == DOCS_EXPAND);
         }
-        if (actions[chosen] == DOCS_EXPAND) {
+        if (id == DOCS_EXPAND) {
             /* Folders not shown yet: all those under it. */
             struct docrow *all = docs_scratch;
             int n_all = docs_build(all, DOCS_MAX_ROWS, 1, NULL);
@@ -631,28 +617,29 @@ static void docs_menu(int row, int col, int y)
             docs_rows_free(all, n_all);
         }
         break;
-    case DOCS_TREE: docs_list_mode = 0; break;
-    case DOCS_LIST: docs_list_mode = 1; break;
-    case DOCS_BY_NAME: docs_sort = DOCS_SORT_NAME; break;
-    case DOCS_BY_PATH: docs_sort = DOCS_SORT_PATH; break;
-    case DOCS_BY_OPENING: docs_sort = DOCS_SORT_OPENING; break;
     }
+    return 1;
+}
+
+static void docs_menu(int row, int col, int y)
+{
+    static const char *const labels[] = {
+        [DOCS_OPEN] = N_("Open..."), [DOCS_COPY] = N_("Copy Location"), [DOCS_RELOAD] = N_("Reload"),
+        [DOCS_CLOSE] = N_("Close"), [DOCS_CLOSE_OTHER] = N_("Close Other"), [DOCS_EXPAND] = N_("Expand Recursively"),
+        [DOCS_COLLAPSE] = N_("Collapse Recursively"), [DOCS_TREE] = N_("Tree Mode"), [DOCS_LIST] = N_("List Mode"),
+        [DOCS_BY_NAME] = N_("Sort By Document Name"), [DOCS_BY_PATH] = N_("Sort By Document Path"),
+        [DOCS_BY_OPENING] = N_("Sort By Opening Order"),
+    };
+    struct ui_command rows[G_N_ELEMENTS(labels)];
+    for (size_t i = 0; i < G_N_ELEMENTS(rows); i++) rows[i] =
+        (struct ui_command){ .id = (int)i, .projections = UI_CMD_MENU, .name = labels[i], .state = docs_command_state };
+    edit_modal_result(ui_command_menu(&(struct ui_command_set){ rows, G_N_ELEMENTS(rows), docs_command, &row }, col, y));
 }
 
 static int docs_pointer(int id, const struct pointer_event *e)
 {
-    if (id >= HIT_DOCBAR && id < HIT_DOCBAR + 6 && e->button == BTN_LEFT) {
-        struct tab *t = cur_tab();
-        switch (id - HIT_DOCBAR) {
-        case 0: new_document(); break;
-        case 1: open_dialog(); break;
-        case 2: if (t) save(t->doc); break;
-        case 3: if (t) save_as(t->doc); break;
-        case 4: docs_step(-1); break;
-        case 5: docs_step(1); break;
-        }
-        return 1;
-    }
+    if (id >= HIT_DOCBAR && id < HIT_DOCBAR + (int)(sizeof docs_toolbar / sizeof *docs_toolbar) && e->button == BTN_LEFT)
+        return editor_dispatch(docs_toolbar[id - HIT_DOCBAR].action, active, 0);
     if (id < HIT_DOCROW || id > HIT_DOCROW + DOCS_EMPTY) return 0;
     int row = id - HIT_DOCROW;
     if (e->button == BTN_RIGHT) {
@@ -673,15 +660,17 @@ static int docs_pointer(int id, const struct pointer_event *e)
  * The document switcher.
  */
 static struct {
-    int open, sel, n;
+    int sel, n;
     int held;                /* opened with Ctrl held: its release switches */
     struct doc **list;
-    struct edit_rect box;
+    struct ui_rect box;
+    int top, path_cols;
+    size_t prefix;
 } doc_switcher;
 
 static int switcher_open(void)
 {
-    return doc_switcher.open;
+    return doc_switcher.n > 0;
 }
 
 static int sw_by_use(const void *pa, const void *pb)
@@ -706,50 +695,30 @@ static void switcher_close(int activate)
     free(doc_switcher.list);
     doc_switcher.list = NULL;
     doc_switcher.n = 0;
-    doc_switcher.open = 0;
+    doc_switcher.top = 0;
 }
 
 /* walk(from, to): opening at from + step, then on, round. */
 static void switcher_walk(int backward)
 {
-    int step = backward ? -1 : 1;
-    if (!doc_switcher.open) {
+    if (!switcher_open()) {
         switcher_list();
-        if (doc_switcher.n <= 1) {
-            switcher_close(0);
-            return;
-        }
-        int from = backward ? doc_switcher.n - 1 : 0;
-        doc_switcher.sel = from + step >= 0 && from + step < doc_switcher.n ? from + step : 0;
-        doc_switcher.open = 1;
-        return;
-    }
-    int from = backward ? doc_switcher.n - 1 : 0, to = backward ? 0 : doc_switcher.n - 1, next = doc_switcher.sel + step;
-    doc_switcher.sel = next == to + step ? from : next;
+        if (doc_switcher.n <= 1) { switcher_close(0); return; }
+        doc_switcher.sel = backward ? doc_switcher.n - 2 : 1;
+    } else doc_switcher.sel = (doc_switcher.sel + (backward ? doc_switcher.n - 1 : 1)) % doc_switcher.n;
 }
 
 static void switcher_tick(void)
 {
-    if (doc_switcher.open && doc_switcher.held && !(keys_modifiers() & KEYS_CTRL)) switcher_close(1); /* Ctrl released */
-}
-
-/* From the View menu: no Ctrl to release; Enter or a click switches. */
-static void switcher_menu(int backward)
-{
-    if (!doc_switcher.open) {
-        switcher_walk(backward);
-        doc_switcher.held = 0;
-    }
+    if (switcher_open() && doc_switcher.held && !(keys_modifiers() & KEYS_CTRL)) switcher_close(1); /* Ctrl released */
 }
 
 static int switcher_key(int key, int mods)
 {
     int ctrl = (mods & KEYS_CTRL) != 0, shift = (mods & KEYS_SHIFT) != 0, alt = (mods & KEYS_ALT) != 0;
-    if (!doc_switcher.open) {
+    if (!switcher_open()) {
         if (ctrl && !alt && key == '\t') {
-            switcher_walk(shift); /* Last Used Views, Last Used Views (Reverse) */
-            doc_switcher.held = 1;
-            return 1;
+            return editor_dispatch(shift ? EA_LAST_USED_REVERSE : EA_LAST_USED, active, EDITOR_HELD_CTRL);
         }
         return 0;
     }
@@ -758,16 +727,16 @@ static int switcher_key(int key, int mods)
         return 0;
     }
     int act = key_meaning(key, mods);
+    struct ui_list rows = { .count = doc_switcher.n, .selected = doc_switcher.sel };
     if (act == ACT_CANCEL) {
         switcher_close(0);
     } else if (key == '\n') {
         switcher_close(1);
     } else if (key == '\t') {
         switcher_walk(shift);
-    } else if (key == K_UP || key == K_DOWN) {
-        doc_switcher.sel += key == K_UP ? (doc_switcher.sel > 0 ? -1 : 0) : (doc_switcher.sel + 1 < doc_switcher.n ? 1 : 0);
-    } else if (key == K_BOL || key == K_EOL) {
-        doc_switcher.sel = key == K_BOL ? 0 : doc_switcher.n - 1;
+    } else if ((key == K_UP || key == K_DOWN || key == K_BOL || key == K_EOL) &&
+               ui_list_step(&rows, &(struct ui_input){ .key = key })) {
+        doc_switcher.sel = rows.selected;
     } else if (act == ACT_CLOSE_TAB) {
         /* Close View (Ctrl+W): the selected document; the list stays. */
         struct doc *d = doc_switcher.list[doc_switcher.sel];
@@ -829,9 +798,27 @@ static void switcher_texts(int i, size_t prefix, char *name, size_t nsize, char 
     }
 }
 
+static void switcher_row(int i, struct ui_rect r, int selected, void *arg)
+{
+    (void)arg;
+    uint32_t bg = selected ? C_FOCUS : C_WINDOW;
+    char name[256], path[512];
+    switcher_texts(i, doc_switcher.prefix, name, sizeof name, path, sizeof path);
+    screen_fill(r.col, r.row, r.cols, 1, bg);
+    int pw = doc_switcher.path_cols, pc = ui_cells(path);
+    put_text(r.col + 1 + MAX(pw - pc, 0), r.row, r.col + 1 + pw, path, selected ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
+    put_text(r.col + 2 + pw, r.row, r.col + r.cols - 1, name, selected ? C_ON_FOCUS(0xFFFFFF) : C_WTEXT, bg);
+}
+
+static struct ui_list switcher_rows(void)
+{
+    return (struct ui_list){ .area = doc_switcher.box, .count = doc_switcher.n, .selected = doc_switcher.sel,
+        .top = doc_switcher.top, .wheel_rows = 1, .hit_base = HIT_SWITCHER, .draw = switcher_row };
+}
+
 static void switcher_draw(void)
 {
-    if (!doc_switcher.open) return;
+    if (!switcher_open()) return;
     int cols = screen_cols(), rows = screen_rows(), wide = 0, wpath = 0;
     size_t prefix = switcher_prefix();
     char name[256], path[512];
@@ -841,39 +828,28 @@ static void switcher_draw(void)
         wide = n > wide ? n : wide;
         wpath = p > wpath ? p : wpath;
     }
-    int w = wpath + wide + 5, h = doc_switcher.n > 6 ? doc_switcher.n : 6;
-    w = w > cols * 3 / 4 ? cols * 3 / 4 : w;
-    h = h > rows * 3 / 4 ? rows * 3 / 4 : h;
-    int x = (cols - w) / 2, y = (rows - h) / 2, top = doc_switcher.sel >= h ? doc_switcher.sel - h + 1 : 0;
-    doc_switcher.box = (struct edit_rect){ .x = x, .y = y, .w = w, .h = h };
-    screen_fill(x, y, w, h, C_WINDOW);
-    int pw = wpath < w - wide - 4 ? wpath : w - wide - 4;
-    pw = pw < 0 ? 0 : pw;
-    for (int r = 0; r < h && top + r < doc_switcher.n; r++) {
-        int i = top + r, on = i == doc_switcher.sel;
-        uint32_t bg = on ? C_FOCUS : C_WINDOW;
-        switcher_texts(i, prefix, name, sizeof name, path, sizeof path);
-        screen_fill(x, y + r, w, 1, bg);
-        int pc = ui_cells(path);
-        put_text(x + 1 + (pw > pc ? pw - pc : 0), y + r, x + 1 + pw, path, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg); /* right-aligned */
-        put_text(x + 2 + pw, y + r, x + w - 1, name, on ? C_ON_FOCUS(0xFFFFFF) : C_WTEXT, bg);
-        ui_hit(x, y + r, w, 1, HIT_SWITCHER + i);
-    }
+    int w = MIN(wpath + wide + 5, cols * 3 / 4), h = MIN(MAX(doc_switcher.n, 6), rows * 3 / 4);
+    doc_switcher.box = (struct ui_rect){ (cols - w) / 2, (rows - h) / 2, w, h };
+    doc_switcher.path_cols = MAX(0, MIN(wpath, w - wide - 4));
+    doc_switcher.prefix = prefix;
+    struct ui_list list = switcher_rows();
+    screen_fill(list.area.col, list.area.row, w, h, C_WINDOW);
+    ui_list_draw(&list);
+    doc_switcher.top = list.top;
 }
 
 static int switcher_pointer(int id, const struct pointer_event *e)
 {
-    if (!doc_switcher.open) return 0;
-    struct edit_rect r = doc_switcher.box;
-    int inside = e->col >= r.x && e->col < r.x + r.w && e->row >= r.y && e->row < r.y + r.h;
-    if (inside && e->wheel) {
-        doc_switcher.sel = (int)list_clamp(doc_switcher.sel - (long)e->wheel, doc_switcher.n);
-    } else if (inside && e->button == BTN_LEFT && e->pressed && id >= HIT_SWITCHER && id < HIT_SWITCHER + doc_switcher.n) {
-        doc_switcher.sel = id - HIT_SWITCHER;
-        switcher_close(1);
-    } else if (!inside && e->button && e->pressed) {
-        switcher_close(0); /* a popup: a press outside closes it */
-    }
+    if (!switcher_open()) return 0;
+    struct ui_list rows = switcher_rows();
+    struct ui_input in = ui_input_decode(K_POINTER, keys_modifiers(), 0);
+    int inside = e->col >= rows.area.col && e->col < rows.area.col + rows.area.cols &&
+                 e->row >= rows.area.row && e->row < rows.area.row + rows.area.rows;
+    if (inside && ui_list_step(&rows, &in)) {
+        doc_switcher.sel = rows.selected;
+        if (id >= HIT_SWITCHER && (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE))
+            switcher_close(1);
+    } else if (!inside && e->button && e->pressed && !e->cancelled) switcher_close(0);
     screen_cursor(CURSOR_ARROW);
     return 1;
 }

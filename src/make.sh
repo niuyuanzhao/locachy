@@ -146,20 +146,16 @@ fi
 # none of those libraries.
 . "$src/tools/base-library.sh"
 base_features all
-# The kernel's UAPI headers, as installed with the C library (linux-api-
-# headers), without the C library's own headers: musl brings its own.
-mkdir -p "$b/uapi"
-for d in linux asm asm-generic drm sound; do
-    ln -s "/usr/include/$d" "$b/uapi/$d"
-done
+base_musl_uapi "$b"
 base_build "$b" gcc -O2 -march="$cpu" -Wall -Wextra $werror -D_GNU_SOURCE -I"$src/base/include" -I"$src/base"
 base_build_musl "$b" musl-gcc -static -O2 -march="$cpu" -Wall -Wextra $werror \
     -I"$src/base/include" -I"$src/base" -isystem "$b/uapi"
 # Every program alike: its sources and the anchors of the base features it has
 # (HOOK_*), then $LIB (the base library, then the shared libraries, of which
 # --as-needed keeps those it uses), then the libraries of its own.
-CC="gcc -O2 -march=$cpu $BASE_SEC $BASE_LTO -Wall -Wextra $werror -D_GNU_SOURCE -I$src/base/include -I$src/base -I$b/proto $BASE_CFLAGS"
-LIB="$BASE_LINK $b/liblocachy.a $BASE_LIBS"
+base_program_flags "$b"
+CC="gcc -O2 -march=$cpu -Wall -Wextra $werror -D_GNU_SOURCE $BASE_PROGRAM_CFLAGS"
+LIB=$BASE_PROGRAM_LIBS
 # The input method's programs (compiled with $IME_CFLAGS): Rime before the rest.
 LIB_IME="$BASE_LINK $b/liblocachy.a $IME_LIBS $BASE_LIBS"
 MUSL_CC="musl-gcc -static -O2 -march=$cpu $BASE_SEC $BASE_MUSL_LTO -Wall -Wextra $werror -I$src/base/include -I$src/base -isystem $b/uapi"
@@ -200,8 +196,8 @@ build $CC -c -o "$b/files-prog.o" "$src/progs/files.c"
 build $CC -o "$bin/home" "$src/progs/home.c" "$b/files-prog.o" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB
 build $CC $IME_CFLAGS -o "$bin/term" "$src/progs/term.c" $WIN $HOOK_BASE $HOOK_BAR $LIB_IME
 # settings reads JSON with json-c (always installed: systemd needs cryptsetup, which needs it).
-build $CC $(pkg-config --cflags json-c) -o "$bin/settings" "$src/progs/settings.c" "$b/files-prog.o" "$src/progs/auth.c" \
-    $WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB $(pkg-config --libs json-c) -lpam
+build $CC -o "$bin/settings" "$src/progs/settings.c" "$b/files-prog.o" "$src/progs/auth.c" \
+    $WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB -lpam
 # The file manager on its own (home calls files_view itself), for a window.
 build $CC -o "$bin/files" "$src/progs/files-main.c" "$b/files-prog.o" $WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB
 build $CC -o "$bin/lock" "$src/progs/lock.c" "$src/progs/auth.c" "$src/progs/duress-shadow.c" \
@@ -224,12 +220,16 @@ build $CC -o "$bin/firmware" "$src/progs/firmware.c" "$b/files-prog.o" $WIN $HOO
 build $CC $(pkg-config --cflags libarchive libcrypto) -o "$lib/archive-worker" "$src/progs/archive-worker.c" \
     $LIB $(pkg-config --libs libarchive libcrypto)
 build $CC -o "$bin/archive" "$src/progs/archive.c" "$b/files-prog.o" $WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB
-build $CC -o "$lib/drives" "$src/progs/drives.c" $LIB
+build $CC -o "$lib/drives" "$src/progs/drives.c" $LIB -lblkid
 build $CC $(pkg-config --cflags libcrypto) -o "$lib/battery-history" "$src/progs/battery-history.c" \
     "$src/progs/battery-controller.c" "$src/progs/battery-tflite.c" $LIB $(pkg-config --libs libcrypto)
 build $CC -o "$lib/power-supply-ac" "$src/progs/power-supply-ac.c" $LIB
 # The hybrid display route (base/screen.c), for locachy-gpu-graphics.
 build $CC -o "$lib/gpu-route" "$src/progs/gpu-route.c" $LIB
+# One power request CLI; its basename chooses the signal to PID 1.
+if build $CC -o "$bin/poweroff" "$src/progs/poweroff.c" $LIB; then
+    ln -sfn poweroff "$bin/reboot"
+fi
 # The system jobs' queue (tools/JOBS.md): long root operations, one at a time.
 build $CC $(pkg-config --cflags libcrypto) -o "$lib/locachy-jobs" "$src/progs/locachy-jobs.c" \
     $LIB $(pkg-config --libs libcrypto)
@@ -280,14 +280,14 @@ build $CC $(pkg-config --cflags gio-unix-2.0 libcrypto) -o "$lib/locachy-docs" "
 # as the user in a sandbox of its own (progs/view-proto.h). Their libraries
 # are the manifest's (a system from before it: locachy-pkg install them).
 VIEW_PKGS="libspectre libheif libjxl libwebp libwebpdemux libarchive ddjvuapi MagickWand libraw"
-if pkg-config --exists $VIEW_PKGS && [ -f /usr/include/mupdf/fitz.h ] && [ -f /usr/include/chm_lib.h ]; then
+if pkg-config --exists libpng $VIEW_PKGS && [ -f /usr/include/mupdf/fitz.h ] && [ -f /usr/include/chm_lib.h ]; then
     build $CC $(pkg-config --cflags $VIEW_PKGS) -o "$lib/view-render" "$src/progs/view-render.c" "$src/progs/view-image.c" \
         $LIB $(pkg-config --libs $VIEW_PKGS) -lmupdf -lchm
     build $CC $IME_CFLAGS -o "$bin/view" "$src/progs/view.c" "$src/progs/view-layout.c" "$src/progs/view-client.c" \
         "$b/files-prog.o" $WIN $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB_IME
 else
     rm -f "$bin/view" "$lib/view-render"
-    echo "make: view not built: libmupdf, djvulibre, libspectre, libheif, libjxl, libwebp, imagemagick, libarchive, libraw, chmlib are not all installed" >&2
+    echo "make: view not built: libpng, libmupdf, djvulibre, libspectre, libheif, libjxl, libwebp, imagemagick, libarchive, libraw, chmlib are not all installed" >&2
 fi
 # The text editor, with tree-sitter's grammars (dlopen'ed); its data is
 # installed with the rest below.
@@ -316,12 +316,12 @@ if pkg-config --exists $EXTDISPLAY_PKGS; then
             VA_LIBS="$VA_LIBS $(pkg-config --libs gbm)"
         fi
     fi
-    build $CC -O3 -DCONFIG_EXTDISPLAY_FFMPEG $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -c "$src/progs/extdisplay-decode.c" -o "$b/extdisplay-decode.o"
-    build $CC -DCONFIG_EXTDISPLAY_FFMPEG $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -o "$lib/extdisplay-worker" "$src/progs/extdisplay-worker.c" \
+    build $CC -O3 $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -c "$src/progs/extdisplay-decode.c" -o "$b/extdisplay-decode.o"
+    build $CC $VA_CFLAGS $(pkg-config --cflags $EXTDISPLAY_PKGS) -o "$lib/extdisplay-worker" "$src/progs/extdisplay-worker.c" \
         "$src/progs/extdisplay-protocol.c" "$b/extdisplay-decode.o" $LIB $(pkg-config --libs $EXTDISPLAY_PKGS) $VA_LIBS
-    build $CC $(pkg-config --cflags json-c) -o "$bin/extdisplay" "$src/progs/extdisplay.c" "$src/progs/extdisplay-setup.c" \
+    build $CC -o "$bin/extdisplay" "$src/progs/extdisplay.c" "$src/progs/extdisplay-setup.c" \
         "$src/progs/extdisplay-client.c" "$src/progs/extdisplay-protocol.c" \
-        $HOOK_THEME $HOOK_BASE $HOOK_BAR -Wl,-u,base_raw_emit $LIB $(pkg-config --libs json-c)
+        $HOOK_THEME $HOOK_BASE $HOOK_BAR -Wl,-u,base_raw_emit $LIB
 else
     rm -f "$bin/extdisplay" "$lib/extdisplay-worker"
     echo "make: extdisplay not built: json-c, Avahi and FFmpeg (libavcodec, libavutil, libswscale) are not all installed" >&2
@@ -332,9 +332,9 @@ fi
 if pkg-config --exists $EXTDISPLAY_PKGS openssl; then
     build $CC $(pkg-config --cflags avahi-core) -o "$lib/extdisplay-advertise" "$src/progs/extdisplay-advertise.c" \
         $LIB $(pkg-config --libs avahi-core)
-    build $CC $(pkg-config --cflags openssl json-c) -o "$lib/extdisplay-broker" "$src/progs/extdisplay-broker.c" "$src/progs/extdisplay-broker-net.c" \
+    build $CC $(pkg-config --cflags openssl) -o "$lib/extdisplay-broker" "$src/progs/extdisplay-broker.c" "$src/progs/extdisplay-broker-net.c" \
         "$src/progs/extdisplay-broker-pump.c" "$src/progs/extdisplay-broker-tls.c" "$src/progs/extdisplay-discovery.c" \
-        $LIB $(pkg-config --libs openssl json-c)
+        $LIB $(pkg-config --libs openssl)
 else
     rm -f "$lib/extdisplay-broker" "$lib/extdisplay-advertise"
 fi
@@ -358,13 +358,14 @@ if [ -n "$BASE_WAYLAND" ]; then
     build $CC -o "$lib/locachy-foot" "$src/progs/locachy-foot.c" -Wl,-u,theme_get $LIB
     build $CC $IME_CFLAGS -o "$bin/locachy-bar" "$src/progs/bar.c" $HOOK_THEME $HOOK_BASE $HOOK_BAR $HOOK_OPEN $LIB_IME
     build $CC -o "$bin/locachy-overview" "$src/progs/overview.c" $HOOK_THEME_WATCH $HOOK_BASE $LIB
-    if pkg-config --exists libpng; then
-        build $CC $(pkg-config --cflags libpng) -o "$bin/locachy-shot" "$src/progs/shot.c" \
-            $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $LIB $(pkg-config --libs libpng)
-    else
+    case " $BASE_HAVE " in
+    *" CONFIG_PNG "*)
+        build $CC -o "$bin/locachy-shot" "$src/progs/shot.c" \
+            $HOOK_THEME_WATCH $HOOK_BASE $HOOK_OPEN $LIB ;;
+    *)
         rm -f "$bin/locachy-shot"
-        echo "make: locachy-shot not built: libpng is not installed" >&2
-    fi
+        echo "make: locachy-shot not built: libpng is not installed" >&2 ;;
+    esac
 else
     rm -f "$lib/clipboard" "$lib/labwc-control" "$lib/appearance-portal" "$lib/locachy-foot" \
         "$bin/locachy-bar" "$bin/locachy-overview" "$bin/locachy-shot"
@@ -372,9 +373,9 @@ else
 fi
 if pkg-config --exists libcryptsetup json-c openssl; then
     install -d -m 755 "$cryptsetup"
-    build $CC -shared -fPIC -Wl,--exclude-libs,ALL $(pkg-config --cflags libcryptsetup json-c openssl) \
+    build $CC -shared -fPIC -Wl,--exclude-libs,ALL $(pkg-config --cflags libcryptsetup openssl) \
         "$src/progs/token-tpm12.c" -Wl,--version-script="$src/progs/token-tpm12.sym" \
-        $LIB $(pkg-config --libs libcryptsetup json-c openssl) \
+        $LIB $(pkg-config --libs libcryptsetup openssl) \
         -o "$cryptsetup/libcryptsetup-token-locachy-tpm12.so"
 fi
 # The cable debug link's connection (link-connect), the initramfs's archive
@@ -684,17 +685,15 @@ install -m 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mo
 # page does it (locale.gen, locale-gen): the programs choose the language by
 # LC_MESSAGES, which glibc's gettext needs to be a locale that is there.
 rm -rf /usr/local/share/locachy/locale
-if [ -f "$src/po/LINGUAS" ]; then
-for lang in $(cat "$src/po/LINGUAS"); do
-    install -d -m 755 "/usr/local/share/locale/$lang/LC_MESSAGES"
-    msgfmt --check -o "/usr/local/share/locale/$lang/LC_MESSAGES/locachy.mo" "$src/po/$lang.po"
+host_locale() {
+    local lang=$1
     if ! locale -a | grep -qix "$lang\.utf-\?8"; then
         sed -i "s/^#[[:space:]]*\($lang\.UTF-8 UTF-8\)/\1/" /etc/locale.gen
         grep -q "^$lang\.UTF-8 UTF-8" /etc/locale.gen || echo "$lang.UTF-8 UTF-8" >>/etc/locale.gen
         locale-gen
     fi
-done
-fi
+}
+base_translations "" host_locale
 # No shell script is installed that bash cannot read (a quote in a comment
 # of an inner script would leave locachy-app unable to start containers).
 for script in "$src"/link/*; do
@@ -727,8 +726,6 @@ install -m 755 "$src/link/locachy-tpm" /usr/local/bin/locachy-tpm
 install -m 755 "$src/link/locachy-security" /usr/local/bin/locachy-security
 install -m 755 "$src/link/locachy-face-camera" /usr/local/bin/locachy-face-camera
 install -m 755 "$src/link/locachy-firmware" /usr/local/bin/locachy-firmware
-install -m 755 "$src/link/reboot" /usr/local/bin/reboot
-install -m 755 "$src/link/poweroff" /usr/local/bin/poweroff
 install -m 755 "$src/link/udev-client" "$lib/udev-client"
 # Run around a suspend (system-sleep): the network's and the battery
 # history's own steps.
@@ -978,15 +975,7 @@ fi
 # The framebuffer programs' text is Terminus of the screen's scale (screen.c);
 # font.psf, the size at scale 1, is used when those cannot be read, as in the
 # initramfs (its copy there belongs to --boot).
-gzip -dc /usr/share/kbd/consolefonts/ter-u16b.psf.gz >/usr/local/share/locachy/font.psf
-# Every size: the text at each scale, and what fits the bar (panel.c).
-mkdir -p /usr/local/share/locachy/terminus
-for size in 12 14 16 18 20 22 24 28 32; do
-    for style in n b; do
-        f=/usr/share/kbd/consolefonts/ter-u$size$style.psf.gz
-        [ ! -e "$f" ] || gzip -dc "$f" >"/usr/local/share/locachy/terminus/ter-u$size$style.psf"
-    done
-done
+base_fonts ""
 rm -f /usr/local/share/locachy/font-small.psf /usr/local/share/locachy/font-bar.psf
 # The key table of rc.conf's keymap (keytable): what each key types in the
 # direct programs, the lock and process 1's passphrase prompt (in the

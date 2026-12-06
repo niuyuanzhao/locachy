@@ -6,33 +6,22 @@
 
 static int got_state;
 
-static void state_done(void *data, struct zwlr_output_manager_v1 *manager, uint32_t serial)
+static void state_done(struct wl_heads *inv)
 {
-    (void)data;
-    (void)manager;
-    (void)serial;
+    (void)inv;
     got_state = 1;
 }
-
-static const struct zwlr_output_manager_v1_listener state_listener = {
-    .head = new_head,
-    .done = state_done,
-    .finished = outputs_finished,
-};
 
 static void state_global(void *data, struct wl_registry *registry, uint32_t name,
                          const char *interface, uint32_t version)
 {
     (void)data;
-    if (!outputs && strcmp(interface, zwlr_output_manager_v1_interface.name) == 0) {
-        output_version = version < 4 ? version : 4;
-        outputs = wl_registry_bind(registry, name, &zwlr_output_manager_v1_interface, output_version);
-        zwlr_output_manager_v1_add_listener(outputs, &state_listener, NULL);
-    }
+    wl_heads_bind(&inventory, registry, name, interface, version);
 }
 
 int main(void)
 {
+    inventory.done = state_done;
     display = wl_display_connect(NULL);
     if (!display) return 1;
     struct wl_registry *registry = wl_display_get_registry(display);
@@ -41,8 +30,8 @@ int main(void)
     for (int i = 0; i < 3; i++) {
         if (wl_display_roundtrip(display) < 0) return 1;
     }
-    if (!outputs || !got_state) return 1;
-    for (struct head *h = heads; h; h = h->next) {
+    if (!inventory.manager || !got_state) return 1;
+    for (struct wl_head *h = inventory.first; h; h = h->next) {
         printf("%s %d %d %d %d %d %.6f\n", h->name, h->enabled, h->x, h->y,
                h->current ? h->current->width : 0, h->current ? h->current->height : 0,
                h->scale);

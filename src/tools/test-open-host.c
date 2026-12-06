@@ -66,6 +66,7 @@ int main(void)
     put(OPEN_CONTAINERS "/box/upper/usr/share/applications/box.desktop", "[Desktop Entry]\nName=Box\nMimeType=image/png;\n");
 
     put(CONTAINERS_CONF "/window-files-1.conf", "host=\"1\"\ncommand=\"/usr/bin/ed\"\n");
+    assert(mkdir(CONTAINERS_CONF "/phantom.conf", 0755) == 0);
     assert(open_host("editor") && !open_host("box") && !open_host("../editor") && !open_host("none") &&
            !open_host("window-files-1"));
     char norm[256];
@@ -89,6 +90,14 @@ int main(void)
     assert(n == 1 && !strcmp(names[0], "editor"));
     open_label("editor", "text/plain", label, sizeof label);
     assert(!strcmp(label, "editor (Editor)"));
+    struct base_open_choice choice;
+    assert(base_open_choose("text/plain", 8, 0, &choice) == 0);
+    assert(!choice.ask && !choice.all && choice.count == 1 && !strcmp(choice.preferred, "editor"));
+    assert(!strcmp(choice.items[0].label, "editor (Editor)"));
+    base_open_choice_clear(&choice);
+    assert(base_open_choose("x-scheme-handler/unmatched", 8, 0, &choice) == 0);
+    assert(choice.ask && choice.all && choice.count == 2 && !choice.preferred);
+    base_open_choice_clear(&choice);
     n = open_containers(names, 8);
     assert(n == 2 && !strcmp(names[0], "box") && !strcmp(names[1], "editor"));
     puts("PASS what a host program opens and its name come from its own .desktop files");
@@ -124,11 +133,15 @@ int main(void)
     assert(typed("HTTPS://example.org", "x-scheme-handler/https"));
     puts("PASS types: the name's by the globs, else the magic; kinds of files; URLs by scheme");
 
-    assert(lists("text/plain;", "text/x-csrc") && lists("text/plain;", "text/x-c")); /* an alias is its type */
-    assert(lists("application/x-cbz;", "application/vnd.comicbook+zip") && lists("image/*;", "image/png"));
-    assert(lists("application/zip;", "application/vnd.comicbook+zip") && !lists("image/png;", "image/jpeg"));
-    assert(lists("x-scheme-handler/https;", "x-scheme-handler/https") &&
-           !lists("application/octet-stream;", "x-scheme-handler/https") && !lists(";;", "text/plain"));
+    char *plain[] = { "text/plain", NULL }, *cbz[] = { "application/x-cbz", NULL };
+    char *image[] = { "image/*", NULL }, *zip_types[] = { "application/zip", NULL }, *png[] = { "image/png", NULL };
+    char *https[] = { "x-scheme-handler/https", NULL }, *binary[] = { "application/octet-stream", NULL };
+    char *empty[] = { "", "", NULL };
+    assert(lists(plain, "text/x-csrc") && lists(plain, "text/x-c")); /* an alias is its type */
+    assert(lists(cbz, "application/vnd.comicbook+zip") && lists(image, "image/png"));
+    assert(lists(zip_types, "application/vnd.comicbook+zip") && !lists(png, "image/jpeg"));
+    assert(lists(https, "x-scheme-handler/https") && !lists(binary, "x-scheme-handler/https") &&
+           !lists(empty, "text/plain"));
     puts("PASS a type is opened by what lists it, an alias of it, a type it is a kind of, or its major type");
 
     /* The framebuffer programs: home's (rc.conf program_NAME) with a .desktop file. */

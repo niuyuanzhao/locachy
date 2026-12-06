@@ -21,8 +21,10 @@ int monitor_profiles_select(const struct monitor_identity *connected, int n);
 int monitor_profiles_select_sysfs(void);
 int monitor_profiles_connected(struct monitor_identity *out, int max);
 int monitor_profiles_save(const struct monitor_profile_entry *entries, int n);
-int monitor_profiles_matched(void);
-/* Parser/formatter shared with settings and the profile store. */
-int monitor_conf_parse(const char *value, struct monitor_conf *out);
-int monitor_conf_format(char *out, size_t size, const struct monitor_conf *conf);
+/* Cached sysfs attributes only; no DRM device opens or connector probing.
+ * Visit receives the sysfs entry and unqualified connector name; nonzero
+ * stops iteration. A NULL card visits all cards; NULL visit only counts.
+ * Returns connected entries seen, or -1 if the directory could not be opened. */
+int drm_connected_each(const char *root, const char *card,
+                       int (*visit)(const char *entry, const char *name, void *arg), void *arg);
 #endif

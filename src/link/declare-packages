@@ -40,23 +40,13 @@ def config():
     return locachy_config
 
 
-def leaves(text):
-    """The names text declares (a line may hold several, whitespace apart)."""
-    return config().manifest_names(text)
-
-
-def definitions(source):
-    source = Path(source)
-    modules = json.loads((source / "link/modules.json").read_text(encoding="utf-8"))
-    return {"base": leaves((source / "packages").read_text(encoding="utf-8")),
+def definitions(source, modules=None):
+    if modules is None:
+        from locachy_upstream import module_definitions
+        modules = module_definitions(source)
+    return {"base": config().manifest_names((Path(source) / "packages").read_text(encoding="utf-8")),
             "modules": {name: list(entry.get("packages", [])) for name, entry in modules.items()},
             "requires": {name: list(entry["requires"]) for name, entry in modules.items() if entry.get("requires")}}
-
-
-def fontconfig_langs(source):
-    """module -> the language its fonts are for ("fontconfig_lang")."""
-    modules = json.loads((Path(source) / "link/modules.json").read_text(encoding="utf-8"))
-    return {name: entry["fontconfig_lang"] for name, entry in modules.items() if entry.get("fontconfig_lang")}
 
 
 def fontconfig_has(lang):
@@ -75,9 +65,11 @@ def declare(source, manifest=MANIFEST, record=RECORD):
         return []
     if manifest.is_symlink() or not stat.S_ISREG(manifest.stat().st_mode):
         raise ValueError("package manifest must be a regular file")
-    current = definitions(source)
+    from locachy_upstream import module_definitions
+    modules = module_definitions(source)
+    current = definitions(source, modules)
     known = json.loads((record if record.exists() else Path(source) / BASELINE).read_text(encoding="utf-8"))
-    langs = fontconfig_langs(source)
+    langs = {name: entry["fontconfig_lang"] for name, entry in modules.items() if entry.get("fontconfig_lang")}
     groups = []
 
     def additions(text):
@@ -86,7 +78,7 @@ def declare(source, manifest=MANIFEST, record=RECORD):
         groups.clear()
         if text is None:
             return None
-        declared = set(leaves(text))
+        declared = set(config().manifest_names(text))
 
         def add(where, wanted, before):
             new = [p for p in wanted if p not in before and p not in declared]

@@ -11,8 +11,138 @@
 #include "include/wayland-backend.h"
 #endif
 
-#ifdef WINDOW_INPUT_UNIT
+#if defined(WINDOW_CURSOR_UNIT)
 #include <assert.h>
+#include <limits.h>
+#include <sys/socket.h>
+#include "wl-capture.h"
+#include "wl-output.h"
+#include "../base/wl-client.c"
+
+static void test_shm_pool(void)
+{
+    /* A real client proxy and memfds; releases delivered explicitly in fixture order. */
+    int wire[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, wire) == 0);
+    struct wl_display *display = wl_display_connect_to_fd(wire[0]);
+    assert(display);
+    struct wl_registry *registry = wl_display_get_registry(display);
+    struct wl_shm *shm = wl_registry_bind(registry, 1, &wl_shm_interface, 1);
+    assert(shm);
+    struct wl_shm_buf pair[2] = {0}, *slot;
+    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
+    assert(slot == &pair[0] && slot->w == 9 && slot->h == 7);
+    slot->busy = 1;
+    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
+    assert(slot == &pair[1]);
+    slot->px[0] = 0x123456;
+    slot->busy = 1;
+    assert(wl_shm_pool_acquire(shm, pair, 7, 9, WL_SHM_FORMAT_ARGB8888, "pool-test", &slot) == 1 && !slot);
+    shm_buf_release(&pair[0], pair[0].buf);
+    assert(wl_shm_pool_acquire(shm, pair, 7, 9, WL_SHM_FORMAT_ARGB8888, "pool-test", &slot) == 0);
+    assert(slot == &pair[0] && slot->w == 7 && slot->h == 9 && slot->format == WL_SHM_FORMAT_ARGB8888);
+    assert(pair[1].busy && pair[1].px[0] == 0x123456);
+    shm_buf_release(&pair[1], pair[1].buf);
+    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "pool-test", &slot) == 0);
+    assert(slot == &pair[1] && slot->px[0] == 0x123456);
+    puts("PASS SHM pool: held resize leaves busy slots intact and prefers a matching free slot");
+
+    struct wl_compositor *compositor = wl_registry_bind(registry, 2, &wl_compositor_interface, 4);
+    assert(compositor);
+    struct wl_surface *surface = wl_compositor_create_surface(compositor);
+    assert(surface);
+    struct wl_callback *pending = NULL;
+    struct wl_shm_frame_pace pace = { .pending = &pending };
+    struct wl_shm_frame_spec spec = {
+        .shm = shm, .surface = surface, .pool = pair, .pool_count = 2, .logical_w = 9, .logical_h = 7,
+        .w = 9, .h = 7, .format = WL_SHM_FORMAT_XRGB8888, .flags = WL_SHM_FRAME_THROTTLE, .label = "frame-test",
+    };
+    struct wl_shm_frame frame, next;
+    assert(wl_shm_frame_begin(&frame, &spec, &pace) == 0);
+    assert(frame.slot == &pair[1] && frame.slot->reserved && !frame.slot->busy && frame.px[0] == 0x123456);
+    assert(wl_shm_pool_acquire(shm, pair, 9, 7, WL_SHM_FORMAT_XRGB8888, "frame-test", &slot) == 0 && slot == &pair[0]);
+    wl_shm_frame_end(&frame, NULL);
+    assert(pending && pair[1].busy && !pair[1].reserved && !frame.px);
+    assert(wl_shm_frame_begin(&next, &spec, &pace) == 1 && !next.px);
+    shm_frame_done(&pace, pending, 0);
+    assert(!pending && pair[1].busy);
+    assert(wl_shm_frame_begin(&next, &spec, &pace) == 0 && next.slot == &pair[0]);
+    wl_shm_frame_abort(&next);
+    assert(!pair[0].reserved && !pair[0].busy && !pending);
+    shm_buf_release(&pair[1], pair[1].buf);
+    assert(!pair[1].busy);
+
+    spec.pool = NULL;
+    spec.pool_count = spec.flags = 0;
+    spec.format = WL_SHM_FORMAT_ARGB8888;
+    spec.w = 1;
+    spec.h = 1;
+    assert(wl_shm_frame_begin(&frame, &spec, NULL) == 0 && !frame.slot && frame.size == 4);
+    struct wl_buffer *one_shot = frame.buffer;
+    frame.px[0] = 0;
+    wl_shm_frame_end(&frame, NULL);
+    assert(!pending && !frame.buffer);
+    buffer_destroy_on_release(NULL, one_shot);
+    spec.logical_w = 0;
+    assert(wl_shm_frame_begin(&frame, &spec, NULL) == -1 && !frame.buffer);
+    puts("PASS SHM frames: reservation, pacing, release, abort, one-shot and invalid logical size");
+
+    wl_surface_destroy(surface);
+    wl_compositor_destroy(compositor);
+    wl_shm_buf_free_pair(pair);
+    wl_shm_destroy(shm);
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    close(wire[1]);
+}
+
+static void test_blit(void)
+{
+    uint32_t pixels[] = { 0x00FF0000u, 0x00FFFFFFu, 0x000000FFu };
+    const struct wl_image src = { .px = pixels, .w = 3, .h = 1 };
+    uint32_t out[10] = {0};
+    struct wl_blit b = { .sx = 1, .sw = 2, .sh = 1, .dx = -1, .dw = 4, .dh = 2,
+        .filter = WL_IMAGE_NEAREST, .alpha = 255, .flags = WL_BLIT_CLIP,
+        .clip_x = 1, .clip_y = 0, .clip_w = 2, .clip_h = 1 };
+    assert(wl_image_blit(&src, out, 4, 2, 5, &b) == 0);
+    assert(out[0] == 0 && out[1] == pixels[2] && out[2] == pixels[2] && out[3] == 0 && out[4] == 0 && out[6] == 0);
+    b.flags = 0;
+    out[0] = out[1] = 0xFF000000u;
+    b.alpha = 128;
+    assert(wl_image_blit(&src, out, 4, 2, 5, &b) == 0);
+    assert(out[0] == 0xFF808080u && out[1] == 0xFF000080u && out[5] == 0xFF808080u);
+    b.alpha = 0;
+    assert(wl_image_blit(&src, out, 4, 2, 5, &b) == 0 && out[0] == 0xFF808080u);
+
+    b = (struct wl_blit){ .sx = 1, .sw = 2, .sh = 1, .dw = 3, .dh = 1, .filter = WL_IMAGE_BILINEAR, .alpha = 255 };
+    assert(wl_image_blit(&src, out, 4, 2, 5, &b) == 0);
+    assert(out[0] == 0xFFFFFFFFu && out[1] == 0xFF7F7FFFu && out[2] == 0xFF0000FFu);
+    b.filter = WL_IMAGE_SAMPLED_BOX;
+    b.dw = 1;
+    assert(wl_image_blit(&src, out, 4, 2, 5, &b) == 0 && out[0] == 0xFF7F7FFFu);
+    b.sw = 3;
+    assert(wl_image_blit(&src, out, 4, 2, 5, &b) == -1);
+    assert(wl_scale_pixels(3, 180) == 5 && wl_scale_pixels(1, 150) == 1 && wl_scale_pixels(INT_MAX, 240) == INT_MAX);
+    puts("PASS image blit: cropped nearest with clip and stride, alpha fade, bilinear, sampled box and scale rounding");
+}
+
+int main(void)
+{
+    struct wl_cursor_image image = { .width = 37, .height = 51, .hotspot_x = 19, .hotspot_y = 22 };
+    int x, y;
+    assert(cursor_geometry(&image, 3, 24, 1, 1, &x, &y) == 1 && x == 12 && y == 10);
+    assert(cursor_geometry(&image, 3, 24, 0, 1, &x, &y) == 1 && x == 19 && y == 22);
+    image.width = 38;
+    image.height = 50;
+    assert(cursor_geometry(&image, 3, 24, 0, 1, &x, &y) == 2 && x == 9 && y == 11);
+    puts("PASS cursor hotspot follows odd viewport dimensions and whole buffer scale");
+    test_shm_pool();
+    test_blit();
+}
+#elif defined(WINDOW_INPUT_UNIT)
+#include <assert.h>
+#include <sys/mman.h>
+#include "file-io.h"
 #include "../base/wayland-backend.c"
 
 static struct pointer_event next_pointer(void)
@@ -86,7 +216,7 @@ static void test_raw_keyboard(xkb_mod_mask_t shift)
     expect_raw(KEY_A, 0, XKB_KEY_A, 0, 0);
     puts("PASS Wayland focus changes cancel raw held keys without changing local text translation");
 
-    xkb_mod_index_t caps = xkb_keymap_mod_get_index(w.keymap, XKB_MOD_NAME_CAPS);
+    xkb_mod_index_t caps = xkb_keymap_mod_get_index(w.xkb.map, XKB_MOD_NAME_CAPS);
     assert(caps < 32);
     keyboard_key(NULL, NULL, 59, 0, KEY_CAPSLOCK, press);
     expect_raw(KEY_CAPSLOCK, 1, XKB_KEY_Caps_Lock, 0, 0);
@@ -104,7 +234,7 @@ static void test_raw_keyboard(xkb_mod_mask_t shift)
     /* Shared mode marks Super+Space as BASE_RAW_LOCAL; exclusive mode forwards
      * Super+Space and every other global binding without BASE_RAW_LOCAL or
      * translated local actions. */
-    xkb_mod_index_t logo = xkb_keymap_mod_get_index(w.keymap, XKB_MOD_NAME_LOGO);
+    xkb_mod_index_t logo = xkb_keymap_mod_get_index(w.xkb.map, XKB_MOD_NAME_LOGO);
     assert(logo < 32);
     keyboard_enter(NULL, NULL, 65, NULL, NULL);
     keyboard_modifiers(NULL, NULL, 66, 0, 0, 0, 0);
@@ -161,14 +291,30 @@ int main(void)
      * stop frame with no axis_source and a leave with a held button. */
     w.display = (struct wl_display *)&w; /* only wl_backend_active uses it */
     w.configured = 1;
-    w.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    assert(w.xkb);
-    w.keymap = xkb_keymap_new_from_names(w.xkb, &(struct xkb_rule_names){ .layout = "us" },
+    w.xkb.ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(w.xkb.ctx);
+    w.xkb.map = xkb_keymap_new_from_names(w.xkb.ctx, &(struct xkb_rule_names){ .layout = "us" },
                                          XKB_KEYMAP_COMPILE_NO_FLAGS);
-    assert(w.keymap);
-    w.state = xkb_state_new(w.keymap);
-    assert(w.state);
-    xkb_mod_index_t shift = xkb_keymap_mod_get_index(w.keymap, XKB_MOD_NAME_SHIFT);
+    assert(w.xkb.map);
+    w.xkb.st = xkb_state_new(w.xkb.map);
+    assert(w.xkb.st);
+    int bad = memfd_create("invalid-keymap", MFD_CLOEXEC);
+    assert(bad >= 0 && write(bad, "broken", 6) == 6 && lseek(bad, 0, SEEK_SET) == 0);
+    struct wl_xkb_state original = w.xkb;
+    w.repeat_code = KEY_A;
+    keyboard_keymap(NULL, NULL, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, bad, 6);
+    assert(w.xkb.map == original.map && w.xkb.st == original.st && w.repeat_code == KEY_A);
+    assert(fcntl(bad, F_GETFD) == -1 && errno == EBADF);
+    char *map_text = xkb_keymap_get_as_string(original.map, XKB_KEYMAP_FORMAT_TEXT_V1);
+    assert(map_text);
+    size_t map_size = strlen(map_text) + 1;
+    int good = base_memfd_sealed("valid-keymap", map_size, map_text);
+    free(map_text);
+    assert(good >= 0);
+    keyboard_keymap(NULL, NULL, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, good, (uint32_t)map_size);
+    assert(w.xkb.map != original.map && w.xkb.st && !w.repeat_code);
+    puts("PASS rejected Wayland keymap keeps state and repeat; valid replacement clears repeat");
+    xkb_mod_index_t shift = xkb_keymap_mod_get_index(w.xkb.map, XKB_MOD_NAME_SHIFT);
     assert(shift < 32);
     test_raw_keyboard((xkb_mod_mask_t)1u << shift);
     keyboard_enter(NULL, NULL, 10, NULL, NULL);

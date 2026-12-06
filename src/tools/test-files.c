@@ -20,6 +20,7 @@ static char cloud_status_path[256], cloud_client_path[256], seat_client_path[256
 #include "../progs/files.c"
 #include "i18n-stub.h"
 #include <assert.h>
+#include <sys/un.h>
 
 /* The open-request spool as home reads it: one req-* file per request. */
 static int spool_seq;
@@ -68,7 +69,7 @@ int __wrap_renameat2(int olddir, const char *from, int newdir, const char *to, u
         if (refuse_noreplace) {
             char up[PATH_MAX];
             struct stat a, b;
-            parent_of(to, up, sizeof up);
+            base_path_parent(to, up, sizeof up);
             errno = lstat(from, &a) == 0 && stat(up, &b) == 0 && a.st_dev != b.st_dev ? EXDEV : EINVAL;
             return -1;
         }
@@ -148,6 +149,8 @@ struct click {
 };
 #define AT (-1)
 #define MENU(k) (-10 - (k))
+#define UI_BTN(i) (10000 + (i)) /* ui-form.c HIT_BTN_BASE + i */
+#define UI_BACK (-100)          /* ui-form.c HIT_BACK */
 static const struct click *clicks;
 static const struct pointer_event *scrolls;
 static struct pointer_event mouse;
@@ -174,7 +177,9 @@ static void hit_cell(int id, int *col, int *row)
 static void point(const struct click *c)
 {
     int col = c->col, row = c->row;
-    if (c->id <= MENU(0)) {
+    if (c->id == UI_BACK) {
+        hit_cell(UI_BACK, &col, &row);
+    } else if (c->id <= MENU(0)) {
         col = menu_col + 2;
         row = menu_row + MENU(0) - c->id;
     } else if (c->id >= 0) {
@@ -303,6 +308,15 @@ void screen_flush(void)
         memcpy(output_bg[native_output], drawn_bg, sizeof drawn_bg);
     }
 }
+void screen_draw_outputs(int input, void (*paint)(int, int, void *), void *arg)
+{
+    for (int i = 0; i < screen_output_count(); i++) {
+        if (i != input && screen_output_select(i) >= 0) paint(i, 0, arg);
+    }
+    if (screen_output_select(input) >= 0) paint(input, 1, arg);
+    screen_flush();
+}
+
 void screen_bar(const char *title, const char *ime)
 {
     (void)ime;
@@ -354,6 +368,9 @@ int clipboard_get(int primary, int *fd, size_t *size)
     *fd = p[0];
     return CLIPBOARD_OK;
 }
+
+const char *clipboard_error(int status) { (void)status; return "unavailable"; }
+int key_get(void) { return key_poll_timeout(-1, -1); }
 
 /* While a copy runs: how often it looked at the keys, whether its hidden
  * temporary was there, and whether anything was ever under watch_final. */
@@ -510,7 +527,7 @@ int open_shared(const char *path, char *why, size_t size)
     char docs[300], downs[300];
     snprintf(docs, sizeof docs, "%s/Documents", scratch);
     snprintf(downs, sizeof downs, "%s/Downloads", scratch);
-    if (inside(path, docs) || inside(path, downs)) {
+    if (base_path_has_prefix(path, docs) || base_path_has_prefix(path, downs)) {
         return 1;
     }
     snprintf(why, size, "%.400s: not in a shared folder", path);
@@ -754,6 +771,38 @@ int open_rule(const char *type, char *name, size_t size)
     return OPEN_RULE_CONTAINER;
 }
 
+/* Fake only the shared choice's data source; all chooser interaction and
+ * opening actions still go through the production file manager. */
+void base_open_choice_clear(struct base_open_choice *choice)
+{
+    free(choice->items);
+    free(choice->preferred);
+    *choice = (struct base_open_choice){ 0 };
+}
+
+int base_open_choose(const char *type, size_t max, int all, struct base_open_choice *choice)
+{
+    char names[24][OPEN_NAME], preferred[OPEN_NAME] = "";
+    static char labels[24][160], ids[24][OPEN_NAME];
+    assert(max <= 24);
+    *choice = (struct base_open_choice){ .rule = open_rule(type, preferred, sizeof preferred) };
+    int n = open_candidates(type, names, (int)max);
+    if (choice->rule == OPEN_NO_RULE && n == 1) strcpy(preferred, names[0]);
+    if (preferred[0]) { choice->preferred = strdup(preferred); assert(choice->preferred); }
+    choice->ask = !choice->preferred;
+    choice->all = all || n == 0;
+    if (choice->all) n = open_containers(names, (int)max);
+    choice->items = calloc((size_t)n, sizeof *choice->items);
+    assert(!n || choice->items);
+    choice->count = (size_t)n;
+    for (int i = 0; i < n; i++) {
+        strcpy(ids[i], names[i]);
+        open_label(ids[i], type, labels[i], sizeof labels[i]);
+        choice->items[i] = (struct base_open_candidate){ ids[i], labels[i] };
+    }
+    return 0;
+}
+
 int open_set_rule(const char *type, const char *value)
 {
     assert(strcmp(type, "text/plain") == 0);
@@ -930,7 +979,7 @@ int main(int argc, char **argv)
 
     /* 68 columns (1366 pixels at scale 2): what does not fit is left out,
      * never the way back. */
-    struct click back[] = { { .id = HIT_KEY + 27, .button = BTN_LEFT, .clicks = 1 } };
+    struct click back[] = { { .id = HIT_COMMAND + CMD_CANCEL, .button = BTN_LEFT, .clicks = 1 } };
     clicks = back;
     ncols = 68;
     run("a narrow screen: Esc: back is still shown, and clicking it goes back", (const int[]){ CLICK(0), END });
@@ -1065,13 +1114,13 @@ int main(int argc, char **argv)
         { .id = HIT_PATH + (int)strlen(scratch), .button = BTN_LEFT, .clicks = 1 },
         { .id = HIT_FILE + 0, .button = BTN_LEFT, .clicks = 2 },
         { .id = HIT_FILE + 1, .button = BTN_RIGHT, .clicks = 1 },
-        { .id = HIT_KEY + MODS(KEYS_CTRL) + ('v' & 0x1F), .button = BTN_LEFT, .clicks = 1 },
+        { .id = HIT_COMMAND + CMD_PASTE, .button = BTN_LEFT, .clicks = 1 },
         { .id = AT, .col = SIDE + 10, .row = 12, .button = BTN_RIGHT, .clicks = 1 },
         { .id = AT, .col = SIDE + 10, .row = 12, .button = BTN_RIGHT, .release = 1 },
         { .id = MENU(0) },
         { .id = MENU(0), .button = BTN_LEFT, .clicks = 1 },
         { .id = MENU(0), .button = BTN_LEFT, .release = 1 },
-        { .id = HIT_KEY + 27, .button = BTN_LEFT, .clicks = 1 },
+        { .id = HIT_COMMAND + CMD_CANCEL, .button = BTN_LEFT, .clicks = 1 },
     };
     clicks = tour;
     run("pointer: a place, double clicks, a folder of the path, a menu by keys, a button, "
@@ -1088,11 +1137,11 @@ int main(int argc, char **argv)
         { .id = HIT_FILE + inew, .button = BTN_LEFT, .clicks = 1, .mods = KEYS_CTRL },
         { .id = HIT_FILE + ic2, .button = BTN_LEFT, .clicks = 1, .mods = KEYS_CTRL },
         { .id = AT, .col = 5, .row = 5 },
-        { .id = HIT_KEY + 'n', .button = BTN_LEFT, .clicks = 1 },
-        { .id = HIT_KEY + 'y', .button = BTN_LEFT, .clicks = 1 },
+        { .id = UI_BTN(1), .button = BTN_LEFT, .clicks = 1 },
+        { .id = UI_BTN(0), .button = BTN_LEFT, .clicks = 1 },
         { .id = HIT_FILE + 0, .wheel = -5 },
         { .id = AT, .col = 5, .row = 5, .button = BTN_LEFT },
-        { .id = HIT_KEY + 'y', .button = BTN_RIGHT },
+        { .id = UI_BTN(0), .button = BTN_RIGHT },
     };
     clicks = marking;
     run("pointer: Shift marks a range, Ctrl one; delete waits through stray clicks and resize; wheel keeps selection",
@@ -1105,7 +1154,7 @@ int main(int argc, char **argv)
     struct click opening[] = {
         { .id = HIT_FILE + ic, .button = BTN_RIGHT, .clicks = 1 },
         { .id = HIT_FILE + 1, .button = BTN_LEFT, .clicks = 2 },
-        { .id = HIT_KEY + 27, .button = BTN_LEFT, .clicks = 1 },
+        { .id = UI_BACK, .button = BTN_LEFT, .clicks = 1 },
     };
     clicks = opening;
     run("pointer: open with from the menu (no candidates: every container), chosen by a double click; "
@@ -1278,10 +1327,10 @@ int main(int argc, char **argv)
     int old_side_sel = side_sel;
     mouse = (struct pointer_event){ .col = 2, .row = 4, .wheel = -1 };
     mods = 0;
-    assert(pointer_key(&mods) == -1 && P->top == 3 && side_sel == old_side_sel);
+    assert(pointer_command() == -1 && P->top == 3 && side_sel == old_side_sel);
     side_hidden = 0;
     assert(go(at_home("Documents"), "many") == 0);
-    assert(remove_tree(at_home("Documents/many")) == 0);
+    assert(base_remove_tree(at_home("Documents/many")) == 0);
     puts("PASS a wheel over the file pane scrolls it when Places is hidden");
 
     /* Drag and drop: into a folder, and onto the Trash place in the sidebar. */
@@ -1292,23 +1341,23 @@ int main(int argc, char **argv)
     struct pointer_event press = { .x = drag_col * 8 + 7, .y = drag_row * 16 + 4, .col = drag_col, .row = drag_row,
                                    .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     mouse = press;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_PENDING);
+    assert(pointer_command() == -1 && drag.mode == DRAG_PENDING);
     mouse = (struct pointer_event){ .x = press.x + 1, .y = press.y, .col = drag_col + 1, .row = drag_row };
-    assert(pointer_key(&mods) == 0 && drag.mode == DRAG_PENDING);
+    assert(pointer_command() == 0 && drag.mode == DRAG_PENDING);
     mouse.x = press.x + 6;
     mouse.hwheel = 1;
-    assert(pointer_key(&mods) == 0 && drag.mode == DRAG_PENDING);
+    assert(pointer_command() == 0 && drag.mode == DRAG_PENDING);
     mouse.hwheel = 0;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_ITEMS);
+    assert(pointer_command() == -1 && drag.mode == DRAG_ITEMS);
     drag_stop();
     mouse = press;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_PENDING);
+    assert(pointer_command() == -1 && drag.mode == DRAG_PENDING);
     mouse = (struct pointer_event){ .col = drag_col, .row = drag_row + 1 };
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_ITEMS);
+    assert(pointer_command() == -1 && drag.mode == DRAG_ITEMS);
     drag_stop();
     pick_type = "text/";
     mouse = press;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_NONE);
+    assert(pointer_command() == -1 && drag.mode == DRAG_NONE);
     pick_type = NULL;
     pointer_xy(&(struct pointer_event){ 0 }, &ox, &oy);
     assert(ox == 0 && oy == 0);
@@ -1317,23 +1366,23 @@ int main(int argc, char **argv)
     mods = 0;
     P->list[item1].marked = P->list[item2].marked = 1;
     mouse = press;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_PENDING && drag.clear);
+    assert(pointer_command() == -1 && drag.mode == DRAG_PENDING && drag.clear);
     mouse.pressed = 0;
     mouse.cancelled = 1;
     mouse.button = BTN_RIGHT;
-    assert(pointer_key(&mods) == 0 && drag.mode == DRAG_PENDING);
+    assert(pointer_command() == 0 && drag.mode == DRAG_PENDING);
     mouse.button = BTN_LEFT;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_NONE && marked(P) == 2);
+    assert(pointer_command() == -1 && drag.mode == DRAG_NONE && marked(P) == 2);
     assert(P->sel == item1 && P->list[item1].marked && P->list[item2].marked);
     puts("PASS focus loss cancels a pending item gesture without clearing existing marks");
 
     point(&(struct click){ .id = AT, .col = SIDE + 70, .row = drag_row, .button = BTN_LEFT });
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_BAND);
+    assert(pointer_command() == -1 && drag.mode == DRAG_BAND);
     point(&(struct click){ .id = HIT_FILE + inew });
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_BAND && P->sel != item1);
+    assert(pointer_command() == -1 && drag.mode == DRAG_BAND && P->sel != item1);
     mouse.button = BTN_LEFT;
     mouse.cancelled = 1;
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_NONE && !drag.base);
+    assert(pointer_command() == -1 && drag.mode == DRAG_NONE && !drag.base);
     assert(P->sel == item1 && marked(P) == 2 && P->list[item1].marked && P->list[item2].marked);
     P->list[item1].marked = P->list[item2].marked = 0;
     puts("PASS focus loss restores the rubberband's pre-gesture marks and keyboard selection");
@@ -1404,9 +1453,9 @@ int main(int argc, char **argv)
     assert(wl_starts == 1 && wl_key_starts == 0 && error && strstr(msg, "home folder"));
     draw();
     point(&out[4]);
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_PENDING);
+    assert(pointer_command() == -1 && drag.mode == DRAG_PENDING);
     point(&out[1]);
-    assert(pointer_key(&mods) == -1 && drag.mode == DRAG_NONE && error);
+    assert(pointer_command() == -1 && drag.mode == DRAG_NONE && error);
     puts("PASS a refused drag outside the home (here through a symbolic link) stops before release");
     error = 0;
     run("Wayland window: a private file without the document service is refused, nothing starts",
@@ -1512,8 +1561,8 @@ int main(int argc, char **argv)
     run("copy path, symlink + undo, duplicate, invert selection (the menu's)",
         (const int[]){ K_DOWN, KEY('c' & 0x1F, KEYS_CTRL | KEYS_ALT), /* Ctrl+Alt+C: Copy path(s) */
                        'L', '\n', CTRL_KEY('z'),
-                       K_DOWN, KEY('u' & 0x1F, KEYS_CTRL),
-                       KEY(KEY_INVERT, 0), /* the menu's: Invert selection */ END });
+                       K_DOWN, KEY('u' & 0x1F, KEYS_CTRL), END });
+    ui_command_invoke(&files_commands, CMD_INVERT); /* The menu command, not a synthetic keystroke. */
     assert(strcmp(clip_paste, at_home("Documents/c.md")) == 0);
     assert(!exists("Documents/c.md.link") && exists("Documents/c (2).md") && marked(P) == P->nlist);
     for (int i = 0; i < P->nlist; i++) P->list[i].marked = 0;
@@ -1627,7 +1676,7 @@ int main(int argc, char **argv)
     assert(strstr(drawn_row(1, 0), "[online]"));
     char remote[PATH_MAX];
     snprintf(remote, sizeof remote, "%s", P->cwd);
-    assert(join(P->cwd, sizeof P->cwd, remote, "中/next/this-part-of-the-path-is-long-enough-to-be-truncated") == 0);
+    assert(base_path_join(P->cwd, sizeof P->cwd, remote, "中/next/this-part-of-the-path-is-long-enough-to-be-truncated") == 0);
     ui_hits_clear();
     draw_toolbar();
     int root_col = 7 + ui_cells("[online] "), wide_col = root_col + ui_cells(remote) + 1;
@@ -1698,7 +1747,7 @@ int main(int argc, char **argv)
     assert(!error && strstr(msg, "Copied 1 item") &&
            same_text(at_home("Drives/remote/cloud-in.txt"), "Documents/cloud-in.txt"));
     assert(temps_in(at_home("Drives/remote")) == 0 && P->nlist == 2 && index_of("cloud-in.txt") >= 0 &&
-           !cloud_job.pid);
+           !cloud_job.child.pid);
     if (!is_root) {
         assert(chmod(at_home("Drives/remote"), 0333) == 0); /* written to, not listed */
         run("v again, and the read after it fails: the failure is said",
@@ -1890,9 +1939,9 @@ int main(int argc, char **argv)
     assert(exists("Views/cmp") && marked(P) == 0 && P->sel == 1 && P->top == 25);
     mouse = (struct pointer_event){ .col = SIDE + 10, .row = 4, .hwheel = -1 };
     mods = 0;
-    assert(pointer_key(&mods) == -1 && P->top == 0 && P->sel == 1);
+    assert(pointer_command() == -1 && P->top == 0 && P->sel == 1);
     mouse.hwheel = 1;
-    assert(pointer_key(&mods) == -1 && P->top == 25 && P->sel == 1);
+    assert(pointer_command() == -1 && P->top == 25 && P->sel == 1);
     puts("PASS Compact horizontal wheel scrolls by columns without moving selection");
     assert(rmdir(at_home("Views/cmp")) == 0);
 
@@ -1905,7 +1954,7 @@ int main(int argc, char **argv)
     P->zoom[VIEW_COMPACT] = zoom_default[VIEW_COMPACT];
     P->view = VIEW_DETAILS;
     go(scratch, NULL);
-    assert(remove_tree(at_home("Views")) == 0);
+    assert(base_remove_tree(at_home("Views")) == 0);
 
     /* Native screens reflow one browser state, not a scaled first canvas. */
     native_fixture = native_on = 1;
@@ -1924,7 +1973,7 @@ int main(int argc, char **argv)
     hit_cell(HIT_FILE, &which_col, &which_row);
     mouse = (struct pointer_event){ .output = 0, .col = which_col, .row = which_row,
         .x = which_col * 8 + 4, .y = which_row * 16 + 8, .button = BTN_LEFT, .pressed = 1 };
-    pointer_key(&mods);
+    pointer_command();
     assert(native_output == 0 && files_output == 0 && cell_w == 8 && cell_h == 16);
     assert(P->top == old_top && P->sel == 0);
     int local_x, local_y;
@@ -1932,14 +1981,17 @@ int main(int argc, char **argv)
     select_output(1);
     pointer_xy(&mouse, &local_x, &local_y);
     assert(local_x == 300 && local_y == 120);
-    assert(!pointer_here(&(struct pointer_event){ .output = 0 }));
-    assert(pointer_here(&(struct pointer_event){ .output = 1 }));
+    struct ui_pointer ptr;
+    mouse = (struct pointer_event){ .output = 0, .col = 1, .row = 1, .button = BTN_LEFT, .pressed = 1 };
+    assert(ui_pointer_event(K_POINTER, 0, &ptr) == UI_POINTER_NONE);
+    mouse.output = 1;
+    assert(ui_pointer_event(K_POINTER, 0, &ptr) != UI_POINTER_NONE);
     puts("== native mixed-resolution files: per-output reflow, target hit map and scaled pointer pixels");
 
     drag.mode = DRAG_BAND;
     drag.base = calloc(1, 1);
     mouse = (struct pointer_event){ .output = 0, .col = 30, .row = 10, .x = 244, .y = 168 };
-    pointer_key(&mods);
+    pointer_command();
     assert(drag.mode == DRAG_NONE && files_output == 0);
     select_output(1);
     run("files: hotplug K_SHOWN cancels pixel anchors without changing the folder",
@@ -1985,7 +2037,7 @@ int main(int argc, char **argv)
     assert(size_of(big) == 1 << 20);
     struct click copy_question[] = {
         { .id = AT, .col = 1, .row = 28, .button = BTN_LEFT },
-        { .id = HIT_KEY + 'n', .button = BTN_LEFT },
+        { .id = UI_BTN(1), .button = BTN_LEFT, .clicks = 1 },
     };
     clicks = copy_question;
     copy_with("Esc while copying: n goes on, even after a stray click and resize", big, downloads, 0,
@@ -2032,7 +2084,7 @@ int main(int argc, char **argv)
         assert(chmod(at_home("Documents/tree/b.txt"), 0) == 0);
         copy_with("a copy that fails midway", at_home("Documents/tree"), downloads, 0, (const int[]){ END });
         assert(error && strstr(msg, "could not be") && !exists("Downloads/tree") && temps_in(downloads) == 0);
-        assert(chmod(at_home("Documents/tree/b.txt"), 0644) == 0 && remove_tree(at_home("Documents/tree")) == 0);
+        assert(chmod(at_home("Documents/tree/b.txt"), 0644) == 0 && base_remove_tree(at_home("Documents/tree")) == 0);
         puts("PASS a copy that fails midway leaves nothing under its name and no temporary");
     }
 
@@ -2064,7 +2116,7 @@ int main(int argc, char **argv)
     copy_with("a move across filesystems", OTHER_FS "/xfs", downloads, 1, (const int[]){ END });
     assert(!error && size_of(at_home("Downloads/xfs/one.bin")) == 200000 && size_of(at_home("Downloads/xfs/two.bin")) == 10);
     assert(access(OTHER_FS "/xfs", F_OK) != 0 && temps_in(downloads) == 0);
-    assert(remove_tree(at_home("Downloads/xfs")) == 0);
+    assert(base_remove_tree(at_home("Downloads/xfs")) == 0);
     if (!is_root) {
         assert(mkdir(OTHER_FS "/xbad", 0755) == 0);
         put_bytes(OTHER_FS "/xbad/a.bin", 10);
@@ -2073,7 +2125,7 @@ int main(int argc, char **argv)
         copy_with("a move across filesystems that fails", OTHER_FS "/xbad", downloads, 1, (const int[]){ END });
         assert(error && size_of(at_home("Downloads/xbad")) < 0 && temps_in(downloads) == 0);
         assert(size_of(OTHER_FS "/xbad/a.bin") == 10 && size_of(OTHER_FS "/xbad/b.bin") == 10);
-        assert(chmod(OTHER_FS "/xbad/b.bin", 0644) == 0 && remove_tree(OTHER_FS "/xbad") == 0);
+        assert(chmod(OTHER_FS "/xbad/b.bin", 0644) == 0 && base_remove_tree(OTHER_FS "/xbad") == 0);
     }
     put_bytes(OTHER_FS "/xbig.bin", 1 << 20);
     copy_tick_interval = 0;
@@ -2107,7 +2159,7 @@ int main(int argc, char **argv)
         assert(chmod(at_home("Documents/tree/b.txt"), 0) == 0);
         copy_with("in place: a folder that fails midway", at_home("Documents/tree"), downloads, 0, (const int[]){ END });
         assert(error && strstr(msg, "could not be") && !exists("Downloads/tree") && temps_in(downloads) == 0);
-        assert(chmod(at_home("Documents/tree/b.txt"), 0644) == 0 && remove_tree(at_home("Documents/tree")) == 0);
+        assert(chmod(at_home("Documents/tree/b.txt"), 0644) == 0 && base_remove_tree(at_home("Documents/tree")) == 0);
     }
     put_bytes(OTHER_FS "/xin.bin", 200000);
     copy_with("in place: a move from another filesystem", OTHER_FS "/xin.bin", downloads, 1, (const int[]){ END });
@@ -2203,9 +2255,9 @@ int main(int argc, char **argv)
     archive_program = archive_client;
     ncalled = 0;
     static const struct { int code; const char *args; } archive_ops[] = {
-        { KEY_EXTRACT_HERE, "--batch\n--autodestination\n--autosubfolder\n" },
-        { KEY_EXTRACT_TO, "--batch\n--dialog\n" },
-        { KEY_COMPRESS_TO, "--add\n--changetofirstpath\n" },
+        { CMD_EXTRACT_HERE, "--batch\n--autodestination\n--autosubfolder\n" },
+        { CMD_EXTRACT_TO, "--batch\n--dialog\n" },
+        { CMD_COMPRESS_TO, "--add\n--changetofirstpath\n" },
     };
     for (size_t i = 0; i < sizeof archive_ops / sizeof *archive_ops; i++) {
         P->sel = index_of("w.txt");
@@ -2213,22 +2265,22 @@ int main(int argc, char **argv)
         snprintf(archive_want, sizeof archive_want, "wayland\n%s%s\n", archive_ops[i].args, wtxt);
         assert(!error && read_file(archive_log, got, sizeof got) && !strcmp(got, archive_want));
     }
-    for (int code = KEY_COMPRESS_TGZ; code <= KEY_COMPRESS_ZIP; code++) {
+    for (int code = CMD_COMPRESS_TGZ; code <= CMD_COMPRESS_ZIP; code++) {
         P->sel = index_of("w.txt");
         archive_action(code);
         snprintf(archive_want, sizeof archive_want, "wayland\n--add-to\n%s/Documents/w.%s\n--changetofirstpath\n%s\n", scratch,
-                 code == KEY_COMPRESS_TGZ ? "tar.gz" : "zip", wtxt);
+                 code == CMD_COMPRESS_TGZ ? "tar.gz" : "zip", wtxt);
         assert(!error && read_file(archive_log, got, sizeof got) && !strcmp(got, archive_want));
     }
     put("Documents/to-trash.zip", 0);
     put(".archive-fail", 0);
     reload_all();
     P->sel = index_of("to-trash.zip");
-    archive_action(KEY_EXTRACT_TRASH);
+    archive_action(CMD_EXTRACT_TRASH);
     assert(error && strstr(msg, "Cancelled") && exists("Documents/to-trash.zip"));
     assert(unlink(archive_fail) == 0);
     P->sel = index_of("to-trash.zip");
-    archive_action(KEY_EXTRACT_TRASH);
+    archive_action(CMD_EXTRACT_TRASH);
     assert(!error && !exists("Documents/to-trash.zip") && exists(".local/share/Trash/files/to-trash.zip"));
     assert(ncalled == 0 && size_of(seat_calls) < 0);
     archive_program = "/bin/true";
@@ -2311,18 +2363,19 @@ int main(int argc, char **argv)
     refuse_noreplace = 0;
     assert(error && strstr(msg, "cannot move within itself without overwrite protection: nothing was moved"));
     assert(same_text(src, "source\n") && !exists("Documents/race/c/src.txt"));
-    assert(remove_tree(at_home("Documents/race/a2")) == 0 && remove_tree(at_home("Documents/race/d")) == 0 &&
+    assert(base_remove_tree(at_home("Documents/race/a2")) == 0 && base_remove_tree(at_home("Documents/race/d")) == 0 &&
            unlink(at_home("Documents/race/copy2.txt")) == 0 && unlink(at_home("Documents/race/a/one.txt")) == 0);
     puts("PASS on a drive that cannot rename without overwrite protection: a copy is made exclusively under its "
          "own name, never over a file or folder there; a move within it is refused plainly, both paths as they were");
 
-    /* Bookmarks: while another writer holds the folder's lock and adds its
-     * line, two toggles wait for it; afterwards no line of the three is lost. */
-    char bdir[PATH_MAX], bpath[PATH_MAX + 16], marks[4096];
+    /* Bookmarks: while another writer holds bookmarks.lock (conf_transaction_mode)
+     * and adds its line, two toggles wait for it; afterwards no line of the three is lost. */
+    char bdir[PATH_MAX], bpath[PATH_MAX + 16], block[PATH_MAX + 24], marks[4096];
     snprintf(bdir, sizeof bdir, "%s/.config/gtk-3.0", home);
     snprintf(bpath, sizeof bpath, "%s/bookmarks", bdir);
-    assert(mkdir_p(bdir, 0700) == 0);
-    int held = open(bdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    snprintf(block, sizeof block, "%s.lock", bpath);
+    assert(base_mkdir_p(bdir, 0700) == 0);
+    int held = open(block, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     assert(held >= 0 && flock(held, LOCK_EX) == 0);
     pid_t kids[2];
     for (int i = 0; i < 2; i++) {

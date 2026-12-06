@@ -3,12 +3,63 @@
  * Chinese mode: 20 candidates per page, 1..9,0 for 1..10 and Ctrl+1..9,0 for 11..20.
  * English mode: completions chosen with Tab only (en_key); digits never select.
  */
-#ifdef CONFIG_IME
-
+#if defined(CONFIG_IME) || defined(CONFIG_WAYLAND)
 #include <ctype.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#ifdef CONFIG_WAYLAND
+#include <xkbcommon/xkbcommon.h>
+#endif
+#include "ime.h"
+
+/* The layered value is cheap to read; parse only when it or the key table changes. */
+static struct keys_spec width_keys[8];
+static char width_spec[128];
+static int nwidth_keys = -1;
+
+void ime_width_reload(void)
+{
+    nwidth_keys = -1;
+}
+
+static int width_match(uint32_t key, int mods, int cooked)
+{
+    char spec[sizeof width_spec];
+    if (!rc_get("key_ime_width_cn", spec, sizeof spec))
+        snprintf(spec, sizeof spec, "%s", keys_default("key_ime_width_cn"));
+    if (nwidth_keys < 0 || strcmp(spec, width_spec) != 0) {
+        strcpy(width_spec, spec);
+        nwidth_keys = 0;
+        char *save = NULL;
+        for (char *tok = strtok_r(spec, " \t,", &save); tok && nwidth_keys < (int)(sizeof width_keys / sizeof *width_keys);
+             tok = strtok_r(NULL, " \t,", &save)) {
+            struct keys_spec k;
+            if (keys_parse(tok, &k) < 0) {
+                say("ime: key_ime_width_cn: %s is not a key; left out", tok);
+                continue;
+            }
+#ifdef CONFIG_WAYLAND
+            if (!k.sym && k.name[0]) k.sym = xkb_keysym_from_name(k.name, XKB_KEYSYM_CASE_INSENSITIVE);
+#endif
+            if (k.sym || k.ch) width_keys[nwidth_keys++] = k;
+        }
+    }
+    mods &= KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META;
+    for (int i = 0; key && i < nwidth_keys; i++) {
+        const struct keys_spec *k = &width_keys[i];
+        if (key == (cooked ? k->ch : k->sym) && mods == k->mods) return 1;
+    }
+    return 0;
+}
+
+int ime_width_match(uint32_t unshifted_sym, int mods)
+{
+    return width_match(unshifted_sym, mods, 0);
+}
+#endif
+
+#ifdef CONFIG_IME
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -366,54 +417,10 @@ const char *ime_toggle_width(void)
     return width_descriptions[full_width];
 }
 
-/* rc.conf's key_ime_width_cn (keys_default without one), as locachy-bar
- * reads it: keys as keys_parse takes them; those of a character (Space too)
- * count. Read again when rc.conf changes. */
-#define MAX_WIDTH_KEYS 8
-static struct { int ch, mods; } width_keys[MAX_WIDTH_KEYS];
-static int nwidth_keys = -1;
-static struct timespec width_keys_read;
-
-static void on_width_rc(const char *name, const char *value, void *arg)
-{
-    if (strcmp(name, "key_ime_width_cn") == 0) snprintf(arg, 128, "%s", value);
-}
-
-static void load_width_keys(void)
-{
-    struct stat st = { 0 }; /* no rc.conf: the defaults, read each time */
-    if (stat(RC_CONF, &st) == 0 && nwidth_keys >= 0 && st.st_mtim.tv_sec == width_keys_read.tv_sec &&
-        st.st_mtim.tv_nsec == width_keys_read.tv_nsec) {
-        return;
-    }
-    width_keys_read = st.st_mtim;
-    char spec[128], *save = NULL;
-    snprintf(spec, sizeof spec, "%s", keys_default("key_ime_width_cn"));
-    rc_read(on_width_rc, spec);
-    for (char *p = spec; *p; p++) {
-        if (*p == ',') *p = ' ';
-    }
-    nwidth_keys = 0;
-    for (char *tok = strtok_r(spec, " \t", &save); tok && nwidth_keys < MAX_WIDTH_KEYS;
-         tok = strtok_r(NULL, " \t", &save)) {
-        struct keys_spec k;
-        if (keys_parse(tok, &k) < 0 || !k.ch || k.ch >= 0x80) {
-            say("ime: key_ime_width_cn: \"%s\" is not a key of a character; not bound", tok);
-            continue;
-        }
-        width_keys[nwidth_keys].ch = (int)k.ch;
-        width_keys[nwidth_keys++].mods = k.mods;
-    }
-}
-
 int ime_width_key(int key, int mods)
 {
-    load_width_keys();
-    mods &= KEYS_CTRL | KEYS_ALT | KEYS_SHIFT | KEYS_META;
-    for (int i = 0; i < nwidth_keys; i++) {
-        if (key >= 0 && key < 128 && tolower(key) == width_keys[i].ch && mods == width_keys[i].mods) return 1;
-    }
-    return 0;
+    /* Cooked input carries an ASCII character, not the key's level-0 symbol. */
+    return key > 0 && key < 128 && width_match((uint32_t)tolower(key), mods, 1);
 }
 
 const char *ime_mode_desc(void)

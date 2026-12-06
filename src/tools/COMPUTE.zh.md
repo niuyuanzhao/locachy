@@ -54,7 +54,7 @@ LOCachy 的交互式程序（`settings`、`packages`、`firmware`、`files`，�
 2. **Compute API over Thunderbolt**：开关 `compute_bind_tb` 并同步雷电放行规则（`tb-sync`）。
 3. **Compute GPU passthrough**：开关 `compute_gpu`，并显示 `--gpu` 会交给容器的 CDI GPU 设备数（见下文 [GPU](#gpu)）。
 4. **Compute storage volume**：显示 `root disk` 或当前卷名、剩余空间或 `[UNMOUNTED]`，以及当前 Podman 存储是否仍受 `nosuid` 限制。计算存储尚未写入内容、也没有计算容器或虚拟机在运行时，可用 `Left`/`Right` 选择默认位置。按 `m` 可挂载或卸载所选卷。
-5. **计算节点管理（Compute Node Manager）**：该行概括清单。进入管理界面后，存储或清单无法读取时，页眉显示 `Inventory unavailable: REASON`，不会用 0 代替未知值。按 `Enter` 打开单页管理界面（无标签页；依次为默认工作容器、容器、镜像、微型虚拟机和作业，其中容器、镜像和微型虚拟机列表各以一行 `+` 结尾，用来新增；最后是存储、客户端 SSH 配置、配对和 API 端口几行），上方是三行实时状态区：API（含配对数与宿主 SSH 命令）、存储挂载与剩余空间、CDI GPU 状态与资源计数（`Inventory: N images, R/T envs, R/T jobs, R/T VMs`）。顶部状态行在无法读取状态时显示 `Status unavailable (locachy-compute status failed)`，无法统计已配对设备时显示 `Paired: unknown (root required)`，服务已启用但守护进程未运行时显示 `ON (daemon not running)`；按 `r` 重新读取状态。默认工作容器（`compute_default_env`）置顶：多于一个容器时，在该行按 `Left`/`Right` 切换；在列表中的容器上按 `p` 可将其设为默认（以 `*` 标出）。每个容器行显示状态（`RUNNING` 或 `stopped`）、连接数（未提供时显示未知）、镜像、GPU、网络、内存限额、实例的进程号与启动时间，以及设备（`dev=`）。在默认行或容器行上：`Enter` 打开本地维护终端（不是 SSH 登录），`e` 打开容器配置表单（见下文），`t` 运行与厂商无关的 GPU 测试（`locachy-compute gpu-test`：在容器内逐一检查 CDI 给出的设备节点与挂载），`s` 启动已停止的实例；停止运行中的实例须按两次，停止会结束所有客体会话和进程，连按两次 `x` 重置容器（丢弃可写改动，保留镜像与存储卷），连按两次 `Delete` 删除容器。开机启动失败的容器（见下文[开机启动](#开机启动)）下方会多出一行 `Start at boot failed: REASON  (Enter: view and copy)`；在这一行按 `Enter`，会在查看器中打开完整原因，可以选中和复制。容器运行期间重置、删除或保存失败时（这些改动此时会被工具拒绝），会弹出标题为 `Container 'NAME' is running` 的对话框，显示工具给出的消息，并提供 **Stop, then reset**（或 **Stop, then remove**、**Stop, then save**）、**View / copy message** 和 **Cancel**：第一个按钮先执行 `env stop 名称`（这会结束所有客体会话和进程），再重新执行这次改动；第二个按钮在查看器中打开消息，可以选中和复制。镜像列表中新导入的镜像显示 `catalog-sha256` 或 `user-sha256`。未经校验的镜像记录可能显示 `unverified` 或 `not recorded`。创建或启动实例时，会拒绝未经校验或不属于 Podman 的记录。内置镜像下载界面（`+ Download or import a rootfs image...` 一行）展示 Simplestreams 目录（通过 `locachy-compute image catalog --tsv` 获取），按目录自身的 `os` 名称分两级：第一级每个操作系统一行，按目录原有顺序排列，显示版本数；若它的发行版本带有版本号（见[Simplestreams 目录](#simplestreams-目录)中的**排序与缓存**），再显示最新的一个，标题不以版本号开头时写作 `版本号 (标题)`；发行版本都不带版本号的操作系统只显示数量，不对新旧作任何判断。这些行之后是 **Search all images**（全部条目列在一个列表里，与以前相同）、**Refresh catalog**、**Download from custom HTTPS URL** 和 **Import from local image archive**；在某个操作系统上按 `Enter` 只列出它的各个版本，最新的在前，每行显示发行版本（已知版本号时以版本号开头）、别名、大小和构建版本，在这一级按 `Esc` 回到操作系统列表。目录条目已经导入过的，标为 `(imported)`。按键：直接输入即按子串过滤（第一级按操作系统名称，其他列表按全部字段），`Up`/`Down` 移动，`Enter` 打开、下载或导入，`F5` 或 **Refresh catalog** 一行在任一级刷新目录，`Esc` 清除过滤或返回。下载界面的页眉提示 `"Downloads over HTTPS; catalog images checked against index SHA-256 (custom images require a SHA-256)"`，下载前绝不显示 `"verified"`；若目录拉取失败，界面显示实际错误信息，自定义链接与本地导入条目仍可正常使用，按 `F5` 可重试。页面还可创建微型虚拟机；在虚拟机行上，`Enter` 启动它（已运行时进入它的终端），`s` 停止，连按两次 `x` 重置，连按两次 `Delete` 删除已停止的虚拟机，`a` 导出到主屏幕。在作业行上，`Enter` 查看日志。宿主不能单独停止一条仍在运行的 Podman 命令；请在客体内管理进程。此外还有存储卷挂载/卸载（`m`，或在存储行上按 `Enter`）、客户端 SSH 配置查看（`c`）、客户端配对（`locachy-pair`），以及 HTTPS API 端口（`compute_port`：按 `Enter` 输入 1 到 65535 的端口，写入配置并刷新雷电防火墙规则；API 在下次启动时改用该端口）。容器与微型虚拟机表单中的内存与 CPU 限额选项根据宿主机实际内存与 CPU 核心数生成（容器仍保留不限选项）；虚拟机表单允许输入 `256` 到 `1048576` MiB 内存与 `1` 到 `256` 个 vCPU，超过宿主机硬件规格时会给出警告。
+5. **计算节点管理（Compute Node Manager）**：该行概括清单。进入管理界面后，存储或清单无法读取时，页眉显示 `Inventory unavailable: REASON`，不会用 0 代替未知值。按 `Enter` 打开单页管理界面（无标签页；依次为默认工作容器、容器、镜像和微型虚拟机，其中容器、镜像和微型虚拟机列表各以一行 `+` 结尾，用来新增；最后是存储、客户端 SSH 配置、配对和 API 端口几行），上方是三行实时状态区：API（含配对数与宿主 SSH 命令）、存储挂载与剩余空间、CDI GPU 状态与资源计数（`Inventory: N images, R/T envs, R/T VMs`）。顶部状态行在无法读取状态时显示 `Status unavailable (locachy-compute status failed)`，无法统计已配对设备时显示 `Paired: unknown (root required)`，服务已启用但守护进程未运行时显示 `ON (daemon not running)`；按 `r` 重新读取状态。默认工作容器（`compute_default_env`）置顶：多于一个容器时，在该行按 `Left`/`Right` 切换；在列表中的容器上按 `p` 可将其设为默认（以 `*` 标出）。每个容器行显示状态（`RUNNING` 或 `stopped`）、连接数（未提供时显示未知）、镜像、GPU、网络、内存限额、实例的进程号与启动时间，以及设备（`dev=`）。在默认行或容器行上：`Enter` 打开本地维护终端（不是 SSH 登录），`e` 打开容器配置表单（见下文），`t` 运行与厂商无关的 GPU 测试（`locachy-compute gpu-test`：在容器内逐一检查 CDI 给出的设备节点与挂载），`s` 启动已停止的实例；停止运行中的实例须按两次，停止会结束所有客体会话和进程，连按两次 `x` 重置容器（丢弃可写改动，保留镜像与存储卷），连按两次 `Delete` 删除容器。开机启动失败的容器（见下文[开机启动](#开机启动)）下方会多出一行 `Start at boot failed: REASON  (Enter: view and copy)`；在这一行按 `Enter`，会在查看器中打开完整原因，可以选中和复制。容器运行期间重置、删除或保存失败时（这些改动此时会被工具拒绝），会弹出标题为 `Container 'NAME' is running` 的对话框，显示工具给出的消息，并提供 **Stop, then reset**（或 **Stop, then remove**、**Stop, then save**）、**View / copy message** 和 **Cancel**：第一个按钮先执行 `env stop 名称`（这会结束所有客体会话和进程），再重新执行这次改动；第二个按钮在查看器中打开消息，可以选中和复制。镜像列表中新导入的镜像显示 `catalog-sha256` 或 `user-sha256`。未经校验的镜像记录可能显示 `unverified` 或 `not recorded`。创建或启动实例时，会拒绝未经校验或不属于 Podman 的记录。内置镜像下载界面（`+ Download or import a rootfs image...` 一行）展示 Simplestreams 目录（通过 `locachy-compute image catalog --tsv` 获取），按目录自身的 `os` 名称分两级：第一级每个操作系统一行，按目录原有顺序排列，显示版本数；若它的发行版本带有版本号（见[Simplestreams 目录](#simplestreams-目录)中的**排序与缓存**），再显示最新的一个，标题不以版本号开头时写作 `版本号 (标题)`；发行版本都不带版本号的操作系统只显示数量，不对新旧作任何判断。这些行之后是 **Search all images**（全部条目列在一个列表里，与以前相同）、**Refresh catalog**、**Download from custom HTTPS URL** 和 **Import from local image archive**；在某个操作系统上按 `Enter` 只列出它的各个版本，最新的在前，每行显示发行版本（已知版本号时以版本号开头）、别名、大小和构建版本，在这一级按 `Esc` 回到操作系统列表。目录条目已经导入过的，标为 `(imported)`。按键：直接输入即按子串过滤（第一级按操作系统名称，其他列表按全部字段），`Up`/`Down` 移动，`Enter` 打开、下载或导入，`F5` 或 **Refresh catalog** 一行在任一级刷新目录，`Esc` 清除过滤或返回。下载界面的页眉提示 `"Downloads over HTTPS; catalog images checked against index SHA-256 (custom images require a SHA-256)"`，下载前绝不显示 `"verified"`；若目录拉取失败，界面显示实际错误信息，自定义链接与本地导入条目仍可正常使用，按 `F5` 可重试。页面还可创建微型虚拟机；在虚拟机行上，`Enter` 启动它（已运行时进入它的终端），`s` 停止，连按两次 `x` 重置，连按两次 `Delete` 删除已停止的虚拟机，`a` 导出到主屏幕。此外还有存储卷挂载/卸载（`m`，或在存储行上按 `Enter`）、客户端 SSH 配置查看（`c`）、客户端配对（`locachy-pair`），以及 HTTPS API 端口（`compute_port`：按 `Enter` 输入 1 到 65535 的端口，写入配置并刷新雷电防火墙规则；API 在下次启动时改用该端口）。容器与微型虚拟机表单中的内存与 CPU 限额选项根据宿主机实际内存与 CPU 核心数生成（容器仍保留不限选项）；虚拟机表单允许输入 `256` 到 `1048576` MiB 内存与 `1` 到 `256` 个 vCPU，超过宿主机硬件规格时会给出警告。
 6. **Client SSH config**：在该行按 `Enter`（或在管理界面按 `c`）打开可滚动的 `locachy-compute ssh-config` 预览，内容仅为宿主和虚拟机条目；按 `Ctrl+C` 或 **Copy** 按钮，把全文或选中部分复制到剪贴板。`locachy-compute ssh-config` 失败时（例如 `compute_storage` 未挂载，无法列出虚拟机记录），提示行显示其标准错误输出中的错误信息，不打开查看器，也绝不展示拼凑的假配置。
 
 **容器配置表单。** 同一个表单用于新建和修改容器：名称与基础镜像（创建后固定；新容器默认选第一个已校验的导入镜像，`Left`/`Right` 在可用的镜像间切换，跳过未经校验或不属于 Podman 的记录；按 `d` 下载镜像，新建的容器以它作为基础镜像）、**GPU passthrough**、**Network access**（`locachy-net` 或 `none`）、整个容器的 **Memory limit** 与 **CPU limit**（`Left`/`Right` 在预设值间切换，`Enter` 手动输入：内存如 `16G`，CPU 为 `cpu.max` 格式的 `QUOTA PERIOD`；整数核数的 CPU 限额显示为核数并附 `cpu.max` 值）、**Local command working directory**、**Start at boot**（`--autostart`，见下文[开机启动](#开机启动)）、**Guest init path**（新容器会填入所选镜像导入时找到的 init，更换镜像时重新填入；仍可修改，找不到 init 的 rootfs 需要手动填写；见下文[原生容器](#原生容器)），然后是每个存储卷一行（`Enter` 绑定或取消绑定；每行显示其容器内路径与读写方式，并按环境原有设置保留；`r` 在只读与读写之间切换，`m` 挂载或卸载；存储服务不再列出的卷也继续保留绑定），每个宿主目录挂载和每个设备各一行（`Delete` 删除），以及各自用来新增的一行：宿主目录挂载写作 `/host/path:/container/path[:ro|:rw]`，未写 `:rw` 时只读；设备是宿主机字符设备，写作 `/dev/host[:/dev/container]`（见下文[设备](#设备)）。保存时，新容器带上全部取值；已有容器只发送与当前值不同的项（列表按集合比较，同样的条目换个顺序不算改动），没有任何不同时提示 `Nothing changed`。实例运行时，GPU、网络、限额、init 路径、存储卷、宿主目录挂载和设备都标为 `[after a stop]`（停止后才能修改）。工作目录只影响此后在本地启动的命令，不影响客体 SSH 登录。它和 **Start at boot** 都可以在实例运行时保存。实例运行时保存标有 `[after a stop]` 的改动，会弹出上面的对话框，选 **Stop, then save** 会先停止实例再保存配置，不会重建实例。
@@ -132,7 +132,7 @@ scp locachy-gpu:/srv/storage/experiments/work/probe-001/out/probe.txt .
 
 | 文件 | 作用 |
 |---|---|
-| `link/locachy-compute` | 命令行工具和守护进程：镜像、环境、原生容器、作业、KVM 微型虚拟机、`serve`，以及作为客户端的 `remote`。 |
+| `link/locachy-compute` | 命令行工具和守护进程：镜像、环境、原生容器、KVM 微型虚拟机、`serve`，以及作为客户端的 `remote`。 |
 | `link/tailnet-ssh-client` | 受管 OpenSSH 服务（`sshd`），运行在 `locachy-net` 中：仅 Tailscale 或局域网与 Tailscale、可配置端口、可选密码认证、受管 `authorized_keys`（支持 `.pub` 文件导入、`--keys-pending` 候选审核与一次性 `--receive-key` 接收），以及主机密钥生命周期。 |
 | `link/compute-client` | `service_compute` 启动脚本（容器必需）。用 `nsenter --net` 进入 `locachy-net`，再运行 `locachy-compute serve --port "$(locachy-compute port)"`。 |
 | `link/locachy-pair` | 一次配对、永久信任：添加、列出、查看、撤销已配对设备，并导出令牌。 |
@@ -235,11 +235,11 @@ ssh -p GUEST_PORT GUEST_USER@GUEST_ADDRESS
 既有网络策略也必须允许访问。默认不开放端口，`--net none` 没有客体 SSH 地址。
 宿主的 SSH 密钥和端口与客体分开。直连客体不需要在宿主上执行 `sudo`。
 
-节点操作者可用 `locachy-compute shell --kind env 名称` 打开本地维护终端；需要时
-先启动实例，然后通过 Podman 进入，不用 SSH。普通会话请直连客体。已有的 `run`
-与 HTTPS 作业命令仍在实例内执行，保留日志与退出状态；内存及 CPU 改用环境整体
-限额。`job list`、`job status` 和 `job log` 也能读取历史记录。`job stop` 不能
-单独停止正在运行的 Podman 命令；请在客体内管理进程，确需关闭整个环境时再停止实例。
+节点操作者可用 `locachy-compute shell --kind env 名称` 或
+`locachy-compute run 名称 -- 命令...` 打开本地维护终端或直接执行单条命令；
+两者在需要时先启动实例，再经由 `podman exec` 直接进入（`run` 不分配
+TTY），并返回客体命令的真实退出码。普通会话与后台任务请直连客体 OpenSSH；
+LOCachy 不在宿主维护作业队列或命令监督进程。
 
 - `locachy-compute shell --kind vm 名称` 通过回环 SSH 端口连接运行中的微型虚拟机；`--console` 则连接 QEMU 串口套接字，按 `Ctrl+]` 脱离。
 - 在 `--net user` 下，`vm create` 会自动分配仅绑定回环的 SSH 转发（`hostfwd=tcp:127.0.0.1:<端口>-:22`，在 `2222..2999` 中自动选取，或使用 `--ssh-port` 指定，`--ssh-port 0` 则禁用；可选 `--ssh-user`）。它从不绑定 `0.0.0.0`。
@@ -262,7 +262,7 @@ Podman，也不为登录配置宿主 `sudo` 规则。LOCachy 不强制给客体�
 `nodev`，去掉 `nosuid`。去掉 `nosuid` 前，LOCachy 会逐级检查路径不跟随任何符号链接、
 核实目录属主为操作者且权限为 `0700`，并扫描目录树，拒绝嵌套挂载、操作者及其从属 ID
 范围之外的 setuid/setgid 文件，以及宿主命名空间的文件能力（只允许限定在操作者名下的
-v3 命名空间文件能力）。卷上的 `data/`、`vms/`、`jobs/` 和其他用户文件仍受
+v3 命名空间文件能力）。卷上的 `data/`、`vms/` 和其他用户文件仍受
 `nosuid,nodev` 限制。
 
 如果挂载变更前操作者的 Podman 挂载命名空间就已存在，只需把正在运行的容器都停一次，
@@ -295,13 +295,13 @@ NVIDIA 的 `disable-device-node-modification` 钩子覆盖 `/proc/driver/nvidia/
 
 ## 锁
 
-每个环境（`envs/名称/env.lock`）和每台微型虚拟机（`vms/名称/vm.lock`）各有一把排他的 `flock(2)` 锁。锁文件是权限为 `0600` 的普通文件，用 `O_NOFOLLOW` 和 `O_CLOEXEC` 打开；遇到符号链接直接拒绝。锁只覆盖对环境或虚拟机本身的改动，且只在这一改动期间持有；会话、命令和作业从不持有它。已启动虚拟机的 QEMU 在运行期间持有该虚拟机的锁。
+每个环境（`envs/名称/env.lock`）和每台微型虚拟机（`vms/名称/vm.lock`）各有一把排他的 `flock(2)` 锁。锁文件是权限为 `0600` 的普通文件，用 `O_NOFOLLOW` 和 `O_CLOEXEC` 打开；遇到符号链接直接拒绝。锁只覆盖对环境或虚拟机本身的改动，且只在这一改动期间持有；会话和运行中的命令从不持有它。已启动虚拟机的 QEMU 在运行期间持有该虚拟机的锁。
 
 - **改动时取锁。** `env start`、`env stop`、`env reset`、`env remove`、`env set`、本地命令启动实例，以及开机启动，都要取环境的锁；`vm start`、`vm run`、`vm reset`、`vm remove` 取虚拟机的锁。环境的改动遇到同一环境的并发改动时最多等待 30 秒，然后报 `env busy: 名称 (held by pid N)`。虚拟机的锁不等待：锁被占用时，虚拟机的改动立即失败，报 `vm busy: 名称 (held by pid N)`。
 - **客体会话不持有生命周期锁。** 直连 SSH 和客体进程不持有宿主的环境锁。
 - **由内核释放。** 持有锁的进程一旦退出（包括被强制结束），锁就随之释放，因此没有需要清理的残留锁。
 - **运行中拒绝。** 实例运行时，`env reset`、`env remove`，以及修改实例设置（`env set --gpu`、`--net`、`--memory`、`--cpu`、`--init`、`--mount`、`--volume`、`--device` 及适用的 `--clear-` 选项；同样的列表换个顺序不算修改）都会被拒绝，并说明原因：`env 名称 is running ... stop it first: locachy-compute env stop 名称`（即先执行 `env stop`）。运行中的虚拟机，`vm reset` 与 `vm remove` 仍会先停止它。
-- **只读命令不取锁：** `status`、`env list`、`image list`、`job list`、`job status`、`job log`、`vm list`、`ssh-config`、`gpu-probe`、`storage [--json]`、`remote`。实例运行时它们照常可用。
+- **只读命令不取锁：** `status`、`env list`、`image list`、`vm list`、`ssh-config`、`gpu-probe`、`storage [--json]`、`remote`。实例运行时它们照常可用。
 - **每条命令最多持有一把环境锁。** 镜像导入与删除、创建环境和虚拟机，以及可写绑定检查，使用存储锁 `<计算根目录>/images.lock`，而不是第二把环境锁。取锁顺序固定为先环境或虚拟机的锁，再存储锁。将通过校验的归档交给 Podman 导入时也持有存储锁。客体会话不持有这些锁。
 
 ### 可写的主机绑定
@@ -315,12 +315,12 @@ NVIDIA 的 `disable-device-node-modification` 钩子覆盖 `/proc/driver/nvidia/
 - `locachy-compute env reset 名称` 丢弃已停止实例的可写根文件系统，不改变基础镜像或挂载的数据集。先用 `env stop 名称` 停止实例，再备份客体数据，然后重置。
 - 主机数据用 `--mount 主机路径:容器路径[:ro|:rw]` 挂载（未写 `:rw` 时只读），或在创建环境时用 `env create --mount` 写入配置。与其他可写绑定重叠的可写绑定会被拒绝（见上文[锁](#锁)）。允许任何已存在的绝对路径，例如 `/mnt/nvme/...`、`/data/...`、角色为 `shared`/`compute` 的 `/srv/storage/<卷名>` 或 `<计算根目录>/data/...`。以下位置禁止挂载：`/`、`/proc`、`/sys`、`/dev`、`/srv/storage` 根目录及其下仅限桌面的 `data` 卷、对端存储、计算根目录（其 `data/` 子目录除外）、`/run/locachy/compute`，以及扩展显示代理的状态目录。两个路径都不能含制表符、换行、NUL 字节或 `..` 路径段。
 - 由 `locachy-storage` 管理的多盘存储卷（见 `tools/STORAGE.zh.md`）可在 `env create` 或 `run` 中按卷名绑定：`--volume 卷名[:容器路径[:ro|rw]]`（默认容器路径为 `/volumes/卷名`，默认 `rw`）。绑定时按 `/etc/locachy/volumes.json` 校验，仅允许角色为 `shared` 或 `compute` 且已挂载在 `/srv/storage/卷名` 的卷，仅桌面使用的 `data` 卷会被拒绝。
-- 使用可选 API 的对端无法指定运行中实例的网络、GPU、挂载、存储卷或设备：作业请求的 `gpu` 或 `net` 若与环境设置或正在运行的实例不同，会被拒绝，并给出与命令行相同的提示（当前运行的值，以及先执行 `env stop 名称`）。挂载和存储卷由节点操作者在环境上设置，绝不按作业指定。通过 SSH 运行命令行工具的操作者使用与节点本地操作者相同的挂载控制。
+- 挂载和存储卷由节点操作者在环境上设置。通过 SSH 运行命令行工具的操作者使用与节点本地操作者相同的挂载控制。
 
 ### 计算存储
 
 `/etc/locachy/rc.conf` 默认设为 `compute_storage=""`，因此 `images/`、`envs/`、
-`jobs/`、`vms/`、`data/` 和 Podman 的持久存储（`podman/`）都在系统盘的
+`vms/`、`data/` 和 Podman 的持久存储（`podman/`）都在系统盘的
 `/var/lib/locachy/compute` 下。选择已挂载的 `compute` 或 `shared` 卷后，存储目录为
 `/srv/storage/<卷名>/locachy-compute`。显式设置了 `LOCACHY_COMPUTE_BASE` 时以它为准。
 所选卷未挂载时会报错，不会退回系统盘。
@@ -362,7 +362,7 @@ Podman 应用规格中的改动。缺少必需的规格、设备节点或挂载�
 
 **虚拟机的进程以它自己的 uid 运行。** QEMU、virtiofsd 和 `qemu-img` 始终以虚拟机的 uid（应用 uid，即 `LOCACHY_COMPUTE_APP_UID`）运行，由 root 启动时也一样（`vm create`、`vm reset`、`vm start`、`vm run`）：`setpriv` 让它们使用这个 uid 和它的主组，另加 `/dev/kvm` 的属组，并设置 `no_new_privs`。客户机的磁盘、基础镜像的后备链、cloud-init 镜像和共享目录都写在 `vm.json` 里，而这个 uid 可以改写 `vm.json`，所以 root 不能用自己的权限去打开它们：QEMU 和 `qemu-img` 以这个 uid 的身份打开。覆盖层通过已打开的目录描述符在虚拟机目录里新建（`O_EXCL`，不跟随符号链接），`qemu-img` 也经由这个描述符写入。
 
-**记录。** `vms/` 和 `jobs/` 的权限为 `0700`，属于操作者；root 创建它们时就这样设置。记录通过目录描述符读取，不跟随符号链接，也不会卡在 FIFO 上。`vm list`、`job list`、`env list` 和 `image list` 会在标准错误输出中逐条列出跳过的记录及原因（当前用户无权读取的记录只提示一次）。任何要用到虚拟机 `vm.json` 的命令（包括以 root 运行的）都会先检查它：`name` 与所在目录名不一致，或 `overlay_disk` 不是该目录下的 `overlay.qcow2` 的记录会被拒绝，并说明原因（`vm stop` 和 `vm remove` 仍可处理它）。共享条目缺少绝对路径的 `host`（存储卷则是 `name`）、`tag` 不合规，或 `mode` 不是 `ro` 或 `rw` 时，虚拟机启动会被拒绝，并指出是哪台虚拟机、哪一条以及缺什么。
+**记录。** `vms/` 的权限为 `0700`，属于操作者；root 创建它时就这样设置。记录通过目录描述符读取，不跟随符号链接，也不会卡在 FIFO 上。`vm list`、`env list` 和 `image list` 会在标准错误输出中逐条列出跳过的记录及原因（当前用户无权读取的记录只提示一次）。任何要用到虚拟机 `vm.json` 的命令（包括以 root 运行的）都会先检查它：`name` 与所在目录名不一致，或 `overlay_disk` 不是该目录下的 `overlay.qcow2` 的记录会被拒绝，并说明原因（`vm stop` 和 `vm remove` 仍可处理它）。共享条目缺少绝对路径的 `host`（存储卷则是 `name`）、`tag` 不合规，或 `mode` 不是 `ro` 或 `rw` 时，虚拟机启动会被拒绝，并指出是哪台虚拟机、哪一条以及缺什么。
 
 基础镜像继续是只读 qcow2，每台虚拟机保留一份写时复制覆盖层，通过独立 iothread 挂到 `virtio-blk-pci`（计算虚拟机不使用模拟 NVMe）：
 
@@ -409,7 +409,7 @@ virtiofsd --socket-path=/run/locachy/compute/vm-名称/vfs-1.sock --shared-dir=/
 |---|---|
 | `LOCACHY_COMPUTE_RUN`（`/run/locachy/compute`） | 可穿越：`compute-client` 每次启动都把它设为 `0711`，uid 1000 无需列出目录即可进入自己的 `vm-名称`。除非它是属主为 root、组和其他用户都不可写的目录（不是符号链接），否则 root 会拒绝它并说明原因（修复办法：对它执行 `chown root` 和 `chmod go-w`，或删除它让程序重新创建）。uid 1000 不能在其中创建 `vm-名称`，所以要事先创建属主为 uid 1000 的 `vm-名称` 目录（非本 uid 属主时 `vm run` 会拒绝） |
 | 运行目录 `…/compute/vm-名称/` | 由 uid 1000 运行时：属主为它，权限 `0700`（`vm run` 会设置）。由 root 运行时（`vm start`，或以 root 运行 `vm run`）：属主 root，属组为 uid 1000 的主组，权限 `1770`，这样以 uid 1000 运行的 QEMU 和 virtiofsd 能在其中创建套接字，而粘滞位让 root 的文件（日志、`qemu.pid`、`virtiofsd.pids`）不受 uid 1000 改动。root 在其中重新创建自己的日志（`O_EXCL`，不跟随符号链接） |
-| 存储中的 `vms/` 和 `jobs/` | 属于操作者（uid 1000），权限 `0700` |
+| 存储中的 `vms/` | 属于操作者（uid 1000），权限 `0700` |
 | 虚拟机目录 `…/compute/vms/名称/` | 属主 uid 1000（真实 root 执行 `vm create`、`vm reset` 时自动交接） |
 | `vm.json` | 属主 uid 1000，权限 0600 |
 | `overlay.qcow2` | 属主 uid 1000（读写） |
@@ -454,13 +454,13 @@ locachy-pair revoke "工作用 Mac"
 - 它只绑定到 `tailscale0` 的地址；当 `compute_bind_tb="1"` 时，还绑定到 `thunderbolt-net` 接口的 IPv6 链路本地地址。它从不绑定 `0.0.0.0` 或 `::`。
 - 客户端按指纹固定服务器证书（对照客户端 `peer.json` 中的 `host_cert_sha256` 检查连接所出示的证书）。
 
-接口：`GET /v1/health`、`GET /v1/envs`、`POST /v1/envs/名称/stop`（`remote env-stop 环境名`）、`POST /v1/envs/名称/reset`、`GET /v1/jobs`、`POST /v1/jobs`、`GET /v1/jobs/ID`、`GET /v1/jobs/ID/log`、`POST /v1/jobs/ID/stop`、`GET /v1/vms`、`POST /v1/vms/名称/start`、`POST /v1/vms/名称/stop`、`POST /v1/vms/名称/reset`。
+接口：`GET /v1/health`、`GET /v1/envs`、`POST /v1/envs/名称/stop`（`remote env-stop 环境名`）、`POST /v1/envs/名称/reset`、`GET /v1/vms`、`POST /v1/vms/名称/start`、`POST /v1/vms/名称/stop`、`POST /v1/vms/名称/reset`。
 
 从另一台机器访问：
 
 ```sh
 locachy-compute remote --creds-dir ./work-mac --host 100.x.y.z health
-locachy-compute remote --creds-dir ./work-mac --host 'fe80::1%tb0' run 环境名 -- python3 train.py
+locachy-compute remote --creds-dir ./work-mac --host 'fe80::1%tb0' envs
 ```
 
 ## 网络：Tailscale 与可选雷电

@@ -16,8 +16,8 @@ sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/l
 import locachy_config  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 from locachy_stack import local_db_records, published_mismatch  # noqa: E402
-from locachy_jobs import execution_mode, submit  # noqa: E402
-from locachy_transaction import hold_domain, inherited_domain_fds  # noqa: E402
+import locachy_jobs  # noqa: E402
+from locachy_transaction import route_domain, inherited_domain_fds  # noqa: E402
 from locachy_upstream import UpstreamError, stable_source_version  # noqa: E402
 
 GSP_MODES = ("auto", "off", "on")
@@ -664,36 +664,33 @@ def cmd_gsp(args):
     return 0
 
 
+def dispatch(args):
+    if args.cmd == "status" or root_path() != Path("/"):
+        return args.func(args)
+    if os.geteuid() != 0:
+        raise PermissionError("driver changes require root")
+    request = (f"gpu-driver-{args.cmd}", [args.branch if args.cmd == "set" else args.mode])
+    status, fd = route_domain(locachy_jobs, request, force_inline=getattr(args, "force", False))
+    if status is not None:
+        return status
+    try:
+        return args.func(args)
+    finally:
+        os.close(fd)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="locachy-nvidia", description="Manage Arch/CachyOS DKMS NVIDIA drivers on LOCachy.")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    sp_st = sub.add_parser("status", help="Show installed/configured NVIDIA driver branch, GPU family, GSP state, and GPUs")
-    sp_st.add_argument("--json", action="store_true")
-    sp_st.add_argument("--tsv", action="store_true")
-    sp_st.set_defaults(func=cmd_status)
-    sp_set = sub.add_parser("set", help="Install a branch listed by status, select automatically (auto), or remove (off)")
-    sp_set.add_argument("branch")
-    sp_set.add_argument("--force", action="store_true", help="Override NVIDIA compatibility validation for an explicit branch")
-    sp_set.set_defaults(func=cmd_set)
-    sp_gsp = sub.add_parser("gsp", help="Configure GSP firmware on proprietary drivers that support it")
-    sp_gsp.add_argument("mode", choices=GSP_MODES)
-    sp_gsp.set_defaults(func=cmd_gsp)
-    args = p.parse_args(argv)
-    def run(parsed):
-        if parsed.cmd == "status" or root_path() != Path("/"):
-            return parsed.func(parsed)
-        if os.geteuid() != 0:
-            raise PermissionError("driver changes require root")
-        mode = execution_mode()
-        if mode == "queue" and not getattr(parsed, "force", False):
-            return submit(f"gpu-driver-{parsed.cmd}", [parsed.branch if parsed.cmd == "set" else parsed.mode])
-        fd = hold_domain(inside_job=mode == "job")
-        try:
-            return parsed.func(parsed)
-        finally:
-            os.close(fd)
-
-    return lsys.run_cli("locachy-nvidia", run, args, exc_types=(Exception,))
+    lsys.add_subcommands(p.add_subparsers(dest="cmd", required=True), {
+        "status": {"func": cmd_status, "json": True, "args": (("--tsv", {"action": "store_true"}),),
+                   "help": "Show installed/configured NVIDIA driver branch, GPU family, GSP state, and GPUs"},
+        "set": {"func": cmd_set, "help": "Install a branch listed by status, select automatically (auto), or remove (off)",
+                "args": (("branch",), ("--force", {"action": "store_true", "help":
+                          "Override NVIDIA compatibility validation for an explicit branch"}))},
+        "gsp": {"func": cmd_gsp, "args": (("mode", {"choices": GSP_MODES}),),
+                "help": "Configure GSP firmware on proprietary drivers that support it"},
+    })
+    return lsys.run_cli(p.prog, dispatch, p.parse_args(argv), exc_types=(Exception,))
 
 
 if __name__ == "__main__":

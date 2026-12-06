@@ -2,7 +2,7 @@
  * test-docs: the private-file drag's pieces without a device (test-docs.sh,
  * test-docs-portal.sh). Built with the same DOCS_DIR (and CGROUP_ROOT) as
  * the locachy-docs it drives.
- *   unit                   docs-proto.h: the key, app ids, names, peers
+ *   unit                   the key, app ids, names, and shared peer classification
  *   portal LOG MOUNT       a stand-in org.freedesktop.portal.Documents on the
  *                          session bus: what it is asked goes to LOG
  *   protocol DIR SERVER    SERVER --user (locachy-docs) against the stand-in,
@@ -103,12 +103,13 @@ static int unit(void)
           docs_app_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", a, sizeof a) < 0,
           "app id: no id for what is no container name (empty, '.', '/', space, '..', 65 characters) or no room");
     check(docs_app_id("window-files-1", a, sizeof a) < 0 && !base_valid_app_name("window-view-2", 0) &&
-          docs_window_name("window-files-1") && base_valid_app_name("windows", 0) && base_valid_app_name("edge", 0),
+          base_native_window_name("window-files-1") && base_valid_app_name("windows", 0) && base_valid_app_name("edge", 0),
           "a native window's name (window-PROGRAM-N) is no container's: no app id, no view");
-    check(docs_peer_kind("0::/app_edge\n") == DOCS_PEER_CONTAINER && docs_peer_kind("0::/app_edge/sub\n") == DOCS_PEER_CONTAINER &&
-          docs_peer_kind("0::/app_window-files-1\n") == DOCS_PEER_WINDOW && docs_peer_kind("0::/p3\n") == DOCS_PEER_HOST &&
-          docs_peer_kind("0::/\n") == DOCS_PEER_HOST && docs_peer_kind("0::/locachy-docs\n") == DOCS_PEER_HOST &&
-          docs_peer_kind("1:name=systemd:/\n") == DOCS_PEER_UNKNOWN && docs_peer_kind("") == DOCS_PEER_UNKNOWN,
+    check(base_cgroup_peer_kind("/app_edge") == BASE_PEER_CONTAINER &&
+          base_cgroup_peer_kind("/app_edge/sub") == BASE_PEER_CONTAINER &&
+          base_cgroup_peer_kind("/app_window-files-1") == BASE_PEER_WINDOW && base_cgroup_peer_kind("/p3") == BASE_PEER_HOST &&
+          base_cgroup_peer_kind("/") == BASE_PEER_HOST && base_cgroup_peer_kind("/locachy-docs") == BASE_PEER_HOST &&
+          base_cgroup_peer_kind("1:name=systemd:/\n") == BASE_PEER_UNKNOWN && base_cgroup_peer_kind("") == BASE_PEER_UNKNOWN,
           "peers: a container's cgroup, a native window's, the host's, and no cgroup v2 line told apart");
     return failures;
 }
@@ -607,6 +608,21 @@ static int protocol(const char *top, const char *server)
         gone = log_count("revoke ") == revokes + 3 && log_count("delete ") == before + 3;
     }
     check(strcmp(reply, "ok") == 0 && gone, "granted, then the files connection closes before its end: revoked and deleted");
+
+    before = log_count("delete ");
+    s = dial();
+    begin(s, NULL, (char *[]){ files[37] }, 1, reply, sizeof reply);
+    snprintf(text, sizeof text, "%.*s", (int)strcspn(reply + 3, "\n"), reply + 3);
+    drop("container my.app_1", reply, sizeof reply);
+    snprintf(end_text, sizeof end_text, "end %s done", text);
+    tell(s, end_text);
+    int finished = answers_next(s);
+    close(s);
+    check(strcmp(reply, "ok") == 0 && finished && unlink(at("cgroup/app_my.app_1/cgroup.events")) == 0,
+          "a finished container drop loses its cgroup watch when the events file is removed");
+    revoked = 0;
+    for (int i = 0; i < 100 && !revoked; i++, usleep(20000)) revoked = log_count("delete ") == before + 1;
+    check(revoked, "losing a watch revokes the finished drop's documents");
 
     /* view NAME: an O_PATH descriptor of the container's by-app view. */
     s = dial();

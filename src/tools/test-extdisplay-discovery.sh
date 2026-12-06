@@ -6,6 +6,11 @@ if [ "$(uname -s)" != Linux ] || ! pkg-config --exists avahi-core; then
     printf '%s\n' 'SKIP: discovery requires Linux and avahi-core'
     exit 77
 fi
+build_only=
+if [ "${1:-}" = --build-only ]; then
+    build_only=1
+    shift
+fi
 if [ "$#" -gt 0 ]; then
     mkdir -p "$1"
     out=$(CDPATH= cd -- "$1" && pwd)
@@ -23,6 +28,7 @@ gcc $flags $(pkg-config --cflags avahi-core) "$src/progs/extdisplay-advertise.c"
 gcc $flags -I"$src/progs" -DEXTDISPLAY_DISCOVERY_PATH=\"$out/extdisplay-advertise\" \
     "$src/tools/test-extdisplay-discovery.c" "$src/progs/extdisplay-discovery.c" \
     $(pkg-config --cflags avahi-core) $BASE_TEST_LINK $(pkg-config --libs avahi-core) -o "$out/discovery-peer"
+if [ -n "$build_only" ]; then exit 0; fi
 printf '%s\n' 'PASS: scoped DNS-SD production helper and peer build'
 if ! unshare --user --map-auto --map-root-user --net --mount true >/dev/null 2>&1; then
     printf '%s\n' 'SKIP: scoped discovery needs unprivileged user/network namespaces and subordinate IDs'
@@ -106,7 +112,7 @@ try:
     print('PASS: DNS-SD responder is nobody, capability-free, no_new_privs and seccomp filtered', flush=True)
     match = expect(vq, 'FOUND ')
     assert match.endswith('valid=1'), match
-    print('PASS: real DNS-SD resolves link-local endpoint with exactly three public TXT fields', flush=True)
+    print('PASS: real DNS-SD resolves link-local endpoint and the expected four TXT fields', flush=True)
     advert.stdin.write('stop\n')
     advert.stdin.flush()
     expect(aq, 'STOPPED')
@@ -118,7 +124,7 @@ try:
     assert 'found=0' in hidden_result and 'invalid=0' in hidden_result, hidden_result
     print('PASS: no advertisement is visible on the unselected interface', flush=True)
     assert visible.wait(timeout=5) == 0, visible.stderr.read()
-    print('PASS: scoped discovery lifecycle (no system daemon, no DNS/default route, no pairing secret)', flush=True)
+    print('PASS: scoped discovery lifecycle (no system daemon, unicast DNS or default route)', flush=True)
 except Exception:
     if (work / 'packets.log').exists():
         print((work / 'packets.log').read_text(), flush=True)

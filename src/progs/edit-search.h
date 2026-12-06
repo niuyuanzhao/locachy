@@ -33,6 +33,11 @@ void search_free(struct search *s);
  * (\n, or \x or \0 that may be one). */
 int search_find(struct search *s, struct buffer *b, size_t at, int backwards, size_t lo, size_t hi,
                 size_t *start, size_t *end);
+/* Forward matches with live captures; zero-width matches advance by a
+ * character. Return the first nonzero callback result, or 0 on exhaustion.
+ * The callback must not modify the buffer or run another search on s. */
+int search_each(struct search *s, struct buffer *b, size_t lo, size_t hi,
+                int (*emit)(struct search *, size_t start, size_t end, void *), void *context);
 /* The text replacing the last match: replace with Kate's escapes in the
  * regular expression and escape sequence modes when it has a backslash
  * (KateRegExpSearch::buildReplacement: \0..\9 and \{n} the groups, \0ooo,

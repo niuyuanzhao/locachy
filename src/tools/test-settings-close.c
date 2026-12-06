@@ -79,6 +79,14 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
 int base_brightness_get(int *cur, int *max_val) { (void)cur; (void)max_val; return -1; }
 int base_brightness_set(int target, int max_ref) { (void)target; (void)max_ref; return -1; }
 int base_brightness_restore(void) { return 0; }
+int files_pick(const char *dir, const char *keep, const char *type, const char *what, char *out, size_t size)
+{ (void)dir; (void)keep; (void)type; (void)what; (void)out; (void)size; return 0; }
+int files_close_asked(void) { return 0; }
+int auth_start(struct auth *a, const char *service, const char *user, int what)
+{ (void)a; (void)service; (void)user; (void)what; return -1; }
+int auth_read(struct auth *a) { (void)a; return 0; }
+int auth_answer(struct auth *a, const char *text) { (void)a; (void)text; return -1; }
+void auth_stop(struct auth *a) { (void)a; }
 #undef main
 
 static int kept;
@@ -149,6 +157,8 @@ int main(void)
     assert(close_read(K_CLOSE) && closing && close_due() && kept == 0);
     pkg_check();
     assert(pkg_job == 7001); /* still running: it is the queue's, not the window's */
+    closing = 0;
+    assert(ui_app_step(&settings_ui, K_CLOSE, 0) == UI_APP_QUIT && kept == 0 && pkg_job == 7001);
     puts("PASS a package job does not hold the close: settings leaves, the job is the queue's");
 
     /* The kinds settings asks for, with their arguments. */
@@ -164,10 +174,11 @@ int main(void)
     assert(repos_job && !strcmp(jobs_double_last, "repos-set extra=off"));
     start_repos_job("rank");
     assert(repos_job && !strcmp(jobs_double_last, "repos-rank"));
-    make_boot_image();
+    selected = SR_BOOT_IMAGE;
+    assert(setting_dispatch('\n'));
     assert(boot_job && !strcmp(jobs_double_last, "boot") && strstr(notice, "Making the boot image"));
     int first_boot = boot_job;
-    make_boot_image();
+    assert(setting_dispatch('\n'));
     assert(boot_job != first_boot && !strcmp(jobs_double_last, "boot"));
     puts("PASS package, kernel, repositories and repeated boot requests register separate jobs");
     pkg_job = repos_job = boot_job = tpm_job = 0;

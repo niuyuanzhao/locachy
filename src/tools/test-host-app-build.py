@@ -48,11 +48,12 @@ class HostBuild(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TEST_CALLS=str(self.calls), TEST_COMMAND=str(self.command))
         self.script = self.root / "build.sh"
-        (self.root / "locachy_config.py").symlink_to(SOURCE / "link/locachy_config.py")
+        for helper in ("locachy_config.py", "locachy_sys.py"):
+            (self.root / helper).symlink_to(SOURCE / "link" / helper)
         self.script.write_text(
             'set -euo pipefail\ndie() { printf "locachy-app: %s\\n" "$*" >&2; exit 1; }\n'
             + 'declare -A APP_CONF=()\n'
-            + '\n'.join(function(n) for n in ("config_action", "config_pairs", "load_config_snapshot", "conf_value",
+            + '\n'.join(function(n) for n in ("py_helper", "config_action", "config_pairs", "load_config_snapshot", "conf_value",
                                               "is_host", "saved_packages", "do_build"))
             + '\nCONT_CONF=$1\nCONT_BASE=$2\ndo_build example\n')
 

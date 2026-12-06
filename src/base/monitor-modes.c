@@ -1,6 +1,7 @@
 /* Read supported timings from DRM rather than sysfs' resolution-only modes.
  * No master, modeset, EDID parsing or inferred modelines. */
 #include <drm/drm.h>
+#include <errno.h>
 #include <drm/drm_mode.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -106,6 +107,43 @@ static int connector_modes(int fd, uint32_t id, const char *name, struct monitor
     return -1;
 }
 
+const char *drm_read_resources(int fd, struct drm_mode_card_res *res,
+                               uint32_t **connectors, uint32_t **crtcs, uint32_t cap)
+{
+    *connectors = NULL;
+    if (crtcs) *crtcs = NULL;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        *res = (struct drm_mode_card_res){ 0 };
+        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res) < 0)
+            return "DRM_IOCTL_MODE_GETRESOURCES count failed";
+        uint32_t nc = res->count_connectors, nr = crtcs ? res->count_crtcs : 0;
+        if (cap && (nc > cap || nr > cap)) return "too many DRM resources";
+        uint32_t *cs = calloc(nc ? nc : 1, sizeof *cs);
+        uint32_t *rs = crtcs ? calloc(nr ? nr : 1, sizeof *rs) : NULL;
+        if (cs && (!crtcs || rs)) {
+            res->connector_id_ptr = (uintptr_t)cs;
+            res->crtc_id_ptr = (uintptr_t)rs;
+            res->count_crtcs = nr;
+            res->count_encoders = res->count_fbs = 0;
+            int got = ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, res);
+            if (got == 0 && res->count_connectors <= nc && (!crtcs || res->count_crtcs <= nr)) {
+                *connectors = cs;
+                if (crtcs) *crtcs = rs;
+                return NULL;
+            }
+            int err = errno;
+            free(cs);
+            free(rs);
+            if (got < 0) { errno = err; return "DRM_IOCTL_MODE_GETRESOURCES fill failed"; }
+            continue;
+        }
+        free(cs);
+        free(rs);
+        return "no memory for DRM resources";
+    }
+    return "DRM resources kept changing";
+}
+
 int monitor_modes(const char *name, struct monitor_mode *out, int max)
 {
     if (!name || !*name || !out || max <= 0) return -1;
@@ -115,26 +153,14 @@ int monitor_modes(const char *name, struct monitor_mode *out, int max)
         for (size_t card = 0; card < g.gl_pathc; card++) {
             int fd = open(g.gl_pathv[card], O_RDONLY | O_CLOEXEC);
             if (fd < 0) continue;
-            for (int attempt = 0; attempt < 4; attempt++) {
-                struct drm_mode_card_res res = { 0 };
-                if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 || res.count_connectors > 4096) break;
-                uint32_t count = res.count_connectors;
-                if (!count) break;
-                uint32_t *ids = calloc(count, sizeof *ids);
-                if (!ids) break;
-                res.connector_id_ptr = (uintptr_t)ids;
-                res.count_crtcs = res.count_encoders = res.count_fbs = 0;
-                int got = ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res);
-                if (got == 0 && res.count_connectors <= count) {
-                    for (uint32_t i = 0; i < res.count_connectors; i++) {
-                        int n = connector_modes(fd, ids[i], name, out, max);
-                        if (n >= 0) { result = n; break; }
-                    }
-                    free(ids);
-                    break;
+            struct drm_mode_card_res res;
+            uint32_t *ids;
+            if (!drm_read_resources(fd, &res, &ids, NULL, 4096)) {
+                for (uint32_t i = 0; i < res.count_connectors; i++) {
+                    int n = connector_modes(fd, ids[i], name, out, max);
+                    if (n >= 0) { result = n; break; }
                 }
                 free(ids);
-                if (got < 0) break;
             }
             close(fd);
             if (result >= 0) break;

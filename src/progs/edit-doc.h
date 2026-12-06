@@ -73,8 +73,8 @@ void doc_detect_syntax(struct doc *d);
 void doc_begin(struct doc *d, size_t cursor, size_t anchor);
 int doc_insert(struct doc *d, size_t at, const char *text, size_t len);
 void doc_remove(struct doc *d, size_t at, size_t len);
-/* The replacements of replace all, one undo step; r and its texts are
- * the document's after it. */
+/* Apply borrowed replacement texts in one undo step. Update r's at and len
+ * to the new ranges on success; all other fields remain the caller's. */
 int doc_replace_many(struct doc *d, struct replacement *r, size_t n);
 void doc_end(struct doc *d, size_t cursor, size_t anchor);
 /* Kate's undoSafePoint: the next edit starts a group of its own. */

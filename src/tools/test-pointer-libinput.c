@@ -304,7 +304,7 @@ static void hotplug(void)
     int anchor = device("LOCachy hotplug anchor", BUS_USB, (const int[]){ BTN_LEFT, BTN_RIGHT, -1 },
                         (const int[]){ REL_X, REL_Y, -1 }, NULL, NULL, anchor_node, sizeof anchor_node);
     take(anchor_node);
-    assert(ndevices == 1 && devices[0].input && npointers == 1);
+    assert(ndevices == 1 && devices[0].input && nmice == 1);
     struct libinput *context = li;
     int anchor_lease = devices[0].fd;
     int idle_fds = open_fds();
@@ -337,11 +337,11 @@ static void hotplug(void)
     }
     close(events);
     wait_for_tags = 1;
-    assert(processed && devices[1].input && npointers == 2 && li == context);
+    assert(processed && devices[1].input && nmice == 2 && li == context);
     assert(fcntl(devices[1].fd, F_GETFD) >= 0 && devices[0].fd == anchor_lease);
     struct libinput_device *accepted = devices[1].input;
     pointer_retry();
-    assert(devices[1].input == accepted && npointers == 2 && ndevices == 2);
+    assert(devices[1].input == accepted && nmice == 2 && ndevices == 2);
     collect(200);
     px = 400; py = 300;
     emit(mouse, EV_REL, REL_X, 20); syn(mouse); collect(40);
@@ -354,7 +354,7 @@ static void hotplug(void)
     assert(ioctl(owner, EVIOCREVOKE, NULL) == 0);
     close(owner);
     pointer_remove(node);
-    assert(li == context && ndevices == 1 && devices[0].fd == anchor_lease && npointers == 1);
+    assert(li == context && ndevices == 1 && devices[0].fd == anchor_lease && nmice == 1);
     collect(200);
     printf("hotplug removed button: held=%d releases=%d\n", held, presses(BTN_LEFT, 0));
     assert(held == 0 && presses(BTN_LEFT, 0) == 1);
@@ -368,7 +368,7 @@ static void hotplug(void)
         mouse = device("LOCachy reconnect mouse", BUS_BLUETOOTH, (const int[]){ BTN_LEFT, BTN_RIGHT, -1 },
                        (const int[]){ REL_X, REL_Y, -1 }, NULL, NULL, node, sizeof node);
         take(node);
-        assert(li == context && ndevices == 2 && npointers == 2 && devices[0].fd == anchor_lease);
+        assert(li == context && ndevices == 2 && nmice == 2 && devices[0].fd == anchor_lease);
         int before = cursor_x;
         emit(mouse, EV_REL, REL_X, 15); syn(mouse); collect(30);
         assert(cursor_x > before);
@@ -380,10 +380,10 @@ static void hotplug(void)
         pointer_remove(node);
         if (!(i & 1)) { assert(ioctl(mouse, UI_DEV_DESTROY) == 0); close(mouse); }
         collect(60);
-        assert(li == context && ndevices == 1 && npointers == 1 && open_fds() == idle_fds);
+        assert(li == context && ndevices == 1 && nmice == 1 && open_fds() == idle_fds);
     }
     pointer_remove(anchor_node);
-    assert(!ndevices && !npointers && !pointer_present() && !cursor_shown);
+    assert(!ndevices && !nmice && !cursor_shown);
     pointer_release();
     assert(ioctl(anchor, UI_DEV_DESTROY) == 0);
     close(anchor);
@@ -440,7 +440,7 @@ int main(void)
     puts("PASS mouse motion moves the cursor and follows rc.conf pointer_accel as the shared display does");
 
     take(mouse_node);
-    assert(pointer_present() && cursor_shown);
+    assert(cursor_shown);
     for (int i = 0; i < 2; i++) {
         emit(mouse, EV_KEY, BTN_LEFT, 1); syn(mouse); collect(30);
         emit(mouse, EV_KEY, BTN_LEFT, 0); syn(mouse); collect(30);
@@ -458,7 +458,7 @@ int main(void)
     ioctl(mouse, UI_DEV_DESTROY);
     close(mouse);
     collect(200);
-    assert(!pointer_present() && !cursor_shown);
+    assert(!cursor_shown);
     pointer_release();
     puts("PASS mouse buttons with a double click, wheel steps both ways, unplugging hides the cursor");
 

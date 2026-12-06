@@ -26,7 +26,7 @@ if [ "$(uname -s)" = Linux ]; then
     extra="$src/progs/extdisplay-client.c"
     link=$BASE_TEST_LINK
 fi
-$cc $cflags -DCONFIG_EXTDISPLAY_FFMPEG $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
+$cc $cflags $(pkg-config --cflags $pkgs) "$src/tools/test-extdisplay.c" \
     "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $extra $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay"
 "$out/test-extdisplay"
 if [ "$(uname -s)" = Linux ]; then
@@ -39,13 +39,13 @@ if [ "$(uname -s)" = Linux ]; then
             va_libs="$va_libs $(pkg-config --libs gbm)"
         fi
     fi
-    $cc $cflags $prog -O3 -DCONFIG_EXTDISPLAY_FFMPEG $va_flags $(pkg-config --cflags $pkgs) "$src/progs/extdisplay-worker.c" \
+    $cc $cflags $prog -O3 $va_flags $(pkg-config --cflags $pkgs) "$src/progs/extdisplay-worker.c" \
         "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker"
     $cc $cflags $prog -c "$src/progs/extdisplay-client.c" -o "$out/extdisplay-client.o"
     echo "PASS: extdisplay-worker and extdisplay-client build"
     # The worker's Caps Lock and framing cases: the same worker built for tests only (no
     # sandbox, so an unprivileged runner can start it), driven over real channels.
-    $cc $cflags $prog -O2 -DEXTDISPLAY_WORKER_TEST_NO_SANDBOX -DCONFIG_EXTDISPLAY_FFMPEG $va_flags $(pkg-config --cflags $pkgs) \
+    $cc $cflags $prog -O2 -DEXTDISPLAY_WORKER_TEST_NO_SANDBOX $va_flags $(pkg-config --cflags $pkgs) \
         "$src/progs/extdisplay-worker.c" "$src/progs/extdisplay-protocol.c" "$src/progs/extdisplay-decode.c" \
         $link $(pkg-config --libs $pkgs) $va_libs -lm -o "$out/extdisplay-worker-test"
     "$out/test-extdisplay" worker "$out/extdisplay-worker-test"
@@ -237,7 +237,7 @@ EOF
     # keys.c with the library's features ($prog), so no other base module needs keys.o.
     $cc $cflags $prog "$out/raw.c" $link -o "$out/raw"
     "$out/raw"
-    $cc $cflags -DCONFIG_EXTDISPLAY_FFMPEG -DEXTDISPLAY_DECODE_TEST $(pkg-config --cflags $pkgs) \
+    $cc $cflags -DEXTDISPLAY_DECODE_TEST $(pkg-config --cflags $pkgs) \
         "$src/tools/test-extdisplay-dmabuf.c" "$src/progs/extdisplay-decode.c" "$src/progs/extdisplay-protocol.c" \
         $link $(pkg-config --libs $pkgs) -lm -o "$out/test-extdisplay-dmabuf"
     "$out/test-extdisplay-dmabuf"
@@ -248,7 +248,8 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "SKIP: no ffmpeg to make the test streams" >&2
     exit 0
 fi
-lavfi="testsrc2=size=320x240:rate=30"
+# Known RGB values well away from the chroma boundary, with I and P frames.
+lavfi="color=red:size=320x240:rate=30,drawbox=x=160:y=0:w=160:h=240:color=blue:t=fill"
 if ffmpeg -hide_banner -loglevel error -f lavfi -i "$lavfi" -frames:v 12 -an -c:v libx264 -bf 0 -g 6 \
     -pix_fmt yuv420p -f h264 "$out/test.h264"; then
     "$out/test-extdisplay" h264 320 240 "$out/test.h264"

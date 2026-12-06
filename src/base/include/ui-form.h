@@ -1,6 +1,4 @@
-/* Generic UI widgets shared by framebuffer and window programs (base/ui-form.c):
- * toasts, single-line text prompts, button dialogs, filtered/plain list pickers,
- * interactive forms, and scrollable copyable text viewers. */
+/* Generic UI widgets shared by framebuffer and window programs. */
 #ifndef LOCACHY_UI_FORM_H
 #define LOCACHY_UI_FORM_H
 
@@ -12,17 +10,200 @@
 /* Returned by modal UI loops when the window closes (K_CLOSE, kept) or Ctrl+Q. */
 #define UI_FORM_QUIT (-2)
 
-/* --- Status toast --- */
-struct ui_toast {
-    char text[256];
-    double until;
-};
+/* Zero-initialize; owns captured strings until matching repeat or clear.
+ * Callers clear on their own reset events and recheck eligibility before execute.
+ * Returns 1 to execute, 0 to arm, -1 on invalid id/allocation failure (check == 1). */
+struct ui_repeat { char *id, *snap; int action; };
+int ui_confirm_repeat(struct ui_repeat *st, int action, const char *id, const char *snap);
+void ui_repeat_clear(struct ui_repeat *st);
 
-void ui_toast_set(struct ui_toast *t, const char *msg, double seconds);
-void ui_toast_clear(struct ui_toast *t);
-int ui_toast_active(const struct ui_toast *t);
-int ui_toast_timeout_ms(const struct ui_toast *t, int max_ms);
-void ui_toast_draw(const struct ui_toast *t, int row);
+struct ui_rect { int col, row, cols, rows; };
+enum ui_pointer_kind {
+    UI_POINTER_NONE, UI_POINTER_CANCEL, UI_POINTER_MOTION, UI_POINTER_PRESS,
+    UI_POINTER_RELEASE, UI_POINTER_CLICK, UI_POINTER_DOUBLE, UI_POINTER_SCROLL,
+};
+struct ui_pointer {
+    const struct pointer_event *event; /* borrowed until the next input read */
+    int hit, action;
+};
+/* For keys, sets the ordinary key_action. For K_POINTER, resolves the current
+ * output's hit. Events on another output return UI_POINTER_NONE with event set.
+ * UI_POINTER_CLICK/DOUBLE are left presses over a registered hit. */
+enum ui_pointer_kind ui_pointer_event(int key, int mods, struct ui_pointer *out);
+
+struct ui_input {
+    int key, mods, action;
+    enum ui_pointer_kind pointer_kind;
+    struct ui_pointer pointer;
+};
+struct ui_input ui_input_decode(int key, int mods, int list);
+
+/* Clear old hits wholly inside a repainted region on the selected output. */
+void ui_hits_clear_rect(struct ui_rect);
+void ui_scroll_to_entry_arg(int entry, int count, int rows, int *top,
+                            int (*heading_of)(int, void *), void *arg);
+/* Return bytes to display; advance past the line break or wrap whitespace. */
+size_t ui_wrap_cut(const char *text, int cols, size_t max_bytes, size_t *advance);
+/* Strip mnemonic marks (&& is literal); return the first marked ASCII key. */
+int ui_label_mnemonic(const char *label, char *out, size_t size);
+
+enum ui_edit_flags {
+    UI_EDIT_RANGE = 1u << 0, UI_EDIT_PASSWORD = 1u << 1, UI_EDIT_NO_COPY = 1u << 2,
+    UI_EDIT_PASTE = 1u << 3, UI_EDIT_PRIMARY_PASTE = 1u << 4, UI_EDIT_MULTILINE = 1u << 5,
+    UI_EDIT_SHIFT_ENTER = 1u << 6, UI_EDIT_READLINE = 1u << 7, UI_EDIT_PATH_WORD = 1u << 8,
+    UI_EDIT_IME = 1u << 9, UI_EDIT_PATH_BYTES = 1u << 10,
+    UI_EDIT_SECRET_LINE = 1u << 11, /* atomic typing, Ctrl+A selects, raw Ctrl+U clears */
+};
+struct ui_edit_spec {
+    unsigned flags;
+    size_t max_bytes, max_chars; /* zero = no extra limit; size includes the NUL */
+    const char *placeholder;
+    int (*allow)(uint32_t cp, void *);
+    /* Nonzero consumes input; returned strings are borrowed for this step. */
+    int (*ime)(const struct ui_input *, const char **commit, const char **notice, void *);
+    void (*notice)(int clip_status, const char *msg, void *);
+};
+struct ui_edit {
+    const struct ui_edit_spec *spec;
+    char *text;
+    size_t size, anchor, caret, view;
+    struct ui_rect area;
+    int dragging;
+    void *arg;
+    int reveal; /* show password glyphs without enabling copy or IME */
+};
+/* Borrow the buffer (already containing initial text) and spec. Offsets are bytes. */
+void ui_edit_init(struct ui_edit *, const struct ui_edit_spec *, char *text, size_t size, void *arg);
+void ui_edit_reset(struct ui_edit *, const char *text);
+/* Replace anchor..caret, accepting only complete allowed characters that fit. */
+int ui_edit_replace(struct ui_edit *, const char *text);
+int ui_edit_step(struct ui_edit *, const struct ui_input *);
+void ui_edit_draw(struct ui_edit *, struct ui_rect, uint32_t fg, uint32_t bg,
+                  uint32_t selected_fg, uint32_t selected_bg);
+size_t ui_edit_at_cell(const struct ui_edit *, int col, int row);
+void ui_edit_wipe(struct ui_edit *);
+
+typedef uint64_t ui_row_id; /* 0 = no stable ID */
+enum ui_list_layout { UI_LIST_ROWS, UI_LIST_ROW_GRID, UI_LIST_COLUMN_GRID };
+enum ui_list_flags {
+    UI_LIST_WRAP = 1u << 0, UI_LIST_KEEP_COLUMN = 1u << 1, UI_LIST_KEEP_HEADING = 1u << 2,
+    UI_LIST_WHEEL_SCROLL = 1u << 3,
+};
+struct ui_list {
+    struct ui_rect area;
+    enum ui_list_layout layout;
+    unsigned flags;
+    int count, selected, top; /* top is a physical row, or column for COLUMN_GRID */
+    int columns, row_height, wheel_rows, page_rows, hit_base;
+    int (*height)(int item, void *);
+    int (*heading_of)(int item, void *);
+    ui_row_id (*id)(int item, void *);
+    void (*draw)(int item, struct ui_rect, int selected, void *);
+    void *arg;
+    ui_row_id selected_id;
+};
+/* A key/click/wheel is handled even when it cannot move. Call visible after refresh. */
+int ui_list_step(struct ui_list *, const struct ui_input *);
+void ui_list_draw(struct ui_list *);
+void ui_list_visible(struct ui_list *, int *first, int *last); /* [first,last), -1 if empty */
+struct ui_rect ui_list_item_rect(const struct ui_list *, int item); /* clipped to area */
+
+enum ui_command_projection { UI_CMD_MENU = 1, UI_CMD_FOOTER = 2, UI_CMD_TOOLBAR = 4, UI_CMD_HELP = 8 };
+enum ui_command_state {
+    UI_CMD_HIDDEN = 1, UI_CMD_DISABLED = 2, UI_CMD_CHECKED = 4, UI_CMD_RADIO = 8,
+    UI_CMD_SUBMENU = 16, UI_CMD_SEPARATOR = 32,
+};
+struct ui_chord { int key, mods; };
+struct ui_command_set;
+struct ui_command {
+    int id, action; /* domain ID; optional ACT_* binding from key-action.c */
+    unsigned projections;
+    const char *name, *shortcut, *description;
+    const struct ui_chord *chords;
+    size_t nchords;
+    unsigned (*state)(int id, void *);
+    const char *(*label)(int id, void *);
+    const struct ui_command_set *submenu;
+};
+struct ui_command_set {
+    const struct ui_command *commands;
+    size_t count;
+    int (*invoke)(int id, void *);
+    void *arg;
+};
+const struct ui_command *ui_command_match(const struct ui_command_set *, int key, int mods, int list);
+/* Zero if unavailable; otherwise returns the invocation callback's result. */
+int ui_command_invoke(const struct ui_command_set *, int id);
+int ui_command_menu(const struct ui_command_set *, int col, int row);
+int ui_command_draw(const struct ui_command_set *, unsigned projection, struct ui_rect, int hit_base);
+int ui_command_help(const struct ui_command_set *, const char *title);
+
+enum ui_log_flags {
+    UI_LOG_CR_REPLACE = 1, UI_LOG_CR_RECORD = 2, UI_LOG_FOLLOW_IF_AT_END = 4,
+    UI_LOG_FOLLOW_ALWAYS = 8, UI_LOG_SANITIZE = 16, UI_LOG_KEEP_RAW_COPY = 32,
+};
+struct ui_log_spec {
+    size_t tail_bytes, max_lines, max_line, read_budget;
+    unsigned flags;
+    /* Map into caller-provided display storage; NULL uses the record unchanged. */
+    void (*map_line)(const char *record, char *line, size_t size, void *);
+    void (*on_record)(const char *record, void *);
+    uint32_t (*color)(const char *line, void *);
+};
+struct ui_log {
+    struct ui_log_spec spec;
+    void *arg;
+    char *lines, *raw, *pending, *display_pending, *joined;
+    size_t first, count, used, top, view_rows;
+    uintmax_t dev, ino;
+    intmax_t file_size, mtime_sec, mtime_ns;
+    int cached, cr;
+};
+/* Feed and fd operations return -1 on failure, 0 unchanged, 1 changed.
+ * Descriptors are borrowed. tail uses pread up to min(tail_bytes, read_budget)
+ * plus one boundary byte. */
+int ui_log_init(struct ui_log *, const struct ui_log_spec *, void *arg);
+void ui_log_reset(struct ui_log *);
+int ui_log_tail_fd(struct ui_log *, int fd);
+int ui_log_feed(struct ui_log *, const char *bytes, size_t size);
+const char *ui_log_text(struct ui_log *, int raw); /* borrowed until next read or update */
+const char *ui_log_line(const struct ui_log *, size_t index, uint32_t *color);
+void ui_log_dispose(struct ui_log *);
+
+enum ui_kv_kind { UI_KV_VALUE, UI_KV_HEADING, UI_KV_NOTE };
+struct ui_kv_row {
+    const char *key, *value;
+    int key_width, indent, right_pad;
+    enum ui_kv_kind kind;
+};
+typedef void (*ui_pane_put_fn)(int col, int row, const char *s, uint32_t fg, uint32_t bg);
+void ui_kv_draw(const struct ui_kv_row *row, struct ui_rect area, uint32_t fg,
+                uint32_t bg, ui_pane_put_fn put);
+
+enum { UI_PANE_WHEEL_OUTSIDE = 2 };
+enum ui_pane_result { UI_PANE_IGNORED, UI_PANE_REDRAW, UI_PANE_BACK, UI_PANE_QUIT };
+/* Caller owns the source and redraws other controls. Set put to capture text
+ * for selection; NULL draws directly to the screen. */
+struct ui_pane {
+    struct ui_rect area;
+    int top, nlines, hit; /* unique hit ID; -1 for no hit */
+    unsigned flags;
+    uint32_t fg, bg;
+    struct ui_kv_row (*line)(int index, char *buf, size_t size, void *arg);
+    void *arg;
+    ui_pane_put_fn put;
+};
+void ui_pane_draw(struct ui_pane *pane);
+enum ui_pane_result ui_pane_key(struct ui_pane *pane, int key, int mods);
+
+/* Hooks run with the caller's arg. Zero-initialize for blocking input. A custom
+ * wait returns a normal key or 0 on a wakeup; tick runs before each frame. */
+struct ui_modal {
+    int (*wait)(void *arg);
+    void (*tick)(void *arg);
+    int tick_ms; /* positive: wake periodically when wait is NULL */
+    void (*underlay)(void *arg); /* optional repaint before drawing the widget */
+};
 
 /* --- Single-line modal text prompt --- */
 /* Shows a modal prompt screen (with bar_title when non-NULL) editing buf[size].
@@ -35,20 +216,50 @@ struct ui_prompt {
     int select_all;          /* 1: initial text starts selected */
     void (*on_help)(void *arg);
     void *arg;
+    struct ui_modal modal;
+    const char *footer;     /* NULL = default hint */
+    int (*validate)(const char *draft, void *arg); /* nonzero accepts Enter */
+    const struct ui_edit_spec *edit;
+    const char *subtitle; /* optional extra line before hint */
+    int reveal_f2;        /* F2 reveals/hides password text; copy stays disabled */
+    const char *notice;   /* optional live notice below the editor */
 };
 
 int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size);
 
 /* --- Modal button dialog / confirm --- */
-/* Shows title + text (newlines split into lines) + n buttons.
- * Returns chosen button index [0..n-1], -1 on Esc/Cancel, UI_FORM_QUIT on Quit/Close. */
-int ui_ask_buttons(const char *bar_title, const char *title, const char *text,
-                   const char *const *buttons, int n, int def, int cancel,
-                   void (*on_help)(void *arg), void *arg);
+enum ui_ask_flags { UI_ASK_EXPLICIT = 1, UI_ASK_OUTSIDE_CANCEL = 2, UI_ASK_CENTER = 4,
+                    UI_ASK_MNEMONIC = 8 };
+struct ui_buttons {
+    const char *bar_title, *title, *text;
+    const char *const *buttons;
+    int n, def, cancel;
+    void (*on_help)(void *arg);
+    void *arg;
+    struct ui_modal modal;
+    const char *footer; /* NULL = default hint */
+    /* NULL: legacy letter shortcuts and Enter/Space. Otherwise, only exact
+     * typed keys (case-sensitive, no Ctrl/Alt/Super) and pointer buttons
+     * choose; 0 disables a shortcut. */
+    const int *keys; /* n entries */
+    /* With keys: an explicit yes/no question. Its letters match in either
+     * case and Enter answers def (No): only the Yes key or button confirms. */
+    int yes_no;
+    unsigned flags;
+    int width;
+};
+int ui_ask_buttons_run(const struct ui_buttons *dialog);
 
-/* Convenience yes/no confirmation. Returns 1 for yes, 0 for no/cancel, UI_FORM_QUIT on Quit. */
-int ui_confirm(const char *bar_title, const char *title, const char *text,
-               const char *yes_label, const char *no_label);
+struct ui_yes_spec {
+    const char *bar_title, *title, *text, *footer;
+    const char *yes_label, *no_label; /* NULL uses localized Y: yes / N: no */
+    void (*on_help)(void *arg);
+    void *arg;
+    struct ui_modal modal;
+    int *quit_flag; /* optional: set on UI_FORM_QUIT */
+};
+/* Only the Yes button or Y confirms. Returns 1 yes, 0 no, UI_FORM_QUIT quit. */
+int ui_ask_yes_run(const struct ui_yes_spec *s);
 
 /* --- Generic scrollable list picker (plain or live-filtered) --- */
 struct ui_pick {
@@ -70,7 +281,40 @@ struct ui_pick {
      * 2 handled & reload/rebuild list, -1 cancel, UI_FORM_QUIT quit. */
     int (*on_key)(int key, int mods, int sel_item, void *arg);
     void *arg;
+    struct ui_modal modal;
+    const int *current; /* index to mark independently of focus, or NULL */
+    /* Optional group label; a heading is inserted when consecutive labels
+     * differ. Returned strings must remain valid throughout drawing. */
+    const char *(*group)(int item, void *arg);
+    /* NULL draws the standard row/heading. item == -1 for a heading. */
+    void (*draw_row)(int item, const char *label, int selected, int current,
+                     struct ui_rect area, void *arg);
+    /* Enter/activation: 1 returns the item, 0 stays, -1 cancels, UI_FORM_QUIT quits. */
+    int (*on_accept)(int item, int key, int mods, void *arg);
+    int single_click; /* activate on first press instead of double click */
+    struct ui_rect bounds; /* positive cols/rows selects an overlay */
+    struct ui_edit *query; /* optional caller-owned editor; implies filterable */
+    ui_row_id (*id)(int item, void *arg);
+    int (*in_scope)(int item, ui_row_id scope, void *arg);
+    ui_row_id (*child_scope)(int item, void *arg); /* nonzero: descend, not accept */
+    int (*on_event)(const struct ui_input *, int item, void *arg); /* on_key return contract, includes wake */
 };
+struct ui_pick_state {
+    const struct ui_pick *pick;
+    struct ui_list list;
+    struct ui_pick_row *items;
+    size_t capacity;
+    int initialized;
+    char filter[128];
+    ui_row_id path[32];
+    ui_row_id path_focus[32];
+    size_t depth;
+};
+/* Zero-initialize state; draw refreshes borrowed data. Dispose after use. */
+int ui_pick_draw(const struct ui_pick *, struct ui_pick_state *);
+/* 2 = keep open, 1 = chose item, 0 = cancel, UI_FORM_QUIT = quit. */
+int ui_pick_step(const struct ui_pick *, struct ui_pick_state *, const struct ui_input *, int *chosen);
+void ui_pick_dispose(struct ui_pick_state *);
 
 /* Returns 1 with *chosen set on selection, 0 on cancel, UI_FORM_QUIT on Quit/Close. */
 int ui_pick_run(const struct ui_pick *p, int *chosen);
@@ -84,6 +328,29 @@ enum ui_field_kind {
     UI_FIELD_ACTION,    /* Enter/Left/Right invokes on_act(idx, key, dir, arg) */
     UI_FIELD_STATIC,    /* read-only info line */
     UI_FIELD_SUBMIT,    /* [ Save ... ] action row calling on_submit(arg) */
+};
+
+enum ui_field_event {
+    UI_FIELD_ENTER, UI_FIELD_ADJUST_LEFT, UI_FIELD_ADJUST_RIGHT, UI_FIELD_DELETE,
+    UI_FIELD_SAVE, UI_FIELD_CANCEL,
+};
+enum ui_field_flags { UI_FIELD_READONLY = 1 };
+struct ui_field;
+struct ui_field_ops {
+    int (*format)(const struct ui_field *, char *, size_t, void *);
+    /* Return 0 to use the default, 1 handled, 2 save, -1 cancel, UI_FORM_QUIT quit. */
+    int (*step)(struct ui_field *, enum ui_field_event, const struct ui_input *, void *);
+};
+struct ui_field_spec {
+    int id, group;
+    enum ui_field_kind kind;
+    unsigned modes, flags; /* zero modes = all; otherwise any bit in common */
+    size_t offset, size; /* byte offset in draft; size of text or int field */
+    const char *label, *hint, *prompt;
+    const char *const *options;
+    int noptions, min, max, step;
+    const struct ui_edit_spec *edit;
+    const struct ui_field_ops *ops;
 };
 
 struct ui_field {
@@ -107,7 +374,16 @@ struct ui_field {
     /* Optional custom handler on Enter/Left/Right/key:
      * return 0 unhandled, 1 handled, 2 submit & close (return 1), -1 cancel (return 0). */
     int (*on_act)(int idx, int key, int dir, void *arg);
+    int id; /* zero = position-based focus; nonzero unique, survives rebuild */
+    const struct ui_field_spec *spec;
+    void *spec_arg;
 };
+size_t ui_form_emit_fields(struct ui_field *out, size_t cap, const struct ui_field_spec *,
+                           size_t count, void *draft, unsigned mode, void *arg);
+void ui_field_format(const struct ui_field *, int idx, int label_width, void *arg,
+                     char *out, size_t size, enum theme_role *);
+int ui_field_step(struct ui_field *, enum ui_field_event, const struct ui_input *,
+                  const struct ui_prompt *prompt);
 
 struct ui_form {
     const char *bar_title;
@@ -128,6 +404,12 @@ struct ui_form {
     int (*on_key)(int key, int mods, int sel, void *arg);
     void (*on_help)(void *arg);
     void *arg;
+    struct ui_modal modal;
+    /* Stable ID (0 if no ID); original key (including Space/K_POINTER).
+     * Same return contract as on_key; runs before the field default. */
+    int (*on_action)(int id, int key, int mods, int dir, void *arg);
+    int (*validate)(void *arg); /* nonzero allows submit; 0 stays with caller notice */
+    int tab_nav; /* Tab/Shift+Tab move focus instead of going to on_key */
 };
 
 #define UI_FORM_MAX_FIELDS 128

@@ -29,14 +29,11 @@ void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
     screen_text(col, row, s, fg, bg);
     if (!shown || row < 0 || row >= SHOWN_ROWS) return;
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p && col < SHOWN_COLS) {
+    const unsigned char *p = (const unsigned char *)s, *end = p + strlen(s);
+    while (p < end && col < SHOWN_COLS) {
         const unsigned char *from = p;
-        unsigned char b = *p++;
-        int more = b < 0x80 ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : (b & 0xF8) == 0xF0 ? 3 : 0;
-        uint32_t cp = b < 0x80 ? b : b & (0x3Fu >> more);
-        for (; more > 0 && (*p & 0xC0) == 0x80; more--) cp = cp << 6 | (*p++ & 0x3F);
-        int w = screen_char_cells(cp);
+        int w = screen_char_cells(base_utf8_decode(&p, end));
+        if (w == 0) continue; /* screen_text also skips zero-cell glyphs */
         if (col >= 0 && p - from < 5) {
             memcpy(shown[row][col], from, (size_t)(p - from));
             shown[row][col][p - from] = '\0';
@@ -44,7 +41,7 @@ void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg)
         for (int k = 1; k < w && col + k < SHOWN_COLS; k++) {
             if (col + k >= 0) strcpy(shown[row][col + k], "\1");
         }
-        col += w > 0 ? w : 1;
+        col += w;
     }
 }
 
@@ -152,9 +149,8 @@ int textsel_pointer(const struct pointer_event *e, int may_start)
     return TEXTSEL_ON;
 }
 
-int textsel_copy(int primary, const char *text, char *msg, size_t size)
+static int copy_status(int primary, const char *text, int status, char *msg, size_t size)
 {
-    int status = clipboard_set(primary, text, strlen(text));
     if (status == CLIPBOARD_TRUNCATED || status == CLIPBOARD_TERMINAL_ONLY) {
         snprintf(msg, size, _("Partly copied: %s"), _(clipboard_error(status)));
         return 2;
@@ -178,4 +174,25 @@ int textsel_copy(int primary, const char *text, char *msg, size_t size)
                  (int)(first < 200 ? first : 200), text);
     }
     return 0;
+}
+
+int textsel_copy(int primary, const char *text, char *msg, size_t size)
+{
+    return copy_status(primary, text, clipboard_set(primary, text, strlen(text)), msg, size);
+}
+
+int textsel_pointer_copy(const struct pointer_event *e, int may_start,
+                         void (*notice)(int status, const char *msg, void *), void *arg)
+{
+    int result = textsel_pointer(e, may_start);
+    if (result == TEXTSEL_MADE) {
+        char *text = textsel_get(), msg[256];
+        int status = text ? clipboard_set(1, text, strlen(text)) : CLIPBOARD_FAILED;
+        if (notice) {
+            copy_status(1, text, status, msg, sizeof msg);
+            notice(status, msg, arg);
+        }
+        free(text);
+    }
+    return result;
 }

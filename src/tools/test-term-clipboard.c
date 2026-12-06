@@ -44,11 +44,11 @@ static struct theme_palette test_theme = {
     .ansi = { [1] = 0x912733, [4] = 0x245290, [9] = 0xA22943 },
 };
 const struct theme_palette *theme_get(void) { return &test_theme; }
-static struct cell painted[8][64];
+static struct cell screen_drawn[8][64];
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
     assert(row >= 0 && row < 8 && fg <= 0xFFFFFF && bg <= 0xFFFFFF);
-    for (; *s && col < cols; s++, col++) if (col >= 0) painted[row][col] = (struct cell){ (uint8_t)*s, fg, bg };
+    for (; *s && col < cols; s++, col++) if (col >= 0) screen_drawn[row][col] = (struct cell){ (uint8_t)*s, fg, bg };
 }
 void screen_fill(int col, int row, int width, int height, uint32_t rgb)
 {
@@ -79,12 +79,13 @@ static void setup_grid(int width, int height)
 
 static void feed_text(const char *s)
 {
-    while (*s) feed((uint8_t)*s++, -1);
+    while (*s) feed((uint8_t)*s++);
 }
 
 static void color_is(int row, int col, int ch, uint32_t fg, uint32_t bg)
 {
-    assert(painted[row][col].ch == (uint32_t)ch && painted[row][col].fg == fg && painted[row][col].bg == bg);
+    struct cell c = screen_drawn[row][col];
+    assert(c.ch == (uint32_t)ch && c.fg == fg && c.bg == bg);
 }
 
 static void test_theme_repaint(void)
@@ -95,7 +96,7 @@ static void test_theme_repaint(void)
               "live\r\n\r\n\033[?25l");
     assert(hist_len == 1);
     scroll_view(1);
-    draw();
+    paint(1, 0, 0);
     color_is(1, 0, 'd', 0xD0D0D0, 0x101820);
     color_is(1, 1, 'b', 0xFFFFFF, 0x101820);
     color_is(1, 2, 'a', 0xCC4444, 0x4488CC);
@@ -106,7 +107,7 @@ static void test_theme_repaint(void)
 
     test_theme.config.scheme = THEME_LIGHT;
     memset(dirty, 1, (size_t)rows); /* K_SHOWN's repaint */
-    draw();
+    paint(1, 0, 0);
     color_is(1, 0, 'd', 0x202934, 0xF6F8FB);
     color_is(1, 1, 'b', 0x202934, 0xF6F8FB);
     color_is(1, 2, 'a', 0x912733, 0x245290);
@@ -118,7 +119,7 @@ static void test_theme_repaint(void)
     selection.active = 1;
     selection.anchor = 2;
     selection.end = 3;
-    draw();
+    paint(1, 0, 0);
     color_is(1, 2, 'a', 0x202934, 0xBBCDE2);
     test_theme.config.scheme = THEME_DARK;
     puts("PASS theme repaint: live grid, scrollback, defaults, bold, indexed ANSI, exact RGB and selection");
@@ -183,34 +184,34 @@ int main(void)
     free(output.data); memset(&output, 0, sizeof output);
     puts("PASS bracketed paste modes, line endings and control-byte filtering");
 
-    send_key(-1, 3);
+    send_key(3);
     assert(output.size == 1 && output.data[0] == 3);
     free(output.data); memset(&output, 0, sizeof output);
     puts("PASS Ctrl+C remains an interrupt byte");
     mods = KEYS_ALT;
-    send_key(-1, 'b'); output_is("\033b");
-    send_key(-1, K_LEFT); output_is("\033[1;3D");
+    send_key('b'); output_is("\033b");
+    send_key(K_LEFT); output_is("\033[1;3D");
     mods = KEYS_CTRL;
-    send_key(-1, K_LEFT); output_is("\033[1;5D");
-    send_key(-1, K_DEL); output_is("\033[3;5~");
-    send_key(-1, K_F1); output_is("\033[1;5P");
-    send_key(-1, K_F1 + 4); output_is("\033[15;5~");
-    send_key(-1, '@');
+    send_key(K_LEFT); output_is("\033[1;5D");
+    send_key(K_DEL); output_is("\033[3;5~");
+    send_key(K_F1); output_is("\033[1;5P");
+    send_key(K_F1 + 4); output_is("\033[15;5~");
+    send_key('@');
     assert(output.size == 1 && output.data[0] == 0);
     free(output.data); memset(&output, 0, sizeof output);
     mods = KEYS_SHIFT;
-    send_key(-1, '\t'); output_is("\033[Z");
+    send_key('\t'); output_is("\033[Z");
     mods = 0;
     puts("PASS terminal modifiers: Alt text, Ctrl/Alt arrows, modified function keys and JIS Ctrl+@");
 
     static const char *const fkeys[] = { "\033OP", "\033OQ", "\033OR", "\033OS", "\033[15~", "\033[17~",
                                          "\033[18~", "\033[19~", "\033[20~", "\033[21~", "\033[23~", "\033[24~" };
     for (int i = 0; i < 12; i++) {
-        send_key(-1, K_F1 + i);
+        send_key(K_F1 + i);
         assert(output.size == strlen(fkeys[i]) && memcmp(output.data, fkeys[i], output.size) == 0);
         free(output.data); memset(&output, 0, sizeof output);
     }
-    send_key(-1, K_INS);
+    send_key(K_INS);
     assert(output.size == 4 && memcmp(output.data, "\033[2~", 4) == 0);
     free(output.data); memset(&output, 0, sizeof output);
     puts("PASS F1..F12 and Insert send xterm's sequences");
@@ -255,13 +256,13 @@ int main(void)
     view = 1;
     feed_text("\r\n6");
     assert(view == 2 && shown_row(0)[0].ch == '2' && shown_row(2)[0].ch == '4');
-    send_key(-1, 'x');
+    send_key('x');
     assert(view == 0);
     output_is("x");
     mods = KEYS_SHIFT;
-    send_key(-1, K_PGUP);
+    send_key(K_PGUP);
     assert(view == 2 && output.size == 0);
-    send_key(-1, K_PGDN);
+    send_key(K_PGDN);
     assert(view == 0 && output.size == 0);
     mods = 0;
     for (int i = 0; i < HISTORY + 5; i++) feed_text("z\r\n");

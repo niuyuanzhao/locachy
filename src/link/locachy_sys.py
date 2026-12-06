@@ -7,10 +7,12 @@ directory so source-tree runs work without installation).
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import datetime
 import errno
+import gettext
 import fcntl
-import importlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -18,12 +20,17 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
+import selectors
+import signal
 import stat
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Iterable, Optional, Union
 
 sys.dont_write_bytecode = True
+_ = gettext.gettext
 
 LIB_DIR = Path("/usr/local/lib/locachy")
 BIN_DIR = Path("/usr/local/bin")
@@ -35,65 +42,49 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
 
 
-def ensure_lib_path(script_file: Optional[Union[str, os.PathLike[str]]] = None) -> None:
-    """Put script_file's directory (if given) and /usr/local/lib/locachy on sys.path."""
-    dirs: list[str] = []
-    if script_file is not None:
-        dirs.append(os.path.dirname(os.path.realpath(script_file)))
-    dirs.append(str(LIB_DIR))
-    sys.path[:0] = [d for d in dirs if d not in sys.path]
-
-
-def load_helper(
-    name: str,
-    script_file: Optional[Union[str, os.PathLike[str]]] = None,
-    *,
-    extra_dirs: Iterable[Union[str, os.PathLike[str]]] = (),
-):
-    """Load a LOCachy sibling helper module (.py) or extensionless script tool.
-
-    Plain Python modules (locachy_*.py) import through importlib once sys.path
-    includes the script's directory and /usr/local/lib/locachy; extensionless
-    tools (e.g. locachy-tpm, locachy-security, locachy-repos, locachy-winmaint)
-    use SourceFileLoader and cache in sys.modules only if already plain modules.
-    """
-    if not name.startswith("locachy-") and not name.endswith(".py") and not extra_dirs:
-        ensure_lib_path(script_file)
-        return importlib.import_module(name)
-    mod_name = Path(name).stem.replace("-", "_")
-    dirs: list[Path] = []
-    if script_file is not None:
-        dirs.append(Path(os.fspath(script_file)).resolve().parent)
-    dirs.extend(Path(os.fspath(d)) for d in extra_dirs)
-    dirs.append(LIB_DIR)
-    if name.startswith("locachy-") or not name.endswith(".py"):
-        dirs.append(BIN_DIR)
-    filenames = [name] if name.endswith(".py") else ([name] if name.startswith("locachy-") else [f"{name}.py", name])
-    seen: set[Path] = set()
-    for d in dirs:
-        if d in seen:
-            continue
-        seen.add(d)
-        for fname in filenames:
-            cand = d / fname
-            if not cand.is_file():
+def load_helper(name, script_file=None, *, module_name=None, extra_dirs=()):
+    """Load from explicit trusted directories before installed locations, even under -I."""
+    if Path(name).name != name:
+        raise ValueError(f"invalid helper name: {name}")
+    dirs = ([Path(script_file).resolve().parent] if script_file is not None else []) + list(map(Path, extra_dirs))
+    dirs.append(Path(LIB_DIR))
+    if not name.endswith(".py"):
+        dirs.append(Path(BIN_DIR))
+    filenames = [name] if name.endswith(".py") else [f"{name}.py", name]
+    for directory in dirs:
+        for filename in filenames:
+            path = (directory / filename).resolve()
+            if not path.is_file():
                 continue
-            if cand.suffix == ".py":
-                spec = importlib.util.spec_from_file_location(mod_name, str(cand))
-            else:
-                loader = importlib.machinery.SourceFileLoader(mod_name, str(cand))
-                spec = importlib.util.spec_from_loader(mod_name, loader)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            stem = module_name or Path(name).stem.replace("-", "_")
+            cached = sys.modules.get(stem)
+            if getattr(cached, "__file__", None) and Path(cached.__file__).resolve() == path:
+                return cached
+            # Distinct origins can coexist. A stable name lets dataclasses and
+            # other code that looks itself up work during and after execution.
+            key = f"{stem}_{hashlib.sha256(os.fsencode(path)).hexdigest()}"
+            if key in sys.modules:
+                return sys.modules[key]
+            loader = importlib.machinery.SourceFileLoader(key, str(path))
+            spec = importlib.util.spec_from_loader(key, loader)
+            module = sys.modules[key] = importlib.util.module_from_spec(spec)
+            try:
+                loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(key, None)
+                raise
             return module
     raise RuntimeError(f"required {name} is not installed")
 
 
-def env_path(var: str, default: Union[str, os.PathLike[str]]) -> Path:
-    """Return Path from non-empty environment override var, else Path(default)."""
-    val = os.environ.get(var, "").strip()
+def env_path(var: str, default: Union[str, os.PathLike[str]], *, must_be_abs=False,
+             err_cls=ValueError, strip=True) -> Path:
+    """Resolve an environment path; strict callers reject explicit empty or relative overrides."""
+    val = os.environ.get(var, os.fspath(default) if must_be_abs else "")
+    if strip:
+        val = val.strip()
+    if must_be_abs and not os.path.isabs(val):
+        raise err_cls(_("{name} must be an absolute path: {value!r}").format(name=var, value=val))
     return Path(val) if val else Path(default)
 
 
@@ -147,17 +138,18 @@ def machines_dir(root: Union[str, os.PathLike[str]] = "/") -> Path:
 
 
 def read_rc_layered(
-    key: str,
+    key: str | None = None,
     *,
     root: Union[str, os.PathLike[str]] = "/",
     rc: Optional[Union[str, os.PathLike[str]]] = None,
     mdir: Optional[Union[str, os.PathLike[str]]] = None,
-) -> str:
-    """Read key from rc.conf layered over the active machine profile."""
+) -> str | dict[str, str]:
+    """Read a key (empty if absent), or the whole layered rc.conf when key is None."""
     import locachy_config
     rc_p = Path(rc) if rc is not None else Path(root) / "etc/locachy/rc.conf"
     m_p = Path(mdir) if mdir is not None else machines_dir(root)
-    return locachy_config.read_rc(rc_p, machine_dir=m_p).get(key, "")
+    values = locachy_config.read_rc(rc_p, machine_dir=m_p)
+    return values if key is None else values.get(key, "")
 
 
 def write_rc_key(
@@ -262,6 +254,138 @@ def run_cmd(cmd: Iterable[Any], *, check: bool = True, **kwargs):
     return subprocess.run(argv, check=check, **kwargs)
 
 
+class OutputLimitExceeded(subprocess.SubprocessError):
+    def __init__(self, limit):
+        self.limit = limit
+        super().__init__(_("command output exceeded {limit} bytes").format(limit=limit))
+
+
+def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_limit=8192, max_output=None,
+                    deadline=None, timeout=None, merge=False, env=None, cwd=None, pass_fds=(), check=True, text=False):
+    """Run quietly with bounded stderr and optional stdout byte limit.
+
+    None/PIPE captures stdout; a descriptor/file redirects it (with the limit
+    still enforced), and a callback consumes bytes. DEVNULL discards. `text`
+    decodes captured streams as UTF-8. `deadline` is absolute monotonic time;
+    `timeout` is relative seconds. `input` and `input_data` are aliases.
+    """
+    argv = [str(arg) for arg in argv]
+    if input is not None:
+        if input_data is not None:
+            raise ValueError(_("specify only one command input"))
+        input_data = input
+    if timeout is not None:
+        if deadline is not None:
+            raise ValueError(_("specify only one command timeout"))
+        deadline = time.monotonic() + timeout
+    if stderr_limit < 0 or (max_output is not None and max_output < 0):
+        raise ValueError(_("negative command output limit"))
+    if isinstance(input_data, str):
+        input_data = input_data.encode("utf-8")
+    pending = memoryview(input_data if input_data is not None else b"")
+    out, err, total = bytearray(), bytearray(), 0
+    capture = stdout in (None, subprocess.PIPE)
+
+    def remaining():
+        if deadline is None:
+            return None
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(argv, 0)
+        return seconds
+
+    remaining()
+    with selectors.DefaultSelector() as sel, subprocess.Popen(
+        argv, stdin=subprocess.PIPE if pending else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
+        env=env, cwd=cwd, pass_fds=pass_fds, start_new_session=True,
+    ) as proc:
+        try:
+            for stream, event in ((proc.stdout, selectors.EVENT_READ), (proc.stderr, selectors.EVENT_READ),
+                                  (proc.stdin, selectors.EVENT_WRITE)):
+                if stream is not None:
+                    os.set_blocking(stream.fileno(), False)
+                    sel.register(stream, event)
+            while sel.get_map():
+                for key, event in sel.select(remaining()):
+                    stream = key.fileobj
+                    if event == selectors.EVENT_WRITE:
+                        try:
+                            pending = pending[os.write(key.fd, pending[:65536]):]
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            pass  # The command stopped reading input.
+                        else:
+                            if pending:
+                                continue
+                    else:
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if chunk:
+                            if stream is proc.stderr:
+                                err.extend(chunk[:stderr_limit - len(err)])
+                            else:
+                                total += len(chunk)
+                                if max_output is not None and total > max_output:
+                                    raise OutputLimitExceeded(max_output)
+                                if capture:
+                                    out.extend(chunk)
+                                elif callable(stdout):
+                                    stdout(chunk)
+                                elif stdout != subprocess.DEVNULL:
+                                    if isinstance(stdout, int):
+                                        write_all(stdout, chunk)
+                                    elif stdout.write(chunk) != len(chunk):
+                                        raise OSError(_("short command output write"))
+                            continue
+                    sel.unregister(stream)
+                    stream.close()
+            status = proc.wait(timeout=remaining())
+        except BaseException:
+            # A wrapper's child can keep the pipes open after the wrapper exits.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+
+    def result_data(buf):
+        return buf.decode("utf-8", errors="replace") if text else bytes(buf)
+
+    result = subprocess.CompletedProcess(argv, status, result_data(out) if capture else None,
+                                         None if merge else result_data(err))
+    if check:
+        result.check_returncode()
+    return result
+
+
+def command_detail(result) -> str:
+    """A diagnostic from a completed command or CalledProcessError; never prints."""
+    for value in (result.stderr, result.stdout):
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        if value and value.strip():
+            return value.strip()
+    return _("exit {status}").format(status=result.returncode)
+
+
+def capture_tool(cmd, *, input_bytes=None, check=True, timeout=300, err_cls=RuntimeError):
+    """Run a system tool under LC_ALL=C, reporting the command on failure."""
+    argv = [str(arg) for arg in cmd]
+    try:
+        return capture_command(argv, input=input_bytes, env=dict(os.environ, LC_ALL="C"),
+                               timeout=timeout, check=check)
+    except FileNotFoundError as exc:
+        raise err_cls(_("required tool not found: {tool}").format(tool=argv[0])) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise err_cls(_("command timed out ({timeout}s): {cmd}").format(timeout=timeout, cmd=" ".join(argv))) from exc
+    except subprocess.CalledProcessError as exc:
+        raise err_cls(f"{' '.join(argv)}: {command_detail(exc)}") from exc
+
+
 def run_domain_cmd(cmd: Iterable[Any], *, check: bool = True, **kwargs):
     """Run cmd, forwarding any inherited package-domain lock fds."""
     import locachy_transaction
@@ -277,13 +401,109 @@ def run_boot_rebuild(boot_cmd: str) -> None:
         run_domain_cmd([boot_cmd])
 
 
-def sync_directory(path: Union[str, os.PathLike[str]]) -> None:
-    """fsync a directory descriptor."""
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+def sync_directory(path: Union[str, os.PathLike[str], int], *, nofollow=False, ignore_errno=()) -> None:
+    """fsync a directory, or borrow an already-open directory descriptor."""
     try:
-        os.fsync(fd)
-    finally:
+        if isinstance(path, int):
+            os.fsync(path)
+            return
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        fd = os.open(path, flags | (os.O_NOFOLLOW if nofollow else 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno not in ignore_errno:
+            raise
+
+
+@dataclass(frozen=True)
+class LockSpec:
+    mode: int = 0o600
+    owners: frozenset[int] | None = None
+    shared: bool = False
+    create: bool = True
+    writable: bool = True
+    single_link: bool = True
+    forbidden_mode: int = 0
+
+
+class LockedFD:
+    """Own a locked open file description without unlocking other references."""
+
+    def __init__(self, fd, info):
+        self.fd = fd
+        self.stat = info
+
+    def detach(self) -> int:
+        if self.fd < 0:
+            raise ValueError(_("lock descriptor is closed"))
+        fd, self.fd = self.fd, -1
+        return fd
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.detach())
+
+    def unlock(self):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def flock_wait(fd: int, *, shared: bool = False, deadline: float | None = None):
+    """Lock an already open descriptor. An expired deadline still tries once."""
+    op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    if deadline is None:
+        fcntl.flock(fd, op)
+        return
+    while True:
+        try:
+            fcntl.flock(fd, op | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(remaining, 0.05))
+            if time.monotonic() >= deadline:
+                raise
+
+
+def flock_at(dirfd: int | None, name, spec: LockSpec, *, deadline: float | None = None) -> LockedFD:
+    """Lock a stable regular file; mode is the creation mode, not chmod policy."""
+    leaf = os.fsdecode(name)
+    if dirfd is not None and (leaf in ("", ".", "..") or "/" in leaf):
+        raise ValueError(_("not a file name: {name!r}").format(name=name))
+    flags = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    flags |= os.O_RDWR if spec.writable else os.O_RDONLY
+    if spec.create:
+        flags |= os.O_CREAT
+    fd = os.open(name, flags, spec.mode, dir_fd=dirfd)
+    try:
+        for locked in (False, True):
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or (spec.single_link and info.st_nlink != 1)
+                    or (spec.owners is not None and info.st_uid not in spec.owners)
+                    or info.st_mode & spec.forbidden_mode):
+                raise OSError(errno.EINVAL, _("unsafe lock file"), name)
+            if not locked:
+                flock_wait(fd, shared=spec.shared, deadline=deadline)
+        try:
+            current = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise OSError(errno.ESTALE, _("lock file changed while acquiring it"), name) from exc
+        if not os.path.samestat(info, current):
+            raise OSError(errno.ESTALE, _("lock file changed while acquiring it"), name)
+        return LockedFD(fd, info)
+    except BaseException:
         os.close(fd)
+        raise
 
 
 @contextmanager
@@ -295,13 +515,87 @@ def simple_flock(path: Union[str, os.PathLike[str]], *, check_reg: bool = False)
     try:
         if check_reg and not stat.S_ISREG(os.fstat(fd).st_mode):
             raise RuntimeError(f"lock is not a regular file: {p}")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flock_wait(fd)
         yield fd
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+_CGROUP_GONE = (errno.ENOENT, errno.ENODEV)
+
+
+def _read_cgroup_events(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    values = {}
+    for line in os.read(fd, 4096).decode("ascii").splitlines():
+        name, value = line.split()
+        if name in values:
+            raise ValueError(_("duplicate cgroup event field: {name}").format(name=name))
+        values[name] = int(value)
+    if values.get("populated") not in (0, 1):
+        raise ValueError(_("cgroup.events has no valid populated state"))
+    return values
+
+
+def cgroup_events(path, *, missing="error", _deadline=None) -> dict[str, int] | None:
+    """Read a cgroup's state, or None if it vanished and missing='gone'."""
+    if missing not in ("gone", "error"):
+        raise ValueError(_("invalid cgroup missing policy: {policy}").format(policy=missing))
+    try:
+        fd = os.open(Path(path) / "cgroup.events", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(_("cgroup.events is not a regular file"))
+            if _deadline is None:
+                return _read_cgroup_events(fd)
+            poller = select.poll()
+            poller.register(fd, select.POLLPRI)
+            while True:
+                values = _read_cgroup_events(fd)
+                left = _deadline - time.monotonic()
+                if not values["populated"] or left <= 0:
+                    return values
+                # A kernfs change wakes POLLPRI (and can also set POLLERR).
+                # Regular fixture files do not produce this event.
+                poller.poll(min(int(left * 1000) + 1, 2_147_483_647))
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if missing == "gone" and exc.errno in _CGROUP_GONE:
+            return None
+        raise
+
+
+def cgroup_wait_empty(path, *, deadline: float, missing="error") -> bool:
+    """Wait for populated 0 (or permitted removal) until a monotonic deadline."""
+    events = cgroup_events(path, missing=missing, _deadline=deadline)
+    return events is None or events["populated"] == 0
+
+
+def subtrees_active(root, *, prefix=(), missing="error", fixture_active=None) -> bool:
+    """Check matching direct children; populated includes all their descendants.
+
+    Only a caller that has identified a non-kernfs fixture may supply a procs
+    fallback. The fallback is never consulted on permission or parse errors.
+    """
+    if missing not in ("gone", "error"):
+        raise ValueError(_("invalid cgroup missing policy: {policy}").format(policy=missing))
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if ((prefix and not entry.name.startswith(prefix)) or not entry.is_dir(follow_symlinks=False)):
+                    continue
+                group = Path(entry.path)
+                events = cgroup_events(group, missing="gone" if fixture_active else missing)
+                if (events is not None and events["populated"]) or (fixture_active and fixture_active(group)):
+                    return True
+    except OSError as exc:
+        if missing != "gone" or exc.errno not in _CGROUP_GONE:
+            raise
+    return False
 
 
 def write_sysfs_attr(path: Union[str, os.PathLike[str]], text: str, *, encoding: str = "utf-8") -> None:
@@ -368,6 +662,159 @@ def valid_branch_name(name: str) -> bool:
                 and "//" not in name and not name.endswith(("/", ".", ".lock")))
 
 
+def unescape_mount_path(raw: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def mountinfo_entries(path=None, *, strict=True, env_var=None, err_cls=OSError) -> list[dict[str, Any]]:
+    """Parse proc mountinfo; explicit paths take precedence over an optional fixture variable."""
+    if path is None:
+        path = os.environ.get(env_var, "/proc/self/mountinfo") if env_var else "/proc/self/mountinfo"
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        if strict:
+            raise err_cls(_("cannot read mountinfo {path}: {error}").format(path=path, error=exc)) from exc
+        return []
+    entries = []
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        fields, fs = left.split(), right.split()
+        if sep and len(fields) >= 5 and len(fs) >= 2:
+            entries.append(dict(mount_id=fields[0], parent_id=fields[1], majmin=fields[2],
+                                root=unescape_mount_path(fields[3]), mountpoint=unescape_mount_path(fields[4]),
+                                mount_opts=fields[5] if len(fields) > 5 else "", opt_fields=fields[6:],
+                                fstype=fs[0], source=unescape_mount_path(fs[1]),
+                                super_opts=fs[2] if len(fs) > 2 else ""))
+    return entries
+
+
+def mountinfo_for(path, *, exact=False, mountinfo=None, strict=True, resolve=True,
+                  env_var=None, err_cls=OSError) -> dict[str, Any] | None:
+    """Find an exact or deepest containing mount; resolve=False avoids following symlinks."""
+    target = os.path.realpath(path) if resolve and not exact else os.path.normpath(path)
+    found, best = None, 0
+    for entry in mountinfo_entries(mountinfo, strict=strict, env_var=env_var, err_cls=err_cls):
+        mp = os.path.normpath(entry["mountpoint"])
+        if len(mp) >= best and (mp == target or (not exact and target.startswith(mp.rstrip("/") + "/"))):
+            found, best = entry, len(mp)
+    return found
+
+
+def lsblk_devices(columns, *devices, options=("--bytes", "--paths"), fixture=None, output=None) -> list[dict[str, Any]]:
+    """Get the lsblk tree for the given columns/options, or load a JSON fixture.
+
+    output(argv) can supply a caller's existing command/error policy.
+    """
+    if fixture:
+        data = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return list(data)
+    else:
+        args = ["lsblk", "--json", *options, "--output", columns, *map(str, devices)]
+        result = (capture_command(args, text=True, timeout=30, env=dict(os.environ, LC_ALL="C")).stdout
+                  if output is None else output(args))
+        data = json.loads(result)
+    return list(data.get("blockdevices") or [])
+
+
+def probe_blkid(path, *, tag=None, direct=True, output=None):
+    """Read a blkid property (str), or all exported properties (dict).
+
+    direct bypasses the blkid cache. The output callback receives argv and
+    returns text (empty for no match); the default uses blkid's exit status.
+    """
+    args = ["blkid", *(["-p"] if direct else [])]
+    args += ["-s", tag, "-o", "value"] if tag is not None and direct else (
+        ["-o", "value", "-s", tag] if tag is not None else ["-o", "export"])
+    args.append(str(path))
+    if output is None:
+        result = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
+        raw = result.stdout if result.returncode == 0 else ""
+    else:
+        raw = output(args)
+    if tag is not None:
+        return raw.strip()
+    return {key.strip(): value.strip() for key, sep, value in
+            (line.partition("=") for line in raw.splitlines()) if sep}
+
+
+def walk_blockdevices(tree, *, infer_top=False):
+    """Yield (node, path, top disk, parent path) in lsblk tree order."""
+    pending = [(node, "", "") for node in reversed(tree)]
+    while pending:
+        node, top_disk, parent = pending.pop()
+        path = str(node.get("path") or node.get("name") or "")
+        if node.get("type") == "disk" or (infer_top and not top_disk):
+            top_disk = path
+        yield node, path, top_disk, parent
+        pending.extend((child, top_disk, path) for child in reversed(node.get("children") or []))
+
+
+def flatten_blockdevices(tree):
+    """Flatten lsblk nodes, annotating their disk, parent and mountpoints."""
+    flat = []
+    for node, path, disk, parent in walk_blockdevices(tree, infer_top=True):
+        item = dict(node, path=path, _top_disk=disk, _parent_path=parent)
+        item.pop("children", None)
+        mps = item.get("mountpoints")
+        item["mountpoints"] = [mp for mp in (mps if mps is not None else [item.get("mountpoint")]) if mp]
+        flat.append(item)
+    return flat
+
+
+def probe_sfdisk_parts(path, *, output=None):
+    """Read GPT partition UUIDs and names directly from the disk before udev."""
+    if not path or not os.path.exists(path):
+        return {}
+    args = ["sfdisk", "--json", str(path)]
+    if output is None:
+        result = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
+        raw = result.stdout if result.returncode == 0 else ""
+    else:
+        raw = output(args)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    parts = (data.get("partitiontable") or {}).get("partitions") or []
+    return {str(p["node"]): {"partuuid": str(p.get("uuid") or ""), "partlabel": str(p.get("name") or "")}
+            for p in parts if p.get("node")}
+
+
+def enrich_blockdevices(tree, *, blkid=probe_blkid, sfdisk=probe_sfdisk_parts, sys_block="/sys/class/block"):
+    """Fill metadata missing from lsblk before udev, without replacing populated fields."""
+    cache = {}
+    for node, path, disk, _parent in walk_blockdevices(tree):
+        if not path.startswith("/dev/"):
+            continue
+        kind = node.get("type")
+        if (kind == "part" and any(not node.get(key) for key in ("uuid", "partuuid", "fstype"))
+                or kind in ("disk", "crypt") and not node.get("children") and not (node.get("uuid") or node.get("fstype"))):
+            props = blkid(path)
+            for key, prop in (("uuid", "UUID"), ("fstype", "TYPE"), ("label", "LABEL"),
+                              ("partuuid", "PART_ENTRY_UUID"), ("partlabel", "PART_ENTRY_NAME")):
+                if not node.get(key) and props.get(prop):
+                    node[key] = props[prop]
+        if kind != "part":
+            continue
+        if disk and (not node.get("partuuid") or not node.get("partlabel")):
+            if disk not in cache:
+                cache[disk] = sfdisk(disk)
+            props = cache[disk].get(path) or {}
+            for key in ("partuuid", "partlabel"):
+                if not node.get(key) and props.get(key):
+                    node[key] = props[key]
+        if not node.get("partlabel"):
+            kname = str(node.get("kname") or os.path.basename(path))
+            for line in read_text_or(Path(sys_block) / kname / "uevent").splitlines():
+                if line.startswith("PARTNAME="):
+                    if label := line.split("=", 1)[1].strip():
+                        node["partlabel"] = label
+                    break
+    return tree
+
+
 def partition_path(disk: str, number: int = 1) -> str:
     """Partition node of disk's partition number (/dev/sda1, /dev/nvme0n1p1, /dev/mmcblk0p1)."""
     return f"{disk}{'p' if re.search(r'[0-9]$', disk) else ''}{number}"
@@ -398,6 +845,39 @@ def format_bytes(num: int) -> str:
             return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
         val /= 1024.0
     return f"{int(num)} B"
+
+
+def add_subcommands(subparsers, specs):
+    """Register {name: spec}, returning parsers by name.
+
+    A spec accepts argparse parser keywords (including aliases), args as
+    (flag, ..., {argument keywords}) tuples (the dict is optional), func,
+    defaults, and json=True for --json. Subcommands is a nested spec mapping;
+    subparser_options overrides its dest (NAME_cmd) and required (True).
+    """
+    parsers = {}
+    for name, spec in specs.items():
+        options = dict(spec)
+        arguments = options.pop("args", ())
+        children = options.pop("subcommands", None)
+        sub_options = options.pop("subparser_options", {})
+        json_flag = options.pop("json", False)
+        func = options.pop("func", None)
+        defaults = dict(options.pop("defaults", {}))
+        parser = parsers[name] = subparsers.add_parser(name, **options)
+        if json_flag:
+            parser.add_argument("--json", action="store_true")
+        for arg in arguments:
+            if isinstance(arg[-1], dict):
+                parser.add_argument(*arg[:-1], **arg[-1])
+            else:
+                parser.add_argument(*arg)
+        if func is not None:
+            defaults["func"] = func
+        parser.set_defaults(**defaults)
+        if children is not None:
+            add_subcommands(parser.add_subparsers(**{"dest": f"{name}_cmd", "required": True, **sub_options}), children)
+    return parsers
 
 
 def run_cli(prog: str, func: Callable[..., int], args: Any, *,

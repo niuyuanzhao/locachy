@@ -293,8 +293,9 @@ static void test_protocol(void)
 
 static void test_utf8_editing(void)
 {
-    struct query_edit q;
-    memset(&q, 0, sizeof q);
+    char text[SEARCH_QUERY_BUF] = "";
+    struct ui_edit q;
+    ui_edit_init(&q, &query_spec, text, sizeof text, NULL);
 
     /* Type ASCII + CJK ("hi中文!"). */
     CHECK(query_edit_key(&q, 'h', 0, ACT_NONE) == 2);
@@ -303,7 +304,7 @@ static void test_utf8_editing(void)
     CHECK(query_edit_key(&q, K_TEXT, 0, ACT_NONE) == 2);
     CHECK(query_edit_key(&q, '!', 0, ACT_NONE) == 2);
     CHECK(strcmp(q.text, "hi\xe4\xb8\xad\xe6\x96\x87!") == 0);
-    CHECK(q.pos == strlen(q.text));
+    CHECK(q.caret == strlen(q.text));
 
     /* Move left over '!' and '文' (3 bytes), insert 'A'. */
     CHECK(query_edit_key(&q, K_LEFT, 0, ACT_NONE) == 1);
@@ -321,7 +322,7 @@ static void test_utf8_editing(void)
     CHECK(strcmp(q.text, "hi!") == 0);
 
     /* Home / End / Ctrl+U / Ctrl+K / Ctrl+W. */
-    query_insert(&q, " foo/bar", 8);
+    CHECK(ui_edit_replace(&q, " foo/bar"));
     CHECK(strcmp(q.text, "hi foo/bar!") == 0);
     CHECK(query_edit_key(&q, K_EOL, 0, ACT_NONE) == 1);
     CHECK(query_edit_key(&q, 'w' & 0x1F, KEYS_CTRL, key_action('w' & 0x1F, KEYS_CTRL)) == 2);
@@ -338,13 +339,13 @@ static void test_utf8_editing(void)
     CHECK(strcmp(q.text, "pasted \xe6\x96\x87\xe6\xa1\xa3line2") == 0);
 
     CHECK(query_edit_key(&q, 'a' & 0x1F, KEYS_CTRL, key_action('a' & 0x1F, KEYS_CTRL)) == 1);
-    CHECK(q.sel_all == 1);
+    CHECK(q.anchor == 0 && q.caret == strlen(q.text));
     g_clip[0] = '\0';
     CHECK(query_edit_key(&q, 'c' & 0x1F, KEYS_CTRL, key_action('c' & 0x1F, KEYS_CTRL)) == 1);
     CHECK(strcmp(g_clip, "pasted \xe6\x96\x87\xe6\xa1\xa3line2") == 0);
 
     CHECK(query_edit_key(&q, 'z', 0, ACT_NONE) == 2);
-    CHECK(strcmp(q.text, "z") == 0 && q.sel_all == 0);
+    CHECK(strcmp(q.text, "z") == 0 && q.anchor == q.caret);
 
     printf("PASS UTF-8/CJK editing and clipboard actions\n");
 }
@@ -357,7 +358,9 @@ static void test_app_matching(void)
     snprintf(cdir, sizeof cdir, "%s/containers", g_tmpdir);
     CHECK(mkdir(cdir, 0700) == 0);
 
-    char p1[192], p2[192], p3[192];
+    char p1[192], p2[192], p3[192], phantom[192];
+    snprintf(phantom, sizeof phantom, "%s/phantom.conf", cdir);
+    CHECK(mkdir(phantom, 0700) == 0);
     snprintf(p1, sizeof p1, "%s/firefox.conf", cdir);
     snprintf(p2, sizeof p2, "%s/code-oss.conf", cdir);
     snprintf(p3, sizeof p3, "%s/window-ignored.conf", cdir);
@@ -376,6 +379,7 @@ static void test_app_matching(void)
         if (strcmp(st.apps[i].id, "settings") == 0 && st.apps[i].kind == APP_BUILTIN) found_settings = 1;
         if (strcmp(st.apps[i].id, "customtool") == 0 && st.apps[i].kind == APP_BUILTIN) found_custom = 1;
         if (strcmp(st.apps[i].id, "window-ignored") == 0) found_window = 1;
+        CHECK(strcmp(st.apps[i].id, "phantom") != 0);
     }
     CHECK(found_firefox);
     CHECK(found_settings);
@@ -383,7 +387,7 @@ static void test_app_matching(void)
     CHECK(!found_window);
 
     /* Case-insensitive substring match for "FIRE". */
-    snprintf(st.q.text, sizeof st.q.text, "FIRE");
+    snprintf(st.q.text, st.q.size, "FIRE");
     st.tab = TAB_APPS;
     rebuild_view(&st);
     CHECK(st.view_count == 1);
@@ -391,13 +395,13 @@ static void test_app_matching(void)
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "firefox") == 0);
 
     /* Keyword match ("pdf" -> View). */
-    snprintf(st.q.text, sizeof st.q.text, "pdf");
+    snprintf(st.q.text, st.q.size, "pdf");
     rebuild_view(&st);
     CHECK(st.view_count >= 1);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "view") == 0);
 
     /* Exact match ranks above substring match ("set" -> Settings). */
-    snprintf(st.q.text, sizeof st.q.text, "Settings");
+    snprintf(st.q.text, st.q.size, "Settings");
     rebuild_view(&st);
     CHECK(st.view_count >= 1);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "settings") == 0);
@@ -406,6 +410,7 @@ static void test_app_matching(void)
     unlink(p1);
     unlink(p2);
     unlink(p3);
+    CHECK(rmdir(phantom) == 0);
     rmdir(cdir);
 
     printf("PASS app catalog scan and case-insensitive ranking\n");
@@ -443,7 +448,7 @@ static void test_deduplication(void)
     CHECK(strcmp(st.daemon_hits[0].snippet, "Total budget is $500") == 0);
 
     /* View filtering check across All / Files / Content tabs. */
-    snprintf(st.q.text, sizeof st.q.text, "budget");
+    snprintf(st.q.text, st.q.size, "budget");
     st.tab = TAB_ALL;
     rebuild_view(&st);
     CHECK(st.view_count == 2);
@@ -546,13 +551,13 @@ static void *mock_server_thread(void *arg)
 
 static void pump_socket_until(struct search_state *st, int (*done_fn)(const struct search_state *), int max_ms)
 {
-    int64_t deadline = search_now_ms() + max_ms;
-    while (!done_fn(st) && search_now_ms() < deadline) {
+    int64_t deadline = base_monotonic_ms() + max_ms;
+    while (!done_fn(st) && base_monotonic_ms() < deadline) {
         if (st->sock_fd < 0) {
             usleep(5000);
             continue;
         }
-        short ev = POLLIN | ((st->sock_connecting || st->out_off < st->out_len) ? POLLOUT : 0);
+        short ev = POLLIN | ((st->out_off < st->out_len) ? POLLOUT : 0);
         struct pollfd p = { .fd = st->sock_fd, .events = ev };
         int r = poll(&p, 1, 20);
         if (r > 0) {
@@ -604,8 +609,8 @@ static void test_live_socket_streaming(void)
     snprintf(st.home_dir, sizeof st.home_dir, "/home/u");
 
     /* 1. Stream Layer 1 first, verify immediate visibility before Layer 2 arrives. */
-    snprintf(st.q.text, sizeof st.q.text, "report");
-    st.q.pos = strlen(st.q.text);
+    snprintf(st.q.text, st.q.size, "report");
+    st.q.caret = strlen(st.q.text);
     schedule_query(&st, 1);
 
     pump_socket_until(&st, done_has_layer1, 1000);
@@ -632,21 +637,21 @@ static void test_live_socket_streaming(void)
     CHECK(saw_summary == 1);
 
     /* Render frame with live results to exercise drawing + compact path logic. */
-    draw_search(&st);
+    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
     CHECK(g_flush_count > 0);
     CHECK(strcmp(g_last_bar, "search") == 0);
 
     /* 2. Stale-generation cancellation: send "slow", get first partial hit,
      * then immediately type "fast" and confirm stale hits are discarded. */
-    snprintf(st.q.text, sizeof st.q.text, "slow");
-    st.q.pos = 4;
+    snprintf(st.q.text, st.q.size, "slow");
+    st.q.caret = 4;
     schedule_query(&st, 1);
     pump_socket_until(&st, done_has_any_hit, 1000);
     CHECK(st.daemon_count == 1 && strcmp(st.daemon_hits[0].name, "stale-slow.txt") == 0);
 
     /* Supersede with "fast" while "slow" is still in flight on the server. */
-    snprintf(st.q.text, sizeof st.q.text, "fast");
-    st.q.pos = 4;
+    snprintf(st.q.text, st.q.size, "fast");
+    st.q.caret = 4;
     schedule_query(&st, 1);
     pump_socket_until(&st, done_query_finished, 1000);
 
@@ -668,13 +673,13 @@ static void test_live_socket_streaming(void)
     setenv("LOCACHY_SEARCH_SOCK", missing_sock, 1);
 
     search_state_init(&st, "/nonexistent-dir-search-ui-test");
-    snprintf(st.q.text, sizeof st.q.text, "set");
+    snprintf(st.q.text, st.q.size, "set");
     schedule_query(&st, 1);
     CHECK(st.daemon_down == 1);
     CHECK(st.view_count >= 1);
     CHECK(st.view[0].source == RES_APP);
     CHECK(strcmp(st.apps[st.view[0].app_idx].id, "settings") == 0);
-    draw_search(&st);
+    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
     search_state_free(&st);
 
     unsetenv("LOCACHY_SEARCH_SOCK");
@@ -750,8 +755,8 @@ static void test_interaction_and_keys(void)
     /* Verify Ctrl+O opens parent folder of selected file result via open_in_home. */
     st.quit = 0;
     st.q.text[0] = '\0';
-    st.q.pos = 0;
-    snprintf(st.q.text, sizeof st.q.text, "doc");
+    st.q.caret = 0;
+    snprintf(st.q.text, st.q.size, "doc");
     struct search_result fh;
     CHECK(search_parse_line("R 1 doc\t/home/u/Work/spec.pdf\tspec.pdf\t", &fh, NULL) == PROTO_HIT);
     daemon_hits_clear(&st);
@@ -783,7 +788,7 @@ static void test_interaction_and_keys(void)
     st.tab = TAB_ALL;
     st.q.text[0] = '\0';
     rebuild_view(&st);
-    draw_search(&st);
+    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
     CHECK(st.card_x > 0 && st.card_y > 1 && st.card_w == 86);
 
     /* Click on [Apps] tab inside the centered card (tab_row = card_y + 2, after "[All] "). */
@@ -817,16 +822,19 @@ static void test_interaction_and_keys(void)
     /* On Wayland, the floating layer surface is already centered; card fills window area. */
     setenv("LOCACHY_BACKEND", "wayland", 1);
     st.quit = 0;
-    draw_search(&st);
+    ui_app_draw(&(struct ui_app){ .custom_frame = 1, .on_frame = draw_search, .arg = &st });
     CHECK(st.card_x == 0 && st.card_y == 1 && st.card_w == g_cols && st.card_h == g_rows - 1);
     unsetenv("LOCACHY_BACKEND");
 
     /* LOCACHY_REQUEST_FD "close\n" toggles floating search closed cleanly. */
     int rpipe[2];
-    CHECK(pipe(rpipe) == 0);
+    CHECK(pipe2(rpipe, O_NONBLOCK) == 0);
     st.req_fd = rpipe[0];
     st.quit = 0;
-    CHECK(write(rpipe[1], "close\n", 6) == 6);
+    CHECK(write(rpipe[1], "disclose\nclo", 12) == 12);
+    req_read_in(&st);
+    CHECK(!st.quit);
+    CHECK(write(rpipe[1], "se\n", 3) == 3);
     req_read_in(&st);
     CHECK(st.quit == 1);
     close(rpipe[1]);

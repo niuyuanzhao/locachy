@@ -25,16 +25,6 @@
 #define CONFIG_CONTAINER_DIR "/etc/locachy/containers"
 #endif
 
-static int valid_key_name(const char *s)
-{
-    if (!s || !s[0]) return 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-              (*p >= '0' && *p <= '9') || *p == '_')) return 0;
-    }
-    return 1;
-}
-
 static void usage(void)
 {
     fprintf(stderr, "usage: locachy-config rc (set NAME VALUE | unset NAME) ...\n"
@@ -83,7 +73,7 @@ static int get(int argc, char **argv)
         return 2;
     }
     for (int i = 0; i < w.count; i++) {
-        if (!valid_key_name(w.names[i])) {
+        if (!conf_valid_key(w.names[i])) {
             fprintf(stderr, "locachy-config: invalid name: %s\n", w.names[i]);
             return 2;
         }
@@ -147,7 +137,7 @@ static int apply(const char *path, int argc, char **argv)
         i++;
     }
     for (int i = 0; i < count; i++) {
-        if (!valid_key_name(changes[i].name)) {
+        if (!conf_valid_key(changes[i].name)) {
             free(changes);
             errno = EINVAL;
             return -1;

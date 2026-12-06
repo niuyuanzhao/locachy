@@ -26,23 +26,31 @@ static void request(int pair[2], const char *args, const char *reply_start, cons
     }
 }
 
+static void write_rc(const char *text)
+{
+    FILE *f = fopen(RC_CONF, "w");
+    assert(f && fputs(text, f) >= 0 && fclose(f) == 0);
+}
+
 static void idle_power_policy(void)
 {
-    struct idle_rc rc = { .minutes = 10, .auto_lock = 1, .blank_after = 5 };
-    assert(rc.auto_blank == 0 && rc.blank_after == 5); /* opt-in, safe default */
-    idle_rc_setting("auto_blank", "1", &rc);
-    assert(rc.auto_blank == 1);
-    idle_rc_setting("blank_after", "1", &rc);
-    assert(rc.blank_after == 1);
-    idle_rc_setting("blank_after", "60", &rc);
-    assert(rc.blank_after == 60);
+    struct rc_idle_policy rc;
+    write_rc("");
+    assert(rc_idle_policy_read(&rc) == 0 && rc.auto_blank == 0 && rc.blank_minutes == 5); /* opt-in, safe default */
+    write_rc("auto_blank=\"1\"\nblank_after=\"1\"\n");
+    assert(rc_idle_policy_read(&rc) == 0 && rc.auto_blank == 1 && rc.blank_minutes == 1);
+    write_rc("auto_blank=\"1\"\nblank_after=\"60\"\n");
+    assert(rc_idle_policy_read(&rc) == 0 && rc.blank_minutes == 60);
     static const char *const invalid[] = { "0", "61", "-1", "5x", "" };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++) {
-        idle_rc_setting("blank_after", invalid[i], &rc);
-        assert(rc.blank_after == 5);
+        char line[64];
+        snprintf(line, sizeof line, "auto_blank=\"1\"\nblank_after=\"%s\"\n", invalid[i]);
+        write_rc(line);
+        assert(rc_idle_policy_read(&rc) == 0 && rc.blank_minutes == 5);
     }
-    idle_rc_setting("auto_blank", "0", &rc);
-    assert(rc.auto_blank == 0);
+    write_rc("auto_blank=\"0\"\n");
+    assert(rc_idle_policy_read(&rc) == 0 && rc.auto_blank == 0);
+    write_rc("");
 
     struct power_output output = { 0 };
     power_mode(&output, NULL, ZWLR_OUTPUT_POWER_V1_MODE_OFF);
@@ -91,6 +99,7 @@ int main(void)
     open_request("window-view-1", 0, reply, sizeof reply);
     assert(strncmp(reply, "error malformed", 15) == 0);
     request(pair, "view /home/u/a b.pdf", "ok", "window\0view\0/home/u/a b.pdf", 27);
+    request(pair, "extdisplay", "error malformed", NULL, 0);
     request(pair, "", "error malformed", NULL, 0);
     request(pair, " network", "error malformed", NULL, 0);
     char long_program[80];

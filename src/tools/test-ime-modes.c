@@ -4,9 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 #include "base.h"
-#undef RC_CONF
-#define RC_CONF "/nonexistent/rc.conf" /* never found: the width keys are read each time */
+#define rc_get fixture_rc_get
+static int fixture_rc_get(const char *key, char *out, size_t size);
 #include "../base/ime.c"
+#undef rc_get
 
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 int keys_modifiers(void) { return 0; }
@@ -17,8 +18,15 @@ static const char *width_keys_rc; /* key_ime_width_cn; NULL: not in rc.conf */
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     fn("ime_chinese", enabled ? "1" : "0", arg);
-    if (width_keys_rc) fn("key_ime_width_cn", width_keys_rc, arg);
     return 0;
+}
+
+static int fixture_rc_get(const char *key, char *out, size_t size)
+{
+    assert(strcmp(key, "key_ime_width_cn") == 0);
+    if (!width_keys_rc) return 0;
+    snprintf(out, size, "%s", width_keys_rc);
+    return 1;
 }
 
 int main(int argc, char **argv)
@@ -40,7 +48,7 @@ int main(int argc, char **argv)
     }
     assert(ime_cycle_mode() == IME_MODE_RAW);
 
-    /* No rc.conf at RC_CONF (stat fails), so each call reads the stub again. */
+    /* A change in the layered value takes effect without an explicit reload. */
     assert(ime_width_key('.', KEYS_CTRL) && ime_width_key(' ', KEYS_SHIFT));
     assert(!ime_width_key('.', 0) && !ime_width_key(' ', 0) && !ime_width_key('.', KEYS_CTRL | KEYS_SHIFT));
     width_keys_rc = "Alt+w, Ctrl+Shift+Space";

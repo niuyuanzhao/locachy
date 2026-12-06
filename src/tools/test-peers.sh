@@ -123,8 +123,7 @@ else
     cat >"$rc_file" <<'EOF'
 extdisplay_tb_shared="1"
 EOF
-    gcc $cflags $(pkg-config --cflags avahi-core) -o "$lw/extdisplay-advertise" \
-        "$src/progs/extdisplay-advertise.c" $BASE_TEST_LINK $(pkg-config --libs avahi-core)
+    LOCACHY_BASE_LIB="${LOCACHY_BASE_LIB:-$out/base-lib}" sh "$src/tools/test-extdisplay-discovery.sh" --build-only "$lw"
     gcc $cflags $(pkg-config --cflags openssl json-c) \
         -DEXTDISPLAY_DISCOVERY_PATH=\"$lw/extdisplay-advertise\" \
         -DEXTDISPLAY_BROKER_TEST_DRIVER=\"veth\" \
@@ -201,8 +200,25 @@ class Broker:
             line = self.out.get(timeout=left)
             if line is None:
                 raise EOFError("broker closed while waiting for " + prefix)
+            if line.startswith("< code ") or (prefix == "< ready " and line.startswith("< paired")):
+                raise RuntimeError("broker sent credentials or paired before ready")
             if line.startswith(prefix):
                 return line
+
+    def pair(self):
+        self.send("snapshot")
+        fields = self.expect("< iface extdisplay0 ").split()
+        self.expect("< end")
+        self.send("pair " + " ".join((fields[2], fields[5], fields[6])))
+        _, _, _, addr, port = self.expect("< ready ").split()
+        return addr, port
+
+
+def advertise(addr, port, paired_only):
+    rc, reply = sh(W + "/discovery-peer", "lookup", "extdisplaypeer", "5")
+    fields = next((x.split() for x in reply.splitlines() if x.startswith("FOUND ")), [])
+    check("shared-tb: scoped DNS-SD %s a code" % ("omits" if paired_only else "offers"),
+          rc == 0 and len(fields) == 4 and fields[1:3] == [addr, port] and (fields[3] == "-") == paired_only)
 
 
 def tls_connect(addr, ifname, port, key_hex, identity):
@@ -260,10 +276,8 @@ try:
 
     # Now start extdisplay-broker in shared-netns mode on the SAME interface!
     b = Broker()
-    b.send("pair extdisplay0")
-    lease = b.expect("< lease ").split()
-    code = b.expect("< code ")[7:]
-    addr, port = lease[3], int(lease[4])
+    addr, port = b.pair()
+    advertise(addr, port, paired_only=False)
 
     # Crucial: extdisplay0 MUST STILL BE in the home netns (NOT ripped away!)
     check("shared-tb: extdisplay0 remains in home netns during active lease", sh("ip", "-o", "link", "show", "dev", "extdisplay0")[0] == 0)
@@ -321,10 +335,8 @@ try:
     # Paired-only mode: ephemeral code MUST be refused while paired peer succeeds.
     Path(W + "/rc.conf").write_text('extdisplay_tb_shared="1"\nextdisplay_paired_only="1"\n')
     b2 = Broker()
-    b2.send("pair extdisplay0")
-    lease2 = b2.expect("< lease ").split()
-    _ = b2.expect("< code ")
-    addr2, port2 = lease2[3], int(lease2[4])
+    addr2, port2 = b2.pair()
+    advertise(addr2, port2, paired_only=True)
     refused = False
     try:
         bad = tls_connect(addr2, "extdisplaypeer", port2, "00" * 16, "locachy-extdisplay-v1")
@@ -332,6 +344,10 @@ try:
     except (ssl.SSLError, OSError):
         refused = True
     check("paired-only: ephemeral identity refused when paired_only=1", refused)
+    check("paired-only: failed ephemeral handshake is reported", b2.expect("< ended ") == "< ended handshake-failed")
+    addr2, port2 = b2.pair()
+    with tls_connect(addr2, "extdisplaypeer", port2, meta["extdisplay_psk_hex"], meta["extdisplay_identity"]):
+        check("paired-only: persistent peer PSK still authenticates", b2.expect("< paired") == "< paired +fd")
     b2.expect("< ended ")
     b2.send("release")
     b2.expect("< ended ")
@@ -368,6 +384,8 @@ nft -f "$W/locachy-filter.nft"
 nft add element inet locachy-filter tb_ifaces '{ "extdisplay0" }'
 nft add element inet locachy-filter tb_tcp_ports '{ 27183, 27184 }'
 nft add element inet locachy-filter tb_udp_ports '{ 5353 }'
+# The synthetic Mac-facing end shares this namespace; admit only its mDNS replies.
+nft insert rule inet locachy-filter input iifname extdisplaypeer ip6 saddr fe80::/10 ip6 daddr '{ fe80::/10, ff02::fb }' udp dport 5353 accept
 rm -rf "$W/state"
 exec python3 "$W/shared-driver.py" "$W" "$SRC" "$PEERS" "$CLIENT"
 SHEOF

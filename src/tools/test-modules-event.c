@@ -24,7 +24,7 @@ static char matched[8][64];
 
 static ssize_t test_recv(int fd, void *buf, size_t size, int flags)
 {
-    assert(fd == 91 && flags == MSG_DONTWAIT);
+    assert(fd == 91 && flags == (MSG_DONTWAIT | MSG_TRUNC));
     if (received == npackets) {
         errno = receive_error;
         return receive_error ? -1 : 0;
@@ -47,6 +47,7 @@ static int test_fnmatch(const char *pattern, const char *alias, int flags)
 
 #define recv test_recv
 #define fnmatch test_fnmatch
+#include "../base/uevent.c"
 #include "../base/modload.c"
 #undef fnmatch
 #undef recv

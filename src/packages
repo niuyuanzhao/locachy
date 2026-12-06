@@ -37,9 +37,13 @@ libx11
 
 # The system at a glance (its logo: CachyOS's, from /etc/os-release)
 fastfetch
-# Drive health on the hardware page (settings-hwinfo.inc): smartctl -j;
-# smartd is not started
+# Drive health and hardware information (settings-hwinfo.inc): smartctl -j,
+# dmidecode, lspci, lsusb, sensors -j (CLI tools only; no background daemons)
 smartmontools
+dmidecode
+pciutils
+usbutils
+lm_sensors
 
 # Repositories & build toolchain
 archlinux-keyring

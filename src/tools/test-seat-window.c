@@ -273,10 +273,10 @@ int main(void)
     assert(base_valid_app_name("edge", 0) && base_valid_app_name("tor-browser", 0) &&
            !base_valid_app_name("window-view-1", 0) && !base_valid_app_name("../edge", 0) &&
            !base_valid_app_name("", 0));
-    char long_target[WINDOW_TARGET_MAX + 2];
+    char long_target[BASE_NATIVE_TARGET_MAX + 2];
     long_target[0] = '/';
-    memset(long_target + 1, 'a', WINDOW_TARGET_MAX);
-    long_target[WINDOW_TARGET_MAX + 1] = '\0';
+    memset(long_target + 1, 'a', BASE_NATIVE_TARGET_MAX);
+    long_target[BASE_NATIVE_TARGET_MAX + 1] = '\0';
     assert(!window_request_valid("view", long_target));
     puts("PASS window requests: four fixed programs, settings pages, absolute paths for view and files");
 

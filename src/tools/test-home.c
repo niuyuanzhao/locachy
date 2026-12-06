@@ -209,6 +209,15 @@ void screen_fill(int col, int row, int width, int height, uint32_t color)
             if (x >= 0 && y >= 0) canvas[y][x] = ' ';
 }
 void screen_flush(void) {}
+void screen_draw_outputs(int input, void (*paint)(int, int, void *), void *arg)
+{
+    for (int i = 0; i < screen_output_count(); i++) {
+        if (i != input && screen_output_select(i) >= 0) paint(i, 0, arg);
+    }
+    assert(screen_output_select(input) >= 0);
+    paint(input, 1, arg);
+    screen_flush();
+}
 void screen_bar(const char *title, const char *ime) { (void)title; (void)ime; }
 /* The keys a menu gets: a script; K_POINTER takes the next of events. */
 static const int *script;
@@ -227,7 +236,21 @@ int key_poll_timeout(int fd, int timeout)
     if (key == K_POINTER) mouse = *events++;
     return key;
 }
+int key_poll_many(struct pollfd *extra, size_t count, int timeout)
+{
+    (void)extra; (void)count;
+    return key_poll_timeout(-1, timeout);
+}
 int keys_modifiers(void) { return 0; }
+
+/* Hit ID of the footer button carrying key_id in home_app.buttons[]. */
+static int button_hit(int key_id)
+{
+    for (int i = 0; i < home_app.nbuttons; i++)
+        if (home_app.buttons[i].id == key_id) return UI_APP_HIT_BUTTON + i;
+    assert(0);
+    return -1;
+}
 
 /* Some row of the screen shows text. */
 static int canvas_has(const char *text)
@@ -296,6 +319,11 @@ int main(int argc, char **argv)
     clipboard_fixture_start(fixture_dir);
     load();
     refresh();
+    home_app = (struct ui_app){
+        .bar_title = _("home"), .header_rows = 1, .draw_header = draw_header_cb,
+        .draw_body = draw_body_cb, .focus = UI_FOCUS_LIST, .timeout_ms = REFRESH_MS,
+        .on_tick = home_on_tick, .on_event = home_on_event, .on_input = home_on_input, .on_quit = home_on_quit,
+    };
     assert(napps == 2 && nentries == 4 && entries[0].builtin == BUILTIN_DESKTOP &&
            strcmp(entries[0].name, DESKTOP_NAME) == 0 && !entries[0].argv[0] &&
            entries[1].builtin == BUILTIN_FILES && strcmp(entries[1].name, "files") == 0);
@@ -411,14 +439,14 @@ int main(int argc, char **argv)
     /* The buttons are their keys (the left button only); while a question
      * is asked, only its buttons. A motion is nothing. */
     draw(0);
-    assert(press(HIT_KEY + 'r', BTN_LEFT, 1, 0) == 'r');
-    assert(press(HIT_KEY + 'r', BTN_RIGHT, 1, 0) == 0);
+    assert(press(button_hit('r'), BTN_LEFT, 1, 0) == 'r');
+    assert(press(button_hit('r'), BTN_RIGHT, 1, 0) == 0);
     confirm_stop();
     assert(confirming == CONF_STOP);
     draw(0);
     mouse = (struct pointer_event){ .col = 10, .row = 4, .button = BTN_LEFT, .pressed = 1, .clicks = 1 };
     assert(pointer_key() == 0 && selected == 0);
-    assert(press(HIT_KEY + 'n', BTN_LEFT, 1, 0) == 'n');
+    assert(press(button_hit('n'), BTN_LEFT, 1, 0) == 'n');
     confirm_key('n');
     mouse = (struct pointer_event){ .col = 5, .row = 5 };
     assert(pointer_key() == 0 && stop_calls == 2);
@@ -446,9 +474,9 @@ int main(int argc, char **argv)
     draw(0); assert(grid_columns() == 1);
     move_selection(K_EOL); draw(0);
     hit_cell(HIT_ROW + napps + nentries + 1, &x0, &y0);
-    assert(x0 >= 0 && x0 < test_cols && y0 < test_rows - footer_rows());
+    assert(x0 >= 0 && x0 < test_cols && y0 < test_rows - FOOTER_ROWS);
     puts("PASS responsive home grid: five/four/one columns, state and memory retained, two-dimensional navigation");
-    test_cols = 54; test_rows = 11; selected = scroll = 0;
+    test_cols = 54; test_rows = 9; selected = scroll = 0;
     screen_extended(1);
     draw(0);
     assert(output_scroll[0] == 0 && output_scroll[1] == 0 && output_scroll[2] == 0);
@@ -471,14 +499,14 @@ int main(int argc, char **argv)
     assert(pointer_key() == '\n' && selected == 2 && home_output == 1);
     draw(0);
     /* Focus can go away while dragging text, including when an output disappears. */
-    int footer = screen_rows() - footer_rows();
+    int msg_row = home_app.layout.notice.row;
     snprintf(copied[1], sizeof copied[1], "previous primary selection");
     int cancelled_outputs[] = { 0, screen_output_count() };
     for (size_t i = 0; i < sizeof cancelled_outputs / sizeof *cancelled_outputs; i++) {
-        mouse = (struct pointer_event){ .output = 1, .col = 1, .row = footer,
+        mouse = (struct pointer_event){ .output = 1, .col = 1, .row = msg_row,
                                         .button = BTN_LEFT, .pressed = 1, .buttons = 1 };
         assert(pointer_key() == -1 && textsel_active());
-        mouse = (struct pointer_event){ .output = cancelled_outputs[i], .col = 8, .row = footer,
+        mouse = (struct pointer_event){ .output = cancelled_outputs[i], .col = 8, .row = msg_row,
                                         .button = BTN_LEFT, .cancelled = 1 };
         assert(pointer_key() == -1 && !textsel_active());
         assert(home_output == 1 && screen_output_current() == 1 && selected == 2);
@@ -536,7 +564,7 @@ int main(int argc, char **argv)
         mouse = (struct pointer_event){ .output=i, .col=5, .row=2 };
         pointer_key();
         draw(0);
-        hit_cell(HIT_KEY + '\n', &x0, &y0);
+        hit_cell(button_hit('\n'), &x0, &y0);
         mouse = (struct pointer_event){ .output=i, .col=x0, .row=y0, .button=BTN_LEFT, .pressed=1, .clicks=1 };
         assert(pointer_key() == '\n');
         open_entry(2);
@@ -568,7 +596,7 @@ int main(int argc, char **argv)
     confirming = CONF_POWEROFF;
     confirm_key('y');
     assert(poweroffs == poweroffs_before && strstr(last, "Power off refused"));
-    jobs_shown = 1;
+    page = HOME_JOBS;
     job_selected = 0;
     draw(0);
     assert(canvas_has("pkg-install") && canvas_has("tailscale  [settings]") && canvas_has("(1 before it)") &&
@@ -598,7 +626,7 @@ int main(int argc, char **argv)
     assert(press(HIT_JOB + 0, BTN_LEFT, 1, 2) == -1 && job_selected == 0);
     queue_n = 0;
     refresh();
-    jobs_shown = 0;
+    page = HOME_GRID;
     confirming = CONF_REBOOT;
     confirm_key('y');
     assert(reboots == reboots_before + 1);
@@ -631,14 +659,14 @@ int main(int argc, char **argv)
     copy_log(0);
     assert(strstr(copied[0], "inspect /run/locachy/apps/beta.log"));
     open_logs();
-    assert(log_shown && !log_system && strcmp(log_name, "beta") == 0);
+    assert(page == HOME_LOGS && !log_system && strcmp(log_name, "beta") == 0);
     draw(0);
     assert(canvas_has("beta.log") && canvas_has("beta log line 25") && !canvas_has("beta log line 01"));
     assert(canvas_has("Tab: system log") && canvas_has("Esc: back"));
     mouse = (struct pointer_event){ .wheel = 2 };
-    assert(pointer_key() == -1 && log_from == 6);
+    assert(pointer_key() == -1 && log_from == 5);
     draw(0);
-    assert(canvas_has("beta log line 19") && !canvas_has("beta log line 25"));
+    assert(canvas_has("beta log line 20") && !canvas_has("beta log line 25"));
     copied[0][0] = '\0';
     copy_log(1);
     assert(strstr(copied[0], "beta log line 01") && strstr(copied[0], "beta log line 25"));
@@ -652,7 +680,7 @@ int main(int argc, char **argv)
     copy_log(1);
     assert(strstr(copied[0], "seat: released in 52 ms") && !strstr(copied[0], "usb 1-1: noise"));
     open_logs();
-    assert(!log_shown);
+    assert(page == HOME_GRID);
     unlink(beta_log);
     puts("PASS home logs (L): failed container log and filtered system log, scroll and copy");
 
@@ -680,7 +708,7 @@ int main(int argc, char **argv)
     const char *system_title = section_titles[SECTION_SYSTEM];
     const char *containers_title = section_titles[SECTION_CONTAINERS];
     beta_failed = 0;
-    log_shown = jobs_shown = 0;
+    page = HOME_GRID;
     confirming = CONF_NONE;
     use_rc(sectioned);
     selected = 0;
@@ -755,7 +783,7 @@ int main(int argc, char **argv)
     move_selection(K_EOL); assert(selected == last_pos);
     draw(0);
     hit_cell(HIT_ROW + last_pos, &x0, &y0);
-    assert(scroll > 0 && y0 + 1 < test_rows - footer_rows() && title_row(containers_title) < 0);
+    assert(scroll > 0 && y0 + 1 < test_rows - FOOTER_ROWS && title_row(containers_title) < 0);
     move_selection(K_BOL); assert(selected == 0);
     draw(0);
     assert(scroll == 0 && title_row(containers_title) == 2);
@@ -806,7 +834,7 @@ int main(int argc, char **argv)
                 memset(canvas, 0, sizeof canvas);
                 draw(0);
                 hit_cell(HIT_ROW + pos, &x0, &y0);
-                assert(y0 >= 2 && y0 + 1 < test_rows - footer_rows());
+                assert(y0 >= 2 && y0 + 1 < test_rows - FOOTER_ROWS);
                 const char *title = pos < napps ? containers_title : pos < sys ? programs_title : system_title;
                 int first = pos < napps ? 0 : pos < sys ? napps : sys;
                 if (pos - first < columns) assert(title_row(title) == y0 - 1);
@@ -836,8 +864,8 @@ int main(int argc, char **argv)
     selected = 0;
     test_cols = 140; test_rows = 25; /* the footer's buttons all fit */
     draw(0);
-    assert(press(HIT_KEY + 'j', BTN_LEFT, 1, 0) == 'j' && press(HIT_KEY + 'l', BTN_LEFT, 1, 0) == 'l' &&
-           press(HIT_KEY + 'k', BTN_LEFT, 1, 0) == 'k');
+    assert(press(button_hit('j'), BTN_LEFT, 1, 0) == 'j' && press(button_hit('l'), BTN_LEFT, 1, 0) == 'l' &&
+           press(button_hit('k'), BTN_LEFT, 1, 0) == 'k');
     use_rc(default_settings);
     load();
     puts("PASS home sections: Containers, Programs, System and hardware titled, never selected; keys, mouse, "

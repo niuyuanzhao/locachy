@@ -563,8 +563,7 @@ class UpdateTransaction(unittest.TestCase):
         rows = [("host", "local", "example", "1", "2"), ("locachy", "rebuild", "programs", "", ""),
                 ("demo", "rebuild", "host changes", "", "")]
         calls = []
-        with mock.patch.object(pkg, "load_plan", return_value=(rows, "checked")), \
-                mock.patch.object(pkg, "validate_plan_inputs", lambda: None), \
+        with mock.patch.object(pkg, "read_plan", return_value=(rows, "checked")), \
                 mock.patch.object(pkg, "containers", return_value=["demo"]), \
                 mock.patch.object(pkg, "apply_target", side_effect=lambda target, _: calls.append(target) or False), \
                 mock.patch.object(pkg, "plan", side_effect=AssertionError("must not overwrite failed plan")), \
@@ -597,11 +596,12 @@ class UpdateTransaction(unittest.TestCase):
         output = io.StringIO()
         installed = {"labwc-locachy": "1"} if tracked else {}
         container_states = dict(states or {})
-        patches = {"load_plan": mock.Mock(return_value=(rows, "checked")), "validate_plan_inputs": lambda: None,
+        rows = pkg.Plan(rows, prepared={})
+        patches = {"read_plan": mock.Mock(return_value=(rows, "checked")),
                    "source_setup_pending": lambda: False, "containers": mock.Mock(return_value=list(containers)),
                    "container_state": lambda name: container_states.get(name, "closed"),
                    "CONF_DIR": str(self.root / "no-containers"), "in_net": lambda command: command,
-                   "publish_merged": lambda: seq.append("publish databases"), "transaction_reference": lambda: {},
+                   "publish_merged": lambda: seq.append("publish databases"),
                    "host_databases_mismatch": lambda: mismatch,
                    "install_prepared_host": lambda reference, recipes: (seq.append("prepared transaction"),
                                                                         build_status == 0)[1],
@@ -611,12 +611,13 @@ class UpdateTransaction(unittest.TestCase):
                    "baseline_recipes": lambda: {"labwc-locachy": "/fixture"} if tracked else {},
                    "tracked_recipes": lambda recipes: dict(recipes), "local_packages": lambda db: dict(installed),
                    "local_recipes": lambda build=True: {}, "local_names": lambda recipes=None: set(),
-                   "declared_missing": lambda host: [], "plan": lambda *a, **k: pkg.Plan(rows),
+                   "declared_missing": lambda host: [], "plan": lambda *a, **k: rows,
                    "settle_source_update": lambda rows: rows, "save_plan": lambda rows: seq.append("save plan")}
         with contextlib.ExitStack() as stack:
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(pkg, name, value))
             stack.enter_context(mock.patch.object(pkg.subprocess, "run", run))
+            stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", run))
             stack.enter_context(contextlib.redirect_stdout(output))
             stack.enter_context(contextlib.redirect_stderr(output))
             # The updated updater's execv ends the first phase: "exec".
@@ -826,7 +827,8 @@ class UpdateTransaction(unittest.TestCase):
             return subprocess.CompletedProcess(command, 3, stdout=f"lyrebird-proxy\tlyrebird-proxy\t{self.KEY}\t-\t-\n",
                                                stderr="")
         rows = [("host", "aur", "lyrebird-proxy", "0.6.1-1", "0.6.2-1")]
-        with mock.patch.object(pkg.subprocess, "run", record), mock.patch.object(pkg.subprocess, "Popen", record), \
+        with mock.patch.object(pkg.lsys, "capture_command", record), \
+                mock.patch.object(pkg.subprocess, "run", record), mock.patch.object(pkg.subprocess, "Popen", record), \
                 mock.patch.object(pkg.subprocess, "call", record), mock.patch.object(pkg.subprocess, "check_call", record), \
                 mock.patch.object(pkg.subprocess, "check_output", record), mock.patch.object(pkg.os, "system", record), \
                 mock.patch.object(pkg.os, "execv", record), mock.patch.object(pkg.os, "execvp", record), \
@@ -839,7 +841,8 @@ class UpdateTransaction(unittest.TestCase):
         for word in ("gpg", "--import", "--recv-keys", "--lsign", "--keyserver", "--edit-key", "--trust-model",
                      "LOCACHY_", "environ"):
             self.assertNotIn(word, source)
-        self.assertEqual(set(re.findall(r"subprocess\.(\w+)", source)), {"run", "CompletedProcess"})
+        self.assertEqual(set(re.findall(r"subprocess\.(\w+)", source)), {"CompletedProcess"})
+        self.assertEqual(re.findall(r"lsys\.(\w+)", source), ["capture_command"])
         self.assertIn('command = [BUILD_TOOL, "--check-keys"] + aur', source)
         trust_lines = [line for line in source.splitlines() if "--trust-key" in line]
         self.assertTrue(trust_lines)
@@ -857,16 +860,27 @@ class UpdateTransaction(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="plan-binding-", dir=SCRATCH) as tmp:
             plan_file = os.path.join(tmp, "plan")
             inputs = {"source": "a", "manifest": "m"}
+            rows = [("host", "repo", "base", "1", "2")]
+            reference = {"directory": "sealed-plan"}
+            Path(plan_file).write_text("# checked old\nhost\trepo\tbase\t1\t2\n")
+            with self.assertRaisesRegex(RuntimeError, "Check again"):
+                pkg.read_plan(plan_file, validate=True)
             with mock.patch.object(pkg, "PLAN_FILE", plan_file), \
-                    mock.patch.object(pkg, "plan_inputs", lambda: self.fail("the plan's own binding is used")), \
-                    mock.patch.object(pkg, "_pending_plan_lock", None):
-                pkg.save_plan(pkg.Plan([("host", "repo", "base", "1", "2")], dict(inputs)))
-            with mock.patch.object(pkg, "PLAN_FILE", plan_file), mock.patch.object(pkg, "plan_inputs", lambda: inputs):
-                pkg.validate_plan_inputs()  # the same inputs: accepted
-            with mock.patch.object(pkg, "PLAN_FILE", plan_file), \
-                    mock.patch.object(pkg, "plan_inputs", lambda: {"source": "a", "manifest": "changed"}):
+                    mock.patch.object(pkg, "plan_inputs", lambda: self.fail("the plan's own binding is used")):
+                pkg.save_plan(pkg.Plan(rows, dict(inputs), reference))
+                with self.assertRaises(TypeError):
+                    pkg.save_plan(pkg.Plan([object()], dict(inputs)))
+            with mock.patch.object(pkg, "plan_inputs", lambda: inputs):
+                loaded, checked = pkg.read_plan(plan_file, validate=True)
+                self.assertEqual((loaded, loaded.prepared), (rows, reference))
+                self.assertTrue(checked)
+            with mock.patch.object(pkg, "plan_inputs", lambda: {"source": "a", "manifest": "changed"}):
                 with self.assertRaisesRegex(RuntimeError, "inputs changed"):
-                    pkg.validate_plan_inputs()
+                    pkg.read_plan(plan_file, validate=True)
+            link = Path(tmp) / "linked-plan"
+            link.symlink_to(plan_file)
+            with self.assertRaisesRegex(RuntimeError, "unreadable or unbound"):
+                pkg.read_plan(link, validate=True)
 
 
 class CheckedDatabases(unittest.TestCase):
@@ -1362,8 +1376,7 @@ class ContainerParallelApply(unittest.TestCase):
         output = io.StringIO()
         patches = {
             "CONF_DIR": str(self.conf),
-            "load_plan": mock.Mock(return_value=(rows, "checked")),
-            "validate_plan_inputs": lambda: None,
+            "read_plan": mock.Mock(return_value=(rows, "checked")),
             "source_setup_pending": lambda: False,
             "container_state": lambda name: container_states.get(name, "closed"),
             "in_net": lambda cmd: cmd,
@@ -1379,6 +1392,7 @@ class ContainerParallelApply(unittest.TestCase):
             if env:
                 stack.enter_context(mock.patch.dict(os.environ, env))
             stack.enter_context(mock.patch.object(pkg.subprocess, "run", run_mock))
+            stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", run_mock))
             stack.enter_context(contextlib.redirect_stdout(output))
             stack.enter_context(contextlib.redirect_stderr(output))
             status = pkg.cmd_apply([])

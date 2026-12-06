@@ -352,6 +352,20 @@ class Catalog(Base):
         values = apps.conf_values((self.conf / "edge.conf").read_text())
         self.assertEqual((values["camera"], values["x11"]), ("0", "0"))
 
+    def test_apply_only_canonicalizes_edited_lines(self):
+        self.install()
+        path = self.conf / "edge.conf"
+        untouched = b'  host=1\t# keep spelling\r\n\ttor="0"\r\n own_tor=1\r\ninvalid="unterminated'
+        old = EDGE.replace("\n", "\r\n").encode() + untouched
+        path.write_bytes(old)
+        new = EDGE.replace('camera="1"', 'camera="0"')
+        commit = self.commit({"apps/edge.conf": new}, "Change the camera default")
+        cells = apps.check(str(self.apps_dir), self.url, "main", str(self.conf), str(self.signers))
+        self.assertEqual(cells["merges"][0][:2], ("edge", ["camera"]))
+        self.assertEqual(apps.apply(str(self.apps_dir), commit, str(self.conf), str(self.signers), self.url, "main"),
+                         [("edge", ["camera"])])
+        self.assertEqual(path.read_bytes(), old.replace(b'camera="1"\r\n', b'camera="0"\n'))
+
     def test_a_grant_revoked_while_the_catalog_is_applied_stays_revoked(self):
         # The merges are read, then the grant is revoked before the configuration
         # is written (the switch is the hook): Apply must merge what is there
@@ -706,7 +720,7 @@ class Updater(Base):
         stack, out, _ = self.quiet()
         with stack:
             self.assertEqual(pkg.cmd_plan([]), 0)
-        self.assertEqual(pkg.planned_apps_commit(pkg.load_plan()[0]), c2)
+        self.assertEqual(pkg.planned_apps_commit(pkg.read_plan(pkg.PLAN_FILE)[0]), c2)
         c3 = self.commit({"apps/edge.conf": EDGE.replace('camera="1"', 'camera="0"').replace("Edge", "Edge 3")},
                          "Newer")
         commands = []
@@ -730,7 +744,7 @@ class Updater(Base):
         self.assertFalse(Path(pkg.SOURCE_UNBUILT_FILE).exists())
         self.assertEqual(apps.read_meta(str(self.catalog()))["commit"], c2)  # the checked one
         self.assertIn('camera="0"', (self.conf / "edge.conf").read_text())
-        rows, _ = pkg.load_plan()  # the Check after it offers the newer one
+        rows, _ = pkg.read_plan(pkg.PLAN_FILE)  # the Check after it offers the newer one
         self.assertEqual(pkg.planned_apps_commit(rows), c3)
 
     def test_a_failed_apps_update_stops_nothing_else(self):
@@ -761,7 +775,7 @@ class Updater(Base):
             pkg.save_plan(pkg.plan())
         self.commit({"apps/gimp.conf": GIMP.replace("GIMP", "GIMP 3")}, "Newer")
         self.rc.write_text(f'apps_repo="file://{self.root / "gone"}"\n')  # a fetch would fail: a note
-        rows = pkg.plan(check_source=False, apps_commit=pkg.planned_apps_commit(pkg.load_plan()[0]))
+        rows = pkg.plan(check_source=False, apps_commit=pkg.planned_apps_commit(pkg.read_plan(pkg.PLAN_FILE)[0]))
         self.assertIn(("apps", "catalog", "app presets from branch main", self.c1[:7], c2), rows)
         self.assertFalse(any(r[1] == "note" for r in rows))
         # Not in repo.git (the earlier plan was the old updater's, or none):
@@ -770,7 +784,8 @@ class Updater(Base):
         self.assertEqual(pkg.plan(check_source=False), [])
         # cmd_apply's second phase passes the pinned commit on.
         seen = []
-        self.patch("plan", lambda check_source=True, apps_commit=None: seen.append((check_source, apps_commit)) or [])
+        self.patch("plan", lambda check_source=True, apps_commit=None:
+                   seen.append((check_source, apps_commit)) or pkg.Plan(inputs=pkg.plan_inputs()))
         with self.quiet()[0], self.assertRaises(SystemExit):
             pkg.cmd_apply([], after_source=True)  # that plan is empty: nothing to apply
         self.assertEqual(seen, [(False, c2)])

@@ -36,13 +36,20 @@ generation, nothing touched; 4 failed and the block could not be loaded.
 """
 import argparse
 import contextlib
+from dataclasses import dataclass
 import errno
-import fcntl
+import gettext
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import subprocess
 import sys
+import time
 import uuid
 
 sys.dont_write_bytecode = True
@@ -63,6 +70,7 @@ FRONTS = ("mihomo", "bridges")
 MODES = ("tun", "proxy")
 TRANSITION = "locachy-transition"
 _SHARED = None
+_ = gettext.gettext
 
 
 def _sibling(name):
@@ -119,6 +127,164 @@ def in_ns(*argv, text=None):
     return run(locachy_sys.netns_argv(argv, NS, required=True), text)
 
 
+def https_argv(url, *, curl="curl", max_bytes=None, max_time=None, max_redirs=0,
+               connect_timeout=None, display=("--silent", "--show-error"),
+               netns_policy=None, drop=False, transfer=(), fixture_file=False):
+    """Build a curl transfer; callers still own validation, digest and output FDs.
+
+    netns_policy wraps argv outside any privilege drop (e.g. netns_argv).
+    Only an explicitly enabled local fixture may use file:; redirects stay HTTPS.
+    """
+    cmd = [curl, "--disable", "--fail", *display, "--proto", "=file" if fixture_file else "=https",
+           "--proto-redir", "=https", "--tlsv1.2"]
+    if max_redirs > 0:
+        cmd += ["--location", "--max-redirs", str(max_redirs)]
+    for flag, value in (("--connect-timeout", connect_timeout), ("--max-time", max_time),
+                        ("--max-filesize", max_bytes)):
+        if value is not None:
+            cmd += [flag, str(value)]
+    cmd += [*transfer, "--", url]
+    if drop:
+        cmd = locachy_sys.nobody_argv(cmd)
+    return netns_policy(cmd) if netns_policy is not None else cmd
+
+
+@dataclass(frozen=True)
+class HttpsPolicy:
+    curl: str = "curl"
+    max_bytes: int | None = None
+    max_time: float | None = None
+    deadline: float | None = None
+    max_redirs: int = 0
+    connect_timeout: float | None = None
+    netns_policy: object = None
+    drop: bool = False
+    fixture_file: bool = False
+    cwd: str | None = None
+    stderr_limit: int = 8192
+
+    def argv(self, url, max_bytes):
+        return https_argv(url, curl=self.curl, max_bytes=max_bytes, max_time=self.max_time,
+                          max_redirs=self.max_redirs, connect_timeout=self.connect_timeout,
+                          netns_policy=self.netns_policy, drop=self.drop, fixture_file=self.fixture_file,
+                          transfer=("-o", "-"))
+
+
+@dataclass(frozen=True)
+class TransferResult:
+    size: int
+    hexdigest: str | None
+
+
+class TransferError(RuntimeError):
+    pass
+
+
+def stream_https(url, out_fd_or_file, *, policy: HttpsPolicy, expected_size=None,
+                 digest=None, progress=None) -> TransferResult:
+    """Stream into caller-owned staging. digest is (hashlib name, expected hex).
+
+    progress receives the cumulative bytes written. The destination must not
+    block indefinitely (normally a staged regular file); this never publishes.
+    """
+    deadline = policy.deadline
+    if deadline is None:
+        deadline = time.monotonic() + (120 if policy.max_time is None else policy.max_time)
+    limits = [limit for limit in (policy.max_bytes, expected_size) if limit is not None]
+    limit = min(limits) if limits else None
+    if limit is not None and limit < 0:
+        raise ValueError(_("negative transfer size limit"))
+    hasher = hashlib.new(digest[0]) if digest is not None else None
+    total = 0
+
+    def write(chunk):
+        nonlocal total
+        if isinstance(out_fd_or_file, int):
+            locachy_sys.write_all(out_fd_or_file, chunk)
+        elif out_fd_or_file.write(chunk) != len(chunk):
+            raise OSError(_("short write while staging downloaded artifact"))
+        total += len(chunk)
+        if hasher is not None:
+            hasher.update(chunk)
+        if progress is not None:
+            progress(total)
+
+    try:
+        locachy_sys.capture_command(policy.argv(url, limit), stdout=write, max_output=limit,
+                                    stderr_limit=policy.stderr_limit, cwd=policy.cwd,
+                                    deadline=deadline)
+    except locachy_sys.OutputLimitExceeded as exc:
+        msg = (_("download exceeded expected size ({limit} bytes)") if limit == expected_size
+               else _("download exceeded size limit ({limit} bytes)"))
+        raise TransferError(msg.format(limit=exc.limit)) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TransferError(_("download timed out")) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = locachy_sys.command_detail(exc).splitlines()[-1]
+        raise TransferError(_("download failed ({detail})").format(detail=detail)) from exc
+    if expected_size is not None and total != expected_size:
+        raise TransferError(_("size mismatch (got {total}, expected {expected})").format(total=total, expected=expected_size))
+    actual = hasher.hexdigest() if hasher is not None else None
+    if digest is not None and not hmac.compare_digest(actual, digest[1]):
+        raise TransferError(_("{algorithm} mismatch (got {actual}, expected {expected})").format(
+            algorithm=digest[0], actual=actual, expected=digest[1]))
+    return TransferResult(total, actual)
+
+
+@dataclass(frozen=True)
+class InterfaceAddress:
+    ifname: str
+    ifindex: int
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address
+    family: socket.AddressFamily
+    scope: str
+    driver: str
+    link_flags: frozenset[str]
+    flags: frozenset[str]
+
+
+def interface_addresses(*, prefix=(), family=socket.AF_UNSPEC, deadline=None,
+                        sys_net=Path("/sys/class/net")) -> tuple[InterfaceAddress, ...]:
+    """Discover addresses without policy filtering or wildcard fallback.
+
+    Prefixes match interface names; link and address flags stay separate.
+    Driver links missing for virtual or concurrently removed devices are normal.
+    """
+    if family not in (socket.AF_UNSPEC, socket.AF_INET, socket.AF_INET6):
+        raise ValueError(_("unsupported address family: {family}").format(family=family))
+    proc = locachy_sys.capture_command(("ip", "-j", "address", "show"), max_output=8 * 1024 * 1024,
+                                       deadline=time.monotonic() + 5 if deadline is None else deadline)
+    links = json.loads(proc.stdout.decode("utf-8"))
+    if not isinstance(links, list):
+        raise ValueError(_("ip address output is not a list"))
+    result = []
+    for link in links:
+        if not isinstance(link, dict):
+            raise ValueError(_("invalid ip link record"))
+        name = link.get("ifname", "")
+        if not re.fullmatch(r"[A-Za-z0-9._:+-]{1,15}", name) or name in (".", ".."):
+            continue
+        if prefix and not name.startswith(prefix):
+            continue
+        index = int(link.get("ifindex", 0))
+        try:
+            driver = os.path.basename(os.readlink(Path(sys_net) / name / "device/driver"))
+        except FileNotFoundError:
+            driver = ""
+        link_flags = frozenset(link.get("flags", ()))
+        for info in link.get("addr_info", ()):
+            try:
+                addr = ipaddress.ip_address(info["local"])
+            except (KeyError, ValueError):
+                continue
+            af = socket.AF_INET if addr.version == 4 else socket.AF_INET6
+            if family not in (socket.AF_UNSPEC, af):
+                continue
+            flags = frozenset(info.get("flags", ())) | {key for key in ("tentative", "dadfailed") if info.get(key)}
+            result.append(InterfaceAddress(name, index, addr, af, info.get("scope", ""), driver, link_flags, flags))
+    return tuple(result)
+
+
 def configured():
     """The policy rc.conf has, as the daemons read it (tor-client, clash-client,
     locachy_rc.sh): a layer is on when its service line has a command."""
@@ -170,18 +336,8 @@ def rc_changes(target):
     return changes
 
 
-@contextlib.contextmanager
 def locked():
-    STATE.mkdir(mode=0o755, parents=True, exist_ok=True)
-    # Never renamed or unlinked: one inode for every writer. Opened as
-    # locachy_config opens its locks: O_NOFOLLOW, a private regular file of
-    # this user with one link, 0600.
-    fd = locachy_config._open_lock(str(STATE / "policy.lock"))
-    try:
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    return locachy_config.file_lock(STATE / "policy.lock")
 
 
 def boot_id():
@@ -313,40 +469,31 @@ def clean_routes():
 
 
 def daemon(args):
+    claim = args.operation == "claim"
     with locked():
-        if args.operation == "claim":
-            try:
-                transition(configured(), commit=False)
-            except Failed as error:
-                # Blocked: the daemon may start while the guard table holds traffic.
-                print(f"network policy: daemon claim {args.layer}: keeping block: {error}", file=sys.stderr)
-            state = load_state()
-            token = uuid.uuid4().hex
-            state["daemons"][args.layer] = {"token": token, "state": "running", "error": ""}
-            save_state(state)
-            if args.layer == "clash":
-                clean_routes()  # a killed predecessor's
-            print(token)
-            return 0
-        state = load_state()
-        if state["daemons"].get(args.layer, {}).get("token") != args.token:
+        if not claim and load_state()["daemons"].get(args.layer, {}).get("token") != args.token:
             return 3
-        # The configured policy, whatever this generation started with: an
-        # old daemon's exit never removes a newer choice's rules.
+        # Reconcile the current configuration, not the one this generation started with.
         try:
             transition(configured(), commit=False)
         except Failed as error:
-            # Blocked: still finish releasing this daemon generation and cleaning routes.
-            print(f"network policy: daemon release {args.layer}: keeping block: {error}", file=sys.stderr)
-        if args.layer == "clash":
-            clean_routes()
-        else:
-            (TOR_RUN / "tor.pid").unlink(missing_ok=True)
+            # The guard is holding traffic. An Unprotected error must still abort.
+            print(f"network policy: daemon {args.operation} {args.layer}: keeping block: {error}", file=sys.stderr)
+        if not claim:
+            if args.layer == "clash":
+                clean_routes()
+            else:
+                (TOR_RUN / "tor.pid").unlink(missing_ok=True)
         state = load_state()
-        state["daemons"][args.layer] = {"token": "", "state": "failed" if args.failed else "stopped",
-                                        "error": args.failed}
+        token, error = (uuid.uuid4().hex, "") if claim else ("", args.failed)
+        state["daemons"][args.layer] = {"token": token, "state": "running" if claim else "failed" if error else "stopped",
+                                        "error": error}
         save_state(state)
-        return 0
+        if claim:
+            if args.layer == "clash":
+                clean_routes()  # a killed predecessor's
+            print(token)
+    return 0
 
 
 def refresh_lan():

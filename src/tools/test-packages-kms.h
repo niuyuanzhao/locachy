@@ -6,6 +6,7 @@
 #include "../progs/packages.c"
 #undef main
 #undef rows
+#include "../base/ui-form.c"
 
 const char *base_language(void) { return ""; }
 void test_open_user_dirs(char *home, size_t hsize, char *dirs, size_t dsize)
@@ -38,6 +39,13 @@ static void kms_ui_mode(int w, int h)
     resized_height = h;
     int lease = dup(card);
     CHECK(lease >= 0 && screen_take(lease));
+}
+static int kms_has_hit(int target)
+{
+    for (int r = 0; r < screen_rows(); r++)
+        for (int c = 0; c < screen_cols(); c++)
+            if (ui_hit_at(c, r) == target) return 1;
+    return 0;
 }
 static void packages_kms(void)
 {
@@ -78,19 +86,20 @@ static void packages_kms(void)
         draw();
         kms_keys[0] = K_SHOWN; kms_keys[1] = 'y'; kms_key_at = 0;
         CHECK(yes("Apply?"));
-        CHECK(ui_hit_at(18, 43) == HIT_KEY + 'y');
+        CHECK(kms_has_hit(HIT_BTN_BASE + 0));
         verify_outputs(1);
 
         kms_ui_mode(1024, 768);
         struct form f = { .is_new = 1 };
-        struct form_line lines[FORM_LINES];
-        int n = form_lines(&f, lines);
-        for (int i = 0; i < n; i++) if (lines[i].field == F_ARGUMENTS) f.sel = i;
-        form_show(&f);
+        struct ui_field fields[UI_FORM_MAX_FIELDS];
+        int n = pkg_form_rebuild(fields, UI_FORM_MAX_FIELDS, &f), found = 0;
+        for (int i = 0; i < n; i++) if (fields[i].id == FID(F_ARGUMENTS, 0)) found = 1;
+        CHECK(found);
+        active_form = &f;
         kms_keys[0] = 'x'; kms_keys[1] = K_SHOWN; kms_keys[2] = 'y'; kms_keys[3] = '\n';
         kms_key_at = 0;
-        draft[0] = '\0';
-        CHECK(form_edit(&f, draft, sizeof draft) && strcmp(draft, "xy") == 0);
+        CHECK(pkg_form_action(FID(F_ARGUMENTS, 0), '\n', 0, 0, &f) == 1 && strcmp(f.arguments, "xy") == 0);
+        active_form = NULL;
         CHECK(width == 1280 && height == 720);
         verify_outputs(1);
         resized_scale = 1.5;

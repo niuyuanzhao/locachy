@@ -423,7 +423,7 @@ app() {
 # locachy-app remove goes through the system job queue, which does not exist in
 # this namespace: do_remove runs from the definitions of locachy-app instead.
 sed '/^operation=start/,$d' "$src/link/locachy-app" >"$out/app-defs.sh"
-ln -sf "$src/link/locachy_config.py" "$out/locachy_config.py"
+ln -sf "$src/link/locachy_config.py" "$src/link/locachy_sys.py" "$out/"
 cat >"$out/remove-driver.sh" <<'SH'
 #!/bin/bash
 set -euo pipefail

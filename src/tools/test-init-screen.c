@@ -223,8 +223,6 @@ int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
 /* Containers: none here (message's app requests are not sent). */
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
-int apps_open(const char *name, const char *target, char *why, size_t size)
-{ (void)name; (void)target; snprintf(why, size, "none"); return -1; }
 int apps_action(const char *action, const char *name, char *why, size_t size)
 { (void)action; (void)name; snprintf(why, size, "none"); return -1; }
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
@@ -367,7 +365,7 @@ static void hotplug(void)
     take_back(&home);
     available = -1;
     display_changed(); display_refresh_at = 0;
-    assert(refresh_display() == 1 && display_pending && display_refresh_at > now_ms());
+    assert(refresh_display() == 1 && display_pending && display_refresh_at > base_monotonic_ms());
     available = 1; display_refresh_at = 0;
     assert(refresh_display() == 1 && home.screens == 1 && !display_pending);
     puts("PASS temporary master ownership failure schedules a bounded retry");
@@ -732,7 +730,7 @@ static void idle_link(void)
     holding = ext->cgroup;
     lock_after = 2;
     lock_due = 0;
-    active_at = now_ms() - 2500;
+    active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
     assert(held_in_front() && idle_lock_check() == 0 && lock_due && !strstr(said, "not locking"));
     assert(idle_lock_at() < 0); /* nothing to wake up for while the link holds the screen */
@@ -744,7 +742,7 @@ static void idle_link(void)
     puts("PASS a live link on the screen holds the idle lock off; run out meanwhile, it locks once the link ends, input since or not");
 
     holding = ext->cgroup;
-    active_at = now_ms() - 2500;
+    active_at = base_monotonic_ms() - 2500;
     assert(idle_lock_check() == 0 && lock_due);
     said[0] = 0;
     go_home(0);
@@ -758,17 +756,17 @@ static void idle_link(void)
     home_wait(argv);
     holding = ext->cgroup;
     lock_due = 0;
-    active_at = now_ms() - 2500;
+    active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
     input_seen();
-    assert(lock_due && idle_lock_at() < 0 && active_at > now_ms() - 1000);
+    assert(lock_due && idle_lock_at() < 0 && active_at > base_monotonic_ms() - 1000);
     go_home(0);
     assert(strstr(said, "not locking") && !lock_due);
     puts("PASS input in the same pass as home does not cancel a run-out idle lock");
 
     /* Home's screen, the link behind it: the idle lock as ever. */
     assert(!held_in_front());
-    active_at = now_ms() - 2500;
+    active_at = base_monotonic_ms() - 2500;
     said[0] = 0;
     assert(idle_lock_check() == 1 && strstr(said, "no input for 2 s: locking"));
     assert(do_open(-1, argv) == 0);
@@ -812,7 +810,7 @@ static void idle_link(void)
 
     assert(do_open(-1, argv) == 0);
     home_wait(argv);
-    active_at = now_ms();
+    active_at = base_monotonic_ms();
     said[0] = 0;
     go_home(0);
     assert(places[0].task == NULL && !strstr(said, "not locking"));
@@ -831,7 +829,7 @@ static void idle_power(void)
     reset(2, 0, 0);
     auto_lock = 0;
     lock_after = 10;
-    active_at = blank_active_at = now_ms() - 20000;
+    active_at = blank_active_at = base_monotonic_ms() - 20000;
     assert(idle_blank_at() < 0 && idle_lock_at() < 0);
     blank_after = 5;
     idle_blank_check();
@@ -839,13 +837,13 @@ static void idle_power(void)
     idle_blank_check();
     assert(power_offs == 1 && idle_blank_at() < 0);
     input_seen();
-    assert(!direct_dark && power_ons == 1 && idle_blank_at() > now_ms() && !locked);
+    assert(!direct_dark && power_ons == 1 && idle_blank_at() > base_monotonic_ms() && !locked);
     auto_lock = 1;
-    active_at = blank_active_at = now_ms() - 6000;
+    active_at = blank_active_at = base_monotonic_ms() - 6000;
     idle_blank_check();
-    assert(direct_dark && power_offs == 2 && idle_lock_at() > now_ms());
+    assert(direct_dark && power_offs == 2 && idle_lock_at() > base_monotonic_ms());
     active_at -= 5000;
-    assert(idle_lock_at() >= 0 && idle_lock_at() < now_ms());
+    assert(idle_lock_at() >= 0 && idle_lock_at() < base_monotonic_ms());
     input_seen();
     power_fail = 1;
     blank_active_at -= 6000;
@@ -855,7 +853,7 @@ static void idle_power(void)
 
     reset(2, 0, 0);
     blank_after = 5;
-    blank_active_at = now_ms() - 6000;
+    blank_active_at = base_monotonic_ms() - 6000;
     struct frame *ext = task(0, "extdisplay");
     char *argv[] = { "extdisplay", NULL };
     assert(do_open(-1, argv) == 0);
@@ -898,8 +896,8 @@ static void idle_power(void)
     lock_grace = 5;
     blank_after = 5;
     direct_dark = 1;
-    active_at = now_ms() - 2500;
-    assert(idle_lock_check() == 1 && locked && locker.pid > 0 && lock_grace_until > now_ms());
+    active_at = base_monotonic_ms() - 2500;
+    assert(idle_lock_check() == 1 && locked && locker.pid > 0 && lock_grace_until > base_monotonic_ms());
     pid_t graced = locker.pid;
     assert(poll(&(struct pollfd){ .fd = locker.ctl, .events = POLLIN }, 1, 2000) == 1);
     message(&locker);
@@ -911,14 +909,14 @@ static void idle_power(void)
 
     /* Early input while lock is still starting (before "locked") also cancels it;
      * late input past lock_grace keeps the lock. */
-    active_at = now_ms() - 2500;
+    active_at = base_monotonic_ms() - 2500;
     assert(idle_lock_check() == 1 && locked && !lock_shown && locker.pid > 0);
     graced = locker.pid;
     input_seen();
     assert(!locked && locker.pid == 0 && kill(graced, 0) != 0 && home.screens == 1);
-    active_at = now_ms() - 2500;
+    active_at = base_monotonic_ms() - 2500;
     assert(idle_lock_check() == 1 && locked && locker.pid > 0);
-    lock_grace_until = now_ms() - 1;
+    lock_grace_until = base_monotonic_ms() - 1;
     input_seen();
     assert(locked && locker.pid > 0);
     kill(locker.pid, SIGKILL);
@@ -941,7 +939,7 @@ static void idle_power(void)
     lock_after = 2;
     lock_grace = 5;
     tell(seat, (const char *const[]){ "idle-lock", NULL });
-    assert(locked && lock_grace_until > now_ms() && locker.pid > 0);
+    assert(locked && lock_grace_until > base_monotonic_ms() && locker.pid > 0);
     lock(); /* lid/key_lock while already locked in grace ends the grace */
     assert(locked && lock_grace_until < 0);
     input_seen();
@@ -954,7 +952,7 @@ static void idle_power(void)
     locker.pid = 0;
     unlock();
     tell(seat, (const char *const[]){ "idle-lock", NULL });
-    assert(locked && lock_grace_until > now_ms() && locker.pid > 0);
+    assert(locked && lock_grace_until > base_monotonic_ms() && locker.pid > 0);
     input_seen();
     assert(!locked && locker.pid == 0 && display_front == &tasks[0] && seat->screens == 1);
     lock_grace = 0;
@@ -1016,6 +1014,9 @@ static void desktop_session(void)
     struct frame *other = task(0, "extdisplay");
     assert(do_open(1, (char *[]){ "extdisplay", NULL }) == 0);
     struct frame *seat = desktop_fixture(1);
+    tell(seat, (const char *const[]){ "window", "extdisplay", NULL });
+    assert(strstr(log_, "locachy-seat:window-result error extdisplay no such window program"));
+    puts("PASS the desktop seat cannot bypass process 1's display-link launch restriction");
     tell(other, open_desktop);
     assert(!app_watch_opens && !display_front);
     holding = other->cgroup;

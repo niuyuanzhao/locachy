@@ -168,14 +168,6 @@ static float read_f32_le(const uint8_t *p)
     return f;
 }
 
-static int mul_size_overflow(size_t a, size_t b, size_t *out)
-{
-    if (a != 0 && b > SIZE_MAX / a)
-        return -1;
-    *out = a * b;
-    return 0;
-}
-
 /* --------------------------------------------------------------------------
  * Safe FlatBuffer reader
  * -------------------------------------------------------------------------- */
@@ -309,7 +301,7 @@ static int fb_field_vector(const struct fb_buf *fb, const struct fb_table *t,
         return -1;
     if (fb_read_u32(fb, vec_pos, &n) < 0)
         return -1;
-    if (mul_size_overflow((size_t)n, elem_size, &total_bytes) < 0)
+    if (__builtin_mul_overflow((size_t)n, elem_size, &total_bytes))
         return -1;
     if (!fb_in_bounds(fb, vec_pos + 4, total_bytes))
         return -1;
@@ -487,7 +479,7 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
         ten->ndims = shape_n;
         for (uint32_t d = 0; d < shape_n; d++) {
             if (fb_read_i32(&fb, shape_pos + (size_t)d * 4, &ten->dims[d]) < 0 || ten->dims[d] <= 0 ||
-                mul_size_overflow(elems, (size_t)ten->dims[d], &elems) < 0 || elems > TFL_MAX_TENSOR_ELEMS)
+                __builtin_mul_overflow(elems, (size_t)ten->dims[d], &elems) || elems > TFL_MAX_TENSOR_ELEMS)
                 goto fail;
         }
         ten->num_elems = elems;
@@ -499,7 +491,7 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
         if (rb->data_len == 0)
             continue;
         size_t expected_bytes;
-        if (mul_size_overflow(elems, 4, &expected_bytes) < 0 || rb->data_len != expected_bytes ||
+        if (__builtin_mul_overflow(elems, 4, &expected_bytes) || rb->data_len != expected_bytes ||
             !(ten->const_data = malloc(expected_bytes)))
             goto fail;
         for (size_t e = 0; e < elems; e++) {
@@ -591,7 +583,7 @@ static int parse_tflite(struct tfl_graph *g, const uint8_t *buf, size_t len)
             int32_t out_dim = wt->dims[0], in_dim = wt->dims[1];
             size_t batch = it->num_elems / (size_t)in_dim, expected_out;
             if (it->num_elems % (size_t)in_dim != 0 || batch == 0 || batch > INT32_MAX ||
-                mul_size_overflow(batch, (size_t)out_dim, &expected_out) < 0 || ot->num_elems != expected_out ||
+                __builtin_mul_overflow(batch, (size_t)out_dim, &expected_out) || ot->num_elems != expected_out ||
                 (b_t != -1 && (g->tensors[b_t].ndims != 1 || g->tensors[b_t].dims[0] != out_dim)))
                 goto fail;
 
@@ -763,15 +755,11 @@ static void preproc_free(struct preproc_cfg *p)
 
 static int grow_array(void **ptr, size_t *cap, size_t elem_size, size_t max_elems)
 {
-    size_t new_cap = (*cap == 0) ? 16 : (*cap * 2);
-    if (new_cap > max_elems)
-        new_cap = max_elems;
+    size_t new_cap = *cap ? (*cap <= max_elems / 2 ? *cap * 2 : max_elems)
+                          : (max_elems < 16 ? max_elems : 16);
     if (new_cap <= *cap)
         return -1;
-    size_t bytes;
-    if (mul_size_overflow(new_cap, elem_size, &bytes) < 0)
-        return -1;
-    void *np = realloc(*ptr, bytes);
+    void *np = reallocarray(*ptr, new_cap, elem_size);
     if (!np)
         return -1;
     *ptr = np;

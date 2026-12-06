@@ -198,23 +198,22 @@ def cmd_remove(_args):
     return 0
 
 
+COMMANDS = {
+    "status": {"func": cmd_status, "json": True, "help": "show installation, configuration, and NVIDIA PCI state"},
+    "install": {"func": cmd_install, "help": "pin the upstream commit, build through locachy-build, install, enable",
+                "args": (("--target", {"default": "all", "help": "all or comma-separated PCI BDFs (e.g. 0000:01:00.0)"}),
+                         ("--repo", {"default": "", "help": "override the upstream HTTPS repository URL"}),
+                         ("--branch", {"default": "", "help": "override the upstream branch"}))},
+    "set": {"func": cmd_set, "args": (("target",),), "help": "set gpu_unlock_targets (off, all, or PCI BDF list)"},
+    "remove": {"func": cmd_remove, "help": "uninstall gpu-unlock and restore clean boot image"},
+}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="locachy-gpu-unlock")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    p_st = sub.add_parser("status", help="show installation, configuration, and NVIDIA PCI state")
-    p_st.add_argument("--json", action="store_true")
-    p_st.set_defaults(func=cmd_status)
-    p_in = sub.add_parser("install", help="pin the upstream commit, build through locachy-build, install, enable")
-    p_in.add_argument("--target", default="all", help="all or comma-separated PCI BDFs (e.g. 0000:01:00.0)")
-    p_in.add_argument("--repo", default="", help="override the upstream HTTPS repository URL")
-    p_in.add_argument("--branch", default="", help="override the upstream branch")
-    p_in.set_defaults(func=cmd_install)
-    p_set = sub.add_parser("set", help="set gpu_unlock_targets (off, all, or PCI BDF list)")
-    p_set.add_argument("target")
-    p_set.set_defaults(func=cmd_set)
-    sub.add_parser("remove", help="uninstall gpu-unlock and restore clean boot image").set_defaults(func=cmd_remove)
+    lsys.add_subcommands(ap.add_subparsers(dest="cmd", required=True), COMMANDS)
     args = ap.parse_args(argv)
-    return lsys.run_cli("locachy-gpu-unlock", args.func, args)
+    return lsys.run_cli(ap.prog, args.func, args)
 
 
 if __name__ == "__main__":

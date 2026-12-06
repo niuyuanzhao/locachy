@@ -1,14 +1,15 @@
 /* The drives service's choices on a fake sysfs, /dev and /proc, with a mount
- * table, blkid output and SCSI commands as fixtures: which disks are the
+ * table, libblkid partition metadata and SCSI commands as fixtures: which disks are the
  * user's (udisks2's rules, eSATA), mounting through a descriptor in a
  * root folder, a medium changed under a mount, and ejecting (busy naming,
  * every partition, the same USB device's other LUNs, power off, a removable
  * medium, eSATA, a card in a slot). No mount, device or bus is touched.
- *   test-drives-eject DIR   (DIR: a new directory) */
+ *   test-drives-eject DIR STORAGE_CLI   (DIR: a new directory) */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <assert.h>
+#include <blkid/blkid.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -26,8 +27,11 @@
 #include <scsi/sg.h>
 
 static char root[256], sys_root[300], dev_root[300], proc_root[300], swaps[300], disks_path[300], volumes_path[300];
+static char *storage_cli;
 static FILE *fixture_fopen(const char *, const char *);
-static FILE *fixture_popen(const char *, const char *);
+static blkid_probe fixture_new_probe(const char *);
+static int fixture_safeprobe(blkid_probe);
+static int fixture_lookup(blkid_probe, const char *, const char **, size_t *);
 static int fixture_stat(const char *, struct stat *);
 static int fixture_mount(const char *, const char *, const char *, unsigned long, const void *);
 static int fixture_umount(const char *, int);
@@ -41,10 +45,12 @@ static int fixture_ioctl(int, unsigned long, ...);
 #define DRIVES_CONTROL "/nonexistent/control"
 #define DRIVES_DISKS disks_path
 #define DRIVES_VOLUMES volumes_path
+#define DRIVES_STORAGE storage_cli
 #define DRIVES_LOCKED "/nonexistent/locked"
 #define fopen fixture_fopen
-#define popen fixture_popen
-#define pclose fclose
+#define blkid_new_probe_from_filename fixture_new_probe
+#define blkid_do_safeprobe fixture_safeprobe
+#define blkid_probe_lookup_value fixture_lookup
 #define stat(path, st) fixture_stat(path, st)
 #define mount fixture_mount
 #define umount2 fixture_umount
@@ -52,13 +58,12 @@ static int fixture_ioctl(int, unsigned long, ...);
 #define ioctl fixture_ioctl
 #define main drives_main
 #include "../progs/drives.c"
-/* The mount table walk (base_mountinfo_each) and file reads drives.c makes
- * through the base library: compiled here so they read the fixtures too. */
 #include "../base/file-io.c"
 #undef main
 #undef fopen
-#undef popen
-#undef pclose
+#undef blkid_new_probe_from_filename
+#undef blkid_do_safeprobe
+#undef blkid_probe_lookup_value
 #undef stat
 #undef mount
 #undef umount2
@@ -78,6 +83,7 @@ void say(const char *fmt, ...)
 }
 
 static char table[16384];
+static int mountinfo_unreadable;
 static int mounts, unmounts, last_umount_flags, rereads, reread_result;
 static char last_target[PATH_MAX];
 static unsigned char cdbs[16];
@@ -91,7 +97,7 @@ static const struct block {
 } blocks[] = {
     { "sdx", "", 8, 112 },
     { "sdx1", "TYPE=vfat\nLABEL=MY DISK\nPART_ENTRY_SCHEME=gpt\nPART_ENTRY_TYPE=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7\n", 0, 0 },
-    { "sdx2", "TYPE=ext4\nLABEL=DATA\nPART_ENTRY_SCHEME=gpt\nPART_ENTRY_TYPE=0fc63daf-8483-4772-8e79-3d69d8477de4\n", 0, 0 },
+    { "sdx2", "PART_ENTRY_SCHEME=gpt\nPART_ENTRY_TYPE=0fc63daf-8483-4772-8e79-3d69d8477de4\n", 0, 0 },
     { "sdx3", "TYPE=vfat\nLABEL=EFI\nPART_ENTRY_SCHEME=gpt\nPART_ENTRY_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n", 8, 115 },
     { "sdy", "", 8, 128 },
     { "sdy1", "TYPE=vfat\nLABEL=LUN1\n", 8, 129 },
@@ -123,6 +129,7 @@ static const struct block {
     { "sdm3", "TYPE=vfat\nLABEL=PLAIN\nUUID=bbbb-0002\n", 8, 227 },
     { "sdn", "", 8, 240 },
     { "sdn1", "TYPE=vfat\nLABEL=FAILCLOSED\n", 8, 241 },
+    { "ambiguous", "TYPE=ext4\nLABEL=AMBIGUOUS\n", 8, 242 },
 };
 #define NBLOCKS (int)(sizeof blocks / sizeof blocks[0])
 
@@ -141,19 +148,45 @@ static dev_t block_dev(const struct block *b)
 
 static FILE *fixture_fopen(const char *path, const char *mode)
 {
-    if (strcmp(path, "/proc/self/mountinfo") == 0) return fmemopen(table, strlen(table), "r");
+    if (strcmp(path, "/proc/self/mountinfo") == 0) {
+        if (mountinfo_unreadable) { errno = EACCES; return NULL; }
+        return fmemopen(table, strlen(table), "r");
+    }
     return fopen(path, mode);
 }
 
-static FILE *fixture_popen(const char *cmd, const char *mode)
+/* Regular files yield real filesystem metadata from libblkid. A regular
+ * file cannot supply kernel partition-entry details, so supply those keys
+ * from the synthetic partition table. */
+static const struct block *probe_block;
+static blkid_probe fixture_new_probe(const char *path)
 {
-    static char none[] = "";
-    const char *dev = strstr(cmd, "/dev/");
-    char name[32];
-    (void)mode;
-    assert(dev && sscanf(dev + 5, "%31s", name) == 1);
-    const struct block *b = block_named(name);
-    return fmemopen(b && b->blkid[0] ? (char *)b->blkid : none, b && b->blkid[0] ? strlen(b->blkid) : 1, "r");
+    assert(strncmp(path, dev_root, strlen(dev_root)) == 0);
+    probe_block = block_named(strrchr(path, '/') + 1);
+    return blkid_new_probe_from_filename(path);
+}
+
+static int fixture_safeprobe(blkid_probe pr)
+{
+    if (probe_block && !strcmp(probe_block->name, "ambiguous")) return -2;
+    return probe_block && !strncmp(probe_block->blkid, "TYPE=", 5) ? 0 : blkid_do_safeprobe(pr);
+}
+
+static int fixture_lookup(blkid_probe pr, const char *key, const char **out, size_t *len)
+{
+    static char value[128];
+    if (probe_block) {
+        const char *s = probe_block->blkid;
+        size_t n = strlen(key);
+        for (; *s; s += strcspn(s, "\n") + 1) {
+            if (strncmp(s, key, n) || s[n] != '=') continue;
+            snprintf(value, sizeof value, "%.*s", (int)strcspn(s + n + 1, "\n"), s + n + 1);
+            *out = value;
+            if (len) *len = strlen(value) + 1;
+            return 0;
+        }
+    }
+    return blkid_probe_lookup_value(pr, key, out, len);
 }
 
 static int fixture_stat(const char *path, struct stat *st)
@@ -360,7 +393,7 @@ static int mounted_at(const char *label)
 {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/%s", top, label);
-    return mounted(path);
+    return mounted(path, 0) == 1;
 }
 
 static struct drive *drive_at(const char *label)
@@ -410,7 +443,8 @@ int main(int argc, char **argv)
 {
     char path[PATH_MAX], other[PATH_MAX];
     struct stat st;
-    assert(argc == 2 && strlen(argv[1]) < 200);
+    assert(argc == 3 && strlen(argv[1]) < 200);
+    storage_cli = argv[2];
     snprintf(root, sizeof root, "%s", argv[1]);
     assert(mkdir(root, 0755) == 0);
     assert(realpath(argv[1], root));
@@ -435,6 +469,21 @@ int main(int argc, char **argv)
     put(swaps, "Filename Type Size Used Priority\n/dev/sdp1 partition 1024 0 -2\n");
 
     usb_disk("1-1", "6:0:0:0", "sdx", (const char *const[]){ "sdx1", "sdx2", "sdx3", NULL }, 0);
+    snprintf(path, sizeof path, "%s/sdx2", dev_root);
+    int fsfd = open(path, O_WRONLY | O_CLOEXEC);
+    assert(fsfd >= 0 && ftruncate(fsfd, 32 * 1024 * 1024) == 0 && close(fsfd) == 0);
+    char mkfs_error[512];
+    assert(base_run_capture((char *[]){ "mkfs.ext4", "-q", "-F", "-L", "DATA", "-U",
+               "bfb09313-eed1-47f1-82bf-50b3c8c96875", path, NULL },
+               NULL, 0, mkfs_error, sizeof mkfs_error, 10000) == 0);
+    struct probe p;
+    assert(probe("sdx2", &p) == 0 && !strcmp(p.type, "ext4") && !strcmp(p.label, "DATA") &&
+           !strcmp(p.uuid, "bfb09313-eed1-47f1-82bf-50b3c8c96875"));
+    puts("PASS libblkid reads filesystem type, label and UUID from a sparse ext4 image");
+    snprintf(path, sizeof path, "%s/ambiguous", dev_root);
+    put(path, "");
+    assert(probe("ambiguous", &p) < 0 && !p.type[0]);
+    puts("PASS an ambiguous libblkid probe cannot supply a filesystem to mount");
     usb_disk("1-1", "6:0:0:1", "sdy", (const char *const[]){ "sdy1", NULL }, 0);
     usb_disk("1-2", "6:0:0:0", "sds", (const char *const[]){ "sds1", "sds2", NULL }, 0);
     usb_disk("1-3", "6:0:0:0", "sdq", (const char *const[]){ "sdq1", "sdq2", NULL }, 0);
@@ -497,7 +546,7 @@ int main(int argc, char **argv)
     assert(!strstr(table, "/dev/sds2") && strstr(table, "/dev/sds1") == strstr(admin, "/dev/sds1") - admin + table);
     puts("PASS a disk with a part mounted elsewhere, held by dm or used as swap is left alone (no second mount)");
     snprintf(path, sizeof path, "%s/MY DISK", top);
-    assert(strcmp(last_target, path) == 0 || mounted(path));
+    assert(strcmp(last_target, path) == 0 || mounted(path, 0) == 1);
     puts("PASS every mount goes on a folder's descriptor (/proc/self/fd/N) made in Drives, never by path");
 
     /* ---- A medium changed under its mount ---- */
@@ -522,12 +571,27 @@ int main(int argc, char **argv)
     puts("PASS once the partitions were read again (BLKRRPART), the new card is mounted");
 
     /* ---- Ejecting ---- */
+    before = unmounts;
+    mountinfo_unreadable = 1;
+    assert(strncmp(eject_answers("MY DISK"), "error\tMY DISK\tcannot read /proc/self/mountinfo:",
+                   strlen("error\tMY DISK\tcannot read /proc/self/mountinfo:")) == 0);
+    mountinfo_unreadable = 0;
+    assert(unmounts == before && ncdbs == 0 && mounted_at("MY DISK"));
+    size_t end = strlen(table);
+    snprintf(path, sizeof path, "%s/DATA", top);
+    snprintf(table + end, sizeof table - end, "900 1 0:77 / %s rw - fuse.rclone cloud: rw\n", path);
+    const char *answer = eject_answers("MY DISK");
+    assert(strncmp(answer, "error\tMY DISK\tsdx2 is mounted at ", strlen("error\tMY DISK\tsdx2 is mounted at ")) == 0);
+    assert(unmounts == before && ncdbs == 0);
+    table[end] = '\0';
+    puts("PASS unreadable mountinfo and a hidden partition mount refuse eject before any unmount or device command");
+
     snprintf(other, sizeof other, "%s/data", root);
     put(other, "open");
     process(4242, "editor\n", "0::/app_web/main\n", other);
     process(4243, "idle\n", "0::/p3\n", "/dev/null");
     before = unmounts;
-    const char *answer = eject_answers("MY DISK");
+    answer = eject_answers("MY DISK");
     assert(strcmp(answer, "busy\tMY DISK\teditor (web)") == 0);
     assert(unmounts == before && mounted_at("MY DISK") && mounted_at("DATA"));
     puts("PASS a drive in use is not ejected, and the program and its container are named (fuser -m)");
@@ -605,23 +669,33 @@ int main(int argc, char **argv)
         "{\n"
         "  \"schema\": 1,\n"
         "  \"volumes\": [\n"
-        "    {\"name\": \"v1\", \"auto_mount\": false, \"fs_uuid\": \"\", \"members\": [{\"part_uuid\": \"11111111-2222-3333-4444-555555555555\"}]},\n"
-        "    {\"name\": \"v2\", \"auto_mount\": false, \"fs_uuid\": \"66666666-7777-8888-9999-AAAAAAAAAAAA\", \"members\": [{\"part_uuid\": \"\"}]}\n"
+        "    {\"name\": \"v1\", \"topology\": \"single\", \"fs\": \"ext4\", \"role\": \"data\", \"encrypt\": \"luks\",\n"
+        "     \"auto_mount\": false, \"members\": [{\"part_uuid\": \"11111111-2222-3333-4444-555555555555\",\n"
+        "       \"luks_uuid\": \"AAAA-0003\", \"mapper\": \"locachy-vol-v1-1\"}]},\n"
+        "    {\"name\": \"v2\", \"topology\": \"single\", \"fs\": \"ext4\", \"role\": \"data\",\n"
+        "     \"auto_mount\": false, \"fs_uuid\": \"66666666-7777-8888-9999-AAAAAAAAAAAA\", \"members\": [{}]}\n"
         "  ]\n"
         "}\n");
     usb_disk("1-5", "6:0:0:0", "sdm", (const char *const[]){ "sdm1", "sdm2", "sdm3", NULL }, 0);
     scan();
     assert(!mounted_at("VOLPART") && !mounted_at("VOLFS") && mounted_at("PLAIN"));
-    puts("PASS members registered in volumes.json (by part_uuid or fs_uuid, auto_mount=false) are skipped; unregistered partitions still mount");
+    assert(managed_volume(&(struct probe){ .uuid = "aAaA-0003" }));
+    puts("PASS members registered by PARTUUID, filesystem UUID or LUKS UUID count even with auto_mount=false");
 
-    put(volumes_path, "{not-valid-json");
     usb_disk("1-6", "6:0:0:0", "sdn", (const char *const[]){ "sdn1", NULL }, 0);
-    scan();
-    assert(!mounted_at("FAILCLOSED"));
+    const char *bad_manifests[] = {
+        "{not-valid-json", "{\"schema\":1,\"volumes\":{}}", "{\"schema\":1,\"volumes\":[{}]}",
+        "{\"schema\":1,\"volumes\":[{\"name\":\"hidden\"}],\"volumes\":[]}",
+    };
+    for (size_t i = 0; i < sizeof bad_manifests / sizeof *bad_manifests; i++) {
+        put(volumes_path, bad_manifests[i]);
+        scan();
+        assert(volumes_bad && !mounted_at("FAILCLOSED"));
+    }
     unlink(volumes_path);
     scan();
     assert(mounted_at("FAILCLOSED"));
-    puts("PASS malformed volumes.json fails closed (pauses automount) and recovers once valid/removed");
+    puts("PASS invalid JSON, invalid manifest structure and duplicate keys pause automount; removing the manifest resumes it");
 
     /* ---- ~/Drives itself ---- */
     snprintf(path, sizeof path, "%s/elsewhere", root);

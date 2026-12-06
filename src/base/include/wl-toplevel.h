@@ -51,7 +51,7 @@ struct wl_toplevel_ops {
     int prepend;     /* 1: new windows first; 0: in the order they came */
     int keep_closed;
     void (*on_new)(struct wl_toplevel *t);
-    void (*on_title)(struct wl_toplevel *t, int qemu); /* qemu: wl_toplevel_set_title's answer */
+    void (*on_title)(struct wl_toplevel *t, int qemu); /* qemu: title-dependent owner, e.g. a QEMU window */
     void (*on_app_id)(struct wl_toplevel *t);
     void (*on_output_enter)(struct wl_toplevel *t, struct wl_output *o);
     void (*on_state)(struct wl_toplevel *t, int was_activated);
@@ -75,18 +75,7 @@ int wl_toplevel_list_bind(struct wl_toplevel_list *l, struct wl_registry *r, uin
 /* t->next: the wl_toplevel_next_fn of a wl_toplevel_list. */
 struct wl_toplevel *wl_toplevel_next(struct wl_toplevel *t);
 
-/* A zwlr_foreign_toplevel_handle_v1 state array: activated, minimized. */
-void wl_toplevel_decode_state(struct wl_array *states, int *activated, int *minimized);
-
-/* The title (NULL: none) and app id kept. set_title returns 1 when the
- * window's owner depends on its title (a VM's QEMU window, its -name). */
-int wl_toplevel_set_title(struct wl_toplevel *t, const char *title);
-void wl_toplevel_set_app_id(struct wl_toplevel *t, const char *app_id);
-
-/* The window entered or left screen o. drop_output: screen o is gone,
- * taken out of each window from first on (the others' order kept). */
-void wl_toplevel_output_enter(struct wl_toplevel *t, struct wl_output *o);
-void wl_toplevel_output_leave(struct wl_toplevel *t, struct wl_output *o);
+/* Remove the screen from every window in the list. */
 void wl_toplevel_drop_output(struct wl_toplevel *first, struct wl_output *o);
 
 /* The container of t: the one its app id names (t->container), else its

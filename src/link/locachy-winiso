@@ -57,6 +57,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (str(Path(__file__).resolve().parent), "/usr/local/lib/locachy") if d not in sys.path]
 try:
     import locachy_config  # the one rc.conf reader and locked, atomic file writer
+    import locachy_network
     import locachy_sys  # netns_argv / in_net: the one way into locachy-net
 except ImportError as _e:
     sys.exit(f"locachy-winiso: the LOCachy Python package is not installed ({_e}): rc.conf cannot be read")
@@ -279,7 +280,7 @@ def cmd_languages(args):
         for tag, (name, row) in sorted(LANGUAGES.items())
     ]
     if args.json:
-        print(json.dumps(items, indent=2, sort_keys=True))
+        locachy_sys.print_json(items)
     elif args.tsv:
         for it in items:
             print(f"{it['tag']}\t{it['label']}")
@@ -348,17 +349,12 @@ def as_nobody(cmd):
 def fetch_text(url, what, max_bytes, referer=None, cookie_jar=None, max_redirs=3):
     """One bounded HTTPS answer from Microsoft. As root, curl runs as nobody;
     its only file output is the session cookie jar."""
-    cmd = ["curl", "--disable", "--fail", "--silent", "--show-error",
-           "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
-           "--connect-timeout", "20", "--max-time", "60", "--max-filesize", str(max_bytes),
-           "--user-agent", USER_AGENT]
-    if max_redirs > 0:
-        cmd += ["--location", "--max-redirs", str(max_redirs)]
+    transfer = ["--connect-timeout", "20", "--user-agent", USER_AGENT]
     if cookie_jar is not None:
-        cmd += ["--cookie", str(cookie_jar), "--cookie-jar", str(cookie_jar)]
+        transfer += ["--cookie", str(cookie_jar), "--cookie-jar", str(cookie_jar)]
     if referer:
-        cmd += ["--referer", referer]
-    cmd += ["--", url]
+        transfer += ["--referer", referer]
+    cmd = locachy_network.https_argv(url, max_time=60, max_bytes=max_bytes, max_redirs=max_redirs, transfer=transfer)
     try:
         p = subprocess.run(as_nobody(cmd), stdin=subprocess.DEVNULL, capture_output=True, cwd="/", timeout=75)
     except subprocess.TimeoutExpired:
@@ -382,16 +378,9 @@ def published_sha256(page, row):
 def api_errors(answer):
     """Collect error entries from Microsoft's API JSON (top-level or ValidationContainer)."""
     entries = []
-    containers = [answer]
-    vc = answer.get("ValidationContainer")
-    if isinstance(vc, dict):
-        containers.append(vc)
-    for container in containers:
-        raw = container.get("Errors")
-        if isinstance(raw, list):
-            entries.extend(raw)
-        elif raw:
-            entries.append(raw)
+    for container in (answer, answer.get("ValidationContainer")):
+        if isinstance(container, dict) and (raw := container.get("Errors")):
+            entries.extend(raw if isinstance(raw, list) else [raw])
     return entries
 
 
@@ -419,6 +408,21 @@ def format_errors(errors):
 def refusal_failure(said):
     return MicrosoftFailure(f"Microsoft refused the automated download (it does over Tor, VPNs and some "
                             f"networks; its answer: {said[:200]})")
+
+
+def parse_api_answer(text, invalid, source):
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        raise (refusal_failure(text.strip()) if "sentinel" in text.lower() else MicrosoftFailure(invalid)) from None
+    if not isinstance(answer, dict):
+        raise MicrosoftFailure(invalid)
+    if errors := api_errors(answer):
+        said = format_errors(errors) or text.strip()
+        if any(is_sentinel_error(e) for e in errors):
+            raise refusal_failure(said)
+        raise MicrosoftFailure(f"{source} returned an error ({said[:200]})")
+    return answer
 
 
 def download_link(page, page_url, name, cookie_jar):
@@ -453,20 +457,8 @@ def download_link(page, page_url, name, cookie_jar):
     text = fetch_text(f"{api}getskuinformationbyproductedition?profile={PROFILE}&productEditionId={edition}"
                       f"&SKU=undefined&friendlyFileName=undefined&Locale=en-US&sessionID={session}",
                       "Microsoft's language list", API_MAX, cookie_jar=cookie_jar)
-    try:
-        answer = json.loads(text)
-    except ValueError:
-        if "sentinel" in text.lower():
-            raise refusal_failure(text.strip()) from None
-        raise MicrosoftFailure(f"Microsoft's language list is not a usable answer ({text.strip()[:200]})") from None
-    if not isinstance(answer, dict):
-        raise MicrosoftFailure(f"Microsoft's language list is not a usable answer ({text.strip()[:200]})")
-    errors = api_errors(answer)
-    if errors:
-        said = format_errors(errors) or text.strip()
-        if any(is_sentinel_error(e) for e in errors):
-            raise refusal_failure(said)
-        raise MicrosoftFailure(f"Microsoft's language list returned an error ({said[:200]})")
+    answer = parse_api_answer(text, f"Microsoft's language list is not a usable answer ({text.strip()[:200]})",
+                              "Microsoft's language list")
     skus = answer.get("Skus")
     if not isinstance(skus, list):
         raise MicrosoftFailure("Microsoft's language list is not a usable answer (missing or invalid Skus)")
@@ -478,20 +470,7 @@ def download_link(page, page_url, name, cookie_jar):
     text = fetch_text(f"{api}GetProductDownloadLinksBySku?profile={PROFILE}&productEditionId=undefined"
                       f"&SKU={ids[0]}&friendlyFileName=undefined&Locale=en-US&sessionID={session}",
                       "Microsoft's download link", API_MAX, referer=page_url, cookie_jar=cookie_jar)
-    try:
-        answer = json.loads(text)
-    except ValueError:
-        if "sentinel" in text.lower():
-            raise refusal_failure(text.strip()) from None
-        raise MicrosoftFailure("Microsoft's download service gave no usable answer") from None
-    if not isinstance(answer, dict):
-        raise MicrosoftFailure("Microsoft's download service gave no usable answer")
-    errors = api_errors(answer)
-    if errors:
-        said = format_errors(errors) or text.strip()
-        if any(is_sentinel_error(e) for e in errors):
-            raise refusal_failure(said)
-        raise MicrosoftFailure(f"Microsoft's download service returned an error ({said[:200]})")
+    answer = parse_api_answer(text, "Microsoft's download service gave no usable answer", "Microsoft's download service")
     raw_opts = answer.get("ProductDownloadOptions")
     options = [o for o in raw_opts if isinstance(o, dict)] if isinstance(raw_opts, list) else []
     by_type = [o for o in options if type(o.get("DownloadType")) is int and o.get("DownloadType") == 1]
@@ -529,10 +508,11 @@ def iso_basename(link):
 
 def probe_range(link):
     """Send one GET with Range: bytes=0-0 to an already validated ISO URL."""
-    cmd = ["curl", "--disable", "--globoff", "--fail", "--silent", "--show-error",
-           "--proto", "=https", "--tlsv1.2", "--connect-timeout", "20", "--max-time", "60",
-           "--range", "0-0", "--max-filesize", "1", "--user-agent", USER_AGENT,
-           "--output", "/dev/null", "--write-out", "%{http_code}\n%{size_download}\n%header{content-range}\n", "--", link]
+    cmd = locachy_network.https_argv(
+        link, connect_timeout=20, max_time=60, max_bytes=1,
+        transfer=("--globoff", "--range", "0-0", "--user-agent", USER_AGENT,
+                  "--output", "/dev/null", "--write-out", "%{http_code}\n%{size_download}\n%header{content-range}\n"),
+    )
     try:
         p = subprocess.run(as_nobody(cmd), stdin=subprocess.DEVNULL, capture_output=True,
                            cwd="/", timeout=75, text=True, errors="replace")
@@ -661,7 +641,7 @@ def link_verified_fd(fd, part, final):
         os.fsync(fd)
         os.replace(tmp, final)
         linked = False
-        fsync_dir(ISO_DIR)
+        locachy_sys.sync_directory(ISO_DIR)
     finally:
         if linked:
             try:
@@ -694,30 +674,14 @@ def ensure_dirs():
     return partial, dl, lock
 
 
-def publish_text(path, text, mode=0o644):
-    """A whole record file through locachy_config's locked atomic transaction (TARGET.lock,
-    temporary, fsync, rename, directory fsync); mode for a new file."""
-    existed = os.path.lexists(path)
-    locachy_config.transaction(os.path.abspath(path), lambda _old: text.encode("utf-8"))
-    if not existed:
-        os.chmod(path, mode)
-
-
-def fsync_dir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def curl_download(link, part):
     """One curl run (as nobody when real host root, inside locachy-net) that
     continues part where it ends. (status, HTTP code)."""
-    cmd = ["curl", "--disable", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
-           "--tlsv1.2", "--max-redirs", "5", "--continue-at", "-", "--connect-timeout", "30",
-           "--speed-limit", "1024", "--speed-time", "120", "--no-progress-meter",
-           "--user-agent", USER_AGENT, "--output", str(part), "--write-out", "%{http_code}", "--", link]
+    cmd = locachy_network.https_argv(
+        link, max_redirs=5, connect_timeout=30, display=("--no-progress-meter",),
+        transfer=("--continue-at", "-", "--speed-limit", "1024", "--speed-time", "120",
+                  "--user-agent", USER_AGENT, "--output", str(part), "--write-out", "%{http_code}"),
+    )
     proc = subprocess.Popen(as_nobody(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             cwd="/", text=True, errors="replace")
     while True:
@@ -856,7 +820,7 @@ def fetch_chain(tag, partial, dl):
     if before != {"sha256": expected, "source": base}:
         # Another build (or nothing known of it): its bytes are not this ISO's.
         unlink_in_dir(part)
-        publish_text(meta, json.dumps({"sha256": expected, "source": base}) + "\n", 0o600)
+        locachy_config.write_json_record(meta, {"sha256": expected, "source": base}, indent=None, sort_keys=False)
     else:
         try:
             st = os.lstat(part)
@@ -879,12 +843,12 @@ def fetch_chain(tag, partial, dl):
         final_st = os.fstat(fd)
     finally:
         os.close(fd)
-    publish_text(record_of(final), json.dumps({
+    locachy_config.write_json_record(record_of(final), {
         "sha256": expected, "size": final_st.st_size,
         "mtime_ns": final_st.st_mtime_ns, "ino": final_st.st_ino, "dev": final_st.st_dev,
         "version": WIN_VERSION, "language": tag,
         "microsoft_name": base, "published_row": f"{row} 64-bit", "page": page_url,
-        "verified": int(time.time())}, indent=1, sort_keys=True) + "\n")
+        "verified": int(time.time())}, mode=0o644, indent=1)
     meta.unlink(missing_ok=True)
     update_current(final)
     say(f"verified: SHA-256 {expected}")
@@ -899,7 +863,7 @@ def update_current(iso):
     tmp.unlink(missing_ok=True)
     os.symlink(iso.name, tmp)
     os.replace(tmp, link)
-    fsync_dir(ISO_DIR)
+    locachy_sys.sync_directory(ISO_DIR)
 
 
 def cmd_fetch(args):
@@ -927,24 +891,20 @@ def cmd_fetch(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="locachy-winiso", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for cmd, func in (("path", cmd_path), ("fetch", cmd_fetch)):
-        p = sub.add_parser(cmd)
-        p.add_argument("kind", choices=("windows", "virtio-win"))
-        p.add_argument("--lang", default=None, help="language tag or locale (en-US, zh_CN.UTF-8)")
-        if cmd == "path":
-            p.add_argument("--verify", action="store_true",
-                           help="recompute SHA-256 even when file metadata matches the verification record")
-        p.set_defaults(func=func)
-    p = sub.add_parser("check", help="verify Microsoft's download chain without downloading the ISO")
-    p.add_argument("--lang", default=None, help="language tag or locale (en-US, zh_CN.UTF-8)")
-    p.add_argument("--verify", action="store_true",
-                   help="also recompute SHA-256 of any locally stored ISO for the chosen language")
-    p.set_defaults(func=cmd_check)
-    p = sub.add_parser("languages", help="list supported BCP-47 language tags and display names")
-    fmt = p.add_mutually_exclusive_group()
+    lang = ("--lang", dict(help="language tag or locale (en-US, zh_CN.UTF-8)"))
+    media = (("kind", dict(choices=("windows", "virtio-win"))), lang)
+    commands = locachy_sys.add_subcommands(sub, {
+        "path": dict(func=cmd_path, args=(*media, ("--verify", dict(action="store_true",
+            help="recompute SHA-256 even when file metadata matches the verification record")))),
+        "fetch": dict(func=cmd_fetch, args=media),
+        "check": dict(func=cmd_check, help="verify Microsoft's download chain without downloading the ISO",
+            args=(lang, ("--verify", dict(action="store_true",
+                  help="also recompute SHA-256 of any locally stored ISO for the chosen language")))),
+        "languages": dict(func=cmd_languages, help="list supported BCP-47 language tags and display names"),
+    })
+    fmt = commands["languages"].add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="output language list as JSON")
     fmt.add_argument("--tsv", action="store_true", help="output language list as tab-separated TAG\\tLABEL")
-    p.set_defaults(func=cmd_languages)
     args = parser.parse_args(argv)
     for name, value in (("LOCACHY_WINISO_MS_BASE", MS_BASE), ("LOCACHY_WINISO_TAGS_BASE", TAGS_BASE),
                         ("LOCACHY_WINISO_OVDF_BASE", OVDF_BASE), ("LOCACHY_WINISO_LINK_PREFIX", LINK_PREFIX)):

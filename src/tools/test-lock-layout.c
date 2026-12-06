@@ -10,10 +10,8 @@
 #define screen_cols test_screen_cols
 #define screen_rows test_screen_rows
 #define screen_pixels test_screen_pixels
-#define screen_is_extended test_screen_is_extended
-#define screen_output_count test_screen_output_count
 #define screen_output_current test_screen_output_current
-#define screen_output_select test_screen_output_select
+#define screen_draw_outputs test_screen_draw_outputs
 #define screen_fill_px test_screen_fill_px
 #define screen_text test_screen_text
 #define screen_bar test_screen_bar
@@ -31,12 +29,20 @@ static char picture[2][80][200];
 int screen_cols(void) { return columns[selected]; }
 int screen_rows(void) { return row_count[selected]; }
 void screen_pixels(int *w, int *h) { *w = pixels_w[selected]; *h = pixels_h[selected]; }
-int screen_is_extended(void) { return extended_fixture; }
-int screen_output_count(void) { return count; }
 int screen_output_current(void) { return selected; }
-int screen_output_select(int i) {
-    if (i < 0 || i >= count) return -1;
-    int was = selected; selected = i; return was;
+void screen_draw_outputs(int input, void (*paint)(int, int, void *), void *arg)
+{
+    assert(input == selected);
+    if (extended_fixture) {
+        for (int i = 0; i < count; i++) {
+            if (i == input) continue;
+            selected = i;
+            paint(i, 0, arg);
+        }
+    }
+    selected = input;
+    paint(input, 1, arg);
+    screen_flush();
 }
 void screen_fill_px(int x, int y, int w, int h, uint32_t color) {
     assert(x == 0 && y == 0 && w == pixels_w[selected] && h == pixels_h[selected] && color == BG);
@@ -70,18 +76,18 @@ static void check(void) {
         assert(line_of(i, "Fingerprint: waiting") > prompt);
         assert(line_of(i, "Face: waiting") > prompt);
     }
-    assert(!strcmp(typed, "abc") && ntyped == 3 && ways[0].a.pid == 123 && ways[0].a.asking);
+    assert(!strcmp(typed, "abc") && password.caret == 3 && ways[0].a.pid == 123 && ways[0].a.asking);
 }
 int main(void) {
     snprintf(user, sizeof user, "example");
-    snprintf(typed, sizeof typed, "abc"); ntyped = 3;
+    assert(ui_edit_replace(&password, "abc"));
     snprintf(status_line, sizeof status_line, "Wrong password.");
     ways[0].a.pid = 123; ways[0].a.asking = 1;
     snprintf(ways[0].a.prompt, sizeof ways[0].a.prompt, "Password:");
     ways[1].on = ways[2].on = 1;
     ways[1].a.pid = 124; ways[2].a.pid = 125;
     selected = 1;
-    draw();
+    screen_draw_outputs(screen_output_current(), draw_output, NULL);
     check();
     assert(selected == 1 && flushes == 1);
     puts("PASS lock lays out one shared authentication state natively on 1366x768 and 1920x1080 outputs");
@@ -89,17 +95,17 @@ int main(void) {
      * fitted shared image, and no password/error pushed below the footer. */
     row_count[0] = 13; columns[0] = 48;
     pixels_w[1] = 1080; pixels_h[1] = 1920; row_count[1] = 79; columns[1] = 90;
-    draw(); check();
+    screen_draw_outputs(screen_output_current(), draw_output, NULL); check();
     assert(selected == 1);
     puts("PASS lock compacts short screens independently while retaining a portrait output's native layout");
     count = 1; selected = 0;
-    draw(); check();
+    screen_draw_outputs(screen_output_current(), draw_output, NULL); check();
     count = 2; selected = 1;
-    draw(); check();
+    screen_draw_outputs(screen_output_current(), draw_output, NULL); check();
     assert(selected == 1 && ways[0].a.pid == 123 && !strcmp(typed, "abc"));
     puts("PASS lock redraw after output removal/reappearance preserves the password and PAM transaction");
     extended_fixture = 0; selected = 0;
-    draw(); check();
+    screen_draw_outputs(screen_output_current(), draw_output, NULL); check();
     puts("PASS lock retains one safely mirrored layout when native per-output mode is unavailable");
     return 0;
 }

@@ -29,7 +29,6 @@ Boundaries, by design:
   is not guarded, and neither is anything that writes to the host without pacman.
 """
 import os
-from pathlib import Path
 import select
 import sys
 
@@ -63,29 +62,6 @@ def published_mismatch():
     except ImportError as e:
         return f"the published repository databases cannot be checked ({e})"
     return module.published_mismatch(PACMAN_SYNC, PACMAN_CONF, module.RECORD)
-
-
-def comm(pid):
-    try:
-        return Path(f"/proc/{pid}/comm").read_text().strip()
-    except OSError:
-        return ""
-
-
-def pacman_pid():
-    """The nearest ancestor whose program is pacman, or None."""
-    pid = os.getppid()
-    for _ in range(64):
-        if pid <= 1:
-            return None
-        if comm(pid) == "pacman":
-            return pid
-        try:
-            tail = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[-1].split()
-            pid = int(tail[1])
-        except (OSError, ValueError, IndexError):
-            return None
-    return None
 
 
 def fail(message):
@@ -128,8 +104,8 @@ def pre():
         return fail(f"cannot tell whether this is a system job: {e}; the transaction is refused")
     if mode != "queue":
         return 0  # a job holds the domain for its own pacman; offline has none
-    pid = pacman_pid()
-    if pid is None or not module.pacman_ancestor():
+    pid = module.pacman_ancestor()
+    if pid is None:
         return fail("not run by pacman; the transaction is refused")
     try:
         import locachy_transaction as transaction
@@ -151,7 +127,7 @@ def pre():
     except OSError as e:
         os.close(fd)
         return fail(f"cannot follow pacman ({e}); nothing changed")
-    if comm(pid) != "pacman" or not pacman_pid_is(pid):
+    if module.pacman_ancestor(target=pid) != pid:
         os.close(pidfd)
         os.close(fd)
         return fail("pacman changed while it was followed; nothing changed")
@@ -161,22 +137,6 @@ def pre():
     os.close(fd)
     os.close(pidfd)
     return 0
-
-
-def pacman_pid_is(pid):
-    """Whether pid is still an ancestor of this hook (identity after pidfd)."""
-    current = os.getppid()
-    for _ in range(64):
-        if current == pid:
-            return True
-        if current <= 1:
-            return False
-        try:
-            tail = Path(f"/proc/{current}/stat").read_text().rsplit(")", 1)[-1].split()
-            current = int(tail[1])
-        except (OSError, ValueError, IndexError):
-            return False
-    return False
 
 
 def main(argv):

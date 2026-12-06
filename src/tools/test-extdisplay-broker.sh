@@ -60,8 +60,7 @@ else
 fi
 gcc $cflags $(pkg-config --cflags openssl) -o "$out/test-extdisplay-broker-tls" "$src/tools/test-extdisplay-broker-tls.c" \
     "$src/progs/extdisplay-broker-tls.c" $BASE_TEST_LINK $(pkg-config --libs openssl)
-gcc $cflags $(pkg-config --cflags avahi-core) -o "$out/extdisplay-advertise-test" \
-    "$src/progs/extdisplay-advertise.c" $BASE_TEST_LINK $(pkg-config --libs avahi-core)
+LOCACHY_BASE_LIB="${LOCACHY_BASE_LIB:-$out/base-lib}" sh "$src/tools/test-extdisplay-discovery.sh" --build-only "$out"
 gcc $cflags -o "$out/test-extdisplay-broker-ctl" "$src/tools/test-extdisplay-broker-ctl.c" $BASE_TEST_LINK
 
 # code
@@ -217,6 +216,7 @@ else
 # Scratch driver for the lease scenarios (not part of the repository).
 # Runs inside `unshare --user --map-auto --map-root-user --net --mount`.
 # argv: WORK (the directory holding home, nmcli, state, the broker and ctl)
+import base64
 import os
 import queue
 import subprocess
@@ -311,6 +311,8 @@ class Broker:
                 raise TimeoutError("waiting for " + prefix)
             if line is None:
                 raise EOFError("closed while waiting for " + prefix)
+            if line.startswith("< code ") or (prefix == "< ready " and line.startswith("< paired")):
+                raise RuntimeError("broker sent credentials or paired before ready")
             if line.startswith(prefix):
                 return line
 
@@ -353,21 +355,21 @@ def nm_state(name):
 
 def scenario_lease():
     b = Broker()
-    b.send("scan")
+    b.send("snapshot")
     listing = b.collect("< end")
     names = [x.split()[2] for x in listing if x.startswith("< iface ")]
     check("scan lists the fixture devices only", names == ["extdisplay0", "extdisplaypeer"], str(listing))
-    b.send("pair dum0")
+    b.send("pair dum0 1 02:00:00:00:00:01")
     reply = b.expect("< ")
     check("non-fixture driver refused", reply == "< error not a Thunderbolt/USB4 network interface", reply)
     check("refused pair leaves the device alone", home_has("dum0"))
-    b.send("pair extdisplay0")
-    lease = b.expect("< lease ")
-    code = b.expect("< code ")
-    parts = lease.split()
-    check("lease line names device, link-local and port",
-          len(parts) == 5 and parts[2] == "extdisplay0" and parts[3].startswith("fe80:") and parts[4] == "27183", lease)
-    check("code has 26 symbols in groups", len(code[7:].replace("-", "")) == 26 and code.count("-") == 6, code)
+    select(b, listing=listing)
+    ready = b.expect("< ready ")
+    parts = ready.split()
+    check("ready names device, link-local and port",
+          len(parts) == 5 and parts[2] == "extdisplay0" and parts[3].startswith("fe80:") and parts[4] == "27183", ready)
+    code = discovery_code(parts[3], parts[4])
+    check("DNS-SD code has 26 symbols in groups", len(code.replace("-", "")) == 26 and code.count("-") == 6)
     check("device left the home namespace", not home_has("extdisplay0"))
     pump = pump_of(b.pid)
     check("pump process found", pump is not None)
@@ -408,20 +410,8 @@ def scenario_lease():
     print("   broker log: " + " | ".join(b.stderr_lines[-6:]))
 
 
-ALPH = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-
-
 def decode_code(code):
-    """Independent decoder for the displayed code (26 symbols, '-' ignored)."""
-    bits, n, out = 0, 0, bytearray()
-    for ch in code.replace("-", ""):
-        bits = (bits << 5) | ALPH.index(ch)
-        n += 5
-        if n >= 8:
-            n -= 8
-            out.append((bits >> n) & 0xFF)
-            bits &= (1 << n) - 1
-    return bytes(out)
+    return base64.b32decode(code.replace("-", "") + "======")
 
 
 def client(pump, addr, port, key_hex, identity="locachy-extdisplay-v1", mode="pair"):
@@ -431,11 +421,26 @@ def client(pump, addr, port, key_hex, identity="locachy-extdisplay-v1", mode="pa
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
+def select(b, name="extdisplay0", listing=None):
+    if listing is None:
+        b.send("snapshot")
+        listing = b.collect("< end")
+    fields = next(x.split() for x in listing if x.startswith("< iface " + name + " "))
+    b.send("pair " + " ".join((name, fields[5], fields[6])))
+
+
+def discovery_code(addr, port):
+    rc, reply = sh(W + "/discovery-peer", "lookup", "extdisplaypeer", "5")
+    fields = next((x.split() for x in reply.splitlines() if x.startswith("FOUND ")), [])
+    if rc or len(fields) != 4 or fields[1:3] != [addr, port] or fields[3] == "-":
+        raise RuntimeError("no matching pairing code in scoped DNS-SD")
+    return fields[3]
+
+
 def lease_and_code(b):
-    b.send("pair extdisplay0")
-    lease = b.expect("< lease ").split()
-    code = b.expect("< code ")[7:]
-    return lease[3], lease[4], code
+    select(b)
+    _, _, _, addr, port = b.expect("< ready ").split()
+    return addr, port, discovery_code(addr, port)
 
 
 def scenario_pair():
@@ -534,15 +539,19 @@ def scenario_eof():
 def scenario_protocol():
     b = Broker()
     b.send("cancel")
-    b.send("scan")
+    b.send("snapshot")
     listing = b.collect("< end")
     check("cancel while idle gets no reply", listing[0].startswith("< iface "), str(listing))
-    b.send("bogus")
-    check("unknown command is refused", b.expect("< ") == "< error unknown command")
+    for command in ("bogus", "scan", "watch"):
+        b.send(command)
+        check(command + ": unknown command is refused", b.expect("< ") == "< error unknown command")
+    b.send("pair extdisplay0")
+    check("name-only pair is refused", b.expect("< ") == "< error invalid pair request")
     lease_and_code(b)
-    b.send("pair extdisplaypeer")
+    fields = next(x.split() for x in listing if x.startswith("< iface extdisplaypeer "))
+    b.send("pair " + " ".join((fields[2], fields[5], fields[6])))
     check("second pair while leased: error retry busy", b.expect("< ") == "< error retry busy")
-    b.send("scan")
+    b.send("snapshot")
     check("scan while leased: error retry busy", b.expect("< ") == "< error retry busy")
     b.send("x" * 600)
     check("an overlong line is refused", b.expect("< ") == "< error line too long")
@@ -577,7 +586,7 @@ def scenario_kill():
     check("the leased device is gone with its namespace", not home_has("extdisplay0"))
     check("the record stays after an unclean end", os.path.exists(record))
     b2 = Broker()
-    b2.send("scan")
+    b2.send("snapshot")
     b2.collect("< end")
     time.sleep(0.3)
     b2.stderr_drain()
@@ -588,7 +597,7 @@ def scenario_kill():
     check("the device comes back with the same address", rc == 0, text)
     sh("ip", "link", "set", "extdisplay0", "up")
     sh("ip", "link", "set", "extdisplaypeer", "up")
-    b2.send("scan")
+    b2.send("snapshot")
     b2.collect("< end")
     time.sleep(0.3)
     b2.stderr_drain()
@@ -607,7 +616,7 @@ def scenario_watch():
     sh("ip", "link", "set", "dev", "extdisplay0", "up")
     sh("ip", "link", "set", "dev", "extdisplaypeer", "up")
     b = Broker()
-    b.send("watch")
+    b.send("snapshot")
     listing = b.collect("< end")
     lines = [x.split() for x in listing if x.startswith("< iface ")]
     check("watch snapshots include kernel index and hardware identity", len(lines) == 2 and
@@ -617,7 +626,7 @@ def scenario_watch():
     check("stale identity leaves the interface at home", home_has("extdisplay0"))
     sh("ip", "link", "set", "extdisplaypeer", "down")
     check("carrier change is reported without manual scan", b.expect("< changed") == "< changed")
-    b.send("scan")
+    b.send("snapshot")
     listing = b.collect("< end")
     fields = next(x.split() for x in listing if x.startswith("< iface extdisplay0 "))
     check("snapshot sees the carrier change", fields[4] == "down", str(fields))
@@ -676,14 +685,13 @@ def scenario_hotplug():
     sh("ip", "link", "set", "dev", "extdisplaypeer", "up")
     mac = mac_of("extdisplay0")
     b = Broker()
-    b.send("watch")
+    b.send("snapshot")
     listing = b.collect("< end")
-    fields = next(x.split() for x in listing if x.startswith("< iface extdisplay0 "))
-    b.send("pair " + fields[2] + " " + fields[5] + " " + fields[6])
-    lease = b.expect("< lease ").split()
-    code = b.expect("< code ")[7:]
+    select(b, listing=listing)
+    _, _, _, addr, port = b.expect("< ready ").split()
+    code = discovery_code(addr, port)
     pump = pump_of(b.pid)
-    c = client(None, lease[3], lease[4], decode_code(code).hex())
+    c = client(None, addr, port, decode_code(code).hex())
     check("hotplug: paired before cable pull", b.expect("< paired") == "< paired +fd")
     b.expect("plain< ")
     records = [f for f in os.listdir(W + "/state") if f.startswith("lease-") and not f.endswith(".new")]
@@ -702,7 +710,7 @@ def scenario_hotplug():
     check("hotplug: leased device destroyed on cable pull", rc == 0, text)
     check("hotplug: session ends with carrier-lost", b.expect("< ended ", timeout=15) == "< ended carrier-lost")
     c.communicate(timeout=20)
-    b.send("scan")
+    b.send("snapshot")
     empty = b.collect("< end")
     check("hotplug: no extdisplay0 after unplug",
           not any(x.startswith("< iface extdisplay0 ") for x in empty), str(empty))
@@ -717,7 +725,7 @@ def scenario_hotplug():
     except TimeoutError:
         ev = "timeout"
     check("hotplug: broker announces changed on replug", ev == "< changed", ev)
-    b.send("scan")
+    b.send("snapshot")
     listing2 = b.collect("< end")
     f2 = next((x.split() for x in listing2 if x.startswith("< iface extdisplay1 ")), None)
     check("hotplug: returning interface visible with carrier up",
@@ -738,14 +746,14 @@ def scenario_hotplug():
     if f2 is not None:
         b.send("pair " + f2[2] + " " + f2[5] + " " + f2[6])
         reply2 = wait_lease_or_error(b, timeout=10)
-        if reply2.startswith("< lease "):
+        if reply2.startswith("< ready "):
             lease2 = reply2.split()
-            code2 = b.expect("< code ", timeout=10)[7:]
             pair_ok = len(lease2) == 5 and lease2[2] == "extdisplay1" and lease2[3].startswith("fe80:")
         else:
-            lease2, code2, pair_ok = [reply2], "", False
+            lease2, pair_ok = [reply2], False
         check("hotplug: second lease succeeds without broker restart", pair_ok, str(lease2))
         if pair_ok:
+            code2 = discovery_code(lease2[3], lease2[4])
             c2 = client(None, lease2[3], lease2[4], decode_code(code2).hex())
             check("hotplug: second pair succeeds after replug", b.expect("< paired", timeout=15) == "< paired +fd")
             b.expect("plain< ")
@@ -757,15 +765,14 @@ def scenario_hotplug():
     if home_has("extdisplay1"):
         sh("ip", "link", "set", "extdisplay1", "up")
         sh("ip", "link", "set", "extdisplaypeer", "up")
-    b.send("scan")
+    b.send("snapshot")
     listing3 = b.collect("< end")
     f3 = next((x.split() for x in listing3 if x.startswith("< iface extdisplay1 ")), None)
     check("hotplug: the closed session's lease and record are kept while carrier stays",
           f3 is not None and not home_has("extdisplay1") and os.path.exists(record), str(listing3))
     if f3 is not None:
         b.send("pair " + f3[2] + " " + f3[5] + " " + f3[6])
-        b.expect("< lease ")
-        b.expect("< code ")
+        b.expect("< ready ")
         records = [f for f in os.listdir(W + "/state") if f.startswith("lease-") and not f.endswith(".new")]
         record = W + "/state/" + records[0] if records else ""
         if record and os.path.exists(record):
@@ -780,7 +787,7 @@ def scenario_hotplug():
         time.sleep(0.5)
         check("hotplug: record stays after unclean broker kill", bool(record) and os.path.exists(record))
         b3 = Broker()
-        b3.send("watch")
+        b3.send("snapshot")
         b3.collect("< end")
         check("hotplug: record stays while device is still absent", os.path.exists(record))
         rc, text = sh("ip", "link", "add", "extdisplay0", "address", mac, "type", "veth", "peer", "name", "extdisplaypeer")
@@ -795,15 +802,13 @@ def scenario_hotplug():
         # Note: returning link event settles stale record even before scan.
         time.sleep(0.1)
         check("hotplug: stale record settled on return before rescan", not os.path.exists(record))
-        b3.send("scan")
+        b3.send("snapshot")
         l4 = b3.collect("< end")
         f4 = next((x.split() for x in l4 if x.startswith("< iface extdisplay0 ")), None)
         if f4 is not None:
             b3.send("pair " + f4[2] + " " + f4[5] + " " + f4[6])
             reply4 = wait_lease_or_error(b3, timeout=10)
-            l_ok = reply4.startswith("< lease extdisplay0 ")
-            if l_ok:
-                b3.expect("< code ", timeout=10)
+            l_ok = reply4.startswith("< ready extdisplay0 ")
             check("hotplug: pair succeeds after different-path kill recovery", l_ok, reply4)
             if l_ok:
                 b3.send("cancel")
@@ -820,7 +825,7 @@ def scenario_carrier_kick():
     sh("ip", "link", "set", "dev", "extdisplay0", "up")
     sh("ip", "link", "set", "dev", "extdisplaypeer", "down")
     b = Broker()
-    b.send("watch")
+    b.send("snapshot")
     listing = b.collect("< end")
     fields = next(x.split() for x in listing if x.startswith("< iface extdisplay0 "))
     check("carrier_kick: starts with carrier down", fields[4] == "down", str(fields))
@@ -834,19 +839,11 @@ def scenario_carrier_kick():
           any("(attempt 1)" in x for x in bounces), " | ".join(b.stderr_lines))
     check("carrier_kick: bounces stop after three per lease",
           len(bounces) == 3 and not any("(attempt 4)" in x for x in bounces), " | ".join(bounces))
-    # Bring peer up; the next carrier event must advance cleanly to lease + code.
+    # Bring peer up; the next carrier event must advance to ready and advertise the code.
     sh("ip", "link", "set", "dev", "extdisplaypeer", "up")
-    got_lease = False
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        line = b.expect("< ", timeout=max(0.5, deadline - time.time()))
-        if line.startswith("< lease extdisplay0 "):
-            got_lease = True
-            break
-    check("carrier_kick: recovers to lease once carrier returns", got_lease)
-    if got_lease:
-        code = b.expect("< code ", timeout=10)
-        check("carrier_kick: produces pairing code after recovery", code.startswith("< code "), code)
+    _, _, _, addr, port = b.expect("< ready extdisplay0 ", timeout=10).split()
+    check("carrier_kick: recovers to ready once carrier returns", addr.startswith("fe80:"))
+    check("carrier_kick: advertises pairing code after recovery", bool(discovery_code(addr, port)))
     b.send("cancel")
     check("carrier_kick: cancel ends cleanly", b.expect("< ended ") == "< ended cancelled")
     finish(b, "extdisplay0")
@@ -899,8 +896,8 @@ def scenario_tb_pm():
     try:
         b = Broker()
         # Synchronize past startup (tb_pm_hold + enter_home).
-        b.send("scan")
-        b.collect("< end")
+        b.send("snapshot")
+        listing = b.collect("< end")
         check("tb_pm: PCI NHI in auto is held on while broker runs", rd(nhi_auto) == "on", rd(nhi_auto))
         check("tb_pm: host router 0-0 in auto is held on while broker runs", rd(host_ctrl) == "on", rd(host_ctrl))
         check("tb_pm: PCI NHI already on stays on", rd(nhi_on) == "on", rd(nhi_on))
@@ -909,9 +906,8 @@ def scenario_tb_pm():
         check("tb_pm: domain0 entry untouched", rd(dom_ctrl) == "auto", rd(dom_ctrl))
 
         # Forking and cancelling a pump/discovery attempt must not release the hold early.
-        b.send("pair extdisplay0")
-        b.expect("< lease extdisplay0 ")
-        b.expect("< code ")
+        select(b, listing=listing)
+        b.expect("< ready extdisplay0 ")
         b.send("cancel")
         b.expect("< ended ")
         check("tb_pm: hold survives pump/discovery child exit",
@@ -927,7 +923,7 @@ def scenario_tb_pm():
 
         # Signal termination (SIGTERM) also restores auto cleanly.
         b2 = Broker()
-        b2.send("scan")
+        b2.send("snapshot")
         b2.collect("< end")
         check("tb_pm: second run holds on again",
               rd(nhi_auto) == "on" and rd(host_ctrl) == "on",
@@ -1009,9 +1005,9 @@ ip link set dum0 up
 rm -rf "$W/state"
 exec python3 -I "$W/driver.py" "$W" "$@"
 SHEOF
-    cp "$out/extdisplay-advertise-test" "$lw/extdisplay-advertise-test"
+    cp "$out/discovery-peer" "$lw/discovery-peer"
     gcc $cflags $(pkg-config --cflags openssl json-c) \
-        -DEXTDISPLAY_DISCOVERY_PATH=\"$lw/extdisplay-advertise-test\" \
+        -DEXTDISPLAY_DISCOVERY_PATH=\"$out/extdisplay-advertise\" \
         -DEXTDISPLAY_BROKER_TEST_DRIVER=\"veth\" -DEXTDISPLAY_BROKER_TEST_HOME_NETNS=\"$lw/home\" \
         -DEXTDISPLAY_BROKER_TEST_STATE_DIR=\"$lw/state\" -DEXTDISPLAY_BROKER_TEST_ATTEMPT_SECONDS=8 \
         -DEXTDISPLAY_BROKER_TEST_CARRIER_KICK_MS=600 -DEXTDISPLAY_BROKER_TEST_CARRIER_BOUNCE_MS=150 \

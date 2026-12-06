@@ -55,7 +55,7 @@ gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"
     -DAPP_DISPLAY_READY="\"$root/wayland-0\"" -DAPP_NATIVE_DIR="\"$root/bin\"" \
     -DAPP_CLIPBOARD="\"$src/tools/test-clipboard-double.sh\"" -DAPP_WAYLAND_RUNTIME="\"$root\"" \
     -DAPP_WINDOW_CONTROL="\"$root/no-window-control.sock\"" \
-    -o "$out/test-app-registry" "$src/tools/test-app-registry.c" "$src/init/apps.c" "${base_link[@]}"
+    -o "$out/test-app-registry" "$src/tools/test-app-registry.c" "$src/init/apps.c" "$src/base/native.c" "${base_link[@]}"
 "$out/test-app-registry" >"$out/registry.log"
 tail -1 "$out/registry.log"
 ' _ "$src" "$out" "$BASE_TEST_LINK"

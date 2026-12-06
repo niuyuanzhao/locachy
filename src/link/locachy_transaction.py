@@ -17,10 +17,13 @@ coordinator may leave the real lock behind: fail closed, never remove a lock
 belonging to another process. This is dependency-consistent packaging, not
 filesystem rollback or an atomic guarantee about arbitrary package hooks.
 """
+import argparse
 import contextlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from threading import RLock
+import errno
 import fcntl
+import gettext
 import glob
 import hashlib
 import json
@@ -35,13 +38,18 @@ import subprocess
 import tempfile
 import sys
 import time
+from urllib.parse import quote
 
-# Its sibling helper modules (link/locachy_*.py, installed together) import
-# normally wherever this module was loaded from.
-if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
-    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+# A path-based load or python3 -I need not put this directory on sys.path.
+helper_dir = str(Path(__file__).resolve().parent)
+if helper_dir not in sys.path:
+    sys.path.insert(0, helper_dir)
 
 import locachy_config  # noqa: E402  (after its directory is importable)
+import locachy_sys as lsys  # noqa: E402
+
+_ = gettext.gettext
 
 
 class TransactionError(RuntimeError):
@@ -58,6 +66,7 @@ SERIAL_DEPS = 76
 # holds it for a transaction LOCachy did not start. A fixed path: never one
 # given at run time.
 DOMAIN_LOCK = "/run/locachy/pkg.lock"
+MAX_RECORD_BYTES = 32 * 1024 * 1024
 
 
 class DomainBusy(RuntimeError):
@@ -68,7 +77,7 @@ def inherited_domain_fds(path=DOMAIN_LOCK):
     """Return every non-CLOEXEC inherited descriptor referring to path, matched
     by (st_dev, st_ino) rather than a name."""
     try:
-        want = os.stat(path)
+        want = os.lstat(path)
     except OSError:
         return ()
     found = []
@@ -89,14 +98,6 @@ def inherited_domain_fds(path=DOMAIN_LOCK):
     return tuple(found)
 
 
-def inherited_domain_fd(path=DOMAIN_LOCK):
-    """The descriptor of the domain lock a caller passed down (the jobs
-    runner, an execv of the same tool), matched by the lock file's (st_dev,
-    st_ino), never by a name; -1 when none was inherited."""
-    fds = inherited_domain_fds(path)
-    return fds[0] if fds else -1
-
-
 def hold_domain(path=DOMAIN_LOCK, inside_job=False):
     """Hold the host package domain without waiting: the inherited open file
     description when the caller holds it, else a new one. Inside a system job
@@ -104,26 +105,44 @@ def hold_domain(path=DOMAIN_LOCK, inside_job=False):
     holds it for every job that changes the host), so none there means
     refusal, and no lock file is made. Returns the descriptor (inheritable: an
     execv of the same tool keeps it), or raises DomainBusy."""
-    fd = inherited_domain_fd(path)
+    fd = next(iter(inherited_domain_fds(path)), -1)
     if fd < 0 and inside_job:
         raise DomainBusy("this system job does not hold the host package domain; nothing changed")
-    if fd < 0:
-        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-            raise DomainBusy("the package domain lock is not an owned regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fd < 0:
+            os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+            spec = lsys.LockSpec(owners=frozenset({os.geteuid()}))
+            fd = lsys.flock_at(None, path, spec, deadline=time.monotonic()).detach()
+        else:
+            if os.fstat(fd).st_uid != os.geteuid():
+                raise OSError(errno.EINVAL, _("the package domain lock is not an owned regular file"), path)
+            lsys.flock_wait(fd, deadline=time.monotonic())
+        os.set_inheritable(fd, True)
+        return fd
     except OSError as e:
-        os.close(fd)
-        raise DomainBusy("another package or repository operation is running; "
-                         "wait for it to finish (home: J)") from e
-    except DomainBusy:
-        os.close(fd)
+        if fd >= 0:
+            os.close(fd)
+        if e.errno == errno.EINVAL:
+            raise DomainBusy(_("the package domain lock is not an owned regular file")) from e
+        if isinstance(e, BlockingIOError):
+            raise DomainBusy("another package or repository operation is running; "
+                             "wait for it to finish (home: J)") from e
         raise
-    os.set_inheritable(fd, True)
-    return fd
+
+
+def route_domain(jobs, request, *, path=DOMAIN_LOCK, lock=True, force_inline=False, mode=None):
+    """A fixed (kind, args) request, or a queue-only continuation, then the domain.
+
+    Returns (job exit status, -1) for a submission or (None, fd) to run inline.
+    The caller owns the fd. Requests without a registered job are refused online.
+    """
+    if mode is None:
+        mode = jobs.execution_mode()
+    if mode == "queue" and not force_inline:
+        if request is None:
+            raise RuntimeError("this change has no fixed system job form; nothing changed")
+        return (request() if callable(request) else jobs.submit(*request, wait=True)), -1
+    return None, hold_domain(path, inside_job=mode == "job") if lock else -1
 
 
 def file_hash(path):
@@ -138,61 +157,232 @@ def host_hash(short=False):
     return digest[:16] if short else digest
 
 
-def write_untrusted_keys(path, keys):
-    """Atomically write sorted unique 'NAME FINGERPRINT' lines (0644) and print
-    the standard untrusted-keys prompt lines."""
+KEYS_REFUSED = 3
+FINGERPRINT = re.compile(r"[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}")
+
+
+def fetch_branch(repo_dir, url, branch, *, net, timeout=300) -> str:
+    """Fetch one shallow branch. Return an empty string if FETCH_HEAD names no commit."""
+    os.makedirs(repo_dir, exist_ok=True)
+    if not os.path.isfile(os.path.join(repo_dir, "HEAD")):
+        subprocess.run(["git", "init", "--bare", "--quiet", repo_dir], check=True)
+    try:
+        result = lsys.capture_command(net(["git", "-C", repo_dir, "fetch", "--depth=1", "--quiet", "--", url, branch]),
+                                      text=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                                      deadline=time.monotonic() + timeout, check=False, stderr_limit=sys.maxsize)
+        why = ""
+        if result.returncode:
+            why = lsys.command_detail(result).splitlines()[-1] if result.stderr.strip() else "git fetch failed"
+    except subprocess.TimeoutExpired:
+        why = f"no answer in {timeout} s"
+    if why:
+        raise TransactionError(f"could not fetch {url} ({branch}): {why}".replace("\t", " "))
+    head = lsys.capture_command(["git", "-C", repo_dir, "rev-parse", "FETCH_HEAD"], text=True).stdout.strip()
+    return head if re.fullmatch(r"[0-9a-f]{40}", head) else ""
+
+
+def source_key_report(result, package_pattern):
+    """Decode the five-field builder report only for the explicit trust pause."""
+    keys = []
+    if result.returncode == KEYS_REFUSED:
+        for line in (result.stdout or "").splitlines():
+            fields = line.split("\t")
+            if len(fields) != 5:
+                continue
+            needed, recipe, key, upstream, signed = fields
+            packages = [n for n in needed.split(",") if package_pattern.fullmatch(n)]
+            if packages and package_pattern.fullmatch(recipe) and FINGERPRINT.fullmatch(key):
+                clean = lambda value: "".join(c for c in value if c.isprintable() and not c.isspace())
+                keys.append((packages, recipe, key.upper(), clean(upstream) if upstream != "-" else "",
+                             [clean(x) for x in signed.split() if x != "-"]))
+    return keys
+
+
+def print_source_key_report(keys, tool):
+    for packages, recipe, key, upstream, signed in keys:
+        quoted = quote(recipe)
+        print(f"Source key to trust: {recipe} {key}")
+        print(f"  package:      {', '.join(packages)}\n  fingerprint:  {key}")
+        print(f"  declared by:  validpgpkeys of the AUR recipe {recipe}: "
+              f"https://aur.archlinux.org/cgit/aur.git/tree/.SRCINFO?h={quoted}")
+        if signed:
+            print(f"  signatures:   {' '.join(signed)}")
+        print(f"  check it at:  {upstream + ' (its upstream project), ' if upstream else ''}"
+              f"https://aur.archlinux.org/packages/{quoted}")
+        print(f"  then, root:   {tool} --trust-key {key}")
+    print_trust_command(tool, (k[2] for k in keys))
+
+
+def print_trust_command(tool, fingerprints):
+    print(f"Trust them: {tool} --trust-key " + " ".join(sorted(set(fingerprints))), flush=True)
+
+
+def write_untrusted_keys(path, keys, *, quiet=False):
+    """Persist the two-field notice for clients, separate from the TSV report."""
     ordered = sorted(set(keys))
     payload = ("\n".join(ordered) + "\n").encode("utf-8")
     locachy_config.atomic_write_bytes(path, payload, mode=0o644)
-    for line in ordered:
-        print("Source key to trust: " + line, flush=True)
-    fingerprints = sorted({line.split()[1] for line in ordered})
-    print("Trust them: locachy-build --trust-key " + " ".join(fingerprints), flush=True)
+    if not quiet:
+        for line in ordered:
+            print("Source key to trust: " + line, flush=True)
+        print_trust_command("locachy-build", (line.split()[1] for line in ordered))
 
 
 def tree_hash(path):
-    root = Path(path)
-    if not root.is_dir() or root.is_symlink():
-        raise TransactionError(f"not an ordinary directory: {path}")
+    from locachy_upstream import regular_files
     h = hashlib.sha256()
-    for base, dirs, files in os.walk(root):
-        dirs.sort()
-        for name in dirs + files:
-            if Path(base, name).is_symlink():
-                raise TransactionError(f"symlink in transaction inputs: {Path(base, name)}")
-        for name in sorted(files):
-            p = Path(base, name)
-            if not p.is_file():
-                raise TransactionError(f"non-file transaction input: {p}")
-            h.update(p.relative_to(root).as_posix().encode() + b"\0")
-            with p.open("rb") as f:
-                for data in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(data)
-            h.update(b"\0")
+    # Preserve the transaction format's top-down digest order.
+    for name, full, _ in regular_files(path, error=TransactionError):
+        h.update(name.encode() + b"\0")
+        with full.open("rb") as stream:
+            for data in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(data)
+        h.update(b"\0")
     return h.hexdigest()
-
-
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    payload = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
-    locachy_config.atomic_write_bytes(path, payload, mode=0o600)
+    locachy_config.write_json_record(path, value, locked=False, indent=None)
 
 
 def read_json(path):
-    with open(path, encoding="utf-8") as f:
-        value = json.load(f)
+    return _read_json_at(None, path)
+
+
+def _read_json_at(dirfd, name, *, owner=None):
+    policy = locachy_config.RecordPolicy(MAX_RECORD_BYTES, owner, 0o022 if owner is not None else 0)
+    value = locachy_config.read_json_record(name, dir_fd=dirfd, policy=policy)
     if not isinstance(value, dict):
-        raise TransactionError(f"not a transaction object: {path}")
+        raise TransactionError(f"not a transaction object: {name}")
     return value
+
+
+def package_archive(path):
+    from locachy_upstream import read_srcinfo
+    text = subprocess.check_output(["bsdtar", "-xOf", path, ".PKGINFO"], text=True)
+    fields = read_srcinfo(text)
+    if not fields.get("pkgname") or not fields.get("pkgver"):
+        raise TransactionError(f"package identity is missing in {path}")
+    return dict(fields, name=fields["pkgname"][0], version=fields["pkgver"][0])
+
+
+def package_outputs(directories, *, newest=False, strict=True, names=()):
+    """Map package names to archive and metadata; reject duplicate exact outputs."""
+    from locachy_stack import vercmp
+    wanted, found = set(names), {}
+    for directory in directories:
+        for path in sorted(Path(directory).glob("*.pkg.tar.zst")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                info = package_archive(path)
+            except (subprocess.CalledProcessError, OSError, RuntimeError):
+                if strict:
+                    raise
+                continue
+            name = info["name"]
+            if (wanted and name not in wanted) or (not wanted and name.endswith("-debug")):
+                continue
+            if name in found:
+                if not newest:
+                    raise TransactionError(f"build produced duplicate {name} outputs")
+                if vercmp(info["version"], found[name][1]["version"]) <= 0:
+                    continue
+            found[name] = path, info
+    return found
+
+
+def validate_builds(plan, run, base_manifest):
+    """Publish joint test evidence for the exact co-installed artifacts."""
+    plan, run, base_manifest = map(Path, (plan, run, base_manifest))
+    data = read_json(plan / 'plan.json')
+    source = Path(data['test_source']['snapshot'])
+    tx = lsys.load_helper('locachy_transaction', extra_dirs=(source / 'link',))
+    if tx.test_source_hash(source) != data['test_source']['sha256']:
+        raise RuntimeError(_("trusted test sources changed"))
+    builds = read_json(run / 'sealed/builds.json')
+    # Every proof binds the entire co-installed set. Changing any candidate
+    # invalidates every contract, even if its own archive is still unchanged.
+    artifacts = {name: item['sha256'] for name, item in builds.items()}
+    for name, item in builds.items():
+        directory = plan / 'prepared' / name
+        if read_build_evidence(plan, name, data) != item:
+            raise RuntimeError(_("{name}: build evidence changed while testing").format(name=name))
+        artifact = Path(item['artifact'])
+        if tx.file_hash(run / 'sealed' / artifact.name) != item['sha256']:
+            raise RuntimeError(_("{name}: artifact changed while testing").format(name=name))
+        gate = read_json(run / 'gate' / name / 'gate.json')
+        if name in data.get('aur', {}):
+            expected = tx.AUR_SMOKE_GATE
+        else:
+            expected = data['recipes'][name].get('candidate', {}).get('gate')
+        if not expected or gate.get('name') != name or gate.get('id') != expected or gate.get('passed') is not True:
+            raise RuntimeError(_("{name}: package contract did not pass: expected id={expected!r}, "
+                                 "got name={actual_name!r}, id={actual_id!r}, passed={passed!r}; trusted source {sha256}")
+                               .format(name=name, expected=expected, actual_name=gate.get("name"), actual_id=gate.get("id"),
+                                       passed=gate.get("passed"), sha256=data["test_source"]["sha256"]))
+        shutil.copyfile(run / 'out' / 'target-packages.txt', directory / 'target-packages.txt')
+        shutil.copyfile(base_manifest, directory / 'target-base-packages.txt')
+        old = directory / 'gate'
+        if old.exists():
+            shutil.rmtree(old)
+        shutil.copytree(run / 'gate' / name, old)
+        gate.update(artifact_sha256=item['sha256'], artifacts=artifacts,
+                    test_hash=data['test_source']['sha256'], source_sha256=data['test_source']['sha256'])
+        item.update(tests=gate, target_packages_sha256=tx.file_hash(directory / 'target-packages.txt'),
+                    target_base_sha256=tx.file_hash(directory / 'target-base-packages.txt'))
+        tx.write_json(directory / 'result.json', item)
+
+
+def seal_build(run, plan_dir, name, kind):
+    """Save build evidence only; the combined contract issues result.json."""
+    run, plan_dir = Path(run), Path(plan_dir)
+    plan = read_json(plan_dir / "plan.json")
+    out = plan_dir / "prepared" / name
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in [out / "result.json", out / "build.json", *out.glob("*.pkg.tar.zst")]:
+        path.unlink(missing_ok=True)
+    artifacts = {}
+    for package, (archive, info) in package_outputs([run / "sealed"], names=([name] if kind == "local" else ())).items():
+        path = out / archive.name
+        shutil.copy2(archive, path)
+        artifacts[package] = dict(name=package, version=info["version"], artifact=str(path), sha256=file_hash(path))
+    if name not in artifacts:
+        raise TransactionError(f"prepared build did not produce {name}")
+    base = "target-base-packages.txt"
+    base_source = next((path for path in (run / "sealed" / base, run / "out" / base) if path.is_file()), None)
+    if base_source is None:
+        raise TransactionError(f"prepared build lacks {base}")
+    shutil.copyfile(base_source, out / base)
+    shutil.copyfile(run / "sealed/BUILDINFO", out / "BUILDINFO")
+    item = dict(artifacts.pop(name), source_host_sha256=plan["host_sha256"], target_base_sha256=file_hash(out / base))
+    if kind == "aur":
+        aur = aur_entries(plan).get(name)
+        if not isinstance(aur, dict):
+            raise TransactionError(f"{name}: not a pinned AUR package in plan.json")
+        item.update(kind="aur", aur=aur, patch_sha256=aur.get("patch_sha256"), extra_artifacts=list(artifacts.values()))
+    else:
+        recipe = plan["recipes"][name]
+        shutil.copyfile(run / "local-record.json", out / "build-record.json")
+        item.update(recipe=recipe, recipe_sha256=recipe["recipe_sha256"], record=read_json(out / "build-record.json"))
+    write_json(out / "build.json", item)
+
+
+def cache_build(run, cache, record, names):
+    run, cache = Path(run), Path(cache)
+    outputs = package_outputs([run / "out"], names=names)
+    if missing := set(names) - outputs.keys():
+        raise TransactionError("local recipe did not produce " + " ".join(sorted(missing)))
+    paths = [cache / outputs[name][0].name for name in names]
+    data = read_json(run / "local-record.json")
+    for archive in sorted((run / "out").glob("*.pkg.tar.zst")):
+        if archive.is_file() and not archive.is_symlink():
+            _stack().place_file(archive, cache / archive.name)
+    data.update(artifact=paths[0].name, sha256=file_hash(paths[0]), version=outputs[names[0]][1]["version"])
+    locachy_config.write_json_record(record, data, mode=0o644, locked=False, indent=None)
+    print("\n".join(str(path) for path in paths))
 
 
 def flatten_config(path, stack=()):
@@ -251,6 +441,34 @@ def aur_entries(data):
 def prepared_names(data):
     """All packages built before the host transaction: local recipes plus AUR rebuilds."""
     return sorted(set(data.get("recipes", {})) | set(aur_entries(data)))
+
+
+def build_inputs(plan_path, *, name=None):
+    """Project the pinned plan for the builder without evaluating any recipe."""
+    plan_path = Path(plan_path)
+    plan = read_json(plan_path)
+    recipes = plan.get("recipes", {})
+    aur = aur_entries(plan)
+    if name is not None:
+        return recipes[name] if name in recipes else aur[name]
+    names = prepared_names(plan)
+    missing = plan.get("missing", [])
+    if not isinstance(missing, list) or not names or any(not PACKAGE_NAME.fullmatch(n) for n in [*names, *missing]):
+        raise TransactionError("invalid prepared or declared package names")
+    providers, assume = [], []
+    for package, entry in sorted(recipes.items()):
+        candidate = entry.get("candidate", {})
+        assume.append((package, candidate.get("package_version")))
+        provider = candidate.get("upstream_package")
+        if provider and provider != package:
+            providers.append(provider)
+            assume.append((provider, candidate.get("source_version")))
+    for package, entry in sorted(aur.items()):
+        assume.append((package, entry.get("target_version") or entry.get("installed_version")))
+        assume.extend((p, None) for p in entry.get("provides", ()) if p)
+    constraints = [f"{package}={version}" if version else package for package, version in assume]
+    return {"names": names, "providers": providers, "assume": constraints, "missing": missing,
+            "recipes": sorted(recipes), "aur": sorted(aur), "test_source": plan.get("test_source", {}).get("snapshot")}
 
 
 def repo_artifact_name(path, sha256):
@@ -384,11 +602,7 @@ def load_snapshot(reference, expected_host=None):
 def _invoke(run, command, **kwargs):
     """A small injectable subprocess boundary; every nonzero result fails."""
     p = run(command, **kwargs)
-    if isinstance(p, bool):
-        ok = p
-    else:
-        ok = p.returncode == 0
-    if not ok:
+    if not (p if isinstance(p, bool) else p.returncode == 0):
         detail = getattr(p, "stderr", None) or getattr(p, "stdout", None) or ""
         if isinstance(detail, bytes):
             detail = detail.decode(errors="replace")
@@ -422,10 +636,59 @@ def package_versions(text):
     return packages
 
 
+def read_build_evidence(directory, name, plan, *, filename="build.json", rebound=False, owner=None):
+    """Read sealed build evidence for this host and recipe, checking every archive."""
+    if not PACKAGE_NAME.fullmatch(name):
+        raise TransactionError(f"invalid prepared package name: {name}")
+    prepared = Path(directory) / "prepared" / name
+    # Build evidence and archives are siblings in the sealed package directory.
+    dirfd = os.open(prepared, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        result = _read_json_at(dirfd, filename, owner=owner)
+        if result.get("name") != name or result.get("source_host_sha256") != plan["host_sha256"]:
+            raise TransactionError(f"{name}: prepared result is for a different host")
+        aur = aur_entries(plan)
+        if name in aur:
+            if result.get("kind") != "aur":
+                raise TransactionError(f"{name}: AUR result metadata is invalid")
+            if aur[name].get("patch_sha256") != result.get("patch_sha256"):
+                raise TransactionError(f"{name}: AUR patch hash differs from the pinned plan")
+            extras = result.get("extra_artifacts", [])
+            if not isinstance(extras, list):
+                raise TransactionError(f"{name}: invalid extra AUR artifacts metadata")
+        elif name in plan.get("recipes", {}):
+            if result.get("recipe_sha256") != plan["recipes"][name]["recipe_sha256"]:
+                raise TransactionError(f"{name}: candidate was built from different recipe inputs")
+            extras = []
+        else:
+            raise TransactionError(f"{name}: unknown prepared package")
+        policy = locachy_config.RecordPolicy(sys.maxsize, owner, 0o022 if owner is not None else 0)
+        for item in [result, *extras]:
+            if not isinstance(item, dict) or not PACKAGE_NAME.fullmatch(item.get("name", "")):
+                raise TransactionError(f"{name}: invalid extra AUR artifact entry")
+            artifact = Path(item.get("artifact", ""))
+            if rebound and artifact.is_absolute():
+                # The pinned plan is bind-mounted at a different path inside a worker.
+                # As on the host, take archives only from its own sealed directory.
+                artifact = prepared / artifact.name
+                item["artifact"] = str(artifact)
+            if not artifact.is_absolute() or artifact.parent != prepared:
+                raise TransactionError(f"{name}: candidate artifact is outside its prepared directory")
+            if owner is not None and not artifact.name.endswith(".pkg.tar.zst"):
+                raise TransactionError(f"unprotected regression input: {artifact}")
+            actual = locachy_config.validate_staged(dirfd, artifact.name,
+                                                   lambda fd: file_hash(f"/proc/self/fd/{fd}"), policy=policy)
+            if actual != item.get("sha256"):
+                raise TransactionError(f"{name}: candidate artifact hash changed")
+            if item is not result and not item.get("version"):
+                raise TransactionError(f"{name}: extra AUR artifact hash or version is invalid")
+        return result
+    finally:
+        os.close(dirfd)
+
+
 def prepared_result(directory, name, data):
-    result = read_json(Path(directory) / "prepared" / name / "result.json")
-    if result.get("name") != name or result.get("source_host_sha256") != data["host_sha256"]:
-        raise TransactionError(f"{name}: prepared result is for a different host")
+    result = read_build_evidence(directory, name, data, filename="result.json")
     tests = result.get("tests")
     if not isinstance(tests, dict) or tests.get("passed") is not True:
         raise TransactionError(f"{name}: candidate tests did not pass")
@@ -436,16 +699,8 @@ def prepared_result(directory, name, data):
         if not path.is_file() or path.is_symlink() or file_hash(path) != result.get(field):
             raise TransactionError(f"{name}: candidate target dependency manifest changed")
         package_versions(path.read_text())
-    artifact = Path(result.get("artifact", ""))
-    if (not artifact.is_absolute() or artifact.is_symlink() or not artifact.is_file() or
-            prepared.resolve() not in artifact.resolve().parents):
-        raise TransactionError(f"{name}: candidate artifact is outside its prepared directory")
-    if file_hash(artifact) != result.get("sha256"):
-        raise TransactionError(f"{name}: candidate artifact hash changed")
     aur = aur_entries(data)
     if name in aur:
-        if result.get("kind") != "aur":
-            raise TransactionError(f"{name}: AUR result metadata is invalid")
         if not result.get("version"):
             raise TransactionError(f"{name}: AUR build version is missing")
         if data.get("test_source") and tests.get("source_sha256") != data["test_source"]["sha256"]:
@@ -455,24 +710,7 @@ def prepared_result(directory, name, data):
                 not re.fullmatch(r"[0-9a-f]{64}", tests.get("test_hash", "")) or
                 (data.get("test_source") and tests.get("test_hash") != data["test_source"]["sha256"])):
             raise TransactionError(f"{name}: test proof does not match its required AUR gate")
-        expected_patch = aur[name].get("patch_sha256")
-        if expected_patch != result.get("patch_sha256"):
-            raise TransactionError(f"{name}: AUR patch hash differs from the pinned plan")
-        extras = result.get("extra_artifacts", [])
-        if not isinstance(extras, list):
-            raise TransactionError(f"{name}: invalid extra AUR artifacts metadata")
-        for extra in extras:
-            if not isinstance(extra, dict) or not PACKAGE_NAME.fullmatch(extra.get("name", "")):
-                raise TransactionError(f"{name}: invalid extra AUR artifact entry")
-            extra_path = Path(extra.get("artifact", ""))
-            if (not extra_path.is_absolute() or extra_path.is_symlink() or not extra_path.is_file() or
-                    prepared.resolve() not in extra_path.resolve().parents):
-                raise TransactionError(f"{name}: extra AUR artifact is outside its prepared directory")
-            if file_hash(extra_path) != extra.get("sha256") or not extra.get("version"):
-                raise TransactionError(f"{name}: extra AUR artifact hash or version is invalid")
         return result
-    if name not in data.get("recipes", {}):
-        raise TransactionError(f"{name}: unknown prepared package")
     candidate = data["recipes"][name].get("candidate")
     if candidate and result.get("version") != candidate.get("package_version"):
         raise TransactionError(f"{name}: built version differs from the pinned candidate")
@@ -485,8 +723,6 @@ def prepared_result(directory, name, data):
         raise TransactionError(f"{name}: test proof does not match its required artifact gate")
     if not isinstance(result.get("record"), dict) or not result.get("version"):
         raise TransactionError(f"{name}: candidate build metadata is incomplete")
-    if result.get("recipe_sha256") != data["recipes"][name]["recipe_sha256"]:
-        raise TransactionError(f"{name}: candidate was built from different recipe inputs")
     return result
 
 
@@ -1165,3 +1401,22 @@ def publish_records(results, record_dir, actual_host_hash, promote=None):
         write_json(old, record)
         if promote is not None:
             promote(name, result)
+
+
+def _cli(argv=None):
+    parser = argparse.ArgumentParser(prog="locachy_transaction.py")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    lsys.add_subcommands(sub, {
+        "validate-builds": dict(args=(("plan",), ("run",), ("base_manifest",)),
+                                func=lambda a: validate_builds(a.plan, a.run, a.base_manifest)),
+        "seal-build": dict(args=(("run",), ("plan",), ("name",), ("kind", {"choices": ("local", "aur")})),
+                           func=lambda a: seal_build(a.run, a.plan, a.name, a.kind)),
+        "cache-build": dict(args=(("run",), ("cache",), ("record",), ("names", {"nargs": "*"})),
+                            func=lambda a: cache_build(a.run, a.cache, a.record, a.names)),
+    })
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())
