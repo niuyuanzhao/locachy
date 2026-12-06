@@ -149,29 +149,28 @@ fi
 # them here (its gnupg home and ALHP's keyring files), afresh on every run.
 repo_keys=$work/repo-keys
 for path in "$work" "$cache"; do canonical_directory "$path"; done
-case "$work/" in "$cache/"*) die "work directory must be outside cache" ;; esac
-case "$cache/" in "$work/"*) die "cache directory must be outside work" ;; esac
-case "$here/" in "$work/"*) die "work directory must not contain the source tree" ;; esac
+reject_inside() { # CHILD PARENT MSG
+    case "$1/" in "$2/"*) die "$3" ;; esac
+}
+reject_inside "$work" "$cache" "work directory must be outside cache"
+reject_inside "$cache" "$work" "cache directory must be outside work"
+reject_inside "$here" "$work" "work directory must not contain the source tree"
 if [ -n "$target" ]; then
-    case "$root/" in "$work/"*|"$cache/"*) die "target root must be outside work and cache" ;; esac
-    case "$work/" in
-    "$root/.locachy-installer/") ;;
-    "$root/"*) die "target work must use the reserved .locachy-installer directory" ;;
-    esac
-    case "$cache/" in
-    "$root/var/cache/pacman/pkg/") ;;
-    "$root/"*) die "target cache must use the reserved var/cache/pacman/pkg directory" ;;
-    esac
+    reject_inside "$root" "$work" "target root must be outside work and cache"
+    reject_inside "$root" "$cache" "target root must be outside work and cache"
+    [ "$work" = "$root/.locachy-installer" ] || reject_inside "$work" "$root" "target work must use the reserved .locachy-installer directory"
+    [ "$cache" = "$root/var/cache/pacman/pkg" ] || reject_inside "$cache" "$root" "target cache must use the reserved var/cache/pacman/pkg directory"
     # Never reset an existing work directory. The empty-root check happens
     # before either reserved directory is created, including namespace reexec.
     [ -n "$resume" ] || [ ! -e "$work" ] || [ -z "$(find "$work" -mindepth 1 -maxdepth 1 -print -quit)" ] ||
         die "target work directory must be empty"
 else
-    case "$cache/" in "$root/"*) die "cache directory must be outside target root" ;; esac
+    reject_inside "$cache" "$root" "cache directory must be outside target root"
     canonical_directory "$out"
-    case "$cache/" in "$out/"*) die "cache directory must be outside output" ;; esac
-    case "$out/" in "$cache/"*|"$work/"*) die "output directory must be outside cache and work" ;; esac
-    case "$work/" in "$out/"*) die "work directory must be outside output" ;; esac
+    reject_inside "$cache" "$out" "cache directory must be outside output"
+    reject_inside "$out" "$cache" "output directory must be outside cache and work"
+    reject_inside "$out" "$work" "output directory must be outside cache and work"
+    reject_inside "$work" "$out" "work directory must be outside output"
 fi
 
 if [ -z "${MAKE_ROOT_NS:-}" ]; then
@@ -348,33 +347,29 @@ teardown() {
     done
 }
 trap teardown EXIT
-mount --bind "$root" "$root"
-owned_mounts+=("$root")
-mkdir -p "$root"/{dev,proc,sys,run,tmp,etc/pacman.d/hooks,var/lib/pacman,var/log,var/cache/pacman/pkg}
+track_mount() { # DEST MOUNT_ARGS...
+    local dest=$1; shift
+    mount "$@" "$dest"
+    owned_mounts+=("$dest")
+}
+track_mount "$root" --bind "$root"
+mkdir -p "$root"/{dev,dev/shm,proc,sys,run,tmp,etc/pacman.d/hooks,var/lib/pacman,var/log,var/cache/pacman/pkg}
 if [ -n "$target" ]; then
     mkdir -p "$root/efi"
     mount -t tmpfs -o mode=0755,nosuid,nodev,noexec installer-esp "$root/efi"
     owned_mounts+=("$root/efi")
 fi
-mount --bind "$cache" "$root/var/cache/pacman/pkg"
-owned_mounts+=("$root/var/cache/pacman/pkg")
-mount -t proc proc "$root/proc" -o nosuid,noexec,nodev
-owned_mounts+=("$root/proc")
-mount -o rbind,ro=recursive /sys "$root/sys"
-owned_mounts+=("$root/sys")
+track_mount "$root/var/cache/pacman/pkg" --bind "$cache"
+track_mount "$root/proc" -t proc proc -o nosuid,noexec,nodev
+track_mount "$root/sys" -o rbind,ro=recursive /sys
 for d in full null random tty urandom zero; do
     touch "$root/dev/$d"
-    mount --bind "/dev/$d" "$root/dev/$d"
-    owned_mounts+=("$root/dev/$d")
+    track_mount "$root/dev/$d" --bind "/dev/$d"
 done
 ln -sfn /proc/self/fd "$root/dev/fd"
-mkdir -p "$root/dev/shm"
-mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev
-owned_mounts+=("$root/dev/shm")
-mount -t tmpfs run "$root/run" -o nosuid,nodev,mode=0755
-owned_mounts+=("$root/run")
-mount -t tmpfs tmp "$root/tmp" -o mode=1777,strictatime,nodev,nosuid
-owned_mounts+=("$root/tmp")
+track_mount "$root/dev/shm" -t tmpfs shm -o mode=1777,nosuid,nodev
+track_mount "$root/run" -t tmpfs run -o nosuid,nodev,mode=0755
+track_mount "$root/tmp" -t tmpfs tmp -o mode=1777,strictatime,nodev,nosuid
 
 echo "== repositories: the stack's databases (log: $work/stack.log)"
 # pacman alone takes each package from the first repository that has it. The
@@ -600,14 +595,8 @@ v=$(ls "$root/usr/lib/modules")
 echo "kernel $v: $(find "$root/usr/lib/modules/$v" -name '*.ko*' | wc -l) modules," \
     "modules.dep $(wc -l <"$root/usr/lib/modules/$v/modules.dep") lines"
 if [ -n "$target" ]; then
-    python3 -I - "$level" "$cpu" "$root/usr/local/lib/locachy/build.json" <<'PY'
-import json, sys, time
-level, cpu, path = sys.argv[1:]
-with open(path, 'w') as f:
-    json.dump({'level': level, 'cpu': cpu, 'mode': 'target-root', 'packages_verified': True,
-               'boot_staged': True, 'built_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, f, sort_keys=True)
-    f.write('\n')
-PY
+    python3 -I -c 'import json,sys,time; open(sys.argv[3],"w").write(json.dumps({"level":sys.argv[1],"cpu":sys.argv[2],"mode":"target-root","packages_verified":True,"boot_staged":True,"built_at":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())},sort_keys=True)+"\n")' \
+        "$level" "$cpu" "$root/usr/local/lib/locachy/build.json"
 fi
 teardown
 trap - EXIT

@@ -560,11 +560,7 @@ static struct {
 } mag;
 
 
-static void as_user(int on)
-{
-    setfsgid(on ? VIEW_USER : 0);
-    setfsuid(on ? VIEW_USER : 0);
-}
+static void as_user(int on) { setfsgid(on ? VIEW_USER : 0); setfsuid(on ? VIEW_USER : 0); }
 
 __attribute__((format(printf, 2, 3)))
 static void toast(int error, const char *fmt, ...)
@@ -573,9 +569,7 @@ static void toast(int error, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(ui.toast, sizeof ui.toast, fmt, ap);
     va_end(ap);
-    for (char *c = ui.toast; *c; c++) {
-        if ((unsigned char)*c < ' ') *c = ' '; /* what view-render said: no control characters */
-    }
+    for (char *c = ui.toast; *c; c++) if ((unsigned char)*c < ' ') *c = ' '; /* no control characters */
     ui.toast_error = error;
     ui.toast_until = base_monotonic() + (error ? 5 : 3);
     ui.dirty = 1;
@@ -588,22 +582,16 @@ static void toast_copied(int status)
 {
     if (status == CLIPBOARD_TRUNCATED || status == CLIPBOARD_TERMINAL_ONLY)
         toast(0, _("Partly copied: %s"), _(clipboard_error(status)));
-    else if (status != CLIPBOARD_OK)
-        toast(1, "%s", _(clipboard_error(status)));
+    else if (status != CLIPBOARD_OK) toast(1, "%s", _(clipboard_error(status)));
 }
 
 static void line_notice(int status, const char *msg, void *arg)
 {
     (void)arg;
-    toast(status != CLIPBOARD_OK && status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY,
-          "%s", msg);
+    toast(status != CLIPBOARD_OK && status != CLIPBOARD_TRUNCATED && status != CLIPBOARD_TERMINAL_ONLY, "%s", msg);
 }
 
-static const char *base_name(const char *path)
-{
-    const char *s = strrchr(path, '/');
-    return s ? s + 1 : path;
-}
+static const char *base_name(const char *path) { const char *s = strrchr(path, '/'); return s ? s + 1 : path; }
 
 /* path's folder into dir ("/" at the root) and its last part into name (when
  * not NULL): 0, or -1 (nothing written) if path has no '/'. */
@@ -617,17 +605,13 @@ static int path_split(const char *path, char *dir, size_t dsize, char *name, siz
 }
 
 /* The bottom row is the find bar's or a question's. */
-static int bottom_used(void)
-{
-    return find.bar || prompt.kind != P_NONE;
-}
+static int bottom_used(void) { return find.bar || prompt.kind != P_NONE; }
 
 static void geometry(void)
 {
     screen_pixels(&W, &H);
     screen_cells(&cw, &ch, &top);
-    ncols = screen_cols();
-    nrows = screen_rows();
+    ncols = screen_cols(); nrows = screen_rows();
     if (cw < 1) cw = 1;
     if (ch < 1) ch = 1;
     scale = screen_scale();
@@ -653,10 +637,7 @@ static void geometry(void)
     size_t need = (size_t)(W > 0 ? W : 1) * (size_t)(H > 0 ? H : 1);
     if (need > scratch_size) {
         uint32_t *s = realloc(scratch, need * sizeof *s);
-        if (s) {
-            scratch = s;
-            scratch_size = need;
-        }
+        if (s) { scratch = s; scratch_size = need; }
     }
 }
 
@@ -694,17 +675,13 @@ static void layout(void)
 }
 
 /* A screen point and the page's point under it, to keep there. */
-struct anchor {
-    int page, X, Y;
-    double px, py;
-};
+struct anchor { int page, X, Y; double px, py; };
 
 /* The page and point under screen (X, Y): -1 if on none (nearest: the nearest). */
 static int page_point(int X, int Y, int nearest, double *px, double *py)
 {
     struct vl_params p = params();
-    return doc.open ? vl_screen_to_page(&p, doc.pages, doc.item, doc.pw, doc.ph, ax, ay, v.sx, v.sy, X, Y, nearest,
-                                        px, py) : -1;
+    return doc.open ? vl_screen_to_page(&p, doc.pages, doc.item, doc.pw, doc.ph, ax, ay, v.sx, v.sy, X, Y, nearest, px, py) : -1;
 }
 
 /* The point of page under screen (X, Y), held to the page's rectangle (a drag). */
@@ -716,8 +693,7 @@ static void point_clamped(int page, int X, int Y, double *px, double *py)
     vl_item_to_point(p.rotate, doc.pw[page], doc.ph[page], it->zoom, lx + it->ox, ly + it->oy, px, py);
 }
 
-/* view-pdf-ui.inc's: page's point (x, y) on the screen, and a box of the
- * screen's pixels added to the overlays. */
+/* view-pdf-ui.inc's: page's point (x, y) on the screen, and a box of screen pixels added to overlays. */
 static void to_screen(int page, double x, double y, double *X, double *Y);
 static void ovl_box(int x0, int y0, int x1, int y1, uint32_t rgb, int alpha);
 
@@ -728,8 +704,11 @@ static struct anchor anchor_at(int X, int Y)
     return a;
 }
 
-static void anchor_keep(const struct anchor *a)
+/* Laid out again (geo: the screen's geometry read again first), keeping anchor a in place. */
+static void relayout_keep(const struct anchor *a, int geo)
 {
+    if (geo) geometry();
+    layout();
     if (a->page >= 0 && a->page < doc.pages) {
         double X, Y;
         to_screen(a->page, a->px, a->py, &X, &Y);
@@ -739,15 +718,6 @@ static void anchor_keep(const struct anchor *a)
     clamp_scroll();
 }
 
-/* Laid out again (geo: the screen's geometry read again first), what was at
- * anchor a kept where it was. */
-static void relayout_keep(const struct anchor *a, int geo)
-{
-    if (geo) geometry();
-    layout();
-    anchor_keep(a);
-}
-
 /* The page at the middle of the area: Okular's current page; of facing
  * pages, the row's first. */
 static int current_page(void)
@@ -755,9 +725,8 @@ static int current_page(void)
     if (!doc.open) return 0;
     if (settings.paged) return base_clamp(v.current, 0, doc.pages - 1);
     int i = vl_item_at(doc.pages, doc.item, v.sx + aw / 2, v.sy + ah / 2, 1);
-    if (v.facing == VL_FIRST_CENTERED && doc.pages >= 3) {
-        if (i > 0 && i % 2 == 0) i--;
-    } else if (i > 0) i = i / columns() * columns();
+    if (v.facing == VL_FIRST_CENTERED && doc.pages >= 3) { if (i > 0 && i % 2 == 0) i--; }
+    else if (i > 0) i = i / columns() * columns();
     return i < 0 ? 0 : i;
 }
 
@@ -777,10 +746,7 @@ static struct pos pos_now(void)
 
 static void page_prepare(int page)
 {
-    if (settings.paged && doc.open && (v.current != page || doc.item[page].hidden)) {
-        v.current = page;
-        layout();
-    }
+    if (settings.paged && doc.open && (v.current != page || doc.item[page].hidden)) { v.current = page; layout(); }
 }
 
 static void pos_go(struct pos p)
@@ -843,23 +809,13 @@ static void copy_both(const char *text);
 static void table_clear(void);
 static int utf8_count(const char *s);
 
-/* The place, the zoom or a setting changed: draw, drop work no longer
- * wanted, and save it in a while. */
-static void changed(void)
-{
-    ui.dirty = 1;
-    ui.changed = base_monotonic();
-    check_stale();
-}
+/* The place, the zoom or a setting changed: draw, drop work no longer wanted, save in a while. */
+static void changed(void) { ui.dirty = 1; ui.changed = base_monotonic(); check_stale(); }
 
 /* Okular's history (Document::setViewport): the current entry follows the
  * place; going to another page adds an entry after it, dropping those
  * forward of it. */
-static void hist_note(void)
-{
-    if (hist.n == 0) hist.n = 1;
-    hist.at[hist.i] = pos_now();
-}
+static void hist_note(void) { if (hist.n == 0) hist.n = 1; hist.at[hist.i] = pos_now(); }
 
 static void go(struct pos to)
 {
@@ -867,10 +823,7 @@ static void go(struct pos to)
     hist_note();
     if (hist.at[hist.i].page != to.page) {
         hist.n = hist.i + 1;
-        if (hist.n == HISTORY) {
-            memmove(hist.at, hist.at + 1, sizeof hist.at[0] * (HISTORY - 1));
-            hist.n--;
-        }
+        if (hist.n == HISTORY) { memmove(hist.at, hist.at + 1, sizeof hist.at[0] * (HISTORY - 1)); hist.n--; }
         hist.i = hist.n++;
     }
     hist.at[hist.i] = to;
@@ -895,10 +848,8 @@ static int pix_find(int kind, int page, int rotate, float zoom, int tx, int ty)
 {
     for (int i = 0; i < ncache; i++) {
         const struct pix *c = &cache[i];
-        if (c->used && c->kind == kind && c->page == page && c->rotate == rotate && c->zoom == zoom &&
-            c->tx == tx && c->ty == ty) {
+        if (c->used && c->kind == kind && c->page == page && c->rotate == rotate && c->zoom == zoom && c->tx == tx && c->ty == ty)
             return i;
-        }
     }
     return -1;
 }
@@ -907,8 +858,7 @@ static void pix_clear_recolor(struct pix *c)
 {
     free(c->recol_px);
     cache_used_bytes = cache_used_bytes >= c->recol_size ? cache_used_bytes - c->recol_size : 0;
-    c->recol_px = NULL;
-    c->recol_size = c->recol_gen = 0;
+    c->recol_px = NULL; c->recol_size = c->recol_gen = 0;
 }
 
 static void pix_drop(int i)
@@ -922,29 +872,16 @@ static void pix_drop(int i)
     memset(c, 0, sizeof *c);
 }
 
-static void pix_flush(void)
-{
-    for (int i = 0; i < ncache; i++) pix_drop(i);
-    cache_used_bytes = 0;
-}
-
-static uint64_t pix_bytes(int w, int h)
-{
-    return (uint64_t)w * (uint64_t)h * 4;
-}
+static void pix_flush(void) { for (int i = 0; i < ncache; i++) pix_drop(i); cache_used_bytes = 0; }
+static uint64_t pix_bytes(int w, int h) { return (uint64_t)w * (uint64_t)h * 4; }
 
 static void pix_drop_recolored_before(uint64_t keep)
 {
-    for (int i = 0; i < ncache; i++) {
-        if (!cache[i].used || !cache[i].recol_px || cache[i].used >= keep) continue;
-        pix_clear_recolor(&cache[i]);
-    }
+    for (int i = 0; i < ncache; i++) if (cache[i].used && cache[i].recol_px && cache[i].used < keep) pix_clear_recolor(&cache[i]);
 }
 
 /* Room for need bytes, dropping the least recently used, never what the
- * screen shows (or anything when keep is 0): 0, or -1 if there is none.
- * The recoloured copies of what is not shown go first: they are made again
- * without asking view-render. */
+ * screen shows (or anything when keep is 0): 0, or -1 if there is none. */
 static int pix_room(uint64_t need, uint64_t keep, int apply)
 {
     if (need <= CACHE_LIMIT && cache_used_bytes <= CACHE_LIMIT - need) return 0;
@@ -960,8 +897,7 @@ static int pix_room(uint64_t need, uint64_t keep, int apply)
         if (apply && n >= 0) pix_drop_recolored_before(keep);
         for (int k = 0; apply && k < n; k++) pix_drop(out[k]);
     }
-    free(e);
-    free(out);
+    free(e); free(out);
     return n < 0 ? -1 : 0;
 }
 
@@ -971,28 +907,17 @@ static int pix_add(int kind, int page, int rotate, float zoom, int tx, int ty, i
                    size_t size, int on_screen)
 {
     if (pix_room(size, frame_start, 1) < 0) {
-        if (!on_screen) {
-            munmap(px, size);
-            return -1;
-        }
-        for (int i = 0; i < ncache; i++) {
-            if (cache[i].used && cache[i].used < frame_start) pix_drop(i);
-        }
+        if (!on_screen) { munmap(px, size); return -1; }
+        for (int i = 0; i < ncache; i++) if (cache[i].used && cache[i].used < frame_start) pix_drop(i);
     }
     int slot = -1;
-    for (int i = 0; i < ncache && slot < 0; i++) {
-        if (!cache[i].used) slot = i;
-    }
+    for (int i = 0; i < ncache && slot < 0; i++) if (!cache[i].used) slot = i;
     if (slot < 0) {
         struct pix *c = realloc(cache, sizeof *c * (size_t)(ncache + 16));
-        if (!c) {
-            munmap(px, size);
-            return -1;
-        }
+        if (!c) { munmap(px, size); return -1; }
         cache = c;
         memset(cache + ncache, 0, sizeof *c * 16);
-        slot = ncache;
-        ncache += 16;
+        slot = ncache; ncache += 16;
     }
     cache[slot] = (struct pix){ .used = ++ticks, .kind = kind, .page = page, .rotate = rotate,
         .tx = tx, .ty = ty, .zoom = zoom, .w = w, .h = h, .px = px, .size = size };
@@ -1005,8 +930,7 @@ static void reopen(void);
 
 static void start_renderer(void)
 {
-    render_pid = view_spawn(&sock);
-    if (render_pid < 0) {
+    if ((render_pid = view_spawn(&sock)) < 0) {
         sock = -1;
         /* TRANSLATORS: %s is the system error message (strerror). */
         toast(1, _("Cannot start the document renderer: %s."), strerror(errno));
@@ -1016,40 +940,22 @@ static void start_renderer(void)
 static void stop_renderer(void)
 {
     if (sock >= 0) close(sock);
-    if (render_pid > 0) {
-        kill(render_pid, SIGKILL);
-        waitpid(render_pid, NULL, 0);
-    }
-    sock = -1;
-    render_pid = -1;
-    fly.busy = 0;
+    if (render_pid > 0) { kill(render_pid, SIGKILL); waitpid(render_pid, NULL, 0); }
+    sock = -1; render_pid = -1; fly.busy = 0;
 }
 
-/* Queue a job, first or after the others: 0 if it is queued. Grows dynamically
- * so bursts (bookmarks, multi-page word selections) are not silently dropped;
- * refuses and reports on allocation failure or extreme backlog (-1). */
+/* Queue a job, first or after the others: 0 if it is queued. */
 static int push_job(const struct job *j, int first)
 {
     if (nqueue == qcap) {
         int next = qcap ? qcap * 2 : QUEUE;
-        if (next > 4096) {
-            toast(1, _("The document renderer has too many requests waiting; try again in a moment."));
-            return -1;
-        }
+        if (next > 4096) { toast(1, _("The document renderer has too many requests waiting; try again in a moment.")); return -1; }
         struct job *grown = realloc(queue, sizeof *grown * (size_t)next);
-        if (!grown) {
-            toast(1, _("Out of memory queuing request to the document renderer."));
-            return -1;
-        }
-        queue = grown;
-        qcap = next;
+        if (!grown) { toast(1, _("Out of memory queuing request to the document renderer.")); return -1; }
+        queue = grown; qcap = next;
     }
-    if (first) {
-        memmove(queue + 1, queue, sizeof queue[0] * (size_t)nqueue);
-        queue[0] = *j;
-    } else {
-        queue[nqueue] = *j;
-    }
+    if (first) { memmove(queue + 1, queue, sizeof queue[0] * (size_t)nqueue); queue[0] = *j; }
+    else queue[nqueue] = *j;
     nqueue++;
     /* What is asked for now goes before a picture being drawn. */
     if (fly.busy && !fly.cancelled && (fly.job.kind == J_RENDER || fly.job.kind == J_THUMB || fly.job.kind == J_SLIDE ||
@@ -1062,13 +968,7 @@ static int push_job(const struct job *j, int first)
 
 static struct job new_job(int kind, int op)
 {
-    struct job j;
-    memset(&j, 0, sizeof j);
-    j.kind = kind;
-    j.gen = doc.gen;
-    j.page = -1;
-    j.req.op = (uint32_t)op;
-    return j;
+    return (struct job){ .kind = kind, .gen = doc.gen, .page = -1, .req = { .op = (uint32_t)op } };
 }
 
 /* A request about page. */
@@ -1115,31 +1015,19 @@ static void renderer_gone(void)
 static void send_job(const struct job *j)
 {
     struct job copy = *j;
-    if (view_send(sock, &copy.req) < 0) {
-        renderer_gone();
-        return;
-    }
-    fly.busy = 1;
-    fly.cancelled = 0;
-    fly.job = copy;
+    if (view_send(sock, &copy.req) < 0) { renderer_gone(); return; }
+    fly.busy = 1; fly.cancelled = 0; fly.job = copy;
 }
 
 /* The sidebar's thumbnails: their width, and each page's picture there. */
-static int thumb_width(void)
-{
-    return side_cols * cw - 3 * cw > 8 ? side_cols * cw - 3 * cw : 8;
-}
+static int thumb_width(void) { return side_cols * cw - 3 * cw > 8 ? side_cols * cw - 3 * cw : 8; }
 
 struct pixel_rect { int x0, y0, x1, y1; };
-struct preview {
-    int kind, cache, w, h, cropped, current, error_fill;
-    double cap;
-};
+struct preview { int kind, cache, w, h, cropped, current, error_fill; double cap; };
 
 static struct preview preview_spec(int kind, int current)
 {
-    if (kind == J_SLIDE) return (struct preview){ .kind = kind, .cache = 2, .w = W,
-                                                .h = H - screen_window_top(), .current = current };
+    if (kind == J_SLIDE) return (struct preview){ .kind = kind, .cache = 2, .w = W, .h = H - screen_window_top(), .current = current };
     if (kind == J_THUMB) return (struct preview){ .kind = kind, .cache = 1, .w = thumb_width() };
     int cw_, ch_, w, h;
     gal_cell(&cw_, &ch_, &w, &h);
@@ -1163,49 +1051,24 @@ static struct vl_item preview_size(const struct preview *p, int page)
 }
 
 /* A thumbnail's entry: the picture, its number under it, a gap. */
-static int thumb_entry(int i)
-{
-    struct preview p = preview_spec(J_THUMB, 0);
-    return preview_size(&p, i).h + ch + ch / 2;
-}
-
-static int thumbs_y0(void)
-{
-    return top + 3 * ch;
-}
-
-static void thumb_y_invalidate(void)
-{
-    thumb_y_valid = 0;
-}
+static int thumb_entry(int i) { struct preview p = preview_spec(J_THUMB, 0); return preview_size(&p, i).h + ch + ch / 2; }
+static int thumbs_y0(void) { return top + 3 * ch; }
+static void thumb_y_invalidate(void) { thumb_y_valid = 0; }
 
 /* Rebuild the O(1) prefix-sum table of thumbnail offsets when doc/geometry/rotate changed. */
 static void thumb_y_ensure(void)
 {
     int tw = thumb_width();
-    if (thumb_y_valid && thumb_y_pages == doc.pages && thumb_y_rotate == v.rotate &&
-        thumb_y_w == tw && thumb_y_ch == ch) {
-        return;
-    }
+    if (thumb_y_valid && thumb_y_pages == doc.pages && thumb_y_rotate == v.rotate && thumb_y_w == tw && thumb_y_ch == ch) return;
     if (doc.pages + 1 > thumb_y_cap) {
         int cap = doc.pages + 64;
         long long *p = realloc(thumb_y, sizeof *p * (size_t)cap);
-        if (!p) {
-            thumb_y_valid = 0;
-            return;
-        }
-        thumb_y = p;
-        thumb_y_cap = cap;
+        if (!p) { thumb_y_valid = 0; return; }
+        thumb_y = p; thumb_y_cap = cap;
     }
     thumb_y[0] = 0;
-    for (int i = 0; i < doc.pages; i++) {
-        thumb_y[i + 1] = thumb_y[i] + thumb_entry(i);
-    }
-    thumb_y_pages = doc.pages;
-    thumb_y_rotate = v.rotate;
-    thumb_y_w = tw;
-    thumb_y_ch = ch;
-    thumb_y_valid = 1;
+    for (int i = 0; i < doc.pages; i++) thumb_y[i + 1] = thumb_y[i] + thumb_entry(i);
+    thumb_y_pages = doc.pages; thumb_y_rotate = v.rotate; thumb_y_w = tw; thumb_y_ch = ch; thumb_y_valid = 1;
 }
 
 /* First page whose thumbnail bottom is > top_y (binary search over thumb_y). */
@@ -1214,16 +1077,11 @@ static int thumb_first_at(long long top_y)
     thumb_y_ensure();
     if (!thumb_y_valid || doc.pages <= 0 || top_y <= 0) return 0;
     int lo = 0, hi = doc.pages;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (thumb_y[mid + 1] <= top_y) lo = mid + 1;
-        else hi = mid;
-    }
+    while (lo < hi) { int mid = lo + (hi - lo) / 2; if (thumb_y[mid + 1] <= top_y) lo = mid + 1; else hi = mid; }
     return lo;
 }
 
-/* Where page i's thumbnail is in the list's pixels (i == doc.pages: the
- * list's height), by the table, else (no memory for it) by adding up. */
+/* Where page i's thumbnail is in the list's pixels (i == doc.pages: total height). */
 static long long thumb_off(int i)
 {
     long long y = 0;
@@ -1236,19 +1094,13 @@ static long long thumb_off(int i)
 /* Is page i's thumbnail in sight: 1, and where (in the list's pixels). */
 static int thumb_seen(int i, int *y)
 {
-    if (i < 0 || i >= doc.pages) {
-        *y = 0;
-        return 0;
-    }
+    if (i < 0 || i >= doc.pages) { *y = 0; return 0; }
     long long at = thumb_off(i), end = at + thumb_entry(i);
     *y = at > INT_MAX ? INT_MAX : (int)at;
     return end > ui.thumb_top && at < (long long)ui.thumb_top + (H - thumbs_y0());
 }
 
-static int thumbs_shown(void)
-{
-    return side_cols > 0 && doc.open && ui.tab == TAB_THUMBNAILS;
-}
+static int thumbs_shown(void) { return side_cols > 0 && doc.open && ui.tab == TAB_THUMBNAILS; }
 
 /* What is wanted, in order: the pages seen, then a row before and after. */
 static int prio[64], nprio, nvis;
@@ -1270,28 +1122,19 @@ static int item_seen(int i, int *x0, int *y0, int *x1, int *y1)
     return *x0 < *x1 && *y0 < *y1;
 }
 
-static int whole(int i)
-{
-    return (uint64_t)doc.item[i].w * (uint64_t)doc.item[i].h <= WHOLE_MAX;
-}
+static int whole(int i) { return (uint64_t)doc.item[i].w * (uint64_t)doc.item[i].h <= WHOLE_MAX; }
 
 static void render_job(struct job *j, int kind, int page, float zoom, int tx, int ty, int cropped)
 {
-    *j = new_job(kind, VIEW_RENDER);
-    j->page = page;
-    j->zoom = zoom;
-    j->rotate = v.rotate;
-    j->tx = tx;
-    j->ty = ty;
-    j->req.page = page;
-    j->req.zoom = zoom;
-    j->req.rotate = v.rotate;
+    *j = job_at(kind, VIEW_RENDER, page);
+    j->zoom = j->req.zoom = zoom;
+    j->rotate = j->req.rotate = v.rotate;
+    j->tx = tx; j->ty = ty;
     if (settings.invert && settings.render_mode == CM_PAPER) j->req.paper = VIEW_PAPER | settings.paper;
     if (cropped) {
         const struct vl_item *it = &doc.item[page];
         int x = tx >= 0 ? tx * TILE : 0, y = ty >= 0 ? ty * TILE : 0;
-        j->req.x = it->ox + x;
-        j->req.y = it->oy + y;
+        j->req.x = it->ox + x; j->req.y = it->oy + y;
         j->req.w = tx >= 0 && it->w - x > TILE ? TILE : it->w - x;
         j->req.h = ty >= 0 && it->h - y > TILE ? TILE : it->h - y;
     }
@@ -1326,17 +1169,12 @@ static int need_piece(int i, int seen, struct job *j)
     if (!seen || !item_seen(i, &x0, &y0, &x1, &y1)) return 0;
     const struct vl_item *it = &doc.item[i];
     int mx = v.sx + aw / 2 - it->x, my = v.sy + ah / 2 - it->y;
-    for (int ty = y0 / TILE; ty <= (y1 - 1) / TILE; ty++) {
+    for (int ty = y0 / TILE; ty <= (y1 - 1) / TILE; ty++)
         for (int tx = x0 / TILE; tx <= (x1 - 1) / TILE; tx++) {
             if (pix_find(0, i, v.rotate, z, tx, ty) >= 0) continue;
             int d = abs(tx * TILE + TILE / 2 - mx) + abs(ty * TILE + TILE / 2 - my);
-            if (best < 0 || d < best) {
-                best = d;
-                bx = tx;
-                by = ty;
-            }
+            if (best < 0 || d < best) { best = d; bx = tx; by = ty; }
         }
-    }
     if (best < 0) return 0;
     render_job(j, J_RENDER, i, z, bx, by, 1);
     return 1;
@@ -1354,9 +1192,8 @@ static int still_wanted(const struct job *j)
             if (!gal.on || !gal.name) return 0;
             gal_seen(&first, &last);
             if (gal.nitem + j->page < first || gal.nitem + j->page >= last) return 0;
-        } else if (j->kind == J_SLIDE) {
-            if (!pres.on || abs(j->page - pres.page) > 1) return 0;
-        } else if (!thumbs_shown() || !thumb_seen(j->page, &y)) return 0;
+        } else if (j->kind == J_SLIDE) { if (!pres.on || abs(j->page - pres.page) > 1) return 0; }
+        else if (!thumbs_shown() || !thumb_seen(j->page, &y)) return 0;
         struct preview p = preview_spec(j->kind, 0);
         return (float)preview_size(&p, j->page).zoom == j->zoom;
     }
@@ -1366,8 +1203,7 @@ static int still_wanted(const struct job *j)
     while (k < nprio && prio[k] != j->page) k++;
     if (k == nprio || j->rotate != v.rotate || (float)doc.item[j->page].zoom != j->zoom) return 0;
     const struct vl_item *it = &doc.item[j->page];
-    if (j->req.x != it->ox + (j->tx >= 0 ? j->tx * TILE : 0) ||
-        j->req.y != it->oy + (j->ty >= 0 ? j->ty * TILE : 0)) return 0;
+    if (j->req.x != it->ox + (j->tx >= 0 ? j->tx * TILE : 0) || j->req.y != it->oy + (j->ty >= 0 ? j->ty * TILE : 0)) return 0;
     if (j->tx < 0) return j->req.w == it->w && j->req.h == it->h;
     int x0, y0, x1, y1;
     return item_seen(j->page, &x0, &y0, &x1, &y1) && j->tx * TILE < x1 && (j->tx + 1) * TILE > x0 &&
@@ -1384,12 +1220,7 @@ static void check_stale(void)
     }
 }
 
-static struct job page_job(int i)
-{
-    struct job j = job_at(J_PAGE, VIEW_PAGE, i);
-    doc.page[i].asked = 1;
-    return j;
-}
+static struct job page_job(int i) { doc.page[i].asked = 1; return job_at(J_PAGE, VIEW_PAGE, i); }
 
 static struct job hits_job(int i)
 {
@@ -1406,62 +1237,36 @@ static int background(struct job *j)
     if (pres.on) return pres_background(j);
     if (gal.on) return gal_background(j);
     compute_prio();
-    for (int k = 0; k < nprio; k++) {
-        if (!doc.page[prio[k]].known && !doc.page[prio[k]].asked) {
-            *j = page_job(prio[k]);
-            return 1;
-        }
-    }
+    for (int k = 0; k < nprio; k++)
+        if (!doc.page[prio[k]].known && !doc.page[prio[k]].asked) { *j = page_job(prio[k]); return 1; }
     for (int k = 0; settings.trim_margins && k < nvis; k++) {
         struct page *pg = &doc.page[prio[k]];
         if (pg->known && !pg->bounds && pg->bbox_failed != (float)doc.item[prio[k]].zoom) {
             *j = job_at(J_BBOX, VIEW_BBOX, prio[k]);
-            /* Okular scans its first full-page display raster: item zoom is
-             * pixels per point of the (still uncropped) page as displayed. */
             j->req.zoom = (float)doc.item[prio[k]].zoom;
             pg->bounds = 1;
             return 1;
         }
     }
-    for (int k = 0; k < nvis; k++) {
-        if (need_piece(prio[k], 1, j)) return 1;
-    }
+    for (int k = 0; k < nvis; k++) if (need_piece(prio[k], 1, j)) return 1;
     for (int k = 0; k < nvis; k++) {
         struct page *pg = &doc.page[prio[k]];
-        if (pg->known && !pg->links) {
-            *j = job_at(J_LINKS, VIEW_LINKS, prio[k]);
-            pg->links = 1;
-            return 1;
-        }
+        if (pg->known && !pg->links) { *j = job_at(J_LINKS, VIEW_LINKS, prio[k]); pg->links = 1; return 1; }
     }
     if (pdf_background(j)) return 1;
-    for (int k = 0; find.active[0] && k < nvis; k++) {
-        if (!doc.page[prio[k]].hits) {
-            *j = hits_job(prio[k]);
-            return 1;
-        }
-    }
-    for (int k = nvis; k < nprio; k++) {
-        if (need_piece(prio[k], 0, j)) return 1;
-    }
+    for (int k = 0; find.active[0] && k < nvis; k++) if (!doc.page[prio[k]].hits) { *j = hits_job(prio[k]); return 1; }
+    for (int k = nvis; k < nprio; k++) if (need_piece(prio[k], 0, j)) return 1;
     if (thumbs_shown()) {
         struct preview p = preview_spec(J_THUMB, 0);
         int i0 = thumb_first_at(ui.thumb_top);
         long long y = thumb_off(i0);
-        for (int i = i0; i < doc.pages; i++) {
+        for (int i = i0; i < doc.pages && y <= (long long)ui.thumb_top + H; i++) {
             int e = thumb_entry(i);
-            if (y > (long long)ui.thumb_top + H) break;
-            if (y + e <= ui.thumb_top) {
-                y += e;
-                continue;
+            if (y + e > ui.thumb_top) {
+                struct page *pg = &doc.page[i];
+                if (!pg->known) { if (!pg->asked) { *j = page_job(i); return 1; } }
+                else if (preview_job(j, &p, i)) return 1;
             }
-            struct page *pg = &doc.page[i];
-            if (!pg->known) {
-                if (pg->asked) { y += e; continue; }
-                *j = page_job(i);
-                return 1;
-            }
-            if (preview_job(j, &p, i)) return 1;
             y += e;
         }
     }
@@ -1471,12 +1276,8 @@ static int background(struct job *j)
         gal.info_asked = 1;
         return 1;
     }
-    for (; doc.size_next < doc.pages; doc.size_next++) {
-        if (!doc.page[doc.size_next].known && !doc.page[doc.size_next].asked) {
-            *j = page_job(doc.size_next++);
-            return 1;
-        }
-    }
+    for (; doc.size_next < doc.pages; doc.size_next++)
+        if (!doc.page[doc.size_next].known && !doc.page[doc.size_next].asked) { *j = page_job(doc.size_next++); return 1; }
     return 0;
 }
 
@@ -1486,15 +1287,11 @@ static int sel_job(struct job *j)
     if (sel.waiting || !doc.open) return 0;
     if (!sel.round) {
         if (!sel.pending) return 0;
-        sel.pending = 0;
-        sel.round = 1;
+        sel.pending = 0; sel.round = 1;
         sel.from = sel.pa < sel.pb ? sel.pa : sel.pb;
         sel.to = sel.pa < sel.pb ? sel.pb : sel.pa;
         sel.next = sel.from;
-        for (int k = 0; k < sel.nstaged; k++) {
-            free(sel.staged[k].rect);
-            free(sel.staged[k].text);
-        }
+        for (int k = 0; k < sel.nstaged; k++) { free(sel.staged[k].rect); free(sel.staged[k].text); }
         sel.nstaged = 0;
     }
     int k = sel.next, first = sel.pa <= sel.pb;
@@ -1502,17 +1299,10 @@ static int sel_job(struct job *j)
     double lx = first ? sel.xb : sel.xa, ly = first ? sel.yb : sel.ya;
     *j = job_at(J_SELECT, VIEW_SELECT, k);
     j->req.mode = sel.mode;
-    if (sel.from == sel.to) {
-        j->req.ax = (float)sel.xa;
-        j->req.ay = (float)sel.ya;
-        j->req.bx = (float)sel.xb;
-        j->req.by = (float)sel.yb;
-    } else {
-        j->req.ax = k == sel.from ? (float)fx : 0;
-        j->req.ay = k == sel.from ? (float)fy : 0;
-        j->req.bx = k == sel.to ? (float)lx : doc.pw[k];
-        j->req.by = k == sel.to ? (float)ly : doc.ph[k];
-    }
+    j->req.ax = sel.from == sel.to ? (float)sel.xa : k == sel.from ? (float)fx : 0;
+    j->req.ay = sel.from == sel.to ? (float)sel.ya : k == sel.from ? (float)fy : 0;
+    j->req.bx = sel.from == sel.to ? (float)sel.xb : k == sel.to ? (float)lx : doc.pw[k];
+    j->req.by = sel.from == sel.to ? (float)sel.yb : k == sel.to ? (float)ly : doc.ph[k];
     sel.waiting = 1;
     return 1;
 }
@@ -1520,8 +1310,7 @@ static int sel_job(struct job *j)
 /* Looking for the next match: the hits of the page it has reached. */
 static int find_job(struct job *j)
 {
-    if (!find.dir || find.step_page < 0 || find.step_page >= doc.pages) return 0;
-    if (doc.page[find.step_page].hits) return 0;
+    if (!find.dir || find.step_page < 0 || find.step_page >= doc.pages || doc.page[find.step_page].hits) return 0;
     *j = hits_job(find.step_page);
     return 1;
 }
@@ -1747,11 +1536,7 @@ static void state_save(void)
 
 /* The recent documents (Shell's m_recent): added when one opens, taken off
  * when it cannot be opened, kept as "recent" lines of the state file. */
-static void recent_clear(void)
-{
-    for (int k = 0; k < recent.n; k++) free(recent.path[k]);
-    recent.n = 0;
-}
+static void recent_clear(void) { for (int k = 0; k < recent.n; k++) free(recent.path[k]); recent.n = 0; }
 
 static void recent_remove(const char *path)
 {
@@ -1780,24 +1565,16 @@ static void recent_add(const char *path)
 static void bpend_add(char *title, char *mark, int page)
 {
     struct bpend *b = realloc(doc.bpend, sizeof *b * (size_t)(doc.nbpend + 1));
-    if (!b) {
-        free(title);
-        free(mark);
-        return;
-    }
+    if (!b) { free(title); free(mark); return; }
     doc.bpend = b;
     doc.bpend[doc.nbpend++] = (struct bpend){ title, mark, page };
 }
 
 static void bpend_free(void)
 {
-    for (int k = 0; k < doc.nbpend; k++) {
-        free(doc.bpend[k].title);
-        free(doc.bpend[k].mark);
-    }
+    for (int k = 0; k < doc.nbpend; k++) { free(doc.bpend[k].title); free(doc.bpend[k].mark); }
     free(doc.bpend);
-    doc.bpend = NULL;
-    doc.nbpend = 0;
+    doc.bpend = NULL; doc.nbpend = 0;
 }
 
 /* The bookmarks waiting to be placed: a reflowed document's where their
@@ -1814,8 +1591,7 @@ static void bookmarks_place(void)
             j.tx = k;
             push_job(&j, 0);
         } else if (b->page >= 0 && b->page < doc.pages && !doc.bookmark[b->page]) {
-            doc.bookmark[b->page] = b->title;
-            doc.bmark[b->page] = b->mark;
+            doc.bookmark[b->page] = b->title; doc.bmark[b->page] = b->mark;
             b->title = b->mark = NULL;
         }
     }
@@ -1836,8 +1612,7 @@ static void got_mark(const struct job *j, const struct view_reply *rep)
     struct bpend *b = &doc.bpend[j->tx];
     int p = rep->status == 0 ? rep->page : b->page;
     if (b->title && p >= 0 && p < doc.pages && !doc.bookmark[p]) {
-        doc.bookmark[p] = b->title;
-        doc.bmark[p] = b->mark;
+        doc.bookmark[p] = b->title; doc.bmark[p] = b->mark;
         b->title = b->mark = NULL;
         ui.dirty = 1;
     }
@@ -1896,26 +1671,14 @@ static void bookmarks_load(void)
 /* The document's pages, all of the size not known yet (an estimate). */
 static void free_pages(void)
 {
-    for (int i = 0; doc.bookmark && i < doc.pages; i++) free(doc.bookmark[i]);
-    for (int i = 0; doc.bmark && i < doc.pages; i++) free(doc.bmark[i]);
-    free(doc.bookmark);
-    free(doc.bmark);
+    for (int i = 0; doc.bookmark && i < doc.pages; i++) { free(doc.bookmark[i]); free(doc.bmark[i]); }
+    free(doc.bookmark); free(doc.bmark);
     doc.bookmark = doc.bmark = NULL;
     for (int i = 0; doc.page && i < doc.pages; i++) {
-        free(doc.page[i].link);
-        free(doc.page[i].hit);
-        pdf_free_page(&doc.page[i]);
+        free(doc.page[i].link); free(doc.page[i].hit); pdf_free_page(&doc.page[i]);
     }
-    free(doc.page);
-    free(doc.pw);
-    free(doc.ph);
-    free(doc.item);
-    free(doc.crop);
-    doc.crop = NULL;
-    doc.page = NULL;
-    doc.pw = doc.ph = NULL;
-    doc.item = NULL;
-    doc.pages = 0;
+    free(doc.page); free(doc.pw); free(doc.ph); free(doc.item); free(doc.crop);
+    doc.crop = NULL; doc.page = NULL; doc.pw = doc.ph = NULL; doc.item = NULL; doc.pages = 0;
     thumb_y_invalidate();
 }
 
@@ -1930,12 +1693,8 @@ static int alloc_pages(int pages)
     doc.crop = calloc((size_t)pages, sizeof *doc.crop);
     doc.bookmark = calloc((size_t)pages, sizeof *doc.bookmark);
     doc.bmark = calloc((size_t)pages, sizeof *doc.bmark);
-    if (!doc.page || !doc.pw || !doc.ph || !doc.item || !doc.crop || !doc.bookmark || !doc.bmark) {
-        free_pages();
-        return -1;
-    }
-    doc.pages = pages;
-    doc.size_next = 0;
+    if (!doc.page || !doc.pw || !doc.ph || !doc.item || !doc.crop || !doc.bookmark || !doc.bmark) { free_pages(); return -1; }
+    doc.pages = pages; doc.size_next = 0;
     int reflowed = doc.flags & VIEW_REFLOWABLE;
     for (int i = 0; i < pages; i++) {
         doc.pw[i] = reflowed ? doc.lw : 612; /* US Letter until the first page's size comes */
@@ -1947,17 +1706,13 @@ static int alloc_pages(int pages)
 
 static void sel_free(struct sel_part *p, int n)
 {
-    for (int k = 0; k < n; k++) {
-        free(p[k].rect);
-        free(p[k].text);
-    }
+    for (int k = 0; k < n; k++) { free(p[k].rect); free(p[k].text); }
     free(p);
 }
 
 static void sel_clear(void)
 {
-    sel_free(sel.part, sel.npart);
-    sel_free(sel.staged, sel.nstaged);
+    sel_free(sel.part, sel.npart); sel_free(sel.staged, sel.nstaged);
     int waiting = sel.waiting;
     memset(&sel, 0, sizeof sel);
     sel.waiting = waiting; /* its answer is still to come */
@@ -1966,15 +1721,9 @@ static void sel_clear(void)
 
 static void find_reset(void)
 {
-    find.gen++;
-    find.active[0] = '\0';
-    find.cur_page = find.cur_hit = -1;
-    find.dir = find.failed = 0;
+    find.gen++; find.active[0] = '\0'; find.cur_page = find.cur_hit = -1; find.dir = find.failed = 0;
     for (int i = 0; i < doc.pages; i++) {
-        free(doc.page[i].hit);
-        doc.page[i].hit = NULL;
-        doc.page[i].nhit = 0;
-        doc.page[i].hits = 0;
+        free(doc.page[i].hit); doc.page[i].hit = NULL; doc.page[i].nhit = 0; doc.page[i].hits = 0;
     }
     check_stale();
     ui.dirty = 1;
@@ -1982,13 +1731,8 @@ static void find_reset(void)
 
 static void list_close(void)
 {
-    for (int i = 0; i < list.n; i++) {
-        free(list.line[i]);
-        if (list.name) free(list.name[i]);
-    }
-    free(list.line);
-    free(list.index);
-    free(list.name);
+    for (int i = 0; i < list.n; i++) { free(list.line[i]); if (list.name) free(list.name[i]); }
+    free(list.line); free(list.index); free(list.name);
     memset(&list, 0, sizeof list);
     if (ui.focus == FOCUS_LIST) ui.focus = FOCUS_DOC;
     ui.dirty = 1;
@@ -1998,22 +1742,12 @@ static void close_document(void)
 {
     pdf_forget();
     save.kind = consent_job.kind = pdf_writes = 0;
-    gal_forget();
-    free_pages();
-    bpend_free();
-    free(doc.outline);
-    doc.outline = NULL;
-    doc.noutline = 0;
-    doc.open = doc.opening = 0;
-    doc.gen++;
-    sel_clear();
-    sel.waiting = 0;
-    font.busy = 0;
-    find_reset();
-    list_close();
-    pix_flush();
-    hist.n = hist.i = 0;
-    v.sx = v.sy = v.current = 0;
+    gal_forget(); free_pages(); bpend_free();
+    free(doc.outline); doc.outline = NULL; doc.noutline = 0;
+    doc.open = doc.opening = 0; doc.gen++;
+    sel_clear(); sel.waiting = 0; font.busy = 0;
+    find_reset(); list_close(); pix_flush();
+    hist.n = hist.i = 0; v.sx = v.sy = v.current = 0;
     tools_reset();
     ui.toc_sel = ui.toc_top = ui.thumb_sel = ui.thumb_top = 0;
     if (ui.focus != FOCUS_FIND) ui.focus = FOCUS_DOC;
@@ -2024,9 +1758,7 @@ static struct job open_job(int again)
     struct job j = new_job(J_OPEN, VIEW_OPEN);
     j.tx = again;
     snprintf(j.req.text, sizeof j.req.text, "%s", doc.path);
-    j.req.ax = doc.lw;
-    j.req.ay = doc.lh;
-    j.req.bx = doc.em;
+    j.req.ax = doc.lw; j.req.ay = doc.lh; j.req.bx = doc.em;
     /* A comic book's order, and a folder as Gwenview shows it. */
     j.req.mode = settings.sort | (settings.sort_desc ? VIEW_SORT_DESCENDING : 0) | (gal.folder ? VIEW_GALLERY : 0);
     return j;
@@ -2666,12 +2398,8 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
     int mine = j->gen == doc.gen && doc.pages > 0 && j->page < doc.pages;
     switch (j->kind) {
     case J_OPEN:
-    case J_AUTH:
-        opened(j, rep, data, data ? size : 0);
-        break;
-    case J_PAGE:
-        if (mine && j->page >= 0) page_size(j, rep);
-        break;
+    case J_AUTH: opened(j, rep, data, data ? size : 0); break;
+    case J_PAGE: if (mine && j->page >= 0) page_size(j, rep); break;
     case J_RENDER:
     case J_THUMB:
     case J_SLIDE:
@@ -2680,14 +2408,11 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         if (rep->status != 0 || !data || rep->w < 1 || rep->h < 1 || pix_bytes(rep->w, rep->h) > size) {
             /* TRANSLATORS: %d is the page number; %.200s is the reason from the renderer. */
             if (!doc.page[j->page].failed) toast(1, _("Page %d cannot be shown: %.200s"), j->page + 1, rep->text);
-            doc.page[j->page].failed = 1;
-            ui.dirty = 1;
+            doc.page[j->page].failed = 1; ui.dirty = 1;
             break;
         }
-        if (j->rotate != v.rotate || (j->kind == J_RENDER && !still_wanted(j))) break;
+        if (j->rotate != v.rotate || ((j->kind == J_RENDER || j->kind == J_SLIDE) && !still_wanted(j))) break;
         ui.dirty = 1;
-        /* Kept, or unmapped by pix_add when there is no room. */
-        if (j->kind == J_SLIDE && !still_wanted(j)) break;
         pix_add(j->kind == J_THUMB || j->kind == J_GRID ? 1 : j->kind == J_SLIDE ? 2 : 0, j->page, j->rotate, j->zoom, j->tx, j->ty, rep->w, rep->h,
                 data, size, (j->kind == J_RENDER && still_wanted(j)) || (j->kind == J_SLIDE && j->page == pres.page));
         return 1;
@@ -2696,29 +2421,19 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         {
             struct anchor a = anchor_at(ax, ay);
             struct page *pg = &doc.page[j->page];
-            if (rep->status == ECANCELED) {
-                pg->bounds = 0; /* asked again */
-                break;
-            }
+            if (rep->status == ECANCELED) { pg->bounds = 0; break; }
             if (rep->status) {
-                /* Shown, not silently treated as an untrimmed page; asked
-                 * again from a later display zoom (as Okular takes the bbox
-                 * of a later whole-page pixmap). */
-                pg->bounds = 0;
-                pg->bbox_failed = j->req.zoom;
+                pg->bounds = 0; pg->bbox_failed = j->req.zoom;
                 /* TRANSLATORS: %d is the page number; %.200s is the reason from the renderer. */
                 toast(1, _("Cannot find the margins of page %d: %.200s"), j->page + 1, rep->text);
                 break;
             }
-            pg->bounds = 2;
-            pg->bbox = (struct vl_crop){ 0, 0, 1, 1 };
+            pg->bounds = 2; pg->bbox = (struct vl_crop){ 0, 0, 1, 1 };
             if (reply_count(rep, sizeof(struct view_rect), size, data) == 1) {
                 const struct view_rect *b = data;
                 pg->bbox = (struct vl_crop){ b->x0, b->y0, b->x1, b->y1 };
             }
-            pix_flush();
-            relayout_keep(&a, 0);
-            changed();
+            pix_flush(); relayout_keep(&a, 0); changed();
         }
         break;
     case J_LINKS:
@@ -2733,38 +2448,28 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         break;
     case J_HITS:
         if (!mine || j->tx != find.gen) break;
-        if (rep->status == ECANCELED) {
-            doc.page[j->page].hits = 0;
-            break;
-        }
+        if (rep->status == ECANCELED) { doc.page[j->page].hits = 0; break; }
         {
             struct page *pg = &doc.page[j->page];
             free(pg->hit);
             pg->hit = reply_copy(rep, data, size, sizeof *pg->hit, &pg->nhit);
-            pg->hits = 2;
-            ui.dirty = 1;
+            pg->hits = 2; ui.dirty = 1;
             if (find.dir && j->page == find.step_page) find_continue();
         }
         break;
-    case J_SELECT:
-        got_select(j, rep, data, size);
-        break;
+    case J_SELECT: got_select(j, rep, data, size); break;
     case J_OUTLINE:
         if (j->gen != doc.gen) break;
-        {
-            free(doc.outline);
-            doc.outline = reply_copy(rep, data, size, sizeof *doc.outline, &doc.noutline);
-            for (int k = 0; k < doc.noutline; k++) doc.outline[k].title[sizeof doc.outline[k].title - 1] = '\0';
-            if (!doc.noutline && ui.tab == TAB_CONTENTS) ui.tab = TAB_THUMBNAILS;
-            ui.dirty = 1;
-        }
+        free(doc.outline);
+        doc.outline = reply_copy(rep, data, size, sizeof *doc.outline, &doc.noutline);
+        for (int k = 0; k < doc.noutline; k++) doc.outline[k].title[sizeof doc.outline[k].title - 1] = '\0';
+        if (!doc.noutline && ui.tab == TAB_CONTENTS) ui.tab = TAB_THUMBNAILS;
+        ui.dirty = 1;
         break;
     case J_META:
         if (!mine) break;
-        gal.info_asked = 0;
-        gal.info_page = j->page;
-        free(gal.info);
-        gal.info = rep->status == 0 && data && size ? strndup(data, size) : NULL;
+        gal.info_asked = 0; gal.info_page = j->page;
+        free(gal.info); gal.info = rep->status == 0 && data && size ? strndup(data, size) : NULL;
         ui.dirty = 1;
         break;
     case J_INFO:
@@ -2788,39 +2493,25 @@ static int reply(const struct job *j, const struct view_reply *rep, void *data, 
         /* TRANSLATORS: %.200s is the file name. */
         else toast(0, _("Saved %.200s."), base_name(j->req.text));
         break;
-    case J_LAYOUT:
-        if (j->gen == doc.gen) got_layout(rep);
-        break;
+    case J_LAYOUT: if (j->gen == doc.gen) got_layout(rep); break;
     case J_RESOLVE:
         if (j->gen != doc.gen) break;
         if (rep->status == 0 && rep->page >= 0 && rep->page < doc.pages) go(pos_point(rep->page, rep->x, rep->y));
         /* TRANSLATORS: %.200s is the link URI. */
         else toast(1, _("Cannot follow the link %.200s."), j->req.text);
         break;
-    case J_TOPTEXT:
-        if (j->gen == doc.gen) got_top_text(rep, data, size);
-        break;
-    case J_REFIND:
-        if (j->gen == doc.gen) got_refind(j, rep, data, size);
-        break;
-    case J_WORDS:
-        got_words(j, rep, data, size);
-        break;
+    case J_TOPTEXT: if (j->gen == doc.gen) got_top_text(rep, data, size); break;
+    case J_REFIND: if (j->gen == doc.gen) got_refind(j, rep, data, size); break;
+    case J_WORDS: got_words(j, rep, data, size); break;
     case J_MARK:
-    case J_FIND_MARK:
-        got_mark(j, rep);
-        break;
-    case J_MAGNIFY:
-        got_magnify(j, rep, data, size);
-        break;
+    case J_FIND_MARK: got_mark(j, rep); break;
+    case J_MAGNIFY: got_magnify(j, rep, data, size); break;
     case J_PDF_STATUS:
     case J_PDF_ANNOTS:
     case J_PDF_FIELDS:
     case J_PDF_SIGS:
     case J_PDF_EDIT:
-    case J_PDF_WRITE:
-        pdf_reply(j, rep, data, size);
-        break;
+    case J_PDF_WRITE: pdf_reply(j, rep, data, size); break;
     }
     return 0;
 }
@@ -3274,33 +2965,19 @@ static void list_row(int col, int row, int width, const char *text, int on, uint
     if (hit >= 0) ui_hit(col, row, width, 1, hit);
 }
 
-static int side_last(void)
-{
-    return bottom_used() ? nrows - 2 : nrows - 1;
-}
+static int side_last(void) { return bottom_used() ? nrows - 2 : nrows - 1; }
 
 /* The contents' entry for the current page: the last one at or before it. */
 static int toc_current(void)
 {
     int cur = current_page(), at = -1;
-    for (int k = 0; k < doc.noutline; k++) {
-        if (doc.outline[k].page >= 0 && doc.outline[k].page <= cur) at = k;
-    }
+    for (int k = 0; k < doc.noutline; k++) if (doc.outline[k].page >= 0 && doc.outline[k].page <= cur) at = k;
     return at;
 }
 
 /* Keep a list's selection in view after moving either its selection or its top. */
-static int side_rows(void)
-{
-    int rows = side_last() - 2;
-    return rows > 0 ? rows : 1;
-}
-
-static int side_top(int first, int n)
-{
-    int max = n - side_rows();
-    return base_clamp(first, 0, max > 0 ? max : 0);
-}
+static int side_rows(void) { int rows = side_last() - 2; return rows > 0 ? rows : 1; }
+static int side_top(int first, int n) { int max = n - side_rows(); return base_clamp(first, 0, max > 0 ? max : 0); }
 
 static void side_wheel(int wheel, int n, int *first, int *selected)
 {
@@ -3308,8 +2985,7 @@ static void side_wheel(int wheel, int n, int *first, int *selected)
     *selected = base_clamp(*selected, *first, base_clamp(*first + side_rows() - 1, 0, n > 0 ? n - 1 : 0));
 }
 
-/* The first row shown of a sidebar list of n rows for selected row sel in
- * sight, from first. */
+/* The first row shown of a sidebar list of n rows for selected row sel in sight, from first. */
 static int side_follow(int sel, int first, int n)
 {
     int rows = side_rows();
@@ -3318,8 +2994,7 @@ static int side_follow(int sel, int first, int n)
     return side_top(first, n);
 }
 
-/* A tab's label (text as given, its padding in it) at (col, row), on the
- * accent when on, clickable as hit: the column after it and a gap. */
+/* A tab's label at (col, row), on the accent when on, clickable as hit. */
 static int tab_label(int col, int row, const char *text, int on, int hit)
 {
     int w = ui_cells(text);
@@ -3328,18 +3003,8 @@ static int tab_label(int col, int row, const char *text, int on, int hit)
     return col + w + 1;
 }
 
-static int bookmark_count(void)
-{
-    int n = 0;
-    for (int i = 0; i < doc.pages; i++) n += doc.bookmark[i] != NULL;
-    return n;
-}
-
-static int thumb_bottom(void)
-{
-    return top + (side_last() + 1) * ch;
-}
-
+static int bookmark_count(void) { int n = 0; for (int i = 0; i < doc.pages; i++) n += doc.bookmark[i] != NULL; return n; }
+static int thumb_bottom(void) { return top + (side_last() + 1) * ch; }
 static int thumb_max_top(void)
 {
     long long max = thumb_off(doc.pages) - (thumb_bottom() - thumbs_y0());
@@ -3801,10 +3466,7 @@ static void refresh(void)
 
 /* Zooming: Okular's factor of the current page, the fit factors, and a new
  * zoom keeping what is at screen point (X, Y) there. */
-static double zoom_now(void)
-{
-    return doc.open ? doc.item[current_page()].zoom / z100 : v.zoom;
-}
+static double zoom_now(void) { return doc.open ? doc.item[current_page()].zoom / z100 : v.zoom; }
 
 static double fit_factor(int mode)
 {
@@ -3847,20 +3509,14 @@ static void relayout_middle(void)
 static void scroll_by(int dx, int dy)
 {
     if (!doc.open) return;
-    v.sx += dx;
-    v.sy += dy;
+    v.sx += dx; v.sy += dy;
     clamp_scroll();
     ui.follow_thumbs = 1;
     changed();
 }
 
-/* Okular's arrow keys: 100 pixels a step; Left and Right scroll sideways
- * (20 a step) when the pages are wider than the screen, else they go to
- * the previous or next page (a row of pages). */
-static void step(int steps)
-{
-    scroll_by(0, (int)lround(100 * scale * steps));
-}
+/* Okular's arrow keys: 100px a step; Left/Right scroll sideways (20px) when wider than screen, else turn page. */
+static void step(int steps) { scroll_by(0, (int)lround(100 * scale * steps)); }
 
 static void sideways(int dir, int steps)
 {
@@ -3871,19 +3527,16 @@ static void sideways(int dir, int steps)
 
 static int paged_next_page(int dir)
 {
-    int page = current_page(), count = columns();
-    int offset = v.facing == VL_FIRST_CENTERED && doc.pages >= 3 ? 1 : 0;
-    int row = (page + offset) / count;
-    return base_clamp((row + dir) * count - offset, 0, doc.pages - 1);
+    int page = current_page(), count = columns(), offset = v.facing == VL_FIRST_CENTERED && doc.pages >= 3 ? 1 : 0;
+    return base_clamp(((page + offset) / count + dir) * count - offset, 0, doc.pages - 1);
 }
 
 /* A screen less Okular's ScrollOverlap (10%). */
 static void screen_step(int dir)
 {
     int limit = doc.full_h - ah > 0 ? doc.full_h - ah : 0;
-    if (settings.paged && ((dir > 0 && v.sy >= limit) || (dir < 0 && v.sy <= 0))) {
-        go(pos_page(paged_next_page(dir)));
-    } else scroll_by(0, dir * (int)(ah * 0.9));
+    if (settings.paged && ((dir > 0 && v.sy >= limit) || (dir < 0 && v.sy <= 0))) go(pos_page(paged_next_page(dir)));
+    else scroll_by(0, dir * (int)(ah * 0.9));
 }
 
 static void find_bar(int on)
@@ -3900,9 +3553,7 @@ static void find_bar(int on)
         find_reset();
         if (ui.focus == FOCUS_FIND) ui.focus = FOCUS_DOC;
     }
-    relayout_keep(&a, 1);
-    viewport_reflow();
-    changed();
+    relayout_keep(&a, 1); viewport_reflow(); changed();
 }
 
 static void sidebar(int on)
@@ -3910,10 +3561,7 @@ static void sidebar(int on)
     struct anchor a = anchor_at(ax + aw / 2, ay + ah / 2);
     settings.sidebar = on;
     if (!on && ui.focus == FOCUS_SIDEBAR) ui.focus = FOCUS_DOC;
-    relayout_keep(&a, 1);
-    ui.follow_thumbs = 1;
-    viewport_reflow();
-    changed();
+    relayout_keep(&a, 1); ui.follow_thumbs = 1; viewport_reflow(); changed();
 }
 
 static void prompt_open(int kind, const char *question, const char *initial, int masked)
@@ -3921,17 +3569,15 @@ static void prompt_open(int kind, const char *question, const char *initial, int
     struct anchor a = anchor_at(ax, ay);
     if (prompt.masked) ui_edit_wipe(&prompt.in.edit);
     find.in.edit.dragging = 0;
-    prompt.kind = kind;
+    prompt.kind = kind; prompt.masked = masked;
     cursor_shape(CURSOR_ARROW);
-    prompt.masked = masked;
     snprintf(prompt.question, sizeof prompt.question, "%s", question);
     prompt_edit = (struct ui_edit_spec){ .flags = UI_EDIT_RANGE | UI_EDIT_PASTE |
         (masked ? UI_EDIT_PASSWORD : UI_EDIT_PRIMARY_PASTE), .notice = line_notice };
     ui_edit_init(&prompt.in.edit, &prompt_edit, prompt.in.text, sizeof prompt.in.text, NULL);
     line_set(&prompt.in, initial, 1); /* selected, as Okular's dialogs give it */
     ui.focus = FOCUS_PROMPT;
-    relayout_keep(&a, 1);
-    ui.dirty = 1;
+    relayout_keep(&a, 1); ui.dirty = 1;
 }
 
 static void prompt_close(void)
@@ -3941,8 +3587,7 @@ static void prompt_close(void)
     prompt.in.edit.dragging = 0;
     if (prompt.masked) ui_edit_wipe(&prompt.in.edit);
     ui.focus = find.bar ? FOCUS_FIND : list.kind ? FOCUS_LIST : FOCUS_DOC;
-    relayout_keep(&a, 1);
-    ui.dirty = 1;
+    relayout_keep(&a, 1); ui.dirty = 1;
 }
 
 static void do_action(int a);
@@ -4324,12 +3969,7 @@ struct tab_keep {
     int npart;
 };
 
-static void keep_free(struct tab_keep *k)
-{
-    if (!k) return;
-    sel_free(k->part, k->npart);
-    free(k);
-}
+static void keep_free(struct tab_keep *k) { if (k) { sel_free(k->part, k->npart); free(k); } }
 
 /* The shown tab's, before another is shown. */
 static void keep_save(void)
@@ -4337,21 +3977,14 @@ static void keep_save(void)
     if (!tabs.n || !doc.open) return;
     struct tab_keep *k = calloc(1, sizeof *k);
     if (!k) return;
-    k->find_in = find.in;
-    k->find_in.edit.dragging = 0;
+    k->find_in = find.in; k->find_in.edit.dragging = 0;
     snprintf(k->find_active, sizeof k->find_active, "%s", find.active);
-    k->find_bar = find.bar;
-    k->cur_page = find.cur_page;
-    k->cur_hit = find.cur_hit;
+    k->find_bar = find.bar; k->cur_page = find.cur_page; k->cur_hit = find.cur_hit;
     hist_note();
     memcpy(k->at, hist.at, sizeof k->at);
-    k->hist_n = hist.n;
-    k->hist_i = hist.i;
+    k->hist_n = hist.n; k->hist_i = hist.i;
     if (sel.active && !sel.round) { /* its parts move to the tab */
-        k->part = sel.part;
-        k->npart = sel.npart;
-        sel.part = NULL;
-        sel.npart = 0;
+        k->part = sel.part; k->npart = sel.npart; sel.part = NULL; sel.npart = 0;
     }
     keep_free(tabs.keep[tabs.current]);
     tabs.keep[tabs.current] = k;
@@ -4361,16 +3994,9 @@ static void keep_save(void)
 static void keep_find(void)
 {
     struct tab_keep *k = tabs.n ? tabs.keep[tabs.current] : NULL;
-    find_reset();
-    find.typed = 0;
-    if (k) {
-        find.in = k->find_in;
-        find.in.edit.text = find.in.text;
-        find.bar = k->find_bar;
-    } else {
-        memset(&find.in, 0, sizeof find.in);
-        find.bar = 0;
-    }
+    find_reset(); find.typed = 0;
+    if (k) { find.in = k->find_in; find.in.edit.text = find.in.text; find.bar = k->find_bar; }
+    else { memset(&find.in, 0, sizeof find.in); find.bar = 0; }
     if (ui.focus == FOCUS_FIND && !find.bar) ui.focus = FOCUS_DOC;
 }
 
@@ -4382,20 +4008,10 @@ static void keep_restore(void)
     snprintf(find.active, sizeof find.active, "%s", k->find_active);
     find.cur_page = k->find_active[0] && k->cur_page < doc.pages ? k->cur_page : -1;
     find.cur_hit = find.cur_page >= 0 ? k->cur_hit : -1;
-    if (k->hist_n > 0) {
-        memcpy(hist.at, k->at, sizeof hist.at);
-        hist.n = k->hist_n;
-        hist.i = k->hist_i;
-    }
+    if (k->hist_n > 0) { memcpy(hist.at, k->at, sizeof hist.at); hist.n = k->hist_n; hist.i = k->hist_i; }
     int ok = 1;
     for (int i = 0; i < k->npart; i++) ok &= k->part[i].page < doc.pages;
-    if (ok && k->npart) {
-        sel.part = k->part;
-        sel.npart = k->npart;
-        sel.active = 1;
-        k->part = NULL;
-        k->npart = 0;
-    }
+    if (ok && k->npart) { sel.part = k->part; sel.npart = k->npart; sel.active = 1; k->part = NULL; k->npart = 0; }
     keep_free(k);
     tabs.keep[tabs.current] = NULL;
 }
@@ -4406,19 +4022,15 @@ static void open_in_tab(const char *path)
 {
     for (int i = 0; i < tabs.n; i++) if (!strcmp(tabs.path[i], path)) {
         if (i != tabs.current) keep_save();
-        tabs.current = i;
-        keep_find();
-        stop_renderer(); open_document(path); return;
+        tabs.current = i; keep_find(); stop_renderer(); open_document(path);
+        return;
     }
     if (tabs.n == TABS_MAX) { toast(1, _("Close a document tab before opening another.")); return; }
     char *name = strdup(path);
     if (!name) return;
     keep_save();
-    tabs.current = tabs.n;
-    tabs.keep[tabs.n] = NULL;
-    tabs.path[tabs.n++] = name;
-    keep_find();
-    stop_renderer(); open_document(path);
+    tabs.current = tabs.n; tabs.keep[tabs.n] = NULL; tabs.path[tabs.n++] = name;
+    keep_find(); stop_renderer(); open_document(path);
 }
 
 static void pick_document(void)
@@ -4454,14 +4066,8 @@ static void recent_menu(void)
     }
     labels[recent.n] = _("Clear List");
     int k = menu_pick(menu_col(0) + 4, 3, labels, recent.n + 1, 0);
-    if (k == recent.n) {
-        recent_clear();
-        changed();
-    } else if (k >= 0) {
-        char path[PATH_MAX];
-        snprintf(path, sizeof path, "%s", recent.path[k]);
-        open_in_tab(path);
-    }
+    if (k == recent.n) { recent_clear(); changed(); }
+    else if (k >= 0) { char path[PATH_MAX]; snprintf(path, sizeof path, "%s", recent.path[k]); open_in_tab(path); }
 }
 
 /* File > Open Containing Folder (Part::slotOpenContainingFolder): the
@@ -4479,13 +4085,8 @@ static void open_containing_folder(void)
 
 static void tab_switch(int index)
 {
-    if (index < 0 || index >= tabs.n || index == tabs.current) return;
-    if (pdf_guard(A_TAB_SWITCH, index)) return;
-    keep_save();
-    tabs.current = index;
-    keep_find();
-    stop_renderer();
-    open_document(tabs.path[index]);
+    if (index < 0 || index >= tabs.n || index == tabs.current || pdf_guard(A_TAB_SWITCH, index)) return;
+    keep_save(); tabs.current = index; keep_find(); stop_renderer(); open_document(tabs.path[index]);
 }
 
 static void tab_close(void)
@@ -4502,30 +4103,18 @@ static void tab_close(void)
     keep_free(tabs.keep[index]);
     memmove(tabs.path + index, tabs.path + index + 1, sizeof tabs.path[0] * (size_t)(tabs.n - index - 1));
     memmove(tabs.keep + index, tabs.keep + index + 1, sizeof tabs.keep[0] * (size_t)(tabs.n - index - 1));
-    tabs.n--;
-    tabs.keep[tabs.n] = NULL;
-    stop_renderer();
-    close_document();
+    tabs.keep[--tabs.n] = NULL;
+    stop_renderer(); close_document();
     if (!tabs.n) { doc.path[0] = 0; geometry(); ui.dirty = 1; return; }
     tabs.current = index < tabs.n ? index : tabs.n - 1;
     open_document(tabs.path[tabs.current]);
 }
 
-/* Presentation (Okular's View > Presentation, Ctrl+Shift+P; part/
- * presentationwidget.cpp): a page at a time on the whole screen, fit to it,
- * on black (Dlg Presentation SlidesBackgroundColor); keys and the pointer
- * as keyPressEvent, wheelEvent, mousePressEvent and mouseReleaseEvent; the
- * page's number in the top right circle for 2.5 seconds after it changes
- * (SlidesShowProgress, generateOverlay); the top bar when the pointer reaches
- * the top of the screen; B the black screen. SlidesTransition's default,
- * Replace, shows the next page at once. */
+/* Presentation (Okular's View > Presentation, Ctrl+Shift+P; part/presentationwidget.cpp). */
 #define HIT_PRES 1500         /* + 0 previous, 1 the page, 2 next, 3 play, 4 exit */
 #define PRES_ADVANCE 5        /* okular_core.kcfg SlidesAdvanceTime */
 
-static int pres_side(void)
-{
-    return (int)(W / 16.0);
-}
+static int pres_side(void) { return (int)(W / 16.0); }
 
 /* Page i on the screen: its zoom, size and top left. */
 static struct vl_item pres_item(const struct preview *p, int page)
@@ -4552,13 +4141,9 @@ static void pres_enter(void)
 {
     if (!doc.open) return;
     memset(&pres, 0, sizeof pres);
-    pres.on = 1;
+    pres.on = 1; pres.page = current_page(); pres.overlay_until = base_monotonic() + 2.5; pres.press_link = -1;
     cursor_shape(CURSOR_ARROW);
-    pres.page = current_page();
-    pres.overlay_until = base_monotonic() + 2.5;
-    pres.press_link = -1;
-    ui.dirty = 1;
-    check_stale();
+    ui.dirty = 1; check_stale();
 }
 
 /* Leaving: the document where the presentation was (its page). */
@@ -4579,18 +4164,10 @@ static int pres_background(struct job *j)
         int i = pres.page + (k == 2 ? -1 : k);
         if (i < 0 || i >= doc.pages) continue;
         struct page *pg = &doc.page[i];
-        if (!pg->known) {
-            if (pg->asked) continue;
-            *j = page_job(i);
-            return 1;
-        }
+        if (!pg->known) { if (!pg->asked) { *j = page_job(i); return 1; } continue; }
         p.current = k == 0;
         if (preview_job(j, &p, i)) return 1;
-        if (k == 0 && !pg->links) {
-            *j = job_at(J_LINKS, VIEW_LINKS, i);
-            pg->links = 1;
-            return 1;
-        }
+        if (k == 0 && !pg->links) { *j = job_at(J_LINKS, VIEW_LINKS, i); pg->links = 1; return 1; }
     }
     return 0;
 }
@@ -6668,32 +6245,14 @@ static void gal_list(const char *dir)
     if (gal.nitem) qsort(gal.item, (size_t)gal.nitem, sizeof *gal.item, gal_item_order);
 }
 
-static int gal_count(void)
-{
-    return gal.nitem + (doc.open && gal.name ? (doc.pages < gal.nname ? doc.pages : gal.nname) : 0);
-}
-
-static int image_doc(void)
-{
-    return doc.open && (doc.flags & VIEW_IS_IMAGE);
-}
-
+static int gal_count(void) { return gal.nitem + (doc.open && gal.name ? (doc.pages < gal.nname ? doc.pages : gal.nname) : 0); }
+static int image_doc(void) { return doc.open && (doc.flags & VIEW_IS_IMAGE); }
 /* There is a Browse mode: a folder, a comic book, an image (its folder's). */
-static int gal_able(void)
-{
-    return gal.folder || (doc.open && gal.name) || image_doc();
-}
-
+static int gal_able(void) { return gal.folder || (doc.open && gal.name) || image_doc(); }
 /* The Information panel: a picture's (a comic book's page, an image). */
-static int gal_info_able(void)
-{
-    return doc.open && (gal.name || image_doc());
-}
+static int gal_info_able(void) { return doc.open && (gal.name || image_doc()); }
 
-/* A cell of the grid: the thumbnail's box (ThumbnailSize wide, at
- * Gwenview's ThumbnailAspectRatio of 3:2), the name under it (its
- * ThumbnailDetails: the file name), margins; whole cells of text, so the
- * names are on its rows. */
+/* A cell of the grid: the thumbnail's box (ThumbnailSize wide, 3:2), name under it, whole text cells. */
 static void gal_cell(int *cell_w, int *cell_h, int *box_w, int *box_h)
 {
     *box_w = (int)lround(settings.thumbnail_size * scale);
@@ -6702,12 +6261,7 @@ static void gal_cell(int *cell_w, int *cell_h, int *box_w, int *box_h)
     *cell_h = (*box_h + 2 * col_margin + ch - 1) / ch * ch + ch;
 }
 
-static int gal_columns(void)
-{
-    int cell_w, cell_h, bw, bh;
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    return aw / cell_w > 0 ? aw / cell_w : 1;
-}
+static int gal_columns(void) { int cell_w, cell_h, bw, bh; gal_cell(&cell_w, &cell_h, &bw, &bh); return aw / cell_w > 0 ? aw / cell_w : 1; }
 
 /* Item k's top left on the screen. */
 static void gal_at(int k, int *X, int *Y)
@@ -6757,21 +6311,14 @@ static int gal_background(struct job *j)
     gal_seen(&first, &last);
     for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) {
         struct page *pg = &doc.page[k - gal.nitem];
-        if (!pg->known && !pg->asked) {
-            *j = page_job(k - gal.nitem);
-            return 1;
-        }
+        if (!pg->known && !pg->asked) { *j = page_job(k - gal.nitem); return 1; }
     }
     struct preview p = preview_spec(J_GRID, 0);
-    for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) {
-        if (preview_job(j, &p, k - gal.nitem)) return 1;
-    }
+    for (int k = first > gal.nitem ? first : gal.nitem; k < last; k++) if (preview_job(j, &p, k - gal.nitem)) return 1;
     return 0;
 }
 
-/* OPEN's answer: a comic book's (a folder's) names, and what to select:
- * the item asked for (an image, or the folder gone up from), else the
- * first image, else the first item (mainwindow.cpp). */
+/* OPEN's answer: a comic book's (a folder's) names, and what to select. */
 static void gal_opened(const void *data, size_t size)
 {
     if (!(doc.flags & VIEW_HAS_NAMES)) return;
@@ -6785,11 +6332,7 @@ static void gal_opened(const void *data, size_t size)
         gal.name[i] = strndup(s + at, len);
         at += len + 1;
     }
-    if (gal.folder && !saved.found) {
-        v.mode = VL_FIT_PAGE; /* Gwenview's ZoomMode, Autofit */
-        layout();
-        v.sx = v.sy = 0;
-    }
+    if (gal.folder && !saved.found) { v.mode = VL_FIT_PAGE; layout(); v.sx = v.sy = 0; }
     gal.sel = doc.pages ? gal.nitem : 0;
     for (int k = 0; gal.want[0] && k < gal_count(); k++) {
         const char *name = k < gal.nitem ? gal.item[k].name : gal.name ? gal.name[k - gal.nitem] : NULL;
@@ -6800,44 +6343,31 @@ static void gal_opened(const void *data, size_t size)
         }
     }
     gal.want[0] = '\0';
-    geometry();
-    layout();
-    gal_into_sight();
-    ui.dirty = 1;
+    geometry(); layout(); gal_into_sight(); ui.dirty = 1;
 }
 
 /* A folder with no images: its folders are browsed all the same. */
 static void gal_failed(const char *why, int empty)
 {
-    gal.on = 1;
-    gal.sel = 0;
+    gal.on = 1; gal.sel = 0;
     for (int k = 0; gal.want[0] && k < gal.nitem; k++) if (!strcmp(gal.item[k].name, gal.want)) gal.sel = k;
     gal.want[0] = '\0';
-    geometry();
-    gal_into_sight();
-    if (!empty) {
-        /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
-        toast(1, _("Could not open %.200s. Reason: %.200s"), base_name(doc.path), why);
-    }
+    geometry(); gal_into_sight();
+    /* TRANSLATORS: the first %.200s is the file name; the second is the reason from the renderer. */
+    if (!empty) toast(1, _("Could not open %.200s. Reason: %.200s"), base_name(doc.path), why);
     ui.dirty = 1;
 }
 
 static void gal_forget(void)
 {
     for (int i = 0; i < gal.nname; i++) free(gal.name[i]);
-    free(gal.name);
-    gal.name = NULL;
-    gal.nname = 0;
+    free(gal.name); gal.name = NULL; gal.nname = 0;
     gal_clear_items();
-    free(gal.info);
-    gal.info = NULL;
-    gal.info_page = -1;
-    gal.info_asked = gal.info_more = 0;
-    gal.on = gal.folder = 0;
+    free(gal.info); gal.info = NULL;
+    gal.info_page = -1; gal.info_asked = gal.info_more = gal.on = gal.folder = 0;
 }
 
-/* Open path in this tab (browse: in Browse mode; -1: in View mode), want
- * selected once it is listed. */
+/* Open path in this tab (browse: in Browse mode; -1: in View mode), want selected once listed. */
 static void gal_go(const char *path, const char *want, int browse)
 {
     char copy[PATH_MAX], keep[NAME_MAX + 1];
@@ -6845,49 +6375,36 @@ static void gal_go(const char *path, const char *want, int browse)
     snprintf(keep, sizeof keep, "%s", want ? want : "");
     if (tabs.n) {
         char *name = strdup(copy);
-        if (name) {
-            free(tabs.path[tabs.current]);
-            tabs.path[tabs.current] = name;
-        }
+        if (name) { free(tabs.path[tabs.current]); tabs.path[tabs.current] = name; }
     }
     gal_keep_browse = browse;
-    stop_renderer();
-    open_document(copy);
+    stop_renderer(); open_document(copy);
     snprintf(gal.want, sizeof gal.want, "%s", keep);
 }
 
-/* Alt+Up: the parent folder, the one left selected (mainwindow.cpp goUp);
- * of an archive, its folder. */
+/* Alt+Up: the parent folder, the one left selected; of an archive, its folder. */
 static void gal_up(void)
 {
     char dir[PATH_MAX], want[NAME_MAX + 1];
-    if (path_split(gal.folder ? gal.dir : doc.path, dir, sizeof dir, want, sizeof want) == 0 && want[0])
-        gal_go(dir, want, 1);
+    if (path_split(gal.folder ? gal.dir : doc.path, dir, sizeof dir, want, sizeof want) == 0 && want[0]) gal_go(dir, want, 1);
 }
 
 /* View mode: the page view, at page i. */
 static void gal_view(int i)
 {
     if (!doc.open || i < 0 || i >= doc.pages) return;
-    gal.on = 0;
-    geometry();
-    layout();
-    go(pos_page(i));
-    ui.focus = FOCUS_DOC;
-    ui.follow_thumbs = 1;
-    changed();
+    gal.on = 0; geometry(); layout(); go(pos_page(i));
+    ui.focus = FOCUS_DOC; ui.follow_thumbs = 1; changed();
 }
 
-/* An item activated (Return, a double click): a folder or an archive
- * opened and browsed, an image viewed. */
+/* An item activated (Return, a double click): a folder or an archive opened and browsed, an image viewed. */
 static void gal_activate(int k)
 {
     if (k < 0 || k >= gal_count()) return;
     if (k < gal.nitem) {
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s%s%s", gal.dir, strcmp(gal.dir, "/") ? "/" : "", gal.item[k].name) < (int)sizeof path) {
+        if (snprintf(path, sizeof path, "%s%s%s", gal.dir, strcmp(gal.dir, "/") ? "/" : "", gal.item[k].name) < (int)sizeof path)
             gal_go(path, NULL, 1);
-        }
         return;
     }
     gal_view(k - gal.nitem);
@@ -6899,33 +6416,20 @@ static void gal_browse(void)
 {
     if (gal.on) return;
     if (doc.open && gal.name) {
-        gal.on = 1;
-        gal.sel = gal.nitem + current_page();
-        geometry();
-        gal_into_sight();
-        ui.focus = FOCUS_DOC;
-        check_stale();
-        ui.dirty = 1;
+        gal.on = 1; gal.sel = gal.nitem + current_page();
+        geometry(); gal_into_sight(); ui.focus = FOCUS_DOC; check_stale(); ui.dirty = 1;
     } else if (image_doc()) {
         char dir[PATH_MAX], want[NAME_MAX + 1];
         if (path_split(doc.path, dir, sizeof dir, want, sizeof want) == 0) gal_go(dir, want, 1);
     }
 }
 
-static void gal_size(int size)
-{
-    settings.thumbnail_size = base_clamp(size, GAL_SIZE_MIN, GAL_SIZE_MAX);
-    gal_into_sight();
-    changed();
-}
+static void gal_size(int size) { settings.thumbnail_size = base_clamp(size, GAL_SIZE_MIN, GAL_SIZE_MAX); gal_into_sight(); changed(); }
 
-/* View > Sort By: the folder's items and the pages again in that order,
- * the selection kept. */
+/* View > Sort By: the folder's items and the pages again in that order, the selection kept. */
 static void gal_sort(int key, int desc)
 {
-    settings.sort = key;
-    settings.sort_desc = desc;
-    changed();
+    settings.sort = key; settings.sort_desc = desc; changed();
     char want[NAME_MAX + 1] = "";
     int k = gal.on ? gal.sel : gal.nitem + current_page();
     if (k < gal.nitem && k < gal_count()) snprintf(want, sizeof want, "%s", gal.item[k].name);
@@ -6958,39 +6462,31 @@ static void gal_icon(int bx, int by, int bw, int bh, int archive)
     if (!clip_area(&cx0, &cy0, &cx1, &cy1)) return;
     uint32_t rgb = archive ? ARCHIVE_RGB : FOLDER_RGB;
     for (int r = cy0; r < cy1; r++) {
-        int yy = r - y;
-        int tab = !archive && yy < s / 6;
+        int yy = r - y, tab = !archive && yy < s / 6;
         int x0 = tab ? x : cx0, x1 = tab ? x + s * 2 / 5 : cx1;
-        x0 = x0 > cx0 ? x0 : cx0;
-        x1 = x1 < cx1 ? x1 : cx1;
+        x0 = x0 > cx0 ? x0 : cx0; x1 = x1 < cx1 ? x1 : cx1;
         if (x1 > x0) screen_fill_px(x0, r, x1 - x0, 1, rgb);
-        if (archive && x + s / 2 - 1 >= cx0 && x + s / 2 + 1 <= cx1 && (yy / 3) % 2) {
+        if (archive && x + s / 2 - 1 >= cx0 && x + s / 2 + 1 <= cx1 && (yy / 3) % 2)
             screen_fill_px(x + s / 2 - 1, r, 3, 1, DESK); /* its zip */
-        }
     }
 }
 
 static void draw_gallery(void)
 {
     int cell_w, cell_h, bw, bh, first, last;
-    gal_clamp();
-    gal_cell(&cell_w, &cell_h, &bw, &bh);
-    gal_seen(&first, &last);
+    gal_clamp(); gal_cell(&cell_w, &cell_h, &bw, &bh); gal_seen(&first, &last);
     novl = 0;
     int row0 = (ay - top) / ch, row1 = (ay + ah - top) / ch; /* the area's rows of text */
     struct preview p = preview_spec(J_GRID, 0);
     for (int k = first; k < last; k++) {
         int X, Y;
         gal_at(k, &X, &Y);
-        int on = k == gal.sel;
-        int cy0 = Y > ay ? Y : ay, cy1 = Y + cell_h < ay + ah ? Y + cell_h : ay + ah;
+        int on = k == gal.sel, cy0 = Y > ay ? Y : ay, cy1 = Y + cell_h < ay + ah ? Y + cell_h : ay + ah;
         if (on && cy1 > cy0) screen_fill_px(X, cy0, cell_w, cy1 - cy0, SELECTED); /* Breeze's selection */
         int bx = X + (cell_w - bw) / 2, by = Y + col_margin;
         const char *name = NULL;
-        if (k < gal.nitem) {
-            gal_icon(bx, by, bw, bh, gal.item[k].archive);
-            name = gal.item[k].name;
-        } else {
+        if (k < gal.nitem) { gal_icon(bx, by, bw, bh, gal.item[k].archive); name = gal.item[k].name; }
+        else {
             int i = k - gal.nitem;
             name = gal.name ? gal.name[i] : NULL;
             if (doc.page[i].known) {
@@ -7009,24 +6505,21 @@ static void draw_gallery(void)
             int col = X / cw + (cell_w / cw - ui_cells(text)) / 2;
             screen_text(col, row, text, on ? ON_ACCENT : FG, on ? SELECTED : DESK);
         }
-        int r0 = (cy0 - top) / ch, r1 = (cy1 - 1 - top) / ch;
-        r0 = r0 > row0 ? r0 : row0;
-        r1 = r1 < row1 - 1 ? r1 : row1 - 1;
+        int r0 = base_clamp((cy0 - top) / ch, row0, row1), r1 = (cy1 - 1 - top) / ch;
+        if (r1 > row1 - 1) r1 = row1 - 1;
         if (r1 >= r0) ui_hit(X / cw, r0, cell_w / cw, r1 - r0 + 1, HIT_GAL + k);
     }
     if (bottom_used()) return;
     /* The status bar: the number of images, the thumbnail size slider. */
-    int row = nrows - 1;
+    int row = nrows - 1, images = doc.open && gal.name ? doc.pages : 0;
     char text[128];
     screen_fill_px(0, top + row * ch, W, H - (top + row * ch), BG);
     screen_fill(0, row, ncols, 1, BG);
-    int images = doc.open && gal.name ? doc.pages : 0;
     /* TRANSLATORS: Gwenview's status bar; %d is the number of images. */
     snprintf(text, sizeof text, P_("%d image", "%d images", (unsigned long)images), images);
     screen_text(1, row, text, FG, BG);
     snprintf(text, sizeof text, "%d x %d", settings.thumbnail_size, settings.thumbnail_size);
-    int col = ncols - 1 - (3 + 1 + (int)strlen(text) + 1 + 3);
-    col = ui_button(col, row, "-", HIT_GAL_SMALLER);
+    int col = ui_button(ncols - 1 - (3 + 1 + (int)strlen(text) + 1 + 3), row, "-", HIT_GAL_SMALLER);
     screen_text(col, row, text, FG, BG);
     ui_button(col + (int)strlen(text) + 1, row, "+", HIT_GAL_LARGER);
 }
@@ -7037,10 +6530,7 @@ static int key_gallery(int key, int mods)
     int cell_w, cell_h, bw, bh, cols = gal_columns(), n = gal_count();
     gal_cell(&cell_w, &cell_h, &bw, &bh);
     int rows = ah / cell_h > 0 ? ah / cell_h : 1, to = gal.sel, act = key_list_action(key, mods);
-    if (act == ACT_UP) {
-        gal_up();
-        return 1;
-    }
+    if (act == ACT_UP) { gal_up(); return 1; }
     if (mods & (KEYS_CTRL | KEYS_ALT)) return 0;
     if (act == ACT_CANCEL) return 1; /* Browse is what Esc (and q, a list's) goes back to */
     switch (key) {
@@ -7055,11 +6545,7 @@ static int key_gallery(int key, int mods)
     case '\n': gal_activate(gal.sel); return 1;
     default: return 0;
     }
-    if (n) {
-        gal.sel = base_clamp(to, 0, n - 1);
-        gal_into_sight();
-        check_stale();
-    }
+    if (n) { gal.sel = base_clamp(to, 0, n - 1); gal_into_sight(); check_stale(); }
     ui.dirty = 1;
     return 1;
 }
@@ -7068,82 +6554,52 @@ static void gal_pointer(const struct pointer_event *e)
 {
     int cell_w, cell_h, bw, bh;
     gal_cell(&cell_w, &cell_h, &bw, &bh);
-    if (e->gesture == GESTURE_PINCH) {
-        if (e->scale > 0) gal_size((int)lround(settings.thumbnail_size * e->scale));
-        return;
-    }
+    if (e->gesture == GESTURE_PINCH) { if (e->scale > 0) gal_size((int)lround(settings.thumbnail_size * e->scale)); return; }
     if (e->wheel) {
         /* Ctrl: the thumbnails' size, 4 pixels a step (thumbnailview.cpp). */
-        if (keys_modifiers() & KEYS_CTRL) {
-            gal_size(settings.thumbnail_size + GAL_WHEEL * e->wheel);
-        } else {
-            gal.top -= cell_h * e->wheel;
-            gal_clamp();
-            check_stale();
-        }
+        if (keys_modifiers() & KEYS_CTRL) gal_size(settings.thumbnail_size + GAL_WHEEL * e->wheel);
+        else { gal.top -= cell_h * e->wheel; gal_clamp(); check_stale(); }
         ui.dirty = 1;
         return;
     }
     if (!e->pressed || e->button != BTN_LEFT) return;
     int id = ui_hit_at(e->col, e->row);
-    if (id >= HIT_GAL || (id >= HIT_GAL_SMALLER && id <= HIT_MODE + 1) ||
-        (id >= HIT_MENU && id < HIT_MENU + MENUS)) click(id, e);
+    if (id >= HIT_GAL || (id >= HIT_GAL_SMALLER && id <= HIT_MODE + 1) || (id >= HIT_MENU && id < HIT_MENU + MENUS)) click(id, e);
 }
 
 /* A click on an item selects it; a double click activates it. */
 static void gal_click(int id, const struct pointer_event *e)
 {
-    if (id >= HIT_GAL) {
-        gal.sel = id - HIT_GAL;
-        ui.focus = FOCUS_DOC;
-        if (e->clicks == 2) gal_activate(gal.sel);
-    } else if (id == HIT_GAL_SMALLER || id == HIT_GAL_LARGER) {
-        gal_size(settings.thumbnail_size + (id == HIT_GAL_LARGER ? GAL_STEP : -GAL_STEP));
-    } else if (id == HIT_MODE) {
-        gal_browse();
-    } else if (id == HIT_MODE + 1) {
-        if (gal.on && gal.sel >= gal.nitem) gal_activate(gal.sel);
-    } else if (id == HIT_INFO_MORE) {
-        gal.info_more = !gal.info_more;
-    }
+    if (id >= HIT_GAL) { gal.sel = id - HIT_GAL; ui.focus = FOCUS_DOC; if (e->clicks == 2) gal_activate(gal.sel); }
+    else if (id == HIT_GAL_SMALLER || id == HIT_GAL_LARGER) gal_size(settings.thumbnail_size + (id == HIT_GAL_LARGER ? GAL_STEP : -GAL_STEP));
+    else if (id == HIT_MODE) gal_browse();
+    else if (id == HIT_MODE + 1) { if (gal.on && gal.sel >= gal.nitem) gal_activate(gal.sel); }
+    else if (id == HIT_INFO_MORE) gal.info_more = !gal.info_more;
 }
 
-/* The Information panel (Gwenview's InfoContextManagerItem): its preferred
- * keys (gwenviewconfig.kcfg PreferredMetaInfoKeyList: General.Name,
- * General.ImageSize, Exif.Photo.ExposureTime, Exif.Photo.Flash), and with
- * "Show more details" every key there is; labels as Gwenview and Exiv2 give
- * them. */
+/* The Information panel (Gwenview's InfoContextManagerItem). */
 static const char *const info_preferred[] = { "Name", "Image Size", "Exif.Photo.ExposureTime", "Exif.Photo.Flash" };
-/* A value as shown: a file size in KDE's units (KIO::convertSize), an image
- * size with its megapixels above 0.1 (imagemetainfomodel.cpp), the flash as
- * Exiv2 reads its bits. */
 static void gal_value(const char *key, const char *raw, char *out, size_t size)
 {
     int w, h;
-    if (!strcmp(key, "File Size")) {
-        text_human_size(atoll(raw), out, size); /* base's: "512 B", "1.4 MiB", as KIO::convertSize */
-    } else if (!strcmp(key, "Image Size") && sscanf(raw, "%dx%d", &w, &h) == 2) {
+    if (!strcmp(key, "File Size")) text_human_size(atoll(raw), out, size);
+    else if (!strcmp(key, "Image Size") && sscanf(raw, "%dx%d", &w, &h) == 2) {
         double mp = w * (double)h / 1e6;
         /* TRANSLATORS: an image's size in pixels and its megapixels. */
         if (mp > 0.1) snprintf(out, size, _("%dx%d (%.1fMP)"), w, h, mp);
         else snprintf(out, size, "%dx%d", w, h);
     } else if (!strcmp(key, "Exif.Photo.Flash")) {
         int f = atoi(raw);
-        if (f & 0x20) {
-            snprintf(out, size, "%s", _("No flash function"));
-        } else {
+        if (f & 0x20) snprintf(out, size, "%s", _("No flash function"));
+        else {
             snprintf(out, size, "%s", f & 1 ? _("Fired") : _("No flash"));
             size_t n;
             const char *parts[3] = { (f & 0x18) == 0x18 ? _("auto") : (f & 0x18) == 0x08 ? _("compulsory") : NULL,
                                      f & 0x40 ? _("red-eye reduction") : NULL,
                                      (f & 6) == 6 ? _("return light detected") : (f & 6) == 4 ? _("return light not detected") : NULL };
-            for (int k = 0; k < 3; k++) {
-                if (parts[k] && (n = strlen(out)) < size) snprintf(out + n, size - n, ", %s", parts[k]);
-            }
+            for (int k = 0; k < 3; k++) if (parts[k] && (n = strlen(out)) < size) snprintf(out + n, size - n, ", %s", parts[k]);
         }
-    } else {
-        snprintf(out, size, "%s", raw);
-    }
+    } else snprintf(out, size, "%s", raw);
 }
 
 static void draw_info(void)
@@ -7190,24 +6646,16 @@ static int next_timeout(void)
     if (ui.changed && (!t || ui.changed + 1 < t)) t = ui.changed + 1;
     if (pres.on && pres.overlay_until > at && (!t || pres.overlay_until < t)) t = pres.overlay_until;
     if (pres.on && pres.playing && (!t || pres.next_at < t)) t = pres.next_at;
-    if (!t) return -1;
-    return t <= at ? 0 : (int)((t - at) * 1000) + 1;
+    return !t ? -1 : t <= at ? 0 : (int)((t - at) * 1000) + 1;
 }
 
 static void timers(void)
 {
     double at = base_monotonic();
     if (ui.toast[0] && at >= ui.toast_until) ui.dirty = 1;
-    if (find.typed && at >= find.typed + 0.7) {
-        find.typed = 0;
-        if (find.in.text[0]) find_go(1);
-        else find_reset();
-    }
+    if (find.typed && at >= find.typed + 0.7) { find.typed = 0; if (find.in.text[0]) find_go(1); else find_reset(); }
     if (ui.changed && at >= ui.changed + 1) state_save();
-    if (pres.on && pres.overlay_until && at >= pres.overlay_until) {
-        pres.overlay_until = 0;
-        ui.dirty = 1;
-    }
+    if (pres.on && pres.overlay_until && at >= pres.overlay_until) { pres.overlay_until = 0; ui.dirty = 1; }
     if (pres.on && pres.playing && at >= pres.next_at) {
         if (pres.page + 1 < doc.pages) pres_go(pres.page + 1);
         else pres.playing = 0; /* at the end the timer is not started again */
@@ -7218,59 +6666,25 @@ static void timers(void)
 /* Everything back to how it starts (for the tests, which run it again). */
 static void forget(void)
 {
-    stop_renderer();
-    close_document();
-    free(cache);
-    free(scratch);
-    free(ovl);
-    free(thumb_y);
-    free(scaled_sx_lut);
-    free(queue);
-    queue = NULL;
-    qcap = 0;
-    cache = NULL;
-    scratch = NULL;
-    ovl = NULL;
-    thumb_y = NULL;
-    scaled_sx_lut = NULL;
-    ncache = novl = ovl_size = 0;
-    cache_used_bytes = 0;
-    thumb_y_cap = thumb_y_valid = 0;
-    scaled_sx_cap = 0;
-    memset(&color_sig, 0, sizeof color_sig);
-    color_gen = 1;
-    scratch_size = 0;
-    nqueue = 0;
-    memset(&fly, 0, sizeof fly);
-    memset(&doc, 0, sizeof doc);
-    memset(&find, 0, sizeof find);
-    find.cur_page = find.cur_hit = -1;
-    memset(&prompt, 0, sizeof prompt);
-    memset(&ui, 0, sizeof ui);
-    ui.cursor = -1;
-    memset(&ptr, 0, sizeof ptr);
-    ptr.press_page = ptr.press_link = -1;
+    stop_renderer(); close_document();
+    free(cache); free(scratch); free(ovl); free(thumb_y); free(scaled_sx_lut); free(queue);
+    queue = NULL; cache = NULL; scratch = NULL; ovl = NULL; thumb_y = NULL; scaled_sx_lut = NULL;
+    qcap = nqueue = ncache = novl = ovl_size = thumb_y_cap = thumb_y_valid = scaled_sx_cap = 0;
+    cache_used_bytes = 0; scratch_size = 0; color_gen = 1;
+    memset(&color_sig, 0, sizeof color_sig); memset(&fly, 0, sizeof fly); memset(&doc, 0, sizeof doc);
+    memset(&find, 0, sizeof find); find.cur_page = find.cur_hit = -1;
+    memset(&prompt, 0, sizeof prompt); memset(&ui, 0, sizeof ui); ui.cursor = -1;
+    memset(&ptr, 0, sizeof ptr); ptr.press_page = ptr.press_link = -1;
     memset(&hist, 0, sizeof hist);
     v = (typeof(v)){ VL_FIT_WIDTH, 1, 0, 0, 0, 0, 0 };
     settings_default();
-    memset(&trim, 0, sizeof trim);
-    memset(&font, 0, sizeof font);
-    tools_reset();
-    memset(&pres, 0, sizeof pres);
-    free(mag.px_buf);
-    free(capture.px);
-    memset(&mag, 0, sizeof mag);
-    memset(&capture, 0, sizeof capture);
-    for (int i = 0; i < tabs.n; i++) {
-        free(tabs.path[i]);
-        keep_free(tabs.keep[i]);
-    }
+    memset(&trim, 0, sizeof trim); memset(&font, 0, sizeof font); tools_reset(); memset(&pres, 0, sizeof pres);
+    free(mag.px_buf); free(capture.px);
+    memset(&mag, 0, sizeof mag); memset(&capture, 0, sizeof capture);
+    for (int i = 0; i < tabs.n; i++) { free(tabs.path[i]); keep_free(tabs.keep[i]); }
     for (int i = 0; i < tabs.nclosed; i++) free(tabs.closed[i]);
-    recent_clear();
-    memset(&tabs, 0, sizeof tabs);
-    restarts = 0;
-    last_death = 0;
-    gal_keep_browse = 0;
+    recent_clear(); memset(&tabs, 0, sizeof tabs);
+    restarts = gal_keep_browse = 0; last_death = 0;
     pdf_reset();
 }
 
@@ -7283,15 +6697,10 @@ int main(int argc, char **argv)
     state_load(NULL, &saved, 1);
     geometry();
     start_renderer();
-    if (argc > 1) {
-        open_document(argv[1]);
-    } else {
+    if (argc > 1) open_document(argv[1]);
+    else {
         pick_document();
-        if (!doc.path[0]) {
-            ime_done();
-            forget();
-            return 0; /* nothing chosen: back */
-        }
+        if (!doc.path[0]) { ime_done(); forget(); return 0; } /* nothing chosen: back */
     }
     while (!ui.quit) {
         schedule();
@@ -7302,8 +6711,6 @@ int main(int argc, char **argv)
         if (key) handle(key);
         timers();
     }
-    state_save();
-    ime_done();
-    forget();
+    state_save(); ime_done(); forget();
     return 0;
 }

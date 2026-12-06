@@ -55,60 +55,37 @@ static struct font_set *ft_fonts;
 static int ft_tried;
 #endif
 
-static int load_psf(struct panel_font *f, const char *path)
-{
-    struct psf_font p;
-    if (psf_load(path, &p) != NULL) return -1;
-    f->data = p.data;
-    f->glyphs = p.glyphs;
-    f->count = p.count;
-    f->w = p.w;
-    f->h = p.h;
-    f->bytes = p.bytes;
-    f->row_bytes = p.row_bytes;
-    f->uni = p.uni;
-    return 0;
-}
-
 /* The largest size that fits, bold if asked and there is one (Terminus has
  * none at 12), else the normal one. */
 const struct panel_font *panel_font(int height, int bold)
 {
     int i = PSF_TERMINUS_SIZES - 1;
-    while (i > 0 && psf_terminus_px(i) > height) {
-        i--;
-    }
+    while (i > 0 && psf_terminus_px(i) > height) i--;
     for (int k = 2 * i + (bold ? 1 : 0); k >= 0; k--) {
-        i = k / 2;
-        bold = k % 2;
         struct panel_font *f = &fonts[k];
         if (!f->loaded) {
             char path[256];
+            struct psf_font p;
             f->loaded = 1;
-            f->size = psf_terminus_px(i);
+            f->size = psf_terminus_px(k / 2);
             f->mag = f->size > 32 ? 2 : 1;
-            snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02d%c.psf", f->size / f->mag, bold ? 'b' : 'n');
-            if (load_psf(f, path) < 0) {
-                f->glyphs = NULL;
+            snprintf(path, sizeof path, BASE_FONT_DIR "/ter-u%02d%c.psf", f->size / f->mag, (k % 2) ? 'b' : 'n');
+            if (!psf_load(path, &p)) {
+                f->data = p.data; f->glyphs = p.glyphs; f->count = p.count;
+                f->w = p.w * (uint32_t)f->mag; f->h = p.h * (uint32_t)f->mag;
+                f->bytes = p.bytes; f->row_bytes = p.row_bytes; f->uni = p.uni;
             } else {
-                f->w *= (uint32_t)f->mag;
-                f->h *= (uint32_t)f->mag;
+                f->glyphs = NULL;
             }
 #ifdef CONFIG_FREETYPE
             if (!ft_tried) {
                 ft_tried = 1;
-                if (FT_Init_FreeType(&ft_lib) == 0) {
-                    ft_fonts = font_set_new(ft_lib, "monospace", 0, 0);
-                }
+                if (FT_Init_FreeType(&ft_lib) == 0) ft_fonts = font_set_new(ft_lib, "monospace", 0, 0);
             }
-            if (f->glyphs && ft_fonts) {
-                f->ft_px = (int)(f->h > 16 ? f->h - 2 : f->h - 1);
-            }
+            if (f->glyphs && ft_fonts) f->ft_px = (int)(f->h > 16 ? f->h - 2 : f->h - 1);
 #endif
         }
-        if (f->glyphs) {
-            return f;
-        }
+        if (f->glyphs) return f;
     }
     return NULL;
 }
@@ -119,14 +96,11 @@ void panel_font_size(const struct panel_font *f, int *w, int *h)
     *h = f ? (int)f->h : 0;
 }
 
-
 void panel_fill(uint32_t *px, int w, int h, int stride, int x0, int y0, int bw, int bh, uint32_t argb)
 {
-    for (int y = y0 < 0 ? 0 : y0; y < y0 + bh && y < h; y++) {
-        for (int x = x0 < 0 ? 0 : x0; x < x0 + bw && x < w; x++) {
+    for (int y = y0 < 0 ? 0 : y0; y < y0 + bh && y < h; y++)
+        for (int x = x0 < 0 ? 0 : x0; x < x0 + bw && x < w; x++)
             px[(size_t)y * (size_t)stride + (size_t)x] = argb;
-        }
-    }
 }
 
 size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
@@ -135,9 +109,7 @@ size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
     int cells = f ? width / (int)f->w : 0, used = 0;
     while (p < end) {
         int w = base_unicode_char_cells(base_utf8_decode(&p, end));
-        if (used + w > cells) {
-            break;
-        }
+        if (used + w > cells) break;
         used += w;
         cut = p;
     }
@@ -147,9 +119,7 @@ size_t panel_text_cut(const char *s, int width, const struct panel_font *f)
 void panel_text_fit(char *out, size_t size, const char *s, int width, const struct panel_font *f)
 {
     base_copy_z(out, size, s);
-    if (!f || panel_text_width(s, f) <= width) {
-        return;
-    }
+    if (!f || panel_text_width(s, f) <= width) return;
     const char *more = psf_glyph_find(&f->uni, f->count, 0x2026) != PSF_NO_GLYPH ? "\xe2\x80\xa6" : "..";
     int room = width - (more[0] == '.' ? 2 : 1) * (int)f->w;
     snprintf(out, size, "%.*s%s", (int)panel_text_cut(s, room, f), s, room > 0 ? more : "");
@@ -165,50 +135,37 @@ int panel_text_width(const char *s, const struct panel_font *f)
 void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char *s,
                 uint32_t fg, uint32_t bg, const struct panel_font *f)
 {
-    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
     if (!f) return;
+    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s), *fglyphs = f->glyphs;
     const uint32_t fw = f->w, fh = f->h, fbytes = f->bytes, frow = f->row_bytes;
     const int fmag = f->mag > 0 ? f->mag : 1;
-    const uint8_t *fglyphs = f->glyphs;
     while (p < end && x < w) {
         uint32_t cp = base_utf8_decode(&p, end);
         int cells = base_unicode_char_cells(cp);
-        if (cells == 0) {
-            continue; /* a combining mark or format character takes no cell */
-        }
-        int wide = cells == 2;
-        int cell_w = wide ? (int)fw * 2 : (int)fw;
-        if (x + cell_w <= 0) {
-            x += cell_w;
-            continue;
-        }
+        if (!cells) continue; /* a combining mark or format character takes no cell */
+        int wide = cells == 2, cell_w = wide ? (int)fw * 2 : (int)fw;
+        if (x + cell_w <= 0) { x += cell_w; continue; }
 #ifdef CONFIG_FREETYPE
         const struct font_glyph *fglyph = wide && f->ft_px > 0 ? font_set_glyph(ft_fonts, cp, f->ft_px) : NULL;
         if (fglyph) {
             panel_fill(px, w, h, stride, x, y, cell_w, (int)fh, bg);
-            int x_off = x + (cell_w - (int)fglyph->width) / 2;
-            int y_off = y + (int)fh - (int)fh / 6 - (int)fglyph->top;
-            glyph_mask_blit(px, stride, (struct glyph_clip){ 0, 0, w, h },
-                            fglyph, x_off, y_off, fg, &bg, 0xFF000000u);
+            glyph_mask_blit(px, stride, (struct glyph_clip){ 0, 0, w, h }, fglyph,
+                            x + (cell_w - (int)fglyph->width) / 2,
+                            y + (int)fh - (int)fh / 6 - (int)fglyph->top, fg, &bg, 0xFF000000u);
             x += cell_w;
             continue;
         }
 #endif
-        if (x < 0) {
-            x += cell_w;
-            continue;
-        }
-        if (wide) {
-            /* The PSF loop below covers one cell; the second one is the bar's background. */
-            panel_fill(px, w, h, stride, x + (int)fw, y, (int)fw, (int)fh, bg);
-        }
-        const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->uni, f->count, wide ? '?' : cp) * fbytes;
-        if (y < h && y + (int)fh > 0) {
-            int y0 = y < 0 ? 0 : y, y1 = y + (int)fh < h ? y + (int)fh : h;
-            int span = w - x < (int)fw ? w - x : (int)fw;
-            psf_blit(px + (size_t)y0 * (size_t)stride + (size_t)x, stride,
-                     g, frow, (uint32_t)fmag, (uint32_t)(y0 - y), (uint32_t)span,
-                     (uint32_t)(y1 - y0), fg, bg);
+        if (x >= 0) {
+            if (wide) /* The PSF loop below covers one cell; the second one is the bar's background. */
+                panel_fill(px, w, h, stride, x + (int)fw, y, (int)fw, (int)fh, bg);
+            const uint8_t *g = fglyphs + (uint64_t)psf_glyph(&f->uni, f->count, wide ? '?' : cp) * fbytes;
+            if (y < h && y + (int)fh > 0) {
+                int y0 = y < 0 ? 0 : y, y1 = y + (int)fh < h ? y + (int)fh : h;
+                int span = w - x < (int)fw ? w - x : (int)fw;
+                psf_blit(px + (size_t)y0 * (size_t)stride + (size_t)x, stride, g, frow, (uint32_t)fmag,
+                         (uint32_t)(y0 - y), (uint32_t)span, (uint32_t)(y1 - y0), fg, bg);
+            }
         }
         x += cell_w; /* Match width/cut even when the PSF fallback draws '?' in one cell. */
     }
@@ -219,11 +176,7 @@ int panel_fonts_reload(void)
 #ifdef CONFIG_FREETYPE
     if (ft_fonts && font_config_reload() > 0) {
         struct font_set *fresh = font_set_new(ft_lib, "monospace", 0, 0);
-        if (fresh) {
-            font_set_free(ft_fonts);
-            ft_fonts = fresh;
-            return 1;
-        }
+        if (fresh) { font_set_free(ft_fonts); ft_fonts = fresh; return 1; }
     }
 #endif
     return 0;
@@ -238,15 +191,13 @@ void panel_containers_invalidate(void)
 
 int panel_containers(const char *name, unsigned long long *ram)
 {
-    static int cached_frozen;
+    static int cached_frozen, cached_had_name;
     static unsigned long long cached_ram;
     static char cached_name[200];
-    static int cached_had_name;
     double now = base_monotonic();
     int want_name = name && name[0];
-    if (now - panel_containers_cached_at < 1.0 &&
-        ((!want_name && !cached_had_name) ||
-         (want_name && cached_had_name && strcmp(name, cached_name) == 0))) {
+    if (now - panel_containers_cached_at < 1.0 && want_name == cached_had_name &&
+        (!want_name || !strcmp(name, cached_name))) {
         if (ram) *ram = cached_ram;
         return cached_frozen;
     }
@@ -254,14 +205,12 @@ int panel_containers(const char *name, unsigned long long *ram)
     DIR *dir = opendir("/sys/fs/cgroup");
     struct dirent *e;
     unsigned long long found_ram = 0;
-    while (dir && (e = readdir(dir)) != NULL) {
+    while (dir && (e = readdir(dir))) {
         char path[320], text[128];
-        if (strncmp(e->d_name, "app_", 4) != 0) {
-            continue;
-        }
+        if (strncmp(e->d_name, "app_", 4)) continue;
         snprintf(path, sizeof path, "/sys/fs/cgroup/%.200s/cgroup.events", e->d_name);
         frozen += cgroup_populated(path) && cgroup_frozen(path);
-        if (want_name && strcmp(e->d_name + 4, name) == 0) {
+        if (want_name && !strcmp(e->d_name + 4, name)) {
             snprintf(path, sizeof path, "/sys/fs/cgroup/%.200s/memory.current", e->d_name);
             int in = open(path, O_RDONLY | O_CLOEXEC);
             ssize_t n = in >= 0 ? read(in, text, sizeof text - 1) : -1;
@@ -275,8 +224,7 @@ int panel_containers(const char *name, unsigned long long *ram)
     cached_frozen = frozen;
     cached_ram = found_ram;
     cached_had_name = want_name;
-    if (want_name) snprintf(cached_name, sizeof cached_name, "%s", name);
-    else cached_name[0] = '\0';
+    base_copy_z(cached_name, sizeof cached_name, want_name ? name : "");
     if (ram) *ram = found_ram;
     return frozen;
 }
@@ -289,9 +237,9 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
                          const char *ime, int compact_only)
 {
     *s = (struct panel_snapshot){0};
-    base_copy_z(s->title, sizeof s->title, title ? title : "");
-    base_copy_z(s->sub, sizeof s->sub, sub ? sub : "");
-    base_copy_z(s->ime, sizeof s->ime, ime ? ime : "");
+    base_copy_z(s->title, sizeof s->title, title);
+    base_copy_z(s->sub, sizeof s->sub, sub);
+    base_copy_z(s->ime, sizeof s->ime, ime);
     s->palette.bg = theme_argb(THEME_PANEL, PANEL_BG);
     s->palette.fg = theme_argb(THEME_FG, 0xFFD0D0D0u);
     s->palette.dim = theme_argb(THEME_DIM, 0xFF98A8C0u);
@@ -319,7 +267,7 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     *l = (struct panel_layout){0};
     panel_fill(px, w, h, stride, 0, 0, w, h, bg);
     if (!big) return;
-    int bw, bh;
+    int bw, bh, rw, rh;
     panel_font_size(big, &bw, &bh);
     panel_text(px, w, h, stride, bw, (h - bh) / 2, "LOCachy", fg, bg, big);
     int lx = panel_text_width("LOCachy", big) + 2 * bw;
@@ -333,9 +281,8 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         }
         return;
     }
-    int rw, rh;
     panel_font_size(row, &rw, &rh);
-    int y0 = (h - 2 * rh) / 2;
+    int y0 = (h - 2 * rh) / 2, right = w - rw, left = lx, blocked[2] = {0};
     const struct status_fields *f = &s->status_fields;
     enum { RIGHT, LEFT };
     /* Placement order is also overflow priority: start at the right edge
@@ -355,8 +302,6 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { f->memory, f->swap, LEFT, 14, s->have_status, PANEL_BLOCK_NONE },
         { f->cpu, f->temp, LEFT, 7, s->have_status, PANEL_BLOCK_NONE },
     };
-    int right = w - rw, left = lx;
-    int blocked[2] = {0};
     for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
         int side = blocks[i].side;
         if (!blocks[i].visible || blocked[side]) continue;
@@ -372,16 +317,11 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         hit(l, x, x + width, blocks[i].id);
         panel_text(px, w, h, stride, x, y0, blocks[i].top, fg, bg, row);
         panel_text(px, w, h, stride, x, y0 + rh, blocks[i].bottom, s->palette.dim, bg, row);
-        if (side == RIGHT || left > lx) {
-            int divider = x - (side == RIGHT ? gap - gap / 2 : gap / 2);
-            panel_fill(px, w, h, stride, divider, inset, 1, h - 2 * inset, s->palette.border);
-        }
-        if (side == RIGHT) {
-            l->mid_x1 = x;
-            right = x - gap;
-        } else {
-            l->mid_x0 = left = x + width + gap;
-        }
+        if (side == RIGHT || left > lx)
+            panel_fill(px, w, h, stride, x - (side == RIGHT ? gap - gap / 2 : gap / 2),
+                       inset, 1, h - 2 * inset, s->palette.border);
+        if (side == RIGHT) { l->mid_x1 = x; right = x - gap; }
+        else l->mid_x0 = left = x + width + gap;
     }
 }
 

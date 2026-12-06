@@ -34,11 +34,21 @@ ALHP_KEYRING_B2SUM = (
 )
 
 
+def _chmod_tree(path):
+    if path.is_dir():
+        path.chmod(0o755)
+        for p in path.rglob("*"):
+            if not p.is_symlink():
+                os.chmod(p, 0o755 if p.is_dir() else 0o644)
+    elif path.is_file():
+        path.chmod(0o644)
+
+
 def verify_fingerprint(gnupg, fingerprint):
     r = subprocess.run(["gpg", "--homedir", str(gnupg), "--batch", "--with-colons", "--fingerprint", fingerprint],
                        capture_output=True, text=True, timeout=60)
-    found = {line.split(":")[9].upper() for line in r.stdout.splitlines()
-             if line.startswith("fpr:") and len(line.split(":")) > 9}
+    found = {parts[9].upper() for line in r.stdout.splitlines()
+             if line.startswith("fpr:") and len(parts := line.split(":")) > 9}
     if r.returncode != 0 or fingerprint.upper() not in found:
         raise RuntimeError(f"the keyserver gave another key than {fingerprint}; not trusted")
 
@@ -47,8 +57,8 @@ def prepare_preflight_keyring(directory, level):
     """Build a disposable gpgdir verifying Arch, CachyOS and (when needed) ALHP repo DBs."""
     gnupg = directory / "gnupg"
     gnupg.mkdir(mode=0o700)
-    def run_pk(args, timeout=120):
-        subprocess.run(["pacman-key", "--gpgdir", str(gnupg), *args], check=True, capture_output=True, text=True, timeout=timeout)
+    run_pk = lambda args, timeout=120: subprocess.run(
+        ["pacman-key", "--gpgdir", str(gnupg), *args], check=True, capture_output=True, text=True, timeout=timeout)
     try:
         run_pk(["--init"])
         run_pk(["--populate", "archlinux"], timeout=180)
@@ -71,8 +81,7 @@ def prepare_preflight_keyring(directory, level):
             tarball = directory / f"{ALHP_KEYRING_NAME}.tar.gz"
             r = subprocess.run(
                 lsys.in_net(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "3", "-o", str(tarball), ALHP_KEYRING_URL]),
-                capture_output=True, text=True, timeout=120,
-            )
+                capture_output=True, text=True, timeout=120)
             if r.returncode != 0:
                 raise RuntimeError(f"ALHP keyring could not be fetched: {(r.stderr or r.stdout)[-500:]}")
             digest = hashlib.blake2b(tarball.read_bytes()).hexdigest()
@@ -91,9 +100,7 @@ def prepare_preflight_keyring(directory, level):
 
 def cachyos_mirror_bases(repos):
     candidates = repos.cachyos_candidates()
-    if candidates:
-        return [url for url, _ in sorted(candidates.items(), key=lambda item: (item[1], item[0]))]
-    return [CACHYOS_FALLBACK_MIRROR]
+    return [url for url, _ in sorted(candidates.items(), key=lambda item: (item[1], item[0]))] if candidates else [CACHYOS_FALLBACK_MIRROR]
 
 
 def identity():
@@ -116,8 +123,7 @@ def key_root(target):
     target = Path(target) if target else Path("/")
     if target != Path("/"):
         passwd = target / "etc/passwd"
-        builder_home = target / HOME.relative_to("/")
-        if passwd.is_file() and builder_home.is_dir() and any(
+        if passwd.is_file() and (target / HOME.relative_to("/")).is_dir() and any(
                 line.startswith(BUILDER + ":") for line in passwd.read_text(encoding="utf-8").splitlines()):
             return target
     identity()
@@ -140,12 +146,12 @@ def query_view(source, directory, level, cpu, sections):
             raise ValueError("the live system has no Arch mirror list")
         elif name == "alhp-mirrorlist":
             if level == "x86-64":
-                continue  # no ALHP repositories are configured for this level
+                continue
             print("Installation key preflight: no usable local ALHP mirror list; fetching upstream.", file=sys.stderr)
             text = repos.alhp_upstream()
         elif name == "cachyos-mirrorlist":
             cachyos_bases = cachyos_bases or cachyos_mirror_bases(repos)
-            text = "\n".join("Server = " + url + "$arch/$repo" for url in cachyos_bases) + "\n"
+            text = "\n".join(f"Server = {url}$arch/$repo" for url in cachyos_bases) + "\n"
         else:
             suffix = "v3" if "v3" in name else "v4"
             derived = [line.replace("/$arch/", f"/x86_64_{suffix}/")
@@ -174,13 +180,7 @@ def query_view(source, directory, level, cpu, sections):
         sock.unlink(missing_ok=True)
     directory.chmod(0o755)
     for sub in (mirrors, config, raw, merged, gnupg):
-        if sub.is_dir():
-            sub.chmod(0o755)
-            for path in sub.rglob("*"):
-                if not path.is_symlink():
-                    os.chmod(path, 0o755 if path.is_dir() else 0o644)
-        elif sub.is_file():
-            sub.chmod(0o644)
+        _chmod_tree(sub)
     return config, merged
 
 
@@ -190,10 +190,7 @@ def recipe_view(source, directory):
     for name in ("locachy_aur.py", "locachy_upstream.py"):
         shutil.copyfile(source / "link" / name, view / "link" / name)
     shutil.copytree(source / "pkgbuilds", view / "pkgbuilds", symlinks=True)
-    for path in sorted(view.rglob("*")):
-        if not path.is_symlink():
-            path.chmod(0o755 if path.is_dir() else 0o644)
-    view.chmod(0o755)
+    _chmod_tree(view)
     return view
 
 

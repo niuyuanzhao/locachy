@@ -112,11 +112,9 @@ static int restore_names(struct json_object *names, const struct named *items, u
         struct json_object *name = json_object_array_get_idx(names, (size_t)i);
         if (!json_object_is_type(name, json_type_string) ||
             (size_t)json_object_get_string_len(name) != strlen(jtext(names, i))) return -1;
-        int found = 0;
-        for (int k = 0; k < count; k++) {
-            if (!strcmp(jtext(names, i), items[k].name)) on[k] = found = 1;
-        }
-        if (!found) return -1; /* never silently drop a chosen module or app */
+        int idx = FIND(items, count, jtext(names, i));
+        if (idx < 0) return -1; /* never silently drop a chosen module or app */
+        on[idx] = 1;
     }
     return 0;
 }
@@ -141,18 +139,10 @@ static int restore_session(int fd, char *action, size_t action_size)
     ssize_t got;
     do { got = pread(fd, text, (size_t)st.st_size, 0); } while (got < 0 && errno == EINTR);
     close(fd);
-    struct json_tokener *tok = json_tokener_new();
-    struct json_object *state = NULL;
-    if (tok && got == st.st_size) {
-        json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
-        state = json_tokener_parse_ex(tok, text, (int)st.st_size);
-    }
-    int parsed = tok && json_tokener_get_error(tok) == json_tokener_success;
-    if (tok) json_tokener_free(tok);
+    struct json_object *state = got == st.st_size ? jobj_parse_strict(text, (size_t)st.st_size, 32, 0) : NULL;
     explicit_bzero(text, (size_t)st.st_size);
     free(text);
-    int ok = parsed && json_object_is_type(state, json_type_object) &&
-             json_object_is_type(jobj_get(state, "format"), json_type_int) && jint(state, "format") == 1;
+    int ok = state && json_object_is_type(jobj_get(state, "format"), json_type_int) && jint(state, "format") == 1;
     if (!ok) {
         clear_session_json(state);
         if (state) json_object_put(state);
@@ -192,38 +182,30 @@ static int restore_session(int fd, char *action, size_t action_size)
     struct json_object *repos = jobj_get(state, "repos");
     ok &= json_object_is_type(repos, json_type_array);
     for (int i = 0; i < jlen(repos); i++) {
-        int found = 0;
-        for (int k = 0; k < nrepos; k++) {
-            if (json_object_is_type(json_object_array_get_idx(repos, (size_t)i), json_type_string) &&
-                !strcmp(repo_names[k], jtext(repos, i))) {
-                next.repo_on[k] = found = 1;
-            }
-        }
-        ok &= found;
+        int idx = json_object_is_type(json_object_array_get_idx(repos, (size_t)i), json_type_string)
+                  ? FIND(repo_names, nrepos, jtext(repos, i)) : -1;
+        if (idx >= 0) next.repo_on[idx] = 1;
+        else ok = 0;
     }
-    next.ime = next.machine = next.level = 0;
     const char *ime = jobj_str(state, "ime_name", ""), *machine = jobj_str(state, "machine_name", "");
     const char *level = jobj_str(state, "level_name", "");
-    int have_ime = !nimes && !strcmp(ime, "off"), have_machine = !machine[0], have_level = !strcmp(level, "auto");
-    for (int i = 0; i < nimes; i++) if (!strcmp(imes[i].name, ime)) { next.ime = i; have_ime = 1; }
-    for (int i = 0; i < nmachines; i++) if (!strcmp(machines[i].name, machine)) { next.machine = i; have_machine = 1; }
-    for (int i = 0; i < nlevels; i++) if (!strcmp(levels[i], level)) { next.level = i + 1; have_level = 1; }
-    ok &= have_ime && have_machine && have_level && session_string(state, "ime_name") &&
+    int ime_i = FIND(imes, nimes, ime), mach_i = FIND(machines, nmachines, machine), lvl_i = FIND(levels, nlevels, level);
+    next.ime = ime_i >= 0 ? ime_i : 0;
+    next.machine = mach_i >= 0 ? mach_i : 0;
+    next.level = lvl_i >= 0 ? lvl_i + 1 : 0;
+    ok &= (ime_i >= 0 || (!nimes && !strcmp(ime, "off"))) && (mach_i >= 0 || !machine[0]) &&
+          (lvl_i >= 0 || !strcmp(level, "auto")) && session_string(state, "ime_name") &&
           session_string(state, "machine_name") && session_string(state, "level_name");
-    if (jobj_get(state, "extra_disks")) {
-        struct json_object *extras = jobj_get(state, "extra_disks");
-        if (!json_object_is_type(extras, json_type_array) || jlen(extras) > MAX_DISKS) {
-            ok = 0;
-        } else {
-            for (int i = 0; i < jlen(extras); i++) {
-                struct json_object *it = json_object_array_get_idx(extras, (size_t)i);
-                if (!json_object_is_type(it, json_type_object)) { ok = 0; break; }
-                struct extra_disk *ex = &next.extra[next.nextra++];
-                EXTRA_TEXT(LOAD_TEXT, it, *ex)
-                EXTRA_INTS(LOAD_INT, it, *ex)
-                LOAD_VOCAB(it, *ex, role, storage_roles, 0)
-                if (!ok) break;
-            }
+    struct json_object *extras = jobj_get(state, "extra_disks");
+    if (extras) {
+        if (!json_object_is_type(extras, json_type_array) || jlen(extras) > MAX_DISKS) ok = 0;
+        for (int i = 0; ok && i < jlen(extras); i++) {
+            struct json_object *it = json_object_array_get_idx(extras, (size_t)i);
+            if (!json_object_is_type(it, json_type_object)) { ok = 0; break; }
+            struct extra_disk *ex = &next.extra[next.nextra++];
+            EXTRA_TEXT(LOAD_TEXT, it, *ex)
+            EXTRA_INTS(LOAD_INT, it, *ex)
+            LOAD_VOCAB(it, *ex, role, storage_roles, 0)
         }
     }
 #undef READ_INT
@@ -272,19 +254,28 @@ static int recover_installation(void)
         if (value) value++;
         else if (i + 1 < jlen(argv) && strncmp(jtext(argv, i + 1), "--", 2)) value = jtext(argv, ++i);
         else value = "";
-#define RECOVER_TEXT(k, flag) if (!strcmp(option, flag)) { if (strlen(value) >= sizeof c.k) return -1; base_copy_z(c.k, sizeof c.k, value); }
-        RECOVER_TEXT(user, "--user")
-        else RECOVER_TEXT(full_name, "--full-name")
-        else RECOVER_TEXT(hostname, "--hostname")
-        else RECOVER_TEXT(keymap, "--keymap")
-        else RECOVER_TEXT(timezone, "--timezone")
-        else RECOVER_TEXT(cpu, "--cpu")
-        else RECOVER_TEXT(update_repo, "--update-repo")
-        else RECOVER_TEXT(update_branch, "--update-branch")
-        else RECOVER_TEXT(apps_repo, "--apps-repo")
-        else RECOVER_TEXT(apps_branch, "--apps-branch")
-#undef RECOVER_TEXT
-        else if (!strcmp(option, "--encrypt") && c.encrypt != ENC_TPM) c.encrypt = ENC_PASS;
+        static const struct { const char *flag; size_t off, size; } text_opts[] = {
+            { "--user", offsetof(struct choices, user), sizeof c.user },
+            { "--full-name", offsetof(struct choices, full_name), sizeof c.full_name },
+            { "--hostname", offsetof(struct choices, hostname), sizeof c.hostname },
+            { "--keymap", offsetof(struct choices, keymap), sizeof c.keymap },
+            { "--timezone", offsetof(struct choices, timezone), sizeof c.timezone },
+            { "--cpu", offsetof(struct choices, cpu), sizeof c.cpu },
+            { "--update-repo", offsetof(struct choices, update_repo), sizeof c.update_repo },
+            { "--update-branch", offsetof(struct choices, update_branch), sizeof c.update_branch },
+            { "--apps-repo", offsetof(struct choices, apps_repo), sizeof c.apps_repo },
+            { "--apps-branch", offsetof(struct choices, apps_branch), sizeof c.apps_branch },
+        };
+        int matched = 0;
+        for (size_t k = 0; k < sizeof text_opts / sizeof text_opts[0]; k++) {
+            if (strcmp(option, text_opts[k].flag) != 0) continue;
+            if (strlen(value) >= text_opts[k].size) return -1;
+            base_copy_z((char *)&c + text_opts[k].off, text_opts[k].size, value);
+            matched = 1;
+            break;
+        }
+        if (matched) continue;
+        if (!strcmp(option, "--encrypt") && c.encrypt != ENC_TPM) c.encrypt = ENC_PASS;
         else if (!strcmp(option, "--tpm")) c.encrypt = ENC_TPM;
         else if (!strcmp(option, "--language")) c.lang = !strncmp(value, "zh", 2);
         else if (!strcmp(option, "--root")) { c.disk_mode = MOUNTED; base_copy_z(c.root, sizeof c.root, value); }
@@ -309,18 +300,19 @@ static int recover_installation(void)
  * so a second clone cannot change the code after its preflight succeeded. */
 static int refresh_installer(const char *action)
 {
-    char output[4096], repo[300], branch[180], apps_repo[300], apps_branch[180], errors[512];
+    static struct args a;
+    char output[4096], errors[512];
     mkdir(RUN_DIR, 0700);
     snprintf(errors, sizeof errors, "%s/refresh.log", RUN_DIR);
-    snprintf(repo, sizeof repo, "--update-repo=%s", c.update_repo);
-    snprintf(branch, sizeof branch, "--update-branch=%s", c.update_branch);
-    snprintf(apps_repo, sizeof apps_repo, "--apps-repo=%s", c.apps_repo);
-    snprintf(apps_branch, sizeof apps_branch, "--apps-branch=%s", c.apps_branch);
-    char *const argv[] = { INSTALL_CMD, "--refresh-live", repo, branch, apps_repo, apps_branch, NULL };
+    a.n = a.overflow = 0;
+    a.used = 0;
+    arg(&a, "%s", INSTALL_CMD);
+    arg(&a, "%s", "--refresh-live");
+    append_common_args(&a, 0, 0, 1);
     screen_title(_("Updating the source and the installer..."));
     screen_flush();
     capture_error_log = errors;
-    int status = capture(argv, output, sizeof output, 0);
+    int status = capture(a.v, output, sizeof output, 0);
     capture_error_log = NULL;
     struct json_object *result = status == 0 ? json_tokener_parse(output) : NULL;
     const char *frontend = jobj_str(result, "frontend", ""), *hash = jobj_str(result, "input_hash", "");
@@ -374,28 +366,23 @@ static int refresh_installer(const char *action)
         tell(1, "%s", _("Cannot preserve the installer choices for its update."));
         return -1;
     }
-    /* Only exec's environment may claim the new executable's input hash.
-     * On failure this process must still identify its original binary. */
     const char *names[] = { "LOCACHY_INSTALL_SNAPSHOT_ROOT=", "LOCACHY_INSTALL_SNAPSHOT_COMMIT=",
                             "LOCACHY_INSTALLER_INPUT_HASH=", "LOCACHY_INSTALLER_REVISION=",
                             "LOCACHY_INSTALL_SNAPSHOT=" };
     const char *values[] = { checkout, revision, hash, revision, snapshot[0] ? snapshot : NULL };
-    char *updates[sizeof names / sizeof names[0]] = {0};
-    size_t count = 0, used = 0, n = sizeof updates / sizeof updates[0];
+    char *updates[5] = {0};
+    size_t count = 0, used = 0, n = 5;
     while (environ[count]) count++;
     char **environment = calloc(count + n + 1, sizeof *environment);
     int ready = environment != NULL;
-    for (size_t i = 0; i < n && ready; i++) {
+    for (size_t i = 0; i < n && ready; i++)
         if (values[i] && asprintf(&updates[i], "%s%s", names[i], values[i]) < 0) ready = 0;
+    for (size_t i = 0; ready && i < count; i++) {
+        int replace = 0;
+        for (size_t k = 0; k < n; k++) replace |= !strncmp(environ[i], names[k], strlen(names[k]));
+        if (!replace) environment[used++] = environ[i];
     }
-    if (ready) {
-        for (size_t i = 0; i < count; i++) {
-            int replace = 0;
-            for (size_t k = 0; k < n; k++) replace |= !strncmp(environ[i], names[k], strlen(names[k]));
-            if (!replace) environment[used++] = environ[i];
-        }
-        for (size_t i = 0; i < n; i++) if (updates[i]) environment[used++] = updates[i];
-    }
+    for (size_t i = 0; ready && i < n; i++) if (updates[i]) environment[used++] = updates[i];
     if (!ready || fcntl(fd, F_SETFD, 0) < 0) {
         for (size_t i = 0; i < n; i++) free(updates[i]);
         free(environment);
@@ -406,20 +393,14 @@ static int refresh_installer(const char *action)
     }
     char state_arg[48];
     snprintf(state_arg, sizeof state_arg, "--state-fd=%d", fd);
-    char *const next[] = { (char *)frontend, state_arg, NULL };
-    pointer_release();
-    keys_release();
-    screen_release();
+    devices_control(0);
     console_restore();
-    execve(frontend, next, environment);
+    execve(frontend, (char *const[]){ (char *)frontend, state_arg, NULL }, environment);
     close(fd);
     for (size_t i = 0; i < n; i++) free(updates[i]);
     free(environment);
     json_object_put(result);
-    console_take();
-    screen_open(BASE_FONT);
-    keys_open();
-    take_pointer();
+    devices_control(1);
     tell(1, "%s", _("The updated installer could not start. The choices are kept; try again."));
     return -1;
 }

@@ -95,27 +95,20 @@ def env_str(var: str, default: str) -> str:
 
 def subid_ranges(path: str | os.PathLike[str]) -> list[tuple[str, int, int]]:
     """Read valid owner, start and count entries from a subordinate ID file."""
-    ranges = []
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return ranges
-    for line in lines:
-        line = line.strip()
+        return []
+    ranges = []
+    for raw in lines:
+        line = raw.strip()
         if not line or line.startswith("#"):
             continue
         fields = line.split(":")
-        if len(fields) != 3 or not fields[0]:
-            continue
-        who, raw_start, raw_count = fields
-        if not all(field.isascii() and field.isdecimal() for field in (raw_start, raw_count)):
-            continue
-        try:
-            start, count = int(raw_start), int(raw_count)
-        except ValueError:
-            continue
-        if count > 0:
-            ranges.append((who, start, count))
+        if len(fields) == 3 and fields[0] and all(f.isascii() and f.isdecimal() for f in fields[1:]):
+            start, count = int(fields[1]), int(fields[2])
+            if count > 0:
+                ranges.append((fields[0], start, count))
     return ranges
 
 
@@ -137,28 +130,20 @@ def machines_dir(root: Union[str, os.PathLike[str]] = "/") -> Path:
     return env_path("LOCACHY_MACHINES_DIR", Path(root) / "usr/local/share/locachy/machines")
 
 
-def read_rc_layered(
-    key: str | None = None,
-    *,
-    root: Union[str, os.PathLike[str]] = "/",
-    rc: Optional[Union[str, os.PathLike[str]]] = None,
-    mdir: Optional[Union[str, os.PathLike[str]]] = None,
-) -> str | dict[str, str]:
+def read_rc_layered(key: str | None = None, *, root: Union[str, os.PathLike[str]] = "/",
+                    rc: Optional[Union[str, os.PathLike[str]]] = None,
+                    mdir: Optional[Union[str, os.PathLike[str]]] = None) -> str | dict[str, str]:
     """Read a key (empty if absent), or the whole layered rc.conf when key is None."""
     import locachy_config
-    rc_p = Path(rc) if rc is not None else Path(root) / "etc/locachy/rc.conf"
-    m_p = Path(mdir) if mdir is not None else machines_dir(root)
-    values = locachy_config.read_rc(rc_p, machine_dir=m_p)
+    values = locachy_config.read_rc(
+        Path(rc) if rc is not None else Path(root) / "etc/locachy/rc.conf",
+        machine_dir=Path(mdir) if mdir is not None else machines_dir(root),
+    )
     return values if key is None else values.get(key, "")
 
 
-def write_rc_key(
-    key: str,
-    value: Optional[str],
-    *,
-    root: Union[str, os.PathLike[str]] = "/",
-    rc: Optional[Union[str, os.PathLike[str]]] = None,
-) -> None:
+def write_rc_key(key: str, value: Optional[str], *, root: Union[str, os.PathLike[str]] = "/",
+                 rc: Optional[Union[str, os.PathLike[str]]] = None) -> None:
     """Update or remove KEY="VALUE" in rc.conf atomically under rc.conf.lock."""
     import locachy_config
     rc_p = Path(rc) if rc is not None else Path(root) / "etc/locachy/rc.conf"
@@ -170,37 +155,24 @@ def installed_pkg_version(name: str, *, root: Union[str, os.PathLike[str]] = "/"
                           db_path: Optional[Union[str, os.PathLike[str]]] = None) -> str:
     """Return installed version for package name in local pacman DB, or ''."""
     import locachy_stack
-    db = Path(db_path) if db_path is not None else Path(root) / "var/lib/pacman/local"
-    return locachy_stack.installed_pkg_version(name, db)
+    return locachy_stack.installed_pkg_version(name, Path(db_path) if db_path is not None else Path(root) / "var/lib/pacman/local")
 
 
-def load_manifest_names(
-    *,
-    root: Union[str, os.PathLike[str]] = "/",
-    path: Optional[Union[str, os.PathLike[str]]] = None,
-) -> set[str]:
+def load_manifest_names(*, root: Union[str, os.PathLike[str]] = "/",
+                        path: Optional[Union[str, os.PathLike[str]]] = None) -> set[str]:
     """Return the set of package names declared in /etc/locachy/packages."""
     import locachy_config
     mf = Path(path) if path is not None else Path(root) / "etc/locachy/packages"
-    if not mf.is_file():
-        return set()
-    return set(locachy_config.manifest_names(mf.read_text(encoding="utf-8", errors="replace")))
+    return set(locachy_config.manifest_names(mf.read_text(encoding="utf-8", errors="replace"))) if mf.is_file() else set()
 
 
-def update_manifest(
-    *,
-    add: Iterable[str] = (),
-    remove: Iterable[str] = (),
-    header: str = "",
-    root: Union[str, os.PathLike[str]] = "/",
-    path: Optional[Union[str, os.PathLike[str]]] = None,
-) -> bool:
+def update_manifest(*, add: Iterable[str] = (), remove: Iterable[str] = (), header: str = "",
+                    root: Union[str, os.PathLike[str]] = "/",
+                    path: Optional[Union[str, os.PathLike[str]]] = None) -> bool:
     """Edit /etc/locachy/packages through the shared locked transaction."""
     import locachy_config
     mf = Path(path) if path is not None else Path(root) / "etc/locachy/packages"
-    return locachy_config.update_package_manifest(
-        os.path.abspath(mf), add=add, remove=remove, header=header
-    )
+    return locachy_config.update_package_manifest(os.path.abspath(mf), add=add, remove=remove, header=header)
 
 
 def in_target_netns(ns: str = DEFAULT_NETNS) -> bool:
@@ -643,16 +615,13 @@ def detect_nvidia_pci(pci_dir: Union[str, os.PathLike[str]] = "/sys/bus/pci/devi
         if not PCI_BDF_RE.fullmatch(bdf):
             continue
         try:
-            vendor = (dev / "vendor").read_text(encoding="utf-8").strip().lower()
-            device = (dev / "device").read_text(encoding="utf-8").strip().lower()
-            cls = (dev / "class").read_text(encoding="utf-8").strip().lower()
+            vendor, device, cls = ((dev / f).read_text(encoding="utf-8").strip().lower() for f in ("vendor", "device", "class"))
         except OSError:
             continue
-        if vendor != "0x10de" or not cls.startswith("0x03"):
-            continue
-        drv_link = dev / "driver"
-        driver = os.path.basename(os.readlink(drv_link)) if drv_link.is_symlink() else ""
-        gpus.append({"bdf": bdf, "vendor": vendor, "device": device, "class": cls, "driver": driver})
+        if vendor == "0x10de" and cls.startswith("0x03"):
+            drv_link = dev / "driver"
+            gpus.append({"bdf": bdf, "vendor": vendor, "device": device, "class": cls,
+                         "driver": os.path.basename(os.readlink(drv_link)) if drv_link.is_symlink() else ""})
     return gpus
 
 
@@ -848,30 +817,18 @@ def format_bytes(num: int) -> str:
 
 
 def add_subcommands(subparsers, specs):
-    """Register {name: spec}, returning parsers by name.
-
-    A spec accepts argparse parser keywords (including aliases), args as
-    (flag, ..., {argument keywords}) tuples (the dict is optional), func,
-    defaults, and json=True for --json. Subcommands is a nested spec mapping;
-    subparser_options overrides its dest (NAME_cmd) and required (True).
-    """
+    """Register {name: spec}, returning parsers by name."""
     parsers = {}
     for name, spec in specs.items():
         options = dict(spec)
-        arguments = options.pop("args", ())
-        children = options.pop("subcommands", None)
-        sub_options = options.pop("subparser_options", {})
-        json_flag = options.pop("json", False)
-        func = options.pop("func", None)
-        defaults = dict(options.pop("defaults", {}))
+        arguments, children = options.pop("args", ()), options.pop("subcommands", None)
+        sub_options, json_flag = options.pop("subparser_options", {}), options.pop("json", False)
+        func, defaults = options.pop("func", None), dict(options.pop("defaults", {}))
         parser = parsers[name] = subparsers.add_parser(name, **options)
         if json_flag:
             parser.add_argument("--json", action="store_true")
         for arg in arguments:
-            if isinstance(arg[-1], dict):
-                parser.add_argument(*arg[:-1], **arg[-1])
-            else:
-                parser.add_argument(*arg)
+            parser.add_argument(*arg[:-1], **arg[-1]) if isinstance(arg[-1], dict) else parser.add_argument(*arg)
         if func is not None:
             defaults["func"] = func
         parser.set_defaults(**defaults)

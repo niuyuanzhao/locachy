@@ -23,17 +23,17 @@ struct hit {
 static struct hit *hits;
 static int nhits, hits_size;
 
+static int hit_output(void) { return screen_is_extended() ? screen_output_current() : -1; }
+
 void ui_hits_clear(void)
 {
-    int output = screen_is_extended() ? screen_output_current() : -1;
-    if (output < 0) { nhits = 0; return; }
+    if (hit_output() < 0) { nhits = 0; return; }
     ui_hits_clear_rect((struct ui_rect){0});
 }
 
 void ui_hits_clear_rect(struct ui_rect area)
 {
-    int output = screen_is_extended() ? screen_output_current() : -1;
-    int keep = 0;
+    int output = hit_output(), keep = 0;
     for (int i = 0; i < nhits; i++) {
         const struct hit *h = &hits[i];
         if (h->output == output && (!area.cols || (h->col >= area.col && h->row >= area.row &&
@@ -53,20 +53,17 @@ void ui_hit(int col, int row, int ncols, int nrows, int id)
         hits = h;
         hits_size = size;
     }
-    int output = screen_is_extended() ? screen_output_current() : -1;
-    hits[nhits++] = (struct hit){ col, row, ncols, nrows, id, output };
+    hits[nhits++] = (struct hit){ col, row, ncols, nrows, id, hit_output() };
 }
 
 /* The last added wins: it was drawn over the others. */
 int ui_hit_at(int col, int row)
 {
-    int output = screen_is_extended() ? screen_output_current() : -1;
+    int output = hit_output();
     for (int i = nhits - 1; i >= 0; i--) {
         const struct hit *h = &hits[i];
-        if (h->output != output) continue;
-        if (col >= h->col && col < h->col + h->ncols && row >= h->row && row < h->row + h->nrows) {
-            return h->id;
-        }
+        if (h->output == output && col >= h->col && col < h->col + h->ncols &&
+            row >= h->row && row < h->row + h->nrows) return h->id;
     }
     return -1;
 }
@@ -74,17 +71,12 @@ int ui_hit_at(int col, int row)
 enum ui_pointer_kind ui_pointer_event(int key, int mods, struct ui_pointer *out)
 {
     *out = (struct ui_pointer){ .hit = -1 };
-    if (key != K_POINTER) {
-        out->action = key_action(key, mods);
-        return UI_POINTER_NONE;
-    }
+    if (key != K_POINTER) { out->action = key_action(key, mods); return UI_POINTER_NONE; }
     const struct pointer_event *e = out->event = pointer_last();
-    if (!e || e->output != (screen_is_extended() ? screen_output_current() : 0))
-        return UI_POINTER_NONE;
-    if (!e->cancelled) out->hit = ui_hit_at(e->col, e->row);
+    if (!e || e->output != (screen_is_extended() ? screen_output_current() : 0)) return UI_POINTER_NONE;
     if (e->cancelled) return UI_POINTER_CANCEL;
-    if (e->wheel || e->hwheel || e->gesture || e->scroll_dx || e->scroll_dy)
-        return UI_POINTER_SCROLL;
+    out->hit = ui_hit_at(e->col, e->row);
+    if (e->wheel || e->hwheel || e->gesture || e->scroll_dx || e->scroll_dy) return UI_POINTER_SCROLL;
     if (!e->button) return UI_POINTER_MOTION;
     if (!e->pressed) return UI_POINTER_RELEASE;
     if (e->button != BTN_LEFT || out->hit == -1) return UI_POINTER_PRESS;
@@ -99,10 +91,7 @@ struct ui_input ui_input_decode(int key, int mods, int list)
     return in;
 }
 
-int ui_cells(const char *s)
-{
-    return base_utf8_measure(s, BASE_UTF8_TOLERANT, screen_char_cells);
-}
+int ui_cells(const char *s) { return base_utf8_measure(s, BASE_UTF8_TOLERANT, screen_char_cells); }
 
 void ui_fit(char *out, size_t size, const char *s, int cells, int pad)
 {
@@ -115,8 +104,7 @@ void ui_fit(char *out, size_t size, const char *s, int cells, int pad)
     if (ellipsis) { memcpy(out + len, "\xe2\x80\xa6", 3); len += 3; }
     out[len] = '\0';
     if (pad) {
-        int spaces = cells - ui_cells(out);
-        while (spaces-- > 0 && len + 1 < size) out[len++] = ' ';
+        for (int spaces = cells - ui_cells(out); spaces-- > 0 && len + 1 < size;) out[len++] = ' ';
         out[len] = '\0';
     }
 }
@@ -124,8 +112,7 @@ void ui_fit(char *out, size_t size, const char *s, int cells, int pad)
 size_t ui_cut(const char *s, int cells, size_t max_bytes)
 {
     const unsigned char *start = (const unsigned char *)s, *p = start;
-    size_t lookahead = max_bytes > SIZE_MAX - 3 ? SIZE_MAX : max_bytes + 3;
-    const unsigned char *end = start + strnlen(s, lookahead);
+    const unsigned char *end = start + strnlen(s, max_bytes > SIZE_MAX - 3 ? SIZE_MAX : max_bytes + 3);
     while (p < end && (size_t)(p - start) < max_bytes) {
         const unsigned char *from = p;
         int w = screen_char_cells(base_utf8_decode(&p, end));
@@ -137,17 +124,12 @@ size_t ui_cut(const char *s, int cells, size_t max_bytes)
 
 size_t ui_wrap_cut(const char *s, int cols, size_t max_bytes, size_t *advance)
 {
-    size_t line = strcspn(s, "\n"), cut = ui_cut(s, cols, line < max_bytes ? line : max_bytes);
-    size_t next = cut;
+    size_t line = strcspn(s, "\n"), cut = ui_cut(s, cols, line < max_bytes ? line : max_bytes), next = cut;
     if (cut == line) next += s[line] == '\n';
     else if (cut) {
         size_t word = cut;
         while (word && s[word] != ' ' && s[word] != '\t') word--;
-        if (word) {
-            cut = word;
-            next = word + strspn(s + word, " \t");
-            if (s[next] == '\n') next++;
-        }
+        if (word) { cut = word; next = word + strspn(s + word, " \t"); next += s[next] == '\n'; }
     } else {
         /* A glyph wider than the canvas cannot be drawn, but must not stall wrap. */
         const unsigned char *p = (const unsigned char *)s;
@@ -165,10 +147,7 @@ int ui_label_mnemonic(const char *label, char *out, size_t size)
     for (const unsigned char *p = (const unsigned char *)label; *p;) {
         if (*p == '&' && p[1]) {
             if (p[1] == '&') p++;
-            else if (p[1] < 0x80 && isalnum(p[1])) {
-                if (!mnemonic) mnemonic = tolower(p[1]);
-                p++;
-            }
+            else if (p[1] < 0x80 && isalnum(p[1])) { if (!mnemonic) mnemonic = tolower(p[1]); p++; }
         }
         const unsigned char *from = p;
         base_utf8_decode(&p, from + strnlen((const char *)from, 4));
@@ -205,49 +184,36 @@ void ui_edit_init(struct ui_edit *e, const struct ui_edit_spec *spec, char *text
     e->anchor = e->caret = size ? strlen(text) : 0;
 }
 
-static unsigned edit_flags(const struct ui_edit *e)
-{
-    return e->spec ? e->spec->flags : 0;
-}
+static unsigned edit_flags(const struct ui_edit *e) { return e->spec ? e->spec->flags : 0; }
 
 static int edit_replace(struct ui_edit *e, const char *src, int atomic, int legacy)
 {
     if (!e->size) return 0;
     size_t len = strlen(e->text);
-    size_t lo = e->anchor < e->caret ? e->anchor : e->caret;
-    size_t hi = e->anchor > e->caret ? e->anchor : e->caret;
+    size_t lo = e->anchor < e->caret ? e->anchor : e->caret, hi = e->anchor > e->caret ? e->anchor : e->caret;
     if (hi > len) hi = len;
     if (lo > hi) lo = hi;
     size_t limit = e->size - 1, chars = 0, kept = len - (hi - lo);
     const struct ui_edit_spec *spec = e->spec;
     if (spec && spec->max_bytes && spec->max_bytes < limit) limit = spec->max_bytes;
-    if (spec && spec->max_chars) {
-        for (size_t i = 0; i < len; i = edit_boundary(e->text, i, len, 1))
-            chars += i < lo || i >= hi;
-    }
+    if (spec && spec->max_chars)
+        for (size_t i = 0; i < len; i = edit_boundary(e->text, i, len, 1)) chars += i < lo || i >= hi;
     unsigned flags = edit_flags(e);
     const unsigned char *p = (const unsigned char *)src, *end = p + strlen(src);
-    size_t cap = (size_t)(end - p), n = 0;
-    size_t room = limit > kept ? limit - kept : 0;
+    size_t cap = (size_t)(end - p), n = 0, room = limit > kept ? limit - kept : 0;
     if (cap > room) cap = room;
     char local[256], *insert = cap <= sizeof local ? local : malloc(cap);
     if (!insert) return 0;
     for (; p < end;) {
         const unsigned char *from = p;
         uint32_t cp = base_utf8_next(&p, end, BASE_UTF8_STRICT);
-        if (cp == 0xfffd && p - from == 1) {
-            if (!(flags & UI_EDIT_PATH_BYTES)) continue;
-            cp = *from;
-        }
+        if (cp == 0xfffd && p - from == 1) { if (!(flags & UI_EDIT_PATH_BYTES)) continue; cp = *from; }
         int control = cp < 0x20 || cp == 0x7f || (!legacy && cp >= 0x80 && cp < 0xa0 &&
                       (!(flags & UI_EDIT_PATH_BYTES) || p - from != 1));
         if (control && !(cp == '\n' && (flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER)))) continue;
         if (spec && spec->allow && !spec->allow(cp, e->arg)) continue;
         size_t bytes = (size_t)(p - from);
-        if (bytes > cap - n || (spec && spec->max_chars && chars >= spec->max_chars)) {
-            if (atomic) n = 0;
-            break;
-        }
+        if (bytes > cap - n || (spec && spec->max_chars && chars >= spec->max_chars)) { if (atomic) n = 0; break; }
         memcpy(insert + n, from, bytes);
         n += bytes;
         chars++;
@@ -265,18 +231,13 @@ static int edit_replace(struct ui_edit *e, const char *src, int atomic, int lega
     return changed;
 }
 
-int ui_edit_replace(struct ui_edit *e, const char *text)
-{
-    return edit_replace(e, text ? text : "", 0, 0);
-}
+int ui_edit_replace(struct ui_edit *e, const char *text) { return edit_replace(e, text ? text : "", 0, 0); }
 
 void ui_edit_reset(struct ui_edit *e, const char *text)
 {
-    e->anchor = e->view = 0;
+    e->anchor = e->view = e->dragging = 0;
     e->caret = e->size ? strlen(e->text) : 0;
-    e->dragging = 0;
-    if (text && *text && !ui_edit_replace(e, text)) ui_edit_replace(e, "");
-    else if (!text || !*text) ui_edit_replace(e, "");
+    if (!text || !*text || !ui_edit_replace(e, text)) ui_edit_replace(e, "");
 }
 
 /* Draw and hit testing use the same cell walk (including wide glyphs and wrapping). */
@@ -286,16 +247,14 @@ static size_t edit_cells(const struct ui_edit *e, size_t start, int col, int row
     const unsigned char *text = (const unsigned char *)e->text;
     size_t len = strlen(e->text);
     unsigned flags = edit_flags(e);
-    int x = 0, y = 0, width = e->area.cols;
-    int revealed = (flags & UI_EDIT_PASSWORD) && e->reveal;
-    size_t lo = e->anchor < e->caret ? e->anchor : e->caret;
-    size_t hi = e->anchor > e->caret ? e->anchor : e->caret;
+    int x = 0, y = 0, width = e->area.cols, revealed = (flags & UI_EDIT_PASSWORD) && e->reveal;
+    int multiline = flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER);
+    size_t lo = e->anchor < e->caret ? e->anchor : e->caret, hi = e->anchor > e->caret ? e->anchor : e->caret;
     for (size_t i = start < len ? start : len; i <= len;) {
         const unsigned char *p = text + i;
         uint32_t cp = i == len ? ' ' : base_utf8_next(&p, text + len, BASE_UTF8_STRICT);
-            if ((flags & UI_EDIT_PASSWORD) && !revealed && i < len && cp != '\n') cp = '*';
+        if ((flags & UI_EDIT_PASSWORD) && !revealed && i < len && cp != '\n') cp = '*';
         int cells = cp == '\n' ? 1 : screen_char_cells(cp);
-        int multiline = flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER);
         if (multiline && x && x + cells > width && cp != '\n') { x = 0; y++; }
         if (i == e->caret) {
             if (caret_row) *caret_row = y;
@@ -374,7 +333,7 @@ static void edit_notice(const struct ui_edit *e, int status, const char *msg)
 static void edit_paste(struct ui_edit *e, int primary, int legacy)
 {
     int fd = -1;
-    size_t size = 0;
+    size_t size = 0, n = 0;
     int status = clipboard_get(primary, &fd, &size);
     if (fd < 0 || (status != CLIPBOARD_OK && (legacy || status != CLIPBOARD_TRUNCATED))) {
         if (fd >= 0) close(fd);
@@ -385,7 +344,6 @@ static void edit_paste(struct ui_edit *e, int primary, int legacy)
     size_t limit = legacy ? sizeof buf - 1 : e->size > 65536 ? e->size : 65536;
     if (limit > CLIPBOARD_DEFAULT_LIMIT) limit = CLIPBOARD_DEFAULT_LIMIT;
     char *data = limit < sizeof buf ? buf : malloc(limit + 1);
-    size_t n = 0;
     if (data) {
         while (n < limit) {
             ssize_t got = read(fd, data + n, limit - n);
@@ -407,8 +365,7 @@ static void edit_paste(struct ui_edit *e, int primary, int legacy)
 
 static int edit_legacy_allow(uint32_t cp, void *arg)
 {
-    const char *forbid = arg;
-    return !forbid || cp > 0xff || !strchr(forbid, (int)cp);
+    return !arg || cp > 0xff || !strchr(arg, (int)cp);
 }
 
 static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
@@ -444,12 +401,7 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
         }
     }
     int secret_line = flags & UI_EDIT_SECRET_LINE;
-    if (secret_line && key == 21) {
-        int reveal = e->reveal;
-        ui_edit_wipe(e);
-        e->reveal = reveal;
-        return 1;
-    }
+    if (secret_line && key == 21) { int reveal = e->reveal; ui_edit_wipe(e); e->reveal = reveal; return 1; }
     if (act == ACT_SELECT_ALL && (legacy || ((flags & UI_EDIT_RANGE) &&
         (secret_line || !(flags & UI_EDIT_READLINE) || key == K_ACT_SELECT_ALL)))) {
         e->anchor = 0;
@@ -463,27 +415,20 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
             edit_notice(e, CLIPBOARD_FAILED, _("Copy is disabled for this field."));
             return 1;
         }
-        size_t lo = e->anchor < e->caret ? e->anchor : e->caret;
-        size_t hi = e->anchor > e->caret ? e->anchor : e->caret;
-        int status = CLIPBOARD_OK;
-        if (copy) copy(e->text, act == ACT_CUT); /* legacy only selects the entire line */
-        else status = clipboard_set(0, e->text + lo, hi - lo);
+        size_t lo = e->anchor < e->caret ? e->anchor : e->caret, hi = e->anchor > e->caret ? e->anchor : e->caret;
+        int status = copy ? (copy(e->text, act == ACT_CUT), CLIPBOARD_OK) : clipboard_set(0, e->text + lo, hi - lo);
         if (status != CLIPBOARD_OK) edit_notice(e, status, _("Clipboard copy was incomplete."));
         if (act == ACT_CUT && (legacy || status == CLIPBOARD_OK)) ui_edit_replace(e, "");
         return 1;
     }
     if ((act == ACT_PASTE && (flags & UI_EDIT_PASTE)) ||
         (middle && (legacy || (inside && !(flags & UI_EDIT_PASSWORD))) && (flags & UI_EDIT_PRIMARY_PASTE))) {
-        if (!legacy && middle && (flags & UI_EDIT_RANGE))
-            e->anchor = e->caret = ui_edit_at_cell(e, p->col, p->row);
+        if (!legacy && middle && (flags & UI_EDIT_RANGE)) e->anchor = e->caret = ui_edit_at_cell(e, p->col, p->row);
         if (legacy && e->anchor != e->caret) ui_edit_replace(e, "");
         edit_paste(e, middle, legacy);
         return 1;
     }
-    if (act == ACT_DESELECT && !legacy && (flags & UI_EDIT_RANGE)) {
-        e->anchor = e->caret;
-        return 1;
-    }
+    if (act == ACT_DESELECT && !legacy && (flags & UI_EDIT_RANGE)) { e->anchor = e->caret; return 1; }
     int readline = !!(flags & UI_EDIT_READLINE);
     int left = key == K_LEFT || key == K_BOL || (!legacy && readline && key == 1 && (mods & KEYS_CTRL));
     int right = key == K_RIGHT || key == K_EOL || (readline && key == 5 && (legacy || (mods & KEYS_CTRL)));
@@ -493,8 +438,7 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
         int extend = (flags & UI_EDIT_RANGE) && (mods & KEYS_SHIFT);
         if (key == K_BOL || key == 1) next = 0;
         else if (key == K_EOL || key == 5) next = len;
-        else if (!extend && e->caret != e->anchor)
-            next = (e->caret < e->anchor) == left ? e->caret : e->anchor;
+        else if (!extend && e->caret != e->anchor) next = (e->caret < e->anchor) == left ? e->caret : e->anchor;
         else next = edit_boundary(e->text, next, len, left ? -1 : 1);
         e->caret = next;
         if (!extend) e->anchor = next;
@@ -506,8 +450,7 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
     if (back || key == K_DEL || kill || word) {
         if (e->anchor == e->caret) {
             if (word) {
-                int path = flags & UI_EDIT_PATH_WORD;
-                const char *split = path ? " /" : " ";
+                const char *split = (flags & UI_EDIT_PATH_WORD) ? " /" : " ";
                 while (next && strchr(split, e->text[next - 1])) next--;
                 while (next && !strchr(split, e->text[next - 1])) next--;
             } else if (key == 11) next = len;
@@ -536,10 +479,7 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
     return edit_replace(e, typed, legacy || secret_line, legacy);
 }
 
-int ui_edit_step(struct ui_edit *e, const struct ui_input *in)
-{
-    return edit_step(e, in, 0, NULL);
-}
+int ui_edit_step(struct ui_edit *e, const struct ui_input *in) { return edit_step(e, in, 0, NULL); }
 
 void ui_edit_wipe(struct ui_edit *e)
 {
@@ -578,11 +518,7 @@ void ui_scroll_to_entry_arg(int k, int n, int rows, int *scroll, int (*heading)(
     if (*scroll < 0) *scroll = 0;
 }
 
-static int legacy_heading(int i, void *arg)
-{
-    int (*heading)(int) = *(int (**)(int))arg;
-    return heading(i);
-}
+static int legacy_heading(int i, void *arg) { return (*(int (**)(int))arg)(i); }
 
 void ui_scroll_to_entry(int k, int n, int rows, int *scroll, int (*is_title)(int i))
 {
@@ -688,10 +624,7 @@ static int list_lanes(const struct ui_list *l)
     return base_clamp(lanes, 1, cross > 0 ? cross : 1);
 }
 
-static int list_heading(const struct ui_list *l, int i)
-{
-    return l->heading_of && l->heading_of(i, l->arg);
-}
+static int list_heading(const struct ui_list *l, int i) { return l->heading_of && l->heading_of(i, l->arg); }
 
 static void list_track(const struct ui_list *l, int item, struct list_track *t)
 {
@@ -705,8 +638,7 @@ static void list_track(const struct ui_list *l, int item, struct list_track *t)
             if (h > 0) t->size = h;
         }
     }
-    if (head) t->lane = 0;
-    else t->lane = (t->lane + 1) % lanes;
+    t->lane = head ? 0 : (t->lane + 1) % lanes;
 }
 
 static struct ui_rect list_rect(const struct ui_list *l, struct list_track t, int head)
@@ -715,12 +647,10 @@ static struct ui_rect list_rect(const struct ui_list *l, struct list_track t, in
     int extent = column ? l->area.cols : l->area.rows;
     int64_t start = t.start - l->top, end = start + t.size;
     if (start >= extent || end <= 0) return (struct ui_rect){0};
-    int cross = column ? l->area.rows : l->area.cols;
-    int lanes = list_lanes(l), lane = (t.lane + lanes - 1) % lanes;
+    int cross = column ? l->area.rows : l->area.cols, lanes = list_lanes(l), lane = (t.lane + lanes - 1) % lanes;
     int begin = head ? 0 : (int)((int64_t)cross * lane / lanes);
     int finish = head ? cross : (int)((int64_t)cross * (lane + 1) / lanes);
-    int offset = start > 0 ? (int)start : 0;
-    int span = (end > extent ? extent : (int)end) - offset;
+    int offset = start > 0 ? (int)start : 0, span = (end > extent ? extent : (int)end) - offset;
     return column ? (struct ui_rect){ l->area.col + offset, l->area.row + begin, span, finish - begin } :
                     (struct ui_rect){ l->area.col + begin, l->area.row + offset, finish - begin, span };
 }
@@ -733,24 +663,26 @@ struct ui_rect ui_list_item_rect(const struct ui_list *l, int item)
     return list_rect(l, t, list_heading(l, item));
 }
 
+static void list_skip_heading(const struct ui_list *l, int *idx, int dir)
+{
+    while (*idx >= 0 && *idx < l->count && list_heading(l, *idx)) *idx += dir;
+}
+
+static int ui_clamp_top(int64_t v) { return v < 0 ? 0 : v > INT_MAX ? INT_MAX : (int)v; }
+
 void ui_list_visible(struct ui_list *l, int *first, int *last)
 {
     if (first) *first = -1;
     if (last) *last = -1;
-    if (l->selected_id && l->id) {
-        for (int i = 0; i < l->count; i++) {
+    if (l->selected_id && l->id)
+        for (int i = 0; i < l->count; i++)
             if (!list_heading(l, i) && l->id(i, l->arg) == l->selected_id) { l->selected = i; break; }
-        }
-    }
     if (l->count <= 0) { l->selected = -1; l->top = 0; return; }
     l->selected = base_clamp(l->selected, 0, l->count - 1);
     if (list_heading(l, l->selected)) {
         int i = l->selected;
-        while (i < l->count && list_heading(l, i)) i++;
-        if (i == l->count) {
-            i = l->selected - 1;
-            while (i >= 0 && list_heading(l, i)) i--;
-        }
+        list_skip_heading(l, &i, 1);
+        if (i == l->count) { i = l->selected - 1; list_skip_heading(l, &i, -1); }
         l->selected = i;
     }
     if (l->id) l->selected_id = l->selected >= 0 ? l->id(l->selected, l->arg) : 0;
@@ -771,12 +703,10 @@ void ui_list_visible(struct ui_list *l, int *first, int *last)
         if ((l->flags & UI_LIST_KEEP_HEADING) && head >= 0 && selected.start + selected.size - head <= extent &&
             head < top) top = head;
     }
-    if (top > limit) top = limit;
-    l->top = top < 0 ? 0 : top > INT_MAX ? INT_MAX : (int)top;
+    l->top = ui_clamp_top(top > limit ? limit : top);
     if (!first && !last) return;
     t = (struct list_track){0};
-    int found = 0;
-    for (int i = 0; i < l->count; i++) {
+    for (int i = 0, found = 0; i < l->count; i++) {
         list_track(l, i, &t);
         if (t.start >= (int64_t)l->top + extent) break;
         if (t.start + t.size <= l->top) continue;
@@ -788,17 +718,15 @@ void ui_list_visible(struct ui_list *l, int *first, int *last)
 
 int ui_list_step(struct ui_list *l, const struct ui_input *in)
 {
-    int key = in->key, wheel = 0, lanes = list_lanes(l);
-    int extent = l->layout == UI_LIST_COLUMN_GRID ? l->area.cols : l->area.rows;
+    int key = in->key, wheel = in->pointer_kind == UI_POINTER_SCROLL && in->pointer.event ? in->pointer.event->wheel : 0;
+    int lanes = list_lanes(l), extent = l->layout == UI_LIST_COLUMN_GRID ? l->area.cols : l->area.rows;
     int page = l->page_rows > 0 ? l->page_rows : extent > 0 ? extent : 1;
     int stride = l->wheel_rows > 0 ? l->wheel_rows : 3;
     int64_t next = l->selected, delta = 0;
-    if (in->pointer_kind == UI_POINTER_SCROLL && in->pointer.event) wheel = in->pointer.event->wheel;
     if (wheel) {
         delta = -(int64_t)wheel * stride;
         if (l->flags & UI_LIST_WHEEL_SCROLL) {
-            int64_t top = l->top + delta;
-            l->top = top < 0 ? 0 : top > INT_MAX ? INT_MAX : (int)top;
+            l->top = ui_clamp_top(l->top + delta);
             ui_list_visible(l, NULL, NULL);
             return 1;
         }
@@ -808,29 +736,25 @@ int ui_list_step(struct ui_list *l, const struct ui_input *in)
     } else if (in->action == ACT_NEXT_FIELD || in->action == ACT_PREV_FIELD) {
         delta = in->action == ACT_NEXT_FIELD ? 1 : -1;
     } else switch (key) {
-    case K_UP: delta = l->layout == UI_LIST_ROW_GRID ? -lanes : -1; break;
-    case K_DOWN: delta = l->layout == UI_LIST_ROW_GRID ? lanes : 1; break;
-    case K_LEFT: if (l->layout == UI_LIST_ROWS) return 0;
+    case K_UP:    delta = l->layout == UI_LIST_ROW_GRID ? -lanes : -1; break;
+    case K_DOWN:  delta = l->layout == UI_LIST_ROW_GRID ? lanes : 1; break;
+    case K_LEFT:  if (l->layout == UI_LIST_ROWS) return 0;
         delta = l->layout == UI_LIST_COLUMN_GRID ? -lanes : -1; break;
     case K_RIGHT: if (l->layout == UI_LIST_ROWS) return 0;
         delta = l->layout == UI_LIST_COLUMN_GRID ? lanes : 1; break;
-    case K_PGUP: delta = -(int64_t)page * lanes; break;
-    case K_PGDN: delta = (int64_t)page * lanes; break;
-    case K_BOL: next = 0; break;
-    case K_EOL: next = l->count - 1; break;
-    default: return 0;
+    case K_PGUP:  delta = -(int64_t)page * lanes; break;
+    case K_PGDN:  delta = (int64_t)page * lanes; break;
+    case K_BOL:   next = 0; break;
+    case K_EOL:   next = l->count - 1; break;
+    default:      return 0;
     }
     if (l->count <= 0) return 1;
     int wrap = (l->flags & UI_LIST_WRAP) || in->action == ACT_NEXT_FIELD || in->action == ACT_PREV_FIELD;
-    int dir = delta < 0 || key == K_EOL ? -1 : 1;
-    int old = l->selected;
+    int dir = delta < 0 || key == K_EOL ? -1 : 1, old = l->selected;
     if (delta && l->layout == UI_LIST_ROWS && l->heading_of && !wrap) {
-        /* For a consecutive list, headings take space but not navigation steps. */
         int64_t steps = delta > 0 ? delta : -delta;
-        int start = old < 0 ? (dir > 0 ? 0 : l->count - 1) : old + dir;
-        for (int i = start; steps > 0 && i >= 0 && i < l->count; i += dir) {
+        for (int i = old < 0 ? (dir > 0 ? 0 : l->count - 1) : old + dir; steps > 0 && i >= 0 && i < l->count; i += dir)
             if (!list_heading(l, i)) { next = i; steps--; }
-        }
     } else next += delta;
     if ((l->flags & UI_LIST_KEEP_COLUMN) && lanes > 1 && !wheel && old >= 0 &&
         ((l->layout == UI_LIST_ROW_GRID && (key == K_UP || key == K_DOWN)) ||
@@ -853,19 +777,11 @@ int ui_list_step(struct ui_list *l, const struct ui_input *in)
         }
         next = best >= 0 ? best : wrap ? (dir < 0 ? last : first) : old;
     }
-    if (next < 0 || next >= l->count) {
-        next = next < 0 ? (wrap ? l->count - 1 : 0) : (wrap ? 0 : l->count - 1);
-    }
+    if (next < 0 || next >= l->count) next = next < 0 ? (wrap ? l->count - 1 : 0) : (wrap ? 0 : l->count - 1);
     int i = (int)next;
-    while (i >= 0 && i < l->count && list_heading(l, i)) i += dir;
-    if (!wrap && wheel && (i < 0 || i >= l->count)) {
-        i = (int)next - dir;
-        while (i >= 0 && i < l->count && list_heading(l, i)) i -= dir;
-    }
-    if (wrap && (i < 0 || i >= l->count)) {
-        i = dir < 0 ? l->count - 1 : 0;
-        while (i >= 0 && i < l->count && list_heading(l, i)) i += dir;
-    }
+    list_skip_heading(l, &i, dir);
+    if (!wrap && wheel && (i < 0 || i >= l->count)) { i = (int)next - dir; list_skip_heading(l, &i, -dir); }
+    if (wrap && (i < 0 || i >= l->count)) { i = dir < 0 ? l->count - 1 : 0; list_skip_heading(l, &i, dir); }
     l->selected = i >= 0 && i < l->count ? i : old;
     l->selected_id = 0;
     unsigned flags = l->flags;
@@ -908,21 +824,15 @@ static int menu_run(int col, int row, const char *const *items, const struct com
             if (sl > sw) sw = sl;
         }
     }
-    if (n == 0) return -1;
-    while (commands && sel + 1 < n && (commands[sel].state & UI_CMD_SEPARATOR)) sel++;
-    int label_w = w;
-    w += (sw ? sw + 2 : 0) + 2;
-    /* Drawn on the selected output: a press on another is outside. */
-    int output = screen_is_extended() ? screen_output_current() : 0;
+    int label_w = w, output = screen_is_extended() ? screen_output_current() : 0;
     int cols = screen_cols(), rows = screen_rows();
-    if (cols <= 0 || rows <= 0) return -1;
-    int min_row = rows > 1, max_rows = rows - min_row;
-    int visible = n < max_rows ? n : max_rows;
+    if (!n || cols <= 0 || rows <= 0) return -1;
+    while (commands && sel + 1 < n && (commands[sel].state & UI_CMD_SEPARATOR)) sel++;
+    w += (sw ? sw + 2 : 0) + 2;
+    int min_row = rows > 1, visible = n < rows - min_row ? n : rows - min_row;
     if (w > cols) w = cols;
-    if (col > cols - w) col = cols - w;
-    if (row > rows - visible) row = rows - visible;
-    if (col < 0) col = 0;
-    if (row < min_row) row = min_row;
+    col = base_clamp(col, 0, cols - w);
+    row = base_clamp(row, min_row, rows - visible);
     if (sel >= visible) top = sel - visible + 1;
     screen_cursor(CURSOR_ARROW);
     int drawn_top = -1, drawn_sel = -1;
@@ -937,43 +847,30 @@ static int menu_run(int col, int row, const char *const *items, const struct com
                 unsigned state = commands ? commands[top + i].state : 0;
                 if (state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR)) fg = dim;
                 screen_text(col + 1, row + i, commands ? commands[top + i].label : items[top + i], fg, bg);
-                if (sw && commands && commands[top + i].shortcut && *commands[top + i].shortcut) {
-                    int sx = col + 1 + label_w + 2;
-                    if (sx < col + w) screen_text(sx, row + i, commands[top + i].shortcut, dim, bg);
-                }
+                if (sw && commands && commands[top + i].shortcut && *commands[top + i].shortcut &&
+                    col + 3 + label_w < col + w)
+                    screen_text(col + 3 + label_w, row + i, commands[top + i].shortcut, dim, bg);
             }
             screen_flush();
             drawn_top = top;
             drawn_sel = sel;
         }
-        int key = key_poll_timeout(-1, -1);
+        int key = key_poll_timeout(-1, -1), pick = -1;
         int act = key != K_POINTER ? key_action(key, keys_modifiers()) : ACT_NONE;
-        if (act == ACT_QUIT) {
-            if (key == K_CLOSE) key_close_kept();
-            return UI_MENU_QUIT; /* let the caller handle its quit policy */
-        }
-        if (key == K_REPAINT) {
-            drawn_top = -1;
-        } else if (key == K_UP || key == K_DOWN) {
+        if (act == ACT_QUIT) { if (key == K_CLOSE) key_close_kept(); return UI_MENU_QUIT; }
+        if (key == K_REPAINT) { drawn_top = -1; continue; }
+        if (key == K_UP || key == K_DOWN) {
             int dir = key == K_UP ? -1 : 1;
-            do {
-                sel += dir;
-                if (sel < 0) sel = n - 1;
-                if (sel == n) sel = 0;
-            } while (commands && sel != drawn_sel && (commands[sel].state & UI_CMD_SEPARATOR));
+            do sel = (sel + dir + n) % n;
+            while (commands && sel != drawn_sel && (commands[sel].state & UI_CMD_SEPARATOR));
             if (sel < top) top = sel;
             if (sel >= top + visible) top = sel - visible + 1;
-        } else if (key == '\n' || (commands && key == K_RIGHT && (commands[sel].state & UI_CMD_SUBMENU))) {
-            if (!commands || !(commands[sel].state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR))) {
-                if (out_col) *out_col = col + w;
-                if (out_row) *out_row = row + (sel - top);
-                return sel;
-            }
-        } else if (commands && key == K_LEFT) {
-            return -3; /* back to parent menu */
-        } else if (key == 27 || key == K_SHOWN) {
-            return -1;
-        } else if (key == K_POINTER) {
+            continue;
+        }
+        if (key == '\n' || (commands && key == K_RIGHT && (commands[sel].state & UI_CMD_SUBMENU))) pick = sel;
+        else if (commands && key == K_LEFT) return -3; /* back to parent menu */
+        else if (key == 27 || key == K_SHOWN) return -1;
+        else if (key == K_POINTER) {
             const struct pointer_event *e = pointer_last();
             if (!e) continue;
             if (e->cancelled) { armed = 0; continue; }
@@ -983,33 +880,27 @@ static int menu_run(int col, int row, const char *const *items, const struct com
                 int64_t next = (int64_t)top - e->wheel;
                 top = next < 0 ? 0 : next > n - visible ? n - visible : (int)next;
                 sel = top + e->row - row;
-            } else if (!e->button && !e->wheel && !e->hwheel && !e->gesture &&
-                       !e->scroll_dx && !e->scroll_dy) {
+            } else if (!e->button && !e->wheel && !e->hwheel && !e->gesture && !e->scroll_dx && !e->scroll_dy) {
                 /* The opening release alone must not choose an item. */
                 if (!e->buttons || e->row != press_row) armed = 1;
                 if (inside) sel = top + e->row - row;
             } else if (e->button == BTN_LEFT || e->button == BTN_RIGHT || e->button == BTN_MIDDLE) {
                 if (!inside && e->pressed) return -1;
                 if (e->button == BTN_MIDDLE) continue;
-                if (inside && !e->pressed && armed) {
-                    int item = top + e->row - row;
-                    if (!commands || !(commands[item].state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR))) {
-                        if (out_col) *out_col = col + w;
-                        if (out_row) *out_row = row + (item - top);
-                        return item;
-                    }
-                }
+                if (inside && !e->pressed && armed) pick = top + e->row - row;
                 armed = e->pressed && inside;
                 if (armed) sel = top + e->row - row;
             }
         }
+        if (pick >= 0 && (!commands || !(commands[pick].state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR)))) {
+            if (out_col) *out_col = col + w;
+            if (out_row) *out_row = row + (pick - top);
+            return pick;
+        }
     }
 }
 
-int ui_menu(int col, int row, const char *const *items)
-{
-    return menu_run(col, row, items, NULL, 0, 0, NULL, NULL);
-}
+int ui_menu(int col, int row, const char *const *items) { return menu_run(col, row, items, NULL, 0, 0, NULL, NULL); }
 
 static unsigned command_state(const struct ui_command_set *set, const struct ui_command *cmd)
 {
@@ -1070,26 +961,18 @@ static int command_menu_run(const struct ui_command_set *set, int col, int row, 
     if (!count || count > INT_MAX) return 0;
     struct command_menu_item *items = calloc(count, sizeof *items);
     if (!items) return 0;
-    int n = 0;
+    int n = 0, sel = 0, result = 0;
     for (size_t i = 0; i < count; i++) {
         const struct ui_command *c = &set->commands[i];
         unsigned state = command_state(set, c);
         if (!(c->projections & UI_CMD_MENU) || (state & UI_CMD_HIDDEN)) continue;
-        items[n].id = c->id;
-        items[n].state = state;
-        items[n].shortcut = (state & UI_CMD_SEPARATOR) ? NULL : c->shortcut;
-        items[n].submenu = c->submenu;
-        command_caption(set, c, state, 0, items[n].label, sizeof items[n].label);
-        n++;
+        items[n] = (struct command_menu_item){ .shortcut = (state & UI_CMD_SEPARATOR) ? NULL : c->shortcut,
+            .state = state, .id = c->id, .submenu = c->submenu };
+        command_caption(set, c, state, 0, items[n++].label, sizeof items[0].label);
     }
-    int sel = 0, result = 0;
     for (;;) {
-        int sub_col = col, sub_row = row;
-        int chosen = menu_run(col, row, NULL, items, n, sel, &sub_col, &sub_row);
-        if (chosen < 0) {
-            result = chosen == UI_MENU_QUIT ? UI_FORM_QUIT : (nested && chosen == -3) ? -3 : 0;
-            break;
-        }
+        int sub_col = col, sub_row = row, chosen = menu_run(col, row, NULL, items, n, sel, &sub_col, &sub_row);
+        if (chosen < 0) { result = chosen == UI_MENU_QUIT ? UI_FORM_QUIT : (nested && chosen == -3) ? -3 : 0; break; }
         sel = chosen;
         if (items[chosen].state & UI_CMD_SUBMENU) {
             result = items[chosen].submenu ? command_menu_run(items[chosen].submenu, sub_col, sub_row, 1) : 0;
@@ -1104,10 +987,7 @@ static int command_menu_run(const struct ui_command_set *set, int col, int row, 
     return result;
 }
 
-int ui_command_menu(const struct ui_command_set *set, int col, int row)
-{
-    return command_menu_run(set, col, row, 0);
-}
+int ui_command_menu(const struct ui_command_set *set, int col, int row) { return command_menu_run(set, col, row, 0); }
 
 int ui_command_draw(const struct ui_command_set *set, unsigned projection, struct ui_rect area, int hit_base)
 {
@@ -1119,9 +999,8 @@ int ui_command_draw(const struct ui_command_set *set, unsigned projection, struc
         if (!(c->projections & projection) || (state & UI_CMD_HIDDEN)) continue;
         char name[256];
         command_caption(set, c, state, 1, name, sizeof name);
-        int width = ui_cells(name);
+        int width = ui_cells(name), disabled = state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR);
         if (area.rows <= 0 || width > area.cols - (x - area.col)) break;
-        int disabled = state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR);
         screen_fill(x, area.row, width, 1, bg);
         screen_text(x, area.row, name, disabled ? theme_rgb(THEME_DIM, 0x8090A0) : fg, bg);
         if (!disabled) ui_hit(x, area.row, width, 1, hit_base + c->id);
@@ -1176,11 +1055,8 @@ void ui_log_reset(struct ui_log *l)
 static void log_line_display(const struct ui_log *l, char *out)
 {
     size_t stride = l->spec.max_line + 1;
-    if (l->spec.map_line) {
-        out[0] = '\0';
-        l->spec.map_line(l->pending, out, stride, l->arg);
-        out[stride - 1] = '\0';
-    } else base_copy_z(out, stride, l->pending);
+    if (l->spec.map_line) { out[0] = '\0'; l->spec.map_line(l->pending, out, stride, l->arg); out[stride - 1] = '\0'; }
+    else base_copy_z(out, stride, l->pending);
     if (l->spec.flags & UI_LOG_SANITIZE) {
         char *dst = out;
         const unsigned char *p = (const unsigned char *)out, *end = p + strlen(out);
@@ -1238,52 +1114,47 @@ int ui_log_feed(struct ui_log *l, const char *bytes, size_t size)
     return size != 0;
 }
 
+static int stat_matches(const struct stat *a, uintmax_t dev, uintmax_t ino, intmax_t size, intmax_t sec, intmax_t ns)
+{
+    return dev == (uintmax_t)a->st_dev && ino == (uintmax_t)a->st_ino && size == a->st_size &&
+           sec == a->st_mtim.tv_sec && ns == a->st_mtim.tv_nsec;
+}
+
 int ui_log_tail_fd(struct ui_log *l, int fd)
 {
-    struct stat st;
+    struct stat st, end;
     if (!l->pending) { errno = EINVAL; return -1; }
     if (fstat(fd, &st) < 0) return -1;
     if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
-    if (l->cached && l->dev == (uintmax_t)st.st_dev && l->ino == (uintmax_t)st.st_ino &&
-        l->file_size == st.st_size && l->mtime_sec == st.st_mtim.tv_sec && l->mtime_ns == st.st_mtim.tv_nsec) return 0;
+    if (l->cached && stat_matches(&st, l->dev, l->ino, l->file_size, l->mtime_sec, l->mtime_ns)) return 0;
     size_t window = l->spec.tail_bytes < l->spec.read_budget ? l->spec.tail_bytes : l->spec.read_budget;
-    size_t size = (uintmax_t)st.st_size <= window ? (size_t)st.st_size : window;
+    size_t size = (uintmax_t)st.st_size <= window ? (size_t)st.st_size : window, skip = 0;
     off_t from = st.st_size - (off_t)size;
     char *buf = malloc(size ? size : 1);
     if (!buf) return -1;
+    int err = 0;
     for (size_t used = 0; used < size;) {
         size_t chunk = size - used;
         if (chunk > (size_t)SSIZE_MAX) chunk = SSIZE_MAX;
         ssize_t got = pread(fd, buf + used, chunk, from + (off_t)used);
         if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) {
-            int error = got < 0 ? errno : EIO;
-            free(buf);
-            errno = error;
-            return -1;
-        }
+        if (got <= 0) { err = got < 0 ? errno : EIO; goto fail; }
         used += (size_t)got;
     }
-    size_t skip = 0;
     if (from) {
         char prev;
         ssize_t n;
         do n = pread(fd, &prev, 1, from - 1); while (n < 0 && errno == EINTR);
-        if (n != 1) { int error = n < 0 ? errno : EIO; free(buf); errno = error; return -1; }
+        if (n != 1) { err = n < 0 ? errno : EIO; goto fail; }
         if (prev != '\n' && !(prev == '\r' && (l->spec.flags & UI_LOG_CR_RECORD))) {
             while (skip < size && buf[skip] != '\n' &&
                    !(buf[skip] == '\r' && (l->spec.flags & UI_LOG_CR_RECORD))) skip++;
             if (skip < size) skip++;
         } else if (size && prev == '\r' && buf[0] == '\n') skip++;
     }
-    struct stat end;
-    if (fstat(fd, &end) < 0) { int error = errno; free(buf); errno = error; return -1; }
-    if (end.st_dev != st.st_dev || end.st_ino != st.st_ino || end.st_size != st.st_size ||
-        end.st_mtim.tv_sec != st.st_mtim.tv_sec || end.st_mtim.tv_nsec != st.st_mtim.tv_nsec) {
-        free(buf);
-        errno = EAGAIN;
-        return -1;
-    }
+    if (fstat(fd, &end) < 0) { err = errno; goto fail; }
+    if (!stat_matches(&end, (uintmax_t)st.st_dev, (uintmax_t)st.st_ino, st.st_size,
+                      st.st_mtim.tv_sec, st.st_mtim.tv_nsec)) { err = EAGAIN; goto fail; }
     size_t top = l->top, old = l->count + !!l->used;
     unsigned flags = l->spec.flags;
     if ((flags & UI_LOG_FOLLOW_IF_AT_END) && !(flags & UI_LOG_FOLLOW_ALWAYS) &&
@@ -1292,8 +1163,7 @@ int ui_log_tail_fd(struct ui_log *l, int fd)
     ui_log_feed(l, buf + skip, size - skip);
     free(buf);
     if (!(l->spec.flags & (UI_LOG_FOLLOW_IF_AT_END | UI_LOG_FOLLOW_ALWAYS))) {
-        size_t len = l->count + !!l->used;
-        size_t max = len > l->view_rows ? len - l->view_rows : 0;
+        size_t len = l->count + !!l->used, max = len > l->view_rows ? len - l->view_rows : 0;
         l->top = top < max ? top : max;
     }
     l->spec.flags = flags;
@@ -1304,6 +1174,10 @@ int ui_log_tail_fd(struct ui_log *l, int fd)
     l->mtime_ns = st.st_mtim.tv_nsec;
     l->cached = 1;
     return 1;
+fail:
+    free(buf);
+    errno = err;
+    return -1;
 }
 
 const char *ui_log_line(const struct ui_log *l, size_t index, uint32_t *color)

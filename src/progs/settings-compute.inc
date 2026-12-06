@@ -468,8 +468,8 @@ static int compute_fetch_image_screen(char *out_name, size_t out_size)
             p.footer = _("Type to filter   Up/Down: choose   Enter: download   F5: refresh   Esc: back to distributions");
         }
         p.initial = ctx.level == 1 ? level1_sel : -1;
-        int chosen = -1, r = ui_pick_run(&p, &chosen);
-        if (r == UI_FORM_QUIT) { closing = 1; return 0; }
+        int chosen = -1, r = settings_run_pick(&p, &chosen);
+        if (r == UI_FORM_QUIT) return 0;
         if (r != 1) { if (ctx.level == 2) { ctx.level = 1; continue; } return 0; }
         ctx.msg[0] = '\0';
         int mode;
@@ -782,13 +782,11 @@ static int compute_env_action(int id, int key, int mods, int dir, void *arg)
                 v->name, !strcmp(v->mode, "ro") ? _("read-only") : _("read-write"), v->target);
             return 1;
         }
-        if (act || dir) {
-            v->on = !v->on;
-            if (v->on && v->storage_idx >= 0 && !v->mounted)
-                noticef(_("Volume '%.32s' is not mounted yet — press m to mount it before saving."), v->name);
-            return 1;
-        }
-        return 0;
+        if (!act && !dir) return 0;
+        v->on = !v->on;
+        if (v->on && v->storage_idx >= 0 && !v->mounted)
+            noticef(_("Volume '%.32s' is not mounted yet — press m to mount it before saving."), v->name);
+        return 1;
     }
     int sr = compute_specs_action(c->specs, 2, id, key, mods);
     if (sr || (!act && !dir)) return sr;
@@ -810,7 +808,7 @@ static int compute_env_action(int id, int key, int mods, int dir, void *arg)
     const struct compute_text_field fields[] = {
         [CEF_NAME] = { c->orig ? NULL : c->ename, sizeof c->ename, N_("Container name: "), NULL, 0 },
         [CEF_MEM] = { c->mem_max, sizeof c->mem_max, N_("Memory limit (e.g. 16G, empty = unlimited): "), NULL, 0 },
-        [CEF_CPU] = { c->cpu_max, sizeof c->mem_max, N_("CPU quota (e.g. '800000 100000', empty = unlimited): "), NULL, 0 },
+        [CEF_CPU] = { c->cpu_max, sizeof c->cpu_max, N_("CPU quota (e.g. '800000 100000', empty = unlimited): "), NULL, 0 },
         [CEF_WORKDIR] = { c->workdir, sizeof c->workdir, N_("Working directory for local commands (absolute guest path): "),
                           N_("Working directory must start with '/'."), 1 },
     };
@@ -1203,8 +1201,7 @@ static int compute_mgr_act(int idx, int key, int dir, void *arg)
     const struct compute_mgr_row *mr = &c->rows[idx];
     if (dir) {
         if (mr->kind != CMR_DEFAULT || compute_snap.nenvs < 2) return 0;
-        int i = (c->penv + (dir > 0 ? 1 : compute_snap.nenvs - 1)) % compute_snap.nenvs;
-        compute_set_default(compute_snap.envs[i].name);
+        compute_set_default(compute_snap.envs[(c->penv + (dir > 0 ? 1 : compute_snap.nenvs - 1)) % compute_snap.nenvs].name);
         return 1;
     }
     if (key != '\n') return 0;
@@ -1236,10 +1233,8 @@ static int compute_mgr_act(int idx, int key, int dir, void *arg)
     case CMR_NEW_IMAGE: compute_fetch_image_screen(NULL, 0); load_compute_status(); break;
     case CMR_VM: {
         struct compute_vm_row v = compute_snap.vms[mr->arg];
-        if (!v.running) {
-            char *const argv[] = { LOCACHY_COMPUTE, "vm", "start", v.name, NULL };
-            compute_run_notice(argv, _("Started VM '%.32s'."), _("Start VM failed: %.120s"), v.name, NULL);
-        } else compute_term_run("/usr/bin/sudo " LOCACHY_COMPUTE " shell --kind vm \"$1\"; s=$?; printf '\\nVM shell exited (%d). Enter: back. ' \"$s\"; read -r _; exit $s", v.name, NULL, NULL);
+        if (!v.running) compute_run_notice((char *const[]){ LOCACHY_COMPUTE, "vm", "start", v.name, NULL }, _("Started VM '%.32s'."), _("Start VM failed: %.120s"), v.name, NULL);
+        else compute_term_run("/usr/bin/sudo " LOCACHY_COMPUTE " shell --kind vm \"$1\"; s=$?; printf '\\nVM shell exited (%d). Enter: back. ' \"$s\"; read -r _; exit $s", v.name, NULL, NULL);
         break;
     }
     case CMR_NEW_VM: compute_vm_create_form(); break;
@@ -1340,11 +1335,8 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
             else if (ckey == 'm') { ui_repeat_clear(&c->repeat); compute_mount_storage_action(); load_compute_status(); r = 1; }
             else if (ckey == 'c') { ui_repeat_clear(&c->repeat); compute_view_ssh_config(); r = 1; }
             else if (cur && ckey == 'e' && is_env) { ui_repeat_clear(&c->repeat); struct compute_env_row env = compute_snap.envs[cur->arg]; if (compute_env_known(&env)) compute_env_form(&env); r = 1; }
-            else if (cur && ckey == 'p' && kind == CMR_ENV) {
-                ui_repeat_clear(&c->repeat);
-                compute_set_default(compute_snap.envs[cur->arg].name);
-                r = 1;
-            } else if (cur && ckey == 't' && is_env) {
+            else if (cur && ckey == 'p' && kind == CMR_ENV) { ui_repeat_clear(&c->repeat); compute_set_default(compute_snap.envs[cur->arg].name); r = 1; }
+            else if (cur && ckey == 't' && is_env) {
                 ui_repeat_clear(&c->repeat);
                 if (compute_env_known(&compute_snap.envs[cur->arg])) {
                     base_copy_z(name, sizeof name, compute_snap.envs[cur->arg].name);
@@ -1355,22 +1347,21 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
                 r = 1;
             } else if (cur && ckey == 'a' && kind == CMR_VM) {
                 ui_repeat_clear(&c->repeat); base_copy_z(name, sizeof name, compute_snap.vms[cur->arg].name);
-                char *const argv[] = { LOCACHY_COMPUTE, "vm", "export-app", name, "--display", "gtk", "--freeze", "qmp", "--network", "1", NULL };
-                compute_run_notice(argv, _("Exported VM '%.32s' to Home (see Compute & VMs > Virtual Machines)."), _("Export failed: %.120s"), name, NULL);
+                compute_run_notice((char *const[]){ LOCACHY_COMPUTE, "vm", "export-app", name, "--display", "gtk", "--freeze", "qmp", "--network", "1", NULL },
+                                   _("Exported VM '%.32s' to Home (see Compute & VMs > Virtual Machines)."), _("Export failed: %.120s"), name, NULL);
                 r = 1;
             } else if (cur && ckey == 's' && (is_env || kind == CMR_VM)) {
                 if (kind == CMR_VM) {
                     ui_repeat_clear(&c->repeat); base_copy_z(name, sizeof name, compute_snap.vms[cur->arg].name);
-                    char *const argv[] = { LOCACHY_COMPUTE, "vm", "stop", name, NULL };
-                    compute_run_notice(argv, _("Stopped VM '%.32s'."), _("Stop VM failed: %.120s"), name, NULL);
+                    compute_run_notice((char *const[]){ LOCACHY_COMPUTE, "vm", "stop", name, NULL }, _("Stopped VM '%.32s'."), _("Stop VM failed: %.120s"), name, NULL);
                 } else if (compute_env_known(&compute_snap.envs[cur->arg])) {
                     const struct compute_env_row *e = &compute_snap.envs[cur->arg];
                     base_copy_z(name, sizeof name, e->name);
                     if (e->running == COMPUTE_ENV_RUNNING) {
                         if (ui_confirm_repeat(&c->repeat, CMR_REP_STOP, name, NULL) != 1)
                             noticef(_("Press s again to stop '%.32s' and end all guest sessions and processes."), name);
-                        else { char *const argv[] = { LOCACHY_COMPUTE, "env", "stop", name, NULL }; compute_run_notice(argv, _("Container '%.32s' is stopped."), _("Stop failed: %.120s"), name, NULL); }
-                    } else { ui_repeat_clear(&c->repeat); char *const argv[] = { LOCACHY_COMPUTE, "env", "start", name, NULL }; compute_run_notice(argv, _("Container '%.32s' is running."), _("Start failed: %.120s"), name, NULL); }
+                        else compute_run_notice((char *const[]){ LOCACHY_COMPUTE, "env", "stop", name, NULL }, _("Container '%.32s' is stopped."), _("Stop failed: %.120s"), name, NULL);
+                    } else { ui_repeat_clear(&c->repeat); compute_run_notice((char *const[]){ LOCACHY_COMPUTE, "env", "start", name, NULL }, _("Container '%.32s' is running."), _("Start failed: %.120s"), name, NULL); }
                 }
                 r = 1;
             } else if (cur && ((ckey == 'x' && (is_env || kind == CMR_VM)) || (key == K_DEL && (kind == CMR_ENV || kind == CMR_IMAGE || kind == CMR_VM)))) {
@@ -1383,11 +1374,9 @@ static int compute_mgr_event(struct ui_app *app, enum ui_app_event ev, int index
                     else if (ui_confirm_repeat(&c->repeat, is_reset ? CMR_REP_RESET : CMR_REP_DEL, rid, NULL) != 1)
                         noticef(is_reset ? _("Press x again to reset '%.32s' (discards its writable changes; base image and volumes stay).")
                                          : _("Press Delete again to remove '%.32s'."), name);
-                    else {
-                        char *const argv[] = { LOCACHY_COMPUTE, (char *)what, is_reset ? "reset" : "remove", name, NULL };
-                        compute_run_notice(argv, is_reset ? _("Reset '%.32s'.") : _("Removed '%.32s'."), is_reset ? _("Reset failed: %.120s") : _("Remove failed: %.120s"),
-                                           name, !strcmp(what, "env") ? (is_reset ? _("Stop, then reset") : _("Stop, then remove")) : NULL);
-                    }
+                    else compute_run_notice((char *const[]){ LOCACHY_COMPUTE, (char *)what, is_reset ? "reset" : "remove", name, NULL },
+                                            is_reset ? _("Reset '%.32s'.") : _("Removed '%.32s'."), is_reset ? _("Reset failed: %.120s") : _("Remove failed: %.120s"),
+                                            name, !strcmp(what, "env") ? (is_reset ? _("Stop, then reset") : _("Stop, then remove")) : NULL);
                 }
                 r = 1;
             }

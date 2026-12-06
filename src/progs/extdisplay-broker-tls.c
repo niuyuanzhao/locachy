@@ -59,39 +59,27 @@ int extdisplay_broker_tls_init(void)
     return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 ? 0 : -1;
 }
 
-/* The identity is checked here and only here: OpenSSL itself does not
- * compare it with anything. Anything else gets no key, which fails the
- * handshake. Accepts the ephemeral attempt key (EXTDISPLAY_BROKER_IDENTITY)
- * when set, and any persistent once-forever paired peer identity loaded from
- * /etc/locachy/peers. */
-static int find_peer_psk(const struct extdisplay_broker_key *key, const char *identity, unsigned char *psk)
+/* Returns the matching 128-bit PSK for identity (ephemeral or paired peer), or NULL. */
+static const unsigned char *lookup_psk(const struct extdisplay_broker_key *key, const char *identity)
 {
-    int count = key->peer_count;
-    if (count < 0) return 0;
-    if (count > EXTDISPLAY_BROKER_MAX_PEERS) count = EXTDISPLAY_BROKER_MAX_PEERS;
+    if (!key || !identity) return NULL;
+    if (key->set && strcmp(identity, EXTDISPLAY_BROKER_IDENTITY) == 0) return key->key;
+    int count = key->peer_count < 0 ? 0
+              : key->peer_count > EXTDISPLAY_BROKER_MAX_PEERS ? EXTDISPLAY_BROKER_MAX_PEERS : key->peer_count;
     for (int i = 0; i < count; i++) {
-        if (key->peers[i].identity[0] && strcmp(identity, key->peers[i].identity) == 0) {
-            if (psk) memcpy(psk, key->peers[i].key, EXTDISPLAY_BROKER_KEY_BYTES);
-            return 1;
-        }
+        if (key->peers[i].identity[0] && strcmp(identity, key->peers[i].identity) == 0)
+            return key->peers[i].key;
     }
-    return 0;
+    return NULL;
 }
 
 static unsigned int psk_server(SSL *ssl, const char *identity, unsigned char *psk, unsigned int max)
 {
-    struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
-    if (!key || !identity || max < EXTDISPLAY_BROKER_KEY_BYTES) {
-        return 0;
-    }
-    if (key->set && strcmp(identity, EXTDISPLAY_BROKER_IDENTITY) == 0) {
-        memcpy(psk, key->key, EXTDISPLAY_BROKER_KEY_BYTES);
-        return EXTDISPLAY_BROKER_KEY_BYTES;
-    }
-    if (find_peer_psk(key, identity, psk)) {
-        return EXTDISPLAY_BROKER_KEY_BYTES;
-    }
-    return 0;
+    const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+    const unsigned char *found = max >= EXTDISPLAY_BROKER_KEY_BYTES ? lookup_psk(key, identity) : NULL;
+    if (!found) return 0;
+    memcpy(psk, found, EXTDISPLAY_BROKER_KEY_BYTES);
+    return EXTDISPLAY_BROKER_KEY_BYTES;
 }
 
 /* A ClientHello without ALPN never reaches the select callback below, so
@@ -164,18 +152,12 @@ int extdisplay_broker_tls_verify(SSL *ssl)
     const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
     const unsigned char *alpn = NULL;
     unsigned int length = 0;
-    const char *identity = SSL_get_psk_identity(ssl);
     const struct extdisplay_broker_key *key = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
-    int id_ok = 0;
     SSL_get0_alpn_selected(ssl, &alpn, &length);
-    if (identity && key) {
-        if (key->set && strcmp(identity, EXTDISPLAY_BROKER_IDENTITY) == 0) id_ok = 1;
-        else if (find_peer_psk(key, identity, NULL)) id_ok = 1;
-    }
     if (SSL_version(ssl) != TLS1_2_VERSION || !cipher ||
         SSL_CIPHER_get_protocol_id(cipher) != EXTDISPLAY_BROKER_CIPHER_ID || SSL_session_reused(ssl) ||
         length != strlen(EXTDISPLAY_BROKER_ALPN) || !alpn || memcmp(alpn, EXTDISPLAY_BROKER_ALPN, length) != 0 ||
-        !id_ok) {
+        !lookup_psk(key, SSL_get_psk_identity(ssl))) {
         return -1;
     }
     return 0;
@@ -189,8 +171,7 @@ static int wait_fd(int fd, short events, long long deadline_ms)
         if (deadline_ms >= 0 && left <= 0) return -1;
         int n = poll(&p, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || (p.revents & POLLNVAL)) return -1;
-        return 0;
+        return n > 0 && !(p.revents & POLLNVAL) ? 0 : -1;
     }
 }
 
@@ -201,16 +182,9 @@ int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms)
         ERR_clear_error();
         int r = SSL_accept(ssl);
         if (r == 1) return extdisplay_broker_tls_verify(ssl);
-        switch (SSL_get_error(ssl, r)) {
-        case SSL_ERROR_WANT_READ:
-            if (wait_fd(fd, POLLIN, deadline_ms) < 0) return -1;
-            break;
-        case SSL_ERROR_WANT_WRITE:
-            if (wait_fd(fd, POLLOUT, deadline_ms) < 0) return -1;
-            break;
-        default:
-            return -1;
-        }
+        int e = SSL_get_error(ssl, r);
+        short ev = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
+        if (!ev || wait_fd(fd, ev, deadline_ms) < 0) return -1;
     }
 }
 
@@ -353,18 +327,13 @@ int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail,
         }
         if (up_off == up_len) up_len = up_off = 0;
 
-        if (tls_end && down_len == 0) {
-            if (status == 0) {
-                detail_set(detail, detail_size, "peer-eof");
+        int tls_done = tls_end && down_len == 0;
+        if (tls_done || (plain_end && up_len == 0)) {
+            if (!tls_done || status == 0) {
+                detail_set(detail, detail_size, tls_done ? "peer-eof" : "worker-eof");
                 ERR_clear_error();
-                (void)SSL_shutdown(ssl); /* answer the peer's close_notify */
+                (void)SSL_shutdown(ssl); /* answer or send close_notify, best effort */
             }
-            goto done;
-        }
-        if (plain_end && up_len == 0) {
-            detail_set(detail, detail_size, "worker-eof");
-            ERR_clear_error();
-            (void)SSL_shutdown(ssl); /* close_notify, best effort */
             goto done;
         }
         /* Decrypted plaintext bytes buffered inside OpenSSL never wake poll.

@@ -1403,6 +1403,452 @@ def publish_records(results, record_dir, actual_host_hash, promote=None):
             promote(name, result)
 
 
+def _sealed_deps(plan_path, current, base_path):
+    """Print sealed artifact paths built on the matching pinned repository base."""
+    root = Path(plan_path).parent
+    plan = read_json(plan_path)
+    base = file_hash(base_path)
+    candidates = {}
+    for name in sorted(plan.get("recipes", {})) + sorted(plan.get("aur", {})):
+        optional = name in plan.get("aur", {})
+        if name == current or (optional and not (root / "prepared" / name / "build.json").exists()):
+            continue
+        info = read_build_evidence(root, name, plan, rebound=str(root) == "/run/locachy-update")
+        if info.get("target_base_sha256") != base:
+            if optional:
+                print(f"{name}: not using earlier AUR output from a different repository base", file=sys.stderr)
+                continue
+            raise RuntimeError(f"{name}: candidate was not built on the pinned repository base")
+        for item in [*info.get("extra_artifacts", []), info]:
+            candidates[item["artifact"]] = None
+    for path in candidates:
+        print(path)
+
+
+def _verify_aur_patch(plan_path, name, patch_path):
+    """Verify pinned AUR patch presence/hash against plan.json; print path if pinned."""
+    entry = build_inputs(plan_path, name=name)
+    patch = Path(patch_path)
+    if entry.get("patch_path"):
+        if patch.is_symlink() or not patch.is_file() or file_hash(patch) != entry.get("patch_sha256"):
+            raise TransactionError(f"{name}: pinned AUR patch disappeared or changed; check again")
+        print(patch)
+    elif patch.exists() or patch.is_symlink():
+        raise TransactionError(f"{name}: unpinned AUR patch appeared after Check; check again")
+
+
+def _seal_staging(run_dir, kind, name):
+    """Copy exact requested output(s) from run/out into run/sealed (0600) and print the primary path."""
+    run = Path(run_dir)
+    sealed = run / "sealed"
+    if kind == "local":
+        output = package_outputs([run / "out"], names=[name]).get(name)
+        if not output:
+            raise TransactionError(f"prepared build did not produce {name}")
+        target = sealed / output[0].name
+        shutil.copyfile(output[0], target)
+        target.chmod(0o600)
+        print(target)
+        return
+    built = package_outputs([run / "out"])
+    if name not in built:
+        raise TransactionError(f"locachy-build: prepared AUR build did not produce {name}")
+
+    def provider_names(entry):
+        names = {entry[1]["name"]}
+        for prov in entry[1].get("provides", []):
+            names.add(re.split(r"[<>=]", prov, maxsplit=1)[0])
+        return names
+
+    selected, todo = {}, [name]
+    while todo:
+        cur = todo.pop()
+        if cur in selected:
+            continue
+        selected[cur] = built[cur]
+        for dep in selected[cur][1].get("depend", []):
+            dep_name = re.split(r"[<>=:]", dep, maxsplit=1)[0]
+            for cand, entry in built.items():
+                if cand not in selected and dep_name in provider_names(entry):
+                    todo.append(cand)
+    for _, (path, _) in sorted(selected.items()):
+        target = sealed / path.name
+        shutil.copyfile(path, target)
+        target.chmod(0o600)
+    (sealed / "requested.txt").write_text(selected[name][0].name + "\n", encoding="utf-8")
+    print(sealed / selected[name][0].name)
+
+
+def _stage_validation(plan_dir, run_dir, manifest_path):
+    """Verify sealed artifacts against the common base and stage them in run/sealed."""
+    plan, run, manifest = map(Path, (plan_dir, run_dir, manifest_path))
+    data = read_json(plan / "plan.json")
+    base = file_hash(manifest)
+    builds, sealed_by_name, order = {}, {}, []
+
+    def seal_file(pkg_name, artifact, digest, directory):
+        if artifact.is_symlink() or not artifact.is_file() or artifact.parent.resolve() != directory.resolve():
+            raise RuntimeError(pkg_name + ": artifact outside prepared directory")
+        if pkg_name in sealed_by_name:
+            if sealed_by_name[pkg_name][0] != digest:
+                raise RuntimeError(pkg_name + ": conflicting sealed artifact hashes")
+            return
+        target = run / "sealed" / artifact.name
+        if target.exists():
+            raise RuntimeError("duplicate prepared artifact filename: " + artifact.name)
+        shutil.copyfile(artifact, target)
+        target.chmod(0o600)
+        sealed_by_name[pkg_name] = (digest, artifact.name)
+        order.append(artifact.name)
+
+    for name in sorted(data.get("recipes", {})) + sorted(data.get("aur", {})):
+        item = read_build_evidence(plan, name, data)
+        if item.get("target_base_sha256") != base:
+            raise RuntimeError(name + ": build differs from the common target")
+        seal_file(name, Path(item["artifact"]), item["sha256"], plan / "prepared" / name)
+        builds[name] = item
+    for name in sorted(data.get("aur", {})):
+        directory = plan / "prepared" / name
+        for extra in builds[name].get("extra_artifacts", []):
+            if extra["name"] not in builds:
+                seal_file(extra["name"], Path(extra["artifact"]), extra["sha256"], directory)
+    (run / "sealed/builds.json").write_text(json.dumps(builds, sort_keys=True))
+    (run / "sealed/artifacts.list").write_text("".join("/run/locachy-sealed/" + f + "\n" for f in order))
+
+
+def _verify_regression(plan_dir, expected_sha):
+    """Verify ownership, mode, snapshot hash, and build evidence for --regress-prepared."""
+    directory = Path(plan_dir)
+
+    def protected(path, kind, owners):
+        info = path.lstat()
+        if info.st_uid not in owners or info.st_mode & 0o022 or not kind(info.st_mode):
+            raise TransactionError(f"unprotected regression input: {path}")
+
+    owner = {os.geteuid()}
+    for parent in reversed(directory.parents):
+        protected(parent, stat.S_ISDIR, owner | {0})
+    protected(directory, stat.S_ISDIR, owner)
+    for name in ("plan.json", "pacman.conf"):
+        protected(directory / name, stat.S_ISREG, owner)
+    for name in ("test-source", "sync"):
+        tree = directory / name
+        protected(tree, stat.S_ISDIR, owner)
+        for path in tree.rglob("*"):
+            protected(path, lambda m: stat.S_ISDIR(m) or stat.S_ISREG(m), owner)
+    directory, data = load_snapshot({"directory": str(directory), "sha256": expected_sha}, host_hash())
+    if data.get("test_source", {}).get("snapshot") != str(directory / "test-source"):
+        raise TransactionError("update plan has no pinned test sources in its own directory")
+    prepared = directory / "prepared"
+    protected(prepared, stat.S_ISDIR, owner)
+    for name in prepared_names(data):
+        if not PACKAGE_NAME.fullmatch(name):
+            raise TransactionError(f"invalid package name: {name}")
+        package = prepared / name
+        protected(package, stat.S_ISDIR, owner)
+        protected(package / "build.json", stat.S_ISREG, owner)
+        read_build_evidence(directory, name, data, owner=owner)
+
+
+def _cached_files(cache_dir, root_dir, names):
+    """Print cached package archive paths for names and their unfulfilled AUR deps."""
+    outputs = package_outputs([cache_dir], newest=True)
+    queue, seen = list(names), set()
+    for name in queue:
+        if name in seen:
+            continue
+        seen.add(name)
+        if name not in outputs:
+            raise TransactionError(f"locachy-build: {name} is not built in {cache_dir}")
+        path, info = outputs[name]
+        print(path)
+        for dependency in info.get("depend", []):
+            dep = re.split(r"[<>=]", dependency, maxsplit=1)[0]
+            if not any(subprocess.run([*prefix, "--", dep], stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL).returncode == 0
+                       for prefix in (["chroot", root_dir, "pacman", "-T"], ["pacman", "-Sp"])):
+                queue.append(dep)
+
+
+def _check_coinstall_deps(root):
+    """Verify every recorded dependency in root's local pacman DB (other than initramfs)."""
+    stack = _stack()
+    deps = {dep for desc in glob.glob(os.path.join(root, "var/lib/pacman/local/*/desc"))
+            for line in stack.parse_desc_file(desc).get("DEPENDS", ())
+            if (dep := line.strip()) and re.split(r"[<>=]", dep, maxsplit=1)[0] != "initramfs"}
+    if deps:
+        p = subprocess.run(["chroot", root, "pacman", "-T", *sorted(deps)], capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.stderr.write((p.stdout or "") + (p.stderr or ""))
+            return p.returncode or 1
+    return 0
+
+
+def _aur_elf_info(hp):
+    import struct
+    b = os.path.basename(hp)
+    if b.endswith(".ko") or ".ko." in b or os.path.islink(hp) or not os.path.isfile(hp):
+        return None
+    with open(hp, "rb") as f:
+        hdr = f.read(64)
+        if hdr[:4] != b"\x7fELF":
+            return None
+        ei_class, ei_data = hdr[4:6]
+        end = {1: "<", 2: ">"}.get(ei_data)
+        if end is None:
+            raise ValueError(f"unknown ELF byte order {ei_data}")
+        e_type, e_machine = struct.unpack_from(end + "HH", hdr, 16)
+        if e_type not in (2, 3):
+            return None
+        spec = {1: ("II", 28, 42, 32, 28), 2: ("QQ", 32, 54, 56, 44)}.get(ei_class)
+        if spec is None:
+            raise ValueError(f"unknown ELF class {ei_class}")
+        fmt, off_pos, sz_pos, entry_size, sh_info = spec
+        phoff, shoff = struct.unpack_from(end + fmt, hdr, off_pos)
+        phsize, phnum = struct.unpack_from(end + "HH", hdr, sz_pos)
+        if phnum == 0xffff:
+            f.seek(shoff + sh_info)
+            phnum, = struct.unpack(end + "I", f.read(4))
+        if phnum and (not phoff or phsize != entry_size or phoff + phsize * phnum > os.fstat(f.fileno()).st_size):
+            raise ValueError("invalid ELF program header table")
+        for i in range(phnum):
+            f.seek(phoff + i * phsize)
+            if struct.unpack(end + "I", f.read(4))[0] == 3:
+                return ei_class, e_machine, e_type, True
+    return ei_class, e_machine, e_type, False
+
+
+def _aur_elf_resolve_cmd(base_root, ei_class, e_machine, gp, host_arch=None):
+    root_cmd = lambda *args: list(args) if os.path.realpath(base_root) == "/" else ["chroot", base_root, *args]
+    if host_arch is None:
+        host_arch = os.uname().machine
+    loaders = {"x86_64": {(2, 62): "ld-linux-x86-64.so.2", (1, 3): "ld-linux.so.2"},
+               "aarch64": {(2, 183): "ld-linux-aarch64.so.1"}}
+    if host_arch in loaders:
+        loader = loaders[host_arch].get((ei_class, e_machine))
+        if loader is None:
+            return None
+        loader = "/usr/lib/" + loader
+        if os.path.exists(os.path.join(base_root, loader.lstrip("/"))):
+            return root_cmd(loader, "--list", gp)
+        if ei_class == 1:
+            return None
+    return root_cmd("ldd", gp)
+
+
+def _check_aur_elfs(root, pkg, builds_path):
+    """Verify ELF shared library resolution for a co-installed prepared AUR package."""
+    import struct
+    parse_desc_file = _stack().parse_desc_file
+    root_real, host_root = os.path.realpath(root), os.environ.get("LOCACHY_ELF_CHECK_HOST_ROOT", "/")
+    host_root_real, english, host_arch = os.path.realpath(host_root), dict(os.environ, LC_ALL="C"), os.uname().machine
+    pkg_names = [pkg]
+    if os.path.isfile(builds_path):
+        with open(builds_path, encoding="utf-8") as f:
+            pkg_names.extend(e["name"] for e in json.load(f).get(pkg, {}).get("extra_artifacts", [])
+                             if e.get("name") and e["name"] not in pkg_names)
+    in_root = lambda base_real, path: os.path.commonpath([base_real, os.path.realpath(path)]) == base_real
+    root_cmd = lambda base_root, *args: list(args) if os.path.realpath(base_root) == "/" else ["chroot", base_root, *args]
+
+    trace_re = re.compile(r"(?:\S+\s+=>\s+)?(?:/[^:]*|\S+)\s+\(0x[0-9a-fA-F]+\)")
+    resolved_re = re.compile(r"(\S+)\s+=>\s+/[^:]*\s+\(0x[0-9a-fA-F]+\)")
+    missing_re = re.compile(r"(\S+)\s+=>\s+not found")
+    missing_err_re = re.compile(r".*error while loading shared libraries: ([^:\s]+): cannot open shared object file: No such file or directory")
+    soname_re = re.compile(r"([^\s=<>/]+\.so(?:\.[^\s=<>/]+)?)(?:=([^\s=<>/]+))?")
+
+    def parse_loader(res):
+        details, missing, resolved, only_missing = [], set(), set(), True
+        for line in (res.stdout + "\n" + res.stderr).splitlines():
+            line = line.strip()
+            if not line or line.startswith("ldd: warning: you do not have execution permission for "):
+                continue
+            if trace_re.fullmatch(line):
+                if m := resolved_re.fullmatch(line):
+                    resolved.add(m[1])
+                continue
+            details.append(line)
+            if m := (missing_re.fullmatch(line) or missing_err_re.fullmatch(line)):
+                missing.add(m[1])
+            else:
+                only_missing = False
+        return details, missing, only_missing and bool(missing), resolved
+
+    def run_tool(base_root, *args, label=None):
+        res = subprocess.run(root_cmd(base_root, *args), capture_output=True, text=True, env=english)
+        if res.returncode or res.stderr:
+            raise RuntimeError((f"{label}: " if label else "") + (res.stderr.strip() or f"{args[0]} exited {res.returncode}"))
+        return res.stdout
+
+    def read_dynamic(base_root, gp):
+        out = run_tool(base_root, "readelf", "-d", gp)
+        soname = re.search(r"Library soname: \[([^\n]+)\]", out)
+        return set(re.findall(r"Shared library: \[([^\n]+)\]", out)), (soname[1] if soname else None)
+
+    cached_sonames = lambda br: set(re.findall(r"^\s*(\S+)\s+\([^\n]*\)\s+=>\s+", run_tool(br, "ldconfig", "-p", label=f"cannot read linker cache for {br}"), re.M))
+    avail_sonames = lambda br, p, ns, c: c | {n for n in ns if n == os.path.basename(n) and in_root(br, sib := os.path.join(os.path.dirname(p), n)) and os.path.isfile(sib)}
+    matches_soname = lambda n, sns: n in sns or any(n[:m.end()] in sns for m in re.finditer(r"\.so(?=\.)", n))
+
+    def provided_soname(entry, *, ei_class=None):
+        m = soname_re.fullmatch(entry.strip().removeprefix("lib:"))
+        if not m:
+            return None
+        base, ver = m.groups()
+        if ver and ver.endswith(("-32", "-64")):
+            if ei_class is not None and (1 if ver.endswith("-32") else 2) != ei_class:
+                return None
+            ver = ver[:-3]
+        return f"{base}.{ver}" if ver else base
+
+    def host_elf_state(gp, ei_class, e_machine, host_sonames):
+        host_live = os.path.join(host_root, gp.lstrip("/"))
+        if not in_root(host_root_real, host_live) or _aur_elf_info(host_live) != (ei_class, e_machine, 3, False):
+            return set(), set()
+        cmd = _aur_elf_resolve_cmd(host_root, ei_class, e_machine, gp, host_arch)
+        if cmd is None:
+            raise RuntimeError("no pre-update loader for this ELF class and machine")
+        res = subprocess.run(cmd, capture_output=True, text=True, env=english)
+        details, missing, only_missing, resolved = parse_loader(res)
+        if not only_missing:
+            if res.returncode or details:
+                raise RuntimeError("; ".join(details) or f"loader exited {res.returncode}")
+            return set(), resolved
+        direct, _ = read_dynamic(host_root, gp)
+        return missing | (direct - (avail_sonames(host_root_real, host_live, direct, host_sonames) | resolved)), resolved
+
+    opt_provides = {}
+
+    def optdepend_sonames(optdep_list, ei_class):
+        sonames, pkgs = set(), set()
+        for optdep in optdep_list:
+            dep = re.split(r":\s", optdep.strip(), maxsplit=1)[0]
+            if provided_soname(dep):
+                if sn := provided_soname(dep, ei_class=ei_class):
+                    sonames.add(sn)
+            elif not dep.startswith("lib:") and (n := re.split(r"[:<>=\s]", dep, maxsplit=1)[0]):
+                pkgs.add(n)
+        if not pkgs:
+            return sonames
+        names = tuple(sorted(pkgs))
+        if names not in opt_provides:
+            res = subprocess.run(["chroot", root, "pacman", "-Si", "--", *names], capture_output=True, text=True, env=english)
+            errors = [l for l in res.stderr.splitlines() if l.strip() and not re.fullmatch(r"error: package '[^']+' was not found", l.strip())]
+            if errors or (res.returncode and not res.stderr.strip()):
+                raise RuntimeError("; ".join(errors) or f"pacman -Si exited {res.returncode}")
+            opt_provides[names] = " ".join(re.findall(r"^Provides[^\S\n]*:[ \t]*(.*(?:\n[ \t]+\S[^\n]*)*)", res.stdout, re.M)).split()
+        return sonames | {sn for tok in opt_provides[names] if (sn := provided_soname(tok, ei_class=ei_class))}
+
+    elfs, failures, pkg_needed, metadata_complete = [], [], set(), True
+    for target_pkg in pkg_names:
+        listed = subprocess.run(["chroot", root, "pacman", "-Qlq", target_pkg], capture_output=True, text=True)
+        if listed.returncode != 0:
+            sys.stderr.write(listed.stdout + listed.stderr)
+            return listed.returncode
+        for raw in listed.stdout.splitlines():
+            gp = raw.strip()
+            if not gp.startswith("/") or gp.endswith("/"):
+                continue
+            gp = "/" + os.path.normpath(gp).lstrip("/")
+            hp = os.path.join(root, gp.lstrip("/"))
+            if not in_root(root_real, hp):
+                continue
+            try:
+                info = _aur_elf_info(hp)
+            except (OSError, ValueError, struct.error) as exc:
+                metadata_complete = False
+                failures.append((target_pkg, gp, [f"cannot inspect ELF header: {exc}"]))
+                continue
+            if info is None:
+                continue
+            try:
+                direct, soname = read_dynamic(root, gp)
+            except (OSError, RuntimeError) as exc:
+                metadata_complete = False
+                print(f"{target_pkg}: {gp}: cannot read ELF dependencies: {exc}", file=sys.stderr)
+                direct, soname = set(), None
+            else:
+                pkg_needed.update(direct)
+                if not direct:
+                    continue
+            elfs.append((target_pkg, gp, hp, info, direct, soname))
+
+    installed_needed = host_sonames = target_sonames = None
+    installed_bases, optdeps, attempted, skipped = set(), {}, 0, 0
+    for target_pkg, gp, hp, info, direct, soname in elfs:
+        ei_class, e_machine, e_type, has_interp = info
+        cmd = _aur_elf_resolve_cmd(root, ei_class, e_machine, gp, host_arch)
+        if cmd is None:
+            failures.append((target_pkg, gp, ["no dynamic loader in the target for this ELF class and machine"]))
+            continue
+        attempted += 1
+        res = subprocess.run(cmd, capture_output=True, text=True, env=english)
+        details, missing, only_missing, resolved = parse_loader(res)
+        if not details and not res.returncode:
+            continue
+        names = {os.path.basename(gp), soname} - {None}
+        if metadata_complete and only_missing and not has_interp and e_type == 3 and names.isdisjoint(pkg_needed):
+            if installed_needed is None:
+                installed_needed = set()
+                for entry in os.scandir(os.path.join(root_real, "var/lib/pacman/local")):
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    desc = os.path.join(entry.path, "desc")
+                    fields = parse_desc_file(desc)
+                    if len(fields.get("NAME", ())) != 1 or not fields["NAME"][0]:
+                        raise RuntimeError(f"invalid %NAME% in pacman record {desc}")
+                    inst = fields["NAME"][0]
+                    if inst in pkg_names:
+                        optdeps[inst] = fields.get("OPTDEPENDS", ())
+                    else:
+                        for dep in fields.get("DEPENDS", ()):
+                            base = re.split(r"[<>=]", dep.strip().removeprefix("lib:"), maxsplit=1)[0]
+                            installed_bases.add(base)
+                            installed_needed.add(provided_soname(dep) or base)
+            if not names.isdisjoint(installed_bases) or any(matches_soname(n, installed_needed) for n in names):
+                details.append("required by another installed package")
+            else:
+                if host_sonames is None:
+                    host_sonames, target_sonames = cached_sonames(host_root), cached_sonames(root)
+                avail = avail_sonames(root_real, hp, direct | missing, target_sonames) | resolved
+                missing_all = missing | (direct - avail)
+                prev_missing, prev_resolved, host_err = set(), set(), None
+                try:
+                    prev_missing, prev_resolved = host_elf_state(gp, ei_class, e_machine, host_sonames)
+                except (OSError, RuntimeError, ValueError, struct.error) as exc:
+                    host_err = f"cannot compare pre-update ELF: {exc}"
+                    details.append(host_err)
+                regressed = (host_sonames | prev_resolved) & missing_all
+                if regressed:
+                    details.append(f"pre-update host provided: {', '.join(sorted(regressed))}")
+                elif host_err is None and missing.isdisjoint(avail):
+                    proof = ("already-absent backend" if missing_all <= prev_missing else
+                             "uninstalled optdepend backend" if missing_all <= optdepend_sonames(optdeps.get(target_pkg, ()), ei_class)
+                             else None)
+                    if proof is not None:
+                        skipped += 1
+                        print(f"aur-coinstall-elf-check: {pkg}: skipped optional module {gp} ({proof}: {', '.join(sorted(missing))})")
+                        continue
+                    details.append("not already absent on pre-update host and not provided by optdepends")
+        failures.append((target_pkg, gp, details or [f"dynamic loader exited {res.returncode}"]))
+    print(f"aur-coinstall-elf-check: {pkg}: checked {attempted - skipped} dynamic ELF file(s) across {', '.join(pkg_names)}")
+    if failures:
+        for target_pkg, path, lines in failures:
+            for line in lines:
+                sys.stderr.write(f"{target_pkg}: {path}: {line}\n")
+        return 1
+    return 0
+
+
+def _print_build_inputs(plan_path, fields):
+    inputs = build_inputs(plan_path)
+    for key in fields:
+        values = inputs[key]
+        if values is None:
+            raise ValueError(f"missing build input: {key}")
+        for value in ([values] if isinstance(values, str) else values):
+            print(value)
+        print()
+
+
 def _cli(argv=None):
     parser = argparse.ArgumentParser(prog="locachy_transaction.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1413,9 +1859,37 @@ def _cli(argv=None):
                            func=lambda a: seal_build(a.run, a.plan, a.name, a.kind)),
         "cache-build": dict(args=(("run",), ("cache",), ("record",), ("names", {"nargs": "*"})),
                             func=lambda a: cache_build(a.run, a.cache, a.record, a.names)),
+        "build-batch": dict(args=(("build_tool",), ("plan",), ("digest",), ("workspace",)),
+                            func=lambda a: build_batch(a.build_tool, a.plan, a.digest, a.workspace)),
+        "build-inputs": dict(args=(("plan",), ("fields", {"nargs": "+"})),
+                             func=lambda a: _print_build_inputs(a.plan, a.fields)),
+        "recipe-dir": dict(args=(("plan",), ("name",)),
+                           func=lambda a: print(build_inputs(a.plan, name=a.name)["recipe_dir"])),
+        "sealed-deps": dict(args=(("plan",), ("current",), ("base_manifest",)),
+                            func=lambda a: _sealed_deps(a.plan, a.current, a.base_manifest)),
+        "verify-aur-patch": dict(args=(("plan",), ("name",), ("patch",)),
+                                 func=lambda a: _verify_aur_patch(a.plan, a.name, a.patch)),
+        "seal-staging": dict(args=(("run",), ("kind", {"choices": ("local", "aur")}), ("name",)),
+                             func=lambda a: _seal_staging(a.run, a.kind, a.name)),
+        "stage-validation": dict(args=(("plan",), ("run",), ("manifest",)),
+                                 func=lambda a: _stage_validation(a.plan, a.run, a.manifest)),
+        "verify-regression": dict(args=(("plan",), ("sha256",)),
+                                  func=lambda a: _verify_regression(a.plan, a.sha256)),
+        "cached-files": dict(args=(("cache",), ("root",), ("names", {"nargs": "+"})),
+                             func=lambda a: _cached_files(a.cache, a.root, a.names)),
+        "newest-built": dict(args=(("name",), ("dirs", {"nargs": "+"})),
+                             func=lambda a: (tuple(print(p) for p, _ in package_outputs(a.dirs, newest=True, strict=False, names=[a.name]).values()), 0)[1]),
+        "write-untrusted": dict(args=(("dest",), ("src",), ("quiet", {"nargs": "?", "default": ""})),
+                                func=lambda a: write_untrusted_keys(a.dest, Path(a.src).read_text().splitlines(), quiet=bool(a.quiet))),
+        "check-coinstall-deps": dict(args=(("root",),), func=lambda a: _check_coinstall_deps(a.root)),
+        "check-aur-elfs": dict(args=(("root",), ("pkg",), ("builds_json",)),
+                               func=lambda a: _check_aur_elfs(a.root, a.pkg, a.builds_json)),
     })
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, RuntimeError) as e:
+        sys.exit(f"locachy-build: {e}")
 
 
 if __name__ == "__main__":

@@ -23,18 +23,9 @@ struct view_pdf {
 static char *copy(fz_context *ctx, const char *s) { return fz_strdup(ctx, s ? s : ""); }
 static void argument(fz_context *ctx, const char *s) { fz_throw(ctx, FZ_ERROR_ARGUMENT, "%s", s); }
 static void system_error(fz_context *ctx, const char *s) { fz_throw(ctx, FZ_ERROR_SYSTEM, "%s: %s", s, strerror(errno)); }
-static view_pdf_id object_id(fz_context *ctx, int page, pdf_obj *o)
-{
-    return (view_pdf_id){page, pdf_to_num(ctx, o), pdf_to_gen(ctx, o)};
-}
-static int same_id(fz_context *ctx, pdf_obj *o, view_pdf_id id)
-{
-    return pdf_to_num(ctx, o) == id.object && pdf_to_gen(ctx, o) == id.generation;
-}
-static int valid_rect(fz_rect r)
-{
-    return isfinite(r.x0) && isfinite(r.y0) && isfinite(r.x1) && isfinite(r.y1) && r.x1 > r.x0 && r.y1 > r.y0;
-}
+static view_pdf_id object_id(fz_context *ctx, int page, pdf_obj *o) { return (view_pdf_id){page, pdf_to_num(ctx, o), pdf_to_gen(ctx, o)}; }
+static int same_id(fz_context *ctx, pdf_obj *o, view_pdf_id id) { return pdf_to_num(ctx, o) == id.object && pdf_to_gen(ctx, o) == id.generation; }
+static int valid_rect(fz_rect r) { return isfinite(r.x0) && isfinite(r.y0) && isfinite(r.x1) && isfinite(r.y1) && r.x1 > r.x0 && r.y1 > r.y0; }
 static int position(view_pdf *p) { int steps; return pdf_undoredo_state(p->ctx, p->doc, &steps); }
 static void changed(view_pdf *p, int before)
 {
@@ -63,10 +54,7 @@ view_pdf *view_pdf_attach(fz_context *ctx, fz_document *document)
     fz_catch(ctx) { view_pdf_drop(p); fz_rethrow(ctx); }
     return p;
 }
-void view_pdf_drop(view_pdf *p)
-{
-    if (p) { fz_context *ctx = p->ctx; pdf_drop_document(ctx, p->doc); fz_free(ctx, p); }
-}
+void view_pdf_drop(view_pdf *p) { if (p) { fz_context *ctx = p->ctx; pdf_drop_document(ctx, p->doc); fz_free(ctx, p); } }
 view_pdf_status view_pdf_get_status(view_pdf *p)
 {
     view_pdf_status s = {0};
@@ -94,14 +82,10 @@ static const enum pdf_annot_type annotation_types[VIEW_ANNOT_OTHER] = {
 __attribute__((noinline))
 int view_pdf_annotation_wire(enum pdf_annot_type type)
 {
-    for (int i = 0; i < VIEW_ANNOT_OTHER; i++)
-        if (annotation_types[i] == type) return i;
+    for (int i = 0; i < VIEW_ANNOT_OTHER; i++) if (annotation_types[i] == type) return i;
     return VIEW_ANNOT_OTHER;
 }
-enum pdf_annot_type view_pdf_annotation_mupdf(int wire_type)
-{
-    return (unsigned)wire_type < VIEW_ANNOT_OTHER ? annotation_types[wire_type] : (enum pdf_annot_type)-1;
-}
+enum pdf_annot_type view_pdf_annotation_mupdf(int wire_type) { return (unsigned)wire_type < VIEW_ANNOT_OTHER ? annotation_types[wire_type] : (enum pdf_annot_type)-1; }
 int view_pdf_annotation_supported(enum pdf_annot_type type) { return view_pdf_annotation_wire(type) != VIEW_ANNOT_OTHER; }
 view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, fz_rect rect)
 {
@@ -114,10 +98,7 @@ view_pdf_annotation_spec view_pdf_default_annotation(enum pdf_annot_type type, f
     s.line[0] = fz_make_point(rect.x0, rect.y0); s.line[1] = fz_make_point(rect.x1, rect.y1);
     return s;
 }
-static fz_rect annotation_bounds(fz_context *ctx, pdf_annot *a)
-{
-    return pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a);
-}
+static fz_rect annotation_bounds(fz_context *ctx, pdf_annot *a) { return pdf_annot_has_rect(ctx, a) ? pdf_annot_rect(ctx, a) : pdf_bound_annot(ctx, a); }
 static pdf_annot *find_annot(view_pdf *p, pdf_page *page, view_pdf_id id, int widget)
 {
     fz_context *ctx = p->ctx;
@@ -126,10 +107,7 @@ static pdf_annot *find_annot(view_pdf *p, pdf_page *page, view_pdf_id id, int wi
         if (same_id(ctx, pdf_annot_obj(ctx, a), id)) return a;
     argument(ctx, "annotation/widget no longer exists on this page"); return NULL;
 }
-static void check_point(fz_context *ctx, fz_point pt)
-{
-    if (!isfinite(pt.x) || !isfinite(pt.y)) argument(ctx, "non-finite annotation point");
-}
+static void check_point(fz_context *ctx, fz_point pt) { if (!isfinite(pt.x) || !isfinite(pt.y)) argument(ctx, "non-finite annotation point"); }
 static void validate_spec(fz_context *ctx, unsigned mask, const view_pdf_annotation_spec *s)
 {
     if (!s || mask & ~VIEW_PDF_ALL) argument(ctx, "invalid annotation update");
@@ -311,10 +289,7 @@ void view_pdf_transform_annotation(view_pdf *p, view_pdf_id id, fz_rect target)
     if (!valid_rect(target)) argument(p->ctx, "invalid target rectangle");
     edit_annotation(p, id, "Move/resize annotation", transform_annotation, &target);
 }
-static void delete_annotation(view_pdf *p, pdf_annot *a, void *arg)
-{
-    (void)arg; pdf_delete_annot(p->ctx, pdf_annot_page(p->ctx, a), a);
-}
+static void delete_annotation(view_pdf *p, pdf_annot *a, void *arg) { (void)arg; pdf_delete_annot(p->ctx, pdf_annot_page(p->ctx, a), a); }
 void view_pdf_delete_annotation(view_pdf *p, view_pdf_id id) { edit_annotation(p, id, "Delete annotation", delete_annotation, NULL); }
 void view_pdf_undo(view_pdf *p) { pdf_undo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
 void view_pdf_redo(view_pdf *p) { pdf_redo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
@@ -399,12 +374,17 @@ void view_pdf_drop_signatures(fz_context *ctx, view_pdf_signatures *list)
     }
     fz_free(ctx, list->items); *list = (view_pdf_signatures){0};
 }
-struct sig_walk { view_pdf *p; view_pdf_signatures *list; };
+struct sig_walk { view_pdf *p; view_pdf_signatures *list; int signed_count; };
 static void signature_field(fz_context *ctx, pdf_obj *o, void *arg, pdf_obj **inherited)
 {
     (void)inherited;
     struct sig_walk *w = arg;
-    if (pdf_field_type(ctx, o) != PDF_WIDGET_TYPE_SIGNATURE || pdf_array_len(ctx, pdf_dict_get(ctx, o, PDF_NAME(Kids)))) return;
+    if (pdf_array_len(ctx, pdf_dict_get(ctx, o, PDF_NAME(Kids)))) return;
+    if (!w->list) {
+        if (pdf_signature_is_signed(ctx, w->p->doc, o)) ++w->signed_count;
+        return;
+    }
+    if (pdf_field_type(ctx, o) != PDF_WIDGET_TYPE_SIGNATURE) return;
     int n = w->list->count;
     w->list->items = fz_realloc_array(ctx, w->list->items, n+1, view_pdf_signature);
     view_pdf_signature *s = &w->list->items[n]; memset(s, 0, sizeof(*s)); ++w->list->count;
@@ -423,14 +403,19 @@ static void signature_field(fz_context *ctx, pdf_obj *o, void *arg, pdf_obj **in
         fz_catch(ctx) { s->error = copy(ctx, fz_convert_error(ctx, NULL)); }
     }
 }
+static void walk_fields(view_pdf *p, struct sig_walk *w)
+{
+    pdf_walk_tree(p->ctx, pdf_dict_getp(p->ctx, pdf_trailer(p->ctx, p->doc), "Root/AcroForm/Fields"),
+                  PDF_NAME(Kids), signature_field, NULL, w, NULL, NULL);
+}
 view_pdf_signatures view_pdf_list_signatures(view_pdf *p)
 {
     fz_context *ctx = p->ctx; view_pdf_signatures list = {0};
-    struct sig_walk w = {p, &list};
+    struct sig_walk w = {p, &list, 0};
     pdf_page *page = NULL;
     fz_var(list); fz_var(page);
     fz_try(ctx) {
-        pdf_walk_tree(ctx, pdf_dict_getp(ctx, pdf_trailer(ctx, p->doc), "Root/AcroForm/Fields"), PDF_NAME(Kids), signature_field, NULL, &w, NULL, NULL);
+        walk_fields(p, &w);
         int pages = pdf_count_pages(ctx, p->doc);
         for (int i = 0; i < pages; ++i) {
             page = pdf_load_page(ctx, p->doc, i);
@@ -451,20 +436,7 @@ static int stat_equal(const struct stat *a, const struct stat *b)
         a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
         a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
-struct signed_count { pdf_document *doc; int count; };
-static void count_signed_field(fz_context *ctx, pdf_obj *o, void *arg, pdf_obj **inherited)
-{
-    (void)inherited;
-    struct signed_count *n = arg;
-    if (!pdf_array_len(ctx, pdf_dict_get(ctx, o, PDF_NAME(Kids))) && pdf_signature_is_signed(ctx, n->doc, o)) ++n->count;
-}
-static int signed_fields(view_pdf *p)
-{
-    struct signed_count n = {p->doc, 0};
-    pdf_walk_tree(p->ctx, pdf_dict_getp(p->ctx, pdf_trailer(p->ctx, p->doc), "Root/AcroForm/Fields"),
-                  PDF_NAME(Kids), count_signed_field, NULL, &n, NULL, NULL);
-    return n.count;
-}
+static int signed_fields(view_pdf *p) { struct sig_walk w = {p, NULL, 0}; walk_fields(p, &w); return w.signed_count; }
 void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
 {
     fz_context *ctx = p->ctx;

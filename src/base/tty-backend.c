@@ -221,24 +221,29 @@ static void on_fatal_signal(int sig)
     raise(sig);
 }
 
-static int out_reserve(size_t extra)
+static void *buf_grow(void *ptr, size_t *cap, size_t need, size_t max_cap)
 {
-    if (T.out.len + extra <= T.out.cap) return 0;
-    size_t ncap = T.out.cap ? T.out.cap * 2 : 16384;
-    while (ncap < T.out.len + extra) {
-        if (ncap > (size_t)64 * 1024 * 1024) return -1;
-        ncap *= 2;
+    if (need <= *cap) return ptr;
+    size_t ncap = need;
+    if (max_cap) {
+        ncap = *cap ? *cap * 2 : 16384;
+        while (ncap < need) {
+            if (ncap > max_cap) return NULL;
+            ncap *= 2;
+        }
     }
-    char *p = realloc(T.out.data, ncap);
-    if (!p) return -1;
-    T.out.data = p;
-    T.out.cap = ncap;
-    return 0;
+    void *p = realloc(ptr, ncap);
+    if (!p) return NULL;
+    *cap = ncap;
+    return p;
 }
 
 static void out_append(const void *data, size_t len)
 {
-    if (len == 0 || out_reserve(len) < 0) return;
+    if (len == 0) return;
+    char *p = buf_grow(T.out.data, &T.out.cap, T.out.len + len, 64u * 1024 * 1024);
+    if (!p) return;
+    T.out.data = p;
     memcpy(T.out.data + T.out.len, data, len);
     T.out.len += len;
 }
@@ -256,10 +261,7 @@ static void out_printf(const char *fmt, ...)
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
     va_end(ap);
-    if (n > 0) {
-        size_t len = (size_t)n < sizeof tmp ? (size_t)n : sizeof tmp - 1;
-        out_append(tmp, len);
-    }
+    if (n > 0) out_append(tmp, (size_t)n < sizeof tmp ? (size_t)n : sizeof tmp - 1);
 }
 
 static void out_flush(void)
@@ -272,25 +274,23 @@ static void out_flush(void)
 
 static void out_base64_chunk(const uint8_t *src, size_t len)
 {
-    static const char tbl[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (len == 0) return;
     size_t enc_len = ((len + 2) / 3) * 4;
-    if (out_reserve(enc_len) < 0) return;
+    char *p = buf_grow(T.out.data, &T.out.cap, T.out.len + enc_len, 64u * 1024 * 1024);
+    if (!p) return;
+    T.out.data = p;
     char *dst = T.out.data + T.out.len;
     size_t i = 0;
     for (; i + 2 < len; i += 3) {
         uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | src[i + 2];
-        *dst++ = tbl[(v >> 18) & 63];
-        *dst++ = tbl[(v >> 12) & 63];
-        *dst++ = tbl[(v >> 6) & 63];
-        *dst++ = tbl[v & 63];
+        *dst++ = tbl[(v >> 18) & 63]; *dst++ = tbl[(v >> 12) & 63];
+        *dst++ = tbl[(v >> 6) & 63];  *dst++ = tbl[v & 63];
     }
     if (i < len) {
-        uint32_t v = (uint32_t)src[i] << 16;
-        if (i + 1 < len) v |= (uint32_t)src[i + 1] << 8;
-        *dst++ = tbl[(v >> 18) & 63];
-        *dst++ = tbl[(v >> 12) & 63];
-        *dst++ = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+        uint32_t v = ((uint32_t)src[i] << 16) | (i + 1 < len ? (uint32_t)src[i + 1] << 8 : 0u);
+        *dst++ = tbl[(v >> 18) & 63]; *dst++ = tbl[(v >> 12) & 63];
+        *dst++ = i + 1 < len ? tbl[(v >> 6) & 63] : '=';
         *dst++ = '=';
     }
     T.out.len += enc_len;
@@ -304,68 +304,37 @@ int tty_backend_explicit(void)
     return mode && strcmp(mode, "tty") == 0;
 }
 
-void tty_backend_forbid_auto(void)
-{
-    T.forbid_auto = 1;
-}
+void tty_backend_forbid_auto(void) { T.forbid_auto = 1; }
 
 int tty_backend_wanted(void)
 {
     const char *mode = getenv("LOCACHY_BACKEND");
-    if (mode && *mode) {
-        return strcmp(mode, "tty") == 0;
-    }
-    if (T.forbid_auto) return 0;
-    if (control_fd() >= 0) return 0;
+    if (mode && *mode) return strcmp(mode, "tty") == 0;
+    if (T.forbid_auto || control_fd() >= 0) return 0;
     if (T.custom_fds) return 1;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
-    const char *ssh_tty = getenv("SSH_TTY");
-    const char *ssh_conn = getenv("SSH_CONNECTION");
+    const char *ssh_tty = getenv("SSH_TTY"), *ssh_conn = getenv("SSH_CONNECTION");
     if ((ssh_tty && *ssh_tty) || (ssh_conn && *ssh_conn)) return 1;
     char name[128] = "";
-    if (ttyname_r(STDIN_FILENO, name, sizeof name) == 0 && strncmp(name, "/dev/pts/", 9) == 0) {
-        return 1;
-    }
-    return 0;
+    return ttyname_r(STDIN_FILENO, name, sizeof name) == 0 && strncmp(name, "/dev/pts/", 9) == 0;
 }
 
 int tty_backend_active(void) { return T.active; }
-int tty_backend_pixel_mode(void)
-{
-    return T.active == TTY_MODE_PIXEL_KITTY || T.active == TTY_MODE_PIXEL_SIXEL;
-}
+int tty_backend_pixel_mode(void) { return T.active == TTY_MODE_PIXEL_KITTY || T.active == TTY_MODE_PIXEL_SIXEL; }
 int tty_backend_cell_mode(void) { return T.active == TTY_MODE_CELL; }
 
 void tty_backend_use_fds(int in_fd, int out_fd, int cols, int rows,
                          int xpixel, int ypixel, int force_mode)
 {
-    T.custom_fds = 1;
-    T.in_fd = in_fd;
-    T.out_fd = out_fd;
-    T.custom_cols = cols > 0 ? cols : 80;
-    T.custom_rows = rows > 0 ? rows : 24;
-    T.custom_xpx = xpixel > 0 ? xpixel : 0;
-    T.custom_ypx = ypixel > 0 ? ypixel : 0;
+    T.custom_fds = 1; T.in_fd = in_fd; T.out_fd = out_fd;
+    T.custom_cols = cols > 0 ? cols : 80; T.custom_rows = rows > 0 ? rows : 24;
+    T.custom_xpx = xpixel > 0 ? xpixel : 0; T.custom_ypx = ypixel > 0 ? ypixel : 0;
     T.custom_mode = force_mode;
 }
 
-void tty_backend_reset_fds(void)
-{
-    T.custom_fds = 0;
-    T.custom_mode = 0;
-    T.in_fd = -1;
-    T.out_fd = -1;
-}
+void tty_backend_reset_fds(void) { T.custom_fds = T.custom_mode = 0; T.in_fd = T.out_fd = -1; }
 
 /* --- Terminal mode & geometry --- */
-
-/* 24-bit colour as the environment states it (COLORTERM); otherwise the
- * capability probe asks the terminal itself (decrqss_truecolor). */
-static int detect_truecolor(void)
-{
-    const char *ct = getenv("COLORTERM");
-    return ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"));
-}
 
 /* The probe sets the background to RGB 1;2;3 and asks for the SGR state with
  * DECRQSS, as Neovim does (runtime/lua/vim/_defaults.lua): the terminal has
@@ -377,164 +346,115 @@ static int decrqss_truecolor(const char *s, size_t len)
 {
     static const char *const forms[] = { "48:2:1:2:3", "48:2::1:2:3", "48:2:1:1:2:3", "48;2;1;2;3" };
     if (len < 4 || memcmp(s, "1$r", 3) != 0 || s[len - 1] != 'm') return 0;
-    s += 3;
-    len -= 4;
-    if (len >= 2 && memcmp(s, "0;", 2) == 0) {
-        s += 2;
-        len -= 2;
-    }
-    for (size_t k = 0; k < sizeof forms / sizeof *forms; k++) {
+    s += 3; len -= 4;
+    if (len >= 2 && memcmp(s, "0;", 2) == 0) { s += 2; len -= 2; }
+    for (size_t k = 0; k < sizeof forms / sizeof *forms; k++)
         if (len == strlen(forms[k]) && memcmp(s, forms[k], len) == 0) return 1;
-    }
     return 0;
 }
 
 static void query_winsize(void)
 {
     if (T.custom_fds) {
-        T.term_cols = T.custom_cols;
-        T.term_rows = T.custom_rows;
-        T.px_w = T.custom_xpx;
-        T.px_h = T.custom_ypx;
+        T.term_cols = T.custom_cols; T.term_rows = T.custom_rows;
+        T.px_w = T.custom_xpx; T.px_h = T.custom_ypx;
         return;
     }
-    struct winsize ws;
-    memset(&ws, 0, sizeof ws);
-    if (ioctl(T.out_fd, TIOCGWINSZ, &ws) < 0) {
-        ioctl(T.in_fd, TIOCGWINSZ, &ws);
-    }
+    struct winsize ws = { 0 };
+    if (ioctl(T.out_fd, TIOCGWINSZ, &ws) < 0) ioctl(T.in_fd, TIOCGWINSZ, &ws);
     T.term_cols = ws.ws_col > 0 ? ws.ws_col : 80;
     T.term_rows = ws.ws_row > 0 ? ws.ws_row : 24;
-    if (ws.ws_xpixel > 0 && ws.ws_ypixel > 0) {
-        T.px_w = ws.ws_xpixel;
-        T.px_h = ws.ws_ypixel;
-    }
-}
-
-static int parse_env_mode(void)
-{
-    if (T.custom_fds && T.custom_mode != 0) return T.custom_mode;
-    const char *m = getenv("LOCACHY_TTY_MODE");
-    if (!m || !*m || strcmp(m, "auto") == 0) return TTY_MODE_NONE;
-    if (strcmp(m, "kitty") == 0) return TTY_MODE_PIXEL_KITTY;
-    if (strcmp(m, "sixel") == 0) return TTY_MODE_PIXEL_SIXEL;
-    if (strcmp(m, "cell") == 0) return TTY_MODE_CELL;
-    return TTY_MODE_NONE;
+    if (ws.ws_xpixel > 0 && ws.ws_ypixel > 0) { T.px_w = ws.ws_xpixel; T.px_h = ws.ws_ypixel; }
 }
 
 static void enter_raw_termios(void)
 {
     if (T.custom_fds) return;
     if (!T.have_orig_tio && tcgetattr(T.in_fd, &T.orig_tio) == 0) {
-        T.have_orig_tio = 1;
-        sig_orig_tio = T.orig_tio;
-        sig_have_tio = 1;
+        T.have_orig_tio = 1; sig_orig_tio = T.orig_tio; sig_have_tio = 1;
     }
     if (!T.have_orig_tio) return;
     struct termios raw = T.orig_tio;
     raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     raw.c_oflag &= (tcflag_t)~OPOST;
     raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-    raw.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
-    raw.c_cflag |= CS8;
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 0;
+    raw.c_cflag = (raw.c_cflag & (tcflag_t)~(CSIZE | PARENB)) | CS8;
+    raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
     tcsetattr(T.in_fd, TCSANOW, &raw);
 }
 
 static void restore_cooked_termios(void)
 {
-    if (!T.custom_fds && T.have_orig_tio && T.in_fd >= 0) {
-        tcsetattr(T.in_fd, TCSANOW, &T.orig_tio);
-    }
+    if (!T.custom_fds && T.have_orig_tio && T.in_fd >= 0) tcsetattr(T.in_fd, TCSANOW, &T.orig_tio);
 }
 
 /* Parse a DA1 reply "\x1b[?....c" for Sixel attribute ";4;" / ";4c" / "?4;". */
 static int da1_has_sixel(const char *s, size_t len)
 {
-    size_t i = 0;
-    while (i < len) {
+    for (size_t i = 0; i < len; ) {
         while (i < len && !isdigit((unsigned char)s[i])) i++;
         if (i >= len) break;
         int val = 0;
-        while (i < len && isdigit((unsigned char)s[i])) {
-            val = val * 10 + (s[i++] - '0');
-        }
+        while (i < len && isdigit((unsigned char)s[i])) val = val * 10 + (s[i++] - '0');
         if (val == 4) return 1;
     }
     return 0;
+}
+
+static size_t find_csi_final(const uint8_t *buf, size_t start, size_t len)
+{
+    while (start < len && !(buf[start] >= 0x40 && buf[start] <= 0x7e)) start++;
+    return start;
 }
 
 /* Single round-trip in-band capability probe (terminated by DA1 "\x1b[c").
  * Works across SSH and sudo without relying on TERM_PROGRAM. */
 static void probe_capabilities(int want_mode)
 {
-    T.have_kitty_gfx = 0;
-    T.have_sixel = 0;
-    T.have_kitty_kbd = 0;
-
-    int probe_gfx = (want_mode != TTY_MODE_CELL);
-    out_puts("");
-    if (probe_gfx) {
+    T.have_kitty_gfx = T.have_sixel = T.have_kitty_kbd = 0;
+    if (want_mode != TTY_MODE_CELL) {
         /* Kitty graphics support probe (i=31) */
         out_puts("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
-        if (T.px_w <= 0 || T.px_h <= 0) {
-            /* Query terminal pixel area: reply is CSI 4 ; height ; width t */
-            out_puts("\x1b[14t");
-        }
+        if (T.px_w <= 0 || T.px_h <= 0) out_puts("\x1b[14t"); /* reply: CSI 4 ; height ; width t */
     }
-    if (!T.truecolor) {
-        /* 24-bit colour: set an RGB background, ask for it back (DECRQSS SGR), reset */
-        out_puts("\x1b[0m\x1b[48;2;1;2;3m\x1bP$qm\x1b\\\x1b[0m");
-    }
-    /* Kitty keyboard protocol query + DA1 sentinel */
-    out_puts("\x1b[?u\x1b[c");
+    if (!T.truecolor) out_puts("\x1b[0m\x1b[48;2;1;2;3m\x1bP$qm\x1b\\\x1b[0m"); /* DECRQSS SGR */
+    out_puts("\x1b[?u\x1b[c"); /* Kitty keyboard protocol query + DA1 sentinel */
     out_flush();
 
     uint8_t buf[1024];
     size_t len = 0;
     int got_da1 = 0;
-    int64_t deadline = base_monotonic_ms() + PROBE_TIMEOUT_MS;
-
+    struct base_deadline dl = { .clock = CLOCK_MONOTONIC, .at_ms = base_monotonic_ms() + PROBE_TIMEOUT_MS };
     while (!got_da1 && len < sizeof buf - 1) {
-        int64_t left = deadline - base_monotonic_ms();
+        int left = base_deadline_left_ms(&dl);
         if (left <= 0) break;
         struct pollfd pf = { .fd = T.in_fd, .events = POLLIN };
-        int r = poll(&pf, 1, (int)left);
+        int r = poll(&pf, 1, left);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0 || !(pf.revents & POLLIN)) break;
         ssize_t n = read(T.in_fd, buf + len, sizeof buf - 1 - len);
         if (n <= 0) break;
         len += (size_t)n;
         buf[len] = '\0';
-
-        /* Check if DA1 reply ESC [ ? ... c has arrived. */
         for (size_t i = 0; i + 3 < len; i++) {
             if (buf[i] == 0x1b && buf[i + 1] == '[' && buf[i + 2] == '?') {
-                for (size_t j = i + 3; j < len; j++) {
-                    if (buf[j] >= 0x40 && buf[j] <= 0x7e) {
-                        if (buf[j] == 'c') got_da1 = 1;
-                        break;
-                    }
-                }
+                size_t j = find_csi_final(buf, i + 3, len);
+                if (j < len && buf[j] == 'c') got_da1 = 1;
             }
         }
     }
 
     /* Consume recognized probe replies; keep any user typeahead bytes in T.in_buf. */
-    size_t i = 0;
-    while (i < len) {
+    for (size_t i = 0; i < len; ) {
         if (buf[i] == 0x1b && i + 1 < len && (buf[i + 1] == '_' || buf[i + 1] == 'P')) {
-            /* APC (Kitty graphics) or DCS (DECRQSS) ... ST (ESC \) */
             size_t end = i + 2;
             while (end + 1 < len && !(buf[end] == 0x1b && buf[end + 1] == '\\')) end++;
             if (end + 1 < len) {
                 size_t alen = end - (i + 2);
                 const char *body = (const char *)(buf + i + 2);
                 if (buf[i + 1] == '_') {
-                    if (alen >= 6 && strncmp(body, "Gi=31;", 6) == 0 && strstr(body, "OK") != NULL) {
+                    if (alen >= 6 && strncmp(body, "Gi=31;", 6) == 0 && strstr(body, "OK") != NULL)
                         T.have_kitty_gfx = 1;
-                    }
                 } else if (decrqss_truecolor(body, alen)) {
                     T.truecolor = 1;
                     T.truecolor_by = "DECRQSS";
@@ -544,150 +464,91 @@ static void probe_capabilities(int want_mode)
             }
         }
         if (buf[i] == 0x1b && i + 1 < len && buf[i + 1] == '[') {
-            size_t j = i + 2;
-            while (j < len && !(buf[j] >= 0x40 && buf[j] <= 0x7e)) j++;
+            size_t j = find_csi_final(buf, i + 2, len);
             if (j < len) {
                 char fin = (char)buf[j];
-                if (buf[i + 2] == '?' && fin == 'u') {
-                    T.have_kitty_kbd = 1;
-                    i = j + 1;
-                    continue;
-                }
-                if (buf[i + 2] == '?' && fin == 'c') {
-                    if (da1_has_sixel((const char *)(buf + i + 3), j - (i + 3))) {
-                        T.have_sixel = 1;
-                    }
-                    i = j + 1;
-                    continue;
-                }
-                if (fin == 't') {
+                int handled = 1;
+                if (buf[i + 2] == '?' && fin == 'u') T.have_kitty_kbd = 1;
+                else if (buf[i + 2] == '?' && fin == 'c') T.have_sixel |= da1_has_sixel((const char *)(buf + i + 3), j - (i + 3));
+                else if (fin == 't') {
                     int a = 0, b = 0, c = 0;
-                    if (sscanf((const char *)(buf + i + 2), "%d;%d;%dt", &a, &b, &c) == 3 &&
-                        a == 4 && b > 0 && c > 0) {
-                        T.px_h = b;
-                        T.px_w = c;
+                    if (sscanf((const char *)(buf + i + 2), "%d;%d;%dt", &a, &b, &c) == 3 && a == 4 && b > 0 && c > 0) {
+                        T.px_h = b; T.px_w = c;
                     }
-                    i = j + 1;
-                    continue;
+                } else {
+                    handled = 0;
                 }
+                if (handled) { i = j + 1; continue; }
             }
         }
-        if (T.in_len < IN_BUF_CAP) {
-            T.in_buf[T.in_len++] = buf[i];
-        }
+        if (T.in_len < IN_BUF_CAP) T.in_buf[T.in_len++] = buf[i];
         i++;
     }
-}
-
-static void reset_kitty_strips(void)
-{
-    memset(T.row_gen, 0, sizeof T.row_gen);
-    memset(T.row_has, 0, sizeof T.row_has);
-    T.full_gen = 0;
-    T.full_has = 0;
 }
 
 static int apply_pixel_geometry(void)
 {
     int w = T.px_w, h = T.px_h;
     if (w < 320 || h < 200) return -1;
-    if (w > 8192) w = 8192;
-    if (h > 8192) h = 8192;
-    int rows = T.term_rows > 0 ? T.term_rows : 24;
-    int cols = T.term_cols > 0 ? T.term_cols : 80;
-    int ch = h / rows;
-    int cw = w / cols;
+    w = base_clamp(w, 320, 8192);
+    h = base_clamp(h, 200, 8192);
+    int rows = T.term_rows > 0 ? T.term_rows : 24, cols = T.term_cols > 0 ? T.term_cols : 80;
+    int ch = h / rows, cw = w / cols;
     if (ch >= 8 && cw >= 4 && rows <= MAX_STRIP_ROWS) {
-        T.cell_h_px = ch;
-        T.cell_w_px = cw;
+        T.cell_h_px = ch; T.cell_w_px = cw;
         h = rows * ch; /* exact alignment with terminal rows */
     } else {
-        T.cell_h_px = 0;
-        T.cell_w_px = 0;
+        T.cell_h_px = T.cell_w_px = 0;
     }
     double raw_scale = T.cell_h_px > 0 ? (double)T.cell_h_px / (double)TEXT_H : 1.0;
     double s = floor(raw_scale * 4.0 + 0.5) / 4.0;
-    if (s < 1.0) s = 1.0;
-    if (s > 3.0) s = 3.0;
-    T.canvas_w = w;
-    T.canvas_h = h;
-    T.scale = s;
-    reset_kitty_strips();
-    if (T.active == TTY_MODE_PIXEL_KITTY) {
-        out_puts("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J\x1b[H");
-        out_flush();
-    } else if (T.active == TTY_MODE_PIXEL_SIXEL) {
-        out_puts("\x1b[2J\x1b[H");
-        out_flush();
-    }
-    if (T.on_pixel_resize && T.on_pixel_resize(w, h, s) < 0) return -1;
+    T.scale = s < 1.0 ? 1.0 : s > 3.0 ? 3.0 : s;
+    T.canvas_w = w; T.canvas_h = h;
+    memset(T.row_gen, 0, sizeof T.row_gen);
+    memset(T.row_has, 0, sizeof T.row_has);
+    T.full_gen = T.full_has = 0;
+    if (T.active == TTY_MODE_PIXEL_KITTY) out_puts("\x1b_Ga=d,d=A,q=2\x1b\\");
+    if (tty_backend_pixel_mode()) { out_puts("\x1b[2J\x1b[H"); out_flush(); }
+    if (T.on_pixel_resize && T.on_pixel_resize(w, h, T.scale) < 0) return -1;
     T.shown = 1;
     return 0;
 }
 
 static int apply_cell_geometry(void)
 {
-    int cols = T.term_cols > 1 ? T.term_cols : 80;
-    int rows = T.term_rows > 1 ? T.term_rows : 24;
-    if (cols > 512) cols = 512;
-    if (rows > 256) rows = 256;
+    int cols = base_clamp(T.term_cols > 1 ? T.term_cols : 80, 2, 512);
+    int rows = base_clamp(T.term_rows > 1 ? T.term_rows : 24, 2, 256);
     size_t n = (size_t)cols * (size_t)rows;
-    struct tty_cell *ncur = calloc(n, sizeof *ncur);
-    struct tty_cell *nprev = calloc(n, sizeof *nprev);
-    if (!ncur || !nprev) {
-        free(ncur);
-        free(nprev);
-        return -1;
-    }
-    for (size_t i = 0; i < n; i++) {
-        ncur[i].utf8[0] = ' ';
-        ncur[i].len = 1;
-        ncur[i].fg = 0xD0D0D0u;
-        ncur[i].bg = 0x101820u;
-    }
-    free(T.cur_cells);
-    free(T.prev_cells);
-    T.cur_cells = ncur;
-    T.prev_cells = nprev;
-    T.cell_cols = cols;
-    T.cell_rows = rows;
+    struct tty_cell *ncur = calloc(n, sizeof *ncur), *nprev = calloc(n, sizeof *nprev);
+    if (!ncur || !nprev) { free(ncur); free(nprev); return -1; }
+    for (size_t i = 0; i < n; i++)
+        ncur[i] = (struct tty_cell){ .utf8 = " ", .len = 1, .fg = 0xD0D0D0u, .bg = 0x101820u };
+    free(T.cur_cells); free(T.prev_cells);
+    T.cur_cells = ncur; T.prev_cells = nprev;
+    T.cell_cols = cols; T.cell_rows = rows;
     T.cell_full_repaint = 1;
     if (T.on_cell_resize && T.on_cell_resize(cols, rows) < 0) return -1;
     T.shown = 1;
     return 0;
 }
 
-static void emit_enter_terminal(void)
+static void emit_terminal_mode(int enter)
 {
-    /* Alternate screen, hide cursor, reset SGR, clear */
-    out_puts("\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J\x1b[H");
-    /* Mouse: button click + drag + wheel; SGR pixels (1016) in pixel mode, SGR cells (1006) in cell mode */
-    if (T.active == TTY_MODE_PIXEL_KITTY || T.active == TTY_MODE_PIXEL_SIXEL) {
-        T.mouse_pixel = 1;
-        out_puts("\x1b[?1000h\x1b[?1002h\x1b[?1016h");
+    if (enter) {
+        /* Alternate screen, hide cursor, reset SGR, clear; SGR pixels (1016) or cells (1006). */
+        T.mouse_pixel = tty_backend_pixel_mode();
+        out_puts("\x1b[?1049h\x1b[?25l\x1b[0m\x1b[2J\x1b[H\x1b[?1000h\x1b[?1002h");
+        out_puts(T.mouse_pixel ? "\x1b[?1016h" : "\x1b[?1006h");
+        if (T.have_kitty_kbd) out_puts("\x1b[>1u"); /* disambiguate escape codes */
     } else {
-        T.mouse_pixel = 0;
-        out_puts("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
-    }
-    if (T.have_kitty_kbd) {
-        /* Progressive enhancement flag 1: disambiguate escape codes (Esc, Ctrl/Alt/Shift combos) */
-        out_puts("\x1b[>1u");
+        if (T.active == TTY_MODE_PIXEL_KITTY) out_puts("\x1b_Ga=d,d=A,q=2\x1b\\");
+        if (T.have_kitty_kbd) out_puts("\x1b[<u");
+        out_puts("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l\x1b[0m\x1b[?25h\x1b[?1049l");
     }
     out_flush();
 }
 
-static void emit_leave_terminal(void)
-{
-    if (T.active == TTY_MODE_PIXEL_KITTY) {
-        out_puts("\x1b_Ga=d,d=A,q=2\x1b\\");
-    }
-    if (T.have_kitty_kbd) {
-        out_puts("\x1b[<u");
-    }
-    out_puts("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l"
-             "\x1b[0m\x1b[?25h\x1b[?1049l");
-    out_flush();
-}
+static const int tty_signals[] = { SIGTERM, SIGHUP, SIGQUIT, SIGINT };
 
 int tty_backend_open(int (*resize)(int width, int height, double scale),
                      int (*cell_resize)(int cols, int rows))
@@ -701,45 +562,35 @@ int tty_backend_open(int (*resize)(int width, int height, double scale),
         T.in_fd = STDIN_FILENO;
         T.out_fd = STDOUT_FILENO;
     }
-    T.on_pixel_resize = resize;
-    T.on_cell_resize = cell_resize;
-    T.in_len = 0;
-    T.kq_head = T.kq_len = 0;
-    T.eof = 0;
-    T.esc_since_ms = 0;
-    T.mouse_ev = 0;
-    T.truecolor = detect_truecolor();
+    T.on_pixel_resize = resize; T.on_cell_resize = cell_resize;
+    T.in_len = 0; T.kq_head = T.kq_len = T.eof = T.mouse_ev = 0; T.esc_since_ms = 0;
+    const char *ct = getenv("COLORTERM");
+    T.truecolor = ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"));
     T.truecolor_by = T.truecolor ? "COLORTERM" : "none";
 
     /* Teardown is armed before the terminal changes: the probe below waits for replies. */
     if (!T.custom_fds) {
-        sig_owner_pid = getpid();
-        sig_in_fd = T.in_fd;
-        sig_out_fd = T.out_fd;
-        sig_kitty_gfx = 0;
-        sig_kitty_kbd = 0;
-        sig_alt_screen = 0;
+        sig_owner_pid = getpid(); sig_in_fd = T.in_fd; sig_out_fd = T.out_fd;
+        sig_kitty_gfx = sig_kitty_kbd = sig_alt_screen = 0;
         sig_active = 1;
-
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_handler = on_fatal_signal;
-        sa.sa_flags = 0;
-        sigaction(SIGTERM, &sa, NULL);
-        sigaction(SIGHUP, &sa, NULL);
-        sigaction(SIGQUIT, &sa, NULL);
-        sigaction(SIGINT, &sa, NULL);
-
-        if (!T.atexit_done) {
-            atexit(tty_backend_close);
-            T.atexit_done = 1;
-        }
+        struct sigaction sa = { .sa_handler = on_fatal_signal };
+        for (size_t i = 0; i < sizeof tty_signals / sizeof *tty_signals; i++)
+            sigaction(tty_signals[i], &sa, NULL);
+        if (!T.atexit_done) { atexit(tty_backend_close); T.atexit_done = 1; }
     }
 
     enter_raw_termios();
     query_winsize();
 
-    int want = parse_env_mode();
+    int want = TTY_MODE_NONE;
+    if (T.custom_fds && T.custom_mode != 0) {
+        want = T.custom_mode;
+    } else {
+        const char *m = getenv("LOCACHY_TTY_MODE");
+        if (m && strcmp(m, "kitty") == 0) want = TTY_MODE_PIXEL_KITTY;
+        else if (m && strcmp(m, "sixel") == 0) want = TTY_MODE_PIXEL_SIXEL;
+        else if (m && strcmp(m, "cell") == 0) want = TTY_MODE_CELL;
+    }
     if (T.custom_fds && T.custom_mode != 0) {
         T.have_kitty_gfx = (T.custom_mode == TTY_MODE_PIXEL_KITTY);
         T.have_sixel = (T.custom_mode == TTY_MODE_PIXEL_SIXEL);
@@ -749,62 +600,40 @@ int tty_backend_open(int (*resize)(int width, int height, double scale),
     }
 
     int can_pixel = (T.px_w >= 320 && T.px_h >= 200);
-    if (want == TTY_MODE_PIXEL_KITTY) {
-        if (can_pixel) {
-            T.active = TTY_MODE_PIXEL_KITTY;
-        } else {
-            T.active = TTY_MODE_CELL;
-            say("tty: LOCACHY_TTY_MODE=kitty requested but terminal reported no pixel size; falling back to cell mode");
-        }
-    } else if (want == TTY_MODE_PIXEL_SIXEL) {
-        if (can_pixel) {
-            T.active = TTY_MODE_PIXEL_SIXEL;
-        } else {
-            T.active = TTY_MODE_CELL;
-            say("tty: LOCACHY_TTY_MODE=sixel requested but terminal reported no pixel size; falling back to cell mode");
-        }
+    if (want == TTY_MODE_PIXEL_KITTY || want == TTY_MODE_PIXEL_SIXEL) {
+        T.active = can_pixel ? want : TTY_MODE_CELL;
+        if (!can_pixel)
+            say("tty: LOCACHY_TTY_MODE=%s requested but terminal reported no pixel size; falling back to cell mode",
+                want == TTY_MODE_PIXEL_KITTY ? "kitty" : "sixel");
     } else if (want == TTY_MODE_CELL) {
         T.active = TTY_MODE_CELL;
     } else {
-        if (T.have_kitty_gfx && can_pixel) T.active = TTY_MODE_PIXEL_KITTY;
-        else if (T.have_sixel && can_pixel) T.active = TTY_MODE_PIXEL_SIXEL;
-        else T.active = TTY_MODE_CELL;
+        T.active = (T.have_kitty_gfx && can_pixel) ? TTY_MODE_PIXEL_KITTY :
+                   (T.have_sixel && can_pixel) ? TTY_MODE_PIXEL_SIXEL : TTY_MODE_CELL;
     }
 
     if (!T.custom_fds) {
-        if (winch_pipe[0] < 0 && pipe2(winch_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
+        if (winch_pipe[0] < 0 && pipe2(winch_pipe, O_NONBLOCK | O_CLOEXEC) < 0)
             winch_pipe[0] = winch_pipe[1] = -1;
-        }
         sig_kitty_gfx = (T.active == TTY_MODE_PIXEL_KITTY);
         sig_kitty_kbd = T.have_kitty_kbd;
         sig_alt_screen = 1;
-
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_handler = on_winch;
-        sa.sa_flags = SA_RESTART;
+        struct sigaction sa = { .sa_handler = on_winch, .sa_flags = SA_RESTART };
         sigaction(SIGWINCH, &sa, NULL);
     }
 
-    emit_enter_terminal();
+    emit_terminal_mode(1);
 
     int rc = tty_backend_pixel_mode() ? apply_pixel_geometry() : apply_cell_geometry();
-    if (rc < 0) {
-        if (tty_backend_pixel_mode()) {
-            /* Pixel resize failed (e.g. missing font): fall back cleanly to cell mode */
-            say("tty: pixel canvas setup failed; falling back to cell mode");
-            T.active = TTY_MODE_CELL;
-            sig_kitty_gfx = 0;
-            T.mouse_pixel = 0;
-            out_puts("\x1b[?1016l\x1b[?1006h");
-            out_flush();
-            rc = apply_cell_geometry();
-        }
-        if (rc < 0) {
-            tty_backend_close();
-            return -1;
-        }
+    if (rc < 0 && tty_backend_pixel_mode()) {
+        /* Pixel resize failed (e.g. missing font): fall back cleanly to cell mode */
+        say("tty: pixel canvas setup failed; falling back to cell mode");
+        T.active = TTY_MODE_CELL; sig_kitty_gfx = 0; T.mouse_pixel = 0;
+        out_puts("\x1b[?1016l\x1b[?1006h");
+        out_flush();
+        rc = apply_cell_geometry();
     }
+    if (rc < 0) { tty_backend_close(); return -1; }
 
     const char *mname = T.active == TTY_MODE_PIXEL_KITTY ? "kitty-fb" :
                         T.active == TTY_MODE_PIXEL_SIXEL ? "sixel-fb" : "ansi-cell";
@@ -820,53 +649,37 @@ void tty_backend_close(void)
     /* A forked child that ends without exec (auth.c) must leave its parent's terminal alone. */
     if (sig_owner_pid && getpid() != sig_owner_pid) return;
     sig_active = 0;
-    emit_leave_terminal();
+    emit_terminal_mode(0);
     restore_cooked_termios();
 
     if (!T.custom_fds) {
         signal(SIGWINCH, SIG_DFL);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        if (winch_pipe[0] >= 0) { close(winch_pipe[0]); winch_pipe[0] = -1; }
-        if (winch_pipe[1] >= 0) { close(winch_pipe[1]); winch_pipe[1] = -1; }
+        for (size_t i = 0; i < sizeof tty_signals / sizeof *tty_signals; i++)
+            signal(tty_signals[i], SIG_DFL);
+        for (int i = 0; i < 2; i++) if (winch_pipe[i] >= 0) { close(winch_pipe[i]); winch_pipe[i] = -1; }
     }
 
-    free(T.cur_cells); T.cur_cells = NULL;
-    free(T.prev_cells); T.prev_cells = NULL;
-    free(T.out.data); T.out.data = NULL; T.out.len = T.out.cap = 0;
-    free(T.rgb_buf); T.rgb_buf = NULL; T.rgb_cap = 0;
-    free(T.z_buf); T.z_buf = NULL; T.z_cap = 0;
-    free(T.idx_buf); T.idx_buf = NULL; T.idx_cap = 0;
-    T.active = TTY_MODE_NONE;
-    T.have_orig_tio = 0;
-    T.canvas_w = T.canvas_h = 0;
-    T.px_w = T.px_h = 0;
-    T.cell_w_px = T.cell_h_px = 0;
+    free(T.cur_cells); free(T.prev_cells); free(T.out.data);
+    free(T.rgb_buf); free(T.z_buf); free(T.idx_buf);
+    T.cur_cells = T.prev_cells = NULL;
+    T.out = (struct out_buf){ 0 };
+    T.rgb_buf = T.z_buf = T.idx_buf = NULL;
+    T.rgb_cap = T.z_cap = T.idx_cap = 0;
+    T.active = TTY_MODE_NONE; T.have_orig_tio = 0;
+    T.canvas_w = T.canvas_h = T.px_w = T.px_h = T.cell_w_px = T.cell_h_px = 0;
     T.scale = 1.0;
-    sig_have_tio = 0;
-    sig_alt_screen = 0;
-    sig_owner_pid = 0;
+    sig_have_tio = sig_alt_screen = 0; sig_owner_pid = 0;
 }
 
 /* --- Pixel Framebuffer Flush: Kitty Graphics Protocol --- */
-
-static int ensure_rgb_buf(size_t need)
-{
-    if (need <= T.rgb_cap) return 0;
-    uint8_t *p = realloc(T.rgb_buf, need);
-    if (!p) return -1;
-    T.rgb_buf = p;
-    T.rgb_cap = need;
-    return 0;
-}
 
 static void kitty_send_image(const uint32_t *pixels, int stride, int w, int h,
                              uint32_t img_id, uint32_t old_id)
 {
     size_t rgb_len = (size_t)w * (size_t)h * 3;
-    if (ensure_rgb_buf(rgb_len) < 0) return;
+    uint8_t *rp = buf_grow(T.rgb_buf, &T.rgb_cap, rgb_len, 0);
+    if (!rp) return;
+    T.rgb_buf = rp;
     uint8_t *dst = T.rgb_buf;
     for (int y = 0; y < h; y++) {
         const uint32_t *row = pixels + (size_t)y * (size_t)stride;
@@ -884,17 +697,12 @@ static void kitty_send_image(const uint32_t *pixels, int stride, int w, int h,
 
 #ifdef CONFIG_ZLIB
     uLongf zbound = compressBound((uLong)rgb_len);
-    if (zbound > T.z_cap) {
-        uint8_t *p = realloc(T.z_buf, zbound);
-        if (p) { T.z_buf = p; T.z_cap = zbound; }
-    }
-    if (T.z_buf && T.z_cap >= zbound) {
+    uint8_t *zp = buf_grow(T.z_buf, &T.z_cap, zbound, 0);
+    if (zp) {
+        T.z_buf = zp;
         uLongf zlen = (uLongf)T.z_cap;
-        if (compress2(T.z_buf, &zlen, T.rgb_buf, (uLong)rgb_len, Z_BEST_SPEED) == Z_OK &&
-            zlen < rgb_len) {
-            payload = T.z_buf;
-            payload_len = (size_t)zlen;
-            compressed = 1;
+        if (compress2(T.z_buf, &zlen, T.rgb_buf, (uLong)rgb_len, Z_BEST_SPEED) == Z_OK && zlen < rgb_len) {
+            payload = T.z_buf; payload_len = (size_t)zlen; compressed = 1;
         }
     }
 #endif
@@ -966,32 +774,11 @@ static int flush_kitty(const uint32_t *pixels, int w, int h, int x0, int y0, int
 
 static uint8_t rgb_to_sixel_fallback(uint32_t rgb)
 {
-    int r = (int)((rgb >> 16) & 0xFFu);
-    int g = (int)((rgb >> 8) & 0xFFu);
-    int b = (int)(rgb & 0xFFu);
+    int r = (int)((rgb >> 16) & 0xFFu), g = (int)((rgb >> 8) & 0xFFu), b = (int)(rgb & 0xFFu);
     int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
     int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    if (hi - lo < 12) {
-        int grey = (r * 77 + g * 150 + b * 29) >> 8;
-        return (uint8_t)(216 + (grey * 31 + 127) / 255);
-    }
-    int ri = (r * 5 + 127) / 255;
-    int gi = (g * 5 + 127) / 255;
-    int bi = (b * 5 + 127) / 255;
-    return (uint8_t)(ri * 36 + gi * 6 + bi);
-}
-
-static uint32_t sixel_fallback_rgb(uint8_t idx)
-{
-    if (idx >= 216) {
-        int g = ((idx - 216) * 255 + 15) / 31;
-        return ((uint32_t)g << 16) | ((uint32_t)g << 8) | (uint32_t)g;
-    }
-    int ri = idx / 36, gi = (idx / 6) % 6, bi = idx % 6;
-    uint32_t r = (uint32_t)(ri * 255 / 5);
-    uint32_t g = (uint32_t)(gi * 255 / 5);
-    uint32_t b = (uint32_t)(bi * 255 / 5);
-    return (r << 16) | (g << 8) | b;
+    if (hi - lo < 12) return (uint8_t)(216 + (((r * 77 + g * 150 + b * 29) >> 8) * 31 + 127) / 255);
+    return (uint8_t)(((r * 5 + 127) / 255) * 36 + ((g * 5 + 127) / 255) * 6 + (b * 5 + 127) / 255);
 }
 
 static void sixel_emit_run(char ch, int count)
@@ -1000,8 +787,7 @@ static void sixel_emit_run(char ch, int count)
     if (count >= 4) {
         out_printf("!%d%c", count, ch);
     } else {
-        char tmp[4];
-        for (int i = 0; i < count; i++) tmp[i] = ch;
+        char tmp[4] = { ch, ch, ch, ch };
         out_append(tmp, (size_t)count);
     }
 }
@@ -1031,12 +817,9 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
 
     int bh = by1 - by0;
     size_t npix = (size_t)w * (size_t)bh;
-    if (npix > T.idx_cap) {
-        uint8_t *p = realloc(T.idx_buf, npix);
-        if (!p) return -1;
-        T.idx_buf = p;
-        T.idx_cap = npix;
-    }
+    uint8_t *ip = buf_grow(T.idx_buf, &T.idx_cap, npix, 0);
+    if (!ip) return -1;
+    T.idx_buf = ip;
 
     /* Try lossless palette first (up to 256 unique colors — typical TUIs use < 64). */
     uint32_t hkeys[512];
@@ -1074,7 +857,15 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
     memset(used_any, 0, sizeof used_any);
     if (overflow) {
         ncolors = 248;
-        for (int i = 0; i < ncolors; i++) pal[i] = sixel_fallback_rgb((uint8_t)i);
+        for (int i = 0; i < ncolors; i++) {
+            if (i >= 216) {
+                uint32_t g = (uint32_t)(((i - 216) * 255 + 15) / 31);
+                pal[i] = (g << 16) | (g << 8) | g;
+            } else {
+                pal[i] = ((uint32_t)((i / 36) * 255 / 5) << 16) |
+                         ((uint32_t)(((i / 6) % 6) * 255 / 5) << 8) | (uint32_t)((i % 6) * 255 / 5);
+            }
+        }
         for (int y = 0; y < bh; y++) {
             const uint32_t *row = pixels + (size_t)(by0 + y) * (size_t)w;
             uint8_t *irow = T.idx_buf + (size_t)y * (size_t)w;
@@ -1085,7 +876,7 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
             }
         }
     } else {
-        for (int i = 0; i < ncolors; i++) used_any[i] = 1;
+        memset(used_any, 1, (size_t)ncolors);
     }
 
     out_puts("\x1b[?2026h");
@@ -1178,19 +969,19 @@ static uint8_t rgb_to_xterm256(uint32_t rgb)
     return best;
 }
 
+static void cell_set_blank(struct tty_cell *c, int keep_color, uint32_t fg, uint32_t bg)
+{
+    c->utf8[0] = ' '; c->utf8[1] = '\0';
+    c->len = 1; c->wide = 0; c->cont = 0;
+    if (!keep_color) { c->fg = fg; c->bg = bg; }
+}
+
 static void cell_clear_orphan(int col, int row)
 {
     if (!T.cur_cells || row < 0 || row >= T.cell_rows || col < 0 || col >= T.cell_cols) return;
     struct tty_cell *c = &T.cur_cells[(size_t)row * (size_t)T.cell_cols + (size_t)col];
-    if (c->cont && col > 0) {
-        struct tty_cell *left = c - 1;
-        left->utf8[0] = ' '; left->utf8[1] = '\0';
-        left->len = 1; left->wide = 0; left->cont = 0;
-    } else if (c->wide && col + 1 < T.cell_cols) {
-        struct tty_cell *right = c + 1;
-        right->utf8[0] = ' '; right->utf8[1] = '\0';
-        right->len = 1; right->wide = 0; right->cont = 0;
-    }
+    if (c->cont && col > 0) cell_set_blank(c - 1, 1, 0, 0);
+    else if (c->wide && col + 1 < T.cell_cols) cell_set_blank(c + 1, 1, 0, 0);
 }
 
 void tty_cell_fill(int col, int row, int ncols, int nrows, uint32_t rgb)
@@ -1206,25 +997,15 @@ void tty_cell_fill(int col, int row, int ncols, int nrows, uint32_t rgb)
         cell_clear_orphan(col, r);
         cell_clear_orphan(col + ncols - 1, r);
         struct tty_cell *line = T.cur_cells + (size_t)r * (size_t)T.cell_cols;
-        for (int x = col; x < col + ncols; x++) {
-            line[x].utf8[0] = ' ';
-            line[x].utf8[1] = '\0';
-            line[x].len = 1;
-            line[x].wide = 0;
-            line[x].cont = 0;
-            line[x].fg = c;
-            line[x].bg = c;
-        }
+        for (int x = col; x < col + ncols; x++) cell_set_blank(&line[x], 0, c, c);
     }
 }
 
 void tty_cell_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 {
     if (!T.cur_cells || !s || row < 0 || row >= T.cell_rows) return;
-    uint32_t fg_rgb = fg & 0xFFFFFFu;
-    uint32_t bg_rgb = bg & 0xFFFFFFu;
-    const uint8_t *p = (const uint8_t *)s;
-    const uint8_t *end = p + strlen(s);
+    uint32_t fg_rgb = fg & 0xFFFFFFu, bg_rgb = bg & 0xFFFFFFu;
+    const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
     struct tty_cell *line = T.cur_cells + (size_t)row * (size_t)T.cell_cols;
 
     while (p < end && col < T.cell_cols) {
@@ -1238,37 +1019,17 @@ void tty_cell_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
         char src[4];
         size_t n = (size_t)base_utf8_encode(cp, src);
         int wide = base_unicode_is_wide(cp);
-        if (col < 0) {
-            col += wide ? 2 : 1;
-            continue;
-        }
+        if (col < 0) { col += wide ? 2 : 1; continue; }
+        cell_clear_orphan(col, row);
         if (wide && col + 1 >= T.cell_cols) {
-            cell_clear_orphan(col, row);
-            line[col].utf8[0] = ' ';
-            line[col].utf8[1] = '\0';
-            line[col].len = 1;
-            line[col].wide = 0;
-            line[col].cont = 0;
-            line[col].fg = fg_rgb;
-            line[col].bg = bg_rgb;
+            cell_set_blank(&line[col], 0, fg_rgb, bg_rgb);
             break;
         }
-        cell_clear_orphan(col, row);
         if (wide) cell_clear_orphan(col + 1, row);
+        line[col] = (struct tty_cell){ .len = (uint8_t)n, .wide = (uint8_t)wide, .fg = fg_rgb, .bg = bg_rgb };
         memcpy(line[col].utf8, src, n);
-        line[col].utf8[n] = '\0';
-        line[col].len = (uint8_t)n;
-        line[col].wide = (uint8_t)wide;
-        line[col].cont = 0;
-        line[col].fg = fg_rgb;
-        line[col].bg = bg_rgb;
         if (wide) {
-            line[col + 1].utf8[0] = '\0';
-            line[col + 1].len = 0;
-            line[col + 1].wide = 0;
-            line[col + 1].cont = 1;
-            line[col + 1].fg = fg_rgb;
-            line[col + 1].bg = bg_rgb;
+            line[col + 1] = (struct tty_cell){ .cont = 1, .fg = fg_rgb, .bg = bg_rgb };
             col += 2;
         } else {
             col += 1;
@@ -1293,81 +1054,53 @@ void tty_cell_bar(const char *title, const char *ime)
     time_t now = time(NULL);
     struct tm tm;
     if (localtime_r(&now, &tm)) {
-        if (ime && *ime) {
-            snprintf(right, sizeof right, "[%s] %02d:%02d", ime, tm.tm_hour, tm.tm_min);
-        } else {
-            snprintf(right, sizeof right, "%02d:%02d", tm.tm_hour, tm.tm_min);
-        }
+        if (ime && *ime) snprintf(right, sizeof right, "[%s] %02d:%02d", ime, tm.tm_hour, tm.tm_min);
+        else snprintf(right, sizeof right, "%02d:%02d", tm.tm_hour, tm.tm_min);
     }
     int rlen = (int)strlen(right);
-    if (rlen > 0 && T.cell_cols - rlen - 1 > 16) {
-        tty_cell_text(T.cell_cols - rlen - 1, 0, right, fg, bg);
-    }
+    if (rlen > 0 && T.cell_cols - rlen - 1 > 16) tty_cell_text(T.cell_cols - rlen - 1, 0, right, fg, bg);
 }
 
 static int cell_equal(const struct tty_cell *a, const struct tty_cell *b)
 {
     return a->len == b->len && a->wide == b->wide && a->cont == b->cont &&
-           a->fg == b->fg && a->bg == b->bg &&
-           memcmp(a->utf8, b->utf8, a->len) == 0;
+           a->fg == b->fg && a->bg == b->bg && memcmp(a->utf8, b->utf8, a->len) == 0;
+}
+
+static void emit_sgr_color(int code, uint32_t rgb, uint32_t *cur)
+{
+    if (rgb == *cur) return;
+    *cur = rgb;
+    if (T.truecolor) out_printf("\x1b[%d;2;%u;%u;%um", code, (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+    else out_printf("\x1b[%d;5;%um", code, (unsigned)rgb_to_xterm256(rgb));
 }
 
 void tty_cell_flush(void)
 {
     if (!T.cur_cells || !T.prev_cells) return;
-    int cols = T.cell_cols, rows = T.cell_rows;
-    int full = T.cell_full_repaint;
+    int cols = T.cell_cols, rows = T.cell_rows, full = T.cell_full_repaint;
     uint32_t cur_fg = 0xFFFFFFFFu, cur_bg = 0xFFFFFFFFu;
-    int cur_r = -1, cur_c = -1;
-    int any = 0;
+    int cur_r = -1, cur_c = -1, any = 0;
 
     for (int r = 0; r < rows; r++) {
         const struct tty_cell *crow = T.cur_cells + (size_t)r * (size_t)cols;
         struct tty_cell *prow = T.prev_cells + (size_t)r * (size_t)cols;
         for (int c = 0; c < cols; c++) {
             if (crow[c].cont) continue;
-            int dirty = full || !cell_equal(&crow[c], &prow[c]);
-            if (!dirty && crow[c].wide && c + 1 < cols && !cell_equal(&crow[c + 1], &prow[c + 1])) {
-                dirty = 1;
-            }
+            int dirty = full || !cell_equal(&crow[c], &prow[c]) ||
+                        (crow[c].wide && c + 1 < cols && !cell_equal(&crow[c + 1], &prow[c + 1]));
             if (!dirty) continue;
-            if (!any) {
-                out_puts("\x1b[?2026h");
-                any = 1;
-            }
-            if (cur_r != r || cur_c != c) {
-                out_printf("\x1b[%d;%dH", r + 1, c + 1);
-                cur_r = r;
-                cur_c = c;
-            }
-            if (crow[c].fg != cur_fg) {
-                cur_fg = crow[c].fg;
-                if (T.truecolor) {
-                    out_printf("\x1b[38;2;%u;%u;%um",
-                               (cur_fg >> 16) & 0xFFu, (cur_fg >> 8) & 0xFFu, cur_fg & 0xFFu);
-                } else {
-                    out_printf("\x1b[38;5;%um", (unsigned)rgb_to_xterm256(cur_fg));
-                }
-            }
-            if (crow[c].bg != cur_bg) {
-                cur_bg = crow[c].bg;
-                if (T.truecolor) {
-                    out_printf("\x1b[48;2;%u;%u;%um",
-                               (cur_bg >> 16) & 0xFFu, (cur_bg >> 8) & 0xFFu, cur_bg & 0xFFu);
-                } else {
-                    out_printf("\x1b[48;5;%um", (unsigned)rgb_to_xterm256(cur_bg));
-                }
-            }
+            if (!any) { out_puts("\x1b[?2026h"); any = 1; }
+            if (cur_r != r || cur_c != c) { out_printf("\x1b[%d;%dH", r + 1, c + 1); cur_r = r; cur_c = c; }
+            emit_sgr_color(38, crow[c].fg, &cur_fg);
+            emit_sgr_color(48, crow[c].bg, &cur_bg);
             out_append(crow[c].utf8, crow[c].len);
             cur_c += crow[c].wide ? 2 : 1;
             prow[c] = crow[c];
             if (crow[c].wide && c + 1 < cols) prow[c + 1] = crow[c + 1];
         }
     }
-    if (any) {
-        out_puts("\x1b[?2026l");
-        out_flush();
-    }
+    if (any) { out_puts("\x1b[?2026l"); out_flush(); }
     T.cell_full_repaint = 0;
 }
 
@@ -1376,30 +1109,18 @@ void tty_cell_flush(void)
 static void kq_push(int key, int mods, const char *text)
 {
     if (key == 0) return;
-    if (T.kq_len == KEY_QUEUE_CAP) {
-        T.kq_head = (T.kq_head + 1) % KEY_QUEUE_CAP;
-        T.kq_len--;
-    }
+    if (T.kq_len == KEY_QUEUE_CAP) { T.kq_head = (T.kq_head + 1) % KEY_QUEUE_CAP; T.kq_len--; }
     struct tty_key_ev *ev = &T.kq[(T.kq_head + T.kq_len++) % KEY_QUEUE_CAP];
-    ev->key = key;
-    ev->mods = mods;
-    if (text && text[0]) {
-        snprintf(ev->text, sizeof ev->text, "%s", text);
-    } else {
-        ev->text[0] = '\0';
-    }
+    ev->key = key; ev->mods = mods;
+    base_copy_z(ev->text, sizeof ev->text, text);
 }
 
 static int decode_xterm_mods(int mod_param)
 {
     if (mod_param <= 1) return 0;
     int m = mod_param - 1;
-    int out = 0;
-    if (m & 1) out |= KEYS_SHIFT;
-    if (m & 2) out |= KEYS_ALT;
-    if (m & 4) out |= KEYS_CTRL;
-    if (m & 8) out |= KEYS_META;
-    return out;
+    return ((m & 1) ? KEYS_SHIFT : 0) | ((m & 2) ? KEYS_ALT : 0) |
+           ((m & 4) ? KEYS_CTRL : 0)  | ((m & 8) ? KEYS_META : 0);
 }
 
 static void handle_sgr_mouse(const char *params, size_t plen, char fin)
@@ -1410,31 +1131,19 @@ static void handle_sgr_mouse(const char *params, size_t plen, char fin)
     memcpy(tmp, params, plen);
     tmp[plen] = '\0';
     if (sscanf(tmp, "%d;%d;%d", &b, &x, &y) != 3) return;
-    int px = x > 0 ? x - 1 : 0;
-    int py = y > 0 ? y - 1 : 0;
-    pointer_window_motion(px, py);
+    pointer_window_motion(x > 0 ? x - 1 : 0, y > 0 ? y - 1 : 0);
     T.mouse_ev = 1;
 
-    int pressed = (fin == 'M');
-    int motion = (b & 32) != 0;
-    int wheel = (b & 64) != 0;
-    int low = b & 3;
-
-    if (wheel) {
+    int pressed = (fin == 'M'), low = b & 3;
+    if (b & 64) {
         if (!pressed) return;
-        if (low == 0) pointer_window_scroll(SCROLL_WHEEL, -1.0, 0.0, 1);
-        else if (low == 1) pointer_window_scroll(SCROLL_WHEEL, 1.0, 0.0, 1);
-        else if (low == 2) pointer_window_scroll(SCROLL_WHEEL, 0.0, -1.0, 2);
-        else if (low == 3) pointer_window_scroll(SCROLL_WHEEL, 0.0, 1.0, 2);
-        T.mouse_ev = 1;
+        double delta = (low & 1) ? 1.0 : -1.0;
+        pointer_window_scroll(SCROLL_WHEEL, low < 2 ? delta : 0.0, low >= 2 ? delta : 0.0, low < 2 ? 1 : 2);
         return;
     }
-    if (motion) return;
-
-    int code = low == 0 ? BTN_LEFT : low == 1 ? BTN_MIDDLE : low == 2 ? BTN_RIGHT : 0;
-    if (!code) return;
-    pointer_window_button(code, pressed);
-    T.mouse_ev = 1;
+    if (b & 32) return;
+    static const int btns[4] = { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, 0 };
+    if (btns[low]) pointer_window_button(btns[low], pressed);
 }
 
 /* A key code point a terminal reports (CSI u, modifyOtherKeys) as the X11
@@ -1641,8 +1350,7 @@ static void parse_input(int flush_esc)
             T.esc_since_ms = 0;
             uint8_t b1 = T.in_buf[pos + 1];
             if (b1 == '[') {
-                size_t j = pos + 2;
-                while (j < T.in_len && !(T.in_buf[j] >= 0x40 && T.in_buf[j] <= 0x7e)) j++;
+                size_t j = find_csi_final(T.in_buf, pos + 2, T.in_len);
                 if (j >= T.in_len) {
                     if (T.in_len - pos > 64) { pos += 2; continue; }
                     break; /* wait for rest of CSI */
@@ -1814,17 +1522,14 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
                     parse_input(0);
                     if (T.kq_len > 0 || T.mouse_ev || T.shown) tty_event = 1;
                 } else if (n == 0) {
-                    if (T.in_len > 0) parse_input(1);
-                    T.eof = 1;
-                    if (T.kq_len > 0 || T.mouse_ev) return 1;
-                    return -1;
+                    goto eof;
                 }
             }
         } else if (in_rev & (POLLHUP | POLLERR | POLLNVAL)) {
+        eof:
             if (T.in_len > 0) parse_input(1);
             T.eof = 1;
-            if (T.kq_len > 0 || T.mouse_ev) return 1;
-            return -1;
+            return (T.kq_len > 0 || T.mouse_ev) ? 1 : -1;
         }
 
         if (T.shown || T.kq_len > 0 || tty_event) return 1;
@@ -1833,12 +1538,7 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
     }
 }
 
-int tty_backend_shown(void)
-{
-    int s = T.shown;
-    T.shown = 0;
-    return s;
-}
+int tty_backend_shown(void) { int s = T.shown; T.shown = 0; return s; }
 
 int tty_backend_next_key(void)
 {
@@ -1866,7 +1566,10 @@ int tty_backend_clipboard_set(const char *text, size_t len)
         for (int k = 0; k < 3 && len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80; k++) len--;
         cut = 1;
     }
-    if (out_reserve(sizeof "\x1b]52;c;\x07" + (len + 2) / 3 * 4) < 0) return -1;
+    char *p = buf_grow(T.out.data, &T.out.cap,
+                       T.out.len + sizeof "\x1b]52;c;\x07" + (len + 2) / 3 * 4, 64u * 1024 * 1024);
+    if (!p) return -1;
+    T.out.data = p;
     out_puts("\x1b]52;c;");
     out_base64_chunk((const uint8_t *)text, len);
     out_puts("\x07");
@@ -1881,12 +1584,10 @@ int tty_backend_run(char *const argv[])
     if (!T.active || !argv || !argv[0]) return -1;
 
     sig_active = 0;
-    emit_leave_terminal();
+    emit_terminal_mode(0);
     restore_cooked_termios();
 
-    struct sigaction old_winch, old_int, old_quit, ign;
-    memset(&ign, 0, sizeof ign);
-    ign.sa_handler = SIG_IGN;
+    struct sigaction old_winch, old_int, old_quit, ign = { .sa_handler = SIG_IGN };
     /* Ctrl+\ belongs to the subcommand; this program keeps waiting and repaints. */
     sigaction(SIGQUIT, &ign, &old_quit);
     if (!T.custom_fds) {
@@ -1894,25 +1595,12 @@ int tty_backend_run(char *const argv[])
         sigaction(SIGWINCH, &ign, &old_winch);
     }
 
+    int result = -1;
     pid_t pid = fork();
-    if (pid < 0) {
-        sigaction(SIGQUIT, &old_quit, NULL);
-        if (!T.custom_fds) {
-            sigaction(SIGINT, &old_int, NULL);
-            sigaction(SIGWINCH, &old_winch, NULL);
-        }
-        enter_raw_termios();
-        emit_enter_terminal();
-        if (!T.custom_fds) sig_active = 1;
-        return -1;
-    }
     if (pid == 0) {
-        signal(SIGINT, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        signal(SIGWINCH, SIG_DFL);
-        signal(SIGPIPE, SIG_DFL);
+        signal(SIGWINCH, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+        for (size_t i = 0; i < sizeof tty_signals / sizeof *tty_signals; i++)
+            signal(tty_signals[i], SIG_DFL);
         if (T.custom_fds) {
             if (T.in_fd != STDIN_FILENO) dup2(T.in_fd, STDIN_FILENO);
             if (T.out_fd != STDOUT_FILENO) dup2(T.out_fd, STDOUT_FILENO);
@@ -1920,16 +1608,14 @@ int tty_backend_run(char *const argv[])
         execvp(argv[0], argv);
         _exit(127);
     }
-
-    int status = 0, result = -1;
-    for (;;) {
-        pid_t r = waitpid(pid, &status, 0);
-        if (r == pid) {
-            result = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (pid > 0) {
+        int status = 0;
+        for (;;) {
+            pid_t r = waitpid(pid, &status, 0);
+            if (r == pid) { result = WIFEXITED(status) ? WEXITSTATUS(status) : -1; break; }
+            if (r < 0 && errno == EINTR) continue;
             break;
         }
-        if (r < 0 && errno == EINTR) continue;
-        break;
     }
 
     if (!T.custom_fds) {
@@ -1937,18 +1623,14 @@ int tty_backend_run(char *const argv[])
         sigaction(SIGWINCH, &old_winch, NULL);
     }
     sigaction(SIGQUIT, &old_quit, NULL);
-
     enter_raw_termios();
-    emit_enter_terminal();
+    emit_terminal_mode(1);
     if (!T.custom_fds) sig_active = 1;
-    T.in_len = 0;
-    T.esc_since_ms = 0;
+    if (pid < 0) return -1;
+    T.in_len = 0; T.esc_since_ms = 0;
     query_winsize();
-    if (tty_backend_pixel_mode()) {
-        apply_pixel_geometry();
-    } else {
-        apply_cell_geometry();
-    }
+    if (tty_backend_pixel_mode()) apply_pixel_geometry();
+    else apply_cell_geometry();
     return result;
 }
 

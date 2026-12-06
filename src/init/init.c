@@ -156,6 +156,9 @@ struct frame {
     int *pointer;
     size_t npointer;        /* input devices for its libinput (pointer?) */
     int pointer_wanted;
+    double release_deadline; /* ms: non-blocking release timeout; 0: not releasing */
+    uint32_t release_want;   /* desired screens mask after release completes */
+    int release_freeze;      /* 1: freeze once released and want == 0 */
     char pointer_paths[64][POINTER_PATH];
     char cgroup[48];
 };
@@ -258,7 +261,17 @@ static double battery_act_at = -1;   /* ms: the critical battery's action, unles
 static double battery_check_at = -1; /* ms: look at batteries without a trip point again (fallback) */
 static int shutdown_how = -1;        /* RB_POWER_OFF, RB_AUTOBOOT: asked for, waiting for a system job */
 static int restart_asked;            /* Ctrl+Alt+Del: a question on process 1's screen, Y or N */
+static int shutdown_shown;           /* the screens are process 1's */
+static int shown_job = -1;           /* the job its screen names (0: none runs) */
 static double shutdown_at = -1;      /* ms: shutdown_look is due then */
+/* Non-blocking handoff / pre-sleep lock state (Rule 4.3: PID 1 never waits on a client). */
+enum pending_sleep_kind { SLEEP_NONE = 0, SLEEP_LID = 1, SLEEP_BATTERY = 2 };
+static int in_main_loop;             /* 1 while PID 1's event loop drives async transitions */
+static int arrange_pending;          /* 1 while frames are releasing asynchronously before handoff */
+static int refresh_pending;          /* 1 while refresh_display() awaits frame releases */
+static enum pending_sleep_kind pending_sleep;
+static double pending_lock_deadline = -1; /* ms: LOCK_WAIT_MS deadline for pending_sleep */
+static double pending_lock_started = -1;  /* ms: when pending_lock_deadline began */
 static struct service *services;
 static size_t nservices;
 static sigset_t handled;    /* blocked here, read from a signalfd */
@@ -399,26 +412,17 @@ static int console_vt = -1;
 static void console_keyboard_off(void)
 {
     console_vt = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (console_vt < 0) {
-        say("init: /dev/tty0: %s", strerror(errno));
-        return;
-    }
-    if (ioctl(console_vt, KDSKBMODE, K_OFF) < 0) {
-        say("init: console keyboard off (K_OFF): %s", strerror(errno));
-    }
+    if (console_vt < 0) { say("init: /dev/tty0: %s", strerror(errno)); return; }
+    if (ioctl(console_vt, KDSKBMODE, K_OFF) < 0) say("init: console keyboard off (K_OFF): %s", strerror(errno));
     tcflush(console_vt, TCIFLUSH);
 }
 
 static void console_graphics(void)
 {
-    if (console_vt >= 0 && ioctl(console_vt, KDSETMODE, KD_GRAPHICS) < 0) {
+    if (console_vt >= 0 && ioctl(console_vt, KDSETMODE, KD_GRAPHICS) < 0)
         say("init: console KD_GRAPHICS: %s", strerror(errno));
-    }
 }
 
-/* Ctrl+Alt+Del, the Boot key of the kernel's keymap (on Delete and the
- * keypad's Delete), which the console no longer acts on: a reboot, as the
- * kernel's SIGINT always made it, wherever it is pressed. */
 static int ctrl_alt_del(int key)
 {
     return key == K_DEL &&
@@ -454,18 +458,14 @@ static int has_label(const char *dev, off_t offset, const char *label)
 static void each_block_dev(int (*fn)(const char *dev))
 {
     DIR *d = opendir("/sys/class/block");
-    struct dirent *e;
     int seen = 0;
-    while (d && (e = readdir(d)) != NULL) {
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
         if (e->d_name[0] == '.') continue;
         char dev[64];
         snprintf(dev, sizeof dev, "/dev/%.56s", e->d_name);
         if (access(dev, F_OK) == 0) {
             seen = 1;
-            if (fn(dev)) {
-                closedir(d);
-                return;
-            }
+            if (fn(dev)) { closedir(d); return; }
         }
     }
     if (d) closedir(d);
@@ -474,20 +474,13 @@ static void each_block_dev(int (*fn)(const char *dev))
         for (int part = 0; part <= 15; part++) {
             char dev[16];
             snprintf(dev, sizeof dev, part ? "/dev/sd%c%d" : "/dev/sd%c", c, part);
-            if (access(dev, F_OK) != 0) {
-                if (part == 0) break;
-                continue;
-            }
+            if (access(dev, F_OK) != 0) { if (part == 0) break; continue; }
             if (fn(dev)) return;
         }
     }
 }
 
 static char luks_root_dev[64], luks_swap_dev[64];
-/* With an encrypted root, root, swap and hibernation image are only what it
- * unlocked (its mapper devices), never a file system or swap of that label on
- * another disk: an SD card's would be mounted, or resumed, with the real disk
- * already open. */
 static int luks_only;
 
 /* Whether dev (/dev/NAME) is the device-mapper device named name. */
@@ -498,17 +491,6 @@ static int is_mapper(const char *dev, const char *name)
     return base_read_line(sys, buf, sizeof buf) >= 0 && strcmp(buf, name) == 0;
 }
 
-/* The initramfs's drivers for the devices there are. locachy-boot packs the
- * kernel's storage modules (and, for LUKS2, its device-mapper, crypto and
- * keyboard ones), the modprobe.d files, and an index of those modules alone
- * (depmod); nothing else is in the image, so nothing else can be loaded here.
- * They are loaded as after switch_root: modload's coldplug (base/modload.c,
- * modalias by modalias, modprobe.d's blacklist and options), in a child of its
- * own, so its tables and uevent socket end with it and the root's coldplug
- * starts afresh. Like udev in an initramfs it stays until the root is
- * switched to, loading the drivers of devices that appear meanwhile (a USB
- * keyboard plugged in at the passphrase prompt); it writes one byte on
- * coldplug_settled once its first pass has gone quiet (modules_start). */
 static pid_t coldplug_pid = -1;
 static int coldplug_settled = -1;
 
@@ -517,10 +499,7 @@ static pid_t boot_coldplug_start(void)
     struct utsname u;
     char index[160];
     int settled[2];
-    if (uname(&u) < 0) {
-        say("init: uname: %s; no drivers loaded before the root", strerror(errno));
-        return -1;
-    }
+    if (uname(&u) < 0) { say("init: uname: %s; no drivers loaded before the root", strerror(errno)); return -1; }
     snprintf(index, sizeof index, "/lib/modules/%.64s/modules.dep", u.release);
     if (access(index, R_OK) != 0) {
         say("init: no module index in the initramfs (%s): only built-in drivers find the root", index);
@@ -534,20 +513,13 @@ static pid_t boot_coldplug_start(void)
     if (pid == 0) {
         close(settled[0]);
         int started = modules_start("");
-        if (write(settled[1], "1", 1) != 1) {
-            _exit(1);
-        }
+        if (write(settled[1], "1", 1) != 1) _exit(1);
         close(settled[1]);
-        if (started != 0) {
-            _exit(1);
-        }
+        if (started != 0) _exit(1);
         struct pollfd p = { .fd = modules_fd(), .events = POLLIN };
         while (p.fd >= 0) {
-            if (poll(&p, 1, -1) > 0) {
-                (void)modules_event();
-            } else if (errno != EINTR) {
-                break;
-            }
+            if (poll(&p, 1, -1) > 0) (void)modules_event();
+            else if (errno != EINTR) break;
         }
         _exit(0);
     }
@@ -566,14 +538,10 @@ static pid_t boot_coldplug_start(void)
  * passphrase): until it has gone quiet, at most ms. */
 static void boot_coldplug_settle(int ms)
 {
-    if (coldplug_settled < 0) {
-        return;
-    }
+    if (coldplug_settled < 0) return;
     struct pollfd p = { .fd = coldplug_settled, .events = POLLIN };
     int ready;
-    do {
-        ready = poll(&p, 1, ms);
-    } while (ready < 0 && errno == EINTR);
+    do { ready = poll(&p, 1, ms); } while (ready < 0 && errno == EINTR);
     if (ready == 0) {
         say("init: the initramfs's drivers were still loading after %d ms; going on", ms);
         return;
@@ -587,29 +555,19 @@ static void boot_coldplug_settle(int ms)
 static void boot_coldplug_end(void)
 {
     int status = 0;
-    if (coldplug_settled >= 0) {
-        close(coldplug_settled);
-        coldplug_settled = -1;
-    }
-    if (coldplug_pid <= 0) {
-        return;
-    }
+    if (coldplug_settled >= 0) { close(coldplug_settled); coldplug_settled = -1; }
+    if (coldplug_pid <= 0) return;
     pid_t pid = coldplug_pid;
     coldplug_pid = -1;
     pid_t r = waitpid(pid, &status, WNOHANG);
     if (r == 0) {
-        /* A module being loaded finishes in the kernel first: bounded, and a
-         * child still there then is reaped later with the other orphans. */
         kill(pid, SIGKILL);
-        for (int i = 0; i < 100 && waitpid(pid, NULL, WNOHANG) == 0; i++) {
-            usleep(10000);
-        }
+        for (int i = 0; i < 100 && waitpid(pid, NULL, WNOHANG) == 0; i++) usleep(10000);
         return;
     }
-    if (r == pid && !(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+    if (r == pid && !(WIFEXITED(status) && WEXITSTATUS(status) == 0))
         say("init: the initramfs's coldplug failed (status %d); see the modules: lines above",
             WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-    }
 }
 
 /* These probes identify a candidate; the caller decides whether its mapper
@@ -824,79 +782,44 @@ static void measure_phase(const char *word)
 {
     int leaving = strcmp(word, "leave-initrd") == 0;
     if ((leaving ? phase_left || !phase_entered : phase_entered) || access(PCREXTEND, X_OK) != 0 ||
-        access("/dev/tpmrm0", F_OK) != 0) {
+        access("/dev/tpmrm0", F_OK) != 0)
         return;
-    }
     *(leaving ? &phase_left : &phase_entered) = 1;
-    /* It measures only when the stub measured the image (its EFI variable
-     * says so): the variables, here until the initramfs is left. */
     if (!leaving && access("/sys/firmware/efi", F_OK) == 0 &&
-        mount("efivarfs", EFIVARS, "efivarfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, NULL) == 0) {
+        mount("efivarfs", EFIVARS, "efivarfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, NULL) == 0)
         efivars_here = 1;
-    }
     char *const argv[] = { "systemd-pcrextend", "--graceful", (char *)word, NULL };
     say("init: boot phase %s: %s", word, run(PCREXTEND, argv, 0, NULL, 0) == 0 ? "measured" : "not measured");
-    if (leaving && efivars_here && umount(EFIVARS) == 0) {
-        efivars_here = 0;
-    }
+    if (leaving && efivars_here && umount(EFIVARS) == 0) efivars_here = 0;
 }
 
-/* Process 1's own pages on every screen, each canvas at that screen's own
- * size and scale (screen_extended, as the lock draws): with one mirrored
- * canvas the first screen's picture was scaled onto the others, and that
- * picture is what every screen shows between two programs (take_back).
- * draw is called once per screen. */
 static void each_screen(void (*draw)(const void *), const void *arg)
 {
     int extended = screen_is_extended();
     int count = extended ? screen_output_count() : 1, previous = extended ? screen_output_current() : 0;
     for (int i = 0; i < count; i++) {
-        if (extended && screen_output_select(i) < 0) {
-            continue;
-        }
+        if (extended && screen_output_select(i) < 0) continue;
         draw(arg);
     }
-    if (extended && previous >= 0 && previous < count) {
-        screen_output_select(previous);
-    }
+    if (extended && previous >= 0 && previous < count) screen_output_select(previous);
     screen_flush();
 }
 
-/* Per-screen canvases once the screen is open; a failure keeps the mirrored
- * one, which still works. */
-static void screen_per_output(void)
-{
-    screen_extended(1);
-}
+static void screen_per_output(void) { screen_extended(1); }
 
-/* A page of process 1's own on a clean screen: line[i] at row 2 + 2i, a
- * blank row between (a NULL one left empty), line[red] in red (-1: none). */
-struct page {
-    const char *line[5];
-    int red;
-};
+struct page { const char *line[5]; int red; };
 
 static void page_draw(const void *arg)
 {
     const struct page *p = arg;
     screen_fill(0, 0, screen_cols(), screen_rows(), BG);
     for (int i = 0; i < 5; i++) {
-        if (p->line[i]) {
-            screen_text(2, 2 + 2 * i, p->line[i], i == p->red ? 0xCC4444 : FG, BG);
-        }
+        if (p->line[i]) screen_text(2, 2 + 2 * i, p->line[i], i == p->red ? 0xCC4444 : FG, BG);
     }
 }
 
-/* The first line, at the top: what process 1 is doing as it starts. */
-static void boot_draw(const void *arg)
-{
-    screen_text(1, 0, arg, FG, BG);
-}
+static void boot_draw(const void *arg) { screen_text(1, 0, arg, FG, BG); }
 
-/* A line typed at the boot prompt, shown as stars: title, the partitions,
- * wrong in red when there is something to say (the last one did not open
- * them, or why it is asked), then label and the stars. The keyboard types
- * as the system does (the key table rc.conf's keymap made, base keys.c). */
 static void ask_secret(const char *title, const char *label, const char *wrong, char *out, size_t size)
 {
     char stars[68], line[160], partition[160];
@@ -905,10 +828,8 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
     for (;;) {
         snprintf(partition, sizeof partition, "Partition: %s%s%s", luks_root_dev[0] ? luks_root_dev : "",
                  luks_root_dev[0] && luks_swap_dev[0] ? ", " : "", luks_swap_dev[0] ? luks_swap_dev : "");
-        size_t nstars = 0; /* a star for each character */
-        for (size_t i = 0; i < len && nstars < sizeof stars - 2; i++) {
-            nstars += ((unsigned char)out[i] & 0xC0) != 0x80;
-        }
+        size_t nstars = 0;
+        for (size_t i = 0; i < len && nstars < sizeof stars - 2; i++) nstars += ((unsigned char)out[i] & 0xC0) != 0x80;
         memset(stars, '*', nstars);
         stars[nstars] = '_';
         stars[nstars + 1] = '\0';
@@ -917,34 +838,28 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
         each_screen(page_draw, &page);
         int k = key_get();
         if (k == '\n') return;
-        if (ctrl_alt_del(k)) { /* before the root: nothing to stop or write back; asked first */
+        if (ctrl_alt_del(k)) {
             int yes = 0;
             for (;;) {
                 page.line[4] = "Restart the computer now? Y: yes, N or Esc: no";
                 each_screen(page_draw, &page);
                 int a = key_get();
-                if (a == 'y' || a == 'Y') {
-                    yes = 1;
-                    break;
-                }
+                if (a == 'y' || a == 'Y') { yes = 1; break; }
                 if (a == 'n' || a == 'N' || a == 27) break;
             }
-            if (yes) {
-                say("init: Ctrl+Alt+Del at the passphrase: rebooting");
-                sync();
-                reboot(RB_AUTOBOOT);
-            }
-            continue; /* the prompt again, as it was */
+            if (yes) { say("init: Ctrl+Alt+Del at the passphrase: rebooting"); sync(); reboot(RB_AUTOBOOT); }
+            continue;
         }
-        if (k == 21) { /* Ctrl+U */
+        if (k == 21) {
             memset(out, 0, size);
             len = 0;
         } else if ((k == '\b' || k == K_DEL) && len > 0) {
             while (len > 1 && ((unsigned char)out[len - 1] & 0xC0) == 0x80) out[--len] = '\0';
-            out[--len] = '\0'; /* a whole character */
+            out[--len] = '\0';
         } else if (keys_typed(k) && len + strlen(keys_typed(k)) < size) {
-            memcpy(out + len, keys_typed(k), strlen(keys_typed(k)));
-            len += strlen(keys_typed(k));
+            size_t tlen = strlen(keys_typed(k));
+            memcpy(out + len, keys_typed(k), tlen);
+            len += tlen;
             out[len] = '\0';
         }
     }
@@ -1297,17 +1212,26 @@ static int winmaint_check_root_dev(const char *dev)
 /* What winmaint_record_post_boot records of the shrink (status=, reason=, ...). */
 #define WINMAINT_STATUS(...) snprintf(winmaint_shrink_status, sizeof winmaint_shrink_status, __VA_ARGS__)
 
+static int winmaint_step(const char *tag, const char *const argv[], const char *in, int max_ok)
+{
+    int rc = winmaint_run_cmd(argv, in);
+    if (rc < 0 || rc > max_ok) {
+        WINMAINT_STATUS("status=error\nreason=%s_failed_%d\n", tag, rc);
+        say("init: winmaint: %s failed (exit %d); aborting", tag, rc);
+        return -1;
+    }
+    return 0;
+}
+
 static void winmaint_try_shrink(void)
 {
     if (resume_image) return;
     if (access("/sbin/e2fsck", X_OK) != 0 || access("/sbin/resize2fs", X_OK) != 0 ||
-        access("/sbin/sfdisk", X_OK) != 0) {
+        access("/sbin/sfdisk", X_OK) != 0)
         return;
-    }
     winmaint_probe_root[0] = '\0';
     each_block_dev(winmaint_check_root_dev);
     if (!winmaint_probe_root[0]) return;
-
     if (mount(winmaint_probe_root, "/mnt", "ext4", MS_RDONLY, NULL) != 0) {
         say("init: winmaint: could not inspect root %s: %s", winmaint_probe_root, strerror(errno));
         return;
@@ -1316,75 +1240,43 @@ static void winmaint_try_shrink(void)
     ssize_t n = base_read_text("/mnt/var/lib/locachy/winmaint/shrink-plan.conf", raw, sizeof raw);
     if (umount("/mnt") < 0) {
         /* Still mounted at /mnt: the root mounted there later would stack on it. */
-        if (n > 0) {
-            WINMAINT_STATUS("status=error\nreason=umount_failed\n");
-        }
+        if (n > 0) WINMAINT_STATUS("status=error\nreason=umount_failed\n");
         say("init: winmaint: cannot release the probe mount at /mnt: %s; no shrink", strerror(errno));
         return;
     }
     if (n <= 0) return;
 
     struct winmaint_shrink_plan plan;
-    if (!winmaint_parse_shrink_plan(raw, &plan)) {
-        WINMAINT_STATUS("status=error\nreason=invalid_shrink_plan\n");
-        say("init: winmaint: invalid shrink-plan.conf; skipping offline shrink");
-        return;
-    }
-    if (plan.root_luks != luks_only) {
-        WINMAINT_STATUS("status=error\nreason=luks_mode_mismatch\n");
-        say("init: winmaint: shrink plan LUKS mode (%d) != runtime (%d); skipping", plan.root_luks, luks_only);
-        return;
-    }
     const char *phys_part = luks_only ? luks_root_dev : winmaint_probe_root;
     char parent_disk[64] = "", actual_uuid[48] = "";
     int part_num = 0;
     unsigned long long cur_part_sectors = 0;
-    if (!winmaint_find_part_info(phys_part, parent_disk, sizeof parent_disk,
-                                 &part_num, actual_uuid, sizeof actual_uuid, &cur_part_sectors)) {
-        WINMAINT_STATUS("status=error\nreason=root_partition_lookup_failed\n");
-        say("init: winmaint: cannot resolve parent disk for %s", phys_part);
-        return;
-    }
-    if (!winmaint_uuid_equal(actual_uuid, plan.root_part_uuid)) {
-        WINMAINT_STATUS("status=error\nreason=root_partuuid_mismatch\n");
-        say("init: winmaint: root PARTUUID %s != plan %s; skipping", actual_uuid, plan.root_part_uuid);
-        return;
-    }
-    if (plan.part_target_sectors >= cur_part_sectors) {
-        WINMAINT_STATUS("status=error\nreason=target_not_smaller_than_current\n");
-        say("init: winmaint: target sectors %llu >= current %llu; skipping",
-            plan.part_target_sectors, cur_part_sectors);
-        return;
-    }
-    unsigned long long freed_sectors = cur_part_sectors - plan.part_target_sectors;
-    unsigned long long need_sectors = (plan.win_esp_mib + plan.win_msr_mib + plan.win_c_mib) * 2048ULL;
-    if (freed_sectors < need_sectors) {
-        WINMAINT_STATUS("status=error\nreason=insufficient_freed_space\n");
-        say("init: winmaint: freed %llu sectors < needed %llu; skipping", freed_sectors, need_sectors);
+    const char *err_reason = NULL;
+    if (!winmaint_parse_shrink_plan(raw, &plan)) err_reason = "invalid_shrink_plan";
+    else if (plan.root_luks != luks_only) err_reason = "luks_mode_mismatch";
+    else if (!winmaint_find_part_info(phys_part, parent_disk, sizeof parent_disk,
+                                      &part_num, actual_uuid, sizeof actual_uuid, &cur_part_sectors))
+        err_reason = "root_partition_lookup_failed";
+    else if (!winmaint_uuid_equal(actual_uuid, plan.root_part_uuid)) err_reason = "root_partuuid_mismatch";
+    else if (plan.part_target_sectors >= cur_part_sectors) err_reason = "target_not_smaller_than_current";
+    else if (cur_part_sectors - plan.part_target_sectors <
+             (plan.win_esp_mib + plan.win_msr_mib + plan.win_c_mib) * 2048ULL)
+        err_reason = "insufficient_freed_space";
+    if (err_reason) {
+        WINMAINT_STATUS("status=error\nreason=%s\n", err_reason);
+        say("init: winmaint: %s; skipping offline shrink", err_reason);
         return;
     }
 
     say("init: winmaint: starting one-shot offline shrink on %s (%s part %d)",
         winmaint_probe_root, parent_disk, part_num);
-
     const char *fsck_argv[] = { "/sbin/e2fsck", "-f", "-p", winmaint_probe_root, NULL };
-    int rc = winmaint_run_cmd(fsck_argv, NULL);
-    /* e2fsck returns 0 (clean) or 1 (errors corrected); >= 2 requires abort. */
-    if (rc < 0 || rc > 1) {
-        WINMAINT_STATUS("status=error\nreason=e2fsck_failed_%d\n", rc);
-        say("init: winmaint: e2fsck failed (exit %d); aborting without modifying disk", rc);
-        return;
-    }
+    if (winmaint_step("e2fsck", fsck_argv, NULL, 1) < 0) return; /* 0 clean, 1 corrected */
 
-    char fs_arg[32];
+    char fs_arg[32], luks_sz[32], pnum_str[16], shrink_script[64], append_script[512];
     snprintf(fs_arg, sizeof fs_arg, "%lluK", plan.fs_target_kib);
     const char *r2fs_argv[] = { "/sbin/resize2fs", winmaint_probe_root, fs_arg, NULL };
-    rc = winmaint_run_cmd(r2fs_argv, NULL);
-    if (rc != 0) {
-        WINMAINT_STATUS("status=error\nreason=resize2fs_failed_%d\n", rc);
-        say("init: winmaint: resize2fs %s failed (exit %d); GPT left untouched", fs_arg, rc);
-        return;
-    }
+    if (winmaint_step("resize2fs", r2fs_argv, NULL, 0) < 0) return;
 
     if (luks_only) {
         if (!cryptsetup_path) {
@@ -1392,53 +1284,31 @@ static void winmaint_try_shrink(void)
             say("init: winmaint: cryptsetup unavailable for resize; GPT left untouched");
             return;
         }
-        char luks_sz[32];
         snprintf(luks_sz, sizeof luks_sz, "%llu", plan.luks_target_sectors);
         const char *cs_argv[] = { cryptsetup_path, "resize", "--size", luks_sz, "locachy-crypt", NULL };
-        rc = winmaint_run_cmd(cs_argv, NULL);
-        if (rc != 0) {
-            WINMAINT_STATUS("status=error\nreason=cryptsetup_resize_failed_%d\n", rc);
-            say("init: winmaint: cryptsetup resize %s failed (exit %d); GPT left untouched", luks_sz, rc);
-            return;
-        }
+        if (winmaint_step("cryptsetup_resize", cs_argv, NULL, 0) < 0) return;
     }
 
-    char pnum_str[16], shrink_script[64];
     snprintf(pnum_str, sizeof pnum_str, "%d", part_num);
     snprintf(shrink_script, sizeof shrink_script, "size=%llu\n", plan.part_target_sectors);
     const char *sf_shrink[] = { "/sbin/sfdisk", "--no-reread", "-N", pnum_str, parent_disk, NULL };
-    rc = winmaint_run_cmd(sf_shrink, shrink_script);
-    if (rc != 0) {
-        WINMAINT_STATUS("status=error\nreason=sfdisk_shrink_failed_%d\n", rc);
-        say("init: winmaint: sfdisk shrink part %d failed (exit %d)", part_num, rc);
-        return;
-    }
+    if (winmaint_step("sfdisk_shrink", sf_shrink, shrink_script, 0) < 0) return;
 
-    char append_script[512];
     snprintf(append_script, sizeof append_script,
              "size=%lluM,type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B,name=LOCACHY_WIN_ESP\n"
              "size=%lluM,type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE,name=LOCACHY_WIN_MSR\n"
              "size=%lluM,type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7,name=LOCACHY_WIN_C\n",
              plan.win_esp_mib, plan.win_msr_mib, plan.win_c_mib);
     const char *sf_append[] = { "/sbin/sfdisk", "--no-reread", "--append", parent_disk, NULL };
-    rc = winmaint_run_cmd(sf_append, append_script);
-    if (rc != 0) {
-        WINMAINT_STATUS("status=error\nreason=sfdisk_append_failed_%d\n", rc);
-        say("init: winmaint: sfdisk append tail partitions failed (exit %d)", rc);
-        return;
-    }
+    if (winmaint_step("sfdisk_append", sf_append, append_script, 0) < 0) return;
 
     /* The kernel must re-read the table before anything formats the tail
      * partitions (finalize-create), so partx's result is part of the outcome. */
-    int px = -1;
-    if (access("/sbin/partx", X_OK) == 0) {
-        const char *px_argv[] = { "/sbin/partx", "-u", parent_disk, NULL };
-        px = winmaint_run_cmd(px_argv, NULL);
-    }
+    const char *px_argv[] = { "/sbin/partx", "-u", parent_disk, NULL };
+    int px = access("/sbin/partx", X_OK) == 0 ? winmaint_run_cmd(px_argv, NULL) : -1;
     if (px != 0) {
         WINMAINT_STATUS("status=error\nreason=partx_failed_%d\ndisk=%s\nroot_part=%d\n", px, parent_disk, part_num);
-        say("init: winmaint: tail partitions written to %s, but the kernel did not re-read the table (partx %d)",
-            parent_disk, px);
+        say("init: winmaint: tail partitions written to %s, but partx failed (%d)", parent_disk, px);
         return;
     }
 
@@ -1538,13 +1408,10 @@ static int switch_root(void)
 {
     static const char *const moved[] = { "/dev", "/proc", "/sys" };
     static const char *const links[][2] = {
-        { "/proc/self/fd", "/dev/fd" },
-        { "/proc/self/fd/0", "/dev/stdin" },
-        { "/proc/self/fd/1", "/dev/stdout" },
-        { "/proc/self/fd/2", "/dev/stderr" },
+        { "/proc/self/fd", "/dev/fd" }, { "/proc/self/fd/0", "/dev/stdin" },
+        { "/proc/self/fd/1", "/dev/stdout" }, { "/proc/self/fd/2", "/dev/stderr" },
     };
     char to[16];
-
     for (size_t i = 0; i < sizeof moved / sizeof moved[0]; i++) {
         snprintf(to, sizeof to, "/mnt%s", moved[i]);
         if (mount(moved[i], to, NULL, MS_MOVE, NULL) < 0) {
@@ -1557,15 +1424,10 @@ static int switch_root(void)
         return -1;
     }
     mount_system_fs(1);
-    for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) {
-        symlink(links[i][0], links[i][1]);
-    }
+    for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) symlink(links[i][0], links[i][1]);
     int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     struct ifreq ifr = { .ifr_name = "lo", .ifr_flags = IFF_UP };
-    if (s >= 0) {
-        ioctl(s, SIOCSIFFLAGS, &ifr);
-        close(s);
-    }
+    if (s >= 0) { ioctl(s, SIOCSIFFLAGS, &ifr); close(s); }
     return 0;
 }
 
@@ -1586,8 +1448,7 @@ static void esp_mount(void)
     mkdir("/efi", 0755);
     int fallback_idx = -1;
     for (int i = 0; i <= nesp_cands; i++) {
-        int fallback = i == nesp_cands;
-        int candidate = fallback ? fallback_idx : i;
+        int fallback = i == nesp_cands, candidate = fallback ? fallback_idx : i;
         if (candidate < 0 || mount(esp_cands[candidate], "/efi", "vfat", MS_NOSUID | MS_NODEV, "umask=0077") < 0)
             continue;
         if (fallback || access("/efi/EFI/locachy/locachy.efi", F_OK) == 0 || access("/efi/EFI/locachy", F_OK) == 0) {
@@ -1606,47 +1467,41 @@ static void esp_mount(void)
 }
 
 /* Keep the kernel's log (ours included: say writes there) as
- * /var/log/locachy/boot-NNN.txt, one file per boot: there is no serial port to
- * watch it. Saved as soon as the root is there (so a boot that hangs later
- * still leaves everything up to /init behind), whenever something goes
- * wrong, and at power off; each save replaces the last. */
+ * /var/log/locachy/boot-NNN.txt, one file per boot. */
 static void save_log(void)
 {
     static char path[48];
-
-    if (path[0] == '\0') {
+    if (!path[0]) {
         int n = 1;
         mkdir("/var/log/locachy", 0700);
-        if (chmod("/var/log/locachy", 0700) < 0) {
-            say("init: chmod /var/log/locachy: %s", strerror(errno));
-        }
-        do {
-            snprintf(path, sizeof path, "/var/log/locachy/boot-%03d.txt", n);
-        } while (access(path, F_OK) == 0 && ++n < 1000);
+        if (chmod("/var/log/locachy", 0700) < 0) say("init: chmod /var/log/locachy: %s", strerror(errno));
+        do { snprintf(path, sizeof path, "/var/log/locachy/boot-%03d.txt", n); }
+        while (access(path, F_OK) == 0 && ++n < 1000);
     }
-    int size = klogctl(10, NULL, 0); /* SYSLOG_ACTION_SIZE_BUFFER */
+    int size = klogctl(10, NULL, 0);
     char *buf = size > 0 ? malloc((size_t)size) : NULL;
-    int len = buf ? klogctl(3, buf, size) : -1; /* SYSLOG_ACTION_READ_ALL */
+    int len = buf ? klogctl(3, buf, size) : -1;
     int fd = len > 0 ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-    if (fd < 0 || write(fd, buf, (size_t)len) != len || fsync(fd) < 0) {
+    if (fd < 0 || write(fd, buf, (size_t)len) != len || fsync(fd) < 0)
         say("init: could not save the log to %s", path);
-    } else {
-        say("init: saved the log to %s (%d bytes)", path, len);
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
+    else say("init: saved the log to %s (%d bytes)", path, len);
+    if (fd >= 0) close(fd);
     free(buf);
 }
 
 static void join(char *const argv[], char *out, size_t size)
 {
     size_t len = 0;
-
     out[0] = '\0';
-    for (int i = 0; argv[i] != NULL && len < size; i++) {
+    for (int i = 0; argv[i] && len < size; i++)
         len += (size_t)snprintf(out + len, size - len, i ? " %s" : "%s", argv[i]);
-    }
+}
+
+static void zram_reset_say(const char *msg, const char *err)
+{
+    write_file("/sys/block/zram0/reset", "1");
+    if (err) say("init: zram0 %s: %s", msg, err);
+    else say("init: zram0 %s", msg);
 }
 
 /* Optional high-priority zram0 swap above disk swap: keeps frozen containers
@@ -1655,53 +1510,33 @@ static void join(char *const argv[], char *out, size_t size)
  * overflow. Controlled by rc.conf zram ("1" default on, "0" off). */
 static void setup_zram_swap(void)
 {
-    if (!zram_enabled || zram_active) {
-        return;
-    }
+    if (!zram_enabled || zram_active) return;
     if (access("/sys/block/zram0", F_OK) != 0) {
         const char *modprobe = access("/usr/bin/modprobe", X_OK) == 0 ? "/usr/bin/modprobe" :
                                access("/sbin/modprobe", X_OK) == 0 ? "/sbin/modprobe" : NULL;
         char *const argv[] = { "modprobe", "-q", "zram", NULL };
-        if (modprobe != NULL) {
-            run(modprobe, argv, SPAWN_QUIET, NULL, 5000);
-        }
+        if (modprobe) run(modprobe, argv, SPAWN_QUIET, NULL, 5000);
     }
     if (access("/sys/block/zram0/disksize", W_OK) != 0) {
         say("init: zram0 unavailable; skipping compressed swap");
         return;
     }
     long long current_size = 0, mem_kib = -1;
-    char meminfo[512];
+    char meminfo[512], size_str[32];
     if (base_read_ll("/sys/block/zram0/disksize", &current_size) == 0 && current_size > 0) {
         say("init: zram0 already sized (%lld bytes); leaving existing setup unchanged", current_size);
         return;
     }
-    base_read_text("/proc/meminfo", meminfo, sizeof meminfo); /* MemTotal is its first line */
+    base_read_text("/proc/meminfo", meminfo, sizeof meminfo);
     sscanf(meminfo, "MemTotal: %lld", &mem_kib);
-    if (mem_kib < 512LL * 1024LL) {
-        say("init: zram0 skipped (system memory below 512 MiB)");
-        return;
-    }
-    long long half_bytes = (mem_kib / 2) * 1024LL;
-    long long max_bytes = 8LL * 1024LL * 1024LL * 1024LL;
+    if (mem_kib < 512LL * 1024LL) { say("init: zram0 skipped (system memory below 512 MiB)"); return; }
     long long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) {
-        page_size = 4096;
-    }
-    long long disk_bytes = half_bytes < max_bytes ? half_bytes : max_bytes;
-    disk_bytes = (disk_bytes / page_size) * page_size;
-    if (disk_bytes < 2 * page_size) {
-        return;
-    }
-    const char *algo = "zstd";
-    if (write_file("/sys/block/zram0/comp_algorithm", "zstd") < 0) {
-        if (write_file("/sys/block/zram0/comp_algorithm", "lz4") == 0) {
-            algo = "lz4";
-        } else {
-            algo = "default";
-        }
-    }
-    char size_str[32];
+    if (page_size <= 0) page_size = 4096;
+    long long half = (mem_kib / 2) * 1024LL, cap = 8LL * 1024 * 1024 * 1024;
+    long long disk_bytes = ((half < cap ? half : cap) / page_size) * page_size;
+    if (disk_bytes < 2 * page_size) return;
+    const char *algo = write_file("/sys/block/zram0/comp_algorithm", "zstd") == 0 ? "zstd" :
+                       write_file("/sys/block/zram0/comp_algorithm", "lz4") == 0 ? "lz4" : "default";
     snprintf(size_str, sizeof size_str, "%lld", disk_bytes);
     if (write_file("/sys/block/zram0/disksize", size_str) < 0) {
         say("init: zram0 disksize %s failed: %s", size_str, strerror(errno));
@@ -1709,43 +1544,25 @@ static void setup_zram_swap(void)
     }
     node_from_sysfs("/dev/zram0", "/sys/block/zram0/dev", S_IFBLK);
     int zfd = open("/dev/zram0", O_RDWR | O_CLOEXEC);
-    if (zfd < 0) {
-        say("init: open /dev/zram0 failed: %s", strerror(errno));
-        write_file("/sys/block/zram0/reset", "1");
-        return;
-    }
-    /* Write a minimal Linux swap v1 header directly (zero external binary needed). */
+    if (zfd < 0) { zram_reset_say("open /dev/zram0 failed", strerror(errno)); return; }
     unsigned char *hdr = calloc(1, (size_t)page_size);
-    if (hdr == NULL) {
-        close(zfd);
-        write_file("/sys/block/zram0/reset", "1");
-        say("init: zram0 out of memory preparing swap header");
-        return;
-    }
-    uint32_t version = 1;
-    uint32_t last_page = (uint32_t)((disk_bytes / page_size) - 1);
-    uint32_t nr_badpages = 0;
-    memcpy(hdr + 1024, &version, sizeof version);
-    memcpy(hdr + 1028, &last_page, sizeof last_page);
-    memcpy(hdr + 1032, &nr_badpages, sizeof nr_badpages);
+    if (!hdr) { close(zfd); zram_reset_say("out of memory preparing swap header", NULL); return; }
+    /* Write a minimal Linux swap v1 header directly (zero external binary needed). */
+    uint32_t meta[3] = { 1, (uint32_t)((disk_bytes / page_size) - 1), 0 };
+    memcpy(hdr + 1024, meta, sizeof meta);
     memcpy(hdr + page_size - 10, "SWAPSPACE2", 10);
     ssize_t wr = pwrite(zfd, hdr, (size_t)page_size, 0);
     int werr = errno;
     free(hdr);
     close(zfd);
-    if (wr != (ssize_t)page_size) {
-        say("init: zram0 swap header write failed: %s", strerror(werr));
-        write_file("/sys/block/zram0/reset", "1");
-        return;
-    }
+    if (wr != (ssize_t)page_size) { zram_reset_say("swap header write failed", strerror(werr)); return; }
     int flags = SWAP_FLAG_PREFER | ((100 << SWAP_FLAG_PRIO_SHIFT) & SWAP_FLAG_PRIO_MASK);
     if (swapon("/dev/zram0", flags) == 0) {
         zram_active = 1;
         write_file("/proc/sys/vm/page-cluster", "0");
         say("init: zram0 swap active (%.0f MiB, %s, priority 100)", (double)disk_bytes / MIB, algo);
     } else {
-        say("init: swapon /dev/zram0 failed: %s", strerror(errno));
-        write_file("/sys/block/zram0/reset", "1");
+        zram_reset_say("swapon /dev/zram0 failed", strerror(errno));
     }
 }
 
@@ -1755,16 +1572,10 @@ static void setup_zram_swap(void)
  * a bound: best-effort, and logged either way. */
 static void teardown_zram_swap(const char *reason)
 {
-    if (!zram_active) {
-        return;
-    }
+    if (!zram_active) return;
     pid_t pid = fork();
-    if (pid == 0) {
-        stdin_null();
-        _exit(swapoff("/dev/zram0") == 0 ? 0 : 1);
-    }
-    int status;
-    int waited = pid > 0 ? base_child_wait(pid, 20000, 0, &status) : -1;
+    if (pid == 0) { stdin_null(); _exit(swapoff("/dev/zram0") == 0 ? 0 : 1); }
+    int status, waited = pid > 0 ? base_child_wait(pid, 20000, 0, &status) : -1;
     if (waited < 0 && errno == ETIMEDOUT)
         say("init: swapoff /dev/zram0 (pid %d) timed out after 20000 ms; sent SIGKILL", (int)pid);
     if (waited == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -2128,6 +1939,9 @@ static void reclaim(struct frame *f)
     }
     f->lessee = 0;
     f->screens = 0;
+    f->release_deadline = 0;
+    f->release_want = 0;
+    f->release_freeze = 0;
 }
 
 static void desktop_forget(struct frame *f)
@@ -2213,27 +2027,106 @@ static int frame_receive(const struct frame *f, struct frame_packet *packet)
 
 /* Returns 1 only for a release acknowledgment. */
 static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_phase phase);
+static void freeze(struct frame *f);
+static void arrange_finish(void);
 
-/* Take its screens, the keyboard and the pointer back from f: ask, then
- * revoke anyway. Invalidate the panel before taking the seat. */
-static void take_back(struct frame *f)
+#define RELEASE_TIMEOUT_MS 500
+
+/* Complete a frame's release (acknowledged or revoked at deadline) and optionally
+ * freeze it if it keeps no screens. */
+static void release_complete(struct frame *f, int released)
 {
-    struct frame_packet packet;
-    double t0 = base_monotonic_ms();
-    desktop_wait_hide(f);
-    int released = 0;
-    int sent = control_send(f->ctl, "release", sizeof "release" - 1, NULL, 0);
-    while (sent == 0 && !released) {
-        struct pollfd w = { .fd = f->ctl, .events = POLLIN };
-        int left = 500 - (int)(base_monotonic_ms() - t0);
-        if (left <= 0 || poll(&w, 1, left) <= 0 || frame_receive(f, &packet) <= 0) break;
-        released = dispatch(f, &packet, DISPATCH_RELEASE);
-    }
+    int do_freeze = f->release_freeze && f->release_want == 0 && !f->shared_display && f->pid > 0 && !f->frozen;
+    f->release_deadline = 0;
+    f->release_want = 0;
+    f->release_freeze = 0;
     if (!released) {
         say("init: %s did not release the screen in time; revoking", f->name);
         if (f->display_retained) desktop_wait_lost(f);
     }
     reclaim(f);
+    if (do_freeze) freeze(f);
+}
+
+/* Drain any packets already queued on f->ctl during an async release without
+ * blocking. Returns 1 if f completed its release (ack or EOF), 0 if still waiting. */
+static int release_drain_nonblock(struct frame *f)
+{
+    struct frame_packet packet;
+    for (int i = 0; i < 16; i++) {
+        struct pollfd w = { .fd = f->ctl, .events = POLLIN };
+        if (poll(&w, 1, 0) <= 0) return 0;
+        int len = frame_receive(f, &packet);
+        if (len <= 0) {
+            if (len < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+            release_complete(f, 0);
+            return 1;
+        }
+        if (dispatch(f, &packet, DISPATCH_RELEASE)) {
+            release_complete(f, 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Request f to release its screens/inputs without ever blocking PID 1:
+ * send "release" non-blocking, drain any immediately-queued reply (covering
+ * fast peers and unit-test socketpairs), and otherwise arm release_deadline so
+ * the main event loop completes the handoff on reply or at 500 ms.
+ * Returns 1 if release finished immediately, 0 if pending on the main loop. */
+static int take_back_begin(struct frame *f, uint32_t want, int freeze_after)
+{
+    if (f->release_deadline > 0) {
+        f->release_want = want;
+        f->release_freeze = freeze_after;
+        return release_drain_nonblock(f);
+    }
+    desktop_wait_hide(f);
+    f->release_want = want;
+    f->release_freeze = freeze_after;
+    int sent = control_send(f->ctl, "release", sizeof "release" - 1, NULL, 0);
+    if (sent < 0) {
+        release_complete(f, 0);
+        return 1;
+    }
+    f->release_deadline = base_monotonic_ms() + RELEASE_TIMEOUT_MS;
+    if (release_drain_nonblock(f)) return 1;
+    if (!in_main_loop) {
+        /* Direct unit-test seam outside main(): finish synchronously only when
+         * not running under PID 1's event loop (peers there answer immediately
+         * or are intentionally silent in standalone harnesses). */
+        release_complete(f, 0);
+        return 1;
+    }
+    return 0;
+}
+
+/* Take its screens, the keyboard and the pointer back from f without blocking
+ * PID 1's main loop (also called directly by test-init-screen.c). */
+static __attribute__((unused)) void take_back(struct frame *f)
+{
+    (void)take_back_begin(f, 0, 0);
+}
+
+static int frames_releasing(void)
+{
+    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    for (int k = 0, n = frames(all); k < n; k++) {
+        if (all[k]->release_deadline > 0) return 1;
+    }
+    return 0;
+}
+
+static double release_next_deadline(void)
+{
+    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    double next = -1;
+    for (int k = 0, n = frames(all); k < n; k++) {
+        double d = all[k]->release_deadline;
+        if (d > 0 && (next < 0 || d < next)) next = d;
+    }
+    return next;
 }
 
 static void reclaim_cancel(struct frame *f)
@@ -2456,31 +2349,16 @@ static void answer_home(struct task *t, const char *verb, const char *code)
     send3(&home, verb, t->key, code);
 }
 
-/* Every program gets the screens it should have now (shown). One with other
- * screens than these gives them back first, and is frozen if left with none
- * (the shared display is only released); when no screen is lent then, the
- * outputs are scanned again. Then each that should have screens and has
- * none gets them, thawed; the keyboard and the pointer follow. Home, waiting
- * and given a screen again, is told the task it opened is "shown". */
-static void arrange(void)
+static void shutdown_show(int id);
+static void restart_show(void);
+
+/* Complete the second half of arrange() once all frames releasing screens have
+ * returned them (or been revoked at their deadline). */
+static void arrange_finish(void)
 {
-    /* A new owner will modeset the outputs. Do not leave stale DPMS ownership
-     * across the raw-master handoff or a screen rescan. */
-    if (direct_dark && ((!locked && display_front != NULL) || shutdown_how >= 0 || restart_asked)) {
-        if (screen_idle_power(1) < 0) display_changed();
-        direct_dark = 0;
-    }
     struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all);
-    for (int k = 0; k < n; k++) {
-        struct frame *f = all[k];
-        uint32_t want = 0;
-        for (int i = 0; i < nplaces; i++) want |= (uint32_t)(showing(i) == f) << i;
-        if (f->screens == 0 || f->screens == want) continue;
-        take_back(f);
-        if (want == 0 && !f->shared_display && f->pid > 0 && !f->frozen) freeze(f);
-    }
-    int lent = 0;
+    int n = frames(all), lent = 0;
+    arrange_pending = 0;
     for (int k = 0; k < n; k++) lent |= all[k]->screens != 0;
     if (!lent && (display_dirty || display_pending || nplaces == 0)) {
         int r = screen_refresh();
@@ -2497,6 +2375,10 @@ static void arrange(void)
     }
     keys_place();
     pointer_place();
+    if (!lent) {
+        if (shutdown_how >= 0 && shutdown_shown && shown_job != -1) shutdown_show(shown_job);
+        else if (restart_asked) restart_show();
+    }
     if (home_waits[0] && home.screens) {
         send3(&home, "shown", home_waits, NULL);
         home_waits[0] = '\0';
@@ -2504,13 +2386,85 @@ static void arrange(void)
     /* Start deferred memory.reclaim in background only after the destination
      * frame already owns the screen and inputs. */
     for (int k = 0; k < n; k++) {
-        if (all[k]->reclaim_pending) {
-            reclaim_start(all[k]);
+        if (all[k]->reclaim_pending) reclaim_start(all[k]);
+    }
+    if (desktop_watch >= 0) display_sync_due = 1; /* a retained frame may have returned */
+}
+
+/* Complete refresh_display() after all frames have released their screens. */
+static void arrange(void);
+static void refresh_display_finish(void)
+{
+    refresh_pending = 0;
+    display_dirty = 1;
+    arrange();
+    if (arrange_pending) return;
+    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    int n = frames(all), lent = 0;
+    for (int k = 0; k < n; k++) lent |= all[k]->screens != 0;
+    if (lent) {
+        for (int k = 0; k < n; k++) {
+            struct frame *f = all[k];
+            if (!f->screens && !f->shared_display && f->pid > 0 && !f->frozen) {
+                freeze(f);
+                reclaim_start(f);
+            }
+        }
+        say("init: refreshed outputs: %d screen%s", nplaces, nplaces == 1 ? "" : "s");
+    } else {
+        display_dirty = display_pending = 1;
+        display_refresh_at = base_monotonic_ms() < display_retry_until ? base_monotonic_ms() + 200 : -1;
+        say("init: outputs unavailable; waiting for a display change");
+    }
+}
+
+/* Advance any pending asynchronous release deadlines; returns 1 if any handoff
+ * completed so the main loop should rebuild its poll set. */
+static int release_tick(double now)
+{
+    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    int changed = 0;
+    for (int k = 0, n = frames(all); k < n; k++) {
+        struct frame *f = all[k];
+        if (f->release_deadline <= 0) continue;
+        if (now >= f->release_deadline) {
+            release_complete(f, 0);
+            changed = 1;
         }
     }
-    if (desktop_watch >= 0) {
-        display_sync_due = 1; /* a retained frame may have returned */
+    if ((arrange_pending || refresh_pending) && !frames_releasing()) {
+        if (refresh_pending) refresh_display_finish();
+        else arrange_finish();
+        changed = 1;
     }
+    return changed;
+}
+
+/* Every program gets the screens it should have now (shown). One with other
+ * screens than these gives them back first (non-blocking on PID 1's event loop),
+ * and is frozen if left with none (the shared display is only released); when no
+ * screen is lent then, the outputs are scanned again. Then each that should have
+ * screens and has none gets them, thawed; the keyboard and the pointer follow. */
+static void arrange(void)
+{
+    if (direct_dark && ((!locked && display_front != NULL) || shutdown_how >= 0 || restart_asked)) {
+        if (screen_idle_power(1) < 0) display_changed();
+        direct_dark = 0;
+    }
+    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    int n = frames(all), waiting = 0;
+    for (int k = 0; k < n; k++) {
+        struct frame *f = all[k];
+        uint32_t want = 0;
+        for (int i = 0; i < nplaces; i++) want |= (uint32_t)(showing(i) == f) << i;
+        if (f->screens == 0 || f->screens == want) continue;
+        if (!take_back_begin(f, want, 1)) waiting = 1;
+    }
+    if (waiting || frames_releasing()) {
+        arrange_pending = 1;
+        return;
+    }
+    arrange_finish();
 }
 
 /* Topology changes never freeze/restart a direct task. The shared display
@@ -2523,35 +2477,16 @@ static int refresh_display(void)
         display_refresh_at = -1;
         return 0;
     }
-    struct frame *all[2 + MAX_TASKS * MAX_DEPTH], *had[2 + MAX_TASKS * MAX_DEPTH];
-    int n = frames(all), nhad = 0;
+    struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
+    int n = frames(all), waiting = 0;
     for (int k = 0; k < n; k++) {
-        if (all[k]->screens) {
-            had[nhad++] = all[k];
-            take_back(all[k]);
-        }
+        if (all[k]->screens && !take_back_begin(all[k], 0, 0)) waiting = 1;
     }
-    display_dirty = 1;
-    arrange();
-    int lent = 0;
-    for (int k = 0; k < n; k++) lent |= all[k]->screens != 0;
-    if (lent) {
-        /* One whose screen went to another program waits, frozen. */
-        for (int k = 0; k < nhad; k++) {
-            if (!had[k]->screens && !had[k]->shared_display && had[k]->pid > 0 && !had[k]->frozen) {
-                freeze(had[k]);
-                reclaim_start(had[k]);
-            }
-        }
-        say("init: refreshed outputs: %d screen%s", nplaces, nplaces == 1 ? "" : "s");
-    } else {
-        /* Keep the tasks and their shadows. A subsequent DRM event retries
-         * even when the same connector and mode return after a disconnect. */
-        display_dirty = 1;
-        display_pending = 1;
-        display_refresh_at = base_monotonic_ms() < display_retry_until ? base_monotonic_ms() + 200 : -1;
-        say("init: outputs unavailable; waiting for a display change");
+    if (waiting || frames_releasing()) {
+        refresh_pending = 1;
+        return 1;
     }
+    refresh_display_finish();
     return 1;
 }
 
@@ -2739,7 +2674,7 @@ static int do_open(int at, char *const argv[])
 static void home_wait(char *const argv[])
 {
     join(argv, home_waits, sizeof home_waits);
-    if (home.screens) {
+    if (home.screens && !arrange_pending && home.release_deadline <= 0) {
         send3(&home, "shown", home_waits, NULL);
         home_waits[0] = '\0';
     }
@@ -2971,51 +2906,29 @@ static void do_switch(int at, int dir)
  * search is already focused. */
 static void open_search(void)
 {
-    if (nplaces <= 0) {
-        return;
-    }
+    if (nplaces <= 0) return;
     struct frame *cur = focused();
-    if (cur != NULL && strcmp(cur->name, "search") == 0) {
-        return;
-    }
-    /* If search is already open on another screen, focus that screen instead
-     * of migrating it and stranding its previous screen at home. */
+    if (cur && strcmp(cur->name, "search") == 0) return;
     for (int i = 0; i < MAX_TASKS; i++) {
         if (tasks[i].depth > 0 && strcmp(tasks[i].key, search_argv[0]) == 0) {
             int p = place_of(&tasks[i]);
-            if (p >= 0 && p < nplaces) {
-                focus_place = p;
-                keys_place();
-                return;
-            }
+            if (p >= 0 && p < nplaces) { focus_place = p; keys_place(); return; }
         }
     }
-    if (access(search_argv[0], X_OK) != 0) {
-        say("init: %s is not installed", search_argv[0]);
-        return;
-    }
+    if (access(search_argv[0], X_OK) != 0) { say("init: %s is not installed", search_argv[0]); return; }
     int at = focus_place >= 0 && focus_place < nplaces ? focus_place : 0;
     struct task *prev = at < nplaces ? places[at].task : NULL;
     if (do_open(at, search_argv) == 0) {
-        if (prev != NULL && strcmp(prev->key, search_argv[0]) != 0) {
-            search_prev = prev;
-        } else {
-            search_prev = NULL;
-        }
+        search_prev = (prev && strcmp(prev->key, search_argv[0]) != 0) ? prev : NULL;
         display_sync_due = 1;
     }
 }
 
-/* The lock screen on top of everything (lock_argv), on every screen: what
- * they showed waits as it would for home, frozen (the shared display only
- * released). Without the lock program there is no locking. */
 static void lock_start(void)
 {
     lock_start_at = -1;
     lock_shown = 0;
-    if (start(&locker, lock_argv) < 0) {
-        lock_start_at = base_monotonic_ms() + 1000;
-    }
+    if (start(&locker, lock_argv) < 0) lock_start_at = base_monotonic_ms() + 1000;
     arrange();
 }
 
@@ -3024,42 +2937,31 @@ static void write_locked_state(void)
 #ifdef LOCK_STATE_FILE
     const char *path = LOCK_STATE_FILE;
 #else
-    if (getpid() != 1) {
-        return;
-    }
+    if (getpid() != 1) return;
     const char *path = "/run/locachy/locked";
     mkdir("/run/locachy", 0755);
 #endif
     if (locked) {
         int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            close(fd);
-        }
-    } else {
-        unlink(path);
-    }
+        if (fd >= 0) close(fd);
+    } else unlink(path);
 }
 
-/* Any lock asked for while locked (the lock key, the lid, sleep, the critical
- * battery) ends an idle lock's grace, as KSldApp::lock does. */
 static void lock(void)
 {
-    if (locked) {
-        lock_grace_until = -1;
-        return;
-    }
-    lock_due = 0; /* due or not, the lock is asked for now */
+    if (locked) { lock_grace_until = -1; return; }
+    lock_due = 0;
     lock_grace_until = -1;
     if (access(lock_argv[0], X_OK) != 0) {
         say("init: %s is not installed; not locking", lock_argv[0]);
         return;
     }
-    restart_asked = 0; /* a restart question goes: the lock's screen shows */
+    restart_asked = 0;
     say("init: locking");
     lock_in_dark = blank_after > 0 && (direct_dark || shared_dark);
     locked = 1;
     write_locked_state();
-    apps_sessions_locked(1); /* their input stops, their inhibitors go */
+    apps_sessions_locked(1);
     stay_on_display = 0;
     lock_start();
 }
@@ -3073,25 +2975,19 @@ static void idle_power_wake(void)
     }
     if (shared_dark) {
         struct frame *f = display_front ? top(display_front) : NULL;
-        if (f && f->screens && f->shared_display) {
-            (void)send(f->ctl, "wake-screen", 11, MSG_DONTWAIT | MSG_NOSIGNAL);
-        }
+        if (f && f->screens && f->shared_display) (void)send(f->ctl, "wake-screen", 11, MSG_DONTWAIT | MSG_NOSIGNAL);
         shared_dark = 0;
     }
 }
 
-/* One deadline per period of activity, even if an output refuses DPMS. A
- * foreground extended-display session is not idle: leave its output and
- * lease alone, and try only after its existing hold has been released. */
 static double idle_blank_at(void)
 {
     struct frame *f = focused();
     if (blank_after <= 0 || blank_tried || direct_dark || restart_asked || shutdown_how >= 0 ||
-        !f || f->shared_display || !f->screens || (locked && !lock_shown) || held_in_front()) return -1;
+        !f || f->shared_display || !f->screens || (locked && !lock_shown) || held_in_front())
+        return -1;
     for (int i = 0; i < nplaces; i++) {
         struct frame *shown = showing(i);
-        /* Pairing and the decoder's scanout handoff also need a lit output,
-         * including the interval before extdisplay reports its live hold. */
         if (shown && strcmp(shown->name, "extdisplay") == 0) return -1;
     }
     return blank_active_at + blank_after * 1e3;
@@ -3101,22 +2997,17 @@ static void idle_blank_check(void)
 {
     double at = idle_blank_at();
     if (at >= 0 && at <= base_monotonic_ms()) {
-        blank_tried = 1;
-        /* Retain ownership of anything not rolled back after a failed off. */
-        direct_dark = 1;
+        blank_tried = direct_dark = 1;
         if (screen_idle_power(0) < 0) idle_power_wake();
     }
 }
 
-/* The lock exited 0: the screens show what they did before. */
 static void unlock(void)
 {
-    if (!locked) {
-        return;
-    }
+    if (!locked) return;
     locked = 0;
     write_locked_state();
-    apps_sessions_locked(0); /* sessions ask again: nothing resumes by itself */
+    apps_sessions_locked(0);
     lock_start_at = -1;
     idle_power_wake();
     blank_tried = 0;
@@ -3126,8 +3017,6 @@ static void unlock(void)
     display_sync_due = 1;
 }
 
-/* One bounded drain per descriptor: a busy device is polled again rather
- * than monopolizing PID 1. The descriptors are opened nonblocking. */
 enum activity_read_result { ACTIVITY_EMPTY = 0, ACTIVITY_SEEN = 1, ACTIVITY_LIMIT = 2 };
 
 static int activity_read(int fd)
@@ -3139,56 +3028,36 @@ static int activity_read(int fd)
     return ACTIVITY_LIMIT;
 }
 
-/* Every keyboard, mouse, touchpad, touch screen and pen (pointer_lend's
- * devices), read only to see that there was input: the program on the screen
- * reads copies of its own, and nothing is grabbed. Keep still-live descriptors
- * across unrelated uevents (e.g. a charger change) so unread events stay in
- * their queues; drain and close any descriptor that went away or is not evdev.
- * Returns 1 if a closed descriptor still held unread input. */
 static int activity_open(void)
 {
     char paths[MAX_ACTIVITY][POINTER_PATH];
     int seen = 0;
-    size_t keep = 0;
-    if (afd != NULL) {
-        for (size_t i = 0; i < nafd; i++) {
-            int version;
-            if (ioctl(afd[i], EVIOCGVERSION, &version) >= 0) {
-                afd[keep++] = afd[i];
-                continue;
-            }
-            struct pollfd p = { .fd = afd[i], .events = POLLIN };
-            if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) seen |= activity_read(afd[i]) != ACTIVITY_EMPTY;
-            close(afd[i]);
-        }
-        nafd = keep;
+    size_t keep = 0, nfresh = 0;
+    for (size_t i = 0; afd && i < nafd; i++) {
+        int version;
+        if (ioctl(afd[i], EVIOCGVERSION, &version) >= 0) { afd[keep++] = afd[i]; continue; }
+        struct pollfd p = { .fd = afd[i], .events = POLLIN };
+        if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) seen |= activity_read(afd[i]) != ACTIVITY_EMPTY;
+        close(afd[i]);
     }
-    size_t nfresh = 0;
+    nafd = keep;
     int *fresh = pointer_lend(&nfresh, paths, MAX_ACTIVITY);
-    if (nfresh > 0 && fresh != NULL) {
+    if (nfresh > 0 && fresh) {
         int *merged = realloc(afd, (nafd + nfresh) * sizeof *merged);
-        if (merged != NULL) {
+        if (merged) {
             afd = merged;
             for (size_t i = 0; i < nfresh; i++) {
                 int have = 0;
-                for (size_t k = 0; k < nafd && !have; k++) {
-                    have = input_same(afd[k], fresh[i]);
-                }
-                if (have || nafd >= MAX_ACTIVITY) {
-                    close(fresh[i]);
-                } else {
-                    afd[nafd++] = fresh[i];
-                }
+                for (size_t k = 0; k < nafd && !have; k++) have = input_same(afd[k], fresh[i]);
+                if (have || nafd >= MAX_ACTIVITY) close(fresh[i]);
+                else afd[nafd++] = fresh[i];
             }
         } else {
             for (size_t i = 0; i < nfresh; i++) close(fresh[i]);
         }
     }
     free(fresh);
-    if (nafd == 0) {
-        free(afd);
-        afd = NULL;
-    }
+    if (!nafd) { free(afd); afd = NULL; }
     return seen;
 }
 
@@ -3481,9 +3350,8 @@ static void gone(struct frame *f)
     const char *name = f->name;
 
     if (f == &locker) {
-        if (status == 0) {
-            unlock();
-        } else if (locked) {
+        if (status == 0) unlock();
+        else if (locked) {
             say("init: the lock ended (status %d); starting it again", status);
             lock_start_at = base_monotonic_ms() + 500;
         }
@@ -3492,49 +3360,36 @@ static void gone(struct frame *f)
     if (f == &home) {
         say("init: starting home again");
         home_waits[0] = '\0';
-        if (start(&home, home_argv) == 0) {
-            arrange();
-        }
+        if (start(&home, home_argv) == 0) arrange();
         return;
     }
     for (int i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
-        if (t->depth == 0 || f < t->f || f >= t->f + MAX_DEPTH) {
-            continue;
-        }
-        if (f != &t->f[t->depth - 1]) {
-            say("init: %s left the middle of task %s", name, t->key);
-            return;
-        }
+        if (t->depth == 0 || f < t->f || f >= t->f + MAX_DEPTH) continue;
+        if (f != &t->f[t->depth - 1]) { say("init: %s left the middle of task %s", name, t->key); return; }
         t->depth--;
         char code[12];
         snprintf(code, sizeof code, "%d", status);
         if (t->depth > 0) {
             arrange(); /* the one below has its screens again, if the task is on any */
             send3(top(t), "returned", name, code);
-        } else {
-            int was_search = strcmp(t->key, search_argv[0]) == 0;
-            int restore_at = was_search ? place_of(t) : -1;
-            if (search_prev == t) {
-                search_prev = NULL;
-            }
-            unplace(t);
-            /* Restore the displaced task only when search was cancelled (status 0).
-             * A non-zero exit (status 2 = launched a result) leaves home / the
-             * opened target in front instead of burying home behind search_prev. */
-            if (was_search && status == 0 && restore_at >= 0 && restore_at < nplaces &&
-                search_prev != NULL && search_prev->depth > 0 &&
-                !search_prev->f[0].shared_display && place_of(search_prev) < 0) {
-                places[restore_at].task = search_prev;
-                focus_place = restore_at;
-            }
-            if (was_search) {
-                search_prev = NULL;
-            }
-            answer_home(t, "ended", code);
-            arrange();
-            display_sync_due = 1;
+            return;
         }
+        int was_search = strcmp(t->key, search_argv[0]) == 0;
+        int restore_at = was_search ? place_of(t) : -1;
+        if (search_prev == t) search_prev = NULL;
+        unplace(t);
+        /* Restore the displaced task only when search was cancelled (status 0). */
+        if (was_search && status == 0 && restore_at >= 0 && restore_at < nplaces &&
+            search_prev && search_prev->depth > 0 && !search_prev->f[0].shared_display &&
+            place_of(search_prev) < 0) {
+            places[restore_at].task = search_prev;
+            focus_place = restore_at;
+        }
+        if (was_search) search_prev = NULL;
+        answer_home(t, "ended", code);
+        arrange();
+        display_sync_due = 1;
         return;
     }
 }
@@ -3544,34 +3399,19 @@ static void reap_all(int ms)
 {
     for (int i = 0; i < ms / 50; i++) {
         pid_t pid;
-        while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
-        }
-        if (pid < 0) {
-            return; /* none left */
-        }
+        while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {}
+        if (pid < 0) return; /* none left */
         usleep(50000);
     }
 }
 
-/* Power off or reboot (how: RB_POWER_OFF, RB_AUTOBOOT) cleanly: everything
- * else is asked to end (SIGTERM), and killed 2 s later (SIGKILL reaches
- * frozen programs too); the ESP is unmounted, the log saved and the root made
- * read-only, so neither needs repairing at the next boot. */
 #ifndef SWAP_FLAG_DISCARD_ONCE
 #define SWAP_FLAG_DISCARD_ONCE 0x20000 /* as util-linux has it: the whole area, at swapon */
 #endif
-/* What the swap held dropped from the disk, a hibernation image the machine
- * came back from included (the kernel only puts the swap's signature back):
- * swapon's discard of everything but the header, as at boot. The swap opens
- * with the TPM and nothing typed, so nothing of a past session stays in it.
- * Nothing on a disk without discards. */
 static void wipe_swap(void)
 {
     if (!swap_dev[0]) return;
-    if (swapoff(swap_dev) < 0) {
-        say("init: swapoff %s: %s", swap_dev, strerror(errno));
-        return;
-    }
+    if (swapoff(swap_dev) < 0) { say("init: swapoff %s: %s", swap_dev, strerror(errno)); return; }
     if (swapon(swap_dev, SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_ONCE) < 0) {
         say("init: swapon %s to discard it: %s", swap_dev, strerror(errno));
         return;
@@ -3580,29 +3420,17 @@ static void wipe_swap(void)
     say("init: %s: its content discarded", swap_dev);
 }
 
-/* Mount secondary storage volumes from /etc/locachy/volumes.json after drivers
- * load (non-fatal: a missing secondary disk must never block boot), and unmount
- * / close their LUKS mappers cleanly with a bounded wait at shutdown. The
- * mount's wait is not bounded (as before): a mount halfway is left to finish. */
 #define STORAGE_TOOL "/usr/local/bin/locachy-storage"
 static void storage_all(int mount)
 {
     char *const argv[] = { "locachy-storage", mount ? "mount-all" : "umount-all", NULL };
-    if (access("/etc/locachy/volumes.json", R_OK) != 0 || access(STORAGE_TOOL, X_OK) != 0) {
-        return;
-    }
+    if (access("/etc/locachy/volumes.json", R_OK) != 0 || access(STORAGE_TOOL, X_OK) != 0) return;
     double t0 = uptime();
-    if (mount) {
-        say("init: mounting storage volumes at %.3f s", t0);
-    }
-    /* umount-all: its output where process 1's goes, at most 5 s */
+    if (mount) say("init: mounting storage volumes at %.3f s", t0);
     int st = run(STORAGE_TOOL, argv, mount ? SPAWN_LOG : 0, NULL, mount ? 0 : 5000);
-    if (st != 0) {
+    if (st != 0)
         say("init: locachy-storage %s exited with status %d%s", argv[1], st, mount ? " (continuing boot)" : "");
-    }
-    if (mount) {
-        say("init: storage volumes checked at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
-    }
+    if (mount) say("init: storage volumes checked at %.3f s (%.0f ms)", uptime(), (uptime() - t0) * 1000);
 }
 
 static void shutdown_hooks(void);
@@ -3617,71 +3445,38 @@ static void shut_down(int how)
     reap_all(2000);
     storage_all(0);
     wipe_swap();
-    if (esp_dev[0] && umount("/efi") < 0) {
-        say("init: umount /efi: %s", strerror(errno));
-    }
+    if (esp_dev[0] && umount("/efi") < 0) say("init: umount /efi: %s", strerror(errno));
     save_log();
     sync();
-    if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0) {
+    if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0)
         say("init: cannot make / read-only: %s", strerror(errno));
-    }
     reboot(how);
 }
 
-/*
- * A system job (locachy-jobs, tools/JOBS.md) runs in a cgroup of its own,
- * JOBS_CGROUP/job-ID, one at a time; the service starts the next queued one
- * as soon as one ends. Ended midway, pacman or a firmware write leaves the
- * system half changed, so a power off or reboot asked for while one runs
- * waits for it: nothing gets the screens (showing), process 1's own and the
- * log say which job and how to go ahead, and each job's cgroup.events is
- * watched (inotify: the kernel marks it modified when "populated" changes),
- * the folder too, for the next one. Once none has run for JOBS_QUIET_MS (the
- * next queued one would have started), the shutdown goes on. Process 1 looks
- * at nothing else of the jobs: the queue is the service's, which runs on
- * meanwhile, as everything else does; the state file only names the kind.
- *
- * It goes ahead at once (force) on poweroff --force and reboot --force
- * (systemd's immediate signals SIGRTMIN+14 and +15 by number; jobs.h),
- * and when a person asks again
- * while it waits (person_asked). What programs ask for (home, poweroff and
- * reboot without --force, the critical battery) waits; asked again, the last
- * request says which of the two it is. Only the critical battery's waits for
- * a time (battery_power_off).
- */
 #define JOBS_QUIET_MS 1000
 #define AGAIN_MS 1000            /* asking again: a new press, not the last one held or seen twice */
 #define BATTERY_JOB_WAIT_MS 60000
 static double shutdown_by = -1;  /* ms: it goes ahead then, a job or not; -1: never */
 static double jobs_quiet_at = -1; /* ms: no job has run since before then; -1: one runs */
 static int jobs_watch = -1;      /* inotify, while it waits; -1: none (then looked at once a second) */
-static int shutdown_shown;       /* the screens are process 1's */
-static int shown_job = -1;       /* the job its screen names (0: none runs) */
 static double asked_at = -1;     /* ms: the last Ctrl+Alt+Del or power button */
 
-/* What it waits for (positive ID, 0: none, -2: unknown), on its own screen and in
- * the log. In English: process 1 draws with Terminus alone, which has no CJK
- * (its boot passphrase prompt too). */
 static void shutdown_show(int id)
 {
     char kind[32] = "", head[160], job[96];
     const char *going = shutdown_how == RB_POWER_OFF ? "powering off" : "rebooting";
 
     shown_job = id;
-    if (id > 0) {
-        jobs_read_kind_at(JOBS_DIR, id, kind, sizeof kind);
-    }
-    if (shutdown_by >= 0) {
+    if (id > 0) jobs_read_kind_at(JOBS_DIR, id, kind, sizeof kind);
+    if (shutdown_by >= 0)
         snprintf(head, sizeof head, "LOCachy: battery critical: %s once the system job ends, in %.0f s at most.",
                  going, (shutdown_by - base_monotonic_ms()) / 1e3);
-    } else {
+    else
         snprintf(head, sizeof head, "LOCachy: %s once the system job ends.", going);
-    }
     if (id > 0) {
         char bound[48] = "";
-        if (shutdown_by >= 0) {
+        if (shutdown_by >= 0)
             snprintf(bound, sizeof bound, " (critical battery: %.0f s at most)", (shutdown_by - base_monotonic_ms()) / 1e3);
-        }
         snprintf(job, sizeof job, "System job %d runs%s%s.", id, kind[0] ? ": " : "", kind);
         say("init: %s: waiting for system job %d (%s) to end%s; to go ahead now, cutting it: Ctrl+Alt+Del "
             "(reboot), poweroff --force, reboot --force", going, id, kind[0] ? kind : "kind unknown", bound);
@@ -3697,95 +3492,64 @@ static void shutdown_show(int id)
     each_screen(page_draw, &page);
 }
 
-/* The system jobs' drain (locachy-jobs, JOBS_CONTROL): asked when a power off
- * or reboot starts to wait, so that nothing new is accepted, and answered
- * "drained EPOCH" once no job is accepted, queued or running. Without the
- * service (or a connection it does not take) nothing can start: drained at
- * once, and the cgroups of jobs that run are still watched. */
 static int drain_fd = -1;
 static unsigned long long drain_epoch;
 static int drained;
 
 static void drain_begin(void)
 {
+    if (drain_fd >= 0 || drained) return;
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     char text[64];
-    int fd, n, path;
-
-    if (drain_fd >= 0 || drained) {
-        return;
-    }
     drain_epoch = (unsigned long long)base_monotonic_ms() + 1;
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    /* A socket path that does not fit is a service that cannot be reached. */
-    path = snprintf(a.sun_path, sizeof a.sun_path, "%s/control", JOBS_DIR);
-    n = snprintf(text, sizeof text, "drain%c%llu", 0, drain_epoch); /* fields NUL separated */
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int path = snprintf(a.sun_path, sizeof a.sun_path, "%s/control", JOBS_DIR);
+    int n = snprintf(text, sizeof text, "drain%c%llu", 0, drain_epoch);
     if (fd >= 0 && path > 0 && path < (int)sizeof a.sun_path && n > 0 && n < (int)sizeof text &&
-        connect(fd, (struct sockaddr *)&a, sizeof a) == 0 && send(fd, text, (size_t)n, MSG_NOSIGNAL) == n) {
+        connect(fd, (struct sockaddr *)&a, sizeof a) == 0 &&
+        send(fd, text, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) == n) {
         drain_fd = fd;
         say("init: the system jobs are asked to drain (epoch %llu)", drain_epoch);
         return;
     }
-    if (fd >= 0) {
-        close(fd);
-    }
+    if (fd >= 0) close(fd);
     drained = 1;
 }
 
-/* The service's answer, read without waiting. Its end counts as drained too:
- * it has gone, and what it accepted cannot start without it. */
 static void drain_look(void)
 {
+    if (drain_fd < 0) return;
     char text[64];
-    ssize_t n;
-
-    if (drain_fd < 0) {
-        return;
-    }
-    n = recv(drain_fd, text, sizeof text - 1, MSG_DONTWAIT);
-    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-        return;
-    }
+    ssize_t n = recv(drain_fd, text, sizeof text - 1, MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
     close(drain_fd);
     drain_fd = -1;
     if (n > 8) {
         text[n] = '\0';
-        if (strncmp(text, "drained", 7) == 0 && strtoull(text + 8, NULL, 10) == drain_epoch) {
+        if (strncmp(text, "drained", 7) == 0 && strtoull(text + 8, NULL, 10) == drain_epoch)
             say("init: the system jobs have drained");
-        }
     }
     drained = 1;
 }
 
 static void shutdown_go(int how)
 {
-    if (jobs_watch >= 0) {
-        close(jobs_watch);
-        jobs_watch = -1;
-    }
-    if (drain_fd >= 0) {
-        close(drain_fd);
-        drain_fd = -1;
-    }
-    drained = 0;
+    if (jobs_watch >= 0) { close(jobs_watch); jobs_watch = -1; }
+    if (drain_fd >= 0) { close(drain_fd); drain_fd = -1; }
+    drained = shutdown_shown = 0;
     shutdown_how = -1;
     shutdown_at = shutdown_by = jobs_quiet_at = -1;
-    shutdown_shown = 0;
     shut_down(how);
 }
 
-/* Power off or reboot (how) once no system job runs; force: at once.
- * bound_ms >= 0: a job gets that long at most (the critical battery). */
 static void shutdown_request(int how, int force, int bound_ms)
 {
     const char *what = how == RB_POWER_OFF ? "power off" : "reboot";
     char kind[32];
     int id;
 
-    restart_asked = 0; /* a restart question goes: this answers for the machine (the battery, poweroff) */
-    if (!force && shutdown_how < 0) {
-        drain_begin(); /* from here nothing new is taken; drained says when none is left */
-    }
+    restart_asked = 0;
+    if (!force && shutdown_how < 0) drain_begin();
     int n = jobs_running_cgroups_at(JOBS_CGROUP, jobs_watch, &id);
     if (force || (shutdown_how < 0 && n == 0 && drained)) {
         if (id > 0) {
@@ -3802,44 +3566,31 @@ static void shutdown_request(int how, int force, int bound_ms)
         if (jobs_watch < 0 || inotify_add_watch(jobs_watch, JOBS_CGROUP, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
                                              IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR) < 0) {
             say("init: cannot watch %s: %s; looking at it once a second", JOBS_CGROUP, strerror(errno));
-            if (jobs_watch >= 0) {
-                close(jobs_watch);
-                jobs_watch = -1;
-            }
+            if (jobs_watch >= 0) { close(jobs_watch); jobs_watch = -1; }
         }
         shutdown_shown = 0;
-        jobs_quiet_at = -1;
-        shutdown_by = -1;
+        jobs_quiet_at = shutdown_by = -1;
     } else {
         say("init: %s asked for, once no system job runs", what);
     }
-    if (how != shutdown_how || (bound_ms >= 0 && (shutdown_by < 0 || base_monotonic_ms() + bound_ms < shutdown_by))) {
-        shown_job = -1; /* said again */
-    }
+    double now = base_monotonic_ms();
+    int tighter = bound_ms >= 0 && (shutdown_by < 0 || now + bound_ms < shutdown_by);
+    if (how != shutdown_how || tighter) shown_job = -1;
     shutdown_how = how;
-    if (bound_ms >= 0 && (shutdown_by < 0 || base_monotonic_ms() + bound_ms < shutdown_by)) {
-        shutdown_by = base_monotonic_ms() + bound_ms;
-    }
-    shutdown_at = base_monotonic_ms(); /* shutdown_look at once */
+    if (tighter) shutdown_by = now + bound_ms;
+    shutdown_at = now;
 }
 
-/* While a shutdown waits: at once (the screens become process 1's), when a
- * job's cgroup or their folder changed (jobs_watch), at shutdown_at (the
- * quiet time's end, the bound; without the watch, once a second). */
 static void shutdown_look(void)
 {
     int id;
-
     if (jobs_watch >= 0 && base_inotify_drain(jobs_watch, 8, NULL, NULL) < 0) {
         say("init: job watch failed: %s; looking once a second", strerror(errno));
         close(jobs_watch);
         jobs_watch = -1;
     }
     drain_look();
-    if (!shutdown_shown) {
-        shutdown_shown = 1;
-        arrange(); /* nothing gets the screens: they show process 1's */
-    }
+    if (!shutdown_shown) { shutdown_shown = 1; arrange(); }
     int n = jobs_running_cgroups_at(JOBS_CGROUP, jobs_watch, &id);
     if (n < 0 && jobs_watch >= 0) {
         say("init: cannot watch or check system jobs: %s; looking once a second", strerror(errno));
@@ -3849,12 +3600,10 @@ static void shutdown_look(void)
         say("init: cannot confirm system job state: %s", strerror(errno));
     }
     double now = base_monotonic_ms();
-    if (n != 0) {
-        jobs_quiet_at = -1;
-    } else if (jobs_quiet_at < 0) {
-        jobs_quiet_at = now + JOBS_QUIET_MS;
-    }
-    if (n != 0 && shutdown_by >= 0 && now >= shutdown_by) {
+    if (n != 0) jobs_quiet_at = -1;
+    else if (jobs_quiet_at < 0) jobs_quiet_at = now + JOBS_QUIET_MS;
+    int bound_passed = shutdown_by >= 0 && now >= shutdown_by;
+    if (n != 0 && bound_passed) {
         if (id > 0) {
             char kind[32];
             jobs_read_kind_at(JOBS_DIR, id, kind, sizeof kind);
@@ -3866,29 +3615,24 @@ static void shutdown_look(void)
         shutdown_go(shutdown_how);
         return;
     }
-    int bound_passed = shutdown_by >= 0 && now >= shutdown_by;
     if (n == 0 && (drained || bound_passed) && (now >= jobs_quiet_at || bound_passed)) {
         shutdown_go(shutdown_how);
         return;
     }
     int shown = id > 0 ? id : n < 0 ? -2 : 0;
-    if (shown != shown_job) shutdown_show(shown);
+    if (shown != shown_job) {
+        if (arrange_pending) shown_job = shown;
+        else shutdown_show(shown);
+    }
     shutdown_at = n == 0 && (drained || jobs_quiet_at > now) ? jobs_quiet_at :
                   (n < 0 || jobs_watch < 0) ? now + 1000 : -1;
-    if (shutdown_by >= 0 && (shutdown_at < 0 || shutdown_by < shutdown_at)) {
-        shutdown_at = shutdown_by;
-    }
+    if (shutdown_by >= 0 && (shutdown_at < 0 || shutdown_by < shutdown_at)) shutdown_at = shutdown_by;
 }
 
-/* Ctrl+Alt+Del with nothing going down asks first (KEYBOARDS.md): a question
- * on process 1's own screen, the programs' screens taken as while a shutdown
- * waits (showing). What it would wait for is said. */
 static void restart_show(void)
 {
     char job[128] = "No system job runs.", kind[32] = "";
-    int id;
-
-    int n = jobs_running_cgroups_at(JOBS_CGROUP, jobs_watch, &id);
+    int id, n = jobs_running_cgroups_at(JOBS_CGROUP, jobs_watch, &id);
     if (id > 0) {
         jobs_read_kind_at(JOBS_DIR, id, kind, sizeof kind);
         snprintf(job, sizeof job, "System job %d runs%s%s: the restart waits for it to end.", id,
@@ -3900,119 +3644,57 @@ static void restart_show(void)
     each_screen(page_draw, &page);
 }
 
-/* A key while it asks: y restarts (the usual wait for system jobs), n or
- * Esc gives the screens back as they were; any other key waits. */
 static void restart_key(int key)
 {
-    if (!restart_asked) {
-        return;
-    }
-    if (key == 'y' || key == 'Y') {
-        say("init: restart: yes");
-        shutdown_request(RB_AUTOBOOT, 0, -1);
-    } else if (key == 'n' || key == 'N' || key == 27) {
-        restart_asked = 0;
-        say("init: restart: no, staying");
-        arrange();
-    }
+    if (!restart_asked) return;
+    if (key == 'y' || key == 'Y') { say("init: restart: yes"); shutdown_request(RB_AUTOBOOT, 0, -1); }
+    else if (key == 'n' || key == 'N' || key == 27) { restart_asked = 0; say("init: restart: no, staying"); arrange(); }
 }
 
-/* Ctrl+Alt+Del (how: RB_AUTOBOOT) or the power button (RB_POWER_OFF): a
- * person asks. Ctrl+Alt+Del with nothing going down asks first (not while
- * locked, as its key is not acted on there; asked already, nothing more).
- * While a shutdown waits that is asking again: it goes ahead at once, as its
- * screen says. Within AGAIN_MS of the last one it is that press still
- * (Delete repeats while held) or seen on another device: nothing. */
 static void person_asked(int how)
 {
     double last = asked_at;
-
     asked_at = base_monotonic_ms();
-    if (last >= 0 && asked_at - last < AGAIN_MS) {
-        return;
-    }
+    if (last >= 0 && asked_at - last < AGAIN_MS) return;
     if (how == RB_AUTOBOOT && shutdown_how < 0) {
-        if (locked || restart_asked) {
-            return;
-        }
+        if (locked || restart_asked) return;
         say("init: Ctrl+Alt+Del: asking whether to restart");
         restart_asked = 1;
-        arrange(); /* nothing gets the screens: they show the question */
-        restart_show();
+        arrange();
         return;
     }
     say(how == RB_AUTOBOOT ? "init: Ctrl+Alt+Del" : "init: power button");
     shutdown_request(how, shutdown_how >= 0, -1);
 }
 
-/* Process 1 also reads the lent keyboards. While a foreground session
- * holds them for remote input, observe activity but do not dispatch local
- * actions. The separate power/lid devices still follow their own path. */
 static void keyboard_action(int key)
 {
-    /* The compositor consumes its own global keybinds before notifying
-     * us; acting on this observer would race delivery. */
-    int shared = display_front != NULL;
-    int held = frame_holding(focused());
-    if (restart_asked) {
-        restart_key(key);
-    } else if (!held) {
-        if (key == K_HOME && !locked && !shared) {
-            go_home(focus_place);
-        } else if (key == K_ACT_SEARCH && !locked && !shared) {
-            open_search();
-        } else if (key == K_ACT_LOCK && !shared) {
-            lock();
-        } else if (!locked && ctrl_alt_del(key)) {
-            person_asked(RB_AUTOBOOT);
-        }
+    int shared = display_front != NULL, held = frame_holding(focused());
+    if (restart_asked) restart_key(key);
+    else if (!held) {
+        if (key == K_HOME && !locked && !shared) go_home(focus_place);
+        else if (key == K_ACT_SEARCH && !locked && !shared) open_search();
+        else if (key == K_ACT_LOCK && !shared) lock();
+        else if (!locked && ctrl_alt_del(key)) person_asked(RB_AUTOBOOT);
     }
-    if (key != 0 && (key != K_ACT_LOCK || held) && !restart_asked) {
-        input_seen();
-    }
+    if (key != 0 && (key != K_ACT_LOCK || held) && !restart_asked) input_seen();
 }
 
-static void power_off(void)
-{
-    shutdown_request(RB_POWER_OFF, 0, -1);
-}
+static void power_off(void) { shutdown_request(RB_POWER_OFF, 0, -1); }
+static void restart(void) { shutdown_request(RB_AUTOBOOT, 0, -1); }
+static void battery_power_off(void) { shutdown_request(RB_POWER_OFF, 0, BATTERY_JOB_WAIT_MS); }
 
-static void restart(void)
-{
-    shutdown_request(RB_AUTOBOOT, 0, -1);
-}
-
-/* The critical battery's power off where it cannot hibernate: a system job
- * that runs gets BATTERY_JOB_WAIT_MS to end, then the machine powers off all
- * the same, saying so. Cut at once, pacman or a firmware write is left half
- * done for certain; waited for without end, the battery would end it too,
- * with the root still writable. */
-static void battery_power_off(void)
-{
-    shutdown_request(RB_POWER_OFF, 0, BATTERY_JOB_WAIT_MS);
-}
-
-/* Whether token is one of list's words (separated by blanks or commas; a
- * word in [brackets], as sysfs marks the one in use, counts as the word). */
 static int token_in_list(const char *list, const char *token)
 {
     size_t tlen = strlen(token);
-    if (tlen == 0) {
-        return 0;
-    }
-    const char *separators = " ,\t\n\r";
-    const char *p = list;
+    if (!tlen) return 0;
+    const char *sep = " ,\t\n\r", *p = list;
     while (*p) {
-        const char *start = p + strspn(p, separators);
-        size_t len = strcspn(start, separators);
+        const char *start = p + strspn(p, sep);
+        size_t len = strcspn(start, sep);
         p = start + len;
-        if (len >= 2 && start[0] == '[' && start[len - 1] == ']') {
-            start++;
-            len -= 2;
-        }
-        if (len == tlen && memcmp(start, token, tlen) == 0) {
-            return 1;
-        }
+        if (len >= 2 && start[0] == '[' && start[len - 1] == ']') { start++; len -= 2; }
+        if (len == tlen && memcmp(start, token, tlen) == 0) return 1;
     }
     return 0;
 }
@@ -4025,49 +3707,18 @@ struct settings_read {
     char power_profile[16];
 };
 
-/* One setting of rc.conf (base.h) for process 1; the other settings belong
- * to the programs that read them (as in BSD's rc.conf):
- *   hibernate_after="SECONDS"   asleep with the lid closed, then hibernate
- *                               (default 30), on mains power as on battery
- *   lid_holdoff="SECONDS"       for that long after boot and after each
- *                               sleep the lid only locks; then whether it is
- *                               closed counts, once (default 30, logind's
- *                               HoldoffTimeoutSec: screens and docks that
- *                               appear late are seen; 0: at once)
- *   battery_critical="PERCENT"  on battery at or below it: hibernate, or
- *                               power off without a resume device, 20 s
- *                               after the warning (default 5; 0: never); a
- *                               system job that runs gets 60 s more to end
- *   mem_sleep="deep"            how the machine suspends: "deep" (S3),
- *                               "s2idle" or "shallow"; unset, the kernel's
- *                               choice (a machine profile sets it)
- *   login_skip="1"              not locked at boot (key_lock and auto-lock)
- *   auto_lock="0"               no automatic lock (lid, sleep, hibernate, idle)
- *   lock_after="MINUTES"        locked after that long without input
- *                               (default 10; 0: never)
- *   lock_grace="SECONDS"        after an idle lock, input this soon unlocks
- *                               without the password (0..900, default 5;
- *                               0: at once; always 0 with lock_mode="high")
- *   auto_blank="1"              turn off idle displays (default: off)
- *   blank_after="MINUTES"       display-off delay (1..60, default 5)
- *   service_NAME="COMMAND"      a service (shell command line) */
 #define SR(field) offsetof(struct settings_read, field)
 static const struct setting_key {
     const char *name;
-    size_t offset;          /* the int (or, with size, the string) in struct settings_read */
-    const char *word;       /* a switch: 1 when the value is word */
-    const char *choices;    /* one of these; empty: dflt; another: said, then left out (a
-                             * string of size bytes) or dflt (a number, size 0) */
-    const char *dflt;
+    size_t offset;
+    const char *word, *choices, *dflt;
     size_t size;
-    int digits, min, max, fallback; /* a number: digits only (5 at most) if digits,
-                                     * min..max, else leave unchanged when fallback < 0 */
+    int digits, min, max, fallback;
 } setting_keys[] = {
     { "hibernate_after", SR(hibernate_after), .min = 1, .max = INT_MAX, .fallback = -1 },
     { "lid_holdoff", SR(lid_holdoff), .digits = 1, .max = INT_MAX, .fallback = -1 },
     { "battery_critical", SR(battery_critical), .digits = 1, .max = 50, .fallback = -1 },
     { "login_skip", SR(login_skip), .word = "1" },
-    /* mem_sleep "": rc.conf takes a profile's back */
     { "mem_sleep", SR(mem_sleep), .choices = "deep, s2idle, shallow", .dflt = "",
       .size = sizeof ((struct settings_read *)0)->mem_sleep },
     { "power_profile", SR(power_profile), .choices = "auto, power, balanced, performance", .dflt = "auto",
@@ -4079,21 +3730,16 @@ static void setting(const char *name, const char *value, void *arg)
 {
     struct settings_read *next = arg;
     int number = value[0] && strspn(value, "0123456789") == strlen(value) && strlen(value) < 6;
-    const struct setting_key *k = setting_keys;
-    while (k < setting_keys + sizeof setting_keys / sizeof *setting_keys && strcmp(name, k->name) != 0) {
-        k++;
-    }
-    if (k < setting_keys + sizeof setting_keys / sizeof *setting_keys) {
+    const struct setting_key *k = setting_keys, *end = setting_keys + sizeof setting_keys / sizeof *setting_keys;
+    while (k < end && strcmp(name, k->name) != 0) k++;
+    if (k < end) {
         char *field = (char *)next + k->offset;
         int v = atoi(value);
         if (k->word) {
             *(int *)field = strcmp(value, k->word) == 0;
         } else if (!k->choices) {
-            if ((!k->digits || number) && v >= k->min && v <= k->max) {
-                *(int *)field = v;
-            } else if (k->fallback >= 0) {
-                *(int *)field = k->fallback;
-            }
+            if ((!k->digits || number) && v >= k->min && v <= k->max) *(int *)field = v;
+            else if (k->fallback >= 0) *(int *)field = k->fallback;
         } else {
             const char *choice = value[0] ? value : k->dflt;
             if (value[0] && !token_in_list(k->choices, value)) {
@@ -4102,28 +3748,18 @@ static void setting(const char *name, const char *value, void *arg)
                 if (k->size) return;
                 choice = k->dflt;
             }
-            if (k->size) {
-                snprintf(field, k->size, "%s", choice);
-            } else {
-                *(int *)field = atoi(choice);
-            }
+            if (k->size) snprintf(field, k->size, "%s", choice);
+            else *(int *)field = atoi(choice);
         }
     } else if (strncmp(name, "service_", 8) == 0 && !next->failed) {
         if (strlen(value) >= sizeof services[0].command) {
             say("init: rc.conf: %s is too long; left out", name);
             return;
         }
-        for (size_t i = 0; i < next->count; i++) {
-            if (strcmp(next->services[i].command, value) == 0) {
-                return;
-            }
-        }
+        for (size_t i = 0; i < next->count; i++) if (strcmp(next->services[i].command, value) == 0) return;
         struct service *p = next->count >= SIZE_MAX / sizeof *p ? NULL :
                             realloc(next->services, (next->count + 1) * sizeof *p);
-        if (p == NULL) {
-            next->failed = 1;
-            return;
-        }
+        if (!p) { next->failed = 1; return; }
         next->services = p;
         struct service *s = &p[next->count++];
         memset(s, 0, sizeof *s);
@@ -4135,50 +3771,27 @@ static void apply_hostname(void)
 {
     char name[65] = "locachy", raw[128];
     FILE *f = fopen("/etc/hostname", "re");
-    if (f) {
-        while (fgets(raw, sizeof raw, f)) {
-            char *hash = strchr(raw, '#');
-            if (hash) *hash = '\0';
-            char *s = raw + strspn(raw, " \t\r\n");
-            size_t len = strcspn(s, " \t\r\n");
-            if (len > 0 && len < sizeof name) {
-                int ok = isalnum((unsigned char)s[0]) && isalnum((unsigned char)s[len - 1]);
-                for (size_t i = 0; i < len && ok; i++) {
-                    unsigned char c = (unsigned char)s[i];
-                    ok = isalnum(c) || c == '-' || c == '.';
-                }
-                if (ok) {
-                    memcpy(name, s, len);
-                    name[len] = '\0';
-                }
-                break;
-            }
+    while (f && fgets(raw, sizeof raw, f)) {
+        char *hash = strchr(raw, '#');
+        if (hash) *hash = '\0';
+        char *s = raw + strspn(raw, " \t\r\n");
+        size_t len = strcspn(s, " \t\r\n");
+        if (len > 0 && len < sizeof name) {
+            int ok = isalnum((unsigned char)s[0]) && isalnum((unsigned char)s[len - 1]);
+            for (size_t i = 0; i < len && ok; i++) ok = isalnum((unsigned char)s[i]) || s[i] == '-' || s[i] == '.';
+            if (ok) { memcpy(name, s, len); name[len] = '\0'; }
+            break;
         }
-        fclose(f);
     }
-    if (sethostname(name, strlen(name)) < 0) {
-        say("init: sethostname %s: %s", name, strerror(errno));
-    }
+    if (f) fclose(f);
+    if (sethostname(name, strlen(name)) < 0) say("init: sethostname %s: %s", name, strerror(errno));
 }
 
-/* Whether a service's process tree still has a process (a zombie included):
- * the group its session is, which kill(-tree) reaches. */
-static int tree_alive(const struct service *s)
-{
-    return s->tree > 0 && kill(-s->tree, 0) == 0;
-}
-
-/* Whether a service is to be started now: not running, not taken out of
- * rc.conf (retiring), and its restart time has come. */
-static int service_due(const struct service *s, double now)
-{
-    return s->pid == 0 && !s->retiring && s->restart_at <= now;
-}
+static int tree_alive(const struct service *s) { return s->tree > 0 && kill(-s->tree, 0) == 0; }
+static int service_due(const struct service *s, double now) { return s->pid == 0 && !s->retiring && s->restart_at <= now; }
 
 enum service_event { SERVICE_WANTED, SERVICE_RETIRED, SERVICE_REAPED, SERVICE_CHECK };
 
-/* Return 0 when this record is no longer needed. The snapshot has already
- * reserved room for the old record before a retire event can send signals. */
 static int service_step(struct service *s, enum service_event event, double now)
 {
     switch (event) {
@@ -4188,7 +3801,6 @@ static int service_step(struct service *s, enum service_event event, double now)
         break;
     case SERVICE_RETIRED:
         if (s->pid == 0 && !tree_alive(s)) return 0;
-        /* The new leader may not have its group yet; signal it directly too. */
         kill(-(s->pid > 0 ? s->pid : s->tree), SIGTERM);
         if (s->pid > 0) kill(s->pid, SIGTERM);
         s->retiring = 1;
@@ -4199,7 +3811,7 @@ static int service_step(struct service *s, enum service_event event, double now)
         s->restart_at = s->retiring ? 0 : now + 5000;
         break;
     case SERVICE_CHECK:
-        if (!s->pid && tree_alive(s) == 0) s->tree = 0;
+        if (!s->pid && !tree_alive(s)) s->tree = 0;
         if (s->retiring && !s->pid && !s->tree) {
             if (!s->wanted) return 0;
             s->retiring = s->wanted = 0;
@@ -4210,9 +3822,6 @@ static int service_step(struct service *s, enum service_event event, double now)
     return 1;
 }
 
-/* Read a new service list before replacing it: a failed allocation must not
- * stop the services already running. Unchanged commands keep their pid and
- * restart time; removed ones are ended, new ones start in the main loop. */
 static void read_settings(void)
 {
     apply_hostname();
@@ -4223,7 +3832,7 @@ static void read_settings(void)
     auto_lock = idle.auto_lock;
     lock_after = idle.lock_minutes * 60;
     lock_grace = idle_read < 0 ? 0 : idle.grace_seconds;
-    if (lock_grace <= 0) lock_grace_until = -1; /* a grace running now ends with it */
+    if (lock_grace <= 0) lock_grace_until = -1;
     int seconds = idle.auto_blank ? idle.blank_minutes * 60 : 0;
     if (blank_after != seconds) {
         blank_after = seconds;
@@ -4231,9 +3840,7 @@ static void read_settings(void)
         blank_tried = 0;
         blank_active_at = base_monotonic_ms();
     }
-    if (!auto_lock || lock_after <= 0) {
-        lock_due = 0; /* never locked for want of input now */
-    }
+    if (!auto_lock || lock_after <= 0) lock_due = 0;
     struct settings_read next = { .hibernate_after = hibernate_after, .lid_holdoff = 30,
                                   .battery_critical = 5, .zram = 1, .power_profile = "auto" };
     int read = rc_read(setting, &next);
@@ -4246,30 +3853,21 @@ static void read_settings(void)
     if (nservices) {
         struct service *p = nservices > SIZE_MAX / sizeof *p - wanted ? NULL :
                             realloc(next.services, (wanted + nservices) * sizeof *p);
-        if (!p) {
-            say("init: cannot reserve retirement records; services unchanged");
-            free(next.services);
-            return;
-        }
+        if (!p) { say("init: cannot reserve retirement records; services unchanged"); free(next.services); return; }
         next.services = p;
     }
     for (size_t i = 0; i < nservices; i++) {
         struct service old = services[i];
         size_t k = 0;
         while (k < wanted && strcmp(next.services[k].command, old.command) != 0) k++;
-        if (k < wanted) {
-            service_step(&old, SERVICE_WANTED, 0);
-            next.services[k] = old;
-        } else {
+        if (k < wanted) { service_step(&old, SERVICE_WANTED, 0); next.services[k] = old; }
+        else {
             if (!old.retiring) say("init: service no longer in %s: %s", RC_CONF, old.command);
             if (service_step(&old, SERVICE_RETIRED, 0)) next.services[next.count++] = old;
         }
     }
     free(services);
-    if (!next.count) {
-        free(next.services);
-        next.services = NULL;
-    }
+    if (!next.count) { free(next.services); next.services = NULL; }
     services = next.services;
     nservices = next.count;
     hibernate_after = next.hibernate_after;
@@ -4279,7 +3877,7 @@ static void read_settings(void)
     snprintf(mem_sleep, sizeof mem_sleep, "%s", next.mem_sleep);
     snprintf(power_profile, sizeof power_profile, "%s", next.power_profile[0] ? next.power_profile : "auto");
     login_skip = next.login_skip;
-    keys_reload(); /* key_home, key_lock, key_search */
+    keys_reload();
     say("init: settings: hibernate_after %d s, lid_holdoff %d s, battery_critical %d %%, mem_sleep %s, "
         "power_profile %s, zram %d, login_skip %d, auto_lock %d, lock_after %d s, lock_grace %d s, "
         "display-off after %d s, %zu services",
@@ -4291,54 +3889,32 @@ static void service_start(struct service *s)
 {
     char *const argv[] = { "sh", "-c", s->command, NULL };
     pid_t pid = spawn("/bin/sh", argv, SPAWN_SESSION, NULL, NULL);
-
     s->pid = pid < 0 ? 0 : pid;
-    if (pid > 0) {
-        s->tree = pid; /* setsid above: its session and group */
-    }
+    if (pid > 0) s->tree = pid;
     s->restart_at = pid < 0 ? base_monotonic_ms() + 5000 : 0;
     say("init: service started (pid %d): %s", (int)pid, s->command);
 }
 
-/* Services taken out of rc.conf while they ran are forgotten once their tree
- * has ended: the main process and what its session still ran (tree_alive).
- * A line written again meanwhile (wanted) starts the service then instead. A
- * tree that has ended loses its record: its pid may be another's by then. */
 static void drop_retired(void)
 {
     size_t n = 0;
-    for (size_t i = 0; i < nservices; i++) {
-        if (service_step(&services[i], SERVICE_CHECK, 0)) services[n++] = services[i];
-    }
+    for (size_t i = 0; i < nservices; i++) if (service_step(&services[i], SERVICE_CHECK, 0)) services[n++] = services[i];
     nservices = n;
 }
 
-/* Wait for every child that has ended: a program's status is kept for gone()
- * (which runs when its control socket closes); a service is started again 5 s
- * later; anything else (orphans, which become ours) is just let go. An
- * application's launcher or job that ended schedules display sync now,
- * not at the next event (there might not be one). */
 static void reap(void)
 {
     int status;
     pid_t pid;
-
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-        if (apps_reap(pid, status)) {
-            display_sync_due = 1;
-            continue;
-        }
+        if (apps_reap(pid, status)) { display_sync_due = 1; continue; }
         struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
         for (int k = 0, n = frames(all); k < n; k++) {
-            if (all[k]->reclaim_pid == pid) {
-                all[k]->reclaim_pid = 0;
-            }
+            if (all[k]->reclaim_pid == pid) all[k]->reclaim_pid = 0;
             if (all[k]->pid == pid) {
                 all[k]->reaped = 1;
                 all[k]->status = status;
-                if (all[k] != &home && all[k] != &locker) {
-                    frame_kill(all[k]); /* a task's: what it left behind */
-                }
+                if (all[k] != &home && all[k] != &locker) frame_kill(all[k]);
             }
         }
         for (size_t i = 0; i < nservices; i++) {
@@ -4594,8 +4170,28 @@ static void message(struct frame *f)
 {
     struct frame_packet packet;
     int len = frame_receive(f, &packet);
-    if (len > 0) dispatch(f, &packet, DISPATCH_NORMAL);
-    else if (!len || (errno != EAGAIN && errno != EINTR)) gone(f);
+    if (len <= 0) {
+        if (!len || (errno != EAGAIN && errno != EINTR)) {
+            if (f->release_deadline > 0) release_complete(f, 0);
+            gone(f);
+            if ((arrange_pending || refresh_pending) && !frames_releasing()) {
+                if (refresh_pending) refresh_display_finish();
+                else arrange_finish();
+            }
+        }
+        return;
+    }
+    if (f->release_deadline > 0) {
+        if (dispatch(f, &packet, DISPATCH_RELEASE)) {
+            release_complete(f, 1);
+            if ((arrange_pending || refresh_pending) && !frames_releasing()) {
+                if (refresh_pending) refresh_display_finish();
+                else arrange_finish();
+            }
+        }
+        return;
+    }
+    dispatch(f, &packet, DISPATCH_NORMAL);
 }
 
 /* Lock, and wait for the lock to be on the screen: before the machine
@@ -4610,9 +4206,7 @@ static void message(struct frame *f)
 #define LOCK_WAIT_MS 5000
 static void lid_lock(void)
 {
-    if (!auto_lock) {
-        return;
-    }
+    if (!auto_lock) return;
     lock();
     if (!locked) {
         say("init: SECURITY: %s is missing; locked without it: nothing gets the screens until a restart",
@@ -4626,21 +4220,41 @@ static void lid_lock(void)
     }
 }
 
-static void lock_wait(void)
+/* Start locking for a sleep/hibernate transition. Under PID 1's main event loop,
+ * never block waiting on locker.ctl: arm pending_lock_deadline and let the main
+ * loop run pending_sleep_step() once locker replies "locked" or 5 s expire.
+ * Outside main() (direct unit tests calling lock_wait/lid_changed/battery_act),
+ * preserve the bounded wait seam. */
+static int lock_wait_begin(enum pending_sleep_kind kind)
 {
     lid_lock();
+    if (!locked || lock_shown || locker.pid <= 0) return 1;
+    if (in_main_loop) {
+        if (pending_sleep == SLEEP_NONE || pending_lock_deadline < 0) {
+            pending_lock_started = base_monotonic_ms();
+            pending_lock_deadline = pending_lock_started + LOCK_WAIT_MS;
+        }
+        pending_sleep = kind;
+        return 0;
+    }
     double t0 = base_monotonic_ms();
     while (locked && !lock_shown && locker.pid > 0 && base_monotonic_ms() - t0 < LOCK_WAIT_MS) {
         struct pollfd w = { .fd = locker.ctl, .events = POLLIN };
-        if (poll(&w, 1, LOCK_WAIT_MS - (int)(base_monotonic_ms() - t0)) <= 0) {
-            break;
-        }
+        if (poll(&w, 1, LOCK_WAIT_MS - (int)(base_monotonic_ms() - t0)) <= 0) break;
         message(&locker);
     }
     if (locked && !lock_shown && locker.pid > 0) {
         say("init: the lock is not on the screen after %.1f s; going on (the screens are only the lock's)",
             (base_monotonic_ms() - t0) / 1e3);
     }
+    return 1;
+}
+
+/* Direct seam for test-init-lock.c and test-init-lid.c; production paths use
+ * non-blocking lock_wait_begin() driven by pending_sleep_step(). */
+static __attribute__((unused)) void lock_wait(void)
+{
+    (void)lock_wait_begin(SLEEP_NONE);
 }
 
 /* The ACPI button driver's input devices, and those with a key of key_home's
@@ -4656,99 +4270,66 @@ static void lock_wait(void)
 static int system_inputs(int *fds, int max)
 {
     int n = 0;
-
     nlid = 0;
     for (int i = 0; i < 32 && n < max; i++) {
         unsigned long keys[KEY_MAX / (8 * sizeof(long)) + 1] = { 0 };
         unsigned long sw[SW_MAX / (8 * sizeof(long)) + 1] = { 0 };
         char path[32];
         snprintf(path, sizeof path, "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) continue;
         size_t w = 8 * sizeof(long);
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
         ioctl(fd, EVIOCGBIT(EV_SW, sizeof sw), sw);
         int power = ((keys[KEY_POWER / w] >> (KEY_POWER % w)) & 1) && !((keys[KEY_A / w] >> (KEY_A % w)) & 1);
         int home_key = 0;
-        for (int code = 0; code <= KEY_MAX && !home_key; code++) {
+        for (int code = 0; code <= KEY_MAX && !home_key; code++)
             home_key = ((keys[code / w] >> (code % w)) & 1) && keys_alone_action(code) == K_HOME;
-        }
         int lid = (sw[SW_LID / w] >> (SW_LID % w)) & 1;
         if (power || home_key || lid) {
             fds[n++] = fd;
-            if (lid && nlid < (int)(sizeof lid_fds / sizeof *lid_fds)) {
-                lid_fds[nlid++] = fd;
-            }
-        } else {
-            close(fd);
-        }
+            if (lid && nlid < (int)(sizeof lid_fds / sizeof *lid_fds)) lid_fds[nlid++] = fd;
+        } else close(fd);
     }
     return n;
 }
 
-/* Whether the lid is closed: the switch's level as the input core keeps it
- * (EVIOCGSW), closed if any lid device says so, as logind has it
- * (button_check_switches in logind-button.c, manager_is_lid_closed in
- * logind-core.c). Never _LID itself (/proc/acpi/button/lid): the ACPI button
- * driver reports the lid again on every resume and restore from hibernation
- * (acpi_button_resume, its SIMPLE_DEV_PM_OPS in drivers/acpi/button.c), and
- * on machines whose _LID is wrong after a resume its lid_init_state quirk
- * reports the lid open instead, which reading _LID would bypass. */
 static int lid_closed(void)
 {
     for (int i = 0; i < nlid; i++) {
         unsigned long sw[SW_MAX / (8 * sizeof(long)) + 1] = { 0 };
         size_t w = 8 * sizeof(long);
-        if (ioctl(lid_fds[i], EVIOCGSW(sizeof sw), sw) >= 0 && ((sw[SW_LID / w] >> (SW_LID % w)) & 1)) {
-            return 1;
-        }
+        if (ioctl(lid_fds[i], EVIOCGSW(sizeof sw), sw) >= 0 && ((sw[SW_LID / w] >> (SW_LID % w)) & 1)) return 1;
     }
     return 0;
 }
 
-/* Let the lid wake the machine, or not: the ACPI lid devices (PNP0C0D) as
- * wakeup sources. Opening the lid wakes it from S3, and from hibernation
- * where the firmware allows. */
 static void lid_wake(int on)
 {
     DIR *d = opendir("/sys/bus/acpi/devices");
-    struct dirent *e;
     char path[320];
-
-    while (d != NULL && (e = readdir(d)) != NULL) {
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
         if (strncmp(e->d_name, "PNP0C0D:", 8) == 0) {
             snprintf(path, sizeof path, "/sys/bus/acpi/devices/%s/physical_node/power/wakeup", e->d_name);
             write_file(path, on ? "enabled" : "disabled");
         }
     }
-    if (d != NULL) {
-        closedir(d);
-    }
+    if (d) closedir(d);
 }
 
-/* Docked: a screen other than the laptop's own (monitor_internal) is
- * connected, so with the lid closed the machine is still in use. */
 static int docked(void)
 {
     DIR *d = opendir("/sys/class/drm");
-    struct dirent *e;
     int found = 0;
-
-    while (d != NULL && !found && (e = readdir(d)) != NULL) {
+    for (struct dirent *e; d && !found && (e = readdir(d)) != NULL;) {
         const char *dash = strchr(e->d_name, '-');
         char path[300], status[16] = "";
-        if (strncmp(e->d_name, "card", 4) != 0 || dash == NULL || monitor_internal(dash + 1)) {
-            continue;
-        }
+        if (strncmp(e->d_name, "card", 4) != 0 || !dash || monitor_internal(dash + 1)) continue;
         snprintf(path, sizeof path, "/sys/class/drm/%s/status", e->d_name);
         base_read_line(path, status, sizeof status);
         found = strncmp(status, "connected", 9) == 0;
     }
-    if (d != NULL) {
-        closedir(d);
-    }
+    if (d) closedir(d);
     return found;
 }
 
@@ -4893,12 +4474,8 @@ static void battery_warn(const char *text)
 static void battery_check(void)
 {
     struct batteries b;
-
     battery_check_at = -1;
-    if (battery_critical <= 0) {
-        battery_act_at = -1;
-        return;
-    }
+    if (battery_critical <= 0) { battery_act_at = -1; return; }
     batteries_read(&b, 1);
     if (b.count == 0 || !b.discharging || b.percent > battery_critical) {
         if (battery_act_at >= 0) {
@@ -4927,66 +4504,43 @@ static void battery_check(void)
  * Every write is best-effort: missing or read-only sysfs knobs are ignored. */
 static void apply_power_profile(int force)
 {
+    static const struct { const char *profile, *epp1, *epp2, *acpi; } map[] = {
+        { "power", "balance_power", "power", "low-power" },
+        { "balanced", "balance_performance", NULL, "balanced" },
+        { "performance", "performance", NULL, "performance" },
+    };
     struct batteries b;
     batteries_read(&b, 0);
     int on_ac = b.count == 0 || (b.ac == POWER_AC_ONLINE && !b.discharging);
     const char *effective = strcmp(power_profile, "auto") == 0 ? (on_ac ? "balanced" : "power") : power_profile;
-
-    if (!force && power_ac_applied == on_ac && strcmp(power_profile_applied, effective) == 0) {
-        return;
-    }
+    if (!force && power_ac_applied == on_ac && strcmp(power_profile_applied, effective) == 0) return;
     power_ac_applied = on_ac;
     snprintf(power_profile_applied, sizeof power_profile_applied, "%s", effective);
 
+    size_t m = 1; /* balanced */
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) {
+        if (strcmp(effective, map[i].profile) == 0) { m = i; break; }
+    }
     int applied = 0;
-
-    /* 1. CPU energy_performance_preference (intel_pstate / amd_pstate). */
     DIR *d = opendir("/sys/devices/system/cpu");
-    if (d != NULL) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strncmp(e->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)e->d_name[3])) {
-                continue;
-            }
-            char path[384], avail[256];
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/%s/cpufreq/energy_performance_available_preferences",
-                     e->d_name);
-            if (base_read_line(path, avail, sizeof avail) <= 0) {
-                continue;
-            }
-            const char *want = NULL;
-            if (strcmp(effective, "power") == 0) {
-                if (token_in_list(avail, "balance_power")) want = "balance_power";
-                else if (token_in_list(avail, "power")) want = "power";
-            } else if (strcmp(effective, "balanced") == 0) {
-                if (token_in_list(avail, "balance_performance")) want = "balance_performance";
-            } else if (strcmp(effective, "performance") == 0) {
-                if (token_in_list(avail, "performance")) want = "performance";
-            }
-            if (want != NULL) {
-                snprintf(path, sizeof path, "/sys/devices/system/cpu/%s/cpufreq/energy_performance_preference",
-                         e->d_name);
-                if (write_file(path, want) == 0) {
-                    applied = 1;
-                }
-            }
-        }
-        closedir(d);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)e->d_name[3])) continue;
+        char path[384], avail[256];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/%s/cpufreq/energy_performance_available_preferences", e->d_name);
+        if (base_read_line(path, avail, sizeof avail) <= 0) continue;
+        const char *want = token_in_list(avail, map[m].epp1) ? map[m].epp1 :
+                           (map[m].epp2 && token_in_list(avail, map[m].epp2)) ? map[m].epp2 : NULL;
+        if (!want) continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/%s/cpufreq/energy_performance_preference", e->d_name);
+        if (write_file(path, want) == 0) applied = 1;
     }
+    if (d) closedir(d);
 
-    /* 2. ACPI platform_profile (e.g. thinkpad_acpi). */
     char choices[160];
-    if (base_read_line("/sys/firmware/acpi/platform_profile_choices", choices, sizeof choices) > 0) {
-        const char *want = strcmp(effective, "power") == 0 ? "low-power" :
-                           strcmp(effective, "performance") == 0 ? "performance" : "balanced";
-        if (token_in_list(choices, want) && write_file("/sys/firmware/acpi/platform_profile", want) == 0) {
-            applied = 1;
-        }
-    }
-
-    if (applied) {
-        say("init: power profile: %s (%s)", effective, on_ac ? "AC" : "battery");
-    }
+    if (base_read_line("/sys/firmware/acpi/platform_profile_choices", choices, sizeof choices) > 0 &&
+        token_in_list(choices, map[m].acpi) && write_file("/sys/firmware/acpi/platform_profile", map[m].acpi) == 0)
+        applied = 1;
+    if (applied) say("init: power profile: %s (%s)", effective, on_ac ? "AC" : "battery");
 }
 
 /*
@@ -5055,6 +4609,25 @@ static int shutdown_hook_dir_trusted(const char *dir)
     }
 }
 
+static size_t hook_reap_batch(pid_t *pids, char *const *names, size_t n, const char *label, int log_status)
+{
+    size_t left = 0;
+    for (size_t i = 0; i < n; i++) {
+        int status = 0;
+        if (pids[i] <= 0) continue;
+        pid_t r = waitpid(pids[i], log_status ? &status : NULL, WNOHANG);
+        if (r == 0 || (r < 0 && errno == EINTR)) { left++; continue; }
+        if (log_status) {
+            if (r < 0) say("init: %s hook %s: wait: %s", label, names[i], strerror(errno));
+            else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                say("init: %s hook %s failed: status %d", label, names[i],
+                    WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+        }
+        pids[i] = 0;
+    }
+    return left;
+}
+
 /* The sleep and shutdown phases share discovery, execution and one deadline
  * for the whole batch. Only installed shutdown hooks need the stricter path. */
 static void run_hooks(const char *dir, const char *label, int max_ms, int trusted,
@@ -5062,7 +4635,7 @@ static void run_hooks(const char *dir, const char *label, int max_ms, int truste
 {
     if (trusted && !shutdown_hook_dir_trusted(dir)) return;
     DIR *d = opendir(dir);
-    if (d == NULL) {
+    if (!d) {
         if (errno != ENOENT) say("init: %s: %s; no %s hooks run", dir, strerror(errno), label);
         return;
     }
@@ -5083,20 +4656,14 @@ static void run_hooks(const char *dir, const char *label, int max_ms, int truste
         char **more = n >= SIZE_MAX / sizeof *more - 1 ? NULL : realloc(names, (n + 1) * sizeof *more);
         char *name = more ? strdup(e->d_name) : NULL;
         if (more) names = more;
-        if (name == NULL) {
-            say("init: %s hook %s left out: out of memory", label, e->d_name);
-            continue;
-        }
+        if (!name) { say("init: %s hook %s left out: out of memory", label, e->d_name); continue; }
         names[n++] = name;
     }
     closedir(d);
-    if (n == 0) {
-        free(names);
-        return;
-    }
+    if (!n) { free(names); return; }
     qsort(names, n, sizeof *names, hook_name_cmp);
     pid_t *pids = calloc(n, sizeof *pids);
-    if (pids == NULL) say("init: no %s hooks run: out of memory", label);
+    if (!pids) say("init: no %s hooks run: out of memory", label);
     double deadline = base_monotonic_ms() + max_ms;
     for (size_t i = 0; pids && i < n; i++) {
         if (base_monotonic_ms() >= deadline) {
@@ -5110,22 +4677,7 @@ static void run_hooks(const char *dir, const char *label, int max_ms, int truste
                         operation ? "SYSTEMD_SLEEP_ACTION" : NULL, operation);
     }
     for (size_t left = n; pids && left > 0;) {
-        left = 0;
-        for (size_t i = 0; i < n; i++) {
-            int status = 0;
-            if (pids[i] <= 0) continue;
-            pid_t r = waitpid(pids[i], &status, WNOHANG);
-            if (r == 0 || (r < 0 && errno == EINTR)) {
-                left++;
-                continue;
-            }
-            if (r < 0) say("init: %s hook %s: wait: %s", label, names[i], strerror(errno));
-            else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-                say("init: %s hook %s failed: status %d", label, names[i],
-                    WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
-            }
-            pids[i] = 0;
-        }
+        left = hook_reap_batch(pids, names, n, label, 1);
         if (left > 0 && base_monotonic_ms() >= deadline) {
             for (size_t i = 0; i < n; i++) {
                 if (pids[i] <= 0) continue;
@@ -5135,24 +4687,14 @@ static void run_hooks(const char *dir, const char *label, int max_ms, int truste
             }
             double cleanup_until = base_monotonic_ms() + 500;
             for (unsigned attempt = 0; left > 0 && attempt < 50 && base_monotonic_ms() < cleanup_until; attempt++) {
-                left = 0;
-                for (size_t i = 0; i < n; i++) {
-                    if (pids[i] <= 0) continue;
-                    pid_t r = waitpid(pids[i], NULL, WNOHANG);
-                    if (r == 0 || (r < 0 && errno == EINTR)) left++;
-                    else pids[i] = 0;
-                }
+                left = hook_reap_batch(pids, names, n, label, 0);
                 if (left > 0) usleep(10000);
             }
             break;
         }
-        if (left > 0) {
-            usleep(10000);
-        }
+        if (left > 0) usleep(10000);
     }
-    for (size_t i = 0; i < n; i++) {
-        free(names[i]);
-    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
     free(names);
     free(pids);
 }
@@ -5186,7 +4728,6 @@ static int wake_alarm(double seconds)
     struct timespec res;
     struct itimerspec at = { .it_value = { .tv_sec = (time_t)seconds,
                                            .tv_nsec = (long)((seconds - (double)(time_t)seconds) * 1e9) } };
-
     if (clock_getres(CLOCK_BOOTTIME_ALARM, &res) < 0) {
         say("init: no RTC can wake the machine (CLOCK_BOOTTIME_ALARM: %s)", strerror(errno));
         return -1;
@@ -5194,50 +4735,30 @@ static int wake_alarm(double seconds)
     int fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
     if (fd < 0 || timerfd_settime(fd, 0, &at, NULL) < 0) {
         int err = errno;
-        if (fd >= 0) {
-            close(fd);
-        }
+        if (fd >= 0) close(fd);
         say("init: no wake alarm: %s", strerror(err));
         return -1;
     }
     return fd;
 }
 
-/* Whether that alarm went off: its timerfd is readable, as systemd-sleep
- * tells a wake by its timer from any other (fd_wait_for_event after
- * execute). */
 static int wake_alarm_fired(int fd)
 {
     uint64_t ticks;
-
     return fd >= 0 && read(fd, &ticks, sizeof ticks) == (ssize_t)sizeof ticks;
 }
 
-/* The start of a sleep: the lid's holdoff runs from here, as logind arms it
- * when it starts one (execute_shutdown_or_sleep in logind-dbus.c), on the
- * monotonic clock, which stops while the machine sleeps: the rest of it runs
- * after the wake. */
-static void sleep_began(void)
-{
-    lid_holdoff_until = base_monotonic_ms() + lid_holdoff * 1e3;
-}
+static void sleep_began(void) { lid_holdoff_until = base_monotonic_ms() + lid_holdoff * 1e3; }
 
-/* The kernel refused to sleep (write "mem" failed): why, and what it last
- * recorded (/sys/power/suspend_stats, Documentation/ABI/testing/sysfs-power;
- * earlier failures may be what it shows). */
 static void suspend_failed(int err)
 {
     char dev[64], step[32], no[24];
-
     base_read_line("/sys/power/suspend_stats/last_failed_dev", dev, sizeof dev);
     base_read_line("/sys/power/suspend_stats/last_failed_step", step, sizeof step);
     say("init: cannot sleep: %s; the kernel's last failure: device \"%s\", errno %lld, step \"%s\"", strerror(err),
         dev, base_read_line("/sys/power/suspend_stats/last_failed_errno", no, sizeof no) >= 0 ? atoll(no) : -1, step);
 }
 
-/* Awake again: the power profile, and settings --apply (TrackPoint speed:
- * psmouse resets on resume). What a service redoes after a sleep is its own
- * post hook's (sleep_hooks), not process 1's. */
 static void woke_up(double slept)
 {
     say("init: woke up after %.1f s asleep", slept);
@@ -5251,16 +4772,10 @@ static void woke_up(double slept)
 
 enum hibernate_wake { HIBERNATE_IN_SUSPEND, HIBERNATE_STANDALONE };
 
-/* A closed lid that woke the machine from disk already is disabled for the
- * retry. Restore its S3 wakeup policy on both outcomes. A suspend sequence
- * refreshes once at its end, counting the whole sleep. */
 static int hibernate_attempt(const char *asked, enum hibernate_wake wake)
 {
     double started = 0;
-    if (wake == HIBERNATE_STANDALONE) {
-        started = uptime();
-        sleep_began();
-    }
+    if (wake == HIBERNATE_STANDALONE) { started = uptime(); sleep_began(); }
     int closed = lid_closed(), failed;
     if (closed) lid_wake(lid_wakes_from_disk);
     for (;;) {
@@ -5285,54 +4800,20 @@ static int hibernate_attempt(const char *asked, enum hibernate_wake wake)
     return failed ? -1 : 0;
 }
 
-/* Suspend to RAM until something wakes the machine: opening the lid, the
- * power button, the wake alarm. Everything stays in memory as it was, frozen
- * programs and the screen included; the kernel suspends and resumes the
- * devices, in the mode rc.conf's mem_sleep (a machine profile) names, else
- * in the kernel's own (systemd-sleep writes /sys/power/mem_sleep only when
- * MemorySleepMode= is set: execute in src/sleep/sleep.c; the kernel picks
- * s2idle itself where the firmware asks for it, drivers/acpi/x86/s2idle.c).
- * When the lid closed it (lid), each sleep reads the lid's level again just
- * before it (open by then: none; neither logind nor systemd-sleep looks
- * again between the decision and the write), and the machine hibernates
- * hibernate_after seconds into it if the lid is still closed (hibernate_at,
- * on the boot-time clock, kept over the wakes and a refused sleep until the
- * lid opens), on
- * mains power as on battery: only memory written to the encrypted swap is as
- * safe as the disk. It hibernates at once on battery at or below
- * battery_critical (systemd-sleep's custom_timer_suspend does not suspend
- * then), or powers off without a resume device. Woken with the lid closed
- * by something else, it stays up, locked, and lid_changed looks at the lid
- * again when the holdoff is over (logind's HoldoffTimeoutSec: a dock's
- * screens re-link meanwhile); with lid_holdoff 0, at once: docked it stays
- * up, otherwise back to sleep. A hibernation that fails is a sleep until
- * woken, as systemd-sleep's execute_s2h has it. Returns how long the
- * machine slept, in seconds; -1 if the kernel refused to sleep. */
 static double suspend(int lid)
 {
-    /* The boot-time clock counts time asleep (kernel tk_update_sleep_time),
-     * so sleep deadlines stay on it, as in systemd-sleep. */
     double a = uptime();
     int slept = 0, refused = 0;
-    /* What the hooks are told was asked for (systemd's names). */
     const char *asked = lid && resume_dev[0] ? "suspend-then-hibernate" : "suspend";
-
     save_log();
     sync();
-    if (mem_sleep[0] && write_file("/sys/power/mem_sleep", mem_sleep) < 0) {
+    if (mem_sleep[0] && write_file("/sys/power/mem_sleep", mem_sleep) < 0)
         say("init: mem_sleep %s: %s; the kernel's mode instead", mem_sleep, strerror(errno));
-    }
-    if (lid && resume_dev[0] && hibernate_at < 0) {
-        hibernate_at = a + hibernate_after;
-    }
-    if (lid && !resume_dev[0]) {
-        say("init: timed hibernation unavailable: no resume device");
-    }
+    if (lid && resume_dev[0] && hibernate_at < 0) hibernate_at = a + hibernate_after;
+    if (lid && !resume_dev[0]) say("init: timed hibernation unavailable: no resume device");
     for (;;) {
         sleep_began();
         if (lid && !lid_closed()) {
-            /* Opened again while it locked and synced (a bounce shorter
-             * than that): its level last, as it was read at the closing. */
             say("init: the lid is open again: not sleeping");
             hibernate_at = -1;
             break;
@@ -5349,9 +4830,7 @@ static double suspend(int lid)
             say("init: going to sleep");
             int failed = write_file("/sys/power/state", "mem") < 0, err = errno;
             fired = wake_alarm_fired(alarm);
-            if (alarm >= 0) {
-                close(alarm);
-            }
+            if (alarm >= 0) close(alarm);
             sleep_hooks("post", asked, "suspend");
             double left = hibernate_at >= 0 ? hibernate_at - uptime() : -1;
             if (failed && err == EBUSY && hibernate_at >= 0 && left < ALARM_MIN_S) {
@@ -5363,10 +4842,7 @@ static double suspend(int lid)
                 break;
             } else {
                 slept = 1;
-                if (!lid || !lid_closed()) {
-                    hibernate_at = -1;
-                    break;
-                }
+                if (!lid || !lid_closed()) { hibernate_at = -1; break; }
                 low = battery_low();
                 due = fired || low || (hibernate_at >= 0 && left < ALARM_MIN_S);
                 if (!due && lid_holdoff > 0) {
@@ -5378,37 +4854,27 @@ static double suspend(int lid)
                     hibernate_at = -1;
                     break;
                 }
-                if (!due) {
-                    say("init: woke up with the lid still closed; back to sleep");
-                    continue;
-                }
+                if (!due) { say("init: woke up with the lid still closed; back to sleep"); continue; }
             }
         }
         hibernate_at = -1;
         if (low && !resume_dev[0]) {
             say("init: battery critical with the lid closed, no resume device: powering off");
             battery_power_off();
-            break; /* a system job runs (it waits for it, awake), or reboot() failed */
+            break;
         }
         say("init: %s with the lid closed: hibernating", low ? "battery critical" : fired ? "the wake alarm" :
             "the hibernation deadline");
-        if (hibernate_attempt(asked, HIBERNATE_IN_SUSPEND) == 0) {
-            slept = 1;
-            break;
-        }
+        if (hibernate_attempt(asked, HIBERNATE_IN_SUSPEND) == 0) { slept = 1; break; }
         if (low) {
             say("init: battery critical and the image could not be written: powering off");
             battery_power_off();
             break;
         }
-        if (!lid_closed()) {
-            break;
-        }
+        if (!lid_closed()) break;
     }
     double b = uptime();
-    if (slept) {
-        woke_up(b - a);
-    }
+    if (slept) woke_up(b - a);
     return refused ? -1 : b - a;
 }
 
@@ -5466,15 +4932,38 @@ static int lid_stop_extdisplay(void)
     return active;
 }
 
-static void lid_changed(int edge)
+static void lid_sleep_finish(void)
 {
-    if (shutdown_how >= 0) {
+    /* A session that keeps the machine awake (apps.c) holds a closed lid's
+     * sleep, not its lock: looked at again, as the session may end. */
+    if (apps_sleep_inhibited()) {
+        say("init: the lid is closed; a session keeps the machine awake%s", locked ? " (it is locked)" : "");
+        lid_check_at = base_monotonic_ms() + 5000;
         return;
     }
+    double slept = suspend(1);
+    if (slept >= 0) {
+        suspend_failures = 0;
+    } else if (++suspend_failures >= 2 && resume_dev[0] && lid_closed()) {
+        say("init: the kernel refused to suspend %d times with the lid closed: hibernating", suspend_failures);
+        hibernate_at = -1;
+        if (hibernate_attempt("hibernate", HIBERNATE_STANDALONE) == 0) suspend_failures = 0;
+        else say("init: POWER: cannot suspend or hibernate; the machine is up with the lid closed");
+    }
+    if (lid_closed()) {
+        /* Refused again and again (no resume device): 2, 4, 8, 16, then 32 s apart at least. */
+        int n = suspend_failures < 5 ? suspend_failures : 5;
+        double retry = n > 0 ? base_monotonic_ms() + ALARM_MIN_S * 1e3 * (double)(1 << (n - 1)) : 0;
+        lid_check_at = retry > lid_holdoff_until ? retry : lid_holdoff_until;
+    }
+}
+
+static void lid_changed(int edge)
+{
+    if (shutdown_how >= 0) return;
     if (!lid_closed()) {
-        if (lid_check_at >= 0 || hibernate_at >= 0 || suspend_failures) {
-            say("init: the lid is open");
-        }
+        if (lid_check_at >= 0 || hibernate_at >= 0 || suspend_failures) say("init: the lid is open");
+        if (pending_sleep == SLEEP_LID) { pending_sleep = SLEEP_NONE; pending_lock_deadline = -1; }
         lid_check_at = -1;
         lid_ext_deadline = 0;
         hibernate_at = -1;
@@ -5485,11 +4974,9 @@ static void lid_changed(int edge)
      * latch any idle lock due on the live link before tearing extdisplay down. */
     latch_lock_due();
     int ext_stopping = lid_stop_extdisplay();
-    if (!ext_stopping) {
-        lid_ext_deadline = 0;
-    } else if (lid_ext_deadline <= 0) {
-        lid_ext_deadline = base_monotonic_ms() + EXTDISPLAY_LID_STOP_MS + 1000.0;
-    } else if (base_monotonic_ms() >= lid_ext_deadline) {
+    if (!ext_stopping) lid_ext_deadline = 0;
+    else if (lid_ext_deadline <= 0) lid_ext_deadline = base_monotonic_ms() + EXTDISPLAY_LID_STOP_MS + 1000.0;
+    else if (base_monotonic_ms() >= lid_ext_deadline) {
         say("init: lid closed: extdisplay still present after deadline; continuing");
         ext_stopping = 0;
     }
@@ -5497,9 +4984,7 @@ static void lid_changed(int edge)
         say("init: lid closed");
         lid_lock(); /* closed: locked, whether it sleeps or not */
     }
-    if (lock_due && !locked) {
-        lid_lock();
-    }
+    if (lock_due && !locked) lid_lock();
     if (base_monotonic_ms() < lid_holdoff_until) {
         double at = lid_holdoff_until;
         if (ext_stopping) {
@@ -5515,48 +5000,29 @@ static void lid_changed(int edge)
     }
     lid_check_at = -1;
     if (docked()) {
-        if (edge) {
-            say("init: lid closed, another screen connected: not sleeping");
-        }
+        if (edge) say("init: lid closed, another screen connected: not sleeping");
         hibernate_at = -1; /* in use: an old deadline must not hibernate it once undocked */
-        if (ext_stopping) {
-            lid_check_at = base_monotonic_ms() + 100;
-        }
+        if (ext_stopping) lid_check_at = base_monotonic_ms() + 100;
         return;
     }
-    if (!edge && !ext_stopping) {
-        say("init: the lid is closed, no other screen");
-    }
-    lock_wait();
+    if (!edge && !ext_stopping) say("init: the lid is closed, no other screen");
     if (ext_stopping) {
+        lid_lock();
         lid_check_at = base_monotonic_ms() + 100;
         return;
     }
-    /* A session that keeps the machine awake (apps.c) holds a closed lid's
-     * sleep, not its lock: looked at again, as the session may end. */
-    if (apps_sleep_inhibited()) {
-        say("init: the lid is closed; a session keeps the machine awake%s", locked ? " (it is locked)" : "");
-        lid_check_at = base_monotonic_ms() + 5000;
+    if (!lock_wait_begin(SLEEP_LID)) return;
+    lid_sleep_finish();
+}
+
+static void battery_hibernate_finish(void)
+{
+    if (hibernate_attempt("hibernate", HIBERNATE_STANDALONE) == 0) {
+        battery_check();
         return;
     }
-    double slept = suspend(1);
-    if (slept >= 0) {
-        suspend_failures = 0;
-    } else if (++suspend_failures >= 2 && resume_dev[0] && lid_closed()) {
-        say("init: the kernel refused to suspend %d times with the lid closed: hibernating", suspend_failures);
-        hibernate_at = -1;
-        if (hibernate_attempt("hibernate", HIBERNATE_STANDALONE) == 0) {
-            suspend_failures = 0;
-        } else {
-            say("init: POWER: cannot suspend or hibernate; the machine is up with the lid closed");
-        }
-    }
-    if (lid_closed()) {
-        /* Refused again and again (no resume device): 2, 4, 8, 16, then 32 s apart at least. */
-        int n = suspend_failures < 5 ? suspend_failures : 5;
-        double retry = n > 0 ? base_monotonic_ms() + ALARM_MIN_S * 1e3 * (double)(1 << (n - 1)) : 0;
-        lid_check_at = retry > lid_holdoff_until ? retry : lid_holdoff_until;
-    }
+    say("init: battery critical: powering off");
+    battery_power_off();
 }
 
 /* The critical-battery action, due BATTERY_ACTION_MS after the warning:
@@ -5569,20 +5035,39 @@ static void lid_changed(int edge)
 static void battery_act(void)
 {
     battery_act_at = -1;
-    if (!battery_low()) {
-        battery_check();
-        return;
-    }
+    if (!battery_low()) { battery_check(); return; }
     if (resume_dev[0]) {
         say("init: battery critical: hibernating");
-        lock_wait();
-        if (hibernate_attempt("hibernate", HIBERNATE_STANDALONE) == 0) {
-            battery_check();
-            return;
-        }
+        if (!lock_wait_begin(SLEEP_BATTERY)) return;
+        battery_hibernate_finish();
+        return;
     }
     say("init: battery critical: powering off");
     battery_power_off();
+}
+
+/* Advance a sleep/hibernate waiting for the lock screen to draw (or 5 s max)
+ * without ever blocking PID 1's main event loop. Returns 1 if it acted. */
+static int pending_sleep_step(double now)
+{
+    if (pending_sleep == SLEEP_NONE) return 0;
+    int ready = !locked || lock_shown || locker.pid <= 0;
+    int expired = pending_lock_deadline >= 0 && now >= pending_lock_deadline;
+    if (!ready && !expired) return 0;
+    if (!ready && expired) {
+        say("init: the lock is not on the screen after %.1f s; going on (the screens are only the lock's)",
+            (now - pending_lock_started) / 1e3);
+    }
+    enum pending_sleep_kind kind = pending_sleep;
+    pending_sleep = SLEEP_NONE;
+    pending_lock_deadline = -1;
+    if (kind == SLEEP_BATTERY) {
+        if (battery_low() && resume_dev[0]) battery_hibernate_finish();
+        else battery_check();
+    } else if (kind == SLEEP_LID && shutdown_how < 0 && lid_closed() && !docked()) {
+        lid_sleep_finish();
+    }
+    return 1;
 }
 
 /*
@@ -5605,7 +5090,6 @@ struct sample {
 static uint64_t msr(int fd, uint32_t reg)
 {
     uint64_t v = 0;
-
     return fd >= 0 && pread(fd, &v, sizeof v, reg) == sizeof v ? v : 0;
 }
 
@@ -5614,23 +5098,16 @@ static long long interrupt_count(void)
     FILE *f = fopen("/proc/interrupts", "re");
     char line[1024];
     long long sum = 0;
-
-    while (f != NULL && fgets(line, sizeof line, f) != NULL) {
+    while (f && fgets(line, sizeof line, f)) {
         char *p = strchr(line, ':');
-        if (p == NULL || strstr(line, "CPU0") != NULL) {
-            continue;
-        }
+        if (!p || strstr(line, "CPU0")) continue;
         for (char *end;; p = end) {
             long long v = strtoll(p + 1, &end, 10);
-            if (end == p + 1) {
-                break;
-            }
+            if (end == p + 1) break;
             sum += v;
         }
     }
-    if (f != NULL) {
-        fclose(f);
-    }
+    if (f) fclose(f);
     return sum;
 }
 
@@ -5638,28 +5115,18 @@ static void sample(struct sample *s)
 {
     static const uint32_t pkg[4] = { 0x60D, 0x3F8, 0x3F9, 0x3FA }, core[3] = { 0x3FC, 0x3FD, 0x3FE };
     int fd = open("/dev/cpu/0/msr", O_RDONLY | O_CLOEXEC);
-
     s->t = uptime();
     s->tsc = msr(fd, 0x10);
-    s->energy = msr(fd, 0x611) & 0xFFFFFFFF; /* MSR_PKG_ENERGY_STATUS */
-    for (int i = 0; i < 4; i++) {
-        s->pkg[i] = msr(fd, pkg[i]);
-    }
-    for (int i = 0; i < 3; i++) {
-        s->core[i] = msr(fd, core[i]);
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
+    s->energy = msr(fd, 0x611) & 0xFFFFFFFF;
+    for (int i = 0; i < 4; i++) s->pkg[i] = msr(fd, pkg[i]);
+    for (int i = 0; i < 3; i++) s->core[i] = msr(fd, core[i]);
+    if (fd >= 0) close(fd);
     s->interrupts = interrupt_count();
     struct batteries b;
     batteries_read(&b, 0);
     s->battery_uwh = b.energy_uwh < 0 ? -1 : (long long)b.energy_uwh;
 }
 
-/* The system batteries and power input as process 1 reads them for its own
- * actions (batteries_read; AC by base/power-supply.c's rule): "Discharging",
- * "not discharging", or "no battery driver", then the input's state. */
 static const char *battery_status(void)
 {
     static char status[96];
@@ -5674,14 +5141,10 @@ static const char *battery_status(void)
 static void report(const struct sample *a, const struct sample *b)
 {
     int fd = open("/dev/cpu/0/msr", O_RDONLY | O_CLOEXEC);
-    uint64_t units = msr(fd, 0x606); /* MSR_RAPL_POWER_UNIT */
+    uint64_t units = msr(fd, 0x606);
     double dt = b->t - a->t, ticks = (double)(b->tsc - a->tsc);
     const char *status = battery_status();
-
-    if (fd < 0) {
-        say("init: power: no /dev/cpu/0/msr");
-        return;
-    }
+    if (fd < 0) { say("init: power: no /dev/cpu/0/msr"); return; }
     close(fd);
     double joule = (double)((b->energy - a->energy) & 0xFFFFFFFF) / (double)(1u << ((units >> 8) & 0x1F));
     say("init: power: idle %.0f s: package %.2f W; package C2 %.1f%% C3 %.1f%% C6 %.1f%% C7 %.1f%%; "
@@ -5691,53 +5154,29 @@ static void report(const struct sample *a, const struct sample *b)
         100 * (double)(b->pkg[3] - a->pkg[3]) / ticks, 100 * (double)(b->core[0] - a->core[0]) / ticks,
         100 * (double)(b->core[1] - a->core[1]) / ticks, 100 * (double)(b->core[2] - a->core[2]) / ticks,
         (double)(b->interrupts - a->interrupts) / dt);
-    if (strncmp(status, "Discharging", 11) == 0 && a->battery_uwh > 0 && b->battery_uwh > 0) {
-        say("init: power: battery %.2f W (whole machine)",
-            (double)(a->battery_uwh - b->battery_uwh) * 3600 / 1e6 / dt);
-    } else {
-        say("init: power: battery: %s", status);
-    }
+    if (strncmp(status, "Discharging", 11) == 0 && a->battery_uwh > 0 && b->battery_uwh > 0)
+        say("init: power: battery %.2f W (whole machine)", (double)(a->battery_uwh - b->battery_uwh) * 3600 / 1e6 / dt);
+    else say("init: power: battery: %s", status);
 }
 
-/* The number in NAME=NUMBER on the kernel command line, or 0. Debug boots
- * (unattended) use these:
- *   locachy.reboot=SECONDS     after that long since boot, save the log and
- *                           reboot (the idle power is measured until then)
- *   locachy.sleeptest=SECONDS  20 s after boot, sleep (S3) that long, woken by
- *                           the wake alarm, and measure the battery meanwhile;
- *                           the time asleep counts towards locachy.reboot
- * The kernel leaves parameters with a dot to modules, so they reach us only
- * through /proc/cmdline. */
 static int cmdline_int(const char *name)
 {
     char buf[1024];
     size_t len = strlen(name);
-
-    if (base_read_text("/proc/cmdline", buf, sizeof buf) <= 0) {
-        return 0;
-    }
-    for (char *w = strtok(buf, " \n"); w != NULL; w = strtok(NULL, " \n")) {
-        if (strncmp(w, name, len) == 0 && w[len] == '=') {
-            return atoi(w + len + 1);
-        }
+    if (base_read_text("/proc/cmdline", buf, sizeof buf) <= 0) return 0;
+    for (char *w = strtok(buf, " \n"); w; w = strtok(NULL, " \n")) {
+        if (strncmp(w, name, len) == 0 && w[len] == '=') return atoi(w + len + 1);
     }
     return 0;
 }
 
-/* locachy.sleeptest: sleep for seconds, woken by the wake alarm (the kernel's
- * alarm timer); then measure the idle power from now on (in *after). */
 static void sleep_test(int seconds, struct sample *after)
 {
     struct sample before;
-
     sample(&before);
     say("init: sleep test: before: battery %s", battery_status());
     int alarm = wake_alarm(seconds);
-    if (alarm < 0) {
-        say("init: sleep test: no wake alarm");
-        sample(after);
-        return;
-    }
+    if (alarm < 0) { say("init: sleep test: no wake alarm"); sample(after); return; }
     double slept = suspend(0);
     close(alarm);
     sample(after);
@@ -5767,7 +5206,7 @@ int main(void)
     sigemptyset(&handled);
     for (size_t i = 0; i < sizeof signals / sizeof *signals; i++) sigaddset(&handled, signals[i]);
     sigprocmask(SIG_BLOCK, &handled, NULL);
-    int sfd = signalfd(-1, &handled, SFD_CLOEXEC);
+    int sfd = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
     reboot(RB_DISABLE_CAD);
     /* The host's environment, which everything started here inherits
      * (programs, services, containers' locachy-app): they run as root, so
@@ -5843,88 +5282,50 @@ int main(void)
     keys_leds(1);
     int nk = keys_open(), npfd = system_inputs(pfd, 8), npfd_boot = npfd, system_lost = 0;
     activity_open();
-    /* The lid's holdoff from the start, lid_holdoff seconds on the monotonic
-     * clock from boot, as logind sets it at its start (manager_startup in
-     * logind.c: 0 + HoldoffTimeoutSec); closed meanwhile, it is looked at
-     * when that is over. */
     lid_holdoff_until = lid_holdoff * 1e3;
-    if (lid_closed()) {
-        lid_check_at = lid_holdoff_until;
-    }
+    if (lid_closed()) lid_check_at = lid_holdoff_until;
     battery_check();
     active_at = blank_active_at = base_monotonic_ms();
     say("init: keyboards: %d, power button and lid: %d, swap: %s, root: %s, esp: %s", nk, npfd,
         swap_dev[0] ? swap_dev : "none", rooted ? data : "none", esp_dev[0] ? esp_dev : "none");
     reboot_s = cmdline_int("locachy.reboot");
     sleeptest_s = cmdline_int("locachy.sleeptest");
-    if (reboot_s > 0) {
-        say("init: locachy.reboot: rebooting %d s after boot", reboot_s);
-    }
+    if (reboot_s > 0) say("init: locachy.reboot: rebooting %d s after boot", reboot_s);
     if (rooted && start(&home, home_argv) == 0) {
-        if (!login_skip && !luks_passphrase_entered) {
-            lock(); /* home waits under it (including when TPM auto-unlocked the disk) */
-        }
-        if (!locked) {
-            arrange();
-        }
+        if (!login_skip && !luks_passphrase_entered) lock();
+        if (!locked) arrange();
     }
     if (rooted) {
-        for (size_t i = 0; i < nservices; i++) {
-            service_start(&services[i]);
-        }
-        /* A TPM 2.0 binding left for a start with Secure Boot on this
-         * machine's keys (the installer's, or one Secure Boot's new keys
-         * made necessary): locachy-tpm enroll --pending, submitted after the services start; its writes and
-         * rebuild belong to the single system job queue; it waits again when
-         * those keys are not on. */
+        for (size_t i = 0; i < nservices; i++) service_start(&services[i]);
         if (access("/var/lib/locachy/tpm-pending", F_OK) == 0 && access("/usr/local/bin/locachy-tpm", X_OK) == 0) {
             char *const tpm[] = { "locachy-tpm", "enroll", "--pending", "--submit-only", NULL };
             pid_t tpid = spawn("/usr/local/bin/locachy-tpm", tpm, SPAWN_SESSION | SPAWN_LOG, "PYTHONUNBUFFERED", "1");
             say("init: a TPM binding waits: locachy-tpm enroll --pending (pid %d)", (int)tpid);
         }
-        /* Post-boot Maintenance Windows hooks: finalize an offline shrink
-         * (format p4, record state.json, rebuild lean initramfs) and enforce
-         * Layer-1/Layer-4 boot protection (strip p4 BOOTX64.EFI and keep
-         * LOCachy first in BootOrder) when a maintenance partition is present. */
+        int wm_fin = access("/run/winmaint-shrink.status", F_OK) == 0;
         if (access("/usr/local/bin/locachy-winmaint", X_OK) == 0 &&
-            (access("/run/winmaint-shrink.status", F_OK) == 0 ||
-             access("/var/lib/locachy/winmaint/state.json", F_OK) == 0)) {
-            char *const winmaint[] = { "locachy-winmaint",
-                                       access("/run/winmaint-shrink.status", F_OK) == 0 ? "finalize-create" : "boot-guard",
-                                       NULL };
-            pid_t wpid = spawn("/usr/local/bin/locachy-winmaint", winmaint, SPAWN_SESSION | SPAWN_LOG,
-                               "PYTHONUNBUFFERED", "1");
-            if (wpid > 0) {
-                say("init: winmaint post-boot check started (pid %d)", (int)wpid);
-            }
+            (wm_fin || access("/var/lib/locachy/winmaint/state.json", F_OK) == 0)) {
+            char *const wm[] = { "locachy-winmaint", wm_fin ? "finalize-create" : "boot-guard", NULL };
+            pid_t wpid = spawn("/usr/local/bin/locachy-winmaint", wm, SPAWN_SESSION | SPAWN_LOG, "PYTHONUNBUFFERED", "1");
+            if (wpid > 0) say("init: winmaint post-boot check started (pid %d)", (int)wpid);
         }
     }
 
+    in_main_loop = 1;
     for (;;) {
-        /* signals, system inputs, keyboards, activity, home, lock, tasks,
-         * desktop watch, uevents, jobs, drain, app watches/ready_fd */
+        double top_now = base_monotonic_ms();
+        if (release_tick(top_now) || pending_sleep_step(top_now)) continue;
         struct pollfd p[1 + 8 + MAX_KBD + MAX_ACTIVITY + 3 + MAX_TASKS * MAX_DEPTH + 4 + APPS_POLL_MAX];
         struct frame *who[sizeof p / sizeof p[0]];
         int n = 0;
-        /* POLL_ADD: one more descriptor, for frame f_ (NULL: process 1's own); its index */
 #define POLL_ADD(fd_, f_) (who[n] = (f_), p[n] = (struct pollfd){ .fd = (fd_), .events = POLLIN }, n++)
-        int signal_j = POLL_ADD(sfd, NULL); /* SIGCHLD, SIGHUP, SIGTERM, SIGINT, SIGUSR2, SIG_POWEROFF_NOW, SIG_REBOOT_NOW */
-        for (int i = 0; i < npfd; i++) {
-            POLL_ADD(pfd[i], NULL);
-        }
+        int signal_j = POLL_ADD(sfd, NULL);
+        for (int i = 0; i < npfd; i++) POLL_ADD(pfd[i], NULL);
         int nkfd = keys_fds(kfd, MAX_KBD);
         for (int i = 0; i < nkfd; i++) POLL_ADD(kfd[i], NULL);
-        /* Poll afd[] only when idle-lock, idle-blank, or grace/wake requires it:
-         * never while the shared display owns the screen (unless blanked/grace),
-         * and never during the brief post-activity cooldown window. */
-        double loop_now = base_monotonic_ms();
-        int afd_poll = activity_step(ACTIVITY_PREPARE, loop_now);
-        int activity_j = n; /* [activity_j, activity_end): input, to see that there is some */
-        if (afd_poll) {
-            for (size_t i = 0; i < nafd; i++) {
-                POLL_ADD(afd[i], NULL);
-            }
-        }
+        int afd_poll = activity_step(ACTIVITY_PREPARE, base_monotonic_ms());
+        int activity_j = n;
+        if (afd_poll) for (size_t i = 0; i < nafd; i++) POLL_ADD(afd[i], NULL);
         int activity_end = n;
         struct frame *all[2 + MAX_TASKS * MAX_DEPTH];
         for (int i = 0, count = frames(all); i < count; i++) {
@@ -5932,21 +5333,18 @@ int main(void)
             POLL_ADD(all[i]->ctl, all[i]);
         }
         int desktop_j = desktop_watch >= 0 ? POLL_ADD(desktop_watch, NULL) : -1;
-        int uevent_j = modules_fd() >= 0 ? POLL_ADD(modules_fd(), NULL) : -1; /* devices that appear: their drivers */
-        int jobs_j = jobs_watch >= 0 ? POLL_ADD(jobs_watch, NULL) : -1; /* a waiting shutdown: job cgroups changed */
-        int drain_j = drain_fd >= 0 ? POLL_ADD(drain_fd, NULL) : -1;    /* a waiting shutdown: the drain answer */
-        int apps_j = n, apps_n = 0;
-        apps_n = apps_poll_fds(p + n, APPS_POLL_MAX);
+        int uevent_j = modules_fd() >= 0 ? POLL_ADD(modules_fd(), NULL) : -1;
+        int jobs_j = jobs_watch >= 0 ? POLL_ADD(jobs_watch, NULL) : -1;
+        int drain_j = drain_fd >= 0 ? POLL_ADD(drain_fd, NULL) : -1;
+        int apps_j = n, apps_n = apps_poll_fds(p + n, APPS_POLL_MAX);
         for (int i = 0; i < apps_n; i++) who[n + i] = NULL;
         n += apps_n;
-        /* Wake up for the next timed thing: a service to start again, the
-         * idle measurement, the debug reboot, the lid's second look, the
-         * critical battery's action and its fallback look, a waiting
-         * shutdown's look, activity cooldown expiry, or an app deadline. */
-        double next = -1;
-        double timers[] = { display_pending ? display_refresh_at : -1, lock_start_at, lid_check_at, battery_act_at,
-                            battery_check_at, shutdown_at, afd_state == AFD_COOLDOWN ? afd_rearm_at : -1,
-                            idle_lock_at(), idle_blank_at() };
+        double next = -1, timers[] = {
+            display_pending ? display_refresh_at : -1, release_next_deadline(),
+            pending_sleep != SLEEP_NONE ? pending_lock_deadline : -1, lock_start_at, lid_check_at,
+            battery_act_at, battery_check_at, shutdown_at,
+            afd_state == AFD_COOLDOWN ? afd_rearm_at : -1, idle_lock_at(), idle_blank_at()
+        };
         for (size_t i = 0; i < nservices + sizeof timers / sizeof *timers; i++) {
             double at = i >= nservices ? timers[i - nservices] :
                         services[i].pid == 0 && !services[i].retiring ? services[i].restart_at : -1;
@@ -5954,92 +5352,50 @@ int main(void)
         }
         if (reboot_s > 0) {
             double at = base_monotonic_ms() + ((measured.t == 0 ? MEASURE_FROM : reboot_s) - uptime()) * 1e3;
-            if (next < 0 || at < next) {
-                next = at;
-            }
+            if (next < 0 || at < next) next = at;
         }
         int timeout = next < 0 ? -1 : next > base_monotonic_ms() ? (int)(next - base_monotonic_ms()) + 1 : 0;
         int aw = apps_wait_ms();
-        if (aw >= 0 && (timeout < 0 || aw < timeout)) {
-            timeout = aw;
-        }
+        if (aw >= 0 && (timeout < 0 || aw < timeout)) timeout = aw;
         if (display_sync_due || apps_publish_due) timeout = 0;
         int ready = poll(p, (nfds_t)n, timeout);
-        if (refresh_display()) {
-            continue; /* take_back consumed control messages: rebuild poll */
-        }
-        int apps_changed = 0;
+        double now = base_monotonic_ms();
+        if (release_tick(now) || pending_sleep_step(now) || refresh_display()) continue;
+        int apps_changed = 0, apps_fd_ready = 0;
         if (ready > 0 && desktop_j >= 0 && p[desktop_j].revents) {
             struct task *t = shared_display_task();
             if (t && t->f[0].display_retained) apps_changed = desktop_watch_refresh(&t->f[0]) > 0;
             display_sync_due = 1;
         }
-        int apps_fd_ready = 0;
-        if (ready > 0 && apps_n > 0) {
-            for (int i = 0; i < apps_n; i++) {
-                if (p[apps_j + i].revents) {
-                    apps_fd_ready = 1;
-                    break;
-                }
-            }
+        for (int i = 0; ready > 0 && i < apps_n; i++) {
+            if (p[apps_j + i].revents) { apps_fd_ready = 1; break; }
         }
         if (apps_fd_ready || apps_busy() || display_sync_due || apps_publish_due) {
             int busy_before = apps_busy();
             apps_tick();
-            if (apps_fd_ready || busy_before != apps_busy()) {
-                display_sync_due = 1;
-            }
-            apps_publish(); /* the bar's container states, as this tick left them */
+            if (apps_fd_ready || busy_before != apps_busy()) display_sync_due = 1;
+            apps_publish();
         }
-        /* Event-driven display sync: run when app/desktop/task state changed,
-         * and always clear display_sync_due so poll(timeout=0) can never spin
-         * while an app operation is still pending (apps_wait_ms() / ready_fd
-         * / SIGCHLD will wake us when it finishes). */
         if (display_sync_due || apps_changed) {
             display_sync_due = 0;
-            if (desktop_watch >= 0 || ready == 0 || !apps_busy() || shared_display_task() == NULL) {
-                if (sync_display(apps_changed)) continue;
-            }
+            if ((desktop_watch >= 0 || ready == 0 || !apps_busy() || shared_display_task() == NULL) &&
+                sync_display(apps_changed))
+                continue;
         }
-        for (size_t i = 0; i < nservices; i++) {
-            if (service_due(&services[i], base_monotonic_ms())) {
-                service_start(&services[i]);
-            }
-        }
-        if (locked && locker.pid == 0 && lock_start_at >= 0 && lock_start_at <= base_monotonic_ms()) {
-            lock_start();
-            continue;
-        }
-        if (lid_check_at >= 0 && lid_check_at <= base_monotonic_ms()) {
-            lid_check_at = -1;
-            lid_changed(0);
-            continue;
-        }
-        if (battery_act_at >= 0 && battery_act_at <= base_monotonic_ms()) {
-            battery_act();
-            continue;
-        }
-        if (battery_check_at >= 0 && battery_check_at <= base_monotonic_ms()) {
-            battery_check();
-            continue;
-        }
-        if (shutdown_at >= 0 && shutdown_at <= base_monotonic_ms()) {
-            shutdown_look();
-            continue;
-        }
-        /* Drain ready input/control messages before acting on idle timeouts.
-         * This includes compositor activity and an extended-display hold. */
+        for (size_t i = 0; i < nservices; i++) if (service_due(&services[i], now)) service_start(&services[i]);
+        if (locked && locker.pid == 0 && lock_start_at >= 0 && lock_start_at <= now) { lock_start(); continue; }
+        if (lid_check_at >= 0 && lid_check_at <= now) { lid_check_at = -1; lid_changed(0); continue; }
+        if (battery_act_at >= 0 && battery_act_at <= now) { battery_act(); continue; }
+        if (battery_check_at >= 0 && battery_check_at <= now) { battery_check(); continue; }
+        if (shutdown_at >= 0 && shutdown_at <= now) { shutdown_look(); continue; }
         if (ready == 0) {
-            activity_step(ACTIVITY_TIMEOUT, base_monotonic_ms());
+            activity_step(ACTIVITY_TIMEOUT, now);
             if (idle_lock_check()) continue;
             idle_blank_check();
         }
         if (reboot_s > 0 && measured.t == 0 && uptime() >= MEASURE_FROM) {
-            if (sleeptest_s > 0) {
-                sleep_test(sleeptest_s, &measured);
-            } else {
-                sample(&measured);
-            }
+            if (sleeptest_s > 0) sleep_test(sleeptest_s, &measured);
+            else sample(&measured);
             continue;
         }
         if (reboot_s > 0 && measured.t != 0 && uptime() >= reboot_s) {
@@ -6047,148 +5403,98 @@ int main(void)
             sample(&end);
             report(&measured, &end);
             say("init: locachy.reboot: rebooting now");
-            reboot_s = 0; /* asked once: a system job that runs is waited for */
+            reboot_s = 0;
             restart();
         }
-        if (ready <= 0) {
-            continue;
-        }
-        /* Handle one ready fd, then poll again: handling it can change
-         * which fds there are. */
+        if (ready <= 0) continue;
+        /* Handle one ready fd, then poll again: handling it can change which fds exist. */
         for (int j = 0; j < n; j++) {
+            short ev = p[j].revents;
+            if (!ev || j == desktop_j || (j >= apps_j && j < apps_j + apps_n)) continue;
             if (j == signal_j) {
                 struct signalfd_siginfo si;
-                if ((p[j].revents & POLLIN) && read(sfd, &si, sizeof si) == sizeof si) {
-                    if (si.ssi_signo == SIGCHLD) {
-                        reap();
-                    } else if (si.ssi_signo == SIGHUP) {
-                        if (rooted) {
-                            read_settings();
-                            if (zram_enabled && !zram_active) {
-                                setup_zram_swap();
-                            } else if (!zram_enabled && zram_active) {
-                                teardown_zram_swap("rc.conf zram=0");
-                            }
-                            battery_check(); /* battery_critical: its trip points */
-                            apply_power_profile(1);
-                        }
-                    } else if (si.ssi_signo == SIGTERM) {
-                        restart();
-                    } else if (si.ssi_signo == SIGINT) {
-                        person_asked(RB_AUTOBOOT); /* the kernel's Ctrl+Alt+Del */
-                    } else if (si.ssi_signo == SIGUSR2) {
-                        power_off();
-                    } else if (si.ssi_signo == SIG_POWEROFF_NOW || si.ssi_signo == SIG_REBOOT_NOW) {
+                if ((ev & POLLIN) && read(sfd, &si, sizeof si) == sizeof si) {
+                    if (si.ssi_signo == SIGCHLD) reap();
+                    else if (si.ssi_signo == SIGHUP && rooted) {
+                        read_settings();
+                        if (zram_enabled && !zram_active) setup_zram_swap();
+                        else if (!zram_enabled && zram_active) teardown_zram_swap("rc.conf zram=0");
+                        battery_check();
+                        apply_power_profile(1);
+                    } else if (si.ssi_signo == SIGTERM) restart();
+                    else if (si.ssi_signo == SIGINT) person_asked(RB_AUTOBOOT);
+                    else if (si.ssi_signo == SIGUSR2) power_off();
+                    else if (si.ssi_signo == SIG_POWEROFF_NOW || si.ssi_signo == SIG_REBOOT_NOW)
                         shutdown_request(si.ssi_signo == SIG_POWEROFF_NOW ? RB_POWER_OFF : RB_AUTOBOOT, 1, -1);
-                    }
                     break;
                 }
                 continue;
             }
-            if (j == desktop_j) continue; /* already handled before control messages */
-            if (j >= apps_j && j < apps_j + apps_n) continue; /* already handled via apps_tick() */
             if (j == jobs_j || j == drain_j) {
-                if (p[j].revents & (j == drain_j ? POLLIN | POLLHUP | POLLERR : POLLIN)) {
-                    shutdown_look();
-                    break;
-                }
+                if (ev & (j == drain_j ? POLLIN | POLLHUP | POLLERR : POLLIN)) { shutdown_look(); break; }
                 continue;
             }
             if (j == uevent_j) {
-                if (p[j].revents & POLLIN) {
-                    int events = modules_event();
-                    int input_ev = modules_input_changed();
-                    if (events & MODULES_DISPLAY) display_changed();
-                    /* Refresh input descriptors only on input or display uevents,
-                     * not on routine battery/network/block uevents. */
-                    if ((input_ev || (events & MODULES_DISPLAY)) && input_refresh()) {
-                        input_seen();
-                    }
-                    int lid_again = 0;
-                    if (system_lost && (input_ev || (events & MODULES_DISPLAY))) {
-                        for (int i = 0; i < npfd; i++) close(pfd[i]);
-                        npfd = system_inputs(pfd, 8);
-                        system_lost = npfd < npfd_boot;
-                        lid_again = nlid > 0; /* logind checks a new one's switches */
-                    }
-                    /* With the lid closed, a screen gone (or come) decides
-                     * again whether the machine is docked. */
-                    if ((lid_again || (events & MODULES_DISPLAY)) && lid_closed()) {
-                        lid_changed(0);
-                    }
-                    if (events & MODULES_POWER) {
-                        battery_check();
-                        apply_power_profile(0);
-                    }
-                    break;
+                if (!(ev & POLLIN)) continue;
+                int events = modules_event(), input_ev = modules_input_changed(), lid_again = 0;
+                if (events & MODULES_DISPLAY) display_changed();
+                if ((input_ev || (events & MODULES_DISPLAY)) && input_refresh()) input_seen();
+                if (system_lost && (input_ev || (events & MODULES_DISPLAY))) {
+                    for (int i = 0; i < npfd; i++) close(pfd[i]);
+                    npfd = system_inputs(pfd, 8);
+                    system_lost = npfd < npfd_boot;
+                    lid_again = nlid > 0;
                 }
+                if ((lid_again || (events & MODULES_DISPLAY)) && lid_closed()) lid_changed(0);
+                if (events & MODULES_POWER) { battery_check(); apply_power_profile(0); }
+                break;
+            }
+            if (who[j]) {
+                if (ev & (POLLIN | POLLHUP | POLLERR)) { message(who[j]); break; }
                 continue;
             }
-            if (who[j] != NULL && (p[j].revents & (POLLIN | POLLHUP | POLLERR))) {
-                message(who[j]);
-                break;
-            }
-            if (who[j] == NULL && j >= 1 && j <= npfd && (p[j].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                /* A system input gone (unplugged, its driver unbound): a
-                 * dead evdev file polls POLLHUP|POLLERR for ever
-                 * (evdev_poll), so it is closed; uevents look for such
-                 * devices again until as many are back. */
-                int k = j - 1;
-                say("init: a power button, home key or lid device has gone");
-                for (int i = 0; i < nlid; i++) { /* no longer a lid either */
-                    if (lid_fds[i] == pfd[k]) lid_fds[i--] = lid_fds[--nlid];
+            if (j >= 1 && j <= npfd) {
+                if (ev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    int k = j - 1;
+                    say("init: a power button, home key or lid device has gone");
+                    for (int i = 0; i < nlid; i++) if (lid_fds[i] == pfd[k]) lid_fds[i--] = lid_fds[--nlid];
+                    close(pfd[k]);
+                    memmove(pfd + k, pfd + k + 1, (size_t)(npfd - k - 1) * sizeof *pfd);
+                    npfd--;
+                    system_lost = 1;
+                    break;
                 }
-                close(pfd[k]);
-                memmove(pfd + k, pfd + k + 1, (size_t)(npfd - k - 1) * sizeof *pfd);
-                npfd--;
-                system_lost = 1;
-                break;
-            }
-            if (who[j] == NULL && j <= npfd && (p[j].revents & POLLIN)) { /* 1..npfd: system inputs */
-                /* All that is queued (evdev_read gives as much as fits):
-                 * the lid by its level after them, never by an old edge. */
-                struct input_event ev[64];
-                ssize_t got = read(p[j].fd, ev, sizeof ev);
+                if (!(ev & POLLIN)) continue;
+                struct input_event iev[64];
+                ssize_t got = read(p[j].fd, iev, sizeof iev);
                 int lid = 0, closing = 0, saw_key = 0;
-                for (ssize_t k = 0; got > 0 && k < got / (ssize_t)sizeof *ev; k++) {
-                    if (ev[k].type == EV_KEY && ev[k].code == KEY_POWER && ev[k].value == 1) {
-                        person_asked(RB_POWER_OFF); /* "init: power button" */
-                    } else if (ev[k].type == EV_KEY && ev[k].value == 1 && keys_alone_action(ev[k].code) == K_HOME) {
-                        saw_key = 1;
-                        if (!locked && !frame_holding(focused())) {
-                            say("init: key_home key %d -> home", ev[k].code);
-                            go_home(focus_place);
+                for (ssize_t k = 0; got > 0 && k < got / (ssize_t)sizeof *iev; k++) {
+                    if (iev[k].type == EV_KEY && iev[k].value == 1) {
+                        if (iev[k].code == KEY_POWER) person_asked(RB_POWER_OFF);
+                        else {
+                            saw_key = 1;
+                            if (keys_alone_action(iev[k].code) == K_HOME && !locked && !frame_holding(focused())) {
+                                say("init: key_home key %d -> home", iev[k].code);
+                                go_home(focus_place);
+                            }
                         }
-                    } else if (ev[k].type == EV_KEY && ev[k].code != KEY_POWER && ev[k].value == 1) {
-                        saw_key = 1;
-                    } else if (ev[k].type == EV_SW && ev[k].code == SW_LID) {
+                    } else if (iev[k].type == EV_SW && iev[k].code == SW_LID) {
                         lid = 1;
-                        closing |= ev[k].value == 1;
+                        closing |= iev[k].value == 1;
                     }
                 }
-                if (saw_key) {
-                    input_seen();
-                }
-                if (lid) {
-                    lid_changed(closing);
-                }
+                if (saw_key) input_seen();
+                if (lid) lid_changed(closing);
                 break;
             }
-            if (j > npfd && j < activity_j && (p[j].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                if (input_refresh()) input_seen();
-                break;
+            if (j < activity_j) {
+                if (ev & (POLLERR | POLLHUP | POLLNVAL)) { if (input_refresh()) input_seen(); break; }
+                if (ev & POLLIN) { keyboard_action(keys_event(p[j].fd)); break; }
+                continue;
             }
-            if (j >= activity_j && j < activity_end && p[j].revents) {
-                if (p[j].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                    if (input_refresh()) input_seen(); /* the device has gone */
-                } else {
-                    activity_read(p[j].fd);
-                    input_seen();
-                }
-                break;
-            }
-            if (who[j] == NULL && (p[j].revents & POLLIN)) {
-                keyboard_action(keys_event(p[j].fd));
+            if (j < activity_end) {
+                if (ev & (POLLERR | POLLHUP | POLLNVAL)) { if (input_refresh()) input_seen(); }
+                else { activity_read(p[j].fd); input_seen(); }
                 break;
             }
         }

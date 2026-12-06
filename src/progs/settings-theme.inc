@@ -14,10 +14,7 @@ static const struct {
 };
 #define CUSTOM_ACCENT ((int)(sizeof accent_presets / sizeof *accent_presets) + 1)
 #define THEME_LABEL_CELLS 32
-static int theme_row(int idx)
-{
-    return idx == row_group_base(RG_SCHEME) || idx == row_group_base(RG_ACCENT);
-}
+static int theme_row(int idx) { return idx == row_group_base(RG_SCHEME) || idx == row_group_base(RG_ACCENT); }
 
 static int accent_choice(const struct theme_config *config)
 {
@@ -27,21 +24,22 @@ static int accent_choice(const struct theme_config *config)
     return CUSTOM_ACCENT;
 }
 
+static const char *accent_label_rgb(int ch, const struct theme_config *cfg, uint32_t def_rgb, uint32_t *rgb)
+{
+    if (rgb) *rgb = ch == 0 ? def_rgb : ch == CUSTOM_ACCENT ? cfg->accent : accent_presets[ch - 1].rgb;
+    return ch == 0 ? _("Scheme default") : ch == CUSTOM_ACCENT ? _("Custom") : _(accent_presets[ch - 1].name);
+}
+
 static void theme_row_text(int idx, char *line, size_t size)
 {
     const struct theme_config fallback = { .scheme = THEME_DARK, .accent = ACCENT };
-    const struct theme_config *config = theme_get ? &theme_get()->config : &fallback;
-    const char *name = idx == row_group_base(RG_SCHEME) ? _("Color scheme") : _("Accent color");
+    const struct theme_config *cfg = theme_get ? &theme_get()->config : &fallback;
     char label[96];
-    if (idx == row_group_base(RG_SCHEME)) {
-        snprintf(line, size, "%s     %s", ui_pad(label, sizeof label, name, THEME_LABEL_CELLS),
-                 _(scheme_names[config->scheme]));
-    } else {
-        int ch = accent_choice(config);
-        const char *an = ch == 0 ? _("Scheme default") : ch == CUSTOM_ACCENT ? _("Custom") : _(accent_presets[ch - 1].name);
-        snprintf(line, size, "%s     %s #%06X", ui_pad(label, sizeof label, name, THEME_LABEL_CELLS),
-                 an, (unsigned)config->accent);
-    }
+    int scheme = idx == row_group_base(RG_SCHEME);
+    const char *pad = ui_pad(label, sizeof label, scheme ? _("Color scheme") : _("Accent color"), THEME_LABEL_CELLS);
+    if (scheme) snprintf(line, size, "%s     %s", pad, _(scheme_names[cfg->scheme]));
+    else snprintf(line, size, "%s     %s #%06X", pad, accent_label_rgb(accent_choice(cfg), cfg, cfg->accent, NULL),
+                  (unsigned)cfg->accent);
 }
 
 static void theme_swatch(int x, int row, uint32_t first, uint32_t second, uint32_t fg, uint32_t bg)
@@ -57,20 +55,18 @@ static int theme_apply(int notify_desktop)
 {
     int status = theme_apply_desktop();
     if (status == 0 && notify_desktop) signal_programs("labwc", SIGHUP);
-    if (theme_publish_appearance() < 0) status = -1;
-    return status;
+    return theme_publish_appearance() < 0 ? -1 : status;
 }
 
 static void save_theme_value(const char *key, const char *value)
 {
-    if (rc_set(key, value) < 0) { snprintf(notice, sizeof notice, _("Cannot write %s."), RC_CONF); return; }
+    if (rc_save_notice(key, value) < 0) return;
     int changed = theme_reload();
     full_redraw = 1;
     int status = theme_apply(1);
     if (changed > 0) signal_programs("locachy-bar", SIGHUP);
-    snprintf(notice, sizeof notice, "%s", status < 0 ?
-             _("Colors saved, but not all desktop settings could be applied.") :
-             _("Colors saved and applied. Reopen foot windows for the new colors."));
+    set_notice(status < 0 ? _("Colors saved, but not all desktop settings could be applied.") :
+               _("Colors saved and applied. Reopen foot windows for the new colors."));
 }
 
 struct color_pick_ctx {
@@ -84,8 +80,8 @@ static const char *color_pick_label(int i, char *buf, size_t size, void *arg)
 {
     const struct color_pick_ctx *c = arg;
     if (c->scheme) return _(scheme_names[i]);
-    const char *an = i == 0 ? _("Scheme default") : i == CUSTOM_ACCENT ? _("Custom") : _(accent_presets[i - 1].name);
-    uint32_t rgb = i == 0 ? c->default_accent : i == CUSTOM_ACCENT ? c->config.accent : accent_presets[i - 1].rgb;
+    uint32_t rgb = 0;
+    const char *an = accent_label_rgb(i, &c->config, c->default_accent, &rgb);
     if (i == CUSTOM_ACCENT) snprintf(buf, size, "%s (#RRGGBB)", an);
     else snprintf(buf, size, "%s #%06X", an, (unsigned)rgb);
     return buf;
@@ -97,9 +93,9 @@ static void color_pick_draw_row(int item, const char *label, int is_sel, int cur
     (void)current;
     const struct color_pick_ctx *c = arg;
     if (item < 0) return;
-    uint32_t bg = is_sel ? ACCENT : BG, fg = is_sel ? ON_ACCENT : FG;
-    uint32_t first = c->scheme ? c->schemes[item].rgb[THEME_BG] :
-                     item == 0 ? c->default_accent : item == CUSTOM_ACCENT ? c->config.accent : accent_presets[item - 1].rgb;
+    uint32_t bg = is_sel ? ACCENT : BG, fg = is_sel ? ON_ACCENT : FG, first = 0;
+    if (c->scheme) first = c->schemes[item].rgb[THEME_BG];
+    else accent_label_rgb(item, &c->config, c->default_accent, &first);
     theme_swatch(2, area.row, first, c->scheme ? c->schemes[item].rgb[THEME_FG] : first, fg, bg);
     screen_text(7, area.row, label, fg, bg);
 }
@@ -119,18 +115,19 @@ static void choose_colors(int idx)
         .label = color_pick_label, .draw_row = color_pick_draw_row,
         .on_help = pick_wrap_help, .arg = &ctx,
     };
-    int sel = 0, r = ui_pick_run(&p, &sel);
-    if (r == UI_FORM_QUIT) { closing = 1; return; }
-    if (r != 1) return;
-    if (ctx.scheme) { save_theme_value("color_scheme", scheme_values[sel]); return; }
-    if (sel == 0) { save_theme_value("accent_color", "default"); return; }
+    int sel = 0;
+    if (settings_run_pick(&p, &sel) != 1) return;
+    if (ctx.scheme || sel == 0) {
+        save_theme_value(ctx.scheme ? "color_scheme" : "accent_color", ctx.scheme ? scheme_values[sel] : "default");
+        return;
+    }
     uint32_t rgb = sel == CUSTOM_ACCENT ? ctx.config.accent : accent_presets[sel - 1].rgb;
     char rgb_text[64];
     snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
     if (sel == CUSTOM_ACCENT) {
         if (!prompt(_("Custom accent (#RRGGBB): "), rgb_text, sizeof rgb_text)) return;
         if (theme_parse_accent(rgb_text, &rgb) < 0) {
-            snprintf(notice, sizeof notice, "%s", _("Enter a color as #RRGGBB, for example #3478D4. Nothing was changed."));
+            set_notice(_("Enter a color as #RRGGBB, for example #3478D4. Nothing was changed."));
             return;
         }
         snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);

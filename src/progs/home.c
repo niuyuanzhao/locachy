@@ -127,10 +127,7 @@ static const struct ui_help_line home_help[] = {
     { NULL, NULL },
 };
 
-static const char *entry_label(const struct entry *e)
-{
-    return e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name;
-}
+static const char *entry_label(const struct entry *e) { return e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name; }
 
 static void clear_confirmation(void)
 {
@@ -144,9 +141,9 @@ static void clear_confirmation(void)
 static int container_tor_only(const char *name)
 {
     char path[384];
-    if (!base_valid_app_name(name, 0)) return 0;
-    snprintf(path, sizeof path, "%s/%.63s.conf", HOME_CONT_CONF, name);
-    return own_tor_supported(path);
+    return base_valid_app_name(name, 0) &&
+           snprintf(path, sizeof path, "%s/%.63s.conf", HOME_CONT_CONF, name) < (int)sizeof path &&
+           own_tor_supported(path);
 }
 
 static void program(const char *name, const char *value, void *arg)
@@ -388,7 +385,7 @@ static void text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
 }
 
 /* Grid geometry across three titled sections. */
-static int grid_columns(void) { int n = (screen_cols() - 2) / 26; return n < 1 ? 1 : n > 5 ? 5 : n; }
+static int grid_columns(void) { return base_clamp((screen_cols() - 2) / 26, 1, 5); }
 static int grid_width(void) { int n = (screen_cols() - 2) / grid_columns(); return n > 0 ? n : 1; }
 static int list_rows(void) { int n = screen_rows() - FOOTER_ROWS - 2; return n > 0 ? n : 1; }
 
@@ -417,8 +414,7 @@ static struct grid grid_layout(void)
 
 static int grid_place(const struct grid *g, int pos, int *row, int *column, int *line)
 {
-    int last_pos = g->start[SECTIONS - 1] + g->count[SECTIONS - 1] - 1;
-    pos = pos < 0 ? 0 : pos > last_pos ? last_pos : pos;
+    pos = base_clamp(pos, 0, g->start[SECTIONS - 1] + g->count[SECTIONS - 1] - 1);
     int s = SECTIONS - 1;
     while (s > 0 && (pos < g->start[s] || g->count[s] == 0)) s--;
     int k = pos - g->start[s];
@@ -444,36 +440,29 @@ static void grid_step_vertical(int delta)
     if (!delta || g.rows <= 0) return;
     int row, column, line;
     grid_place(&g, selected, &row, &column, &line);
-    if (sticky_col < 0 || sticky_cols != g.columns || sticky_pos != selected) {
-        sticky_col = column; sticky_cols = g.columns;
-    }
+    if (sticky_col < 0 || sticky_cols != g.columns || sticky_pos != selected) { sticky_col = column; sticky_cols = g.columns; }
     int target_col = sticky_col < g.columns ? sticky_col : column, step = delta > 0 ? 1 : -1;
-    int to = row + delta;
-    if (to < 0) to = 0;
-    if (to >= g.rows) to = g.rows - 1;
+    int to = base_clamp(row + delta, 0, g.rows - 1);
     if (to != row) {
+        int rs, rl;
         for (int r = to; r >= 0 && r < g.rows; r += step) {
-            int rs, rl; grid_row_info(&g, r, &rs, &rl);
+            grid_row_info(&g, r, &rs, &rl);
             if (target_col < rl) { selected = rs + target_col; goto done; }
         }
-        int rs, rl; grid_row_info(&g, to, &rs, &rl);
+        grid_row_info(&g, to, &rs, &rl);
         selected = rs + rl - 1;
     }
 done:
-    if (selected < 0) selected = 0;
-    if (selected > last_item) selected = last_item;
-    sticky_pos = selected;
+    sticky_pos = selected = base_clamp(selected, 0, last_item);
 }
 
 static void move_selection(int key)
 {
     int last_item = napps + nentries + 1, pg = list_rows() / 3, rows = key == K_PGUP || key == K_PGDN ? (pg > 0 ? pg : 1) : 1;
-    if (key == K_BOL) { selected = 0; sticky_col = sticky_pos = -1; }
-    else if (key == K_EOL) { selected = last_item; sticky_col = sticky_pos = -1; }
-    else if (key == K_LEFT || key == K_RIGHT) { selected += key == K_LEFT ? -1 : 1; sticky_col = sticky_pos = -1; }
-    else { grid_step_vertical(key == K_UP || key == K_PGUP ? -rows : rows); return; }
-    if (selected < 0) selected = 0;
-    if (selected > last_item) selected = last_item;
+    if (key == K_BOL || key == K_EOL || key == K_LEFT || key == K_RIGHT) {
+        selected = base_clamp(key == K_BOL ? 0 : key == K_EOL ? last_item : selected + (key == K_LEFT ? -1 : 1), 0, last_item);
+        sticky_col = sticky_pos = -1;
+    } else grid_step_vertical(key == K_UP || key == K_PGUP ? -rows : rows);
 }
 
 static void open_logs(void)
@@ -1131,16 +1120,17 @@ static int home_on_event(struct ui_app *app, enum ui_app_event ev, int index, in
     }
     if (ev == UI_APP_EV_POINTER) {
         int k = pointer_key();
-        if (k == 0) return UI_APP_CONT;
-        if (k == -1) { draw(0); app->dirty = 0; return UI_APP_CONT; }
+        if (k <= 0) { if (k == -1) { draw(0); app->dirty = 0; } return UI_APP_CONT; }
         key = k; mods = 0;
     } else if (ev == UI_APP_EV_BUTTON) {
         if (confirming != CONF_NONE && index != 'y' && index != 'n') return UI_APP_CONT;
         key = index; mods = 0;
     } else if (ev == UI_APP_EV_CANCEL) {
-        if (confirming != CONF_NONE) { confirm_key(27); draw(0); app->dirty = 0; return UI_APP_CONT; }
-        if (page != HOME_GRID) { page = HOME_GRID; draw(0); app->dirty = 0; return UI_APP_CONT; }
-        if (textsel_active()) { textsel_clear(); draw(0); app->dirty = 0; return UI_APP_CONT; }
+        if (confirming != CONF_NONE) confirm_key(27);
+        else if (page != HOME_GRID) page = HOME_GRID;
+        else if (textsel_active()) textsel_clear();
+        else return UI_APP_CONT;
+        draw(0); app->dirty = 0;
         return UI_APP_CONT;
     } else if (ev != UI_APP_EV_KEY) {
         return UI_APP_CONT;

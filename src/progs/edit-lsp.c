@@ -44,9 +44,8 @@ struct EdLsp {
     JsonNode *settings;
 };
 
-static GQuark domain(void) { return g_quark_from_static_string("edit-lsp"); }
 static gboolean fail(GError **e, const char *message) {
-    g_set_error_literal(e, domain(), 1, message); return FALSE;
+    g_set_error_literal(e, g_quark_from_static_string("edit-lsp"), 1, message); return FALSE;
 }
 static JsonNode *obj(void) { JsonNode *n = json_node_new(JSON_NODE_OBJECT); json_node_take_object(n, json_object_new()); return n; }
 static JsonNode *arr(void) { JsonNode *n = json_node_new(JSON_NODE_ARRAY); json_node_take_array(n, json_array_new()); return n; }
@@ -74,11 +73,8 @@ static JsonNode *parse(const char *text, gssize len, GError **error) {
 static char *dup_member(JsonNode *n, const char *key) { return g_strdup(string(get(n, key))); }
 static EdLspPosition position(JsonNode *n) {
     int64_t line = number(get(n, "line"), -1), character = number(get(n, "character"), -1);
-    EdLspPosition p = {UINT32_MAX, UINT32_MAX};
-    if (line >= 0 && line <= INT32_MAX && character >= 0 && character <= INT32_MAX) {
-        p.line = (uint32_t)line; p.character = (uint32_t)character;
-    }
-    return p;
+    return (line >= 0 && line <= INT32_MAX && character >= 0 && character <= INT32_MAX)
+           ? (EdLspPosition){ (uint32_t)line, (uint32_t)character } : (EdLspPosition){ UINT32_MAX, UINT32_MAX };
 }
 static EdLspRange range(JsonNode *n) {
     EdLspRange r = {position(get(n, "start")), position(get(n, "end"))};
@@ -396,14 +392,18 @@ static void drop_events(EdLsp *c, EdLspEventKind kind, const char *uri) {
         l = next;
     }
 }
-static void close_fd(int *fd) { if (*fd >= 0) close(*fd); *fd = -1; }
+static void close_pipes(EdLsp *c) {
+    int *fds[] = { &c->in_fd, &c->out_fd, &c->err_fd };
+    for (size_t i = 0; i < G_N_ELEMENTS(fds); i++) { if (*fds[i] >= 0) close(*fds[i]); *fds[i] = -1; }
+}
+static void kill_server(EdLsp *c, int sig) { if (c->pid > 0) { kill(-c->pid, sig); kill(c->pid, sig); } }
 static void abort_client(EdLsp *c, const char *message) {
     if (c->state == ED_LSP_FAILED || c->state == ED_LSP_EXITED) return;
     GHashTableIter it; gpointer value; g_hash_table_iter_init(&it, c->pending);
     while (g_hash_table_iter_next(&it, NULL, &value)) { result_event(c, value, ED_LSP_TRANSPORT_ERROR, message, 0, NULL); g_hash_table_iter_remove(&it); }
-    if (c->pid > 0) { kill(-c->pid, SIGKILL); kill(c->pid, SIGKILL); }
+    kill_server(c, SIGKILL);
     g_hash_table_remove_all(c->applies);
-    close_fd(&c->in_fd); close_fd(&c->out_fd); close_fd(&c->err_fd); state_event(c, ED_LSP_FAILED, message);
+    close_pipes(c); state_event(c, ED_LSP_FAILED, message);
 }
 static gboolean send_node(EdLsp *c, JsonNode *n) {
     if (c->state == ED_LSP_FAILED || c->state == ED_LSP_EXITED) { json_node_free(n); return FALSE; }
@@ -437,13 +437,17 @@ static char *triggers(JsonNode *a) { GString *s = g_string_new(NULL); for (guint
 static void initialize_result(EdLsp *c, JsonNode *n) {
     JsonNode *caps = get(n, "capabilities"), *encoding = get(caps, "positionEncoding");
     if (!caps || (*string(encoding) && strcmp(string(encoding), "utf-16"))) { abort_client(c, _("Server did not negotiate UTF-16 positions")); return; }
-#define CAP(field, key) c->caps.field = truth(get(caps, key))
-    CAP(completion, "completionProvider"); CAP(signature, "signatureHelpProvider"); CAP(hover, "hoverProvider"); CAP(definition, "definitionProvider"); CAP(declaration, "declarationProvider"); CAP(type_definition, "typeDefinitionProvider");
-    CAP(implementation, "implementationProvider"); CAP(references, "referencesProvider"); CAP(document_symbols, "documentSymbolProvider"); CAP(workspace_symbols, "workspaceSymbolProvider"); CAP(highlight, "documentHighlightProvider");
-    CAP(code_action, "codeActionProvider"); CAP(rename, "renameProvider"); CAP(formatting, "documentFormattingProvider"); CAP(range_formatting, "documentRangeFormattingProvider"); CAP(on_type_formatting, "documentOnTypeFormattingProvider");
-#undef CAP
-    c->caps.prepare_rename = truth(get(get(caps, "renameProvider"), "prepareProvider"));
-    c->caps.completion_resolve = truth(get(get(caps, "completionProvider"), "resolveProvider")); c->caps.action_resolve = truth(get(get(caps, "codeActionProvider"), "resolveProvider"));
+    static const struct { size_t off; const char *key, *sub; } cap_map[] = {
+        { offsetof(EdLspCapabilities, completion), "completionProvider", NULL }, { offsetof(EdLspCapabilities, signature), "signatureHelpProvider", NULL }, { offsetof(EdLspCapabilities, hover), "hoverProvider", NULL }, { offsetof(EdLspCapabilities, definition), "definitionProvider", NULL },
+        { offsetof(EdLspCapabilities, declaration), "declarationProvider", NULL }, { offsetof(EdLspCapabilities, type_definition), "typeDefinitionProvider", NULL }, { offsetof(EdLspCapabilities, implementation), "implementationProvider", NULL }, { offsetof(EdLspCapabilities, references), "referencesProvider", NULL },
+        { offsetof(EdLspCapabilities, document_symbols), "documentSymbolProvider", NULL }, { offsetof(EdLspCapabilities, workspace_symbols), "workspaceSymbolProvider", NULL }, { offsetof(EdLspCapabilities, highlight), "documentHighlightProvider", NULL }, { offsetof(EdLspCapabilities, code_action), "codeActionProvider", NULL },
+        { offsetof(EdLspCapabilities, rename), "renameProvider", NULL }, { offsetof(EdLspCapabilities, formatting), "documentFormattingProvider", NULL }, { offsetof(EdLspCapabilities, range_formatting), "documentRangeFormattingProvider", NULL }, { offsetof(EdLspCapabilities, on_type_formatting), "documentOnTypeFormattingProvider", NULL },
+        { offsetof(EdLspCapabilities, prepare_rename), "renameProvider", "prepareProvider" }, { offsetof(EdLspCapabilities, completion_resolve), "completionProvider", "resolveProvider" }, { offsetof(EdLspCapabilities, action_resolve), "codeActionProvider", "resolveProvider" },
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(cap_map); i++) {
+        JsonNode *v = get(caps, cap_map[i].key);
+        *(gboolean *)((char *)&c->caps + cap_map[i].off) = truth(cap_map[i].sub ? get(v, cap_map[i].sub) : v);
+    }
     c->caps.completion_triggers = triggers(get(get(caps, "completionProvider"), "triggerCharacters"));
     c->caps.signature_triggers = triggers(get(get(caps, "signatureHelpProvider"), "triggerCharacters")); c->caps.signature_retriggers = triggers(get(get(caps, "signatureHelpProvider"), "retriggerCharacters"));
     JsonNode *fmt = get(caps, "documentOnTypeFormattingProvider"); char *more = triggers(get(fmt, "moreTriggerCharacter")); c->caps.format_triggers = g_strconcat(string(get(fmt, "firstTriggerCharacter")), more, NULL); g_free(more);
@@ -471,18 +475,16 @@ static void server_request(EdLsp *c, JsonNode *message, const char *method) {
             add(a, v ? json_node_copy(v) : null_node()); g_strfreev(parts);
         }
         reply(c, id, a, 0, NULL);
-    } else if (!strcmp(method, "workspace/workspaceFolders")) {
-        /* Folder support is not advertised; rootUri is the configured project. */
-        reply(c, id, null_node(), 0, NULL);
     } else if (!strcmp(method, "workspace/applyEdit")) {
         if (g_hash_table_size(c->applies) >= PENDING_LIMIT || c->state != ED_LSP_READY) { reply(c, id, NULL, -32603, "Editor is not accepting workspace edits"); return; }
         ApplyRequest *a = g_new0(ApplyRequest, 1); a->token = ++c->next_id; a->id = json_node_copy(id); a->deadline = base_monotonic_ms() + c->timeout_ms;
         g_hash_table_insert(c->applies, &a->token, a);
         EdLspEvent *e = g_new0(EdLspEvent, 1); e->kind = ED_LSP_EVENT_APPLY_EDIT; e->id = a->token; e->revision = c->revision;
         e->edit = workspace(get(params, "edit")); e->message = dup_member(params, "label"); queue_event(c, e);
-    } else if (!strcmp(method, "window/workDoneProgress/create")) reply(c, id, null_node(), 0, NULL);
-    else if (!strcmp(method, "window/showMessageRequest")) reply(c, id, null_node(), 0, NULL);
-    else reply(c, id, NULL, -32601, "Client method is not supported");
+    } else if (!strcmp(method, "workspace/workspaceFolders") || !strcmp(method, "window/workDoneProgress/create") ||
+               !strcmp(method, "window/showMessageRequest")) {
+        reply(c, id, null_node(), 0, NULL);
+    } else reply(c, id, NULL, -32601, "Client method is not supported");
 }
 static void dispatch(EdLsp *c, JsonNode *message) {
     if (!JSON_NODE_HOLDS_OBJECT(message) || strcmp(string(get(message, "jsonrpc")), "2.0")) { abort_client(c, _("Invalid JSON-RPC message")); return; }
@@ -754,8 +756,8 @@ static void deadlines(EdLsp *c) {
     }
     g_array_unref(expired); refuse_applies(c, now, "Editor did not accept the edit before timeout");
     if (c->state == ED_LSP_STOPPING && now >= c->stop_deadline && c->pid > 0) {
-        if (!c->kill_stage) { kill(-c->pid, SIGTERM); kill(c->pid, SIGTERM); c->kill_stage = 1; c->stop_deadline = now + 250; }
-        else { kill(-c->pid, SIGKILL); kill(c->pid, SIGKILL); c->kill_stage = 2; c->stop_deadline = now + 250; }
+        kill_server(c, c->kill_stage ? SIGKILL : SIGTERM);
+        c->kill_stage = c->kill_stage ? 2 : 1; c->stop_deadline = now + 250;
     }
 }
 void ed_lsp_step(EdLsp *c, unsigned wait_ms) {
@@ -783,10 +785,8 @@ void ed_lsp_step(EdLsp *c, unsigned wait_ms) {
                 budget -= MIN(budget, (size_t)n);
                 if (channel) { g_string_append_len(c->stderr_text, (char *)buffer, n); if (c->stderr_text->len > STDERR_LIMIT) g_string_erase(c->stderr_text, 0, c->stderr_text->len - STDERR_LIMIT); }
                 else { g_byte_array_append(c->input, buffer, (guint)n); consume_input(c); }
-            } else if (!n) { close_fd(fd); break; }
-            else if (errno == EINTR) continue;
-            else if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            else { close_fd(fd); break; }
+            } else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) { close(*fd); *fd = -1; break; }
+            else if (errno != EINTR) break;
         }
     }
     if (c->in_fd >= 0 && (fds[2].revents & (POLLOUT | POLLERR | POLLHUP)) && c->output->len > c->written) {
@@ -799,7 +799,7 @@ void ed_lsp_step(EdLsp *c, unsigned wait_ms) {
         int status; pid_t pid = waitpid(c->pid, &status, WNOHANG);
         if (pid > 0 || (pid < 0 && errno == ECHILD)) {
             gboolean normal = c->state == ED_LSP_STOPPING; g_spawn_close_pid(c->pid); c->pid = 0;
-            if (normal) { close_fd(&c->in_fd); close_fd(&c->out_fd); close_fd(&c->err_fd); state_event(c, ED_LSP_EXITED, _("Language server exited")); }
+            if (normal) { close_pipes(c); state_event(c, ED_LSP_EXITED, _("Language server exited")); }
             else abort_client(c, _("Language server exited unexpectedly"));
         }
     }
@@ -813,15 +813,15 @@ static gpointer reap_child(gpointer data) {
 }
 void ed_lsp_free(EdLsp *c) {
     if (!c) return;
-    close_fd(&c->in_fd); close_fd(&c->out_fd); close_fd(&c->err_fd);
+    close_pipes(c);
     if (c->pid > 0) {
-        kill(-c->pid, SIGKILL); kill(c->pid, SIGKILL);
-        int status; pid_t done = waitpid(c->pid, &status, WNOHANG);
-        if (!done) {
+        kill_server(c, SIGKILL);
+        int status;
+        if (!waitpid(c->pid, &status, WNOHANG)) {
             /* Even SIGKILL can wait on kernel I/O. Reap off the UI thread, with
              * no references back to the destroyed client. Normal shutdown is
              * reaped synchronously by step(), so this is the failure path only. */
-            GThread *thread = g_thread_new("edit-lsp-reap", reap_child, GINT_TO_POINTER(c->pid)); g_thread_unref(thread);
+            g_thread_unref(g_thread_new("edit-lsp-reap", reap_child, GINT_TO_POINTER(c->pid)));
         } else g_spawn_close_pid(c->pid);
     }
     g_hash_table_unref(c->documents); g_hash_table_unref(c->pending); g_hash_table_unref(c->applies);

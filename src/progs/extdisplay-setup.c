@@ -32,9 +32,8 @@
 
 static int printable(const char *s, size_t n)
 {
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++)
         if ((unsigned char)s[i] < 0x20 || (unsigned char)s[i] > 0x7e) return 0;
-    }
     return 1;
 }
 
@@ -64,17 +63,15 @@ static int pos_int(const char *s, long max)
 static int split(char *line, char *tok[], int max)
 {
     int n = 0;
-    char *p = line;
-    for (;;) {
-        if (n == max) return -1;
+    for (char *p = line; n < max;) {
         char *e = strchr(p, ' ');
-        size_t len = e ? (size_t)(e - p) : strlen(p);
-        if (len == 0) return -1;
+        if (e == p || (!e && !*p)) return -1;
         tok[n++] = p;
         if (!e) return n;
         *e = '\0';
         p = e + 1;
     }
+    return -1;
 }
 
 static void clear_endpoint(struct extdisplay_setup *s)
@@ -408,23 +405,19 @@ void extdisplay_auto_on_event(struct extdisplay_auto *a, struct extdisplay_setup
         if (a->automatic_attempt && s->error_retry) {
             a->automatic_attempt = 0;
             if (defer_scan(a, &a->preparation_retries, now)) {
-                a->recovering = 1;
-                a->enabled = 1;
-            } else {
-                extdisplay_auto_pause(a, 1);
-                /* The broker may already have consumed the link change while
-                 * preparing. Refresh the list once even without a notification. */
-                extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
+                a->recovering = a->enabled = 1;
+                break;
             }
-        } else {
-            extdisplay_auto_pause(a, 1);
-            extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         }
+        /* The broker may already have consumed the link change while preparing.
+         * Refresh the list once even without a notification. */
+        extdisplay_auto_pause(a, 1);
+        extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         break;
     case EXTDISPLAY_SETUP_EV_ENDED:
         if (s->state != EXTDISPLAY_SETUP_IDLE && s->state != EXTDISPLAY_SETUP_LIST) break;
-        if (strcmp(s->reason, "carrier-lost") == 0 || strcmp(s->reason, "timeout") == 0 ||
-            (strcmp(s->reason, "cancelled") == 0 && a->enabled && !a->suppressed)) {
+        if (!strcmp(s->reason, "carrier-lost") || !strcmp(s->reason, "timeout") ||
+            (!strcmp(s->reason, "cancelled") && a->enabled && !a->suppressed)) {
             /* A finished stream can send cancel after re-arming; a local Esc
              * instead disables automatic listening before sending cancel. */
             extdisplay_auto_after_session(a, s);
@@ -461,21 +454,17 @@ int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, 
         extdisplay_setup_request(s, EXTDISPLAY_SETUP_SNAPSHOT, -1);
         return 1;
     }
-    if (a->enabled && !a->suppressed) {
-        int choice = extdisplay_setup_automatic(s);
-        if (choice >= 0) {
-            if (!same_iface(&a->selection, &s->ifaces[choice])) a->preparation_retries = 0;
-            a->selected = choice;
-            a->selection = s->ifaces[choice];
-            s->error[0] = s->reason[0] = '\0';
-            a->enabled = 0;
-            a->automatic_attempt = 1;
-            a->recovering = 0;
-            extdisplay_setup_request(s, EXTDISPLAY_SETUP_PAIR, choice);
-            return 1;
-        }
-    }
-    return 0;
+    if (!a->enabled || a->suppressed) return 0;
+    int choice = extdisplay_setup_automatic(s);
+    if (choice < 0) return 0;
+    if (!same_iface(&a->selection, &s->ifaces[choice])) a->preparation_retries = 0;
+    a->selected = choice;
+    a->selection = s->ifaces[choice];
+    s->error[0] = s->reason[0] = '\0';
+    a->enabled = a->recovering = 0;
+    a->automatic_attempt = 1;
+    extdisplay_setup_request(s, EXTDISPLAY_SETUP_PAIR, choice);
+    return 1;
 }
 
 /* The broker's end of the channel is fd 3; everything else the child holds is
@@ -483,17 +472,9 @@ int extdisplay_auto_step(struct extdisplay_auto *a, struct extdisplay_setup *s, 
 pid_t extdisplay_setup_spawn_broker(const char *path, int *control)
 {
     int sv[2];
-    if (!path || !control) {
-        errno = EINVAL;
-        return -1;
-    }
+    if (!path || !control) { errno = EINVAL; return -1; }
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) return -1;
     pid_t pid = fork();
-    if (pid < 0) {
-        close(sv[0]);
-        close(sv[1]);
-        return -1;
-    }
     if (pid == 0) {
         const struct base_fd_map map[] = {
             { BASE_FD_NULL, 0 }, { BASE_FD_NULL, 1 }, { BASE_FD_NULL, 2 }, { sv[1], EXTDISPLAY_BROKER_FD },
@@ -508,6 +489,10 @@ pid_t extdisplay_setup_spawn_broker(const char *path, int *control)
         _exit(127); /* the channel then ends at once: the frontend shows that */
     }
     close(sv[1]);
+    if (pid < 0) {
+        close(sv[0]);
+        return -1;
+    }
     *control = sv[0];
     return pid;
 }

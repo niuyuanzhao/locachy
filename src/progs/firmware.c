@@ -121,13 +121,7 @@ static struct fw_table *const list_tables[NPAGES + 1] = {
 
 /* The list on the screen: a page's, or the releases' of a device; its slot in
  * sel[], top_row[] and list_tables[]. */
-static int list_index(void)
-{
-    return page == PAGE_FWUPD && in_releases ? LIST_RELEASES : page;
-}
-
-/* Whether the output pane shows the selected release's notes instead of the
- * job output: while no job runs and that release has notes. */
+static int list_index(void) { return page == PAGE_FWUPD && in_releases ? LIST_RELEASES : page; }
 static int rel_notes_shown(void)
 {
     return !job_watch.id && list_index() == LIST_RELEASES && rels.n > 0 && sel[LIST_RELEASES] < rels.n &&
@@ -137,14 +131,10 @@ static int rel_notes_shown(void)
 __attribute__((format(printf, 2, 3)))
 static void say_notice(int err, const char *fmt, ...)
 {
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(notice, sizeof notice, fmt, ap);
-    va_end(ap);
+    va_list ap; va_start(ap, fmt); vsnprintf(notice, sizeof notice, fmt, ap); va_end(ap);
     notice_err = err;
 }
 
-/* s without its leading and trailing spaces and tabs, in place. */
 static void trim_ws(char *s)
 {
     char *p = s;
@@ -154,11 +144,9 @@ static void trim_ws(char *s)
     if (p != s) memmove(s, p, len + 1);
 }
 
-/* Offers spec under label, unless it is offered already or the list is full. */
 static void add_region_opt(const char *spec, const char *label)
 {
-    for (int i = 0; i < nregion_opts; i++)
-        if (strcmp(region_opts[i].spec, spec) == 0) return;
+    for (int i = 0; i < nregion_opts; i++) if (strcmp(region_opts[i].spec, spec) == 0) return;
     if (nregion_opts >= MAX_REGION_OPTIONS) return;
     snprintf(region_opts[nregion_opts].spec, sizeof region_opts[0].spec, "%s", spec);
     snprintf(region_opts[nregion_opts++].label, sizeof region_opts[0].label, "%s", label);
@@ -367,23 +355,15 @@ static int check_job(double now)
     return ev.kind != JOBS_WATCH_IDLE;
 }
 
-static void help_cb(void *arg)
-{
-    (void)arg;
-    if (ui_help(_("Firmware keys"), firmware_keys) == ACT_QUIT) quit_asked = 1;
-}
+static void help_cb(void *arg) { (void)arg; if (ui_help(_("Firmware keys"), firmware_keys) == ACT_QUIT) quit_asked = 1; }
 
 static int prompt_text(const char *question, char *buf, size_t size)
 {
-    struct ui_prompt p = { .title = question, .on_help = help_cb };
-    int r = ui_prompt_line(&p, buf, size);
+    int r = ui_prompt_line(&(struct ui_prompt){ .title = question, .on_help = help_cb }, buf, size);
     if (r == UI_FORM_QUIT) quit_asked = 1;
     return r == 1;
 }
 
-/* Explicit confirmation for irreversible writes (ui_buttons.yes_no): only plain
- * y/Y or the button confirms; n/N, Esc or Enter cancels; Space, modified y and
- * unrelated keys wait. A running job's state is redrawn every 300 ms. */
 static int confirm_yes(const char *question)
 {
     int r = ui_ask_yes_run(&(struct ui_yes_spec){
@@ -392,18 +372,16 @@ static int confirm_yes(const char *question)
         .footer = _("Flashing firmware is irreversible; press y to confirm, n or Esc to cancel."),
         .on_help = help_cb, .modal = { .tick_ms = job_watch.id > 0 ? 300 : 0 }, .quit_flag = &quit_asked,
     });
-    if (r == 1) return 1;
     if (r == 0) say_notice(0, "%s", _("Cancelled; nothing written."));
-    return 0;
+    return r == 1;
 }
 
 static struct ui_kv_row pane_line_cb(int index, char *buf, size_t size, void *arg)
 {
     (void)buf; (void)size; (void)arg;
-    if (rel_notes_shown())
-        return (struct ui_kv_row){ .value = rels.rows[sel[LIST_RELEASES]][REL_NOTES], .indent = 1, .right_pad = 1 };
-    return (struct ui_kv_row){ .value = ui_log_line(&output_log, (size_t)index, NULL),
-                               .indent = 1, .right_pad = 1, .kind = UI_KV_NOTE };
+    return rel_notes_shown()
+        ? (struct ui_kv_row){ .value = rels.rows[sel[LIST_RELEASES]][REL_NOTES], .indent = 1, .right_pad = 1 }
+        : (struct ui_kv_row){ .value = ui_log_line(&output_log, (size_t)index, NULL), .indent = 1, .right_pad = 1, .kind = UI_KV_NOTE };
 }
 
 static int pick_file(const char *start_dir, const char *type, const char *what, char *out, size_t size)
@@ -801,28 +779,12 @@ static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int 
     sel[li] = app->list_sel;
     top_row[li] = app->list_top;
     switch (ev) {
-    case UI_APP_EV_SHOWN:
-        load_all();
-        check_job(base_monotonic());
-        sync_app(app);
-        return UI_APP_REDRAW;
-    case UI_APP_EV_TAB:
-        page = index;
-        in_releases = 0;
-        sync_app(app);
-        return UI_APP_REDRAW;
-    case UI_APP_EV_SELECT:
-        sel[li] = index;
-        sync_app(app);
-        return UI_APP_REDRAW;
-    case UI_APP_EV_ACTIVATE:
-        sel[li] = index;
-        return dispatch_key(app, '\n', 0);
-    case UI_APP_EV_BUTTON:
-        return dispatch_key(app, index, 0);
-    case UI_APP_EV_CANCEL:
-        if (in_releases) { in_releases = 0; sync_app(app); return UI_APP_REDRAW; }
-        return UI_APP_CONT;
+    case UI_APP_EV_SHOWN: load_all(); check_job(base_monotonic()); sync_app(app); return UI_APP_REDRAW;
+    case UI_APP_EV_TAB: page = index; in_releases = 0; sync_app(app); return UI_APP_REDRAW;
+    case UI_APP_EV_SELECT: sel[li] = index; sync_app(app); return UI_APP_REDRAW;
+    case UI_APP_EV_ACTIVATE: sel[li] = index; return dispatch_key(app, '\n', 0);
+    case UI_APP_EV_BUTTON: return dispatch_key(app, index, 0);
+    case UI_APP_EV_CANCEL: if (!in_releases) return UI_APP_CONT; in_releases = 0; sync_app(app); return UI_APP_REDRAW;
     case UI_APP_EV_POINTER:
         if (page == PAGE_SPI && ptr && ptr->event && ptr->event->pressed && ptr->event->button == BTN_LEFT &&
             index >= HIT_SPI && index - HIT_SPI < 2 * NSPI_ROWS) {
@@ -830,10 +792,8 @@ static int fw_on_event(struct ui_app *app, enum ui_app_event ev, int index, int 
             return dispatch_key(app, (index - HIT_SPI) % 2 ? K_RIGHT : K_LEFT, 0);
         }
         return UI_APP_CONT;
-    case UI_APP_EV_KEY:
-        return dispatch_key(app, key, mods);
-    default:
-        return UI_APP_CONT;
+    case UI_APP_EV_KEY: return dispatch_key(app, key, mods);
+    default: return UI_APP_CONT;
     }
 }
 

@@ -264,44 +264,33 @@ static int path_of(const char *s, int dir)
 static int storage_name(const char *s)
 {
     size_t len = strlen(s);
-    if (len == 0 || len > 32) return 0;
-    if (!(islower((unsigned char)s[0]) || isdigit((unsigned char)s[0]))) return 0;
-    return strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789._-") == len;
+    return len > 0 && len <= 32 && (islower((unsigned char)s[0]) || isdigit((unsigned char)s[0])) &&
+           strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789._-") == len;
 }
 
 /* Single block device under /dev: ^/dev/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ (no subdirs, no ..). */
 static int storage_dev_n(const char *s, size_t len)
 {
-    if (len < 6 || len > 69 || strncmp(s, "/dev/", 5) != 0) return 0;
-    const char *p = s + 5;
-    size_t rest = len - 5;
-    if (!isalnum((unsigned char)p[0])) return 0;
-    for (size_t i = 1; i < rest; i++) {
-        unsigned char c = (unsigned char)p[i];
+    if (len < 6 || len > 69 || strncmp(s, "/dev/", 5) != 0 || !isalnum((unsigned char)s[5])) return 0;
+    for (size_t i = 6; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
         if (!isalnum(c) && c != '_' && c != '-') return 0;
     }
     return 1;
 }
 
-static int storage_dev(const char *s)
-{
-    return storage_dev_n(s, strlen(s));
-}
+static int storage_dev(const char *s) { return storage_dev_n(s, strlen(s)); }
 
-/* Comma-separated list of 2..16 distinct /dev/DEV paths for btrfs arrays. */
+/* Comma-separated list of 2..16 /dev/DEV paths for btrfs arrays. */
 static int storage_devs(const char *s)
 {
     int count = 0;
-    const char *p = s;
-    if (!*p) return 0;
-    while (*p) {
+    for (const char *p = s; *p;) {
         const char *comma = strchr(p, ',');
         size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        if (!storage_dev_n(p, len)) return 0;
-        if (++count > 16) return 0;
+        if (!storage_dev_n(p, len) || ++count > 16) return 0;
         if (!comma) break;
-        p = comma + 1;
-        if (!*p) return 0; /* trailing comma */
+        if (!*(p = comma + 1)) return 0;
     }
     return count >= 2;
 }
@@ -390,9 +379,7 @@ static int check_args(const struct kind *k, char **a, int n, char *why, size_t s
     }, lang[] = { { "--lang", NULL, winiso_lang } };
     int ok = 0;
     switch (k->check) {
-    case C_NONE:
-        ok = n == 0;
-        break;
+    case C_NONE: ok = n == 0; break;
     case C_PACKAGES:
     case C_SWAP:
         ok = k->check == C_SWAP ? n == 2 : n >= 1 && n <= 32;
@@ -402,120 +389,69 @@ static int check_args(const struct kind *k, char **a, int n, char *why, size_t s
         ok = n == 1 && strncmp(a[0], "linux", 5) == 0 && strlen(a[0]) < 64 &&
              strspn(a[0], "abcdefghijklmnopqrstuvwxyz0123456789+._-") == strlen(a[0]);
         break;
-    case C_ONOFF:
-        ok = n == 1 && one_of(a[0], "on off");
+    case C_ONOFF: case C_GPU_GSP: case C_GPU_MUX: case C_SECTION:
+        ok = n == 1 && one_of(a[0], k->check == C_ONOFF ? "on off" : k->check == C_GPU_GSP ? "auto off on" :
+                              k->check == C_GPU_MUX ? "hybrid discrete" :
+                              "core=on core=off extra=on extra=off multilib=on multilib=off");
         break;
-    case C_SECTION:
-        ok = n == 1 && one_of(a[0], "core=on core=off extra=on extra=off multilib=on multilib=off");
+    case C_TARGETS: case C_CONTAINER: case C_CONTAINER_DATA:
+        ok = k->check == C_TARGETS ? n <= JOBS_ARGS_MAX - 1 :
+             k->check == C_CONTAINER ? n == 1 : (n == 1 || (n == 2 && !strcmp(a[1], "--data")));
+        for (int i = 0; ok && i < (k->check == C_TARGETS ? n : 1); i++) ok = base_valid_app_name(a[i], 0);
         break;
-    case C_TARGETS:
-        ok = n <= JOBS_ARGS_MAX - 1;
-        for (int i = 0; ok && i < n; i++) ok = base_valid_app_name(a[i], 0);
+    case C_DEVICE: case C_RELEASE:
+        ok = n == (k->check == C_DEVICE ? 1 : 2) && isalnum((unsigned char)a[0][0]) && word(a[0], "._:-", 97) &&
+             (k->check == C_DEVICE || one_of(a[1], "install upgrade downgrade reinstall update") ||
+              (!strncmp(a[1], "https://", 8) && strlen(a[1]) < 1024 && printable(a[1]) && !strchr(a[1], ' ')));
         break;
-    case C_CONTAINER:
-        ok = n == 1 && base_valid_app_name(a[0], 0);
-        break;
-    case C_CONTAINER_DATA:
-        ok = (n == 1 || (n == 2 && strcmp(a[1], "--data") == 0)) && base_valid_app_name(a[0], 0);
-        break;
-    case C_DEVICE:
-        ok = n == 1 && isalnum((unsigned char)a[0][0]) && word(a[0], "._:-", 97);
-        break;
-    case C_RELEASE:
-        /* A release by its action, or its firmware download: HTTPS only. */
-        ok = n == 2 && isalnum((unsigned char)a[0][0]) && word(a[0], "._:-", 97) &&
-             (one_of(a[1], "install upgrade downgrade reinstall update") ||
-              (strncmp(a[1], "https://", 8) == 0 && strlen(a[1]) < 1024 && printable(a[1]) && !strchr(a[1], ' ')));
-        break;
-    case C_FILE:
-        ok = n == 1 && path_of(a[0], 0);
-        break;
-    case C_BOOT:
-        ok = n == 0 || (n == 1 && one_of(a[0], "--luks --register-only --winmaint-shrink"));
+    case C_FILE: ok = n == 1 && path_of(a[0], 0); break;
+    case C_BOOT: case C_REBUILD:
+        ok = n == 0 || (n == 1 && one_of(a[0], k->check == C_BOOT ? "--luks --register-only --winmaint-shrink" : "--force"));
         break;
     case C_GPU_DRIVER: {
-        size_t digits = n == 1 ? strspn(a[0], "0123456789") : 0;
-        /* The manager resolves the branch against enabled repositories. */
+        size_t d = n == 1 ? strspn(a[0], "0123456789") : 0;
         ok = n == 1 && (one_of(a[0], "auto open proprietary off") ||
-                        (digits >= 2 && digits <= 6 &&
-                         (!strcmp(a[0] + digits, "xx") || !strcmp(a[0] + digits, "xx-open"))));
+                        (d >= 2 && d <= 6 && (!strcmp(a[0] + d, "xx") || !strcmp(a[0] + d, "xx-open"))));
         break;
     }
-    case C_GPU_GSP:
-        ok = n == 1 && one_of(a[0], "auto off on");
-        break;
     case C_GPU_TARGET: {
-        /* all, off (when KF_ALLOW_OFF), or a PCI BDF list; locachy-gpu-unlock checks exact form. */
         size_t len = n == 1 ? strlen(a[0]) : 0;
-        int allow_off = (k->flags & KF_ALLOW_OFF) != 0;
         ok = n == 1 && len > 0 && len < 96 &&
-             (strcmp(a[0], "all") == 0 || (allow_off && strcmp(a[0], "off") == 0) ||
+             (!strcmp(a[0], "all") || ((k->flags & KF_ALLOW_OFF) && !strcmp(a[0], "off")) ||
               (isxdigit((unsigned char)a[0][0]) && strspn(a[0], "0123456789abcdefABCDEF:.,") == len));
         break;
     }
     case C_GPU_MODE: {
-        /* auto or a mode name of the machine profile's ([a-z][a-z0-9_]{0,31});
-         * locachy-gpu-power checks that the profile offers it. */
         size_t len = n == 1 ? strlen(a[0]) : 0;
         ok = n == 0 || (len > 0 && len <= 32 && islower((unsigned char)a[0][0]) &&
                         strspn(a[0], "abcdefghijklmnopqrstuvwxyz0123456789_") == len);
         break;
     }
-    case C_GPU_MUX:
-        ok = n == 1 && one_of(a[0], "hybrid discrete");
-        break;
-    case C_WINMAINT_CREATE:
-        /* --size-gib N, and optionally --disk /dev/NAME (the disk it goes on; the system disk by default). */
-        ok = options(a, n, create, n == 4 ? 2 : 1);
-        break;
+    case C_WINMAINT_CREATE: ok = options(a, n, create, n == 4 ? 2 : 1); break;
     case C_WINMAINT_BOOT_DEFAULT:
-        /* windows [--reboot] (Windows first until switched back) or locachy (LOCachy first again). */
-        ok = (n == 1 && one_of(a[0], "windows locachy")) ||
-             (n == 2 && strcmp(a[0], "windows") == 0 && strcmp(a[1], "--reboot") == 0);
+        ok = (n == 1 && one_of(a[0], "windows locachy")) || (n == 2 && !strcmp(a[0], "windows") && !strcmp(a[1], "--reboot"));
         break;
-    case C_WINISO_FETCH:
-        /* After the fixed "fetch windows": optional --lang TAG. */
-        ok = n == 0 || options(a, n, lang, 1);
-        break;
-    case C_STORAGE_NAME:
-        ok = n == 1 && storage_name(a[0]);
-        break;
-    case C_STORAGE_ROLE:
-    case C_STORAGE_AUTO:
+    case C_WINISO_FETCH: ok = n == 0 || options(a, n, lang, 1); break;
+    case C_STORAGE_NAME: ok = n == 1 && storage_name(a[0]); break;
+    case C_STORAGE_ROLE: case C_STORAGE_AUTO:
         ok = n == 2 && storage_name(a[0]) && one_of(a[1], k->check == C_STORAGE_ROLE ? STORAGE_ROLES : "on off");
         break;
-    case C_STORAGE_ATTACH:
-        ok = options(a, n, attach, 3);
-        break;
-    case C_STORAGE_FORMAT:
-        ok = options(a, n, format, 5);
-        break;
-    case C_STORAGE_ARRAY:
-        ok = options(a, n, array, 5);
-        break;
+    case C_STORAGE_ATTACH: ok = options(a, n, attach, 3); break;
+    case C_STORAGE_FORMAT: ok = options(a, n, format, 5); break;
+    case C_STORAGE_ARRAY: ok = options(a, n, array, 5); break;
     case C_BIOS_SET:
-        /* ATTR: letters, digits, _ . : - (from a letter or digit, 1..96 bytes);
-         * VALUE: 0..256 bytes of anything but control characters. The job's
-         * argument vector, not a shell, so a leading '-' is only text. */
-        ok = n == 2 && isalnum((unsigned char)a[0][0]) && word(a[0], "_.:-", 97) && strlen(a[1]) <= 256 &&
-             printable(a[1]);
+        ok = n == 2 && isalnum((unsigned char)a[0][0]) && word(a[0], "_.:-", 97) && strlen(a[1]) <= 256 && printable(a[1]);
         break;
     case C_SECURITY:
-        /* Exactly the helper's grammar, no free key: set KEY VALUE (a switch
-         * or a lock mode), remove-duress, refresh. */
-        ok = (n == 3 && strcmp(a[0], "set") == 0 &&
+        ok = (n == 3 && !strcmp(a[0], "set") &&
               ((one_of(a[1], "login-skip auto-lock duress fingerprint face") && one_of(a[2], "on off")) ||
-               (strcmp(a[1], "lock-mode") == 0 && one_of(a[2], "low high")))) ||
+               (!strcmp(a[1], "lock-mode") && one_of(a[2], "low high")))) ||
              (n == 1 && one_of(a[0], "remove-duress refresh"));
         break;
-    case C_REBUILD:
-        ok = n == 0 || (n == 1 && strcmp(a[0], "--force") == 0);
-        break;
     case C_TPM_ENROLL:
-        /* Only PCR numbers and absolute /dev paths; no worker/offline flags. */
-        if (n >= 2 && strcmp(a[0], "--pcrs") == 0) {
+        if (n >= 2 && !strcmp(a[0], "--pcrs")) {
             const char *p = a[1];
-            if (strcmp(p, "none") != 0 && strcmp(p, "srk") != 0) {
+            if (strcmp(p, "none") && strcmp(p, "srk")) {
                 if (!p[0] || strlen(p) > 80) break;
                 while (*p) {
                     char *end;
@@ -526,35 +462,28 @@ static int check_args(const struct kind *k, char **a, int n, char *why, size_t s
                 }
                 if (*p) break;
             }
-            a += 2;
-            n -= 2;
+            a += 2; n -= 2;
         }
         /* fall through */
     case C_TPM:
         ok = n <= 16;
-        for (int i = 0; ok && i < n; i++) {
-            ok = strncmp(a[i], "/dev/", 5) == 0 && strlen(a[i]) < 256 && !strstr(a[i], "..") &&
+        for (int i = 0; ok && i < n; i++)
+            ok = !strncmp(a[i], "/dev/", 5) && strlen(a[i]) < 256 && !strstr(a[i], "..") &&
                  strspn(a[i], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/_-.:") == strlen(a[i]);
-        }
         break;
     case C_SECURE_BOOT: {
         int seen = 0;
         ok = n <= 3;
         for (int i = 0; ok && i < n; i++) {
-            int bit = strcmp(a[i], "--enroll") == 0 ? 1 : strcmp(a[i], "--microsoft") == 0 ? 2 :
-                      strcmp(a[i], "--passphrase-stdin") == 0 ? 4 : 0;
+            int bit = !strcmp(a[i], "--enroll") ? 1 : !strcmp(a[i], "--microsoft") ? 2 : !strcmp(a[i], "--passphrase-stdin") ? 4 : 0;
             ok = bit && !(seen & bit);
             seen |= bit;
         }
         ok = ok && (!(seen & 6) || (seen & 1));
         break;
     }
-    case C_SPI_PROBE:
-        ok = n >= 1 && word(a[0], "_:=,./-", 128) && spi_options(a + 1, n - 1, 1);
-        break;
-    case C_SPI_BACKUP:
-    case C_SPI_VERIFY:
-    case C_SPI_WRITE:
+    case C_SPI_PROBE: ok = n >= 1 && word(a[0], "_:=,./-", 128) && spi_options(a + 1, n - 1, 1); break;
+    case C_SPI_BACKUP: case C_SPI_VERIFY: case C_SPI_WRITE:
         ok = n >= 2 && word(a[0], "_:=,./-", 128) && path_of(a[1], k->check == C_SPI_BACKUP) &&
              spi_options(a + 2, n - 2, k->check == C_SPI_WRITE ? 7 : 3);
         break;
@@ -612,31 +541,11 @@ static int needs_input(const struct job *j)
     return 0;
 }
 
-static void close_input(struct job *j)
-{
-    if (j->input >= 0) close(j->input);
-    j->input = -1;
-}
-
-static void job_path(const struct job *j, const char *what, char *path, size_t size)
-{
-    snprintf(path, size, "%s/%d.%s", JOBS_DIR, j->id, what);
-}
-
-static void cgroup_path(const struct job *j, const char *file, char *path, size_t size)
-{
-    snprintf(path, size, "%s/job-%d%s%s", JOBS_CGROUP, j->id, file ? "/" : "", file ? file : "");
-}
-
-static int ended(const struct job *j)
-{
-    return (jobs_state_flags(j->state) & JOBS_STATE_TERMINAL) != 0;
-}
-
-static int active(const struct job *j)
-{
-    return (jobs_state_flags(j->state) & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) != 0;
-}
+static void close_input(struct job *j) { if (j->input >= 0) close(j->input); j->input = -1; }
+static void job_path(const struct job *j, const char *what, char *path, size_t size) { snprintf(path, size, "%s/%d.%s", JOBS_DIR, j->id, what); }
+static void cgroup_path(const struct job *j, const char *file, char *path, size_t size) { snprintf(path, size, "%s/job-%d%s%s", JOBS_CGROUP, j->id, file ? "/" : "", file ? file : ""); }
+static int ended(const struct job *j) { return (jobs_state_flags(j->state) & JOBS_STATE_TERMINAL) != 0; }
+static int active(const struct job *j) { return (jobs_state_flags(j->state) & (JOBS_STATE_RUNNING | JOBS_STATE_STOPPING)) != 0; }
 
 /* ID.state, whole or not at all (the shared locked publication, config.h). */
 static void save(const struct job *j)
@@ -915,25 +824,6 @@ static void finish(struct job *j, int status)
 
 /* --- The runner: a child of the service, in the job's session and cgroup --- */
 
-/* The kinds that hold the package domain (JOBS_PKG_LOCK), as locachy-pkg's
- * own operations do: package, kernel and repository changes, and every kind
- * that builds the boot image (boot, locachy-rebuild; tpm-* and secure-boot
- * through locachy-tpm, security-policy through locachy-security), which must
- * never read the kernel and modules while an outside pacman changes them.
- * Their tools take their own locks inside it (domain, then security, then
- * configuration). Firmware kinds hold firmware.lock in their tool. */
-static int in_pkg_domain(const struct job *j)
-{
-    const struct kind *k = kind_named(j->kind);
-    return k && (k->flags & KF_PKG_DOMAIN) != 0;
-}
-
-static int step_count(const struct job *j)
-{
-    const struct kind *k = kind_named(j->kind);
-    return k && (k->flags & KF_TWO_STEP) ? 2 : 1;
-}
-
 /* The command line of j's step (static: one at a time). */
 static char **step_argv(const struct job *j, int step)
 {
@@ -978,10 +868,9 @@ static void runner(const struct job *j, int lock)
         if (log >= 0) dprintf(log, "locachy-jobs: cannot enter %s: %s; not run\n", path, strerror(errno));
         _exit(125); /* never outside its cgroup */
     }
-    /* Not CLOEXEC: each step inherits it, so the package tools see the domain
-     * held (inherited_pkg_lock). Blocking: an operation outside the service
-     * (a pacman, a direct locachy-pkg) finishes first; a hook never waits here. */
-    if (in_pkg_domain(j)) {
+    const struct kind *k = kind_named(j->kind);
+    /* Not CLOEXEC: each step inherits it, so package tools see the held domain. */
+    if (k && (k->flags & KF_PKG_DOMAIN)) {
         int domain = open(JOBS_PKG_LOCK, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
         if (domain < 0 || flock(domain, LOCK_EX) < 0) {
             if (log >= 0) dprintf(log, "locachy-jobs: cannot take %s: %s; not run\n", JOBS_PKG_LOCK, strerror(errno));
@@ -992,28 +881,18 @@ static void runner(const struct job *j, int lock)
         if (log >= 0) dprintf(log, "locachy-jobs: its image is not as it was when the job was accepted; not run\n");
         _exit(125);
     }
-    int status = 0;
-    for (int step = 0; step < step_count(j) && status == 0; step++) {
+    int status = 0, steps = k && (k->flags & KF_TWO_STEP) ? 2 : 1;
+    for (int step = 0; step < steps && status == 0; step++) {
         char **argv = step_argv(j, step);
         pid_t pid = fork();
         if (pid == 0) {
             int input = j->input >= 0 ? j->input : open("/dev/null", O_RDONLY | O_CLOEXEC);
             if (input < 0 || dup2(input, STDIN_FILENO) < 0) _exit(126);
             if (input != STDIN_FILENO) close(input);
-            if (log >= 0) {
-                dup2(log, STDOUT_FILENO);
-                dup2(log, STDERR_FILENO);
-            }
-            signal(SIGINT, SIG_DFL);
-            signal(SIGTERM, SIG_DFL);
-            signal(SIGHUP, SIG_DFL);
-            /* The steps write system files that others read (mirror lists,
-             * pacman.conf, rc.conf, packages): a root shell's umask, not the
-             * service's own. */
+            if (log >= 0) { dup2(log, STDOUT_FILENO); dup2(log, STDERR_FILENO); }
+            signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGHUP, SIG_DFL);
             umask(022);
             unsetenv("LOCACHY_CONTROL");
-            /* One domain, at one fixed path: no runtime override reaches the
-             * tools (they know the inherited lock by its device and inode). */
             unsetenv("LOCACHY_PKG_LOCK");
             execv(argv[0], argv);
             dprintf(STDERR_FILENO, "locachy-jobs: cannot run %s: %s\n", argv[0], strerror(errno));
@@ -1022,7 +901,7 @@ static void runner(const struct job *j, int lock)
         int st;
         status = base_child_wait(pid, 0, 0, &st) < 0 ? 126 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     }
-    char exit_text[32]; /* how it ended: in its state, not in its output (whose last line people see) */
+    char exit_text[32];
     job_path(j, "exit", path, sizeof path);
     int exit_len = snprintf(exit_text, sizeof exit_text, "%d\n", status);
     if (exit_len <= 0 || conf_write_atomic(path, exit_text, (size_t)exit_len, 0600) < 0) {
@@ -1107,15 +986,10 @@ static void drain_load(void)
     drain_epoch = base_read_ll(path, &epoch) == 0 && epoch > 0 ? (unsigned long long)epoch : 0;
 }
 
-static int drain_busy(void)
-{
-    for (int i = 0; i < njobs; i++) if (!ended(&jobs[i])) return 1;
-    return 0;
-}
-
 static void drain_check(void)
 {
-    if (drain_fd < 0 || drain_busy()) return;
+    if (drain_fd < 0) return;
+    for (int i = 0; i < njobs; i++) if (!ended(&jobs[i])) return;
     char text[64];
     int n = snprintf(text, sizeof text, "drained%c%llu", 0, drain_epoch);
     if (n > 0 && (size_t)n < sizeof text)
@@ -1302,56 +1176,28 @@ static int image_argument(const struct kind *k)
     return -1;
 }
 
-/* SHA-256 through libcrypto's EVP interface, streamed. */
-static EVP_MD_CTX *sha256_begin(void)
-{
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) != 1) {
-        EVP_MD_CTX_free(ctx);
-        ctx = NULL;
-    }
-    return ctx;
-}
-
-/* The digest as 64 lowercase hex digits into hex (65 bytes): 0, or -1. The
- * context is freed either way. */
-static int sha256_end(EVP_MD_CTX *ctx, char *hex)
-{
-    unsigned char md[EVP_MAX_MD_SIZE];
-    unsigned int len = 0;
-    int ok = EVP_DigestFinal_ex(ctx, md, &len) == 1 && len == 32;
-    EVP_MD_CTX_free(ctx);
-    if (!ok) return -1;
-    for (unsigned int i = 0; i < len; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
-    return 0;
-}
-
 /* Streams in to out (-1: nowhere), hashing what it reads, at most limit bytes:
  * the digest as 64 hex digits into hex, the count into *bytes. 0, or -1. */
 static int sha256_stream(int in, int out, long long limit, long long *bytes, char *hex)
 {
-    EVP_MD_CTX *s = sha256_begin();
-    unsigned char buf[65536];
-    int ok = s != NULL;
+    EVP_MD_CTX *s = EVP_MD_CTX_new();
+    unsigned char buf[65536], md[EVP_MAX_MD_SIZE];
+    unsigned int mlen = 0;
+    int ok = s && EVP_DigestInit_ex(s, EVP_sha256(), NULL) == 1;
     *bytes = 0;
     while (ok) {
         ssize_t r = read(in, buf, sizeof buf);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) {
-            ok = r == 0;
-            break;
-        }
+        if (r <= 0) { ok = r == 0; break; }
         *bytes += r;
-        ok = *bytes <= limit && EVP_DigestUpdate(s, buf, (size_t)r) == 1;
-        for (ssize_t off = 0; ok && out >= 0 && off < r;) {
-            ssize_t w = write(out, buf + off, (size_t)(r - off));
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) ok = 0;
-            else off += w;
-        }
+        ok = *bytes <= limit && EVP_DigestUpdate(s, buf, (size_t)r) == 1 &&
+             (out < 0 || base_write_all(out, buf, (size_t)r, 0) == 0);
     }
-    if (!s) return -1;
-    return sha256_end(s, hex) < 0 || !ok ? -1 : 0;
+    ok = ok && EVP_DigestFinal_ex(s, md, &mlen) == 1 && mlen == 32;
+    EVP_MD_CTX_free(s);
+    if (!ok) return -1;
+    for (unsigned int i = 0; i < mlen; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
+    return 0;
 }
 
 /* Copies SRC, the regular file the person named (checked by check_args), into
@@ -1468,46 +1314,42 @@ static int input_ready(int fd)
            (p.revents & POLLHUP);
 }
 
+static int pack_args(char **f, int n, int replace_idx, const char *replacement, char *text, size_t cap, size_t *used)
+{
+    *used = 0;
+    for (int i = 2; i < n; i++) {
+        const char *a = i == replace_idx ? replacement : f[i];
+        size_t len = strlen(a) + 1;
+        if (*used + len > cap) return -1;
+        memcpy(text + *used, a, len);
+        *used += len;
+    }
+    return 0;
+}
+
 /* Takes input only on success; caller closes any descriptor not taken. */
 static void submit(char **f, int n, const char *from, int *input)
 {
     const struct kind *k = kind_named(f[1]);
     char why[160], text[ARGS_TEXT];
     size_t used = 0;
-    if (!k) {
-        answer("error", "no such kind of job");
-        return;
-    }
-    if (drain_epoch) {
-        answer("error", "the system is shutting down; no new system job is accepted");
-        return;
-    }
+    if (!k) { answer("error", "no such kind of job"); return; }
+    if (drain_epoch) { answer("error", "the system is shutting down; no new system job is accepted"); return; }
     if (n - 2 > JOBS_ARGS_MAX - 1 || check_args(k, f + 2, n - 2, why, sizeof why) < 0) {
         answer("error", n - 2 > JOBS_ARGS_MAX - 1 ? "too many arguments" : why);
         return;
     }
     /* An app's build: the kind (and so the package domain) is the one its
      * configuration says now, never the one a caller would rather have. */
-    if (strcmp(k->name, "app-build") == 0 || strcmp(k->name, "app-host-build") == 0) {
+    if (!strcmp(k->name, "app-build") || !strcmp(k->name, "app-host-build")) {
         int host = container_host(f[2], why, sizeof why);
-        if (host < 0) {
-            answer("error", why);
-            return;
-        }
-        if (host != (strcmp(k->name, "app-host-build") == 0)) {
+        if (host < 0) { answer("error", why); return; }
+        if (host != !strcmp(k->name, "app-host-build")) {
             answer("error", "the app's host setting changed; open it again");
             return;
         }
     }
-    for (int i = 2; i < n; i++) {
-        size_t len = strlen(f[i]) + 1;
-        if (used + len > sizeof text) {
-            answer("error", "the arguments are too long");
-            return;
-        }
-        memcpy(text + used, f[i], len);
-        used += len;
-    }
+    if (pack_args(f, n, -1, NULL, text, sizeof text, &used) < 0) { answer("error", "the arguments are too long"); return; }
     struct job candidate = { .nargs = n - 2, .input = -1 };
     snprintf(candidate.kind, sizeof candidate.kind, "%s", k->name);
     memcpy(candidate.args, text, used);
@@ -1516,69 +1358,45 @@ static void submit(char **f, int n, const char *from, int *input)
         answer("error", "this kind needs exactly its complete RAM-only input pipe, or takes no input");
         return;
     }
-    struct job *j = NULL;
     int queued = 0;
     for (int i = 0; i < njobs; i++) queued += (jobs_state_flags(jobs[i].state) & JOBS_STATE_QUEUED) != 0;
-    { /* Every accepted request is its own event, including repeated requests. */
-        if (queued >= JOBS_QUEUED_MAX) {
-            answer("error", "the queue is full");
+    if (queued >= JOBS_QUEUED_MAX) { answer("error", "the queue is full"); return; }
+    if (njobs == JOBS_MAX) prune();
+    if (njobs == JOBS_MAX) { answer("error", "too many jobs"); return; }
+    /* Its image, copied now: the job's argument names the copy. */
+    int image = image_argument(k);
+    char spool[512] = "", digest[65] = "";
+    long long image_bytes = 0;
+    if (image >= 0) {
+        if (image_take(next_id, f[2 + image], spool, sizeof spool, &image_bytes, digest, why, sizeof why) < 0) {
+            answer("error", why);
             return;
         }
-        if (njobs == JOBS_MAX) prune();
-        if (njobs == JOBS_MAX) {
-            answer("error", "too many jobs");
+        if (pack_args(f, n, 2 + image, spool, text, sizeof text, &used) < 0) {
+            unlink(spool);
+            answer("error", "the arguments are too long");
             return;
-        }
-        /* Its image, copied now: the job's argument names the copy. */
-        int image = image_argument(k);
-        char spool[512] = "", digest[65] = "";
-        long long image_bytes = 0;
-        if (image >= 0) {
-            if (image_take(next_id, f[2 + image], spool, sizeof spool, &image_bytes, digest, why, sizeof why) < 0) {
-                answer("error", why);
-                return;
-            }
-            used = 0;
-            for (int i = 2; i < n; i++) {
-                const char *a = i == 2 + image ? spool : f[i];
-                size_t len = strlen(a) + 1;
-                if (used + len > sizeof text) {
-                    unlink(spool);
-                    answer("error", "the arguments are too long");
-                    return;
-                }
-                memcpy(text + used, a, len);
-                used += len;
-            }
-        }
-        j = &jobs[njobs++];
-        memset(j, 0, sizeof *j);
-        j->id = next_id++;
-        j->image_size = image_bytes;
-        snprintf(j->image_sha256, sizeof j->image_sha256, "%s", digest);
-        j->pidfd = -1;
-        j->input = *input;
-        *input = -1;
-        j->status = -1;
-        j->nargs = n - 2;
-        j->submitted = (long long)time(NULL);
-        memcpy(j->args, text, used);
-        snprintf(j->kind, sizeof j->kind, "%s", k->name);
-        snprintf(j->state, sizeof j->state, "queued");
-        snprintf(j->from, sizeof j->from, "%s", from);
-        save(j);
-        say("locachy-jobs: job %d (%s) queued by %s", j->id, j->kind, from);
-        int id = j->id;
-        run_next(); /* may move jobs: by id from here */
-        for (int i = 0; i < njobs; i++) {
-            if (jobs[i].id == id) j = &jobs[i];
         }
     }
-    char id[16], pos[16];
-    snprintf(id, sizeof id, "%d", j->id);
-    snprintf(pos, sizeof pos, "%d", position(j));
-    answer("ok", id);
-    put(pos);
+    struct job *j = &jobs[njobs++];
+    *j = (struct job){ .id = next_id++, .image_size = image_bytes, .pidfd = -1, .input = *input,
+                       .status = -1, .nargs = n - 2, .submitted = (long long)time(NULL) };
+    *input = -1;
+    snprintf(j->image_sha256, sizeof j->image_sha256, "%s", digest);
+    memcpy(j->args, text, used);
+    snprintf(j->kind, sizeof j->kind, "%s", k->name);
+    snprintf(j->state, sizeof j->state, "queued");
+    snprintf(j->from, sizeof j->from, "%s", from);
+    save(j);
+    say("locachy-jobs: job %d (%s) queued by %s", j->id, j->kind, from);
+    int id = j->id;
+    run_next(); /* may move jobs: by id from here */
+    for (int i = 0; i < njobs; i++) if (jobs[i].id == id) j = &jobs[i];
+    char id_s[16], pos_s[16];
+    snprintf(id_s, sizeof id_s, "%d", j->id);
+    snprintf(pos_s, sizeof pos_s, "%d", position(j));
+    answer("ok", id_s);
+    put(pos_s);
 }
 
 static void cancel(struct job *j, int confirm)
@@ -1681,21 +1499,12 @@ send_reply:
     }
 }
 
-static int listen_control(void)
-{
-    int s = base_unix_listen(JOBS_CONTROL, SOCK_SEQPACKET, 0600);
-    if (s < 0) say("locachy-jobs: cannot listen on %s: %s", JOBS_CONTROL, strerror(errno));
-    return s;
-}
-
 /* JOBS_DIR: root's, 0700, not a link; its parent made if missing. */
 static int jobs_dir(void)
 {
     char parent[sizeof JOBS_DIR];
-    if (base_path_parent(JOBS_DIR, parent, sizeof parent) == 0 && strcmp(parent, "/") != 0 &&
-        strcmp(parent, ".") != 0 && mkdir(parent, 0755) == 0) {
-        chmod(parent, 0755); /* not the service's umask */
-    }
+    if (base_path_parent(JOBS_DIR, parent, sizeof parent) == 0 && strcmp(parent, "/") &&
+        strcmp(parent, ".") && mkdir(parent, 0755) == 0) chmod(parent, 0755);
     if (mkdir(JOBS_DIR, 0700) < 0 && errno != EEXIST) return -1;
     int fd = open(JOBS_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st;
@@ -1746,7 +1555,8 @@ int main(int argc, char **argv)
     int signals = signalfd(-1, &handled, SFD_CLOEXEC | SFD_NONBLOCK);
     drain_load();
     restore();
-    int listener = listen_control();
+    int listener = base_unix_listen(JOBS_CONTROL, SOCK_SEQPACKET, 0600);
+    if (listener < 0) say("locachy-jobs: cannot listen on %s: %s", JOBS_CONTROL, strerror(errno));
     if (signals < 0 || listener < 0) return 1;
     run_next();
     say("locachy-jobs: ready: %d jobs kept", njobs);

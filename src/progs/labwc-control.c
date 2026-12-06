@@ -68,6 +68,7 @@
 #include "session.h"
 #include "monitor-layout.h"
 #include "monitor-profile.h"
+#include "wl-client.h"
 #include "wl-output.h"
 #include "wl-toplevel.h"
 
@@ -184,55 +185,31 @@ static int ask_bar(const char *name, char *reply, size_t size)
 static void show(const char *name, char *reply, size_t size, int bar)
 {
     char ids[MAX_IDS][OPEN_WINDOW_ID];
-    if (!base_valid_app_name(name, 1)) {
-        snprintf(reply, size, "error invalid container name");
-        return;
-    }
-    if (!windows.mgr || !seat) {
-        snprintf(reply, size, "error the compositor offers no window control");
-        return;
-    }
-    /* A managed host window (process 1's window-PROGRAM-N) has its own name
-     * as app id and no .desktop file of a container. */
+    if (!base_valid_app_name(name, 1)) { snprintf(reply, size, "error invalid container name"); return; }
+    if (!windows.mgr || !seat) { snprintf(reply, size, "error the compositor offers no window control"); return; }
     int native = base_native_window_name(name);
-    int vm = !native && open_vm(name);
-    int nids = (native || vm) ? 1 : open_window_ids(name, ids, MAX_IDS);
+    int nids = (native || open_vm(name)) ? 1 : open_window_ids(name, ids, MAX_IDS);
     int shown = 0;
     for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-        if (native ? strcmp(w->tl.app_id, name) == 0 : window_of(w, name)) {
-            if (w->tl.minimized) {
-                zwlr_foreign_toplevel_handle_v1_unset_minimized(w->tl.handle);
-            }
-            zwlr_foreign_toplevel_handle_v1_activate(w->tl.handle, seat);
-            shown++;
-        }
+        if (!(native ? !strcmp(w->tl.app_id, name) : window_of(w, name))) continue;
+        if (w->tl.minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(w->tl.handle);
+        zwlr_foreign_toplevel_handle_v1_activate(w->tl.handle, seat);
+        shown++;
     }
     wl_display_flush(display);
-    if (shown) {
-        snprintf(reply, size, "ok shown %d", shown);
-    } else if (!bar || ask_bar(name, reply, size) < 0) {
+    if (shown) snprintf(reply, size, "ok shown %d", shown);
+    else if (!bar || ask_bar(name, reply, size) < 0)
         snprintf(reply, size, nids ? "error no window of %.63s is open" :
                  "error %.63s has no .desktop file to match its windows", name);
-    }
 }
 
 static void close_windows(const char *name, char *reply, size_t size)
 {
-    if (!base_valid_app_name(name, 1)) {
-        snprintf(reply, size, "error invalid container name");
-        return;
-    }
-    if (!windows.mgr) {
-        snprintf(reply, size, "ok closed 0");
-        return;
-    }
+    if (!base_valid_app_name(name, 1)) { snprintf(reply, size, "error invalid container name"); return; }
+    if (!windows.mgr) { snprintf(reply, size, "ok closed 0"); return; }
     int closed = 0;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-        if (window_of(w, name)) {
-            zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
-            closed++;
-        }
-    }
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w))
+        if (window_of(w, name)) { zwlr_foreign_toplevel_handle_v1_close(w->tl.handle); closed++; }
     wl_display_flush(display);
     snprintf(reply, size, "ok closed %d", closed);
 }
@@ -240,13 +217,9 @@ static void close_windows(const char *name, char *reply, size_t size)
 static void focused(char *reply, size_t size)
 {
     struct window *w = FIRST_WIN;
-    while (w && !w->tl.activated) {
-        w = WIN_NEXT(w);
-    }
+    while (w && !w->tl.activated) w = WIN_NEXT(w);
     char name[OPEN_NAME] = "";
-    if (w) {
-        window_container(w, name, sizeof name);
-    }
+    if (w) window_container(w, name, sizeof name);
     snprintf(reply, size, name[0] ? "ok %.63s" : "ok", name);
 }
 
@@ -706,36 +679,24 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
                    const char *interface, uint32_t version)
 {
     (void)data;
-    if (strcmp(interface, wl_seat_interface.name) == 0 && !seat) {
-        seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
-    } else if (strcmp(interface, wl_output_interface.name) == 0) {
-        struct power_output *o = calloc(1, sizeof *o);
-        if (o) {
-            o->output = wl_registry_bind(registry, name, &wl_output_interface, version < 3 ? version : 3);
-            if (o->output) {
-                o->name = name;
-                o->next = power_outputs;
-                power_outputs = o;
-            } else {
-                free(o);
-                power_inventory_failed = 1;
-            }
-        } else {
-            power_inventory_failed = 1;
-        }
-        /* A changed inventory is not the one we checked before blanking. */
-        power_wake();
-    } else if (strcmp(interface, zwlr_output_power_manager_v1_interface.name) == 0 && !power_manager) {
-        power_manager = wl_registry_bind(registry, name, &zwlr_output_power_manager_v1_interface, 1);
+    if (wl_bind_once(registry, name, interface, version, &wl_seat_interface, 1, &seat, NULL, NULL)) return;
+    if (wl_bind_once(registry, name, interface, version, &ext_idle_notifier_v1_interface, 2, &idle_notifier, NULL, NULL)) return;
+    if (wl_bind_once(registry, name, interface, version, &wp_security_context_manager_v1_interface, 1, &security, NULL, NULL)) return;
+    if (wl_bind_once(registry, name, interface, version, &zwlr_output_power_manager_v1_interface, 1, &power_manager, NULL, NULL)) {
         power_manager_name = name;
         watch_idle();
-    } else if (strcmp(interface, ext_idle_notifier_v1_interface.name) == 0) {
-        idle_notifier = wl_registry_bind(registry, name, &ext_idle_notifier_v1_interface, version < 2 ? version : 2);
-    } else if (strcmp(interface, wp_security_context_manager_v1_interface.name) == 0) {
-        security = wl_registry_bind(registry, name, &wp_security_context_manager_v1_interface, 1);
-    } else if (wl_toplevel_list_bind(&windows, registry, name, interface, version)) {
         return;
-    } else {
+    }
+    if (strcmp(interface, wl_output_interface.name) == 0) {
+        struct power_output *o = calloc(1, sizeof *o);
+        if (o && (o->output = wl_registry_bind(registry, name, &wl_output_interface, version < 3 ? version : 3))) {
+            o->name = name; o->next = power_outputs; power_outputs = o;
+        } else {
+            free(o);
+            power_inventory_failed = 1;
+        }
+        power_wake();
+    } else if (!wl_toplevel_list_bind(&windows, registry, name, interface, version)) {
         wl_heads_bind(&inventory, registry, name, interface, version);
     }
 }
@@ -934,104 +895,63 @@ static int send_close(const char *name)
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && strcmp(argv[1], "--action") == 0) return send_action(argv[2]);
-    if (argc == 3 && strcmp(argv[1], "--close") == 0) return send_close(argv[2]);
+    if (argc == 3 && (!strcmp(argv[1], "--action") || !strcmp(argv[1], "--close")))
+        return argv[1][2] == 'a' ? send_action(argv[2]) : send_close(argv[2]);
     if (argc != 1) return 2;
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (!runtime || runtime[0] != '/') {
-        say("labwc-control: XDG_RUNTIME_DIR is not set");
-        return 1;
-    }
+    if (!runtime || runtime[0] != '/') { say("labwc-control: XDG_RUNTIME_DIR is not set"); return 1; }
     snprintf(container_path, sizeof container_path, "%s/locachy-0", runtime);
     snprintf(control_path, sizeof control_path, "%s/locachy-control.sock", runtime);
     snprintf(bar_path, sizeof bar_path, "%s/" BAR_SOCKET, runtime);
     const char *requests = getenv("LOCACHY_SEAT_REQUESTS");
     if (requests && *requests) {
         seat_requests = atoi(requests);
-        if (seat_requests < 3 || fcntl(seat_requests, F_SETFD, FD_CLOEXEC) < 0) {
-            seat_requests = -1;
-        }
+        if (seat_requests < 3 || fcntl(seat_requests, F_SETFD, FD_CLOEXEC) < 0) seat_requests = -1;
     }
     unsetenv("LOCACHY_SEAT_REQUESTS");
-    for (int tries = 0; !display && tries < 100; tries++) {
-        display = wl_display_connect(NULL);
-        if (!display) {
-            usleep(50000);
-        }
-    }
-    if (!display) {
-        say("labwc-control: cannot connect to the compositor");
-        return 1;
-    }
+    for (int tries = 0; !display && tries < 100; tries++)
+        if (!(display = wl_display_connect(NULL))) usleep(50000);
+    if (!display) { say("labwc-control: cannot connect to the compositor"); return 1; }
     windows.ops = &window_ops;
     struct wl_registry *registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
-    wl_display_roundtrip(display); /* the heads, modes and windows there are */
-    if (!security) {
-        say("labwc-control: the compositor has no security contexts; no display for containers");
-        return 1;
-    }
+    wl_display_roundtrip(display);
+    if (!security) { say("labwc-control: the compositor has no security contexts; no display for containers"); return 1; }
     int keep = open_container_display();
     int listener = base_unix_listen(control_path, SOCK_SEQPACKET, 0600);
     if (listener < 0) say("labwc-control: cannot listen on %s: %s", control_path, strerror(errno));
-    if (keep < 0 || listener < 0) {
-        unlink(container_path);
-        unlink(control_path);
-        return 1;
-    }
-    int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (watch >= 0 && inotify_add_watch(watch, "/etc/locachy", IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
-        close(watch);
-        watch = -1;
-    }
+    if (keep < 0 || listener < 0) { unlink(container_path); unlink(control_path); return 1; }
+    const struct base_watch_spec wspec = { "/etc/locachy", IN_CLOSE_WRITE | IN_MOVED_TO };
+    int watch = base_inotify_open(&wspec, 1, NULL);
     watch_idle();
     say("labwc-control: containers' display %s (window control %s, output management %s, idle notify %s, output power %s)",
         container_path, windows.mgr ? "yes" : "no", inventory.manager ? "yes" : "no", idle_notifier ? "yes" : "no",
         power_manager ? "yes" : "no");
-    signal(SIGTERM, on_term);
-    signal(SIGINT, on_term);
+    signal(SIGTERM, on_term); signal(SIGINT, on_term);
 
     while (!stop) {
         struct pollfd p[] = {
-            { .fd = wl_display_get_fd(display), .events = POLLIN },
-            { .fd = listener, .events = POLLIN },
-            { .fd = watch, .events = POLLIN },
-            { .fd = seat_requests, .events = POLLIN },
+            { wl_display_get_fd(display), POLLIN, 0 }, { listener, POLLIN, 0 },
+            { watch, POLLIN, 0 }, { seat_requests, POLLIN, 0 },
         };
         double next = apply_at > 0 && (wake_at <= 0 || apply_at < wake_at) ? apply_at : wake_at;
         double left = next - uptime();
         int timeout = next <= 0 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 0;
         if (wl_display_flush(display) < 0 && errno == EAGAIN) p[0].events |= POLLOUT;
-        if (poll(p, sizeof p / sizeof *p, timeout) < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (p[3].revents & (POLLIN | POLLHUP | POLLERR)) {
-            /* Take/release before activity already queued by the compositor. */
-            seat_request();
-        }
-        if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            if (wl_display_dispatch(display) < 0) {
-                break; /* the compositor has gone */
-            }
-        }
-        if (p[1].revents & POLLIN) {
-            serve(listener);
-        }
+        if (poll(p, sizeof p / sizeof *p, timeout) < 0) { if (errno == EINTR) continue; break; }
+        if (p[3].revents & (POLLIN | POLLHUP | POLLERR)) seat_request();
+        if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
+        if (p[1].revents & POLLIN) serve(listener);
         if ((p[2].revents & POLLIN) && base_inotify_drain(watch, 1, config_watch_event, NULL) < 0)
             say("labwc-control: reading configuration events: %s", strerror(errno));
         if (wake_at > 0 && uptime() >= wake_at && power_phase == POWER_WAKING) power_restore();
         if (apply_at > 0 && uptime() >= apply_at) {
             apply_at = 0;
-            wl_display_roundtrip(display); /* the screens as they are now */
+            wl_display_roundtrip(display);
             apply_monitors();
         }
     }
-    unlink(container_path);
-    unlink(control_path);
-    close(keep);
+    unlink(container_path); unlink(control_path); close(keep);
     return 0;
 }

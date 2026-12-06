@@ -92,10 +92,15 @@ static void note(int fd, const char *text)
     snprintf(log_ + n, sizeof log_ - n, "%s:%s\n", who(fd), text);
 }
 
+static char drawn_text[1024];
 void screen_fill(int col, int row, int ncols, int nrows, uint32_t rgb)
 { (void)col; (void)row; (void)ncols; (void)nrows; (void)rgb; }
 void screen_text(int col, int row, const char *s, uint32_t fg, uint32_t bg)
-{ (void)col; (void)row; (void)s; (void)fg; (void)bg; }
+{
+    (void)col; (void)row; (void)fg; (void)bg;
+    size_t n = strlen(drawn_text);
+    if (s && n < sizeof drawn_text - 1) snprintf(drawn_text + n, sizeof drawn_text - n, "%s\n", s);
+}
 int screen_cols(void) { return 170; }
 int screen_rows(void) { return 48; }
 void screen_flush(void) {}
@@ -201,13 +206,14 @@ int control_send_fields(int fd, const char *const *fields)
     note(fd, text);
     return 0;
 }
+static int silent_release;
 int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
 {
     (void)size;
     if (strcmp(msg, "release") == 0) {
         releases++;
         step('r');
-        assert(send(peer[fd], "released", 8, 0) == 8);
+        if (!silent_release) assert(send(peer[fd], "released", 8, 0) == 8);
         return 0;
     }
     if (strcmp(msg, "take") == 0) {
@@ -1244,6 +1250,56 @@ static void extdisplay_caps_owner_test(void)
     puts("PASS PID 1 tracks authoritative extdisplay Caps Lock ownership and syncs shared seat");
 }
 
+static void nonblocking_release_test(void)
+{
+    reset(1, 0, 0);
+    struct frame *t = task(0, "term");
+    silent_release = 1;
+    in_main_loop = 1;
+
+    /* 1. Hung peer never replies "released": arrange() returns immediately,
+     *    home_wait() does NOT send premature "shown" while release is pending,
+     *    and release_tick() revokes and finishes the handoff at RELEASE_TIMEOUT_MS. */
+    int before_returns = returns;
+    char *argv[] = { "term", NULL };
+    log_[0] = '\0';
+    assert(do_open(0, argv) == 0);
+    home_wait(argv);
+    assert(arrange_pending && home.release_deadline > 0 && returns == before_returns);
+    assert(strcmp(home_waits, "term") == 0 && !strstr(log_, "home:shown"));
+    assert(home.screens == 1 && t->screens == 0 && release_next_deadline() == home.release_deadline);
+    assert(release_tick(home.release_deadline - 1.0) == 0 && arrange_pending && t->screens == 0);
+    assert(release_tick(home.release_deadline + 1.0) == 1);
+    assert(!arrange_pending && home.release_deadline == 0 && home.screens == 0 && home.frozen);
+    assert(strcmp(home_waits, "term") == 0 && !strstr(log_, "home:shown"));
+    assert(t->screens == 1 && !t->frozen && returns == before_returns + 1);
+
+    /* 2. Slow peer replies "released" later: message() finishes arrange_finish()
+     *    immediately without waiting for the 500 ms deadline. */
+    go_home(0);
+    assert(arrange_pending && t->release_deadline > 0 && t->screens == 1 && home.screens == 0);
+    assert(send(peer[t->ctl], "released", 8, 0) == 8);
+    message(t);
+    assert(!arrange_pending && t->release_deadline == 0 && t->screens == 0 && t->frozen);
+    assert(home.screens == 1 && !home.frozen);
+
+    /* 3. Ctrl+Alt+Del during async release defers restart_show() until arrange_finish()
+     *    owns the screen (not lost while DRM is still lent to home). */
+    drawn_text[0] = '\0';
+    asked_at = -1;
+    person_asked(RB_AUTOBOOT);
+    assert(restart_asked && arrange_pending && home.release_deadline > 0 && !drawn_text[0]);
+    assert(send(peer[home.ctl], "released", 8, 0) == 8);
+    message(&home);
+    assert(!arrange_pending && home.screens == 0 && strstr(drawn_text, "restart the computer now?") != NULL);
+    restart_key('n');
+    assert(!restart_asked && home.screens == 1);
+
+    in_main_loop = 0;
+    silent_release = 0;
+    puts("PASS PID 1 screen release never blocks: slow reply finishes early, hung peer revokes, home_wait/restart_show defer cleanly");
+}
+
 int main(int argc, char **argv)
 {
     if (strcmp(argv[0], "/proc/self/exe") == 0) {
@@ -1264,6 +1320,7 @@ int main(int argc, char **argv)
     desktop_session();
     bar_states();
     extdisplay_caps_owner_test();
+    nonblocking_release_test();
     puts("ALL PASSED");
     return 0;
 }

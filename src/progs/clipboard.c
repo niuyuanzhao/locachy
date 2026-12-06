@@ -451,33 +451,19 @@ static const struct ext_data_control_device_v1_listener device_listener = {
 
 static void global(void *data, struct wl_registry *r, uint32_t name, const char *interface, uint32_t version)
 {
-    (void)data; (void)version;
-    if (!seat && strcmp(interface, wl_seat_interface.name) == 0) {
-        seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
-    } else if (!manager && strcmp(interface, ext_data_control_manager_v1_interface.name) == 0) {
-        manager = wl_registry_bind(r, name, &ext_data_control_manager_v1_interface, 1);
-    }
+    (void)data;
+    wl_bind_once(r, name, interface, version, &wl_seat_interface, 1, &seat, NULL, NULL);
+    wl_bind_once(r, name, interface, version, &ext_data_control_manager_v1_interface, 1, &manager, NULL, NULL);
     if (seat && manager && !device) {
         for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) selections[i].initial = 1;
         device = ext_data_control_manager_v1_get_data_device(manager, seat);
         ext_data_control_device_v1_add_listener(device, &device_listener, NULL);
     }
 }
-static void global_remove(void *data, struct wl_registry *r, uint32_t name)
-{ (void)data; (void)r; (void)name; }
+static void global_remove(void *data, struct wl_registry *r, uint32_t name) { (void)data; (void)r; (void)name; }
 static const struct wl_registry_listener registry_listener = { global, global_remove };
 
-static void retry_wait(void)
-{
-    retry_at = -1;
-    retry_delay_ms = RETRY_FIRST_MS;
-}
-
-static void retry_soon(void)
-{
-    retry_at = 0;
-    retry_delay_ms = RETRY_FIRST_MS;
-}
+static void retry_set(int64_t at) { retry_at = at; retry_delay_ms = RETRY_FIRST_MS; }
 
 static void close_display_watch(void)
 {
@@ -536,7 +522,7 @@ static void drain_display_watch(void)
     if (watch_fd < 0) return;
     int flags = 0, rc = base_inotify_drain(watch_fd, 8, display_watch_event, &flags);
     if (rc < 0 || (flags & WATCH_DISPLAY_LOST)) close_display_watch();
-    if (rc < 0 || flags) retry_soon();
+    if (rc < 0 || flags) retry_set(0);
 }
 
 static void drop_display(void)
@@ -545,7 +531,6 @@ static void drop_display(void)
         if (c->callback) {
             wl_callback_destroy(c->callback);
             c->callback = NULL;
-            /* Disconnect is not completion of an outstanding round trip. */
             c->phase = BARRIER_INTERRUPTED;
         } else if (c->phase == BARRIER_CAPTURE) {
             c->phase = BARRIER_FINISH;
@@ -568,8 +553,7 @@ static void drop_display(void)
     display = NULL; registry = NULL; seat = NULL; manager = NULL; device = NULL;
     disconnected = 0;
     open_display_watch();
-    retry_delay_ms = RETRY_FIRST_MS;
-    retry_at = base_monotonic_ms() + retry_delay_ms;
+    retry_set(base_monotonic_ms() + RETRY_FIRST_MS);
 }
 
 static void connect_display(void)
@@ -580,54 +564,32 @@ static void connect_display(void)
     int64_t t = base_monotonic_ms();
     if (t < retry_at) return;
     char sock[PATH_MAX], dir[PATH_MAX], base[256];
-    if (display_socket_path(sock, sizeof sock, dir, sizeof dir, base, sizeof base) < 0) {
-        /* The environment does not change while the service runs: no timer. */
-        retry_at = -1;
-        return;
-    }
+    if (display_socket_path(sock, sizeof sock, dir, sizeof dir, base, sizeof base) < 0) { retry_at = -1; return; }
     struct sockaddr_un address = { .sun_family = AF_UNIX };
-    if (strlen(sock) >= sizeof address.sun_path) {
-        retry_at = -1;
-        return;
-    }
+    if (strlen(sock) >= sizeof address.sun_path) { retry_at = -1; return; }
     memcpy(address.sun_path, sock, strlen(sock) + 1);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) {
-        retry_at = t + 1000;
-        return;
-    }
+    if (fd < 0) { retry_at = t + 1000; return; }
     if (connect(fd, (struct sockaddr *)&address, sizeof address) < 0) {
         int err = errno;
         close(fd);
-        if (watch_fd < 0) {
-            /* No watch: a plain capped timer (200 ms, 1 s, then every 5 s). */
-            retry_at = t + retry_delay_ms;
-            retry_delay_ms = retry_delay_ms < 1000 ? 1000 : RETRY_MAX_MS;
-        } else if (err == ENOENT) {
-            /* No socket yet: the watch reports its creation. */
-            retry_wait();
-        } else if (err == ECONNREFUSED || err == EAGAIN || err == EINPROGRESS) {
-            /* Socket file exists while compositor starts or recycles it: keep
-             * a bounded retry (capped at 1 s) since inotify won't see listen(). */
+        if (watch_fd >= 0 && err == ENOENT) {
+            retry_set(-1);
+        } else if (watch_fd >= 0 && (err == ECONNREFUSED || err == EAGAIN || err == EINPROGRESS)) {
             int delay = retry_delay_ms < RETRY_EXISTS_MAX_MS ? retry_delay_ms : RETRY_EXISTS_MAX_MS;
             retry_at = t + delay;
             retry_delay_ms = RETRY_EXISTS_MAX_MS;
-        } else if (retry_delay_ms < RETRY_MAX_MS) {
+        } else if (watch_fd < 0 || retry_delay_ms < RETRY_MAX_MS) {
             retry_at = t + retry_delay_ms;
             retry_delay_ms = retry_delay_ms < 1000 ? 1000 : RETRY_MAX_MS;
         } else {
-            retry_wait();
+            retry_set(-1);
         }
         return;
     }
-    display = wl_display_connect_to_fd(fd);
-    if (!display) {
-        close(fd);
-        retry_at = t + RETRY_FIRST_MS;
-        return;
-    }
+    if (!(display = wl_display_connect_to_fd(fd))) { close(fd); retry_at = t + RETRY_FIRST_MS; return; }
     close_display_watch();
-    retry_wait();
+    retry_set(-1);
     registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
 }
@@ -857,8 +819,7 @@ static void accept_client(int listener)
     if (!c) { close(fd); return; }
     c->fd = fd; c->until = base_monotonic_ms() + transfer_ms + 100;
     c->next = clients; clients = c;
-    /* A local client connected while disconnected: try reconnecting promptly. */
-    if (!display) retry_soon();
+    if (!display) retry_set(0);
 }
 
 static void sweep(void)
@@ -936,32 +897,20 @@ static int daemon_main(void)
 {
     const char *path = getenv("LOCACHY_CLIPBOARD_SOCKET");
     if (!path) path = CLIPBOARD_SOCKET;
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    if (path[0] != '/' || strlen(path) >= sizeof address.sun_path) return 1;
-    strcpy(address.sun_path, path);
+    if (path[0] != '/') return 1;
     mkdir("/run/locachy", 0755);
-    int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (listener < 0) return 1;
-    unlink(path);
-    mode_t mask = umask(0177);
-    int bound = bind(listener, (struct sockaddr *)&address, sizeof address);
-    umask(mask);
-    if (bound < 0 || listen(listener, 16) < 0) {
-        perror("clipboard: listen"); close(listener); return 1;
-    }
+    int listener = base_unix_listen(path, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
+    if (listener < 0) { perror("clipboard: listen"); return 1; }
     signal(SIGPIPE, SIG_IGN);
     sigset_t sigmask, oldmask;
     sigemptyset(&sigmask);
-    sigaddset(&sigmask, SIGTERM);
-    sigaddset(&sigmask, SIGINT);
+    sigaddset(&sigmask, SIGTERM); sigaddset(&sigmask, SIGINT);
     int sigfd = -1;
-    if (sigprocmask(SIG_BLOCK, &sigmask, &oldmask) == 0) {
-        sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
-        if (sigfd < 0) sigprocmask(SIG_SETMASK, &oldmask, NULL);
-    }
+    if (sigprocmask(SIG_BLOCK, &sigmask, &oldmask) == 0 &&
+        (sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC)) < 0)
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
     if (sigfd < 0) install_signal_handlers();
-    struct pollfd stack_p[32];
-    struct pollfd *heap_p = NULL;
+    struct pollfd stack_p[32], *heap_p = NULL;
     size_t heap_cap = 0;
     while (!stopping) {
         connect_display();
@@ -972,10 +921,7 @@ static int daemon_main(void)
         while (display) {
             int rc = wl_poll_prepare(display, &display_poll);
             if (rc == 0) break;
-            if (rc < 0 || wl_display_dispatch_pending(display) < 0 || disconnected) {
-                drop_display();
-                break;
-            }
+            if (rc < 0 || wl_display_dispatch_pending(display) < 0 || disconnected) { drop_display(); break; }
             service_barriers();
             sweep();
         }
@@ -986,12 +932,8 @@ static int daemon_main(void)
         if (n > sizeof stack_p / sizeof stack_p[0]) {
             if (n > heap_cap) {
                 struct pollfd *grown = realloc(heap_p, n * sizeof *grown);
-                if (!grown) {
-                    if (display) wl_poll_finish(display, 0, 0);
-                    break;
-                }
-                heap_p = grown;
-                heap_cap = n;
+                if (!grown) { if (display) wl_poll_finish(display, 0, 0); break; }
+                heap_p = grown; heap_cap = n;
             }
             p = heap_p;
         }
@@ -999,12 +941,11 @@ static int daemon_main(void)
         p[1] = display ? display_poll : (struct pollfd){ .fd = -1 };
         p[2] = (struct pollfd){ .fd = !display ? watch_fd : -1, .events = POLLIN };
         p[3] = (struct pollfd){ .fd = sigfd, .events = POLLIN };
-        for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) {
+        for (int i = 0; i < CLIPBOARD_SELECTIONS; i++)
             p[4 + i] = (struct pollfd){ .fd = selections[i].offer ? selections[i].offer->pipe : -1, .events = POLLIN };
-        }
         size_t i = 4 + CLIPBOARD_SELECTIONS;
-        for (struct client *c = clients; c; c = c->next) p[i++] = (struct pollfd){ .fd = c->fd,
-            .events = c->phase == CLIENT_REQUEST ? POLLIN : 0 };
+        for (struct client *c = clients; c; c = c->next)
+            p[i++] = (struct pollfd){ .fd = c->fd, .events = c->phase == CLIENT_REQUEST ? POLLIN : 0 };
         for (struct sending *s = sends; s; s = s->next) p[i++] = (struct pollfd){ .fd = s->fd, .events = POLLOUT };
         int timeout = poll_timeout_ms();
         if (sigfd < 0 && (timeout < 0 || timeout > 500)) timeout = 500;
@@ -1018,56 +959,33 @@ static int daemon_main(void)
         }
         if (ready > 0 && sigfd >= 0) {
             if (p[3].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(sigfd);
-                sigfd = -1;
+                close(sigfd); sigfd = -1;
                 install_signal_handlers();
                 sigprocmask(SIG_SETMASK, &oldmask, NULL);
             } else if (p[3].revents & POLLIN) {
                 struct signalfd_siginfo si;
-                for (;;) {
-                    ssize_t nr = read(sigfd, &si, sizeof si);
-                    if (nr != (ssize_t)sizeof si) {
-                        if (nr < 0 && errno == EINTR) continue;
-                        break;
-                    }
-                    stopping = 1;
-                }
+                ssize_t nr;
+                while ((nr = read(sigfd, &si, sizeof si)) == (ssize_t)sizeof si || (nr < 0 && errno == EINTR))
+                    if (nr == (ssize_t)sizeof si) stopping = 1;
             }
         }
         if (stopping) break;
         if (ready > 0) {
-            if (p[2].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close_display_watch();
-                retry_soon();
-            } else if (p[2].revents & POLLIN) {
-                drain_display_watch();
-            }
-            /* Dispatch can replace offers: never apply old readiness to a
-             * new pipe. Read pipes nonblocking only after dispatch. */
+            if (p[2].revents & (POLLERR | POLLHUP | POLLNVAL)) { close_display_watch(); retry_set(0); }
+            else if (p[2].revents & POLLIN) drain_display_watch();
             for (int j = 0; j < CLIPBOARD_SELECTIONS; j++) read_offer(j);
             i = 4 + CLIPBOARD_SELECTIONS;
-            for (struct client *c = clients; c; c = c->next, i++) {
+            for (struct client *c = clients; c; c = c->next, i++)
                 if (c->phase == CLIENT_REQUEST && p[i].revents) serve_client(c);
-            }
             if (p[0].revents & POLLIN) accept_client(listener);
         }
     }
-    if (sigfd >= 0) {
-        close(sigfd);
-        sigprocmask(SIG_SETMASK, &oldmask, NULL);
-    }
+    if (sigfd >= 0) { close(sigfd); sigprocmask(SIG_SETMASK, &oldmask, NULL); }
     free(heap_p);
     drop_display();
     close_display_watch();
-    while (clients) {
-        struct client *c = clients; clients = c->next;
-        if (c->fd >= 0) close(c->fd);
-        free(c);
-    }
-    while (sends) {
-        struct sending *s = sends; sends = s->next;
-        close(s->fd); blob_drop(s->blob); free(s);
-    }
+    while (clients) { struct client *c = clients; clients = c->next; if (c->fd >= 0) close(c->fd); free(c); }
+    while (sends) { struct sending *s = sends; sends = s->next; close(s->fd); blob_drop(s->blob); free(s); }
     for (int i = 0; i < CLIPBOARD_SELECTIONS; i++) contents_drop(&selections[i].saved);
     close(listener); unlink(path);
     return 0;
@@ -1096,17 +1014,9 @@ static int cli(int argc, char **argv)
         status = png ? clipboard_get_png(&fd, &size) : clipboard_get(primary, &fd, &size);
         if (status == CLIPBOARD_OK) {
             char buf[65536];
-            size_t offset = 0;
-            while (offset < size) {
+            for (size_t offset = 0; offset < size;) {
                 ssize_t n = pread(fd, buf, size - offset < sizeof buf ? size - offset : sizeof buf, (off_t)offset);
-                if (n <= 0) { close(fd); return 1; }
-                size_t sent = 0;
-                while (sent < (size_t)n) {
-                    ssize_t w = write(STDOUT_FILENO, buf + sent, (size_t)n - sent);
-                    if (w > 0) sent += (size_t)w;
-                    else if (w < 0 && errno == EINTR) continue;
-                    else { close(fd); return 1; }
-                }
+                if (n <= 0 || base_write_all(STDOUT_FILENO, buf, (size_t)n, 0) < 0) { close(fd); return 1; }
                 offset += (size_t)n;
             }
             close(fd);

@@ -63,18 +63,19 @@ static char display_card_cfg[64];
 static const char *state, *detail;
 static int state_final;
 
-static void on_rc_config(const char *name, const char *value, void *arg)
+static void on_rc_load(void)
 {
-    (void)arg;
-    if (!value) return;
-    if (strcmp(name, "extdisplay_decode") == 0 &&
-        (strcmp(value, "auto") == 0 || strcmp(value, "hw") == 0 || strcmp(value, "sw") == 0)) {
-        snprintf(decode_mode, sizeof decode_mode, "%s", value);
-    } else if (strcmp(name, "extdisplay_card") == 0) {
-        snprintf(extdisplay_card_cfg, sizeof extdisplay_card_cfg, "%s", value);
-    } else if (strcmp(name, "display_card") == 0) {
-        snprintf(display_card_cfg, sizeof display_card_cfg, "%s", value);
-    }
+    char mode[16] = "";
+    struct conf_field fields[] = {
+        { "extdisplay_decode", mode, sizeof mode, 0 },
+        { "extdisplay_card", extdisplay_card_cfg, sizeof extdisplay_card_cfg, 0 },
+        { "display_card", display_card_cfg, sizeof display_card_cfg, 0 },
+    };
+    snprintf(decode_mode, sizeof decode_mode, "auto");
+    extdisplay_card_cfg[0] = display_card_cfg[0] = '\0';
+    rc_read_fields(fields, sizeof fields / sizeof fields[0]);
+    if (!strcmp(mode, "auto") || !strcmp(mode, "hw") || !strcmp(mode, "sw"))
+        snprintf(decode_mode, sizeof decode_mode, "%s", mode);
 }
 
 static const char *effective_card_selector(void)
@@ -88,13 +89,11 @@ static const char *effective_card_selector(void)
 
 static void ending(int sig) { (void)sig; stop = 1; }
 
-static void set_state(const char *s, const char *d) { state = s; detail = d; state_final = 0; }
-static void set_failure(const char *s, const char *d) { state = s; detail = d; state_final = 1; }
-static void forget_state(void) { state = detail = NULL; state_final = 0; }
+static void set_state(const char *s, const char *d, int final) { state = s; detail = d; state_final = final; }
 
 /* The session ends: the log line (format) says why, the setup screen shows
  * detail (N_). -1. */
-static int __attribute__((format(printf, 2, 3))) disconnected(const char *detail, const char *format, ...)
+static int __attribute__((format(printf, 2, 3))) disconnected(const char *msg_detail, const char *format, ...)
 {
     char line[512];
     va_list args;
@@ -102,7 +101,7 @@ static int __attribute__((format(printf, 2, 3))) disconnected(const char *detail
     vsnprintf(line, sizeof line, format, args);
     va_end(args);
     say("%s", line);
-    set_state(N_("Disconnected"), detail);
+    set_state(N_("Disconnected"), msg_detail, 0);
     return -1;
 }
 
@@ -112,34 +111,14 @@ static int ipc_send_reliable(struct extdisplay_ipc *m, int timeout_ms)
         errno = EBADF;
         return -1;
     }
-    if (extdisplay_ipc_send(ipc, m) == 0) return 0;
-    if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
-    double deadline = uptime() + (double)timeout_ms / 1000.0;
-    for (;;) {
-        int left = (int)((deadline - uptime()) * 1000.0);
-        if (left <= 0) {
-            errno = EAGAIN;
-            return -1;
-        }
-        struct pollfd p = { ipc, POLLOUT, 0 };
-        int r = poll(&p, 1, left);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) {
-            errno = EAGAIN;
-            return -1;
-        }
-        if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            errno = EPIPE;
-            return -1;
-        }
-        if (p.revents & POLLOUT) {
-            if (extdisplay_ipc_send(ipc, m) == 0) return 0;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
-        }
-    }
+    m->magic = EXTDISPLAY_IPC_MAGIC;
+    m->reserved = 0;
+    const struct iovec iov = { m, sizeof *m };
+    const struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
+    const struct base_packet_spec spec = { .max_bytes = sizeof *m, .deadline = &d };
+    int rc = base_packet_sendv(ipc, &iov, 1, NULL, 0, &spec);
+    if (rc < 0 && errno == ETIMEDOUT) errno = EAGAIN;
+    return rc;
 }
 
 /* op with width (a FRAME_ACK's retired slot + 1, a REFRESH's slot) to the
@@ -162,8 +141,7 @@ static int send_text(uint32_t op, const char *text, int n, int droppable)
     struct extdisplay_ipc m = { .op = op, .length = (uint32_t)n };
     if (n) memcpy(m.text, text, (size_t)n);
     if (droppable) {
-        if (extdisplay_ipc_send(ipc, &m) == 0) return 0;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (extdisplay_ipc_send(ipc, &m) == 0 || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
         return -1;
     }
     /* Only motion and scroll updates may be shed. Losing a transition would
@@ -268,6 +246,15 @@ static int touch_frame_flush(void)
     return n < 0 ? 0 : send_input(s, n, extdisplay_input_droppable(s, (size_t)n));
 }
 
+static void viewport_norm(double raw_x, double raw_y, double *x, double *y)
+{
+    double px = raw_x < vx ? vx : raw_x > vx + vw - 1 ? vx + vw - 1 : raw_x;
+    double py = raw_y < vy ? vy : raw_y > vy + vh - 1 ? vy + vh - 1 : raw_y;
+    *x = vw > 1 ? (px - vx) / (double)(vw - 1) : 0;
+    *y = vh > 1 ? (py - vy) / (double)(vh - 1) : 0;
+    outside_cancelled = 0;
+}
+
 /* Raw multi-touch and stylus events when negotiated with the peer. */
 static int raw_pointer_input(void)
 {
@@ -275,21 +262,15 @@ static int raw_pointer_input(void)
     char s[256];
     while (pointer_raw_next(&re)) {
         if (!active || vw < 1 || vh < 1) continue;
-        /* Same viewport clamp as pointer_input(), keeping sub-pixel precision. */
-        double px = re.x < vx ? vx : re.x > vx + vw - 1 ? vx + vw - 1 : re.x;
-        double py = re.y < vy ? vy : re.y > vy + vh - 1 ? vy + vh - 1 : re.y;
-        double x = vw > 1 ? (px - vx) / (double)(vw - 1) : 0;
-        double y = vh > 1 ? (py - vy) / (double)(vh - 1) : 0;
-        outside_cancelled = 0;
+        double x, y;
+        viewport_norm(re.x, re.y, &x, &y);
         int n = -1;
         switch (re.kind) {
         case POINTER_RAW_TOUCH_DOWN:
         case POINTER_RAW_TOUCH_MOVE:
         case POINTER_RAW_TOUCH_UP:
         case POINTER_RAW_TOUCH_CANCEL: {
-            enum extdisplay_touch_state st = re.kind == POINTER_RAW_TOUCH_DOWN ? EXTDISPLAY_TOUCH_DOWN :
-                re.kind == POINTER_RAW_TOUCH_MOVE ? EXTDISPLAY_TOUCH_MOVE :
-                re.kind == POINTER_RAW_TOUCH_UP ? EXTDISPLAY_TOUCH_UP : EXTDISPLAY_TOUCH_CANCEL;
+            enum extdisplay_touch_state st = (enum extdisplay_touch_state)(re.kind - POINTER_RAW_TOUCH_DOWN);
             if (re.slot < 0 || re.slot >= (int)EXTDISPLAY_TOUCH_POINTS_MAX) break;
             if (extdisplay_touch_frame_add(&touch_frame, re.slot, st, x, y, re.xmm, re.ymm) < 0) {
                 if (touch_frame_flush() < 0) return -1;
@@ -368,11 +349,8 @@ static int pointer_drain_input(int have_first)
             if (!outside_cancelled && cancel() < 0) return -1;
             continue;
         }
-        int px = p->x < vx ? vx : p->x >= vx + vw ? vx + vw - 1 : p->x;
-        int py = p->y < vy ? vy : p->y >= vy + vh ? vy + vh - 1 : p->y;
-        outside_cancelled = 0;
-        double x = vw > 1 ? (double)(px - vx) / (vw - 1) : 0;
-        double y = vh > 1 ? (double)(py - vy) / (vh - 1) : 0;
+        double x, y;
+        viewport_norm((double)p->x, (double)p->y, &x, &y);
         if (!p->button && !p->gesture && !p->wheel && !p->hwheel && !p->scroll_dx && !p->scroll_dy) {
             int is_delta = p->dx != 0 || p->dy != 0;
             if (m.have && (m.delta != is_delta ||
@@ -591,10 +569,10 @@ static int dispatch_worker(const struct extdisplay_ipc *m, const int *fds, unsig
         if (!vcaps) {
             int hw_only = strcmp(decode_mode, "hw") == 0;
             say("extdisplay: no video codec to offer (mode=%s)", decode_mode);
-            set_failure(N_("Unavailable"), hw_only ?
-                        N_("GPU hardware decoding is selected, but VA-API decodes neither H.264 nor HEVC here. "
-                           "Choose auto or CPU in Settings, Input & Output.") :
-                        N_("The decoder offers no video codec."));
+            set_state(N_("Unavailable"), hw_only ?
+                      N_("GPU hardware decoding is selected, but VA-API decodes neither H.264 nor HEVC here. "
+                         "Choose auto or CPU in Settings, Input & Output.") :
+                      N_("The decoder offers no video codec."), 1);
             return -1;
         }
         caps_offered = base_session_caps(-1) >= 0;
@@ -630,13 +608,13 @@ static int dispatch_worker(const struct extdisplay_ipc *m, const int *fds, unsig
         if (base_session_fd() >= 0 && !*inhibited && base_session_input_allowed()) {
             if (base_sleep_inhibit(1) < 0) {
                 say("extdisplay: managed sleep inhibitor refused");
-                set_state(N_("Unavailable"), N_("The managed sleep inhibitor was not granted."));
+                set_state(N_("Unavailable"), N_("The managed sleep inhibitor was not granted."), 0);
                 return -1;
             }
             *inhibited = 1;
         }
         *started = uptime();
-        set_state(N_("Active"), "");
+        set_state(N_("Active"), "", 0);
         return 1;
     case EXTDISPLAY_IPC_CAPS_LOCK_STATE: /* invalid or not negotiated */
         break;
@@ -708,7 +686,7 @@ static int dispatch_worker(const struct extdisplay_ipc *m, const int *fds, unsig
     }
     case EXTDISPLAY_IPC_UNAVAILABLE:
         say("extdisplay: worker unavailable");
-        set_failure(N_("Unavailable"), N_("The decoder sandbox or FFmpeg is not available."));
+        set_state(N_("Unavailable"), N_("The decoder sandbox or FFmpeg is not available."), 1);
         return -1;
     case EXTDISPLAY_IPC_FAILED: {
         char reason[64];
@@ -728,7 +706,7 @@ static int dispatch_worker(const struct extdisplay_ipc *m, const int *fds, unsig
         say("extdisplay: unexpected worker op %u", m->op);
         break;
     }
-    set_state(N_("Disconnected"), N_("The sender handshake or the stream failed."));
+    set_state(N_("Disconnected"), N_("The sender handshake or the stream failed."), 0);
     return -1;
 }
 
@@ -782,7 +760,7 @@ static int release_remote(pid_t *worker, int *inhibited)
             close(ipc);
             ipc = -1;
             active = 0;
-            set_state(N_("Disconnected"), N_("Remote input could not be released in time; the stream was closed."));
+            set_state(N_("Disconnected"), N_("Remote input could not be released in time; the stream was closed."), 0);
         }
     }
     outside_cancelled = 1;
@@ -799,10 +777,7 @@ static void session_run(int transport)
     pid_t worker = -1;
     int owner = base_session_fd(), inhibited = 0, render_fd = -1;
     char render_path[64] = "";
-    snprintf(decode_mode, sizeof decode_mode, "auto");
-    extdisplay_card_cfg[0] = '\0';
-    display_card_cfg[0] = '\0';
-    rc_read(on_rc_config, NULL);
+    on_rc_load();
     const char *card_sel = effective_card_selector();
     int hw_only = strcmp(decode_mode, "hw") == 0;
     /* Automatic decoding uses the GPU with one output only, where its dma-bufs
@@ -821,23 +796,23 @@ static void session_run(int transport)
     } else if (hw_only) {
         say("extdisplay: no render node for card %s", card_sel);
     }
-    set_state(N_("Connecting"), N_("Waiting for the sender."));
+    set_state(N_("Connecting"), N_("Waiting for the sender."), 0);
     if (transport < 0) {
         /* nothing to run */
     } else if (hw_only && render_fd < 0) {
-        set_failure(N_("Unavailable"), N_("GPU hardware decoding is selected, but no GPU render node can be opened. "
-                                         "Choose auto or CPU in Settings, Input & Output."));
+        set_state(N_("Unavailable"), N_("GPU hardware decoding is selected, but no GPU render node can be opened. "
+                                        "Choose auto or CPU in Settings, Input & Output."), 1);
     } else if (owner < 0 && control_fd() < 0) {
-        set_failure(N_("Unavailable"), N_("No session control channel."));
+        set_state(N_("Unavailable"), N_("No session control channel."), 1);
     } else if (!base_socket_is(transport, AF_UNIX, SOCK_STREAM)) {
-        set_failure(N_("Unavailable"), N_("The transport is not a local stream from the broker."));
+        set_state(N_("Unavailable"), N_("The transport is not a local stream from the broker."), 1);
     } else if (owner >= 0 && (base_session_service() < 0 || base_session_input_cancelled() != 0)) {
-        set_state(N_("Unavailable"), N_("The session owner did not accept this session."));
+        set_state(N_("Unavailable"), N_("The session owner did not accept this session."), 0);
     } else if ((worker = extdisplay_worker_spawn_hw(transport, render_fd, &ipc)) < 0) {
         say("extdisplay: cannot start the decoder worker (%s)", strerror(errno));
-        set_failure(N_("Unavailable"), N_("The decoder worker could not be started."));
+        set_state(N_("Unavailable"), N_("The decoder worker could not be started."), 1);
     } else {
-        set_state(N_("Connecting"), N_("Waiting for the sender."));
+        set_state(N_("Connecting"), N_("Waiting for the sender."), 0);
         say("extdisplay: decoder worker %d started%s", (int)worker, render_fd >= 0 ? " (render node passed to worker)" : "");
     }
     if (render_fd >= 0) close(render_fd);
@@ -916,19 +891,18 @@ static void session_run(int transport)
         if (redraw) draw();
         if (worker > 0 && !active && uptime() - started > HANDSHAKE_S) {
             say("extdisplay: sender handshake timed out");
-            set_state(N_("Unavailable"), N_("The sender handshake timed out."));
+            set_state(N_("Unavailable"), N_("The sender handshake timed out."), 0);
             break;
         }
     }
     if (active) cancel();
-    if (state && (!strcmp(state, "Active") || !strcmp(state, "Connecting"))) forget_state(); /* nothing to explain */
-    active = 0;
-    pointer_raw_direct(0);
-    touch_frame.count = 0;
-    caps_offered = 0;
+    if (state && (!strcmp(state, "Active") || !strcmp(state, "Connecting"))) set_state(NULL, NULL, 0);
+    active = caps_offered = dmabuf_active = 0;
     caps_remote_state = -1;
-    peer_input = 0;
+    peer_input = frame_w = frame_h = 0;
+    touch_frame.count = 0;
     keys_caps_owner(0);
+    pointer_raw_direct(0);
     flip_forget();
     screen_cursor(CURSOR_ARROW);
     base_raw_enable(BASE_RAW_SHARED);
@@ -937,33 +911,36 @@ static void session_run(int transport)
     end_worker(worker);
     if (frame) munmap(frame, frame_bytes);
     frame = NULL;
-    frame_w = frame_h = 0;
-    dmabuf_active = 0;
     if (setup.state == EXTDISPLAY_SETUP_PAIRED && !stop && !leaving) extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_CANCEL, -1);
 }
 
 static const char *setup_state_text(void)
 {
-    switch (setup.state) {
-    case EXTDISPLAY_SETUP_IDLE: return N_("Idle");
-    case EXTDISPLAY_SETUP_SCANNING: return N_("Scanning");
-    case EXTDISPLAY_SETUP_LIST:
+    static const char *const labels[] = {
+        [EXTDISPLAY_SETUP_IDLE]       = N_("Idle"),
+        [EXTDISPLAY_SETUP_SCANNING]   = N_("Scanning"),
+        [EXTDISPLAY_SETUP_WAITING]    = N_("Waiting for the Mac to connect"),
+        [EXTDISPLAY_SETUP_PAIRED]     = N_("Connected"),
+        [EXTDISPLAY_SETUP_CANCELLING] = N_("Cancelling"),
+        [EXTDISPLAY_SETUP_RELEASING]  = N_("Releasing"),
+        [EXTDISPLAY_SETUP_RELEASED]   = N_("Released"),
+        [EXTDISPLAY_SETUP_BROKEN]     = N_("The pairing helper stopped"),
+    };
+    static const struct base_label progress_labels[] = {
+        { "carrier", N_("Waiting for the cable link") },
+        { "address", N_("Preparing the link-local address") },
+        { "discovery", N_("Making the receiver discoverable") },
+    };
+    if (setup.state == EXTDISPLAY_SETUP_LIST) {
         if (auto_state.retry_at) return N_("Retrying cable setup");
         if (setup.scan_error) return N_("Thunderbolt/USB4 scan failed");
         return setup.count ? N_("Ready to connect") : N_("Waiting for a Thunderbolt/USB4 network");
-    case EXTDISPLAY_SETUP_PAIRING:
-        if (!strcmp(setup.progress, "carrier")) return N_("Waiting for the cable link");
-        if (!strcmp(setup.progress, "address")) return N_("Preparing the link-local address");
-        if (!strcmp(setup.progress, "discovery")) return N_("Making the receiver discoverable");
-        return N_("Preparing the connection");
-    case EXTDISPLAY_SETUP_WAITING: return N_("Waiting for the Mac to connect");
-    case EXTDISPLAY_SETUP_PAIRED: return N_("Connected");
-    case EXTDISPLAY_SETUP_CANCELLING: return N_("Cancelling");
-    case EXTDISPLAY_SETUP_RELEASING: return N_("Releasing");
-    case EXTDISPLAY_SETUP_RELEASED: return N_("Released");
-    case EXTDISPLAY_SETUP_BROKEN: return N_("The pairing helper stopped");
     }
-    return N_("Unknown");
+    if (setup.state == EXTDISPLAY_SETUP_PAIRING)
+        return base_label_lookup(progress_labels, sizeof progress_labels / sizeof progress_labels[0],
+                                 setup.progress, N_("Preparing the connection"));
+    return (unsigned)setup.state < sizeof labels / sizeof labels[0] && labels[setup.state]
+           ? labels[setup.state] : N_("Unknown");
 }
 
 static void setup_draw(void)
@@ -975,27 +952,23 @@ static void setup_draw(void)
     int rows = screen_rows(), cols = screen_cols();
     if (auto_state.selected >= setup.count) auto_state.selected = setup.count ? setup.count - 1 : 0;
     screen_text(1, 2, _("Connect a Thunderbolt/USB4 link to the Mac."), ACCENT_TEXT, BG);
-    if (setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0 && !diagnostics) {
-        for (int i = 0; i < setup.count && i < 8; i++) {
-            snprintf(text, sizeof text, "%s %s  %s", i == auto_state.selected ? ">" : " ", setup.ifaces[i].name,
-                     setup.ifaces[i].carrier ? _("link ready") : _("waiting for link"));
-            screen_text(1, 4 + i, text, i == auto_state.selected ? ACCENT_TEXT : FG, BG);
-        }
-    }
     if (setup.count == 0) {
         const char *hint = setup.state == EXTDISPLAY_SETUP_SCANNING ? _("Looking for a Thunderbolt/USB4 network...") :
                            auto_state.retry_at ? _("Retrying cable setup") :
                            setup.scan_error ? _("No result from the scan. F5: scan again.") :
                            _("Waiting for a Thunderbolt/USB4 network.");
         screen_text(1, 4, hint, DIM, BG);
-    }
-    if (diagnostics && setup.count) {
+    } else if (diagnostics || setup.state == EXTDISPLAY_SETUP_LIST) {
         for (int i = 0; i < setup.count && i < 8; i++) {
             const struct extdisplay_iface *f = &setup.ifaces[i];
-            snprintf(text, sizeof text, "%s  %s  %s  #%d  %s", f->name, f->driver,
-                     f->carrier ? _("carrier up") : _("waiting for carrier"), f->ifindex,
-                     f->address[0] ? f->address : _("identity unavailable"));
-            screen_text(1, 4 + i, text, DIM, BG);
+            if (diagnostics)
+                snprintf(text, sizeof text, "%s  %s  %s  #%d  %s", f->name, f->driver,
+                         f->carrier ? _("carrier up") : _("waiting for carrier"), f->ifindex,
+                         f->address[0] ? f->address : _("identity unavailable"));
+            else
+                snprintf(text, sizeof text, "%s %s  %s", i == auto_state.selected ? ">" : " ", f->name,
+                         f->carrier ? _("link ready") : _("waiting for link"));
+            screen_text(1, 4 + i, text, diagnostics ? DIM : i == auto_state.selected ? ACCENT_TEXT : FG, BG);
         }
     }
     int top = rows - 8;
@@ -1097,7 +1070,7 @@ static void setup_loop(void)
             redraw = 1;
         } else if (key == '\n' && setup.state == EXTDISPLAY_SETUP_LIST && setup.count > 0 && !setup.changed) {
             setup.error[0] = setup.reason[0] = '\0';
-            forget_state();
+            set_state(NULL, NULL, 0);
             extdisplay_auto_pause(&auto_state, 0);
             auto_state.selection = setup.ifaces[auto_state.selected];
             extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_PAIR, auto_state.selected);
@@ -1110,7 +1083,7 @@ static void setup_loop(void)
             extdisplay_auto_pause(&auto_state, 1);
             redraw = 1;
         } else if (act == ACT_RELOAD && (setup.state == EXTDISPLAY_SETUP_LIST || setup.state == EXTDISPLAY_SETUP_IDLE)) {
-            forget_state();
+            set_state(NULL, NULL, 0);
             extdisplay_auto_pause(&auto_state, 1);
             extdisplay_setup_request(&setup, EXTDISPLAY_SETUP_SNAPSHOT, -1);
             redraw = 1;
@@ -1146,15 +1119,11 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     const char *env_card = getenv("LOCACHY_DRM_CARD");
     int temp_card_env = 0;
-    extdisplay_card_cfg[0] = '\0';
-    display_card_cfg[0] = '\0';
-    rc_read(on_rc_config, NULL);
+    on_rc_load();
     if (control_fd() < 0 && (!env_card || !*env_card) &&
-        extdisplay_card_cfg[0] && strcmp(extdisplay_card_cfg, "auto") != 0) {
-        if (setenv("LOCACHY_DRM_CARD", extdisplay_card_cfg, 1) == 0) {
-            temp_card_env = 1;
-        }
-    }
+        extdisplay_card_cfg[0] && strcmp(extdisplay_card_cfg, "auto") != 0 &&
+        setenv("LOCACHY_DRM_CARD", extdisplay_card_cfg, 1) == 0)
+        temp_card_env = 1;
     screen_direct_only();
     int opened = screen_open(BASE_FONT);
     if (temp_card_env) unsetenv("LOCACHY_DRM_CARD");

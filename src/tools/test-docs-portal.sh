@@ -55,6 +55,7 @@ timeout -k 10 300 unshare --map-auto --map-root-user --mount --propagation priva
     mkdir -p $t/overlay/upper $t/overlay/work
     mount -t overlay overlay -o lowerdir=/usr/local/lib,upperdir=$t/overlay/upper,workdir=$t/overlay/work /usr/local/lib
     install -D -m 644 "$src/link/locachy_rc.sh" /usr/local/lib/locachy/locachy_rc.sh
+    [ ! -e /dev/kmsg ] || mount --bind /dev/full /dev/kmsg 2>/dev/null || true
     # limit SECONDS COMMAND...: COMMAND and what it starts, ended after
     # SECONDS (status 124, or 137 once killed).
     limit() { timeout -k 5 "$@"; }

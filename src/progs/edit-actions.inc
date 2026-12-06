@@ -80,159 +80,143 @@ static unsigned editor_command_state(int id, void *arg)
     return (enabled ? 0 : UI_CMD_DISABLED) | (checked ? UI_CMD_CHECKED : 0);
 }
 
-static int editor_invoke(int id, void *arg)
-{
-    return editor_dispatch(id, active, arg ? EDITOR_MENU : EDITOR_KEY);
-}
+static int editor_invoke(int id, void *arg) { return editor_dispatch(id, active, arg ? EDITOR_MENU : EDITOR_KEY); }
 
 enum { EDITOR_WINDOW = 1 << 8, BOOKMARK_MENU_LIMIT = 24 };
 static int menu_origin; /* a non-NULL set argument enables menu availability checks */
 static struct ui_command_set bookmarks_menu;
 static const struct ui_command_set editor_sets[FIRST_SHORTCUTS + 1];
 
-#define EDITOR_COMMAND(id_, name_, keys_, flags_) \
+#define ECMD(id_, name_, keys_, flags_) \
     .id = id_, .name = name_, .shortcut = keys_, .state = editor_command_state, .projections = UI_CMD_MENU | (flags_)
-#define MENU_COMMAND(id_, name_, keys_) EDITOR_COMMAND(id_, name_, keys_, 0)
-#define WINDOW_COMMAND(id_, name_, keys_) EDITOR_COMMAND(id_, name_, keys_, EDITOR_WINDOW)
+#define MCMD(id_, name_, keys_) ECMD(id_, name_, keys_, 0)
+#define WCMD(id_, name_, keys_) ECMD(id_, name_, keys_, EDITOR_WINDOW)
+#define SCMD(sub_, name_) .id = EA_SUBMENU + (sub_), .name = name_, .projections = UI_CMD_MENU, .submenu = &editor_sets[sub_]
 #define CHORDS(...) .chords = (const struct ui_chord[]){ __VA_ARGS__ }, \
                     .nchords = G_N_ELEMENTS(((const struct ui_chord[]){ __VA_ARGS__ }))
 
 static const struct ui_command sub_find_variants_rows[] = {
-    { MENU_COMMAND(EA_NEXT_MATCH, N_("Find Next"), "F3"), .action = ACT_FIND_NEXT },
-    { MENU_COMMAND(EA_PREV_MATCH, N_("Find Previous"), "Shift+F3"), .action = ACT_FIND_PREV },
-    { MENU_COMMAND(EA_FIND_SELECTED, N_("Find Selected"), "Ctrl+H"), CHORDS({ 'h', KEYS_CTRL }) },
-    { MENU_COMMAND(EA_FIND_SELECTED_BACK, N_("Find Selected Backwards"), "Ctrl+Shift+H"), CHORDS({ 'h', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_NEXT_MATCH, N_("Find Next"), "F3"), .action = ACT_FIND_NEXT },
+    { MCMD(EA_PREV_MATCH, N_("Find Previous"), "Shift+F3"), .action = ACT_FIND_PREV },
+    { MCMD(EA_FIND_SELECTED, N_("Find Selected"), "Ctrl+H"), CHORDS({ 'h', KEYS_CTRL }) },
+    { MCMD(EA_FIND_SELECTED_BACK, N_("Find Selected Backwards"), "Ctrl+Shift+H"), CHORDS({ 'h', KEYS_CTRL | KEYS_SHIFT }) },
 };
-
 static const struct ui_command sub_bookmarks_rows[] = {
-    { MENU_COMMAND(EA_SET_BOOKMARK, N_("Toggle Bookmark"), "Ctrl+B"), CHORDS({ 'b', KEYS_CTRL }) },
-    { MENU_COMMAND(EA_CLEAR_BOOKMARKS, N_("Clear All Bookmarks"), "") },
+    { MCMD(EA_SET_BOOKMARK, N_("Toggle Bookmark"), "Ctrl+B"), CHORDS({ 'b', KEYS_CTRL }) },
+    { MCMD(EA_CLEAR_BOOKMARKS, N_("Clear All Bookmarks"), "") },
     { .id = EA_PREV_BOOKMARK, .shortcut = "Alt+PgUp", .projections = UI_CMD_MENU, CHORDS({ K_PGUP, KEYS_ALT }) },
     { .id = EA_NEXT_BOOKMARK, .shortcut = "Alt+PgDown", .projections = UI_CMD_MENU, CHORDS({ K_PGDN, KEYS_ALT }) },
 };
-
 static const struct ui_command sub_split_view_rows[] = {
-    { WINDOW_COMMAND(EA_PREV_VIEW, N_("Previous Split View"), "Shift+F8"), CHORDS({ K_F1 + 7, KEYS_SHIFT }) },
-    { WINDOW_COMMAND(EA_NEXT_VIEW, N_("Next Split View"), "F8"), CHORDS({ K_F1 + 7, 0 }) },
-    { WINDOW_COMMAND(EA_SPLIT_V, N_("Split Vertical"), "Ctrl+Shift+L"), CHORDS({ 'l', KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_SPLIT_H, N_("Split Horizontal"), "") },
-    { MENU_COMMAND(EA_TOGGLE_SPLIT, N_("Toggle Orientation"), "") },
-    { MENU_COMMAND(EA_CLOSE_VIEW, N_("Close Current View"), "Ctrl+Shift+R"), CHORDS({ 'r', KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_CLOSE_OTHER_VIEWS, N_("Close Inactive Views"), "") },
+    { WCMD(EA_PREV_VIEW, N_("Previous Split View"), "Shift+F8"), CHORDS({ K_F1 + 7, KEYS_SHIFT }) },
+    { WCMD(EA_NEXT_VIEW, N_("Next Split View"), "F8"), CHORDS({ K_F1 + 7, 0 }) },
+    { WCMD(EA_SPLIT_V, N_("Split Vertical"), "Ctrl+Shift+L"), CHORDS({ 'l', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_SPLIT_H, N_("Split Horizontal"), "") },
+    { MCMD(EA_TOGGLE_SPLIT, N_("Toggle Orientation"), "") },
+    { MCMD(EA_CLOSE_VIEW, N_("Close Current View"), "Ctrl+Shift+R"), CHORDS({ 'r', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_CLOSE_OTHER_VIEWS, N_("Close Inactive Views"), "") },
 };
-
 static const struct ui_command sub_tool_views_rows[] = {
-    { WINDOW_COMMAND(EA_SIDEBARS, N_("Show Sidebars"), "Ctrl+Alt+Shift+F"), CHORDS({ 'f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_DOCUMENTS, N_("Show Documents"), "") },
-    { MENU_COMMAND(EA_PROJECTS, N_("Show Projects"), "") },
+    { WCMD(EA_SIDEBARS, N_("Show Sidebars"), "Ctrl+Alt+Shift+F"), CHORDS({ 'f', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
+    { MCMD(EA_DOCUMENTS, N_("Show Documents"), "") },
+    { MCMD(EA_PROJECTS, N_("Show Projects"), "") },
 };
-
 static const struct ui_command sub_word_wrap_rows[] = {
-    { MENU_COMMAND(EA_WRAP, N_("Dynamic Word Wrap"), "") },
+    { MCMD(EA_WRAP, N_("Dynamic Word Wrap"), "") },
 };
-
 static const struct ui_command sub_borders_rows[] = {
-    { MENU_COMMAND(EA_ICON_BORDER, N_("Show Icon Border"), "F6"), CHORDS({ K_F1 + 5, 0 }) },
-    { MENU_COMMAND(EA_NUMBERS, N_("Show Line Numbers"), "") },
-    { MENU_COMMAND(EA_SCROLLBAR_MARKS, N_("Show Scrollbar Marks"), "") },
-    { MENU_COMMAND(EA_MINIMAP, N_("Show Scrollbar Mini-Map"), "") },
+    { MCMD(EA_ICON_BORDER, N_("Show Icon Border"), "F6"), CHORDS({ K_F1 + 5, 0 }) },
+    { MCMD(EA_NUMBERS, N_("Show Line Numbers"), "") },
+    { MCMD(EA_SCROLLBAR_MARKS, N_("Show Scrollbar Marks"), "") },
+    { MCMD(EA_MINIMAP, N_("Show Scrollbar Mini-Map"), "") },
 };
-
 static const struct ui_command sub_code_folding_rows[] = {
-    { MENU_COMMAND(EA_FOLD_CURRENT, N_("Fold Current Node"), "") },
-    { MENU_COMMAND(EA_UNFOLD_CURRENT, N_("Unfold Current Node"), "") },
-    { WINDOW_COMMAND(EA_FOLD_TOP, N_("Fold Toplevel Nodes"), "Ctrl+Shift+["), CHORDS({ '{', KEYS_CTRL | KEYS_SHIFT }) },
-    { WINDOW_COMMAND(EA_UNFOLD_TOP, N_("Unfold Toplevel Nodes"), "Ctrl+Shift+]"), CHORDS({ '}', KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_FOLD_ALL, N_("Fold All Recursively"), "") },
-    { MENU_COMMAND(EA_UNFOLD_ALL, N_("Unfold All Recursively"), "") },
+    { MCMD(EA_FOLD_CURRENT, N_("Fold Current Node"), "") },
+    { MCMD(EA_UNFOLD_CURRENT, N_("Unfold Current Node"), "") },
+    { WCMD(EA_FOLD_TOP, N_("Fold Toplevel Nodes"), "Ctrl+Shift+["), CHORDS({ '{', KEYS_CTRL | KEYS_SHIFT }) },
+    { WCMD(EA_UNFOLD_TOP, N_("Unfold Toplevel Nodes"), "Ctrl+Shift+]"), CHORDS({ '}', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_FOLD_ALL, N_("Fold All Recursively"), "") },
+    { MCMD(EA_UNFOLD_ALL, N_("Unfold All Recursively"), "") },
 };
-
 static const struct ui_command menu_file_rows[] = {
-    { WINDOW_COMMAND(EA_NEW, N_("New"), "Ctrl+N"), .action = ACT_NEW },
-    { WINDOW_COMMAND(EA_OPEN, N_("Open..."), "Ctrl+O"), .action = ACT_OPEN },
-    { MENU_COMMAND(EA_SAVE, N_("Save"), "Ctrl+S"), .action = ACT_SAVE },
-    { MENU_COMMAND(EA_SAVE_AS, N_("Save As..."), "Ctrl+Shift+S"), .action = ACT_SAVE_AS },
-    { WINDOW_COMMAND(EA_SAVE_ALL, N_("Save All"), "Ctrl+L"), CHORDS({ 'l', KEYS_CTRL }) },
-    { WINDOW_COMMAND(EA_RELOAD, N_("Reload"), "F5"), .action = ACT_RELOAD },
-    { MENU_COMMAND(EA_CLOSE, N_("Close"), "Ctrl+W"), .action = ACT_CLOSE_TAB },
-    { MENU_COMMAND(EA_CLOSE_ALL, N_("Close All"), "") },
-    { MENU_COMMAND(EA_QUIT, N_("Quit"), "Ctrl+Q") },
+    { WCMD(EA_NEW, N_("New"), "Ctrl+N"), .action = ACT_NEW },
+    { WCMD(EA_OPEN, N_("Open..."), "Ctrl+O"), .action = ACT_OPEN },
+    { MCMD(EA_SAVE, N_("Save"), "Ctrl+S"), .action = ACT_SAVE },
+    { MCMD(EA_SAVE_AS, N_("Save As..."), "Ctrl+Shift+S"), .action = ACT_SAVE_AS },
+    { WCMD(EA_SAVE_ALL, N_("Save All"), "Ctrl+L"), CHORDS({ 'l', KEYS_CTRL }) },
+    { WCMD(EA_RELOAD, N_("Reload"), "F5"), .action = ACT_RELOAD },
+    { MCMD(EA_CLOSE, N_("Close"), "Ctrl+W"), .action = ACT_CLOSE_TAB },
+    { MCMD(EA_CLOSE_ALL, N_("Close All"), "") },
+    { MCMD(EA_QUIT, N_("Quit"), "Ctrl+Q") },
 };
-
 static const struct ui_command menu_edit_rows[] = {
-    { MENU_COMMAND(EA_UNDO, N_("Undo"), "Ctrl+Z"), .action = ACT_UNDO },
-    { MENU_COMMAND(EA_REDO, N_("Redo"), "Ctrl+Shift+Z"), .action = ACT_REDO },
-    { MENU_COMMAND(EA_CUT, N_("Cut"), "Ctrl+X"), .action = ACT_CUT },
-    { MENU_COMMAND(EA_COPY, N_("Copy"), "Ctrl+C"), .action = ACT_COPY },
-    { MENU_COMMAND(EA_PASTE, N_("Paste"), "Ctrl+V"), .action = ACT_PASTE },
-    { MENU_COMMAND(EA_PASTE_SELECTION, N_("Paste Selection"), "Ctrl+Shift+Ins") },
-    { MENU_COMMAND(EA_OVERWRITE, N_("Overwrite Mode"), "Ins") },
-    { MENU_COMMAND(EA_READONLY, N_("Read Only Mode"), "") },
-    { MENU_COMMAND(EA_FIND, N_("Find..."), "Ctrl+F"), .action = ACT_FIND },
-    { .id = EA_SUBMENU + SUB_FIND_VARIANTS, .name = N_("Find Variants"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_FIND_VARIANTS] },
-    { MENU_COMMAND(EA_REPLACE, N_("Replace..."), "Ctrl+R"), CHORDS({ 'r', KEYS_CTRL }) },
-    { WINDOW_COMMAND(EA_FIND_FILES, N_("Find in Files..."), "Ctrl+Shift+F"), .action = ACT_FIND_IN_FILES },
-    { MENU_COMMAND(EA_FILE_RESULTS, N_("Find in Files Results..."), "") },
+    { MCMD(EA_UNDO, N_("Undo"), "Ctrl+Z"), .action = ACT_UNDO },
+    { MCMD(EA_REDO, N_("Redo"), "Ctrl+Shift+Z"), .action = ACT_REDO },
+    { MCMD(EA_CUT, N_("Cut"), "Ctrl+X"), .action = ACT_CUT },
+    { MCMD(EA_COPY, N_("Copy"), "Ctrl+C"), .action = ACT_COPY },
+    { MCMD(EA_PASTE, N_("Paste"), "Ctrl+V"), .action = ACT_PASTE },
+    { MCMD(EA_PASTE_SELECTION, N_("Paste Selection"), "Ctrl+Shift+Ins") },
+    { MCMD(EA_OVERWRITE, N_("Overwrite Mode"), "Ins") },
+    { MCMD(EA_READONLY, N_("Read Only Mode"), "") },
+    { MCMD(EA_FIND, N_("Find..."), "Ctrl+F"), .action = ACT_FIND },
+    { SCMD(SUB_FIND_VARIANTS, N_("Find Variants")) },
+    { MCMD(EA_REPLACE, N_("Replace..."), "Ctrl+R"), CHORDS({ 'r', KEYS_CTRL }) },
+    { WCMD(EA_FIND_FILES, N_("Find in Files..."), "Ctrl+Shift+F"), .action = ACT_FIND_IN_FILES },
+    { MCMD(EA_FILE_RESULTS, N_("Find in Files Results..."), "") },
 };
-
 static const struct ui_command menu_selection_rows[] = {
-    { MENU_COMMAND(EA_SELECT_ALL, N_("Select All"), "Ctrl+A"), .action = ACT_SELECT_ALL },
-    { MENU_COMMAND(EA_DESELECT, N_("Deselect"), "Ctrl+Shift+A"), .action = ACT_DESELECT },
-    { MENU_COMMAND(EA_BLOCK, N_("Block Selection Mode"), "Ctrl+Shift+B"), CHORDS({ 'b', KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_TOGGLE_COMMENT, N_("Toggle Comment"), "Ctrl+/"), CHORDS({ '/', KEYS_CTRL }, { '/', KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_COMMENT, N_("Comment"), "Ctrl+D"), CHORDS({ 'd', KEYS_CTRL }) },
-    { MENU_COMMAND(EA_UNCOMMENT, N_("Uncomment"), "Ctrl+Shift+D"), CHORDS({ 'd', KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_ADD_ABOVE, N_("Add Caret above Cursor"), "Ctrl+Alt+Up"), CHORDS({ K_UP, KEYS_CTRL | KEYS_ALT }) },
-    { MENU_COMMAND(EA_ADD_BELOW, N_("Add Caret below Cursor"), "Ctrl+Alt+Down"), CHORDS({ K_DOWN, KEYS_CTRL | KEYS_ALT }) },
-    { MENU_COMMAND(EA_LINE_CARETS, N_("Add Cursors to Line Ends"), "Shift+Alt+I"), CHORDS({ 'i', KEYS_ALT | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_NEXT_OCCURRENCE, N_("Find and Select Next Occurrence"), "Alt+J"), CHORDS({ 'j', KEYS_ALT }) },
-    { MENU_COMMAND(EA_ALL_OCCURRENCES, N_("Find and Select All Occurrences"), "Ctrl+Alt+Shift+J"), CHORDS({ 'j', KEYS_ALT | KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_SKIP_OCCURRENCE, N_("Mark Currently Selected Occurrence as Skipped"), "Alt+K"), CHORDS({ 'k', KEYS_ALT }) },
-    { MENU_COMMAND(EA_REMOVE_EMPTY, N_("Remove Cursors from Empty Lines"), "") },
-    { MENU_COMMAND(EA_CLEAR_CARETS, N_("Remove Additional Cursors"), "Esc") },
+    { MCMD(EA_SELECT_ALL, N_("Select All"), "Ctrl+A"), .action = ACT_SELECT_ALL },
+    { MCMD(EA_DESELECT, N_("Deselect"), "Ctrl+Shift+A"), .action = ACT_DESELECT },
+    { MCMD(EA_BLOCK, N_("Block Selection Mode"), "Ctrl+Shift+B"), CHORDS({ 'b', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_TOGGLE_COMMENT, N_("Toggle Comment"), "Ctrl+/"), CHORDS({ '/', KEYS_CTRL }, { '/', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_COMMENT, N_("Comment"), "Ctrl+D"), CHORDS({ 'd', KEYS_CTRL }) },
+    { MCMD(EA_UNCOMMENT, N_("Uncomment"), "Ctrl+Shift+D"), CHORDS({ 'd', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_ADD_ABOVE, N_("Add Caret above Cursor"), "Ctrl+Alt+Up"), CHORDS({ K_UP, KEYS_CTRL | KEYS_ALT }) },
+    { MCMD(EA_ADD_BELOW, N_("Add Caret below Cursor"), "Ctrl+Alt+Down"), CHORDS({ K_DOWN, KEYS_CTRL | KEYS_ALT }) },
+    { MCMD(EA_LINE_CARETS, N_("Add Cursors to Line Ends"), "Shift+Alt+I"), CHORDS({ 'i', KEYS_ALT | KEYS_SHIFT }) },
+    { MCMD(EA_NEXT_OCCURRENCE, N_("Find and Select Next Occurrence"), "Alt+J"), CHORDS({ 'j', KEYS_ALT }) },
+    { MCMD(EA_ALL_OCCURRENCES, N_("Find and Select All Occurrences"), "Ctrl+Alt+Shift+J"), CHORDS({ 'j', KEYS_ALT | KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_SKIP_OCCURRENCE, N_("Mark Currently Selected Occurrence as Skipped"), "Alt+K"), CHORDS({ 'k', KEYS_ALT }) },
+    { MCMD(EA_REMOVE_EMPTY, N_("Remove Cursors from Empty Lines"), "") },
+    { MCMD(EA_CLEAR_CARETS, N_("Remove Additional Cursors"), "Esc") },
 };
-
 static const struct ui_command menu_go_rows[] = {
-    { WINDOW_COMMAND(EA_QUICK_OPEN, N_("Quick Open"), "Ctrl+Alt+O"), CHORDS({ 'o', KEYS_CTRL | KEYS_ALT }) },
-    { MENU_COMMAND(EA_LAST_USED, N_("Last Used Views"), "Ctrl+Tab") },
-    { MENU_COMMAND(EA_LAST_USED_REVERSE, N_("Last Used Views (Reverse)"), "Ctrl+Shift+Tab") },
-    { MENU_COMMAND(EA_GOTO, N_("Go to Line..."), "Ctrl+G"), CHORDS({ 'g', KEYS_CTRL }, { 'g', KEYS_CTRL | KEYS_SHIFT }) },
-    { WINDOW_COMMAND(EA_PREV_DOCUMENT, N_("Previous Document"), "Alt+Up"), .action = ACT_UP },
-    { WINDOW_COMMAND(EA_NEXT_DOCUMENT, N_("Next Document"), "Alt+Down"), CHORDS({ K_DOWN, KEYS_ALT }) },
-    { WINDOW_COMMAND(EA_NEXT_TAB, N_("Next Tab"), "Alt+Right"), .action = ACT_FORWARD },
-    { WINDOW_COMMAND(EA_PREV_TAB, N_("Previous Tab"), "Alt+Left"), .action = ACT_BACK },
-    { MENU_COMMAND(EA_PREV_MODIFIED, N_("Go to Previous Modified Line"), "") },
-    { MENU_COMMAND(EA_NEXT_MODIFIED, N_("Go to Next Modified Line"), "") },
-    { MENU_COMMAND(EA_MATCH_BRACKET, N_("Go to Matching Bracket"), "Ctrl+6"), CHORDS({ K_CTRL_0 + 6, KEYS_CTRL }, { K_CTRL_0 + 6, KEYS_CTRL | KEYS_SHIFT }) },
-    { MENU_COMMAND(EA_SELECT_BRACKET, N_("Select to Matching Bracket"), "Ctrl+Shift+6"), CHORDS({ 0x1E, KEYS_CTRL }, { 0x1E, KEYS_CTRL | KEYS_SHIFT }) },
+    { WCMD(EA_QUICK_OPEN, N_("Quick Open"), "Ctrl+Alt+O"), CHORDS({ 'o', KEYS_CTRL | KEYS_ALT }) },
+    { MCMD(EA_LAST_USED, N_("Last Used Views"), "Ctrl+Tab") },
+    { MCMD(EA_LAST_USED_REVERSE, N_("Last Used Views (Reverse)"), "Ctrl+Shift+Tab") },
+    { MCMD(EA_GOTO, N_("Go to Line..."), "Ctrl+G"), CHORDS({ 'g', KEYS_CTRL }, { 'g', KEYS_CTRL | KEYS_SHIFT }) },
+    { WCMD(EA_PREV_DOCUMENT, N_("Previous Document"), "Alt+Up"), .action = ACT_UP },
+    { WCMD(EA_NEXT_DOCUMENT, N_("Next Document"), "Alt+Down"), CHORDS({ K_DOWN, KEYS_ALT }) },
+    { WCMD(EA_NEXT_TAB, N_("Next Tab"), "Alt+Right"), .action = ACT_FORWARD },
+    { WCMD(EA_PREV_TAB, N_("Previous Tab"), "Alt+Left"), .action = ACT_BACK },
+    { MCMD(EA_PREV_MODIFIED, N_("Go to Previous Modified Line"), "") },
+    { MCMD(EA_NEXT_MODIFIED, N_("Go to Next Modified Line"), "") },
+    { MCMD(EA_MATCH_BRACKET, N_("Go to Matching Bracket"), "Ctrl+6"), CHORDS({ K_CTRL_0 + 6, KEYS_CTRL }, { K_CTRL_0 + 6, KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_SELECT_BRACKET, N_("Select to Matching Bracket"), "Ctrl+Shift+6"), CHORDS({ 0x1E, KEYS_CTRL }, { 0x1E, KEYS_CTRL | KEYS_SHIFT }) },
     { .id = EA_SUBMENU + SUB_BOOKMARKS, .name = N_("Bookmarks"), .projections = UI_CMD_MENU, .submenu = &bookmarks_menu },
 };
-
 static const struct ui_command menu_view_rows[] = {
-    { .id = EA_SUBMENU + SUB_SPLIT_VIEW, .name = N_("Split View"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_SPLIT_VIEW] },
-    { .id = EA_SUBMENU + SUB_TOOL_VIEWS, .name = N_("Tool Views"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_TOOL_VIEWS] },
-    { WINDOW_COMMAND(EA_FONT_UP, N_("Enlarge Font"), "Ctrl++"), .action = ACT_ZOOM_IN },
-    { WINDOW_COMMAND(EA_FONT_DOWN, N_("Shrink Font"), "Ctrl+-"), .action = ACT_ZOOM_OUT },
-    { WINDOW_COMMAND(EA_FONT_RESET, N_("Reset Font Size"), "Ctrl+0"), .action = ACT_ZOOM_RESET },
-    { .id = EA_SUBMENU + SUB_WORD_WRAP, .name = N_("Word Wrap"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_WORD_WRAP] },
-    { .id = EA_SUBMENU + SUB_BORDERS, .name = N_("Borders"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_BORDERS] },
-    { .id = EA_SUBMENU + SUB_CODE_FOLDING, .name = N_("Code Folding"), .projections = UI_CMD_MENU, .submenu = &editor_sets[SUB_CODE_FOLDING] },
+    { SCMD(SUB_SPLIT_VIEW, N_("Split View")) },
+    { SCMD(SUB_TOOL_VIEWS, N_("Tool Views")) },
+    { WCMD(EA_FONT_UP, N_("Enlarge Font"), "Ctrl++"), .action = ACT_ZOOM_IN },
+    { WCMD(EA_FONT_DOWN, N_("Shrink Font"), "Ctrl+-"), .action = ACT_ZOOM_OUT },
+    { WCMD(EA_FONT_RESET, N_("Reset Font Size"), "Ctrl+0"), .action = ACT_ZOOM_RESET },
+    { SCMD(SUB_WORD_WRAP, N_("Word Wrap")) },
+    { SCMD(SUB_BORDERS, N_("Borders")) },
+    { SCMD(SUB_CODE_FOLDING, N_("Code Folding")) },
 };
-
 static const struct ui_command menu_lsp_rows[] = {
-    { WINDOW_COMMAND(EA_LANGUAGE, N_("Language Server..."), "Ctrl+Alt+K"), CHORDS({ 'k', KEYS_CTRL | KEYS_ALT }, { 'k', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }, { 'K', KEYS_CTRL | KEYS_ALT }, { 'K', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
+    { WCMD(EA_LANGUAGE, N_("Language Server..."), "Ctrl+Alt+K"),
+      CHORDS({ 'k', KEYS_CTRL | KEYS_ALT }, { 'k', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }, { 'K', KEYS_CTRL | KEYS_ALT }, { 'K', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
 };
-
 static const struct ui_command menu_tools_rows[] = {
-    { MENU_COMMAND(EA_REOPEN_ENCODING, N_("Reopen with Encoding..."), "") },
-    { MENU_COMMAND(EA_INDENT, N_("Indent"), "Ctrl+I"), CHORDS({ 'i', KEYS_CTRL }) },
-    { MENU_COMMAND(EA_UNINDENT, N_("Unindent"), "Ctrl+Shift+I"), CHORDS({ 'i', KEYS_CTRL | KEYS_SHIFT }) },
+    { MCMD(EA_REOPEN_ENCODING, N_("Reopen with Encoding..."), "") },
+    { MCMD(EA_INDENT, N_("Indent"), "Ctrl+I"), CHORDS({ 'i', KEYS_CTRL }) },
+    { MCMD(EA_UNINDENT, N_("Unindent"), "Ctrl+Shift+I"), CHORDS({ 'i', KEYS_CTRL | KEYS_SHIFT }) },
 };
-
 static const struct ui_command menu_sessions_rows[] = {
-    { MENU_COMMAND(EA_SESSION_MANAGE, N_("Manage Sessions..."), "") },
+    { MCMD(EA_SESSION_MANAGE, N_("Manage Sessions..."), "") },
 };
-
 static const struct ui_command editor_keys_rows[] = {
     { .id = EA_LSP_METHOD + ED_LSP_COMPLETION, .projections = EDITOR_WINDOW,
       CHORDS({ ' ', KEYS_CTRL | KEYS_ALT }, { ' ', KEYS_CTRL | KEYS_ALT | KEYS_SHIFT }) },
@@ -244,30 +228,22 @@ static const struct ui_command editor_keys_rows[] = {
     { .id = EA_DELETE_LINES, CHORDS({ 'k', KEYS_CTRL }, { 'k', KEYS_CTRL | KEYS_SHIFT }) },
     { .id = EA_CONTEXT_MENU, .projections = EDITOR_WINDOW, .action = ACT_CONTEXT_MENU },
 };
-
 #undef CHORDS
-#undef WINDOW_COMMAND
-#undef MENU_COMMAND
-#undef EDITOR_COMMAND
+#undef SCMD
+#undef WCMD
+#undef MCMD
+#undef ECMD
 
 #define EDITOR_SET(rows) { rows, G_N_ELEMENTS(rows), editor_invoke, &menu_origin }
 static const struct ui_command_set editor_sets[] = {
-    [MENU_FILE] = EDITOR_SET(menu_file_rows),
-    [MENU_EDIT] = EDITOR_SET(menu_edit_rows),
-    [MENU_SELECTION] = EDITOR_SET(menu_selection_rows),
-    [MENU_GO] = EDITOR_SET(menu_go_rows),
-    [MENU_VIEW] = EDITOR_SET(menu_view_rows),
-    [MENU_LSP] = EDITOR_SET(menu_lsp_rows),
-    [MENU_TOOLS] = EDITOR_SET(menu_tools_rows),
-    [MENU_SESSIONS] = EDITOR_SET(menu_sessions_rows),
-    [SUB_FIND_VARIANTS] = EDITOR_SET(sub_find_variants_rows),
-    [SUB_BOOKMARKS] = EDITOR_SET(sub_bookmarks_rows),
-    [SUB_SPLIT_VIEW] = EDITOR_SET(sub_split_view_rows),
-    [SUB_TOOL_VIEWS] = EDITOR_SET(sub_tool_views_rows),
-    [SUB_WORD_WRAP] = EDITOR_SET(sub_word_wrap_rows),
-    [SUB_BORDERS] = EDITOR_SET(sub_borders_rows),
-    [SUB_CODE_FOLDING] = EDITOR_SET(sub_code_folding_rows),
-    [FIRST_SHORTCUTS] = EDITOR_SET(editor_keys_rows),
+    [MENU_FILE] = EDITOR_SET(menu_file_rows), [MENU_EDIT] = EDITOR_SET(menu_edit_rows),
+    [MENU_SELECTION] = EDITOR_SET(menu_selection_rows), [MENU_GO] = EDITOR_SET(menu_go_rows),
+    [MENU_VIEW] = EDITOR_SET(menu_view_rows), [MENU_LSP] = EDITOR_SET(menu_lsp_rows),
+    [MENU_TOOLS] = EDITOR_SET(menu_tools_rows), [MENU_SESSIONS] = EDITOR_SET(menu_sessions_rows),
+    [SUB_FIND_VARIANTS] = EDITOR_SET(sub_find_variants_rows), [SUB_BOOKMARKS] = EDITOR_SET(sub_bookmarks_rows),
+    [SUB_SPLIT_VIEW] = EDITOR_SET(sub_split_view_rows), [SUB_TOOL_VIEWS] = EDITOR_SET(sub_tool_views_rows),
+    [SUB_WORD_WRAP] = EDITOR_SET(sub_word_wrap_rows), [SUB_BORDERS] = EDITOR_SET(sub_borders_rows),
+    [SUB_CODE_FOLDING] = EDITOR_SET(sub_code_folding_rows), [FIRST_SHORTCUTS] = EDITOR_SET(editor_keys_rows),
 };
 #undef EDITOR_SET
 
@@ -291,7 +267,7 @@ static const struct ui_command_set *editor_menu_set(int menu)
             size_t start = line_start(t->doc, line_of(t->doc, t->cursor)), i = anchors_find(a, start);
             size_t next = i + (i < a->n && a->at[i] == start);
             const size_t neighbours[] = { i ? a->at[i - 1] : SIZE_MAX, next < a->n ? a->at[next] : SIZE_MAX };
-            for (size_t k = 0; k < G_N_ELEMENTS(neighbours); k++) if (neighbours[k] != SIZE_MAX) {
+            for (size_t k = 0; k < 2; k++) if (neighbours[k] != SIZE_MAX) {
                 size_t line = line_of(t->doc, neighbours[k]);
                 char text[48];
                 line_label(t->doc, line, 24, text, sizeof text);
@@ -301,14 +277,14 @@ static const struct ui_command_set *editor_menu_set(int menu)
                 rows[n] = sub_bookmarks_rows[k + 2];
                 rows[n++].label = bookmark_command_label;
             }
-        }
-        for (size_t i = 0; t && i < ui_of(t->doc)->bookmarks.n && i < BOOKMARK_MENU_LIMIT; i++) {
-            size_t line = line_of(t->doc, ui_of(t->doc)->bookmarks.at[i]);
-            char text[48];
-            line_label(t->doc, line, 40, text, sizeof text);
-            snprintf(bookmark_labels[i + 2], sizeof bookmark_labels[i + 2], "%zu - \"%s\"", line + 1, text);
-            rows[n++] = (struct ui_command){ .id = EA_BOOKMARK + (int)i, .label = bookmark_command_label,
-                                             .shortcut = "", .projections = UI_CMD_MENU };
+            for (size_t k = 0; k < a->n && k < BOOKMARK_MENU_LIMIT; k++) {
+                size_t line = line_of(t->doc, a->at[k]);
+                char text[48];
+                line_label(t->doc, line, 40, text, sizeof text);
+                snprintf(bookmark_labels[k + 2], sizeof bookmark_labels[k + 2], "%zu - \"%s\"", line + 1, text);
+                rows[n++] = (struct ui_command){ .id = EA_BOOKMARK + (int)k, .label = bookmark_command_label,
+                                                 .shortcut = "", .projections = UI_CMD_MENU };
+            }
         }
         bookmarks_menu = (struct ui_command_set){ rows, n, editor_invoke, &menu_origin };
     }
@@ -325,9 +301,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_SAVE: if (t) save(t->doc); break;
     case EA_SAVE_AS: if (t) save_as(t->doc); break;
     case EA_SAVE_ALL: save_all(); break;
-    case EA_RELOAD:
-        if (t && t->doc->path[0] && (!doc_modified(t->doc) || query_close(t->doc))) reload(t->doc);
-        break;
+    case EA_RELOAD: if (t && t->doc->path[0] && (!doc_modified(t->doc) || query_close(t->doc))) reload(t->doc); break;
     case EA_CLOSE: if (t) close_tab(space, spaces[space].cur); break;
     case EA_CLOSE_ALL:
         if (query_quit()) {
@@ -336,26 +310,18 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         }
         break;
     case EA_QUIT: quit_requested = 1; handle_quit_request(); break;
-    case EA_UNDO: if (t) undo_redo(space, t, 0); break;
-    case EA_REDO: if (t) undo_redo(space, t, 1); break;
-    case EA_CUT:
-        if (t) { copy(t, 1); if (origin != EDITOR_MENU) show_cursor(space, t, 0); }
-        break;
+    case EA_UNDO: case EA_REDO: if (t) undo_redo(space, t, action == EA_REDO); break;
+    case EA_CUT: if (t) { copy(t, 1); if (origin != EDITOR_MENU) show_cursor(space, t, 0); } break;
     case EA_COPY: if (t) copy(t, 0); break;
-    case EA_PASTE: if (t) paste(space, t, 0); break;
-    case EA_PASTE_SELECTION: if (t) paste(space, t, 1); break;
+    case EA_PASTE: case EA_PASTE_SELECTION: if (t) paste(space, t, action == EA_PASTE_SELECTION); break;
     case EA_OVERWRITE: if (t) t->doc->overwrite = !t->doc->overwrite; break;
     case EA_SELECT_ALL: if (t) mc_select_all(t); break;
     case EA_DESELECT: if (t) mc_deselect(t); break;
-    case EA_SPLIT_V: split_direction(1); break;
-    case EA_SPLIT_H: split_direction(0); break;
+    case EA_SPLIT_V: case EA_SPLIT_H: split_direction(action == EA_SPLIT_V); break;
     case EA_TOGGLE_SPLIT: edit_layout_toggle(&view_layout, active); break;
     case EA_CLOSE_VIEW: drop_space(active); break;
-    case EA_CLOSE_OTHER_VIEWS:
-        while (nspaces > 1) drop_space(active == 0 ? nspaces - 1 : 0);
-        break;
-    case EA_NEXT_VIEW:
-    case EA_PREV_VIEW:
+    case EA_CLOSE_OTHER_VIEWS: while (nspaces > 1) drop_space(active == 0 ? nspaces - 1 : 0); break;
+    case EA_NEXT_VIEW: case EA_PREV_VIEW:
         if (nspaces > 1) {
             active = (space + (action == EA_NEXT_VIEW ? 1 : nspaces - 1)) % nspaces;
             if (origin != EDITOR_MENU) { bar.focus = FOCUS_VIEW; tree_focus = 0; }
@@ -363,88 +329,57 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         }
         break;
     case EA_SIDEBARS: toggle_sidebar(); break;
-    case EA_PROJECTS: show_tool_view(SIDE_PROJECTS); break;
-    case EA_WRAP:
-        if (t) { t->wrap = !t->wrap; t->sub = t->left = 0; show_cursor(active, t, 0); }
-        break;
+    case EA_DOCUMENTS: case EA_PROJECTS: show_tool_view(action == EA_DOCUMENTS ? SIDE_DOCUMENTS : SIDE_PROJECTS); break;
+    case EA_WRAP: if (t) { t->wrap = !t->wrap; t->sub = t->left = 0; show_cursor(active, t, 0); } break;
     case EA_NUMBERS: if (t) { t->numbers = !t->numbers; show_cursor(active, t, 0); } break;
     case EA_ICON_BORDER: if (t) { t->icons = !t->icons; show_cursor(active, t, 0); } break;
-    case EA_FIND: if (t) open_search(0); break;
-    case EA_REPLACE: if (t) open_search(1); break;
-    case EA_NEXT_MATCH: if (t) find_next(0); break;
-    case EA_PREV_MATCH: if (t) find_next(1); break;
-    case EA_FIND_SELECTED: if (t) find_selected(active, 0); break;
-    case EA_FIND_SELECTED_BACK: if (t) find_selected(active, 1); break;
+    case EA_SCROLLBAR_MARKS: if (t) t->marks = !t->marks; break;
+    case EA_MINIMAP: if (t) { t->minimap = !t->minimap; show_cursor(active, t, 0); } break;
+    case EA_FIND: case EA_REPLACE: if (t) open_search(action == EA_REPLACE); break;
+    case EA_NEXT_MATCH: case EA_PREV_MATCH: if (t) find_next(action == EA_PREV_MATCH); break;
+    case EA_FIND_SELECTED: case EA_FIND_SELECTED_BACK: if (t) find_selected(active, action == EA_FIND_SELECTED_BACK); break;
     case EA_GOTO: if (t) open_goto(); break;
-    case EA_COMMENT:
-    case EA_UNCOMMENT:
-    case EA_TOGGLE_COMMENT:
+    case EA_COMMENT: case EA_UNCOMMENT: case EA_TOGGLE_COMMENT:
         if (t) comment(space, t, action == EA_COMMENT ? COMMENT : action == EA_UNCOMMENT ? UNCOMMENT : TOGGLE_COMMENT);
         break;
-    case EA_INDENT:
-    case EA_UNINDENT:
-        if (t) {
-            indent_selection(t, action == EA_INDENT ? 1 : -1);
-            if (origin != EDITOR_MENU) show_cursor(space, t, 0);
-        }
+    case EA_INDENT: case EA_UNINDENT:
+        if (t) { indent_selection(t, action == EA_INDENT ? 1 : -1); if (origin != EDITOR_MENU) show_cursor(space, t, 0); }
         break;
     case EA_DELETE_LINES: if (t) delete_lines(space, t); break;
-    case EA_MATCH_BRACKET: if (t) to_bracket(active, t, 0); break;
-    case EA_SELECT_BRACKET: if (t) to_bracket(active, t, 1); break;
+    case EA_MATCH_BRACKET: case EA_SELECT_BRACKET: if (t) to_bracket(active, t, action == EA_SELECT_BRACKET); break;
     case EA_READONLY: if (t) toggle_readonly(t->doc); break;
     case EA_REOPEN_ENCODING: if (t) reopen_encoding(t->doc); break;
-    case EA_FONT_UP: font_zoom(1, 0); break;
-    case EA_FONT_DOWN: font_zoom(-1, 0); break;
-    case EA_FONT_RESET: font_zoom(0, 1); break;
-    case EA_LANGUAGE:
-        if ((origin != EDITOR_MENU) && !t) return 0;
-        language_menu();
+    case EA_FONT_UP: case EA_FONT_DOWN: case EA_FONT_RESET:
+        font_zoom(action == EA_FONT_UP ? 1 : action == EA_FONT_DOWN ? -1 : 0, action == EA_FONT_RESET);
         break;
+    case EA_LANGUAGE: if (origin != EDITOR_MENU && !t) return 0; language_menu(); break;
     case EA_SESSION_MANAGE: session_menu(); break;
-    case EA_ADD_ABOVE:
-    case EA_ADD_BELOW:
-        if (t) mc_add_vertical(space, t, action == EA_ADD_ABOVE ? -1 : 1);
-        break;
+    case EA_ADD_ABOVE: case EA_ADD_BELOW: if (t) mc_add_vertical(space, t, action == EA_ADD_ABOVE ? -1 : 1); break;
     case EA_LINE_CARETS: if (t) mc_line_ends(space, t); break;
-    case EA_NEXT_OCCURRENCE:
-    case EA_ALL_OCCURRENCES:
-        if (t) mc_occurrence(space, t, action == EA_ALL_OCCURRENCES);
-        break;
+    case EA_NEXT_OCCURRENCE: case EA_ALL_OCCURRENCES: if (t) mc_occurrence(space, t, action == EA_ALL_OCCURRENCES); break;
     case EA_SKIP_OCCURRENCE: if (t) mc_skip(t); break;
     case EA_BLOCK: if (t) mc_toggle_block(t); break;
     case EA_REMOVE_EMPTY: if (t) mc_remove_empty(t); break;
     case EA_CLEAR_CARETS: if (t) mc_clear(t); break;
-    case EA_FOLD_CURRENT: if (t) fold_current(t, 1, 0); break;
-    case EA_UNFOLD_CURRENT: if (t) fold_current(t, 0, 0); break;
-    case EA_FOLD_TOP: if (t) fold_top_level(t, 1, 0); break;
-    case EA_UNFOLD_TOP: if (t) fold_top_level(t, 0, 0); break;
-    case EA_FOLD_ALL: if (t) fold_top_level(t, 1, 1); break;
-    case EA_UNFOLD_ALL: if (t) fold_top_level(t, 0, 1); break;
+    case EA_FOLD_CURRENT: case EA_UNFOLD_CURRENT: if (t) fold_current(t, action == EA_FOLD_CURRENT, 0); break;
+    case EA_FOLD_TOP: case EA_UNFOLD_TOP: case EA_FOLD_ALL: case EA_UNFOLD_ALL:
+        if (t) fold_top_level(t, action == EA_FOLD_TOP || action == EA_FOLD_ALL, action == EA_FOLD_ALL || action == EA_UNFOLD_ALL);
+        break;
     case EA_FIND_FILES: filesearch_menu(); break;
     case EA_FILE_RESULTS: filesearch_results_ui(); break;
     case EA_QUICK_OPEN: quick_open(); break;
-    case EA_LAST_USED:
-    case EA_LAST_USED_REVERSE:
+    case EA_LAST_USED: case EA_LAST_USED_REVERSE:
         if (!switcher_open()) {
             switcher_walk(action == EA_LAST_USED_REVERSE);
             doc_switcher.held = origin == EDITOR_HELD_CTRL;
         }
         break;
-    case EA_PREV_DOCUMENT: docs_step(-1); break;
-    case EA_NEXT_DOCUMENT: docs_step(1); break;
-    case EA_NEXT_TAB: tab_step(1); break;
-    case EA_PREV_TAB: tab_step(-1); break;
-    case EA_DOCUMENTS: show_tool_view(SIDE_DOCUMENTS); break;
-    case EA_SCROLLBAR_MARKS: if (t) t->marks = !t->marks; break;
-    case EA_MINIMAP:
-        if (t) { t->minimap = !t->minimap; show_cursor(active, t, 0); }
-        break;
+    case EA_PREV_DOCUMENT: case EA_NEXT_DOCUMENT: docs_step(action == EA_PREV_DOCUMENT ? -1 : 1); break;
+    case EA_NEXT_TAB: case EA_PREV_TAB: tab_step(action == EA_NEXT_TAB ? 1 : -1); break;
     case EA_SET_BOOKMARK: if (t) bookmark_toggle(t); break;
     case EA_CLEAR_BOOKMARKS: if (t) bookmarks_clear(t->doc); break;
-    case EA_PREV_BOOKMARK: if (t) bookmark_step(active, t, -1); break;
-    case EA_NEXT_BOOKMARK: if (t) bookmark_step(active, t, 1); break;
-    case EA_PREV_MODIFIED: if (t) modified_line_step(active, t, -1); break;
-    case EA_NEXT_MODIFIED: if (t) modified_line_step(active, t, 1); break;
+    case EA_PREV_BOOKMARK: case EA_NEXT_BOOKMARK: if (t) bookmark_step(active, t, action == EA_PREV_BOOKMARK ? -1 : 1); break;
+    case EA_PREV_MODIFIED: case EA_NEXT_MODIFIED: if (t) modified_line_step(active, t, action == EA_PREV_MODIFIED ? -1 : 1); break;
     case EA_CONTEXT_MENU: editor_menu(MENU_EDIT); break;
     default:
         if (action >= EA_TAB_NUMBER && action < EA_TAB_NUMBER + 10) {

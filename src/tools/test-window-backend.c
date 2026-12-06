@@ -142,6 +142,7 @@ int main(void)
 #elif defined(WINDOW_INPUT_UNIT)
 #include <assert.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include "file-io.h"
 #include "../base/wayland-backend.c"
 
@@ -300,11 +301,15 @@ int main(void)
     assert(w.xkb.st);
     int bad = memfd_create("invalid-keymap", MFD_CLOEXEC);
     assert(bad >= 0 && write(bad, "broken", 6) == 6 && lseek(bad, 0, SEEK_SET) == 0);
+    struct stat bad_before, bad_after;
+    assert(fstat(bad, &bad_before) == 0);
     struct wl_xkb_state original = w.xkb;
     w.repeat_code = KEY_A;
     keyboard_keymap(NULL, NULL, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, bad, 6);
     assert(w.xkb.map == original.map && w.xkb.st == original.st && w.repeat_code == KEY_A);
-    assert(fcntl(bad, F_GETFD) == -1 && errno == EBADF);
+    /* say() may lazily open /dev/kmsg when root and reuse the freed fd slot. */
+    assert((fcntl(bad, F_GETFD) == -1 && errno == EBADF) ||
+           (fstat(bad, &bad_after) == 0 && (bad_after.st_dev != bad_before.st_dev || bad_after.st_ino != bad_before.st_ino)));
     char *map_text = xkb_keymap_get_as_string(original.map, XKB_KEYMAP_FORMAT_TEXT_V1);
     assert(map_text);
     size_t map_size = strlen(map_text) + 1;

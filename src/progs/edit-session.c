@@ -7,6 +7,7 @@
 #endif
 #include "edit-layout.h"
 #include "edit-session.h"
+#include "file-io.h"
 #include <json-glib/json-glib.h>
 #include <dirent.h>
 #include <errno.h>
@@ -167,45 +168,26 @@ static void unlock_file(int dir, int lock)
     file_as_user(0);
 }
 
-static int regular_file(int fd, struct stat *st)
-{
-    if (fstat(fd, st)) return errno;
-    if (!private_file(st)) return EACCES;
-    if (st->st_size <= 0) return EINVAL;
-    if ((uint64_t)st->st_size > EDIT_SESSION_MAX_FILE) return EFBIG;
-    return 0;
-}
-
 static int read_checkpoint(int dir, const char *name, char **out, size_t *length, int writing)
 {
     int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno;
     struct stat st;
-    int e = regular_file(fd, &st);
-    if (!e && writing && !(st.st_mode & S_IWUSR)) e = EACCES;
+    int e = fstat(fd, &st) ? errno :
+            !private_file(&st) || (writing && !(st.st_mode & S_IWUSR)) ? EACCES :
+            st.st_size <= 0 ? EINVAL :
+            (uint64_t)st.st_size > EDIT_SESSION_MAX_FILE ? EFBIG : 0;
     char *data = NULL;
-    size_t n = 0;
+    size_t n = e ? 0 : (size_t)st.st_size;
+    if (!e && !(data = malloc(n + 1))) e = ENOMEM;
     if (!e) {
-        n = (size_t)st.st_size;
-        data = malloc(n + 1);
-        if (!data) e = ENOMEM;
-    }
-    size_t at = 0;
-    while (!e && at < n) {
-        ssize_t got = read(fd, data + at, n - at);
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) { e = got ? errno : EIO; break; }
-        at += (size_t)got;
-    }
-    if (!e) {
-        char extra;
-        ssize_t got;
-        do got = read(fd, &extra, 1); while (got < 0 && errno == EINTR);
-        if (got) e = got < 0 ? errno : EFBIG;
+        ssize_t got = base_read_regular_fd(fd, data, n + 1);
+        if (got < 0) e = errno;
+        else if ((size_t)got != n) e = EIO;
     }
     if (close(fd) && !e) e = errno;
     if (e) free(data);
-    else { data[n] = 0; *out = data; *length = n; }
+    else { *out = data; *length = n; }
     return e;
 }
 
@@ -552,18 +534,13 @@ static int encode(const struct edit_session_state *s, int clean, char **data, si
     return session_json_encode(root_fields, G_N_ELEMENTS(root_fields), &snapshot, data, length);
 }
 
-static void temporary_name(char out[80], const char *kind)
-{
-    snprintf(out, 80, ".%s-%lu-%08x%08x", kind, (unsigned long)getpid(), g_random_int(), g_random_int());
-}
-
 /* A new private file ".KIND-..." in DIR, its name in NAME: the descriptor,
  * or -1 with errno (EEXIST when 32 random names were all taken). */
 static int create_temporary(int dir, const char *kind, char name[80])
 {
     int fd = -1;
     for (int tries = 0; tries < 32; tries++) {
-        temporary_name(name, kind);
+        snprintf(name, 80, ".%s-%lu-%08x%08x", kind, (unsigned long)getpid(), g_random_int(), g_random_int());
         fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0 || errno != EEXIST) break;
     }
@@ -572,22 +549,13 @@ static int create_temporary(int dir, const char *kind, char name[80])
 
 /* A new temporary (create_temporary) holding DATA, private and synced: 0 or
  * an errno. *CREATED is set once the file exists; the caller removes it. */
-static int write_temporary(int dir, const char *kind, char name[80], const char *data, size_t length,
-                           int *created)
+static int write_temporary(int dir, const char *kind, char name[80], const char *data, size_t length, int *created)
 {
     int fd = create_temporary(dir, kind, name);
     if (fd < 0) return errno;
     *created = 1;
-    size_t at = 0;
-    int e = 0;
-    while (at < length) {
-        ssize_t put = write(fd, data + at, length - at);
-        if (put < 0 && errno == EINTR) continue;
-        if (put <= 0) { e = put ? errno : EIO; break; }
-        at += (size_t)put;
-    }
-    if (!e && fchmod(fd, 0600)) e = errno;
-    if (!e && fsync(fd)) e = errno;
+    int e = base_write_all(fd, data, length, 0) < 0 ? errno : 0;
+    if (!e && (fchmod(fd, 0600) || fsync(fd))) e = errno;
     if (close(fd) && !e) e = errno;
     return e;
 }
@@ -623,6 +591,48 @@ static int atomic_write(int dir, const char *name, const char *data, size_t leng
     return e;
 }
 
+static int decode_selection(const char *data, size_t length, char **out)
+{
+    if (length > 1024) return EINVAL;
+    char *name = NULL;
+    int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
+    if (!e && !valid_name(name)) e = EINVAL;
+    if (e) free(name); else *out = name;
+    return e;
+}
+
+/* Write a validated JSON record under its file lock, verifying any existing
+ * bytes before replacing them (create refuses existing files). */
+static int write_locked_json(const char *file, const char *data, size_t length, int create, int is_selection)
+{
+    int dir = -1, lock = -1;
+    int e = locked_file(1, file, 1, &dir, &lock);
+    char *previous = NULL;
+    size_t previous_length = 0;
+    if (!e && create) {
+        struct stat st;
+        if (!fstatat(dir, file, &st, AT_SYMLINK_NOFOLLOW)) e = EEXIST;
+        else if (errno != ENOENT) e = errno;
+    }
+    if (!e) {
+        e = read_checkpoint(dir, file, &previous, &previous_length, 1);
+        if (e == ENOENT) e = 0;
+        else if (!e && is_selection) {
+            char *old_name = NULL;
+            e = decode_selection(previous, previous_length, &old_name);
+            free(old_name);
+        } else if (!e) {
+            struct edit_session_state old = {0};
+            e = decode(previous, previous_length, &old);
+            edit_session_free(&old);
+        }
+    }
+    if (!e) e = atomic_write(dir, file, data, length, previous, previous_length);
+    free(previous);
+    unlock_file(dir, lock);
+    return e;
+}
+
 static int save_session(const char *name, const struct edit_session_state *state, int clean, int create)
 {
     char namebuf[FILENAME_SIZE];
@@ -631,27 +641,7 @@ static int save_session(const char *name, const struct edit_session_state *state
     size_t length;
     if (!e) e = encode(state, clean, &data, &length);
     if (e) return e;
-    int dir = -1, lock = -1;
-    e = locked_file(1, namebuf, 1, &dir, &lock);
-    char *previous = NULL;
-    size_t previous_length = 0;
-    if (!e && create) {
-        struct stat st;
-        if (!fstatat(dir, namebuf, &st, AT_SYMLINK_NOFOLLOW)) e = EEXIST;
-        else if (errno != ENOENT) e = errno;
-    }
-    if (!e) {
-        e = read_checkpoint(dir, namebuf, &previous, &previous_length, 1);
-        if (e == ENOENT) e = 0;
-        else if (!e) {
-            struct edit_session_state old = {0};
-            e = decode(previous, previous_length, &old);
-            edit_session_free(&old);
-        }
-    }
-    if (!e) e = atomic_write(dir, namebuf, data, length, previous, previous_length);
-    free(previous);
-    unlock_file(dir, lock);
+    e = write_locked_json(namebuf, data, length, create, 0);
     g_free(data);
     return e;
 }
@@ -749,16 +739,6 @@ void edit_session_disown(int fd)
     close(fd);
 }
 
-static int decode_selection(const char *data, size_t length, char **out)
-{
-    if (length > 1024) return EINVAL;
-    char *name = NULL;
-    int e = session_json_decode(data, length, selection_fields, G_N_ELEMENTS(selection_fields), &name);
-    if (!e && !valid_name(name)) e = EINVAL;
-    if (e) free(name); else *out = name;
-    return e;
-}
-
 int edit_session_selected(char **name)
 {
     if (!name) return EINVAL;
@@ -782,19 +762,7 @@ int edit_session_select(const char *name)
     size_t length;
     int e = session_json_encode(selection_fields, G_N_ELEMENTS(selection_fields), &selected, &data, &length);
     if (e) return e;
-    int dir = -1, lock = -1;
-    e = locked_file(1, ".selected", 1, &dir, &lock);
-    char *previous = NULL, *old_name = NULL;
-    size_t old_length = 0;
-    if (!e) {
-        e = read_checkpoint(dir, ".selected", &previous, &old_length, 1);
-        if (e == ENOENT) e = 0;
-        else if (!e) e = decode_selection(previous, old_length, &old_name);
-    }
-    if (!e) e = atomic_write(dir, ".selected", data, length, previous, old_length);
-    free(previous);
-    free(old_name);
-    unlock_file(dir, lock);
+    e = write_locked_json(".selected", data, length, 0, 1);
     g_free(data);
     return e;
 }

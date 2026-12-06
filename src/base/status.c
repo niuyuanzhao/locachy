@@ -32,25 +32,32 @@ static struct status_fields fields = {
     .memory = N_("RAM --"), .cpu = N_("CPU --"),
 };
 static int want_fields; /* the microphone, memory and CPU are read only for fields */
-static double last_poll = -10.0;
-static double last_bat_poll = -10.0;
-static double last_audio_poll = -10.0;
-static double last_bt_poll = -10.0;
+static double last_poll = -10.0, last_bat_poll = -10.0, last_audio_poll = -10.0, last_bt_poll = -10.0;
 static int audio_dirty = 1;
 static char last_lang[32];
+
+#ifdef CONFIG_NETWORKMANAGER
+static void drain_glib(void)
+{
+    while (g_main_context_pending(NULL)) g_main_context_iteration(NULL, FALSE);
+}
+#endif
+
+static void set_bt(const char *short_s, const char *dev_s, const char *line_s)
+{
+    snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", short_s);
+    snprintf(fields.bt_device, sizeof fields.bt_device, "%s", dev_s);
+    snprintf(cached_bt, sizeof cached_bt, "%s", line_s);
+}
 
 static void update_network(void)
 {
 #ifdef CONFIG_NETWORKMANAGER
     static NMClient *client;
-    if (client == NULL) {
-        client = nm_client_new(NULL, NULL);
-    }
-    while (g_main_context_pending(NULL)) {
-        g_main_context_iteration(NULL, FALSE);
-    }
+    if (!client) client = nm_client_new(NULL, NULL);
+    drain_glib();
     NMActiveConnection *active = client ? nm_client_get_primary_connection(client) : NULL;
-    if (active == NULL) {
+    if (!active) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(cached_network, sizeof cached_network, "%s", _("Network: disconnected"));
         snprintf(fields.network, sizeof fields.network, "%s", _("Network"));
@@ -59,22 +66,19 @@ static void update_network(void)
     }
     const char *type = nm_active_connection_get_connection_type(active);
     /* TRANSLATORS: status bar: keep short. */
-    const char *label = type && strcmp(type, NM_SETTING_WIRED_SETTING_NAME) == 0 ? _("Ethernet") :
-                        type && strcmp(type, NM_SETTING_WIRELESS_SETTING_NAME) == 0 ? _("Wi-Fi") : _("Network");
+    const char *label = type && !strcmp(type, NM_SETTING_WIRED_SETTING_NAME) ? _("Ethernet") :
+                        type && !strcmp(type, NM_SETTING_WIRELESS_SETTING_NAME) ? _("Wi-Fi") : _("Network");
     NMIPConfig *config = nm_active_connection_get_ip4_config(active);
     const GPtrArray *addresses = config ? nm_ip_config_get_addresses(config) : NULL;
-    if (addresses == NULL || addresses->len == 0) {
+    if (!addresses || !addresses->len) {
         config = nm_active_connection_get_ip6_config(active);
         addresses = config ? nm_ip_config_get_addresses(config) : NULL;
     }
     const char *address = addresses && addresses->len ?
         nm_ip_address_get_address(g_ptr_array_index(addresses, 0)) : NULL;
     const char *id = nm_active_connection_get_id(active);
-    if (address != NULL) {
-        snprintf(cached_network, sizeof cached_network, "%s: %.48s (%.45s)", label, id, address);
-    } else {
-        snprintf(cached_network, sizeof cached_network, "%s: %.48s", label, id);
-    }
+    if (address) snprintf(cached_network, sizeof cached_network, "%s: %.48s (%.45s)", label, id, address);
+    else snprintf(cached_network, sizeof cached_network, "%s: %.48s", label, id);
     snprintf(fields.network, sizeof fields.network, "%s %.48s", label, id);
     /* TRANSLATORS: status bar: keep short. */
     snprintf(fields.address, sizeof fields.address, "%.48s", address ? address : _("no address"));
@@ -92,8 +96,7 @@ static void update_battery(void)
     struct power_supply_snapshot s;
     (void)power_supply_snapshot(NULL, POWER_SCAN_PACKS | POWER_SCAN_NORMALIZED, &s, NULL, NULL);
     int full = s.batteries > 0 && s.full == s.batteries;
-    int ac = s.ac.system == POWER_AC_ONLINE ||
-             (s.ac.system == POWER_AC_UNKNOWN && (s.charging || full));
+    int ac = s.ac.system == POWER_AC_ONLINE || (s.ac.system == POWER_AC_UNKNOWN && (s.charging || full));
     double percent = s.weighted == s.batteries && s.full_uwh > 0 ? s.energy_uwh * 100.0 / s.full_uwh :
                      s.capacities > 0 ? s.capacity_sum / s.capacities : -1;
     int cap = percent < 0 ? -1 : percent >= 100 ? 100 : (int)(percent + 0.5);
@@ -116,13 +119,11 @@ static void update_battery(void)
             snprintf(fields.power, sizeof fields.power, w > 0.1 ? _("charging, %.1f W") : _("charging"), w);
         } else {
             /* TRANSLATORS: status bar: keep short. */
-            snprintf(fields.power, sizeof fields.power, "%s",
-                     full ? _("AC, full") : _("AC"));
+            snprintf(fields.power, sizeof fields.power, "%s", full ? _("AC, full") : _("AC"));
         }
     } else if (w > 0.1 && mins > 0) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(cached_bat, sizeof cached_bat, _("Bat: %d%% (%.1fW, %ldh%02ldm)"),
-                 cap, w, mins / 60, mins % 60);
+        snprintf(cached_bat, sizeof cached_bat, _("Bat: %d%% (%.1fW, %ldh%02ldm)"), cap, w, mins / 60, mins % 60);
         snprintf(fields.power, sizeof fields.power, _("%.1f W, %ldh%02ldm"), w, mins / 60, mins % 60);
     } else if (w > 0.1) {
         /* TRANSLATORS: status bar: keep short. */
@@ -136,25 +137,13 @@ static void update_battery(void)
 }
 
 static struct base_child wp_child = { .pid = -1, .phase = BC_DONE };
-static int wp_stale; /* a key press superseded this in-flight query */
-static int wp_which; /* 0: sink, 1: source */
+static int wp_stale, wp_which; /* stale: key press superseded query; which: 0 sink, 1 source */
 static char wp_buf[64];
 static const char *const wp_nodes[] = { "@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@" };
 
-static int wpctl_parse_line(const char *out, int *pct, int *muted)
-{
-    double v = 0;
-    if (sscanf(out, "Volume: %lf", &v) == 1) {
-        *pct = (int)(v * 100.0 + 0.5);
-        *muted = strstr(out, "[MUTED]") != NULL;
-        return 0;
-    }
-    return -1;
-}
-
 static void wpctl_reset(int which)
 {
-    if (which == 0) {
+    if (!which) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(cached_audio, sizeof cached_audio, "%s", _("Vol: --"));
         snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol --"));
@@ -166,21 +155,13 @@ static void wpctl_reset(int which)
 
 static void wpctl_apply(int which, const char *out)
 {
-    int pct = 0, muted = 0;
-    if (wpctl_parse_line(out, &pct, &muted) != 0) {
-        wpctl_reset(which);
-        return;
-    }
-    if (which == 0) {
-        if (muted) {
-            /* TRANSLATORS: status bar: keep short. */
-            snprintf(cached_audio, sizeof cached_audio, _("Vol: MUTE(%d%%)"), pct);
-            snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol muted"));
-        } else {
-            /* TRANSLATORS: status bar: keep short. */
-            snprintf(cached_audio, sizeof cached_audio, _("Vol: %d%%"), pct);
-            snprintf(fields.volume, sizeof fields.volume, _("Vol %d%%"), pct);
-        }
+    double v = 0;
+    if (sscanf(out, "Volume: %lf", &v) != 1) { wpctl_reset(which); return; }
+    int pct = (int)(v * 100.0 + 0.5), muted = strstr(out, "[MUTED]") != NULL;
+    if (!which) {
+        /* TRANSLATORS: status bar: keep short. */
+        snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
+        snprintf(fields.volume, sizeof fields.volume, muted ? _("Vol muted") : _("Vol %d%%"), pct);
     } else {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(fields.mic, sizeof fields.mic, muted ? _("Mic muted") : _("Mic %d%%"), pct);
@@ -214,8 +195,7 @@ static void wpctl_async_step(double now)
     if (wp_child.pid > 0) {
         struct pollfd fds[BASE_CHILD_POLL_MAX];
         size_t n = base_child_pollfds(&wp_child, fds, NULL);
-        int ready = poll(fds, n, 0);
-        int rc = base_child_step(&wp_child, fds, ready > 0 ? n : 0);
+        int rc = base_child_step(&wp_child, fds, poll(fds, n, 0) > 0 ? n : 0);
         if (!rc) return;
         /* If SIGKILL could not end an uninterruptible child in time, keep
          * polling only our PID. base_child_close must not wait in a draw. */
@@ -230,15 +210,13 @@ static void wpctl_async_step(double now)
         if (wp_stale) return;
         if (ok) wpctl_apply(wp_which, wp_buf);
         else wpctl_reset(wp_which);
-        if (wp_which == 0 && want_fields && access("/run/user/0/pipewire-0", F_OK) == 0 &&
+        if (!wp_which && want_fields && access("/run/user/0/pipewire-0", F_OK) == 0 &&
             access("/usr/bin/wpctl", X_OK) == 0 && wpctl_async_start(1) < 0)
             wpctl_reset(1);
         return;
     }
     if (access("/run/user/0/pipewire-0", F_OK) != 0) {
-        /* TRANSLATORS: status bar: keep short. */
-        snprintf(cached_audio, sizeof cached_audio, "%s", _("Vol: --"));
-        snprintf(fields.volume, sizeof fields.volume, "%s", _("Vol --"));
+        wpctl_reset(0);
         fields.mic[0] = '\0';
         last_audio_poll = now;
         audio_dirty = 0;
@@ -259,32 +237,27 @@ static void update_memory(void)
 {
     FILE *in = fopen("/proc/meminfo", "re");
     char line[128];
-    long long total = -1, avail = -1, swap = -1, swap_free = -1, v;
-    while (in && fgets(line, sizeof line, in)) {
-        if (sscanf(line, "MemTotal: %lld", &v) == 1) {
-            total = v;
-        } else if (sscanf(line, "MemAvailable: %lld", &v) == 1) {
-            avail = v;
-        } else if (sscanf(line, "SwapTotal: %lld", &v) == 1) {
-            swap = v;
-        } else if (sscanf(line, "SwapFree: %lld", &v) == 1) {
-            swap_free = v;
-        }
-    }
-    if (in) {
-        fclose(in);
-    }
+    long long vals[4] = { -1, -1, -1, -1 }, v;
+    static const char *const fmts[4] = {
+        "MemTotal: %lld", "MemAvailable: %lld", "SwapTotal: %lld", "SwapFree: %lld"
+    };
+    while (in && fgets(line, sizeof line, in))
+        for (int i = 0; i < 4; i++)
+            if (sscanf(line, fmts[i], &v) == 1) { vals[i] = v; break; }
+    if (in) fclose(in);
     const double gib = 1024.0 * 1024.0; /* the file is in KiB */
-    if (total > 0 && avail >= 0) {
+    if (vals[0] > 0 && vals[1] >= 0) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.memory, sizeof fields.memory, _("RAM %.1f/%.1fG"), (total - avail) / gib, total / gib);
+        snprintf(fields.memory, sizeof fields.memory, _("RAM %.1f/%.1fG"),
+                 (vals[0] - vals[1]) / gib, vals[0] / gib);
     } else {
         snprintf(fields.memory, sizeof fields.memory, "%s", _("RAM --"));
     }
-    if (swap > 0 && swap_free >= 0) {
+    if (vals[2] > 0 && vals[3] >= 0) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1f/%.1fG"), (swap - swap_free) / gib, swap / gib);
-    } else if (swap == 0) {
+        snprintf(fields.swap, sizeof fields.swap, _("Swap %.1f/%.1fG"),
+                 (vals[2] - vals[3]) / gib, vals[2] / gib);
+    } else if (vals[2] == 0) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(fields.swap, sizeof fields.swap, "%s", _("Swap none"));
     }
@@ -306,8 +279,7 @@ static double cpu_temp_probed_at;
 static int read_millidegrees(const char *dir, const char *attr, long long *out)
 {
     long long mdeg;
-    int ok = base_read_attr_ll(dir, NULL, attr, &mdeg) == 0;
-    if (!ok || mdeg <= -300000 || mdeg >= 1000000) return -1;
+    if (base_read_attr_ll(dir, NULL, attr, &mdeg) != 0 || mdeg <= -300000 || mdeg >= 1000000) return -1;
     *out = mdeg;
     return 0;
 }
@@ -317,10 +289,10 @@ static long sysfs_index(const char *name, const char *prefix, const char *suffix
 {
     size_t len = strlen(prefix);
     char *end = NULL;
-    if (strncmp(name, prefix, len) != 0 || name[len] < '0' || name[len] > '9') return -1;
+    if (strncmp(name, prefix, len) || name[len] < '0' || name[len] > '9') return -1;
     errno = 0;
     long n = strtol(name + len, &end, 10);
-    return errno || strcmp(end, suffix) != 0 ? -1 : n;
+    return errno || strcmp(end, suffix) ? -1 : n;
 }
 
 /* The CPU package temperature has no vendor-neutral marker in the kernel ABI:
@@ -336,14 +308,6 @@ static long sysfs_index(const char *name, const char *prefix, const char *suffix
  * Chip names are not matched. Without such a label, a thermal zone whose type
  * contains "cpu" (device-tree CPU zones: cpu-thermal, cpu0-thermal) is used.
  * hwmon devices, channels and zones go in numeric order. */
-static int cpu_temp_label_rank(const char *label)
-{
-    if (strncmp(label, "Package id ", 11) == 0) return 3;
-    if (strcmp(label, "Tdie") == 0) return 2;
-    if (strcmp(label, "Tctl") == 0) return 1;
-    return 0;
-}
-
 static void cpu_temp_probe(void)
 {
     long best_rank = 0, best_dev = -1, best_chan = -1, best_zone = -1;
@@ -352,22 +316,21 @@ static void cpu_temp_probe(void)
     struct dirent *e, *f;
     cpu_temp_dir[0] = '\0';
     DIR *hwmon = opendir(HWMON_CLASS_DIR);
-    while (hwmon && (e = readdir(hwmon)) != NULL) {
+    while (hwmon && (e = readdir(hwmon))) {
         long dev = sysfs_index(e->d_name, "hwmon", "");
         int n = snprintf(dir, sizeof dir, "%s/%s", HWMON_CLASS_DIR, e->d_name);
         if (dev < 0 || n <= 0 || (size_t)n >= sizeof dir) continue;
         DIR *chip = opendir(dir);
-        while (chip && (f = readdir(chip)) != NULL) {
+        while (chip && (f = readdir(chip))) {
             long chan = sysfs_index(f->d_name, "temp", "_label");
             if (chan < 0 || base_read_attr(dir, NULL, f->d_name, text, sizeof text) != 0) continue;
-            long rank = cpu_temp_label_rank(text);
-            if (rank == 0 || rank < best_rank ||
+            long rank = !strncmp(text, "Package id ", 11) ? 3 : !strcmp(text, "Tdie") ? 2 :
+                        !strcmp(text, "Tctl") ? 1 : 0;
+            if (!rank || rank < best_rank ||
                 (rank == best_rank && (dev > best_dev || (dev == best_dev && chan > best_chan)))) continue;
             int m = snprintf(attr, sizeof attr, "temp%ld_input", chan);
             if (m <= 0 || (size_t)m >= sizeof attr || read_millidegrees(dir, attr, &mdeg) != 0) continue;
-            best_rank = rank;
-            best_dev = dev;
-            best_chan = chan;
+            best_rank = rank; best_dev = dev; best_chan = chan;
             memcpy(cpu_temp_dir, dir, (size_t)n + 1);
             memcpy(cpu_temp_attr, attr, (size_t)m + 1);
         }
@@ -376,13 +339,12 @@ static void cpu_temp_probe(void)
     if (hwmon) closedir(hwmon);
     if (cpu_temp_dir[0]) return;
     DIR *thermal = opendir(THERMAL_CLASS_DIR);
-    while (thermal && (e = readdir(thermal)) != NULL) {
+    while (thermal && (e = readdir(thermal))) {
         long zone = sysfs_index(e->d_name, "thermal_zone", "");
         if (zone < 0 || (best_zone >= 0 && zone > best_zone)) continue;
         int n = snprintf(dir, sizeof dir, "%s/%s", THERMAL_CLASS_DIR, e->d_name);
-        if (n <= 0 || (size_t)n >= sizeof dir ||
-            base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
-            strstr(text, "cpu") == NULL || read_millidegrees(dir, "temp", &mdeg) != 0) continue;
+        if (n <= 0 || (size_t)n >= sizeof dir || base_read_attr(dir, NULL, "type", text, sizeof text) != 0 ||
+            !strstr(text, "cpu") || read_millidegrees(dir, "temp", &mdeg) != 0) continue;
         best_zone = zone;
         memcpy(cpu_temp_dir, dir, (size_t)n + 1);
         snprintf(cpu_temp_attr, sizeof cpu_temp_attr, "%s", "temp");
@@ -399,9 +361,7 @@ static void update_cpu(double now)
     if (in && fscanf(in, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
                      &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8) {
         unsigned long long idle = v[3] + v[4], total = 0;
-        for (int i = 0; i < 8; i++) {
-            total += v[i];
-        }
+        for (int i = 0; i < 8; i++) total += v[i];
         if (last_total && total > last_total) {
             double busy = 1.0 - (double)(idle - last_idle) / (double)(total - last_total);
             /* TRANSLATORS: status bar: keep short. */
@@ -412,9 +372,7 @@ static void update_cpu(double now)
         last_total = total;
         last_idle = idle;
     }
-    if (in) {
-        fclose(in);
-    }
+    if (in) fclose(in);
     /* Found once; while nothing is found (a driver not loaded yet), probed
      * again at most every 60 s, not on every poll. */
     if (!cpu_temp_dir[0] && (!cpu_temp_probed || now - cpu_temp_probed_at >= 60.0)) {
@@ -443,15 +401,10 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
     (void)user_data;
     bt_in_flight = 0;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
-    if (!bt_wanted) {
-        if (reply) g_variant_unref(reply);
-        return;
-    }
+    if (!bt_wanted) { if (reply) g_variant_unref(reply); return; }
     if (!reply) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT off"));
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", _("starting"));
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: off"));
+        set_bt(_("BT off"), _("starting"), _("BT: off"));
         return;
     }
     int has_adapter = 0, powered = 0, nconnected = 0, dev_pct = -1;
@@ -473,14 +426,13 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
             gboolean conn = FALSE;
             if (g_variant_lookup(dev, "Connected", "b", &conn) && conn) {
                 const gchar *alias = NULL;
-                if (nconnected == 0 && (g_variant_lookup(dev, "Alias", "&s", &alias) ||
-                                        g_variant_lookup(dev, "Name", "&s", &alias)) && alias) {
+                if (!nconnected && (g_variant_lookup(dev, "Alias", "&s", &alias) ||
+                                    g_variant_lookup(dev, "Name", "&s", &alias)) && alias)
                     snprintf(dev_name, sizeof dev_name, "%s", alias);
-                }
                 GVariant *bat = g_variant_lookup_value(ifaces, "org.bluez.Battery1", G_VARIANT_TYPE_VARDICT);
                 if (bat) {
                     guchar pct = 0;
-                    if (nconnected == 0 && g_variant_lookup(bat, "Percentage", "y", &pct)) dev_pct = pct;
+                    if (!nconnected && g_variant_lookup(bat, "Percentage", "y", &pct)) dev_pct = pct;
                     g_variant_unref(bat);
                 }
                 nconnected++;
@@ -493,15 +445,10 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
     g_variant_unref(reply);
     if (!has_adapter || !powered) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT off"));
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s",
-                 has_adapter ? _("unpowered") : _("no adapter"));
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: off"));
-    } else if (nconnected == 0) {
+        set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
+    } else if (!nconnected) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", _("idle"));
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: on"));
+        set_bt(_("BT on"), _("idle"), _("BT: on"));
     } else {
         if (dev_pct >= 0 && nconnected == 1) {
             /* TRANSLATORS: status bar: keep short. */
@@ -514,10 +461,9 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
             snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
         }
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s",
-                 dev_name[0] ? dev_name : _("connected"));
-        snprintf(cached_bt, sizeof cached_bt, _("BT: %s"),
-                 dev_name[0] ? dev_name : _("connected"));
+        const char *shown = dev_name[0] ? dev_name : _("connected");
+        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", shown);
+        snprintf(cached_bt, sizeof cached_bt, _("BT: %s"), shown);
     }
 }
 #else
@@ -534,35 +480,19 @@ static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_d
 static int bt_sysfs_state(int *has_adapter_out)
 {
     DIR *d = opendir("/sys/class/bluetooth");
-    if (!d) {
-        if (errno == ENOENT) {
-            *has_adapter_out = 0;
-            return 0;
-        }
-        return -1;
-    }
+    if (!d) { if (errno == ENOENT) { *has_adapter_out = 0; return 0; } return -1; }
     int has_adapter = 0, any_up = 0, known = 0;
     int hci_fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI);
     struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (strncmp(e->d_name, "hci", 3) != 0) continue;
-        char *end = NULL;
-        errno = 0;
-        unsigned long id = strtoul(e->d_name + 3, &end, 10);
-        if (errno || end == e->d_name + 3 || *end != '\0' || id > 0xFFFFu) continue;
+    while ((e = readdir(d))) {
+        long id = sysfs_index(e->d_name, "hci", "");
+        if (id < 0 || id > 0xFFFFL) continue;
         has_adapter = 1;
         if (hci_fd >= 0) {
             /* The kernel's HCIGETDEVINFO ioctl (the BlueZ HCI socket): its struct
              * hci_dev_info is 92 bytes, dev_id, name, bdaddr, then flags (bit 0 =
              * HCI_UP). The buffer below is larger, so the kernel's copy fits. */
-            struct {
-                uint16_t dev_id;
-                char name[8];
-                uint8_t bdaddr[6];
-                uint32_t flags;
-                uint8_t pad[96];
-            } di;
-            memset(&di, 0, sizeof di);
+            struct { uint16_t dev_id; char name[8]; uint8_t bdaddr[6]; uint32_t flags; uint8_t pad[96]; } di = { 0 };
             di.dev_id = (uint16_t)id;
             if (ioctl(hci_fd, _IOR('H', 211, int), &di) == 0) {
                 known = 1;
@@ -575,30 +505,26 @@ static int bt_sysfs_state(int *has_adapter_out)
         snprintf(rfdir, sizeof rfdir, "/sys/class/bluetooth/%.240s", e->d_name);
         DIR *ad = opendir(rfdir);
         struct dirent *ae;
-        while (ad && (ae = readdir(ad)) != NULL) {
-            if (strncmp(ae->d_name, "rfkill", 6) != 0) continue;
+        while (ad && (ae = readdir(ad))) {
+            if (strncmp(ae->d_name, "rfkill", 6)) continue;
             char sbuf[16], hbuf[16];
             if (base_read_attr(rfdir, ae->d_name, "soft", sbuf, sizeof sbuf) == 0 &&
                 base_read_attr(rfdir, ae->d_name, "hard", hbuf, sizeof hbuf) == 0 &&
-                (strcmp(sbuf, "1") == 0 || strcmp(hbuf, "1") == 0)) {
+                (!strcmp(sbuf, "1") || !strcmp(hbuf, "1")))
                 known = 1; /* definitely off when rfkill-blocked */
-            }
         }
         if (ad) closedir(ad);
     }
     if (hci_fd >= 0) close(hci_fd);
     closedir(d);
     *has_adapter_out = has_adapter;
-    if (!has_adapter) return 0;
-    if (any_up) return 1;
-    return known ? 0 : -1;
+    return !has_adapter ? 0 : any_up ? 1 : known ? 0 : -1;
 }
 #endif
 
 static void update_bluetooth(double now)
 {
-    int enabled = rc_has("service_bluetooth");
-    if (!enabled || access("/usr/lib/bluetooth/bluetoothd", X_OK) != 0) {
+    if (!rc_has("service_bluetooth") || access("/usr/lib/bluetooth/bluetoothd", X_OK) != 0) {
 #ifdef CONFIG_NETWORKMANAGER
         bt_wanted = 0;
 #endif
@@ -607,22 +533,14 @@ static void update_bluetooth(double now)
         return;
     }
 #ifdef CONFIG_NETWORKMANAGER
-    while (g_main_context_pending(NULL)) {
-        g_main_context_iteration(NULL, FALSE);
-    }
-    if (bt_in_flight || (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0)) {
-        return;
-    }
+    drain_glib();
+    if (bt_in_flight || (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0)) return;
     last_bt_poll = now;
     bt_wanted = 1;
-    if (!bt_bus) {
-        bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-    }
+    if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
     if (!bt_bus) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT off"));
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", _("starting"));
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: off"));
+        set_bt(_("BT off"), _("starting"), _("BT: off"));
         return;
     }
     bt_in_flight = 1;
@@ -630,32 +548,20 @@ static void update_bluetooth(double now)
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL,
         G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NONE, 150, NULL,
         bt_objects_ready, NULL);
-    while (g_main_context_pending(NULL)) {
-        g_main_context_iteration(NULL, FALSE);
-    }
+    drain_glib();
 #else
-    if (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0) {
-        return;
-    }
+    if (last_bt_poll >= 0.0 && now - last_bt_poll < 5.0) return;
     last_bt_poll = now;
-    int has_adapter = 0;
-    int st = bt_sysfs_state(&has_adapter);
+    int has_adapter = 0, st = bt_sysfs_state(&has_adapter);
     if (st == 1) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", _("enabled")); /* no BlueZ: devices unknown */
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: on"));
+        set_bt(_("BT on"), _("enabled"), _("BT: on")); /* no BlueZ: devices unknown */
     } else if (st == 0) {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT off"));
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s",
-                 has_adapter ? _("unpowered") : _("no adapter"));
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: off"));
+        set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
     } else {
         /* TRANSLATORS: status bar: keep short. */
-        snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT --"));
-        fields.bt_device[0] = '\0';
-        snprintf(cached_bt, sizeof cached_bt, "%s", _("BT: --"));
+        set_bt(_("BT --"), "", _("BT: --"));
     }
 #endif
 }
@@ -664,58 +570,43 @@ static void poll_status(void)
 {
     double now = uptime();
     const char *lang = base_language();
-    if (strcmp(lang, last_lang) != 0) {
+    if (strcmp(lang, last_lang)) {
         snprintf(last_lang, sizeof last_lang, "%s", lang);
-        last_poll = -10.0;
-        last_bat_poll = -10.0;
-        last_audio_poll = -10.0;
-        last_bt_poll = -10.0;
+        last_poll = last_bat_poll = last_audio_poll = last_bt_poll = -10.0;
         audio_dirty = 1;
     }
     /* Always drain completed async wpctl/D-Bus replies without blocking. */
     wpctl_async_step(now);
 #ifdef CONFIG_NETWORKMANAGER
-    if (bt_in_flight) {
-        while (g_main_context_pending(NULL)) {
-            g_main_context_iteration(NULL, FALSE);
-        }
-    }
+    if (bt_in_flight) drain_glib();
 #endif
-    if (now - last_poll >= 2.0) {
-        last_poll = now;
-        update_network();
-        update_bluetooth(now);
-        if (last_bat_poll < 0.0 || now - last_bat_poll >= 10.0) {
-            last_bat_poll = now;
-            update_battery();
-        }
-        if (want_fields) {
-            update_memory();
-            update_cpu(now);
-        }
+    if (now - last_poll < 2.0) return;
+    last_poll = now;
+    update_network();
+    update_bluetooth(now);
+    if (last_bat_poll < 0.0 || now - last_bat_poll >= 10.0) {
+        last_bat_poll = now;
+        update_battery();
+    }
+    if (want_fields) {
+        update_memory();
+        update_cpu(now);
     }
 }
 
 int base_audio_key(int action_key, char *toast, size_t size)
 {
-    if (access("/run/user/0/pipewire-0", F_OK) != 0) {
-        return -1;
-    }
+    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
     int which = action_key == K_MIC_MUTE;
     char *node = (char *)wp_nodes[which];
     char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL, NULL, NULL };
     switch (action_key) {
     case K_VOL_UP:
         (void)wpctl_run(NULL, (char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
-        argv[1] = "set-volume";
-        argv[2] = "-l";
-        argv[3] = "1.0";
-        argv[4] = node;
-        argv[5] = "5%+";
+        argv[1] = "set-volume"; argv[2] = "-l"; argv[3] = "1.0"; argv[4] = node; argv[5] = "5%+";
         break;
     case K_VOL_DOWN:
-        argv[1] = "set-volume";
-        argv[3] = "5%-";
+        argv[1] = "set-volume"; argv[3] = "5%-";
         break;
     case K_VOL_MUTE:
     case K_MIC_MUTE:
@@ -732,10 +623,8 @@ int base_audio_key(int action_key, char *toast, size_t size)
     wp_stale = wp_child.pid > 0;
     audio_dirty = 1;
     last_audio_poll = uptime();
-    if (toast && size) {
-        snprintf(toast, size, " [%s] ",
-                 action_key == K_MIC_MUTE && fields.mic[0] ? fields.mic : cached_audio);
-    }
+    if (toast && size)
+        snprintf(toast, size, " [%s] ", action_key == K_MIC_MUTE && fields.mic[0] ? fields.mic : cached_audio);
     return rc < 0 ? -1 : 0;
 }
 
@@ -746,19 +635,15 @@ static struct tm *local_now(struct tm *buf)
 {
     static int tz_init;
     static double tz_checked = -10.0;
-    static dev_t tz_dev;
-    static ino_t tz_ino;
-    static struct timespec tz_mtim;
+    static struct stat tz_st;
     double now = uptime();
     if (!tz_init || now - tz_checked >= 2.0) {
         tz_checked = now;
         struct stat st;
         if (stat("/etc/localtime", &st) == 0) {
-            if (!tz_init || st.st_dev != tz_dev || st.st_ino != tz_ino ||
-                st.st_mtim.tv_sec != tz_mtim.tv_sec || st.st_mtim.tv_nsec != tz_mtim.tv_nsec) {
-                tz_dev = st.st_dev;
-                tz_ino = st.st_ino;
-                tz_mtim = st.st_mtim;
+            if (!tz_init || st.st_dev != tz_st.st_dev || st.st_ino != tz_st.st_ino ||
+                st.st_mtim.tv_sec != tz_st.st_mtim.tv_sec || st.st_mtim.tv_nsec != tz_st.st_mtim.tv_nsec) {
+                tz_st = st;
                 tz_init = 1;
                 tzset();
             }
@@ -774,18 +659,11 @@ static struct tm *local_now(struct tm *buf)
 void base_status(const char *ime_tag, char *out, size_t size)
 {
     poll_status();
-    struct tm tm_buf;
-    struct tm *tm = local_now(&tm_buf);
-    char clk[32] = "--:--";
-    if (tm != NULL) {
-        strftime(clk, sizeof clk, "%Y-%m-%d %H:%M", tm);
-    }
-
-    char bt_part[80] = "";
-    if (cached_bt[0] != '\0') {
-        snprintf(bt_part, sizeof bt_part, "  |  %s", cached_bt);
-    }
-    if (ime_tag != NULL && ime_tag[0] != '\0') {
+    struct tm tm_buf, *tm = local_now(&tm_buf);
+    char clk[32] = "--:--", bt_part[80] = "";
+    if (tm) strftime(clk, sizeof clk, "%Y-%m-%d %H:%M", tm);
+    if (cached_bt[0]) snprintf(bt_part, sizeof bt_part, "  |  %s", cached_bt);
+    if (ime_tag && ime_tag[0]) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(out, size, "%s: [%s]  |  %s%s  |  %s  |  %s  |  %s",
                  _("IME"), ime_tag, cached_audio, bt_part, cached_network, cached_bat, clk);
@@ -803,9 +681,8 @@ void base_status_fields(struct status_fields *out)
         audio_dirty = 1;
     }
     poll_status();
-    struct tm tm_buf;
-    struct tm *tm = local_now(&tm_buf);
-    if (tm != NULL) {
+    struct tm tm_buf, *tm = local_now(&tm_buf);
+    if (tm) {
         strftime(fields.time, sizeof fields.time, "%H:%M", tm);
         strftime(fields.date, sizeof fields.date, "%a %Y-%m-%d", tm);
     }

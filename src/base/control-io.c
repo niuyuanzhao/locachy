@@ -31,15 +31,13 @@ int control_fd(void)
 {
     if (ctl == -2) {
         const char *s = getenv("LOCACHY_CONTROL");
-        ctl = s != NULL ? atoi(s) : -1;
+        ctl = s ? atoi(s) : -1;
         /* Keep it from children this program may start (a shell in term, the
          * shared display's compositor and its clients): the descriptor, and
          * the name, as a child would find another descriptor at that number
          * (its own Wayland connection) and break it with a control message. */
         unsetenv("LOCACHY_CONTROL");
-        if (ctl >= 0) {
-            fcntl(ctl, F_SETFD, FD_CLOEXEC);
-        }
+        if (ctl >= 0) fcntl(ctl, F_SETFD, FD_CLOEXEC);
     }
     return ctl;
 }
@@ -75,13 +73,19 @@ static int packet_size(const struct iovec *iov, size_t n, const struct base_pack
     return -1;
 }
 
+static int deadline_left(const struct base_deadline *d)
+{
+    int left = base_deadline_left_ms(d);
+    if (d && left <= 0) { if (!left) errno = ETIMEDOUT; return -1; }
+    return left;
+}
+
 static int unix_wait(int fd, short events, const struct base_deadline *d)
 {
     struct pollfd p = { .fd = fd, .events = events };
     for (;;) {
-        int left = base_deadline_left_ms(d);
+        int left = deadline_left(d);
         if (d && left < 0) return -1;
-        if (d && !left) { errno = ETIMEDOUT; return -1; }
         int n = poll(&p, 1, left);
         if (n > 0) return 0;
         if (n < 0 && errno != EINTR) return -1;
@@ -90,18 +94,13 @@ static int unix_wait(int fd, short events, const struct base_deadline *d)
 
 static ssize_t packet_io(int fd, struct msghdr *m, const struct base_packet_spec *s, int sending)
 {
-    int flags = 0;
-    if (s->deadline || (s->flags & BP_NONBLOCK)) flags |= MSG_DONTWAIT;
+    int flags = s->deadline || (s->flags & BP_NONBLOCK) ? MSG_DONTWAIT : 0;
     for (;;) {
         ssize_t n = sending ? sendmsg(fd, m, flags | MSG_NOSIGNAL)
                             : recvmsg(fd, m, flags | MSG_CMSG_CLOEXEC);
         if (n >= 0) return n;
         if (errno == EINTR) {
-            if (s->deadline && !(s->flags & BP_NONBLOCK)) {
-                int left = base_deadline_left_ms(s->deadline);
-                if (left < 0) return -1;
-                if (!left) { errno = ETIMEDOUT; return -1; }
-            }
+            if (s->deadline && !(s->flags & BP_NONBLOCK) && deadline_left(s->deadline) < 0) return -1;
             continue;
         }
         if (errno != EAGAIN || !s->deadline || (s->flags & BP_NONBLOCK)) return -1;
@@ -149,8 +148,7 @@ ssize_t base_packet_recvv(int fd, const struct iovec *iov, size_t niov, int *fds
     if (r) *r = (struct base_packet_result){ 0 };
     if (packet_size(iov, niov, s, &cap) < 0) return -1;
     if ((s->max_fds && !fds) || ((s->max_fds || (s->flags & BP_CREDENTIALS)) && !r)) {
-        errno = EINVAL;
-        return -1;
+        errno = EINVAL; return -1;
     }
     union packet_control space;
     struct msghdr m = { .msg_iov = (struct iovec *)iov, .msg_iovlen = niov,
@@ -256,9 +254,7 @@ int control_recv(int sock, char *msg, size_t size, int *fds, int *nfds)
     size_t count, cap = size < CONTROL_MAX ? size : CONTROL_MAX;
     ssize_t n = base_packet_recv(sock, msg, cap - 1, fds, CONTROL_MAX_FDS, &count, 0);
     if (n < 0) return -1;
-    if (!n) {
-        while (count) close(fds[--count]);
-    }
+    if (!n) while (count) close(fds[--count]);
     *nfds = (int)count;
     msg[n] = '\0';
     return (int)n;
@@ -306,8 +302,8 @@ int base_unix_connect(const char *path, int type, const struct base_deadline *d)
         }
         /* Unix sockets report EAGAIN (not EINPROGRESS) for a full backlog. */
         if (error != EAGAIN || !d) break;
-        int left = base_deadline_left_ms(d);
-        if (left <= 0) { error = left < 0 ? errno : ETIMEDOUT; break; }
+        int left = deadline_left(d);
+        if (left < 0) { error = errno; break; }
         if (poll(NULL, 0, left < 10 ? left : 10) < 0 && errno != EINTR) { error = errno; break; }
         error = 0;
     }
@@ -363,8 +359,7 @@ int base_unix_peer(int fd, const struct base_unix_policy *p, struct base_unix_pe
     if (!out) { errno = EINVAL; return -1; }
     *out = (struct base_unix_peer){ .pidfd = -1 };
     if (p && ((p->nuids && !p->uids) || (p->flags & ~BASE_UNIX_ALLOW_NO_PIDFD))) {
-        errno = EINVAL;
-        return -1;
+        errno = EINVAL; return -1;
     }
     struct ucred u;
     socklen_t len = sizeof u;
@@ -382,18 +377,14 @@ int base_unix_peer(int fd, const struct base_unix_policy *p, struct base_unix_pe
         if (!p || !(p->flags & BASE_UNIX_ALLOW_NO_PIDFD) ||
             (errno != ENOPROTOOPT && errno != EOPNOTSUPP)) return -1;
     } else if (len != sizeof out->pidfd || fcntl(out->pidfd, F_SETFD, FD_CLOEXEC) < 0) {
-        int error = len != sizeof out->pidfd ? EPROTO : errno;
-        if (out->pidfd >= 0) close(out->pidfd);
-        out->pidfd = -1;
-        errno = error;
-        return -1;
+        if (len != sizeof out->pidfd) errno = EPROTO;
+        goto fail;
     }
-    char path[PATH_MAX];
+    char path[PATH_MAX], groups[4096];
     int n = snprintf(path, sizeof path, "%s/%ld", p && p->proc_root ? p->proc_root : "/proc", (long)u.pid);
     if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; goto fail; }
     int dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dir < 0) goto fail;
-    char groups[4096];
     int rc = peer_attr(dir, "cgroup", groups, sizeof groups);
     if (!rc) rc = peer_attr(dir, "comm", out->comm, sizeof out->comm);
     int error = errno;
@@ -499,23 +490,6 @@ int base_open_request(const char *path, const char *with, const char *target,
     return -2;
 }
 
-static void tty_power_action(const char *cmd, const char *name, int sig)
-{
-    if (tty_backend_close) tty_backend_close();
-    if (geteuid() != 0) {
-        execl(cmd, name, (char *)NULL);
-        fprintf(stderr, "%s: exec %s: %s\n", name, cmd, strerror(errno));
-        _exit(127);
-    }
-    fprintf(stderr, "%s: requested (if a system job is running, init waits for it to finish).\n", name);
-    fflush(stderr);
-    if (kill(1, sig) < 0) {
-        fprintf(stderr, "%s: signal init: %s\n", name, strerror(errno));
-        _exit(1);
-    }
-    _exit(0);
-}
-
 /* Whether a restart or power-off request can reach process 1 or a terminal session
  * (over SSH, the session's own sudo runs the helper). */
 int base_power_ready(void)
@@ -528,12 +502,23 @@ int base_power_ready(void)
 static void power_action(const char *verb, const char *cmd, int sig)
 {
     const char *const msg[] = { verb, NULL };
-
     if (control_fd() >= 0) {
         if (control_send_fields(ctl, msg) == 0) pause();
         else fprintf(stderr, "%s: cannot reach process 1: %s\n", verb, strerror(errno));
     } else if (tty_backend_active && tty_backend_active()) {
-        tty_power_action(cmd, verb, sig);
+        if (tty_backend_close) tty_backend_close();
+        if (geteuid() != 0) {
+            execl(cmd, verb, (char *)NULL);
+            fprintf(stderr, "%s: exec %s: %s\n", verb, cmd, strerror(errno));
+            _exit(127);
+        }
+        fprintf(stderr, "%s: requested (if a system job is running, init waits for it to finish).\n", verb);
+        fflush(stderr);
+        if (kill(1, sig) < 0) {
+            fprintf(stderr, "%s: signal init: %s\n", verb, strerror(errno));
+            _exit(1);
+        }
+        _exit(0);
     }
 }
 
@@ -554,18 +539,11 @@ int base_unix_listen(const char *path, int type, mode_t mode)
     unlink(path);
     int fd = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    if (chmod(path, mode) < 0 || listen(fd, 16) < 0) {
-        int saved = errno;
-        close(fd);
-        unlink(path);
-        errno = saved;
-        return -1;
-    }
-    return fd;
+    int bound = bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0;
+    if (bound && chmod(path, mode) == 0 && listen(fd, 16) == 0) return fd;
+    int saved = errno;
+    close(fd);
+    if (bound) unlink(path);
+    errno = saved;
+    return -1;
 }

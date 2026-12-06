@@ -78,6 +78,9 @@ struct app {
     char error[240];
     char target[BASE_NATIVE_TARGET_MAX]; /* to open when it has started (apps_open_mode) */
     double deadline;
+    /* Asynchronous window-control raise/show request to labwc-control (-1: none). */
+    int show_fd;
+    double show_deadline;
     /* A native window (apps_window_open): its program, which is the launcher
      * itself, its readiness and request pipes (-1 when closed). It has no
      * configuration file; it is forgotten once nothing of it runs. */
@@ -143,6 +146,7 @@ struct session_owner {
     int holding; /* a live link (base_session_hold): process 1 does not freeze it */
     pid_t pid;
     unsigned long long epoch;
+    double revoke_deadline; /* uptime() s: non-blocking kill/close if owner did not reply */
     char cgroup[192];
 };
 static struct session_owner owners[MAX_OWNERS];
@@ -151,10 +155,12 @@ static struct session_owner owners[MAX_OWNERS];
 static int caps_owner = -1;
 static int sessions_locked;
 
+/* Returns 1 if confirmed frozen, 0 if confirmed unfrozen, -1 if unreadable
+ * (fail-closed: !owner_frozen(o) requires 0; owner_frozen(o) > 0 requires 1). */
 static int owner_frozen(const struct session_owner *o)
 {
     struct cgroup_events state;
-    return cgroup_events_at(o->directory, NULL, &state) < 0 || state.frozen != 0;
+    return cgroup_events_at(o->directory, NULL, &state) < 0 ? -1 : state.frozen != 0;
 }
 
 static void owner_policy(struct session_owner *o)
@@ -272,7 +278,7 @@ static void owner_read(int i)
     } else if (value != 0 && value != 1) {
         return;
     } else if (epoch == o->epoch) {
-        if (!strcmp(verb, "cancelled")) { o->cancelled = 1; o->revoking = 0; ok = 1; }
+        if (!strcmp(verb, "cancelled")) { o->cancelled = 1; o->revoking = 0; o->revoke_deadline = 0; ok = 1; }
         else if (!strcmp(verb, "inhibit") && (!value || (o->allowed && o->cancelled))) { o->inhibited = value; ok = 1; }
         else if (!strcmp(verb, "display") && (value || (o->allowed && o->cancelled))) ok = 1;
     }
@@ -280,49 +286,54 @@ static void owner_read(int i)
     (void)send(o->fd, text, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
+/* Process 1 never blocks waiting on a session owner: revoke sends the updated
+ * policy non-blocking and arms a 250 ms deadline enforced by apps_sessions_tick
+ * on the main event loop. Already-queued replies are drained immediately. */
+static void apps_sessions_tick(void)
+{
+    double now = uptime();
+    for (int i = 0; i < MAX_OWNERS; i++) {
+        struct session_owner *o = &owners[i];
+        if (!o->used) continue;
+        if (o->pidfd >= 0) {
+            struct pollfd pf = { .fd = o->pidfd, .events = POLLIN };
+            if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
+                apps_session_close(i);
+                continue;
+            }
+        }
+        owner_read(i);
+        if (!o->used || !o->revoking) continue;
+        if (owner_frozen(o) > 0) {
+            /* Kernel freezer already stopped every thread; policy 0 is queued for thaw. */
+            o->revoking = 0;
+            o->revoke_deadline = 0;
+            continue;
+        }
+        if (o->revoke_deadline <= 0 || now < o->revoke_deadline) continue;
+        if (cgroup_write(o->directory, "cgroup.kill", "1") < 0 && errno != ENOENT)
+            say("apps: cannot kill revoked session in %s: %s", o->cgroup, strerror(errno));
+        apps_session_close(i);
+    }
+}
+
 void apps_sessions_revoke(const char *cgroup)
 {
-    int pending = 0;
+    double until = uptime() + .25;
     for (int i = 0; i < MAX_OWNERS; i++) {
         struct session_owner *o = &owners[i];
         if (!o->used || (cgroup && strcmp(cgroup, o->cgroup))) continue;
         o->inhibited = o->allowed = o->cancelled = 0;
-        o->revoking = 1;
         o->epoch++;
         owner_policy(o);
-        pending = 1;
-    }
-    if (!pending) return;
-    double until = uptime() + .25;
-    for (;;) {
-        struct pollfd p[MAX_OWNERS];
-        int idx[MAX_OWNERS];
-        int n = 0;
-        for (int i = 0; i < MAX_OWNERS; i++) {
-            if (owners[i].used && owners[i].revoking) {
-                p[n] = (struct pollfd){ .fd = owners[i].fd, .events = POLLIN };
-                idx[n++] = i;
-            }
+        if (owner_frozen(o) > 0) {
+            o->revoking = 0;
+            o->revoke_deadline = 0;
+            continue;
         }
-        if (n == 0) return;
-        double left_s = until - uptime();
-        if (left_s <= 0) break;
-        int ms = (int)(left_s * 1000.0) + 1;
-        if (ms > 250) ms = 250;
-        int r = poll(p, (nfds_t)n, ms);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        for (int k = 0; k < n; k++) {
-            if (p[k].revents) owner_read(idx[k]);
-        }
-    }
-    for (int i = 0; i < MAX_OWNERS; i++) {
-        struct session_owner *o = &owners[i];
-        if (o->used && o->revoking) {
-            if (cgroup_write(o->directory, "cgroup.kill", "1") < 0 && errno != ENOENT)
-                say("apps: cannot kill revoked session in %s: %s", o->cgroup, strerror(errno));
-            apps_session_close(i);
-        }
+        o->revoking = 1;
+        o->revoke_deadline = until;
+        owner_read(i);
     }
 }
 
@@ -331,7 +342,11 @@ void apps_sessions_locked(int locked)
     sessions_locked = locked;
     if (locked) apps_sessions_revoke(NULL);
     else for (int i = 0; i < MAX_OWNERS; i++) if (owners[i].used) {
-        owners[i].allowed = !owner_frozen(&owners[i]); owners[i].epoch++; owner_policy(&owners[i]);
+        owners[i].allowed = !owner_frozen(&owners[i]);
+        owners[i].revoking = 0;
+        owners[i].revoke_deadline = 0;
+        owners[i].epoch++;
+        owner_policy(&owners[i]);
     }
 }
 
@@ -352,15 +367,6 @@ int apps_sessions_poll(struct pollfd *p, int max)
         if (owners[i].pidfd >= 0 && n < max) p[n++] = (struct pollfd){ .fd = owners[i].pidfd, .events = POLLIN };
     }
     return n;
-}
-
-void apps_sessions_dispatch(const struct pollfd *p, int n)
-{
-    for (int i = 0; i < MAX_OWNERS; i++) if (owners[i].used) for (int k = 0; k < n; k++) {
-        if (!p[k].revents) continue;
-        if (p[k].fd == owners[i].pidfd) { apps_session_close(i); break; }
-        if (p[k].fd == owners[i].fd) { owner_read(i); break; }
-    }
 }
 
 int apps_sleep_inhibited(void)
@@ -424,25 +430,36 @@ static int watch_drain(int *fd, const char *dir)
     return changed != 0;
 }
 
+static void app_show_close(struct app *app)
+{
+    if (app->show_fd >= 0) close(app->show_fd);
+    app->show_fd = -1;
+    app->show_deadline = 0;
+}
+
 static void native_forget(struct app *app)
 {
     char cg[CG_PATH_MAX];
+    app_show_close(app);
     if (app->ready_fd >= 0) close(app->ready_fd);
     if (app->request_fd >= 0) close(app->request_fd);
     if (app->session_owner >= 0) apps_session_close(app->session_owner);
-    app->session_owner = -1;
-    app->ready_fd = app->request_fd = -1;
+    app->session_owner = app->ready_fd = app->request_fd = -1;
     rmdir(cg_path(cg, app->name, NULL)); /* empty now; a cgroup still in use stays */
+}
+
+static struct app *app_slot_init(const char *name, const struct base_native_program *native)
+{
+    struct app *app = &apps[count++];
+    *app = (struct app){ .native = native, .show_fd = -1, .ready_fd = -1, .request_fd = -1, .session_owner = -1 };
+    snprintf(app->name, sizeof app->name, "%s", name);
+    return app;
 }
 
 static int discover_preset(const char *name, const char *path, void *arg)
 {
     (void)path; (void)arg;
-    if (!lookup(name)) {
-        /* A slot a forgotten entry left: all of it new. */
-        apps[count] = (struct app){ .ready_fd = -1, .request_fd = -1, .session_owner = -1 };
-        snprintf(apps[count++].name, sizeof apps[0].name, "%s", name);
-    }
+    if (!lookup(name)) app_slot_init(name, NULL);
     return count == MAX_APPS;
 }
 
@@ -453,50 +470,37 @@ static int discover_preset(const char *name, const char *path, void *arg)
 static void discover(void)
 {
     if (watch_drain(&conf_watch_fd, APP_CONF)) conf_dirty = 1;
-    struct stat dir_st;
-    int has_dir = stat(APP_CONF, &dir_st) == 0 && S_ISDIR(dir_st.st_mode);
+    struct stat st;
+    int has_dir = stat(APP_CONF, &st) == 0 && S_ISDIR(st.st_mode);
     if (conf_watch_fd < 0) {
-        if (has_dir) {
-            watch_arm(&conf_watch_fd, APP_CONF);
-        }
-        /* Fallback when apps_init() was not called or inotify failed. */
-        if (!has_dir || !conf_stat_valid || dir_st.st_ino != conf_ino ||
-            dir_st.st_mtim.tv_sec != conf_mtime.tv_sec || dir_st.st_mtim.tv_nsec != conf_mtime.tv_nsec ||
-            dir_st.st_ctim.tv_sec != conf_ctime.tv_sec || dir_st.st_ctim.tv_nsec != conf_ctime.tv_nsec) {
+        if (has_dir) watch_arm(&conf_watch_fd, APP_CONF);
+        if (!has_dir || !conf_stat_valid || st.st_ino != conf_ino ||
+            st.st_mtim.tv_sec != conf_mtime.tv_sec || st.st_mtim.tv_nsec != conf_mtime.tv_nsec ||
+            st.st_ctim.tv_sec != conf_ctime.tv_sec || st.st_ctim.tv_nsec != conf_ctime.tv_nsec)
             conf_dirty = 1;
-        }
-    } else if (has_dir && (!conf_stat_valid || dir_st.st_ino != conf_ino)) {
+    } else if (has_dir && (!conf_stat_valid || st.st_ino != conf_ino)) {
         conf_dirty = 1;
         watch_arm(&conf_watch_fd, APP_CONF);
-    } else if (!has_dir && conf_stat_valid) {
-        conf_dirty = 1;
-    }
+    } else if (!has_dir && conf_stat_valid) conf_dirty = 1;
 
     for (int i = 0; i < count;) {
         struct app *app = &apps[i];
         if (!app->native && (conf_dirty || app->conf_missing)) {
             char path[256];
-            struct stat st;
+            struct stat pst;
             snprintf(path, sizeof path, "%s/%s.conf", APP_CONF, app->name);
-            app->conf_missing = stat(path, &st) != 0 || !S_ISREG(st.st_mode);
+            app->conf_missing = stat(path, &pst) != 0 || !S_ISREG(pst.st_mode);
         }
-        if (app->native ? app->error[0] || active(app) : !app->conf_missing || active(app)) {
-            i++;
-            continue;
-        }
+        if (app->native ? app->error[0] || active(app) : !app->conf_missing || active(app)) { i++; continue; }
         if (app->native) native_forget(app);
+        else app_show_close(app);
         *app = apps[--count];
     }
-    if (!conf_dirty) {
-        return;
-    }
-    if (has_dir) {
-        conf_ino = dir_st.st_ino;
-        conf_mtime = dir_st.st_mtim;
-        conf_ctime = dir_st.st_ctim;
-        conf_stat_valid = 1;
-    } else {
-        conf_stat_valid = 0;
+    if (!conf_dirty) return;
+    if ((conf_stat_valid = has_dir) != 0) {
+        conf_ino = st.st_ino;
+        conf_mtime = st.st_mtim;
+        conf_ctime = st.st_ctim;
     }
     conf_dirty = count < MAX_APPS && base_presets_each(APP_CONF, discover_preset, NULL) < 0;
     if (conf_dirty) say("init: cannot scan %s: %s", APP_CONF, strerror(errno));
@@ -739,33 +743,50 @@ struct app_request {
 
 static int app_step(struct app *app, enum app_event event, const struct app_request *req);
 
+static void show_window_tick(struct app *app, double now)
+{
+    if (app->show_fd < 0) return;
+    char reply[128];
+    ssize_t n = recv(app->show_fd, reply, sizeof reply - 1, MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+        if (now < app->show_deadline) return;
+        say("apps: %s: window control timed out", app->name);
+    } else if (n > 0) {
+        reply[n] = '\0';
+        if (strncmp(reply, "ok ", 3) != 0) say("apps: %s: window control: %s", app->name, reply);
+    }
+    app_show_close(app);
+}
+
 void apps_tick(void)
 {
     if (watch_drain(&conf_watch_fd, APP_CONF)) conf_dirty = 1;
     watch_drain(&run_watch_fd, APP_RUN);
-    for (int i = 0; i < count; i++) app_step(&apps[i], APP_TICK, NULL);
+    apps_sessions_tick();
+    double now = uptime();
+    for (int i = 0; i < count; i++) {
+        show_window_tick(&apps[i], now);
+        app_step(&apps[i], APP_TICK, NULL);
+    }
 }
 
 int apps_busy(void)
 {
-    for (int i = 0; i < count; i++) if (apps[i].phase || apps[i].job) return 1;
+    for (int i = 0; i < count; i++) if (apps[i].phase || apps[i].job || apps[i].show_fd >= 0) return 1;
+    for (int i = 0; i < MAX_OWNERS; i++) if (owners[i].used && owners[i].revoking) return 1;
     return 0;
 }
 
 int apps_poll_fds(struct pollfd *p, int max)
 {
     int n = 0;
-    if (conf_watch_fd >= 0 && n < max) {
-        p[n++] = (struct pollfd){ .fd = conf_watch_fd, .events = POLLIN };
-    }
-    if (run_watch_fd >= 0 && n < max) {
-        p[n++] = (struct pollfd){ .fd = run_watch_fd, .events = POLLIN };
-    }
+    if (conf_watch_fd >= 0 && n < max) p[n++] = (struct pollfd){ .fd = conf_watch_fd, .events = POLLIN };
+    if (run_watch_fd >= 0 && n < max) p[n++] = (struct pollfd){ .fd = run_watch_fd, .events = POLLIN };
     for (int i = 0; i < count && n < max; i++) {
-        if (apps[i].native && apps[i].ready_fd >= 0) {
-            p[n++] = (struct pollfd){ .fd = apps[i].ready_fd, .events = POLLIN };
-        }
+        if (apps[i].native && apps[i].ready_fd >= 0) p[n++] = (struct pollfd){ .fd = apps[i].ready_fd, .events = POLLIN };
+        if (apps[i].show_fd >= 0 && n < max) p[n++] = (struct pollfd){ .fd = apps[i].show_fd, .events = POLLIN };
     }
+    if (n < max) n += apps_sessions_poll(p + n, max - n);
     return n;
 }
 
@@ -778,31 +799,26 @@ int apps_wait_ms(void)
     int poll_fallback = 0;
     for (int i = 0; i < count; i++) {
         const struct app *app = &apps[i];
-        int busy = app->phase || app->job > 0;
-        if (!busy) {
-            continue; /* a stale deadline of an idle app must never shorten the wait */
-        }
-        if (app->deadline > 0 && (soonest < 0 || app->deadline < soonest)) {
-            soonest = app->deadline;
-        }
-        if (!app->native && run_watch_fd < 0 && visible_phase(app) == APP_STARTING) {
+        if (app->show_fd >= 0 && app->show_deadline > 0 && (soonest < 0 || app->show_deadline < soonest))
+            soonest = app->show_deadline;
+        if (!app->phase && app->job <= 0) continue; /* stale idle deadline never shortens wait */
+        if (app->deadline > 0 && (soonest < 0 || app->deadline < soonest)) soonest = app->deadline;
+        if ((!app->native && run_watch_fd < 0 && visible_phase(app) == APP_STARTING) ||
+            (visible_phase(app) == APP_STOPPING && app->job == 0 && app->launcher == 0))
             poll_fallback = 1;
-        }
-        if (visible_phase(app) == APP_STOPPING && app->job == 0 && app->launcher == 0) {
-            poll_fallback = 1;
-        }
+    }
+    for (int i = 0; i < MAX_OWNERS; i++) {
+        if (owners[i].used && owners[i].revoking && owners[i].revoke_deadline > 0 &&
+            (soonest < 0 || owners[i].revoke_deadline < soonest))
+            soonest = owners[i].revoke_deadline;
     }
     int ms = -1;
     if (soonest > 0) {
         double left = (soonest - uptime()) * 1000.0;
-        /* A passed deadline that apps_tick has not cleared yet (a cancelling
-         * application waiting for its launcher, say) is looked at again in
-         * 100 ms, as before: never a zero timeout, which would spin. */
+        /* Passed deadline not yet cleared is revisited in 100 ms: never spin. */
         ms = left > 0 ? (int)left + 1 : 100;
     }
-    if (poll_fallback && (ms < 0 || ms > 100)) {
-        ms = 100;
-    }
+    if (poll_fallback && (ms < 0 || ms > 100)) ms = 100;
     return ms;
 }
 
@@ -889,24 +905,17 @@ int apps_display_state(void)
     int any_frozen = 0;
     for (int i = 0; i < count; i++) {
         struct app *app = &apps[i];
-        if (app->phase || app->job > 0) {
-            return APPS_DISPLAY_ACTIVE;
-        }
-        if (populated(app)) {
-            if (frozen(app) != 1) {
-                return APPS_DISPLAY_ACTIVE;
-            }
-            any_frozen = 1;
-        }
+        if (app->phase || app->job > 0) return APPS_DISPLAY_ACTIVE;
+        if (!populated(app)) continue;
+        if (frozen(app) != 1) return APPS_DISPLAY_ACTIVE;
+        any_frozen = 1;
     }
     return any_frozen ? APPS_DISPLAY_FROZEN : APPS_DISPLAY_STOPPED;
 }
 
 void apps_list(char *buf, size_t size)
 {
-    if (!size) {
-        return;
-    }
+    if (!size) return;
     discover();
     apps_tick();
     buf[0] = '\0';
@@ -923,9 +932,7 @@ void apps_list(char *buf, size_t size)
         int n = snprintf(row, sizeof row, "%s\t%s\t%lld\t%lld\t%s\n", app->name,
                          app->phase ? states[visible_phase(app)] : app->error[0] ? "failed" :
                          pop ? (frz == 1 ? "frozen" : "running") : "closed", mem, swap, app->error);
-        if (n < 0 || (size_t)n >= sizeof row || (size_t)n >= size - used) {
-            break;
-        }
+        if (n < 0 || (size_t)n >= sizeof row || (size_t)n >= size - used) break;
         memcpy(buf + used, row, (size_t)n + 1);
         used += (size_t)n;
     }
@@ -954,31 +961,48 @@ static pid_t launch(struct app *app, const char *action)
     _exit(127);
 }
 
-/* app's window to the front, through the window control (why: its answer).
- * running: app runs either way, and why says the window was not raised (0). */
-static int show_window(const struct app *app, int running, char *why, size_t size)
+/* Ask labwc-control to raise/show app's window without ever blocking process 1.
+ * The socket stays non-blocking (SOCK_NONBLOCK + MSG_DONTWAIT); if labwc-control
+ * has not replied immediately, the descriptor is polled by PID 1's main loop
+ * until reply or its 150 ms deadline (show_window_tick). */
+static int show_window(struct app *app, int running, char *why, size_t size)
 {
     struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = APP_WINDOW_CONTROL };
     char message[128];
-    int r = -1, fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    app_show_close(app);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     /* A native window's app id is its name; it has no tray to ask instead. */
     int n = snprintf(message, sizeof message, "%s %s", app->native ? "raise" : "show", app->name);
-    struct pollfd wait = { .fd = fd, .events = POLLIN };
     if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0) {
-        answer(why, size, -1, "the shared display's window control (labwc-control) is not running");
-    } else if (send(fd, message, (size_t)n, MSG_NOSIGNAL) != n) {
-        answer(why, size, -1, "cannot send window request");
-    } else if (poll(&wait, 1, 150) <= 0 || (n = (int)recv(fd, message, sizeof message - 1, MSG_DONTWAIT)) <= 0) {
-        answer(why, size, -1, "window control timed out");
-    } else {
-        message[n] = '\0';
-        r = answer(why, size, strncmp(message, "ok ", 3) == 0 ? 0 : -1, "%s", message);
+        if (fd >= 0) close(fd);
+        return answer(why, size, running ? 0 : -1, "%s%s",
+                      running ? "running; its window was not raised: " : "",
+                      "the shared display's window control (labwc-control) is not running");
     }
-    if (fd >= 0) close(fd);
-    if (r == 0 || !running) return r;
-    char reason[160];
-    snprintf(reason, sizeof reason, "%s", strncmp(why, "error ", 6) == 0 ? why + 6 : why);
-    return answer(why, size, 0, "running; its window was not raised: %s", reason);
+    if (send(fd, message, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) != n) {
+        close(fd);
+        return answer(why, size, running ? 0 : -1, "%s%s",
+                      running ? "running; its window was not raised: " : "",
+                      "cannot send window request");
+    }
+    ssize_t got = recv(fd, message, sizeof message - 1, MSG_DONTWAIT);
+    if (got > 0) {
+        close(fd);
+        message[got] = '\0';
+        int ok = strncmp(message, "ok ", 3) == 0;
+        if (ok || !running) return answer(why, size, ok ? 0 : -1, "%s", message);
+        return answer(why, size, 0, "running; its window was not raised: %s",
+                      strncmp(message, "error ", 6) == 0 ? message + 6 : message);
+    }
+    if (got < 0 && (errno == EAGAIN || errno == EINTR)) {
+        app->show_fd = fd;
+        app->show_deadline = uptime() + 0.15;
+        return answer(why, size, 0, "%s %s", app->native ? "raise" : "show", app->name);
+    }
+    close(fd);
+    return answer(why, size, running ? 0 : -1, "%s%s",
+                  running ? "running; its window was not raised: " : "",
+                  "window control closed");
 }
 
 /* A job of a native window, outside its cgroup and outside process 1: its
@@ -1089,14 +1113,11 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
         if (lookup(name) || stat(path, &st) == 0) continue;
         if (!cgroup_populated(cg_path(events, name, "cgroup.events"))) break;
     }
-    app = &apps[count++];
-    *app = (struct app){ .native = p, .ready_fd = -1, .request_fd = -1, .session_owner = -1 };
-    snprintf(app->name, sizeof app->name, "%s", name);
+    app = app_slot_init(name, p);
     snprintf(app->target, sizeof app->target, "%s", target);
     /* Not through apps_action: its look would forget an entry not started. */
-    if (app_step(app, APP_REQUEST, &(struct app_request){ .action = "start", .why = why, .size = size }) != 0) {
+    if (app_step(app, APP_REQUEST, &(struct app_request){ .action = "start", .why = why, .size = size }) != 0)
         return -1; /* forgotten at the next look: nothing of it runs */
-    }
     return answer(why, size, 0, "%s window %s accepted", p->program, app->name);
 }
 

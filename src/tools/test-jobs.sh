@@ -47,6 +47,7 @@ mount -t tmpfs -o mode=0755 tmpfs /run || exit 9
 # The client (base/jobs.c, the system paths JOBS_DIR and JOBS_CGROUP of
 # base/include/jobs.h) reaches the service of the fixtures.
 mount -t tmpfs -o mode=0755 tmpfs /sys/fs/cgroup || exit 9
+[ ! -e /dev/kmsg ] || mount --bind /dev/full /dev/kmsg 2>/dev/null || true
 mkdir -p /run/locachy
 ln -s "$t/jobs" /run/locachy/jobs
 ln -s "$t/cgroup" /sys/fs/cgroup/locachy-jobs

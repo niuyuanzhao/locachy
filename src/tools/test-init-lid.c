@@ -178,6 +178,18 @@ void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
 int apps_sleep_inhibited(void) { return 0; }
 int apps_stop_program(const char *program) { (void)program; return 0; }
+void apps_list(char *buf, size_t size) { if (size) buf[0] = '\0'; }
+int apps_display_state(void) { return APPS_DISPLAY_STOPPED; }
+int apps_display_watch_open(void) { abort(); }
+int apps_display_watch_drain(int fd) { (void)fd; abort(); }
+void apps_display_ready(void) {}
+void apps_tick(void) {}
+int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
+{ (void)name; (void)target; (void)own_tor; if (size) why[0] = '\0'; return -1; }
+int apps_action(const char *action, const char *name, char *why, size_t size)
+{ (void)action; (void)name; (void)why; (void)size; return -1; }
+int apps_window_open(const char *program, const char *target, char *why, size_t size)
+{ (void)program; (void)target; (void)why; (void)size; return -1; }
 
 static void file_text(const char *suffix, const char *text)
 {
@@ -443,6 +455,47 @@ int main(int argc, char **argv)
         close(pair[1]);
     }
     puts("PASS before a sleep the lock gets 5 s (logind's InhibitDelayMaxSec), then the sleep goes on, said");
+
+    /* Under PID 1's main loop, lock_wait_begin never blocks on locker.ctl:
+     * late "locked" triggers pending_sleep_step immediately; a hung locker
+     * proceeds at pending_lock_deadline with zero blocking poll() calls. */
+    {
+        int pair[2];
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+        reset_case(); lid_holdoff = 0; lid_holdoff_until = 0; lid_shut = 1;
+        in_main_loop = 1;
+        locked = 1;
+        lock_shown = 0;
+        locker.pid = 4243;
+        locker.ctl = pair[0];
+        polls = 0;
+        lid_changed(1);
+        assert(polls == 0 && sleeps == 0 && pending_sleep == SLEEP_LID && pending_lock_deadline > fixture_monotonic_ms());
+        assert(pending_sleep_step(fixture_monotonic_ms() + 100.0) == 0 && sleeps == 0);
+        assert(send(pair[1], "locked", 6, 0) == 6);
+        message(&locker);
+        assert(lock_shown == 1 && pending_sleep_step(fixture_monotonic_ms() + 100.0) == 1);
+        assert(sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
+
+        reset_case(); lid_holdoff = 0; lid_holdoff_until = 0; lid_shut = 1;
+        locked = 1;
+        lock_shown = 0;
+        locker.pid = 4244;
+        locker.ctl = pair[0];
+        polls = 0;
+        lid_changed(1);
+        assert(polls == 0 && sleeps == 0 && pending_sleep == SLEEP_LID);
+        double dl = pending_lock_deadline;
+        assert(pending_sleep_step(dl - 1.0) == 0 && sleeps == 0);
+        assert(pending_sleep_step(dl + 1.0) == 1 && sleeps == 1 && pending_sleep == SLEEP_NONE && polls == 0);
+        assert(logged("not on the screen after 5.0 s"));
+        in_main_loop = 0;
+        locker.pid = 0;
+        locker.ctl = -1;
+        close(pair[0]);
+        close(pair[1]);
+    }
+    puts("PASS main-loop lid sleep never blocks on locker: late locked acts immediately and hung locker proceeds at 5 s");
 
     reset_case(); battery("Discharging", 4);
     battery_check();

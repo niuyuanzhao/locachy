@@ -111,40 +111,31 @@ static void mode_setting(const char *name, const char *value, void *arg)
 
 static void load_mode_labels(void)
 {
+    static const struct { const char *key; char *dst; size_t cap; } fields[] = {
+        { "raw_label",        mode_labels[0],        sizeof mode_labels[0] },
+        { "raw_description",  mode_descriptions[0],  sizeof mode_descriptions[0] },
+        { "cn_label",         mode_labels[1],        sizeof mode_labels[1] },
+        { "cn_description",   mode_descriptions[1],  sizeof mode_descriptions[1] },
+        { "en_label",         mode_labels[2],        sizeof mode_labels[2] },
+        { "en_description",   mode_descriptions[2],  sizeof mode_descriptions[2] },
+        { "half_label",       width_labels[0],       sizeof width_labels[0] },
+        { "full_label",       width_labels[1],       sizeof width_labels[1] },
+        { "half_description", width_descriptions[0], sizeof width_descriptions[0] },
+        { "full_description", width_descriptions[1], sizeof width_descriptions[1] },
+    };
     FILE *in = fopen(IME_MODE_LABELS, "r");
     char line[256];
     while (in && fgets(line, sizeof line, in)) {
         line[strcspn(line, "\r\n")] = '\0';
         char *value = strchr(line, '=');
-        if (!value || line[0] == '#') {
-            continue;
-        }
+        if (!value || line[0] == '#') continue;
         *value++ = '\0';
-        static const char *const names[] = { "raw", "cn", "en" };
-        for (int i = 0; i < 3; i++) {
-            char key[32];
-            snprintf(key, sizeof key, "%s_label", names[i]);
-            if (strcmp(line, key) == 0) {
-                snprintf(mode_labels[i], sizeof mode_labels[i], "%s", value);
-            }
-            snprintf(key, sizeof key, "%s_description", names[i]);
-            if (strcmp(line, key) == 0) {
-                snprintf(mode_descriptions[i], sizeof mode_descriptions[i], "%s", value);
-            }
-        }
-        if (strcmp(line, "half_label") == 0) {
-            snprintf(width_labels[0], sizeof width_labels[0], "%s", value);
-        } else if (strcmp(line, "full_label") == 0) {
-            snprintf(width_labels[1], sizeof width_labels[1], "%s", value);
-        } else if (strcmp(line, "half_description") == 0) {
-            snprintf(width_descriptions[0], sizeof width_descriptions[0], "%s", value);
-        } else if (strcmp(line, "full_description") == 0) {
-            snprintf(width_descriptions[1], sizeof width_descriptions[1], "%s", value);
+        for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+            if (strcmp(line, fields[i].key) == 0)
+                base_copy_z(fields[i].dst, fields[i].cap, value);
         }
     }
-    if (in) {
-        fclose(in);
-    }
+    if (in) fclose(in);
     rc_read(mode_setting, NULL);
 }
 
@@ -167,25 +158,29 @@ static void force_composition_mode(void)
     }
 }
 
-static void disable_emoji(void)
+static void apply_schema(int cn, int init_width)
 {
-    if (rime && session && rime->set_option) {
+    rime->select_schema(session, cn ? cn_schema : "easy_en");
+    force_composition_mode();
+    if (cn && rime->set_option) {
         rime->set_option(session, "emoji", False);
         rime->set_option(session, "emoji_suggestion", False);
     }
+    if (init_width) set_width(1);
 }
 
 /* The Chinese schema installed, the first of these; NULL: only librime and
  * words (English completion), no Chinese mode. */
 static const char *installed_cn_schema(void)
 {
-    if (access("/var/lib/locachy/rime/build/rime_frost.schema.yaml", R_OK) == 0 ||
-               access("/usr/share/rime-data/rime_frost.schema.yaml", R_OK) == 0) {
-        return "rime_frost";
-    } else if (access("/usr/share/rime-data/pinyin_simp.schema.yaml", R_OK) == 0) {
-        return "pinyin_simp";
-    } else if (access("/usr/share/rime-data/luna_pinyin_simp.schema.yaml", R_OK) == 0) {
-        return "luna_pinyin_simp";
+    static const struct { const char *path, *schema; } probes[] = {
+        { "/var/lib/locachy/rime/build/rime_frost.schema.yaml", "rime_frost" },
+        { "/usr/share/rime-data/rime_frost.schema.yaml",        "rime_frost" },
+        { "/usr/share/rime-data/pinyin_simp.schema.yaml",       "pinyin_simp" },
+        { "/usr/share/rime-data/luna_pinyin_simp.schema.yaml",  "luna_pinyin_simp" },
+    };
+    for (size_t i = 0; i < sizeof probes / sizeof *probes; i++) {
+        if (access(probes[i].path, R_OK) == 0) return probes[i].schema;
     }
     return NULL;
 }
@@ -205,43 +200,27 @@ static struct timespec deploy_time(const char *user_dir)
     return stat(path, &st) == 0 ? st.st_mtim : (struct timespec){ 0 };
 }
 
-static int rime_version_matches(const char *user_dir, const char *ver)
+static int rime_version_sync(const char *user_dir, const char *ver, int write)
 {
-    char path[256], saved[64];
-    int n = snprintf(path, sizeof path, "%s/build/.librime-version", user_dir);
-    if (n < 0 || (size_t)n >= sizeof path) {
-        return 0;
-    }
-    FILE *in = fopen(path, "r");
-    if (!in) {
-        return 0;
-    }
-    int ok = fgets(saved, sizeof saved, in) != NULL;
-    fclose(in);
-    if (!ok) {
-        return 0;
-    }
-    saved[strcspn(saved, "\r\n")] = '\0';
-    return strcmp(saved, ver) == 0;
-}
-
-static void write_rime_version(const char *user_dir, const char *ver)
-{
-    char tmp[280], dst[256];
+    char dst[256], tmp[280], saved[64];
     int dn = snprintf(dst, sizeof dst, "%s/build/.librime-version", user_dir);
-    int tn = snprintf(tmp, sizeof tmp, "%s/build/.librime-version.tmp.%ld", user_dir, (long)getpid());
-    if (dn < 0 || (size_t)dn >= sizeof dst || tn < 0 || (size_t)tn >= sizeof tmp) {
-        return;
+    if (dn < 0 || (size_t)dn >= sizeof dst) return 0;
+    if (!write) {
+        FILE *in = fopen(dst, "r");
+        int ok = in && fgets(saved, sizeof saved, in) != NULL;
+        if (in) fclose(in);
+        if (!ok) return 0;
+        saved[strcspn(saved, "\r\n")] = '\0';
+        return strcmp(saved, ver) == 0;
     }
+    int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%ld", dst, (long)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof tmp) return 0;
     FILE *out = fopen(tmp, "w");
-    if (!out) {
-        return;
-    }
+    if (!out) return 0;
     int ok = fprintf(out, "%s\n", ver) > 0 && fflush(out) == 0;
     (void)fchmod(fileno(out), 0644);
-    if (fclose(out) != 0 || !ok || rename(tmp, dst) != 0) {
-        unlink(tmp);
-    }
+    if (fclose(out) != 0 || !ok || rename(tmp, dst) != 0) unlink(tmp);
+    return 1;
 }
 
 int ime_init(const char *shared_dir, const char *user_dir)
@@ -251,23 +230,15 @@ int ime_init(const char *shared_dir, const char *user_dir)
     current_mode = IME_MODE_RAW;
     en_pick = -1;
     in_window = wl_backend_requested() > 0;
-    if (in_window) {
-        return 0; /* the bar's input method types into the window */
-    }
+    if (in_window) return 0; /* the bar's input method types into the window */
     rime = rime_get_api();
-    if (!rime) {
-        return -1;
-    }
+    if (!rime) return -1;
     started_shared = shared_dir;
     started_user = user_dir;
     started_schema = installed_cn_schema();
     started_deploy = deploy_time(user_dir);
-    if (started_schema) {
-        cn_schema = started_schema;
-    } else {
-        chinese_enabled = 0;
-        cn_schema = "easy_en";
-    }
+    cn_schema = started_schema ? started_schema : "easy_en";
+    if (!started_schema) chinese_enabled = 0;
     RIME_STRUCT(RimeTraits, traits);
     traits.shared_data_dir = shared_dir ? shared_dir : "/usr/share/rime-data";
     traits.user_data_dir = user_dir ? user_dir : "/var/lib/locachy/rime";
@@ -277,18 +248,13 @@ int ime_init(const char *shared_dir, const char *user_dir)
     traits.app_name = "rime.locachy";
     traits.min_log_level = 2; // 2 = ERROR
 
-    if (!set_up) {
-        rime->setup(&traits);
-        set_up = 1;
-    }
+    if (!set_up) { rime->setup(&traits); set_up = 1; }
     rime->initialize(&traits);
     char build_default[256];
-    snprintf(build_default, sizeof build_default, "%s/build/default.yaml",
-             traits.user_data_dir);
+    snprintf(build_default, sizeof build_default, "%s/build/default.yaml", traits.user_data_dir);
     const char *rime_ver = rime->get_version ? rime->get_version() : NULL;
     int need_default = access(build_default, R_OK) != 0;
-    int stale_ver = rime_ver && rime_ver[0] &&
-                    !rime_version_matches(traits.user_data_dir, rime_ver);
+    int stale_ver = rime_ver && rime_ver[0] && !rime_version_sync(traits.user_data_dir, rime_ver, 0);
     if ((need_default || stale_ver) && access(traits.user_data_dir, W_OK) == 0) {
         /* Full maintenance when librime itself upgraded (or before the engine
          * version was recorded) rebuilds incompatible binary prism files such
@@ -296,32 +262,25 @@ int ime_init(const char *shared_dir, const char *user_dir)
         rime->start_maintenance(stale_ver ? True : False);
         rime->join_maintenance_thread();
         if (rime_ver && rime_ver[0] && access(build_default, R_OK) == 0) {
-            write_rime_version(traits.user_data_dir, rime_ver);
+            rime_version_sync(traits.user_data_dir, rime_ver, 1);
         }
         started_deploy = deploy_time(user_dir);
     }
 
     session = rime->create_session();
-    if (!session) {
-        return -1;
-    }
-    rime->select_schema(session, chinese_enabled ? cn_schema : "easy_en");
-    force_composition_mode();
-    if (chinese_enabled) {
-        disable_emoji();
-    }
+    if (!session) return -1;
+    apply_schema(chinese_enabled, 0);
     current_mode = IME_MODE_RAW;
     return 0;
 }
 
 void ime_done(void)
 {
-    if (rime && session) {
-        rime->destroy_session(session);
-        rime->finalize();
-        session = 0;
-        rime = NULL;
-    }
+    if (!rime) return;
+    if (session) rime->destroy_session(session);
+    rime->finalize();
+    session = 0;
+    rime = NULL;
 }
 
 int ime_reload(void)
@@ -333,10 +292,6 @@ int ime_reload(void)
         return 0;
     }
     /* As ibus-rime and fcitx5-rime redeploy: finalize, initialize again. */
-    if (rime && !session) {
-        rime->finalize();
-        rime = NULL;
-    }
     ime_done();
     return ime_init(started_shared, started_user) == 0 ? 1 : -1;
 }
@@ -358,44 +313,23 @@ void ime_set_mode(int mode)
         (mode == IME_MODE_CN && !chinese_enabled)) {
         return;
     }
-    if (!rime || !session) {
-        current_mode = mode;
-        return;
-    }
-    if (mode == current_mode) {
-        return;
-    }
+    if (!rime || !session) { current_mode = mode; return; }
+    if (mode == current_mode) return;
     end_composition(); /* English mode's word is committed, as fcitx5 does on a switch */
     current_mode = mode;
-    if (current_mode == IME_MODE_CN) {
-        rime->select_schema(session, cn_schema);
-        force_composition_mode();
-        disable_emoji();
-        set_width(1);
-    } else if (current_mode == IME_MODE_EN) {
-        rime->select_schema(session, "easy_en");
-        force_composition_mode();
-    }
+    if (current_mode != IME_MODE_RAW) apply_schema(current_mode == IME_MODE_CN, current_mode == IME_MODE_CN);
 }
 
 int ime_cycle_mode(void)
 {
-    int next;
-    if (current_mode == IME_MODE_RAW) {
-        next = chinese_enabled ? IME_MODE_CN : IME_MODE_EN;
-    } else if (current_mode == IME_MODE_CN) {
-        next = IME_MODE_EN;
-    } else {
-        next = IME_MODE_RAW;
-    }
+    int next = current_mode == IME_MODE_RAW ? (chinese_enabled ? IME_MODE_CN : IME_MODE_EN)
+             : current_mode == IME_MODE_CN  ? IME_MODE_EN : IME_MODE_RAW;
     ime_set_mode(next);
     return current_mode;
 }
 
-int ime_mode(void)
-{
-    return current_mode;
-}
+int ime_mode(void) { return current_mode; }
+const char *ime_mode_desc(void) { return mode_descriptions[current_mode]; }
 
 const char *ime_mode_label(void)
 {
@@ -409,9 +343,7 @@ const char *ime_mode_label(void)
 
 const char *ime_toggle_width(void)
 {
-    if (!rime || !session || current_mode != IME_MODE_CN) {
-        return NULL;
-    }
+    if (!rime || !session || current_mode != IME_MODE_CN) return NULL;
     rime->clear_composition(session);
     set_width(!full_width);
     return width_descriptions[full_width];
@@ -423,41 +355,26 @@ int ime_width_key(int key, int mods)
     return key > 0 && key < 128 && width_match((uint32_t)tolower(key), mods, 1);
 }
 
-const char *ime_mode_desc(void)
-{
-    return mode_descriptions[current_mode];
-}
-
 int ime_action(int key, const char **notice)
 {
     *notice = NULL;
-    if (key == K_CTRL_SPACE) {
-        ime_cycle_mode();
-    } else if (key == K_ACT_IME_CN) {
-        ime_set_mode(chinese_enabled ? IME_MODE_CN : IME_MODE_EN);
-    } else if (key == K_ACT_IME_RAW) {
-        ime_set_mode(IME_MODE_RAW);
-    } else if (key == K_ACT_IME_WIDTH) {
-        *notice = ime_toggle_width(); /* NULL outside Chinese mode */
-        return 1;
-    } else {
-        return 0;
-    }
+    if (key == K_CTRL_SPACE) ime_cycle_mode();
+    else if (key == K_ACT_IME_CN) ime_set_mode(chinese_enabled ? IME_MODE_CN : IME_MODE_EN);
+    else if (key == K_ACT_IME_RAW) ime_set_mode(IME_MODE_RAW);
+    else if (key == K_ACT_IME_WIDTH) { *notice = ime_toggle_width(); return 1; }
+    else return 0;
     *notice = ime_mode_desc();
     return 1;
 }
 
 static int menu_count(void)
 {
-    if (!rime || !session) {
-        return -1;
-    }
+    if (!rime || !session) return -1;
     RIME_STRUCT(RimeContext, ctx);
     int n = -1;
     if (rime->get_context(session, &ctx)) {
-        if (ctx.composition.preedit && ctx.composition.preedit[0] != '\0') {
+        if (ctx.composition.preedit && ctx.composition.preedit[0] != '\0')
             n = ctx.menu.num_candidates;
-        }
         rime->free_context(&ctx);
     }
     return n;
@@ -468,21 +385,10 @@ static int menu_count(void)
  * 3.14: librime's punctuator/digit_separators), which takes the digits. */
 static int input_has_letter(void)
 {
-    const char *in = rime->get_input(session);
-    for (; in && *in; in++) {
-        if ((*in >= 'a' && *in <= 'z') || (*in >= 'A' && *in <= 'Z')) {
-            return 1;
-        }
+    for (const char *in = rime->get_input(session); in && *in; in++) {
+        if (isalpha((unsigned char)*in)) return 1;
     }
     return 0;
-}
-
-/* Text for the program to type, after what is waiting there already (the
- * caller takes it with ime_get_commit after each key). */
-static void append_commit(const char *text)
-{
-    size_t used = strlen(commit_buf);
-    snprintf(commit_buf + used, sizeof commit_buf - used, "%s", text);
 }
 
 static void collect_commit(void)
@@ -490,26 +396,18 @@ static void collect_commit(void)
     RIME_STRUCT(RimeCommit, commit);
     if (rime->get_commit(session, &commit)) {
         if (commit.text && commit.text[0]) {
-            append_commit(commit.text);
+            size_t used = strlen(commit_buf);
+            snprintf(commit_buf + used, sizeof commit_buf - used, "%s", commit.text);
         }
         rime->free_commit(&commit);
     }
 }
 
-/* English mode's word ends (en_key): the completion Tab moved to, else the
- * letters exactly as typed, is committed. */
-static void en_commit(void)
+static void select_candidate(int idx, int ncands)
 {
-    int pick = en_pick;
-    en_pick = -1;
-    if (pick >= 0 && pick < menu_count() && rime->select_candidate_on_current_page &&
-        rime->select_candidate_on_current_page(session, (size_t)pick)) {
+    if (idx >= 0 && idx < ncands && rime->select_candidate_on_current_page &&
+        rime->select_candidate_on_current_page(session, (size_t)idx)) {
         collect_commit();
-    }
-    const char *in = rime->get_input(session); /* what no completion took */
-    if (in && in[0]) {
-        append_commit(in);
-        rime->clear_composition(session);
     }
 }
 
@@ -518,14 +416,18 @@ static void en_commit(void)
  * switched), dropped in Chinese mode (Rime's Caps_Lock: clear). */
 static void end_composition(void)
 {
-    if (!rime || !session) {
-        return;
-    }
+    if (!rime || !session) return;
     if (current_mode == IME_MODE_EN) {
-        en_commit();
-    } else {
-        rime->clear_composition(session);
+        int pick = en_pick;
+        en_pick = -1;
+        if (pick >= 0) select_candidate(pick, menu_count());
+        const char *in = rime->get_input(session); /* what no completion took */
+        if (in && in[0]) {
+            size_t used = strlen(commit_buf);
+            snprintf(commit_buf + used, sizeof commit_buf - used, "%s", in);
+        }
     }
+    rime->clear_composition(session);
 }
 
 /* Caps Lock is handled directly by the host front end rather than Rime's
@@ -537,17 +439,13 @@ static int caps_locked;
 void ime_caps_key(int pressed, int locked)
 {
     (void)locked;
-    if (pressed) {
-        end_composition();
-    }
+    if (pressed) end_composition();
 }
 
 void ime_set_caps(int locked)
 {
     caps_locked = locked != 0;
-    if (caps_locked) {
-        end_composition();
-    }
+    if (caps_locked) end_composition();
 }
 
 /* A key, as librime's front ends give it: the keysym and the X11 modifiers
@@ -580,58 +478,44 @@ static int rime_key(unsigned int sym, unsigned int mask)
  * selector never takes a key: nothing typed is lost or changed without Tab. */
 static int en_key(unsigned int sym, unsigned int mask)
 {
-    if ((mask & RIME_RELEASE_MASK) || keys_sym_is_modifier(sym)) { /* modifiers alone */
-        return 0;
-    }
+    if ((mask & RIME_RELEASE_MASK) || keys_sym_is_modifier(sym)) return 0;
     int plain = !(mask & ((1u << 2) | (1u << 3) | (1u << 6) | (1u << 26))); /* no Ctrl, Alt, Super */
     const char *in = rime->get_input(session);
     int composing = in && in[0];
-    if (plain && ((sym >= 'a' && sym <= 'z') || (sym >= 'A' && sym <= 'Z') || (composing && sym == 0xff08))) {
+    if (plain && ((sym < 128 && isalpha((int)sym)) || (composing && sym == 0xff08))) {
         en_pick = -1; /* a letter more or less: the word as typed again */
         return rime_key(sym, mask);
     }
-    if (!composing) {
-        return 0;
-    }
+    if (!composing) return 0;
     int n = plain && (sym == 0xff09 || sym == 0xfe20) ? menu_count() : 0;
     if (n > 0) { /* Tab; Shift+Tab: ISO_Left_Tab, or Tab with Shift */
-        if (sym == 0xfe20 || (mask & 1u)) {
-            en_pick = en_pick < 0 ? n - 1 : en_pick - 1;
-        } else {
-            en_pick = en_pick + 1 >= n ? -1 : en_pick + 1;
-        }
+        en_pick = (sym == 0xfe20 || (mask & 1u))
+            ? (en_pick < 0 ? n - 1 : en_pick - 1)
+            : (en_pick + 1 >= n ? -1 : en_pick + 1);
         return 1;
     }
     /* Without a completion to move to, Tab is typed like any other key. */
-    en_commit();
+    end_composition();
     return 0;
 }
 
 static int to_keysym(int key)
 {
-    switch (key) {
-    case '\b':       return 0xff08; // XK_BackSpace
-    case '\t':       return 0xff09; // XK_Tab
-    case '\n':       return 0xff0d; // XK_Return
-    case 27:         return 0xff1b; // XK_Escape
-    case K_LEFT:     return 0xff51; // XK_Left
-    case K_UP:       return 0xff52; // XK_Up
-    case K_RIGHT:    return 0xff53; // XK_Right
-    case K_DOWN:     return 0xff54; // XK_Down
-    case K_PGUP:     return 0xff55; // XK_Page_Up
-    case K_PGDN:     return 0xff56; // XK_Page_Down
-    case K_DEL:      return 0xffff; // XK_Delete
-    case K_BOL:      return 0xff50; // XK_Home
-    case K_EOL:      return 0xff57; // XK_End
-    default:         return key;
+    static const struct { int key, sym; } map[] = {
+        { '\b', 0xff08 }, { '\t', 0xff09 }, { '\n', 0xff0d }, { 27, 0xff1b },
+        { K_LEFT, 0xff51 }, { K_UP, 0xff52 }, { K_RIGHT, 0xff53 }, { K_DOWN, 0xff54 },
+        { K_PGUP, 0xff55 }, { K_PGDN, 0xff56 }, { K_DEL, 0xffff }, { K_BOL, 0xff50 },
+        { K_EOL, 0xff57 },
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) {
+        if (map[i].key == key) return map[i].sym;
     }
+    return key;
 }
 
 int ime_process_key(int key)
 {
-    if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked) {
-        return 0; // 100% Passthrough
-    }
+    if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked) return 0;
     if (current_mode == IME_MODE_EN) {
         /* A direct program's key as a keysym: K_TEXT (ä), the control
          * characters of Ctrl+letter and Ctrl+digit are none of en_key's own
@@ -649,39 +533,24 @@ int ime_process_key(int key)
     // Ctrl+0..9 is always consumed while composing so it never leaks to the
     // focused application (e.g. browser tab shortcuts) even on a short page or
     // empty candidate list.
-    if (composing && key >= K_CTRL_0 && key <= K_CTRL_0 + 9) {
-        int digit = key - K_CTRL_0;
-        int idx = 10 + (digit == 0 ? 9 : digit - 1);
-        if (ncands > 0 && input_has_letter() && idx < ncands && rime->select_candidate_on_current_page) {
-            rime->select_candidate_on_current_page(session, (size_t)idx);
-            collect_commit();
-        }
+    int is_ctrl_digit = key >= K_CTRL_0 && key <= K_CTRL_0 + 9;
+    int is_digit = key >= '0' && key <= '9';
+    if (composing && (is_ctrl_digit || (is_digit && ncands > 0 && input_has_letter()))) {
+        int d = is_ctrl_digit ? key - K_CTRL_0 : key - '0';
+        int idx = (is_ctrl_digit ? 10 : 0) + (d == 0 ? 9 : d - 1);
+        if (ncands > 0 && input_has_letter()) select_candidate(idx, ncands);
         return 1;
-    }
-    if (composing && ncands > 0 && input_has_letter()) {
-        int idx = (key >= '1' && key <= '9') ? key - '1' : (key == '0' ? 9 : -1);
-        if (idx >= 0) {
-            if (idx < ncands && rime->select_candidate_on_current_page) {
-                rime->select_candidate_on_current_page(session, (size_t)idx);
-                collect_commit();
-            }
-            return 1;
-        }
     }
 
     // A character beyond ASCII (ä, a dead key's é): the program types it;
     // Rime has no key for it, and its composition stays.
-    if (key == K_TEXT) {
-        return 0;
-    }
+    if (key == K_TEXT) return 0;
 
     // Other control combinations (Ctrl+C, Ctrl+D, Ctrl+L, Alt+X, etc.):
     // If user presses a combo while composing, abort composition and pass through!
     if ((key < 0x20 && key != '\b' && key != '\t' && key != '\n' && key != 27) ||
-        (key >= K_CTRL_0 && key <= K_CTRL_0 + 9) || key >= 0x200) {
-        if (composing) {
-            rime->clear_composition(session);
-        }
+        is_ctrl_digit || key >= 0x200) {
+        if (composing) rime->clear_composition(session);
         return 0;
     }
 
@@ -697,48 +566,28 @@ int ime_process_key(int key)
 int ime_key_event(unsigned int sym, unsigned int mask)
 {
     if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked || !sym) return 0;
-    if (current_mode == IME_MODE_EN) {
-        return en_key(sym, mask);
-    }
-    return rime_key(sym, mask);
+    return current_mode == IME_MODE_EN ? en_key(sym, mask) : rime_key(sym, mask);
 }
 
 const char *ime_get_commit(void)
 {
-    if (commit_buf[0] == '\0') {
-        return NULL;
-    }
+    if (commit_buf[0] == '\0') return NULL;
     static char out[512];
-    snprintf(out, sizeof out, "%s", commit_buf);
+    base_copy_z(out, sizeof out, commit_buf);
     commit_buf[0] = '\0';
     return out;
 }
 
-/* The cells s takes, as the shared width table has them. */
-static int str_cells(const char *s)
-{
-    int w = 0;
-    const unsigned char *p = (const unsigned char *)s, *end = p + strlen(s);
-    while (p < end) {
-        w += base_unicode_char_cells(base_utf8_decode(&p, end));
-    }
-    return w;
-}
-
 static size_t append_padded(char *dst, size_t size, size_t pos, const char *s, int target_cells)
 {
-    if (pos >= size) {
-        return pos;
-    }
+    if (pos >= size) return pos;
     size_t slen = strlen(s);
     if (pos + slen < size) {
         memcpy(dst + pos, s, slen);
         pos += slen;
     }
-    int pad = target_cells - str_cells(s);
-    while (pad-- > 0 && pos + 1 < size) {
-        dst[pos++] = ' ';
-    }
+    int pad = target_cells - base_utf8_cells(s, BASE_UTF8_TOLERANT);
+    while (pad-- > 0 && pos + 1 < size) dst[pos++] = ' ';
     dst[pos] = '\0';
     return pos;
 }
@@ -746,72 +595,41 @@ static size_t append_padded(char *dst, size_t size, size_t pos, const char *s, i
 int ime_get_overlay(char *row1, char *row2, size_t size)
 {
     row1[0] = row2[0] = '\0';
-    if (!rime || !session || current_mode == IME_MODE_RAW) {
-        return 0;
-    }
+    if (!rime || !session || current_mode == IME_MODE_RAW) return 0;
     RIME_STRUCT(RimeContext, ctx);
-    if (!rime->get_context(session, &ctx)) {
-        return 0;
-    }
-    int active = 0;
-    if (ctx.composition.preedit && ctx.composition.preedit[0]) {
-        active = 1;
+    if (!rime->get_context(session, &ctx)) return 0;
+    int active = ctx.composition.preedit && ctx.composition.preedit[0];
+    if (active) {
         int ncands = ctx.menu.num_candidates;
-        int has_row2 = (ncands > 10);
-        const char *tag = ime_mode_label();
-
+        int has_row2 = ncands > 10;
         /* English mode: no digit labels (digits are typed, en_key), the
          * completion Tab moved to in brackets, none at first. */
         int en = current_mode == IME_MODE_EN;
         int highlighted = en ? en_pick : ctx.menu.highlighted_candidate_index;
-
-        char hdr1[128], hdr2[128];
-        snprintf(hdr1, sizeof hdr1, "[%s p.%d] %s", tag, ctx.menu.page_no + 1, ctx.composition.preedit);
-        snprintf(hdr2, sizeof hdr2, "%s", en ? "" : "Ctrl+1..0");
-
-        int w_hdr1 = str_cells(hdr1);
-        int w_hdr2 = has_row2 ? str_cells(hdr2) : 0;
-        int w_hdr = (w_hdr1 > w_hdr2) ? w_hdr1 : w_hdr2;
-
-        size_t l1 = append_padded(row1, size, 0, hdr1, w_hdr);
-        l1 = append_padded(row1, size, l1, " | ", 3);
-
-        size_t l2 = 0;
-        if (has_row2) {
-            l2 = append_padded(row2, size, 0, hdr2, w_hdr);
-            l2 = append_padded(row2, size, l2, " | ", 3);
-        }
-
+        char hdr1[128];
+        const char *hdr2 = en ? "" : "Ctrl+1..0";
+        snprintf(hdr1, sizeof hdr1, "[%s p.%d] %s", ime_mode_label(), ctx.menu.page_no + 1, ctx.composition.preedit);
+        int w_hdr1 = base_utf8_cells(hdr1, BASE_UTF8_TOLERANT);
+        int w_hdr2 = has_row2 ? base_utf8_cells(hdr2, BASE_UTF8_TOLERANT) : 0;
+        int w_hdr = w_hdr1 > w_hdr2 ? w_hdr1 : w_hdr2;
+        size_t l1 = append_padded(row1, size, append_padded(row1, size, 0, hdr1, w_hdr), " | ", 3);
+        size_t l2 = has_row2 ? append_padded(row2, size, append_padded(row2, size, 0, hdr2, w_hdr), " | ", 3) : 0;
         int limit1 = ncands < 10 ? ncands : 10;
         for (int i = 0; i < limit1 && l1 < size; i++) {
             int label = (i + 1) % 10;
-            int hl1 = (i == highlighted);
-            char item1[128], item2[128];
-            if (en) {
-                snprintf(item1, sizeof item1, hl1 ? "[%s]" : " %s ", ctx.menu.candidates[i].text);
-            } else {
-                snprintf(item1, sizeof item1, hl1 ? "[%d.%s]" : " %d.%s ",
-                         label, ctx.menu.candidates[i].text);
+            char item[2][128] = { "", "" };
+            int w[2] = { 0, 0 };
+            for (int r = 0; r < (has_row2 && 10 + i < ncands ? 2 : 1); r++) {
+                int idx = r * 10 + i, hl = idx == highlighted;
+                const char *text = ctx.menu.candidates[idx].text;
+                if (en) snprintf(item[r], sizeof item[r], hl ? "[%s]" : " %s ", text);
+                else snprintf(item[r], sizeof item[r],
+                              r ? (hl ? "[^%d.%s]" : "^%d.%s ") : (hl ? "[%d.%s]" : " %d.%s "), label, text);
+                w[r] = base_utf8_cells(item[r], BASE_UTF8_TOLERANT);
             }
-
-            int w1 = str_cells(item1);
-            int w2 = 0;
-            item2[0] = '\0';
-            if (has_row2 && (10 + i) < ncands) {
-                int hl2 = ((10 + i) == highlighted);
-                if (en) {
-                    snprintf(item2, sizeof item2, hl2 ? "[%s]" : " %s ", ctx.menu.candidates[10 + i].text);
-                } else {
-                    snprintf(item2, sizeof item2, hl2 ? "[^%d.%s]" : "^%d.%s ",
-                             label, ctx.menu.candidates[10 + i].text);
-                }
-                w2 = str_cells(item2);
-            }
-            int col_w = (w1 > w2 ? w1 : w2) + 1;
-            l1 = append_padded(row1, size, l1, item1, col_w);
-            if (has_row2 && item2[0] != '\0') {
-                l2 = append_padded(row2, size, l2, item2, col_w);
-            }
+            int col_w = (w[0] > w[1] ? w[0] : w[1]) + 1;
+            l1 = append_padded(row1, size, l1, item[0], col_w);
+            if (has_row2 && item[1][0]) l2 = append_padded(row2, size, l2, item[1], col_w);
         }
     }
     rime->free_context(&ctx);

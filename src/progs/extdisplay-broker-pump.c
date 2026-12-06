@@ -85,8 +85,15 @@ static int make_listener(int ifindex, const struct in6_addr *address)
 
 /* The listener exists; the pump needs accept once, then only reads,
  * writes, poll and memory. */
-static int seccomp_base(void)
+static int seccomp_install_phase(int post_accept)
 {
+    if (post_accept) {
+        struct sock_filter filter[] = {
+            DENY(accept), DENY(accept4),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
+    }
     struct sock_filter filter[] = {
         DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
         DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
@@ -106,25 +113,15 @@ static int seccomp_base(void)
     return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
 }
 
-static int seccomp_accepted(void)
-{
-    struct sock_filter filter[] = {
-        DENY(accept), DENY(accept4),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    };
-    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
-}
-
 static int sandbox(void)
 {
     struct rlimit memory = { 256ul << 20, 256ul << 20 }, files = { 8, 8 }, none = { 0, 0 };
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 ||
         prctl(PR_SET_DUMPABLE, 0) < 0 || setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
         setrlimit(RLIMIT_CORE, &none) < 0 || setrlimit(RLIMIT_NPROC, &none) < 0 ||
-        setrlimit(RLIMIT_FSIZE, &none) < 0 || setrlimit(RLIMIT_MEMLOCK, &none) < 0) {
+        setrlimit(RLIMIT_FSIZE, &none) < 0 || setrlimit(RLIMIT_MEMLOCK, &none) < 0)
         return -1;
-    }
-    return base_landlock_deny_all() == 0 && seccomp_base() == 0 ? 0 : -1;
+    return base_landlock_deny_all() == 0 && seccomp_install_phase(0) == 0 ? 0 : -1;
 }
 
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
@@ -212,7 +209,7 @@ void pump_main(struct pump_args *a)
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) fail("accept");
     }
     close(listener);
-    if (seccomp_accepted() < 0) fail("sandbox unavailable");
+    if (seccomp_install_phase(1) < 0) fail("sandbox unavailable");
     if (peer.sin6_family != AF_INET6 || !IN6_IS_ADDR_LINKLOCAL(&peer.sin6_addr) ||
         peer.sin6_scope_id != (uint32_t)a->ifindex) {
         status_send("handshake-failed");
@@ -235,16 +232,11 @@ void pump_main(struct pump_args *a)
     }
     status_send("paired");
     /* The broker shuts its end of the status socket down to stop the pump. */
-    char detail[128] = "";
+    char detail[128] = "", closed_msg[192];
     int pumped = extdisplay_broker_pump(ssl, tcp, PUMP_PLAIN, PUMP_STATUS, detail, sizeof detail);
     /* close_notify is queued: FIN after it, then up to 250 ms for the peer
      * to close too, so the reset of the abortive close cannot overtake it. */
     drain_peer_close(tcp);
-    for (size_t i = 0; detail[i]; i++) {
-        unsigned char c = (unsigned char)detail[i];
-        if (c < 0x20 || c > 0x7e) detail[i] = ' ';
-    }
-    char closed_msg[192];
     if (detail[0]) snprintf(closed_msg, sizeof closed_msg, "closed %s", detail);
     else snprintf(closed_msg, sizeof closed_msg, "%s", pumped == 0 ? "closed" : "closed error");
     status_send(closed_msg);

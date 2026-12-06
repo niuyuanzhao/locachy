@@ -466,7 +466,9 @@ class PreparedBuilder(m.LocalBuild):
         self.script.write_text(self.script.read_text().replace('/run/netns/locachy-net',
                                                                str(self.root / 'no-netns'))
                                .replace("sys.path.insert(0, '/usr/local/lib/locachy')",
-                                        f"sys.path.insert(0, {str(installed_helper)!r})"))
+                                        f"sys.path.insert(0, {str(installed_helper)!r})")
+                               .replace('/usr/local/lib/locachy/locachy_transaction.py',
+                                        str(installed_helper / 'locachy_transaction.py')))
         self.command('getent', ':')
         self.command('modprobe', ':')
         self.command('mount', 'printf "mount %s\\n" "$*" >>"$TEST_LOG"')
@@ -676,7 +678,7 @@ class PreparedBuilder(m.LocalBuild):
         self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
         self.env['LOCACHY_BUILD_JOBS'] = '6'
         # The scratch builder must find its source-tree helpers just as the real one does.
-        for sibling in ('locachy_aur.py', 'locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_upstream.py'):
+        for sibling in ('locachy_aur.py', 'locachy_rc.sh', 'locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_upstream.py'):
             shutil.copyfile(m.SOURCE.with_name(sibling), self.script.with_name(sibling))
         self.script.write_text(self.script.read_text()
                                .replace('/run/locachy-makepkg.conf', str(self.root / 'makepkg.conf'))

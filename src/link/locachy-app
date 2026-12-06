@@ -238,6 +238,21 @@ vm_qmp() { # SOCK COMMAND [TIMEOUT_SECONDS]
     vm_tool qmp "$1" "$2" "${3:-3}"
 }
 
+vm_pos_int() { # NAME KEY VAL
+    [[ "$3" =~ ^[1-9][0-9]*$ ]] || die "$1: invalid $2 ($3)"
+}
+
+vm_in_set() { # NAME KEY VAL EXPECTED_LABEL PATTERN...
+    local name=$1 key=$2 val=$3 label=$4 p
+    shift 4
+    for p in "$@"; do [ "$val" = "$p" ] && return 0; done
+    die "$name: unknown $key \"$val\" (expected $label)"
+}
+
+vm_bool_ok() { # NAME KEY VAL
+    [ "$3" = 0 ] || [ "$3" = 1 ] || die "$1: $2 must be 0 or 1"
+}
+
 # Build the foreground launcher command for a vm="1" app into vm_cmd.
 vm_command() { # NAME QMP_SOCK
     local name="$1" qmp_sock="$2" kind display mem cpus iso vname nic bus virtio_iso
@@ -250,43 +265,24 @@ vm_command() { # NAME QMP_SOCK
     winmaint)
         [ -x "$WINMAINT_TOOL" ] || die "$name: $WINMAINT_TOOL is not installed"
         vm_cmd=("$WINMAINT_TOOL" vm --display "$display" --qmp-sock "$qmp_sock")
-        mem=$(conf_value "$name" vm_memory)
-        cpus=$(conf_value "$name" vm_cpus)
-        iso=$(conf_value "$name" vm_iso)
-        if [ -n "$mem" ]; then
-            [[ "$mem" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid vm_memory ($mem)"
-            vm_cmd+=(--memory "$mem")
-        fi
-        if [ -n "$cpus" ]; then
-            [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid vm_cpus ($cpus)"
-            vm_cmd+=(--cpus "$cpus")
-        fi
-        if [ -n "$iso" ]; then
-            case $iso in /*) ;; *) die "$name: vm_iso must be an absolute path: $iso" ;; esac
-            vm_iso_ok "$name" vm_iso "$iso"
-            vm_cmd+=(--iso "$iso")
-        fi
+        mem=$(conf_value "$name" vm_memory); [ -z "$mem" ] || { vm_pos_int "$name" vm_memory "$mem"; vm_cmd+=(--memory "$mem"); }
+        cpus=$(conf_value "$name" vm_cpus); [ -z "$cpus" ] || { vm_pos_int "$name" vm_cpus "$cpus"; vm_cmd+=(--cpus "$cpus"); }
+        for _iso_spec in "vm_iso:--iso" "vm_virtio_iso:--virtio-iso"; do
+            _k=${_iso_spec%%:*} _flag=${_iso_spec#*:}
+            iso=$(conf_value "$name" "$_k")
+            [ -n "$iso" ] || continue
+            case $iso in /*) ;; *) die "$name: $_k must be an absolute path: $iso" ;; esac
+            vm_iso_ok "$name" "$_k" "$iso"
+            vm_cmd+=("$_flag" "$iso")
+        done
         nic=$(conf_value "$name" vm_nic)
-        if [ -n "$nic" ]; then
-            case $nic in virtio|e1000e) ;; *) die "$name: unknown vm_nic \"$nic\" for winmaint (expected virtio or e1000e)" ;; esac
-            vm_cmd+=(--nic "$nic")
-        fi
+        [ -z "$nic" ] || { [ "$nic" = virtio ] || [ "$nic" = e1000e ] || die "$name: unknown vm_nic \"$nic\" for winmaint (expected virtio or e1000e)"; vm_cmd+=(--nic "$nic"); }
         bus=$(conf_value "$name" vm_disk_bus)
-        if [ -n "$bus" ]; then
-            case $bus in virtio|nvme) ;; *) die "$name: unknown vm_disk_bus \"$bus\" for winmaint (expected virtio or nvme)" ;; esac
-            vm_cmd+=(--disk-bus "$bus")
-        fi
-        virtio_iso=$(conf_value "$name" vm_virtio_iso)
-        if [ -n "$virtio_iso" ]; then
-            case $virtio_iso in /*) ;; *) die "$name: vm_virtio_iso must be an absolute path: $virtio_iso" ;; esac
-            vm_iso_ok "$name" vm_virtio_iso "$virtio_iso"
-            vm_cmd+=(--virtio-iso "$virtio_iso")
-        fi
+        [ -z "$bus" ] || { [ "$bus" = virtio ] || [ "$bus" = nvme ] || die "$name: unknown vm_disk_bus \"$bus\" for winmaint (expected virtio or nvme)"; vm_cmd+=(--disk-bus "$bus"); }
         ;;
     compute)
         [ -x "$COMPUTE_TOOL" ] || die "$name: $COMPUTE_TOOL is not installed"
-        vname=$(conf_value "$name" vm_name)
-        [ -n "$vname" ] || vname=$name
+        vname=$(conf_value "$name" vm_name); [ -n "$vname" ] || vname=$name
         valid_name "$vname" || die "$name: invalid vm_name ($vname)"
         vm_cmd=("$COMPUTE_TOOL" vm run "$vname" --display "$display" --qmp-sock "$qmp_sock")
         ;;
@@ -300,61 +296,40 @@ vm_command() { # NAME QMP_SOCK
             vm_custom_build "$name" "$qmp_sock" "$3"
         fi
         ;;
-    *)
-        die "$name: unknown vm_kind \"$kind\" (expected winmaint, compute, or custom)"
-        ;;
+    *) die "$name: unknown vm_kind \"$kind\" (expected winmaint, compute, or custom)" ;;
     esac
 }
 
 # The vm_* keys a VM's configuration may have; any other vm_* key is refused.
 VM_KEYS=" vm_kind vm_name vm_freeze vm_display vm_memory vm_cpus vm_iso vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_virtio_iso vm_os vm_nic vm_gpu vm_disk_bus vm_audio vm_attach vm_detach "
 VM_STATE="${LOCACHY_VM_STATE:-/var/lib/locachy/vms}"
-vm_drop=()
-vm_helpers=()
-vm_need_tpm=0
-vm_need_vfs=0
-vm_vfs_dir=
+vm_drop=() vm_helpers=() vm_need_tpm=0 vm_need_vfs=0 vm_vfs_dir=
 
 vm_check_keys() { # NAME: refuse unknown vm_* keys and keys that do not apply to the kind
-    local name="$1" key kind
+    local name="$1" key kind custom_only=
     [ "${APP_CONFIG_NAME:-}" = "$name" ] || load_config_snapshot "$name"
     for key in "${!APP_CONF[@]}"; do
         case $key in
         vm_*)
-            case $VM_KEYS in
-            *" $key "*) ;;
-            *) die "$name: unknown $key in $CONT_CONF/$name.conf (the vm_* keys are a closed set: see VM-APPS.md)" ;;
-            esac
-            ;;
+            case $VM_KEYS in *" $key "*) ;; *) die "$name: unknown $key in $CONT_CONF/$name.conf (the vm_* keys are a closed set: see VM-APPS.md)" ;; esac ;;
         esac
     done
     kind=$(conf_value "$name" vm_kind)
     case $kind in
-    winmaint)
-        # winmaint takes its NIC, disk bus and virtio-win ISO (locachy-winmaint's
-        # --nic, --disk-bus, --virtio-iso); the other custom-only keys do not apply.
-        for key in vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_os vm_gpu vm_audio; do
-            [ -z "$(conf_value "$name" "$key")" ] || die "$name: $key is for vm_kind custom only (vm_kind is $kind)"
-        done
-        ;;
-    compute)
-        for key in vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_virtio_iso vm_os vm_nic vm_gpu vm_disk_bus vm_audio; do
-            [ -z "$(conf_value "$name" "$key")" ] || die "$name: $key is for vm_kind custom only (vm_kind is $kind)"
-        done
-        ;;
+    winmaint) custom_only="vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_os vm_gpu vm_audio" ;;
+    compute)  custom_only="vm_base vm_disk vm_uefi vm_tpm vm_share_home vm_virtio_iso vm_os vm_nic vm_gpu vm_disk_bus vm_audio" ;;
     esac
+    for key in $custom_only; do
+        [ -z "$(conf_value "$name" "$key")" ] || die "$name: $key is for vm_kind custom only (vm_kind is $kind)"
+    done
     if [ "$kind" = compute ]; then
         for key in vm_memory vm_cpus vm_iso; do
             [ -z "$(conf_value "$name" "$key")" ] || die "$name: $key does not apply to vm_kind compute (the VM keeps its own hardware)"
         done
-    fi
-    if [ "$kind" != compute ] && [ -n "$(conf_value "$name" vm_name)" ]; then
+        local vname; vname=$(conf_value "$name" vm_name)
+        [ -z "$vname" ] || valid_name "$vname" || die "$name: invalid vm_name ($vname)"
+    elif [ -n "$(conf_value "$name" vm_name)" ]; then
         die "$name: vm_name applies to vm_kind compute only"
-    fi
-    # Checked here, not only in vm_command: start NAME COMMAND... skips that,
-    # and the name goes into /run/locachy/compute/vm-NAME as real root.
-    if [ "$kind" = compute ] && [ -n "$(conf_value "$name" vm_name)" ]; then
-        valid_name "$(conf_value "$name" vm_name)" || die "$name: invalid vm_name ($(conf_value "$name" vm_name))"
     fi
 }
 
@@ -575,54 +550,40 @@ vm_custom_build() { # NAME QMP_SOCK WANT_NET
     local os base disk iso virtio_iso mem cpus display uefi tpm share_home nic gpu bus audio
     local state_dir disk_path disk_fmt qemu
     local iso_boot=1 blank=0 seed= record=()
-    vm_need_tpm=0
-    vm_need_vfs=0
-    vm_vfs_dir=
-    vm_state_used=
+    vm_need_tpm=0 vm_need_vfs=0 vm_vfs_dir= vm_state_used=
     vm_check_keys "$name"
-    os=$(conf_value "$name" vm_os)
-    [ -n "$os" ] || os=linux
-    case $os in
-    linux|windows) ;;
-    *) die "$name: unknown vm_os \"$os\" (expected linux or windows)" ;;
-    esac
+    os=$(conf_value "$name" vm_os); [ -n "$os" ] || os=linux
+    vm_in_set "$name" vm_os "$os" "linux or windows" linux windows
     base=$(conf_value "$name" vm_base)
     disk=$(conf_value "$name" vm_disk)
-    [ -n "$base" ] || [ -n "$disk" ] ||
-        die "$name: custom VM needs command=, vm_base=, or vm_disk= in $CONT_CONF/$name.conf"
-    [ -z "$base" ] || [ -z "$disk" ] ||
-        die "$name: set either vm_base= (overlay) or vm_disk= (direct image), not both"
+    [ -n "$base" ] || [ -n "$disk" ] || die "$name: custom VM needs command=, vm_base=, or vm_disk= in $CONT_CONF/$name.conf"
+    [ -z "$base" ] || [ -z "$disk" ] || die "$name: set either vm_base= (overlay) or vm_disk= (direct image), not both"
     mem=$(conf_value "$name" vm_memory); [ -n "$mem" ] || mem=4096
     cpus=$(conf_value "$name" vm_cpus); [ -n "$cpus" ] || cpus=4
     display=$(conf_value "$name" vm_display); [ -n "$display" ] || display=gtk
-    [[ "$mem" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid vm_memory ($mem)"
-    [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid vm_cpus ($cpus)"
+    vm_pos_int "$name" vm_memory "$mem"
+    vm_pos_int "$name" vm_cpus "$cpus"
     [[ "$display" =~ ^[A-Za-z0-9][A-Za-z0-9_,=.-]{0,63}$ ]] || die "$name: invalid vm_display ($display)"
-    uefi=$(conf_value "$name" vm_uefi)
-    [ -n "$uefi" ] || { [ "$os" = windows ] && uefi=1 || uefi=0; }
+    uefi=$(conf_value "$name" vm_uefi); [ -n "$uefi" ] || { [ "$os" = windows ] && uefi=1 || uefi=0; }
     tpm=$(conf_value "$name" vm_tpm)
     if [ -z "$tpm" ]; then
         tpm=0
         [ "$os" = windows ] && command -v "${LOCACHY_SWTPM:-swtpm}" >/dev/null 2>&1 && tpm=1
     fi
     share_home=$(conf_value "$name" vm_share_home); [ -n "$share_home" ] || share_home=0
-    # virtio-blk (iothread, io_uring) and virtio-net are the fast defaults. A
-    # Windows guest's are decided once its disk and virtio-win are known (below).
-    nic=$(conf_value "$name" vm_nic)
-    [ -n "$nic" ] || [ "$os" = windows ] || nic=virtio
+    nic=$(conf_value "$name" vm_nic); [ -n "$nic" ] || [ "$os" = windows ] || nic=virtio
     gpu=$(conf_value "$name" vm_gpu); [ -n "$gpu" ] || gpu=2d
-    bus=$(conf_value "$name" vm_disk_bus)
-    [ -n "$bus" ] || [ "$os" = windows ] || bus=virtio
+    bus=$(conf_value "$name" vm_disk_bus); [ -n "$bus" ] || [ "$os" = windows ] || bus=virtio
     audio=$(conf_value "$name" vm_audio); [ -n "$audio" ] || audio=0
-    case $uefi in 0|1) ;; *) die "$name: vm_uefi must be 0 or 1" ;; esac
-    case $tpm in 0|1) ;; *) die "$name: vm_tpm must be 0 or 1" ;; esac
-    case $share_home in 0|1) ;; *) die "$name: vm_share_home must be 0 or 1" ;; esac
-    case $audio in 0|1) ;; *) die "$name: vm_audio must be 0 or 1" ;; esac
-    [ -z "$nic" ] || case $nic in virtio|e1000e) ;; *) die "$name: unknown vm_nic \"$nic\" (expected virtio or e1000e)" ;; esac
-    case $gpu in 2d|gl) ;; *) die "$name: unknown vm_gpu \"$gpu\" (expected 2d or gl)" ;; esac
+    vm_bool_ok "$name" vm_uefi "$uefi"
+    vm_bool_ok "$name" vm_tpm "$tpm"
+    vm_bool_ok "$name" vm_share_home "$share_home"
+    vm_bool_ok "$name" vm_audio "$audio"
+    [ -z "$nic" ] || vm_in_set "$name" vm_nic "$nic" "virtio or e1000e" virtio e1000e
+    vm_in_set "$name" vm_gpu "$gpu" "2d or gl" 2d gl
     [ "$gpu" = gl ] && [ "$os" = windows ] && die "$name: vm_gpu=\"gl\" (virgl) is for Linux guests only"
-    [ -z "$bus" ] || case $bus in virtio|nvme|sata) ;; *) die "$name: unknown vm_disk_bus \"$bus\" (expected virtio, nvme, or sata)" ;; esac
-    case $display in gtk|sdl|none) ;; *) die "$name: unknown vm_display \"$display\" (expected gtk, sdl, or none)" ;; esac
+    [ -z "$bus" ] || vm_in_set "$name" vm_disk_bus "$bus" "virtio, nvme, or sata" virtio nvme sata
+    vm_in_set "$name" vm_display "$display" "gtk, sdl, or none" gtk sdl none
 
     qemu=${LOCACHY_QEMU_BIN:-qemu-system-x86_64}
     command -v "$qemu" >/dev/null 2>&1 || die "$name: $qemu is not installed"
@@ -648,25 +609,16 @@ vm_custom_build() { # NAME QMP_SOCK WANT_NET
         if vm_disk_blank "$disk_path" "$disk_fmt"; then blank=1; fi
         if [ -z "$iso" ]; then
             iso=$(vm_winiso_path "$name" windows)
-            # The supplied installer boots first while the disk is blank (the
-            # installation); later the firmware's own order decides, which puts
-            # Windows Boot Manager first once Windows is installed.
             [ -z "$iso" ] || [ "$blank" = 1 ] || iso_boot=0
             [ -n "$iso" ] || [ "$blank" = 0 ] ||
                 vm_note "$name: its disk is blank and it has no Windows installation ISO: set vm_iso, or run locachy-winiso fetch windows"
         fi
         [ -n "$virtio_iso" ] || virtio_iso=$(vm_winiso_path "$name" virtio-win)
     fi
-    if [ -n "$iso" ]; then
-        vm_path_ok "$name" vm_iso "$iso"
-        vm_iso_ok "$name" vm_iso "$iso"
-        vm_app_can "$name" vm_iso r "$iso"
-    fi
-    if [ -n "$virtio_iso" ]; then
-        vm_path_ok "$name" vm_virtio_iso "$virtio_iso"
-        vm_iso_ok "$name" vm_virtio_iso "$virtio_iso"
-        vm_app_can "$name" vm_virtio_iso r "$virtio_iso"
-    fi
+    for _pair in "vm_iso:$iso" "vm_virtio_iso:$virtio_iso"; do
+        _k=${_pair%%:*} _v=${_pair#*:}
+        [ -z "$_v" ] || { vm_path_ok "$name" "$_k" "$_v"; vm_iso_ok "$name" "$_k" "$_v"; vm_app_can "$name" "$_k" r "$_v"; }
+    done
     if [ "$os" = windows ]; then
         # With virtio-win, Windows Setup loads viostor and NetKVM from the seed by itself.
         [ -z "$virtio_iso" ] || seed=$(vm_driver_seed "$name" "$virtio_iso" "$state_dir") || seed=
@@ -1144,15 +1096,98 @@ do_stop() {
     fi
     rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/tor-mode" "$APP_RUNTIME/$name.ready" \
           "$APP_RUNTIME/$name/vm-paused" "$(vm_qmp_sock "$name")" "$VM_STATE/$name/swtpm.sock" "$VM_STATE/$name/vfs-home.sock"
-    if [ "$(conf_value "$name" tor)" = 1 ]; then
+    tor_firewall_cleanup "$name" 1
+    # No host mounts to unmount: the private mount namespace dies with the
+    # subtree. Leave upper, work and data untouched.
+}
+
+# Remove an app's per-cgroup Tor firewall (strict=1 dies on failure when tor="1").
+tor_firewall_cleanup() { # NAME [strict]
+    local name=$1 strict=${2:-0}
+    if [ "$strict" = 1 ] && [ "$(conf_value "$name" tor)" = 1 ]; then
         "$TOR_ENFORCE" app-remove "$name" || die "$name: cannot remove its Tor firewall"
         rm -f "$APP_RUNTIME/$name/tor-firewall"
     elif [ -e "$APP_RUNTIME/$name/tor-firewall" ] && [ -x "$TOR_ENFORCE" ]; then
         "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall" ||
             printf 'locachy-app: %s: failed to remove Tor firewall (leaving marker)\n' "$name" >&2
     fi
-    # No host mounts to unmount: the private mount namespace dies with the
-    # subtree. Leave upper, work and data untouched.
+}
+
+read_caller_cg() {
+    local _line
+    caller_cg_rel= caller_cg=$CGROUP_BASE
+    while IFS= read -r _line; do
+        case $_line in 0::*) caller_cg_rel=${_line#0::}; caller_cg="$CGROUP_BASE$caller_cg_rel"; break ;; esac
+    done </proc/self/cgroup 2>/dev/null || true
+}
+
+prepare_launch_cg() { # NAME
+    cg=$(cg_path "$1")
+    mkdir -p "$cg"
+    chmod 0755 "$cg"
+    [ -w "$cg/cgroup.freeze" ] && [ -w "$cg/cgroup.kill" ] || die 'a writable cgroup v2 freezer and cgroup.kill are required'
+}
+
+setup_launch_net() { # NAME ALLOW_CLASH_PROXY(0|1)
+    if [ "$want_net" = 1 ] && [ -f "$CONT_CONF/$1.conf" ]; then
+        conf_set "$1" network 1
+    elif [ "$(conf_value "$1" network)" = 1 ]; then
+        want_net=1
+    fi
+    net_prefix=() net_args=(--net)
+    if [ "$want_net" = 1 ] && [ -e /run/netns/locachy-net ]; then
+        net_prefix=(nsenter --net=/run/netns/locachy-net)
+        net_args=()
+    fi
+    if [ "$want_net" = 1 ] && [ "$2" = 1 ] && rc_has_key service_clash && [ "$(rc_key_value clash_mode)" = proxy ]; then
+        export http_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT https_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT \
+            all_proxy=socks5://127.0.0.1:$LOCACHY_CLASH_PORT no_proxy=localhost,127.0.0.1,::1,.local,.ts.net
+        export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy NO_PROXY=$no_proxy
+    fi
+}
+
+# Ensure DIRS exist and are owned by UID:GID (optional MODE for first dir).
+ensure_owned_dirs() { # UID GID FIRST_MODE DIRS...
+    local _uid=$1 _gid=$2 _mode=$3 _d _idx _ug _m _need_first=0 _need=() _check=() _stats=()
+    shift 3
+    for _d in "$@"; do
+        if [ -d "$_d" ] && [ ! -L "$_d" ]; then _check+=("$_d")
+        elif [ -n "$_mode" ] && [ "$_d" = "$1" ]; then _need_first=1
+        else _need+=("$_d"); fi
+    done
+    if [ "${#_check[@]}" -gt 0 ]; then
+        mapfile -t _stats < <(stat -c '%u:%g %a' "${_check[@]}" 2>/dev/null || true)
+        if [ "${#_stats[@]}" -ne "${#_check[@]}" ]; then
+            [ -z "$_mode" ] || _need_first=1
+            _need+=("${_check[@]}")
+        else
+            for _idx in "${!_check[@]}"; do
+                read -r _ug _m <<<"${_stats[$_idx]}"
+                if [ -n "$_mode" ] && [ "${_check[$_idx]}" = "$1" ]; then
+                    [ "$_ug" = "$_uid:$_gid" ] && [ "$_m" = "$_mode" ] || _need_first=1
+                elif [ "$_ug" != "$_uid:$_gid" ]; then
+                    _need+=("${_check[$_idx]}")
+                fi
+            done
+        fi
+    fi
+    [ "$_need_first" = 0 ] || install -d -o "$_uid" -g "$_gid" -m "$_mode" "$1"
+    [ "${#_need[@]}" -eq 0 ] || install -d -o "$_uid" -g "$_gid" "${_need[@]}"
+}
+
+# Record host PID and start ticks before mounting namespace /proc.
+record_reaper_id() { # STATE_DIR [CG_PROCS]
+    local host_pid= start_ticks= key value rest stat_line stat_fields
+    while read -r key value rest; do [ "$key" = Pid: ] && { host_pid=$value; break; }; done </proc/self/status
+    read -r stat_line </proc/self/stat
+    stat_fields=${stat_line##*) }
+    read -r -a stat_fields <<<"$stat_fields"
+    start_ticks=${stat_fields[19]}
+    [ -n "$host_pid" ] && [ -n "$start_ticks" ] || { printf "locachy-app: cannot read reaper identity\n" >&2; exit 125; }
+    printf "%s %s\n" "$host_pid" "$start_ticks" >"$1/reaper.pid"
+    if [ -n "${2:-}" ]; then
+        printf "%s\n" "$host_pid" >>"$2" || { printf "locachy-app: failed to add the VM reaper to its cgroup; not started\n" >&2; exit 125; }
+    fi
 }
 
 # Run COMMAND... TARGET in the running container NAME as its programs run:
@@ -1270,34 +1305,17 @@ do_build() {
         chmod 0755 "$cbase/pkg-cache"
         build_rc=0
         "${net_prefix[@]}" unshare --mount --propagation private bash -euc '
-            cbase=$1; n_repo=$2; shift 2
+            cbase=$1; n_repo=$2; dev_fn=$3; shift 3
+            eval "$dev_fn"
             root=$cbase/merged
             mount -t overlay overlay -o "lowerdir=/,upperdir=$cbase/upper.new,workdir=$cbase/work.new" "$root"
-            # Package installation needs proc and basic devices, not the host
-            # runtime sockets, input devices, disks or DRM card nodes.
             mkdir -p "$root"/{dev,proc,sys,run,tmp,var/lib/locachy}
             mount -t proc proc "$root/proc" -o nosuid,noexec,nodev
             mount -t sysfs sys "$root/sys" -o nosuid,noexec,nodev,ro
             mount -t tmpfs run "$root/run" -o mode=0755,nosuid,nodev
             mount -t tmpfs tmp "$root/tmp" -o mode=1777,nosuid,nodev
             mount -t tmpfs hidden "$root/var/lib/locachy" -o mode=0755,nosuid,nodev,size=1m
-            mount -t tmpfs dev "$root/dev" -o mode=0755,nosuid,nodev
-            for d in null zero full random urandom tty; do
-                [ -e "/dev/$d" ] || continue
-                touch "$root/dev/$d"
-                mount --bind "/dev/$d" "$root/dev/$d"
-            done
-            mkdir -p "$root/dev/pts" "$root/dev/shm"
-            mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666
-            mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev
-            ln -sf pts/ptmx "$root/dev/ptmx"
-            ln -sf /proc/self/fd "$root/dev/fd"
-            ln -sf /proc/self/fd/0 "$root/dev/stdin"
-            ln -sf /proc/self/fd/1 "$root/dev/stdout"
-            ln -sf /proc/self/fd/2 "$root/dev/stderr"
-            # Concurrent container builds read the shared host package cache
-            # read-only and download only uncached packages into their own
-            # private directory; completed archives are promoted below.
+            locachy_mount_dev --full "$root"
             mkdir -p "$root/var/cache/pacman/pkg" "$root/var/cache/locachy-pkgs" "$root/run/locachy-pkg-cache"
             mount --bind -o ro /var/cache/pacman/pkg "$root/var/cache/pacman/pkg"
             mount --bind "$cbase/pkg-cache" "$root/run/locachy-pkg-cache"
@@ -1315,8 +1333,6 @@ do_build() {
                 mapfile -t files < <(/usr/local/bin/locachy-build --files "$root" "$@")
                 $in_build pacman -U --needed --noconfirm --asdeps "${cache_args[@]}" "${files[@]}"
                 $in_build pacman -D --asexplicit "$@" >/dev/null
-                # The libraries its AUR programs need (the host may have moved
-                # on since they were built): "PACKAGE LIBRARY" for each missing.
                 for p in $(for f in "${files[@]}"; do bsdtar -xOf "$f" .PKGINFO | sed -n "s/^pkgname = //p"; done); do
                     chroot "$root" pacman -Qlq "$p" | while read -r f; do
                         [ -f "$root$f" ] && [ ! -L "$root$f" ] || continue
@@ -1326,7 +1342,7 @@ do_build() {
                     done
                 done | sort -u >"$cbase/missing"
             fi
-        ' bash "$cbase" "${#repo_pkgs[@]}" "${repo_pkgs[@]}" "${aur_pkgs[@]}" || build_rc=$?
+        ' bash "$cbase" "${#repo_pkgs[@]}" "$(declare -f locachy_mount_dev)" "${repo_pkgs[@]}" "${aur_pkgs[@]}" || build_rc=$?
         if [ "$build_rc" -eq 0 ]; then
             # Promote signatures before archives so concurrent readers never see
             # a newly cached package before its signature is in place.
@@ -1395,13 +1411,7 @@ do_rollback() {
 do_remove() {
     local name="$1" cbase="$CONT_BASE/$1" was_vm=0
     is_vm "$name" && was_vm=1
-    if [ "$(conf_value "$name" tor)" = 1 ]; then
-        "$TOR_ENFORCE" app-remove "$name" || die "$name: cannot remove its Tor firewall"
-        rm -f "$APP_RUNTIME/$name/tor-firewall"
-    elif [ -e "$APP_RUNTIME/$name/tor-firewall" ] && [ -x "$TOR_ENFORCE" ]; then
-        "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall" ||
-            printf 'locachy-app: %s: failed to remove Tor firewall (leaving marker)\n' "$name" >&2
-    fi
+    tor_firewall_cleanup "$name" 1
     [ ! -e "$CONT_CONF/$name.conf" ] && [ ! -L "$CONT_CONF/$name.conf" ] ||
         config_action remove "$CONT_CONF/$name.conf" ||
         die "$name: $CONT_CONF/$name.conf is not a regular file: nothing removed; remove it by hand"
@@ -1830,94 +1840,43 @@ shared_wayland=${LOCACHY_WAYLAND_DISPLAY:-locachy-0}
 
 if is_vm "$name"; then
     [ -x "$APP_INIT" ] || die "container reaper is not installed: $APP_INIT"
-    for tool in unshare mount mkfifo; do
-        command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
-    done
-    if [ "$want_net" = 1 ] && [ -f "$CONT_CONF/$name.conf" ]; then
-        conf_set "$name" network 1
-    elif [ "$(conf_value "$name" network)" = 1 ]; then
-        want_net=1
-    fi
+    for tool in unshare mount mkfifo; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required"; done
+    setup_launch_net "$name" 1
     vm_kind=$(conf_value "$name" vm_kind)
     vm_check_keys "$name"
-    vm_drop=()
-    vm_run_as_user=0
+    vm_drop=() vm_run_as_user=0
     vm_set_drop
     [ "${#vm_drop[@]}" -gt 0 ] && vm_run_as_user=1
-    vm_hook "$name" vm_attach
-    vm_attach_cmd=("${vm_hook_cmd[@]}")
-    vm_hook "$name" vm_detach
-    vm_detach_want=("${vm_hook_cmd[@]}")
+    vm_hook "$name" vm_attach; vm_attach_cmd=("${vm_hook_cmd[@]}")
+    vm_hook "$name" vm_detach; vm_detach_want=("${vm_hook_cmd[@]}")
     [ "${#vm_attach_cmd[@]}" -eq 0 ] || [ "${#vm_detach_want[@]}" -gt 0 ] ||
         die "$name: vm_attach needs vm_detach (its disk would stay attached); not started"
-    # Every VM keeps its own state directory (owned by uid 1000 when dropped)
-    # so QEMU/swtpm/virtiofsd can create sockets there even when unprivileged.
     vm_sdir=$(vm_state_dir "$name") || exit 1
     qmp_sock=$(vm_qmp_sock "$name")
-    if [ $# -eq 0 ]; then
-        vm_command "$name" "$qmp_sock" "$want_net"
-        set -- "${vm_cmd[@]}"
-    fi
-    cg=$(cg_path "$name")
-    mkdir -p "$cg"
-    chmod 0755 "$cg"
-    [ -w "$cg/cgroup.freeze" ] && [ -w "$cg/cgroup.kill" ] || die 'a writable cgroup v2 freezer and cgroup.kill are required'
-    # Fail closed, as containers do: on locachy-net when it exists, else a
-    # private namespace with loopback only (never the host network).
-    net_prefix=()
-    net_args=(--net)
-    if [ "$want_net" = 1 ] && [ -e /run/netns/locachy-net ]; then
-        net_prefix=(nsenter --net=/run/netns/locachy-net)
-        net_args=()
-    fi
-    if [ "$want_net" = 1 ] && rc_has_key service_clash && [ "$(rc_key_value clash_mode)" = proxy ]; then
-        export http_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT https_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT \
-            all_proxy=socks5://127.0.0.1:$LOCACHY_CLASH_PORT
-        export no_proxy=localhost,127.0.0.1,::1,.local,.ts.net
-        export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy NO_PROXY=$no_proxy
-    fi
-    vm_uid=0; vm_gid=0; vm_uhome=/root
+    if [ $# -eq 0 ]; then vm_command "$name" "$qmp_sock" "$want_net"; set -- "${vm_cmd[@]}"; fi
+    prepare_launch_cg "$name"
+    vm_uid=0 vm_gid=0 vm_uhome=/root
     if [ "$vm_run_as_user" = 1 ]; then
         IFS=: read -r _ _ vm_uid vm_gid _ vm_uhome _ <<<"$(getent passwd "$APP_UID" || true)"
         [ -n "$vm_uid" ] && [ -n "$vm_gid" ] || die "there is no user with uid $APP_UID: create it with locachy-setup"
     fi
     if [ "$vm_kind" = compute ] && [ "$vm_run_as_user" = 1 ]; then
-        # locachy-compute runs as uid 1000 and keeps this VM's run directory
-        # (/run/locachy/compute/vm-NAME) there; the name was checked above.
-        compute_vname=$(conf_value "$name" vm_name)
-        [ -n "$compute_vname" ] || compute_vname=$name
+        compute_vname=$(conf_value "$name" vm_name); [ -n "$compute_vname" ] || compute_vname=$name
         install -d -m 0711 /run/locachy/compute
         install -d -o "$vm_uid" -g "$vm_gid" -m 0700 "/run/locachy/compute/vm-$compute_vname"
     fi
-    vm_audio_pw=
-    vm_audio_pulse=
-    if [ -S "$PULSE_SOCKETS/native" ]; then
-        vm_audio_pulse="unix:$PULSE_SOCKETS/native"
-    elif [ "$vm_run_as_user" = 0 ] && [ -S "$RUNTIME_DIR/pulse/native" ]; then
-        vm_audio_pulse="unix:$RUNTIME_DIR/pulse/native"
-    fi
-    if [ -S "$PIPEWIRE_SOCKETS/pipewire-0" ]; then
-        vm_audio_pw="$PIPEWIRE_SOCKETS/pipewire-0"
-    elif [ "$vm_run_as_user" = 0 ] && [ -S "$RUNTIME_DIR/pipewire-0" ]; then
-        vm_audio_pw="$RUNTIME_DIR/pipewire-0"
-    fi
+    vm_audio_pw= vm_audio_pulse=
+    if [ -S "$PULSE_SOCKETS/native" ]; then vm_audio_pulse="unix:$PULSE_SOCKETS/native"
+    elif [ "$vm_run_as_user" = 0 ] && [ -S "$RUNTIME_DIR/pulse/native" ]; then vm_audio_pulse="unix:$RUNTIME_DIR/pulse/native"; fi
+    if [ -S "$PIPEWIRE_SOCKETS/pipewire-0" ]; then vm_audio_pw="$PIPEWIRE_SOCKETS/pipewire-0"
+    elif [ "$vm_run_as_user" = 0 ] && [ -S "$RUNTIME_DIR/pipewire-0" ]; then vm_audio_pw="$RUNTIME_DIR/pipewire-0"; fi
     open_ready_fifo "$name"
     rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/tor-mode" "$APP_RUNTIME/$name.ready" \
           "$APP_RUNTIME/$name/vm-paused" "$qmp_sock" "$vm_sdir/swtpm.sock" "$vm_sdir/vfs-home.sock"
-    caller_cg=$CGROUP_BASE
-    while IFS= read -r _cg_line; do
-        case $_cg_line in 0::*) caller_cg="$CGROUP_BASE${_cg_line#0::}"; break ;; esac
-    done </proc/self/cgroup 2>/dev/null || true
+    read_caller_cg
     printf '0\n' >"$cg/cgroup.freeze"
     printf '%s\n' "$$" >"$cg/cgroup.procs"
-    # Helpers (swtpm, virtiofsd) start AFTER entering app_NAME so freeze and
-    # stop cover them alongside QEMU, and run under the same uid/group drop.
-    # The trap comes first: a helper that fails or times out (die) stops the
-    # ones already started, and app_NAME is left without processes.
     trap 'vm_helper_stop; vm_run_detach "$name"' EXIT
-    # Its disk, attached by its configuration's hook as root and handed to the
-    # VM's user; detached once it ends (the EXIT trap, the ends below, and
-    # do_stop after cgroup.kill). A failed attach starts nothing.
     if [ "${#vm_attach_cmd[@]}" -gt 0 ]; then
         vm_owner_gid=$(id -g "$APP_UID" 2>/dev/null) || die "there is no user with uid $APP_UID: create it with locachy-setup"
         "${vm_attach_cmd[@]}" --owner "$APP_UID:$vm_owner_gid" </dev/null {READY_FD}>&- {APP_LOCK_FD}>&- ||
@@ -1926,11 +1885,7 @@ if is_vm "$name"; then
     fi
     if [ "$vm_need_tpm" = 1 ]; then
         tpm_state="$vm_sdir/swtpm"
-        if [ "$vm_run_as_user" = 1 ]; then
-            install -d -o "$vm_uid" -g "$vm_gid" -m 0700 "$tpm_state"
-        else
-            mkdir -p -m 0700 "$tpm_state"
-        fi
+        if [ "$vm_run_as_user" = 1 ]; then install -d -o "$vm_uid" -g "$vm_gid" -m 0700 "$tpm_state"; else mkdir -p -m 0700 "$tpm_state"; fi
         vm_start_helper "$name" "$vm_sdir/swtpm.sock" "cannot build the swtpm command" \
             swtpm-argv --state-dir "$tpm_state" --sock "$vm_sdir/swtpm.sock"
     fi
@@ -1942,28 +1897,14 @@ if is_vm "$name"; then
         display=$1; init=$2; ready_fd=$3; host_runtime=$4; state_dir=$5; qmp_sock=$6
         pulse_srv=$7; pw_sock=$8; rc_conf=$9; cg_procs=${10}; want_net=${11}
         run_user=${12}; uid=${13}; gid=${14}; uhome=${15}; vm_sdir=${16}
-        pw_sockets=${17}; pulse_sockets=${18}; sys_lang=${19}; shift 19
-        host_pid=; start_ticks=
-        while read -r key value rest; do
-            if [ "$key" = Pid: ]; then host_pid=$value; break; fi
-        done </proc/self/status
-        read -r stat_line </proc/self/stat
-        stat_fields=${stat_line##*) }
-        read -r -a stat_fields <<<"$stat_fields"
-        start_ticks=${stat_fields[19]}
-        [ -n "$host_pid" ] && [ -n "$start_ticks" ] || { printf "locachy-app: cannot read reaper identity\n" >&2; exit 125; }
-        printf "%s %s\n" "$host_pid" "$start_ticks" >"$state_dir/reaper.pid"
-        if [ -n "$cg_procs" ]; then
-            printf "%s\n" "$host_pid" >>"$cg_procs" || { printf "locachy-app: failed to add the VM reaper to its cgroup; not started\n" >&2; exit 125; }
-        fi
+        pw_sockets=${17}; pulse_sockets=${18}; sys_lang=${19}; reaper_fn=${20}; shift 20
+        eval "$reaper_fn"
+        record_reaper_id "$state_dir" "$cg_procs"
         ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in VM namespace\n" >&2
         if [ "$want_net" = 1 ] && [ -f /etc/netns/locachy-net/resolv.conf ]; then
             mount --bind -o ro /etc/netns/locachy-net/resolv.conf /etc/resolv.conf || { printf "locachy-app: the container has no resolv.conf of the network; not started\n" >&2; exit 125; }
         fi
         if [ "$run_user" = 1 ]; then
-            # Project only the display socket (and restricted sound) into a
-            # tmpfs owned by uid 1000 so unprivileged QEMU never needs access
-            # to root'\''s 0700 /run/user/0.
             vm_run="$vm_sdir/run"
             install -d -o "$uid" -g "$gid" -m 0700 "$vm_run"
             mount -t tmpfs -o "mode=0700,uid=$uid,gid=$gid,nosuid,nodev" vmrun "$vm_run"
@@ -1980,39 +1921,27 @@ if is_vm "$name"; then
                 mount --bind -o ro "$pw_sockets" "$vm_run/pipewire"
                 pw_sock="$vm_run/pipewire/pipewire-0"
             fi
-            export XDG_RUNTIME_DIR="$vm_run"
-            export HOME="$uhome"
+            export XDG_RUNTIME_DIR="$vm_run" HOME="$uhome"
         else
             export XDG_RUNTIME_DIR="$host_runtime"
         fi
-        export LOCACHY_APP_READY_FD="$ready_fd"
-        export LOCACHY_VM_QMP_SOCK="$qmp_sock"
-        export WAYLAND_DISPLAY="$display"
-        export GDK_BACKEND="wayland"
-        export SDL_VIDEODRIVER="wayland"
+        export LOCACHY_APP_READY_FD="$ready_fd" LOCACHY_VM_QMP_SOCK="$qmp_sock" WAYLAND_DISPLAY="$display" \
+            GDK_BACKEND="wayland" SDL_VIDEODRIVER="wayland"
         unset WAYLAND_SOCKET DISPLAY XAUTHORITY SEATD_SOCK LOCACHY_APP_UID LOCACHY_APP_GID LOCACHY_APP_NO_NEW_PRIVS
-        if [ -n "$pulse_srv" ]; then
-            export PULSE_SERVER="$pulse_srv"
-        fi
-        if [ -n "$pw_sock" ]; then
-            export PIPEWIRE_REMOTE="$pw_sock"
-        fi
-        if [ -n "$sys_lang" ]; then
-            export LANG="$sys_lang"
-            export LANGUAGE="${sys_lang%%.*}:en_US"
-        fi
+        [ -z "$pulse_srv" ] || export PULSE_SERVER="$pulse_srv"
+        [ -z "$pw_sock" ] || export PIPEWIRE_REMOTE="$pw_sock"
+        [ -z "$sys_lang" ] || export LANG="$sys_lang" LANGUAGE="${sys_lang%%.*}:en_US"
         exec "$init" "$@"
     ' bash "$shared_wayland" "$APP_INIT" "$READY_FD" "$RUNTIME_DIR" "$APP_RUNTIME/$name" "$qmp_sock" \
         "$vm_audio_pulse" "$vm_audio_pw" "$RC_CONF" "$([ "$CGROUP_BASE" != /sys/fs/cgroup ] && printf '%s/cgroup.procs' "$cg" || true)" \
         "$want_net" "$vm_run_as_user" "$vm_uid" "$vm_gid" "$vm_uhome" "$vm_sdir" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" \
-        "${RC_CONF_MAP[language]:-}" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
+        "${RC_CONF_MAP[language]:-}" "$(declare -f record_reaper_id)" ${vm_drop[@]+"${vm_drop[@]}"} "$@" {APP_LOCK_FD}>&- &
     launcher=$!
     if ! launch_ready "$name" "$launcher"; then
         vm_helper_stop
         leave_failed_launch "$caller_cg" "$cg"
         vm_run_detach "$name" || true
-        rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/vm-paused" "$qmp_sock" \
-              "$vm_sdir/swtpm.sock" "$vm_sdir/vfs-home.sock"
+        rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/vm-paused" "$qmp_sock" "$vm_sdir/swtpm.sock" "$vm_sdir/vfs-home.sock"
         exit 125
     fi
     unlock_app
@@ -2025,12 +1954,7 @@ if is_vm "$name"; then
     [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
     exit "$status"
 fi
-# The shared Xwayland display, for a program whose configuration asks for it
-# (x11="1"), as labwc's xinitrc published it once the user may connect; never
-# inherited from a caller or guessed as :0. None: Wayland only. A program
-# that asks for it does not start without it: nothing of it runs, so nothing
-# it would save from a start without its display (fre:ac its window size,
-# from a screen of none) is left behind.
+# The shared Xwayland display (x11="1"): never inherited or guessed as :0.
 x11_display=
 if [ "$(conf_value "$name" x11)" = 1 ]; then
     [ ! -r "$RUNTIME_DIR/locachy-x11-display" ] || IFS= read -r x11_display <"$RUNTIME_DIR/locachy-x11-display" || true
@@ -2039,20 +1963,13 @@ if [ "$(conf_value "$name" x11)" = 1 ]; then
     [ -S "/tmp/.X11-unix/X${x11_display#:}" ] ||
         die "$name: it asks for X11 (x11=\"1\") and the shared X11 socket is not there (Xwayland starting again): not started"
 fi
-# Tor container (tor="1" on the network): with full-system Tor on, it runs over
-# the system Tor SocksPort under a per-cgroup firewall; with full-system Tor
-# off, it starts only when --own-tor was explicitly confirmed so it runs its
-# own bundled user-space Tor daemon.
-want_tor=0
-tor_mode=
+# Tor container (tor="1" on the network).
+want_tor=0 tor_mode=
 if { [ "$want_net" = 1 ] || [ "$(conf_value "$name" network)" = 1 ]; } && [ "$(conf_value "$name" tor)" = 1 ]; then
     if rc_has_key service_tor; then
-        [ "$want_own_tor" != 1 ] ||
-            die "$name: full-system Tor is on; do not pass --own-tor (Tor over Tor); not started"
-        "$TOR_ENFORCE" loaded ||
-            die "$name requires full-system Tor and its firewall is not loaded; not started"
-        want_tor=1
-        tor_mode=system
+        [ "$want_own_tor" != 1 ] || die "$name: full-system Tor is on; do not pass --own-tor (Tor over Tor); not started"
+        "$TOR_ENFORCE" loaded || die "$name requires full-system Tor and its firewall is not loaded; not started"
+        want_tor=1 tor_mode=system
     elif "$TOR_ENFORCE" loaded; then
         die "$name: full-system Tor firewall is still loaded while service_tor is off; not started"
     elif [ "$want_own_tor" = 1 ]; then
@@ -2068,102 +1985,43 @@ elif [ "$want_own_tor" = 1 ]; then
     die "$name does not use Tor (tor=\"1\" with network=\"1\"): --own-tor does not apply"
 fi
 [ -x "$APP_INIT" ] || die "container reaper is not installed: $APP_INIT"
-for tool in unshare chroot mount mkfifo; do
-    command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
-done
+for tool in unshare chroot mount mkfifo; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required"; done
 cbase="$CONT_BASE/$name"
-cg=$(cg_path "$name")
 host=0
 is_host "$name" && host=1
 mkdir -p "$CONT_BASE"
 chmod 0700 "$CONT_BASE"
 if [ "$host" != 1 ]; then
     [ ! -L "$cbase" ] && [ ! -L "$cbase/data" ] || die "$name: its state directory has a symbolic link"
-    # Never an empty upper over the host root in place of a build: a pending
-    # publication, or a built container without its upper, is refused.
-    [ ! -e "$cbase/generation.state" ] ||
-        die "$name: its last build or rollback was interrupted: build or roll it back again"
+    [ ! -e "$cbase/generation.state" ] || die "$name: its last build or rollback was interrupted: build or roll it back again"
     [ -d "$cbase/upper" ] || die "$name is not built (no upper): build it first"
     mkdir -p "$cbase/work" "$cbase/merged" "$cbase/data"
 fi
-# Its cgroup open to read, as process 1 makes the windows' (init/apps.c), not
-# 0700 by this script's umask: the document server, the user's, watches its
-# cgroup.events. Only root writes a cgroup's files.
-mkdir -p "$cg"
-chmod 0755 "$cg"
-[ -w "$cg/cgroup.freeze" ] && [ -w "$cg/cgroup.kill" ] || die 'a writable cgroup v2 freezer and cgroup.kill are required'
+prepare_launch_cg "$name"
 [ -d /sys/module/overlay ] || grep -qw overlay /proc/filesystems 2>/dev/null || modprobe overlay 2>/dev/null || true
 
-# Programs in containers run as the user (made by locachy-setup), whose home
-# holds the files shared by every container and the host.
 passwd_entry=$(getent passwd "$APP_UID" || true)
 IFS=: read -r user _ uid gid _ uhome _ <<<"$passwd_entry"
 [ -n "${uid:-}" ] || die "there is no user with uid $APP_UID: create it with locachy-setup"
-case "$uhome" in
-/home/?*) ;;
-*) die "the home of $user is $uhome, not under /home: fix it (usermod -d /home/$user -m $user)" ;;
-esac
-_need_home=0
-_need_udirs=()
-_check_dirs=()
-if [ -d "$uhome" ] && [ ! -L "$uhome" ]; then
-    _check_dirs+=("$uhome")
-else
-    _need_home=1
-fi
-for d in $USER_DIRS; do
-    if [ -d "$uhome/$d" ] && [ ! -L "$uhome/$d" ]; then
-        _check_dirs+=("$uhome/$d")
-    else
-        _need_udirs+=("$uhome/$d")
-    fi
-done
-if [ "${#_check_dirs[@]}" -gt 0 ]; then
-    _stat_lines=()
-    mapfile -t _stat_lines < <(stat -c '%u:%g %a' "${_check_dirs[@]}" 2>/dev/null || true)
-    if [ "${#_stat_lines[@]}" -ne "${#_check_dirs[@]}" ]; then
-        _need_home=1
-        _need_udirs=()
-        for d in $USER_DIRS; do _need_udirs+=("$uhome/$d"); done
-    else
-        for _idx in "${!_check_dirs[@]}"; do
-            _path=${_check_dirs[$_idx]}
-            read -r _ug _mode <<<"${_stat_lines[$_idx]}"
-            if [ "$_path" = "$uhome" ]; then
-                [ "$_ug" = "$uid:$gid" ] && [ "$_mode" = 700 ] || _need_home=1
-            else
-                [ "$_ug" = "$uid:$gid" ] || _need_udirs+=("$_path")
-            fi
-        done
-    fi
-fi
-[ "$_need_home" = 0 ] || install -d -o "$uid" -g "$gid" -m 0700 "$uhome"
-[ "${#_need_udirs[@]}" -eq 0 ] || install -d -o "$uid" -g "$gid" "${_need_udirs[@]}"
+case "$uhome" in /home/?*) ;; *) die "the home of $user is $uhome, not under /home: fix it (usermod -d /home/$user -m $user)" ;; esac
+_udirs=("$uhome")
+for d in $USER_DIRS; do _udirs+=("$uhome/$d"); done
+ensure_owned_dirs "$uid" "$gid" 700 "${_udirs[@]}"
 if [ "$host" = 1 ]; then
-    # Mount points of its namespace, empty on the host.
     install -d -o "$uid" -g "$gid" -m 0700 "/run/user/$uid"
     [ -d /run/locachy-bus ] || mkdir -p /run/locachy-bus
 fi
 
-if [ "$want_net" = 1 ] && [ -f "$CONT_CONF/$name.conf" ]; then
-    conf_set "$name" network 1
-elif [ "$(conf_value "$name" network)" = 1 ]; then
-    want_net=1
-fi
+setup_launch_net "$name" "$([ -z "$tor_mode" ] && echo 1 || echo 0)"
 if [ $# -eq 0 ]; then
     saved_command "$name"
     set -- "${saved_cmd[@]}"
     cmd_from_config=1
 fi
-# Its own Tor is granted to its configured command only (open and new run it
-# too), never to a command given on the command line.
-if [ "$tor_mode" = own ] && [ "$cmd_from_config" != 1 ]; then
-    die "$name: --own-tor cannot run an alternative command; not started"
-fi
+[ "$tor_mode" != own ] || [ "$cmd_from_config" = 1 ] || die "$name: --own-tor cannot run an alternative command; not started"
 wrapped_cmd=()
 host_wrapper "$name" "$@"
 set -- "${wrapped_cmd[@]}"
-# Its directories (of the home), refused before anything is started.
 IFS=: read -r -a directories <<<"$(conf_value "$name" directories)" || true
 for d in "${directories[@]}"; do
     [ -n "$d" ] || continue
@@ -2171,21 +2029,6 @@ for d in "${directories[@]}"; do
     [ -z "$why" ] || die "$name cannot have $d: $why (directories= in $CONT_CONF/$name.conf)"
 done
 
-net_prefix=()
-net_args=(--net)
-if [ "$want_net" = 1 ] && [ -e /run/netns/locachy-net ]; then
-    net_prefix=(nsenter --net=/run/netns/locachy-net)
-    net_args=()
-fi
-# The Clash proxy with only its port (clash-client, clash_mode="proxy"): a
-# container on the network is told of it; its programs that honour these use it.
-if [ "$want_net" = 1 ] && [ -z "$tor_mode" ] && rc_has_key service_clash &&
-    [ "$(rc_key_value clash_mode)" = proxy ]; then
-    export http_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT https_proxy=http://127.0.0.1:$LOCACHY_CLASH_PORT \
-        all_proxy=socks5://127.0.0.1:$LOCACHY_CLASH_PORT
-    export no_proxy=localhost,127.0.0.1,::1,.local,.ts.net
-    export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy NO_PROXY=$no_proxy
-fi
 unset TOR_PROVIDER TOR_SKIP_LAUNCH TOR_TRANSPROXY TOR_SOCKS_IPC_PATH TOR_SOCKS_HOST TOR_SOCKS_PORT \
       TOR_CONTROL_IPC_PATH TOR_CONTROL_HOST TOR_CONTROL_PORT TOR_CONTROL_PASSWD TOR_CONTROL_COOKIE_AUTH_FILE \
       TOR_FORCE_NET_CONFIG TOR_CONFIGURE_ONLY
@@ -2196,42 +2039,21 @@ elif [ "$tor_mode" = own ]; then
     export TOR_SOCKS_HOST=127.0.0.1 TOR_SOCKS_PORT="$own_port"
 fi
 
-# Keep the lock only until C PID 1 is ready (or setup fails). The FIFO FD
-# survives exec/unshare/chroot but is closed before the app's exec. Its path
-# is private host bookkeeping, not a bind-mounted host runtime directory.
 open_ready_fifo "$name"
 rm -f "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/tor-mode" "$APP_RUNTIME/$name.ready"
-# Its cameras (camera="1", a container: a host program has the host's /dev).
 cameras=
-if [ "$host" != 1 ] && [ "$(conf_value "$name" camera)" = 1 ]; then
-    cameras=$(camera_nodes) || cameras=
-fi
-# Its document view: DOCS_VIEWS/NAME on the shared views mount (made by
-# --attach, which attaches the portal's view for it if the document service
-# runs; the service attaches it itself when it starts later). The container
-# binds the directory (docs_bind); its view is attached again after the start
-# (docs_reattach). Asked before this script enters the cgroup: the service
-# answers no container's process. Without it, the container gets no view,
-# and nothing dropped on it is readable.
+[ "$host" = 1 ] || [ "$(conf_value "$name" camera)" != 1 ] || cameras=$(camera_nodes) || cameras=
 docs_select "$name"
 
-# Move the launcher itself before ANY namespace child is forked. From here
-# every helper, unshare parent, PID 1 and descendant inherits app_NAME.
-# An empty cgroup can retain a previous freeze request after forced teardown.
-caller_cg=$CGROUP_BASE
-while IFS= read -r _cg_line; do
-    case $_cg_line in 0::*) caller_cg="$CGROUP_BASE${_cg_line#0::}"; break ;; esac
-done </proc/self/cgroup 2>/dev/null || true
+read_caller_cg
+_outer_cg=$caller_cg
 printf '0\n' >"$cg/cgroup.freeze"
 printf '%s\n' "$$" >"$cg/cgroup.procs"
 if [ "$want_tor" = 1 ]; then
-    cg_relative=
-    while IFS= read -r _cg_line; do
-        case $_cg_line in 0::*) cg_relative=${_cg_line#0::}; break ;; esac
-    done </proc/self/cgroup
-    "$TOR_ENFORCE" app-load "$name" "$cg_relative" ||
-        die "$name: cannot load its Tor-only firewall; not started"
+    read_caller_cg
+    "$TOR_ENFORCE" app-load "$name" "$caller_cg_rel" || die "$name: cannot load its Tor-only firewall; not started"
     : >"$APP_RUNTIME/$name/tor-firewall"
+    caller_cg=$_outer_cg
 elif [ -e "$APP_RUNTIME/$name/tor-firewall" ] && [ -x "$TOR_ENFORCE" ]; then
     "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall" || true
 fi
@@ -2241,31 +2063,13 @@ if [ -n "$tor_mode" ]; then
         printf '<5>locachy-app: %s: starting with its own user-space Tor (full-system Tor is off)\n' "$name" >/dev/kmsg 2>/dev/null || true
     fi
 fi
-# Slave: the shared mounts of the host, ~/Drives (the drives service) and
-# the document views (locachy-docs), pass their mounts on to the container
-# as they come and go; nothing passes back.
 "${net_prefix[@]}" unshare --mount --pid --fork --kill-child --propagation slave "${net_args[@]}" bash -euc '
     cbase=$1; want_net=$2; display=$3; init=$4; ready_fd=$5; host_runtime=$6; state_dir=$7
     user=$8; uid=$9; gid=${10}; uhome=${11}; USER_DIRS=${12}; directories=${13}; host=${14}; cameras=${15}; x11_display=${16}
-    pw_sockets=${17}; pulse_sockets=${18}; docs_name=${19}; docs_dir=${20}; docs_bind_fn=${21}; sys_lang=${22}; shift 22
-    # Record host PID before mounting the namespace-local /proc. This bash
-    # becomes the C reaper via exec, so its host PID stays unchanged.
-    host_pid=; start_ticks=
-    while read -r key value rest; do
-        if [ "$key" = Pid: ]; then host_pid=$value; break; fi
-    done </proc/self/status
-    read -r stat_line </proc/self/stat
-    stat_fields=${stat_line##*) }
-    read -r -a stat_fields <<<"$stat_fields"
-    start_ticks=${stat_fields[19]}
-    [ -n "$host_pid" ] && [ -n "$start_ticks" ] || { printf "locachy-app: cannot read reaper identity\n" >&2; exit 125; }
-    printf "%s %s\n" "$host_pid" "$start_ticks" >"$state_dir/reaper.pid"
+    pw_sockets=${17}; pulse_sockets=${18}; docs_name=${19}; docs_dir=${20}; helper_fns=${21}; sys_lang=${22}; shift 22
+    eval "$helper_fns"
+    record_reaper_id "$state_dir"
     ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in container namespace\n" >&2
-    # Its sound (sound RUN): the directories of the restricted sockets of the
-    # servers, read-only in RUN/locachy-sound, and the paths of a session
-    # (RUN/pipewire-0, RUN/pulse/native) linked to the sockets in them. A
-    # server started again makes its socket anew in the same directory, so
-    # the programs running here reach it again. Nothing without the servers.
     sound() {
         [ -d "$pw_sockets" ] || [ -d "$pulse_sockets" ] || return 0
         install -d -o "$uid" -g "$gid" -m 0700 "$1/locachy-sound"
@@ -2283,97 +2087,63 @@ fi
             chown -h "$uid:$gid" "$1/pulse/native"
         fi
     }
-    # Its document view (doc_view RUN, locachy-docs) at RUN/doc: the view
-    # directory of the host bound as a slave (docs_bind), so that the view
-    # attached there after this, and again after the document service started
-    # again, is the one it sees. It shows only the documents dropped on this
-    # container.
-    doc_view() {
-        [ -n "$docs_name" ] || return 0
-        DOCS_DIR=$docs_dir
-        DOCS_VIEWS=$docs_dir/views
-        eval "$docs_bind_fn"
-        docs_bind "$docs_name" "$1" "$uid" "$gid" ||
-            printf "locachy-app: %s: no document view\n" "$docs_name" >&2
-    }
-    if [ "$host" = 1 ]; then
-        # A host program (host="1"): the real root and home, hidden by nothing
-        # but file permissions. Of its own it has /proc (its PID namespace), a
-        # runtime directory with the display, sound and its bus, and the
-        # resolver of the network.
-        mount -t proc proc /proc -o nosuid,noexec,nodev
+    setup_runtime_common() { # ROOT_PREFIX RUN_DIR
+        local pfx=$1 run=$2 appearance=/run/locachy/appearance bus_dir="$state_dir/bus"
         touch "$host_runtime/$display"
         chmod 0666 "$host_runtime/$display"
-        run=/run/user/$uid
-        mount -t tmpfs -o "mode=0700,uid=$uid,gid=$gid,nosuid,nodev" runtime "$run"
-        # Host programs have their own /run mount namespace. Project the
-        # read-only appearance snapshot there too, so new processes and the
-        # private bus use the same path as isolated containers.
-        appearance=/run/locachy/appearance
         [ ! -L "$appearance" ] || { printf "locachy-app: appearance directory is a link\n" >&2; exit 125; }
-        install -d -m 0755 "$appearance" /run/locachy-appearance
-        mount --bind -o ro,nosuid,nodev,noexec "$appearance" /run/locachy-appearance
-        mount --make-private /run/locachy-appearance
+        install -d -m 0755 "$appearance" "$pfx/run/locachy-appearance"
+        mount --bind -o ro,nosuid,nodev,noexec "$appearance" "$pfx/run/locachy-appearance"
+        mount --make-private "$pfx/run/locachy-appearance"
         export LOCACHY_APPEARANCE_DIR=/run/locachy-appearance
         export XDG_CONFIG_DIRS="/usr/local/share/locachy/container-config:${XDG_CONFIG_DIRS:-/etc/xdg}"
         export XDG_DATA_DIRS="/usr/local/share/locachy/container-data:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
         touch "$run/$display"
         mount --bind "$host_runtime/$display" "$run/$display"
         unset DBUS_SESSION_BUS_ADDRESS
-        # Its sound: the restricted sockets, as a container has them.
         sound "$run"
-        [ ! -d "$pulse_sockets" ] || export PULSE_SERVER="unix:$run/pulse/native"
-        # Its document view, as a container has it; the document service
-        # itself out of sight (any peer of its bus may grant any document).
-        doc_view "$run"
-        [ ! -d "$docs_dir" ] || mount -t tmpfs -o mode=0755,size=4k,nosuid,nodev,noexec hidden "$docs_dir"
-        bus_dir="$state_dir/bus"
+        [ ! -d "$pulse_sockets" ] || export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+        if [ -n "$docs_name" ]; then
+            DOCS_DIR=$docs_dir DOCS_VIEWS=$docs_dir/views
+            docs_bind "$docs_name" "$run" "$uid" "$gid" || printf "locachy-app: %s: no document view\n" "$docs_name" >&2
+        fi
         rm -rf "$bus_dir"
         install -d -o "$uid" -g "$gid" -m 0700 "$bus_dir"
-        mount --bind "$bus_dir" /run/locachy-bus
+        mkdir -p "$pfx/run/locachy-bus"
+        mount --bind "$bus_dir" "$pfx/run/locachy-bus"
         tray_bar=0
-        [ -S "$host_runtime/locachy-bar.sock" ] && tray_bar=1
+        [ ! -S "$host_runtime/locachy-bar.sock" ] || tray_bar=1
+    }
+    if [ "$host" = 1 ]; then
+        mount -t proc proc /proc -o nosuid,noexec,nodev
+        run=/run/user/$uid
+        mount -t tmpfs -o "mode=0700,uid=$uid,gid=$gid,nosuid,nodev" runtime "$run"
+        setup_runtime_common "" "$run"
+        [ ! -d "$docs_dir" ] || mount -t tmpfs -o mode=0755,size=4k,nosuid,nodev,noexec hidden "$docs_dir"
         if [ "$want_net" = 1 ] && [ -f /etc/netns/locachy-net/resolv.conf ]; then
             mount --bind -o ro /etc/netns/locachy-net/resolv.conf /etc/resolv.conf
         fi
         cd "$uhome"
         app_init=$init
-        # The LOCachy xdg-open first: it hands paths and URLs to locachy-bar.
         path=/usr/local/lib/locachy/host-bin:/usr/local/sbin:/usr/local/bin:/usr/bin
     else
-        # nosuid: setuid programs of the host (sudo, su) give no root in here;
-        # with no_new_privs (app-init) nothing the container runs gains rights.
         mount -t overlay overlay -o "lowerdir=/,upperdir=$cbase/upper,workdir=$cbase/work,nosuid,nodev" "$cbase/merged"
         nnp=--no-new-privs
         export LOCACHY_APP_NO_NEW_PRIVS=1
-
         umask 022
         chmod 0755 "$cbase" "$cbase/upper" "$cbase/merged"
         mkdir -p "$cbase/merged"/{dev,proc,sys,tmp,run,etc}
-        # The user as on the host: its passwd and group lines replace any with the
-        # same name or id in the container (whose packages may have added other
-        # users). Skip rewriting when the exact entry is already present with no
-        # conflicting id or name. The host files are never written.
         set_entry() { # FILE ID LINE
             local f=$1 id=$2 line=$3 name=${3%%:*} cur found=0 conflict=0 f1 f3 rest
             if [ -f "$f" ]; then
                 while IFS= read -r cur || [ -n "$cur" ]; do
-                    if [ "$cur" = "$line" ]; then
-                        found=1
+                    if [ "$cur" = "$line" ]; then found=1
                     else
-                        f1=${cur%%:*}
-                        rest=${cur#*:}
-                        rest=${rest#*:}
-                        f3=${rest%%:*}
-                        if [ "$f1" = "$name" ] || [ "$f3" = "$id" ]; then
-                            conflict=1
-                            break
-                        fi
+                        f1=${cur%%:*}; rest=${cur#*:}; rest=${rest#*:}; f3=${rest%%:*}
+                        if [ "$f1" = "$name" ] || [ "$f3" = "$id" ]; then conflict=1; break; fi
                     fi
                 done <"$f"
-                if [ "$found" = 1 ] && [ "$conflict" = 0 ]; then
-                    return 0
-                fi
+                [ "$found" = 1 ] && [ "$conflict" = 0 ] && return 0
             fi
             { [ ! -f "$f" ] || awk -F: -v id="$id" -v n="$name" "\$3 != id && \$1 != n" "$f"
               printf "%s\n" "$line"; } >"$f.new"
@@ -2384,13 +2154,9 @@ fi
         [ ! -L "$cbase/data" ] || { printf "locachy-app: %s/data is a link\n" "$cbase" >&2; exit 125; }
         chown -h "$uid:$gid" "$cbase/data"
         chmod 0700 "$cbase/data"
-        touch "$host_runtime/$display"
-        chmod 0666 "$host_runtime/$display"
         mount -t proc proc "$cbase/merged/proc" -o nosuid,noexec,nodev
         mount -t sysfs sys "$cbase/merged/sys" -o nosuid,noexec,nodev,ro
         mount -t tmpfs tmp "$cbase/merged/tmp" -o mode=1777,nosuid,nodev
-        # X11 through the filesystem socket (the abstract one stays in the
-        # host network namespace), no TCP: this shared display only.
         if [ -n "$x11_display" ]; then
             install -d -m 1777 "$cbase/merged/tmp/.X11-unix"
             xsocket="/tmp/.X11-unix/X${x11_display#:}"
@@ -2398,79 +2164,22 @@ fi
             mount --bind -o ro "$xsocket" "$cbase/merged$xsocket"
         fi
         mount -t tmpfs run "$cbase/merged/run" -o mode=0755,nosuid,nodev
-        # Bind the dedicated directory, not the file: the host replaces the
-        # snapshot atomically. Keep even later submounts out of this bind.
-        appearance=/run/locachy/appearance
-        [ ! -L "$appearance" ] || { printf "locachy-app: appearance directory is a link\n" >&2; exit 125; }
-        install -d -m 0755 "$appearance" "$cbase/merged/run/locachy-appearance"
-        mount --bind -o ro,nosuid,nodev,noexec "$appearance" "$cbase/merged/run/locachy-appearance"
-        mount --make-private "$cbase/merged/run/locachy-appearance"
-        # Containers read only the host appearance snapshot from this read-only directory.
-        export LOCACHY_APPEARANCE_DIR=/run/locachy-appearance
-        export XDG_CONFIG_DIRS="/usr/local/share/locachy/container-config:${XDG_CONFIG_DIRS:-/etc/xdg}"
-        export XDG_DATA_DIRS="/usr/local/share/locachy/container-data:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-        # No session bus of root (it gets one of its own, below). Its sound
-        # is the restricted sockets, at the paths of a session of its own
-        # (pipewire-0, pulse/native).
         run="$cbase/merged/run/user/$uid"
-        mkdir -p -m 0700 "$run"
-        touch "$run/$display"
-        mount --bind "$host_runtime/$display" "$run/$display"
-        unset DBUS_SESSION_BUS_ADDRESS
-        chown -R "$uid:$gid" "$run"
-        sound "$run"
-        [ ! -d "$pulse_sockets" ] || export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
-        doc_view "$run"
-        # The session bus of this container: its socket in a directory of the
-        # host runtime of the container, where locachy-bar finds it to be the
-        # tray watcher. Waited for below only when the bar is there.
-        bus_dir="$state_dir/bus"
-        rm -rf "$bus_dir"
-        install -d -o "$uid" -g "$gid" -m 0700 "$bus_dir"
-        mkdir -p "$cbase/merged/run/locachy-bus"
-        mount --bind "$bus_dir" "$cbase/merged/run/locachy-bus"
-        tray_bar=0
-        [ -S "$host_runtime/locachy-bar.sock" ] && tray_bar=1
+        install -d -o "$uid" -g "$gid" -m 0700 "$run"
+        setup_runtime_common "$cbase/merged" "$run"
+        chown -h "$uid:$gid" "$run/$display"
 
-        # Home: private to this container (configuration, cookies, caches, in
-        # $cbase/data), with the shared user directories of the host home on it
-        # at the same paths, so that a path means the same file everywhere.
         mkdir -p "$cbase/merged$uhome"
         mount --bind "$cbase/data" "$cbase/merged$uhome"
-        _need_cd=()
-        _check_cd=()
-        for d in $USER_DIRS; do
-            if [ -d "$cbase/data/$d" ] && [ ! -L "$cbase/data/$d" ]; then
-                _check_cd+=("$cbase/data/$d")
-            else
-                _need_cd+=("$cbase/data/$d")
-            fi
-        done
-        if [ "${#_check_cd[@]}" -gt 0 ]; then
-            _stat_cd=()
-            mapfile -t _stat_cd < <(stat -c "%u:%g" "${_check_cd[@]}" 2>/dev/null || true)
-            if [ "${#_stat_cd[@]}" -ne "${#_check_cd[@]}" ]; then
-                _need_cd+=("${_check_cd[@]}")
-            else
-                for _idx in "${!_check_cd[@]}"; do
-                    [ "${_stat_cd[$_idx]}" = "$uid:$gid" ] || _need_cd+=("${_check_cd[$_idx]}")
-                done
-            fi
-        fi
-        [ "${#_need_cd[@]}" -eq 0 ] || install -d -o "$uid" -g "$gid" "${_need_cd[@]}"
-        for d in $USER_DIRS; do
-            mount --bind "$uhome/$d" "$cbase/merged$uhome/$d"
-        done
-        # USB drives and memory cards, mounted by the drives service in its
-        # shared mount point: with the drives in it now, and the ones to come.
+        _cd=()
+        for d in $USER_DIRS; do _cd+=("$cbase/data/$d"); done
+        ensure_owned_dirs "$uid" "$gid" "" "${_cd[@]}"
+        for d in $USER_DIRS; do mount --bind "$uhome/$d" "$cbase/merged$uhome/$d"; done
         if mountpoint -q "$uhome/Drives"; then
             install -d -o "$uid" -g "$gid" "$cbase/data/Drives"
             mount --rbind "$uhome/Drives" "$cbase/merged$uhome/Drives"
             mount --make-rslave "$cbase/merged$uhome/Drives"
         fi
-        # Its own directories of the home (directories=, checked before), at the
-        # same paths. Their mount points are made in its home, which its programs
-        # write: a link there is not followed.
         IFS=: read -r -a dirs <<<"$directories" || true
         for d in "${dirs[@]}"; do
             [ -n "$d" ] || continue
@@ -2487,68 +2196,38 @@ fi
             done
             mount --bind "$d" "$cbase/merged$d"
         done
-        # Host state stays out of sight: the private data of every container, the
-        # words the input method has learned, the logs.
         mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$cbase/merged/var/lib/locachy"
-        if [ -d "$cbase/merged/var/log/locachy" ]; then
-            mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$cbase/merged/var/log/locachy"
-        fi
-        if [ -d /usr/share/fonts ]; then
-            mkdir -p "$cbase/merged/usr/share/fonts"
-            mount --bind -o ro /usr/share/fonts "$cbase/merged/usr/share/fonts"
-        fi
-        if [ -d /var/cache/fontconfig ]; then
-            mkdir -p "$cbase/merged/var/cache/fontconfig"
-            mount --bind -o ro /var/cache/fontconfig "$cbase/merged/var/cache/fontconfig"
-        fi
-        # The resolver file of the namespace itself, read-only: openresolv rewrites it
-        # in place, so a new network or the MagicDNS of Tailscale reaches a
-        # running container.
+        [ ! -d "$cbase/merged/var/log/locachy" ] || mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$cbase/merged/var/log/locachy"
+        for ro_dir in /usr/share/fonts /var/cache/fontconfig; do
+            [ -d "$ro_dir" ] || continue
+            mkdir -p "$cbase/merged$ro_dir"
+            mount --bind -o ro "$ro_dir" "$cbase/merged$ro_dir"
+        done
         if [ "$want_net" = 1 ] && [ -f /etc/netns/locachy-net/resolv.conf ]; then
             rm -f "$cbase/merged/etc/resolv.conf"
             touch "$cbase/merged/etc/resolv.conf"
             mount --bind -o ro /etc/netns/locachy-net/resolv.conf "$cbase/merged/etc/resolv.conf"
         fi
 
-        mount -t tmpfs dev "$cbase/merged/dev" -o mode=0755,nosuid
-        for d in null zero full random urandom tty; do
-            [ -e "/dev/$d" ] || continue
-            touch "$cbase/merged/dev/$d"
-            mount --bind "/dev/$d" "$cbase/merged/dev/$d"
-        done
-        mkdir -p "$cbase/merged/dev/pts" "$cbase/merged/dev/shm" "$cbase/merged/dev/dri"
-        mount -t devpts devpts "$cbase/merged/dev/pts" -o mode=0620,gid=5,ptmxmode=0666
-        mount -t tmpfs shm "$cbase/merged/dev/shm" -o mode=1777,nosuid,nodev
-        ln -sf pts/ptmx "$cbase/merged/dev/ptmx"
-        # The render nodes, for everyone (0666) by the rules of udev.
+        locachy_mount_dev --full --allow-dev "$cbase/merged"
+        mkdir -p "$cbase/merged/dev/dri"
         for node in /dev/dri/renderD*; do
             [ -c "$node" ] || continue
             touch "$cbase/merged/dev/dri/${node##*/}"
             mount --bind "$node" "$cbase/merged/dev/dri/${node##*/}"
         done
-        # The cameras (camera="1"): nodes of its own for the ordinary ones
-        # (camera_nodes: lines NAME MAJOR MINOR), the user their owner, the
-        # host nodes as they were (root, video); more as they come (cameras).
         while read -r node major minor; do
             [ -n "$node" ] || continue
             mknod -m 0600 "$cbase/merged/dev/$node" c "$major" "$minor"
             chown "$uid:$gid" "$cbase/merged/dev/$node"
         done <<<"$cameras"
-        ln -sf /proc/self/fd "$cbase/merged/dev/fd"
-        ln -sf /proc/self/fd/0 "$cbase/merged/dev/stdin"
-        ln -sf /proc/self/fd/1 "$cbase/merged/dev/stdout"
-        ln -sf /proc/self/fd/2 "$cbase/merged/dev/stderr"
 
-        # Pin the host-built init even if a previous overlay has a stale copy.
         touch "$cbase/merged/run/locachy-app-init"
         mount --bind -o ro "$init" "$cbase/merged/run/locachy-app-init"
         if [ -x /usr/local/lib/locachy/container-documents ]; then
             touch "$cbase/merged/run/locachy-container-documents"
             mount --bind -o ro /usr/local/lib/locachy/container-documents "$cbase/merged/run/locachy-container-documents"
         fi
-        # xdg-open hands paths and URLs to the host (locachy-bar), which opens
-        # them in the container chosen for their type. The directory, not the
-        # socket, so that a new bar socket reaches running containers too.
         if [ -x /usr/local/lib/locachy/xdg-open ]; then
             mkdir -p "$cbase/merged/usr/local/bin" "$cbase/merged/run/locachy-open" /run/locachy/open
             touch "$cbase/merged/usr/local/bin/xdg-open"
@@ -2561,9 +2240,6 @@ fi
         cd /
         umount -l /tmp/.oldroot
         rmdir /tmp/.oldroot
-        # Inside the root of the container, as the user (never as host root
-        # over user-writable paths): stale Chromium singleton files gone,
-        # user-dirs and GSettings keyfile made when absent.
         setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- sh -euc '\''
             uhome=$1; USER_DIRS=$2
             rm -f "$uhome"/.config/*/SingletonLock "$uhome"/.config/*/SingletonSocket \
@@ -2585,76 +2261,46 @@ fi
         app_init=/run/locachy-app-init
         path=/usr/local/sbin:/usr/local/bin:/usr/bin
     fi
-    export LOCACHY_APP_READY_FD="$ready_fd"
-    export LOCACHY_APP_UID="$uid"
-    export LOCACHY_APP_GID="$gid"
-    export USER="$user"
-    export LOGNAME="$user"
-    export XDG_RUNTIME_DIR="/run/user/$uid"
-    export WAYLAND_DISPLAY="$display"
+    export LOCACHY_APP_READY_FD="$ready_fd" LOCACHY_APP_UID="$uid" LOCACHY_APP_GID="$gid" \
+        USER="$user" LOGNAME="$user" XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY="$display" \
+        HOME="$uhome" XDG_CONFIG_HOME="$uhome/.config" XDG_CACHE_HOME="$uhome/.cache" \
+        XDG_DATA_HOME="$uhome/.local/share" GSETTINGS_BACKEND="keyfile" \
+        OZONE_PLATFORM="wayland" ELECTRON_OZONE_PLATFORM_HINT="wayland" PATH="$path"
     unset WAYLAND_SOCKET DISPLAY XAUTHORITY SEATD_SOCK
-    # A program given X11 keeps its GTK on X11 too (GDK_BACKEND, gtk3 and
-    # gtk4): labwc scales X11 windows by the screen scale itself, while GTK
-    # on Wayland reports that scale (rounded up) to a program that then draws
-    # its X11 windows that much larger again. fre:ac (smooth asks
-    # gdk_screen_get_monitor_scale_factor) was three times too large at 1.5.
     [ -z "$x11_display" ] || export DISPLAY="$x11_display" GDK_BACKEND=x11
-    export HOME="$uhome"
-    export XDG_CONFIG_HOME="$uhome/.config"
-    export XDG_CACHE_HOME="$uhome/.cache"
-    export XDG_DATA_HOME="$uhome/.local/share"
-    if [ -n "$sys_lang" ]; then
-        export LANG="$sys_lang"
-        export LANGUAGE="${sys_lang%%.*}:en_US"
-    fi
-    export GSETTINGS_BACKEND="keyfile"
-    export OZONE_PLATFORM="wayland"
-    export ELECTRON_OZONE_PLATFORM_HINT="wayland"
-    export PATH="$path"
+    [ -z "$sys_lang" ] || export LANG="$sys_lang" LANGUAGE="${sys_lang%%.*}:en_US"
     if command -v dbus-daemon >/dev/null && [ -r /usr/local/share/locachy/container-bus.conf ] &&
         setpriv --reuid="$uid" --regid="$gid" --clear-groups ${nnp:-} -- dbus-daemon \
             --config-file=/usr/local/share/locachy/container-bus.conf --fork --nopidfile >/dev/null 2>&1; then
         export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/locachy-bus/bus"
-        # Own org.freedesktop.portal.Documents inside containers so
-        # xdg-desktop-portal stays resident instead of crashing on /dev/fuse.
-        # A host program too: a document portal of its own would mount over
-        # its document view.
+        wait_bus() { # NAME TRIES FAST_TRIES
+            local _i _own
+            for ((_i = 1; _i <= $2; _i++)); do
+                _own=$(dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                    org.freedesktop.DBus.NameHasOwner "string:$1" 2>/dev/null || true)
+                [[ "$_own" == *true* ]] && return 0
+                if [ "$_i" -le "$3" ]; then sleep 0.01; else sleep "$4"; fi
+            done
+        }
         documents=/run/locachy-container-documents
         [ "$host" != 1 ] || documents=/usr/local/lib/locachy/container-documents
         if [ -x "$documents" ]; then
-            setpriv --reuid="$uid" --regid="$gid" --clear-groups ${nnp:-} -- \
-                "$documents" </dev/null >/dev/null 2>&1 &
-            for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32; do
-                _own=$(dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-                    org.freedesktop.DBus.NameHasOwner string:org.freedesktop.portal.Documents 2>/dev/null || true)
-                [[ "$_own" == *true* ]] && break
-                if [ "$_i" -le 15 ]; then sleep 0.01; else sleep 0.05; fi
-            done
+            setpriv --reuid="$uid" --regid="$gid" --clear-groups ${nnp:-} -- "$documents" </dev/null >/dev/null 2>&1 &
+            wait_bus org.freedesktop.portal.Documents 32 15 0.05
         fi
-        # The tray watcher first (locachy-bar, up to 0.5 s when bar is running),
-        # so that a program that lives on in a tray finds one when it starts.
-        if [ "$tray_bar" = 1 ]; then
-            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
-                _own=$(dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-                    org.freedesktop.DBus.NameHasOwner string:org.kde.StatusNotifierWatcher 2>/dev/null || true)
-                [[ "$_own" == *true* ]] && break
-                sleep 0.02
-            done
-        fi
+        [ "$tray_bar" != 1 ] || wait_bus org.kde.StatusNotifierWatcher 25 0 0.02
     fi
     exec "$app_init" "$@"
 ' bash "$cbase" "$want_net" "$shared_wayland" "$APP_INIT" "$READY_FD" "$RUNTIME_DIR" "$APP_RUNTIME/$name" \
     "$user" "$uid" "$gid" "$uhome" "$USER_DIRS" "$(conf_value "$name" directories)" "$host" \
-    "$cameras" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" "$(declare -f docs_bind)" \
-    "${RC_CONF_MAP[language]:-}" "$@" {APP_LOCK_FD}>&- &
+    "$cameras" "$x11_display" "$PIPEWIRE_SOCKETS" "$PULSE_SOCKETS" "$docs_name" "$DOCS_DIR" \
+    "$(declare -f docs_bind record_reaper_id ensure_owned_dirs locachy_mount_dev)" "${RC_CONF_MAP[language]:-}" "$@" {APP_LOCK_FD}>&- &
 launcher=$!
 
-# A bounded readiness handshake serializes start against controls. Once ready,
-# the host caller waits for the real application status without holding a lock.
 if ! launch_ready "$name" "$launcher"; then
     leave_failed_launch "$caller_cg" "$cg"
     rm -f "$APP_RUNTIME/$name/tor-mode"
-    [ "$want_tor" != 1 ] || is_running "$name" || { "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall"; } || printf 'locachy-app: %s: failed to remove Tor firewall (leaving marker)\n' "$name" >&2
+    [ "$want_tor" != 1 ] || is_running "$name" || tor_firewall_cleanup "$name"
     exit 125
 fi
 start_screencast "$name"
@@ -2663,5 +2309,5 @@ status=0
 wait "$launcher" || status=$?
 rm -f "$APP_RUNTIME/$name.ready" "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/tor-mode"
 [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true
-[ "$want_tor" != 1 ] || is_running "$name" || { "$TOR_ENFORCE" app-remove "$name" && rm -f "$APP_RUNTIME/$name/tor-firewall"; } || printf 'locachy-app: %s: failed to remove Tor firewall (leaving marker)\n' "$name" >&2
+[ "$want_tor" != 1 ] || is_running "$name" || tor_firewall_cleanup "$name"
 exit "$status"

@@ -184,3 +184,63 @@ layer_exit() { # PID [--failed REASON]
     [ -z "${layer_stamp:-}" ] || rm -f "$layer_stamp"
     layer_finish "$@"
 }
+
+# Mount a minimal private /dev under ROOT/dev: basic char nodes bound from the
+# host, optional pts+shm+fd symlinks (--full), optional nodev omission
+# (--allow-dev, for containers creating camera nodes), and extra host nodes.
+locachy_mount_dev() { # [--full] [--allow-dev] ROOT [EXTRA_DEV...]
+    local full=0 opts="mode=0755,nosuid,nodev" root d
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --full) full=1; shift ;;
+        --allow-dev) opts="mode=0755,nosuid"; shift ;;
+        *) break ;;
+        esac
+    done
+    root=$1; shift
+    mount -t tmpfs dev "$root/dev" -o "$opts"
+    for d in null zero full random urandom tty "$@"; do
+        [ -e "/dev/$d" ] || continue
+        touch "$root/dev/$d"
+        mount --bind "/dev/$d" "$root/dev/$d"
+    done
+    [ "$full" = 1 ] || return 0
+    mkdir -p "$root/dev/pts" "$root/dev/shm"
+    mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666
+    mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev
+    ln -sf pts/ptmx "$root/dev/ptmx"
+    ln -sf /proc/self/fd "$root/dev/fd"
+    ln -sf /proc/self/fd/0 "$root/dev/stdin"
+    ln -sf /proc/self/fd/1 "$root/dev/stdout"
+    ln -sf /proc/self/fd/2 "$root/dev/stderr"
+}
+
+# Ensure PATH is a regular file (never following a symlink); with --truncate,
+# empty an existing regular file too.
+locachy_ensure_regular_file() { # [--truncate] PATH
+    local trunc=0 path
+    [ "${1:-}" != --truncate ] || { trunc=1; shift; }
+    path=$1
+    [ ! -L "$path" ] || rm -f "$path"
+    if [ ! -e "$path" ]; then
+        ( umask 022; set -C; : >"$path" )
+    elif [ -f "$path" ] && [ ! -L "$path" ]; then
+        [ "$trunc" = 0 ] || : >"$path"
+    else
+        return 1
+    fi
+}
+
+# Poll D-Bus BUS (--system|--session) for NAME owner; optional PID check and delay.
+locachy_wait_dbus_name() { # BUS NAME TRIES SLEEP [PID]
+    local bus=$1 name=$2 tries=$3 delay=$4 pid=${5:-} i own
+    for ((i = 1; i <= tries; i++)); do
+        [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null || return 1
+        own=$(dbus-send "$bus" --print-reply=literal --reply-timeout=1000 \
+            --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+            org.freedesktop.DBus.NameHasOwner "string:$name" 2>/dev/null || true)
+        [[ "$own" == *true* ]] && return 0
+        sleep "$delay"
+    done
+    return 1
+}

@@ -148,10 +148,7 @@ static struct wl_toplevel_list win_list;
 static struct window *middle_pressed_win;
 static unsigned focus_changes; /* each time a window gets the focus */
 
-static const char *win_container(const struct window *w)
-{
-    return wl_toplevel_container(&w->tl, win_list.first, wl_toplevel_next);
-}
+static const char *win_container(const struct window *w) { return wl_toplevel_container(&w->tl, win_list.first, wl_toplevel_next); }
 
 static void win_resolve_container(struct wl_toplevel *t)
 {
@@ -160,28 +157,14 @@ static void win_resolve_container(struct wl_toplevel *t)
 }
 
 /* The hooks of wl-toplevel.c's shared listeners: what the bar keeps of a window. */
-static void bar_win_title(struct wl_toplevel *t, int qemu)
-{
-    if (qemu) win_resolve_container(t);
-}
-
-static void bar_win_output_enter(struct wl_toplevel *t, struct wl_output *o)
-{
-    ((struct window *)t)->last = o;
-}
+static void bar_win_title(struct wl_toplevel *t, int qemu) { if (qemu) win_resolve_container(t); }
+static void bar_win_output_enter(struct wl_toplevel *t, struct wl_output *o) { ((struct window *)t)->last = o; }
+static void bar_win_done(struct wl_toplevel *t) { (void)t; bars_dirty = 1; }
 
 static void bar_win_state(struct wl_toplevel *t, int was)
 {
-    if (t->activated) {
-        ((struct window *)t)->focused_at = uptime();
-    }
+    if (t->activated) ((struct window *)t)->focused_at = uptime();
     focus_changes += t->activated && !was;
-}
-
-static void bar_win_done(struct wl_toplevel *t)
-{
-    (void)t;
-    bars_dirty = 1;
 }
 
 /* Invalidate hit targets before the next draw; also forget a closed window. */
@@ -196,19 +179,12 @@ static void forget_buttons(const struct window *closed)
 }
 
 /* Gone (wl-toplevel.c has unlinked it and cleared its dialogs' parent). */
-static void bar_win_closed(struct wl_toplevel *t)
-{
-    forget_buttons((struct window *)t);
-}
+static void bar_win_closed(struct wl_toplevel *t) { forget_buttons((struct window *)t); }
 
 static const struct wl_toplevel_ops win_ops = {
-    .elem_size = sizeof(struct window),
-    .on_title = bar_win_title,
-    .on_app_id = win_resolve_container,
-    .on_output_enter = bar_win_output_enter,
-    .on_state = bar_win_state,
-    .on_done = bar_win_done,
-    .on_closed = bar_win_closed,
+    .elem_size = sizeof(struct window), .on_title = bar_win_title, .on_app_id = win_resolve_container,
+    .on_output_enter = bar_win_output_enter, .on_state = bar_win_state,
+    .on_done = bar_win_done, .on_closed = bar_win_closed,
 };
 
 /*
@@ -263,9 +239,7 @@ static void ask_again(const char *name, const char *why, int replace);
 static void watch_window(const char *name);
 static void notes_serve(struct tray *t);
 static void notes_drop(struct tray *t);
-static struct wl_surface *notes_surface(void);
 static void notes_click(double y, uint32_t button);
-static struct wl_surface *question_surface(void);
 static void question_hover(double x, double y);
 static void question_click(double x, double y, uint32_t button);
 static void question_outside_click(void);
@@ -274,11 +248,7 @@ static void question_clear_hover(int redraw);
 
 static struct tray *tray_find(const char *name)
 {
-    for (struct tray *t = trays; t; t = t->next) {
-        if (strcmp(t->name, name) == 0) {
-            return t;
-        }
-    }
+    for (struct tray *t = trays; t; t = t->next) if (strcmp(t->name, name) == 0) return t;
     return NULL;
 }
 
@@ -286,11 +256,7 @@ static struct tray *tray_of(GDBusConnection *conn)
 {
     if (!conn) return NULL;
     if (host_notes.conn == conn) return &host_notes;
-    for (struct tray *t = trays; t; t = t->next) {
-        if (t->conn == conn) {
-            return t;
-        }
-    }
+    for (struct tray *t = trays; t; t = t->next) if (t->conn == conn) return t;
     return NULL;
 }
 
@@ -315,9 +281,7 @@ static struct tray_item *item_find(const struct item_key *k, struct tray **tp)
     struct tray *t = k ? tray_find(k->name) : NULL;
     for (struct tray_item *it = t ? t->items : NULL; it; it = it->next) {
         if (strcmp(it->bus, k->bus) == 0 && strcmp(it->path, k->path) == 0) {
-            if (tp) {
-                *tp = t;
-            }
+            if (tp) *tp = t;
             return it;
         }
     }
@@ -326,12 +290,8 @@ static struct tray_item *item_find(const struct item_key *k, struct tray **tp)
 
 static void item_free(struct tray *t, struct tray_item *it)
 {
-    if (it->watch) {
-        g_bus_unwatch_name(it->watch);
-    }
-    if (it->signals && t->conn) {
-        g_dbus_connection_signal_unsubscribe(t->conn, it->signals);
-    }
+    if (it->watch) g_bus_unwatch_name(it->watch);
+    if (it->signals && t->conn) g_dbus_connection_signal_unsubscribe(t->conn, it->signals);
     free(it);
 }
 
@@ -343,46 +303,34 @@ static void item_props(GObject *src, GAsyncResult *res, gpointer data)
     if (v && it) {
         GVariant *all = g_variant_get_child_value(v, 0);
         const char *s;
-        if ((g_variant_lookup(all, "Title", "&s", &s) && s[0]) || g_variant_lookup(all, "Id", "&s", &s)) {
+        if ((g_variant_lookup(all, "Title", "&s", &s) && s[0]) || g_variant_lookup(all, "Id", "&s", &s))
             snprintf(it->title, sizeof it->title, "%s", s);
-        }
-        if (g_variant_lookup(all, "Status", "&s", &s)) {
+        if (g_variant_lookup(all, "Status", "&s", &s))
             it->attention = strcmp(s, "NeedsAttention") == 0;
-        }
         g_variant_unref(all);
         bars_dirty = 1;
     }
-    if (v) {
-        g_variant_unref(v);
-    }
+    if (v) g_variant_unref(v);
     free(k);
 }
 
 static void item_fetch(struct tray *t, struct tray_item *it)
 {
     struct item_key *k = item_key(t, it);
-    if (k) {
+    if (k)
         g_dbus_connection_call(t->conn, it->bus, it->path, "org.freedesktop.DBus.Properties", "GetAll",
                                g_variant_new("(s)", ITEM_IFACE), G_VARIANT_TYPE("(a{sv})"),
                                G_DBUS_CALL_FLAGS_NONE, 2000, NULL, item_props, k);
-    }
 }
 
 /* NewTitle, NewStatus and the like: its properties read again. */
 static void item_signal(GDBusConnection *conn, const gchar *sender, const gchar *path,
                         const gchar *iface, const gchar *signal, GVariant *params, gpointer data)
 {
+    (void)conn; (void)sender; (void)path; (void)iface; (void)signal; (void)params;
     struct tray *t;
     struct tray_item *it = item_find(data, &t);
-    (void)conn;
-    (void)sender;
-    (void)path;
-    (void)iface;
-    (void)signal;
-    (void)params;
-    if (it) {
-        item_fetch(t, it);
-    }
+    if (it) item_fetch(t, it);
 }
 
 static void watcher_emit(struct tray *t, const char *signal, const struct tray_item *it)
@@ -395,19 +343,12 @@ static void watcher_emit(struct tray *t, const char *signal, const struct tray_i
 
 static void item_gone(GDBusConnection *conn, const gchar *bus, gpointer data)
 {
+    (void)conn; (void)bus;
     struct tray *t;
     struct tray_item *it = item_find(data, &t);
-    (void)conn;
-    (void)bus;
-    if (!it) {
-        return;
-    }
-    for (struct tray_item **p = &t->items; *p; p = &(*p)->next) {
-        if (*p == it) {
-            *p = it->next;
-            break;
-        }
-    }
+    if (!it) return;
+    for (struct tray_item **p = &t->items; *p; p = &(*p)->next)
+        if (*p == it) { *p = it->next; break; }
     say("locachy-bar: %s: a tray item went away", t->name);
     watcher_emit(t, "StatusNotifierItemUnregistered", it);
     item_free(t, it);
@@ -418,10 +359,8 @@ static void watcher_call(GDBusConnection *conn, const gchar *sender, const gchar
                          const gchar *iface, const gchar *method, GVariant *params,
                          GDBusMethodInvocation *inv, gpointer data)
 {
+    (void)path; (void)iface; (void)data;
     struct tray *t = tray_of(conn);
-    (void)path;
-    (void)iface;
-    (void)data;
     if (t && strcmp(method, "RegisterStatusNotifierItem") == 0) {
         const char *service;
         struct item_key k;
@@ -435,9 +374,7 @@ static void watcher_call(GDBusConnection *conn, const gchar *sender, const gchar
             memcpy(it->bus, k.bus, sizeof it->bus);
             memcpy(it->path, k.path, sizeof it->path);
             snprintf(it->title, sizeof it->title, "%s", t->name);
-            while (*tail) {
-                tail = &(*tail)->next;
-            }
+            while (*tail) tail = &(*tail)->next;
             *tail = it;
             it->watch = g_bus_watch_name_on_connection(conn, it->bus, G_BUS_NAME_WATCHER_FLAGS_NONE,
                                                        NULL, item_gone, item_key(t, it), free);
@@ -461,11 +398,8 @@ static void watcher_call(GDBusConnection *conn, const gchar *sender, const gchar
 static GVariant *watcher_get(GDBusConnection *conn, const gchar *sender, const gchar *path,
                              const gchar *iface, const gchar *prop, GError **error, gpointer data)
 {
+    (void)sender; (void)path; (void)iface; (void)data;
     struct tray *t = tray_of(conn);
-    (void)sender;
-    (void)path;
-    (void)iface;
-    (void)data;
     if (strcmp(prop, "RegisteredStatusNotifierItems") == 0) {
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("as"));
@@ -476,20 +410,20 @@ static GVariant *watcher_get(GDBusConnection *conn, const gchar *sender, const g
         }
         return g_variant_builder_end(&b);
     }
-    if (strcmp(prop, "IsStatusNotifierHostRegistered") == 0) {
-        return g_variant_new_boolean(TRUE);
-    }
-    if (strcmp(prop, "ProtocolVersion") == 0) {
-        return g_variant_new_int32(0);
-    }
+    if (strcmp(prop, "IsStatusNotifierHostRegistered") == 0) return g_variant_new_boolean(TRUE);
+    if (strcmp(prop, "ProtocolVersion") == 0) return g_variant_new_int32(0);
     g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY, "no property %s", prop);
     return NULL;
 }
 
-static const GDBusInterfaceVTable watcher_vtable = {
-    .method_call = watcher_call,
-    .get_property = watcher_get,
-};
+static const GDBusInterfaceVTable watcher_vtable = { .method_call = watcher_call, .get_property = watcher_get };
+
+static void dbus_export_drop(GDBusConnection *conn, guint *own, guint *object)
+{
+    if (*own) { g_bus_unown_name(*own); *own = 0; }
+    if (*object && conn) g_dbus_connection_unregister_object(conn, *object);
+    *object = 0;
+}
 
 static void tray_drop(struct tray *t)
 {
@@ -499,60 +433,38 @@ static void tray_drop(struct tray *t)
         t->items = it->next;
         item_free(t, it);
     }
-    if (t->own) {
-        g_bus_unown_name(t->own);
-        t->own = 0;
-    }
-    if (t->object && t->conn) {
-        g_dbus_connection_unregister_object(t->conn, t->object);
-    }
-    t->object = 0;
+    dbus_export_drop(t->conn, &t->own, &t->object);
     g_clear_object(&t->conn);
     forget_buttons(NULL);
 }
 
 static void tray_closed(GDBusConnection *conn, gboolean remote, GError *error, gpointer data)
 {
+    (void)remote; (void)error; (void)data;
     struct tray *t = tray_of(conn);
-    (void)remote;
-    (void)error;
-    (void)data;
     if (!t) return;
-    if (t == &host_notes) {
-        notes_drop(t);
-        g_clear_object(&t->conn);
-    } else {
-        say("locachy-bar: the bus of %s closed", t->name);
-        tray_drop(t);
-    }
+    if (t == &host_notes) { notes_drop(t); g_clear_object(&t->conn); }
+    else { say("locachy-bar: the bus of %s closed", t->name); tray_drop(t); }
     t->retry_at = uptime() + 1.0;
 }
 
 static void tray_connected(GObject *src, GAsyncResult *res, gpointer data)
 {
+    (void)src;
     static GDBusNodeInfo *info;
     char *name = data;
     GError *error = NULL;
     GDBusConnection *conn = g_dbus_connection_new_for_address_finish(res, &error);
     struct tray *t = tray_find(name);
-    (void)src;
-    if (t) {
-        t->connecting = 0;
-    }
-    if (!info) {
-        info = g_dbus_node_info_new_for_xml(watcher_xml, NULL);
-    }
+    if (t) t->connecting = 0;
+    if (!info) info = g_dbus_node_info_new_for_xml(watcher_xml, NULL);
     if (!conn || !t || !info) {
         if (t) {
             t->retry_at = uptime() + 5.0;
             say("locachy-bar: cannot reach the bus of %s: %s", name, error ? error->message : "no watcher");
         }
-        if (conn) {
-            g_object_unref(conn);
-        }
-        if (error) {
-            g_error_free(error);
-        }
+        g_clear_object(&conn);
+        g_clear_error(&error);
         free(name);
         return;
     }
@@ -578,13 +490,6 @@ static void container_events(const char *name, char *path, size_t size)
     snprintf(path, size, "%s/app_%.63s/cgroup.events", LAUNCH_CGROUP_ROOT, name);
 }
 
-static int container_frozen(const char *name)
-{
-    char path[PATH_MAX + 128];
-    container_events(name, path, sizeof path);
-    return cgroup_frozen(path);
-}
-
 /* The buses there are, looked at again when something there changes
  * (inotify(7) on TRAY_DIR, each container's directory and bus directory,
  * and its cgroup.events, which changes when it is frozen or thawed:
@@ -596,60 +501,45 @@ static int tray_watch = -2; /* the inotify descriptor; -2: not made yet, -1: non
 static int tray_watching;   /* TRAY_DIR watched (process 1 makes it at boot) */
 static int tray_changed = 1;
 
-static void tray_watch_add(const char *path, uint32_t mask)
-{
-    if (tray_watch >= 0) inotify_add_watch(tray_watch, path, mask);
-}
-
 /* When tray_scan should look again (uptime), or -1: only at a change. */
 static double tray_due(void)
 {
     if (!tray_watching) return tray_scanned + 2.0;
     if (tray_changed) return tray_scanned + 0.01;
     double due = -1;
-    for (struct tray *t = trays; t; t = t->next) {
+    for (struct tray *t = trays; t; t = t->next)
         if (!t->conn && !t->connecting && !t->frozen && (due < 0 || t->retry_at < due)) due = t->retry_at;
-    }
     return due;
 }
 
 static void tray_scan(void)
 {
-    if (tray_watch == -2) {
-        tray_watch = base_inotify_open(NULL, 0, NULL);
-    }
-    if (tray_watch >= 0 && !tray_watching) { /* without it, scanned as before */
+    if (tray_watch == -2) tray_watch = base_inotify_open(NULL, 0, NULL);
+    if (tray_watch >= 0 && !tray_watching)
         tray_watching = inotify_add_watch(tray_watch, TRAY_DIR, IN_CREATE | IN_DELETE | IN_MOVED_TO |
                                           IN_MOVED_FROM | IN_ONLYDIR) >= 0;
-    }
     double due = tray_due();
-    if (due < 0 || uptime() < due) {
-        return;
-    }
+    if (due < 0 || uptime() < due) return;
     tray_changed = 0;
     tray_scanned = uptime();
-    for (struct tray *t = trays; t; t = t->next) {
-        t->seen = 0;
-    }
+    for (struct tray *t = trays; t; t = t->next) t->seen = 0;
     DIR *dir = opendir(TRAY_DIR);
     struct dirent *e;
     while (dir && (e = readdir(dir)) != NULL) {
         char path[320];
         struct stat st;
-        if (e->d_name[0] == '.' || strlen(e->d_name) >= OPEN_NAME) {
-            continue;
-        }
+        if (e->d_name[0] == '.' || strlen(e->d_name) >= OPEN_NAME) continue;
         /* Watched until they go (a removed directory's watch ends with it). */
-        snprintf(path, sizeof path, TRAY_DIR "/%s", e->d_name);
-        tray_watch_add(path, IN_CREATE | IN_MOVED_TO | IN_ONLYDIR);
-        snprintf(path, sizeof path, TRAY_DIR "/%s/bus", e->d_name);
-        tray_watch_add(path, IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_ONLYDIR);
-        container_events(e->d_name, path, sizeof path);
-        tray_watch_add(path, IN_MODIFY);
-        snprintf(path, sizeof path, TRAY_DIR "/%s/bus/bus", e->d_name);
-        if (stat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) {
-            continue;
+        if (tray_watch >= 0) {
+            snprintf(path, sizeof path, TRAY_DIR "/%s", e->d_name);
+            inotify_add_watch(tray_watch, path, IN_CREATE | IN_MOVED_TO | IN_ONLYDIR);
+            snprintf(path, sizeof path, TRAY_DIR "/%s/bus", e->d_name);
+            inotify_add_watch(tray_watch, path, IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_ONLYDIR);
+            container_events(e->d_name, path, sizeof path);
+            inotify_add_watch(tray_watch, path, IN_MODIFY);
         }
+        snprintf(path, sizeof path, TRAY_DIR "/%s/bus/bus", e->d_name);
+        if (stat(path, &st) != 0 || !S_ISSOCK(st.st_mode)) continue;
         struct tray *t = tray_find(e->d_name);
         if (!t && (t = calloc(1, sizeof *t)) != NULL) {
             snprintf(t->name, sizeof t->name, "%.63s", e->d_name);
@@ -658,13 +548,12 @@ static void tray_scan(void)
             t->next = trays;
             trays = t;
         }
-        if (!t) {
-            continue;
-        }
+        if (!t) continue;
         t->seen = 1;
-        int was_frozen = t->frozen;
-        t->frozen = container_frozen(t->name);
-        if (t->frozen != was_frozen) bars_dirty = 1; /* the frozen count and an open launcher's states */
+        char evpath[PATH_MAX + 128];
+        container_events(t->name, evpath, sizeof evpath);
+        int frozen = cgroup_frozen(evpath);
+        if (frozen != t->frozen) { t->frozen = frozen; bars_dirty = 1; }
         if (!t->conn && !t->connecting && uptime() >= t->retry_at && !t->frozen) {
             char address[400];
             snprintf(address, sizeof address, "unix:path=%s", path);
@@ -674,15 +563,10 @@ static void tray_scan(void)
                                               NULL, NULL, tray_connected, strdup(t->name));
         }
     }
-    if (dir) {
-        closedir(dir);
-    }
+    if (dir) closedir(dir);
     for (struct tray **p = &trays; *p;) {
         struct tray *t = *p;
-        if (t->seen) {
-            p = &t->next;
-            continue;
-        }
+        if (t->seen) { p = &t->next; continue; }
         *p = t->next;
         tray_drop(t);
         free(t);
@@ -691,16 +575,9 @@ static void tray_scan(void)
 
 static int tray_has_window(const struct tray *t)
 {
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w))
         if (strcmp(win_container(w), t->name) == 0) return 1;
-    }
     return 0;
-}
-
-/* A container in the window list: it has tray items and no window. */
-static int tray_listed(const struct tray *t)
-{
-    return t->items && t->has_window_ids && !tray_has_window(t);
 }
 
 static void tray_activated(GObject *src, GAsyncResult *res, gpointer data)
@@ -708,15 +585,12 @@ static void tray_activated(GObject *src, GAsyncResult *res, gpointer data)
     char *name = data;
     GError *error = NULL;
     GVariant *v = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &error);
-    if (v) {
-        g_variant_unref(v);
-    } else {
+    if (v) g_variant_unref(v);
+    else {
         say("locachy-bar: %s: its tray item would not show a window: %s", name,
             error ? error->message : "no answer");
         ask_again(name, N_("Its tray item would not show a window."), 0);
-        if (error) {
-            g_error_free(error);
-        }
+        g_clear_error(&error);
     }
     free(name);
 }
@@ -727,9 +601,7 @@ static void tray_activated(GObject *src, GAsyncResult *res, gpointer data)
 static int tray_activate(const char *name)
 {
     struct tray *t = tray_find(name);
-    if (!t || !t->conn || !t->items) {
-        return -1;
-    }
+    if (!t || !t->conn || !t->items) return -1;
     say("locachy-bar: %s: its tray item, for its window", name);
     g_dbus_connection_call(t->conn, t->items->bus, t->items->path, ITEM_IFACE, "Activate",
                            g_variant_new("(ii)", 0, 0), NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL,
@@ -738,29 +610,16 @@ static int tray_activate(const char *name)
     return 0;
 }
 
-
 static void click(struct window *w, uint32_t button)
 {
-    if (button == BTN_MIDDLE) {
-        zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
-    } else if (button == BTN_LEFT && w->tl.activated && !w->tl.minimized) {
+    if (button == BTN_MIDDLE) zwlr_foreign_toplevel_handle_v1_close(w->tl.handle);
+    else if (button == BTN_LEFT && w->tl.activated && !w->tl.minimized)
         zwlr_foreign_toplevel_handle_v1_set_minimized(w->tl.handle);
-    } else if (button == BTN_LEFT) {
-        if (w->tl.minimized) {
-            zwlr_foreign_toplevel_handle_v1_unset_minimized(w->tl.handle);
-        }
+    else if (button == BTN_LEFT) {
+        if (w->tl.minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(w->tl.handle);
         zwlr_foreign_toplevel_handle_v1_activate(w->tl.handle, layer_globals.seat);
     }
     wl_display_flush(display);
-}
-
-static void human_bytes(unsigned long long n, char *out, size_t size)
-{
-    if (n >= 1024ULL * 1024 * 1024) {
-        snprintf(out, size, "%.1fG", n / (1024.0 * 1024 * 1024));
-    } else {
-        snprintf(out, size, "%lluM", n / (1024 * 1024));
-    }
 }
 
 #define WIN_BG    theme_argb(THEME_CONTROL, 0xFF2A3C5Cu)
@@ -774,21 +633,9 @@ static void human_bytes(unsigned long long n, char *out, size_t size)
  * or not yet shown), in the list of the screen it was last on, or of all. */
 static int window_on(const struct window *w, const struct bar *b)
 {
-    for (int i = 0; i < w->tl.noutputs; i++) {
-        if (w->tl.outputs[i] == b->output) {
-            return 1;
-        }
-    }
-    if (w->tl.noutputs > 0) {
-        return 0;
-    }
-    if (w->last) {
-        for (struct bar *o = bars; o; o = o->next) {
-            if (o->output == w->last) {
-                return o == b;
-            }
-        }
-    }
+    for (int i = 0; i < w->tl.noutputs; i++) if (w->tl.outputs[i] == b->output) return 1;
+    if (w->tl.noutputs > 0) return 0;
+    if (w->last) for (struct bar *o = bars; o; o = o->next) if (o->output == w->last) return o == b;
     return 1;
 }
 
@@ -806,9 +653,7 @@ static int list_entries(const struct bar *b, struct entry *e, int max)
 {
     int n = 0;
     for (struct window *w = FIRST_WIN; w && n < max; w = WIN_NEXT(w)) {
-        if (!window_on(w, b)) {
-            continue;
-        }
+        if (!window_on(w, b)) continue;
         struct entry *x = &e[n++];
         memset(x, 0, sizeof *x);
         x->win = w;
@@ -821,13 +666,9 @@ static int list_entries(const struct bar *b, struct entry *e, int max)
         x->style = w->tl.activated && !w->tl.minimized ? ENTRY_FOCUSED : t && t->notified ? ENTRY_ATTENTION : ENTRY_NORMAL;
     }
     for (struct tray *t = trays; t && n < max; t = t->next) {
+        if (!t->items || !t->has_window_ids || tray_has_window(t)) continue;
         int attention = t->notified;
-        if (!tray_listed(t)) {
-            continue;
-        }
-        for (struct tray_item *it = t->items; it; it = it->next) {
-            attention |= it->attention;
-        }
+        for (struct tray_item *it = t->items; it; it = it->next) attention |= it->attention;
         struct entry *x = &e[n++];
         memset(x, 0, sizeof *x);
         x->tray = t;
@@ -842,13 +683,11 @@ static int list_entries(const struct bar *b, struct entry *e, int max)
 
 static void add_button(struct bar *b, struct window *w, const char *tray, int step, int x0, int x1)
 {
-    if (b->nbuttons < MAX_BUTTONS) {
-        b->buttons[b->nbuttons].win = w;
-        snprintf(b->buttons[b->nbuttons].tray, sizeof b->buttons[0].tray, "%s", tray ? tray : "");
-        b->buttons[b->nbuttons].step = step;
-        b->buttons[b->nbuttons].x0 = x0;
-        b->buttons[b->nbuttons++].x1 = x1;
-    }
+    if (b->nbuttons >= MAX_BUTTONS) return;
+    struct bar_button *btn = &b->buttons[b->nbuttons++];
+    btn->win = w;
+    snprintf(btn->tray, sizeof btn->tray, "%s", tray ? tray : "");
+    btn->step = step; btn->x0 = x0; btn->x1 = x1;
 }
 
 /* The window list in [x0, x1) of the buffer, bh high, as on the taskbar of
@@ -867,49 +706,38 @@ static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0,
     b->nbuttons = 0;
     int n = f ? list_entries(b, e, MAX_ENTRIES) : 0;
     int left = x0 + cw, avail = x1 - x0 - 2 * cw;
-    if (n == 0 || avail < BUTTON_MIN * cw) {
-        return;
-    }
+    if (n == 0 || avail < BUTTON_MIN * cw) return;
     int width = avail / n;
     width = width > BUTTON_MAX * cw ? BUTTON_MAX * cw : width;
     int scroll = width < BUTTON_MIN * cw || n > MAX_BUTTONS - 2, arrow = 2 * cw, shown = n;
-    if (!scroll) {
-        b->first = 0;
-    } else {
+    if (!scroll) b->first = 0;
+    else {
         avail -= 2 * arrow;
         width = avail < BUTTON_MIN * cw ? avail : BUTTON_MIN * cw;
         left += arrow;
-        shown = avail / width;
-        shown = shown < 1 ? 1 : shown > MAX_BUTTONS - 2 ? MAX_BUTTONS - 2 : shown;
+        shown = base_clamp(avail / width, 1, MAX_BUTTONS - 2);
         int focus = -1;
-        for (int i = 0; i < n; i++) {
-            if (e[i].win && e[i].win->tl.activated && !e[i].win->tl.minimized) {
-                focus = i;
-            }
-        }
+        for (int i = 0; i < n; i++)
+            if (e[i].win && e[i].win->tl.activated && !e[i].win->tl.minimized) focus = i;
         /* A window that has just got the focus is brought in sight; scrolled
          * away from afterwards, the list stays where it was scrolled to. */
-        if (focus >= 0 && e[focus].win != b->focus_seen && focus < b->first) {
-            b->first = focus;
-        } else if (focus >= 0 && e[focus].win != b->focus_seen && focus >= b->first + shown) {
-            b->first = focus - shown + 1;
+        if (focus >= 0 && e[focus].win != b->focus_seen) {
+            if (focus < b->first) b->first = focus;
+            else if (focus >= b->first + shown) b->first = focus - shown + 1;
         }
         b->focus_seen = focus >= 0 ? e[focus].win : NULL;
-        b->first = b->first > n - shown ? n - shown : b->first < 0 ? 0 : b->first;
+        b->first = base_clamp(b->first, 0, n - shown);
     }
     int y0 = (bh - 2 * ch) / 2, x = left, room = width - 2 * pad - cw;
     for (int i = scroll ? b->first : 0; i < n && i < (scroll ? b->first : 0) + shown; i++) {
         char top[160], bottom[160];
         panel_text_fit(top, sizeof top, e[i].top, room, f);
         panel_text_fit(bottom, sizeof bottom, e[i].bottom, room, f);
-        uint32_t bg = e[i].style == ENTRY_FOCUSED ? WIN_ON :
-                      e[i].style == ENTRY_ATTENTION ? WIN_ATTN : WIN_BG;
-        uint32_t top_fg = e[i].win && e[i].win->tl.minimized ? WIN_DIM : WIN_FG, bottom_fg = WIN_DIM;
-        if (e[i].style == ENTRY_FOCUSED) {
-            top_fg = bottom_fg = WIN_ON_FG;
-        } else if (e[i].style == ENTRY_ATTENTION) {
-            top_fg = bottom_fg = theme_argb(THEME_BG, 0xFF000000u);
-        }
+        uint32_t bg = e[i].style == ENTRY_FOCUSED ? WIN_ON : e[i].style == ENTRY_ATTENTION ? WIN_ATTN : WIN_BG;
+        uint32_t top_fg = e[i].style == ENTRY_FOCUSED ? WIN_ON_FG :
+                          e[i].style == ENTRY_ATTENTION ? theme_argb(THEME_BG, 0xFF000000u) :
+                          e[i].win && e[i].win->tl.minimized ? WIN_DIM : WIN_FG;
+        uint32_t bottom_fg = e[i].style == ENTRY_NORMAL ? WIN_DIM : top_fg;
         panel_fill(px, bw_px, bh, bw_px, x, pad / 2, width - 2 * pad, bh - pad, bg);
         panel_text(px, bw_px, bh, bw_px, x + cw / 2, y0, top, top_fg, bg, f);
         panel_text(px, bw_px, bh, bw_px, x + cw / 2, y0 + ch, bottom, bottom_fg, bg, f);
@@ -917,57 +745,42 @@ static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0,
         x += width;
     }
     if (scroll) {
-        int ay = (bh - ch) / 2, ax = x0 + cw, bx = left + avail;
-        uint32_t lc = b->first > 0 ? WIN_FG : WIN_DIM, rc = b->first + shown < n ? WIN_FG : WIN_DIM;
-        panel_fill(px, bw_px, bh, bw_px, ax, pad / 2, arrow - pad, bh - pad, WIN_BG);
-        panel_text(px, bw_px, bh, bw_px, ax + (arrow - pad - cw) / 2, ay, "<", lc, WIN_BG, f);
-        add_button(b, NULL, NULL, -1, ax, ax + arrow - pad);
-        panel_fill(px, bw_px, bh, bw_px, bx + pad, pad / 2, arrow - pad, bh - pad, WIN_BG);
-        panel_text(px, bw_px, bh, bw_px, bx + pad + (arrow - pad - cw) / 2, ay, ">", rc, WIN_BG, f);
-        add_button(b, NULL, NULL, 1, bx + pad, bx + arrow);
+        int ay = (bh - ch) / 2;
+        const struct { int x, step, on; const char *sym; } ar[2] = {
+            { x0 + cw, -1, b->first > 0, "<" },
+            { left + avail + pad, 1, b->first + shown < n, ">" },
+        };
+        for (int k = 0; k < 2; k++) {
+            panel_fill(px, bw_px, bh, bw_px, ar[k].x, pad / 2, arrow - pad, bh - pad, WIN_BG);
+            panel_text(px, bw_px, bh, bw_px, ar[k].x + (arrow - pad - cw) / 2, ay, ar[k].sym,
+                       ar[k].on ? WIN_FG : WIN_DIM, WIN_BG, f);
+            add_button(b, NULL, NULL, ar[k].step, ar[k].x, ar[k].x + arrow - pad);
+        }
     }
-}
-
-static uint64_t fnv1a_str(uint64_t h, const char *s)
-{
-    if (!s) s = "";
-    h = base_fnv1a(h, s, strlen(s) + 1);
-    return h;
 }
 
 static uint64_t bar_signature(const struct bar *b, int w, int h, const struct panel_snapshot *panel)
 {
     static struct entry e[MAX_ENTRIES];
     uint64_t hash = 14695981039346656037ULL;
-    hash = base_fnv1a(hash, &w, sizeof w);
-    hash = base_fnv1a(hash, &h, sizeof h);
-    hash = base_fnv1a(hash, &b->l.w, sizeof b->l.w);
-    hash = base_fnv1a(hash, &b->l.h, sizeof b->l.h);
-    hash = base_fnv1a(hash, &b->l.scale120, sizeof b->l.scale120);
-    hash = base_fnv1a(hash, &b->first, sizeof b->first);
+    const uint32_t meta[] = { (uint32_t)w, (uint32_t)h, b->l.w, b->l.h, b->l.scale120, (uint32_t)b->first };
+    hash = base_fnv1a(hash, meta, sizeof meta);
     hash = base_fnv1a(hash, panel, sizeof *panel);
     int n = list_entries(b, e, MAX_ENTRIES);
     hash = base_fnv1a(hash, &n, sizeof n);
     for (int i = 0; i < n; i++) {
-        int st_style = (int)e[i].style;
-        int minimized = e[i].win ? e[i].win->tl.minimized : 0;
-        int activated = e[i].win ? e[i].win->tl.activated : 0;
-        hash = base_fnv1a(hash, &st_style, sizeof st_style);
-        hash = base_fnv1a(hash, &minimized, sizeof minimized);
-        hash = base_fnv1a(hash, &activated, sizeof activated);
-        hash = fnv1a_str(hash, e[i].top);
-        hash = fnv1a_str(hash, e[i].bottom);
+        int st[3] = { (int)e[i].style, e[i].win ? e[i].win->tl.minimized : 0, e[i].win ? e[i].win->tl.activated : 0 };
+        const char *top = e[i].top ? e[i].top : "", *bot = e[i].bottom ? e[i].bottom : "";
+        hash = base_fnv1a(hash, st, sizeof st);
+        hash = base_fnv1a(hash, top, strlen(top) + 1);
+        hash = base_fnv1a(hash, bot, strlen(bot) + 1);
     }
     uint32_t colors[] = {
-        theme_rgb(THEME_PANEL, PANEL_BG & 0xFFFFFFu),
-        theme_rgb(THEME_FG, 0xD0D0D0u),
-        theme_rgb(THEME_DIM, 0x98A8C0u),
-        theme_rgb(THEME_BORDER, 0x3A4C68u),
-        theme_rgb(THEME_BG, 0x000000u),
+        theme_rgb(THEME_PANEL, PANEL_BG & 0xFFFFFFu), theme_rgb(THEME_FG, 0xD0D0D0u),
+        theme_rgb(THEME_DIM, 0x98A8C0u), theme_rgb(THEME_BORDER, 0x3A4C68u), theme_rgb(THEME_BG, 0x000000u),
         WIN_BG, WIN_ON, WIN_ON_FG, WIN_FG, WIN_DIM, WIN_ATTN,
     };
-    hash = base_fnv1a(hash, colors, sizeof colors);
-    return hash;
+    return base_fnv1a(hash, colors, sizeof colors);
 }
 
 static int bar_frame_begin(struct wl_shm_frame *frame, const struct wl_layer_output *l,
@@ -1018,21 +831,17 @@ static void render_bars(void)
     char title[64], sub[64] = "", size[24];
     const char *focus = "";
     unsigned long long ram;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-        if (w->tl.activated && !w->tl.minimized && win_container(w)[0]) {
-            focus = win_container(w);
-        }
-    }
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w))
+        if (w->tl.activated && !w->tl.minimized && win_container(w)[0]) focus = win_container(w);
     struct tray *seen = focus[0] ? tray_find(focus) : NULL;
-    if (seen) {
-        seen->notified = 0; /* one of its windows has the focus */
-    }
+    if (seen) seen->notified = 0; /* one of its windows has the focus */
     /* The bar's refresh reads the containers now: a freeze, resume or stop since the last read shows at once. */
     panel_containers_invalidate();
     int frozen = panel_containers(focus, &ram);
     /* TRANSLATORS: keep short: bar field. */
     snprintf(title, sizeof title, "%s", focus[0] ? focus : _("no container"));
-    human_bytes(ram, size, sizeof size);
+    if (ram >= 1024ULL * 1024 * 1024) snprintf(size, sizeof size, "%.1fG", ram / (1024.0 * 1024 * 1024));
+    else snprintf(size, sizeof size, "%lluM", ram / (1024 * 1024));
     if (focus[0]) {
         /* TRANSLATORS: %s is RAM size (e.g. "320M"), %d is the number of frozen containers; keep short: bar field. */
         snprintf(sub, sizeof sub, P_("RAM %s, %d frozen", "RAM %s, %d frozen", frozen), size, frozen);
@@ -1048,21 +857,18 @@ static void render_bars(void)
         if (!b->l.configured) continue;
         int h = wl_scale_pixels((int)b->l.h, wl_layer_scale(&b->l));
         int use_compact = !panel_font(h / 2, 0);
-        if (use_compact && !have_compact) {
-            panel_snapshot_take(&compact, title, sub, ime, 1);
-            have_compact = 1;
-        }
+        if (use_compact && !have_compact) { panel_snapshot_take(&compact, title, sub, ime, 1); have_compact = 1; }
         render_bar(b, use_compact ? &compact : &panel);
     }
 }
 
 /* The launcher (LOCachy's block; see launcher_open). */
 static int launcher_shown;
-static struct wl_surface *launcher_surface(void);
 static void launcher_toggle(struct bar *b);
 static void launcher_close(void);
 static void launcher_click(double y, uint32_t button);
 static void launcher_hover(double y);
+static void launcher_wheel(double delta);
 static void catchers(int on);
 
 enum modal_kind { MODAL_NONE, MODAL_LAUNCHER, MODAL_CHOOSER, MODAL_WARNING };
@@ -1075,11 +881,9 @@ struct modal_payload {
 };
 static void modal_step(enum modal_event event, struct modal_payload p);
 static void catch_input_region(struct bar *b);
-static void launcher_clear_wheel(void);
 static uint32_t pointer_scale(struct wl_surface *s);
 static int question_active(void);
 
-static struct wl_surface *desktop_wait_surface(void);
 static void desktop_wait_button(uint32_t state);
 static uint64_t desktop_wait_pressed;
 
@@ -1102,14 +906,34 @@ static double pointer_x, pointer_y;
 static struct wl_cursor_state cursor;
 static struct zwp_relative_pointer_manager_v1 *relative_mgr;
 static struct zwp_relative_pointer_v1 *relative;
+/* The overlays: the input method's bar at the bottom (with the notices of
+ * mode and volume), the questions in the middle (which program opens a file,
+ * whether to start one again), the notifications at the top right, and the
+ * graphical session's waiting panel behind app windows. They use the bars'
+ * scaled bold font and follow the focused window's screen unless pinned. */
+struct overlay {
+    const char *ns;             /* the layer surface's namespace */
+    void (*render)(void);       /* draws it anew: configured, the scale changed */
+    uint32_t anchor;            /* the edges it is at; none: in the middle */
+    int margin;                 /* from them, logical pixels */
+    int passive;                /* display only: no pointer input */
+    int below_windows;          /* use the bottom layer instead of the overlay layer */
+    struct wl_layer_output l;
+    struct wl_output *output;   /* the screen asked for; NULL: labwc's choice */
+    struct wl_output *pin;      /* the screen it stays on; NULL: the focused window's */
+    uint32_t scale120;
+    struct wl_shm_buf bufs[2];  /* persistent double-buffered SHM slots */
+    struct wl_shm_frame frame;  /* while it is drawn: the frame, bw x bh, and font */
+    uint32_t *px;
+    int bw, bh, cw, ch;
+    const struct panel_font *font;
+};
+static struct overlay ime_bar, question, notes_ovl, launcher_ovl, desktop_wait;
 
 static void pointer_reset(void)
 {
-    if (pointer_bar) {
-        pointer_bar->corner_attempt = 0;
-        pointer_bar->wheel = 0;
-    }
-    if (pointer_launcher) launcher_clear_wheel();
+    if (pointer_bar) { pointer_bar->corner_attempt = 0; pointer_bar->wheel = 0; }
+    if (pointer_launcher) launcher_wheel(0);
     int was_question = pointer_question;
     pointer_bar = NULL;
     pointer_surface = NULL;
@@ -1164,9 +988,9 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, str
         if (b->l.surf == s) pointer_bar = b;
         if (b->catcher.surf == s) pointer_outside = 1;
     }
-    pointer_notes = s && s == notes_surface();
-    pointer_launcher = s && s == launcher_surface();
-    pointer_question = s && s == question_surface();
+    pointer_notes = s && s == notes_ovl.l.surf;
+    pointer_launcher = s && s == launcher_ovl.l.surf;
+    pointer_question = s && s == question.l.surf;
     pointer_position(x, y);
     static const char *const names[] = { "left_ptr", "default", NULL };
     wl_cursor_apply(&cursor, layer_globals.shm, p, serial, pointer_scale(s), names);
@@ -1174,17 +998,13 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial, str
 
 static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
-    (void)data;
-    (void)p;
-    (void)serial;
+    (void)data; (void)p; (void)serial;
     if (s == pointer_surface) pointer_reset();
 }
 
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y)
 {
-    (void)data;
-    (void)p;
-    (void)time;
+    (void)data; (void)p; (void)time;
     pointer_position(x, y);
 }
 
@@ -1214,18 +1034,14 @@ static void detach_exec(const char *path, char *const argv[])
         _exit(base_child_spawn(path, argv, &setup) < 0 ? 1 : 0);
     }
     int status;
-    if (pid < 0 || base_child_wait(pid, 0, 0, &status) < 0) {
+    if (pid < 0 || base_child_wait(pid, 0, 0, &status) < 0)
         say("locachy-bar: cannot start %s: %s", path, strerror(errno));
-    } else if (status != 0) {
+    else if (status != 0)
         say("locachy-bar: cannot start %s", path);
-    }
 }
 
 #ifndef BAR_SEAT_SPAWN
-static void seat_spawn(char *const argv[])
-{
-    detach_exec(SEAT_CLIENT, argv);
-}
+static void seat_spawn(char *const argv[]) { detach_exec(SEAT_CLIENT, argv); }
 #define BAR_SEAT_SPAWN seat_spawn
 #endif
 
@@ -1249,13 +1065,6 @@ static int launch_window_capable(const char *name)
            (!native->argument || access(native->argument, X_OK) == 0);
 }
 
-static int bt_tui_ready(void)
-{
-    return rc_has("service_bluetooth") && launch_window_capable("bluetooth");
-}
-
-static void launcher_wheel(double delta);
-
 /* A status block clicked: bluetui / mixer directly, or its settings page. */
 static void status_open(enum panel_block id)
 {
@@ -1263,7 +1072,7 @@ static void status_open(enum panel_block id)
     switch (id) {
     case PANEL_BLOCK_VOLUME: program = "mixer"; break; /* no target */
     case PANEL_BLOCK_BLUETOOTH:
-        if (bt_tui_ready()) program = "bluetooth";
+        if (rc_has("service_bluetooth") && launch_window_capable("bluetooth")) program = "bluetooth";
         else page = "devices";
         break;
     case PANEL_BLOCK_NETWORK: page = "network"; break;
@@ -1277,11 +1086,8 @@ static void status_open(enum panel_block id)
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
                            uint32_t button, uint32_t state)
 {
-    (void)data;
-    (void)p;
-    (void)serial;
-    (void)time;
-    if (question_surface()) {
+    (void)data; (void)p; (void)serial; (void)time;
+    if (question.l.surf) {
         middle_pressed_win = NULL;
         if (state == WL_POINTER_BUTTON_STATE_PRESSED && (button == BTN_LEFT || button == BTN_RIGHT)) {
             if (pointer_question) question_click(pointer_x, pointer_y, button);
@@ -1295,7 +1101,7 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
         else notes_click(pointer_y, button);
         return;
     }
-    if (button == BTN_LEFT && pointer_surface && pointer_surface == desktop_wait_surface()) {
+    if (button == BTN_LEFT && pointer_surface && pointer_surface == desktop_wait.l.surf) {
         desktop_wait_button(state);
         return;
     }
@@ -1313,12 +1119,9 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     } else if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
     for (int i = 0; !middle_release && i < pointer_bar->nstatus; i++) {
         if (x >= pointer_bar->status[i].x0 && x < pointer_bar->status[i].x1) {
-            if (button == BTN_LEFT && pointer_bar->status[i].id == PANEL_BLOCK_LOCACHY) {
+            if (button == BTN_LEFT && pointer_bar->status[i].id == PANEL_BLOCK_LOCACHY)
                 launcher_toggle(pointer_bar);
-            } else if (button == BTN_LEFT) {
-                launcher_close();
-                status_open(pointer_bar->status[i].id);
-            }
+            else if (button == BTN_LEFT) { launcher_close(); status_open(pointer_bar->status[i].id); }
             return;
         }
     }
@@ -1329,12 +1132,8 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
         if (hit->win) {
             if (button == BTN_MIDDLE && !middle_release) middle_pressed_win = hit->win;
             else click(hit->win, button);
-        } else if (button == BTN_LEFT && hit->tray[0]) {
-            tray_activate(hit->tray);
-        } else if (button == BTN_LEFT && hit->step) {
-            pointer_bar->first += hit->step;
-            bars_dirty = 1;
-        }
+        } else if (button == BTN_LEFT && hit->tray[0]) tray_activate(hit->tray);
+        else if (button == BTN_LEFT && hit->step) { pointer_bar->first += hit->step; bars_dirty = 1; }
         return;
     }
 }
@@ -1342,43 +1141,28 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
 /* The wheel over a bar scrolls its window list, an entry a notch. */
 static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value)
 {
-    (void)data;
-    (void)p;
-    (void)time;
+    (void)data; (void)p; (void)time;
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL && axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
     double delta = wl_fixed_to_double(value);
-    if (question_surface()) {
-        if (pointer_question) question_wheel(delta);
-    } else if (pointer_launcher) {
-        launcher_wheel(delta);
-    } else if (pointer_bar) {
+    if (question.l.surf) { if (pointer_question) question_wheel(delta); }
+    else if (pointer_launcher) launcher_wheel(delta);
+    else if (pointer_bar) {
         int steps = wheel_steps(&pointer_bar->wheel, delta);
         if (steps) {
-            int first = pointer_bar->first + steps;
-            pointer_bar->first = first < 0 ? 0 : first > MAX_ENTRIES ? MAX_ENTRIES : first;
+            pointer_bar->first = base_clamp(pointer_bar->first + steps, 0, MAX_ENTRIES);
             bars_dirty = 1;
         }
     }
 }
 
 static const struct wl_pointer_listener pointer_listener = {
-    .enter = pointer_enter,
-    .leave = pointer_leave,
-    .motion = pointer_motion,
-    .button = pointer_button,
-    .axis = pointer_axis,
+    .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion,
+    .button = pointer_button, .axis = pointer_axis,
 };
 
-/* The overview, by itself (its parent gone at once, the bar has no child to
- * wait for); run while it is up, it closes it. */
 #ifndef OVERVIEW
 #define OVERVIEW "/usr/local/bin/locachy-overview"
 #endif
-static void run_overview(void)
-{
-    char *argv[] = { "locachy-overview", NULL };
-    detach_exec(OVERVIEW, argv);
-}
 
 /* Every output has its own top-left approach and cooldown. The thresholds
  * follow KWin's Edge::check/canActivate defaults: 75 ms, a 350 ms attempt,
@@ -1390,22 +1174,15 @@ static void run_overview(void)
 static int corner_push(struct bar *b, double x, double y, double dx, double dy, long long ms)
 {
     if (x < 0 || y < 0 || x >= 1 || y >= 1 || (dx >= 0 && dy >= 0)) {
-        if (x < 0 || y < 0 || x + y > 30 || dx > 0 || dy > 0) {
-            b->corner_attempt = 0;
-        }
+        if (x < 0 || y < 0 || x + y > 30 || dx > 0 || dy > 0) b->corner_attempt = 0;
         return 0;
     }
     if (b->corner_triggered && ms - b->corner_triggered < 350 - 75) {
         b->corner_triggered = ms; /* continued pushing postpones reactivation */
         return 0;
     }
-    if (!b->corner_attempt || ms - b->corner_attempt > 350) {
-        b->corner_attempt = ms;
-        return 0;
-    }
-    if (ms - b->corner_attempt < 75) {
-        return 0;
-    }
+    if (!b->corner_attempt || ms - b->corner_attempt > 350) { b->corner_attempt = ms; return 0; }
+    if (ms - b->corner_attempt < 75) return 0;
     b->corner_triggered = ms;
     b->corner_attempt = 0;
     return 1;
@@ -1414,15 +1191,13 @@ static int corner_push(struct bar *b, double x, double y, double dx, double dy, 
 static void relative_motion(void *data, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo,
                             wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
 {
-    (void)data;
-    (void)r;
-    (void)udx;
-    (void)udy;
+    (void)data; (void)r; (void)udx; (void)udy;
     long long ms = (long long)(((uint64_t)hi << 32 | lo) / 1000);
     if (pointer_bar && corner_push(pointer_bar, pointer_x, pointer_y,
                                    wl_fixed_to_double(dx), wl_fixed_to_double(dy), ms)) {
         say("locachy-bar: the top left corner: the overview");
-        run_overview();
+        char *argv[] = { "locachy-overview", NULL };
+        detach_exec(OVERVIEW, argv);
     }
 }
 
@@ -1439,10 +1214,7 @@ static void relative_made(struct wl_pointer *p)
 
 static void relative_lost(void)
 {
-    if (relative) {
-        zwp_relative_pointer_v1_destroy(relative);
-        relative = NULL;
-    }
+    if (relative) { zwp_relative_pointer_v1_destroy(relative); relative = NULL; }
     pointer_reset();
 }
 
@@ -1452,8 +1224,8 @@ static int toast_active;
 
 static void bar_configure(struct wl_layer_output *l, int resized, void *data)
 {
-    struct bar *b = data;
     (void)l;
+    struct bar *b = data;
     if (resized && b->catch_mapped && launcher_shown) {
         catch_input_region(b);
         wl_surface_commit(b->catcher.surf);
@@ -1476,8 +1248,8 @@ static void destroy_bar_surface(struct bar *b)
  * before the screens were up, or its screen went away. Asked again later. */
 static void bar_closed(struct wl_layer_output *l, void *data)
 {
-    struct bar *b = data;
     (void)l;
+    struct bar *b = data;
     say("locachy-bar: the compositor closed the bar of screen %u; asking again", b->name);
     destroy_bar_surface(b);
     b->since = uptime();
@@ -1485,24 +1257,18 @@ static void bar_closed(struct wl_layer_output *l, void *data)
 
 static void bar_enter(void *data, struct wl_surface *surface, struct wl_output *output)
 {
+    (void)surface; (void)output;
     struct bar *b = data;
-    (void)surface;
-    (void)output;
     b->shown = 1;
     b->retries = 0;
 }
 
 static void bar_leave(void *data, struct wl_surface *surface, struct wl_output *output)
 {
-    (void)data;
-    (void)surface;
-    (void)output;
+    (void)data; (void)surface; (void)output;
 }
 
-static const struct wl_surface_listener bar_surface_listener = {
-    .enter = bar_enter,
-    .leave = bar_leave,
-};
+static const struct wl_surface_listener bar_surface_listener = { .enter = bar_enter, .leave = bar_leave };
 
 /* The bar's height at a scale: one and a half rows of the direct screens'
  * text there (text_px, the nearest Terminus), in logical pixels rounded up,
@@ -1514,19 +1280,15 @@ static uint32_t bar_height(uint32_t s120)
     return (px * 120 + s120 - 1) / s120;
 }
 
-static void ask_bar_height(struct bar *b)
-{
-    b->l.requested_h = bar_height(b->l.scale120);
-    zwlr_layer_surface_v1_set_size(b->l.layer, 0, b->l.requested_h);
-    zwlr_layer_surface_v1_set_exclusive_zone(b->l.layer, (int32_t)b->l.requested_h);
-}
-
 static void bar_scale(struct wl_layer_output *l, void *data)
 {
     struct bar *b = data;
     bars_dirty = 1;
-    if (bar_height(l->scale120) != l->requested_h) {
-        ask_bar_height(b); /* configured anew at it, then drawn */
+    uint32_t h = bar_height(l->scale120);
+    if (h != l->requested_h) {
+        b->l.requested_h = h;
+        zwlr_layer_surface_v1_set_size(b->l.layer, 0, h);
+        zwlr_layer_surface_v1_set_exclusive_zone(b->l.layer, (int32_t)h);
         wl_surface_commit(l->surf);
     }
 }
@@ -1540,10 +1302,7 @@ static void create_bar_surface(struct bar *b)
         .ns = "locachy-bar", .anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
             ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT, .height = height, .exclusive = (int32_t)height,
         .flags = WL_LAYER_FRACTIONAL, .ops = &ops, .arg = b };
-    if (wl_layer_surface_open(&b->l, &layer_globals, &spec) < 0) {
-        destroy_bar_surface(b); /* asked again a second later */
-        return;
-    }
+    if (wl_layer_surface_open(&b->l, &layer_globals, &spec) < 0) { destroy_bar_surface(b); return; }
     /* Preserve the fallback if no width is supplied in the configure. */
     b->l.requested_w = 2560;
     wl_surface_add_listener(b->l.surf, &bar_surface_listener, b);
@@ -1555,10 +1314,8 @@ static void create_bar_surface(struct bar *b)
 static void check_bars(void)
 {
     for (struct bar *b = bars; b; b = b->next) {
-        if (!b->l.surf && uptime() - b->since >= 1.0) {
-            create_bar_surface(b);
-        } else if (b->l.surf && b->l.configured && !b->shown && uptime() - b->since >= 3.0 &&
-                   b->retries < 3) {
+        if (!b->l.surf && uptime() - b->since >= 1.0) create_bar_surface(b);
+        else if (b->l.surf && b->l.configured && !b->shown && uptime() - b->since >= 3.0 && b->retries < 3) {
             say("locachy-bar: the bar of screen %u is on no screen; asking again", b->name);
             b->retries++;
             destroy_bar_surface(b);
@@ -1567,49 +1324,18 @@ static void check_bars(void)
     }
 }
 
-/*
- * The overlays: the input method's bar at the bottom (with the notices of
- * mode and volume), the questions in the middle (which program opens a file,
- * whether to start one again), the notifications at the top right, and the
- * graphical session's waiting panel behind app windows. They use the bars'
- * scaled bold font and follow the focused window's screen unless pinned.
- */
-struct overlay {
-    const char *ns;             /* the layer surface's namespace */
-    void (*render)(void);       /* draws it anew: configured, the scale changed */
-    uint32_t anchor;            /* the edges it is at; none: in the middle */
-    int margin;                 /* from them, logical pixels */
-    int passive;                /* display only: no pointer input */
-    int below_windows;          /* use the bottom layer instead of the overlay layer */
-    struct wl_layer_output l;
-    struct wl_output *output;   /* the screen asked for; NULL: labwc's choice */
-    struct wl_output *pin;      /* the screen it stays on; NULL: the focused window's */
-    uint32_t scale120;
-    /* Persistent double-buffered SHM slots, reallocated only on size change. */
-    struct wl_shm_buf bufs[2];
-    /* while it is drawn: the frame, bw x bh, and the font at the scale */
-    struct wl_shm_frame frame;
-    uint32_t *px;
-    int bw, bh, cw, ch;
-    const struct panel_font *font;
-};
-
 /* The screen of the focused window; NULL if none has the focus. */
 static struct wl_output *focused_output(void)
 {
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w))
         if (w->tl.activated && !w->tl.minimized && w->tl.noutputs > 0) return w->tl.outputs[0];
-    }
     return NULL;
 }
 
 static uint32_t output_scale(struct wl_output *output)
 {
-    for (struct bar *b = bars; b; b = b->next) {
-        if (b->output == output && b->l.viewport) {
-            return b->l.scale120;
-        }
-    }
+    for (struct bar *b = bars; b; b = b->next)
+        if (b->output == output && b->l.viewport) return b->l.scale120;
     return 120;
 }
 
@@ -1623,24 +1349,16 @@ static void overlay_destroy(struct overlay *o)
 
 static void overlay_configure(struct wl_layer_output *l, int resized, void *data)
 {
-    struct overlay *o = data;
     (void)l; (void)resized;
-    o->render();
+    ((struct overlay *)data)->render();
 }
 
-static void overlay_closed(struct wl_layer_output *l, void *data)
-{
-    (void)l;
-    overlay_destroy(data); /* the next drawing asks for a new one */
-}
+static void overlay_closed(struct wl_layer_output *l, void *data) { (void)l; overlay_destroy(data); }
 
 static void overlay_scale(struct wl_layer_output *l, void *data)
 {
     struct overlay *o = data;
-    if (o->scale120 != l->scale120) {
-        o->scale120 = l->scale120;
-        o->render();
-    }
+    if (o->scale120 != l->scale120) { o->scale120 = l->scale120; o->render(); }
 }
 
 /* Ready to draw o, rows cells high and cols wide (0: as wide as the screen,
@@ -1651,19 +1369,14 @@ static int overlay_begin(struct overlay *o, int cols, int rows, uint32_t bg)
 {
     if (!layer_globals.compositor || !layer_globals.layer_shell) return 0;
     struct wl_output *out = o->pin ? o->pin : focused_output();
-    if (o->l.surf && out && out != o->output) {
-        overlay_destroy(o); /* the focus went to another screen */
-    }
+    if (o->l.surf && out && out != o->output) overlay_destroy(o); /* focus went to another screen */
     if (!o->l.surf) o->scale120 = output_scale(out);
     int scaled = o->l.surf ? o->l.viewport != NULL : layer_globals.scale_mgr && layer_globals.viewporter;
     uint32_t s120 = scaled ? o->scale120 : 120;
     int row = text_px(s120 / 120.0);
     o->font = panel_font(row, 1);
     panel_font_size(o->font, &o->cw, &o->ch);
-    if (!o->font) {
-        o->cw = row / 2;
-        o->ch = row;
-    }
+    if (!o->font) { o->cw = row / 2; o->ch = row; }
     uint32_t want_w = cols ? ((uint32_t)(cols * o->cw) * 120 + s120 - 1) / s120 : 0;
     uint32_t want_h = ((uint32_t)(rows * o->ch) * 120 + s120 - 1) / s120;
     if (!o->l.surf) {
@@ -1684,10 +1397,7 @@ static int overlay_begin(struct overlay *o, int cols, int rows, uint32_t bg)
         wl_display_flush(display);
         return 0;
     }
-    if (!o->l.configured) {
-        wl_display_flush(display);
-        return 0;
-    }
+    if (!o->l.configured) { wl_display_flush(display); return 0; }
     o->bw = wl_scale_pixels((int)o->l.w, s120);
     o->bh = wl_scale_pixels((int)o->l.h, s120);
     if (!bar_frame_begin(&o->frame, &o->l, o->bufs, o->bw, o->bh)) return 0;
@@ -1721,8 +1431,7 @@ static void overlay_list_draw(struct overlay *o, struct ui_list *list)
     int first, end;
     ui_list_visible(list, &first, &end);
     for (int i = first; i < end; i++) {
-        int selected = i == list->selected;
-        int row = list->area.row + i - list->top;
+        int selected = i == list->selected, row = list->area.row + i - list->top;
         if (selected) ovl_fill(o, 0, row, 0, 1, OVL_SEL);
         list->draw(i, (struct ui_rect){ .row = row }, selected, o);
     }
@@ -1740,15 +1449,8 @@ static int overlay_list_at(const struct ui_list *list, int row)
  * already scrolled by the wheel. */
 static int overlay_list_key(struct ui_list *list, int code, int page, int *dirty)
 {
-    int key = 0;
-    switch (code) {
-    case KEY_UP: key = K_UP; break;
-    case KEY_DOWN: key = K_DOWN; break;
-    case KEY_HOME: key = K_BOL; break;
-    case KEY_END: key = K_EOL; break;
-    case KEY_PAGEUP: key = K_PGUP; break;
-    case KEY_PAGEDOWN: key = K_PGDN; break;
-    }
+    int key = code == KEY_UP ? K_UP : code == KEY_DOWN ? K_DOWN : code == KEY_HOME ? K_BOL :
+              code == KEY_END ? K_EOL : code == KEY_PAGEUP ? K_PGUP : code == KEY_PAGEDOWN ? K_PGDN : 0;
     if (!key || (!page && key != K_UP && key != K_DOWN)) return 0;
     struct ui_list nav = *list;
     nav.area.rows = 0;
@@ -1791,16 +1493,10 @@ static void render_bot_bar(void)
     char row1[512], row2[512];
     int active = ime_get_overlay(row1, row2, sizeof row1);
     struct overlay *o = &ime_bar;
-    if (toast_active && uptime() >= toast_expire) {
-        toast_active = 0;
-    }
-
+    if (toast_active && uptime() >= toast_expire) toast_active = 0;
     if (!active && !toast_active) {
         bot_ime_shown = 0;
-        if (o->l.surf) {
-            overlay_destroy(o);
-            wl_display_flush(display);
-        }
+        if (o->l.surf) { overlay_destroy(o); wl_display_flush(display); }
         return;
     }
     int second_row = active && row2[0];
@@ -1810,8 +1506,7 @@ static void render_bot_bar(void)
         ovl_text(o, 1, 0, row1, OVL_FG1, OVL_BG);
         if (second_row) ovl_text(o, 1, 1, row2, OVL_FG2, OVL_BG);
     } else {
-        int cols = o->bw / o->cw;
-        int tw = panel_text_width(toast_msg, o->font) / o->cw;
+        int cols = o->bw / o->cw, tw = panel_text_width(toast_msg, o->font) / o->cw;
         int tcol = cols > tw ? (cols - tw) / 2 : 0;
         ovl_fill(o, tcol, 0, tw, 1, TOAST_BG);
         ovl_text(o, tcol, 0, toast_msg, OVL_FG1, TOAST_BG);
@@ -2003,16 +1698,23 @@ static void init_xkb(void)
 /* Layout l's virtual keyboard, made and given its keymap when first used. */
 static struct zwp_virtual_keyboard_v1 *layout_vkbd(struct layout *l)
 {
-    if (!l->vkbd && vkbd_mgr && layer_globals.seat) {
+    if (!l->vkbd && vkbd_mgr && layer_globals.seat)
         l->vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkbd_mgr, layer_globals.seat);
-    }
     if (l->vkbd && !l->keymap_sent && l->keymap_fd >= 0) {
-        zwp_virtual_keyboard_v1_keymap(l->vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, l->keymap_fd,
-                                       (uint32_t)l->keymap_len);
+        zwp_virtual_keyboard_v1_keymap(l->vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, l->keymap_fd, (uint32_t)l->keymap_len);
         l->keymap_sent = 1;
         l->sent_valid = 0;
     }
     return l->vkbd;
+}
+
+static void layout_send_mods(struct layout *y, xkb_mod_mask_t dep, xkb_mod_mask_t lat,
+                             xkb_mod_mask_t lck, xkb_layout_index_t grp)
+{
+    zwp_virtual_keyboard_v1_modifiers(y->vkbd, dep, lat, lck, grp);
+    y->sent[0] = dep; y->sent[1] = lat; y->sent[2] = lck;
+    y->sent_group = grp;
+    y->sent_valid = 1;
 }
 
 /* The seat's keyboard becomes layout l's, with the modifiers as they are now:
@@ -2027,14 +1729,8 @@ static struct zwp_virtual_keyboard_v1 *use_layout(int l)
     xkb_mod_mask_t lck = xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED);
     xkb_layout_index_t grp = xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE);
     if (l != active_layout || !y->sent_valid || y->sent[0] != dep || y->sent[1] != lat || y->sent[2] != lck ||
-        y->sent_group != grp) {
-        zwp_virtual_keyboard_v1_modifiers(k, dep, lat, lck, grp);
-        y->sent[0] = dep;
-        y->sent[1] = lat;
-        y->sent[2] = lck;
-        y->sent_group = grp;
-        y->sent_valid = 1;
-    }
+        y->sent_group != grp)
+        layout_send_mods(y, dep, lat, lck, grp);
     active_layout = l;
     return k;
 }
@@ -2056,20 +1752,17 @@ static void restore_passthrough_keymap(void)
 static void feed(struct layout *y, int code, int down)
 {
     if (!y->st || code < 1 || code > KEY_MAX) return;
-    if (down ? y->fed[code]++ == 0 : (y->fed[code] && --y->fed[code] == 0)) {
+    if (down ? y->fed[code]++ == 0 : (y->fed[code] && --y->fed[code] == 0))
         xkb_state_update_key(y->st, (xkb_keycode_t)code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
-    }
 }
 
 static void feed_key(int l, int code, int down)
 {
     feed(&layouts[l], code, down);
     int role = code > 0 && code < 256 ? layouts[l].role[code] & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR) : 0;
-    for (int m = 0; role && m < nlayouts; m++) {
-        for (int r = 0; m != l && r < NROLES; r++) {
+    for (int m = 0; role && m < nlayouts; m++)
+        for (int r = 0; m != l && r < NROLES; r++)
             if ((role & (1 << r)) && layouts[m].role_key[r]) feed(&layouts[m], layouts[m].role_key[r], down);
-        }
-    }
 }
 
 static int layout_locks(int l)
@@ -2094,13 +1787,12 @@ static void layout_apply_locks(struct layout *y, int locks)
         if (locks & mods[i].lock) locked |= 1u << k;
         else locked &= ~(1u << k);
     }
-    if (locked != was) {
+    if (locked != was)
         xkb_state_update_mask(st, xkb_state_serialize_mods(st, XKB_STATE_MODS_DEPRESSED),
                               xkb_state_serialize_mods(st, XKB_STATE_MODS_LATCHED), locked,
                               xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_DEPRESSED),
                               xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_LATCHED),
                               xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_LOCKED));
-    }
 }
 
 /* Caps Lock and Num Lock as layout l has them now, in the other layouts'
@@ -2109,9 +1801,7 @@ static void share_locks(int l)
 {
     if (!layouts[l].st) return;
     int locks = layout_locks(l);
-    for (int m = 0; m < nlayouts; m++) {
-        if (m != l) layout_apply_locks(&layouts[m], locks);
-    }
+    for (int m = 0; m < nlayouts; m++) if (m != l) layout_apply_locks(&layouts[m], locks);
 }
 
 /*
@@ -2172,23 +1862,15 @@ static const uint8_t text_keys[] = {
 static void vkbd_type_chunk(const uint32_t *cps, int n)
 {
     char map[8192];
-    size_t len = 0;
-    len += (size_t)snprintf(map + len, sizeof map - len,
-        "xkb_keymap {\n"
-        "  xkb_keycodes \"(unnamed)\" {\n"
-        "    minimum = 8;\n"
-        "    maximum = 255;\n");
-    for (int i = 0; i < n; i++) {
+    size_t len = (size_t)snprintf(map, sizeof map,
+        "xkb_keymap {\n  xkb_keycodes \"(unnamed)\" {\n    minimum = 8;\n    maximum = 255;\n");
+    for (int i = 0; i < n; i++)
         len += (size_t)snprintf(map + len, sizeof map - len, "    <K%d> = %d;\n", i, text_keys[i] + 8);
-    }
     len += (size_t)snprintf(map + len, sizeof map - len,
-        "  };\n"
-        "  xkb_types \"(unnamed)\" { include \"complete\" };\n"
-        "  xkb_compatibility \"(unnamed)\" { include \"complete\" };\n"
-        "  xkb_symbols \"(unnamed)\" {\n");
-    for (int i = 0; i < n; i++) {
+        "  };\n  xkb_types \"(unnamed)\" { include \"complete\" };\n"
+        "  xkb_compatibility \"(unnamed)\" { include \"complete\" };\n  xkb_symbols \"(unnamed)\" {\n");
+    for (int i = 0; i < n; i++)
         len += (size_t)snprintf(map + len, sizeof map - len, "    key <K%d> { [ U%04X ] };\n", i, cps[i]);
-    }
     len += (size_t)snprintf(map + len, sizeof map - len, "  };\n};\n");
 
     int fd = base_memfd_sealed("locachy-xkb-utf8", len + 1, map);
@@ -2207,13 +1889,10 @@ static void vkbd_type_chunk(const uint32_t *cps, int n)
 static void vkbd_type_utf8(const char *s)
 {
     if (!text_vkbd || !s || !s[0]) return;
-    int epoch = input_epoch;
+    int epoch = input_epoch, ncps = 0;
     uint32_t cps[128];
-    int ncps = 0;
     const uint8_t *p = (const uint8_t *)s, *end = p + strlen(s);
-    while (p < end && ncps < 120) {
-        cps[ncps++] = base_utf8_decode(&p, end);
-    }
+    while (p < end && ncps < 120) cps[ncps++] = base_utf8_decode(&p, end);
     /* Clear depressed/latched modifiers on layout virtual keyboards before
      * typing via text_vkbd: once text_vkbd is already the seat's keyboard,
      * wlroots drops redundant zero modifiers on text_vkbd, leaving a held
@@ -2222,18 +1901,11 @@ static void vkbd_type_utf8(const char *s)
     for (int l = 0; l < nlayouts; l++) {
         struct layout *y = &layouts[l];
         if (!y->vkbd || !y->st || (y->sent_valid && !y->sent[0] && !y->sent[1])) continue;
-        xkb_mod_mask_t lck = xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED);
-        xkb_layout_index_t grp = xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE);
-        zwp_virtual_keyboard_v1_modifiers(y->vkbd, 0, 0, lck, grp);
-        y->sent[0] = 0;
-        y->sent[1] = 0;
-        y->sent[2] = lck;
-        y->sent_group = grp;
-        y->sent_valid = 1;
+        layout_send_mods(y, 0, 0, xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED),
+                         xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE));
     }
-    for (int i = 0; i < ncps && epoch == input_epoch; i += NTEXT_KEYS) {
+    for (int i = 0; i < ncps && epoch == input_epoch; i += NTEXT_KEYS)
         vkbd_type_chunk(cps + i, ncps - i < NTEXT_KEYS ? ncps - i : NTEXT_KEYS);
-    }
     if (epoch == input_epoch) {
         /* Restore the active layout's keymap and locks without re-sending
          * depressed modifiers (such as Ctrl still held after Ctrl+1..0); if a
@@ -2241,17 +1913,9 @@ static void vkbd_type_utf8(const char *s)
         struct layout *y = &layouts[active_layout];
         if (y->st) {
             y->keymap_sent = 0;
-            struct zwp_virtual_keyboard_v1 *k = layout_vkbd(y);
-            if (k) {
-                xkb_mod_mask_t lck = xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED);
-                xkb_layout_index_t grp = xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE);
-                zwp_virtual_keyboard_v1_modifiers(k, 0, 0, lck, grp);
-                y->sent[0] = 0;
-                y->sent[1] = 0;
-                y->sent[2] = lck;
-                y->sent_group = grp;
-                y->sent_valid = 1;
-            }
+            if (layout_vkbd(y))
+                layout_send_mods(y, 0, 0, xkb_state_serialize_mods(y->st, XKB_STATE_MODS_LOCKED),
+                                 xkb_state_serialize_layout(y->st, XKB_STATE_LAYOUT_EFFECTIVE));
         }
     }
     wl_display_flush(display);
@@ -2402,11 +2066,6 @@ static void render_desktop_wait(void);
 static struct overlay desktop_wait = {
     .ns = "locachy-desktop-wait", .render = render_desktop_wait, .below_windows = 1,
 };
-
-static struct wl_surface *desktop_wait_surface(void)
-{
-    return desktop_wait.l.surf;
-}
 
 static void render_desktop_wait(void)
 {
@@ -3690,9 +3349,7 @@ static void notes_serve(struct tray *t)
 {
     static GDBusNodeInfo *info;
     static const GDBusInterfaceVTable vtable = { .method_call = notes_call };
-    if (!info && (info = g_dbus_node_info_new_for_xml(notes_xml, NULL)) == NULL) {
-        return;
-    }
+    if (!info && (info = g_dbus_node_info_new_for_xml(notes_xml, NULL)) == NULL) return;
     t->notes_object = g_dbus_connection_register_object(t->conn, NOTES_PATH, info->interfaces[0], &vtable,
                                                         NULL, NULL, NULL);
     t->notes_own = g_bus_own_name_on_connection(t->conn, NOTES_NAME, G_BUS_NAME_OWNER_FLAGS_NONE,
@@ -3702,14 +3359,7 @@ static void notes_serve(struct tray *t)
 /* Its bus is going: its notifications go too (nobody to tell). */
 static void notes_drop(struct tray *t)
 {
-    if (t->notes_own) {
-        g_bus_unown_name(t->notes_own);
-        t->notes_own = 0;
-    }
-    if (t->notes_object && t->conn) {
-        g_dbus_connection_unregister_object(t->conn, t->notes_object);
-    }
-    t->notes_object = 0;
+    dbus_export_drop(t->conn, &t->notes_own, &t->notes_object);
     t->notified = 0;
     for (int i = nnotes - 1; i >= 0; i--)
         if (strcmp(notes[i].container, t->name) == 0) note_remove(i, 0);
@@ -3718,14 +3368,10 @@ static void notes_drop(struct tray *t)
 
 static void host_notes_connected(GObject *source, GAsyncResult *result, gpointer data)
 {
-    (void)source;
-    (void)data;
+    (void)source; (void)data;
     host_notes.connecting = 0;
     host_notes.conn = g_bus_get_finish(result, NULL);
-    if (!host_notes.conn) {
-        host_notes.retry_at = uptime() + 5.0;
-        return;
-    }
+    if (!host_notes.conn) { host_notes.retry_at = uptime() + 5.0; return; }
     g_dbus_connection_set_exit_on_close(host_notes.conn, FALSE);
     g_signal_connect(host_notes.conn, "closed", G_CALLBACK(tray_closed), NULL);
     notes_serve(&host_notes);
@@ -3744,10 +3390,7 @@ static void render_notes(void)
 {
     struct overlay *o = &notes_ovl;
     if (nnotes == 0 || !active) {
-        if (o->l.surf) {
-            overlay_destroy(o);
-            wl_display_flush(display);
-        }
+        if (o->l.surf) { overlay_destroy(o); wl_display_flush(display); }
         return;
     }
     if (!overlay_begin(o, NOTE_COLS, nnotes * NOTE_ROWS, OVL_BG)) return;
@@ -3756,12 +3399,8 @@ static void render_notes(void)
         struct note *n = &notes[i];
         char line[600], cut[600];
         int r = i * NOTE_ROWS;
-        if (n->shown_at == 0) {
-            n->shown_at = uptime();
-        }
-        if (i > 0) {
-            panel_fill(o->px, o->bw, o->bh, o->bw, 0, r * o->ch, o->bw, 1, NOTE_LINE);
-        }
+        if (n->shown_at == 0) n->shown_at = uptime();
+        if (i > 0) panel_fill(o->px, o->bw, o->bh, o->bw, 0, r * o->ch, o->bw, 1, NOTE_LINE);
         snprintf(line, sizeof line, "%s%s%s", n->container, n->container[0] ? " \xc2\xb7 " : "", n->app);
         panel_text_fit(cut, sizeof cut, line, room, o->font);
         ovl_text(o, 1, r, cut, OVL_FG2, OVL_BG);
@@ -3775,9 +3414,7 @@ static void render_notes(void)
         const char *rest = n->body + first;
         rest += strspn(rest, " \n");
         snprintf(line, sizeof line, "%s", rest);
-        for (char *c = strchr(line, '\n'); c; c = strchr(c, '\n')) {
-            *c = ' ';
-        }
+        for (char *c = strchr(line, '\n'); c; c = strchr(c, '\n')) *c = ' ';
         panel_text_fit(cut, sizeof cut, line, room, o->font);
         ovl_text(o, 1, r + 3, cut, NOTE_TEXT, OVL_BG);
     }
@@ -3792,16 +3429,11 @@ static void notes_tick(void)
     double now = uptime();
     for (int i = nnotes - 1; i >= 0; i--) {
         struct note *n = &notes[i];
-        if (!active && n->shown_at > 0) {
-            n->shown_at += now - last;
-        } else if (n->time > 0 && n->shown_at > 0 && now - n->shown_at >= n->time / 1000.0) {
-            note_remove(i, 1);
-        }
+        if (!active && n->shown_at > 0) n->shown_at += now - last;
+        else if (n->time > 0 && n->shown_at > 0 && now - n->shown_at >= n->time / 1000.0) note_remove(i, 1);
     }
     last = now;
-    if ((!active && notes_ovl.l.surf) || (active && nnotes > 0 && !notes_ovl.l.surf)) {
-        render_notes();
-    }
+    if ((!active && notes_ovl.l.surf) || (active && nnotes > 0 && !notes_ovl.l.surf)) render_notes();
 }
 
 /* Container name's window to the front: the one that had the focus last;
@@ -3809,25 +3441,12 @@ static void notes_tick(void)
 static void show_container(const char *name)
 {
     struct window *best = NULL;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
-        if (strcmp(win_container(w), name) == 0 && (!best || w->focused_at > best->focused_at)) {
-            best = w;
-        }
-    }
-    if (!best) {
-        tray_activate(name);
-        return;
-    }
-    if (best->tl.minimized) {
-        zwlr_foreign_toplevel_handle_v1_unset_minimized(best->tl.handle);
-    }
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w))
+        if (strcmp(win_container(w), name) == 0 && (!best || w->focused_at > best->focused_at)) best = w;
+    if (!best) { tray_activate(name); return; }
+    if (best->tl.minimized) zwlr_foreign_toplevel_handle_v1_unset_minimized(best->tl.handle);
     zwlr_foreign_toplevel_handle_v1_activate(best->tl.handle, layer_globals.seat);
     wl_display_flush(display);
-}
-
-static struct wl_surface *notes_surface(void)
-{
-    return notes_ovl.l.surf;
 }
 
 /* A click at y on the popup (surface coordinates). */
@@ -3836,15 +3455,11 @@ static void notes_click(double y, uint32_t button)
     struct overlay *o = &notes_ovl;
     uint32_t s120 = o->l.viewport ? o->scale120 : 120;
     int i = o->ch > 0 ? (int)(y * s120 / 120) / (NOTE_ROWS * o->ch) : -1;
-    if (i < 0 || i >= nnotes) {
-        return;
-    }
+    if (i < 0 || i >= nnotes) return;
     struct note n = notes[i];
     if (button == BTN_LEFT) {
         say("locachy-bar: %s: notification %u clicked", n.container, n.id);
-        if (n.has_default) {
-            note_emit(n.container, "ActionInvoked", g_variant_new("(us)", n.id, "default"));
-        }
+        if (n.has_default) note_emit(n.container, "ActionInvoked", g_variant_new("(us)", n.id, "default"));
         if (n.container[0]) show_container(n.container);
     }
     note_remove(i, 2);
@@ -3888,11 +3503,6 @@ static struct overlay launcher_ovl = {
 
 /* Every overlay, for the loops that go over them all. */
 static struct overlay *const overlays[] = { &ime_bar, &question, &notes_ovl, &launcher_ovl, &desktop_wait };
-
-static struct wl_surface *launcher_surface(void)
-{
-    return launcher_ovl.l.surf;
-}
 
 static const char *launch_hint(void)
 {
@@ -4184,13 +3794,10 @@ static void catchers(int on)
 
 static uint32_t pointer_scale(struct wl_surface *s)
 {
-    for (struct bar *b = bars; s && b; b = b->next) {
+    for (struct bar *b = bars; s && b; b = b->next)
         if (b->l.surf == s || b->catcher.surf == s) return b->l.scale120;
-    }
-    const struct overlay *all[] = { &notes_ovl, &question, &launcher_ovl, &desktop_wait };
-    for (size_t i = 0; s && i < sizeof all / sizeof *all; i++) {
-        if (s == all[i]->l.surf) return all[i]->scale120;
-    }
+    for (size_t i = 0; s && i < sizeof overlays / sizeof *overlays; i++)
+        if (s == overlays[i]->l.surf) return overlays[i]->scale120;
     return 120;
 }
 
@@ -4389,27 +3996,16 @@ static void launcher_click(double y, uint32_t button)
 {
     int i = launcher_row(y);
     if (i < 0) return;
-    if (button == BTN_LEFT) {
-        launcher_run(i, 0);
-    } else if (button == BTN_RIGHT) {
-        launcher_run(i, 1);
-    }
-}
-
-static void launcher_clear_wheel(void)
-{
-    launcher.wheel = 0;
+    if (button == BTN_LEFT || button == BTN_RIGHT) launcher_run(i, button == BTN_RIGHT);
 }
 
 static void launcher_wheel(double delta)
 {
+    if (delta == 0) { launcher.wheel = 0; return; }
     struct ui_list *l = &launcher.list;
     if (!launcher_shown || l->count <= l->area.rows) return;
     int next = base_clamp(l->top + wheel_steps(&launcher.wheel, delta), 0, l->count - l->area.rows);
-    if (next != l->top) {
-        l->top = next;
-        launcher_dirty = 1;
-    }
+    if (next != l->top) { l->top = next; launcher_dirty = 1; }
 }
 
 /* Move live overlays with the focus. On a palette change, repaint even the
@@ -4490,11 +4086,6 @@ static void chooser_key(int code)
         modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER });
         deliver(client, name, 1);
     }
-}
-
-static struct wl_surface *question_surface(void)
-{
-    return question.l.surf;
 }
 
 static int question_row(double x, double y, int *col)
@@ -5171,35 +4762,26 @@ int main(int argc, char **argv)
     for (;;) {
         keyboard_signals();
         if (active && desktop_wait_generation && !desktop_wait.l.surf) render_desktop_wait();
-        if (exec_wanted && exec_ready()) {
-            bar_exec(); /* returns only if the new executable cannot be run */
-        }
+        if (exec_wanted && exec_ready()) bar_exec(); /* returns only if the new executable cannot be run */
         wl_display_flush(display);
         GPollFD gfds[32];
         gint gmax, gtimeout;
         g_main_context_prepare(gctx, &gmax);
         int ngfds = g_main_context_query(gctx, gmax, &gtimeout, gfds, 32);
-        ngfds = ngfds > 32 ? 32 : ngfds;
+        if (ngfds > 32) ngfds = 32;
         struct pollfd p[4 + MAX_KBDS + 32 + 3];
-        int nbase = 4 + nkbds;
+        int nbase = 4 + nkbds, chooser_poll = nbase + ngfds + 2;
         p[0] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
         p[1] = (struct pollfd){ .fd = open_fd, .events = POLLIN }; /* -1: ignored */
         p[2] = (struct pollfd){ .fd = bar_fd, .events = POLLIN };
         p[3] = (struct pollfd){ .fd = keys_link, .events = POLLIN };
-        for (int i = 0; i < nkbds; i++) {
-            p[4 + i] = (struct pollfd){ .fd = kbds[i], .events = POLLIN };
-        }
-        for (int i = 0; i < ngfds; i++) {
-            p[nbase + i] = (struct pollfd){ .fd = gfds[i].fd, .events = (short)gfds[i].events };
-        }
+        for (int i = 0; i < nkbds; i++) p[4 + i] = (struct pollfd){ .fd = kbds[i], .events = POLLIN };
+        for (int i = 0; i < ngfds; i++) p[nbase + i] = (struct pollfd){ .fd = gfds[i].fd, .events = (short)gfds[i].events };
         p[nbase + ngfds] = (struct pollfd){ .fd = tray_watch, .events = POLLIN }; /* -1, -2: ignored */
         p[nbase + ngfds + 1] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
-        int chooser_poll = nbase + ngfds + 2;
         p[chooser_poll] = (struct pollfd){ .fd = choose.client, .events = POLLERR | POLLHUP };
         int timeout = wait_ms();
-        if (gtimeout >= 0 && (timeout < 0 || gtimeout < timeout)) {
-            timeout = gtimeout;
-        }
+        if (gtimeout >= 0 && (timeout < 0 || gtimeout < timeout)) timeout = gtimeout;
         int polled = poll(p, (nfds_t)(chooser_poll + 1), timeout);
         char drain[4096];
         if (polled > 0 && tray_watch >= 0 && (p[nbase + ngfds].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
@@ -5212,53 +4794,29 @@ int main(int argc, char **argv)
             }
             tray_changed = 1;
         }
-        while (polled > 0 && (p[nbase + ngfds + 1].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {
-        }
-        for (int i = 0; i < ngfds; i++) {
-            gfds[i].revents = polled > 0 ? (gushort)p[nbase + i].revents : 0;
-        }
-        if (g_main_context_check(gctx, gmax, gfds, ngfds)) {
-            g_main_context_dispatch(gctx);
-        }
-        if (polled < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            if (wl_display_dispatch(display) < 0) break;
-        }
+        while (polled > 0 && (p[nbase + ngfds + 1].revents & POLLIN) && read(wake_pipe[0], drain, sizeof drain) > 0) {}
+        for (int i = 0; i < ngfds; i++) gfds[i].revents = polled > 0 ? (gushort)p[nbase + i].revents : 0;
+        if (g_main_context_check(gctx, gmax, gfds, ngfds)) g_main_context_dispatch(gctx);
+        if (polled < 0) { if (errno == EINTR) continue; break; }
+        if ((p[0].revents & (POLLIN | POLLHUP | POLLERR)) && wl_display_dispatch(display) < 0) break;
         if (p[chooser_poll].fd >= 0 && p[chooser_poll].fd == choose.client &&
-            (p[chooser_poll].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            (p[chooser_poll].revents & (POLLERR | POLLHUP | POLLNVAL)))
             modal_step(MODAL_PEER_GONE, (struct modal_payload){ .kind = MODAL_CHOOSER });
-        }
-        if (p[1].revents & POLLIN) {
-            open_request();
-        }
-        if (p[2].revents & POLLIN) {
-            bar_request();
-        }
+        if (p[1].revents & POLLIN) open_request();
+        if (p[2].revents & POLLIN) bar_request();
         int dead = 0, held = nkbds;
         for (int i = 0; i < held; i++) {
-            if (p[4 + i].revents & POLLIN) {
-                handle_kbd_event(kbds[i]);
-            }
+            if (p[4 + i].revents & POLLIN) handle_kbd_event(kbds[i]);
             dead |= (p[4 + i].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
         }
-        if (dead) {
-            drop_dead_keyboards();
-        }
-        if (p[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-            keyboards_message(); /* after the keys already queued */
-        }
-        if (choose.client >= 0 && !active) {
+        if (dead) drop_dead_keyboards();
+        if (p[3].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) keyboards_message(); /* after queued keys */
+        if (choose.client >= 0 && !active)
             modal_step(MODAL_CLOSE, (struct modal_payload){ .kind = MODAL_CHOOSER,
                 .reply = "error the shared display left the screen" });
-        }
         launcher_tick();
         modal_step(MODAL_REPAINT, (struct modal_payload){ 0 });
-        if (toast_active && uptime() >= toast_expire) {
-            render_bot_bar();
-        }
+        if (toast_active && uptime() >= toast_expire) render_bot_bar();
         tray_scan();
         host_notes_tick();
         again_tick();
@@ -5285,21 +4843,12 @@ int main(int argc, char **argv)
     launcher_close();
     set_grab(0);
     if (text_vkbd) zwp_virtual_keyboard_v1_destroy(text_vkbd);
-    for (struct bar *b = bars; b; b = b->next) {
-        destroy_bar_surface(b);
-        wl_output_unwatch(&b->l.watch);
-    }
-    overlay_destroy(&ime_bar);
-    overlay_destroy(&notes_ovl);
-    overlay_destroy(&desktop_wait);
+    for (struct bar *b = bars; b; b = b->next) { destroy_bar_surface(b); wl_output_unwatch(&b->l.watch); }
+    for (size_t i = 0; i < sizeof overlays / sizeof *overlays; i++) overlay_destroy(overlays[i]);
     keys_release();
     ime_done();
-    if (open_fd >= 0) {
-        unlink(OPEN_SOCKET);
-    }
-    if (bar_fd >= 0) {
-        unlink(BAR_SOCKET);
-    }
+    if (open_fd >= 0) unlink(OPEN_SOCKET);
+    if (bar_fd >= 0) unlink(BAR_SOCKET);
     g_main_context_release(gctx);
     return 0;
 }

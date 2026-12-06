@@ -18,7 +18,6 @@ enum {
 void apps_sessions_revoke(const char *cgroup); /* NULL: every owner */
 void apps_sessions_locked(int locked);
 int apps_sessions_poll(struct pollfd *p, int max);
-void apps_sessions_dispatch(const struct pollfd *p, int n);
 int apps_sleep_inhibited(void);
 /* The cgroup's owner holds a live link (base_session_hold): not frozen. */
 int apps_session_holding(const char *cgroup);
@@ -33,9 +32,10 @@ int apps_stop_program(const char *program);
 
 void apps_init(void);
 void apps_tick(void);
-/* Native readiness pipes and config/runtime watches for process 1's poll()
- * loop, and ms until the next application deadline (-1: event-driven only). */
-#define APPS_POLL_MAX 32
+/* Native readiness pipes, pending window-control sockets, session owner sockets,
+ * and config/runtime watches for process 1's poll() loop, and ms until the next
+ * application deadline (-1: event-driven only). */
+#define APPS_POLL_MAX (32 + APPS_SESSION_POLL_MAX)
 int apps_poll_fds(struct pollfd *p, int max);
 int apps_wait_ms(void);
 /* The shared display has said display-ready: programs start on it from now

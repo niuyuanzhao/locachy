@@ -247,26 +247,16 @@ static void console_take(void)
 
 static void remove_secrets(void)
 {
+    static const char *const names[] = { "passphrase", "password" };
     char path[512];
-    snprintf(path, sizeof path, "%s/passphrase", RUN_DIR);
-    unlink(path);
-    snprintf(path, sizeof path, "%s/password", RUN_DIR);
-    unlink(path);
+    for (size_t i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s", RUN_DIR, names[i]);
+        unlink(path);
+    }
 }
 
-static void on_fatal(int sig)
-{
-    console_restore();
-    remove_secrets();
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-
-static void at_exit(void)
-{
-    remove_secrets();
-    console_restore();
-}
+static void on_fatal(int sig) { console_restore(); remove_secrets(); signal(sig, SIG_DFL); raise(sig); }
+static void at_exit(void) { remove_secrets(); console_restore(); }
 
 /* A file only root can read, with text and no newline: 0, or -1. */
 static int write_secret(const char *name, const char *text, char *path, size_t size)
@@ -375,28 +365,36 @@ static void load_disks(struct json_object *a)
     for (ndisks = 0; ndisks < jlen(a) && ndisks < MAX_DISKS; ndisks++) {
         struct json_object *j = json_object_array_get_idx(a, (size_t)ndisks), *kids = jobj_get(j, "children");
         struct disk *k = &disks[ndisks];
-        base_copy_z(k->path, sizeof k->path, jobj_str(j, "path", ""));
-        base_copy_z(k->model, sizeof k->model, jobj_str(j, "model", ""));
-        base_copy_z(k->serial, sizeof k->serial, jobj_str(j, "serial", ""));
-        base_copy_z(k->tran, sizeof k->tran, jobj_str(j, "tran", ""));
-        base_copy_z(k->in_use, sizeof k->in_use, jobj_str(j, "in_use", ""));
-        base_copy_z(k->pttype, sizeof k->pttype, jobj_str(j, "pttype", ""));
-        base_copy_z(k->fstype, sizeof k->fstype, jobj_str(j, "fstype", ""));
+        memset(k, 0, sizeof *k);
+        int64_t free_tail = -1;
+        const struct json_field df[] = {
+            { "path", JSON_F_STR, k->path, sizeof k->path, 0 },
+            { "model", JSON_F_STR, k->model, sizeof k->model, 0 },
+            { "serial", JSON_F_STR, k->serial, sizeof k->serial, 0 },
+            { "tran", JSON_F_STR, k->tran, sizeof k->tran, 0 },
+            { "in_use", JSON_F_STR, k->in_use, sizeof k->in_use, 0 },
+            { "pttype", JSON_F_STR, k->pttype, sizeof k->pttype, 0 },
+            { "fstype", JSON_F_STR, k->fstype, sizeof k->fstype, 0 },
+            { "free_tail", JSON_F_I64, &free_tail, 0, 0 },
+            { "maintenance_windows", JSON_F_BOOL, &k->winmaint, 0, 0 },
+            { "removable", JSON_F_BOOL, &k->removable, 0, 0 },
+        };
+        jobj_decode_fields(j, df, sizeof df / sizeof df[0]);
+        k->free_tail = free_tail;
         k->size = jint(j, "size");
-        k->free_tail = jobj_int64(j, "free_tail", -1);
         k->log_sec = (int)jint(j, "log_sec");
-        k->winmaint = json_object_get_boolean(jobj_get(j, "maintenance_windows"));
-        k->removable = json_object_get_boolean(jobj_get(j, "removable"));
         for (k->nparts = 0; k->nparts < jlen(kids) && k->nparts < MAX_PARTS; k->nparts++) {
             struct json_object *p = json_object_array_get_idx(kids, (size_t)k->nparts), *m = jobj_get(p, "mountpoints");
             struct part *q = &k->parts[k->nparts];
-            base_copy_z(q->path, sizeof q->path, jobj_str(p, "path", ""));
-            base_copy_z(q->fstype, sizeof q->fstype, jobj_str(p, "fstype", ""));
-            base_copy_z(q->label, sizeof q->label, jobj_str(p, "label", ""));
-            base_copy_z(q->type, sizeof q->type, jobj_str(p, "parttypename", ""));
+            const struct json_field pf[] = {
+                { "path", JSON_F_STR, q->path, sizeof q->path, 0 },
+                { "fstype", JSON_F_STR, q->fstype, sizeof q->fstype, 0 },
+                { "label", JSON_F_STR, q->label, sizeof q->label, 0 },
+                { "parttypename", JSON_F_STR, q->type, sizeof q->type, 0 },
+                { "maintenance_windows", JSON_F_BOOL, &q->winmaint, 0, 0 },
+            };
+            jobj_decode_fields(p, pf, sizeof pf / sizeof pf[0]);
             q->size = jint(p, "size");
-            q->winmaint = json_object_get_boolean(jobj_get(p, "maintenance_windows"));
-            q->mounts[0] = '\0';
             for (int i = 0; i < jlen(m); i++) {
                 size_t n = strlen(q->mounts);
                 snprintf(q->mounts + n, sizeof q->mounts - n, "%s%s", n ? "," : "", jtext(m, i));
@@ -414,11 +412,8 @@ static int load_description(void)
     struct json_object *d = json_tokener_parse(buf);
     if (!d) return -1;
     if (stopped_installation) json_object_put(stopped_installation);
-    stopped_installation = jobj_get(d, "installation");
-    if (stopped_installation && json_object_is_type(stopped_installation, json_type_object))
-        json_object_get(stopped_installation);
-    else
-        stopped_installation = NULL;
+    stopped_installation = jobj_obj(d, "installation");
+    if (stopped_installation) json_object_get(stopped_installation);
     struct json_object *def = jobj_get(d, "defaults"), *a, *o;
 #define LOAD_DEFAULT(k) base_copy_z(dflt.k, sizeof dflt.k, jobj_str(def, #k, ""));
     DEFAULT_TEXTS(LOAD_DEFAULT)
@@ -427,9 +422,9 @@ static int load_description(void)
     dflt.copy_network = json_object_get_boolean(jobj_get(def, "copy_network"));
     nrepos = LOAD_TEXTS(jobj_get(d, "repo_sections"), repo_names, 4, NULL);
     for (int i = 0; i < nrepos; i++) dflt.repos[i] = (unsigned char)jhas(jobj_get(def, "repos"), repo_names[i]);
-    /* Media from before the storage vocabulary was described: its first words. */
     static const char *const roles[] = { "shared", "data", "compute", NULL };
     static const char *const raids[] = { "single", "raid0", "raid1", "raid10", NULL };
+    static const char *const english[] = { "en_US.UTF-8", NULL };
     storage_roles.n = LOAD_TEXTS(jobj_get(d, "storage_roles"), storage_roles.word, 8, roles);
     storage_raids.n = LOAD_TEXTS(jobj_get(d, "storage_raids"), storage_raids.word, 8, raids);
     o = jobj_get(d, "winmaint");
@@ -440,7 +435,6 @@ static int load_description(void)
     if (winmaint_max_gib < winmaint_min_gib) winmaint_max_gib = 4096;
     if (winmaint_default_gib < winmaint_min_gib) winmaint_default_gib = winmaint_min_gib < 48 ? 48 : winmaint_min_gib;
     if (winmaint_default_gib > winmaint_max_gib) winmaint_default_gib = winmaint_max_gib;
-    static const char *const english[] = { "en_US.UTF-8", NULL };
     nlanguages = LOAD_TEXTS(jobj_get(d, "languages"), languages, MAX_LANGUAGES, english);
     if (ui_lang < 0 || ui_lang >= nlanguages) ui_lang = 0;
     if (c.lang < 0 || c.lang >= nlanguages) c.lang = 0;
@@ -450,17 +444,16 @@ static int load_description(void)
     base_copy_z(cpu_model, sizeof cpu_model, jobj_str(o, "cpu_model", ""));
     nimes = load_named(jobj_get(d, "ime"), imes, 8, "label");
     nmodules = load_named(jobj_get(d, "modules"), modules, MAX_ITEMS, "description");
+    struct json_object *mdefs = jobj_get(d, "module_defaults");
     for (int i = 0; i < nmodules; i++) {
-        struct json_object *mdefs = jobj_get(d, "module_defaults");
         for (int l = 0; l < nlanguages; l++) {
             struct json_object *ldef = jobj_get(mdefs, languages[l]);
             modules[i].def[l] = (unsigned char)jhas(ldef ? ldef : jobj_get(mdefs, languages[0]), modules[i].name);
         }
     }
     ncontainers = load_named(jobj_get(d, "containers"), containers, MAX_ITEMS, NULL);
-    for (int i = 0; i < ncontainers; i++) {
+    for (int i = 0; i < ncontainers; i++)
         containers[i].def[0] = (unsigned char)jhas(jobj_get(d, "container_defaults"), containers[i].name);
-    }
     nmachines = load_named(jobj_get(d, "machines"), machines, 16, "description");
     nkeymaps = LOAD_TEXTS(jobj_get(d, "keymaps"), keymaps, MAX_LIST, NULL);
     base_copy_z(zones[0], sizeof zones[0], "auto"); /* first: from the network */
@@ -474,9 +467,8 @@ static int load_description(void)
     a = jobj_get(o, "checks");
     nhsi_failing = 0;
     for (int i = 0; i < jlen(a) && nhsi_failing < MAX_HSI_CHECKS; i++) {
-        if (strncmp(jtext(a, i), "\u2718", strlen("\u2718")) == 0) {
+        if (strncmp(jtext(a, i), "\u2718", strlen("\u2718")) == 0)
             base_copy_z(hsi_failing[nhsi_failing++], sizeof hsi_failing[0], jtext(a, i));
-        }
     }
     o = jobj_get(d, "source");
     base_copy_z(source_text, sizeof source_text, jobj_str(o, "text", ""));
@@ -882,26 +874,10 @@ static void add_wrapped(int id, const char *text, int width)
     }
 }
 
-static const char *yes_no(int on)
-{
-    return on ? _("yes") : _("no");
-}
-
-static const char *enc_label(int enc)
-{
-    return enc == ENC_OFF ? _("off") : enc == ENC_PASS ? _("with a passphrase") : _("passphrase and TPM auto-unlock");
-}
-
-static const char *zone_label(const char *zone)
-{
-    return strcmp(zone, "auto") == 0 ? _("automatic (from the network)") : zone;
-}
-
-static const char *machine_label(void)
-{
-    if (!nmachines) return "-";
-    return machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name;
-}
+static const char *yes_no(int on) { return on ? _("yes") : _("no"); }
+static const char *enc_label(int enc) { return enc == ENC_OFF ? _("off") : enc == ENC_PASS ? _("with a passphrase") : _("passphrase and TPM auto-unlock"); }
+static const char *zone_label(const char *zone) { return strcmp(zone, "auto") == 0 ? _("automatic (from the network)") : zone; }
+static const char *machine_label(void) { return !nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name; }
 
 /* "< value >": what Left and Right change. */
 static const char *choice(const char *value)
@@ -979,33 +955,30 @@ static void add_next(int step)
 
 static void extra_disk_summary(const struct extra_disk *e, char *out, size_t size)
 {
-    if (!e || e->action == EXTRA_NONE) {
-        snprintf(out, size, "%s", _("leave untouched"));
-    } else if (e->action == EXTRA_ATTACH) {
+    if (!e || e->action == EXTRA_NONE) { base_copy_z(out, size, _("leave untouched")); return; }
+    const char *comp = (e->action == EXTRA_ARRAY ? c.array_compute_storage : e->compute_storage) ? _(" *compute") : "";
+    if (e->action == EXTRA_ATTACH) {
         const struct part *p = find_part(e->part);
         snprintf(out, size, _("attach %s (%s) as %s [%s]%s"), e->part, p && p->fstype[0] ? p->fstype : "?",
-                 e->name, vocab_word(&storage_roles, e->role), e->compute_storage ? _(" *compute") : "");
+                 e->name, vocab_word(&storage_roles, e->role), comp);
     } else if (e->action == EXTRA_FMT_EXT4 || e->action == EXTRA_FMT_BTRFS) {
-        const char *fs = e->action == EXTRA_FMT_BTRFS ? "btrfs" : "ext4";
-        snprintf(out, size, _("format (%s, %s) as %s [%s]%s"), fs, venc_name(e->encrypt), e->name,
-                 vocab_word(&storage_roles, e->role), e->compute_storage ? _(" *compute") : "");
+        snprintf(out, size, _("format (%s, %s) as %s [%s]%s"), e->action == EXTRA_FMT_BTRFS ? "btrfs" : "ext4",
+                 venc_name(e->encrypt), e->name, vocab_word(&storage_roles, e->role), comp);
     } else {
-        snprintf(out, size, _("array (%s, %s) as %s [%s]%s"), vocab_word(&storage_raids, c.array_raid), venc_name(c.array_encrypt),
-                 c.array_name, vocab_word(&storage_roles, c.array_role), c.array_compute_storage ? _(" *compute") : "");
+        snprintf(out, size, _("array (%s, %s) as %s [%s]%s"), vocab_word(&storage_raids, c.array_raid),
+                 venc_name(c.array_encrypt), c.array_name, vocab_word(&storage_roles, c.array_role), comp);
     }
 }
 
 static void winmaint_label(char *out, size_t size)
 {
-    if (!c.winmaint_disk[0]) {
-        snprintf(out, size, "%s", _("off"));
-    } else if (c.disk_mode == WHOLE && c.disk[0] && strcmp(c.winmaint_disk, c.disk) == 0) {
+    if (!c.winmaint_disk[0]) base_copy_z(out, size, _("off"));
+    else if (c.disk_mode == WHOLE && c.disk[0] && !strcmp(c.winmaint_disk, c.disk))
         snprintf(out, size, _("on system disk (%s)"), c.winmaint_disk);
-    } else if (disk_has_extra_format(c.winmaint_disk)) {
+    else if (disk_has_extra_format(c.winmaint_disk))
         snprintf(out, size, _("on %s (reserved tail)"), c.winmaint_disk);
-    } else {
+    else
         snprintf(out, size, _("on %s"), c.winmaint_disk);
-    }
 }
 
 static void build_disk(int width)
@@ -1385,14 +1358,26 @@ static void take_pointer(void)
     free(fds);
 }
 
+static void devices_control(int take)
+{
+    if (take) {
+        console_take();
+        screen_open(BASE_FONT);
+        keys_open();
+        take_pointer();
+    } else {
+        pointer_release();
+        keys_release();
+        screen_release();
+    }
+}
+
 /* Another program on the screen (term, nmtui in term): this one gives the
  * screen and the input up, waits for it, and takes them back. */
 static int run_on_screen(char *const argv[])
 {
     textsel_clear();
-    pointer_release();
-    keys_release();
-    screen_release();
+    devices_control(0);
     const char *what = argv[1] ? argv[1] : argv[0];
     say("installer: running %s", what);
     pid_t pid = fork();
@@ -1401,12 +1386,8 @@ static int run_on_screen(char *const argv[])
         _exit(127);
     }
     int status = -1;
-    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    console_take(); /* the independent child may have restored text input */
-    screen_open(BASE_FONT);
-    keys_open();
-    take_pointer();
+    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    devices_control(1); /* the independent child may have restored text input */
     int code = pid > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     say("installer: %s ended %d", what, code);
     return code;
@@ -1596,6 +1577,30 @@ static void storage_args(struct args *a)
     }
 }
 
+static int append_common_args(struct args *a, int encrypt_flags, int include_secrets, int include_repos)
+{
+    if (include_secrets) {
+        char path[512];
+        if (c.encrypt != ENC_OFF) {
+            if (write_secret("passphrase", c.passphrase, path, sizeof path) < 0) return -1;
+            if (encrypt_flags) {
+                arg(a, "--encrypt");
+                if (c.encrypt == ENC_TPM) arg(a, "--tpm");
+            }
+            arg(a, "--luks-passphrase-file=%s", path);
+        }
+        if (write_secret("password", c.password, path, sizeof path) < 0) return -1;
+        arg(a, "--password-file=%s", path);
+    }
+    if (include_repos) {
+        arg(a, "--update-repo=%s", c.update_repo);
+        arg(a, "--update-branch=%s", c.update_branch);
+        arg(a, "--apps-repo=%s", c.apps_repo);
+        arg(a, "--apps-branch=%s", c.apps_branch);
+    }
+    return 0;
+}
+
 static void list_arg(struct args *a, const char *option, const struct named *items, const unsigned char *on, int n)
 {
     char list[1024] = "";
@@ -1610,10 +1615,8 @@ static void list_arg(struct args *a, const char *option, const struct named *ite
  * written, -2 when the options do not fit (said in the notice). */
 static int install_args(struct args *a, int check)
 {
-    char path[512];
-    a->n = 0;
+    a->n = a->overflow = 0;
     a->used = 0;
-    a->overflow = 0;
     arg(a, "%s", INSTALL_CMD);
     arg(a, "%s", check ? "--check" : "--yes");
     if (c.disk_mode == WHOLE) {
@@ -1627,14 +1630,7 @@ static int install_args(struct args *a, int check)
         arg(a, "--root=/mnt");
         arg(a, "--esp=/mnt/efi");
     }
-    if (c.encrypt != ENC_OFF) {
-        if (write_secret("passphrase", c.passphrase, path, sizeof path) < 0) return -1;
-        arg(a, "--encrypt");
-        if (c.encrypt == ENC_TPM) arg(a, "--tpm");
-        arg(a, "--luks-passphrase-file=%s", path);
-    }
-    if (write_secret("password", c.password, path, sizeof path) < 0) return -1;
-    arg(a, "--password-file=%s", path);
+    if (append_common_args(a, 1, 1, 0) < 0) return -1;
     arg(a, "--user=%s", c.user);
     if (c.full_name[0]) arg(a, "--full-name=%s", c.full_name);
     arg(a, "--hostname=%s", c.hostname);
@@ -1661,10 +1657,7 @@ static int install_args(struct args *a, int check)
     }
     arg(a, "--repos=%s", repos);
     if (!c.rank) arg(a, "--no-rank-mirrors");
-    arg(a, "--update-repo=%s", c.update_repo);
-    arg(a, "--update-branch=%s", c.update_branch);
-    arg(a, "--apps-repo=%s", c.apps_repo);
-    arg(a, "--apps-branch=%s", c.apps_branch);
+    append_common_args(a, 0, 0, 1);
     if (c.hibernate >= 0) arg(a, "--hibernate-after=%d", c.hibernate);
     storage_args(a);
     if (a->overflow) {
@@ -1705,60 +1698,55 @@ static struct base_lines progress = {
     .flags = BASE_LINES_LF | BASE_LINES_CR | BASE_LINES_KEEP_PREFIX, .line = progress_line,
 };
 
-static void stage_go(int s)
-{
-    if (s > stage) {
-        stage = s;
-        stage_at[s] = base_monotonic();
-    }
-}
+static void stage_go(int s) { if (s > stage) { stage = s; stage_at[s] = base_monotonic(); } }
 
 static int progress_line(const char *s, size_t len, void *arg)
 {
     (void)len; (void)arg;
+    static const struct { const char *prefix; int stage; } markers[] = {
+        { "Ranking the mirrors", G_MIRRORS }, { "== sources and package helpers", G_HELPERS },
+        { "== our part", G_OWN }, { "== ", G_PACKAGES }, { "make-root: target built", G_FINISH },
+    };
     int n, m;
-    if (strncmp(s, "Ranking the mirrors", 19) == 0) stage_go(G_MIRRORS);
-    else if (strncmp(s, "== sources and package helpers", 30) == 0) stage_go(G_HELPERS);
-    else if (strncmp(s, "== our part", 11) == 0) stage_go(G_OWN);
-    else if (strncmp(s, "== ", 3) == 0) stage_go(G_PACKAGES);
-    else if (strncmp(s, "make-root: target built", 23) == 0) stage_go(G_FINISH);
-    else if (strncmp(s, "Installation completed.", 23) == 0) completed = 1;
-    else if (strncmp(s, "Source: ", 8) == 0) { base_copy_z(run_source, sizeof run_source, s + 8); run_source_not_newest = 0; }
-    else if (strncmp(s, "Source (not the newest): ", 25) == 0) { base_copy_z(run_source, sizeof run_source, s + 25); run_source_not_newest = 1; }
-    else if (strncmp(s, "Source key to trust: ", 21) == 0 && nwanted < MAX_WANTED) {
+    for (size_t i = 0; i < sizeof markers / sizeof markers[0]; i++) {
+        if (!strncmp(s, markers[i].prefix, strlen(markers[i].prefix))) { stage_go(markers[i].stage); goto check_err; }
+    }
+    if (!strncmp(s, "Installation completed.", 23)) completed = 1;
+    else if (!strncmp(s, "Source: ", 8)) { base_copy_z(run_source, sizeof run_source, s + 8); run_source_not_newest = 0; }
+    else if (!strncmp(s, "Source (not the newest): ", 25)) { base_copy_z(run_source, sizeof run_source, s + 25); run_source_not_newest = 1; }
+    else if (!strncmp(s, "Source key to trust: ", 21) && nwanted < MAX_WANTED) {
         char name[64], key[72];
         size_t klen;
         int known = 0;
         if (sscanf(s + 21, "%63s %71s", name, key) == 2 &&
             ((klen = strlen(key)) == 40 || klen == 64) && strspn(key, "0123456789ABCDEFabcdef") == klen) {
-            for (int i = 0; i < nwanted; i++) known |= strcmp(wanted[i].key, key) == 0 && strcmp(wanted[i].name, name) == 0;
+            for (int i = 0; i < nwanted; i++) known |= !strcmp(wanted[i].key, key) && !strcmp(wanted[i].name, name);
             if (!known) {
                 base_copy_z(wanted[nwanted].name, sizeof wanted[0].name, name);
                 base_copy_z(wanted[nwanted++].key, sizeof wanted[0].key, key);
-                size_t len = (size_t)snprintf(trust_command, sizeof trust_command, "%s --trust-key", INSTALL_CMD);
-                for (int i = 0; i < nwanted && len < sizeof trust_command; i++) {
+                size_t l = (size_t)snprintf(trust_command, sizeof trust_command, "%s --trust-key", INSTALL_CMD);
+                for (int i = 0; i < nwanted && l < sizeof trust_command; i++) {
                     int seen = 0;
-                    for (int j = 0; j < i; j++) seen |= strcmp(wanted[j].key, wanted[i].key) == 0;
-                    if (!seen) len += (size_t)snprintf(trust_command + len, sizeof trust_command - len, " %s", wanted[i].key);
+                    for (int j = 0; j < i; j++) seen |= !strcmp(wanted[j].key, wanted[i].key);
+                    if (!seen) l += (size_t)snprintf(trust_command + l, sizeof trust_command - l, " %s", wanted[i].key);
                 }
             }
         }
-    } else if (strncmp(s, "Continue with: ", 15) == 0) resumable = 1;
+    } else if (!strncmp(s, "Continue with: ", 15)) resumable = 1;
     else if (sscanf(s, "(%d/%d) ", &n, &m) == 2 && strstr(s, ") installing ")) { pkg_done = n; pkg_total = m; }
     else if (sscanf(s, "(%d/%d) ", &n, &m) == 2 && strstr(s, ") downloading ")) { pkg_fetched = n; pkg_total = m; }
-    if (strncmp(s, "locachy-install: ", 17) == 0 || strncmp(s, "make-root: ", 11) == 0) base_copy_z(error_line, sizeof error_line, s);
+check_err:
+    if (!strncmp(s, "locachy-install: ", 17) || !strncmp(s, "make-root: ", 11)) base_copy_z(error_line, sizeof error_line, s);
     return 0;
 }
 
-/* What the installation printed since the last look. */
 static void read_progress(void)
 {
     char path[512], buf[16384];
     snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    ssize_t got;
-    while ((got = pread(fd, buf, sizeof buf, log_read)) > 0) {
+    for (ssize_t got; (got = pread(fd, buf, sizeof buf, log_read)) > 0;) {
         log_read += got;
         base_lines_feed(&progress, buf, (size_t)got);
     }
@@ -2294,11 +2282,7 @@ static void reread(void)
         return;
     }
     if (first) {
-        if (initial_lang[0]) {
-            ui_lang = lang_index(initial_lang);
-        } else {
-            ui_lang = 0;
-        }
+        ui_lang = initial_lang[0] ? lang_index(initial_lang) : 0;
         set_ui_language();
         set_defaults();
     }
@@ -2308,12 +2292,9 @@ static void reread(void)
     if (!find_part(c.swap)) c.swap[0] = '\0';
     for (int i = 0; i < c.nextra; ) {
         int di = disk_index(c.extra[i].disk);
-        if (di < 0 || !is_secondary_disk(di) ||
-            (c.extra[i].action == EXTRA_ATTACH && !find_part(c.extra[i].part))) {
+        if (di < 0 || !is_secondary_disk(di) || (c.extra[i].action == EXTRA_ATTACH && !find_part(c.extra[i].part)))
             extra_clear_disk(c.extra[i].disk);
-        } else {
-            i++;
-        }
+        else i++;
     }
     if (c.winmaint_disk[0] && disk_index(c.winmaint_disk) < 0) c.winmaint_disk[0] = '\0';
     if (c.winmaint_gib < winmaint_min_gib || c.winmaint_gib > winmaint_max_gib) c.winmaint_gib = winmaint_default_gib;
@@ -2387,7 +2368,6 @@ static void begin_install_current(void)
 static void continue_install_current(void)
 {
     static struct args a;
-    char path[512];
     if (recovered_installation) {
         if (c.encrypt != ENC_OFF && !c.passphrase[0] &&
             !prompt(_("Disk passphrase:"), c.passphrase, sizeof c.passphrase, 1)) return;
@@ -2397,26 +2377,14 @@ static void continue_install_current(void)
             return;
         }
     }
-    a.n = 0;
+    a.n = a.overflow = 0;
     a.used = 0;
     arg(&a, "%s", INSTALL_CMD);
     arg(&a, "%s", "--resume");
     arg(&a, "%s", "--yes");
-    if (c.encrypt != ENC_OFF) {
-        if (write_secret("passphrase", c.passphrase, path, sizeof path) < 0) goto cannot;
-        arg(&a, "--luks-passphrase-file=%s", path);
-    }
-    if (write_secret("password", c.password, path, sizeof path) < 0) goto cannot;
-    arg(&a, "--password-file=%s", path);
-    arg(&a, "--update-repo=%s", c.update_repo);
-    arg(&a, "--update-branch=%s", c.update_branch);
-    arg(&a, "--apps-repo=%s", c.apps_repo);
-    arg(&a, "--apps-branch=%s", c.apps_branch);
+    if (append_common_args(&a, 0, 1, 1) < 0) { tell(1, _("Cannot write %s."), RUN_DIR); return; }
     say("installer: continuing");
     start_install(a.v, 1);
-    return;
-cannot:
-    tell(1, _("Cannot write %s."), RUN_DIR);
 }
 
 static int volume_name_taken(const char *name, const char *ignore_disk)
@@ -2810,98 +2778,73 @@ static void handle_outcome_key(int key, int mods)
     }
 }
 
+static void go_start(struct ui_app *a)
+{
+    mode = M_START;
+    selected = R_START_INSTALL;
+    a->focus = UI_FOCUS_LIST;
+    a->list_top = 0;
+}
+
 static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int key, int mods,
                         const struct ui_pointer *ptr, void *arg)
 {
-    (void)arg;
-    if (ev == UI_APP_EV_SIDEBAR) {
+    (void)ptr; (void)arg;
+    switch (ev) {
+    case UI_APP_EV_SIDEBAR:
         step = index;
         a->list_top = 0;
         selected = 0;
         return UI_APP_REDRAW;
-    }
-    if (ev == UI_APP_EV_SELECT) {
+    case UI_APP_EV_SELECT:
         if (index >= 0 && index < nentries) selected = entries[index].id;
-        int first = -1;
         for (int k = 0; k < nentries; k++) {
-            if (!entry_is_title(k, NULL)) { first = k; break; }
-        }
-        if (index == first) a->list_top = 0; /* keep title above first selectable row */
-        return UI_APP_REDRAW;
-    }
-    if (ev == UI_APP_EV_ACTIVATE) {
-        if (index >= 0 && index < nentries) {
-            selected = entries[index].id;
-            act(selected, '\n');
+            if (!entry_is_title(k, NULL)) { if (index == k) a->list_top = 0; break; }
         }
         return UI_APP_REDRAW;
-    }
-    if (ev == UI_APP_EV_CANCEL) {
-        if (mode_is[mode] & MODE_OUTCOME) {
-            log_all = 0;
-            textsel_clear();
-            return UI_APP_REDRAW;
-        }
-        return UI_APP_CONT;
-    }
-    if (ev == UI_APP_EV_BACK) {
-        if (mode == M_STEPS) {
-            mode = M_START;
-            selected = R_START_INSTALL;
-            a->focus = UI_FOCUS_LIST;
-            a->list_top = 0;
-            return UI_APP_REDRAW;
-        }
-        return UI_APP_CONT;
-    }
-    if (ev == UI_APP_EV_BUTTON) {
-        switch (index) {
-        case IBTN_CHOOSE: act(selected, '\n'); break;
-        case IBTN_HELP: help_screen(); break;
-        case IBTN_QUIT: quit_setup(); break;
-        case IBTN_STEPS:
-            if (mode == M_STEPS) a->focus = app.focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
-            break;
-        case IBTN_PREV: if (mode == M_STEPS) go_step(step - 1); break;
-        case IBTN_NEXT: if (mode == M_STEPS) go_step(step + 1); break;
-        case IBTN_START:
-            mode = M_START;
-            selected = R_START_INSTALL;
-            a->focus = UI_FOCUS_LIST;
-            a->list_top = 0;
-            break;
-        case IBTN_TERM: handle_outcome_key('t', 0); break;
-        case IBTN_COPY: handle_outcome_key(K_ACT_COPY, 0); break;
-        case IBTN_REBOOT: handle_outcome_key('r', 0); break;
-        case IBTN_POWEROFF: handle_outcome_key('p', 0); break;
-        case IBTN_BACK_SUM: handle_outcome_key('b', 0); break;
-        case IBTN_CONTINUE: handle_outcome_key('c', 0); break;
-        }
+    case UI_APP_EV_ACTIVATE:
+        if (index >= 0 && index < nentries) { selected = entries[index].id; act(selected, '\n'); }
+        return UI_APP_REDRAW;
+    case UI_APP_EV_CANCEL:
+        if (!(mode_is[mode] & MODE_OUTCOME)) return UI_APP_CONT;
+        log_all = 0;
+        textsel_clear();
+        return UI_APP_REDRAW;
+    case UI_APP_EV_BACK:
+        if (mode != M_STEPS) return UI_APP_CONT;
+        go_start(a);
+        return UI_APP_REDRAW;
+    case UI_APP_EV_BUTTON: {
+        static const int btn_outcome_key[] = {
+            [IBTN_TERM] = 't', [IBTN_COPY] = K_ACT_COPY, [IBTN_REBOOT] = 'r',
+            [IBTN_POWEROFF] = 'p', [IBTN_BACK_SUM] = 'b', [IBTN_CONTINUE] = 'c',
+        };
+        if (index > 0 && index < (int)(sizeof btn_outcome_key / sizeof btn_outcome_key[0]) && btn_outcome_key[index])
+            handle_outcome_key(btn_outcome_key[index], 0);
+        else if (index == IBTN_CHOOSE) act(selected, '\n');
+        else if (index == IBTN_HELP) help_screen();
+        else if (index == IBTN_QUIT) quit_setup();
+        else if (index == IBTN_STEPS && mode == M_STEPS)
+            a->focus = app.focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
+        else if ((index == IBTN_PREV || index == IBTN_NEXT) && mode == M_STEPS)
+            go_step(step + (index == IBTN_PREV ? -1 : 1));
+        else if (index == IBTN_START) go_start(a);
         return UI_APP_REDRAW;
     }
-    (void)ptr;
-    if (ev == UI_APP_EV_KEY) {
-        if (mode_is[mode] & MODE_OUTCOME) {
-            handle_outcome_key(key, mods);
-            return UI_APP_REDRAW;
-        }
+    case UI_APP_EV_KEY:
+        if (mode_is[mode] & MODE_OUTCOME) { handle_outcome_key(key, mods); return UI_APP_REDRAW; }
         if (key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META))) return UI_APP_CONT;
         if (mode == M_STEPS && app.focus != UI_FOCUS_LIST) {
             if (key == ' ') { a->focus = UI_FOCUS_LIST; return UI_APP_REDRAW; }
             return UI_APP_CONT;
         }
-        if ((key == K_LEFT || key == K_RIGHT) && is_choice(selected)) {
+        if (key == ' ' || ((key == K_LEFT || key == K_RIGHT) && is_choice(selected))) {
             act(selected, key);
             return UI_APP_REDRAW;
         }
-        if (key == ' ') {
-            act(selected, key);
-            return UI_APP_REDRAW;
-        }
-        if (mode == M_STEPS && key == K_LEFT) {
-            a->focus = UI_FOCUS_SIDEBAR;
-            return UI_APP_REDRAW;
-        }
+        if (mode == M_STEPS && key == K_LEFT) { a->focus = UI_FOCUS_SIDEBAR; return UI_APP_REDRAW; }
+        break;
+    default: break;
     }
     return UI_APP_CONT;
 }

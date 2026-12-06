@@ -82,17 +82,9 @@ int extdisplay_vaapi_init(int render_fd, unsigned *hw_caps)
     }
     free(profs);
     free(eps);
-    if (!has_vpp || !caps) {
-        vaTerminate(vd);
-        return -1;
-    }
-    AVBufferRef *hw = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
-    if (!hw) {
-        vaTerminate(vd);
-        return -1;
-    }
-    ((AVVAAPIDeviceContext *)((AVHWDeviceContext *)hw->data)->hwctx)->display = vd;
-    if (av_hwdevice_ctx_init(hw) < 0) {
+    AVBufferRef *hw = has_vpp && caps ? av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI) : NULL;
+    if (hw) ((AVVAAPIDeviceContext *)((AVHWDeviceContext *)hw->data)->hwctx)->display = vd;
+    if (!hw || av_hwdevice_ctx_init(hw) < 0) {
         av_buffer_unref(&hw);
         vaTerminate(vd);
         return -1;
@@ -285,28 +277,18 @@ int extdisplay_decoder_size(const struct extdisplay_decoder *d, uint32_t *w, uin
 static void destroy_vpp_resources(struct extdisplay_decoder *d)
 {
     if (va_disp) {
-        if (d->vpp_ctx != VA_INVALID_ID) {
-            vaDestroyContext(va_disp, d->vpp_ctx);
-            d->vpp_ctx = VA_INVALID_ID;
-        }
-        if (d->vpp_cfg != VA_INVALID_ID) {
-            vaDestroyConfig(va_disp, d->vpp_cfg);
-            d->vpp_cfg = VA_INVALID_ID;
-        }
+        if (d->vpp_ctx != VA_INVALID_ID) vaDestroyContext(va_disp, d->vpp_ctx);
+        if (d->vpp_cfg != VA_INVALID_ID) vaDestroyConfig(va_disp, d->vpp_cfg);
+        d->vpp_ctx = d->vpp_cfg = VA_INVALID_ID;
         for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-            if (d->vpp_surf[i] != VA_INVALID_ID) {
-                vaDestroySurfaces(va_disp, &d->vpp_surf[i], 1);
-                d->vpp_surf[i] = VA_INVALID_ID;
-            }
+            if (d->vpp_surf[i] != VA_INVALID_ID) vaDestroySurfaces(va_disp, &d->vpp_surf[i], 1);
+            d->vpp_surf[i] = VA_INVALID_ID;
         }
     }
     for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-        if (d->vpp_prime_fd[i] >= 0) {
-            close(d->vpp_prime_fd[i]);
-            d->vpp_prime_fd[i] = -1;
-        }
-        d->vpp_pitch[i] = 0;
-        d->vpp_offset[i] = 0;
+        if (d->vpp_prime_fd[i] >= 0) close(d->vpp_prime_fd[i]);
+        d->vpp_prime_fd[i] = -1;
+        d->vpp_pitch[i] = d->vpp_offset[i] = 0;
         d->vpp_modifier[i] = 0;
     }
     d->vpp_using_scanout_bo = 0;
@@ -390,42 +372,35 @@ static int export_surface_prime(struct extdisplay_decoder *d, uint32_t slot, int
     if (d->vpp_using_scanout_bo && d->vpp_prime_fd[slot] >= 0) {
         int dup_fd = fcntl(d->vpp_prime_fd[slot], F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) return 0;
-        memset(info, 0, sizeof *info);
-        info->fourcc = DRM_FORMAT_XRGB8888;
-        info->num_planes = 1;
-        info->num_objects = 1;
-        info->object_index[0] = 0;
-        info->pitches[0] = d->vpp_pitch[slot];
-        info->offsets[0] = d->vpp_offset[slot];
-        info->modifiers[0] = d->vpp_modifier[slot];
+        *info = (struct extdisplay_dmabuf){
+            .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .num_objects = 1,
+            .pitches = { d->vpp_pitch[slot] }, .offsets = { d->vpp_offset[slot] },
+            .modifiers = { d->vpp_modifier[slot] },
+        };
         fds[0] = dup_fd;
         return 1;
     }
-    VADRMPRIMESurfaceDescriptor prime;
-    memset(&prime, 0, sizeof prime);
+    VADRMPRIMESurfaceDescriptor prime = {0};
     if (vaExportSurfaceHandle(va_disp, d->vpp_surf[slot], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                              VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &prime) != VA_STATUS_SUCCESS) {
+                              VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &prime) != VA_STATUS_SUCCESS)
         return 0;
-    }
     int valid = prime.num_objects >= 1 && prime.num_objects <= EXTDISPLAY_DMABUF_MAX_PLANES &&
                 prime.num_layers == 1 &&
                 prime.layers[0].num_planes >= 1 && prime.layers[0].num_planes <= EXTDISPLAY_DMABUF_MAX_PLANES;
-    for (uint32_t i = 0; valid && i < prime.num_objects; i++) {
+    for (uint32_t i = 0; valid && i < prime.num_objects; i++)
         if (prime.objects[i].fd < 0) valid = 0;
-    }
-    for (uint32_t i = 0; valid && i < prime.layers[0].num_planes; i++) {
+    for (uint32_t i = 0; valid && i < prime.layers[0].num_planes; i++)
         if (prime.layers[0].object_index[i] >= prime.num_objects) valid = 0;
-    }
     if (!valid) {
-        for (uint32_t i = 0; i < prime.num_objects && i < 4; i++) {
+        for (uint32_t i = 0; i < prime.num_objects && i < 4; i++)
             if (prime.objects[i].fd >= 0) close(prime.objects[i].fd);
-        }
         return 0;
     }
-    memset(info, 0, sizeof *info);
-    info->fourcc = prime.layers[0].drm_format;
-    info->num_planes = prime.layers[0].num_planes;
-    info->num_objects = prime.num_objects;
+    *info = (struct extdisplay_dmabuf){
+        .fourcc = prime.layers[0].drm_format,
+        .num_planes = prime.layers[0].num_planes,
+        .num_objects = prime.num_objects,
+    };
     for (uint32_t i = 0; i < prime.num_objects; i++) fds[i] = prime.objects[i].fd;
     for (uint32_t i = 0; i < prime.layers[0].num_planes; i++) {
         uint32_t oi = prime.layers[0].object_index[i];

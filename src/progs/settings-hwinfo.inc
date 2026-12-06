@@ -72,8 +72,9 @@ static int hw_read_fmt(char *out, size_t size, const char *fmt, ...)
     out[0] = '\0';
     FILE *f = fopen(path, "r");
     if (!f) return -1;
-    if (!fgets(out, (int)size, f)) { fclose(f); out[0] = '\0'; return -1; }
+    int got = fgets(out, (int)size, f) != NULL;
     fclose(f);
+    if (!got) { out[0] = '\0'; return -1; }
     out[strcspn(out, "\r\n")] = '\0';
     size_t len = strlen(out);
     while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) out[--len] = '\0';
@@ -135,10 +136,14 @@ static void hw_read_link_basename(const char *path, char *out, size_t size)
     base_copy_z(out, size, base ? base + 1 : buf);
 }
 
-static void hw_add_bar(const char *key, int pct, const char *val)
+static void hw_add_usage_bar(const char *key, unsigned long long total, unsigned long long free_b)
 {
-    struct hw_row *r = hw_push(HWROW_BAR, key, val, 0);
-    if (r) r->bar_pct = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    unsigned long long used = total > free_b ? total - free_b : 0;
+    int pct = (int)((double)used * 100.0 / (double)total + 0.5);
+    char v[128];
+    snprintf(v, sizeof v, _("%.2f / %.2f GiB (%d%%)"), (double)used / (1ULL << 30), (double)total / (1ULL << 30), pct);
+    struct hw_row *r = hw_push(HWROW_BAR, key, v, 0);
+    if (r) r->bar_pct = base_clamp(pct, 0, 100);
 }
 
 /* An upstream hardware tool's output: run_command_status's result, -2 when the
@@ -207,7 +212,7 @@ static void hw_read_meminfo(unsigned long long mem[10])
         "MemTotal", "MemAvailable", "Buffers", "Cached", "SReclaimable",
         "Shmem", "SwapTotal", "SwapFree", "Zswap", "Dirty"
     };
-    char path[256], raw[10][32]; memset(raw, 0, sizeof raw);
+    char path[256], raw[10][32] = {{0}};
     struct hw_kv_field fmap[10];
     for (int i = 0; i < 10; i++) fmap[i] = (struct hw_kv_field){ keys[i], raw[i], sizeof raw[0] };
     snprintf(path, sizeof path, "%s/meminfo", HW_PROC_ROOT);
@@ -291,11 +296,11 @@ static void hw_collect_cpu(void)
     if (ci.flags[0]) {
         static char isa[32]; static int isa_asked;
         if (!isa_asked && (isa_asked = 1) && access(HW_LD_SO, X_OK) == 0) {
-            char *const argv[] = { HW_LD_SO, "--help", NULL }, buf[8192];
-            command_output(argv, buf, sizeof buf);
+            char buf[8192];
+            command_output((char *const[]){ HW_LD_SO, "--help", NULL }, buf, sizeof buf);
             const char *s = strstr(buf, "glibc-hwcaps directories");
             if (s) {
-                snprintf(isa, sizeof isa, "x86-64 (baseline)");
+                base_copy_z(isa, sizeof isa, "x86-64 (baseline)");
                 for (s = strchr(s, '\n'); s && s[1] == ' '; s = strchr(s + 1, '\n')) {
                     const char *nm = s + 1 + strspn(s + 1, " "); size_t len = strcspn(nm, " \n");
                     if (!strncmp(nm + len, " (supported", 11) && len < sizeof isa) { snprintf(isa, sizeof isa, "%.*s", (int)len, nm); break; }
@@ -362,8 +367,7 @@ static void hw_collect_cpu(void)
         char st[160];
         if (e->d_name[0] == '.' || hw_read_fmt(st, sizeof st, "%s/%s", path, e->d_name) != 0) continue;
         if (!vsec) { hw_push(HWROW_SECTION, _("CPU Security Mitigations"), "", 0); vsec = 1; }
-        hw_push(HWROW_KV, e->d_name, st, !strncasecmp(st, "Vulnerable", 10) ? THEME_ERROR :
-                       !strncasecmp(st, "Not affected", 12) ? THEME_SUCCESS : THEME_FG);
+        hw_push(HWROW_KV, e->d_name, st, !strncasecmp(st, "Vulnerable", 10) ? THEME_ERROR : !strncasecmp(st, "Not affected", 12) ? THEME_SUCCESS : THEME_FG);
     }
 }
 
@@ -374,19 +378,13 @@ static void hw_collect_memory(void)
     unsigned long long mem[10]; hw_read_meminfo(mem);
     hw_push(HWROW_SECTION, _("System Memory Usage"), "", 0);
     if (mem[0] > 0) {
-        unsigned long long used = mem[0] > mem[1] ? mem[0] - mem[1] : 0;
-        int pct = (int)((double)used * 100.0 / (double)mem[0] + 0.5);
-        char v[128]; snprintf(v, sizeof v, _("%.2f / %.2f GiB (%d%%)"), (double)used / (1ULL << 30), (double)mem[0] / (1ULL << 30), pct);
-        hw_add_bar(_("Physical RAM"), pct, v);
+        hw_add_usage_bar(_("Physical RAM"), mem[0], mem[1]);
         hw_kvf(THEME_FG, _("Breakdown"), _("%.2f GiB available, %.2f GiB page cache, %.1f MiB shared"),
                (double)mem[1] / (1ULL << 30), (double)(mem[2] + mem[3] + mem[4]) / (1ULL << 30), (double)mem[5] / (1ULL << 20));
         if (mem[9] > (1ULL << 20)) hw_kvf(THEME_FG, _("Dirty pages"), "%.1f MiB", (double)mem[9] / (1ULL << 20));
     }
     if (mem[6] > 0) {
-        unsigned long long sused = mem[6] > mem[7] ? mem[6] - mem[7] : 0;
-        int spct = (int)((double)sused * 100.0 / (double)mem[6] + 0.5);
-        char v[128]; snprintf(v, sizeof v, _("%.2f / %.2f GiB (%d%%)"), (double)sused / (1ULL << 30), (double)mem[6] / (1ULL << 30), spct);
-        hw_add_bar(_("Swap"), spct, v);
+        hw_add_usage_bar(_("Swap"), mem[6], mem[7]);
         if (mem[8] > 0) hw_kvf(THEME_FG, _("Zswap compressed"), "%.1f MiB", (double)mem[8] / (1ULL << 20));
     } else hw_push(HWROW_KV, _("Swap"), _("Not configured"), THEME_DIM);
 
@@ -394,7 +392,7 @@ static void hw_collect_memory(void)
     char *buf = malloc(65536), *const argv[] = { HW_DMIDECODE, "-t", "memory", NULL };
     int rc = buf ? hw_run_tool(argv, buf, 65536, 3000) : -1, slots = 0, mode = 0;
     if (rc == -2) { hw_push(HWROW_NOTE, "", _("dmidecode is not installed."), 0); free(buf); return; }
-    char flds[11][48]; memset(flds, 0, sizeof flds);
+    char flds[11][48] = {{0}};
     static const char *const dkeys[11] = {
         "Maximum Capacity", "Number Of Devices", "Error Correction Type", "Locator", "Bank Locator",
         "Size", "Type", "Configured Memory Speed", "Manufacturer", "Part Number", "Form Factor"
@@ -1026,6 +1024,13 @@ static void hw_ui_draw_row(int i, struct ui_rect area, int selected, int focused
     }
 }
 
+static void hw_ui_sync_app(struct ui_app *app)
+{
+    app->list_count = nhw_rows;
+    app->timeout_ms = hw_pending ? 150 : hw_live_category(hw_cat) ? 1000 : 5000;
+    app->header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
+}
+
 static void hwinfo_draw(void)
 {
     int sw = 22;
@@ -1036,12 +1041,11 @@ static void hwinfo_draw(void)
     btns[2] = (struct ui_app_button){ HW_BTN_REFRESH, _("Refresh"), 0 };
     hw_ui.bar_title = _("settings — Hardware Information"); hw_ui.sidebar_width = sw;
     hw_ui.sidebar_count = NHWCATS; hw_ui.sidebar_sel = hw_cat; hw_ui.sidebar_label = hw_ui_sidebar_label;
-    hw_ui.header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
-    hw_ui.draw_header = hw_ui_draw_spark; hw_ui.list_count = nhw_rows; hw_ui.wheel_moves_sel = 1;
-    hw_ui.draw_row = hw_ui_draw_row; hw_ui.notice = notice; hw_ui.buttons = btns; hw_ui.nbuttons = 3;
+    hw_ui.draw_header = hw_ui_draw_spark; hw_ui.wheel_moves_sel = 1; hw_ui.draw_row = hw_ui_draw_row;
+    hw_ui.notice = notice; hw_ui.buttons = btns; hw_ui.nbuttons = 3; hw_ui.esc_exits = 1;
     /* TRANSLATORS: Tab, r, Ctrl+C and Esc are key names; keep them. */
     hw_ui.footer = _("Up/Down: select   Tab: pane   r: refresh   Ctrl+C: copy   Esc: back");
-    hw_ui.esc_exits = 1; hw_ui.timeout_ms = hw_pending ? 150 : hw_live_category(hw_cat) ? 1000 : 5000;
+    hw_ui_sync_app(&hw_ui);
     ui_app_draw(&hw_ui);
 }
 
@@ -1050,12 +1054,9 @@ static int hw_ui_on_tick(struct ui_app *app, void *arg)
     (void)arg;
     if (!hw_pending && !hw_live_category(hw_cat)) return UI_APP_CONT;
     hw_pending = 0; hw_populate_category(hw_cat); hw_update_sensor_spark();
-    app->list_count = nhw_rows; app->timeout_ms = hw_live_category(hw_cat) ? 1000 : 5000;
-    app->header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
+    hw_ui_sync_app(app);
     return UI_APP_REDRAW;
 }
-
-static void hw_ui_help(void *arg) { (void)arg; help_screen(); }
 
 static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, int key, int mods,
                           const struct ui_pointer *ptr, void *arg)
@@ -1066,15 +1067,13 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
         hw_pending = hw_static_category(hw_cat) && !hw_cache[hw_cat].valid;
         if (hw_pending) { hw_rows = hw_cache[hw_cat].rows; nhw_rows = 0; }
         else { hw_populate_category(hw_cat); hw_update_sensor_spark(); }
-        app->list_count = nhw_rows; app->timeout_ms = hw_pending ? 150 : hw_live_category(hw_cat) ? 1000 : 5000;
-        app->header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
+        hw_ui_sync_app(app);
         return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_SELECT) { hw_update_sensor_spark(); return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_BUTTON && index == HW_BTN_BACK) return UI_APP_EXIT;
     if (ev == UI_APP_EV_BUTTON && index == HW_BTN_REFRESH) { key = 'r'; ev = UI_APP_EV_KEY; }
-    if ((ev == UI_APP_EV_BUTTON && index == HW_BTN_COPY) ||
-        (ev == UI_APP_EV_KEY && key_list_action(key, mods) == ACT_COPY)) {
+    if ((ev == UI_APP_EV_BUTTON && index == HW_BTN_COPY) || (ev == UI_APP_EV_KEY && key_list_action(key, mods) == ACT_COPY)) {
         if (hw_pending) { hw_pending = 0; hw_populate_category(hw_cat); }
         char buf[16384]; size_t pos = (size_t)snprintf(buf, sizeof buf, "=== %s ===\n", _(hwcat_names[hw_cat]));
         for (int i = 0; i < nhw_rows && pos + 200 < sizeof buf; i++) {
@@ -1083,15 +1082,15 @@ static int hw_ui_on_event(struct ui_app *app, enum ui_app_event ev, int index, i
                             r->kind == HWROW_NOTE ? snprintf(buf + pos, sizeof buf - pos, "  %s\n", r->val) :
                             snprintf(buf + pos, sizeof buf - pos, "  %-28s %s\n", r->key, r->val));
         }
-        if (clipboard_set(0, buf, pos) == 0) snprintf(notice, sizeof notice, _("Copied %s to clipboard."), _(hwcat_names[hw_cat]));
-        else base_copy_z(notice, sizeof notice, _("Clipboard service is not running."));
+        if (clipboard_set(0, buf, pos) == 0) noticef(_("Copied %s to clipboard."), _(hwcat_names[hw_cat]));
+        else set_notice(_("Clipboard service is not running."));
         return UI_APP_REDRAW;
     }
     if (ev == UI_APP_EV_KEY && key == K_LEFT && app->focus == UI_FOCUS_LIST) { app->focus = UI_FOCUS_SIDEBAR; return UI_APP_REDRAW; }
     if (ev == UI_APP_EV_KEY && (key == 'r' || key == 'R')) {
         hw_forget_readings(); hw_pending = 0; hw_populate_category(hw_cat); hw_update_sensor_spark();
-        app->list_count = nhw_rows; app->header_rows = (hw_cat == HWCAT_SENSORS && nhw_sensors > 0 && screen_rows() >= 22) ? 5 : 0;
-        base_copy_z(notice, sizeof notice, _("Hardware readings refreshed.")); return UI_APP_REDRAW;
+        hw_ui_sync_app(app);
+        set_notice(_("Hardware readings refreshed.")); return UI_APP_REDRAW;
     }
     return UI_APP_CONT;
 }
@@ -1101,7 +1100,7 @@ static void hwinfo_page(void)
     hw_cat = HWCAT_SUMMARY; hw_spark_n = hw_pending = 0; hw_spark_key[0] = notice[0] = '\0';
     hw_forget_readings(); hw_populate_category(hw_cat);
     memset(&hw_ui, 0, sizeof hw_ui);
-    hw_ui.focus = UI_FOCUS_SIDEBAR; hw_ui.on_tick = hw_ui_on_tick; hw_ui.on_event = hw_ui_on_event; hw_ui.on_help = hw_ui_help;
+    hw_ui.focus = UI_FOCUS_SIDEBAR; hw_ui.on_tick = hw_ui_on_tick; hw_ui.on_event = hw_ui_on_event; hw_ui.on_help = pick_wrap_help;
     hwinfo_draw();
     if (ui_app_run(&hw_ui) == UI_FORM_QUIT) closing = 1;
     else if (!closing) notice[0] = '\0';

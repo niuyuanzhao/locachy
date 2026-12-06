@@ -237,7 +237,6 @@ static int attach_name(const char *name)
     return r;
 }
 
-/* locachy-docs --attach NAME */
 static int attach_command(const char *name)
 {
     char path[PATH_MAX];
@@ -253,25 +252,16 @@ static int attach_command(const char *name)
     return 0;
 }
 
-/* Every view directory there is (containers running or not: a view grants
- * nothing by itself), attached anew. */
-static void attach_all(void)
-{
-    DIR *d = opendir(DOCS_VIEWS);
-    struct dirent *e;
-    while (d && (e = readdir(d)) != NULL) {
-        if (base_valid_app_name(e->d_name, 0) && e->d_type == DT_DIR) attach_name(e->d_name);
-    }
-    if (d) closedir(d);
-}
-
-static void detach_all(void)
+static void for_each_view(int do_attach)
 {
     DIR *d = opendir(DOCS_VIEWS);
     struct dirent *e;
     char path[PATH_MAX];
     while (d && (e = readdir(d)) != NULL) {
-        if (base_valid_app_name(e->d_name, 1) && snprintf(path, sizeof path, "%s/%s", DOCS_VIEWS, e->d_name) < (int)sizeof path) {
+        if (do_attach) {
+            if (base_valid_app_name(e->d_name, 0) && e->d_type == DT_DIR) attach_name(e->d_name);
+        } else if (base_valid_app_name(e->d_name, 1) &&
+                   snprintf(path, sizeof path, "%s/%s", DOCS_VIEWS, e->d_name) < (int)sizeof path) {
             detach(path);
         }
     }
@@ -362,13 +352,6 @@ static int runtime_ready(void)
     if (fd >= 0) close(fd);
     if (!ok) say("locachy-docs: cannot make %s: %s", DOCS_USER, strerror(errno));
     return ok ? 0 : -1;
-}
-
-static int listen_control(void)
-{
-    int s = base_unix_listen(DOCS_CONTROL, SOCK_SEQPACKET, 0600);
-    if (s < 0) say("locachy-docs: cannot listen on %s: %s", DOCS_CONTROL, strerror(errno));
-    return s;
 }
 
 /* argv as the user, in this process group and cgroup; fd3 and fd4 (if not
@@ -482,18 +465,18 @@ static int service(void)
     if (fuse_ready() < 0) return 1;
     int lock = lock_docs();
     int ok = lock >= 0 && views_ready() == 0;
-    if (ok) detach_all(); /* views of an earlier run's portal */
+    if (ok) for_each_view(0); /* views of an earlier run's portal */
     if (lock >= 0) close(lock);
     if (!ok || runtime_ready() < 0) return 1;
     sigset_t handled;
     sigemptyset(&handled);
-    sigaddset(&handled, SIGCHLD);
-    sigaddset(&handled, SIGTERM);
-    sigaddset(&handled, SIGINT);
-    sigaddset(&handled, SIGHUP);
+    sigaddset(&handled, SIGCHLD); sigaddset(&handled, SIGTERM);
+    sigaddset(&handled, SIGINT);  sigaddset(&handled, SIGHUP);
     sigprocmask(SIG_BLOCK, &handled, NULL);
     int signals = signalfd(-1, &handled, SFD_CLOEXEC);
-    int control = listen_control(), address[2] = { -1, -1 }, ready[2] = { -1, -1 };
+    int control = base_unix_listen(DOCS_CONTROL, SOCK_SEQPACKET, 0600);
+    if (control < 0) say("locachy-docs: cannot listen on %s: %s", DOCS_CONTROL, strerror(errno));
+    int address[2] = { -1, -1 }, ready[2] = { -1, -1 };
     if (signals < 0 || control < 0 || pipe2(address, O_CLOEXEC) < 0 || pipe2(ready, O_CLOEXEC) < 0) return 1;
 
     char print[32], line[256];
@@ -510,17 +493,14 @@ static int service(void)
     close(address[0]);
     char *server_argv[] = { SELF, "--user", NULL };
     server_pid = spawn(server_argv, control, ready[1], 1);
-    close(control);
-    close(ready[1]);
-    /* The server is ready once the portal has mounted its file system. */
+    close(control); close(ready[1]);
     if (server_pid < 0 || await(ready[0], 30, line, sizeof line) < 0) {
         say("locachy-docs: the server did not start");
-        end_children();
-        unlink(DOCS_CONTROL);
+        end_children(); unlink(DOCS_CONTROL);
         return 1;
     }
     close(ready[0]);
-    attach_all();
+    for_each_view(1);
     say("locachy-docs: serving %s (bus pid %d, server pid %d)", DOCS_CONTROL, (int)bus_pid, (int)server_pid);
 
     int status = 0;
@@ -528,13 +508,9 @@ static int service(void)
         struct signalfd_siginfo si;
         if (read(signals, &si, sizeof si) != sizeof si) {
             if (errno == EINTR) continue;
-            status = 1;
-            break;
+            status = 1; break;
         }
-        if (si.ssi_signo != SIGCHLD) {
-            say("locachy-docs: ending (signal %u)", si.ssi_signo);
-            break;
-        }
+        if (si.ssi_signo != SIGCHLD) { say("locachy-docs: ending (signal %u)", si.ssi_signo); break; }
         pid_t pid;
         int st, gone = 0;
         while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
@@ -544,14 +520,11 @@ static int service(void)
                 gone = 1;
             }
         }
-        if (gone) {
-            status = 1;
-            break;
-        }
+        if (gone) { status = 1; break; }
     }
     end_children();
     int l = lock_docs();
-    detach_all();
+    for_each_view(0);
     if (l >= 0) close(l);
     detach(doc_mount);
     unlink(DOCS_CONTROL);
@@ -1039,18 +1012,8 @@ static gboolean on_notify(gint fd, GIOCondition cond, gpointer data)
 }
 
 static void portal_vanished(GDBusConnection *connection, const gchar *name, gpointer data)
-{
-    (void)connection; (void)data;
-    say("locachy-docs: %s is gone: ending", name);
-    g_main_loop_quit(loop);
-}
-
-static gboolean on_term(gpointer data)
-{
-    (void)data;
-    g_main_loop_quit(loop);
-    return G_SOURCE_REMOVE;
-}
+{ (void)connection; (void)data; say("locachy-docs: %s is gone: ending", name); g_main_loop_quit(loop); }
+static gboolean on_term(gpointer data) { (void)data; g_main_loop_quit(loop); return G_SOURCE_REMOVE; }
 
 static int serve(void)
 {

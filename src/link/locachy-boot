@@ -282,56 +282,42 @@ PY
         fi
         cat "$work/probed.list" >>"$work/req.list"
     fi
+    # Initramfs list helpers: idempotent file/symlink entries.
+    list_has() { awk -v t="$1" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list"; }
+    add_bin() {
+        printf 'file %s %s 0755 0 0\n' "$1" "$(realpath "$2")" >>"$work/initramfs.list"
+        bins="$bins $2"
+    }
     if [ "$want_luks" = 1 ]; then
-        printf 'file /sbin/cryptsetup /usr/bin/cryptsetup 0755 0 0\n' >>"$work/initramfs.list"
-        printf 'dir /usr/lib/cryptsetup 0755 0 0\n' >>"$work/initramfs.list"
-        printf 'dir /usr/lib/systemd 0755 0 0\n' >>"$work/initramfs.list"
+        printf 'file /sbin/cryptsetup /usr/bin/cryptsetup 0755 0 0\ndir /usr/lib/cryptsetup 0755 0 0\ndir /usr/lib/systemd 0755 0 0\n' >>"$work/initramfs.list"
         bins="$bins /usr/bin/cryptsetup"
         has_tpm2_token=0
         for tok in /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so \
                    /usr/lib/cryptsetup/libcryptsetup-token-locachy-tpm12.so; do
             [ -f "$tok" ] || continue
             [ "$tok" != /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so ] || has_tpm2_token=1
-            printf 'file /usr/lib/cryptsetup/%s %s 0755 0 0\n' "$(basename "$tok")" "$(realpath "$tok")" >>"$work/initramfs.list"
-            bins="$bins $tok"
+            add_bin "/usr/lib/cryptsetup/$(basename "$tok")" "$tok"
         done
         for sdlib in /usr/lib/systemd/libsystemd-shared-*.so; do
-            [ -f "$sdlib" ] || continue
-            printf 'file /usr/lib/systemd/%s %s 0755 0 0\n' "$(basename "$sdlib")" "$(realpath "$sdlib")" >>"$work/initramfs.list"
-            bins="$bins $sdlib"
+            [ ! -f "$sdlib" ] || add_bin "/usr/lib/systemd/$(basename "$sdlib")" "$sdlib"
         done
-        # Discover tpm2-tss shared libraries dynamically from the installed
-        # package (falling back to globbing /usr/lib/libtss2-*.so* if pacman
-        # cannot list tpm2-tss) so SONAME bumps never leave TPM 2.0 unsealing
-        # silently missing a dlopen'd library in the initramfs.
+        # Discover tpm2-tss shared libraries dynamically from the installed package (or /usr/lib fallback).
         pacman -Qlq tpm2-tss 2>/dev/null | grep -E '^/usr/lib/libtss2-[^/]+\.so(\.[0-9]+)*$' >"$work/tss.list" || true
         if [ ! -s "$work/tss.list" ]; then
             : >"$work/tss.list"
             for tss in /usr/lib/libtss2-*.so*; do
-                [ -f "$tss" ] || continue
-                case "$tss" in
-                /usr/lib/libtss2-*.so|/usr/lib/libtss2-*.so.*)
-                    printf '%s\n' "$tss" >>"$work/tss.list"
-                    ;;
-                esac
+                case "$tss" in /usr/lib/libtss2-*.so|/usr/lib/libtss2-*.so.*) [ ! -f "$tss" ] || printf '%s\n' "$tss" >>"$work/tss.list" ;; esac
             done
         fi
-        have_tss_esys=0
-        have_tss_tcti_device=0
+        have_tss_esys=0 have_tss_tcti_device=0
         while IFS= read -r tss; do
             [ -n "$tss" ] && [ -f "$tss" ] || continue
-            tss_base=$(basename "$tss")
-            tss_real=$(realpath "$tss")
+            tss_base=$(basename "$tss") tss_real=$(realpath "$tss")
             [ -f "$tss_real" ] || continue
             real_base=$(basename "$tss_real")
-            if ! awk -v t="/usr/lib/$real_base" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list"; then
-                printf 'file /usr/lib/%s %s 0755 0 0\n' "$real_base" "$tss_real" >>"$work/initramfs.list"
-                bins="$bins $tss_real"
-            fi
-            if [ -L "$tss" ] && [ "$tss_base" != "$real_base" ]; then
-                if ! awk -v t="/usr/lib/$tss_base" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list"; then
-                    printf 'slink /usr/lib/%s %s 0777 0 0\n' "$tss_base" "$real_base" >>"$work/initramfs.list"
-                fi
+            list_has "/usr/lib/$real_base" || add_bin "/usr/lib/$real_base" "$tss_real"
+            if [ -L "$tss" ] && [ "$tss_base" != "$real_base" ] && ! list_has "/usr/lib/$tss_base"; then
+                printf 'slink /usr/lib/%s %s 0777 0 0\n' "$tss_base" "$real_base" >>"$work/initramfs.list"
             fi
             case "$tss_base" in
             libtss2-esys.so.*) have_tss_esys=1 ;;
@@ -342,14 +328,8 @@ PY
             echo "locachy-boot: TPM 2.0 cryptsetup token is installed, but required libtss2-esys / libtss2-tcti-device libraries were not found" >&2
             exit 1
         fi
-        # Process 1 measures the boot phases into PCR 11 with it, as
-        # systemd-pcrphase-initrd.service does: TPM keys sealed to the signed
-        # enter-initrd value open only until it measures leave-initrd.
-        if [ -x /usr/lib/systemd/systemd-pcrextend ]; then
-            printf 'file /usr/lib/systemd/systemd-pcrextend /usr/lib/systemd/systemd-pcrextend 0755 0 0\n' \
-                >>"$work/initramfs.list"
-            bins="$bins /usr/lib/systemd/systemd-pcrextend"
-        fi
+        # Process 1 measures boot phases into PCR 11 with systemd-pcrextend.
+        [ ! -x /usr/lib/systemd/systemd-pcrextend ] || add_bin /usr/lib/systemd/systemd-pcrextend /usr/lib/systemd/systemd-pcrextend
     fi
     # One-shot offline root shrink for Maintenance Windows tail partition:
     # packed only while shrink-plan.conf is armed or --winmaint-shrink is asked.
@@ -366,8 +346,7 @@ PY
         [ -f "$so" ] || continue
         case "$so" in /usr/lib/systemd/*) continue ;; esac
         so_base=$(basename "$so")
-        awk -v t="/usr/lib/$so_base" '($1 == "file" || $1 == "slink") && $2 == t { f=1; exit } END { exit !f }' "$work/initramfs.list" ||
-            printf 'file /usr/lib/%s %s 0755 0 0\n' "$so_base" "$(realpath "$so")" >>"$work/initramfs.list"
+        list_has "/usr/lib/$so_base" || printf 'file /usr/lib/%s %s 0755 0 0\n' "$so_base" "$(realpath "$so")" >>"$work/initramfs.list"
     done
     # The kernel's modules in the image, by their place in its tree (the paths
     # modules.dep lists, each with what it needs), as mkinitcpio's hooks take
@@ -464,93 +443,61 @@ PY
         done
     done
 fi
-# The key table (make.sh: rc.conf's keymap), at its own path: process 1's
-# passphrase prompt types as the system does.
+# The key table (make.sh: rc.conf's keymap), keyboards.conf, and boot policy.
+ensure_dir() {
+    for _d in "$@"; do
+        grep -qxF "dir $_d 0755 0 0" "$work/initramfs.list" || printf 'dir %s 0755 0 0\n' "$_d" >>"$work/initramfs.list"
+    done
+}
 if [ -f /usr/local/share/locachy/keymap.table ]; then
-    for d in /usr /usr/local /usr/local/share /usr/local/share/locachy; do
-        grep -qxF "dir $d 0755 0 0" "$work/initramfs.list" || printf 'dir %s 0755 0 0\n' "$d" >>"$work/initramfs.list"
-    done
-    printf 'file %s %s 0644 0 0\n' /usr/local/share/locachy/keymap.table /usr/local/share/locachy/keymap.table \
-        >>"$work/initramfs.list"
+    ensure_dir /usr /usr/local /usr/local/share /usr/local/share/locachy
+    printf 'file /usr/local/share/locachy/keymap.table /usr/local/share/locachy/keymap.table 0644 0 0\n' >>"$work/initramfs.list"
 fi
-# Keyboards with a keymap of their own (keyboards.conf) and those keymaps'
-# tables: the passphrase prompt types on each as the system does.
 if [ -f /etc/locachy/keyboards.conf ]; then
-    for d in /etc /etc/locachy /usr /usr/local /usr/local/share /usr/local/share/locachy \
-        /usr/local/share/locachy/keymaps; do
-        grep -qxF "dir $d 0755 0 0" "$work/initramfs.list" || printf 'dir %s 0755 0 0\n' "$d" >>"$work/initramfs.list"
-    done
-    printf 'file %s %s 0644 0 0\n' /etc/locachy/keyboards.conf /etc/locachy/keyboards.conf >>"$work/initramfs.list"
+    ensure_dir /etc /etc/locachy /usr /usr/local /usr/local/share /usr/local/share/locachy /usr/local/share/locachy/keymaps
+    printf 'file /etc/locachy/keyboards.conf /etc/locachy/keyboards.conf 0644 0 0\n' >>"$work/initramfs.list"
     for t in /usr/local/share/locachy/keymaps/*.table; do
-        [ -f "$t" ] && printf 'file %s %s 0644 0 0\n' "$t" "$t" >>"$work/initramfs.list"
+        [ ! -f "$t" ] || printf 'file %s %s 0644 0 0\n' "$t" "$t" >>"$work/initramfs.list"
     done
 fi
-# The boot policy process 1 reads (init.c high_mode, unlock_with_passphrase):
-# rc.conf's lock_mode ("high": high threat level, the passphrase at power-on
-# and never the TPM; else "low") and whether duress is armed. The duress
-# verifier (locachy-duress set) is in the initramfs only then. A change to any
-# of these is a new boot image: signed and measured as any other (PCR 11).
 policy_mode=low
-[ "$(rc_value lock_mode)" = high ] && policy_mode=high
+[ "$(rc_value lock_mode)" != high ] || policy_mode=high
 policy_duress=0
 if [ "$(rc_value duress_enabled)" = 1 ] && [ -f /etc/locachy/duress ]; then
     policy_duress=1
 fi
 printf 'lock_mode=%s\nduress=%s\n' "$policy_mode" "$policy_duress" >"$work/boot-policy"
-# Parents before children: the cpio list is read in order.
-grep -qxF "dir /etc 0755 0 0" "$work/initramfs.list" || printf 'dir /etc 0755 0 0\n' >>"$work/initramfs.list"
-grep -qxF "dir /etc/locachy 0755 0 0" "$work/initramfs.list" || printf 'dir /etc/locachy 0755 0 0\n' >>"$work/initramfs.list"
+ensure_dir /etc /etc/locachy
 printf 'file /etc/locachy/boot-policy %s 0644 0 0\n' "$work/boot-policy" >>"$work/initramfs.list"
-if [ "$policy_duress" = 1 ]; then
-    printf 'file /etc/locachy/duress /etc/locachy/duress 0600 0 0\n' >>"$work/initramfs.list"
-fi
-# The file systemd's tools take as "this is an initrd": the TPM token then
-# also looks for the boot image's PCR signature in /.extra, where the stub
-# puts it.
+[ "$policy_duress" != 1 ] || printf 'file /etc/locachy/duress /etc/locachy/duress 0600 0 0\n' >>"$work/initramfs.list"
 printf 'NAME="LOCachy initramfs"\n' >"$work/initrd-release"
-printf 'dir /etc 0755 0 0\nfile /etc/initrd-release %s 0644 0 0\n' "$work/initrd-release" >>"$work/initramfs.list"
+printf 'file /etc/initrd-release %s 0644 0 0\n' "$work/initrd-release" >>"$work/initramfs.list"
 # Separate commands preserve the producer's failure status under POSIX sh.
 "$lib/gen_init_cpio" "$work/initramfs.list" >"$work/initramfs.cpio"
 if command -v zstd >/dev/null 2>&1; then
-    zstd -T0 -3 -q <"$work/initramfs.cpio" >"$work/initramfs.img"
-    zstd -tq "$work/initramfs.img"
+    zstd -T0 -3 -q <"$work/initramfs.cpio" >"$work/initramfs.img" && zstd -tq "$work/initramfs.img"
 else
-    gzip -1 <"$work/initramfs.cpio" >"$work/initramfs.img"
-    gzip -t "$work/initramfs.img"
+    gzip -1 <"$work/initramfs.cpio" >"$work/initramfs.img" && gzip -t "$work/initramfs.img"
 fi
 rm -f "$work/initramfs.cpio"
 
-# The unified image, as the Arch Wiki's ukify section makes it: the microcode
-# initrds before the initramfs. With this machine's own keys (locachy-tpm
-# secure-boot) it is signed for Secure Boot (sbctl's db key), and carries the
-# PCR 11 value it measures to up to process 1's enter-initrd, signed with the
-# PCR key: TPM keys bound to that public key open under this image and any
-# later one so signed, in the initramfs only.
+# The unified image (ukify): microcode initrds before initramfs, signed for Secure Boot and PCR 11 when keys exist.
+check_keypair() { # KEY CERT LABEL MSG
+    if { { [ -e "$1" ] || [ -L "$1" ]; } && [ ! -f "$2" ]; } ||
+       { [ ! -f "$1" ] && { [ -e "$2" ] || [ -L "$2" ]; }; }; then
+        echo "locachy-boot: incomplete $3 ($1 / $2); $4" >&2
+        exit 1
+    fi
+}
 sbkey=/var/lib/sbctl/keys/db/db.key sbcert=/var/lib/sbctl/keys/db/db.pem
 pcrkey=/etc/systemd/tpm2-pcr-private-key.pem pcrpub=/etc/systemd/tpm2-pcr-public-key.pem
-if { { [ -e "$sbkey" ] || [ -L "$sbkey" ]; } && [ ! -f "$sbcert" ]; } ||
-   { [ ! -f "$sbkey" ] && { [ -e "$sbcert" ] || [ -L "$sbcert" ]; }; }; then
-    echo "locachy-boot: incomplete Secure Boot keypair ($sbkey / $sbcert); refusing to build an unsigned image" >&2
-    exit 1
-fi
-if { { [ -e "$pcrkey" ] || [ -L "$pcrkey" ]; } && [ ! -f "$pcrpub" ]; } ||
-   { [ ! -f "$pcrkey" ] && { [ -e "$pcrpub" ] || [ -L "$pcrpub" ]; }; }; then
-    echo "locachy-boot: incomplete PCR 11 keypair ($pcrkey / $pcrpub); refusing to build an image without PCR policy signature" >&2
-    exit 1
-fi
-want_sb_sign=0
-want_pcr_sign=0
-did_sb_sign=0
-did_pcr_sign=0
+check_keypair "$sbkey" "$sbcert" "Secure Boot keypair" "refusing to build an unsigned image"
+check_keypair "$pcrkey" "$pcrpub" "PCR 11 keypair" "refusing to build an image without PCR policy signature"
+want_sb_sign=0 want_pcr_sign=0
 set --
-for u in $microcode; do
-    set -- "$@" --initrd="$u"
-done
+for u in $microcode; do set -- "$@" --initrd="$u"; done
 if [ -f "$sbkey" ] && [ -f "$sbcert" ]; then
-    # The kernel inside is covered by the image's signature (the stub starts
-    # it from the verified image); systemd-sbsign signs the image only.
-    set -- "$@" --signtool=systemd-sbsign --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" \
-        --no-sign-kernel
+    set -- "$@" --signtool=systemd-sbsign --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" --no-sign-kernel
     want_sb_sign=1
 fi
 if [ -f "$pcrkey" ] && [ -f "$pcrpub" ]; then
@@ -561,69 +508,50 @@ ukify build --linux="$kernel" "$@" --initrd="$work/initramfs.img" --cmdline="$cm
     --uname="$version" --output="$work/locachy.efi" >"$work/ukify.log" 2>&1 ||
     { cat "$work/ukify.log" >&2; echo "locachy-boot: ukify failed; the boot files are left as they are" >&2; exit 1; }
 if [ "$want_sb_sign" = 1 ]; then
+    sb_err=
     if command -v sbverify >/dev/null 2>&1; then
-        if ! sbverify --cert "$sbcert" "$work/locachy.efi" >"$work/verify.log" 2>&1; then
-            cat "$work/verify.log" >&2
-            echo "locachy-boot: Secure Boot signature verification failed (sbverify); the boot files are left as they are" >&2
-            exit 1
-        fi
+        sbverify --cert "$sbcert" "$work/locachy.efi" >"$work/verify.log" 2>&1 || sb_err="Secure Boot signature verification failed (sbverify)"
     elif command -v sbctl >/dev/null 2>&1; then
-        if ! sbctl verify "$work/locachy.efi" >"$work/verify.log" 2>&1 || grep -qi 'not signed' "$work/verify.log"; then
-            cat "$work/verify.log" >&2
-            echo "locachy-boot: Secure Boot signature verification failed (sbctl verify); the boot files are left as they are" >&2
-            exit 1
-        fi
+        { sbctl verify "$work/locachy.efi" >"$work/verify.log" 2>&1 && ! grep -qi 'not signed' "$work/verify.log"; } ||
+            sb_err="Secure Boot signature verification failed (sbctl verify)"
     else
-        echo "locachy-boot: cannot verify Secure Boot signature (neither sbverify nor sbctl found); the boot files are left as they are" >&2
+        sb_err="cannot verify Secure Boot signature (neither sbverify nor sbctl found)"
+    fi
+    if [ -n "$sb_err" ]; then
+        [ ! -f "$work/verify.log" ] || cat "$work/verify.log" >&2
+        echo "locachy-boot: $sb_err; the boot files are left as they are" >&2
         exit 1
     fi
-    did_sb_sign=1
 fi
-if [ "$want_pcr_sign" = 1 ]; then
-    did_pcr_sign=1
-fi
-for f in initramfs.img locachy.efi; do
-    mv -f "$work/$f" "$boot/$f"
-done
-# What the boot loader era left (GRUB's files): not made any more.
+for f in initramfs.img locachy.efi; do mv -f "$work/$f" "$boot/$f"; done
 rm -f "$boot/vmlinuz.efi" "$boot/grub.cfg" "$boot/grubx64.efi" "$boot/intel-ucode.img" "$boot/amd-ucode.img"
 echo "locachy-boot: kernel $version, microcode:${microcode:- none}, command line: $cmdline"
 signed="unsigned"
-if [ "$did_sb_sign" = 1 ]; then
-    signed="signed for Secure Boot (verified)"
-fi
-if [ "$did_pcr_sign" = 1 ]; then
-    signed="$signed, PCR 11 policy signed"
-fi
+[ "$want_sb_sign" != 1 ] || signed="signed for Secure Boot (verified)"
+[ "$want_pcr_sign" != 1 ] || signed="$signed, PCR 11 policy signed"
 echo "locachy-boot: the image is $signed"
 
 # An old directory under /efi is not a mounted ESP. Do not replace files on
 # the root filesystem if the real ESP could not be mounted. On the running
 # system that leaves the new image unused, so it fails; in a chroot (offline
 # builds) it stays a status 0 report, as it always was.
+esp_missing() {
+    if running_system; then
+        echo "locachy-boot: $1 on the running system: $2" >&2
+        exit 1
+    fi
+    echo "locachy-boot: $1: $3"
+    exit 0
+}
 if [ "$(findmnt --noheadings --raw --mountpoint /efi --types vfat --output TARGET 2>/dev/null)" != /efi ]; then
-    if running_system; then
-        echo "locachy-boot: no FAT ESP mounted at /efi on the running system: the image is in $boot and is not in use; mount the ESP and run locachy-boot again" >&2
-        exit 1
-    fi
-    echo "locachy-boot: no FAT ESP mounted at /efi: the image is in $boot; ESP files and NVRAM left untouched"
-    exit 0
+    esp_missing "no FAT ESP mounted at /efi" "the image is in $boot and is not in use; mount the ESP and run locachy-boot again" "the image is in $boot; ESP files and NVRAM left untouched"
 fi
-if [ ! -d "$esp/locachy" ]; then
-    if running_system; then
-        echo "locachy-boot: no $esp/locachy installed on the running system: the image is in $boot and is not in use" >&2
-        exit 1
-    fi
-    echo "locachy-boot: no $esp/locachy installed: the image is in $boot"
-    exit 0
-fi
+[ -d "$esp/locachy" ] || esp_missing "no $esp/locachy installed" "the image is in $boot and is not in use" "the image is in $boot"
 [ -d "/usr/lib/modules/$version" ] || { echo "locachy-boot: no modules for $version; the ESP is left as it is" >&2; exit 1; }
 if [ -f "$esp/locachy/locachy.efi" ]; then
-    cp -p "$esp/locachy/locachy.efi" "$esp/locachy/locachy-prev.efi.new" &&
-        mv -f "$esp/locachy/locachy-prev.efi.new" "$esp/locachy/locachy-prev.efi"
+    cp -p "$esp/locachy/locachy.efi" "$esp/locachy/locachy-prev.efi.new" && mv -f "$esp/locachy/locachy-prev.efi.new" "$esp/locachy/locachy-prev.efi"
 else
-    cp "$boot/locachy.efi" "$esp/locachy/locachy-prev.efi.new" &&
-        mv -f "$esp/locachy/locachy-prev.efi.new" "$esp/locachy/locachy-prev.efi"
+    cp "$boot/locachy.efi" "$esp/locachy/locachy-prev.efi.new" && mv -f "$esp/locachy/locachy-prev.efi.new" "$esp/locachy/locachy-prev.efi"
 fi
 mkdir -p "$esp/BOOT"
 for to in "$esp/locachy/locachy.efi" "$esp/BOOT/BOOTX64.EFI"; do

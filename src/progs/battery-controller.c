@@ -37,62 +37,39 @@ _Static_assert(sizeof k_feature_names / sizeof k_feature_names[0] == BAT_CTRL_FE
 
 /* ---- Pure time helpers ---- */
 
-/* Floor toward -infinity to a multiple of step (step > 0). */
-static int64_t floor_multiple_i64(int64_t v, int64_t step)
+/* Floor toward -infinity (if floor_neg) or toward zero to a multiple of step. */
+static int64_t align_i64(int64_t v, int64_t step, bool floor_neg)
 {
     int64_t r = v % step;
-    if (r < 0)
-        r += step;
+    if (floor_neg && r < 0) r += step;
     return v - r;
-}
-
-/* Upstream base::TimeDelta::FloorToMultiple uses truncation toward zero
- * (C++ delta - (delta % interval)) for durations; keep floor-toward-zero for
- * durations and floor-toward-neg-inf for epoch timestamps. For non-negative
- * values both agree; for negative durations (e.g., backward wall jumps),
- * truncation toward zero matches base::TimeDelta::FloorToMultiple exactly. */
-static int64_t trunc_multiple_i64(int64_t v, int64_t step)
-{
-    return v - (v % step);
 }
 
 /* Floor a double duration (seconds) toward zero to a 15-min multiple. */
 static int64_t floor_interval_double(double sec)
 {
-    if (!isfinite(sec))
-        return 0;
+    if (!isfinite(sec)) return 0;
     double buckets = trunc(sec / (double)BAT_CTRL_INTERVAL_SEC);
-    if (buckets > (double)(INT64_MAX / BAT_CTRL_INTERVAL_SEC))
-        return (INT64_MAX / BAT_CTRL_INTERVAL_SEC) * BAT_CTRL_INTERVAL_SEC;
-    if (buckets < (double)(INT64_MIN / BAT_CTRL_INTERVAL_SEC))
-        return (INT64_MIN / BAT_CTRL_INTERVAL_SEC) * BAT_CTRL_INTERVAL_SEC;
+    double max_b = (double)(INT64_MAX / BAT_CTRL_INTERVAL_SEC);
+    double min_b = (double)(INT64_MIN / BAT_CTRL_INTERVAL_SEC);
+    if (buckets > max_b) return (INT64_MAX / BAT_CTRL_INTERVAL_SEC) * BAT_CTRL_INTERVAL_SEC;
+    if (buckets < min_b) return (INT64_MIN / BAT_CTRL_INTERVAL_SEC) * BAT_CTRL_INTERVAL_SEC;
     return (int64_t)buckets * BAT_CTRL_INTERVAL_SEC;
 }
 
-int64_t bat_hist_floor_sec(int64_t sec)
-{
-    return floor_multiple_i64(sec, BAT_CTRL_INTERVAL_SEC);
-}
+int64_t bat_hist_floor_sec(int64_t sec) { return align_i64(sec, BAT_CTRL_INTERVAL_SEC, true); }
+int64_t bat_hist_utc_midnight(int64_t wall_sec) { return align_i64(wall_sec, BAT_CTRL_DAY_SEC, true); }
 
-int64_t bat_hist_utc_midnight(int64_t wall_sec)
+bool bat_hist_check_clock_step(int64_t now_wall_sec, int64_t wall_elapsed_sec,
+                               double boot_elapsed_sec, int64_t *corrected_start_wall_sec)
 {
-    return floor_multiple_i64(wall_sec, BAT_CTRL_DAY_SEC);
-}
-
-bool bat_hist_check_clock_step(int64_t now_wall_sec,
-                               int64_t wall_elapsed_sec,
-                               double boot_elapsed_sec,
-                               int64_t *corrected_start_wall_sec)
-{
-    int64_t dur = trunc_multiple_i64(wall_elapsed_sec, BAT_CTRL_INTERVAL_SEC);
+    int64_t dur = align_i64(wall_elapsed_sec, BAT_CTRL_INTERVAL_SEC, false);
     int64_t ticks_dur = floor_interval_double(boot_elapsed_sec);
     int64_t diff = dur >= ticks_dur ? dur - ticks_dur : ticks_dur - dur;
-    if (diff > BAT_CTRL_INTERVAL_SEC) {
-        if (corrected_start_wall_sec)
-            *corrected_start_wall_sec = bat_hist_floor_sec(now_wall_sec) - ticks_dur;
-        return true;
-    }
-    return false;
+    if (diff <= BAT_CTRL_INTERVAL_SEC) return false;
+    if (corrected_start_wall_sec)
+        *corrected_start_wall_sec = bat_hist_floor_sec(now_wall_sec) - ticks_dur;
+    return true;
 }
 
 /* ---- Internal ChargeHistory helpers ---- */
@@ -178,68 +155,44 @@ static struct bat_daily_summary *hist_get_or_insert_day(struct bat_charge_histor
     return d;
 }
 
-/* Matches ChargeHistory::AddZeroDurationChargeDays without its pruning:
- * appends zero-filled days from (latest + 1 day) through today's UTC midnight
- * (or just today if empty), bounded to the retention window so huge forward
- * jumps don't loop forever. */
-static void hist_fill_days(struct bat_charge_history *h, int64_t wall_sec)
+/* Matches ChargeHistory::AddZeroDurationChargeDays: fills missing days through
+ * today (bounded to retention), then optionally prunes old days. */
+static void hist_fill_days(struct bat_charge_history *h, int64_t wall_sec, bool prune)
 {
     int64_t today = bat_hist_utc_midnight(wall_sec);
     int64_t min_day = bat_hist_utc_midnight(wall_sec - BAT_CTRL_RETENTION_SEC);
     int64_t date = today;
-
     if (h->day_count > 0) {
         date = h->days[h->day_count - 1].day_utc_sec + BAT_CTRL_DAY_SEC;
-        if (date < min_day)
-            date = min_day;
+        if (date < min_day) date = min_day;
     }
     for (; date <= today; date += BAT_CTRL_DAY_SEC)
         (void)hist_get_or_insert_day(h, date);
-}
-
-/* Matches ChargeHistory::AddZeroDurationChargeDays (fill, then prune). */
-static void hist_add_zero_days(struct bat_charge_history *h, int64_t wall_sec)
-{
-    hist_fill_days(h, wall_sec);
-    hist_remove_old_days(h, wall_sec);
+    if (prune) hist_remove_old_days(h, wall_sec);
 }
 
 /* Matches ChargeHistory::RecordDurations: distributes [start_wall_sec, wall_sec]
  * across UTC days, floors each day's accumulated duration to 15 min, clamps to
  * 1 day, and keeps running totals in sync. */
-static void hist_record_durations(struct bat_charge_history *h,
-                                  enum hist_day_field field,
-                                  int64_t start_wall_sec,
-                                  int64_t wall_sec)
+static void hist_record_durations(struct bat_charge_history *h, enum hist_day_field field,
+                                  int64_t start_wall_sec, int64_t wall_sec)
 {
-    if (start_wall_sec >= wall_sec)
-        return;
-
+    if (start_wall_sec >= wall_sec) return;
     int64_t min_day = bat_hist_utc_midnight(wall_sec - BAT_CTRL_RETENTION_SEC);
     int64_t date = bat_hist_utc_midnight(start_wall_sec);
-    if (date < min_day)
-        date = min_day;
+    if (date < min_day) date = min_day;
 
-    int64_t *total = &h->totals[field];
-    while (date < wall_sec) {
+    for (; date < wall_sec; date += BAT_CTRL_DAY_SEC) {
         struct bat_daily_summary *d = hist_get_or_insert_day(h, date);
-        if (d) {
-            int64_t tomorrow = date + BAT_CTRL_DAY_SEC;
-            int64_t s = start_wall_sec > date ? start_wall_sec : date;
-            int64_t e = tomorrow > wall_sec ? wall_sec : tomorrow;
-            int64_t dur = e > s ? e - s : 0;
-
-            int64_t *slot = day_field_ptr(d, field);
-            *total -= *slot;
-            int64_t updated = bat_hist_floor_sec(*slot + dur);
-            if (updated < 0)
-                updated = 0;
-            if (updated > BAT_CTRL_DAY_SEC)
-                updated = BAT_CTRL_DAY_SEC;
-            *slot = updated;
-            *total += *slot;
-        }
-        date += BAT_CTRL_DAY_SEC;
+        if (!d) continue;
+        int64_t tomorrow = date + BAT_CTRL_DAY_SEC;
+        int64_t s = start_wall_sec > date ? start_wall_sec : date;
+        int64_t e = tomorrow > wall_sec ? wall_sec : tomorrow;
+        int64_t *slot = day_field_ptr(d, field);
+        h->totals[field] -= *slot;
+        int64_t updated = bat_hist_floor_sec(*slot + (e > s ? e - s : 0));
+        *slot = updated < 0 ? 0 : updated > BAT_CTRL_DAY_SEC ? BAT_CTRL_DAY_SEC : updated;
+        h->totals[field] += *slot;
     }
 }
 
@@ -321,7 +274,7 @@ static void hist_interval_step(struct bat_charge_history *h, enum hist_day_field
     if (event == HIST_CLOCK_STEP) {
         if (bat_hist_check_clock_step(wall, bat_hist_floor_sec(wall) - slot->wall,
                                       elapsed, &slot->wall) && ac)
-            hist_add_zero_days(h, wall);
+            hist_fill_days(h, wall, true);
         return;
     }
     if (slot->active) hist_record_durations(h, kind, slot->wall, wall);
@@ -337,8 +290,7 @@ static void hist_interval_step(struct bat_charge_history *h, enum hist_day_field
 
 void bat_hist_init(struct bat_charge_history *h)
 {
-    if (h)
-        memset(h, 0, sizeof(*h));
+    if (h) memset(h, 0, sizeof *h);
 }
 
 void bat_hist_check_time_change(struct bat_charge_history *h, int64_t wall, double boot)
@@ -364,7 +316,7 @@ void bat_hist_update(struct bat_charge_history *h, const struct bat_ctrl_power *
     if (!first || adaptive_delaying_charge)
         hist_interval_step(h, HIST_FIELD_HOLD, adaptive_delaying_charge ? HIST_OPEN : HIST_CLOSE, wall, boot);
     if (!first) bat_hist_check_time_change(h, wall, boot);
-    hist_add_zero_days(h, wall);
+    hist_fill_days(h, wall, true);
 
     if (first || power->ac_connected != h->ac_connected) {
         h->ac_connected = power->ac_connected;
@@ -389,8 +341,7 @@ void bat_hist_enter_low_power(struct bat_charge_history *h, int64_t wall, double
 
 void bat_hist_prune(struct bat_charge_history *h, int64_t wall_sec)
 {
-    if (!h)
-        return;
+    if (!h) return;
     hist_remove_old_events(h, wall_sec);
     hist_remove_old_days(h, wall_sec);
 }
@@ -414,17 +365,9 @@ int64_t bat_hist_time_on_ac_sec(const struct bat_charge_history *h, double boot)
     return hist_total(h, HIST_FIELD_ON_AC, boot);
 }
 
-static void hist_totals(const struct bat_charge_history *h, double boot, int64_t total[HIST_FIELDS])
-{
-    for (enum hist_day_field kind = HIST_FIELD_ON_AC; kind < HIST_FIELDS; kind++)
-        total[kind] = hist_total(h, kind, boot);
-}
-
 int bat_hist_days_of_history(const struct bat_charge_history *h)
 {
-    if (!h)
-        return 0;
-    return (int)h->day_count;
+    return h ? (int)h->day_count : 0;
 }
 
 static int cmp_i64(const void *a, const void *b)
@@ -434,69 +377,49 @@ static int cmp_i64(const void *a, const void *b)
     return (va > vb) - (va < vb);
 }
 
-int64_t bat_hist_duration_percentile_sec(const struct bat_charge_history *h,
-                                         double percentile)
+int64_t bat_hist_duration_percentile_sec(const struct bat_charge_history *h, double percentile)
 {
-    if (!h || !isfinite(percentile) || percentile < 0.0 || percentile > 1.0)
+    if (!h || !isfinite(percentile) || percentile < 0.0 || percentile >= 1.0 || h->event_count == 0)
         return INT64_MAX;
-    if (h->event_count == 0 || percentile == 1.0)
-        return INT64_MAX;
-
     int64_t sorted[BAT_CTRL_MAX_CHARGE_EVENTS];
     size_t n = h->event_count;
-    for (size_t i = 0; i < n; i++)
-        sorted[i] = h->events[i].duration_sec;
-
-    qsort(sorted, n, sizeof(sorted[0]), cmp_i64);
-
+    for (size_t i = 0; i < n; i++) sorted[i] = h->events[i].duration_sec;
+    qsort(sorted, n, sizeof sorted[0], cmp_i64);
     size_t idx = (size_t)ceil(percentile * (double)n);
-    if (idx >= n)
-        idx = n - 1;
-    return sorted[idx];
+    return sorted[idx < n ? idx : n - 1];
 }
 
-void bat_hist_export(const struct bat_charge_history *h,
-                     struct bat_history_snapshot *out)
+void bat_hist_export(const struct bat_charge_history *h, struct bat_history_snapshot *out)
 {
-    if (!out)
-        return;
-    memset(out, 0, sizeof(*out));
-    if (!h)
-        return;
-
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!h) return;
     out->event_count = h->event_count;
-    memcpy(out->events, h->events, h->event_count * sizeof(out->events[0]));
+    memcpy(out->events, h->events, h->event_count * sizeof out->events[0]);
     out->has_active_session = h->intervals[HIST_FIELD_ON_AC].active;
-    out->active_start_wall_sec = h->intervals[HIST_FIELD_ON_AC].active ? h->intervals[HIST_FIELD_ON_AC].wall : 0;
+    out->active_start_wall_sec = out->has_active_session ? h->intervals[HIST_FIELD_ON_AC].wall : 0;
     out->day_count = h->day_count;
-    memcpy(out->days, h->days, h->day_count * sizeof(out->days[0]));
+    memcpy(out->days, h->days, h->day_count * sizeof out->days[0]);
 }
 
-int bat_hist_import(struct bat_charge_history *h,
-                    const struct bat_history_snapshot *in,
-                    const struct bat_ctrl_power *power,
-                    bool adaptive_delaying_charge,
-                    int64_t wall_sec,
-                    double boot_sec)
+int bat_hist_import(struct bat_charge_history *h, const struct bat_history_snapshot *in,
+                    const struct bat_ctrl_power *power, bool adaptive_delaying_charge,
+                    int64_t wall_sec, double boot_sec)
 {
-    if (!h || !in || !power || wall_sec < 0 || !isfinite(boot_sec))
-        return -1;
-
-    if (in->event_count > BAT_CTRL_MAX_CHARGE_EVENTS || in->day_count > sizeof(in->days) / sizeof(in->days[0]))
+    if (!h || !in || !power || wall_sec < 0 || !isfinite(boot_sec) ||
+        in->event_count > BAT_CTRL_MAX_CHARGE_EVENTS ||
+        in->day_count > sizeof in->days / sizeof in->days[0] ||
+        (in->has_active_session && in->active_start_wall_sec < 0))
         return -1;
 
     /* Validate completed events: non-negative start and duration, strictly
      * increasing start times, and reasonable bounds. */
     for (size_t i = 0; i < in->event_count; i++) {
-        int64_t st = in->events[i].start_wall_sec;
-        int64_t dur = in->events[i].duration_sec;
+        int64_t st = in->events[i].start_wall_sec, dur = in->events[i].duration_sec;
         if (st < 0 || dur < 0 || dur > BAT_CTRL_RETENTION_SEC * 2 ||
             (i > 0 && st <= in->events[i - 1].start_wall_sec))
             return -1;
     }
-
-    if (in->has_active_session && in->active_start_wall_sec < 0)
-        return -1;
 
     /* Validate daily summaries: UTC midnight aligned, strictly increasing,
      * each duration in [0, 86400]. */
@@ -505,28 +428,21 @@ int bat_hist_import(struct bat_charge_history *h,
         if (d.day_utc_sec < 0 || (d.day_utc_sec % BAT_CTRL_DAY_SEC) != 0 ||
             (i > 0 && d.day_utc_sec <= in->days[i - 1].day_utc_sec))
             return -1;
-        for (enum hist_day_field f = HIST_FIELD_ON_AC; f < HIST_FIELDS; f++) {
-            if (*day_field_ptr(&d, f) < 0 || *day_field_ptr(&d, f) > BAT_CTRL_DAY_SEC)
-                return -1;
-        }
+        for (enum hist_day_field f = HIST_FIELD_ON_AC; f < HIST_FIELDS; f++)
+            if (*day_field_ptr(&d, f) < 0 || *day_field_ptr(&d, f) > BAT_CTRL_DAY_SEC) return -1;
     }
 
     struct bat_charge_history tmp;
     bat_hist_init(&tmp);
-
     int64_t cutoff = wall_sec - BAT_CTRL_RETENTION_SEC;
     for (size_t i = 0; i < in->event_count; i++) {
         int64_t st = bat_hist_floor_sec(in->events[i].start_wall_sec);
         int64_t dur = bat_hist_floor_sec(in->events[i].duration_sec);
-        if (st + dur < cutoff)
-            continue;
-        hist_put_event(&tmp, st, dur);
+        if (st + dur >= cutoff) hist_put_event(&tmp, st, dur);
     }
-
     for (size_t i = 0; i < in->day_count; i++) {
         struct bat_daily_summary d = in->days[i], *dst;
-        if (d.day_utc_sec < cutoff || !(dst = hist_get_or_insert_day(&tmp, d.day_utc_sec)))
-            continue;
+        if (d.day_utc_sec < cutoff || !(dst = hist_get_or_insert_day(&tmp, d.day_utc_sec))) continue;
         for (enum hist_day_field f = HIST_FIELD_ON_AC; f < HIST_FIELDS; f++)
             *day_field_ptr(dst, f) = bat_hist_floor_sec(*day_field_ptr(&d, f));
         hist_add_day_totals(&tmp, dst, 1);
@@ -534,9 +450,7 @@ int bat_hist_import(struct bat_charge_history *h,
 
     /* Upstream Init: drop future incomplete session; restore active session
      * only if AC is currently connected. */
-    if (in->has_active_session &&
-        in->active_start_wall_sec <= wall_sec &&
-        power->ac_connected) {
+    if (in->has_active_session && in->active_start_wall_sec <= wall_sec && power->ac_connected) {
         int64_t st = bat_hist_floor_sec(in->active_start_wall_sec);
         tmp.intervals[HIST_FIELD_ON_AC] = (struct bat_hist_interval){ true, st, boot_sec, (double)(wall_sec - st) };
         hist_erase_event_at(&tmp, st);
@@ -613,10 +527,9 @@ static void ctrl_sync_history(struct bat_ctrl *c, int64_t wall_sec, double boot_
  * once the history has seen its first update (timer tick and resume). */
 static void ctrl_refresh_history(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
-    if (!c->history.initialized)
-        return;
+    if (!c->history.initialized) return;
     bat_hist_check_time_change(&c->history, wall_sec, boot_sec);
-    hist_add_zero_days(&c->history, wall_sec);
+    hist_fill_days(&c->history, wall_sec, true);
     bat_hist_prune(&c->history, wall_sec);
 }
 
@@ -624,16 +537,11 @@ static void ctrl_refresh_history(struct bat_ctrl *c, int64_t wall_sec, double bo
  * Returns true if hardware sustain was active and cleared (caller should RESUME). */
 static bool ctrl_stop_adaptive(struct bat_ctrl *c)
 {
-    if (c->state == BAT_CTRL_STATE_ACTIVE)
-        c->state = BAT_CTRL_STATE_INACTIVE;
-
+    if (c->state == BAT_CTRL_STATE_ACTIVE) c->state = BAT_CTRL_STATE_INACTIVE;
     ctrl_clear_alarms(c);
-
     bool was_sustain = c->is_sustain_set;
-    if (c->is_sustain_set) {
-        c->is_sustain_set = false;
-        c->sustain_percent = -1;
-    }
+    c->is_sustain_set = false;
+    c->sustain_percent = -1;
     return was_sustain;
 }
 
@@ -641,36 +549,27 @@ static bool ctrl_stop_adaptive(struct bat_ctrl *c)
  * Evaluates support, user enable, learning heuristic, and 96%/FULL guard.
  * Sets prediction_requested = true when upstream would invoke
  * UpdateAdaptiveCharging(reason, true). */
-static void ctrl_update_state(struct bat_ctrl *c,
-                              enum bat_ctrl_reason reason,
-                              double boot_sec)
+static void ctrl_update_state(struct bat_ctrl *c, enum bat_ctrl_reason reason, double boot_sec)
 {
-    if (c->state == BAT_CTRL_STATE_SHUTDOWN)
-        return;
+    if (c->state == BAT_CTRL_STATE_SHUTDOWN) return;
 
-    int64_t total[HIST_FIELDS];
-    hist_totals(&c->history, boot_sec, total);
-    double ratio = total[HIST_FIELD_ON_AC] > 0
-        ? (double)(total[HIST_FIELD_FULL] + total[HIST_FIELD_HOLD]) / (double)total[HIST_FIELD_ON_AC] : 0.0;
+    int64_t on_ac = hist_total(&c->history, HIST_FIELD_ON_AC, boot_sec);
+    double ratio = on_ac > 0
+        ? (double)(hist_total(&c->history, HIST_FIELD_FULL, boot_sec) +
+                   hist_total(&c->history, HIST_FIELD_HOLD, boot_sec)) / (double)on_ac
+        : 0.0;
 
-    if (!c->cfg.supported) {
-        c->state = BAT_CTRL_STATE_NOT_SUPPORTED;
-    } else if (!c->cfg.enabled) {
-        c->state = BAT_CTRL_STATE_USER_DISABLED;
-    } else if (bat_hist_days_of_history(&c->history) < c->cfg.min_days_history ||
-               ratio < c->cfg.min_full_on_ac_ratio) {
+    if (!c->cfg.supported) c->state = BAT_CTRL_STATE_NOT_SUPPORTED;
+    else if (!c->cfg.enabled) c->state = BAT_CTRL_STATE_USER_DISABLED;
+    else if (bat_hist_days_of_history(&c->history) < c->cfg.min_days_history ||
+             ratio < c->cfg.min_full_on_ac_ratio)
         c->state = BAT_CTRL_STATE_HEURISTIC_DISABLED;
-    } else {
-        c->state = BAT_CTRL_STATE_ACTIVE;
-    }
+    else c->state = BAT_CTRL_STATE_ACTIVE;
 
     /* 96% / FULL guard: downgrade ACTIVE to INACTIVE and skip prediction. */
-    if (c->power.battery_full ||
-        c->power.display_battery_pct >= BAT_CTRL_MAX_START_PERCENT) {
-        if (c->state == BAT_CTRL_STATE_ACTIVE)
-            c->state = BAT_CTRL_STATE_INACTIVE;
-        c->started = false;
-        c->prediction_requested = false;
+    if (c->power.battery_full || c->power.display_battery_pct >= BAT_CTRL_MAX_START_PERCENT) {
+        if (c->state == BAT_CTRL_STATE_ACTIVE) c->state = BAT_CTRL_STATE_INACTIVE;
+        c->started = c->prediction_requested = false;
         return;
     }
 
@@ -708,19 +607,13 @@ _Static_assert(sizeof(struct bat_charge_event) == 2 * sizeof(int64_t) &&
                    sizeof(struct bat_daily_summary) == 4 * sizeof(int64_t),
                "history records are packed int64_t fields");
 
-int bat_ctrl_serialize_history(const struct bat_ctrl *c,
-                               int64_t *out,
-                               size_t max_elems)
+int bat_ctrl_serialize_history(const struct bat_ctrl *c, int64_t *out, size_t max_elems)
 {
-    if (!c || !out)
-        return -1;
-
+    if (!c || !out) return -1;
     struct bat_history_snapshot snap;
     bat_ctrl_export_history(c, &snap);
-
     size_t need = 5 + 2 * snap.event_count + 4 * snap.day_count;
-    if (need > max_elems || need > BAT_CTRL_SERIAL_MAX_I64)
-        return -1;
+    if (need > max_elems || need > BAT_CTRL_SERIAL_MAX_I64) return -1;
 
     size_t p = 0;
     out[p++] = BAT_CTRL_SERIAL_VERSION;
@@ -734,71 +627,38 @@ int bat_ctrl_serialize_history(const struct bat_ctrl *c,
     return (int)(p + 4 * snap.day_count);
 }
 
-int bat_ctrl_deserialize_history(struct bat_ctrl *c,
-                                 const int64_t *in,
-                                 size_t n_elems,
-                                 const struct bat_ctrl_power *power,
-                                 int64_t wall_sec,
-                                 double boot_sec)
+int bat_ctrl_deserialize_history(struct bat_ctrl *c, const int64_t *in, size_t n_elems,
+                                 const struct bat_ctrl_power *power, int64_t wall_sec, double boot_sec)
 {
-    if (!c || !in || !power || n_elems < 5)
+    if (!c || !in || !power || n_elems < 5 || in[0] != BAT_CTRL_SERIAL_VERSION ||
+        (in[1] != 0 && in[1] != 1) || in[3] < 0 || in[3] > BAT_CTRL_MAX_CHARGE_EVENTS)
         return -1;
-
-    size_t p = 0;
-    if (in[p++] != BAT_CTRL_SERIAL_VERSION)
-        return -1;
-
-    int64_t has_active = in[p++];
-    if (has_active != 0 && has_active != 1)
-        return -1;
-    int64_t active_start = in[p++];
-    int64_t ev_cnt = in[p++];
-    if (ev_cnt < 0 || ev_cnt > BAT_CTRL_MAX_CHARGE_EVENTS)
-        return -1;
-
-    /* Check we have room for 2*ev_cnt + day_count slot without overflow. */
-    size_t ev_words = (size_t)ev_cnt * 2;
-    if (ev_words + 1 > n_elems - p)
-        return -1;
-
-    struct bat_history_snapshot snap;
-    memset(&snap, 0, sizeof(snap));
-    snap.has_active_session = (has_active == 1);
-    snap.active_start_wall_sec = active_start;
-    snap.event_count = (size_t)ev_cnt;
-    memcpy(snap.events, in + p, ev_words * sizeof *in);
-    p += ev_words;
-
+    size_t ev_words = (size_t)in[3] * 2;
+    if (ev_words + 1 > n_elems - 4) return -1;
+    size_t p = 4 + ev_words;
     int64_t day_cnt = in[p++];
-    const size_t max_days = sizeof(snap.days) / sizeof(snap.days[0]);
-    if (day_cnt < 0 || (size_t)day_cnt > max_days)
+    struct bat_history_snapshot snap = {
+        .has_active_session = in[1] == 1, .active_start_wall_sec = in[2],
+        .event_count = (size_t)in[3],
+    };
+    if (day_cnt < 0 || (size_t)day_cnt > sizeof snap.days / sizeof snap.days[0] ||
+        (size_t)day_cnt * 4 != n_elems - p)
         return -1;
-
-    size_t day_words = (size_t)day_cnt * 4;
-    if (day_words != n_elems - p)
-        return -1;
-
+    memcpy(snap.events, in + 4, ev_words * sizeof *in);
     snap.day_count = (size_t)day_cnt;
-    memcpy(snap.days, in + p, day_words * sizeof *in);
-
+    memcpy(snap.days, in + p, (size_t)day_cnt * 4 * sizeof *in);
     return bat_ctrl_import_history(c, &snap, power, wall_sec, boot_sec);
 }
 
 int bat_ctrl_init(struct bat_ctrl *c, const struct bat_ctrl_config *cfg)
 {
-    if (!c)
-        return -1;
-
+    if (!c) return -1;
     struct bat_ctrl_config effective;
-    if (cfg)
-        effective = *cfg;
-    else
-        bat_ctrl_default_config(&effective);
+    if (cfg) effective = *cfg;
+    else bat_ctrl_default_config(&effective);
+    if (!config_valid(&effective)) return -1;
 
-    if (!config_valid(&effective))
-        return -1;
-
-    memset(c, 0, sizeof(*c));
+    memset(c, 0, sizeof *c);
     c->cfg = effective;
     bat_hist_init(&c->history);
     c->sustain_percent = -1;
@@ -808,65 +668,48 @@ int bat_ctrl_init(struct bat_ctrl *c, const struct bat_ctrl_config *cfg)
     if (!c->cfg.supported) {
         c->cfg.enabled = false;
         c->state = BAT_CTRL_STATE_NOT_SUPPORTED;
-    } else if (c->cfg.enabled) {
-        c->state = BAT_CTRL_STATE_INACTIVE;
     } else {
-        c->state = BAT_CTRL_STATE_USER_DISABLED;
+        c->state = c->cfg.enabled ? BAT_CTRL_STATE_INACTIVE : BAT_CTRL_STATE_USER_DISABLED;
     }
     return 0;
 }
 
-int bat_ctrl_import_history(struct bat_ctrl *c,
-                            const struct bat_history_snapshot *in,
-                            const struct bat_ctrl_power *power,
-                            int64_t wall_sec,
-                            double boot_sec)
+int bat_ctrl_import_history(struct bat_ctrl *c, const struct bat_history_snapshot *in,
+                            const struct bat_ctrl_power *power, int64_t wall_sec, double boot_sec)
 {
-    if (!c || !in || !power)
-        return -1;
-    int rc = bat_hist_import(&c->history, in, power,
-                             ctrl_is_delaying_charge(c), wall_sec, boot_sec);
-    if (rc == 0)
-        c->power = *power;
+    if (!c || !in || !power) return -1;
+    int rc = bat_hist_import(&c->history, in, power, ctrl_is_delaying_charge(c), wall_sec, boot_sec);
+    if (rc == 0) c->power = *power;
     return rc;
 }
 
-void bat_ctrl_export_history(const struct bat_ctrl *c,
-                             struct bat_history_snapshot *out)
+void bat_ctrl_export_history(const struct bat_ctrl *c, struct bat_history_snapshot *out)
 {
-    if (!c || !out)
-        return;
-    bat_hist_export(&c->history, out);
+    if (c && out) bat_hist_export(&c->history, out);
 }
 
-struct bat_ctrl_decision bat_ctrl_set_config(struct bat_ctrl *c,
-                                             const struct bat_ctrl_config *cfg,
-                                             int64_t wall_sec,
-                                             double boot_sec)
+struct bat_ctrl_decision bat_ctrl_set_config(struct bat_ctrl *c, const struct bat_ctrl_config *cfg,
+                                             int64_t wall_sec, double boot_sec)
 {
-    if (!c || !cfg || !config_valid(cfg))
-        return k_no_decision;
-    if (c->state == BAT_CTRL_STATE_SHUTDOWN)
-        return decision_from_ctrl(c, BAT_CTRL_ACTION_NONE);
+    if (!c || !cfg || !config_valid(cfg)) return k_no_decision;
+    if (c->state == BAT_CTRL_STATE_SHUTDOWN) return decision_from_ctrl(c, BAT_CTRL_ACTION_NONE);
 
     /* A changed tuning value restarts a running controller; a change of the
      * effective enable (unsupported forces it off) always restarts. */
     const struct bat_ctrl_config *old = &c->cfg;
-    bool restart = (cfg->hold_percent != old->hold_percent ||
-                    cfg->hold_delta_percent != old->hold_delta_percent ||
-                    cfg->min_probability != old->min_probability ||
-                    cfg->max_delay_percentile != old->max_delay_percentile ||
-                    cfg->min_days_history != old->min_days_history ||
-                    cfg->min_full_on_ac_ratio != old->min_full_on_ac_ratio ||
-                    cfg->recheck_interval_sec != old->recheck_interval_sec) &&
-                   bat_ctrl_is_running(c);
     bool new_enabled = cfg->enabled && cfg->supported;
-    if (old->enabled != new_enabled)
-        restart = true;
+    bool restart = old->enabled != new_enabled ||
+                   ((cfg->hold_percent != old->hold_percent ||
+                     cfg->hold_delta_percent != old->hold_delta_percent ||
+                     cfg->min_probability != old->min_probability ||
+                     cfg->max_delay_percentile != old->max_delay_percentile ||
+                     cfg->min_days_history != old->min_days_history ||
+                     cfg->min_full_on_ac_ratio != old->min_full_on_ac_ratio ||
+                     cfg->recheck_interval_sec != old->recheck_interval_sec) &&
+                    bat_ctrl_is_running(c));
     c->cfg = *cfg;
     c->cfg.enabled = new_enabled;
-    if (!c->cfg.supported)
-        c->state = BAT_CTRL_STATE_NOT_SUPPORTED;
+    if (!c->cfg.supported) c->state = BAT_CTRL_STATE_NOT_SUPPORTED;
 
     bool released = false;
     if (!c->cfg.enabled || restart) {
@@ -878,33 +721,26 @@ struct bat_ctrl_decision bat_ctrl_set_config(struct bat_ctrl *c,
     return decision_from_ctrl(c, released ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE);
 }
 
-struct bat_ctrl_decision bat_ctrl_on_power(struct bat_ctrl *c,
-                                           const struct bat_ctrl_power *power,
-                                           int64_t wall_sec,
-                                           double boot_sec)
+struct bat_ctrl_decision bat_ctrl_on_power(struct bat_ctrl *c, const struct bat_ctrl_power *power,
+                                           int64_t wall_sec, double boot_sec)
 {
-    if (!c || !power)
-        return k_no_decision;
+    if (!c || !power) return k_no_decision;
 
     bool prev_ac = c->power.ac_connected;
     c->power = *power;
     bat_hist_update(&c->history, power, ctrl_is_delaying_charge(c), wall_sec, boot_sec);
 
     enum bat_ctrl_action action = BAT_CTRL_ACTION_NONE;
-
     if (power->ac_connected && !prev_ac) {
         ctrl_update_state(c, BAT_CTRL_REASON_CHARGER_PLUGGED_IN, boot_sec);
     } else if (!power->ac_connected && prev_ac) {
         /* Unplugged: stop, and forget this plug's session timing. */
-        if (ctrl_stop_adaptive(c))
-            action = BAT_CTRL_ACTION_RESUME;
+        if (ctrl_stop_adaptive(c)) action = BAT_CTRL_ACTION_RESUME;
         c->started = false;
         c->target_full_boot_sec = c->hold_start_boot_sec = -1.0;
         return decision_from_ctrl(c, action);
     }
-
-    if (!c->started || !power->ac_connected)
-        return decision_from_ctrl(c, action);
+    if (!c->started || !power->ac_connected) return decision_from_ctrl(c, action);
 
     /* Upstream OnPowerStatusUpdate lines 1355-1382: record hold start when
      * display_battery_pct reaches hold range. */
@@ -913,8 +749,7 @@ struct bat_ctrl_decision bat_ctrl_on_power(struct bat_ctrl *c,
 
     if (power->battery_full) {
         /* Full battery downgrades ACTIVE to INACTIVE and stops holding. */
-        if (c->state == BAT_CTRL_STATE_ACTIVE && ctrl_stop_adaptive(c))
-            action = BAT_CTRL_ACTION_RESUME;
+        if (c->state == BAT_CTRL_STATE_ACTIVE && ctrl_stop_adaptive(c)) action = BAT_CTRL_ACTION_RESUME;
     } else if (power->display_battery_pct >= BAT_CTRL_MAX_START_PERCENT &&
                c->state == BAT_CTRL_STATE_ACTIVE && !c->is_sustain_set) {
         /* 96% guard before sustain has engaged. */
@@ -928,13 +763,9 @@ struct bat_ctrl_decision bat_ctrl_on_power(struct bat_ctrl *c,
     return decision_from_ctrl(c, action);
 }
 
-struct bat_ctrl_decision bat_ctrl_tick(struct bat_ctrl *c,
-                                       int64_t wall_sec,
-                                       double boot_sec)
+struct bat_ctrl_decision bat_ctrl_tick(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
-    if (!c)
-        return k_no_decision;
-
+    if (!c) return k_no_decision;
     ctrl_refresh_history(c, wall_sec, boot_sec);
 
     /* Charge alarm takes priority: stop holding and charge to full. */
@@ -943,7 +774,6 @@ struct bat_ctrl_decision bat_ctrl_tick(struct bat_ctrl *c,
         ctrl_sync_history(c, wall_sec, boot_sec);
         return decision_from_ctrl(c, released ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE);
     }
-
     /* Recheck alarm fires: request a PERIODIC_LOG prediction. */
     if (bat_ctrl_is_running(c) && boot_sec >= c->recheck_alarm_at) {
         c->recheck_alarm_at = -1.0;
@@ -953,37 +783,28 @@ struct bat_ctrl_decision bat_ctrl_tick(struct bat_ctrl *c,
     return decision_from_ctrl(c, BAT_CTRL_ACTION_NONE);
 }
 
-struct bat_ctrl_decision bat_ctrl_on_prediction(struct bat_ctrl *c,
-                                                bool inference_done,
+struct bat_ctrl_decision bat_ctrl_on_prediction(struct bat_ctrl *c, bool inference_done,
                                                 const double probs[BAT_ADAPTIVE_OUTPUTS],
-                                                int64_t wall_sec,
-                                                double boot_sec)
+                                                int64_t wall_sec, double boot_sec)
 {
-    if (!c)
-        return k_no_decision;
-
+    if (!c) return k_no_decision;
     c->prediction_requested = false;
 
     bool probs_ok = inference_done && probs != NULL;
-    for (int i = 0; probs_ok && i < BAT_ADAPTIVE_OUTPUTS; i++)
-        probs_ok = isfinite(probs[i]);
+    for (int i = 0; probs_ok && i < BAT_ADAPTIVE_OUTPUTS; i++) probs_ok = isfinite(probs[i]);
     if (!probs_ok) {
         bool released = ctrl_stop_adaptive(c);
         c->started = false;
         ctrl_sync_history(c, wall_sec, boot_sec);
-        return decision_from_ctrl(c, released ? BAT_CTRL_ACTION_RESUME
-                                              : BAT_CTRL_ACTION_NONE);
+        return decision_from_ctrl(c, released ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE);
     }
 
     /* 9-bucket CDF search (upstream lines 1139-1146):
      * sum probs[0..hour] until sum >= min_probability. */
     double prob_sum = 0.0;
     int hour;
-    for (hour = 0; hour < BAT_ADAPTIVE_OUTPUTS; hour++) {
-        prob_sum += probs[hour];
-        if (prob_sum >= c->cfg.min_probability)
-            break;
-    }
+    for (hour = 0; hour < BAT_ADAPTIVE_OUTPUTS; hour++)
+        if ((prob_sum += probs[hour]) >= c->cfg.min_probability) break;
 
     /* Bucket 8 (last index) means >= 8 h -> unbounded (TimeDelta::Max).
      * Once at hold, cap the target by the historic unplug percentile. */
@@ -992,8 +813,7 @@ struct bat_ctrl_decision bat_ctrl_on_prediction(struct bat_ctrl *c,
     bool was_holding = c->hold_start_boot_sec >= 0.0;
     if (was_holding) {
         int64_t max_delay = bat_hist_duration_percentile_sec(&c->history, c->cfg.max_delay_percentile);
-        if (max_delay != INT64_MAX)
-            target = fmin(target, c->hold_start_boot_sec + (double)max_delay);
+        if (max_delay != INT64_MAX) target = fmin(target, c->hold_start_boot_sec + (double)max_delay);
     }
 
     /* Once a release is scheduled, a later prediction cannot postpone it. */
@@ -1007,11 +827,8 @@ struct bat_ctrl_decision bat_ctrl_on_prediction(struct bat_ctrl *c,
         bool released = ctrl_stop_adaptive(c);
         c->target_full_boot_sec = was_holding ? fmin(finish_now, promised) : target;
         ctrl_sync_history(c, wall_sec, boot_sec);
-        if (released || prev_state == BAT_CTRL_STATE_ACTIVE ||
-            prev_state == BAT_CTRL_STATE_INACTIVE) {
-            return decision_from_ctrl(c, BAT_CTRL_ACTION_RESUME);
-        }
-        return decision_from_ctrl(c, BAT_CTRL_ACTION_NONE);
+        bool resume = released || prev_state == BAT_CTRL_STATE_ACTIVE || prev_state == BAT_CTRL_STATE_INACTIVE;
+        return decision_from_ctrl(c, resume ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE);
     }
 
     c->started = true;
@@ -1023,51 +840,32 @@ struct bat_ctrl_decision bat_ctrl_on_prediction(struct bat_ctrl *c,
     c->target_full_boot_sec = target;
 
     /* Only engage hardware sustain when ACTIVE (upstream lines 1263-1280). */
-    if (c->state != BAT_CTRL_STATE_ACTIVE)
-        return decision_from_ctrl(c, BAT_CTRL_ACTION_NONE);
-
+    if (c->state != BAT_CTRL_STATE_ACTIVE) return decision_from_ctrl(c, BAT_CTRL_ACTION_NONE);
     if (!c->is_sustain_set) {
         int disp_int = (int)c->power.display_battery_pct;
-        int sustain = c->cfg.hold_percent > disp_int ? c->cfg.hold_percent : disp_int;
         c->is_sustain_set = true;
-        c->sustain_percent = sustain;
+        c->sustain_percent = c->cfg.hold_percent > disp_int ? c->cfg.hold_percent : disp_int;
     }
-
-    if (!was_holding && at_hold)
-        c->hold_start_boot_sec = boot_sec;
-
+    if (!was_holding && at_hold) c->hold_start_boot_sec = boot_sec;
     ctrl_sync_history(c, wall_sec, boot_sec);
-
     return decision_from_ctrl(c, BAT_CTRL_ACTION_HOLD);
 }
 
-struct bat_ctrl_decision bat_ctrl_charge_now(struct bat_ctrl *c,
-                                             int64_t wall_sec,
-                                             double boot_sec)
+struct bat_ctrl_decision bat_ctrl_charge_now(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
-    if (!c)
-        return k_no_decision;
-
-    if (c->state == BAT_CTRL_STATE_ACTIVE)
-        c->state = BAT_CTRL_STATE_USER_CANCELED;
-
+    if (!c) return k_no_decision;
+    if (c->state == BAT_CTRL_STATE_ACTIVE) c->state = BAT_CTRL_STATE_USER_CANCELED;
     /* Stopping clears sustain, so the history sees no delayed charge. */
     bool released = ctrl_stop_adaptive(c);
     ctrl_sync_history(c, wall_sec, boot_sec);
     return decision_from_ctrl(c, (released || c->state == BAT_CTRL_STATE_USER_CANCELED)
-                                     ? BAT_CTRL_ACTION_RESUME
-                                     : BAT_CTRL_ACTION_NONE);
+                                     ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE);
 }
 
-struct bat_ctrl_decision bat_ctrl_on_suspend(struct bat_ctrl *c,
-                                             int64_t wall_sec,
-                                             double boot_sec)
+struct bat_ctrl_decision bat_ctrl_on_suspend(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
-    if (!c)
-        return k_no_decision;
-
+    if (!c) return k_no_decision;
     bat_hist_enter_low_power(&c->history, wall_sec, boot_sec);
-
     if (bat_ctrl_is_running(c)) {
         c->prediction_requested = true;
         c->prediction_reason = BAT_CTRL_REASON_SUSPEND;
@@ -1077,23 +875,17 @@ struct bat_ctrl_decision bat_ctrl_on_suspend(struct bat_ctrl *c,
 
 void bat_ctrl_on_resume(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
-    if (c)
-        ctrl_refresh_history(c, wall_sec, boot_sec);
+    if (c) ctrl_refresh_history(c, wall_sec, boot_sec);
 }
 
-struct bat_ctrl_decision bat_ctrl_on_shutdown(struct bat_ctrl *c,
-                                              int64_t wall_sec,
-                                              double boot_sec)
+struct bat_ctrl_decision bat_ctrl_on_shutdown(struct bat_ctrl *c, int64_t wall_sec, double boot_sec)
 {
-    if (!c)
-        return k_no_decision;
-
+    if (!c) return k_no_decision;
     c->cfg.enabled = false;
     c->state = BAT_CTRL_STATE_SHUTDOWN;
     bool released = ctrl_stop_adaptive(c);
     bat_hist_enter_low_power(&c->history, wall_sec, boot_sec);
-    return decision_from_ctrl(c, released ? BAT_CTRL_ACTION_RESUME
-                                          : BAT_CTRL_ACTION_NONE);
+    return decision_from_ctrl(c, released ? BAT_CTRL_ACTION_RESUME : BAT_CTRL_ACTION_NONE);
 }
 
 /* ---- Feature extraction (upstream UpdateAdaptiveCharging lines 1534-1676) ---- */
@@ -1130,18 +922,18 @@ int bat_ctrl_features(const struct bat_ctrl *c,
 
     /* 2. RatioTimeFullCharge (upstream lines 1576-1584):
      *    int32(10 * (time_full_on_ac + hold_time_on_ac) / time_on_ac), 0 if on_ac == 0. */
-    int64_t total[HIST_FIELDS];
-    hist_totals(&hcopy, boot_sec, total);
-    v[n++] = total[HIST_FIELD_ON_AC] > 0
-        ? (int32_t)(10 * (total[HIST_FIELD_FULL] + total[HIST_FIELD_HOLD]) / total[HIST_FIELD_ON_AC]) : 0;
+    int64_t on_ac = hist_total(&hcopy, HIST_FIELD_ON_AC, boot_sec);
+    v[n++] = on_ac > 0
+        ? (int32_t)(10 * (hist_total(&hcopy, HIST_FIELD_FULL, boot_sec) +
+                          hist_total(&hcopy, HIST_FIELD_HOLD, boot_sec)) / on_ac)
+        : 0;
 
     /* 3. Charge events (upstream CopyToProtocolBuffer + lines 1588-1623).
      * CopyToProtocolBuffer lists completed events ascending, then appends the
      * active (incomplete, no duration) AC session if present. UpdateAdaptiveCharging
      * iterates in reverse order: event 0 is the active session (if any), followed
      * by completed events newest-first. Absent slots are -1. */
-    size_t done = hcopy.event_count < BAT_CTRL_MAX_CHARGE_EVENTS ? hcopy.event_count
-                                                                 : BAT_CTRL_MAX_CHARGE_EVENTS;
+    size_t done = hcopy.event_count < BAT_CTRL_MAX_CHARGE_EVENTS ? hcopy.event_count : BAT_CTRL_MAX_CHARGE_EVENTS;
     size_t active = hcopy.intervals[HIST_FIELD_ON_AC].active ? 1 : 0;
     v[n++] = (int32_t)(done + active);
     for (size_t slot = 0; slot < BAT_CTRL_MAX_CHARGE_EVENTS; slot++) {
@@ -1160,8 +952,7 @@ int bat_ctrl_features(const struct bat_ctrl *c,
     /* 4. Daily summaries (upstream CopyToProtocolBuffer + lines 1625-1676).
      * Project the copy's daily summaries: zero-filled missing days up to
      * today's UTC midnight (unpruned) and any active session overlap. */
-    if (hcopy.initialized)
-        hist_fill_days(&hcopy, wall_sec);
+    if (hcopy.initialized) hist_fill_days(&hcopy, wall_sec, false);
     for (size_t i = 0; i < hcopy.day_count; i++) {
         struct bat_daily_summary *d = &hcopy.days[i];
         for (enum hist_day_field kind = HIST_FIELD_ON_AC; kind < HIST_FIELDS; kind++) {
@@ -1180,8 +971,7 @@ int bat_ctrl_features(const struct bat_ctrl *c,
     size_t rpos = hcopy.day_count;
     for (int day = 0; day < BAT_CTRL_MAX_RETENTION_DAYS; day++) {
         int64_t date = today - (int64_t)day * BAT_CTRL_DAY_SEC;
-        while (rpos > 0 && hcopy.days[rpos - 1].day_utc_sec > date)
-            rpos--;
+        while (rpos > 0 && hcopy.days[rpos - 1].day_utc_sec > date) rpos--;
         const struct bat_daily_summary *ds =
             rpos > 0 && hcopy.days[rpos - 1].day_utc_sec == date ? &hcopy.days[--rpos] : NULL;
         v[n++] = ds ? (int32_t)(ds->hold_time_on_ac_sec / 60) : -1;
@@ -1196,27 +986,21 @@ int bat_ctrl_features(const struct bat_ctrl *c,
 
 bool bat_ctrl_at_hold_percent(const struct bat_ctrl *c, double display_battery_pct)
 {
-    if (!c)
-        return false;
-    return display_battery_pct >=
-           (double)(c->cfg.hold_percent - c->cfg.hold_delta_percent - 1);
+    return c && display_battery_pct >= (double)(c->cfg.hold_percent - c->cfg.hold_delta_percent - 1);
 }
 
-bool bat_ctrl_is_running(const struct bat_ctrl *c)
-{
-    return c && c->recheck_alarm_at >= 0.0;
-}
+bool bat_ctrl_is_running(const struct bat_ctrl *c) { return c && c->recheck_alarm_at >= 0.0; }
 
 const char *bat_ctrl_state_name(enum bat_ctrl_state state)
 {
-    switch (state) {
-    case BAT_CTRL_STATE_ACTIVE:             return "ACTIVE";
-    case BAT_CTRL_STATE_INACTIVE:           return "INACTIVE";
-    case BAT_CTRL_STATE_HEURISTIC_DISABLED: return "HEURISTIC_DISABLED";
-    case BAT_CTRL_STATE_USER_CANCELED:      return "USER_CANCELED";
-    case BAT_CTRL_STATE_USER_DISABLED:      return "USER_DISABLED";
-    case BAT_CTRL_STATE_SHUTDOWN:           return "SHUTDOWN";
-    case BAT_CTRL_STATE_NOT_SUPPORTED:      return "NOT_SUPPORTED";
-    }
-    return "UNKNOWN";
+    static const char *const names[] = {
+        [BAT_CTRL_STATE_ACTIVE]             = "ACTIVE",
+        [BAT_CTRL_STATE_INACTIVE]           = "INACTIVE",
+        [BAT_CTRL_STATE_HEURISTIC_DISABLED] = "HEURISTIC_DISABLED",
+        [BAT_CTRL_STATE_USER_CANCELED]      = "USER_CANCELED",
+        [BAT_CTRL_STATE_USER_DISABLED]      = "USER_DISABLED",
+        [BAT_CTRL_STATE_SHUTDOWN]           = "SHUTDOWN",
+        [BAT_CTRL_STATE_NOT_SUPPORTED]      = "NOT_SUPPORTED",
+    };
+    return (unsigned)state < sizeof names / sizeof names[0] ? names[state] : "UNKNOWN";
 }

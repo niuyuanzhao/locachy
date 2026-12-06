@@ -17,6 +17,8 @@ import unittest
 
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 SOURCE = Path(__file__).resolve().parents[1] / "link/locachy-build"
+sys.path.insert(0, str(SOURCE.parent))
+import locachy_transaction
 
 
 class LocalBuild(unittest.TestCase):
@@ -51,7 +53,7 @@ class LocalBuild(unittest.TestCase):
         text = text.replace("/run/locachy-local.srcinfo", str(self.root / "generated.srcinfo"))
         self.script = self.root / "locachy-build"
         self.script.write_text(text)
-        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
+        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_rc.sh", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
             shutil.copyfile(SOURCE.with_name(sibling), self.script.with_name(sibling))
         self.command("id", 'case "$1" in -u|-g) echo 123 ;; *) exit 1 ;; esac')
         self.command("uname", 'echo x86_64')
@@ -73,10 +75,8 @@ class LocalBuild(unittest.TestCase):
                                 'echo dependency >"$TEST_HOME/.cache/pikaur/pkg/aur-tool-1-1-x86_64.pkg.tar.zst"')
         # aur_keys (the AUR's .SRCINFO of the AUR dependencies): TEST_AUR_KEYS.
         # Real python3 runs plan.json helpers and publish_untrusted (writing untrusted-keys).
-        link_dir = str(SOURCE.parent)
-        self.command("python3", f'case "$*" in '
-                     '*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*) exec "$TEST_PYTHON" "$@" ;; '
-                     f'*"untrusted-keys"*) exec "$TEST_PYTHON" "$1" "$2" {link_dir!r} "$4" "$5" "${{6:-}}" ;; '
+        self.command("python3", 'case "$*" in '
+                     '*"locachy_transaction.py"*|*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*|*"untrusted-keys"*) exec "$TEST_PYTHON" "$@" ;; '
                      'esac; '
                      'cat >/dev/null; echo "aur_keys $*" >>"$TEST_LOG"; printf "%b" "${TEST_AUR_KEYS:-}"')
         # The build user's keyring: the keys listed in TEST_KEYRING.
@@ -400,7 +400,7 @@ class BuildUserKeyring(unittest.TestCase):
         text = SOURCE.read_text()
         self.functions = "".join(text[text.index(f"\n{name}() {{"):].split("\n}\n", 1)[0] + "\n}\n"
                                  for name in ("keyring_open", "keyring_close"))
-        probe = subprocess.run(["unshare", "--user", "--map-root-user", "--uts", "--pid", "--fork", "true"],
+        probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "--uts", "--pid", "--fork", "true"],
                                capture_output=True)
         if probe.returncode or not shutil.which("gpg"):
             self.skipTest("needs gpg and unprivileged user namespaces")
@@ -409,13 +409,18 @@ class BuildUserKeyring(unittest.TestCase):
         """script in a build root named host; its processes are killed with it. The
         name is set by sethostname(2) through Python, not hostname(1) (inetutils,
         which a build root may lack); a root whose name was not set exits 97
-        before the script runs."""
-        prelude = (f'home={self.home}\nas_builder() {{ env -i HOME="$home" PATH=/usr/bin:/bin "$@"; }}\n'
+        before the script runs. A private mount namespace hides host /run/user
+        (systemd --user's socket-activated keyboxd) as a real build root does."""
+        hide = ("mount -t tmpfs -o mode=0755 tmpfs /run/user 2>/dev/null || true\n"
+                if not self.home.resolve().is_relative_to(Path("/run/user"))
+                else "[ -d /run/user/0/gnupg ] && mount -t tmpfs -o mode=0700 tmpfs /run/user/0/gnupg 2>/dev/null || true\n")
+        prelude = (hide + f'home={self.home}\nas_builder() {{ env -i HOME="$home" PATH=/usr/bin:/bin "$@"; }}\n'
                    + self.functions
                    + f"python3 -c 'import socket, sys; socket.sethostname(sys.argv[1])' {host} "
                    + f'&& [ "$(uname -n)" = {host} ] || exit 97\n')
-        return subprocess.run(["timeout", "120", "unshare", "--user", "--map-root-user", "--uts", "--pid", "--fork",
-                               "--kill-child", "bash", "-c", prelude + script], capture_output=True, text=True)
+        return subprocess.run(["timeout", "120", "unshare", "--user", "--map-root-user", "--mount", "--uts", "--pid",
+                               "--fork", "--kill-child", "bash", "-c", prelude + script],
+                              capture_output=True, text=True)
 
     def test_a_keyring_left_locked_under_another_host_name_is_read_again(self):
         made = self.root("archiso", 'as_builder gpg --batch --passphrase "" --quick-gen-key '
@@ -481,9 +486,7 @@ class AurCoinstallElfCheck(unittest.TestCase):
         self.compile_elf(self.prog, "int backend(void);\nint main(void) { return backend() - 42; }",
                          "-fPIE", "-pie", str(self.stub))
         self.install_shims()
-        text = SOURCE.read_text()
-        start = text.index(self.OPENER) + len(self.OPENER)
-        self.check_program = text[start:text.index("\nPY\n", start)]
+        self.assertIn("check-aur-elfs", SOURCE.read_text())
 
     def compile_elf(self, path, source, *flags):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -576,8 +579,9 @@ exit 98
                    TEST_HOST_LOADER_ERROR=host_loader_error, TEST_READ_ELF_FAILURE=readelf_failure,
                    LOCACHY_ELF_CHECK_HOST_ROOT=str(host_root if host_root is not None else self.host_root))
         return subprocess.run(
-            [sys.executable, "-IB", "-", str(self.root), "demo-aur", str(self.builds_json), str(SOURCE.parent)],
-            input=self.check_program, env=env, text=True, capture_output=True,
+            [sys.executable, "-IB", str(SOURCE.with_name("locachy_transaction.py")), "check-aur-elfs",
+             str(self.root), "demo-aur", str(self.builds_json)],
+            env=env, text=True, capture_output=True,
         )
 
     def assert_rejected(self, result, guest_path, reason, pkg="demo-aur"):
@@ -900,23 +904,14 @@ exit 98
         self.assert_skipped(result, self.plugin, "uninstalled optdepend")
 
     def test_live_host_loader_does_not_chroot_slash(self):
-        start = self.check_program.index("def root_cmd(")
-        end = self.check_program.index("\ntrace_entry =", start)
-        namespace = {"os": os, "host_arch": os.uname().machine}
-        exec(self.check_program[start:end], namespace)
         machine = {"x86_64": 62, "aarch64": 183}.get(os.uname().machine, 0)
-        cmd = namespace["resolve_cmd"]("/", 2, machine, self.plugin)
+        cmd = locachy_transaction._aur_elf_resolve_cmd("/", 2, machine, self.plugin)
         self.assertIsNotNone(cmd)
         self.assertNotEqual(cmd[0], "chroot")
         self.assertEqual(cmd[-1], self.plugin)
 
     def test_elf_program_headers_in_both_classes_and_byte_orders(self):
         # These minimal headers isolate PT_INTERP parsing from the host's toolchain and ABI.
-        namespace = {"os": os, "struct": struct}
-        start = self.check_program.index("def elf_info(")
-        end = self.check_program.index("\ndef root_cmd(", start)
-        exec(self.check_program[start:end], namespace)
-        elf_info = namespace["elf_info"]
         path = self.base / "elf"
         for ei_class, layout, header_size, entry_size in ((1, "I", 52, 32), (2, "Q", 64, 56)):
             for encoding, endian in ((1, "<"), (2, ">")):
@@ -926,7 +921,7 @@ exit 98
                         header = struct.pack(endian + "HHI" + layout * 3 + "IHHHHHH", 3, 62, 1,
                                              0, header_size, 0, 0, header_size, entry_size, 1, 0, 0, 0)
                         path.write_bytes(ident + header + struct.pack(endian + "I", p_type) + bytes(entry_size - 4))
-                        self.assertEqual(elf_info(path), (ei_class, 62, 3, p_type == 3))
+                        self.assertEqual(locachy_transaction._aur_elf_info(path), (ei_class, 62, 3, p_type == 3))
 
 
 if __name__ == "__main__":

@@ -152,36 +152,15 @@ static void describe_devices(void)
 static int send_fd(int sock, uint16_t opcode, const void *data, size_t len, int fd)
 {
     struct proto_header hdr = { .opcode = opcode, .size = (uint16_t)len };
-    struct iovec iov[2] = {
-        { .iov_base = &hdr, .iov_len = sizeof hdr },
-        { .iov_base = (void *)data, .iov_len = len }
-    };
-    char cmsg_buf[CMSG_SPACE(sizeof(int))] = { 0 };
-    struct msghdr msg = {
-        .msg_iov = iov,
-        .msg_iovlen = len > 0 ? 2 : 1,
-    };
-    if (fd >= 0) {
-        msg.msg_control = cmsg_buf;
-        msg.msg_controllen = sizeof cmsg_buf;
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &fd, sizeof(int));
-    }
-    return sendmsg(sock, &msg, MSG_NOSIGNAL) > 0 ? 0 : -1;
-}
-
-static int send_msg(int sock, uint16_t opcode, const void *data, size_t len)
-{
-    return send_fd(sock, opcode, data, len, -1);
+    struct iovec iov[2] = { { &hdr, sizeof hdr }, { (void *)data, len } };
+    const struct base_packet_spec spec = { .max_bytes = sizeof hdr + len, .max_fds = fd >= 0 };
+    return base_packet_sendv(sock, iov, len > 0 ? 2 : 1, &fd, fd >= 0, &spec) == 0 ? 0 : -1;
 }
 
 static void send_err(int sock, int err)
 {
     struct proto_server_error e = { .error_code = err };
-    send_msg(sock, SERVER_ERROR, &e, sizeof e);
+    send_fd(sock, SERVER_ERROR, &e, sizeof e, -1);
 }
 
 static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, int taking);
@@ -261,64 +240,36 @@ static void handle_client_msg(int cfd)
 {
     struct proto_header hdr;
     ssize_t n = recv(cfd, &hdr, sizeof hdr, MSG_DONTWAIT);
-    if (n <= 0) {
-        return;
-    }
+    if (n <= 0) return;
     uint8_t payload[512];
-    if (hdr.size > sizeof payload) {
-        return;
-    }
-    if (n != sizeof hdr || hdr.size > sizeof payload) {
-        send_err(cfd, EPROTO);
-        return;
-    }
-    if (hdr.size > 0 && recv(cfd, payload, hdr.size, MSG_WAITALL) != hdr.size) {
+    if (hdr.size > sizeof payload) return;
+    if (n != sizeof hdr || (hdr.size > 0 && recv(cfd, payload, hdr.size, MSG_WAITALL) != hdr.size)) {
         send_err(cfd, EPROTO);
         return;
     }
 
     switch (hdr.opcode) {
     case CLIENT_OPEN_SEAT: {
-        const char *seat_name = "seat0";
-        uint16_t slen = (uint16_t)(strlen(seat_name) + 1);
-        char resp[64];
+        static const char seat_name[] = "seat0";
+        uint16_t slen = sizeof seat_name;
+        char resp[2 + sizeof seat_name];
         memcpy(resp, &slen, 2);
         memcpy(resp + 2, seat_name, slen);
-        send_msg(cfd, SERVER_SEAT_OPENED, resp, 2 + slen);
-        if (active_seat) {
-            send_msg(cfd, SERVER_ENABLE_SEAT, NULL, 0);
-        }
+        send_fd(cfd, SERVER_SEAT_OPENED, resp, sizeof resp, -1);
+        if (active_seat) send_fd(cfd, SERVER_ENABLE_SEAT, NULL, 0, -1);
         break;
     }
     case CLIENT_OPEN_DEVICE: {
         uint16_t plen;
-        if (hdr.size < sizeof plen || ndevs == 64) {
-            send_err(cfd, EINVAL);
-            break;
-        }
+        if (hdr.size < sizeof plen || ndevs == 64) { send_err(cfd, EINVAL); break; }
         memcpy(&plen, payload, sizeof plen);
-        if (plen == 0 || plen > hdr.size - sizeof plen || plen >= 128) {
-            send_err(cfd, EINVAL);
-            break;
-        }
-        /* As seatd's seat_open_device: none while the seat is disabled
-         * (EPERM), and only an input or display device, its path resolved
-         * (realpath) and opened without following a link. */
-        if (!active_seat) {
-            send_err(cfd, EPERM);
-            break;
-        }
+        if (plen == 0 || plen > hdr.size - sizeof plen || plen >= 128) { send_err(cfd, EINVAL); break; }
+        if (!active_seat) { send_err(cfd, EPERM); break; }
         char asked[128], path[PATH_MAX];
         snprintf(asked, sizeof asked, "%.*s", (int)plen, (char *)payload + 2);
-        if (realpath(asked, path) == NULL) {
-            send_err(cfd, errno);
-            break;
-        }
-        if (strncmp(path, "/dev/dri/", 9) != 0 && strncmp(path, "/dev/input/event", 16) != 0) {
-            send_err(cfd, ENOENT);
-            break;
-        }
-        int is_drm = (strstr(path, "/dri/card") != NULL);
+        if (!realpath(asked, path)) { send_err(cfd, errno); break; }
+        if (strncmp(path, "/dev/dri/", 9) && strncmp(path, "/dev/input/event", 16)) { send_err(cfd, ENOENT); break; }
+        int is_drm = strstr(path, "/dri/card") != NULL;
         if (is_drm && !seat_drm_allowed(path)) {
             say("seat: skipping %s (display_card=%s)", path, seat_display_card);
             send_err(cfd, EACCES);
@@ -326,85 +277,52 @@ static void handle_client_msg(int cfd)
         }
         int dev_fd = open(path, O_RDWR | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC);
         struct stat st;
-        if (dev_fd >= 0 && (fstat(dev_fd, &st) < 0 || !S_ISCHR(st.st_mode))) {
+        if (dev_fd >= 0 && (fstat(dev_fd, &st) < 0 || !S_ISCHR(st.st_mode))) { close(dev_fd); dev_fd = -1; errno = ENOENT; }
+        if (dev_fd < 0) { send_err(cfd, errno); break; }
+        if (is_drm && active_seat && ioctl(dev_fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
+            int error = errno;
             close(dev_fd);
-            dev_fd = -1;
-            errno = ENOENT;
+            send_err(cfd, error);
+            break;
         }
-        if (dev_fd < 0) {
-            send_err(cfd, errno);
-        } else {
-            if (is_drm && active_seat && ioctl(dev_fd, DRM_IOCTL_SET_MASTER, 0) < 0) {
-                int error = errno;
-                close(dev_fd);
-                send_err(cfd, error);
-                break;
-            }
-            int id = next_dev_id++;
-            if (ndevs < 64) {
-                devs[ndevs].id = id;
-                devs[ndevs].fd = dev_fd;
-                snprintf(devs[ndevs].path, sizeof devs[ndevs].path, "%.127s", path);
-                devs[ndevs].is_drm = is_drm;
-                ndevs++;
-            }
-            struct proto_server_device_opened resp = { .device_id = id };
-            send_fd(cfd, SERVER_DEVICE_OPENED, &resp, sizeof resp, dev_fd);
-        }
+        int id = next_dev_id++;
+        devs[ndevs] = (struct seat_dev){ .id = id, .fd = dev_fd, .is_drm = is_drm };
+        snprintf(devs[ndevs++].path, sizeof devs[0].path, "%.127s", path);
+        struct proto_server_device_opened resp = { .device_id = id };
+        send_fd(cfd, SERVER_DEVICE_OPENED, &resp, sizeof resp, dev_fd);
         break;
     }
     case CLIENT_CLOSE_DEVICE: {
         int id;
-        if (hdr.size != sizeof id) {
-            send_err(cfd, EINVAL);
-            break;
-        }
+        if (hdr.size != sizeof id) { send_err(cfd, EINVAL); break; }
         memcpy(&id, payload, sizeof id);
         for (int i = 0; i < ndevs; i++) {
             if (devs[i].id == id) {
-                if (devs[i].is_drm) {
-                    ioctl(devs[i].fd, DRM_IOCTL_DROP_MASTER, 0);
-                }
+                if (devs[i].is_drm) ioctl(devs[i].fd, DRM_IOCTL_DROP_MASTER, 0);
                 close(devs[i].fd);
                 devs[i] = devs[--ndevs];
                 break;
             }
         }
-        send_msg(cfd, SERVER_DEVICE_CLOSED, NULL, 0);
+        send_fd(cfd, SERVER_DEVICE_CLOSED, NULL, 0, -1);
         break;
     }
-    case CLIENT_DISABLE_SEAT: {
-        disable_ack_received = 1;
-        send_msg(cfd, SERVER_SEAT_DISABLED, NULL, 0);
-        break;
-    }
-    case CLIENT_PING: {
-        send_msg(cfd, SERVER_PONG, NULL, 0);
-        break;
-    }
-    case CLIENT_CLOSE_SEAT: {
-        send_msg(cfd, SERVER_SEAT_CLOSED, NULL, 0);
-        break;
-    }
-    default:
-        send_err(cfd, EINVAL);
-        break;
+    case CLIENT_DISABLE_SEAT: disable_ack_received = 1; send_fd(cfd, SERVER_SEAT_DISABLED, NULL, 0, -1); break;
+    case CLIENT_PING: send_fd(cfd, SERVER_PONG, NULL, 0, -1); break;
+    case CLIENT_CLOSE_SEAT: send_fd(cfd, SERVER_SEAT_CLOSED, NULL, 0, -1); break;
+    default: send_err(cfd, EINVAL); break;
     }
 }
 
-/* A host client, given the display and its private seat link, if any. */
 static pid_t start_client(const char *path, int fd, const char *env)
 {
-    if (access(path, X_OK) != 0) {
-        say("seat: %s is not installed", path);
-        return -1;
-    }
+    if (access(path, X_OK) != 0) { say("seat: %s is not installed", path); return -1; }
     pid_t pid = fork();
     if (pid == 0) {
         setenv("WAYLAND_DISPLAY", "wayland-0", 1);
         if (fd >= 0) {
             char number[16];
-            fcntl(fd, F_SETFD, 0); /* kept across exec */
+            fcntl(fd, F_SETFD, 0);
             snprintf(number, sizeof number, "%d", fd);
             setenv(env, number, 1);
         }
@@ -698,7 +616,6 @@ static void gestures(int on)
 {
     if (gestures_stopping > 0) {
         if (waitpid(gestures_stopping, NULL, WNOHANG) == 0) {
-            /* No new reader while the previous group is still ending. */
             if (on) say("seat: the previous gestures helper is still ending");
             return;
         }
@@ -708,31 +625,17 @@ static void gestures(int on)
         if (!stop_group(gestures_pid)) gestures_stopping = gestures_pid;
         gestures_pid = -1;
     }
-    if (!on || gestures_stopping > 0 || access(GESTURES, X_OK) != 0) {
-        return;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        setsid();
-        setenv("WAYLAND_DISPLAY", "wayland-0", 1);
-        execl(GESTURES, GESTURES, (char *)NULL);
-        _exit(127);
-    }
-    gestures_pid = pid;
+    if (!on || gestures_stopping > 0 || access(GESTURES, X_OK) != 0) return;
+    char *const argv[] = { GESTURES, NULL };
+    struct base_child_setup s = { .fd = { -1, -1, -1 }, .flags = BASE_CHILD_SESSION,
+                                  .env_name = "WAYLAND_DISPLAY", .env_value = "wayland-0" };
+    gestures_pid = base_child_spawn(GESTURES, argv, &s);
 }
 
-/* labwc's Xwayland: its xinitrc (link/labwc-xinitrc) writes the display the
- * containers get, empty when X11 is unavailable. display-ready waits for it
- * (when Xwayland is installed) up to X11_WAIT seconds, so that the first
- * program started on it finds X11 there; Wayland comes without it. */
 #define X11_RECORD "/run/user/0/locachy-x11-display"
 #define XWAYLAND "/usr/bin/Xwayland"
 #define X11_WAIT 10
 
-/* The wallpaper, rc.conf's wallpaper (settings, or w in files): swaybg
- * with it, once wayland-0 is there, and started again when it has changed or
- * swaybg has exited. It is changed while the shared display is frozen, so it
- * is looked at when the seat comes back. */
 static pid_t bg_pid = -1;
 static char bg_path[512];
 
@@ -746,28 +649,14 @@ static void wallpaper(void)
             WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
         bg_pid = -1;
     }
-    if (bg_pid > 0 && strcmp(path, bg_path) == 0) {
-        return;
-    }
-    if (bg_pid > 0) {
-        kill(bg_pid, SIGTERM);
-        waitpid(bg_pid, NULL, 0);
-        bg_pid = -1;
-    }
+    if (bg_pid > 0 && strcmp(path, bg_path) == 0) return;
+    if (bg_pid > 0) { kill(bg_pid, SIGTERM); waitpid(bg_pid, NULL, 0); bg_pid = -1; }
     memcpy(bg_path, path, sizeof bg_path);
-    if (!path[0]) {
-        return;
-    }
-    if (access(path, R_OK) != 0) {
-        say("seat: wallpaper %s: %m", path);
-        return;
-    }
-    bg_pid = fork();
-    if (bg_pid == 0) {
-        setenv("WAYLAND_DISPLAY", "wayland-0", 1);
-        execl("/usr/bin/swaybg", "swaybg", "-m", "fill", "-i", path, (char *)NULL);
-        _exit(127);
-    }
+    if (!path[0]) return;
+    if (access(path, R_OK) != 0) { say("seat: wallpaper %s: %m", path); return; }
+    char *const argv[] = { "swaybg", "-m", "fill", "-i", path, NULL };
+    struct base_child_setup s = { .fd = { -1, -1, -1 }, .env_name = "WAYLAND_DISPLAY", .env_value = "wayland-0" };
+    bg_pid = base_child_spawn("/usr/bin/swaybg", argv, &s);
     say("seat: wallpaper %s", path);
 }
 
@@ -776,37 +665,16 @@ static void wallpaper(void)
  * From labwc-control's touchpad swipes, SIGRTMIN the next task, SIGRTMIN + 1
  * the previous. Passed on to process 1. */
 static volatile sig_atomic_t want_home, want_lock, want_switch;
-/* The signals wake the loop through a pipe (poll waits without a timeout:
- * a signal between its flag's check and poll would otherwise wait until
- * the next event). */
 static int wake_pipe[2] = { -1, -1 };
 
-static void wake(void)
+static void on_seat_signal(int sig)
 {
+    if (sig == SIGUSR1) want_home = 1;
+    else if (sig == SIGUSR2) want_lock = 1;
+    else want_switch = sig == SIGRTMIN ? 1 : -1;
     int saved = errno;
-    if (wake_pipe[1] >= 0 && write(wake_pipe[1], "", 1) < 0) {
-    }
+    if (wake_pipe[1] >= 0 && write(wake_pipe[1], "", 1) < 0) {}
     errno = saved;
-}
-
-static void on_sigswitch(int sig)
-{
-    want_switch = sig == SIGRTMIN ? 1 : -1;
-    wake();
-}
-
-static void on_sigusr1(int sig)
-{
-    (void)sig;
-    want_home = 1;
-    wake();
-}
-
-static void on_sigusr2(int sig)
-{
-    (void)sig;
-    want_lock = 1;
-    wake();
 }
 
 /* The path check that authorizes launch remains in process 1. A live display
@@ -1038,26 +906,24 @@ int main(int argc, char **argv)
     if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
         say("seat: no wake pipe: %s", strerror(errno));
     }
-    signal(SIGUSR1, on_sigusr1);
-    signal(SIGUSR2, on_sigusr2);
-    signal(SIGRTMIN, on_sigswitch);
-    signal(SIGRTMIN + 1, on_sigswitch);
+    signal(SIGUSR1, on_seat_signal);
+    signal(SIGUSR2, on_seat_signal);
+    signal(SIGRTMIN, on_seat_signal);
+    signal(SIGRTMIN + 1, on_seat_signal);
 
     int ctl = control_fd();
-    if (ctl >= 0) {
-        while (ctl >= 0) {
-            char msg[CONTROL_MAX];
-            int fds[CONTROL_MAX_FDS], nfds = 0;
-            int len = control_recv(ctl, msg, sizeof msg, fds, &nfds);
-            if (len <= 0) {
-                for (int i = 0; i < nfds; i++) close(fds[i]);
-                return 1;
-            }
-            seat_control_message(ctl, msg, len, fds, nfds, 0);
-            if (strcmp(msg, "take") == 0) {
-                if (request_master(ctl) < 0) return 1;
-                break;
-            }
+    while (ctl >= 0) {
+        char msg[CONTROL_MAX];
+        int fds[CONTROL_MAX_FDS], nfds = 0;
+        int len = control_recv(ctl, msg, sizeof msg, fds, &nfds);
+        if (len <= 0) {
+            for (int i = 0; i < nfds; i++) close(fds[i]);
+            return 1;
+        }
+        seat_control_message(ctl, msg, len, fds, nfds, 0);
+        if (strcmp(msg, "take") == 0) {
+            if (request_master(ctl) < 0) return 1;
+            break;
         }
     }
 
@@ -1077,83 +943,42 @@ int main(int argc, char **argv)
     } else if (is_labwc && !getenv("WLR_DRM_DEVICES") && !getenv("WLR_RENDER_DRM_DEVICE") && !getenv("WLR_BACKENDS")) {
         struct screen_hybrid_route route;
         if (screen_hybrid_route(&route)) {
-            /* wlroots 0.20: first usable backend becomes primary and its
-             * device is the renderer default. Keep both KMS devices, never
-             * filter the seat and never force an independent render node. */
             snprintf(selected_drm, sizeof selected_drm, "%s:%s", route.panel_card, route.offload_card);
             hybrid = 1;
             say("seat: hybrid DRM order %s", selected_drm);
         }
     }
 
-    /* In the runtime directory process 1 made (XDG_RUNTIME_DIR). */
     const char *sock_path = "/run/user/0/seatd.sock";
-    unlink(sock_path);
-
-    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int lfd = base_unix_listen(sock_path, SOCK_STREAM | SOCK_NONBLOCK, 0600);
     if (lfd < 0) {
-        say("seat: cannot create %s socket: %s", sock_path, strerror(errno));
-        return 1;
-    }
-    struct sockaddr_un un = { .sun_family = AF_UNIX };
-    snprintf(un.sun_path, sizeof un.sun_path, "%s", sock_path);
-    if (bind(lfd, (struct sockaddr *)&un, sizeof un) < 0) {
-        say("seat: cannot bind %s: %s", sock_path, strerror(errno));
-        close(lfd);
-        return 1;
-    }
-    if (chmod(sock_path, 0600) < 0) {
-        say("seat: cannot chmod %s: %s", sock_path, strerror(errno));
-        unlink(sock_path);
-        close(lfd);
-        return 1;
-    }
-    if (listen(lfd, 1) < 0) {
         say("seat: cannot listen on %s: %s", sock_path, strerror(errno));
-        unlink(sock_path);
-        close(lfd);
         return 1;
     }
 
-    if (is_labwc) {
-        /* Left over when the last session was killed: never offer them. */
-        unlink("/run/user/0/locachy-0");
-        unlink("/run/user/0/locachy-control.sock");
-        unlink("/run/user/0/locachy-bar.sock");
-        unlink(X11_RECORD);
-    }
+    static const char *const labwc_files[] = {
+        "/run/user/0/locachy-0", "/run/user/0/locachy-control.sock", "/run/user/0/locachy-bar.sock",
+        X11_RECORD, "/run/user/0/wayland-0", "/run/user/0/wayland-0.lock",
+    };
+    if (is_labwc) for (size_t i = 0; i < 4; i++) unlink(labwc_files[i]);
 
     pid_t comp_pid = start_compositor(argv + 1, sock_path, selected_drm);
     if (comp_pid < 0) {
         say("seat: cannot start %s: %m", argv[1]);
-        close(lfd);
-        unlink(sock_path);
+        close(lfd); unlink(sock_path);
         return 1;
     }
 
-    int display_ready_sent = 0, clients_started = 0;
+    int display_ready_sent = 0, clients_started = 0, cfd = -1;
     double display_started = uptime();
     pid_t bar_pid = -1, control_pid = -1;
-    window_requests = -1; /* private link to labwc-control */
-    if (is_labwc && !hybrid) {
-        start_labwc_clients(ctl, &bar_pid, &control_pid);
-        clients_started = 1;
-    }
+    window_requests = -1;
+    if (is_labwc && !hybrid) { start_labwc_clients(ctl, &bar_pid, &control_pid); clients_started = 1; }
 
-    int cfd = -1;
     say("seat: started %s (pid %d), seatd socket %s", argv[1], (int)comp_pid, sock_path);
-    /* The compositor's end wakes the loop (pidfd_open(2): readable once it
-     * has exited); so do the files display-ready waits for, appearing in
-     * the runtime directory (inotify(7)), until it is sent. */
     int comp_fd = compositor_pidfd(comp_pid);
-    int ready_fd = -1;
-    if (is_labwc) {
-        ready_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (ready_fd >= 0 && inotify_add_watch(ready_fd, "/run/user/0", IN_CREATE | IN_MOVED_TO) < 0) {
-            close(ready_fd);
-            ready_fd = -1;
-        }
-    }
+    const struct base_watch_spec ready_spec = { "/run/user/0", IN_CREATE | IN_MOVED_TO };
+    int ready_fd = is_labwc ? base_inotify_open(&ready_spec, 1, NULL) : -1;
 
     for (;;) {
         if (is_labwc && !clients_started && access("/run/user/0/wayland-0", F_OK) == 0) {
@@ -1182,52 +1007,20 @@ int main(int argc, char **argv)
             kill(comp_pid, SIGTERM);
             break;
         }
-        if (want_home || want_lock) {
-            bar_reports(ctl); /* the locks the bar sent before it asked */
-        }
-        if (want_home) {
-            want_home = 0;
-            if (ctl >= 0) {
-                control_send(ctl, "home", 4, NULL, 0);
-            }
-        }
-        if (want_lock) {
-            want_lock = 0;
-            if (ctl >= 0) {
-                control_send(ctl, "lock", 4, NULL, 0);
-            }
-        }
+        if (want_home || want_lock) bar_reports(ctl);
+        if (want_home) { want_home = 0; if (ctl >= 0) control_send(ctl, "home", 4, NULL, 0); }
+        if (want_lock) { want_lock = 0; if (ctl >= 0) control_send(ctl, "lock", 4, NULL, 0); }
         if (want_switch) {
             static const char *const next[] = { "switch", "next", NULL }, *const prev[] = { "switch", "prev", NULL };
             int forward = want_switch > 0;
             want_switch = 0;
-            if (ctl >= 0) {
-                control_send_fields(ctl, forward ? next : prev);
-            }
+            if (ctl >= 0) control_send_fields(ctl, forward ? next : prev);
         }
-        struct pollfd p[9];
-        int n = 0;
-        int lfd_i = n; p[n++] = (struct pollfd){ .fd = lfd, .events = POLLIN };
-        int cfd_i = -1;
-        if (cfd >= 0) {
-            cfd_i = n;
-            p[n++] = (struct pollfd){ .fd = cfd, .events = POLLIN };
-        }
-        int ctl_i = -1;
-        if (ctl >= 0) {
-            ctl_i = n;
-            p[n++] = (struct pollfd){ .fd = ctl, .events = POLLIN };
-        }
-        p[n++] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN }; /* -1: ignored */
-        p[n++] = (struct pollfd){ .fd = comp_fd, .events = POLLIN };
-        p[n++] = (struct pollfd){ .fd = ready_fd, .events = POLLIN };
-        int requests_i = n;
-        p[n++] = (struct pollfd){ .fd = window_requests, .events = POLLIN }; /* -1: ignored */
-        int reports_i = n;
-        p[n++] = (struct pollfd){ .fd = bar_keys, .events = POLLIN }; /* -1: ignored */
-        /* Waiting for display-ready: until X11_WAIT (the files can come
-         * before it) or the startup's end; else no timeout. Without a
-         * pidfd or an inotify watch, once a second as a fallback. */
+        enum { P_LFD, P_CFD, P_CTL, P_WAKE, P_COMP, P_READY, P_REQ, P_REP, P_COUNT };
+        struct pollfd p[P_COUNT] = {
+            { lfd, POLLIN, 0 }, { cfd, POLLIN, 0 }, { ctl, POLLIN, 0 }, { wake_pipe[0], POLLIN, 0 },
+            { comp_fd, POLLIN, 0 }, { ready_fd, POLLIN, 0 }, { window_requests, POLLIN, 0 }, { bar_keys, POLLIN, 0 },
+        };
         int timeout = -1;
         if (is_labwc && !display_ready_sent) {
             double elapsed = uptime() - display_started;
@@ -1237,34 +1030,25 @@ int main(int argc, char **argv)
         }
         if (comp_fd < 0 && (timeout < 0 || timeout > 1000)) timeout = 1000;
 
-        int r = poll(p, (nfds_t)n, timeout);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
+        int r = poll(p, P_COUNT, timeout);
+        if (r < 0) { if (errno == EINTR) continue; break; }
         char drain[256];
-        while (wake_pipe[0] >= 0 && read(wake_pipe[0], drain, sizeof drain) > 0) {
-        }
-        while (ready_fd >= 0 && read(ready_fd, drain, sizeof drain) > 0) {
-        }
-        /* Let any queued control message (in particular hide or release)
-         * invalidate the generation before processing the bar's actions. */
-        if ((ctl_i < 0 || !(p[ctl_i].revents & (POLLIN | POLLHUP))) &&
-            (p[reports_i].revents & (POLLIN | POLLHUP | POLLERR))) {
+        while (wake_pipe[0] >= 0 && read(wake_pipe[0], drain, sizeof drain) > 0) {}
+        while (ready_fd >= 0 && read(ready_fd, drain, sizeof drain) > 0) {}
+        if (!(p[P_CTL].revents & (POLLIN | POLLHUP)) && (p[P_REP].revents & (POLLIN | POLLHUP | POLLERR)))
             bar_reports(ctl);
-        }
-        if (p[requests_i].revents & (POLLIN | POLLHUP | POLLERR)) {
-            if (window_forward(window_requests, ctl) < 0 || !(p[requests_i].revents & POLLIN)) {
+        if (p[P_REQ].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (window_forward(window_requests, ctl) < 0 || !(p[P_REQ].revents & POLLIN)) {
                 if (idle_blanked) {
                     idle_blanked = 0;
                     if (ctl >= 0) control_send_fields(ctl, (const char *const[]){ "idle-power-lost", NULL });
                 }
-                close(window_requests); /* labwc-control has ended */
+                close(window_requests);
                 window_requests = -1;
             }
         }
 
-        if (ctl_i >= 0 && (p[ctl_i].revents & (POLLIN | POLLHUP))) {
+        if (p[P_CTL].revents & (POLLIN | POLLHUP)) {
             char msg[CONTROL_MAX];
             int fds[CONTROL_MAX_FDS], nfds = 0;
             int len = control_recv(ctl, msg, sizeof msg, fds, &nfds);
@@ -1279,51 +1063,39 @@ int main(int argc, char **argv)
                     kill(comp_pid, SIGTERM);
                     break;
                 }
-                if (cfd >= 0) {
-                    send_msg(cfd, SERVER_ENABLE_SEAT, NULL, 0);
-                }
+                if (cfd >= 0) send_fd(cfd, SERVER_ENABLE_SEAT, NULL, 0, -1);
                 if (is_labwc) seat_notify(window_requests, "seat-take");
-                if (bar_pid > 0) {
-                    kill(bar_pid, SIGUSR1);
-                }
+                if (bar_pid > 0) kill(bar_pid, SIGUSR1);
                 seat_activate(ctl);
-                if (is_labwc) {
-                    wallpaper();
-                    gestures(display_ready_sent);
-                }
+                if (is_labwc) { wallpaper(); gestures(display_ready_sent); }
             } else if (strcmp(msg, "release") == 0) {
                 double release_started = uptime();
                 seat_release(ctl);
                 gestures(0);
                 double gestures_stopped = uptime();
-                bar_reports(ctl); /* what the bar sent before the release */
+                bar_reports(ctl);
                 if (bar_pid > 0) {
                     bar_locks_seen = 0;
                     kill(bar_pid, SIGUSR2);
-                    /* Its answer to the release is its locks: read as they come,
-                     * at most 15 ms, and not after an unconditional delay. */
                     double answer_until = uptime() + 0.015;
                     while (bar_keys >= 0 && !bar_locks_seen) {
                         double left = answer_until - uptime();
-                        if (left <= 0) break;
                         struct pollfd bar_answer = { .fd = bar_keys, .events = POLLIN };
-                        if (poll(&bar_answer, 1, (int)(left * 1000) + 1) <= 0) break;
+                        if (left <= 0 || poll(&bar_answer, 1, (int)(left * 1000) + 1) <= 0) break;
                         bar_reports(ctl);
                     }
                 }
-                bar_reports(ctl); /* its last locks, before "released" */
-                keyboards_lent(ctl, NULL, 0); /* process 1 revokes them after "released" */
+                bar_reports(ctl);
+                keyboards_lent(ctl, NULL, 0);
                 if (is_labwc) seat_notify(window_requests, "seat-release");
                 disable_ack_received = 0;
                 revoke_input_devices();
                 if (cfd >= 0) {
-                    send_msg(cfd, SERVER_DISABLE_SEAT, NULL, 0);
+                    send_fd(cfd, SERVER_DISABLE_SEAT, NULL, 0, -1);
                     double deadline = uptime() + 0.25;
                     while (!disable_ack_received && uptime() < deadline) {
                         struct pollfd cp = { .fd = cfd, .events = POLLIN };
-                        if (poll(&cp, 1, 10) > 0 && (cp.revents & POLLIN)) {
-                            handle_client_msg(cfd);
-                        }
+                        if (poll(&cp, 1, 10) > 0 && (cp.revents & POLLIN)) handle_client_msg(cfd);
                     }
                     if (!disable_ack_received) {
                         say("seat: compositor did not disable its devices; ending it before handover");
@@ -1346,26 +1118,14 @@ int main(int argc, char **argv)
             }
         }
 
-        if (p[lfd_i].revents & POLLIN) {
-            /* The compositor's connection; another while it lasts is not
-             * given the seat (seatd keeps one client active, never two). */
+        if (p[P_LFD].revents & POLLIN) {
             int new_cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-            if (new_cfd >= 0 && cfd >= 0) {
-                say("seat: a second seat client refused");
-                close(new_cfd);
-            } else if (new_cfd >= 0) {
-                cfd = new_cfd;
-            }
+            if (new_cfd >= 0 && cfd >= 0) { say("seat: a second seat client refused"); close(new_cfd); }
+            else if (new_cfd >= 0) cfd = new_cfd;
         }
-
-        if (cfd_i >= 0 && (p[cfd_i].revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (p[cfd_i].revents & POLLIN) {
-                handle_client_msg(cfd);
-            }
-            if (p[cfd_i].revents & (POLLHUP | POLLERR)) {
-                close(cfd);
-                cfd = -1;
-            }
+        if (p[P_CFD].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (p[P_CFD].revents & POLLIN) handle_client_msg(cfd);
+            if (p[P_CFD].revents & (POLLHUP | POLLERR)) { close(cfd); cfd = -1; }
         }
 
         int st = 0;
@@ -1373,17 +1133,12 @@ int main(int argc, char **argv)
         if (died > 0) {
             st = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
             say("seat: %s (pid %d) exited with status %d", argv[1], (int)died, st);
-            /* Backend/renderer/allocator creation can fail even with valid
-             * device paths. Retry once with discovery before publishing the
-             * display or giving any clients a connection to the first one. */
             if (hybrid && st != 0 && !clients_started && active_seat) {
                 hybrid = 0;
-                if (cfd >= 0) close(cfd);
-                cfd = -1;
+                if (cfd >= 0) { close(cfd); cfd = -1; }
                 for (int i = 0; i < ndevs; i++) close(devs[i].fd);
                 ndevs = 0;
-                if (comp_fd >= 0) close(comp_fd);
-                comp_fd = -1;
+                if (comp_fd >= 0) { close(comp_fd); comp_fd = -1; }
                 unlink("/run/user/0/wayland-0");
                 unlink("/run/user/0/wayland-0.lock");
                 say("seat: hybrid startup failed; retrying with wlroots discovery");
@@ -1399,35 +1154,21 @@ int main(int argc, char **argv)
         }
     }
 
-    if (bar_pid > 0) {
-        kill(bar_pid, SIGTERM);
-    }
-    if (control_pid > 0) {
-        kill(control_pid, SIGTERM);
-    }
-    if (bg_pid > 0) {
-        kill(bg_pid, SIGTERM);
-    }
+    if (bar_pid > 0) kill(bar_pid, SIGTERM);
+    if (control_pid > 0) kill(control_pid, SIGTERM);
+    if (bg_pid > 0) kill(bg_pid, SIGTERM);
     gestures(0);
     if (is_labwc) {
         if (idle_blanked && ctl >= 0) {
             idle_blanked = 0;
             control_send_fields(ctl, (const char *const[]){ "idle-power-lost", NULL });
         }
-        unlink("/run/user/0/wayland-0");
-        unlink("/run/user/0/wayland-0.lock");
-        unlink("/run/user/0/locachy-0");
-        unlink("/run/user/0/locachy-control.sock");
-        unlink("/run/user/0/locachy-bar.sock");
-        unlink(X11_RECORD);
+        for (size_t i = 0; i < sizeof labwc_files / sizeof *labwc_files; i++) unlink(labwc_files[i]);
     }
     drop_all_devices();
     if (cfd >= 0) close(cfd);
     if (window_requests >= 0) close(window_requests);
-    close(lfd);
-    unlink(sock_path);
-    for (int i = 0; i < ndevs; i++) {
-        close(devs[i].fd);
-    }
+    close(lfd); unlink(sock_path);
+    for (int i = 0; i < ndevs; i++) close(devs[i].fd);
     return 0;
 }

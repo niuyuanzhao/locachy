@@ -95,8 +95,7 @@ def ram_input(passphrase):
 def find_luks_targets():
     targets = []
     for label in ("locachy-crypt", "locachy-swap-crypt"):
-        p = subprocess.run(["blkid", "-t", f"LABEL={label}", "-o", "device"],
-                           capture_output=True, text=True)
+        p = subprocess.run(["blkid", "-t", f"LABEL={label}", "-o", "device"], capture_output=True, text=True)
         for line in p.stdout.splitlines():
             dev = line.strip()
             if dev and dev not in targets:
@@ -105,15 +104,11 @@ def find_luks_targets():
 
 
 def tpm_info():
-    """(major version, /dev node) of the first TPM sysfs lists by
-    tpm_version_major; the TPM 1.2 token records the node's name
-    (tpm_device), so that unsealing opens the TPM that sealed."""
+    """(major version, /dev node) of the first TPM sysfs lists by tpm_version_major."""
     for base in sorted(Path("/sys/class/tpm").glob("tpm*")):
-        vmaj = base / "tpm_version_major"
-        if vmaj.is_file():
-            v = vmaj.read_text().strip()
-            if v in ("1", "2"):
-                return int(v), "/dev/" + base.name
+        v = lsys.read_text_or(base / "tpm_version_major")
+        if v in ("1", "2"):
+            return int(v), "/dev/" + base.name
     return 0, ""
 
 
@@ -123,29 +118,16 @@ def tpm12_sysfs_flags(dev="tpm0"):
 
     def rd(attr, default=0):
         for base in roots:
-            p = base / attr
-            if p.is_file():
+            raw = lsys.read_text_or(base / attr)
+            if raw:
                 try:
-                    return int(p.read_text().strip())
-                except (OSError, ValueError):
+                    return int(raw)
+                except ValueError:
                     pass
         return default
 
     # Fail closed if enabled/active/temp_deactivated attributes cannot be read.
-    enabled = bool(rd("enabled", 0))
-    active = bool(rd("active", 0)) and not bool(rd("temp_deactivated", 1))
-    return enabled, active, bool(rd("owned", 0))
-
-
-def secure_boot():
-    """Whether the firmware enforces Secure Boot (its SecureBoot variable: 4
-    bytes of attributes, then 1 or 0); None without EFI variables."""
-    p = Path("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
-    try:
-        data = p.read_bytes()
-    except OSError:
-        return None
-    return len(data) >= 5 and data[4] == 1
+    return bool(rd("enabled", 0)), bool(rd("active", 0)) and not bool(rd("temp_deactivated", 1)), bool(rd("owned", 0))
 
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
@@ -169,6 +151,15 @@ def efi_variable(name, guid):
     except OSError:
         return None
     return data[4:]
+
+
+def secure_boot():
+    """Whether the firmware enforces Secure Boot; None without EFI variables."""
+    try:
+        data = Path(f"/sys/firmware/efi/efivars/SecureBoot-{EFI_GLOBAL}").read_bytes()
+    except OSError:
+        return None
+    return len(data) >= 5 and data[4] == 1
 
 
 def setup_mode():
@@ -196,46 +187,34 @@ def own_certificate():
     """sbctl's db certificate, DER; None without one."""
     try:
         text = SB_DB_CERT.read_text()
-    except OSError:
-        return None
-    body = text.split("-----BEGIN CERTIFICATE-----", 1)[-1].split("-----END CERTIFICATE-----", 1)[0]
-    try:
+        body = text.split("-----BEGIN CERTIFICATE-----", 1)[-1].split("-----END CERTIFICATE-----", 1)[0]
         return base64.b64decode("".join(body.split()))
-    except ValueError:
+    except (OSError, ValueError):
         return None
 
 
 def secure_boot_own():
-    """Secure Boot on, out of setup mode, with this machine's db key in db:
-    only what this machine signed (and what another db key the firmware
-    keeps signed: Microsoft's, when enrolled with them) starts, and PCR 7
-    tells which key let the boot image start."""
+    """Secure Boot on, out of setup mode, with this machine's db key in db."""
     cert = own_certificate()
     return bool(secure_boot()) and not setup_mode() and cert is not None and cert in db_certificates()
 
 
 def luks_meta(dev):
-    p = subprocess.run(["cryptsetup", "luksDump", "--dump-json-metadata", dev],
-                       capture_output=True, text=True)
+    p = subprocess.run(["cryptsetup", "luksDump", "--dump-json-metadata", dev], capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(f"cannot read LUKS metadata from {dev}")
     try:
         metadata = json.loads(p.stdout)
     except ValueError as error:
         raise RuntimeError(f"invalid LUKS metadata from {dev}") from error
-    if (not isinstance(metadata, dict) or not isinstance(metadata.get("keyslots"), dict) or
-            not isinstance(metadata.get("tokens"), dict)):
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("keyslots"), dict) or not isinstance(metadata.get("tokens"), dict):
         raise RuntimeError(f"incomplete LUKS metadata from {dev}")
     return metadata
 
 
 def device_tpm_tokens(dev):
-    meta = luks_meta(dev)
-    out = []
-    for tid, tok in sorted((meta.get("tokens") or {}).items(), key=lambda kv: int(kv[0])):
-        if isinstance(tok, dict) and tok.get("type") in ("systemd-tpm2", "locachy-tpm12"):
-            out.append((int(tid), tok))
-    return out
+    return [(int(tid), tok) for tid, tok in sorted((luks_meta(dev).get("tokens") or {}).items(), key=lambda kv: int(kv[0]))
+            if isinstance(tok, dict) and tok.get("type") in ("systemd-tpm2", "locachy-tpm12")]
 
 
 # --- TCG TPM 1.2 wire protocol ---
@@ -252,9 +231,18 @@ def tpm12_tx(tfd, pkt):
     return rc, resp[10:sz]
 
 
+def _tpm12_cmd(tfd, tag, ordinal, body=b"", *, auth=None):
+    if auth is not None:
+        ah, key, in_params, neven = auth
+        nodd = secrets.token_bytes(20)
+        mac = hmac.new(key, hashlib.sha1(struct.pack(">I", ordinal) + in_params).digest() + neven + nodd + b"\x00",
+                       hashlib.sha1).digest()
+        body = body + struct.pack(">I", ah) + nodd + b"\x00" + mac
+    return tpm12_tx(tfd, struct.pack(">HII", tag, 10 + len(body), ordinal) + body)
+
+
 def mgf1_sha1(seed, length):
-    out = bytearray()
-    c = 0
+    out, c = bytearray(), 0
     while len(out) < length:
         out.extend(hashlib.sha1(seed + struct.pack(">I", c)).digest())
         c += 1
@@ -262,20 +250,17 @@ def mgf1_sha1(seed, length):
 
 
 def rsa_oaep_sha1(modulus, exponent, msg, label=b"TCPA"):
-    k = len(modulus)
-    h = 20
-    lh = hashlib.sha1(label).digest()
-    db = lh + b"\x00" * (k - len(msg) - 2 * h - 2) + b"\x01" + msg
+    k, h = len(modulus), 20
+    db = hashlib.sha1(label).digest() + b"\x00" * (k - len(msg) - 2 * h - 2) + b"\x01" + msg
     seed = secrets.token_bytes(h)
     mdb = bytes(a ^ b for a, b in zip(db, mgf1_sha1(seed, len(db))))
     msd = bytes(a ^ b for a, b in zip(seed, mgf1_sha1(mdb, h)))
-    em = b"\x00" + msd + mdb
     e = int.from_bytes(exponent, "big") if exponent else 65537
-    return pow(int.from_bytes(em, "big"), e, int.from_bytes(modulus, "big")).to_bytes(k, "big")
+    return pow(int.from_bytes(b"\x00" + msd + mdb, "big"), e, int.from_bytes(modulus, "big")).to_bytes(k, "big")
 
 
 def tpm12_oiap(tfd):
-    rc, b = tpm12_tx(tfd, struct.pack(">HII", 0x00C1, 10, 0x0000000A))
+    rc, b = _tpm12_cmd(tfd, 0x00C1, 0x0A)
     if rc != 0:
         raise RuntimeError(f"TPM_OIAP failed (0x{rc:x})")
     return struct.unpack(">I", b[:4])[0], b[4:24]
@@ -283,59 +268,45 @@ def tpm12_oiap(tfd):
 
 def tpm12_osap(tfd, etype, evalue, secret):
     nodd = secrets.token_bytes(20)
-    pkt = struct.pack(">HIIHI", 0x00C1, 36, 0x0000000B, etype, evalue) + nodd
-    rc, b = tpm12_tx(tfd, pkt)
+    rc, b = _tpm12_cmd(tfd, 0x00C1, 0x0B, struct.pack(">HI", etype, evalue) + nodd)
     if rc != 0:
         raise RuntimeError(f"TPM_OSAP failed (0x{rc:x}; if TPM 1.2 was owned with a password in another OS, clear TPM in BIOS)")
-    ah = struct.unpack(">I", b[:4])[0]
-    neven, even_osap = b[4:24], b[24:44]
-    shared = hmac.new(secret, even_osap + nodd, hashlib.sha1).digest()
-    return ah, neven, shared
+    return struct.unpack(">I", b[:4])[0], b[4:24], hmac.new(secret, b[24:44] + nodd, hashlib.sha1).digest()
 
 
 def tpm12_startup_and_own(tfd, dev="tpm0"):
     # TPM_Startup(CLEAR); 0x26 = already started
-    rc, _ = tpm12_tx(tfd, struct.pack(">HIIH", 0x00C1, 12, 0x00000099, 0x0001))
+    rc, _ = _tpm12_cmd(tfd, 0x00C1, 0x99, struct.pack(">H", 0x0001))
     if rc == 0x07:
         raise RuntimeError("TPM 1.2 is disabled in BIOS (enable Security -> Security Chip)")
     if rc == 0x06:
         raise RuntimeError("TPM 1.2 is deactivated in BIOS (set Security Chip to Active)")
-
-    _, _, owned = tpm12_sysfs_flags(dev)
-    if owned:
+    if tpm12_sysfs_flags(dev)[2]:
         return
     # ReadPubek (0x7C); if 0x23 (no EK), CreateEndorsementKeyPair (0x78); if 0x22 (disabled), already owned!
-    rc, b = tpm12_tx(tfd, struct.pack(">HII", 0x00C1, 30, 0x0000007C) + secrets.token_bytes(20))
+    kp = struct.pack(">IHHIIII", 1, 3, 1, 12, 2048, 2, 0)
+    rc, b = _tpm12_cmd(tfd, 0x00C1, 0x7C, secrets.token_bytes(20))
     if rc == 0x22:
         return
     if rc == 0x23:
-        kp = struct.pack(">IHHI", 1, 3, 1, 12) + struct.pack(">III", 2048, 2, 0)
-        cb = secrets.token_bytes(20) + kp
-        rc2, _ = tpm12_tx(tfd, struct.pack(">HII", 0x00C1, 10 + len(cb), 0x00000078) + cb)
+        rc2, _ = _tpm12_cmd(tfd, 0x00C1, 0x78, secrets.token_bytes(20) + kp)
         if rc2 != 0:
             raise RuntimeError(f"TPM_CreateEndorsementKeyPair failed (0x{rc2:x})")
-        rc, b = tpm12_tx(tfd, struct.pack(">HII", 0x00C1, 30, 0x0000007C) + secrets.token_bytes(20))
+        rc, b = _tpm12_cmd(tfd, 0x00C1, 0x7C, secrets.token_bytes(20))
     if rc != 0:
         raise RuntimeError(f"TPM_ReadPubek failed (0x{rc:x})")
 
-    _, _, _, psz = struct.unpack(">IHHI", b[:12])
-    _, _, esz = struct.unpack(">III", b[12:24])
+    psz = struct.unpack(">IHHI", b[:12])[3]
+    esz = struct.unpack(">III", b[12:24])[2]
     exp = b[24:24 + esz] if esz else b""
     klen = struct.unpack(">I", b[12 + psz:16 + psz])[0]
     mod = b[16 + psz:16 + psz + klen]
-
     zero = b"\x00" * 20
-    eo = rsa_oaep_sha1(mod, exp, zero)
-    es = rsa_oaep_sha1(mod, exp, zero)
+    eo, es = rsa_oaep_sha1(mod, exp, zero), rsa_oaep_sha1(mod, exp, zero)
     ah, neven = tpm12_oiap(tfd)
-    kp = struct.pack(">IHHI", 1, 3, 1, 12) + struct.pack(">III", 2048, 2, 0)
     srk = b"\x01\x01\x00\x00" + struct.pack(">HIB", 0x0011, 0, 1) + kp + struct.pack(">III", 0, 0, 0)
     in_p = struct.pack(">HI", 5, len(eo)) + eo + struct.pack(">I", len(es)) + es + srk
-    nodd = secrets.token_bytes(20)
-    mac = hmac.new(zero, hashlib.sha1(struct.pack(">I", 0x0D) + in_p).digest() + neven + nodd + b"\x00",
-                   hashlib.sha1).digest()
-    tr = struct.pack(">I", ah) + nodd + b"\x00" + mac
-    rc, _ = tpm12_tx(tfd, struct.pack(">HII", 0x00C2, 10 + len(in_p) + len(tr), 0x0D) + in_p + tr)
+    rc, _ = _tpm12_cmd(tfd, 0x00C2, 0x0D, in_p, auth=(ah, zero, in_p, neven))
     if rc not in (0, 0x14):
         raise RuntimeError(f"TPM_TakeOwnership failed (0x{rc:x})")
 
@@ -345,36 +316,26 @@ def tpm12_seal_secret(dev_path, secret_bytes, pcr_list):
     tfd = os.open(dev_path, os.O_RDWR | os.O_CLOEXEC)
     try:
         tpm12_startup_and_own(tfd, dev_path)
-        rc, cap = tpm12_tx(tfd, struct.pack(">HIIII", 0x00C1, 22, 0x65, 5, 4) + struct.pack(">I", 0x101))
+        rc, cap = _tpm12_cmd(tfd, 0x00C1, 0x65, struct.pack(">III", 5, 4, 0x101))
         npcrs = struct.unpack(">II", cap[:8])[1] if (rc == 0 and len(cap) >= 8) else 24
         if pcr_list:
-            sel = bytearray(npcrs // 8)
-            vals = bytearray()
+            sel, vals = bytearray(npcrs // 8), bytearray()
             for idx in sorted(set(pcr_list)):
                 if idx < 0 or idx >= npcrs:
                     raise ValueError(f"PCR {idx} out of range")
                 sel[idx >> 3] |= 1 << (idx & 7)
-                rc, pv = tpm12_tx(tfd, struct.pack(">HIII", 0x00C1, 14, 0x15, idx))
+                rc, pv = _tpm12_cmd(tfd, 0x00C1, 0x15, struct.pack(">I", idx))
                 if rc != 0 or len(pv) < 20:
                     raise RuntimeError(f"TPM_PCRRead({idx}) failed (0x{rc:x})")
                 vals.extend(pv[:20])
             psel = struct.pack(">H", len(sel)) + bytes(sel)
-            comp = psel + struct.pack(">I", len(vals)) + bytes(vals)
-            pcr_info = psel + hashlib.sha1(comp).digest() + b"\x00" * 20
+            pcr_info = psel + hashlib.sha1(psel + struct.pack(">I", len(vals)) + bytes(vals)).digest() + zero
         else:
             pcr_info = b""
-
         ah, neven, shared = tpm12_osap(tfd, 0x0004, 0x40000000, zero)
-        nodd = secrets.token_bytes(20)
-        xor_key = hashlib.sha1(shared + neven).digest()
-        enc_auth = bytes(a ^ b for a, b in zip(zero, xor_key))
-        seal_in = (enc_auth + struct.pack(">I", len(pcr_info)) + pcr_info +
-                   struct.pack(">I", len(secret_bytes)) + secret_bytes)
-        mac = hmac.new(shared, hashlib.sha1(struct.pack(">I", 0x17) + seal_in).digest() + neven + nodd + b"\x00",
-                       hashlib.sha1).digest()
-        tr = struct.pack(">I", ah) + nodd + b"\x00" + mac
-        pkt = struct.pack(">HIII", 0x00C2, 14 + len(seal_in) + len(tr), 0x17, 0x40000000) + seal_in + tr
-        rc, body = tpm12_tx(tfd, pkt)
+        enc_auth = bytes(a ^ b for a, b in zip(zero, hashlib.sha1(shared + neven).digest()))
+        seal_in = enc_auth + struct.pack(">I", len(pcr_info)) + pcr_info + struct.pack(">I", len(secret_bytes)) + secret_bytes
+        rc, body = _tpm12_cmd(tfd, 0x00C2, 0x17, struct.pack(">I", 0x40000000) + seal_in, auth=(ah, shared, seal_in, neven))
         if rc != 0 or len(body) <= 41:
             raise RuntimeError(f"TPM_Seal failed (0x{rc:x})")
         return body[:-41]
@@ -384,14 +345,12 @@ def tpm12_seal_secret(dev_path, secret_bytes, pcr_list):
 
 def clear_device_tpm(dev):
     for tid, tok in device_tpm_tokens(dev):
-        # Keep the token's slot association until removal succeeds. Removing
-        # the token first loses the only record of a still-live sealed key.
+        # Keep the token's slot association until removal succeeds.
         slots = tok.get("keyslots", [])
         if not isinstance(slots, list) or any(not str(s).isdigit() for s in slots):
             raise RuntimeError(f"invalid TPM key slot association on {dev}")
         for slot in slots:
-            metadata = luks_meta(dev)
-            if str(slot) in metadata["keyslots"]:
+            if str(slot) in luks_meta(dev)["keyslots"]:
                 subprocess.run(["cryptsetup", "luksKillSlot", "--batch-mode", dev, str(slot)], check=True)
             if str(slot) in luks_meta(dev)["keyslots"]:
                 raise RuntimeError(f"TPM key slot {slot} remains on {dev}; token retained")
@@ -400,17 +359,15 @@ def clear_device_tpm(dev):
 
 
 def run_cryptenroll(dev, options, unlock, env_extra=None):
-    """systemd-cryptenroll OPTIONS DEV, a key slot already there opened with
-    unlock: ("passphrase", text), ("key-file", path), or ("tpm2",): the
-    disk's TPM 2.0 token, while the TPM still opens it. Its exit status."""
-    command = ["systemd-cryptenroll"] + options
+    """systemd-cryptenroll OPTIONS DEV, a key slot already there opened with unlock."""
+    command = ["systemd-cryptenroll", *options]
     env = {k: v for k, v in os.environ.items() if k not in ("PASSWORD", "NEWPASSWORD", "PIN", "NEWPIN")}
+    env.update(env_extra or {})
     if unlock[0] == "key-file":
         command.append(f"--unlock-key-file={unlock[1]}")
     elif unlock[0] == "tpm2":
         command.append("--unlock-tpm2-device=auto")
-    env.update(env_extra or {})
-    if unlock[0] == "passphrase":
+    elif unlock[0] == "passphrase":
         with ram_input(unlock[1]) as fd:
             return subprocess.run(command + [f"--unlock-key-file=/proc/self/fd/{fd}", dev],
                                   pass_fds=(fd,), env=env, text=True).returncode
@@ -418,17 +375,14 @@ def run_cryptenroll(dev, options, unlock, env_extra=None):
 
 
 def enroll_tpm2(dev, unlock, pcrs=None):
-    """A systemd-tpm2 token on dev in place of the TPM 2.0 ones it had (they
-    stay when this fails). pcrs None: PCR 7 and the signed PCR 11 policy
-    (this machine's PCR public key); else those PCRs alone, the PCR key left
-    out (systemd-cryptenroll would take /etc/systemd's by itself)."""
+    """Replace TPM 2.0 tokens on dev; pcrs None binds PCR 7 + signed PCR 11 policy."""
     if pcrs is None:
         if not PCR_PUBLIC.is_file():
             raise RuntimeError(f"no PCR key ({PCR_PUBLIC}): locachy-tpm secure-boot makes it")
         policy = ["--tpm2-pcrs=7", f"--tpm2-public-key={PCR_PUBLIC}", "--tpm2-public-key-pcrs=11"]
     else:
         policy = [f"--tpm2-pcrs={'+'.join(str(x) for x in pcrs) if pcrs else '0+7'}", "--tpm2-public-key="]
-    if run_cryptenroll(dev, ["--tpm2-device=auto"] + policy + ["--wipe-slot=tpm2"], unlock):
+    if run_cryptenroll(dev, ["--tpm2-device=auto", *policy, "--wipe-slot=tpm2"], unlock):
         raise RuntimeError(f"systemd-cryptenroll failed on {dev}")
 
 
@@ -448,8 +402,7 @@ sync_directory = lsys.sync_directory
 
 
 def save_pending(path, text):
-    """A complete, durable file or the old one, never a partly written key
-    or request. Both files are on the encrypted root, with root-only modes."""
+    """A complete, durable file or the old one on the encrypted root (0600)."""
     locachy_config.atomic_write_bytes(path, text.encode("utf-8"), mode=0o600)
 
 
@@ -458,13 +411,10 @@ def save_pending_request(request):
 
 
 def pending_key_present(dev, key):
-    """Whether this key opens a slot, never a working external TPM token.
-    Only cryptsetup's wrong-passphrase status on a readable LUKS header
-    means no; I/O and other failures must not lose a pending key."""
+    """Whether this key opens a slot, never a working external TPM token."""
     if not key.is_file():
         raise RuntimeError(f"{key}: pending key missing; request kept")
-    p = subprocess.run(["cryptsetup", "open", "--test-passphrase", "--disable-external-tokens",
-                        "--key-file", str(key), dev],
+    p = subprocess.run(["cryptsetup", "open", "--test-passphrase", "--disable-external-tokens", "--key-file", str(key), dev],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if p.returncode == 0:
         return True
@@ -484,10 +434,7 @@ def device_of(uuid):
 
 
 def prepare_pending(devs, unlocks):
-    """A key slot of its own on each disk (opened with unlocks[dev]), its key
-    in PENDING on the encrypted root, until enroll --pending binds the disk
-    with it at a start with Secure Boot on this machine's keys and removes
-    both: the PCR 7 of that start is not the one of this."""
+    """Add an ephemeral key slot on each disk until enroll --pending binds it under own Secure Boot."""
     PENDING.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(PENDING, 0o700)
     sync_directory(PENDING.parent)
@@ -497,9 +444,7 @@ def prepare_pending(devs, unlocks):
         if not uuid:
             raise RuntimeError(f"{d}: not a LUKS2 disk")
         key = PENDING / request["devices"].get(uuid, f"{uuid}.key")
-        # A previous attempt may have saved the key or added the slot before
-        # it stopped. Never overwrite that key; save the association before
-        # changing the LUKS header, and check the slot when retrying.
+        # Never overwrite an existing pending key; save the association before mutating LUKS.
         if uuid in request["devices"] and not key.is_file():
             raise RuntimeError(f"{key}: pending key missing; request kept")
         if not key.is_file():
@@ -508,21 +453,16 @@ def prepare_pending(devs, unlocks):
         save_pending_request(request)
         if pending_key_present(d, key):
             continue
-        # systemd-cryptenroll --password has no --new-key-file/fd interface;
-        # NEWPASSWORD is its documented non-interactive input (used here only
-        # for the ephemeral pending key, while the unlock passphrase stays on
-        # an inherited anonymous pipe fd).
+        # systemd-cryptenroll --password has no --new-key-file/fd interface; NEWPASSWORD carries only the ephemeral key.
         if run_cryptenroll(d, ["--password"], unlocks[d], {"NEWPASSWORD": key.read_text()}):
             raise RuntimeError(f"{d}: no key slot added for its TPM binding (wrong passphrase?); key and request kept")
 
 
 def retire_pending(request, uuid, dev):
-    """Remove this slot only, then its association and key. If the removal
-    succeeded before an interruption, checking the key makes a retry safe."""
+    """Remove this slot only, then its association and key."""
     key = PENDING / request["devices"][uuid]
     if pending_key_present(dev, key):
-        p = subprocess.run(["cryptsetup", "luksRemoveKey", "--batch-mode", "--key-file", str(key), dev], check=False)
-        if p.returncode != 0:
+        if subprocess.run(["cryptsetup", "luksRemoveKey", "--batch-mode", "--key-file", str(key), dev], check=False).returncode != 0:
             raise RuntimeError(f"{dev}: could not remove pending key slot; key and request kept")
     remaining = {"devices": {u: n for u, n in request["devices"].items() if u != uuid},
                  "enrolled": [u for u in request.get("enrolled", []) if u != uuid]}
@@ -542,8 +482,7 @@ def finish_pending(request):
 
 
 def drop_pending():
-    """A waiting binding given up or done. A missing disk or failed removal
-    keeps that disk's key and request so that cleanup can be retried."""
+    """Drop waiting bindings; missing disks or failed removals stay for retry."""
     request = pending_request()
     if request is None:
         return
@@ -566,31 +505,19 @@ def enroll_tpm12(dev, tpm_dev, passphrase, pcrs):
     clear_device_tpm(dev)
     raw_key = secrets.token_bytes(32)
     sealed = tpm12_seal_secret(tpm_dev, raw_key, pcrs)
-
     before_slots = set((luks_meta(dev).get("keyslots") or {}).keys())
-    # cryptsetup supports key files on inherited descriptors; both keys stay
-    # in kernel pipes, not /tmp (which need not be RAM on an installed root).
     with ram_input(passphrase) as pwfd, ram_input(raw_key) as nkfd:
         p = subprocess.run(["cryptsetup", "luksAddKey", "--batch-mode",
                             "--key-file", f"/proc/self/fd/{pwfd}", dev, f"/proc/self/fd/{nkfd}"],
                            pass_fds=(pwfd, nkfd))
         if p.returncode != 0:
             raise RuntimeError(f"cryptsetup luksAddKey failed on {dev} (wrong passphrase?)")
-
-    after_slots = set((luks_meta(dev).get("keyslots") or {}).keys())
-    new_slots = sorted(after_slots - before_slots, key=int)
+    new_slots = sorted(set((luks_meta(dev).get("keyslots") or {}).keys()) - before_slots, key=int)
     if not new_slots:
         raise RuntimeError("could not identify new LUKS2 keyslot")
-    token_obj = {
-        "type": "locachy-tpm12",
-        "keyslots": [str(new_slots[0])],
-        "blob": sealed.hex(),
-        "pcrs": list(pcrs),
-        "tpm_device": Path(tpm_dev).name,
-    }
-    p = subprocess.run(["cryptsetup", "token", "import", dev],
-                       input=json.dumps(token_obj), text=True)
-    if p.returncode != 0:
+    token_obj = {"type": "locachy-tpm12", "keyslots": [str(new_slots[0])], "blob": sealed.hex(),
+                 "pcrs": list(pcrs), "tpm_device": Path(tpm_dev).name}
+    if subprocess.run(["cryptsetup", "token", "import", dev], input=json.dumps(token_obj), text=True).returncode != 0:
         raise RuntimeError(f"cryptsetup token import failed on {dev}")
 
 
@@ -606,36 +533,24 @@ def cmd_status(args):
     ver, tdev = tpm_info()
     targets = find_luks_targets()
     enrolled = {d: [token_summary(tok) for _, tok in device_tpm_tokens(d)] for d in targets}
-    active = True
-    if ver == 1:
-        en, act, _ = tpm12_sysfs_flags(tdev)
-        active = en and act
+    active = (all(tpm12_sysfs_flags(tdev)[:2]) if ver == 1 else bool(ver))
+    sb, sm, cert = secure_boot(), setup_mode(), own_certificate()
+    in_db = not sm and cert is not None and cert in db_certificates()
     data = {
-        "tpm_version": ver,
-        "tpm_device": tdev,
-        "tpm_active": active if ver else False,
-        "secure_boot": secure_boot(),
-        "setup_mode": setup_mode(),
+        "tpm_version": ver, "tpm_device": tdev, "tpm_active": active, "secure_boot": sb, "setup_mode": sm,
         "own_keys": SB_DB_KEY.is_file() and PCR_PRIVATE.is_file(),
-        "secure_boot_own": secure_boot_own(),
-        "own_keys_in_db": not setup_mode() and own_certificate() is not None and own_certificate() in db_certificates(),
+        "secure_boot_own": secure_boot_own(), "own_keys_in_db": in_db,
         "bound_own_keys": any(t["signed_pcrs"] for toks in enrolled.values() for t in toks),
-        "pending": pending_request() is not None,
-        "luks_devices": targets,
-        "enrolled": enrolled,
+        "pending": pending_request() is not None, "luks_devices": targets, "enrolled": enrolled,
     }
     if args.json:
-        print(json.dumps(data))
+        lsys.print_json(data, indent=None, sort_keys=False)
         return 0
-    if ver == 0:
-        print("TPM: none detected")
-    elif ver == 1:
-        print(f"TPM: 1.2 ({tdev}, {'active' if active else 'disabled/deactivated in BIOS'})")
-    else:
-        print(f"TPM: 2.0 ({tdev})")
+    print(f"TPM: 1.2 ({tdev}, {'active' if active else 'disabled/deactivated in BIOS'})" if ver == 1 else
+          f"TPM: 2.0 ({tdev})" if ver else "TPM: none detected")
     print("Secure Boot: " + ("on, with this machine's keys" if data["secure_boot_own"] else
-                             "setup mode (keys can be enrolled)" if data["setup_mode"] else
-                             "on, not with this machine's keys" if data["secure_boot"] else "off"))
+                             "setup mode (keys can be enrolled)" if sm else
+                             "on, not with this machine's keys" if sb else "off"))
     if data["pending"]:
         print("TPM unlocking: bound at the next start with Secure Boot on this machine's keys")
     if not targets:
@@ -652,9 +567,7 @@ def cmd_status(args):
 def parse_pcrs(raw, ver):
     if not raw:
         return [0, 7] if ver == 2 else [0]
-    if raw in ("none", "srk"):
-        return []
-    return [int(x) for x in raw.replace("+", ",").split(",") if x.strip()]
+    return [] if raw in ("none", "srk") else [int(x) for x in raw.replace("+", ",").split(",") if x.strip()]
 
 
 def read_passphrase(stdin):
@@ -665,14 +578,11 @@ def read_passphrase(stdin):
 
 
 def rebuild_boot(*args):
-    if not LOCACHY_BOOT.is_file():
-        return 0
-    return subprocess.run([str(LOCACHY_BOOT)] + list(args), check=False).returncode
+    return subprocess.run([str(LOCACHY_BOOT), *args], check=False).returncode if LOCACHY_BOOT.is_file() else 0
 
 
 def image_on_esp():
-    """The image just made is the one the firmware starts (the ESP mounted at
-    /efi, both of its places)."""
+    """The image just made is the one the firmware starts (both ESP locations)."""
     try:
         made = BOOT_IMAGE.read_bytes()
         return all(p.read_bytes() == made for p in ESP_IMAGES)
@@ -681,67 +591,48 @@ def image_on_esp():
 
 
 def verify_pe_signature(path):
-    """Verify that path carries a valid PE Authenticode signature matching
-    SB_DB_CERT (sbverify --cert, falling back to sbctl verify). Fails closed
-    if the certificate is absent or neither verifier confirms the signature."""
+    """Verify PE Authenticode signature against SB_DB_CERT (sbverify, else sbctl verify)."""
     if not SB_DB_CERT.is_file():
         return False
-    try:
-        p = subprocess.run(["sbverify", "--cert", str(SB_DB_CERT), str(path)],
-                           capture_output=True, text=True)
-        return p.returncode == 0
-    except FileNotFoundError:
-        pass
-    try:
-        p = subprocess.run(["sbctl", "verify", str(path)], capture_output=True, text=True)
-        out = ((p.stdout or "") + (p.stderr or "")).lower()
-        return p.returncode == 0 and "not signed" not in out
-    except FileNotFoundError:
-        return False
+    for cmd, check_out in ((["sbverify", "--cert", str(SB_DB_CERT), str(path)], False),
+                           (["sbctl", "verify", str(path)], True)):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            return p.returncode == 0 and (not check_out or "not signed" not in ((p.stdout or "") + (p.stderr or "")).lower())
+        except FileNotFoundError:
+            continue
+    return False
 
 
 def cmd_secure_boot(args):
-    """This machine's keys, made when missing, and the boot image signed with
-    them; with --enroll put in the firmware, and the disks bound to the TPM
-    bound again at the next start (their binding includes PCR 7, which the
-    keys change)."""
+    """Create missing keys, sign boot image, and with --enroll put keys in firmware."""
     if not SB_DB_KEY.is_file():
         subprocess.run(["sbctl", "create-keys"], check=True)
     if not PCR_PRIVATE.is_file():
         PCR_PRIVATE.parent.mkdir(parents=True, exist_ok=True)
         old_umask = os.umask(0o077)
         try:
-            subprocess.run(["ukify", "genkey", f"--pcr-private-key={PCR_PRIVATE}", f"--pcr-public-key={PCR_PUBLIC}"],
-                           check=True)
+            subprocess.run(["ukify", "genkey", f"--pcr-private-key={PCR_PRIVATE}", f"--pcr-public-key={PCR_PUBLIC}"], check=True)
         finally:
             os.umask(old_umask)
-        if PCR_PRIVATE.is_file():
-            PCR_PRIVATE.chmod(0o600)
-        if PCR_PUBLIC.is_file():
-            PCR_PUBLIC.chmod(0o644)
+        for path, mode in ((PCR_PRIVATE, 0o600), (PCR_PUBLIC, 0o644)):
+            if path.is_file():
+                path.chmod(mode)
     if not args.enroll:
         return 1 if rebuild_boot() else 0
-    if not setup_mode():
-        print("locachy-tpm: the firmware is not in setup mode: in its settings, clear the Secure Boot keys "
-              "(setup mode), then run this again", file=sys.stderr)
-        return 1
-    # With the keys in, the firmware starts only what they signed: the image
-    # on the ESP must be that first, and its PE signature must verify against
-    # this machine's db certificate before enrolling keys.
-    if rebuild_boot() or not image_on_esp():
-        print("locachy-tpm: the signed boot image is not on the ESP (/efi): keys not enrolled", file=sys.stderr)
-        return 1
-    if not all(verify_pe_signature(p) for p in ESP_IMAGES):
-        print("locachy-tpm: the boot image on the ESP (/efi) is not validly signed for Secure Boot: "
-              "keys not enrolled", file=sys.stderr)
-        return 1
+    for check, msg in (
+        (setup_mode, "the firmware is not in setup mode: in its settings, clear the Secure Boot keys (setup mode), then run this again"),
+        (lambda: not rebuild_boot() and image_on_esp(), "the signed boot image is not on the ESP (/efi): keys not enrolled"),
+        (lambda: all(verify_pe_signature(p) for p in ESP_IMAGES), "the boot image on the ESP (/efi) is not validly signed for Secure Boot: keys not enrolled"),
+    ):
+        if not check():
+            print(f"locachy-tpm: {msg}", file=sys.stderr)
+            return 1
     bound = [d for d in find_luks_targets() if any(t.get("type") == "systemd-tpm2" for _, t in device_tpm_tokens(d))]
     pw = read_passphrase(True) if bound and args.passphrase_stdin else None
     try:
         for d in bound:
-            # The disk's own TPM binding opens it here while it binds PCRs
-            # 0+7 only; one with the signed PCR 11 policy does not (process
-            # 1 measured leave-initrd): the passphrase then.
+            # Signed PCR 11 tokens cannot open after leave-initrd; fall back to passphrase.
             try:
                 prepare_pending([d], {d: ("tpm2",) if pw is None else ("passphrase", pw)})
             except RuntimeError:
@@ -753,12 +644,10 @@ def cmd_secure_boot(args):
     except BaseException:
         drop_pending()
         raise
-    # sbctl reads the firmware's event log (option ROMs) from securityfs;
-    # mounted here only for it (a chroot's /sys stays as it was).
+    # sbctl reads the firmware's event log from securityfs; mounted here only for it.
     mounted = SECURITYFS.is_dir() and not any(SECURITYFS.iterdir()) and subprocess.run(
         ["mount", "-t", "securityfs", "securityfs", str(SECURITYFS)], check=False).returncode == 0
-    p = subprocess.run(["sbctl", "enroll-keys"] + (["--microsoft"] if args.microsoft else []),
-                       capture_output=True, text=True)
+    p = subprocess.run(["sbctl", "enroll-keys", *(["--microsoft"] if args.microsoft else [])], capture_output=True, text=True)
     if mounted:
         subprocess.run(["umount", str(SECURITYFS)], check=False)
     sys.stdout.write(p.stdout)
@@ -779,8 +668,7 @@ def cmd_secure_boot(args):
 
 
 def cmd_pending():
-    """The binding prepare_pending left, once Secure Boot runs this machine's
-    keys: each disk bound with its key slot, then the slots and keys removed."""
+    """Complete pending bindings once Secure Boot runs this machine's keys."""
     request = pending_request()
     if request is None:
         return 0
@@ -803,14 +691,12 @@ def cmd_pending():
             print(f"locachy-tpm: {e}", file=sys.stderr)
             failed = True
     finish_pending(request)
-    boot_failed = rebuild_boot("--luks") != 0
-    return 1 if failed or boot_failed else 0
+    return 1 if failed or rebuild_boot("--luks") != 0 else 0
 
 
 def queue_request(args, jobs):
     """The terminal only collects input; all writes and nested rebuilds are jobs."""
-    options = []
-    secret = None
+    options, secret = [], None
     if args.cmd == "enroll" and args.pending:
         if args.pcrs or args.devices or args.passphrase_stdin:
             raise RuntimeError("--pending takes no other enrollment options")
@@ -825,17 +711,12 @@ def queue_request(args, jobs):
     elif args.cmd == "clear":
         options = args.devices
     elif args.cmd == "secure-boot":
-        if args.enroll:
-            options.append("--enroll")
-        if args.microsoft:
-            options.append("--microsoft")
-        # A signed-policy token cannot open after leave-initrd. Ask on the
-        # original terminal before enqueueing, never from the detached runner.
+        options = (["--enroll"] if args.enroll else []) + (["--microsoft"] if args.microsoft else [])
+        # Ask on the original terminal before enqueueing, never from the detached runner.
         if args.enroll and (args.passphrase_stdin or any(device_tpm_tokens(d) for d in find_luks_targets())):
             secret = read_passphrase(args.passphrase_stdin)
             options.append("--passphrase-stdin")
-    kind = {"enroll": "tpm-enroll", "prepare": "tpm-prepare", "clear": "tpm-clear",
-            "secure-boot": "secure-boot"}[args.cmd]
+    kind = {"enroll": "tpm-enroll", "prepare": "tpm-prepare", "clear": "tpm-clear", "secure-boot": "secure-boot"}[args.cmd]
     return jobs.submit(kind, options, secret)
 
 
@@ -869,8 +750,7 @@ def execute_request(args):
         for device in devs:
             enroll_tpm2(device, ("passphrase", pw), pcrs)
             print(f"Enrolled TPM 2.0 auto-unlock on {device} (" +
-                  ("PCR 7 and the signed PCR 11 policy" if own else
-                   f"PCRs: {'+'.join(map(str, pcrs)) or '0+7'}") + ")")
+                  ("PCR 7 and the signed PCR 11 policy" if own else f"PCRs: {'+'.join(map(str, pcrs)) or '0+7'}") + ")")
         drop_pending()
     else:
         pcrs = parse_pcrs(args.pcrs, ver)
@@ -882,26 +762,20 @@ def execute_request(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_st = sub.add_parser("status")
-    p_st.add_argument("--json", action="store_true")
-    p_en = sub.add_parser("enroll")
-    p_en.add_argument("--pcrs", default="", help="PCRs to bind (default: TPM 2.0 7 and the signed PCR 11 policy "
-                      "while Secure Boot runs this machine's keys, else 0+7; TPM 1.2 0: the firmware only)")
-    p_en.add_argument("--passphrase-stdin", action="store_true")
-    p_en.add_argument("--pending", action="store_true")
-    p_en.add_argument("--submit-only", action="store_true")
-    p_en.add_argument("devices", nargs="*")
-    p_sb = sub.add_parser("secure-boot")
-    p_sb.add_argument("--enroll", action="store_true")
-    p_sb.add_argument("--microsoft", action="store_true")
-    p_sb.add_argument("--passphrase-stdin", action="store_true")
-    p_pr = sub.add_parser("prepare")
-    p_pr.add_argument("--passphrase-stdin", action="store_true")
-    p_cl = sub.add_parser("clear")
-    p_cl.add_argument("devices", nargs="*")
+    pass_stdin = ("--passphrase-stdin", dict(action="store_true"))
+    lsys.add_subcommands(parser.add_subparsers(dest="cmd", required=True), {
+        "status": dict(json=True),
+        "enroll": dict(args=(
+            ("--pcrs", dict(default="", help="PCRs to bind (default: TPM 2.0 7 and the signed PCR 11 policy "
+                            "while Secure Boot runs this machine's keys, else 0+7; TPM 1.2 0: the firmware only)")),
+            pass_stdin, ("--pending", dict(action="store_true")), ("--submit-only", dict(action="store_true")),
+            ("devices", dict(nargs="*")),
+        )),
+        "secure-boot": dict(args=(("--enroll", dict(action="store_true")), ("--microsoft", dict(action="store_true")), pass_stdin)),
+        "prepare": dict(args=(pass_stdin,)),
+        "clear": dict(args=(("devices", dict(nargs="*")),)),
+    })
     args = parser.parse_args()
-
     if args.cmd == "status":
         return cmd_status(args)
     if os.geteuid() != 0:
@@ -919,7 +793,6 @@ def main():
         security = security_helper()
         with security.policy_lock():
             if args.cmd in ("enroll", "prepare"):
-                # Pending with no request creates no capability and is a no-op.
                 if not (args.cmd == "enroll" and args.pending and pending_request() is None):
                     security.ensure_tpm_allowed()
             elif args.cmd == "secure-boot" and args.enroll:
@@ -929,7 +802,6 @@ def main():
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"locachy-tpm: {e}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

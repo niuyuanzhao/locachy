@@ -127,29 +127,14 @@ static struct {
     int asel, atop, ssel, stop;
 } pdf;
 
-static int pdf_on(void)
-{
-    return doc.open && pdf.attached;
-}
-
-static int pdf_modified(void)
-{
-    return pdf_on() && (pdf.flags & VIEW_PDF_DIRTY);
-}
-
-static int pdf_editing(void)
-{
-    return prompt.kind == P_PDF_TEXT;
-}
+static int pdf_on(void) { return doc.open && pdf.attached; }
+static int pdf_modified(void) { return pdf_on() && (pdf.flags & VIEW_PDF_DIRTY); }
+static int pdf_editing(void) { return prompt.kind == P_PDF_TEXT; }
 
 static void tool_settings(void)
 {
     if (pdf.set_init) return;
-    for (int t = 1; t < T_COUNT; t++) {
-        pdf.set[t].rgb = tools[t].rgb;
-        pdf.set[t].width = tools[t].width;
-        pdf.set[t].opacity = 1;
-    }
+    for (int t = 1; t < T_COUNT; t++) pdf.set[t] = (typeof(pdf.set[0])){ tools[t].rgb, tools[t].width, 1 };
     pdf.set_init = 1;
 }
 
@@ -211,25 +196,14 @@ static void job_color(struct job *j, uint32_t rgb)
 
 static void pdf_free_page(struct page *pg)
 {
-    free(pg->annot);
-    free(pg->field);
-    free(pg->option);
-    pg->annot = NULL;
-    pg->field = NULL;
-    pg->option = NULL;
+    free(pg->annot); free(pg->field); free(pg->option);
+    pg->annot = NULL; pg->field = NULL; pg->option = NULL;
     pg->nannot = pg->nfield = pg->noption = 0;
     pg->annots = pg->fields = 0;
 }
 
-static int forms_bar(void)
-{
-    return (pdf.flags & (VIEW_PDF_HAS_FORMS | VIEW_PDF_HAS_XFA)) && !pdf.forms_closed;
-}
-
-static int sig_bar(void)
-{
-    return pdf.nsig_fields > 0 && !pdf.sigbar_closed;
-}
+static int forms_bar(void) { return (pdf.flags & (VIEW_PDF_HAS_FORMS | VIEW_PDF_HAS_XFA)) && !pdf.forms_closed; }
+static int sig_bar(void) { return pdf.nsig_fields > 0 && !pdf.sigbar_closed; }
 
 /* The toolbar and the bars over the pages. */
 static const char *color_name(uint32_t rgb)
@@ -290,19 +264,13 @@ static int toolbar(int row, int draw)
     return rows;
 }
 
-static int pdf_rows(void)
-{
-    if (!pdf_on()) return 0;
-    return (pdf.toolbar ? toolbar(0, 0) : 0) + forms_bar() + sig_bar();
-}
+static int pdf_rows(void) { return pdf_on() ? (pdf.toolbar ? toolbar(0, 0) : 0) + forms_bar() + sig_bar() : 0; }
 
 /* The bars' rows changed: the pages laid out again, where they were. */
 static void pdf_relayout(void)
 {
     struct anchor a = anchor_at(ax, ay);
-    geometry();
-    layout();
-    anchor_keep(&a);
+    relayout_keep(&a, 1);
     viewport_reflow();
     ui.dirty = 1;
 }
@@ -377,35 +345,22 @@ static void pdf_draw(void)
 }
 
 /* The annotations and fields of the pages, as view-render listed them. */
-static int is_markup(int type)
-{
-    return type == VIEW_ANNOT_HIGHLIGHT || type == VIEW_ANNOT_UNDERLINE || type == VIEW_ANNOT_SQUIGGLY ||
-           type == VIEW_ANNOT_STRIKE_OUT;
-}
+static int is_markup(int type) { return type >= VIEW_ANNOT_HIGHLIGHT && type <= VIEW_ANNOT_STRIKE_OUT; }
 
 static int annot_editable(const struct view_annot *a)
 {
-    return a->editable && a->type != VIEW_ANNOT_OTHER && !(a->flags & (AF_READ_ONLY | AF_LOCKED)) &&
-           (pdf.flags & VIEW_PDF_CAN_ANNOTATE);
+    return a->editable && a->type != VIEW_ANNOT_OTHER && !(a->flags & (AF_READ_ONLY | AF_LOCKED)) && (pdf.flags & VIEW_PDF_CAN_ANNOTATE);
 }
-
-/* Okular's canBeMoved: not the highlights, bound to their text. */
-static int annot_movable(const struct view_annot *a)
-{
-    return annot_editable(a) && !is_markup(a->type);
-}
-
-/* Okular's canBeResized: inline notes and typewriter text, stamps, shapes. */
+/* Okular's canBeMoved (not text markups) and canBeResized (notes, typewriter, stamps, shapes). */
+static int annot_movable(const struct view_annot *a) { return annot_editable(a) && !is_markup(a->type); }
 static int annot_resizable(const struct view_annot *a)
 {
     return annot_editable(a) && (a->type == VIEW_ANNOT_FREE_TEXT || a->type == VIEW_ANNOT_STAMP ||
                                  a->type == VIEW_ANNOT_SQUARE || a->type == VIEW_ANNOT_CIRCLE);
 }
-
 static int has_width(int type)
 {
-    return type == VIEW_ANNOT_LINE || type == VIEW_ANNOT_SQUARE || type == VIEW_ANNOT_CIRCLE || type == VIEW_ANNOT_POLYGON ||
-           type == VIEW_ANNOT_POLY_LINE || type == VIEW_ANNOT_INK || type == VIEW_ANNOT_FREE_TEXT;
+    return (type >= VIEW_ANNOT_FREE_TEXT && type <= VIEW_ANNOT_POLY_LINE) || type == VIEW_ANNOT_INK;
 }
 
 /* Okular's caption of an annotation (gui/guiutils.cpp): by its type (a free
@@ -420,66 +375,42 @@ static const char *annot_caption(const struct view_annot *a)
         [VIEW_ANNOT_SQUIGGLY] = N_("Squiggle"), [VIEW_ANNOT_STRIKE_OUT] = N_("Strike Out"),
         [VIEW_ANNOT_STAMP] = N_("Stamp"), [VIEW_ANNOT_INK] = N_("Freehand Line"),
     };
-    static const char *const others[][2] = {
+    static const struct base_label others[] = {
         { "Caret", N_("Caret") }, { "FileAttachment", N_("File Attachment") },
         { "Sound", N_("Sound") }, { "Movie", N_("Movie") },
         { "Screen", N_("Screen") }, { "RichMedia", N_("Rich Media") },
     };
     if (a->type == VIEW_ANNOT_FREE_TEXT && a->width > 0) return _("Inline Note");
     if (a->type >= 0 && a->type < VIEW_ANNOT_OTHER) return _(captions[a->type]);
-    for (size_t k = 0; k < sizeof others / sizeof others[0]; k++) if (!strcmp(a->subtype, others[k][0])) return _(others[k][1]);
-    return _("Annotation");
+    const char *label = base_label_lookup(others, sizeof others / sizeof *others, a->subtype, NULL);
+    return label ? _(label) : _("Annotation");
 }
 
 static const struct view_annot *annot_find(int page, int object, int gen, int *index)
 {
     if (page < 0 || page >= doc.pages || !object) return NULL;
     const struct page *pg = &doc.page[page];
-    for (int k = 0; k < pg->nannot; k++) {
-        if (pg->annot[k].object == object && pg->annot[k].generation == gen) {
-            if (index) *index = k;
-            return &pg->annot[k];
-        }
-    }
+    for (int k = 0; k < pg->nannot; k++)
+        if (pg->annot[k].object == object && pg->annot[k].generation == gen) { if (index) *index = k; return &pg->annot[k]; }
     return NULL;
 }
 
-static const struct view_annot *selected(void)
-{
-    return annot_find(pdf.spage, pdf.sobject, pdf.sgen, NULL);
-}
-
-static void unselect(void)
-{
-    pdf.sobject = 0;
-    pdf.pending = 0;
-    ui.dirty = 1;
-}
-
+static const struct view_annot *selected(void) { return annot_find(pdf.spage, pdf.sobject, pdf.sgen, NULL); }
+static void unselect(void) { pdf.sobject = pdf.pending = 0; ui.dirty = 1; }
 static void select_annot(int page, const struct view_annot *a)
 {
-    pdf.spage = page;
-    pdf.sobject = a->object;
-    pdf.sgen = a->generation;
-    pdf.pending = 0;
-    ui.dirty = 1;
+    pdf.spage = page; pdf.sobject = a->object; pdf.sgen = a->generation; pdf.pending = 0; ui.dirty = 1;
 }
 
-/* The point's tolerance: 3 pixels at the page's zoom, in points. */
-static double slack(int page)
-{
-    return 3 / (doc.item[page].zoom > 0 ? doc.item[page].zoom : 1);
-}
-
-/* The annotation at page's point: the topmost (the last drawn), or -1. */
+/* The annotation at page's point (topmost with 3px slack), or -1. */
 static int annot_at(int page, double px, double py)
 {
     const struct page *pg = &doc.page[page];
-    double e = slack(page);
+    double e = 3 / (doc.item[page].zoom > 0 ? doc.item[page].zoom : 1);
     for (int k = pg->nannot - 1; k >= 0; k--) {
         const struct view_annot *a = &pg->annot[k];
-        if (px >= fmin(a->x0, a->x1) - e && px <= fmax(a->x0, a->x1) + e && py >= fmin(a->y0, a->y1) - e &&
-            py <= fmax(a->y0, a->y1) + e) return k;
+        if (px >= fmin(a->x0, a->x1) - e && px <= fmax(a->x0, a->x1) + e &&
+            py >= fmin(a->y0, a->y1) - e && py <= fmax(a->y0, a->y1) + e) return k;
     }
     return -1;
 }
@@ -498,13 +429,8 @@ static const struct view_field *focused_field(int *page, int *index)
 {
     if (!pdf.fobject || pdf.fpage < 0 || pdf.fpage >= doc.pages) return NULL;
     const struct page *pg = &doc.page[pdf.fpage];
-    for (int k = 0; k < pg->nfield; k++) {
-        if (pg->field[k].object == pdf.fobject && pg->field[k].generation == pdf.fgen) {
-            *page = pdf.fpage;
-            *index = k;
-            return &pg->field[k];
-        }
-    }
+    for (int k = 0; k < pg->nfield; k++)
+        if (pg->field[k].object == pdf.fobject && pg->field[k].generation == pdf.fgen) { *page = pdf.fpage; *index = k; return &pg->field[k]; }
     return NULL;
 }
 
@@ -519,10 +445,8 @@ static void screen_box(int page, double x0, double y0, double x1, double y1, int
     double a, b, c, d;
     to_screen(page, x0, y0, &a, &b);
     to_screen(page, x1, y1, &c, &d);
-    *X0 = (int)floor(fmin(a, c));
-    *Y0 = (int)floor(fmin(b, d));
-    *X1 = (int)ceil(fmax(a, c));
-    *Y1 = (int)ceil(fmax(b, d));
+    *X0 = (int)floor(fmin(a, c)); *Y0 = (int)floor(fmin(b, d));
+    *X1 = (int)ceil(fmax(a, c));  *Y1 = (int)ceil(fmax(b, d));
 }
 
 static void handle_point(const struct view_rect *r, int h, double *x, double *y)
@@ -536,8 +460,7 @@ static struct view_rect annot_rect(const struct view_annot *a)
     return (struct view_rect){ fminf(a->x0, a->x1), fminf(a->y0, a->y1), fmaxf(a->x0, a->x1), fmaxf(a->y0, a->y1), 0 };
 }
 
-/* The selected one's resize handle under screen (X, Y): its H_*, or 0.
- * Okular's are 10 pixels square. */
+/* The selected one's resize handle under screen (X, Y): its H_*, or 0 (Okular: 10px square). */
 static int handle_at(int X, int Y)
 {
     const struct view_annot *a = selected();
@@ -556,19 +479,14 @@ static int handle_at(int X, int Y)
 static struct view_rect drag_rect(void)
 {
     struct view_rect r = pdf.orig;
-    double dx = pdf.bx - pdf.ax, dy = pdf.by - pdf.ay;
-    double pw = doc.pw[pdf.dpage], ph = doc.ph[pdf.dpage];
+    double dx = pdf.bx - pdf.ax, dy = pdf.by - pdf.ay, pw = doc.pw[pdf.dpage], ph = doc.ph[pdf.dpage];
     if (!pdf.handle) {
         /* Moved, it stays on its page, as Okular keeps it. */
         if (r.x1 + dx > pw) dx = pw - r.x1;
         if (r.x0 + dx < 0) dx = -r.x0;
         if (r.y1 + dy > ph) dy = ph - r.y1;
         if (r.y0 + dy < 0) dy = -r.y0;
-        r.x0 += (float)dx;
-        r.x1 += (float)dx;
-        r.y0 += (float)dy;
-        r.y1 += (float)dy;
-        return r;
+        return (struct view_rect){ r.x0 + (float)dx, r.y0 + (float)dy, r.x1 + (float)dx, r.y1 + (float)dy, 0 };
     }
     if (pdf.handle & H_L) r.x0 += (float)dx;
     if (pdf.handle & H_R) r.x1 += (float)dx;
@@ -678,14 +596,10 @@ static void pdf_forget(void)
 {
     free(pdf.sig);
     pdf.sig = NULL;
-    pdf.nsig = pdf.sigs = pdf.nsig_fields = 0;
-    pdf.attached = 0;
-    pdf.flags = 0;
-    pdf.revision = 0;
-    pdf.drag = pdf.npts = 0;
-    pdf.sobject = pdf.pending = pdf.fobject = 0;
-    pdf.forms = pdf.forms_closed = pdf.sigbar_closed = 0;
-    pdf.discard = 0;
+    pdf.nsig = pdf.sigs = pdf.nsig_fields = pdf.attached = 0;
+    pdf.flags = 0; pdf.revision = 0;
+    pdf.drag = pdf.npts = pdf.sobject = pdf.pending = pdf.fobject = 0;
+    pdf.forms = pdf.forms_closed = pdf.sigbar_closed = pdf.discard = 0;
     pdf.asel = pdf.atop = pdf.ssel = pdf.stop = 0;
     /* The toolbar and its tool stay, as Okular's, for the next document. */
 }
@@ -699,10 +613,8 @@ static void pdf_opened(int again)
             toast(1, _("The document renderer stopped: the unsaved changes to %.200s were lost."), base_name(doc.path));
         int rows = pdf_rows();
         for (int i = 0; i < doc.pages; i++) doc.page[i].annots = doc.page[i].fields = 0;
-        pdf.attached = 0;
+        pdf.attached = pdf.sigs = pdf.drag = pdf.pending = 0;
         pdf.flags = 0;
-        pdf.sigs = 0;
-        pdf.drag = pdf.pending = 0;
         if (pdf_rows() != rows) pdf_relayout();
     }
     struct job j = new_job(J_PDF_STATUS, VIEW_PDF_STATUS);
@@ -729,10 +641,9 @@ static void pdf_state(const struct view_reply *rep)
  * the job *j, or 0. */
 static int want_page(struct job *j, int page, int fields)
 {
-    struct page *pg = &doc.page[page];
-    unsigned char *asked = fields ? &pg->fields : &pg->annots;
+    unsigned char *asked = fields ? &doc.page[page].fields : &doc.page[page].annots;
     if (*asked) return 0;
-    *j = fields ? job_at(J_PDF_FIELDS, VIEW_PDF_FIELDS, page) : job_at(J_PDF_ANNOTS, VIEW_PDF_ANNOTS, page);
+    *j = job_at(fields ? J_PDF_FIELDS : J_PDF_ANNOTS, fields ? VIEW_PDF_FIELDS : VIEW_PDF_ANNOTS, page);
     *asked = 1;
     return 1;
 }
@@ -740,11 +651,7 @@ static int want_page(struct job *j, int page, int fields)
 static int pdf_background(struct job *j)
 {
     if (!pdf_on()) return 0;
-    if (pdf.nsig_fields && !pdf.sigs) {
-        *j = new_job(J_PDF_SIGS, VIEW_PDF_SIGNATURES);
-        pdf.sigs = 1;
-        return 1;
-    }
+    if (pdf.nsig_fields && !pdf.sigs) { *j = new_job(J_PDF_SIGS, VIEW_PDF_SIGNATURES); pdf.sigs = 1; return 1; }
     for (int k = 0; k < nvis; k++) {
         if (want_page(j, prio[k], 0)) return 1;
         if ((pdf.flags & VIEW_PDF_HAS_FORMS) && want_page(j, prio[k], 1)) return 1;
@@ -757,26 +664,15 @@ static int pdf_background(struct job *j)
     return 0;
 }
 
-/* n records of size bytes from a reply, copied (NULL: none, or garbled). */
-static void *records(const void *data, size_t size, int n, size_t item)
-{
-    if (n <= 0 || !data || (size_t)n > size / item) return NULL;
-    void *p = malloc((size_t)n * item);
-    if (p) memcpy(p, data, (size_t)n * item);
-    return p;
-}
-
 static void got_annots(const struct job *j, const struct view_reply *rep, const void *data, size_t size)
 {
     struct page *pg = &doc.page[j->page];
     if (!rep->status) pdf_state(rep);
     free(pg->annot);
-    pg->annot = rep->status ? NULL : records(data, size, rep->count, sizeof *pg->annot);
-    pg->nannot = pg->annot ? rep->count : 0;
+    pg->annot = reply_copy(rep, data, size, sizeof *pg->annot, &pg->nannot);
     for (int k = 0; k < pg->nannot; k++) {
         struct view_annot *a = &pg->annot[k];
-        a->subtype[sizeof a->subtype - 1] = a->icon[sizeof a->icon - 1] = a->author[sizeof a->author - 1] = '\0';
-        a->contents[sizeof a->contents - 1] = '\0';
+        a->subtype[sizeof a->subtype - 1] = a->icon[sizeof a->icon - 1] = a->author[sizeof a->author - 1] = a->contents[sizeof a->contents - 1] = '\0';
         if (!isfinite(a->x0) || !isfinite(a->y0) || !isfinite(a->x1) || !isfinite(a->y1)) a->x0 = a->y0 = a->x1 = a->y1 = 0;
     }
     pg->annots = 2;
@@ -788,18 +684,15 @@ static void got_fields(const struct job *j, const struct view_reply *rep, const 
 {
     struct page *pg = &doc.page[j->page];
     if (!rep->status) pdf_state(rep);
-    free(pg->field);
-    free(pg->option);
-    pg->field = NULL;
-    pg->option = NULL;
+    free(pg->field); free(pg->option);
+    pg->field = NULL; pg->option = NULL;
     pg->nfield = pg->noption = 0;
     size_t fields = rep->count > 0 ? (size_t)rep->count * sizeof *pg->field : 0;
     if (!rep->status && data && rep->count > 0 && rep->w >= 0 && fields <= size &&
         (size_t)rep->w <= (size - fields) / sizeof *pg->option) {
-        pg->field = records(data, size, rep->count, sizeof *pg->field);
-        pg->option = rep->w ? records((const char *)data + fields, size - fields, rep->w, sizeof *pg->option) : NULL;
-        pg->nfield = pg->field ? rep->count : 0;
-        pg->noption = pg->option ? rep->w : 0;
+        pg->field = reply_copy(rep, data, size, sizeof *pg->field, &pg->nfield);
+        struct view_reply opt = { .count = rep->w };
+        pg->option = rep->w ? reply_copy(&opt, (const char *)data + fields, size - fields, sizeof *pg->option, &pg->noption) : NULL;
     }
     for (int k = 0; k < pg->nfield; k++) {
         struct view_field *f = &pg->field[k];
@@ -808,9 +701,8 @@ static void got_fields(const struct job *j, const struct view_reply *rep, const 
             f->first_option = f->options = 0;
         if (!isfinite(f->x0) || !isfinite(f->y0) || !isfinite(f->x1) || !isfinite(f->y1)) f->x0 = f->y0 = f->x1 = f->y1 = 0;
     }
-    for (int k = 0; k < pg->noption; k++) {
+    for (int k = 0; k < pg->noption; k++)
         pg->option[k].label[sizeof pg->option[k].label - 1] = pg->option[k].value[sizeof pg->option[k].value - 1] = '\0';
-    }
     pg->fields = 2;
     ui.dirty = 1;
 }
@@ -818,13 +710,11 @@ static void got_fields(const struct job *j, const struct view_reply *rep, const 
 static void got_signatures(const struct view_reply *rep, const void *data, size_t size)
 {
     free(pdf.sig);
-    pdf.sig = rep->status ? NULL : records(data, size, rep->count, sizeof *pdf.sig);
-    pdf.nsig = pdf.sig ? rep->count : 0;
+    pdf.sig = reply_copy(rep, data, size, sizeof *pdf.sig, &pdf.nsig);
     for (int k = 0; k < pdf.nsig; k++) {
         struct view_signature *s = &pdf.sig[k];
         s->field[sizeof s->field - 1] = s->name[sizeof s->name - 1] = s->reason[sizeof s->reason - 1] = '\0';
-        s->location[sizeof s->location - 1] = s->date[sizeof s->date - 1] = '\0';
-        s->error[sizeof s->error - 1] = '\0';
+        s->location[sizeof s->location - 1] = s->date[sizeof s->date - 1] = s->error[sizeof s->error - 1] = '\0';
     }
     pdf.sigs = 2;
     ui.dirty = 1;
@@ -855,30 +745,15 @@ static void pdf_reply(const struct job *j, const struct view_reply *rep, const v
     int page_ok = j->page >= 0 && j->page < doc.pages;
     switch (j->kind) {
     case J_PDF_STATUS:
-        if (rep->status) {
-            pdf.attached = 0; /* not a PDF view-render edits */
-            break;
-        }
+        if (rep->status) { pdf.attached = 0; break; } /* not a PDF view-render edits */
         pdf.nsig_fields = rep->count > 0 ? rep->count : 0;
         pdf_state(rep);
         break;
-    case J_PDF_ANNOTS:
-        if (page_ok) got_annots(j, rep, data, size);
-        break;
-    case J_PDF_FIELDS:
-        if (page_ok) got_fields(j, rep, data, size);
-        break;
-    case J_PDF_SIGS:
-        got_signatures(rep, data, size);
-        break;
-    case J_PDF_EDIT:
-        got_edit(j, rep);
-        break;
-    case J_PDF_WRITE: {
-        struct view_save result = { .job = *j };
-        save_step(&result, SAVE_REPLY, rep);
-        break;
-    }
+    case J_PDF_ANNOTS: if (page_ok) got_annots(j, rep, data, size); break;
+    case J_PDF_FIELDS: if (page_ok) got_fields(j, rep, data, size); break;
+    case J_PDF_SIGS: got_signatures(rep, data, size); break;
+    case J_PDF_EDIT: got_edit(j, rep); break;
+    case J_PDF_WRITE: { struct view_save result = { .job = *j }; save_step(&result, SAVE_REPLY, rep); break; }
     }
 }
 
@@ -1085,24 +960,19 @@ static void field_set(int page, const struct view_field *f, int count, const cha
 
 static void focus_field(int page, const struct view_field *f)
 {
-    pdf.fpage = page;
-    pdf.fobject = f->object;
-    pdf.fgen = f->generation;
+    pdf.fpage = page; pdf.fobject = f->object; pdf.fgen = f->generation;
     int X0, Y0, X1, Y1;
     screen_box(page, f->x0, f->y0, f->x1, f->y1, &X0, &Y0, &X1, &Y1);
     if (X0 < ax || Y0 < ay || X1 > ax + aw || Y1 > ay + ah) go(pos_point(page, 0, fmax(0, f->y0 - 24)));
     ui.dirty = 1;
 }
 
-/* A field's value typed (at most max characters; Shift+Enter a new line when
- * multiline). */
+/* A field's value typed (at most max characters; Shift+Enter a new line when multiline). */
 static void field_edit(int page, const struct view_field *f, int max, int multiline)
 {
     char q[300];
     snprintf(q, sizeof q, "%.200s:", f->name);
-    pdf.ed.page = page;
-    pdf.ed.object = f->object;
-    pdf.ed.gen = f->generation;
+    pdf.ed.page = page; pdf.ed.object = f->object; pdf.ed.gen = f->generation;
     edit_open(E_FIELD, q, f->value, VIEW_TEXT - 1, max, multiline);
 }
 
@@ -1289,17 +1159,14 @@ static struct job create_job(int tool, int page)
     j.req.opacity = pdf.set[tool].opacity;
     j.req.width = pdf.set[tool].width;
     str_copy(j.req.author, sizeof j.req.author, user_name());
-    if (tool == T_STAMP) str_copy(j.req.icon, sizeof j.req.icon, pdf.stamp);
-    if (tool == T_POPUP) str_copy(j.req.icon, sizeof j.req.icon, "Note");
+    if (tool == T_STAMP || tool == T_POPUP) str_copy(j.req.icon, sizeof j.req.icon, tool == T_STAMP ? pdf.stamp : "Note");
     return j;
 }
 
 static void job_rect(struct job *j, double x0, double y0, double x1, double y1)
 {
-    j->req.ax = (float)fmin(x0, x1);
-    j->req.ay = (float)fmin(y0, y1);
-    j->req.bx = (float)fmax(x0, x1);
-    j->req.by = (float)fmax(y0, y1);
+    j->req.ax = (float)fmin(x0, x1); j->req.ay = (float)fmin(y0, y1);
+    j->req.bx = (float)fmax(x0, x1); j->req.by = (float)fmax(y0, y1);
 }
 
 static void add_point(double x, double y)
@@ -1321,10 +1188,7 @@ static void create_points(int tool)
 {
     struct job j = create_job(tool, pdf.dpage);
     j.req.count = pdf.npts;
-    if (tool == T_INK) {
-        j.req.strokes = 1;
-        j.req.stroke[0] = pdf.npts;
-    }
+    if (tool == T_INK) { j.req.strokes = 1; j.req.stroke[0] = pdf.npts; }
     memcpy(j.req.points, pdf.pts, sizeof pdf.pts[0] * 2 * (size_t)pdf.npts);
     push_job(&j, 0);
 }
@@ -1332,11 +1196,7 @@ static void create_points(int tool)
 /* A straight line from the start point to (bx, by), as its two points. */
 static void line_points(double bx, double by)
 {
-    pdf.npts = 0;
-    add_point(pdf.ax, pdf.ay);
-    add_point(bx, by);
-    create_points(T_LINE);
-    pdf.npts = 0;
+    pdf.npts = 0; add_point(pdf.ax, pdf.ay); add_point(bx, by); create_points(T_LINE); pdf.npts = 0;
 }
 
 /* A drawing tool's drag let go (or a click). */
@@ -1348,17 +1208,13 @@ static void tool_done(void)
     struct job j = create_job(tool, pdf.dpage);
     if (is_markup(tools[tool].type)) {
         if (!moved) return;
-        j.req.ax = (float)pdf.ax;
-        j.req.ay = (float)pdf.ay;
-        j.req.bx = (float)bx;
-        j.req.by = (float)by;
+        j.req.ax = (float)pdf.ax; j.req.ay = (float)pdf.ay;
+        j.req.bx = (float)bx; j.req.by = (float)by;
         push_job(&j, 0);
     } else if (tool == T_POPUP || tool == T_TYPEWRITER || tool == T_INLINE) {
         if (tool == T_POPUP) job_rect(&j, pdf.ax - 10, pdf.ay - 10, pdf.ax + 10, pdf.ay + 10);
-        else if (!moved) {
-            toast(0, _("Drag to place the text's corners."));
-            return;
-        } else job_rect(&j, pdf.ax, pdf.ay, bx, by);
+        else if (!moved) { toast(0, _("Drag to place the text's corners.")); return; }
+        else job_rect(&j, pdf.ax, pdf.ay, bx, by);
         pdf.ed.create = j;
         edit_open(E_NEW, tool == T_POPUP ? _("Pop-up Note text:") : tool == T_TYPEWRITER ? _("Typewriter text:") : _("Inline Note text:"),
                   "", VIEW_TEXT - 1, 0, 1);
@@ -1371,10 +1227,7 @@ static void tool_done(void)
     } else if (tool == T_INK) {
         if (pdf.npts >= 2) create_points(T_INK);
     } else if (tool == T_LINE) {
-        if (!moved) {
-            pdf.drag = D_LINE; /* its end placed by the next click */
-            return;
-        }
+        if (!moved) { pdf.drag = D_LINE; return; } /* its end placed by the next click */
         line_points(bx, by);
     }
     pdf.npts = 0;
@@ -1393,20 +1246,10 @@ static void tool_press(const struct pointer_event *e, int page, double px, doubl
 {
     if (!can_annotate() || page < 0) return;
     tool_settings();
-    pdf.dpage = page;
-    pdf.ax = pdf.bx = px;
-    pdf.ay = pdf.by = py;
-    pdf.press_x = e->x;
-    pdf.press_y = e->y;
-    pdf.moved = 0;
-    pdf.npts = 0;
-    if (pdf.tool == T_POLYGON) {
-        pdf.drag = D_POLYGON;
-        add_point(px, py);
-        return;
-    }
-    pdf.drag = D_DRAW;
-    if (pdf.tool == T_INK) add_point(px, py);
+    pdf.dpage = page; pdf.ax = pdf.bx = px; pdf.ay = pdf.by = py;
+    pdf.press_x = e->x; pdf.press_y = e->y; pdf.moved = pdf.npts = 0;
+    pdf.drag = pdf.tool == T_POLYGON ? D_POLYGON : D_DRAW;
+    if (pdf.tool == T_POLYGON || pdf.tool == T_INK) add_point(px, py);
 }
 
 /* A click while a line's end or a polygon's corners are placed. */
@@ -1414,23 +1257,15 @@ static void tool_click(const struct pointer_event *e)
 {
     double bx = pdf.bx, by = pdf.by;
     constrained(&bx, &by);
-    if (pdf.drag == D_LINE) {
-        pdf.drag = D_NONE;
-        line_points(bx, by);
-        return;
-    }
+    if (pdf.drag == D_LINE) { pdf.drag = D_NONE; line_points(bx, by); return; }
     /* Okular's polygon: closed by a click on its first corner. */
     double fx, fy;
     to_screen(pdf.dpage, pdf.pts[0], pdf.pts[1], &fx, &fy);
     if (pdf.npts >= 3 && fabs(e->x - fx) <= 8 * scale && fabs(e->y - fy) <= 8 * scale) {
-        pdf.drag = D_NONE;
-        create_points(T_POLYGON);
-        pdf.npts = 0;
-        return;
+        pdf.drag = D_NONE; create_points(T_POLYGON); pdf.npts = 0; return;
     }
     if (pdf.npts < VIEW_PDF_POINTS) add_point(bx, by);
-    pdf.ax = bx;
-    pdf.ay = by;
+    pdf.ax = bx; pdf.ay = by;
 }
 
 /* Pointer ownership was lost during a held annotation drag.  The line and
@@ -1438,18 +1273,10 @@ static void tool_click(const struct pointer_event *e)
  * preview until the next click, so a cancelled release must not erase it. */
 static void pdf_drag_cancel(void)
 {
-    if (pdf.drag == D_DRAW) {
-        pdf.drag = D_NONE;
-        pdf.npts = 0;
-        pdf.moved = 0;
-        ui.dirty = 1;
-    } else if (pdf.drag == D_SELECT) {
-        pdf.drag = D_NONE;
-        pdf.bx = pdf.ax;
-        pdf.by = pdf.ay;
-        pdf.moved = 0;
-        ui.dirty = 1;
-    }
+    if (pdf.drag != D_DRAW && pdf.drag != D_SELECT) return;
+    if (pdf.drag == D_DRAW) pdf.npts = 0;
+    else { pdf.bx = pdf.ax; pdf.by = pdf.ay; }
+    pdf.drag = D_NONE; pdf.moved = 0; ui.dirty = 1;
 }
 
 /* Events while a press is held, or a line or polygon is placed. */
@@ -1495,10 +1322,7 @@ static void delete_selected(void)
 {
     const struct view_annot *a = selected();
     if (!a) return;
-    if (!annot_editable(a)) {
-        toast(1, _("This annotation cannot be deleted."));
-        return;
-    }
+    if (!annot_editable(a)) { toast(1, _("This annotation cannot be deleted.")); return; }
     struct job j = annot_job(VIEW_PDF_DELETE, pdf.spage, a->object, a->generation);
     push_job(&j, 0);
 }
@@ -1508,10 +1332,7 @@ static void update_selected(unsigned mask, uint32_t rgb, float opacity, float wi
     const struct view_annot *a = selected();
     if (!a) return;
     struct job j = annot_job(VIEW_PDF_UPDATE, pdf.spage, a->object, a->generation);
-    j.req.mask = mask;
-    job_color(&j, rgb);
-    j.req.opacity = opacity;
-    j.req.width = width;
+    j.req.mask = mask; job_color(&j, rgb); j.req.opacity = opacity; j.req.width = width;
     if (icon) str_copy(j.req.icon, sizeof j.req.icon, icon);
     push_job(&j, 0);
 }
@@ -1522,23 +1343,13 @@ static void edit_selected(int what)
     const struct view_annot *a = selected();
     char q[400];
     if (!a) return;
-    if (!annot_editable(a) || (what == E_CONTENTS && (a->flags & AF_LOCKED_CONTENTS))) {
-        toast(1, _("The text of this annotation cannot be changed."));
-        return;
-    }
-    if (a->truncated) {
-        toast(1, _("This annotation's text is too long to edit here."));
-        return;
-    }
-    pdf.ed.page = pdf.spage;
-    pdf.ed.object = a->object;
-    pdf.ed.gen = a->generation;
+    if (!annot_editable(a) || (what == E_CONTENTS && (a->flags & AF_LOCKED_CONTENTS))) { toast(1, _("The text of this annotation cannot be changed.")); return; }
+    if (a->truncated) { toast(1, _("This annotation's text is too long to edit here.")); return; }
+    pdf.ed.page = pdf.spage; pdf.ed.object = a->object; pdf.ed.gen = a->generation;
     if (what == E_CONTENTS) {
         snprintf(q, sizeof q, "%s (%.100s):", annot_caption(a), a->author[0] ? a->author : _("Unknown"));
         edit_open(E_CONTENTS, q, a->contents, VIEW_TEXT - 1, 0, 1);
-    } else {
-        edit_open(E_AUTHOR, _("Author:"), a->author, sizeof a->author - 1, 0, 0);
-    }
+    } else edit_open(E_AUTHOR, _("Author:"), a->author, sizeof a->author - 1, 0, 0);
 }
 
 static uint32_t annot_rgb(const struct view_annot *a)
@@ -1591,10 +1402,7 @@ static void annot_properties(int col, int row)
 {
     const struct view_annot *a = selected();
     if (!a) return;
-    if (!annot_editable(a)) {
-        toast(1, _("This annotation cannot be changed here."));
-        return;
-    }
+    if (!annot_editable(a)) { toast(1, _("This annotation cannot be changed here.")); return; }
     struct item it[8];
     char label[6][160];
     int n = 0, type = a->type;
@@ -1646,46 +1454,27 @@ static int pdf_pointer(const struct pointer_event *e, int in_area)
     if (pdf.forms && i >= 0) {
         int k = field_at(i, px, py);
         if (k >= 0) {
-            ui.focus = FOCUS_DOC;
             int col, row;
+            ui.focus = FOCUS_DOC;
             field_cell(i, &doc.page[i].field[k], &col, &row);
             field_activate(i, k, col, row);
             return 1;
         }
     }
-    if (pdf.tool) {
-        ui.focus = FOCUS_DOC;
-        unselect();
-        tool_press(e, i, px, py);
-        return 1;
-    }
+    if (pdf.tool) { ui.focus = FOCUS_DOC; unselect(); tool_press(e, i, px, py); return 1; }
     if (settings.tool != TOOL_BROWSE) return 0;
     int h = pdf.sobject ? handle_at(e->x, e->y) : 0, page = h ? pdf.spage : i, k = -1;
     if (h) annot_find(pdf.spage, pdf.sobject, pdf.sgen, &k);
     else if (i >= 0) k = annot_at(i, px, py);
-    if (k < 0) {
-        /* Okular: a click outside cancels the selection; the press is Browse's. */
-        if (pdf.sobject) unselect();
-        return 0;
-    }
+    if (k < 0) { if (pdf.sobject) unselect(); return 0; } /* Okular: outside click unselects */
     const struct view_annot *a = &doc.page[page].annot[k];
     ui.focus = FOCUS_DOC;
     select_annot(page, a);
-    if (e->clicks >= 2) {
-        edit_selected(E_CONTENTS);
-        return 1;
-    }
+    if (e->clicks >= 2) { edit_selected(E_CONTENTS); return 1; }
     if (h ? annot_resizable(a) : annot_movable(a)) {
-        pdf.drag = D_SELECT;
-        pdf.dpage = page;
-        pdf.handle = h;
-        pdf.orig = annot_rect(a);
+        pdf.drag = D_SELECT; pdf.dpage = page; pdf.handle = h; pdf.orig = annot_rect(a);
         point_clamped(page, e->x, e->y, &pdf.ax, &pdf.ay);
-        pdf.bx = pdf.ax;
-        pdf.by = pdf.ay;
-        pdf.press_x = e->x;
-        pdf.press_y = e->y;
-        pdf.moved = 0;
+        pdf.bx = pdf.ax; pdf.by = pdf.ay; pdf.press_x = e->x; pdf.press_y = e->y; pdf.moved = 0;
     }
     return 1;
 }
@@ -1713,17 +1502,13 @@ static void choose_tool(int t)
 {
     if (!can_annotate()) return;
     tool_settings();
-    pdf.drag = D_NONE;
-    pdf.npts = 0;
+    pdf.drag = D_NONE; pdf.npts = 0;
     /* Okular: the tool's button again stops annotating. */
     pdf.tool = pdf.tool == t ? T_NONE : t;
     cursor_shape(CURSOR_ARROW);
     if (pdf.tool) {
         unselect();
-        if (!pdf.toolbar) {
-            pdf.toolbar = 1;
-            pdf_relayout();
-        }
+        if (!pdf.toolbar) { pdf.toolbar = 1; pdf_relayout(); }
         if (settings.tool != TOOL_BROWSE) do_action(A_BROWSE);
     }
     ui.dirty = 1;
@@ -1735,17 +1520,14 @@ static void tool_setting(int k, int col, int row)
     int t = pdf.tool, picked;
     float v;
     tool_settings();
-    if (k == 4) {
-        pdf.keep = !pdf.keep;
-    } else if (k == 5) {
-        do_action(A_ANNOTATE);
-    } else if (k == 3) {
+    if (k == 4) pdf.keep = !pdf.keep;
+    else if (k == 5) do_action(A_ANNOTATE);
+    else if (k == 3) {
         if ((picked = pdf_pick_name(col, row, stamps, (int)(sizeof stamps / sizeof *stamps), pdf.stamp)) < 0) return;
         str_copy(pdf.stamp, sizeof pdf.stamp, stamps[picked]);
         if (pdf.tool != T_STAMP) choose_tool(T_STAMP);
-    } else if (!t) {
-        toast(0, _("Choose an annotation tool first."));
-    } else {
+    } else if (!t) toast(0, _("Choose an annotation tool first."));
+    else {
         if (k == 0 && (picked = pdf_pick_color(col, row, pdf.set[t].rgb)) >= 0) pdf.set[t].rgb = (uint32_t)picked;
         else if (k == 1 && (v = pdf_pick_value(col, row, 0, pdf.set[t].width)) >= 0) pdf.set[t].width = v;
         else if (k == 2 && (v = pdf_pick_value(col, row, 1, pdf.set[t].opacity)) >= 0) pdf.set[t].opacity = v;
@@ -1756,10 +1538,7 @@ static void tool_setting(int k, int col, int row)
 static void pdf_action(int a)
 {
     const struct view_annot *s = selected();
-    if ((a == A_SAVE || a == A_SAVE_AS) && !pdf_on()) {
-        toast(0, _("Only a PDF's changes can be saved."));
-        return;
-    }
+    if ((a == A_SAVE || a == A_SAVE_AS) && !pdf_on()) { toast(0, _("Only a PDF's changes can be saved.")); return; }
     switch (a) {
     case A_SAVE:
         if (pdf_modified() && !pdf_writes) {
@@ -1775,43 +1554,26 @@ static void pdf_action(int a)
     case A_UNDO:
     case A_REDO:
         if (!pdf_on()) break;
-        if (!(pdf.flags & (a == A_UNDO ? VIEW_PDF_CAN_UNDO : VIEW_PDF_CAN_REDO))) {
+        if (!(pdf.flags & (a == A_UNDO ? VIEW_PDF_CAN_UNDO : VIEW_PDF_CAN_REDO)))
             toast(0, a == A_UNDO ? _("There is nothing to undo.") : _("There is nothing to redo."));
-        } else {
-            struct job j = new_job(J_PDF_EDIT, a == A_UNDO ? VIEW_PDF_UNDO : VIEW_PDF_REDO);
-            push_job(&j, 0);
-        }
+        else { struct job j = new_job(J_PDF_EDIT, a == A_UNDO ? VIEW_PDF_UNDO : VIEW_PDF_REDO); push_job(&j, 0); }
         break;
     case A_ANNOTATE:
-        if (!pdf_on()) {
-            toast(0, _("Annotations can be added to PDF documents."));
-            break;
-        }
-        pdf.toolbar = !pdf.toolbar;
-        pdf.drag = D_NONE;
+        if (!pdf_on()) { toast(0, _("Annotations can be added to PDF documents.")); break; }
+        pdf.toolbar = !pdf.toolbar; pdf.drag = D_NONE;
         if (!pdf.toolbar) pdf.tool = T_NONE;
         else if (settings.tool != TOOL_BROWSE) do_action(A_BROWSE); /* Okular: annotating is in Browse */
         pdf_relayout();
         break;
     case A_SHOW_FORMS:
-        if (!(pdf.flags & VIEW_PDF_HAS_FORMS)) {
-            toast(0, _("This document has no forms."));
-            break;
-        }
+        if (!(pdf.flags & VIEW_PDF_HAS_FORMS)) { toast(0, _("This document has no forms.")); break; }
         pdf.forms = !pdf.forms;
         if (!pdf.forms) pdf.fobject = 0;
-        if (pdf.forms_closed) {
-            pdf.forms_closed = 0;
-            pdf_relayout();
-        }
+        if (pdf.forms_closed) { pdf.forms_closed = 0; pdf_relayout(); }
         ui.dirty = 1;
         break;
     case A_ANNOT_OPEN: edit_selected(E_CONTENTS); break;
-    case A_ANNOT_COPY:
-        if (s && s->contents[0]) {
-            toast_copied(clipboard_set(0, s->contents, strlen(s->contents)));
-        }
-        break;
+    case A_ANNOT_COPY: if (s && s->contents[0]) toast_copied(clipboard_set(0, s->contents, strlen(s->contents))); break;
     case A_ANNOT_DELETE: delete_selected(); break;
     case A_ANNOT_PROPERTIES: annot_properties(ptr.x / cw, (ptr.y - top) / ch); break;
     }
@@ -1826,17 +1588,9 @@ static int pdf_key_global(int key, int mods)
     int a = !pdf_on() ? A_NONE : act == ACT_SAVE ? A_SAVE : act == ACT_SAVE_AS ? A_SAVE_AS :
             undo && act == ACT_UNDO ? A_UNDO : undo && act == ACT_REDO ? A_REDO : A_NONE;
     if (key == K_F1 + 5 && !mods) a = A_ANNOTATE;
-    if (a != A_NONE) {
-        do_action(a);
-        return 1;
-    }
+    if (a != A_NONE) { do_action(a); return 1; }
     if (mods == KEYS_ALT && key >= '0' && key <= '9') {
-        for (int t = 1; t < T_COUNT; t++) {
-            if (tools[t].alt == key) {
-                choose_tool(t);
-                return 1;
-            }
-        }
+        for (int t = 1; t < T_COUNT; t++) if (tools[t].alt == key) { choose_tool(t); return 1; }
         if (key == '9') toast(0, _("The Arrow tool needs line endings, which cannot be set yet."));
         return key == '9';
     }
@@ -1853,24 +1607,12 @@ static int pdf_key_doc(int key, int mods)
         else if (pdf.sobject) unselect();
         else if (pdf.fobject) pdf.fobject = 0;
         else return 0;
-        pdf.npts = 0;
-        ui.dirty = 1;
-        return 1;
+        pdf.npts = 0; ui.dirty = 1; return 1;
     }
-    if (act == ACT_DELETE && pdf.sobject) {
-        delete_selected();
-        return 1;
-    }
-    if (pdf.toolbar && !mods && key >= '1' && key <= '9') {
-        choose_tool(key - '0');
-        return 1;
-    }
-    if (pdf.forms && (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD)) {
-        focus_next(act == ACT_PREV_FIELD ? -1 : 1);
-        return 1;
-    }
-    if (pdf.forms && pdf.fobject) return field_key(key, mods);
-    return 0;
+    if (act == ACT_DELETE && pdf.sobject) { delete_selected(); return 1; }
+    if (pdf.toolbar && !mods && key >= '1' && key <= '9') { choose_tool(key - '0'); return 1; }
+    if (pdf.forms && (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD)) { focus_next(act == ACT_PREV_FIELD ? -1 : 1); return 1; }
+    return pdf.forms && pdf.fobject ? field_key(key, mods) : 0;
 }
 
 /* The sidebar's panels: Okular's Annotations (by page: an annotation's
@@ -1936,21 +1678,6 @@ static void sig_line(int sig, int detail, const char *fmt, ...)
     slines[nslines++].sig = sig;
 }
 
-/* No verifier here: a signed field's validity and certificate are unchecked,
- * in Okular's words for that; anything else the renderer said is shown as
- * not verified, never as valid. */
-static const char *digest_text(const struct view_signature *s)
-{
-    return s->digest == VIEW_SIG_UNAVAILABLE ? _("Validity: unavailable (no signature verifier here: not checked)")
-                                             : _("The signature could not be verified.");
-}
-
-static const char *certificate_text(const struct view_signature *s)
-{
-    return s->certificate == VIEW_SIG_UNAVAILABLE ? _("Certificate has not yet been verified.")
-                                                  : _("Unknown issue with Certificate or corrupted data.");
-}
-
 static int sig_build(void)
 {
     nslines = 0;
@@ -1971,13 +1698,15 @@ static int sig_build(void)
         /* TRANSLATORS: %d is the signature revision number; %.200s is the signer's name. */
         sig_line(k, 0, _("Rev. %d: Signed By %.200s"), ++rev, s->name[0] ? s->name : _("Unknown"));
         sig_line(k, 1, "%s", _("(the name the document gives, not verified)"));
-        sig_line(k, 1, "%s", digest_text(s));
-        sig_line(k, 1, "%s", certificate_text(s));
+        /* No verifier here: signed fields' digest and certificate are unchecked, never valid. */
+        sig_line(k, 1, "%s", s->digest == VIEW_SIG_UNAVAILABLE ?
+                 _("Validity: unavailable (no signature verifier here: not checked)") : _("The signature could not be verified."));
+        sig_line(k, 1, "%s", s->certificate == VIEW_SIG_UNAVAILABLE ?
+                 _("Certificate has not yet been verified.") : _("Unknown issue with Certificate or corrupted data."));
         if (s->changes == 0) sig_line(k, 1, "%s", _("Changes: none since signing"));
         /* TRANSLATORS: %d is the number of saved revisions after the signature. */
         else if (s->changes > 0) sig_line(k, 1, _("Changes: changed (by the revision saved %d later)"), s->changes);
-        else if (s->changes == -1) sig_line(k, 1, "%s", _("Changes: changed (by the unsaved changes)"));
-        else sig_line(k, 1, "%s", _("Changes: unavailable"));
+        else sig_line(k, 1, "%s", s->changes == -1 ? _("Changes: changed (by the unsaved changes)") : _("Changes: unavailable"));
         if (s->modified) sig_line(k, 1, "%s", _("The document has unsaved changes."));
         if (s->date[0]) sig_line(k, 1, _("Signing Time: %.60s"), s->date);
         if (s->reason[0]) sig_line(k, 1, _("Reason: %.200s"), s->reason);
@@ -2003,8 +1732,7 @@ static int pdf_sidebar_tabs(int col)
     return col;
 }
 
-/* The panel shown, of these two: its rows (annotations: a page's heading or
- * an annotation; signatures: their lines), its selected and first rows. */
+/* The panel shown, of these two: its rows (annotations or signatures), selected and first. */
 static int pdf_list(int **sel, int **first, int *loading)
 {
     int annots = ui.tab == TAB_ANNOTATIONS;
@@ -2014,26 +1742,20 @@ static int pdf_list(int **sel, int **first, int *loading)
     return annots ? annot_rows(loading) : sig_build();
 }
 
-/* An annotation row chosen: its page, the annotation selected. */
-static void annot_row_go(int k)
+static void pdf_row_go(int tab, int k)
 {
-    int loading;
-    if (k < 0 || k >= annot_rows(&loading)) return;
-    const struct arow *r = &arows[k];
-    if (r->index < 0) {
-        go(pos_page(r->page));
-        return;
+    if (tab == TAB_ANNOTATIONS) {
+        int loading;
+        if (k < 0 || k >= annot_rows(&loading)) return;
+        const struct arow *r = &arows[k];
+        if (r->index < 0) { go(pos_page(r->page)); return; }
+        const struct view_annot *a = &doc.page[r->page].annot[r->index];
+        go(pos_point(r->page, 0, fmax(0, fmin(a->y0, a->y1) - 24)));
+        select_annot(r->page, a);
+    } else if (k >= 0 && k < sig_build()) {
+        const struct view_signature *s = &pdf.sig[slines[k].sig];
+        if (s->page >= 0 && s->page < doc.pages) go(pos_page(s->page));
     }
-    const struct view_annot *a = &doc.page[r->page].annot[r->index];
-    go(pos_point(r->page, 0, fmax(0, fmin(a->y0, a->y1) - 24)));
-    select_annot(r->page, a);
-}
-
-static void sig_row_go(int k)
-{
-    if (k < 0 || k >= sig_build()) return;
-    const struct view_signature *s = &pdf.sig[slines[k].sig];
-    if (s->page >= 0 && s->page < doc.pages) go(pos_page(s->page));
 }
 
 static int pdf_draw_sidebar(void)
@@ -2041,10 +1763,7 @@ static int pdf_draw_sidebar(void)
     if (ui.tab != TAB_ANNOTATIONS && ui.tab != TAB_SIGNATURES) return 0;
     char text[600], line[700];
     int *sel, *first, loading, focus = ui.focus == FOCUS_SIDEBAR;
-    if (!pdf_on()) {
-        screen_text(0, 3, _("Not a PDF"), DIM, BG);
-        return 1;
-    }
+    if (!pdf_on()) { screen_text(0, 3, _("Not a PDF"), DIM, BG); return 1; }
     int n = pdf_list(&sel, &first, &loading);
     if (!n) {
         screen_text(0, 3, ui.tab == TAB_SIGNATURES ? (pdf.sigs == 2 ? _("No signatures") : _("Reading the signatures...")) :
@@ -2064,9 +1783,7 @@ static int pdf_draw_sidebar(void)
                 snprintf(line, sizeof line, "  %s", text);
                 mark = pdf.sobject == an->object && pdf.sgen == an->generation && pdf.spage == a->page;
             }
-        } else {
-            snprintf(line, sizeof line, "%s", slines[k].text);
-        }
+        } else snprintf(line, sizeof line, "%s", slines[k].text);
         list_row(0, r, side_cols - 1, line, focus && k == *sel, mark ? LINK : FG,
                  (ui.tab == TAB_ANNOTATIONS ? HIT_PDF_ANNOT : HIT_PDF_SIG) + k);
     }
@@ -2077,13 +1794,9 @@ static int pdf_key_sidebar(int key, int mods)
 {
     if (ui.tab != TAB_ANNOTATIONS && ui.tab != TAB_SIGNATURES) return 0;
     int *sel, *first, loading, n = pdf_list(&sel, &first, &loading), act = key_list_action(key, mods);
-    if (key == '\n') {
-        if (ui.tab == TAB_ANNOTATIONS) annot_row_go(*sel);
-        else sig_row_go(*sel);
-    } else if (!list_move(key, sel, n, side_last() - 3) &&
-               (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD || act == ACT_CANCEL)) {
+    if (key == '\n') pdf_row_go(ui.tab, *sel);
+    else if (!list_move(key, sel, n, side_last() - 3) && (act == ACT_NEXT_FIELD || act == ACT_PREV_FIELD || act == ACT_CANCEL))
         ui.focus = FOCUS_DOC;
-    }
     *sel = base_clamp(*sel, 0, n > 0 ? n - 1 : 0);
     ui.dirty = 1;
     return 1;
@@ -2100,40 +1813,22 @@ static int pdf_wheel_sidebar(int wheel)
 
 static int pdf_click(int id, const struct pointer_event *e)
 {
-    if (id >= HIT_PDF_SIG && id < HIT_PDF_SIG + 500000) {
+    if (id >= HIT_PDF_ANNOT && id < HIT_PDF_SIG + 500000) {
+        int sig = id >= HIT_PDF_SIG;
         ui.focus = FOCUS_SIDEBAR;
-        pdf.ssel = id - HIT_PDF_SIG;
-        sig_row_go(pdf.ssel);
-        return 1;
-    }
-    if (id >= HIT_PDF_ANNOT && id < HIT_PDF_SIG) {
-        ui.focus = FOCUS_SIDEBAR;
-        pdf.asel = id - HIT_PDF_ANNOT;
-        annot_row_go(pdf.asel);
-        return 1;
-    }
-    if (id >= HIT_PDF_TOOL && id < HIT_PDF_TOOL + T_COUNT) {
-        choose_tool(id - HIT_PDF_TOOL);
-        return 1;
-    }
-    if (id >= HIT_PDF_SET && id < HIT_PDF_SET + 6) {
-        tool_setting(id - HIT_PDF_SET, e->col, e->row + 1);
-        return 1;
-    }
-    if (id >= HIT_PDF_BAR && id < HIT_PDF_BAR + 4) {
+        *(sig ? &pdf.ssel : &pdf.asel) = id - (sig ? HIT_PDF_SIG : HIT_PDF_ANNOT);
+        pdf_row_go(sig ? TAB_SIGNATURES : TAB_ANNOTATIONS, sig ? pdf.ssel : pdf.asel);
+    } else if (id >= HIT_PDF_TOOL && id < HIT_PDF_TOOL + T_COUNT) choose_tool(id - HIT_PDF_TOOL);
+    else if (id >= HIT_PDF_SET && id < HIT_PDF_SET + 6) tool_setting(id - HIT_PDF_SET, e->col, e->row + 1);
+    else if (id >= HIT_PDF_BAR && id < HIT_PDF_BAR + 4) {
         switch (id - HIT_PDF_BAR) {
         case 0: do_action(A_SHOW_FORMS); break;
         case 1: pdf.forms_closed = 1; pdf_relayout(); break;
-        case 2:
-            if (!settings.sidebar) sidebar(1);
-            ui.tab = TAB_SIGNATURES;
-            ui.focus = FOCUS_SIDEBAR;
-            break;
+        case 2: if (!settings.sidebar) sidebar(1); ui.tab = TAB_SIGNATURES; ui.focus = FOCUS_SIDEBAR; break;
         case 3: pdf.sigbar_closed = 1; pdf_relayout(); break;
         }
-        return 1;
-    }
-    return 0;
+    } else return 0;
+    return 1;
 }
 
 static void pdf_menu_items(int m, struct item *it, int *n)
@@ -2142,21 +1837,15 @@ static void pdf_menu_items(int m, struct item *it, int *n)
     if (m == 0) {
         it[(*n)++] = (struct item){ _("Save"), "Ctrl+S", A_SAVE, 0 };
         it[(*n)++] = (struct item){ _("Save As..."), "Ctrl+Shift+S", A_SAVE_AS, 0 };
-    } else if (m == 2 && (pdf.flags & VIEW_PDF_HAS_FORMS)) {
-        it[(*n)++] = (struct item){ _("Show Forms"), "", A_SHOW_FORMS, pdf.forms };
-    } else if (m == 4) {
-        it[(*n)++] = (struct item){ _("Annotations"), "F6", A_ANNOTATE, pdf.toolbar };
-    }
+    } else if (m == 2 && (pdf.flags & VIEW_PDF_HAS_FORMS)) it[(*n)++] = (struct item){ _("Show Forms"), "", A_SHOW_FORMS, pdf.forms };
+    else if (m == 4) it[(*n)++] = (struct item){ _("Annotations"), "F6", A_ANNOTATE, pdf.toolbar };
 }
 
 /* Everything back to how it starts (view.c's forget). */
 static void pdf_reset(void)
 {
-    free(pdf.sig);
-    free(arows);
-    free(slines);
-    arows = NULL;
-    slines = NULL;
+    free(pdf.sig); free(arows); free(slines);
+    arows = NULL; slines = NULL;
     narows = arows_size = nslines = 0;
     memset(&pdf, 0, sizeof pdf);
     pdf.keep = 1; /* Okular's AnnotationContinuousMode */

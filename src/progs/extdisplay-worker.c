@@ -183,27 +183,17 @@ static void reset_dmabuf_slots(void)
 {
     memset(session.slot_busy, 0, sizeof session.slot_busy);
     memset(session.slot_exported, 0, sizeof session.slot_exported);
-    session.ready_slot = -1;
-    session.last_sent_slot = -1;
+    session.ready_slot = session.last_sent_slot = -1;
 }
 
 static int prepare_dmabuf_slot(void)
 {
     if (session.dmabuf_off || !session.decoder) return 0;
     int slot = session.ready_slot;
-    if (slot >= 0 && session.slot_busy[slot]) {
-        /* Defensive guard: never write into a slot owned by the frontend. */
-        slot = -1;
-        session.ready_slot = -1;
-    }
-    if (slot < 0) {
-        for (int s = 0; s < (int)EXTDISPLAY_DMABUF_SLOTS; s++) {
-            if (!session.slot_busy[s]) {
-                slot = s;
-                break;
-            }
-        }
-    }
+    /* Defensive guard: never write into a slot owned by the frontend. */
+    if (slot >= 0 && session.slot_busy[slot]) slot = session.ready_slot = -1;
+    for (int s = 0; slot < 0 && s < (int)EXTDISPLAY_DMABUF_SLOTS; s++)
+        if (!session.slot_busy[s]) slot = s;
     if (slot < 0) return -1; /* all slots currently owned by frontend; wait for ACK */
     if (extdisplay_decoder_prepare_dmabuf(session.decoder, (uint32_t)slot) <= 0) {
         session.ready_slot = -1;
@@ -213,63 +203,56 @@ static int prepare_dmabuf_slot(void)
     return 1;
 }
 
-static int send_latest(void);
-
-static int send_ready_slot(void)
-{
-    if (session.frame_pending || session.ready_slot < 0 || session.dmabuf_off) return 0;
-    int s = session.ready_slot;
-    uint32_t gen = extdisplay_decoder_dmabuf_gen(session.decoder);
-    if (!gen) {
-        session.ready_slot = -1;
-        return 0;
-    }
-    struct extdisplay_dmabuf info = { .slot = (uint32_t)s, .generation = gen };
-    int dmabuf_fds[EXTDISPLAY_DMABUF_MAX_PLANES] = { -1, -1, -1, -1 };
-    unsigned nfds = 0;
-    if (!session.slot_exported[s]) {
-        if (extdisplay_decoder_export_slot(session.decoder, (uint32_t)s, dmabuf_fds, &info) <= 0 ||
-            info.num_objects < 1 || info.num_objects > EXTDISPLAY_DMABUF_MAX_PLANES) {
-            for (unsigned i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) {
-                if (dmabuf_fds[i] >= 0) close(dmabuf_fds[i]);
-            }
-            session.dmabuf_off = 1;
-            reset_dmabuf_slots();
-            return send_latest();
-        }
-        nfds = info.num_objects;
-    }
-    struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_DMABUF, .width = session.width, .height = session.height,
-                                .length = sizeof info };
-    memcpy(m.text, &info, sizeof info);
-    if (send_picture(&m, dmabuf_fds, nfds) < 0) return -1;
-    if (session.frame_pending) {
-        session.ready_slot = -1;
-        if (nfds) session.slot_exported[s] = 1;
-        session.slot_busy[s] = 1;
-        session.last_sent_slot = s;
-    }
-    return 0;
-}
-
+/* Send the ready dma-buf slot (exporting PRIME fds once) or fall back to CPU memfd. */
 static int send_latest(void)
 {
+    if (session.frame_pending) return 0;
+    for (;;) {
+        if (session.ready_slot < 0 && !session.dmabuf_off) {
+            if (!extdisplay_decoder_size(session.decoder, NULL, NULL)) return 0;
+            if (prepare_dmabuf_slot() < 0) return 0;
+        }
+        if (session.ready_slot < 0 || session.dmabuf_off) break;
+        int s = session.ready_slot;
+        uint32_t gen = extdisplay_decoder_dmabuf_gen(session.decoder);
+        if (!gen) {
+            session.ready_slot = -1;
+            return 0;
+        }
+        struct extdisplay_dmabuf info = { .slot = (uint32_t)s, .generation = gen };
+        int dmabuf_fds[EXTDISPLAY_DMABUF_MAX_PLANES] = { -1, -1, -1, -1 };
+        unsigned nfds = 0;
+        if (!session.slot_exported[s]) {
+            if (extdisplay_decoder_export_slot(session.decoder, (uint32_t)s, dmabuf_fds, &info) <= 0 ||
+                info.num_objects < 1 || info.num_objects > EXTDISPLAY_DMABUF_MAX_PLANES) {
+                for (unsigned i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++)
+                    if (dmabuf_fds[i] >= 0) close(dmabuf_fds[i]);
+                session.dmabuf_off = 1;
+                reset_dmabuf_slots();
+                continue;
+            }
+            nfds = info.num_objects;
+        }
+        struct extdisplay_ipc m = { .op = EXTDISPLAY_IPC_DMABUF, .width = session.width, .height = session.height,
+                                    .length = sizeof info };
+        memcpy(m.text, &info, sizeof info);
+        if (send_picture(&m, dmabuf_fds, nfds) < 0) return -1;
+        if (session.frame_pending) {
+            session.ready_slot = -1;
+            if (nfds) session.slot_exported[s] = 1;
+            session.slot_busy[s] = 1;
+            session.last_sent_slot = s;
+        }
+        return 0;
+    }
     uint32_t w, h;
     size_t size;
-    if (session.frame_pending) return 0;
-    if (session.ready_slot >= 0) return send_ready_slot();
     if (!extdisplay_decoder_size(session.decoder, &w, &h)) return 0;
-    if (!session.dmabuf_off) {
-        int prep = prepare_dmabuf_slot();
-        if (prep > 0) return send_ready_slot();
-        if (prep < 0) return 0;
-    }
     if (extdisplay_dimensions(w, h, &size) < 0) return -1;
     int fd = memfd_create("extdisplay-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return -1;
     uint32_t *dest = ftruncate(fd, (off_t)size) == 0
-                         ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-                         : MAP_FAILED;
+                         ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (dest == MAP_FAILED) {
         close(fd);
         return -1;
@@ -333,11 +316,7 @@ static int receive(void *unused, const unsigned char *data, size_t n)
         }
         if (r > 0) {
             session.decode_errors = 0;
-            if (!session.dmabuf_off) {
-                int prep = prepare_dmabuf_slot();
-                if (prep > 0) return !session.frame_pending && send_ready_slot() < 0 ? fail_with("frontend-err") : 0;
-                if (prep < 0) return 0;
-            }
+            if (!session.dmabuf_off && prepare_dmabuf_slot() < 0) return 0;
             return !session.frame_pending && send_latest() < 0 ? fail_with("frontend-err") : 0;
         }
         return 0;
@@ -345,8 +324,7 @@ static int receive(void *unused, const unsigned char *data, size_t n)
     case EXTDISPLAY_MSG_PING: {
         char s[96];
         int len = snprintf(s, sizeof s, "{\"type\":\"pong\",\"t\":%lld}", (long long)c.timestamp);
-        if (enqueue(s, (size_t)len) < 0) return -1;
-        return flush();
+        return enqueue(s, (size_t)len) < 0 ? -1 : flush();
     }
     case EXTDISPLAY_MSG_CLOSING:
         return fail_with("peer-closing");
@@ -355,28 +333,6 @@ static int receive(void *unused, const unsigned char *data, size_t n)
     }
     return 0;
 }
-
-#ifndef EXTDISPLAY_WORKER_TEST_NO_SANDBOX
-/* No new sockets, connections, programs, processes, threads or signals to
- * others: the two inherited AF_UNIX descriptors are all it talks through. */
-static int seccomp(void)
-{
-#define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
-                   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
-    struct sock_filter filter[] = {
-        DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
-        DENY(accept), DENY(accept4), DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
-#ifdef SYS_fork
-        DENY(fork), DENY(vfork),
-#endif
-        DENY(ptrace), DENY(kill), DENY(tkill), DENY(tgkill), DENY(pidfd_open),
-        DENY(process_vm_readv), DENY(process_vm_writev),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    };
-#undef DENY
-    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
-}
-#endif
 
 static int sandbox(int hw)
 {
@@ -391,14 +347,29 @@ static int sandbox(int hw)
      * descriptors rather than 64 to avoid EMFILE during slot exports. */
     struct rlimit memory = { 2560ul << 20, 2560ul << 20 }, files = { hw ? 256 : 16, hw ? 256 : 16 },
                   none = { 0, 0 }, frame = { 64ul << 20, 64ul << 20 };
+#define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
+                   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+    /* No new sockets, connections, programs, processes, threads or signals to
+     * others: the two inherited AF_UNIX descriptors are all it talks through. */
+    struct sock_filter filter[] = {
+        DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
+        DENY(accept), DENY(accept4), DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
+#ifdef SYS_fork
+        DENY(fork), DENY(vfork),
+#endif
+        DENY(ptrace), DENY(kill), DENY(tkill), DENY(tgkill), DENY(pidfd_open),
+        DENY(process_vm_readv), DENY(process_vm_writev),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+#undef DENY
     if (!getuid() || getuid() != geteuid() || getgid() != getegid() || getgroups(0, NULL) != 0 ||
         prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 || prctl(PR_SET_DUMPABLE, 0) < 0 ||
         setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
         setrlimit(RLIMIT_CORE, &none) < 0 || setrlimit(RLIMIT_NPROC, &none) < 0 ||
-        setrlimit(RLIMIT_FSIZE, &frame) < 0) {
+        setrlimit(RLIMIT_FSIZE, &frame) < 0)
         return -1;
-    }
-    return base_landlock_deny_all() == 0 && seccomp() == 0 ? 0 : -1;
+    return base_landlock_deny_all() == 0 &&
+           base_seccomp_install(filter, sizeof filter / sizeof filter[0]) == 0 ? 0 : -1;
 #endif
 }
 
@@ -529,13 +500,9 @@ int main(void)
         if ((p[0].revents & POLLIN) && (r = frontend()) != 0) break;
         if ((p[0].revents & POLLOUT) && session.phase == STREAMING) {
             if (flush_pending_caps(0) < 0) break;
-            if (!session.frame_pending) {
-                if (session.ready_slot >= 0) {
-                    if (send_ready_slot() < 0) { fail_reason = "frontend-err"; break; }
-                } else if (session.dmabuf_off && send_latest() < 0) {
-                    fail_reason = "frontend-err";
-                    break;
-                }
+            if (!session.frame_pending && (session.ready_slot >= 0 || session.dmabuf_off) && send_latest() < 0) {
+                fail_reason = "frontend-err";
+                break;
             }
         }
         /* Flush outbound input/control to the broker before spending time decoding inbound video. */

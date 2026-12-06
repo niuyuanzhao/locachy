@@ -57,14 +57,6 @@ static struct {
     int cap;
 } docs_shade_cache;
 
-/* path is dir or in it. */
-static int path_under(const char *path, const char *dir)
-{
-    size_t n = strlen(dir);
-    if (strcmp(dir, "/") == 0) return path[0] == '/';
-    return strncmp(path, dir, n) == 0 && (path[n] == '\0' || path[n] == '/');
-}
-
 static const char *last_part(const char *path)
 {
     const char *s = strrchr(path, '/');
@@ -73,9 +65,7 @@ static const char *last_part(const char *path)
 
 static int docs_expanded(const char *path)
 {
-    for (int i = 0; i < ndocs_open_dirs; i++) {
-        if (strcmp(docs_open_dirs[i], path) == 0) return 1;
-    }
+    for (int i = 0; i < ndocs_open_dirs; i++) if (strcmp(docs_open_dirs[i], path) == 0) return 1;
     return 0;
 }
 
@@ -94,10 +84,7 @@ static void docs_set_expanded(const char *path, int on)
     char **more = on ? realloc(docs_open_dirs, (size_t)(ndocs_open_dirs + 1) * sizeof *more) : NULL;
     if (more) {
         docs_open_dirs = more;
-        if ((docs_open_dirs[ndocs_open_dirs] = strdup(path))) {
-            ndocs_open_dirs++;
-            docs_open_dirs_gen++;
-        }
+        if ((docs_open_dirs[ndocs_open_dirs] = strdup(path))) { ndocs_open_dirs++; docs_open_dirs_gen++; }
     }
 }
 
@@ -109,14 +96,13 @@ static int docs_roots(char ***out)
     int n = 0;
     for (int i = 0; roots && i < ndocs; i++) {
         if (!docs[i]->path[0]) continue;
-        char dir[PATH_MAX];
+        char dir[PATH_MAX], other[PATH_MAX];
         doc_dir(docs[i], dir, sizeof dir);
         int held = 0;
         for (int k = 0; k < ndocs && !held; k++) {
-            char other[PATH_MAX];
             if (k == i || !docs[k]->path[0]) continue;
             doc_dir(docs[k], other, sizeof other);
-            held = strcmp(other, dir) != 0 && path_under(dir, other);
+            held = strcmp(other, dir) != 0 && base_path_has_prefix(dir, other);
         }
         for (int k = 0; k < n && !held; k++) held = strcmp(roots[k], dir) == 0;
         if (!held && (roots[n] = strdup(dir))) n++;
@@ -128,27 +114,19 @@ static int docs_roots(char ***out)
                 if (strcmp(last_part(roots[i]), last_part(roots[k])) != 0) continue;
                 for (int j = 0; j < 2; j++) {
                     char *r = roots[j ? k : i], *slash = strrchr(r, '/');
-                    if (slash && slash != r) {
-                        *slash = '\0';
-                        changed = 1;
-                    }
+                    if (slash && slash != r) { *slash = '\0'; changed = 1; }
                 }
             }
         }
         if (!changed) break;
         /* Roots now in another root are its folders. */
-        for (int i = 0; i < n; i++) {
-            for (int k = 0; k < n; k++) {
-                if (k != i && roots[i] && roots[k] && path_under(roots[k], roots[i])) {
-                    free(roots[k]);
-                    roots[k] = NULL;
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < n; k++)
+                if (k != i && roots[i] && roots[k] && base_path_has_prefix(roots[k], roots[i])) {
+                    free(roots[k]); roots[k] = NULL;
                 }
-            }
-        }
         int w = 0;
-        for (int i = 0; i < n; i++) {
-            if (roots[i]) roots[w++] = roots[i];
-        }
+        for (int i = 0; i < n; i++) if (roots[i]) roots[w++] = roots[i];
         n = w;
     }
     *out = roots;
@@ -197,11 +175,10 @@ static void docs_children(struct docrow *rows, int *n, int max, struct docchild 
     if (nk > 1) qsort(kids, (size_t)nk, sizeof *kids, docchild_cmp);
     for (int k = 0; k < nk; k++) {
         struct docchild *c = &kids[k];
-        if (!c->doc && reveal && reveal->path[0] && path_under(reveal->path, c->path)) docs_set_expanded(c->path, 1);
+        if (!c->doc && reveal && reveal->path[0] && base_path_has_prefix(reveal->path, c->path))
+            docs_set_expanded(c->path, 1);
         docs_row(rows, n, max, c->doc, c->path, c->name, depth, c->order);
-        if (!c->doc && (all || docs_expanded(c->path))) {
-            docs_folder(rows, n, max, c->path, depth + 1, all, reveal);
-        }
+        if (!c->doc && (all || docs_expanded(c->path))) docs_folder(rows, n, max, c->path, depth + 1, all, reveal);
     }
 }
 
@@ -215,20 +192,14 @@ static void docs_folder(struct docrow *rows, int *n, int max, const char *dir, i
     size_t dl = strcmp(dir, "/") == 0 ? 0 : strlen(dir);
     for (int i = 0; kids && names && i < ndocs; i++) {
         struct doc *d = docs[i];
-        if (!d->path[0] || !path_under(d->path, dir)) continue;
+        if (!d->path[0] || !base_path_has_prefix(d->path, dir)) continue;
         const char *rest = d->path + dl + 1, *slash = strchr(rest, '/');
-        if (!slash) {
-            kids[nk++] = (struct docchild){ d, NULL, last_part(d->path), i };
-            continue;
-        }
+        if (!slash) { kids[nk++] = (struct docchild){ d, NULL, last_part(d->path), i }; continue; }
         char sub[PATH_MAX];
         snprintf(sub, sizeof sub, "%.*s", (int)(slash - d->path), d->path);
         int k = 0;
         while (k < nk && !(kids[k].path && strcmp(kids[k].path, sub) == 0)) k++;
-        if (k < nk) {
-            if (i < kids[k].order) kids[k].order = i;
-            continue;
-        }
+        if (k < nk) { if (i < kids[k].order) kids[k].order = i; continue; }
         if (!(names[nk] = strdup(sub))) continue;
         kids[nk] = (struct docchild){ NULL, names[nk], last_part(names[nk]), i };
         nk++;
@@ -241,10 +212,7 @@ static void docs_folder(struct docrow *rows, int *n, int max, const char *dir, i
 
 static void docs_rows_free(struct docrow *rows, int n)
 {
-    for (int i = 0; i < n; i++) {
-        free(rows[i].path);
-        rows[i].path = NULL;
-    }
+    for (int i = 0; i < n; i++) { free(rows[i].path); rows[i].path = NULL; }
 }
 
 /* The list's rows: with all, every folder open (the documents' order for
@@ -257,9 +225,8 @@ static int docs_build(struct docrow *rows, int max, int all, struct doc *reveal)
     int nroots = docs_list_mode ? 0 : docs_roots(&roots), nt = 0;
     for (int i = 0; top && i < nroots; i++) {
         int order = ndocs;
-        for (int k = 0; k < ndocs; k++) {
-            if (docs[k]->path[0] && path_under(docs[k]->path, roots[i]) && k < order) order = k;
-        }
+        for (int k = 0; k < ndocs; k++)
+            if (docs[k]->path[0] && base_path_has_prefix(docs[k]->path, roots[i]) && k < order) order = k;
         top[nt++] = (struct docchild){ NULL, roots[i], strcmp(roots[i], "/") == 0 ? "/" : last_part(roots[i]), order };
     }
     char dname[ndocs ? ndocs : 1][256];
@@ -354,36 +321,26 @@ static void docs_shade_update(uint32_t base)
         }
     }
     if (docs_shade_cache.valid && docs_shade_cache.ndocs == ndocs && docs_shade_cache.nspaces == nspaces &&
-        docs_shade_cache.base == base &&
-        docs_shade_cache.focus == focus && docs_shade_cache.hash == h) {
-        return;
-    }
+        docs_shade_cache.base == base && docs_shade_cache.focus == focus && docs_shade_cache.hash == h) return;
     if (ndocs > docs_shade_cache.cap) {
         int cap = docs_shade_cache.cap ? docs_shade_cache.cap : 32;
         while (cap < ndocs) cap *= 2;
         struct docs_shade *more = realloc(docs_shade_cache.shades, (size_t)cap * sizeof *more);
-        if (!more) {
-            docs_shade_cache.valid = 0;
-            return;
-        }
+        if (!more) { docs_shade_cache.valid = 0; return; }
         docs_shade_cache.shades = more;
         docs_shade_cache.cap = cap;
     }
     enum { HISTORY = 10 };
     long *lv_all = calloc(3 * (size_t)(ndocs ? ndocs : 1), sizeof *lv_all);
-    if (!lv_all) {
-        docs_shade_cache.valid = 0;
-        return;
-    }
+    if (!lv_all) { docs_shade_cache.valid = 0; return; }
     long *lv_sorted = lv_all + ndocs, *ed_sorted = lv_sorted + ndocs;
     for (int i = 0; i < ndocs; i++) ui_of(docs[i])->shade_idx = i;
     for (int s = 0; s < nspaces; s++) {
         for (int k = 0; k < spaces[s].ntabs; k++) {
             struct doc *td = spaces[s].tabs[k].doc;
             int idx = ui_of(td)->shade_idx;
-            if (idx >= 0 && idx < ndocs && docs[idx] == td && spaces[s].tabs[k].used > lv_all[idx]) {
+            if (idx >= 0 && idx < ndocs && docs[idx] == td && spaces[s].tabs[k].used > lv_all[idx])
                 lv_all[idx] = spaces[s].tabs[k].used;
-            }
         }
     }
     int n_lv = 0, n_ed = 0;
@@ -393,8 +350,7 @@ static void docs_shade_update(uint32_t base)
     }
     if (n_lv > 1) qsort(lv_sorted, (size_t)n_lv, sizeof *lv_sorted, long_desc_cmp);
     if (n_ed > 1) qsort(ed_sorted, (size_t)n_ed, sizeof *ed_sorted, long_desc_cmp);
-    int hc = n_lv < HISTORY ? n_lv : HISTORY;
-    int ec = n_ed < HISTORY ? n_ed : HISTORY;
+    int hc = MIN(n_lv, HISTORY), ec = MIN(n_ed, HISTORY);
     uint32_t vshade = colour_mix(base, 0x9B59B6, 77), eshade = colour_mix(base, focus, 77);
     for (int i = 0; i < ndocs; i++) {
         docs_shade_cache.shades[i].doc = docs[i];
@@ -403,15 +359,12 @@ static void docs_shade_update(uint32_t base)
         int edit = ed > 0 ? rank_ge_desc(ed_sorted, n_ed, ed) : 0;
         if (!lv || view > HISTORY) view = 0;
         if (!ed || edit > HISTORY) edit = 0;
-        if (!view && !edit) {
-            docs_shade_cache.shades[i].color = base;
-            continue;
-        }
+        if (!view && !edit) { docs_shade_cache.shades[i].color = base; continue; }
         uint32_t shade = vshade;
         if (edit > 0) {
             int v = hc - view, e = ec - edit + 1;
             e = e * e;
-            int nn = v + e > 1 ? v + e : 1;
+            int nn = MAX(v + e, 1);
             uint32_t mixed = 0;
             for (int shift = 0; shift <= 16; shift += 8) {
                 int sc = (int)(shade >> shift & 0xFF), ecc = (int)(eshade >> shift & 0xFF);
@@ -439,12 +392,10 @@ static uint32_t docs_shade(struct doc *d, uint32_t base)
     docs_shade_update(base);
     if (!docs_shade_cache.valid) return base;
     int idx = ui_of(d)->shade_idx;
-    if (idx >= 0 && idx < docs_shade_cache.ndocs && docs_shade_cache.shades[idx].doc == d) {
+    if (idx >= 0 && idx < docs_shade_cache.ndocs && docs_shade_cache.shades[idx].doc == d)
         return docs_shade_cache.shades[idx].color;
-    }
-    for (int i = 0; i < docs_shade_cache.ndocs; i++) {
+    for (int i = 0; i < docs_shade_cache.ndocs; i++)
         if (docs_shade_cache.shades[i].doc == d) return docs_shade_cache.shades[i].color;
-    }
     return base;
 }
 
@@ -497,8 +448,7 @@ static void docs_forget(struct doc *d)
 
 static void docs_wheel(int steps)
 {
-    docs_top += steps;
-    if (docs_top < 0) docs_top = 0;
+    docs_top = MAX(0, docs_top + steps);
 }
 
 static void docs_activate(struct doc *d)
@@ -516,24 +466,21 @@ static void docs_step(int dir)
     struct docrow *all = docs_scratch;
     int n = docs_build(all, DOCS_MAX_ROWS, 1, NULL), count = 0, at = -1;
     struct doc *order[DOCS_MAX_ROWS], *a = active_doc();
-    for (int i = 0; i < n; i++) {
-        if (all[i].doc) {
-            if (all[i].doc == a) at = count;
-            order[count++] = all[i].doc;
-        }
+    for (int i = 0; i < n; i++) if (all[i].doc) {
+        if (all[i].doc == a) at = count;
+        order[count++] = all[i].doc;
     }
     docs_rows_free(all, n);
-    if (!count) return;
-    docs_activate(order[at < 0 ? 0 : (at + dir + count) % count]);
+    if (count) docs_activate(order[at < 0 ? 0 : (at + dir + count) % count]);
 }
 
 /* The documents under a folder row. */
 static int docs_under(const struct docrow *r, struct doc **out)
 {
     int n = 0;
-    for (int i = 0; i < ndocs; i++) {
-        if (r->doc ? docs[i] == r->doc : (docs[i]->path[0] && path_under(docs[i]->path, r->path))) out[n++] = docs[i];
-    }
+    for (int i = 0; i < ndocs; i++)
+        if (r->doc ? docs[i] == r->doc : (docs[i]->path[0] && base_path_has_prefix(docs[i]->path, r->path)))
+            out[n++] = docs[i];
     return n;
 }
 
@@ -579,9 +526,8 @@ static int docs_command(int id, void *arg)
     case DOCS_COPY: clipboard_set(0, r->doc->path, strlen(r->doc->path)); break;
     case DOCS_RELOAD:
         count = docs_under(r, list);
-        for (int i = 0; i < count; i++) {
+        for (int i = 0; i < count; i++)
             if (list[i]->path[0] && (!doc_modified(list[i]) || query_close(list[i]))) reload(list[i]);
-        }
         break;
     case DOCS_CLOSE:
         count = docs_under(r, list);
@@ -590,30 +536,25 @@ static int docs_command(int id, void *arg)
     case DOCS_CLOSE_OTHER: {
         /* The other documents of its folder (slotDocumentCloseOther). */
         struct docrow parent = { 0 };
-        for (int i = row - 1; i >= 0 && !parent.path; i--) {
+        for (int i = row - 1; i >= 0 && !parent.path; i--)
             if (!docs_rows[i].doc && docs_rows[i].depth < r->depth) parent = docs_rows[i];
-        }
         count = 0;
-        for (int i = 0; i < ndocs; i++) {
-            if (docs[i] != r->doc && (!parent.path || (docs[i]->path[0] && path_under(docs[i]->path, parent.path)))) {
+        for (int i = 0; i < ndocs; i++)
+            if (docs[i] != r->doc && (!parent.path || (docs[i]->path[0] && base_path_has_prefix(docs[i]->path, parent.path))))
                 list[count++] = docs[i];
-            }
-        }
         docs_close_list(list, count);
         break;
     }
     case DOCS_EXPAND:
     case DOCS_COLLAPSE:
-        for (int i = row; i < ndocs_rows && (i == row || docs_rows[i].depth > r->depth); i++) {
+        for (int i = row; i < ndocs_rows && (i == row || docs_rows[i].depth > r->depth); i++)
             if (!docs_rows[i].doc) docs_set_expanded(docs_rows[i].path, id == DOCS_EXPAND);
-        }
         if (id == DOCS_EXPAND) {
             /* Folders not shown yet: all those under it. */
             struct docrow *all = docs_scratch;
             int n_all = docs_build(all, DOCS_MAX_ROWS, 1, NULL);
-            for (int i = 0; i < n_all; i++) {
-                if (!all[i].doc && path_under(all[i].path, r->path)) docs_set_expanded(all[i].path, 1);
-            }
+            for (int i = 0; i < n_all; i++)
+                if (!all[i].doc && base_path_has_prefix(all[i].path, r->path)) docs_set_expanded(all[i].path, 1);
             docs_rows_free(all, n_all);
         }
         break;

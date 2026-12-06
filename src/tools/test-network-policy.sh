@@ -583,7 +583,7 @@ r=$?
 check "tor-client's refresh on a route change (lan): the set has 10.77.0.0/24 too, the table and the generation kept (no transition) (exit $r)" \
     "[ $r = 0 ] && in_ns $NFT list set inet locachy-tor lan | grep -q 10.77.0.0/24 && [ \"\$(handle)\" = $h ] && [ \"\$(py field generation <$out/state/status.json)\" = '$generation' ] && applied_ok bridges/off"
 check "tor-client runs the light refresh, never a reconcile, on a route change" \
-    "grep -q '^            if policy lan; then' $src/link/tor-client && ! grep -q 'ENFORCE\" lan' $src/link/tor-client"
+    "grep -q '^            if layer_policy lan; then' $src/link/tor-client && ! grep -q 'ENFORCE\" lan' $src/link/tor-client"
 in_ns ip addr del 10.88.0.2/24 dev dummy0
 in_ns ip addr del 10.77.0.2/24 dev dummy0
 pol lan 2>>"$out/lan.log"

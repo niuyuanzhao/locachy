@@ -173,15 +173,13 @@ struct dir_list {
     size_t n, cap;
 };
 
-/* A copy of *e (its path duplicated) at the end of l; NULL when out of memory. */
 static struct dir_entry *dir_push(struct dir_list *l, const struct dir_entry *e)
 {
     if (l->n == l->cap) {
         size_t ncap = l->cap ? l->cap * 2 : 64;
         struct dir_entry *v = realloc(l->v, ncap * sizeof *v);
         if (!v) return NULL;
-        l->v = v;
-        l->cap = ncap;
+        l->v = v; l->cap = ncap;
     }
     char *path = strdup(e->path);
     if (!path) return NULL;
@@ -192,9 +190,8 @@ static struct dir_entry *dir_push(struct dir_list *l, const struct dir_entry *e)
 
 static struct dir_entry *dir_find(struct dir_list *l, int by_wd, int64_t key)
 {
-    for (size_t i = 0; i < l->n; i++) {
+    for (size_t i = 0; i < l->n; i++)
         if ((by_wd ? l->v[i].wd : l->v[i].dir_id) == key) return &l->v[i];
-    }
     return NULL;
 }
 
@@ -262,18 +259,14 @@ static int blocked_mount(const struct base_mounts *mounts, const char *path, dev
 static int skip_name(const struct search_config *cfg, const char *parent, const char *name, int is_dir)
 {
     if (!name[0] || name[0] == '.') return 1;
-    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
         if (*p < 0x20u || *p == 0x7Fu) return 1;
-    }
     if (!is_dir) return 0;
     size_t plen = strlen(parent);
-    if (strcmp(name, "node_modules") == 0 || strcmp(name, "__pycache__") == 0 ||
-        (strcmp(name, "Trash") == 0 && plen >= 13 && strcmp(parent + plen - 13, "/.local/share") == 0)) {
-        return 1;
-    }
-    for (size_t i = 0; strcmp(name, "Drives") == 0 && i < cfg->root_count; i++) {
-        if (strcmp(parent, cfg->roots[i]) == 0) return 1;
-    }
+    if (!strcmp(name, "node_modules") || !strcmp(name, "__pycache__") ||
+        (!strcmp(name, "Trash") && plen >= 13 && !strcmp(parent + plen - 13, "/.local/share"))) return 1;
+    for (size_t i = 0; !strcmp(name, "Drives") && i < cfg->root_count; i++)
+        if (!strcmp(parent, cfg->roots[i])) return 1;
     return 0;
 }
 
@@ -298,12 +291,8 @@ static void classify_file(const char *name, int64_t size, int *kind_out, int *te
     for (char *p = word; ext && *p; p++) *p = (char)tolower((unsigned char)*p);
     int whole = n > 2 && (size_t)n < sizeof word && strcspn(word + 1, " ") == (size_t)n - 2;
     *kind_out = SEARCH_KIND_FILE;
-    for (size_t i = 0; whole && i < sizeof kinds / sizeof kinds[0]; i++) {
-        if (strstr(kinds[i].words, word)) {
-            *kind_out = kinds[i].kind;
-            break;
-        }
-    }
+    for (size_t i = 0; whole && i < sizeof kinds / sizeof kinds[0]; i++)
+        if (strstr(kinds[i].words, word)) { *kind_out = kinds[i].kind; break; }
     int text = *kind_out == SEARCH_KIND_DOC || *kind_out == SEARCH_KIND_TEXT;
     *text_state_out = text && size > 0 && size <= SEARCH_DOCSCAN_MAX_FILE ? SEARCH_TEXT_PENDING : SEARCH_TEXT_SKIPPED;
 }
@@ -359,8 +348,6 @@ static void watch_add_dir(struct watch_state *ws, int64_t dir_id, dev_t root_dev
     replace_str(&w->path, path);
 }
 
-/* Each watched and unwatched directory at or below old_prefix: dropped
- * (new_prefix NULL), or renamed to below new_prefix. */
 static void watch_move_prefix(struct watch_state *ws, const char *old_prefix, const char *new_prefix)
 {
     struct dir_list *lists[2] = { &ws->watched, &ws->unwatched };
@@ -368,11 +355,9 @@ static void watch_move_prefix(struct watch_state *ws, const char *old_prefix, co
     for (int k = 0; k < 2; k++) {
         for (size_t i = 0; i < lists[k]->n;) {
             char **slot = &lists[k]->v[i].path, buf[PATH_MAX];
-            if (!base_path_has_prefix(*slot, old_prefix)) {
-                i++;
-            } else if (!new_prefix) {
-                dir_drop(lists[k], i, ws->inotify_fd);
-            } else {
+            if (!base_path_has_prefix(*slot, old_prefix)) i++;
+            else if (!new_prefix) dir_drop(lists[k], i, ws->inotify_fd);
+            else {
                 if (snprintf(buf, sizeof buf, "%s%s", new_prefix, *slot + olen) < (int)sizeof buf) replace_str(slot, buf);
                 i++;
             }
@@ -695,72 +680,59 @@ static void sweep_unwatched_dirs(struct daemon_state *ds)
 
 /* --- inotify and pending moves --- */
 
-/* Pending move i out of the list, unmatched: its item has left the watched
- * roots, so its rows and watches go. */
+static void drop_indexed(struct daemon_state *ds, int is_dir, int64_t id, const char *path)
+{
+    if (ensure_tx(ds) == 0 && (is_dir ? search_index_delete_subtree(ds->idx, id)
+                                      : search_index_delete_file(ds->idx, id)) != SEARCH_OK)
+        say("locachy-searchd: cannot drop %s: %s", path, search_index_errmsg(ds->idx));
+}
+
 static void forget_move(struct daemon_state *ds, size_t i)
 {
     struct pending_move pm = ds->moves[i];
     ds->moves[i] = ds->moves[--ds->move_count];
-    if (ensure_tx(ds) == 0 && (pm.is_dir ? search_index_delete_subtree(ds->idx, pm.item_id)
-                                         : search_index_delete_file(ds->idx, pm.item_id)) != SEARCH_OK) {
-        say("locachy-searchd: cannot drop %s: %s", pm.old_path, search_index_errmsg(ds->idx));
-    }
+    drop_indexed(ds, pm.is_dir, pm.item_id, pm.old_path);
     if (pm.is_dir) watch_move_prefix(&ds->ws, pm.old_path, NULL);
 }
 
-/* IN_MOVED_FROM events whose IN_MOVED_TO has not come within SEARCH_BATCH_MS. */
 static void expire_pending_moves(struct daemon_state *ds, int64_t now)
 {
     for (size_t i = 0; i < ds->move_count;) {
-        if (now - ds->moves[i].ts_ms >= SEARCH_BATCH_MS) {
-            forget_move(ds, i);
-        } else {
-            i++;
-        }
+        if (now - ds->moves[i].ts_ms >= SEARCH_BATCH_MS) forget_move(ds, i);
+        else i++;
     }
 }
 
-/* An IN_MOVED_FROM of item_id (a directory's when is_dir); with the list
- * full, the oldest pending move is taken as having left the roots. */
 static void record_pending_move(struct daemon_state *ds, uint32_t cookie, int is_dir, int64_t item_id,
                                 const char *old_path)
 {
     if (ds->move_count >= PENDING_MOVES_MAX) {
         size_t oldest = 0;
-        for (size_t i = 1; i < ds->move_count; i++) {
+        for (size_t i = 1; i < ds->move_count; i++)
             if (ds->moves[i].ts_ms < ds->moves[oldest].ts_ms) oldest = i;
-        }
         forget_move(ds, oldest);
     }
     struct pending_move *pm = &ds->moves[ds->move_count++];
-    pm->cookie = cookie;
-    pm->is_dir = is_dir;
-    pm->item_id = item_id;
-    pm->ts_ms = base_monotonic_ms();
+    *pm = (struct pending_move){ .cookie = cookie, .is_dir = is_dir, .item_id = item_id, .ts_ms = base_monotonic_ms() };
     snprintf(pm->old_path, sizeof pm->old_path, "%s", old_path);
 }
 
-/* The pending move with cookie into *out, out of the list; 0 when there is none. */
 static int take_pending_move(struct daemon_state *ds, uint32_t cookie, struct pending_move *out)
 {
     for (size_t i = 0; i < ds->move_count; i++) {
-        if (ds->moves[i].cookie == cookie) {
-            *out = ds->moves[i];
-            ds->moves[i] = ds->moves[--ds->move_count];
-            return 1;
-        }
+        if (ds->moves[i].cookie != cookie) continue;
+        *out = ds->moves[i];
+        ds->moves[i] = ds->moves[--ds->move_count];
+        return 1;
     }
     return 0;
 }
 
-/* The id of name in directory dir_id (a subdirectory's when is_dir), or 0
- * when the index has none. */
 static int64_t find_entry(struct daemon_state *ds, int64_t dir_id, const char *name, int is_dir)
 {
     int64_t id = is_dir ? search_index_find_dir(ds->idx, dir_id, name, NULL) : search_index_find_file(ds->idx, dir_id, name);
-    if (id < 0 && id != SEARCH_ERR_NOTFOUND) {
+    if (id < 0 && id != SEARCH_ERR_NOTFOUND)
         say("locachy-searchd: cannot look up %s: %s", name, search_index_errmsg(ds->idx));
-    }
     return id > 0 ? id : 0;
 }
 
@@ -780,13 +752,10 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
     snprintf(dir_path, sizeof dir_path, "%s", w->path);
 
     if (ev->mask & (IN_IGNORED | IN_DELETE_SELF)) {
-        /* After IN_IGNORED the kernel has dropped the watch already. */
         dir_drop(&ds->ws.watched, (size_t)(w - ds->ws.watched.v), ev->mask & IN_IGNORED ? -1 : ds->ws.inotify_fd);
         if (!(ev->mask & IN_DELETE_SELF)) return;
         watch_move_prefix(&ds->ws, dir_path, NULL);
-        if (ensure_tx(ds) == 0 && search_index_delete_subtree(ds->idx, dir_id) != SEARCH_OK) {
-            say("locachy-searchd: cannot drop %s: %s", dir_path, search_index_errmsg(ds->idx));
-        }
+        drop_indexed(ds, 1, dir_id, dir_path);
         return;
     }
 
@@ -799,40 +768,28 @@ static void handle_inotify_event(const struct inotify_event *ev, void *arg)
 
     if (mask & (IN_MOVED_FROM | IN_DELETE)) {
         int64_t id = find_entry(ds, dir_id, name, is_dir);
-        if (id && (mask & IN_MOVED_FROM)) {
-            record_pending_move(ds, ev->cookie, is_dir, id, full);
-        } else if (id && ensure_tx(ds) == 0 &&
-                   (is_dir ? search_index_delete_subtree(ds->idx, id) : search_index_delete_file(ds->idx, id)) != SEARCH_OK) {
-            say("locachy-searchd: cannot drop %s: %s", full, search_index_errmsg(ds->idx));
-        }
+        if (id && (mask & IN_MOVED_FROM)) record_pending_move(ds, ev->cookie, is_dir, id, full);
+        else if (id) drop_indexed(ds, is_dir, id, full);
         if (is_dir && (mask & IN_DELETE)) watch_move_prefix(&ds->ws, full, NULL);
         return;
     }
 
     struct pending_move pm;
     if ((mask & IN_MOVED_TO) && ev->cookie != 0 && take_pending_move(ds, ev->cookie, &pm)) {
-        /* Moved within the roots: its rows follow it, unless its new name is excluded. */
         int keep = !skip_name(&ds->cfg, dir_path, name, pm.is_dir);
-        if (ensure_tx(ds) == 0) {
-            int rc = keep ? (pm.is_dir ? search_index_move_dir(ds->idx, pm.item_id, dir_id, name)
-                                       : search_index_move_file(ds->idx, pm.item_id, dir_id, name))
-                          : (pm.is_dir ? search_index_delete_subtree(ds->idx, pm.item_id)
-                                       : search_index_delete_file(ds->idx, pm.item_id));
-            if (rc != SEARCH_OK) {
-                say("locachy-searchd: cannot move %s to %s: %s", pm.old_path, full, search_index_errmsg(ds->idx));
-            }
-        }
+        if (!keep) drop_indexed(ds, pm.is_dir, pm.item_id, pm.old_path);
+        else if (ensure_tx(ds) == 0 && (pm.is_dir ? search_index_move_dir(ds->idx, pm.item_id, dir_id, name)
+                                                  : search_index_move_file(ds->idx, pm.item_id, dir_id, name)) != SEARCH_OK)
+            say("locachy-searchd: cannot move %s to %s: %s", pm.old_path, full, search_index_errmsg(ds->idx));
         if (pm.is_dir) watch_move_prefix(&ds->ws, pm.old_path, keep ? full : NULL);
         return;
     }
 
-    /* Created, written, changed, or moved in from outside the roots. */
     struct stat st;
     if (is_dir) {
         if ((mask & (IN_CREATE | IN_MOVED_TO)) && !skip_name(&ds->cfg, dir_path, name, 1) &&
-            !blocked_mount(ds->mounts, full, 0)) {
+            !blocked_mount(ds->mounts, full, 0))
             crawl_push(&ds->crawl, dir_id, root_dev, full);
-        }
     } else if ((mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB)) && !skip_name(&ds->cfg, dir_path, name, 0) &&
                lstat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_dev == root_dev) {
         index_file(ds, dir_id, name, &st, gen);
@@ -1139,23 +1096,12 @@ static int compute_poll_timeout_ms(const struct daemon_state *ds, int64_t now)
 
 int main(void)
 {
-    /* SIGTERM/SIGINT stop, SIGHUP reloads rc.conf and crawls again, SIGCHLD
-     * wakes the loop to reap locachy-docscan: all read from a signalfd. */
     sigset_t sigmask;
     sigemptyset(&sigmask);
-    sigaddset(&sigmask, SIGTERM);
-    sigaddset(&sigmask, SIGINT);
-    sigaddset(&sigmask, SIGHUP);
-    sigaddset(&sigmask, SIGCHLD);
-    if (sigprocmask(SIG_BLOCK, &sigmask, NULL) != 0) {
-        say("locachy-searchd: sigprocmask failed: %s", strerror(errno));
-        return 1;
-    }
-    int sig_fd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
-    if (sig_fd < 0) {
-        say("locachy-searchd: signalfd failed: %s", strerror(errno));
-        return 1;
-    }
+    sigaddset(&sigmask, SIGTERM); sigaddset(&sigmask, SIGINT);
+    sigaddset(&sigmask, SIGHUP);  sigaddset(&sigmask, SIGCHLD);
+    int sig_fd = sigprocmask(SIG_BLOCK, &sigmask, NULL) == 0 ? signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC) : -1;
+    if (sig_fd < 0) { say("locachy-searchd: signalfd failed: %s", strerror(errno)); return 1; }
     signal(SIGPIPE, SIG_DFL); /* Client writes use MSG_NOSIGNAL; docscan inherits the default. */
     lower_priority();
 
@@ -1168,27 +1114,23 @@ int main(void)
         return 1;
     }
 
-    static struct daemon_state ds; /* large: kept off the stack */
+    static struct daemon_state ds;
     ds.ws.inotify_fd = ds.listen_fd = ds.sweep_tfd = -1;
     int rc = search_index_open(db_path, &ds.idx);
     if (rc != SEARCH_OK) {
         say("locachy-searchd: cannot open the index %s: %s", db_path,
             rc == SEARCH_ERR_SCHEMA ? "another schema version or not a search index; move it away to rebuild"
-            : rc == SEARCH_ERR_SQLITE ? "SQLite error, or SQLite older than 3.43"
-                                      : "invalid path or no memory");
+            : rc == SEARCH_ERR_SQLITE ? "SQLite error, or SQLite older than 3.43" : "invalid path or no memory");
         return 1;
     }
     ds.ws.inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (ds.ws.inotify_fd < 0) {
+    if (ds.ws.inotify_fd < 0)
         say("locachy-searchd: inotify_init1 failed: %s; every directory is re-checked every %d minutes instead",
             strerror(errno), SEARCH_SWEEP_SEC / 60);
-    }
     ds.sweep_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    if (ds.sweep_tfd < 0) {
+    if (ds.sweep_tfd < 0)
         say("locachy-searchd: timerfd_create failed: %s; directories beyond the watch budget are not re-checked",
             strerror(errno));
-    }
-    /* Mode 0666: SO_PEERCRED admits only root and the user. */
     if (mkdir_parents(sock_path, 0755) != 0 ||
         (ds.listen_fd = base_unix_listen(sock_path, SOCK_STREAM | SOCK_NONBLOCK, 0666)) < 0) {
         say("locachy-searchd: cannot listen on %s: %s", sock_path, strerror(errno));

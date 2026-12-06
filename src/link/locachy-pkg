@@ -146,18 +146,12 @@ def local_details(db):
     return {n: (r["version"], r["size"]) for n, r in locachy_stack.local_db_records(db).items()}
 
 
-def format_bytes(size):
-    """A byte count as the host page lists it."""
-    if size > 1048576:
-        return f"{size / 1048576:.1f}M"
-    if size > 1024:
-        return f"{size / 1024:.0f}K"
-    return f"{size}B"
-
-
 def get_installed_size(pkg_name):
     record = helper_module("locachy_stack").local_db_records(LOCAL_DB, name=pkg_name).get(pkg_name)
-    return format_bytes(record["size"]) if record and record["size"] is not None else ""
+    if not record or record["size"] is None:
+        return ""
+    size = record["size"]
+    return f"{size / 1048576:.1f}M" if size > 1048576 else (f"{size / 1024:.0f}K" if size > 1024 else f"{size}B")
 
 
 def host_databases_mismatch():
@@ -172,6 +166,21 @@ def published_databases_issue():
         return f"the published repository databases cannot be checked ({e})"
 
 
+def _pacman_query_optional(flag):
+    """Run pacman -Qtdq/-Qqm where exit 1 with empty stderr means no matches."""
+    try:
+        return subprocess.check_output(["pacman", flag], text=True, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        if e.returncode != 1 or (e.stderr or "").strip():
+            raise RuntimeError(f"pacman {flag} failed: {(e.stderr or '').strip() or e.returncode}") from e
+        return ""
+
+
+def _pacman_c(args, *, quiet=False):
+    kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {"capture_output": True, "text": True}
+    return subprocess.run(["pacman", *args], env=dict(os.environ, LC_ALL="C"), **kw)
+
+
 def run_pacman(argv, *, quiet=False):
     """A pacman command of LOCachy's own on the host. A transaction that reads
     the repositories (-S) runs only on the databases LOCachy published: a job's
@@ -184,37 +193,19 @@ def run_pacman(argv, *, quiet=False):
     if any(arg == "-S" or (arg.startswith("-S") and not arg.startswith("--")) for arg in argv[1:]):
         if mismatch := published_databases_issue():
             print(f"locachy-pkg: {mismatch}; nothing changed. A plain pacman replaced the stacked "
-                  "repository databases: check for updates and apply them to publish them again",
-                  file=sys.stderr)
+                  "repository databases: check for updates and apply them to publish them again", file=sys.stderr)
             return False
-    cmd = in_net(argv)
-    kwargs = {"stdout": subprocess.DEVNULL} if quiet else {}
-    p = subprocess.run(cmd, **kwargs)
-    return p.returncode == 0
+    return subprocess.run(in_net(argv), **({"stdout": subprocess.DEVNULL} if quiet else {})).returncode == 0
 
 
 def cmd_status(machine=False):
     leaves = load_manifest()
-    packages, provides_map, explicit_set = load_installed_db()
-    sel_ins, dep_closure, keep = compute_closure(leaves, packages, provides_map)
-
-    installed_all = set(packages.keys())
+    packages, provides_map, _explicit = load_installed_db()
+    _sel, dep_closure, keep = compute_closure(leaves, packages, provides_map)
+    installed_all = set(packages)
     missing_leaves = sorted(set(leaves) - installed_all)
     unmanaged = sorted(installed_all - keep)
-
-    # Orphaned dependencies: packages installed as dependency that have no dependent,
-    # excluding packages intentionally retained in keep (e.g. hardware VA-API drivers).
-    # pacman -Qtdq exits 1 with empty output when there are none.
-    def optional_query(flag):
-        try:
-            return subprocess.check_output(["pacman", flag], text=True, stderr=subprocess.PIPE)
-        except subprocess.CalledProcessError as e:
-            if e.returncode != 1 or (e.stderr or "").strip():
-                raise RuntimeError(f"pacman {flag} failed: {(e.stderr or '').strip() or e.returncode}") from e
-            return ""
-
-    orphans = sorted(l.strip() for l in optional_query("-Qtdq").splitlines() if l.strip() and l.strip() not in keep)
-
+    orphans = sorted(l.strip() for l in _pacman_query_optional("-Qtdq").splitlines() if l.strip() and l.strip() not in keep)
     recipes = local_recipes(build=False)
     local_dirty = local_rebuilds(recipes, local_packages(LOCAL_DB)) if local_names(recipes) else []
     if machine:
@@ -226,44 +217,31 @@ def cmd_status(machine=False):
                             ("orphan", orphans), ("local-rebuild", [n for n, _ in local_dirty])):
             for p in names:
                 print(f"{kind}\t{p}")
-        # Foreign: in no sync repository (the AUR's, LOCachy's own builds).
-        # pacman -Qqm exits 1 with empty output when there are none.
-        foreign = optional_query("-Qqm").split()
-        print(f"closure\t{len(keep)}")
-        print(f"installed\t{len(installed_all)}")
-        print(f"foreign\t{len(foreign)}")
-        print(f"bytes\t{sum(size for _, size in details.values())}")
+        for k, v in (("closure", len(keep)), ("installed", len(installed_all)),
+                     ("foreign", len(_pacman_query_optional("-Qqm").split())),
+                     ("bytes", sum(size for _, size in details.values()))):
+            print(f"{k}\t{v}")
         return 0
-
     print(f"=== Selection / Declared Leaves (SEL: {len(leaves)}) ===")
     for p in leaves:
-        mark = "[x]" if p in installed_all else "[ ]"
-        sz = get_installed_size(p)
-        print(f"  {mark} {p:<30} {sz}")
-
-    print(f"\n=== Transitive Dependencies (DEP: {len(dep_closure)}) ===")
-    print(f"  ({len(dep_closure)} valid transitive dependencies in closure)")
-
-    for title, names, mark in (("Missing Leaves (MISS", missing_leaves, "-"),
-                               ("Unmanaged / Drift (DEL", unmanaged, "+")):
+        print(f"  {'[x]' if p in installed_all else '[ ]'} {p:<30} {get_installed_size(p)}")
+    print(f"\n=== Transitive Dependencies (DEP: {len(dep_closure)}) ===\n"
+          f"  ({len(dep_closure)} valid transitive dependencies in closure)")
+    for title, names, mark in (("Missing Leaves (MISS", missing_leaves, "-"), ("Unmanaged / Drift (DEL", unmanaged, "+")):
         print(f"\n=== {title}: {len(names)}) ===")
         if not names:
             print("  (none)")
         for p in names:
-            detail = f"{p:<30} {get_installed_size(p)}" if mark == "+" else p
-            print(f"  {mark} {detail}")
-
+            print(f"  {mark} {f'{p:<30} {get_installed_size(p)}' if mark == '+' else p}")
     if orphans:
         print(f"\n=== Orphaned Dependencies (ORPHANS: {len(orphans)}) ===")
         for p in orphans:
             print(f"  ? {p}")
-
     if local_dirty:
         print("\n=== Local packages needing a build ===")
         for name, reason in local_dirty:
             print(f"  {name}: {reason}")
-
-    is_clean = not missing_leaves and not unmanaged and not orphans and not local_dirty
+    is_clean = not (missing_leaves or unmanaged or orphans or local_dirty)
     print("\nStatus: Clean (100% converged to leaf manifest)" if is_clean else
           "\nStatus: Drift detected (run 'locachy-pkg sync' to align)")
     return 0 if is_clean else 1
@@ -271,24 +249,15 @@ def cmd_status(machine=False):
 
 def dirty_tracked(tracked):
     """Tracked packages whose recorded inputs no longer match the host's."""
-    if not tracked:
-        return []
-    return [n for n, _ in local_rebuilds(local_recipes(build=False), local_packages(LOCAL_DB)) if n in tracked]
+    return [n for n, _ in local_rebuilds(local_recipes(build=False), local_packages(LOCAL_DB)) if n in tracked] if tracked else []
 
 
 def settle_tracked(tracked):
-    """During the first installation the packages installed after tracked
-    ones (AUR dependencies) change what they were built against: they are
-    built again through the validated path of their first install, and the
-    installation goes on. (On an installed system that is the update's:
-    plan, then apply, builds and tests them again before replacing them;
-    sync leaves them as they are, so that installing or removing other
-    packages never waits for it.)"""
+    """Rebuild tracked packages whose inputs changed during first install."""
     dirty = dirty_tracked(tracked)
     if not dirty:
         return True
-    print(f"===> Building tracked packages again, their inputs changed during the installation: {' '.join(dirty)}",
-          flush=True)
+    print(f"===> Building tracked packages again, their inputs changed during the installation: {' '.join(dirty)}", flush=True)
     try:
         return install_tracked(dirty)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
@@ -406,9 +375,7 @@ def module_gpu_packages(leaves):
 def package_depends(repo_pkgs, aur_pkgs):
     depends = []
     for p in repo_pkgs:
-        res = subprocess.run(["pacman", "-Si"] + sync_options() + ["--", p], capture_output=True, text=True,
-                             env=dict(os.environ, LC_ALL="C"))
-        out = getattr(res, "stdout", None) or ""
+        out = getattr(_pacman_c(["-Si", *sync_options(), "--", p]), "stdout", None) or ""
         for line in out.splitlines():
             if line.startswith("Depends On") and " : " in line:
                 depends += line.split(" : ", 1)[1].split()
@@ -423,9 +390,7 @@ def package_depends(repo_pkgs, aur_pkgs):
 
 def needed_vulkan_drivers(repo_pkgs, aur_pkgs):
     """This machine's Vulkan drivers when a package to install depends on
-    vulkan-driver and nothing installed provides it, else none: pacman would
-    take the first provider in the repositories' order ([cachyos-v3]'s
-    mesa-git, which conflicts with mesa), not this machine's."""
+    vulkan-driver and nothing installed provides it, else none."""
     if not (repo_pkgs or aur_pkgs) or subprocess.run(["pacman", "-T", "vulkan-driver"],
                                                      stdout=subprocess.DEVNULL).returncode == 0:
         return []
@@ -433,29 +398,25 @@ def needed_vulkan_drivers(repo_pkgs, aur_pkgs):
 
 
 def transaction_closure(repo_pkgs):
-    """Every package pacman would install for repo_pkgs, dependencies included
-    (pacman -Sp), from the repositories' view; empty when it cannot resolve."""
+    """Every package pacman would install for repo_pkgs (pacman -Sp); empty when unresolved."""
     if not repo_pkgs:
         return set()
-    p = subprocess.run(["pacman", "-Sp", "--print-format", "%n"] + sync_options() + ["--", *repo_pkgs],
-                       capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    p = _pacman_c(["-Sp", "--print-format", "%n", *sync_options(), "--", *repo_pkgs])
     return set((getattr(p, "stdout", None) or "").split()) if p.returncode == 0 else set()
 
 
 def needed_gpu_packages(repo_pkgs, aur_pkgs, installed=None):
-    """This machine's GPU packages (gpu-drivers.json) that are not installed:
-    its VA-API video drivers (optional in Arch) when libva is installed or in
-    the transaction's dependency closure (the repository packages' (pacman
-    -Sp) and the AUR packages' own dependencies), and what the declared
-    modules use for its GPUs (module_gpu_packages)."""
+    """This machine's GPU packages (gpu-drivers.json) that are not installed."""
     installed = installed or ()
-    need = "libva" in installed
-    if not need and (repo_pkgs or aur_pkgs):
-        need = "libva" in transaction_closure(repo_pkgs) or \
-            ("libva" in package_depends([], aur_pkgs) if aur_pkgs else False)
-    wanted = (gpu_vaapi_drivers() if need else []) + \
-        module_gpu_packages(load_manifest(MANIFEST) if os.path.isfile(MANIFEST) else [])
+    need = "libva" in installed or (bool(repo_pkgs or aur_pkgs) and (
+        "libva" in transaction_closure(repo_pkgs) or (bool(aur_pkgs) and "libva" in package_depends([], aur_pkgs))))
+    wanted = (gpu_vaapi_drivers() if need else []) + module_gpu_packages(load_manifest(MANIFEST) if os.path.isfile(MANIFEST) else [])
     return [d for d in dict.fromkeys(wanted) if d not in installed]
+
+
+def _in_repo(name):
+    return subprocess.run(["pacman", "-Sp", *sync_options(), name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def install_missing(missing, tracked, installed=()):
@@ -463,38 +424,28 @@ def install_missing(missing, tracked, installed=()):
     sync and apply share this. Nothing is removed here."""
     repo_pkgs, aur_pkgs, local_pkgs = [], [], []
     recipes = local_recipes(build=False)
-    local = local_names(recipes)
-    outputs = recipe_outputs()
+    local, outputs = local_names(recipes), recipe_outputs()
     for p in missing:
         if p in outputs:
-            # One of the packages a git upstream's recipe builds: that recipe,
-            # once, through the local builder (never the AUR's namesake).
             if outputs[p] not in local_pkgs:
                 local_pkgs.append(outputs[p])
-            continue
-        if p in local:
-            # A tracked one is install_tracked's, the validated way.
+        elif p in local:
             if p not in recipes and p not in tracked:
                 print(f"locachy-pkg: local recipe for {p} is missing; not replaced from the AUR", file=sys.stderr)
                 return False
             local_pkgs.append(p)
-        elif subprocess.run(["pacman", "-Sp"] + sync_options() + [p], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL).returncode == 0:
+        elif _in_repo(p):
             repo_pkgs.append(p)
         else:
             aur_pkgs.append(p)
-    drivers = needed_vulkan_drivers(repo_pkgs, aur_pkgs)
-    for d in needed_gpu_packages(repo_pkgs, aur_pkgs, installed):
-        if d not in drivers:
-            drivers.append(d)
+    drivers = list(dict.fromkeys([*needed_vulkan_drivers(repo_pkgs, aur_pkgs),
+                                  *needed_gpu_packages(repo_pkgs, aur_pkgs, installed)]))
     if drivers and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *drivers]):
         return False
     # Complete the repository ABI before compiling local/AUR packages.
-    # Kernel packages use LOCachy's initramfs, not a second generator.
     if repo_pkgs and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", *repo_pkgs]):
         return False
-    missing_tracked = set(local_pkgs) & set(tracked)
-    if missing_tracked:
+    if missing_tracked := set(local_pkgs) & set(tracked):
         try:
             if not install_tracked(missing_tracked):
                 return False
@@ -508,54 +459,43 @@ def install_missing(missing, tracked, installed=()):
         if not os.path.isfile(BUILD_TOOL):
             sys.stderr.write(f"locachy-pkg: cannot build AUR packages: {' '.join(aur_pkgs)}\n")
             return False
-        if not run([BUILD_TOOL, "-i"] + aur_pkgs, net=True):
+        if not run([BUILD_TOOL, "-i", *aur_pkgs], net=True):
             return False
     return True
 
 
 def cmd_sync(first_install=False, install=True):
-    """install=False is a removal's (cmd_remove): nothing is installed or
-    built, only what no installed leaf needs any more is removed. Declared
-    leaves that are not installed stay declared, and are said: a sync or an
-    update's host step installs them, never the removal of something else."""
+    """install=False is a removal's (cmd_remove): nothing is installed or built."""
     leaves = load_manifest()
     print(f"===> Reconciling system to /etc/locachy/packages ({len(leaves)} declared leaves)...")
-
     packages, provides_map, explicit_set = load_installed_db()
-    installed_all = set(packages.keys())
+    installed_all = set(packages)
     missing = sorted(set(leaves) - installed_all)
-    baseline = baseline_recipes()
-    tracked = tracked_recipes(baseline)
+    tracked = tracked_recipes(baseline_recipes())
     if first_install and not settle_tracked(tracked):
         return 1
-
     # 1. Install missing declared leaves and their dependencies
     if missing and not install:
-        print(f"===> Declared, not installed; a removal installs nothing, a sync or an update does "
-              f"({len(missing)}): {' '.join(missing)}")
+        print(f"===> Declared, not installed; a removal installs nothing, a sync or an update does ({len(missing)}): {' '.join(missing)}")
     elif missing:
         print(f"===> [1/4] Installing missing declared packages ({len(missing)}): {' '.join(missing)}")
         if not install_missing(missing, tracked, installed_all):
             return 1
-        # Reload after installs
         packages, provides_map, explicit_set = load_installed_db()
-        installed_all = set(packages.keys())
-    if install:
-        gpu = needed_gpu_packages([], [], installed_all)
-        if gpu:
-            print(f"===> Installing this machine's GPU packages ({' '.join(gpu)})...")
-            if not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *gpu]):
-                return 1
-            packages, provides_map, explicit_set = load_installed_db()
-
+        installed_all = set(packages)
+    if install and (gpu := needed_gpu_packages([], [], installed_all)):
+        print(f"===> Installing this machine's GPU packages ({' '.join(gpu)})...")
+        if not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *gpu]):
+            return 1
+        packages, provides_map, explicit_set = load_installed_db()
     if install and set(leaves) - set(packages):
         print("locachy-pkg: install left declared packages missing; nothing is pruned", file=sys.stderr)
         return 1
     if first_install and not settle_tracked(tracked):
         return 1
     recipes = local_recipes(build=False) if install else {}
-    dirty = local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else []
-    dirty = [(name, reason) for name, reason in dirty if name not in tracked]
+    dirty = [(n, r) for n, r in (local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else [])
+             if n not in tracked]
     for name, reason in dirty:
         print(f"===> Rebuilding local package {name}: {reason}")
         if name not in recipes:
@@ -565,75 +505,49 @@ def cmd_sync(first_install=False, install=True):
             return 1
     if dirty:
         packages, provides_map, explicit_set = load_installed_db()
-
-    # 2. Recompute closure
+    # 2. Recompute closure & 3. Synchronize explicit / dependency install reasons
     sel_ins, dep_closure, keep = compute_closure(leaves, packages, provides_map)
-    installed_all = set(packages.keys())
-    unmanaged = sorted(installed_all - keep)
-
-    # 3. Synchronize explicit / dependency install reasons
-    to_asexplicit = [p for p in sel_ins if p not in explicit_set]
-    to_asdeps = [p for p in dep_closure if p in explicit_set]
-
-    if to_asexplicit:
-        print(f"===> [2/4] Marking declared leaves explicit ({len(to_asexplicit)})...")
-        if not run_pacman(["pacman", "-D", "--asexplicit", *to_asexplicit], quiet=True):
-            return 1
-    if to_asdeps:
-        print(f"===> [2/4] Marking closure packages as dependencies ({len(to_asdeps)})...")
-        if not run_pacman(["pacman", "-D", "--asdeps", *to_asdeps], quiet=True):
-            return 1
-
+    unmanaged = sorted(set(packages) - keep)
+    for flag, label, group in (("--asexplicit", "declared leaves explicit", [p for p in sel_ins if p not in explicit_set]),
+                               ("--asdeps", "closure packages as dependencies", [p for p in dep_closure if p in explicit_set])):
+        if group:
+            print(f"===> [2/4] Marking {label} ({len(group)})...")
+            if not run_pacman(["pacman", "-D", flag, *group], quiet=True):
+                return 1
     # 4. Remove all packages not in the keep set (DEL = INSTALLED \ KEEP)
     if unmanaged:
         print(f"===> [3/4] Purging unmanaged drift packages ({len(unmanaged)}): {' '.join(unmanaged)}")
-        if not run_pacman(["pacman", "-D", "--asdeps", *unmanaged], quiet=True):
+        if not run_pacman(["pacman", "-D", "--asdeps", *unmanaged], quiet=True) or \
+                not run_pacman(["pacman", "-Rns", "--noconfirm", *unmanaged]):
             return 1
-        if not run_pacman(["pacman", "-Rns", "--noconfirm", *unmanaged]):
-            return 1
-
     # 5. Prune any lingering orphaned dependencies outside the keep set
     print("===> [4/4] Pruning orphaned dependencies...")
     while True:
         try:
-            out = subprocess.check_output(["pacman", "-Qtdq"], text=True, stderr=subprocess.PIPE)
-            orphans = [l.strip() for l in out.splitlines() if l.strip() and l.strip() not in keep]
-        except subprocess.CalledProcessError as e:
-            if e.returncode != 1 or (e.stderr or "").strip():
-                print(f"locachy-pkg: pacman -Qtdq failed: {(e.stderr or '').strip() or e.returncode}", file=sys.stderr)
-                return 1
-            orphans = []
+            orphans = [l.strip() for l in _pacman_query_optional("-Qtdq").splitlines() if l.strip() and l.strip() not in keep]
+        except RuntimeError as e:
+            print(f"locachy-pkg: {e}", file=sys.stderr)
+            return 1
         if not orphans:
             break
         print(f"  Pruning orphan: {' '.join(orphans)}")
         if not run_pacman(["pacman", "-Rns", "--noconfirm", *orphans], quiet=True):
             return 1
-    # What was pruned may have been part of what tracked packages were built against.
     if first_install and not settle_tracked(tracked):
         return 1
-    # Installed: tracked packages built against other host packages than now
-    # are the update's (plan, then apply), never sync's own unchecked build.
-    waiting = [] if first_install else dirty_tracked(tracked)
-    if waiting:
-        print(f"===> Left for the update (locachy-pkg plan, then apply builds and tests them again): "
-              f"{' '.join(waiting)}")
-
-    # Final verification
-    packages, provides_map, explicit_set = load_installed_db()
-    sel_ins, dep_closure, keep = compute_closure(leaves, packages, provides_map)
-    final_unmanaged = set(packages.keys()) - keep
-    final_missing = set(leaves) - set(packages.keys())
-
+    if waiting := ([] if first_install else dirty_tracked(tracked)):
+        print(f"===> Left for the update (locachy-pkg plan, then apply builds and tests them again): {' '.join(waiting)}")
+    packages, provides_map, _ = load_installed_db()
+    _sel, _dep, keep = compute_closure(leaves, packages, provides_map)
+    final_unmanaged, final_missing = set(packages) - keep, set(leaves) - set(packages)
     if not final_unmanaged and not install and final_missing <= set(missing):
-        print(f"===> Removed; nothing installed (closure: {len(keep)}, drift: 0, declared but not installed: "
-              f"{len(final_missing)})")
+        print(f"===> Removed; nothing installed (closure: {len(keep)}, drift: 0, declared but not installed: {len(final_missing)})")
         return 0
     if not final_unmanaged and not final_missing:
         print(f"===> Fully converged! (leaves: {len(leaves)}, closure: {len(keep)}, drift: 0)")
         return 0
-    else:
-        sys.stderr.write(f"locachy-pkg: sync warning: {len(final_missing)} missing, {len(final_unmanaged)} unmanaged\n")
-        return 1
+    sys.stderr.write(f"locachy-pkg: sync warning: {len(final_missing)} missing, {len(final_unmanaged)} unmanaged\n")
+    return 1
 
 
 def write_manifest(transform):
@@ -651,13 +565,9 @@ def without_names(lines, names):
 
 
 def unknown_packages(names):
-    """Of names, those that no local recipe, repository (pacman -Sp, as
-    install_missing asks) or the AUR has: never declared, for a declared
-    leaf nothing provides stops every sync and update after it."""
+    """Of names, those that no local recipe, repository (pacman -Sp) or the AUR has."""
     local = local_names()
-    left = [n for n in names if n not in local and subprocess.run(
-        ["pacman", "-Sp"] + sync_options() + [n], stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL).returncode != 0]
+    left = [n for n in names if n not in local and not _in_repo(n)]
     found = aur_info(left) if left else {}
     return [n for n in left if n not in found]
 
@@ -666,8 +576,7 @@ def cmd_install(pkgs):
     names = list(dict.fromkeys(n for p in pkgs for n in p.split()))
     if not names:
         sys.exit("usage: locachy-pkg install PKG...")
-    bad = [n for n in names if not PACKAGE_NAME.fullmatch(n)]
-    if bad:
+    if bad := [n for n in names if not PACKAGE_NAME.fullmatch(n)]:
         print(f"locachy-pkg: not a package name: {' '.join(bad)}; nothing registered", file=sys.stderr)
         return 1
     leaves = load_manifest()
@@ -697,23 +606,20 @@ def cmd_install(pkgs):
     return cmd_sync()
 
 
+_KERNEL_RE = re.compile(r"linux(?:-[a-z0-9][a-z0-9+._-]*)?")
+
+
 def selected_kernel():
     name = read_conf(RC_CONF).get("boot_kernel") or "linux-cachyos-bore"
-    if not re.fullmatch(r"linux(?:-[a-z0-9][a-z0-9+._-]*)?", name) or name.endswith("-headers"):
+    if not _KERNEL_RE.fullmatch(name) or name.endswith("-headers"):
         raise ValueError("boot_kernel is not a kernel package name")
     return name
 
 
 def kernel_packages():
     """Repository kernels have a matching headers package; no module add-ons."""
-    result = subprocess.run(["pacman", "-Slq"], capture_output=True, text=True, timeout=20, check=True)
-    names = set(result.stdout.splitlines())
-    return sorted(name for name in names if re.fullmatch(r"linux(?:-[a-z0-9][a-z0-9+._-]*)?", name)
-                  and name + "-headers" in names)
-
-
-def set_boot_kernel(name):
-    lsys.write_rc_key("boot_kernel", name, rc=RC_CONF)
+    names = set(subprocess.run(["pacman", "-Slq"], capture_output=True, text=True, timeout=20, check=True).stdout.splitlines())
+    return sorted(name for name in names if _KERNEL_RE.fullmatch(name) and name + "-headers" in names)
 
 
 def cmd_kernel(args):
@@ -728,35 +634,30 @@ def cmd_kernel(args):
         if args[0] == "headers":
             if args[1] not in ("on", "off"):
                 raise ValueError("headers must be on or off")
-            header = old + "-headers"
             if args[1] == "on" and old not in kernel_packages():
                 raise ValueError(f"{old}: matching headers are not in the enabled repositories")
-            return cmd_install([header]) if args[1] == "on" else cmd_remove([header])
+            return cmd_install([old + "-headers"]) if args[1] == "on" else cmd_remove([old + "-headers"])
         name = args[1]
         if name not in kernel_packages():
             raise ValueError(f"{name}: not an available kernel with matching headers")
-        leaves = load_manifest()
-        packages = [name]
+        leaves, packages = load_manifest(), [name]
         if old + "-headers" in leaves:
             packages.append(name + "-headers")
         elif name + "-headers" in leaves:
-            # Revisiting a previously selected kernel must retain OFF rather
-            # than resurrect its old headers declaration.
+            # Revisiting a previously selected kernel must retain OFF.
             write_manifest(lambda text: locachy_config.edit_manifest_text(text, remove=[name + "-headers"]))
         if cmd_install(packages) != 0:
             return 1
-        # Keep the existing kernel as a fallback. Select only after the new
-        # package and optional headers have been reconciled successfully.
-        set_boot_kernel(name)
+        lsys.write_rc_key("boot_kernel", name, rc=RC_CONF)
         try:
             made = run(["/usr/local/bin/locachy-boot"])
         except (OSError, subprocess.SubprocessError):
-            set_boot_kernel(old)
+            lsys.write_rc_key("boot_kernel", old, rc=RC_CONF)
             raise
         if made:
             print(f"locachy-pkg: next boot uses {name}; previous kernels remain declared", flush=True)
             return 0
-        set_boot_kernel(old)
+        lsys.write_rc_key("boot_kernel", old, rc=RC_CONF)
         print("locachy-pkg: boot image failed; previous kernel selection restored", file=sys.stderr)
         return 1
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -768,9 +669,7 @@ REQUIRED_BY = "(required by "
 
 
 def line_headers(lines):
-    """Each manifest line's block comment: the comment line above it, up to a
-    blank line (declare-packages writes each group so: a blank line, the
-    comment, its names)."""
+    """Each manifest line's block comment above it up to a blank line."""
     header, headers = None, []
     for line in lines:
         text = line.strip()
@@ -783,9 +682,7 @@ def line_headers(lines):
 
 
 def required_only(lines):
-    """Names declared only in declare-packages' groups of a requirement
-    ("module M (required by X)"), never on their own (the installer's list, a
-    settings row, locachy-pkg install)."""
+    """Names declared only in declare-packages' requirement groups, never on their own."""
     only, chosen = set(), set()
     for line, header in zip(lines, line_headers(lines)):
         (only if header and REQUIRED_BY in header else chosen).update(line_names(line))
@@ -802,13 +699,7 @@ def module_definitions():
 
 
 def dropped_requirements(lines, before):
-    """What a removal leaves declared for nothing: the modules a removed
-    module required (modules.json "requires": Chinese Pinyin the CJK fonts)
-    that no module still declared requires, none of whose packages is
-    installed, and that were declared only as a requirement, never chosen on
-    their own. Installed, or chosen, a module stays: its own row removes it.
-    declare-packages declares a requirement only with its requirer, so the
-    next update does not bring it back."""
+    """Unregister modules declared only as a removed module's requirement and not installed."""
     modules = {n: e for n, e in module_definitions().items() if e.get("packages")}
     if not modules:
         return lines
@@ -817,11 +708,10 @@ def dropped_requirements(lines, before):
         after = {n for line in lines for n in line_names(line)}
         declared = {m for m, e in modules.items() if e["packages"][0] in after}
         required = {r for m in declared for r in modules[m].get("requires", [])}
-        only = required_only(lines)
-        drop = {}
+        only, drop = required_only(lines), {}
         for m, e in modules.items():
             if e["packages"][0] not in before or m in declared:
-                continue  # not removed by this
+                continue
             for r in e.get("requires", []):
                 packages = [p for p in modules.get(r, {}).get("packages", []) if p in after]
                 if (r in modules and r not in required and r in declared and packages and
@@ -831,8 +721,7 @@ def dropped_requirements(lines, before):
             return lines
         dropped = set()
         for r, (m, packages) in sorted(drop.items()):
-            print(f"===> Unregistering module {r}: declared only as {m}'s requirement, not installed: "
-                  f"{' '.join(packages)}")
+            print(f"===> Unregistering module {r}: declared only as {m}'s requirement, not installed: {' '.join(packages)}")
             dropped.update(packages)
         lines = without_names(lines, dropped)
 
@@ -841,11 +730,8 @@ def cmd_remove(pkgs):
     names = {n for p in pkgs for n in p.split()}
     if not names:
         sys.exit("usage: locachy-pkg remove PKG...")
-    def remove(text):
-        lines = without_names(text.splitlines(keepends=True), names)
-        return "".join(dropped_requirements(lines, set(line_names(text))))
-
-    write_manifest(remove)
+    write_manifest(lambda text: "".join(dropped_requirements(without_names(text.splitlines(keepends=True), names),
+                                                             set(line_names(text)))))
     return cmd_sync(install=False)  # removing never installs what else is declared
 
 
@@ -957,9 +843,7 @@ def transaction_host_hash():
 
 
 def tracked_recipes(recipes):
-    """Recipes tracking a distribution package (upstream.json, validated and
-    gated candidates); a git upstream's recipe (provider "git") is built by
-    its own tool through locachy-build --local, not by the update."""
+    """Recipes tracking a distribution package (upstream.json, non-git provider)."""
     upstream = None
     tracked = {}
     for n, p in recipes.items():
@@ -973,17 +857,13 @@ def tracked_recipes(recipes):
 
 
 def recipe_outputs(recipes=None):
-    """output package -> recipe, for recipes building packages other than
-    their own name (upstream.json provider "git" with "packages")."""
+    """output package -> recipe, for recipes building packages other than their own name."""
     import locachy_upstream as upstream
     return upstream.recipe_aliases(baseline_recipes() if recipes is None else recipes)
 
 
 def fetch_upstream(url, *, max_bytes, timeout, attempts=3):
-    """The host's Internet lives in locachy-net. Bound both response bytes and
-    time before handing opaque recipe data to the upstream validator. A
-    request that fails (a dropped connection) is made again, each within the
-    same bounds; the error says what the last one got."""
+    """Fetch bounded upstream recipe data inside locachy-net with retries."""
     command = in_net(["curl", "--fail", "--silent", "--show-error", "--location",
                       "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
                       "--max-time", str(timeout), "--max-filesize", str(max_bytes), url])
@@ -1010,8 +890,7 @@ def fetch_upstream(url, *, max_bytes, timeout, attempts=3):
 
 
 def checked_local_candidates(recipes, installed):
-    """Check pins the official stable recipe independently of the target's
-    optimized packages. Apply never re-resolves or executes recipe code."""
+    """Check pins the official stable recipe independently of the target's optimized packages."""
     upstream = helper_module("locachy_upstream")
     selected, pins = {}, {}
     for name, baseline in sorted(tracked_recipes(recipes).items()):
@@ -1024,8 +903,7 @@ def checked_local_candidates(recipes, installed):
         info = repo_info(track["package"])
         if not info:
             raise RuntimeError(f"{name}: target package is not in the selected repositories")
-        repo, version, _ = info
-        lock_path = upstream.prepare_candidate(name, baseline, repo, version, LOCAL_RECORDS,
+        lock_path = upstream.prepare_candidate(name, baseline, info[0], info[1], LOCAL_RECORDS,
                                                stable_version=stable[1], fetch=fetch_upstream)
         candidate = upstream.validate_candidate(lock_path, name, baseline, LOCAL_RECORDS)
         selected[name] = {"baseline_dir": baseline, "recipe_dir": str(os.path.join(os.path.dirname(lock_path), "recipe")),
@@ -1046,14 +924,7 @@ STALE_TRACKED = {}
 
 
 def local_recipes(build=True):
-    """Use the same promoted effective recipe for info/status/sync as builds.
-    Baseline files remain authoritative overlay inputs, not a forever pin.
-    A tracked package whose promoted build no longer matches the installed
-    source (a source update changed its patch) is the update's to build and
-    test again (plan, then apply): for a build that stops here, as
-    effective_recipe has it; what builds none of them (status, info, sync's
-    own installs and removals) leaves it out instead, STALE_TRACKED saying
-    why, so that installing or removing other packages never waits for it."""
+    """Use the same promoted effective recipe for info/status/sync as builds."""
     recipes = dict(baseline_recipes())
     tracked = tracked_recipes(recipes)
     if tracked:
@@ -1071,17 +942,14 @@ def local_recipes(build=True):
 
 
 def local_names(recipes=None):
-    """Records keep a package local even if its source recipe disappears. It
-    must fail explicitly, not silently fall back to an unrelated AUR name."""
+    """Records keep a package local even if its source recipe disappears."""
     import locachy_upstream as upstream
     names = set(local_recipes(build=False) if recipes is None else recipes)
     return names | recipe_outputs().keys() | upstream.recipe_record_names(LOCAL_RECORDS)
 
 
 def recipe_info(name, path):
-    """Version/description without running recipe code on the host. A checked-in
-    .SRCINFO is preferred. Literal scalar PKGBUILD fields are a display fallback;
-    the actual build always obtains makepkg's metadata as the build user."""
+    """Version/description without running recipe code on the host."""
     fields = {}
     try:
         with open(os.path.join(path, ".SRCINFO"), encoding="utf-8") as f:
@@ -1094,9 +962,8 @@ def recipe_info(name, path):
         if os.path.isfile(recipe):
             with open(recipe, encoding="utf-8") as f:
                 for line in f:
-                    match = re.fullmatch(r"\s*(pkgver|pkgrel|epoch|pkgdesc)=(?:'([^']*)'|\"([^\"$`\\]*)\"|([A-Za-z0-9_.+:\-]+))\s*", line.rstrip())
-                    if match:
-                        fields[match[1]] = next(v for v in match.groups()[1:] if v is not None)
+                    if m := re.fullmatch(r"\s*(pkgver|pkgrel|epoch|pkgdesc)=(?:'([^']*)'|\"([^\"$`\\]*)\"|([A-Za-z0-9_.+:\-]+))\s*", line.rstrip()):
+                        fields[m[1]] = next(v for v in m.groups()[1:] if v is not None)
     version = fields.get("pkgver", "")
     if version and fields.get("pkgrel"):
         version += "-" + fields["pkgrel"]
@@ -1114,9 +981,7 @@ def local_record(name):
 
 
 def build_host_hash(path, recipes=None):
-    """The installed versions of what the recipe at path builds and runs
-    against (locachy_upstream.build_fingerprint), local outputs excluded: an
-    unrelated package installed does not ask for a rebuild."""
+    """Installed versions of what the recipe at path builds and runs against."""
     return helper_module("locachy_upstream").build_fingerprint(path, local_names(recipes), LOCAL_DB)
 
 
@@ -1126,25 +991,20 @@ def recipe_hash(path):
 
 def local_rebuild_reason(name, path, installed_version, recipes=None):
     record = local_record(name)
-    if not record:
-        return "no recorded local build"
-    if record.get("version") != installed_version:
-        return "installed version differs from the recorded local build"
-    if record.get("recipe") != recipe_hash(path):
-        return "local recipe or patch changed"
-    if record.get("host") != build_host_hash(path, recipes):
-        return "host libraries or build tools changed"
+    for bad, msg in ((lambda: not record, "no recorded local build"),
+                     (lambda: record.get("version") != installed_version, "installed version differs from the recorded local build"),
+                     (lambda: record.get("recipe") != recipe_hash(path), "local recipe or patch changed"),
+                     (lambda: record.get("host") != build_host_hash(path, recipes), "host libraries or build tools changed")):
+        if bad():
+            return msg
     return ""
 
 
 def local_rebuilds(recipes, installed):
-    """Installed local packages whose recorded build no longer matches. The
-    outputs of a git upstream's recipe are rebuilt by its own tool, not here."""
-    result = []
+    """Installed local packages whose recorded build no longer matches."""
     outputs = recipe_outputs()
-    for name in sorted(local_names(recipes) & set(installed)):
-        if name in outputs:
-            continue
+    result = []
+    for name in sorted((local_names(recipes) & set(installed)) - outputs.keys()):
         reason = local_rebuild_reason(name, recipes[name], installed[name], recipes) if name in recipes else \
             STALE_TRACKED.get(name, "local recipe is missing")
         if reason:
@@ -1175,12 +1035,6 @@ def _repo_url(env_name, key, default):
 def source_repo_url():
     """Git repository URL for LOCachy source and recipe updates; '' when disabled."""
     return _repo_url("LOCACHY_UPDATE_REPO", "update_repo", DEFAULT_UPDATE_REPO)
-
-
-def source_branch():
-    """The branch of update_repo to follow (rc.conf update_branch, default
-    main); refused unless it is one plain branch name, never an option."""
-    return checked_branch("update_branch", os.environ.get("LOCACHY_UPDATE_BRANCH"))
 
 
 def checked_branch(key, env):
@@ -1275,20 +1129,17 @@ def apps_rows(fetch=True, pinned=None):
     return rows
 
 
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+
+
 def planned_apps_commit(rows):
     """The app presets' commit a plan pinned, if any."""
-    return next((r[4] for r in rows if r[:2] == ("apps", "catalog") and re.fullmatch(r"[0-9a-f]{40}", r[4])), None)
+    return next((r[4] for r in rows if r[:2] == ("apps", "catalog") and _COMMIT_RE.fullmatch(r[4])), None)
 
 
 def verify_source_commit(commit):
-    """When /etc/locachy/trusted-signers exists and is non-empty, require a valid
-    SSH signature on commit. Returns True if verified, False if skipped (the
-    plan and source-update say so)."""
+    """Require a valid SSH signature on commit when /etc/locachy/trusted-signers is non-empty."""
     return state.verify_commit(SOURCE_REPO_DIR, commit, TRUSTED_SIGNERS)
-
-
-def signers_configured():
-    return os.path.isfile(TRUSTED_SIGNERS) and os.path.getsize(TRUSTED_SIGNERS) > 0
 
 
 def extract_commit_src(commit, dest_dir):
@@ -1296,8 +1147,7 @@ def extract_commit_src(commit, dest_dir):
     os.makedirs(dest_dir, exist_ok=True)
     has_sub = subprocess.run(["git", "-C", SOURCE_REPO_DIR, "cat-file", "-e", f"{commit}:src/make.sh"],
                              capture_output=True).returncode == 0
-    tree_ref = f"{commit}:src" if has_sub else commit
-    arch = subprocess.Popen(["git", "-C", SOURCE_REPO_DIR, "archive", "--format=tar", tree_ref],
+    arch = subprocess.Popen(["git", "-C", SOURCE_REPO_DIR, "archive", "--format=tar", f"{commit}:src" if has_sub else commit],
                             stdout=subprocess.PIPE)
     tar = subprocess.Popen(["tar", "-xf", "-", "-C", dest_dir], stdin=arch.stdout)
     arch.stdout.close()
@@ -1307,12 +1157,8 @@ def extract_commit_src(commit, dest_dir):
 
 def read_commit(path):
     """The commit a one-line file holds, '' when none."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            c = f.read().strip()
-            return c if re.fullmatch(r"[0-9a-f]{40}", c) else ""
-    except OSError:
-        return ""
+    c = lsys.read_text_or(path)
+    return c if _COMMIT_RE.fullmatch(c) else ""
 
 
 def write_commit(path, commit):
@@ -1338,7 +1184,7 @@ def fetch_source_commit():
         raise RuntimeError("source updates are disabled (update_repo is off)")
     if not shutil.which("git"):
         raise RuntimeError("git is not installed")
-    branch = source_branch()
+    branch = checked_branch("update_branch", os.environ.get("LOCACHY_UPDATE_BRANCH"))
     print(f"locachy-pkg: source updates from {url} ({branch})", file=sys.stderr)
     try:
         commit = state.fetch_branch(SOURCE_REPO_DIR, url, branch, net=in_net)
@@ -1357,10 +1203,7 @@ def source_matches(commit):
 
 def check_source_update():
     """Fetch update_branch of update_repo into SOURCE_REPO_DIR and return
-    (old_short, new_commit, new_label, branch) when the remote src/ tree differs from SRC;
-    None when it is the commit applied (SOURCE_COMMIT_FILE) with nothing pending.
-    SourceNotChecked when it cannot be fetched (RuntimeError with
-    LOCACHY_UPDATE_STRICT=1)."""
+    (old_short, new_commit, new_label, branch) when the remote src/ tree differs from SRC."""
     if not source_repo_url() or not shutil.which("git"):
         return None
     try:
@@ -1373,67 +1216,43 @@ def check_source_update():
         return None
     verify_source_commit(commit)
     if commit == recorded_source_commit() and not update_unfinished():
-        # The commit applied, all of it. Its tree is not compared: the
-        # installation (make-root.sh) put only what the system builds from
-        # into SRC, and added its chosen modules to SRC's packages and rc.conf.
         return None
     subject = subprocess.run(["git", "-C", SOURCE_REPO_DIR, "log", "-1", "--format=%s", commit],
                              check=True, capture_output=True, text=True).stdout.strip()
     if source_matches(commit):
-        # An Apply that published the source records the commit as installed
-        # only once all its work has finished.
         if recorded_source_commit() != commit and not update_unfinished():
             write_commit(SOURCE_COMMIT_FILE, commit)
         return None
     old = recorded_source_commit()
-    old_short = old[:7] if old else "local"
-    label = f"{commit[:7]} ({subject[:48]})" if subject else commit[:7]
-    return old_short, commit, label, branch
-
-
-def source_journal_path():
-    return SOURCE_PENDING_FILE + ".journal.json"
+    return (old[:7] if old else "local"), commit, (f"{commit[:7]} ({subject[:48]})" if subject else commit[:7]), branch
 
 
 def source_journal():
     try:
-        journal = state.read_json(source_journal_path())
+        journal = state.read_json(SOURCE_PENDING_FILE + ".journal.json")
     except FileNotFoundError:
         return None
-    work = journal.get("work", "")
-    parent = os.path.dirname(os.path.abspath(SRC))
-    if (journal.get("source") != os.path.abspath(SRC) or
-            not re.fullmatch(r"[0-9a-f]{40}", journal.get("commit", "")) or
-            not re.fullmatch(r"[0-9a-f]{64}", journal.get("tree", "")) or
-            os.path.dirname(work) != parent or not os.path.basename(work).startswith(".locachy-source-") or
-            os.path.islink(work) or journal.get("phase") not in ("prepared", "publishing", "published", "setup")):
+    work, parent = journal.get("work", ""), os.path.dirname(os.path.abspath(SRC))
+    if (journal.get("source") != os.path.abspath(SRC) or not _COMMIT_RE.fullmatch(journal.get("commit", "")) or
+            not re.fullmatch(r"[0-9a-f]{64}", journal.get("tree", "")) or os.path.dirname(work) != parent or
+            not os.path.basename(work).startswith(".locachy-source-") or os.path.islink(work) or
+            journal.get("phase") not in ("prepared", "publishing", "published", "setup")):
         raise RuntimeError("invalid source publication journal; left untouched")
     return journal
 
 
-def save_source_journal(journal):
-    state.write_json(source_journal_path(), journal)
-
-
 def recover_source_publication():
-    """Finish the recorded publication, never fetch or choose a different tree.
-
-    The journal is durable before either rename. A crash in the rename gap
-    therefore has exactly one checked staging tree to publish. Keep the old
-    tree until this source's complete update has finished.
-    """
+    """Finish the recorded publication, never fetch or choose a different tree."""
     journal = source_journal()
     if journal is None:
         return False
     staging, backup = (os.path.join(journal["work"], n) for n in ("new", "old"))
-    digest = source_tree_digest(SRC)
-    if digest != journal["tree"]:
+    if source_tree_digest(SRC) != journal["tree"]:
         if journal["phase"] not in ("prepared", "publishing") or source_tree_digest(staging) != journal["tree"]:
             raise RuntimeError("source publication inputs changed; journal and previous source kept")
         journal["phase"] = "publishing"
-        save_source_journal(journal)
+        state.write_json(SOURCE_PENDING_FILE + ".journal.json", journal)
         if os.path.lexists(SRC):
-            # Keep SRC present even if publication is interrupted.
             locachy_config.exchange_paths(staging, SRC)
             os.rename(staging, backup)
         else:
@@ -1443,26 +1262,23 @@ def recover_source_publication():
     if journal["phase"] != "setup":
         write_source_unbuilt(journal["commit"], pending=True)
         journal["phase"] = "published"
-        save_source_journal(journal)
+        state.write_json(SOURCE_PENDING_FILE + ".journal.json", journal)
     return True
 
 
 def apply_source_update(commit):
     """Verify, journal and publish exactly the plan's source; recovery is forward-only."""
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+    if not _COMMIT_RE.fullmatch(commit):
         raise RuntimeError("invalid target source commit in plan")
-    previous = source_journal()
-    if previous:
+    jpath = SOURCE_PENDING_FILE + ".journal.json"
+    if previous := source_journal():
         if previous["commit"] == commit:
             recover_source_publication()
             return
         if previous.get("phase") == "publishing":
             recover_source_publication()
         shutil.rmtree(previous.get("work", ""), ignore_errors=True)
-        try:
-            os.unlink(source_journal_path())
-        except FileNotFoundError:
-            pass
+        Path(jpath).unlink(missing_ok=True)
     verify_source_commit(commit)
     parent = os.path.dirname(os.path.abspath(SRC))
     os.makedirs(parent, exist_ok=True)
@@ -1473,56 +1289,48 @@ def apply_source_update(commit):
         digest = source_tree_digest(staging)
         if not digest:
             raise RuntimeError("empty source publication")
-        save_source_journal({"schema": 1, "source": os.path.abspath(SRC), "work": work,
-                             "commit": commit, "tree": digest, "phase": "prepared"})
+        state.write_json(jpath, {"schema": 1, "source": os.path.abspath(SRC), "work": work,
+                                 "commit": commit, "tree": digest, "phase": "prepared"})
     except BaseException:
-        if not os.path.exists(source_journal_path()):
+        if not os.path.exists(jpath):
             shutil.rmtree(work)
         raise
     recover_source_publication()
 
 
 def update_unfinished():
-    """A source update Apply started and has not finished: its commit pending,
-    its setup pending, or its programs not built from it."""
-    return (os.path.exists(source_journal_path()) or bool(pending_source_commit()) or
+    """A source update Apply started and has not finished."""
+    return (os.path.exists(SOURCE_PENDING_FILE + ".journal.json") or bool(pending_source_commit()) or
             source_setup_pending() or os.path.exists(SOURCE_UNBUILT_FILE))
 
 
 def finish_source_update():
-    """The pending source update has all been applied (setup, host, programs):
-    its commit becomes the installed one. Nothing while any part is left."""
+    """The pending source update has all been applied: its commit becomes the installed one."""
     commit = pending_source_commit()
     if not commit or source_setup_pending() or os.path.exists(SOURCE_UNBUILT_FILE):
         return False
+    jpath = SOURCE_PENDING_FILE + ".journal.json"
     journal = source_journal()
     if journal is not None and journal["phase"] == "published":
         journal["phase"] = "setup"
-        save_source_journal(journal)
+        state.write_json(jpath, journal)
     write_commit(SOURCE_COMMIT_FILE, commit)
     os.unlink(SOURCE_PENDING_FILE)
     if journal is not None:
         shutil.rmtree(journal["work"], ignore_errors=True)
-        os.unlink(source_journal_path())
+        os.unlink(jpath)
     print(f"===> locachy: source {commit[:7]} applied", flush=True)
     return True
 
 
-def source_update_left(rows):
-    """What a plan still has to do for the installed source: its local
-    packages built, its declared packages installed, its programs built (not
-    a newer source, not the repositories' or the AUR's updates)."""
-    return [r for r in rows if r[:2] in (("host", "local"), ("host", "missing")) or
-            (r[:2] == ("locachy", "rebuild") and not re.fullmatch(r"[0-9a-f]{40}", r[4]))]
-
-
 def settle_source_update(rows):
-    """A fresh plan (rows) with nothing left of the pending source update:
-    finished. Else the plan says what is installed and what is pending."""
+    """A fresh plan (rows) with nothing left of the pending source update: finished."""
     pending = pending_source_commit()
     if not pending:
         return rows
-    if not source_update_left(rows) and finish_source_update():
+    left = [r for r in rows if r[:2] in (("host", "local"), ("host", "missing")) or
+            (r[:2] == ("locachy", "rebuild") and not _COMMIT_RE.fullmatch(r[4]))]
+    if not left and finish_source_update():
         if isinstance(rows, Plan):
             rows.inputs = dict(rows.inputs, commit=pending, pending="")
         return rows
@@ -1539,12 +1347,8 @@ def conf_packages(conf):
 
 def containers():
     """The containers, not host programs (host="1") or VM apps (vm="1"): neither has a container build."""
-    names = []
-    for path in glob.glob(os.path.join(CONF_DIR, "*.conf")):
-        conf = read_conf(path)
-        if conf.get("host") != "1" and conf.get("vm") != "1":
-            names.append(os.path.basename(path)[:-5])
-    return sorted(names)
+    return sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(CONF_DIR, "*.conf"))
+                  if (c := read_conf(p)).get("host") != "1" and c.get("vm") != "1")
 
 
 def container_state(name):
@@ -1573,17 +1377,14 @@ def vercmp(a, b):
             _STACK_VERCMP = False
     if _STACK_VERCMP:
         return _STACK_VERCMP(a, b)
-    p = subprocess.run(["vercmp", a, b], capture_output=True, text=True, check=True)
-    out = p.stdout.strip()
+    out = subprocess.run(["vercmp", a, b], capture_output=True, text=True, check=True).stdout.strip()
     if not out:
         raise RuntimeError(f"vercmp returned empty output for {a!r} vs {b!r}")
     return int(out)
 
 
 def merge_checked():
-    """MERGED_DB from CHECK_DB as the stack resolves it (locachy_stack). Its
-    local database links to the host's local database, as CHECK_DB does:
-    pacman only ever reads it through MERGED_DB."""
+    """MERGED_DB from CHECK_DB as the stack resolves it (locachy_stack)."""
     stack = helper_module("locachy_stack")
     os.makedirs(MERGED_DB, mode=0o755, exist_ok=True)
     local = os.path.join(MERGED_DB, "local")
@@ -1598,10 +1399,7 @@ def merge_checked():
 
 
 def publish_merged():
-    """The checked databases as the stack resolves them (MERGED_DB) as the
-    host's, and recorded as published for locachy-pacman-guard. Under pacman's
-    own lock, so no pacman reads them half replaced; released before pacman
-    runs on them."""
+    """Publish MERGED_DB to the host's sync directory under pacman's database lock."""
     sync = os.path.join(MERGED_DB, "sync")
     if not glob.glob(os.path.join(sync, "*.db")):
         raise RuntimeError("no checked repository databases; check for updates first")
@@ -1613,14 +1411,12 @@ def publish_merged():
 
 
 def ignored_packages():
-    """Packages held back by IgnorePkg and IgnoreGroup in pacman.conf.
-    Match pacman's exclusions when computing updates from the merged view."""
+    """Packages held back by IgnorePkg and IgnoreGroup in pacman.conf."""
     conf = ["pacman-conf", "--config", PACMAN_CONFIG]
     names = set(subprocess.run(conf + ["IgnorePkg"], capture_output=True, text=True, check=True).stdout.split())
     for group in subprocess.run(conf + ["IgnoreGroup"], capture_output=True, text=True, check=True).stdout.split():
         p = subprocess.run(["pacman", "-Sgq", group, "--dbpath", MERGED_DB], capture_output=True, text=True)
         if p.returncode != 0:
-            # pacman -Sgq exits 1 with empty stderr when no repo defines the group.
             if p.returncode == 1 and not (p.stderr or "").strip():
                 continue
             raise RuntimeError(f"pacman -Sgq {group} failed: {(p.stderr or '').strip() or p.returncode}")
@@ -1634,26 +1430,16 @@ def checked_pacman_sync():
         show_output=True, merge_view=merge_checked)
 
 
-def pacman_list_checked():
-    """List the merged view, preserving a query failure instead of treating it as empty."""
-    command = ["pacman", "-Sl", "--dbpath", MERGED_DB, "--config", PACMAN_CONFIG]
-    p = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                       env=dict(os.environ, LC_ALL="C"))
-    output = "\n".join(x for x in (p.stdout or "", p.stderr or "") if x).strip()
-    if p.returncode != 0:
-        raise RuntimeError("repository listing failed" + (":\n" + output if output else
-                                                            f" (pacman exit {p.returncode})"))
-    return p.stdout
-
-
 def repo_updates():
-    """The host's repository updates and every repository package's newest
-    version, from a private database refresh and the stack's resolution. The
-    host pacman database is never refreshed or published by Check."""
+    """The host's repository updates and every repository package's newest version."""
     checked_pacman_sync()
+    p = subprocess.run(["pacman", "-Sl", "--dbpath", MERGED_DB, "--config", PACMAN_CONFIG],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+    if p.returncode != 0:
+        output = "\n".join(x for x in (p.stdout or "", p.stderr or "") if x).strip()
+        raise RuntimeError("repository listing failed" + (":\n" + output if output else f" (pacman exit {p.returncode})"))
     newest = {}
-    out = pacman_list_checked()
-    for line in out.splitlines():
+    for line in p.stdout.splitlines():
         parts = line.split()
         if len(parts) >= 3 and parts[1] not in newest:
             newest[parts[1]] = parts[2]
@@ -1677,9 +1463,7 @@ def aur_versions(names):
 
 
 def sync_options(view=None):
-    """pacman's options for a query of the repositories: the configuration the
-    stack reads (PACMAN_CONFIG), and the stack's view of the databases once
-    checked (MERGED_DB), else the host's own. view: a dbpath to use instead."""
+    """pacman's options for a query of the repositories (MERGED_DB once checked)."""
     options = ["--config", PACMAN_CONFIG]
     if view:
         options += ["--dbpath", view]
@@ -1689,18 +1473,9 @@ def sync_options(view=None):
 
 
 def repo_info(name):
-    """(repository, version, description) of name in the sync databases, None if
-    none has it. A bare name is the package as the stack resolves it (MERGED_DB,
-    the copy plan updates, if there is one). REPO/NAME asks what that repository
-    itself carries, so it reads the databases as fetched (CHECK_DB): the merged
-    view leaves out every entry a layer above or below wins, such as [extra]'s
-    labwc once CachyOS has rebuilt it."""
-    if "/" in name and os.path.isdir(os.path.join(CHECK_DB, "sync")):
-        options = sync_options(CHECK_DB)
-    else:
-        options = sync_options()
-    p = subprocess.run(["pacman", "-Si"] + options + ["--", name], capture_output=True, text=True,
-                       env=dict(os.environ, LC_ALL="C"))
+    """(repository, version, description) of name in the sync databases, None if absent."""
+    options = sync_options(CHECK_DB) if ("/" in name and os.path.isdir(os.path.join(CHECK_DB, "sync"))) else sync_options()
+    p = _pacman_c(["-Si", *options, "--", name])
     if p.returncode != 0:
         return None
     fields = {}
@@ -1712,24 +1487,20 @@ def repo_info(name):
 
 
 def cmd_info(names):
-    """KIND: local (LOCachy's recipe), repo, aur, none (neither has it),
-    unknown (not in the repositories, and the AUR did not answer)."""
-    host = local_packages(LOCAL_DB)
-    recipes = local_recipes(build=False)
+    """KIND: local (LOCachy's recipe), repo, aur, none, unknown."""
+    host, recipes = local_packages(LOCAL_DB), local_recipes(build=False)
     local_owned = local_names(recipes)
     repo, rest = {}, []
     for n in names:
         if n in local_owned:
             continue
-        r = repo_info(n)
-        if r:
+        if r := repo_info(n):
             repo[n] = r
         else:
             rest.append(n)
     local = {n: recipe_info(n, recipes[n]) if n in recipes else
              (local_record(n).get("version", host.get(n, "")), "local recipe is missing")
              for n in names if n in local_owned}
-    rest = [n for n in rest if n not in local]
     aur, aur_answered = {}, True
     if rest:
         try:
@@ -1744,119 +1515,84 @@ def cmd_info(names):
         elif n in aur:
             kind, where, (version, description) = "aur", "", aur[n]
         else:
-            kind, where, version, description = "none" if aur_answered else "unknown", "", "", ""
+            kind, where, version, description = ("none" if aur_answered else "unknown"), "", "", ""
         print("\t".join([n, kind, where, version, description.replace("\t", " "), host.get(n, "")]))
     return 0
 
 
 def cmd_search(terms):
-    """Search LOCachy's app presets (the catalog: LOCACHY_APPS_CATALOG, else
-    APPS_DIR/catalog), official sync repositories (pacman -Ss) and the AUR
-    RPC for terms. Output rows: NAME<TAB>KIND<TAB>PACKAGE<TAB>EXTRAS<TAB>
-    COMMAND<TAB>ARGUMENTS<TAB>NETWORK<TAB>DESCRIPTION."""
+    """Search LOCachy's app presets, official sync repositories (pacman -Ss) and the AUR RPC."""
     q = " ".join(terms).strip()
     if not q:
         return 0
     ql = q.lower()
     presets_dir = os.environ.get("LOCACHY_APPS_CATALOG") or os.path.join(APPS_DIR, "catalog")
     for path in sorted(glob.glob(os.path.join(presets_dir, "*.conf"))):
-        conf = read_conf(path)
-        name = os.path.basename(path)[:-5]
-        desc = ""
+        conf, name, desc = read_conf(path), os.path.basename(path)[:-5], ""
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                comments = [l.lstrip("# ").strip() for l in f if l.startswith("#")]
-                if comments:
-                    desc = comments[0]
+                desc = next((l.lstrip("# ").strip() for l in f if l.startswith("#")), "")
         except OSError:
             pass
-        pkg = conf.get("package", "")
-        extras = conf.get("extras", "")
-        hay = f"{name} {pkg} {extras} {desc}".lower()
-        if all(w in hay for w in ql.split()):
-            print("\t".join([
-                name, "recipe", pkg, extras, conf.get("command", ""),
-                conf.get("arguments", ""), conf.get("network", "1"), desc.replace("\t", " ")
-            ]))
-    cmd = ["pacman", "-Ss"] + sync_options()
-    p = subprocess.run(cmd + ["--"] + terms, capture_output=True, text=True,
-                       env=dict(os.environ, LC_ALL="C"))
-    repo_rows = []
+        pkg, extras = conf.get("package", ""), conf.get("extras", "")
+        if all(w in f"{name} {pkg} {extras} {desc}".lower() for w in ql.split()):
+            print("\t".join([name, "recipe", pkg, extras, conf.get("command", ""),
+                             conf.get("arguments", ""), conf.get("network", "1"), desc.replace("\t", " ")]))
+    p = _pacman_c(["-Ss", *sync_options(), "--", *terms])
     lines = p.stdout.splitlines() if p.returncode == 0 else []
+    repo_rows = []
     for i in range(0, len(lines) - 1, 2):
         head = lines[i].strip()
-        desc = lines[i + 1].strip() if i + 1 < len(lines) else ""
         if "/" not in head:
             continue
-        repo_pkg = head.split()[0]
-        ver = head.split()[1] if len(head.split()) > 1 else ""
-        repo, pkg = repo_pkg.split("/", 1)
+        parts = head.split()
+        repo, pkg = parts[0].split("/", 1)
         exact = 0 if pkg == ql else (1 if pkg.startswith(ql) else 2)
-        repo_rows.append((exact, pkg, f"{repo} {ver}  {desc}"))
-    repo_rows.sort(key=lambda r: (r[0], r[1]))
+        repo_rows.append((exact, pkg, f"{repo} {parts[1] if len(parts) > 1 else ''}  {lines[i + 1].strip()}"))
     seen = set()
-    for _, pkg, summary in repo_rows[:30]:
-        if pkg in seen:
-            continue
-        seen.add(pkg)
-        print("\t".join([pkg, "repo", pkg, "", f"/usr/bin/{pkg}", "", "1", summary.replace("\t", " ")]))
+    for _, pkg, summary in sorted(repo_rows)[:30]:
+        if pkg not in seen:
+            seen.add(pkg)
+            print("\t".join([pkg, "repo", pkg, "", f"/usr/bin/{pkg}", "", "1", summary.replace("\t", " ")]))
     if len(q) >= 2:
-        url = "https://aur.archlinux.org/rpc/v5/search/" + urllib.parse.quote(q)
-        pa = subprocess.run(in_net(["curl", "-fsS", "--max-time", "10", url]),
+        pa = subprocess.run(in_net(["curl", "-fsS", "--max-time", "10",
+                                    "https://aur.archlinux.org/rpc/v5/search/" + urllib.parse.quote(q)]),
                             capture_output=True, text=True)
         if pa.returncode == 0:
             try:
-                results = json.loads(pa.stdout).get("results", [])
-                results.sort(key=lambda r: (0 if r.get("Name") == ql else 1, -(r.get("Popularity") or 0)))
+                results = sorted(json.loads(pa.stdout).get("results", []),
+                                 key=lambda r: (0 if r.get("Name") == ql else 1, -(r.get("Popularity") or 0)))
                 for r in results[:20]:
                     pkg = r.get("Name", "")
-                    if not pkg or pkg in seen:
-                        continue
-                    seen.add(pkg)
-                    ver = r.get("Version", "")
-                    desc = r.get("Description") or ""
-                    print("\t".join([pkg, "aur", pkg, "", f"/usr/bin/{pkg}", "", "1",
-                                     f"AUR {ver}  {desc}".replace("\t", " ")]))
+                    if pkg and pkg not in seen:
+                        seen.add(pkg)
+                        print("\t".join([pkg, "aur", pkg, "", f"/usr/bin/{pkg}", "", "1",
+                                         f"AUR {r.get('Version', '')}  {r.get('Description') or ''}".replace("\t", " ")]))
             except ValueError:
                 pass
     return 0
 
 
-def desktop_entry(path):
-    """The keys of a desktop file's [Desktop Entry] (not its actions')."""
-    entry, section = {}, None
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("["):
-                section = line
-            elif section == "[Desktop Entry]" and "=" in line and not line.startswith("#"):
-                key, value = line.split("=", 1)
-                entry.setdefault(key.strip(), value.strip())
-    return entry
-
-
-def package_files(name, roots):
-    return helper_module("locachy_stack").package_files(name, roots)
-
-
 def cmd_commands(name):
-    """From its packages (its package and extras, not what they need): their
-    desktop entries (Exec, without its field codes: the file or URL goes after
-    the arguments), then their other programs in /usr/bin. Its upper's pacman
-    database has the packages it brought; the host's, those it has from the
-    host."""
+    """Desktop entries and /usr/bin programs from a container's declared packages."""
     upper = os.path.join(STATE_DIR, name, "upper")
-    path_dirs = ["/usr/local/sbin", "/usr/local/bin", "/usr/bin"]  # as locachy-app sets PATH
-    files = []
-    for pkg in conf_packages(read_conf(os.path.join(CONF_DIR, name + ".conf"))):
-        files += package_files(pkg, [upper, "/"])
+    stack = helper_module("locachy_stack")
+    files = [item for pkg in conf_packages(read_conf(os.path.join(CONF_DIR, name + ".conf")))
+             for item in stack.package_files(pkg, [upper, "/"])]
     seen = set()
     for root, p in files:
         if not (p.startswith("usr/share/applications/") and p.endswith(".desktop")):
             continue
+        entry, section = {}, None
         try:
-            entry = desktop_entry(os.path.join(root, p))
+            with open(os.path.join(root, p), encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if line.startswith("["):
+                        section = line
+                    elif section == "[Desktop Entry]" and "=" in line and not line.startswith("#"):
+                        k, v = line.split("=", 1)
+                        entry.setdefault(k.strip(), v.strip())
         except OSError:
             continue
         if entry.get("Type") != "Application" or entry.get("NoDisplay") == "true" or not entry.get("Exec"):
@@ -1870,10 +1606,8 @@ def cmd_commands(name):
             continue
         program = words[0]
         if "/" not in program:
-            for d in path_dirs:
-                if os.path.lexists(upper + d + "/" + program) or os.path.lexists(d + "/" + program):
-                    program = d + "/" + program
-                    break
+            program = next((f"{d}/{program}" for d in ("/usr/local/sbin", "/usr/local/bin", "/usr/bin")
+                            if os.path.lexists(f"{upper}{d}/{program}") or os.path.lexists(f"{d}/{program}")), program)
         seen.add(program)
         print("\t".join([program, " ".join(words[1:]), entry.get("Name", "")]))
     for _, p in files:
@@ -1891,23 +1625,11 @@ def local_packages(db=None):
 
 def source_setup_pending():
     """A source installed, its updater helpers or declarations not yet ready."""
-    try:
-        with open(SOURCE_UNBUILT_FILE, encoding="utf-8") as f:
-            return "setup-pending" in f.read().splitlines()
-    except FileNotFoundError:
-        return False
-
-
-def local_provides(name, db_path=LOCAL_DB):
-    record = helper_module("locachy_stack").local_db_records(db_path, name=name, strict=True).get(name, {})
-    return record.get("raw_provides", [])
+    return "setup-pending" in lsys.read_text_or(SOURCE_UNBUILT_FILE).splitlines()
 
 
 def blocking_aur_packages(foreign, aur, local_owned, declared=()):
-    """Installed AUR packages whose current dependency set blocks upgrading to
-    MERGED_DB (for example an unchanged AUR package linked to an older library
-    soname such as libjxl.so=0.12-64). Runs read-only pacman -Sup against
-    MERGED_DB without touching host databases."""
+    """Installed AUR packages whose current dependency set blocks upgrading to MERGED_DB."""
     if not foreign or not aur or not os.path.isdir(os.path.join(MERGED_DB, "sync")):
         return {}
     cmd = ["pacman", "--dbpath", MERGED_DB, "--config", PACMAN_CONFIG,
@@ -1916,8 +1638,7 @@ def blocking_aur_packages(foreign, aur, local_owned, declared=()):
         cmd += ["--ignore", ",".join(sorted(local_owned))]
     cmd += [n for n in declared if PACKAGE_NAME.fullmatch(n)]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           env=dict(os.environ, LC_ALL="C"))
+        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
     except OSError:
         return {}
     if p.returncode == 0:
@@ -1928,31 +1649,24 @@ def blocking_aur_packages(foreign, aur, local_owned, declared=()):
         r"::\s+(?:installing|removing)\s+(\S+)(?:\s+\(([^)]+)\))?\s+breaks dependency\s+'([^']+)'\s+required by\s+(\S+)"
     )
     for line in output.splitlines():
-        m = pattern.search(line)
-        if not m:
-            continue
-        changed_pkg, _changed_ver, _dep, req_by = m.groups()
-        if req_by in foreign and req_by in aur:
-            blockers.setdefault(req_by, []).append(changed_pkg)
+        if (m := pattern.search(line)) and m[4] in foreign and m[4] in aur:
+            blockers.setdefault(m[4], []).append(m[1])
     return {name: "rebuild for " + ", ".join(dict.fromkeys(pkgs)) for name, pkgs in blockers.items()}
 
 
 def aur_snapshot_entries(names, host, aur, blockers):
     """Pinned AUR rebuild entries stored in the transaction snapshot."""
-    entries = {}
-    patches_dir = os.path.join(SRC, "aur-patches")
+    entries, patches_dir = {}, os.path.join(SRC, "aur-patches")
+    stack = helper_module("locachy_stack") if names else None
     for name in sorted(names):
         installed_version = host.get(name, "")
         rpc_version = aur.get(name, installed_version)
-        if installed_version and rpc_version and vercmp(rpc_version, installed_version) < 0:
-            target_version = installed_version
-        else:
-            target_version = rpc_version or installed_version
+        target_version = (installed_version if installed_version and rpc_version and vercmp(rpc_version, installed_version) < 0
+                          else (rpc_version or installed_version))
         entry = {
-            "installed_version": installed_version,
-            "target_version": target_version,
+            "installed_version": installed_version, "target_version": target_version,
             "reason": blockers.get(name, "AUR update"),
-            "provides": local_provides(name, LOCAL_DB),
+            "provides": stack.local_db_records(LOCAL_DB, name=name, strict=True).get(name, {}).get("raw_provides", []),
         }
         patch = os.path.join(patches_dir, name + ".sed")
         if os.path.isfile(patch) and not os.path.islink(patch):
@@ -1962,16 +1676,9 @@ def aur_snapshot_entries(names, host, aur, blockers):
 
 
 def plan(check_source=True, apps_commit=None):
-    """The plan: (target, kind, what, old, new) rows. Phase two checks only
-    the installed source: another remote commit is for the next Apply; its
-    app presets are those of apps_commit (the plan before it), not fetched."""
-    prepared = None
-    initial_inputs = plan_inputs()
-    rows = []
+    """The plan: (target, kind, what, old, new) rows."""
+    prepared, initial_inputs, rows = None, plan_inputs(), []
     if source_setup_pending():
-        # The installed source may need newer helpers than this process.
-        # Check must stay read-only and resumable, without the stale plan:
-        # the real work is checked after setup, by the installed updater.
         rows = [("host", "rebuild", "checked after LOCachy source setup", "", ""),
                 ("locachy", "rebuild", "finish the installed source setup, then check and apply", "", ""),
                 ("locachy", "note", "source setup did not finish; Apply retries it before checking the rest", "", "")]
@@ -1986,40 +1693,25 @@ def plan(check_source=True, apps_commit=None):
         print(f"locachy-pkg: LOCachy source not checked: {e}", file=sys.stderr)
         rows.append(("locachy", "note", f"source not checked: {e}", "", ""))
         src_upd = None
-    # Checking can record an exact match to the already-installed source.
     initial_inputs["commit"] = recorded_source_commit()
-    host = local_packages(LOCAL_DB)
-    baselines = baseline_recipes()
-    candidates, candidate_locks = checked_local_candidates(baselines, host) if tracked_recipes(baselines) else ({}, {})
-    # Check must be able to replace a stale promotion after local inputs
-    # change. Resolve the new locked candidate before reading the old recipe.
+    host, baselines = local_packages(LOCAL_DB), baseline_recipes()
+    tracked = tracked_recipes(baselines)
+    candidates, candidate_locks = checked_local_candidates(baselines, host) if tracked else ({}, {})
     recipes = dict(baselines)
-    upstream = helper_module("locachy_upstream") if tracked_recipes(baselines) else None
-    for name, baseline in tracked_recipes(baselines).items():
-        if name in candidates:
-            recipes[name] = candidates[name]["recipe_dir"]
-        else:
-            recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
+    upstream = helper_module("locachy_upstream") if tracked else None
+    for name, baseline in tracked.items():
+        recipes[name] = (candidates[name]["recipe_dir"] if name in candidates
+                         else str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS)))
     local_owned = local_names(recipes)
-    # Split outputs are still LOCachy-owned, but their recipe's manager builds
-    # them together. They must be neither prepared as individual recipes nor
-    # passed to a repository or AUR lookup as foreign packages.
     local_rebuildable = local_owned - recipe_outputs(baselines).keys()
     declared = [n for n in declared_missing(host) if n in newest and n not in local_owned]
     foreign = {n: v for n, v in host.items() if n not in newest and n not in local_owned}
-    owned = {}
-    for name in containers():
-        owned[name] = local_packages(os.path.join(STATE_DIR, name, "upper/var/lib/pacman/local"))
-    aur_names = set(foreign)
-    for pkgs in owned.values():
-        aur_names |= {n for n in pkgs if n not in newest and n not in local_owned}
+    owned = {name: local_packages(os.path.join(STATE_DIR, name, "upper/var/lib/pacman/local")) for name in containers()}
+    aur_names = set(foreign) | {n for pkgs in owned.values() for n in pkgs if n not in newest and n not in local_owned}
     aur = aur_versions(aur_names) if aur_names else {}
     aur_blockers = blocking_aur_packages(foreign, aur, local_owned, declared) if (updates or declared) else {}
-
     host_aur_planned = []
-    for n, old, new in updates:
-        if n not in local_owned:
-            rows.append(("host", "repo", n, old, new))
+    rows += [("host", "repo", n, old, new) for n, old, new in updates if n not in local_owned]
     for n, v in sorted(foreign.items()):
         if n in aur and vercmp(aur[n], v) > 0:
             rows.append(("host", "aur", n, v, aur[n]))
@@ -2027,7 +1719,6 @@ def plan(check_source=True, apps_commit=None):
         elif n in aur_blockers:
             rows.append(("host", "aur", n, v, f"{aur[n]} ({aur_blockers[n]})"))
             host_aur_planned.append(n)
-
     if candidates or host_aur_planned:
         transaction = helper_module("locachy_transaction")
         prepared_recipes = dict(candidates)
@@ -2036,53 +1727,37 @@ def plan(check_source=True, apps_commit=None):
                 if name not in recipes:
                     raise RuntimeError(f"{name}: local recipe is missing; update cannot be prepared")
                 prepared_recipes.setdefault(name, {"baseline_dir": baselines[name], "recipe_dir": recipes[name]})
-        prepared_aur = aur_snapshot_entries(host_aur_planned, host, aur, aur_blockers)
-        # Tested by the installed source, whose recipes these are: with a
-        # LOCachy update applied, the updated updater checks again. Declared
-        # leaves the host lacks and the repositories have go into the same
-        # transaction, so into its build and contract roots too.
         prepared = transaction.snapshot(LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG,
                                         transaction_host_hash(), prepared_recipes, candidate_locks,
-                                        test_source=SRC, missing=declared, aur=prepared_aur)
+                                        test_source=SRC, missing=declared,
+                                        aur=aur_snapshot_entries(host_aur_planned, host, aur, aur_blockers))
     host_changes = any(r[0] == "host" for r in rows)
     for n in sorted(local_rebuildable & host.keys()):
         reason = local_rebuild_reason(n, recipes[n], host[n], recipes) if n in recipes else "local recipe is missing"
         if n in candidates:
-            candidate = candidates[n]["candidate"]
-            record = local_record(n)
-            target = candidate["package_version"]
-            if record.get("upstream_candidate") != candidate["candidate_id"]:
-                reason = f"{target}: stable {candidate['source_version']} ({candidate['upstream_tag']})"
-        if not reason and host_changes:
-            reason = "host packages are updated before this build"
-        if reason:
+            cand = candidates[n]["candidate"]
+            if local_record(n).get("upstream_candidate") != cand["candidate_id"]:
+                reason = f"{cand['package_version']}: stable {cand['source_version']} ({cand['upstream_tag']})"
+        if reason := (reason or ("host packages are updated before this build" if host_changes else "")):
             rows.append(("host", "local", n, host[n], reason))
-    # Declared but not installed (a manifest completed by a source update):
-    # installed by apply with the host update (prepared: in its transaction,
-    # the repositories' ones), as sync would install them.
-    for n in declared_missing(host):
-        rows.append(("host", "missing", n, "", "declared, not installed"))
-    for d in needed_gpu_packages([], [], host):
-        rows.append(("host", "missing", d, "", "GPU package for this machine (gpu-drivers.json)"))
+    rows += [("host", "missing", n, "", "declared, not installed") for n in declared_missing(host)]
+    rows += [("host", "missing", d, "", "GPU package for this machine (gpu-drivers.json)")
+             for d in needed_gpu_packages([], [], host)]
     host_changes = any(r[0] == "host" for r in rows)
     current = host_hash()
     if src_upd:
         old_short, new_commit, new_label, branch = src_upd
-        rows.append(("locachy", "repo", "locachy-src", old_short, new_label))
-        rows.append(("locachy", "rebuild", f"new source and recipes from branch {branch} (make.sh --boot)",
-                     old_short, new_commit))
-        rows.append(("locachy", "note", "applied before the host: the rest is checked again by the updated updater",
-                     "", ""))
-        if not signers_configured():
+        rows += [("locachy", "repo", "locachy-src", old_short, new_label),
+                 ("locachy", "rebuild", f"new source and recipes from branch {branch} (make.sh --boot)", old_short, new_commit),
+                 ("locachy", "note", "applied before the host: the rest is checked again by the updated updater", "", "")]
+        if not (os.path.isfile(TRUSTED_SIGNERS) and os.path.getsize(TRUSTED_SIGNERS) > 0):
             rows.append(("locachy", "note", f"source commit signature not checked: no {TRUSTED_SIGNERS}", "", ""))
     elif os.path.exists(SOURCE_UNBUILT_FILE):
-        rows.append(("locachy", "rebuild", "its programs: not yet built from the installed LOCachy source (make.sh --boot)",
-                     "", ""))
+        rows.append(("locachy", "rebuild", "its programs: not yet built from the installed LOCachy source (make.sh --boot)", "", ""))
     elif host_changes:
         rows.append(("locachy", "rebuild", "its programs, against the updated host (make.sh --boot)", "", ""))
-    elif locachy_built_host() != current:
+    elif lsys.read_text_or(BUILT_HOST_FILE) != current:
         rows.append(("locachy", "rebuild", "its programs: the host has changed since they were built (make.sh --boot)", "", ""))
-
     for name in containers():
         conf = read_conf(os.path.join(CONF_DIR, name + ".conf"))
         built = read_conf(os.path.join(STATE_DIR, name, "built"))
@@ -2119,11 +1794,7 @@ def optional_file_hash(path):
 
 
 def plan_inputs():
-    """Inputs whose changes invalidate the decisions shown by Check.
-
-    Read under the host mutation domain. A plan never silently becomes an
-    authorization to apply against a different source, manifest or config.
-    """
+    """Inputs whose changes invalidate the decisions shown by Check."""
     config = state.flatten_config(PACMAN_CONFIG) if os.path.isfile(PACMAN_CONFIG) else ""
     return {"source": source_tree_digest(SRC), "commit": recorded_source_commit(),
             "pending": pending_source_commit(), "manifest": optional_file_hash(MANIFEST),
@@ -2136,12 +1807,10 @@ def plan_inputs():
 
 def read_plan(path, *, validate=False):
     try:
-        policy = locachy_config.RecordPolicy(MAX_RECORD_BYTES, forbidden_mode=0o022)
-        record = locachy_config.read_json_record(path, policy=policy)
+        record = locachy_config.read_json_record(path, policy=locachy_config.RecordPolicy(MAX_RECORD_BYTES, forbidden_mode=0o022))
         checked, rows, inputs, prepared = (record[key] for key in ("checked", "rows", "inputs", "prepared"))
-        if (not isinstance(checked, str) or not isinstance(inputs, dict)
-                or not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != 5
-                    or not all(isinstance(v, str) for v in r) for r in rows)
+        if (not isinstance(checked, str) or not isinstance(inputs, dict) or not isinstance(rows, list)
+                or any(not isinstance(r, list) or len(r) != 5 or not all(isinstance(v, str) for v in r) for r in rows)
                 or (prepared is not None and not isinstance(prepared, dict))):
             raise ValueError("invalid saved plan")
     except FileNotFoundError as e:
@@ -2158,22 +1827,15 @@ def read_plan(path, *, validate=False):
 def save_plan(plan):
     inputs, prepared = (plan.inputs, plan.prepared) if isinstance(plan, Plan) else (plan_inputs(), None)
     locachy_config.write_json_record(PLAN_FILE, {"checked": time.strftime("%Y-%m-%d %H:%M"),
-                                               "rows": plan, "inputs": inputs, "prepared": prepared}, mode=0o644)
+                                                 "rows": plan, "inputs": inputs, "prepared": prepared}, mode=0o644)
 
 
 def targets_of(rows):
     """The targets with something to do, in the order they are applied."""
-    order = []
-    # Package changes in a followed store recipe can also rebuild an app
-    # with real-system access. Its ordinary package updates belong to host,
-    # but its recipe still has its own build target. VM apps (vm="1") never have
-    # container package builds.
     configured = sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(CONF_DIR, "*.conf"))
                         if read_conf(p).get("vm") != "1")
-    for t in dict.fromkeys(["apps", "host", "locachy"] + containers() + configured):
-        if any(r[0] == t and r[1] not in ("state", "note") for r in rows):
-            order.append(t)
-    return order
+    return [t for t in dict.fromkeys(["apps", "host", "locachy"] + containers() + configured)
+            if any(r[0] == t and r[1] not in ("state", "note") for r in rows)]
 
 
 def print_plan(rows, checked):
@@ -2184,24 +1846,19 @@ def print_plan(rows, checked):
     todo = targets_of(rows)
     if not todo:
         print("Everything is up to date.")
+    fmts = {
+        "rebuild": lambda w, o, n: f"  rebuild: {w}" + (f" ({o} -> {n})" if o or n else ""),
+        "local": lambda w, o, n: f"  local {w}: {n} (installed {o})",
+        "missing": lambda w, o, n: f"  install {w}: {n}",
+        "catalog": lambda w, o, n: f"  {w} ({o} -> {n[:7]})",
+        "merge": lambda w, o, n: f"  merge {w}: {o} as its new preset has them",
+    }
     for t in todo:
-        state = next((r[2] for r in rows if r[0] == t and r[1] == "state"), "")
-        print(f"\n== {t}{f' ({state})' if state and state != 'closed' else ''}")
+        st = next((r[2] for r in rows if r[0] == t and r[1] == "state"), "")
+        print(f"\n== {t}{f' ({st})' if st and st != 'closed' else ''}")
         for target, kind, what, old, new in rows:
-            if target != t or kind in ("state", "note"):
-                continue
-            if kind == "rebuild":
-                print(f"  rebuild: {what}" + (f" ({old} -> {new})" if old or new else ""))
-            elif kind == "local":
-                print(f"  local {what}: {new} (installed {old})")
-            elif kind == "missing":
-                print(f"  install {what}: {new}")
-            elif kind == "catalog":
-                print(f"  {what} ({old} -> {new[:7]})")
-            elif kind == "merge":
-                print(f"  merge {what}: {old} as its new preset has them")
-            else:
-                print(f"  {kind:<5} {what:<32} {old} -> {new}")
+            if target == t and kind not in ("state", "note"):
+                print(fmts[kind](what, old, new) if kind in fmts else f"  {kind:<5} {what:<32} {old} -> {new}")
 
 
 def run(cmd, net=False, **kwargs):
@@ -2322,39 +1979,25 @@ def apply_target(t, rows):
     if t == "apps":
         return apply_apps(mine)
     if t == "host":
-        installed = local_packages(LOCAL_DB)
-        baselines = baseline_recipes()
+        installed, baselines = local_packages(LOCAL_DB), baseline_recipes()
         tracked = tracked_recipes(baselines)
-        host_aur = [r[2] for r in mine if r[1] == "aur"]
-        if (set(tracked) & set(installed)) or host_aur:
+        if (set(tracked) & set(installed)) or any(r[1] == "aur" for r in mine):
             try:
                 if not apply_prepared_host(rows, baselines):
                     return False
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
                 print(f"locachy-pkg: prepared host update failed: {e}", file=sys.stderr)
                 return False
-            # The prepared transaction published its sync databases: this
-            # resolves against the state just installed.
             return install_planned_missing(mine, tracked)
-        # Not -Syu: pacman would fetch the raw databases and take each package
-        # from the first repository that has it. The checked set, as the
-        # stack resolves it, is what the plan showed; publish it, then upgrade.
         try:
             publish_merged()
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-pkg: repository databases not published: {e}", file=sys.stderr)
             return False
-        # Host AUR rows never reach here: they are built by the prepared
-        # transaction (apply_prepared_host) before any host change.
-        # LOCachy builds its own initramfs: a kernel update never pulls a generator.
         ok = run(["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], net=True)
-        # Re-evaluate after pacman updates: the old plan may not know every
-        # library/toolchain package that the new transaction changed.
-        recipes = local_recipes()
-        installed = local_packages(LOCAL_DB)
-        local = {r[2] for r in mine if r[1] == "local"}
-        if ok and local_names(recipes):
-            local |= {n for n, _ in local_rebuilds(recipes, installed)}
+        recipes, installed = local_recipes(), local_packages(LOCAL_DB)
+        local = {r[2] for r in mine if r[1] == "local"} | (
+            {n for n, _ in local_rebuilds(recipes, installed)} if ok and local_names(recipes) else set())
         for name in sorted(local):
             if not ok:
                 break
@@ -2364,53 +2007,43 @@ def apply_target(t, rows):
             ok = run([BUILD_TOOL, "-i", "-r", "--local", name])
         return ok and install_planned_missing(mine, tracked)
     if t == "locachy":
-        # Check's raw source commits are consumed before reaching any target;
-        # the updated updater replans with check_source=False. Refuse a commit
-        # here rather than publishing without the source setup step.
-        if any(r[1] == "rebuild" and re.fullmatch(r"[0-9a-f]{40}", r[4]) for r in mine):
+        if any(r[1] == "rebuild" and _COMMIT_RE.fullmatch(r[4]) for r in mine):
             raise RuntimeError("source commit was not consumed before target apply; Check again")
         return rebuild_locachy()
     raise ValueError(f"unknown non-container Apply target: {t}")
 
 
-def container_is_host(name):
-    """True when container configuration NAME uses host="1" (real-system access)."""
-    return read_conf(os.path.join(CONF_DIR, name + ".conf")).get("host") == "1"
+def apply_container_targets(container_order, rows, failed):
+    """Deduplicate AUR/local builds across closed container targets, then run isolated
+    container builds with a bounded worker pool while keeping host="1" targets serialized."""
+    def finished(target, ok):
+        if not ok:
+            failed.append(target)
+        print(f"===> {target}: {'done' if ok else 'not done'}", flush=True)
 
-
-def container_worker_limit(count):
-    """Bounded worker count for concurrent isolated container overlay builds."""
-    if count <= 1:
-        return 1
-    env = os.environ.get("LOCACHY_CONTAINER_WORKERS", "").strip()
-    if env:
-        try:
-            n = int(env)
-            if n >= 1:
-                return min(count, n)
-        except ValueError:
-            pass
-    default = max(1, min(4, (os.cpu_count() or 2) // 2))
-    return min(count, default)
-
-
-def prebuild_container_packages(targets, rows):
-    """Build deduplicated AUR and local packages shared by closed container
-    targets once before running container overlay builds. Returns (failed_aur,
-    failed_local) sets of package names that failed to build."""
-    all_aur = sorted({r[2] for r in rows if r[0] in targets and r[1] == "aur"})
-    all_local = sorted({r[2] for r in rows if r[0] in targets and r[1] == "local"})
+    active, closed = set(targets_of(rows)), []
+    for target in container_order:
+        if target not in active:
+            continue
+        st = container_state(target)
+        if st == "closed":
+            closed.append(target)
+        else:
+            print(f"===> {target}\n===> {target} is {st}: stop it first; left as it is", flush=True)
+            finished(target, False)
+    if not closed:
+        return
+    closed_set = set(closed)
+    all_aur = sorted({r[2] for r in rows if r[0] in closed_set and r[1] == "aur"})
+    all_local = sorted({r[2] for r in rows if r[0] in closed_set and r[1] == "local"})
     failed_aur, failed_local = set(), set()
     if all_aur:
         print(f"===> prepare: container AUR packages ({' '.join(all_aur)})", flush=True)
-        if not run([BUILD_TOOL] + all_aur):
-            if len(all_aur) == 1 or len(targets) == 1:
+        if not run([BUILD_TOOL, *all_aur]):
+            if len(all_aur) == 1 or len(closed_set) == 1:
                 failed_aur.update(all_aur)
             else:
-                # Isolate which package failed so unrelated containers still build.
-                for pkg_name in all_aur:
-                    if not run([BUILD_TOOL, pkg_name]):
-                        failed_aur.add(pkg_name)
+                failed_aur.update(p for p in all_aur if not run([BUILD_TOOL, p]))
     if all_local:
         print(f"===> prepare: container local packages ({' '.join(all_local)})", flush=True)
         recipes = local_recipes()
@@ -2420,55 +2053,29 @@ def prebuild_container_packages(targets, rows):
                 failed_local.add(name)
             elif not run([BUILD_TOOL, "-r", "--local", name]):
                 failed_local.add(name)
-    return failed_aur, failed_local
-
-
-def run_container_build_buffered(name):
-    """Run locachy-app build NAME with its combined output captured in a temp
-    file, so concurrent container builds never interleave their logs."""
-    with tempfile.TemporaryFile(mode="w+b") as buf:
-        p = lsys.capture_command(["/usr/local/bin/locachy-app", "build", name], stdout=buf,
-                                 merge=True, check=False, pass_fds=inherited_domain_fds())
-        buf.seek(0)
-        return p.returncode == 0, buf.read().decode("utf-8", errors="replace")
-
-
-def apply_container_targets(container_order, rows, failed):
-    """Apply container targets (isolated and host="1"): deduplicate AUR/local
-    builds across closed targets, then run isolated container overlay builds
-    with a bounded worker pool while keeping host="1" targets serialized."""
-    def finished(target, ok):
-        if not ok:
-            failed.append(target)
-        print(f"===> {target}: {'done' if ok else 'not done'}", flush=True)
-
-    active = set(targets_of(rows))
-    closed = []
-    for target in container_order:
-        if target not in active:
-            continue
-        state = container_state(target)
-        if state == "closed":
-            closed.append(target)
-        else:
-            print(f"===> {target}\n===> {target} is {state}: stop it first; left as it is", flush=True)
-            finished(target, False)
-    if not closed:
-        return
-    aur, local = prebuild_container_packages(set(closed), rows)
-    blocked = {r[0] for r in rows if (r[1] == "aur" and r[2] in aur) or (r[1] == "local" and r[2] in local)}
+    blocked = {r[0] for r in rows if (r[1] == "aur" and r[2] in failed_aur) or (r[1] == "local" and r[2] in failed_local)}
     isolated, host = [], []
     for target in closed:
         if target in blocked:
             print(f"===> {target}", flush=True)
             finished(target, False)
         else:
-            (host if container_is_host(target) else isolated).append(target)
-    workers = container_worker_limit(len(isolated))
+            (host if read_conf(os.path.join(CONF_DIR, target + ".conf")).get("host") == "1" else isolated).append(target)
+    env_w = os.environ.get("LOCACHY_CONTAINER_WORKERS", "").strip()
+    limit = int(env_w) if env_w.isdigit() and int(env_w) >= 1 else max(1, min(4, (os.cpu_count() or 2) // 2))
+    workers = min(len(isolated), limit)
     if workers > 1:
         print(f"===> building containers in parallel: {', '.join(isolated)}", flush=True)
+
+        def build_buffered(name):
+            with tempfile.TemporaryFile(mode="w+b") as buf:
+                p = lsys.capture_command(["/usr/local/bin/locachy-app", "build", name], stdout=buf,
+                                         merge=True, check=False, pass_fds=inherited_domain_fds())
+                buf.seek(0)
+                return p.returncode == 0, buf.read().decode("utf-8", errors="replace")
+
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(run_container_build_buffered, t): t for t in isolated}
+            futures = {pool.submit(build_buffered, t): t for t in isolated}
             for future in as_completed(futures):
                 target = futures[future]
                 ok, out = future.result()
@@ -2483,15 +2090,8 @@ def apply_container_targets(container_order, rows, failed):
         finished(target, run(["/usr/local/bin/locachy-app", "build", target]))
 
 
-def locachy_built_host():
-    return lsys.read_text_or(BUILT_HOST_FILE)
-
-
 def on_host_root():
-    """The host itself, not a container's or a build's root (which see the
-    host's pacman hooks): process 1 is LOCachy's, and its root is ours. On a
-    booted system process 1 is the initramfs's copy (/init, which stays
-    behind switch_root); INIT is its copy on the root."""
+    """The host itself, not a container's or a build's root."""
     try:
         here, init_root = os.stat("/"), os.stat("/proc/1/root/")
         return (os.readlink("/proc/1/exe").removesuffix(" (deleted)") in (INIT, "/init") and
@@ -2501,12 +2101,11 @@ def on_host_root():
 
 
 def rebuild_locachy(force=False):
-    """LOCachy's programs (make.sh --boot) built again against the host as it
-    is now, unless they already are."""
+    """LOCachy's programs (make.sh --boot) built again against the host as it is now."""
     if not on_host_root():
         print("locachy-pkg: not the host's root; LOCachy's programs left as they are", flush=True)
         return True
-    if not force and locachy_built_host() == host_hash() and not os.path.exists(SOURCE_UNBUILT_FILE):
+    if not force and lsys.read_text_or(BUILT_HOST_FILE) == host_hash() and not os.path.exists(SOURCE_UNBUILT_FILE):
         print("locachy-pkg: LOCachy's programs are built against the host as it is", flush=True)
         return True
     try:
@@ -2515,16 +2114,10 @@ def rebuild_locachy(force=False):
     except OSError:
         print(f"locachy-pkg: no {LEVEL_FILE}: which CPU level was LOCachy built for?", file=sys.stderr)
         return False
-    cpu = lsys.read_text_or(CPU_FILE) or level
     cpu_opt = read_conf(RC_CONF).get("cpu_opt", "")
-    if cpu_opt == "auto":
-        cpu = "auto"
-    elif cpu_opt == "baseline":
-        cpu = level
+    cpu = "auto" if cpu_opt == "auto" else (level if cpu_opt == "baseline" else (lsys.read_text_or(CPU_FILE) or level))
     if not run(["sh", os.path.join(SRC, "make.sh"), "--boot", level, cpu]):
         return False
-    # The marker of a source update is cleared here, under the domain this
-    # process owns, only for SRC's exact journaled (or recorded) tree.
     try:
         source_built(SRC)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
@@ -2534,26 +2127,14 @@ def rebuild_locachy(force=False):
 
 
 def refresh_cdi(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
-    """Each GPU's CDI spec made again by its vendor's generator, as
-    gpu-drivers.json's cdi_refresh gives it for the kernel driver bound to
-    the GPU: its steps in order (a leading - lets a step fail), with its
-    environment file, tried up to attempts times retry_seconds apart within
-    timeout_seconds, as the vendor's own refresh runs them (cdi_comment). The
-    generator writes a private file ({output}); only once it is complete does
-    it replace spec, through the shared transaction, so that a reader never
-    sees part of one and a failure leaves the spec there was. compute-client
-    runs it before the compute service serves (the vendor's runs at boot,
-    before the container engines), and rebuild after every package
-    transaction while that service is on (the vendor's runs when a driver or
-    the toolkit is installed or updated). True when every spec was made."""
+    """Regenerate each GPU's CDI spec atomically using gpu-drivers.json's cdi_refresh."""
     if not on_host_root():
         print("locachy-pkg: not the host's root; CDI specs left as they are", flush=True)
         return True
     table = gpu_driver_table()
     drivers = [d for d in dict.fromkeys(d for d, _ in gpu_drivers(drm, pci)) if d in table.get("cdi_refresh", {})]
     if not drivers:
-        print("locachy-pkg: no GPU here has a CDI generator (gpu-drivers.json); CDI specs left as they are",
-              flush=True)
+        print("locachy-pkg: no GPU here has a CDI generator (gpu-drivers.json); CDI specs left as they are", flush=True)
     made = True
     for driver in drivers:
         unit = table["cdi_refresh"][driver]
@@ -2564,15 +2145,14 @@ def refresh_cdi(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
                   "locachy-pkg sync installs it)", file=sys.stderr, flush=True)
             made = False
             continue
-        env = dict(os.environ, **locachy_config.read_conf_file(unit["environment_file"])) \
-            if unit.get("environment_file") else None
+        env = dict(os.environ, **locachy_config.read_conf_file(unit["environment_file"])) if unit.get("environment_file") else None
         deadline = time.monotonic() + unit["timeout_seconds"]
         for attempt in range(1, unit["attempts"] + 1):
             why = None
             with tempfile.TemporaryDirectory(prefix="locachy-cdi-") as private:
                 output = os.path.join(private, os.path.basename(unit["spec"]))
                 for step in unit["run"]:
-                    argv = [step[0].lstrip("-")] + [a.replace("{output}", output) for a in step[1:]]
+                    argv = [step[0].lstrip("-"), *(a.replace("{output}", output) for a in step[1:])]
                     left = deadline - time.monotonic()
                     try:
                         if left <= 0:
@@ -2589,8 +2169,7 @@ def refresh_cdi(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
                         break
                 if why is None:
                     try:
-                        with open(output, "rb") as f:
-                            spec = f.read()
+                        spec = Path(output).read_bytes()
                         os.makedirs(os.path.dirname(unit["spec"]), mode=0o755, exist_ok=True)
                         locachy_config.transaction(unit["spec"], lambda _old: spec)
                     except (OSError, ValueError) as e:
@@ -2613,11 +2192,9 @@ def cmd_plan(args):
             save_plan(settle_source_update(plan()))
         rows, checked = read_plan(PLAN_FILE)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
-        print(f"locachy-pkg: update check failed: {e}", file=sys.stderr, flush=True)
-        print("No update plan was completed. No packages were changed; "
-              "the previous plan is not a new successful check.", file=sys.stderr, flush=True)
-        print("To update LOCachy's own source and updater without checking repositories or recipes, "
-              "run: locachy-pkg source-update", file=sys.stderr, flush=True)
+        print(f"locachy-pkg: update check failed: {e}\nNo update plan was completed. No packages were changed; "
+              "the previous plan is not a new successful check.\nTo update LOCachy's own source and updater without "
+              "checking repositories or recipes, run: locachy-pkg source-update", file=sys.stderr, flush=True)
         return 1
     if "--machine" in args:
         print(f"checked\t{checked}")
@@ -2634,15 +2211,13 @@ def run_source_helpers():
 
 
 def write_source_unbuilt(commit, pending=False):
-    """The existing unbuilt marker also records whether source setup is done.
-    Atomic, so an interrupted completion still retries the idempotent setup."""
+    """Record the unbuilt source commit and optional setup-pending line atomically."""
     text = commit + "\n" + ("setup-pending\n" if pending else "")
     locachy_config.atomic_write_bytes(os.path.abspath(SOURCE_UNBUILT_FILE), text.encode(), 0o644)
 
 
 def finish_source_setup():
-    """Retry both idempotent helpers before planning the host. The source is
-    already installed, so no old plan or network source lookup is needed."""
+    """Retry both idempotent helpers before planning the host."""
     try:
         with open(SOURCE_UNBUILT_FILE, encoding="utf-8") as f:
             commit = f.readline().strip()
@@ -2656,10 +2231,7 @@ def finish_source_setup():
 
 
 def cmd_source_update(args):
-    """Update only LOCachy's source tree and package tools (install-pkg-tools
-    and declare-packages), without touching pacman repositories, local recipes,
-    AUR, host packages or containers. Its own job (locachy-source): the host
-    update and the program builds are the next Check and Apply."""
+    """Update only LOCachy's source tree and package tools."""
     if args:
         print("usage: locachy-pkg source-update", file=sys.stderr)
         return 2
@@ -2667,43 +2239,30 @@ def cmd_source_update(args):
         branch, commit = fetch_source_commit()
         if not commit:
             raise RuntimeError(f"branch {branch} names no commit")
-        sig_verified = verify_source_commit(commit)
-        sig_note = (
-            "(commit signature verified)"
-            if sig_verified
-            else f"(WARNING: commit signature check skipped -- no {TRUSTED_SIGNERS} configured)"
-        )
+        sig_note = ("(commit signature verified)" if verify_source_commit(commit)
+                    else f"(WARNING: commit signature check skipped -- no {TRUSTED_SIGNERS} configured)")
+        follow = "===> locachy: the host and LOCachy's programs follow: check (c), then apply (a)"
         if commit == recorded_source_commit() and not update_unfinished() and os.path.isdir(SRC):
             if not run_source_helpers():
                 print("===> locachy: not done", flush=True)
                 return 1
-            print(f"===> locachy: source {commit[:7]} is already installed (branch {branch}); "
-                  f"updater tools updated {sig_note}", flush=True)
+            print(f"===> locachy: source {commit[:7]} is already installed (branch {branch}); updater tools updated {sig_note}", flush=True)
             return 0
         if source_matches(commit):
-            # The installed tree is this commit's: only the setup it may still
-            # need, then the record, as check_source_update keeps it.
-            if source_setup_pending():
-                if not finish_source_setup():
-                    print("===> locachy: not done", flush=True)
-                    return 1
-            elif not run_source_helpers():
+            if not (finish_source_setup() if source_setup_pending() else run_source_helpers()):
                 print("===> locachy: not done", flush=True)
                 return 1
             if not update_unfinished() and recorded_source_commit() != commit:
                 write_commit(SOURCE_COMMIT_FILE, commit)
-            print(f"===> locachy: source {commit[:7]} is installed (branch {branch}); "
-                  f"updater tools updated {sig_note}", flush=True)
+            print(f"===> locachy: source {commit[:7]} is installed (branch {branch}); updater tools updated {sig_note}", flush=True)
             if update_unfinished():
-                print("===> locachy: the host and LOCachy's programs follow: check (c), then apply (a)",
-                      flush=True)
+                print(follow, flush=True)
             return 0
         print(f"===> locachy: source and updater from branch {branch}: {commit[:7]}", flush=True)
         if not install_source_first(commit):
             print("===> locachy: not done", flush=True)
             return 1
-        print(f"===> locachy: source {commit[:7]} and its updater installed {sig_note}", flush=True)
-        print("===> locachy: the host and LOCachy's programs follow: check (c), then apply (a)", flush=True)
+        print(f"===> locachy: source {commit[:7]} and its updater installed {sig_note}\n{follow}", flush=True)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, SourceNotChecked) as e:
         print(f"locachy-pkg: source update failed: {e}", file=sys.stderr, flush=True)
@@ -2712,13 +2271,7 @@ def cmd_source_update(args):
 
 
 def install_source_first(commit):
-    """The plan's LOCachy source, and from it the updater, its helpers, the
-    builder and the contract gate (install-pkg-tools) and the packages its
-    definitions add (declare-packages), before anything else: the host and
-    the containers are then planned and tested by the source they will run
-    with. Its programs are built later, against the updated host: until
-    make.sh --boot has, SOURCE_UNBUILT_FILE says so. Its setup-pending line
-    stays until both helpers succeed, so a fresh Check and Apply can retry."""
+    """Publish the plan's LOCachy source and run install-pkg-tools + declare-packages."""
     try:
         apply_source_update(commit)
         write_source_unbuilt(commit, pending=True)
@@ -2729,16 +2282,7 @@ def install_source_first(commit):
 
 
 def check_aur_keys(rows, after_source=False, order=None):
-    """0 when every source signing key the plan's AUR packages for the targets
-    to build (the host and closed containers in order) are checked with is in
-    the build user's keyring. Else the whole Apply is refused before anything
-    is changed: KEYS_REFUSED with each key shown (its package, its fingerprint,
-    the recipe that declares it, its upstream and the command a person runs as
-    root once they have checked it), 1 when the keys could not be looked up.
-    locachy-build --check-keys updates the trust notice but builds nothing and
-    neither fetches keys nor modifies the keyring. Only a person can trust a key.
-    after_source: the second part of an Apply whose LOCachy source was
-    installed first; that stays, nothing after it is begun."""
+    """Verify every source signing key for planned AUR builds is trusted before any change."""
     candidates = ("host",) if order is None else dict.fromkeys(order)
     aur_by_target = {}
     for target, kind, name, *_ in rows:
@@ -2749,18 +2293,15 @@ def check_aur_keys(rows, after_source=False, order=None):
     aur = sorted({name for t in aur_targets for name in aur_by_target[t]})
     if not aur:
         return 0
-    scope = ", ".join(aur_targets)
-    possessive = "its" if len(aur_targets) == 1 else "their"
-    when = "host" if aur_targets == ["host"] else "any"
+    scope, possessive = ", ".join(aur_targets), ("its" if len(aur_targets) == 1 else "their")
     unchanged = ("Nothing more was changed: the LOCachy source installed first stays; no package, "
                  "repository database or package record." if after_source else
                  "Nothing was changed: no package, repository database, package record or plan.")
-    print(f"===> prepare: source signing keys of the AUR packages, before {when} changes", flush=True)
+    print(f"===> prepare: source signing keys of the AUR packages, before {'host' if aur_targets == ['host'] else 'any'} changes", flush=True)
     command = [BUILD_TOOL, "--check-keys"] + aur
     print("===> " + " ".join(command), flush=True)
     try:
-        p = lsys.capture_command(command, text=True, check=False, stderr_limit=sys.maxsize,
-                                 pass_fds=inherited_domain_fds())
+        p = lsys.capture_command(command, text=True, check=False, stderr_limit=sys.maxsize, pass_fds=inherited_domain_fds())
     except OSError as e:
         p = subprocess.CompletedProcess(command, 1, stdout="", stderr=str(e))
     if p.returncode == 0:
@@ -2768,15 +2309,14 @@ def check_aur_keys(rows, after_source=False, order=None):
     keys = state.source_key_report(p, PACKAGE_NAME)
     if not keys:
         why = (p.stderr or "").strip().splitlines()
-        print(f"locachy-pkg: the source signing keys of {' '.join(aur)} could not be checked"
-              f"{': ' + why[-1] if why else ''}", flush=True)
-        print(f"===> refused before any change: {scope} ({possessive} AUR source signing keys could not be checked). "
+        print(f"locachy-pkg: the source signing keys of {' '.join(aur)} could not be checked{': ' + why[-1] if why else ''}\n"
+              f"===> refused before any change: {scope} ({possessive} AUR source signing keys could not be checked). "
               f"{unchanged} Apply again when they can be.", flush=True)
         return 1
     print("locachy-pkg: apply refused before any change: source signing keys of AUR packages are not "
           "trusted yet, and none is trusted by itself.", flush=True)
     print("locachy-build --trust-key fetches each key, shows it, and adds it only when answered y. "
-          "Check each fingerprint with its upstream project first, then (as root):")
+          "Check each fingerprint with its upstream project first, then (as root):", flush=True)
     state.print_source_key_report(keys, "locachy-build")
     print(f"===> refused before any change: {scope} (source signing keys not trusted). "
           f"{unchanged} Trust the keys, then apply again.", flush=True)
@@ -2790,16 +2330,12 @@ def continue_after_source(targets, message):
 
 
 def cmd_apply(targets, after_source=False):
-    """The last plan, target by target. With a LOCachy update among the
-    targets its source and updater come first; the updated updater then
-    checks again and applies the rest (after_source: that second part)."""
+    """Apply the last plan, target by target (installing a LOCachy source update first)."""
     if source_setup_pending():
-        # Retry setup only after a fresh Check bound to the installed source.
         read_plan(PLAN_FILE, validate=True)
         print("===> locachy: finish the installed source setup first", flush=True)
         if not finish_source_setup():
-            print("===> locachy: not done", flush=True)
-            print("===> not done: locachy", flush=True)
+            print("===> locachy: not done\n===> not done: locachy", flush=True)
             return 1
         continue_after_source(targets, "===> locachy: source setup finished; the rest is checked again by the updated updater")
     if after_source:
@@ -2807,8 +2343,6 @@ def cmd_apply(targets, after_source=False):
             try:
                 pinned, _ = read_plan(PLAN_FILE)
             except RuntimeError as e:
-                # An older updater may have installed this source from its TSV
-                # plan. Never apply those old rows; leave the apps for Check.
                 print(f"locachy-pkg: app preset handoff unavailable: {e}", file=sys.stderr)
                 pinned = ()
             rows = settle_source_update(plan(check_source=False, apps_commit=planned_apps_commit(pinned)))
@@ -2822,47 +2356,33 @@ def cmd_apply(targets, after_source=False):
     if not rows:
         sys.exit("locachy-pkg: no plan: run locachy-pkg plan first")
     order = [t for t in targets_of(rows) if not targets or t in targets]
-    commits = [r[4] for r in rows if r[:2] == ("locachy", "rebuild") and re.fullmatch(r"[0-9a-f]{40}", r[4])]
-    # A LOCachy source commit is installed first, by design, and then the
-    # updated updater checks the keys before any host or container target. The
-    # installed locachy-build may predate --check-keys, so the first phase asks
-    # it nothing.
+    commits = [r[4] for r in rows if r[:2] == ("locachy", "rebuild") and _COMMIT_RE.fullmatch(r[4])]
     source_first = bool(commits) and "locachy" in order and not after_source
-    # Before any host or container change (packages, databases, records): a key
-    # any planned AUR build would stop for refuses all of it now, not after the
-    # host transaction. (Not "not done": nothing of the apply was begun.)
     if not source_first and any(r[0] in order and r[1] == "aur" for r in rows):
         refused = check_aur_keys(rows, after_source, order)
         if refused:
             return refused
-    # A plain pacman -Sy since the last publish leaves raw databases in the host's sync
-    # directory. With nothing to upgrade there is no host target, and the host target is
-    # the only thing that publishes them: publish them here whenever they differ from the
-    # record (the guard's advice, tools/UPDATES.md, is plan, then apply host).
-    if (not targets or "host" in targets) and "host" not in order:
-        if mismatch := published_databases_issue():
-            print(f"===> host: {mismatch}; publishing the checked databases again", flush=True)
-            try:
-                publish_merged()
-            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-                print(f"locachy-pkg: repository databases not published: {e}", file=sys.stderr)
-                print("===> not done: host", flush=True)
-                return 1
-            print("===> host: repository databases published", flush=True)
+    if (not targets or "host" in targets) and "host" not in order and (mismatch := published_databases_issue()):
+        print(f"===> host: {mismatch}; publishing the checked databases again", flush=True)
+        try:
+            publish_merged()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            print(f"locachy-pkg: repository databases not published: {e}", file=sys.stderr)
+            print("===> not done: host", flush=True)
+            return 1
+        print("===> host: repository databases published", flush=True)
     if source_first:
         print("===> locachy: its source and updater first", flush=True)
         if not install_source_first(commits[-1]):
-            print("===> locachy: not done", flush=True)
-            print("===> not done: locachy", flush=True)
+            print("===> locachy: not done\n===> not done: locachy", flush=True)
             return 1
         continue_after_source(targets, "===> locachy: source installed; the rest is checked again by the updated updater")
-    failed = []
+    failed, host_failed = [], False
     system_targets = [t for t in order if t in ("apps", "host", "locachy")]
     container_targets = [t for t in order if t not in ("apps", "host", "locachy")]
-    host_failed = False
     for t in system_targets:
         if t not in targets_of(rows):
-            continue  # its rebuild was for a preset merge that was not done
+            continue
         print(f"===> {t}", flush=True)
         if not apply_target(t, rows):
             failed.append(t)
@@ -2872,20 +2392,15 @@ def cmd_apply(targets, after_source=False):
                 host_failed = True
                 break
             if t == "apps":
-                # The configurations were not merged: nothing to build for that.
                 rows[:] = [r for r in rows if r[1:3] != ("rebuild", PRESET_REBUILD)]
         else:
             print(f"===> {t}: done", flush=True)
     if not host_failed and container_targets:
         apply_container_targets(container_targets, rows, failed)
     if failed:
-        # Preserve the exact failed plan/candidate for diagnosis; a fresh
-        # network check must not hide the failure or overwrite its lock.
         print("===> not done: " + " ".join(failed), flush=True)
         return 1
-    # The source's update is finished only by a plan that has nothing of it left.
-    rows = settle_source_update(plan())
-    save_plan(rows)
+    save_plan(settle_source_update(plan()))
     print("===> all done", flush=True)
     return 0
 
@@ -2913,9 +2428,7 @@ DOMAIN_LOCK_PATH = "/run/locachy/pkg.lock"
 
 
 def domain_applies():
-    """Every root run takes the domain of its own root: the host's, or an
-    offline root's (the installer's chroot, a container or build root) on that
-    root's own /run. An unprivileged run takes none."""
+    """Every root run takes the domain of its own root; an unprivileged run takes none."""
     return os.geteuid() == 0
 
 
@@ -2925,16 +2438,12 @@ def domain_mode():
 
 
 def acquire_pkg_lock():
-    """The host package domain, never waiting. Inside a system job only the
-    descriptor its runner passed down (that very lock file, found by device and
-    inode): a job never takes the domain itself. Outside one, a new one an
-    independent run must win."""
+    """Take the host package domain, never waiting."""
     global PKG_LOCK_FD
     if not domain_applies():
         return
     try:
-        inside = domain_mode() == "job"
-        PKG_LOCK_FD = helper_module("locachy_transaction").hold_domain(DOMAIN_LOCK_PATH, inside_job=inside)
+        PKG_LOCK_FD = helper_module("locachy_transaction").hold_domain(DOMAIN_LOCK_PATH, inside_job=(domain_mode() == "job"))
     except (OSError, RuntimeError) as e:
         sys.exit(f"locachy-pkg: {e}")
 
@@ -2949,42 +2458,34 @@ def source_built(source):
         raise RuntimeError("source setup is still pending; source-unbuilt kept")
     with open(SOURCE_UNBUILT_FILE, encoding="utf-8") as f:
         marked = f.readline().strip()
-    journal = source_journal()
-    digest = source_tree_digest(SRC)
+    journal, digest = source_journal(), source_tree_digest(SRC)
     if journal is not None:
         if journal["phase"] not in ("published", "setup") or journal["commit"] != marked:
             raise RuntimeError("source publication does not own source-unbuilt; marker kept")
         if digest != journal["tree"]:
             raise RuntimeError("installed source does not match its publication journal; source-unbuilt kept")
     else:
-        commit = marked if re.fullmatch(r"[0-9a-f]{40}", marked) else ""
+        commit = marked if _COMMIT_RE.fullmatch(marked) else ""
         if not commit or commit not in (pending_source_commit(), recorded_source_commit()):
             raise RuntimeError("no checked source commit owns source-unbuilt; marker kept")
         with tempfile.TemporaryDirectory(prefix="locachy-built-check-") as tmp:
             extract_commit_src(commit, tmp)
             if source_tree_digest(tmp) != digest:
                 raise RuntimeError("installed source does not match its recorded commit; source-unbuilt kept")
-    try:
-        os.unlink(SOURCE_UNBUILT_FILE)
-    except FileNotFoundError:
-        pass
+    Path(SOURCE_UNBUILT_FILE).unlink(missing_ok=True)
     lsys.sync_directory(os.path.dirname(SOURCE_UNBUILT_FILE))
     return 0
 
 
 def job_route(action, args):
-    """Online host mutations are fixed system jobs. A job runs inline; an
-    offline root (installer chroot) runs inline under its own lock rules."""
+    """Online host mutations are fixed system jobs; offline roots run inline."""
     if os.geteuid() != 0:
         sys.exit("locachy-pkg: must run as root; nothing changed")
     mapping = {"sync": ("pkg-sync", []), "install": ("pkg-install", args), "add": ("pkg-install", args),
                "remove": ("pkg-remove", args), "uninstall": ("pkg-remove", args),
-               "plan": ("pkg-plan", []), "apply": ("pkg-apply", args),
-               "source-update": ("locachy-source", [])}
-    if action == "kernel" and len(args) == 2 and args[0] == "select":
-        mapping["kernel"] = ("kernel-select", args[1:])
-    elif action == "kernel" and len(args) == 2 and args[0] == "headers":
-        mapping["kernel"] = ("kernel-headers", args[1:])
+               "plan": ("pkg-plan", []), "apply": ("pkg-apply", args), "source-update": ("locachy-source", [])}
+    if action == "kernel" and len(args) == 2 and args[0] in ("select", "headers"):
+        mapping["kernel"] = (f"kernel-{args[0]}", args[1:])
     try:
         jobs = helper_module("locachy_jobs")
         mode = jobs.execution_mode()
@@ -2995,7 +2496,7 @@ def job_route(action, args):
 
     def update():
         status = jobs.submit("pkg-plan", [], wait=True)
-        return status if status else confirm_update(args, lambda: jobs.submit("pkg-apply", [], wait=True))
+        return status or confirm_update(args, lambda: jobs.submit("pkg-apply", [], wait=True))
 
     request = update if action == "update" else mapping.get(action)
     if (action in ("sync", "plan", "source-update") and args) or (action == "apply" and "--after-source" in args):
@@ -3008,17 +2509,13 @@ def job_route(action, args):
 
 
 def main():
-    # Its files (the manifest, the source in SRC, the plan) and those of what
-    # it runs (make.sh, pacman, declare-packages) are made as packages' are,
-    # whatever the caller's umask: others read them too.
     os.umask(0o022)
     requested, *args = sys.argv[1:] or ["sync"]
     action = {"list": "status", "check": "status", "add": "install", "uninstall": "remove"}.get(requested, requested)
     mutating = action in ("sync", "install", "remove", "apply", "update", "source-update", "source-built") or \
         (action == "plan" and "--cached" not in args) or (action == "kernel" and args[:1] != ["list"])
     if mutating:
-        routed = job_route(requested, args)
-        if routed is not None:
+        if (routed := job_route(requested, args)) is not None:
             sys.exit(routed)
         acquire_pkg_lock()
     commands = {"install": cmd_install, "remove": cmd_remove, "kernel": cmd_kernel,
@@ -3032,51 +2529,38 @@ def main():
             sys.exit(f"locachy-pkg: {e}")
     if action == "status":
         sys.exit(cmd_status("--machine" in args))
-    elif action == "sync":
+    if action == "sync":
         sys.exit(cmd_sync("--first-install" in args))
-    elif action == "apply":
+    if action == "apply":
         sys.exit(cmd_apply([a for a in args if a != "--after-source"], "--after-source" in args))
-    elif action == "rebuild":
+    if action == "rebuild":
         if args not in ([], ["--force"]):
             sys.exit("locachy-pkg: rebuild accepts only --force")
         try:
             jobs = helper_module("locachy_jobs")
-            mode = jobs.execution_mode()
-            hook = jobs.pacman_ancestor()
+            mode, hook = jobs.execution_mode(), jobs.pacman_ancestor()
             if mode == "queue":
-                # External pacman holds its DB lock until its hook returns:
-                # submit only; the job waits for the host domain, which the
-                # pacman guard keeps until that pacman has exited.
                 sys.exit(jobs.submit("locachy-rebuild", args, wait=not hook))
         except (OSError, ValueError, RuntimeError) as e:
             sys.exit(f"locachy-pkg: rebuild was not registered: {e}")
-        # A pacman hook runs below whoever owns the domain (a package job,
-        # or the external pacman's guard): never take it again there.
         if not hook:
             acquire_pkg_lock()
-        # After every package transaction (pacman's rebuild hook runs this):
-        # a GPU driver or CDI generator may have come or changed, so the
-        # specs are made again while the compute service, which reads them,
-        # is on. Its failure is said; LOCachy's programs are built anyway.
         try:
             if read_conf(RC_CONF).get("service_compute"):
                 refresh_cdi()
-        except Exception as e:  # said with its reason; LOCachy's programs are built all the same
+        except Exception as e:
             print(f"locachy-pkg: CDI specs not made again: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         sys.exit(0 if rebuild_locachy("--force" in args) else 1)
-    elif action == "cdi-refresh" and not args:
+    if action == "cdi-refresh" and not args:
         if os.geteuid() != 0:
             sys.exit("locachy-pkg: cdi-refresh needs root (it writes the CDI specs)")
         sys.exit(0 if refresh_cdi() else 1)
-    elif action == "info" and args:
-        sys.exit(cmd_info(args))
-    elif action == "search" and args:
-        sys.exit(cmd_search(args))
-    elif action == "commands" and len(args) == 1:
+    if action in ("info", "search") and args:
+        sys.exit((cmd_info if action == "info" else cmd_search)(args))
+    if action == "commands" and len(args) == 1:
         sys.exit(cmd_commands(args[0]))
-    else:
-        print(__doc__)
-        sys.exit(2)
+    print(__doc__)
+    sys.exit(2)
 
 
 if __name__ == "__main__":

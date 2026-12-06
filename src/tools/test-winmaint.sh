@@ -739,22 +739,23 @@ class WinmaintTests(unittest.TestCase):
         self.assertFalse(wm.remove_container_conf(root))
         self.assertEqual(conf.read_text(), 'command="/usr/bin/custom"\n')
 
-        # SIGTERM before QEMU starts raises SystemExit(128 + SIGTERM) so finally cleans up.
-        state_pre = {}
+        # SIGTERM before QEMU starts is recorded and raises SystemExit(128 + SIGTERM) at checkpoint.
+        sess_pre = wm.locachy_vm.VMSession()
+        sess_pre.forward_stop(_sig.SIGTERM, None)
         with self.assertRaises(SystemExit) as cm:
-            wm._vm_sigterm(state_pre)(_sig.SIGTERM, None)
+            sess_pre.checkpoint()
         self.assertEqual(cm.exception.code, 128 + _sig.SIGTERM)
 
         # SIGTERM while QEMU runs forwards SIGTERM to QEMU without raising.
         sent = []
-        fake_qemu = types.SimpleNamespace(poll=lambda: None, send_signal=lambda s: sent.append(s))
-        state_run = {"qemu": fake_qemu}
-        wm._vm_sigterm(state_run)(_sig.SIGTERM, None)
+        sess_run = wm.locachy_vm.VMSession()
+        sess_run.qemu = types.SimpleNamespace(poll=lambda: None, send_signal=lambda s: sent.append(s))
+        sess_run.forward_stop(_sig.SIGTERM, None)
         self.assertEqual(sent, [_sig.SIGTERM])
 
         # SIGTERM during cleanup is ignored.
-        state_run["cleaning"] = True
-        wm._vm_sigterm(state_run)(_sig.SIGTERM, None)
+        sess_run.cleaning = True
+        sess_run.forward_stop(_sig.SIGTERM, None)
         self.assertEqual(sent, [_sig.SIGTERM])
         print("PASS managed winmaint.conf lifecycle and cmd_vm SIGTERM forwarding/cleanup")
 

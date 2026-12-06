@@ -248,23 +248,14 @@ static const struct ui_command search_commands[] = {
 
 static int str_prefix_ci(const char *hay, const char *needle)
 {
-    if (!needle || !needle[0]) return 1;
-    return hay && str_find_ci(hay, needle) == hay;
-}
-
-static int str_equal_ci(const char *a, const char *b)
-{
-    return a && b && strlen(a) == strlen(b) && str_prefix_ci(a, b);
+    return !needle || !needle[0] || (hay && str_find_ci(hay, needle) == hay);
 }
 
 static void trim_query_copy(const char *src, char *dst, size_t dst_size)
 {
-    if (!dst || dst_size == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
-    while (*src == ' ' || *src == '\t') src++;
+    if (!dst || !dst_size) return;
+    if (!src) { dst[0] = '\0'; return; }
+    src += strspn(src, " \t");
     size_t len = strlen(src);
     while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t')) len--;
     if (len >= dst_size) len = dst_size - 1;
@@ -327,58 +318,33 @@ static int query_edit_key(struct ui_edit *q, int key, int mods, int act)
 
 /* --- Search protocol framing & parsing --- */
 
-static const char *tab_scope_name(enum search_tab tab)
-{
-    switch (tab) {
-    case TAB_FILES:   return "names";
-    case TAB_CONTENT: return "content";
-    case TAB_ALL:
-    default:          return "all";
-    }
-}
-
 /* Format a query line for locachy-searchd: "Q <scope> <query>\n".
  * Returns formatted byte length (> 0) or -1 if query is empty or too long. */
 static int search_format_query(enum search_tab tab, const char *query, char *out, size_t out_size)
 {
+    static const char *const scopes[TAB_COUNT] = { "all", "all", "names", "content" };
     if (!query || !out || out_size < 8) return -1;
-
-    size_t raw_len = strlen(query);
-    size_t a = 0;
-    while (a < raw_len && (query[a] == ' ' || query[a] == '\t')) a++;
-    size_t b = raw_len;
-    while (b > a && (query[b - 1] == ' ' || query[b - 1] == '\t')) b--;
-    size_t qlen = b - a;
-    if (qlen == 0) return -1;
-
-    const char *scope = tab_scope_name(tab);
-    size_t slen = strlen(scope);
-    /* Total line without trailing '\n': "Q " (2) + scope + " " (1) + query. */
-    size_t line_len = 2 + slen + 1 + qlen;
-    if (line_len > SEARCH_REQ_MAX || line_len + 2 > out_size) return -1;
-
-    /* Reject embedded CR/LF/NUL/tab control bytes in request text. */
-    for (size_t i = a; i < b; i++) {
-        unsigned char c = (unsigned char)query[i];
-        if (c < 0x20u || c == 0x7Fu) return -1;
+    char norm[SEARCH_REQ_MAX + 1];
+    trim_query_copy(query, norm, sizeof norm);
+    size_t qlen = strlen(norm);
+    const char *scope = (unsigned)tab < TAB_COUNT ? scopes[tab] : "all";
+    if (!qlen || 3 + strlen(scope) + qlen > SEARCH_REQ_MAX) return -1;
+    for (size_t i = 0; i < qlen; i++) {
+        if ((unsigned char)norm[i] < 0x20u || (unsigned char)norm[i] == 0x7Fu) return -1;
     }
-
-    int n = snprintf(out, out_size, "Q %s %.*s\n", scope, (int)qlen, query + a);
-    if (n <= 0 || (size_t)n >= out_size) return -1;
-    return n;
+    int n = snprintf(out, out_size, "Q %s %s\n", scope, norm);
+    return n > 0 && (size_t)n < out_size ? n : -1;
 }
 
-static int parse_search_kind(const char *s)
-{
-    if (!s) return SEARCH_KIND_FILE;
-    if (strcmp(s, "text") == 0)    return SEARCH_KIND_TEXT;
-    if (strcmp(s, "doc") == 0)     return SEARCH_KIND_DOC;
-    if (strcmp(s, "image") == 0)   return SEARCH_KIND_IMAGE;
-    if (strcmp(s, "media") == 0)   return SEARCH_KIND_MEDIA;
-    if (strcmp(s, "archive") == 0) return SEARCH_KIND_ARCHIVE;
-    if (strcmp(s, "dir") == 0)     return SEARCH_KIND_DIR;
-    return SEARCH_KIND_FILE;
-}
+static const struct { const char *tok, *badge; } search_kinds[] = {
+    [SEARCH_KIND_FILE]    = { "file",    N_("[File]") },
+    [SEARCH_KIND_TEXT]    = { "text",    N_("[Text]") },
+    [SEARCH_KIND_DOC]     = { "doc",     N_("[Doc]") },
+    [SEARCH_KIND_IMAGE]   = { "image",   N_("[Img]") },
+    [SEARCH_KIND_MEDIA]   = { "media",   N_("[Media]") },
+    [SEARCH_KIND_ARCHIVE] = { "archive", N_("[Arc]") },
+    [SEARCH_KIND_DIR]     = { "dir",     N_("[Dir]") },
+};
 
 enum proto_line_kind {
     PROTO_IGNORE = 0,
@@ -402,107 +368,64 @@ static enum proto_line_kind search_parse_line(const char *line,
                                               struct daemon_stats *stats_out)
 {
     if (!line || !line[0]) return PROTO_IGNORE;
-    if (strcmp(line, "E") == 0 || strcmp(line, "DONE") == 0) {
-        return PROTO_END;
-    }
-    if (strncmp(line, "ERR", 3) == 0 && (line[3] == '\0' || line[3] == ' ' || line[3] == '\t')) {
-        return PROTO_ERROR;
-    }
-    if (line[0] == 'S' && line[1] == ' ') {
-        if (stats_out) {
-            long long files = 0, docs = 0;
-            int indexing = 0;
-            if (sscanf(line + 2, "%lld\t%lld\t%d", &files, &docs, &indexing) >= 2 ||
-                sscanf(line + 2, "%lld %lld %d", &files, &docs, &indexing) >= 2) {
-                stats_out->known = 1;
-                stats_out->files = files >= 0 ? files : 0;
-                stats_out->docs = docs >= 0 ? docs : 0;
-                stats_out->indexing = indexing != 0;
-                stats_out->docs_off = 0;
-                stats_out->docs_paused = 0;
-                return PROTO_STATUS;
-            }
-        }
-        return PROTO_IGNORE;
-    }
-    if (strncmp(line, "STATUS ", 7) == 0) {
-        if (stats_out) {
-            long long files = 0, docs = 0;
-            int indexing = 0;
-            const char *pf = strstr(line + 7, "files=");
-            const char *pd = strstr(line + 7, "docs=");
-            const char *pi = strstr(line + 7, "indexing=");
-            const char *pm = strstr(line + 7, "docs_mode=");
+    if (strcmp(line, "E") == 0 || strcmp(line, "DONE") == 0) return PROTO_END;
+    if (strncmp(line, "ERR", 3) == 0 && (!line[3] || line[3] == ' ' || line[3] == '\t')) return PROTO_ERROR;
+    if ((line[0] == 'S' && line[1] == ' ') || strncmp(line, "STATUS ", 7) == 0) {
+        long long files = 0, docs = 0;
+        int indexing = 0, ok = 0, docs_off = 0, docs_paused = 0;
+        if (line[0] == 'S' && line[1] == ' ') {
+            ok = sscanf(line + 2, "%lld\t%lld\t%d", &files, &docs, &indexing) >= 2 ||
+                 sscanf(line + 2, "%lld %lld %d", &files, &docs, &indexing) >= 2;
+        } else {
+            const char *pf = strstr(line + 7, "files="), *pd = strstr(line + 7, "docs=");
+            const char *pi = strstr(line + 7, "indexing="), *pm = strstr(line + 7, "docs_mode=");
             if (pf) files = strtoll(pf + 6, NULL, 10);
             if (pd) docs = strtoll(pd + 5, NULL, 10);
             if (pi) indexing = atoi(pi + 9);
-            if (pf || pd) {
-                stats_out->known = 1;
-                stats_out->files = files >= 0 ? files : 0;
-                stats_out->docs = docs >= 0 ? docs : 0;
-                stats_out->indexing = indexing != 0;
-                stats_out->docs_off = (pm && strncmp(pm + 10, "off", 3) == 0);
-                stats_out->docs_paused = (pm && strncmp(pm + 10, "paused", 6) == 0);
-                return PROTO_STATUS;
-            }
+            docs_off = pm && strncmp(pm + 10, "off", 3) == 0;
+            docs_paused = pm && strncmp(pm + 10, "paused", 6) == 0;
+            ok = pf || pd;
+        }
+        if (ok && stats_out) {
+            *stats_out = (struct daemon_stats){
+                .known = 1, .files = files > 0 ? files : 0, .docs = docs > 0 ? docs : 0,
+                .indexing = indexing != 0, .docs_off = docs_off, .docs_paused = docs_paused,
+            };
+            return PROTO_STATUS;
         }
         return PROTO_IGNORE;
     }
-    if (line[0] != 'R' || line[1] != ' ') {
-        return PROTO_IGNORE;
-    }
+    if (line[0] != 'R' || line[1] != ' ') return PROTO_IGNORE;
 
     /* R <layer> <kind>\t<path>\t<name>\t<snippet> */
-    const char *p = line + 2;
     char *endptr = NULL;
-    long layer = strtol(p, &endptr, 10);
-    if (!endptr || endptr == p || *endptr != ' ' || (layer != 1 && layer != 2)) {
-        return PROTO_IGNORE;
-    }
-    p = endptr + 1;
-
-    const char *t1 = strchr(p, '\t');
-    if (!t1 || t1 == p) return PROTO_IGNORE;
-    const char *t2 = strchr(t1 + 1, '\t');
-    if (!t2 || t2 == t1 + 1) return PROTO_IGNORE;
+    long layer = strtol(line + 2, &endptr, 10);
+    if (!endptr || endptr == line + 2 || *endptr != ' ' || (layer != 1 && layer != 2)) return PROTO_IGNORE;
+    const char *p = endptr + 1, *t1 = strchr(p, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+    if (!t1 || t1 == p || !t2 || t2 == t1 + 1) return PROTO_IGNORE;
     const char *t3 = strchr(t2 + 1, '\t');
-
-    char kind_tok[24];
-    size_t klen = (size_t)(t1 - p);
-    if (klen >= sizeof kind_tok) klen = sizeof kind_tok - 1;
-    memcpy(kind_tok, p, klen);
-    kind_tok[klen] = '\0';
 
     if (hit_out) {
         memset(hit_out, 0, sizeof *hit_out);
         hit_out->layer = (int)layer;
-        hit_out->layers_mask = (layer == 2) ? 2 : 1;
-        hit_out->source = (layer == 2) ? RES_CONTENT : RES_FILE;
-        hit_out->kind = parse_search_kind(kind_tok);
+        hit_out->layers_mask = layer == 2 ? 2 : 1;
+        hit_out->source = layer == 2 ? RES_CONTENT : RES_FILE;
+        hit_out->kind = SEARCH_KIND_FILE;
+        for (size_t i = 0; i < sizeof search_kinds / sizeof search_kinds[0]; i++) {
+            if ((size_t)(t1 - p) == strlen(search_kinds[i].tok) && memcmp(p, search_kinds[i].tok, (size_t)(t1 - p)) == 0) {
+                hit_out->kind = (int)i;
+                break;
+            }
+        }
         hit_out->app_idx = -1;
-
-        size_t plen = (size_t)(t2 - (t1 + 1));
-        if (plen >= sizeof hit_out->path) plen = sizeof hit_out->path - 1;
-        memcpy(hit_out->path, t1 + 1, plen);
-        hit_out->path[plen] = '\0';
-
-        const char *name_start = t2 + 1;
-        size_t nlen = t3 ? (size_t)(t3 - name_start) : strlen(name_start);
-        if (nlen >= sizeof hit_out->name) nlen = sizeof hit_out->name - 1;
-        memcpy(hit_out->name, name_start, nlen);
-        hit_out->name[nlen] = '\0';
-
+        snprintf(hit_out->path, sizeof hit_out->path, "%.*s", (int)(t2 - (t1 + 1)), t1 + 1);
+        size_t nlen = t3 ? (size_t)(t3 - (t2 + 1)) : strlen(t2 + 1);
+        snprintf(hit_out->name, sizeof hit_out->name, "%.*s", (int)nlen, t2 + 1);
         if (!hit_out->name[0]) {
             const char *slash = strrchr(hit_out->path, '/');
-            const char *base = (slash && slash[1]) ? slash + 1 : hit_out->path;
-            size_t blen = strnlen(base, sizeof hit_out->name - 1);
-            memcpy(hit_out->name, base, blen);
-            hit_out->name[blen] = '\0';
+            base_copy_z(hit_out->name, sizeof hit_out->name, slash && slash[1] ? slash + 1 : hit_out->path);
         }
-
-        if (t3 && t3[1]) {
-            sanitize_display(t3 + 1, hit_out->snippet, sizeof hit_out->snippet);
-        }
+        if (t3 && t3[1]) sanitize_display(t3 + 1, hit_out->snippet, sizeof hit_out->snippet);
     }
     return PROTO_HIT;
 }
@@ -609,80 +532,54 @@ static void load_app_catalog(struct search_state *st, const char *containers_dir
 static int score_app_match(const struct app_entry *a, const char *query)
 {
     if (!query || !query[0]) return 10; /* empty query lists all apps */
-    if (str_equal_ci(a->id, query) || str_equal_ci(a->label, query)) return 1000;
+    if (!strcasecmp(a->id, query) || !strcasecmp(a->label, query)) return 1000;
     if (str_prefix_ci(a->id, query) || str_prefix_ci(a->label, query)) return 600;
     if (str_find_ci(a->id, query) || str_find_ci(a->label, query)) return 300;
-    if (str_find_ci(a->keywords, query)) return 120;
-    return 0;
+    return str_find_ci(a->keywords, query) ? 120 : 0;
 }
 
 static int cmp_app_results(const void *a, const void *b)
 {
-    const struct search_result *ra = a;
-    const struct search_result *rb = b;
-    if (ra->score != rb->score) return rb->score - ra->score;
-    return strcasecmp(ra->name, rb->name);
+    const struct search_result *ra = a, *rb = b;
+    return ra->score != rb->score ? rb->score - ra->score : strcasecmp(ra->name, rb->name);
 }
 
 /* --- Daemon hit storage, deduplication, and view rebuilding --- */
 
-static void daemon_hits_clear(struct search_state *st)
+static int result_vec_push(struct search_result **vec, size_t *count, size_t *cap,
+                           size_t limit, const struct search_result *r)
 {
-    st->daemon_count = 0;
-}
-
-/* Add a daemon hit, deduplicating by exact path.
- * If the path already exists:
- *  - When the new hit is layer 2 (has snippet) and the existing hit is layer 1,
- *    upgrade the existing entry in place so it keeps its position AND gains
- *    the snippet (marked as layer 2 / richer hit while preserving file info).
- *  - Otherwise keep the richer existing entry without creating a duplicate. */
-static int daemon_hits_add(struct search_state *st, const struct search_result *hit)
-{
-    if (!st || !hit || !hit->path[0]) return 0;
-
-    for (size_t i = 0; i < st->daemon_count; i++) {
-        struct search_result *cur = &st->daemon_hits[i];
-        if (strcmp(cur->path, hit->path) == 0) {
-            cur->layers_mask |= hit->layers_mask;
-            if (hit->snippet[0] && !cur->snippet[0]) {
-                snprintf(cur->snippet, sizeof cur->snippet, "%s", hit->snippet);
-            }
-            if (hit->layer == 2 && cur->layer == 1) {
-                /* Keep layer 1 match status while attaching layer 2 snippet. */
-                cur->layer = 2;
-                cur->source = RES_CONTENT;
-            }
-            return 0;
-        }
-    }
-
-    if (st->daemon_count >= SEARCH_MAX_DAEMON_HITS) return 0;
-    if (st->daemon_count == st->daemon_cap) {
-        size_t ncap = st->daemon_cap ? st->daemon_cap * 2 : 64;
-        if (ncap > SEARCH_MAX_DAEMON_HITS) ncap = SEARCH_MAX_DAEMON_HITS;
-        struct search_result *n = realloc(st->daemon_hits, ncap * sizeof *n);
+    if (*count >= limit) return 0;
+    if (*count == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 64;
+        if (ncap > limit) ncap = limit;
+        struct search_result *n = realloc(*vec, ncap * sizeof *n);
         if (!n) return -1;
-        st->daemon_hits = n;
-        st->daemon_cap = ncap;
+        *vec = n;
+        *cap = ncap;
     }
-    st->daemon_hits[st->daemon_count++] = *hit;
+    (*vec)[(*count)++] = *r;
     return 1;
 }
 
-static int view_push(struct search_state *st, const struct search_result *r)
+static void daemon_hits_clear(struct search_state *st) { st->daemon_count = 0; }
+
+/* Add a daemon hit, deduplicating by exact path and upgrading layer 1 hits with layer 2 snippets. */
+static int daemon_hits_add(struct search_state *st, const struct search_result *hit)
 {
-    if (st->view_count >= SEARCH_MAX_VIEW_HITS) return 0;
-    if (st->view_count == st->view_cap) {
-        size_t ncap = st->view_cap ? st->view_cap * 2 : 64;
-        if (ncap > SEARCH_MAX_VIEW_HITS) ncap = SEARCH_MAX_VIEW_HITS;
-        struct search_result *n = realloc(st->view, ncap * sizeof *n);
-        if (!n) return -1;
-        st->view = n;
-        st->view_cap = ncap;
+    if (!st || !hit || !hit->path[0]) return 0;
+    for (size_t i = 0; i < st->daemon_count; i++) {
+        struct search_result *cur = &st->daemon_hits[i];
+        if (strcmp(cur->path, hit->path) != 0) continue;
+        cur->layers_mask |= hit->layers_mask;
+        if (hit->snippet[0] && !cur->snippet[0]) base_copy_z(cur->snippet, sizeof cur->snippet, hit->snippet);
+        if (hit->layer == 2 && cur->layer == 1) {
+            cur->layer = 2;
+            cur->source = RES_CONTENT;
+        }
+        return 0;
     }
-    st->view[st->view_count++] = *r;
-    return 0;
+    return result_vec_push(&st->daemon_hits, &st->daemon_count, &st->daemon_cap, SEARCH_MAX_DAEMON_HITS, hit);
 }
 
 static void rebuild_view(struct search_state *st)
@@ -724,80 +621,50 @@ static void rebuild_view(struct search_state *st)
         if (nmatch > 1) {
             qsort(matched_apps, nmatch, sizeof matched_apps[0], cmp_app_results);
         }
-        for (size_t i = 0; i < nmatch; i++) {
-            (void)view_push(st, &matched_apps[i]);
-        }
+        for (size_t i = 0; i < nmatch; i++)
+            (void)result_vec_push(&st->view, &st->view_count, &st->view_cap, SEARCH_MAX_VIEW_HITS, &matched_apps[i]);
     }
 
-    /* 2. Daemon results (only when query is non-empty). */
+    /* 2. Daemon results (only when query is non-empty): Layer 1 before Layer 2. */
     if (norm[0] && st->tab != TAB_APPS) {
-        /* Layer 1 (file names) before Layer 2 (content). */
-        if (st->tab == TAB_ALL || st->tab == TAB_FILES) {
+        for (int bit = 1; bit <= 2; bit++) {
+            if ((bit == 1 && st->tab == TAB_CONTENT) || (bit == 2 && st->tab == TAB_FILES)) continue;
             for (size_t i = 0; i < st->daemon_count; i++) {
                 const struct search_result *h = &st->daemon_hits[i];
-                if (h->layers_mask & 1) {
-                    (void)view_push(st, h);
-                }
-            }
-        }
-        if (st->tab == TAB_ALL || st->tab == TAB_CONTENT) {
-            for (size_t i = 0; i < st->daemon_count; i++) {
-                const struct search_result *h = &st->daemon_hits[i];
-                if (h->layers_mask & 2) {
-                    /* Avoid duplicating entries already pushed in TAB_ALL above. */
-                    if (st->tab == TAB_ALL && (h->layers_mask & 1)) continue;
-                    (void)view_push(st, h);
-                }
+                if ((h->layers_mask & bit) && !(bit == 2 && st->tab == TAB_ALL && (h->layers_mask & 1)))
+                    (void)result_vec_push(&st->view, &st->view_count, &st->view_cap, SEARCH_MAX_VIEW_HITS, h);
             }
         }
     }
 
     if (st->view_count == 0) {
-        st->sel = 0;
-        st->top = 0;
-    } else if (had_sel && prev_key[0]) {
+        st->sel = st->top = 0;
+    } else {
         int found = -1;
-        for (size_t i = 0; i < st->view_count; i++) {
-            const char *k = (st->view[i].source == RES_APP) ? st->view[i].name : st->view[i].path;
-            if (st->view[i].source == prev_src && strcmp(k, prev_key) == 0) {
-                found = (int)i;
-                break;
-            }
+        for (size_t i = 0; had_sel && prev_key[0] && i < st->view_count; i++) {
+            const char *k = st->view[i].source == RES_APP ? st->view[i].name : st->view[i].path;
+            if (st->view[i].source == prev_src && strcmp(k, prev_key) == 0) { found = (int)i; break; }
         }
         st->sel = found >= 0 ? found : base_clamp(st->sel, 0, (int)st->view_count - 1);
-    } else {
-        st->sel = base_clamp(st->sel, 0, (int)st->view_count - 1);
     }
     st->dirty = 1;
 }
 
 /* --- Non-blocking Unix socket client for locachy-searchd --- */
 
-static const char *search_sock_path(void)
-{
-    const char *env = getenv("LOCACHY_SEARCH_SOCK");
-    if (env && env[0]) return env;
-    return SEARCH_SOCK_PATH;
-}
-
 static void sock_close(struct search_state *st)
 {
-    if (st->sock_fd >= 0) {
-        close(st->sock_fd);
-        st->sock_fd = -1;
-    }
-    st->query_inflight = 0;
-    st->probes = 0;
-    st->out_off = 0;
-    st->out_len = 0;
+    if (st->sock_fd >= 0) { close(st->sock_fd); st->sock_fd = -1; }
+    st->query_inflight = st->probes = 0;
+    st->out_off = st->out_len = 0;
     base_lines_finish(&st->input);
 }
 
 static int sock_connect_nb(struct search_state *st)
 {
     if (st->sock_fd >= 0) return 0;
-
-    st->sock_fd = base_unix_connect(search_sock_path(), SOCK_STREAM | SOCK_NONBLOCK, NULL);
+    const char *env = getenv("LOCACHY_SEARCH_SOCK");
+    st->sock_fd = base_unix_connect(env && env[0] ? env : SEARCH_SOCK_PATH, SOCK_STREAM | SOCK_NONBLOCK, NULL);
     st->daemon_down = st->sock_fd < 0;
     return st->daemon_down ? -1 : 0;
 }
@@ -805,33 +672,16 @@ static int sock_connect_nb(struct search_state *st)
 static void sock_flush_out(struct search_state *st)
 {
     if (st->sock_fd < 0) return;
-
     while (st->out_off < st->out_len) {
-        ssize_t n = send(st->sock_fd, st->outbuf + st->out_off,
-                         st->out_len - st->out_off, MSG_NOSIGNAL);
-        if (n > 0) {
-            st->out_off += (size_t)n;
-            continue;
-        }
+        ssize_t n = send(st->sock_fd, st->outbuf + st->out_off, st->out_len - st->out_off, MSG_NOSIGNAL);
+        if (n > 0) { st->out_off += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         sock_close(st);
-        st->daemon_down = 1;
-        st->dirty = 1;
+        st->daemon_down = st->dirty = 1;
         return;
     }
-    if (st->out_off >= st->out_len) {
-        st->out_off = 0;
-        st->out_len = 0;
-    }
-}
-
-static void query_clear_daemon(struct search_state *st)
-{
-    daemon_hits_clear(st);
-    if (st->query_inflight) sock_close(st);
-    st->pending_query = 0;
-    rebuild_view(st);
+    if (st->out_off >= st->out_len) st->out_off = st->out_len = 0;
 }
 
 static void sock_send_query(struct search_state *st, const char *req, size_t rlen)
@@ -848,55 +698,34 @@ static void sock_send_query(struct search_state *st, const char *req, size_t rle
  * lines cannot be mistaken for the new generation) and dispatch the new query. */
 static void dispatch_daemon_query(struct search_state *st)
 {
+    char norm[SEARCH_QUERY_BUF], req[SEARCH_REQ_MAX + 8];
     st->pending_query = 0;
-
-    char norm[SEARCH_QUERY_BUF];
     trim_query_copy(st->q.text, norm, sizeof norm);
-    if (!norm[0] || st->tab == TAB_APPS) {
-        query_clear_daemon(st);
-        return;
-    }
-
-    /* If another query is currently in flight, drop the old connection so its
-     * remaining response bytes are discarded immediately without stalling UI. */
     if (st->query_inflight) sock_close(st);
-
     daemon_hits_clear(st);
     rebuild_view(st);
-
-    char req[SEARCH_REQ_MAX + 8];
+    if (!norm[0] || st->tab == TAB_APPS) return;
     int rlen = search_format_query(st->tab, norm, req, sizeof req);
-    if (rlen <= 0) return;
-
-    if (sock_connect_nb(st) != 0) {
-        st->dirty = 1;
-        return;
-    }
-
+    if (rlen <= 0 || sock_connect_nb(st) != 0) { st->dirty = 1; return; }
     sock_send_query(st, req, (size_t)rlen);
-    /* If a kept-alive connection went stale (EPIPE/ECONNRESET on send),
-     * reconnect once immediately so the user does not see a false disconnect. */
+    /* Reconnect once if a kept-alive connection went stale (EPIPE/ECONNRESET on send). */
     if (st->sock_fd < 0 && st->daemon_down && sock_connect_nb(st) == 0)
         sock_send_query(st, req, (size_t)rlen);
 }
 
 static void schedule_query(struct search_state *st, int immediate)
 {
-    st->generation++;
-    /* Refresh local app matches at 0 ms latency immediately. */
     char norm[SEARCH_QUERY_BUF];
+    st->generation++;
     trim_query_copy(st->q.text, norm, sizeof norm);
     if (!norm[0] || st->tab == TAB_APPS) {
-        query_clear_daemon(st);
+        dispatch_daemon_query(st);
         return;
     }
-
     rebuild_view(st);
-
     int64_t now = base_monotonic_ms();
     int fast_typing = !immediate && (now - st->last_edit_ms < SEARCH_FAST_TYPE_MS);
     st->last_edit_ms = now;
-
     if (immediate || !fast_typing) {
         dispatch_daemon_query(st);
     } else {
@@ -1031,26 +860,18 @@ static int launch_app(struct search_state *st, const struct app_entry *app)
     return -1;
 }
 
-static int open_parent_folder(struct search_state *st, const char *path)
+static int open_folder(struct search_state *st, const char *dir, const char *label, int fallback_files)
 {
-    if (!path || path[0] != '/') return -1;
-    char dir[SEARCH_PATH_MAX];
-    if (base_path_parent(path, dir, sizeof dir) != 0) return -1;
-
     if (wl_backend_requested() > 0) {
-        char *argv[] = { "locachy-seat", "--window", "files", dir, NULL };
+        char *argv[] = { "locachy-seat", "--window", "files", (char *)dir, NULL };
         if (run_helper_sync(SEARCH_SEAT_BIN, argv) == 0) return 0;
-        set_status(st, 1, _("Cannot open folder %s."), dir);
-        return -1;
-    }
-    if (open_in_home(NULL, dir) == 0) {
+    } else if (open_in_home(NULL, dir) == 0) {
         return 0;
-    }
-    if (access(SEARCH_FILES_BIN, X_OK) == 0) {
-        char *argv[] = { SEARCH_FILES_BIN, dir, NULL };
+    } else if (fallback_files && access(SEARCH_FILES_BIN, X_OK) == 0) {
+        char *argv[] = { SEARCH_FILES_BIN, (char *)dir, NULL };
         if (base_call(argv) >= 0) return 0;
     }
-    set_status(st, 1, _("Cannot open folder %s."), dir);
+    set_status(st, 1, _("Cannot open folder %s."), label);
     return -1;
 }
 
@@ -1062,38 +883,18 @@ static int open_result(struct search_state *st, const struct search_result *res,
             set_status(st, 0, _("Applications do not have a parent folder."));
             return -1;
         }
-        if (res->app_idx >= 0 && (size_t)res->app_idx < st->napp_entries) {
-            return launch_app(st, &st->apps[res->app_idx]);
-        }
-        return -1;
+        return res->app_idx >= 0 && (size_t)res->app_idx < st->napp_entries
+               ? launch_app(st, &st->apps[res->app_idx]) : -1;
     }
-
     if (parent_only) {
-        return open_parent_folder(st, res->path);
+        char dir[SEARCH_PATH_MAX];
+        if (!res->path[0] || res->path[0] != '/' || base_path_parent(res->path, dir, sizeof dir) != 0) return -1;
+        return open_folder(st, dir, dir, 1);
     }
-
-    /* Directory hit: open directly in files. */
     struct stat sb;
-    int is_dir = (res->kind == SEARCH_KIND_DIR) ||
-                 (stat(res->path, &sb) == 0 && S_ISDIR(sb.st_mode));
-    if (is_dir) {
-        if (wl_backend_requested() > 0) {
-            char *argv[] = { "locachy-seat", "--window", "files", (char *)res->path, NULL };
-            if (run_helper_sync(SEARCH_SEAT_BIN, argv) == 0) return 0;
-            set_status(st, 1, _("Cannot open folder %s."), res->name);
-            return -1;
-        }
-        if (open_in_home(NULL, res->path) == 0) return 0;
-        set_status(st, 1, _("Cannot open folder %s."), res->name);
-        return -1;
-    }
-
-    /* Regular file: delegate to open_in_home(NULL, path), which routes to
-     * locachy-bar's open socket on Wayland (handling default rules / chooser /
-     * native windows) and to home's open-request spool on the direct host. */
-    if (open_in_home(NULL, res->path) == 0) {
-        return 0;
-    }
+    if (res->kind == SEARCH_KIND_DIR || (stat(res->path, &sb) == 0 && S_ISDIR(sb.st_mode)))
+        return open_folder(st, res->path, res->name, 0);
+    if (open_in_home(NULL, res->path) == 0) return 0;
     set_status(st, 1, _("Cannot open %s."), res->name);
     return -1;
 }
@@ -1103,29 +904,16 @@ static int open_result(struct search_state *st, const struct search_result *res,
 static const char *result_badge(const struct search_result *r)
 {
     if (r->source == RES_APP) return _("[App]");
-    if (r->layer == 2) {
-        if (r->kind == SEARCH_KIND_DOC)  return _("[Doc]");
-        if (r->kind == SEARCH_KIND_TEXT) return _("[Text]");
-        return _("[Match]");
-    }
-    switch (r->kind) {
-    case SEARCH_KIND_DIR:     return _("[Dir]");
-    case SEARCH_KIND_DOC:     return _("[Doc]");
-    case SEARCH_KIND_TEXT:    return _("[Text]");
-    case SEARCH_KIND_IMAGE:   return _("[Img]");
-    case SEARCH_KIND_MEDIA:   return _("[Media]");
-    case SEARCH_KIND_ARCHIVE: return _("[Arc]");
-    case SEARCH_KIND_FILE:
-    default:                  return _("[File]");
-    }
+    if (r->layer == 2 && r->kind != SEARCH_KIND_DOC && r->kind != SEARCH_KIND_TEXT) return _("[Match]");
+    size_t idx = (unsigned)r->kind < sizeof search_kinds / sizeof search_kinds[0] ? (size_t)r->kind : SEARCH_KIND_FILE;
+    return _(search_kinds[idx].badge);
 }
 
 static uint32_t badge_color(const struct search_result *r, int selected)
 {
     if (selected) return ON_ACCENT;
     if (r->source == RES_APP) return SUCCESS;
-    if (r->layer == 2 || r->kind == SEARCH_KIND_DOC) return ACCENT_TEXT;
-    return DIM;
+    return (r->layer == 2 || r->kind == SEARCH_KIND_DOC) ? ACCENT_TEXT : DIM;
 }
 
 static void format_int_commas(int64_t v, char *out, size_t size)
@@ -1157,27 +945,12 @@ static void compute_card(int cols, int rows, int ime_rows, int wayland,
     if (avail_bottom < avail_top + 6) avail_bottom = rows;
     int avail_h = avail_bottom - avail_top;
 
-    if (wayland) {
-        /* On Wayland, the wlr-layer-shell surface itself is centered on top
-         * of the screen at 760x480; the card fills the visible window area. */
-        *cx = 0;
-        *cy = avail_top;
-        *cw = cols;
-        *ch = avail_h;
-        return;
-    }
-
-    /* On the host framebuffer, float a centered card slightly above midpoint. */
-    if (cols >= 56 && avail_h >= 14) {
-        int w = cols - 6;
-        if (w > 86) w = 86;
-        int h = avail_h - 4;
-        if (h > 24) h = 24;
-        int x = (cols - w) / 2;
+    if (!wayland && cols >= 56 && avail_h >= 14) {
+        int w = cols - 6 < 86 ? cols - 6 : 86;
+        int h = avail_h - 4 < 24 ? avail_h - 4 : 24;
         int y = avail_top + (avail_h - h) / 3;
-        if (y < avail_top + 1) y = avail_top + 1;
-        *cx = x;
-        *cy = y;
+        *cx = (cols - w) / 2;
+        *cy = y < avail_top + 1 ? avail_top + 1 : y;
         *cw = w;
         *ch = h;
     } else {
@@ -1193,16 +966,8 @@ static void draw_hline(int x, int y, int w, const char *left, const char *mid, c
 {
     if (w < 2) return;
     screen_text(x, y, left, fg, bg);
-    for (int c = 1; c < w - 1; c++) {
-        screen_text(x + c, y, mid, fg, bg);
-    }
+    for (int c = 1; c < w - 1; c++) screen_text(x + c, y, mid, fg, bg);
     screen_text(x + w - 1, y, right, fg, bg);
-}
-
-static int is_wayland_backend(void)
-{
-    const char *b = getenv("LOCACHY_BACKEND");
-    return b && strcmp(b, "wayland") == 0;
 }
 
 static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
@@ -1211,12 +976,10 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     (void)app;
     if (cols < 16 || rows < 10) return;
 
-    int wayland = is_wayland_backend();
+    int wayland = wl_backend_requested() > 0;
     int ime_rows = 0;
     char ime_r1[512] = "", ime_r2[512] = "";
-    if (!wayland && ime_get_overlay(ime_r1, ime_r2, sizeof ime_r1)) {
-        ime_rows = ime_r2[0] ? 2 : 1;
-    }
+    if (!wayland && ime_get_overlay(ime_r1, ime_r2, sizeof ime_r1)) ime_rows = ime_r2[0] ? 2 : 1;
 
     int cx, cy, cw, ch;
     compute_card(cols, rows, ime_rows, wayland, &cx, &cy, &cw, &ch);
@@ -1363,15 +1126,10 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     if (st->view_count) st->sel = list.selected;
 
     if (st->view_count == 0) {
-        char empty[256];
-        if (st->query_inflight) {
-            snprintf(empty, sizeof empty, "%s", _("Searching..."));
-        } else if (st->q.text[0]) {
-            snprintf(empty, sizeof empty, "%s", _("No matching apps, files, or documents."));
-        } else {
-            snprintf(empty, sizeof empty, "%s", _("Start typing to search apps, files, and document contents."));
-        }
         char cut[256];
+        const char *empty = st->query_inflight ? _("Searching...") :
+                            st->q.text[0]      ? _("No matching apps, files, or documents.") :
+                                                 _("Start typing to search apps, files, and document contents.");
         ui_fit(cut, sizeof cut, empty, iw - 4, 0);
         screen_text(ix + 2, list_top + 1, cut, DIM, BG);
     } else {
@@ -1379,70 +1137,44 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
         int r = row.row;
         for (int i = first; i >= 0 && i < last; i++) {
             const struct search_result *it = &st->view[i];
-
-            int is_sel = (i == st->sel);
-            uint32_t rbg = is_sel ? ACCENT : BG;
-            uint32_t rfg = is_sel ? ON_ACCENT : FG;
-            uint32_t dcol = is_sel ? ON_ACCENT : DIM;
-            uint32_t bcol = badge_color(it, is_sel);
-
-            int draw_h = i == first ? row.rows : item_height(i, st);
+            int is_sel = (i == st->sel), draw_h = i == first ? row.rows : item_height(i, st);
             if (r + draw_h > footer_top) break;
+            uint32_t rbg = is_sel ? ACCENT : BG, rfg = is_sel ? ON_ACCENT : FG, dcol = is_sel ? ON_ACCENT : DIM;
             screen_fill(ix, r, iw, draw_h, rbg);
             ui_hit(ix, r, iw, draw_h, HIT_ROW_BASE + i);
 
-            const char *badge = result_badge(it);
             char badge_pad[24];
-            ui_pad(badge_pad, sizeof badge_pad, badge, 8);
-            screen_text(ix + 1, r, badge_pad, bcol, rbg);
+            ui_pad(badge_pad, sizeof badge_pad, result_badge(it), 8);
+            screen_text(ix + 1, r, badge_pad, badge_color(it, is_sel), rbg);
 
-            int name_col = ix + 10;
-            int avail = (ix + iw) - name_col - 1;
+            int name_col = ix + 10, avail = (ix + iw) - name_col - 1;
             if (avail > 0) {
-                char name_clean[SEARCH_NAME_MAX];
+                char name_clean[SEARCH_NAME_MAX], name_fit[SEARCH_NAME_MAX], parent[SEARCH_PATH_MAX] = "";
                 sanitize_display(it->name, name_clean, sizeof name_clean);
+                if (it->source == RES_APP) base_copy_z(parent, sizeof parent, it->snippet);
+                else compact_parent_path(it->path, st->home_dir, parent, sizeof parent);
 
-                char parent[SEARCH_PATH_MAX] = "";
-                if (it->source == RES_APP) {
-                    snprintf(parent, sizeof parent, "%s", it->snippet);
-                } else {
-                    compact_parent_path(it->path, st->home_dir, parent, sizeof parent);
-                }
-
-                int nw = ui_cells(name_clean);
-                int pw = ui_cells(parent);
-                int max_name = avail;
+                int nw = ui_cells(name_clean), pw = ui_cells(parent), max_name = avail;
                 if (parent[0] && avail > 20) {
-                    max_name = avail * 55 / 100;
-                    if (max_name < 14) max_name = 14;
+                    max_name = base_clamp(avail * 55 / 100, 14, avail);
                     if (nw < max_name) max_name = nw;
                 }
-                char name_fit[SEARCH_NAME_MAX];
                 ui_fit(name_fit, sizeof name_fit, name_clean, max_name, 0);
                 screen_text(name_col, r, name_fit, rfg, rbg);
 
-                int after_name = name_col + ui_cells(name_fit) + 2;
-                int p_avail = (ix + iw) - after_name - 1;
+                int after_name = name_col + ui_cells(name_fit) + 2, p_avail = (ix + iw) - after_name - 1;
                 if (parent[0] && p_avail > 4) {
                     char p_fit[SEARCH_PATH_MAX];
                     ui_fit(p_fit, sizeof p_fit, parent, p_avail, 0);
-                    int draw_col = after_name;
-                    if (pw < p_avail) {
-                        /* Right-align compact path when room permits. */
-                        int right_col = ix + iw - 1 - ui_cells(p_fit);
-                        if (right_col > after_name) draw_col = right_col;
-                    }
+                    int draw_col = pw < p_avail && ix + iw - 1 - ui_cells(p_fit) > after_name
+                                   ? ix + iw - 1 - ui_cells(p_fit) : after_name;
                     screen_text(draw_col, r, p_fit, dcol, rbg);
                 }
             }
-
-            if (draw_h >= 2 && it->source == RES_CONTENT && it->snippet[0]) {
+            if (draw_h >= 2 && it->source == RES_CONTENT && it->snippet[0] && (ix + iw) - name_col - 2 > 4) {
                 char snip_fit[SEARCH_SNIPPET_MAX + 16];
-                int s_avail = (ix + iw) - name_col - 2;
-                if (s_avail > 4) {
-                    ui_fit(snip_fit, sizeof snip_fit, it->snippet, s_avail, 0);
-                    screen_text(name_col, r + 1, snip_fit, is_sel ? ON_ACCENT : DIM, rbg);
-                }
+                ui_fit(snip_fit, sizeof snip_fit, it->snippet, (ix + iw) - name_col - 2, 0);
+                screen_text(name_col, r + 1, snip_fit, dcol, rbg);
             }
             r += draw_h;
         }
@@ -1454,64 +1186,47 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
         screen_text(cx, footer_top, "│", BORDER, SURFACE);
         screen_text(cx + cw - 1, footer_top, "│", BORDER, SURFACE);
     }
+    char status_line[256], sfit[256];
+    uint32_t status_fg = DIM;
     if (st->msg[0]) {
-        char mfit[256];
-        ui_fit(mfit, sizeof mfit, st->msg, iw - 2, 0);
-        screen_text(ix + 1, footer_top, mfit, st->msg_error ? ERROR : ACCENT_TEXT, SURFACE);
+        base_copy_z(status_line, sizeof status_line, st->msg);
+        status_fg = st->msg_error ? ERROR : ACCENT_TEXT;
     } else if (st->stats.known) {
-        char fnum[32], dnum[32], statline[192];
+        char fnum[32], dnum[32];
         format_int_commas(st->stats.files, fnum, sizeof fnum);
         format_int_commas(st->stats.docs, dnum, sizeof dnum);
-        if (st->stats.docs_off) {
-            snprintf(statline, sizeof statline,
+        if (st->stats.docs_off)
+            snprintf(status_line, sizeof status_line,
                      st->stats.indexing ? _("%s files · document content off · indexing...")
                                         : _("%s files · document content off"), fnum);
-        } else if (st->stats.docs_paused) {
-            snprintf(statline, sizeof statline, _("%s files · %s docs · document scan paused on low battery"),
-                     fnum, dnum);
-        } else if (st->stats.indexing) {
-            snprintf(statline, sizeof statline, _("%s files · %s docs · indexing..."), fnum, dnum);
-        } else {
-            snprintf(statline, sizeof statline, _("%s files · %s docs indexed"), fnum, dnum);
-        }
-        char sfit[192];
-        ui_fit(sfit, sizeof sfit, statline, iw - 2, 0);
-        screen_text(ix + 1, footer_top, sfit, DIM, SURFACE);
+        else
+            snprintf(status_line, sizeof status_line,
+                     st->stats.docs_paused ? _("%s files · %s docs · document scan paused on low battery") :
+                     st->stats.indexing    ? _("%s files · %s docs · indexing...")
+                                           : _("%s files · %s docs indexed"), fnum, dnum);
     } else {
-        char sline[160];
-        if (st->daemon_down) {
-            snprintf(sline, sizeof sline, P_("%zu program available", "%zu programs available",
-                                             st->napp_entries), st->napp_entries);
-        } else {
-            snprintf(sline, sizeof sline, P_("%zu program · search service connected",
-                                             "%zu programs · search service connected",
-                                             st->napp_entries), st->napp_entries);
-        }
-        char sfit[160];
-        ui_fit(sfit, sizeof sfit, sline, iw - 2, 0);
-        screen_text(ix + 1, footer_top, sfit, DIM, SURFACE);
+        snprintf(status_line, sizeof status_line,
+                 st->daemon_down ? P_("%zu program available", "%zu programs available", st->napp_entries)
+                                 : P_("%zu program · search service connected",
+                                      "%zu programs · search service connected", st->napp_entries),
+                 st->napp_entries);
     }
+    ui_fit(sfit, sizeof sfit, status_line, iw - 2, 0);
+    screen_text(ix + 1, footer_top, sfit, status_fg, SURFACE);
 
     /* Footer row 2: key hints. */
     screen_fill(ix, footer_top + 1, iw, 1, BG);
-    char hfit[256];
     /* TRANSLATORS: key names (Enter, Ctrl+O, Tab, F1, Esc); keep them. */
-    ui_fit(hfit, sizeof hfit,
-           _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"),
-           iw - 2, 0);
-    screen_text(ix + 1, footer_top + 1, hfit, DIM, BG);
+    ui_fit(sfit, sizeof sfit, _("Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"), iw - 2, 0);
+    screen_text(ix + 1, footer_top + 1, sfit, DIM, BG);
 
-    /* Optional IME composition bar at the bottom on direct framebuffer. */
     if (ime_rows > 0) {
         int iy = rows - ime_rows;
         uint32_t ibg = theme_rgb(THEME_PANEL, 0x182848);
         screen_fill(0, iy, cols, ime_rows, ibg);
         screen_text(1, iy, ime_r1, FG, ibg);
-        if (ime_rows == 2) {
-            screen_text(1, iy + 1, ime_r2, ACCENT_TEXT, ibg);
-        }
+        if (ime_rows == 2) screen_text(1, iy + 1, ime_r2, ACCENT_TEXT, ibg);
     }
-
     st->dirty = 0;
 }
 
@@ -1674,25 +1389,10 @@ static void handle_key(struct search_state *st, int key, int mods)
 
 /* --- Lifecycle --- */
 
-static void resolve_user_home(char *out, size_t size)
-{
-    out[0] = '\0';
-    struct passwd *pw = getpwuid(geteuid() == 0 ? (uid_t)1000 : geteuid());
-    if (pw && pw->pw_dir && pw->pw_dir[0] == '/') {
-        snprintf(out, size, "%s", pw->pw_dir);
-        return;
-    }
-    const char *env = getenv("HOME");
-    if (env && env[0] == '/') {
-        snprintf(out, size, "%s", env);
-    }
-}
-
 static int request_line(const char *line, size_t len, void *arg)
 {
     struct search_state *st = arg;
-    if (len == 5 && !memcmp(line, "close", len)) return st->quit = 1;
-    return 0;
+    return len == 5 && !memcmp(line, "close", len) ? (st->quit = 1) : 0;
 }
 
 static void search_state_init(struct search_state *st, const char *containers_dir)
@@ -1705,29 +1405,15 @@ static void search_state_init(struct search_state *st, const char *containers_di
     st->requests = (struct base_lines){ .buf = st->request_buf, .cap = sizeof st->request_buf,
                                        .flags = BASE_LINES_LF | BASE_LINES_DROP,
                                        .line = request_line, .arg = st };
-    st->sock_fd = -1;
-    st->req_fd = -1;
+    st->sock_fd = st->req_fd = -1;
     st->tab = TAB_ALL;
-    st->cursor_on = 1;
+    st->cursor_on = st->dirty = 1;
     st->blink_ms = base_monotonic_ms();
-    st->dirty = 1;
-    resolve_user_home(st->home_dir, sizeof st->home_dir);
+    struct passwd *pw = getpwuid(geteuid() == 0 ? (uid_t)1000 : geteuid());
+    const char *home = pw && pw->pw_dir && pw->pw_dir[0] == '/' ? pw->pw_dir : getenv("HOME");
+    if (home && home[0] == '/') base_copy_z(st->home_dir, sizeof st->home_dir, home);
     load_app_catalog(st, containers_dir);
     rebuild_view(st);
-}
-
-static void req_open(struct search_state *st)
-{
-    const char *env = getenv("LOCACHY_REQUEST_FD");
-    if (!env || !env[0]) return;
-    char *end = NULL;
-    long fd = strtol(env, &end, 10);
-    if (!end || *end != '\0' || fd < 3 || fd > 1023) return;
-    int fl = fcntl((int)fd, F_GETFL);
-    if (fl < 0) return;
-    (void)fcntl((int)fd, F_SETFL, fl | O_NONBLOCK);
-    (void)fcntl((int)fd, F_SETFD, FD_CLOEXEC);
-    st->req_fd = (int)fd;
 }
 
 static void req_read_in(struct search_state *st)
@@ -1736,10 +1422,7 @@ static void req_read_in(struct search_state *st)
     char buf[128];
     for (;;) {
         ssize_t n = read(st->req_fd, buf, sizeof buf);
-        if (n > 0) {
-            if (base_lines_feed(&st->requests, buf, (size_t)n) == 0) continue;
-            return;
-        }
+        if (n > 0) { if (base_lines_feed(&st->requests, buf, (size_t)n) == 0) continue; return; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         close(st->req_fd);
@@ -1751,18 +1434,11 @@ static void req_read_in(struct search_state *st)
 static void search_state_free(struct search_state *st)
 {
     sock_close(st);
-    if (st->req_fd >= 0) {
-        close(st->req_fd);
-        st->req_fd = -1;
-    }
+    if (st->req_fd >= 0) { close(st->req_fd); st->req_fd = -1; }
     free(st->daemon_hits);
-    st->daemon_hits = NULL;
-    st->daemon_count = 0;
-    st->daemon_cap = 0;
     free(st->view);
-    st->view = NULL;
-    st->view_count = 0;
-    st->view_cap = 0;
+    st->daemon_hits = st->view = NULL;
+    st->daemon_count = st->daemon_cap = st->view_count = st->view_cap = 0;
 }
 
 static int search_tick(struct ui_app *app, void *arg)
@@ -1827,7 +1503,17 @@ int main(int argc, char **argv)
 
     static struct search_state st;
     search_state_init(&st, NULL);
-    req_open(&st);
+    const char *req_env = getenv("LOCACHY_REQUEST_FD");
+    if (req_env && req_env[0]) {
+        char *end = NULL;
+        long fd = strtol(req_env, &end, 10);
+        int fl = end && !*end && fd >= 3 && fd <= 1023 ? fcntl((int)fd, F_GETFL) : -1;
+        if (fl >= 0) {
+            (void)fcntl((int)fd, F_SETFL, fl | O_NONBLOCK);
+            (void)fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+            st.req_fd = (int)fd;
+        }
+    }
 
     /* Probe daemon availability and index status non-blockingly at startup. */
     if (sock_connect_nb(&st) == 0 && argc <= 1) {

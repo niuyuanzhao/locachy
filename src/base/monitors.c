@@ -14,8 +14,8 @@
 int monitor_internal(const char *name)
 {
     char named[32];
-    if (rc_get("internal_screen", named, sizeof named) && named[0]) return strcmp(name, named) == 0;
-    return strncmp(name, "eDP", 3) == 0 || strncmp(name, "LVDS", 4) == 0 || strncmp(name, "DSI", 3) == 0;
+    if (rc_get("internal_screen", named, sizeof named) && named[0]) return !strcmp(name, named);
+    return !strncmp(name, "eDP", 3) || !strncmp(name, "LVDS", 4) || !strncmp(name, "DSI", 3);
 }
 
 static int monitor_conf_parse(const char *value, struct monitor_conf *out)
@@ -54,8 +54,9 @@ static int monitor_conf_format(char *out, size_t size, const struct monitor_conf
 {
     char mode[64] = "preferred", position[48] = "";
     if (c->width > 0 && c->height > 0) {
-        snprintf(mode, sizeof mode, "%dx%d", c->width, c->height);
-        if (c->refresh_mhz > 0) snprintf(mode + strlen(mode), sizeof mode - strlen(mode), "@%d", c->refresh_mhz);
+        int m = snprintf(mode, sizeof mode, "%dx%d", c->width, c->height);
+        if (c->refresh_mhz > 0 && m > 0 && (size_t)m < sizeof mode)
+            snprintf(mode + m, sizeof mode - (size_t)m, "@%d", c->refresh_mhz);
     }
     if (c->has_position) snprintf(position, sizeof position, ",%d,%d", c->x, c->y);
     int n = snprintf(out, size, "%s,%s,%g%s", c->place, mode, c->scale > 0 ? c->scale : 1, position);
@@ -163,8 +164,8 @@ enum profile_line_kind { PROFILE_MEMBER, PROFILE_START, PROFILE_END };
 
 static enum profile_line_kind profile_line(const char *line, size_t len)
 {
-    if (len >= 8 && !memcmp(line, "profile=", 8)) return PROFILE_START;
-    return len == 3 && !memcmp(line, "end", 3) ? PROFILE_END : PROFILE_MEMBER;
+    return len >= 8 && !memcmp(line, "profile=", 8) ? PROFILE_START :
+           len == 3 && !memcmp(line, "end", 3) ? PROFILE_END : PROFILE_MEMBER;
 }
 
 int monitor_profiles_select(const struct monitor_identity *ids, int n)
@@ -176,8 +177,8 @@ int monitor_profiles_select(const struct monitor_identity *ids, int n)
     FILE *f = fopen(MONITOR_PROFILES_CONF, "r");
     char line[512]; int inside = 0, found[MONITOR_PROFILE_MAX] = {0};
     while (f && fgets(line, sizeof line, f)) {
-        size_t len = strlen(line);
-        while (len && (line[len - 1] == '\r' || line[len - 1] == '\n')) line[--len] = '\0';
+        size_t len = strcspn(line, "\r\n");
+        line[len] = '\0';
         enum profile_line_kind kind = profile_line(line, len);
         if (kind == PROFILE_START) { inside = !strcmp(line + 8, wanted); memset(found, 0, sizeof found); }
         else if (kind == PROFILE_END) {
@@ -216,8 +217,7 @@ int monitor_profiles_connected(struct monitor_identity *ids, int max)
 int monitor_profiles_select_sysfs(void)
 {
     struct monitor_identity ids[MONITOR_PROFILE_MAX];
-    int n = monitor_profiles_connected(ids, MONITOR_PROFILE_MAX);
-    return monitor_profiles_select(ids, n);
+    return monitor_profiles_select(ids, monitor_profiles_connected(ids, MONITOR_PROFILE_MAX));
 }
 
 int monitor_conf(const char *name, struct monitor_conf *out)
@@ -241,25 +241,18 @@ static int profile_save_transform(const char *original, size_t length, int exist
                                   char **replacement, size_t *replacement_length, void *arg)
 {
     const struct profile_save_arg *sa = arg;
-    if (length > 256 * 1024) {
-        errno = EFBIG;
-        return -1;
-    }
+    if (length > 256 * 1024) { errno = EFBIG; return -1; }
     size_t key_len = strlen(sa->key);
     struct conf_buf out = { 0 };
     int skip = 0;
-    size_t at = 0;
-    while (at < length) {
+    for (size_t at = 0; at < length;) {
         size_t end = at;
         while (end < length && original[end] != '\n') end++;
-        size_t line_end = end < length ? end + 1 : end;
-        size_t trimmed = end;
+        size_t line_end = end < length ? end + 1 : end, trimmed = end;
         while (trimmed > at && (original[trimmed - 1] == '\r' || original[trimmed - 1] == '\n')) trimmed--;
         size_t tlen = trimmed - at;
         enum profile_line_kind kind = profile_line(original + at, tlen);
-        if (kind == PROFILE_START) {
-            skip = (tlen - 8 == key_len && memcmp(original + at + 8, sa->key, key_len) == 0);
-        }
+        if (kind == PROFILE_START) skip = tlen - 8 == key_len && !memcmp(original + at + 8, sa->key, key_len);
         if (!skip && conf_buf_add(&out, original + at, line_end - at) < 0) goto fail;
         if (kind == PROFILE_END) skip = 0;
         at = line_end;
@@ -268,24 +261,19 @@ static int profile_save_transform(const char *original, size_t length, int exist
     char rec[512];
     int rlen = snprintf(rec, sizeof rec, "profile=%s\n", sa->key);
     if (rlen < 0 || (size_t)rlen >= sizeof rec || conf_buf_add(&out, rec, (size_t)rlen) < 0) {
-        errno = EINVAL;
-        goto fail;
+        errno = EINVAL; goto fail;
     }
     for (int i = 0; i < sa->n; i++) {
         char id[144], value[192];
         identity_key(sa->ids, sa->n, i, id, sizeof id);
-        if (!monitor_conf_format(value, sizeof value, &sa->entries[i].conf)) {
-            errno = EINVAL;
-            goto fail;
-        }
-        rlen = snprintf(rec, sizeof rec, "%s\t%s\t%s\n", id, sa->ids[i].connector, value);
-        if (rlen < 0 || (size_t)rlen >= sizeof rec || conf_buf_add(&out, rec, (size_t)rlen) < 0) {
-            errno = EINVAL;
-            goto fail;
+        if (!monitor_conf_format(value, sizeof value, &sa->entries[i].conf) ||
+            (rlen = snprintf(rec, sizeof rec, "%s\t%s\t%s\n", id, sa->ids[i].connector, value)) < 0 ||
+            (size_t)rlen >= sizeof rec || conf_buf_add(&out, rec, (size_t)rlen) < 0) {
+            errno = EINVAL; goto fail;
         }
     }
     if (conf_buf_add(&out, "end\n", 4) < 0) goto fail;
-    if (exists && out.len == length && (length == 0 || memcmp(out.data, original, length) == 0)) {
+    if (exists && out.len == length && (!length || !memcmp(out.data, original, length))) {
         free(out.data);
         return 1;
     }
@@ -301,16 +289,10 @@ int monitor_profiles_save(const struct monitor_profile_entry *entries, int n)
 {
     struct monitor_identity ids[MONITOR_PROFILE_MAX];
     char key[40];
-    if (n < 1 || n > MONITOR_PROFILE_MAX) {
-        errno = EINVAL;
-        return -1;
-    }
+    if (n < 1 || n > MONITOR_PROFILE_MAX) { errno = EINVAL; return -1; }
     for (int i = 0; i < n; i++) ids[i] = entries[i].identity;
-    if (!topology_key(ids, n, key, sizeof key)) {
-        errno = EINVAL;
-        return -1;
-    }
-    struct profile_save_arg arg = { .entries = entries, .ids = ids, .n = n, .key = key };
+    if (!topology_key(ids, n, key, sizeof key)) { errno = EINVAL; return -1; }
+    struct profile_save_arg arg = { entries, ids, n, key };
     if (conf_transaction(MONITOR_PROFILES_CONF, profile_save_transform, &arg) != 0) return -1;
     monitor_profiles_select(ids, n);
     return 0;

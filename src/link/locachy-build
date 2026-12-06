@@ -75,6 +75,10 @@ for fdpath in /proc/self/fd/*; do
     fi
 done
 
+for _rc_sh in "${0%/*}/locachy_rc.sh" /usr/local/lib/locachy/locachy_rc.sh; do
+    if [ -r "$_rc_sh" ]; then . "$_rc_sh"; break; fi
+done
+
 bdir=/var/lib/locachy/builder
 home=$bdir/home    # the build user's logical home inside a build root
 home_source=$home
@@ -185,18 +189,14 @@ check_keys() {
         fi
     done
 }
-publish_untrusted() {
-    python3 -IB - "${aur_helper%/*}" "$bdir/untrusted-keys" "$1" "${2:-}" <<'PYCODE'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-from locachy_transaction import write_untrusted_keys
-write_untrusted_keys(sys.argv[2], Path(sys.argv[3]).read_text().splitlines(), quiet=bool(sys.argv[4]))
-PYCODE
-}
-keys_stop() {
-    [ "$untrusted" = 0 ] || exit 3
-}
+tx_helper=${0%/*}/locachy_transaction.py
+[ -f "$tx_helper" ] || tx_helper=/usr/local/lib/locachy/locachy_transaction.py
+tx_run() { python3 -IB "$tx_helper" "$@"; }
+# Always use the installed verifier for trusted batch/regression entry points.
+tx_installed() { python3 -IB /usr/local/lib/locachy/locachy_transaction.py "$@"; }
+
+publish_untrusted() { tx_run write-untrusted "$bdir/untrusted-keys" "$1" "${2:-}"; }
+keys_stop() { [ "$untrusted" = 0 ] || exit 3; }
 # Source check on the installer can run the checked-out tool before installation.
 aur_helper=${0%/*}/locachy_aur.py
 [ -f "$aur_helper" ] || aur_helper=/usr/local/lib/locachy/locachy_aur.py
@@ -206,21 +206,11 @@ aur_keys() {
     "${aur_runner[@]}" python3 -I "$helper" keys "$@"
 }
 aur_patched() { python3 -I "$aur_helper" patched "$patches" "$@"; }
-
-build_plan_values() { # PLAN FIELD... (blank line separates the fields)
-    python3 -IB - "${aur_helper%/*}" "$@" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-from locachy_transaction import build_inputs
-inputs = build_inputs(sys.argv[2])
-for key in sys.argv[3:]:
-    values = inputs[key]
-    if values is None:
-        raise ValueError(f'missing build input: {key}')
-    for value in ([values] if isinstance(values, str) else values):
-        print(value)
-    print()
-PY
+build_plan_values() { tx_run build-inputs "$@"; }
+reset_pikaur_home() {
+    rm -rf "$home/.cache/pikaur/pkg" "$home/patched"
+    mkdir -p "$home/.local/share/pikaur/aur_repos" "$home/.cache/pikaur" "$home/patched"
+    find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
 }
 
 build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
@@ -350,53 +340,26 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # were sealed before this AUR build. Installing them here lets the AUR
         # package link the exact new libraries and avoids rebuilding a planned
         # AUR dependency twice.
-        candidate_list=$(python3 -IB - "${aur_helper%/*}" "$prepare/plan.json" "$name" \
-            "${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}" <<'PY'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-from locachy_transaction import file_hash, read_build_evidence, read_json
-
-plan_path, current, base_path = sys.argv[2:]
-root = Path(plan_path).parent
-plan = read_json(plan_path)
-base = file_hash(base_path)
-candidates = {}
-for name in sorted(plan.get('recipes', {})) + sorted(plan.get('aur', {})):
-    optional = name in plan.get('aur', {})
-    if name == current or (optional and not (root / 'prepared' / name / 'build.json').exists()):
-        continue  # AUR peers may not have been built yet.
-    info = read_build_evidence(root, name, plan, rebound=str(root) == '/run/locachy-update')
-    if info.get('target_base_sha256') != base:
-        if optional:
-            print(f'{name}: not using earlier AUR output from a different repository base', file=sys.stderr)
-            continue
-        raise RuntimeError(f'{name}: candidate was not built on the pinned repository base')
-    for item in [*info.get('extra_artifacts', []), info]:
-        candidates[item['artifact']] = None
-for path in candidates:
-    print(path)
-PY
-        ) || die "cannot read sealed dependencies for $name"
+        candidate_list=$(tx_run sealed-deps "$prepare/plan.json" "$name" \
+            "${LOCACHY_BUILD_BASE_MANIFEST:-$handover/target-base-packages.txt}") ||
+            die "cannot read sealed dependencies for $name"
         candidates=()
         [ -z "$candidate_list" ] || mapfile -t candidates <<<"$candidate_list"
         if [ "${#candidates[@]}" -gt 0 ]; then
             pacman -U --noscriptlet --noconfirm --ask 4 --assume-installed initramfs --asdeps "${candidates[@]}"
         fi
         # pikaur makes some of the build user's home as root: the user's again.
-        rm -rf "$home/.cache/pikaur/pkg" "$home/patched"
-        mkdir -p "$home/.local/share/pikaur/aur_repos" "$home/.cache/pikaur" "$home/patched"
-        find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
+        reset_pikaur_home
         aur_makepkg_args=()
         if [ -n "$build_jobs" ]; then
             config=/run/locachy-makepkg.conf
-            printf '%s\n' 'source_makepkg_config /etc/makepkg.conf' >"$config"
             {
+                printf '%s\n' 'source_makepkg_config /etc/makepkg.conf'
                 printf 'export MAKEFLAGS=%q\n' "-j$build_jobs"
                 printf 'export CMAKE_BUILD_PARALLEL_LEVEL=%q\n' "$build_jobs"
                 printf 'export MESON_NUM_PROCESSES=%q\n' "$build_jobs"
                 printf 'export CARGO_BUILD_JOBS=%q\n' "$build_jobs"
-            } >>"$config"
+            } >"$config"
             aur_makepkg_args=(--makepkg-config "$config")
             echo "== locachy-build: $name: prepared AUR build with $build_jobs job slot(s)"
         fi
@@ -410,24 +373,7 @@ PY
         while read -r dname dbase; do
             [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched "$dname" "$dbase" 1 --rebuild "${aur_makepkg_args[@]}"
         done <<<"$deps"
-        pinned_patch=$(python3 -IB - "$prepare/plan.json" "$name" "$patches/$name.sed" "${aur_helper%/*}" <<'PYCODE'
-from pathlib import Path
-import sys
-
-plan, name, path, helper_dir = sys.argv[1:]
-sys.path.insert(0, helper_dir)
-from locachy_transaction import build_inputs, file_hash, TransactionError
-
-entry = build_inputs(plan, name=name)
-patch = Path(path)
-if entry.get("patch_path"):
-    if patch.is_symlink() or not patch.is_file() or file_hash(patch) != entry.get("patch_sha256"):
-        raise TransactionError(f"{name}: pinned AUR patch disappeared or changed; check again")
-    print(patch)
-elif patch.exists() or patch.is_symlink():
-    raise TransactionError(f"{name}: unpinned AUR patch appeared after Check; check again")
-PYCODE
-        )
+        pinned_patch=$(tx_run verify-aur-patch "$prepare/plan.json" "$name" "$patches/$name.sed")
         asked=$(aur_patched asked "$name") || die "the AUR did not answer for: $name"
         if [ -n "$pinned_patch" ] && [ -z "$asked" ]; then
             die "$name: pinned AUR patch was not selected; check again"
@@ -548,17 +494,7 @@ PYCODE
     fi
     if [ -n "$tool" ]; then
         # pikaur makes some of the build user's home as root: the user's again.
-        rm -rf "$home/.cache/pikaur/pkg" "$home/patched"
-        mkdir -p "$home/.local/share/pikaur/aur_repos" "$home/.cache/pikaur" "$home/patched"
-        find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
-        # AUR packages LOCachy changes: aur-patches/NAME.sed, a sed script for
-        # the AUR's PKGBUILD (a line or two: the Arch Wiki's Patching
-        # packages). Each, asked for or needed through others (the AUR's RPC
-        # lists their dependencies), is the AUR's recipe of the moment
-        # (pikaur -G) with its script applied, built by pikaur (-P) and put
-        # in this root, so that pikaur then builds the rest against it. A
-        # script that no longer changes the recipe stops the build: the AUR
-        # changed what it was written for, and it needs a look.
+        reset_pikaur_home
         keys=$(aur_keys "$@") || die "the AUR did not answer for: $*"
         check_keys <<<"$keys"
         keys_stop
@@ -570,13 +506,9 @@ PYCODE
                 *) rest+=("$name") ;;
             esac
         done
-        while read -r name base; do
-            [ -z "$name" ] || build_patched "$name" "$base" 1
-        done <<<"$asked"
+        while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$asked"
         deps=$(aur_patched deps "$@") || die "the AUR did not answer for the dependencies of: $*"
-        while read -r name base; do
-            [ -z "$name" ] || build_patched "$name" "$base" 1
-        done <<<"$deps"
+        while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$deps"
         if [ "${#rest[@]}" -gt 0 ]; then
             "$tool" -Sw --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
                 ${LOCACHY_BUILD_REBUILD:+--rebuild} "${rest[@]}"
@@ -585,15 +517,7 @@ PYCODE
         exit 0
     fi
     # The newest file of package $1, built before or now.
-    built() {
-        python3 -I - "$1" "$handover" "$out" <<'PYCODE'
-import sys
-from locachy_transaction import package_outputs
-name, *dirs = sys.argv[1:]
-for path, info in package_outputs(dirs, newest=True, strict=False, names=[name]).values():
-    print(path)
-PYCODE
-    }
+    built() { tx_run newest-built "$1" "$handover" "$out"; }
     build_one() {
         local pkg=$1 d f deps info repo_deps=() aur_deps=() src="$home/bootstrap/$1"
         echo "== locachy-build: $pkg ($(date +%T))"
@@ -689,20 +613,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         done
     fi
     mount --bind "$run/tmp" "$root/tmp"
-    mount -t tmpfs dev "$root/dev" -o mode=0755,nosuid,nodev
-    for d in null zero full random urandom tty; do
-        [ -e "/dev/$d" ] || continue
-        touch "$root/dev/$d"
-        mount --bind "/dev/$d" "$root/dev/$d"
-    done
-    mkdir -p "$root/dev/pts" "$root/dev/shm"
-    mount -t devpts devpts "$root/dev/pts" -o mode=0620,gid=5,ptmxmode=0666
-    mount -t tmpfs shm "$root/dev/shm" -o mode=1777,nosuid,nodev
-    ln -sf pts/ptmx "$root/dev/ptmx"
-    ln -sf /proc/self/fd "$root/dev/fd"
-    ln -sf /proc/self/fd/0 "$root/dev/stdin"
-    ln -sf /proc/self/fd/1 "$root/dev/stdout"
-    ln -sf /proc/self/fd/2 "$root/dev/stderr"
+    locachy_mount_dev --full "$root"
     # The host's own state out of sight; then the build user's home, the
     # hand-over, and root's cache read-only.
     mount -t tmpfs -o mode=0755,nosuid,nodev,size=1m hidden "$root/var/lib/locachy"
@@ -759,113 +670,15 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         chroot "$root" "${env[@]}" /usr/local/bin/locachy-build "$@"
     if [ -n "$prepare" ]; then
         install -d -m 0700 -o root -g root "$run/sealed"
-        if [ "${1:-}" = --local ]; then
-            # The split recipe may also build a library. Seal only the exact
-            # requested output, never a sibling that could replace distro code.
-            artifact=$(python3 -I - "$run" "$2" <<'PYCODE'
-from pathlib import Path
-from shutil import copyfile
-import sys
-from locachy_transaction import package_outputs, TransactionError
-run, name = Path(sys.argv[1]), sys.argv[2]
-output = package_outputs([run / "out"], names=[name]).get(name)
-if not output:
-    raise TransactionError(f"prepared build did not produce {name}")
-path = run / "sealed" / output[0].name
-copyfile(output[0], path)
-path.chmod(0o600)
-print(path)
-PYCODE
-            )
-            bsdtar -xOf "$artifact" .BUILDINFO >"$run/sealed/BUILDINFO"
-        elif [ "${1:-}" = --aur ]; then
-            # Seal the requested AUR package and the built AUR packages it needs
-            # at run time (its depend closure within this build). Build-only
-            # makedepends and -debug packages stay out of the host repository.
-            python3 -B - "$run/out" "$run/sealed" "$2" <<'PY'
-import os, re, shutil, sys
-from locachy_transaction import package_outputs
-out, sealed, requested = sys.argv[1:]
-built = package_outputs([out])
-if requested not in built:
-    sys.exit(f'locachy-build: prepared AUR build did not produce {requested}')
-def provider_names(entry):
-    names = {entry[1]['name']}
-    for prov in entry[1].get('provides', []):
-        names.add(re.split(r'[<>=]', prov, maxsplit=1)[0])
-    return names
-selected, todo = {}, [requested]
-while todo:
-    name = todo.pop()
-    if name in selected:
-        continue
-    selected[name] = built[name]
-    for dep in selected[name][1].get('depend', []):
-        dep_name = re.split(r'[<>=:]', dep, maxsplit=1)[0]
-        for candidate, entry in built.items():
-            if candidate not in selected and dep_name in provider_names(entry):
-                todo.append(candidate)
-for name, (path, _) in sorted(selected.items()):
-    target = os.path.join(sealed, os.path.basename(path))
-    shutil.copyfile(path, target)
-    os.chmod(target, 0o600)
-with open(os.path.join(sealed, 'requested.txt'), 'w') as f:
-    f.write(os.path.basename(selected[requested][0]) + '\n')
-PY
-            artifact=$run/sealed/$(cat "$run/sealed/requested.txt")
+        if [ "${1:-}" = --local ] || [ "${1:-}" = --aur ]; then
+            artifact=$(tx_run seal-staging "$run" "${1#--}" "$2")
             bsdtar -xOf "$artifact" .BUILDINFO >"$run/sealed/BUILDINFO"
         else
             # All unprivileged builds have ended. Copy their sealed exact
             # outputs, checking bytes and the common repository base first.
-            python3 -IB - "${aur_helper%/*}" "$prepare" "$run" "$base_manifest" <<'PY'
-import json, pathlib, shutil, sys
-sys.path.insert(0, sys.argv[1])
-from locachy_transaction import file_hash, read_build_evidence, read_json
-plan, run, manifest = map(pathlib.Path, sys.argv[2:])
-data = read_json(plan / 'plan.json')
-base = file_hash(manifest)
-builds = {}
-sealed_by_name = {}
-order = []
-
-def seal_file(pkg_name, artifact, digest, directory):
-    if artifact.is_symlink() or not artifact.is_file() or artifact.parent.resolve() != directory.resolve():
-        raise RuntimeError(pkg_name + ': artifact outside prepared directory')
-    if pkg_name in sealed_by_name:
-        if sealed_by_name[pkg_name][0] != digest:
-            raise RuntimeError(pkg_name + ': conflicting sealed artifact hashes')
-        return
-    target = run / 'sealed' / artifact.name
-    if target.exists():
-        raise RuntimeError('duplicate prepared artifact filename: ' + artifact.name)
-    shutil.copyfile(artifact, target)
-    target.chmod(0o600)
-    sealed_by_name[pkg_name] = (digest, artifact.name)
-    order.append(artifact.name)
-
-for name in sorted(data.get('recipes', {})) + sorted(data.get('aur', {})):
-    item = read_build_evidence(plan, name, data)
-    if item.get('target_base_sha256') != base:
-        raise RuntimeError(name + ': build differs from the common target')
-    seal_file(name, pathlib.Path(item['artifact']), item['sha256'], plan / 'prepared' / name)
-    builds[name] = item
-
-for name in sorted(data.get('aur', {})):
-    directory = plan / 'prepared' / name
-    item = builds[name]
-    for extra in item.get('extra_artifacts', []):
-        ename = extra['name']
-        if ename in builds:
-            continue
-        seal_file(ename, pathlib.Path(extra['artifact']), extra['sha256'], directory)
-
-(run / 'sealed/builds.json').write_text(json.dumps(builds, sort_keys=True))
-(run / 'sealed/artifacts.list').write_text(''.join('/run/locachy-sealed/' + fname + '\n' for fname in order))
-PY
+            tx_run stage-validation "$prepare" "$run" "$base_manifest"
             mkdir -p "$root/run/locachy-sealed"
             mount --bind -o ro "$run/sealed" "$root/run/locachy-sealed"
-            # Install all candidate outputs together; no scripts or hooks run
-            # before their independent contracts have passed in this same root.
             for hooks in usr/share/libalpm/hooks etc/pacman.d/hooks; do
                 mkdir -p "$root/$hooks"
                 mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
@@ -888,13 +701,9 @@ PY
             [ "$test_source" = "$prepare/test-source" ] || die "update plan has no pinned test-source directory"
             gate=$test_source/link/local-package-gate
             [ -f "$gate" ] || die "no trusted test gate"
-            gate_mode=()
-            gate_label='update smoke'
-            gate_timeout=30
+            gate_mode=() gate_label='update smoke' gate_timeout=30
             if [ "${2:-}" = --regression ]; then
-                gate_mode=(--regression)
-                gate_label='developer regression'
-                gate_timeout=600
+                gate_mode=(--regression) gate_label='developer regression' gate_timeout=600
             fi
             for name in "${names[@]}"; do
                 [ -n "$name" ] || continue
@@ -911,30 +720,8 @@ PY
                 fi
             done
             if [ "${#aur_names[@]}" -gt 0 ]; then
-                # Every dependency recorded across the target database (other
-                # than initramfs) must still be satisfied after co-installing the
-                # AUR outputs, and required ELFs must resolve their shared
-                # libraries inside this target root. Using pacman -T over
-                # local/*/desc checks full dependency and soname closure without
-                # choking on non-package marker files such as CACHY_UPDATE_NOTICE.
-                python3 -IB - "$root" "$test_source/link" <<'PY' || die "co-installed target packages have unsatisfied dependencies"
-import glob, os, re, subprocess, sys
-root, helper_dir = sys.argv[1:]
-sys.path.insert(0, helper_dir)
-from locachy_stack import parse_desc_file
-
-deps = {dep for desc in glob.glob(os.path.join(root, 'var/lib/pacman/local/*/desc'))
-        for line in parse_desc_file(desc).get('DEPENDS', ())
-        if (dep := line.strip()) and re.split(r'[<>=]', dep, maxsplit=1)[0] != 'initramfs'}
-if deps:
-    p = subprocess.run(['chroot', root, 'pacman', '-T', *sorted(deps)], capture_output=True, text=True)
-    if p.returncode != 0:
-        sys.stderr.write((p.stdout or '') + (p.stderr or ''))
-        sys.exit(p.returncode or 1)
-PY
-                # Refresh ld.so.cache inside the disposable target root (hooks
-                # were suppressed during pacman -Su/-U) so libraries configured
-                # via /etc/ld.so.conf.d resolve accurately during ELF checks.
+                python3 -IB "$tx_helper" check-coinstall-deps "$root" ||
+                    die "co-installed target packages have unsatisfied dependencies"
                 chroot "$root" ldconfig -X >/dev/null ||
                     die "cannot refresh the ld.so cache of the target root"
                 for name in "${aur_names[@]}"; do
@@ -942,334 +729,13 @@ PY
                     mkdir -p "$run/gate/$name"
                     chroot "$root" pacman -Qi "$name" >"$run/gate/$name/runner.log" 2>&1 ||
                         die "$name: prepared AUR package is not installed in target root"
-                    if ! python3 -IB - "$root" "$name" "$run/sealed/builds.json" "$test_source/link" >>"$run/gate/$name/runner.log" 2>&1 <<'PY'
-import json, os, re, struct, subprocess, sys
-
-root, pkg, builds_path, helper_dir = sys.argv[1:]
-sys.path.insert(0, helper_dir)
-from locachy_stack import parse_desc_file
-
-root_real = os.path.realpath(root)
-host_root = os.environ.get('LOCACHY_ELF_CHECK_HOST_ROOT', '/')
-host_root_real = os.path.realpath(host_root)
-english = dict(os.environ, LC_ALL='C')
-pkg_names = [pkg]
-if os.path.isfile(builds_path):
-    with open(builds_path, encoding='utf-8') as f:
-        for extra in json.load(f).get(pkg, {}).get('extra_artifacts', []):
-            ename = extra.get('name')
-            if ename and ename not in pkg_names:
-                pkg_names.append(ename)
-
-host_arch = os.uname().machine
-
-def in_root(base_real, path):
-    return os.path.commonpath([base_real, os.path.realpath(path)]) == base_real
-
-
-def elf_info(host_path):
-    """Return (ei_class, e_machine, e_type, has_interp) for ET_EXEC/ET_DYN files."""
-    base = os.path.basename(host_path)
-    if base.endswith('.ko') or '.ko.' in base or os.path.islink(host_path) or not os.path.isfile(host_path):
-        return None
-    with open(host_path, 'rb') as f:
-        hdr = f.read(64)
-        if hdr[:4] != b'\x7fELF':
-            return None
-        ei_class, ei_data = hdr[4:6]
-        endian = {1: '<', 2: '>'}.get(ei_data)
-        if endian is None:
-            raise ValueError(f'unknown ELF byte order {ei_data}')
-        e_type, e_machine = struct.unpack_from(endian + 'HH', hdr, 16)
-        if e_type not in (2, 3):  # ET_EXEC, ET_DYN
-            return None
-        if ei_class == 1:
-            phoff, shoff = struct.unpack_from(endian + 'II', hdr, 28)
-            phsize, phnum = struct.unpack_from(endian + 'HH', hdr, 42)
-            entry_size, sh_info = 32, 28
-        elif ei_class == 2:
-            phoff, shoff = struct.unpack_from(endian + 'QQ', hdr, 32)
-            phsize, phnum = struct.unpack_from(endian + 'HH', hdr, 54)
-            entry_size, sh_info = 56, 44
-        else:
-            raise ValueError(f'unknown ELF class {ei_class}')
-        if phnum == 0xffff:  # PN_XNUM: the count is in section header zero.
-            f.seek(shoff + sh_info)
-            phnum, = struct.unpack(endian + 'I', f.read(4))
-        if phnum and (not phoff or phsize != entry_size or
-                      phoff + phsize * phnum > os.fstat(f.fileno()).st_size):
-            raise ValueError('invalid ELF program header table')
-        for i in range(phnum):
-            f.seek(phoff + i * phsize)
-            if struct.unpack(endian + 'I', f.read(4))[0] == 3:  # PT_INTERP
-                return ei_class, e_machine, e_type, True
-    return ei_class, e_machine, e_type, False
-
-def root_cmd(base_root, *args):
-    return list(args) if os.path.realpath(base_root) == '/' else ['chroot', base_root, *args]
-
-
-def resolve_cmd(base_root, ei_class, e_machine, guest_path):
-    loaders = {
-        'x86_64': {(2, 62): 'ld-linux-x86-64.so.2', (1, 3): 'ld-linux.so.2'},
-        'aarch64': {(2, 183): 'ld-linux-aarch64.so.1'},
-    }
-    if host_arch in loaders:
-        loader = loaders[host_arch].get((ei_class, e_machine))
-        if loader is None:
-            return None
-        loader = '/usr/lib/' + loader
-        if os.path.exists(os.path.join(base_root, loader.lstrip('/'))):
-            return root_cmd(base_root, loader, '--list', guest_path)
-        if ei_class == 1:
-            return None
-    return root_cmd(base_root, 'ldd', guest_path)
-
-
-trace_entry = re.compile(r'(?:\S+\s+=>\s+)?(?:/[^:]*|\S+)\s+\(0x[0-9a-fA-F]+\)')
-resolved_entry = re.compile(r'(\S+)\s+=>\s+/[^:]*\s+\(0x[0-9a-fA-F]+\)')
-missing_entry = re.compile(r'(\S+)\s+=>\s+not found')
-missing_error = re.compile(r'.*error while loading shared libraries: ([^:\s]+): '
-                           r'cannot open shared object file: No such file or directory')
-
-
-def parse_loader_output(result):
-    details, missing_names, resolved = [], set(), set()
-    only_missing = True
-    for line in (result.stdout + '\n' + result.stderr).splitlines():
-        line = line.strip()
-        if not line or line.startswith('ldd: warning: you do not have execution permission for '):
-            continue
-        if trace_entry.fullmatch(line):
-            if match := resolved_entry.fullmatch(line):
-                resolved.add(match[1])
-            continue
-        details.append(line)
-        match = missing_entry.fullmatch(line) or missing_error.fullmatch(line)
-        if match:
-            missing_names.add(match[1])
-        else:
-            only_missing = False
-    return details, missing_names, only_missing and bool(missing_names), resolved
-
-
-def read_dynamic(base_root, guest_path):
-    result = subprocess.run(root_cmd(base_root, 'readelf', '-d', guest_path),
-                            capture_output=True, text=True, env=english)
-    if result.returncode or result.stderr:
-        raise RuntimeError(result.stderr.strip() or f'readelf exited {result.returncode}')
-    needed = set(re.findall(r'Shared library: \[([^\n]+)\]', result.stdout))
-    soname = re.search(r'Library soname: \[([^\n]+)\]', result.stdout)
-    return needed, soname[1] if soname else None
-
-
-def cached_sonames(base_root):
-    result = subprocess.run(root_cmd(base_root, 'ldconfig', '-p'), capture_output=True, text=True, env=english)
-    if result.returncode or result.stderr:
-        raise RuntimeError(f'cannot read linker cache for {base_root}: {result.stderr.strip() or result.returncode}')
-    return set(re.findall(r'^\s*(\S+)\s+\([^\n]*\)\s+=>\s+', result.stdout, re.M))
-
-
-def available_sonames(base_real, path, names, cache):
-    return cache | {name for name in names if name == os.path.basename(name)
-                    if in_root(base_real, sibling := os.path.join(os.path.dirname(path), name))
-                    and os.path.isfile(sibling)}
-
-
-def host_elf_state(guest_path, ei_class, e_machine, host_sonames) -> tuple[set[str], set[str]]:
-    host_live = os.path.join(host_root, guest_path.lstrip('/'))
-    if not in_root(host_root_real, host_live) or elf_info(host_live) != (ei_class, e_machine, 3, False):
-        return set(), set()
-    cmd = resolve_cmd(host_root, ei_class, e_machine, guest_path)
-    if cmd is None:
-        raise RuntimeError('no pre-update loader for this ELF class and machine')
-    result = subprocess.run(cmd, capture_output=True, text=True, env=english)
-    details, missing, only_missing, resolved = parse_loader_output(result)
-    if not only_missing:
-        if result.returncode or details:
-            raise RuntimeError('; '.join(details) or f'loader exited {result.returncode}')
-        return set(), resolved
-    direct, _ = read_dynamic(host_root, guest_path)
-    prev_avail = available_sonames(host_root_real, host_live, direct, host_sonames) | resolved
-    return missing | (direct - prev_avail), resolved
-
-
-soname_entry = re.compile(r'([^\s=<>/]+\.so(?:\.[^\s=<>/]+)?)(?:=([^\s=<>/]+))?')
-
-
-def provided_soname(entry, *, ei_class=None):
-    s = entry.strip()
-    if s.startswith('lib:'):
-        s = s[4:]
-    match = soname_entry.fullmatch(s)
-    if not match:
-        return None
-    base, ver = match.groups()
-    # Legacy ALPM soname versions may include the ELF class as a suffix.
-    if ver and ver.endswith(('-32', '-64')):
-        arch = 1 if ver.endswith('-32') else 2
-        if ei_class is not None and arch != ei_class:
-            return None
-        ver = ver[:-3]
-    return f'{base}.{ver}' if ver else base
-
-
-def matches_soname(name, sonames):
-    return name in sonames or any(name[:m.end()] in sonames for m in re.finditer(r'\.so(?=\.)', name))
-
-
-def optdepend_sonames(optdeps, ei_class):
-    sonames, packages = set(), set()
-    for optdep in optdeps:
-        dep = re.split(r':\s', optdep.strip(), maxsplit=1)[0]
-        if provided_soname(dep):
-            if soname := provided_soname(dep, ei_class=ei_class):
-                sonames.add(soname)
-        elif not dep.startswith('lib:') and (name := re.split(r'[:<>=\s]', dep, maxsplit=1)[0]):
-            packages.add(name)
-    if not packages:
-        return sonames
-    # Keep the raw tokens so another ELF class can reuse the same query.
-    names = tuple(sorted(packages))
-    if names not in opt_provides:
-        result = subprocess.run(['chroot', root, 'pacman', '-Si', '--', *names],
-                                capture_output=True, text=True, env=english)
-        # pacman emits available packages' records even if other names are unknown.
-        errors = [line for line in result.stderr.splitlines() if line.strip() and
-                  not re.fullmatch(r"error: package '[^']+' was not found", line.strip())]
-        if errors or (result.returncode and not result.stderr.strip()):
-            raise RuntimeError('; '.join(errors) or f'pacman -Si exited {result.returncode}')
-        provides = re.findall(r'^Provides[^\S\n]*:[ \t]*(.*(?:\n[ \t]+\S[^\n]*)*)', result.stdout, re.M)
-        opt_provides[names] = ' '.join(provides).split()
-    return sonames | {name for token in opt_provides[names]
-                      if (name := provided_soname(token, ei_class=ei_class))}
-
-
-elfs, failures = [], []
-pkg_needed = set()
-metadata_complete = True
-for target_pkg in pkg_names:
-    listed = subprocess.run(['chroot', root, 'pacman', '-Qlq', target_pkg], capture_output=True, text=True)
-    if listed.returncode != 0:
-        sys.stderr.write(listed.stdout + listed.stderr)
-        sys.exit(listed.returncode)
-    for raw in listed.stdout.splitlines():
-        guest_path = raw.strip()
-        if not guest_path.startswith('/') or guest_path.endswith('/'):
-            continue
-        guest_path = '/' + os.path.normpath(guest_path).lstrip('/')
-        host_path = os.path.join(root, guest_path.lstrip('/'))
-        if not in_root(root_real, host_path):
-            continue
-        try:
-            info = elf_info(host_path)
-        except (OSError, ValueError, struct.error) as exc:
-            metadata_complete = False
-            failures.append((target_pkg, guest_path, [f'cannot inspect ELF header: {exc}']))
-            continue
-        if info is None:
-            continue
-        try:
-            direct, soname = read_dynamic(root, guest_path)
-        except (OSError, RuntimeError) as exc:
-            # Keep the loader fallback, but do not assume any ELF is unreferenced.
-            metadata_complete = False
-            print(f'{target_pkg}: {guest_path}: cannot read ELF dependencies: {exc}', file=sys.stderr)
-            direct, soname = set(), None
-        else:
-            pkg_needed.update(direct)
-            if not direct:
-                continue
-        elfs.append((target_pkg, guest_path, host_path, info, direct, soname))
-
-installed_needed = host_sonames = None  # Read local metadata and linker caches only when needed.
-optdeps, opt_provides = {}, {}
-attempted = skipped_modules = 0
-for target_pkg, guest_path, host_path, info, direct, soname in elfs:
-    ei_class, e_machine, e_type, has_interp = info
-    cmd = resolve_cmd(root, ei_class, e_machine, guest_path)
-    if cmd is None:
-        failures.append((target_pkg, guest_path, ['no dynamic loader in the target for this ELF class and machine']))
-        continue
-    attempted += 1
-    res = subprocess.run(cmd, capture_output=True, text=True, env=english)
-    details, missing_names, only_missing, resolved = parse_loader_output(res)
-    if not details and not res.returncode:
-        continue
-    names = {os.path.basename(guest_path), soname} - {None}
-    if metadata_complete and only_missing and not has_interp and e_type == 3 and names.isdisjoint(pkg_needed):
-        if installed_needed is None:
-            installed_needed, installed_bases = set(), set()
-            local_db = os.path.join(root_real, 'var/lib/pacman/local')
-            for entry in os.scandir(local_db):
-                if not entry.is_dir(follow_symlinks=False):  # Pacman's non-package marker files.
-                    continue
-                desc = os.path.join(entry.path, 'desc')
-                fields = parse_desc_file(desc)
-                if len(fields.get('NAME', ())) != 1 or not fields['NAME'][0]:
-                    raise RuntimeError(f'invalid %NAME% in pacman record {desc}')
-                installed = fields['NAME'][0]
-                if installed in pkg_names:
-                    optdeps[installed] = fields.get('OPTDEPENDS', ())
-                else:
-                    for dep in fields.get('DEPENDS', ()):
-                        base = re.split(r'[<>=]', dep.strip().removeprefix('lib:'), maxsplit=1)[0]
-                        # Protect the on-disk basename as well, without assuming the consumer's ELF class.
-                        installed_bases.add(base)
-                        installed_needed.add(provided_soname(dep) or base)
-        if not names.isdisjoint(installed_bases) or any(matches_soname(name, installed_needed) for name in names):
-            details.append('required by another installed package')
-        else:
-            if host_sonames is None:
-                host_sonames = cached_sonames(host_root)
-                target_sonames = cached_sonames(root)
-            available = available_sonames(root_real, host_path, direct | missing_names, target_sonames) | resolved
-            # The loader may stop at the first absent backend, hiding another lost dependency.
-            missing_all = missing_names | (direct - available)
-            prev_missing, prev_resolved = set(), set()
-            host_err = None
-            try:
-                prev_missing, prev_resolved = host_elf_state(guest_path, ei_class, e_machine, host_sonames)
-            except (OSError, RuntimeError, ValueError, struct.error) as exc:
-                host_err = f'cannot compare pre-update ELF: {exc}'
-                details.append(host_err)
-            regressed = (host_sonames | prev_resolved) & missing_all
-            if regressed:
-                details.append(f'pre-update host provided: {", ".join(sorted(regressed))}')
-            elif host_err is None and missing_names.isdisjoint(available):
-                if missing_all <= prev_missing:
-                    proof = 'already-absent backend'
-                elif missing_all <= optdepend_sonames(optdeps.get(target_pkg, ()), ei_class):
-                    proof = 'uninstalled optdepend backend'
-                else:
-                    proof = None
-                if proof is not None:
-                    skipped_modules += 1
-                    print(f'aur-coinstall-elf-check: {pkg}: skipped optional module {guest_path} '
-                          f'({proof}: {", ".join(sorted(missing_names))})')
-                    continue
-                details.append('not already absent on pre-update host and not provided by optdepends')
-    failures.append((target_pkg, guest_path, details or [f'dynamic loader exited {res.returncode}']))
-
-# Keep failed checks in the count, but exclude explicitly skipped modules.
-checked = attempted - skipped_modules
-print(f'aur-coinstall-elf-check: {pkg}: checked {checked} dynamic ELF file(s) across {", ".join(pkg_names)}')
-if failures:
-    for target_pkg, path, lines in failures:
-        for line in lines:
-            sys.stderr.write(f'{target_pkg}: {path}: {line}\n')
-    sys.exit(1)
-PY
-                    then
+                    if ! python3 -IB "$tx_helper" check-aur-elfs "$root" "$name" "$run/sealed/builds.json" \
+                        >>"$run/gate/$name/runner.log" 2>&1; then
                         tail -n 50 "$run/gate/$name/runner.log" >&2
                         die "$name: prepared AUR package has unresolved ELF shared libraries in target root"
                     fi
-                    python3 -B - "$name" "$run/gate/$name/gate.json" <<'PY'
-import json, sys
-with open(sys.argv[2], 'w', encoding='utf-8') as f:
-    json.dump({'name': sys.argv[1], 'id': 'aur-coinstall-smoke-v1', 'passed': True}, f, sort_keys=True)
-    f.write('\n')
-PY
+                    python3 -IB -c 'import json,sys; open(sys.argv[2],"w",encoding="utf-8").write(json.dumps({"name":sys.argv[1],"id":"aur-coinstall-smoke-v1","passed":True},sort_keys=True)+"\n")' \
+                        "$name" "$run/gate/$name/gate.json"
                     echo "== locachy-build: $name: AUR co-install dependency and ELF check passed"
                 done
             fi
@@ -1281,27 +747,7 @@ PY
 fi
 
 if [ "${1:-}" = --files ]; then
-    python3 -IB - "$out" "$2" "${@:3}" <<'PYCODE'
-import re, subprocess, sys
-from locachy_transaction import package_outputs, TransactionError
-cache, root, *queue = sys.argv[1:]
-outputs = package_outputs([cache], newest=True)
-seen = set()
-for name in queue:
-    if name in seen:
-        continue
-    seen.add(name)
-    if name not in outputs:
-        raise TransactionError(f"locachy-build: {name} is not built in {cache}")
-    path, info = outputs[name]
-    print(path)
-    for dependency in info.get("depend", []):
-        dep = re.split(r"[<>=]", dependency, maxsplit=1)[0]
-        if not any(subprocess.run([*prefix, "--", dep], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL).returncode == 0
-                   for prefix in (["chroot", root, "pacman", "-T"], ["pacman", "-Sp"])):
-            queue.append(dep)
-PYCODE
+    tx_run cached-files "$out" "$2" "${@:3}"
     exit 0
 fi
 
@@ -1527,60 +973,12 @@ if [ "$batch" = 1 ]; then
     # workers enter chroots; none installs anything into the host.
     batchdir=$(mktemp -d "$bdir/prepare.XXXXXXXX")
     trap 'rm -rf -- "$batchdir"' EXIT
-    python3 -IB - "$0" "$prepare" "$batch_hash" "$batchdir" <<'PY'
-import sys
-sys.path.insert(0, '/usr/local/lib/locachy')
-from locachy_transaction import build_batch, TransactionError
-try:
-    sys.exit(build_batch(*sys.argv[1:]))
-except (OSError, ValueError, TransactionError) as e:
-    sys.exit(f'locachy-build: {e}')
-PY
+    tx_installed build-batch "$0" "$prepare" "$batch_hash" "$batchdir"
     exit 0
 fi
 if [ "$regress" = 1 ]; then
     # Use the installed verifier, never a module from the plan being checked.
-    python3 -IB - "$prepare" "$regression_hash" <<'PY'
-import hashlib, os, re, stat, subprocess, sys
-from pathlib import Path
-sys.path.insert(0, '/usr/local/lib/locachy')
-from locachy_transaction import load_snapshot, read_build_evidence, prepared_names, TransactionError
-try:
-    directory = Path(sys.argv[1])
-    # Check's plans and their snapshots must not be writable by the builder.
-    # Check this before opening plan.json and again for the copied inputs.
-    def protected(path, kind, owners):
-        info = path.lstat()
-        if info.st_uid not in owners or info.st_mode & 0o022 or not kind(info.st_mode):
-            raise TransactionError(f'unprotected regression input: {path}')
-    owner = {os.geteuid()}
-    for parent in reversed(directory.parents):
-        protected(parent, stat.S_ISDIR, owner | {0})
-    protected(directory, stat.S_ISDIR, owner)
-    for name in ('plan.json', 'pacman.conf'):
-        protected(directory / name, stat.S_ISREG, owner)
-    for name in ('test-source', 'sync'):
-        tree = directory / name
-        protected(tree, stat.S_ISDIR, owner)
-        for path in tree.rglob('*'):
-            protected(path, lambda mode: stat.S_ISDIR(mode) or stat.S_ISREG(mode), owner)
-    from locachy_transaction import host_hash
-    host = host_hash()
-    directory, data = load_snapshot({'directory': str(directory), 'sha256': sys.argv[2]}, host)
-    if data.get('test_source', {}).get('snapshot') != str(directory / 'test-source'):
-        raise TransactionError('update plan has no pinned test sources in its own directory')
-    prepared = directory / 'prepared'
-    protected(prepared, stat.S_ISDIR, owner)
-    for name in prepared_names(data):
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._+-]*', name):
-            raise TransactionError(f'invalid package name: {name}')
-        package = prepared / name
-        protected(package, stat.S_ISDIR, owner)
-        protected(package / 'build.json', stat.S_ISREG, owner)
-        read_build_evidence(directory, name, data, owner=owner)
-except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError, TransactionError) as e:
-    sys.exit(f'locachy-build: {e}')
-PY
+    tx_installed verify-regression "$prepare" "$regression_hash"
 fi
 rm -rf "$run" # what a run that was cut short left
 new_build_run
@@ -1617,13 +1015,7 @@ PY
     outputs=("${recipe_meta[@]:1}")
     export LOCACHY_BUILD_JOBSERVER_KIND
     if [ -n "$prepare" ]; then
-        recipe=$(python3 -IB - "${aur_helper%/*}" "$prepare/plan.json" "$2" <<'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-from locachy_transaction import build_inputs
-print(build_inputs(sys.argv[2], name=sys.argv[3])['recipe_dir'])
-PY
-        ) || die "cannot read pinned recipe"
+        recipe=$(tx_run recipe-dir "$prepare/plan.json" "$2") || die "cannot read pinned recipe"
         [ -d "$recipe" ] && [ ! -L "$recipe" ] || die "pinned recipe disappeared"
     elif [ -f "$recipe/upstream.json" ]; then
         recipe=$(python3 -B - "$recipes" "$records" "$2" <<'PY'

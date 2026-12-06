@@ -23,7 +23,7 @@
 #define APP_PROC FX "/proc"
 #define APP_SESSION_UID getuid()
 #define APP_WAYLAND_RUNTIME FX
-#define APP_WINDOW_CONTROL "/nonexistent/locachy-control.sock"
+#define APP_WINDOW_CONTROL FX "/wc.sock"
 #define uptime fixture_uptime
 #include "../init/apps.c"
 #undef uptime
@@ -568,6 +568,94 @@ static void owner_credentials(void)
     close(child);
 }
 
+static void nonblocking_peer_ipc(void)
+{
+    /* 1. apps_sessions_revoke never blocks on a silent owner: arms a 250 ms
+     *    deadline and kills its cgroup from apps_tick() once expired. */
+    put_file(APP_CGROUP_ROOT "/owner/cgroup.kill", "0\n");
+    int child;
+    int owner = apps_session_create(APP_CGROUP_ROOT "/owner", &child);
+    assert(owner >= 0);
+    apps_session_bind(owner, getpid());
+    double t0 = fixture_uptime();
+    apps_sessions_revoke(APP_CGROUP_ROOT "/owner");
+    double dt = fixture_uptime() - t0;
+    check(dt < 0.1 && owners[owner].used && owners[owner].revoking && apps_busy() && apps_wait_ms() >= 0,
+          "apps_sessions_revoke returns immediately and tracks deadline via apps_busy/apps_wait_ms");
+    clock_offset += 0.30;
+    apps_tick();
+    char killed[16] = "";
+    FILE *kf = fopen(APP_CGROUP_ROOT "/owner/cgroup.kill", "r");
+    if (kf) { (void)!fgets(killed, sizeof killed, kf); fclose(kf); }
+    check(!owners[owner].used && killed[0] == '1',
+          "silent revoked session owner is killed via cgroup.kill once deadline expires in apps_tick");
+    close(child);
+
+    /* 1b. A session owner whose cgroup is already frozen (or freezes right after
+     *     apps_sessions_revoke, as in freeze() / lock()) must NOT be killed by
+     *     cgroup.kill when the 250 ms deadline passes; policy 0 is queued for thaw. */
+    put_file(APP_CGROUP_ROOT "/owner/cgroup.events", "populated 1\nfrozen 0\n");
+    put_file(APP_CGROUP_ROOT "/owner/cgroup.kill", "0\n");
+    owner = apps_session_create(APP_CGROUP_ROOT "/owner", &child);
+    assert(owner >= 0);
+    apps_session_bind(owner, getpid());
+    apps_sessions_revoke(APP_CGROUP_ROOT "/owner");
+    assert(owners[owner].used && owners[owner].revoking);
+    put_file(APP_CGROUP_ROOT "/owner/cgroup.events", "populated 1\nfrozen 1\n");
+    clock_offset += 0.30;
+    apps_tick();
+    killed[0] = '\0';
+    kf = fopen(APP_CGROUP_ROOT "/owner/cgroup.kill", "r");
+    if (kf) { (void)!fgets(killed, sizeof killed, kf); fclose(kf); }
+    check(owners[owner].used && !owners[owner].revoking && !owners[owner].allowed && killed[0] == '0',
+          "revoked session owner frozen before deadline clears revoking without cgroup.kill");
+    apps_sessions_revoke(APP_CGROUP_ROOT "/owner");
+    check(owners[owner].used && !owners[owner].revoking && !apps_busy(),
+          "apps_sessions_revoke on already-frozen owner queues policy 0 without arming kill deadline");
+    apps_session_close(owner);
+    close(child);
+    put_file(APP_CGROUP_ROOT "/owner/cgroup.events", "populated 1\nfrozen 0\n");
+
+    /* 2. show_window never blocks on a silent labwc-control socket: completes
+     *    asynchronously on late reply, and times out cleanly after 150 ms. */
+    int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    assert(srv >= 0);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    assert(strlen(APP_WINDOW_CONTROL) < sizeof addr.sun_path);
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", APP_WINDOW_CONTROL);
+    unlink(addr.sun_path);
+    assert(bind(srv, (struct sockaddr *)&addr, sizeof addr) == 0 && listen(srv, 4) == 0);
+
+    struct app stub = { 0 };
+    snprintf(stub.name, sizeof stub.name, "a1");
+    stub.show_fd = -1;
+    char why[128] = "";
+    t0 = fixture_uptime();
+    int rc = show_window(&stub, 1, why, sizeof why);
+    dt = fixture_uptime() - t0;
+    int peer = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    check(rc == 0 && dt < 0.1 && stub.show_fd >= 0 && peer >= 0,
+          "show_window returns immediately when labwc-control has not replied yet");
+    assert(send(peer, "ok raised", 9, 0) == 9);
+    show_window_tick(&stub, fixture_uptime());
+    check(stub.show_fd < 0, "show_window_tick consumes late ok reply and closes show_fd");
+    close(peer);
+
+    said[0] = '\0';
+    assert(show_window(&stub, 1, why, sizeof why) == 0 && stub.show_fd >= 0);
+    peer = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    assert(peer >= 0);
+    show_window_tick(&stub, fixture_uptime());
+    check(stub.show_fd >= 0, "show_window_tick keeps waiting before the 150 ms deadline");
+    clock_offset += 0.20;
+    show_window_tick(&stub, fixture_uptime());
+    check(stub.show_fd < 0 && strstr(said, "window control timed out") != NULL,
+          "show_window_tick times out a silent labwc-control after 150 ms without blocking");
+    close(peer);
+    close(srv);
+    unlink(addr.sun_path);
+}
+
 static void run_cases(void)
 {
     stop_while_starting();
@@ -606,6 +694,7 @@ int main(void)
     apps_display_ready();
     apps_init();
     owner_credentials();
+    nonblocking_peer_ipc();
     run_cases();
     /* Nothing of the fixtures is left: what still runs ends. */
     for (const char *line = evlog; *line;) {

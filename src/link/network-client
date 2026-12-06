@@ -185,22 +185,18 @@ sync_tb_filter() {
                 tcp_ports+=("$comp_port")
             fi
         fi
+        emit_set() { # SET_NAME QUOTED(0|1) ELEM...
+            local set=$1 q=$2 elems=
+            shift 2
+            echo "flush set inet locachy-filter $set"
+            [ "$#" -gt 0 ] || return 0
+            if [ "$q" = 1 ]; then elems=$(printf "\"%s\", " "$@"); else elems=$(printf "%s, " "$@"); fi
+            echo "add element inet locachy-filter $set { ${elems%, } }"
+        }
         {
-            echo "flush set inet locachy-filter tb_ifaces"
-            echo "flush set inet locachy-filter tb_tcp_ports"
-            echo "flush set inet locachy-filter tb_udp_ports"
-            if [ "${#ifaces[@]}" -gt 0 ]; then
-                elems=$(printf "\"%s\", " "${ifaces[@]}")
-                echo "add element inet locachy-filter tb_ifaces { ${elems%, } }"
-            fi
-            if [ "${#tcp_ports[@]}" -gt 0 ]; then
-                elems=$(printf "%s, " "${tcp_ports[@]}")
-                echo "add element inet locachy-filter tb_tcp_ports { ${elems%, } }"
-            fi
-            if [ "${#udp_ports[@]}" -gt 0 ]; then
-                elems=$(printf "%s, " "${udp_ports[@]}")
-                echo "add element inet locachy-filter tb_udp_ports { ${elems%, } }"
-            fi
+            emit_set tb_ifaces 1 "${ifaces[@]}"
+            emit_set tb_tcp_ports 0 "${tcp_ports[@]}"
+            emit_set tb_udp_ports 0 "${udp_ports[@]}"
         } | nft -f -
         exit "$status"
     ' bash "$want_ext" "$want_comp" "$ext_port" "$comp_port"
@@ -475,32 +471,16 @@ esac
 
 mkdir -p /etc/netns/"$NS" /run/NetworkManager /run/udev
 # Never truncate through a symlink (e.g. a systemd-resolved stub link).
-if [ -L /etc/resolv.conf ]; then
-    rm -f /etc/resolv.conf
-fi
-if [ ! -e /etc/resolv.conf ]; then
-    ( umask 022; set -C; : >/etc/resolv.conf )
-elif [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
-    : >/etc/resolv.conf
-else
+locachy_ensure_regular_file --truncate /etc/resolv.conf || {
     echo "network-client: refusing to overwrite non-regular /etc/resolv.conf" >&2
     exit 1
-fi
+}
 ip netns list | grep -qw "^$NS" || ip netns add "$NS"
 # ip netns exec bind-mounts this resolver, never the host's empty resolver.
-# A file of its own (it was a link to NetworkManager's, which NetworkManager
-# replaces at each change): openresolv writes it in place for NetworkManager
-# and tailscaled, so the bind mounts of it (ip netns exec, containers) follow.
-# Its header tells tailscaled to use openresolv too.
-if [ -L /etc/netns/"$NS"/resolv.conf ]; then
-    rm -f /etc/netns/"$NS"/resolv.conf
-fi
-if [ ! -e /etc/netns/"$NS"/resolv.conf ]; then
-    ( umask 022; set -C; : >/etc/netns/"$NS"/resolv.conf )
-elif [ ! -f /etc/netns/"$NS"/resolv.conf ] || [ -L /etc/netns/"$NS"/resolv.conf ]; then
+locachy_ensure_regular_file /etc/netns/"$NS"/resolv.conf || {
     echo "network-client: refusing to use non-regular /etc/netns/$NS/resolv.conf" >&2
     exit 1
-fi
+}
 ip netns exec "$NS" resolvconf -u
 ip netns exec "$NS" ip link set lo up
 # Inbound filter: unsolicited traffic from local networks is dropped; loopback,
@@ -510,27 +490,13 @@ ip netns exec "$NS" nft -f - <<'EOF'
 table inet locachy-filter
 delete table inet locachy-filter
 table inet locachy-filter {
-    set tb_ifaces {
-        type ifname
-    }
-    set tb_tcp_ports {
-        type inet_service
-    }
-    set tb_udp_ports {
-        type inet_service
-    }
-    set ssh_lan_v4 {
-        type ifname . ipv4_addr . inet_service
-    }
-    set ssh_lan_v6 {
-        type ifname . ipv6_addr . inet_service
-    }
-    set ssh_enroll_v4 {
-        type ifname . ipv4_addr . inet_service
-    }
-    set ssh_enroll_v6 {
-        type ifname . ipv6_addr . inet_service
-    }
+    set tb_ifaces { type ifname; }
+    set tb_tcp_ports { type inet_service; }
+    set tb_udp_ports { type inet_service; }
+    set ssh_lan_v4 { type ifname . ipv4_addr . inet_service; }
+    set ssh_lan_v6 { type ifname . ipv6_addr . inet_service; }
+    set ssh_enroll_v4 { type ifname . ipv4_addr . inet_service; }
+    set ssh_enroll_v6 { type ifname . ipv6_addr . inet_service; }
     chain input {
         type filter hook input priority filter; policy drop;
         iif "lo" accept
@@ -547,9 +513,7 @@ table inet locachy-filter {
         iifname @tb_ifaces ip6 saddr fe80::/10 ip6 daddr fe80::/10 tcp dport @tb_tcp_ports accept
         iifname @tb_ifaces ip6 saddr fe80::/10 ip6 daddr { fe80::/10, ff02::fb } udp dport @tb_udp_ports accept
     }
-    chain forward {
-        type filter hook forward priority filter; policy drop;
-    }
+    chain forward { type filter hook forward priority filter; policy drop; }
 }
 EOF
 sync_tb_filter || :
@@ -610,20 +574,9 @@ exec ip netns exec "$NS" unshare --mount --propagation slave bash -euc '
     done
     timeout 30 udevadm trigger --action=add --subsystem-match=net --settle || true
     # Do not let the bus activate wpa_supplicant in the host namespace.
-    ready=0
-    for _ in $(seq 1 100); do
-        kill -0 "$wpa" 2>/dev/null || exit 1
-        if dbus-send --system --print-reply --reply-timeout=1000 \
-            --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-            org.freedesktop.DBus.NameHasOwner string:fi.w1.wpa_supplicant1 2>/dev/null |
-            grep -q "boolean true"; then
-            ready=1
-            break
-        fi
-        sleep 0.1
-    done
-    [ "$ready" = 1 ] || exit 1
+    eval "$1"
+    locachy_wait_dbus_name --system fi.w1.wpa_supplicant1 100 0.1 "$wpa" || exit 1
     NetworkManager --no-daemon &
     nm=$!
     wait -n "$udevd" "$wpa" "$nm"
-' "$0"
+' "$0" "$(declare -f locachy_wait_dbus_name)"
