@@ -206,12 +206,13 @@ class Rank(unittest.TestCase):
 
         def run_tool(cmd, env=None, timeout=600, stdin=None):
             self.calls.append((cmd, env, stdin))
-            if cmd[0] == "curl" and "rpc/v5/info" in cmd[-1]:
+            is_curl = "curl" in cmd
+            if is_curl and "rpc/v5/info" in cmd[-1]:
                 return outputs.get("aur", "")
-            if cmd[0] == "curl" and "/raw/tag/" in cmd[-1]:
+            if is_curl and "/raw/tag/" in cmd[-1]:
                 self.assertEqual(cmd[-1], "https://git.example/ALHP/alhp-mirrorlist/raw/tag/20260324/mirrorlist")
                 return outputs.get("upstream", "")
-            if cmd[0] == "curl":
+            if is_curl:
                 return outputs.get("api" if cmd[-1] in r.CACHYOS_API else "curl", "")
             if cmd[:2] == ["rate-mirrors", "stdin"]:
                 return outputs.get("cachyos" if r.CACHYOS_TEST in cmd else "stdin", "")
@@ -263,20 +264,20 @@ class Rank(unittest.TestCase):
         geoip = {"curl": "<Response><CountryCode>DE</CountryCode></Response>"}
         self.rank(geoip, country=None)
         self.assertEqual(json.loads((self.d / ".locachy-ranked").read_text())["country"], "DE")
-        self.assertEqual(self.calls[0][0][0], "curl")
+        self.assertIn("curl", self.calls[0][0])
         for rc in ('service_tor="/usr/local/lib/locachy/tor-client"\n',
                    'service_clash="/usr/local/lib/locachy/clash-client"\n'):
             self.rc.write_text(rc)
             (self.d / ".locachy-ranked").write_text('{"country": "CN"}\n')
             self.calls.clear()
             self.rank(geoip, country=None)
-            self.assertFalse([c for c, _, _ in self.calls if c[0] == "curl" and "geoip" in c[-1]], rc)
+            self.assertFalse([c for c, _, _ in self.calls if "curl" in c and "geoip" in c[-1]], rc)
             self.assertEqual(json.loads((self.d / ".locachy-ranked").read_text())["country"], "CN")
         # Clash with its port only: programs that do not ask go straight out.
         self.rc.write_text('service_clash="/usr/local/lib/locachy/clash-client"\nclash_mode="proxy"\n')
         self.calls.clear()
         self.rank(geoip, country=None)
-        self.assertEqual(self.calls[0][0][0], "curl")
+        self.assertIn("curl", self.calls[0][0])
 
     def test_ranked_lists_are_0644_under_a_private_umask(self):
         old = os.umask(0o077)

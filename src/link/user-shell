@@ -12,7 +12,11 @@ entry=$(getent passwd 1000) || { echo "user-shell: no user with uid 1000" >&2; e
 gid=$(printf '%s\n' "$entry" | cut -d: -f4)
 home=$(printf '%s\n' "$entry" | cut -d: -f6)
 shell=$(printf '%s\n' "$entry" | cut -d: -f7)
-net=$(sed -n 's/^[[:space:]]*term_network="\([^"]*\)".*/\1/p' /etc/locachy/rc.conf 2>/dev/null | tail -n 1)
+cfg=${LOCACHY_CONFIG_TOOL:-/usr/local/lib/locachy/locachy-config}
+net=
+if out=$("$cfg" rc get term_network 2>/dev/null); then
+    net=${out#*=}
+fi
 cd "$home"
 if [ "$net" != 0 ] && [ -e /run/netns/locachy-net ]; then
     # As locachy-net does: the namespace, and its resolv.conf over /etc's.

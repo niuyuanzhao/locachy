@@ -357,12 +357,6 @@ int text_px(double scale);
 #define PANEL_H (TEXT_H * 3 / 2)
 #define PANEL_BG 0xFF203048u
 #define BASE_FONT_DIR "/usr/local/share/locachy/terminus" /* ter-uNN[nb].psf, 12..32 pixels */
-/* LOCachy, the title block (title over sub), memory and CPU at the left; the
- * input method (if ime), volume, network, battery and clock at the right; the
- * pixels between them are [*mid_x0, *mid_x1), at least reserve wide if the
- * left blocks can make room (CPU goes first, then memory). */
-void panel_draw(uint32_t *px, int w, int h, int stride, const char *title, const char *sub,
-                const char *ime, int reserve, int *mid_x0, int *mid_x1);
 /* The largest Terminus at most height pixels high (bold or not); NULL if
  * none can be read. */
 struct panel_font;
@@ -396,7 +390,6 @@ struct panel_hit {
     int x0, x1;
     enum panel_block id;
 };
-int panel_hits(struct panel_hit *out, int max);
 
 /* The keyboard (keys.c): every evdev device with letter keys, typing as the
  * layout's key table has it (keytable, from rc.conf's keymap; US without

@@ -59,10 +59,10 @@ static struct panel_font *bar_font(void)
     f->bytes = 16;
     f->count = 256;
     f->glyphs = blank;
-    ft_tried = 1;
-    assert(FT_Init_FreeType(&ft_lib) == 0);
-    ft_fonts = font_set_new(ft_lib, "monospace", 0, 0);
-    assert(ft_fonts);
+    mono_tried = 1;
+    assert(FT_Init_FreeType(&mono_lib) == 0);
+    mono_set = font_set_new(mono_lib, "monospace", 0, 0);
+    assert(mono_set);
     f->ft_px = (int)f->h - 1;
     return f;
 }
@@ -82,9 +82,11 @@ static int bar_ink(const struct panel_font *f)
 
 static void bar_done(void)
 {
-    font_set_free(ft_fonts);
-    ft_fonts = NULL;
-    FT_Done_FreeType(ft_lib);
+    font_set_free(mono_set);
+    mono_set = NULL;
+    FT_Done_FreeType(mono_lib);
+    mono_lib = NULL;
+    mono_tried = 0;
 }
 
 /* The bar draws a wide character from fontconfig's fonts at its rows'

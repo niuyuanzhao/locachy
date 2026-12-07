@@ -26,8 +26,6 @@ int base_session_hold(int on);
  * 0/1 sets Caps Lock without touching Num Lock; -1 queries availability and
  * current Caps Lock state (0/1), or -1 when unavailable/refused. */
 int base_session_caps(int desired);
-/* Implemented by the display backend (screen.c); unsupported is an error. */
-int base_screen_power(int on);
 
 /* Local packet transport. The sender retains its FDs. On successful receive,
  * the caller owns the returned close-on-exec FDs; truncation or excess FDs

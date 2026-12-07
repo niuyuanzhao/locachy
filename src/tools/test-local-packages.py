@@ -1002,8 +1002,10 @@ class LocalPackages(unittest.TestCase):
         answers = []
 
         def curl(command, **kwargs):
-            self.assertEqual(command[0], "curl")
-            self.assertIn("--max-time", command)
+            curl_idx = command.index("curl")
+            self.assertIn("--disable", command[curl_idx:])
+            self.assertIn("--tlsv1.2", command[curl_idx:])
+            self.assertIn("--max-time", command[curl_idx:])
             self.assertEqual((kwargs["deadline"], kwargs["max_output"], kwargs["check"]), (7, 10, False))
             return answers.pop(0)
         self.enterContext(mock.patch.object(pkg.lsys, "capture_command", curl))

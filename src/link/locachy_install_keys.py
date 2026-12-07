@@ -17,6 +17,7 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
+import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 from locachy_transaction import FINGERPRINT, KEYS_REFUSED, print_source_key_report, source_key_report
@@ -79,11 +80,15 @@ def prepare_preflight_keyring(directory, level):
             run_pk(["--lsign-key", CACHYOS_SIGNING_KEY])
         if level != "x86-64":
             tarball = directory / f"{ALHP_KEYRING_NAME}.tar.gz"
-            r = subprocess.run(
-                lsys.in_net(["curl", "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "3", "-o", str(tarball), ALHP_KEYRING_URL]),
-                capture_output=True, text=True, timeout=120)
+            cmd = locachy_network.https_argv(
+                ALHP_KEYRING_URL, max_redirs=5, max_bytes=10 * 1024 * 1024, max_time=100,
+                connect_timeout=20, netns_policy=lsys.in_net, drop=os.geteuid() == 0,
+                transfer=("--retry", "3", "--retry-all-errors", "--retry-delay", "3"),
+            )
+            with tarball.open("wb") as out:
+                r = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, cwd="/", timeout=120)
             if r.returncode != 0:
-                raise RuntimeError(f"ALHP keyring could not be fetched: {(r.stderr or r.stdout)[-500:]}")
+                raise RuntimeError(f"ALHP keyring could not be fetched: {r.stderr.decode(errors='replace')[-500:]}")
             digest = hashlib.blake2b(tarball.read_bytes()).hexdigest()
             if digest != ALHP_KEYRING_B2SUM:
                 raise RuntimeError(f"ALHP keyring checksum mismatch: expected {ALHP_KEYRING_B2SUM}, got {digest}")
@@ -187,7 +192,7 @@ def query_view(source, directory, level, cpu, sections):
 def recipe_view(source, directory):
     source, view = Path(source), directory / "source"
     (view / "link").mkdir(parents=True)
-    for name in ("locachy_aur.py", "locachy_upstream.py"):
+    for name in ("locachy_aur.py", "locachy_config.py", "locachy_network.py", "locachy_sys.py", "locachy_upstream.py"):
         shutil.copyfile(source / "link" / name, view / "link" / name)
     shutil.copytree(source / "pkgbuilds", view / "pkgbuilds", symlinks=True)
     _chmod_tree(view)

@@ -259,11 +259,20 @@ int panel_containers(const char *name, unsigned long long *ram)
     if (ram) *ram = 0;
     return 0;
 }
-void panel_draw(uint32_t *px, int w, int h, int stride, const char *title, const char *sub,
-                const char *ime, int reserve, int *mid_x0, int *mid_x1)
+const struct panel_font *panel_font(int h, int bold)
 {
-    (void)px; (void)w; (void)h; (void)stride; (void)title; (void)sub;
-    (void)ime; (void)reserve; (void)mid_x0; (void)mid_x1;
+    (void)h; (void)bold;
+    return NULL;
+}
+void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub, const char *ime, int compact)
+{
+    (void)s; (void)title; (void)sub; (void)ime; (void)compact;
+    abort();
+}
+void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, int h, int stride,
+                         int reserve, struct panel_layout *layout)
+{
+    (void)s; (void)px; (void)w; (void)h; (void)stride; (void)reserve; (void)layout;
     abort();
 }
 

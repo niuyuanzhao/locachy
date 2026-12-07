@@ -476,35 +476,43 @@ class Catalog(Base):
         self.assertIn('"$src"/link/locachy_*.py', tools)
         self.assertTrue((SOURCE / "link/locachy_apps.py").is_file())
 
-    def test_chatgpt_store_migration_keeps_user_state_and_old_merge_base(self):
+    def test_retired_preset_store_migration_keeps_user_state_and_old_merge_base(self):
         make = (SOURCE / "make.sh").read_text()
-        start = make.index("legacy_chatgpt=")
+        start = make.index("for old in /usr/local/share/locachy/containers/*.conf;")
         end = make.index('\nif python3 -I "$src/link/locachy_apps.py" bootstrap', start)
         shared = self.root / "share-containers"
         shared.mkdir()
-        original = FOOT.replace("foot", "chatgpt")
-        (shared / "chatgpt.conf").write_text(original)
-        config = original.replace('command="/usr/bin/chatgpt"', 'command="/usr/bin/custom-chatgpt"')
-        (self.conf / "chatgpt.conf").write_text(config)
-        data = self.root / "state/chatgpt/data"
+        src = self.root / "src"
+        (src / "containers").mkdir(parents=True)
+        (src / "containers/foot.conf").write_text(FOOT)
+        (shared / "foot.conf").write_text(FOOT)
+        (self.conf / "foot.conf").write_text(FOOT)
+        original = FOOT.replace("foot", "retiredapp")
+        (shared / "retiredapp.conf").write_text(original)
+        config = original.replace('command="/usr/bin/retiredapp"', 'command="/usr/bin/custom-retiredapp"')
+        (self.conf / "retiredapp.conf").write_text(config)
+        data = self.root / "state/retiredapp/data"
         data.mkdir(parents=True)
         (data / "keep").write_text("user data")
         step = make[start:end].replace("/usr/local/share/locachy/containers", str(shared))
         step = step.replace("/etc/locachy/containers", str(self.conf))
         step = step.replace("/var/lib/locachy/apps", str(self.apps_dir))
         for _ in range(2):
-            p = subprocess.run(["sh", "-euc", step], capture_output=True, text=True, timeout=10)
+            p = subprocess.run(["sh", "-euc", step], env=dict(os.environ, src=str(src)),
+                               capture_output=True, text=True, timeout=10)
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertFalse((shared / "chatgpt.conf").exists())
-            self.assertEqual((self.conf / "chatgpt.conf").read_text(), config)
-            self.assertEqual((self.apps_dir / "baseline/chatgpt.conf").read_text(), original)
+            self.assertFalse((shared / "retiredapp.conf").exists())
+            self.assertTrue((shared / "foot.conf").exists())
+            self.assertFalse((self.apps_dir / "baseline/foot.conf").exists())
+            self.assertEqual((self.conf / "retiredapp.conf").read_text(), config)
+            self.assertEqual((self.apps_dir / "baseline/retiredapp.conf").read_text(), original)
             self.assertEqual((data / "keep").read_text(), "user data")
-        self.commit({"FORMAT": "2\n", "apps/chatgpt.conf": original + 'arguments="--ozone-platform=wayland"\n'},
-                    "ChatGPT in store")
+        self.commit({"FORMAT": "2\n", "apps/retiredapp.conf": original + 'arguments="--ozone-platform=wayland"\n'},
+                    "Retired app in store")
         _, changed = self.install()
-        self.assertEqual(changed, [("chatgpt", ["arguments"])])
-        values = apps.conf_values((self.conf / "chatgpt.conf").read_text())
-        self.assertEqual(values["command"], "/usr/bin/custom-chatgpt")
+        self.assertEqual(changed, [("retiredapp", ["arguments"])])
+        values = apps.conf_values((self.conf / "retiredapp.conf").read_text())
+        self.assertEqual(values["command"], "/usr/bin/custom-retiredapp")
         self.assertEqual(values["host"], "1")
         self.assertEqual(values["arguments"], "--ozone-platform=wayland")
 

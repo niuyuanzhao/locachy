@@ -73,10 +73,22 @@ static int find(const struct panel_hit *h, int n, enum panel_block id)
 
 static uint32_t px[3000 * 64];
 
+static int draw_title(int w, int h, const char *title, int *x0, int *x1, struct panel_hit *hit)
+{
+    struct panel_snapshot snap;
+    struct panel_layout layout;
+    panel_snapshot_take(&snap, title, "", "RAW", !panel_font(h / 2, 0));
+    panel_snapshot_draw(&snap, px, w, h, w, 0, &layout);
+    *x0 = layout.mid_x0;
+    *x1 = layout.mid_x1;
+    int n = layout.nhits < 16 ? layout.nhits : 16;
+    if (n > 0) memcpy(hit, layout.hits, (size_t)n * sizeof *hit);
+    return n;
+}
+
 static int draw(int w, int h, int *x0, int *x1, struct panel_hit *hit)
 {
-    panel_draw(px, w, h, w, "home", "", "RAW", 0, x0, x1);
-    return panel_hits(hit, 16);
+    return draw_title(w, h, "home", x0, x1, hit);
 }
 
 static void ordered(int w, int h)
@@ -120,8 +132,7 @@ int main(void)
         int n = draw(w, h, &x0, &x1, hit);
         int logo = find(hit, n, PANEL_BLOCK_LOCACHY), end = hit[logo].x1;
         for (size_t i = 0; i < sizeof titles / sizeof *titles; i++) {
-            panel_draw(px, w, h, w, titles[i], "", "RAW", 0, &x0, &x1);
-            n = panel_hits(hit, 16);
+            n = draw_title(w, h, titles[i], &x0, &x1, hit);
             logo = find(hit, n, PANEL_BLOCK_LOCACHY);
             assert(n == 6 && logo >= 0 && hit[logo].x0 == 0 && hit[logo].x1 == end);
         }
@@ -155,7 +166,7 @@ int main(void)
     assert(fields_calls == before + 1 && compact_calls == 0 && strcmp(snapshot.title, "home") == 0);
     assert(wide.nhits == 6 && find(wide.hits, wide.nhits, PANEL_BLOCK_BLUETOOTH) >= 0);
     assert(narrow.nhits < wide.nhits && find(narrow.hits, narrow.nhits, PANEL_BLOCK_TIME) >= 0);
-    assert(wide.mid_x1 > narrow.mid_x1 && panel_hits(hit, 16) == 6); /* No change to the legacy layout. */
+    assert(wide.mid_x1 > narrow.mid_x1);
     panel_snapshot_take(&snapshot, NULL, NULL, NULL, 1);
     panel_snapshot_draw(&snapshot, px, 420, 36, 420, 0, &narrow);
     assert(fields_calls == before + 1 && compact_calls == 1 && strcmp(snapshot.compact, "status") == 0);

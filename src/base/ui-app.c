@@ -5,7 +5,6 @@
 #include <string.h>
 
 #include "ui-app.h"
-#include "input-raw.h"
 
 /* Device-free UI fixtures supply the single-output screen interface. The
  * real renderer is already linked by programs that open a screen. */
@@ -79,13 +78,10 @@ void ui_app_layout_calc(struct ui_app *app, int cols, int rows)
         top += hr;
     }
     int avail = bottom > top ? bottom - top : 0;
-    if (mw > 0 && has_pane(app)) {
-        if (app->pane_rows && avail > 1) pr = base_clamp(app->pane_rows(app, avail, app->arg), 0, avail - 1);
-        else if (avail >= 5) {
-            int pct = app->pane_pct > 0 && app->pane_pct < 85 ? app->pane_pct : 40;
-            int minr = app->pane_min_rows > 0 ? app->pane_min_rows : 4;
-            pr = base_clamp(avail * pct / 100, minr < avail - 3 ? minr : avail - 3, avail - 3);
-        }
+    if (mw > 0 && has_pane(app) && avail >= 5) {
+        int pct = app->pane_pct > 0 && app->pane_pct < 85 ? app->pane_pct : 40;
+        int minr = app->pane_min_rows > 0 ? app->pane_min_rows : 4;
+        pr = base_clamp(avail * pct / 100, minr < avail - 3 ? minr : avail - 3, avail - 3);
     }
     int body_h = pr > 0 ? avail - pr - 1 : avail;
     l.body = (struct ui_rect){ mx, top, mw, body_h > 0 ? body_h : 0 };
@@ -166,32 +162,17 @@ static void app_paint(int output, int is_input, void *arg)
     if (l->sidebar.rows > 0 && l->sidebar.cols > 0) {
         screen_fill(l->sidebar.col, l->sidebar.row, l->sidebar.cols, l->sidebar.rows, panel);
         if (l->sidebar.cols < cols) screen_fill(l->sidebar.cols, l->sidebar.row, 1, l->sidebar.rows, dim);
-        int gap = app->sidebar_group_gap > 0 ? app->sidebar_group_gap : 0;
-        if (gap) {
-            /* Make enough physical room for the selected entry and group gaps. */
-            app->sidebar_top = base_clamp(app->sidebar_top, 0, app->sidebar_count - 1);
-            if (app->sidebar_sel >= 0 && app->sidebar_sel < app->sidebar_count) {
-                if (app->sidebar_top > app->sidebar_sel) app->sidebar_top = app->sidebar_sel;
-                int room = l->sidebar.rows - 1, i = app->sidebar_sel;
-                while (i > app->sidebar_top && room > 0) {
-                    if (app->sidebar_is_title && app->sidebar_is_title(i, app->arg)) room -= gap;
-                    if (room-- <= 0) break;
-                    i--;
-                }
-                app->sidebar_top = i;
-            }
-        } else clamp_scroll(app->sidebar_sel, app->sidebar_count, l->sidebar.rows, &app->sidebar_top);
+        clamp_scroll(app->sidebar_sel, app->sidebar_count, l->sidebar.rows, &app->sidebar_top);
         for (int r = 0, i = app->sidebar_top; r < l->sidebar.rows && i < app->sidebar_count; r++, i++) {
             char buf[128];
             const char *txt = app->sidebar_label ? app->sidebar_label(i, buf, sizeof buf, app->arg) : "";
             int title = app->sidebar_is_title && app->sidebar_is_title(i, app->arg);
-            if (title && r) { if (gap >= l->sidebar.rows - r) break; r += gap; }
             int sel = !title && i == app->sidebar_sel;
             uint32_t rbg = sel ? (app->focus == UI_FOCUS_SIDEBAR ? acc : bg) : panel;
             uint32_t rfg = title ? dim : sel ? (app->focus == UI_FOCUS_SIDEBAR ? on_acc : acc_t) : fg;
             screen_fill(0, l->sidebar.row + r, l->sidebar.cols, 1, rbg);
             app_put_fit(1, l->sidebar.row + r, txt ? txt : "", l->sidebar.cols - 2, 1, rfg, rbg);
-            if (!title) ui_hit(0, l->sidebar.row + r, l->sidebar.cols, 1, UI_APP_HIT_SIDEBAR + (gap ? i : r));
+            if (!title) ui_hit(0, l->sidebar.row + r, l->sidebar.cols, 1, UI_APP_HIT_SIDEBAR + r);
         }
     } else if (l->tabs.rows > 0) {
         screen_fill(l->tabs.col, l->tabs.row, l->tabs.cols, 1, panel);
@@ -305,7 +286,7 @@ int ui_app_step(struct ui_app *app, int key, int mods)
     }
     struct ui_input in = ui_input_decode(key, mods, 1);
     int act = in.action;
-    if (key == K_CLOSE || (act == ACT_QUIT && !app->capture_keys)) {
+    if (key == K_CLOSE || act == ACT_QUIT) {
         if (!app->on_quit || app->on_quit(app->arg)) return UI_APP_QUIT;
         if (key == K_CLOSE) key_close_kept();
         return app_mark_dirty(app, UI_APP_REDRAW);
@@ -317,9 +298,8 @@ int ui_app_step(struct ui_app *app, int key, int mods)
     if (key == K_SHOWN) return emit_update(app, UI_APP_EV_SHOWN, 0, &in);
     struct ui_pointer ptr = in.pointer;
     enum ui_pointer_kind pk = in.pointer_kind;
-    if (app->capture_keys || (app->custom_frame && key == K_POINTER))
-        return emit(app, key == K_POINTER ? UI_APP_EV_POINTER : UI_APP_EV_KEY,
-                    key == K_POINTER ? ptr.hit : app->list_sel, key, mods, key == K_POINTER ? &ptr : NULL);
+    if (app->custom_frame && key == K_POINTER)
+        return emit(app, UI_APP_EV_POINTER, ptr.hit, key, mods, &ptr);
     if (key == K_POINTER) {
         const struct pointer_event *e = ptr.event;
         if (!e) return UI_APP_CONT;
@@ -346,7 +326,7 @@ int ui_app_step(struct ui_app *app, int key, int mods)
         } else if (pk == UI_POINTER_CLICK || pk == UI_POINTER_DOUBLE) {
             int i;
             if (ptr.hit >= UI_APP_HIT_SIDEBAR && ptr.hit < UI_APP_HIT_TAB &&
-                (i = ptr.hit - UI_APP_HIT_SIDEBAR + (app->sidebar_group_gap > 0 ? 0 : app->sidebar_top)) >= 0 &&
+                (i = ptr.hit - UI_APP_HIT_SIDEBAR + app->sidebar_top) >= 0 &&
                 i < app->sidebar_count) {
                 app->sidebar_sel = i;
                 app->focus = UI_FOCUS_LIST;
@@ -420,9 +400,6 @@ int ui_app_step(struct ui_app *app, int key, int mods)
     return emit(app, UI_APP_EV_KEY, app->list_sel, key, mods, NULL);
 }
 
-/* Leave the raw queue with its previous owner even when a callback exits. */
-extern __typeof__(base_raw_enable) base_raw_enable __attribute__((weak));
-
 static int app_result(struct ui_app *app, int r, int *result)
 {
     if (r == UI_APP_EXIT || r == UI_APP_BACK || r == UI_APP_QUIT) {
@@ -436,18 +413,12 @@ static int app_result(struct ui_app *app, int r, int *result)
 int ui_app_run(struct ui_app *app)
 {
     app->dirty = 1;
-    int result = 0, raw = 0;
-    enum base_raw_mode previous = BASE_RAW_OFF;
+    int result = 0;
     screen_cursor(CURSOR_ARROW);
     for (;;) {
         if (app->on_tick && app_result(app, app->on_tick(app, app->arg), &result)) break;
         if (app->dirty || app->painted_gen != app->frame_gen ||
             app->layout.cols != screen_cols() || app->layout.rows != screen_rows()) ui_app_draw(app);
-        if (base_raw_enable && !!app->capture_keys != raw) {
-            raw = !!app->capture_keys;
-            if (raw) previous = base_raw_enable(BASE_RAW_EXCLUSIVE);
-            else base_raw_enable(previous);
-        }
         struct pollfd *fds = app->extra_fds;
         size_t nfds = app->nextra_fds;
         errno = 0;
@@ -461,6 +432,5 @@ int ui_app_run(struct ui_app *app)
         }
         if (key && app_result(app, ui_app_step(app, key, keys_modifiers()), &result)) break;
     }
-    if (raw) base_raw_enable(previous);
     return result;
 }

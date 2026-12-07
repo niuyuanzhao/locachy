@@ -121,15 +121,14 @@ struct ui_app {
 
     /* Opt-in policies. frame is the entire canvas. on_frame prepares the
      * normal layout, or paints the entire frame when custom_frame owns it. */
-    int min_body_cols, content_top, reserve_notice, sidebar_single_pane, sidebar_group_gap;
-    int retain_frame, capture_keys, esc_back, multi_output, custom_frame;
+    int min_body_cols, content_top, reserve_notice, sidebar_single_pane;
+    int retain_frame, esc_back, multi_output, custom_frame;
     struct ui_rect frame;
     int frame_output, frame_is_input; /* valid during on_frame and row draws */
     uint64_t frame_gen; /* bump when non-row canvas content changes */
     int (*on_wake)(struct ui_app *, enum ui_wake_reason, const struct pollfd *, size_t, void *);
     int (*on_input)(struct ui_app *, const struct ui_input *, void *);
     void (*on_frame)(struct ui_app *, int cols, int rows, void *);
-    int (*pane_rows)(const struct ui_app *, int avail, void *);
 
     /* Internal retained frame snapshot. */
     struct ui_app_layout painted;
@@ -146,8 +145,7 @@ void ui_app_draw(struct ui_app *app);
 int ui_app_step(struct ui_app *app, int key, int mods);
 /* Run until exit (0), opt-in back (UI_APP_BACK), or quit (UI_FORM_QUIT).
  * on_wake runs for wait notifications, including ready fds with a key queued;
- * on_tick still runs first on every pass. Raw capture callbacks drain K_RAW_KEY
- * using base_raw_next (input-raw.h); the previous raw mode is restored on exit. */
+ * on_tick still runs first on every pass. */
 int ui_app_run(struct ui_app *app);
 
 #endif

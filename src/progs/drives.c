@@ -1107,30 +1107,57 @@ static int eject_job(int c, const struct drive *d, const char *name)
     return 0;
 }
 
-/* The control socket: root's only (its folder is 0700, and the peer must
- * be root). */
+/* The control socket: root's only (its folder is 0700, not a link, owned by
+ * this service's uid, and the peer must be a root host/window process). */
 static int control_socket(void)
 {
     char dir[PATH_MAX], parent[PATH_MAX];
     if (base_path_parent(DRIVES_CONTROL, dir, sizeof dir) < 0 ||
         base_path_parent(dir, parent, sizeof parent) < 0) return -1;
-    mkdir(parent, 0755);
+    if (strcmp(parent, "/") && strcmp(parent, ".") && mkdir(parent, 0755) == 0) chmod(parent, 0755);
     if (mkdir(dir, 0700) < 0 && errno != EEXIST) return -1;
-    if (chown(dir, 0, 0) < 0 || chmod(dir, 0700) < 0) return -1;
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    int ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+             st.st_uid == geteuid() && fchown(fd, geteuid(), 0) == 0 && fchmod(fd, 0700) == 0;
+    int saved = errno;
+    if (fd >= 0) close(fd);
+    if (!ok) {
+        errno = saved ? saved : EACCES;
+        return -1;
+    }
     return base_unix_listen(DRIVES_CONTROL, SOCK_SEQPACKET | SOCK_NONBLOCK, 0600);
+}
+
+/* A peer of the control socket: root (the socket is root's alone), and no
+ * container's process even then. */
+static int control_peer_ok(int fd)
+{
+    const uid_t root = 0;
+    const struct base_unix_policy policy = { .uids = &root, .nuids = 1, .proc_root = PROC_ROOT,
+                                             .flags = BASE_UNIX_ALLOW_NO_PIDFD };
+    struct base_unix_peer peer;
+    int ok = base_unix_peer(fd, &policy, &peer) == 0;
+    enum base_cgroup_peer_kind kind = ok ? base_cgroup_peer_kind(peer.cgroup) : BASE_PEER_UNKNOWN;
+    if (!ok || kind == BASE_PEER_CONTAINER || kind == BASE_PEER_UNKNOWN) {
+        const char *why = ok ? peer.cgroup : errno == ESRCH ? "gone" : strerror(errno);
+        say("drives: pid %d (%s) refused: %s%s", (int)peer.id.pid, peer.comm[0] ? peer.comm : "?",
+            ok ? "0::" : "", why);
+        ok = 0;
+    }
+    base_unix_peer_close(&peer);
+    return ok ? 0 : -1;
 }
 
 /* "eject\tPATH" from the file manager: a drive's folder in Drives. */
 static void take_request(int control)
 {
     int c = accept4(control, NULL, NULL, SOCK_CLOEXEC);
-    struct ucred cred;
-    socklen_t len = sizeof cred;
     struct timeval wait = { .tv_sec = 1 };
     char request[PATH_MAX + 16];
     ssize_t n = -1;
     if (c < 0) return;
-    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || cred.uid != 0 ||
+    if (control_peer_ok(c) < 0 ||
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait) < 0 ||
         (n = recv(c, request, sizeof request - 1, 0)) <= 6 || strncmp(request, "eject\t", 6) != 0) {
         close(c);
@@ -1169,19 +1196,7 @@ static void take_request(int control)
     close(c);
 }
 
-static volatile sig_atomic_t stop;
-static void on_term(int sig) { (void)sig; stop = 1; }
-static void on_chld(int sig) { (void)sig; }
-
-static void install_signal_handlers(void)
-{
-    struct sigaction sa = { .sa_handler = on_term };
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
-    sa.sa_handler = on_chld;
-    sa.sa_flags = SA_NOCLDSTOP;
-    sigaction(SIGCHLD, &sa, NULL);
-}
+static int stop;
 
 static int open_lock_watch(void)
 {
@@ -1304,12 +1319,14 @@ int main(int argc, char **argv)
     sigaddset(&sigmask, SIGTERM);
     sigaddset(&sigmask, SIGINT);
     sigaddset(&sigmask, SIGCHLD);
-    int sigfd = -1;
-    if (sigprocmask(SIG_BLOCK, &sigmask, &oldmask) == 0) {
-        sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
-        if (sigfd < 0) sigprocmask(SIG_SETMASK, &oldmask, NULL);
+    int sigfd = sigprocmask(SIG_BLOCK, &sigmask, &oldmask) == 0 ?
+                signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC) : -1;
+    if (sigfd < 0) {
+        say("drives: signalfd failed: %m");
+        if (uevent >= 0) close(uevent);
+        if (control >= 0) close(control);
+        return 1;
     }
-    if (sigfd < 0) install_signal_handlers();
     signal(SIGPIPE, SIG_IGN);
     say("drives: watching for USB drives, eSATA disks and memory cards; mounted in %s", top);
     int need_scan = 1;
@@ -1320,13 +1337,12 @@ int main(int argc, char **argv)
             need_scan = 0;
         }
         struct pollfd p[4] = { { control, POLLIN, 0 }, { uevent, POLLIN, 0 }, { lock_watch, POLLIN, 0 }, { sigfd, POLLIN, 0 } };
-        int timeout = (sigfd >= 0 && uevent >= 0 && lock_watch >= 0 && !any_disk_blocked() && !retry_pending) ? -1 : 2000;
+        int timeout = (uevent >= 0 && lock_watch >= 0 && !any_disk_blocked() && !retry_pending) ? -1 : 2000;
         int ready = poll(p, 4, timeout);
-        if (ready > 0 && sigfd >= 0) {
+        if (ready > 0) {
             if (p[3].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                close(sigfd); sigfd = -1;
-                install_signal_handlers();
-                sigprocmask(SIG_SETMASK, &oldmask, NULL);
+                say("drives: signalfd failed; stopping");
+                stop = 1;
             } else if (p[3].revents & POLLIN) {
                 struct signalfd_siginfo si;
                 ssize_t nr;
@@ -1364,7 +1380,8 @@ int main(int argc, char **argv)
             }
         }
     }
-    if (sigfd >= 0) { close(sigfd); sigprocmask(SIG_SETMASK, &oldmask, NULL); }
+    close(sigfd);
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
     if (lock_watch >= 0) close(lock_watch);
     if (uevent >= 0) close(uevent);
     if (control >= 0) close(control);

@@ -68,6 +68,9 @@ struct glyph_clip glyph_mask_blit(uint32_t *dst, int stride, struct glyph_clip c
 
 const struct font_glyph *font_set_glyph(struct font_set *set, uint32_t cp, int px);
 const struct font_glyph *font_face_glyph(struct font_set *set, FT_Face face, FT_UInt glyph, int px);
+/* Shared "monospace" font set and FT_Library for screen_text and panel_text. */
+struct font_set *font_mono_set(void);
+int font_mono_reload(void);
 #endif
 
 #endif

@@ -98,6 +98,24 @@ int main(int argc, char **argv)
     push(K_DOWN, 0, NULL); push('\n', 0, NULL); push(27, 0, NULL); filesearch_menu();
     CHECK(qhead == qtail && filesearch_ui.scope == 0 && !*filesearch_ui.root);
     push(27, 0, NULL); filesearch_menu(); CHECK(qhead == qtail && !*filesearch_ui.root);
+    /* Single form: editing fields and activating Start search starts the search
+     * directly from one form screen (no prompt chain). */
+    filesearch_ui.scope = 2;
+    char *saved_include = filesearch_ui.include;
+    free(filesearch_ui.pattern); filesearch_ui.pattern = strdup("");
+    filesearch_ui.include = strdup("*");
+    push('\n', 0, NULL); /* edit Find */
+    push('s', 0, NULL); push('u', 0, NULL); push('b', 0, NULL); push('\n', 0, NULL);
+    for (int step = 0; step < 10; step++) push(K_DOWN, 0, NULL); /* -> Start search */
+    push('\n', 0, NULL);
+    filesearch_menu();
+    CHECK(qhead == qtail && !strcmp(filesearch_ui.pattern, "sub") && filesearch_ui.scope == 2);
+    filesearch_test_wait();
+    CHECK(edit_filesearch_count(filesearch_ui.search) >= 1);
+    kept = filesearch_ui.search;
+    free(filesearch_ui.pattern); filesearch_ui.pattern = strdup("needle");
+    free(filesearch_ui.include); filesearch_ui.include = saved_include;
+    filesearch_ui.scope = 0;
     /* startSearch: a folder that is not there is not searched (Kate's error). */
     free(filesearch_ui.root); filesearch_ui.root = strdup(at_dir("missing"));
     push('\n', 0, NULL); CHECK(!filesearch_start_ui() && qhead == qtail && filesearch_ui.search == kept);

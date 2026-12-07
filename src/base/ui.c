@@ -210,7 +210,7 @@ static int edit_replace(struct ui_edit *e, const char *src, int atomic, int lega
         if (cp == 0xfffd && p - from == 1) { if (!(flags & UI_EDIT_PATH_BYTES)) continue; cp = *from; }
         int control = cp < 0x20 || cp == 0x7f || (!legacy && cp >= 0x80 && cp < 0xa0 &&
                       (!(flags & UI_EDIT_PATH_BYTES) || p - from != 1));
-        if (control && !(cp == '\n' && (flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER)))) continue;
+        if (control && !(cp == '\n' && (flags & UI_EDIT_SHIFT_ENTER))) continue;
         if (spec && spec->allow && !spec->allow(cp, e->arg)) continue;
         size_t bytes = (size_t)(p - from);
         if (bytes > cap - n || (spec && spec->max_chars && chars >= spec->max_chars)) { if (atomic) n = 0; break; }
@@ -248,7 +248,7 @@ static size_t edit_cells(const struct ui_edit *e, size_t start, int col, int row
     size_t len = strlen(e->text);
     unsigned flags = edit_flags(e);
     int x = 0, y = 0, width = e->area.cols, revealed = (flags & UI_EDIT_PASSWORD) && e->reveal;
-    int multiline = flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER);
+    int multiline = flags & UI_EDIT_SHIFT_ENTER;
     size_t lo = e->anchor < e->caret ? e->anchor : e->caret, hi = e->anchor > e->caret ? e->anchor : e->caret;
     for (size_t i = start < len ? start : len; i <= len;) {
         const unsigned char *p = text + i;
@@ -291,7 +291,7 @@ void ui_edit_draw(struct ui_edit *e, struct ui_rect area, uint32_t fg, uint32_t 
     size_t len = strlen(e->text);
     if (e->caret > len) e->caret = len;
     if (e->anchor > len) e->anchor = len;
-    if (!(flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER))) {
+    if (!(flags & UI_EDIT_SHIFT_ENTER)) {
         int room = area.cols - 1;
         e->view = e->caret;
         while (e->view) {
@@ -464,8 +464,7 @@ static int edit_step(struct ui_edit *e, const struct ui_input *in, int legacy,
     const char *typed = keys_typed(key);
     char byte[] = { (char)key, 0 };
     if (key >= 0x80 && key <= 0xff && (flags & UI_EDIT_PATH_BYTES)) typed = byte;
-    if ((key == '\n' || key == '\r') && ((flags & UI_EDIT_SHIFT_ENTER) ? (mods & KEYS_SHIFT) :
-                                          (flags & UI_EDIT_MULTILINE))) typed = "\n";
+    if ((key == '\n' || key == '\r') && (flags & UI_EDIT_SHIFT_ENTER) && (mods & KEYS_SHIFT)) typed = "\n";
     if (!typed || (!legacy && (mods & (KEYS_CTRL | KEYS_META | KEYS_ALT)) && !(mods & KEYS_ALTGR)) ||
         (legacy && key == '"' && e->arg)) return 0;
     if (legacy && e->anchor != e->caret) ui_edit_replace(e, "");
@@ -827,7 +826,6 @@ static int menu_run(int col, int row, const char *const *items, const struct com
     int label_w = w, output = screen_is_extended() ? screen_output_current() : 0;
     int cols = screen_cols(), rows = screen_rows();
     if (!n || cols <= 0 || rows <= 0) return -1;
-    while (commands && sel + 1 < n && (commands[sel].state & UI_CMD_SEPARATOR)) sel++;
     w += (sw ? sw + 2 : 0) + 2;
     int min_row = rows > 1, visible = n < rows - min_row ? n : rows - min_row;
     if (w > cols) w = cols;
@@ -845,7 +843,7 @@ static int menu_run(int col, int row, const char *const *items, const struct com
                 uint32_t dim = selected ? fg : theme_rgb(THEME_DIM, 0x8090A0);
                 screen_fill(col, row + i, w, 1, bg);
                 unsigned state = commands ? commands[top + i].state : 0;
-                if (state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR)) fg = dim;
+                if (state & UI_CMD_DISABLED) fg = dim;
                 screen_text(col + 1, row + i, commands ? commands[top + i].label : items[top + i], fg, bg);
                 if (sw && commands && commands[top + i].shortcut && *commands[top + i].shortcut &&
                     col + 3 + label_w < col + w)
@@ -860,9 +858,7 @@ static int menu_run(int col, int row, const char *const *items, const struct com
         if (act == ACT_QUIT) { if (key == K_CLOSE) key_close_kept(); return UI_MENU_QUIT; }
         if (key == K_REPAINT) { drawn_top = -1; continue; }
         if (key == K_UP || key == K_DOWN) {
-            int dir = key == K_UP ? -1 : 1;
-            do sel = (sel + dir + n) % n;
-            while (commands && sel != drawn_sel && (commands[sel].state & UI_CMD_SEPARATOR));
+            sel = (sel + (key == K_UP ? -1 : 1) + n) % n;
             if (sel < top) top = sel;
             if (sel >= top + visible) top = sel - visible + 1;
             continue;
@@ -892,7 +888,7 @@ static int menu_run(int col, int row, const char *const *items, const struct com
                 if (armed) sel = top + e->row - row;
             }
         }
-        if (pick >= 0 && (!commands || !(commands[pick].state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR)))) {
+        if (pick >= 0 && (!commands || !(commands[pick].state & UI_CMD_DISABLED))) {
             if (out_col) *out_col = col + w;
             if (out_row) *out_row = row + (pick - top);
             return pick;
@@ -919,12 +915,12 @@ const struct ui_command *ui_command_match(const struct ui_command_set *set, int 
     for (size_t i = 0; i < set->count; i++) {
         const struct ui_command *c = &set->commands[i];
         if (action && action == c->action)
-            return command_state(set, c) & (UI_CMD_HIDDEN | UI_CMD_DISABLED | UI_CMD_SEPARATOR) ? NULL : c;
+            return command_state(set, c) & (UI_CMD_HIDDEN | UI_CMD_DISABLED) ? NULL : c;
     }
     mods &= KEYS_CTRL | KEYS_SHIFT | KEYS_ALT | KEYS_ALTGR | KEYS_META;
     for (size_t i = 0; i < set->count; i++) {
         const struct ui_command *c = &set->commands[i];
-        if (command_state(set, c) & (UI_CMD_HIDDEN | UI_CMD_DISABLED | UI_CMD_SEPARATOR)) continue;
+        if (command_state(set, c) & (UI_CMD_HIDDEN | UI_CMD_DISABLED)) continue;
         for (size_t k = 0; k < c->nchords; k++)
             if (key == c->chords[k].key && mods == c->chords[k].mods) return c;
     }
@@ -937,7 +933,7 @@ int ui_command_invoke(const struct ui_command_set *set, int id)
         const struct ui_command *c = &set->commands[i];
         if (c->id != id) continue;
         unsigned state = command_state(set, c);
-        if (state & (UI_CMD_HIDDEN | UI_CMD_DISABLED | UI_CMD_SEPARATOR)) return 0;
+        if (state & (UI_CMD_HIDDEN | UI_CMD_DISABLED)) return 0;
         if (state & UI_CMD_SUBMENU) return c->submenu ? ui_command_menu(c->submenu, 2, 2) : 0;
         return set->invoke ? set->invoke(id, set->arg) : 0;
     }
@@ -949,10 +945,8 @@ static void command_caption(const struct ui_command_set *set, const struct ui_co
 {
     const char *mark = state & UI_CMD_RADIO ? (state & UI_CMD_CHECKED ? "(*) " : "( ) ") :
                        state & UI_CMD_CHECKED ? "[x] " : "";
-    int separator = state & UI_CMD_SEPARATOR;
-    const char *label = separator ? (toolbar ? "|" : "-----") : command_label(set, c);
-    snprintf(out, size, "%s%s%s%s%s", toolbar ? " " : "", separator && !toolbar ? "" : mark,
-             label, (toolbar || !separator) && (state & UI_CMD_SUBMENU) ? " >" : "", toolbar ? " " : "");
+    snprintf(out, size, "%s%s%s%s%s", toolbar ? " " : "", mark,
+             command_label(set, c), (state & UI_CMD_SUBMENU) ? " >" : "", toolbar ? " " : "");
 }
 
 static int command_menu_run(const struct ui_command_set *set, int col, int row, int nested)
@@ -966,7 +960,7 @@ static int command_menu_run(const struct ui_command_set *set, int col, int row, 
         const struct ui_command *c = &set->commands[i];
         unsigned state = command_state(set, c);
         if (!(c->projections & UI_CMD_MENU) || (state & UI_CMD_HIDDEN)) continue;
-        items[n] = (struct command_menu_item){ .shortcut = (state & UI_CMD_SEPARATOR) ? NULL : c->shortcut,
+        items[n] = (struct command_menu_item){ .shortcut = c->shortcut,
             .state = state, .id = c->id, .submenu = c->submenu };
         command_caption(set, c, state, 0, items[n++].label, sizeof items[0].label);
     }
@@ -999,7 +993,7 @@ int ui_command_draw(const struct ui_command_set *set, unsigned projection, struc
         if (!(c->projections & projection) || (state & UI_CMD_HIDDEN)) continue;
         char name[256];
         command_caption(set, c, state, 1, name, sizeof name);
-        int width = ui_cells(name), disabled = state & (UI_CMD_DISABLED | UI_CMD_SEPARATOR);
+        int width = ui_cells(name), disabled = state & UI_CMD_DISABLED;
         if (area.rows <= 0 || width > area.cols - (x - area.col)) break;
         screen_fill(x, area.row, width, 1, bg);
         screen_text(x, area.row, name, disabled ? theme_rgb(THEME_DIM, 0x8090A0) : fg, bg);
@@ -1015,7 +1009,6 @@ int ui_log_init(struct ui_log *l, const struct ui_log_spec *spec, void *arg)
     if (!l->spec.tail_bytes) l->spec.tail_bytes = 65536;
     if (!l->spec.max_lines) l->spec.max_lines = 256;
     if (!l->spec.max_line) l->spec.max_line = 1024;
-    if (!l->spec.read_budget) l->spec.read_budget = 65536;
     if (l->spec.max_line == SIZE_MAX || l->spec.max_lines >= SIZE_MAX / (l->spec.max_line + 1)) {
         errno = EOVERFLOW;
         return -1;
@@ -1055,8 +1048,7 @@ void ui_log_reset(struct ui_log *l)
 static void log_line_display(const struct ui_log *l, char *out)
 {
     size_t stride = l->spec.max_line + 1;
-    if (l->spec.map_line) { out[0] = '\0'; l->spec.map_line(l->pending, out, stride, l->arg); out[stride - 1] = '\0'; }
-    else base_copy_z(out, stride, l->pending);
+    base_copy_z(out, stride, l->pending);
     if (l->spec.flags & UI_LOG_SANITIZE) {
         char *dst = out;
         const unsigned char *p = (const unsigned char *)out, *end = p + strlen(out);
@@ -1091,8 +1083,7 @@ int ui_log_feed(struct ui_log *l, const char *bytes, size_t size)
 {
     if (!l->pending || (size && !bytes)) { errno = EINVAL; return -1; }
     size_t old = l->count + !!l->used;
-    int follow = (l->spec.flags & UI_LOG_FOLLOW_ALWAYS) ||
-                 ((l->spec.flags & UI_LOG_FOLLOW_IF_AT_END) && (l->top >= old || l->view_rows >= old - l->top));
+    int follow = (l->spec.flags & UI_LOG_FOLLOW_IF_AT_END) && (l->top >= old || l->view_rows >= old - l->top);
     for (size_t i = 0; i < size; i++) {
         unsigned char c = (unsigned char)bytes[i];
         int after_cr = l->cr;
@@ -1127,7 +1118,7 @@ int ui_log_tail_fd(struct ui_log *l, int fd)
     if (fstat(fd, &st) < 0) return -1;
     if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
     if (l->cached && stat_matches(&st, l->dev, l->ino, l->file_size, l->mtime_sec, l->mtime_ns)) return 0;
-    size_t window = l->spec.tail_bytes < l->spec.read_budget ? l->spec.tail_bytes : l->spec.read_budget;
+    size_t window = l->spec.tail_bytes;
     size_t size = (uintmax_t)st.st_size <= window ? (size_t)st.st_size : window, skip = 0;
     off_t from = st.st_size - (off_t)size;
     char *buf = malloc(size ? size : 1);
@@ -1157,12 +1148,12 @@ int ui_log_tail_fd(struct ui_log *l, int fd)
                       st.st_mtim.tv_sec, st.st_mtim.tv_nsec)) { err = EAGAIN; goto fail; }
     size_t top = l->top, old = l->count + !!l->used;
     unsigned flags = l->spec.flags;
-    if ((flags & UI_LOG_FOLLOW_IF_AT_END) && !(flags & UI_LOG_FOLLOW_ALWAYS) &&
+    if ((flags & UI_LOG_FOLLOW_IF_AT_END) &&
         top < old && l->view_rows < old - top) l->spec.flags &= ~UI_LOG_FOLLOW_IF_AT_END;
     ui_log_reset(l);
     ui_log_feed(l, buf + skip, size - skip);
     free(buf);
-    if (!(l->spec.flags & (UI_LOG_FOLLOW_IF_AT_END | UI_LOG_FOLLOW_ALWAYS))) {
+    if (!(l->spec.flags & UI_LOG_FOLLOW_IF_AT_END)) {
         size_t len = l->count + !!l->used, max = len > l->view_rows ? len - l->view_rows : 0;
         l->top = top < max ? top : max;
     }

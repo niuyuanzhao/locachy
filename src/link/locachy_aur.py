@@ -19,8 +19,12 @@ RPC_DEP_FIELDS = ("Depends", "MakeDepends", "CheckDepends")
 
 
 def fetch(url, net=None):
-    cmd = ["curl", "-fsS", "--max-time", "30", "--max-filesize", str(upstream.MAX_FILE_BYTES), url]
-    result = subprocess.run(net(cmd) if net else cmd, capture_output=True, text=True, timeout=40)
+    import locachy_network
+    cmd = locachy_network.https_argv(
+        url, max_time=30, max_bytes=upstream.MAX_FILE_BYTES,
+        netns_policy=net, drop=os.geteuid() == 0,
+    )
+    result = subprocess.run(cmd, capture_output=True, text=True, cwd="/", timeout=40)
     if result.returncode:
         raise RuntimeError(f"the AUR did not answer: {result.stderr.strip() or result.returncode}")
     return result.stdout

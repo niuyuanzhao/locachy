@@ -80,6 +80,7 @@ LOCAL_DB = "/var/lib/pacman/local"
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
 import locachy_config  # noqa: E402
+import locachy_network  # noqa: E402
 import locachy_stack  # noqa: E402
 import locachy_transaction as state  # noqa: E402
 from locachy_transaction import KEYS_REFUSED, MAX_RECORD_BYTES, inherited_domain_fds  # noqa: E402
@@ -864,16 +865,17 @@ def recipe_outputs(recipes=None):
 
 def fetch_upstream(url, *, max_bytes, timeout, attempts=3):
     """Fetch bounded upstream recipe data inside locachy-net with retries."""
-    command = in_net(["curl", "--fail", "--silent", "--show-error", "--location",
-                      "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0",
-                      "--max-time", str(timeout), "--max-filesize", str(max_bytes), url])
+    command = locachy_network.https_argv(
+        url, max_bytes=max_bytes, max_time=timeout, max_redirs=0,
+        netns_policy=in_net, drop=os.geteuid() == 0,
+    )
     why = ""
     for attempt in range(attempts):
         if attempt:
             time.sleep(3)
         try:
             p = lsys.capture_command(command, deadline=time.monotonic() + timeout + 2,
-                                     max_output=max_bytes, check=False, stderr_limit=sys.maxsize)
+                                     max_output=max_bytes, cwd="/", check=False, stderr_limit=sys.maxsize)
         except subprocess.TimeoutExpired:
             why = f"no answer in {timeout} s"
             continue
@@ -1555,9 +1557,11 @@ def cmd_search(terms):
             seen.add(pkg)
             print("\t".join([pkg, "repo", pkg, "", f"/usr/bin/{pkg}", "", "1", summary.replace("\t", " ")]))
     if len(q) >= 2:
-        pa = subprocess.run(in_net(["curl", "-fsS", "--max-time", "10",
-                                    "https://aur.archlinux.org/rpc/v5/search/" + urllib.parse.quote(q)]),
-                            capture_output=True, text=True)
+        aur_cmd = locachy_network.https_argv(
+            "https://aur.archlinux.org/rpc/v5/search/" + urllib.parse.quote(q),
+            max_time=10, max_bytes=2 * 1024 * 1024, netns_policy=in_net, drop=os.geteuid() == 0,
+        )
+        pa = subprocess.run(aur_cmd, capture_output=True, text=True, cwd="/")
         if pa.returncode == 0:
             try:
                 results = sorted(json.loads(pa.stdout).get("results", []),

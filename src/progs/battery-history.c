@@ -16,15 +16,24 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "base.h"
 #include "battery-controller.h"
@@ -32,6 +41,187 @@
 #include "battery-model-pins.h"
 #include "battery-tflite.h"
 #include "file-io.h"
+
+/* Durability of an unlink in the history directory (writes go through
+ * conf_write_atomic, which syncs the directory itself). */
+static int bat_sync_history_dir(void)
+{
+    int fd = open(bat_history_dir(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    return rc;
+}
+
+/* charge_behaviour has a separate software hysteresis and sleep-release policy. */
+static int bat_write_charge_mode(const struct bat_device *b, const char *value,
+                                 char *path, size_t size)
+{
+    char buf[40];
+    int n = snprintf(buf, sizeof buf, "%s\n", value);
+    if (n <= 0 || (size_t)n >= sizeof buf ||
+        bat_path(path, size, "%s/%s/charge_behaviour", power_supply_root(), b->name) != 0)
+        return -1;
+    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    ssize_t written = write(fd, buf, (size_t)n);
+    int closed = close(fd);
+    return written == n && closed == 0 ? 0 : -1;
+}
+
+static const char *bat_charge_behaviour_name(enum bat_charge_behaviour bh)
+{
+    if (bh == BAT_BEHAV_AUTO) return "auto";
+    if (bh == BAT_BEHAV_INHIBIT) return "inhibit-charge";
+    return NULL;
+}
+
+/* Write "auto" or "inhibit-charge" to charge_behaviour, skipping the write when
+ * already at target and verifying readback afterwards. Updates b's cached
+ * charge_behaviour fields.
+ *
+ * A real kernel sysfs file receives a bare mode name ("auto\n" or
+ * "inhibit-charge\n") and formats the full bracketed list on readback
+ * ("auto [inhibit-charge]"). Device-free unit tests that back sysfs with plain
+ * regular files may define BAT_CHARGE_BEHAVIOUR_AFTER_WRITE(path, mode) to
+ * emulate that kernel readback formatting after the real write completes. */
+#ifndef BAT_CHARGE_BEHAVIOUR_AFTER_WRITE
+#define BAT_CHARGE_BEHAVIOUR_AFTER_WRITE(path, mode) ((void)0)
+#endif
+
+static int bat_write_charge_behaviour(struct bat_device *b,
+                                      enum bat_charge_behaviour target)
+{
+    const char *mode = bat_charge_behaviour_name(target);
+    char path[512];
+    if (!b || !b->present || b->is_offline_pack || b->is_peripheral || !mode ||
+        bat_probe_charge_behaviour(b, 1) != 0)
+        return -1;
+    if (b->charge_behaviour == target) return 0;
+    if (bat_write_charge_mode(b, mode, path, sizeof path) != 0) return -1;
+    BAT_CHARGE_BEHAVIOUR_AFTER_WRITE(path, mode);
+    return bat_probe_charge_behaviour(b, 0) == 0 && b->charge_behaviour == target ? 0 : -1;
+}
+
+static int bat_save_pack_meta(const struct bat_device *b, int inserted, int64_t ts)
+{
+    if (!bat_safe_name(b->pack_id) || b->is_peripheral) return -1;
+    (void)mkdir(bat_history_dir(), 0755);
+    char path[560], buf[1024];
+    if (bat_path(path, sizeof path, "%s/%s.meta", bat_history_dir(), b->pack_id) != 0) return -1;
+    int len = snprintf(buf, sizeof buf,
+                       "pack_id=%s\nslot=%s\ninserted=%d\nlast_seen=%lld\n"
+                       "vendor=%s\nmodel=%s\nserial=%s\ntechnology=%s\n"
+                       "capacity_decipct=%d\nenergy_now_mwh=%d\nenergy_full_mwh=%d\n"
+                       "energy_design_mwh=%d\nvoltage_design_mv=%d\ncycles=%d\n",
+                       b->pack_id, b->name, inserted ? 1 : 0, (long long)ts,
+                       b->vendor, b->model, b->serial, b->technology,
+                       b->capacity_decipct,
+                       bat_milli(b->energy_now_wh, 1, -1), bat_milli(b->energy_full_wh, 0, -1),
+                       bat_milli(b->energy_design_wh, 0, -1), bat_milli(b->voltage_design_v, 0, -1),
+                       b->cycles);
+    if (len <= 0 || (size_t)len >= sizeof buf) return -1;
+    return conf_write_atomic(path, buf, (size_t)len, 0644);
+}
+
+/* Drop rows older than cutoff (column 1, or column 2 for events.tsv) and
+ * republish the file through the one atomic writer. */
+static void bat_compact_file(const char *path, int64_t cutoff)
+{
+    FILE *in = fopen(path, "r");
+    if (!in) return;
+    struct stat st;
+    if (fstat(fileno(in), &st) != 0 || st.st_size < 0) {
+        fclose(in);
+        return;
+    }
+    size_t cap = (size_t)st.st_size + 1;
+    char *buf = malloc(cap), line[256];
+    if (!buf) {
+        fclose(in);
+        return;
+    }
+    size_t len = 0;
+    int ok = 1;
+    while (fgets(line, sizeof line, in)) {
+        long long ts = 0;
+        char kind[24];
+        int keep = (sscanf(line, "%lld", &ts) == 1 && ts >= cutoff) ||
+                   (sscanf(line, "%23[^\t]\t%lld", kind, &ts) == 2 && ts >= cutoff);
+        if (!keep) continue;
+        size_t n = strlen(line);
+        if (len + n >= cap) { /* the file grew while compacting: keep it as it is */
+            ok = 0;
+            break;
+        }
+        memcpy(buf + len, line, n);
+        len += n;
+    }
+    if (ferror(in)) ok = 0;
+    fclose(in);
+    if (ok && conf_write_atomic(path, buf, len, 0644) != 0)
+        fprintf(stderr, "battery-history: cannot compact %s: %s\n", path, strerror(errno));
+    free(buf);
+}
+
+/* The append writer of the sample and event logs: rows go to the end of
+ * <history>/<name>.tsv (fopen "a", the directory created first); after the
+ * rows, bat_append_close compacts a file past cap bytes through the one atomic
+ * writer, keeping rows from ts - BAT_KEEP_SECONDS (no compaction for an
+ * invalid ts). */
+static FILE *bat_append_open(const char *name, char *path, size_t size)
+{
+    (void)mkdir(bat_history_dir(), 0755);
+    return bat_path(path, size, "%s/%s.tsv", bat_history_dir(), name) == 0 ? fopen(path, "a") : NULL;
+}
+
+static int bat_append_close(FILE *f, int wrote, const char *path, int64_t ts, long cap)
+{
+    long pos = ftell(f);
+    if (fclose(f) != 0 || !wrote) return -1;
+    if (ts >= 946684800LL && pos > cap) bat_compact_file(path, ts - BAT_KEEP_SECONDS);
+    return 0;
+}
+
+/* Append a batch of samples for pack_id in a single open/write/close. */
+static int bat_append_samples_batch(const char *pack_id, const struct bat_sample *samples, int count)
+{
+    if (!bat_safe_name(pack_id)) return -1;
+    if (count <= 0) return 0;
+    char path[560];
+    FILE *f = samples ? bat_append_open(pack_id, path, sizeof path) : NULL;
+    if (!f) return -1;
+    int64_t last_ts = 0;
+    int rc = 0;
+    for (int i = 0; i < count && rc >= 0; i++) {
+        const struct bat_sample *s = &samples[i];
+        if (s->ts < 946684800LL) continue;
+        rc = fprintf(f, "%lld\t%d\t%d\t%d\t%d\t%c\t%d\t%d\n", (long long)s->ts, s->decipct, s->power_mw,
+                     s->energy_mwh, s->voltage_mv, s->state, s->ac, !!s->ac_verified);
+        if (rc >= 0) last_ts = s->ts;
+    }
+    return bat_append_close(f, rc >= 0, path, last_ts, BAT_COMPACT_BYTES);
+}
+
+static int bat_append_sample(const char *pack_id, const struct bat_sample *s)
+{
+    return s->ts < 946684800LL ? -1 : bat_append_samples_batch(pack_id, s, 1);
+}
+
+static int bat_append_handoff(const char *kind, int64_t ts, const char *slot,
+                              const char *pack_a, int dpct_a,
+                              const char *pack_b, int dpct_b)
+{
+    char path[560];
+    FILE *f = ts >= 946684800LL ? bat_append_open("events", path, sizeof path) : NULL;
+    if (!f) return -1;
+    int rc = fprintf(f, "%s\t%lld\t%s\t%s\t%d\t%s\t%d\n",
+                     kind, (long long)ts,
+                     (slot && slot[0]) ? slot : "-",
+                     (pack_a && pack_a[0]) ? pack_a : "-", dpct_a,
+                     (pack_b && pack_b[0]) ? pack_b : "-", dpct_b);
+    return bat_append_close(f, rc >= 0, path, ts, BAT_COMPACT_BYTES / 4);
+}
 
 #define BAT_FLUSH_INTERVAL_SEC 600   /* flush buffered .tsv samples every 10 min */
 #define BAT_STATIC_REFRESH_SEC 1800  /* re-read static EC attrs every 30 min */

@@ -327,6 +327,33 @@ const struct font_glyph *font_set_glyph(struct font_set *set, uint32_t cp, int p
     return font_face_glyph(set, face, glyph, px);
 }
 
+static FT_Library mono_lib;
+static struct font_set *mono_set;
+static int mono_tried;
+
+struct font_set *font_mono_set(void)
+{
+    if (!mono_tried) {
+        mono_tried = 1;
+        if (FT_Init_FreeType(&mono_lib) == 0)
+            mono_set = font_set_new(mono_lib, "monospace", 0, 0);
+    }
+    return mono_set;
+}
+
+int font_mono_reload(void)
+{
+    if (mono_set && font_config_reload() > 0) {
+        struct font_set *fresh = font_set_new(mono_lib, "monospace", 0, 0);
+        if (fresh) {
+            font_set_free(mono_set);
+            mono_set = fresh;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int font_lang_present(const char *lang)
 {
     FcConfig *config = FcInitLoadConfigAndFonts();

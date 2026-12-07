@@ -49,7 +49,7 @@ int ui_label_mnemonic(const char *label, char *out, size_t size);
 
 enum ui_edit_flags {
     UI_EDIT_RANGE = 1u << 0, UI_EDIT_PASSWORD = 1u << 1, UI_EDIT_NO_COPY = 1u << 2,
-    UI_EDIT_PASTE = 1u << 3, UI_EDIT_PRIMARY_PASTE = 1u << 4, UI_EDIT_MULTILINE = 1u << 5,
+    UI_EDIT_PASTE = 1u << 3, UI_EDIT_PRIMARY_PASTE = 1u << 4,
     UI_EDIT_SHIFT_ENTER = 1u << 6, UI_EDIT_READLINE = 1u << 7, UI_EDIT_PATH_WORD = 1u << 8,
     UI_EDIT_IME = 1u << 9, UI_EDIT_PATH_BYTES = 1u << 10,
     UI_EDIT_SECRET_LINE = 1u << 11, /* atomic typing, Ctrl+A selects, raw Ctrl+U clears */
@@ -108,7 +108,7 @@ void ui_list_draw(struct ui_list *);
 void ui_list_visible(struct ui_list *, int *first, int *last); /* [first,last), -1 if empty */
 struct ui_rect ui_list_item_rect(const struct ui_list *, int item); /* clipped to area */
 
-enum ui_command_projection { UI_CMD_MENU = 1, UI_CMD_FOOTER = 2, UI_CMD_TOOLBAR = 4, UI_CMD_HELP = 8 };
+enum ui_command_projection { UI_CMD_MENU = 1, UI_CMD_TOOLBAR = 4, UI_CMD_HELP = 8 };
 enum ui_command_state {
     UI_CMD_HIDDEN = 1, UI_CMD_DISABLED = 2, UI_CMD_CHECKED = 4, UI_CMD_RADIO = 8,
     UI_CMD_SUBMENU = 16, UI_CMD_SEPARATOR = 32,
@@ -140,13 +140,11 @@ int ui_command_help(const struct ui_command_set *, const char *title);
 
 enum ui_log_flags {
     UI_LOG_CR_REPLACE = 1, UI_LOG_CR_RECORD = 2, UI_LOG_FOLLOW_IF_AT_END = 4,
-    UI_LOG_FOLLOW_ALWAYS = 8, UI_LOG_SANITIZE = 16, UI_LOG_KEEP_RAW_COPY = 32,
+    UI_LOG_SANITIZE = 16, UI_LOG_KEEP_RAW_COPY = 32,
 };
 struct ui_log_spec {
-    size_t tail_bytes, max_lines, max_line, read_budget;
+    size_t tail_bytes, max_lines, max_line;
     unsigned flags;
-    /* Map into caller-provided display storage; NULL uses the record unchanged. */
-    void (*map_line)(const char *record, char *line, size_t size, void *);
     void (*on_record)(const char *record, void *);
     uint32_t (*color)(const char *line, void *);
 };
@@ -160,7 +158,7 @@ struct ui_log {
     int cached, cr;
 };
 /* Feed and fd operations return -1 on failure, 0 unchanged, 1 changed.
- * Descriptors are borrowed. tail uses pread up to min(tail_bytes, read_budget)
+ * Descriptors are borrowed. tail uses pread up to tail_bytes
  * plus one boundary byte. */
 int ui_log_init(struct ui_log *, const struct ui_log_spec *, void *arg);
 void ui_log_reset(struct ui_log *);
@@ -228,7 +226,7 @@ struct ui_prompt {
 int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size);
 
 /* --- Modal button dialog / confirm --- */
-enum ui_ask_flags { UI_ASK_EXPLICIT = 1, UI_ASK_OUTSIDE_CANCEL = 2, UI_ASK_CENTER = 4,
+enum ui_ask_flags { UI_ASK_OUTSIDE_CANCEL = 2, UI_ASK_CENTER = 4,
                     UI_ASK_MNEMONIC = 8 };
 struct ui_buttons {
     const char *bar_title, *title, *text;
@@ -289,14 +287,10 @@ struct ui_pick {
     /* NULL draws the standard row/heading. item == -1 for a heading. */
     void (*draw_row)(int item, const char *label, int selected, int current,
                      struct ui_rect area, void *arg);
-    /* Enter/activation: 1 returns the item, 0 stays, -1 cancels, UI_FORM_QUIT quits. */
-    int (*on_accept)(int item, int key, int mods, void *arg);
     int single_click; /* activate on first press instead of double click */
     struct ui_rect bounds; /* positive cols/rows selects an overlay */
     struct ui_edit *query; /* optional caller-owned editor; implies filterable */
     ui_row_id (*id)(int item, void *arg);
-    int (*in_scope)(int item, ui_row_id scope, void *arg);
-    ui_row_id (*child_scope)(int item, void *arg); /* nonzero: descend, not accept */
     int (*on_event)(const struct ui_input *, int item, void *arg); /* on_key return contract, includes wake */
 };
 struct ui_pick_state {
@@ -306,9 +300,6 @@ struct ui_pick_state {
     size_t capacity;
     int initialized;
     char filter[128];
-    ui_row_id path[32];
-    ui_row_id path_focus[32];
-    size_t depth;
 };
 /* Zero-initialize state; draw refreshes borrowed data. Dispose after use. */
 int ui_pick_draw(const struct ui_pick *, struct ui_pick_state *);

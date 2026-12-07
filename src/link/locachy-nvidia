@@ -14,6 +14,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
 import locachy_config  # noqa: E402
+import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 from locachy_stack import local_db_records, published_mismatch  # noqa: E402
 import locachy_jobs  # noqa: E402
@@ -91,12 +92,12 @@ def installed_driver_packages():
 
 
 def _vendor_fetch(url, limit, seconds, output=subprocess.PIPE):
-    cmd = ["curl", "--disable", "-fsS", "--proto", "=https", "--tlsv1.2",
-           "--connect-timeout", "15", "--max-time", str(seconds), "--max-filesize", str(limit), "--", url]
-    if os.geteuid() == 0:
-        cmd = lsys.nobody_argv(cmd)
-    cmd = lsys.netns_argv(cmd, required=True,
-                          disable_env="LOCACHY_NVIDIA_NO_NETNS" if root_path() != Path("/") else None)
+    disable_env = "LOCACHY_NVIDIA_NO_NETNS" if root_path() != Path("/") else None
+    cmd = locachy_network.https_argv(
+        url, max_bytes=limit, max_time=seconds, connect_timeout=15,
+        drop=os.geteuid() == 0,
+        netns_policy=lambda argv: lsys.netns_argv(argv, required=True, disable_env=disable_env),
+    )
     result = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, cwd="/", timeout=seconds + 2)
     if result.returncode:
         raise RuntimeError(f"{url}: {result.stderr.decode(errors='replace').strip() or result.returncode}")

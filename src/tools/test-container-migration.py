@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Execute make.sh configuration migrations on private files only."""
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -21,42 +22,87 @@ class Migration(unittest.TestCase):
         end = text.index('\nfor conf in ', start)
         self.script = self.root / "migrate"
         self.script.write_text("#!/bin/sh\nset -eu\n" + text[start:end] + '\nmigrate_conf "$1"\n')
-        self.config = self.root / "edge.conf"
+        self.config = self.root / "sample.conf"
+        self.env = dict(os.environ, LOCACHY_CONFIG=str(SOURCE / "link/locachy_config.py"))
 
     def run_migration(self):
-        r = subprocess.run(["sh", str(self.script), str(self.config)], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["sh", str(self.script), str(self.config)], env=self.env,
+                           capture_output=True, text=True, timeout=5)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return self.config.read_text()
 
-    def test_shipped_empty_and_missing_arguments_upgrade(self):
-        for arguments in ('arguments=""\n', ""):
-            before = '# custom note\npackage="microsoft-edge-stable-bin"\ncommand="/usr/bin/microsoft-edge-stable"\nnetwork="0"\n' + arguments
-            self.config.write_text(before)
-            after = self.run_migration()
-            self.assertIn('arguments="--ozone-platform=wayland"', after)
-            self.assertIn('network="0"', after)
-            self.assertIn('# custom note', after)
-            self.assertEqual(after, self.run_migration())
-
-    def test_custom_command_or_arguments_are_unchanged(self):
-        for package, command, args in (("microsoft-edge-stable-bin", "/usr/bin/microsoft-edge-stable", "--ozone-platform=x11"),
-                                      ("microsoft-edge-stable-bin", "/custom/edge", ""),
-                                      ("firefox", "/usr/bin/microsoft-edge-stable", "")):
-            before = f'package="{package}"\ncommand="{command}"\narguments="{args}"\n'
-            self.config.write_text(before)
-            self.assertEqual(self.run_migration(), before)
-
-    def test_duplicate_custom_arguments_are_not_overwritten(self):
-        before = 'package="microsoft-edge-stable-bin"\ncommand="/usr/bin/microsoft-edge-stable"\narguments=""\narguments="--custom"\n'
+    def test_packages_split_into_package_and_extras(self):
+        before = '# custom note\npackages="alpha beta gamma"\ncommand="/usr/bin/alpha"\nnetwork="0"\n'
         self.config.write_text(before)
-        self.assertEqual(self.run_migration(), before)
-
-    def test_legacy_split_retains_existing_platform(self):
-        self.config.write_text('packages="microsoft-edge-stable-bin"\ncommand="/usr/bin/microsoft-edge-stable --ozone-platform=wayland --custom"\n')
         after = self.run_migration()
-        self.assertIn('package="microsoft-edge-stable-bin"', after)
-        self.assertIn('arguments="--ozone-platform=wayland --custom"', after)
+        self.assertNotIn("packages=", after)
+        self.assertIn('package="alpha"', after)
+        self.assertIn('extras="beta gamma"', after)
+        self.assertIn('network="0"', after)
+        self.assertIn('# custom note', after)
         self.assertEqual(after, self.run_migration())
+
+    def test_single_package_leaves_empty_extras(self):
+        self.config.write_text('packages="solo"\ncommand="/usr/bin/solo"\n')
+        after = self.run_migration()
+        self.assertNotIn("packages=", after)
+        self.assertIn('package="solo"', after)
+        self.assertIn('extras=""', after)
+        self.assertEqual(after, self.run_migration())
+
+    def test_command_with_arguments_splits_and_preserves_comments(self):
+        before = '# user comment\npackage="demo"\ncommand="/usr/bin/demo --flag --other=1"\ncustom="keep"\n'
+        self.config.write_text(before)
+        after = self.run_migration()
+        self.assertIn('command="/usr/bin/demo"', after)
+        self.assertIn('arguments="--flag --other=1"', after)
+        self.assertIn('# user comment', after)
+        self.assertIn('custom="keep"', after)
+        self.assertEqual(after, self.run_migration())
+
+    def test_legacy_packages_and_command_both_migrate(self):
+        self.config.write_text('packages="demo extra"\ncommand="/usr/bin/demo --opt --custom"\n')
+        after = self.run_migration()
+        self.assertIn('package="demo"', after)
+        self.assertIn('extras="extra"', after)
+        self.assertIn('command="/usr/bin/demo"', after)
+        self.assertIn('arguments="--opt --custom"', after)
+        self.assertEqual(after, self.run_migration())
+
+    def test_already_migrated_and_custom_arguments_unchanged(self):
+        for body in (
+            'package="demo"\ncommand="/usr/bin/demo"\narguments=""\n',
+            'package="demo"\ncommand="/usr/bin/demo --ignored"\narguments="--custom"\n',
+            'package="demo"\npackages="legacy"\ncommand="/usr/bin/demo"\narguments="--custom"\n',
+        ):
+            self.config.write_text(body)
+            self.assertEqual(self.run_migration(), body)
+
+    def test_locked_atomic_write_respects_conf_lock(self):
+        self.config.write_text('packages="demo extra"\ncommand="/usr/bin/demo --flag"\n')
+        lock_path = self.root / "sample.conf.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            proc = subprocess.Popen(["sh", str(self.script), str(self.config)], env=self.env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.3)
+            self.assertEqual(self.config.read_text(), 'packages="demo extra"\ncommand="/usr/bin/demo --flag"\n')
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            stdout, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, stdout + stderr)
+        finally:
+            os.close(fd)
+        self.assertTrue(lock_path.is_file())
+        self.assertFalse((self.root / "sample.conf.new").exists())
+        self.assertEqual([p.name for p in self.root.glob("*.tmp.*")], [])
+        after = self.config.read_text()
+        self.assertIn('package="demo"', after)
+        self.assertIn('extras="extra"', after)
+        self.assertIn('command="/usr/bin/demo"', after)
+        self.assertIn('arguments="--flag"', after)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,6 @@ static int fixture_stat(const char *, struct stat *);
 static int fixture_mount(const char *, const char *, const char *, unsigned long, const void *);
 static int fixture_umount(const char *, int);
 static int fixture_mkdir(const char *, mode_t);
-static int fixture_chown(const char *, uid_t, gid_t);
 static int fixture_fchown(int, uid_t, gid_t);
 static int fixture_unlinkat(int, const char *, int);
 static int fixture_poll(struct pollfd *, nfds_t, int);
@@ -38,7 +37,6 @@ static char control_path[256], locked_path[256], disks_path[256];
 #define mount fixture_mount
 #define umount2 fixture_umount
 #define mkdir fixture_mkdir
-#define chown fixture_chown
 #define fchown fixture_fchown
 #define unlinkat fixture_unlinkat
 #define poll fixture_poll
@@ -53,7 +51,6 @@ static char control_path[256], locked_path[256], disks_path[256];
 #undef mount
 #undef umount2
 #undef mkdir
-#undef chown
 #undef fchown
 #undef unlinkat
 #undef poll
@@ -111,8 +108,6 @@ static int fixture_umount(const char *path, int flags)
     return 0;
 }
 static int fixture_mkdir(const char *path, mode_t mode) { (void)path; (void)mode; return 0; }
-static int fixture_chown(const char *path, uid_t uid, gid_t gid)
-{ (void)path; (void)uid; (void)gid; return 0; }
 static int fixture_fchown(int fd, uid_t uid, gid_t gid) { (void)fd; (void)uid; (void)gid; return 0; }
 static int fixture_unlinkat(int fd, const char *path, int flags) { (void)fd; (void)path; (void)flags; removals++; return 0; }
 static int fixture_poll(struct pollfd *p, nfds_t n, int ms) { (void)p; (void)n; (void)ms; stop = 1; return 0; }
@@ -166,6 +161,14 @@ int main(int argc, char **argv)
     struct stat cs;
     assert(lstat(control_path, &cs) == 0 && S_ISSOCK(cs.st_mode) && (cs.st_mode & 0777) == 0600);
     puts("PASS the eject control socket is root-only (0600 in a 0700 folder)");
+    char link_dir[256], saved_control[256];
+    snprintf(saved_control, sizeof saved_control, "%s", control_path);
+    snprintf(link_dir, sizeof link_dir, "%s/control-link", scratch);
+    assert(symlink(scratch, link_dir) == 0);
+    snprintf(control_path, sizeof control_path, "%s/socket", link_dir);
+    assert(control_socket() < 0);
+    snprintf(control_path, sizeof control_path, "%s", saved_control);
+    puts("PASS control_socket refuses a symlinked control directory (fd-based O_NOFOLLOW check)");
 
     snprintf(path, sizeof path, "%s/Drives/Cloud", scratch);
     assert(mounted(path, 0) == 1);

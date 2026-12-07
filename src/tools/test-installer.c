@@ -603,13 +603,22 @@ static void test_multi_disk_storage_and_winmaint(void)
     k(K_DOWN); k('\n');
     /* Navigate past nvme1n1, nvme2n1, nvme3n1, Swap -> Additional disk nvme1n1. */
     k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN);
-    /* Configure nvme1n1: Attach existing partition (action 1), part 0 (ntfs), name "archive", role 1 ("data"). */
-    k('\n'); k(K_DOWN); k('\n'); k('\n');
-    k(KEY('a' & 0x1F, KEYS_CTRL)); type("archive"); k('\n');
+    /* Configure nvme1n1 in single form: action -> Attach existing partition (1),
+     * Partition -> Enter to pick part 0 (ntfs), Volume name -> "archive",
+     * Volume role -> Right ("data", hiding Compute storage toggle), Save. */
+    k('\n');
+    k(K_RIGHT);                                         /* action: Leave untouched -> Attach existing partition */
+    k(K_DOWN); k('\n'); k('\n');                        /* Partition -> pick part 0 (/dev/nvme1n1p1) */
+    k(K_DOWN); k('\n'); k(KEY('a' & 0x1F, KEYS_CTRL)); type("archive"); k('\n'); /* Volume name */
+    k(K_DOWN); k(K_RIGHT);                              /* Volume role: shared -> data */
+    k(K_DOWN); k('\n');                                 /* Save */
+    /* Next row: Additional disk nvme2n1 -> single form: action -> Format whole disk (ext4) (2),
+     * keep "data", keep role 0 (shared), keep enc 0 (auto), toggle default compute storage -> yes, Save. */
     k(K_DOWN); k('\n');
-    /* Next row: Additional disk nvme2n1 -> Format whole disk (ext4) (action 2), accept "data", role 0 (shared),
-     * enc 0 (auto), default compute storage: y. */
-    k(K_DOWN); k('\n'); k(K_DOWN); k(K_DOWN); k('\n'); k('\n'); k('\n'); k('\n'); k('y');
+    k(K_RIGHT); k(K_RIGHT);                             /* action: Leave untouched -> Attach -> Format ext4 */
+    k(K_DOWN); k(K_DOWN); k(K_DOWN);                    /* past Volume name, role, encryption -> Compute storage */
+    k(K_DOWN); k(K_RIGHT);                              /* toggle default Compute storage: no -> yes */
+    k(K_DOWN); k('\n');                                 /* Save */
     /* Next rows: nvme3n1 (leave untouched), then Maintenance Windows -> Right (on system disk /dev/nvme0n1),
      * then Down -> Windows C: size -> Right (48 -> 64 GiB). */
     k(K_DOWN); k(K_DOWN); k(K_RIGHT); k(K_DOWN); k(K_RIGHT);
@@ -663,11 +672,11 @@ static void test_multi_disk_storage_and_winmaint(void)
     k(K_DOWN); k('\n');         /* Choose primary /dev/nvme0n1 */
     /* Jump to nvme2n1 in Additional disks (past nvme1n1, nvme2n1, nvme3n1, Swap, extra nvme1n1). */
     k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN);
-    /* Mark nvme2n1 as Add to Btrfs array (action 4). */
-    k('\n'); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k('\n');
+    /* Mark nvme2n1 as Add to Btrfs array (action 4) via single form: Left wraps 0 -> 4, Down -> Save. */
+    k('\n'); k(K_LEFT); k(K_DOWN); k('\n');
     k(SNAP);                    /* 1 array disk -> warning visible */
     /* Mark nvme3n1 as Add to Btrfs array (action 4). */
-    k(K_DOWN); k('\n'); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k('\n');
+    k(K_DOWN); k('\n'); k(K_LEFT); k(K_DOWN); k('\n');
     /* Now array rows appear below nvme3n1: name, RAID (raid1), role (shared -> compute), enc, compute (no -> yes). */
     k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_LEFT); /* role: shared -> compute */
     k(K_DOWN); k(K_DOWN); k(K_RIGHT);           /* Array as Compute storage: yes */
@@ -835,9 +844,9 @@ static void test_multi_disk_storage_and_winmaint(void)
     k(K_DOWN); k('\n');         /* Choose primary /dev/nvme0n1 */
     /* Jump to nvme2n1 in Additional disks (past nvme1n1, nvme2n1, nvme3n1, Swap, extra nvme1n1). */
     k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN);
-    /* Configure nvme2n1: Format whole disk (ext4) (action 2), accept "data", role 0 (shared),
-     * enc 0 (auto), default compute storage: n. */
-    k('\n'); k(K_DOWN); k(K_DOWN); k('\n'); k('\n'); k('\n'); k('\n'); k('n');
+    /* Configure nvme2n1 via single form: Format whole disk (ext4) (action 2), keep "data",
+     * role 0 (shared), enc 0 (auto), default compute storage: no (default), Save. */
+    k('\n'); k(K_RIGHT); k(K_RIGHT); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k(K_DOWN); k('\n');
     /* Next rows: nvme3n1 (leave untouched), then Maintenance Windows -> Right x3
      * (off -> nvme0n1 -> nvme1n1 -> nvme2n1). */
     k(K_DOWN); k(K_DOWN); k(K_RIGHT); k(K_RIGHT); k(K_RIGHT);

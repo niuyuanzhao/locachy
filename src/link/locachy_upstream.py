@@ -14,11 +14,11 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
-import urllib.request
 
 # Its sibling helper modules (link/locachy_*.py, installed together) import
 # normally wherever this module was loaded from.
@@ -489,19 +489,30 @@ def stable_source_version(version):
 
 
 def fetch_bytes(url, *, max_bytes=MAX_FILE_BYTES, timeout=NETWORK_TIMEOUT):
-    """HTTPS, bounded reads, no silent authority-changing redirects."""
-    request = urllib.request.Request(url, headers={"User-Agent": "LOCachy-upstream/1"})
+    """HTTPS via hardened curl, bounded reads, no redirects or authority change."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "gitlab.archlinux.org":
+        raise UpstreamError("upstream request outside its authority")
+    import locachy_network
+    cmd = locachy_network.https_argv(
+        url, max_bytes=max_bytes, max_time=timeout, max_redirs=0,
+        netns_policy=lsys.in_net, drop=os.geteuid() == 0,
+        transfer=("--user-agent", "LOCachy-upstream/1"),
+    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            if urllib.parse.urlsplit(response.url).scheme != "https" or \
-                    urllib.parse.urlsplit(response.url).netloc != "gitlab.archlinux.org":
-                raise UpstreamError("upstream request redirected outside its authority")
-            data = response.read(max_bytes + 1)
-    except (OSError, ValueError) as e:
+        res = lsys.capture_command(cmd, max_output=max_bytes, deadline=time.monotonic() + timeout + 2,
+                                   cwd="/", check=False)
+    except lsys.OutputLimitExceeded as e:
+        raise UpstreamError("upstream response exceeded the input budget") from e
+    except (OSError, subprocess.SubprocessError) as e:
         raise UpstreamError(f"stable upstream did not answer: {e}") from e
-    if len(data) > max_bytes:
+    if res.returncode == 63:
         raise UpstreamError("upstream response exceeded the input budget")
-    return data
+    if res.returncode != 0:
+        raise UpstreamError(f"stable upstream did not answer: {lsys.command_detail(res)}")
+    if len(res.stdout) > max_bytes:
+        raise UpstreamError("upstream response exceeded the input budget")
+    return res.stdout
 
 
 def _fetch(fetch, url, max_bytes=MAX_FILE_BYTES):

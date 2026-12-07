@@ -73,6 +73,7 @@ static int fixture_conf_fields(const char *path, struct conf_field *fields, size
 #include "../base/ui.c"
 #include "../base/text.c"
 #include "../base/file-io.c" /* base_read_line and the rest read the fixture files too */
+#include "../base/battery-history.c" /* read fixture battery history and charge status */
 /* Render the fixture template; the unused idle reader must not bind host RC. */
 #define rc_read_fields fixture_rc_fields
 #include "../base/labwc-config.c"

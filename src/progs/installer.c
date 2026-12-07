@@ -2396,31 +2396,188 @@ static int volume_name_taken(const char *name, const char *ignore_disk)
     return ignore_disk && array_member_count() >= 2 && strcmp(c.array_name, name) == 0;
 }
 
+enum { EDF_ACTION = 1, EDF_PART, EDF_NAME, EDF_ROLE, EDF_ENCRYPT, EDF_COMPUTE, EDF_SAVE };
+
+struct extra_disk_form {
+    const struct disk *d;
+    int action, role, encrypt, compute_storage;
+    char part[64], name[36], notice[256];
+    const char *actions[5];
+    char rtexts[8][96];
+    const char *ritems[8];
+    const char *eitems[3];
+};
+
+static int extra_disk_is_vol(int action)
+{
+    return action == EXTRA_ATTACH || action == EXTRA_FMT_EXT4 || action == EXTRA_FMT_BTRFS;
+}
+
+static int extra_disk_fmt_part(int idx, char *buf, size_t size, void *arg)
+{
+    (void)idx;
+    const struct extra_disk_form *f = arg;
+    char pad[128];
+    ui_pad(pad, sizeof pad, _("Partition to attach (existing data is kept)"), 32);
+    snprintf(buf, size, "%s %s", pad, f->part[0] ? f->part : _("Enter: choose"));
+    return 0;
+}
+
+static int extra_disk_form_rebuild(struct ui_field *out, int max, void *arg)
+{
+    struct extra_disk_form *f = arg;
+    int n = 0;
+    if (n < max) out[n++] = (struct ui_field){
+        .id = EDF_ACTION, .label = _("Disk mode:"), .kind = UI_FIELD_CHOICE,
+        .ival = &f->action, .choices = f->actions, .nchoices = 5,
+    };
+    if (f->action == EXTRA_ATTACH && n < max) out[n++] = (struct ui_field){
+        .id = EDF_PART, .label = _("Partition to attach (existing data is kept)"),
+        .kind = UI_FIELD_ACTION, .format = extra_disk_fmt_part,
+    };
+    if (extra_disk_is_vol(f->action)) {
+        if (n < max) out[n++] = (struct ui_field){
+            .id = EDF_NAME, .label = _("Volume name:"), .kind = UI_FIELD_TEXT,
+            .text = f->name, .text_size = sizeof f->name,
+        };
+        if (n < max) out[n++] = (struct ui_field){
+            .id = EDF_ROLE, .label = _("Volume role"), .kind = UI_FIELD_CHOICE,
+            .ival = &f->role, .choices = f->ritems, .nchoices = storage_roles.n,
+        };
+        if ((f->action == EXTRA_FMT_EXT4 || f->action == EXTRA_FMT_BTRFS) && n < max) out[n++] = (struct ui_field){
+            .id = EDF_ENCRYPT, .label = _("Volume encryption"), .kind = UI_FIELD_CHOICE,
+            .ival = &f->encrypt, .choices = f->eitems, .nchoices = 3,
+        };
+        if (strcmp(vocab_word(&storage_roles, f->role), "data") != 0 && n < max) out[n++] = (struct ui_field){
+            .id = EDF_COMPUTE, .label = _("Use as default Compute storage?"), .kind = UI_FIELD_TOGGLE,
+            .ival = &f->compute_storage, .on_label = _("yes"), .off_label = _("no"),
+        };
+    }
+    if (n < max) out[n++] = (struct ui_field){
+        .id = EDF_SAVE, .label = _("Save"), .kind = UI_FIELD_SUBMIT,
+    };
+    return n;
+}
+
+static int extra_disk_form_action(int id, int key, int mods, int dir, void *arg)
+{
+    (void)mods;
+    struct extra_disk_form *f = arg;
+    int act = key == '\n' || key == ' ' || key == K_POINTER;
+    if (id == EDF_PART && act) {
+        f->notice[0] = '\0';
+        if (!pick_part(_("Partition to attach (existing data is kept)"), f->part, sizeof f->part, 0, f->d) &&
+            notice[0]) base_copy_z(f->notice, sizeof f->notice, notice);
+        return 1;
+    }
+    if ((act || dir) && id != EDF_SAVE) f->notice[0] = '\0';
+    return 0;
+}
+
+static int extra_disk_form_validate(void *arg)
+{
+    struct extra_disk_form *f = arg;
+    f->notice[0] = '\0';
+    if (!extra_disk_is_vol(f->action)) return 1;
+    if (f->action == EXTRA_ATTACH) {
+        const struct part *p = f->part[0] ? find_part(f->part) : NULL;
+        if (!p || !part_attachable(p)) {
+            snprintf(f->notice, sizeof f->notice, _("%s cannot be attached (choose a supported partition)."),
+                     f->part[0] ? f->part : f->d->path);
+            return 0;
+        }
+    }
+    if (!valid_ident(f->name, IDENT_VOLUME)) {
+        base_copy_z(f->notice, sizeof f->notice,
+                    _("Volume name: lowercase letters, digits, ., _ or - (start with letter or digit)."));
+        return 0;
+    }
+    if (volume_name_taken(f->name, f->d->path)) {
+        snprintf(f->notice, sizeof f->notice, _("Volume name %s is already used."), f->name);
+        return 0;
+    }
+    return 1;
+}
+
 static void configure_extra_disk(int di)
 {
     if (di < 0 || di >= ndisks || !is_secondary_disk(di)) return;
     const struct disk *d = &disks[di];
     int existing = FIND(c.extra, c.nextra, d->path);
     struct extra_disk cur = existing >= 0 ? c.extra[existing] : (struct extra_disk){0};
-    base_copy_z(cur.disk, sizeof cur.disk, d->path);
 
-    const char *actions[5] = {
-        _("Leave untouched"),
-        _("Attach existing partition (keep data)"),
-        _("Format whole disk (ext4)"),
-        _("Format whole disk (btrfs)"),
-        _("Add to Btrfs array"),
+    struct extra_disk_form f = {
+        .d = d,
+        .action = cur.action,
+        .role = cur.role,
+        .encrypt = existing >= 0 && (cur.action == EXTRA_FMT_EXT4 || cur.action == EXTRA_FMT_BTRFS) ?
+                   cur.encrypt : VENC_AUTO,
+        .compute_storage = cur.compute_storage,
+        .actions = {
+            _("Leave untouched"),
+            _("Attach existing partition (keep data)"),
+            _("Format whole disk (ext4)"),
+            _("Format whole disk (btrfs)"),
+            _("Add to Btrfs array"),
+        },
+        .eitems = {
+            _("Follow system disk (auto)"),
+            _("LUKS2"),
+            _("None"),
+        },
     };
-    char title[256];
+    base_copy_z(f.part, sizeof f.part, cur.part);
+    if (existing >= 0 && cur.action != EXTRA_ARRAY && cur.name[0]) {
+        base_copy_z(f.name, sizeof f.name, cur.name);
+    } else {
+        base_copy_z(f.name, sizeof f.name, "data");
+        if (volume_name_taken(f.name, d->path)) {
+            for (int n = 2; n <= 32; n++) {
+                snprintf(f.name, sizeof f.name, "data%d", n);
+                if (!volume_name_taken(f.name, d->path)) break;
+            }
+        }
+    }
+    for (int i = 0; i < storage_roles.n; i++) {
+        const char *rn = storage_roles.word[i];
+        if (strcmp(rn, "shared") == 0) snprintf(f.rtexts[i], sizeof f.rtexts[0], "%s", _("shared (System Drives + Compute)"));
+        else if (strcmp(rn, "data") == 0) snprintf(f.rtexts[i], sizeof f.rtexts[0], "%s", _("data (System Drives only)"));
+        else if (strcmp(rn, "compute") == 0) snprintf(f.rtexts[i], sizeof f.rtexts[0], "%s", _("compute (Compute only)"));
+        else base_copy_z(f.rtexts[i], sizeof f.rtexts[0], rn);
+        f.ritems[i] = f.rtexts[i];
+    }
+
+    char title[256], info_disk[512];
     snprintf(title, sizeof title, _("Additional disk %s"), d->path);
-    int act_choice = pick(title, actions, 5, cur.action);
-    if (act_choice < 0) return;
-    if (act_choice == EXTRA_NONE) {
+    disk_text(d, info_disk, sizeof info_disk);
+    struct ui_form form = {
+        .bar_title = _("installer"),
+        .info = { title, info_disk, NULL },
+        .label_width = 32,
+        .show_back = 1,
+        .notice = f.notice,
+        .notice_size = sizeof f.notice,
+        .rebuild = extra_disk_form_rebuild,
+        .on_action = extra_disk_form_action,
+        .validate = extra_disk_form_validate,
+        .on_help = help_cb,
+        .tab_nav = 1,
+        .arg = &f,
+    };
+    int res;
+    for (;;) {
+        res = ui_form_run(&form);
+        if (res == UI_FORM_QUIT) { quit_setup(); continue; }
+        break;
+    }
+    if (res != 1) return;
+
+    if (f.action == EXTRA_NONE) {
         extra_clear_disk(d->path);
         tell(0, _("%s left untouched."), d->path);
         return;
     }
-    if (act_choice == EXTRA_ARRAY) {
+    if (f.action == EXTRA_ARRAY) {
         if (existing < 0) {
             if (c.nextra >= MAX_DISKS) return;
             existing = c.nextra++;
@@ -2433,71 +2590,18 @@ static void configure_extra_disk(int di)
         return;
     }
 
-    char part_path[64] = "";
-    if (act_choice == EXTRA_ATTACH) {
-        base_copy_z(part_path, sizeof part_path, cur.part);
-        if (!pick_part(_("Partition to attach (existing data is kept)"), part_path, sizeof part_path, 0, d)) return;
-    }
-
-    char vname[36] = "data";
-    if (existing >= 0 && cur.action != EXTRA_ARRAY && cur.name[0]) {
-        base_copy_z(vname, sizeof vname, cur.name);
-    } else if (volume_name_taken("data", d->path)) {
-        for (int n = 2; n <= 32; n++) {
-            snprintf(vname, sizeof vname, "data%d", n);
-            if (!volume_name_taken(vname, d->path)) break;
-        }
-    }
-    if (!prompt(_("Volume name:"), vname, sizeof vname, 0)) return;
-    if (!valid_ident(vname, IDENT_VOLUME)) {
-        tell(1, "%s", _("Volume name: lowercase letters, digits, ., _ or - (start with letter or digit)."));
-        return;
-    }
-    if (volume_name_taken(vname, d->path)) {
-        tell(1, _("Volume name %s is already used."), vname);
-        return;
-    }
-
-    char rtexts[8][96];
-    const char *ritems[8];
-    for (int i = 0; i < storage_roles.n; i++) {
-        const char *rn = storage_roles.word[i];
-        if (strcmp(rn, "shared") == 0) snprintf(rtexts[i], sizeof rtexts[0], "%s", _("shared (System Drives + Compute)"));
-        else if (strcmp(rn, "data") == 0) snprintf(rtexts[i], sizeof rtexts[0], "%s", _("data (System Drives only)"));
-        else if (strcmp(rn, "compute") == 0) snprintf(rtexts[i], sizeof rtexts[0], "%s", _("compute (Compute only)"));
-        else base_copy_z(rtexts[i], sizeof rtexts[0], rn);
-        ritems[i] = rtexts[i];
-    }
-    int rchoice = pick(_("Volume role"), ritems, storage_roles.n, cur.role);
-    if (rchoice < 0) return;
-
-    int echoice = VENC_NONE;
-    if (act_choice == EXTRA_FMT_EXT4 || act_choice == EXTRA_FMT_BTRFS) {
-        const char *eitems[3] = {
-            _("Follow system disk (auto)"),
-            _("LUKS2"),
-            _("None"),
-        };
-        int ecur = existing >= 0 && (cur.action == EXTRA_FMT_EXT4 || cur.action == EXTRA_FMT_BTRFS) ? cur.encrypt : VENC_AUTO;
-        echoice = pick(_("Volume encryption"), eitems, 3, ecur);
-        if (echoice < 0) return;
-    }
-
-    int cs = 0;
-    if (strcmp(vocab_word(&storage_roles, rchoice), "data") != 0) {
-        cs = ask_explicit(NULL, NULL, NULL, _("Use as default Compute storage?"));
-    }
-
+    int echoice = (f.action == EXTRA_FMT_EXT4 || f.action == EXTRA_FMT_BTRFS) ? f.encrypt : VENC_NONE;
+    int cs = strcmp(vocab_word(&storage_roles, f.role), "data") != 0 ? f.compute_storage : 0;
     if (existing < 0) {
         if (c.nextra >= MAX_DISKS) return;
         existing = c.nextra++;
     }
     memset(&c.extra[existing], 0, sizeof c.extra[existing]);
     base_copy_z(c.extra[existing].disk, sizeof c.extra[existing].disk, d->path);
-    base_copy_z(c.extra[existing].part, sizeof c.extra[existing].part, part_path);
-    base_copy_z(c.extra[existing].name, sizeof c.extra[existing].name, vname);
-    c.extra[existing].action = act_choice;
-    c.extra[existing].role = rchoice;
+    base_copy_z(c.extra[existing].part, sizeof c.extra[existing].part, f.action == EXTRA_ATTACH ? f.part : "");
+    base_copy_z(c.extra[existing].name, sizeof c.extra[existing].name, f.name);
+    c.extra[existing].action = f.action;
+    c.extra[existing].role = f.role;
     c.extra[existing].encrypt = echoice;
     c.extra[existing].compute_storage = cs;
     if (cs) clear_other_compute_storage(existing, 0);

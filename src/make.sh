@@ -461,15 +461,23 @@ python3 -I "$src/link/declare-packages" "$src" /etc/locachy/packages
 # a system update never replaces). A system from before that catalog keeps
 # the app presets it had in it until the first from there.
 mkdir -p /etc/locachy/containers
-# ChatGPT is a store recipe now. Keep the old preset as its merge base for
-# an existing configuration; neither that configuration nor its data moves.
-legacy_chatgpt=/usr/local/share/locachy/containers/chatgpt.conf
-chatgpt_base=/var/lib/locachy/apps/baseline/chatgpt.conf
-if [ -f "$legacy_chatgpt" ] && [ -f /etc/locachy/containers/chatgpt.conf ] && [ ! -e "$chatgpt_base" ]; then
-    install -d /var/lib/locachy/apps/baseline
-    install -m 644 "$legacy_chatgpt" "$chatgpt_base"
-fi
-rm -f "$legacy_chatgpt"
+# Retired shipped presets (no longer a host="1" preset in this source): keep
+# each old installed preset as the merge base for an existing configuration so
+# a move to the app catalog preserves user config and data cleanly.
+for old in /usr/local/share/locachy/containers/*.conf; do
+    [ -f "$old" ] || continue
+    base=${old##*/}
+    if [ -f "$src/containers/$base" ] && grep -q '^host="1"' "$src/containers/$base"; then
+        continue
+    fi
+    if [ -f "/etc/locachy/containers/$base" ] && [ ! -e "/var/lib/locachy/apps/baseline/$base" ]; then
+        install -d /var/lib/locachy/apps/baseline
+        install -m 644 "$old" "/var/lib/locachy/apps/baseline/$base"
+    fi
+    if grep -q '^host="1"' "$old"; then
+        rm -f "$old"
+    fi
+done
 if python3 -I "$src/link/locachy_apps.py" bootstrap /usr/local/share/locachy/containers; then
     rm -rf /usr/local/share/locachy/containers
 else
@@ -523,17 +531,16 @@ for d in /var/lib/locachy/containers/*; do
     if [ ! -f "$d/cmd" ] || [ -e "$conf" ]; then
         continue
     fi
-    {
-        printf '# %s: made from its cmd, net and packages\n' "$name"
-        printf 'command="%s"\n' "$(head -n 1 "$d/cmd")"
-        if [ "$(cat "$d/net" 2>/dev/null)" = 1 ]; then
-            printf 'network="1"\n'
-        fi
-        if [ -f "$d/packages" ]; then
-            printf 'packages="%s"\n' "$(tr '\n' ' ' <"$d/packages" | sed 's/ *$//')"
-        fi
-    } >"$conf.new"
-    mv "$conf.new" "$conf"
+    cmd_val=$(head -n 1 "$d/cmd")
+    set -- "command=$cmd_val"
+    if [ "$(cat "$d/net" 2>/dev/null)" = 1 ]; then
+        set -- "$@" "network=1"
+    fi
+    if [ -f "$d/packages" ]; then
+        pkgs_val=$(tr '\n' ' ' <"$d/packages" | sed 's/ *$//')
+        set -- "$@" "packages=$pkgs_val"
+    fi
+    python3 -I "$src/link/locachy_config.py" change "$conf" -- "$@"
     rm -f "$d/cmd" "$d/net" "$d/packages"
     echo "make: container $name: its configuration is now $conf"
 done
@@ -541,49 +548,28 @@ done
 # become package (the first) and extras (the others), a command with
 # arguments becomes command and arguments.
 migrate_conf() { # CONF
+    _cfg_helper=${LOCACHY_CONFIG:-${src:+$src/link/locachy_config.py}}
+    _cfg_helper=${_cfg_helper:-/usr/local/lib/locachy/locachy_config.py}
     if grep -q '^packages=' "$1" && ! grep -q '^package=' "$1"; then
         words=$(sed -n 's/^packages="\(.*\)"$/\1/p' "$1" | tail -n 1)
         first=${words%% *}
         rest=""
         [ "$first" = "$words" ] || rest=${words#* }
-        { grep -v '^packages=' "$1"; printf 'package="%s"\nextras="%s"\n' "$first" "$rest"; } >"$1.new"
-        mv "$1.new" "$1"
+        python3 -I "$_cfg_helper" change "$1" -- packages "package=$first" "extras=$rest"
         echo "make: $1: packages are now package ($first) and extras ($rest)"
     fi
     if ! grep -q '^arguments=' "$1"; then
         words=$(sed -n 's/^command="\(.*\)"$/\1/p' "$1" | tail -n 1)
         first=${words%% *}
         if [ "$first" != "$words" ]; then
-            { grep -v '^command=' "$1"; printf 'command="%s"\narguments="%s"\n' "$first" "${words#* }"; } >"$1.new"
-            mv "$1.new" "$1"
+            python3 -I "$_cfg_helper" change "$1" -- "command=$first" "arguments=${words#* }"
             echo "make: $1: its command is now command ($first) and arguments (${words#* })"
         fi
-    fi
-    # Repair the shipped Edge default, never replace custom arguments.
-    if grep -qx 'package="microsoft-edge-stable-bin"' "$1" &&
-       grep -qx 'command="/usr/bin/microsoft-edge-stable"' "$1" &&
-       { ! grep -q '^arguments=' "$1" || grep -qx 'arguments=""' "$1"; } &&
-       ! grep '^arguments=' "$1" | grep -qv '^arguments=""$'; then
-        { grep -v '^arguments=' "$1"; printf 'arguments="--ozone-platform=wayland"\n'; } >"$1.new"
-        mv "$1.new" "$1"
-        echo "make: $1: Edge uses the native Wayland platform"
     fi
 }
 for conf in /etc/locachy/containers/*.conf; do
     if [ -f "$conf" ]; then
         migrate_conf "$conf"
-    fi
-done
-# fre:ac started without X11 (process 1 once started a program before
-# Xwayland was there, and locachy-app started it anyway) saved its window
-# size from a screen of none, negative, with which it never starts again:
-# those values go, and it takes its defaults.
-for conf in /etc/locachy/containers/*.conf; do
-    [ -f "$conf" ] && grep -qx 'package="freac"' "$conf" || continue
-    xml=/var/lib/locachy/containers/$(basename "$conf" .conf)/data/.config/freac/freac.xml
-    if [ -f "$xml" ] && [ ! -L "$xml" ] && grep -Eq '<value name="Window(Size|Pos)[XY]">-' "$xml"; then
-        sed -i -E '/<value name="Window(Size|Pos)[XY]">-/d' "$xml"
-        echo "make: $xml: the window size a start without X11 saved is dropped"
     fi
 done
 install -m 644 "$src/base/rime/mode-labels.conf" /usr/local/share/locachy/ime-mode-labels.conf

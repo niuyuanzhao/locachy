@@ -83,6 +83,7 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy")
                 if d not in sys.path]
 import locachy_config  # noqa: E402
+import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
 RC_CONF = "/etc/locachy/rc.conf"
@@ -316,7 +317,9 @@ def read_rank_record(directory) -> dict | None:
 def detect_country():
     """The country to rank from, as cachyos-rate-mirrors finds it (in
     locachy-net, as all that goes out)."""
-    text = run_tool(["curl", "-fsS", "--max-time", "10", "https://geoip.kde.org/v1/ubiquity"], timeout=20)
+    cmd = locachy_network.https_argv("https://geoip.kde.org/v1/ubiquity", max_time=10, max_bytes=65536,
+                                     drop=os.geteuid() == 0)
+    text = run_tool(cmd, timeout=20)
     m = re.search(r"<CountryCode>([A-Z]{2})</CountryCode>", text)
     return m.group(1) if m else ""
 
@@ -358,7 +361,7 @@ def install_list(path, text, what):
 
 def run_tool(cmd, env=None, timeout=600, stdin=None):
     try:
-        p = subprocess.run(in_net(cmd), input=stdin, capture_output=True, text=True, env=env, timeout=timeout)
+        p = subprocess.run(in_net(cmd), input=stdin, capture_output=True, text=True, env=env, cwd="/", timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"locachy-repos: {cmd[0]}: {e}", file=sys.stderr)
         return ""
@@ -404,7 +407,9 @@ def cachyos_candidates():
     and are left out. Empty when no API source answered."""
     for source in CACHYOS_API:
         try:
-            items = json.loads(run_tool(["curl", "-fsS", "--max-time", "30", source], timeout=60) or "{}")["mirrors"]
+            cmd = locachy_network.https_argv(source, max_time=30, max_bytes=2 * 1024 * 1024,
+                                             drop=os.geteuid() == 0)
+            items = json.loads(run_tool(cmd, timeout=60) or "{}")["mirrors"]
         except (ValueError, KeyError, TypeError):
             continue
         found = {}
@@ -488,8 +493,11 @@ def data_time(mirror):
     Last-Modified, after any redirect), or None. Read with a one-byte GET, not
     HEAD: a mirror may redirect to storage whose signed links take GET only
     (mirror.sjtu.edu.cn: HEAD there ends in 403, without a date)."""
-    head = run_tool(["curl", "-sSL", "-r", "0-0", "-D", "-", "-o", "/dev/null", "--max-time", "15",
-                     mirror + ALHP_TEST], timeout=30)
+    cmd = locachy_network.https_argv(
+        mirror + ALHP_TEST, max_time=15, max_redirs=5, drop=os.geteuid() == 0,
+        transfer=("-r", "0-0", "-D", "-", "-o", "/dev/null"),
+    )
+    head = run_tool(cmd, timeout=30)
     stamp = None
     for line in head.splitlines():
         if line.lower().startswith("last-modified:"):
@@ -557,15 +565,17 @@ def alhp_upstream():
     try:
         from locachy_aur import rpc_info
         package, = rpc_info([ALHP_AUR_PACKAGE], strict=True, get=lambda url:
-                            run_tool(["curl", "-fsS", "--max-time", "20", url], timeout=40) or "{}")
+                            run_tool(locachy_network.https_argv(url, max_time=20, max_bytes=1048576,
+                                                                drop=os.geteuid() == 0), timeout=40) or "{}")
         tag = package["Version"].rsplit("-", 1)[0].split(":")[-1]
         url = package["URL"].rstrip("/")
     except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise RuntimeError(f"the AUR did not say where {ALHP_AUR_PACKAGE} is ({e})") from e
     if not url.startswith("https://") or not re.fullmatch(r"[0-9A-Za-z._+-]+", tag):
         raise RuntimeError(f"the AUR's {ALHP_AUR_PACKAGE} names no https repository or tag")
-    text = run_tool(["curl", "-fsS", "--proto", "=https", "--max-time", "30", "--max-filesize", "1048576",
-                     f"{url}/raw/tag/{tag}/mirrorlist"], timeout=60)
+    cmd = locachy_network.https_argv(f"{url}/raw/tag/{tag}/mirrorlist", max_time=30, max_bytes=1048576,
+                                     drop=os.geteuid() == 0)
+    text = run_tool(cmd, timeout=60)
     if not servers(text):
         raise RuntimeError(f"{url} tag {tag} gave no mirror list")
     return text

@@ -42,23 +42,16 @@
 #include <emmintrin.h>
 #endif
 
-#ifdef CONFIG_FREETYPE
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#endif
-
 #include "file-io.h"
 #include "fontmatch.h"
 #include "internal.h"
+#include "panel.h"
 #include "psf.h"
 #include "monitor-layout.h"
 #include "include/monitor-mode.h"
 #include "include/monitor-profile.h"
 #include "include/wayland-backend.h"
 #include "include/tty-backend.h"
-
-/* Optional status bar fields anchored by HOOK_BAR (tools/base-library.sh). */
-extern void base_status_fields(struct status_fields *out) __attribute__((weak));
 
 struct output_surface;
 static uint32_t *shadow;             /* the current drawing target */
@@ -133,12 +126,8 @@ static char font_fallback[256];      /* when no Terminus of the size can be read
 
 struct bar_cache {
     int valid;
-    char title[128];
-    char ime[64];
-    struct status_fields fields;
-    int frozen;
+    struct panel_snapshot snap;
     uint32_t bar_w, bar_h;
-    uint32_t theme_bg, theme_fg, theme_accent;
 };
 static struct bar_cache active_bar;
 
@@ -170,10 +159,7 @@ static void soft_cursor_flush(struct output *o, int draw);
 
 #ifdef CONFIG_FREETYPE
 /* What Terminus lacks (box drawing, symbols, CJK): fontconfig's monospace
- * and its fallbacks (fontmatch.c), as fontconfig's configuration has them. */
-static FT_Library ft_lib;
-static struct font_set *ft_fonts;
-static int ft_ready;
+ * and its fallbacks (fontmatch.c), shared with panel.c via font_mono_set(). */
 static int ft_px; /* their size: the text's height, less a pixel above and below */
 
 static void ft_size(void)
@@ -181,22 +167,13 @@ static void ft_size(void)
     ft_px = glyph_h > 2 ? (int)glyph_h - 2 : (int)glyph_h;
 }
 
-static void ft_init(void)
-{
-    if (ft_ready || FT_Init_FreeType(&ft_lib) != 0) {
-        return;
-    }
-    ft_fonts = font_set_new(ft_lib, "monospace", 0, 0);
-    ft_ready = ft_fonts != NULL;
-    ft_size();
-}
-
 static void draw_ft_glyph(int col, int row, uint32_t cp, int wide, uint32_t fg, uint32_t bg)
 {
     int cell_w = wide ? (int)glyph_w * 2 : (int)glyph_w;
     int bx0 = col * (int)glyph_w;
     int by0 = (int)top + row * (int)glyph_h;
-    const struct font_glyph *g = ft_ready && ft_px > 0 ? font_set_glyph(ft_fonts, cp, ft_px) : NULL;
+    struct font_set *fs = ft_px > 0 ? font_mono_set() : NULL;
+    const struct font_glyph *g = fs ? font_set_glyph(fs, cp, ft_px) : NULL;
 
     screen_fill_px(bx0, by0, cell_w, (int)glyph_h, bg);
     if (g == NULL || g->alpha == NULL || g->width == 0 || g->rows == 0) {
@@ -1844,7 +1821,7 @@ int screen_open(const char *font_path)
     if (theme_reload) theme_reload();
     base_copy_z(font_fallback, sizeof font_fallback, font_path);
 #ifdef CONFIG_FREETYPE
-    ft_init();
+    ft_size();
 #endif
 
     /* An explicit backend request (wayland or tty) is met or ends the program:
@@ -1898,7 +1875,7 @@ int screen_take(int lease)
     const char *why = prepare_outputs(lease, PROBE_LEASE);
 
 #ifdef CONFIG_FREETYPE
-    ft_init();
+    ft_size();
 #endif
     if (why == NULL) {
         if (extended) {
@@ -1920,25 +1897,14 @@ int screen_take(int lease)
     return 1;
 }
 
-/* Output power (session.h's base_screen_power: authorized, temporary, never
- * a brightness setting): the DPMS property of each connector this process
- * shows. Nothing here sets a mode, disables a CRTC or touches a framebuffer
- * or the backlight; an atomic driver marks the CRTC inactive, keeping its
- * mode and framebuffer, and active again on DPMS on, with no mode set from
- * here.
- *
- * What this process turned off it turns on again when it gives the screen
- * up: screen_release (process 1's "release", a new take) and exit. SIGKILL
- * leaves the outputs off: the kernel ends the lease without touching them
- * (drm_lease.c). The next mode set on them turns them on, as it sets the
- * CRTC active (atomic drivers then report DPMS on; the legacy CRTC helpers
- * make a full mode set when a connector's DPMS is not on), and process 1
- * makes one for the outputs it takes back (screen_take_back). */
+/* Output idle power (internal.h's screen_idle_power): the DPMS property of
+ * each connector this process owns as DRM master. Nothing here sets a mode,
+ * disables a CRTC or touches a framebuffer or the backlight; an atomic driver
+ * marks the CRTC inactive, keeping its mode and framebuffer, and active again
+ * on DPMS on, with no mode set from here. */
 #ifndef SCREEN_POWER_IOCTL
 #define SCREEN_POWER_IOCTL ioctl /* tools/test-screen-power.c: a recording fake */
 #endif
-static int dark, dark_exit; /* DPMS off set by this process; the exit hook */
-static pid_t dark_pid;      /* not a child forked since */
 
 /* The id of the connector's DPMS property (0: it has none), by name from the
  * kernel's list of its properties. Not GETCONNECTOR: asked for no modes, it
@@ -2024,44 +1990,9 @@ int screen_idle_power(int on)
     return result;
 }
 
-/* Once: a lease about to end cannot be asked again. */
-static void power_restore(void)
-{
-    if (!dark || dark_pid != getpid()) return;
-    dark = 0;
-    for (uint32_t i = 0; card >= 0 && i < noutputs; i++) connector_power_change(card, &outputs[i], 1, NULL);
-}
-
-int base_screen_power(int on)
-{
-    if (window_mode || card < 0 || noutputs == 0 || lent) return -1;
-    if (!on && !dark_exit) {
-        if (atexit(power_restore) != 0) return -1;
-        dark_exit = 1;
-    }
-    int was_dark = dark;
-    uint32_t i = 0;
-    while (i < noutputs && connector_power_change(card, &outputs[i], on, NULL) == 0) {
-        i++;
-        if (!on) { dark = 1; dark_pid = getpid(); }
-    }
-    if (i == noutputs) {
-        if (on) dark = 0;
-        return 0;
-    }
-    /* Never half off: what this call turned off is turned on again. */
-    if (!on && !was_dark) {
-        int back = 1;
-        while (i > 0) back &= connector_power_change(card, &outputs[--i], 1, NULL) == 0;
-        if (back) dark = 0;
-    }
-    return -1;
-}
-
 void screen_release(void)
 {
     hover_output = -1;
-    power_restore(); /* while the connectors are still this process's */
     clear_outputs(card);
     if (card >= 0) {
         close(card); /* ends the lease; shadow remains for the next take */
@@ -3308,37 +3239,19 @@ void screen_bar(const char *title, const char *ime)
 #endif
     unsigned long long ram;
     char sub[32] = "";
-    int x0, x1;
     if (shadow == NULL || height < bar_h || window_mode) return; /* a window: the desktop's bar shows all this */
     int frozen = panel_containers(NULL, &ram);
-    const char *tstr = title ? title : "", *istr = ime ? ime : "";
-    struct bar_cache want = {
-        .valid = 1, .frozen = frozen, .bar_w = width, .bar_h = bar_h,
-        .theme_bg = theme_rgb(THEME_PANEL, PANEL_BG & 0xFFFFFFu),
-        .theme_fg = theme_rgb(THEME_FG, 0xD0D0D0u),
-        .theme_accent = theme_rgb(THEME_ACCENT, 0x3A4C68u),
-    };
-    int have_sf = base_status_fields != NULL;
-    if (have_sf) base_status_fields(&want.fields);
-    if (active_bar.valid && have_sf &&
-        active_bar.bar_w == want.bar_w && active_bar.bar_h == want.bar_h &&
-        active_bar.frozen == want.frozen &&
-        active_bar.theme_bg == want.theme_bg && active_bar.theme_fg == want.theme_fg &&
-        active_bar.theme_accent == want.theme_accent &&
-        strcmp(active_bar.title, tstr) == 0 && strcmp(active_bar.ime, istr) == 0 &&
-        memcmp(&active_bar.fields, &want.fields, sizeof want.fields) == 0) {
+    if (frozen) snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen); /* TRANSLATORS: status bar: keep short. */
+    struct bar_cache want = { .valid = 1, .bar_w = width, .bar_h = bar_h };
+    panel_snapshot_take(&want.snap, title, sub, ime, !panel_font((int)bar_h / 2, 0));
+    if (active_bar.valid && active_bar.bar_w == want.bar_w && active_bar.bar_h == want.bar_h &&
+        memcmp(&active_bar.snap, &want.snap, sizeof want.snap) == 0) {
         return;
     }
-    if (frozen) snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen); /* TRANSLATORS: status bar: keep short. */
-    panel_draw(shadow, (int)width, (int)bar_h, (int)width, title, sub, ime, 0, &x0, &x1);
+    struct panel_layout layout;
+    panel_snapshot_draw(&want.snap, shadow, (int)width, (int)bar_h, (int)width, 0, &layout);
     touch(0, 0, width, bar_h);
-    if (have_sf && strlen(tstr) < sizeof want.title && strlen(istr) < sizeof want.ime) {
-        base_copy_z(want.title, sizeof want.title, tstr);
-        base_copy_z(want.ime, sizeof want.ime, istr);
-        active_bar = want;
-    } else {
-        active_bar.valid = 0;
-    }
+    active_bar = want;
 }
 
 double screen_scale(void) { return scale > 0 ? scale : 1.0; }

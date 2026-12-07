@@ -100,7 +100,7 @@ int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size)
         int cols = screen_cols(), rows = screen_rows(), top = 3, box_h = rows, edit_rows = 1;
         uint32_t bg = p->bar_title ? c_bg() : c_panel(), dim = c_dim(), at = c_acctext();
         int subtitles = !!p->subtitle + !!p->hint;
-        if (spec.flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER))
+        if (spec.flags & UI_EDIT_SHIFT_ENTER)
             edit_rows = rows > 10 ? (rows - 6) / 2 : 1;
         if (p->bar_title) modal_canvas(p->bar_title, bg);
         else {
@@ -130,9 +130,7 @@ int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size)
         if (in.action == ACT_CANCEL) break;
         if (p->reveal_f2 && (spec.flags & UI_EDIT_PASSWORD) && key == K_F1 + 1) { edit.reveal = !edit.reveal; continue; }
         if (p->edit) {
-            int multiline = spec.flags & (UI_EDIT_MULTILINE | UI_EDIT_SHIFT_ENTER);
-            if (ui_edit_step(&edit, &in) || (multiline && key == '\n' &&
-                (!(spec.flags & UI_EDIT_SHIFT_ENTER) || (mods & KEYS_SHIFT)))) continue;
+            if (ui_edit_step(&edit, &in) || ((spec.flags & UI_EDIT_SHIFT_ENTER) && key == '\n' && (mods & KEYS_SHIFT))) continue;
         }
         if (key == '\n') {
             if (p->validate && !p->validate(work, p->arg)) continue;
@@ -169,8 +167,7 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
     const char *bar_title = d->bar_title, *title = d->title, *text = d->text;
     const char *const *buttons = d->buttons;
     int n = d->n, sel = d->def >= 0 && d->def < n ? d->def : 0;
-    int safe = d->cancel >= 0 && d->cancel < n ? d->cancel : -1, explicit = d->flags & UI_ASK_EXPLICIT;
-    if (explicit && safe >= 0) sel = safe;
+    int safe = d->cancel >= 0 && d->cancel < n ? d->cancel : -1;
     int output = screen_is_extended() ? screen_output_current() : 0;
     screen_cursor(CURSOR_ARROW);
 
@@ -227,33 +224,32 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
             x += bw + 1;
         }
         if (top + 2 < bottom)
-            form_put(box.col + 2, top + 2, d->footer ? d->footer : d->keys || explicit ? _("Esc: cancel") :
+            form_put(box.col + 2, top + 2, d->footer ? d->footer : d->keys ? _("Esc: cancel") :
                     _("Left/Right: choose   Enter: confirm   Esc: cancel"), box.cols - 4, c_dim(), bg);
         struct ui_input in = modal_input(&d->modal, d->arg, 0);
         int key = in.key, mods = in.mods;
         struct ui_pointer ptr = in.pointer;
         if (in.action == ACT_QUIT) return UI_FORM_QUIT;
         if (modal_idle(&in, d->on_help, d->arg)) continue;
-        if (ptr.action == ACT_CANCEL) return explicit ? safe : d->cancel >= 0 ? d->cancel : -1;
-        if (explicit && (key == '\n' || key == '\r')) return safe;
+        if (ptr.action == ACT_CANCEL) return d->cancel >= 0 ? d->cancel : -1;
         const struct pointer_event *e = ptr.event;
         if ((d->flags & UI_ASK_OUTSIDE_CANCEL) && e && !e->cancelled && e->button && e->pressed &&
             (e->output != output || e->col < box.col || e->col >= box.col + box.cols ||
              e->row < box.row || e->row >= bottom)) return safe;
         if (form_click(in.pointer_kind) && ptr.hit >= HIT_BTN_BASE && ptr.hit - HIT_BTN_BASE < n)
             return ptr.hit - HIT_BTN_BASE;
-        if (!d->keys && !explicit) {
+        if (!d->keys) {
             if (key == K_LEFT || ptr.action == ACT_PREV_FIELD) { sel = (sel + n - 1) % n; continue; }
             if (key == K_RIGHT || ptr.action == ACT_NEXT_FIELD) { sel = (sel + 1) % n; continue; }
             if (key == '\n' || key == ' ') return sel;
         }
         int literal = !(mods & (KEYS_CTRL | KEYS_ALT | KEYS_META | KEYS_ALTGR));
         if (literal && d->keys && d->yes_no && key == '\n') return d->def;
-        if (key == K_POINTER || (!literal && (d->keys || explicit || (d->flags & UI_ASK_MNEMONIC)))) continue;
+        if (key == K_POINTER || (!literal && (d->keys || (d->flags & UI_ASK_MNEMONIC)))) continue;
         for (int i = 0; i < n; i++) {
             int mnemonic = d->keys ? d->keys[i] : d->flags & UI_ASK_MNEMONIC ?
                            ui_label_mnemonic(buttons[i], NULL, 0) :
-                           !explicit && key >= 'A' && key <= 'z' ? tolower((unsigned char)buttons[i][0]) : 0;
+                           key >= 'A' && key <= 'z' ? tolower((unsigned char)buttons[i][0]) : 0;
             if (mnemonic && mnemonic == key) return i;
             if (mnemonic > 0 && mnemonic < 0x80 && key > 0 && key < 0x80 &&
                 (!d->keys || d->yes_no) && tolower(mnemonic) == tolower(key)) return i;
@@ -334,18 +330,16 @@ int ui_pick_draw(const struct ui_pick *p, struct ui_pick_state *s)
     }
     const char *filter = p->query ? p->query->text : s->filter, *previous = NULL;
     int filtered = p->filterable || p->query, n = 0, ordinal = 0, old = 0;
-    ui_row_id scope = s->depth ? s->path[s->depth - 1] : 0;
-    if (s->initialized && !p->id && !p->child_scope && s->list.selected > 0)
+    if (s->initialized && !p->id && s->list.selected > 0)
         for (int i = 0; i < s->list.selected && i < s->list.count; i++) old += s->items[i].item >= 0;
     for (int i = 0; i < total; i++) {
         char buf[256];
-        if (p->in_scope && !p->in_scope(i, scope, p->arg)) continue;
         if (filtered && *filter && !(p->match ? p->match(i, filter, p->arg) :
             str_find_ci(p->label(i, buf, sizeof buf, p->arg), filter) != NULL)) continue;
         const char *group = p->group ? p->group(i, p->arg) : NULL;
         if (group && (!previous || strcmp(group, previous))) s->items[n++] = (struct ui_pick_row){ -1, group, 0 };
         if ((!s->initialized && p->initial == i) ||
-            (s->initialized && !p->id && !p->child_scope && ordinal <= old)) s->list.selected = n;
+            (s->initialized && !p->id && ordinal <= old)) s->list.selected = n;
         s->items[n++] = (struct ui_pick_row){ i, NULL, p->id ? p->id(i, p->arg) : (ui_row_id)i + 1 };
         previous = group;
         ordinal++;
@@ -366,7 +360,7 @@ int ui_pick_draw(const struct ui_pick *p, struct ui_pick_state *s)
     s->list.area = (struct ui_rect){ box.col, list_y, box.cols, height };
     s->list.count = n;
     s->list.heading_of = pick_heading;
-    s->list.id = p->id || p->child_scope ? pick_id : NULL;
+    s->list.id = p->id ? pick_id : NULL;
     s->list.flags = UI_LIST_KEEP_HEADING;
     s->list.arg = s;
     s->list.draw = pick_draw_row;
@@ -409,9 +403,6 @@ int ui_pick_step(const struct ui_pick *p, struct ui_pick_state *s, const struct 
         if (action == ACT_CANCEL && ((p->query && p->query->text[0]) || (p->filterable && s->filter[0]))) {
             if (p->query) ui_edit_reset(p->query, "");
             s->filter[0] = '\0';
-        } else if (s->depth) {
-            pick_reset_list(s, s->path_focus[--s->depth]);
-            return 2;
         } else return 0;
         pick_reset_list(s, 0);
         return 2;
@@ -426,20 +417,9 @@ int ui_pick_step(const struct ui_pick *p, struct ui_pick_state *s, const struct 
     int accept = key == '\n' || (click && moved && (p->single_click || in->pointer_kind == UI_POINTER_DOUBLE));
     if (accept && s->list.selected >= 0 && s->list.selected < s->list.count) {
         item = s->items[s->list.selected].item;
-        ui_row_id child = item >= 0 && p->child_scope ? p->child_scope(item, p->arg) : 0;
-        if (child) {
-            if (s->depth >= sizeof s->path / sizeof s->path[0]) return 2;
-            s->path_focus[s->depth] = s->list.selected_id;
-            s->path[s->depth++] = child;
-            if (p->query) ui_edit_reset(p->query, "");
-            s->filter[0] = '\0';
-            pick_reset_list(s, 0);
-            return 2;
-        }
         if (item < 0) return 2;
-        int r = p->on_accept ? p->on_accept(item, key, in->mods, p->arg) : 1;
-        if (r == 1 && chosen) *chosen = item;
-        return r == 1 || r == UI_FORM_QUIT ? r : r < 0 ? 0 : 2;
+        if (chosen) *chosen = item;
+        return 1;
     }
     if (moved || (key == K_POINTER && !p->query)) return 2;
     if (key != K_POINTER && p->on_key) {

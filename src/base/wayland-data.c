@@ -831,6 +831,11 @@ static int drag_start(const char *uris, size_t size, const char *key, uint32_t p
     }
     offered_clear(&ds.drag);
     struct wl_data_source *src = wl_data_device_manager_create_data_source(ds.manager);
+    if (!src) {
+        blob_put(b);
+        blob_put(k);
+        return -1;
+    }
     ds.drag = (struct offered){ .source = src, .blob = b, .key = k, .kind = M_URI | (k ? M_KEY : 0) };
     wl_data_source_add_listener(src, &data_source_listener, &ds.drag);
     /* The key first, as GTK offers it: a receiver that knows it prefers it. */

@@ -849,9 +849,13 @@ static char **step_argv(const struct job *j, int step)
 
 static void runner(const struct job *j, int lock)
 {
-    for (int fd = 3; fd < 1024; fd++) {
-        if (fd != lock && fd != j->input) close(fd); /* the service's sockets and other jobs' input */
-    }
+    struct base_fd_map keep[2] = { { lock, lock } };
+    size_t nkeep = 1;
+    if (j->input >= 0) keep[nkeep++] = (struct base_fd_map){ j->input, j->input };
+    /* Close the service's sockets and other jobs' input (including fds >= 1024). */
+    if (base_child_prepare_fds(keep, nkeep, 3) < 0) _exit(126);
+    if (fcntl(lock, F_SETFD, FD_CLOEXEC) < 0 ||
+        (j->input >= 0 && fcntl(j->input, F_SETFD, FD_CLOEXEC) < 0)) _exit(126);
     setsid();
     signal(SIGINT, SIG_IGN); /* a stop's SIGINT is for its steps; it says how they ended */
     signal(SIGTERM, SIG_IGN);

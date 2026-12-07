@@ -24,11 +24,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifdef CONFIG_FREETYPE
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#endif
-
 #include "file-io.h"
 #include "panel.h"
 #include "fontmatch.h"
@@ -48,12 +43,6 @@ struct panel_font {
 };
 
 static struct panel_font fonts[2 * PSF_TERMINUS_SIZES]; /* normal and bold of each size */
-
-#ifdef CONFIG_FREETYPE
-static FT_Library ft_lib;
-static struct font_set *ft_fonts;
-static int ft_tried;
-#endif
 
 /* The largest size that fits, bold if asked and there is one (Terminus has
  * none at 12), else the normal one. */
@@ -78,11 +67,7 @@ const struct panel_font *panel_font(int height, int bold)
                 f->glyphs = NULL;
             }
 #ifdef CONFIG_FREETYPE
-            if (!ft_tried) {
-                ft_tried = 1;
-                if (FT_Init_FreeType(&ft_lib) == 0) ft_fonts = font_set_new(ft_lib, "monospace", 0, 0);
-            }
-            if (f->glyphs && ft_fonts) f->ft_px = (int)(f->h > 16 ? f->h - 2 : f->h - 1);
+            if (f->glyphs && font_mono_set()) f->ft_px = (int)(f->h > 16 ? f->h - 2 : f->h - 1);
 #endif
         }
         if (f->glyphs) return f;
@@ -146,7 +131,7 @@ void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char
         int wide = cells == 2, cell_w = wide ? (int)fw * 2 : (int)fw;
         if (x + cell_w <= 0) { x += cell_w; continue; }
 #ifdef CONFIG_FREETYPE
-        const struct font_glyph *fglyph = wide && f->ft_px > 0 ? font_set_glyph(ft_fonts, cp, f->ft_px) : NULL;
+        const struct font_glyph *fglyph = wide && f->ft_px > 0 ? font_set_glyph(font_mono_set(), cp, f->ft_px) : NULL;
         if (fglyph) {
             panel_fill(px, w, h, stride, x, y, cell_w, (int)fh, bg);
             glyph_mask_blit(px, stride, (struct glyph_clip){ 0, 0, w, h }, fglyph,
@@ -174,12 +159,10 @@ void panel_text(uint32_t *px, int w, int h, int stride, int x, int y, const char
 int panel_fonts_reload(void)
 {
 #ifdef CONFIG_FREETYPE
-    if (ft_fonts && font_config_reload() > 0) {
-        struct font_set *fresh = font_set_new(ft_lib, "monospace", 0, 0);
-        if (fresh) { font_set_free(ft_fonts); ft_fonts = fresh; return 1; }
-    }
-#endif
+    return font_mono_reload();
+#else
     return 0;
+#endif
 }
 
 static double panel_containers_cached_at = -10.0;
@@ -323,24 +306,4 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         if (side == RIGHT) { l->mid_x1 = x; right = x - gap; }
         else l->mid_x0 = left = x + width + gap;
     }
-}
-
-/* Only panel_draw's compatibility adapter has a last-drawn layout. */
-static struct panel_layout legacy_layout;
-
-void panel_draw(uint32_t *px, int w, int h, int stride, const char *title, const char *sub,
-                const char *ime, int reserve, int *mid_x0, int *mid_x1)
-{
-    struct panel_snapshot snapshot;
-    panel_snapshot_take(&snapshot, title, sub, ime, !panel_font(h / 2, 0));
-    panel_snapshot_draw(&snapshot, px, w, h, stride, reserve, &legacy_layout);
-    *mid_x0 = legacy_layout.mid_x0;
-    *mid_x1 = legacy_layout.mid_x1;
-}
-
-int panel_hits(struct panel_hit *out, int max)
-{
-    int n = legacy_layout.nhits < max ? legacy_layout.nhits : max;
-    if (n > 0) memcpy(out, legacy_layout.hits, (size_t)n * sizeof *out);
-    return n;
 }
