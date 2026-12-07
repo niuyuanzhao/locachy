@@ -461,6 +461,7 @@ static int zram_on = 1;
 /* rc.conf service_search and search_docs (Layer 2 document content indexing). */
 static int search_on;
 static int search_docs = 1;
+static int ime_en;            /* rc.conf's ime_english="1": optional English completion mode */
 static char link_dev[32];     /* rc.conf's debug_link_interface: the port it reserves */
 static int clash_on;          /* rc.conf has service_clash */
 static int clash_proxy;       /* rc.conf's clash_mode is "proxy": its port only, no TUN */
@@ -1258,7 +1259,7 @@ static const struct rc_binding rc_bindings[] = {
     RC("auto_blank", TOKEN, auto_blank), RC("extdisplay_paired_only", TOKEN, extd_paired_only), RC("compute_bind_tb", TOKEN, compute_bind_tb),
     RC("gpu_graphics_policy", TOKEN, gpu_graphics_auto, .token = "auto"), RC("nvidia_powerd", TOKEN, nvidia_powerd_on),
     RC("battery_charge_adaptive", TOKEN, rc_bat_adaptive), RC("term_network", NOT0, term_net), RC("search_docs", NOT0, search_docs),
-    RC("zram", NOT0, zram_on), RC("compute_gpu", NOT0, compute_gpu),
+    RC("zram", NOT0, zram_on), RC("compute_gpu", NOT0, compute_gpu), RC("ime_english", TOKEN, ime_en),
     ENUM("touchpad_circular", circular, circular_options, -1), ENUM("extdisplay_tb_shared", extd_tb_shared, tb_options, -1),
     RC("battery_charge_start", INT, rc_bat_start, .flags = RC_KEEP | RC_SKIP_EMPTY, .max = 99),
     RC("battery_charge_end", INT, rc_bat_end, .flags = RC_KEEP | RC_SKIP_EMPTY, .min = 20, .max = 100),
@@ -2942,7 +2943,7 @@ enum setting_id {
     SR_SEC, SR_AUTO_LOCK, SR_LOGIN, SR_LOCK_KEY, SR_LOCK_AFTER, SR_LOCK_GRACE,
     SR_FP, SR_FP_ENABLE, SR_FP_LIST, SR_FP_ADD, SR_FC, SR_FC_ENGINE, SR_FC_ENABLE, SR_FC_LIST,
     SR_FC_CAMERA, SR_FC_ADD, SR_FC_IR, SR_RCLONE, SR_RCLONE_ENABLE, SR_RCLONE_CONFIG,
-    SR_LANG, SR_HOST, SR_IME, SR_IME_ZH, SR_TPM, SR_SB, SR_HSI, SR_LOCK_MODE, SR_DURESS, SR_DURESS_ENABLE,
+    SR_LANG, SR_HOST, SR_IME, SR_IME_ZH, SR_IME_EN, SR_TPM, SR_SB, SR_HSI, SR_LOCK_MODE, SR_DURESS, SR_DURESS_ENABLE,
     SR_BRI, SR_MACH, SR_UPD, SR_UPD_BRANCH, SR_APPS_SOURCE, SR_APPS_BRANCH, SR_APPS_CATALOG,
     SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO,
     SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
@@ -5629,7 +5630,7 @@ enum setting_kind { SK_BOOL_RC, SK_CYCLE_RC, SK_RANGE_RC, SK_SERVICE_COMPONENT, 
                     SK_SUBPAGE, SK_PICKER, SK_FORM_OPEN, SK_KEY_CAPTURE, SK_READONLY_INFO };
 enum setting_view { SV_TEXT, SV_SWITCH, SV_CHOICE, SV_METER, SV_SWATCH };
 enum { SF_IND = 1, SF_HUP = 2, SF_SEARCH = 4, SF_SSH = 8, SF_TB = 16, SF_BOOT = 32, SF_TRACKPOINT = 64,
-       SF_BRANCH = 128, SF_INVERT = 256, SF_CIRCULAR = 512 };
+       SF_BRANCH = 128, SF_INVERT = 256, SF_CIRCULAR = 512, SF_BAR = 1024 };
 enum static_text_id { ST_NONE, ST_CLASH_HOST, ST_HOSTNAME, ST_ZONE, ST_CATALOG, ST_CPU, ST_CPU_LEVEL };
 enum setting_provider { SP_SINGLE, SP_NET, SP_IME, SP_KEYBOARD, SP_OUTPUT, SP_THRESHOLD, SP_VOLUME, SP_VM, SP_REPO, SP_MODULE, SP_RULE };
 struct row_ref { enum setting_id id; int slot; char identity[KEYS_ID_SIZE]; };
@@ -5920,6 +5921,8 @@ static const struct setting_row setting_rows[] = {
     ROW(CIRC_WIDTH, POINTER, CYCLE_RC, CHOICE, N_("Edge activation range"), .flags = SF_IND),
     ROW(CIRC_DWELL, POINTER, CYCLE_RC, CHOICE, N_("Edge activation dwell"), .flags = SF_IND),
     MODULE(IME, KEYBOARD, "ime"), MODULE(IME_ZH, KEYBOARD, "ime-zh", .flags = SF_IND),
+    BOOL(IME_EN, KEYBOARD, SWITCH, N_("English completion mode"), SF_IND | SF_BAR, "ime_english", ime_en, "1", "0",
+         N_("English completion mode on."), N_("English completion mode off.")),
     ROW(IMEK, KEYBOARD, KEY_CAPTURE, TEXT, NULL, .provider = SP_IME),
     ACTION(SYSTEM_KEYMAP, KEYBOARD, FORM_OPEN, N_("System keyboard layout"), NULL),
     ROW(KB, KEYBOARD, FORM_OPEN, TEXT, NULL, .provider = SP_KEYBOARD),
@@ -6436,6 +6439,7 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
         else base_copy_z(vbuf, vsize, _(r->zero));
         return;
     }
+    case SR_IME_EN: describe_switch(v, ime_en, module_id_installed("ime") ? NULL : _("  (input method not installed)")); return;
     case SR_SEARCH_DOCS: describe_switch(v, search_docs, search_on ? "" : _("  (search service off)")); return;
     case SR_GPU_DRIVER: {
         char state[128], inner[96];
@@ -7026,6 +7030,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         else if (r->flags & SF_TB) { if (submit_tb_sync()) set_notice(_(*flag ? on->notice : off->notice)); }
         else if (r->flags & SF_SSH) ssh_reload_service();
         else if (r->flags & SF_SEARCH) signal_programs("locachy-searchd", SIGHUP);
+        else if (r->flags & SF_BAR) signal_programs("locachy-bar", SIGHUP);
         else if (!on->notice && !off->notice) noticef(_("Saved to %s."), RC_CONF);
         return;
     }

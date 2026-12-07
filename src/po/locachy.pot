@@ -15938,6 +15938,22 @@ msgid "Document content indexing on."
 msgstr ""
 
 #: progs/settings.c
+msgid "English completion mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "English completion mode off."
+msgstr ""
+
+#: progs/settings.c
+msgid "English completion mode on."
+msgstr ""
+
+#: progs/settings.c
+msgid "  (input method not installed)"
+msgstr ""
+
+#: progs/settings.c
 msgid "Network time off: Enter on Date and time sets the clock."
 msgstr ""
 

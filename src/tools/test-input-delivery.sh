@@ -46,10 +46,13 @@ if [ -f "$runtime/usr/include/rime_api.h" ] && [ -f "$runtime/usr/lib/librime.so
     # test-ime-modes.c includes base/ime.c directly to stub rc_read, so skip $out/ime.o.
     gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-ime-modes.c" "${ime_link[@]:1}" \
         -o "$out/bin/ime-modes"
-    for mode in enabled disabled; do
+    for mode in enabled cn-only disabled none; do
         bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
             --bind "$out" /tmp/work /tmp/work/bin/ime-modes "$mode"
     done
+    # Enable ime_english="1" in the test rc.conf so real-Rime English tests exercise EN mode.
+    { [ -f "$runtime/etc/locachy/rc.conf" ] && grep -v '^ime_english=' "$runtime/etc/locachy/rc.conf" || true;
+      printf 'ime_english="1"\n'; } >"$out/en-rc.conf"
     # Chinese mode's punctuation (test-ime-width) and Rime's Lua beside
     # libinput (test-ime, which opens libinput itself), with the runtime's
     # Rime data: each on a copy of its user directory deployed again with
@@ -63,8 +66,8 @@ if [ -f "$runtime/usr/include/rime_api.h" ] && [ -f "$runtime/usr/lib/librime.so
         cp "$src/base/rime/default.custom.yaml" "$src/base/rime/easy_en.schema.yaml" \
            "$src/base/rime/rime_frost.custom.yaml" "$out/$test-user/"
         rm -f "$out/$test-user/build/default.yaml"
-        bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
-            --bind "$out" /tmp/work /tmp/work/bin/$test /tmp/work/$test-user
+        bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --ro-bind "$out/en-rc.conf" /etc/locachy/rc.conf \
+            --proc /proc --dev /dev --tmpfs /tmp --bind "$out" /tmp/work /tmp/work/bin/$test /tmp/work/$test-user
     done
     gcc "${flags[@]}" -DCONFIG_IME -I"$runtime/usr/include" "$src/tools/test-caps-ime.c" "${ime_link[@]}" \
         -o "$out/bin/caps-ime"
@@ -126,11 +129,13 @@ timeout 10 "$out/bin/click" 640 360 2560 720 left
 
 timeout 25 "$out/bin/bar-driver" --headless >"$out/bar.log" 2>&1
 if [ "$rime" = 1 ]; then
-    bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
+    bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --ro-bind "$out/en-rc.conf" /etc/locachy/rc.conf \
+        --proc /proc --dev /dev --tmpfs /tmp \
         --bind "$out" /tmp/work --setenv HOME /tmp/work --setenv XDG_RUNTIME_DIR /tmp/work/runtime \
         --setenv WAYLAND_DISPLAY wayland-0 --setenv XKB_DEFAULT_LAYOUT us \
         /usr/bin/timeout 35 /tmp/work/bin/rime-driver --headless /tmp/work/rime-schema /tmp/work/rime-user >"$out/rime.log" 2>&1
-    bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --proc /proc --dev /dev --tmpfs /tmp \
+    bwrap --unshare-all --die-with-parent --ro-bind "$runtime" / --ro-bind "$out/en-rc.conf" /etc/locachy/rc.conf \
+        --proc /proc --dev /dev --tmpfs /tmp \
         --bind "$out" /tmp/work --setenv HOME /tmp/work --setenv LC_ALL C.UTF-8 \
         /usr/bin/timeout 35 /tmp/work/bin/caps-ime /tmp/work/bin/keytable /tmp/work/caps-tables \
         /tmp/work/rime-schema /tmp/work/rime-user >"$out/caps-direct.log" 2>&1

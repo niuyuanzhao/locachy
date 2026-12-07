@@ -84,6 +84,7 @@ static int in_window;
 static int en_pick = -1;
 static const char *cn_schema = "rime_frost";
 static int chinese_enabled = 1;
+static int english_enabled = 0;
 static char mode_labels[3][16] = { "RAW", "CN", "EN" };
 static char mode_descriptions[3][64] = {
     " [RAW] Direct input ", " [CN] Pinyin ", " [EN] English completion "
@@ -97,12 +98,24 @@ static int full_width;
 static char width_labels[2][16] = { "+Half", "+Full" };
 static char width_descriptions[2][64] = { " [CN+Half] ASCII punctuation ", " [CN+Full] Chinese punctuation " };
 
+static const char *started_schema;
+
 static void mode_setting(const char *name, const char *value, void *arg)
 {
     (void)arg;
     if (strcmp(name, "ime_chinese") == 0) {
         chinese_enabled = strcmp(value, "0") != 0 && strcmp(value, "no") != 0;
+    } else if (strcmp(name, "ime_english") == 0) {
+        english_enabled = strcmp(value, "1") == 0 || strcmp(value, "yes") == 0;
     }
+}
+
+static void load_mode_settings(int check_schema)
+{
+    chinese_enabled = 1;
+    english_enabled = 0;
+    rc_read(mode_setting, NULL);
+    if (check_schema && !started_schema) chinese_enabled = 0;
 }
 
 #ifndef IME_MODE_LABELS
@@ -136,7 +149,7 @@ static void load_mode_labels(void)
         }
     }
     if (in) fclose(in);
-    rc_read(mode_setting, NULL);
+    load_mode_settings(0);
 }
 
 static void set_width(int full)
@@ -187,7 +200,6 @@ static const char *installed_cn_schema(void)
 
 /* What ime_init started from: the Chinese schema and the time of Rime's last
  * deployment (make.sh deploys again when the dictionaries change). */
-static const char *started_schema;
 static struct timespec started_deploy;
 static const char *started_shared, *started_user; /* its directories (NULL: the system's) */
 static int set_up; /* RimeSetup: once per process (its logging initialises once) */
@@ -225,7 +237,6 @@ static int rime_version_sync(const char *user_dir, const char *ver, int write)
 
 int ime_init(const char *shared_dir, const char *user_dir)
 {
-    chinese_enabled = 1;
     load_mode_labels();
     current_mode = IME_MODE_RAW;
     en_pick = -1;
@@ -289,7 +300,16 @@ int ime_reload(void)
     struct timespec deployed = deploy_time(started_user);
     if (rime && session && installed_cn_schema() == started_schema &&
         deployed.tv_sec == started_deploy.tv_sec && deployed.tv_nsec == started_deploy.tv_nsec) {
-        return 0;
+        int had_cn = chinese_enabled, had_en = english_enabled;
+        load_mode_settings(1);
+        if ((current_mode == IME_MODE_CN && !chinese_enabled) ||
+            (current_mode == IME_MODE_EN && !english_enabled)) {
+            rime->clear_composition(session);
+            en_pick = -1;
+            commit_buf[0] = '\0';
+            current_mode = IME_MODE_RAW;
+        }
+        return chinese_enabled != had_cn || english_enabled != had_en ? 1 : 0;
     }
     /* As ibus-rime and fcitx5-rime redeploy: finalize, initialize again. */
     ime_done();
@@ -310,7 +330,8 @@ void ime_set_focus(int f)
 void ime_set_mode(int mode)
 {
     if (in_window || mode < IME_MODE_RAW || mode > IME_MODE_EN ||
-        (mode == IME_MODE_CN && !chinese_enabled)) {
+        (mode == IME_MODE_CN && !chinese_enabled) ||
+        (mode == IME_MODE_EN && !english_enabled)) {
         return;
     }
     if (!rime || !session) { current_mode = mode; return; }
@@ -322,8 +343,12 @@ void ime_set_mode(int mode)
 
 int ime_cycle_mode(void)
 {
-    int next = current_mode == IME_MODE_RAW ? (chinese_enabled ? IME_MODE_CN : IME_MODE_EN)
-             : current_mode == IME_MODE_CN  ? IME_MODE_EN : IME_MODE_RAW;
+    load_mode_settings(rime != NULL);
+    int next = IME_MODE_RAW;
+    if (current_mode == IME_MODE_RAW)
+        next = chinese_enabled ? IME_MODE_CN : english_enabled ? IME_MODE_EN : IME_MODE_RAW;
+    else if (current_mode == IME_MODE_CN)
+        next = english_enabled ? IME_MODE_EN : IME_MODE_RAW;
     ime_set_mode(next);
     return current_mode;
 }
@@ -359,8 +384,10 @@ int ime_action(int key, const char **notice)
 {
     *notice = NULL;
     if (key == K_CTRL_SPACE) ime_cycle_mode();
-    else if (key == K_ACT_IME_CN) ime_set_mode(chinese_enabled ? IME_MODE_CN : IME_MODE_EN);
-    else if (key == K_ACT_IME_RAW) ime_set_mode(IME_MODE_RAW);
+    else if (key == K_ACT_IME_CN) {
+        load_mode_settings(rime != NULL);
+        ime_set_mode(chinese_enabled ? IME_MODE_CN : english_enabled ? IME_MODE_EN : IME_MODE_RAW);
+    } else if (key == K_ACT_IME_RAW) ime_set_mode(IME_MODE_RAW);
     else if (key == K_ACT_IME_WIDTH) { *notice = ime_toggle_width(); return 1; }
     else return 0;
     *notice = ime_mode_desc();

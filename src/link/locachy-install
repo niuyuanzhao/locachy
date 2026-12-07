@@ -1385,6 +1385,8 @@ def apply_customizations(args, root):
     if getattr(args, "hibernate_after", None) is not None:
         changes["hibernate_after"] = str(int(args.hibernate_after))
     changes.update(feature_rc)
+    if effective_ime(args) == "en":
+        changes["ime_english"] = "1"
     if compute_vol:
         changes["compute_storage"] = compute_vol
     if getattr(args, "winmaint_disk", None):

@@ -67,7 +67,11 @@ Caps Lock 状态变化识别，不再假定其未按 Shift 时就是锁定键。
 
 参考：[fcitx5-rime](https://github.com/fcitx/fcitx5-rime) 的 Rime 按键事件/修饰适配。
 
-英文模式（`EN`，Rime 的 `easy_en`）按 fcitx5 键盘引擎的单词提示方式工作：字母组成
+英文模式（`EN`，Rime 的 `easy_en`）默认关闭（`/etc/locachy/rc.conf` 中
+`ime_english="0"`，可在 **设置 → 输入和输出 → 键盘 → 英文补全模式** 中单独开关）。
+关闭时模式轮换会跳过 `EN`（`RAW` ↔ `CN`）；若关闭时正处于 `EN`，`locachy-bar` 重载后
+立即退回直接输入。开启后（`ime_english="1"`，使用 `locachy-install --ime=en` 安装时也会
+写入），英文模式按 fcitx5 键盘引擎的单词提示方式工作：字母组成
 单词，显示其补全，初始不选中任何一项；Tab 与 Shift+Tab 在补全间移动（越过两端后
 回到不选中）；BackSpace 编辑单词。其他任何键（空格、回车、Esc、主键盘或小键盘数字、
 标点、方向键、Ctrl/Alt/Super 组合键）先按原样提交所输入的字母（或 Tab 移到的补全），

@@ -662,6 +662,10 @@ with backend.installation_lock(private=True) as inherited:
         self.assertNotIn("apps_branch=", text)  # main: not written
         self.assertEqual(text.count("apps_repo="), 1)
         self.assertIn(f'apps_repo="{i.DEFAULT_APPS_REPO}"', text)  # no catalog, no recorded origin
+        self.assertNotIn('ime_english="1"', text)
+        with mock.patch.object(i, "detect_source_git", return_value=(i.DEFAULT_UPDATE_REPO, "main", "")):
+            i.apply_customizations(type("A", (), dict(base, ime="en"))(), self.root)
+        self.assertIn('ime_english="1"', rc.read_text())
 
     def test_source_line_says_which_source_and_why(self):
         url, commit = "https://example.org/locachy.git", "0123456789ab" + "c" * 28

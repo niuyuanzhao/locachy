@@ -54,10 +54,12 @@ static int fixture_access(const char *path, int mode)
     return access(path, mode);
 }
 
+static int rc_cn = 1, rc_en = 0;
+
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
-    (void)fn;
-    (void)arg;
+    fn("ime_chinese", rc_cn ? "1" : "0", arg);
+    fn("ime_english", rc_en ? "1" : "0", arg);
     return 0;
 }
 
@@ -327,6 +329,37 @@ int main(void)
         return 1;
     }
     char row1[512], row2[512];
+
+    /* Default (ime_chinese=1, ime_english=0): English mode is skipped and refused. */
+    check("default ime_english=0: cycle RAW -> CN -> RAW",
+          ime_cycle_mode() == IME_MODE_CN && ime_cycle_mode() == IME_MODE_RAW);
+    ime_set_mode(IME_MODE_EN);
+    check("default ime_english=0: ime_set_mode(EN) refused", ime_mode() == IME_MODE_RAW);
+    rc_cn = 0;
+    const char *act_notice = NULL;
+    ime_action(K_ACT_IME_CN, &act_notice);
+    check("both disabled: K_ACT_IME_CN and cycle stay in RAW",
+          ime_mode() == IME_MODE_RAW && ime_cycle_mode() == IME_MODE_RAW);
+    rc_cn = 1;
+    rc_en = 1;
+    check("ime_english=1: cycle RAW -> CN -> EN -> RAW",
+          ime_cycle_mode() == IME_MODE_CN && ime_cycle_mode() == IME_MODE_EN && ime_cycle_mode() == IME_MODE_RAW);
+
+    /* Turning ime_english off while EN is active drops back to RAW on ime_reload
+     * without restarting Rime or leaking uncommitted preedit into commit_buf. */
+    ime_set_mode(IME_MODE_EN);
+    check("EN composing before ime_reload",
+          ime_process_key('a') == 1 && ime_process_key('b') == 1 && ime_get_overlay(row1, row2, sizeof row1) != 0);
+    int apis_before = rd.apis, sessions_before = rd.sessions;
+    rc_en = 0;
+    int reloaded = ime_reload();
+    check("ime_reload turns active EN off to RAW without restarting Rime or leaking preedit",
+          reloaded == 1 && ime_mode() == IME_MODE_RAW && ime_get_commit() == NULL &&
+          !ime_get_overlay(row1, row2, sizeof row1) &&
+          rd.apis == apis_before && rd.sessions == sessions_before);
+    rc_en = 1;
+    check("ime_reload re-enables EN without restarting Rime",
+          ime_reload() == 1 && rd.apis == apis_before && rd.sessions == sessions_before);
 
     /* English: the acceptance run's probe, exact, both entry points. */
     ime_set_mode(IME_MODE_EN);

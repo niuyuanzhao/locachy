@@ -25,17 +25,20 @@ void ime_width_reload(void);
  * direct input (0). */
 int ime_init(const char *shared_dir, const char *user_dir);
 void ime_done(void);
-/* After the input method's packages may have changed (locachy-bar on SIGHUP):
- * Rime starts again, in the default directories, only when the Chinese schema
- * it would choose or its deployment is not the one it started with (Chinese
- * Pinyin installed or removed); 0 unchanged, 1 started again, -1 failed. */
+/* After the input method's packages or mode switches (ime_chinese, ime_english)
+ * may have changed (locachy-bar on SIGHUP): refreshes the enabled mode switches
+ * (dropping back to direct input if the active mode was turned off), and starts
+ * Rime again in the default directories only when the Chinese schema it would
+ * choose or its deployment is not the one it started with; 0 unchanged, 1
+ * started again, -1 failed. */
 int ime_reload(void);
 
 /* Focus control: 1 = text focus (IME active), 0 = complete passthrough. */
 void ime_set_focus(int focused);
 
 /* Mode control: IME_MODE_RAW, IME_MODE_CN, IME_MODE_EN.
- * ime_cycle_mode() rotates RAW -> CN -> EN -> RAW. */
+ * ime_cycle_mode() rotates RAW -> CN -> EN -> RAW, skipping disabled modes
+ * (rc.conf's ime_chinese and ime_english). */
 int ime_cycle_mode(void);
 void ime_set_mode(int mode);
 int ime_mode(void);

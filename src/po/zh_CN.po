@@ -16016,6 +16016,22 @@ msgid "Document content indexing on."
 msgstr "文档内容索引已开启。"
 
 #: progs/settings.c
+msgid "English completion mode"
+msgstr "英文补全模式"
+
+#: progs/settings.c
+msgid "English completion mode off."
+msgstr "英文补全模式已关闭。"
+
+#: progs/settings.c
+msgid "English completion mode on."
+msgstr "英文补全模式已开启。"
+
+#: progs/settings.c
+msgid "  (input method not installed)"
+msgstr "  （未安装输入法）"
+
+#: progs/settings.c
 msgid "Network time off: Enter on Date and time sets the clock."
 msgstr "网络对时已关闭：在“日期与时间”行按 Enter 可手动设置时间。"
 

@@ -12,12 +12,13 @@ static int fixture_rc_get(const char *key, char *out, size_t size);
 uint32_t keys_table_sym(const char *name) { (void)name; return 0; }
 int keys_modifiers(void) { return 0; }
 
-static int enabled;
+static int cn_enabled, en_enabled;
 static const char *width_keys_rc; /* key_ime_width_cn; NULL: not in rc.conf */
 
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
-    fn("ime_chinese", enabled ? "1" : "0", arg);
+    fn("ime_chinese", cn_enabled ? "1" : "0", arg);
+    fn("ime_english", en_enabled ? "1" : "0", arg);
     return 0;
 }
 
@@ -31,22 +32,37 @@ static int fixture_rc_get(const char *key, char *out, size_t size)
 
 int main(int argc, char **argv)
 {
-    enabled = argc > 1 && strcmp(argv[1], "enabled") == 0;
+    const char *mode = argc > 1 ? argv[1] : "enabled";
+    cn_enabled = strcmp(mode, "enabled") == 0 || strcmp(mode, "cn-only") == 0;
+    en_enabled = strcmp(mode, "enabled") == 0 || strcmp(mode, "disabled") == 0;
     load_mode_labels();
     assert(ime_mode() == IME_MODE_RAW);
-    if (enabled) {
+    if (cn_enabled && en_enabled) {
         assert(ime_cycle_mode() == IME_MODE_CN);
         /* Native labels are UTF-8 resources, not the global system UI locale. */
         assert(strstr(ime_mode_desc(), "Pinyin") == NULL);
         printf("Chinese mode: %s\n", ime_mode_desc());
         assert(ime_cycle_mode() == IME_MODE_EN);
-    } else {
+        assert(ime_cycle_mode() == IME_MODE_RAW);
+    } else if (cn_enabled) {
+        assert(ime_cycle_mode() == IME_MODE_CN);
+        ime_set_mode(IME_MODE_EN);
+        assert(ime_mode() == IME_MODE_CN);
+        assert(ime_cycle_mode() == IME_MODE_RAW);
+        puts("English mode disabled: skipped during mode cycling.");
+    } else if (en_enabled) {
         assert(ime_cycle_mode() == IME_MODE_EN);
         ime_set_mode(IME_MODE_CN);
         assert(ime_mode() == IME_MODE_EN);
+        assert(ime_cycle_mode() == IME_MODE_RAW);
         puts("Chinese mode disabled: skipped during mode cycling.");
+    } else {
+        assert(ime_cycle_mode() == IME_MODE_RAW);
+        ime_set_mode(IME_MODE_CN);
+        ime_set_mode(IME_MODE_EN);
+        assert(ime_mode() == IME_MODE_RAW);
+        puts("Both Chinese and English modes disabled: direct input kept.");
     }
-    assert(ime_cycle_mode() == IME_MODE_RAW);
 
     /* A change in the layered value takes effect without an explicit reload. */
     assert(ime_width_key('.', KEYS_CTRL) && ime_width_key(' ', KEYS_SHIFT));

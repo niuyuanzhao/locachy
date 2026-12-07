@@ -1570,6 +1570,38 @@ static void test_ime_keys(void)
     nkeys = keypos = 0;
     puts("PASS input method keys: Henkan_Mode, Muhenkan, Zenkaku_Hankaku unless rc.conf says; a key that types "
          "nothing alone (bound to nothing too), not another setting's, not a letter alone; the bar told");
+
+    /* English completion mode switch (ime_english): off by default, writes rc.conf, signals locachy-bar. */
+    char ime_line[256];
+    assert(ime_en == 0);
+    item_text(SR_IME_EN, ime_line, sizeof ime_line);
+    assert(strstr(ime_line, "English completion mode") && strstr(ime_line, "[OFF]") && strstr(ime_line, "(input method not installed)"));
+    fake_rime = 1;
+    packages_changed();
+    item_text(SR_IME_EN, ime_line, sizeof ime_line);
+    assert(strstr(ime_line, "[OFF]") && !strstr(ime_line, "not installed"));
+    on_rc("ime_english", "1", NULL);
+    assert(ime_en == 1);
+    on_rc("ime_english", "0", NULL);
+    assert(ime_en == 0);
+    selected = SR_IME_EN;
+    int ime_bar_before = bar_hups;
+    rc_log[0] = '\0';
+    fixture_commit(+1);
+    assert(ime_en == 1 && !strcmp(rc_log, "ime_english=1;") && bar_hups == ime_bar_before + 1);
+    item_text(SR_IME_EN, ime_line, sizeof ime_line);
+    assert(strstr(ime_line, "[ON ]"));
+    rc_log[0] = '\0';
+    fail_rc = 1;
+    fixture_commit(+1);
+    fail_rc = 0;
+    assert(ime_en == 1 && !rc_log[0] && bar_hups == ime_bar_before + 1 && strstr(notice, "Cannot write"));
+    rc_log[0] = '\0';
+    fixture_commit(-1);
+    assert(ime_en == 0 && !strcmp(rc_log, "ime_english=0;") && bar_hups == ime_bar_before + 2);
+    fake_rime = 0;
+    packages_changed();
+    puts("PASS English completion mode switch: default off, rc.conf write, SIGHUP to locachy-bar, rollback on write failure");
 }
 
 /* keys.c's keyboards (doubles): the built-in one types the system's keymap,

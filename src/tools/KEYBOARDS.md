@@ -84,7 +84,12 @@ tables; no manual package or keyboard-configuration edit is required.
 Reference: [fcitx5-rime](https://github.com/fcitx/fcitx5-rime), its Rime
 key-event/modifier adapter.
 
-English mode (`EN`, Rime's `easy_en`) follows fcitx5's keyboard engine with
+English mode (`EN`, Rime's `easy_en`) is optional and off by default
+(`ime_english="0"` in `/etc/locachy/rc.conf`; **Settings → Input & Output →
+Keyboard → English completion mode**). When disabled, mode cycling skips `EN`
+(`RAW` ↔ `CN`), and turning it off while active returns `locachy-bar` to direct
+input on reload. When enabled (`ime_english="1"`, also written by
+`locachy-install --ime=en`), English mode follows fcitx5's keyboard engine with
 word hints: letters make the word, shown with its completions and none
 chosen; Tab and Shift+Tab move through them (past either end, none again);
 BackSpace edits the word. Any other key (Space, Return, Escape, digits of the
