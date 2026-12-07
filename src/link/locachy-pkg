@@ -800,6 +800,9 @@ APPS_DIR = "/var/lib/locachy/apps" # the app presets: catalog, repo.git, baselin
 DEFAULT_APPS_REPO = "https://github.com/niuyuanzhao/locachy-apps.git"
 APPS_CATALOG_ROW = "app presets from branch "
 PRESET_REBUILD = "its preset names other packages"
+# What a plan says of a target the updater to come checks: after a source
+# setup that did not finish, or a source update this updater cannot plan past.
+CHECKED_AFTER_SOURCE = "checked after the LOCachy source update"
 LEVEL_FILE = "/usr/local/lib/locachy/level"
 CPU_FILE = "/usr/local/lib/locachy/cpu"  # what -march it is built for (make.sh)
 BUILT_HOST_FILE = "/usr/local/lib/locachy/built-host" # host_hash() of make.sh --boot's last build
@@ -1679,18 +1682,35 @@ def aur_snapshot_entries(names, host, aur, blockers):
     return entries
 
 
+def after_source_rows():
+    """The host and the containers, for the updater the source update brings."""
+    rows = [("host", "rebuild", CHECKED_AFTER_SOURCE, "", "")]
+    for name in containers():
+        rows += [(name, "state", container_state(name), "", ""), (name, "rebuild", CHECKED_AFTER_SOURCE, "", "")]
+    return rows
+
+
+def source_update_rows(src_upd):
+    old_short, new_commit, new_label, branch = src_upd
+    rows = [("locachy", "repo", "locachy-src", old_short, new_label),
+            ("locachy", "rebuild", f"new source and recipes from branch {branch} (make.sh --boot)", old_short, new_commit),
+            ("locachy", "note", "applied before the host: the rest is checked again by the updated updater", "", "")]
+    if not (os.path.isfile(TRUSTED_SIGNERS) and os.path.getsize(TRUSTED_SIGNERS) > 0):
+        rows.append(("locachy", "note", f"source commit signature not checked: no {TRUSTED_SIGNERS}", "", ""))
+    return rows
+
+
 def plan(check_source=True, apps_commit=None):
-    """The plan: (target, kind, what, old, new) rows."""
-    prepared, initial_inputs, rows = None, plan_inputs(), []
+    """The plan: (target, kind, what, old, new) rows. A newer LOCachy source is
+    looked for first; when this updater then cannot check the host (its
+    recipes, contracts or mirrors fail), the plan still offers that source, and
+    the updater it brings checks the rest: an old updater never keeps a system
+    from the source that repairs it."""
+    initial_inputs, rows = plan_inputs(), []
     if source_setup_pending():
-        rows = [("host", "rebuild", "checked after LOCachy source setup", "", ""),
-                ("locachy", "rebuild", "finish the installed source setup, then check and apply", "", ""),
+        rows = [("locachy", "rebuild", "finish the installed source setup, then check and apply", "", ""),
                 ("locachy", "note", "source setup did not finish; Apply retries it before checking the rest", "", "")]
-        for name in containers():
-            rows += [(name, "state", container_state(name), "", ""),
-                     (name, "rebuild", "checked after LOCachy source setup", "", "")]
-        return Plan(rows, initial_inputs)
-    updates, newest = repo_updates()
+        return Plan(after_source_rows() + rows, initial_inputs)
     try:
         src_upd = check_source_update() if check_source else None
     except SourceNotChecked as e:
@@ -1698,6 +1718,23 @@ def plan(check_source=True, apps_commit=None):
         rows.append(("locachy", "note", f"source not checked: {e}", "", ""))
         src_upd = None
     initial_inputs["commit"] = recorded_source_commit()
+    try:
+        return plan_rest(rows, src_upd, initial_inputs, check_source, apps_commit)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        if not src_upd:
+            raise
+        why = str(e).replace("\t", " ").replace("\n", " ")
+        print(f"locachy-pkg: this updater cannot check the host ({why}); the LOCachy source update comes first",
+              file=sys.stderr)
+        rows = (source_update_rows(src_upd) + after_source_rows() +
+                [("host", "note", f"not checked by the installed updater: {why}", "", "")])
+        return Plan(rows + apps_rows(check_source, apps_commit), initial_inputs)
+
+
+def plan_rest(rows, src_upd, initial_inputs, check_source, apps_commit):
+    """plan() past the source check: the host, LOCachy's programs, the containers."""
+    prepared = None
+    updates, newest = repo_updates()
     host, baselines = local_packages(LOCAL_DB), baseline_recipes()
     tracked = tracked_recipes(baselines)
     candidates, candidate_locks = checked_local_candidates(baselines, host) if tracked else ({}, {})
@@ -1750,12 +1787,7 @@ def plan(check_source=True, apps_commit=None):
     host_changes = any(r[0] == "host" for r in rows)
     current = host_hash()
     if src_upd:
-        old_short, new_commit, new_label, branch = src_upd
-        rows += [("locachy", "repo", "locachy-src", old_short, new_label),
-                 ("locachy", "rebuild", f"new source and recipes from branch {branch} (make.sh --boot)", old_short, new_commit),
-                 ("locachy", "note", "applied before the host: the rest is checked again by the updated updater", "", "")]
-        if not (os.path.isfile(TRUSTED_SIGNERS) and os.path.getsize(TRUSTED_SIGNERS) > 0):
-            rows.append(("locachy", "note", f"source commit signature not checked: no {TRUSTED_SIGNERS}", "", ""))
+        rows += source_update_rows(src_upd)
     elif os.path.exists(SOURCE_UNBUILT_FILE):
         rows.append(("locachy", "rebuild", "its programs: not yet built from the installed LOCachy source (make.sh --boot)", "", ""))
     elif host_changes:
@@ -2361,7 +2393,8 @@ def cmd_apply(targets, after_source=False):
         sys.exit("locachy-pkg: no plan: run locachy-pkg plan first")
     order = [t for t in targets_of(rows) if not targets or t in targets]
     commits = [r[4] for r in rows if r[:2] == ("locachy", "rebuild") and _COMMIT_RE.fullmatch(r[4])]
-    source_first = bool(commits) and "locachy" in order and not after_source
+    unplanned = any(r[1] == "rebuild" and r[2] == CHECKED_AFTER_SOURCE and r[0] in order for r in rows)
+    source_first = bool(commits) and ("locachy" in order or unplanned) and not after_source
     if not source_first and any(r[0] in order and r[1] == "aur" for r in rows):
         refused = check_aur_keys(rows, after_source, order)
         if refused:

@@ -64,6 +64,16 @@ outputs, smoke gates for tracked local packages), then installed alongside the r
 upgrades in one host `pacman -Su` transaction. A build or validation failure
 stops before any host package or database changes.
 
+Every build starts from pikaur's clones of the AUR recipes as the AUR has
+them: a build leaves its clone changed (makepkg's `pkgver()` of a VCS recipe
+writes `PKGBUILD`, pikaur writes `.SRCINFO` again), and git refuses the next
+pull once the recipe changes on the AUR. `locachy-build` therefore resets each
+clone (`git reset --hard`, `git clean -fdx`) before building, and removes one
+git cannot clean; pikaur clones it again. pikaur's per-package build
+directories go as well: a meson or cmake build directory configured by an
+earlier build points at a source layout the recipe may no longer have. The
+download caches (Go, Cargo, git) stay.
+
 Before Apply changes the app presets, the repository databases or the packages,
 it looks up the source signing keys that those AUR builds will check against,
 using `locachy-build --check-keys`. When the same Apply also installs a LOCachy source
@@ -112,6 +122,14 @@ host cache. Apps with real-system access (`host="1"`) mutate the host pacman
 database and always stay serialized after isolated container builds finish.
 
 ## If the running updater cannot check
+
+Check looks for a newer LOCachy source before anything else. When one is
+there and the running updater then cannot check the host (its recipes,
+contracts or mirrors fail), the plan still offers that source: the host and
+the containers say `checked after the LOCachy source update`, with a note
+giving the reason. Applying any of them installs the source first, and the
+updater it brings checks the rest. Without a newer source the check fails
+as below.
 
 The `c` / Check action runs the current updater first. If it reports that it cannot fetch updates, the message must include pacman's actual repository, HTTP, signature, database, or filesystem reason; `checkupdates`'s generic `Cannot fetch updates` is not enough. A failed check changes no host package database, published repository database, package, or successful plan. The full job log is available in the output pane.
 

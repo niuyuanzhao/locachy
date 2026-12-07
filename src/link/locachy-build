@@ -208,9 +208,22 @@ aur_keys() {
 aur_patched() { python3 -I "$aur_helper" patched "$patches" "$@"; }
 build_plan_values() { tx_run build-inputs "$@"; }
 reset_pikaur_home() {
-    rm -rf "$home/.cache/pikaur/pkg" "$home/patched"
+    # pikaur's per-package build trees go too: a configured build directory
+    # (meson, cmake) from an earlier build points at a source layout the
+    # recipe may no longer have. The download caches (Go, Cargo, git) stay.
+    rm -rf "$home/.cache/pikaur/pkg" "$home/.cache/pikaur/build" "$home/patched"
     mkdir -p "$home/.local/share/pikaur/aur_repos" "$home/.cache/pikaur" "$home/patched"
     find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
+    # pikaur pulls each recipe into its clone here. A build leaves the clone
+    # changed (makepkg's pkgver() of a VCS recipe writes PKGBUILD, pikaur
+    # writes .SRCINFO again), and git then refuses the next pull once the AUR
+    # recipe changes: every run starts from the clones as the AUR has them.
+    # A clone git cannot clean goes; pikaur clones it again.
+    local repo
+    for repo in "$home/.local/share/pikaur/aur_repos"/*/; do
+        [ -d "$repo.git" ] || continue
+        as_builder git -C "$repo" reset -q --hard && as_builder git -C "$repo" clean -qfdx || rm -rf "$repo"
+    done
 }
 
 build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]

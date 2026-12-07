@@ -249,6 +249,52 @@ class LocalPackages(unittest.TestCase):
                        "", ""), rows)
         self.assertFalse(hasattr(pkg, "staged_test_source"))
 
+    def test_an_updater_that_cannot_plan_the_host_still_offers_the_newer_source(self):
+        """An installed updater whose recipes, contracts or mirrors fail (an AUR
+        recipe its sed no longer fits, say) must not keep the system from the
+        source that repairs it: Check offers that source, the host waits for
+        the updated updater, and applying any of it installs the source first."""
+        self.patch("PLAN_FILE", str(self.root / "plan"))
+        commit = "c" * 40
+        self.patch("check_source_update", lambda: ("old", commit, "new sources", "main"))
+
+        def broken():
+            raise RuntimeError("howdy-git.sed changed nothing")
+        self.patch("repo_updates", broken)
+        rows = pkg.plan()
+        self.assertIn(("locachy", "rebuild", "new source and recipes from branch main (make.sh --boot)", "old", commit),
+                      rows)
+        self.assertIn(("host", "rebuild", pkg.CHECKED_AFTER_SOURCE, "", ""), rows)
+        self.assertIn(("host", "note", "not checked by the installed updater: howdy-git.sed changed nothing", "", ""),
+                      rows)
+        self.assertIn("host", pkg.targets_of(rows))
+        pkg.save_plan(rows)
+        installed = []
+
+        def install(c):
+            installed.append(c)
+            return True
+        self.patch("install_source_first", install)
+
+        class Exec(Exception):
+            pass
+
+        def execv(path, argv):
+            raise Exec(path, argv)
+        self.patch("apply_target", lambda target, rows: self.fail(f"{target} applied by the old updater"))
+        p = mock.patch.object(pkg.os, "execv", execv)
+        p.start()
+        self.addCleanup(p.stop)
+        # The host alone: still the source first, then the updated updater.
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Exec) as phase_two:
+            pkg.cmd_apply(["host"])
+        self.assertEqual(installed, [commit])
+        self.assertEqual(phase_two.exception.args, (pkg.SELF, [pkg.SELF, "apply", "--after-source", "host"]))
+        # Without a newer source there is nothing to offer: the check fails, saying why.
+        self.patch("check_source_update", lambda: None)
+        with self.assertRaisesRegex(RuntimeError, "howdy-git.sed"):
+            pkg.plan()
+
     def source_update_fixture(self, gate):
         """A source tree whose libinput recipe and contract name gate; its
         view module has libraw, which the published one did not."""

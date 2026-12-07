@@ -284,6 +284,48 @@ class LocalBuild(unittest.TestCase):
         self.assertEqual(calls[-2:], ["builder HOME=" + str(self.home) + " command=gpgconf --kill all",
                                       "gpgconf --kill all"])
 
+    def test_every_run_starts_from_clean_aur_clones(self):
+        """A VCS recipe's build leaves pikaur's clone changed (pkgver() writes
+        PKGBUILD, pikaur .SRCINFO); once the AUR recipe changes, git refuses
+        the next pull and the whole update stops. The real reset_pikaur_home,
+        on real git clones: the next pull succeeds, a broken clone goes."""
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=master"]
+        aur = self.root / "aur"
+        subprocess.run(git + ["init", "-q", str(aur)], check=True)
+        (aur / "PKGBUILD").write_text("pkgver=1\n")
+        (aur / ".SRCINFO").write_text("pkgver = 1\n")
+        subprocess.run(git + ["-C", str(aur), "add", "."], check=True)
+        subprocess.run(git + ["-C", str(aur), "commit", "-qm", "1"], check=True)
+        repos = self.home / ".local/share/pikaur/aur_repos"
+        repos.mkdir(parents=True)
+        clone = repos / "vcs-git"
+        subprocess.run(git + ["clone", "-q", str(aur), str(clone)], check=True)
+        (clone / "PKGBUILD").write_text("pkgver=1.r5\n")  # makepkg's pkgver()
+        (clone / ".SRCINFO").write_text("pkgver = 1.r5\n")  # pikaur after the build
+        (clone / "src").mkdir()  # an untracked leftover
+        (aur / ".SRCINFO").write_text("pkgver = 2\n")  # the AUR recipe changes
+        subprocess.run(git + ["-C", str(aur), "commit", "-qam", "2"], check=True)
+        refused = subprocess.run(git + ["-C", str(clone), "pull", "-q"], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)  # the failure seen on a machine
+        broken = repos / "broken"
+        (broken / ".git").mkdir(parents=True)  # git cannot clean it
+        # A configured meson tree from the last build, pointing at the old layout.
+        stale = self.home / ".cache/pikaur/build/vcs-git/src/build"
+        stale.mkdir(parents=True)
+        (stale / "build.ninja").write_text("# regenerate from src/vcs\n")
+        text = SOURCE.read_text()
+        function = re.search(r"^reset_pikaur_home\(\) \{\n.*?^\}\n", text, re.S | re.M).group(0)
+        script = ("set -e\nas_builder() { \"$@\"; }\n" + function + "reset_pikaur_home\n")
+        user = subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+        result = subprocess.run(["bash", "-c", script], env={"PATH": os.environ["PATH"], "home": str(self.home),
+                                "user": user, "HOME": str(self.root)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((clone / "src").exists() or broken.exists())
+        self.assertFalse((self.home / ".cache/pikaur/build").exists())
+        pulled = subprocess.run(git + ["-C", str(clone), "pull", "-q"], capture_output=True, text=True)
+        self.assertEqual(pulled.returncode, 0, pulled.stderr)
+        self.assertEqual((clone / ".SRCINFO").read_text(), "pkgver = 2\n")
+
     def test_makepkg_failure_is_propagated(self):
         self.env["TEST_FAIL_BUILD"] = "1"
         result = self.run_stage()
