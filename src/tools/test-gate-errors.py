@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
+import types
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -109,12 +111,15 @@ class GateErrors(unittest.TestCase):
         self.assertEqual((self.root / "host-clients-build.log").read_text(), "settings.c: error: format-truncation\n")
 
     def test_contract_mismatch_names_both_ids_and_the_source(self):
-        text = (SOURCE / "link/locachy-build").read_text()
-        start = text.index("    expected = data['recipes'][name].get('candidate', {}).get('gate')")
-        end = text.index("    shutil.copyfile(", start)
-        code = "for name in builds:\n" + text[start:end]
+        # validate_builds' own contract check, run on its own (the rest of it
+        # needs sealed artifacts).
+        text = (SOURCE / "link/locachy_transaction.py").read_text()
+        start = text.index("        if name in data.get('aur', {}):")
+        end = text.index("        shutil.copyfile(", start)
+        code = "for name in builds:\n" + textwrap.indent(textwrap.dedent(text[start:end]), "    ")
         with self.assertRaises(RuntimeError) as failed:
-            exec(code, {"builds": {"labwc-locachy": {}},
+            exec(code, {"builds": {"labwc-locachy": {}}, "_": str,
+                        "tx": types.SimpleNamespace(AUR_SMOKE_GATE="aur-smoke"),
                         "data": {"recipes": {"labwc-locachy": {"candidate": {
                             "gate": "labwc-locachy-update-smoke-v1"}}}, "test_source": {"sha256": "a" * 64}},
                         "gate": {"name": "labwc-locachy", "id": "labwc-clipboard-corner-drop-v4", "passed": True}})
