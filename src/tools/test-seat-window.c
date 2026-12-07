@@ -269,7 +269,7 @@ int main(void)
     assert(window_request_valid("archive", "") && window_request_valid("archive", "/home/u/bundle.tar.gz"));
     assert(window_request_valid("packages", "") && !window_request_valid("packages", "/x"));
     assert(window_request_valid("firmware", "") && !window_request_valid("firmware", "/x"));
-    assert(!window_request_valid("admin", "") && !window_request_valid("sh", "") && !window_request_valid("", ""));
+    assert(!window_request_valid("shell", "") && !window_request_valid("sh", "") && !window_request_valid("", ""));
     assert(base_valid_app_name("edge", 0) && base_valid_app_name("tor-browser", 0) &&
            !base_valid_app_name("window-view-1", 0) && !base_valid_app_name("../edge", 0) &&
            !base_valid_app_name("", 0));
@@ -296,7 +296,7 @@ int main(void)
     forward(pair, "app\0stop\0edge", 13, "");
     forward(pair, "app\0open\0window-view-1", 22, "");
     forward(pair, "window\0view\0/home/u/a b.pdf", 27, "window|view|/home/u/a b.pdf");
-    forward(pair, "window\0admin", 12, "");
+    forward(pair, "window\0shell", 12, "");
     forward(pair, "window\0settings\0bogus", 21, "");
     forward(pair, "open\0view", 9, "");
     forward(pair, "window\0settings\0network\0x", 25, "");
@@ -344,8 +344,8 @@ int main(void)
     assert(strcmp(got, "window edit") == 0);
     assert(client(dir, 2, view, "error the seat does not take window requests now", got, sizeof got) == 1);
     assert(strcmp(got, "window view /home/u/a b.pdf") == 0);
-    char *admin[] = { "admin" }, *bad_page[] = { "settings", "bogus" };
-    assert(window_client(1, admin) == 2 && window_client(2, bad_page) == 2 && window_client(0, admin) == 2);
+    char *shell[] = { "shell" }, *bad_page[] = { "settings", "bogus" };
+    assert(window_client(1, shell) == 2 && window_client(2, bad_page) == 2 && window_client(0, shell) == 2);
     char sock[300];
     snprintf(sock, sizeof sock, "%s/locachy-control.sock", dir);
     unlink(sock);

@@ -33,6 +33,10 @@ spec = importlib.util.spec_from_file_location("root_boot", SOURCE / "test-root-b
 root_boot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(root_boot)
 PASSWORD = root_boot.PASSWORD  # Nonsecret fixture, entered only at guest passwd prompts.
+# In the installed system's term: the user, then root through sudo (only root
+# writes /dev/kmsg, which the serial log shows).
+SUDO_CHECK = ('test "$(id -u)" = 1000 && sudo -S -p "" sh -c '
+              '"echo installer-target-terminal-ok >/dev/kmsg" && exit 7')
 PROMPT = "LOCACHY-VM# "
 
 
@@ -695,34 +699,24 @@ def target_boot(disk, out, passphrase=None):
             guest.wait_for(rb"home> ")
         screenshots["home"] = guest.shot("home")
         # Home's first section is apps, then Graphical Session and Files,
-        # then rc.conf's term and admin. Right advances one tile; Down skips rows.
+        # then rc.conf's term. Right advances one tile; Down skips rows.
         guest.key("home")
         for _ in range(napps + 2):
             guest.key("right")
         guest.key("ret")
-        # term: the user's shell (uid 1000), its exit status term's.
+        # term: the user's shell (uid 1000); root is sudo's, with the user's
+        # password (sudo -S reads it from the terminal as typed); its exit
+        # status term's.
         guest.wait_for(rb"term: started /usr/local/lib/locachy/user-shell")
         guest.wait_for(rb"term: shown 1")
         guest.pump(0.5)
         screenshots["term"] = guest.shot("term")
-        guest.type('test "$(id -u)" = 1000 && exit 7')
+        guest.type(SUDO_CHECK)
         guest.key("ret")
-        guest.wait_for(rb"home: ended /usr/local/bin/term /usr/local/lib/locachy/user-shell 7")
-        guest.wait_for(rb"home> ")
-        # admin, the next program: root's shell.
-        guest.key("home")
-        for _ in range(napps + 3):
-            guest.key("right")
-        guest.key("ret")
-        guest.wait_for(rb"term: started /bin/bash")
-        guest.wait_for(rb"term: shown 1")
-        guest.pump(0.5)
-        guest.type("echo installer-target-terminal-ok >/dev/kmsg")
+        guest.type(PASSWORD)
         guest.key("ret")
         guest.wait_for(rb"installer-target-terminal-ok")
-        guest.type("exit")
-        guest.key("ret")
-        guest.wait_for(rb"home: ended /usr/local/bin/term 0")
+        guest.wait_for(rb"home: ended /usr/local/bin/term /usr/local/lib/locachy/user-shell 7")
         guest.wait_for(rb"home> ")
         screenshots["home-returned"] = guest.shot("home-returned")
         guest.key("end")

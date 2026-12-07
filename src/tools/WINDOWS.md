@@ -134,7 +134,7 @@ differently from home's file manager, and says when it cannot:
   (`/run/locachy/open/socket`, `with NAME TARGET`, xdg-open's protocol). The
   bar and files both keep a container to the shared folders;
 - a folder is browsed in the window;
-- any other framebuffer program (admin) is refused with a
+- any other framebuffer program is refused with a
   message that it opens from home only;
 - the requests left for home (`/run/locachy/open-request`) stay home's.
 

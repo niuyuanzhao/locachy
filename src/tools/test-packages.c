@@ -908,8 +908,9 @@ int main(int argc, char **argv)
      * Ctrl+C copies the command that trusts them; the pane's text is
      * selected with the pointer (the primary selection), Ctrl+C copies it;
      * Ctrl+A then Ctrl+C all of it. */
-    char command[256], expect[1024], cell[1024];
-    snprintf(command, sizeof command, "locachy-build --trust-key %s %s", obfs, lyre);
+    char printed[256], command[256], expect[1024], cell[1024];
+    snprintf(printed, sizeof printed, "locachy-build --trust-key %s %s", obfs, lyre);
+    snprintf(command, sizeof command, "sudo %s", printed);
     mkdir(D("pkgbuilds"), 0755);
     mkdir(D("pkgbuilds/obfs4proxy"), 0755);
     put("keys-wanted", "");
@@ -920,7 +921,7 @@ int main(int argc, char **argv)
         (const int[]){ 'a', 'y', WAIT, WAIT, WAIT, SNAP, KEY('c' & 0x1F, KEYS_CTRL), SNAP, CLICK(0), END });
     snprintf(expect, sizeof expect, "Source key to trust: lyrebird-proxy %s", lyre);
     assert(strcmp(copied[1], expect) == 0); /* the triple click: its line, as the primary selection */
-    assert(strcmp(copied[0], command) == 0); /* y, nothing selected: the command, as locachy-build printed it */
+    assert(strcmp(copied[0], command) == 0); /* nothing selected: what locachy-build printed, run with sudo */
     assert(snap_has(0, "Waiting for you: source signing keys to trust. None is trusted by itself."));
     snprintf(expect, sizeof expect, "%-24s %s", "lyrebird-proxy", "40BB CBED 223F 5EB2 A03E  F657 D7D7 A110 ABC7 9A6C");
     assert(snap_has(0, expect));
@@ -932,7 +933,7 @@ int main(int argc, char **argv)
     key_source("obfs4proxy", expect, sizeof expect);
     snprintf(cell, sizeof cell, "validpgpkeys of LOCachy's recipe: %s/pkgbuilds/obfs4proxy", dir);
     assert(strcmp(expect, cell) == 0);
-    assert(snap_has(0, "Check each with its upstream project; then run this as root (admin, from home):"));
+    assert(snap_has(0, "Check each with its upstream project; then run this in a terminal (sudo asks for your password):"));
     assert(snap_has(0, command) && snap_has(0, "once they are trusted, g continues where it stopped."));
     assert(snap_has(0, "Output: Apply: host locachy edge (stopped)") && snap_has(0, "Ctrl+A, Ctrl+C: copy all"));
     assert(snap_has(0, "Apply: host locachy edge: stopped for source signing keys to trust (below)"));
@@ -967,7 +968,7 @@ int main(int argc, char **argv)
     snprintf(cell, sizeof cell, "\n  %s\nCtrl+C copies the command; once they are trusted, g continues where it stopped.\n"
              "===> host\n===> host: done\n===> edge\n", command);
     assert(strstr(copied[0], cell));
-    snprintf(expect, sizeof expect, "\nTrust them: %s\n===> edge: not done\n===> not done: edge", command);
+    snprintf(expect, sizeof expect, "\nTrust them: %s\n===> edge: not done\n===> not done: edge", printed);
     assert(strstr(copied[0], expect) && strcmp(copied[0] + strlen(copied[0]) - strlen(expect), expect) == 0);
     assert(snap_has(1, "Copied 19 lines: Waiting for you: source signing keys to trust.") && nwanted == 2);
 
@@ -1000,7 +1001,7 @@ int main(int argc, char **argv)
     snprintf(expect, sizeof expect, "%-24s %s   trusted now", "lyrebird-proxy",
              "40BB CBED 223F 5EB2 A03E  F657 D7D7 A110 ABC7 9A6C");
     assert(snap_has(0, expect));
-    snprintf(expect, sizeof expect, "locachy-build --trust-key %s", obfs);
+    snprintf(expect, sizeof expect, "sudo locachy-build --trust-key %s", obfs);
     assert(strcmp(copied[0], expect) == 0);
 
     /* All trusted: g goes on from where it stopped, with the plan it

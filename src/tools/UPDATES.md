@@ -86,7 +86,8 @@ trusted yet, the whole Apply is refused with status 3 (the job's `keys` state).
 For each key it shows the package, the fingerprint, the recipe that declares it
 (with its `.SRCINFO` link), the recipe's signature sources, and the upstream project
 to check it with. It also shows the command to run as root once the key has
-been checked: `locachy-build --trust-key FINGERPRINT`. Nothing was changed, so
+been checked: `locachy-build --trust-key FINGERPRINT` (packages shows it with
+`sudo` in front, to run in a terminal). Nothing was changed, so
 Apply can simply run again after the keys are trusted. This refusal is reported
 as `refused before any change`, never as `not done`. `not done` means a target
 failed after it had begun. Only a person adds a key, and no option or variable
@@ -143,7 +144,7 @@ When Check fails because of a repository, mirror, recipe, contract-gate, or AUR 
 
 This runs as its own fixed system job (`locachy-source`, holding `/run/locachy/pkg.lock`), fetches `update_branch` of `update_repo` (checking `trusted-signers` when configured), atomically publishes `/usr/local/src/locachy` through the same source journal as Apply, and runs `install-pkg-tools` and `declare-packages` without touching pacman databases, local recipes, AUR, host packages, or containers. Any previously saved plan is invalidated by `plan_inputs()`, and `source-unbuilt` remains until the next `c` / Check and `a` / Apply updates the host and rebuilds LOCachy's programs.
 
-If an older installed updater predates `source-update` or itself fails before `source-update` can run, repair it in the managed administrator terminal without reinstalling or rebooting:
+If an older installed updater predates `source-update` or itself fails before `source-update` can run, repair it as root (with `sudo`, in a terminal) without reinstalling or rebooting:
 
 1. Obtain the candidate `locachy-pkg` file from the exact reviewed LOCachy source and save it as a normal file. Do not pipe a download into a shell. Verify the complete SHA-256 supplied with that source:
 
@@ -154,14 +155,14 @@ If an older installed updater predates `source-update` or itself fails before `s
 2. Run the repository's `tools/repair-updater.py` with the candidate path and the complete lowercase SHA-256. The helper parses the candidate without executing it, refuses a symlink or writable target, takes `/run/locachy/pkg.lock` without waiting, refuses a running pacman database, saves the old file as a hash-named hard link, and atomically installs the checked file. It performs no package transaction and does not restart a service.
 
    ```sh
-   python3 -I tools/repair-updater.py ./locachy-pkg FULL_SHA256
+   sudo python3 -I tools/repair-updater.py ./locachy-pkg FULL_SHA256
    ```
 
 3. Press `c` again. The next Check is a normal `pkg-plan` job and uses the repaired updater. If it still fails, the displayed pacman error is the reason to fix; no network failure should be guessed from it.
 
 An accepted package job is not killed by the repair helper. If the package-domain lock is busy, wait for the job shown in Home/Packages and run the repair again. The old updater remains in place on every failed verification or interrupted publication.
 
-This is an administrator recovery path for a stale updater, not a second update mechanism. Once the normal source-first update completes, `install-pkg-tools` installs the updater from that committed source in the ordinary job.
+This is a recovery path for a stale updater, not a second update mechanism. Once the normal source-first update completes, `install-pkg-tools` installs the updater from that committed source in the ordinary job.
 
 ## Repository stack
 

@@ -8394,9 +8394,9 @@ msgstr "现已全部信任：按 g 从暂停处继续。"
 
 #: progs/packages.c
 msgid ""
-"Check each with its upstream project; then run this as root (admin, from "
-"home):"
-msgstr "逐一与其上游项目核对；然后以 root 运行（home 中的 admin）："
+"Check each with its upstream project; then run this in a terminal (sudo asks "
+"for your password):"
+msgstr "逐一与其上游项目核对；然后在终端里运行（sudo 会要求输入你的密码）："
 
 #: progs/packages.c
 msgid ""

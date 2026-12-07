@@ -691,7 +691,6 @@ int main(int argc, char **argv)
     static const char *const sectioned[] = {
         "program_term", "/usr/local/bin/term /usr/local/lib/locachy/user-shell",
         "program_settings", "/usr/local/bin/settings",
-        "program_admin", "/usr/local/bin/term",
         "program_desktop", "/usr/bin/labwc",
         "program_graphical-session", "/usr/bin/labwc",
         "program_network", "/usr/local/bin/term /usr/bin/nmtui",
@@ -703,7 +702,7 @@ int main(int argc, char **argv)
         "program_mixer", "/usr/local/bin/term /usr/bin/wiremix", NULL
     };
     static const char *const order[] = { "graphical-session", "files", "term", "edit", "settings",
-                                         "admin", "network", "packages", "firmware", "bluetooth", "mixer" };
+                                         "network", "packages", "firmware", "bluetooth", "mixer" };
     const char *programs_title = section_titles[SECTION_PROGRAMS];
     const char *system_title = section_titles[SECTION_SYSTEM];
     const char *containers_title = section_titles[SECTION_CONTAINERS];
@@ -714,7 +713,7 @@ int main(int argc, char **argv)
     selected = 0;
     load();
     refresh();
-    assert(nentries == 11 && entries[0].builtin == BUILTIN_DESKTOP);
+    assert(nentries == 10 && entries[0].builtin == BUILTIN_DESKTOP);
     for (int i = 0; i < nentries; i++) {
         assert(strcmp(entries[i].name, order[i]) == 0);
         assert(entries[i].section == (i < 4 ? SECTION_PROGRAMS : SECTION_SYSTEM));
@@ -732,7 +731,7 @@ int main(int argc, char **argv)
      * shorter rows whose cell in that column is empty, and never drift sideways
      * at the top or bottom row; Left/Right step sequentially across every item. */
     selected = napps + 2; /* term, row 1 col 2 (3-item row, followed by 1-item row, then 3-item row) */
-    move_selection(K_DOWN); assert(selected == sys + 2); /* skips edit (col 0 only) -> network (col 2) */
+    move_selection(K_DOWN); assert(selected == sys + 2); /* skips edit (col 0 only) -> packages (col 2) */
     move_selection(K_UP); assert(selected == napps + 2); /* skips edit -> back to term (col 2) */
     /* Up into a shorter top row (only 2 containers) falls back to its last item
      * while remembering col 2 so Down returns straight to term; Up at top row stays put. */
@@ -749,8 +748,8 @@ int main(int argc, char **argv)
     move_selection(K_UP); assert(selected == 0);
     selected = 1; /* row 0, col 1 */
     move_selection(K_DOWN); assert(selected == napps + 1); /* row 1, col 1 */
-    move_selection(K_PGDN); assert(selected == last_pos - 1); /* last row, still col 1 (reboot) */
-    move_selection(K_DOWN); assert(selected == last_pos - 1); /* bottom row: never jumps sideways */
+    move_selection(K_PGDN); assert(selected == last_pos); /* last row (reboot, power off), still col 1 */
+    move_selection(K_DOWN); assert(selected == last_pos); /* bottom row: never jumps sideways */
     move_selection(K_PGUP); assert(selected == 1); /* page back to row 0, col 1 */
     /* Exact 3-item, 2-item, 3-item row test (add view so Programs has 5 entries = 3 + 2). */
     {
@@ -797,7 +796,7 @@ int main(int argc, char **argv)
         "program_firmware", "/usr/local/bin/firmware", "program_term", "/usr/local/bin/term",
         "program_bluetooth", "/usr/local/bin/term /usr/bin/bluetui", NULL
     };
-    selected = sys + 4; /* firmware */
+    selected = sys + 3; /* firmware */
     use_rc(fewer);
     load();
     assert(nentries == 5 && strcmp(entries[selected - napps].name, "firmware") == 0);
@@ -896,7 +895,7 @@ int main(int argc, char **argv)
         assert(take_requests() == 1 && !program_asked[0] && opens == before + 1 && files_views == views);
         assert(strcmp(opened_task, runs[k][1]) == 0 && strstr(last, "shown"));
     }
-    static const char *const refused[] = { "files", "desktop", "graphical-session", "admin", "../settings", "settings /x" };
+    static const char *const refused[] = { "files", "desktop", "graphical-session", "shell", "../settings", "settings /x" };
     for (size_t k = 0; k < sizeof refused / sizeof refused[0]; k++) {
         int before = opens, desktop_before = desktop_opens;
         snprintf(program_asked, sizeof program_asked, "%s", refused[k]);

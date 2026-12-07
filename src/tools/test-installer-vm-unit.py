@@ -222,12 +222,13 @@ options  archisobasedir=arch archisosearchuuid=2026-10-23-00-00-00-00
                 self.assertEqual(selection, [
                     ("key", ("right",))
                 ] * (count + 2) + [("key", ("ret",))])
-                admin = guest.actions.index(("key", ("home",)), home + 1)
-                self.assertEqual(guest.actions[admin + 1:admin + count + 5], [
-                    ("key", ("right",))
-                ] * (count + 3) + [("key", ("ret",))])
+                # In term: the user, then root through sudo with the password.
+                check = guest.actions.index(("type", vm.SUDO_CHECK))
+                self.assertEqual(guest.actions[check + 1:check + 4],
+                                 [("key", ("ret",)), ("type", vm.PASSWORD), ("key", ("ret",))])
+                self.assertEqual(guest.actions.count(("key", ("home",))), 1)
                 self.assertIn("home-returned", result)
-                self.assertEqual(guest.actions.count(("type", vm.PASSWORD)), 1)
+                self.assertEqual(guest.actions.count(("type", vm.PASSWORD)), 2)
                 end.assert_called_once()
                 self.assertTrue(end.call_args.kwargs["completed"])
 

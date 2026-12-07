@@ -12,7 +12,7 @@ enum section { SECTION_CONTAINERS, SECTION_PROGRAMS, SECTION_SYSTEM, SECTIONS };
 static inline enum section program_section(const char *name)
 {
     static const char *const system[] = {
-        "admin", "network", "settings", "packages", "firmware", "bluetooth", "mixer"
+        "network", "settings", "packages", "firmware", "bluetooth", "mixer"
     };
     for (size_t i = 0; i < sizeof system / sizeof *system; i++) {
         if (strcmp(name, system[i]) == 0) return SECTION_SYSTEM;

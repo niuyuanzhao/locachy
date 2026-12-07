@@ -3,9 +3,9 @@
 # root: no supplementary group, the user's own environment (setpriv
 # --reset-env), in its home. On the network (locachy-net, through the network
 # layers that are on) unless rc.conf has term_network="0" (settings: Network in
-# the terminal). root is sudo's, with the user's password; the admin terminal
-# (program_admin) is root's, without the network. An optional DIR argument is
-# where the shell starts, entered as the user (home if that is refused).
+# the terminal). root is sudo's, with the user's password. An optional DIR
+# argument is where the shell starts, entered as the user (home if that is
+# refused).
 set -eu
 dir=${1:-}
 entry=$(getent passwd 1000) || { echo "user-shell: no user with uid 1000" >&2; exit 1; }

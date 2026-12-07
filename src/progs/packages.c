@@ -101,7 +101,7 @@
 #define RECIPES "/usr/local/src/locachy/pkgbuilds" /* LOCachy's own recipes */
 #define APP_RUNTIME "/run/locachy/apps" /* locachy-app's: NAME/control.lock */
 #endif
-#define TRUST_TOOL "locachy-build --trust-key"
+#define TRUST_TOOL "sudo locachy-build --trust-key"
 #define MANIFEST "/etc/locachy/packages"
 /* As locachy-pkg takes them when rc.conf does not say. */
 #define DEFAULT_UPDATE_REPO "https://github.com/niuyuanzhao/locachy.git"
@@ -1064,7 +1064,7 @@ enum { KEYS_WAITING, KEYS_ALL_TRUSTED, KEYS_CHECK, KEYS_THEN };
 static const char *const keys_says[] = {
     N_("Waiting for you: source signing keys to trust. None is trusted by itself."),
     N_("All of them are trusted now: g continues where it stopped."),
-    N_("Check each with its upstream project; then run this as root (admin, from home):"),
+    N_("Check each with its upstream project; then run this in a terminal (sudo asks for your password):"),
     N_("Ctrl+C copies the command; once they are trusted, g continues where it stopped."),
 };
 

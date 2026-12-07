@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Repair only the installed updater from an explicitly checked local file.
 
-Run in LOCachy's managed administrator terminal as root:
-  python3 -I repair-updater.py CANDIDATE FULL_SHA256
+Run as root, with sudo in a terminal:
+  sudo python3 -I repair-updater.py CANDIDATE FULL_SHA256
 
 No download, package transaction, source commit update, service restart or
 network-policy change is performed here. The next package job uses the new
@@ -118,7 +118,7 @@ def main():
     parser.add_argument('sha256')
     args = parser.parse_args()
     if os.geteuid() != 0:
-        parser.error('run in the managed administrator terminal as root')
+        parser.error('run as root: sudo python3 -I repair-updater.py ...')
     try:
         repair(args.candidate, args.sha256)
     except (OSError, ValueError, SyntaxError, RuntimeError) as error:

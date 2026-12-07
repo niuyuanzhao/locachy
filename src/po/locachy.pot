@@ -8350,8 +8350,8 @@ msgstr ""
 
 #: progs/packages.c
 msgid ""
-"Check each with its upstream project; then run this as root (admin, from "
-"home):"
+"Check each with its upstream project; then run this in a terminal (sudo asks "
+"for your password):"
 msgstr ""
 
 #: progs/packages.c

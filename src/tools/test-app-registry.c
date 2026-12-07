@@ -179,7 +179,7 @@ static void native_windows(void)
 {
     char why[256];
     assert(apps_display_state() == APPS_DISPLAY_STOPPED);
-    assert(apps_window_open("admin", "", why, sizeof why) == -1);
+    assert(apps_window_open("shell", "", why, sizeof why) == -1);
     assert(apps_window_open("../settings", "", why, sizeof why) == -1);
     assert(apps_window_open("settings", "bogus", why, sizeof why) == -1);
     assert(apps_window_open("settings", "network\n", why, sizeof why) == -1);

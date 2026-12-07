@@ -61,7 +61,7 @@ Apply 在改动应用预设、软件源数据库或软件包之前，仍先用 `
 密钥尚未被信任，整次 Apply 即以状态 3 拒绝（任务的 `keys` 状态）。对每个密钥，它会
 显示：包名、指纹、声明该密钥的配方（及其 `.SRCINFO` 链接）、配方中的签名源，以及
 用来核对的上游项目。它还会显示 root 在核对之后要执行的命令：
-`locachy-build --trust-key 指纹`。由于什么都没有改动，密钥信任之后直接重新 Apply
+`locachy-build --trust-key 指纹`（packages 里显示为前面加 `sudo` 的版本，在终端里执行）。由于什么都没有改动，密钥信任之后直接重新 Apply
 即可。这种拒绝报告为"事务前拒绝"（refused before any change），绝不写成
 "not done"。"not done" 只表示某个目标已经开始执行后失败。只有人能添加密钥，没有任何
 选项或变量能跳过这次查看。构建本身遇到未信任的密钥时仍会停下，作为第二道防线。
@@ -105,7 +105,7 @@ AUR 与本地包，在重建 overlay 之前先把每个唯一的包统一构建�
 
 该操作作为固定系统任务 `locachy-source` 运行（持有 `/run/locachy/pkg.lock`），只拉取 `update_repo` 的 `update_branch`（配置了 `trusted-signers` 时照常校验签名），复用与正常应用相同的源码发布日志原子更新 `/usr/local/src/locachy`，并运行 `install-pkg-tools` 与 `declare-packages`，不碰 pacman 数据库、本地配方、AUR、宿主包或容器。原有旧计划会被 `plan_inputs()` 自动作废，`source-unbuilt` 保持到下次按 `c` 检查、`a` 应用更新宿主并重编程序为止。
 
-如果更早期的旧更新器还没有 `source-update`，或更新器本身已损坏无法执行，可在受管理的管理员终端热替换脚本，不必重装或重启：
+如果更早期的旧更新器还没有 `source-update`，或更新器本身已损坏无法执行，可在终端里用 `sudo` 以 root 身份热替换脚本，不必重装或重启：
 
 1. 从核对过的确切 LOCachy 源码取得候选 `locachy-pkg`，保存成普通文件，核对随该修复提供的完整 SHA-256；不把下载内容直接接给 shell。
 
@@ -116,7 +116,7 @@ AUR 与本地包，在重建 overlay 之前先把每个唯一的包统一构建�
 2. 用仓库里的 `tools/repair-updater.py`，传入候选文件及完整 SHA-256。它只解析语法而不执行候选，拒绝 symlink 或可被其他用户写入的目标，不等待地取得 `/run/locachy/pkg.lock`，在 pacman 数据库忙时拒绝；用带旧哈希名称的硬链接保存旧文件，再原子换入已核验文件。不执行包事务、不重启任何服务。
 
    ```sh
-   python3 -I tools/repair-updater.py ./locachy-pkg FULL_SHA256
+   sudo python3 -I tools/repair-updater.py ./locachy-pkg FULL_SHA256
    ```
 
 3. 回软件包界面再按 `c`。下一次检查仍是普通 `pkg-plan` 任务，只是执行修正后的更新器。若仍失败，就按它保留下来的 pacman 原因处理，不能猜成断网。

@@ -586,7 +586,7 @@ static void launcher_keys(void)
         "program_edit", "/usr/local/bin/edit",
         "program_archive", "/usr/local/bin/archive",
         "program_term", "/usr/local/bin/term /usr/local/lib/locachy/user-shell",
-        "program_admin", "/usr/local/bin/term",
+        "program_htop", "/usr/local/bin/term /usr/bin/htop",
         "program_network", "/usr/local/bin/term /usr/bin/nmtui",
         "program_settings", "/usr/local/bin/settings",
         "program_packages", "/usr/local/bin/packages",
@@ -670,15 +670,16 @@ static void launcher_keys(void)
     assert(!strcmp(launcher.items[hdr_prog + 3].name, "edit") && !strcmp(launch_detail(&launcher.items[hdr_prog + 3]), "window"));
     assert(!strcmp(launcher.items[hdr_prog + 4].name, "archive") && !strcmp(launch_detail(&launcher.items[hdr_prog + 4]), "window"));
     assert(!strcmp(launcher.items[hdr_prog + 5].name, "term") && !strcmp(launch_detail(&launcher.items[hdr_prog + 5]), "window"));
-    assert(!strcmp(launcher.items[hdr_sys + 1].name, "admin") && !strcmp(launch_detail(&launcher.items[hdr_sys + 1]), "full screen"));
-    assert(!strcmp(launcher.items[hdr_sys + 2].name, "network") && !strcmp(launch_detail(&launcher.items[hdr_sys + 2]), "window"));
-    assert(!strcmp(launcher.items[hdr_sys + 3].name, "settings") && !strcmp(launch_detail(&launcher.items[hdr_sys + 3]), "window"));
-    assert(!strcmp(launcher.items[hdr_sys + 4].name, "packages") && !strcmp(launch_detail(&launcher.items[hdr_sys + 4]), "window"));
-    assert(!strcmp(launcher.items[hdr_sys + 5].name, "firmware") && !strcmp(launch_detail(&launcher.items[hdr_sys + 5]), "window"));
-    assert(!strcmp(launcher.items[hdr_sys + 6].name, "bluetooth") && !strcmp(launch_detail(&launcher.items[hdr_sys + 6]), "window"));
-    assert(!strcmp(launcher.items[hdr_sys + 7].name, "mixer") && !strcmp(launch_detail(&launcher.items[hdr_sys + 7]), "window"));
-    assert(launcher.items[hdr_sys + 8].kind == LAUNCH_REBOOT &&
-           launcher.items[hdr_sys + 9].kind == LAUNCH_POWEROFF && hdr_sys + 10 == launcher.list.count);
+    assert(!strcmp(launcher.items[hdr_prog + 6].name, "htop") && !strcmp(launch_detail(&launcher.items[hdr_prog + 6]), "full screen"));
+    assert(hdr_sys == hdr_prog + 7);
+    assert(!strcmp(launcher.items[hdr_sys + 1].name, "network") && !strcmp(launch_detail(&launcher.items[hdr_sys + 1]), "window"));
+    assert(!strcmp(launcher.items[hdr_sys + 2].name, "settings") && !strcmp(launch_detail(&launcher.items[hdr_sys + 2]), "window"));
+    assert(!strcmp(launcher.items[hdr_sys + 3].name, "packages") && !strcmp(launch_detail(&launcher.items[hdr_sys + 3]), "window"));
+    assert(!strcmp(launcher.items[hdr_sys + 4].name, "firmware") && !strcmp(launch_detail(&launcher.items[hdr_sys + 4]), "window"));
+    assert(!strcmp(launcher.items[hdr_sys + 5].name, "bluetooth") && !strcmp(launch_detail(&launcher.items[hdr_sys + 5]), "window"));
+    assert(!strcmp(launcher.items[hdr_sys + 6].name, "mixer") && !strcmp(launch_detail(&launcher.items[hdr_sys + 6]), "window"));
+    assert(launcher.items[hdr_sys + 7].kind == LAUNCH_REBOOT &&
+           launcher.items[hdr_sys + 8].kind == LAUNCH_POWEROFF && hdr_sys + 9 == launcher.list.count);
 
     key(KEY_UP, 1); key(KEY_UP, 0);
     assert(launcher.list.selected == 0);
@@ -770,10 +771,10 @@ static void launcher_keys(void)
         }
     }
     key(KEY_LEFTALT, 1); key(KEY_F1, 1); key(KEY_F1, 0); key(KEY_LEFTALT, 0);
-    while (strcmp(launcher.items[launcher.list.selected].name, "admin") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
+    while (strcmp(launcher.items[launcher.list.selected].name, "htop") != 0) { key(KEY_DOWN, 1); key(KEY_DOWN, 0); }
     signalled = asked = win_calls = 0;
     key(KEY_ENTER, 1); key(KEY_ENTER, 0);
-    assert(!launcher_shown && win_calls == 0 && signalled == SIGUSR1 && asked == 1 && !strcmp(asked_with, "program:admin"));
+    assert(!launcher_shown && win_calls == 0 && signalled == SIGUSR1 && asked == 1 && !strcmp(asked_with, "program:htop"));
 
     /* Scrolling on a short screen keeps selection + section header in view. */
     launcher_open(NULL);

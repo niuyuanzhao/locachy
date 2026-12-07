@@ -3475,7 +3475,7 @@ static void notes_click(double y, uint32_t button)
  * Window-capable host programs (files, view, term, network, settings,
  * bluetooth, mixer) open as managed windows on Enter / left click and full
  * screen in home on F / right click; full-screen-only programs (home, edit,
- * archive, admin, packages, firmware) go through home. Scrolls when taller
+ * archive, packages, firmware) go through home. Scrolls when taller
  * than the screen.
  */
 #define LAUNCH_MAX 96
