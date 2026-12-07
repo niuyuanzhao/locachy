@@ -1173,7 +1173,7 @@ def serve():
 
 
 def supervise(net_id, resolv_id):
-    global reloading
+    global reloading, stopping
     from locachy_network import drain_fd  # the shared wakeup-pipe drain of the link/ services
     GROUP.mkdir(exist_ok=True)
     drain(None)  # An interrupted supervisor may have left old sessions behind.
@@ -1245,6 +1245,22 @@ def supervise(net_id, resolv_id):
                         pending = True
                         sync_fw = True
                 if pidfd is not None and pidfd in ready:
+                    # A stop sent to the service's process group reaches the
+                    # listener too, and the listener's exit can show here
+                    # before this process has its own signal. Wait a moment for
+                    # it (its byte on the wakeup pipe): only a listener that
+                    # ended by itself is a failure.
+                    if not stopping:
+                        select.select([wake_read], [], [], 2)
+                        try:
+                            taken = os.read(wake_read, 64)
+                        except BlockingIOError:
+                            taken = b""
+                        if signal.SIGTERM in taken or signal.SIGINT in taken:
+                            stopping = True
+                    if stopping:
+                        log(f"stopping: the OpenSSH listener ended first ({server.wait()})")
+                        break
                     raise RuntimeError(f"OpenSSH listener exited ({server.wait()})")
                 if events in ready:
                     try:
