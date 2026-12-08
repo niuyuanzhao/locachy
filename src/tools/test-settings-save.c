@@ -22,7 +22,10 @@ static char modules_json[1024];
 /* fontconfig is not asked: the library's font_lang_present would. */
 int settings_font_lang_present(const char *lang);
 #define font_lang_present settings_font_lang_present
+static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
+#define base_signal_programs settings_signal_programs
 #include "../progs/settings.c"
+#undef base_signal_programs
 #include "i18n-stub.h"
 #include "jobs-double.h"
 #undef main

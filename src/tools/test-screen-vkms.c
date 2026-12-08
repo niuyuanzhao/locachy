@@ -46,6 +46,7 @@ static double resized_scale;
 int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
+    out->transform = -1;
     if (resized_output[0] && strcmp(name, resized_output) == 0) {
         out->width = resized_width;
         out->height = resized_height;

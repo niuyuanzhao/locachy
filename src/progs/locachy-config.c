@@ -14,6 +14,7 @@
 
 #include "base.h"
 #include "config.h"
+#include "monitor-profile.h"
 
 /* The focused test supplies compile-time paths, never runtime overrides. The
  * writes take CONFIG_RC_PATH; rc get reads RC_CONF and MACHINES_DIR through
@@ -24,12 +25,16 @@
 #ifndef CONFIG_CONTAINER_DIR
 #define CONFIG_CONTAINER_DIR "/etc/locachy/containers"
 #endif
+#ifndef CONFIG_DRM_SYSFS
+#define CONFIG_DRM_SYSFS "/sys/class/drm"
+#endif
 
 static void usage(void)
 {
     fprintf(stderr, "usage: locachy-config rc (set NAME VALUE | unset NAME) ...\n"
                     "       locachy-config rc get [--default VALUE] NAME...\n"
-                    "       locachy-config container NAME (set NAME VALUE | unset NAME) ...\n");
+                    "       locachy-config container NAME (set NAME VALUE | unset NAME) ...\n"
+                    "       locachy-config monitor panel [CONNECTOR]\n");
 }
 
 /* rc get: the asked names and, once rc_read has given them, their values
@@ -148,6 +153,57 @@ static int apply(const char *path, int argc, char **argv)
     return result;
 }
 
+struct internal_pick {
+    char name[64];
+    int found;
+};
+
+static int pick_internal(const char *entry, const char *name, void *arg)
+{
+    (void)entry;
+    struct internal_pick *p = arg;
+    if (!monitor_internal(name)) return 0;
+    base_copy_z(p->name, sizeof p->name, name);
+    p->found = 1;
+    return 1;
+}
+
+/* monitor panel: "T W H" for CONNECTOR, or the connected internal screen.
+ * T is the turn it is shown with (monitor_transform: a saved profile set,
+ * monitors.conf, else the kernel's panel orientation; 0..3); W x H its current
+ * mode as DRM reports it, unturned (else the preferred one; 0 0 when unread):
+ * what a touch tool needs to scale and turn the touches of its panel. */
+static int monitor_panel_cmd(int argc, char **argv)
+{
+    if (argc > 1) {
+        usage();
+        return 2;
+    }
+    const char *connector = NULL;
+    struct internal_pick pick = { { 0 }, 0 };
+    if (argc == 1) {
+        connector = argv[0];
+        if (!connector[0] || strchr(connector, '/') || strpbrk(connector, " \t\r\n")) {
+            fprintf(stderr, "locachy-config: invalid connector: %s\n", connector);
+            return 2;
+        }
+    } else {
+        drm_connected_each(CONFIG_DRM_SYSFS, NULL, pick_internal, &pick);
+        if (!pick.found) return 1;
+        connector = pick.name;
+    }
+    monitor_profiles_select_sysfs();
+    struct monitor_mode modes[64];
+    int n = monitor_modes(connector, modes, 64), use = -1;
+    for (int i = 0; i < n; i++) if (modes[i].current || (use < 0 && modes[i].preferred)) use = i;
+    printf("%d %d %d\n", monitor_transform(connector), use < 0 ? 0 : modes[use].width, use < 0 ? 0 : modes[use].height);
+    if (fflush(stdout) != 0) {
+        perror("locachy-config");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *path = NULL;
@@ -155,6 +211,9 @@ int main(int argc, char **argv)
     char container[256];
     if (argc >= 3 && !strcmp(argv[1], "rc") && !strcmp(argv[2], "get")) {
         return get(argc - 3, argv + 3);
+    }
+    if (argc >= 3 && !strcmp(argv[1], "monitor") && !strcmp(argv[2], "panel")) {
+        return monitor_panel_cmd(argc - 3, argv + 3);
     }
     if (argc < 4 || !strcmp(argv[1], "--help")) {
         usage();

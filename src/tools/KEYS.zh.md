@@ -36,6 +36,7 @@ LOCachy 的按键分两类。
 - `key_lock`（默认 `Super+L`）：`K_ACT_LOCK`，labwc 中为 `LOCK-KEY`；锁屏。
 - `key_terminal`（默认 `Ctrl+Alt+T`）：labwc 中为 `TERMINAL-KEY`；在共享显示上打开
   一个 foot 窗口。
+- `key_tablet`（默认为空）：`K_ACT_TABLET`；切换平板模式（见 `TABLET.zh.md`）。
 - `key_ime`（默认 `Ctrl+Space`）、`key_ime_cn`、`key_ime_raw`、`key_ime_width`：
   输入法按键（labwc 中由 `IME-KEY` 消耗；共享显示由 `locachy-bar` 处理，帧缓冲由
   `base/ime.c` 处理）。

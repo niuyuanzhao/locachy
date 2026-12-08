@@ -4,9 +4,10 @@
 
 Settings saves the connected display set as one layout in
 `/etc/locachy/monitor-profiles.conf`. Each set keeps its resolution and exact
-millihertz, scale, relative placement and optional signed logical X,Y. A
-laptop alone, that laptop with a desk monitor, and an external-only session
-are independent profiles. Saving one set replaces only that set.
+millihertz, scale, relative placement, optional signed logical X,Y and
+optional rotation (`transform=`). A laptop alone, that laptop with a desk
+monitor, and an external-only session are independent profiles. Saving one
+set replaces only that set.
 
 The identity is a hash of the kernel-provided raw EDID bytes, not an EDID
 parser. A unique display can move between connectors. Identical EDIDs in
@@ -23,9 +24,10 @@ on head addition/removal, late enable, or advertised-mode changes, without
 idle polling. File updates also reselect while the display is active.
 
 Profile records are `profile=HASH`, one tab-separated
-`IDENTITY CONNECTOR PLACE,WIDTHxHEIGHT@MILLIHZ,SCALE[,X,Y]` line per output,
-then `end`. Files are bounded when rewritten, written beside the old file,
-flushed, synced and renamed. They are local configuration, not source files.
+`IDENTITY CONNECTOR PLACE,WIDTHxHEIGHT@MILLIHZ,SCALE[,X,Y][,transform=T]`
+line per output, then `end`. Files are bounded when rewritten, written beside
+the old file, flushed, synced and renamed. They are local configuration, not
+source files.
 The legacy mode without `@MILLIHZ` is still accepted and does not force the
 highest refresh rate. The legacy `preferred` value means automatic:
 keep an advertised active mode first, otherwise use the preferred mode.
@@ -35,6 +37,41 @@ bandwidth estimate is generated. For example `1920x1080@59940` is
 59.940 Hz. Direct KMS retries a refused timing with the previous active
 advertised timing, then advertised timings with lower pixel-clock demand;
 it logs that temporary fallback without modifying the saved target.
+
+When `transform=T` is present, `T` is one of `normal`, `90`, `180` or `270`:
+the `wl_output` transform (the picture turned counter-clockwise by that angle,
+matching `wlr-randr` and `kanshi`: `270` turns the picture 90° clockwise,
+`180` upside down, and `90` 90° counterclockwise). When `transform=` is
+omitted, the output uses any run-time automatic rotation written by the
+orientation service (`/run/locachy/monitor-runtime`, cleared on reboot), and
+otherwise follows the kernel DRM connector's `panel orientation` property (a
+portrait panel mounted sideways is shown upright automatically, and a normal
+or unreported panel uses `normal`). For hardware with a sideways panel that
+the kernel does not recognise on its own, declare it through the standard
+kernel command-line parameter
+`video=CONNECTOR:panel_orientation=left_side_up|right_side_up|upside_down|normal`
+(configurable under System → Boot → Kernel options) so the kernel, direct KMS
+and the shared display agree on the default.
+
+In Settings under Input & Output → Display & Monitor, each connected output
+has a Rotation row beside its Resolution and Scale rows. It cycles through
+Automatic (omits `transform=` and shows the effective resolved rotation from
+`monitor_transform()`, including any active automatic rotation or kernel panel
+orientation), No rotation (`normal`), 90° clockwise (`270`), Upside down
+(`180`) and 90° counterclockwise (`90`). Choosing an explicit rotation keeps
+the screen fixed at that angle even when automatic rotation is enabled; see
+`TABLET.md` for the automatic rotation policy (`auto_rotate`). Arrangement
+geometry swaps the logical width and height for 90° and 270° transforms, and
+the display controller (`labwc-control`) notifies the touchscreen gesture
+daemon (`gestures`, `SIGHUP`) whenever an applied transform changes so touch
+coordinates follow the new orientation.
+
+Touches and pen input on a turned screen follow its picture: the direct
+programs and the shared display map them through the same transform, and
+`gestures` starts `lisgd` with `-o` for the internal screen's turn and `-w`/`-h`
+for its current mode (from `locachy-config monitor panel`, which prints the
+turn and the mode as `T W H`). With the size given, `lisgd` does not ask the
+first `wl_output` for its own size and turn, which would override `-o`.
 
 The controller tests an entire configuration before applying it. A refused
 test/commit leaves the active compositor layout, logs the refusal, and does

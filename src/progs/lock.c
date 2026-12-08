@@ -39,6 +39,7 @@
 #include "duress.h"
 #include "auth.h"
 #include "file-io.h"
+#include "osk.h"
 #include "ui-app.h"
 
 #define FG           theme_rgb(THEME_FG, 0xD0D0D0)
@@ -71,6 +72,7 @@ static char user[64];
 static int setting;          /* no usable password: setting one first */
 static int password_only;    /* rc.conf lock_mode="high": the password only, no biometrics (tools/DURESS.md) */
 static int duress_on;        /* rc.conf duress_enabled="1": check duress after PAM rejection */
+static char osk_setting[32] = "tablet"; /* rc.conf osk="off|manual|tablet|on" */
 static char typed[256];      /* the password as typed */
 static char pending_pw[256]; /* the password currently being checked by PAM */
 static const struct ui_edit_spec password_spec = { .flags = UI_EDIT_PASSWORD | UI_EDIT_NO_COPY };
@@ -85,12 +87,20 @@ static void on_rc(const char *name, const char *value, void *arg)
         password_only = strcmp(value, "high") == 0;
     } else if (strcmp(name, "duress_enabled") == 0) {
         duress_on = strcmp(value, "1") == 0;
+    } else if (strcmp(name, "osk") == 0) {
+        base_copy_z(osk_setting, sizeof osk_setting, value);
     }
     for (int i = 0; i < NWAYS; i++) {
         if (ways[i].rc && strcmp(name, ways[i].rc) == 0) {
             ways[i].on = strcmp(value, "1") == 0;
         }
     }
+}
+
+static int tablet_mode_active(void)
+{
+    int tablet = 0;
+    return base_tablet_state(TABLET_STATE, NULL, &tablet) == 0 && tablet;
 }
 
 /* No password, or one that cannot be used (locked, "!" or "*"). */
@@ -143,9 +153,21 @@ static void centered(int row, const char *text, uint32_t fg)
 /* Every output lays out the same authentication state in its own cells. */
 static void draw_output(int output, int is_input, void *arg)
 {
-    (void)output; (void)is_input; (void)arg;
+    (void)output; (void)arg;
     char line[512], when[64];
     int rows = screen_rows(), width, height, devices = 0;
+    screen_pixels(&width, &height);
+    if (is_input && height > 0) {
+        int osk_h = screen_osk_height();
+        if (osk_h > 0 && rows > 2) {
+            int cw = 0, ch = 0, top = 0;
+            screen_cells(&cw, &ch, &top);
+            int avail = height - osk_h - top;
+            int fit_rows = ch > 0 ? (avail > 0 ? avail / ch : 0) : (int)((int64_t)rows * (height - osk_h) / height);
+            if (fit_rows < 2) fit_rows = 2;
+            if (fit_rows < rows) rows = fit_rows;
+        }
+    }
     for (int i = 1; i < NWAYS; i++) devices += ways[i].on != 0;
     /* Keep the password, device messages and error above the footer even on
      * a short screen at a large text scale. Gaps are decoration, not content. */
@@ -161,7 +183,6 @@ static void draw_output(int output, int is_input, void *arg)
     time_t t = time(NULL);
     struct tm tm;
     localtime_r(&t, &tm);
-    screen_pixels(&width, &height);
     screen_fill_px(0, 0, width, height, BG);
     screen_bar(_("locked"), NULL);
     if (show_clock) {
@@ -276,6 +297,12 @@ int main(void)
     }
     screen_extended(1); /* a failure keeps the safe mirrored canvas */
     keys_open();
+    pointer_open();
+    if (strcmp(osk_setting, "off") != 0 &&
+        (strcmp(osk_setting, "on") == 0 ||
+         (strcmp(osk_setting, "manual") != 0 && tablet_mode_active()))) {
+        screen_osk_set(OSK_FULL);
+    }
     if (!user[0]) {
         snprintf(status_line, sizeof status_line, "%s", _("There is no user (uid 1000) to unlock for."));
     }
@@ -305,8 +332,11 @@ int main(void)
             }
         }
         int key = key_poll_many(extra, n, wait);
-        if (key != 0 && key != K_SHOWN) {
+        if (key != 0 && key != K_SHOWN && key != K_REPAINT) {
             active_at = base_monotonic_ms();
+        }
+        if (key == K_POINTER) {
+            while (pointer_next()) {}
         }
         for (size_t i = 0; i < n; i++) {
             struct way *w = of[i];
@@ -340,7 +370,7 @@ int main(void)
             submitted = 0;
             type_key('\n');
         }
-        if (key != 0 && key != K_SHOWN && key != K_POINTER) {
+        if (key != 0 && key != K_SHOWN && key != K_POINTER && key != K_REPAINT) {
             type_key(key);
         }
         screen_draw_outputs(screen_output_current(), draw_output, NULL);

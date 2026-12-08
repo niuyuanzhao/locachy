@@ -221,6 +221,7 @@ struct ui_prompt {
     const char *subtitle; /* optional extra line before hint */
     int reveal_f2;        /* F2 reveals/hides password text; copy stays disabled */
     const char *notice;   /* optional live notice below the editor */
+    int *quit_flag;       /* optional: set to 1 on UI_FORM_QUIT */
 };
 
 int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size);

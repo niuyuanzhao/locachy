@@ -15,6 +15,14 @@ const char *drm_connector_type_name(uint32_t type);
  * Returns NULL on success or the reason for failure. */
 const char *drm_read_resources(int fd, struct drm_mode_card_res *res,
                                uint32_t **connectors, uint32_t **crtcs, uint32_t cap);
+/* The property name of DRM object (type DRM_MODE_OBJECT_*) on fd, from the
+ * kernel's list of its properties (OBJ_GETPROPERTIES: no connector probe):
+ * its id and current value; *id 0 when it has none. 0, or -1 when the list
+ * cannot be read. */
+int drm_object_property(int fd, uint32_t object, uint32_t type, const char *name, uint32_t *id, uint64_t *value);
+/* Connector's "panel orientation" on fd as a wl_output transform (see
+ * monitor_panel_transform): 0..3; 0 without the property, -1 if unreadable. */
+int drm_panel_transform(int fd, uint32_t connector);
 
 int monitor_mode_millihz(const struct drm_mode_modeinfo *mode);
 /* Same size, refresh and interlacing. */

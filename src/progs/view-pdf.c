@@ -23,7 +23,6 @@ struct view_pdf {
 static char *copy(fz_context *ctx, const char *s) { return fz_strdup(ctx, s ? s : ""); }
 static void argument(fz_context *ctx, const char *s) { fz_throw(ctx, FZ_ERROR_ARGUMENT, "%s", s); }
 static void system_error(fz_context *ctx, const char *s) { fz_throw(ctx, FZ_ERROR_SYSTEM, "%s: %s", s, strerror(errno)); }
-static view_pdf_id object_id(fz_context *ctx, int page, pdf_obj *o) { return (view_pdf_id){page, pdf_to_num(ctx, o), pdf_to_gen(ctx, o)}; }
 static int same_id(fz_context *ctx, pdf_obj *o, view_pdf_id id) { return pdf_to_num(ctx, o) == id.object && pdf_to_gen(ctx, o) == id.generation; }
 static int valid_rect(fz_rect r) { return isfinite(r.x0) && isfinite(r.y0) && isfinite(r.x1) && isfinite(r.y1) && r.x1 > r.x0 && r.y1 > r.y0; }
 static int position(view_pdf *p) { int steps; return pdf_undoredo_state(p->ctx, p->doc, &steps); }
@@ -196,7 +195,8 @@ view_pdf_id view_pdf_create_annotation(view_pdf *p, int number, const view_pdf_a
         if (pdf_annot_has_icon_name(ctx, a)) mask |= VIEW_PDF_ICON;
         if (pdf_annot_has_default_appearance(ctx, a)) mask |= VIEW_PDF_TEXT_STYLE;
         apply_spec(p, a, mask, s);
-        id = object_id(ctx, number, pdf_annot_obj(ctx, a));
+        pdf_obj *obj = pdf_annot_obj(ctx, a);
+        id = (view_pdf_id){ number, pdf_to_num(ctx, obj), pdf_to_gen(ctx, obj) };
         char name[64]; snprintf(name, sizeof(name), "locachy-%d-%llu", id.object, (unsigned long long)p->revision);
         pdf_set_annot_name(ctx, a, name);
         pdf_update_page(ctx, page);
@@ -206,12 +206,15 @@ view_pdf_id view_pdf_create_annotation(view_pdf *p, int number, const view_pdf_a
     fz_catch(ctx) { fz_rethrow(ctx); }
     return id;
 }
-typedef void (*edit_fn)(view_pdf *, pdf_annot *, void *);
-static void edit_annotation(view_pdf *p, view_pdf_id id, const char *title, edit_fn fn, void *arg)
+enum edit_op { EDIT_UPDATE, EDIT_TRANSFORM, EDIT_DELETE };
+static void edit_annotation(view_pdf *p, view_pdf_id id, enum edit_op op, unsigned mask,
+                            const view_pdf_annotation_spec *spec, fz_rect target)
 {
+    static const char *const titles[] = { "Edit annotation", "Move/resize annotation", "Delete annotation" };
     fz_context *ctx = p->ctx; pdf_page *page = NULL;
+    void *geometry = NULL; int *sizes = NULL;
     int begun = 0, before = position(p);
-    fz_var(page); fz_var(begun);
+    fz_var(page); fz_var(begun); fz_var(geometry); fz_var(sizes);
     if (!pdf_has_permission(ctx, p->doc, FZ_PERMISSION_ANNOTATE)) argument(ctx, "PDF forbids annotation editing");
     fz_try(ctx) {
         page = pdf_load_page(ctx, p->doc, id.page);
@@ -219,87 +222,69 @@ static void edit_annotation(view_pdf *p, view_pdf_id id, const char *title, edit
         int flags = pdf_annot_flags(ctx, a);
         if (flags & (PDF_ANNOT_IS_READ_ONLY | PDF_ANNOT_IS_LOCKED)) argument(ctx, "annotation is locked/read-only");
         if (!view_pdf_annotation_supported(pdf_annot_type(ctx, a))) argument(ctx, "annotation editing type unsupported");
-        pdf_begin_operation(ctx, p->doc, title); begun = 1;
-        fn(p, a, arg); pdf_update_page(ctx, page);
+        pdf_begin_operation(ctx, p->doc, titles[op]); begun = 1;
+        if (op == EDIT_UPDATE) {
+            if ((mask & VIEW_PDF_CONTENTS) && (flags & PDF_ANNOT_IS_LOCKED_CONTENTS))
+                argument(ctx, "annotation contents are locked");
+            apply_spec(p, a, mask, spec);
+        } else if (op == EDIT_TRANSFORM) {
+            fz_rect rect = annotation_bounds(ctx, a);
+            if (!valid_rect(rect)) argument(ctx, "cannot transform degenerate annotation");
+            float sx = (target.x1 - target.x0) / (rect.x1 - rect.x0), sy = (target.y1 - target.y0) / (rect.y1 - rect.y0);
+            fz_matrix m = { sx, 0, 0, sy, target.x0 - rect.x0 * sx, target.y0 - rect.y0 * sy };
+            view_pdf_annotation_spec s = { .rect = target };
+            if (pdf_annot_has_quad_points(ctx, a)) {
+                s.quad_count = pdf_annot_quad_point_count(ctx, a);
+                fz_quad *quads = geometry = fz_calloc(ctx, s.quad_count, sizeof *quads);
+                for (int i = 0; i < s.quad_count; i++) quads[i] = fz_transform_quad(pdf_annot_quad_point(ctx, a, i), m);
+                s.quads = quads;
+            } else if (pdf_annot_has_ink_list(ctx, a)) {
+                s.stroke_count = pdf_annot_ink_list_count(ctx, a);
+                s.stroke_sizes = sizes = fz_calloc(ctx, s.stroke_count, sizeof *sizes);
+                for (int i = 0; i < s.stroke_count; i++) {
+                    int n = pdf_annot_ink_list_stroke_count(ctx, a, i);
+                    if (n < 0 || n > INT_MAX - s.point_count) fz_throw(ctx, FZ_ERROR_LIMIT, "invalid ink point count");
+                    sizes[i] = n;
+                    s.point_count += n;
+                }
+                fz_point *points = geometry = fz_calloc(ctx, s.point_count, sizeof *points);
+                for (int i = 0, k = 0; i < s.stroke_count; i++)
+                    for (int j = 0; j < sizes[i]; j++) points[k++] = fz_transform_point(pdf_annot_ink_list_stroke_vertex(ctx, a, i, j), m);
+                s.points = points;
+            } else if (pdf_annot_has_vertices(ctx, a)) {
+                s.vertex_count = pdf_annot_vertex_count(ctx, a);
+                fz_point *vertices = geometry = fz_calloc(ctx, s.vertex_count, sizeof *vertices);
+                for (int i = 0; i < s.vertex_count; i++) vertices[i] = fz_transform_point(pdf_annot_vertex(ctx, a, i), m);
+                s.vertices = vertices;
+            } else if (pdf_annot_has_line(ctx, a)) {
+                pdf_annot_line(ctx, a, &s.line[0], &s.line[1]);
+                s.line[0] = fz_transform_point(s.line[0], m);
+                s.line[1] = fz_transform_point(s.line[1], m);
+            }
+            apply_spec(p, a, VIEW_PDF_GEOMETRY, &s);
+        } else {
+            pdf_delete_annot(ctx, page, a);
+        }
+        pdf_update_page(ctx, page);
         pdf_end_operation(ctx, p->doc); begun = 0; changed(p, before);
     }
-    fz_always(ctx) { if (begun) pdf_abandon_operation(ctx, p->doc); fz_drop_page(ctx, (fz_page *)page); }
+    fz_always(ctx) { fz_free(ctx, geometry); fz_free(ctx, sizes); if (begun) pdf_abandon_operation(ctx, p->doc); fz_drop_page(ctx, (fz_page *)page); }
     fz_catch(ctx) { fz_rethrow(ctx); }
-}
-struct update { unsigned mask; const view_pdf_annotation_spec *s; };
-static void update_annotation(view_pdf *p, pdf_annot *a, void *arg)
-{
-    struct update *u = arg;
-    if ((u->mask & VIEW_PDF_CONTENTS) && (pdf_annot_flags(p->ctx, a) & PDF_ANNOT_IS_LOCKED_CONTENTS))
-        argument(p->ctx, "annotation contents are locked");
-    apply_spec(p, a, u->mask, u->s);
 }
 void view_pdf_update_annotation(view_pdf *p, view_pdf_id id, unsigned mask, const view_pdf_annotation_spec *s)
 {
-    validate_spec(p->ctx, mask, s); struct update u = {mask, s};
-    edit_annotation(p, id, "Edit annotation", update_annotation, &u);
-}
-static void transform_annotation(view_pdf *p, pdf_annot *a, void *arg)
-{
-    fz_context *ctx = p->ctx;
-    fz_rect target = *(fz_rect *)arg, rect = annotation_bounds(ctx, a);
-    if (!valid_rect(rect)) argument(ctx, "cannot transform degenerate annotation");
-    float sx = (target.x1-target.x0)/(rect.x1-rect.x0), sy = (target.y1-target.y0)/(rect.y1-rect.y0);
-    fz_matrix m = {sx, 0, 0, sy, target.x0-rect.x0*sx, target.y0-rect.y0*sy};
-    view_pdf_annotation_spec s = { .rect = target };
-    void *geometry = NULL;
-    int *sizes = NULL;
-    fz_var(geometry); fz_var(sizes);
-    fz_try(ctx) {
-        if (pdf_annot_has_quad_points(ctx, a)) {
-            s.quad_count = pdf_annot_quad_point_count(ctx, a);
-            fz_quad *quads = geometry = fz_calloc(ctx, s.quad_count, sizeof *quads);
-            for (int i = 0; i < s.quad_count; i++) quads[i] = fz_transform_quad(pdf_annot_quad_point(ctx, a, i), m);
-            s.quads = quads;
-        } else if (pdf_annot_has_ink_list(ctx, a)) {
-            s.stroke_count = pdf_annot_ink_list_count(ctx, a);
-            s.stroke_sizes = sizes = fz_calloc(ctx, s.stroke_count, sizeof *sizes);
-            for (int i = 0; i < s.stroke_count; i++) {
-                int n = pdf_annot_ink_list_stroke_count(ctx, a, i);
-                if (n < 0 || n > INT_MAX - s.point_count) fz_throw(ctx, FZ_ERROR_LIMIT, "invalid ink point count");
-                sizes[i] = n;
-                s.point_count += n;
-            }
-            fz_point *points = geometry = fz_calloc(ctx, s.point_count, sizeof *points);
-            for (int i = 0, k = 0; i < s.stroke_count; i++)
-                for (int j = 0; j < sizes[i]; j++) points[k++] = fz_transform_point(pdf_annot_ink_list_stroke_vertex(ctx, a, i, j), m);
-            s.points = points;
-        } else if (pdf_annot_has_vertices(ctx, a)) {
-            s.vertex_count = pdf_annot_vertex_count(ctx, a);
-            fz_point *vertices = geometry = fz_calloc(ctx, s.vertex_count, sizeof *vertices);
-            for (int i = 0; i < s.vertex_count; i++) vertices[i] = fz_transform_point(pdf_annot_vertex(ctx, a, i), m);
-            s.vertices = vertices;
-        } else if (pdf_annot_has_line(ctx, a)) {
-            pdf_annot_line(ctx, a, &s.line[0], &s.line[1]);
-            s.line[0] = fz_transform_point(s.line[0], m);
-            s.line[1] = fz_transform_point(s.line[1], m);
-        }
-        apply_spec(p, a, VIEW_PDF_GEOMETRY, &s);
-    }
-    fz_always(ctx) { fz_free(ctx, geometry); fz_free(ctx, sizes); }
-    fz_catch(ctx) { fz_rethrow(ctx); }
+    validate_spec(p->ctx, mask, s);
+    edit_annotation(p, id, EDIT_UPDATE, mask, s, fz_empty_rect);
 }
 void view_pdf_transform_annotation(view_pdf *p, view_pdf_id id, fz_rect target)
 {
     if (!valid_rect(target)) argument(p->ctx, "invalid target rectangle");
-    edit_annotation(p, id, "Move/resize annotation", transform_annotation, &target);
+    edit_annotation(p, id, EDIT_TRANSFORM, 0, NULL, target);
 }
-static void delete_annotation(view_pdf *p, pdf_annot *a, void *arg) { (void)arg; pdf_delete_annot(p->ctx, pdf_annot_page(p->ctx, a), a); }
-void view_pdf_delete_annotation(view_pdf *p, view_pdf_id id) { edit_annotation(p, id, "Delete annotation", delete_annotation, NULL); }
+void view_pdf_delete_annotation(view_pdf *p, view_pdf_id id) { edit_annotation(p, id, EDIT_DELETE, 0, NULL, fz_empty_rect); }
 void view_pdf_undo(view_pdf *p) { pdf_undo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
 void view_pdf_redo(view_pdf *p) { pdf_redo(p->ctx, p->doc); p->signature_changes = 1; ++p->revision; }
 
-static int has_choice_value(fz_context *ctx, pdf_obj *o, const char *value)
-{
-    int n = pdf_choice_field_option_count(ctx, o);
-    for (int i = 0; i < n; ++i) if (!strcmp(value, pdf_choice_field_option(ctx, o, 1, i))) return 1;
-    return 0;
-}
 void view_pdf_set_widget(view_pdf *p, view_pdf_id id, int count, const char *const *values)
 {
     fz_context *ctx = p->ctx; pdf_page *page = NULL;
@@ -320,9 +305,13 @@ void view_pdf_set_widget(view_pdf *p, view_pdf_id id, int count, const char *con
         int multi = pdf_choice_widget_is_multiselect(ctx, a);
         if (!multi && count != 1) argument(ctx, "widget requires one value");
         if (type == PDF_WIDGET_TYPE_COMBOBOX || type == PDF_WIDGET_TYPE_LISTBOX) {
+            int nopt = pdf_choice_field_option_count(ctx, o);
             for (int i = 0; i < count; ++i) {
-                if (!(type == PDF_WIDGET_TYPE_COMBOBOX && (flags & PDF_CH_FIELD_IS_EDIT)) && !has_choice_value(ctx, o, values[i]))
-                    argument(ctx, "choice export value is not an option");
+                if (!(type == PDF_WIDGET_TYPE_COMBOBOX && (flags & PDF_CH_FIELD_IS_EDIT))) {
+                    int found = 0;
+                    for (int k = 0; k < nopt && !found; ++k) found = !strcmp(values[i], pdf_choice_field_option(ctx, o, 1, k));
+                    if (!found) argument(ctx, "choice export value is not an option");
+                }
                 for (int j = 0; j < i; ++j) if (!strcmp(values[j], values[i])) argument(ctx, "duplicate selected option");
             }
             if (multi && count != 1) {
@@ -388,7 +377,7 @@ static void signature_field(fz_context *ctx, pdf_obj *o, void *arg, pdf_obj **in
     int n = w->list->count;
     w->list->items = fz_realloc_array(ctx, w->list->items, n+1, view_pdf_signature);
     view_pdf_signature *s = &w->list->items[n]; memset(s, 0, sizeof(*s)); ++w->list->count;
-    s->id = object_id(ctx, -1, o); s->field = pdf_load_field_name(ctx, o);
+    s->id = (view_pdf_id){ -1, pdf_to_num(ctx, o), pdf_to_gen(ctx, o) }; s->field = pdf_load_field_name(ctx, o);
     s->signed_value = pdf_signature_is_signed(ctx, w->p->doc, o);
     s->document_modified = view_pdf_get_status(w->p).dirty;
     pdf_obj *v = pdf_dict_get_inheritable(ctx, o, PDF_NAME(V));
@@ -430,13 +419,6 @@ view_pdf_signatures view_pdf_list_signatures(view_pdf *p)
     return list;
 }
 
-static int stat_equal(const struct stat *a, const struct stat *b)
-{
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
-        a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-        a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
-}
-static int signed_fields(view_pdf *p) { struct sig_walk w = {p, NULL, 0}; walk_fields(p, &w); return w.signed_count; }
 void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
 {
     fz_context *ctx = p->ctx;
@@ -450,8 +432,11 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
     if (getuid() != VIEW_USER || geteuid() != VIEW_USER || getgid() == 0 || getegid() == 0)
         argument(ctx, "PDF save requires the desktop user (view-proto.h VIEW_USER), never root");
     if (!path || !*path || flags & ~VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION) argument(ctx, "invalid save request");
-    if (signed_fields(p) && p->signature_changes && !(flags & VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION))
-        argument(ctx, "saving signatures requires explicit invalidation consent");
+    struct sig_walk sw = { p, NULL, 0 };
+    if (p->signature_changes && !(flags & VIEW_PDF_ALLOW_SIGNATURE_INVALIDATION)) {
+        walk_fields(p, &sw);
+        if (sw.signed_count) argument(ctx, "saving signatures requires explicit invalidation consent");
+    }
     if (pdf_has_unsaved_sigs(ctx, p->doc)) argument(ctx, "pending signature creation is not supported by snapshot saving");
     if (!pdf_can_be_saved_incrementally(ctx, p->doc)) argument(ctx, "repaired/redacted PDF cannot be saved with undo-preserving snapshots");
     fz_try(ctx) {
@@ -502,7 +487,10 @@ void view_pdf_save(view_pdf *p, const char *path, unsigned flags)
         struct stat now;
         if (existed) {
             if (fstatat(dirfd, base, &now, AT_SYMLINK_NOFOLLOW) < 0) system_error(ctx, "recheck PDF save target");
-            if (!stat_equal(&old, &now)) argument(ctx, "save target changed during save");
+            if (old.st_dev != now.st_dev || old.st_ino != now.st_ino || old.st_size != now.st_size ||
+                old.st_mtim.tv_sec != now.st_mtim.tv_sec || old.st_mtim.tv_nsec != now.st_mtim.tv_nsec ||
+                old.st_ctim.tv_sec != now.st_ctim.tv_sec || old.st_ctim.tv_nsec != now.st_ctim.tv_nsec)
+                argument(ctx, "save target changed during save");
         } else if (fstatat(dirfd, base, &now, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
             argument(ctx, "save target appeared during save");
         if (renameat(dirfd, temp, dirfd, base) < 0) system_error(ctx, "commit PDF save");

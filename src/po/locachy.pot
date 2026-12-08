@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-06 19:08+0000\n"
+"POT-Creation-Date: 2026-12-08 02:41+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -185,7 +185,7 @@ msgstr ""
 msgid "Files"
 msgstr ""
 
-#: base/native.c progs/search.c progs/view.c
+#: base/native.c progs/bar.c progs/search.c progs/view.c
 msgid "Settings"
 msgstr ""
 
@@ -197,11 +197,11 @@ msgstr ""
 msgid "Firmware"
 msgstr ""
 
-#: base/native.c progs/search.c
+#: base/native.c progs/bar.c progs/search.c
 msgid "Mixer"
 msgstr ""
 
-#: base/native.c progs/search.c progs/settings.c
+#: base/native.c progs/bar.c progs/search.c progs/settings.c
 msgid "Bluetooth"
 msgstr ""
 
@@ -222,11 +222,41 @@ msgstr ""
 msgid "Extended display"
 msgstr ""
 
+#: base/osk.c
+msgid "Dock"
+msgstr ""
+
+#: base/osk.c
+msgid "Float"
+msgstr ""
+
+#. TRANSLATORS: status bar: keep short.
+#: base/osk.c base/panel.c progs/bar.c
+msgid "Kbd"
+msgstr ""
+
+#. TRANSLATORS: status bar: keep short.
+#: base/panel.c progs/bar.c
+msgid "Tablet"
+msgstr ""
+
+#: base/panel.c progs/installer.c progs/packages.c progs/rescue.c
+#: progs/settings.c
+msgid "off"
+msgstr ""
+
+#: base/panel.c progs/settings.c
+msgid "on"
+msgstr ""
+
+#: base/panel.c
+msgid "bar"
+msgstr ""
+
 #: base/panel.c base/status.c
 msgid "IME"
 msgstr ""
 
-#. TRANSLATORS: status bar: keep short.
 #. TRANSLATORS: %d is the number of frozen containers; keep short: bar field.
 #: base/screen.c progs/bar.c
 #, c-format
@@ -332,6 +362,7 @@ msgstr ""
 msgid "AC"
 msgstr ""
 
+#. TRANSLATORS: status bar: keep short.
 #: base/status.c
 msgid "AC, full"
 msgstr ""
@@ -364,6 +395,11 @@ msgstr ""
 msgid "Mic --"
 msgstr ""
 
+#: base/status.c
+#, c-format
+msgid "Vol: %d%%"
+msgstr ""
+
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
 #, c-format
@@ -371,18 +407,13 @@ msgid "Vol: MUTE(%d%%)"
 msgstr ""
 
 #: base/status.c
-msgid "Vol muted"
-msgstr ""
-
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-#, c-format
-msgid "Vol: %d%%"
-msgstr ""
-
-#: base/status.c
 #, c-format
 msgid "Vol %d%%"
+msgstr ""
+
+#: base/status.c
+#, c-format
+msgid "Vol muted"
 msgstr ""
 
 #: base/status.c
@@ -420,7 +451,7 @@ msgid "CPU %d%%"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
-#: base/status.c
+#: base/status.c progs/bar.c
 msgid "BT off"
 msgstr ""
 
@@ -437,16 +468,16 @@ msgid "unpowered"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
-#: base/status.c
+#: base/status.c progs/bar.c
 msgid "BT on"
 msgstr ""
 
 #: base/status.c
-msgid "idle"
+msgid "BT: on"
 msgstr ""
 
 #: base/status.c
-msgid "BT: on"
+msgid "idle"
 msgstr ""
 
 #. TRANSLATORS: status bar: keep short.
@@ -461,6 +492,7 @@ msgstr ""
 msgid "BT (%d)"
 msgstr ""
 
+#. TRANSLATORS: status bar: keep short.
 #: base/status.c progs/settings-hwinfo.inc
 msgid "connected"
 msgstr ""
@@ -551,8 +583,12 @@ msgid "Up/Down: move   Enter: choose   Esc: back"
 msgstr ""
 
 #: base/ui-form.c progs/edit-actions.inc progs/edit-documents.inc
-#: progs/packages.c progs/shot.c progs/view-pdf-ui.inc
+#: progs/installer.c progs/packages.c progs/shot.c progs/view-pdf-ui.inc
 msgid "Save"
+msgstr ""
+
+#: base/ui-form.c
+msgid "  (fixed)"
 msgstr ""
 
 #: base/ui-form.c progs/packages.c progs/settings-compute.inc
@@ -560,18 +596,14 @@ msgstr ""
 msgid "(none)"
 msgstr ""
 
-#: base/ui-form.c
-msgid "  (fixed)"
-msgstr ""
-
-#: base/ui-form.c progs/settings-compute.inc progs/settings-vm.inc
-#: progs/settings.c
-msgid "ON"
-msgstr ""
-
-#: base/ui-form.c progs/settings-compute.inc progs/settings-vm.inc
-#: progs/settings.c
+#: base/ui-form.c progs/edit-filesearch-ui.inc progs/settings-compute.inc
+#: progs/settings-vm.inc progs/settings.c
 msgid "OFF"
+msgstr ""
+
+#: base/ui-form.c progs/edit-filesearch-ui.inc progs/settings-compute.inc
+#: progs/settings-vm.inc progs/settings.c
+msgid "ON"
 msgstr ""
 
 #: base/ui-form.c progs/settings-vm.inc
@@ -909,19 +941,20 @@ msgid "%s is there and not a folder."
 msgstr ""
 
 #: progs/archive.c
-msgid "o: overwrite"
-msgstr ""
-
-#: progs/archive.c
 msgid "O: all"
 msgstr ""
 
 #: progs/archive.c
-msgid "s: skip"
+msgid "S: all"
+msgstr ""
+
+#. TRANSLATORS: the letters and Esc are keys; keep them.
+#: progs/archive.c
+msgid "o: overwrite"
 msgstr ""
 
 #: progs/archive.c
-msgid "S: all"
+msgid "s: skip"
 msgstr ""
 
 #: progs/archive.c
@@ -1084,11 +1117,11 @@ msgid "Extracting %s..."
 msgstr ""
 
 #: progs/archive.c
-msgid "It could not be extracted."
+msgid "Extracted with warnings."
 msgstr ""
 
 #: progs/archive.c
-msgid "Extracted with warnings."
+msgid "It could not be extracted."
 msgstr ""
 
 #. TRANSLATORS: o is the key; keep it.
@@ -1167,6 +1200,14 @@ msgid ""
 msgstr ""
 
 #: progs/archive.c
+msgid "Extraction failed."
+msgstr ""
+
+#: progs/archive.c
+msgid "No password: nothing extracted."
+msgstr ""
+
+#: progs/archive.c
 #, c-format
 msgid "Extracted to %s (%d warning)."
 msgid_plural "Extracted to %s (%d warnings)."
@@ -1180,14 +1221,6 @@ msgstr ""
 
 #: progs/archive.c
 msgid "Extraction cancelled."
-msgstr ""
-
-#: progs/archive.c
-msgid "Extraction failed."
-msgstr ""
-
-#: progs/archive.c
-msgid "No password: nothing extracted."
 msgstr ""
 
 #: progs/archive.c
@@ -1284,11 +1317,11 @@ msgid "Add a folder..."
 msgstr ""
 
 #: progs/archive.c
-msgid "Add: o chooses the selected folder."
+msgid "Add: Enter chooses the selected file."
 msgstr ""
 
 #: progs/archive.c
-msgid "Add: Enter chooses the selected file."
+msgid "Add: o chooses the selected folder."
 msgstr ""
 
 #: progs/archive.c
@@ -1366,6 +1399,10 @@ msgid "The archive passed the integrity test with warnings."
 msgstr ""
 
 #: progs/archive.c
+msgid "The archive failed the integrity test."
+msgstr ""
+
+#: progs/archive.c
 #, c-format
 msgid "Integrity test finished with %d warning."
 msgid_plural "Integrity test finished with %d warnings."
@@ -1374,10 +1411,6 @@ msgstr[1] ""
 
 #: progs/archive.c
 msgid "The archive passed the integrity test."
-msgstr ""
-
-#: progs/archive.c
-msgid "The archive failed the integrity test."
 msgstr ""
 
 #: progs/archive.c
@@ -1662,18 +1695,64 @@ msgid "window"
 msgstr ""
 
 #: progs/bar.c
+msgid "Volume Muted"
+msgstr ""
+
+#: progs/bar.c
+#, c-format
+msgid "Volume %d%%"
+msgstr ""
+
+#: progs/bar.c
+msgid "Mute"
+msgstr ""
+
+#: progs/bar.c
+msgid "Unmute"
+msgstr ""
+
+#: progs/bar.c
+#, c-format
+msgid "Brightness %d%%"
+msgstr ""
+
+#: progs/bar.c
+msgid "Lock"
+msgstr ""
+
+#: progs/bar.c progs/extdisplay.c progs/files.c
+msgid "Home"
+msgstr ""
+
+#: progs/bar.c
+msgid "Connect"
+msgstr ""
+
+#: progs/bar.c
+msgid "Disconnect"
+msgstr ""
+
+#: progs/bar.c
+msgid "BT"
+msgstr ""
+
+#: progs/bar.c
+msgid "Net"
+msgstr ""
+
+#: progs/bar.c
 #, c-format
 msgid "Cannot list programs to open this file: %s"
 msgstr ""
 
 #: progs/drives.c
 #, c-format
-msgid "%s was not ejected"
+msgid "%s is in use"
 msgstr ""
 
 #: progs/drives.c
 #, c-format
-msgid "%s is in use"
+msgid "%s was not ejected"
 msgstr ""
 
 #: progs/drives.c
@@ -1909,7 +1988,7 @@ msgstr ""
 msgid "Replace..."
 msgstr ""
 
-#: progs/edit-actions.inc
+#: progs/edit-actions.inc progs/edit-filesearch-ui.inc
 msgid "Find in Files..."
 msgstr ""
 
@@ -2283,18 +2362,6 @@ msgid "Find: %.*s"
 msgstr ""
 
 #: progs/edit-filesearch-ui.inc
-msgid "Current Project"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc progs/files.c
-msgid "Folder"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
-msgid "Open Documents"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
 #, c-format
 msgid "Scope: %s"
 msgstr ""
@@ -2317,26 +2384,6 @@ msgstr ""
 #: progs/edit-filesearch-ui.inc
 #, c-format
 msgid "Mode: %s"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc progs/edit.c
-msgid "Match case"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
-msgid "Recursive"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
-msgid "Hidden files"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
-msgid "Follow symbolic links"
-msgstr ""
-
-#: progs/edit-filesearch-ui.inc
-msgid "Start search"
 msgstr ""
 
 #: progs/edit-filesearch-ui.inc
@@ -2369,8 +2416,40 @@ msgstr ""
 msgid "Exclude globs (; separated):"
 msgstr ""
 
+#: progs/edit-filesearch-ui.inc progs/edit.c
+msgid "Match case"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Recursive"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Hidden files"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Follow symbolic links"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Start search"
+msgstr ""
+
 #: progs/edit-filesearch-ui.inc
 msgid "Find in Files cancelled"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Current Project"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc progs/files.c
+msgid "Folder"
+msgstr ""
+
+#: progs/edit-filesearch-ui.inc
+msgid "Open Documents"
 msgstr ""
 
 #: progs/edit-filesearch.c
@@ -4124,38 +4203,6 @@ msgid "Scanning"
 msgstr ""
 
 #: progs/extdisplay.c
-msgid "Retrying cable setup"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Thunderbolt/USB4 scan failed"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Ready to connect"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Waiting for a Thunderbolt/USB4 network"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Waiting for the cable link"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Preparing the link-local address"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Making the receiver discoverable"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "Preparing the connection"
-msgstr ""
-
-#: progs/extdisplay.c
 msgid "Waiting for the Mac to connect"
 msgstr ""
 
@@ -4179,6 +4226,38 @@ msgstr ""
 msgid "The pairing helper stopped"
 msgstr ""
 
+#: progs/extdisplay.c
+msgid "Waiting for the cable link"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Preparing the link-local address"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Making the receiver discoverable"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Retrying cable setup"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Thunderbolt/USB4 scan failed"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Ready to connect"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Waiting for a Thunderbolt/USB4 network"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "Preparing the connection"
+msgstr ""
+
 #: progs/extdisplay.c progs/settings-hwinfo.inc progs/settings-power.inc
 #: progs/view-pdf-ui.inc
 msgid "Unknown"
@@ -4186,14 +4265,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "Connect a Thunderbolt/USB4 link to the Mac."
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "link ready"
-msgstr ""
-
-#: progs/extdisplay.c
-msgid "waiting for link"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4218,6 +4289,14 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "identity unavailable"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "link ready"
+msgstr ""
+
+#: progs/extdisplay.c
+msgid "waiting for link"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4264,10 +4343,6 @@ msgstr ""
 
 #: progs/extdisplay.c
 msgid "Help"
-msgstr ""
-
-#: progs/extdisplay.c progs/files.c
-msgid "Home"
 msgstr ""
 
 #: progs/extdisplay.c
@@ -4485,7 +4560,6 @@ msgid_plural ""
 msgstr[0] ""
 msgstr[1] ""
 
-#. TRANSLATORS: %s is the undone action, %d is the count of items undone.
 #: progs/files.c
 #, c-format
 msgid "Undone: %s (%d item)."
@@ -4520,6 +4594,7 @@ msgid_plural "Copy stopped after %d items; the unfinished copy was removed."
 msgstr[0] ""
 msgstr[1] ""
 
+#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Moved %d item; some could not be."
@@ -4527,7 +4602,6 @@ msgid_plural "Moved %d items; some could not be."
 msgstr[0] ""
 msgstr[1] ""
 
-#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Moved %d item (Ctrl+Z to undo)."
@@ -4535,6 +4609,7 @@ msgid_plural "Moved %d items (Ctrl+Z to undo)."
 msgstr[0] ""
 msgstr[1] ""
 
+#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Copied %d item; some could not be."
@@ -4542,7 +4617,6 @@ msgid_plural "Copied %d items; some could not be."
 msgstr[0] ""
 msgstr[1] ""
 
-#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Copied %d item (Ctrl+Z to undo)."
@@ -4568,7 +4642,6 @@ msgid_plural "Cut %d items; Ctrl+V puts them in the folder shown."
 msgstr[0] ""
 msgstr[1] ""
 
-#. TRANSLATORS: Ctrl+V is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Copied %d item; Ctrl+V puts it in the folder shown."
@@ -5683,8 +5756,7 @@ msgstr ""
 msgid "w makes an image the wallpaper; %s is not one."
 msgstr ""
 
-#: progs/files.c progs/installer.c progs/packages.c progs/settings-theme.inc
-#: progs/settings.c
+#: progs/files.c progs/installer.c progs/packages.c progs/settings.c
 #, c-format
 msgid "Cannot write %s."
 msgstr ""
@@ -6905,10 +6977,6 @@ msgstr ""
 msgid "The computer's name: letters, digits and -, up to 63."
 msgstr ""
 
-#: progs/installer.c progs/packages.c progs/rescue.c progs/settings.c
-msgid "off"
-msgstr ""
-
 #: progs/installer.c
 msgid "passphrase and TPM auto-unlock"
 msgstr ""
@@ -7043,12 +7111,12 @@ msgid "leave untouched"
 msgstr ""
 
 #: progs/installer.c
-#, c-format
-msgid "attach %s (%s) as %s [%s]%s"
+msgid " *compute"
 msgstr ""
 
 #: progs/installer.c
-msgid " *compute"
+#, c-format
+msgid "attach %s (%s) as %s [%s]%s"
 msgstr ""
 
 #: progs/installer.c
@@ -7808,6 +7876,41 @@ msgid "A nonempty password and disk passphrase are needed to continue."
 msgstr ""
 
 #: progs/installer.c
+msgid "Partition to attach (existing data is kept)"
+msgstr ""
+
+#: progs/installer.c progs/settings-vm.inc
+msgid "Disk mode:"
+msgstr ""
+
+#: progs/installer.c
+msgid "Volume name:"
+msgstr ""
+
+#: progs/installer.c
+msgid "Volume role"
+msgstr ""
+
+#: progs/installer.c
+msgid "Volume encryption"
+msgstr ""
+
+#: progs/installer.c
+msgid "Use as default Compute storage?"
+msgstr ""
+
+#: progs/installer.c
+msgid ""
+"Volume name: lowercase letters, digits, ., _ or - (start with letter or "
+"digit)."
+msgstr ""
+
+#: progs/installer.c
+#, c-format
+msgid "Volume name %s is already used."
+msgstr ""
+
+#: progs/installer.c
 msgid "Leave untouched"
 msgstr ""
 
@@ -7828,37 +7931,11 @@ msgid "Add to Btrfs array"
 msgstr ""
 
 #: progs/installer.c
-#, c-format
-msgid "Additional disk %s"
+msgid "Follow system disk (auto)"
 msgstr ""
 
 #: progs/installer.c
-#, c-format
-msgid "%s left untouched."
-msgstr ""
-
-#: progs/installer.c
-#, c-format
-msgid "%s added to Btrfs array %s."
-msgstr ""
-
-#: progs/installer.c
-msgid "Partition to attach (existing data is kept)"
-msgstr ""
-
-#: progs/installer.c
-msgid "Volume name:"
-msgstr ""
-
-#: progs/installer.c
-msgid ""
-"Volume name: lowercase letters, digits, ., _ or - (start with letter or "
-"digit)."
-msgstr ""
-
-#: progs/installer.c
-#, c-format
-msgid "Volume name %s is already used."
+msgid "None"
 msgstr ""
 
 #: progs/installer.c
@@ -7874,23 +7951,18 @@ msgid "compute (Compute only)"
 msgstr ""
 
 #: progs/installer.c
-msgid "Volume role"
+#, c-format
+msgid "Additional disk %s"
 msgstr ""
 
 #: progs/installer.c
-msgid "Follow system disk (auto)"
+#, c-format
+msgid "%s left untouched."
 msgstr ""
 
 #: progs/installer.c
-msgid "None"
-msgstr ""
-
-#: progs/installer.c
-msgid "Volume encryption"
-msgstr ""
-
-#: progs/installer.c
-msgid "Use as default Compute storage?"
+#, c-format
+msgid "%s added to Btrfs array %s."
 msgstr ""
 
 #: progs/installer.c
@@ -8726,7 +8798,7 @@ msgstr ""
 msgid "Directories"
 msgstr ""
 
-#: progs/packages.c
+#: progs/packages.c progs/settings.c
 msgid "Always"
 msgstr ""
 
@@ -8735,12 +8807,12 @@ msgid "Save and build"
 msgstr ""
 
 #: progs/packages.c
-#, c-format
-msgid ", the host has %.80s"
+msgid "not looked up"
 msgstr ""
 
 #: progs/packages.c
-msgid "not looked up"
+#, c-format
+msgid ", the host has %.80s"
 msgstr ""
 
 #: progs/packages.c
@@ -9264,7 +9336,6 @@ msgstr ""
 msgid "Install what the manifest names and remove what it does not?"
 msgstr ""
 
-#. TRANSLATORS: Space is the Space key; keep it.
 #: progs/packages.c
 msgid "Nothing is marked (Space marks)."
 msgstr ""
@@ -9838,6 +9909,34 @@ msgid "Close search"
 msgstr ""
 
 #: progs/search.c
+msgid "[File]"
+msgstr ""
+
+#: progs/search.c
+msgid "[Text]"
+msgstr ""
+
+#: progs/search.c
+msgid "[Doc]"
+msgstr ""
+
+#: progs/search.c
+msgid "[Img]"
+msgstr ""
+
+#: progs/search.c
+msgid "[Media]"
+msgstr ""
+
+#: progs/search.c
+msgid "[Arc]"
+msgstr ""
+
+#: progs/search.c
+msgid "[Dir]"
+msgstr ""
+
+#: progs/search.c
 msgid "Term"
 msgstr ""
 
@@ -9883,35 +9982,7 @@ msgid "[App]"
 msgstr ""
 
 #: progs/search.c
-msgid "[Doc]"
-msgstr ""
-
-#: progs/search.c
-msgid "[Text]"
-msgstr ""
-
-#: progs/search.c
 msgid "[Match]"
-msgstr ""
-
-#: progs/search.c
-msgid "[Dir]"
-msgstr ""
-
-#: progs/search.c
-msgid "[Img]"
-msgstr ""
-
-#: progs/search.c
-msgid "[Media]"
-msgstr ""
-
-#: progs/search.c
-msgid "[Arc]"
-msgstr ""
-
-#: progs/search.c
-msgid "[File]"
 msgstr ""
 
 #: progs/search.c
@@ -10011,6 +10082,7 @@ msgid_plural "%zu programs · search service connected"
 msgstr[0] ""
 msgstr[1] ""
 
+#. TRANSLATORS: key names (Enter, Ctrl+O, Tab, F1, Esc); keep them.
 #: progs/search.c
 msgid "Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"
 msgstr ""
@@ -11152,6 +11224,11 @@ msgstr ""
 
 #: progs/settings-hwinfo.inc
 #, c-format
+msgid "%.2f / %.2f GiB (%d%%)"
+msgstr ""
+
+#: progs/settings-hwinfo.inc
+#, c-format
 msgid "System: %.52s, Linux %.44s"
 msgstr ""
 
@@ -11256,11 +11333,6 @@ msgstr ""
 
 #: progs/settings-hwinfo.inc
 msgid "System Memory Usage"
-msgstr ""
-
-#: progs/settings-hwinfo.inc
-#, c-format
-msgid "%.2f / %.2f GiB (%d%%)"
 msgstr ""
 
 #: progs/settings-hwinfo.inc
@@ -12157,6 +12229,10 @@ msgid "%s — %s [%s]"
 msgstr ""
 
 #: progs/settings-power.inc
+msgid "not reported"
+msgstr ""
+
+#: progs/settings-power.inc
 #, c-format
 msgid "Removed (last in %.24s at %.20s)"
 msgstr ""
@@ -12175,10 +12251,6 @@ msgstr ""
 
 #: progs/settings-power.inc
 msgid "Health"
-msgstr ""
-
-#: progs/settings-power.inc
-msgid "not reported"
 msgstr ""
 
 #: progs/settings-power.inc
@@ -12364,19 +12436,19 @@ msgid "Rose"
 msgstr ""
 
 #: progs/settings-theme.inc
-msgid "Accent color"
-msgstr ""
-
-#: progs/settings-theme.inc
-msgid "Color scheme"
-msgstr ""
-
-#: progs/settings-theme.inc
 msgid "Custom"
 msgstr ""
 
 #: progs/settings-theme.inc
 msgid "Scheme default"
+msgstr ""
+
+#: progs/settings-theme.inc
+msgid "Accent color"
+msgstr ""
+
+#: progs/settings-theme.inc
+msgid "Color scheme"
 msgstr ""
 
 #: progs/settings-theme.inc
@@ -12515,6 +12587,58 @@ msgid "ON (OVMF)"
 msgstr ""
 
 #: progs/settings-vm.inc
+msgid "Memory:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "vCPUs:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Disk bus:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "NIC model:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Network:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "OFF (isolated)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "ON (locachy-net)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Display backend:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Freeze on switch:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Install ISO:"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(auto from locachy-winiso / Enter: custom)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(none / Enter: path to .iso)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO:"
+msgstr ""
+
+#: progs/settings-vm.inc
 #, c-format
 msgid "Create blank qcow2 (%d GiB)"
 msgstr ""
@@ -12541,10 +12665,6 @@ msgid "Guest OS profile:"
 msgstr ""
 
 #: progs/settings-vm.inc
-msgid "Disk mode:"
-msgstr ""
-
-#: progs/settings-vm.inc
 msgid "New disk size:"
 msgstr ""
 
@@ -12565,55 +12685,11 @@ msgid "Writable disk path:"
 msgstr ""
 
 #: progs/settings-vm.inc
-msgid "Install ISO:"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "(auto from locachy-winiso / Enter: custom)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "(none / Enter: path to .iso)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "virtio-win ISO:"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Memory:"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "vCPUs:"
-msgstr ""
-
-#: progs/settings-vm.inc
 msgid "UEFI firmware:"
 msgstr ""
 
 #: progs/settings-vm.inc
 msgid "TPM 2.0 (swtpm):"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Disk bus:"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Network:"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "OFF (isolated)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "ON (locachy-net)"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "NIC model:"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12630,14 +12706,6 @@ msgstr ""
 
 #: progs/settings-vm.inc
 msgid "Save VM App Settings"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Freeze on switch:"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "Display backend:"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12727,21 +12795,6 @@ msgid ""
 msgstr ""
 
 #: progs/settings-vm.inc
-#, c-format
-msgid ""
-"Auto ISOs: Windows 11 %s, virtio-win %s (leave ISO fields blank to use "
-"automatically)."
-msgstr ""
-
-#: progs/settings-vm.inc progs/settings.c
-msgid "installed"
-msgstr ""
-
-#: progs/settings-vm.inc
-msgid "missing"
-msgstr ""
-
-#: progs/settings-vm.inc
 msgid ""
 "Managed KVM virtual machine app registered in Home (runs as uid 1000 in its "
 "own cgroup)."
@@ -12757,8 +12810,23 @@ msgstr ""
 #: progs/settings-vm.inc
 #, c-format
 msgid ""
+"Auto ISOs: Windows 11 %s, virtio-win %s (leave ISO fields blank to use "
+"automatically)."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid ""
 "Auto ISOs: Windows 11 %s, virtio-win %s (download under Windows Installation "
 "Media or set paths below)."
+msgstr ""
+
+#: progs/settings-vm.inc progs/settings.c
+msgid "installed"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "missing"
 msgstr ""
 
 #: progs/settings-vm.inc
@@ -12875,12 +12943,12 @@ msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Microsoft download check succeeded for %s."
+msgid "Microsoft download check failed for %s (exit %d)."
 msgstr ""
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Microsoft download check failed for %s (exit %d)."
+msgid "Microsoft download check succeeded for %s."
 msgstr ""
 
 #: progs/settings.c
@@ -12917,6 +12985,22 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Right"
+msgstr ""
+
+#: progs/settings.c
+msgid "90° clockwise"
+msgstr ""
+
+#: progs/settings.c
+msgid "90° counterclockwise"
+msgstr ""
+
+#: progs/settings.c
+msgid "No rotation"
+msgstr ""
+
+#: progs/settings.c
+msgid "Upside down"
 msgstr ""
 
 #. TRANSLATORS: Up/Down, Enter, Left, Tab, /, F1 and Ctrl+Q are key names; keep them.
@@ -12964,16 +13048,6 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "cannot write %s"
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Saved to %s; not in effect: %s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Saved to %s and applied."
 msgstr ""
 
 #: progs/settings.c
@@ -13062,10 +13136,6 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid "on"
-msgstr ""
-
-#: progs/settings.c
 msgid ""
 "Every touchpad scrolls with two fingers: programs after home, the shared "
 "display from its next start."
@@ -13081,6 +13151,90 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Thunderbolt link kept private to extended display; updating firewall..."
+msgstr ""
+
+#: progs/settings.c
+msgid "Automatic rotation off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Automatic rotation in tablet mode."
+msgstr ""
+
+#: progs/settings.c
+msgid "In tablet mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "Automatic rotation always on."
+msgstr ""
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad stay on."
+msgstr ""
+
+#: progs/settings.c
+msgid "Stay on"
+msgstr ""
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad turn off in tablet mode."
+msgstr ""
+
+#: progs/settings.c
+msgid "Off in tablet mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "Always off"
+msgstr ""
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad stay off."
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Manual only"
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard opens manually from the top bar."
+msgstr ""
+
+#: progs/settings.c
+msgid "Auto in tablet mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard appears automatically in tablet mode."
+msgstr ""
+
+#: progs/settings.c
+msgid "Always auto"
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard always appears automatically on text input."
+msgstr ""
+
+#: progs/settings.c
+msgid "Dock (resize windows)"
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard docks and resizes windows above it."
+msgstr ""
+
+#: progs/settings.c
+msgid "Float over windows"
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard floats over windows without resizing them."
 msgstr ""
 
 #: progs/settings.c
@@ -13389,11 +13543,6 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "%s: not in %.200s%s%.160s."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
 msgid "queued (%d before it)"
 msgstr ""
 
@@ -13439,12 +13588,12 @@ msgid "Kernel package choice did not finish; see %s."
 msgstr ""
 
 #: progs/settings.c
-msgid "Package update finished."
+#, c-format
+msgid "Package update did not finish; see %s."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Package update did not finish; see %s."
+msgid "Package update finished."
 msgstr ""
 
 #: progs/settings.c
@@ -13472,12 +13621,12 @@ msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Could not switch %s; see %s."
+msgid "Could not remove %s; see %s."
 msgstr ""
 
 #: progs/settings.c
 #, c-format
-msgid "Could not remove %s; see %s."
+msgid "Could not switch %s; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -13701,12 +13850,12 @@ msgid ""
 msgstr ""
 
 #: progs/settings.c
-msgid "Tailscale: logged in."
+#, c-format
+msgid "Tailscale login failed (status %d)."
 msgstr ""
 
 #: progs/settings.c
-#, c-format
-msgid "Tailscale login failed (status %d)."
+msgid "Tailscale: logged in."
 msgstr ""
 
 #: progs/settings.c
@@ -13746,7 +13895,6 @@ msgstr ""
 msgid "%s   Enter: sign in again"
 msgstr ""
 
-#. TRANSLATORS: %s lists cloud drives and their states; Enter is the key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "%s%s   Enter: configure (rclone config)"
@@ -13933,7 +14081,6 @@ msgstr ""
 msgid "(a file of its own)"
 msgstr ""
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid ""
 "Automatic paused: Tor carries the network, so ipinfo.io is not asked. Enter: "
@@ -14732,23 +14879,6 @@ msgid "Setting Windows to start first..."
 msgstr ""
 
 #: progs/settings.c
-msgid ""
-"Enter: LOCachy starts first again (Windows stays in the firmware boot menu)."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter, twice: Windows starts first on every restart until switched back "
-"(LOCachy stays second)."
-msgstr ""
-
-#: progs/settings.c
-msgid ""
-"Enter, twice: Windows starts first until switched back, and the computer "
-"restarts now."
-msgstr ""
-
-#: progs/settings.c
 #, c-format
 msgid "Could not heal UEFI boot order: %s"
 msgstr ""
@@ -14939,6 +15069,11 @@ msgid "Removing NVIDIA GPU unlock and rebuilding the boot image..."
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "Storage operation failed: %s"
+msgstr ""
+
+#: progs/settings.c
 msgid "Storage volume mounted."
 msgstr ""
 
@@ -14964,11 +15099,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Storage operation finished."
-msgstr ""
-
-#: progs/settings.c
-#, c-format
-msgid "Storage operation failed: %s"
 msgstr ""
 
 #: progs/settings.c
@@ -15238,6 +15368,10 @@ msgid "Display & Monitor"
 msgstr ""
 
 #: progs/settings.c
+msgid "Tablet Mode"
+msgstr ""
+
+#: progs/settings.c
 msgid "NVIDIA GPU"
 msgstr ""
 
@@ -15398,6 +15532,18 @@ msgid "Edge activation dwell"
 msgstr ""
 
 #: progs/settings.c
+msgid "English completion mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "English completion mode off."
+msgstr ""
+
+#: progs/settings.c
+msgid "English completion mode on."
+msgstr ""
+
+#: progs/settings.c
 msgid "Screen brightness"
 msgstr ""
 
@@ -15436,6 +15582,50 @@ msgstr ""
 #: progs/settings.c
 msgid ""
 "Extended display allows one-time pairing codes; applies on next session."
+msgstr ""
+
+#: progs/settings.c
+msgid "Tablet mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "Automatic rotation"
+msgstr ""
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad"
+msgstr ""
+
+#: progs/settings.c
+msgid "Ignore the lid in tablet mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "Lid close is ignored in tablet mode."
+msgstr ""
+
+#: progs/settings.c
+msgid "Lid close locks and sleeps as usual in tablet mode."
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Left/Right: choose when the on-screen keyboard appears automatically (always "
+"toggleable from the top bar unless off)."
+msgstr ""
+
+#: progs/settings.c
+msgid "On-screen keyboard placement"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Left/Right: dock shrinks windows above the keyboard; float places it over "
+"windows without resizing them."
 msgstr ""
 
 #: progs/settings.c
@@ -15914,6 +16104,18 @@ msgid "No global search key"
 msgstr ""
 
 #: progs/settings.c
+msgid "Tablet mode key"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: press a new tablet mode key   Delete: none"
+msgstr ""
+
+#: progs/settings.c
+msgid "No tablet mode key"
+msgstr ""
+
+#: progs/settings.c
 msgid "Search index service"
 msgstr ""
 
@@ -15935,22 +16137,6 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Document content indexing on."
-msgstr ""
-
-#: progs/settings.c
-msgid "English completion mode"
-msgstr ""
-
-#: progs/settings.c
-msgid "English completion mode off."
-msgstr ""
-
-#: progs/settings.c
-msgid "English completion mode on."
-msgstr ""
-
-#: progs/settings.c
-msgid "  (input method not installed)"
 msgstr ""
 
 #: progs/settings.c
@@ -16490,6 +16676,10 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: progs/settings.c
+msgid "  (input method not installed)"
+msgstr ""
+
+#: progs/settings.c
 msgid "  (search service off)"
 msgstr ""
 
@@ -16789,6 +16979,14 @@ msgid "rebuilding..."
 msgstr ""
 
 #: progs/settings.c
+msgid "This machine has no tablet mode"
+msgstr ""
+
+#: progs/settings.c
+msgid "No built-in devices are declared"
+msgstr ""
+
+#: progs/settings.c
 #, c-format
 msgid "Screen %-12.12s (disconnected)"
 msgstr ""
@@ -16819,6 +17017,25 @@ msgstr ""
 
 #: progs/settings.c
 msgid "  (text and windows)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Laptop %-10.10s Rotation:"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Screen %-10.10s Rotation:"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Automatic (%s)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Automatic"
 msgstr ""
 
 #: progs/settings.c
@@ -16874,9 +17091,24 @@ msgid "Tor is on: switch it off on the line below before removing it."
 msgstr ""
 
 #: progs/settings.c
+#, c-format
+msgid "%s: not in %.200s%s%.160s."
+msgstr ""
+
+#: progs/settings.c
 msgid ""
 "No camera: face recognition needs one (an infrared one, as for Windows "
 "Hello)."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s; not in effect: %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s and applied."
 msgstr ""
 
 #: progs/settings.c
@@ -16916,11 +17148,11 @@ msgid "Tailscale: %.140s."
 msgstr ""
 
 #: progs/settings.c
-msgid "Clash off: the network goes through Tor alone."
+msgid "Clash off: the network goes direct."
 msgstr ""
 
 #: progs/settings.c
-msgid "Clash off: the network goes direct."
+msgid "Clash off: the network goes through Tor alone."
 msgstr ""
 
 #: progs/settings.c
@@ -17219,11 +17451,34 @@ msgid "Never locked for want of input (the lock key and the lid still lock)."
 msgstr ""
 
 #: progs/settings.c
+msgid "This machine has no tablet mode."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Cannot reach process 1 to switch tablet mode; use the top bar button on the "
+"shared display."
+msgstr ""
+
+#: progs/settings.c
+msgid "Tablet mode off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Tablet mode on."
+msgstr ""
+
+#: progs/settings.c
 msgid "Saved native CPU auto-optimization; press Enter to rebuild LOCachy now."
 msgstr ""
 
 #: progs/settings.c
 msgid "Saved portable baseline ISA; press Enter to rebuild LOCachy now."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"No built-in devices are declared in the machine profile (internal_input)."
 msgstr ""
 
 #: progs/settings.c
@@ -17267,6 +17522,23 @@ msgid "Enter: create the Maintenance Windows partition with the size above."
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"Enter: LOCachy starts first again (Windows stays in the firmware boot menu)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter, twice: Windows starts first on every restart until switched back "
+"(LOCachy stays second)."
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Enter, twice: Windows starts first until switched back, and the computer "
+"restarts now."
+msgstr ""
+
+#: progs/settings.c
 msgid "Installed   Delete, twice: remove it"
 msgstr ""
 
@@ -17287,14 +17559,6 @@ msgid "Enter, then Left/Right: change it   Enter again: done"
 msgstr ""
 
 #: progs/settings.c
-msgid "Left/Right: choose   Enter: do it   Esc: leave it"
-msgstr ""
-
-#: progs/settings.c
-msgid "Left/Right: change   Enter or Esc: done"
-msgstr ""
-
-#: progs/settings.c
 msgid "No wallpaper; the shared display shows that when it is next shown."
 msgstr ""
 
@@ -17303,11 +17567,11 @@ msgid "Applying the kernel choice through the host package manifest..."
 msgstr ""
 
 #: progs/settings.c
-msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
+msgid "Cannot start rebuild job."
 msgstr ""
 
 #: progs/settings.c
-msgid "Cannot start rebuild job."
+msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
 msgstr ""
 
 #: progs/settings.c
@@ -17420,6 +17684,14 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "%s: saved and applied."
+msgstr ""
+
+#: progs/settings.c
+msgid "Left/Right: change   Enter or Esc: done"
+msgstr ""
+
+#: progs/settings.c
+msgid "Left/Right: choose   Enter: do it   Esc: leave it"
 msgstr ""
 
 #: progs/settings.c
@@ -18002,22 +18274,6 @@ msgstr ""
 msgid "The Arrow tool needs line endings, which cannot be set yet."
 msgstr ""
 
-#: progs/view-pdf-ui.inc
-msgid "Validity: unavailable (no signature verifier here: not checked)"
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "The signature could not be verified."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Certificate has not yet been verified."
-msgstr ""
-
-#: progs/view-pdf-ui.inc
-msgid "Unknown issue with Certificate or corrupted data."
-msgstr ""
-
 #. TRANSLATORS: %d is the page number where the signature field is located.
 #: progs/view-pdf-ui.inc
 #, c-format
@@ -18048,6 +18304,22 @@ msgstr ""
 
 #: progs/view-pdf-ui.inc
 msgid "(the name the document gives, not verified)"
+msgstr ""
+
+#: progs/view-pdf-ui.inc
+msgid "The signature could not be verified."
+msgstr ""
+
+#: progs/view-pdf-ui.inc
+msgid "Validity: unavailable (no signature verifier here: not checked)"
+msgstr ""
+
+#: progs/view-pdf-ui.inc
+msgid "Certificate has not yet been verified."
+msgstr ""
+
+#: progs/view-pdf-ui.inc
+msgid "Unknown issue with Certificate or corrupted data."
 msgstr ""
 
 #: progs/view-pdf-ui.inc

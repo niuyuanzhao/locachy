@@ -30,13 +30,6 @@
 
 #define REPLY_TEXT 200
 
-static int printable(const char *s, size_t n)
-{
-    for (size_t i = 0; i < n; i++)
-        if ((unsigned char)s[i] < 0x20 || (unsigned char)s[i] > 0x7e) return 0;
-    return 1;
-}
-
 /* What each broker token may hold: a kernel interface name ([A-Za-z0-9._-]),
  * a link-local address with its zone (also ':' and '%'), and a hardware
  * address (lowercase hex and ':'). */
@@ -57,21 +50,6 @@ static int pos_int(const char *s, long max)
     if (s[0] < '1' || s[0] > '9') return 0;
     long v = strtol(s, &end, 10);
     return !*end && v >= 1 && v <= max ? (int)v : 0;
-}
-
-/* Splits line at single spaces into tok (at most max). -1 on an empty token. */
-static int split(char *line, char *tok[], int max)
-{
-    int n = 0;
-    for (char *p = line; n < max;) {
-        char *e = strchr(p, ' ');
-        if (e == p || (!e && !*p)) return -1;
-        tok[n++] = p;
-        if (!e) return n;
-        *e = '\0';
-        p = e + 1;
-    }
-    return -1;
 }
 
 static void clear_endpoint(struct extdisplay_setup *s)
@@ -180,14 +158,24 @@ enum extdisplay_setup_event extdisplay_setup_line(struct extdisplay_setup *s, co
 {
     char line[EXTDISPLAY_SETUP_LINE + 1], *tok[8] = {0};
     size_t n = text ? strlen(text) : 0;
-    if ((unsigned)s->state >= EXTDISPLAY_SETUP_RELEASED || !n || n > EXTDISPLAY_SETUP_LINE || !printable(text, n))
+    if ((unsigned)s->state >= EXTDISPLAY_SETUP_RELEASED || !n || n > EXTDISPLAY_SETUP_LINE)
         return broken(s, fds, nfds);
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)text[i] < 0x20 || (unsigned char)text[i] > 0x7e) return broken(s, fds, nfds);
 
     size_t cmd = REPLY_ERROR;
     int arity = 0;
     if (strncmp(text, replies[cmd].verb, strlen(replies[cmd].verb))) {
         memcpy(line, text, n + 1);
-        arity = split(line, tok, 8);
+        for (char *p = line; arity < 8;) {
+            char *e = strchr(p, ' ');
+            if (e == p || (!e && !*p)) { arity = -1; break; }
+            tok[arity++] = p;
+            if (!e) break;
+            *e = '\0';
+            p = e + 1;
+            if (arity == 8) { arity = -1; break; }
+        }
         if (arity < 1) return broken(s, fds, nfds);
         for (++cmd; cmd < sizeof replies / sizeof replies[0]; cmd++)
             if (!strcmp(tok[0], replies[cmd].verb)) break;

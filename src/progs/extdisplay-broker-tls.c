@@ -163,18 +163,6 @@ int extdisplay_broker_tls_verify(SSL *ssl)
     return 0;
 }
 
-static int wait_fd(int fd, short events, long long deadline_ms)
-{
-    for (;;) {
-        long long left = deadline_ms < 0 ? -1 : deadline_ms - base_monotonic_ms();
-        struct pollfd p = { fd, events, 0 };
-        if (deadline_ms >= 0 && left <= 0) return -1;
-        int n = poll(&p, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);
-        if (n < 0 && errno == EINTR) continue;
-        return n > 0 && !(p.revents & POLLNVAL) ? 0 : -1;
-    }
-}
-
 int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms)
 {
     if (!SSL_set_fd(ssl, fd)) return -1;
@@ -184,14 +172,17 @@ int extdisplay_broker_tls_accept(SSL *ssl, int fd, long long deadline_ms)
         if (r == 1) return extdisplay_broker_tls_verify(ssl);
         int e = SSL_get_error(ssl, r);
         short ev = e == SSL_ERROR_WANT_READ ? POLLIN : e == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
-        if (!ev || wait_fd(fd, ev, deadline_ms) < 0) return -1;
+        if (!ev) return -1;
+        for (;;) {
+            long long left = deadline_ms < 0 ? -1 : deadline_ms - base_monotonic_ms();
+            struct pollfd p = { fd, ev, 0 };
+            if (deadline_ms >= 0 && left <= 0) return -1;
+            int n = poll(&p, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0 || (p.revents & POLLNVAL)) return -1;
+            break;
+        }
     }
-}
-
-static int nonblocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL);
-    return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ? -1 : 0;
 }
 
 static void __attribute__((format(printf, 3, 4))) detail_set(char *detail, size_t size, const char *fmt, ...)
@@ -235,7 +226,9 @@ int extdisplay_broker_pump(SSL *ssl, int tcp, int plain, int stop, char *detail,
     int tls_end = 0, plain_end = 0, status = 0;
     int read_wants_write = 0, write_wants_read = 0;
     if (detail && detail_size > 0) detail[0] = 0;
-    if (!down || !up || nonblocking(tcp) < 0 || nonblocking(plain) < 0) {
+    int f0 = fcntl(tcp, F_GETFL), f1 = fcntl(plain, F_GETFL);
+    if (!down || !up || f0 < 0 || fcntl(tcp, F_SETFL, f0 | O_NONBLOCK) < 0 ||
+        f1 < 0 || fcntl(plain, F_SETFL, f1 | O_NONBLOCK) < 0) {
         detail_set(detail, detail_size, "pump-init: %s", strerror(errno));
         status = -1;
         goto done;

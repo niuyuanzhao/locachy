@@ -85,20 +85,6 @@ void file_digest_hex(const uint8_t d[DIGEST_SIZE], char out[2 * DIGEST_SIZE + 1]
     for (int i = 0; i < DIGEST_SIZE; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
 }
 
-/* GLib rejects embedded NUL in a byte-counted span. Validate each UTF-8
- * segment independently so a NUL counts as a character, not a decode error. */
-static int valid_utf8(const unsigned char *bytes, size_t len)
-{
-    const char *s = (const char *)bytes, *end = s + len;
-    while (s < end) {
-        const char *nul = memchr(s, 0, (size_t)(end - s));
-        if (!g_utf8_validate(s, (gssize)((nul ? nul : end) - s), NULL)) return 0;
-        if (!nul) break;
-        s = nul + 1;
-    }
-    return 1;
-}
-
 /* The BOM belongs to the caller. Do not accept partial conversions, which
  * g_convert can return with a short bytes_read for an incomplete sequence. */
 static int convert(const char *to, const char *from, const char *s, size_t len, char **out, size_t *out_len)
@@ -117,76 +103,6 @@ static int convert(const char *to, const char *from, const char *s, size_t len, 
     *out = text;
     *out_len = written;
     return 0;
-}
-
-/* Every \r\n and \r of s as \n, in place, and which the file's are: as
- * KTextEditor's TextLoader sets it, \r\n wins over \n, which wins over \r. */
-static size_t to_lf(char *s, size_t len, int *eol)
-{
-    size_t o = 0;
-    int dos = 0, lf = 0, mac = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] == '\r') {
-            if (i + 1 < len && s[i + 1] == '\n') { dos = 1; i++; }
-            else mac = 1;
-            s[o++] = '\n';
-        } else {
-            lf |= s[i] == '\n';
-            s[o++] = s[i];
-        }
-    }
-    s[o] = '\0';
-    *eol = dos ? EOL_CRLF : lf ? EOL_LF : mac ? EOL_CR : EOL_LF;
-    return o;
-}
-
-/* Lines of s longer than limit characters wrapped (in a new text), as
- * KTextEditor's TextLoader does: after the last space or punctuation in
- * the limit's last tenth, else after limit characters. NULL if none was. */
-static char *wrap_long(const char *s, size_t len, size_t limit, size_t *out_len, size_t *longest)
-{
-    *longest = 0;
-    size_t chars = 0, extra = 0;
-    for (size_t i = 0; i <= len; i++) {
-        if (i == len || s[i] == '\n') {
-            if (chars > limit) {
-                extra += chars / limit + 1;
-                if (chars > *longest) *longest = chars;
-            }
-            chars = 0;
-        } else if (((unsigned char)s[i] & 0xC0) != 0x80) chars++;
-    }
-    char *o = *longest ? malloc(len + extra + 1) : NULL;
-    if (!o) return NULL;
-    size_t n = 0;
-    for (size_t start = 0; start <= len;) {
-        const char *nl = memchr(s + start, '\n', len - start);
-        size_t end = nl ? (size_t)(nl - s) : len, at = start;
-        for (;;) {
-            size_t count = 0, k = at, last_good = 0;
-            while (k < end && count < limit) {
-                size_t next = k + 1;
-                while (next < end && ((unsigned char)s[next] & 0xC0) == 0x80) next++;
-                unsigned char c = (unsigned char)s[k];
-                if (count >= limit - limit / 10 && c < 0x80 && (isspace(c) || ispunct(c))) last_good = next;
-                count++;
-                k = next;
-            }
-            if (k >= end) break;
-            size_t cut = last_good ? last_good : k;
-            memcpy(o + n, s + at, cut - at);
-            n += cut - at;
-            o[n++] = '\n';
-            at = cut;
-        }
-        memcpy(o + n, s + at, end - at);
-        n += end - at;
-        if (end < len) o[n++] = '\n';
-        start = end + 1;
-    }
-    o[n] = '\0';
-    *out_len = n;
-    return o;
 }
 
 int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, struct edit_file_image *out)
@@ -227,12 +143,23 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
     int enc = encoding, as_is = 0;
     if (encoding > ENC_UTF8) {
         skip = mark = encoding == utf16 ? 2 : 0;
-    } else if (valid_utf8(raw + skip, n - skip)) {
-        format->bom = skip != 0; /* UTF-8, asked for or found */
-        as_is = 1;
-    } else if (encoding < 0 && (utf16 >= 0 || !skip)) {
-        enc = utf16 >= 0 ? utf16 : ENC_GB18030; /* a UTF-16 mark, else the fallback */
-        mark = utf16 >= 0 ? 2 : 0;
+    } else {
+        /* GLib rejects embedded NUL in a byte-counted span; validate each segment
+         * independently so a NUL counts as a character, not a decode error. */
+        int utf8_ok = 1;
+        for (const char *s = (const char *)raw + skip, *end = (const char *)raw + n; s < end;) {
+            const char *nul = memchr(s, 0, (size_t)(end - s));
+            if (!g_utf8_validate(s, (gssize)((nul ? nul : end) - s), NULL)) { utf8_ok = 0; break; }
+            if (!nul) break;
+            s = nul + 1;
+        }
+        if (utf8_ok) {
+            format->bom = skip != 0; /* UTF-8, asked for or found */
+            as_is = 1;
+        } else if (encoding < 0 && (utf16 >= 0 || !skip)) {
+            enc = utf16 >= 0 ? utf16 : ENC_GB18030; /* a UTF-16 mark, else the fallback */
+            mark = utf16 >= 0 ? 2 : 0;
+        }
     }
     if (enc > ENC_UTF8) {
         *format = (struct file_format){ enc, mark != 0, EOL_LF };
@@ -251,12 +178,67 @@ int file_load_fd(int fd, size_t max_bytes, int encoding, size_t line_limit, stru
         raw = NULL;
     }
     free(raw);
-    tl = to_lf(t, tl, &format->eol);
+    /* Every \r\n and \r as \n, in place: \r\n wins over \n, which wins over \r. */
+    size_t o = 0;
+    int dos = 0, lf = 0, mac = 0;
+    for (size_t i = 0; i < tl; i++) {
+        if (t[i] == '\r') {
+            if (i + 1 < tl && t[i + 1] == '\n') { dos = 1; i++; }
+            else mac = 1;
+            t[o++] = '\n';
+        } else {
+            lf |= t[i] == '\n';
+            t[o++] = t[i];
+        }
+    }
+    t[o] = '\0';
+    format->eol = dos ? EOL_CRLF : lf ? EOL_LF : mac ? EOL_CR : EOL_LF;
+    tl = o;
     if (tl > max_bytes) { free(t); return EFBIG; }
     if (line_limit > 0) {
-        size_t wl;
-        char *w = wrap_long(t, tl, line_limit, &wl, &out->longest);
-        if (w) { free(t); t = w; tl = wl; out->flags |= FILE_WRAPPED; }
+        /* Lines longer than line_limit characters wrapped after the last space or
+         * punctuation in the limit's last tenth, else after line_limit characters. */
+        size_t chars = 0, extra = 0;
+        for (size_t i = 0; i <= tl; i++) {
+            if (i == tl || t[i] == '\n') {
+                if (chars > line_limit) {
+                    extra += chars / line_limit + 1;
+                    if (chars > out->longest) out->longest = chars;
+                }
+                chars = 0;
+            } else if (((unsigned char)t[i] & 0xC0) != 0x80) chars++;
+        }
+        char *w = out->longest ? malloc(tl + extra + 1) : NULL;
+        if (w) {
+            size_t wl = 0;
+            for (size_t start = 0; start <= tl;) {
+                const char *nl = memchr(t + start, '\n', tl - start);
+                size_t end = nl ? (size_t)(nl - t) : tl, at = start;
+                for (;;) {
+                    size_t count = 0, k = at, last_good = 0;
+                    while (k < end && count < line_limit) {
+                        size_t next = k + 1;
+                        while (next < end && ((unsigned char)t[next] & 0xC0) == 0x80) next++;
+                        unsigned char c = (unsigned char)t[k];
+                        if (count >= line_limit - line_limit / 10 && c < 0x80 && (isspace(c) || ispunct(c))) last_good = next;
+                        count++;
+                        k = next;
+                    }
+                    if (k >= end) break;
+                    size_t cut = last_good ? last_good : k;
+                    memcpy(w + wl, t + at, cut - at);
+                    wl += cut - at;
+                    w[wl++] = '\n';
+                    at = cut;
+                }
+                memcpy(w + wl, t + at, end - at);
+                wl += end - at;
+                if (end < tl) w[wl++] = '\n';
+                start = end + 1;
+            }
+            w[wl] = '\0';
+            free(t); t = w; tl = wl; out->flags |= FILE_WRAPPED;
+        }
     }
     out->text = t;
     out->length = tl;
@@ -313,37 +295,29 @@ void file_resolve(const char *path, char *out, size_t size)
     snprintf(out, size, "%s", cur);
 }
 
-/* The bytes of the file for text: line ends, encoding and its mark (only
- * UTF-8 and UTF-16 have one: U+FEFF, which the converter writes in the
- * encoding's byte order). NULL with *err (convert's) if it cannot be
- * written. */
-static char *encode(const char *text, size_t len, const struct file_format *f, size_t *out_len, int *err)
-{
-    size_t lines = 0;
-    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) lines++;
-    char *s = malloc(len + (f->eol == EOL_CRLF ? lines : 0) + 4), *p = s;
-    if (!s) { *err = ENOMEM; return NULL; }
-    if (f->bom && f->encoding <= ENC_UTF16BE) { memcpy(p, "\xEF\xBB\xBF", 3); p += 3; }
-    for (size_t i = 0; i < len; i++) {
-        if (text[i] != '\n') *p++ = text[i];
-        else if (f->eol == EOL_CRLF) { *p++ = '\r'; *p++ = '\n'; }
-        else *p++ = f->eol == EOL_CR ? '\r' : '\n';
-    }
-    *out_len = (size_t)(p - s);
-    if (f->encoding == ENC_UTF8) return s;
-    char *o = NULL;
-    *err = convert(file_encoding_name(f), "UTF-8", s, *out_len, &o, out_len);
-    free(s);
-    return o;
-}
-
 int file_save(const char *path, const char *text, size_t len, const struct file_format *format, struct stat *st,
               char *final, size_t final_size, uint8_t digest[DIGEST_SIZE])
 {
-    size_t n;
+    /* Encode line ends, optional BOM (UTF-8 / UTF-16), and target encoding. */
+    size_t lines = 0;
+    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) lines++;
+    char *s = malloc(len + (format->eol == EOL_CRLF ? lines : 0) + 4), *p = s;
+    if (!s) return ENOMEM;
+    if (format->bom && format->encoding <= ENC_UTF16BE) { memcpy(p, "\xEF\xBB\xBF", 3); p += 3; }
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] != '\n') *p++ = text[i];
+        else if (format->eol == EOL_CRLF) { *p++ = '\r'; *p++ = '\n'; }
+        else *p++ = format->eol == EOL_CR ? '\r' : '\n';
+    }
+    size_t n = (size_t)(p - s);
+    char *bytes = s;
     int err = 0;
-    char *bytes = encode(text, len, format, &n, &err);
-    if (!bytes) return err;
+    if (format->encoding != ENC_UTF8) {
+        bytes = NULL;
+        err = convert(file_encoding_name(format), "UTF-8", s, n, &bytes, &n);
+        free(s);
+        if (!bytes) return err;
+    }
     file_blob_digest(bytes, n, digest);
     char target[PATH_MAX], temp[PATH_MAX + 8];
     file_as_user(1);

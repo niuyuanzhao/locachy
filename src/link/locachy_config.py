@@ -37,7 +37,6 @@ RAISE_IF_MISSING = object()
 _NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 _MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _APP_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,62}$")
-_PROC_FD_RE = re.compile(r"/proc/self/fd/([0-9]+)")
 _ = gettext.gettext
 
 
@@ -113,13 +112,8 @@ def _snapshot(target: str) -> tuple[Optional[bytes], Optional[os.stat_result]]:
         opened = os.fstat(fd)
         if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
             raise ConflictError(target)
-        chunks = []
-        while True:
-            chunk = os.read(fd, 1024 * 1024)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        data = b"".join(chunks)
+        with open(fd, "rb", closefd=False) as f:
+            data = f.read()
         if b"\0" in data:
             raise ValueError("configuration contains NUL bytes")
         return data, before
@@ -132,27 +126,6 @@ def _same(a: os.stat_result, b: os.stat_result) -> bool:
             a.st_mtime_ns, a.st_ctime_ns) == (b.st_dev, b.st_ino, b.st_mode,
                                                b.st_uid, b.st_gid, b.st_size,
                                                b.st_mtime_ns, b.st_ctime_ns)
-
-
-def _still_target(target: str, before: Optional[os.stat_result]) -> None:
-    try:
-        now = os.lstat(target)
-    except FileNotFoundError:
-        if before is None:
-            return
-        raise ConflictError(target)
-    if before is None or not _same(now, before):
-        raise ConflictError(target)
-
-
-def _sync_directory(parent: Union[str, int]) -> None:
-    """fsync a directory given as an open directory fd, as /proc/self/fd/N (the
-    kernel's link to such an fd, which a no-follow open refuses: fd N itself is
-    synced), or as a path, opened with no-follow."""
-    if isinstance(parent, str) and _PROC_FD_RE.fullmatch(parent):
-        parent = int(parent.rsplit("/", 1)[1])
-    from locachy_sys import sync_directory
-    sync_directory(parent, nofollow=True)
 
 
 def transaction(path: Union[str, os.PathLike[str]],
@@ -235,17 +208,13 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
     (FileExistsError)."""
     if not name or name in (".", "..") or "/" in name:
         raise ValueError(_("not a file name: {name!r}").format(name=name))
-    def current():
-        try:
-            before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            before = None
-        if _expected is not ANY and not (before is _expected or (
-                isinstance(_expected, os.stat_result) and before is not None and _same(before, _expected))):
-            raise ConflictError(name)
-        return before
-
-    before = current()
+    try:
+        before = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        before = None
+    if _expected is not ANY and not (before is _expected or (
+            isinstance(_expected, os.stat_result) and before is not None and _same(before, _expected))):
+        raise ConflictError(name)
     if before is not None and not stat.S_ISREG(before.st_mode):
         raise OSError(errno.EINVAL, "configuration target is not a regular file", name)
     if exclusive and before is not None:
@@ -280,7 +249,13 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
             os.unlink(temporary, dir_fd=dir_fd)
         else:
             if _expected is not ANY:
-                current()  # the snapshot may have changed while writing the temporary
+                try:
+                    now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    now = None
+                if not (now is _expected or (
+                        isinstance(_expected, os.stat_result) and now is not None and _same(now, _expected))):
+                    raise ConflictError(name)
             os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         temporary = ""
         if dir_fsync:
@@ -290,10 +265,8 @@ def atomic_write_bytes_at(dir_fd: int, name: str, data: Union[bytes, bytearray, 
         if fd >= 0:
             os.close(fd)
         if temporary:
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
         raise
 
 
@@ -361,27 +334,18 @@ def update_package_manifest(path: Union[str, os.PathLike[str]] = PACKAGE_MANIFES
     created only when create (or add without remove) asks for it. A symlink or
     other non-regular manifest is refused. Returns True when published."""
     raw = os.path.abspath(os.fspath(path))
-    add = list(add)
-    remove_names = list(remove)
-
-    def apply(original):
-        text = None if original is None else original.decode("utf-8", errors="replace")
-        if text is None and not (create or (add and transform is None)):
-            return UNCHANGED
-        if transform is not None:
-            new = transform(text)
-        else:
-            new = edit_manifest_text(text, add=add, remove=remove_names, header=header)
-        if new is None or new == text:
-            return UNCHANGED
-        return new.encode("utf-8")
-
+    add, remove_names = list(add), list(remove)
     parent = os.path.dirname(raw)
     if not os.path.isdir(parent):
         if not (create or add):
             return False
         os.makedirs(parent, mode=0o755, exist_ok=True)
-    return transaction(raw, apply)
+    return transaction(raw, lambda original: (
+        UNCHANGED if (text := None if original is None else original.decode("utf-8", errors="replace")) is None
+        and not (create or (add and transform is None))
+        else (UNCHANGED if (new := transform(text) if transform is not None
+                            else edit_manifest_text(text, add=add, remove=remove_names, header=header)) is None
+              or new == text else new.encode("utf-8"))))
 
 
 def sha256_file(path: Union[str, os.PathLike[str]]) -> str:
@@ -399,34 +363,25 @@ def valid_app_name(name: str) -> bool:
     return bool(isinstance(name, str) and _APP_NAME_RE.fullmatch(name) and not name.startswith("window-"))
 
 
-def _as_bytes(value: Optional[Union[str, bytes]]) -> Optional[bytes]:
-    if value is None:
-        return None
-    if isinstance(value, bytes):
-        out = value
-    else:
-        out = value.encode("utf-8")
-    if any(c in out for c in (b'"', b"\r", b"\n", b"\0")):
-        raise ValueError("configuration value contains quote or newline")
-    return out
-
-
 def _name(name: str) -> bytes:
-    if not name or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_" for c in name):
+    if not name or any(c not in _NAME_CHARS for c in name):
         raise ValueError("invalid configuration name")
     return name.encode("ascii")
 
 
 def _changes(changes: Union[Mapping[str, Optional[Union[str, bytes]]], Iterable[tuple[str, Optional[Union[str, bytes]]]]]):
-    items = list(changes.items()) if isinstance(changes, Mapping) else list(changes)
-    out = []
-    seen = set()
+    items = changes.items() if isinstance(changes, Mapping) else changes
+    out, seen = [], set()
     for name, value in items:
         key = _name(name)
         if key in seen:
             raise ValueError("duplicate configuration name")
         seen.add(key)
-        out.append((key, _as_bytes(value)))
+        if value is not None:
+            value = value if isinstance(value, bytes) else value.encode("utf-8")
+            if any(c in value for c in (b'"', b"\r", b"\n", b"\0")):
+                raise ValueError("configuration value contains quote or newline")
+        out.append((key, value))
     return out
 
 
@@ -440,8 +395,7 @@ def _update_bytes(original: Optional[bytes], changes, *, ensure_newline=False) -
         if index == len(parts) - 1 and not part:
             break
         line = part + (b"\n" if index < len(parts) - 1 else b"")
-        body = line[:-1] if line.endswith(b"\n") else line
-        body = body[:-1] if body.endswith(b"\r") else body
+        body = part[:-1] if part.endswith(b"\r") else part
         pos = 0
         while pos < len(body) and body[pos] in b" \t":
             pos += 1
@@ -453,14 +407,13 @@ def _update_bytes(original: Optional[bytes], changes, *, ensure_newline=False) -
             out.extend(line)
         elif key not in done:
             done.add(key)
-            value = changes_by_name[key]
-            if value is not None:
-                out.extend(key + b'=\"' + value + b'\"\n')
+            if (value := changes_by_name[key]) is not None:
+                out.extend(key + b'="' + value + b'"\n')
     for key, value in changes:
         if key not in done and value is not None:
             if out and not out.endswith(b"\n"):
                 out.extend(b"\n")
-            out.extend(key + b'=\"' + value + b'\"\n')
+            out.extend(key + b'="' + value + b'"\n')
     if ensure_newline and out and not out.endswith(b"\n"):
         out.extend(b"\n")
     return bytes(out)
@@ -473,12 +426,12 @@ def edit_conf_bytes(original: Optional[bytes], changes) -> bytes:
 
 def update(path: Union[str, os.PathLike[str]], changes, expected=ANY, *, mode=0o644, preserve_mode=True) -> bool:
     normalized = _changes(changes)
-
-    def apply(original):
-        result = _update_bytes(original, normalized, ensure_newline=True)
-        return UNCHANGED if original is None and not result else result
-
-    return transaction(path, apply, mode=mode, preserve_mode=preserve_mode, expected=expected)
+    return transaction(
+        path,
+        lambda original: (UNCHANGED if original is None and not result else result)
+        if (result := _update_bytes(original, normalized, ensure_newline=True)) is not None else UNCHANGED,
+        mode=mode, preserve_mode=preserve_mode, expected=expected,
+    )
 
 
 def compare_exchange(path: Union[str, os.PathLike[str]], expected, replacement: Union[bytes, bytearray, memoryview]) -> bool:
@@ -517,59 +470,50 @@ def remove(path: Union[str, os.PathLike[str]], expected=ANY) -> bool:
                 raise ConflictError(os.fspath(path))
         if before is None:
             return False
-        _still_target(target, before)
+        try:
+            now = os.lstat(target)
+        except FileNotFoundError:
+            raise ConflictError(target)
+        if not _same(now, before):
+            raise ConflictError(target)
         os.unlink(target)
-        _sync_directory(parent)
+        from locachy_sys import sync_directory
+        sync_directory(parent, nofollow=True)
         return True
 
 
-def _parse_conf_text(text: str) -> dict[str, str]:
+def parse_conf_text(text: str) -> dict[str, str]:
     """Parse NAME="VALUE" / NAME=VALUE lines matching base/rc.c conf_read semantics."""
     values: dict[str, str] = {}
     for raw in text.split("\n"):
-        line = raw.split("\r", 1)[0]
-        s = line.lstrip(" \t")
+        s = raw.split("\r", 1)[0].lstrip(" \t")
         if not s or s.startswith("#"):
             continue
-        pos = 0
-        n = len(s)
+        pos, n = 0, len(s)
         while pos < n and s[pos] in _NAME_CHARS:
             pos += 1
         if pos == 0 or pos >= n or s[pos] != "=":
             continue
-        name = s[:pos]
-        val_part = s[pos + 1:]
+        name, val_part = s[:pos], s[pos + 1:]
         if val_part.startswith('"'):
             close = val_part.find('"', 1)
             if close < 0:
                 continue
-            value = val_part[1:close]
-            rest = val_part[close + 1:].lstrip(" \t")
+            value, rest = val_part[1:close], val_part[close + 1:].lstrip(" \t")
         else:
-            end = 0
-            vn = len(val_part)
-            while end < vn and val_part[end] not in (" ", "\t", "#"):
-                end += 1
-            value = val_part[:end]
-            rest = val_part[end:].lstrip(" \t")
-        if rest and not rest.startswith("#"):
-            continue
-        values[name] = value
+            end = next((i for i, ch in enumerate(val_part) if ch in " \t#"), len(val_part))
+            value, rest = val_part[:end], val_part[end:].lstrip(" \t")
+        if not rest or rest.startswith("#"):
+            values[name] = value
     return values
 
 
-parse_conf_text = _parse_conf_text
-
-
-def _read_conf_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
+def read_conf_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return _parse_conf_text(f.read())
+            return parse_conf_text(f.read())
     except FileNotFoundError:
         return {}
-
-
-read_conf_file = _read_conf_file
 
 
 def read_rc(
@@ -584,7 +528,7 @@ def read_rc(
     every entry in path overrides them, an explicit key="" included: the same
     replay order as base/rc.c rc_read. machine_dir=None reads path alone.
     """
-    rc_values = _read_conf_file(path)
+    rc_values = read_conf_file(path)
     if machine_dir is None:
         return rc_values
     mach = rc_values.get("machine", "")
@@ -592,7 +536,7 @@ def read_rc(
         return rc_values
     mpath = os.path.join(os.fspath(machine_dir), f"{mach}.conf")
     merged = {
-        k: v for k, v in _read_conf_file(mpath).items()
+        k: v for k, v in read_conf_file(mpath).items()
         if k not in ("description", "brand", "machine")
     }
     merged.update(rc_values)
@@ -620,7 +564,8 @@ def ensure_private_dir(path: Union[str, os.PathLike[str]], mode: int = 0o700) ->
         p.parent.mkdir(parents=True, exist_ok=True)
         os.mkdir(p, mode)
         os.chmod(p, mode)
-        _sync_directory(str(p.parent))
+        from locachy_sys import sync_directory
+        sync_directory(str(p.parent), nofollow=True)
     return p
 
 
@@ -662,7 +607,6 @@ def _open_record_at(dirfd, name, policy):
 
 
 DEFAULT_RECORD_POLICY = RecordPolicy(1 << 20)
-_RECORD_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def read_json_at(dirfd, name, *, policy: RecordPolicy, object_pairs_hook=None):
@@ -766,51 +710,32 @@ def write_json_record(path, obj, *, mode=0o600, err_cls=None, **options):
         raise err_cls(_("cannot write {path}: {error}").format(path=path, error=exc)) from exc
 
 
-def _emit_nul_pairs(values: Mapping[str, str]) -> None:
-    out = sys.stdout.buffer
-    for key, value in values.items():
-        if "\0" in key or "\0" in value:
-            raise ValueError("configuration contains NUL bytes")
-        out.write(key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0")
-    out.flush()
-
-
 def _cli(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="locachy_config", description="Read or atomically update LOCachy config files.")
     parser.add_argument("--path", default=RC_CONF, help="Target configuration file path (default: /etc/locachy/rc.conf)")
     parser.add_argument("--machine-dir", default=MACHINES_DIR,
                         help="Machine profiles directory for layered reads (default: %(default)s)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_get = sub.add_parser("get", help="Read a key value")
-    p_get.add_argument("--path", dest="sub_path", default=None)
-    p_get.add_argument("--machine-dir", dest="sub_machine_dir", default=None)
-    p_get.add_argument("--default", default=None)
-    p_get.add_argument("--unlayered", action="store_true")
-    p_get.add_argument("key")
-
-    p_set = sub.add_parser("set", help="Set one or more KEY VALUE pairs atomically under TARGET.lock")
-    p_set.add_argument("--path", dest="sub_path", default=None)
-    p_set.add_argument("pairs", nargs="+", metavar="KEY VALUE")
-
-    p_unset = sub.add_parser("unset", help="Remove one or more keys atomically under TARGET.lock")
-    p_unset.add_argument("--path", dest="sub_path", default=None)
-    p_unset.add_argument("keys", nargs="+", metavar="KEY")
-
-    p_change = sub.add_parser("change", help="Set KEY=VALUE or remove KEY in one transaction")
-    p_change.add_argument("target")
-    p_change.add_argument("edits", nargs="+", metavar="KEY[=VALUE]")
-
-    p_parse = sub.add_parser("parse", help="Read a config file under TARGET.lock and emit KEY\\0VALUE\\0")
-    p_parse.add_argument("target")
-
-    p_read_rc = sub.add_parser("read-rc", help="Read layered rc.conf and emit KEY\\0VALUE\\0")
-    p_read_rc.add_argument("target")
-    p_read_rc.add_argument("mdir", nargs="?", default=MACHINES_DIR)
-    p_read_rc.add_argument("--lines", nargs="+", metavar="KEY")
-
-    p_rm = sub.add_parser("remove", help="Remove a config file under TARGET.lock")
-    p_rm.add_argument("target")
+    for name, h, arg_defs in (
+        ("get", "Read a key value", (
+            (("--path",), {"dest": "sub_path", "default": None}),
+            (("--machine-dir",), {"dest": "sub_machine_dir", "default": None}),
+            (("--default",), {"default": None}), (("--unlayered",), {"action": "store_true"}), (("key",), {}))),
+        ("set", "Set one or more KEY VALUE pairs atomically under TARGET.lock", (
+            (("--path",), {"dest": "sub_path", "default": None}), (("pairs",), {"nargs": "+", "metavar": "KEY VALUE"}))),
+        ("unset", "Remove one or more keys atomically under TARGET.lock", (
+            (("--path",), {"dest": "sub_path", "default": None}), (("keys",), {"nargs": "+", "metavar": "KEY"}))),
+        ("change", "Set KEY=VALUE or remove KEY in one transaction", (
+            (("target",), {}), (("edits",), {"nargs": "+", "metavar": "KEY[=VALUE]"}))),
+        ("parse", "Read a config file under TARGET.lock and emit KEY\\0VALUE\\0", ((("target",), {}),)),
+        ("read-rc", "Read layered rc.conf and emit KEY\\0VALUE\\0", (
+            (("target",), {}), (("mdir",), {"nargs": "?", "default": MACHINES_DIR}),
+            (("--lines",), {"nargs": "+", "metavar": "KEY"}))),
+        ("remove", "Remove a config file under TARGET.lock", ((("target",), {}),)),
+    ):
+        p = sub.add_parser(name, help=h)
+        for flags, kw in arg_defs:
+            p.add_argument(*flags, **kw)
 
     args = parser.parse_args(argv)
     target = args.sub_path if getattr(args, "sub_path", None) is not None else args.path
@@ -818,60 +743,51 @@ def _cli(argv: Optional[list[str]] = None) -> int:
     try:
         if args.cmd == "get":
             mdir = args.sub_machine_dir if args.sub_machine_dir is not None else args.machine_dir
-            values = read_rc(target, machine_dir=None if args.unlayered else mdir)
-            if args.key in values:
-                sys.stdout.write(values[args.key] + "\n")
-                return 0
-            if args.default is not None:
-                sys.stdout.write(args.default + "\n")
-                return 0
-            return 1
-        if args.cmd == "parse":
-            seen: list[bytes] = []
-
-            def _read(original):
-                if original is not None:
-                    seen.append(bytes(original))
-                return UNCHANGED
-
-            transaction(args.target, _read)
-            _emit_nul_pairs(_parse_conf_text(seen[0].decode("utf-8")) if seen else {})
+            val = read_rc(target, machine_dir=None if args.unlayered else mdir).get(args.key, args.default)
+            if val is None:
+                return 1
+            sys.stdout.write(val + "\n")
             return 0
-        if args.cmd == "read-rc":
-            values = read_rc(args.target, machine_dir=args.mdir)
-            if args.lines:
-                for key in args.lines:
-                    _name(key)
-                    value = values.get(key, "")
-                    if "\0" in value:
-                        raise ValueError("configuration contains NUL bytes")
-                    print(f"{key}={value}")
+        if args.cmd in ("parse", "read-rc"):
+            if args.cmd == "parse":
+                seen: list[bytes] = []
+                transaction(args.target, lambda orig: (seen.append(bytes(orig)) if orig is not None else None) and UNCHANGED or UNCHANGED)
+                values = parse_conf_text(seen[0].decode("utf-8")) if seen else {}
             else:
-                _emit_nul_pairs(values)
+                values = read_rc(args.target, machine_dir=args.mdir)
+                if args.lines:
+                    for key in args.lines:
+                        _name(key)
+                        value = values.get(key, "")
+                        if "\0" in value:
+                            raise ValueError("configuration contains NUL bytes")
+                        print(f"{key}={value}")
+                    return 0
+            out = sys.stdout.buffer
+            for key, value in values.items():
+                if "\0" in key or "\0" in value:
+                    raise ValueError("configuration contains NUL bytes")
+                out.write(key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0")
+            out.flush()
             return 0
         if args.cmd == "change":
-            changes = [tuple(edit.split("=", 1)) if "=" in edit else (edit, None) for edit in args.edits]
-            update(os.path.abspath(args.target), changes)
-            return 0
-        if args.cmd == "set":
+            update(os.path.abspath(args.target),
+                   [tuple(e.split("=", 1)) if "=" in e else (e, None) for e in args.edits])
+        elif args.cmd == "set":
             if len(args.pairs) % 2 != 0:
                 parser.error("set requires KEY VALUE pairs")
-            changes = [(args.pairs[i], args.pairs[i + 1]) for i in range(0, len(args.pairs), 2)]
-            update(target, changes)
-            return 0
-        if args.cmd == "unset":
-            parent = os.path.dirname(os.path.abspath(target))
-            if not os.path.isdir(parent):
-                return 0
-            update(target, [(k, None) for k in args.keys])
-            return 0
-        if args.cmd == "remove":
+            update(target, [(args.pairs[i], args.pairs[i + 1]) for i in range(0, len(args.pairs), 2)])
+        elif args.cmd == "unset":
+            if os.path.isdir(os.path.dirname(os.path.abspath(target))):
+                update(target, [(k, None) for k in args.keys])
+        elif args.cmd == "remove":
             remove(args.target)
-            return 0
+        else:
+            return 2
+        return 0
     except (OSError, ValueError) as exc:
         print(f"locachy_config: {exc}", file=sys.stderr)
         return 1
-    return 2
 
 
 if __name__ == "__main__":

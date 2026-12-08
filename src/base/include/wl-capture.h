@@ -49,6 +49,13 @@ int wl_image_blit(const struct wl_image *src, uint32_t *dst, int dst_w, int dst_
                   const struct wl_blit *b);
 /* With distinct src/dst, reuse a matching size; invalidate dst when src changes. */
 int wl_image_resize(const struct wl_image *src, struct wl_image *dst, int w, int h, enum wl_image_filter filter);
+/* Copy a wl_shm buffer (XRGB/ARGB/XBGR/ABGR8888) into dst as upright opaque
+ * XRGB8888, undoing transform (wl_output.transform 0..3, the output's turn
+ * the compositor reports with the frame; 90/270 swap sides). Reuses dst->px
+ * when dimensions match; sets *resized if dst's size changed. Returns 0, or
+ * -1 for invalid arguments (a flipped transform among them) or no memory. */
+int wl_image_from_shm(const uint32_t *src, int w, int h, int stride, uint32_t format, uint32_t transform,
+                      struct wl_image *dst, int *resized);
 
 struct wl_capture;
 struct wl_capture_ops {
@@ -68,6 +75,7 @@ struct wl_capture {
     int w, h;                  /* the session's size */
     int bw, bh;                /* the buffer's */
     uint32_t format, bformat;  /* the session's wl_shm format, and the buffer's */
+    uint32_t transform;        /* the frame's wl_output.transform */
     int rank, done;            /* rank: format's (0: none read here); done: a first frame, or none to come */
     uint32_t pending, offered; /* the format of the constraints being sent; the last offered */
     int pending_rank;

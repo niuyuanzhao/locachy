@@ -96,23 +96,6 @@ static int integer(struct json_object *o, const char *name, int64_t min, int64_t
     return 0;
 }
 
-/* OpenDisplay's optional telemetry ({"cap":..,"snd":..}) before the first
- * start code: printable ASCII, skipped, never parsed. */
-static int video(const unsigned char *s, size_t n, size_t *offset)
-{
-    size_t i = 0;
-    if (s[0] == '{') {
-        while (i < n && i < EXTDISPLAY_PREFIX_MAX && s[i] != 0) {
-            if (s[i] < 0x20 || s[i] > 0x7e) return -1;
-            i++;
-        }
-        if (i == 0 || i >= n || s[i - 1] != '}') return -1;
-    }
-    if (extdisplay_annex_b(s + i, n - i) < 0) return -1;
-    *offset = i;
-    return 0;
-}
-
 static int input_capabilities(struct json_object *o, uint32_t *caps_out)
 {
     /* The whole input set, or no session: no mirror or touch-only fallback. */
@@ -138,15 +121,6 @@ static int input_capabilities(struct json_object *o, uint32_t *caps_out)
     return 0;
 }
 
-static int welcome(struct json_object *o, uint32_t *caps_out)
-{
-    int64_t version;
-    struct json_object *v;
-    if (integer(o, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, &version) < 0 ||
-        !(v = field(o, "extended", json_type_boolean)) || !json_object_get_boolean(v)) return -1;
-    return input_capabilities(o, caps_out);
-}
-
 int extdisplay_hello_input_caps(const char *s, size_t n, uint32_t *caps)
 {
     if (!s || !n || n > EXTDISPLAY_CONTROL_MAX || s[0] != '{' || memchr(s, 0, n)) return -1;
@@ -164,7 +138,18 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
     if (!s || !n || n > EXTDISPLAY_WIRE_MAX) return -1;
     /* OpenDisplay's demux (its section 4), kept in this one place. */
     if (s[0] != '{' || n > EXTDISPLAY_CONTROL_MAX || memchr(s, 0, n)) {
-        if (video(s, n, &out->video_offset) < 0) return -1;
+        /* OpenDisplay's optional telemetry ({"cap":..,"snd":..}) before the first
+         * start code: printable ASCII, skipped, never parsed. */
+        size_t i = 0;
+        if (s[0] == '{') {
+            while (i < n && i < EXTDISPLAY_PREFIX_MAX && s[i] != 0) {
+                if (s[i] < 0x20 || s[i] > 0x7e) return -1;
+                i++;
+            }
+            if (i == 0 || i >= n || s[i - 1] != '}') return -1;
+        }
+        if (extdisplay_annex_b(s + i, n - i) < 0) return -1;
+        out->video_offset = i;
         out->type = EXTDISPLAY_MSG_VIDEO;
         return 0;
     }
@@ -176,7 +161,10 @@ int extdisplay_control_parse(const unsigned char *s, size_t n, struct extdisplay
     if (!t) {
         goto done;
     } else if (strcmp(t, "welcome") == 0) {
-        if (welcome(o, &out->input_caps) < 0) goto done;
+        int64_t version;
+        if (integer(o, "locachy", EXTDISPLAY_SENDER_VERSION, EXTDISPLAY_SENDER_VERSION, &version) < 0 ||
+            !(v = field(o, "extended", json_type_boolean)) || !json_object_get_boolean(v) ||
+            input_capabilities(o, &out->input_caps) < 0) goto done;
         out->type = EXTDISPLAY_MSG_WELCOME;
     } else if (strcmp(t, "streamConfig") == 0) {
         int64_t w, h, fps;
@@ -379,18 +367,10 @@ static int finite_within(double v, double limit) { return isfinite(v) && v >= -l
 
 static double clean_zero(double v) { return v == 0 ? 0.0 : v; }
 
-static int tablet_button(uint32_t button) { return button >= 0x100 && button <= 0x2ff; }
-
 const char *extdisplay_tablet_tool_name(enum extdisplay_tablet_tool tool)
 {
     static const char *const names[] = { "other", "pen", "eraser", "brush", "pencil", "airbrush", "lens", "mouse" };
     return (unsigned)tool < sizeof names / sizeof names[0] ? names[tool] : "other";
-}
-
-static const char *touch_state_name(enum extdisplay_touch_state state)
-{
-    static const char *const names[] = { "down", "move", "up", "cancel" };
-    return names[state];
 }
 
 int extdisplay_tablet_proximity_json(char *s, size_t size, int in, enum extdisplay_tablet_tool tool,
@@ -431,7 +411,7 @@ int extdisplay_tablet_tip_json(char *s, size_t size, int down, double x, double 
 int extdisplay_tablet_button_json(char *s, size_t size, uint32_t button, int state, double x, double y,
                                   uint32_t buttons)
 {
-    if (!tablet_button(button) || (state != 0 && state != 1) || !unit(x) || !unit(y) || buttons > 0xffu) return -1;
+    if (button < 0x100 || button > 0x2ff || (state != 0 && state != 1) || !unit(x) || !unit(y) || buttons > 0xffu) return -1;
     return fits(snprintf(s, size,
         "{\"type\":\"tablet\",\"event\":\"button\",\"button\":%u,\"state\":%d,\"x\":%.6f,\"y\":%.6f,\"buttons\":%u}",
         button, state, clean_zero(x), clean_zero(y), buttons), size);
@@ -448,6 +428,7 @@ int extdisplay_touch_frame_add(struct extdisplay_touch_frame *f, int32_t id, enu
 
 int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_touch_point *points, size_t count)
 {
+    static const char *const state_names[] = { "down", "move", "up", "cancel" };
     if (!points || !count || count > EXTDISPLAY_TOUCH_POINTS_MAX || !size) return -1;
     int n = snprintf(s, size, "{\"type\":\"touch\",\"phase\":\"frame\",\"points\":[");
     if (n < 0 || (size_t)n >= size) return -1;
@@ -460,7 +441,7 @@ int extdisplay_touch_frame_json(char *s, size_t size, const struct extdisplay_to
         }
         n = snprintf(s + used, size - used,
             "%s{\"id\":%d,\"state\":\"%s\",\"x\":%.6f,\"y\":%.6f,\"xmm\":%.1f,\"ymm\":%.1f}",
-            i ? "," : "", (int)p->id, touch_state_name(p->state), clean_zero(p->x), clean_zero(p->y),
+            i ? "," : "", (int)p->id, state_names[p->state], clean_zero(p->x), clean_zero(p->y),
             clean_zero(p->xmm), clean_zero(p->ymm));
         if (n < 0 || (size_t)n >= size - used) return -1;
         used += (size_t)n;

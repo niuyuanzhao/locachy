@@ -48,22 +48,6 @@ def state_path():
     return lsys.env_path("LOCACHY_GPU_POWER_STATE", root_path() / "var/lib/locachy/gpu-power.json")
 
 
-def dry_run():
-    return os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") == "1"
-
-
-def read_rc_layered(key):
-    return lsys.read_rc_layered(key, root=root_path())
-
-
-def write_rc_key(key, value):
-    lsys.write_rc_key(key, value, root=root_path())
-
-
-def norm_module(name):
-    return name.replace("-", "_")
-
-
 def read_applied_state():
     """Return {'module', 'package', 'unloaded_module', 'unload_error'} or None when absent."""
     sp = state_path()
@@ -99,6 +83,10 @@ def read_applied_state():
 
 def write_applied_state(module, package, unload_error="", unloaded_module=""):
     sp = state_path()
+    if not module and not unloaded_module and not unload_error:
+        if sp.parent.is_dir():
+            locachy_config.remove(os.path.abspath(sp))
+        return
     record = {"module": module, "package": package}
     if unload_error:
         record["unload_error"] = unload_error
@@ -107,12 +95,6 @@ def write_applied_state(module, package, unload_error="", unloaded_module=""):
     locachy_config.write_json_atomic(sp, record, mode=0o644)
     if sp.is_file():
         os.chmod(sp, 0o644)
-
-
-def remove_applied_state():
-    sp = state_path()
-    if sp.parent.is_dir():
-        locachy_config.remove(os.path.abspath(sp))
 
 
 def read_dkms_conf(path):
@@ -134,14 +116,15 @@ def read_dkms_conf(path):
     return found
 
 
-def load_driver():
-    method = read_rc_layered("gpu_power_method")
+def load_driver(with_modes=False):
+    root = root_path()
+    method = lsys.read_rc_layered("gpu_power_method", root=root)
     if not method:
         return None
     if method not in METHODS:
         raise RuntimeError(f"unknown gpu_power_method {method!r} (known: {', '.join(METHODS)})")
-    name = read_rc_layered("gpu_power_driver")
-    mdir = lsys.machines_dir(root_path())
+    name = lsys.read_rc_layered("gpu_power_driver", root=root)
+    mdir = lsys.machines_dir(root)
     if not MACHINE_RE.fullmatch(name):
         raise RuntimeError(f"gpu_power_driver {name!r} is not a driver package name under {mdir}")
     pkg_dir = mdir / name
@@ -149,33 +132,40 @@ def load_driver():
     if not conf.is_file():
         raise RuntimeError(f"driver package {pkg_dir} has no dkms.conf")
     dkms = read_dkms_conf(conf)
-    return {
+    prof = {
         "method": method, "driver": name, "dir": pkg_dir,
         "package": dkms["PACKAGE_NAME"], "version": dkms["PACKAGE_VERSION"],
         "module": dkms["BUILT_MODULE_NAME[0]"],
     }
-
-
-def parse_params(mode, text):
-    tokens = text.split()
-    if not tokens:
-        raise RuntimeError(f"gpu_power_params_{mode} is missing or empty")
-    seen = set()
-    for tok in tokens:
-        if not PARAM_RE.fullmatch(tok):
-            raise RuntimeError(f"gpu_power_params_{mode}: {tok!r} is not name=value "
-                               "(name: letters, digits, _; value: letters, digits, _ . , : + -)")
-        name = tok.split("=", 1)[0]
-        if name in seen:
-            raise RuntimeError(f"gpu_power_params_{mode}: {name} is given twice")
-        seen.add(name)
-    return tokens
-
-
-def parse_auto(text, names):
-    known = PROFILE_KEYS + SUPPLY_KEYS
-    mapping = {}
-    for tok in text.split():
+    if not with_modes:
+        return prof
+    names = lsys.read_rc_layered("gpu_power_modes", root=root).split()
+    if not names:
+        raise RuntimeError("gpu_power_modes is empty")
+    modes = []
+    for mode_name in names:
+        if not MODE_RE.fullmatch(mode_name) or mode_name == "auto":
+            raise RuntimeError(f"gpu_power_modes: {mode_name!r} is not a mode name (a-z, 0-9, _; not auto)")
+        if any(m["name"] == mode_name for m in modes):
+            raise RuntimeError(f"gpu_power_modes: {mode_name} is given twice")
+        label = lsys.read_rc_layered(f"gpu_power_label_{mode_name}", root=root)
+        if not LABEL_RE.fullmatch(label):
+            raise RuntimeError(f"gpu_power_label_{mode_name} is not printable ASCII of at most 80 characters")
+        tokens = lsys.read_rc_layered(f"gpu_power_params_{mode_name}", root=root).split()
+        if not tokens:
+            raise RuntimeError(f"gpu_power_params_{mode_name} is missing or empty")
+        seen = set()
+        for tok in tokens:
+            if not PARAM_RE.fullmatch(tok):
+                raise RuntimeError(f"gpu_power_params_{mode_name}: {tok!r} is not name=value "
+                                   "(name: letters, digits, _; value: letters, digits, _ . , : + -)")
+            pname = tok.split("=", 1)[0]
+            if pname in seen:
+                raise RuntimeError(f"gpu_power_params_{mode_name}: {pname} is given twice")
+            seen.add(pname)
+        modes.append({"name": mode_name, "label": label, "params": " ".join(tokens)})
+    known, mapping = PROFILE_KEYS + SUPPLY_KEYS, {}
+    for tok in lsys.read_rc_layered("gpu_power_auto", root=root).split():
         key, sep, target = tok.partition("=")
         if not sep or key not in known:
             raise RuntimeError(f"gpu_power_auto: {tok!r} is not KEY=MODE with KEY one of {', '.join(known)}")
@@ -187,128 +177,47 @@ def parse_auto(text, names):
     for key in SUPPLY_KEYS:
         if key not in mapping:
             raise RuntimeError(f"gpu_power_auto has no {key}= (what auto is on {'AC' if key == 'ac' else 'battery'})")
-    return mapping
-
-
-def load_profile():
-    prof = load_driver()
-    if prof is None:
-        return None
-    names = read_rc_layered("gpu_power_modes").split()
-    if not names:
-        raise RuntimeError("gpu_power_modes is empty")
-    modes = []
-    for name in names:
-        if not MODE_RE.fullmatch(name) or name == "auto":
-            raise RuntimeError(f"gpu_power_modes: {name!r} is not a mode name (a-z, 0-9, _; not auto)")
-        if any(m["name"] == name for m in modes):
-            raise RuntimeError(f"gpu_power_modes: {name} is given twice")
-        label = read_rc_layered(f"gpu_power_label_{name}")
-        if not LABEL_RE.fullmatch(label):
-            raise RuntimeError(f"gpu_power_label_{name} is not printable ASCII of at most 80 characters")
-        params = parse_params(name, read_rc_layered(f"gpu_power_params_{name}"))
-        modes.append({"name": name, "label": label, "params": " ".join(params)})
-    prof["modes"] = modes
-    prof["auto"] = parse_auto(read_rc_layered("gpu_power_auto"), names)
+    prof["modes"], prof["auto"] = modes, mapping
     return prof
 
 
-def resolve_effective_mode(prof, mode, power_profile=None, ac=None):
+def resolve_effective_mode(prof, mode):
     names = [m["name"] for m in prof["modes"]]
     if mode != "auto" and mode not in names:
         raise RuntimeError(f"gpu_power_mode {mode!r} is not offered by this machine (offered: auto {' '.join(names)})")
     if mode != "auto":
         return mode
-    pp = power_profile if power_profile is not None else (read_rc_layered("power_profile") or "auto")
+    pp = lsys.read_rc_layered("power_profile", root=root_path()) or "auto"
     if pp in PROFILE_KEYS and pp in prof["auto"]:
         return prof["auto"][pp]
-    is_ac = on_ac_power() if ac is None else bool(ac)
+    ps_dir = lsys.env_path("LOCACHY_GPU_POWER_SYS_PS", "/sys/class/power_supply")
+    is_ac = True
+    if ps_dir.is_dir():
+        saw_mains, online = False, False
+        for entry in sorted(ps_dir.iterdir()):
+            try:
+                if (entry / "type").read_text(encoding="utf-8").strip() == "Mains":
+                    saw_mains = True
+                    if (entry / "online").read_text(encoding="utf-8").strip() == "1":
+                        online = True
+                        break
+            except OSError:
+                continue
+        is_ac = online or not saw_mains
     return prof["auto"]["ac" if is_ac else "battery"]
 
 
-def mode_params(prof, mode):
-    return next(m["params"] for m in prof["modes"] if m["name"] == mode).split()
-
-
-def on_ac_power():
-    ps_dir = lsys.env_path("LOCACHY_GPU_POWER_SYS_PS", "/sys/class/power_supply")
-    if not ps_dir.is_dir():
-        return True
-    saw_mains = False
-    for entry in sorted(ps_dir.iterdir()):
-        try:
-            if (entry / "type").read_text(encoding="utf-8").strip() == "Mains":
-                saw_mains = True
-                if (entry / "online").read_text(encoding="utf-8").strip() == "1":
-                    return True
-        except OSError:
-            continue
-    return not saw_mains
-
-
 def sync_nvidia_powerd_service(enable):
-    available = (root_path() / NVIDIA_POWERD_BIN.lstrip("/")).is_file()
-    write_rc_key("nvidia_powerd", "1" if enable else "0")
-    write_rc_key("service_nvidia_powerd", NVIDIA_POWERD_BIN if (enable and available) else None)
+    root = root_path()
+    available = (root / NVIDIA_POWERD_BIN.lstrip("/")).is_file()
+    lsys.write_rc_key("nvidia_powerd", "1" if enable else "0", root=root)
+    lsys.write_rc_key("service_nvidia_powerd", NVIDIA_POWERD_BIN if (enable and available) else None, root=root)
     if os.environ.get("LOCACHY_GPU_POWER_NO_SIGNAL") != "1" and os.geteuid() == 0:
         try:
             os.kill(1, signal.SIGHUP)
         except OSError:
             pass
     return available
-
-
-def dkms_source_dir(prof):
-    return root_path() / "usr/src" / f"{prof['package']}-{prof['version']}"
-
-
-def copy_package(src, dst):
-    if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
-        raise RuntimeError(f"{dst} is not a directory")
-    if dst.is_dir():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True)
-    os.chmod(dst, 0o755)
-    for dirpath, dirnames, filenames in os.walk(src):
-        here = Path(dirpath)
-        into = dst / here.relative_to(src)
-        for name in list(dirnames):
-            if (here / name).is_symlink():
-                print(f"locachy-gpu-power: {here / name}: a symlink, left out", flush=True)
-                dirnames.remove(name)
-                continue
-            (into / name).mkdir()
-            os.chmod(into / name, 0o755)
-        for name in filenames:
-            if not stat.S_ISREG(os.lstat(here / name).st_mode):
-                print(f"locachy-gpu-power: {here / name}: not a regular file, left out", flush=True)
-                continue
-            shutil.copyfile(here / name, into / name, follow_symlinks=False)
-            os.chmod(into / name, 0o644)
-
-
-def ensure_dkms(prof):
-    copy_package(prof["dir"], dkms_source_dir(prof))
-    if dry_run():
-        return
-    pkg = lsys.env_str("LOCACHY_GPU_POWER_PKG", "/usr/local/bin/locachy-pkg")
-    if os.path.exists(pkg):
-        lsys.run_domain_cmd([pkg, "kernel", "headers", "on"])
-        if shutil.which("dkms") is None:
-            lsys.run_domain_cmd([pkg, "install", "dkms"])
-    kver = os.uname().release
-    ref = f"{prof['package']}/{prof['version']}"
-    st = subprocess.run(["dkms", "status", ref, "-k", kver], capture_output=True, text=True)
-    if "installed" not in (st.stdout or ""):
-        lsys.run_cmd(["dkms", "add", ref], check=False)
-        lsys.run_cmd(["dkms", "build", ref, "-k", kver])
-        lsys.run_cmd(["dkms", "install", ref, "-k", kver])
-
-
-def dropin_paths(prof):
-    root = root_path()
-    name = f"50-locachy-{prof['package']}.conf"
-    return root / "etc/modules-load.d" / name, root / "etc/modprobe.d" / name
 
 
 def remove_managed_dropins(keep=()):
@@ -330,15 +239,8 @@ def remove_managed_dropins(keep=()):
                 print(f"locachy-gpu-power: removed {p}", flush=True)
 
 
-def write_dropins(prof, params):
-    ml, mp = dropin_paths(prof)
-    locachy_config.write_dropin(ml, f"{MANAGED_HEADER}\n{prof['module']}\n")
-    locachy_config.write_dropin(mp, f"{MANAGED_HEADER}\noptions {prof['module']} {' '.join(params)}\n")
-    remove_managed_dropins(keep=(ml, mp))
-
-
 def module_loaded(module):
-    return (lsys.env_path("LOCACHY_GPU_POWER_SYS_MODULE", "/sys/module") / norm_module(module)).is_dir()
+    return (lsys.env_path("LOCACHY_GPU_POWER_SYS_MODULE", "/sys/module") / module.replace("-", "_")).is_dir()
 
 
 def switch_out(prev, new_module):
@@ -346,9 +248,9 @@ def switch_out(prev, new_module):
     if not prev or not prev["module"]:
         return ""
     mod, pkg = prev["module"], prev["package"]
-    if (new_module and norm_module(mod) == norm_module(new_module)) or not module_loaded(mod):
+    if (new_module and mod.replace("-", "_") == new_module.replace("-", "_")) or not module_loaded(mod):
         return ""
-    if dry_run() and not os.environ.get("LOCACHY_GPU_POWER_RMMOD"):
+    if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") == "1" and not os.environ.get("LOCACHY_GPU_POWER_RMMOD"):
         print(f"locachy-gpu-power: dry-run: would unload previously applied module {mod} (package {pkg})", flush=True)
         return mod
     rmmod = lsys.env_str("LOCACHY_GPU_POWER_RMMOD", "rmmod")
@@ -371,26 +273,27 @@ def switch_out(prev, new_module):
 def cmd_status(args):
     root = root_path()
     data = {
-        "method": read_rc_layered("gpu_power_method") or "none",
+        "method": lsys.read_rc_layered("gpu_power_method", root=root) or "none",
         "driver": "", "module": "", "modes": [],
-        "mode": read_rc_layered("gpu_power_mode") or "auto",
+        "mode": lsys.read_rc_layered("gpu_power_mode", root=root) or "auto",
         "effective_mode": "", "params": "",
         "module_loaded": False, "modprobe_configured": False,
         "applied_module": "", "applied_package": "", "applied_module_loaded": False,
         "unloaded_module": "", "stale_module": "", "unload_error": "", "error": "",
-        "nvidia_powerd": read_rc_layered("nvidia_powerd") == "1",
+        "nvidia_powerd": lsys.read_rc_layered("nvidia_powerd", root=root) == "1",
         "nvidia_powerd_service": bool(locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None).get("service_nvidia_powerd")),
         "nvidia_powerd_available": (root / NVIDIA_POWERD_BIN.lstrip("/")).is_file(),
     }
     errors = []
     try:
-        prof = load_profile()
+        prof = load_driver(with_modes=True)
         if prof is not None:
             data.update(driver=prof["driver"], module=prof["module"], modes=prof["modes"],
                         module_loaded=module_loaded(prof["module"]),
-                        modprobe_configured=dropin_paths(prof)[1].is_file())
-            data["effective_mode"] = resolve_effective_mode(prof, data["mode"])
-            data["params"] = " ".join(mode_params(prof, data["effective_mode"]))
+                        modprobe_configured=(root / "etc/modprobe.d" / f"50-locachy-{prof['package']}.conf").is_file())
+            eff = resolve_effective_mode(prof, data["mode"])
+            data.update(effective_mode=eff,
+                        params=next(m["params"] for m in prof["modes"] if m["name"] == eff))
     except (OSError, RuntimeError) as exc:
         errors.append(str(exc))
     try:
@@ -398,7 +301,7 @@ def cmd_status(args):
         if prev is not None:
             loaded = bool(prev["module"]) and module_loaded(prev["module"])
             stale = (prev["module"] if prev["module"]
-                     and (not data["module"] or norm_module(prev["module"]) != norm_module(data["module"]))
+                     and (not data["module"] or prev["module"].replace("-", "_") != data["module"].replace("-", "_"))
                      and (loaded or prev["unload_error"]) else "")
             data.update(
                 applied_module=prev["module"], applied_package=prev["package"],
@@ -437,31 +340,68 @@ def cmd_status(args):
 def cmd_apply(args):
     if args.mode is not None and args.mode != "auto" and not MODE_RE.fullmatch(args.mode):
         raise RuntimeError(f"{args.mode!r} is not a mode name")
-    prof = load_profile()
+    root = root_path()
+    prof = load_driver(with_modes=True)
     prev = read_applied_state()
-    want_powerd = read_rc_layered("nvidia_powerd") == "1"
+    want_powerd = lsys.read_rc_layered("nvidia_powerd", root=root) == "1"
     if prof is None:
         if args.mode is not None:
             raise RuntimeError("this machine has no GPU power control (its machine profile has no gpu_power_method)")
         unloaded = switch_out(prev, "")
         remove_managed_dropins()
         sync_nvidia_powerd_service(want_powerd)
-        if unloaded:
+        if unloaded or prev is not None:
             write_applied_state("", "", unloaded_module=unloaded)
-        elif prev is not None:
-            remove_applied_state()
         print(f"locachy-gpu-power: no machine gpu_power_method (nvidia_powerd={'on' if want_powerd else 'off'})", flush=True)
         return 0
 
-    mode = args.mode or (read_rc_layered("gpu_power_mode") or "auto")
+    mode = args.mode or (lsys.read_rc_layered("gpu_power_mode", root=root) or "auto")
     eff = resolve_effective_mode(prof, mode)
-    params = mode_params(prof, eff)
+    params = next(m["params"] for m in prof["modes"] if m["name"] == eff).split()
     if args.mode:
-        write_rc_key("gpu_power_mode", mode)
+        lsys.write_rc_key("gpu_power_mode", mode, root=root)
     unloaded = switch_out(prev, prof["module"])
-    ensure_dkms(prof)
-    write_dropins(prof, params)
-    if not dry_run():
+    src, dst = prof["dir"], root / "usr/src" / f"{prof['package']}-{prof['version']}"
+    if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+        raise RuntimeError(f"{dst} is not a directory")
+    if dst.is_dir():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+    os.chmod(dst, 0o755)
+    for dirpath, dirnames, filenames in os.walk(src):
+        here = Path(dirpath)
+        into = dst / here.relative_to(src)
+        for name in list(dirnames):
+            if (here / name).is_symlink():
+                print(f"locachy-gpu-power: {here / name}: a symlink, left out", flush=True)
+                dirnames.remove(name)
+                continue
+            (into / name).mkdir()
+            os.chmod(into / name, 0o755)
+        for name in filenames:
+            if not stat.S_ISREG(os.lstat(here / name).st_mode):
+                print(f"locachy-gpu-power: {here / name}: not a regular file, left out", flush=True)
+                continue
+            shutil.copyfile(here / name, into / name, follow_symlinks=False)
+            os.chmod(into / name, 0o644)
+    if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") != "1":
+        pkg = lsys.env_str("LOCACHY_GPU_POWER_PKG", "/usr/local/bin/locachy-pkg")
+        if os.path.exists(pkg):
+            lsys.run_domain_cmd([pkg, "kernel", "headers", "on"])
+            if shutil.which("dkms") is None:
+                lsys.run_domain_cmd([pkg, "install", "dkms"])
+        kver, ref = os.uname().release, f"{prof['package']}/{prof['version']}"
+        st = subprocess.run(["dkms", "status", ref, "-k", kver], capture_output=True, text=True)
+        if "installed" not in (st.stdout or ""):
+            lsys.run_cmd(["dkms", "add", ref], check=False)
+            lsys.run_cmd(["dkms", "build", ref, "-k", kver])
+            lsys.run_cmd(["dkms", "install", ref, "-k", kver])
+    name = f"50-locachy-{prof['package']}.conf"
+    ml, mp = root / "etc/modules-load.d" / name, root / "etc/modprobe.d" / name
+    locachy_config.write_dropin(ml, f"{MANAGED_HEADER}\n{prof['module']}\n")
+    locachy_config.write_dropin(mp, f"{MANAGED_HEADER}\noptions {prof['module']} {' '.join(params)}\n")
+    remove_managed_dropins(keep=(ml, mp))
+    if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") != "1":
         if module_loaded(prof["module"]):
             lsys.run_cmd(["modprobe", "-r", prof["module"]])
         lsys.run_cmd(["modprobe", prof["module"], *params])
@@ -482,9 +422,10 @@ def cmd_nvidia_powerd(args):
 
 
 def cmd_remove(_args):
+    root = root_path()
     remove_managed_dropins()
-    write_rc_key("service_nvidia_powerd", None)
-    write_rc_key("nvidia_powerd", "0")
+    lsys.write_rc_key("service_nvidia_powerd", None, root=root)
+    lsys.write_rc_key("nvidia_powerd", "0", root=root)
     errors = []
     try:
         prev = read_applied_state()
@@ -497,10 +438,7 @@ def cmd_remove(_args):
         except RuntimeError as exc:
             errors.append(str(exc))
         else:
-            if unloaded:
-                write_applied_state("", "", unloaded_module=unloaded)
-            else:
-                remove_applied_state()
+            write_applied_state("", "", unloaded_module=unloaded)
     try:
         prof = load_driver()
     except RuntimeError as exc:
@@ -509,7 +447,7 @@ def cmd_remove(_args):
         prof = None
     if prof is not None:
         ref = f"{prof['package']}/{prof['version']}"
-        if not dry_run():
+        if os.environ.get("LOCACHY_GPU_POWER_DRY_RUN") != "1":
             if module_loaded(prof["module"]):
                 lsys.run_cmd(["modprobe", "-r", prof["module"]])
             if shutil.which("dkms"):
@@ -518,7 +456,7 @@ def cmd_remove(_args):
                     raise RuntimeError(f"dkms status failed: {(st.stderr or '').strip() or st.returncode}")
                 if (st.stdout or "").strip():
                     lsys.run_cmd(["dkms", "remove", ref, "--all"])
-        src = dkms_source_dir(prof)
+        src = root / "usr/src" / f"{prof['package']}-{prof['version']}"
         if src.is_dir() and not src.is_symlink():
             shutil.rmtree(src)
     if errors:

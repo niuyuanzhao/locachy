@@ -337,7 +337,7 @@ SERIAL='SIGTERM to process IDs read back from fixture cgroup.procs files (a reus
 # The input method's keys per mode (English, Chinese, direct, a window) with a double of Rime's session.
 build ime-keys -DCONFIG_IME -I"$src/tools/rime-double" "$src/tools/test-ime-keys.c"
 run ime-keys "$out/ime-keys"
-for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits; do
+for test in key-actions keys-name keyboard-devices term-clipboard screen-mirror modules-event monitor-modes lock-layout panel-hits bar-tablet tablet-input-match osk; do
     build "$test" "$src/tools/test-$test.c"
     run "$test" "$out/$test"
 done
@@ -452,6 +452,8 @@ mapfile -t bar_libs < <(pkg --libs gio-2.0 xkbcommon wayland-client wayland-curs
 build bar-keyboard -DRC_CONF="\"$out/bar-keyboard-rc.conf\"" -DWIDTH_CONFIG_FIXTURE -DCONFIG_GIO "${gio_cflags[@]}" \
     "$src/base/rc.c" "$src/tools/test-bar-keyboard.c" "${bar_libs[@]}"
 run bar-keyboard "$out/bar-keyboard"
+build bar-osk -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-bar-osk.c" "${bar_libs[@]}"
+run bar-osk "$out/bar-osk"
 check bar-corner bash "$src/tools/test-bar-corner.sh" "$out/bar-corner"
 build host-notify -DCONFIG_GIO "${gio_cflags[@]}" "$src/tools/test-host-notify.c" "${bar_libs[@]}"
 run host-notify timeout 30 dbus-run-session -- "$out/host-notify"
@@ -474,6 +476,13 @@ for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link
 done
 check timezone bash "$src/tools/test-timezone-client.sh" "$out/timezone"
 check monitor-profiles bash "$src/tools/test-monitor-profiles.sh" "$out/monitor-profiles"
+build orientation -DRC_CONF="\"$out/orientation-fixtures/etc/rc.conf\"" "$src/base/rc.c" "$src/tools/test-orientation.c"
+run orientation "$out/orientation" "$out/orientation-fixtures"
+build tablet-state -DRC_CONF="\"$out/tablet-state-fixtures/rc.conf\"" "$src/base/rc.c" "$src/tools/test-tablet-state.c"
+run tablet-state "$out/tablet-state" "$out/tablet-state-fixtures"
+# The screens' arrangement end to end: settings' saved file -> labwc-control -> a private headless
+# labwc's actual output state (places, scales, turns), in private mount and PID namespaces.
+check screens env LOCACHY_SCREENS_TEST_OUT="$out/screens" bash "$src/tools/test-screens.sh"
 check files sh "$src/tools/test-files.sh" "$out/files"
 check fonts sh "$src/tools/test-fonts.sh" "$out/fonts" # fontconfig's fonts in fixture configurations
 check app-init sh "$src/tools/test-app-init.sh" "$out/app-init"

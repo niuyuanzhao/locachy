@@ -53,6 +53,10 @@ static struct drm_clip_rect clips[2];
 static int single_output, external_only, disconnected, master_busy;
 static int bandwidth_limit, mode_attempts, attempted_refresh[16], request_refresh, lower_resolution, active_refresh;
 static int cursor_calls, no_cursor_plane, cursor_last_x, cursor_last_y;
+static int cursor_last_hot_x, cursor_last_hot_y;
+static uint32_t cursor_last_handle;
+static int internal_conf_transform = -1, external_conf_transform = -1;
+static int internal_panel_orient = -1, external_panel_orient = -1; /* -1: no prop; else 0..3 */
 /* A real 2x2 PSF2 file stands in for Terminus; Terminus itself is "missing". */
 static char test_font[] = "/tmp/test-screen-font-XXXXXX";
 static int font_fd = -1, scale_lines, extended_conf, positioned;
@@ -92,8 +96,9 @@ int test_monitor_internal(const char *name)
 int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
+    int internal = strcmp(name, "eDP-1") == 0;
+    out->transform = internal ? internal_conf_transform : external_conf_transform;
     if (extended_conf) {
-        int internal = strcmp(name, "eDP-1") == 0;
         out->scale = internal ? internal_scale : external_scale;
         snprintf(out->place, sizeof out->place, "%s", internal ? "origin" : "right");
         if (positioned) {
@@ -103,12 +108,12 @@ int test_monitor_conf(const char *name, struct monitor_conf *out)
         }
         return 1;
     }
-    if (request_refresh && strcmp(name, "eDP-1") == 0) {
+    if (request_refresh && internal) {
         out->width = 8; out->height = 6; out->refresh_mhz = request_refresh;
         return 1;
     }
-    out->scale = scale_lines && strcmp(name, "eDP-1") == 0 ? 1.5 : 0;
-    return out->scale > 0;
+    out->scale = scale_lines && internal ? 1.5 : 0;
+    return out->scale > 0 || out->transform >= 0;
 }
 
 void say(const char *fmt, ...)
@@ -258,6 +263,34 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         cursor_calls++;
         if (no_cursor_plane) { errno = ENXIO; return -1; }
         if (c->flags & DRM_MODE_CURSOR_MOVE) { cursor_last_x = c->x; cursor_last_y = c->y; }
+        if (c->flags & DRM_MODE_CURSOR_BO) {
+            cursor_last_handle = c->handle;
+            cursor_last_hot_x = c->hot_x;
+            cursor_last_hot_y = c->hot_y;
+        }
+    } else if (request == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
+        struct drm_mode_obj_get_properties *l = arg;
+        int pv = l->obj_id == 102 ? internal_panel_orient : external_panel_orient;
+        uint32_t n = pv >= 0 ? 1u : 0u;
+        if (n && l->count_props >= 1) {
+            ((uint32_t *)(uintptr_t)l->props_ptr)[0] = 77;
+            ((uint64_t *)(uintptr_t)l->prop_values_ptr)[0] = (uint64_t)pv;
+        }
+        l->count_props = n;
+    } else if (request == DRM_IOCTL_MODE_GETPROPERTY) {
+        struct drm_mode_get_property *p = arg;
+        assert(p->prop_id == 77);
+        snprintf(p->name, sizeof p->name, "%s", "panel orientation");
+        static const char *const names[4] = { "Normal", "Left Side Up", "Upside Down", "Right Side Up" };
+        if (p->count_enum_blobs >= 4 && p->enum_blob_ptr) {
+            struct drm_mode_property_enum *es = (struct drm_mode_property_enum *)(uintptr_t)p->enum_blob_ptr;
+            for (int i = 0; i < 4; i++) {
+                es[i].value = (uint64_t)i;
+                snprintf(es[i].name, sizeof es[i].name, "%s", names[i]);
+            }
+        }
+        p->count_enum_blobs = 4;
+        p->count_values = 0;
     } else {
         assert(request == DRM_IOCTL_MODE_REVOKE_LEASE);
     }
@@ -306,7 +339,7 @@ static void test_copy(void)
                     for (unsigned i = 0; i < 120; i++) dst[i] = UINT32_MAX;
                     struct drm_clip_rect damage = { 0, 0, 1, 1 };
                     struct drm_clip_rect c = copy_picture((uint8_t *)(dst + 1), (dw + 2) * 4,
-                        dw, dh, src, sw, sh, damage);
+                        dw, dh, src, sw, sh, damage, 0);
                     struct drm_clip_rect fit = fit_rect(sw, sh, dw, dh);
                     assert(fit.x1 < fit.x2 && fit.x2 <= dw && fit.y1 < fit.y2 && fit.y2 <= dh);
                     uint32_t fw = fit.x2 - fit.x1, fh = fit.y2 - fit.y1;
@@ -338,7 +371,7 @@ static void test_copy(void)
                     for (unsigned i = 0; i < 120; i++) dst[i] = UINT32_MAX;
                     struct drm_clip_rect full_damage = { 0, 0, (unsigned short)sw, (unsigned short)sh };
                     struct drm_clip_rect cf = copy_picture((uint8_t *)(dst + 1), (dw + 2) * 4,
-                        dw, dh, src, sw, sh, full_damage);
+                        dw, dh, src, sw, sh, full_damage, 0);
                     assert(cf.x1 == 0 && cf.y1 == 0 && cf.x2 == dw && cf.y2 == dh);
                     for (uint32_t y = 0; y < dh; y++) {
                         for (uint32_t x = 0; x < dw; x++) {
@@ -362,12 +395,209 @@ static void test_copy(void)
     /* A non-origin dirty rectangle must not overwrite other same-size pixels. */
     memset(dst, 0, sizeof dst);
     struct drm_clip_rect d = { 1, 1, 3, 3 };
-    copy_picture((uint8_t *)dst, 24, 4, 4, src, 4, 4, d);
+    copy_picture((uint8_t *)dst, 24, 4, 4, src, 4, 4, d, 0);
     for (uint32_t y = 0; y < 4; y++) {
         for (uint32_t x = 0; x < 6; x++) {
             assert(dst[y * 6 + x] == (x >= 1 && x < 3 && y >= 1 && y < 3 ? src[y * 4 + x] : 0));
         }
     }
+}
+
+/* Pixel-exact scanout rotation for transforms 0..3 against monitor_transform_point,
+ * including 1:1 tiled (>32 px) copies, partial damage clipping, letterboxing,
+ * logical size swap, panel orientation fallback/override, and HW/SW cursors. */
+static void test_rotation(void)
+{
+    /* 1. 1:1 rotated copies across transforms 0..3, exceeding the 32x32 tile size. */
+    const uint32_t dw = 37, dh = 41;
+    uint32_t *src = malloc((size_t)dw * dh * sizeof *src);
+    uint32_t pitch = (dw + 3) * 4;
+    uint32_t *dst = malloc((size_t)(dw + 3) * dh * sizeof *dst);
+    assert(src && dst);
+    for (int t = 0; t < 4; t++) {
+        uint32_t sw = (t & 1) ? dh : dw;
+        uint32_t sh = (t & 1) ? dw : dh;
+        for (uint32_t y = 0; y < sh; y++)
+            for (uint32_t x = 0; x < sw; x++)
+                src[y * sw + x] = 0x00100000u | (y << 8) | x;
+        memset(dst, 0xEE, (size_t)(dw + 3) * dh * sizeof *dst);
+        struct drm_clip_rect full = { 0, 0, (unsigned short)sw, (unsigned short)sh };
+        struct drm_clip_rect nc = copy_picture((uint8_t *)dst, pitch, dw, dh, src, sw, sh, full, t);
+        assert(nc.x1 == 0 && nc.y1 == 0 && nc.x2 == dw && nc.y2 == dh);
+        for (uint32_t ny = 0; ny < dh; ny++) {
+            for (uint32_t nx = 0; nx < dw; nx++) {
+                double u = (nx + 0.5) / (double)dw, v = (ny + 0.5) / (double)dh;
+                monitor_transform_point(t, &u, &v);
+                uint32_t sx = (uint32_t)(u * (double)sw);
+                uint32_t sy = (uint32_t)(v * (double)sh);
+                assert(dst[ny * (dw + 3) + nx] == src[sy * sw + sx]);
+            }
+            for (uint32_t pad = dw; pad < dw + 3; pad++) assert(dst[ny * (dw + 3) + pad] == 0xEEEEEEEEu);
+        }
+        /* Sanity: transform 3 (270) puts picture top-left (0, 0) at native top-right (dw - 1, 0),
+         * so the picture's top edge lies along the panel's native right edge (nx = dw - 1). */
+        if (t == 3) {
+            for (uint32_t x = 0; x < sw; x++) assert(dst[x * (dw + 3) + (dw - 1)] == src[x]);
+        }
+        /* Partial damage clip must only update its transformed native rectangle. */
+        memset(dst, 0x55, (size_t)(dw + 3) * dh * sizeof *dst);
+        struct drm_clip_rect part = { 5, 7, 17, 23 };
+        struct drm_clip_rect np = copy_picture((uint8_t *)dst, pitch, dw, dh, src, sw, sh, part, t);
+        for (uint32_t ny = 0; ny < dh; ny++) {
+            for (uint32_t nx = 0; nx < dw; nx++) {
+                double u = (nx + 0.5) / (double)dw, v = (ny + 0.5) / (double)dh;
+                monitor_transform_point(t, &u, &v);
+                uint32_t sx = (uint32_t)(u * (double)sw);
+                uint32_t sy = (uint32_t)(v * (double)sh);
+                int inside = sx >= part.x1 && sx < part.x2 && sy >= part.y1 && sy < part.y2;
+                int in_np = nx >= np.x1 && nx < np.x2 && ny >= np.y1 && ny < np.y2;
+                assert(inside == in_np);
+                assert(dst[ny * (dw + 3) + nx] == (inside ? src[sy * sw + sx] : 0x55555555u));
+            }
+        }
+    }
+    /* 2. Letterboxed mirrored copy on a turned output: 8x6 picture into a native 10x12 panel turned 270
+     * (picture-orientation 12x10, fit 12x9 at ty=0..9, black letterbox at ty=9 -> nx=0). */
+    uint32_t lsrc[8 * 6], ldst[10 * 12];
+    for (uint32_t y = 0; y < 6; y++)
+        for (uint32_t x = 0; x < 8; x++)
+            lsrc[y * 8 + x] = 0x00200000u | (y << 8) | x;
+    memset(ldst, 0xCC, sizeof ldst);
+    struct drm_clip_rect lfit = fit_rect(8, 6, 12, 10);
+    struct drm_clip_rect lnc = copy_picture((uint8_t *)ldst, 10 * 4, 10, 12, lsrc, 8, 6,
+                                            (struct drm_clip_rect){ 0, 0, 8, 6 }, 3);
+    assert(lnc.x1 == 0 && lnc.y1 == 0 && lnc.x2 == 10 && lnc.y2 == 12);
+    for (uint32_t ny = 0; ny < 12; ny++) {
+        for (uint32_t nx = 0; nx < 10; nx++) {
+            double u = (nx + 0.5) / 10.0, v = (ny + 0.5) / 12.0;
+            monitor_transform_point(3, &u, &v);
+            uint32_t tx = (uint32_t)(u * 12.0), ty = (uint32_t)(v * 10.0);
+            uint32_t want = 0;
+            if (tx >= lfit.x1 && tx < lfit.x2 && ty >= lfit.y1 && ty < lfit.y2) {
+                uint32_t sx = (tx - lfit.x1) * 8 / (lfit.x2 - lfit.x1);
+                uint32_t sy = (ty - lfit.y1) * 6 / (lfit.y2 - lfit.y1);
+                want = lsrc[sy * 8 + sx];
+            }
+            assert(ldst[ny * 10 + nx] == want);
+        }
+    }
+    free(src);
+    free(dst);
+    puts("PASS rotated scanout matches monitor_transform_point for transforms 0..3 (1:1 tiled, clipped, letterboxed)");
+
+    /* 3. Lifecycle: panel orientation default (eDP-1 8x6 turned 270 -> canvas 6x8),
+     * logical size swap in screen_places and extended screen_output_get, and HW/SW cursors. */
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX");
+    write_test_font();
+    internal_panel_orient = 3; /* Right Side Up -> transform 3 (270) */
+    external_panel_orient = 1; /* Left Side Up -> transform 1 (90) */
+    internal_conf_transform = -1;
+    external_conf_transform = -1;
+    single_output = 0;
+    assert(screen_take(8) && noutputs == 2);
+    assert(outputs[0].transform == 3 && outputs[1].transform == 1);
+    assert(width == 6 && height == 8); /* eDP-1 native 8x6 turned 270 -> 6x8 picture */
+    struct screen_output out0;
+    assert(screen_output_get(0, &out0) == 0 && out0.transform == 3 && out0.width == 6 && out0.height == 8);
+    struct screen_output places[4];
+    assert(screen_places(places, 4) == 2);
+    assert(places[0].width == 6 && places[0].height == 8 && places[0].transform == 3);
+    assert(places[1].x == 6 && places[1].width == 10 && places[1].height == 12 && places[1].transform == 1);
+
+    /* Hardware cursor on a turned output: BO pixels, hotspot, and move position turn to match. */
+    screen_cursor_move(1, 2);
+    screen_cursor_visible(1);
+    assert(!outputs[0].soft_cursor && !outputs[1].soft_cursor);
+    assert(cursor_bo[3].handle != 0 && cursor_bo[1].handle != 0);
+    /* Verify rotated BO pixels for transform 3 against cursor_image. */
+    int cw3, ch3, hx3, hy3;
+    cursor_turned_geom(3, &cw3, &ch3, &hx3, &hy3);
+    assert(cw3 == cursor_h && ch3 == cursor_w);
+    const uint32_t *bo3 = (const uint32_t *)cursor_bo[3].map;
+    for (int ny = 0; ny < ch3; ny++) {
+        for (int nx = 0; nx < cw3; nx++) {
+            double u = (nx + 0.5) / (double)cw3, v = (ny + 0.5) / (double)ch3;
+            monitor_transform_point(3, &u, &v);
+            int sx = (int)(u * (double)cursor_w), sy = (int)(v * (double)cursor_h);
+            assert(bo3[ny * (int)cursor_bo_side[3] + nx] == cursor_image[sy * cursor_w + sx]);
+        }
+    }
+    /* Move single rotated output and check DRM_IOCTL_MODE_CURSOR2 coordinates. */
+    screen_cursor_visible(0);
+    screen_release();
+    single_output = 1;
+    assert(screen_take(8) && noutputs == 1 && outputs[0].transform == 3 && width == 6 && height == 8);
+    screen_cursor_move(1, 2); /* picture (1,2) in 6x8 -> native (8-1-2, 1) = (5, 1) */
+    screen_cursor_visible(1);
+    assert(cursor_last_handle == cursor_bo[3].handle);
+    assert(cursor_last_hot_x == hx3 && cursor_last_hot_y == hy3);
+    assert(cursor_last_x == 5 - hx3 && cursor_last_y == 1 - hy3);
+    screen_cursor_visible(0);
+
+    /* Software cursor on a turned output: placed around native (5, 1) and cleanly erased. */
+    no_cursor_plane = 1;
+    screen_fill_px(0, 0, 6, 8, 0x001020u);
+    screen_flush();
+    screen_cursor_move(1, 2);
+    screen_cursor_visible(1);
+    assert(outputs[0].soft_cursor);
+    /* Hotspot of arrow is (0, 0) -> turned (3) hotspot is (cursor_h - 1, 0), so
+     * native hotspot pixel (5, 1) has the opaque black tip (0x000000). */
+    assert(*(uint32_t *)(outputs[0].map + 1 * outputs[0].pitch + 5 * 4) == 0x000000u);
+    screen_cursor_visible(0);
+    assert(*(uint32_t *)(outputs[0].map + 1 * outputs[0].pitch + 5 * 4) == 0x001020u);
+    no_cursor_plane = 0;
+
+    /* monitors.conf override takes precedence over kernel panel orientation. */
+    internal_conf_transform = 2;
+    assert(screen_rescale() == 1 && outputs[0].transform == 2 && width == 8 && height == 6);
+    assert(screen_output_get(0, &out0) == 0 && out0.transform == 2 && out0.width == 8 && out0.height == 6);
+    /* Turned in place (180 -> 0, the picture's size unchanged): every pixel goes
+     * out again; none is skipped as already shown. Picture (0, 0) is native (7, 5)
+     * at 180 and native (0, 0) at 0. */
+    screen_fill_px(0, 0, 8, 6, 0x00a000u);
+    screen_fill_px(0, 0, 1, 1, 0x0000b0u);
+    screen_flush();
+    assert(*(uint32_t *)(outputs[0].map + 5 * outputs[0].pitch + 7 * 4) == 0x0000b0u);
+    internal_conf_transform = 0;
+    assert(screen_rescale() == 1 && outputs[0].transform == 0 && width == 8 && height == 6);
+    screen_flush();
+    assert(*(uint32_t *)outputs[0].map == 0x0000b0u);
+    assert(*(uint32_t *)(outputs[0].map + 5 * outputs[0].pitch + 7 * 4) == 0x00a000u);
+
+    /* Extended mode with rotated outputs swaps logical and surface sizes. */
+    screen_release();
+    single_output = 0;
+    extended_conf = 1;
+    internal_scale = 1.0;
+    external_scale = 2.0;
+    internal_conf_transform = 3; /* eDP-1 8x6 @1 -> 6x8 */
+    external_conf_transform = 1; /* HDMI-A-0 12x10 @2 -> 5x6 logical, 10x12 surface */
+    assert(screen_extended(1) == 1 && screen_take(8) && screen_output_count() == 2);
+    struct screen_output einfo[2];
+    assert(screen_output_get(0, &einfo[0]) == 0 && screen_output_get(1, &einfo[1]) == 0);
+    assert(einfo[0].transform == 3 && einfo[0].width == 6 && einfo[0].height == 8 &&
+           einfo[0].pixel_width == 6 && einfo[0].pixel_height == 8);
+    assert(einfo[1].transform == 1 && einfo[1].x == 6 && einfo[1].width == 5 && einfo[1].height == 6 &&
+           einfo[1].pixel_width == 10 && einfo[1].pixel_height == 12);
+    screen_release();
+    assert(screen_extended(0) == 1);
+    while (surfaces) {
+        struct output_surface *next = surfaces->next;
+        free(surfaces->pixels); free(surfaces->presented); free(surfaces->psf.data); free(surfaces);
+        surfaces = next;
+    }
+    extended_conf = 0;
+    internal_panel_orient = external_panel_orient = -1;
+    internal_conf_transform = external_conf_transform = -1;
+    free(shadow);
+    shadow = NULL;
+    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
+    mirrored.presented = NULL;
+    unlink(test_font);
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-screen-font-XXXXXX"); /* mkstemp's template again */
+    puts("PASS rotation lifecycle: panel orientation default, monitors.conf override, logical swap, HW/SW cursors, "
+         "a turn in place repaints every pixel");
 }
 
 static int maximum(const struct output *list, int index, uint32_t used)
@@ -438,7 +668,7 @@ static void combining_mark_cells(void)
 static void test_lifecycle(void)
 {
     write_test_font();
-    assert(prepare(7) == NULL && glyph_w == 2 && glyph_h == 2 && scale == 1.0);
+    assert(prepare_outputs(7, PROBE_FORCE) == NULL && glyph_w == 2 && glyph_h == 2 && scale == 1.0);
     assert(bar_h == 3 && top == 1 && cols == 4); /* one and a half rows of the 2x2 font */
     assert(noutputs == 2 && outputs[0].conn_id == 102 && outputs[0].crtc_id == 201);
     assert(outputs[1].conn_id == 101 && outputs[1].crtc_id == 202);
@@ -933,6 +1163,7 @@ int main(void)
     drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
     mirrored.presented = NULL;
     puts("PASS master reclaimed with stale scanout returns rescan, distinct from master acquisition failure");
+    test_rotation(); /* last: it leaves the fixture's counters as its own takes do */
     puts("screen mirror: copy/fit, maximum CRTC matching, lease fallback and cleanup passed");
     return 0;
 }

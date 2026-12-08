@@ -73,26 +73,21 @@ _SHARED = None
 _ = gettext.gettext
 
 
-def _sibling(name):
-    """A data file beside this module (source tree) or in LOCachy's library."""
-    for directory in (HERE, LIB_DIR):
-        candidate = directory / name
-        if candidate.is_file():
-            return candidate
-    raise RuntimeError(f"{name} is not installed")
-
-
 def shared(name):
     """A network-layer number of locachy_rc.sh (LOCACHY_*), the one place the
     shell scripts and this helper take them from: mihomo's table, rules and
     interface, Tor's ports."""
     global _SHARED
     if _SHARED is None:
-        _SHARED = locachy_config.read_rc(_sibling("locachy_rc.sh"))
+        src = next((d / "locachy_rc.sh" for d in (HERE, LIB_DIR) if (d / "locachy_rc.sh").is_file()), None)
+        if src is None:
+            raise RuntimeError("locachy_rc.sh is not installed")
+        _SHARED = locachy_config.read_rc(src)
     try:
         return _SHARED[name]
     except KeyError:
         raise RuntimeError(f"locachy_rc.sh has no {name}") from None
+
 
 def drain_fd(fd, bufsize=65536):
     """Read a non-blocking wakeup pipe or inotify descriptor until it is empty.
@@ -118,13 +113,9 @@ class Unprotected(Exception):
     """Not even the block could be loaded."""
 
 
-def run(argv, text=None):
-    return subprocess.run([str(a) for a in argv], input=text, text=True, capture_output=True,
-                          timeout=30, check=True)
-
-
 def in_ns(*argv, text=None):
-    return run(locachy_sys.netns_argv(argv, NS, required=True), text)
+    return subprocess.run(locachy_sys.netns_argv(argv, NS, required=True),
+                          input=text, text=True, capture_output=True, timeout=30, check=True)
 
 
 def https_argv(url, *, curl="curl", max_bytes=None, max_time=None, max_redirs=0,
@@ -289,20 +280,9 @@ def configured():
     """The policy rc.conf has, as the daemons read it (tor-client, clash-client,
     locachy_rc.sh): a layer is on when its service line has a command."""
     values = locachy_config.read_rc(RC)
-    tor = "off"
-    if values.get("service_tor", ""):
-        tor = values.get("tor_front") if values.get("tor_front") in FRONTS else "none"
-    clash = "off"
-    if values.get("service_clash", ""):
-        clash = "proxy" if values.get("clash_mode") == "proxy" else "tun"
+    tor = (values.get("tor_front") if values.get("tor_front") in FRONTS else "none") if values.get("service_tor") else "off"
+    clash = ("proxy" if values.get("clash_mode") == "proxy" else "tun") if values.get("service_clash") else "off"
     return {"tor": tor, "clash": clash}
-
-
-def installed(variable, default):
-    """Is the program there that settings checks before it offers its layer:
-    the same path, and the override the daemons take (clash-client's
-    LOCACHY_MIHOMO, tor-client's LOCACHY_TOR and LOCACHY_LYREBIRD)."""
-    return os.access(os.environ.get(variable, default), os.X_OK)
 
 
 def refused(target):
@@ -311,40 +291,18 @@ def refused(target):
         return "Tor needs a way out: mihomo or bridges"
     if target["tor"] == "mihomo" and target["clash"] == "off":
         return "Clash is Tor's front: put Tor through bridges or off first, or both off together"
-    # A layer that is on needs its program: settings offers a layer only then
-    # (settings.c: clash_installed, tor_installed, and lyrebird_installed for
-    # the bridges front). Off needs nothing.
-    if target["clash"] != "off" and not installed("LOCACHY_MIHOMO", "/usr/bin/mihomo"):
-        return "Clash is on, but mihomo is not installed: install it in settings first"
-    if target["tor"] != "off" and not installed("LOCACHY_TOR", "/usr/bin/tor"):
-        return "Tor is on, but tor is not installed: install it in settings first"
-    if target["tor"] == "bridges" and not installed("LOCACHY_LYREBIRD", "/usr/bin/lyrebird"):
-        return "the bridges need lyrebird, which is not installed: install it in settings first"
+    # A layer that is on needs its program (settings.c: clash/tor/lyrebird). Off needs nothing.
+    for needed, var, default, msg in (
+        (target["clash"] != "off", "LOCACHY_MIHOMO", "/usr/bin/mihomo",
+         "Clash is on, but mihomo is not installed: install it in settings first"),
+        (target["tor"] != "off", "LOCACHY_TOR", "/usr/bin/tor",
+         "Tor is on, but tor is not installed: install it in settings first"),
+        (target["tor"] == "bridges", "LOCACHY_LYREBIRD", "/usr/bin/lyrebird",
+         "the bridges need lyrebird, which is not installed: install it in settings first"),
+    ):
+        if needed and not os.access(os.environ.get(var, default), os.X_OK):
+            return msg
     return None
-
-
-def rc_changes(target):
-    changes = {}
-    if target["tor"] == "off":
-        changes["service_tor"] = None
-    else:
-        changes.update(service_tor=TOR_SERVICE, tor_front=target["tor"])
-    if target["clash"] == "off":
-        changes["service_clash"] = None
-    else:
-        changes.update(service_clash=CLASH_SERVICE, clash_mode=target["clash"])
-    return changes
-
-
-def locked():
-    return locachy_config.file_lock(STATE / "policy.lock")
-
-
-def boot_id():
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
-        return ""
 
 
 def load_state():
@@ -363,17 +321,12 @@ def save_state(state):
     locachy_config.transaction(STATE / "status.json", lambda _original: payload)
 
 
-def have_ns():
-    return Path("/run/netns", NS).exists()
+# Declaring a table first makes the delete valid whether or not it is there, inside the same batch.
+_DROP_TRANSITION = f"table inet {TRANSITION}\ndelete table inet {TRANSITION}\n"
+_DROP_TOR = "table inet locachy-tor\ndelete table inet locachy-tor\n"
+_DROP_CLASH = "table inet locachy-clash\ndelete table inet locachy-clash\n"
 
-
-def drop_table(name):
-    # Declaring it first makes the delete valid whether or not it is there,
-    # inside the same batch.
-    return f"table inet {name}\ndelete table inet {name}\n"
-
-
-GUARD = drop_table(TRANSITION) + f"""table inet {TRANSITION} {{
+GUARD = _DROP_TRANSITION + f"""table inet {TRANSITION} {{
     chain output {{
         type filter hook output priority -250; policy drop;
         oif lo accept
@@ -387,22 +340,6 @@ GUARD = drop_table(TRANSITION) + f"""table inet {TRANSITION} {{
 """
 
 
-def target_rules(target):
-    """One batch: both layers' tables as the target has them."""
-    if target["tor"] != "off":
-        env = dict(os.environ, LOCACHY_TOR_NETNS=NS)
-        tor = subprocess.run(["bash", TOR_ENFORCE, "rules", target["tor"]], env=env, text=True,
-                             capture_output=True, timeout=30, check=True).stdout
-        return tor + drop_table("locachy-clash")
-    if target["clash"] == "tun":
-        return drop_table("locachy-tor") + run(["bash", CLASH_CLIENT, "--rules"]).stdout
-    return drop_table("locachy-tor") + drop_table("locachy-clash")
-
-
-def detail(error):
-    return (getattr(error, "stderr", "") or str(error)).strip().replace("\n", " ")[:400]
-
-
 def transition(target, commit):
     """Enforce target (and commit it to rc.conf). Holds policy.lock."""
     state = load_state()
@@ -414,7 +351,7 @@ def transition(target, commit):
     save_state(state)
     step = "the transition block"
     try:
-        if have_ns():
+        if Path("/run/netns", NS).exists():
             in_ns("nft", "-f", "-", text=GUARD)
             state["guard"] = True
         if pending != target:
@@ -422,16 +359,30 @@ def transition(target, commit):
             # than fall back to the older choice silently.
             raise Failed(f"the request {json.dumps(pending, sort_keys=True)} failed and is not applied: "
                          "set it again, or choose another")
-        if have_ns():
+        if Path("/run/netns", NS).exists():
             step = "the layers' rules"
-            in_ns("nft", "-f", "-", text=target_rules(target))
+            if target["tor"] != "off":
+                rules = subprocess.run(["bash", TOR_ENFORCE, "rules", target["tor"]],
+                                       env=dict(os.environ, LOCACHY_TOR_NETNS=NS),
+                                       text=True, capture_output=True, timeout=30, check=True).stdout + _DROP_CLASH
+            elif target["clash"] == "tun":
+                rules = _DROP_TOR + subprocess.run(["bash", CLASH_CLIENT, "--rules"],
+                                                   text=True, capture_output=True, timeout=30, check=True).stdout
+            else:
+                rules = _DROP_TOR + _DROP_CLASH
+            in_ns("nft", "-f", "-", text=rules)
         if commit:
             step = str(RC)
-            locachy_config.update(RC, rc_changes(target))
-        if have_ns():
+            changes = ({"service_tor": None} if target["tor"] == "off"
+                       else {"service_tor": TOR_SERVICE, "tor_front": target["tor"]})
+            changes.update({"service_clash": None} if target["clash"] == "off"
+                           else {"service_clash": CLASH_SERVICE, "clash_mode": target["clash"]})
+            locachy_config.update(RC, changes)
+        if Path("/run/netns", NS).exists():
             step = "removing the transition block"
-            in_ns("nft", "-f", "-", text=drop_table(TRANSITION))
-            state.update(guard=False, applied=target, applied_boot=boot_id(), phase="applied")
+            in_ns("nft", "-f", "-", text=_DROP_TRANSITION)
+            state.update(guard=False, applied=target,
+                         applied_boot=locachy_sys.read_text_or("/proc/sys/kernel/random/boot_id"), phase="applied")
         else:
             state.update(applied=None, applied_boot="", phase="queued")
         save_state(state)
@@ -441,9 +392,10 @@ def transition(target, commit):
         save_state(state)
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        state.update(phase="failed", error=f"{step}: {detail(error)}")
+        err = (getattr(error, "stderr", "") or str(error)).strip().replace("\n", " ")[:400]
+        state.update(phase="failed", error=f"{step}: {err}")
         save_state(state)
-        if not state["guard"] and have_ns():
+        if not state["guard"] and Path("/run/netns", NS).exists():
             raise Unprotected(state["error"]) from error
         raise Failed(state["error"]) from error
 
@@ -451,7 +403,7 @@ def transition(target, commit):
 def clean_routes():
     """What mihomo's auto-route leaves when it is killed; only the current
     generation, with its lifecycle lock held (no other mihomo exists)."""
-    if not have_ns():
+    if not Path("/run/netns", NS).exists():
         return
     table = shared("LOCACHY_CLASH_TABLE")
     first_rule = int(shared("LOCACHY_CLASH_RULE"))
@@ -470,7 +422,7 @@ def clean_routes():
 
 def daemon(args):
     claim = args.operation == "claim"
-    with locked():
+    with locachy_config.file_lock(STATE / "policy.lock"):
         if not claim and load_state()["daemons"].get(args.layer, {}).get("token") != args.token:
             return 3
         # Reconcile the current configuration, not the one this generation started with.
@@ -496,20 +448,10 @@ def daemon(args):
     return 0
 
 
-def refresh_lan():
-    """Tor's set of local networks, after they changed; never adds or
-    removes a table, so a stale caller cannot undo a newer policy."""
-    if not have_ns() or configured()["tor"] == "off":
-        return 0
-    env = dict(os.environ, LOCACHY_TOR_NETNS=NS)
-    subprocess.run(["bash", TOR_ENFORCE, "lan-locked"], env=env, timeout=30, check=True)
-    return 0
-
-
 def status(text):
     state = load_state()
     state["configured"] = configured()
-    if state["applied"] is not None and state["applied_boot"] != boot_id():
+    if state["applied"] is not None and state["applied_boot"] != locachy_sys.read_text_or("/proc/sys/kernel/random/boot_id"):
         state["applied"] = None  # tables of an earlier boot
         if state["phase"] == "applied":
             state["phase"] = "queued"
@@ -519,49 +461,46 @@ def status(text):
     if not text:
         print(json.dumps(state, sort_keys=True))
         return 0
-    def name(policy):
-        return "none" if policy is None else f"Tor {policy['tor']}, Clash {policy['clash']}"
-    line = f"{state['phase']}: desired {name(state['desired'])}; applied {name(state['applied'])}"
+    desired = "none" if state["desired"] is None else f"Tor {state['desired']['tor']}, Clash {state['desired']['clash']}"
+    applied = "none" if state["applied"] is None else f"Tor {state['applied']['tor']}, Clash {state['applied']['clash']}"
+    parts = [f"{state['phase']}: desired {desired}; applied {applied}"]
     if state["guard"]:
-        line += "; the network is blocked"
+        parts.append("the network is blocked")
     if state["error"]:
-        line += f"; {state['error']}"
-    print(line)
+        parts.append(state["error"])
+    print("; ".join(parts))
     return 0
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="locachy_network.py",
-                                     description="Fail-closed network policy transitions.")
-    commands = parser.add_subparsers(dest="command", required=True)
-    request = commands.add_parser("set")
-    request.add_argument("--tor", choices=("off",) + FRONTS)
-    request.add_argument("--clash", choices=("off",) + MODES)
-    commands.add_parser("reconcile")
-    commands.add_parser("lan")
-    query = commands.add_parser("status")
-    query.add_argument("--text", action="store_true")
-    lifecycle = commands.add_parser("daemon")
-    lifecycle.add_argument("operation", choices=("claim", "release"))
-    lifecycle.add_argument("layer", choices=("tor", "clash"))
-    lifecycle.add_argument("token", nargs="?", default="")
-    lifecycle.add_argument("--failed", default="")
+    parser = argparse.ArgumentParser(prog="locachy_network.py", description="Fail-closed network policy transitions.")
+    locachy_sys.add_subcommands(parser.add_subparsers(dest="command", required=True), {
+        "set": {"args": (("--tor", {"choices": ("off",) + FRONTS}), ("--clash", {"choices": ("off",) + MODES}))},
+        "reconcile": {},
+        "lan": {},
+        "status": {"args": (("--text", {"action": "store_true"}),)},
+        "daemon": {"args": (("operation", {"choices": ("claim", "release")}), ("layer", {"choices": ("tor", "clash")}),
+                            ("token", {"nargs": "?", "default": ""}), ("--failed", {"default": ""}))},
+    })
     args = parser.parse_args()
     try:
         if args.command == "daemon":
             return daemon(args)
-        with locked():
+        with locachy_config.file_lock(STATE / "policy.lock"):
             if args.command == "status":
                 return status(args.text)
             if args.command == "lan":
-                return refresh_lan()
+                # Refresh Tor's local networks without adding/removing tables.
+                if Path("/run/netns", NS).exists() and configured()["tor"] != "off":
+                    subprocess.run(["bash", TOR_ENFORCE, "lan-locked"],
+                                   env=dict(os.environ, LOCACHY_TOR_NETNS=NS), timeout=30, check=True)
+                return 0
             target = configured()
             if args.command == "set":
                 for layer in ("tor", "clash"):
                     if getattr(args, layer) is not None:
                         target[layer] = getattr(args, layer)
-                why = refused(target)
-                if why:
+                if why := refused(target):
                     print(f"network policy: refused: {why}", file=sys.stderr)
                     return 2
             transition(target, commit=args.command == "set")
@@ -573,7 +512,8 @@ def main():
         print(f"network policy: failed, and the block could not be loaded: {error}", file=sys.stderr)
         return 4
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"network policy: {detail(error)}", file=sys.stderr)
+        err = (getattr(error, "stderr", "") or str(error)).strip().replace("\n", " ")[:400]
+        print(f"network policy: {err}", file=sys.stderr)
         return 1
 
 

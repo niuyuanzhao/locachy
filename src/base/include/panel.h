@@ -3,13 +3,15 @@
 
 #include "base.h"
 
-#define PANEL_HITS_MAX 9
+#define PANEL_HITS_MAX 10
 
 struct panel_snapshot {
     struct status_fields status_fields;
     char title[96], sub[96], ime[96], compact[200];
     struct { uint32_t bg, fg, dim, border; } palette;
     int have_status;
+    int tablet_capable, tablet_on;
+    int osk_capable, osk_state; /* 0 = off, 1 = bar, 2 = full */
 };
 
 struct panel_layout {
@@ -23,5 +25,6 @@ void panel_snapshot_take(struct panel_snapshot *snapshot, const char *title, con
                          const char *ime, int compact_only);
 void panel_snapshot_draw(const struct panel_snapshot *snapshot, uint32_t *px, int w, int h, int stride,
                          int reserve, struct panel_layout *layout);
+void panel_set_osk_state(int state);
 
 #endif

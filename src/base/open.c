@@ -110,12 +110,6 @@ static struct dir_stamp make_stamp(const struct stat *st)
         st->st_mtim.tv_sec, st->st_mtim.tv_nsec, st->st_ctim.tv_sec, st->st_ctim.tv_nsec };
 }
 
-static struct dir_stamp read_stamp(const char *path)
-{
-    struct stat st;
-    return stat(path, &st) == 0 ? make_stamp(&st) : (struct dir_stamp){ 0 };
-}
-
 static int stamp_same(const struct dir_stamp *a, const struct dir_stamp *b)
 {
     return a->exists == b->exists && (!a->exists ||
@@ -148,65 +142,56 @@ static int mount_entry_slow(const char *path)
     return k == BASE_MOUNT_FUSE || k == BASE_MOUNT_NETWORK || k == BASE_MOUNT_AUTOMOUNT;
 }
 
-static int path_is_slow_mount(const char *path)
-{
-    double now = base_monotonic();
-    struct pollfd p = { .fd = mount_cache.watch_fd, .events = POLLPRI | POLLERR };
-    int changed = mount_cache.watch_fd >= 0 && poll(&p, 1, 0) > 0 && (p.revents & (POLLPRI | POLLERR));
-    if (!mount_cache.loaded || now - mount_cache.loaded_at >= 5.0 || changed) {
-        /* Linux /proc/self/mounts POLLPRI|POLLERR stays latched until rewound/reopened. */
-        if (mount_cache.watch_fd >= 0) close(mount_cache.watch_fd);
-        mount_cache.watch_fd = open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
-        base_mount_free(mount_cache.mounts);
-        mount_cache.mounts = base_mount_load(NULL);
-        if (!mount_cache.mounts) say("open: cannot read mount table; not sniffing files: %s", strerror(errno));
-        mount_cache.loaded = 1;
-        mount_cache.loaded_at = now;
-    }
-    if (!mount_cache.mounts) return 1;
-    /* Avoid resolving a path already known to be on a slow mount. */
-    if (mount_entry_slow(path) == 1) return 1;
-    char resolved[PATH_MAX];
-    return mount_entry_slow(realpath(path, resolved) ? resolved : path) != 0;
-}
-
 /* The type GIO gives a local file (g_file_query_info's content type): its
  * name's, by the globs, unless that is none or more than one; then its first
  * bytes', by the magic (shared-mime-info's "Recommended checking order"). */
-static int file_type(const char *path, const struct stat *st, char *type, size_t size)
-{
-    const char *kind = S_ISDIR(st->st_mode) ? "inode/directory" : S_ISFIFO(st->st_mode) ? "inode/fifo" :
-                       S_ISCHR(st->st_mode) ? "inode/chardevice" : S_ISBLK(st->st_mode) ? "inode/blockdevice" :
-                       S_ISSOCK(st->st_mode) ? "inode/socket" : NULL;
-    if (kind) { snprintf(type, size, "%s", kind); return 0; }
-    /* Fast path: check filename globs first. When GIO is certain (the vast
-     * majority of files with extensions), skip mount checks and content reads. */
-    gboolean uncertain = TRUE;
-    gchar *guess = g_content_type_guess(path, NULL, 0, &uncertain);
-    if (uncertain || !guess || !strchr(guess, '/')) {
-        g_free(guess);
-        /* As KIO's slow mounts: drawing a type must not download every cloud
-         * file. Match the actual enclosing mount, not a folder named Drives. */
-        guchar data[4096]; /* GIO's sniffing length for local files */
-        int fd = path_is_slow_mount(path) ? -1 : open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
-        ssize_t n = fd >= 0 ? read(fd, data, sizeof data) : -1;
-        if (fd >= 0) close(fd);
-        guess = g_content_type_guess(path, data, n > 0 ? (gsize)n : 0, NULL);
-    }
-    int ok = guess && strchr(guess, '/') && snprintf(type, size, "%s", guess) < (int)size;
-    g_free(guess);
-    return ok ? 0 : -1;
-}
-
 int open_type(const char *target, char *type, size_t size)
 {
-    struct stat st;
     if (url_has_scheme(target)) {
         snprintf(type, size, "x-scheme-handler/%.*s", (int)strcspn(target, ":"), target);
         for (char *p = type; *p; p++) *p = (char)tolower((unsigned char)*p);
         return 0;
     }
-    return target[0] == '/' && stat(target, &st) == 0 ? file_type(target, &st, type, size) : -1;
+    struct stat st;
+    if (target[0] != '/' || stat(target, &st) != 0) return -1;
+    const char *kind = S_ISDIR(st.st_mode) ? "inode/directory" : S_ISFIFO(st.st_mode) ? "inode/fifo" :
+                       S_ISCHR(st.st_mode) ? "inode/chardevice" : S_ISBLK(st.st_mode) ? "inode/blockdevice" :
+                       S_ISSOCK(st.st_mode) ? "inode/socket" : NULL;
+    if (kind) { snprintf(type, size, "%s", kind); return 0; }
+    /* Fast path: check filename globs first. When GIO is certain (the vast
+     * majority of files with extensions), skip mount checks and content reads. */
+    gboolean uncertain = TRUE;
+    gchar *guess = g_content_type_guess(target, NULL, 0, &uncertain);
+    if (uncertain || !guess || !strchr(guess, '/')) {
+        g_free(guess);
+        /* As KIO's slow mounts: drawing a type must not download every cloud
+         * file. Match the actual enclosing mount, not a folder named Drives. */
+        double now = base_monotonic();
+        struct pollfd p = { .fd = mount_cache.watch_fd, .events = POLLPRI | POLLERR };
+        int changed = mount_cache.watch_fd >= 0 && poll(&p, 1, 0) > 0 && (p.revents & (POLLPRI | POLLERR));
+        if (!mount_cache.loaded || now - mount_cache.loaded_at >= 5.0 || changed) {
+            /* Linux /proc/self/mounts POLLPRI|POLLERR stays latched until rewound/reopened. */
+            if (mount_cache.watch_fd >= 0) close(mount_cache.watch_fd);
+            mount_cache.watch_fd = open("/proc/self/mounts", O_RDONLY | O_CLOEXEC);
+            base_mount_free(mount_cache.mounts);
+            mount_cache.mounts = base_mount_load(NULL);
+            if (!mount_cache.mounts) say("open: cannot read mount table; not sniffing files: %s", strerror(errno));
+            mount_cache.loaded = 1;
+            mount_cache.loaded_at = now;
+        }
+        char resolved[PATH_MAX];
+        /* Avoid resolving a path already known to be on a slow mount. */
+        int slow = !mount_cache.mounts || mount_entry_slow(target) == 1 ||
+                   mount_entry_slow(realpath(target, resolved) ? resolved : target) != 0;
+        guchar data[4096]; /* GIO's sniffing length for local files */
+        int fd = slow ? -1 : open(target, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        ssize_t n = fd >= 0 ? read(fd, data, sizeof data) : -1;
+        if (fd >= 0) close(fd);
+        guess = g_content_type_guess(target, data, n > 0 ? (gsize)n : 0, NULL);
+    }
+    int ok = guess && strchr(guess, '/') && snprintf(type, size, "%s", guess) < (int)size;
+    g_free(guess);
+    return ok ? 0 : -1;
 }
 
 /* Does the MimeType line (a;b;c;) list type, a type it is a kind of (GIO's
@@ -311,13 +296,6 @@ static int desktop_files(const char *name, char paths[][512], int max)
 static struct desktop_slot { struct dir_stamp stamp; struct base_desktop_entry entry; } desktops[64];
 static size_t desktop_next;
 
-static void desktop_copy(struct base_desktop_entry *dst, const struct base_desktop_entry *src)
-{
-    *dst = (struct base_desktop_entry){
-        g_strdup(src->name), g_strdup(src->startup_wm_class), g_strdupv(src->mime_types)
-    };
-}
-
 void base_desktop_clear(struct base_desktop_entry *e)
 {
     if (!e) return;
@@ -341,7 +319,10 @@ int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry 
     int cacheable = !stamp_racy(&stamp);
     for (size_t i = 0; cacheable && i < sizeof desktops / sizeof desktops[0]; i++) {
         if (!stamp_same(&stamp, &desktops[i].stamp)) continue;
-        desktop_copy(out, &desktops[i].entry);
+        *out = (struct base_desktop_entry){
+            g_strdup(desktops[i].entry.name), g_strdup(desktops[i].entry.startup_wm_class),
+            g_strdupv(desktops[i].entry.mime_types)
+        };
         close(fd);
         return 0;
     }
@@ -367,7 +348,9 @@ int base_desktop_load_at(int dirfd, const char *path, struct base_desktop_entry 
             struct desktop_slot *slot = &desktops[desktop_next++ % (sizeof desktops / sizeof desktops[0])];
             base_desktop_clear(&slot->entry);
             slot->stamp = stamp;
-            desktop_copy(&slot->entry, out);
+            slot->entry = (struct base_desktop_entry){
+                g_strdup(out->name), g_strdup(out->startup_wm_class), g_strdupv(out->mime_types)
+            };
         }
     }
 fail:
@@ -415,7 +398,8 @@ static void refresh_container_list(void)
     struct dir_stamp cur[3];
     int changed = !open_cache.valid || now - open_cache.valid_since >= 5.0, racy = 0;
     for (int i = 0; i < 3; i++) {
-        cur[i] = read_stamp(watched[i]);
+        struct stat st;
+        cur[i] = stat(watched[i], &st) == 0 ? make_stamp(&st) : (struct dir_stamp){ 0 };
         changed |= !stamp_same(&cur[i], &open_cache.stamps[i]);
         racy |= stamp_racy(&cur[i]);
     }
@@ -551,42 +535,34 @@ int open_window_vm_tagged(const char *app_id, const char *title)
     return 0;
 }
 
-/* VM app name's tag (its launcher's -name), or 0 if it has none: a compute
- * VM's name (vm_name, else the app's) as locachy-compute accepts names. */
-static int vm_tag(const char *name, const struct base_container_conf *c, char *tag, size_t size)
-{
-    if (!strcmp(c->vm_kind, "winmaint")) return snprintf(tag, size, "locachy-winmaint") < (int)size;
-    if (strcmp(c->vm_kind, "compute")) return snprintf(tag, size, "locachy-vm[%s]", name) < (int)size;
-    const char *vname = c->vm_name[0] ? c->vm_name : name;
-    for (const char *p = vname; *p; p++)
-        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') return 0;
-    return snprintf(tag, size, "locachy-compute[%s]", vname) < (int)size;
-}
-
-/* Does QEMU's window title carry exactly tag: GTK's "QEMU (TAG)", maybe
- * followed by " [Paused]" or ": LABEL", or SDL's "QEMU (TAG-N)..." (N its
- * console, qemu/ui/sdl2.c)? The closing bracket ends a name, so one VM's tag
- * is never a prefix of another's (debian, debian-12). */
-static int vm_title_has_tag(const char *title, const char *tag)
-{
-    size_t len = strlen(tag);
-    if (strncmp(title, "QEMU (", 6) || strncmp(title + 6, tag, len)) return 0;
-    const char *rest = title + 6 + len;
-    if (*rest == '-') {
-        if (!isdigit((unsigned char)*++rest)) return 0;
-        while (isdigit((unsigned char)*rest)) rest++;
-    }
-    return *rest == ')';
-}
-
 int open_window_matches(const char *name, const char *app_id, const char *title)
 {
     struct base_container_conf c;
     if (!program_conf(name, &c)) return 0;
     if (open_window_vm_tagged(app_id, title)) {
-        /* A managed VM's window: that VM's alone, never an app id's. */
+        /* A managed VM's window: that VM's alone, never an app id's.
+         * Match GTK's "QEMU (TAG)" or SDL's "QEMU (TAG-N)" (closing bracket
+         * ends a name, so debian never matches debian-12). */
+        if (!c.vm) return 0;
         char tag[OPEN_NAME + 32];
-        return c.vm && vm_tag(name, &c, tag, sizeof tag) && vm_title_has_tag(title, tag);
+        int ok;
+        if (!strcmp(c.vm_kind, "winmaint")) ok = snprintf(tag, sizeof tag, "locachy-winmaint") < (int)sizeof tag;
+        else if (strcmp(c.vm_kind, "compute")) ok = snprintf(tag, sizeof tag, "locachy-vm[%s]", name) < (int)sizeof tag;
+        else {
+            const char *vname = c.vm_name[0] ? c.vm_name : name;
+            ok = 1;
+            for (const char *p = vname; *p && ok; p++)
+                if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') ok = 0;
+            ok = ok && snprintf(tag, sizeof tag, "locachy-compute[%s]", vname) < (int)sizeof tag;
+        }
+        size_t tlen = ok ? strlen(tag) : 0;
+        if (!ok || strncmp(title, "QEMU (", 6) || strncmp(title + 6, tag, tlen)) return 0;
+        const char *rest = title + 6 + tlen;
+        if (*rest == '-') {
+            if (!isdigit((unsigned char)*++rest)) return 0;
+            while (isdigit((unsigned char)*rest)) rest++;
+        }
+        return *rest == ')';
     }
     /* A VM without a command has no app id of its own (QEMU's is every
      * VM's); a command= VM is matched by its command's, as containers are. */

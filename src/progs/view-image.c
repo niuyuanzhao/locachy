@@ -30,14 +30,15 @@ static const char POLICY[] =
 
 const char *magick_coder_content(const unsigned char *m, size_t n)
 {
-    if (n >= 8 && !memcmp(m, "\x8AMNG\r\n\x1A\n", 8)) return "MNG";
-    if (n >= 9 && !memcmp(m, "gimp xcf ", 9)) return "XCF";
-    if (n >= 9 && !memcmp(m, "/* XPM */", 9)) return "XPM";
+    static const struct { const char *sig; size_t len; const char *coder; } sigs[] = {
+        { "\x8AMNG\r\n\x1A\n", 8, "MNG" }, { "gimp xcf ", 9, "XCF" }, { "/* XPM */", 9, "XPM" },
+        /* As kimgio's dds, exr and hdr plugins tell theirs (canRead). */
+        { "DDS ", 4, "DDS" }, { "\x76\x2F\x31\x01", 4, "EXR" },
+        { "#?RADIANCE\n", 11, "HDR" }, { "#?RGBE\n", 7, "HDR" },
+    };
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++)
+        if (n >= sigs[i].len && !memcmp(m, sigs[i].sig, sigs[i].len)) return sigs[i].coder;
     if (n >= 4 && m[0] == 0x01 && m[1] == 0xDA && m[2] <= 1 && m[3] >= 1 && m[3] <= 2) return "SGI";
-    /* As kimgio's dds, exr and hdr plugins tell theirs (canRead). */
-    if (n >= 4 && !memcmp(m, "DDS ", 4)) return "DDS";
-    if (n >= 4 && !memcmp(m, "\x76\x2F\x31\x01", 4)) return "EXR";
-    if ((n >= 11 && !memcmp(m, "#?RADIANCE\n", 11)) || (n >= 7 && !memcmp(m, "#?RGBE\n", 7))) return "HDR";
     return NULL;
 }
 

@@ -120,12 +120,6 @@ static enum AVPixelFormat pick_vaapi_or_sw(AVCodecContext *ctx, const enum AVPix
     return fmts[0];
 }
 #endif
-static int validate_frame(const AVFrame *f, const struct extdisplay_decoder *d)
-{
-    return (f->width != (int)d->width || f->height != (int)d->height ||
-            extdisplay_dimensions((uint32_t)f->width, (uint32_t)f->height, NULL) < 0 ||
-            f->crop_top || f->crop_bottom || f->crop_left || f->crop_right) ? -1 : 0;
-}
 static int render_frame(struct extdisplay_decoder *d, const AVFrame *f, uint32_t * restrict dst)
 {
     /* Same-size format conversion through FFmpeg libswscale with full horizontal
@@ -239,7 +233,7 @@ struct extdisplay_decoder *extdisplay_decoder_open(enum extdisplay_codec codec, 
 fail:
     extdisplay_decoder_close(d); errno = EINVAL; return NULL;
 }
-static int send_packet(struct extdisplay_decoder *d, const void *data, size_t n)
+int extdisplay_decoder_step(struct extdisplay_decoder *d, const void *data, size_t n)
 {
     if (!d || extdisplay_annex_b(data, n) < 0) return -1;
     AVPacket *packet = av_packet_alloc();
@@ -251,14 +245,13 @@ static int send_packet(struct extdisplay_decoder *d, const void *data, size_t n)
         r = avcodec_send_packet(d->context, packet);
     }
     av_packet_free(&packet);
-    return r < 0 ? -1 : 0;
-}
-int extdisplay_decoder_step(struct extdisplay_decoder *d, const void *data, size_t n)
-{
-    if (send_packet(d, data, n) < 0) return -1;
-    int r, got = 0;
+    if (r < 0) return -1;
+    int got = 0;
     while ((r = avcodec_receive_frame(d->context, d->frame)) >= 0) {
-        if (validate_frame(d->frame, d) < 0) return -1;
+        if (d->frame->width != (int)d->width || d->frame->height != (int)d->height ||
+            extdisplay_dimensions((uint32_t)d->frame->width, (uint32_t)d->frame->height, NULL) < 0 ||
+            d->frame->crop_top || d->frame->crop_bottom || d->frame->crop_left || d->frame->crop_right)
+            return -1;
         av_frame_unref(d->ready);
         av_frame_move_ref(d->ready, d->frame);
         d->has_ready = 1;
@@ -309,108 +302,6 @@ static int create_vpp_context(struct extdisplay_decoder *d)
            vaCreateContext(va_disp, d->vpp_cfg, (int)d->width, (int)d->height, VA_PROGRESSIVE,
                            d->vpp_surf, EXTDISPLAY_DMABUF_SLOTS, &d->vpp_ctx) == VA_STATUS_SUCCESS;
 }
-
-static int init_vpp_scanout_surfaces(struct extdisplay_decoder *d)
-{
-#ifdef CONFIG_EXTDISPLAY_GBM
-    if (!va_gbm) return 0;
-
-    for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
-        struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
-                                          GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
-        if (!bo) { destroy_vpp_resources(d); return 0; }
-        int prime_fd = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
-        uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
-        uint64_t mod = gbm_bo_get_modifier(bo);
-        gbm_bo_destroy(bo);
-        if (prime_fd < 0 || !pitch) {
-            if (prime_fd >= 0) close(prime_fd);
-            destroy_vpp_resources(d);
-            return 0;
-        }
-        if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
-        off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
-        uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
-        uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
-        if (size > UINT32_MAX) { close(prime_fd); destroy_vpp_resources(d); return 0; }
-        d->vpp_prime_fd[i] = prime_fd;
-        d->vpp_pitch[i] = pitch;
-        d->vpp_offset[i] = offset;
-        d->vpp_modifier[i] = mod;
-
-        VADRMPRIMESurfaceDescriptor desc = {
-            .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
-            .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
-            .num_layers = 1,
-            .layers = { { .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
-                          .object_index = { 0 }, .offset = { offset }, .pitch = { pitch } } },
-        };
-        VASurfaceAttrib attrs[2] = {
-            { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-              .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
-            { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
-              .value = { .type = VAGenericValueTypePointer, .value = { .p = &desc } } },
-        };
-        if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
-                             &d->vpp_surf[i], 1, attrs, 2) != VA_STATUS_SUCCESS) {
-            destroy_vpp_resources(d);
-            return 0;
-        }
-    }
-    if (!create_vpp_context(d)) { destroy_vpp_resources(d); return 0; }
-    d->vpp_using_scanout_bo = 1;
-    return 1;
-#else
-    (void)d;
-    return 0;
-#endif
-}
-
-static int export_surface_prime(struct extdisplay_decoder *d, uint32_t slot, int *fds, struct extdisplay_dmabuf *info)
-{
-    for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
-    if (d->vpp_using_scanout_bo && d->vpp_prime_fd[slot] >= 0) {
-        int dup_fd = fcntl(d->vpp_prime_fd[slot], F_DUPFD_CLOEXEC, 0);
-        if (dup_fd < 0) return 0;
-        *info = (struct extdisplay_dmabuf){
-            .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .num_objects = 1,
-            .pitches = { d->vpp_pitch[slot] }, .offsets = { d->vpp_offset[slot] },
-            .modifiers = { d->vpp_modifier[slot] },
-        };
-        fds[0] = dup_fd;
-        return 1;
-    }
-    VADRMPRIMESurfaceDescriptor prime = {0};
-    if (vaExportSurfaceHandle(va_disp, d->vpp_surf[slot], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                              VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &prime) != VA_STATUS_SUCCESS)
-        return 0;
-    int valid = prime.num_objects >= 1 && prime.num_objects <= EXTDISPLAY_DMABUF_MAX_PLANES &&
-                prime.num_layers == 1 &&
-                prime.layers[0].num_planes >= 1 && prime.layers[0].num_planes <= EXTDISPLAY_DMABUF_MAX_PLANES;
-    for (uint32_t i = 0; valid && i < prime.num_objects; i++)
-        if (prime.objects[i].fd < 0) valid = 0;
-    for (uint32_t i = 0; valid && i < prime.layers[0].num_planes; i++)
-        if (prime.layers[0].object_index[i] >= prime.num_objects) valid = 0;
-    if (!valid) {
-        for (uint32_t i = 0; i < prime.num_objects && i < 4; i++)
-            if (prime.objects[i].fd >= 0) close(prime.objects[i].fd);
-        return 0;
-    }
-    *info = (struct extdisplay_dmabuf){
-        .fourcc = prime.layers[0].drm_format,
-        .num_planes = prime.layers[0].num_planes,
-        .num_objects = prime.num_objects,
-    };
-    for (uint32_t i = 0; i < prime.num_objects; i++) fds[i] = prime.objects[i].fd;
-    for (uint32_t i = 0; i < prime.layers[0].num_planes; i++) {
-        uint32_t oi = prime.layers[0].object_index[i];
-        info->object_index[i] = oi;
-        info->pitches[i] = prime.layers[0].pitch[i];
-        info->offsets[i] = prime.layers[0].offset[i];
-        info->modifiers[i] = prime.objects[oi].drm_format_modifier;
-    }
-    return 1;
-}
 #endif
 
 int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slot)
@@ -421,7 +312,59 @@ int extdisplay_decoder_prepare_dmabuf(struct extdisplay_decoder *d, uint32_t slo
         return 0;
     }
     if (!d->vpp_ready) {
-        if (!init_vpp_scanout_surfaces(d)) {
+        int scanout_ok = 0;
+#ifdef CONFIG_EXTDISPLAY_GBM
+        /* Allocate EXTDISPLAY_DMABUF_SLOTS scanout linear XRGB8888 BOs through libgbm
+         * and import each into VA-API as a VPP BGRX destination via
+         * VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2. */
+        if (va_gbm) {
+            scanout_ok = 1;
+            for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_SLOTS; i++) {
+                struct gbm_bo *bo = gbm_bo_create(va_gbm, d->width, d->height, GBM_FORMAT_XRGB8888,
+                                                  GBM_BO_USE_SCANOUT | GBM_BO_USE_LINEAR);
+                if (!bo) { scanout_ok = 0; break; }
+                int prime_fd = gbm_bo_get_plane_count(bo) == 1 ? gbm_bo_get_fd(bo) : -1;
+                uint32_t pitch = gbm_bo_get_stride(bo), offset = gbm_bo_get_offset(bo, 0);
+                uint64_t mod = gbm_bo_get_modifier(bo);
+                gbm_bo_destroy(bo);
+                if (prime_fd < 0 || !pitch) {
+                    if (prime_fd >= 0) close(prime_fd);
+                    scanout_ok = 0;
+                    break;
+                }
+                if (mod == DRM_FORMAT_MOD_INVALID) mod = DRM_FORMAT_MOD_LINEAR;
+                off_t bo_sz = lseek(prime_fd, 0, SEEK_END);
+                uint64_t min_sz = (uint64_t)offset + (uint64_t)pitch * d->height;
+                uint64_t size = (bo_sz > 0 && (uint64_t)bo_sz >= min_sz) ? (uint64_t)bo_sz : min_sz;
+                if (size > UINT32_MAX) { close(prime_fd); scanout_ok = 0; break; }
+                d->vpp_prime_fd[i] = prime_fd;
+                d->vpp_pitch[i] = pitch;
+                d->vpp_offset[i] = offset;
+                d->vpp_modifier[i] = mod;
+                VADRMPRIMESurfaceDescriptor desc = {
+                    .fourcc = VA_FOURCC_BGRX, .width = d->width, .height = d->height, .num_objects = 1,
+                    .objects = { { .fd = prime_fd, .size = (uint32_t)size, .drm_format_modifier = mod } },
+                    .num_layers = 1,
+                    .layers = { { .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
+                                  .object_index = { 0 }, .offset = { offset }, .pitch = { pitch } } },
+                };
+                VASurfaceAttrib attrs[2] = {
+                    { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                      .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
+                    { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+                      .value = { .type = VAGenericValueTypePointer, .value = { .p = &desc } } },
+                };
+                if (vaCreateSurfaces(va_disp, VA_RT_FORMAT_RGB32, d->width, d->height,
+                                     &d->vpp_surf[i], 1, attrs, 2) != VA_STATUS_SUCCESS) {
+                    scanout_ok = 0;
+                    break;
+                }
+            }
+            if (scanout_ok && create_vpp_context(d)) d->vpp_using_scanout_bo = 1;
+            else { destroy_vpp_resources(d); scanout_ok = 0; }
+        }
+#endif
+        if (!scanout_ok) {
             /* Fallback to VA-allocated surfaces when libgbm is unavailable or
              * the VA driver refuses PRIME_2 import for scanout BOs. */
             VASurfaceAttrib attrs[2] = {
@@ -491,12 +434,56 @@ int extdisplay_decoder_export_slot(struct extdisplay_decoder *d, uint32_t slot, 
     if (!d || slot >= EXTDISPLAY_DMABUF_SLOTS || d->dmabuf_off || !va_vpp_ok || !va_disp || !d->vpp_ready) {
         return 0;
     }
-    if (!export_surface_prime(d, slot, fds, info)) {
+    for (uint32_t i = 0; i < EXTDISPLAY_DMABUF_MAX_PLANES; i++) fds[i] = -1;
+    if (d->vpp_using_scanout_bo && d->vpp_prime_fd[slot] >= 0) {
+        int dup_fd = fcntl(d->vpp_prime_fd[slot], F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) {
+            d->dmabuf_off = 1;
+            return 0;
+        }
+        *info = (struct extdisplay_dmabuf){
+            .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .num_objects = 1,
+            .slot = slot, .generation = d->vpp_gen,
+            .pitches = { d->vpp_pitch[slot] }, .offsets = { d->vpp_offset[slot] },
+            .modifiers = { d->vpp_modifier[slot] },
+        };
+        fds[0] = dup_fd;
+        return 1;
+    }
+    VADRMPRIMESurfaceDescriptor prime = {0};
+    if (vaExportSurfaceHandle(va_disp, d->vpp_surf[slot], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                              VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &prime) != VA_STATUS_SUCCESS) {
         d->dmabuf_off = 1;
         return 0;
     }
-    info->slot = slot;
-    info->generation = d->vpp_gen;
+    int valid = prime.num_objects >= 1 && prime.num_objects <= EXTDISPLAY_DMABUF_MAX_PLANES &&
+                prime.num_layers == 1 &&
+                prime.layers[0].num_planes >= 1 && prime.layers[0].num_planes <= EXTDISPLAY_DMABUF_MAX_PLANES;
+    for (uint32_t i = 0; valid && i < prime.num_objects; i++)
+        if (prime.objects[i].fd < 0) valid = 0;
+    for (uint32_t i = 0; valid && i < prime.layers[0].num_planes; i++)
+        if (prime.layers[0].object_index[i] >= prime.num_objects) valid = 0;
+    if (!valid) {
+        for (uint32_t i = 0; i < prime.num_objects && i < 4; i++)
+            if (prime.objects[i].fd >= 0) close(prime.objects[i].fd);
+        d->dmabuf_off = 1;
+        return 0;
+    }
+    *info = (struct extdisplay_dmabuf){
+        .fourcc = prime.layers[0].drm_format,
+        .num_planes = prime.layers[0].num_planes,
+        .num_objects = prime.num_objects,
+        .slot = slot,
+        .generation = d->vpp_gen,
+    };
+    for (uint32_t i = 0; i < prime.num_objects; i++) fds[i] = prime.objects[i].fd;
+    for (uint32_t i = 0; i < prime.layers[0].num_planes; i++) {
+        uint32_t oi = prime.layers[0].object_index[i];
+        info->object_index[i] = oi;
+        info->pitches[i] = prime.layers[0].pitch[i];
+        info->offsets[i] = prime.layers[0].offset[i];
+        info->modifiers[i] = prime.objects[oi].drm_format_modifier;
+    }
     return 1;
 #else
     (void)d; (void)slot; (void)fds; (void)info;

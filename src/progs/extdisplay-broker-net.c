@@ -62,47 +62,36 @@ int nl_open(unsigned groups)
     return fd;
 }
 
-static int send_request(int nl, struct request *r)
+/* Walks the replies to request r. visit returns <0 to stop with an
+ * error. Returns 0 at NLMSG_DONE or an ACK, -errno on a netlink error. */
+typedef int (*visit_fn)(struct nlmsghdr *h, void *context);
+
+static int nl_exchange(int nl, struct request *r, int dump, visit_fn visit, void *context)
 {
     struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
     r->header.nlmsg_seq = ++sequence;
     r->header.nlmsg_pid = 0;
     for (;;) {
         ssize_t n = sendto(nl, r, r->header.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof kernel);
-        if (n == (ssize_t)r->header.nlmsg_len) return 0;
+        if (n == (ssize_t)r->header.nlmsg_len) break;
         if (n < 0 && errno == EINTR) continue;
-        return -1;
+        return -errno;
     }
-}
-
-static ssize_t receive(int nl)
-{
     for (;;) {
-        struct pollfd p = { nl, POLLIN, 0 };
-        int ready = poll(&p, 1, 3000);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready <= 0) {
-            errno = ETIMEDOUT;
-            return -1;
+        ssize_t got;
+        for (;;) {
+            struct pollfd p = { nl, POLLIN, 0 };
+            int ready = poll(&p, 1, 3000);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) return -ETIMEDOUT;
+            got = recv(nl, buffer, sizeof buffer, 0);
+            if (got < 0 && errno == EINTR) continue;
+            break;
         }
-        ssize_t n = recv(nl, buffer, sizeof buffer, 0);
-        if (n < 0 && errno == EINTR) continue;
-        return n;
-    }
-}
-
-/* Walks the replies to request number seq. visit returns <0 to stop with an
- * error. Returns 0 at NLMSG_DONE or an ACK, -errno on a netlink error. */
-typedef int (*visit_fn)(struct nlmsghdr *h, void *context);
-
-static int replies(int nl, unsigned seq, int dump, visit_fn visit, void *context)
-{
-    for (;;) {
-        ssize_t got = receive(nl);
         if (got <= 0) return got < 0 ? -errno : -EIO;
         int n = (int)got;
         for (struct nlmsghdr *h = (struct nlmsghdr *)buffer; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
-            if (h->nlmsg_seq != seq) continue; /* an event or a late reply */
+            if (h->nlmsg_seq != r->header.nlmsg_seq) continue; /* an event or a late reply */
             if (h->nlmsg_type == NLMSG_DONE) return 0;
             if (h->nlmsg_type == NLMSG_ERROR) {
                 struct nlmsgerr *e = NLMSG_DATA(h);
@@ -115,8 +104,17 @@ static int replies(int nl, unsigned seq, int dump, visit_fn visit, void *context
     }
 }
 
-static void parse_link(struct nlmsghdr *h, struct link_info *info)
+struct link_list {
+    struct link_info *links;
+    int count, max;
+};
+
+static int link_each(struct nlmsghdr *h, void *context)
 {
+    struct link_list *list = context;
+    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 0;
+    if (list->count >= list->max) return 0;
+    struct link_info *info = &list->links[list->count++];
     struct ifinfomsg *ifi = NLMSG_DATA(h);
     int length = (int)h->nlmsg_len - (int)NLMSG_LENGTH(sizeof *ifi);
     memset(info, 0, sizeof *info);
@@ -148,12 +146,6 @@ static void parse_link(struct nlmsghdr *h, struct link_info *info)
             break;
         }
     }
-}
-
-static int link_one(struct nlmsghdr *h, void *context)
-{
-    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 0;
-    parse_link(h, context);
     return 0;
 }
 
@@ -170,10 +162,10 @@ static void link_req_init(struct request *r, unsigned short type, unsigned short
 int nl_link_get(int nl, int ifindex, struct link_info *info)
 {
     struct request r;
+    struct link_list list = { info, 0, 1 };
     link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST, ifindex);
     memset(info, 0, sizeof *info);
-    if (send_request(nl, &r) < 0) return -1;
-    int e = replies(nl, r.header.nlmsg_seq, 0, link_one, info);
+    int e = nl_exchange(nl, &r, 0, link_each, &list);
     if (e < 0) {
         errno = -e;
         return -1;
@@ -181,26 +173,12 @@ int nl_link_get(int nl, int ifindex, struct link_info *info)
     return info->ifindex == ifindex ? 0 : -1;
 }
 
-struct link_list {
-    struct link_info *links;
-    int count, max;
-};
-
-static int link_each(struct nlmsghdr *h, void *context)
-{
-    struct link_list *list = context;
-    if (h->nlmsg_type != RTM_NEWLINK || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg))) return 0;
-    if (list->count < list->max) parse_link(h, &list->links[list->count++]);
-    return 0;
-}
-
 int nl_link_list(int nl, struct link_info *links, int max)
 {
     struct request r;
     struct link_list list = { links, 0, max };
     link_req_init(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 0);
-    if (send_request(nl, &r) < 0) return -1;
-    return replies(nl, r.header.nlmsg_seq, 1, link_each, &list) < 0 ? -1 : list.count;
+    return nl_exchange(nl, &r, 1, link_each, &list) < 0 ? -1 : list.count;
 }
 
 int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern)
@@ -210,8 +188,7 @@ int nl_link_move(int nl, int ifindex, int netns_fd, const char *pattern)
     link_req_init(&r, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, ifindex);
     add_attribute(&r, IFLA_NET_NS_FD, &fd, sizeof fd);
     if (pattern) add_attribute(&r, IFLA_IFNAME, pattern, strlen(pattern) + 1);
-    if (send_request(nl, &r) < 0) return -errno;
-    return replies(nl, r.header.nlmsg_seq, 0, NULL, NULL);
+    return nl_exchange(nl, &r, 0, NULL, NULL);
 }
 
 int nl_link_set(int nl, int ifindex, int up)
@@ -220,8 +197,7 @@ int nl_link_set(int nl, int ifindex, int up)
     link_req_init(&r, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, ifindex);
     r.link.ifi_flags = up ? IFF_UP : 0;
     r.link.ifi_change = IFF_UP;
-    if (send_request(nl, &r) < 0) return -1;
-    return replies(nl, r.header.nlmsg_seq, 0, NULL, NULL) == 0 ? 0 : -1;
+    return nl_exchange(nl, &r, 0, NULL, NULL) == 0 ? 0 : -1;
 }
 
 struct address_scan {
@@ -263,7 +239,7 @@ int nl_linklocal(int nl, int ifindex, struct in6_addr *address, int *other)
                                      .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP } };
     struct address_scan scan = { .ifindex = ifindex };
     r.address.ifa_family = AF_UNSPEC;
-    if (send_request(nl, &r) < 0 || replies(nl, r.header.nlmsg_seq, 1, address_each, &scan) < 0) return -1;
+    if (nl_exchange(nl, &r, 1, address_each, &scan) < 0) return -1;
     *other = scan.other;
     if (scan.found) *address = scan.address;
     return scan.found;
@@ -287,7 +263,7 @@ int nl_default_route(int nl)
         struct request r = { .header = { .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)),
                                          .nlmsg_type = RTM_GETROUTE, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP } };
         r.route.rtm_family = families[i];
-        if (send_request(nl, &r) < 0 || replies(nl, r.header.nlmsg_seq, 1, route_each, &found) < 0) return -1;
+        if (nl_exchange(nl, &r, 1, route_each, &found) < 0) return -1;
     }
     return found;
 }

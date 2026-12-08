@@ -64,6 +64,7 @@
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 #include "wlr-output-power-management-unstable-v1-client-protocol.h"
 #include "base.h"
+#include "exec.h"
 #include "labwc-config.h"
 #include "session.h"
 #include "monitor-layout.h"
@@ -246,11 +247,12 @@ static struct wl_head_mode *pick_mode(struct wl_head *h, const struct monitor_co
 
 struct monitor_transaction {
     uint32_t serial;
-    int applying, n;
+    int applying, n, transform_changed;
     struct wl_head *heads[16];
     struct wl_head_mode *modes[16];
     struct monitor_rect rects[16];
     double scales[16];
+    int transforms[16];
 };
 static struct monitor_transaction *pending_monitors;
 static void send_monitor_transaction(struct monitor_transaction *t);
@@ -275,7 +277,10 @@ static void config_succeeded(void *data, struct zwlr_output_configuration_v1 *c)
         send_monitor_transaction(t);
         return;
     }
-    if (t->applying) say("labwc-control: screens configured");
+    if (t->applying) {
+        say("labwc-control: screens configured");
+        if (t->transform_changed) base_signal_programs("gestures", SIGHUP);
+    }
     monitors_done(t, c, !t->applying);
 }
 
@@ -308,6 +313,7 @@ static void send_monitor_transaction(struct monitor_transaction *t)
         if (t->modes[i]) zwlr_output_configuration_head_v1_set_mode(ch, t->modes[i]->mode);
         zwlr_output_configuration_head_v1_set_position(ch, t->rects[i].x, t->rects[i].y);
         zwlr_output_configuration_head_v1_set_scale(ch, wl_fixed_from_double(t->scales[i]));
+        zwlr_output_configuration_head_v1_set_transform(ch, t->transforms[i]);
     }
     if (t->applying) zwlr_output_configuration_v1_apply(c);
     else zwlr_output_configuration_v1_test(c);
@@ -322,8 +328,9 @@ static int apply_monitors(void)
     struct monitor_conf pl[16];
     struct wl_head_mode *mode[16];
     struct monitor_rect rect[16];
-    int n = 0, configured = 0;
+    int n = 0, configured = 0, transform_diff = 0;
     double scale[16];
+    int transform[16];
 
     if (!inventory.manager) {
         return -1;
@@ -348,21 +355,31 @@ static int apply_monitors(void)
         configured += monitor_conf(hd->name, &pl[n]);
         mode[n] = pick_mode(hd, &pl[n]);
         scale[n] = pl[n].scale > 0 ? pl[n].scale : hd->scale;
+        transform[n] = monitor_transform(hd->name);
+        transform_diff |= transform[n] != hd->transform;
         int place = monitor_place_from_name(pl[n].place);
         if (place < 0) place = MONITOR_RIGHT;
-        rect[n] = (struct monitor_rect){ .name = hd->name, .place = place,
-            .width = mode[n] ? (int)(mode[n]->width / scale[n]) : 0,
-            .height = mode[n] ? (int)(mode[n]->height / scale[n]) : 0,
+        int lw = 0, lh = 0;
+        if (mode[n]) monitor_logical_size(mode[n]->width, mode[n]->height, scale[n], transform[n], &lw, &lh);
+        rect[n] = (struct monitor_rect){ .name = hd->name, .place = place, .width = lw, .height = lh,
             .has_position = pl[n].has_position, .x = pl[n].x, .y = pl[n].y };
         n++;
     }
-    if (configured == 0) {
-        return 0; /* no remembered screens: labwc's own arrangement */
+    /* Leave labwc's own arrangement alone when no screen is configured and
+     * every enabled head already has its desired transform. When an
+     * unconfigured head needs a transform (e.g. a sideways panel on a fresh
+     * install with no monitors.conf), still apply the transaction keeping each
+     * head's current mode and scale and laying heads out with monitor_layout's
+     * default places so rotated outputs never overlap (a single output stays
+     * at 0,0). */
+    if (configured == 0 && !transform_diff) {
+        return 0;
     }
     monitor_layout(rect, (size_t)n);
     int changed = 0;
     for (int i = 0; i < n; i++) {
         changed |= mode[i] != list[i]->current || rect[i].x != list[i]->x || rect[i].y != list[i]->y ||
+                   transform[i] != list[i]->transform ||
                    scale[i] - list[i]->scale > 0.001 || list[i]->scale - scale[i] > 0.001;
     }
     if (!changed) {
@@ -370,11 +387,13 @@ static int apply_monitors(void)
     }
     struct monitor_transaction *t = calloc(1, sizeof *t);
     if (!t) return -1;
-    t->serial = inventory.serial; t->n = n;
+    t->serial = inventory.serial; t->n = n; t->transform_changed = transform_diff;
     for (int i = 0; i < n; i++) {
-        t->heads[i] = list[i]; t->modes[i] = mode[i]; t->rects[i] = rect[i]; t->scales[i] = scale[i];
-        say("labwc-control: %s %dx%d scale %.2f at %d,%d", list[i]->name,
-            mode[i] ? mode[i]->width : 0, mode[i] ? mode[i]->height : 0, scale[i], rect[i].x, rect[i].y);
+        t->heads[i] = list[i]; t->modes[i] = mode[i]; t->rects[i] = rect[i];
+        t->scales[i] = scale[i]; t->transforms[i] = transform[i];
+        say("labwc-control: %s %dx%d scale %.2f transform %d at %d,%d", list[i]->name,
+            mode[i] ? mode[i]->width : 0, mode[i] ? mode[i]->height : 0, scale[i], transform[i],
+            rect[i].x, rect[i].y);
     }
     pending_monitors = t;
     send_monitor_transaction(t);
@@ -631,6 +650,7 @@ static void config_watch_event(const struct inotify_event *ev, void *arg)
     int lost = ev->mask & (IN_Q_OVERFLOW | IN_IGNORED);
     if (lost || (ev->len && (!strcmp(ev->name, strrchr(MONITORS_CONF, '/') + 1) ||
                              !strcmp(ev->name, strrchr(MONITOR_PROFILES_CONF, '/') + 1)))) apply_at = uptime() + 0.3;
+    if (ev->len && !strcmp(ev->name, strrchr(MONITOR_RUNTIME_CONF, '/') + 1)) apply_at = uptime();
     if (lost || (ev->len && !strcmp(ev->name, strrchr(RC_CONF, '/') + 1))) watch_idle();
 }
 
@@ -839,14 +859,14 @@ static void serve(int listener)
         snprintf(reply, sizeof reply, apply_monitors() == 0 ? "ok monitors" :
                  "error the compositor offers no output management");
     } else if (strcmp(request, "home") == 0 || strcmp(request, "lock") == 0 || strcmp(request, "next") == 0 ||
-               strcmp(request, "prev") == 0) {
-        snprintf(reply, sizeof reply, "ok %.15s", request); /* home, lock, next or prev */
+               strcmp(request, "prev") == 0 || strcmp(request, "tablet") == 0) {
+        snprintf(reply, sizeof reply, "ok %.15s", request); /* home, lock, next, prev or tablet */
         send(client, reply, strlen(reply), MSG_NOSIGNAL);
         close(client);
         /* To locachy-seat, which asks process 1: home, lock, the next or
-         * previous task (a touchpad swipe, as in the direct programs). */
+         * previous task (a touchpad swipe), or tablet mode (key_tablet). */
         kill(getppid(), request[0] == 'h' ? SIGUSR1 : request[0] == 'l' ? SIGUSR2 :
-                        request[0] == 'n' ? SIGRTMIN : SIGRTMIN + 1);
+                        request[0] == 'n' ? SIGRTMIN : request[0] == 'p' ? SIGRTMIN + 1 : SIGRTMIN + 2);
         return;
     } else {
         snprintf(reply, sizeof reply, "error unknown request");
@@ -877,7 +897,7 @@ static int send_action(const char *action)
 {
     char reply[64] = "";
     if (strcmp(action, "home") != 0 && strcmp(action, "lock") != 0 && strcmp(action, "next") != 0 &&
-        strcmp(action, "prev") != 0) {
+        strcmp(action, "prev") != 0 && strcmp(action, "tablet") != 0) {
         return 2;
     }
     return send_request(action, reply, sizeof reply);
@@ -922,8 +942,13 @@ int main(int argc, char **argv)
     int listener = base_unix_listen(control_path, SOCK_SEQPACKET, 0600);
     if (listener < 0) say("labwc-control: cannot listen on %s: %s", control_path, strerror(errno));
     if (keep < 0 || listener < 0) { unlink(container_path); unlink(control_path); return 1; }
-    const struct base_watch_spec wspec = { "/etc/locachy", IN_CLOSE_WRITE | IN_MOVED_TO };
-    int watch = base_inotify_open(&wspec, 1, NULL);
+    mkdir("/run/locachy", 0755);
+    const struct base_watch_spec wspec[] = {
+        { "/etc/locachy", IN_CLOSE_WRITE | IN_MOVED_TO },
+        { "/run/locachy", IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE },
+    };
+    int watch = base_inotify_open(wspec, 2, NULL);
+    if (watch < 0) watch = base_inotify_open(wspec, 1, NULL);
     watch_idle();
     say("labwc-control: containers' display %s (window control %s, output management %s, idle notify %s, output power %s)",
         container_path, windows.mgr ? "yes" : "no", inventory.manager ? "yes" : "no", idle_notifier ? "yes" : "no",

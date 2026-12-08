@@ -18,15 +18,32 @@ int monitor_internal(const char *name)
     return !strncmp(name, "eDP", 3) || !strncmp(name, "LVDS", 4) || !strncmp(name, "DSI", 3);
 }
 
+/* wl_output's transform names as wlr-randr and kanshi write them. */
+static const char *const transform_names[] = { "normal", "90", "180", "270" };
+
+static int transform_from_name(const char *s)
+{
+    for (int t = 0; s && t < 4; t++) if (!strcmp(s, transform_names[t])) return t;
+    return -1;
+}
+
 static int monitor_conf_parse(const char *value, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
     snprintf(out->place, sizeof out->place, "right");
+    out->transform = -1;
     char text[192], *save = NULL;
     snprintf(text, sizeof text, "%s", value);
     text[strcspn(text, "\r\n")] = '\0';
     char *place = strtok_r(text, ",", &save), *mode = strtok_r(NULL, ",", &save);
-    char *scale = strtok_r(NULL, ",", &save), *x = strtok_r(NULL, ",", &save), *y = strtok_r(NULL, ",", &save);
+    char *scale = strtok_r(NULL, ",", &save), *x = NULL, *y = NULL;
+    for (char *field; (field = strtok_r(NULL, ",", &save));) {
+        if (!strncmp(field, "transform=", 10)) {
+            int t = transform_from_name(field + 10);
+            if (t >= 0) out->transform = t;
+        } else if (!x) x = field;
+        else if (!y) y = field;
+    }
     if (!place) return 0;
     if (monitor_place_from_name(place) >= 0) snprintf(out->place, sizeof out->place, "%s", place);
     if (mode) {
@@ -59,7 +76,9 @@ static int monitor_conf_format(char *out, size_t size, const struct monitor_conf
             snprintf(mode + m, sizeof mode - (size_t)m, "@%d", c->refresh_mhz);
     }
     if (c->has_position) snprintf(position, sizeof position, ",%d,%d", c->x, c->y);
-    int n = snprintf(out, size, "%s,%s,%g%s", c->place, mode, c->scale > 0 ? c->scale : 1, position);
+    int n = snprintf(out, size, "%s,%s,%g%s%s%s", c->place, mode, c->scale > 0 ? c->scale : 1, position,
+                     c->transform >= 0 && c->transform < 4 ? ",transform=" : "",
+                     c->transform >= 0 && c->transform < 4 ? transform_names[c->transform] : "");
     return n >= 0 && (size_t)n < size;
 }
 
@@ -228,6 +247,45 @@ int monitor_conf(const char *name, struct monitor_conf *out)
     while (f && !found && fgets(line, sizeof line, f)) if (len && !strncmp(line, name, len) && line[len] == '=') found = monitor_conf_parse(line + len + 1, out);
     if (f) fclose(f);
     return found;
+}
+
+int monitor_runtime_transform(const char *name)
+{
+    if (!name || !*name) return -1;
+    FILE *f = fopen(MONITOR_RUNTIME_CONF, "re");
+    if (!f) return -1;
+    char line[256];
+    size_t len = strlen(name);
+    int result = -1;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *s = line + strspn(line, " \t");
+        if (!*s || *s == '#' || strncmp(s, name, len) != 0 || s[len] != '=') continue;
+        char *value = s + len + 1, *end, *rest;
+        if (*value == '"') {
+            end = strchr(++value, '"');
+            rest = end ? end + 1 : NULL;
+        } else {
+            end = rest = value + strcspn(value, " \t#");
+        }
+        if (rest) rest += strspn(rest, " \t");
+        if (!rest || (*rest && *rest != '#')) continue;
+        *end = '\0';
+        int t = transform_from_name(value);
+        if (t >= 0) result = t;
+    }
+    fclose(f);
+    return result;
+}
+
+int monitor_transform(const char *name)
+{
+    struct monitor_conf c;
+    if (monitor_conf(name, &c) && c.transform >= 0) return c.transform;
+    int runtime = monitor_runtime_transform(name);
+    if (runtime >= 0) return runtime;
+    int panel = monitor_panel_transform(name);
+    return panel > 0 ? panel : 0;
 }
 
 struct profile_save_arg {

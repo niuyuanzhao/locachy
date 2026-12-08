@@ -644,6 +644,60 @@ static void launcher_keys(void)
     rc_programs = full_rc;
     puts("PASS top-bar Bluetooth click opens bluetui directly when enabled, falling back to settings devices");
 
+    /* Status bar tablet block toggle via seat link (click and touch tap) and touch tap on other status blocks. */
+    {
+        int link[2];
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, link) == 0);
+        int saved_link = keys_link;
+        keys_link = link[0];
+        struct bar fake_bar = { 0 };
+        int dummy_surf = 1;
+        fake_bar.l.surf = (struct wl_surface *)&dummy_surf;
+        fake_bar.l.w = 1920;
+        fake_bar.l.h = 36;
+        fake_bar.l.scale120 = 120;
+        fake_bar.nstatus = 2;
+        fake_bar.status[0] = (struct panel_hit){ .x0 = 1000, .x1 = 1080, .id = PANEL_BLOCK_TABLET };
+        fake_bar.status[1] = (struct panel_hit){ .x0 = 1100, .x1 = 1180, .id = PANEL_BLOCK_NETWORK };
+        struct bar *saved_bars = bars;
+        bars = &fake_bar;
+
+        /* Pointer click on PANEL_BLOCK_TABLET sends NUL-separated "tablet\0toggle". */
+        char msg[64], *fields[4];
+        int fds[CONTROL_MAX_FDS], nfds = 0;
+        bar_click(&fake_bar, 1020.0, 10.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        int len = control_recv(link[1], msg, sizeof msg, fds, &nfds);
+        assert(len > 0 && nfds == 0 && control_fields(msg, len, fields, 4) == 2 &&
+               strcmp(fields[0], "tablet") == 0 && strcmp(fields[1], "toggle") == 0);
+
+        /* Touch tap on PANEL_BLOCK_TABLET sends the same toggle. */
+        touch_down(NULL, NULL, 1, 1, fake_bar.l.surf, 7, wl_fixed_from_double(1030.0), wl_fixed_from_double(12.0));
+        touch_motion(NULL, NULL, 2, 7, wl_fixed_from_double(1032.0), wl_fixed_from_double(14.0));
+        touch_up(NULL, NULL, 2, 3, 7);
+        len = control_recv(link[1], msg, sizeof msg, fds, &nfds);
+        assert(len > 0 && nfds == 0 && control_fields(msg, len, fields, 4) == 2 &&
+               strcmp(fields[0], "tablet") == 0 && strcmp(fields[1], "toggle") == 0);
+
+        /* Touch cancel discards the tap without firing. */
+        touch_down(NULL, NULL, 3, 4, fake_bar.l.surf, 8, wl_fixed_from_double(1030.0), wl_fixed_from_double(12.0));
+        touch_cancel(NULL, NULL);
+        touch_up(NULL, NULL, 4, 5, 8);
+        assert(recv(link[1], msg, sizeof msg, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+
+        /* Touch tap on any other status block (Network) acts as a left click. */
+        int before_wins = win_calls;
+        win_prog[0] = win_target[0] = '\0';
+        touch_down(NULL, NULL, 5, 6, fake_bar.l.surf, 9, wl_fixed_from_double(1120.0), wl_fixed_from_double(10.0));
+        touch_up(NULL, NULL, 6, 7, 9);
+        assert(win_calls == before_wins + 1 && !strcmp(win_prog, "settings") && !strcmp(win_target, "network"));
+
+        bars = saved_bars;
+        keys_link = saved_link;
+        close(link[0]);
+        close(link[1]);
+        puts("PASS top-bar tablet block sends NUL-separated tablet toggle on click and touch tap; touch tap acts as left click on status blocks");
+    }
+
     assert(active && keys_down == 0 && !launcher_shown);
     set_grab(grab_wanted());
     int base = grabbed; /* the keyboard's owner without the launcher */

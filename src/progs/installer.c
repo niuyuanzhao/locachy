@@ -235,16 +235,6 @@ static void console_restore(void)
     tcflush(console, TCIFLUSH); /* nothing typed here is left for the shell */
 }
 
-static void console_take(void)
-{
-    int mode;
-    if (ioctl(STDIN_FILENO, KDGETMODE, &mode) < 0) return; /* not a virtual console */
-    console = STDIN_FILENO;
-    if (ioctl(console, KDGKBMODE, &console_kb) < 0 || console_kb == K_OFF) console_kb = K_UNICODE;
-    ioctl(console, KDSETMODE, KD_GRAPHICS);
-    ioctl(console, KDSKBMODE, K_OFF);
-}
-
 static void remove_secrets(void)
 {
     static const char *const names[] = { "passphrase", "password" };
@@ -257,19 +247,6 @@ static void remove_secrets(void)
 
 static void on_fatal(int sig) { console_restore(); remove_secrets(); signal(sig, SIG_DFL); raise(sig); }
 static void at_exit(void) { remove_secrets(); console_restore(); }
-
-/* A file only root can read, with text and no newline: 0, or -1. */
-static int write_secret(const char *name, const char *text, char *path, size_t size)
-{
-    mkdir(RUN_DIR, 0700);
-    snprintf(path, size, "%s/%s", RUN_DIR, name);
-    unlink(path);
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    size_t len = strlen(text);
-    int ok = write(fd, text, len) == (ssize_t)len;
-    return close(fd) == 0 && ok ? 0 : -1;
-}
 
 /* Only the live refresh needs separate machine-readable stdout and a
  * persistent diagnostic log. Ordinary captures keep their original policy. */
@@ -360,49 +337,6 @@ static int load_named(struct json_object *a, struct named *items, int max, const
     return n;
 }
 
-static void load_disks(struct json_object *a)
-{
-    for (ndisks = 0; ndisks < jlen(a) && ndisks < MAX_DISKS; ndisks++) {
-        struct json_object *j = json_object_array_get_idx(a, (size_t)ndisks), *kids = jobj_get(j, "children");
-        struct disk *k = &disks[ndisks];
-        memset(k, 0, sizeof *k);
-        int64_t free_tail = -1;
-        const struct json_field df[] = {
-            { "path", JSON_F_STR, k->path, sizeof k->path, 0 },
-            { "model", JSON_F_STR, k->model, sizeof k->model, 0 },
-            { "serial", JSON_F_STR, k->serial, sizeof k->serial, 0 },
-            { "tran", JSON_F_STR, k->tran, sizeof k->tran, 0 },
-            { "in_use", JSON_F_STR, k->in_use, sizeof k->in_use, 0 },
-            { "pttype", JSON_F_STR, k->pttype, sizeof k->pttype, 0 },
-            { "fstype", JSON_F_STR, k->fstype, sizeof k->fstype, 0 },
-            { "free_tail", JSON_F_I64, &free_tail, 0, 0 },
-            { "maintenance_windows", JSON_F_BOOL, &k->winmaint, 0, 0 },
-            { "removable", JSON_F_BOOL, &k->removable, 0, 0 },
-        };
-        jobj_decode_fields(j, df, sizeof df / sizeof df[0]);
-        k->free_tail = free_tail;
-        k->size = jint(j, "size");
-        k->log_sec = (int)jint(j, "log_sec");
-        for (k->nparts = 0; k->nparts < jlen(kids) && k->nparts < MAX_PARTS; k->nparts++) {
-            struct json_object *p = json_object_array_get_idx(kids, (size_t)k->nparts), *m = jobj_get(p, "mountpoints");
-            struct part *q = &k->parts[k->nparts];
-            const struct json_field pf[] = {
-                { "path", JSON_F_STR, q->path, sizeof q->path, 0 },
-                { "fstype", JSON_F_STR, q->fstype, sizeof q->fstype, 0 },
-                { "label", JSON_F_STR, q->label, sizeof q->label, 0 },
-                { "parttypename", JSON_F_STR, q->type, sizeof q->type, 0 },
-                { "maintenance_windows", JSON_F_BOOL, &q->winmaint, 0, 0 },
-            };
-            jobj_decode_fields(p, pf, sizeof pf / sizeof pf[0]);
-            q->size = jint(p, "size");
-            for (int i = 0; i < jlen(m); i++) {
-                size_t n = strlen(q->mounts);
-                snprintf(q->mounts + n, sizeof q->mounts - n, "%s%s", n ? "," : "", jtext(m, i));
-            }
-        }
-    }
-}
-
 /* The description: what there is to choose, the defaults, the disks. */
 static int load_description(void)
 {
@@ -481,7 +415,46 @@ static int load_description(void)
     memory_bytes = jint(d, "memory_bytes");
     esp_bytes = jint(d, "esp_bytes");
     min_root_bytes = jint(d, "min_root_bytes");
-    load_disks(jobj_get(d, "disks"));
+    a = jobj_get(d, "disks");
+    for (ndisks = 0; ndisks < jlen(a) && ndisks < MAX_DISKS; ndisks++) {
+        struct json_object *j = json_object_array_get_idx(a, (size_t)ndisks), *kids = jobj_get(j, "children");
+        struct disk *k = &disks[ndisks];
+        memset(k, 0, sizeof *k);
+        int64_t free_tail = -1;
+        const struct json_field df[] = {
+            { "path", JSON_F_STR, k->path, sizeof k->path, 0 },
+            { "model", JSON_F_STR, k->model, sizeof k->model, 0 },
+            { "serial", JSON_F_STR, k->serial, sizeof k->serial, 0 },
+            { "tran", JSON_F_STR, k->tran, sizeof k->tran, 0 },
+            { "in_use", JSON_F_STR, k->in_use, sizeof k->in_use, 0 },
+            { "pttype", JSON_F_STR, k->pttype, sizeof k->pttype, 0 },
+            { "fstype", JSON_F_STR, k->fstype, sizeof k->fstype, 0 },
+            { "free_tail", JSON_F_I64, &free_tail, 0, 0 },
+            { "maintenance_windows", JSON_F_BOOL, &k->winmaint, 0, 0 },
+            { "removable", JSON_F_BOOL, &k->removable, 0, 0 },
+        };
+        jobj_decode_fields(j, df, sizeof df / sizeof df[0]);
+        k->free_tail = free_tail;
+        k->size = jint(j, "size");
+        k->log_sec = (int)jint(j, "log_sec");
+        for (k->nparts = 0; k->nparts < jlen(kids) && k->nparts < MAX_PARTS; k->nparts++) {
+            struct json_object *p = json_object_array_get_idx(kids, (size_t)k->nparts), *m = jobj_get(p, "mountpoints");
+            struct part *q = &k->parts[k->nparts];
+            const struct json_field pf[] = {
+                { "path", JSON_F_STR, q->path, sizeof q->path, 0 },
+                { "fstype", JSON_F_STR, q->fstype, sizeof q->fstype, 0 },
+                { "label", JSON_F_STR, q->label, sizeof q->label, 0 },
+                { "parttypename", JSON_F_STR, q->type, sizeof q->type, 0 },
+                { "maintenance_windows", JSON_F_BOOL, &q->winmaint, 0, 0 },
+            };
+            jobj_decode_fields(p, pf, sizeof pf / sizeof pf[0]);
+            q->size = jint(p, "size");
+            for (int i = 0; i < jlen(m); i++) {
+                size_t n = strlen(q->mounts);
+                snprintf(q->mounts + n, sizeof q->mounts - n, "%s%s", n ? "," : "", jtext(m, i));
+            }
+        }
+    }
     json_object_put(d);
     described = 1;
     return 0;
@@ -527,11 +500,6 @@ static const char *vocab_word(const struct vocab *v, int idx)
 static const char *venc_name(int enc)
 {
     return enc == VENC_LUKS ? "luks" : enc == VENC_NONE ? "none" : "auto";
-}
-
-static const char *venc_label(int enc)
-{
-    return enc == VENC_LUKS ? _("LUKS2") : enc == VENC_NONE ? _("none") : _("auto (follow system)");
 }
 
 static void set_defaults(void)
@@ -813,15 +781,6 @@ static int problem(int step, char *out, size_t size)
     return out[0] != '\0';
 }
 
-static int first_problem(void)
-{
-    char why[256];
-    for (int s = 0; s < NSTEPS; s++) {
-        if (problem(s, why, sizeof why)) return s;
-    }
-    return -1;
-}
-
 /* A page: lines of titles, notes and items (what can be selected: an id
  * from the R_ ones), built from the choices each time it is drawn. */
 enum { E_TITLE = -1, E_NOTE = -2, E_WARN = -3, E_GAP = -4 };
@@ -875,9 +834,7 @@ static void add_wrapped(int id, const char *text, int width)
 }
 
 static const char *yes_no(int on) { return on ? _("yes") : _("no"); }
-static const char *enc_label(int enc) { return enc == ENC_OFF ? _("off") : enc == ENC_PASS ? _("with a passphrase") : _("passphrase and TPM auto-unlock"); }
 static const char *zone_label(const char *zone) { return strcmp(zone, "auto") == 0 ? _("automatic (from the network)") : zone; }
-static const char *machine_label(void) { return !nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name; }
 
 /* "< value >": what Left and Right change. */
 static const char *choice(const char *value)
@@ -899,14 +856,6 @@ static const char *auto_label(int is_auto, const char *val, const char *detected
     slot ^= 1;
     snprintf(buf[slot], sizeof buf[slot], _("auto (%s)"), detected);
     return buf[slot];
-}
-
-static const char *secret_label(const char *s)
-{
-    static char buf[64];
-    if (!s[0]) return _("not set");
-    snprintf(buf, sizeof buf, P_("set (%d character)", "set (%d characters)", (unsigned long)strlen(s)), (int)strlen(s));
-    return buf;
 }
 
 /* Direct wizard rows share their label, storage and editor. Runtime pickers
@@ -939,18 +888,19 @@ static void add_fields(int first, int last)
     for (size_t i = 0; i < n; i++) {
         const struct ui_field *f = &fields[i];
         int id = f->id;
+        char secret[64];
         const char *value = f->ival ? choice(yes_no(*f->ival)) : f->text;
-        if (id == R_PASS || id == R_PASSWORD) value = secret_label(value);
-        else if (id == R_FULL_NAME && !value[0]) value = "-";
+        if (id == R_PASS || id == R_PASSWORD) {
+            if (!value[0]) value = _("not set");
+            else {
+                snprintf(secret, sizeof secret, P_("set (%d character)", "set (%d characters)", (unsigned long)strlen(value)),
+                         (int)strlen(value));
+                value = secret;
+            }
+        } else if (id == R_FULL_NAME && !value[0]) value = "-";
         else if (id == R_LOCK && c.encrypt == ENC_TPM) value = _("yes (the TPM opens the disk)");
         add_item(id, _(f->label), value);
     }
-}
-
-static void add_next(int step)
-{
-    add(E_GAP, " ");
-    if (step + 1 < NSTEPS) add(R_NEXT, _("Next: %s"), _(step_names[step + 1]));
 }
 
 static void extra_disk_summary(const struct extra_disk *e, char *out, size_t size)
@@ -981,135 +931,16 @@ static void winmaint_label(char *out, size_t size)
         snprintf(out, size, _("on %s"), c.winmaint_disk);
 }
 
-static void build_disk(int width)
-{
-    static const char *const modes[] = { N_("the whole of a disk"), N_("partitions chosen here"),
-                                         N_("filesystems mounted at /mnt") };
-    char line[512], size[32], desc[256];
-    add(E_TITLE, "%s", _("Disk"));
-    add_item(R_DISK_MODE, _("Install on"), choice(_(modes[c.disk_mode])));
-    if (c.disk_mode == WHOLE) {
-        add_wrapped(E_NOTE, _("Everything on the chosen disk is erased; it gets an EFI system partition, swap and the root."),
-                    width);
-        for (int i = 0; i < ndisks; i++) {
-            int on = strcmp(disks[i].path, c.disk) == 0;
-            disk_text(&disks[i], line, sizeof line);
-            add(R_DISK + i, "(%c) %s%s%s", on ? '*' : ' ', line, disks[i].removable ? _("  removable") : "",
-                disks[i].in_use[0] ? _("  in use") : "");
-            for (int k = 0; on && k < disks[i].nparts; k++) {
-                char part[400];
-                part_text(&disks[i].parts[k], part, sizeof part);
-                add(E_WARN, _("      erased: %s"), part);
-            }
-            if (on && disks[i].nparts == 0) add(E_NOTE, "      %s", _("no partitions on it"));
-        }
-        if (ndisks == 0) add(E_WARN, "%s", _("No disk to install on was found (the live medium is not one)."));
-        snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.swap_gib), c.swap_gib);
-        add_item(R_SWAP, _("Swap"), choice(line));
-        text_human_size(memory_bytes, size, sizeof size);
-        snprintf(line, sizeof line, _("Hibernation writes the memory into the swap: this computer has %s."), size);
-        add_wrapped(E_NOTE, line, width);
-    } else if (c.disk_mode == PARTS) {
-        add_item(R_ESP, _("EFI system partition"), c.esp[0] ? c.esp : _("Enter: choose"));
-        add_item(R_ROOT, _("Root partition"), c.root[0] ? c.root : _("Enter: choose"));
-        add_item(R_SWAP_PART, _("Swap partition"), c.swap[0] ? c.swap : _("none"));
-        add_wrapped(E_WARN, _("Each of them is formatted: what is on it is lost."), width);
-    } else {
-        add_wrapped(E_NOTE, _("Prepared in the terminal: an empty ext4 labelled locachy-root at /mnt, an empty FAT32 at /mnt/efi."),
-                    width);
-        add_item(R_TERMINAL, _("Terminal"), _("Enter: open it"));
-    }
-    if (ndisks > 1) {
-        int any_secondary = 0;
-        for (int i = 0; i < ndisks; i++) {
-            if (is_secondary_disk(i)) any_secondary = 1;
-        }
-        if (any_secondary) {
-            add(E_GAP, " ");
-            add(E_TITLE, "%s", _("Additional disks & arrays"));
-            for (int i = 0; i < ndisks; i++) {
-                if (!is_secondary_disk(i)) continue;
-                int ei = FIND(c.extra, c.nextra, disks[i].path);
-                extra_disk_summary(ei >= 0 ? &c.extra[ei] : NULL, desc, sizeof desc);
-                text_human_size(disks[i].size, size, sizeof size);
-                snprintf(line, sizeof line, "%.63s (%.31s)", disks[i].path, size);
-                add_item(R_EXTRA_DISK + i, line, desc);
-            }
-            int arr = array_member_count();
-            if (arr >= 2) {
-                add_item(R_ARR_NAME, _("Btrfs array name"), c.array_name);
-                add_item(R_ARR_RAID, _("Array RAID mode"), choice(vocab_word(&storage_raids, c.array_raid)));
-                add_item(R_ARR_ROLE, _("Array role"), choice(vocab_word(&storage_roles, c.array_role)));
-                add_item(R_ARR_ENC, _("Array encryption"), choice(venc_label(c.array_encrypt)));
-                if (strcmp(vocab_word(&storage_roles, c.array_role), "data") != 0) {
-                    add_item(R_ARR_COMPUTE, _("Array as Compute storage"), choice(yes_no(c.array_compute_storage)));
-                }
-            } else if (arr == 1) {
-                add(E_WARN, "%s", _("Btrfs array needs at least 2 disks."));
-            }
-        }
-    }
-    if (ndisks > 0) {
-        add(E_GAP, " ");
-        add(E_TITLE, "%s", _("Maintenance Windows"));
-        winmaint_label(desc, sizeof desc);
-        add_item(R_WINMAINT_DISK, _("Hosted on"), choice(desc));
-        if (c.winmaint_disk[0]) {
-            snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.winmaint_gib), c.winmaint_gib);
-            add_item(R_WINMAINT_GIB, _("Windows C: size"), choice(line));
-            if (disk_has_extra_format(c.winmaint_disk)) {
-                snprintf(line, sizeof line, _("Formatting %s reserves the tail for Maintenance Windows."),
-                         c.winmaint_disk);
-                add_wrapped(E_NOTE, line, width);
-            }
-        }
-    }
-    add(E_GAP, " ");
-    add_item(R_RESCAN, _("Disks changed"), _("Enter: look again"));
-    add_next(S_DISK);
-}
-
-static void build_encryption(int width)
-{
-    add(E_TITLE, "%s", _("Encryption"));
-    add_item(R_ENC, _("Encrypt the disk"), choice(enc_label(c.encrypt)));
-    if (c.encrypt != ENC_OFF) {
-        char hint[256];
-        add_fields(R_PASS, R_PASS);
-        /* TRANSLATORS: %s is the selected keyboard layout name (e.g. us, de). */
-        snprintf(hint, sizeof hint,
-                 _("Typed at every power-on, with the keyboard as here (layout %s). Ten characters or more."),
-                 c.keymap[0] ? c.keymap : "us");
-        add_wrapped(E_NOTE, hint, width);
-    }
-    add_wrapped(E_NOTE, tpm_advice, width);
-    if (tpm_setup_mode) {
-        add_fields(R_SB, c.secure_boot ? R_SB_MICROSOFT : R_SB);
-        add_wrapped(E_NOTE, _("The firmware is in setup mode: its Secure Boot keys can be this computer's own. "
-                              "Then, with Secure Boot on, only boot images signed here start, and the TPM opens "
-                              "the disk for them alone. Microsoft's keys too: Windows, Microsoft-signed boot "
-                              "media, and the firmware drivers some computers need."), width);
-    }
-    if (hsi_id[0]) {
-        char line[160];
-        /* TRANSLATORS: %s is fwupd's Host Security ID, such as HSI:1 (v2.0.16). */
-        snprintf(line, sizeof line, _("Host security (fwupd): %s"), hsi_id);
-        add_wrapped(E_NOTE, line, width);
-        for (int i = 0; i < nhsi_failing; i++) {
-            add_wrapped(E_NOTE, hsi_failing[i], width);
-        }
-    }
-    add_next(S_ENCRYPTION);
-}
-
-static void list_chosen(char *out, size_t size, const struct named *items, const unsigned char *on, int n)
+/* Join selected names from items[] with sep (fallback empty when none). */
+static void join_chosen(char *out, size_t size, const struct named *items, const unsigned char *on, int n,
+                        const char *sep, const char *empty)
 {
     out[0] = '\0';
     for (int i = 0; i < n; i++) {
         size_t len = strlen(out);
-        if (on[i]) snprintf(out + len, size - len, "%s%s", len ? ", " : "", items[i].name);
+        if (on[i]) snprintf(out + len, size - len, "%s%s", len ? sep : "", items[i].name);
     }
-    if (!out[0]) snprintf(out, size, "%s", _("none"));
+    if (!out[0] && empty) snprintf(out, size, "%s", empty);
 }
 
 /* What will be erased (and what is kept attached), a line each (for the summary and confirmation). */
@@ -1160,115 +991,31 @@ static void add_erased(void)
     }
 }
 
-static void build_summary(int width)
-{
-    char line[1024], list[512], why[256];
-    add(E_TITLE, "%s", _("Summary"));
-    int problems = 0;
-    for (int s = 0; s < NSTEPS; s++) {
-        if (problem(s, why, sizeof why)) {
-            add(R_PROBLEM + s, "! %s: %s", _(step_names[s]), why);
-            problems++;
-        }
-    }
-    if (!problems) add(E_NOTE, "%s", _("Nothing is missing. Install asks once more before it writes anything."));
-    add(E_GAP, " ");
-    if (c.disk_mode == WHOLE) {
-        int i = disk_index(c.disk);
-        if (i >= 0) {
-            disk_text(&disks[i], list, sizeof list);
-            snprintf(line, sizeof line, P_("all of %s; swap %d GiB", "all of %s; swap %d GiB", (unsigned long)c.swap_gib),
-                     list, c.swap_gib);
-        } else {
-            snprintf(line, sizeof line, "%s", _("not chosen"));
-        }
-    } else if (c.disk_mode == PARTS) {
-        snprintf(line, sizeof line, _("EFI %s, root %s, swap %s"), c.esp[0] ? c.esp : "?", c.root[0] ? c.root : "?",
-                 c.swap[0] ? c.swap : _("none"));
-    } else {
-        snprintf(line, sizeof line, "%s", _("the filesystems mounted at /mnt and /mnt/efi"));
-    }
-    add_item(E_NOTE, _("Disk"), line);
-    if (c.nextra > 0) {
-        char arr_devs[512] = "";
-        int arr_n = 0;
-        for (int e = 0; e < c.nextra; e++) {
-            const struct extra_disk *ex = &c.extra[e];
-            if (ex->action == EXTRA_ARRAY) {
-                size_t n = strlen(arr_devs);
-                snprintf(arr_devs + n, sizeof arr_devs - n, "%s%s", n ? " + " : "", ex->disk);
-                arr_n++;
-                continue;
-            }
-            extra_disk_summary(ex, list, sizeof list);
-            snprintf(line, sizeof line, "%s: %s", ex->disk, list);
-            add_item(E_NOTE, _("Storage volume"), line);
-        }
-        if (arr_n > 0) {
-            snprintf(line, sizeof line, _("%s (%s, %s, %s) on %s%s"), c.array_name, vocab_word(&storage_raids, c.array_raid),
-                     venc_name(c.array_encrypt), vocab_word(&storage_roles, c.array_role), arr_devs,
-                     c.array_compute_storage ? _(" [Compute storage]") : "");
-            add_item(E_NOTE, _("Btrfs array"), line);
-        }
-    }
-    if (c.winmaint_disk[0]) {
-        char wlabel[128];
-        winmaint_label(wlabel, sizeof wlabel);
-        snprintf(line, sizeof line, _("%s, Windows C: %d GiB"), wlabel, c.winmaint_gib);
-        add_item(E_NOTE, _("Maintenance Windows"), line);
-    }
-    add_erased();
-    add_item(E_NOTE, _("Encryption"), enc_label(c.encrypt));
-    if (tpm_setup_mode) {
-        add_item(E_NOTE, _("Secure Boot"), !c.secure_boot ? _("as the firmware has it") :
-                 c.secure_boot_microsoft ? _("this computer's own keys and Microsoft's") :
-                 _("this computer's own keys"));
-    }
-    snprintf(line, sizeof line, _("%s%s%s%s on %s; lock at power-on: %s"), c.user, c.full_name[0] ? " (" : "",
-             c.full_name, c.full_name[0] ? ")" : "", c.hostname, yes_no(c.boot_lock || c.encrypt == ENC_TPM));
-    add_item(E_NOTE, _("User"), line);
-    snprintf(line, sizeof line, _("%s; keyboard %s; time zone %s; network time %s"), lang_label(c.lang),
-             c.keymap, zone_label(c.timezone), yes_no(c.ntp));
-    add_item(E_NOTE, _("Region"), line);
-    add_item(E_NOTE, _("Input method"), nimes ? imes[c.ime].text : "-");
-    list_chosen(list, sizeof list, modules, c.module_on, nmodules);
-    add_item(E_NOTE, _("Modules"), list);
-    list_chosen(list, sizeof list, containers, c.container_on, ncontainers);
-    add_item(E_NOTE, _("Programs"), list);
-    snprintf(line, sizeof line, _("%s; packages for %s; own builds for %s"), machine_label(),
-             auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto),
-             auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
-    add_item(E_NOTE, _("System"), line);
-    list[0] = '\0';
-    for (int i = 0; i < nrepos; i++) {
-        size_t n = strlen(list);
-        if (c.repo_on[i]) snprintf(list + n, sizeof list - n, "%s%s", n ? ", " : "", repo_names[i]);
-    }
-    snprintf(line, sizeof line, _("%s; mirrors %s"), list[0] ? list : _("none"),
-             c.rank ? _("ranked first") : _("as they are"));
-    add_item(E_NOTE, _("Repositories"), line);
-    for (int k = 0; k < 2; k++) {
-        const char *rp = k ? c.apps_repo : c.update_repo, *br = k ? c.apps_branch : c.update_branch;
-        const char *now_txt = k ? apps_text : source_text;
-        int stale = k ? apps_not_newest : source_not_newest;
-        snprintf(line, sizeof line, "%s (%s)", rp, br);
-        add_item(E_NOTE, k ? _("App presets from") : _("Updates from"), line);
-        add_item(E_NOTE, k ? _("App presets") : _("LOCachy source"), strcmp(rp, "off") == 0
-                 ? _("this medium's own (updates are off)")
-                 : _("the newest from the repository above, fetched when it installs"));
-        if (now_txt[0]) {
-            snprintf(line, sizeof line, _("Now: %s"), now_txt);
-            add_wrapped(stale ? E_WARN : E_NOTE, line, width);
-        }
-    }
-    add(E_GAP, " ");
-    add(R_INSTALL, "%s", _("Install"));
-}
-
+/* Build the entries for any wizard step (0..NSTEPS-1), or the start page (step < 0). */
 static void build_step(int step, int width)
 {
-    char line[256], pad[96];
+    char line[1024], list[512], why[256], pad[96], size[32];
     nentries = 0;
+    if (step < 0) {
+        add(E_TITLE, "%s", _("Install LOCachy on this computer"));
+        add(E_GAP, " ");
+        add_item(R_START_LANG, _("Language"), choice(lang_label(ui_lang)));
+        add_item(R_START_KEYMAP, _("Keyboard layout"), c.keymap);
+        add(E_GAP, " ");
+        static const struct { int id; const char *label; } start_rows[] = {
+            { R_START_INSTALL, N_("Install LOCachy") },
+            { R_START_TERM, N_("Terminal (a root shell, for repairs)") },
+            { R_START_RESCUE, N_("Rescue mode") },
+            { R_START_REBOOT, N_("Reboot") },
+            { R_START_OFF, N_("Power off") },
+        };
+        for (size_t i = 0; i < sizeof start_rows / sizeof start_rows[0]; i++)
+            add(start_rows[i].id, "%s", _(start_rows[i].label));
+        add(E_GAP, " ");
+        add_wrapped(E_NOTE, _("The terminal is a root shell on this live system: nmtui, cryptsetup, arch-chroot, "
+                              "locachy-install --help. exit comes back here."), width);
+        return;
+    }
     switch (step) {
     case S_NETWORK: {
         struct status_fields st;
@@ -1283,8 +1030,116 @@ static void build_step(int step, int width)
         add_item(R_NET_COPY, _("Saved networks for the system"), choice(line));
         break;
     }
-    case S_DISK: build_disk(width); return;
-    case S_ENCRYPTION: build_encryption(width); return;
+    case S_DISK: {
+        static const char *const modes[] = { N_("the whole of a disk"), N_("partitions chosen here"),
+                                             N_("filesystems mounted at /mnt") };
+        add(E_TITLE, "%s", _("Disk"));
+        add_item(R_DISK_MODE, _("Install on"), choice(_(modes[c.disk_mode])));
+        if (c.disk_mode == WHOLE) {
+            add_wrapped(E_NOTE, _("Everything on the chosen disk is erased; it gets an EFI system partition, swap and the root."),
+                        width);
+            for (int i = 0; i < ndisks; i++) {
+                int on = strcmp(disks[i].path, c.disk) == 0;
+                disk_text(&disks[i], line, sizeof line);
+                add(R_DISK + i, "(%c) %s%s%s", on ? '*' : ' ', line, disks[i].removable ? _("  removable") : "",
+                    disks[i].in_use[0] ? _("  in use") : "");
+                for (int k = 0; on && k < disks[i].nparts; k++) {
+                    part_text(&disks[i].parts[k], list, sizeof list);
+                    add(E_WARN, _("      erased: %s"), list);
+                }
+                if (on && disks[i].nparts == 0) add(E_NOTE, "      %s", _("no partitions on it"));
+            }
+            if (ndisks == 0) add(E_WARN, "%s", _("No disk to install on was found (the live medium is not one)."));
+            snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.swap_gib), c.swap_gib);
+            add_item(R_SWAP, _("Swap"), choice(line));
+            text_human_size(memory_bytes, size, sizeof size);
+            snprintf(line, sizeof line, _("Hibernation writes the memory into the swap: this computer has %s."), size);
+            add_wrapped(E_NOTE, line, width);
+        } else if (c.disk_mode == PARTS) {
+            add_item(R_ESP, _("EFI system partition"), c.esp[0] ? c.esp : _("Enter: choose"));
+            add_item(R_ROOT, _("Root partition"), c.root[0] ? c.root : _("Enter: choose"));
+            add_item(R_SWAP_PART, _("Swap partition"), c.swap[0] ? c.swap : _("none"));
+            add_wrapped(E_WARN, _("Each of them is formatted: what is on it is lost."), width);
+        } else {
+            add_wrapped(E_NOTE, _("Prepared in the terminal: an empty ext4 labelled locachy-root at /mnt, an empty FAT32 at /mnt/efi."),
+                        width);
+            add_item(R_TERMINAL, _("Terminal"), _("Enter: open it"));
+        }
+        if (ndisks > 1) {
+            int any_secondary = 0;
+            for (int i = 0; i < ndisks; i++) any_secondary |= is_secondary_disk(i);
+            if (any_secondary) {
+                add(E_GAP, " ");
+                add(E_TITLE, "%s", _("Additional disks & arrays"));
+                for (int i = 0; i < ndisks; i++) {
+                    if (!is_secondary_disk(i)) continue;
+                    int ei = FIND(c.extra, c.nextra, disks[i].path);
+                    extra_disk_summary(ei >= 0 ? &c.extra[ei] : NULL, why, sizeof why);
+                    text_human_size(disks[i].size, size, sizeof size);
+                    snprintf(line, sizeof line, "%.63s (%.31s)", disks[i].path, size);
+                    add_item(R_EXTRA_DISK + i, line, why);
+                }
+                int arr = array_member_count();
+                if (arr >= 2) {
+                    const char *elabel = c.array_encrypt == VENC_LUKS ? _("LUKS2") :
+                                         c.array_encrypt == VENC_NONE ? _("none") : _("auto (follow system)");
+                    add_item(R_ARR_NAME, _("Btrfs array name"), c.array_name);
+                    add_item(R_ARR_RAID, _("Array RAID mode"), choice(vocab_word(&storage_raids, c.array_raid)));
+                    add_item(R_ARR_ROLE, _("Array role"), choice(vocab_word(&storage_roles, c.array_role)));
+                    add_item(R_ARR_ENC, _("Array encryption"), choice(elabel));
+                    if (strcmp(vocab_word(&storage_roles, c.array_role), "data") != 0)
+                        add_item(R_ARR_COMPUTE, _("Array as Compute storage"), choice(yes_no(c.array_compute_storage)));
+                } else if (arr == 1) {
+                    add(E_WARN, "%s", _("Btrfs array needs at least 2 disks."));
+                }
+            }
+        }
+        if (ndisks > 0) {
+            add(E_GAP, " ");
+            add(E_TITLE, "%s", _("Maintenance Windows"));
+            winmaint_label(why, sizeof why);
+            add_item(R_WINMAINT_DISK, _("Hosted on"), choice(why));
+            if (c.winmaint_disk[0]) {
+                snprintf(line, sizeof line, P_("%d GiB", "%d GiB", (unsigned long)c.winmaint_gib), c.winmaint_gib);
+                add_item(R_WINMAINT_GIB, _("Windows C: size"), choice(line));
+                if (disk_has_extra_format(c.winmaint_disk)) {
+                    snprintf(line, sizeof line, _("Formatting %s reserves the tail for Maintenance Windows."),
+                             c.winmaint_disk);
+                    add_wrapped(E_NOTE, line, width);
+                }
+            }
+        }
+        add(E_GAP, " ");
+        add_item(R_RESCAN, _("Disks changed"), _("Enter: look again"));
+        break;
+    }
+    case S_ENCRYPTION:
+        add(E_TITLE, "%s", _("Encryption"));
+        add_item(R_ENC, _("Encrypt the disk"), choice(c.encrypt == ENC_OFF ? _("off") :
+                 c.encrypt == ENC_PASS ? _("with a passphrase") : _("passphrase and TPM auto-unlock")));
+        if (c.encrypt != ENC_OFF) {
+            add_fields(R_PASS, R_PASS);
+            /* TRANSLATORS: %s is the selected keyboard layout name (e.g. us, de). */
+            snprintf(why, sizeof why,
+                     _("Typed at every power-on, with the keyboard as here (layout %s). Ten characters or more."),
+                     c.keymap[0] ? c.keymap : "us");
+            add_wrapped(E_NOTE, why, width);
+        }
+        add_wrapped(E_NOTE, tpm_advice, width);
+        if (tpm_setup_mode) {
+            add_fields(R_SB, c.secure_boot ? R_SB_MICROSOFT : R_SB);
+            add_wrapped(E_NOTE, _("The firmware is in setup mode: its Secure Boot keys can be this computer's own. "
+                                  "Then, with Secure Boot on, only boot images signed here start, and the TPM opens "
+                                  "the disk for them alone. Microsoft's keys too: Windows, Microsoft-signed boot "
+                                  "media, and the firmware drivers some computers need."), width);
+        }
+        if (hsi_id[0]) {
+            /* TRANSLATORS: %s is fwupd's Host Security ID, such as HSI:1 (v2.0.16). */
+            snprintf(why, sizeof why, _("Host security (fwupd): %s"), hsi_id);
+            add_wrapped(E_NOTE, why, width);
+            for (int i = 0; i < nhsi_failing; i++) add_wrapped(E_NOTE, hsi_failing[i], width);
+        }
+        break;
     case S_USER:
         add(E_TITLE, "%s", _("User"));
         add_fields(R_USER, R_LOCK);
@@ -1311,7 +1166,8 @@ static void build_step(int step, int width)
         break;
     case S_SYSTEM:
         add(E_TITLE, "%s", _("System"));
-        add_item(R_MACHINE, _("Machine profile"), choice(machine_label()));
+        add_item(R_MACHINE, _("Machine profile"),
+                 choice(!nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name));
         add_item(R_LEVEL, _("Packages' CPU level"),
                  choice(auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto)));
         add_item(R_CPU, _("Own builds for the CPU"), auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
@@ -1323,53 +1179,142 @@ static void build_step(int step, int width)
         snprintf(line, sizeof line, P_("%d second", "%d seconds", (unsigned long)c.hibernate), c.hibernate);
         add_item(R_HIBERNATE, _("Hibernate after"), c.hibernate < 0 ? _("as the system has it") : line);
         break;
-    default: build_summary(width); return;
+    default: {
+        add(E_TITLE, "%s", _("Summary"));
+        int problems = 0;
+        for (int s = 0; s < NSTEPS; s++) {
+            if (problem(s, why, sizeof why)) {
+                add(R_PROBLEM + s, "! %s: %s", _(step_names[s]), why);
+                problems++;
+            }
+        }
+        if (!problems) add(E_NOTE, "%s", _("Nothing is missing. Install asks once more before it writes anything."));
+        add(E_GAP, " ");
+        if (c.disk_mode == WHOLE) {
+            int i = disk_index(c.disk);
+            if (i >= 0) {
+                disk_text(&disks[i], list, sizeof list);
+                snprintf(line, sizeof line, P_("all of %s; swap %d GiB", "all of %s; swap %d GiB", (unsigned long)c.swap_gib),
+                         list, c.swap_gib);
+            } else {
+                snprintf(line, sizeof line, "%s", _("not chosen"));
+            }
+        } else if (c.disk_mode == PARTS) {
+            snprintf(line, sizeof line, _("EFI %s, root %s, swap %s"), c.esp[0] ? c.esp : "?", c.root[0] ? c.root : "?",
+                     c.swap[0] ? c.swap : _("none"));
+        } else {
+            snprintf(line, sizeof line, "%s", _("the filesystems mounted at /mnt and /mnt/efi"));
+        }
+        add_item(E_NOTE, _("Disk"), line);
+        if (c.nextra > 0) {
+            char arr_devs[512] = "";
+            int arr_n = 0;
+            for (int e = 0; e < c.nextra; e++) {
+                const struct extra_disk *ex = &c.extra[e];
+                if (ex->action == EXTRA_ARRAY) {
+                    size_t n = strlen(arr_devs);
+                    snprintf(arr_devs + n, sizeof arr_devs - n, "%s%s", n ? " + " : "", ex->disk);
+                    arr_n++;
+                    continue;
+                }
+                extra_disk_summary(ex, list, sizeof list);
+                snprintf(line, sizeof line, "%s: %s", ex->disk, list);
+                add_item(E_NOTE, _("Storage volume"), line);
+            }
+            if (arr_n > 0) {
+                snprintf(line, sizeof line, _("%s (%s, %s, %s) on %s%s"), c.array_name, vocab_word(&storage_raids, c.array_raid),
+                         venc_name(c.array_encrypt), vocab_word(&storage_roles, c.array_role), arr_devs,
+                         c.array_compute_storage ? _(" [Compute storage]") : "");
+                add_item(E_NOTE, _("Btrfs array"), line);
+            }
+        }
+        if (c.winmaint_disk[0]) {
+            winmaint_label(why, sizeof why);
+            snprintf(line, sizeof line, _("%s, Windows C: %d GiB"), why, c.winmaint_gib);
+            add_item(E_NOTE, _("Maintenance Windows"), line);
+        }
+        add_erased();
+        add_item(E_NOTE, _("Encryption"), c.encrypt == ENC_OFF ? _("off") :
+                 c.encrypt == ENC_PASS ? _("with a passphrase") : _("passphrase and TPM auto-unlock"));
+        if (tpm_setup_mode) {
+            add_item(E_NOTE, _("Secure Boot"), !c.secure_boot ? _("as the firmware has it") :
+                     c.secure_boot_microsoft ? _("this computer's own keys and Microsoft's") :
+                     _("this computer's own keys"));
+        }
+        snprintf(line, sizeof line, _("%s%s%s%s on %s; lock at power-on: %s"), c.user, c.full_name[0] ? " (" : "",
+                 c.full_name, c.full_name[0] ? ")" : "", c.hostname, yes_no(c.boot_lock || c.encrypt == ENC_TPM));
+        add_item(E_NOTE, _("User"), line);
+        snprintf(line, sizeof line, _("%s; keyboard %s; time zone %s; network time %s"), lang_label(c.lang),
+                 c.keymap, zone_label(c.timezone), yes_no(c.ntp));
+        add_item(E_NOTE, _("Region"), line);
+        add_item(E_NOTE, _("Input method"), nimes ? imes[c.ime].text : "-");
+        join_chosen(list, sizeof list, modules, c.module_on, nmodules, ", ", _("none"));
+        add_item(E_NOTE, _("Modules"), list);
+        join_chosen(list, sizeof list, containers, c.container_on, ncontainers, ", ", _("none"));
+        add_item(E_NOTE, _("Programs"), list);
+        snprintf(line, sizeof line, _("%s; packages for %s; own builds for %s"),
+                 !nmachines ? "-" : machines[c.machine].text[0] ? machines[c.machine].text : machines[c.machine].name,
+                 auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto),
+                 auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
+        add_item(E_NOTE, _("System"), line);
+        list[0] = '\0';
+        for (int i = 0; i < nrepos; i++) {
+            size_t n = strlen(list);
+            if (c.repo_on[i]) snprintf(list + n, sizeof list - n, "%s%s", n ? ", " : "", repo_names[i]);
+        }
+        snprintf(line, sizeof line, _("%s; mirrors %s"), list[0] ? list : _("none"),
+                 c.rank ? _("ranked first") : _("as they are"));
+        add_item(E_NOTE, _("Repositories"), line);
+        for (int k = 0; k < 2; k++) {
+            const char *rp = k ? c.apps_repo : c.update_repo, *br = k ? c.apps_branch : c.update_branch;
+            const char *now_txt = k ? apps_text : source_text;
+            int stale = k ? apps_not_newest : source_not_newest;
+            snprintf(line, sizeof line, "%s (%s)", rp, br);
+            add_item(E_NOTE, k ? _("App presets from") : _("Updates from"), line);
+            add_item(E_NOTE, k ? _("App presets") : _("LOCachy source"), strcmp(rp, "off") == 0
+                     ? _("this medium's own (updates are off)")
+                     : _("the newest from the repository above, fetched when it installs"));
+            if (now_txt[0]) {
+                snprintf(line, sizeof line, _("Now: %s"), now_txt);
+                add_wrapped(stale ? E_WARN : E_NOTE, line, width);
+            }
+        }
+        add(E_GAP, " ");
+        add(R_INSTALL, "%s", _("Install"));
+        return;
     }
-    add_next(step);
+    }
+    add(E_GAP, " ");
+    if (step + 1 < NSTEPS) add(R_NEXT, _("Next: %s"), _(step_names[step + 1]));
 }
 
-static void build_start(int width)
+/* Take or release the virtual console, screen, keyboard and pointer devices.
+ * No process 1 lends pointer devices here, so they are opened as it would. */
+static int devices_control(int take)
 {
-    nentries = 0;
-    add(E_TITLE, "%s", _("Install LOCachy on this computer"));
-    add(E_GAP, " ");
-    add_item(R_START_LANG, _("Language"), choice(lang_label(ui_lang)));
-    add_item(R_START_KEYMAP, _("Keyboard layout"), c.keymap);
-    add(E_GAP, " ");
-    add(R_START_INSTALL, "%s", _("Install LOCachy"));
-    add(R_START_TERM, "%s", _("Terminal (a root shell, for repairs)"));
-    add(R_START_RESCUE, "%s", _("Rescue mode"));
-    add(R_START_REBOOT, "%s", _("Reboot"));
-    add(R_START_OFF, "%s", _("Power off"));
-    add(E_GAP, " ");
-    add_wrapped(E_NOTE, _("The terminal is a root shell on this live system: nmtui, cryptsetup, arch-chroot, "
-                          "locachy-install --help. exit comes back here."), width);
-}
-
-/* The pointer: no process 1 lends the devices here, so they are opened
- * as it would lend them. */
-static void take_pointer(void)
-{
+    if (!take) {
+        pointer_release();
+        keys_release();
+        screen_release();
+        return 1;
+    }
+    int vt;
+    if (ioctl(STDIN_FILENO, KDGETMODE, &vt) == 0) {
+        console = STDIN_FILENO;
+        if (ioctl(console, KDGKBMODE, &console_kb) < 0 || console_kb == K_OFF) console_kb = K_UNICODE;
+        ioctl(console, KDSETMODE, KD_GRAPHICS);
+        ioctl(console, KDSKBMODE, K_OFF);
+    }
+    if (!screen_open(BASE_FONT)) return 0;
+    keys_leds(1); /* the console's keyboard, which showed Caps Lock, is off */
+    keys_open();
     char paths[32][POINTER_PATH];
     size_t n = 0;
     pointer_open();
     int *fds = pointer_lend(&n, paths, 32);
     for (size_t i = 0; i < n; i++) pointer_take(fds[i], paths[i]);
     free(fds);
-}
-
-static void devices_control(int take)
-{
-    if (take) {
-        console_take();
-        screen_open(BASE_FONT);
-        keys_open();
-        take_pointer();
-    } else {
-        pointer_release();
-        keys_release();
-        screen_release();
-    }
+    return 1;
 }
 
 /* Another program on the screen (term, nmtui in term): this one gives the
@@ -1394,9 +1339,8 @@ static int run_on_screen(char *const argv[])
 }
 
 static void draw(void);
-static void quit_setup(void);
-static void help_screen(void);
-static void help_cb(void *arg) { (void)arg; help_screen(); }
+static int quit_setup(void *arg);
+static void help_screen(void *arg);
 
 /* A line typed at the bottom via ui_prompt_line: 1 with Enter, 0 with Esc. */
 static int prompt(const char *label, char *text, size_t size, int hidden)
@@ -1406,30 +1350,13 @@ static int prompt(const char *label, char *text, size_t size, int hidden)
     };
     struct ui_prompt p = {
         .title = label, .edit = hidden ? &secret_edit : NULL,
-        .on_help = help_cb,
+        .on_help = help_screen,
     };
     for (;;) {
         int r = ui_prompt_line(&p, text, size);
-        if (r == UI_FORM_QUIT) { quit_setup(); continue; }
+        if (r == UI_FORM_QUIT) { quit_setup(NULL); continue; }
         return r == 1;
     }
-}
-
-/* A secret typed twice: 1 and it in out when both are the same. */
-static int prompt_secret(const char *label, const char *again, char *out, size_t size)
-{
-    char one[256] = "", two[256] = "";
-    int ok = prompt(label, one, sizeof one, 1) && one[0] && prompt(again, two, sizeof two, 1);
-    if (ok && strcmp(one, two) != 0) {
-        tell(1, "%s", _("The two were not the same; nothing changed."));
-        ok = 0;
-    } else if (ok) {
-        base_copy_z(out, size, one);
-        tell(0, "%s", "");
-    }
-    explicit_bzero(one, sizeof one);
-    explicit_bzero(two, sizeof two);
-    return ok;
 }
 
 static void screen_title(const char *title)
@@ -1452,12 +1379,12 @@ static int pick(const char *title, const char *const *items, int n, int current)
         .bar_title = _("installer"), .title = title,
         .empty = _("Nothing has that in its name."),
         .count = n, .initial = current, .filterable = 1,
-        .label = pick_item_label, .on_help = help_cb, .arg = (void *)items,
+        .label = pick_item_label, .on_help = help_screen, .arg = (void *)items,
     };
     int chosen = -1;
     for (;;) {
         int r = ui_pick_run(&p, &chosen);
-        if (r == UI_FORM_QUIT) { quit_setup(); continue; }
+        if (r == UI_FORM_QUIT) { quit_setup(NULL); continue; }
         return r == 1 ? chosen : -1;
     }
 }
@@ -1507,7 +1434,7 @@ static int ask_explicit(const char *bar_title, const char *title, const char *bo
     else base_copy_z(text, sizeof text, qline);
     int r = ui_ask_yes_run(&(struct ui_yes_spec){
         .bar_title = bar_title, .title = title ? title : qline, .text = title ? text : "",
-        .on_help = help_cb,
+        .on_help = help_screen,
     });
     if (r == UI_FORM_QUIT) key_close_kept();
     return r == 1;
@@ -1542,55 +1469,30 @@ static void arg(struct args *a, const char *fmt, ...)
     a->used += (size_t)len + 1;
 }
 
-/* The --extra-volume options (locachy-install's SPEC) and Maintenance Windows'. */
-static void storage_args(struct args *a)
-{
-    char spec[1600], devs[1200] = "";
-    for (int e = 0; e < c.nextra; e++) {
-        const struct extra_disk *ex = &c.extra[e];
-        const char *compute = ex->compute_storage ? ",compute_storage=1" : "";
-        if (ex->action == EXTRA_ATTACH) {
-            snprintf(spec, sizeof spec, "name=%s,mode=attach,dev=%s,role=%s%s", ex->name, ex->part,
-                     vocab_word(&storage_roles, ex->role), compute);
-        } else if (ex->action == EXTRA_FMT_EXT4 || ex->action == EXTRA_FMT_BTRFS) {
-            snprintf(spec, sizeof spec, "name=%s,mode=format,dev=%s,fs=%s,role=%s,encrypt=%s%s", ex->name, ex->disk,
-                     ex->action == EXTRA_FMT_BTRFS ? "btrfs" : "ext4", vocab_word(&storage_roles, ex->role), venc_name(ex->encrypt),
-                     compute);
-        } else {
-            if (ex->action == EXTRA_ARRAY) {
-                size_t n = strlen(devs);
-                snprintf(devs + n, sizeof devs - n, "%s%s", n ? "+" : "", ex->disk);
-            }
-            continue;
-        }
-        arg(a, "--extra-volume=%s", spec);
-    }
-    if (array_member_count() >= 2) {
-        snprintf(spec, sizeof spec, "name=%s,mode=array,devs=%s,raid=%s,role=%s,encrypt=%s%s", c.array_name, devs,
-                 vocab_word(&storage_raids, c.array_raid), vocab_word(&storage_roles, c.array_role), venc_name(c.array_encrypt),
-                 c.array_compute_storage ? ",compute_storage=1" : "");
-        arg(a, "--extra-volume=%s", spec);
-    }
-    if (c.winmaint_disk[0]) {
-        arg(a, "--winmaint-disk=%s", c.winmaint_disk);
-        arg(a, "--winmaint-gib=%d", c.winmaint_gib);
-    }
-}
-
 static int append_common_args(struct args *a, int encrypt_flags, int include_secrets, int include_repos)
 {
     if (include_secrets) {
-        char path[512];
-        if (c.encrypt != ENC_OFF) {
-            if (write_secret("passphrase", c.passphrase, path, sizeof path) < 0) return -1;
-            if (encrypt_flags) {
+        const struct { const char *name, *text, *opt; int active; } secs[2] = {
+            { "passphrase", c.passphrase, "--luks-passphrase-file", c.encrypt != ENC_OFF },
+            { "password", c.password, "--password-file", 1 },
+        };
+        mkdir(RUN_DIR, 0700);
+        for (int i = 0; i < 2; i++) {
+            if (!secs[i].active) continue;
+            char path[512];
+            snprintf(path, sizeof path, "%s/%s", RUN_DIR, secs[i].name);
+            unlink(path);
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) return -1;
+            size_t len = strlen(secs[i].text);
+            int ok = write(fd, secs[i].text, len) == (ssize_t)len;
+            if (close(fd) != 0 || !ok) return -1;
+            if (i == 0 && encrypt_flags) {
                 arg(a, "--encrypt");
                 if (c.encrypt == ENC_TPM) arg(a, "--tpm");
             }
-            arg(a, "--luks-passphrase-file=%s", path);
+            arg(a, "%s=%s", secs[i].opt, path);
         }
-        if (write_secret("password", c.password, path, sizeof path) < 0) return -1;
-        arg(a, "--password-file=%s", path);
     }
     if (include_repos) {
         arg(a, "--update-repo=%s", c.update_repo);
@@ -1601,20 +1503,11 @@ static int append_common_args(struct args *a, int encrypt_flags, int include_sec
     return 0;
 }
 
-static void list_arg(struct args *a, const char *option, const struct named *items, const unsigned char *on, int n)
-{
-    char list[1024] = "";
-    for (int i = 0; i < n; i++) {
-        size_t len = strlen(list);
-        if (on[i]) snprintf(list + len, sizeof list - len, "%s%s", len ? "," : "", items[i].name);
-    }
-    arg(a, "%s=%s", option, list);
-}
-
 /* The options, the secrets written for them: 0; -1 when a secret cannot be
  * written, -2 when the options do not fit (said in the notice). */
 static int install_args(struct args *a, int check)
 {
+    char list[1024];
     a->n = a->overflow = 0;
     a->used = 0;
     arg(a, "%s", INSTALL_CMD);
@@ -1645,8 +1538,10 @@ static int install_args(struct args *a, int check)
     if (!c.ntp) arg(a, "--no-ntp");
     if (nimes) arg(a, "--ime=%s", imes[c.ime].name);
     arg(a, "%s", c.copy_network ? "--copy-network" : "--no-copy-network");
-    list_arg(a, "--features", modules, c.module_on, nmodules);
-    list_arg(a, "--containers", containers, c.container_on, ncontainers);
+    join_chosen(list, sizeof list, modules, c.module_on, nmodules, ",", NULL);
+    arg(a, "--features=%s", list);
+    join_chosen(list, sizeof list, containers, c.container_on, ncontainers, ",", NULL);
+    arg(a, "--containers=%s", list);
     if (c.machine > 0) arg(a, "--machine=%s", machines[c.machine].name);
     arg(a, "--level=%s", c.level == 0 ? "auto" : levels[c.level - 1]);
     arg(a, "--cpu=%s", c.cpu);
@@ -1659,7 +1554,37 @@ static int install_args(struct args *a, int check)
     if (!c.rank) arg(a, "--no-rank-mirrors");
     append_common_args(a, 0, 0, 1);
     if (c.hibernate >= 0) arg(a, "--hibernate-after=%d", c.hibernate);
-    storage_args(a);
+    /* The --extra-volume options (locachy-install's SPEC) and Maintenance Windows'. */
+    char spec[1600], devs[1200] = "";
+    for (int e = 0; e < c.nextra; e++) {
+        const struct extra_disk *ex = &c.extra[e];
+        const char *compute = ex->compute_storage ? ",compute_storage=1" : "";
+        if (ex->action == EXTRA_ATTACH) {
+            snprintf(spec, sizeof spec, "name=%s,mode=attach,dev=%s,role=%s%s", ex->name, ex->part,
+                     vocab_word(&storage_roles, ex->role), compute);
+        } else if (ex->action == EXTRA_FMT_EXT4 || ex->action == EXTRA_FMT_BTRFS) {
+            snprintf(spec, sizeof spec, "name=%s,mode=format,dev=%s,fs=%s,role=%s,encrypt=%s%s", ex->name, ex->disk,
+                     ex->action == EXTRA_FMT_BTRFS ? "btrfs" : "ext4", vocab_word(&storage_roles, ex->role), venc_name(ex->encrypt),
+                     compute);
+        } else {
+            if (ex->action == EXTRA_ARRAY) {
+                size_t n = strlen(devs);
+                snprintf(devs + n, sizeof devs - n, "%s%s", n ? "+" : "", ex->disk);
+            }
+            continue;
+        }
+        arg(a, "--extra-volume=%s", spec);
+    }
+    if (array_member_count() >= 2) {
+        snprintf(spec, sizeof spec, "name=%s,mode=array,devs=%s,raid=%s,role=%s,encrypt=%s%s", c.array_name, devs,
+                 vocab_word(&storage_raids, c.array_raid), vocab_word(&storage_roles, c.array_role), venc_name(c.array_encrypt),
+                 c.array_compute_storage ? ",compute_storage=1" : "");
+        arg(a, "--extra-volume=%s", spec);
+    }
+    if (c.winmaint_disk[0]) {
+        arg(a, "--winmaint-disk=%s", c.winmaint_disk);
+        arg(a, "--winmaint-gib=%d", c.winmaint_gib);
+    }
     if (a->overflow) {
         tell(1, "%s", _("Too many choices to pass to locachy-install; nothing was started."));
         return -2;
@@ -1698,8 +1623,6 @@ static struct base_lines progress = {
     .flags = BASE_LINES_LF | BASE_LINES_CR | BASE_LINES_KEEP_PREFIX, .line = progress_line,
 };
 
-static void stage_go(int s) { if (s > stage) { stage = s; stage_at[s] = base_monotonic(); } }
-
 static int progress_line(const char *s, size_t len, void *arg)
 {
     (void)len; (void)arg;
@@ -1709,7 +1632,10 @@ static int progress_line(const char *s, size_t len, void *arg)
     };
     int n, m;
     for (size_t i = 0; i < sizeof markers / sizeof markers[0]; i++) {
-        if (!strncmp(s, markers[i].prefix, strlen(markers[i].prefix))) { stage_go(markers[i].stage); goto check_err; }
+        if (!strncmp(s, markers[i].prefix, strlen(markers[i].prefix))) {
+            if (markers[i].stage > stage) { stage = markers[i].stage; stage_at[stage] = base_monotonic(); }
+            goto check_err;
+        }
     }
     if (!strncmp(s, "Installation completed.", 23)) completed = 1;
     else if (!strncmp(s, "Source: ", 8)) { base_copy_z(run_source, sizeof run_source, s + 8); run_source_not_newest = 0; }
@@ -1820,31 +1746,6 @@ static void start_install(char *const argv[], int resumed)
     say("installer: installing");
 }
 
-/* A backend can reject a continued run before it reaches the line that says
- * "Continue with" (for example, an old target's app catalog can be rejected
- * while argparse is reconstructing the saved command). The resume record is
- * still the authority in that case. Ask for its public, secret-free status so
- * the person does not lose the c button or get sent back to formatting. */
-static void recover_resume_status(void)
-{
-    char out[8192];
-    char *const argv[] = { INSTALL_CMD, "--resume-status", NULL };
-    if (capture(argv, out, sizeof out, 0) != 0) return;
-    struct json_object *record = json_tokener_parse(out);
-    if (!json_object_is_type(record, json_type_object) || !jlen(jobj_get(record, "argv"))) {
-        if (record) json_object_put(record);
-        return;
-    }
-    const char *phase = jobj_str(record, "phase", "");
-    if (phase[0] && strcmp(phase, "target") && strcmp(phase, "preflight")) {
-        json_object_put(record);
-        return;
-    }
-    if (stopped_installation) json_object_put(stopped_installation);
-    stopped_installation = record;
-    resumable = 1;
-}
-
 /* The installation ended: 0 done, 1 failed/stopped; -1 still going. */
 static int check_install(void)
 {
@@ -1861,63 +1762,27 @@ static int check_install(void)
         say("installer: installation completed");
     } else {
         say("installer: installation failed (%d)", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        if (!resumable) recover_resume_status();
+        /* A backend can reject a continued run before printing "Continue with":
+         * ask for its public, secret-free resume status so c stays available. */
+        if (!resumable) {
+            char out[8192];
+            char *const argv[] = { INSTALL_CMD, "--resume-status", NULL };
+            if (capture(argv, out, sizeof out, 0) == 0) {
+                struct json_object *record = json_tokener_parse(out);
+                const char *phase = jobj_str(record, "phase", "");
+                if (json_object_is_type(record, json_type_object) && jlen(jobj_get(record, "argv")) &&
+                    (!phase[0] || !strcmp(phase, "target") || !strcmp(phase, "preflight"))) {
+                    if (stopped_installation) json_object_put(stopped_installation);
+                    stopped_installation = record;
+                    resumable = 1;
+                } else if (record) {
+                    json_object_put(record);
+                }
+            }
+        }
         mode = nwanted ? M_TRUST : resumable ? M_RESUMABLE : M_FAILED;
     }
     return ok ? 0 : 1;
-}
-
-/* --check with what is chosen: 1 if locachy-install takes it, else 0 and
- * why in the notice. */
-static int check_choices(void)
-{
-    static struct args a;
-    char out[8192];
-    int rc = install_args(&a, 1);
-    if (rc < 0) {
-        remove_secrets();
-        if (rc == -1) tell(1, _("Cannot write %s."), RUN_DIR);
-        return 0;
-    }
-    screen_fill(0, screen_rows() - 1, screen_cols(), 1, BG);
-    screen_text(1, screen_rows() - 1, _("Checking the choices with locachy-install --check..."), ACCENT_TEXT, BG);
-    screen_flush();
-    int status = capture(a.v, out, sizeof out, 1);
-    if (status == 0) return 1;
-    remove_secrets();
-    /* Its last line says why (argparse: "locachy-install: error: ..."). */
-    char *end = out + strlen(out);
-    while (end > out && (end[-1] == '\n' || end[-1] == ' ')) *--end = '\0';
-    char *line = strrchr(out, '\n');
-    tell(1, _("locachy-install does not take it: %s"), line ? line + 1 : out[0] ? out : "?");
-    return 0;
-}
-
-/* The last word before anything is written, on a screen of its own via ui_ask_buttons_run. */
-static int confirm_install(void)
-{
-    say("installer: waiting for erase confirmation");
-    char line[512], title[256], body[3500] = "";
-    int width = screen_cols() - 6;
-    nentries = 0;
-    if (c.disk_mode == WHOLE) {
-        int i = disk_index(c.disk);
-        disk_text(&disks[i], line, sizeof line);
-        snprintf(title, sizeof title, _("Erase %s and install LOCachy on it?"), c.disk);
-        add(E_NOTE, "%s", line);
-    } else if (c.disk_mode == PARTS) {
-        base_copy_z(title, sizeof title, _("Format these partitions and install LOCachy on them?"));
-    } else {
-        base_copy_z(title, sizeof title, _("Install LOCachy into the filesystems mounted at /mnt?"));
-    }
-    add_erased();
-    add(E_GAP, " ");
-    add_wrapped(E_NOTE, _("This cannot be undone. Y erases and installs; N goes back to the summary."), width);
-    size_t used = 0;
-    for (int i = 0; i < nentries && used + 2 < sizeof body; i++) {
-        used += (size_t)snprintf(body + used, sizeof body - used, "%s%s", i ? "\n" : "", entries[i].text);
-    }
-    return ask_explicit(_("installer"), title, body, _("Erase and install?"));
 }
 
 static void power(const char *how)
@@ -1931,8 +1796,9 @@ static void power(const char *how)
 
 /* F1 over the screen, then the screen again; Ctrl+Q or the window's close
  * there quits as anywhere else. */
-static void help_screen(void)
+static void help_screen(void *arg)
 {
+    (void)arg;
     struct ui_help_line rows[16];
     int n = 0;
 #define ROW(k, w) (rows[n++] = (struct ui_help_line){ (k), (w) })
@@ -1969,32 +1835,27 @@ static void help_screen(void)
     else if (mode == M_FAILED) ROW("b", N_("Back to the summary after a failure"));
 #undef ROW
     rows[n] = (struct ui_help_line){ NULL, NULL };
-    if (ui_help(_("Installer keys"), rows) == ACT_QUIT) quit_setup();
+    if (ui_help(_("Installer keys"), rows) == ACT_QUIT) quit_setup(NULL);
     draw();
 }
 
 #ifndef LEAVE_SETUP
 #define LEAVE_SETUP() exit(0)
 #endif
-static void quit_setup(void)
+static int quit_setup(void *arg)
 {
+    (void)arg;
     if (mode == M_RUN) {
         tell(1, "%s", _("The installation is running: setup can be left when it ends."));
         key_close_kept();
-        return;
+        return 0;
     }
     if (mode == M_STEPS && !ask_explicit(NULL, NULL, NULL, _("Leave setup? The choices made here are lost."))) {
         key_close_kept(); /* the answer was no: setup stays */
-        return;
+        return 0;
     }
     LEAVE_SETUP();
-}
-
-static int app_on_quit(void *arg)
-{
-    (void)arg;
-    quit_setup();
-    return 0; /* quit_setup either exits via LEAVE_SETUP() or keeps setup open */
+    return 0;
 }
 
 static int entry_is_title(int k, void *arg) { (void)arg; return k < 0 || k >= nentries || entries[k].id <= 0; }
@@ -2021,36 +1882,6 @@ static void copy_text(int primary, const char *text)
 }
 
 #define COPY_OUTPUT_MAX (256 * 1024)
-static void copy_output(void)
-{
-    char path[512];
-    snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    off_t end = fd < 0 ? 0 : lseek(fd, 0, SEEK_END);
-    if (fd < 0 || end <= 0) {
-        if (fd >= 0) close(fd);
-        tell(1, "%s", _("There is no output to copy yet."));
-        return;
-    }
-    off_t start = end > COPY_OUTPUT_MAX ? end - COPY_OUTPUT_MAX : 0;
-    size_t size = (size_t)(end - start);
-    char *text = malloc(size + 1);
-    ssize_t got = text ? pread(fd, text, size, start) : -1;
-    close(fd);
-    if (got <= 0) {
-        free(text);
-        tell(1, "%s", _("There is no output to copy yet."));
-        return;
-    }
-    text[got] = '\0';
-    char *from = text;
-    if (start > 0) {
-        char *nl = memchr(text, '\n', (size_t)got);
-        from = nl ? nl + 1 : text;
-    }
-    copy_text(0, from);
-    free(text);
-}
 
 static struct ui_kv_row out_pane_line(int index, char *buf, size_t size, void *arg)
 {
@@ -2148,7 +1979,7 @@ enum {
 struct ibtn_spec { int id; const char *label; };
 static struct ui_app_button footer_btns[8];
 
-static void configure_app(void)
+static void draw(void)
 {
     static const struct ibtn_spec
         b_start[] = { { IBTN_CHOOSE, N_("Enter: choose") }, { IBTN_HELP, N_("F1: help") }, { IBTN_QUIT, N_("Ctrl+Q: quit") }, { 0, NULL } },
@@ -2173,8 +2004,8 @@ static void configure_app(void)
     app.notice_role = notice_error ? THEME_ERROR : THEME_ACCENT_TEXT;
     app.timeout_ms = job ? 500 : 1000;
     app.single_click_activate = app.wheel_moves_sel = 1;
-    app.on_help = help_cb;
-    app.on_quit = app_on_quit;
+    app.on_help = help_screen;
+    app.on_quit = quit_setup;
     app.buttons = footer_btns;
     app.nbuttons = nb;
 
@@ -2193,9 +2024,7 @@ static void configure_app(void)
         app.list_is_title = entry_is_title;
         app.pane = NULL;
         app.pane_visible = 0;
-        int width = cols - (sw ? sw + 2 : 0) - 4;
-        if (mode == M_START) build_start(width);
-        else build_step(step, width);
+        build_step(mode == M_START ? -1 : step, cols - (sw ? sw + 2 : 0) - 4);
         app.list_count = nentries;
         app.list_sel = -1;
         for (int k = 0; k < nentries; k++) {
@@ -2242,11 +2071,6 @@ static void configure_app(void)
                  _("Output: %s   %s   Ctrl+A, Ctrl+C: copy all   PgUp/PgDn: scroll"), logp, where);
         app.pane_title = pane_title_buf;
     }
-}
-
-static void draw(void)
-{
-    configure_app();
     if (mode_is[mode] & MODE_OUTCOME) textsel_frame();
     ui_app_draw(&app);
     if (mode_is[mode] & MODE_OUTCOME) {
@@ -2300,61 +2124,62 @@ static void reread(void)
     if (c.winmaint_gib < winmaint_min_gib || c.winmaint_gib > winmaint_max_gib) c.winmaint_gib = winmaint_default_gib;
 }
 
-/* The layout chosen: the installer types as it does from now on, as the
- * installed system will (its disk passphrase prompt too), with the key table
- * keytable writes for it; the live system's, so the rescue terminal does too.
- * A passphrase or password typed with another layout is set again. */
-static void choose_keymap(void)
-{
-    static const char *items[MAX_LIST];
-    int current = 0;
-    char next[512], out[512];
-    if (!described) reread();
-    for (int i = 0; i < nkeymaps; i++) {
-        items[i] = keymaps[i];
-        if (strcmp(keymaps[i], c.keymap) == 0) current = i;
-    }
-    int got = pick(_("Keyboard layout: this installer, the disk passphrase at boot and the system type with it"),
-                   items, nkeymaps, current);
-    if (got < 0 || strcmp(keymaps[got], c.keymap) == 0) return;
-    snprintf(next, sizeof next, "%s.next", KEYMAP_TABLE);
-    char *const argv[] = { KEYTABLE, keymaps[got], next, NULL };
-    if (capture(argv, out, sizeof out, 1) != 0 || keys_layout_load(next) < 0) {
-        tell(1, _("No key table for %s: %s"), keymaps[got], out);
-        remove(next);
-        keys_layout_load(KEYMAP_TABLE); /* the layout before (US, without its table) */
-        return;
-    }
-    rename(next, KEYMAP_TABLE);
-    base_copy_z(c.keymap, sizeof c.keymap, keymaps[got]);
-    say("installer: keymap %s", c.keymap);
-    if (c.passphrase[0] || c.password[0]) {
-        memset(c.passphrase, 0, sizeof c.passphrase);
-        memset(c.password, 0, sizeof c.password);
-        tell(0, "%s", _("The passphrase and the password were typed with the other layout: set them again."));
-    }
-}
-
 #include "installer-session.inc"
 
 static void begin_install_current(void)
 {
     static struct args a;
-    char why[256];
-    int s = first_problem();
-    if (s >= 0) {
-        problem(s, why, sizeof why);
-        tell(1, "%s: %s", _(step_names[s]), why);
-        go_step(s);
+    char why[256], out[8192];
+    for (int s = 0; s < NSTEPS; s++) {
+        if (problem(s, why, sizeof why)) {
+            tell(1, "%s: %s", _(step_names[s]), why);
+            go_step(s);
+            return;
+        }
+    }
+    int rc = install_args(&a, 1);
+    if (rc < 0) {
+        remove_secrets();
+        if (rc == -1) tell(1, _("Cannot write %s."), RUN_DIR);
         return;
     }
-    if (!check_choices()) return;
-    if (!confirm_install()) {
+    screen_fill(0, screen_rows() - 1, screen_cols(), 1, BG);
+    screen_text(1, screen_rows() - 1, _("Checking the choices with locachy-install --check..."), ACCENT_TEXT, BG);
+    screen_flush();
+    if (capture(a.v, out, sizeof out, 1) != 0) {
+        remove_secrets();
+        char *end = out + strlen(out);
+        while (end > out && (end[-1] == '\n' || end[-1] == ' ')) *--end = '\0';
+        char *line = strrchr(out, '\n');
+        tell(1, _("locachy-install does not take it: %s"), line ? line + 1 : out[0] ? out : "?");
+        return;
+    }
+    say("installer: waiting for erase confirmation");
+    char line[512], title[256], body[3500] = "";
+    int width = screen_cols() - 6;
+    nentries = 0;
+    if (c.disk_mode == WHOLE) {
+        disk_text(&disks[disk_index(c.disk)], line, sizeof line);
+        snprintf(title, sizeof title, _("Erase %s and install LOCachy on it?"), c.disk);
+        add(E_NOTE, "%s", line);
+    } else if (c.disk_mode == PARTS) {
+        base_copy_z(title, sizeof title, _("Format these partitions and install LOCachy on them?"));
+    } else {
+        base_copy_z(title, sizeof title, _("Install LOCachy into the filesystems mounted at /mnt?"));
+    }
+    add_erased();
+    add(E_GAP, " ");
+    add_wrapped(E_NOTE, _("This cannot be undone. Y erases and installs; N goes back to the summary."), width);
+    size_t used = 0;
+    for (int i = 0; i < nentries && used + 2 < sizeof body; i++) {
+        used += (size_t)snprintf(body + used, sizeof body - used, "%s%s", i ? "\n" : "", entries[i].text);
+    }
+    if (!ask_explicit(_("installer"), title, body, _("Erase and install?"))) {
         remove_secrets();
         tell(0, "%s", _("Nothing was written."));
         return;
     }
-    int rc = install_args(&a, 0);
+    rc = install_args(&a, 0);
     if (rc < 0) {
         remove_secrets();
         if (rc == -1) tell(1, _("Cannot write %s."), RUN_DIR);
@@ -2408,11 +2233,6 @@ struct extra_disk_form {
     const char *eitems[3];
 };
 
-static int extra_disk_is_vol(int action)
-{
-    return action == EXTRA_ATTACH || action == EXTRA_FMT_EXT4 || action == EXTRA_FMT_BTRFS;
-}
-
 static int extra_disk_fmt_part(int idx, char *buf, size_t size, void *arg)
 {
     (void)idx;
@@ -2435,7 +2255,7 @@ static int extra_disk_form_rebuild(struct ui_field *out, int max, void *arg)
         .id = EDF_PART, .label = _("Partition to attach (existing data is kept)"),
         .kind = UI_FIELD_ACTION, .format = extra_disk_fmt_part,
     };
-    if (extra_disk_is_vol(f->action)) {
+    if (f->action >= EXTRA_ATTACH && f->action <= EXTRA_FMT_BTRFS) {
         if (n < max) out[n++] = (struct ui_field){
             .id = EDF_NAME, .label = _("Volume name:"), .kind = UI_FIELD_TEXT,
             .text = f->name, .text_size = sizeof f->name,
@@ -2463,14 +2283,14 @@ static int extra_disk_form_action(int id, int key, int mods, int dir, void *arg)
 {
     (void)mods;
     struct extra_disk_form *f = arg;
-    int act = key == '\n' || key == ' ' || key == K_POINTER;
-    if (id == EDF_PART && act) {
+    int pressed = key == '\n' || key == ' ' || key == K_POINTER;
+    if (id == EDF_PART && pressed) {
         f->notice[0] = '\0';
         if (!pick_part(_("Partition to attach (existing data is kept)"), f->part, sizeof f->part, 0, f->d) &&
             notice[0]) base_copy_z(f->notice, sizeof f->notice, notice);
         return 1;
     }
-    if ((act || dir) && id != EDF_SAVE) f->notice[0] = '\0';
+    if ((pressed || dir) && id != EDF_SAVE) f->notice[0] = '\0';
     return 0;
 }
 
@@ -2478,7 +2298,7 @@ static int extra_disk_form_validate(void *arg)
 {
     struct extra_disk_form *f = arg;
     f->notice[0] = '\0';
-    if (!extra_disk_is_vol(f->action)) return 1;
+    if (f->action < EXTRA_ATTACH || f->action > EXTRA_FMT_BTRFS) return 1;
     if (f->action == EXTRA_ATTACH) {
         const struct part *p = f->part[0] ? find_part(f->part) : NULL;
         if (!p || !part_attachable(p)) {
@@ -2560,14 +2380,14 @@ static void configure_extra_disk(int di)
         .rebuild = extra_disk_form_rebuild,
         .on_action = extra_disk_form_action,
         .validate = extra_disk_form_validate,
-        .on_help = help_cb,
+        .on_help = help_screen,
         .tab_nav = 1,
         .arg = &f,
     };
     int res;
     for (;;) {
         res = ui_form_run(&form);
-        if (res == UI_FORM_QUIT) { quit_setup(); continue; }
+        if (res == UI_FORM_QUIT) { quit_setup(NULL); continue; }
         break;
     }
     if (res != 1) return;
@@ -2634,75 +2454,6 @@ static int winmaint_effective_max_gib(void)
     return limit;
 }
 
-static void cycle_winmaint_disk(int dir)
-{
-    const char *opts[MAX_DISKS + 2];
-    int n = 0, cur = 0;
-    opts[n++] = "";
-    if (c.disk_mode == WHOLE && c.disk[0]) opts[n++] = c.disk;
-    for (int i = 0; i < ndisks; i++) {
-        if (!is_secondary_disk(i)) continue;
-        opts[n++] = disks[i].path;
-    }
-    for (int i = 0; i < n; i++) {
-        if (strcmp(opts[i], c.winmaint_disk) == 0) { cur = i; break; }
-    }
-    int next = (cur + n + dir) % n;
-    base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, opts[next]);
-    if (c.winmaint_disk[0]) {
-        int hi = winmaint_effective_max_gib();
-        if (c.winmaint_gib < winmaint_min_gib) {
-            c.winmaint_gib = (hi >= winmaint_default_gib || hi < winmaint_min_gib) ? winmaint_default_gib : winmaint_min_gib;
-        }
-        if (hi >= winmaint_min_gib && c.winmaint_gib > hi) {
-            c.winmaint_gib = hi;
-        }
-    }
-}
-
-static void change_winmaint_gib(int key, int dir)
-{
-    static const int presets[] = { 40, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096 };
-    int lo = winmaint_min_gib, hi = winmaint_effective_max_gib();
-    int clamp_hi = hi >= lo ? hi : winmaint_max_gib;
-    if (key != K_LEFT && key != K_RIGHT) {
-        char text[32];
-        snprintf(text, sizeof text, "%d", c.winmaint_gib);
-        if (prompt(_("Windows C: size in GiB:"), text, sizeof text, 0)) {
-            int val = atoi(text);
-            c.winmaint_gib = val < lo ? lo : val > clamp_hi ? clamp_hi : val;
-        }
-        return;
-    }
-    int steps[16], nsteps = 0, cand[16] = { lo, winmaint_default_gib }, ncand = 2;
-    for (size_t i = 0; i < sizeof presets / sizeof presets[0]; i++) cand[ncand++] = presets[i];
-    for (int i = 0; i < ncand; i++) {
-        int v = cand[i], dup = 0;
-        if (v < lo || v > hi) continue;
-        for (int j = 0; j < nsteps; j++) dup |= steps[j] == v;
-        if (!dup && nsteps < 16) {
-            int pos = nsteps++;
-            while (pos > 0 && steps[pos - 1] > v) { steps[pos] = steps[pos - 1]; pos--; }
-            steps[pos] = v;
-        }
-    }
-    if (!nsteps) steps[nsteps++] = lo;
-    int cur = 0;
-    for (int i = 0; i < nsteps; i++) if (steps[i] <= c.winmaint_gib) cur = i;
-    c.winmaint_gib = steps[(cur + nsteps + dir) % nsteps];
-}
-
-/* The rows Left and Right change in place (elsewhere Left goes to the
- * steps). */
-static int is_choice(int id)
-{
-    return (id > 0 && id < R_INSTALL && wizard_fields[id].kind == UI_FIELD_TOGGLE) ||
-           id == R_START_LANG || id == R_DISK_MODE || id == R_SWAP || id == R_ENC || id == R_LANG ||
-           id == R_IME || id == R_MACHINE || id == R_LEVEL || (id >= R_REPO && id < R_REPO + 4) ||
-           id == R_ARR_RAID || id == R_ARR_ROLE || id == R_ARR_ENC || id == R_ARR_COMPUTE ||
-           id == R_WINMAINT_DISK || id == R_WINMAINT_GIB;
-}
-
 static void act(int id, int key)
 {
     int dir = key == K_LEFT ? -1 : 1;
@@ -2714,7 +2465,13 @@ static void act(int id, int key)
             int *on = (int *)value;
             if (id != R_LOCK || c.encrypt != ENC_TPM) *on = !*on;
         } else if (id == R_PASS || id == R_PASSWORD) {
-            prompt_secret(_(spec->prompt), _("The same again:"), value, spec->size);
+            char one[256] = "", two[256] = "";
+            int ok = prompt(_(spec->prompt), one, sizeof one, 1) && one[0] &&
+                     prompt(_("The same again:"), two, sizeof two, 1);
+            if (ok && strcmp(one, two) != 0) tell(1, "%s", _("The two were not the same; nothing changed."));
+            else if (ok) { base_copy_z(value, spec->size, one); tell(0, "%s", ""); }
+            explicit_bzero(one, sizeof one);
+            explicit_bzero(two, sizeof two);
         } else {
             prompt(_(spec->prompt), value, spec->size, 0);
         }
@@ -2726,7 +2483,37 @@ static void act(int id, int key)
         set_ui_language();
         if (!c.lang_touched) { c.lang = ui_lang; follow_language(); }
         break;
-    case R_START_KEYMAP: choose_keymap(); break;
+    case R_START_KEYMAP: {
+        /* The layout chosen: installer, disk passphrase prompt and rescue terminal type with it. */
+        static const char *items[MAX_LIST];
+        int current = 0;
+        char next[512], out[512];
+        if (!described) reread();
+        for (int i = 0; i < nkeymaps; i++) {
+            items[i] = keymaps[i];
+            if (strcmp(keymaps[i], c.keymap) == 0) current = i;
+        }
+        int got = pick(_("Keyboard layout: this installer, the disk passphrase at boot and the system type with it"),
+                       items, nkeymaps, current);
+        if (got < 0 || strcmp(keymaps[got], c.keymap) == 0) break;
+        snprintf(next, sizeof next, "%s.next", KEYMAP_TABLE);
+        char *const argv[] = { KEYTABLE, keymaps[got], next, NULL };
+        if (capture(argv, out, sizeof out, 1) != 0 || keys_layout_load(next) < 0) {
+            tell(1, _("No key table for %s: %s"), keymaps[got], out);
+            remove(next);
+            keys_layout_load(KEYMAP_TABLE); /* the layout before (US, without its table) */
+            break;
+        }
+        rename(next, KEYMAP_TABLE);
+        base_copy_z(c.keymap, sizeof c.keymap, keymaps[got]);
+        say("installer: keymap %s", c.keymap);
+        if (c.passphrase[0] || c.password[0]) {
+            memset(c.passphrase, 0, sizeof c.passphrase);
+            memset(c.password, 0, sizeof c.password);
+            tell(0, "%s", _("The passphrase and the password were typed with the other layout: set them again."));
+        }
+        break;
+    }
     case R_START_INSTALL:
         if (!described) reread();
         if (described) { mode = M_STEPS; go_step(S_NETWORK); }
@@ -2778,8 +2565,52 @@ static void act(int id, int key)
             if (c.array_compute_storage) clear_other_compute_storage(-1, 1);
         }
         break;
-    case R_WINMAINT_DISK: cycle_winmaint_disk(dir); break;
-    case R_WINMAINT_GIB: change_winmaint_gib(key, dir); break;
+    case R_WINMAINT_DISK: {
+        const char *opts[MAX_DISKS + 2];
+        int n = 0, cur = 0;
+        opts[n++] = "";
+        if (c.disk_mode == WHOLE && c.disk[0]) opts[n++] = c.disk;
+        for (int i = 0; i < ndisks; i++) if (is_secondary_disk(i)) opts[n++] = disks[i].path;
+        for (int i = 0; i < n; i++) if (strcmp(opts[i], c.winmaint_disk) == 0) { cur = i; break; }
+        base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, opts[(cur + n + dir) % n]);
+        if (c.winmaint_disk[0]) {
+            int hi = winmaint_effective_max_gib();
+            if (c.winmaint_gib < winmaint_min_gib)
+                c.winmaint_gib = (hi >= winmaint_default_gib || hi < winmaint_min_gib) ? winmaint_default_gib : winmaint_min_gib;
+            if (hi >= winmaint_min_gib && c.winmaint_gib > hi) c.winmaint_gib = hi;
+        }
+        break;
+    }
+    case R_WINMAINT_GIB: {
+        static const int presets[] = { 40, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096 };
+        int lo = winmaint_min_gib, hi = winmaint_effective_max_gib();
+        int clamp_hi = hi >= lo ? hi : winmaint_max_gib;
+        if (key != K_LEFT && key != K_RIGHT) {
+            snprintf(text, sizeof text, "%d", c.winmaint_gib);
+            if (prompt(_("Windows C: size in GiB:"), text, sizeof text, 0)) {
+                int val = atoi(text);
+                c.winmaint_gib = val < lo ? lo : val > clamp_hi ? clamp_hi : val;
+            }
+            break;
+        }
+        int steps[16], nsteps = 0, cand[16] = { lo, winmaint_default_gib }, ncand = 2;
+        for (size_t i = 0; i < sizeof presets / sizeof presets[0]; i++) cand[ncand++] = presets[i];
+        for (int i = 0; i < ncand; i++) {
+            int v = cand[i], dup = 0;
+            if (v < lo || v > hi) continue;
+            for (int j = 0; j < nsteps; j++) dup |= steps[j] == v;
+            if (!dup && nsteps < 16) {
+                int pos = nsteps++;
+                while (pos > 0 && steps[pos - 1] > v) { steps[pos] = steps[pos - 1]; pos--; }
+                steps[pos] = v;
+            }
+        }
+        if (!nsteps) steps[nsteps++] = lo;
+        int cur = 0;
+        for (int i = 0; i < nsteps; i++) if (steps[i] <= c.winmaint_gib) cur = i;
+        c.winmaint_gib = steps[(cur + nsteps + dir) % nsteps];
+        break;
+    }
     case R_RESCAN: reread(); break;
     case R_ENC: { int n = tpm_usable ? 3 : 2; c.encrypt = (c.encrypt + n + dir) % n; break; }
     case R_LANG:
@@ -2847,7 +2678,33 @@ static void handle_outcome_key(int key, int mods)
     }
     if (is_copy) {
         if (select_all) {
-            copy_output();
+            char path[512];
+            snprintf(path, sizeof path, "%s/%s", RUN_DIR, INSTALL_LOG);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            off_t end = fd < 0 ? 0 : lseek(fd, 0, SEEK_END);
+            if (fd < 0 || end <= 0) {
+                if (fd >= 0) close(fd);
+                tell(1, "%s", _("There is no output to copy yet."));
+                return;
+            }
+            off_t start = end > COPY_OUTPUT_MAX ? end - COPY_OUTPUT_MAX : 0;
+            size_t size = (size_t)(end - start);
+            char *text = malloc(size + 1);
+            ssize_t got = text ? pread(fd, text, size, start) : -1;
+            close(fd);
+            if (got <= 0) {
+                free(text);
+                tell(1, "%s", _("There is no output to copy yet."));
+                return;
+            }
+            text[got] = '\0';
+            char *from = text;
+            if (start > 0) {
+                char *nl = memchr(text, '\n', (size_t)got);
+                from = nl ? nl + 1 : text;
+            }
+            copy_text(0, from);
+            free(text);
         } else {
             char *text = textsel_get();
             if (text && text[0]) copy_text(0, text);
@@ -2926,8 +2783,8 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         if (index > 0 && index < (int)(sizeof btn_outcome_key / sizeof btn_outcome_key[0]) && btn_outcome_key[index])
             handle_outcome_key(btn_outcome_key[index], 0);
         else if (index == IBTN_CHOOSE) act(selected, '\n');
-        else if (index == IBTN_HELP) help_screen();
-        else if (index == IBTN_QUIT) quit_setup();
+        else if (index == IBTN_HELP) help_screen(NULL);
+        else if (index == IBTN_QUIT) quit_setup(NULL);
         else if (index == IBTN_STEPS && mode == M_STEPS)
             a->focus = app.focus == UI_FOCUS_LIST ? UI_FOCUS_SIDEBAR : UI_FOCUS_LIST;
         else if ((index == IBTN_PREV || index == IBTN_NEXT) && mode == M_STEPS)
@@ -2935,19 +2792,26 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         else if (index == IBTN_START) go_start(a);
         return UI_APP_REDRAW;
     }
-    case UI_APP_EV_KEY:
+    case UI_APP_EV_KEY: {
         if (mode_is[mode] & MODE_OUTCOME) { handle_outcome_key(key, mods); return UI_APP_REDRAW; }
         if (key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META))) return UI_APP_CONT;
         if (mode == M_STEPS && app.focus != UI_FOCUS_LIST) {
             if (key == ' ') { a->focus = UI_FOCUS_LIST; return UI_APP_REDRAW; }
             return UI_APP_CONT;
         }
-        if (key == ' ' || ((key == K_LEFT || key == K_RIGHT) && is_choice(selected))) {
+        int id = selected;
+        int choice_row = (id > 0 && id < R_INSTALL && wizard_fields[id].kind == UI_FIELD_TOGGLE) ||
+                         id == R_START_LANG || id == R_DISK_MODE || id == R_SWAP || id == R_ENC || id == R_LANG ||
+                         id == R_IME || id == R_MACHINE || id == R_LEVEL || (id >= R_REPO && id < R_REPO + 4) ||
+                         id == R_ARR_RAID || id == R_ARR_ROLE || id == R_ARR_ENC || id == R_ARR_COMPUTE ||
+                         id == R_WINMAINT_DISK || id == R_WINMAINT_GIB;
+        if (key == ' ' || ((key == K_LEFT || key == K_RIGHT) && choice_row)) {
             act(selected, key);
             return UI_APP_REDRAW;
         }
         if (mode == M_STEPS && key == K_LEFT) { a->focus = UI_FOCUS_SIDEBAR; return UI_APP_REDRAW; }
         break;
+    }
     default: break;
     }
     return UI_APP_CONT;
@@ -3028,18 +2892,14 @@ int main(int argc, char **argv)
         ui_lang = 0;
         set_ui_language();
     }
-    console_take();
     atexit(at_exit);
     static const int fatal[] = { SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
     for (size_t i = 0; i < sizeof fatal / sizeof fatal[0]; i++) signal(fatal[i], on_fatal);
-    if (!screen_open(BASE_FONT)) {
+    if (!devices_control(1)) {
         console_restore();
         fprintf(stderr, "installer: no screen to use; locachy-install --help is the installer on the console\n");
         return 1;
     }
-    keys_leds(1); /* the console's keyboard, which showed Caps Lock, is off */
-    keys_open();
-    take_pointer();
     say("installer: started");
     reread();
     tell(0, "%s", "");

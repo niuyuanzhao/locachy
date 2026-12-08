@@ -203,19 +203,24 @@ check "no window: focused -> ok ($reply)" "[ \"$reply\" = ok ]"
 
 echo "== 3. screens"
 sleep 0.2
-check "monitors.conf applied at start" "since start | grep -q \"labwc-control: HEADLESS-1 1280x720 scale 1.25 at 0,0\" && since start | grep -q \"HEADLESS-2 1280x720 scale 1.50 at 1024,0\" && since start | grep -q \"screens configured\""
+check "monitors.conf applied at start" "since start | grep -q \"labwc-control: HEADLESS-1 1280x720 scale 1.25 transform 0 at 0,0\" && since start | grep -q \"HEADLESS-2 1280x720 scale 1.50 transform 0 at 1024,0\" && since start | grep -q \"screens configured\""
 printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=left,preferred,1.75\n" >/etc/locachy/monitors.conf
 mark reload
 reply=$(request reload-monitors)
 sleep 0.3
 check "reload-monitors -> ok ($reply)" "[ \"$reply\" = \"ok monitors\" ]"
-check "new placement applied (left, 1.75)" "since reload | grep -q \"HEADLESS-2 1280x720 scale 1.75 at 0,0\" && since reload | grep -q \"HEADLESS-1 1280x720 scale 1.00 at 731,0\" && since reload | grep -q \"screens configured\""
+check "new placement applied (left, 1.75)" "since reload | grep -q \"HEADLESS-2 1280x720 scale 1.75 transform 0 at 0,0\" && since reload | grep -q \"HEADLESS-1 1280x720 scale 1.00 transform 0 at 731,0\" && since reload | grep -q \"screens configured\""
 # As settings writes it (while the shared display is frozen): no request.
 mark watch
 printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=above,preferred,1\n" >/etc/locachy/monitors.conf.tmp
 mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
 sleep 1
-check "a changed monitors.conf is applied by itself (above)" "since watch | grep -q \"HEADLESS-2 1280x720 scale 1.00 at 0,0\" && since watch | grep -q \"HEADLESS-1 1280x720 scale 1.00 at 0,720\" && since watch | grep -q \"screens configured\""
+check "a changed monitors.conf is applied by itself (above)" "since watch | grep -q \"HEADLESS-2 1280x720 scale 1.00 transform 0 at 0,0\" && since watch | grep -q \"HEADLESS-1 1280x720 scale 1.00 transform 0 at 0,720\" && since watch | grep -q \"screens configured\""
+mark rotate
+printf "HEADLESS-1=origin,1280x720,1,transform=90\nHEADLESS-2=right,preferred,1\n" >/etc/locachy/monitors.conf.tmp
+mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
+sleep 1
+check "transform=90 swaps logical width for neighbour placement" "since rotate | grep -q \"HEADLESS-1 1280x720 scale 1.00 transform 1 at 0,0\" && since rotate | grep -q \"HEADLESS-2 1280x720 scale 1.00 transform 0 at 720,0\" && since rotate | grep -q \"screens configured\""
 
 echo "== 4. locachy-bar"
 printf "HEADLESS-1=origin,1280x720,1\nHEADLESS-2=right,preferred,1\n" >/etc/locachy/monitors.conf

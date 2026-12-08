@@ -1,0 +1,36 @@
+--- a/src/view.c
++++ b/src/view.c
+@@ -1793,6 +1793,33 @@ view_adjust_for_layout_change(struct view *view)
+ 		/* Ensure view is on-screen */
+ 		adjust_floating_geometry(view, &new_geo,
+ 			/* midpoint_visibility */ true);
++		/*
++		 * LOCachy: when a docked layer-shell surface (such as the
++		 * on-screen keyboard) shrinks the output's usable area, lift
++		 * and clamp floating windows inside it. Because
++		 * adjusting_for_layout_change is true, last_placement stays
++		 * intact and the window restores once exclusive_zone clears.
++		 */
++		if (output_is_usable(view->output) && !view->fullscreen
++				&& window_rules_get_property(view, "fixedPosition") != LAB_PROP_TRUE
++				&& !view_has_strut_partial(view)) {
++			struct wlr_box usable = output_usable_area_in_layout_coords(view->output);
++			struct border margin = ssd_get_margin(view->ssd);
++			int avail_w = usable.width - margin.left - margin.right;
++			int avail_h = usable.height - margin.top - margin.bottom;
++			if (avail_w > 0 && avail_h > 0) {
++				if (new_geo.width > avail_w) {
++					new_geo.width = avail_w;
++				}
++				if (new_geo.height > avail_h) {
++					new_geo.height = avail_h;
++				}
++				if (new_geo.y + new_geo.height + margin.bottom > usable.y + usable.height) {
++					new_geo.y = MAX(usable.y + margin.top,
++						usable.y + usable.height - margin.bottom - new_geo.height);
++				}
++			}
++		}
+ 		view_move_resize(view, new_geo);
+ 	}
+

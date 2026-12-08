@@ -19,27 +19,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* In the child, before exec: every step works, or it exits. */
-static void child(int ipc, int transport, int render_fd, uid_t uid, gid_t gid)
-{
-    const struct base_fd_map map[] = {
-        { BASE_FD_NULL, 0 }, { BASE_FD_NULL, 1 }, { BASE_FD_NULL, 2 },
-        { ipc, EXTDISPLAY_IPC_FD }, { transport, EXTDISPLAY_TRANSPORT_FD },
-        { render_fd, EXTDISPLAY_RENDER_FD },
-    };
-    const struct base_child_sandbox sandbox = { .uid = uid, .gid = gid, .cwd = "/",
-        .flags = BASE_SANDBOX_SESSION | BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
-    sigset_t none;
-    sigemptyset(&none);
-    if (transport < 0 || base_child_prepare_fds(map, sizeof map / sizeof map[0] - (render_fd < 0), 3) < 0 ||
-        sigprocmask(SIG_SETMASK, &none, NULL) < 0 ||
-        base_child_apply_sandbox(&sandbox, 0) < 0 || setuid(0) == 0) _exit(127);
-    char *const argv[] = { "extdisplay-worker", NULL };
-    char *const env[] = { "LANG=C", "PATH=/usr/bin", NULL };
-    execve(EXTDISPLAY_WORKER_PATH, argv, env);
-    _exit(127);
-}
-
 pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
 {
     int sv[2];
@@ -60,7 +39,25 @@ pid_t extdisplay_worker_spawn_hw(int transport, int render_fd, int *ipc)
         (void)setsockopt(sv[i], SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
     }
     pid_t pid = fork();
-    if (pid == 0) child(sv[1], transport, render_fd, uid, gid);
+    if (pid == 0) {
+        /* In the child, before exec: every step works, or it exits. */
+        const struct base_fd_map map[] = {
+            { BASE_FD_NULL, 0 }, { BASE_FD_NULL, 1 }, { BASE_FD_NULL, 2 },
+            { sv[1], EXTDISPLAY_IPC_FD }, { transport, EXTDISPLAY_TRANSPORT_FD },
+            { render_fd, EXTDISPLAY_RENDER_FD },
+        };
+        const struct base_child_sandbox sandbox = { .uid = uid, .gid = gid, .cwd = "/",
+            .flags = BASE_SANDBOX_SESSION | BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
+        sigset_t none;
+        sigemptyset(&none);
+        if (transport < 0 || base_child_prepare_fds(map, sizeof map / sizeof map[0] - (render_fd < 0), 3) < 0 ||
+            sigprocmask(SIG_SETMASK, &none, NULL) < 0 ||
+            base_child_apply_sandbox(&sandbox, 0) < 0 || setuid(0) == 0) _exit(127);
+        char *const argv[] = { "extdisplay-worker", NULL };
+        char *const env[] = { "LANG=C", "PATH=/usr/bin", NULL };
+        execve(EXTDISPLAY_WORKER_PATH, argv, env);
+        _exit(127);
+    }
     close(sv[1]);
     if (pid < 0) {
         close(sv[0]);

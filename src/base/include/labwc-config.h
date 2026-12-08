@@ -8,7 +8,7 @@ struct labwc_render_spec {
     const char *template_path;
     /* Comma/space-separated key specs. NULL uses key defaults, except IME:
      * NULL or empty leaves its bindings out. An empty value disables a key. */
-    const char *terminal, *home, *lock, *search, *ime;
+    const char *terminal, *home, *lock, *search, *tablet, *ime;
     int full; /* false: key bindings only (seat fallback) */
     int pointer_speed_tenths;
     enum labwc_click_mode clicks;

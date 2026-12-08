@@ -95,211 +95,154 @@ static int hexval(char c)
 }
 
 /* KateRegExpSearch::buildReplacement: goodies are the replacement's own
- * (case conversion, the counter); without them it reads escape sequences. */
-static void build(struct out *o, const char *in, struct search *s, struct buffer *b, int counter, int goodies)
+ * (case conversion, the counter); without them it reads escape sequences.
+ * Returns a NUL-terminated buffer with *len bytes, or NULL on OOM. */
+static char *build(const char *in, struct search *s, struct buffer *b, int counter, int goodies, size_t *out_len)
 {
-    size_t len = strlen(in);
-    for (size_t i = 0; i < len;) {
-        if (in[i] != '\\') {
-            out_text(o, in + i, 1);
-            i++;
-            continue;
-        }
-        if (i + 1 >= len) {
-            out_text(o, in + i, 1);
-            i++;
-            continue;
-        }
-        char c = in[i + 1];
-        int cap = -1;
-        size_t digits_from = 0, digits_to = 0; /* a \{nnn} number, as text when it names no group */
-        if (c == '0') {
-            /* \0ooo (first digit 0..3), else the whole match */
-            if (i + 4 < len && in[i + 2] >= '0' && in[i + 2] <= '3' && in[i + 3] >= '0' &&
-                in[i + 3] <= '7' && in[i + 4] >= '0' && in[i + 4] <= '7') {
-                char e[4];
-                uint32_t v = (uint32_t)((in[i + 2] - '0') * 64 + (in[i + 3] - '0') * 8 + (in[i + 4] - '0'));
-                out_text(o, e, (size_t)text_put(e, v));
-                i += 5;
+    struct out out = { NULL, 0, 0, KEEP, 0 }, *o = &out;
+    out_raw(o, "", 0);
+    if (goodies && !((s->mode == SEARCH_REGEX || s->mode == SEARCH_ESCAPES) && strchr(in, '\\'))) {
+        out_raw(o, in, strlen(in));
+    } else {
+        size_t len = strlen(in);
+        for (size_t i = 0; i < len;) {
+            if (in[i] != '\\' || i + 1 >= len) {
+                out_text(o, in + i, 1);
+                i++;
                 continue;
             }
-            cap = 0;
-            i += 2;
-        } else if (c >= '1' && c <= '9') {
-            cap = c - '0';
-            i += 2;
-        } else if (c == '{') {
-            /* \{nnn}: any group. A number past int names no group: cap goes
-             * to -1 and its digits are copied as text. */
-            size_t k = i + 2;
-            digits_from = k;
-            cap = 0;
-            while (k < len && in[k] >= '0' && in[k] <= '9') {
-                cap = cap >= 0 && cap <= (INT_MAX - 9) / 10 ? cap * 10 + (in[k] - '0') : -1;
-                k++;
-            }
-            digits_to = k;
-            if (k < len && in[k] == '}') {
-                k++;
-            }
-            i = k;
-        } else if (strchr("ELlUu", c)) {
-            if (!goodies) {
-                out_text(o, in + i + 1, 1);
-            } else {
-                o->conv = c == 'L' ? LOWER : c == 'l' ? LOWER_FIRST : c == 'U' ? UPPER : c == 'u' ? UPPER_FIRST : KEEP;
-            }
-            i += 2;
-            continue;
-        } else if (c == '#') {
-            if (!goodies) {
-                out_text(o, "#", 1);
-                i += 2;
-                continue;
-            }
-            /* \#, \##...: the counter, a digit for each # at least, zero-padded
-             * as %0*d pads it (the sign first); any number of #s. */
-            int width = 1;
-            while (i + 1 + (size_t)width < len && in[i + 1 + width] == '#') {
-                width++;
-            }
-            char num[16];
-            int n = snprintf(num, sizeof num, "%d", counter), sign = counter < 0;
-            if (sign) {
-                out_raw(o, "-", 1);
-            }
-            for (int pad = n - sign; pad < width; pad++) {
-                out_raw(o, "0", 1);
-            }
-            out_raw(o, num + sign, (size_t)(n - sign));
-            i += 1 + (size_t)width;
-            continue;
-        } else if (strchr("afnrtv", c)) {
-            static const char codes[] = "\a\f\n\r\t\v", names[] = "afnrtv";
-            out_text(o, &codes[strchr(names, c) - names], 1);
-            i += 2;
-            continue;
-        } else if (c == 'x') {
-            if (i + 5 < len && hexval(in[i + 2]) >= 0 && hexval(in[i + 3]) >= 0 && hexval(in[i + 4]) >= 0 &&
-                hexval(in[i + 5]) >= 0) {
-                uint32_t v = (uint32_t)(hexval(in[i + 2]) << 12 | hexval(in[i + 3]) << 8 | hexval(in[i + 4]) << 4 |
-                                        hexval(in[i + 5]));
-                char e[4];
-                out_text(o, e, (size_t)text_put(e, v));
-                i += 6;
-            } else {
-                out_text(o, "x", 1);
-                i += 2;
-            }
-            continue;
-        } else {
-            /* any other \c: c (so \\ is \) */
-            size_t k;
-            text_decode(in + i + 1, len - i - 1, &k);
-            out_text(o, in + i + 1, k);
-            i += 1 + k;
-            continue;
-        }
-        /* A group: its text, or its number when there is no such group. */
-        if (s && b && cap >= 0 && cap < s->groups && cap < SEARCH_GROUPS) {
-            if (s->group_start[cap] != (size_t)-1) {
-                char *t = buffer_dup(b, s->group_start[cap], s->group_end[cap] - s->group_start[cap]);
-                if (t) {
-                    out_text(o, t, s->group_end[cap] - s->group_start[cap]);
-                    free(t);
-                } else {
-                    o->failed = 1; /* the group's text is missing: never a shorter replacement */
+            char c = in[i + 1];
+            int cap = -1;
+            size_t digits_from = 0, digits_to = 0; /* a \{nnn} number, as text when it names no group */
+            if (c == '0') {
+                /* \0ooo (first digit 0..3), else the whole match */
+                if (i + 4 < len && in[i + 2] >= '0' && in[i + 2] <= '3' && in[i + 3] >= '0' &&
+                    in[i + 3] <= '7' && in[i + 4] >= '0' && in[i + 4] <= '7') {
+                    char e[4];
+                    uint32_t v = (uint32_t)((in[i + 2] - '0') * 64 + (in[i + 3] - '0') * 8 + (in[i + 4] - '0'));
+                    out_text(o, e, (size_t)text_put(e, v));
+                    i += 5;
+                    continue;
                 }
+                cap = 0;
+                i += 2;
+            } else if (c >= '1' && c <= '9') {
+                cap = c - '0';
+                i += 2;
+            } else if (c == '{') {
+                /* \{nnn}: any group. A number past int names no group: cap goes
+                 * to -1 and its digits are copied as text. */
+                size_t k = i + 2;
+                digits_from = k;
+                cap = 0;
+                while (k < len && in[k] >= '0' && in[k] <= '9') {
+                    cap = cap >= 0 && cap <= (INT_MAX - 9) / 10 ? cap * 10 + (in[k] - '0') : -1;
+                    k++;
+                }
+                digits_to = k;
+                if (k < len && in[k] == '}') {
+                    k++;
+                }
+                i = k;
+            } else if (strchr("ELlUu", c)) {
+                if (!goodies) {
+                    out_text(o, in + i + 1, 1);
+                } else {
+                    o->conv = c == 'L' ? LOWER : c == 'l' ? LOWER_FIRST : c == 'U' ? UPPER : c == 'u' ? UPPER_FIRST : KEEP;
+                }
+                i += 2;
+                continue;
+            } else if (c == '#') {
+                if (!goodies) {
+                    out_text(o, "#", 1);
+                    i += 2;
+                    continue;
+                }
+                /* \#, \##...: the counter, a digit for each # at least, zero-padded
+                 * as %0*d pads it (the sign first); any number of #s. */
+                int width = 1;
+                while (i + 1 + (size_t)width < len && in[i + 1 + width] == '#') {
+                    width++;
+                }
+                char num[16];
+                int n = snprintf(num, sizeof num, "%d", counter), sign = counter < 0;
+                if (sign) {
+                    out_raw(o, "-", 1);
+                }
+                for (int pad = n - sign; pad < width; pad++) {
+                    out_raw(o, "0", 1);
+                }
+                out_raw(o, num + sign, (size_t)(n - sign));
+                i += 1 + (size_t)width;
+                continue;
+            } else if (strchr("afnrtv", c)) {
+                static const char codes[] = "\a\f\n\r\t\v", names[] = "afnrtv";
+                out_text(o, &codes[strchr(names, c) - names], 1);
+                i += 2;
+                continue;
+            } else if (c == 'x') {
+                if (i + 5 < len && hexval(in[i + 2]) >= 0 && hexval(in[i + 3]) >= 0 && hexval(in[i + 4]) >= 0 &&
+                    hexval(in[i + 5]) >= 0) {
+                    uint32_t v = (uint32_t)(hexval(in[i + 2]) << 12 | hexval(in[i + 3]) << 8 | hexval(in[i + 4]) << 4 |
+                                            hexval(in[i + 5]));
+                    char e[4];
+                    out_text(o, e, (size_t)text_put(e, v));
+                    i += 6;
+                } else {
+                    out_text(o, "x", 1);
+                    i += 2;
+                }
+                continue;
+            } else {
+                /* any other \c: c (so \\ is \) */
+                size_t k;
+                text_decode(in + i + 1, len - i - 1, &k);
+                out_text(o, in + i + 1, k);
+                i += 1 + k;
+                continue;
             }
-        } else if (cap < 0) {
-            /* a \{nnn} too large for any group: its digits, without leading zeros */
-            size_t z = digits_from;
-            while (z + 1 < digits_to && in[z] == '0') {
-                z++;
+            /* A group: its text, or its number when there is no such group. */
+            if (s && b && cap >= 0 && cap < s->groups && cap < SEARCH_GROUPS) {
+                if (s->group_start[cap] != (size_t)-1) {
+                    char *t = buffer_dup(b, s->group_start[cap], s->group_end[cap] - s->group_start[cap]);
+                    if (t) {
+                        out_text(o, t, s->group_end[cap] - s->group_start[cap]);
+                        free(t);
+                    } else {
+                        o->failed = 1; /* the group's text is missing: never a shorter replacement */
+                    }
+                }
+            } else if (cap < 0) {
+                /* a \{nnn} too large for any group: its digits, without leading zeros */
+                size_t z = digits_from;
+                while (z + 1 < digits_to && in[z] == '0') {
+                    z++;
+                }
+                out_raw(o, in + z, digits_to - z);
+            } else {
+                char num[16];
+                int n = snprintf(num, sizeof num, "%d", cap);
+                out_raw(o, num, (size_t)n);
             }
-            out_raw(o, in + z, digits_to - z);
-        } else {
-            char num[16];
-            int n = snprintf(num, sizeof num, "%d", cap);
-            out_raw(o, num, (size_t)n);
         }
     }
-}
-
-/* The text built, with a NUL after its *len bytes; NULL if a piece could not
- * be added (out of memory: no truncated text is ever returned). */
-static char *out_finish(struct out *o, size_t *len)
-{
     if (o->failed || !o->s) {
         free(o->s);
         return NULL;
     }
     o->s[o->n] = '\0';
-    *len = o->n;
+    *out_len = o->n;
     return o->s;
 }
 
 char *search_unescape(const char *text, size_t *len)
 {
-    struct out o = { NULL, 0, 0, KEEP, 0 };
-    out_raw(&o, "", 0);
-    build(&o, text, NULL, NULL, 0, 0);
-    return out_finish(&o, len);
+    return build(text, NULL, NULL, 0, 0, len);
 }
 
 char *search_replacement(struct search *s, struct buffer *b, const char *replace, int counter, size_t *len)
 {
-    struct out o = { NULL, 0, 0, KEEP, 0 };
-    out_raw(&o, "", 0);
-    if ((s->mode == SEARCH_REGEX || s->mode == SEARCH_ESCAPES) && strchr(replace, '\\')) {
-        build(&o, replace, s, b, counter, 1);
-    } else {
-        out_raw(&o, replace, strlen(replace));
-    }
-    return out_finish(&o, len);
-}
-
-/* KateRegExpSearch::repairPattern: \s as [ \t], and whether the pattern may
- * match a line break (\n, \x...., \0...). */
-static char *repair(const char *p, int *multiline)
-{
-    size_t len = strlen(p), o = 0;
-    char *out = malloc(len * 4 + 1);
-    int in_class = 0;
-    *multiline = 0;
-    if (!out) {
-        return NULL;
-    }
-    for (size_t i = 0; i < len;) {
-        if (p[i] == '\\' && i + 1 < len) {
-            char c = p[i + 1];
-            size_t take = 2;
-            if (c == 'x' || c == '0') {
-                *multiline = 1;
-                take = c == 'x' ? (i + 5 < len ? 6 : 2) : (i + 4 < len ? 5 : 2);
-            } else if (c == 's') {
-                const char *with = in_class ? " \\t" : "[ \\t]";
-                memcpy(out + o, with, strlen(with));
-                o += strlen(with);
-                i += 2;
-                continue;
-            } else if (c == 'n') {
-                *multiline = 1;
-            }
-            memcpy(out + o, p + i, take);
-            o += take;
-            i += take;
-            continue;
-        }
-        if (!in_class && p[i] == '[') {
-            in_class = 1;
-        } else if (in_class && p[i] == ']') {
-            in_class = 0;
-        }
-        out[o++] = p[i++];
-    }
-    out[o] = '\0';
-    return out;
+    return build(replace, s, b, counter, 1, len);
 }
 
 int search_valid(const char *pattern, int mode)
@@ -332,7 +275,39 @@ int search_compile(struct search *s, const char *pattern, int mode, int match_ca
     }
     char *p = NULL;
     if (mode == SEARCH_REGEX) {
-        p = repair(pattern, &s->multiline);
+        /* KateRegExpSearch::repairPattern: \s as [ \t], and whether the pattern may
+         * match a line break (\n, \x...., \0...). */
+        size_t len = strlen(pattern), o = 0;
+        p = malloc(len * 4 + 1);
+        int in_class = 0;
+        s->multiline = 0;
+        for (size_t i = 0; p && i < len;) {
+            if (pattern[i] == '\\' && i + 1 < len) {
+                char c = pattern[i + 1];
+                size_t take = 2;
+                if (c == 'x' || c == '0') {
+                    s->multiline = 1;
+                    take = c == 'x' ? (i + 5 < len ? 6 : 2) : (i + 4 < len ? 5 : 2);
+                } else if (c == 's') {
+                    const char *with = in_class ? " \\t" : "[ \\t]";
+                    size_t wl = strlen(with);
+                    memcpy(p + o, with, wl);
+                    o += wl;
+                    i += 2;
+                    continue;
+                } else if (c == 'n') {
+                    s->multiline = 1;
+                }
+                memcpy(p + o, pattern + i, take);
+                o += take;
+                i += take;
+                continue;
+            }
+            if (!in_class && pattern[i] == '[') in_class = 1;
+            else if (in_class && pattern[i] == ']') in_class = 0;
+            p[o++] = pattern[i++];
+        }
+        if (p) p[o] = '\0';
     } else {
         /* Plain text: the characters as they are, between \b for words. */
         size_t n;

@@ -37,7 +37,7 @@ base_program_flags "$b"
 cc="gcc -O2 -march=x86-64 -mtune=generic -Wall -Wextra $werror -D_GNU_SOURCE $BASE_PROGRAM_CFLAGS"
 lib=$BASE_PROGRAM_LIBS
 # The base features they have, as make.sh's direct programs.
-live_hooks="$HOOK_THEME $HOOK_RAW $HOOK_BAR"
+live_hooks="$HOOK_THEME $HOOK_RAW $HOOK_BAR $HOOK_OSK"
 mkdir -p "$root/usr/local/bin" "$root/usr/local/lib/locachy"
 $cc -o "$root/usr/local/bin/installer" "$src/progs/installer.c" \
     $live_hooks $lib

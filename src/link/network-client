@@ -24,7 +24,6 @@ fi
 NS=${LOCACHY_NETWORK_NETNS:-$LOCACHY_NETNS_DEFAULT}
 NETWORK=${LOCACHY_NETWORK_HELPER:-$SELF_DIR/locachy_network.py}
 export LOCACHY_NETWORK_NETNS=$NS
-policy() { python3 "$NETWORK" "$@"; }
 
 # What it reads of rc.conf, in one read (locachy-config rc get: rc_read's
 # values, the machine profile under them). Unreadable (said by the library):
@@ -66,12 +65,6 @@ debug_port() {
 # compute_bind_tb="1"), verified thunderbolt-net interfaces stay in locachy-net
 # and receive narrow link-local IPv6 inbound rules for extdisplay and/or
 # compute. Non-TB interfaces (Wi-Fi, Ethernet) are never added to @tb_ifaces.
-tb_shared_enabled() {
-    [ "$rc_extdisplay_tb_shared" = 1 ] && return 0
-    [ "$rc_extdisplay_tb_shared" = 0 ] && return 1
-    tb_compute_enabled
-}
-
 tb_compute_enabled() {
     [ -n "$rc_service_compute" ] && [ "$rc_compute_bind_tb" = 1 ]
 }
@@ -80,34 +73,7 @@ valid_tcp_port() {
     [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
-# The compute API's port, the one locachy-compute listens on: the one passed
-# (compute-client's), else rc.conf's compute_port (its default is written
-# there, layered over the profile), else LOCACHY_COMPUTE_DEFAULT_PORT, said.
-compute_tb_port() {
-    local raw=${1:-$rc_compute_port}
-    if valid_tcp_port "$raw"; then
-        printf '%s\n' "$raw"
-    else
-        printf '<4>network-client: compute_port is not a port (%s): the default %s is opened on Thunderbolt, as locachy-compute listens on it\n' \
-            "${raw:-unset}" "$LOCACHY_COMPUTE_DEFAULT_PORT" >/dev/kmsg
-        printf '%s\n' "$LOCACHY_COMPUTE_DEFAULT_PORT"
-    fi
-}
-
-# The extended display broker's port, as the broker itself defines it
-# (EXTDISPLAY_BROKER_PORT, extdisplay-broker --print-port); nothing when the
-# broker is not installed or does not say: then it stays closed, said.
 EXTDISPLAY_BROKER=${LOCACHY_EXTDISPLAY_BROKER:-/usr/local/lib/locachy/extdisplay-broker}
-extdisplay_tb_port() {
-    local port
-    port=$("$EXTDISPLAY_BROKER" --print-port 2>/dev/null) || port=
-    if valid_tcp_port "$port"; then
-        printf '%s\n' "$port"
-    else
-        printf '<4>network-client: %s gives no port: the extended display port stays closed on Thunderbolt\n' \
-            "$EXTDISPLAY_BROKER" >/dev/kmsg
-    fi
-}
 
 sync_tb_filter() {
     [ -e /run/netns/"$NS" ] || return 0
@@ -116,14 +82,27 @@ sync_tb_filter() {
         echo "network-client: invalid compute port for --sync-tb-filter: $override_port" >&2
         return 2
     fi
-    local want_ext=0 want_comp=0 comp_port='' ext_port=''
-    if tb_shared_enabled; then
-        ext_port=$(extdisplay_tb_port)
-        [ -z "$ext_port" ] || want_ext=1
+    local want_ext=0 want_comp=0 comp_port='' ext_port='' raw
+    if [ "$rc_extdisplay_tb_shared" = 1 ] || { [ "$rc_extdisplay_tb_shared" != 0 ] && tb_compute_enabled; }; then
+        raw=$("$EXTDISPLAY_BROKER" --print-port 2>/dev/null) || raw=
+        if valid_tcp_port "$raw"; then
+            ext_port=$raw
+            want_ext=1
+        else
+            printf '<4>network-client: %s gives no port: the extended display port stays closed on Thunderbolt\n' \
+                "$EXTDISPLAY_BROKER" >/dev/kmsg
+        fi
     fi
     if tb_compute_enabled; then
-        comp_port=$(compute_tb_port "$override_port")
-        [ -z "$comp_port" ] || want_comp=1
+        raw=${override_port:-$rc_compute_port}
+        if valid_tcp_port "$raw"; then
+            comp_port=$raw
+        else
+            printf '<4>network-client: compute_port is not a port (%s): the default %s is opened on Thunderbolt, as locachy-compute listens on it\n' \
+                "${raw:-unset}" "$LOCACHY_COMPUTE_DEFAULT_PORT" >/dev/kmsg
+            comp_port=$LOCACHY_COMPUTE_DEFAULT_PORT
+        fi
+        want_comp=1
     fi
     locachy_netns_run "$NS" bash -euc '
         want_ext=$1; want_comp=$2; ext_port=$3; comp_port=$4
@@ -289,20 +268,7 @@ nm_sleep() {
     return 1
 }
 
-# The running service (its pid, recorded before the last exec of a start):
-# ended as process 1 ends it, which starts it again. Only that process, a
-# session leader of process 1's.
 PIDFILE=${LOCACHY_NETWORK_PIDFILE:-/run/locachy/network-client.pid}
-end_service() {
-    local pid stat rest ppid session
-    IFS= read -r pid <"$PIDFILE" 2>/dev/null || return 1
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
-    rest=${stat##*) }
-    read -r _ ppid _ session _ <<<"$rest"
-    [ "$ppid" = 1 ] && [ "$session" = "$pid" ] || return 1
-    kill -TERM "$pid"
-}
 
 # The rules of the udevd of locachy-net: those of network interfaces, which
 # NetworkManager reads (NM_UNMANAGED, ID_NET_MANAGED_BY, ID_BUS,
@@ -391,7 +357,12 @@ case "${1:-}" in
         if ! nm_sleep false; then
             printf '<4>network-client: NetworkManager did not wake after %s: starting the network again\n' \
                 "${3:-the sleep}" >/dev/kmsg
-            end_service || :
+            # End the running service (only if it is a session leader of PID 1).
+            if IFS= read -r pid <"$PIDFILE" 2>/dev/null && [[ "$pid" =~ ^[0-9]+$ ]] &&
+                stat=$(cat "/proc/$pid/stat" 2>/dev/null); then
+                read -r _ ppid _ session _ <<<"${stat##*) }"
+                [ "$ppid" = 1 ] && [ "$session" = "$pid" ] && kill -TERM "$pid" || :
+            fi
         fi
         exit 0
         ;;
@@ -411,7 +382,7 @@ case "${1:-}" in
     # (pci_config_pm_runtime_get), so a D3hot NHI is woken by the two above.
     # Only while a background Thunderbolt mode is on (tools/COMPUTE.md): nothing
     # else needs the controllers awake, and a USB-C charger's plug would wake them.
-    tb_shared_enabled || tb_compute_enabled || exit 0
+    [ "$rc_extdisplay_tb_shared" = 1 ] || tb_compute_enabled || exit 0
     tb_bus=${LOCACHY_TB_BUS_DIR:-/sys/bus/thunderbolt/devices}
     tb_pci=${LOCACHY_TB_PCI_DIR:-/sys/bus/pci/drivers/thunderbolt}
     for _s in "$tb_bus"/*-0; do
@@ -520,7 +491,7 @@ sync_tb_filter || :
 # Full-system network policy is reconciled by the common helper before any
 # interface is exposed. The helper installs its transition block first and
 # leaves it in place on failure; no service is allowed to go direct.
-policy reconcile || {
+python3 "$NETWORK" reconcile || {
     printf '<3>network-client: network policy failed: no network\n' >/dev/kmsg
     exit 1
 }

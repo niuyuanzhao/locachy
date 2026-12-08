@@ -169,6 +169,69 @@ int main(int argc, char **argv)
 EOF
 $cc $(pkg-config --cflags libpng) -o png-info png-info.c $BASE_TEST_LINK $(pkg-config --libs libpng) || exit 1
 
+cat >png-quadrants.c <<'EOF'
+#include <png.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* Find the bounding boxes of test-window --striped's four quadrants (TL red
+ * e02020, TR green 20c040, BL blue 2060e0, BR yellow e0c020) inside a PNG and
+ * print "WxH ok" when all four appear in upright order (TL above BL, TL left of
+ * TR, TR above BR, BL left of BR) with >= 1000 pixels each, else "WxH bad". */
+int main(int argc, char **argv)
+{
+    if (argc < 2) return 2;
+    FILE *fp = fopen(argv[1], "rb");
+    if (!fp) return 1;
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png ? png_create_info_struct(png) : NULL;
+    if (!png || !info || setjmp(png_jmpbuf(png))) return 1;
+    png_init_io(png, fp);
+    png_read_info(png, info);
+    int w = (int)png_get_image_width(png, info), h = (int)png_get_image_height(png, info);
+    int ct = png_get_color_type(png, info), bd = png_get_bit_depth(png, info);
+    if (bd == 16) png_set_strip_16(png);
+    if (ct == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (ct == PNG_COLOR_TYPE_GRAY && bd < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+    if (ct & PNG_COLOR_MASK_ALPHA) png_set_strip_alpha(png);
+    png_read_update_info(png, info);
+    static const uint32_t col[4] = { 0xe02020u, 0x20c040u, 0x2060e0u, 0xe0c020u };
+    double sx[4] = {0}, sy[4] = {0};
+    long cnt[4] = {0};
+    int bx0 = w, by0 = h, bx1 = -1, by1 = -1;
+    uint8_t *row = malloc((size_t)w * 3);
+    for (int y = 0; y < h; y++) {
+        png_read_row(png, row, NULL);
+        for (int x = 0; x < w; x++) {
+            uint32_t c = ((uint32_t)row[x * 3] << 16) | ((uint32_t)row[x * 3 + 1] << 8) | row[x * 3 + 2];
+            for (int k = 0; k < 4; k++) {
+                if (c == col[k]) {
+                    sx[k] += x; sy[k] += y; cnt[k]++;
+                    if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
+                    if (y < by0) by0 = y; if (y > by1) by1 = y;
+                }
+            }
+        }
+    }
+    free(row);
+    png_destroy_read_struct(&png, &info, NULL);
+    fclose(fp);
+    int ok = 1;
+    for (int k = 0; k < 4; k++) if (cnt[k] < 1000) ok = 0;
+    if (ok) {
+        double cx[4], cy[4];
+        for (int k = 0; k < 4; k++) { cx[k] = sx[k] / cnt[k]; cy[k] = sy[k] / cnt[k]; }
+        ok = cx[0] < cx[1] && cx[2] < cx[3] && cy[0] < cy[2] && cy[1] < cy[3];
+    }
+    printf("%dx%d %s %d %d %d %d\n", w, h, ok ? "ok" : "bad", bx0, by0, bx1 + 1, by1 + 1);
+    return 0;
+}
+EOF
+$cc $(pkg-config --cflags libpng) -o png-quadrants png-quadrants.c $BASE_TEST_LINK $(pkg-config --libs libpng) || exit 1
+
 # The toolbar inside its frame: on every row with button pixels (BTN_BG,
 # 31363b), the panel's border (HIGHLIGHT, 3daee9) is left and right of them.
 # Prints the rows with buttons and the rows where a button sticks out.
@@ -451,6 +514,46 @@ EOF
     for i in $(seq 30); do ! up && break; sleep 0.1; done
     leftover=$(ls "$user_home"/Pictures/Screenshots/Screenshot_*.png 2>/dev/null | wc -l)
     check "second Escape exits without saving a file (files: $leftover)" "! up && [ \"$leftover\" = 0 ]"
+
+    echo "-- 6. Turned output (transform 90): full, current, active window and region are upright"
+    pkill -f "$out/test-window" 2>/dev/null || true
+    printf "HEADLESS-1=origin,1280x720,1,transform=90\nHEADLESS-2=right,preferred,1.5\n" >/etc/locachy/monitors.conf.tmp
+    mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf # labwc-control applies it by itself
+    sleep 1
+    $out/test-window --striped --title "First: turned" >$out/win-turned &
+    sleep 0.8
+    rm -f $out/turned-cur.png $out/turned-full.png $out/turned-win.png $out/turned-reg.png
+    /usr/local/bin/locachy-shot -m -b -o $out/turned-cur.png
+    read -r tdim tok tx0 ty0 tx1 ty1 <<<"$($out/png-quadrants $out/turned-cur.png 2>/dev/null || echo "none bad 0 0 0 0")"
+    check "turned HEADLESS-1 current capture is upright 720x1280 with quadrant order ($tdim $tok box $tx0,$ty0-$tx1,$ty1)" \
+        "[ \"$tdim\" = 720x1280 ] && [ \"$tok\" = ok ]"
+    /usr/local/bin/locachy-shot -f -b -o $out/turned-full.png
+    read -r fdim fok _ _ _ _ <<<"$($out/png-quadrants $out/turned-full.png 2>/dev/null || echo "none bad 0 0 0 0")"
+    check "turned full desktop capture is upright 1573x1280 ($fdim $fok)" \
+        "[ \"$fdim\" = 1573x1280 ] && [ \"$fok\" = ok ]"
+    /usr/local/bin/locachy-shot -a -b -o $out/turned-win.png
+    read -r wdim wok _ _ _ _ <<<"$($out/png-quadrants $out/turned-win.png 2>/dev/null || echo "none bad 0 0 0 0")"
+    check "turned active window capture is upright 160x100 ($wdim $wok)" \
+        "[ \"$wdim\" = 160x100 ] && [ \"$wok\" = ok ]"
+    # Interactive region drag around the striped window on the turned output (layout 1573x1280).
+    if [ "$tok" = ok ] && [ "$tx1" -gt "$tx0" ] && [ "$ty1" -gt "$ty0" ]; then
+        $out/clipboard clear
+        /usr/local/bin/locachy-shot -r >>$out/shot-ui.log 2>&1 &
+        for i in $(seq 30); do up && break; sleep 0.1; done
+        sleep 0.6
+        drag "$tx0" "$ty0" "$tx1" "$ty1" 1573 1280
+        sleep 0.3
+        keys Return
+        for i in $(seq 30); do ! up && break; sleep 0.1; done
+        $out/clipboard get --png >$out/turned-reg.png 2>/dev/null
+        read -r rdim rok _ _ _ _ <<<"$($out/png-quadrants $out/turned-reg.png 2>/dev/null || echo "none bad 0 0 0 0")"
+        want_r="$((tx1 - tx0))x$((ty1 - ty0))"
+        check "region drag on turned HEADLESS-1 maps to upright window pixels ($rdim $rok, want $want_r)" \
+            "! up && [ \"$rdim\" = \"$want_r\" ] && [ \"$rok\" = ok ]"
+        if up; then pkill -x locachy-shot; fi
+    else
+        check "region drag on turned HEADLESS-1 skipped (current capture failed)" "false"
+    fi
 
     pkill -f "$out/test-window"
     exit $fail

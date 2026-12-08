@@ -30,7 +30,10 @@ struct passwd *settings_getpwuid(uid_t uid);
 #define kill settings_kill
 #define getpwuid settings_getpwuid
 #define main settings_main
+static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
+#define base_signal_programs settings_signal_programs
 #include "../progs/settings.c"
+#undef base_signal_programs
 #undef main
 #undef getpwuid
 #undef kill
@@ -112,6 +115,8 @@ void keys_reload(void) {}
 int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keymap; return -1; }
 int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
+int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
+int monitor_transform(const char *connector) { (void)connector; return 0; }
 void monitor_identity_sysfs(const char *connector, struct monitor_identity *out) { (void)connector; memset(out, 0, sizeof *out); }
 int monitor_profiles_select(const struct monitor_identity *connected, int n) { (void)connected; (void)n; return -1; }
 int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max) { (void)types; (void)values; (void)max; return 0; }

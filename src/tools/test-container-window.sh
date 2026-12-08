@@ -35,7 +35,7 @@ cd "$out"
 . "$src/tools/base-library.sh"
 base_for_tests "$out/base-lib" || exit 1
 # shellcheck disable=SC2086
-gcc -O2 -I"$BASE_TEST_PROTO" -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
+gcc -O2 -I"$src/base/include" -I"$BASE_TEST_PROTO" -o test-screenshot "$src/tools/test-screenshot.c" $BASE_TEST_LINK || exit 1
 # shellcheck disable=SC2086
 gcc -O2 -I"$BASE_TEST_PROTO" -o test-seat "$src/tools/test-seat.c" $BASE_TEST_LINK || exit 1
 touch kmsg

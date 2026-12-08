@@ -96,23 +96,22 @@ static int fuzzy_recursive(const uint32_t *pat, size_t np, size_t pi, const uint
     return matched;
 }
 
-static size_t utf8_points(const char *s, uint32_t *out, size_t max)
-{
-    size_t n = 0;
-    for (const char *p = s; *p && n < max;) {
-        size_t k;
-        out[n++] = text_decode(p, strlen(p), &k);
-        p += k ? k : 1;
-    }
-    return n;
-}
-
 /* fuzzy_match(pattern, str, score): 1 and the score, and the positions (in
  * code points) of the matched characters in m when m is given. */
 static int fuzzy_match(const char *pattern, const char *text, int *score, int *m, int *nm)
 {
     uint32_t pat[FUZZY_MAX], str[1024];
-    size_t np = utf8_points(pattern, pat, FUZZY_MAX), ns = utf8_points(text, str, 1024);
+    const char *inputs[2] = { pattern, text };
+    uint32_t *outs[2] = { pat, str };
+    size_t limits[2] = { FUZZY_MAX, 1024 }, lens[2] = { 0, 0 };
+    for (int which = 0; which < 2; which++) {
+        for (const char *p = inputs[which]; *p && lens[which] < limits[which];) {
+            size_t k;
+            outs[which][lens[which]++] = text_decode(p, strlen(p), &k);
+            p += k ? k : 1;
+        }
+    }
+    size_t np = lens[0], ns = lens[1];
     int scratch[FUZZY_MAX], dummy;
     if (!m) m = scratch;
     if (!nm) nm = &dummy;
@@ -151,11 +150,13 @@ static struct {
     struct qo_entry *e;
     int n, size;
     int *shown, nshown;      /* the entries filtered, in order */
+    int has_pattern;         /* comparator mode: by score vs open-docs first */
     char base[PATH_MAX + 1]; /* the project's folder and its "/" */
 } qo;
 
 static void qo_add(struct doc *d, const char *path)
 {
+    for (int i = 0; d && i < qo.n; i++) if (qo.e[i].doc == d) return;
     if (qo.n == qo.size) {
         int size = qo.size ? qo.size * 2 : 256;
         struct qo_entry *more = realloc(qo.e, (size_t)size * sizeof *more);
@@ -176,14 +177,6 @@ static void qo_add(struct doc *d, const char *path)
     size_t bl = strlen(qo.base);
     e->rel = bl && strncmp(e->path, qo.base, bl) == 0 ? e->path + bl : e->path;
     qo.n++;
-}
-
-static int qo_seen(const struct doc *d, const char *path)
-{
-    for (int i = 0; i < qo.n; i++) {
-        if ((d && qo.e[i].doc == d) || (!d && path[0] && strcmp(qo.e[i].path, path) == 0)) return 1;
-    }
-    return 0;
 }
 
 static int qo_tab_by_use(const void *a, const void *b)
@@ -210,13 +203,9 @@ static void qo_build(void)
         for (int i = 0; i < spaces[s].ntabs; i++) views[nv++] = &spaces[s].tabs[i];
     }
     if (nv > 1) qsort(views, (size_t)nv, sizeof *views, qo_tab_by_use);
-    for (int i = 0; i < nv; i++) {
-        if (!qo_seen(views[i]->doc, "")) qo_add(views[i]->doc, views[i]->doc->path);
-    }
+    for (int i = 0; i < nv; i++) qo_add(views[i]->doc, views[i]->doc->path);
     free(views);
-    for (int i = 0; i < ndocs; i++) {
-        if (!qo_seen(docs[i], "")) qo_add(docs[i], docs[i]->path);
-    }
+    for (int i = 0; i < ndocs; i++) qo_add(docs[i], docs[i]->path);
     int opened = qo.n;
     char **files = NULL;
     int truncated = 0, nf = p ? project_files(p, &files, QUICK_OPEN_FILES, &truncated) : 0;
@@ -243,31 +232,22 @@ static void qo_free(void)
     memset(&qo, 0, sizeof qo);
 }
 
-static int qo_by_score(const void *pa, const void *pb)
+static int qo_cmp_entry(const void *pa, const void *pb)
 {
     const struct qo_entry *a = &qo.e[*(const int *)pa], *b = &qo.e[*(const int *)pb];
-    if (a->score != b->score) return a->score > b->score ? -1 : 1;
+    if (qo.has_pattern) {
+        if (a->score != b->score) return a->score > b->score ? -1 : 1;
+    } else if (!a->doc != !b->doc) {
+        return a->doc ? -1 : 1;
+    }
     return a->index - b->index; /* stable */
-}
-
-static int qo_by_opened(const void *pa, const void *pb)
-{
-    const struct qo_entry *a = &qo.e[*(const int *)pa], *b = &qo.e[*(const int *)pb];
-    if (!a->doc != !b->doc) return a->doc ? -1 : 1;
-    return a->index - b->index;
-}
-
-/* The pattern: the text before its first ":". */
-static void qo_pattern(const char *text, char *out, size_t size)
-{
-    snprintf(out, size, "%.*s", (int)strcspn(text, ":"), text);
 }
 
 /* QuickOpenFilterProxyModel::filterAcceptsRow, then the sort by score. */
 static void qo_filter(const char *text)
 {
     char pattern[1024];
-    qo_pattern(text, pattern, sizeof pattern);
+    snprintf(pattern, sizeof pattern, "%.*s", (int)strcspn(text, ":"), text);
     free(qo.shown);
     qo.shown = malloc((size_t)(qo.n ? qo.n : 1) * sizeof *qo.shown);
     qo.nshown = 0;
@@ -292,15 +272,8 @@ static void qo_filter(const char *text)
         e->score = score;
         if (ok) qo.shown[qo.nshown++] = i;
     }
-    qsort(qo.shown, (size_t)qo.nshown, sizeof *qo.shown, pattern[0] ? qo_by_score : qo_by_opened);
-}
-
-/* The previous document is selected first until a filter is entered. */
-static int qo_initial(const char *text)
-{
-    int views = 0;
-    for (int s = 0; s < nspaces; s++) views += spaces[s].ntabs;
-    return views > 1 && qo.nshown > 1 && !*text;
+    qo.has_pattern = pattern[0] != '\0';
+    qsort(qo.shown, (size_t)qo.nshown, sizeof *qo.shown, qo_cmp_entry);
 }
 
 struct qo_box {
@@ -353,39 +326,6 @@ static void qo_draw_row(int i, struct ui_rect r, int on, void *arg)
     put_text(x + 1, r.row, r.col + r.cols - 1, folder, on ? C_ON_FOCUS(0x2A2E32) : C_DIM, bg);
 }
 
-/* slotReturnPressed: the document shown, or the file opened, in the active
- * view; then the line and column after the text's ":". */
-static void qo_open(int i, const char *text)
-{
-    if (i < 0 || i >= qo.nshown) return;
-    struct qo_entry *e = &qo.e[qo.shown[i]];
-    struct doc *d = e->doc;
-    int alive = 0;
-    for (int k = 0; d && k < ndocs; k++) alive |= docs[k] == d;
-    if (alive) {
-        show_doc(active, d);
-        follow_project();
-    } else if (e->path[0]) {
-        d = open_file(e->path);
-    }
-    struct tab *t = cur_tab();
-    const char *colon = strchr(text, ':');
-    if (d && t && t->doc == d && colon) {
-        char *end;
-        long line = strtol(colon + 1, &end, 10), col = 1;
-        if (end != colon + 1) {
-            if (*end == ':') col = strtol(end + 1, NULL, 10);
-            line = line < 1 ? 1 : (size_t)line > d->buf.lines ? (long)d->buf.lines : line;
-            size_t ls = line_start(d, (size_t)line - 1);
-            size_t at = ls + min_z(col > 1 ? (size_t)col - 1 : 0, buffer_line_length(&d->buf, (size_t)line - 1));
-            t->cursor = t->anchor = at;
-            show_cursor(active, t, 1);
-        }
-    }
-    bar.focus = FOCUS_VIEW;
-    tree_focus = 0;
-}
-
 static void quick_open(void)
 {
     struct field f = { 0 };
@@ -393,8 +333,11 @@ static void quick_open(void)
     char pattern[sizeof f.s] = "";
     qo_build();
     qo_filter(pattern);
-    struct ui_list rows = { .selected = qo_initial(pattern), .wheel_rows = WHEEL_LINES,
+    int total_views = 0;
+    for (int s = 0; s < nspaces; s++) total_views += spaces[s].ntabs;
+    struct ui_list rows = { .selected = total_views > 1 && qo.nshown > 1, .wheel_rows = WHEEL_LINES,
         .hit_base = HIT_QUICKOPEN, .draw = qo_draw_row };
+    int open_idx = -1;
     ime_set_focus(1);
     for (;;) {
         draw(); ui_hits_clear(); qo_geometry(&b);
@@ -413,7 +356,7 @@ static void quick_open(void)
         if (key == K_POINTER) {
             const struct pointer_event *e = in.pointer.event;
             if (ui_list_step(&rows, &in) && (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) {
-                qo_open(rows.selected, f.s);
+                open_idx = rows.selected;
                 break;
             }
             if (e && e->pressed && (e->button == BTN_LEFT || e->button == BTN_RIGHT) &&
@@ -425,7 +368,7 @@ static void quick_open(void)
         if (notice) say_toast(notice);
         if (changed) ui_edit_replace(&f.edit, commit);
         if (!taken) {
-            if (key == '\n') { qo_open(rows.selected, f.s); break; }
+            if (key == '\n') { open_idx = rows.selected; break; }
             if (key == K_UP || key == K_DOWN || key == K_PGUP || key == K_PGDN) {
                 ui_list_step(&rows, &in);
                 continue;
@@ -435,12 +378,37 @@ static void quick_open(void)
         if (changed) {
             size_t len = strcspn(f.s, ":");
             if (strlen(pattern) != len || strncmp(pattern, f.s, len)) {
-                qo_pattern(f.s, pattern, sizeof pattern);
+                snprintf(pattern, sizeof pattern, "%.*s", (int)len, f.s);
                 qo_filter(pattern);
             }
-            rows.selected = qo_initial(f.s);
+            rows.selected = total_views > 1 && qo.nshown > 1 && !f.s[0];
             rows.top = 0;
         }
+    }
+    /* slotReturnPressed: the document shown, or the file opened, in the active
+     * view; then the line and column after the text's ":". */
+    if (open_idx >= 0 && open_idx < qo.nshown) {
+        struct qo_entry *e = &qo.e[qo.shown[open_idx]];
+        struct doc *d = e->doc;
+        int alive = 0;
+        for (int k = 0; d && k < ndocs; k++) alive |= docs[k] == d;
+        if (alive) { show_doc(active, d); follow_project(); }
+        else if (e->path[0]) d = open_file(e->path);
+        struct tab *t = cur_tab();
+        const char *colon = strchr(f.s, ':');
+        if (d && t && t->doc == d && colon) {
+            char *end;
+            long line = strtol(colon + 1, &end, 10), col = 1;
+            if (end != colon + 1) {
+                if (*end == ':') col = strtol(end + 1, NULL, 10);
+                line = line < 1 ? 1 : (size_t)line > d->buf.lines ? (long)d->buf.lines : line;
+                size_t ls = line_start(d, (size_t)line - 1);
+                t->cursor = t->anchor = ls + min_z(col > 1 ? (size_t)col - 1 : 0, buffer_line_length(&d->buf, (size_t)line - 1));
+                show_cursor(active, t, 1);
+            }
+        }
+        bar.focus = FOCUS_VIEW;
+        tree_focus = 0;
     }
     qo_free();
 }

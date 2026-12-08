@@ -34,8 +34,6 @@ static void form_put(int col, int row, const char *s, int width, uint32_t fg, ui
     screen_text(col, row, fit, fg, bg);
 }
 
-static int form_click(enum ui_pointer_kind k) { return k == UI_POINTER_CLICK || k == UI_POINTER_DOUBLE; }
-static void draw_back_btn(int row) { if (row >= 1 && row < screen_rows()) ui_button(2, row, _("Back"), HIT_BACK); }
 void ui_repeat_clear(struct ui_repeat *st) { free(st->id); free(st->snap); *st = (struct ui_repeat){0}; }
 
 int ui_confirm_repeat(struct ui_repeat *st, int action, const char *id, const char *snap)
@@ -51,29 +49,31 @@ int ui_confirm_repeat(struct ui_repeat *st, int action, const char *id, const ch
     return 0;
 }
 
-static void modal_frame(const struct ui_modal *m, void *arg) { if (m->tick) m->tick(arg); if (m->underlay) m->underlay(arg); }
-
-/* Read only after presentation. The picker observes every key itself; other
- * dialogs use modal_idle to handle repaint and help before widget actions. */
-static struct ui_input modal_input(const struct ui_modal *m, void *arg, int list)
+/* Read only after presentation. When idle is non-NULL, also handle help and
+ * flag repaint/shown/empty wakeups so modal loops can redraw without acting. */
+static struct ui_input modal_input(const struct ui_modal *m, void *arg, int list,
+                                   void (*help)(void *), int *idle)
 {
     screen_flush();
     int key = m && m->wait ? m->wait(arg) : m && m->tick_ms > 0 ? key_poll_timeout(-1, m->tick_ms) : key_get();
-    return ui_input_decode(key, keys_modifiers(), list);
+    struct ui_input in = ui_input_decode(key, keys_modifiers(), list);
+    if (idle) {
+        if (in.action == ACT_HELP && help) { help(arg); *idle = 1; }
+        else *idle = !in.key || in.key == K_REPAINT || in.key == K_SHOWN;
+    }
+    return in;
 }
 
-static int modal_idle(const struct ui_input *in, void (*help)(void *), void *arg)
+static struct ui_rect modal_canvas(const struct ui_modal *m, void *arg, const char *bar, uint32_t bg, int clear)
 {
-    if (in->action == ACT_HELP && help) { help(arg); return 1; }
-    return !in->key || in->key == K_REPAINT || in->key == K_SHOWN;
-}
-
-static struct ui_rect modal_canvas(const char *bar, uint32_t bg)
-{
+    if (m && m->tick) m->tick(arg);
+    if (m && m->underlay) m->underlay(arg);
     struct ui_rect area = { 0, 0, screen_cols(), screen_rows() };
-    screen_fill(0, 0, area.cols, area.rows, bg);
-    if (bar) screen_bar(bar, NULL);
-    ui_hits_clear();
+    if (clear) {
+        screen_fill(0, 0, area.cols, area.rows, bg);
+        if (bar) screen_bar(bar, NULL);
+        ui_hits_clear();
+    }
     return area;
 }
 
@@ -96,14 +96,13 @@ int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size)
     screen_cursor(CURSOR_TEXT);
 
     for (;;) {
-        modal_frame(&p->modal, p->arg);
-        int cols = screen_cols(), rows = screen_rows(), top = 3, box_h = rows, edit_rows = 1;
         uint32_t bg = p->bar_title ? c_bg() : c_panel(), dim = c_dim(), at = c_acctext();
+        struct ui_rect canvas = modal_canvas(&p->modal, p->arg, p->bar_title, bg, p->bar_title != NULL);
+        int cols = canvas.cols, rows = canvas.rows, top = 3, box_h = rows, edit_rows = 1;
         int subtitles = !!p->subtitle + !!p->hint;
         if (spec.flags & UI_EDIT_SHIFT_ENTER)
             edit_rows = rows > 10 ? (rows - 6) / 2 : 1;
-        if (p->bar_title) modal_canvas(p->bar_title, bg);
-        else {
+        if (!p->bar_title) {
             box_h = 3 + subtitles + edit_rows + !!p->notice;
             top = rows > box_h ? rows - box_h : 0;
             screen_fill(0, top, cols, box_h, bg);
@@ -123,10 +122,11 @@ int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size)
         }
         if (foot >= edit_row + edit_rows && foot < rows)
             screen_text(2, foot, p->footer ? p->footer : _("Enter: confirm   Esc: cancel"), dim, bg);
-        struct ui_input in = modal_input(&p->modal, p->arg, 0);
+        int idle = 0;
+        struct ui_input in = modal_input(&p->modal, p->arg, 0, p->on_help, &idle);
         int key = in.key, mods = in.mods;
         if (in.action == ACT_QUIT) { result = UI_FORM_QUIT; break; }
-        if (modal_idle(&in, p->on_help, p->arg)) continue;
+        if (idle) continue;
         if (in.action == ACT_CANCEL) break;
         if (p->reveal_f2 && (spec.flags & UI_EDIT_PASSWORD) && key == K_F1 + 1) { edit.reveal = !edit.reveal; continue; }
         if (p->edit) {
@@ -146,17 +146,9 @@ int ui_prompt_line(const struct ui_prompt *p, char *buf, size_t size)
     }
     if (spec.flags & UI_EDIT_PASSWORD) ui_edit_wipe(&edit);
     if (work != stack) free(work);
+    if (result == UI_FORM_QUIT && p->quit_flag) *p->quit_flag = 1;
     screen_cursor(CURSOR_ARROW);
     return result;
-}
-
-/* Dialog measure and draw walk exactly the same lines. */
-static size_t dialog_line(const char *text, int cols, int legacy, size_t *next)
-{
-    if (!legacy) return ui_wrap_cut(text, cols, 511, next);
-    size_t span = strcspn(text, "\n");
-    *next = span + (text[span] == '\n');
-    return span > 511 ? 511 : span;
 }
 
 /* --- Modal button dialog / confirm --- */
@@ -172,13 +164,11 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
     screen_cursor(CURSOR_ARROW);
 
     for (;;) {
-        modal_frame(&d->modal, d->arg);
-        int cols = screen_cols(), rows = screen_rows(), center = d->flags & UI_ASK_CENTER, top = 2;
-        int legacy = d->flags == 0 && !d->width;
+        int center = d->flags & UI_ASK_CENTER, legacy = d->flags == 0 && !d->width, top = 2;
         uint32_t bg = bar_title && !center ? c_bg() : c_panel(), fg = c_fg();
-        struct ui_rect box = { 0, 0, cols, rows };
-        if (bar_title && !center) modal_canvas(bar_title, bg);
-        else {
+        struct ui_rect box = modal_canvas(&d->modal, d->arg, bar_title, bg, bar_title && !center);
+        int cols = box.cols, rows = box.rows;
+        if (!(bar_title && !center)) {
             if (center) {
                 box.cols = base_clamp(d->width > 0 ? d->width : 64, 1, cols > 2 ? cols - 2 : 1);
                 box.col = (cols - box.cols) / 2;
@@ -186,7 +176,8 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
             int nlines = legacy && (!text || !*text);
             for (const char *p = text; p && *p && nlines < rows; nlines++) {
                 size_t next;
-                dialog_line(p, box.cols - 4, legacy, &next);
+                if (!legacy) ui_wrap_cut(p, box.cols - 4, 511, &next);
+                else { size_t span = strcspn(p, "\n"); next = span + (p[span] == '\n'); }
                 p += next;
                 if (legacy && !*p && p[-1] == '\n') nlines++;
             }
@@ -201,7 +192,13 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
         top++;
         for (const char *p = text; p && *p && top < bottom - (legacy ? 3 : 4);) {
             char line[512];
-            size_t next, len = dialog_line(p, box.cols - 4, legacy, &next);
+            size_t next, len;
+            if (!legacy) len = ui_wrap_cut(p, box.cols - 4, 511, &next);
+            else {
+                size_t span = strcspn(p, "\n");
+                next = span + (p[span] == '\n');
+                len = span > 511 ? 511 : span;
+            }
             memcpy(line, p, len);
             line[len] = '\0';
             if (legacy) form_put(box.col + 2, top++, line, cols > 4 ? cols - 4 : 1, fg, bg);
@@ -226,17 +223,19 @@ int ui_ask_buttons_run(const struct ui_buttons *d)
         if (top + 2 < bottom)
             form_put(box.col + 2, top + 2, d->footer ? d->footer : d->keys ? _("Esc: cancel") :
                     _("Left/Right: choose   Enter: confirm   Esc: cancel"), box.cols - 4, c_dim(), bg);
-        struct ui_input in = modal_input(&d->modal, d->arg, 0);
+        int idle = 0;
+        struct ui_input in = modal_input(&d->modal, d->arg, 0, d->on_help, &idle);
         int key = in.key, mods = in.mods;
         struct ui_pointer ptr = in.pointer;
         if (in.action == ACT_QUIT) return UI_FORM_QUIT;
-        if (modal_idle(&in, d->on_help, d->arg)) continue;
+        if (idle) continue;
         if (ptr.action == ACT_CANCEL) return d->cancel >= 0 ? d->cancel : -1;
         const struct pointer_event *e = ptr.event;
         if ((d->flags & UI_ASK_OUTSIDE_CANCEL) && e && !e->cancelled && e->button && e->pressed &&
             (e->output != output || e->col < box.col || e->col >= box.col + box.cols ||
              e->row < box.row || e->row >= bottom)) return safe;
-        if (form_click(in.pointer_kind) && ptr.hit >= HIT_BTN_BASE && ptr.hit - HIT_BTN_BASE < n)
+        if ((in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE) &&
+            ptr.hit >= HIT_BTN_BASE && ptr.hit - HIT_BTN_BASE < n)
             return ptr.hit - HIT_BTN_BASE;
         if (!d->keys) {
             if (key == K_LEFT || ptr.action == ACT_PREV_FIELD) { sel = (sel + n - 1) % n; continue; }
@@ -280,19 +279,6 @@ struct ui_pick_row { int item; const char *heading; ui_row_id id; };
 static int pick_heading(int i, void *arg) { return ((struct ui_pick_state *)arg)->items[i].item < 0; }
 static ui_row_id pick_id(int i, void *arg) { return ((struct ui_pick_state *)arg)->items[i].id; }
 
-static void pick_reset_list(struct ui_pick_state *s, ui_row_id id)
-{
-    s->list.selected = s->list.top = 0;
-    s->list.selected_id = id;
-}
-
-static void pick_kv(struct ui_rect box, int row, const char *text, int indent, enum ui_kv_kind kind,
-                    uint32_t fg, uint32_t bg)
-{
-    ui_kv_draw(&(struct ui_kv_row){ .value = text, .indent = indent, .kind = kind },
-               (struct ui_rect){ box.col, row, box.cols, 1 }, fg, bg, screen_text);
-}
-
 static void pick_draw_row(int i, struct ui_rect area, int selected, void *arg)
 {
     const struct ui_pick_state *s = arg;
@@ -301,7 +287,7 @@ static void pick_draw_row(int i, struct ui_rect area, int selected, void *arg)
     uint32_t bg = selected ? c_accent() : c_bg(), fg = selected ? c_on_accent() : c_fg();
     if (row->heading) {
         if (p->draw_row) p->draw_row(-1, row->heading, 0, 0, area, p->arg);
-        else pick_kv(area, area.row, row->heading, 2, UI_KV_HEADING, fg, bg);
+        else form_put(area.col + 2, area.row, row->heading, area.cols - 2, c_acctext(), bg);
         return;
     }
     char buf[256];
@@ -370,19 +356,19 @@ int ui_pick_draw(const struct ui_pick *p, struct ui_pick_state *s)
     if (!overlay && p->bar_title) screen_bar(p->bar_title, NULL);
     ui_hits_clear();
     int y = box.row + 2;
-    if (p->title) pick_kv(box, y++, p->title, 2, UI_KV_HEADING, fg, bg);
-    if (p->subtitle) pick_kv(box, y++, p->subtitle, 2, UI_KV_VALUE, dim, bg);
+    if (p->title) form_put(box.col + 2, y++, p->title, box.cols - 2, c_acctext(), bg);
+    if (p->subtitle) form_put(box.col + 2, y++, p->subtitle, box.cols - 2, dim, bg);
     if (p->query) ui_edit_draw(p->query, (struct ui_rect){ box.col + 2, y, box.cols - 4, 1 },
                               fg, c_sel(), c_on_accent(), c_accent());
     else if (filtered) {
         char fl[160];
         snprintf(fl, sizeof fl, _("Filter: %s_"), filter);
-        pick_kv(box, y, fl, 2, UI_KV_VALUE, fg, bg);
+        form_put(box.col + 2, y, fl, box.cols - 2, fg, bg);
     }
-    if (!n && height) pick_kv(box, list_y, p->empty ? p->empty : _("Nothing matches."), 4, UI_KV_VALUE, dim, bg);
+    if (!n && height) form_put(box.col + 4, list_y, p->empty ? p->empty : _("Nothing matches."), box.cols - 4, dim, bg);
     ui_list_draw(&s->list);
-    if (foot > list_y) pick_kv(box, foot, p->footer ? p->footer :
-              _("Up/Down: move   Enter: choose   Esc: back"), 2, UI_KV_VALUE, dim, bg);
+    if (foot > list_y) form_put(box.col + 2, foot, p->footer ? p->footer :
+              _("Up/Down: move   Enter: choose   Esc: back"), box.cols - 2, dim, bg);
     if (p->show_back && box.rows > 2 && ui_cells(_("Back")) + 4 <= box.cols)
         ui_button(box.col + 2, box.row + box.rows - 2, _("Back"), HIT_BACK);
     return 1;
@@ -398,13 +384,14 @@ int ui_pick_step(const struct ui_pick *p, struct ui_pick_state *s, const struct 
         if (r) return r == UI_FORM_QUIT ? r : r < 0 ? 0 : 2;
     }
     if (!key || key == K_REPAINT || key == K_SHOWN) return 2;
-    int click = form_click(in->pointer_kind);
+    int click = in->pointer_kind == UI_POINTER_CLICK || in->pointer_kind == UI_POINTER_DOUBLE;
     if (action == ACT_CANCEL || (click && p->show_back && in->pointer.hit == HIT_BACK)) {
         if (action == ACT_CANCEL && ((p->query && p->query->text[0]) || (p->filterable && s->filter[0]))) {
             if (p->query) ui_edit_reset(p->query, "");
             s->filter[0] = '\0';
         } else return 0;
-        pick_reset_list(s, 0);
+        s->list.selected = s->list.top = 0;
+        s->list.selected_id = 0;
         return 2;
     }
     if (action == ACT_HELP && p->on_help) { p->on_help(p->arg); return 2; }
@@ -432,7 +419,10 @@ int ui_pick_step(const struct ui_pick *p, struct ui_pick_state *s, const struct 
     if (query && (p->query || key == '\b' || keys_typed(key))) {
         size_t before = strlen(query->text);
         if (ui_edit_step(query, in) && !p->id && (before != strlen(query->text) ||
-            action == ACT_PASTE || action == ACT_CUT || keys_typed(key))) pick_reset_list(s, 0);
+            action == ACT_PASTE || action == ACT_CUT || keys_typed(key))) {
+            s->list.selected = s->list.top = 0;
+            s->list.selected_id = 0;
+        }
     }
     return 2;
 }
@@ -450,9 +440,9 @@ int ui_pick_run(const struct ui_pick *p, int *chosen)
     int result = 0;
     screen_cursor(CURSOR_ARROW);
     for (;;) {
-        modal_frame(&p->modal, p->arg);
+        modal_canvas(&p->modal, p->arg, NULL, 0, 0);
         if (!ui_pick_draw(p, &s)) break;
-        struct ui_input in = modal_input(&p->modal, p->arg, !p->filterable && !p->query);
+        struct ui_input in = modal_input(&p->modal, p->arg, !p->filterable && !p->query, NULL, NULL);
         result = ui_pick_step(p, &s, &in, chosen);
         if (result != 2) break;
         result = 0;
@@ -586,7 +576,9 @@ int ui_form_run(const struct ui_form *f)
     screen_cursor(CURSOR_ARROW);
 
     for (;;) {
-        modal_frame(&f->modal, f->arg);
+        uint32_t bg = c_bg(), fg = c_fg(), dim = c_dim(), ac = c_accent(), on = c_on_accent();
+        uint32_t at = c_acctext(), sb = c_sel();
+        struct ui_rect canvas = modal_canvas(&f->modal, f->arg, f->bar_title, bg, 1);
         struct ui_field *fields = f->fields;
         int n = f->nfields, ninfo = 0;
         if (f->rebuild) {
@@ -596,10 +588,6 @@ int ui_form_run(const struct ui_form *f)
             for (int i = 0; focused && i < n; i++) if (fields[i].id == focused) { sel = i; break; }
         }
         for (int i = 0; i < 3; i++) ninfo += f->info[i] != NULL;
-
-        uint32_t bg = c_bg(), fg = c_fg(), dim = c_dim(), ac = c_accent(), on = c_on_accent();
-        uint32_t at = c_acctext(), sb = c_sel();
-        struct ui_rect canvas = modal_canvas(f->bar_title, bg);
         int cols = canvas.cols, rows = canvas.rows, list_y = 3 + ninfo;
         int notice_row = rows - (f->show_back ? 4 : 3), foot_row = notice_row + 1;
         int height = notice_row > list_y ? notice_row - list_y : 1;
@@ -627,11 +615,12 @@ int ui_form_run(const struct ui_form *f)
         if (foot_row > list_y)
             screen_text(2, foot_row, f->footer ? f->footer :
                 _("Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"), at, bg);
-        if (f->show_back) draw_back_btn(rows - 2);
-        struct ui_input in = modal_input(&f->modal, f->arg, 1);
+        if (f->show_back && rows - 2 >= 1) ui_button(2, rows - 2, _("Back"), HIT_BACK);
+        int idle = 0;
+        struct ui_input in = modal_input(&f->modal, f->arg, 1, f->on_help, &idle);
         int key = in.key, mods = in.mods;
         if (in.action == ACT_QUIT) return UI_FORM_QUIT;
-        if (modal_idle(&in, f->on_help, f->arg)) continue;
+        if (idle) continue;
         if (in.action == ACT_CANCEL) {
             int r = ui_field_step(n > 0 ? &fields[sel] : NULL, UI_FIELD_CANCEL, &in, NULL);
             if (r == 1) continue;
@@ -643,7 +632,8 @@ int ui_form_run(const struct ui_form *f)
         if (!f->tab_nav) nav.action = ACT_NONE;
         int moved = ui_list_step(&list, &nav);
         if (key == K_POINTER) {
-            if (f->show_back && in.pointer.hit == HIT_BACK && form_click(in.pointer_kind)) return 0;
+            if (f->show_back && in.pointer.hit == HIT_BACK &&
+                (in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE)) return 0;
             /* One click selects; only a double click transfers control to the field. */
             activate = moved && in.pointer_kind == UI_POINTER_DOUBLE;
             moved = !activate;
@@ -709,7 +699,7 @@ int ui_text_view(const char *bar_title, const char *title, const char *text,
     for (;;) {
         pane.bg = c_bg();
         pane.fg = c_fg();
-        struct ui_rect canvas = modal_canvas(bar_title, pane.bg);
+        struct ui_rect canvas = modal_canvas(NULL, NULL, bar_title, pane.bg, 1);
         int rows = canvas.rows, body = title ? 3 : 2, top = pane.top;
         pane.area = (struct ui_rect){ 0, body, canvas.cols, rows > body + 3 ? rows - body - 3 : 1 };
         if (title) screen_text(2, 2, title, c_acctext(), pane.bg);
@@ -723,11 +713,12 @@ int ui_text_view(const char *bar_title, const char *title, const char *text,
             if (copy_text && *copy_text) x = ui_button(x, rows - 2, _("Copy"), HIT_COPY);
             screen_text(x + 1, rows - 2, _("Up/Down/PgUp/PgDn   Ctrl+C: copy   Esc: back"), c_dim(), pane.bg);
         }
-        struct ui_input in = modal_input(NULL, NULL, 0);
+        int idle = 0;
+        struct ui_input in = modal_input(NULL, arg, 0, on_help, &idle);
         struct ui_pointer ptr = in.pointer;
         if (in.action == ACT_QUIT) { result = UI_FORM_QUIT; break; }
-        if (modal_idle(&in, on_help, arg)) continue;
-        int click = form_click(in.pointer_kind);
+        if (idle) continue;
+        int click = in.pointer_kind == UI_POINTER_CLICK || in.pointer_kind == UI_POINTER_DOUBLE;
         if (click && ptr.hit == HIT_BACK) break;
         if (ptr.action == ACT_COPY || (click && ptr.hit == HIT_COPY)) {
             char *selected = ptr.action == ACT_COPY ? textsel_get() : NULL;

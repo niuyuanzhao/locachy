@@ -29,6 +29,7 @@ int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     (void)name;
     memset(out, 0, sizeof *out);
+    out->transform = -1;
     return 0;
 }
 

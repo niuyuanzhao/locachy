@@ -190,6 +190,8 @@ int apps_window_open(const char *program, const char *target, char *why, size_t 
 int apps_session_holding(const char *cgroup) { (void)cgroup; return 0; }
 void apps_sessions_revoke(const char *cgroup) { (void)cgroup; }
 void apps_sessions_locked(int locked) { (void)locked; }
+int apps_sleep_inhibited(void) { return 0; }
+int apps_stop_program(const char *program) { (void)program; return 0; }
 
 static int fixture_open(const char *path, int flags, ...)
 {

@@ -42,6 +42,8 @@ program action table, see `KEYBOARDS.md`.
   screen.
 - `key_terminal` (default `Ctrl+Alt+T`): `TERMINAL-KEY` in labwc; opens a foot
   window on the shared display.
+- `key_tablet` (empty by default): `K_ACT_TABLET`; toggles tablet mode (see
+  `TABLET.md`).
 - `key_ime` (default `Ctrl+Space`), `key_ime_cn`, `key_ime_raw`,
   `key_ime_width`: input method keys (`IME-KEY` consumed in labwc; handled by
   `locachy-bar` on the shared display and `base/ime.c` on the framebuffer).

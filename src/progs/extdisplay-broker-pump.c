@@ -51,35 +51,6 @@ static void __attribute__((noreturn)) fail(const char *what)
     _exit(1);
 }
 
-/* The three descriptors at fixed numbers, everything else closed: the
- * broker's control socket, home namespace, netlink sockets and state lock
- * never reach the network side. */
-static int keep_descriptors(const struct pump_args *a)
-{
-    const struct base_fd_map map[] = { { a->netns, PUMP_NETNS }, { a->plain, PUMP_PLAIN }, { a->status, PUMP_STATUS } };
-    if (a->netns < 0 || a->plain < 0 || a->status < 0 ||
-        base_child_prepare_fds(map, sizeof map / sizeof map[0], PUMP_NETNS) < 0) return -1;
-    for (int fd = PUMP_NETNS; fd <= PUMP_STATUS; fd++)
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
-    return 0;
-}
-
-static int make_listener(int ifindex, const struct in6_addr *address)
-{
-    struct sockaddr_in6 local = { .sin6_family = AF_INET6, .sin6_port = htons(EXTDISPLAY_BROKER_PORT),
-                                  .sin6_addr = *address, .sin6_scope_id = (uint32_t)ifindex };
-    int one = 1, fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return -1;
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &ifindex, sizeof ifindex) < 0 ||
-        bind(fd, (struct sockaddr *)&local, sizeof local) < 0 || listen(fd, 1) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
 #define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
 
@@ -111,17 +82,6 @@ static int seccomp_install_phase(int post_accept)
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
-}
-
-static int sandbox(void)
-{
-    struct rlimit memory = { 256ul << 20, 256ul << 20 }, files = { 8, 8 }, none = { 0, 0 };
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 ||
-        prctl(PR_SET_DUMPABLE, 0) < 0 || setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
-        setrlimit(RLIMIT_CORE, &none) < 0 || setrlimit(RLIMIT_NPROC, &none) < 0 ||
-        setrlimit(RLIMIT_FSIZE, &none) < 0 || setrlimit(RLIMIT_MEMLOCK, &none) < 0)
-        return -1;
-    return base_landlock_deny_all() == 0 && seccomp_install_phase(0) == 0 ? 0 : -1;
 }
 
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
@@ -178,17 +138,46 @@ void pump_main(struct pump_args *a)
     sigprocmask(SIG_SETMASK, &none, NULL);
     signal(SIGPIPE, SIG_IGN);
     const struct base_child_sandbox owner = { .flags = BASE_SANDBOX_PDEATHSIG };
-    if (base_child_apply_sandbox(&owner, a->parent) < 0 || keep_descriptors(a) < 0) _exit(1);
+    /* The three descriptors at fixed numbers, everything else closed: the
+     * broker's control socket, home namespace, netlink sockets and state lock
+     * never reach the network side. */
+    const struct base_fd_map map[] = { { a->netns, PUMP_NETNS }, { a->plain, PUMP_PLAIN }, { a->status, PUMP_STATUS } };
+    if (base_child_apply_sandbox(&owner, a->parent) < 0 ||
+        a->netns < 0 || a->plain < 0 || a->status < 0 ||
+        base_child_prepare_fds(map, sizeof map / sizeof map[0], PUMP_NETNS) < 0) _exit(1);
+    for (int fd = PUMP_NETNS; fd <= PUMP_STATUS; fd++)
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) _exit(1);
     const struct base_child_sandbox net = { .flags = BASE_SANDBOX_NETNS, .netns_fd = PUMP_NETNS };
     if (base_child_apply_sandbox(&net, 0) < 0) fail("cannot enter the session namespace");
     close(PUMP_NETNS);
-    if ((listener = make_listener(a->ifindex, &a->linklocal)) < 0) fail("cannot listen on the link-local address");
+    {
+        struct sockaddr_in6 local = { .sin6_family = AF_INET6, .sin6_port = htons(EXTDISPLAY_BROKER_PORT),
+                                      .sin6_addr = a->linklocal, .sin6_scope_id = (uint32_t)a->ifindex };
+        listener = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (listener < 0 ||
+            setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+            setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0 ||
+            setsockopt(listener, SOL_SOCKET, SO_BINDTOIFINDEX, &a->ifindex, sizeof a->ifindex) < 0 ||
+            bind(listener, (struct sockaddr *)&local, sizeof local) < 0 || listen(listener, 1) < 0) {
+            if (listener >= 0) close(listener);
+            fail("cannot listen on the link-local address");
+        }
+    }
     if (extdisplay_broker_tls_init() < 0 || !(ctx = extdisplay_broker_tls_context(&a->key)) || !(ssl = SSL_new(ctx)) ||
         RAND_bytes(warm, sizeof warm) != 1) {
         fail("TLS setup failed");
     }
     OPENSSL_cleanse(warm, sizeof warm);
-    if (base_sandbox_drop(a->uid, a->gid, a->parent) < 0 || sandbox() < 0) fail("sandbox unavailable");
+    {
+        struct rlimit memory = { 256ul << 20, 256ul << 20 }, files = { 8, 8 }, lim_none = { 0, 0 };
+        if (base_sandbox_drop(a->uid, a->gid, a->parent) < 0 ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 ||
+            prctl(PR_SET_DUMPABLE, 0) < 0 || setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
+            setrlimit(RLIMIT_CORE, &lim_none) < 0 || setrlimit(RLIMIT_NPROC, &lim_none) < 0 ||
+            setrlimit(RLIMIT_FSIZE, &lim_none) < 0 || setrlimit(RLIMIT_MEMLOCK, &lim_none) < 0 ||
+            base_landlock_deny_all() < 0 || seccomp_install_phase(0) < 0)
+            fail("sandbox unavailable");
+    }
 #ifdef EXTDISPLAY_BROKER_TEST_PROBES
     probes();
 #endif

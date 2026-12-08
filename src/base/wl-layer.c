@@ -27,31 +27,6 @@
 #include "wl-client.h"
 #include "wl-layer.h"
 
-static void output_append(struct wl_overlay_globals *g, struct wl_layer_output *o)
-{
-    struct wl_layer_output **tail = &g->outputs;
-    while (*tail) tail = &(*tail)->next;
-    *tail = o;
-}
-
-static void overlay_output(struct wl_overlay_globals *g, struct wl_registry *r, uint32_t name, uint32_t version)
-{
-    const struct wl_overlay_spec *s = g->run_spec;
-    struct wl_layer_output *o = calloc(1, s->output_size ? s->output_size : sizeof *o);
-    if (o) {
-        unsigned max = s->output_version ? s->output_version : s->output_ops ? 4 : 1;
-        if (version > max) version = max;
-        if (wl_output_watch(&o->watch, r, name, version, s->output_ops, o) == 0) {
-            o->wl = o->watch.snapshot.output;
-            o->global = name;
-            output_append(g, o);
-            return;
-        }
-        free(o);
-    }
-    g->registry_error = errno ? errno : ENOMEM;
-}
-
 static void overlay_global(void *data, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
 {
     struct wl_overlay_globals *g = data;
@@ -92,8 +67,23 @@ static void overlay_global(void *data, struct wl_registry *r, uint32_t name, con
     if ((want & WL_OVERLAY_LISTED) && wl_listed_bind(&g->listed, r, name, iface)) return;
     if (!strcmp(iface, wl_output_interface.name)) {
         /* The current capture batch and layer set are fixed at startup. */
-        if (g->collecting_outputs && !g->registry_error && (want & WL_OVERLAY_OUTPUTS))
-            overlay_output(g, r, name, version);
+        if (g->collecting_outputs && !g->registry_error && (want & WL_OVERLAY_OUTPUTS)) {
+            struct wl_layer_output *o = calloc(1, s->output_size ? s->output_size : sizeof *o);
+            if (o) {
+                unsigned max = s->output_version ? s->output_version : s->output_ops ? 4 : 1;
+                if (version > max) version = max;
+                if (wl_output_watch(&o->watch, r, name, version, s->output_ops, o) == 0) {
+                    o->wl = o->watch.snapshot.output;
+                    o->global = name;
+                    struct wl_layer_output **tail = &g->outputs;
+                    while (*tail) tail = &(*tail)->next;
+                    *tail = o;
+                    return;
+                }
+                free(o);
+            }
+            g->registry_error = errno ? errno : ENOMEM;
+        }
         return;
     }
     if (g->global) g->global(r, name, iface, version);
@@ -107,34 +97,6 @@ static void overlay_removed(void *data, struct wl_registry *r, uint32_t name)
     for (struct wl_layer_output *o = g->outputs; o; o = o->next) {
         if (o->global == name && g->finished) *g->finished = 1;
     }
-}
-
-static void wl_overlay_disconnect(struct wl_overlay_globals *g)
-{
-    if (g->theme_fd >= 0) close(g->theme_fd);
-    if (g->registry) wl_registry_destroy(g->registry);
-    if (g->display) wl_display_disconnect(g->display);
-    g->registry = NULL;
-    g->display = NULL;
-    g->theme_fd = -1;
-}
-
-static int wl_overlay_connect(struct wl_overlay_globals *g)
-{
-    static const struct wl_registry_listener listener = { overlay_global, overlay_removed };
-    g->theme_fd = -1;
-    g->display = wl_display_connect(NULL);
-    if (!g->display) return -1;
-    g->registry = wl_display_get_registry(g->display);
-    if (g->registry && wl_registry_add_listener(g->registry, &listener, g) == 0 &&
-        wl_display_roundtrip(g->display) >= 0 && wl_display_roundtrip(g->display) >= 0) return 0;
-    return -1;
-}
-
-static void wl_overlay_watch_theme(struct wl_overlay_globals *g)
-{
-    if (g->theme_fd < 0 && theme_watch_open && theme_watch_read) g->theme_fd = theme_watch_open();
-    if (theme_reload && theme_reload()) wl_layer_dirty_all(g->outputs);
 }
 
 static int wl_overlay_pump(struct wl_overlay_globals *g, double deadline, struct pollfd *extra)
@@ -160,44 +122,6 @@ static int wl_overlay_pump(struct wl_overlay_globals *g, double deadline, struct
     }
     if (extra) extra->revents = p[EXTRA].revents;
     return 0;
-}
-
-static int wl_overlay_capture(struct wl_overlay_globals *g, const struct wl_capture_ops *ops, int live, double budget)
-{
-    struct wl_toplevel *first = g->windows ? g->windows->first : NULL;
-    size_t n = 0, started = 0;
-    for (struct wl_layer_output *o = g->outputs; o; o = o->next) n++;
-    struct wl_capture *bg = n ? calloc(n, sizeof *bg) : NULL;
-    if (n && !bg) return -1;
-    int status;
-    wl_toplevel_pair(&g->listed, first, wl_toplevel_next);
-    for (struct wl_toplevel *t = first; t; t = t->next) {
-        struct wl_overlay_window *w = (struct wl_overlay_window *)t;
-        wl_capture_start(&w->cap, g->copier, g->shm, g->copier && t->listed && g->window_sources ?
-            ext_foreign_toplevel_image_capture_source_manager_v1_create_source(g->window_sources, t->listed->handle) :
-            NULL, &w->img, live, w, ops);
-    }
-    for (struct wl_layer_output *o = g->outputs; o && started < n; o = o->next) {
-        wl_capture_start(&bg[started++], g->copier, g->shm, g->copier && g->output_sources ?
-            ext_output_image_capture_source_manager_v1_create_source(g->output_sources, o->wl) : NULL,
-            &o->bg, 0, NULL, ops);
-    }
-    double deadline = uptime() + budget;
-    while ((status = wl_display_dispatch_pending(g->display)) >= 0) {
-        int pending = 0;
-        for (size_t i = 0; i < started; i++) pending |= !bg[i].done;
-        for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
-            pending |= !((struct wl_overlay_window *)t)->cap.done;
-        if (!pending || (g->finished && *g->finished) || uptime() >= deadline ||
-            (status = wl_overlay_pump(g, deadline, NULL)) < 0) break;
-    }
-    for (size_t i = 0; i < started; i++) wl_capture_free(&bg[i]);
-    free(bg);
-    if (!live) {
-        for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
-            wl_capture_free(&((struct wl_overlay_window *)t)->cap);
-    }
-    return status < 0 ? -1 : 0;
 }
 
 void wl_layer_dirty_all(struct wl_layer_output *first)
@@ -342,26 +266,6 @@ static void overlay_corner_hole(struct wl_layer_output *o, struct wl_region *reg
     wl_region_subtract(region, 0, 0, 1, 1);
 }
 
-static int wl_layer_overlay_create(struct wl_layer_output *o, const struct wl_overlay_globals *g, const char *ns,
-                            int keyboard_here)
-{
-    static const struct wl_layer_ops ops[] = {
-        { .configured = overlay_configured, .scaled = overlay_scaled, .closed = overlay_closed },
-        { .configured = overlay_configured, .scaled = overlay_scaled, .closed = overlay_closed,
-          .input = overlay_corner_hole },
-    };
-    int hole = g && g->run_spec && (g->run_spec->flags & WL_OVERLAY_INPUT_CORNER_HOLE);
-    const struct wl_layer_spec spec = {
-        .ns = ns, .output = o ? o->wl : NULL, .layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
-        .anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                   ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-        .keyboard = keyboard_here ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE :
-                                    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE,
-        .exclusive = -1, .flags = WL_LAYER_FRACTIONAL, .ops = &ops[hole],
-    };
-    return wl_layer_surface_open(o, g, &spec);
-}
-
 /* KWin's active screen is the one last interacted with: the pointer moved
  * or pressed on it, or touched; its surface alone keeps the keys. A screen
  * without a surface keeps none. */
@@ -426,8 +330,141 @@ void wl_layer_frame_cancel(struct wl_layer_output *o, struct wl_shm_buf *pair)
     wl_shm_buf_free_pair(pair);
 }
 
-static void overlay_clear(struct wl_overlay_globals *g, struct wl_cursor_state *cursor)
+int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s, void *arg)
 {
+    static const struct wl_registry_listener reg_listener = { overlay_global, overlay_removed };
+    static const struct wl_layer_ops layer_ops[] = {
+        { .configured = overlay_configured, .scaled = overlay_scaled, .closed = overlay_closed },
+        { .configured = overlay_configured, .scaled = overlay_scaled, .closed = overlay_closed,
+          .input = overlay_corner_hole },
+    };
+    if (!g || !s || !s->name || g->display || g->outputs ||
+        (g->windows && (!g->windows->ops || g->windows->ops->elem_size < sizeof(struct wl_overlay_window))) ||
+        (s->output_size && s->output_size < sizeof(struct wl_layer_output))) { errno = EINVAL; return -1; }
+    int local_finished = 0, *saved_finished = g->finished;
+    if (!g->finished) g->finished = &local_finished;
+    struct wl_layer_pointer *pointer = s->pointer;
+    struct wl_cursor_state *cursor = pointer ? pointer->cursor : NULL;
+    if (pointer) pointer->g = g;
+    struct wl_seat_devices *devices = g->seat_devices;
+    void *saved_pointer_data = devices ? devices->pointer_data : NULL;
+    if (pointer && devices) devices->pointer_data = pointer;
+    g->run_spec = s;
+    g->available = 0;
+    g->registry_error = 0;
+    g->collecting_outputs = 1;
+    g->theme_fd = -1;
+    int status = -1;
+    g->display = wl_display_connect(NULL);
+    g->registry = g->display ? wl_display_get_registry(g->display) : NULL;
+    if (!g->registry || wl_registry_add_listener(g->registry, &reg_listener, g) != 0 ||
+        wl_display_roundtrip(g->display) < 0 || wl_display_roundtrip(g->display) < 0) {
+        say("%s: cannot connect to the compositor: %s", s->name, strerror(errno));
+        goto done;
+    }
+    g->collecting_outputs = 0;
+    unsigned have = g->available;
+    if (g->windows && g->windows->mgr) have |= WL_OVERLAY_WINDOWS;
+    if (g->listed.list) have |= WL_OVERLAY_LISTED;
+    if (g->outputs) have |= WL_OVERLAY_OUTPUTS;
+    if (g->registry_error) {
+        say("%s: cannot bind an output: %s", s->name, strerror(g->registry_error));
+        goto done;
+    }
+    unsigned missing = s->required & ~have;
+    if (!(s->flags & WL_OVERLAY_CAPTURE_ONLY))
+        missing |= (WL_OVERLAY_OUTPUTS | WL_OVERLAY_COMPOSITOR | WL_OVERLAY_LAYER_SHELL) & ~have;
+    if (missing) {
+        say("%s: compositor lacks required overlay globals (mask 0x%x)", s->name, missing);
+        goto done;
+    }
+    if (cursor) {
+        cursor->compositor = g->compositor;
+        cursor->viewporter = g->viewporter;
+    }
+    if (s->capture_ms || s->capture) {
+        struct wl_toplevel *first = g->windows ? g->windows->first : NULL;
+        int live = s->flags & WL_OVERLAY_LIVE_CAPTURE;
+        size_t n = 0, started = 0;
+        for (struct wl_layer_output *o = g->outputs; o; o = o->next) n++;
+        struct wl_capture *bg = n ? calloc(n, sizeof *bg) : NULL;
+        int cap_rc = n && !bg ? -1 : 0;
+        if (!cap_rc) {
+            wl_toplevel_pair(&g->listed, first, wl_toplevel_next);
+            for (struct wl_toplevel *t = first; t; t = t->next) {
+                struct wl_overlay_window *w = (struct wl_overlay_window *)t;
+                wl_capture_start(&w->cap, g->copier, g->shm, g->copier && t->listed && g->window_sources ?
+                    ext_foreign_toplevel_image_capture_source_manager_v1_create_source(g->window_sources, t->listed->handle) :
+                    NULL, &w->img, live, w, s->capture);
+            }
+            for (struct wl_layer_output *o = g->outputs; o && started < n; o = o->next) {
+                wl_capture_start(&bg[started++], g->copier, g->shm, g->copier && g->output_sources ?
+                    ext_output_image_capture_source_manager_v1_create_source(g->output_sources, o->wl) : NULL,
+                    &o->bg, 0, NULL, s->capture);
+            }
+            double deadline = uptime() + s->capture_ms / 1000.0;
+            while ((cap_rc = wl_display_dispatch_pending(g->display)) >= 0) {
+                int pending = 0;
+                for (size_t i = 0; i < started; i++) pending |= !bg[i].done;
+                for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
+                    pending |= !((struct wl_overlay_window *)t)->cap.done;
+                if (!pending || *g->finished || uptime() >= deadline ||
+                    (cap_rc = wl_overlay_pump(g, deadline, NULL)) < 0) break;
+            }
+            for (size_t i = 0; i < started; i++) wl_capture_free(&bg[i]);
+            free(bg);
+            if (!live) {
+                for (struct wl_toplevel *t = g->windows ? g->windows->first : NULL; t; t = t->next)
+                    wl_capture_free(&((struct wl_overlay_window *)t)->cap);
+            }
+        }
+        if (cap_rc < 0) {
+            say("%s: initial capture failed: %s", s->name, strerror(errno));
+            goto done;
+        }
+    }
+    status = 0;
+    if (*g->finished) goto done;
+    if (s->ready) status = s->ready(g, arg);
+    if (status || *g->finished || (s->flags & WL_OVERLAY_CAPTURE_ONLY)) goto done;
+    struct wl_layer_output *focus = s->focus ? s->focus(g, arg) : g->outputs;
+    int mapped = 0, hole = !!(s->flags & WL_OVERLAY_INPUT_CORNER_HOLE);
+    for (struct wl_layer_output *o = g->outputs; o; o = o->next) {
+        const struct wl_layer_spec spec = {
+            .ns = s->name, .output = o->wl, .layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+            .anchors = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+            .keyboard = o == focus ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE :
+                                     ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE,
+            .exclusive = -1, .flags = WL_LAYER_FRACTIONAL, .ops = &layer_ops[hole],
+        };
+        if (wl_layer_surface_open(o, g, &spec) == 0) mapped++;
+        else say("%s: cannot open a layer surface: %s", s->name, strerror(errno));
+    }
+    if (!mapped) { status = -1; goto done; }
+    if (s->flags & WL_OVERLAY_THEME) {
+        if (g->theme_fd < 0 && theme_watch_open && theme_watch_read) g->theme_fd = theme_watch_open();
+        if (theme_reload && theme_reload()) wl_layer_dirty_all(g->outputs);
+    }
+    while (!*g->finished) {
+        if (wl_display_dispatch_pending(g->display) < 0) { status = -1; break; }
+        if (*g->finished) break;
+        double deadline = -1;
+        struct pollfd extra = { .fd = -1 };
+        int tick = s->tick ? s->tick(g, arg, &deadline, &extra) : 0;
+        if (tick < 0) status = -1;
+        if (tick || *g->finished) break;
+        for (struct wl_layer_output *o = g->outputs; s->draw && o && !*g->finished; o = o->next) {
+            if (o->dirty && o->configured && !o->frame_cb) s->draw(o, arg);
+        }
+        if (*g->finished) break;
+        if (wl_overlay_pump(g, deadline, &extra) < 0) { status = -1; break; }
+        if (s->events && extra.revents) s->events(&extra, arg);
+    }
+    if (status < 0) say("%s: overlay loop failed: %s", s->name, strerror(errno));
+done:
+    wl_seat_devices_clear(devices);
+    if (s->cleanup) s->cleanup(g, arg);
     if (cursor) {
         if (cursor->viewport) wp_viewport_destroy(cursor->viewport);
         if (cursor->surface) wl_surface_destroy(cursor->surface);
@@ -471,89 +508,10 @@ static void overlay_clear(struct wl_overlay_globals *g, struct wl_cursor_state *
     for (size_t i = 0; i < sizeof globals / sizeof *globals; i++) {
         if (globals[i]) wl_proxy_destroy(globals[i]);
     }
-}
-
-int wl_overlay_run(struct wl_overlay_globals *g, const struct wl_overlay_spec *s, void *arg)
-{
-    if (!g || !s || !s->name || g->display || g->outputs ||
-        (g->windows && (!g->windows->ops || g->windows->ops->elem_size < sizeof(struct wl_overlay_window))) ||
-        (s->output_size && s->output_size < sizeof(struct wl_layer_output))) { errno = EINVAL; return -1; }
-    int local_finished = 0, *saved_finished = g->finished;
-    if (!g->finished) g->finished = &local_finished;
-    struct wl_layer_pointer *pointer = s->pointer;
-    struct wl_cursor_state *cursor = pointer ? pointer->cursor : NULL;
-    if (pointer) pointer->g = g;
-    struct wl_seat_devices *devices = g->seat_devices;
-    void *saved_pointer_data = devices ? devices->pointer_data : NULL;
-    if (pointer && devices) devices->pointer_data = pointer;
-    g->run_spec = s;
-    g->available = 0;
-    g->registry_error = 0;
-    g->collecting_outputs = 1;
-    int status = -1;
-    if (wl_overlay_connect(g) < 0) {
-        say("%s: cannot connect to the compositor: %s", s->name, strerror(errno));
-        goto done;
-    }
-    g->collecting_outputs = 0;
-    unsigned have = g->available;
-    if (g->windows && g->windows->mgr) have |= WL_OVERLAY_WINDOWS;
-    if (g->listed.list) have |= WL_OVERLAY_LISTED;
-    if (g->outputs) have |= WL_OVERLAY_OUTPUTS;
-    if (g->registry_error) {
-        say("%s: cannot bind an output: %s", s->name, strerror(g->registry_error));
-        goto done;
-    }
-    unsigned missing = s->required & ~have;
-    if (!(s->flags & WL_OVERLAY_CAPTURE_ONLY))
-        missing |= (WL_OVERLAY_OUTPUTS | WL_OVERLAY_COMPOSITOR | WL_OVERLAY_LAYER_SHELL) & ~have;
-    if (missing) {
-        say("%s: compositor lacks required overlay globals (mask 0x%x)", s->name, missing);
-        goto done;
-    }
-    if (cursor) {
-        cursor->compositor = g->compositor;
-        cursor->viewporter = g->viewporter;
-    }
-    if ((s->capture_ms || s->capture) &&
-        wl_overlay_capture(g, s->capture, s->flags & WL_OVERLAY_LIVE_CAPTURE, s->capture_ms / 1000.0) < 0) {
-        say("%s: initial capture failed: %s", s->name, strerror(errno));
-        goto done;
-    }
-    status = 0;
-    if (*g->finished) goto done;
-    if (s->ready) status = s->ready(g, arg);
-    if (status || *g->finished || (s->flags & WL_OVERLAY_CAPTURE_ONLY)) goto done;
-    struct wl_layer_output *focus = s->focus ? s->focus(g, arg) : g->outputs;
-    int mapped = 0;
-    for (struct wl_layer_output *o = g->outputs; o; o = o->next) {
-        if (wl_layer_overlay_create(o, g, s->name, o == focus) == 0) mapped++;
-        else say("%s: cannot open a layer surface: %s", s->name, strerror(errno));
-    }
-    if (!mapped) { status = -1; goto done; }
-    if (s->flags & WL_OVERLAY_THEME) wl_overlay_watch_theme(g);
-    while (!*g->finished) {
-        if (wl_display_dispatch_pending(g->display) < 0) { status = -1; break; }
-        if (*g->finished) break;
-        double deadline = -1;
-        struct pollfd extra = { .fd = -1 };
-        int tick = s->tick ? s->tick(g, arg, &deadline, &extra) : 0;
-        if (tick < 0) status = -1;
-        if (tick || *g->finished) break;
-        for (struct wl_layer_output *o = g->outputs; s->draw && o && !*g->finished; o = o->next) {
-            if (o->dirty && o->configured && !o->frame_cb) s->draw(o, arg);
-        }
-        if (*g->finished) break;
-        if (wl_overlay_pump(g, deadline, &extra) < 0) { status = -1; break; }
-        if (s->events && extra.revents) s->events(&extra, arg);
-    }
-    if (status < 0) say("%s: overlay loop failed: %s", s->name, strerror(errno));
-done:
-    wl_seat_devices_clear(devices);
-    if (s->cleanup) s->cleanup(g, arg);
-    overlay_clear(g, cursor);
     if (g->display && !wl_display_get_error(g->display)) wl_display_flush(g->display);
-    wl_overlay_disconnect(g);
+    if (g->theme_fd >= 0) close(g->theme_fd);
+    if (g->registry) wl_registry_destroy(g->registry);
+    if (g->display) wl_display_disconnect(g->display);
     *g = (struct wl_overlay_globals){
         .theme_fd = -1, .seat_devices = g->seat_devices, .windows = g->windows,
         .global = g->global, .removed = g->removed, .configured = g->configured, .scaled = g->scaled,

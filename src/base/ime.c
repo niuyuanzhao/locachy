@@ -152,13 +152,6 @@ static void load_mode_labels(void)
     load_mode_settings(0);
 }
 
-static void set_width(int full)
-{
-    full_width = full;
-    rime->set_option(session, "ascii_punct", full ? False : True);
-    rime->set_option(session, "full_shape", False);
-}
-
 /* LOCachy never uses Rime's ascii_mode: no schema here declares it or its
  * processor, and this keeps it off around every key. */
 static void force_composition_mode(void)
@@ -179,7 +172,11 @@ static void apply_schema(int cn, int init_width)
         rime->set_option(session, "emoji", False);
         rime->set_option(session, "emoji_suggestion", False);
     }
-    if (init_width) set_width(1);
+    if (init_width) {
+        full_width = 1;
+        rime->set_option(session, "ascii_punct", False);
+        rime->set_option(session, "full_shape", False);
+    }
 }
 
 /* The Chinese schema installed, the first of these; NULL: only librime and
@@ -192,9 +189,8 @@ static const char *installed_cn_schema(void)
         { "/usr/share/rime-data/pinyin_simp.schema.yaml",       "pinyin_simp" },
         { "/usr/share/rime-data/luna_pinyin_simp.schema.yaml",  "luna_pinyin_simp" },
     };
-    for (size_t i = 0; i < sizeof probes / sizeof *probes; i++) {
+    for (size_t i = 0; i < sizeof probes / sizeof *probes; i++)
         if (access(probes[i].path, R_OK) == 0) return probes[i].schema;
-    }
     return NULL;
 }
 
@@ -210,29 +206,6 @@ static struct timespec deploy_time(const char *user_dir)
     struct stat st;
     snprintf(path, sizeof path, "%s/build/default.yaml", user_dir ? user_dir : "/var/lib/locachy/rime");
     return stat(path, &st) == 0 ? st.st_mtim : (struct timespec){ 0 };
-}
-
-static int rime_version_sync(const char *user_dir, const char *ver, int write)
-{
-    char dst[256], tmp[280], saved[64];
-    int dn = snprintf(dst, sizeof dst, "%s/build/.librime-version", user_dir);
-    if (dn < 0 || (size_t)dn >= sizeof dst) return 0;
-    if (!write) {
-        FILE *in = fopen(dst, "r");
-        int ok = in && fgets(saved, sizeof saved, in) != NULL;
-        if (in) fclose(in);
-        if (!ok) return 0;
-        saved[strcspn(saved, "\r\n")] = '\0';
-        return strcmp(saved, ver) == 0;
-    }
-    int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%ld", dst, (long)getpid());
-    if (tn < 0 || (size_t)tn >= sizeof tmp) return 0;
-    FILE *out = fopen(tmp, "w");
-    if (!out) return 0;
-    int ok = fprintf(out, "%s\n", ver) > 0 && fflush(out) == 0;
-    (void)fchmod(fileno(out), 0644);
-    if (fclose(out) != 0 || !ok || rename(tmp, dst) != 0) unlink(tmp);
-    return 1;
 }
 
 int ime_init(const char *shared_dir, const char *user_dir)
@@ -261,19 +234,33 @@ int ime_init(const char *shared_dir, const char *user_dir)
 
     if (!set_up) { rime->setup(&traits); set_up = 1; }
     rime->initialize(&traits);
-    char build_default[256];
+    char build_default[256], ver_dst[256], ver_tmp[280], saved[64];
     snprintf(build_default, sizeof build_default, "%s/build/default.yaml", traits.user_data_dir);
+    int have_ver_path = snprintf(ver_dst, sizeof ver_dst, "%s/build/.librime-version", traits.user_data_dir) < (int)sizeof ver_dst;
     const char *rime_ver = rime->get_version ? rime->get_version() : NULL;
+    int ver_matches = 0;
+    if (rime_ver && rime_ver[0] && have_ver_path) {
+        FILE *in = fopen(ver_dst, "r");
+        int ok = in && fgets(saved, sizeof saved, in) != NULL;
+        if (in) fclose(in);
+        if (ok) { saved[strcspn(saved, "\r\n")] = '\0'; ver_matches = strcmp(saved, rime_ver) == 0; }
+    }
     int need_default = access(build_default, R_OK) != 0;
-    int stale_ver = rime_ver && rime_ver[0] && !rime_version_sync(traits.user_data_dir, rime_ver, 0);
+    int stale_ver = rime_ver && rime_ver[0] && !ver_matches;
     if ((need_default || stale_ver) && access(traits.user_data_dir, W_OK) == 0) {
         /* Full maintenance when librime itself upgraded (or before the engine
          * version was recorded) rebuilds incompatible binary prism files such
          * as Prism/4.0 -> Prism/5.0 even when default.yaml already exists. */
         rime->start_maintenance(stale_ver ? True : False);
         rime->join_maintenance_thread();
-        if (rime_ver && rime_ver[0] && access(build_default, R_OK) == 0) {
-            rime_version_sync(traits.user_data_dir, rime_ver, 1);
+        if (rime_ver && rime_ver[0] && have_ver_path && access(build_default, R_OK) == 0 &&
+            snprintf(ver_tmp, sizeof ver_tmp, "%s.tmp.%ld", ver_dst, (long)getpid()) < (int)sizeof ver_tmp) {
+            FILE *out = fopen(ver_tmp, "w");
+            if (out) {
+                int ok = fprintf(out, "%s\n", rime_ver) > 0 && fflush(out) == 0;
+                (void)fchmod(fileno(out), 0644);
+                if (fclose(out) != 0 || !ok || rename(ver_tmp, ver_dst) != 0) unlink(ver_tmp);
+            }
         }
         started_deploy = deploy_time(user_dir);
     }
@@ -331,9 +318,7 @@ void ime_set_mode(int mode)
 {
     if (in_window || mode < IME_MODE_RAW || mode > IME_MODE_EN ||
         (mode == IME_MODE_CN && !chinese_enabled) ||
-        (mode == IME_MODE_EN && !english_enabled)) {
-        return;
-    }
+        (mode == IME_MODE_EN && !english_enabled)) return;
     if (!rime || !session) { current_mode = mode; return; }
     if (mode == current_mode) return;
     end_composition(); /* English mode's word is committed, as fcitx5 does on a switch */
@@ -370,7 +355,9 @@ const char *ime_toggle_width(void)
 {
     if (!rime || !session || current_mode != IME_MODE_CN) return NULL;
     rime->clear_composition(session);
-    set_width(!full_width);
+    full_width = !full_width;
+    rime->set_option(session, "ascii_punct", full_width ? False : True);
+    rime->set_option(session, "full_shape", False);
     return width_descriptions[full_width];
 }
 
@@ -407,19 +394,12 @@ static int menu_count(void)
     return n;
 }
 
-/* Rime's input has a letter: pinyin (or English) being typed, whose menu the
- * digits choose from. Without one it is a digit separator waiting ("3." of
- * 3.14: librime's punctuator/digit_separators), which takes the digits. */
-static int input_has_letter(void)
+/* Collect any pending Rime commit into commit_buf. When select_idx >= 0, first
+ * selects that candidate on the current page if in range. */
+static void rime_collect(int select_idx, int ncands)
 {
-    for (const char *in = rime->get_input(session); in && *in; in++) {
-        if (isalpha((unsigned char)*in)) return 1;
-    }
-    return 0;
-}
-
-static void collect_commit(void)
-{
+    if (select_idx >= 0 && (select_idx >= ncands || !rime->select_candidate_on_current_page ||
+        !rime->select_candidate_on_current_page(session, (size_t)select_idx))) return;
     RIME_STRUCT(RimeCommit, commit);
     if (rime->get_commit(session, &commit)) {
         if (commit.text && commit.text[0]) {
@@ -427,14 +407,6 @@ static void collect_commit(void)
             snprintf(commit_buf + used, sizeof commit_buf - used, "%s", commit.text);
         }
         rime->free_commit(&commit);
-    }
-}
-
-static void select_candidate(int idx, int ncands)
-{
-    if (idx >= 0 && idx < ncands && rime->select_candidate_on_current_page &&
-        rime->select_candidate_on_current_page(session, (size_t)idx)) {
-        collect_commit();
     }
 }
 
@@ -447,7 +419,7 @@ static void end_composition(void)
     if (current_mode == IME_MODE_EN) {
         int pick = en_pick;
         en_pick = -1;
-        if (pick >= 0) select_candidate(pick, menu_count());
+        if (pick >= 0) rime_collect(pick, menu_count());
         const char *in = rime->get_input(session); /* what no completion took */
         if (in && in[0]) {
             size_t used = strlen(commit_buf);
@@ -487,7 +459,7 @@ static int rime_key(unsigned int sym, unsigned int mask)
     force_composition_mode();
     Bool handled = rime->process_key(session, (int)sym, (int)mask);
     force_composition_mode();
-    collect_commit();
+    rime_collect(-1, 0);
     return handled != 0;
 }
 
@@ -526,29 +498,24 @@ static int en_key(unsigned int sym, unsigned int mask)
     return 0;
 }
 
-static int to_keysym(int key)
+int ime_process_key(int key)
 {
-    static const struct { int key, sym; } map[] = {
+    if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked) return 0;
+    static const struct { int key, sym; } keymap[] = {
         { '\b', 0xff08 }, { '\t', 0xff09 }, { '\n', 0xff0d }, { 27, 0xff1b },
         { K_LEFT, 0xff51 }, { K_UP, 0xff52 }, { K_RIGHT, 0xff53 }, { K_DOWN, 0xff54 },
         { K_PGUP, 0xff55 }, { K_PGDN, 0xff56 }, { K_DEL, 0xffff }, { K_BOL, 0xff50 },
         { K_EOL, 0xff57 },
     };
-    for (size_t i = 0; i < sizeof map / sizeof *map; i++) {
-        if (map[i].key == key) return map[i].sym;
-    }
-    return key;
-}
-
-int ime_process_key(int key)
-{
-    if (!rime || !session || !focused || current_mode == IME_MODE_RAW || caps_locked) return 0;
+    unsigned int sym = (unsigned int)key;
+    for (size_t i = 0; i < sizeof keymap / sizeof *keymap; i++)
+        if (keymap[i].key == key) { sym = (unsigned int)keymap[i].sym; break; }
     if (current_mode == IME_MODE_EN) {
         /* A direct program's key as a keysym: K_TEXT (ä), the control
          * characters of Ctrl+letter and Ctrl+digit are none of en_key's own
          * keys, so they end the word and go on. */
         int shift = key == '\t' && (keys_modifiers() & KEYS_SHIFT);
-        return en_key(key == K_TEXT ? 0xffffffu : (unsigned int)to_keysym(key), shift ? 1u : 0u);
+        return en_key(key == K_TEXT ? 0xffffffu : sym, shift ? 1u : 0u);
     }
 
     int ncands = menu_count();
@@ -562,11 +529,19 @@ int ime_process_key(int key)
     // empty candidate list.
     int is_ctrl_digit = key >= K_CTRL_0 && key <= K_CTRL_0 + 9;
     int is_digit = key >= '0' && key <= '9';
-    if (composing && (is_ctrl_digit || (is_digit && ncands > 0 && input_has_letter()))) {
-        int d = is_ctrl_digit ? key - K_CTRL_0 : key - '0';
-        int idx = (is_ctrl_digit ? 10 : 0) + (d == 0 ? 9 : d - 1);
-        if (ncands > 0 && input_has_letter()) select_candidate(idx, ncands);
-        return 1;
+    if (composing && (is_ctrl_digit || (is_digit && ncands > 0))) {
+        /* Rime's input has a letter: pinyin being typed, whose menu the digits
+         * choose from. Without one it is a digit separator waiting ("3." of
+         * 3.14: librime's punctuator/digit_separators), which takes the digits. */
+        int has_letter = 0;
+        for (const char *in = rime->get_input(session); in && *in; in++)
+            if (isalpha((unsigned char)*in)) { has_letter = 1; break; }
+        if (is_ctrl_digit || has_letter) {
+            int d = is_ctrl_digit ? key - K_CTRL_0 : key - '0';
+            int idx = (is_ctrl_digit ? 10 : 0) + (d == 0 ? 9 : d - 1);
+            if (ncands > 0 && has_letter) rime_collect(idx, ncands);
+            return 1;
+        }
     }
 
     // A character beyond ASCII (ä, a dead key's é): the program types it;
@@ -587,7 +562,7 @@ int ime_process_key(int key)
     // 3.14, 12:30, and the key again gives the full-width stop or colon)
     // and gives back the others (digits, space, Enter, the rest), which go on
     // as typed. It has to see them to know what came before.
-    return ime_key_event((unsigned int)to_keysym(key), 0);
+    return ime_key_event(sym, 0);
 }
 
 int ime_key_event(unsigned int sym, unsigned int mask)
@@ -627,11 +602,9 @@ int ime_get_overlay(char *row1, char *row2, size_t size)
     if (!rime->get_context(session, &ctx)) return 0;
     int active = ctx.composition.preedit && ctx.composition.preedit[0];
     if (active) {
-        int ncands = ctx.menu.num_candidates;
-        int has_row2 = ncands > 10;
+        int ncands = ctx.menu.num_candidates, has_row2 = ncands > 10, en = current_mode == IME_MODE_EN;
         /* English mode: no digit labels (digits are typed, en_key), the
          * completion Tab moved to in brackets, none at first. */
-        int en = current_mode == IME_MODE_EN;
         int highlighted = en ? en_pick : ctx.menu.highlighted_candidate_index;
         char hdr1[128];
         const char *hdr2 = en ? "" : "Ctrl+1..0";
@@ -641,11 +614,9 @@ int ime_get_overlay(char *row1, char *row2, size_t size)
         int w_hdr = w_hdr1 > w_hdr2 ? w_hdr1 : w_hdr2;
         size_t l1 = append_padded(row1, size, append_padded(row1, size, 0, hdr1, w_hdr), " | ", 3);
         size_t l2 = has_row2 ? append_padded(row2, size, append_padded(row2, size, 0, hdr2, w_hdr), " | ", 3) : 0;
-        int limit1 = ncands < 10 ? ncands : 10;
-        for (int i = 0; i < limit1 && l1 < size; i++) {
-            int label = (i + 1) % 10;
+        for (int i = 0; i < (ncands < 10 ? ncands : 10) && l1 < size; i++) {
+            int label = (i + 1) % 10, w[2] = { 0, 0 };
             char item[2][128] = { "", "" };
-            int w[2] = { 0, 0 };
             for (int r = 0; r < (has_row2 && 10 + i < ncands ? 2 : 1); r++) {
                 int idx = r * 10 + i, hl = idx == highlighted;
                 const char *text = ctx.menu.candidates[idx].text;

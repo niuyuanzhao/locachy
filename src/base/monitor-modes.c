@@ -15,6 +15,10 @@
 #include "include/base.h"
 #include "include/monitor-mode.h"
 
+#ifndef DRM_QUERY_IOCTL
+#define DRM_QUERY_IOCTL ioctl /* tests: a recording fake */
+#endif
+
 const char *drm_connector_type_name(uint32_t type)
 {
     static const char *const names[] = {
@@ -144,28 +148,124 @@ const char *drm_read_resources(int fd, struct drm_mode_card_res *res,
     return "DRM resources kept changing";
 }
 
-int monitor_modes(const char *name, struct monitor_mode *out, int max)
+/* use(fd, id, arg) for each connector of each DRM card, opened read-only
+ * (never master), until one answers 0 or more: that answer; -1 otherwise. */
+static int each_connector(int (*use)(int fd, uint32_t id, void *arg), void *arg)
 {
-    if (!name || !*name || !out || max <= 0) return -1;
     glob_t g = { 0 };
     int result = -1;
     if (glob("/dev/dri/card[0-9]*", 0, NULL, &g) == 0) {
-        for (size_t card = 0; card < g.gl_pathc; card++) {
+        for (size_t card = 0; card < g.gl_pathc && result < 0; card++) {
             int fd = open(g.gl_pathv[card], O_RDONLY | O_CLOEXEC);
             if (fd < 0) continue;
             struct drm_mode_card_res res;
             uint32_t *ids;
             if (!drm_read_resources(fd, &res, &ids, NULL, 4096)) {
-                for (uint32_t i = 0; i < res.count_connectors; i++) {
-                    int n = connector_modes(fd, ids[i], name, out, max);
-                    if (n >= 0) { result = n; break; }
-                }
+                for (uint32_t i = 0; i < res.count_connectors && result < 0; i++) result = use(fd, ids[i], arg);
                 free(ids);
             }
             close(fd);
-            if (result >= 0) break;
         }
     }
     globfree(&g);
-    return result;
+    return result < 0 ? -1 : result;
+}
+
+struct modes_arg { const char *name; struct monitor_mode *out; int max; };
+
+static int modes_of(int fd, uint32_t id, void *arg)
+{
+    struct modes_arg *a = arg;
+    return connector_modes(fd, id, a->name, a->out, a->max);
+}
+
+int monitor_modes(const char *name, struct monitor_mode *out, int max)
+{
+    if (!name || !*name || !out || max <= 0) return -1;
+    struct modes_arg a = { name, out, max };
+    return each_connector(modes_of, &a);
+}
+
+int drm_object_property(int fd, uint32_t object, uint32_t type, const char *name, uint32_t *id, uint64_t *value)
+{
+    *id = 0;
+    for (int retry = 0; retry < 4; retry++) {
+        struct drm_mode_obj_get_properties list = { .obj_id = object, .obj_type = type };
+        if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &list) < 0) return -1;
+        uint32_t n = list.count_props;
+        uint32_t *ids = calloc(n ? n : 1, sizeof *ids);
+        uint64_t *values = calloc(n ? n : 1, sizeof *values);
+        int ok = ids != NULL && values != NULL;
+        if (ok) {
+            list.props_ptr = (uintptr_t)ids;
+            list.prop_values_ptr = (uintptr_t)values;
+            ok = DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &list) == 0;
+        }
+        for (uint32_t i = 0; ok && list.count_props <= n && i < list.count_props && !*id; i++) {
+            struct drm_mode_get_property p = { .prop_id = ids[i] };
+            if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETPROPERTY, &p) == 0 && strncmp(p.name, name, sizeof p.name) == 0) {
+                *id = ids[i];
+                if (value) *value = values[i];
+            }
+        }
+        int error = errno;
+        free(ids);
+        free(values);
+        errno = error;
+        if (!ok) return -1;
+        if (list.count_props <= n) return 0;
+    }
+    errno = EAGAIN; /* the list kept growing */
+    return -1;
+}
+
+/* The name of enum property id's value (the kernel's own words). */
+static int property_enum_name(int fd, uint32_t id, uint64_t value, char *out, size_t size)
+{
+    struct drm_mode_get_property p = { .prop_id = id };
+    if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETPROPERTY, &p) < 0 || !p.count_enum_blobs || p.count_enum_blobs > 64) return -1;
+    struct drm_mode_property_enum enums[64];
+    uint64_t values[64];
+    p = (struct drm_mode_get_property){ .prop_id = id, .count_enum_blobs = p.count_enum_blobs,
+        .count_values = p.count_values <= 64 ? p.count_values : 0,
+        .enum_blob_ptr = (uintptr_t)enums, .values_ptr = (uintptr_t)values };
+    if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETPROPERTY, &p) < 0 || p.count_enum_blobs > 64) return -1;
+    for (uint32_t i = 0; i < p.count_enum_blobs; i++) {
+        if (enums[i].value != value) continue;
+        snprintf(out, size, "%.*s", (int)sizeof enums[i].name, enums[i].name);
+        return 0;
+    }
+    return -1;
+}
+
+int drm_panel_transform(int fd, uint32_t connector)
+{
+    /* drm_panel_orientation_enum_list (drm_connector.c), in the order of the
+     * transforms that turn each upright, as wlroots' backend/drm/drm.c. */
+    static const char *const names[] = { "Normal", "Left Side Up", "Upside Down", "Right Side Up" };
+    uint32_t id;
+    uint64_t value = 0;
+    char name[64];
+    if (drm_object_property(fd, connector, DRM_MODE_OBJECT_CONNECTOR, "panel orientation", &id, &value) < 0) return -1;
+    if (!id) return 0;
+    if (property_enum_name(fd, id, value, name, sizeof name) < 0) return -1;
+    for (int t = 0; t < 4; t++) if (!strcmp(name, names[t])) return t;
+    return 0;
+}
+
+static int panel_of(int fd, uint32_t id, void *arg)
+{
+    struct drm_mode_get_connector c = { .connector_id = id };
+    char actual[64];
+    if (DRM_QUERY_IOCTL(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) return -1;
+    snprintf(actual, sizeof actual, "%s-%u", drm_connector_type_name(c.connector_type), c.connector_type_id);
+    if (strcmp(arg, actual)) return -1;
+    int t = drm_panel_transform(fd, id);
+    return t > 0 ? t : 0;
+}
+
+int monitor_panel_transform(const char *name)
+{
+    if (!name || !*name) return -1;
+    return each_connector(panel_of, (void *)name);
 }

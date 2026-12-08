@@ -78,7 +78,7 @@
 int key_action_is_system(int key)
 {
     switch (key) {
-    case K_ACT_HOME: case K_ACT_LOCK: case K_ACT_SEARCH:
+    case K_ACT_HOME: case K_ACT_LOCK: case K_ACT_SEARCH: case K_ACT_TABLET:
     case K_VOL_UP: case K_VOL_DOWN: case K_VOL_MUTE: case K_MIC_MUTE:
     case K_BRI_UP: case K_BRI_DOWN:
         return 1;
@@ -238,6 +238,7 @@ const struct keys_setting keys_settings[KEYS_SETTINGS_MAX] = {
     { "key_home", "Super+Esc Ctrl+Alt+Esc Ctrl+Alt+Super", K_ACT_HOME },
     { "key_lock", "Super+L", K_ACT_LOCK },
     { "key_search", "Super+Space", K_ACT_SEARCH },
+    { "key_tablet", "", K_ACT_TABLET },
     { "key_ime", "Ctrl+Space", K_CTRL_SPACE },
     { "key_ime_cn", "Henkan_Mode", K_ACT_IME_CN },
     { "key_ime_raw", "Muhenkan", K_ACT_IME_RAW },

@@ -568,9 +568,9 @@ class LocalPackages(unittest.TestCase):
         (self.recipe / "upstream.json").write_text('{"schema":1}\n')
         self.patch("local_recipes", lambda build=True: self.fail("Apply used a stale active recipe"))
         calls = []
-        self.patch("apply_prepared_host", lambda rows, recipes: calls.append(recipes) or True)
+        self.patch("install_prepared_host", lambda reference, recipes: calls.append(recipes) or True)
         self.patch("repo_info", lambda name: self.fail("Apply re-resolved stable or target versions"))
-        self.assertTrue(pkg.apply_target("host", []))
+        self.assertTrue(pkg.apply_target("host", pkg.Plan([], prepared={})))
         self.assertEqual(calls, [{"labwc-locachy": str(self.recipe)}])
 
     def test_plan_recipe_change_same_version(self):
@@ -1173,15 +1173,15 @@ class LocalPackages(unittest.TestCase):
         (self.recipe / "upstream.json").write_text('{"schema":1}\n')
         self.manifest.write_text("labwc-locachy\nsof-firmware\n")
         self.patch("local_recipes", lambda build=True: {"labwc-locachy": str(self.recipe)})
-        rows = [("host", "missing", "sof-firmware", "", "declared, not installed")]
+        rows = pkg.Plan([("host", "missing", "sof-firmware", "", "declared, not installed")], prepared={})
         done = []
-        self.patch("apply_prepared_host", lambda rows, recipes: done.append("prepared") or True)
+        self.patch("install_prepared_host", lambda reference, recipes: done.append("prepared") or True)
         calls, queries, result = self.apply_host(rows)
         self.assertTrue(result)
         self.assertEqual(done + calls, ["prepared",
                                         ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "sof-firmware"]])
         del self.host["sof-firmware"]
-        self.patch("apply_prepared_host", lambda rows, recipes: False)
+        self.patch("install_prepared_host", lambda reference, recipes: False)
         calls, queries, result = self.apply_host(rows)
         self.assertEqual((calls, queries, result), ([], [], False))
 

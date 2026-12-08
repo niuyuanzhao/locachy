@@ -117,19 +117,15 @@ static int exec_sql(struct search_index *idx, const char *sql)
     return SEARCH_ERR_SQLITE;
 }
 
-static int prepare_stmt(struct search_index *idx, const char *sql, sqlite3_stmt **out)
-{
-    if (sqlite3_prepare_v2(idx->db, sql, -1, out, NULL) == SQLITE_OK) return SEARCH_OK;
-    set_sql_err(idx, "prepare");
-    return SEARCH_ERR_SQLITE;
-}
-
 /* One ad hoc statement, ?1 bound to val when it has one: column 0 of its
  * first row, or the rows it changed; SEARCH_ERR_SQLITE on failure. */
 static int64_t run_sql(struct search_index *idx, const char *sql, int64_t val)
 {
     sqlite3_stmt *st = NULL;
-    if (prepare_stmt(idx, sql, &st) != SEARCH_OK) return SEARCH_ERR_SQLITE;
+    if (sqlite3_prepare_v2(idx->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        set_sql_err(idx, "prepare");
+        return SEARCH_ERR_SQLITE;
+    }
     if (sqlite3_bind_parameter_count(st) > 0) sqlite3_bind_int64(st, 1, val);
     int rc = sqlite3_step(st);
     int64_t v = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : sqlite3_changes64(idx->db);
@@ -251,7 +247,10 @@ int search_index_open(const char *db_path, struct search_index **out)
     }
 
     for (int i = 0; i < ST_COUNT; i++) {
-        if (prepare_stmt(idx, k_stmt_sql[i], &idx->st[i]) != SEARCH_OK) goto fail;
+        if (sqlite3_prepare_v2(idx->db, k_stmt_sql[i], -1, &idx->st[i], NULL) != SQLITE_OK) {
+            set_sql_err(idx, "prepare");
+            goto fail;
+        }
     }
     idx->current_gen = stmt_run(idx, idx->st[ST_GEN_GET], 1, "load generation");
     if (idx->current_gen < 0) goto fail;
@@ -293,20 +292,6 @@ int search_index_in_tx(const struct search_index *idx)
     return idx ? idx->in_tx : 0;
 }
 
-static int tx_begin(struct search_index *idx, int *own_tx)
-{
-    *own_tx = !idx->in_tx;
-    return (*own_tx && search_index_begin(idx) != SEARCH_OK) ? SEARCH_ERR_SQLITE : SEARCH_OK;
-}
-
-static int tx_end(struct search_index *idx, int own_tx, int rc)
-{
-    if (!own_tx) return rc;
-    if (rc == SEARCH_OK && search_index_commit(idx) != SEARCH_OK) rc = SEARCH_ERR_SQLITE;
-    if (rc != SEARCH_OK) (void)search_index_rollback(idx);
-    return rc;
-}
-
 /* Rows to delete, ?1 bound to one value: files matching files_where (with
  * their docs_fts and docs_uni rows) and dirs matching dirs_where (NULL:
  * none), each statement prefixed by cte. */
@@ -327,8 +312,8 @@ static int purge(struct search_index *idx, const struct purge_spec *p, size_t n,
         "%sDELETE FROM files WHERE %s;",
         "%sDELETE FROM dirs WHERE %s;",
     };
-    int own_tx = 0, dirs = 0;
-    int rc = tx_begin(idx, &own_tx);
+    int own_tx = !idx->in_tx, dirs = 0;
+    int rc = (own_tx && search_index_begin(idx) != SEARCH_OK) ? SEARCH_ERR_SQLITE : SEARCH_OK;
     for (size_t k = 0; k < n; k++) {
         for (int i = 0; rc == SEARCH_OK && i < 4; i++) {
             const char *where = i < 3 ? p[k].files_where : p[k].dirs_where;
@@ -341,7 +326,10 @@ static int purge(struct search_index *idx, const struct purge_spec *p, size_t n,
             dirs |= i == 3;
         }
     }
-    rc = tx_end(idx, own_tx, rc);
+    if (own_tx) {
+        if (rc == SEARCH_OK && search_index_commit(idx) != SEARCH_OK) rc = SEARCH_ERR_SQLITE;
+        if (rc != SEARCH_OK) (void)search_index_rollback(idx);
+    }
     if (rc == SEARCH_OK && dirs) invalidate_path_cache(idx);
     return rc;
 }
@@ -569,13 +557,27 @@ int64_t search_index_upsert_file(struct search_index *idx, int64_t dir_id,
     return id;
 }
 
-/* files.text_state of file_id, first (a vanished file cannot leave orphan
- * FTS rows: SEARCH_ERR_NOTFOUND), then its docs_fts and docs_uni rows gone. */
-static int set_text_state(struct search_index *idx, int64_t file_id, int state)
+/* Update files.text_state, clear old FTS body rows, and optionally insert new
+ * body rows (set != 0) atomically. */
+static int update_file_text(struct search_index *idx, int64_t file_id, int state,
+                            int set, const char *text, size_t text_len)
 {
+    int own_tx = !idx->in_tx;
+    if (own_tx && search_index_begin(idx) != SEARCH_OK) return SEARCH_ERR_SQLITE;
     int rc = (int)stmt_run(idx, stmt_bind(idx, ST_FILE_TEXT_STATE, "qi", file_id, state), 0, "text state");
-    if (rc == SEARCH_OK && sqlite3_changes(idx->db) == 0) return SEARCH_ERR_NOTFOUND;
-    return rc == SEARCH_OK ? delete_doc_rows(idx, file_id) : rc;
+    if (rc == SEARCH_OK && sqlite3_changes(idx->db) == 0) rc = set ? SEARCH_ERR_NOTFOUND : SEARCH_OK;
+    else if (rc == SEARCH_OK) {
+        rc = delete_doc_rows(idx, file_id);
+        for (int i = 0; set && rc == SEARCH_OK && i < 2; i++) {
+            rc = (int)stmt_run(idx, stmt_bind(idx, ST_DOC_FTS_INS + i, "qn", file_id, text ? text : "", (int)text_len),
+                               0, "insert docs");
+        }
+    }
+    if (own_tx) {
+        if (rc == SEARCH_OK && search_index_commit(idx) != SEARCH_OK) rc = SEARCH_ERR_SQLITE;
+        if (rc != SEARCH_OK) (void)search_index_rollback(idx);
+    }
+    return rc;
 }
 
 int search_index_set_text(struct search_index *idx, int64_t file_id,
@@ -584,23 +586,13 @@ int search_index_set_text(struct search_index *idx, int64_t file_id,
     if (!idx || !idx->db || file_id <= 0 || (!text && text_len > 0) || text_len > (size_t)INT_MAX) {
         return SEARCH_ERR_INVAL;
     }
-    int own_tx = 0;
-    if (tx_begin(idx, &own_tx) != SEARCH_OK) return SEARCH_ERR_SQLITE;
-    int rc = set_text_state(idx, file_id, SEARCH_TEXT_INDEXED);
-    for (int i = 0; rc == SEARCH_OK && i < 2; i++) {
-        rc = (int)stmt_run(idx, stmt_bind(idx, ST_DOC_FTS_INS + i, "qn", file_id, text ? text : "", (int)text_len),
-                           0, "insert docs");
-    }
-    return tx_end(idx, own_tx, rc);
+    return update_file_text(idx, file_id, SEARCH_TEXT_INDEXED, 1, text, text_len);
 }
 
 int search_index_clear_text(struct search_index *idx, int64_t file_id, int new_text_state)
 {
     if (!idx || !idx->db || file_id <= 0) return SEARCH_ERR_INVAL;
-    int own_tx = 0;
-    if (tx_begin(idx, &own_tx) != SEARCH_OK) return SEARCH_ERR_SQLITE;
-    int rc = set_text_state(idx, file_id, new_text_state);
-    return tx_end(idx, own_tx, rc == SEARCH_ERR_NOTFOUND ? SEARCH_OK : rc);
+    return update_file_text(idx, file_id, new_text_state, 0, NULL, 0);
 }
 
 /* The full path of a row's (dir_id, name) into out: 0, or -1. */
@@ -642,172 +634,6 @@ int search_index_next_pending_docs(struct search_index *idx, struct search_pendi
 
 /* --- Query normalization, escaping, and snippet helpers --- */
 
-static size_t utf8_codepoint_count(const char *s, size_t len)
-{
-    size_t count = 0;
-    for (size_t i = 0; i < len; i++) count += ((unsigned char)s[i] & 0xC0u) != 0x80u;
-    return count;
-}
-
-/* raw without surrounding white space into out; 0 when empty, too long or
- * with a CR or LF. */
-static size_t normalize_query(const char *raw, char *out, size_t out_size)
-{
-    size_t len = strnlen(raw, SEARCH_QUERY_MAX + 1);
-    if (len > SEARCH_QUERY_MAX || strpbrk(raw, "\r\n")) return 0;
-    size_t start = 0, end = len;
-    while (start < len && isspace((unsigned char)raw[start])) start++;
-    while (end > start && isspace((unsigned char)raw[end - 1])) end--;
-    size_t n = end - start;
-    if (n == 0 || n >= out_size) return 0;
-    memcpy(out, raw + start, n);
-    out[n] = '\0';
-    return n;
-}
-
-/* Append a double-quoted FTS5 literal with embedded quotes doubled (or
- * dropped) and an optional suffix; -1 when out is full. */
-static int append_quoted_term(char *out, size_t out_size, size_t *w, const char *src, size_t len,
-                              int keep_quotes, const char *suffix)
-{
-    size_t need = 4 + strlen(suffix); /* ' ', two quotes, NUL */
-    for (size_t k = 0; k < len; k++) need += src[k] == '"' ? (keep_quotes ? 2 : 0) : 1;
-    if (*w + need > out_size) return -1;
-    if (*w > 0) out[(*w)++] = ' ';
-    out[(*w)++] = '"';
-    for (size_t k = 0; k < len; k++) {
-        if (src[k] == '"' && !keep_quotes) continue;
-        out[(*w)++] = src[k];
-        if (src[k] == '"') out[(*w)++] = '"';
-    }
-    *w += (size_t)sprintf(out + *w, "\"%s", suffix);
-    return 0;
-}
-
-/* Build an FTS5 trigram MATCH expression safely.
- * If every whitespace-separated term has >= 3 UTF-8 codepoints, emit each term
- * as a separate double-quoted literal ("term1" "term2"); otherwise one phrase. */
-static int escape_fts5_trigram(const char *q, size_t qlen, char *out, size_t out_size)
-{
-    size_t w = 0, terms = 0;
-    for (size_t i = 0; i < qlen;) {
-        while (i < qlen && isspace((unsigned char)q[i])) i++;
-        size_t start = i;
-        while (i < qlen && !isspace((unsigned char)q[i])) i++;
-        if (i == start) continue;
-        if (utf8_codepoint_count(q + start, i - start) < 3) {
-            terms = 0;
-            break;
-        }
-        if (append_quoted_term(out, out_size, &w, q + start, i - start, 1, "") < 0) return -1;
-        terms++;
-    }
-    if (terms < 2) {
-        w = 0;
-        if (append_quoted_term(out, out_size, &w, q, qlen, 1, "") < 0) return -1;
-    }
-    out[w] = '\0';
-    return 0;
-}
-
-/* Each run of letters, digits or non-ASCII bytes as an FTS5 prefix ("t"*). */
-static int escape_fts5_uni_prefix(const char *q, size_t qlen, char *out, size_t out_size)
-{
-    size_t w = 0;
-    for (size_t i = 0; i < qlen;) {
-        while (i < qlen && (unsigned char)q[i] < 0x80u && !isalnum((unsigned char)q[i])) i++;
-        size_t start = i;
-        while (i < qlen && ((unsigned char)q[i] >= 0x80u || isalnum((unsigned char)q[i]))) i++;
-        if (i > start && append_quoted_term(out, out_size, &w, q + start, i - start, 0, "*") < 0) return -1;
-    }
-    if (w == 0) return -1;
-    out[w] = '\0';
-    return 0;
-}
-
-static int escape_like_contains(const char *q, size_t qlen, char *out, size_t out_size)
-{
-    size_t w = 0;
-    out[w++] = '%';
-    for (size_t i = 0; i < qlen; i++) {
-        if (w + 3 >= out_size) return -1;
-        if (q[i] == '%' || q[i] == '_' || q[i] == '\\') out[w++] = '\\';
-        out[w++] = q[i];
-    }
-    out[w++] = '%';
-    out[w] = '\0';
-    return 0;
-}
-
-/* NOCASE range [low, high) of names starting with q (ASCII lowered). */
-static int make_nocase_prefix_bounds(const char *q, size_t qlen, char *low, char *high, size_t size)
-{
-    if (qlen + 1 > size) return -1;
-    for (size_t i = 0; i <= qlen; i++) low[i] = high[i] = (char)(q[i] >= 'A' && q[i] <= 'Z' ? q[i] + 32 : q[i]);
-    for (size_t i = qlen; i > 0; i--) {
-        unsigned char c = (unsigned char)high[i - 1];
-        if (c < 0xFFu) {
-            high[i - 1] = (char)(c + 1 >= 'A' && c + 1 <= 'Z' ? '[' : c + 1);
-            high[i] = '\0';
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static void sanitize_snippet(const char *src, char *dst, size_t dst_size)
-{
-    if (!dst || !dst_size) return;
-    size_t w = 0;
-    int prev_sp = 1;
-    const unsigned char *p = (const unsigned char *)src, *end = p + strlen(src);
-    while (p < end && w + 1 < dst_size) {
-        if (*p < 0x20u || *p == 0x7Fu) {
-            if (!prev_sp) dst[w++] = ' ';
-            prev_sp = 1;
-            p++;
-            continue;
-        }
-        const unsigned char *start = p;
-        (void)base_utf8_next(&p, end, BASE_UTF8_TOLERANT);
-        size_t clen = (size_t)(p - start);
-        if (w + clen >= dst_size) break;
-        memcpy(dst + w, start, clen);
-        prev_sp = (clen == 1 && *start == ' ');
-        w += clen;
-    }
-    while (w > 0 && dst[w - 1] == ' ') w--;
-    dst[w] = '\0';
-}
-
-/* About 40 bytes of body before the first match of the query (or of its
- * first word), else the start of body. */
-static void build_window_snippet(const char *body, const char *query, char *out, size_t out_size)
-{
-    const char *hit = str_find_ci(body, query);
-    size_t tlen = strcspn(query, " \t\n\v\f\r");
-    if (!hit && tlen > 0 && query[tlen]) {
-        char first[SEARCH_QUERY_MAX + 1];
-        snprintf(first, sizeof first, "%.*s", (int)tlen, query);
-        hit = str_find_ci(body, first);
-    }
-    size_t start = hit && hit - body > 40 ? (size_t)(hit - body) - 40 : 0;
-    while (start > 0 && ((unsigned char)body[start] & 0xC0u) == 0x80u) start++;
-    char raw[SEARCH_SNIPPET_MAX + 16];
-    snprintf(raw, sizeof raw, "%s%s", start ? "..." : "", body + start);
-    sanitize_snippet(raw, out, out_size);
-}
-
-static double score_name_match(const char *name, const char *query, size_t qlen, double base_rank)
-{
-    double score = 100.0 - base_rank;
-    size_t nlen = strlen(name);
-    const char *hit = str_find_ci(name, query);
-    if (hit == name) score += nlen == qlen ? 200.0 : 100.0;
-    else if (hit && strchr("-_. ", hit[-1])) score += 40.0;
-    return score - (double)nlen * 0.1;
-}
-
 static int cmp_hits_desc(const void *a, const void *b)
 {
     const struct search_hit *ha = a, *hb = b;
@@ -840,12 +666,53 @@ static int collect_hits(struct search_index *idx, sqlite3_stmt *st, enum hit_mod
         h->layer = mode >= DOCS_FTS ? 2 : 1;
         snprintf(h->name, sizeof h->name, "%s", name);
         const char *col7 = mode >= DOCS_FTS ? (const char *)sqlite3_column_text(st, 7) : NULL;
-        char snip[SEARCH_SNIPPET_MAX] = "";
-        if (mode == DOCS_FTS && col7 && col7[0]) build_window_snippet(col7, norm, snip, sizeof snip);
-        sanitize_snippet(mode == DOCS_UNI && col7 ? col7 : snip, h->snippet, sizeof h->snippet);
-        h->score = mode >= DOCS_FTS ? -sqlite3_column_double(st, 6)
-                 : score_name_match(name, norm, qlen, mode == NAMES_FTS ? sqlite3_column_double(st, 6)
-                                                         : mode == NAMES_LIKE ? 5.0 : 0.0);
+        char raw[SEARCH_SNIPPET_MAX + 16] = "";
+        if (mode == DOCS_FTS && col7 && col7[0]) {
+            /* About 40 bytes of body before the first match of query (or its first word). */
+            const char *hit = str_find_ci(col7, norm);
+            size_t tlen = strcspn(norm, " \t\n\v\f\r");
+            if (!hit && tlen > 0 && norm[tlen]) {
+                char first[SEARCH_QUERY_MAX + 1];
+                snprintf(first, sizeof first, "%.*s", (int)tlen, norm);
+                hit = str_find_ci(col7, first);
+            }
+            size_t start = hit && hit - col7 > 40 ? (size_t)(hit - col7) - 40 : 0;
+            while (start > 0 && ((unsigned char)col7[start] & 0xC0u) == 0x80u) start++;
+            snprintf(raw, sizeof raw, "%s%s", start ? "..." : "", col7 + start);
+        }
+        const char *src = mode == DOCS_UNI && col7 ? col7 : raw;
+        size_t sw = 0;
+        int prev_sp = 1;
+        const unsigned char *p = (const unsigned char *)src, *end = p + strlen(src);
+        while (p < end && sw + 1 < sizeof h->snippet) {
+            if (*p < 0x20u || *p == 0x7Fu) {
+                if (!prev_sp) h->snippet[sw++] = ' ';
+                prev_sp = 1;
+                p++;
+                continue;
+            }
+            const unsigned char *cstart = p;
+            (void)base_utf8_next(&p, end, BASE_UTF8_TOLERANT);
+            size_t clen = (size_t)(p - cstart);
+            if (sw + clen >= sizeof h->snippet) break;
+            memcpy(h->snippet + sw, cstart, clen);
+            prev_sp = (clen == 1 && *cstart == ' ');
+            sw += clen;
+        }
+        while (sw > 0 && h->snippet[sw - 1] == ' ') sw--;
+        h->snippet[sw] = '\0';
+        if (mode >= DOCS_FTS) {
+            h->score = -sqlite3_column_double(st, 6);
+        } else {
+            double base_rank = mode == NAMES_FTS ? sqlite3_column_double(st, 6)
+                             : mode == NAMES_LIKE ? 5.0 : 0.0;
+            double score = 100.0 - base_rank;
+            size_t nlen = strlen(name);
+            const char *hit = str_find_ci(name, norm);
+            if (hit == name) score += nlen == qlen ? 200.0 : 100.0;
+            else if (hit && strchr("-_. ", hit[-1])) score += 40.0;
+            h->score = score - (double)nlen * 0.1;
+        }
         n++;
     }
     sqlite3_reset(st);
@@ -863,30 +730,114 @@ static int query_layer(struct search_index *idx, int layer, const char *query,
     if (!idx || !idx->db || !query || !out || !count_out) return SEARCH_ERR_INVAL;
     *count_out = 0;
 
-    char norm[SEARCH_QUERY_MAX + 1], match[SEARCH_QUERY_MAX * 2 + 16], high[SEARCH_QUERY_MAX + 2];
-    size_t qlen = normalize_query(query, norm, sizeof norm), n = 0;
+    /* Trim surrounding white space; reject overlong queries or CR/LF. */
+    size_t raw_len = strnlen(query, SEARCH_QUERY_MAX + 1);
+    if (raw_len > SEARCH_QUERY_MAX || strpbrk(query, "\r\n")) return SEARCH_OK;
+    size_t start = 0, end = raw_len;
+    while (start < raw_len && isspace((unsigned char)query[start])) start++;
+    while (end > start && isspace((unsigned char)query[end - 1])) end--;
+    size_t qlen = end - start, n = 0;
     if (qlen == 0) return SEARCH_OK;
+
+    char norm[SEARCH_QUERY_MAX + 1], match[SEARCH_QUERY_MAX * 2 + 16], high[SEARCH_QUERY_MAX + 2];
+    memcpy(norm, query + start, qlen);
+    norm[qlen] = '\0';
     if (limit == 0 || limit > SEARCH_MAX_RESULTS) limit = SEARCH_MAX_RESULTS;
     int64_t lim = (int64_t)limit;
+    size_t qcp = 0;
+    for (size_t i = 0; i < qlen; i++) qcp += ((unsigned char)norm[i] & 0xC0u) != 0x80u;
     int rc = SEARCH_OK;
 
-    if (utf8_codepoint_count(norm, qlen) >= 3) {
-        if (escape_fts5_trigram(norm, qlen, match, sizeof match) != 0) return SEARCH_ERR_INVAL;
-        rc = collect_hits(idx, stmt_bind(idx, layer == 1 ? ST_QUERY_NAMES_FTS : ST_QUERY_DOCS_FTS, "sq", match, lim),
-                          layer == 1 ? NAMES_FTS : DOCS_FTS, norm, qlen, limit, out, &n);
-    } else if (layer == 1) {
-        if (make_nocase_prefix_bounds(norm, qlen, match, high, sizeof high) == 0) {
+    if (qcp >= 3 || layer == 2) {
+        /* Build an FTS5 MATCH expression: trigram mode emits each whitespace term
+         * of >= 3 codepoints separately (else one quoted phrase); prefix mode
+         * (layer 2, < 3 codepoints) emits each alnum/non-ASCII run as "t"*. */
+        int prefix_mode = (qcp < 3), whole = 0;
+        for (;;) {
+            size_t w = 0, terms = 0;
+            for (size_t i = 0; i < qlen;) {
+                size_t tstart;
+                if (whole) {
+                    tstart = 0;
+                    i = qlen;
+                } else if (prefix_mode) {
+                    while (i < qlen && (unsigned char)norm[i] < 0x80u && !isalnum((unsigned char)norm[i])) i++;
+                    tstart = i;
+                    while (i < qlen && ((unsigned char)norm[i] >= 0x80u || isalnum((unsigned char)norm[i]))) i++;
+                } else {
+                    while (i < qlen && isspace((unsigned char)norm[i])) i++;
+                    tstart = i;
+                    while (i < qlen && !isspace((unsigned char)norm[i])) i++;
+                    size_t tcp = 0;
+                    for (size_t k = tstart; k < i; k++) tcp += ((unsigned char)norm[k] & 0xC0u) != 0x80u;
+                    if (i > tstart && tcp < 3) {
+                        terms = 0;
+                        break;
+                    }
+                }
+                if (i == tstart) continue;
+                size_t tlen = i - tstart;
+                size_t need = 4 + (size_t)(prefix_mode ? 1 : 0);
+                for (size_t k = 0; k < tlen; k++) need += norm[tstart + k] == '"' ? (size_t)(prefix_mode ? 0 : 2) : 1;
+                if (w + need > sizeof match) return prefix_mode ? SEARCH_OK : SEARCH_ERR_INVAL;
+                if (w > 0) match[w++] = ' ';
+                match[w++] = '"';
+                for (size_t k = 0; k < tlen; k++) {
+                    char c = norm[tstart + k];
+                    if (c == '"' && prefix_mode) continue;
+                    match[w++] = c;
+                    if (c == '"') match[w++] = '"';
+                }
+                match[w++] = '"';
+                if (prefix_mode) match[w++] = '*';
+                terms++;
+            }
+            if (prefix_mode) {
+                if (w == 0) return SEARCH_OK;
+                match[w] = '\0';
+                break;
+            }
+            if (whole || terms >= 2) {
+                match[w] = '\0';
+                break;
+            }
+            whole = 1;
+        }
+        enum stmt_id sid = prefix_mode ? ST_QUERY_DOCS_UNI : layer == 1 ? ST_QUERY_NAMES_FTS : ST_QUERY_DOCS_FTS;
+        enum hit_mode hm = prefix_mode ? DOCS_UNI : layer == 1 ? NAMES_FTS : DOCS_FTS;
+        rc = collect_hits(idx, stmt_bind(idx, sid, "sq", match, lim), hm, norm, qlen, limit, out, &n);
+    } else {
+        /* Short 1-2 char name query: NOCASE prefix range [match, high), then bounded LIKE. */
+        int has_bounds = 0;
+        for (size_t i = 0; i <= qlen; i++) {
+            match[i] = high[i] = (char)(norm[i] >= 'A' && norm[i] <= 'Z' ? norm[i] + 32 : norm[i]);
+        }
+        for (size_t i = qlen; i > 0; i--) {
+            unsigned char c = (unsigned char)high[i - 1];
+            if (c < 0xFFu) {
+                high[i - 1] = (char)(c + 1 >= 'A' && c + 1 <= 'Z' ? '[' : c + 1);
+                high[i] = '\0';
+                has_bounds = 1;
+                break;
+            }
+        }
+        if (has_bounds) {
             rc = collect_hits(idx, stmt_bind(idx, ST_QUERY_NAMES_PREFIX, "ssq", match, high, lim),
                               NAMES_PREFIX, norm, qlen, limit, out, &n);
         }
         if (rc == SEARCH_OK && n < limit) {
-            if (escape_like_contains(norm, qlen, match, sizeof match) != 0) return SEARCH_ERR_INVAL;
+            size_t w = 0;
+            match[w++] = '%';
+            for (size_t i = 0; i < qlen; i++) {
+                if (w + 3 >= sizeof match) return SEARCH_ERR_INVAL;
+                if (norm[i] == '%' || norm[i] == '_' || norm[i] == '\\') match[w++] = '\\';
+                match[w++] = norm[i];
+            }
+            match[w++] = '%';
+            match[w] = '\0';
             rc = collect_hits(idx, stmt_bind(idx, ST_QUERY_NAMES_LIKE, "sqq", match, lim, (int64_t)SHORT_LIKE_SCAN),
                               NAMES_LIKE, norm, qlen, limit, out, &n);
         }
-    } else {
-        if (escape_fts5_uni_prefix(norm, qlen, match, sizeof match) != 0) return SEARCH_OK;
-        rc = collect_hits(idx, stmt_bind(idx, ST_QUERY_DOCS_UNI, "sq", match, lim), DOCS_UNI, norm, qlen, limit, out, &n);
     }
     if (rc != SEARCH_OK) return rc;
     if (layer == 1 && n > 1) qsort(out, n, sizeof out[0], cmp_hits_desc);

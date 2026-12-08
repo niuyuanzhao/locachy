@@ -16,7 +16,43 @@ from locachy_network import drain_fd  # noqa: E402 (the wakeup pipe's drain, sha
 
 OVERVIEW = "/usr/local/bin/locachy-overview"
 CONFIG = "/etc/locachy/libinput-gestures.conf"
+CONFIG_TOOL = os.environ.get("LOCACHY_CONFIG_TOOL") or "/usr/local/lib/locachy/locachy-config"
 _wakeup_fd = None
+
+
+def lisgd_orientation(transform):
+    """Map wl_output transform (0..3) of the internal panel to lisgd's -o N.
+
+    base/monitor-layout.c monitor_transform_point maps device-native (x, y) to
+    picture T(x, y): T=1 (90 CCW) -> (1-y, x), T=2 (180) -> (1-x, 1-y),
+    T=3 (270 CCW / 90 CW) -> (y, 1-x). A picture swipe DU (0, -1) corresponds
+    to device-native swipe RL for T=1, UD for T=2, LR for T=3.
+    In lisgd.c swipereorient(swipe, orientation), each +1 turn rotates the
+    configured swipe 90 deg clockwise (DU->LR->UD->RL->DU):
+      T=0 -> -o 0 (DU->DU), T=1 -> -o 3 (DU->RL),
+      T=2 -> -o 2 (DU->UD), T=3 -> -o 1 (DU->LR), i.e. (-transform) % 4.
+    """
+    return (-int(transform)) % 4
+
+
+def read_panel(config_tool=None):
+    """The internal panel's turn (0..3) and its current mode, unturned:
+    (transform, width, height) from "locachy-config monitor panel"; (0, 0, 0)
+    when it cannot say. lisgd takes the size with -w/-h: without them it asks
+    the first wl_output for its size and turn, which overrides -o."""
+    tool = config_tool or CONFIG_TOOL
+    try:
+        out = subprocess.run([tool, "monitor", "panel"],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return (0, 0, 0)
+    try:
+        transform, width, height = (int(v) for v in out.stdout.split())
+    except ValueError:
+        return (0, 0, 0)
+    if out.returncode != 0 or not 0 <= transform <= 3 or width < 0 or height < 0:
+        return (0, 0, 0)
+    return (transform, width, height)
 
 
 def stop_child(child):
@@ -36,19 +72,28 @@ def stop_child(child):
 
 
 class Gestures:
-    def __init__(self, popen=subprocess.Popen, which=shutil.which):
+    def __init__(self, popen=subprocess.Popen, which=shutil.which, read_panel=read_panel):
         self.popen = popen
         self.touchpad_tool = which("libinput-gestures")
         self.touchscreen_tool = which("lisgd")
+        self.read_panel = read_panel
         self.touchpad = None
         self.touchpads = ()
         self.screens = {}
+        self.panel = None  # read_panel(), read before the first lisgd and on reload
 
     def remove(self, path):
         item = self.screens.pop(path, None)
         if item:
             # Stop only lisgd itself, not an overview its command opened.
             stop_child(item[2])
+
+    def reload(self):
+        """Re-read the internal panel and stop lisgd instances so sync()
+        restarts them with its new turn."""
+        self.panel = self.read_panel()
+        for path in list(self.screens):
+            self.remove(path)
 
     def sync(self, context):
         snapshot = list(context.list_devices(subsystem="input"))
@@ -66,6 +111,8 @@ class Gestures:
             self.touchpad = self.popen([self.touchpad_tool, "--device", "all", "-c", CONFIG], stdin=subprocess.DEVNULL)
         if not self.touchscreen_tool:
             return
+        if self.panel is None:
+            self.panel = self.read_panel()
         devices = {}
         for device in snapshot:
             node = device.device_node
@@ -77,12 +124,16 @@ class Gestures:
         for path, (node, initialized, child) in list(self.screens.items()):
             if devices.get(path) != (node, initialized) or child.poll() is not None:
                 self.remove(path)
+        transform, width, height = self.panel
+        turn = ["-o", str(lisgd_orientation(transform))]
+        if width > 0 and height > 0:
+            turn += ["-w", str(width), "-h", str(height)]
         for path, (node, initialized) in devices.items():
             if path not in self.screens:
                 # lisgd uses system(): background the overview so it keeps
                 # reading gestures, including down while the overview is up.
                 command = shlex.quote(OVERVIEW)
-                child = self.popen([self.touchscreen_tool, "-d", node,
+                child = self.popen([self.touchscreen_tool, "-d", node, *turn,
                                     "-g", f"3,DU,*,*,R,{command} --show &",
                                     "-g", f"3,UD,*,*,R,{command} --hide &"], stdin=subprocess.DEVNULL)
                 self.screens[path] = (node, initialized, child)
@@ -95,13 +146,16 @@ class Gestures:
             self.touchpad = None
 
 
-def run(context, monitor, stopped, popen=subprocess.Popen, which=shutil.which):
-    gestures = Gestures(popen, which)
+def run(context, monitor, stopped, popen=subprocess.Popen, which=shutil.which,
+        reload_pending=None, read_panel=read_panel):
+    gestures = Gestures(popen, which, read_panel)
     monitor.filter_by(subsystem="input")
     monitor.start()  # Subscribe before taking the initial snapshot.
     mon_fd = monitor.fileno() if hasattr(monitor, "fileno") else None
     try:
         while not stopped():
+            if reload_pending is not None and reload_pending():
+                gestures.reload()
             gestures.sync(context)
             if stopped():
                 break
@@ -129,10 +183,22 @@ def main():
     global _wakeup_fd
     import pyudev
     stopping = False
+    reloading = False
 
     def stop(signum, frame):
         nonlocal stopping
         stopping = True
+
+    def hup(signum, frame):
+        nonlocal reloading
+        reloading = True
+
+    def consume_reload():
+        nonlocal reloading
+        if not reloading:
+            return False
+        reloading = False
+        return True
 
     wakeup_r, wakeup_w = os.pipe()
     os.set_blocking(wakeup_r, False)
@@ -142,9 +208,11 @@ def main():
     try:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGHUP, hup)
         signal.signal(signal.SIGCHLD, lambda *_: None)
         context = pyudev.Context()
-        run(context, pyudev.Monitor.from_netlink(context, source="udev"), lambda: stopping)
+        run(context, pyudev.Monitor.from_netlink(context, source="udev"), lambda: stopping,
+            reload_pending=consume_reload)
     finally:
         _wakeup_fd = None
         signal.set_wakeup_fd(prev_wakeup)

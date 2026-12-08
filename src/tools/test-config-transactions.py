@@ -257,6 +257,134 @@ class ConfigTransactions(unittest.TestCase):
         absent = self.rc_get(None, profiles, "a")
         self.assertEqual((absent.returncode, absent.stdout), (1, ""))
 
+    def test_cli_monitor_panel(self):
+        if not sys.platform.startswith("linux") or shutil.which("unshare") is None or \
+                not Path("/sys/class/drm").is_dir() or subprocess.run(
+                    ["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode:
+            self.skipTest("needs unprivileged user and mount namespaces")
+        # Build a test binary with fake monitor_panel_transform and
+        # monitor_modes ahead of the base library, so we exercise real sysfs
+        # connector discovery, monitor_internal, monitors.conf, and
+        # panel-orientation fallback without DRM devices.
+        cc = shutil.which("gcc") or "cc"
+        common = [cc, "-std=c11", "-O2", "-flto=auto", "-Wall", "-Wextra", "-Werror",
+                  "-I", str(SOURCE / "base/include"), "-I", str(SOURCE / "base")]
+        link = base_link()
+        stub = self.root / "panel_stub.c"
+        stub.write_text(
+            '#include <stdio.h>\n'
+            '#include <stdlib.h>\n'
+            '#include <string.h>\n'
+            '#include "base.h"\n'
+            'void say(const char *fmt, ...) { (void)fmt; }\n'
+            'int monitor_modes(const char *name, struct monitor_mode *out, int max) {\n'
+            '    const char *env = getenv("TEST_PANEL_MODE");\n'
+            '    size_t len = strlen(name);\n'
+            '    if (!env || max < 2 || strncmp(env, name, len) || env[len] != \'=\') return -1;\n'
+            '    out[0] = (struct monitor_mode){ .width = 1920, .height = 1080, .preferred = 1 };\n'
+            '    out[1] = (struct monitor_mode){ .current = 1 };\n'
+            '    return sscanf(env + len + 1, "%dx%d", &out[1].width, &out[1].height) == 2 ? 2 : -1;\n'
+            '}\n'
+            'int monitor_panel_transform(const char *name) {\n'
+            '    const char *env = getenv("TEST_PANEL_TRANSFORM");\n'
+            '    if (!env || !*env) return -1;\n'
+            '    size_t len = strlen(name);\n'
+            '    if (!strncmp(env, name, len) && env[len] == \'=\') return atoi(env + len + 1);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        cli = self.root / "locachy-config-mon"
+        subprocess.run(common + [str(SOURCE / "progs/locachy-config.c"), str(stub),
+                                 *link, "-o", str(cli)],
+                       check=True, capture_output=True, text=True)
+
+        def run_mon(connectors, *args, monitors_conf=None, rc_text=None, panel_env="", mode_env=""):
+            root = self.root / "mon-root"
+            if root.exists():
+                shutil.rmtree(root)
+            (root / "drm").mkdir(parents=True)
+            for cname, status in connectors.items():
+                cdir = root / "drm" / cname
+                cdir.mkdir()
+                (cdir / "status").write_text(status + "\n", encoding="utf-8")
+            if monitors_conf is not None:
+                (root / "monitors.conf").write_text(monitors_conf, encoding="utf-8")
+            if rc_text is not None:
+                (root / "rc.conf").write_text(rc_text, encoding="utf-8")
+            script = (
+                'set -e; mount -t tmpfs tmpfs /etc; mkdir /etc/locachy; '
+                '[ ! -e "$1/monitors.conf" ] || cp "$1/monitors.conf" /etc/locachy/monitors.conf; '
+                '[ ! -e "$1/rc.conf" ] || cp "$1/rc.conf" /etc/locachy/rc.conf; '
+                'mount -t tmpfs tmpfs /sys/class/drm; '
+                'cp -r "$1/drm/." /sys/class/drm/; shift; exec "$@"'
+            )
+            env = dict(os.environ, TEST_PANEL_TRANSFORM=panel_env, TEST_PANEL_MODE=mode_env)
+            return subprocess.run(
+                ["unshare", "--user", "--map-root-user", "--mount", "sh", "-c", script, "sh",
+                 str(root), str(cli), "monitor", "panel", *args],
+                capture_output=True, text=True, timeout=30, env=env,
+            )
+
+        # Internal panel discovered from sysfs (DSI-1), falls back to kernel panel orientation.
+        # Its current mode, unturned, follows (before the preferred one).
+        got = run_mon({"card0-HDMI-A-1": "connected", "card0-DSI-1": "connected"},
+                      panel_env="DSI-1=3", mode_env="DSI-1=1200x1920")
+        self.assertEqual((got.returncode, got.stdout), (0, "3 1200 1920\n"), got.stderr)
+        # monitors.conf transform overrides panel orientation.
+        got = run_mon({"card0-DSI-1": "connected"},
+                      monitors_conf="DSI-1=origin,preferred,1,transform=90\n",
+                      panel_env="DSI-1=3")
+        self.assertEqual((got.returncode, got.stdout), (0, "1 0 0\n"), got.stderr)
+        # Explicit connector name queried directly.
+        got = run_mon({"card0-DSI-1": "connected", "card0-HDMI-A-1": "connected"},
+                      "HDMI-A-1",
+                      monitors_conf="HDMI-A-1=right,preferred,1,transform=180\n",
+                      panel_env="DSI-1=3")
+        self.assertEqual((got.returncode, got.stdout), (0, "2 0 0\n"), got.stderr)
+        # rc.conf internal_screen selects a non-eDP/LVDS/DSI internal connector.
+        got = run_mon({"card0-DP-3": "connected", "card0-eDP-1": "connected"},
+                      rc_text='internal_screen="DP-3"\n',
+                      monitors_conf="DP-3=origin,preferred,1,transform=270\n")
+        self.assertEqual((got.returncode, got.stdout), (0, "3 0 0\n"), got.stderr)
+        # No connected internal panel exits 1; bad connector or extra arg exits 2.
+        got = run_mon({"card0-HDMI-A-1": "connected"})
+        self.assertEqual((got.returncode, got.stdout), (1, ""))
+        self.assertEqual(run_mon({}, "bad/name").returncode, 2)
+        self.assertEqual(run_mon({}, "DSI-1", "extra").returncode, 2)
+
+    def test_machine_profiles_parse_and_layer(self):
+        mdir = SOURCE / "machines"
+        profiles = sorted(mdir.glob("*.conf"))
+        self.assertTrue(profiles)
+        names = {p.stem for p in profiles}
+        self.assertIn("gpd-pocket-3", names)
+        for path in profiles:
+            with self.subTest(profile=path.name):
+                parsed = config.read_conf_file(path)
+                self.assertTrue(parsed.get("brand"), f"{path.name} missing brand")
+                self.assertTrue(parsed.get("description"), f"{path.name} missing description")
+                # Every non-comment, non-blank line must parse cleanly as NAME="VALUE".
+                for raw in path.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    key = line.split("=", 1)[0]
+                    self.assertIn(key, parsed, f"unparsed line in {path.name}: {line}")
+        gpd = config.read_conf_file(mdir / "gpd-pocket-3.conf")
+        self.assertEqual(gpd["brand"], "GPD")
+        self.assertEqual(gpd["boot_cmdline"], "video=DSI-1:panel_orientation=right_side_up")
+        # Layering: rc.conf inherits profile boot_cmdline when unset, overrides when set.
+        rc_inherit = self.root / "gpd-rc.conf"
+        rc_inherit.write_text('machine="gpd-pocket-3"\n', encoding="utf-8")
+        layered = config.read_rc(rc_inherit, machine_dir=mdir)
+        self.assertEqual(layered["boot_cmdline"], "video=DSI-1:panel_orientation=right_side_up")
+        self.assertNotIn("brand", layered)
+        self.assertNotIn("description", layered)
+        rc_override = self.root / "gpd-override.conf"
+        rc_override.write_text('machine="gpd-pocket-3"\nboot_cmdline="custom=1"\n', encoding="utf-8")
+        self.assertEqual(config.read_rc(rc_override, machine_dir=mdir)["boot_cmdline"], "custom=1")
+
     def test_cas_and_unchanged_semantics_in_c_and_python(self):
         old = self.path.read_bytes()
         with self.assertRaises(config.ConflictError):

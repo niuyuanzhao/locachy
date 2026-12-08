@@ -109,27 +109,6 @@ static void tb_pm_release(void)
     tb_pm_count = 0;
 }
 
-static void tb_pm_hold_one(const char *path)
-{
-    if (tb_pm_count >= TB_PM_MAX) return;
-    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return;
-    char buf[16];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    if (n > 0) {
-        buf[n] = '\0';
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = '\0';
-    }
-    if (n <= 0 || strcmp(buf, "auto") != 0 || lseek(fd, 0, SEEK_SET) != 0 || write(fd, "on\n", 3) != 3) {
-        close(fd);
-        return;
-    }
-#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
-    if (ftruncate(fd, 3) < 0) {}
-#endif
-    tb_pm_fds[tb_pm_count++] = fd;
-}
-
 /* need_config: the PCI functions that have a config space; else the bus's
  * host routers ("N-0"). */
 static void tb_pm_scan(const char *dir_path, int need_config)
@@ -149,7 +128,23 @@ static void tb_pm_scan(const char *dir_path, int need_config)
             if (p == e->d_name || strcmp(p, "-0") != 0) continue;
         }
         int pn = snprintf(path, sizeof path, "%s/%s/power/control", dir_path, e->d_name);
-        if (pn > 0 && (size_t)pn < sizeof path) tb_pm_hold_one(path);
+        if (pn <= 0 || (size_t)pn >= sizeof path || tb_pm_count >= TB_PM_MAX) continue;
+        int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        char buf[16];
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = '\0';
+        }
+        if (n <= 0 || strcmp(buf, "auto") != 0 || lseek(fd, 0, SEEK_SET) != 0 || write(fd, "on\n", 3) != 3) {
+            close(fd);
+            continue;
+        }
+#ifdef EXTDISPLAY_BROKER_TEST_DRIVER
+        if (ftruncate(fd, 3) < 0) {}
+#endif
+        tb_pm_fds[tb_pm_count++] = fd;
     }
     closedir(dir);
 }
@@ -242,105 +237,74 @@ static int record_path(const char *address, char *out, size_t size)
     return 0;
 }
 
-static int record_write(void)
-{
-    char path[PATH_MAX], temp[PATH_MAX + 8], text[1024];
-    int n = snprintf(text, sizeof text, "extdisplay-broker-lease 1\nboot %s\nname %s\nifindex %d\naddress %s\ndevice %s\n",
-                     boot_id, L.name, L.ifindex, L.id.address, L.id.device);
-    if (n <= 0 || (size_t)n >= sizeof text || record_path(L.id.address, path, sizeof path) < 0) return -1;
-    snprintf(temp, sizeof temp, "%s.new", path);
-    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return -1;
-    int ok = fchmod(fd, 0600) == 0 && base_write_all(fd, text, (size_t)n, 0) == 0 && fsync(fd) == 0;
-    close(fd);
-    if (!ok || rename(temp, path) < 0) {
-        unlink(temp);
-        return -1;
-    }
-    int dfd = open(BROKER_STATE_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) { fsync(dfd); close(dfd); }
-    return 0;
-}
-
-/* 1 when the file is a complete record. */
-static int record_read(const char *path, struct record *r)
-{
-    char line[600], key[32], value[520];
-    int fields = 0, version = 0;
-    FILE *f = fopen(path, "re");
-    memset(r, 0, sizeof *r);
-    if (!f) return 0;
-    const struct { const char *name; char *dst; size_t cap; int bit; } text_fields[] = {
-        { "boot", r->boot, sizeof r->boot, 1 },
-        { "name", r->name, sizeof r->name, 2 },
-        { "address", r->id.address, sizeof r->id.address, 8 },
-        { "device", r->id.device, sizeof r->id.device, 16 },
-    };
-    while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "%31s %519s", key, value) != 2) continue;
-        if (!strcmp(key, "extdisplay-broker-lease")) { version = atoi(value); continue; }
-        if (!strcmp(key, "ifindex")) { r->ifindex = atoi(value); fields |= 4; continue; }
-        size_t n = strlen(value) + 1;
-        for (size_t i = 0; i < sizeof text_fields / sizeof text_fields[0]; i++) {
-            if (strcmp(key, text_fields[i].name) != 0 || n > text_fields[i].cap) continue;
-            if (text_fields[i].bit == 2 && !valid_ifname(value)) continue;
-            memcpy(text_fields[i].dst, value, n);
-            fields |= text_fields[i].bit;
-            break;
-        }
-    }
-    fclose(f);
-    return version == 1 && fields == 31;
-}
-
-/* The device in the home namespace that has this identity, whatever its
- * name now; never one that merely took the recorded name. */
-static int find_identity(const struct identity *id, int hint_ifindex, char *name)
-{
-    struct link_info info, links[64];
-    struct identity seen;
-    if (hint_ifindex > 0 && nl_link_get(nl_home, hint_ifindex, &info) == 0 &&
-        identity_of(nl_home, info.name, info.ifindex, &seen) == 0 && identity_equal(&seen, id)) {
-        strcpy(name, info.name);
-        return info.ifindex;
-    }
-    int n = nl_link_list(nl_home, links, 64);
-    for (int i = 0; i < n; i++) {
-        if (links[i].type == ARPHRD_LOOPBACK) continue;
-        if (identity_of(nl_home, links[i].name, links[i].ifindex, &seen) == 0 && identity_equal(&seen, id)) {
-            strcpy(name, links[i].name);
-            return links[i].ifindex;
-        }
-    }
-    return -1;
-}
-
 /* Records of earlier leases, at start, scan and pair: one of an earlier boot
  * is dropped, and so is one whose device is back in locachy-net; the others
  * stay and are reported. Leftover temporary files are dropped. */
 static void stale_check(void)
 {
     struct dirent *entry;
-    char path[PATH_MAX], name[IFNAMSIZ];
+    char path[PATH_MAX];
     DIR *dir = opendir(BROKER_STATE_DIR);
     if (!dir) return;
     while ((entry = readdir(dir))) {
-        struct record r;
         size_t length = strlen(entry->d_name);
         if (strncmp(entry->d_name, "lease-", 6) != 0) continue;
         snprintf(path, sizeof path, "%s/%s", BROKER_STATE_DIR, entry->d_name);
         if (length > 4 && !strcmp(entry->d_name + length - 4, ".new")) {
             unlink(path);
-        } else if (!record_read(path, &r)) {
+            continue;
+        }
+        struct record r = {0};
+        int fields = 0, version = 0;
+        FILE *f = fopen(path, "re");
+        if (f) {
+            char line[600], key[32], value[520];
+            const struct { const char *name; char *dst; size_t cap; int bit; } text_fields[] = {
+                { "boot", r.boot, sizeof r.boot, 1 },
+                { "name", r.name, sizeof r.name, 2 },
+                { "address", r.id.address, sizeof r.id.address, 8 },
+                { "device", r.id.device, sizeof r.id.device, 16 },
+            };
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "%31s %519s", key, value) != 2) continue;
+                if (!strcmp(key, "extdisplay-broker-lease")) { version = atoi(value); continue; }
+                if (!strcmp(key, "ifindex")) { r.ifindex = atoi(value); fields |= 4; continue; }
+                size_t n = strlen(value) + 1;
+                for (size_t i = 0; i < sizeof text_fields / sizeof text_fields[0]; i++) {
+                    if (strcmp(key, text_fields[i].name) != 0 || n > text_fields[i].cap) continue;
+                    if (text_fields[i].bit == 2 && !valid_ifname(value)) continue;
+                    memcpy(text_fields[i].dst, value, n);
+                    fields |= text_fields[i].bit;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        if (version != 1 || fields != 31) {
             broker_log("removing an unreadable lease record");
             unlink(path);
         } else if (strcmp(r.boot, boot_id) != 0) {
             unlink(path);
-        } else if (find_identity(&r.id, r.ifindex, name) >= 0) {
-            broker_log("lease of %s did not end cleanly; its device is back in locachy-net", r.name);
-            unlink(path);
         } else {
-            broker_log("lease of %s did not end cleanly; its device is not back in locachy-net yet", r.name);
+            /* Check whether the device is back in the home namespace by identity. */
+            struct link_info info, links[64];
+            struct identity seen;
+            int found = r.ifindex > 0 && nl_link_get(nl_home, r.ifindex, &info) == 0 &&
+                        identity_of(nl_home, info.name, info.ifindex, &seen) == 0 && identity_equal(&seen, &r.id);
+            if (!found) {
+                int n = nl_link_list(nl_home, links, 64);
+                for (int i = 0; i < n && !found; i++) {
+                    if (links[i].type == ARPHRD_LOOPBACK) continue;
+                    if (identity_of(nl_home, links[i].name, links[i].ifindex, &seen) == 0 && identity_equal(&seen, &r.id))
+                        found = 1;
+                }
+            }
+            if (found) {
+                broker_log("lease of %s did not end cleanly; its device is back in locachy-net", r.name);
+                unlink(path);
+            } else {
+                broker_log("lease of %s did not end cleanly; its device is not back in locachy-net yet", r.name);
+            }
         }
     }
     closedir(dir);
@@ -374,42 +338,6 @@ static void return_home_ns(void)
         broker_log("cannot return to the home namespace");
         _exit(1);
     }
-}
-
-/* A fresh namespace held only by descriptors of this process. Its defaults
- * apply to devices created there later; the leased device gets its own
- * settings after the move (device_settings), since it keeps the ones it had. */
-static int session_namespace(void)
-{
-    static const char *const paths[] = {
-        "/proc/sys/net/ipv4/ip_forward",
-        "/proc/sys/net/ipv4/conf/all/accept_redirects",
-        "/proc/sys/net/ipv4/conf/default/accept_redirects",
-        "/proc/sys/net/ipv6/conf/all/forwarding",
-        "/proc/sys/net/ipv6/conf/default/forwarding",
-        "/proc/sys/net/ipv6/conf/all/accept_ra",
-        "/proc/sys/net/ipv6/conf/default/accept_ra",
-        "/proc/sys/net/ipv6/conf/all/autoconf",
-        "/proc/sys/net/ipv6/conf/default/autoconf",
-        "/proc/sys/net/ipv6/conf/all/accept_redirects",
-        "/proc/sys/net/ipv6/conf/default/accept_redirects",
-        "/proc/sys/net/ipv6/conf/default/router_solicitations",
-        "/proc/sys/net/ipv6/conf/default/use_tempaddr",
-    };
-    int ok = 1;
-    if (unshare(CLONE_NEWNET) < 0) return -1;
-    L.sess_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
-    L.nl_sess = nl_open(0);
-    L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
-    if (L.sess_ns < 0 || L.nl_sess < 0 || L.nl_mon < 0) ok = 0;
-    for (size_t i = 0; ok && i < sizeof paths / sizeof paths[0]; i++) {
-        if (write_sysctl(paths[i], "0") < 0) {
-            broker_log("cannot set %s", paths[i]);
-            ok = 0;
-        }
-    }
-    return_home_ns();
-    return ok ? 0 : -1;
 }
 
 static void stop_attempt(void)
@@ -545,41 +473,6 @@ static const char *store_string(struct json_object *o, const char *name)
     return strlen(s) == (size_t)json_object_get_string_len(v) ? s : NULL;
 }
 
-/* The extdisplay key of a peer record the store itself accepts
- * (locachy_peers.py _validate_peer_record): version 1, a valid peer_id, only
- * known scopes and "extdisplay" among them, and the identity derived from
- * the peer_id. 0 and the key, or -1. */
-static int peer_key(struct json_object *rec, struct extdisplay_broker_peer_key *key)
-{
-    static const char *const scopes_known[] = { "extdisplay", "compute" };
-    struct json_object *scopes = jobj_arr(rec, "scopes");
-    const char *peer_id = store_string(rec, "peer_id"), *ident = store_string(rec, "extdisplay_identity");
-    const char *psk_hex = store_string(rec, "extdisplay_psk_hex");
-    char want[EXTDISPLAY_BROKER_PEER_ID_MAX];
-    int extdisplay = 0;
-    if (jobj_int64(rec, "version", -1) != 1 || !peer_id || !lower_hex(peer_id, 16, 32) || !ident || !psk_hex ||
-        !scopes || json_object_array_length(scopes) == 0) {
-        return -1;
-    }
-    for (size_t i = 0; i < json_object_array_length(scopes); i++) {
-        struct json_object *s = json_object_array_get_idx(scopes, i);
-        int known = 0;
-        if (!json_object_is_type(s, json_type_string)) return -1;
-        const char *sv = json_object_get_string(s);
-        for (size_t k = 0; k < sizeof scopes_known / sizeof scopes_known[0]; k++)
-            if (!strcmp(sv, scopes_known[k])) known = 1;
-        if (!known) return -1;
-        if (!strcmp(sv, "extdisplay")) extdisplay = 1;
-    }
-    if (!extdisplay || snprintf(want, sizeof want, "locachy-peer-%s", peer_id) >= (int)sizeof want ||
-        strcmp(ident, want) != 0 || !lower_hex(psk_hex, 2 * sizeof key->key, 2 * sizeof key->key) ||
-        OPENSSL_hexstr2buf_ex(key->key, sizeof key->key, NULL, psk_hex, '\0') != 1) {
-        return -1;
-    }
-    memcpy(key->identity, want, strlen(want) + 1);
-    return 0;
-}
-
 static int is_private_dir(const char *path)
 {
     struct stat st;
@@ -601,76 +494,6 @@ static struct json_object *read_private_json(const char *path)
     OPENSSL_cleanse(buf, sizeof buf);
     close(fd);
     return obj;
-}
-
-/* Reads /etc/locachy/rc.conf (or BROKER_RC_CONF) for optional settings:
- *   extdisplay_tb_shared="1"       leave thunderbolt-net in locachy-net
- *   extdisplay_paired_only="1"     do not accept/advertise cleartext ephemeral code
- *                                  when at least one paired peer is loaded
- *   service_compute=... + compute_bind_tb="1"  automatically enables shared mode */
-static void load_rc_options(void)
-{
-    char shared[8] = "", compute[8] = "";
-    int paired = 0, compute_tb = 0;
-    struct conf_field fields[] = {
-        { "extdisplay_tb_shared", shared, sizeof shared, 0 },
-        { "extdisplay_paired_only", &paired, CONF_FIELD_BOOL, 0 },
-        { "service_compute", compute, sizeof compute, 0 },
-        { "compute_bind_tb", &compute_tb, CONF_FIELD_BOOL, 0 },
-    };
-    size_t n = sizeof fields / sizeof fields[0];
-#if defined(EXTDISPLAY_BROKER_TEST_RC_CONF) || defined(EXTDISPLAY_BROKER_TEST_DRIVER)
-    if (conf_read_fields(BROKER_RC_CONF, fields, n) < 0) return;
-#else
-    if (rc_read_fields(fields, n) < 0) return;
-#endif
-    paired_only_mode = paired;
-    if (!strcmp(shared, "1")) shared_netns_mode = 1;
-    else if (!strcmp(shared, "0")) shared_netns_mode = 0;
-    else if (fields[2].found && compute_tb) shared_netns_mode = 1;
-}
-
-/* Loads host_id from BROKER_PEERS_DIR/host.json (if present) and persistent
- * extdisplay peer PSKs from BROKER_PEERS_DIR/peers/ JSON files. Every directory
- * and file must be owned by this uid with no group/other permissions. */
-static void load_peer_keys(struct extdisplay_broker_key *dst)
-{
-    char path[PATH_MAX];
-    dst->peer_count = 0;
-    host_id[0] = 0;
-    if (!is_private_dir(BROKER_PEERS_DIR)) return;
-
-    snprintf(path, sizeof path, "%s/host.json", BROKER_PEERS_DIR);
-    struct json_object *host = read_private_json(path);
-    if (host) {
-        const char *hid = store_string(host, "host_id");
-        if (hid && lower_hex(hid, 16, EXTDISPLAY_BROKER_HOST_ID_MAX - 1)) memcpy(host_id, hid, strlen(hid) + 1);
-        else broker_log("host.json has no valid host_id; discovery omits it");
-        json_object_put(host);
-    }
-
-    snprintf(path, sizeof path, "%s/peers", BROKER_PEERS_DIR);
-    if (!is_private_dir(path)) return;
-    DIR *dir = opendir(path);
-    if (!dir) return;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) && dst->peer_count < EXTDISPLAY_BROKER_MAX_PEERS) {
-        size_t len = strlen(entry->d_name);
-        char fpath[PATH_MAX];
-        if (entry->d_name[0] == '.' || len < 6 || strcmp(entry->d_name + len - 5, ".json") != 0 ||
-            (size_t)snprintf(fpath, sizeof fpath, "%s/%s", path, entry->d_name) >= sizeof fpath)
-            continue;
-        struct json_object *rec = read_private_json(fpath);
-        if (!rec) continue;
-        /* Records without the extdisplay scope are compute's; others the store refuses too. */
-        if (peer_key(rec, &dst->peers[dst->peer_count]) == 0) dst->peer_count++;
-        /* json-c holds its own copies of the strings: wipe the key text there too. */
-        struct json_object *psk = jobj_get(rec, "extdisplay_psk_hex");
-        if (psk && json_object_is_type(psk, json_type_string))
-            OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));
-        json_object_put(rec);
-    }
-    closedir(dir);
 }
 
 static const struct { const char *progress; long long ms; const char *expiry; } phases[] = {
@@ -701,7 +524,64 @@ static const char *start_attempt(void)
     int plain[2] = { -1, -1 }, status[2] = { -1, -1 };
     const char *error = NULL;
     memset(&a, 0, sizeof a);
-    load_peer_keys(&a.key);
+    /* Load host_id and persistent extdisplay peer PSKs from BROKER_PEERS_DIR. */
+    host_id[0] = 0;
+    if (is_private_dir(BROKER_PEERS_DIR)) {
+        char ppath[PATH_MAX];
+        snprintf(ppath, sizeof ppath, "%s/host.json", BROKER_PEERS_DIR);
+        struct json_object *host = read_private_json(ppath);
+        if (host) {
+            const char *hid = store_string(host, "host_id");
+            if (hid && lower_hex(hid, 16, EXTDISPLAY_BROKER_HOST_ID_MAX - 1)) memcpy(host_id, hid, strlen(hid) + 1);
+            else broker_log("host.json has no valid host_id; discovery omits it");
+            json_object_put(host);
+        }
+        snprintf(ppath, sizeof ppath, "%s/peers", BROKER_PEERS_DIR);
+        DIR *dir = is_private_dir(ppath) ? opendir(ppath) : NULL;
+        struct dirent *entry;
+        while (dir && (entry = readdir(dir)) && a.key.peer_count < EXTDISPLAY_BROKER_MAX_PEERS) {
+            size_t len = strlen(entry->d_name);
+            char fpath[PATH_MAX];
+            if (entry->d_name[0] == '.' || len < 6 || strcmp(entry->d_name + len - 5, ".json") != 0 ||
+                (size_t)snprintf(fpath, sizeof fpath, "%s/%s", ppath, entry->d_name) >= sizeof fpath)
+                continue;
+            struct json_object *rec = read_private_json(fpath);
+            if (!rec) continue;
+            /* Validate per locachy_peers.py _validate_peer_record. */
+            static const char *const scopes_known[] = { "extdisplay", "compute" };
+            struct extdisplay_broker_peer_key *pk = &a.key.peers[a.key.peer_count];
+            struct json_object *scopes = jobj_arr(rec, "scopes");
+            const char *peer_id = store_string(rec, "peer_id"), *ident = store_string(rec, "extdisplay_identity");
+            const char *psk_hex = store_string(rec, "extdisplay_psk_hex");
+            char want[EXTDISPLAY_BROKER_PEER_ID_MAX];
+            int ok_rec = jobj_int64(rec, "version", -1) == 1 && peer_id && lower_hex(peer_id, 16, 32) &&
+                         ident && psk_hex && scopes && json_object_array_length(scopes) > 0;
+            int has_ext = 0;
+            for (size_t i = 0; ok_rec && i < json_object_array_length(scopes); i++) {
+                struct json_object *s = json_object_array_get_idx(scopes, i);
+                int known = 0;
+                if (!json_object_is_type(s, json_type_string)) { ok_rec = 0; break; }
+                const char *sv = json_object_get_string(s);
+                for (size_t k = 0; k < sizeof scopes_known / sizeof scopes_known[0]; k++)
+                    if (!strcmp(sv, scopes_known[k])) known = 1;
+                if (!known) ok_rec = 0;
+                if (!strcmp(sv, "extdisplay")) has_ext = 1;
+            }
+            if (ok_rec && has_ext &&
+                snprintf(want, sizeof want, "locachy-peer-%s", peer_id) < (int)sizeof want &&
+                strcmp(ident, want) == 0 &&
+                lower_hex(psk_hex, 2 * sizeof pk->key, 2 * sizeof pk->key) &&
+                OPENSSL_hexstr2buf_ex(pk->key, sizeof pk->key, NULL, psk_hex, '\0') == 1) {
+                memcpy(pk->identity, want, strlen(want) + 1);
+                a.key.peer_count++;
+            }
+            struct json_object *psk = jobj_get(rec, "extdisplay_psk_hex");
+            if (psk && json_object_is_type(psk, json_type_string))
+                OPENSSL_cleanse((void *)json_object_get_string(psk), (size_t)json_object_get_string_len(psk));
+            json_object_put(rec);
+        }
+        if (dir) closedir(dir);
+    }
     if (RAND_priv_bytes(a.key.key, sizeof a.key.key) != 1) {
         OPENSSL_cleanse(&a, sizeof a);
         return "no random bytes";
@@ -750,23 +630,6 @@ out:
     close_fd(&status[0]);
     close_fd(&status[1]);
     return error;
-}
-
-/* The leased device's own IPv6 settings, written inside the session
- * namespace after the move: no router advertisement may add an address or a
- * route, and nothing forwards. Back in the home namespace afterwards. */
-static int device_settings(const char *name)
-{
-    static const char *const keys[] = { "accept_ra", "autoconf", "forwarding", "accept_redirects" };
-    char path[PATH_MAX];
-    int ok = 1;
-    if (!valid_ifname(name) || setns(L.sess_ns, CLONE_NEWNET) < 0) return -1;
-    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-        snprintf(path, sizeof path, "/proc/sys/net/ipv6/conf/%s/%s", name, keys[i]);
-        if (write_sysctl(path, "0") < 0) ok = 0;
-    }
-    return_home_ns();
-    return ok ? 0 : -1;
 }
 
 /* A netlink event can advance preparation; expiry can also run one half of
@@ -858,9 +721,52 @@ static const char *lease_start(const char *name, int expected_index, const char 
         was_up_no_carrier = nl_link_get(L.nl_sess, L.sess_ifindex, &links[0]) == 0 &&
                             (links[0].flags & IFF_UP) && !(links[0].flags & IFF_LOWER_UP);
     } else {
-        if (record_write() < 0) return "cannot record the lease";
+        /* Write the lease record atomically before moving the device out of locachy-net. */
+        char temp[PATH_MAX + 8], text[1024];
+        int rn = snprintf(text, sizeof text, "extdisplay-broker-lease 1\nboot %s\nname %s\nifindex %d\naddress %s\ndevice %s\n",
+                          boot_id, L.name, L.ifindex, L.id.address, L.id.device);
+        if (rn <= 0 || (size_t)rn >= sizeof text || record_path(L.id.address, path, sizeof path) < 0)
+            return "cannot record the lease";
+        snprintf(temp, sizeof temp, "%s.new", path);
+        int rfd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int rok = rfd >= 0 && fchmod(rfd, 0600) == 0 && base_write_all(rfd, text, (size_t)rn, 0) == 0 && fsync(rfd) == 0;
+        if (rfd >= 0) close(rfd);
+        if (!rok || rename(temp, path) < 0) {
+            unlink(temp);
+            return "cannot record the lease";
+        }
+        int dfd = open(BROKER_STATE_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
         L.recorded = 1;
-        if (session_namespace() < 0) return "cannot create the session namespace";
+        /* Create a fresh session network namespace with conservative sysctl defaults. */
+        static const char *const ns_sysctls[] = {
+            "/proc/sys/net/ipv4/ip_forward",
+            "/proc/sys/net/ipv4/conf/all/accept_redirects",
+            "/proc/sys/net/ipv4/conf/default/accept_redirects",
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+            "/proc/sys/net/ipv6/conf/default/forwarding",
+            "/proc/sys/net/ipv6/conf/all/accept_ra",
+            "/proc/sys/net/ipv6/conf/default/accept_ra",
+            "/proc/sys/net/ipv6/conf/all/autoconf",
+            "/proc/sys/net/ipv6/conf/default/autoconf",
+            "/proc/sys/net/ipv6/conf/all/accept_redirects",
+            "/proc/sys/net/ipv6/conf/default/accept_redirects",
+            "/proc/sys/net/ipv6/conf/default/router_solicitations",
+            "/proc/sys/net/ipv6/conf/default/use_tempaddr",
+        };
+        if (unshare(CLONE_NEWNET) < 0) return "cannot create the session namespace";
+        L.sess_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
+        L.nl_sess = nl_open(0);
+        L.nl_mon = nl_open(RTMGRP_LINK | RTMGRP_IPV6_IFADDR);
+        int ns_ok = L.sess_ns >= 0 && L.nl_sess >= 0 && L.nl_mon >= 0;
+        for (size_t i = 0; ns_ok && i < sizeof ns_sysctls / sizeof ns_sysctls[0]; i++) {
+            if (write_sysctl(ns_sysctls[i], "0") < 0) {
+                broker_log("cannot set %s", ns_sysctls[i]);
+                ns_ok = 0;
+            }
+        }
+        return_home_ns();
+        if (!ns_ok) return "cannot create the session namespace";
         if (nl_link_move(nl_home, L.ifindex, L.sess_ns, NULL) < 0) return "cannot move the interface";
         L.moved = 1;
         /* The only device there besides loopback, and still the same one. */
@@ -869,7 +775,18 @@ static const char *lease_start(const char *name, int expected_index, const char 
             if (links[i].type != ARPHRD_LOOPBACK) L.sess_ifindex = links[i].ifindex;
         if (!L.sess_ifindex || !same_device(L.nl_sess, L.sess_ifindex, &L.id)) return "the interface changed while moving";
     }
-    if (device_settings(L.name) < 0) return "cannot set the interface's IPv6 settings";
+    {
+        /* Per-device IPv6 settings inside the session namespace. */
+        static const char *const keys[] = { "accept_ra", "autoconf", "forwarding", "accept_redirects" };
+        int ok = 1;
+        if (setns(L.sess_ns, CLONE_NEWNET) < 0) return "cannot set the interface's IPv6 settings";
+        for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+            snprintf(path, sizeof path, "/proc/sys/net/ipv6/conf/%s/%s", L.name, keys[i]);
+            if (write_sysctl(path, "0") < 0) ok = 0;
+        }
+        return_home_ns();
+        if (!ok) return "cannot set the interface's IPv6 settings";
+    }
     if (nl_link_set(L.nl_sess, L.sess_ifindex, 1) < 0) return "cannot bring the interface up";
     return begin_wait_carrier(was_up_no_carrier);
 }
@@ -934,22 +851,6 @@ static void candidate_baseline(void)
     candidates_notified = 0;
 }
 
-static void snapshot(void)
-{
-    char line[256];
-    subscribed = 1;
-    stale_check();
-    (void)nl_link_event(home_monitor);
-    candidate_baseline();
-    for (int i = 0; i < previous_count; i++) {
-        struct candidate *c = &previous[i];
-        snprintf(line, sizeof line, "iface %.15s %.63s %s %d %.95s", c->name, BROKER_DRIVER,
-                 c->carrier ? "up" : "down", c->ifindex, c->id.address);
-        send_line(line, -1);
-    }
-    send_line("end", -1);
-}
-
 static void fail_preparation(const char *error)
 {
     lease_release();
@@ -977,7 +878,20 @@ static int handle_control(void)
     }
     if (!strcmp(line, "snapshot")) {
         if (L.state != IDLE) send_error(EXTDISPLAY_BROKER_RETRY "busy");
-        else snapshot();
+        else {
+            char reply[256];
+            subscribed = 1;
+            stale_check();
+            (void)nl_link_event(home_monitor);
+            candidate_baseline();
+            for (int i = 0; i < previous_count; i++) {
+                struct candidate *c = &previous[i];
+                snprintf(reply, sizeof reply, "iface %.15s %.63s %s %d %.95s", c->name, BROKER_DRIVER,
+                         c->carrier ? "up" : "down", c->ifindex, c->id.address);
+                send_line(reply, -1);
+            }
+            send_line("end", -1);
+        }
     } else if (!strncmp(line, "pair ", 5)) {
         char name[IFNAMSIZ], address[3 * HWADDR_MAX], index[16], extra, *end;
         if (L.state != IDLE) send_error(EXTDISPLAY_BROKER_RETRY "busy");
@@ -1086,51 +1000,6 @@ static void __attribute__((noreturn)) startup_fail(const char *text)
     exit(1);
 }
 
-static int state_dir(void)
-{
-    char parent[sizeof BROKER_STATE_DIR];
-    if (base_path_parent(BROKER_STATE_DIR, parent, sizeof parent) == 0 && strcmp(parent, "/") != 0 &&
-        mkdir(parent, 0755) < 0 && errno != EEXIST)
-        return -1;
-    if ((mkdir(BROKER_STATE_DIR, 0700) < 0 && errno != EEXIST) || !is_private_dir(BROKER_STATE_DIR))
-        return -1;
-    lock_fd = open(BROKER_STATE_DIR "/lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    return lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) == 0 ? 0 : -1;
-}
-
-/* The broker lives in the namespace where NetworkManager has the network,
- * with a sysfs of that namespace in a mount namespace of its own (as ip
- * netns exec does), so /sys/class/net lists the candidates there. */
-static int enter_home(void)
-{
-    /* No fallback: the host's namespace must never be taken for the network's. */
-    int ns = open(BROKER_HOME_NETNS, O_RDONLY | O_CLOEXEC);
-    if (ns < 0) return -1;
-    if (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
-        setns(ns, CLONE_NEWNET) < 0 ||
-        mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, NULL) < 0) {
-        close(ns);
-        return -1;
-    }
-    home_ns = ns;
-    return 0;
-}
-
-static int take_control(const char *text)
-{
-    char *end;
-    long fd = strtol(text, &end, 10);
-    if (*end || end == text || fd < 0 || fd > INT_MAX ||
-        !base_socket_is((int)fd, AF_UNIX, SOCK_SEQPACKET)) return -1;
-    if (fd <= 2) {
-        int moved = fcntl((int)fd, F_DUPFD_CLOEXEC, 3);
-        if (moved < 0) return -1;
-        close((int)fd);
-        fd = moved;
-    }
-    return (int)fd;
-}
-
 int main(int argc, char **argv)
 {
     sigset_t set;
@@ -1139,7 +1008,20 @@ int main(int argc, char **argv)
         printf("%d\n", EXTDISPLAY_BROKER_PORT);
         return fflush(stdout) == 0 ? 0 : 1;
     }
-    if (argc != 3 || strcmp(argv[1], "--control-fd") != 0 || (control = take_control(argv[2])) < 0) {
+    if (argc == 3 && strcmp(argv[1], "--control-fd") == 0) {
+        char *end;
+        long fd = strtol(argv[2], &end, 10);
+        if (!*end && end != argv[2] && fd >= 0 && fd <= INT_MAX &&
+            base_socket_is((int)fd, AF_UNIX, SOCK_SEQPACKET)) {
+            if (fd <= 2) {
+                int moved = fcntl((int)fd, F_DUPFD_CLOEXEC, 3);
+                if (moved >= 0) { close((int)fd); control = moved; }
+            } else {
+                control = (int)fd;
+            }
+        }
+    }
+    if (control < 0) {
         fprintf(stderr, "usage: extdisplay-broker --control-fd N (a SOCK_SEQPACKET socket from extdisplay)\n"
                         "       extdisplay-broker --print-port\n");
         return 2;
@@ -1169,13 +1051,47 @@ int main(int argc, char **argv)
     if (base_sandbox_nobody(&pump_uid, &pump_gid) < 0) startup_fail("no unprivileged user for the pump");
     if (base_read_line("/proc/sys/kernel/random/boot_id", boot_id, sizeof boot_id) < 0)
         startup_fail("cannot read the boot id");
-    if (state_dir() < 0) startup_fail("another broker is running, or its state directory is unusable");
+    {
+        char parent[sizeof BROKER_STATE_DIR];
+        if ((base_path_parent(BROKER_STATE_DIR, parent, sizeof parent) == 0 && strcmp(parent, "/") != 0 &&
+             mkdir(parent, 0755) < 0 && errno != EEXIST) ||
+            (mkdir(BROKER_STATE_DIR, 0700) < 0 && errno != EEXIST) || !is_private_dir(BROKER_STATE_DIR) ||
+            (lock_fd = open(BROKER_STATE_DIR "/lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0 ||
+            flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
+            startup_fail("another broker is running, or its state directory is unusable");
+    }
     atexit(tb_pm_release);
     tb_pm_scan(BROKER_TB_PCI_DIR, 1);
     tb_pm_scan(BROKER_TB_BUS_DIR, 0);
     if (tb_pm_count > 0) broker_log("holding %d Thunderbolt runtime PM device(s) active", tb_pm_count);
-    load_rc_options();
-    if (enter_home() < 0) startup_fail("cannot enter the network namespace of the network");
+    {
+        char shared[8] = "", compute[8] = "";
+        int paired = 0, compute_tb = 0;
+        struct conf_field fields[] = {
+            { "extdisplay_tb_shared", shared, sizeof shared, 0 },
+            { "extdisplay_paired_only", &paired, CONF_FIELD_BOOL, 0 },
+            { "service_compute", compute, sizeof compute, 0 },
+            { "compute_bind_tb", &compute_tb, CONF_FIELD_BOOL, 0 },
+        };
+        size_t n = sizeof fields / sizeof fields[0];
+#if defined(EXTDISPLAY_BROKER_TEST_RC_CONF) || defined(EXTDISPLAY_BROKER_TEST_DRIVER)
+        int rc_ok = conf_read_fields(BROKER_RC_CONF, fields, n) >= 0;
+#else
+        int rc_ok = rc_read_fields(fields, n) >= 0;
+#endif
+        if (rc_ok) {
+            paired_only_mode = paired;
+            if (!strcmp(shared, "1")) shared_netns_mode = 1;
+            else if (!strcmp(shared, "0")) shared_netns_mode = 0;
+            else if (fields[2].found && compute_tb) shared_netns_mode = 1;
+        }
+    }
+    /* Enter the home network namespace with its own read-only /sys mount. */
+    home_ns = open(BROKER_HOME_NETNS, O_RDONLY | O_CLOEXEC);
+    if (home_ns < 0 || unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        setns(home_ns, CLONE_NEWNET) < 0 ||
+        mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, NULL) < 0)
+        startup_fail("cannot enter the network namespace of the network");
     /* Subscribe before the first snapshot, using a separate socket from
      * synchronous netlink requests so those cannot consume our events. */
     if ((home_monitor = nl_open(RTMGRP_LINK)) < 0 || (nl_home = nl_open(0)) < 0) startup_fail("no rtnetlink");

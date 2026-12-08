@@ -153,11 +153,20 @@ static void wpctl_reset(int which)
     }
 }
 
-static void wpctl_apply(int which, const char *out)
+static int wpctl_parse(const char *out, int *pct_out, int *muted_out)
 {
     double v = 0;
-    if (sscanf(out, "Volume: %lf", &v) != 1) { wpctl_reset(which); return; }
-    int pct = (int)(v * 100.0 + 0.5), muted = strstr(out, "[MUTED]") != NULL;
+    if (!out || sscanf(out, "Volume: %lf", &v) != 1) return -1;
+    int pct = (int)(v * 100.0 + 0.5);
+    if (pct_out) *pct_out = pct;
+    if (muted_out) *muted_out = strstr(out, "[MUTED]") != NULL;
+    return 0;
+}
+
+static void wpctl_apply(int which, const char *out)
+{
+    int pct = 0, muted = 0;
+    if (wpctl_parse(out, &pct, &muted) < 0) { wpctl_reset(which); return; }
     if (!which) {
         /* TRANSLATORS: status bar: keep short. */
         snprintf(cached_audio, sizeof cached_audio, muted ? _("Vol: MUTE(%d%%)") : _("Vol: %d%%"), pct);
@@ -391,82 +400,6 @@ static void update_cpu(double now)
     }
 }
 
-#ifdef CONFIG_NETWORKMANAGER
-static GDBusConnection *bt_bus;
-static int bt_in_flight;
-static int bt_wanted; /* Bluetooth is on: a reply that comes after it was turned off is dropped */
-
-static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_data)
-{
-    (void)user_data;
-    bt_in_flight = 0;
-    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
-    if (!bt_wanted) { if (reply) g_variant_unref(reply); return; }
-    if (!reply) {
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT off"), _("starting"), _("BT: off"));
-        return;
-    }
-    int has_adapter = 0, powered = 0, nconnected = 0, dev_pct = -1;
-    char dev_name[48] = "";
-    GVariantIter *objs = NULL;
-    const gchar *obj_path;
-    GVariant *ifaces;
-    g_variant_get(reply, "(a{oa{sa{sv}}})", &objs);
-    while (g_variant_iter_next(objs, "{&o@a{sa{sv}}}", &obj_path, &ifaces)) {
-        GVariant *adapter = g_variant_lookup_value(ifaces, "org.bluez.Adapter1", G_VARIANT_TYPE_VARDICT);
-        if (adapter) {
-            gboolean p = FALSE;
-            has_adapter = 1;
-            if (g_variant_lookup(adapter, "Powered", "b", &p) && p) powered = 1;
-            g_variant_unref(adapter);
-        }
-        GVariant *dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", G_VARIANT_TYPE_VARDICT);
-        if (dev) {
-            gboolean conn = FALSE;
-            if (g_variant_lookup(dev, "Connected", "b", &conn) && conn) {
-                const gchar *alias = NULL;
-                if (!nconnected && (g_variant_lookup(dev, "Alias", "&s", &alias) ||
-                                    g_variant_lookup(dev, "Name", "&s", &alias)) && alias)
-                    snprintf(dev_name, sizeof dev_name, "%s", alias);
-                GVariant *bat = g_variant_lookup_value(ifaces, "org.bluez.Battery1", G_VARIANT_TYPE_VARDICT);
-                if (bat) {
-                    guchar pct = 0;
-                    if (!nconnected && g_variant_lookup(bat, "Percentage", "y", &pct)) dev_pct = pct;
-                    g_variant_unref(bat);
-                }
-                nconnected++;
-            }
-            g_variant_unref(dev);
-        }
-        g_variant_unref(ifaces);
-    }
-    g_variant_iter_free(objs);
-    g_variant_unref(reply);
-    if (!has_adapter || !powered) {
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
-    } else if (!nconnected) {
-        /* TRANSLATORS: status bar: keep short. */
-        set_bt(_("BT on"), _("idle"), _("BT: on"));
-    } else {
-        if (dev_pct >= 0 && nconnected == 1) {
-            /* TRANSLATORS: status bar: keep short. */
-            snprintf(fields.bluetooth, sizeof fields.bluetooth, _("BT %d%%"), dev_pct);
-        } else if (nconnected > 1) {
-            /* TRANSLATORS: status bar: keep short. */
-            snprintf(fields.bluetooth, sizeof fields.bluetooth, _("BT (%d)"), nconnected);
-        } else {
-            /* TRANSLATORS: status bar: keep short. */
-            snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
-        }
-        /* TRANSLATORS: status bar: keep short. */
-        const char *shown = dev_name[0] ? dev_name : _("connected");
-        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", shown);
-        snprintf(cached_bt, sizeof cached_bt, _("BT: %s"), shown);
-    }
-}
-#else
 /* Read actual adapter power state without D-Bus/libnm: enumerate /sys/class/bluetooth
  * hciN adapters and query each via HCI GETDEVINFO (or rfkill soft/hard block if HCI
  * socket is unavailable). Returns 1 powered, 0 off/no adapter, -1 indeterminate. */
@@ -520,6 +453,122 @@ static int bt_sysfs_state(int *has_adapter_out)
     *has_adapter_out = has_adapter;
     return !has_adapter ? 0 : any_up ? 1 : known ? 0 : -1;
 }
+
+#ifdef CONFIG_NETWORKMANAGER
+#define BT_PAIRED_MAX 32
+static GDBusConnection *bt_bus;
+static int bt_in_flight;
+static int bt_wanted; /* Bluetooth is on: a reply that comes after it was turned off is dropped */
+static char bt_adapter_path[128];
+static int bt_powered_val = -1;
+static struct base_bt_device bt_paired_list[BT_PAIRED_MAX];
+static int bt_paired_count;
+
+static void bt_cache_clear(void)
+{
+    bt_adapter_path[0] = '\0';
+    bt_powered_val = -1;
+    bt_paired_count = 0;
+}
+
+static void bt_objects_ready(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    (void)user_data;
+    bt_in_flight = 0;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
+    if (!bt_wanted) { if (reply) g_variant_unref(reply); return; }
+    if (!reply) {
+        bt_cache_clear();
+        /* TRANSLATORS: status bar: keep short. */
+        set_bt(_("BT off"), _("starting"), _("BT: off"));
+        return;
+    }
+    int has_adapter = 0, powered = 0, nconnected = 0, dev_pct = -1, npaired = 0;
+    char dev_name[48] = "";
+    char adapter_path[sizeof bt_adapter_path] = "";
+    struct base_bt_device paired[BT_PAIRED_MAX];
+    GVariantIter *objs = NULL;
+    const gchar *obj_path;
+    GVariant *ifaces;
+    g_variant_get(reply, "(a{oa{sa{sv}}})", &objs);
+    while (g_variant_iter_next(objs, "{&o@a{sa{sv}}}", &obj_path, &ifaces)) {
+        GVariant *adapter = g_variant_lookup_value(ifaces, "org.bluez.Adapter1", G_VARIANT_TYPE_VARDICT);
+        if (adapter) {
+            gboolean p = FALSE;
+            if (!has_adapter && obj_path) base_copy_z(adapter_path, sizeof adapter_path, obj_path);
+            has_adapter = 1;
+            if (g_variant_lookup(adapter, "Powered", "b", &p) && p) {
+                if (!powered && obj_path) base_copy_z(adapter_path, sizeof adapter_path, obj_path);
+                powered = 1;
+            }
+            g_variant_unref(adapter);
+        }
+        GVariant *dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", G_VARIANT_TYPE_VARDICT);
+        if (dev) {
+            gboolean conn = FALSE, is_paired = FALSE;
+            const gchar *alias = NULL;
+            if (!g_variant_lookup(dev, "Alias", "&s", &alias) || !alias || !alias[0])
+                g_variant_lookup(dev, "Name", "&s", &alias);
+            (void)g_variant_lookup(dev, "Connected", "b", &conn);
+            (void)g_variant_lookup(dev, "Paired", "b", &is_paired);
+            if ((is_paired || conn) && obj_path && npaired < BT_PAIRED_MAX) {
+                struct base_bt_device *d = &paired[npaired++];
+                base_copy_z(d->path, sizeof d->path, obj_path);
+                base_copy_z(d->name, sizeof d->name, alias && alias[0] ? alias : obj_path);
+                d->connected = conn ? 1 : 0;
+            }
+            if (conn) {
+                if (!nconnected && alias && alias[0])
+                    snprintf(dev_name, sizeof dev_name, "%s", alias);
+                GVariant *bat = g_variant_lookup_value(ifaces, "org.bluez.Battery1", G_VARIANT_TYPE_VARDICT);
+                if (bat) {
+                    guchar pct = 0;
+                    if (!nconnected && g_variant_lookup(bat, "Percentage", "y", &pct)) dev_pct = pct;
+                    g_variant_unref(bat);
+                }
+                nconnected++;
+            }
+            g_variant_unref(dev);
+        }
+        g_variant_unref(ifaces);
+    }
+    g_variant_iter_free(objs);
+    g_variant_unref(reply);
+    base_copy_z(bt_adapter_path, sizeof bt_adapter_path, adapter_path);
+    bt_powered_val = has_adapter ? (powered ? 1 : 0) : -1;
+    bt_paired_count = npaired;
+    if (npaired > 0) memcpy(bt_paired_list, paired, (size_t)npaired * sizeof *paired);
+    if (!has_adapter || !powered) {
+        /* TRANSLATORS: status bar: keep short. */
+        set_bt(_("BT off"), has_adapter ? _("unpowered") : _("no adapter"), _("BT: off"));
+    } else if (!nconnected) {
+        /* TRANSLATORS: status bar: keep short. */
+        set_bt(_("BT on"), _("idle"), _("BT: on"));
+    } else {
+        if (dev_pct >= 0 && nconnected == 1) {
+            /* TRANSLATORS: status bar: keep short. */
+            snprintf(fields.bluetooth, sizeof fields.bluetooth, _("BT %d%%"), dev_pct);
+        } else if (nconnected > 1) {
+            /* TRANSLATORS: status bar: keep short. */
+            snprintf(fields.bluetooth, sizeof fields.bluetooth, _("BT (%d)"), nconnected);
+        } else {
+            /* TRANSLATORS: status bar: keep short. */
+            snprintf(fields.bluetooth, sizeof fields.bluetooth, "%s", _("BT on"));
+        }
+        /* TRANSLATORS: status bar: keep short. */
+        const char *shown = dev_name[0] ? dev_name : _("connected");
+        snprintf(fields.bt_device, sizeof fields.bt_device, "%s", shown);
+        snprintf(cached_bt, sizeof cached_bt, _("BT: %s"), shown);
+    }
+}
+
+static void bt_call_done(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    (void)user_data;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, NULL);
+    if (reply) g_variant_unref(reply);
+    last_bt_poll = -10.0;
+}
 #endif
 
 static void update_bluetooth(double now)
@@ -527,6 +576,7 @@ static void update_bluetooth(double now)
     if (!rc_has("service_bluetooth") || access("/usr/lib/bluetooth/bluetoothd", X_OK) != 0) {
 #ifdef CONFIG_NETWORKMANAGER
         bt_wanted = 0;
+        bt_cache_clear();
 #endif
         cached_bt[0] = fields.bluetooth[0] = fields.bt_device[0] = '\0';
         last_bt_poll = now;
@@ -539,6 +589,7 @@ static void update_bluetooth(double now)
     bt_wanted = 1;
     if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
     if (!bt_bus) {
+        bt_cache_clear();
         /* TRANSLATORS: status bar: keep short. */
         set_bt(_("BT off"), _("starting"), _("BT: off"));
         return;
@@ -563,6 +614,80 @@ static void update_bluetooth(double now)
         /* TRANSLATORS: status bar: keep short. */
         set_bt(_("BT --"), "", _("BT: --"));
     }
+#endif
+}
+
+int base_bt_powered(void)
+{
+#ifdef CONFIG_NETWORKMANAGER
+    drain_glib();
+    if (bt_wanted && bt_powered_val >= 0) return bt_powered_val;
+#endif
+    if (!rc_has("service_bluetooth")) return -1;
+    int has_adapter = 0, st = bt_sysfs_state(&has_adapter);
+    if (st < 0 || !has_adapter) return -1;
+    return st;
+}
+
+int base_bt_set_power(int on)
+{
+#ifdef CONFIG_NETWORKMANAGER
+    drain_glib();
+    if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
+    if (!bt_bus || !bt_adapter_path[0]) return -1;
+    GVariant *params = g_variant_new("(ssv)", "org.bluez.Adapter1", "Powered",
+                                     g_variant_new_boolean(on ? TRUE : FALSE));
+    g_dbus_connection_call(bt_bus, "org.bluez", bt_adapter_path,
+        "org.freedesktop.DBus.Properties", "Set", params, NULL,
+        G_DBUS_CALL_FLAGS_NONE, 250, NULL, bt_call_done, NULL);
+    bt_powered_val = on ? 1 : 0;
+    last_bt_poll = -10.0;
+    drain_glib();
+    return 0;
+#else
+    (void)on;
+    return -1;
+#endif
+}
+
+int base_bt_paired(struct base_bt_device *out, int max)
+{
+#ifdef CONFIG_NETWORKMANAGER
+    drain_glib();
+    if (!out || max <= 0 || !bt_wanted || bt_paired_count <= 0) return 0;
+    int n = 0;
+    for (int pass = 0; pass < 2 && n < max; pass++) {
+        int want_conn = pass == 0;
+        for (int i = 0; i < bt_paired_count && n < max; i++) {
+            if (bt_paired_list[i].connected == want_conn)
+                out[n++] = bt_paired_list[i];
+        }
+    }
+    return n;
+#else
+    (void)out;
+    (void)max;
+    return 0;
+#endif
+}
+
+int base_bt_connect(const char *path, int connect)
+{
+#ifdef CONFIG_NETWORKMANAGER
+    if (!path || strncmp(path, "/org/bluez/", 11) != 0) return -1;
+    drain_glib();
+    if (!bt_bus) bt_bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
+    if (!bt_bus) return -1;
+    g_dbus_connection_call(bt_bus, "org.bluez", path,
+        "org.bluez.Device1", connect ? "Connect" : "Disconnect", NULL, NULL,
+        G_DBUS_CALL_FLAGS_NONE, 15000, NULL, bt_call_done, NULL);
+    last_bt_poll = -10.0;
+    drain_glib();
+    return 0;
+#else
+    (void)path;
+    (void)connect;
+    return -1;
 #endif
 }
 
@@ -592,6 +717,41 @@ static void poll_status(void)
         update_memory();
         update_cpu(now);
     }
+}
+
+int base_audio_get(int *pct, int *muted)
+{
+    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
+    char line[64];
+    int p = 0, m = 0;
+    if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", (char *)wp_nodes[0], NULL },
+                  line, sizeof line) != 0 || wpctl_parse(line, &p, &m) < 0)
+        return -1;
+    wpctl_apply(0, line);
+    if (pct) *pct = base_clamp(p, 0, 100);
+    if (muted) *muted = m;
+    return 0;
+}
+
+int base_audio_set(int pct, int unmute)
+{
+    if (access("/run/user/0/pipewire-0", F_OK) != 0) return -1;
+    pct = base_clamp(pct, 0, 100);
+    char *node = (char *)wp_nodes[0];
+    if (unmute)
+        (void)wpctl_run(NULL, (char *const[]){ "wpctl", "set-mute", node, "0", NULL }, NULL, 0);
+    char arg[16];
+    snprintf(arg, sizeof arg, "%d%%", pct);
+    int rc = wpctl_run(NULL, (char *const[]){ "wpctl", "set-volume", "-l", "1.0", node, arg, NULL }, NULL, 0);
+    char line[64];
+    if (wpctl_run(NULL, (char *const[]){ "wpctl", "get-volume", node, NULL }, line, sizeof line) == 0)
+        wpctl_apply(0, line);
+    else
+        wpctl_reset(0);
+    wp_stale = wp_child.pid > 0;
+    audio_dirty = 1;
+    last_audio_poll = uptime();
+    return rc == 0 ? 0 : -1;
 }
 
 int base_audio_key(int action_key, char *toast, size_t size)

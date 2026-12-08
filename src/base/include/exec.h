@@ -23,6 +23,9 @@ struct base_child_setup {
 /* Spawn a helper, leaving its lifecycle/accounting to the caller. NULL path
  * uses argv[0] (PATH search unless it contains '/'); NULL setup inherits I/O. */
 pid_t base_child_spawn(const char *path, char *const argv[], const struct base_child_setup *setup);
+/* Send sig to every running process whose /proc/PID/comm is comm_name (a
+ * program asked to read its configuration again: SIGHUP). */
+void base_signal_programs(const char *comm_name, int sig);
 /* Wait for an owned child and store its raw waitpid status (if requested).
  * <= 0 timeout means unbounded; on expiry signal the child (and its group
  * for GROUP/SESSION), reap for up to another 500 ms, and return ETIMEDOUT.

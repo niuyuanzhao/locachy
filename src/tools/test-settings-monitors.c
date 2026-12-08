@@ -56,14 +56,23 @@ static struct passwd *fixture_getpwuid(uid_t);
 #define PACMAN_LOCAL "/fixture/pacman-local"
 static char modules_json[1024]; /* the source's link/modules.json (main) */
 #define MODULES_JSON_PATH modules_json
-#include "config.h"
+#include "base.h"
 static int fixture_save_transaction(const char *path, conf_transform transform, void *arg);
 static int fixture_rc_fields(struct conf_field *fields, size_t count);
 static int fixture_conf_fields(const char *path, struct conf_field *fields, size_t count);
+static int fixture_tablet_state(const char *path, int *capable, int *on);
 #define conf_transaction fixture_save_transaction
 #define rc_read_fields fixture_rc_fields
 #define conf_read_fields fixture_conf_fields
+#define base_tablet_state fixture_tablet_state
+static int fixture_control_fd(void);
+static int fixture_control_send_fields(int sock, const char *const *fields);
+#define control_fd fixture_control_fd
+#define control_send_fields fixture_control_send_fields
 #include "../progs/settings.c"
+#undef control_send_fields
+#undef control_fd
+#undef base_tablet_state
 #undef conf_read_fields
 #undef rc_read_fields
 #undef conf_transaction
@@ -456,6 +465,10 @@ static const char *map_path(const char *path, char *out, size_t size)
         snprintf(out, size, "%s/apps-run%s", root, path + strlen(VM_APPS_RUN_DIR));
     else if (strcmp(path, "/usr/share/hwdata") == 0 || strncmp(path, "/usr/share/hwdata/", 18) == 0)
         snprintf(out, size, "%s/hwdata%s", root, path + 17);
+    else if (strcmp(path, TABLET_STATE) == 0)
+        snprintf(out, size, "%s/tablet-state", root);
+    else if (strcmp(path, MONITOR_RUNTIME_CONF) == 0)
+        snprintf(out, size, "%s/monitor-runtime", root);
     else if (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0)
         snprintf(out, size, "%s/sys%s", root, path + 4);
     else if (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0) /* the programs told */
@@ -630,6 +643,8 @@ static int fixture_sethostname(const char *name, size_t len)
     return 0;
 }
 
+static int gestures_hups;
+
 static int fixture_kill(pid_t pid, int signal)
 {
     if (allow_rc && pending_command && signal == SIGKILL) return 0;
@@ -639,6 +654,10 @@ static int fixture_kill(pid_t pid, int signal)
     }
     if (allow_rc && pid == 4243 && signal == SIGHUP) {
         labwc_hups++;
+        return 0;
+    }
+    if (pid == 4244 && signal == SIGHUP) { /* the fixture's gestures daemon */
+        gestures_hups++;
         return 0;
     }
     if (!allow_rc || pid != 1 || signal != SIGHUP) abort();
@@ -860,6 +879,26 @@ int monitor_modes(const char *name, struct monitor_mode *out, int max)
     (void)name; (void)out; (void)max;
     return -1; /* sysfs fixture only; advertised-mode selection has its own tests */
 }
+static int fake_control_fd = -1;
+static char control_log[256];
+static int fixture_control_fd(void) { return fake_control_fd; }
+static int fixture_control_send_fields(int sock, const char *const *fields)
+{
+    if (sock < 0) return -1;
+    size_t n = strlen(control_log);
+    for (int i = 0; fields && fields[i]; i++)
+        n += (size_t)snprintf(control_log + n, sizeof control_log - n, "%s%s", i ? " " : "", fields[i]);
+    snprintf(control_log + n, sizeof control_log - n, ";");
+    return 0;
+}
+
+static const char *fake_panel_name;
+static int fake_panel_orientation = -1;
+int monitor_panel_transform(const char *name)
+{
+    if (fake_panel_name && name && !strcmp(name, fake_panel_name)) return fake_panel_orientation;
+    return -1;
+}
 /* fixture_commit() reaches these for other rows only; the screen rows must not. */
 int rc_set(const char *name, const char *value)
 {
@@ -898,6 +937,12 @@ static int fixture_conf_fields(const char *path, struct conf_field *fields, size
 {
     char mapped[1400];
     return conf_read_fields(fixture_path(path, mapped, sizeof mapped), fields, count);
+}
+
+static int fixture_tablet_state(const char *path, int *capable, int *on)
+{
+    char mapped[1400];
+    return base_tablet_state(fixture_path(path ? path : TABLET_STATE, mapped, sizeof mapped), capable, on);
 }
 
 static int fixture_rc_fields(struct conf_field *fields, size_t count)
@@ -3849,6 +3894,271 @@ static void test_power_profile_zram_search(void)
     puts("PASS Perf invariants: fast partial repaint keeps ui_hits bounded, language switch invalidates cached strings");
 }
 
+static void test_display_rotation(void)
+{
+    char line[256], saved[4096];
+    struct monitor_rect rects[MAX_MONITORS];
+    int indices[MAX_MONITORS];
+
+    mkp("proc/4244");
+    file_text("proc/4244/comm", "gestures\n");
+
+    connector("HEADLESS-1", "connected\n", "1280x720\n");
+    connector("HEADLESS-2", "connected\n", "1920x1080\n");
+    connector("HEADLESS-3", "disconnected\n", "1920x1080\n");
+    connector("DP-3", "disconnected\n", "2560x1600\n");
+    file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25\nHEADLESS-2=right,1920x1080,1\n");
+
+    /* The rows are on Input & Output's page (Display & Monitor). */
+    int category_before = category;
+    category = CAT_INPUT;
+    /* Automatic without a kernel panel orientation or runtime turn shows "Automatic (No rotation)" via monitor_transform(). */
+    fake_panel_name = NULL;
+    fake_panel_orientation = -1;
+    load_monitors();
+    int h1 = monitor_index("HEADLESS-1");
+    int h2 = monitor_index("HEADLESS-2");
+    assert(h1 >= 0 && h2 >= 0 && monitors[h1].transform == -1 && monitors[h1].panel_transform == -1);
+    int rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
+    int scale1 = fixture_row(SR_MONITOR_SCALE, h1);
+    assert(entry_of(rot1) == entry_of(scale1) + 1);
+    item_text(rot1, line, sizeof line);
+    assert(strstr(line, "Screen HEADLESS-1") && strstr(line, "Rotation:") && strstr(line, "< Automatic (No rotation) >"));
+
+    /* Runtime automatic rotation (/run/locachy/monitor-runtime) shows in Automatic label via monitor_transform(). */
+    file_text("monitor-runtime", "HEADLESS-1=\"90\"\n");
+    item_text(rot1, line, sizeof line);
+    assert(strstr(line, "< Automatic (90° counterclockwise) >"));
+    char rt_path[1400];
+    snprintf(rt_path, sizeof rt_path, "%s/monitor-runtime", root);
+    unlink(rt_path);
+
+    /* Automatic with a kernel panel orientation shows the resolved value and rotates arrangement geometry. */
+    fake_panel_name = "HEADLESS-1";
+    fake_panel_orientation = 3; /* Right Side Up -> 90° clockwise (wl_output 270) */
+    load_monitors();
+    h1 = monitor_index("HEADLESS-1");
+    h2 = monitor_index("HEADLESS-2");
+    assert(monitors[h1].transform == -1 && monitors[h1].panel_transform == 3);
+    rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
+    item_text(rot1, line, sizeof line);
+    assert(strstr(line, "< Automatic (90° clockwise) >"));
+    int n = arrangement_rects(rects, indices);
+    int a = -1, b = -1;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(rects[i].name, "HEADLESS-1")) a = i;
+        if (!strcmp(rects[i].name, "HEADLESS-2")) b = i;
+    }
+    assert(a >= 0 && b >= 0 && rects[a].width == 576 && rects[a].height == 1024 && rects[b].x == 576);
+
+    /* Cycle through every choice: Automatic -> No rotation -> 90° clockwise -> Upside down -> 90° counterclockwise -> Automatic. */
+    static const struct {
+        int transform;
+        const char *label;
+        const char *wire;
+        int w, h;
+    } steps[] = {
+        { 0, "< No rotation >", ",transform=normal", 1024, 576 },
+        { 3, "< 90° clockwise >", ",transform=270", 576, 1024 },
+        { 2, "< Upside down >", ",transform=180", 1024, 576 },
+        { 1, "< 90° counterclockwise >", ",transform=90", 576, 1024 },
+        { -1, "< Automatic (90° clockwise) >", NULL, 576, 1024 },
+    };
+    selected = rot1;
+    for (size_t s = 0; s < sizeof steps / sizeof steps[0]; s++) {
+        int hups_before = gestures_hups, rescales_before = rescales;
+        fixture_commit(+1);
+        assert(monitors[h1].transform == steps[s].transform);
+        assert(gestures_hups == hups_before && rescales == rescales_before + 1);
+        item_text(rot1, line, sizeof line);
+        assert(strstr(line, steps[s].label));
+        read_fixture("monitor-profiles.conf", saved, sizeof saved);
+        if (steps[s].wire) assert(strstr(saved, steps[s].wire));
+        else assert(!strstr(saved, "transform="));
+        n = arrangement_rects(rects, indices);
+        a = -1;
+        for (int i = 0; i < n; i++) if (!strcmp(rects[i].name, "HEADLESS-1")) a = i;
+        assert(a >= 0 && rects[a].width == steps[s].w && rects[a].height == steps[s].h);
+        load_monitors();
+        h1 = monitor_index("HEADLESS-1");
+        assert(monitors[h1].transform == steps[s].transform);
+        rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
+        selected = rot1;
+    }
+
+    /* Failed save rolls back transform and does not signal gestures. */
+    int hups_before = gestures_hups;
+    fail_rename = 1;
+    fixture_commit(+1);
+    fail_rename = 0;
+    assert(monitors[h1].transform == -1 && gestures_hups == hups_before && strstr(notice, "Cannot save"));
+
+    /* Legacy monitors.conf with ,transform= loads into the Rotation row. */
+    fake_panel_name = NULL;
+    fake_panel_orientation = -1;
+    file_text("monitors.conf", "HEADLESS-1=origin,1280x720,1.25,transform=90\nHEADLESS-2=right,1920x1080,1\n");
+    load_monitors();
+    h1 = monitor_index("HEADLESS-1");
+    assert(monitors[h1].transform == 1);
+    rot1 = fixture_row(SR_MONITOR_ROTATION, h1);
+    item_text(rot1, line, sizeof line);
+    assert(strstr(line, "< 90° counterclockwise >"));
+    category = category_before;
+
+    puts("PASS display rotation: Automatic shows effective monitor_transform (including runtime turn), all choices cycle and save/remove "
+         "transform=, arrangement swaps 90/270 logical sizes, and settings no longer signals gestures directly");
+}
+
+static void test_tablet_mode(void)
+{
+    char line[256];
+    int category_before = category;
+    category = CAT_INPUT;
+
+    /* 1. Uncapable machine: Tablet mode row says this machine has no tablet mode and is readonly. */
+    file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");
+    refresh_tablet_state();
+    assert(!tablet_capable && !tablet_on && setting_readonly(SR_TABLET_MODE));
+    item_text(SR_TABLET_MODE, line, sizeof line);
+    assert(strstr(line, "Tablet mode") && strstr(line, "This machine has no tablet mode"));
+
+    /* 2. Capable machine: reads state and sends "tablet on|off" to process 1. */
+    file_text("tablet-state", "capable=\"1\"\ntablet=\"0\"\n");
+    refresh_tablet_state();
+    assert(tablet_capable && !tablet_on && !setting_readonly(SR_TABLET_MODE));
+    item_text(SR_TABLET_MODE, line, sizeof line);
+    assert(strstr(line, "Tablet mode") && strstr(line, "[OFF]"));
+    fake_control_fd = 99;
+    control_log[0] = '\0';
+    selected = SR_TABLET_MODE;
+    fixture_commit(+1);
+    assert(tablet_on == 1 && !strcmp(control_log, "tablet on;"));
+    item_text(SR_TABLET_MODE, line, sizeof line);
+    assert(strstr(line, "[ON ]"));
+    fixture_commit(-1);
+    assert(tablet_on == 0 && !strcmp(control_log, "tablet on;tablet off;"));
+    fake_control_fd = -1;
+
+    /* 3. Automatic rotation cycles off / tablet / on, writes rc.conf, and SIGHUPs process 1. */
+    on_rc("auto_rotate", "tablet", NULL);
+    assert(auto_rotate_mode == TABLET_POLICY_TABLET);
+    item_text(SR_AUTO_ROTATE, line, sizeof line);
+    assert(strstr(line, "Automatic rotation") && strstr(line, "< In tablet mode >"));
+    rc_log[0] = '\0';
+    int hups_before = hups;
+    selected = SR_AUTO_ROTATE;
+    fixture_commit(+1);
+    assert(auto_rotate_mode == TABLET_POLICY_ON && !strcmp(rc_log, "auto_rotate=on;") && hups == hups_before + 1);
+    item_text(SR_AUTO_ROTATE, line, sizeof line);
+    assert(strstr(line, "< Always >"));
+    fixture_commit(+1);
+    assert(auto_rotate_mode == TABLET_POLICY_OFF && strstr(rc_log, "auto_rotate=off;") && hups == hups_before + 2);
+    item_text(SR_AUTO_ROTATE, line, sizeof line);
+    assert(strstr(line, "< Off >"));
+    fixture_commit(+1);
+    assert(auto_rotate_mode == TABLET_POLICY_TABLET && hups == hups_before + 3);
+
+    /* 4. Built-in keyboard and touchpad: readonly notice when internal_input is unset, cycles when set. */
+    on_rc("internal_input", "", NULL);
+    assert(setting_readonly(SR_TABLET_INPUT));
+    item_text(SR_TABLET_INPUT, line, sizeof line);
+    assert(strstr(line, "Built-in keyboard and touchpad") && strstr(line, "No built-in devices are declared"));
+    on_rc("internal_input", "usb:258a:000c", NULL);
+    assert(!setting_readonly(SR_TABLET_INPUT));
+    on_rc("tablet_disable_input", "tablet", NULL);
+    item_text(SR_TABLET_INPUT, line, sizeof line);
+    assert(strstr(line, "< Off in tablet mode >"));
+    rc_log[0] = '\0';
+    hups_before = hups;
+    selected = SR_TABLET_INPUT;
+    fixture_commit(+1);
+    assert(tablet_disable_input_mode == TABLET_POLICY_ON && !strcmp(rc_log, "tablet_disable_input=on;") && hups == hups_before + 1);
+    item_text(SR_TABLET_INPUT, line, sizeof line);
+    assert(strstr(line, "< Always off >"));
+    fixture_commit(+1);
+    assert(tablet_disable_input_mode == TABLET_POLICY_OFF && strstr(rc_log, "tablet_disable_input=off;") && hups == hups_before + 2);
+    item_text(SR_TABLET_INPUT, line, sizeof line);
+    assert(strstr(line, "< Stay on >"));
+    on_rc("internal_input", "", NULL);
+
+    /* 5. Ignore the lid in tablet mode: toggles tablet_ignore_lid and SIGHUPs process 1. */
+    on_rc("tablet_ignore_lid", "0", NULL);
+    assert(tablet_ignore_lid == 0);
+    item_text(SR_TABLET_LID, line, sizeof line);
+    assert(strstr(line, "Ignore the lid in tablet mode") && strstr(line, "[OFF]"));
+    rc_log[0] = '\0';
+    hups_before = hups;
+    selected = SR_TABLET_LID;
+    fixture_commit(+1);
+    assert(tablet_ignore_lid == 1 && !strcmp(rc_log, "tablet_ignore_lid=1;") && hups == hups_before + 1);
+    fixture_commit(-1);
+    assert(tablet_ignore_lid == 0 && strstr(rc_log, "tablet_ignore_lid=0;") && hups == hups_before + 2);
+
+    /* 6. key_tablet shortcut row in Shortcuts section and labwc TABLET-KEY rendering. */
+    assert(setting_category(SR_TABLET_KEY) == CAT_APPEARANCE && setting_spec(SR_TABLET_KEY)->section == SS_KEYS);
+    static const char tablet_bind[] =
+        "    <keybind key=\"TABLET-KEY\"><action name=\"Execute\" command=\"/usr/local/lib/locachy/labwc-control --action tablet\" /></keybind>\n";
+    char tablet_xml[512];
+    on_rc("key_tablet", "", NULL);
+    labwc_written(tablet_bind, tablet_xml, sizeof tablet_xml);
+    assert(!tablet_xml[0]);
+    on_rc("key_tablet", "Super+T", NULL);
+    assert(!strcmp(tablet_key, "Super+T") && key_taken("key_lock", "Super+T") && !key_taken("key_tablet", "Super+T"));
+    labwc_written(tablet_bind, tablet_xml, sizeof tablet_xml);
+    assert(strstr(tablet_xml, "key=\"W-t\"") && !strstr(tablet_xml, "TABLET-KEY"));
+    item_text(SR_TABLET_KEY, line, sizeof line);
+    assert(strstr(line, "Tablet mode key") && strstr(line, "Super+T"));
+    on_rc("key_tablet", "", NULL);
+
+    /* 7. On-screen keyboard (osk) and placement (osk_dock): defaults, cycling, rc.conf write, SIGHUP to locachy-bar. */
+    assert(setting_category(SR_OSK) == CAT_INPUT && setting_spec(SR_OSK)->section == SS_TABLET);
+    assert(setting_category(SR_OSK_DOCK) == CAT_INPUT && setting_spec(SR_OSK_DOCK)->section == SS_TABLET);
+    assert(osk_mode == OSK_POLICY_TABLET && osk_dock == 1);
+    item_text(SR_OSK, line, sizeof line);
+    assert(strstr(line, "On-screen keyboard") && strstr(line, "< Auto in tablet mode >"));
+    rc_log[0] = '\0';
+    int bar_before = bar_hups;
+    selected = SR_OSK;
+    fixture_commit(+1);
+    assert(osk_mode == OSK_POLICY_ON && !strcmp(rc_log, "osk=on;") && bar_hups == bar_before + 1);
+    item_text(SR_OSK, line, sizeof line);
+    assert(strstr(line, "< Always auto >"));
+    fixture_commit(+1);
+    assert(osk_mode == OSK_POLICY_OFF && strstr(rc_log, "osk=off;") && bar_hups == bar_before + 2);
+    item_text(SR_OSK, line, sizeof line);
+    assert(strstr(line, "< Off >"));
+    fixture_commit(+1);
+    assert(osk_mode == OSK_POLICY_MANUAL && strstr(rc_log, "osk=manual;") && bar_hups == bar_before + 3);
+    item_text(SR_OSK, line, sizeof line);
+    assert(strstr(line, "< Manual only >"));
+    fixture_commit(+1);
+    assert(osk_mode == OSK_POLICY_TABLET && strstr(rc_log, "osk=tablet;") && bar_hups == bar_before + 4);
+    on_rc("osk", "bogus", NULL);
+    assert(osk_mode == OSK_POLICY_TABLET);
+
+    item_text(SR_OSK_DOCK, line, sizeof line);
+    assert(strstr(line, "On-screen keyboard placement") && strstr(line, "< Dock (resize windows) >"));
+    rc_log[0] = '\0';
+    bar_before = bar_hups;
+    selected = SR_OSK_DOCK;
+    fixture_commit(+1);
+    assert(osk_dock == 0 && !strcmp(rc_log, "osk_dock=0;") && bar_hups == bar_before + 1);
+    item_text(SR_OSK_DOCK, line, sizeof line);
+    assert(strstr(line, "< Float over windows >"));
+    fixture_commit(+1);
+    assert(osk_dock == 1 && strstr(rc_log, "osk_dock=1;") && bar_hups == bar_before + 2);
+    on_rc("osk_dock", "0", NULL);
+    assert(osk_dock == 0);
+    on_rc("osk_dock", NULL, NULL);
+    assert(osk_dock == 1);
+
+    /* Reset tablet state file so later checks see default. */
+    file_text("tablet-state", "capable=\"0\"\ntablet=\"0\"\n");
+    refresh_tablet_state();
+    category = category_before;
+    puts("PASS Tablet Mode settings: capable/uncapable state and control message, auto_rotate, tablet_disable_input (with/without internal_input), tablet_ignore_lid, key_tablet, osk, and osk_dock");
+}
+
 int main(int argc, char **argv)
 {
     int generated = argc == 5 && strcmp(argv[1], "--fixture-dir") == 0 && strcmp(argv[3], "--place") == 0;
@@ -4807,6 +5117,8 @@ int main(int argc, char **argv)
     test_power_profile_zram_search();
     test_colors();
     test_pages();
+    test_display_rotation();
+    test_tablet_mode();
     /* Line editing in prompts: cursor movement, Delete and Ctrl+U; Ctrl+A
      * selects it all (what is typed replaces it), Home is the start. */
     char edited[64] = "abc";

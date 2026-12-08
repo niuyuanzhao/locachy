@@ -28,7 +28,9 @@ static inline void fold_release(struct tab *t)
     t->folding = NULL;
 }
 
-static inline void fold_hidden_rebuild(struct edit_folding *f)
+/* Collapse never leaves the caret/top inside invisible text. Do not call
+ * show_cursor here: a jump-reveal hook would immediately undo the action. */
+static inline void fold_hidden_rebuild(struct edit_folding *f, struct tab *t)
 {
     f->nhidden = 0;
     for (size_t i = 0; i < f->count; i++) {
@@ -42,6 +44,22 @@ static inline void fold_hidden_rebuild(struct edit_folding *f)
             f->hidden[f->nhidden++] = (struct fold_hidden){ first, r->end_line, r->start_line };
         }
     }
+    if (!t) return;
+    size_t *fields[] = { &t->cursor, &t->anchor, &t->top };
+    for (size_t k = 0; k < 3; k++) {
+        size_t line = buffer_line_of(&t->doc->buf, *fields[k]);
+        size_t lo = 0, hi = f->live ? f->nhidden : 0;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (f->hidden[mid].first <= line) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo && line <= f->hidden[lo - 1].last) {
+            *fields[k] = buffer_line_start(&t->doc->buf, f->hidden[lo - 1].header);
+            if (k == 2) t->sub = 0;
+        }
+    }
+    t->goal = -1;
 }
 
 /* const callers are geometry queries; the cache is logically mutable. A
@@ -92,41 +110,23 @@ static inline struct edit_folding *fold_sync(const struct tab *t)
     f->ranges = copy; f->closed = closed; f->hidden = hidden;
     f->count = count; f->nhidden = 0;
     f->source = s; f->epoch = epoch; f->lang = syntax_lang(s); f->live = 1;
-    fold_hidden_rebuild(f);
+    fold_hidden_rebuild(f, NULL);
     return f;
 }
 
-/* Hook beside moved_pos in the existing document moved callback. Position
- * mapping uses old byte endpoints only, never an invalidated backend array.
- * Replacing/removing the header destroys that region's collapsed state. */
-static inline void fold_moved(struct tab *t, size_t at, size_t removed, size_t inserted)
+/* Binary search: by_start=0 finds the hidden span covering line; by_start=1
+ * finds the fold range starting on line. Returns SIZE_MAX when absent. */
+static inline size_t fold_find(const struct edit_folding *f, size_t line, int by_start)
 {
-    struct edit_folding *f = t ? t->folding : NULL;
-    if (!f) return;
-    for (size_t i = 0; i < f->count; i++) {
-        struct syntax_fold *r = &f->ranges[i];
-        if (removed && at <= r->start_byte && at + removed > r->start_byte) f->closed[i] = 0;
-        size_t *points[] = { &r->start_byte, &r->end_byte };
-        for (size_t p = 0; p < 2; p++) {
-            size_t value = *points[p];
-            if (value > at || (value == at && p == 0)) {
-                *points[p] = value < at + removed ? at + inserted : value - removed + inserted;
-            }
-        }
-    }
-    f->live = 0;
-}
-
-static inline const struct fold_hidden *fold_hidden_at(const struct edit_folding *f, size_t line)
-{
-    if (!f || !f->live) return NULL;
-    size_t lo = 0, hi = f->nhidden;
+    if (!f || !f->live) return SIZE_MAX;
+    size_t lo = 0, hi = by_start ? f->count : f->nhidden;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (f->hidden[mid].first <= line) lo = mid + 1;
+        if (by_start ? f->ranges[mid].start_line < line : f->hidden[mid].first <= line) lo = mid + 1;
         else hi = mid;
     }
-    return lo && line <= f->hidden[lo - 1].last ? &f->hidden[lo - 1] : NULL;
+    if (by_start) return lo < f->count && f->ranges[lo].start_line == line ? lo : SIZE_MAX;
+    return lo && line <= f->hidden[lo - 1].last ? lo - 1 : SIZE_MAX;
 }
 
 /* A hidden input maps to its VISIBLE containing header, not its child.
@@ -134,8 +134,8 @@ static inline const struct fold_hidden *fold_hidden_at(const struct edit_folding
 static inline size_t fold_line(const struct tab *t, size_t line)
 {
     struct edit_folding *f = fold_sync(t);
-    const struct fold_hidden *h = fold_hidden_at(f, line);
-    return h ? h->header : line;
+    size_t i = fold_find(f, line, 0);
+    return i != SIZE_MAX ? f->hidden[i].header : line;
 }
 
 static inline size_t fold_next(const struct tab *t, size_t line)
@@ -143,14 +143,13 @@ static inline size_t fold_next(const struct tab *t, size_t line)
     size_t total = t->doc->buf.lines;
     if (line >= total) return total;
     struct edit_folding *f = fold_sync(t);
-    const struct fold_hidden *h = fold_hidden_at(f, line + 1);
-    return h ? (h->last + 1 < total ? h->last + 1 : total) : line + 1;
+    size_t i = fold_find(f, line + 1, 0);
+    return i != SIZE_MAX ? (f->hidden[i].last + 1 < total ? f->hidden[i].last + 1 : total) : line + 1;
 }
 
 static inline size_t fold_prev(const struct tab *t, size_t line)
 {
-    if (!line) return 0;
-    return fold_line(t, line - 1);
+    return line ? fold_line(t, line - 1) : 0;
 }
 
 /* Bidirectional DOCUMENT line <-> visible logical-line index, used by
@@ -172,23 +171,10 @@ static inline size_t fold_document_line(const struct tab *t, size_t index)
     struct edit_folding *f = fold_sync(t);
     size_t line = index;
     if (f && f->live) {
-        for (size_t i = 0; i < f->nhidden; i++) {
-            if (line < f->hidden[i].first) break;
+        for (size_t i = 0; i < f->nhidden && line >= f->hidden[i].first; i++)
             line += f->hidden[i].last - f->hidden[i].first + 1;
-        }
     }
     return line < t->doc->buf.lines ? line : t->doc->buf.lines - 1;
-}
-
-static inline size_t fold_start_index(const struct edit_folding *f, size_t line)
-{
-    size_t lo = 0, hi = f && f->live ? f->count : 0;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (f->ranges[mid].start_line < line) lo = mid + 1;
-        else hi = mid;
-    }
-    return f && f->live && lo < f->count && f->ranges[lo].start_line == line ? lo : SIZE_MAX;
 }
 
 /* '+' collapsed, '-' expanded, 0 no region. Wrapped continuation rows must
@@ -196,72 +182,51 @@ static inline size_t fold_start_index(const struct edit_folding *f, size_t line)
 static inline int fold_marker(const struct tab *t, size_t line)
 {
     struct edit_folding *f = fold_sync(t);
-    size_t i = fold_start_index(f, line);
+    size_t i = fold_find(f, line, 1);
     return i == SIZE_MAX ? 0 : f->closed[i] ? '+' : '-';
 }
 
-/* Collapse never leaves the caret/top inside invisible text. Do not call
- * show_cursor here: a jump-reveal hook would immediately undo the action. */
-static inline void fold_adjust(struct tab *t)
+static inline int fold_apply(struct tab *t, size_t index, int collapse, int recursive, int all)
 {
-    size_t line = buffer_line_of(&t->doc->buf, t->cursor), visible = fold_line(t, line);
-    if (line != visible) t->cursor = buffer_line_start(&t->doc->buf, visible);
-    line = buffer_line_of(&t->doc->buf, t->anchor);
-    visible = fold_line(t, line);
-    if (line != visible) t->anchor = buffer_line_start(&t->doc->buf, visible);
-    line = buffer_line_of(&t->doc->buf, t->top);
-    visible = fold_line(t, line);
-    if (line != visible) {
-        t->top = buffer_line_start(&t->doc->buf, visible);
-        t->sub = 0;
+    struct edit_folding *f = fold_sync(t);
+    if (!f || !f->live) return 0;
+    int changed = 0;
+    if (all) {
+        for (size_t i = 0; i < f->count; i++) {
+            if (recursive || f->ranges[i].parent == SIZE_MAX) {
+                changed |= f->closed[i] != !!collapse;
+                f->closed[i] = !!collapse;
+            }
+        }
+    } else {
+        if (index >= f->count) return 0;
+        if (collapse < 0) collapse = !f->closed[index];
+        changed = f->closed[index] != !!collapse;
+        f->closed[index] = !!collapse;
+        for (size_t i = index + 1; recursive && i < f->count && f->ranges[i].depth > f->ranges[index].depth; i++) {
+            changed |= f->closed[i] != !!collapse;
+            f->closed[i] = !!collapse;
+        }
     }
-    t->goal = -1;
-}
-
-static inline int fold_set_index(struct tab *t, struct edit_folding *f, size_t index, int collapse, int recursive)
-{
-    if (!f || !f->live || index >= f->count) return 0;
-    int changed = f->closed[index] != !!collapse;
-    f->closed[index] = !!collapse;
-    for (size_t i = index + 1; recursive && i < f->count && f->ranges[i].depth > f->ranges[index].depth; i++) {
-        changed |= f->closed[i] != !!collapse;
-        f->closed[i] = !!collapse;
-    }
-    fold_hidden_rebuild(f);
-    fold_adjust(t);
+    fold_hidden_rebuild(f, t);
     return changed;
 }
 
 static inline int fold_toggle(struct tab *t, size_t line, int recursive)
 {
-    struct edit_folding *f = fold_sync(t);
-    size_t i = fold_start_index(f, line);
-    return i == SIZE_MAX ? 0 : fold_set_index(t, f, i, !f->closed[i], recursive);
+    return fold_apply(t, fold_find(fold_sync(t), line, 1), -1, recursive, 0);
 }
 
 static inline int fold_current(struct tab *t, int collapse, int recursive)
 {
     struct edit_folding *f = fold_sync(t);
-    if (!f || !f->live) return 0;
-    size_t line = buffer_line_of(&t->doc->buf, t->cursor);
-    size_t i = syntax_fold_at(f->ranges, f->count, line);
-    return i == SIZE_MAX ? 0 : fold_set_index(t, f, i, collapse, recursive);
+    size_t i = f && f->live ? syntax_fold_at(f->ranges, f->count, buffer_line_of(&t->doc->buf, t->cursor)) : SIZE_MAX;
+    return fold_apply(t, i, collapse, recursive, 0);
 }
 
 static inline int fold_top_level(struct tab *t, int collapse, int recursive)
 {
-    struct edit_folding *f = fold_sync(t);
-    if (!f || !f->live) return 0;
-    int changed = 0;
-    for (size_t i = 0; i < f->count; i++) {
-        if (recursive || f->ranges[i].parent == SIZE_MAX) {
-            changed |= f->closed[i] != !!collapse;
-            f->closed[i] = !!collapse;
-        }
-    }
-    fold_hidden_rebuild(f);
-    fold_adjust(t);
-    return changed;
+    return fold_apply(t, 0, collapse, recursive, 1);
 }
 
 /* Search/goto/direct cursor positioning reveals exactly the ancestors
@@ -277,6 +242,6 @@ static inline int fold_reveal(struct tab *t, size_t line)
             changed = 1;
         }
     }
-    if (changed) fold_hidden_rebuild(f);
+    if (changed) fold_hidden_rebuild(f, NULL);
     return changed;
 }

@@ -66,3 +66,35 @@ size_t monitor_layout(struct monitor_rect *r, size_t n)
     }
     return anchor;
 }
+
+void monitor_logical_size(int mode_w, int mode_h, double scale, int transform, int *w, int *h)
+{
+    if (!(scale > 0)) scale = 1;
+    int turned = transform & 1;
+    *w = (int)((turned ? mode_h : mode_w) / scale);
+    *h = (int)((turned ? mode_w : mode_h) / scale);
+}
+
+void monitor_transform_point(int transform, double *x, double *y)
+{
+    double dx = *x, dy = *y;
+    switch (transform & 3) {
+    case 1: dx = 1.0 - *y; dy = *x; break;       /* WL_OUTPUT_TRANSFORM_90 */
+    case 2: dx = 1.0 - *x; dy = 1.0 - *y; break; /* 180 */
+    case 3: dx = *y; dy = 1.0 - *x; break;       /* 270 */
+    default: break;
+    }
+    *x = dx;
+    *y = dy;
+}
+
+void monitor_transform_pixel(int transform, int invert, int w, int h, int *x, int *y)
+{
+    int t = invert ? (4 - transform) & 3 : transform & 3, px = *x, py = *y;
+    switch (t) {
+    case 1: *x = h - 1 - py; *y = px; break;          /* 90 */
+    case 2: *x = w - 1 - px; *y = h - 1 - py; break;  /* 180 */
+    case 3: *x = py; *y = w - 1 - px; break;          /* 270 */
+    default: break;
+    }
+}

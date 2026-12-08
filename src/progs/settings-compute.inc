@@ -525,14 +525,6 @@ static int compute_same_set(const char *csv, const char *items, size_t stride, i
 /* ID-addressed spec list (host mounts, devices, VM virtiofs shares) for ui_form_run. */
 struct compute_specs { char item[MAX_ENV_MOUNTS][160]; int n, id_base, colon; const char *flag, *fmt, *add, *ask, *bad; };
 
-static int compute_specs_append(struct ui_field *out, int max, int n, const struct compute_specs *s,
-                                int (*fmt_fn)(int, char *, size_t, void *))
-{
-    for (int i = 0; i <= s->n && n < max; i++)
-        out[n++] = (struct ui_field){ .id = s->id_base + (i == s->n ? MAX_ENV_MOUNTS : i), .kind = UI_FIELD_ACTION, .format = fmt_fn };
-    return n;
-}
-
 static int compute_specs_format(const struct compute_specs *lists, int nlists, int id, char *buf, size_t size)
 {
     for (int k = 0; k < nlists; k++) {
@@ -607,13 +599,6 @@ static int compute_vol_choices(const char *csv, struct compute_vol_choice *out, 
     return n;
 }
 
-static unsigned long long compute_host_mem_bytes(void)
-{
-    if (compute_snap.loaded && compute_snap.host_mem_bytes > 0) return compute_snap.host_mem_bytes;
-    long p = sysconf(_SC_PHYS_PAGES), sz = sysconf(_SC_PAGESIZE);
-    return (p > 0 && sz > 0) ? (unsigned long long)p * (unsigned long long)sz : 0;
-}
-
 static int compute_build_int_presets(const int *cands, size_t ncands, int cap, int min_val, int add_cap, int *out, int max)
 {
     int n = 0;
@@ -623,6 +608,13 @@ static int compute_build_int_presets(const int *cands, size_t ncands, int cap, i
     if (!n) out[n++] = min_val;
     else if (add_cap && out[n - 1] < cap && n < max) out[n++] = cap;
     return n;
+}
+
+static unsigned long long compute_host_mem_bytes(void)
+{
+    if (compute_snap.loaded && compute_snap.host_mem_bytes > 0) return compute_snap.host_mem_bytes;
+    long p = sysconf(_SC_PHYS_PAGES), sz = sysconf(_SC_PAGESIZE);
+    return (p > 0 && sz > 0) ? (unsigned long long)p * (unsigned long long)sz : 0;
 }
 
 static int compute_build_mem_presets(char out[][16], int max)
@@ -637,16 +629,11 @@ static int compute_build_mem_presets(char out[][16], int max)
     return nv + 1;
 }
 
-static int compute_host_cpus(void)
-{
-    long onln = sysconf(_SC_NPROCESSORS_ONLN);
-    return compute_snap.loaded && compute_snap.host_cpus > 0 ? compute_snap.host_cpus : (onln > 0 && onln <= 4096 ? (int)onln : 1);
-}
-
 static int compute_build_vm_cpu_presets(int *out, int max)
 {
     static const int cands[] = { 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
-    int hc = compute_host_cpus();
+    long onln = sysconf(_SC_NPROCESSORS_ONLN);
+    int hc = compute_snap.loaded && compute_snap.host_cpus > 0 ? compute_snap.host_cpus : (onln > 0 && onln <= 4096 ? (int)onln : 1);
     return compute_build_int_presets(cands, sizeof cands / sizeof *cands, hc > 256 ? 256 : hc, 1, 1, out, max);
 }
 
@@ -877,7 +864,9 @@ static int compute_form_build_common(struct ui_field *out, int max, int *ids,
     }
     for (int i = 0; i < nvols && n < max - 1; i++)
         out[n++] = (struct ui_field){ .id = vol_base + i, .kind = UI_FIELD_ACTION, .format = format };
-    for (int i = 0; i < nspecs; i++) n = compute_specs_append(out, max - 1, n, &specs[i], format);
+    for (int k = 0; k < nspecs; k++)
+        for (int i = 0; i <= specs[k].n && n < max - 1; i++)
+            out[n++] = (struct ui_field){ .id = specs[k].id_base + (i == specs[k].n ? MAX_ENV_MOUNTS : i), .kind = UI_FIELD_ACTION, .format = format };
     if (n < max) out[n++] = (struct ui_field){ .id = submit, .kind = UI_FIELD_SUBMIT, .label = label };
     for (int i = 0; i < n; i++) ids[i] = out[i].id;
     return n;
@@ -1058,7 +1047,8 @@ static int compute_vm_create_form(void)
     ctx.nvm_mem = compute_build_vm_mem_presets(ctx.mem_presets, MAX_DYN_PRESETS);
     ctx.nvm_cpu = compute_build_vm_cpu_presets(ctx.cpu_presets, MAX_DYN_PRESETS);
     ctx.host_mb = compute_host_mem_bytes() / (1024ULL * 1024ULL);
-    ctx.host_cpus = compute_host_cpus();
+    long onln = sysconf(_SC_NPROCESSORS_ONLN);
+    ctx.host_cpus = compute_snap.loaded && compute_snap.host_cpus > 0 ? compute_snap.host_cpus : (onln > 0 && onln <= 4096 ? (int)onln : 1);
     base_copy_z(ctx.name, sizeof ctx.name, "vm1");
     if (ctx.nvm_mem > 0 && ctx.mem_mb > ctx.mem_presets[ctx.nvm_mem - 1]) ctx.mem_mb = ctx.mem_presets[ctx.nvm_mem - 1];
     if (ctx.nvm_cpu > 0 && ctx.cpus > ctx.cpu_presets[ctx.nvm_cpu - 1]) ctx.cpus = ctx.cpu_presets[ctx.nvm_cpu - 1];

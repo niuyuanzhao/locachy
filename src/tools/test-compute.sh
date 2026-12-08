@@ -3532,7 +3532,10 @@ struct passwd *settings_getpwuid(uid_t uid);
 #define kill settings_kill
 #define getpwuid settings_getpwuid
 #define main settings_main
+static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
+#define base_signal_programs settings_signal_programs
 #include "settings.c"
+#undef base_signal_programs
 #undef main
 #undef getpwuid
 #undef kill

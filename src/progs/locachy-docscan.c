@@ -21,10 +21,8 @@
 #include <archive.h>
 #include <archive_entry.h>
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -142,12 +140,9 @@ static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
         o->full = 1;
         return 0;
     }
-    if (o->len + n > sizeof o->buf) {
-        if (out_flush(o) < 0) return -1;
-    }
+    if (o->len + n > sizeof o->buf && out_flush(o) < 0) return -1;
     if (n > sizeof o->buf) {
-        size_t off = 0;
-        while (off < n) {
+        for (size_t off = 0; off < n;) {
             size_t chunk = n - off;
             if (chunk > sizeof o->buf) chunk = sizeof o->buf;
             memcpy(o->buf, p + off, chunk);
@@ -164,11 +159,6 @@ static int out_put_bytes(struct outbuf *o, const unsigned char *p, size_t n)
     return 0;
 }
 
-static int out_put_byte(struct outbuf *o, unsigned char c)
-{
-    return out_put_bytes(o, &c, 1);
-}
-
 /* ---- UTF-8 validation and sanitizing ---- */
 
 /* Validate one strict UTF-8 sequence starting at s[0..n-1]. Returns its byte
@@ -183,11 +173,12 @@ static size_t utf8_valid_seq(const unsigned char *s, size_t n)
     return (size_t)(p - s);
 }
 
-/* Emit s[0..n-1] as valid UTF-8, replacing any invalid byte or NUL with U+FFFD. */
-static int out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size_t n)
+/* Emit s[0..n-1] as valid UTF-8, replacing any invalid byte or NUL with U+FFFD.
+ * When strip_bom is non-zero, skip a leading UTF-8 BOM. */
+static int out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size_t n, int strip_bom)
 {
     static const unsigned char fffd[3] = { 0xEF, 0xBF, 0xBD };
-    size_t i = 0;
+    size_t i = (strip_bom && n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF) ? 3 : 0;
     while (i < n && !o->full && !o->pipe_closed) {
         if (s[i] == 0) {
             if (out_put_bytes(o, fffd, sizeof fffd) < 0) return -1;
@@ -209,8 +200,7 @@ static int out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size
             if (run <= MAX_OUTPUT_BYTES - o->total) {
                 if (out_put_bytes(o, s + start, run) < 0) return -1;
             } else {
-                size_t p = start;
-                while (p < i && !o->full && !o->pipe_closed) {
+                for (size_t p = start; p < i && !o->full && !o->pipe_closed;) {
                     size_t clen = utf8_valid_seq(s + p, i - p);
                     if (clen == 0) break;
                     if (out_put_bytes(o, s + p, clen) < 0) return -1;
@@ -225,95 +215,6 @@ static int out_put_utf8_sanitized(struct outbuf *o, const unsigned char *s, size
     return o->pipe_closed ? -1 : 0;
 }
 
-/* ---- Sandbox & privilege drop ---- */
-
-static void close_extra_fds(void)
-{
-    if (close_range(3u, ~0u, 0u) == 0) return;
-    DIR *d = opendir("/proc/self/fd");
-    if (d) {
-        int dfd = dirfd(d);
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-            char *end = NULL;
-            errno = 0;
-            long fd = strtol(de->d_name, &end, 10);
-            if (errno == 0 && end && *end == '\0' && fd >= 3 && fd <= INT_MAX && fd != dfd) {
-                (void)close((int)fd);
-            }
-        }
-        closedir(d);
-        return;
-    }
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
-    for (int fd = 3; fd < (int)max_fd; fd++) (void)close(fd);
-}
-
-static void apply_rlimit(int resource, rlim_t value, const char *name)
-{
-    struct rlimit rl;
-    if (getrlimit(resource, &rl) == 0) {
-        /* Only lower or match an existing stricter hard limit. */
-        rlim_t target = value;
-        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) {
-            target = rl.rlim_max;
-        }
-        rl.rlim_cur = target;
-        rl.rlim_max = target;
-    } else {
-        rl.rlim_cur = value;
-        rl.rlim_max = value;
-    }
-    if (setrlimit(resource, &rl) != 0) {
-        die(EXIT_SANDBOX, "setrlimit(%s): %s", name, strerror(errno));
-    }
-}
-
-/* Drop privileges (if root) and enter sandbox BEFORE opening the target file.
- * Returns 1 if an expected owner was recorded from root pre-stat, 0 otherwise. */
-static int drop_and_sandbox(const char *path, uid_t *expect_uid, gid_t *expect_gid)
-{
-    int dropped = 0;
-    uid_t euid = geteuid();
-    uid_t ruid = getuid();
-
-    if (ruid == 0 || euid == 0) {
-        struct stat lst;
-        if (lstat(path, &lst) != 0) {
-            die(EXIT_ERR, "lstat: %s", strerror(errno));
-        }
-        if (!S_ISREG(lst.st_mode)) {
-            die(EXIT_NOT_REGULAR, "not a regular file");
-        }
-        if (lst.st_size < 0 || (uint64_t)lst.st_size > MAX_INPUT_BYTES) {
-            die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
-        }
-        *expect_uid = lst.st_uid;
-        *expect_gid = lst.st_gid;
-
-        /* Never parse untrusted document bytes as UID/GID 0: if the target file
-         * is owned by root, drop to nobody (65534:65534) so only world-readable
-         * files can be opened and parsers always run unprivileged. */
-        uid_t run_uid = lst.st_uid == 0 ? (uid_t)65534 : lst.st_uid;
-        gid_t run_gid = lst.st_gid == 0 ? (gid_t)65534 : lst.st_gid;
-        const struct base_child_sandbox sandbox = { .uid = run_uid, .gid = run_gid,
-            .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
-        if (base_child_apply_sandbox(&sandbox, 0) < 0) {
-            die(EXIT_SANDBOX, "drop privileges (%u:%u): %s",
-                (unsigned)run_uid, (unsigned)run_gid, strerror(errno));
-        }
-        dropped = 1;
-    } else if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        die(EXIT_SANDBOX, "PR_SET_NO_NEW_PRIVS: %s", strerror(errno));
-    }
-    apply_rlimit(RLIMIT_AS, (rlim_t)RLIMIT_AS_BYTES, "RLIMIT_AS");
-    apply_rlimit(RLIMIT_CPU, (rlim_t)RLIMIT_CPU_SECS, "RLIMIT_CPU");
-    close_extra_fds();
-    return dropped;
-}
-
 /* ---- File classification ---- */
 
 static const char *file_extension(const char *path)
@@ -321,107 +222,7 @@ static const char *file_extension(const char *path)
     const char *slash = strrchr(path, '/');
     const char *base = slash ? slash + 1 : path;
     const char *dot = strrchr(base, '.');
-    if (!dot || dot == base) return "";
-    return dot + 1;
-}
-
-static int is_text_extension(const char *ext)
-{
-    static const char *const exts[] = {
-        "txt", "md", "markdown", "c", "h", "cc", "cpp", "hpp",
-        "py", "sh", "conf", "ini", "toml", "yaml", "yml", "json",
-        "csv", "tsv", "xml", "html", "htm", "tex", "log", "rs",
-        "go", "js", "ts", "java", "kt", "php", "rb", "pl", "lua",
-        "sql", "rst", "org", "srt", "vtt",
-        NULL
-    };
-    if (!ext || !*ext) return 0;
-    for (size_t i = 0; exts[i]; i++) {
-        if (strcasecmp(ext, exts[i]) == 0) return 1;
-    }
-    return 0;
-}
-
-/* Sniff up to SNIFF_BYTES: no NUL bytes and predominantly valid UTF-8 and
- * printable/whitespace bytes (tolerates a truncated UTF-8 sequence at the
- * sniff window edge and a tiny fraction of stray non-UTF-8 bytes). */
-static int sniff_looks_like_text(const unsigned char *buf, size_t n)
-{
-    if (n == 0) return 1;
-    size_t limit = n < SNIFF_BYTES ? n : SNIFF_BYTES;
-    if (memchr(buf, 0, limit) != NULL) return 0;
-
-    size_t i = 0;
-    size_t bad_utf8 = 0;
-    size_t ctrl_bytes = 0;
-    size_t total_units = 0;
-
-    /* Skip UTF-8 BOM if present. */
-    if (limit >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) {
-        i = 3;
-    }
-
-    while (i < limit) {
-        unsigned c = buf[i];
-        if (c < 0x80u) {
-            if (c < 0x20u && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v' && c != 0x1Bu) {
-                ctrl_bytes++;
-            } else if (c == 0x7Fu) {
-                ctrl_bytes++;
-            }
-            total_units++;
-            i++;
-            continue;
-        }
-        size_t len = utf8_valid_seq(buf + i, limit - i);
-        if (len > 0) {
-            total_units++;
-            i += len;
-            continue;
-        }
-        /* Allow a truncated valid multi-byte sequence right at the sniff boundary. */
-        if (limit < n && limit - i < 4) {
-            size_t full_len = utf8_valid_seq(buf + i, n - i);
-            if (full_len > 0) {
-                total_units++;
-                break;
-            }
-        }
-        bad_utf8++;
-        total_units++;
-        i++;
-    }
-
-    if (total_units == 0) return 1;
-    /* Reject binary payloads with excessive control characters or invalid UTF-8. */
-    if (ctrl_bytes * 20u > total_units) return 0;  /* > 5% control chars */
-    if (bad_utf8 * 20u > total_units) return 0;    /* > 5% invalid UTF-8 */
-    return 1;
-}
-
-static int has_pdf_header(const unsigned char *buf, size_t n)
-{
-    return n >= 5 && memcmp(buf, "%PDF-", 5) == 0;
-}
-
-static int has_zip_magic(const unsigned char *buf, size_t n)
-{
-    if (n < 4) return 0;
-    return buf[0] == 'P' && buf[1] == 'K' &&
-           ((buf[2] == 0x03 && buf[3] == 0x04) ||
-            (buf[2] == 0x05 && buf[3] == 0x06) ||
-            (buf[2] == 0x07 && buf[3] == 0x08));
-}
-
-/* ---- Plain text extraction ---- */
-
-static int extract_plain_text(const unsigned char *buf, size_t n, struct outbuf *o)
-{
-    size_t start = 0;
-    if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) {
-        start = 3;
-    }
-    return out_put_utf8_sanitized(o, buf + start, n - start);
+    return (!dot || dot == base) ? "" : dot + 1;
 }
 
 /* ---- XML / HTML tag stripper + entity decoder + whitespace collapser ---- */
@@ -459,19 +260,6 @@ struct xml_stripper {
     size_t ent_len;
 };
 
-static void xml_stripper_init(struct xml_stripper *x, struct outbuf *o, int html_mode)
-{
-    memset(x, 0, sizeof *x);
-    x->out = o;
-    x->html_mode = html_mode;
-}
-
-static void xml_stripper_reset_doc(struct xml_stripper *x)
-{
-    *x = (struct xml_stripper){ .out = x->out, .html_mode = x->html_mode,
-        .emitted_any = x->emitted_any, .need_space = x->emitted_any != 0 };
-}
-
 static int xml_emit_utf8_bytes(struct xml_stripper *x, const unsigned char *p, size_t n)
 {
     if (x->out->full || x->out->pipe_closed) return x->out->pipe_closed ? -1 : 0;
@@ -481,7 +269,8 @@ static int xml_emit_utf8_bytes(struct xml_stripper *x, const unsigned char *p, s
         return 0;
     }
     if (x->need_space) {
-        if (out_put_byte(x->out, ' ') < 0) return -1;
+        static const unsigned char sp = ' ';
+        if (out_put_bytes(x->out, &sp, 1) < 0) return -1;
         x->need_space = 0;
         if (x->out->full) return 0;
     }
@@ -497,95 +286,13 @@ static int xml_emit_rune(struct xml_stripper *x, uint32_t cp)
     return xml_emit_utf8_bytes(x, (const unsigned char *)u, (size_t)n);
 }
 
-static int xml_decode_entity(const char *s, size_t len, uint32_t *cp)
-{
-    if (len == 0) return 0;
-    if (s[0] == '#') {
-        size_t i = 1;
-        unsigned base = 10u;
-        if (i < len && (s[i] == 'x' || s[i] == 'X')) {
-            base = 16u;
-            i++;
-        }
-        if (i >= len) return 0;
-        uint64_t v = 0;
-        for (; i < len; i++) {
-            unsigned char c = (unsigned char)s[i];
-            unsigned d;
-            if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
-            else if (base == 16u && c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
-            else if (base == 16u && c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
-            else return 0;
-            v = v * base + d;
-            if (v > 0x10FFFFu) return 0;
-        }
-        *cp = (v == 0 || (v >= 0xD800u && v <= 0xDFFFu)) ? 0xFFFDu : (uint32_t)v;
-        return 1;
-    }
-    static const struct { const char *name; size_t len; uint32_t cp; } named[] = {
-        { "amp", 3, '&' }, { "lt", 2, '<' }, { "gt", 2, '>' },
-        { "quot", 4, '"' }, { "apos", 4, '\'' }, { "nbsp", 4, ' ' },
-    };
-    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
-        if (len == named[i].len && memcmp(s, named[i].name, len) == 0) {
-            *cp = named[i].cp;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Decide whether a tag boundary should separate adjacent words (block/break
- * tags, paragraph/table/list elements in DOCX/ODT/XHTML). Inline spans such as
- * <w:r>, <w:t>, <text:span>, <b>, <i>, <em>, <span> should NOT inject spaces
- * mid-word. Note: ODT uses <text:s/> for an explicit space. */
-static int is_separating_tag(const char *tag)
-{
-    const char *colon = strchr(tag, ':');
-    const char *local = colon ? colon + 1 : tag;
-    static const char *const sep[] = {
-        "p", "br", "cr", "tab", "tr", "tc", "td", "th",
-        "div", "li", "h", "h1", "h2", "h3", "h4", "h5", "h6",
-        "blockquote", "pre", "section", "article", "header", "footer",
-        "nav", "aside", "dt", "dd", "caption", "title", "hr",
-        "line-break", "table-row", "table-cell", "list-item",
-        NULL
-    };
-    if (strcasecmp(tag, "text:s") == 0) return 1;
-    for (size_t i = 0; sep[i]; i++) {
-        if (strcasecmp(local, sep[i]) == 0) return 1;
-    }
-    return 0;
-}
-
-static void xml_finish_tag(struct xml_stripper *x)
-{
-    x->tag_name[x->tag_len] = '\0';
-    if (x->html_mode) {
-        const char *colon = strchr(x->tag_name, ':');
-        const char *local = colon ? colon + 1 : x->tag_name;
-        if (!x->tag_closing && !x->tag_self_closing) {
-            if (x->skip_tag == 0 && strcasecmp(local, "script") == 0) x->skip_tag = 1;
-            else if (x->skip_tag == 0 && strcasecmp(local, "style") == 0) x->skip_tag = 2;
-        } else if (x->tag_closing) {
-            if (x->skip_tag == 1 && strcasecmp(local, "script") == 0) x->skip_tag = 0;
-            else if (x->skip_tag == 2 && strcasecmp(local, "style") == 0) x->skip_tag = 0;
-        }
-    }
-    if (x->skip_tag == 0 && x->emitted_any && is_separating_tag(x->tag_name)) {
-        x->need_space = 1;
-    }
-}
-
 static int xml_flush_raw_entity(struct xml_stripper *x)
 {
-    if (x->skip_tag) {
-        x->ent_len = 0;
-        return 0;
-    }
-    if (xml_emit_rune(x, '&') < 0) return -1;
-    for (size_t i = 0; i < x->ent_len; i++) {
-        if (xml_emit_rune(x, (unsigned char)x->ent_buf[i]) < 0) return -1;
+    if (!x->skip_tag) {
+        if (xml_emit_rune(x, '&') < 0) return -1;
+        for (size_t i = 0; i < x->ent_len; i++) {
+            if (xml_emit_rune(x, (unsigned char)x->ent_buf[i]) < 0) return -1;
+        }
     }
     x->ent_len = 0;
     return 0;
@@ -602,16 +309,22 @@ static int xml_emit_next_char(struct xml_stripper *x, const unsigned char *buf, 
     return xml_emit_utf8_bytes(x, len ? p : fffd, len ? len : sizeof fffd);
 }
 
-/* Feed one chunk of XML/XHTML bytes. Because libarchive streams arbitrary chunk
- * boundaries, UTF-8 handling is done via a tiny carry buffer in the caller or
- * directly on the whole bounded member buffer. Here we receive the complete
- * member buffer (already bounded to MAX_MEMBER_BYTES), so UTF-8 sequences never
- * span calls. */
+/* Feed one complete XML/XHTML member buffer (already bounded to MAX_MEMBER_BYTES). */
 static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, size_t n)
 {
-    size_t i = 0;
-    /* Skip leading UTF-8 BOM. */
-    if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) i = 3;
+    static const struct { const char *name; size_t len; uint32_t cp; } named_ents[] = {
+        { "amp", 3, '&' }, { "lt", 2, '<' }, { "gt", 2, '>' },
+        { "quot", 4, '"' }, { "apos", 4, '\'' }, { "nbsp", 4, ' ' },
+    };
+    static const char *const sep_tags[] = {
+        "p", "br", "cr", "tab", "tr", "tc", "td", "th",
+        "div", "li", "h", "h1", "h2", "h3", "h4", "h5", "h6",
+        "blockquote", "pre", "section", "article", "header", "footer",
+        "nav", "aside", "dt", "dd", "caption", "title", "hr",
+        "line-break", "table-row", "table-cell", "list-item",
+        NULL
+    };
+    size_t i = (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3 : 0;
 
     while (i < n && !x->out->full && !x->out->pipe_closed) {
         unsigned char c = buf[i];
@@ -633,13 +346,42 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
 
         case XS_ENTITY:
             if (c == ';') {
-                uint32_t cp = 0;
                 if (!x->skip_tag) {
-                    if (xml_decode_entity(x->ent_buf, x->ent_len, &cp)) {
-                        if (xml_emit_rune(x, cp) < 0) return -1;
+                    uint32_t cp = 0;
+                    int ok = 0;
+                    if (x->ent_len > 0 && x->ent_buf[0] == '#') {
+                        size_t j = 1;
+                        unsigned base = 10u;
+                        if (j < x->ent_len && (x->ent_buf[j] == 'x' || x->ent_buf[j] == 'X')) { base = 16u; j++; }
+                        if (j < x->ent_len) {
+                            uint64_t v = 0;
+                            ok = 1;
+                            for (; j < x->ent_len; j++) {
+                                unsigned char ec = (unsigned char)x->ent_buf[j];
+                                unsigned d;
+                                if (ec >= '0' && ec <= '9') d = (unsigned)(ec - '0');
+                                else if (base == 16u && ec >= 'a' && ec <= 'f') d = (unsigned)(ec - 'a' + 10);
+                                else if (base == 16u && ec >= 'A' && ec <= 'F') d = (unsigned)(ec - 'A' + 10);
+                                else { ok = 0; break; }
+                                v = v * base + d;
+                                if (v > 0x10FFFFu) { ok = 0; break; }
+                            }
+                            if (ok) cp = (v == 0 || (v >= 0xD800u && v <= 0xDFFFu)) ? 0xFFFDu : (uint32_t)v;
+                        }
                     } else {
-                        if (xml_flush_raw_entity(x) < 0) return -1;
-                        if (xml_emit_rune(x, ';') < 0) return -1;
+                        for (size_t j = 0; j < sizeof named_ents / sizeof named_ents[0]; j++) {
+                            if (x->ent_len == named_ents[j].len &&
+                                memcmp(x->ent_buf, named_ents[j].name, x->ent_len) == 0) {
+                                cp = named_ents[j].cp;
+                                ok = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        if (xml_emit_rune(x, cp) < 0) return -1;
+                    } else if (xml_flush_raw_entity(x) < 0 || xml_emit_rune(x, ';') < 0) {
+                        return -1;
                     }
                 }
                 x->ent_len = 0;
@@ -679,7 +421,29 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
 
         case XS_TAG:
             if (c == '>') {
-                xml_finish_tag(x);
+                x->tag_name[x->tag_len] = '\0';
+                const char *colon = strchr(x->tag_name, ':');
+                const char *local = colon ? colon + 1 : x->tag_name;
+                if (x->html_mode) {
+                    if (!x->tag_closing && !x->tag_self_closing && x->skip_tag == 0) {
+                        if (strcasecmp(local, "script") == 0) x->skip_tag = 1;
+                        else if (strcasecmp(local, "style") == 0) x->skip_tag = 2;
+                    } else if (x->tag_closing &&
+                               ((x->skip_tag == 1 && strcasecmp(local, "script") == 0) ||
+                                (x->skip_tag == 2 && strcasecmp(local, "style") == 0))) {
+                        x->skip_tag = 0;
+                    }
+                }
+                /* Separate adjacent words on block/break tags without splitting inline spans. */
+                if (x->skip_tag == 0 && x->emitted_any) {
+                    if (strcasecmp(x->tag_name, "text:s") == 0) {
+                        x->need_space = 1;
+                    } else {
+                        for (size_t j = 0; sep_tags[j]; j++) {
+                            if (strcasecmp(local, sep_tags[j]) == 0) { x->need_space = 1; break; }
+                        }
+                    }
+                }
                 x->state = XS_TEXT;
             } else if (c == '\'' || c == '"') {
                 x->tag_name_done = 1;
@@ -703,9 +467,8 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
             break;
 
         case XS_BANG:
-            if (x->bang_len < sizeof(x->bang_buf) - 1) {
+            if (x->bang_len < sizeof(x->bang_buf) - 1)
                 x->bang_buf[x->bang_len++] = (char)c;
-            }
             if (x->bang_len == 2 && memcmp(x->bang_buf, "--", 2) == 0) {
                 x->state = XS_COMMENT;
                 x->dash_count = 0;
@@ -740,11 +503,8 @@ static int xml_strip_buffer(struct xml_stripper *x, const unsigned char *buf, si
 
         case XS_CDATA:
             if (c == ']') {
-                if (x->dash_count < 2) {
-                    x->dash_count++;
-                } else {
-                    if (!x->skip_tag && xml_emit_rune(x, ']') < 0) return -1;
-                }
+                if (x->dash_count < 2) x->dash_count++;
+                else if (!x->skip_tag && xml_emit_rune(x, ']') < 0) return -1;
                 i++;
             } else if (c == '>' && x->dash_count == 2) {
                 x->dash_count = 0;
@@ -786,72 +546,14 @@ enum zip_kind {
     ZK_EPUB = 3,
 };
 
-static const char *normalize_member_path(const char *p)
+__attribute__((noreturn))
+static void archive_die(struct archive *a, const char *prefix, const char *fallback)
 {
-    if (!p) return "";
-    while (p[0] == '.' && p[1] == '/') p += 2;
-    while (p[0] == '/') p++;
-    return p;
-}
-
-static int member_matches(enum zip_kind kind, const char *raw_name)
-{
-    const char *name = normalize_member_path(raw_name);
-    if (!*name) return 0;
-    if (kind == ZK_DOCX) {
-        return strcasecmp(name, "word/document.xml") == 0;
-    }
-    if (kind == ZK_ODT) {
-        return strcasecmp(name, "content.xml") == 0;
-    }
-    /* EPUB: *.xhtml or *.html */
-    const char *ext = file_extension(name);
-    return strcasecmp(ext, "xhtml") == 0 || strcasecmp(ext, "html") == 0 || strcasecmp(ext, "htm") == 0;
-}
-
-static int read_archive_member(struct archive *a, unsigned char **out_data, size_t *out_len,
-                               size_t *total_unpacked)
-{
-    size_t cap = 16384;
-    size_t len = 0;
-    unsigned char *buf = malloc(cap);
-    if (!buf) die(EXIT_ERR, "out of memory");
-
-    for (;;) {
-        if (len == cap) {
-            if (cap >= MAX_MEMBER_BYTES) {
-                /* Member exceeds per-member cap: stop reading further bytes. */
-                break;
-            }
-            size_t ncap = cap * 2u;
-            if (ncap > MAX_MEMBER_BYTES) ncap = MAX_MEMBER_BYTES;
-            unsigned char *nbuf = realloc(buf, ncap);
-            if (!nbuf) {
-                free(buf);
-                die(EXIT_ERR, "out of memory");
-            }
-            buf = nbuf;
-            cap = ncap;
-        }
-        size_t want = cap - len;
-        if (want > MAX_UNPACKED_TOTAL - *total_unpacked) {
-            want = MAX_UNPACKED_TOTAL - *total_unpacked;
-        }
-        if (want == 0) break;
-        la_ssize_t r = archive_read_data(a, buf + len, want);
-        if (r < 0) {
-            free(buf);
-            return -1;
-        }
-        if (r == 0) break;
-        len += (size_t)r;
-        *total_unpacked += (size_t)r;
-        if (len >= MAX_MEMBER_BYTES || *total_unpacked >= MAX_UNPACKED_TOTAL) break;
-    }
-
-    *out_data = buf;
-    *out_len = len;
-    return 0;
+    const char *err = archive_error_string(a);
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s: %s", prefix, err ? err : fallback);
+    archive_read_free(a);
+    die(EXIT_ERR, "%s", msg);
 }
 
 static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind kind, struct outbuf *o)
@@ -864,44 +566,34 @@ static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind
         archive_read_free(a);
         die(EXIT_ERR, "libarchive zip support unavailable");
     }
-    if (archive_read_open_memory(a, data, size) != ARCHIVE_OK) {
-        const char *err = archive_error_string(a);
-        char msg[256];
-        snprintf(msg, sizeof msg, "zip open failed: %s", err ? err : "invalid archive");
-        archive_read_free(a);
-        die(EXIT_ERR, "%s", msg);
-    }
+    if (archive_read_open_memory(a, data, size) != ARCHIVE_OK)
+        archive_die(a, "zip open failed", "invalid archive");
 
-    struct xml_stripper xs;
-    xml_stripper_init(&xs, o, kind == ZK_EPUB);
-
+    struct xml_stripper xs = { .out = o, .html_mode = (kind == ZK_EPUB) };
     struct archive_entry *e = NULL;
-    size_t entries = 0;
-    size_t matched = 0;
-    size_t total_unpacked = 0;
-    int r;
+    size_t entries = 0, matched = 0, total_unpacked = 0;
 
     while (!o->full && !o->pipe_closed && entries < MAX_ZIP_ENTRIES) {
-        r = archive_read_next_header(a, &e);
+        int r = archive_read_next_header(a, &e);
         if (r == ARCHIVE_RETRY) continue;
         if (r == ARCHIVE_EOF) break;
-        if (r < ARCHIVE_WARN) {
-            const char *err = archive_error_string(a);
-            char msg[256];
-            snprintf(msg, sizeof msg, "zip read failed: %s", err ? err : "corrupt archive");
-            archive_read_free(a);
-            die(EXIT_ERR, "%s", msg);
-        }
+        if (r < ARCHIVE_WARN) archive_die(a, "zip read failed", "corrupt archive");
         entries++;
 
-        if (archive_entry_filetype_is_set(e) && archive_entry_filetype(e) != AE_IFREG) {
-            continue;
-        }
+        if (archive_entry_filetype_is_set(e) && archive_entry_filetype(e) != AE_IFREG) continue;
         const char *name = archive_entry_pathname_utf8(e);
         if (!name) name = archive_entry_pathname(e);
-        if (!name || !member_matches(kind, name)) {
-            continue;
+        if (!name) continue;
+        while (name[0] == '.' && name[1] == '/') name += 2;
+        while (name[0] == '/') name++;
+        if (!*name) continue;
+        int want_member = kind == ZK_DOCX ? strcasecmp(name, "word/document.xml") == 0 :
+                          kind == ZK_ODT  ? strcasecmp(name, "content.xml") == 0 : 0;
+        if (kind == ZK_EPUB) {
+            const char *mext = file_extension(name);
+            want_member = strcasecmp(mext, "xhtml") == 0 || strcasecmp(mext, "html") == 0 || strcasecmp(mext, "htm") == 0;
         }
+        if (!want_member) continue;
         if (archive_entry_is_encrypted(e)) {
             archive_read_free(a);
             die(EXIT_ERR, "archive member is encrypted");
@@ -911,37 +603,44 @@ static int extract_zip_doc(const unsigned char *data, size_t size, enum zip_kind
             archive_read_free(a);
             die(EXIT_TOO_LARGE, "archive member exceeds size limit");
         }
-        if (total_unpacked >= MAX_UNPACKED_TOTAL) {
-            break;
-        }
+        if (total_unpacked >= MAX_UNPACKED_TOTAL) break;
 
-        unsigned char *member_buf = NULL;
-        size_t member_len = 0;
-        if (read_archive_member(a, &member_buf, &member_len, &total_unpacked) < 0) {
-            const char *err = archive_error_string(a);
-            char msg[256];
-            snprintf(msg, sizeof msg, "zip member read failed: %s", err ? err : "corrupt member");
-            archive_read_free(a);
-            die(EXIT_ERR, "%s", msg);
+        size_t cap = 16384, member_len = 0;
+        unsigned char *member_buf = malloc(cap);
+        if (!member_buf) { archive_read_free(a); die(EXIT_ERR, "out of memory"); }
+        for (;;) {
+            if (member_len == cap) {
+                if (cap >= MAX_MEMBER_BYTES) break;
+                size_t ncap = cap * 2u > MAX_MEMBER_BYTES ? MAX_MEMBER_BYTES : cap * 2u;
+                unsigned char *nbuf = realloc(member_buf, ncap);
+                if (!nbuf) { free(member_buf); archive_read_free(a); die(EXIT_ERR, "out of memory"); }
+                member_buf = nbuf;
+                cap = ncap;
+            }
+            size_t want = cap - member_len;
+            if (want > MAX_UNPACKED_TOTAL - total_unpacked) want = MAX_UNPACKED_TOTAL - total_unpacked;
+            if (want == 0) break;
+            la_ssize_t nr = archive_read_data(a, member_buf + member_len, want);
+            if (nr < 0) { free(member_buf); archive_die(a, "zip member read failed", "corrupt member"); }
+            if (nr == 0) break;
+            member_len += (size_t)nr;
+            total_unpacked += (size_t)nr;
+            if (member_len >= MAX_MEMBER_BYTES || total_unpacked >= MAX_UNPACKED_TOTAL) break;
         }
         matched++;
-        xml_stripper_reset_doc(&xs);
+        xs = (struct xml_stripper){ .out = xs.out, .html_mode = xs.html_mode,
+            .emitted_any = xs.emitted_any, .need_space = xs.emitted_any != 0 };
         int sr = xml_strip_buffer(&xs, member_buf, member_len);
         free(member_buf);
         if (sr < 0) {
             archive_read_free(a);
             return -1;
         }
-        if (kind == ZK_DOCX || kind == ZK_ODT) {
-            /* Single primary XML payload already extracted. */
-            break;
-        }
+        if (kind == ZK_DOCX || kind == ZK_ODT) break; /* Single primary XML payload already extracted. */
     }
 
     archive_read_free(a);
-    if (matched == 0) {
-        die(EXIT_UNSUPPORTED, "no extractable document content in archive");
-    }
+    if (matched == 0) die(EXIT_UNSUPPORTED, "no extractable document content in archive");
     return 0;
 }
 
@@ -984,9 +683,8 @@ static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
         fz_register_document_handlers(ctx);
         stm = fz_open_memory(ctx, data, size);
         doc = fz_open_document_with_stream(ctx, "application/pdf", stm);
-        if (fz_needs_password(ctx, doc)) {
+        if (fz_needs_password(ctx, doc))
             fz_throw(ctx, FZ_ERROR_UNSUPPORTED, "PDF requires a password");
-        }
         int npages = fz_count_pages(ctx, doc);
         if (npages > MAX_PDF_PAGES) npages = MAX_PDF_PAGES;
 
@@ -1006,11 +704,10 @@ static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
             unsigned char *txt = NULL;
             size_t tlen = fz_buffer_storage(ctx, buf, &txt);
             if (i > 0 && o->total > 0 && tlen > 0) {
-                (void)out_put_byte(o, '\n');
+                static const unsigned char nl = '\n';
+                (void)out_put_bytes(o, &nl, 1);
             }
-            if (tlen > 0) {
-                (void)out_put_utf8_sanitized(o, txt, tlen);
-            }
+            if (tlen > 0) (void)out_put_utf8_sanitized(o, txt, tlen, 0);
 
             fz_drop_buffer(ctx, buf);
             buf = NULL;
@@ -1036,9 +733,7 @@ static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
     }
 
     fz_drop_context(ctx);
-    if (err_code) {
-        die(EXIT_ERR, "%s", err_msg);
-    }
+    if (err_code) die(EXIT_ERR, "%s", err_msg);
     return o->pipe_closed ? -1 : 0;
 }
 #else
@@ -1050,34 +745,6 @@ static int extract_pdf(const unsigned char *data, size_t size, struct outbuf *o)
     die(EXIT_UNSUPPORTED, "PDF support not built in (libmupdf unavailable)");
 }
 #endif
-
-/* ---- Reading the target file ---- */
-
-static unsigned char *read_bounded_file(int fd, int dropped, uid_t expect_uid, gid_t expect_gid,
-                                        size_t *out_len)
-{
-    struct stat st;
-    if (fstat(fd, &st) != 0) die(EXIT_ERR, "fstat: %s", strerror(errno));
-    if (!S_ISREG(st.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
-    if (dropped && (st.st_uid != expect_uid || st.st_gid != expect_gid))
-        die(EXIT_SANDBOX, "file owner changed after privilege drop");
-    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_INPUT_BYTES)
-        die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
-
-    size_t cap = MAX_INPUT_BYTES + 1u;
-    unsigned char *buf = malloc(cap);
-    if (!buf) die(EXIT_ERR, "out of memory");
-    ssize_t n = base_read_regular_fd(fd, (char *)buf, cap);
-    if (n < 0) {
-        int err = errno;
-        free(buf);
-        if (err == EFBIG) die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
-        if (err == EINVAL) die(EXIT_NOT_REGULAR, "not a regular file");
-        die(EXIT_ERR, "read: %s", strerror(err));
-    }
-    *out_len = (size_t)n;
-    return buf;
-}
 
 int main(int argc, char **argv)
 {
@@ -1091,7 +758,50 @@ int main(int argc, char **argv)
     const char *path = argv[1];
     uid_t expect_uid = 0;
     gid_t expect_gid = 0;
-    int dropped = drop_and_sandbox(path, &expect_uid, &expect_gid);
+    int dropped = 0;
+
+    /* Drop privileges (if root) and enter sandbox BEFORE opening the target file. */
+    if (getuid() == 0 || geteuid() == 0) {
+        struct stat lst;
+        if (lstat(path, &lst) != 0) die(EXIT_ERR, "lstat: %s", strerror(errno));
+        if (!S_ISREG(lst.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
+        if (lst.st_size < 0 || (uint64_t)lst.st_size > MAX_INPUT_BYTES)
+            die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
+        expect_uid = lst.st_uid;
+        expect_gid = lst.st_gid;
+
+        /* Never parse untrusted document bytes as UID/GID 0: if the target file
+         * is owned by root, drop to nobody (65534:65534) so only world-readable
+         * files can be opened and parsers always run unprivileged. */
+        uid_t run_uid = lst.st_uid == 0 ? (uid_t)65534 : lst.st_uid;
+        gid_t run_gid = lst.st_gid == 0 ? (gid_t)65534 : lst.st_gid;
+        const struct base_child_sandbox sandbox = { .uid = run_uid, .gid = run_gid,
+            .flags = BASE_SANDBOX_IDS | BASE_SANDBOX_CLEAR_GROUPS | BASE_SANDBOX_NNP };
+        if (base_child_apply_sandbox(&sandbox, 0) < 0)
+            die(EXIT_SANDBOX, "drop privileges (%u:%u): %s", (unsigned)run_uid, (unsigned)run_gid, strerror(errno));
+        dropped = 1;
+    } else if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        die(EXIT_SANDBOX, "PR_SET_NO_NEW_PRIVS: %s", strerror(errno));
+    }
+
+    static const struct { int res; rlim_t val; const char *name; } rlimits[] = {
+        { RLIMIT_AS, (rlim_t)RLIMIT_AS_BYTES, "RLIMIT_AS" },
+        { RLIMIT_CPU, (rlim_t)RLIMIT_CPU_SECS, "RLIMIT_CPU" },
+    };
+    for (size_t i = 0; i < sizeof rlimits / sizeof rlimits[0]; i++) {
+        struct rlimit rl;
+        rlim_t target = rlimits[i].val;
+        if (getrlimit(rlimits[i].res, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target)
+            target = rl.rlim_max; /* Only lower or match an existing stricter hard limit. */
+        rl.rlim_cur = rl.rlim_max = target;
+        if (setrlimit(rlimits[i].res, &rl) != 0)
+            die(EXIT_SANDBOX, "setrlimit(%s): %s", rlimits[i].name, strerror(errno));
+    }
+    if (base_child_prepare_fds(NULL, 0, 3) < 0) {
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+        for (int fd = 3; fd < (int)max_fd; fd++) (void)close(fd);
+    }
 
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
@@ -1099,17 +809,41 @@ int main(int argc, char **argv)
         die(EXIT_ERR, "open: %s", strerror(errno));
     }
 
-    size_t len = 0;
-    unsigned char *data = read_bounded_file(fd, dropped, expect_uid, expect_gid, &len);
+    struct stat st;
+    if (fstat(fd, &st) != 0) die(EXIT_ERR, "fstat: %s", strerror(errno));
+    if (!S_ISREG(st.st_mode)) die(EXIT_NOT_REGULAR, "not a regular file");
+    if (dropped && (st.st_uid != expect_uid || st.st_gid != expect_gid))
+        die(EXIT_SANDBOX, "file owner changed after privilege drop");
+    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_INPUT_BYTES)
+        die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
+
+    size_t cap = MAX_INPUT_BYTES + 1u;
+    unsigned char *data = malloc(cap);
+    if (!data) die(EXIT_ERR, "out of memory");
+    ssize_t nread = base_read_regular_fd(fd, (char *)data, cap);
     close(fd);
+    if (nread < 0) {
+        int err = errno;
+        free(data);
+        if (err == EFBIG) die(EXIT_TOO_LARGE, "file exceeds 8 MiB limit");
+        if (err == EINVAL) die(EXIT_NOT_REGULAR, "not a regular file");
+        die(EXIT_ERR, "read: %s", strerror(err));
+    }
+    size_t len = (size_t)nread;
 
     const char *ext = file_extension(path);
-    struct outbuf out;
-    memset(&out, 0, sizeof out);
+    struct outbuf out = { 0 };
 
-    int rc = 0;
     static const struct { const char *ext; enum zip_kind kind; } zip_exts[] = {
         { "docx", ZK_DOCX }, { "odt", ZK_ODT }, { "epub", ZK_EPUB },
+    };
+    static const char *const text_exts[] = {
+        "txt", "md", "markdown", "c", "h", "cc", "cpp", "hpp",
+        "py", "sh", "conf", "ini", "toml", "yaml", "yml", "json",
+        "csv", "tsv", "xml", "html", "htm", "tex", "log", "rs",
+        "go", "js", "ts", "java", "kt", "php", "rb", "pl", "lua",
+        "sql", "rst", "org", "srt", "vtt",
+        NULL
     };
     enum zip_kind zkind = 0;
     const char *zname = "";
@@ -1120,29 +854,72 @@ int main(int argc, char **argv)
             break;
         }
     }
+    int is_text_ext = 0;
+    for (size_t i = 0; *ext && text_exts[i]; i++) {
+        if (strcasecmp(ext, text_exts[i]) == 0) { is_text_ext = 1; break; }
+    }
+
+    int rc = 0;
     if (strcasecmp(ext, "pdf") == 0) {
         rc = extract_pdf(data, len, &out);
     } else if (zkind) {
-        if (!has_zip_magic(data, len)) {
+        if (len < 4 || data[0] != 'P' || data[1] != 'K' ||
+            !((data[2] == 0x03 && data[3] == 0x04) ||
+              (data[2] == 0x05 && data[3] == 0x06) ||
+              (data[2] == 0x07 && data[3] == 0x08))) {
             free(data);
             die(EXIT_ERR, "not a valid %s zip archive", zname);
         }
         rc = extract_zip_doc(data, len, zkind, &out);
-    } else if (is_text_extension(ext)) {
-        rc = extract_plain_text(data, len, &out);
-    } else if (has_pdf_header(data, len)) {
+    } else if (is_text_ext) {
+        rc = out_put_utf8_sanitized(&out, data, len, 1);
+    } else if (len >= 5 && memcmp(data, "%PDF-", 5) == 0) {
         rc = extract_pdf(data, len, &out);
-    } else if (sniff_looks_like_text(data, len)) {
-        rc = extract_plain_text(data, len, &out);
     } else {
-        free(data);
-        die(EXIT_UNSUPPORTED, "unsupported binary file");
+        /* Sniff up to SNIFF_BYTES: no NUL bytes and predominantly valid UTF-8 / printable text. */
+        int looks_text = 1;
+        size_t limit = len < SNIFF_BYTES ? len : SNIFF_BYTES;
+        if (limit > 0 && memchr(data, 0, limit) != NULL) {
+            looks_text = 0;
+        } else if (limit > 0) {
+            size_t i = (limit >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
+            size_t bad_utf8 = 0, ctrl_bytes = 0, total_units = 0;
+            while (i < limit) {
+                unsigned c = data[i];
+                if (c < 0x80u) {
+                    if ((c < 0x20u && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v' && c != 0x1Bu) ||
+                        c == 0x7Fu)
+                        ctrl_bytes++;
+                    total_units++;
+                    i++;
+                } else {
+                    size_t slen = utf8_valid_seq(data + i, limit - i);
+                    if (slen > 0) {
+                        total_units++;
+                        i += slen;
+                    } else if (limit < len && limit - i < 4 && utf8_valid_seq(data + i, len - i) > 0) {
+                        total_units++;
+                        break;
+                    } else {
+                        bad_utf8++;
+                        total_units++;
+                        i++;
+                    }
+                }
+            }
+            if (total_units > 0 && (ctrl_bytes * 20u > total_units || bad_utf8 * 20u > total_units))
+                looks_text = 0;
+        }
+        if (looks_text) {
+            rc = out_put_utf8_sanitized(&out, data, len, 1);
+        } else {
+            free(data);
+            die(EXIT_UNSUPPORTED, "unsupported binary file");
+        }
     }
 
     free(data);
-    if (rc == 0 && !out.pipe_closed) {
-        (void)out_flush(&out);
-    }
+    if (rc == 0 && !out.pipe_closed) (void)out_flush(&out);
     /* If stdout closed (SIGPIPE/EPIPE), exit quietly as required by contract. */
     return EXIT_OK;
 }

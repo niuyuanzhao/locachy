@@ -7,6 +7,9 @@
  * CASE reload: see reload().
  */
 #include "../base/fontmatch.c"
+#include "base.h"
+#undef TABLET_STATE
+#define TABLET_STATE "/nonexistent"
 #include "../base/panel.c"
 
 #include <assert.h>

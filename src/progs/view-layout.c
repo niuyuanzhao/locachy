@@ -161,19 +161,15 @@ void vl_item_to_point(int rotate, float pw, float ph, double z, double x, double
     }
 }
 
-/* How far v is outside [a, a + len). */
-static long long outside(int v, int a, int len)
-{
-    return v < a ? (long long)a - v : v >= a + len ? (long long)v - (a + len - 1) : 0;
-}
-
 int vl_item_at(int n, const struct vl_item *items, int x, int y, int nearest)
 {
     int best = -1;
     long long best_d = 0;
     for (int i = 0; i < n; i++) {
         if (items[i].hidden) continue;
-        long long dx = outside(x, items[i].x, items[i].w), dy = outside(y, items[i].y, items[i].h);
+        int ix = items[i].x, iy = items[i].y, iw = items[i].w, ih = items[i].h;
+        long long dx = x < ix ? (long long)ix - x : x >= ix + iw ? (long long)x - (ix + iw - 1) : 0;
+        long long dy = y < iy ? (long long)iy - y : y >= iy + ih ? (long long)y - (iy + ih - 1) : 0;
         if (dx == 0 && dy == 0) return i;
         long long d = dy * 1000000 + dx; /* the row first */
         if (nearest && (best < 0 || d < best_d)) {
@@ -191,11 +187,8 @@ int vl_screen_to_page(const struct vl_params *p, int n, const struct vl_item *it
     int cx = X - ax + sx, cy = Y - ay + sy;
     int i = vl_item_at(n, items, cx, cy, nearest);
     if (i < 0) return -1;
-    double lx = cx - items[i].x, ly = cy - items[i].y;
-    if (lx < 0) lx = 0;
-    if (ly < 0) ly = 0;
-    if (lx > items[i].w) lx = items[i].w;
-    if (ly > items[i].h) ly = items[i].h;
+    double lx = fmin(fmax((double)(cx - items[i].x), 0.0), (double)items[i].w);
+    double ly = fmin(fmax((double)(cy - items[i].y), 0.0), (double)items[i].h);
     vl_item_to_point(p->rotate, pw[i], ph[i], items[i].zoom, lx + items[i].ox, ly + items[i].oy, px, py);
     return i;
 }
@@ -216,8 +209,7 @@ int vl_visible(int n, const struct vl_item *items, int sx, int sy, int vw, int v
     if (max > 256) max = 256;
     for (int i = 0; i < n; i++) {
         const struct vl_item *it = &items[i];
-        if (it->hidden) continue;
-        if (it->x >= sx + vw || it->x + it->w <= sx || it->y >= sy + vh || it->y + it->h <= sy) continue;
+        if (it->hidden || it->x >= sx + vw || it->x + it->w <= sx || it->y >= sy + vh || it->y + it->h <= sy) continue;
         long long dx = (long long)(it->x + it->w / 2) - (sx + vw / 2);
         long long dy = (long long)(it->y + it->h / 2) - (sy + vh / 2);
         long long d = dx * dx + dy * dy;
@@ -262,42 +254,25 @@ int vl_priority(int n, const struct vl_item *items, int cols, int sx, int sy, in
     return count;
 }
 
-static int by_value(const void *a, const void *b)
-{
-    double x = *(const double *)a, y = *(const double *)b;
-    return x < y ? -1 : x > y;
-}
-
 double vl_zoom_step(double cur, double fit_width, double fit_page, int in, int *mode)
 {
     double v[18];
     for (int i = 0; i < 16; i++) v[i] = vl_zoom_values[i];
     v[16] = fit_width;
     v[17] = fit_page;
-    qsort(v, 18, sizeof v[0], by_value);
-    double next;
-    if (!in) {
-        if (cur <= v[0]) {
-            *mode = -1;
-            return cur;
-        }
-        int i = 0;
-        while (i < 18 && v[i] < cur) i++; /* lower_bound */
-        next = v[i - 1];
-    } else {
-        if (cur >= v[17]) {
-            *mode = -1;
-            return cur;
-        }
-        int i = 0;
-        while (i < 18 && v[i] <= cur) i++; /* upper_bound */
-        next = v[i];
+    for (int i = 16; i < 18; i++) {
+        double x = v[i];
+        int j = i;
+        while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j--; }
+        v[j] = x;
     }
-    if (next == fit_width) {
-        *mode = VL_FIT_WIDTH;
-    } else if (next == fit_page) {
-        *mode = VL_FIT_PAGE;
-    } else {
+    if ((!in && cur <= v[0]) || (in && cur >= v[17])) { *mode = -1; return cur; }
+    int i = 0;
+    while (i < 18 && (in ? v[i] <= cur : v[i] < cur)) i++;
+    double next = v[in ? i : i - 1];
+    if (next == fit_width) *mode = VL_FIT_WIDTH;
+    else if (next == fit_page) *mode = VL_FIT_PAGE;
+    else {
         *mode = VL_FIXED;
         next = next < VL_ZOOM_MIN ? VL_ZOOM_MIN : next > VL_ZOOM_MAX ? VL_ZOOM_MAX : next;
     }

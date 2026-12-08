@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "wl-capture.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
 static struct wl_shm *shm;
@@ -22,14 +23,16 @@ static struct zwlr_screencopy_manager_v1 *copier;
 static uint32_t copier_version;
 static struct wl_output *outputs[8];
 static char names[8][32];
+static int32_t transforms[8];
 static int noutputs;
 
 static void output_geometry(void *data, struct wl_output *o, int32_t x, int32_t y, int32_t pw,
                             int32_t ph, int32_t subpixel, const char *make, const char *model,
                             int32_t transform)
 {
-    (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph;
-    (void)subpixel; (void)make; (void)model; (void)transform;
+    (void)o; (void)x; (void)y; (void)pw; (void)ph;
+    (void)subpixel; (void)make; (void)model;
+    transforms[(intptr_t)data] = transform;
 }
 
 static void output_mode(void *data, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t r)
@@ -173,7 +176,7 @@ static void global_remove(void *data, struct wl_registry *registry, uint32_t nam
 
 static const struct wl_registry_listener registry_listener = { global, global_remove };
 
-static int capture(struct wl_display *display, struct wl_output *output, const char *path)
+static int capture(struct wl_display *display, struct wl_output *output, int32_t transform, const char *path)
 {
     struct shot s = { 0 };
     struct zwlr_screencopy_frame_v1 *frame = zwlr_screencopy_manager_v1_capture_output(copier, 0, output);
@@ -198,26 +201,41 @@ static int capture(struct wl_display *display, struct wl_output *output, const c
     while (!s.ready && !s.failed) {
         if (wl_display_dispatch(display) < 0) return -1;
     }
-    FILE *out = s.ready ? fopen(path, "w") : NULL;
-    if (out) {
-        int bgr = s.format == WL_SHM_FORMAT_XRGB8888 || s.format == WL_SHM_FORMAT_ARGB8888;
-        fprintf(out, "P6\n%u %u\n255\n", s.width, s.height);
-        for (uint32_t y = 0; y < s.height; y++) {
-            uint32_t row = s.flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT ? s.height - 1 - y : y;
-            const uint8_t *p = px + (size_t)row * s.stride;
-            for (uint32_t x = 0; x < s.width; x++, p += 4) {
-                uint8_t rgb[3] = { bgr ? p[2] : p[0], p[1], bgr ? p[0] : p[2] };
-                fwrite(rgb, 1, 3, out);
+    int ok = 0;
+    if (s.ready && s.stride % 4 == 0) {
+        if (s.flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) {
+            for (uint32_t y = 0; y < s.height / 2; y++) {
+                uint8_t *a = px + (size_t)y * s.stride;
+                uint8_t *b = px + (size_t)(s.height - 1 - y) * s.stride;
+                for (uint32_t x = 0; x < s.stride; x++) {
+                    uint8_t t = a[x];
+                    a[x] = b[x];
+                    b[x] = t;
+                }
             }
         }
-        fclose(out);
+        struct wl_image im = { 0 };
+        if (wl_image_from_shm((const uint32_t *)px, (int)s.width, (int)s.height, (int)(s.stride / 4), s.format,
+                              (uint32_t)transform, &im, NULL) == 0) {
+            FILE *out = fopen(path, "w");
+            if (out) {
+                fprintf(out, "P6\n%d %d\n255\n", im.w, im.h);
+                for (size_t i = 0, n = (size_t)im.w * (size_t)im.h; i < n; i++) {
+                    uint32_t p = im.px[i];
+                    uint8_t rgb[3] = { (uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p };
+                    fwrite(rgb, 1, 3, out);
+                }
+                ok = fclose(out) == 0;
+            }
+            wl_image_free(&im);
+        }
     }
     zwlr_screencopy_frame_v1_destroy(frame);
     wl_buffer_destroy(buffer);
     wl_shm_pool_destroy(pool);
     munmap(px, size);
     close(fd);
-    return out ? 0 : -1;
+    return ok ? 0 : -1;
 }
 
 int main(int argc, char **argv)
@@ -239,7 +257,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < noutputs; i++) {
         char path[512];
         snprintf(path, sizeof path, "%s-%s.ppm", argv[1], names[i]);
-        failed |= capture(display, outputs[i], path) < 0;
+        failed |= capture(display, outputs[i], transforms[i], path) < 0;
     }
     return failed;
 }

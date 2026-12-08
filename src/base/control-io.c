@@ -73,19 +73,12 @@ static int packet_size(const struct iovec *iov, size_t n, const struct base_pack
     return -1;
 }
 
-static int deadline_left(const struct base_deadline *d)
-{
-    int left = base_deadline_left_ms(d);
-    if (d && left <= 0) { if (!left) errno = ETIMEDOUT; return -1; }
-    return left;
-}
-
 static int unix_wait(int fd, short events, const struct base_deadline *d)
 {
     struct pollfd p = { .fd = fd, .events = events };
     for (;;) {
-        int left = deadline_left(d);
-        if (d && left < 0) return -1;
+        int left = base_deadline_left_ms(d);
+        if (d && left <= 0) { if (!left) errno = ETIMEDOUT; return -1; }
         int n = poll(&p, 1, left);
         if (n > 0) return 0;
         if (n < 0 && errno != EINTR) return -1;
@@ -100,7 +93,10 @@ static ssize_t packet_io(int fd, struct msghdr *m, const struct base_packet_spec
                             : recvmsg(fd, m, flags | MSG_CMSG_CLOEXEC);
         if (n >= 0) return n;
         if (errno == EINTR) {
-            if (s->deadline && !(s->flags & BP_NONBLOCK) && deadline_left(s->deadline) < 0) return -1;
+            if (s->deadline && !(s->flags & BP_NONBLOCK)) {
+                int left = base_deadline_left_ms(s->deadline);
+                if (left <= 0) { if (!left) errno = ETIMEDOUT; return -1; }
+            }
             continue;
         }
         if (errno != EAGAIN || !s->deadline || (s->flags & BP_NONBLOCK)) return -1;
@@ -302,8 +298,8 @@ int base_unix_connect(const char *path, int type, const struct base_deadline *d)
         }
         /* Unix sockets report EAGAIN (not EINPROGRESS) for a full backlog. */
         if (error != EAGAIN || !d) break;
-        int left = deadline_left(d);
-        if (left < 0) { error = errno; break; }
+        int left = base_deadline_left_ms(d);
+        if (left <= 0) { error = left ? errno : ETIMEDOUT; break; }
         if (poll(NULL, 0, left < 10 ? left : 10) < 0 && errno != EINTR) { error = errno; break; }
         error = 0;
     }
@@ -314,9 +310,9 @@ int base_unix_connect(const char *path, int type, const struct base_deadline *d)
     return -1;
 }
 
-static ssize_t packet_exchange(int fd, const void *req, size_t req_len, int send_fd,
-                               void *reply, size_t reply_cap, int *recv_fd,
-                               const struct base_deadline *d, unsigned flags, int *sent)
+ssize_t base_packet_exchange(int fd, const void *req, size_t req_len, int send_fd,
+                             void *reply, size_t reply_cap, int *recv_fd,
+                             const struct base_deadline *d, unsigned flags)
 {
     if (recv_fd) *recv_fd = -1;
     if ((!req && req_len) || (!reply && reply_cap) || reply_cap > SSIZE_MAX) { errno = EINVAL; return -1; }
@@ -324,7 +320,6 @@ static ssize_t packet_exchange(int fd, const void *req, size_t req_len, int send
     struct base_packet_spec spec = { .max_bytes = req_len, .max_fds = send_fd >= 0,
                                      .deadline = d, .flags = flags };
     if (base_packet_sendv(fd, &tx, 1, &send_fd, send_fd >= 0, &spec) < 0) return -1;
-    *sent = 1;
     spec.max_bytes = reply_cap;
     spec.max_fds = recv_fd != NULL;
     struct base_packet_result r;
@@ -332,14 +327,6 @@ static ssize_t packet_exchange(int fd, const void *req, size_t req_len, int send
     ssize_t n = base_packet_recvv(fd, &rx, 1, recv_fd ? &received : NULL, &spec, &r);
     if (n >= 0 && recv_fd) *recv_fd = received;
     return n;
-}
-
-ssize_t base_packet_exchange(int fd, const void *req, size_t req_len, int send_fd,
-                             void *reply, size_t reply_cap, int *recv_fd,
-                             const struct base_deadline *d, unsigned flags)
-{
-    int sent;
-    return packet_exchange(fd, req, req_len, send_fd, reply, reply_cap, recv_fd, d, flags, &sent);
 }
 
 static int peer_attr(int dirfd, const char *name, char *out, size_t size)
@@ -464,9 +451,11 @@ int base_open_request(const char *path, const char *with, const char *target,
     }
     struct base_deadline d = { CLOCK_MONOTONIC, base_monotonic_ms() + timeout_ms };
     int fd = base_unix_connect(path, SOCK_SEQPACKET | SOCK_NONBLOCK, &d);
-    int sent = 0;
-    ssize_t got = fd < 0 ? -1 : packet_exchange(fd, request, (size_t)n, -1, reply,
-                                                  sizeof reply - 1, NULL, &d, BP_STRICT_CMSG, &sent);
+    const struct iovec tx = { request, (size_t)n }, rx = { reply, sizeof reply - 1 };
+    struct base_packet_spec spec = { .max_bytes = (size_t)n, .deadline = &d, .flags = BP_STRICT_CMSG };
+    int sent = fd >= 0 && base_packet_sendv(fd, &tx, 1, NULL, 0, &spec) == 0;
+    spec.max_bytes = sizeof reply - 1;
+    ssize_t got = sent ? base_packet_recvv(fd, &rx, 1, NULL, &spec, NULL) : -1;
     int saved = got == 0 ? ECONNRESET : errno;
     if (fd >= 0) close(fd);
     if (!sent) {

@@ -30,11 +30,16 @@ cc=(gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-se
 "$out/settings-test" "$out/ui-fixtures"
 export src out
 exec timeout 120 unshare --mount --propagation private --pid --fork --kill-child --mount-proc bash -euc '
-    mount -t tmpfs tmpfs /run/user
-    mount -t tmpfs tmpfs /run/locachy
+    mount -t tmpfs tmpfs /run # its own /run: user, locachy and nothing of the host
+    install -d -m 0755 /run/user /run/locachy
     install -d -m 0700 /run/user/0
     mkdir -p "$out/etc/labwc"
     printf "<labwc_config/>\n" >"$out/etc/labwc/rc.xml"
+    if [ ! -d /etc/locachy ]; then # a system without LOCachy: the directory in this namespace only
+        mkdir -p "$out/etc-upper" "$out/etc-work"
+        mount -t overlay overlay -o "lowerdir=/etc,upperdir=$out/etc-upper,workdir=$out/etc-work" /etc
+        mkdir /etc/locachy
+    fi
     mount --bind "$out/etc" /etc/locachy
     # Hide physical input and DRM even if an accidental backend is selected.
     mount -t tmpfs -o mode=0755 tmpfs /dev/input
@@ -53,7 +58,11 @@ exec timeout 120 unshare --mount --propagation private --pid --fork --kill-child
     }
     config() {
         "$out/settings-test" --fixture-dir "$out/fixture-$1" --place "$1"
-        cp "$out/fixture-$1/monitors.conf" /etc/locachy/monitors.conf.tmp
+        # Settings saves the connected set in monitor-profiles.conf
+        # (IDENTITY TAB CONNECTOR TAB VALUE). Headless outputs have no DRM
+        # sysfs identity here, so the controller reads them as monitors.conf.
+        awk -F "\t" "NF == 3 { print \$2 \"=\" \$3 }" "$out/fixture-$1/monitor-profiles.conf" \
+            >/etc/locachy/monitors.conf.tmp
         mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
     }
     state_matches() {
@@ -61,10 +70,17 @@ exec timeout 120 unshare --mount --propagation private --pid --fork --kill-child
         python3 -c "import sys
 rows={r[0]:r[1:] for r in map(str.split,open(sys.argv[1]))}
 a,b=rows.get(\"HEADLESS-1\"),rows.get(\"HEADLESS-2\")
-expected={\"right\":((0,0),(1024,0)),\"left\":((853,0),(0,0)),\"above\":((0,480),(0,0)),\"below\":((0,0),(0,576))}
+expected={
+    \"right\":(((0,0),1.25,0),((1024,0),1.5,0)),
+    \"left\":(((853,0),1.25,0),((0,0),1.5,0)),
+    \"above\":(((0,480),1.25,0),((0,0),1.5,0)),
+    \"below\":(((0,0),1.25,0),((0,576),1.5,0)),
+    \"rot90\":(((0,0),1.0,1),((720,0),1.0,0)),
+    \"rot270\":(((0,0),1.25,3),((576,0),1.0,0)),
+}
 if not a or not b or len(rows)!=2: sys.exit(1)
-for row,xy,scale in ((a,expected[sys.argv[2]][0],1.25),(b,expected[sys.argv[2]][1],1.5)):
- if int(row[0])!=1 or tuple(map(int,row[1:3]))!=xy or tuple(map(int,row[3:5]))!=(1280,720) or abs(float(row[5])-scale)>0.001: sys.exit(1)
+for row,(xy,scale,tr) in ((a,expected[sys.argv[2]][0]),(b,expected[sys.argv[2]][1])):
+ if int(row[0])!=1 or tuple(map(int,row[1:3]))!=xy or tuple(map(int,row[3:5]))!=(1280,720) or abs(float(row[5])-scale)>0.001 or int(row[6])!=tr: sys.exit(1)
 " "$out/state-$1.txt" "$1"
     }
     wait_state() {
@@ -91,7 +107,9 @@ for row,xy,scale in ((a,expected[sys.argv[2]][0],1.25),(b,expected[sys.argv[2]][
         done
         return 1
     }
-    config right
+    # Start with no monitors.conf: unconfigured outputs with desired transform
+    # equal to current transform stay untouched by labwc-control.
+    rm -f /etc/locachy/monitors.conf /etc/locachy/monitor-profiles.conf
     WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=2 \
         labwc -C /etc/locachy/labwc -c /etc/locachy/labwc/rc.xml >"$out/labwc.log" 2>&1 &
     comp=$!
@@ -101,7 +119,21 @@ for row,xy,scale in ((a,expected[sys.argv[2]][0],1.25),(b,expected[sys.argv[2]][
         sleep 0.1
     done
     [ -S "$XDG_RUNTIME_DIR/wayland-0" ]
+    timeout 3 "$out/state" >"$out/state-unconf-before.txt"
     start_control
+    [ "$(request)" = "ok monitors" ]
+    sleep 0.3
+    timeout 3 "$out/state" >"$out/state-unconf-after.txt"
+    if cmp -s "$out/state-unconf-before.txt" "$out/state-unconf-after.txt" &&
+       ! grep -q "screens configured" "$out/control.log"; then
+        printf "PASS unconfigured outputs untouched when desired transform equals current\n"
+    else
+        cat "$out/state-unconf-before.txt" "$out/state-unconf-after.txt" "$out/control.log"
+        printf "FAIL unconfigured outputs were modified\n"
+        exit 1
+    fi
+    config right
+    [ "$(request)" = "ok monitors" ]
     wait_state right
     config left
     [ "$(request)" = "ok monitors" ]
@@ -110,6 +142,16 @@ for row,xy,scale in ((a,expected[sys.argv[2]][0],1.25),(b,expected[sys.argv[2]][
     wait_state above
     config below
     wait_state below
+    # monitors.conf transform=90 and transform=270: head transform is applied
+    # and the neighbour is placed using the swapped logical width.
+    printf "HEADLESS-1=origin,1280x720,1,transform=90\nHEADLESS-2=right,1280x720,1\n" >/etc/locachy/monitors.conf.tmp
+    mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
+    [ "$(request)" = "ok monitors" ]
+    wait_state rot90
+    printf "HEADLESS-1=origin,1280x720,1.25,transform=270\nHEADLESS-2=right,1280x720,1\n" >/etc/locachy/monitors.conf.tmp
+    mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf
+    [ "$(request)" = "ok monitors" ]
+    wait_state rot270
     # Reload from the saved file after both display and controller restart.
     kill -TERM "$control"; wait "$control"; control=
     kill -TERM "$comp"; wait "$comp"; comp=
@@ -118,7 +160,7 @@ for row,xy,scale in ((a,expected[sys.argv[2]][0],1.25),(b,expected[sys.argv[2]][
     comp=$!
     for _ in $(seq 1 50); do alive; [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
     start_control
-    wait_state below
-    printf "PASS saved arrangement survives controller and compositor restart\n"
+    wait_state rot270
+    printf "PASS saved arrangement and transform survive controller and compositor restart\n"
     printf "Screen test results: %s\n" "$out"
 '

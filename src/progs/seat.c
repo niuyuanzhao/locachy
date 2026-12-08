@@ -495,6 +495,14 @@ static void bar_reports(int ctl)
             }
             continue;
         }
+        if (n == 2 && strcmp(fields[0], "tablet") == 0 &&
+            (strcmp(fields[1], "on") == 0 || strcmp(fields[1], "off") == 0 || strcmp(fields[1], "toggle") == 0)) {
+            if (ctl >= 0) {
+                const char *const report[] = { "tablet", fields[1], NULL };
+                control_send_fields(ctl, report);
+            }
+            continue;
+        }
         long locks = n == 2 && strcmp(fields[0], "locks") == 0 ? strtol(fields[1], &end, 10) : -1;
         if (locks < 0 || locks > (KEYS_LOCK_CAPS | KEYS_LOCK_NUM) || *end) continue;
         bar_locks_seen = 1;
@@ -664,13 +672,14 @@ static void wallpaper(void)
  * that process 1 does not see the keys: SIGUSR1 key_home, SIGUSR2 key_lock.
  * From labwc-control's touchpad swipes, SIGRTMIN the next task, SIGRTMIN + 1
  * the previous. Passed on to process 1. */
-static volatile sig_atomic_t want_home, want_lock, want_switch;
+static volatile sig_atomic_t want_home, want_lock, want_switch, want_tablet;
 static int wake_pipe[2] = { -1, -1 };
 
 static void on_seat_signal(int sig)
 {
     if (sig == SIGUSR1) want_home = 1;
     else if (sig == SIGUSR2) want_lock = 1;
+    else if (sig == SIGRTMIN + 2) want_tablet = 1;
     else want_switch = sig == SIGRTMIN ? 1 : -1;
     int saved = errno;
     if (wake_pipe[1] >= 0 && write(wake_pipe[1], "", 1) < 0) {}
@@ -800,10 +809,11 @@ static void fallback_bad_key(const char *rc_key, const char *key, void *arg)
  * input method bindings belong to the bar, so leave IME unset here. */
 static const char *labwc_fallback_from(const char *template_path, const char *out_path)
 {
-    char keys[4][256];
+    char keys[5][256];
     struct conf_field fields[] = {
         { "key_terminal", keys[0], sizeof keys[0], 0 }, { "key_home", keys[1], sizeof keys[1], 0 },
         { "key_lock", keys[2], sizeof keys[2], 0 }, { "key_search", keys[3], sizeof keys[3], 0 },
+        { "key_tablet", keys[4], sizeof keys[4], 0 },
     };
     int read = rc_read_fields(fields, sizeof fields / sizeof *fields);
     if (read < 0) say("seat: cannot read fallback key settings: %s; using defaults", strerror(errno));
@@ -813,6 +823,7 @@ static const char *labwc_fallback_from(const char *template_path, const char *ou
         .home = read == 0 && fields[1].found ? keys[1] : NULL,
         .lock = read == 0 && fields[2].found ? keys[2] : NULL,
         .search = read == 0 && fields[3].found ? keys[3] : NULL,
+        .tablet = read == 0 && fields[4].found ? keys[4] : NULL,
     };
     char *xml;
     size_t len;
@@ -910,6 +921,7 @@ int main(int argc, char **argv)
     signal(SIGUSR2, on_seat_signal);
     signal(SIGRTMIN, on_seat_signal);
     signal(SIGRTMIN + 1, on_seat_signal);
+    signal(SIGRTMIN + 2, on_seat_signal);
 
     int ctl = control_fd();
     while (ctl >= 0) {
@@ -1010,6 +1022,10 @@ int main(int argc, char **argv)
         if (want_home || want_lock) bar_reports(ctl);
         if (want_home) { want_home = 0; if (ctl >= 0) control_send(ctl, "home", 4, NULL, 0); }
         if (want_lock) { want_lock = 0; if (ctl >= 0) control_send(ctl, "lock", 4, NULL, 0); }
+        if (want_tablet) {
+            want_tablet = 0;
+            if (ctl >= 0) control_send_fields(ctl, (const char *const[]){ "tablet", "toggle", NULL });
+        }
         if (want_switch) {
             static const char *const next[] = { "switch", "next", NULL }, *const prev[] = { "switch", "prev", NULL };
             int forward = want_switch > 0;

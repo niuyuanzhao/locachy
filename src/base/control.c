@@ -225,6 +225,10 @@ int control_service(char *other, size_t size, int *len)
     for (int i = 0; i < n; i++) {
         close(fds[i]);
     }
+    if (strcmp(msg, "rescale") == 0) {
+        if (screen_rescale()) shown = 1;
+        return 1;
+    }
     if (strcmp(msg, "release") == 0) {
         screen_release();
         keys_release();

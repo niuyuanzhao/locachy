@@ -2,11 +2,13 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -172,6 +174,20 @@ pid_t base_child_spawn(const char *path, char *const argv[], const struct base_c
     pid_t pid = fork();
     if (pid == 0) child_launch(&s, setup, 0, -1, NULL);
     return pid;
+}
+
+void base_signal_programs(const char *comm_name, int sig)
+{
+    DIR *proc = opendir("/proc");
+    struct dirent *e;
+    while (proc && (e = readdir(proc)) != NULL) {
+        char path[300], comm[32];
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        snprintf(path, sizeof path, "/proc/%.255s/comm", e->d_name);
+        base_read_line(path, comm, sizeof comm);
+        if (!strcmp(comm, comm_name)) kill(atoi(e->d_name), sig);
+    }
+    if (proc) closedir(proc);
 }
 
 static void child_signal(pid_t pid, unsigned flags, int sig)

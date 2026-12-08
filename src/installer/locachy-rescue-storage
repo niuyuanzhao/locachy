@@ -39,11 +39,6 @@ class RescueError(Exception):
     pass
 
 
-def failure(error):
-    """A RescueError's own text; any other exception only by type (no child diagnostics)."""
-    return str(error).rstrip(".") if isinstance(error, RescueError) else type(error).__name__
-
-
 def command(argv, secret=None, allowed=(0,)):
     """Never include child diagnostics (or exception repr) in the JSON/logs."""
     try:
@@ -68,12 +63,6 @@ def json_command(argv, key, allowed=(0,)):
         return value[key]
     except (ValueError, TypeError):
         raise RescueError(argv[0] + " returned invalid structured data.") from None
-
-
-def flatten(nodes):
-    for node in nodes:
-        yield node
-        yield from flatten(node.get("children") or [])
 
 
 def inventory():
@@ -105,7 +94,12 @@ def probe(path):
 
 
 def mounts():
-    return list(flatten(json_command(FINDMNT, "filesystems")))
+    out, stack = [], list(reversed(json_command(FINDMNT, "filesystems")))
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        stack.extend(reversed(node.get("children") or []))
+    return out
 
 
 def root_candidates(devices):
@@ -133,16 +127,17 @@ def unused(node, devices):
         raise RescueError("Selected device is already mounted or has no stable identity.")
 
 
-def check_root(node, devices):
+def _check_luks_node(node, devices, label, role):
     unused(node, devices)
     meta = probe(node["path"])
-    if (meta.get("TYPE"), meta.get("LABEL"), meta.get("VERSION")) != ("crypto_LUKS", "locachy-crypt", "2"):
-        raise RescueError("Selected root is not a LOCachy LUKS2 volume.")
+    if (meta.get("TYPE"), meta.get("LABEL"), meta.get("VERSION")) != ("crypto_LUKS", label, "2"):
+        raise RescueError(f"{role} is not a LOCachy LUKS2 volume.")
     uuid = meta.get("UUID", "")
     if not UUID.fullmatch(uuid) or uuid != node.get("uuid"):
-        raise RescueError("Root LUKS UUID changed or is missing.")
+        raise RescueError(f"{'Root' if label == 'locachy-crypt' else 'Swap'} LUKS UUID changed or is missing.")
     if sum(n.get("uuid") == uuid for n in devices.values()) != 1:
-        raise RescueError("Root LUKS UUID is not unique; no device was guessed.")
+        raise RescueError("Root LUKS UUID is not unique; no device was guessed."
+                          if label == "locachy-crypt" else "Swap LUKS UUID is not unique.")
     return uuid
 
 
@@ -181,7 +176,26 @@ class Storage:
                     self.data = json.load(stream)
             except FileNotFoundError:
                 pass
-            self.validate_state()
+            if self.data is not None:
+                d = self.data
+                if (not isinstance(d, dict) or d.get("version") != 1
+                        or not re.fullmatch(r"[0-9a-f]{32}", d.get("session", ""))
+                        or not UUID.fullmatch(d.get("uuid", ""))
+                        or not isinstance(d.get("device"), str) or not d["device"].startswith("/dev/")
+                        or d.get("mode") not in ("closed", "readonly", "readwrite")):
+                    raise RescueError("Invalid Rescue storage state; resources left untouched.")
+                for role in ("root", "swap"):
+                    r = d.get(role)
+                    if r is not None and (not isinstance(r, dict) or r.get("name") != f"locachy-rescue-{d['session']}-{role}"
+                                          or not UUID.fullmatch(r.get("uuid", ""))
+                                          or not isinstance(r.get("opened"), bool)):
+                        raise RescueError("Invalid Rescue resource ownership; resources left untouched.")
+                for role, target in (("mount", self.target), ("esp_mount", self.target / "efi")):
+                    record = d.get(role)
+                    if record is not None and (not isinstance(record, dict) or record.get("target") != str(target)
+                                               or not isinstance(record.get("source"), str)
+                                               or not re.fullmatch(r"[0-9]+:[0-9]+", record.get("maj:min", ""))):
+                        raise RescueError("Invalid Rescue mount ownership; resources left untouched.")
             return self
         except BlockingIOError:
             self.__exit__(None, None, None)
@@ -194,30 +208,6 @@ class Storage:
         if self.lock_fd is not None:
             os.close(self.lock_fd)
             self.lock_fd = None
-
-    def validate_state(self):
-        if self.data is None:
-            return
-        d = self.data
-        if (not isinstance(d, dict) or d.get("version") != 1
-                or not re.fullmatch(r"[0-9a-f]{32}", d.get("session", ""))
-                or not UUID.fullmatch(d.get("uuid", ""))
-                or not isinstance(d.get("device"), str) or not d["device"].startswith("/dev/")
-                or d.get("mode") not in ("closed", "readonly", "readwrite")):
-            raise RescueError("Invalid Rescue storage state; resources left untouched.")
-        for role in ("root", "swap"):
-            r = d.get(role)
-            if r is not None and (not isinstance(r, dict) or r.get("name") != self.mapper_name(role)
-                                  or not UUID.fullmatch(r.get("uuid", ""))
-                                  or not isinstance(r.get("opened"), bool)):
-                raise RescueError("Invalid Rescue resource ownership; resources left untouched.")
-
-        for role, target in (("mount", self.target), ("esp_mount", self.target / "efi")):
-            record = d.get(role)
-            if record is not None and (not isinstance(record, dict) or record.get("target") != str(target)
-                                       or not isinstance(record.get("source"), str)
-                                       or not re.fullmatch(r"[0-9]+:[0-9]+", record.get("maj:min", ""))):
-                raise RescueError("Invalid Rescue mount ownership; resources left untouched.")
 
     def save(self):
         if self.data is None:
@@ -232,9 +222,6 @@ class Storage:
                 indent=None, sort_keys=False, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
-
-    def mapper_name(self, role):
-        return "locachy-rescue-" + self.data["session"] + "-" + role
 
     def mapper_identity(self, resource):
         path = "/dev/mapper/" + resource["name"]
@@ -255,8 +242,8 @@ class Storage:
         return identity
 
     def open_mapper(self, role, node, key, readonly=True):
-        resource = {"name": self.mapper_name(role), "device": node["path"], "uuid": node["uuid"],
-                    "readonly": readonly, "identity": None, "opened": False}
+        resource = {"name": f"locachy-rescue-{self.data['session']}-{role}", "device": node["path"],
+                    "uuid": node["uuid"], "readonly": readonly, "identity": None, "opened": False}
         path = "/dev/mapper/" + resource["name"]
         if os.path.lexists(path):
             raise RescueError("Rescue mapper name already exists; not adopted.")
@@ -334,35 +321,15 @@ class Storage:
         elif self.data["mode"] == "readwrite":
             raise RescueError("Write repair requires the identified ESP to remain mounted.")
 
-    def mapper_users(self, identity, own_mount):
-        """Why an owned mapper is used outside this instance, or "" if it is not.
+    def close(self):
+        """Undo only what this instance created, in reverse creation order.
 
-        Other mounts of its filesystem (bind mounts included), active swap and
-        stacked holders count; own_mount, the root mount this instance made,
-        does not.
+        Every check runs before the first change. No force, lazy, recursive or
+        external unmounts and no deferred close: the first failing step raises
+        its own error, and the journal keeps what is not yet undone for a retry.
         """
-        others = [m for m in mounts() if m.get("maj:min") == identity["maj:min"]
-                  and not (own_mount and m.get("id") == own_mount.get("id"))]
-        if others:
-            return "is mounted elsewhere (" + str(len(others)) + " mount(s))"
-        devices = inventory()
-        node = next((n for n in devices.values() if n.get("maj:min") == identity["maj:min"]), None)
-        if node is None:
-            return "is missing from the block device inventory"
-        own = str(self.target) if own_mount else None
-        if any(point and point != own for point in node.get("mountpoints") or []):
-            return "is in use outside Rescue (mounted or active as swap)"
-        if any(n.get("parent") == node["path"] for n in devices.values()):
-            return "is held by another block device"
-        return ""
-
-    def close_preflight(self):
-        """Verify every owned resource before the first change.
-
-        Raises, having touched nothing, when a resource is not owned or is used
-        outside this instance: nested mounts, other mounts of the ESP, other
-        mounts, swap use or holders of an owned mapper.
-        """
+        if not self.data:
+            return
         root_mount = self.checked_mount()  # also refuses nested mounts
         esp_mount = self.checked_mount("esp_mount")
         if esp_mount and any(m.get("maj:min") == esp_mount.get("maj:min") and m.get("id") != esp_mount.get("id")
@@ -375,34 +342,32 @@ class Storage:
             # before this session and its LUKS DM_UUID now matches exactly.
             identities[role] = self.mapper_identity(resource) if resource else None
             if identities[role]:
-                reason = self.mapper_users(identities[role], root_mount if role == "root" else None)
+                own_mount = root_mount if role == "root" else None
+                others = [m for m in mounts() if m.get("maj:min") == identities[role]["maj:min"]
+                          and not (own_mount and m.get("id") == own_mount.get("id"))]
+                reason = f"is mounted elsewhere ({len(others)} mount(s))" if others else ""
+                if not reason:
+                    devices = inventory()
+                    node = next((n for n in devices.values() if n.get("maj:min") == identities[role]["maj:min"]), None)
+                    own = str(self.target) if own_mount else None
+                    if node is None:
+                        reason = "is missing from the block device inventory"
+                    elif any(point and point != own for point in node.get("mountpoints") or []):
+                        reason = "is in use outside Rescue (mounted or active as swap)"
+                    elif any(n.get("parent") == node["path"] for n in devices.values()):
+                        reason = "is held by another block device"
                 if reason:
                     raise RescueError("Owned " + role + " mapper " + reason + "; nothing was unmounted or closed.")
-        return root_mount, esp_mount, identities
-
-    def close_mapper(self, role, identity):
-        if identity:
-            command(["cryptsetup", "close", self.data[role]["name"]])
-        self.data[role] = None
-        self.save()
-
-    def close(self):
-        """Undo only what this instance created, in reverse creation order.
-
-        Every check runs before the first change. No force, lazy, recursive or
-        external unmounts and no deferred close: the first failing step raises
-        its own error, and the journal keeps what is not yet undone for a retry.
-        """
-        if not self.data:
-            return
-        root_mount, esp_mount, identities = self.close_preflight()
         # Teardown starts here: after a failure the target reports "closed"
         # with cleanup pending, never a mode that no longer holds.
         self.data["mode"] = "closed"
         self.save()
         # unlock() opens the root mapper, mounts root, mounts the ESP, then
         # opens the swap mapper; undo exactly that backwards.
-        self.close_mapper("swap", identities["swap"])
+        if identities["swap"]:
+            command(["cryptsetup", "close", self.data["swap"]["name"]])
+        self.data["swap"] = None
+        self.save()
         if esp_mount:
             command(["umount", "--", str(self.target / "efi")])
         self.data["esp_mount"] = None
@@ -411,7 +376,10 @@ class Storage:
             command(["umount", "--", str(self.target)])
         self.data["mount"] = None
         self.save()
-        self.close_mapper("root", identities["root"])
+        if identities["root"]:
+            command(["cryptsetup", "close", self.data["root"]["name"]])
+        self.data["root"] = None
+        self.save()
         self.data = None
         self.save()
 
@@ -439,93 +407,6 @@ class Storage:
             raise RescueError("Mounted filesystem is not a LOCachy installation.")
         self.target_file("etc/locachy/rc.conf")
 
-    def associations(self, devices, root):
-        entries = []
-        fstab = self.target_file("etc/fstab", optional=True)
-        if fstab:
-            entries = json_command(["findmnt", "--fstab", "--tab-file", str(fstab), "--json", "--list",
-                                    "--output", "SOURCE,TARGET,FSTYPE"], "filesystems", allowed=(0, 1))
-        chosen = {}
-        for role, label in (("esp", "LOCACHY_EFI"), ("swap", "locachy-swap-crypt")):
-            refs = [e["source"] for e in entries if (e.get("target") == "/efi" if role == "esp"
-                                                     else e.get("fstype") == "swap")]
-            if len(refs) > 1:
-                if role == "esp":
-                    chosen["esp"] = None
-                    chosen["esp_reason"] = "Multiple ESP configuration references; no device was guessed."
-                    continue
-                raise RescueError("Multiple " + role + " references; no device was guessed.")
-            nodes = []
-            if refs and refs[0].startswith(("UUID=", "PARTUUID=", "LABEL=")):
-                tag, value = refs[0].split("=", 1)
-                nodes = [n for n in devices.values() if n.get(tag.lower()) == value.strip('\"')]
-                # An encrypted swap's fstab UUID identifies its inner header.
-                if not nodes and role == "esp":
-                    chosen["esp"] = None
-                    chosen["esp_reason"] = "Referenced ESP UUID/PARTUUID was not found."
-                    continue
-            if not nodes:
-                nodes = [n for n in devices.values() if n.get("label") == label
-                         and root.get("disk") and n.get("disk") == root["disk"]]
-            if len(nodes) > 1:
-                if role == "esp":
-                    chosen["esp"] = None
-                    chosen["esp_reason"] = "Multiple ESP candidates; no device was guessed."
-                    continue
-                raise RescueError("Multiple " + role + " candidates; no device was guessed.")
-            if role == "esp" and refs and not nodes:
-                chosen["esp"] = None
-                chosen["esp_reason"] = "Referenced ESP could not be identified."
-                continue
-            chosen[role] = nodes[0] if nodes else None
-            if role == "swap" and refs:
-                chosen["swap_reference"] = refs[0]
-        return chosen
-
-    def mount_esp(self, esp, readonly):
-        efi = self.target / "efi"
-        info = efi.lstat()
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise RescueError("Target EFI path is not a real directory; ESP was not mounted.")
-        meta = probe(esp["path"])
-        if (meta.get("TYPE") != "vfat" or not meta.get("UUID")
-                or meta["UUID"] != esp.get("uuid") or not esp.get("partuuid")):
-            raise RescueError("Associated ESP is not an identifiable FAT filesystem.")
-        self.data["esp"] = esp["path"]
-        self.data["esp_uuid"] = meta["UUID"]
-        self.data["esp_partuuid"] = esp.get("partuuid", "")
-        self.data["esp_mount"] = {"target": str(efi), "id": None, "source": esp["path"],
-                                   "maj:min": esp["maj:min"], "fstype": "vfat", "uuid": meta["UUID"]}
-        self.save()
-        command(["mount", "-t", "vfat", "-o", "ro" if readonly else "rw", "--", esp["path"], str(efi)])
-        at = [m for m in mounts() if m.get("target") == str(efi)]
-        if len(at) != 1 or any(at[0].get(k) != self.data["esp_mount"].get(k)
-                               for k in ("source", "maj:min", "fstype", "target")):
-            raise RescueError("Mounted ESP identity could not be verified.")
-        self.data["esp_mount"] = {k: at[0][k] for k in ("id", "target", "source", "maj:min", "fstype")}
-        self.data["esp_mount"]["uuid"] = meta["UUID"]
-        self.save()
-
-    def mount_root(self, mapper, readonly):
-        dir_fd = private_directory(self.target)
-        if isinstance(dir_fd, int):
-            os.close(dir_fd)
-        if any(m.get("target") == str(self.target) or m.get("target", "").startswith(str(self.target) + "/")
-               for m in mounts()) or any(self.target.iterdir()):
-            raise RescueError("Rescue mount directory is occupied; left untouched.")
-        identity = self.data["root"]["identity"]
-        self.data["mount"] = {"target": str(self.target), "id": None, "maj:min": identity["maj:min"],
-                              "fstype": "ext4", "source": mapper}
-        self.save()
-        command(["mount", "-t", "ext4", "-o", "ro,noload" if readonly else "rw", "--", mapper, str(self.target)])
-        at = [m for m in mounts() if m.get("target") == str(self.target)]
-        if len(at) != 1 or at[0].get("maj:min") != identity["maj:min"] or at[0].get("fstype") != "ext4":
-            raise RescueError("Mounted root identity could not be verified.")
-        self.data["mount"] = {k: at[0][k] for k in ("id", "target", "source", "maj:min", "fstype")}
-        self.save()
-        if ("ro" if readonly else "rw") not in at[0].get("options", "").split(","):
-            raise RescueError("Root mount access mode could not be verified.")
-
     def unlock(self, device, key, readonly=True, expected=None):
         if self.data:
             raise RescueError("Close the current target before opening another.")
@@ -538,7 +419,7 @@ class Storage:
         node = next((n for n in candidates if n["path"] == device), None)
         if node is None:
             raise RescueError("Selected device is not a scanned LOCachy encrypted root.")
-        uuid = check_root(node, devices)
+        uuid = _check_luks_node(node, devices, "locachy-crypt", "Selected root")
         if expected and uuid != expected["uuid"]:
             raise RescueError("Root LUKS identity changed; repair was not enabled.")
         self.data = {"version": 1, "session": secrets.token_hex(16), "device": device, "uuid": uuid,
@@ -552,9 +433,60 @@ class Storage:
             if expected and inner["UUID"] != expected.get("filesystem_uuid"):
                 raise RescueError("Root filesystem UUID changed; repair was not enabled.")
             self.data["filesystem_uuid"] = inner["UUID"]
-            self.mount_root(mapper, readonly)
+            dir_fd = private_directory(self.target)
+            if isinstance(dir_fd, int):
+                os.close(dir_fd)
+            if any(m.get("target") == str(self.target) or m.get("target", "").startswith(str(self.target) + "/")
+                   for m in mounts()) or any(self.target.iterdir()):
+                raise RescueError("Rescue mount directory is occupied; left untouched.")
+            identity = self.data["root"]["identity"]
+            self.data["mount"] = {"target": str(self.target), "id": None, "maj:min": identity["maj:min"],
+                                  "fstype": "ext4", "source": mapper}
+            self.save()
+            command(["mount", "-t", "ext4", "-o", "ro,noload" if readonly else "rw", "--", mapper, str(self.target)])
+            at = [m for m in mounts() if m.get("target") == str(self.target)]
+            if len(at) != 1 or at[0].get("maj:min") != identity["maj:min"] or at[0].get("fstype") != "ext4":
+                raise RescueError("Mounted root identity could not be verified.")
+            self.data["mount"] = {k: at[0][k] for k in ("id", "target", "source", "maj:min", "fstype")}
+            self.save()
+            if ("ro" if readonly else "rw") not in at[0].get("options", "").split(","):
+                raise RescueError("Root mount access mode could not be verified.")
             self.check_identity()
-            related = self.associations(devices, node)
+            fstab = self.target_file("etc/fstab", optional=True)
+            entries = (json_command(["findmnt", "--fstab", "--tab-file", str(fstab), "--json", "--list",
+                                     "--output", "SOURCE,TARGET,FSTYPE"], "filesystems", allowed=(0, 1))
+                       if fstab else [])
+            related = {}
+            for role, label in (("esp", "LOCACHY_EFI"), ("swap", "locachy-swap-crypt")):
+                refs = [e["source"] for e in entries if (e.get("target") == "/efi" if role == "esp"
+                                                         else e.get("fstype") == "swap")]
+                if len(refs) > 1:
+                    if role == "esp":
+                        related.update(esp=None, esp_reason="Multiple ESP configuration references; no device was guessed.")
+                        continue
+                    raise RescueError("Multiple " + role + " references; no device was guessed.")
+                nodes = []
+                if refs and refs[0].startswith(("UUID=", "PARTUUID=", "LABEL=")):
+                    tag, value = refs[0].split("=", 1)
+                    nodes = [n for n in devices.values() if n.get(tag.lower()) == value.strip('\"')]
+                    # An encrypted swap's fstab UUID identifies its inner header.
+                    if not nodes and role == "esp":
+                        related.update(esp=None, esp_reason="Referenced ESP UUID/PARTUUID was not found.")
+                        continue
+                if not nodes:
+                    nodes = [n for n in devices.values() if n.get("label") == label
+                             and node.get("disk") and n.get("disk") == node["disk"]]
+                if len(nodes) > 1:
+                    if role == "esp":
+                        related.update(esp=None, esp_reason="Multiple ESP candidates; no device was guessed.")
+                        continue
+                    raise RescueError("Multiple " + role + " candidates; no device was guessed.")
+                if role == "esp" and refs and not nodes:
+                    related.update(esp=None, esp_reason="Referenced ESP could not be identified.")
+                    continue
+                related[role] = nodes[0] if nodes else None
+                if role == "swap" and refs:
+                    related["swap_reference"] = refs[0]
             esp = related["esp"]
             self.data["esp_reason"] = related.get("esp_reason", "No unique associated ESP was found.") if not esp else ""
             if esp:
@@ -577,18 +509,30 @@ class Storage:
             if not esp and not readonly:
                 raise RescueError("Write repair requires a uniquely identified, available ESP and a safe /efi directory.")
             if esp:
-                self.mount_esp(esp, readonly)
+                efi = self.target / "efi"
+                info = efi.lstat()
+                if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    raise RescueError("Target EFI path is not a real directory; ESP was not mounted.")
+                meta = probe(esp["path"])
+                if (meta.get("TYPE") != "vfat" or not meta.get("UUID")
+                        or meta["UUID"] != esp.get("uuid") or not esp.get("partuuid")):
+                    raise RescueError("Associated ESP is not an identifiable FAT filesystem.")
+                self.data.update(esp=esp["path"], esp_uuid=meta["UUID"], esp_partuuid=esp.get("partuuid", ""),
+                                 esp_mount={"target": str(efi), "id": None, "source": esp["path"],
+                                            "maj:min": esp["maj:min"], "fstype": "vfat", "uuid": meta["UUID"]})
+                self.save()
+                command(["mount", "-t", "vfat", "-o", "ro" if readonly else "rw", "--", esp["path"], str(efi)])
+                at = [m for m in mounts() if m.get("target") == str(efi)]
+                if len(at) != 1 or any(at[0].get(k) != self.data["esp_mount"].get(k)
+                                       for k in ("source", "maj:min", "fstype", "target")):
+                    raise RescueError("Mounted ESP identity could not be verified.")
+                self.data["esp_mount"] = {k: at[0][k] for k in ("id", "target", "source", "maj:min", "fstype")}
+                self.data["esp_mount"]["uuid"] = meta["UUID"]
+                self.save()
             self.data["repair_blocked"] = not bool(esp)
             swap = related["swap"]
             if swap:
-                unused(swap, devices)
-                meta = probe(swap["path"])
-                if (meta.get("TYPE"), meta.get("LABEL"), meta.get("VERSION")) != ("crypto_LUKS", "locachy-swap-crypt", "2"):
-                    raise RescueError("Associated swap is not a LOCachy LUKS2 volume.")
-                if not UUID.fullmatch(meta.get("UUID", "")) or meta["UUID"] != swap.get("uuid"):
-                    raise RescueError("Swap LUKS UUID changed or is missing.")
-                if sum(n.get("uuid") == meta["UUID"] for n in devices.values()) != 1:
-                    raise RescueError("Swap LUKS UUID is not unique.")
+                _check_luks_node(swap, devices, "locachy-swap-crypt", "Associated swap")
                 swap_mapper = self.open_mapper("swap", swap, key, readonly=True)
                 inner_swap = probe(swap_mapper)
                 if inner_swap.get("TYPE") not in ("swap", "swsuspend") or inner_swap.get("LABEL") != "locachy-swap":
@@ -607,8 +551,10 @@ class Storage:
             try:
                 self.close()
             except (RescueError, OSError, ValueError, UnicodeError) as cleanup:
-                raise RescueError("Open failed (" + failure(error) + ") and cleanup is incomplete ("
-                                  + failure(cleanup) + "); retry close. No external resources were removed.") from None
+                err_txt = str(error).rstrip(".") if isinstance(error, RescueError) else type(error).__name__
+                cln_txt = str(cleanup).rstrip(".") if isinstance(cleanup, RescueError) else type(cleanup).__name__
+                raise RescueError("Open failed (" + err_txt + ") and cleanup is incomplete ("
+                                  + cln_txt + "); retry close. No external resources were removed.") from None
             raise
 
     def enable_repair(self, key, confirm):
@@ -635,30 +581,10 @@ class Storage:
                                         and any(d.get(k) for k in ("root", "swap", "mount", "esp_mount")))},
                 "devices": devices or [], "output": output, "error": error}
 
-    def target_terminal(self):
-        if not self.data or self.data["mode"] != "readwrite":
-            raise RescueError("Target terminal requires explicitly confirmed write repair.")
-        self.verify_mode()
-        # Ownership stays on disk. Do not carry the flock into the terminal;
-        # external mounts/busy files are checked by later cleanup operations.
-        os.execve("/usr/bin/arch-chroot", ["arch-chroot", str(self.target), "/bin/bash"], ENV)
-
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise RescueError("Invalid Rescue storage arguments.")
-
-
-def make_parser():
-    parser = Parser(description=__doc__)
-    sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("status", "scan", "close", "disable-repair", "target-terminal"):
-        sub.add_parser(name)
-    unlock = sub.add_parser("unlock-readonly")
-    unlock.add_argument("device", nargs="?")
-    repair = sub.add_parser("enable-repair")
-    repair.add_argument("--confirm", action="store_true")
-    return parser
 
 
 def read_key():
@@ -671,7 +597,13 @@ def read_key():
 def main(argv=None):
     storage = Storage()
     try:
-        args = make_parser().parse_args(argv)
+        parser = Parser(description=__doc__)
+        lsys.add_subcommands(parser.add_subparsers(dest="action", required=True), {
+            **{name: {} for name in ("status", "scan", "close", "disable-repair", "target-terminal")},
+            "unlock-readonly": dict(args=(("device", dict(nargs="?")),)),
+            "enable-repair": dict(args=(("--confirm", dict(action="store_true")),)),
+        })
+        args = parser.parse_args(argv)
         if os.geteuid() != 0:
             raise RescueError("Rescue storage must run as root.")
         os.umask(0o077)
@@ -690,7 +622,12 @@ def main(argv=None):
             elif args.action in ("close", "disable-repair"):
                 storage.close()
             elif args.action == "target-terminal":
-                storage.target_terminal()
+                if not storage.data or storage.data["mode"] != "readwrite":
+                    raise RescueError("Target terminal requires explicitly confirmed write repair.")
+                storage.verify_mode()
+                # Ownership stays on disk. Do not carry the flock into the terminal;
+                # external mounts/busy files are checked by later cleanup operations.
+                os.execve("/usr/bin/arch-chroot", ["arch-chroot", str(storage.target), "/bin/bash"], ENV)
             result = storage.result(devices=devices)
     except RescueError as error:
         result = storage.result(ok=False, error=str(error))

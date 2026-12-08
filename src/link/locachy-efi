@@ -57,10 +57,9 @@ def command(args):
     return result.stdout
 
 
-def mounted(path):
-    data = json.loads(command(["findmnt", "--json", "--mountpoint", str(path),
-                               "--output", "TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN"]))
-    mounts = data.get("filesystems", [])
+def _mounted(path):
+    mounts = json.loads(command(["findmnt", "--json", "--mountpoint", str(path),
+                                 "--output", "TARGET,SOURCE,FSTYPE,OPTIONS,MAJ:MIN"])).get("filesystems", [])
     if len(mounts) != 1 or Path(mounts[0]["target"]) != path:
         raise RuntimeError(f"{path}: an explicit filesystem mount is required")
     return mounts[0]
@@ -74,35 +73,11 @@ def private_namespace():
         return False
 
 
-def variables_mount():
-    """The EFI variables' mount. Under `ip netns exec` (pacman's downloads in
-    locachy-net, so every hook pacman runs: make.sh --boot, locachy-boot, this)
-    /sys is a sysfs of that network namespace's own, without efivarfs. There,
-    in that private mount namespace and never in the system's, it is mounted
-    again as process 1 mounts it at boot (init.c, switch_root)."""
-    try:
-        return mounted(EFIVARS)
-    except RuntimeError:
-        if not private_namespace():
-            raise RuntimeError(f"{EFIVARS}: efivarfs is not mounted") from None
-    command(["mount", "-t", "efivarfs", "-o", "nosuid,nodev,noexec", "efivarfs", str(EFIVARS)])
-    return mounted(EFIVARS)
-
-
-def block(path):
-    data = json.loads(command(["lsblk", "--json", "--nodeps", "--paths", "--properties-by", "blkid", "--output",
-                               "PATH,TYPE,PKNAME,PARTN,PARTUUID,PARTTYPE,PTTYPE,MAJ:MIN", path]))
-    devices = data.get("blockdevices", [])
-    if len(devices) != 1:
-        raise RuntimeError(f"{path}: one block device is required")
-    return devices[0]
-
-
 def esp_target(path):
     path = Path(os.path.abspath(path))
     if path.resolve() != path:
         raise RuntimeError(f"{path}: linked mount paths are not accepted")
-    fs = mounted(path)
+    fs = _mounted(path)
     if fs.get("fstype") != "vfat":
         raise RuntimeError(f"{path}: not a FAT ESP")
     loader = path / "EFI/locachy/locachy.efi"
@@ -112,7 +87,12 @@ def esp_target(path):
     info = os.stat(source)
     if not stat.S_ISBLK(info.st_mode) or f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}" != fs.get("maj:min"):
         raise RuntimeError(f"{source}: mount/block identity mismatch")
-    part = block(source)
+    lsblk_cmd = ["lsblk", "--json", "--nodeps", "--paths", "--properties-by", "blkid", "--output",
+                 "PATH,TYPE,PKNAME,PARTN,PARTUUID,PARTTYPE,PTTYPE,MAJ:MIN"]
+    parts = json.loads(command([*lsblk_cmd, source])).get("blockdevices", [])
+    if len(parts) != 1:
+        raise RuntimeError(f"{source}: one block device is required")
+    part = parts[0]
     if part.get("type") != "part" or part.get("maj:min") != fs.get("maj:min") or \
             str(part.get("parttype", "")).lower() != ESP_TYPE or part.get("pttype") != "gpt":
         raise RuntimeError(f"{source}: a GPT EFI System Partition is required")
@@ -122,7 +102,10 @@ def esp_target(path):
     except (KeyError, ValueError, TypeError) as e:
         raise RuntimeError(f"{source}: missing partition number or GPT UUID") from e
     parent = part.get("pkname") or ""
-    if number < 1 or not parent.startswith("/dev/") or block(parent).get("type") != "disk":
+    if number < 1 or not parent.startswith("/dev/"):
+        raise RuntimeError(f"{source}: unsupported parent disk")
+    disks = json.loads(command([*lsblk_cmd, parent])).get("blockdevices", [])
+    if len(disks) != 1 or disks[0].get("type") != "disk":
         raise RuntimeError(f"{source}: unsupported parent disk")
     return parent, number, guid
 
@@ -175,7 +158,15 @@ def entries(text):
 def require_writable_efivars():
     if not EFI.is_dir():
         raise RuntimeError("not booted in UEFI mode")
-    variables = variables_mount()
+    # Under `ip netns exec` /sys has its own sysfs without efivarfs; mount it
+    # again only inside that private mount namespace, never in process 1's.
+    try:
+        variables = _mounted(EFIVARS)
+    except RuntimeError:
+        if not private_namespace():
+            raise RuntimeError(f"{EFIVARS}: efivarfs is not mounted") from None
+        command(["mount", "-t", "efivarfs", "-o", "nosuid,nodev,noexec", "efivarfs", str(EFIVARS)])
+        variables = _mounted(EFIVARS)
     if variables.get("fstype") != "efivarfs" or "rw" not in variables.get("options", "").split(",") or \
             not os.access(EFIVARS, os.W_OK):
         raise RuntimeError("EFI variables are unavailable or read-only")

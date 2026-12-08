@@ -16,7 +16,6 @@ import re
 import selectors
 import signal
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -91,17 +90,14 @@ def mounts():
 
 def ensure_fuse_conf(path=None):
     """Idempotently ensure user_allow_other is present in fuse.conf without following symlinks."""
-    target = FUSE_CONF if path is None else Path(path)
-
-    def transform(original):
-        data = b"" if original is None else original
-        if re.search(rb"^[ \t]*user_allow_other[ \t]*(?:#[^\r\n]*)?\r?$", data, re.M):
-            return locachy_config.UNCHANGED
-        if data and not data.endswith(b"\n"):
-            data += b"\n"
-        return data + b"user_allow_other\n"
-
-    locachy_config.transaction(target, transform)
+    locachy_config.transaction(
+        FUSE_CONF if path is None else Path(path),
+        lambda orig: (
+            locachy_config.UNCHANGED
+            if re.search(rb"^[ \t]*user_allow_other[ \t]*(?:#[^\r\n]*)?\r?$", orig or b"", re.M)
+            else ((orig or b"") + (b"\n" if orig and not orig.endswith(b"\n") else b"") + b"user_allow_other\n")
+        ),
+    )
 
 
 def make_directory(path, uid, gid, mode):
@@ -133,33 +129,26 @@ def mount_command(user, remote, point, rc_socket, config):
     return network_command(user_command(user, args))
 
 
-class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path, timeout=2):
-        super().__init__("localhost", timeout=timeout)
-        self.path = str(path)
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
-
-
 def rc(path, operation, params=None):
-    conn = UnixHTTP(path)
-    try:
-        conn.request("POST", "/" + operation, json.dumps(params or {}), {"Content-Type": "application/json"})
-        response = conn.getresponse()
+    payload = json.dumps(params or {}).encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2)
+        sock.connect(str(path))
+        sock.sendall(
+            f"POST /{operation} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii") + payload
+        )
+        response = http.client.HTTPResponse(sock)
+        response.begin()
         body = response.read(LIMIT + 1)
-        if len(body) > LIMIT:
-            raise CloudError("rclone control response is too large")
-        result = json.loads(body)
-        if not isinstance(result, dict):
-            raise CloudError("invalid rclone control response")
-        if response.status != 200 or result.get("error"):
-            raise CloudError(str(result.get("error") or "rclone control failed"))
-        return result
-    finally:
-        conn.close()
+    if len(body) > LIMIT:
+        raise CloudError("rclone control response is too large")
+    result = json.loads(body)
+    if not isinstance(result, dict):
+        raise CloudError("invalid rclone control response")
+    if response.status != 200 or result.get("error"):
+        raise CloudError(str(result.get("error") or "rclone control failed"))
+    return result
 
 
 def error_kind(message):
@@ -268,11 +257,7 @@ class Service:
     @stopping.setter
     def stopping(self, value):
         self._stopping = bool(value)
-        if self._stopping:
-            self.wake()
-
-    def wake(self):
-        if self._wakeup_w is not None:
+        if self._stopping and self._wakeup_w is not None:
             try:
                 os.write(self._wakeup_w, b"\x00")
             except OSError:
@@ -289,19 +274,6 @@ class Service:
         except OSError:
             return None
 
-    def _init_inotify(self):
-        try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-        except (OSError, AttributeError):
-            return
-        if fd < 0:
-            return
-        self._libc = libc
-        self.inotify_fd = fd
-        self.selector.register(fd, selectors.EVENT_READ, "inotify")
-        self._update_config_watch()
-
     def _update_config_watch(self):
         if self.inotify_fd is None or self._libc is None:
             return
@@ -314,32 +286,10 @@ class Service:
             return
         if self._config_wd is not None:
             self._libc.inotify_rm_watch(self.inotify_fd, self._config_wd)
-            self._config_wd = None
-            self._config_watch_path = None
+            self._config_wd = self._config_watch_path = None
         wd = self._libc.inotify_add_watch(self.inotify_fd, os.fsencode(target), CONFIG_WATCH_MASK)
         if wd >= 0:
-            self._config_wd = wd
-            self._config_watch_path = target
-
-    def _watch_remote_log(self, remote):
-        if self.inotify_fd is None or self._libc is None or remote.name in self._log_wds:
-            return
-        wd = self._libc.inotify_add_watch(self.inotify_fd, os.fsencode(remote.directory), IN_MODIFY)
-        if wd >= 0:
-            self._log_wds[remote.name] = wd
-
-    def _unwatch_remote_log(self, name):
-        wd = self._log_wds.pop(name, None)
-        if wd is not None and self.inotify_fd is not None and self._libc is not None:
-            self._libc.inotify_rm_watch(self.inotify_fd, wd)
-
-    def _handle_inotify(self):
-        if self.inotify_fd is None:
-            return
-        self._drain_fd(self.inotify_fd)
-        self._update_config_watch()
-        if self._config_signature() != self.config_sig:
-            self.discover_needed = True
+            self._config_wd, self._config_watch_path = wd, target
 
     def write_status(self):
         rows = [public_row(r) for r in sorted(self.remotes.values(), key=lambda r: r.name)]
@@ -348,14 +298,13 @@ class Service:
         locachy_config.atomic_write_bytes(STATUS, text.encode("utf-8"), 0o644, dir_fsync=False)
 
     def notify(self, remote):
+        gdbus = ["gdbus", "call", "--address", "unix:path=/run/user/0/bus", "--dest", "org.freedesktop.Notifications",
+                 "--object-path", "/org/freedesktop/Notifications", "--method"]
         if remote.state == "ready":
             if remote.notification_id:
                 try:
-                    subprocess.run(["gdbus", "call", "--address", "unix:path=/run/user/0/bus",
-                                    "--dest", "org.freedesktop.Notifications", "--object-path",
-                                    "/org/freedesktop/Notifications", "--method",
-                                    "org.freedesktop.Notifications.CloseNotification", str(remote.notification_id)],
-                                   capture_output=True, timeout=2)
+                    subprocess.run([*gdbus, "org.freedesktop.Notifications.CloseNotification",
+                                    str(remote.notification_id)], capture_output=True, timeout=2)
                 except (OSError, subprocess.SubprocessError):
                     pass
             remote.notified, remote.notification_id = "", 0
@@ -363,11 +312,10 @@ class Service:
         if remote.reason not in REASONS or remote.notified == remote.reason:
             return
         try:
-            result = subprocess.run([
-                "gdbus", "call", "--address", "unix:path=/run/user/0/bus", "--dest", "org.freedesktop.Notifications",
-                "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify",
-                "Cloud drives", str(remote.notification_id), "", f"Cloud drive: {remote.name}",
-                REASONS[remote.reason], "[]", "{}", "10000"], capture_output=True, text=True, timeout=2)
+            result = subprocess.run(
+                [*gdbus, "org.freedesktop.Notifications.Notify", "Cloud drives", str(remote.notification_id), "",
+                 f"Cloud drive: {remote.name}", REASONS[remote.reason], "[]", "{}", "10000"],
+                capture_output=True, text=True, timeout=2)
             if result.returncode == 0:
                 match = re.fullmatch(r"\(uint32 (\d+),\)\s*", result.stdout)
                 remote.notification_id = int(match[1]) if match else 0
@@ -407,7 +355,15 @@ class Service:
                 self._prev_wakeup = signal.set_wakeup_fd(self._wakeup_w, warn_on_full_buffer=False)
             except ValueError:
                 self._prev_wakeup = None
-        self._init_inotify()
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        except (OSError, AttributeError):
+            fd = -1
+        if fd >= 0:
+            self._libc, self.inotify_fd = libc, fd
+            self.selector.register(fd, selectors.EVENT_READ, "inotify")
+            self._update_config_watch()
         self.write_status()
 
     def discover(self):
@@ -453,7 +409,10 @@ class Service:
             os.fchmod(fd, 0o600)
             remote.log = os.fdopen(fd, "a+b", buffering=0)
             remote.log_offset, remote.log_tail = os.fstat(fd).st_size, b""
-            self._watch_remote_log(remote)
+            if self.inotify_fd is not None and self._libc is not None and remote.name not in self._log_wds:
+                wd = self._libc.inotify_add_watch(self.inotify_fd, os.fsencode(remote.directory), IN_MODIFY)
+                if wd >= 0:
+                    self._log_wds[remote.name] = wd
             remote.process = subprocess.Popen(mount_command(self.user, remote.name, remote.point,
                                                              remote.rc_socket, self.config),
                                               stdin=subprocess.DEVNULL, stdout=remote.log, stderr=remote.log,
@@ -580,49 +539,18 @@ class Service:
             self.reply(client, {"ok": False, "state": error_kind(str(e)),
                                 "reason": REASONS[error_kind(str(e))]})
 
-    def jobs(self):
-        for remote in self.remotes.values():
-            if not remote.job:
-                continue
-            jobid, directory, client, deadline = remote.job
-            try:
-                job = rc(remote.rc_socket, "job/status", {"jobid": jobid})
-                if not job.get("finished"):
-                    if time.monotonic() < deadline:
-                        continue
-                    try:
-                        rc(remote.rc_socket, "job/stop", {"jobid": jobid})
-                    except (OSError, ValueError, CloudError, http.client.HTTPException):
-                        pass
-                    raise CloudError("context deadline exceeded")
-                if not job.get("success") or job.get("error"):
-                    raise CloudError(str(job.get("error") or "refresh failed"))
-                refresh_output(job.get("output", {}), directory)
-                remote.state, remote.reason, remote.last_success = "ready", "", int(time.time())
-                self.notify(remote)
-                self.reply(client, {"ok": True, "state": "ready"})
-            except (OSError, ValueError, CloudError, http.client.HTTPException) as e:
-                self.failed(remote, e)
-                self.reply(client, {"ok": False, "state": remote.reason, "reason": REASONS[remote.reason]})
-            remote.job = None
-            self.write_status()
-
     def tick(self):
         now = time.monotonic()
         sig = self._config_signature()
         changed = sig[0] if sig is not None else 0
-        need_discover = self.discover_needed or sig != self.config_sig or changed != self.config_changed
-        if not need_discover and self.discover_retry_at and now >= self.discover_retry_at:
-            need_discover = True
-        if not need_discover and self.inotify_fd is None and now >= self.next_discovery:
-            need_discover = True
+        need_discover = (self.discover_needed or sig != self.config_sig or changed != self.config_changed
+                         or (self.discover_retry_at and now >= self.discover_retry_at)
+                         or (self.inotify_fd is None and now >= self.next_discovery))
         if need_discover:
-            self.discover_needed = False
-            self.next_discovery = now + 3
+            self.discover_needed, self.next_discovery = False, now + 3
             try:
                 wanted = set(self.discover())
-                self.discover_retry_at = 0
-                self.config_sig = sig
+                self.discover_retry_at, self.config_sig = 0, sig
                 for name in wanted:
                     if name not in self.remotes:
                         tag = hashlib.sha256(name.encode()).hexdigest()[:24]
@@ -631,7 +559,9 @@ class Service:
                     if name not in wanted:
                         try:
                             self.stop(remote)
-                            self._unwatch_remote_log(name)
+                            wd = self._log_wds.pop(name, None)
+                            if wd is not None and self.inotify_fd is not None and self._libc is not None:
+                                self._libc.inotify_rm_watch(self.inotify_fd, wd)
                             del self.remotes[name]
                         except CloudError:
                             pass
@@ -652,8 +582,7 @@ class Service:
         for remote in self.remotes.values():
             self.read_log(remote)
             if remote.process and remote.process.poll() is not None:
-                remote.process = None
-                remote.retry_at = now + 30
+                remote.process, remote.retry_at = None, now + 30
                 if remote.log:
                     remote.log.close()
                     remote.log = None
@@ -666,10 +595,8 @@ class Service:
             if not remote.process:
                 self.start(remote)
             elif remote.state == "mounting":
-                row = mounts().get(str(remote.point))
-                if row == ("fuse.rclone", remote.name + ":"):
-                    remote.mounted_once = True
-                    remote.state = "ready"
+                if mounts().get(str(remote.point)) == ("fuse.rclone", remote.name + ":"):
+                    remote.mounted_once, remote.state = True, "ready"
                     self.notify(remote)
                     self.write_status()
                 elif now - remote.started_at > 30:
@@ -678,36 +605,31 @@ class Service:
                 self.notify(remote)
         if now >= self.next_jobs:
             self.next_jobs = now + 0.2
-            self.jobs()
-
-    def next_timeout(self):
-        """Idle sleep duration until the next scheduled transition, or None (0 Hz)."""
-        now = time.monotonic()
-        if self.discover_needed:
-            return 0.0
-        deadline = None
-
-        def clamp(when):
-            nonlocal deadline
-            if deadline is None or when < deadline:
-                deadline = when
-
-        if self.discover_retry_at:
-            clamp(self.discover_retry_at)
-        if self.inotify_fd is None:
-            clamp(self.next_discovery)
-        for remote in self.remotes.values():
-            if remote.job:
-                clamp(self.next_jobs)
-            if remote.process and remote.state == "mounting":
-                clamp(now + 0.2)
-            elif not remote.process and not remote.paused and remote.retry_at:
-                clamp(remote.retry_at)
-            if remote.state == "failed" and remote.reason in REASONS and remote.notified != remote.reason:
-                clamp(now + 10.0)
-        if deadline is None:
-            return None
-        return max(0.0, deadline - now)
+            for remote in self.remotes.values():
+                if not remote.job:
+                    continue
+                jobid, directory, client, deadline = remote.job
+                try:
+                    job = rc(remote.rc_socket, "job/status", {"jobid": jobid})
+                    if not job.get("finished"):
+                        if time.monotonic() < deadline:
+                            continue
+                        try:
+                            rc(remote.rc_socket, "job/stop", {"jobid": jobid})
+                        except (OSError, ValueError, CloudError, http.client.HTTPException):
+                            pass
+                        raise CloudError("context deadline exceeded")
+                    if not job.get("success") or job.get("error"):
+                        raise CloudError(str(job.get("error") or "refresh failed"))
+                    refresh_output(job.get("output", {}), directory)
+                    remote.state, remote.reason, remote.last_success = "ready", "", int(time.time())
+                    self.notify(remote)
+                    self.reply(client, {"ok": True, "state": "ready"})
+                except (OSError, ValueError, CloudError, http.client.HTTPException) as e:
+                    self.failed(remote, e)
+                    self.reply(client, {"ok": False, "state": remote.reason, "reason": REASONS[remote.reason]})
+                remote.job = None
+                self.write_status()
 
     def serve(self):
         self.setup()
@@ -716,13 +638,32 @@ class Service:
                 self.tick()
                 if self.stopping:
                     break
-                for key, _ in self.selector.select(self.next_timeout()):
+                if self.discover_needed:
+                    timeout = 0.0
+                else:
+                    now = time.monotonic()
+                    deadlines = ([self.discover_retry_at] if self.discover_retry_at else []) + (
+                        [self.next_discovery] if self.inotify_fd is None else [])
+                    for remote in self.remotes.values():
+                        if remote.job:
+                            deadlines.append(self.next_jobs)
+                        if remote.process and remote.state == "mounting":
+                            deadlines.append(now + 0.2)
+                        elif not remote.process and not remote.paused and remote.retry_at:
+                            deadlines.append(remote.retry_at)
+                        if remote.state == "failed" and remote.reason in REASONS and remote.notified != remote.reason:
+                            deadlines.append(now + 10.0)
+                    timeout = None if not deadlines else max(0.0, min(deadlines) - now)
+                for key, _ in self.selector.select(timeout):
                     if key.data == "server":
                         self.request()
                     elif key.data == "wakeup":
                         self._drain_fd(self._wakeup_r)
-                    elif key.data == "inotify":
-                        self._handle_inotify()
+                    elif key.data == "inotify" and self.inotify_fd is not None:
+                        self._drain_fd(self.inotify_fd)
+                        self._update_config_watch()
+                        if self._config_signature() != self.config_sig:
+                            self.discover_needed = True
         finally:
             for remote in self.remotes.values():
                 if remote.job:

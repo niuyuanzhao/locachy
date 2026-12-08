@@ -216,6 +216,23 @@ int panel_containers(const char *name, unsigned long long *ram)
 extern void base_status_fields(struct status_fields *out) __attribute__((weak));
 extern void base_status(const char *ime_tag, char *out, size_t size) __attribute__((weak));
 
+static int panel_osk_state; /* 0 = off, 1 = bar, 2 = full */
+
+void panel_set_osk_state(int state)
+{
+    panel_osk_state = base_clamp(state, 0, 2);
+}
+
+static int panel_osk_visible(int tablet_capable, int state)
+{
+    if (state > 0) return 1;
+    char policy[32] = "";
+    (void)rc_get("osk", policy, sizeof policy);
+    if (!strcmp(policy, "off")) return 0;
+    if (!strcmp(policy, "manual") || !strcmp(policy, "on")) return 1;
+    return tablet_capable; /* default: "tablet" */
+}
+
 void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char *sub,
                          const char *ime, int compact_only)
 {
@@ -230,6 +247,9 @@ void panel_snapshot_take(struct panel_snapshot *s, const char *title, const char
     if (!compact_only && base_status_fields) {
         base_status_fields(&s->status_fields);
         s->have_status = 1;
+        base_tablet_state(TABLET_STATE, &s->tablet_capable, &s->tablet_on);
+        s->osk_state = panel_osk_state;
+        s->osk_capable = panel_osk_visible(s->tablet_capable, s->osk_state);
     } else if (base_status) {
         base_status(ime, s->compact, sizeof s->compact);
     }
@@ -280,6 +300,10 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { f->network, f->address, RIGHT, 14, s->have_status, PANEL_BLOCK_NETWORK },
         { f->bluetooth, f->bt_device, RIGHT, 7, s->have_status && f->bluetooth[0], PANEL_BLOCK_BLUETOOTH },
         { f->volume, f->mic, RIGHT, 9, s->have_status, PANEL_BLOCK_VOLUME },
+        /* TRANSLATORS: status bar: keep short. */
+        { _("Tablet"), s->tablet_on ? _("on") : _("off"), RIGHT, 6, s->have_status && s->tablet_capable, PANEL_BLOCK_TABLET },
+        /* TRANSLATORS: status bar: keep short. */
+        { _("Kbd"), s->osk_state == 2 ? _("on") : s->osk_state == 1 ? _("bar") : _("off"), RIGHT, 4, s->have_status && s->osk_capable, PANEL_BLOCK_OSK },
         { _("IME"), s->ime, RIGHT, 3, s->ime[0], PANEL_BLOCK_NONE }, /* the IME handles its own clicks */
         { s->title, s->sub, LEFT, 12, 1, PANEL_BLOCK_NONE },
         { f->memory, f->swap, LEFT, 14, s->have_status, PANEL_BLOCK_NONE },

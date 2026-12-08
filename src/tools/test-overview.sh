@@ -103,6 +103,32 @@ w = int(d[1].split()[0])
 i = (int(sys.argv[3]) * w + int(sys.argv[2])) * 3
 print(d[3][i:i + 3].hex())
 EOF
+# quadrants.py SHOT: verify test-window --striped's four quadrants appear upright
+# in the PPM (TL red e02020, TR green 20c040, BL blue 2060e0, BR yellow e0c020).
+cat >quadrants.py <<'EOF'
+import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, d[1].split())
+px = d[3]
+cols = [bytes.fromhex(c) for c in ("e02020", "20c040", "2060e0", "e0c020")]
+sx, sy, cnt = [0.0] * 4, [0.0] * 4, [0] * 4
+for y in range(h):
+    row = px[y * w * 3:(y + 1) * w * 3]
+    for k, c in enumerate(cols):
+        i = row.find(c)
+        while i >= 0:
+            if i % 3 == 0:
+                sx[k] += i // 3
+                sy[k] += y
+                cnt[k] += 1
+            i = row.find(c, i + 3 - (i % 3))
+ok = all(n >= 500 for n in cnt)
+if ok:
+    cx = [sx[k] / cnt[k] for k in range(4)]
+    cy = [sy[k] / cnt[k] for k in range(4)]
+    ok = cx[0] < cx[1] and cx[2] < cx[3] and cy[0] < cy[2] and cy[1] < cy[3]
+print("%dx%d %s %s" % (w, h, "ok" if ok else "bad", ",".join(map(str, cnt))))
+EOF
 mkdir -p etc
 cp -a /etc/locachy/. etc/
 rm -rf etc/containers && mkdir etc/containers
@@ -365,6 +391,20 @@ check "--show: up" "up"
 check "--show again: still up (not closed)" "up"
 /usr/local/bin/locachy-overview --hide; sleep 0.5
 check "--hide: it ends" "! up"
+
+echo "== 12. turned output (transform 90): overview thumbnail and background are upright"
+pkill -f "$out/test-window" 2>/dev/null || true
+printf "HEADLESS-1=origin,1280x720,1,transform=90\nHEADLESS-2=right,preferred,1.5\n" >/etc/locachy/monitors.conf.tmp
+mv /etc/locachy/monitors.conf.tmp /etc/locachy/monitors.conf # labwc-control applies it by itself
+sleep 1
+$out/test-window --striped --title "First: turned" >$out/win-turned &
+sleep 0.8
+/usr/local/bin/locachy-overview --show </dev/null >>$out/overview.log 2>&1 &
+shot 1.2
+q=$(python3 -I $out/quadrants.py $out/shot-HEADLESS-1.ppm 2>/dev/null || echo "none bad 0")
+check "turned HEADLESS-1 overview shows upright 720x1280 surface and upright thumbnail ($q)" \
+    "up && [ \"${q%% *}\" = 720x1280 ] && [ \"$(echo \"$q\" | cut -d\" \" -f2)\" = ok ]"
+/usr/local/bin/locachy-overview --hide; sleep 0.5
 
 pkill -f "$out/test-window"
 pkill -x foot

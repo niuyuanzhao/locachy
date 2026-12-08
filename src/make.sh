@@ -31,6 +31,8 @@
 #   /usr/local/lib/locachy/link-connect        its connection, with keepalive
 #   /usr/local/lib/locachy/network-client      isolated NetworkManager service
 #   /usr/local/lib/locachy/drives              USB drives in ~/Drives (a service)
+#   /usr/local/lib/locachy/orientation         the accelerometer's turn of the computer's own
+#                                              screen, in MONITOR_RUNTIME_CONF (a service)
 #   /usr/local/lib/locachy/locachy-docs        private files dragged into a container (a service)
 #   /usr/local/lib/locachy/locachy-jobs        the system jobs' queue: package transactions, the
 #                                              boot image, firmware, one at a time (a service)
@@ -219,6 +221,7 @@ for spec in \
     "$bin:locachy-seat:progs/seat.c" \
     "$lib:power-supply-ac:progs/power-supply-ac.c" \
     "$lib:gpu-route:progs/gpu-route.c" \
+    "$lib:orientation:progs/orientation.c" \
     "$lib:locachy-config:progs/locachy-config.c" \
     "$lib:files-cloud-list:progs/files-cloud-list.c" \
     "$lib:container-documents:progs/container-documents.c" \

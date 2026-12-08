@@ -64,10 +64,6 @@ AC_VERDICTS = {
 }
 
 
-def jobs_helper():
-    return lsys.load_helper("locachy_jobs", __file__)
-
-
 def job_number():
     for line in Path("/proc/self/cgroup").read_text().splitlines():
         match = re.fullmatch(r"0::/locachy-jobs/job-([1-9][0-9]*)", line)
@@ -76,30 +72,26 @@ def job_number():
     raise RuntimeError("not in a system job's cgroup; nothing changed")
 
 
-def accepted_input(path, mode):
-    if mode != "job":
-        return None
-    number, jobs = job_number(), os.path.realpath(JOB_DIR)
-    copy = os.path.join(jobs, f"{number}.input")
-    if os.path.islink(path) or os.path.realpath(path) != copy:
-        raise RuntimeError(f"{path}: not the copy the jobs service accepted for this job; nothing changed")
-    info = os.lstat(copy)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != SPOOL_OWNER or info.st_mode & 0o022:
-        raise RuntimeError(f"{path}: the accepted copy is not a protected regular file; nothing changed")
-    record = {}
-    with open(os.path.join(jobs, f"{number}.state"), encoding="utf-8") as f:
-        for line in f:
-            key, sep, value = line.rstrip("\n").partition("=")
-            if sep:
-                record[key] = value
-    digest = record.get("image_sha256", "")
-    if not re.fullmatch(r"[0-9a-f]{64}", digest) or record.get("image_size") != str(info.st_size):
-        raise RuntimeError("the jobs service recorded no digest and size for this input; nothing changed")
-    return digest
-
-
 @contextmanager
-def private_snapshot(path, suffix="", digest=None):
+def private_snapshot(path, mode, suffix=""):
+    digest = None
+    if mode == "job":
+        number, jobs = job_number(), os.path.realpath(JOB_DIR)
+        copy = os.path.join(jobs, f"{number}.input")
+        if os.path.islink(path) or os.path.realpath(path) != copy:
+            raise RuntimeError(f"{path}: not the copy the jobs service accepted for this job; nothing changed")
+        info = os.lstat(copy)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != SPOOL_OWNER or info.st_mode & 0o022:
+            raise RuntimeError(f"{path}: the accepted copy is not a protected regular file; nothing changed")
+        record = {}
+        with open(os.path.join(jobs, f"{number}.state"), encoding="utf-8") as f:
+            for line in f:
+                key, sep, value = line.rstrip("\n").partition("=")
+                if sep:
+                    record[key] = value
+        digest = record.get("image_sha256", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or record.get("image_size") != str(info.st_size):
+            raise RuntimeError("the jobs service recorded no digest and size for this input; nothing changed")
     source = Path(path)
     fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
@@ -136,7 +128,7 @@ def private_snapshot(path, suffix="", digest=None):
 
 def route_mutation(kind, args):
     try:
-        jobs = jobs_helper()
+        jobs = lsys.load_helper("locachy_jobs", __file__)
         mode = jobs.execution_mode()
         if mode == "queue":
             return jobs.submit(kind, args, wait=True), mode
@@ -145,39 +137,28 @@ def route_mutation(kind, args):
         raise RuntimeError(f"firmware mutation was not registered: {e}") from e
 
 
-def run_mutation(kind, args, body):
+def run_mutation(kind, args, body, *, copy_input=None):
     try:
         status, mode = route_mutation(kind, args)
         if status is not None:
             return status
         with lsys.simple_flock(FIRMWARE_LOCK_PATH):
+            if copy_input is not None:
+                ns, attr, suffix = copy_input
+                with private_snapshot(getattr(ns, attr), mode, suffix) as snapshot:
+                    setattr(ns, attr, str(snapshot))
+                    return body(ns)
             return body(mode)
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"{kind}: {e}", file=sys.stderr)
         return 1
 
 
-def on_private_copy(args, attr, suffix, fn):
-    def body(mode):
-        digest = accepted_input(getattr(args, attr), mode)
-        with private_snapshot(getattr(args, attr), suffix, digest) as snapshot:
-            setattr(args, attr, str(snapshot))
-            return fn(args)
-    return body
-
-
-def _tool_bin(override, name):
+def _tool_bin(name):
+    override = FWUPD_BIN_PATH if name == "fwupdmgr" else FLASHROM_BIN_PATH
     if override is not None:
         return override if Path(override).is_file() else ""
     return shutil.which(name) or ""
-
-
-def fwupdmgr_bin() -> str:
-    return _tool_bin(FWUPD_BIN_PATH, "fwupdmgr")
-
-
-def flashrom_bin() -> str:
-    return _tool_bin(FLASHROM_BIN_PATH, "flashrom")
 
 
 def run_json(cmd, empty_ok=False):
@@ -241,7 +222,7 @@ def flatten_fwupd_devices(nodes, out):
 
 
 def cmd_fwupd_devices(_args):
-    exe = fwupdmgr_bin()
+    exe = _tool_bin("fwupdmgr")
     if not exe:
         print("fwupdmgr is not installed", file=sys.stderr)
         return 10
@@ -267,7 +248,7 @@ def cmd_fwupd_devices(_args):
 
 
 def cmd_fwupd_releases(args):
-    exe = fwupdmgr_bin()
+    exe = _tool_bin("fwupdmgr")
     if not exe:
         print("fwupdmgr is not installed", file=sys.stderr)
         return 10
@@ -288,61 +269,29 @@ def cmd_fwupd_releases(args):
     return 0
 
 
-def cmd_fwupd_action(args):
-    wanted = FWUPD_JOB_ARGS[args.action]
-    job_args = [x for x in (args.target, args.extra)][:wanted]
-    if len(job_args) != wanted or any(not x for x in job_args):
-        print(f"fwupd-action {args.action}: wrong arguments", file=sys.stderr)
-        return 2
-    body = (on_private_copy(args, "target", ".cab", _cmd_fwupd_action)
-            if args.action == "local-install" else (lambda _mode: _cmd_fwupd_action(args)))
-    return run_mutation("fw-" + args.action, job_args, body)
-
-
-def install_release_archive(exe, device_id, uri):
-    rels = run_json([exe, "get-releases", device_id, "--json"], empty_ok=True).get("Releases") or []
-    rel = next((r for r in rels if uri in (r.get("Locations") or ([r["Uri"]] if r.get("Uri") else []))), None)
-    if rel is None:
-        raise RuntimeError(f"{uri} is not a release fwupd lists for {device_id}; refresh the LVFS metadata "
-                           "and choose the release again; nothing installed")
-    sums = rel.get("Checksum") or rel.get("Checksums") or []
-    if isinstance(sums, str):
-        sums = [sums]
-    by_len = {}
-    for value in sums:
-        if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]+", value):
-            by_len.setdefault(len(value), value.lower())
-    chosen = next(((alg, by_len[ln]) for ln, alg in DIGEST_KINDS if ln in by_len), None)
-    if chosen is None:
-        raise RuntimeError("fwupd's metadata lists no checksum for this release; nothing installed")
-    algorithm, expected = chosen
-    size = rel.get("Size")
-    if isinstance(size, int) and size > FETCH_MAX_BYTES:
-        raise RuntimeError(f"the release is {size} bytes, more than {FETCH_MAX_BYTES}; nothing installed")
-    max_bytes = size if isinstance(size, int) and 0 < size <= FETCH_MAX_BYTES else FETCH_MAX_BYTES
-    with tempfile.TemporaryDirectory(prefix="locachy-cab-") as td:
-        cab = Path(td) / "firmware.cab"
-        print(f"Downloading {uri} ...", flush=True)
-        if not uri.startswith("https://"):
-            raise RuntimeError(_("{url}: only https:// addresses are fetched; nothing installed").format(url=uri))
-        # _cmd_fwupd_action has already entered locachy-net when it is active.
-        policy = locachy_network.HttpsPolicy(curl=CURL_BIN, max_redirs=FETCH_MAX_REDIRS, max_bytes=max_bytes,
-                                             connect_timeout=20, max_time=900, cwd="/", drop=os.geteuid() == 0)
-        with cab.open("xb") as out:
-            try:
-                result = locachy_network.stream_https(uri, out, policy=policy, digest=(algorithm, expected))
-            except locachy_network.TransferError as exc:
-                raise RuntimeError(_("{url}: {error}; nothing installed").format(url=uri, error=exc)) from exc
-            out.flush()
-            os.fsync(out.fileno())
-        print(_("{algorithm} {digest} matches fwupd's metadata; installing {size} bytes with fwupdmgr...").format(
-            algorithm=algorithm.upper(), digest=result.hexdigest, size=result.size), flush=True)
-        return subprocess.call([exe, "local-install", str(cab), device_id,
-                                "--allow-reinstall", "--allow-older", "--assume-yes", "--no-reboot-check"])
-
-
-def _cmd_fwupd_action(args):
-    exe = fwupdmgr_bin()
+def _run_mutation_body(args):
+    """Execute bios-set or fwupd-action under the lock (post-routing)."""
+    if hasattr(args, "name"):
+        for ad in bios_attrs_dirs():
+            target = ad / args.name / "current_value"
+            if target.is_file():
+                try:
+                    write_sysfs_attr(target, args.value + "\n")
+                    save_f = ad / "save_settings"
+                    if save_f.is_file() and lsys.read_text_or(save_f) == "bulk":
+                        write_sysfs_attr(save_f, "save\n")
+                    pend = lsys.read_text_or(ad / "pending_reboot")
+                    print(f"{args.name} = {args.value}" + (" (takes effect on next reboot)" if pend == "1" else ""))
+                    return 0
+                except OSError as e:
+                    print(f"Cannot set {args.name} to {args.value}: {e}", file=sys.stderr)
+                    return 1
+        exe = _tool_bin("fwupdmgr")
+        if exe:
+            return subprocess.call([exe, "set-bios-setting", args.name, args.value, "--no-reboot-check"])
+        print("No firmware-attributes driver or fwupdmgr available.", file=sys.stderr)
+        return 1
+    exe = _tool_bin("fwupdmgr")
     if not exe:
         print("fwupdmgr is not installed; install the fwupd package first.", file=sys.stderr)
         return 10
@@ -371,7 +320,46 @@ def _cmd_fwupd_action(args):
         return subprocess.call([exe, "refresh", "--force"])
     if act == "install-release":
         if "://" in args.extra:
-            return install_release_archive(exe, args.target, args.extra)
+            device_id, uri = args.target, args.extra
+            rels = run_json([exe, "get-releases", device_id, "--json"], empty_ok=True).get("Releases") or []
+            rel = next((r for r in rels if uri in (r.get("Locations") or ([r["Uri"]] if r.get("Uri") else []))), None)
+            if rel is None:
+                raise RuntimeError(f"{uri} is not a release fwupd lists for {device_id}; refresh the LVFS metadata "
+                                   "and choose the release again; nothing installed")
+            sums = rel.get("Checksum") or rel.get("Checksums") or []
+            if isinstance(sums, str):
+                sums = [sums]
+            by_len = {}
+            for value in sums:
+                if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]+", value):
+                    by_len.setdefault(len(value), value.lower())
+            chosen = next(((alg, by_len[ln]) for ln, alg in DIGEST_KINDS if ln in by_len), None)
+            if chosen is None:
+                raise RuntimeError("fwupd's metadata lists no checksum for this release; nothing installed")
+            algorithm, expected = chosen
+            size = rel.get("Size")
+            if isinstance(size, int) and size > FETCH_MAX_BYTES:
+                raise RuntimeError(f"the release is {size} bytes, more than {FETCH_MAX_BYTES}; nothing installed")
+            max_bytes = size if isinstance(size, int) and 0 < size <= FETCH_MAX_BYTES else FETCH_MAX_BYTES
+            with tempfile.TemporaryDirectory(prefix="locachy-cab-") as td:
+                cab = Path(td) / "firmware.cab"
+                print(f"Downloading {uri} ...", flush=True)
+                if not uri.startswith("https://"):
+                    raise RuntimeError(_("{url}: only https:// addresses are fetched; nothing installed").format(url=uri))
+                # _run_mutation_body has already entered locachy-net when it is active.
+                policy = locachy_network.HttpsPolicy(curl=CURL_BIN, max_redirs=FETCH_MAX_REDIRS, max_bytes=max_bytes,
+                                                     connect_timeout=20, max_time=900, cwd="/", drop=os.geteuid() == 0)
+                with cab.open("xb") as out:
+                    try:
+                        result = locachy_network.stream_https(uri, out, policy=policy, digest=(algorithm, expected))
+                    except locachy_network.TransferError as exc:
+                        raise RuntimeError(_("{url}: {error}; nothing installed").format(url=uri, error=exc)) from exc
+                    out.flush()
+                    os.fsync(out.fileno())
+                print(_("{algorithm} {digest} matches fwupd's metadata; installing {size} bytes with fwupdmgr...").format(
+                    algorithm=algorithm.upper(), digest=result.hexdigest, size=result.size), flush=True)
+                return subprocess.call([exe, "local-install", str(cab), device_id,
+                                        "--allow-reinstall", "--allow-older", "--assume-yes", "--no-reboot-check"])
         kind = args.extra or "reinstall"
         sub = kind if kind in ("reinstall", "downgrade") else "update"
         return subprocess.call([exe, sub, args.target, "--assume-yes", "--no-reboot-check"])
@@ -385,6 +373,17 @@ def _cmd_fwupd_action(args):
         return subprocess.call(simple[act])
     print(f"Unknown fwupd action: {act}", file=sys.stderr)
     return 2
+
+
+def cmd_fwupd_action(args):
+    wanted = FWUPD_JOB_ARGS[args.action]
+    job_args = [x for x in (args.target, args.extra)][:wanted]
+    if len(job_args) != wanted or any(not x for x in job_args):
+        print(f"fwupd-action {args.action}: wrong arguments", file=sys.stderr)
+        return 2
+    if args.action == "local-install":
+        return run_mutation("fw-" + args.action, job_args, _run_mutation_body, copy_input=(args, "target", ".cab"))
+    return run_mutation("fw-" + args.action, job_args, lambda _mode: _run_mutation_body(args))
 
 
 def bios_attrs_dirs():
@@ -419,7 +418,7 @@ def cmd_bios_list(_args):
             emitted += 1
     if emitted > 0:
         return 0
-    exe = fwupdmgr_bin()
+    exe = _tool_bin("fwupdmgr")
     if not exe:
         return 0
     try:
@@ -460,60 +459,33 @@ def cmd_bios_set(args):
         print(f"bios-set: refusing to modify {args.name} directly; use locachy-gpu-graphics "
               f"so graphics safety interlocks (pending reboot, eGPU, and internal panel checks) are enforced", file=sys.stderr)
         return 2
-    return run_mutation("bios-set", [args.name, args.value], lambda _mode: _cmd_bios_set(args))
-
-
-def _cmd_bios_set(args):
-    for ad in bios_attrs_dirs():
-        target = ad / args.name / "current_value"
-        if target.is_file():
-            try:
-                write_sysfs_attr(target, args.value + "\n")
-                save_f = ad / "save_settings"
-                if save_f.is_file() and lsys.read_text_or(save_f) == "bulk":
-                    write_sysfs_attr(save_f, "save\n")
-                pend = lsys.read_text_or(ad / "pending_reboot")
-                print(f"{args.name} = {args.value}" + (" (takes effect on next reboot)" if pend == "1" else ""))
-                return 0
-            except OSError as e:
-                print(f"Cannot set {args.name} to {args.value}: {e}", file=sys.stderr)
-                return 1
-    exe = fwupdmgr_bin()
-    if exe:
-        return subprocess.call([exe, "set-bios-setting", args.name, args.value, "--no-reboot-check"])
-    print("No firmware-attributes driver or fwupdmgr available.", file=sys.stderr)
-    return 1
-
-
-def flashrom_usb_programmers(exe):
-    p = subprocess.run([exe, "-L"], capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        why = (p.stderr or p.stdout).strip().splitlines()
-        raise RuntimeError(f"flashrom -L failed: {why[-1] if why else f'exit {p.returncode}'}")
-    found, current = [], None
-    for line in p.stdout.splitlines():
-        section = _FLASHROM_USB_SECTION.search(line)
-        if section:
-            current = (section[1], set(), {})
-            found.append(current)
-        elif line.startswith("Supported "):
-            current = None
-        elif current:
-            row = _FLASHROM_USB_ROW.match(line.strip())
-            if row:
-                pair = (row[2].lower(), row[3].lower())
-                current[1].add(pair)
-                current[2].setdefault(pair, lsys.clean_tsv(row[1]))
-    return found
+    return run_mutation("bios-set", [args.name, args.value], lambda _mode: _run_mutation_body(args))
 
 
 def cmd_spi_programmers(_args):
     print("internal\t1\tInternal mainboard SPI controller")
-    exe = flashrom_bin()
+    exe = _tool_bin("flashrom")
     if not exe:
         return 0
     try:
-        programmers = flashrom_usb_programmers(exe)
+        p = subprocess.run([exe, "-L"], capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            why = (p.stderr or p.stdout).strip().splitlines()
+            raise RuntimeError(f"flashrom -L failed: {why[-1] if why else f'exit {p.returncode}'}")
+        programmers, current = [], None
+        for line in p.stdout.splitlines():
+            section = _FLASHROM_USB_SECTION.search(line)
+            if section:
+                current = (section[1], set(), {})
+                programmers.append(current)
+            elif line.startswith("Supported "):
+                current = None
+            elif current:
+                row = _FLASHROM_USB_ROW.match(line.strip())
+                if row:
+                    pair = (row[2].lower(), row[3].lower())
+                    current[1].add(pair)
+                    current[2].setdefault(pair, lsys.clean_tsv(row[1]))
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"USB programmers not listed: {e}", file=sys.stderr)
         return 1
@@ -532,23 +504,19 @@ def cmd_spi_programmers(_args):
     return 0
 
 
-class ItcoGuard:
-    def __init__(self, prog: str):
-        self.active = prog == "internal" or prog.startswith("internal:")
-        self.unloaded = False
-
-    def __enter__(self):
-        if not self.active or not ITCO_GUARD:
-            return self
+@contextmanager
+def _itco_guard(prog: str):
+    unloaded = False
+    if ITCO_GUARD and (prog == "internal" or prog.startswith("internal:")):
         mods = Path("/proc/modules")
         if mods.is_file() and any(ln.startswith("iTCO_wdt ") for ln in mods.read_text().splitlines()):
             if subprocess.run(["rmmod", "iTCO_wdt"], capture_output=True, text=True).returncode == 0:
-                self.unloaded = True
+                unloaded = True
                 print("[locachy-firmware] Temporarily unloaded iTCO_wdt for RCBA/SPI access.", flush=True)
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.unloaded:
+    try:
+        yield
+    finally:
+        if unloaded:
             r = subprocess.run(["modprobe", "iTCO_wdt"], capture_output=True, text=True)
             if r.returncode == 0:
                 print("[locachy-firmware] Restored iTCO_wdt watchdog module.", flush=True)
@@ -556,7 +524,6 @@ class ItcoGuard:
                 print(f"[locachy-firmware] iTCO_wdt was NOT reloaded ({r.stderr.strip() or r.returncode}); "
                       "the hardware watchdog stays off until the next start or 'modprobe iTCO_wdt'.",
                       file=sys.stderr, flush=True)
-        return False
 
 
 def _flashrom_cmd(exe, args, *, for_write=False, extra=()):
@@ -588,38 +555,6 @@ def ac_power_ok():
     return False, f"{POWER_SUPPLY_AC} failed (status {p.returncode}){detail}, so AC power cannot be checked"
 
 
-def cmd_spi_probe(args):
-    return run_mutation("spi-probe", spi_job_args(args, [args.programmer]), lambda _mode: _cmd_spi_probe(args))
-
-
-def _cmd_spi_probe(args):
-    exe = flashrom_bin()
-    if not exe:
-        print("flashrom is not installed", file=sys.stderr)
-        return 10
-    with ItcoGuard(args.programmer):
-        p = subprocess.run(_flashrom_cmd(exe, args), capture_output=True, text=True, timeout=120)
-    combined = (p.stdout or "") + ("\n" + p.stderr if p.stderr else "")
-    chips = [(m.group(1), int(m.group(2)) * 1024)
-             for m in re.finditer(r'Found [^\n]*flash chip "([^"]+)" \((\d+) kB', combined)]
-    reg_map = (("descriptor", "fd"), ("bios", "bios"), ("management", "me"), ("ethernet", "gbe"))
-    readable_regs = []
-    for m in re.finditer(r"FREG\d+:\s+([A-Za-z ]+) region \([^)]+\) is (read-only|read-write|locked)", combined):
-        raw, perm = m.group(1).strip().lower(), m.group(2)
-        short = next((s for k, s in reg_map if k in raw), "")
-        if short and perm != "locked" and short not in readable_regs:
-            readable_regs.append(short)
-    for cname, sz in chips:
-        print(f"CHIP\t{lsys.clean_tsv(cname)}\t{sz}\t{','.join(readable_regs)}")
-    print(combined.strip(), flush=True)
-    return 0 if chips else (p.returncode or 1)
-
-
-def cmd_spi_backup(args):
-    return run_mutation("spi-backup", spi_job_args(args, [args.programmer, args.out_dir]),
-                        lambda _mode: _cmd_spi_backup(args))
-
-
 def backup_owner(path):
     p = Path(os.path.abspath(path))
     while not os.path.lexists(p) and p != p.parent:
@@ -628,23 +563,7 @@ def backup_owner(path):
     return st.st_uid, st.st_gid
 
 
-def make_owned_dirs(path, uid, gid):
-    p, missing = Path(os.path.abspath(path)), []
-    while not os.path.lexists(p) and p != p.parent:
-        missing.append(p)
-        p = p.parent
-    for d in reversed(missing):
-        os.mkdir(d, 0o755)
-        try:
-            os.chown(d, uid, gid, follow_symlinks=False)
-        except OSError as e:
-            os.rmdir(d)
-            raise RuntimeError(f"made {d} but could not give it to {uid}:{gid}: {e}") from e
-    if not os.path.isdir(path):
-        raise RuntimeError(f"{path} is not a directory")
-
-
-def write_owned(dir_fd, name, data, uid, gid, mode):
+def _write_owned(dir_fd, name, data, uid, gid, mode):
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
     try:
         try:
@@ -659,90 +578,97 @@ def write_owned(dir_fd, name, data, uid, gid, mode):
         os.close(fd)
 
 
-def _cmd_spi_backup(args):
-    exe = flashrom_bin()
+def _run_spi(op, args):
+    exe = _tool_bin("flashrom")
     if not exe:
-        print("flashrom is not installed; install flashrom first.", file=sys.stderr)
+        print("flashrom is not installed" + ("; install flashrom first." if op == "backup" else ""), file=sys.stderr)
         return 10
-    out_dir = Path(args.out_dir)
-    try:
-        uid, gid = backup_owner(out_dir)
-        make_owned_dirs(out_dir, uid, gid)
-    except (OSError, RuntimeError) as e:
-        print(f"ERROR: backup folder {out_dir}: {e}; nothing read.", file=sys.stderr)
-        return 1
-    digests = []
-    Path(SNAPSHOT_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="locachy-spi-read-", dir=SNAPSHOT_DIR) as td:
-        tdir = Path(td)
-        with ItcoGuard(args.programmer):
-            for i in range(1, 4):
-                dump = tdir / f"read{i}.bin"
-                cmd = _flashrom_cmd(exe, args, extra=["-r", str(dump)])
-                print(f"=== Reading SPI flash pass {i}/3: {' '.join(cmd)} ===", flush=True)
-                rc = subprocess.call(cmd)
-                if rc != 0 or not dump.is_file() or dump.stat().st_size == 0:
-                    print(f"ERROR: flashrom read pass {i}/3 failed (exit {rc}).", file=sys.stderr, flush=True)
-                    return rc or 1
-                d = locachy_config.sha256_file(dump)
-                digests.append(d)
-                print(f"Pass {i}/3 SHA-256: {d} ({dump.stat().st_size} bytes)", flush=True)
-        if len(set(digests)) != 1:
-            print("ERROR: The 3 SPI reads produced DIFFERENT SHA-256 hashes!", file=sys.stderr)
-            for idx, d in enumerate(digests, 1):
-                print(f"  Pass {idx}: {d}", file=sys.stderr)
-            print("Check SOIC clip contact / wire length; refusing to save corrupt image.", file=sys.stderr)
-            return 2
-        safe_prog = re.sub(r"[^A-Za-z0-9._-]+", "_", args.programmer.split(":")[0])
-        reg_tag = ("-" + args.regions.replace(",", "-")) if args.regions and args.regions != "full" else ""
-        dest = out_dir / f"spi-{safe_prog}{reg_tag}-{time.strftime('%Y%m%d-%H%M%S')}.bin"
-        sha_file = Path(str(dest) + ".sha256")
+    if op == "probe":
+        with _itco_guard(args.programmer):
+            p = subprocess.run(_flashrom_cmd(exe, args), capture_output=True, text=True, timeout=120)
+        combined = (p.stdout or "") + ("\n" + p.stderr if p.stderr else "")
+        chips = [(m.group(1), int(m.group(2)) * 1024)
+                 for m in re.finditer(r'Found [^\n]*flash chip "([^"]+)" \((\d+) kB', combined)]
+        reg_map = (("descriptor", "fd"), ("bios", "bios"), ("management", "me"), ("ethernet", "gbe"))
+        readable_regs = []
+        for m in re.finditer(r"FREG\d+:\s+([A-Za-z ]+) region \([^)]+\) is (read-only|read-write|locked)", combined):
+            raw, perm = m.group(1).strip().lower(), m.group(2)
+            short = next((s for k, s in reg_map if k in raw), "")
+            if short and perm != "locked" and short not in readable_regs:
+                readable_regs.append(short)
+        for cname, sz in chips:
+            print(f"CHIP\t{lsys.clean_tsv(cname)}\t{sz}\t{','.join(readable_regs)}")
+        print(combined.strip(), flush=True)
+        return 0 if chips else (p.returncode or 1)
+    if op == "backup":
+        out_dir = Path(args.out_dir)
         try:
-            dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            try:
-                write_owned(dir_fd, dest.name, (tdir / "read1.bin").read_bytes(), uid, gid, 0o600)
-                write_owned(dir_fd, sha_file.name, f"{digests[0]}  {dest.name}\n".encode(), uid, gid, 0o644)
-            finally:
-                os.close(dir_fd)
+            uid, gid = backup_owner(out_dir)
+            p, missing = Path(os.path.abspath(out_dir)), []
+            while not os.path.lexists(p) and p != p.parent:
+                missing.append(p)
+                p = p.parent
+            for d in reversed(missing):
+                os.mkdir(d, 0o755)
+                try:
+                    os.chown(d, uid, gid, follow_symlinks=False)
+                except OSError as e:
+                    os.rmdir(d)
+                    raise RuntimeError(f"made {d} but could not give it to {uid}:{gid}: {e}") from e
+            if not os.path.isdir(out_dir):
+                raise RuntimeError(f"{out_dir} is not a directory")
         except (OSError, RuntimeError) as e:
-            print(f"ERROR: the verified image was not saved as {dest}: {e}", file=sys.stderr)
-            if os.path.lexists(dest) and not os.path.lexists(sha_file):
-                print(f"{dest} is there without its .sha256; SHA-256: {digests[0]}", file=sys.stderr)
+            print(f"ERROR: backup folder {out_dir}: {e}; nothing read.", file=sys.stderr)
             return 1
-        print(f"VERIFIED 3/3 IDENTICAL READS -> saved {dest} ({dest.stat().st_size} bytes, owner {uid}:{gid})", flush=True)
-        print(f"SHA-256: {digests[0]}", flush=True)
-    return 0
-
-
-def cmd_spi_verify(args):
-    return run_mutation("spi-verify", spi_job_args(args, [args.programmer, args.image]),
-                        on_private_copy(args, "image", ".bin", _cmd_spi_verify))
-
-
-def _cmd_spi_verify(args):
-    exe = flashrom_bin()
-    if not exe:
-        print("flashrom is not installed", file=sys.stderr)
-        return 10
+        digests = []
+        Path(SNAPSHOT_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="locachy-spi-read-", dir=SNAPSHOT_DIR) as td:
+            tdir = Path(td)
+            with _itco_guard(args.programmer):
+                for i in range(1, 4):
+                    dump = tdir / f"read{i}.bin"
+                    cmd = _flashrom_cmd(exe, args, extra=["-r", str(dump)])
+                    print(f"=== Reading SPI flash pass {i}/3: {' '.join(cmd)} ===", flush=True)
+                    rc = subprocess.call(cmd)
+                    if rc != 0 or not dump.is_file() or dump.stat().st_size == 0:
+                        print(f"ERROR: flashrom read pass {i}/3 failed (exit {rc}).", file=sys.stderr, flush=True)
+                        return rc or 1
+                    d = locachy_config.sha256_file(dump)
+                    digests.append(d)
+                    print(f"Pass {i}/3 SHA-256: {d} ({dump.stat().st_size} bytes)", flush=True)
+            if len(set(digests)) != 1:
+                print("ERROR: The 3 SPI reads produced DIFFERENT SHA-256 hashes!", file=sys.stderr)
+                for idx, d in enumerate(digests, 1):
+                    print(f"  Pass {idx}: {d}", file=sys.stderr)
+                print("Check SOIC clip contact / wire length; refusing to save corrupt image.", file=sys.stderr)
+                return 2
+            safe_prog = re.sub(r"[^A-Za-z0-9._-]+", "_", args.programmer.split(":")[0])
+            reg_tag = ("-" + args.regions.replace(",", "-")) if args.regions and args.regions != "full" else ""
+            dest = out_dir / f"spi-{safe_prog}{reg_tag}-{time.strftime('%Y%m%d-%H%M%S')}.bin"
+            sha_file = Path(str(dest) + ".sha256")
+            try:
+                dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    _write_owned(dir_fd, dest.name, (tdir / "read1.bin").read_bytes(), uid, gid, 0o600)
+                    _write_owned(dir_fd, sha_file.name, f"{digests[0]}  {dest.name}\n".encode(), uid, gid, 0o644)
+                finally:
+                    os.close(dir_fd)
+            except (OSError, RuntimeError) as e:
+                print(f"ERROR: the verified image was not saved as {dest}: {e}", file=sys.stderr)
+                if os.path.lexists(dest) and not os.path.lexists(sha_file):
+                    print(f"{dest} is there without its .sha256; SHA-256: {digests[0]}", file=sys.stderr)
+                return 1
+            print(f"VERIFIED 3/3 IDENTICAL READS -> saved {dest} ({dest.stat().st_size} bytes, owner {uid}:{gid})", flush=True)
+            print(f"SHA-256: {digests[0]}", flush=True)
+        return 0
     img = Path(args.image)
-    if not img.is_file():
-        print(f"Image not found: {img}", file=sys.stderr)
-        return 1
-    print(f"Verifying flash against {img} (SHA-256 {locachy_config.sha256_file(img)})...", flush=True)
-    with ItcoGuard(args.programmer):
-        return subprocess.call(_flashrom_cmd(exe, args, extra=["-v", str(img)]))
-
-
-def cmd_spi_write(args):
-    if not flashrom_bin():
-        print("flashrom is not installed", file=sys.stderr)
-        return 10
-    return run_mutation("spi-write", spi_job_args(args, [args.programmer, args.image]),
-                        on_private_copy(args, "image", ".bin", _cmd_spi_write_snapshot))
-
-
-def _cmd_spi_write_snapshot(args):
-    exe, img = flashrom_bin(), Path(args.image)
+    if op == "verify":
+        if not img.is_file():
+            print(f"Image not found: {img}", file=sys.stderr)
+            return 1
+        print(f"Verifying flash against {img} (SHA-256 {locachy_config.sha256_file(img)})...", flush=True)
+        with _itco_guard(args.programmer):
+            return subprocess.call(_flashrom_cmd(exe, args, extra=["-v", str(img)]))
     if args.programmer == "internal" or args.programmer.startswith("internal:"):
         ok, why = ac_power_ok()
         if not ok:
@@ -753,8 +679,30 @@ def _cmd_spi_write_snapshot(args):
         print(f"ERROR: Image size ({img.stat().st_size} bytes) does not match detected chip size ({args.expected_size} bytes).", file=sys.stderr)
         return 4
     print(f"Writing {img} ({img.stat().st_size} bytes, SHA-256 {locachy_config.sha256_file(img)})...", flush=True)
-    with ItcoGuard(args.programmer):
+    with _itco_guard(args.programmer):
         return subprocess.call(_flashrom_cmd(exe, args, for_write=True, extra=["-w", str(img)]))
+
+
+def cmd_spi_probe(args):
+    return run_mutation("spi-probe", spi_job_args(args, [args.programmer]), lambda _mode: _run_spi("probe", args))
+
+
+def cmd_spi_backup(args):
+    return run_mutation("spi-backup", spi_job_args(args, [args.programmer, args.out_dir]),
+                        lambda _mode: _run_spi("backup", args))
+
+
+def cmd_spi_verify(args):
+    return run_mutation("spi-verify", spi_job_args(args, [args.programmer, args.image]),
+                        lambda ns: _run_spi("verify", ns), copy_input=(args, "image", ".bin"))
+
+
+def cmd_spi_write(args):
+    if not _tool_bin("flashrom"):
+        print("flashrom is not installed", file=sys.stderr)
+        return 10
+    return run_mutation("spi-write", spi_job_args(args, [args.programmer, args.image]),
+                        lambda ns: _run_spi("write", ns), copy_input=(args, "image", ".bin"))
 
 
 def main():

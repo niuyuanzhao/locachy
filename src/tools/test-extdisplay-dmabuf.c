@@ -80,6 +80,8 @@ static int flip_calls, setcrtc_calls, addfb2_calls, rmfb_calls;
 static int flip_fail_errno;
 static int event_ready;
 static struct drm_event_vblank pending_event;
+static int fixture_turn = -1;
+static int panel_orientation_val = -1; /* -1: no property; else 0..3 matching enum index */
 
 static int mock_open(const char *path, int flags, ...)
 {
@@ -203,6 +205,28 @@ static int mock_ioctl(int fd, unsigned long request, ...)
         last_flip_user_data = fl->user_data;
     } else if (request == DRM_IOCTL_MODE_DIRTYFB) {
         /* no-op */
+    } else if (request == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
+        struct drm_mode_obj_get_properties *l = arg;
+        uint32_t n = panel_orientation_val >= 0 ? 1u : 0u;
+        if (n && l->count_props >= 1) {
+            ((uint32_t *)(uintptr_t)l->props_ptr)[0] = 55;
+            ((uint64_t *)(uintptr_t)l->prop_values_ptr)[0] = (uint64_t)panel_orientation_val;
+        }
+        l->count_props = n;
+    } else if (request == DRM_IOCTL_MODE_GETPROPERTY) {
+        struct drm_mode_get_property *p = arg;
+        assert(p->prop_id == 55);
+        snprintf(p->name, sizeof p->name, "%s", "panel orientation");
+        static const char *const names[4] = { "Normal", "Left Side Up", "Upside Down", "Right Side Up" };
+        if (p->count_enum_blobs >= 4 && p->enum_blob_ptr) {
+            struct drm_mode_property_enum *es = (struct drm_mode_property_enum *)(uintptr_t)p->enum_blob_ptr;
+            for (int i = 0; i < 4; i++) {
+                es[i].value = (uint64_t)i;
+                snprintf(es[i].name, sizeof es[i].name, "%s", names[i]);
+            }
+        }
+        p->count_enum_blobs = 4;
+        p->count_values = 0;
     } else {
         assert(0 && "unexpected DRM ioctl");
     }
@@ -251,7 +275,8 @@ int test_monitor_conf(const char *name, struct monitor_conf *out)
 {
     (void)name;
     memset(out, 0, sizeof *out);
-    return 0;
+    out->transform = fixture_turn;
+    return fixture_turn >= 0;
 }
 int panel_containers(const char *name, unsigned long long *ram)
 {
@@ -462,6 +487,71 @@ static void test_dmabuf_flip_sync(void)
     puts("PASS: DMA-BUF PAGE_FLIP sync, slot cache, user_data match, and dmabuf->SHM transition");
 }
 
+static void test_dmabuf_turned_fallback(void)
+{
+    /* Native 16x8 panel turned 270 (Right Side Up) presents an 8x16 logical
+     * picture. Zero-copy dma-buf scanout must be refused with ENOTSUP so
+     * extdisplay falls back to the CPU copy path, which rotates pixels into the
+     * 16x8 dumb buffer. */
+    snprintf(test_font, sizeof test_font, "%s", "/tmp/test-extdisplay-dmabuf-font-XXXXXX");
+    write_test_font();
+    panel_orientation_val = 3; /* Right Side Up -> transform 3 (270) */
+    fixture_turn = -1;
+    assert(screen_take(8) && noutputs == 1);
+    assert(outputs[0].transform == 3 && width == 8 && height == 16);
+    struct screen_output info;
+    assert(screen_output_get(0, &info) == 0 && info.transform == 3 && info.width == 8 && info.height == 16);
+
+    addfb2_calls = 0;
+    struct screen_dmabuf_planes p0 = {
+        .fourcc = DRM_FORMAT_XRGB8888, .num_planes = 1, .slot = 0, .generation = 1,
+        .pitches = { 64 }, .offsets = { 0 }, .modifiers = { DRM_FORMAT_MOD_LINEAR },
+        .fds = { 42, -1, -1, -1 },
+    };
+    errno = 0;
+    assert(screen_present_dmabuf_planes(&p0, 16, 8) == -1 && errno == ENOTSUP && addfb2_calls == 0);
+    errno = 0;
+    assert(screen_present_dmabuf_planes(&p0, 8, 16) == -1 && errno == ENOTSUP && addfb2_calls == 0);
+
+    /* CPU SHM flip path still succeeds and rotates the 8x16 picture into the 16x8 dumb BO. */
+    uint32_t frame[8 * 16];
+    for (uint32_t y = 0; y < 16; y++)
+        for (uint32_t x = 0; x < 8; x++)
+            frame[y * 8 + x] = (y << 8) | x | 0x00100000u;
+    assert(screen_present_shm_flip(frame, 8, 16) == 1);
+    const uint8_t *back = outputs[0].back_map;
+    uint32_t pitch = outputs[0].back_pitch;
+    for (uint32_t ny = 0; ny < 8; ny++) {
+        for (uint32_t nx = 0; nx < 16; nx++) {
+            double u = (nx + 0.5) / 16.0, v = (ny + 0.5) / 8.0;
+            monitor_transform_point(3, &u, &v);
+            uint32_t sx = (uint32_t)(u * 8.0), sy = (uint32_t)(v * 16.0);
+            uint32_t got = *(const uint32_t *)(back + (size_t)ny * pitch + (size_t)nx * 4);
+            assert(got == frame[sy * 8 + sx]);
+        }
+    }
+    queue_flip_event(last_flip_user_data);
+    assert(screen_flip_complete() == 1);
+
+    /* Explicit monitors.conf transform=0 overrides the panel's orientation and re-enables dma-buf. */
+    screen_release();
+    fixture_turn = 0;
+    assert(screen_take(8) && outputs[0].transform == 0 && width == 16 && height == 8);
+    assert(screen_present_dmabuf_planes(&p0, 16, 8) == 1 && addfb2_calls == 1);
+    queue_flip_event(last_flip_user_data);
+    assert(screen_flip_complete() == 1);
+
+    screen_release();
+    panel_orientation_val = -1;
+    fixture_turn = -1;
+    assert(buffers == 0 && fbs == 0 && mappings == 0);
+    free(shadow);
+    shadow = NULL;
+    drop_presented(&presented, &presented_w, &presented_h, &presented_valid);
+    unlink(test_font);
+    puts("PASS: turned output refuses zero-copy dma-buf with ENOTSUP and rotates via SHM copy path");
+}
+
 #ifdef EXTDISPLAY_DECODE_TEST
 /* From progs/extdisplay-decode.c (built with -DEXTDISPLAY_DECODE_TEST). */
 int extdisplay_render_vuyx_for_test(const uint8_t *base, int linesize, int full, int bt709,
@@ -513,6 +603,7 @@ int main(void)
 {
     test_shm_double_buffer();
     test_dmabuf_flip_sync();
+    test_dmabuf_turned_fallback();
 #ifdef EXTDISPLAY_DECODE_TEST
     test_vuyx_exact_placement();
 #endif

@@ -376,8 +376,9 @@ static void refresh_folder(struct project *p, struct node *n)
 /* Git lists files, not empty directories. Watch the actual directory tree
  * too, or a new file inside an empty/new directory can never invalidate it.
  * Do not follow directory symlinks (cycles) or watch repository metadata. */
-static void watch_git_path(const char *path)
+static void watch_git_path(const char *path, int root)
 {
+    if (root) file_as_user(1);
     watch_folder(path);
     DIR *d = opendir(path);
     struct dirent *e;
@@ -388,16 +389,10 @@ static void watch_git_path(const char *path)
         char child[PATH_MAX];
         struct stat st;
         if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) >= (int)sizeof child) continue;
-        if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) watch_git_path(child);
+        if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) watch_git_path(child, 0);
     }
     if (d) closedir(d);
-}
-
-static void watch_git_folders(struct project *p)
-{
-    file_as_user(1);
-    watch_git_path(p->root);
-    file_as_user(0);
+    if (root) file_as_user(0);
 }
 
 void project_refresh(struct project *p)
@@ -409,7 +404,7 @@ void project_refresh(struct project *p)
         if (!fresh.top) return;
         if (git_files(&fresh) == 0) merge_children(p->top, fresh.top, 1);
         free_node(fresh.top);
-        watch_git_folders(p);
+        watch_git_path(p->root, 1);
     } else {
         refresh_folder(p, p->top);
     }
@@ -480,7 +475,8 @@ struct project *project_for(const char *path)
         snprintf(p->root, sizeof p->root, "%s", dir);
     }
     const char *name = strrchr(p->root, '/');
-    p->top = new_node(NULL, name && name[1] ? name + 1 : p->root, strlen(name && name[1] ? name + 1 : p->root), 1);
+    const char *top_name = name && name[1] ? name + 1 : p->root;
+    p->top = new_node(NULL, top_name, strlen(top_name), 1);
     if (!p->top) {
         free(p);
         return NULL;
@@ -491,7 +487,7 @@ struct project *project_for(const char *path)
         p->git = 0;
     }
     p->top->expanded = 1;
-    if (p->git) watch_git_folders(p);
+    if (p->git) watch_git_path(p->root, 1);
     projects[nprojects++] = p;
     return p;
 }
@@ -529,69 +525,48 @@ struct file_list {
     int n, size, max, truncated;
 };
 
-static int list_add(struct file_list *l, const char *path)
+/* Walk either a pre-loaded git tree (node != NULL) or a directory on disk
+ * (node == NULL, read without hidden entries or watches, not following folder
+ * symlinks) and append each regular file's full path to l. */
+static int list_tree(const struct node *node, const char *path, int depth, struct file_list *l)
 {
-    if (l->n == l->max) {
-        l->truncated = 1;
-        return 0;
+    struct node temp = { 0 };
+    if (!node) {
+        read_folder(&temp, path, 0);
+        node = &temp;
     }
-    if (l->n == l->size) {
-        int size = l->size ? l->size * 2 : 256;
-        char **more = realloc(l->paths, (size_t)size * sizeof *more);
-        if (!more) {
-            return -1;
-        }
-        l->paths = more;
-        l->size = size;
-    }
-    if (!(l->paths[l->n] = strdup(path))) {
-        return -1;
-    }
-    l->n++;
-    return 1;
-}
-
-static int list_nodes(const struct project *p, const struct node *n, struct file_list *l)
-{
-    for (int i = 0; i < n->nkids; i++) {
-        const struct node *k = n->kids[i];
-        int r;
-        if (k->dir) {
-            r = list_nodes(p, k, l);
-        } else {
-            char path[PATH_MAX];
-            node_path(p, k, path, sizeof path);
-            r = list_add(l, path);
-        }
-        if (r <= 0) {
-            return r;
-        }
-    }
-    return 1;
-}
-
-/* A folder read as node_expand reads one (as the user, without hidden
- * entries, folders first, but not watched), into a node of its own, then
- * its folders. */
-static int list_folder(const char *path, int depth, struct file_list *l)
-{
-    struct node top = { 0 };
-    read_folder(&top, path, 0);
     int r = 1;
-    for (int i = 0; i < top.nkids && r > 0; i++) {
+    for (int i = 0; i < node->nkids && r > 0; i++) {
+        const struct node *k = node->kids[i];
         char full[PATH_MAX];
-        struct stat st;
-        snprintf(full, sizeof full, "%s/%s", path, top.kids[i]->name);
-        if (!top.kids[i]->dir) {
-            r = list_add(l, full);
-        } else if (depth < 64 && lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-            r = list_folder(full, depth + 1, l); /* a link to a folder is not followed */
+        snprintf(full, sizeof full, "%s/%s", path, k->name);
+        if (!k->dir) {
+            if (l->n == l->max) {
+                l->truncated = 1;
+                r = 0;
+            } else {
+                if (l->n == l->size) {
+                    int size = l->size ? l->size * 2 : 256;
+                    char **more = realloc(l->paths, (size_t)size * sizeof *more);
+                    if (!more) { r = -1; break; }
+                    l->paths = more;
+                    l->size = size;
+                }
+                if (!(l->paths[l->n] = strdup(full))) r = -1;
+                else l->n++;
+            }
+        } else if (node != &temp) {
+            r = list_tree(k, full, depth + 1, l);
+        } else {
+            struct stat st;
+            if (depth < 64 && lstat(full, &st) == 0 && S_ISDIR(st.st_mode))
+                r = list_tree(NULL, full, depth + 1, l);
         }
     }
-    for (int i = 0; i < top.nkids; i++) {
-        free_node(top.kids[i]);
+    if (node == &temp) {
+        for (int i = 0; i < temp.nkids; i++) free_node(temp.kids[i]);
+        free(temp.kids);
     }
-    free(top.kids);
     return r;
 }
 
@@ -600,15 +575,13 @@ int project_files(struct project *p, char ***paths, int max, int *truncated)
     struct file_list l = { .max = max };
     *paths = NULL;
     *truncated = 0;
-    if (!p || !p->top) {
-        return 0;
-    }
+    if (!p || !p->top) return 0;
     int r;
     if (p->git) {
-        r = list_nodes(p, p->top, &l);
+        r = list_tree(p->top, p->root, 0, &l);
     } else {
         file_as_user(1);
-        r = list_folder(p->root, 0, &l);
+        r = list_tree(NULL, p->root, 0, &l);
         file_as_user(0);
     }
     if (r < 0) {

@@ -103,44 +103,6 @@ int bat_safe_name(const char *s)
     return power_supply_safe_name(s) && !strchr(s, ':');
 }
 
-static void bat_sanitize_token(const char *in, char *out, size_t size)
-{
-    size_t w = 0;
-    int prev_us = 1;
-    for (const unsigned char *p = (const unsigned char *)in; *p && w + 1 < size; p++) {
-        if (isalnum(*p) || *p == '-') {
-            out[w++] = (char)*p;
-            prev_us = 0;
-        } else if (!prev_us) {
-            out[w++] = '_';
-            prev_us = 1;
-        }
-    }
-    while (w > 0 && out[w - 1] == '_') w--;
-    out[w] = '\0';
-}
-
-/* Derive stable physical pack identifier from vendor + model + serial (+ design
- * capacity when serial is omitted). Falls back to slot name when none exist. */
-static void bat_compute_pack_id(struct bat_device *b)
-{
-    char v[32] = "", m[36] = "", s[36] = "";
-    bat_sanitize_token(b->vendor, v, sizeof v);
-    bat_sanitize_token(b->model, m, sizeof m);
-    bat_sanitize_token(b->serial, s, sizeof s);
-
-    if (!v[0] && !m[0] && !s[0]) {
-        snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
-        return;
-    }
-    char tail[64];
-    if (s[0]) snprintf(tail, sizeof tail, "%s", s);
-    else if (b->energy_design_wh > 0.5) snprintf(tail, sizeof tail, "%dWh_%s", (int)(b->energy_design_wh + 0.5), b->name);
-    else snprintf(tail, sizeof tail, "%s", b->name);
-    snprintf(b->pack_id, sizeof b->pack_id, "%s%s%s%s%s", v, v[0] && m[0] ? "_" : "", m, v[0] || m[0] ? "_" : "", tail);
-    if (!bat_safe_name(b->pack_id)) snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
-}
-
 /* Parse a kernel charge_behaviour token list such as
  * "[auto] inhibit-charge force-discharge".
  * Returns:
@@ -165,14 +127,11 @@ int bat_parse_charge_behaviour(const char *line,
         if (!*p) break;
         const char *start = p;
         while (*p && *p != ' ' && *p != '\t') p++;
-        size_t len = (size_t)(p - start);
-        int bracketed = 0;
+        size_t len = (size_t)(p - start), tlen = len;
         const char *tok = start;
-        size_t tlen = len;
-        if (start[0] == '[' || start[len - 1] == ']') {
-            if (len < 3 || start[0] != '[' || start[len - 1] != ']')
-                return -1;
-            bracketed = 1;
+        int bracketed = start[0] == '[' || start[len - 1] == ']';
+        if (bracketed) {
+            if (len < 3 || start[0] != '[' || start[len - 1] != ']') return -1;
             tok = start + 1;
             tlen = len - 2;
         }
@@ -184,20 +143,17 @@ int bat_parse_charge_behaviour(const char *line,
         if (tlen == 4 && memcmp(tok, "auto", 4) == 0) has_auto = 1;
         else if (tlen == 14 && memcmp(tok, "inhibit-charge", 14) == 0) has_inhibit = 1;
         if (bracketed) {
-            active_count++;
-            if (active_count > 1) return -1;
+            if (++active_count > 1) return -1;
             memcpy(active_tok, tok, tlen);
             active_tok[tlen] = '\0';
         }
     }
     if (active_count != 1) return -1;
 
-    enum bat_charge_behaviour bh = BAT_BEHAV_OTHER;
-    if (strcmp(active_tok, "auto") == 0) bh = BAT_BEHAV_AUTO;
-    else if (strcmp(active_tok, "inhibit-charge") == 0) bh = BAT_BEHAV_INHIBIT;
+    enum bat_charge_behaviour bh = !strcmp(active_tok, "auto") ? BAT_BEHAV_AUTO :
+        !strcmp(active_tok, "inhibit-charge") ? BAT_BEHAV_INHIBIT : BAT_BEHAV_OTHER;
     if (behav_out) *behav_out = bh;
-    if (active_out && active_size > 0)
-        snprintf(active_out, active_size, "%s", active_tok);
+    if (active_out && active_size > 0) snprintf(active_out, active_size, "%s", active_tok);
     return (has_auto && has_inhibit) ? 0 : 1;
 }
 
@@ -237,8 +193,7 @@ enum bat_charge_control_kind bat_charge_control_kind(const struct bat_device *b)
 {
     if (!b) return BAT_CTL_NONE;
     if (b->has_end_thresh) return BAT_CTL_HW_THRESHOLD;
-    if (!b->has_end_thresh && b->has_charge_behaviour) return BAT_CTL_SW_BEHAVIOUR;
-    return BAT_CTL_NONE;
+    return b->has_charge_behaviour ? BAT_CTL_SW_BEHAVIOUR : BAT_CTL_NONE;
 }
 
 /* Single authoritative managed-charging support policy (shared by
@@ -258,23 +213,10 @@ const char *bat_charge_support(const struct bat_device *b)
     if (power_supply_read_limits(NULL, b->name, &limits) < 0 ||
         ((limits.present & ~limits.valid) & (POWER_LIMIT_START | POWER_LIMIT_END)))
         return "error";
-    if (limits.valid & POWER_LIMIT_END) return NULL;
-    if (b->has_charge_behaviour)
-        return NULL;
+    if ((limits.valid & POWER_LIMIT_END) || b->has_charge_behaviour) return NULL;
     int rc = bat_read_charge_behaviour(b, NULL, NULL, 0);
     if (rc == 0) return NULL;
     return rc > 0 || errno == ENOENT ? "unsupported" : "error";
-}
-
-static char bat_state_code(const char *status)
-{
-    if (!status || !status[0]) return 'U';
-    if (strcmp(status, "Charging") == 0) return 'C';
-    if (strcmp(status, "Discharging") == 0) return 'D';
-    if (strcmp(status, "Full") == 0) return 'F';
-    if (strcmp(status, "Not charging") == 0 || strcmp(status, "Idle") == 0) return 'N';
-    if (strcmp(status, "Removed") == 0) return 'R';
-    return 'U';
 }
 
 static int bat_cmp_devices(const void *a, const void *b)
@@ -417,7 +359,32 @@ static void bat_scan_visit(const char *name, const struct power_supply_pack *p, 
         b->start_thresh = limits.start_pct;
         b->end_thresh = limits.end_pct;
     }
-    bat_compute_pack_id(b);
+    /* Derive stable physical pack identifier from vendor + model + serial (+ design
+     * capacity when serial is omitted). Falls back to slot name when none exist. */
+    char tok[3][36] = { "", "", "" };
+    const char *src[3] = { b->vendor, b->model, b->serial };
+    static const size_t cap[3] = { 32, 36, 36 };
+    for (int k = 0; k < 3; k++) {
+        size_t w = 0;
+        int prev_us = 1;
+        for (const unsigned char *q = (const unsigned char *)src[k]; *q && w + 1 < cap[k]; q++) {
+            if (isalnum(*q) || *q == '-') { tok[k][w++] = (char)*q; prev_us = 0; }
+            else if (!prev_us) { tok[k][w++] = '_'; prev_us = 1; }
+        }
+        while (w > 0 && tok[k][w - 1] == '_') w--;
+        tok[k][w] = '\0';
+    }
+    if (!tok[0][0] && !tok[1][0] && !tok[2][0]) {
+        snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
+    } else {
+        char tail[64];
+        if (tok[2][0]) snprintf(tail, sizeof tail, "%s", tok[2]);
+        else if (b->energy_design_wh > 0.5) snprintf(tail, sizeof tail, "%dWh_%s", (int)(b->energy_design_wh + 0.5), b->name);
+        else snprintf(tail, sizeof tail, "%s", b->name);
+        snprintf(b->pack_id, sizeof b->pack_id, "%s%s%s%s%s", tok[0], tok[0][0] && tok[1][0] ? "_" : "",
+                 tok[1], tok[0][0] || tok[1][0] ? "_" : "", tail);
+        if (!bat_safe_name(b->pack_id)) snprintf(b->pack_id, sizeof b->pack_id, "%s", b->name);
+    }
 }
 
 /* Scan live /sys/class/power_supply batteries and system AC in one pass. */
@@ -437,45 +404,6 @@ int bat_scan_live(struct bat_device *devs, int max, struct power_supply_ac *ac)
 
 /* --- Persistent Pack Metadata (.meta) for Removable Pack Tracking --- */
 
-static int bat_load_pack_meta(const char *meta_path, struct bat_device *b, int *inserted_out)
-{
-    FILE *f = fopen(meta_path, "r");
-    if (!f) return -1;
-    bat_device_init(b);
-    int ins = 0;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n")] = '\0';
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq++ = '\0';
-        int v = atoi(eq);
-        if (strcmp(line, "pack_id") == 0) snprintf(b->pack_id, sizeof b->pack_id, "%s", eq);
-        else if (strcmp(line, "slot") == 0) snprintf(b->name, sizeof b->name, "%s", eq);
-        else if (strcmp(line, "inserted") == 0) ins = v;
-        else if (strcmp(line, "last_seen") == 0) b->last_seen_ts = strtoll(eq, NULL, 10);
-        else if (strcmp(line, "vendor") == 0) snprintf(b->vendor, sizeof b->vendor, "%s", eq);
-        else if (strcmp(line, "model") == 0) snprintf(b->model, sizeof b->model, "%s", eq);
-        else if (strcmp(line, "serial") == 0) snprintf(b->serial, sizeof b->serial, "%s", eq);
-        else if (strcmp(line, "technology") == 0) snprintf(b->technology, sizeof b->technology, "%s", eq);
-        else if (strcmp(line, "capacity_decipct") == 0 && v >= 0 && v <= 1000) {
-            b->capacity_decipct = v;
-            b->capacity_pct = (v + 5) / 10;
-        } else if (strcmp(line, "energy_now_mwh") == 0 && v >= 0) b->energy_now_wh = v / 1000.0;
-        else if (strcmp(line, "energy_full_mwh") == 0 && v > 0) b->energy_full_wh = v / 1000.0;
-        else if (strcmp(line, "energy_design_mwh") == 0 && v > 0) b->energy_design_wh = v / 1000.0;
-        else if (strcmp(line, "voltage_design_mv") == 0 && v > 0) b->voltage_design_v = v / 1000.0;
-        else if (strcmp(line, "cycles") == 0 && v > 0) b->cycles = v;
-    }
-    fclose(f);
-    if (!bat_safe_name(b->pack_id)) return -1;
-    b->health_pct = bat_health(b->energy_full_wh, b->energy_design_wh);
-    snprintf(b->status, sizeof b->status, "Removed");
-    b->is_offline_pack = 1;
-    if (inserted_out) *inserted_out = ins;
-    return 0;
-}
-
 /* Every pack recorded in a .meta file of the history directory, loaded, in
  * directory order; fn returns nonzero to stop early. */
 void bat_each_meta(int (*fn)(const struct bat_device *b, int inserted, void *arg), void *arg)
@@ -485,13 +413,45 @@ void bat_each_meta(int (*fn)(const struct bat_device *b, int inserted, void *arg
     struct dirent *e;
     while ((e = readdir(hd)) != NULL) {
         size_t len = strlen(e->d_name);
-        char mpath[560];
+        char mpath[560], line[256];
+        if (len <= 5 || strcmp(e->d_name + len - 5, ".meta") != 0 ||
+            bat_path(mpath, sizeof mpath, "%s/%s", bat_history_dir(), e->d_name) != 0) continue;
+        FILE *f = fopen(mpath, "r");
+        if (!f) continue;
         struct bat_device b;
+        bat_device_init(&b);
         int ins = 0;
-        if (len > 5 && strcmp(e->d_name + len - 5, ".meta") == 0 &&
-            bat_path(mpath, sizeof mpath, "%s/%s", bat_history_dir(), e->d_name) == 0 &&
-            bat_load_pack_meta(mpath, &b, &ins) == 0 && fn(&b, ins, arg))
-            break;
+        const struct { const char *k; char *dst; size_t sz; } str_fields[] = {
+            { "pack_id", b.pack_id, sizeof b.pack_id }, { "slot", b.name, sizeof b.name },
+            { "vendor", b.vendor, sizeof b.vendor }, { "model", b.model, sizeof b.model },
+            { "serial", b.serial, sizeof b.serial }, { "technology", b.technology, sizeof b.technology },
+        };
+        const struct { const char *k; double *dst; int min_v; } num_fields[] = {
+            { "energy_now_mwh", &b.energy_now_wh, 0 }, { "energy_full_mwh", &b.energy_full_wh, 1 },
+            { "energy_design_mwh", &b.energy_design_wh, 1 }, { "voltage_design_mv", &b.voltage_design_v, 1 },
+        };
+        while (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = '\0';
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq++ = '\0';
+            int v = atoi(eq), handled = 0;
+            for (size_t i = 0; !handled && i < sizeof str_fields / sizeof *str_fields; i++)
+                if (strcmp(line, str_fields[i].k) == 0) { snprintf(str_fields[i].dst, str_fields[i].sz, "%s", eq); handled = 1; }
+            for (size_t i = 0; !handled && i < sizeof num_fields / sizeof *num_fields; i++)
+                if (strcmp(line, num_fields[i].k) == 0) { if (v >= num_fields[i].min_v) *num_fields[i].dst = v / 1000.0; handled = 1; }
+            if (handled) continue;
+            if (strcmp(line, "inserted") == 0) ins = v;
+            else if (strcmp(line, "last_seen") == 0) b.last_seen_ts = strtoll(eq, NULL, 10);
+            else if (strcmp(line, "capacity_decipct") == 0 && v >= 0 && v <= 1000) { b.capacity_decipct = v; b.capacity_pct = (v + 5) / 10; }
+            else if (strcmp(line, "cycles") == 0 && v > 0) b.cycles = v;
+        }
+        fclose(f);
+        if (!bat_safe_name(b.pack_id)) continue;
+        b.health_pct = bat_health(b.energy_full_wh, b.energy_design_wh);
+        snprintf(b.status, sizeof b.status, "Removed");
+        b.is_offline_pack = 1;
+        if (fn(&b, ins, arg)) break;
     }
     closedir(hd);
 }
@@ -528,30 +488,6 @@ int bat_scan(struct bat_device *devs, int max, struct power_supply_ac *ac)
 
 /* --- Sample & Handoff Event Readers --- */
 
-static int bat_parse_sample_line(const char *line, struct bat_sample *out)
-{
-    long long ts = 0;
-    int dp = 0, pmw = 0, emwh = 0, vmv = 0, ac = 0, off = 0;
-    char st = 'U';
-    if (sscanf(line, "%lld\t%d\t%d\t%d\t%d\t%c\t%d%n",
-               &ts, &dp, &pmw, &emwh, &vmv, &st, &ac, &off) != 7) {
-        return -1;
-    }
-    if (ts < 946684800LL || dp < 0 || dp > 1000) return -1;
-    out->ts = (int64_t)ts;
-    out->decipct = dp;
-    out->power_mw = pmw < 0 ? 0 : pmw;
-    out->energy_mwh = emwh < 0 ? 0 : emwh;
-    out->voltage_mv = vmv < 0 ? 0 : vmv;
-    out->state = st;
-    out->ac = ac ? 1 : 0;
-    /* An eighth column is optional for old graph readers. Missing provenance
-     * in pre-adaptive logs does not establish an observed interval. */
-    out->ac_verified = (ac == 0 || ac == 1) && line[off] == '\t' && line[off + 1] == '1' &&
-                       (line[off + 2] == '\n' || line[off + 2] == '\r' || !line[off + 2]);
-    return 0;
-}
-
 int bat_load_handoffs(int64_t since_ts, struct bat_handoff_event *out, int max)
 {
     if (max <= 0) return 0;
@@ -560,19 +496,13 @@ int bat_load_handoffs(int64_t since_ts, struct bat_handoff_event *out, int max)
     if (!f) return 0;
     int count = 0;
     while (fgets(line, sizeof line, f)) {
-        struct bat_handoff_event ev;
-        memset(&ev, 0, sizeof ev);
+        struct bat_handoff_event ev = { 0 };
         long long ts = 0;
         if (sscanf(line, "%15[^\t]\t%lld\t%47[^\t]\t%95[^\t]\t%d\t%95[^\t\r\n]\t%d",
-                   ev.kind, &ts, ev.slot, ev.pack_a, &ev.dpct_a, ev.pack_b, &ev.dpct_b) != 7) {
-            continue;
-        }
+                   ev.kind, &ts, ev.slot, ev.pack_a, &ev.dpct_a, ev.pack_b, &ev.dpct_b) != 7) continue;
         ev.ts = (int64_t)ts;
         if (ev.ts < since_ts) continue;
-        if (count == max) {
-            memmove(out, out + 1, (size_t)(max - 1) * sizeof out[0]);
-            count = max - 1;
-        }
+        if (count == max) { memmove(out, out + 1, (size_t)(max - 1) * sizeof out[0]); count = max - 1; }
         out[count++] = ev;
     }
     fclose(f);
@@ -582,14 +512,23 @@ int bat_load_handoffs(int64_t since_ts, struct bat_handoff_event *out, int max)
 void bat_sample_from_device(const struct bat_device *b, int ac_online,
                             int64_t now_ts, struct bat_sample *out)
 {
-    out->ts = now_ts;
-    out->decipct = b->capacity_decipct;
-    out->power_mw = bat_milli(b->power_w, 1, 0);
-    out->energy_mwh = bat_milli(b->energy_now_wh, 1, 0);
-    out->voltage_mv = bat_milli(b->voltage_v, 0, 0);
-    out->state = bat_state_code(b->status);
-    out->ac = ac_online ? 1 : 0;
-    out->ac_verified = 0;
+    static const struct { const char *name; char code; } states[] = {
+        { "Charging", 'C' }, { "Discharging", 'D' }, { "Full", 'F' },
+        { "Not charging", 'N' }, { "Idle", 'N' }, { "Removed", 'R' },
+    };
+    char code = 'U';
+    for (size_t i = 0; b->status[0] && i < sizeof states / sizeof *states; i++)
+        if (strcmp(b->status, states[i].name) == 0) { code = states[i].code; break; }
+    *out = (struct bat_sample){
+        .ts = now_ts,
+        .decipct = b->capacity_decipct,
+        .power_mw = bat_milli(b->power_w, 1, 0),
+        .energy_mwh = bat_milli(b->energy_now_wh, 1, 0),
+        .voltage_mv = bat_milli(b->voltage_v, 0, 0),
+        .state = code,
+        .ac = ac_online ? 1 : 0,
+        .ac_verified = 0,
+    };
 }
 
 /* Curves need chronological samples: skip rows backdated by a clock reversal. */
@@ -607,22 +546,28 @@ int bat_load_history(const char *pack_id, const char *slot_fallback,
     struct bat_sample prev = { 0 };
     int has_prev = 0, count = 0;
     while (fgets(line, sizeof line, f)) {
-        struct bat_sample s;
-        if (bat_parse_sample_line(line, &s) != 0) continue;
-        if (s.ts < since_ts) {
-            prev = s;
-            has_prev = 1;
-            continue;
-        }
+        long long ts = 0;
+        int dp = 0, pmw = 0, emwh = 0, vmv = 0, ac = 0, off = 0;
+        char st = 'U';
+        if (sscanf(line, "%lld\t%d\t%d\t%d\t%d\t%c\t%d%n",
+                   &ts, &dp, &pmw, &emwh, &vmv, &st, &ac, &off) != 7 ||
+            ts < 946684800LL || dp < 0 || dp > 1000) continue;
+        /* An eighth column is optional for old graph readers. Missing provenance
+         * in pre-adaptive logs does not establish an observed interval. */
+        struct bat_sample s = {
+            .ts = (int64_t)ts, .decipct = dp,
+            .power_mw = pmw < 0 ? 0 : pmw, .energy_mwh = emwh < 0 ? 0 : emwh,
+            .voltage_mv = vmv < 0 ? 0 : vmv, .state = st, .ac = ac ? 1 : 0,
+            .ac_verified = (ac == 0 || ac == 1) && line[off] == '\t' && line[off + 1] == '1' &&
+                           (line[off + 2] == '\n' || line[off + 2] == '\r' || !line[off + 2]),
+        };
+        if (s.ts < since_ts) { prev = s; has_prev = 1; continue; }
         if (has_prev && count == 0 && (prev.state == 'R' || since_ts - prev.ts <= 600)) {
             out[count++] = prev;
             has_prev = 0;
         }
         if (count > 0 && s.ts < out[count - 1].ts) continue;
-        if (count == max) {
-            memmove(out, out + 1, (size_t)(max - 1) * sizeof out[0]);
-            count = max - 1;
-        }
+        if (count == max) { memmove(out, out + 1, (size_t)(max - 1) * sizeof out[0]); count = max - 1; }
         out[count++] = s;
     }
     if (count == 0 && has_prev && prev.state == 'R') out[count++] = prev;

@@ -22,6 +22,7 @@
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include "base.h"
+#include "monitor-layout.h"
 #include "wl-capture.h"
 #include "wl-client.h"
 
@@ -141,6 +142,47 @@ int wl_image_resize(const struct wl_image *src, struct wl_image *dst, int w, int
     return 0;
 }
 
+int wl_image_from_shm(const uint32_t *src, int w, int h, int stride, uint32_t format, uint32_t transform,
+                      struct wl_image *dst, int *resized)
+{
+    if (!src || !dst || w < 1 || h < 1 || stride < w || transform > 3 ||
+        (size_t)w > SIZE_MAX / sizeof *dst->px / (size_t)h) {
+        if (dst) wl_image_free(dst);
+        if (resized) *resized = 0;
+        return -1;
+    }
+    unsigned t = transform;
+    int swapped = (t & 1u) != 0;
+    int dw = swapped ? h : w, dh = swapped ? w : h;
+    int changed = dst->w != dw || dst->h != dh;
+    if (!dst->px || changed) {
+        free(dst->px);
+        dst->px = malloc((size_t)dw * (size_t)dh * sizeof *dst->px);
+    }
+    if (!dst->px) {
+        dst->w = dst->h = 0;
+        if (resized) *resized = changed;
+        return -1;
+    }
+    dst->w = dw;
+    dst->h = dh;
+    if (resized) *resized = changed;
+    int bgr = format == WL_SHM_FORMAT_XBGR8888 || format == WL_SHM_FORMAT_ABGR8888;
+    /* ext-image-copy-capture's frame transform is the output's: the compositor
+     * drew the picture into the buffer through its inverse (wlroots' scene). */
+    for (int dy = 0; dy < dh; dy++) {
+        uint32_t *out = dst->px + (size_t)dy * (size_t)dw;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx = dx, sy = dy;
+            monitor_transform_pixel((int)t, 1, dw, dh, &sx, &sy);
+            uint32_t p = src[(size_t)sy * (size_t)stride + (size_t)sx];
+            out[dx] = bgr ? (0xFF000000u | (p & 0x0000FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu))
+                          : (p | 0xFF000000u);
+        }
+    }
+    return 0;
+}
+
 static void buffer_free(struct wl_capture *c)
 {
     if (c->buffer) wl_buffer_destroy(c->buffer);
@@ -170,7 +212,11 @@ static int wl_capture_format_rank(uint32_t format)
 }
 
 static void frame_transform(void *data, struct ext_image_copy_capture_frame_v1 *f, uint32_t t)
-{ (void)data; (void)f; (void)t; }
+{
+    struct wl_capture *c = data;
+    (void)f;
+    c->transform = t;
+}
 static void frame_damage(void *data, struct ext_image_copy_capture_frame_v1 *f, int32_t x, int32_t y, int32_t w,
                          int32_t h)
 { (void)data; (void)f; (void)x; (void)y; (void)w; (void)h; }
@@ -180,27 +226,10 @@ static void frame_time(void *data, struct ext_image_copy_capture_frame_v1 *f, ui
 static void frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f)
 {
     struct wl_capture *c = data;
-    struct wl_image *im = c->into;
-    int resized = im->w != c->bw || im->h != c->bh;
-    if (!im->px || resized) {
-        free(im->px);
-        im->px = malloc((size_t)c->bw * (size_t)c->bh * 4);
-    }
-    if (im->px) {
-        im->w = c->bw;
-        im->h = c->bh;
-        size_t count = (size_t)c->bw * (size_t)c->bh;
-        if (c->bformat == WL_SHM_FORMAT_XBGR8888 || c->bformat == WL_SHM_FORMAT_ABGR8888) {
-            for (size_t i = 0; i < count; i++) {
-                uint32_t p = c->px[i];
-                im->px[i] = 0xFF000000u | (p & 0x0000FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
-            }
-        } else {
-            for (size_t i = 0; i < count; i++) im->px[i] = c->px[i] | 0xFF000000u;
-        }
-    } else {
-        im->w = im->h = 0;
-    }
+    int resized = 0;
+    if (wl_image_from_shm(c->px, c->bw, c->bh, c->bw, c->bformat, c->transform, c->into, &resized) < 0)
+        say("%s: cannot unpack the frame (%dx%d, transform %u: only 0..3; or no memory)",
+            c->ops ? c->ops->tag : "capture", c->bw, c->bh, c->transform);
     ext_image_copy_capture_frame_v1_destroy(f);
     c->frame = NULL;
     c->done = 1;
@@ -281,6 +310,7 @@ void wl_capture_next_frame(struct wl_capture *c)
         c->bh = c->h;
         c->bformat = c->format;
     }
+    c->transform = WL_OUTPUT_TRANSFORM_NORMAL;
     c->frame = ext_image_copy_capture_session_v1_create_frame(c->session);
     if (!c->frame) {
         give_up(c);

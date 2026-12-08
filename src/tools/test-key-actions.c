@@ -124,12 +124,16 @@ int main(void)
     check(keys_sym_is_modifier(0xff7f) && keys_sym_is_modifier(0xfe11) && !keys_sym_is_modifier(0xff1b), 1,
           "Num_Lock and ISO_Level5_Shift never stand alone; Escape does");
     /* The system's keys, by name, not by the numeric order of K_* */
-    check(key_action_is_system(K_ACT_SEARCH) && key_action_is_system(K_BRI_DOWN) && key_action_is_system(K_ACT_HOME),
-          1, "home, search and brightness are the system's");
+    check(key_action_is_system(K_ACT_SEARCH) && key_action_is_system(K_BRI_DOWN) && key_action_is_system(K_ACT_HOME) &&
+          key_action_is_system(K_ACT_TABLET),
+          1, "home, search, tablet and brightness are the system's");
     check(key_action_is_system(K_CTRL_SPACE) || key_action_is_system(K_ACT_IME_CN) || key_action_is_system('q'), 0,
           "the input method's keys and characters are not");
-    check(key_action_is_bound(K_ACT_IME_WIDTH) && key_action_is_bound(K_VOL_UP) && !key_action_is_bound(K_DEL), 1,
+    check(key_action_is_bound(K_ACT_IME_WIDTH) && key_action_is_bound(K_VOL_UP) &&
+          key_action_is_bound(K_ACT_TABLET) && !key_action_is_bound(K_DEL), 1,
           "every key_* binding is bound; Delete is not");
+    check(keys_default("key_tablet") != NULL && keys_default("key_tablet")[0] == '\0', 1,
+          "key_tablet is in keys_settings with empty default");
     puts(failed ? "FAIL key actions" : "PASS key actions: one table for every program");
     return failed;
 }

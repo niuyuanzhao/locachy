@@ -147,9 +147,11 @@ static int flush(void)
     return 0;
 }
 
-/* Everything queued written, within FLUSH_MS: 0, or -1. */
-static int flush_all(void)
+static int send_cancel(void)
 {
+    static const char cancel[] = "{\"type\":\"cancel\",\"scope\":\"all\"}";
+    if (session.phase == WAIT_HELLO) return 0; /* nothing can have been sent */
+    if (enqueue(cancel, sizeof cancel - 1) != 0) return -1;
     double deadline = base_monotonic() + FLUSH_MS / 1000.0;
     while (session.tx_start < session.tx_end) {
         if (flush() < 0) return -1;
@@ -159,13 +161,6 @@ static int flush_all(void)
         if (left <= 0 || (poll(&p, 1, left) < 0 && errno != EINTR)) return fail_with("tx-write-err");
     }
     return 0;
-}
-
-static int send_cancel(void)
-{
-    static const char cancel[] = "{\"type\":\"cancel\",\"scope\":\"all\"}";
-    if (session.phase == WAIT_HELLO) return 0; /* nothing can have been sent */
-    return enqueue(cancel, sizeof cancel - 1) == 0 && flush_all() == 0 ? 0 : -1;
 }
 
 /* A picture to extdisplay, one in flight: 0, or -1. */
@@ -334,45 +329,6 @@ static int receive(void *unused, const unsigned char *data, size_t n)
     return 0;
 }
 
-static int sandbox(int hw)
-{
-#ifdef EXTDISPLAY_WORKER_TEST_NO_SANDBOX
-    (void)hw; /* tests only: unprivileged test runner cannot drop supplementary groups */
-    return 0;
-#else
-    /* The FFmpeg decoder at 4096x4096 with VA-API/FFmpeg surface pools, the
-     * picture and the sealed copy: 2.5 GiB virtual address headroom. VA-API
-     * keeps DRM surface fds open. Hardware decode also holds one PRIME fd per
-     * GBM scanout slot plus dup'd exports to the frontend, so it gets 256
-     * descriptors rather than 64 to avoid EMFILE during slot exports. */
-    struct rlimit memory = { 2560ul << 20, 2560ul << 20 }, files = { hw ? 256 : 16, hw ? 256 : 16 },
-                  none = { 0, 0 }, frame = { 64ul << 20, 64ul << 20 };
-#define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
-                   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
-    /* No new sockets, connections, programs, processes, threads or signals to
-     * others: the two inherited AF_UNIX descriptors are all it talks through. */
-    struct sock_filter filter[] = {
-        DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
-        DENY(accept), DENY(accept4), DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
-#ifdef SYS_fork
-        DENY(fork), DENY(vfork),
-#endif
-        DENY(ptrace), DENY(kill), DENY(tkill), DENY(tgkill), DENY(pidfd_open),
-        DENY(process_vm_readv), DENY(process_vm_writev),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    };
-#undef DENY
-    if (!getuid() || getuid() != geteuid() || getgid() != getegid() || getgroups(0, NULL) != 0 ||
-        prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 || prctl(PR_SET_DUMPABLE, 0) < 0 ||
-        setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
-        setrlimit(RLIMIT_CORE, &none) < 0 || setrlimit(RLIMIT_NPROC, &none) < 0 ||
-        setrlimit(RLIMIT_FSIZE, &frame) < 0)
-        return -1;
-    return base_landlock_deny_all() == 0 &&
-           base_seccomp_install(filter, sizeof filter / sizeof filter[0]) == 0 ? 0 : -1;
-#endif
-}
-
 static int channel(int fd, int expected)
 {
     int flags = fcntl(fd, F_GETFL);
@@ -475,8 +431,44 @@ int main(void)
         close(render_fd);
         render_fd = -1;
     }
-    if (sandbox(render_fd >= 0) < 0 ||
-        (!extdisplay_decoder_available(EXTDISPLAY_CODEC_H264) && !extdisplay_decoder_available(EXTDISPLAY_CODEC_HEVC))) {
+#ifndef EXTDISPLAY_WORKER_TEST_NO_SANDBOX
+    {
+        int hw = render_fd >= 0;
+        /* The FFmpeg decoder at 4096x4096 with VA-API/FFmpeg surface pools, the
+         * picture and the sealed copy: 2.5 GiB virtual address headroom. VA-API
+         * keeps DRM surface fds open. Hardware decode also holds one PRIME fd per
+         * GBM scanout slot plus dup'd exports to the frontend, so it gets 256
+         * descriptors rather than 64 to avoid EMFILE during slot exports. */
+        struct rlimit memory = { 2560ul << 20, 2560ul << 20 }, files = { hw ? 256 : 16, hw ? 256 : 16 },
+                      none = { 0, 0 }, frame = { 64ul << 20, 64ul << 20 };
+#define DENY(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
+                   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+        /* No new sockets, connections, programs, processes, threads or signals to
+         * others: the two inherited AF_UNIX descriptors are all it talks through. */
+        struct sock_filter filter[] = {
+            DENY(socket), DENY(socketpair), DENY(connect), DENY(bind), DENY(listen),
+            DENY(accept), DENY(accept4), DENY(execve), DENY(execveat), DENY(clone), DENY(clone3),
+#ifdef SYS_fork
+            DENY(fork), DENY(vfork),
+#endif
+            DENY(ptrace), DENY(kill), DENY(tkill), DENY(tgkill), DENY(pidfd_open),
+            DENY(process_vm_readv), DENY(process_vm_writev),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+#undef DENY
+        if (!getuid() || getuid() != geteuid() || getgid() != getegid() || getgroups(0, NULL) != 0 ||
+            prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 || prctl(PR_SET_DUMPABLE, 0) < 0 ||
+            setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
+            setrlimit(RLIMIT_CORE, &none) < 0 || setrlimit(RLIMIT_NPROC, &none) < 0 ||
+            setrlimit(RLIMIT_FSIZE, &frame) < 0 ||
+            base_landlock_deny_all() != 0 ||
+            base_seccomp_install(filter, sizeof filter / sizeof filter[0]) != 0) {
+            status(EXTDISPLAY_IPC_UNAVAILABLE, NULL);
+            return 78;
+        }
+    }
+#endif
+    if (!extdisplay_decoder_available(EXTDISPLAY_CODEC_H264) && !extdisplay_decoder_available(EXTDISPLAY_CODEC_HEVC)) {
         status(EXTDISPLAY_IPC_UNAVAILABLE, NULL);
         return 78;
     }

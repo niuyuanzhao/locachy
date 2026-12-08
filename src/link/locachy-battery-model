@@ -53,43 +53,8 @@ class Failure(Exception):
         self.status = status
 
 
-def manifest_path():
-    override = os.environ.get("LOCACHY_BATTERY_MANIFEST", "").strip()
-    if override:
-        return Path(override)
-    if DEFAULT_MANIFEST.is_file():
-        return DEFAULT_MANIFEST
-    sibling = Path(__file__).resolve().parent / "battery-adaptive-manifest.json"
-    return sibling if sibling.is_file() else DEFAULT_MANIFEST
-
-
-def history_dir():
+def _history_dir():
     return lsys.env_path("LOCACHY_BATTERY_HISTORY_DIR", DEFAULT_HISTORY_DIR)
-
-
-def model_dir():
-    return history_dir() / "model"
-
-
-def allow_file_urls():
-    return os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
-
-
-def validate_url(key, url, *, allow_file_url=False):
-    if not isinstance(url, str) or not url or len(url) > 2048:
-        raise Failure(f"manifest artifact {key!r} has an invalid url")
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
-        raise Failure(f"manifest artifact {key!r} url contains invalid characters")
-    parsed = urlsplit(url)
-    if parsed.scheme == "https":
-        if not parsed.netloc:
-            raise Failure(f"manifest artifact {key!r} https url is missing a host")
-        return url
-    if allow_file_url and parsed.scheme == "file":
-        if not parsed.path.startswith("/"):
-            raise Failure(f"manifest artifact {key!r} file url must use an absolute path")
-        return url
-    raise Failure(f"manifest artifact {key!r} url must use https:// (got {url!r})")
 
 
 def validate_manifest(data, *, allow_file_url=False):
@@ -127,15 +92,33 @@ def validate_manifest(data, *, allow_file_url=False):
         sha512 = item.get("sha512")
         if not isinstance(sha512, str) or not SHA512_RE.fullmatch(sha512):
             raise Failure(f"manifest artifact {key!r} sha512 must be 128 lowercase hex characters")
-        url = validate_url(key, item.get("url"), allow_file_url=allow_file_url)
+        url = item.get("url")
+        if not isinstance(url, str) or not url or len(url) > 2048:
+            raise Failure(f"manifest artifact {key!r} has an invalid url")
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            raise Failure(f"manifest artifact {key!r} url contains invalid characters")
+        parsed = urlsplit(url)
+        if parsed.scheme == "https":
+            if not parsed.netloc:
+                raise Failure(f"manifest artifact {key!r} https url is missing a host")
+        elif allow_file_url and parsed.scheme == "file":
+            if not parsed.path.startswith("/"):
+                raise Failure(f"manifest artifact {key!r} file url must use an absolute path")
+        else:
+            raise Failure(f"manifest artifact {key!r} url must use https:// (got {url!r})")
         artifacts[key] = {"filename": filename, "url": url, "size": size, "sha512": sha512}
     return {"schema_version": 1, "model_id": model_id, "source": source, "artifacts": artifacts}
 
 
 def load_manifest(path=None, *, allow_file_url=None):
-    target = Path(path) if path is not None else manifest_path()
+    if path is not None:
+        target = Path(path)
+    else:
+        override = os.environ.get("LOCACHY_BATTERY_MANIFEST", "").strip()
+        sibling = Path(__file__).resolve().parent / "battery-adaptive-manifest.json"
+        target = Path(override) if override else (DEFAULT_MANIFEST if DEFAULT_MANIFEST.is_file() else (sibling if sibling.is_file() else DEFAULT_MANIFEST))
     if allow_file_url is None:
-        allow_file_url = allow_file_urls()
+        allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -153,56 +136,8 @@ def _artifact_entry(mdir, spec, state="missing", reason=""):
     }
 
 
-def inspect_artifact(dir_fd, mdir, spec):
-    filename, expected_size, expected_sha512 = spec["filename"], spec["size"], spec["sha512"]
-    entry = _artifact_entry(mdir, spec)
-    try:
-        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
-    except FileNotFoundError:
-        entry.update(state="missing", reason="file missing")
-        return entry
-    except OSError as exc:
-        reason = ("symlink refused" if exc.errno == errno.ELOOP else
-                  "not a regular file" if exc.errno == errno.EISDIR else (exc.strerror or str(exc)))
-        entry.update(state="invalid", reason=reason)
-        return entry
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            entry.update(state="invalid", reason="not a regular file")
-            return entry
-        entry["size"] = st.st_size
-        if st.st_size != expected_size:
-            entry.update(state="invalid", reason=f"size mismatch (got {st.st_size}, expected {expected_size})")
-            return entry
-        hasher, total = hashlib.sha512(), 0
-        while chunk := os.read(fd, READ_CHUNK):
-            total += len(chunk)
-            if total > expected_size:
-                entry.update(size=total, state="invalid",
-                             reason=f"size mismatch (exceeded {expected_size} bytes while reading)")
-                return entry
-            hasher.update(chunk)
-        entry["size"] = total
-        if total != expected_size:
-            entry.update(state="invalid", reason=f"size mismatch (got {total}, expected {expected_size})")
-            return entry
-        digest = hasher.hexdigest()
-        entry["sha512"] = digest
-        if not hmac.compare_digest(digest, expected_sha512):
-            entry.update(state="invalid", reason="sha512 mismatch")
-            return entry
-        entry.update(state="ready", reason="")
-        return entry
-    except OSError as exc:
-        entry.update(state="invalid", reason=exc.strerror or str(exc))
-        return entry
-    finally:
-        os.close(fd)
-
-
 def inspect_installation(manifest, mdir=None):
-    target_dir = Path(mdir) if mdir is not None else model_dir()
+    target_dir = Path(mdir) if mdir is not None else _history_dir() / "model"
     try:
         dir_fd = os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -213,8 +148,58 @@ def inspect_installation(manifest, mdir=None):
                   "model directory path is not a directory" if exc.errno == errno.ENOTDIR else (exc.strerror or str(exc)))
         arts = {k: _artifact_entry(target_dir, manifest["artifacts"][k], "invalid", reason) for k in REQUIRED_ARTIFACTS}
         return {"state": "invalid", "model_id": manifest["model_id"], "dir": str(target_dir), "artifacts": arts}
+    arts = {}
     try:
-        arts = {k: inspect_artifact(dir_fd, target_dir, manifest["artifacts"][k]) for k in REQUIRED_ARTIFACTS}
+        for k in REQUIRED_ARTIFACTS:
+            spec = manifest["artifacts"][k]
+            filename, expected_size, expected_sha512 = spec["filename"], spec["size"], spec["sha512"]
+            entry = _artifact_entry(target_dir, spec)
+            try:
+                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+            except FileNotFoundError:
+                entry.update(state="missing", reason="file missing")
+                arts[k] = entry
+                continue
+            except OSError as exc:
+                reason = ("symlink refused" if exc.errno == errno.ELOOP else
+                          "not a regular file" if exc.errno == errno.EISDIR else (exc.strerror or str(exc)))
+                entry.update(state="invalid", reason=reason)
+                arts[k] = entry
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    entry.update(state="invalid", reason="not a regular file")
+                elif st.st_size != expected_size:
+                    entry.update(size=st.st_size, state="invalid",
+                                 reason=f"size mismatch (got {st.st_size}, expected {expected_size})")
+                else:
+                    entry["size"] = st.st_size
+                    hasher, total, exceeded = hashlib.sha512(), 0, False
+                    while chunk := os.read(fd, READ_CHUNK):
+                        total += len(chunk)
+                        if total > expected_size:
+                            entry.update(size=total, state="invalid",
+                                         reason=f"size mismatch (exceeded {expected_size} bytes while reading)")
+                            exceeded = True
+                            break
+                        hasher.update(chunk)
+                    if not exceeded:
+                        entry["size"] = total
+                        if total != expected_size:
+                            entry.update(state="invalid", reason=f"size mismatch (got {total}, expected {expected_size})")
+                        else:
+                            digest = hasher.hexdigest()
+                            entry["sha512"] = digest
+                            if not hmac.compare_digest(digest, expected_sha512):
+                                entry.update(state="invalid", reason="sha512 mismatch")
+                            else:
+                                entry.update(state="ready", reason="")
+            except OSError as exc:
+                entry.update(state="invalid", reason=exc.strerror or str(exc))
+            finally:
+                os.close(fd)
+            arts[k] = entry
     finally:
         os.close(dir_fd)
     states = [arts[k]["state"] for k in REQUIRED_ARTIFACTS]
@@ -232,7 +217,8 @@ def download_policy(
     if netns is None:
         netns = os.environ["LOCACHY_BATTERY_NETNS"].strip() if "LOCACHY_BATTERY_NETNS" in os.environ else DEFAULT_NETNS
     drop_privs = (os.environ.get("LOCACHY_BATTERY_DROP_PRIVS", "1").strip() != "0") if drop_privs is None else drop_privs
-    allow_file_url = allow_file_urls() if allow_file_url is None else allow_file_url
+    if allow_file_url is None:
+        allow_file_url = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
     euid = os.geteuid() if euid is None else euid
 
     if netns and not lsys.NETNS_RE.fullmatch(netns):
@@ -248,67 +234,8 @@ def download_policy(
     )
 
 
-def download_to_temp(key, spec, mdir, *, allow_file_url=False):
-    policy = download_policy(spec["url"], allow_file_url=allow_file_url)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".fetch-{key}-", suffix=".tmp", dir=str(mdir))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            locachy_network.stream_https(spec["url"], fd, policy=policy, expected_size=spec["size"],
-                                         digest=("sha512", spec["sha512"]))
-            os.fchmod(fd, 0o644)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except (OSError, locachy_network.TransferError) as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise Failure(f"{key}: {exc}") from exc
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return tmp_path
-
-
-def ensure_model_dir():
-    hdir = history_dir()
-    if os.path.islink(hdir):
-        raise Failure(f"history directory {hdir} is a symlink, refused")
-    hdir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    hfd = os.open(hdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        try:
-            os.fchmod(hfd, 0o755)
-        except PermissionError:
-            pass
-    finally:
-        os.close(hfd)
-
-    mdir = model_dir()
-    if os.path.islink(mdir):
-        raise Failure(f"model directory {mdir} is a symlink, refused")
-    mdir.mkdir(mode=0o755, exist_ok=True)
-    try:
-        dfd = os.open(mdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as exc:
-        raise Failure(f"model directory {mdir} is not a real directory: {exc}") from None
-    try:
-        os.fchmod(dfd, 0o755)
-    except PermissionError:
-        pass
-    return mdir, dfd
-
-
-def write_installed_meta(mdir, manifest):
-    payload = {
-        "schema_version": manifest["schema_version"], "model_id": manifest["model_id"],
-        "source": manifest["source"], "installed_at": int(time.time()),
-        "artifacts": {k: {f: manifest["artifacts"][k][f] for f in ("filename", "size", "sha512")} for k in REQUIRED_ARTIFACTS},
-    }
-    locachy_config.write_json_atomic(mdir / INSTALLED_META_NAME, payload, mode=0o644, locked=False)
-
-
 def service_pid():
-    text = lsys.read_text_or(history_dir() / SERVICE_PID_NAME)
+    text = lsys.read_text_or(_history_dir() / SERVICE_PID_NAME)
     if not text.isdigit():
         return None
     pid = int(text)
@@ -328,39 +255,48 @@ def notify_reload():
             raise
 
 
-def _problem_details(info):
-    return [f"{k}: {info['artifacts'][k]['reason'] or info['artifacts'][k]['state']}"
-            for k in REQUIRED_ARTIFACTS if info["artifacts"][k]["state"] != "ready"]
-
-
-def cmd_status(args):
+def cmd_status_or_verify(args):
     info = inspect_installation(load_manifest())
+    details = [f"{k}: {info['artifacts'][k]['reason'] or info['artifacts'][k]['state']}"
+               for k in REQUIRED_ARTIFACTS if info["artifacts"][k]["state"] != "ready"]
+    if args.cmd == "verify":
+        if info["state"] == "ready":
+            print(f"verified: {info['model_id']} ({info['dir']})")
+            return 0
+        print(f"locachy-battery-model: verification failed ({info['state']}): {'; '.join(details) or info['state']}", file=sys.stderr)
+        return 1
     if args.json:
         lsys.print_json(info)
     else:
         base = f"{info['state']}: {info['model_id']} ({info['dir']})"
-        details = [] if info["state"] in ("ready", "missing") else _problem_details(info)
-        print(f"{base} [{'; '.join(details)}]" if details else base)
+        print(f"{base} [{'; '.join(details)}]" if (info["state"] not in ("ready", "missing") and details) else base)
     return 0
 
 
-def cmd_verify(_args):
-    info = inspect_installation(load_manifest())
-    if info["state"] == "ready":
-        print(f"verified: {info['model_id']} ({info['dir']})")
-        return 0
-    detail = "; ".join(_problem_details(info)) or info["state"]
-    print(f"locachy-battery-model: verification failed ({info['state']}): {detail}", file=sys.stderr)
-    return 1
-
-
 def cmd_fetch(_args):
-    allow_file = allow_file_urls()
+    allow_file = os.environ.get("LOCACHY_BATTERY_ALLOW_FILE_URL", "0").strip() == "1"
     manifest = load_manifest(allow_file_url=allow_file)
     if inspect_installation(manifest)["state"] == "ready":
         print("Adaptive charging model already installed and verified.", flush=True)
         return 0
-    mdir, dfd = ensure_model_dir()
+    hdir = _history_dir()
+    mdir = hdir / "model"
+    for label, path, parents in (("history", hdir, True), ("model", mdir, False)):
+        if os.path.islink(path):
+            raise Failure(f"{label} directory {path} is a symlink, refused")
+        path.mkdir(mode=0o755, parents=parents, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise Failure(f"{label} directory {path} is not a real directory: {exc}") from None
+        try:
+            os.fchmod(fd, 0o755)
+        except PermissionError:
+            pass
+        if label == "history":
+            os.close(fd)
+        else:
+            dfd = fd
     staged = []
     try:
         lsys.flock_wait(dfd)
@@ -378,11 +314,33 @@ def cmd_fetch(_args):
                 pass
         for key in needed:
             spec = manifest["artifacts"][key]
-            staged.append((download_to_temp(key, spec, mdir, allow_file_url=allow_file), mdir / spec["filename"]))
+            policy = download_policy(spec["url"], allow_file_url=allow_file)
+            tfd, tmp_name = tempfile.mkstemp(prefix=f".fetch-{key}-", suffix=".tmp", dir=str(mdir))
+            tmp_path = Path(tmp_name)
+            try:
+                try:
+                    locachy_network.stream_https(spec["url"], tfd, policy=policy, expected_size=spec["size"],
+                                                 digest=("sha512", spec["sha512"]))
+                    os.fchmod(tfd, 0o644)
+                    os.fsync(tfd)
+                finally:
+                    os.close(tfd)
+            except (OSError, locachy_network.TransferError) as exc:
+                tmp_path.unlink(missing_ok=True)
+                raise Failure(f"{key}: {exc}") from exc
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            staged.append((tmp_path, mdir / spec["filename"]))
         for idx, (tmp_path, final_path) in enumerate(staged):
             os.replace(tmp_path, final_path)
             staged[idx] = (None, final_path)
-        write_installed_meta(mdir, manifest)
+        payload = {
+            "schema_version": manifest["schema_version"], "model_id": manifest["model_id"],
+            "source": manifest["source"], "installed_at": int(time.time()),
+            "artifacts": {k: {f: manifest["artifacts"][k][f] for f in ("filename", "size", "sha512")} for k in REQUIRED_ARTIFACTS},
+        }
+        locachy_config.write_json_atomic(mdir / INSTALLED_META_NAME, payload, mode=0o644, locked=False)
         os.fsync(dfd)
     finally:
         for tmp_path, _ in staged:
@@ -396,7 +354,7 @@ def cmd_fetch(_args):
 
 def cmd_remove(_args):
     manifest = load_manifest()
-    mdir = model_dir()
+    mdir = _history_dir() / "model"
     try:
         dfd = os.open(mdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -452,31 +410,28 @@ def format_pins_header(manifest):
     )
 
 
-def cmd_emit_header(args):
-    text = format_pins_header(load_manifest(args.manifest))
-    if args.output:
-        locachy_config.atomic_write_bytes(args.output, text.encode("utf-8"), mode=0o644)
-    else:
-        sys.stdout.write(text)
-    return 0
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="locachy-battery-model",
                                      description="Manage the opt-in ChromiumOS Adaptive Charging model artifacts.")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_st = sub.add_parser("status", help="report installation and verification status")
-    p_st.add_argument("--json", action="store_true", help="output status as JSON")
-    p_st.set_defaults(func=cmd_status)
-    sub.add_parser("verify", help="strictly verify installed model artifacts").set_defaults(func=cmd_verify)
-    sub.add_parser("fetch", help="download and verify model artifacts over isolated HTTPS").set_defaults(func=cmd_fetch)
-    sub.add_parser("remove", help="remove installed model artifacts").set_defaults(func=cmd_remove)
-    p_emit = sub.add_parser("emit-header", help="generate battery-model-pins.h from the manifest")
-    p_emit.add_argument("--manifest", help="manifest path (default: standard lookup)")
-    p_emit.add_argument("-o", "--output", help="write generated header atomically to this path")
-    p_emit.set_defaults(func=cmd_emit_header)
+    lsys.add_subcommands(parser.add_subparsers(dest="cmd", required=True), {
+        "status": dict(func=cmd_status_or_verify, json=True, help="report installation and verification status"),
+        "verify": dict(func=cmd_status_or_verify, help="strictly verify installed model artifacts"),
+        "fetch": dict(func=cmd_fetch, help="download and verify model artifacts over isolated HTTPS"),
+        "remove": dict(func=cmd_remove, help="remove installed model artifacts"),
+        "emit-header": dict(help="generate battery-model-pins.h from the manifest", args=(
+            ("--manifest", dict(help="manifest path (default: standard lookup)")),
+            ("-o", "--output", dict(help="write generated header atomically to this path")),
+        )),
+    })
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "emit-header":
+            text = format_pins_header(load_manifest(args.manifest))
+            if args.output:
+                locachy_config.atomic_write_bytes(args.output, text.encode("utf-8"), mode=0o644)
+            else:
+                sys.stdout.write(text)
+            return 0
         return args.func(args)
     except Failure as exc:
         print(f"locachy-battery-model: {exc}", file=sys.stderr, flush=True)

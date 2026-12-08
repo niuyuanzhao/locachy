@@ -185,6 +185,9 @@ static int name_any;  /* keys_name_any */
  * and state (Rime passes keys by while it is locked). */
 __attribute__((weak)) void ime_caps_key(int pressed, int locked);
 __attribute__((weak)) void ime_set_caps(int locked);
+/* Direct-mode on-screen keyboard timer (screen.c): weak so keys-only tests and
+ * process 1 do not pull screen.c or fail to link when screen.c is absent. */
+__attribute__((weak)) int screen_osk_tick_ms(void);
 
 static int has(const unsigned long *bits, int n)
 {
@@ -885,19 +888,20 @@ int keys_sync(int *fds, int *n, int max)
     for (int i = 0; i < *n;) {
         int found = 0;
         for (int k = 0; k < count; k++) found |= input_same(fds[i], keyboards[k]);
-        if (found) { i++; continue; }
+        if (found && !input_suppressed_fd(fds[i])) { i++; continue; }
         keys_take_back(fds + i, 1);
         --*n;
         memmove(fds + i, fds + i + 1, (size_t)(*n - i) * sizeof *fds);
         changed = 1;
     }
     for (int i = 0; i < count && *n < max; i++) {
+        if (input_suppressed_fd(keyboards[i])) continue;
         int found = 0;
         for (int k = 0; k < *n; k++) found |= input_same(fds[k], keyboards[i]);
         if (found) continue;
         int fd = open(kbd[i].path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
-        if (!input_same(fd, keyboards[i])) { close(fd); continue; }
+        if (!input_same(fd, keyboards[i]) || input_suppressed_fd(fd)) { close(fd); continue; }
         fds[(*n)++] = fd;
         changed = 1;
     }
@@ -1286,7 +1290,7 @@ int keys_purge_repeats(void *ring, size_t size, int cap, int head, int len, uint
     return kept;
 }
 
-static void kq_push(int key, uint16_t code, uint8_t repeat)
+static void kq_push_mods(int key, int mods, uint16_t code, uint8_t repeat)
 {
     /* Coalesce navigation and hardware-control repeats, not printable keys. */
     if (repeat && ((key >= K_UP && key <= K_PGDN) || queued_control(key))) {
@@ -1298,11 +1302,31 @@ static void kq_push(int key, uint16_t code, uint8_t repeat)
     if (kq_len == KQ_CAP) { kq_head = (kq_head + 1) % KQ_CAP; kq_len--; }
     struct kq_item *slot = &kq[(kq_head + kq_len++) % KQ_CAP];
     slot->q = (struct key_queued){
-        .key = key, .mods = mod_mask & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META), .code = code, .repeat = repeat
+        .key = key, .mods = mods & (KEYS_SHIFT | KEYS_CTRL | KEYS_ALT | KEYS_META), .code = code, .repeat = repeat
     };
     slot->tb = last_table;
     if (key == K_TEXT) memcpy(slot->text, typed_text, sizeof slot->text);
     else slot->text[0] = '\0';
+}
+
+static void kq_push(int key, uint16_t code, uint8_t repeat)
+{
+    kq_push_mods(key, mod_mask, code, repeat);
+}
+
+void keys_inject(int key, int mods, const char *utf8)
+{
+    if (utf8 && utf8[0]) {
+        unsigned char c = (unsigned char)utf8[0];
+        if (c >= 0x20 && c < 0x7F && utf8[1] == '\0') {
+            kq_push_mods((int)c, mods, 0, 0);
+        } else {
+            base_copy_z(typed_text, sizeof typed_text, utf8);
+            kq_push_mods(K_TEXT, mods, 0, 0);
+        }
+        return;
+    }
+    if (key != 0) kq_push_mods(key, mods, 0, 0);
 }
 
 static int kq_take_key(int *handled)
@@ -1480,11 +1504,22 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
             long long left = deadline - base_monotonic_ms();
             wait_ms = left > 0 ? (int)left : 0;
         }
+        int osk_ms = screen_osk_tick_ms ? screen_osk_tick_ms() : -1;
+        queued = kq_take_key(&handled);
+        if (handled) { result = queued; break; }
+        if (osk_ms >= 0 && (wait_ms < 0 || osk_ms < wait_ms)) wait_ms = osk_ms;
         errno = 0;
         int r = poll(p, (nfds_t)((size_t)n + nextra), wait_ms);
         /* A signal ends the wait with no key and errno EINTR, so a program
          * whose loop must see SIGTERM (ui_help during a lid close) can leave. */
-        if (r <= 0) { result = 0; break; }
+        if (r < 0) { result = 0; break; }
+        if (r == 0) {
+            if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
+            queued = kq_take_key(&handled);
+            if (handled) { result = queued; break; }
+            if (timeout_ms == 0 || (timeout_ms > 0 && base_monotonic_ms() >= deadline)) { result = 0; break; }
+            continue;
+        }
         if (ctl_i >= 0 && (p[ctl_i].revents & (POLLIN | POLLHUP))) {
             if (!control_service(NULL, 0, NULL)) pause();
             /* A take/release/pointer packet can replace extra input fds.
@@ -1501,6 +1536,7 @@ int key_poll_many(struct pollfd *extra, size_t nextra, int timeout_ms)
         for (int i = 0; i < count; i++) {
             if (!(p[i].revents & (POLLERR | POLLHUP)) && (p[i].revents & POLLIN)) keys_drain(keyboards[i]);
         }
+        if (screen_osk_tick_ms) (void)screen_osk_tick_ms();
         queued = kq_take_key(&handled);
         if (handled) { result = queued; break; }
         if (base_raw_pending && base_raw_pending()) { result = K_RAW_KEY; break; }

@@ -32,9 +32,9 @@ int main(void)
     }
     if (!inventory.manager || !got_state) return 1;
     for (struct wl_head *h = inventory.first; h; h = h->next) {
-        printf("%s %d %d %d %d %d %.6f\n", h->name, h->enabled, h->x, h->y,
+        printf("%s %d %d %d %d %d %.6f %d\n", h->name, h->enabled, h->x, h->y,
                h->current ? h->current->width : 0, h->current ? h->current->height : 0,
-               h->scale);
+               h->scale, h->transform);
     }
     wl_display_disconnect(display);
     return 0;

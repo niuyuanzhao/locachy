@@ -11,10 +11,12 @@
 #include <stdint.h>
 
 #define SCREEN_POWER_IOCTL fake_ioctl
+#define DRM_QUERY_IOCTL fake_ioctl
 static int fake_ioctl(int fd, unsigned long request, void *arg);
 
 #define say test_say
 #include "../base/screen.c"
+#include "../base/monitor-modes.c"
 #undef say
 
 #include <stdarg.h>

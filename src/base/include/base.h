@@ -167,12 +167,15 @@ void base_language_reload(void);
  * with rc.conf's values, written by settings. */
 #define LABWC_RC "/run/locachy/labwc-rc.xml"
 
-/* The screens' settings: CONNECTOR=PLACE,MODE,SCALE[,X,Y], signed logical
- * coordinates when present; PLACE origin/right/left/above/below for legacy
- * placement, MODE WIDTHxHEIGHT[@MILLIHZ] or preferred, SCALE fractional.
- * The same scale applies to the shared display and to the
- * framebuffer programs. monitor_conf: 1 and *out if connector name has a line;
- * otherwise 0 and the defaults (right, preferred, scale 0: not set). */
+/* The screens' settings: CONNECTOR=PLACE,MODE,SCALE[,X,Y][,transform=T],
+ * signed logical coordinates when present; PLACE origin/right/left/above/below
+ * for legacy placement, MODE WIDTHxHEIGHT[@MILLIHZ] or preferred, SCALE
+ * fractional; T normal, 90, 180 or 270: wl_output's transform (the picture
+ * turned counter-clockwise, as wlr-randr and kanshi name it), absent: the
+ * panel's own (monitor_panel_transform). The same scale and transform apply
+ * to the shared display and to the framebuffer programs. monitor_conf: 1 and
+ * *out if connector name has a line; otherwise 0 and the defaults (right,
+ * preferred, scale 0: not set, transform -1: not set). */
 #define MONITORS_CONF "/etc/locachy/monitors.conf"
 struct monitor_conf {
     char place[16];
@@ -180,8 +183,26 @@ struct monitor_conf {
     int refresh_mhz;    /* 0: current/preferred; otherwise exact millihertz */
     double scale;      /* 0: not set */
     int has_position, x, y; /* signed logical coordinates when set */
+    int transform;     /* -1: not set; else WL_OUTPUT_TRANSFORM_NORMAL..270 (0..3) */
 };
 int monitor_conf(const char *name, struct monitor_conf *out);
+/* The kernel's "panel orientation" of connector name (a panel mounted turned,
+ * from the driver, a DMI quirk or video=NAME:panel_orientation=), as the
+ * transform that shows it upright, as wlroots maps it: Normal 0, Left Side Up
+ * 90 (1), Upside Down 180 (2), Right Side Up 270 (3). 0 when the connector
+ * has none, -1 when no DRM card has the connector. Never needs DRM master. */
+int monitor_panel_transform(const char *name);
+/* A turn of connector name made at run time (automatic rotation), kept apart
+ * from the person's monitors.conf: MONITOR_RUNTIME_CONF has lines
+ * CONNECTOR="normal"|"90"|"180"|"270", written through conf_update by the
+ * orientation service and gone at reboot (/run). 0..3, or -1 when it has
+ * none. */
+#define MONITOR_RUNTIME_CONF "/run/locachy/monitor-runtime"
+int monitor_runtime_transform(const char *name);
+/* The transform connector name is shown with: its monitors.conf one when
+ * set, else its run-time one (monitor_runtime_transform), else the panel's
+ * own (0 when unknown). */
+int monitor_transform(const char *name);
 /* Advertised DRM modes, one per resolution and exact millihertz value.
  * current/preferred are flags; -1 if the connector could not be queried.
  * It never changes a mode or opens DRM master. */
@@ -213,11 +234,12 @@ void screen_direct_only(void);
  * selected output is drawn in its native pixels and its own text scale. */
 struct screen_output {
     char name[32];
-    int x, y, width, height;       /* logical desktop rectangle */
+    int x, y, width, height;       /* logical desktop rectangle (turned by transform) */
     int pixel_width, pixel_height;
     int cols, rows;
     double scale;
     int internal;                  /* process 1's screen_places: the built-in panel */
+    int transform;                 /* monitor_transform: 0..3, the picture turned on this output */
 };
 int screen_extended(int on);
 int screen_is_extended(void);
@@ -385,7 +407,21 @@ void panel_containers_invalidate(void); /* the next panel_containers reads the c
 enum panel_block {
     PANEL_BLOCK_NONE, PANEL_BLOCK_VOLUME, PANEL_BLOCK_BLUETOOTH, PANEL_BLOCK_NETWORK,
     PANEL_BLOCK_BATTERY, PANEL_BLOCK_TIME, PANEL_BLOCK_LOCACHY,
+    PANEL_BLOCK_TABLET, /* tablet mode, on a machine that can be one: a click toggles it */
+    PANEL_BLOCK_OSK,    /* on-screen keyboard toggle (when enabled or tablet-capable) */
 };
+/* Tablet mode, process 1's: TABLET_STATE has tablet="0"|"1" (the mode) and
+ * capable="0"|"1" (the machine has a SW_TABLET_MODE switch or an
+ * accelerometer, so the mode is offered), written by process 1 whenever
+ * either changes. The mode follows a hardware SW_TABLET_MODE switch where
+ * there is one; otherwise it is turned by hand. A program asks for a change
+ * with the control message "tablet" "on"|"off"|"toggle", to process 1
+ * directly or through the seat (the top bar). The policies are rc.conf's
+ * auto_rotate and tablet_disable_input (off|tablet|on) and tablet_ignore_lid
+ * (0|1); the devices built in are the machine profile's internal_input
+ * (BUS:VENDOR:PRODUCT tokens, hexadecimal, e.g. usb:1234:abcd). */
+#define TABLET_STATE "/run/locachy/tablet"
+int base_tablet_state(const char *path, int *capable, int *on);
 struct panel_hit {
     int x0, x1;
     enum panel_block id;
@@ -422,6 +458,7 @@ struct panel_hit {
 #define K_TEXT       0x1FA /* a key typed text that is not one ASCII character (ä, €, a dead key's é): keys_text */
 #define K_ACT_LOCK   0x1FB /* key_lock: process 1 locks the screen */
 #define K_ACT_SEARCH 0x1EC /* key_search: global search (host framebuffer and Wayland) */
+#define K_ACT_TABLET 0x1EB /* key_tablet: process 1 turns tablet mode on or off */
 /* A button standing for a key of the table: a click comes without the
  * modifiers, so the button gives these and key_action reads them as the
  * keys' actions. */
@@ -802,6 +839,17 @@ struct ui_help_line {
 int ui_help(const char *title, const struct ui_help_line *lines);
 
 int base_audio_key(int action_key, char *toast, size_t size);
+int base_audio_get(int *pct, int *muted);
+int base_audio_set(int pct, int unmute);
+
+struct base_bt_device {
+    char path[128], name[64];
+    int connected;
+};
+int base_bt_powered(void);
+int base_bt_set_power(int on);
+int base_bt_paired(struct base_bt_device *out, int max);
+int base_bt_connect(const char *path, int connect);
 
 /*
  * Calls (control.c). One program runs at a time; the others are frozen with

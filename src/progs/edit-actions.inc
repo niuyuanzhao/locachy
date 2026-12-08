@@ -29,19 +29,6 @@ static const char *editor_menu_title(int menu)
     return _(editor_titles[menu]);
 }
 
-/* A line's text for a menu, at most n bytes of it (KStringHandler::rsqueeze's
- * part), tabs as spaces. */
-static void line_label(struct doc *d, size_t line, size_t n, char *out, size_t size)
-{
-    size_t at = line_start(d, line), len = min_z(line_end(d, line) - at, n);
-    char *text = buffer_dup(&d->buf, at, len);
-    snprintf(out, size, "%s", text ? text : "");
-    free(text);
-    for (char *p = out; *p; p++) {
-        if (*p == '\t') *p = ' ';
-    }
-}
-
 /* These constraints describe menu availability; key handlers retain their own focus rules. */
 static unsigned editor_command_state(int id, void *arg)
 {
@@ -264,26 +251,30 @@ static const struct ui_command_set *editor_menu_set(int menu)
         memcpy(rows, sub_bookmarks_rows, n * sizeof *rows);
         if (t) {
             struct anchors *a = &ui_of(t->doc)->bookmarks;
-            size_t start = line_start(t->doc, line_of(t->doc, t->cursor)), i = anchors_find(a, start);
-            size_t next = i + (i < a->n && a->at[i] == start);
-            const size_t neighbours[] = { i ? a->at[i - 1] : SIZE_MAX, next < a->n ? a->at[next] : SIZE_MAX };
-            for (size_t k = 0; k < 2; k++) if (neighbours[k] != SIZE_MAX) {
-                size_t line = line_of(t->doc, neighbours[k]);
-                char text[48];
-                line_label(t->doc, line, 24, text, sizeof text);
-                /* TRANSLATORS: %ld is the bookmark's line number, %s is the start of that line's text. */
-                snprintf(bookmark_labels[k], sizeof bookmark_labels[k], k ? _("Next: %ld - \"%s\"") : _("Previous: %ld - \"%s\""),
-                         (long)line + 1, text);
-                rows[n] = sub_bookmarks_rows[k + 2];
-                rows[n++].label = bookmark_command_label;
-            }
-            for (size_t k = 0; k < a->n && k < BOOKMARK_MENU_LIMIT; k++) {
-                size_t line = line_of(t->doc, a->at[k]);
-                char text[48];
-                line_label(t->doc, line, 40, text, sizeof text);
-                snprintf(bookmark_labels[k + 2], sizeof bookmark_labels[k + 2], "%zu - \"%s\"", line + 1, text);
-                rows[n++] = (struct ui_command){ .id = EA_BOOKMARK + (int)k, .label = bookmark_command_label,
-                                                 .shortcut = "", .projections = UI_CMD_MENU };
+            size_t start = line_start(t->doc, line_of(t->doc, t->cursor)), idx = anchors_find(a, start);
+            size_t next = idx + (idx < a->n && a->at[idx] == start);
+            const size_t neighbours[] = { idx ? a->at[idx - 1] : SIZE_MAX, next < a->n ? a->at[next] : SIZE_MAX };
+            size_t count = 2 + (a->n < BOOKMARK_MENU_LIMIT ? a->n : BOOKMARK_MENU_LIMIT);
+            for (size_t k = 0; k < count; k++) {
+                size_t pos = k < 2 ? neighbours[k] : a->at[k - 2];
+                if (pos == SIZE_MAX) continue;
+                size_t line = line_of(t->doc, pos), at = line_start(t->doc, line);
+                size_t len = min_z(line_end(t->doc, line) - at, k < 2 ? 24 : 40);
+                char text[48], *raw = buffer_dup(&t->doc->buf, at, len);
+                snprintf(text, sizeof text, "%s", raw ? raw : "");
+                free(raw);
+                for (char *p = text; *p; p++) if (*p == '\t') *p = ' ';
+                if (k < 2) {
+                    /* TRANSLATORS: %ld is the bookmark's line number, %s is the start of that line's text. */
+                    snprintf(bookmark_labels[k], sizeof bookmark_labels[k], k ? _("Next: %ld - \"%s\"") : _("Previous: %ld - \"%s\""),
+                             (long)line + 1, text);
+                    rows[n] = sub_bookmarks_rows[k + 2];
+                    rows[n++].label = bookmark_command_label;
+                } else {
+                    snprintf(bookmark_labels[k], sizeof bookmark_labels[k], "%zu - \"%s\"", line + 1, text);
+                    rows[n++] = (struct ui_command){ .id = EA_BOOKMARK + (int)(k - 2), .label = bookmark_command_label,
+                                                     .shortcut = "", .projections = UI_CMD_MENU };
+                }
             }
         }
         bookmarks_menu = (struct ui_command_set){ rows, n, editor_invoke, &menu_origin };
@@ -300,7 +291,7 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_OPEN: open_dialog(); break;
     case EA_SAVE: if (t) save(t->doc); break;
     case EA_SAVE_AS: if (t) save_as(t->doc); break;
-    case EA_SAVE_ALL: save_all(); break;
+    case EA_SAVE_ALL: for (int i = 0; i < ndocs; i++) if (doc_modified(docs[i])) save(docs[i]); break;
     case EA_RELOAD: if (t && t->doc->path[0] && (!doc_modified(t->doc) || query_close(t->doc))) reload(t->doc); break;
     case EA_CLOSE: if (t) close_tab(space, spaces[space].cur); break;
     case EA_CLOSE_ALL:
@@ -329,14 +320,21 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         }
         break;
     case EA_SIDEBARS: toggle_sidebar(); break;
-    case EA_DOCUMENTS: case EA_PROJECTS: show_tool_view(action == EA_DOCUMENTS ? SIDE_DOCUMENTS : SIDE_PROJECTS); break;
+    case EA_DOCUMENTS: case EA_PROJECTS: {
+        int view = action == EA_DOCUMENTS ? SIDE_DOCUMENTS : SIDE_PROJECTS;
+        if (sidebar && side_view == view) toggle_sidebar();
+        else { side_view = view; sidebar = 0; toggle_sidebar(); }
+        break;
+    }
     case EA_WRAP: if (t) { t->wrap = !t->wrap; t->sub = t->left = 0; show_cursor(active, t, 0); } break;
     case EA_NUMBERS: if (t) { t->numbers = !t->numbers; show_cursor(active, t, 0); } break;
     case EA_ICON_BORDER: if (t) { t->icons = !t->icons; show_cursor(active, t, 0); } break;
     case EA_SCROLLBAR_MARKS: if (t) t->marks = !t->marks; break;
     case EA_MINIMAP: if (t) { t->minimap = !t->minimap; show_cursor(active, t, 0); } break;
     case EA_FIND: case EA_REPLACE: if (t) open_search(action == EA_REPLACE); break;
-    case EA_NEXT_MATCH: case EA_PREV_MATCH: if (t) find_next(action == EA_PREV_MATCH); break;
+    case EA_NEXT_MATCH: case EA_PREV_MATCH:
+        if (t) { if (!bar.find.s[0]) open_search(0); else find_or_replace(active, action == EA_PREV_MATCH, NULL); }
+        break;
     case EA_FIND_SELECTED: case EA_FIND_SELECTED_BACK: if (t) find_selected(active, action == EA_FIND_SELECTED_BACK); break;
     case EA_GOTO: if (t) open_goto(); break;
     case EA_COMMENT: case EA_UNCOMMENT: case EA_TOGGLE_COMMENT:
@@ -350,7 +348,22 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
     case EA_READONLY: if (t) toggle_readonly(t->doc); break;
     case EA_REOPEN_ENCODING: if (t) reopen_encoding(t->doc); break;
     case EA_FONT_UP: case EA_FONT_DOWN: case EA_FONT_RESET:
-        font_zoom(action == EA_FONT_UP ? 1 : action == EA_FONT_DOWN ? -1 : 0, action == EA_FONT_RESET);
+        if (t) {
+            if (action == EA_FONT_RESET) t->font_px = 0;
+            else {
+                int cw, ch, top, delta = action == EA_FONT_UP ? 2 : -2;
+                screen_cells(&cw, &ch, &top);
+                int size = base_clamp((t->font_px ? t->font_px : ch - 2) + delta, CONTENT_FONT_MIN_PX, CONTENT_FONT_MAX_PX);
+                if (!editor_font) editor_font = content_font_new(NULL, size);
+                if (!editor_font || content_font_set_size_px(editor_font, size) < 0) {
+                    post(t->doc, NOTE_ERROR, 0, 4, "%s", _("The content font could not be loaded."));
+                    break;
+                }
+                t->font_px = size;
+            }
+            t->sub = 0;
+            show_cursor(active, t, 0);
+        }
         break;
     case EA_LANGUAGE: if (origin != EDITOR_MENU && !t) return 0; language_menu(); break;
     case EA_SESSION_MANAGE: session_menu(); break;
@@ -375,7 +388,14 @@ static int editor_dispatch(enum editor_action action, int space, enum editor_ori
         }
         break;
     case EA_PREV_DOCUMENT: case EA_NEXT_DOCUMENT: docs_step(action == EA_PREV_DOCUMENT ? -1 : 1); break;
-    case EA_NEXT_TAB: case EA_PREV_TAB: tab_step(action == EA_NEXT_TAB ? 1 : -1); break;
+    case EA_NEXT_TAB: case EA_PREV_TAB: {
+        struct space *sp = &spaces[active];
+        if (sp->ntabs > 0) {
+            show_tab(active, ((sp->cur < 0 ? 0 : sp->cur) + (action == EA_NEXT_TAB ? 1 : -1) + sp->ntabs) % sp->ntabs);
+            follow_project();
+        }
+        break;
+    }
     case EA_SET_BOOKMARK: if (t) bookmark_toggle(t); break;
     case EA_CLEAR_BOOKMARKS: if (t) bookmarks_clear(t->doc); break;
     case EA_PREV_BOOKMARK: case EA_NEXT_BOOKMARK: if (t) bookmark_step(active, t, action == EA_PREV_BOOKMARK ? -1 : 1); break;
@@ -415,45 +435,25 @@ static int editor_shortcut(int window, int key, int mods, int action)
     return 0;
 }
 
-/* Main window commands, then the focused part's commands and text input. */
-static void global_or_view_key(int key, int mods)
-{
-    int act = key_meaning(key, mods);
-    int bar_focused = bar_kind && bar.focus == FOCUS_BAR;
-    if ((mods & (KEYS_ALT | KEYS_CTRL | KEYS_SHIFT)) == KEYS_ALT && !bar_focused) {
-        const char *mnemonics = EDITOR_MNEMONICS;
-        const char *m = key > 0 && key < 0x80 ? strchr(mnemonics, key) : NULL;
-        if (m) { editor_menu((int)(m - mnemonics)); return; }
-    }
-    if (editor_shortcut(1, key, mods, act)) return;
-    if (tree_focus && sidebar) { tree_key(key, mods); return; }
-    struct tab *t = cur_tab();
-    if (!t || (bar_focused && bar_key(key, mods))) return;
-    if (editor_shortcut(0, key, mods, act)) return;
-    if (act == ACT_CANCEL && bar_kind) close_bar(); /* Esc: the bar first */
-    else if (!bar_focused) view_key(active, t, key, mods);
-}
-
-static void draw_menubar(void)
-{
-    screen_fill(0, 1, screen_cols(), 1, C_WINDOW);
-    int x = 1;
-    for (int i = 0; i < EDITOR_MENUS; i++) {
-        const char *title = editor_menu_title(i);
-        int w = ui_cells(title) + 2;
-        put_text(x, 1, screen_cols(), title, C_WTEXT, C_WINDOW);
-        ui_hit(x - 1, 1, w, 1, HIT_MENU + i);
-        x += w;
-    }
-    if (sidebar && SIDE_W > 2 && screen_rows() > 2) {
-        screen_text(SIDE_W - 2, 2, "x", C_WTEXT, C_WINDOW);
-        ui_hit(SIDE_W - 2, 2, 1, 1, HIT_TREE_CLOSE);
-    }
-}
-
+/* menu < 0: draw the menu bar; menu >= 0: open that menu dropdown. */
 static void editor_menu(int menu)
 {
     int x = 1;
+    if (menu < 0) {
+        screen_fill(0, 1, screen_cols(), 1, C_WINDOW);
+        for (int i = 0; i < EDITOR_MENUS; i++) {
+            const char *title = editor_menu_title(i);
+            int w = ui_cells(title) + 2;
+            put_text(x, 1, screen_cols(), title, C_WTEXT, C_WINDOW);
+            ui_hit(x - 1, 1, w, 1, HIT_MENU + i);
+            x += w;
+        }
+        if (sidebar && SIDE_W > 2 && screen_rows() > 2) {
+            screen_text(SIDE_W - 2, 2, "x", C_WTEXT, C_WINDOW);
+            ui_hit(SIDE_W - 2, 2, 1, 1, HIT_TREE_CLOSE);
+        }
+        return;
+    }
     for (int i = 0; i < menu; i++) x += ui_cells(editor_menu_title(i)) + 2;
     edit_modal_result(ui_command_menu(editor_menu_set(menu), x, 2));
 }

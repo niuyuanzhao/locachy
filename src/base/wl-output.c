@@ -206,7 +206,10 @@ static void head_position(void *data, struct zwlr_output_head_v1 *hd, int32_t x,
 
 static void head_transform(void *data, struct zwlr_output_head_v1 *hd, int32_t transform)
 {
-    (void)data; (void)hd; (void)transform;
+    struct wl_head *h = data;
+    (void)hd;
+    if (h->transform != transform) h->owner->changed = 1;
+    h->transform = transform;
 }
 
 static void head_scale(void *data, struct zwlr_output_head_v1 *hd, wl_fixed_t scale)

@@ -258,15 +258,8 @@ def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_li
     out, err, total = bytearray(), bytearray(), 0
     capture = stdout in (None, subprocess.PIPE)
 
-    def remaining():
-        if deadline is None:
-            return None
-        seconds = deadline - time.monotonic()
-        if seconds <= 0:
-            raise subprocess.TimeoutExpired(argv, 0)
-        return seconds
-
-    remaining()
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise subprocess.TimeoutExpired(argv, 0)
     with selectors.DefaultSelector() as sel, subprocess.Popen(
         argv, stdin=subprocess.PIPE if pending else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
@@ -279,7 +272,10 @@ def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_li
                     os.set_blocking(stream.fileno(), False)
                     sel.register(stream, event)
             while sel.get_map():
-                for key, event in sel.select(remaining()):
+                wait = None if deadline is None else deadline - time.monotonic()
+                if wait is not None and wait <= 0:
+                    raise subprocess.TimeoutExpired(argv, 0)
+                for key, event in sel.select(wait):
                     stream = key.fileobj
                     if event == selectors.EVENT_WRITE:
                         try:
@@ -315,7 +311,10 @@ def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_li
                             continue
                     sel.unregister(stream)
                     stream.close()
-            status = proc.wait(timeout=remaining())
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and wait <= 0:
+                raise subprocess.TimeoutExpired(argv, 0)
+            status = proc.wait(timeout=wait)
         except BaseException:
             # A wrapper's child can keep the pipes open after the wrapper exits.
             try:
@@ -324,11 +323,9 @@ def capture_command(argv, *, input_data=None, input=None, stdout=None, stderr_li
                 pass
             raise
 
-    def result_data(buf):
-        return buf.decode("utf-8", errors="replace") if text else bytes(buf)
-
-    result = subprocess.CompletedProcess(argv, status, result_data(out) if capture else None,
-                                         None if merge else result_data(err))
+    out_val = (out.decode("utf-8", errors="replace") if text else bytes(out)) if capture else None
+    err_val = None if merge else (err.decode("utf-8", errors="replace") if text else bytes(err))
+    result = subprocess.CompletedProcess(argv, status, out_val, err_val)
     if check:
         result.check_returncode()
     return result
@@ -693,42 +690,34 @@ def probe_blkid(path, *, tag=None, direct=True, output=None):
     direct bypasses the blkid cache. The output callback receives argv and
     returns text (empty for no match); the default uses blkid's exit status.
     """
-    args = ["blkid", *(["-p"] if direct else [])]
-    args += ["-s", tag, "-o", "value"] if tag is not None and direct else (
-        ["-o", "value", "-s", tag] if tag is not None else ["-o", "export"])
-    args.append(str(path))
+    args = ["blkid", *(["-p"] if direct else []),
+            *(["-s", tag, "-o", "value"] if tag is not None and direct
+              else ["-o", "value", "-s", tag] if tag is not None else ["-o", "export"]),
+            str(path)]
     if output is None:
-        result = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
-        raw = result.stdout if result.returncode == 0 else ""
+        r = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
+        raw = r.stdout if r.returncode == 0 else ""
     else:
         raw = output(args)
     if tag is not None:
         return raw.strip()
-    return {key.strip(): value.strip() for key, sep, value in
-            (line.partition("=") for line in raw.splitlines()) if sep}
-
-
-def walk_blockdevices(tree, *, infer_top=False):
-    """Yield (node, path, top disk, parent path) in lsblk tree order."""
-    pending = [(node, "", "") for node in reversed(tree)]
-    while pending:
-        node, top_disk, parent = pending.pop()
-        path = str(node.get("path") or node.get("name") or "")
-        if node.get("type") == "disk" or (infer_top and not top_disk):
-            top_disk = path
-        yield node, path, top_disk, parent
-        pending.extend((child, top_disk, path) for child in reversed(node.get("children") or []))
+    return {k.strip(): v.strip() for k, sep, v in (line.partition("=") for line in raw.splitlines()) if sep}
 
 
 def flatten_blockdevices(tree):
     """Flatten lsblk nodes, annotating their disk, parent and mountpoints."""
-    flat = []
-    for node, path, disk, parent in walk_blockdevices(tree, infer_top=True):
+    flat, pending = [], [(node, "", "") for node in reversed(tree)]
+    while pending:
+        node, disk, parent = pending.pop()
+        path = str(node.get("path") or node.get("name") or "")
+        if node.get("type") == "disk" or not disk:
+            disk = path
         item = dict(node, path=path, _top_disk=disk, _parent_path=parent)
-        item.pop("children", None)
+        children = item.pop("children", None) or []
         mps = item.get("mountpoints")
         item["mountpoints"] = [mp for mp in (mps if mps is not None else [item.get("mountpoint")]) if mp]
         flat.append(item)
+        pending.extend((child, disk, path) for child in reversed(children))
     return flat
 
 
@@ -738,42 +727,46 @@ def probe_sfdisk_parts(path, *, output=None):
         return {}
     args = ["sfdisk", "--json", str(path)]
     if output is None:
-        result = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
-        raw = result.stdout if result.returncode == 0 else ""
+        r = capture_command(args, text=True, timeout=15, check=False, env=dict(os.environ, LC_ALL="C"))
+        raw = r.stdout if r.returncode == 0 else ""
     else:
         raw = output(args)
     try:
-        data = json.loads(raw)
+        parts = (json.loads(raw).get("partitiontable") or {}).get("partitions") or []
     except ValueError:
         return {}
-    parts = (data.get("partitiontable") or {}).get("partitions") or []
     return {str(p["node"]): {"partuuid": str(p.get("uuid") or ""), "partlabel": str(p.get("name") or "")}
             for p in parts if p.get("node")}
 
 
 def enrich_blockdevices(tree, *, blkid=probe_blkid, sfdisk=probe_sfdisk_parts, sys_block="/sys/class/block"):
     """Fill metadata missing from lsblk before udev, without replacing populated fields."""
-    cache = {}
-    for node, path, disk, _parent in walk_blockdevices(tree):
+    cache, pending = {}, [(node, "") for node in reversed(tree)]
+    while pending:
+        node, disk = pending.pop()
+        path = str(node.get("path") or node.get("name") or "")
+        if node.get("type") == "disk":
+            disk = path
+        pending.extend((child, disk) for child in reversed(node.get("children") or []))
         if not path.startswith("/dev/"):
             continue
         kind = node.get("type")
-        if (kind == "part" and any(not node.get(key) for key in ("uuid", "partuuid", "fstype"))
+        if (kind == "part" and any(not node.get(k) for k in ("uuid", "partuuid", "fstype"))
                 or kind in ("disk", "crypt") and not node.get("children") and not (node.get("uuid") or node.get("fstype"))):
             props = blkid(path)
-            for key, prop in (("uuid", "UUID"), ("fstype", "TYPE"), ("label", "LABEL"),
-                              ("partuuid", "PART_ENTRY_UUID"), ("partlabel", "PART_ENTRY_NAME")):
-                if not node.get(key) and props.get(prop):
-                    node[key] = props[prop]
+            for k, prop in (("uuid", "UUID"), ("fstype", "TYPE"), ("label", "LABEL"),
+                            ("partuuid", "PART_ENTRY_UUID"), ("partlabel", "PART_ENTRY_NAME")):
+                if not node.get(k) and props.get(prop):
+                    node[k] = props[prop]
         if kind != "part":
             continue
         if disk and (not node.get("partuuid") or not node.get("partlabel")):
             if disk not in cache:
                 cache[disk] = sfdisk(disk)
             props = cache[disk].get(path) or {}
-            for key in ("partuuid", "partlabel"):
-                if not node.get(key) and props.get(key):
-                    node[key] = props[key]
+            for k in ("partuuid", "partlabel"):
+                if not node.get(k) and props.get(k):
+                    node[k] = props[k]
         if not node.get("partlabel"):
             kname = str(node.get("kname") or os.path.basename(path))
             for line in read_text_or(Path(sys_block) / kname / "uevent").splitlines():

@@ -72,18 +72,17 @@ def log(message):
 
 
 def owned(info, kind, forbidden):
-    return (kind(info.st_mode) and info.st_uid == info.st_gid == 0
-            and not info.st_mode & forbidden)
+    return kind(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & forbidden
 
 
 def trusted_dir(path):
     return owned(path.lstat(), stat.S_ISDIR, 0o022)
 
 
-def valid_user(user):
-    return (bool(user) and len(user) <= 32 and not user.startswith(".")
-            and "/" not in user and user != "root"
-            and USER_RE.fullmatch(user) is not None)
+def _require_user(user):
+    if not (bool(user) and len(user) <= 32 and not user.startswith(".") and "/" not in user
+            and user != "root" and USER_RE.fullmatch(user) is not None):
+        raise ValueError(f"invalid SSH user: {user!r}")
 
 
 def read_rc(path=None):
@@ -148,52 +147,6 @@ def _fingerprint_pubkey(pubkey_line):
     return parts[1]
 
 
-def _parse_pubkey_line(line, allow_tab=False):
-    for ch in line:
-        code = ord(ch)
-        if code == 0x7f or (code < 0x20 and not (allow_tab and ch == "\t")):
-            raise ValueError("SSH public key contains control characters")
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        raise ValueError("empty SSH public key")
-    tokens = stripped.split(None, 2)
-    if len(tokens) < 2:
-        raise ValueError("malformed SSH public key")
-    key_type, key_body = tokens[0], tokens[1]
-    if (not key_type.startswith(KEY_TYPE_PREFIXES)
-            or KEY_TYPE_RE.fullmatch(key_type) is None
-            or KEY_BODY_RE.fullmatch(key_body) is None):
-        raise ValueError("unsupported or malformed SSH public key")
-    fingerprint = _fingerprint_pubkey(stripped)
-    comment = tokens[2].replace("\t", " ") if len(tokens) > 2 else ""
-    canonical = f"{key_type} {key_body} {comment}" if comment else f"{key_type} {key_body}"
-    return {
-        "line": canonical,
-        "type": key_type,
-        "body": key_body,
-        "fingerprint": fingerprint,
-        "comment": comment,
-    }
-
-
-def _read_user_keys_raw(user):
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
-    try:
-        if not all(map(trusted_dir, (BASE.parent, BASE, KEYS))):
-            raise RuntimeError(f"unsafe SSH key directories under {BASE}")
-    except FileNotFoundError:
-        return None
-    try:
-        fd = os.open(KEYS / user, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as source:
-        if not owned(os.fstat(fd), stat.S_ISREG, 0o022):
-            raise RuntimeError(f"unsafe SSH authorized_keys file: {KEYS / user}")
-        return source.read().decode("utf-8", errors="replace")
-
-
 def _key_identity(line):
     """(type, body) of a plain authorized_keys line, by its tokens alone (no
     ssh-keygen): None for comments, option-prefixed or unrecognised lines."""
@@ -207,13 +160,25 @@ def _key_identity(line):
     return key_type, key_body
 
 
-def _check_keys_target(user):
-    target = KEYS / user
-    if os.path.lexists(target):
-        info = target.lstat()
-        if not owned(info, stat.S_ISREG, 0o022):
-            raise RuntimeError(f"unsafe SSH authorized_keys file: {target}")
-    return target
+def _parse_pubkey_line(line, allow_tab=False):
+    for ch in line:
+        code = ord(ch)
+        if code == 0x7f or (code < 0x20 and not (allow_tab and ch == "\t")):
+            raise ValueError("SSH public key contains control characters")
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        raise ValueError("empty SSH public key")
+    tokens = stripped.split(None, 2)
+    if len(tokens) < 2:
+        raise ValueError("malformed SSH public key")
+    ident = _key_identity(stripped)
+    if ident is None:
+        raise ValueError("unsupported or malformed SSH public key")
+    key_type, key_body = ident
+    fingerprint = _fingerprint_pubkey(stripped)
+    comment = tokens[2].replace("\t", " ") if len(tokens) > 2 else ""
+    canonical = f"{key_type} {key_body} {comment}" if comment else f"{key_type} {key_body}"
+    return {"line": canonical, "type": key_type, "body": key_body, "fingerprint": fingerprint, "comment": comment}
 
 
 def _edit_user_keys(user, edit):
@@ -222,29 +187,22 @@ def _edit_user_keys(user, edit):
     None for no change. Lines edit does not touch (comments, option-prefixed
     keys, keys ssh-keygen could not read) stay as they were. A file left
     empty is removed under the same lock."""
-    target = _check_keys_target(user)
+    target = KEYS / user
+    if os.path.lexists(target) and not owned(target.lstat(), stat.S_ISREG, 0o022):
+        raise RuntimeError(f"unsafe SSH authorized_keys file: {target}")
     import locachy_config as cfg
 
-    def transform(original):
-        lines = [] if original is None else original.decode("utf-8", errors="surrogateescape").splitlines()
-        changed = edit(lines)
-        if changed is None:
-            return cfg.UNCHANGED
-        return "".join(line + "\n" for line in changed).encode("utf-8", errors="surrogateescape")
-
-    cfg.transaction(target, transform)
+    cfg.transaction(target, lambda original: cfg.UNCHANGED if (
+        changed := edit([] if original is None else original.decode("utf-8", errors="surrogateescape").splitlines())
+    ) is None else "".join(line + "\n" for line in changed).encode("utf-8", errors="surrogateescape"))
     try:
         cfg.remove(target, expected=b"")
     except cfg.ConflictError:
         pass  # not empty: kept
 
 
-def key_lines_in(raw):
-    return (line for line in map(str.strip, raw.splitlines()) if line and not line.startswith("#"))
-
-
-def iter_pubkeys(raw):
-    for line in key_lines_in(raw or ""):
+def _iter_pubkeys(raw):
+    for line in (line for line in map(str.strip, (raw or "").splitlines()) if line and not line.startswith("#")):
         try:
             yield _parse_pubkey_line(line, allow_tab=True)
         except (ValueError, subprocess.SubprocessError):
@@ -252,12 +210,22 @@ def iter_pubkeys(raw):
 
 
 def keys_list(user):
-    return list(iter_pubkeys(_read_user_keys_raw(user)))
+    _require_user(user)
+    try:
+        if not all(map(trusted_dir, (BASE.parent, BASE, KEYS))):
+            raise RuntimeError(f"unsafe SSH key directories under {BASE}")
+        fd = os.open(KEYS / user, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd, "rb") as source:
+        if not owned(os.fstat(fd), stat.S_ISREG, 0o022):
+            raise RuntimeError(f"unsafe SSH authorized_keys file: {KEYS / user}")
+        raw = source.read().decode("utf-8", errors="replace")
+    return list(_iter_pubkeys(raw))
 
 
 def keys_add(user, raw_input):
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
+    _require_user(user)
     if raw_input.endswith("\r\n"):
         raw_input = raw_input[:-2]
     elif raw_input.endswith(("\n", "\r")):
@@ -267,17 +235,12 @@ def keys_add(user, raw_input):
     parsed = _parse_pubkey_line(raw_input)
     ensure_dirs()
     keys_list(user)  # refuses an unsafe file or directory before anything is written
-    wanted = (parsed["type"], parsed["body"])
-    found = []
-
-    def add(lines):
-        for line in lines:
-            if _key_identity(line) == wanted:
-                found.append(line)
-                return None
-        return lines + [parsed["line"]]
-
-    _edit_user_keys(user, add)
+    wanted, found = (parsed["type"], parsed["body"]), []
+    _edit_user_keys(user, lambda lines: (
+        (found.append(hit), None)[1]
+        if (hit := next((l for l in lines if _key_identity(l) == wanted), None)) is not None
+        else lines + [parsed["line"]]
+    ))
     if found:
         try:
             return _parse_pubkey_line(found[0], allow_tab=True)["fingerprint"]
@@ -287,8 +250,7 @@ def keys_add(user, raw_input):
 
 
 def keys_add_file(user, file_path):
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
+    _require_user(user)
     if not file_path:
         raise ValueError("empty SSH public key file path")
     fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -308,15 +270,14 @@ def keys_add_file(user, file_path):
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("SSH public key file is not valid UTF-8") from exc
-    key_lines = list(key_lines_in(text))
+    key_lines = [line for line in map(str.strip, text.splitlines()) if line and not line.startswith("#")]
     if len(key_lines) != 1:
         raise ValueError("SSH public key file must contain exactly one public key")
     return keys_add(user, key_lines[0])
 
 
 def keys_remove(user, index):
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
+    _require_user(user)
     if not isinstance(index, int) or index < 1:
         raise ValueError("SSH key index must be a positive integer")
     ensure_dirs()
@@ -325,93 +286,68 @@ def keys_remove(user, index):
         raise ValueError(f"SSH key index out of range: {index}")
     # The key the list showed at INDEX, found again under the lock by its type
     # and body: a file changed meanwhile never loses another key.
-    wanted = (existing[index - 1]["type"], existing[index - 1]["body"])
-    removed = []
-
-    def remove(lines):
-        kept = []
-        for line in lines:
-            if _key_identity(line) == wanted:
-                removed.append(line)
-            else:
-                kept.append(line)
-        return kept if removed else None
-
-    _edit_user_keys(user, remove)
+    wanted, removed = (existing[index - 1]["type"], existing[index - 1]["body"]), []
+    _edit_user_keys(user, lambda lines: (
+        kept if (removed.extend(l for l in lines if _key_identity(l) == wanted) or removed) else None
+    ) if (kept := [l for l in lines if _key_identity(l) != wanted]) is not None else None)
     if not removed:
         raise ValueError("the SSH key list changed meanwhile: list the keys again")
 
 
-def _safe_read_user_file(home_dir, rel_parts, allowed_uids, max_bytes=PENDING_MAX_BYTES):
-    """Walk directory components with O_DIRECTORY|O_NOFOLLOW and read a regular file safely."""
-    home = os.path.normpath(str(home_dir))
-    if not os.path.isabs(home):
-        return None
-    home_parts = [part for part in home.split(os.sep) if part]
-    parts = home_parts + list(rel_parts)
-    if not parts:
-        return None
-    check_dir_from = max(0, len(home_parts) - 1)
-    dir_fd = -1
-    file_fd = -1
-    try:
-        dir_fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
-        for idx, comp in enumerate(parts[:-1]):
-            next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = next_fd
-            if idx >= check_dir_from:
-                dinfo = os.fstat(dir_fd)
-                if dinfo.st_uid not in allowed_uids or bool(dinfo.st_mode & 0o002):
-                    return None
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        info = os.fstat(file_fd)
-        if (not stat.S_ISREG(info.st_mode)
-                or info.st_uid not in allowed_uids
-                or bool(info.st_mode & 0o002)
-                or info.st_size > max_bytes):
-            return None
-        with os.fdopen(file_fd, "rb", closefd=False) as stream:
-            data = stream.read(max_bytes + 1)
-        return data.decode("utf-8", errors="replace") if len(data) <= max_bytes else None
-    except OSError:
-        return None
-    finally:
-        if file_fd >= 0:
-            os.close(file_fd)
-        if dir_fd >= 0:
-            os.close(dir_fd)
-
-
 def keys_pending(user):
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
+    _require_user(user)
     try:
         pw = pwd.getpwnam(user)
     except KeyError:
         return []
-    raw = _safe_read_user_file(pw.pw_dir, (".ssh", "authorized_keys"), {pw.pw_uid, 0})
+    # Walk directory components with O_DIRECTORY|O_NOFOLLOW and read a regular file safely.
+    home = os.path.normpath(str(pw.pw_dir))
+    home_parts = [part for part in home.split(os.sep) if part] if os.path.isabs(home) else []
+    parts = home_parts + [".ssh", "authorized_keys"] if os.path.isabs(home) else []
+    allowed_uids = {pw.pw_uid, 0}
+    raw = None
+    if parts:
+        check_dir_from = max(0, len(home_parts) - 1)
+        dir_fd = file_fd = -1
+        try:
+            dir_fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+            for idx, comp in enumerate(parts[:-1]):
+                next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+                if idx >= check_dir_from:
+                    dinfo = os.fstat(dir_fd)
+                    if dinfo.st_uid not in allowed_uids or bool(dinfo.st_mode & 0o002):
+                        raise OSError
+            file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            info = os.fstat(file_fd)
+            if (stat.S_ISREG(info.st_mode) and info.st_uid in allowed_uids
+                    and not (info.st_mode & 0o002) and info.st_size <= PENDING_MAX_BYTES):
+                with os.fdopen(file_fd, "rb", closefd=False) as stream:
+                    data = stream.read(PENDING_MAX_BYTES + 1)
+                if len(data) <= PENDING_MAX_BYTES:
+                    raw = data.decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
     if raw is None:
         return []
     seen = set()
     try:
-        for entry in keys_list(user):
-            seen.add((entry["type"], entry["body"]))
+        seen.update((entry["type"], entry["body"]) for entry in keys_list(user))
     except (OSError, RuntimeError):
         pass
     pending = []
-    for parsed in iter_pubkeys(raw):
+    for parsed in _iter_pubkeys(raw):
         ident = (parsed["type"], parsed["body"])
-        if ident in seen:
-            continue
-        seen.add(ident)
-        pending.append(parsed)
+        if ident not in seen:
+            seen.add(ident)
+            pending.append(parsed)
     return pending
-
-
-def _format_host_port(addr, port):
-    host = str(addr) if addr.version == 4 else f"[{addr}]"
-    return f"{host}:{port}"
 
 
 def filter_set_rules(prefix, entries, skip):
@@ -419,27 +355,18 @@ def filter_set_rules(prefix, entries, skip):
     the (ifname, addr, port) entries, those on the SKIP interfaces left out
     (network-client's table: ssh_lan_* for sshd, ssh_enroll_* for the one-shot
     key receiver)."""
-    lines = [
-        f"flush set inet {FILTER_TABLE} {prefix}_v4\n",
-        f"flush set inet {FILTER_TABLE} {prefix}_v6\n",
-    ]
-    v4 = []
-    v6 = []
+    lines = [f"flush set inet {FILTER_TABLE} {prefix}_{fam}\n" for fam in ("v4", "v6")]
+    by_ver = {4: [], 6: []}
     for ifname, addr, port in entries:
         if ifname in skip:
             continue
         if IFNAME_RE.fullmatch(ifname) is None:
             raise ValueError(f"unsafe interface name: {ifname!r}")
         _check_port(port)
-        elem = f'"{ifname}" . {addr} . {port}'
-        if addr.version == 4:
-            v4.append(elem)
-        else:
-            v6.append(elem)
-    if v4:
-        lines.append(f"add element inet {FILTER_TABLE} {prefix}_v4 {{ {', '.join(v4)} }}\n")
-    if v6:
-        lines.append(f"add element inet {FILTER_TABLE} {prefix}_v6 {{ {', '.join(v6)} }}\n")
+        by_ver[addr.version].append(f'"{ifname}" . {addr} . {port}')
+    for ver, fam in ((4, "v4"), (6, "v6")):
+        if by_ver[ver]:
+            lines.append(f"add element inet {FILTER_TABLE} {prefix}_{fam} {{ {', '.join(by_ver[ver])} }}\n")
     return "".join(lines)
 
 
@@ -449,8 +376,7 @@ def _nft_sets_exist(prefix):
     for name in (f"{prefix}_v4", f"{prefix}_v6"):
         try:
             proc = subprocess.run(("nft", "list", "set", "inet", FILTER_TABLE, name),
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  timeout=5, check=False)
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
         except OSError:
             return False
         if proc.returncode != 0:
@@ -458,61 +384,19 @@ def _nft_sets_exist(prefix):
     return True
 
 
-def enroll_firewall(bound=()):
-    if _nft_sets_exist("ssh_enroll"):
-        checked("nft", "-f", "-", input=filter_set_rules("ssh_enroll", bound, (DEVICE, "lo")), text=True)
-
-
 def _select_receive_url(bound_sockets, token):
     # Prefer tailscale0 IPv4, then any IPv4, then tailscale0 IPv6, then any IPv6.
-    ranked = sorted(
+    _ifname, addr, port, _sock = min(
         bound_sockets,
         key=lambda item: (
             0 if item[0] == DEVICE and item[1].version == 4 else
             1 if item[1].version == 4 else
             2 if item[0] == DEVICE else 3,
-            item[0],
-            int(item[1]),
+            item[0], int(item[1]),
         ),
     )
-    _ifname, addr, port, _sock = ranked[0]
-    return f"http://{_format_host_port(addr, port)}/{token}"
-
-
-def _receive_bind_targets(listen_mode):
-    override = os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip()
-    if override:
-        targets = []
-        for raw in override.split(","):
-            raw = raw.strip()
-            if not raw:
-                continue
-            addr = ipaddress.ip_address(raw)
-            if addr.is_unspecified or addr.is_multicast:
-                raise ValueError(f"unsafe bind address for SSH key receive: {addr}")
-            if os.geteuid() != 0 and not addr.is_loopback:
-                raise RuntimeError("non-loopback SSH key receive requires root privileges")
-            targets.append(("lo" if addr.is_loopback else DEVICE, addr))
-        return tuple(targets)
-    return addresses(listen_mode)
-
-
-def _drop_worker_privileges():
-    if os.geteuid() == 0:
-        try:
-            os.setgroups([])
-        except OSError:
-            pass
-        os.setgid(65534)
-        os.setuid(65534)
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        prctl = libc.prctl
-        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-        prctl.restype = ctypes.c_int
-        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-    except (OSError, AttributeError):
-        pass
+    host = str(addr) if addr.version == 4 else f"[{addr}]"
+    return f"http://{host}:{port}/{token}"
 
 
 def _http_timeout(conn, deadline):
@@ -570,11 +454,8 @@ def _read_http_request(conn, expected_path, deadline):
 
     if method not in ("PUT", "POST"):
         return None, "405 Method Not Allowed", "Use PUT or POST.\n"
-
-    req_path = target.split("?", 1)[0]
-    if not hmac.compare_digest(req_path.encode("iso-8859-1"), expected_path.encode("ascii")):
+    if not hmac.compare_digest(target.split("?", 1)[0].encode("iso-8859-1"), expected_path.encode("ascii")):
         return None, "403 Forbidden", "Invalid token.\n"
-
     if "transfer-encoding" in headers:
         return None, "411 Length Required", "Chunked transfer encoding is not supported.\n"
     raw_len = headers.get("content-length")
@@ -588,21 +469,31 @@ def _read_http_request(conn, expected_path, deadline):
     if headers.get("expect", "").lower() == "100-continue" and len(body_buf) < content_length:
         _http_timeout(conn, deadline)
         conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
-
     while len(body_buf) < content_length:
         _http_timeout(conn, deadline)
         chunk = conn.recv(content_length - len(body_buf))
         if not chunk:
             return None, "400 Bad Request", "Incomplete request body.\n"
         body_buf.extend(chunk)
-    body = bytes(body_buf[:content_length])
-    return (method, target, body), None, None
+    return (method, target, bytes(body_buf[:content_length])), None, None
 
 
 def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
-    _drop_worker_privileges()
-    failures = 0
-    expected_path = "/" + token
+    if os.geteuid() == 0:
+        try:
+            os.setgroups([])
+        except OSError:
+            pass
+        os.setgid(65534)
+        os.setuid(65534)
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    except (OSError, AttributeError):
+        pass
+    failures, expected_path = 0, "/" + token
     try:
         with os.fdopen(to_parent_fd, "w", encoding="utf-8", buffering=1) as to_parent, \
                 os.fdopen(from_parent_fd, "r", encoding="utf-8") as from_parent:
@@ -621,7 +512,6 @@ def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
                         conn, peer = sock.accept()
                     except OSError:
                         continue
-                    peer_ip = peer[0]
                     with conn:
                         request_deadline = min(deadline, time.monotonic() + RECEIVE_CONN_TIMEOUT)
                         # Every accepted connection consumes one try unless it
@@ -637,16 +527,15 @@ def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
                             if failures >= RECEIVE_MAX_FAILURES:
                                 return
                             continue
-                        _method, _target, body_bytes = req
                         try:
-                            body_text = body_bytes.decode("utf-8")
+                            body_text = req[2].decode("utf-8")
                         except UnicodeDecodeError:
                             _http_reply(conn, "400 Bad Request", "Invalid UTF-8 public key.\n", request_deadline)
                             if failures >= RECEIVE_MAX_FAILURES:
                                 return
                             continue
                         try:
-                            print(json.dumps({"peer_ip": peer_ip, "body": body_text}), file=to_parent, flush=True)
+                            print(json.dumps({"peer_ip": peer[0], "body": body_text}), file=to_parent, flush=True)
                             if not select.select([from_parent], [], [], max(0, deadline - time.monotonic()))[0]:
                                 return
                             reply_line = from_parent.readline()
@@ -666,13 +555,6 @@ def _receive_worker(listeners, token, to_parent_fd, from_parent_fd, deadline):
                 pass
 
 
-def _parse_received_pubkey(raw_body):
-    lines = list(key_lines_in(raw_body))
-    if len(lines) != 1:
-        raise ValueError("expected exactly one SSH public key")
-    return _parse_pubkey_line(lines[0], allow_tab=True)
-
-
 TAILSCALE_CLI = "/usr/bin/tailscale"
 
 
@@ -683,59 +565,53 @@ def tailnet_identity(peer_ip):
     not from the uploaded key, so the person approving can tell which device
     sent it. Any lookup failure means "unknown"; nothing is guessed.
     """
-    addr = str(peer_ip or "").strip()
-    if addr.startswith("::ffff:"):
-        addr = addr[7:]
-    addr = addr.split("%", 1)[0]
+    addr = str(peer_ip or "").strip().removeprefix("::ffff:").split("%", 1)[0]
     try:
         ip = ipaddress.ip_address(addr)
     except ValueError:
         return "", ""
-    if not any(ip.version == net.version and ip in net for net in TAILNET_RANGES):
-        return "", ""
-    addr = str(ip)
-    if not os.access(TAILSCALE_CLI, os.X_OK):
+    if not any(ip.version == net.version and ip in net for net in TAILNET_RANGES) or not os.access(TAILSCALE_CLI, os.X_OK):
         return "", ""
     try:
-        proc = lsys.capture_command([TAILSCALE_CLI, "whois", "--json", addr], max_output=1024 * 1024,
+        proc = lsys.capture_command([TAILSCALE_CLI, "whois", "--json", str(ip)], max_output=1024 * 1024,
                                     deadline=time.monotonic() + 5, text=True)
-    except (OSError, subprocess.SubprocessError):
-        return "", ""
-    try:
         data = json.loads(proc.stdout)
-    except ValueError:
+    except (OSError, ValueError, subprocess.SubprocessError):
         return "", ""
     node = data.get("Node") if isinstance(data, dict) else None
     user = data.get("UserProfile") if isinstance(data, dict) else None
     host = ""
     if isinstance(node, dict):
-        host = node.get("ComputedName") or ""
-        if not host:
-            host = str(node.get("Name") or "").rstrip(".").split(".", 1)[0]
-        if not host and isinstance(node.get("Hostinfo"), dict):
-            host = node["Hostinfo"].get("Hostname") or ""
+        host = (node.get("ComputedName") or str(node.get("Name") or "").rstrip(".").split(".", 1)[0]
+                or (node["Hostinfo"].get("Hostname") or "" if isinstance(node.get("Hostinfo"), dict) else ""))
     login = (user.get("LoginName") or "") if isinstance(user, dict) else ""
-
-    def clean(value):
-        return "".join(c for c in str(value) if c.isprintable() and c not in "\t\r\n")[:120]
-
-    return clean(host), clean(login)
+    return tuple("".join(c for c in str(v) if c.isprintable() and c not in "\t\r\n")[:120] for v in (host, login))
 
 
 def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
+    _require_user(user)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= RECEIVE_MAX_TIMEOUT:
         raise ValueError(f"invalid receive timeout: {timeout!r}")
 
     listen_mode, _port, _password_auth = read_rc()
-    targets = _receive_bind_targets(listen_mode)
+    override = os.environ.get("LOCACHY_SSH_BIND_ADDR", "").strip()
+    if override:
+        targets = []
+        for raw in (s.strip() for s in override.split(",") if s.strip()):
+            addr = ipaddress.ip_address(raw)
+            if addr.is_unspecified or addr.is_multicast:
+                raise ValueError(f"unsafe bind address for SSH key receive: {addr}")
+            if os.geteuid() != 0 and not addr.is_loopback:
+                raise RuntimeError("non-loopback SSH key receive requires root privileges")
+            targets.append(("lo" if addr.is_loopback else DEVICE, addr))
+        targets = tuple(targets)
+    else:
+        targets = addresses(listen_mode)
     if not targets:
         raise RuntimeError(f"no listen addresses available for SSH key receive ({listen_mode})")
     use_enroll_fw = listen_mode == "lan" and os.environ.get("LOCACHY_SSH_NO_NETNS") != "1"
 
-    bound_sockets = []
-    seen_addrs = set()
+    bound_sockets, seen_addrs = [], set()
     try:
         for ifname, addr in targets:
             if addr in seen_addrs:
@@ -748,8 +624,7 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 sock.bind((str(addr), 0))
                 sock.listen(4)
-                port = sock.getsockname()[1]
-                bound_sockets.append((ifname, addr, port, sock))
+                bound_sockets.append((ifname, addr, sock.getsockname()[1], sock))
                 seen_addrs.add(addr)
             except OSError:
                 sock.close()
@@ -760,8 +635,8 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
 
         token = "".join(secrets.choice(RECEIVE_TOKEN_ALPHABET) for _ in range(RECEIVE_TOKEN_LEN))
         enroll_tuples = tuple((ifname, addr, port) for ifname, addr, port, _sock in bound_sockets)
-        if use_enroll_fw:
-            enroll_firewall(enroll_tuples)
+        if use_enroll_fw and _nft_sets_exist("ssh_enroll"):
+            checked("nft", "-f", "-", input=filter_set_rules("ssh_enroll", enroll_tuples, (DEVICE, "lo")), text=True)
 
         p2c_r, p2c_w = os.pipe()
         c2p_r, c2p_w = os.pipe()
@@ -779,9 +654,8 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             os.close(p2c_w)
             os.close(c2p_r)
-            listeners = [sock for _ifname, _addr, _port, sock in bound_sockets]
             try:
-                _receive_worker(listeners, token, c2p_w, p2c_r, deadline)
+                _receive_worker([s for _, _, _, s in bound_sockets], token, c2p_w, p2c_r, deadline)
             finally:
                 os._exit(0)
 
@@ -794,18 +668,13 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
         url = _select_receive_url([(ifname, addr, port, None) for ifname, addr, port in enroll_tuples], token)
         print(f"READY\t{url}\t{timeout}", flush=True)
 
-        interrupted = False
-
-        def _on_stop(_signum, _frame):
-            nonlocal interrupted
-            interrupted = True
-
-        old_term = signal.signal(signal.SIGTERM, _on_stop)
-        old_int = signal.signal(signal.SIGINT, _on_stop)
+        interrupted = [False]
+        old_term = signal.signal(signal.SIGTERM, lambda *_: interrupted.__setitem__(0, True))
+        old_int = signal.signal(signal.SIGINT, lambda *_: interrupted.__setitem__(0, True))
         try:
             with os.fdopen(c2p_r, "r", encoding="utf-8") as from_child, \
                     os.fdopen(p2c_w, "w", encoding="utf-8", buffering=1) as to_child:
-                while not interrupted:
+                while not interrupted[0]:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return 124
@@ -814,8 +683,7 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                     except InterruptedError:
                         continue
                     if not ready:
-                        done_pid, _status = os.waitpid(pid, os.WNOHANG)
-                        if done_pid == pid:
+                        if os.waitpid(pid, os.WNOHANG)[0] == pid:
                             pid = -1
                             return 124 if time.monotonic() >= deadline else 1
                         continue
@@ -824,35 +692,29 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                         return 124 if time.monotonic() >= deadline else 1
                     req = json.loads(line)
                     peer_ip = str(req.get("peer_ip", "")).replace("\t", " ").replace("\n", " ")
-                    raw_body = req.get("body", "")
                     try:
-                        parsed = _parse_received_pubkey(raw_body)
+                        key_lines = [l for l in map(str.strip, req.get("body", "").splitlines()) if l and not l.startswith("#")]
+                        if len(key_lines) != 1:
+                            raise ValueError("expected exactly one SSH public key")
+                        parsed = _parse_pubkey_line(key_lines[0], allow_tab=True)
                     except (ValueError, subprocess.SubprocessError) as exc:
-                        reply = {
-                            "accepted": False,
-                            "status": "400 Bad Request",
-                            "body": f"Invalid SSH public key: {exc}\n",
-                        }
-                        print(json.dumps(reply), file=to_child, flush=True)
+                        print(json.dumps({"accepted": False, "status": "400 Bad Request",
+                                          "body": f"Invalid SSH public key: {exc}\n"}), file=to_child, flush=True)
                         continue
-                    reply = {
-                        "accepted": True,
-                        "status": "200 OK",
-                        "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n",
-                    }
                     try:
-                        print(json.dumps(reply), file=to_child, flush=True)
+                        print(json.dumps({"accepted": True, "status": "200 OK",
+                                          "body": f"Received {parsed['fingerprint']} — confirm on LOCachy screen.\n"}),
+                              file=to_child, flush=True)
                     except OSError:
                         pass
                     # Wait briefly for the worker to flush its HTTP 200 reply before tearing down.
                     flush_deadline = time.monotonic() + 1.0
                     while time.monotonic() < flush_deadline:
                         try:
-                            done_pid, _status = os.waitpid(pid, os.WNOHANG)
+                            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                                pid = -1
+                                break
                         except ChildProcessError:
-                            pid = -1
-                            break
-                        if done_pid == pid:
                             pid = -1
                             break
                         time.sleep(0.01)
@@ -861,11 +723,8 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                     host, login = tailnet_identity(peer_ip)
                     if host:
                         print(f"HOST\t{host}\t{login}", flush=True)
-                    print(
-                        f"KEY\t{peer_ip}\t{parsed['type']}\t{parsed['fingerprint']}"
-                        f"\t{parsed['comment']}\t{parsed['line']}",
-                        flush=True,
-                    )
+                    print(f"KEY\t{peer_ip}\t{parsed['type']}\t{parsed['fingerprint']}"
+                          f"\t{parsed['comment']}\t{parsed['line']}", flush=True)
                     return 0
                 return 130
         finally:
@@ -879,20 +738,16 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                 wait_deadline = time.monotonic() + 2.0
                 while True:
                     try:
-                        done_pid, _status = os.waitpid(pid, os.WNOHANG)
+                        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                            break
                     except ChildProcessError:
                         break
-                    if done_pid == pid:
-                        break
                     if time.monotonic() >= wait_deadline:
-                        try:
-                            os.kill(pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        try:
-                            os.waitpid(pid, 0)
-                        except ChildProcessError:
-                            pass
+                        for act in (lambda: os.kill(pid, signal.SIGKILL), lambda: os.waitpid(pid, 0)):
+                            try:
+                                act()
+                            except (ProcessLookupError, ChildProcessError):
+                                pass
                         break
                     time.sleep(0.02)
     finally:
@@ -901,9 +756,9 @@ def receive_key(user, timeout=RECEIVE_DEFAULT_TIMEOUT):
                 sock.close()
             except OSError:
                 pass
-        if use_enroll_fw:
+        if use_enroll_fw and _nft_sets_exist("ssh_enroll"):
             try:
-                enroll_firewall(())
+                checked("nft", "-f", "-", input=filter_set_rules("ssh_enroll", (), (DEVICE, "lo")), text=True)
             except (OSError, subprocess.SubprocessError):
                 pass
 
@@ -927,10 +782,7 @@ def host_key_regen(notify=True):
     if os.path.lexists(HOST_KEY) and not stat.S_ISREG(HOST_KEY.lstat().st_mode):
         raise RuntimeError(f"unsafe SSH host key path: {HOST_KEY}")
     publish_host_key(replace=True)
-    try:
-        HOST_PUBLIC_KEY.unlink()
-    except FileNotFoundError:
-        pass
+    HOST_PUBLIC_KEY.unlink(missing_ok=True)
     fp = host_key_fingerprint()
     if notify:
         signal_reload()
@@ -943,10 +795,7 @@ def _pid_is_supervisor(pid):
     except OSError:
         return False
     args = [part.decode("utf-8", errors="replace") for part in cmdline.split(b"\0") if part]
-    if not args:
-        return False
-    return (any(os.path.basename(arg) == os.path.basename(CLIENT) for arg in args)
-            and "--serve" in args)
+    return bool(args) and any(os.path.basename(arg) == os.path.basename(CLIENT) for arg in args) and "--serve" in args
 
 
 def signal_reload():
@@ -954,9 +803,6 @@ def signal_reload():
         if not owned(RUN.lstat(), stat.S_ISDIR, 0o077):
             return False
         fd = os.open(PIDFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return False
-    try:
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
             if not owned(os.fstat(f.fileno()), stat.S_ISREG, 0o177):
                 return False
@@ -978,8 +824,11 @@ def signal_reload():
 def authorized_keys(user, uid):
     # OpenSSH runs this as nobody. Only regular local accounts, and only the
     # explicitly enrolled file; never fall back to a user's own authorized_keys.
-    if (not valid_user(user) or not (uid.isascii() and uid.isdecimal())
-            or not 1000 <= int(uid) <= 60000):
+    try:
+        _require_user(user)
+    except ValueError:
+        return
+    if not (uid.isascii() and uid.isdecimal()) or not 1000 <= int(uid) <= 60000:
         return
     try:
         if not all(map(trusted_dir, (BASE.parent, BASE, KEYS))):
@@ -1033,8 +882,7 @@ def firewall_rules(bound=(), port=PORT):
             family = "ip" if addr.version == 4 else "ip6"
             rules.append(f'  iifname != "{ifname}" {family} daddr {addr} tcp dport {port} drop\n')
         text += (f"table inet {TABLE} {{\n chain input {{\n"
-                 "  type filter hook input priority filter; policy accept;\n"
-                 + "".join(rules) + " }\n}\n")
+                 "  type filter hook input priority filter; policy accept;\n" + "".join(rules) + " }\n}\n")
     return text
 
 
@@ -1049,25 +897,10 @@ def ssh_config(bound, port=PORT, password_auth=False):
     if not bound:
         raise ValueError("refusing to configure OpenSSH without a listen address")
     _check_port(port)
-    seen = set()
-    listen_lines = []
-    for _ifname, addr in bound:
-        if addr in seen:
-            continue
-        seen.add(addr)
-        host = str(addr) if addr.version == 4 else f"[{addr}]"
-        listen_lines.append(f"ListenAddress {host}:{port}\n")
-    if password_auth:
-        auth_block = (
-            "UsePAM yes\n"
-            "PasswordAuthentication yes\n"
-        )
-    else:
-        auth_block = (
-            "UsePAM no\n"
-            "PasswordAuthentication no\n"
-            "AuthenticationMethods publickey\n"
-        )
+    listen_lines = [f"ListenAddress {addr if addr.version == 4 else f'[{addr}]'}:{port}\n"
+                    for addr in dict.fromkeys(addr for _ifname, addr in bound)]
+    auth_block = ("UsePAM yes\nPasswordAuthentication yes\n" if password_auth
+                  else "UsePAM no\nPasswordAuthentication no\nAuthenticationMethods publickey\n")
     return "".join(listen_lines) + f"""Port {port}
 HostKey {HOST_KEY}
 PidFile none
@@ -1112,25 +945,12 @@ def attach():
     (GROUP / "cgroup.procs").write_text(str(os.getpid()) + "\n")
 
 
-def identity(path):
+def identity(path, *, with_meta=False):
     try:
         info = path.stat()
-        return info.st_dev, info.st_ino
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) if with_meta else (info.st_dev, info.st_ino)
     except FileNotFoundError:
         return None
-
-
-def _file_sig(path):
-    try:
-        info = path.stat()
-        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
-    except FileNotFoundError:
-        return None
-
-
-def _write_pidfile():
-    import locachy_config
-    locachy_config.atomic_write_bytes(PIDFILE, f"{os.getpid()}\n".encode(), mode=0o600, dir_fsync=False)
 
 
 def write_ssh_config(text, target=None):
@@ -1153,8 +973,11 @@ def write_ssh_config(text, target=None):
 
 
 def serve():
-    net_id = identity(NS)
-    resolv_id = identity(RESOLVER)
+    global reloading, stopping
+    import locachy_config
+    from locachy_network import drain_fd  # the shared wakeup-pipe drain of the link/ services
+
+    net_id, resolv_id = identity(NS), identity(RESOLVER)
     if not net_id or net_id != identity(Path("/proc/self/ns/net")) or not resolv_id:
         raise RuntimeError("not in locachy-net with its resolver")
     if not stat.S_ISREG(RESOLVER.lstat().st_mode):
@@ -1169,147 +992,118 @@ def serve():
     except BlockingIOError:
         raise RuntimeError("another SSH supervisor already holds the service lock") from None
     with lock:
-        supervise(net_id, resolv_id)
-
-
-def supervise(net_id, resolv_id):
-    global reloading, stopping
-    from locachy_network import drain_fd  # the shared wakeup-pipe drain of the link/ services
-    GROUP.mkdir(exist_ok=True)
-    drain(None)  # An interrupted supervisor may have left old sessions behind.
-    firewall()
-    server = None
-    pidfd = None
-    _write_pidfile()
-    try:
-        ensure_host_key()
-        # This mount namespace has inherited the real host cgroup filesystem;
-        # unlike ip netns exec, we never remount sysfs. The resolver bind does
-        # not propagate to the host and follows openresolv's in-place writes.
-        checked("mount", "--bind", str(RESOLVER), "/etc/resolv.conf")
-        active = None
-        last_rc_sig = None
-        last_host_key_id = None
-        sync_fw = False
-        with open_netlink() as events:
-            # Subscribe before the first snapshot, to avoid missing late addresses.
-            pending = True
-            log(f"waiting for listen addresses ({DEVICE})")
-            while not stopping and net_id == identity(NS) and resolv_id == identity(RESOLVER):
-                if pending:
-                    reloading = False
-                    last_rc_sig = _file_sig(RC)
-                    listen_mode, port, password_auth = read_rc()
-                    current_bound = addresses(listen_mode)
-                    last_host_key_id = identity(HOST_KEY)
-                    desired = (current_bound, port, password_auth, last_host_key_id)
-                    if desired != active:
-                        start_listener = current_bound and not stopping
-                        if start_listener:
-                            ensure_host_key()
-                            last_host_key_id = identity(HOST_KEY)
-                            desired = (current_bound, port, password_auth, last_host_key_id)
-                            try:
-                                write_ssh_config(ssh_config(current_bound, port=port, password_auth=password_auth))
-                            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                                log(f"refusing invalid SSH configuration; keeping previous config: {exc}")
-                                if server is None:
-                                    raise
-                                if sync_fw and active is not None:
-                                    firewall(active[0], active[1])
-                                pending = sync_fw = False
-                                continue
-                        if server is not None:
-                            drain(server)
-                            os.close(pidfd)
-                            pidfd = server = None
-                        firewall(current_bound, port)
-                        active = desired
-                        if start_listener:
-                            server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)),
-                                                      preexec_fn=attach)
-                            pidfd = os.pidfd_open(server.pid)
-                        else:
-                            CONFIG.unlink(missing_ok=True)
-                    elif sync_fw:
-                        firewall(current_bound, port)
-                    pending = False
-                    sync_fw = False
-                ready, _, _ = select.select([wake_read, events] + ([] if pidfd is None else [pidfd]),
-                                             [], [], 10)
-                if wake_read in ready:
-                    drain_fd(wake_read)
-                    if stopping:
-                        break
-                    if reloading:
-                        pending = True
-                        sync_fw = True
-                if pidfd is not None and pidfd in ready:
-                    # A stop sent to the service's process group reaches the
-                    # listener too, and the listener's exit can show here
-                    # before this process has its own signal. Wait a moment for
-                    # it (its byte on the wakeup pipe): only a listener that
-                    # ended by itself is a failure.
-                    if not stopping:
-                        select.select([wake_read], [], [], 2)
-                        try:
-                            taken = os.read(wake_read, 64)
-                        except BlockingIOError:
-                            taken = b""
-                        if signal.SIGTERM in taken or signal.SIGINT in taken:
-                            stopping = True
-                    if stopping:
-                        log(f"stopping: the OpenSSH listener ended first ({server.wait()})")
-                        break
-                    raise RuntimeError(f"OpenSSH listener exited ({server.wait()})")
-                if events in ready:
-                    try:
-                        events.recv(65536)
-                    except OSError as exc:
-                        if exc.errno != errno.ENOBUFS:
-                            raise
-                    pending = True  # Reconcile after a notification or queue overflow.
-                if not ready:
-                    # Reconcile rc.conf and host key changes periodically without idle spawns.
-                    if _file_sig(RC) != last_rc_sig or identity(HOST_KEY) != last_host_key_id:
-                        pending = True
-    finally:
-        if pidfd is not None:
-            os.close(pidfd)
-        drain(server)
+        GROUP.mkdir(exist_ok=True)
+        drain(None)  # An interrupted supervisor may have left old sessions behind.
         firewall()
-        CONFIG.unlink(missing_ok=True)
-        PIDFILE.unlink(missing_ok=True)
-        GROUP.rmdir()
-
-
-def open_netlink():
-    events = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
-    events.bind((0, ADDR_EVENTS))
-    return events
+        server = pidfd = None
+        locachy_config.atomic_write_bytes(PIDFILE, f"{os.getpid()}\n".encode(), mode=0o600, dir_fsync=False)
+        try:
+            ensure_host_key()
+            # This mount namespace has inherited the real host cgroup filesystem;
+            # unlike ip netns exec, we never remount sysfs. The resolver bind does
+            # not propagate to the host and follows openresolv's in-place writes.
+            checked("mount", "--bind", str(RESOLVER), "/etc/resolv.conf")
+            active = last_rc_sig = last_host_key_id = None
+            sync_fw = False
+            events = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+            events.bind((0, ADDR_EVENTS))
+            with events:
+                # Subscribe before the first snapshot, to avoid missing late addresses.
+                pending = True
+                log(f"waiting for listen addresses ({DEVICE})")
+                while not stopping and net_id == identity(NS) and resolv_id == identity(RESOLVER):
+                    if pending:
+                        reloading = False
+                        last_rc_sig = identity(RC, with_meta=True)
+                        listen_mode, port, password_auth = read_rc()
+                        current_bound = addresses(listen_mode)
+                        last_host_key_id = identity(HOST_KEY)
+                        desired = (current_bound, port, password_auth, last_host_key_id)
+                        if desired != active:
+                            start_listener = current_bound and not stopping
+                            if start_listener:
+                                ensure_host_key()
+                                last_host_key_id = identity(HOST_KEY)
+                                desired = (current_bound, port, password_auth, last_host_key_id)
+                                try:
+                                    write_ssh_config(ssh_config(current_bound, port=port, password_auth=password_auth))
+                                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                                    log(f"refusing invalid SSH configuration; keeping previous config: {exc}")
+                                    if server is None:
+                                        raise
+                                    if sync_fw and active is not None:
+                                        firewall(active[0], active[1])
+                                    pending = sync_fw = False
+                                    continue
+                            if server is not None:
+                                drain(server)
+                                os.close(pidfd)
+                                pidfd = server = None
+                            firewall(current_bound, port)
+                            active = desired
+                            if start_listener:
+                                server = subprocess.Popen((SSHD, "-D", "-e", "-f", str(CONFIG)), preexec_fn=attach)
+                                pidfd = os.pidfd_open(server.pid)
+                            else:
+                                CONFIG.unlink(missing_ok=True)
+                        elif sync_fw:
+                            firewall(current_bound, port)
+                        pending = sync_fw = False
+                    ready, _, _ = select.select([wake_read, events] + ([] if pidfd is None else [pidfd]), [], [], 10)
+                    if wake_read in ready:
+                        drain_fd(wake_read)
+                        if stopping:
+                            break
+                        if reloading:
+                            pending = sync_fw = True
+                    if pidfd is not None and pidfd in ready:
+                        # A stop sent to the service's process group reaches the
+                        # listener too, and the listener's exit can show here
+                        # before this process has its own signal. Wait a moment for
+                        # it (its byte on the wakeup pipe): only a listener that
+                        # ended by itself is a failure.
+                        if not stopping:
+                            select.select([wake_read], [], [], 2)
+                            try:
+                                taken = os.read(wake_read, 64)
+                            except BlockingIOError:
+                                taken = b""
+                            if signal.SIGTERM in taken or signal.SIGINT in taken:
+                                stopping = True
+                        if stopping:
+                            log(f"stopping: the OpenSSH listener ended first ({server.wait()})")
+                            break
+                        raise RuntimeError(f"OpenSSH listener exited ({server.wait()})")
+                    if events in ready:
+                        try:
+                            events.recv(65536)
+                        except OSError as exc:
+                            if exc.errno != errno.ENOBUFS:
+                                raise
+                        pending = True  # Reconcile after a notification or queue overflow.
+                    if not ready and (identity(RC, with_meta=True) != last_rc_sig or identity(HOST_KEY) != last_host_key_id):
+                        # Reconcile rc.conf and host key changes periodically without idle spawns.
+                        pending = True
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
+            drain(server)
+            firewall()
+            CONFIG.unlink(missing_ok=True)
+            PIDFILE.unlink(missing_ok=True)
+            GROUP.rmdir()
 
 
 stopping = False
 reloading = False
 
 
-def stop(_signum, _frame):
-    global stopping
-    stopping = True
-
-
-def reload_handler(_signum, _frame):
-    global reloading
-    reloading = True
-
-
-def _need_netns_reexec():
-    if os.environ.get("LOCACHY_SSH_NO_NETNS") == "1":
-        return False
-    net_id = identity(NS)
-    if not net_id:
-        raise RuntimeError(f"network namespace not available: {NS}")
-    return net_id != identity(Path("/proc/self/ns/net"))
+def stop(signum, _frame):
+    global stopping, reloading
+    if signum == signal.SIGHUP:
+        reloading = True
+    else:
+        stopping = True
 
 
 def receive_command(user, *rest):
@@ -1320,14 +1114,17 @@ def receive_command(user, *rest):
         timeout = int(rest[1])
     elif rest:
         raise ValueError("usage: --receive-key USER [--timeout SECS]")
-    if not valid_user(user):
-        raise ValueError(f"invalid SSH user: {user!r}")
+    _require_user(user)
     if not 1 <= timeout <= RECEIVE_MAX_TIMEOUT:
         raise ValueError(f"invalid receive timeout: {timeout!r}")
-    if _need_netns_reexec():
-        exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else CLIENT
-        os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", exe, "--receive-key",
-                              user, "--timeout", str(timeout)))
+    if os.environ.get("LOCACHY_SSH_NO_NETNS") != "1":
+        net_id = identity(NS)
+        if not net_id:
+            raise RuntimeError(f"network namespace not available: {NS}")
+        if net_id != identity(Path("/proc/self/ns/net")):
+            exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else CLIENT
+            os.execvp("nsenter", ("nsenter", f"--net={NS}", "--", exe, "--receive-key",
+                                  user, "--timeout", str(timeout)))
     return receive_key(user, timeout=timeout)
 
 
@@ -1348,12 +1145,6 @@ def print_added_key(user, path=None):
         print(keys_add(user, raw_key))
 
 
-def remove_key(user, index):
-    if not (index.isascii() and index.isdecimal()):
-        raise ValueError(f"invalid SSH key index: {index!r}")
-    keys_remove(user, int(index))
-
-
 def serve_command(*, enter_namespace=False):
     if enter_namespace:
         # Do not start anything on the host while the network service is late.
@@ -1364,9 +1155,8 @@ def serve_command(*, enter_namespace=False):
     global wake_read
     wake_read, wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
     signal.set_wakeup_fd(wake_write)
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, stop)
-    signal.signal(signal.SIGHUP, reload_handler)
     serve()
 
 
@@ -1379,7 +1169,7 @@ COMMANDS = {
     "--host-key-fingerprint": ((0,), "read", lambda: (fp := host_key_fingerprint()) and print(fp)),
     "--receive-key": (range(1, sys.maxsize), "receive", receive_command),
     "--keys-add": ((1, 2), "root", print_added_key),
-    "--keys-remove": ((2,), "root", remove_key),
+    "--keys-remove": ((2,), "root", lambda u, idx: keys_remove(u, int(idx)) if (idx.isascii() and idx.isdecimal()) else (_ for _ in ()).throw(ValueError(f"invalid SSH key index: {idx!r}"))),
     "--host-key-regen": ((0,), "root", lambda: print(host_key_regen())),
     "--reload": ((0,), "root", signal_reload),
     "--serve": ((0,), "root", serve_command),
@@ -1388,8 +1178,7 @@ COMMANDS = {
 
 
 def main(argv):
-    command = argv[0] if argv else None
-    args = argv[1:]
+    command, args = (argv[0], argv[1:]) if argv else (None, [])
     arity, access, handler = COMMANDS.get(command, ((), "root", None))
     matched = len(args) in arity
     if matched and access == "read":

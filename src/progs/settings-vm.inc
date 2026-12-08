@@ -175,11 +175,6 @@ static const char *vm_key_value(const struct vm_app_cfg *c, const struct vm_key_
     return buf;
 }
 
-static int vm_cmp_name(const void *a, const void *b)
-{
-    return strcmp(((const struct vm_app_cfg *)a)->name, ((const struct vm_app_cfg *)b)->name);
-}
-
 static void load_vm_apps(void)
 {
     int prev = nvm_apps;
@@ -206,20 +201,8 @@ static void load_vm_apps(void)
         vm_apps[nvm_apps++] = c;
     }
     closedir(d);
-    if (nvm_apps > 1) qsort(vm_apps, (size_t)nvm_apps, sizeof vm_apps[0], vm_cmp_name);
+    if (nvm_apps > 1) qsort(vm_apps, (size_t)nvm_apps, sizeof vm_apps[0], by_name);
     if (prev != nvm_apps) row_maps_dirty = entries_dirty = 1;
-}
-
-static void winiso_probe(const char *kind, char *path, size_t psize, unsigned long long *sz)
-{
-    char out[512] = "";
-    char *const argv[] = { LOCACHY_WINISO, "path", (char *)kind, NULL };
-    command_output(argv, out, sizeof out);
-    out[strcspn(out, "\r\n")] = '\0';
-    if (out[0] != '/') return;
-    base_copy_z(path, psize, out);
-    struct stat st;
-    if (stat(out, &st) == 0) *sz = (unsigned long long)st.st_size;
 }
 
 static void load_winiso_status(void)
@@ -227,7 +210,20 @@ static void load_winiso_status(void)
     memset(&winiso_st, 0, sizeof winiso_st);
     load_winiso_langs();
     if (access(LOCACHY_WINISO, X_OK) != 0) return;
-    winiso_probe("windows", winiso_st.win_path, sizeof winiso_st.win_path, &winiso_st.win_size);
+    struct { const char *kind; char *path; size_t psize; unsigned long long *sz; } probes[2] = {
+        { "windows", winiso_st.win_path, sizeof winiso_st.win_path, &winiso_st.win_size },
+        { "virtio-win", winiso_st.virtio_path, sizeof winiso_st.virtio_path, &winiso_st.virtio_size },
+    };
+    for (int i = 0; i < 2; i++) {
+        char out[512] = "";
+        char *const argv[] = { LOCACHY_WINISO, "path", (char *)probes[i].kind, NULL };
+        command_output(argv, out, sizeof out);
+        out[strcspn(out, "\r\n")] = '\0';
+        if (out[0] != '/') continue;
+        base_copy_z(probes[i].path, probes[i].psize, out);
+        struct stat st;
+        if (stat(out, &st) == 0) *probes[i].sz = (unsigned long long)st.st_size;
+    }
     if (winiso_st.win_path[0]) {
         const char *base = strrchr(winiso_st.win_path, '/');
         base = base ? base + 1 : winiso_st.win_path;
@@ -237,7 +233,6 @@ static void load_winiso_status(void)
                 snprintf(winiso_st.win_lang, sizeof winiso_st.win_lang, "%.*s", (int)(dot - (base + 11)), base + 11);
         }
     }
-    winiso_probe("virtio-win", winiso_st.virtio_path, sizeof winiso_st.virtio_path, &winiso_st.virtio_size);
 }
 
 static void winiso_check(void)
@@ -245,41 +240,6 @@ static void winiso_check(void)
     int st = poll_job(&winiso_job, load_winiso_status, NULL, N_("Windows ISO download failed: %.120s"), NULL);
     if (st > 0) noticef(_("Windows 11 ISO (%s) downloaded and verified."), winiso_job_lang[0] ? winiso_job_lang : "en-US");
     if (st) winiso_job_lang[0] = '\0';
-}
-
-static void vm_remove_check(void)
-{
-    int st = poll_job(&vm_remove_job, load_vm_apps, NULL, N_("Remove VM app failed: %.120s"), NULL);
-    if (st > 0) noticef(_("Removed VM app '%.40s'."), vm_remove_name);
-    if (st) vm_remove_name[0] = '\0';
-}
-
-static int vm_write_conf(const struct vm_app_cfg *c, const struct vm_app_cfg *orig, char *why, size_t wsize)
-{
-    if (!base_valid_app_name(c->name, 0)) { snprintf(why, wsize, "%s", _("invalid VM name")); return -1; }
-    char path[512];
-    snprintf(path, sizeof path, "%.320s/%.63s.conf", VM_CONF_DIR, c->name);
-    if (mkdir(VM_CONF_DIR, 0755) != 0 && errno != EEXIST) {
-        snprintf(why, wsize, "%.60s: %.80s", VM_CONF_DIR, strerror(errno));
-        return -1;
-    }
-    const char *kind = c->vm_kind[0] ? c->vm_kind : "custom";
-    unsigned kbit = !strcmp(kind, "compute") ? VK_COMPUTE : !strcmp(kind, "winmaint") ? VK_WINMAINT : VK_CUSTOM;
-    struct conf_change changes[NVM_KEYS];
-    char now[NVM_KEYS][32], was[32];
-    size_t n = 0;
-    for (int k = 0; k < NVM_KEYS; k++) {
-        if (!(vm_keys[k].kinds & kbit)) continue;
-        const char *v = vm_key_value(c, &vm_keys[k], now[k], sizeof now[k]);
-        const char *o = vm_key_value(orig, &vm_keys[k], was, sizeof was);
-        if ((v == NULL) == (o == NULL) && (!v || strcmp(v, o) == 0)) continue;
-        changes[n++] = (struct conf_change){ vm_keys[k].name, v };
-    }
-    if (n && conf_update(path, changes, n) != 0) {
-        snprintf(why, wsize, "%.80s: %.70s", path, strerror(errno));
-        return -1;
-    }
-    return 0;
 }
 
 static int vm_find_str(const char *s, const char *const *vals, int n)
@@ -494,7 +454,29 @@ static int vm_form_submit(void *arg)
         } else if (stor_mode == 1) g->vm_disk[0] = '\0';
         else g->vm_base[0] = '\0';
     }
-    if (vm_write_conf(g, &c->orig, why, sizeof why) < 0) {
+    if (!base_valid_app_name(g->name, 0)) base_copy_z(why, sizeof why, _("invalid VM name"));
+    else {
+        char path[512];
+        snprintf(path, sizeof path, "%.320s/%.63s.conf", VM_CONF_DIR, g->name);
+        if (mkdir(VM_CONF_DIR, 0755) != 0 && errno != EEXIST)
+            snprintf(why, sizeof why, "%.60s: %.80s", VM_CONF_DIR, strerror(errno));
+        else {
+            const char *kind = g->vm_kind[0] ? g->vm_kind : "custom";
+            unsigned kbit = !strcmp(kind, "compute") ? VK_COMPUTE : !strcmp(kind, "winmaint") ? VK_WINMAINT : VK_CUSTOM;
+            struct conf_change changes[NVM_KEYS];
+            char now[NVM_KEYS][32], was[32];
+            size_t n = 0;
+            for (int k = 0; k < NVM_KEYS; k++) {
+                if (!(vm_keys[k].kinds & kbit)) continue;
+                const char *v = vm_key_value(g, &vm_keys[k], now[k], sizeof now[k]);
+                const char *o = vm_key_value(&c->orig, &vm_keys[k], was, sizeof was);
+                if ((v == NULL) == (o == NULL) && (!v || strcmp(v, o) == 0)) continue;
+                changes[n++] = (struct conf_change){ vm_keys[k].name, v };
+            }
+            if (n && conf_update(path, changes, n) != 0) snprintf(why, sizeof why, "%.80s: %.70s", path, strerror(errno));
+        }
+    }
+    if (why[0]) {
         noticef(c->is_winmaint ? _("Save winmaint.conf failed: %.120s") :
                 c->is_custom ? _("Save VM config failed: %.120s") : _("Save failed: %.120s"), why);
         return 0;

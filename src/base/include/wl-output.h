@@ -57,7 +57,7 @@ struct wl_head {
     struct zwlr_output_head_v1 *head;
     struct wl_heads *owner;
     char name[64];
-    int enabled, x, y;
+    int enabled, x, y, transform;
     double scale;
     struct wl_head_mode *modes, *current;
     struct wl_head *next;

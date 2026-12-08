@@ -223,6 +223,9 @@ if ! err=$(in_ns true 2>&1); then
 fi
 ip -n "$ns" link set lo up
 ip -n "$ns" link add dummy0 type dummy
+# Suppress kernel-autonomous IPv6 Router Solicitations on the synthetic test interface
+# so postrouting out-all counts only packets originated by tested processes.
+in_ns sysctl -q net.ipv6.conf.dummy0.accept_ra=0 net.ipv6.conf.dummy0.router_solicitations=0
 ip -n "$ns" addr add 10.99.0.2/24 dev dummy0
 ip -n "$ns" addr add 2001:db8::2/64 dev dummy0 nodad
 ip -n "$ns" link set dummy0 up

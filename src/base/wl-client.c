@@ -305,19 +305,13 @@ int wl_shm_pool_acquire(struct wl_shm *shm, struct wl_shm_buf pair[2], int w, in
     return shm_pool_acquire(shm, pair, 2, w, h, format, label, out);
 }
 
-static void commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
-                          int lw, int lh, const int damage[4])
-{
-    wl_surface_attach(surf, buf, 0, 0);
-    if (viewport) wp_viewport_set_destination(viewport, lw, lh);
-    wl_surface_damage_buffer(surf, damage[0], damage[1], damage[2], damage[3]);
-    wl_surface_commit(surf);
-}
-
 void wl_surface_commit_buffer(struct wl_surface *surf, struct wp_viewport *viewport, struct wl_buffer *buf,
                               int lw, int lh, int bw, int bh)
 {
-    commit_buffer(surf, viewport, buf, lw, lh, (int[]){ 0, 0, bw, bh });
+    wl_surface_attach(surf, buf, 0, 0);
+    if (viewport) wp_viewport_set_destination(viewport, lw, lh);
+    wl_surface_damage_buffer(surf, 0, 0, bw, bh);
+    wl_surface_commit(surf);
 }
 
 static void shm_frame_done(void *data, struct wl_callback *cb, uint32_t time)
@@ -380,9 +374,11 @@ void wl_shm_frame_end(struct wl_shm_frame *frame, const int damage[4])
     } else {
         munmap(frame->px, frame->size);
     }
-    int full[] = { 0, 0, frame->w, frame->h };
-    commit_buffer(frame->surface, frame->viewport, frame->buffer, frame->logical_w, frame->logical_h,
-                  damage ? damage : full);
+    wl_surface_attach(frame->surface, frame->buffer, 0, 0);
+    if (frame->viewport) wp_viewport_set_destination(frame->viewport, frame->logical_w, frame->logical_h);
+    if (damage) wl_surface_damage_buffer(frame->surface, damage[0], damage[1], damage[2], damage[3]);
+    else wl_surface_damage_buffer(frame->surface, 0, 0, frame->w, frame->h);
+    wl_surface_commit(frame->surface);
     *frame = (struct wl_shm_frame){0};
 }
 
@@ -473,8 +469,9 @@ int wl_poll_finish(struct wl_display *display, short revents, int poll_result)
     return poll_result < 0 ? -1 : 0;
 }
 
-static void wl_seat_apply_caps(struct wl_seat_devices *dev, struct wl_seat *seat, uint32_t caps)
+static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
 {
+    struct wl_seat_devices *dev = data;
     if (!dev) return;
     if (seat && dev->pointer_listener && (caps & WL_SEAT_CAPABILITY_POINTER) && !dev->pointer) {
         dev->pointer = wl_seat_get_pointer(seat);
@@ -510,12 +507,7 @@ static void wl_seat_apply_caps(struct wl_seat_devices *dev, struct wl_seat *seat
 
 void wl_seat_devices_clear(struct wl_seat_devices *dev)
 {
-    wl_seat_apply_caps(dev, NULL, 0);
-}
-
-static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
-{
-    wl_seat_apply_caps(data, seat, caps);
+    seat_capabilities(dev, NULL, 0);
 }
 
 static void seat_name(void *data, struct wl_seat *seat, const char *name)

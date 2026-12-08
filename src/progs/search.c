@@ -246,11 +246,6 @@ static const struct ui_command search_commands[] = {
 
 /* --- UTF-8 / string helpers --- */
 
-static int str_prefix_ci(const char *hay, const char *needle)
-{
-    return !needle || !needle[0] || (hay && str_find_ci(hay, needle) == hay);
-}
-
 static void trim_query_copy(const char *src, char *dst, size_t dst_size)
 {
     if (!dst || !dst_size) return;
@@ -500,44 +495,6 @@ static int add_container(const char *name, const char *path, void *arg)
     return 0;
 }
 
-static void load_app_catalog(struct search_state *st, const char *containers_dir)
-{
-    st->napp_entries = 0;
-
-    /* 1. Built-in host programs (always available for instant matching). */
-    for (size_t i = 0; i < sizeof builtin_programs / sizeof builtin_programs[0]; i++) {
-        struct app_entry e;
-        memset(&e, 0, sizeof e);
-        e.kind = APP_BUILTIN;
-        snprintf(e.id, sizeof e.id, "%s", builtin_programs[i].id);
-        snprintf(e.label, sizeof e.label, "%s", _(builtin_programs[i].label));
-        snprintf(e.keywords, sizeof e.keywords, "%s", builtin_programs[i].keywords);
-        e.has_window = builtin_programs[i].has_window;
-        add_app_entry(st, &e);
-    }
-
-    /* Overlay any custom program_* entries from rc.conf. */
-    rc_read(on_rc_program, st);
-
-    /* 2. Installed containers from /etc/locachy/containers (NAME.conf), or test override. */
-    const char *cdir = containers_dir;
-    if (!cdir || !cdir[0]) {
-        cdir = getenv("LOCACHY_CONTAINERS_CONF");
-        if (!cdir || !cdir[0]) cdir = SEARCH_CONTAINERS_DIR;
-    }
-    if (base_presets_each(cdir, add_container, st) < 0) say("%s: cannot list presets: %s", cdir, strerror(errno));
-}
-
-/* Score how well an app matches query (> 0 if match, 0 if no match). */
-static int score_app_match(const struct app_entry *a, const char *query)
-{
-    if (!query || !query[0]) return 10; /* empty query lists all apps */
-    if (!strcasecmp(a->id, query) || !strcasecmp(a->label, query)) return 1000;
-    if (str_prefix_ci(a->id, query) || str_prefix_ci(a->label, query)) return 600;
-    if (str_find_ci(a->id, query) || str_find_ci(a->label, query)) return 300;
-    return str_find_ci(a->keywords, query) ? 120 : 0;
-}
-
 static int cmp_app_results(const void *a, const void *b)
 {
     const struct search_result *ra = a, *rb = b;
@@ -605,7 +562,11 @@ static void rebuild_view(struct search_state *st)
         size_t nmatch = 0;
         for (size_t i = 0; i < st->napp_entries; i++) {
             const struct app_entry *a = &st->apps[i];
-            int sc = score_app_match(a, norm);
+            int sc = !norm[0] ? 10
+                   : (!strcasecmp(a->id, norm) || !strcasecmp(a->label, norm)) ? 1000
+                   : (str_find_ci(a->id, norm) == a->id || str_find_ci(a->label, norm) == a->label) ? 600
+                   : (str_find_ci(a->id, norm) || str_find_ci(a->label, norm)) ? 300
+                   : str_find_ci(a->keywords, norm) ? 120 : 0;
             if (sc <= 0) continue;
             struct search_result r;
             memset(&r, 0, sizeof r);
@@ -684,16 +645,6 @@ static void sock_flush_out(struct search_state *st)
     if (st->out_off >= st->out_len) st->out_off = st->out_len = 0;
 }
 
-static void sock_send_query(struct search_state *st, const char *req, size_t rlen)
-{
-    memcpy(st->outbuf, req, rlen);
-    st->out_off = 0;
-    st->out_len = rlen;
-    st->query_inflight = 1;
-    st->inflight_gen = st->generation;
-    sock_flush_out(st);
-}
-
 /* Cancel any stale in-flight request (by reconnecting cleanly so old streamed
  * lines cannot be mistaken for the new generation) and dispatch the new query. */
 static void dispatch_daemon_query(struct search_state *st)
@@ -706,11 +657,18 @@ static void dispatch_daemon_query(struct search_state *st)
     rebuild_view(st);
     if (!norm[0] || st->tab == TAB_APPS) return;
     int rlen = search_format_query(st->tab, norm, req, sizeof req);
-    if (rlen <= 0 || sock_connect_nb(st) != 0) { st->dirty = 1; return; }
-    sock_send_query(st, req, (size_t)rlen);
+    if (rlen <= 0) { st->dirty = 1; return; }
     /* Reconnect once if a kept-alive connection went stale (EPIPE/ECONNRESET on send). */
-    if (st->sock_fd < 0 && st->daemon_down && sock_connect_nb(st) == 0)
-        sock_send_query(st, req, (size_t)rlen);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (sock_connect_nb(st) != 0) { st->dirty = 1; return; }
+        memcpy(st->outbuf, req, (size_t)rlen);
+        st->out_off = 0;
+        st->out_len = (size_t)rlen;
+        st->query_inflight = 1;
+        st->inflight_gen = st->generation;
+        sock_flush_out(st);
+        if (st->sock_fd >= 0 || !st->daemon_down) break;
+    }
 }
 
 static void schedule_query(struct search_state *st, int immediate)
@@ -810,124 +768,7 @@ static void set_status(struct search_state *st, int is_error, const char *fmt, .
     st->dirty = 1;
 }
 
-static int run_helper_sync(const char *bin, char *const argv[])
-{
-    return base_child_run(&(struct base_child_spec){ .path = bin, .argv = argv,
-                                                      .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL });
-}
-
-static int launch_app(struct search_state *st, const struct app_entry *app)
-{
-    int in_wl = wl_backend_requested() > 0;
-    if (app->kind == APP_CONTAINER) {
-        if (in_wl) {
-            char *argv[] = { "locachy-seat", "--open", (char *)app->id, NULL };
-            if (run_helper_sync(SEARCH_SEAT_BIN, argv) == 0) return 0;
-        } else {
-            char why[256] = "";
-            if (base_app_action("open", app->id, why, sizeof why) == 0) return 0;
-        }
-        set_status(st, 1, _("Cannot open container %s."), app->id);
-        return -1;
-    }
-
-    /* Built-in / configured host program. */
-    if (in_wl && app->has_window) {
-        char *argv[] = { "locachy-seat", "--window", (char *)app->id, NULL };
-        if (run_helper_sync(SEARCH_SEAT_BIN, argv) == 0) return 0;
-        set_status(st, 1, _("Cannot open %s window."), app->label);
-        return -1;
-    }
-
-    /* Direct host framebuffer: ask home via open_in_home("program:NAME", "")
-     * (or open_in_home(NULL, home_dir) for built-in files). */
-    if (strcmp(app->id, "files") == 0) {
-        if (st->home_dir[0] && open_in_home(NULL, st->home_dir) == 0) {
-            return 0;
-        }
-        if (access(SEARCH_FILES_BIN, X_OK) == 0) {
-            char *argv[] = { SEARCH_FILES_BIN, st->home_dir[0] ? st->home_dir : NULL, NULL };
-            if (base_call(argv) >= 0) return 0;
-        }
-    } else {
-        char with[OPEN_NAME + 16];
-        snprintf(with, sizeof with, OPEN_PROGRAM "%s", app->id);
-        if (open_in_home(with, "") == 0) {
-            return 0;
-        }
-    }
-    set_status(st, 1, _("Cannot launch %s."), app->label);
-    return -1;
-}
-
-static int open_folder(struct search_state *st, const char *dir, const char *label, int fallback_files)
-{
-    if (wl_backend_requested() > 0) {
-        char *argv[] = { "locachy-seat", "--window", "files", (char *)dir, NULL };
-        if (run_helper_sync(SEARCH_SEAT_BIN, argv) == 0) return 0;
-    } else if (open_in_home(NULL, dir) == 0) {
-        return 0;
-    } else if (fallback_files && access(SEARCH_FILES_BIN, X_OK) == 0) {
-        char *argv[] = { SEARCH_FILES_BIN, (char *)dir, NULL };
-        if (base_call(argv) >= 0) return 0;
-    }
-    set_status(st, 1, _("Cannot open folder %s."), label);
-    return -1;
-}
-
-static int open_result(struct search_state *st, const struct search_result *res, int parent_only)
-{
-    if (!res) return -1;
-    if (res->source == RES_APP) {
-        if (parent_only) {
-            set_status(st, 0, _("Applications do not have a parent folder."));
-            return -1;
-        }
-        return res->app_idx >= 0 && (size_t)res->app_idx < st->napp_entries
-               ? launch_app(st, &st->apps[res->app_idx]) : -1;
-    }
-    if (parent_only) {
-        char dir[SEARCH_PATH_MAX];
-        if (!res->path[0] || res->path[0] != '/' || base_path_parent(res->path, dir, sizeof dir) != 0) return -1;
-        return open_folder(st, dir, dir, 1);
-    }
-    struct stat sb;
-    if (res->kind == SEARCH_KIND_DIR || (stat(res->path, &sb) == 0 && S_ISDIR(sb.st_mode)))
-        return open_folder(st, res->path, res->name, 0);
-    if (open_in_home(NULL, res->path) == 0) return 0;
-    set_status(st, 1, _("Cannot open %s."), res->name);
-    return -1;
-}
-
 /* --- Drawing --- */
-
-static const char *result_badge(const struct search_result *r)
-{
-    if (r->source == RES_APP) return _("[App]");
-    if (r->layer == 2 && r->kind != SEARCH_KIND_DOC && r->kind != SEARCH_KIND_TEXT) return _("[Match]");
-    size_t idx = (unsigned)r->kind < sizeof search_kinds / sizeof search_kinds[0] ? (size_t)r->kind : SEARCH_KIND_FILE;
-    return _(search_kinds[idx].badge);
-}
-
-static uint32_t badge_color(const struct search_result *r, int selected)
-{
-    if (selected) return ON_ACCENT;
-    if (r->source == RES_APP) return SUCCESS;
-    return (r->layer == 2 || r->kind == SEARCH_KIND_DOC) ? ACCENT_TEXT : DIM;
-}
-
-static void format_int_commas(int64_t v, char *out, size_t size)
-{
-    char raw[32];
-    snprintf(raw, sizeof raw, "%lld", (long long)(v < 0 ? 0 : v));
-    size_t len = strlen(raw);
-    size_t w = 0;
-    for (size_t i = 0; i < len && w + 2 < size; i++) {
-        if (i > 0 && (len - i) % 3 == 0) out[w++] = ',';
-        out[w++] = raw[i];
-    }
-    out[w] = '\0';
-}
 
 /* Rows per result item: 2 when item carries a content snippet, 1 otherwise. */
 static int item_height(int i, void *arg)
@@ -935,39 +776,6 @@ static int item_height(int i, void *arg)
     const struct search_state *st = arg;
     const struct search_result *r = &st->view[i];
     return (r->source == RES_CONTENT && r->snippet[0]) ? 2 : 1;
-}
-
-static void compute_card(int cols, int rows, int ime_rows, int wayland,
-                         int *cx, int *cy, int *cw, int *ch)
-{
-    int avail_top = 1;
-    int avail_bottom = rows - ime_rows;
-    if (avail_bottom < avail_top + 6) avail_bottom = rows;
-    int avail_h = avail_bottom - avail_top;
-
-    if (!wayland && cols >= 56 && avail_h >= 14) {
-        int w = cols - 6 < 86 ? cols - 6 : 86;
-        int h = avail_h - 4 < 24 ? avail_h - 4 : 24;
-        int y = avail_top + (avail_h - h) / 3;
-        *cx = (cols - w) / 2;
-        *cy = y < avail_top + 1 ? avail_top + 1 : y;
-        *cw = w;
-        *ch = h;
-    } else {
-        *cx = 0;
-        *cy = avail_top;
-        *cw = cols;
-        *ch = avail_h;
-    }
-}
-
-static void draw_hline(int x, int y, int w, const char *left, const char *mid, const char *right,
-                       uint32_t fg, uint32_t bg)
-{
-    if (w < 2) return;
-    screen_text(x, y, left, fg, bg);
-    for (int c = 1; c < w - 1; c++) screen_text(x + c, y, mid, fg, bg);
-    screen_text(x + w - 1, y, right, fg, bg);
 }
 
 static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
@@ -981,8 +789,18 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     char ime_r1[512] = "", ime_r2[512] = "";
     if (!wayland && ime_get_overlay(ime_r1, ime_r2, sizeof ime_r1)) ime_rows = ime_r2[0] ? 2 : 1;
 
-    int cx, cy, cw, ch;
-    compute_card(cols, rows, ime_rows, wayland, &cx, &cy, &cw, &ch);
+    int avail_top = 1;
+    int avail_bottom = rows - ime_rows;
+    if (avail_bottom < avail_top + 6) avail_bottom = rows;
+    int avail_h = avail_bottom - avail_top;
+    int cx = 0, cy = avail_top, cw = cols, ch = avail_h;
+    if (!wayland && cols >= 56 && avail_h >= 14) {
+        cw = cols - 6 < 86 ? cols - 6 : 86;
+        ch = avail_h - 4 < 24 ? avail_h - 4 : 24;
+        int y = avail_top + (avail_h - ch) / 3;
+        cx = (cols - cw) / 2;
+        cy = y < avail_top + 1 ? avail_top + 1 : y;
+    }
     st->card_x = cx;
     st->card_y = cy;
     st->card_w = cw;
@@ -1006,17 +824,20 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
     /* Fill card interior and draw crisp floating box border. */
     screen_fill(cx, cy, cw, ch, BG);
     if (framed) {
-        draw_hline(cx, cy, cw, "┌", "─", "┐", BORDER, SURFACE);
-        const char *title = _(" Search ");
-        int tw = ui_cells(title);
-        if (tw + 4 < cw) {
-            screen_text(cx + 2, cy, title, ACCENT_TEXT, SURFACE);
+        screen_text(cx, cy, "┌", BORDER, SURFACE);
+        screen_text(cx, cy + ch - 1, "└", BORDER, BG);
+        for (int c = 1; c < cw - 1; c++) {
+            screen_text(cx + c, cy, "─", BORDER, SURFACE);
+            screen_text(cx + c, cy + ch - 1, "─", BORDER, BG);
         }
+        screen_text(cx + cw - 1, cy, "┐", BORDER, SURFACE);
+        screen_text(cx + cw - 1, cy + ch - 1, "┘", BORDER, BG);
+        const char *title = _(" Search ");
+        if (ui_cells(title) + 4 < cw) screen_text(cx + 2, cy, title, ACCENT_TEXT, SURFACE);
         for (int row = cy + 1; row < cy + ch - 1; row++) {
             screen_text(cx, row, "│", BORDER, BG);
             screen_text(cx + cw - 1, row, "│", BORDER, BG);
         }
-        draw_hline(cx, cy + ch - 1, cw, "└", "─", "┘", BORDER, BG);
     }
 
     /* Search input row at top of floating card. */
@@ -1101,13 +922,14 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
         ui_fit(warn, sizeof warn,
                _("Search index unavailable — showing programs only"), iw - 2, 0);
         screen_text(ix + 1, sep_row, warn, ERROR, BG);
-    } else if (framed) {
-        draw_hline(cx, sep_row, cw, "├", "─", "┤", BORDER, BG);
     } else {
-        screen_fill(ix, sep_row, iw, 1, BG);
-        for (int c = 1; c < iw - 1; c++) {
-            screen_text(ix + c, sep_row, "─", BORDER, BG);
+        if (!framed) screen_fill(ix, sep_row, iw, 1, BG);
+        else {
+            screen_text(cx, sep_row, "├", BORDER, BG);
+            screen_text(cx + cw - 1, sep_row, "┤", BORDER, BG);
         }
+        for (int c = 1; c < (framed ? cw : iw) - 1; c++)
+            screen_text((framed ? cx : ix) + c, sep_row, "─", BORDER, BG);
     }
 
     /* Results list inside the floating card. */
@@ -1143,9 +965,16 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
             screen_fill(ix, r, iw, draw_h, rbg);
             ui_hit(ix, r, iw, draw_h, HIT_ROW_BASE + i);
 
+            size_t kidx = (unsigned)it->kind < sizeof search_kinds / sizeof search_kinds[0]
+                        ? (size_t)it->kind : SEARCH_KIND_FILE;
+            const char *badge = it->source == RES_APP ? _("[App]")
+                              : (it->layer == 2 && it->kind != SEARCH_KIND_DOC && it->kind != SEARCH_KIND_TEXT)
+                                ? _("[Match]") : _(search_kinds[kidx].badge);
+            uint32_t bcol = is_sel ? ON_ACCENT : it->source == RES_APP ? SUCCESS
+                          : (it->layer == 2 || it->kind == SEARCH_KIND_DOC) ? ACCENT_TEXT : DIM;
             char badge_pad[24];
-            ui_pad(badge_pad, sizeof badge_pad, result_badge(it), 8);
-            screen_text(ix + 1, r, badge_pad, badge_color(it, is_sel), rbg);
+            ui_pad(badge_pad, sizeof badge_pad, badge, 8);
+            screen_text(ix + 1, r, badge_pad, bcol, rbg);
 
             int name_col = ix + 10, avail = (ix + iw) - name_col - 1;
             if (avail > 0) {
@@ -1192,18 +1021,27 @@ static void draw_search(struct ui_app *app, int cols, int rows, void *arg)
         base_copy_z(status_line, sizeof status_line, st->msg);
         status_fg = st->msg_error ? ERROR : ACCENT_TEXT;
     } else if (st->stats.known) {
-        char fnum[32], dnum[32];
-        format_int_commas(st->stats.files, fnum, sizeof fnum);
-        format_int_commas(st->stats.docs, dnum, sizeof dnum);
+        char nums[2][32];
+        int64_t vals[2] = { st->stats.files, st->stats.docs };
+        for (int k = 0; k < 2; k++) {
+            char raw[32];
+            snprintf(raw, sizeof raw, "%lld", (long long)(vals[k] < 0 ? 0 : vals[k]));
+            size_t rlen = strlen(raw), w = 0;
+            for (size_t i = 0; i < rlen && w + 2 < sizeof nums[k]; i++) {
+                if (i > 0 && (rlen - i) % 3 == 0) nums[k][w++] = ',';
+                nums[k][w++] = raw[i];
+            }
+            nums[k][w] = '\0';
+        }
         if (st->stats.docs_off)
             snprintf(status_line, sizeof status_line,
                      st->stats.indexing ? _("%s files · document content off · indexing...")
-                                        : _("%s files · document content off"), fnum);
+                                        : _("%s files · document content off"), nums[0]);
         else
             snprintf(status_line, sizeof status_line,
                      st->stats.docs_paused ? _("%s files · %s docs · document scan paused on low battery") :
                      st->stats.indexing    ? _("%s files · %s docs · indexing...")
-                                           : _("%s files · %s docs indexed"), fnum, dnum);
+                                           : _("%s files · %s docs indexed"), nums[0], nums[1]);
     } else {
         snprintf(status_line, sizeof status_line,
                  st->daemon_down ? P_("%zu program available", "%zu programs available", st->napp_entries)
@@ -1261,13 +1099,85 @@ static void search_do(struct search_state *st, enum search_action act, int arg)
         st->dirty = 1;
         return;
     case SA_OPEN_SEL:
-    case SA_OPEN_PARENT:
-        if (st->view_count > 0 && st->sel >= 0 && (size_t)st->sel < st->view_count &&
-            open_result(st, &st->view[st->sel], act == SA_OPEN_PARENT) == 0) {
+    case SA_OPEN_PARENT: {
+        if (st->view_count == 0 || st->sel < 0 || (size_t)st->sel >= st->view_count) return;
+        const struct search_result *res = &st->view[st->sel];
+        int parent_only = (act == SA_OPEN_PARENT), in_wl = wl_backend_requested() > 0, ok = 0;
+        if (res->source == RES_APP) {
+            if (parent_only) {
+                set_status(st, 0, _("Applications do not have a parent folder."));
+                return;
+            }
+            if (res->app_idx < 0 || (size_t)res->app_idx >= st->napp_entries) return;
+            const struct app_entry *app = &st->apps[res->app_idx];
+            if (app->kind == APP_CONTAINER) {
+                if (in_wl) {
+                    char *argv[] = { "locachy-seat", "--open", (char *)app->id, NULL };
+                    ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
+                            .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
+                } else {
+                    char why[256] = "";
+                    ok = base_app_action("open", app->id, why, sizeof why) == 0;
+                }
+                if (!ok) set_status(st, 1, _("Cannot open container %s."), app->id);
+            } else if (in_wl && app->has_window) {
+                char *argv[] = { "locachy-seat", "--window", (char *)app->id, NULL };
+                ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
+                        .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
+                if (!ok) set_status(st, 1, _("Cannot open %s window."), app->label);
+            } else {
+                if (strcmp(app->id, "files") == 0) {
+                    ok = (st->home_dir[0] && open_in_home(NULL, st->home_dir) == 0);
+                    if (!ok && access(SEARCH_FILES_BIN, X_OK) == 0) {
+                        char *argv[] = { SEARCH_FILES_BIN, st->home_dir[0] ? st->home_dir : NULL, NULL };
+                        ok = base_call(argv) >= 0;
+                    }
+                } else {
+                    char with[OPEN_NAME + 16];
+                    snprintf(with, sizeof with, OPEN_PROGRAM "%s", app->id);
+                    ok = open_in_home(with, "") == 0;
+                }
+                if (!ok) set_status(st, 1, _("Cannot launch %s."), app->label);
+            }
+        } else {
+            char parent_dir[SEARCH_PATH_MAX];
+            const char *dir = NULL, *dir_label = NULL;
+            int fallback_files = 0;
+            if (parent_only) {
+                if (!res->path[0] || res->path[0] != '/' ||
+                    base_path_parent(res->path, parent_dir, sizeof parent_dir) != 0) return;
+                dir = dir_label = parent_dir;
+                fallback_files = 1;
+            } else {
+                struct stat sb;
+                if (res->kind == SEARCH_KIND_DIR || (stat(res->path, &sb) == 0 && S_ISDIR(sb.st_mode))) {
+                    dir = res->path;
+                    dir_label = res->name;
+                }
+            }
+            if (dir) {
+                if (in_wl) {
+                    char *argv[] = { "locachy-seat", "--window", "files", (char *)dir, NULL };
+                    ok = base_child_run(&(struct base_child_spec){ .path = SEARCH_SEAT_BIN, .argv = argv,
+                            .flags = BASE_CHILD_SESSION | BASE_CHILD_DEFAULT_NULL }) == 0;
+                } else if (open_in_home(NULL, dir) == 0) {
+                    ok = 1;
+                } else if (fallback_files && access(SEARCH_FILES_BIN, X_OK) == 0) {
+                    char *argv[] = { SEARCH_FILES_BIN, (char *)dir, NULL };
+                    ok = base_call(argv) >= 0;
+                }
+                if (!ok) set_status(st, 1, _("Cannot open folder %s."), dir_label);
+            } else {
+                ok = open_in_home(NULL, res->path) == 0;
+                if (!ok) set_status(st, 1, _("Cannot open %s."), res->name);
+            }
+        }
+        if (ok) {
             st->launched = 1;
             st->quit = 1;
         }
         return;
+    }
     case SA_DISMISS:
         st->quit = 1;
         return;
@@ -1412,7 +1322,25 @@ static void search_state_init(struct search_state *st, const char *containers_di
     struct passwd *pw = getpwuid(geteuid() == 0 ? (uid_t)1000 : geteuid());
     const char *home = pw && pw->pw_dir && pw->pw_dir[0] == '/' ? pw->pw_dir : getenv("HOME");
     if (home && home[0] == '/') base_copy_z(st->home_dir, sizeof st->home_dir, home);
-    load_app_catalog(st, containers_dir);
+
+    /* Load local catalog: built-in host programs, rc.conf program_*, and containers. */
+    for (size_t i = 0; i < sizeof builtin_programs / sizeof builtin_programs[0]; i++) {
+        struct app_entry e;
+        memset(&e, 0, sizeof e);
+        e.kind = APP_BUILTIN;
+        snprintf(e.id, sizeof e.id, "%s", builtin_programs[i].id);
+        snprintf(e.label, sizeof e.label, "%s", _(builtin_programs[i].label));
+        snprintf(e.keywords, sizeof e.keywords, "%s", builtin_programs[i].keywords);
+        e.has_window = builtin_programs[i].has_window;
+        add_app_entry(st, &e);
+    }
+    rc_read(on_rc_program, st);
+    const char *cdir = containers_dir;
+    if (!cdir || !cdir[0]) {
+        cdir = getenv("LOCACHY_CONTAINERS_CONF");
+        if (!cdir || !cdir[0]) cdir = SEARCH_CONTAINERS_DIR;
+    }
+    if (base_presets_each(cdir, add_container, st) < 0) say("%s: cannot list presets: %s", cdir, strerror(errno));
     rebuild_view(st);
 }
 

@@ -89,28 +89,15 @@ def output(command):
     return result.stdout.strip()
 
 
-def supported_levels():
-    loader = output(["/usr/lib/ld-linux-x86-64.so.2", "--help"])
-    supported = {"x86-64"}
-    supported.update(re.findall(r"(x86-64-v[234]) \(supported", loader))
-    return supported
-
-
 def cpu_level(requested):
-    supported = supported_levels()
+    loader = output(["/usr/lib/ld-linux-x86-64.so.2", "--help"])
+    supported = {"x86-64", *re.findall(r"(x86-64-v[234]) \(supported", loader)}
     if requested == "auto":
         return next(level for level in ("x86-64-v4", "x86-64-v3", "x86-64-v2", "x86-64") if level in supported)
     level = "x86-64" if requested == "x86-64-v1" else requested
     if level not in supported:
         raise ValueError("This machine cannot execute " + level)
     return level
-
-
-def cpu_macros(march):
-    """gcc's feature macros for -march=MARCH (__AVX2__, __AES__...), as
-    make-root.sh compares them."""
-    out = output(["gcc", "-march=" + march, "-dM", "-E", "-x", "c", "/dev/null"])
-    return set(re.findall(r"^#define (__[A-Z0-9_]+__) 1$", out, re.M))
 
 
 def cpu_model(level):
@@ -123,7 +110,9 @@ def cpu_model(level):
         m = re.search(r"^\s*-march=\s+(\S+)\s*$", out, re.M)
         if not m or not valid_cpu(m.group(1)):
             return level
-        return m.group(1) if cpu_macros(m.group(1)) <= cpu_macros("native") else "native"
+        macros = lambda march: set(re.findall(
+            r"^#define (__[A-Z0-9_]+__) 1$", output(["gcc", "-march=" + march, "-dM", "-E", "-x", "c", "/dev/null"]), re.M))
+        return m.group(1) if macros(m.group(1)) <= macros("native") else "native"
     except (OSError, subprocess.SubprocessError):
         return level
 
@@ -235,7 +224,16 @@ def installation_lock(private=False):
     # unlink the lock file: another open of its path must see the same inode.
     directory = RESUME_RECORD.parent
     if private:
-        fd = private_lock_fd()
+        # The private worker inherits the parent's locked open file description;
+        # it must not open a second one and compete with its own parent.
+        try:
+            fd = int(os.environ.pop("LOCACHY_INSTALL_LOCK_FD", ""))
+            if fd < 3 or not os.path.samestat(os.fstat(fd), (directory / "operation.lock").lstat()):
+                raise ValueError
+            lsys.flock_wait(fd, deadline=time.monotonic())
+            os.set_inheritable(fd, False)
+        except (OSError, ValueError):
+            raise ValueError("The private installer requires the live installer's operation lock") from None
     else:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if directory.is_symlink():
@@ -249,20 +247,6 @@ def installation_lock(private=False):
         yield fd
     finally:
         os.close(fd)
-
-
-def private_lock_fd():
-    # The private worker inherits the parent's locked open file description;
-    # it must not open a second one and compete with its own parent.
-    try:
-        fd = int(os.environ.pop("LOCACHY_INSTALL_LOCK_FD", ""))
-        if fd < 3 or not os.path.samestat(os.fstat(fd), (RESUME_RECORD.parent / "operation.lock").lstat()):
-            raise ValueError
-        lsys.flock_wait(fd, deadline=time.monotonic())
-        os.set_inheritable(fd, False)
-        return fd
-    except (OSError, ValueError):
-        raise ValueError("The private installer requires the live installer's operation lock") from None
 
 
 def read_resume_record():
@@ -377,35 +361,26 @@ def write_resume_record(install_id, root, argv, args, phase="target", mounts=Non
     return record
 
 
-def legacy_resume_catalog(record):
-    """Reopen a valid pre-snapshot record without accepting a newer catalog."""
-    expected = str(record.get("apps_commit") or "")
-    candidates = []
-    root = record.get("root")
-    if root and record.get("phase") != "preflight":
-        candidates.append(Path(root) / APPS_CATALOG)
-    candidates.append(RESUME_APPS)
-    for path in candidates:
-        try:
-            if catalog_digest(path) is None:
-                continue
-            meta = APPS.read_meta(str(path))
-            if expected and meta.get("commit", "") != expected:
-                continue
-            return path
-        except (OSError, ValueError):
-            continue
-    if expected:
-        raise ValueError("The older installation record's app catalog is missing or changed; refusing a newer one")
-    return None
-
-
 def resume_catalog(record):
     """Open the exact snapshot, or a validated pre-snapshot selection."""
     if "apps_catalog_digest" not in record and "apps_catalog_path" not in record:
-        return legacy_resume_catalog(record)
-    fingerprint = record.get("apps_catalog_digest")
-    path = record.get("apps_catalog_path")
+        # Reopen a valid pre-snapshot record without accepting a newer catalog.
+        expected = str(record.get("apps_commit") or "")
+        root = record.get("root")
+        candidates = ([Path(root) / APPS_CATALOG] if root and record.get("phase") != "preflight" else []) + [RESUME_APPS]
+        for path in candidates:
+            try:
+                if catalog_digest(path) is None:
+                    continue
+                if expected and APPS.read_meta(str(path)).get("commit", "") != expected:
+                    continue
+                return path
+            except (OSError, ValueError):
+                continue
+        if expected:
+            raise ValueError("The older installation record's app catalog is missing or changed; refusing a newer one")
+        return None
+    fingerprint, path = record.get("apps_catalog_digest"), record.get("apps_catalog_path")
     if fingerprint is None:
         if path is not None:
             raise ValueError("The installation's app catalog pin is damaged")
@@ -450,17 +425,6 @@ def resumed_target(record):
     except (OSError, UnicodeError):
         raise ValueError(f"{root} is not that installation's target (not mounted, or another's)")
     return root
-
-
-def untrusted_keys(root):
-    """(name, fingerprint) of each source signing key the target's build
-    stopped for, for a person to check and trust."""
-    try:
-        lines = (Path(root) / UNTRUSTED_KEYS).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    return [tuple(parts) for parts in (line.split() for line in lines)
-            if len(parts) == 2 and re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", parts[1])]
 
 
 partition_child = lsys.partition_path
@@ -560,17 +524,17 @@ def detect_source_git(source_dir=None, origin_file=SOURCE_ORIGIN):
     checkout, else from the origin the installer image recorded."""
     src = Path(source_dir or SOURCE)
     remote = branch = commit = ""
-
-    def git(*args):
+    vals = []
+    for args in (("rev-parse", "HEAD"), ("remote", "get-url", "origin"), ("symbolic-ref", "--short", "HEAD")):
         try:
-            return lsys.capture_command(["git", "-C", src, *args], text=True,
-                                        deadline=time.monotonic() + 5).stdout.strip()
+            vals.append(lsys.capture_command(["git", "-C", src, *args], text=True,
+                                             deadline=time.monotonic() + 5).stdout.strip())
         except (OSError, subprocess.SubprocessError):
-            return ""
-    commit = git("rev-parse", "HEAD")
-    if commit:
-        remote = git("remote", "get-url", "origin")
-        branch = git("symbolic-ref", "--short", "HEAD")
+            vals.append("")
+        if len(vals) == 1 and not vals[0]:
+            break
+    if vals and vals[0]:
+        commit, remote, branch = vals
     else:
         try:
             origin = json.loads(Path(origin_file).read_text(encoding="utf-8"))
@@ -699,36 +663,6 @@ def live_nm_connections():
 NM_DEVICE_TYPES = {"wifi", "802-11-wireless", "ethernet", "802-3-ethernet"}
 
 
-def carried_nm_profile(text):
-    """(text for the installed system, notes) of a live keyfile."""
-    section, kind, flags, secrets = "", "", {}, set()
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("[") and s.endswith("]"):
-            section = s[1:-1]
-        elif "=" in s and not s.startswith(("#", ";")):
-            k, v = (x.strip() for x in s.split("=", 1))
-            if section == "connection" and k == "type":
-                kind = v
-            elif k.endswith("-flags") and section in ("wifi-security", "802-1x"):
-                flags[k[:-6]] = v
-            elif section in ("wifi-security", "802-1x"):
-                secrets.add(k)
-    out, section, notes = [], "", []
-    for line in text.splitlines(keepends=True):
-        s = line.strip()
-        if s.startswith("[") and s.endswith("]"):
-            section = s[1:-1]
-        elif kind in NM_DEVICE_TYPES and section == "connection" and s.split("=", 1)[0].strip() == "interface-name":
-            notes.append(f"not bound to the live system's {s.split('=', 1)[1].strip()}")
-            continue
-        out.append(line)
-    for name, value in sorted(flags.items()):
-        if value.isdigit() and int(value) & 3 and name not in secrets:
-            notes.append(f"its {name} is not saved in it (an agent kept it): connect with nmtui to enter it")
-    return "".join(out), notes
-
-
 def copy_network_profiles(target):
     """The live system's NetworkManager profiles into the target's, as
     NetworkManager reads them: root's, 0600 from the start (they hold the
@@ -740,7 +674,32 @@ def copy_network_profiles(target):
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
     for source in sources:
-        text, notes = carried_nm_profile(source.read_text(encoding="utf-8"))
+        raw = source.read_text(encoding="utf-8")
+        section, kind, flags, secrets = "", "", {}, set()
+        for line in raw.splitlines():
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                section = s[1:-1]
+            elif "=" in s and not s.startswith(("#", ";")):
+                k, v = (x.strip() for x in s.split("=", 1))
+                if section == "connection" and k == "type":
+                    kind = v
+                elif k.endswith("-flags") and section in ("wifi-security", "802-1x"):
+                    flags[k[:-6]] = v
+                elif section in ("wifi-security", "802-1x"):
+                    secrets.add(k)
+        out, section, notes = [], "", []
+        for line in raw.splitlines(keepends=True):
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                section = s[1:-1]
+            elif kind in NM_DEVICE_TYPES and section == "connection" and s.split("=", 1)[0].strip() == "interface-name":
+                notes.append(f"not bound to the live system's {s.split('=', 1)[1].strip()}")
+                continue
+            out.append(line)
+        for name, value in sorted(flags.items()):
+            if value.isdigit() and int(value) & 3 and name not in secrets:
+                notes.append(f"its {name} is not saved in it (an agent kept it): connect with nmtui to enter it")
         destination = directory / source.name
         destination.unlink(missing_ok=True)
         fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -748,7 +707,7 @@ def copy_network_profiles(target):
             if os.geteuid() == 0:
                 os.fchown(f.fileno(), 0, 0)
             os.fchmod(f.fileno(), 0o600)
-            f.write(text)
+            f.write("".join(out))
         print(f"Saved network {source.stem}: copied" + "".join("; " + n for n in notes), flush=True)
 
 
@@ -838,20 +797,6 @@ def extra_volume_packages(args):
     return pkgs
 
 
-def default_features(language):
-    features = {k for k, v in MODULES.items() if v.get("default_wizard")}
-    lang = language or ""
-    for k, v in MODULES.items():
-        fc_lang = v.get("fontconfig_lang")
-        if fc_lang and lang.startswith(fc_lang):
-            features.add(k)
-    return features
-
-
-def default_containers(features):
-    return {"foot"} if "desktop" in features else set()
-
-
 def presets(source_dir=None, catalog=None):
     """name -> (path, host program) of each preset: the system's host
     programs (containers/, host="1" only), then the app presets' catalog's
@@ -869,11 +814,6 @@ def presets(source_dir=None, catalog=None):
         host = APPS.conf_values(p.read_text(encoding="utf-8")).get("host") == "1"
         found.setdefault(name, (p, host))
     return found
-
-
-def container_presets():
-    """(name, host program) of each preset."""
-    return [(name, host) for name, (_, host) in presets().items()]
 
 
 def machine_profiles():
@@ -1074,56 +1014,6 @@ def check_targets(args):
             used_ancestors |= anc
             if mode == "array":
                 array_ancestors |= anc
-    check_winmaint(args, primary_ancestors=primary_ancestors, created_volumes=completed_vols)
-
-
-def gib_up(size):
-    """Bytes as whole GiB, rounded up: a least size is never understated."""
-    return (size + (1 << 30) - 1) >> 30
-
-
-def recorded_maintenance_windows(root):
-    """Read existing target metadata; an unreadable record is not an empty disk."""
-    path = Path(root) / "var/lib/locachy/winmaint/state.json"
-    if not os.path.lexists(path):
-        return None
-    try:
-        if path.is_symlink():
-            raise ValueError("unexpected symlink")
-        state = json.loads(path.read_text(encoding="utf-8"))
-        disk, sectors = state["disk"], state["partitions"]["c"]["sectors"]
-        gib, remainder = divmod(sectors * 512, 1 << 30)
-        if state.get("schema") != 1 or not isinstance(disk, str) or not disk.startswith("/dev/") or remainder or gib < 1:
-            raise ValueError("invalid Maintenance Windows record")
-        return state, disk, gib
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise ValueError(f"{path}: Maintenance Windows is recorded on the target but cannot be read ({error})") from error
-
-
-def matching_maintenance_windows(args, root):
-    recorded = recorded_maintenance_windows(root)
-    if recorded is None:
-        return None
-    state, disk, gib = recorded
-    if not same_device_path(disk, args.winmaint_disk) or gib != int(args.winmaint_gib):
-        raise ValueError(f"Maintenance Windows is already configured on the target ({disk}, {gib} GiB) and is kept; "
-                         "a continued installation cannot change it")
-    return state
-
-
-def check_winmaint(args, primary_ancestors=None, created_volumes=()):
-    """--winmaint-disk, before anything is written: a whole disk with 512-byte logical sectors
-    (locachy-winmaint reads its GPT in 512-byte sectors) that is not the live medium's and has
-    room for the Maintenance Windows tail: the system disk (--disk; partitioning reserves the
-    tail), a secondary disk a mode=format extra volume formats (locachy-storage reserves the
-    tail, leaving at least 1 GiB for the volume), or any other disk not claimed by a Btrfs
-    array: a GPT disk, or one without a partition table or filesystem (it gets an empty GPT),
-    with enough unallocated space after its last partition, measured as locachy-winmaint
-    create measures it. A continued installation checks what is on the disk by then (the
-    system disk's partitions, a volume already formatted), so changed --winmaint-disk or
-    --winmaint-gib are checked against what create will find. Once Maintenance Windows is
-    recorded in the target it is kept, never recreated: a continued installation must then
-    name that same disk and size."""
     disk = getattr(args, "winmaint_disk", None)
     if not disk:
         return
@@ -1141,13 +1031,11 @@ def check_winmaint(args, primary_ancestors=None, created_volumes=()):
     if dev.get("ro"):
         raise ValueError(f"--winmaint-disk {disk}: read-only")
     anc = ancestors(disk)
-    if anc & live_disks():
+    if anc & live:
         raise ValueError(f"--winmaint-disk {disk}: on the running system's or the live medium's disk")
     on_resumed_primary = bool(getattr(args, "resume", False) and primary_ancestors and (anc & primary_ancestors))
-    if not on_resumed_primary:
-        why = in_use(dev)
-        if why:
-            raise ValueError("--winmaint-disk: " + why)
+    if not on_resumed_primary and (why := in_use(dev)):
+        raise ValueError("--winmaint-disk: " + why)
     log_sec = int(dev.get("log-sec") or 512)
     if log_sec != 512:
         raise ValueError(f"--winmaint-disk {disk}: {log_sec}-byte logical sectors; Maintenance Windows "
@@ -1160,12 +1048,11 @@ def check_winmaint(args, primary_ancestors=None, created_volumes=()):
             raise ValueError(f"{disk}: {size >> 30} GiB, at least {gib_up(need)} GiB are needed with Maintenance Windows")
         return
     shared_format = None
-    for vol in parse_extra_volumes(getattr(args, "extra_volume", None) or [],
-                                   encrypt_root=bool(getattr(args, "encrypt", False))):
+    for vol in vols:
         if any(ancestors(path) & anc for path in vol["devs"]):
             if vol["mode"] == "array":
                 raise ValueError(f"--winmaint-disk {disk}: cannot share a disk with array volume {vol['name']}")
-            if vol["mode"] == "format" and vol["name"] not in created_volumes:
+            if vol["mode"] == "format" and vol["name"] not in completed_vols:
                 shared_format = vol
     if shared_format is not None:
         # locachy-storage --mode format --reserve-tail-mib wipes and partitions the disk,
@@ -1196,6 +1083,31 @@ def check_winmaint(args, primary_ancestors=None, created_volumes=()):
         raise ValueError(f"--winmaint-disk {disk}: {free / (1 << 30):.1f} GiB unallocated at the end of the disk, "
                          f"after its last partition (free space between partitions does not count); "
                          f"at least {tail / (1 << 30):.1f} GiB are needed")
+
+
+def gib_up(size):
+    """Bytes as whole GiB, rounded up: a least size is never understated."""
+    return (size + (1 << 30) - 1) >> 30
+
+
+def matching_maintenance_windows(args, root):
+    path = Path(root) / "var/lib/locachy/winmaint/state.json"
+    if not os.path.lexists(path):
+        return None
+    try:
+        if path.is_symlink():
+            raise ValueError("unexpected symlink")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        disk, sectors = state["disk"], state["partitions"]["c"]["sectors"]
+        gib, remainder = divmod(sectors * 512, 1 << 30)
+        if state.get("schema") != 1 or not isinstance(disk, str) or not disk.startswith("/dev/") or remainder or gib < 1:
+            raise ValueError("invalid Maintenance Windows record")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"{path}: Maintenance Windows is recorded on the target but cannot be read ({error})") from error
+    if not same_device_path(disk, args.winmaint_disk) or gib != int(args.winmaint_gib):
+        raise ValueError(f"Maintenance Windows is already configured on the target ({disk}, {gib} GiB) and is kept; "
+                         "a continued installation cannot change it")
+    return state
 
 
 def check_choices(args):
@@ -1244,7 +1156,8 @@ def describe(parser):
     repo, branch, _ = detect_source_git()
     apps_repo, apps_branch, _ = detect_apps_git()
     try:
-        levels = sorted(supported_levels())
+        loader = output(["/usr/lib/ld-linux-x86-64.so.2", "--help"])
+        levels = sorted({"x86-64", *re.findall(r"(x86-64-v[234]) \(supported", loader)})
         auto = cpu_level("auto")
         model = cpu_model(auto)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1265,9 +1178,11 @@ def describe(parser):
         "levels": {"supported": levels, "auto": auto, "cpu_model": model},
         "ime": [{"name": k, "label": v} for k, v in IME_LABELS.items()],
         "modules": [{"name": k, "description": v.get("description", "")} for k, v in MODULES.items()],
-        "module_defaults": {lang: sorted(default_features(lang)) for lang in ("en_US.UTF-8", "zh_CN.UTF-8")},
-        "containers": [{"name": n, "host": h} for n, h in container_presets()],
-        "container_defaults": sorted(default_containers({"desktop"})),
+        "module_defaults": {lang: sorted({k for k, v in MODULES.items()
+                                          if v.get("default_wizard") or (v.get("fontconfig_lang") and lang.startswith(v["fontconfig_lang"]))})
+                            for lang in ("en_US.UTF-8", "zh_CN.UTF-8")},
+        "containers": [{"name": n, "host": h} for n, (_, h) in presets().items()],
+        "container_defaults": ["foot"],
         "machines": [{"name": n, "description": d} for n, d in machine_profiles()],
         "repo_sections": list(REPO_SECTIONS),
         "storage_roles": sorted(storage().VALID_ROLES, key=lambda role: role != "shared"),
@@ -1539,10 +1454,6 @@ def selected_package_roots(args):
     return sorted(names)
 
 
-def install_key_helper():
-    return lsys.load_helper("locachy_install_keys.py", extra_dirs=(SOURCE / "link",))
-
-
 def preflight_keys(args):
     # A mounted explicit target may already contain an approved build keyring;
     # a --disk run has no target until after the key preflight.
@@ -1550,12 +1461,13 @@ def preflight_keys(args):
     level = cpu_level(args.level)
     cpu = args.cpu if args.cpu != "auto" else cpu_model(level)
     print("Installation preflight: checking package source signing keys before target writes", flush=True)
-    return install_key_helper().check(SOURCE, RESUME_RECORD.parent, selected_package_roots(args), level, cpu,
-                                      repo_sections(args.repos), target)
+    return lsys.load_helper("locachy_install_keys.py", extra_dirs=(SOURCE / "link",)).check(
+        SOURCE, RESUME_RECORD.parent, selected_package_roots(args), level, cpu, repo_sections(args.repos), target)
 
 
 def trust_install_keys(fingerprints, target=None):
-    return install_key_helper().trust(SOURCE, RESUME_RECORD.parent, fingerprints, target)
+    return lsys.load_helper("locachy_install_keys.py", extra_dirs=(SOURCE / "link",)).trust(
+        SOURCE, RESUME_RECORD.parent, fingerprints, target)
 
 
 def recorded_extra_volumes(root):
@@ -1744,11 +1656,11 @@ def install(args, root, esp, root_fs, esp_fs, level):
         config_inputs = {"options": config_values, "files": INSTALL_STATE.files_digest(
             SOURCE, ("link/modules.json", "link/locachy-install", "machines", "containers", "rc.conf")),
                          "system": stages.stages.get("system", {}), "apps": catalog_digest(apps_catalog())}
-        def configure():
-            apply_customizations(args, root)
-            run(["arch-chroot", str(root), "/usr/local/bin/locachy-pkg", "sync", "--first-install"])
-            run(["arch-chroot", str(root), "sh", "/usr/local/src/locachy/make.sh", level, cpu])
-        stages.run("configuration", config_inputs, configure)
+        stages.run("configuration", config_inputs, lambda: (
+            apply_customizations(args, root),
+            run(["arch-chroot", str(root), "/usr/local/bin/locachy-pkg", "sync", "--first-install"]),
+            run(["arch-chroot", str(root), "sh", "/usr/local/src/locachy/make.sh", level, cpu]),
+        ))
         extra_vols = parse_extra_volumes(getattr(args, "extra_volume", None) or [], encrypt_root=bool(getattr(args, "encrypt", False)))
         extra_summary = [{**{k: v[k] for k in ("name", "mode", "devs", "fs", "raid", "role", "compute_storage")},
                           "encrypt": v["effective_encrypt"]} for v in extra_vols]
@@ -2163,7 +2075,12 @@ def run_installation(parser, args, lock_fd):
                 print(f"locachy-install: the installation was stopped by signal {-done.returncode}", file=sys.stderr)
             if done.returncode:
                 # Its own last line said why. What it waits for, and the way on.
-                keys = untrusted_keys(root)
+                try:
+                    raw_lines = (Path(root) / UNTRUSTED_KEYS).read_text(encoding="utf-8").splitlines()
+                except OSError:
+                    raw_lines = []
+                keys = [tuple(parts) for parts in (line.split() for line in raw_lines)
+                        if len(parts) == 2 and re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", parts[1])]
                 if keys:
                     for name, key in keys:
                         print(f"Source key to trust: {name} {key}")

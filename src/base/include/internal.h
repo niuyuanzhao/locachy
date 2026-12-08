@@ -49,6 +49,7 @@ static inline int input_same(int a, int b)
  *     pointer PATH         with an fd: an input device for libinput (a
  *                          pointer, or a keyboard to pair with a touchpad),
  *                          after "pointer?" and on hotplug; one per device
+ *     rescale              MONITOR_RUNTIME_CONF changed: re-read transform and redraw
  *     release              give them up now
  *     returned NAME STATUS the program it called has exited
  *     back NAME            (home) the user came back from task NAME
@@ -59,6 +60,8 @@ static inline int input_same(int a, int b)
  *     locks LOCKS          (the shared display, through its seat) the locks
  *                          as its keyboards have them now: its bar can hold
  *                          the keyboards (EVIOCGRAB), out of process 1's sight
+ *     tablet MODE          "on", "off" or "toggle": change tablet mode (direct
+ *                          program or seat forwarding the top bar's request)
  *     pointer?             (the program on the screen) its input devices
  *     call ARG...          run ARG... and come back here when it exits
  *     open ARG...          (home) show the task ARG..., starting it if need be
@@ -217,5 +220,40 @@ int pointer_open(void); /* keys_open: ask process 1 for the devices */
 void screen_cursor_move(int x, int y);
 void screen_cursor_visible(int on);
 double screen_scale(void);
+
+/* Built-in input matching (input-match.c): rc.conf / machine profile
+ * internal_input="BUS:VENDOR:PRODUCT ..." (hexadecimal vendor and product).
+ * Process 1 sets the active suppression list when tablet_disable_input takes
+ * effect so keys_sync and pointer_lend leave those devices out. */
+#define INPUT_MATCH_MAX 16
+struct input_id;
+struct input_match_rule {
+    uint16_t bustype, vendor, product;
+};
+struct input_match_list {
+    struct input_match_rule rules[INPUT_MATCH_MAX];
+    int count;
+};
+int input_match_parse(const char *spec, struct input_match_list *out);
+int input_match_id(const struct input_match_list *list, const struct input_id *id);
+int input_match_fd(const struct input_match_list *list, int fd);
+void input_suppress_set(const struct input_match_list *list);
+int input_suppressed_fd(int fd);
+
+/* Direct-mode synthetic key injection (base/keys.c) and on-screen keyboard
+ * overlay hooks (base/screen.c / base/pointer.c) for framebuffer programs. */
+void keys_inject(int key, int mods, const char *utf8);
+enum screen_osk_ev {
+    SCREEN_OSK_DOWN = 0,
+    SCREEN_OSK_MOVE,
+    SCREEN_OSK_UP,
+    SCREEN_OSK_CANCEL,
+};
+int screen_osk_height(void);
+int screen_osk_state(void);
+void screen_osk_set(int state); /* 0 = hidden, 1 = bar, 2 = full */
+void screen_osk_toggle(void);
+int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
+int screen_osk_tick_ms(void);
 
 #endif

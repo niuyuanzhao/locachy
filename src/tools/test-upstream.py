@@ -231,7 +231,8 @@ package() { printf 'package:%s\\n' \"$pkgname\" >>\"$TEST_LOG\"; }
         (recipe / "src/labwc/src").mkdir(parents=True)
         (recipe / "src/labwc/include").mkdir()
         for name in ("clipboard-guard.patch", "inner-edge-hold.patch", "corner-edge-hold.patch",
-                     "drop-gate.patch", "keyboard-locks.patch", "locachy-clipboard.c", "locachy-clipboard.h",
+                     "drop-gate.patch", "keyboard-locks.patch", "floating-usable-area.patch",
+                     "locachy-clipboard.c", "locachy-clipboard.h",
                      "locachy-drop.c", "locachy-drop.h"):
             shutil.copyfile(recipe / name, recipe / "src" / name)
         binary = self.root / "bin"
@@ -245,7 +246,7 @@ srcdir=$PWD/src
 source ./PKGBUILD
 [[ $pkgname == labwc-locachy && $epoch == 1 && $pkgver == 0.21.0 && $pkgrel == 2 ]]
 [[ ${depends[*]} == 'new-wlroots cairo' && ${options[*]} == '!lto debug' ]]
-[[ ${#source[@]} == 10 && ${#sha256sums[@]} == 10 && ${sha256sums[0]} == upstream-sum ]]
+[[ ${#source[@]} == 11 && ${#sha256sums[@]} == 11 && ${sha256sums[0]} == upstream-sum ]]
 prepare
 build
 check
@@ -266,7 +267,8 @@ package
         self.assertIn("corner-edge-hold.patch", lines)
         self.assertIn("drop-gate.patch", lines)
         self.assertIn("keyboard-locks.patch", lines)
-        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 5)
+        self.assertIn("floating-usable-area.patch", lines)
+        self.assertEqual(sum(line.startswith("patch:") for line in lines.splitlines()), 6)
         self.assertEqual((recipe / "src/labwc/src/locachy-clipboard.c").read_bytes(),
                          (self.baseline / "locachy-clipboard.c").read_bytes())
         self.assertEqual((recipe / "src/labwc/src/locachy-drop.c").read_bytes(),

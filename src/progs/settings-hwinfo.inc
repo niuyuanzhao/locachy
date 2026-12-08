@@ -136,16 +136,6 @@ static void hw_read_link_basename(const char *path, char *out, size_t size)
     base_copy_z(out, size, base ? base + 1 : buf);
 }
 
-static void hw_add_usage_bar(const char *key, unsigned long long total, unsigned long long free_b)
-{
-    unsigned long long used = total > free_b ? total - free_b : 0;
-    int pct = (int)((double)used * 100.0 / (double)total + 0.5);
-    char v[128];
-    snprintf(v, sizeof v, _("%.2f / %.2f GiB (%d%%)"), (double)used / (1ULL << 30), (double)total / (1ULL << 30), pct);
-    struct hw_row *r = hw_push(HWROW_BAR, key, v, 0);
-    if (r) r->bar_pct = base_clamp(pct, 0, 100);
-}
-
 /* An upstream hardware tool's output: run_command_status's result, -2 when the
  * tool is not installed. */
 static int hw_run_tool(char *const argv[], char *buf, size_t size, int timeout_ms)
@@ -377,16 +367,24 @@ static void hw_collect_memory(void)
 {
     unsigned long long mem[10]; hw_read_meminfo(mem);
     hw_push(HWROW_SECTION, _("System Memory Usage"), "", 0);
-    if (mem[0] > 0) {
-        hw_add_usage_bar(_("Physical RAM"), mem[0], mem[1]);
-        hw_kvf(THEME_FG, _("Breakdown"), _("%.2f GiB available, %.2f GiB page cache, %.1f MiB shared"),
-               (double)mem[1] / (1ULL << 30), (double)(mem[2] + mem[3] + mem[4]) / (1ULL << 30), (double)mem[5] / (1ULL << 20));
-        if (mem[9] > (1ULL << 20)) hw_kvf(THEME_FG, _("Dirty pages"), "%.1f MiB", (double)mem[9] / (1ULL << 20));
+    const struct { const char *k; unsigned long long total, free_b; } bars[2] = {
+        { _("Physical RAM"), mem[0], mem[1] }, { _("Swap"), mem[6], mem[7] },
+    };
+    for (int i = 0; i < 2; i++) {
+        if (bars[i].total > 0) {
+            unsigned long long used = bars[i].total > bars[i].free_b ? bars[i].total - bars[i].free_b : 0;
+            int pct = (int)((double)used * 100.0 / (double)bars[i].total + 0.5);
+            char v[128];
+            snprintf(v, sizeof v, _("%.2f / %.2f GiB (%d%%)"), (double)used / (1ULL << 30), (double)bars[i].total / (1ULL << 30), pct);
+            struct hw_row *r = hw_push(HWROW_BAR, bars[i].k, v, 0);
+            if (r) r->bar_pct = base_clamp(pct, 0, 100);
+            if (i == 0) {
+                hw_kvf(THEME_FG, _("Breakdown"), _("%.2f GiB available, %.2f GiB page cache, %.1f MiB shared"),
+                       (double)mem[1] / (1ULL << 30), (double)(mem[2] + mem[3] + mem[4]) / (1ULL << 30), (double)mem[5] / (1ULL << 20));
+                if (mem[9] > (1ULL << 20)) hw_kvf(THEME_FG, _("Dirty pages"), "%.1f MiB", (double)mem[9] / (1ULL << 20));
+            } else if (mem[8] > 0) hw_kvf(THEME_FG, _("Zswap compressed"), "%.1f MiB", (double)mem[8] / (1ULL << 20));
+        } else if (i == 1) hw_push(HWROW_KV, _("Swap"), _("Not configured"), THEME_DIM);
     }
-    if (mem[6] > 0) {
-        hw_add_usage_bar(_("Swap"), mem[6], mem[7]);
-        if (mem[8] > 0) hw_kvf(THEME_FG, _("Zswap compressed"), "%.1f MiB", (double)mem[8] / (1ULL << 20));
-    } else hw_push(HWROW_KV, _("Swap"), _("Not configured"), THEME_DIM);
 
     hw_push(HWROW_SECTION, _("Physical Memory Modules"), "", 0);
     char *buf = malloc(65536), *const argv[] = { HW_DMIDECODE, "-t", "memory", NULL };
@@ -444,8 +442,6 @@ static void hw_collect_memory(void)
 
 /* --- 3. Storage & Unified SMART via smartctl -n standby -a -l devstat -j --- */
 
-static int hw_cmp_name48(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
-
 static void hw_collect_storage(void)
 {
     char broot[128], names[32][48]; snprintf(broot, sizeof broot, "%s/block", HW_SYS_ROOT);
@@ -458,7 +454,7 @@ static void hw_collect_storage(void)
         base_copy_z(names[ndisks++], sizeof names[0], nm);
     }
     closedir(d);
-    if (ndisks > 1) qsort(names, (size_t)ndisks, sizeof names[0], hw_cmp_name48);
+    if (ndisks > 1) qsort(names, (size_t)ndisks, sizeof names[0], by_name);
 
     for (int i = 0; i < ndisks; i++) {
         const char *nm = names[i];
@@ -621,12 +617,6 @@ static int hw_scan_lspci(int gpus_only)
     }
     free(buf);
     return count;
-}
-
-static void hw_collect_pci(void)
-{
-    int n = hw_scan_lspci(0);
-    if (n <= 0) { hw_push(HWROW_SECTION, _("PCI Devices"), "", 0); hw_push(HWROW_NOTE, "", n == -2 ? _("lspci (pciutils) is not installed.") : _("No PCI devices reported by lspci."), 0); }
 }
 
 static void hw_collect_usb(void)
@@ -915,12 +905,15 @@ static void hw_populate_category(int cat)
 {
     static void (*const collectors[NHWCATS])(void) = {
         hw_collect_summary, hw_collect_cpu, hw_collect_memory, hw_collect_storage, hw_collect_graphics,
-        hw_collect_sensors, hw_collect_pci, hw_collect_usb, hw_collect_network, hw_collect_firmware,
+        hw_collect_sensors, NULL, hw_collect_usb, hw_collect_network, hw_collect_firmware,
     };
     struct hw_cat_cache *c = &hw_cache[cat]; hw_rows = c->rows;
     if (c->valid) { nhw_rows = c->nrows; return; }
     nhw_rows = 0;
-    if (cat >= 0 && cat < NHWCATS) collectors[cat]();
+    if (cat == HWCAT_PCI) {
+        int n = hw_scan_lspci(0);
+        if (n <= 0) { hw_push(HWROW_SECTION, _("PCI Devices"), "", 0); hw_push(HWROW_NOTE, "", n == -2 ? _("lspci (pciutils) is not installed.") : _("No PCI devices reported by lspci."), 0); }
+    } else if (cat >= 0 && cat < NHWCATS && collectors[cat]) collectors[cat]();
     c->nrows = nhw_rows; c->valid = hw_static_category(cat);
 }
 

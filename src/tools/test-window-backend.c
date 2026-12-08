@@ -126,6 +126,67 @@ static void test_blit(void)
     puts("PASS image blit: cropped nearest with clip and stride, alpha fade, bilinear, sampled box and scale rounding");
 }
 
+static void test_capture_transform(void)
+{
+    /* Upright 3x2 reference image (each pixel distinct in R,G,B):
+     *   (0,0)=A  (1,0)=B  (2,0)=C
+     *   (0,1)=D  (1,1)=E  (2,1)=F
+     * Drawn into a wl_shm buffer as a compositor draws an output of
+     * wl_output.transform 0..3, wl_image_from_shm must recover the upright
+     * 3x2 pixels A..F and swap dimensions for 90/270. */
+    const uint32_t upright[6] = {
+        0xFF102030u, 0xFF405060u, 0xFF708090u,
+        0xFFA0B0C0u, 0xFFD0E0F0u, 0xFF112233u,
+    };
+    const int uw = 3, uh = 2;
+    struct wl_image dst = { 0 };
+    int resized = 0;
+    for (uint32_t t = 0; t < 4; t++) {
+        int swapped = (t & 1u) != 0;
+        int bw = swapped ? uh : uw, bh = swapped ? uw : uh;
+        int stride = bw + 2; /* padded stride in pixels */
+        uint32_t buf[16];
+        memset(buf, 0xCC, sizeof buf);
+        for (int uy = 0; uy < uh; uy++) {
+            for (int ux = 0; ux < uw; ux++) {
+                /* Where wlroots' scene draws picture pixel (ux, uy) into the
+                 * buffer of an output with transform t: wlr_box_transform by
+                 * wlr_output_transform_invert(t): 90 and 270 swap). */
+                int bx, by;
+                switch (t) {
+                case 1: bx = uy; by = uw - 1 - ux; break;
+                case 2: bx = uw - 1 - ux; by = uh - 1 - uy; break;
+                case 3: bx = uh - 1 - uy; by = ux; break;
+                default: bx = ux; by = uy; break;
+                }
+                uint32_t p = upright[uy * uw + ux] & 0x00FFFFFFu;
+                /* Exercise both XRGB8888 and XBGR8888 channel ordering. */
+                if (t & 1u) p = (p & 0x0000FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
+                buf[by * stride + bx] = p;
+            }
+        }
+        uint32_t fmt = (t & 1u) ? WL_SHM_FORMAT_XBGR8888 : WL_SHM_FORMAT_XRGB8888;
+        assert(wl_image_from_shm(buf, bw, bh, stride, fmt, t, &dst, &resized) == 0);
+        assert(dst.w == uw && dst.h == uh);
+        assert(resized == (t == 0)); /* size stays 3x2 after first allocation */
+        for (int i = 0; i < 6; i++) assert(dst.px[i] == upright[i]);
+    }
+    /* Non-square buffer with transform 90 changes dst size (resized == 1). */
+    const uint32_t wide[6] = { 0x00010203u, 0x00040506u, 0x00070809u, 0x000A0B0Cu, 0x000D0E0Fu, 0x00101112u };
+    assert(wl_image_from_shm(wide, 3, 2, 3, WL_SHM_FORMAT_XRGB8888, WL_OUTPUT_TRANSFORM_90, &dst, &resized) == 0);
+    assert(dst.w == 2 && dst.h == 3 && resized == 1);
+    /* An output turned 90 shows the picture's top along the buffer's left
+     * column: upright (0,0) is buffer (0,1), (1,0) is buffer (0,0). */
+    assert(dst.px[0] == 0xFF0A0B0Cu && dst.px[1] == 0xFF010203u &&
+           dst.px[2] == 0xFF0D0E0Fu && dst.px[3] == 0xFF040506u &&
+           dst.px[4] == 0xFF101112u && dst.px[5] == 0xFF070809u);
+    assert(wl_image_from_shm(wide, 3, 2, 3, WL_SHM_FORMAT_XRGB8888, WL_OUTPUT_TRANSFORM_FLIPPED, &dst, &resized) == -1 &&
+           !dst.px && !dst.w);
+    assert(wl_image_from_shm(NULL, 3, 2, 3, WL_SHM_FORMAT_XRGB8888, 0, &dst, &resized) == -1 && !dst.px && !dst.w);
+    wl_image_free(&dst);
+    puts("PASS capture transform: wl_image_from_shm recovers upright pixels for transforms 0..3 and XRGB/XBGR; a flipped one is refused");
+}
+
 int main(void)
 {
     struct wl_cursor_image image = { .width = 37, .height = 51, .hotspot_x = 19, .hotspot_y = 22 };
@@ -138,6 +199,7 @@ int main(void)
     puts("PASS cursor hotspot follows odd viewport dimensions and whole buffer scale");
     test_shm_pool();
     test_blit();
+    test_capture_transform();
 }
 #elif defined(WINDOW_INPUT_UNIT)
 #include <assert.h>

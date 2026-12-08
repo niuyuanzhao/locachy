@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-06 19:08+0000\n"
+"POT-Creation-Date: 2026-12-08 02:41+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -180,7 +180,7 @@ msgstr "归档"
 msgid "Files"
 msgstr "文件"
 
-#: base/native.c progs/search.c progs/view.c
+#: base/native.c progs/bar.c progs/search.c progs/view.c
 msgid "Settings"
 msgstr "设置"
 
@@ -192,11 +192,11 @@ msgstr "软件包"
 msgid "Firmware"
 msgstr "固件版本"
 
-#: base/native.c progs/search.c
+#: base/native.c progs/bar.c progs/search.c
 msgid "Mixer"
 msgstr "混音器"
 
-#: base/native.c progs/search.c progs/settings.c
+#: base/native.c progs/bar.c progs/search.c progs/settings.c
 msgid "Bluetooth"
 msgstr "蓝牙"
 
@@ -217,11 +217,41 @@ msgstr "搜索"
 msgid "Extended display"
 msgstr "扩展屏"
 
+#: base/osk.c
+msgid "Dock"
+msgstr "停靠"
+
+#: base/osk.c
+msgid "Float"
+msgstr "浮动"
+
+#. TRANSLATORS: status bar: keep short.
+#: base/osk.c base/panel.c progs/bar.c
+msgid "Kbd"
+msgstr "键盘"
+
+#. TRANSLATORS: status bar: keep short.
+#: base/panel.c progs/bar.c
+msgid "Tablet"
+msgstr "平板"
+
+#: base/panel.c progs/installer.c progs/packages.c progs/rescue.c
+#: progs/settings.c
+msgid "off"
+msgstr "关"
+
+#: base/panel.c progs/settings.c
+msgid "on"
+msgstr "开"
+
+#: base/panel.c
+msgid "bar"
+msgstr "键条"
+
 #: base/panel.c base/status.c
 msgid "IME"
 msgstr "输入法"
 
-#. TRANSLATORS: status bar: keep short.
 #. TRANSLATORS: %d is the number of frozen containers; keep short: bar field.
 #: base/screen.c progs/bar.c
 #, c-format
@@ -326,6 +356,7 @@ msgstr "充电中, %.1f W"
 msgid "AC"
 msgstr "电源"
 
+#. TRANSLATORS: status bar: keep short.
 #: base/status.c
 msgid "AC, full"
 msgstr "电源, 已充满"
@@ -358,6 +389,11 @@ msgstr "电池: %d%%"
 msgid "Mic --"
 msgstr "麦克风 --"
 
+#: base/status.c
+#, c-format
+msgid "Vol: %d%%"
+msgstr "音量: %d%%"
+
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
 #, c-format
@@ -365,19 +401,14 @@ msgid "Vol: MUTE(%d%%)"
 msgstr "音量: 静音(%d%%)"
 
 #: base/status.c
-msgid "Vol muted"
-msgstr "音量 静音"
-
-#. TRANSLATORS: status bar: keep short.
-#: base/status.c
-#, c-format
-msgid "Vol: %d%%"
-msgstr "音量: %d%%"
-
-#: base/status.c
 #, c-format
 msgid "Vol %d%%"
 msgstr "音量 %d%%"
+
+#: base/status.c
+#, c-format
+msgid "Vol muted"
+msgstr "音量 静音"
 
 #: base/status.c
 #, c-format
@@ -414,7 +445,7 @@ msgid "CPU %d%%"
 msgstr "CPU %d%%"
 
 #. TRANSLATORS: status bar: keep short.
-#: base/status.c
+#: base/status.c progs/bar.c
 msgid "BT off"
 msgstr "蓝牙 关"
 
@@ -431,17 +462,17 @@ msgid "unpowered"
 msgstr "未上电"
 
 #. TRANSLATORS: status bar: keep short.
-#: base/status.c
+#: base/status.c progs/bar.c
 msgid "BT on"
 msgstr "蓝牙 开"
 
 #: base/status.c
-msgid "idle"
-msgstr "空闲"
-
-#: base/status.c
 msgid "BT: on"
 msgstr "蓝牙: 开"
+
+#: base/status.c
+msgid "idle"
+msgstr "空闲"
 
 #. TRANSLATORS: status bar: keep short.
 #: base/status.c
@@ -455,6 +486,7 @@ msgstr "蓝牙 %d%%"
 msgid "BT (%d)"
 msgstr "蓝牙 (%d)"
 
+#. TRANSLATORS: status bar: keep short.
 #: base/status.c progs/settings-hwinfo.inc
 msgid "connected"
 msgstr "已连接"
@@ -544,28 +576,28 @@ msgid "Up/Down: move   Enter: choose   Esc: back"
 msgstr "上下键：移动   Enter：选择   Esc：返回"
 
 #: base/ui-form.c progs/edit-actions.inc progs/edit-documents.inc
-#: progs/packages.c progs/shot.c progs/view-pdf-ui.inc
+#: progs/installer.c progs/packages.c progs/shot.c progs/view-pdf-ui.inc
 msgid "Save"
 msgstr "保存"
+
+#: base/ui-form.c
+msgid "  (fixed)"
+msgstr "  （不可更改）"
 
 #: base/ui-form.c progs/packages.c progs/settings-compute.inc
 #: progs/settings-vm.inc
 msgid "(none)"
 msgstr "（无）"
 
-#: base/ui-form.c
-msgid "  (fixed)"
-msgstr "  （不可更改）"
-
-#: base/ui-form.c progs/settings-compute.inc progs/settings-vm.inc
-#: progs/settings.c
-msgid "ON"
-msgstr "开"
-
-#: base/ui-form.c progs/settings-compute.inc progs/settings-vm.inc
-#: progs/settings.c
+#: base/ui-form.c progs/edit-filesearch-ui.inc progs/settings-compute.inc
+#: progs/settings-vm.inc progs/settings.c
 msgid "OFF"
 msgstr "关"
+
+#: base/ui-form.c progs/edit-filesearch-ui.inc progs/settings-compute.inc
+#: progs/settings-vm.inc progs/settings.c
+msgid "ON"
+msgstr "开"
 
 #: base/ui-form.c progs/settings-vm.inc
 msgid "Up/Down: move   Left/Right: change   Enter: edit/save   Esc: cancel"
@@ -911,20 +943,21 @@ msgid "%s is there and not a folder."
 msgstr "%s 已存在，且不是文件夹。"
 
 #: progs/archive.c
-msgid "o: overwrite"
-msgstr "o：覆盖"
-
-#: progs/archive.c
 msgid "O: all"
 msgstr "O：全部"
 
 #: progs/archive.c
-msgid "s: skip"
-msgstr "s：跳过"
-
-#: progs/archive.c
 msgid "S: all"
 msgstr "S：全部"
+
+#. TRANSLATORS: the letters and Esc are keys; keep them.
+#: progs/archive.c
+msgid "o: overwrite"
+msgstr "o：覆盖"
+
+#: progs/archive.c
+msgid "s: skip"
+msgstr "s：跳过"
 
 #: progs/archive.c
 msgid "r: rename"
@@ -1084,12 +1117,12 @@ msgid "Extracting %s..."
 msgstr "正在解压 %s…"
 
 #: progs/archive.c
-msgid "It could not be extracted."
-msgstr "无法解压。"
-
-#: progs/archive.c
 msgid "Extracted with warnings."
 msgstr "已解压，但有警告。"
+
+#: progs/archive.c
+msgid "It could not be extracted."
+msgstr "无法解压。"
 
 #. TRANSLATORS: o is the key; keep it.
 #: progs/archive.c
@@ -1168,6 +1201,14 @@ msgstr ""
 "Up/Down：行   Enter：选择或编辑   Space：切换   F2：输入目标位置   Esc：取消"
 
 #: progs/archive.c
+msgid "Extraction failed."
+msgstr "解压失败。"
+
+#: progs/archive.c
+msgid "No password: nothing extracted."
+msgstr "没有密码：未解压任何内容。"
+
+#: progs/archive.c
 #, c-format
 msgid "Extracted to %s (%d warning)."
 msgid_plural "Extracted to %s (%d warnings)."
@@ -1181,14 +1222,6 @@ msgstr "已解压到 %s。"
 #: progs/archive.c
 msgid "Extraction cancelled."
 msgstr "已取消解压。"
-
-#: progs/archive.c
-msgid "Extraction failed."
-msgstr "解压失败。"
-
-#: progs/archive.c
-msgid "No password: nothing extracted."
-msgstr "没有密码：未解压任何内容。"
 
 #: progs/archive.c
 msgid "Filename:"
@@ -1286,12 +1319,12 @@ msgid "Add a folder..."
 msgstr "添加文件夹…"
 
 #: progs/archive.c
-msgid "Add: o chooses the selected folder."
-msgstr "添加：o 选择选中的文件夹。"
-
-#: progs/archive.c
 msgid "Add: Enter chooses the selected file."
 msgstr "添加：Enter 选择选中的文件。"
+
+#: progs/archive.c
+msgid "Add: o chooses the selected folder."
+msgstr "添加：o 选择选中的文件夹。"
 
 #: progs/archive.c
 msgid "New archive"
@@ -1364,6 +1397,10 @@ msgid "The archive passed the integrity test with warnings."
 msgstr "归档通过了完整性测试，但有警告。"
 
 #: progs/archive.c
+msgid "The archive failed the integrity test."
+msgstr "归档未通过完整性测试。"
+
+#: progs/archive.c
 #, c-format
 msgid "Integrity test finished with %d warning."
 msgid_plural "Integrity test finished with %d warnings."
@@ -1372,10 +1409,6 @@ msgstr[0] "完整性测试已完成，有 %d 条警告。"
 #: progs/archive.c
 msgid "The archive passed the integrity test."
 msgstr "归档通过了完整性测试。"
-
-#: progs/archive.c
-msgid "The archive failed the integrity test."
-msgstr "归档未通过完整性测试。"
 
 #: progs/archive.c
 msgid "Reading the archive..."
@@ -1658,19 +1691,65 @@ msgid "window"
 msgstr "窗口"
 
 #: progs/bar.c
+msgid "Volume Muted"
+msgstr "音量 已静音"
+
+#: progs/bar.c
+#, c-format
+msgid "Volume %d%%"
+msgstr "音量 %d%%"
+
+#: progs/bar.c
+msgid "Mute"
+msgstr "静音"
+
+#: progs/bar.c
+msgid "Unmute"
+msgstr "取消静音"
+
+#: progs/bar.c
+#, c-format
+msgid "Brightness %d%%"
+msgstr "亮度 %d%%"
+
+#: progs/bar.c
+msgid "Lock"
+msgstr "锁屏"
+
+#: progs/bar.c progs/extdisplay.c progs/files.c
+msgid "Home"
+msgstr "主文件夹"
+
+#: progs/bar.c
+msgid "Connect"
+msgstr "连接"
+
+#: progs/bar.c
+msgid "Disconnect"
+msgstr "断开"
+
+#: progs/bar.c
+msgid "BT"
+msgstr "蓝牙"
+
+#: progs/bar.c
+msgid "Net"
+msgstr "网络"
+
+#: progs/bar.c
 #, c-format
 msgid "Cannot list programs to open this file: %s"
 msgstr "无法列出可打开此文件的程序：%s"
 
 #: progs/drives.c
 #, c-format
-msgid "%s was not ejected"
-msgstr "未能弹出 %s"
+msgid "%s is in use"
+msgstr "%s 正在使用中"
 
 #: progs/drives.c
 #, c-format
-msgid "%s is in use"
-msgstr "%s 正在使用中"
+msgid "%s was not ejected"
+msgstr "未能弹出 %s"
 
 #: progs/drives.c
 #, c-format
@@ -1905,7 +1984,7 @@ msgstr "其他查找方式"
 msgid "Replace..."
 msgstr "替换..."
 
-#: progs/edit-actions.inc
+#: progs/edit-actions.inc progs/edit-filesearch-ui.inc
 msgid "Find in Files..."
 msgstr "在文件中查找..."
 
@@ -2278,18 +2357,6 @@ msgid "Find: %.*s"
 msgstr "查找：%.*s"
 
 #: progs/edit-filesearch-ui.inc
-msgid "Current Project"
-msgstr "当前项目"
-
-#: progs/edit-filesearch-ui.inc progs/files.c
-msgid "Folder"
-msgstr "文件夹"
-
-#: progs/edit-filesearch-ui.inc
-msgid "Open Documents"
-msgstr "打开的文档"
-
-#: progs/edit-filesearch-ui.inc
 #, c-format
 msgid "Scope: %s"
 msgstr "范围：%s"
@@ -2313,26 +2380,6 @@ msgstr "排除：%.*s"
 #, c-format
 msgid "Mode: %s"
 msgstr "模式：%s"
-
-#: progs/edit-filesearch-ui.inc progs/edit.c
-msgid "Match case"
-msgstr "区分大小写"
-
-#: progs/edit-filesearch-ui.inc
-msgid "Recursive"
-msgstr "递归"
-
-#: progs/edit-filesearch-ui.inc
-msgid "Hidden files"
-msgstr "隐藏文件"
-
-#: progs/edit-filesearch-ui.inc
-msgid "Follow symbolic links"
-msgstr "跟随符号链接"
-
-#: progs/edit-filesearch-ui.inc
-msgid "Start search"
-msgstr "开始搜索"
 
 #: progs/edit-filesearch-ui.inc
 #, c-format
@@ -2364,9 +2411,41 @@ msgstr "包含通配符（以 ; 分隔）："
 msgid "Exclude globs (; separated):"
 msgstr "排除通配符（以 ; 分隔）："
 
+#: progs/edit-filesearch-ui.inc progs/edit.c
+msgid "Match case"
+msgstr "区分大小写"
+
+#: progs/edit-filesearch-ui.inc
+msgid "Recursive"
+msgstr "递归"
+
+#: progs/edit-filesearch-ui.inc
+msgid "Hidden files"
+msgstr "隐藏文件"
+
+#: progs/edit-filesearch-ui.inc
+msgid "Follow symbolic links"
+msgstr "跟随符号链接"
+
+#: progs/edit-filesearch-ui.inc
+msgid "Start search"
+msgstr "开始搜索"
+
 #: progs/edit-filesearch-ui.inc
 msgid "Find in Files cancelled"
 msgstr "已取消在文件中查找"
+
+#: progs/edit-filesearch-ui.inc
+msgid "Current Project"
+msgstr "当前项目"
+
+#: progs/edit-filesearch-ui.inc progs/files.c
+msgid "Folder"
+msgstr "文件夹"
+
+#: progs/edit-filesearch-ui.inc
+msgid "Open Documents"
+msgstr "打开的文档"
 
 #: progs/edit-filesearch.c
 msgid "Search result limit reached (100000 matches / 64 MiB)"
@@ -4191,38 +4270,6 @@ msgid "Scanning"
 msgstr "正在扫描"
 
 #: progs/extdisplay.c
-msgid "Retrying cable setup"
-msgstr "正在重试线缆连接"
-
-#: progs/extdisplay.c
-msgid "Thunderbolt/USB4 scan failed"
-msgstr "雷电／USB4 网络扫描失败"
-
-#: progs/extdisplay.c
-msgid "Ready to connect"
-msgstr "可以连接"
-
-#: progs/extdisplay.c
-msgid "Waiting for a Thunderbolt/USB4 network"
-msgstr "正在等待雷电／USB4 网络"
-
-#: progs/extdisplay.c
-msgid "Waiting for the cable link"
-msgstr "正在等待线缆链路"
-
-#: progs/extdisplay.c
-msgid "Preparing the link-local address"
-msgstr "正在准备链路本地地址"
-
-#: progs/extdisplay.c
-msgid "Making the receiver discoverable"
-msgstr "正在发布接收端发现服务"
-
-#: progs/extdisplay.c
-msgid "Preparing the connection"
-msgstr "正在准备连接"
-
-#: progs/extdisplay.c
 msgid "Waiting for the Mac to connect"
 msgstr "正在等待 Mac 连接"
 
@@ -4246,6 +4293,38 @@ msgstr "已释放"
 msgid "The pairing helper stopped"
 msgstr "配对辅助进程已停止"
 
+#: progs/extdisplay.c
+msgid "Waiting for the cable link"
+msgstr "正在等待线缆链路"
+
+#: progs/extdisplay.c
+msgid "Preparing the link-local address"
+msgstr "正在准备链路本地地址"
+
+#: progs/extdisplay.c
+msgid "Making the receiver discoverable"
+msgstr "正在发布接收端发现服务"
+
+#: progs/extdisplay.c
+msgid "Retrying cable setup"
+msgstr "正在重试线缆连接"
+
+#: progs/extdisplay.c
+msgid "Thunderbolt/USB4 scan failed"
+msgstr "雷电／USB4 网络扫描失败"
+
+#: progs/extdisplay.c
+msgid "Ready to connect"
+msgstr "可以连接"
+
+#: progs/extdisplay.c
+msgid "Waiting for a Thunderbolt/USB4 network"
+msgstr "正在等待雷电／USB4 网络"
+
+#: progs/extdisplay.c
+msgid "Preparing the connection"
+msgstr "正在准备连接"
+
 #: progs/extdisplay.c progs/settings-hwinfo.inc progs/settings-power.inc
 #: progs/view-pdf-ui.inc
 msgid "Unknown"
@@ -4254,14 +4333,6 @@ msgstr "未知"
 #: progs/extdisplay.c
 msgid "Connect a Thunderbolt/USB4 link to the Mac."
 msgstr "请连接通往 Mac 的雷电／USB4 线缆。"
-
-#: progs/extdisplay.c
-msgid "link ready"
-msgstr "链路已就绪"
-
-#: progs/extdisplay.c
-msgid "waiting for link"
-msgstr "等待链路"
 
 #: progs/extdisplay.c
 msgid "Looking for a Thunderbolt/USB4 network..."
@@ -4286,6 +4357,14 @@ msgstr "等待载波"
 #: progs/extdisplay.c
 msgid "identity unavailable"
 msgstr "身份不可用"
+
+#: progs/extdisplay.c
+msgid "link ready"
+msgstr "链路已就绪"
+
+#: progs/extdisplay.c
+msgid "waiting for link"
+msgstr "等待链路"
 
 #: progs/extdisplay.c
 msgid "Waiting for the Mac service to connect automatically..."
@@ -4332,10 +4411,6 @@ msgstr "重新扫描线缆接口"
 #: progs/extdisplay.c
 msgid "Help"
 msgstr "帮助"
-
-#: progs/extdisplay.c progs/files.c
-msgid "Home"
-msgstr "主文件夹"
 
 #: progs/extdisplay.c
 msgid "Extended display keys"
@@ -4549,7 +4624,6 @@ msgid_plural ""
 "Undone: %s (%d items); some could not be (is something there now?)."
 msgstr[0] "已撤销：%s（%d 项）；部分未能撤销（原位置是否已有文件？）。"
 
-#. TRANSLATORS: %s is the undone action, %d is the count of items undone.
 #: progs/files.c
 #, c-format
 msgid "Undone: %s (%d item)."
@@ -4580,26 +4654,26 @@ msgid "Copy stopped after %d item; the unfinished copy was removed."
 msgid_plural "Copy stopped after %d items; the unfinished copy was removed."
 msgstr[0] "复制在完成 %d 项后停止；未完成的副本已删除。"
 
+#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Moved %d item; some could not be."
 msgid_plural "Moved %d items; some could not be."
 msgstr[0] "已移动 %d 项；部分未能移动。"
 
-#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Moved %d item (Ctrl+Z to undo)."
 msgid_plural "Moved %d items (Ctrl+Z to undo)."
 msgstr[0] "已移动 %d 项（按 Ctrl+Z 撤销）。"
 
+#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Copied %d item; some could not be."
 msgid_plural "Copied %d items; some could not be."
 msgstr[0] "已复制 %d 项；部分未能复制。"
 
-#. TRANSLATORS: Ctrl+Z is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Copied %d item (Ctrl+Z to undo)."
@@ -4623,7 +4697,6 @@ msgid "Cut %d item; Ctrl+V puts it in the folder shown."
 msgid_plural "Cut %d items; Ctrl+V puts them in the folder shown."
 msgstr[0] "已剪切 %d 项；按 Ctrl+V 放入当前文件夹。"
 
-#. TRANSLATORS: Ctrl+V is the key; keep it.
 #: progs/files.c
 #, c-format
 msgid "Copied %d item; Ctrl+V puts it in the folder shown."
@@ -5722,8 +5795,7 @@ msgstr "已创建链接 %s（按 Ctrl+Z 撤销）。"
 msgid "w makes an image the wallpaper; %s is not one."
 msgstr "按 w 可将图片设为壁纸；%s 不是图片。"
 
-#: progs/files.c progs/installer.c progs/packages.c progs/settings-theme.inc
-#: progs/settings.c
+#: progs/files.c progs/installer.c progs/packages.c progs/settings.c
 #, c-format
 msgid "Cannot write %s."
 msgstr "无法写入 %s。"
@@ -6950,10 +7022,6 @@ msgstr "设置用户密码。"
 msgid "The computer's name: letters, digits and -, up to 63."
 msgstr "计算机名：字母、数字和 -，最多 63 个。"
 
-#: progs/installer.c progs/packages.c progs/rescue.c progs/settings.c
-msgid "off"
-msgstr "关"
-
 #: progs/installer.c
 msgid "passphrase and TPM auto-unlock"
 msgstr "口令加 TPM 自动解锁"
@@ -7087,13 +7155,13 @@ msgid "leave untouched"
 msgstr "不做改动"
 
 #: progs/installer.c
+msgid " *compute"
+msgstr " *计算存储"
+
+#: progs/installer.c
 #, c-format
 msgid "attach %s (%s) as %s [%s]%s"
 msgstr "附加 %s（%s）为卷 %s [%s]%s"
-
-#: progs/installer.c
-msgid " *compute"
-msgstr " *计算存储"
 
 #: progs/installer.c
 #, c-format
@@ -7855,6 +7923,41 @@ msgid "A nonempty password and disk passphrase are needed to continue."
 msgstr "继续需要非空的用户密码和磁盘口令。"
 
 #: progs/installer.c
+msgid "Partition to attach (existing data is kept)"
+msgstr "要附加的分区（保留现有数据）"
+
+#: progs/installer.c progs/settings-vm.inc
+msgid "Disk mode:"
+msgstr "磁盘方式："
+
+#: progs/installer.c
+msgid "Volume name:"
+msgstr "卷名："
+
+#: progs/installer.c
+msgid "Volume role"
+msgstr "卷角色"
+
+#: progs/installer.c
+msgid "Volume encryption"
+msgstr "卷加密"
+
+#: progs/installer.c
+msgid "Use as default Compute storage?"
+msgstr "用作默认计算存储？"
+
+#: progs/installer.c
+msgid ""
+"Volume name: lowercase letters, digits, ., _ or - (start with letter or "
+"digit)."
+msgstr "卷名：只能用小写字母、数字、.、_ 或 -（须以字母或数字开头）。"
+
+#: progs/installer.c
+#, c-format
+msgid "Volume name %s is already used."
+msgstr "卷名 %s 已被使用。"
+
+#: progs/installer.c
 msgid "Leave untouched"
 msgstr "不做改动"
 
@@ -7875,38 +7978,12 @@ msgid "Add to Btrfs array"
 msgstr "加入 Btrfs 阵列"
 
 #: progs/installer.c
-#, c-format
-msgid "Additional disk %s"
-msgstr "额外磁盘 %s"
+msgid "Follow system disk (auto)"
+msgstr "跟随系统盘（自动）"
 
 #: progs/installer.c
-#, c-format
-msgid "%s left untouched."
-msgstr "%s 不做改动。"
-
-#: progs/installer.c
-#, c-format
-msgid "%s added to Btrfs array %s."
-msgstr "%s 已加入 Btrfs 阵列 %s。"
-
-#: progs/installer.c
-msgid "Partition to attach (existing data is kept)"
-msgstr "要附加的分区（保留现有数据）"
-
-#: progs/installer.c
-msgid "Volume name:"
-msgstr "卷名："
-
-#: progs/installer.c
-msgid ""
-"Volume name: lowercase letters, digits, ., _ or - (start with letter or "
-"digit)."
-msgstr "卷名：只能用小写字母、数字、.、_ 或 -（须以字母或数字开头）。"
-
-#: progs/installer.c
-#, c-format
-msgid "Volume name %s is already used."
-msgstr "卷名 %s 已被使用。"
+msgid "None"
+msgstr "不加密"
 
 #: progs/installer.c
 msgid "shared (System Drives + Compute)"
@@ -7921,24 +7998,19 @@ msgid "compute (Compute only)"
 msgstr "compute（仅计算节点）"
 
 #: progs/installer.c
-msgid "Volume role"
-msgstr "卷角色"
+#, c-format
+msgid "Additional disk %s"
+msgstr "额外磁盘 %s"
 
 #: progs/installer.c
-msgid "Follow system disk (auto)"
-msgstr "跟随系统盘（自动）"
+#, c-format
+msgid "%s left untouched."
+msgstr "%s 不做改动。"
 
 #: progs/installer.c
-msgid "None"
-msgstr "不加密"
-
-#: progs/installer.c
-msgid "Volume encryption"
-msgstr "卷加密"
-
-#: progs/installer.c
-msgid "Use as default Compute storage?"
-msgstr "用作默认计算存储？"
+#, c-format
+msgid "%s added to Btrfs array %s."
+msgstr "%s 已加入 Btrfs 阵列 %s。"
 
 #: progs/installer.c
 msgid "Windows C: size in GiB:"
@@ -8768,7 +8840,7 @@ msgstr "摄像头"
 msgid "Directories"
 msgstr "共享目录"
 
-#: progs/packages.c
+#: progs/packages.c progs/settings.c
 msgid "Always"
 msgstr "默认共享"
 
@@ -8777,13 +8849,13 @@ msgid "Save and build"
 msgstr "保存并构建"
 
 #: progs/packages.c
+msgid "not looked up"
+msgstr "尚未查询"
+
+#: progs/packages.c
 #, c-format
 msgid ", the host has %.80s"
 msgstr "，宿主已安装 %.80s"
-
-#: progs/packages.c
-msgid "not looked up"
-msgstr "尚未查询"
 
 #: progs/packages.c
 msgid "not in the repositories; the AUR did not answer (no network?)"
@@ -9224,7 +9296,9 @@ msgstr "新容器"
 msgid ""
 "Up/Down: line   Enter: edit, choose or switch   Delete: remove a directory   "
 "Esc: back, not saved"
-msgstr "上下键: 选择行   Enter: 编辑、选择或切换   Delete: 移除目录   Esc: 返回（不保存）"
+msgstr ""
+"上下键: 选择行   Enter: 编辑、选择或切换   Delete: 移除目录   Esc: 返回（不保"
+"存）"
 
 #: progs/packages.c
 msgid "Search terms: letters, digits and @ . _ + -."
@@ -9308,7 +9382,6 @@ msgstr "从宿主卸载 %s（及其独占依赖）？"
 msgid "Install what the manifest names and remove what it does not?"
 msgstr "安装软件清单中列出的软件包，并卸载未列出的软件包？"
 
-#. TRANSLATORS: Space is the Space key; keep it.
 #: progs/packages.c
 msgid "Nothing is marked (Space marks)."
 msgstr "未勾选任何项目（按 Space 勾选）。"
@@ -9587,7 +9660,8 @@ msgstr ""
 msgid ""
 "Type to filter; F2: US   F3: Japanese JIS   F4: custom   Enter: apply   Esc: "
 "cancel"
-msgstr "输入以筛选；F2: 美式   F3: 日式 JIS   F4: 自定义   Enter: 应用   Esc: 取消"
+msgstr ""
+"输入以筛选；F2: 美式   F3: 日式 JIS   F4: 自定义   Enter: 应用   Esc: 取消"
 
 #: progs/rescue.c
 msgid "State is not verified. Rescan or inspect status first."
@@ -9883,6 +9957,34 @@ msgid "Close search"
 msgstr "关闭搜索"
 
 #: progs/search.c
+msgid "[File]"
+msgstr "[文件]"
+
+#: progs/search.c
+msgid "[Text]"
+msgstr "[文本]"
+
+#: progs/search.c
+msgid "[Doc]"
+msgstr "[文档]"
+
+#: progs/search.c
+msgid "[Img]"
+msgstr "[图片]"
+
+#: progs/search.c
+msgid "[Media]"
+msgstr "[媒体]"
+
+#: progs/search.c
+msgid "[Arc]"
+msgstr "[压缩包]"
+
+#: progs/search.c
+msgid "[Dir]"
+msgstr "[目录]"
+
+#: progs/search.c
 msgid "Term"
 msgstr "终端"
 
@@ -9928,36 +10030,8 @@ msgid "[App]"
 msgstr "[应用]"
 
 #: progs/search.c
-msgid "[Doc]"
-msgstr "[文档]"
-
-#: progs/search.c
-msgid "[Text]"
-msgstr "[文本]"
-
-#: progs/search.c
 msgid "[Match]"
 msgstr "[匹配]"
-
-#: progs/search.c
-msgid "[Dir]"
-msgstr "[目录]"
-
-#: progs/search.c
-msgid "[Img]"
-msgstr "[图片]"
-
-#: progs/search.c
-msgid "[Media]"
-msgstr "[媒体]"
-
-#: progs/search.c
-msgid "[Arc]"
-msgstr "[压缩包]"
-
-#: progs/search.c
-msgid "[File]"
-msgstr "[文件]"
 
 #: progs/search.c
 msgid "search"
@@ -10052,6 +10126,7 @@ msgid "%zu program · search service connected"
 msgid_plural "%zu programs · search service connected"
 msgstr[0] "%zu 个程序 · 已连接搜索服务"
 
+#. TRANSLATORS: key names (Enter, Ctrl+O, Tab, F1, Esc); keep them.
 #: progs/search.c
 msgid "Enter: open  Ctrl+O: folder  Tab: filter  F1: help  Esc: close"
 msgstr "Enter：打开  Ctrl+O：文件夹  Tab：筛选  F1：帮助  Esc：关闭"
@@ -10880,7 +10955,9 @@ msgstr "pid %d，自 %.24s 起"
 msgid ""
 "Default   > %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s  (Left/"
 "Right: switch)"
-msgstr "默认      > %-18.18s  %-7s  镜像=%-16.16s  GPU:%-3s  网络=%-11.11s  （左右键：切换）"
+msgstr ""
+"默认      > %-18.18s  %-7s  镜像=%-16.16s  GPU:%-3s  网络=%-11.11s  （左右"
+"键：切换）"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -10896,7 +10973,9 @@ msgstr "+ 设置默认工作容器…"
 msgid ""
 "Env       %c %-18.18s  %-7s  img=%-16.16s  GPU:%-3s  net=%-11.11s  "
 "mem=%-6.6s  %-38.38s  dev=%.80s"
-msgstr "容器      %c %-18.18s  %-7s  镜像=%-16.16s  GPU:%-3s  网络=%-11.11s  内存=%-6.6s  %-38.38s  设备=%.80s"
+msgstr ""
+"容器      %c %-18.18s  %-7s  镜像=%-16.16s  GPU:%-3s  网络=%-11.11s  内存"
+"=%-6.6s  %-38.38s  设备=%.80s"
 
 #: progs/settings-compute.inc
 #, c-format
@@ -11206,6 +11285,11 @@ msgstr "USB 设备"
 
 #: progs/settings-hwinfo.inc
 #, c-format
+msgid "%.2f / %.2f GiB (%d%%)"
+msgstr "%.2f / %.2f GiB（%d%%）"
+
+#: progs/settings-hwinfo.inc
+#, c-format
 msgid "System: %.52s, Linux %.44s"
 msgstr "系统：%.52s，Linux %.44s"
 
@@ -11311,11 +11395,6 @@ msgstr "CPU 安全漏洞缓解"
 #: progs/settings-hwinfo.inc
 msgid "System Memory Usage"
 msgstr "系统内存占用"
-
-#: progs/settings-hwinfo.inc
-#, c-format
-msgid "%.2f / %.2f GiB (%d%%)"
-msgstr "%.2f / %.2f GiB（%d%%）"
 
 #: progs/settings-hwinfo.inc
 msgid "Physical RAM"
@@ -12211,6 +12290,10 @@ msgid "%s — %s [%s]"
 msgstr "%s — %s [%s]"
 
 #: progs/settings-power.inc
+msgid "not reported"
+msgstr "未上报"
+
+#: progs/settings-power.inc
 #, c-format
 msgid "Removed (last in %.24s at %.20s)"
 msgstr "已拔出（上次位于 %.24s，%.20s）"
@@ -12230,10 +12313,6 @@ msgstr "上次电量"
 #: progs/settings-power.inc
 msgid "Health"
 msgstr "电池健康度"
-
-#: progs/settings-power.inc
-msgid "not reported"
-msgstr "未上报"
 
 #: progs/settings-power.inc
 msgid "Charge cycles"
@@ -12420,20 +12499,20 @@ msgid "Rose"
 msgstr "玫瑰色"
 
 #: progs/settings-theme.inc
-msgid "Accent color"
-msgstr "重点色"
-
-#: progs/settings-theme.inc
-msgid "Color scheme"
-msgstr "配色方案"
-
-#: progs/settings-theme.inc
 msgid "Custom"
 msgstr "自定义"
 
 #: progs/settings-theme.inc
 msgid "Scheme default"
 msgstr "跟随配色方案"
+
+#: progs/settings-theme.inc
+msgid "Accent color"
+msgstr "重点色"
+
+#: progs/settings-theme.inc
+msgid "Color scheme"
+msgstr "配色方案"
 
 #: progs/settings-theme.inc
 msgid "Colors saved, but not all desktop settings could be applied."
@@ -12571,6 +12650,58 @@ msgid "ON (OVMF)"
 msgstr "开启（OVMF）"
 
 #: progs/settings-vm.inc
+msgid "Memory:"
+msgstr "内存："
+
+#: progs/settings-vm.inc
+msgid "vCPUs:"
+msgstr "vCPU 数："
+
+#: progs/settings-vm.inc
+msgid "Disk bus:"
+msgstr "磁盘总线："
+
+#: progs/settings-vm.inc
+msgid "NIC model:"
+msgstr "网卡型号："
+
+#: progs/settings-vm.inc
+msgid "Network:"
+msgstr "网络："
+
+#: progs/settings-vm.inc
+msgid "OFF (isolated)"
+msgstr "关闭（隔离）"
+
+#: progs/settings-vm.inc
+msgid "ON (locachy-net)"
+msgstr "开启（locachy-net）"
+
+#: progs/settings-vm.inc
+msgid "Display backend:"
+msgstr "显示后端："
+
+#: progs/settings-vm.inc
+msgid "Freeze on switch:"
+msgstr "切换时冻结："
+
+#: progs/settings-vm.inc
+msgid "Install ISO:"
+msgstr "安装 ISO："
+
+#: progs/settings-vm.inc
+msgid "(auto from locachy-winiso / Enter: custom)"
+msgstr "（自动取自 locachy-winiso / Enter：自定义）"
+
+#: progs/settings-vm.inc
+msgid "(none / Enter: path to .iso)"
+msgstr "（无 / Enter：填写 .iso 路径）"
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO:"
+msgstr "virtio-win ISO："
+
+#: progs/settings-vm.inc
 #, c-format
 msgid "Create blank qcow2 (%d GiB)"
 msgstr "新建空白 qcow2（%d GiB）"
@@ -12597,10 +12728,6 @@ msgid "Guest OS profile:"
 msgstr "客户机系统："
 
 #: progs/settings-vm.inc
-msgid "Disk mode:"
-msgstr "磁盘方式："
-
-#: progs/settings-vm.inc
 msgid "New disk size:"
 msgstr "新磁盘大小："
 
@@ -12621,56 +12748,12 @@ msgid "Writable disk path:"
 msgstr "可写磁盘路径："
 
 #: progs/settings-vm.inc
-msgid "Install ISO:"
-msgstr "安装 ISO："
-
-#: progs/settings-vm.inc
-msgid "(auto from locachy-winiso / Enter: custom)"
-msgstr "（自动取自 locachy-winiso / Enter：自定义）"
-
-#: progs/settings-vm.inc
-msgid "(none / Enter: path to .iso)"
-msgstr "（无 / Enter：填写 .iso 路径）"
-
-#: progs/settings-vm.inc
-msgid "virtio-win ISO:"
-msgstr "virtio-win ISO："
-
-#: progs/settings-vm.inc
-msgid "Memory:"
-msgstr "内存："
-
-#: progs/settings-vm.inc
-msgid "vCPUs:"
-msgstr "vCPU 数："
-
-#: progs/settings-vm.inc
 msgid "UEFI firmware:"
 msgstr "UEFI 固件："
 
 #: progs/settings-vm.inc
 msgid "TPM 2.0 (swtpm):"
 msgstr "TPM 2.0（swtpm）："
-
-#: progs/settings-vm.inc
-msgid "Disk bus:"
-msgstr "磁盘总线："
-
-#: progs/settings-vm.inc
-msgid "Network:"
-msgstr "网络："
-
-#: progs/settings-vm.inc
-msgid "OFF (isolated)"
-msgstr "关闭（隔离）"
-
-#: progs/settings-vm.inc
-msgid "ON (locachy-net)"
-msgstr "开启（locachy-net）"
-
-#: progs/settings-vm.inc
-msgid "NIC model:"
-msgstr "网卡型号："
 
 #: progs/settings-vm.inc
 msgid "ON (tag: home)"
@@ -12687,14 +12770,6 @@ msgstr "保存并在 Home 中注册虚拟机应用"
 #: progs/settings-vm.inc
 msgid "Save VM App Settings"
 msgstr "保存虚拟机应用设置"
-
-#: progs/settings-vm.inc
-msgid "Freeze on switch:"
-msgstr "切换时冻结："
-
-#: progs/settings-vm.inc
-msgid "Display backend:"
-msgstr "显示后端："
 
 #: progs/settings-vm.inc
 msgid "Save Maintenance Windows VM Settings"
@@ -12784,21 +12859,6 @@ msgstr ""
 "配置系统内维护用 Windows 虚拟机的 /etc/locachy/containers/winmaint.conf。"
 
 #: progs/settings-vm.inc
-#, c-format
-msgid ""
-"Auto ISOs: Windows 11 %s, virtio-win %s (leave ISO fields blank to use "
-"automatically)."
-msgstr "自动 ISO：Windows 11 %s，virtio-win %s（ISO 栏留空即自动使用）。"
-
-#: progs/settings-vm.inc progs/settings.c
-msgid "installed"
-msgstr "已安装"
-
-#: progs/settings-vm.inc
-msgid "missing"
-msgstr "缺失"
-
-#: progs/settings-vm.inc
 msgid ""
 "Managed KVM virtual machine app registered in Home (runs as uid 1000 in its "
 "own cgroup)."
@@ -12815,11 +12875,26 @@ msgstr "Windows ISO 已就绪（Win11 %s + virtio-win）；ISO 栏留空即自�
 #: progs/settings-vm.inc
 #, c-format
 msgid ""
+"Auto ISOs: Windows 11 %s, virtio-win %s (leave ISO fields blank to use "
+"automatically)."
+msgstr "自动 ISO：Windows 11 %s，virtio-win %s（ISO 栏留空即自动使用）。"
+
+#: progs/settings-vm.inc
+#, c-format
+msgid ""
 "Auto ISOs: Windows 11 %s, virtio-win %s (download under Windows Installation "
 "Media or set paths below)."
 msgstr ""
 "自动 ISO：Windows 11 %s，virtio-win %s（可在“Windows 安装介质”中下载，或在下"
 "方设置路径）。"
+
+#: progs/settings-vm.inc progs/settings.c
+msgid "installed"
+msgstr "已安装"
+
+#: progs/settings-vm.inc
+msgid "missing"
+msgstr "缺失"
 
 #: progs/settings-vm.inc
 msgid "Desktop launcher settings for a compute micro-VM exported to Home."
@@ -12936,13 +13011,13 @@ msgstr "已开始下载 Windows 11 镜像（%s，任务 #%d）。关闭设置不
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Microsoft download check succeeded for %s."
-msgstr "微软下载服务检查通过（%s）。"
+msgid "Microsoft download check failed for %s (exit %d)."
+msgstr "微软下载服务检查失败（%s，退出码 %d）。"
 
 #: progs/settings-vm.inc
 #, c-format
-msgid "Microsoft download check failed for %s (exit %d)."
-msgstr "微软下载服务检查失败（%s，退出码 %d）。"
+msgid "Microsoft download check succeeded for %s."
+msgstr "微软下载服务检查通过（%s）。"
 
 #: progs/settings.c
 msgid "generic PC"
@@ -12979,6 +13054,22 @@ msgstr "主屏"
 #: progs/settings.c
 msgid "Right"
 msgstr "右侧"
+
+#: progs/settings.c
+msgid "90° clockwise"
+msgstr "顺时针 90°"
+
+#: progs/settings.c
+msgid "90° counterclockwise"
+msgstr "逆时针 90°"
+
+#: progs/settings.c
+msgid "No rotation"
+msgstr "不旋转"
+
+#: progs/settings.c
+msgid "Upside down"
+msgstr "上下颠倒"
 
 #. TRANSLATORS: Up/Down, Enter, Left, Tab, /, F1 and Ctrl+Q are key names; keep them.
 #: progs/settings.c
@@ -13028,16 +13119,6 @@ msgstr "无法渲染 %s：%s。"
 #, c-format
 msgid "cannot write %s"
 msgstr "无法写入 %s"
-
-#: progs/settings.c
-#, c-format
-msgid "Saved to %s; not in effect: %s."
-msgstr "已保存至 %s；未生效：%s。"
-
-#: progs/settings.c
-#, c-format
-msgid "Saved to %s and applied."
-msgstr "已保存至 %s 并生效。"
 
 #: progs/settings.c
 msgid ""
@@ -13123,11 +13204,8 @@ msgstr "圆形触摸板"
 msgid ""
 "Every touchpad scrolls around their edge: programs after home, the shared "
 "display from its next start."
-msgstr "所有触摸板沿边缘绕圈滚动：直连程序返回主页后生效，共享显示下次启动时生效。"
-
-#: progs/settings.c
-msgid "on"
-msgstr "开"
+msgstr ""
+"所有触摸板沿边缘绕圈滚动：直连程序返回主页后生效，共享显示下次启动时生效。"
 
 #: progs/settings.c
 msgid ""
@@ -13146,6 +13224,90 @@ msgstr "雷电链路在 locachy-net 内共享；正在更新防火墙..."
 #: progs/settings.c
 msgid "Thunderbolt link kept private to extended display; updating firewall..."
 msgstr "雷电链路保留为扩展屏专用；正在更新防火墙..."
+
+#: progs/settings.c
+msgid "Automatic rotation off."
+msgstr "自动旋转已关闭。"
+
+#: progs/settings.c
+msgid "Automatic rotation in tablet mode."
+msgstr "仅在平板模式下自动旋转。"
+
+#: progs/settings.c
+msgid "In tablet mode"
+msgstr "平板模式下"
+
+#: progs/settings.c
+msgid "Automatic rotation always on."
+msgstr "自动旋转始终开启。"
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad stay on."
+msgstr "内置键盘与触摸板保持启用。"
+
+#: progs/settings.c
+msgid "Stay on"
+msgstr "保持启用"
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad turn off in tablet mode."
+msgstr "内置键盘与触摸板将在平板模式下停用。"
+
+#: progs/settings.c
+msgid "Off in tablet mode"
+msgstr "平板模式下停用"
+
+#: progs/settings.c
+msgid "Always off"
+msgstr "始终停用"
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad stay off."
+msgstr "内置键盘与触摸板保持停用。"
+
+#: progs/settings.c
+msgid "On-screen keyboard off."
+msgstr "屏幕键盘已关闭。"
+
+#: progs/settings.c
+msgid "Manual only"
+msgstr "仅手动"
+
+#: progs/settings.c
+msgid "On-screen keyboard opens manually from the top bar."
+msgstr "屏幕键盘仅从顶栏手动开关。"
+
+#: progs/settings.c
+msgid "Auto in tablet mode"
+msgstr "平板模式下自动弹出"
+
+#: progs/settings.c
+msgid "On-screen keyboard appears automatically in tablet mode."
+msgstr "平板模式下将自动弹出屏幕键盘。"
+
+#: progs/settings.c
+msgid "Always auto"
+msgstr "始终自动弹出"
+
+#: progs/settings.c
+msgid "On-screen keyboard always appears automatically on text input."
+msgstr "输入文字时始终自动弹出屏幕键盘。"
+
+#: progs/settings.c
+msgid "Dock (resize windows)"
+msgstr "停靠（压缩窗口）"
+
+#: progs/settings.c
+msgid "On-screen keyboard docks and resizes windows above it."
+msgstr "屏幕键盘停靠在底部并自动调整窗口大小。"
+
+#: progs/settings.c
+msgid "Float over windows"
+msgstr "浮动覆盖窗口"
+
+#: progs/settings.c
+msgid "On-screen keyboard floats over windows without resizing them."
+msgstr "屏幕键盘浮动在窗口上方，不调整窗口大小。"
 
 #: progs/settings.c
 #, c-format
@@ -13452,11 +13614,6 @@ msgstr "%s：正在卸载 %s。"
 
 #: progs/settings.c
 #, c-format
-msgid "%s: not in %.200s%s%.160s."
-msgstr "%s：不在 %.200s 中%s%.160s。"
-
-#: progs/settings.c
-#, c-format
 msgid "queued (%d before it)"
 msgstr "已排队（前面还有 %d 个）"
 
@@ -13502,13 +13659,13 @@ msgid "Kernel package choice did not finish; see %s."
 msgstr "内核软件包选择未完成；请查看 %s。"
 
 #: progs/settings.c
-msgid "Package update finished."
-msgstr "软件包更新已完成。"
-
-#: progs/settings.c
 #, c-format
 msgid "Package update did not finish; see %s."
 msgstr "软件包更新未完成；请查看 %s。"
+
+#: progs/settings.c
+msgid "Package update finished."
+msgstr "软件包更新已完成。"
 
 #: progs/settings.c
 msgid "Faces are computed on the CPU now."
@@ -13535,13 +13692,13 @@ msgstr "无法安装 %s；详见 %s。"
 
 #: progs/settings.c
 #, c-format
-msgid "Could not switch %s; see %s."
-msgstr "无法切换 %s；详见 %s。"
+msgid "Could not remove %s; see %s."
+msgstr "无法卸载 %s；详见 %s。"
 
 #: progs/settings.c
 #, c-format
-msgid "Could not remove %s; see %s."
-msgstr "无法卸载 %s；详见 %s。"
+msgid "Could not switch %s; see %s."
+msgstr "无法切换 %s；详见 %s。"
 
 #: progs/settings.c
 msgid "Core repositories"
@@ -13764,13 +13921,13 @@ msgid ""
 msgstr "新网络及未单独设置的已保存网络：%s，下次连接时生效。"
 
 #: progs/settings.c
-msgid "Tailscale: logged in."
-msgstr "Tailscale：已登录。"
-
-#: progs/settings.c
 #, c-format
 msgid "Tailscale login failed (status %d)."
 msgstr "Tailscale 登录失败（状态 %d）。"
+
+#: progs/settings.c
+msgid "Tailscale: logged in."
+msgstr "Tailscale：已登录。"
 
 #: progs/settings.c
 #, c-format
@@ -13809,7 +13966,6 @@ msgstr "fprintd-enroll 已终止"
 msgid "%s   Enter: sign in again"
 msgstr "%s   Enter: 重新登录"
 
-#. TRANSLATORS: %s lists cloud drives and their states; Enter is the key; keep it.
 #: progs/settings.c
 #, c-format
 msgid "%s%s   Enter: configure (rclone config)"
@@ -13999,7 +14155,6 @@ msgstr "已保存至 %s。"
 msgid "(a file of its own)"
 msgstr "（独立文件）"
 
-#. TRANSLATORS: Enter is the Enter key; keep it.
 #: progs/settings.c
 msgid ""
 "Automatic paused: Tor carries the network, so ipinfo.io is not asked. Enter: "
@@ -14806,24 +14961,6 @@ msgid "Setting Windows to start first..."
 msgstr "正在将 Windows 设为优先启动..."
 
 #: progs/settings.c
-msgid ""
-"Enter: LOCachy starts first again (Windows stays in the firmware boot menu)."
-msgstr "Enter：让 LOCachy 重新优先启动（Windows 仍保留在固件启动菜单中）。"
-
-#: progs/settings.c
-msgid ""
-"Enter, twice: Windows starts first on every restart until switched back "
-"(LOCachy stays second)."
-msgstr ""
-"连续按两次 Enter：在切回之前每次重启都优先启动 Windows（LOCachy 排在第二）。"
-
-#: progs/settings.c
-msgid ""
-"Enter, twice: Windows starts first until switched back, and the computer "
-"restarts now."
-msgstr "连续按两次 Enter：在切回之前默认优先启动 Windows，并立即重启电脑。"
-
-#: progs/settings.c
 #, c-format
 msgid "Could not heal UEFI boot order: %s"
 msgstr "无法修复 UEFI 启动顺序：%s"
@@ -15014,6 +15151,11 @@ msgid "Removing NVIDIA GPU unlock and rebuilding the boot image..."
 msgstr "正在卸载 NVIDIA 独显解锁并重建启动镜像……"
 
 #: progs/settings.c
+#, c-format
+msgid "Storage operation failed: %s"
+msgstr "存储操作失败：%s"
+
+#: progs/settings.c
 msgid "Storage volume mounted."
 msgstr "存储卷已挂载。"
 
@@ -15040,11 +15182,6 @@ msgstr "存储卷已从 LOCachy 解绑（磁盘数据保留）。"
 #: progs/settings.c
 msgid "Storage operation finished."
 msgstr "存储操作已完成。"
-
-#: progs/settings.c
-#, c-format
-msgid "Storage operation failed: %s"
-msgstr "存储操作失败：%s"
 
 #: progs/settings.c
 msgid "the system disk"
@@ -15314,6 +15451,10 @@ msgid "Display & Monitor"
 msgstr "显示和监视器"
 
 #: progs/settings.c
+msgid "Tablet Mode"
+msgstr "平板模式"
+
+#: progs/settings.c
 msgid "NVIDIA GPU"
 msgstr "NVIDIA 独显"
 
@@ -15474,6 +15615,18 @@ msgid "Edge activation dwell"
 msgstr "边缘触发停留时间"
 
 #: progs/settings.c
+msgid "English completion mode"
+msgstr "英文补全模式"
+
+#: progs/settings.c
+msgid "English completion mode off."
+msgstr "英文补全模式已关闭。"
+
+#: progs/settings.c
+msgid "English completion mode on."
+msgstr "英文补全模式已开启。"
+
+#: progs/settings.c
 msgid "Screen brightness"
 msgstr "屏幕亮度"
 
@@ -15513,6 +15666,50 @@ msgstr "扩展屏仅接受已配对设备；下次会话生效。"
 msgid ""
 "Extended display allows one-time pairing codes; applies on next session."
 msgstr "扩展屏允许一次性配对码；下次会话生效。"
+
+#: progs/settings.c
+msgid "Tablet mode"
+msgstr "平板模式"
+
+#: progs/settings.c
+msgid "Automatic rotation"
+msgstr "自动旋转"
+
+#: progs/settings.c
+msgid "Built-in keyboard and touchpad"
+msgstr "内置键盘与触摸板"
+
+#: progs/settings.c
+msgid "Ignore the lid in tablet mode"
+msgstr "平板模式下忽略合盖"
+
+#: progs/settings.c
+msgid "Lid close is ignored in tablet mode."
+msgstr "平板模式下将忽略合盖开关。"
+
+#: progs/settings.c
+msgid "Lid close locks and sleeps as usual in tablet mode."
+msgstr "平板模式下合盖仍照常锁屏与休眠。"
+
+#: progs/settings.c
+msgid "On-screen keyboard"
+msgstr "屏幕键盘"
+
+#: progs/settings.c
+msgid ""
+"Left/Right: choose when the on-screen keyboard appears automatically (always "
+"toggleable from the top bar unless off)."
+msgstr "左右键：选择屏幕键盘何时自动弹出（非关闭状态下可随时从顶栏开关）。"
+
+#: progs/settings.c
+msgid "On-screen keyboard placement"
+msgstr "屏幕键盘停靠方式"
+
+#: progs/settings.c
+msgid ""
+"Left/Right: dock shrinks windows above the keyboard; float places it over "
+"windows without resizing them."
+msgstr "左右键：停靠会把窗口压缩到键盘上方；浮动则直接覆盖而不改变窗口大小。"
 
 #: progs/settings.c
 msgid "NVIDIA driver (DKMS)"
@@ -15992,6 +16189,18 @@ msgid "No global search key"
 msgstr "未设置全局搜索快捷键"
 
 #: progs/settings.c
+msgid "Tablet mode key"
+msgstr "平板模式快捷键"
+
+#: progs/settings.c
+msgid "Enter: press a new tablet mode key   Delete: none"
+msgstr "Enter: 按下新平板模式快捷键   Delete: 无"
+
+#: progs/settings.c
+msgid "No tablet mode key"
+msgstr "未设置平板模式快捷键"
+
+#: progs/settings.c
 msgid "Search index service"
 msgstr "搜索索引服务"
 
@@ -16014,22 +16223,6 @@ msgstr "文档内容索引已关闭（仅索引文件名）。"
 #: progs/settings.c
 msgid "Document content indexing on."
 msgstr "文档内容索引已开启。"
-
-#: progs/settings.c
-msgid "English completion mode"
-msgstr "英文补全模式"
-
-#: progs/settings.c
-msgid "English completion mode off."
-msgstr "英文补全模式已关闭。"
-
-#: progs/settings.c
-msgid "English completion mode on."
-msgstr "英文补全模式已开启。"
-
-#: progs/settings.c
-msgid "  (input method not installed)"
-msgstr "  （未安装输入法）"
 
 #: progs/settings.c
 msgid "Network time off: Enter on Date and time sets the clock."
@@ -16569,6 +16762,10 @@ msgid_plural "%d min"
 msgstr[0] "%d 分钟"
 
 #: progs/settings.c
+msgid "  (input method not installed)"
+msgstr "  （未安装输入法）"
+
+#: progs/settings.c
 msgid "  (search service off)"
 msgstr "  （搜索服务已关闭）"
 
@@ -16866,6 +17063,14 @@ msgid "rebuilding..."
 msgstr "正在重新构建…"
 
 #: progs/settings.c
+msgid "This machine has no tablet mode"
+msgstr "本机不支持平板模式"
+
+#: progs/settings.c
+msgid "No built-in devices are declared"
+msgstr "未声明内置设备"
+
+#: progs/settings.c
 #, c-format
 msgid "Screen %-12.12s (disconnected)"
 msgstr "显示器 %-12.12s（未连接）"
@@ -16897,6 +17102,25 @@ msgstr "显示器 %-10.10s 缩放比例："
 #: progs/settings.c
 msgid "  (text and windows)"
 msgstr "  （文字与窗口）"
+
+#: progs/settings.c
+#, c-format
+msgid "Laptop %-10.10s Rotation:"
+msgstr "内置屏幕 %-10.10s 旋转方向："
+
+#: progs/settings.c
+#, c-format
+msgid "Screen %-10.10s Rotation:"
+msgstr "显示器 %-10.10s 旋转方向："
+
+#: progs/settings.c
+#, c-format
+msgid "Automatic (%s)"
+msgstr "自动（%s）"
+
+#: progs/settings.c
+msgid "Automatic"
+msgstr "自动"
 
 #: progs/settings.c
 #, c-format
@@ -16953,11 +17177,26 @@ msgid "Tor is on: switch it off on the line below before removing it."
 msgstr "Tor 已开启：卸载前请先在下方行将其关闭。"
 
 #: progs/settings.c
+#, c-format
+msgid "%s: not in %.200s%s%.160s."
+msgstr "%s：不在 %.200s 中%s%.160s。"
+
+#: progs/settings.c
 msgid ""
 "No camera: face recognition needs one (an infrared one, as for Windows "
 "Hello)."
 msgstr ""
 "未检测到摄像头：人脸识别需要摄像头（如支持 Windows Hello 的红外摄像头）。"
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s; not in effect: %s."
+msgstr "已保存至 %s；未生效：%s。"
+
+#: progs/settings.c
+#, c-format
+msgid "Saved to %s and applied."
+msgstr "已保存至 %s 并生效。"
 
 #: progs/settings.c
 #, c-format
@@ -16996,12 +17235,12 @@ msgid "Tailscale: %.140s."
 msgstr "Tailscale：%.140s。"
 
 #: progs/settings.c
-msgid "Clash off: the network goes through Tor alone."
-msgstr "Clash 已关闭：网络仅经由 Tor。"
-
-#: progs/settings.c
 msgid "Clash off: the network goes direct."
 msgstr "Clash 已关闭：网络直连。"
+
+#: progs/settings.c
+msgid "Clash off: the network goes through Tor alone."
+msgstr "Clash 已关闭：网络仅经由 Tor。"
 
 #: progs/settings.c
 msgid "Clash TUN: every container on the network goes through it."
@@ -17313,12 +17552,35 @@ msgid "Never locked for want of input (the lock key and the lid still lock)."
 msgstr "空闲时从不自动锁屏（锁屏快捷键与合盖仍会锁屏）。"
 
 #: progs/settings.c
+msgid "This machine has no tablet mode."
+msgstr "本机不支持平板模式。"
+
+#: progs/settings.c
+msgid ""
+"Cannot reach process 1 to switch tablet mode; use the top bar button on the "
+"shared display."
+msgstr "无法联系进程 1 以切换平板模式；请使用共享桌面顶部状态栏的平板按钮。"
+
+#: progs/settings.c
+msgid "Tablet mode off."
+msgstr "平板模式已关闭。"
+
+#: progs/settings.c
+msgid "Tablet mode on."
+msgstr "平板模式已开启。"
+
+#: progs/settings.c
 msgid "Saved native CPU auto-optimization; press Enter to rebuild LOCachy now."
 msgstr "已保存本机指令集自动优化；按 Enter 立即重新构建 LOCachy。"
 
 #: progs/settings.c
 msgid "Saved portable baseline ISA; press Enter to rebuild LOCachy now."
 msgstr "已保存通用基准指令集；按 Enter 立即重新构建 LOCachy。"
+
+#: progs/settings.c
+msgid ""
+"No built-in devices are declared in the machine profile (internal_input)."
+msgstr "机型配置中未声明内置设备（internal_input）。"
 
 #: progs/settings.c
 msgid "automatic; keeps explicit display-card choices"
@@ -17361,6 +17623,24 @@ msgid "Enter: create the Maintenance Windows partition with the size above."
 msgstr "Enter：按上方大小创建维护用 Windows 分区。"
 
 #: progs/settings.c
+msgid ""
+"Enter: LOCachy starts first again (Windows stays in the firmware boot menu)."
+msgstr "Enter：让 LOCachy 重新优先启动（Windows 仍保留在固件启动菜单中）。"
+
+#: progs/settings.c
+msgid ""
+"Enter, twice: Windows starts first on every restart until switched back "
+"(LOCachy stays second)."
+msgstr ""
+"连续按两次 Enter：在切回之前每次重启都优先启动 Windows（LOCachy 排在第二）。"
+
+#: progs/settings.c
+msgid ""
+"Enter, twice: Windows starts first until switched back, and the computer "
+"restarts now."
+msgstr "连续按两次 Enter：在切回之前默认优先启动 Windows，并立即重启电脑。"
+
+#: progs/settings.c
 msgid "Installed   Delete, twice: remove it"
 msgstr "已安装   连按两次 Delete: 卸载"
 
@@ -17381,14 +17661,6 @@ msgid "Enter, then Left/Right: change it   Enter again: done"
 msgstr "Enter 后用 Left/Right 修改   再按 Enter: 完成"
 
 #: progs/settings.c
-msgid "Left/Right: choose   Enter: do it   Esc: leave it"
-msgstr "Left/Right: 选择   Enter: 执行   Esc: 不做"
-
-#: progs/settings.c
-msgid "Left/Right: change   Enter or Esc: done"
-msgstr "Left/Right: 修改   Enter 或 Esc: 完成"
-
-#: progs/settings.c
 msgid "No wallpaper; the shared display shows that when it is next shown."
 msgstr "已取消壁纸；共享桌面下次显示时生效。"
 
@@ -17397,12 +17669,12 @@ msgid "Applying the kernel choice through the host package manifest..."
 msgstr "正在通过宿主软件清单应用内核选择…"
 
 #: progs/settings.c
-msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
-msgstr "正在后台按所选 CPU 优化重新构建 LOCachy…"
-
-#: progs/settings.c
 msgid "Cannot start rebuild job."
 msgstr "无法启动重新构建任务。"
+
+#: progs/settings.c
+msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
+msgstr "正在后台按所选 CPU 优化重新构建 LOCachy…"
 
 #: progs/settings.c
 msgid "Ranking the mirrors (reflector, rate-mirrors)..."
@@ -17515,6 +17787,14 @@ msgstr "%s：无，已保存并生效。"
 #, c-format
 msgid "%s: saved and applied."
 msgstr "%s：已保存并生效。"
+
+#: progs/settings.c
+msgid "Left/Right: change   Enter or Esc: done"
+msgstr "Left/Right: 修改   Enter 或 Esc: 完成"
+
+#: progs/settings.c
+msgid "Left/Right: choose   Enter: do it   Esc: leave it"
+msgstr "Left/Right: 选择   Enter: 执行   Esc: 不做"
 
 #: progs/settings.c
 #, c-format
@@ -18095,22 +18375,6 @@ msgstr "此文档没有表单。"
 msgid "The Arrow tool needs line endings, which cannot be set yet."
 msgstr "箭头工具需要设置线端样式，暂不支持。"
 
-#: progs/view-pdf-ui.inc
-msgid "Validity: unavailable (no signature verifier here: not checked)"
-msgstr "有效性：不可用（无签名验证程序，未检查）"
-
-#: progs/view-pdf-ui.inc
-msgid "The signature could not be verified."
-msgstr "无法验证该签名。"
-
-#: progs/view-pdf-ui.inc
-msgid "Certificate has not yet been verified."
-msgstr "证书尚未验证。"
-
-#: progs/view-pdf-ui.inc
-msgid "Unknown issue with Certificate or corrupted data."
-msgstr "证书存在未知问题或数据已损坏。"
-
 #. TRANSLATORS: %d is the page number where the signature field is located.
 #: progs/view-pdf-ui.inc
 #, c-format
@@ -18142,6 +18406,22 @@ msgstr "修订 %d：由 %.200s 签名"
 #: progs/view-pdf-ui.inc
 msgid "(the name the document gives, not verified)"
 msgstr "（文档所列名称，未经验证）"
+
+#: progs/view-pdf-ui.inc
+msgid "The signature could not be verified."
+msgstr "无法验证该签名。"
+
+#: progs/view-pdf-ui.inc
+msgid "Validity: unavailable (no signature verifier here: not checked)"
+msgstr "有效性：不可用（无签名验证程序，未检查）"
+
+#: progs/view-pdf-ui.inc
+msgid "Certificate has not yet been verified."
+msgstr "证书尚未验证。"
+
+#: progs/view-pdf-ui.inc
+msgid "Unknown issue with Certificate or corrupted data."
+msgstr "证书存在未知问题或数据已损坏。"
 
 #: progs/view-pdf-ui.inc
 msgid "Changes: none since signing"
@@ -20388,3 +20668,4 @@ msgstr "显示更多详情..."
 #~ msgid ""
 #~ "Tor off, but its firewall is still there: nothing goes out (%s remove)."
 #~ msgstr "Tor 已关闭，但其防火墙仍在：所有外联已阻断（%s remove）。"
+

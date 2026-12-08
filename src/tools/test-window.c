@@ -1,7 +1,9 @@
 /* A C Wayland test client that can minimize its only window: test-window
- * [--minimize | --title TITLE [APP_ID [DIALOG_APP_ID]]]. With DIALOG_APP_ID,
- * a second window opens after the first, its child (xdg_toplevel.set_parent),
- * as a dialog another program draws for it (a portal's file chooser). */
+ * [--striped] [--minimize | --title TITLE [APP_ID [DIALOG_APP_ID]]]. With
+ * --striped, the 160x100 surface paints four distinct quadrant colours so
+ * tests can verify upright orientation. With DIALOG_APP_ID, a second window
+ * opens after the first, its child (xdg_toplevel.set_parent), as a dialog
+ * another program draws for it (a portal's file chooser). */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -151,8 +153,20 @@ int main(int argc, char **argv)
     if (pixels == MAP_FAILED) {
         return 3;
     }
-    for (int i = 0; i < 160 * 100; i++) {
-        pixels[i] = 0xff4488cc;
+    int striped = argc > 1 && strcmp(argv[1], "--striped") == 0;
+    if (striped) {
+        argv++;
+        argc--;
+    }
+    for (int y = 0; y < 100; y++) {
+        for (int x = 0; x < 160; x++) {
+            /* Default solid 4488cc; --striped puts distinct colours in the four
+             * quadrants (TL red, TR green, BL blue, BR yellow) to catch any
+             * rotation or flip in screenshots and overview thumbnails. */
+            pixels[y * 160 + x] = !striped ? 0xff4488ccu :
+                y < 50 ? (x < 80 ? 0xffe02020u : 0xff20c040u) :
+                         (x < 80 ? 0xff2060e0u : 0xffe0c020u);
+        }
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 160 * 100 * 4);
     buffer = wl_shm_pool_create_buffer(pool, 0, 160, 100, 160 * 4, WL_SHM_FORMAT_ARGB8888);

@@ -38,6 +38,7 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s)
         { "key=\"HOME-KEY\"", "key_home", s->home },
         { "key=\"LOCK-KEY\"", "key_lock", s->lock },
         { "key=\"SEARCH-KEY\"", "key_search", s->search },
+        { "key=\"TABLET-KEY\"", "key_tablet", s->tablet },
         { "key=\"IME-KEY\"", NULL, s->ime },
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {

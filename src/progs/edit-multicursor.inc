@@ -29,19 +29,6 @@ struct edit_multicursor {
 };
 static struct doc *mc_transaction_doc;
 
-static struct mc_caret mc_primary(const struct tab *t)
-{
-    return (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 };
-}
-static void mc_put_primary(struct tab *t, const struct mc_caret *c)
-{
-    t->cursor = c->cursor; t->anchor = c->anchor; t->goal = c->goal;
-}
-static void mc_promote(struct tab *t, struct edit_multicursor *m, size_t i)
-{
-    if (i) { struct mc_caret old = m->carets[0]; m->carets[0] = m->carets[i]; m->carets[i] = old; }
-    mc_put_primary(t, m->carets);
-}
 static int mc_reserve(struct edit_multicursor *m, size_t n)
 {
     if (n <= m->capacity) return 1;
@@ -59,33 +46,35 @@ static struct edit_multicursor *mc_state(struct tab *t)
         t->mc = calloc(1, sizeof *t->mc);
         if (!t->mc || !mc_reserve(t->mc, 1)) { free(t->mc); t->mc = NULL; return NULL; }
         t->mc->n = 1;
-        t->mc->carets[0] = mc_primary(t);
+        t->mc->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 };
     }
     if (!t->mc->busy) {
-        int col = t->mc->carets[0].column, anchor_col = t->mc->carets[0].anchor_column;
-        t->mc->carets[0] = mc_primary(t);
-        t->mc->carets[0].column = col; t->mc->carets[0].anchor_column = anchor_col;
+        t->mc->carets[0].cursor = t->cursor; t->mc->carets[0].anchor = t->anchor; t->mc->carets[0].goal = t->goal;
     }
     return t->mc;
 }
 static size_t mc_count(const struct tab *t) { return t && t->mc ? t->mc->n : 1; }
 static int mc_block(const struct tab *t) { return t && t->mc && t->mc->block; }
-/* Drops history entry i; the others keep their order. */
-static void mc_history_remove(struct edit_multicursor *m, size_t i)
+static void mc_promote(struct tab *t, struct edit_multicursor *m, size_t i)
 {
-    free(m->history[i].before.carets); free(m->history[i].after.carets);
-    memmove(m->history + i, m->history + i + 1, (--m->nhistory - i) * sizeof *m->history);
+    if (i) { struct mc_caret old = m->carets[0]; m->carets[0] = m->carets[i]; m->carets[i] = old; }
+    t->cursor = m->carets[0].cursor; t->anchor = m->carets[0].anchor; t->goal = m->carets[0].goal;
 }
-static void mc_forget_history(struct edit_multicursor *m)
+static void mc_history_drop(struct edit_multicursor *m, size_t from, int all)
 {
-    while (m->nhistory) mc_history_remove(m, m->nhistory - 1);
-    free(m->history); m->history = NULL;
+    if (all) {
+        for (size_t i = 0; i < m->nhistory; i++) { free(m->history[i].before.carets); free(m->history[i].after.carets); }
+        free(m->history); m->history = NULL; m->nhistory = 0;
+        return;
+    }
+    free(m->history[from].before.carets); free(m->history[from].after.carets);
+    memmove(m->history + from, m->history + from + 1, (--m->nhistory - from) * sizeof *m->history);
 }
 static void mc_free(struct tab *t)
 {
     struct edit_multicursor *m = t->mc;
     if (!m) return;
-    mc_forget_history(m);
+    mc_history_drop(m, 0, 1);
     free(m->needle); free(m->carets); free(m);
     t->mc = NULL;
 }
@@ -93,7 +82,7 @@ static void mc_clear(struct tab *t)
 {
     if (!t || !t->mc) return;
     struct edit_multicursor *m = t->mc;
-    m->n = 1; m->rectangle = 0; m->carets[0] = mc_primary(t);
+    m->n = 1; m->rectangle = 0; m->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 };
     free(m->needle); m->needle = NULL; m->needle_len = 0; m->skip = 0;
 }
 static void mc_deselect(struct tab *t)
@@ -111,18 +100,8 @@ static void mc_select_all(struct tab *t)
 {
     if (!t) return;
     mc_clear(t);
-    t->anchor = 0;
-    t->cursor = doc_len(t->doc);
+    t->anchor = 0; t->cursor = doc_len(t->doc);
     set_primary(t);
-}
-static int mc_active(const struct tab *t)
-{
-    return t && t->mc && !t->mc->busy && (t->mc->n > 1 || t->mc->rectangle);
-}
-static void mc_remove_at(struct edit_multicursor *m, size_t i)
-{
-    memmove(m->carets + i, m->carets + i + 1, (m->n - i - 1) * sizeof *m->carets);
-    m->n--;
 }
 /* Collapse duplicate carets and overlapping selections BEFORE applying edits.
  * Adjacent ranges stay separate: replacing adjacent selected words is valid. */
@@ -140,11 +119,11 @@ static void mc_normalize(struct tab *t)
                 int forward = m->carets[i].cursor >= m->carets[i].anchor;
                 m->carets[i].anchor = forward ? a : b;
                 m->carets[i].cursor = forward ? b : a;
-                mc_remove_at(m, j);
+                memmove(m->carets + j, m->carets + j + 1, (--m->n - j) * sizeof *m->carets);
             } else j++;
         }
     }
-    mc_put_primary(t, m->carets);
+    mc_promote(t, m, 0);
 }
 static int mc_add(struct tab *t, struct mc_caret c, int make_primary)
 {
@@ -167,7 +146,7 @@ static void mc_moved(struct tab *t, size_t at, size_t removed, size_t inserted)
     if (!m) return;
     if (!t->doc->open && !t->doc->done && !t->doc->count) {
         /* Loading/reloading replaces the buffer and clears document undo. */
-        mc_forget_history(m); m->n = 1; m->rectangle = 0;
+        mc_history_drop(m, 0, 1); m->n = 1; m->rectangle = 0;
         m->carets[0].column = m->carets[0].anchor_column = -1;
         free(m->needle); m->needle = NULL; m->needle_len = 0; m->skip = 0;
     }
@@ -189,15 +168,6 @@ static int mc_snapshot_take(struct tab *t, struct mc_snapshot *out)
     if (!out->carets) return 0;
     memcpy(out->carets, m->carets, m->n * sizeof *out->carets);
     return 1;
-}
-static void mc_snapshot_restore(struct tab *t, const struct mc_snapshot *snap)
-{
-    struct edit_multicursor *m = mc_state(t);
-    if (!m || !snap->n || !mc_reserve(m, snap->n)) return;
-    memcpy(m->carets, snap->carets, snap->n * sizeof *m->carets);
-    m->n = snap->n; m->block = snap->block; m->rectangle = snap->rectangle;
-    m->acol = snap->acol; m->ccol = snap->ccol; m->aline = snap->aline; m->cline = snap->cline;
-    mc_put_primary(t, m->carets);
 }
 /* Screen/layout columns, never UTF-8 bytes. Tabs use the same stops and
  * grapheme widths as edit.c's renderer and hit testing. */
@@ -231,7 +201,7 @@ static void mc_rectangle(struct tab *t)
         m->n++;
     }
     m->rectangle = 1;
-    mc_put_primary(t, m->carets);
+    mc_promote(t, m, 0);
 }
 static void mc_toggle_block(struct tab *t)
 {
@@ -282,9 +252,9 @@ static void mc_line_ends(int s, struct tab *t)
         }
     }
     free(original);
-    if (!m->n) { m->n = 1; m->carets[0] = mc_primary(t); }
+    if (!m->n) { m->n = 1; m->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 }; }
     for (size_t i = 0; i < m->n; i++) if (line_of(t->doc, m->carets[i].cursor) == primary_line) { mc_promote(t, m, i); break; }
-    mc_put_primary(t, m->carets);
+    mc_promote(t, m, 0);
     mc_normalize(t);
     doc_safe_point(t->doc); show_cursor(s, t, 0);
 }
@@ -293,8 +263,9 @@ static void mc_remove_empty(struct tab *t)
     struct edit_multicursor *m = mc_state(t);
     if (!m) return;
     for (size_t i = m->n; i-- > 0;)
-        if (m->n > 1 && !buffer_line_length(&t->doc->buf, line_of(t->doc, m->carets[i].cursor))) mc_remove_at(m, i);
-    mc_put_primary(t, m->carets);
+        if (m->n > 1 && !buffer_line_length(&t->doc->buf, line_of(t->doc, m->carets[i].cursor)))
+            memmove(m->carets + i, m->carets + i + 1, (--m->n - i) * sizeof *m->carets);
+    mc_promote(t, m, 0);
 }
 static void mc_occurrence(int s, struct tab *t, int all)
 {
@@ -317,7 +288,7 @@ static void mc_occurrence(int s, struct tab *t, int all)
         if (!m->needle) return;
         m->needle_len = b - a;
         t->anchor = a; t->cursor = b;
-        m->carets[0] = mc_primary(t);
+        m->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 };
         for (size_t i = 1; i < m->n; i++) if (m->carets[i].anchor == m->carets[i].cursor)
             word_at(t->doc, m->carets[i].cursor, &m->carets[i].anchor, &m->carets[i].cursor);
         if (!all) { set_primary(t); return; }
@@ -325,7 +296,7 @@ static void mc_occurrence(int s, struct tab *t, int all)
     const char *text = buffer_text(&t->doc->buf);
     size_t length = doc_len(t->doc), start = t->cursor, search_at = start;
     if (all) { m->n = 1; search_at = 0; }
-    else if (m->skip) { if (m->n > 1) mc_remove_at(m, 0); else m->n = 0; m->skip = 0; }
+    else if (m->skip) { if (m->n > 1) memmove(m->carets, m->carets + 1, (--m->n) * sizeof *m->carets); else m->n = 0; m->skip = 0; }
     int wrapped = 0;
     while (search_at <= length && m->needle_len <= length - search_at) {
         const char *found = memmem(text + search_at, length - search_at, m->needle, m->needle_len);
@@ -349,7 +320,7 @@ static void mc_occurrence(int s, struct tab *t, int all)
         m->carets[m->n++] = (struct mc_caret){ b, a, -1, -1, -1 };
         if (!all) { mc_promote(t, m, m->n - 1); break; }
     }
-    if (!m->n) { t->anchor = t->cursor; m->n = 1; m->carets[0] = mc_primary(t); }
+    if (!m->n) { t->anchor = t->cursor; m->n = 1; m->carets[0] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 }; }
     m->rectangle = 0;
     doc_safe_point(t->doc); set_primary(t); show_cursor(s, t, 0);
 }
@@ -372,9 +343,7 @@ static void mc_one(struct tab *t, const struct mc_request *r)
     case MC_NEWLINE: newline(r->s, t, r->arg); break;
     case MC_BACKSPACE: key_backspace(r->s, t); break;
     case MC_DELETE: key_delete(r->s, t); break;
-    case MC_WORD:
-        if (has_sel(t)) remove_selection(t); else delete_word(r->s, t, r->arg);
-        break;
+    case MC_WORD: if (has_sel(t)) remove_selection(t); else delete_word(r->s, t, r->arg); break;
     case MC_LINES: delete_lines(r->s, t); break;
     case MC_INDENT: indent_selection(t, r->arg); break;
     case MC_TAB: key_tab(r->s, t); break;
@@ -395,31 +364,6 @@ static void mc_one(struct tab *t, const struct mc_request *r)
     case MC_BRACKET: to_bracket(r->s, t, r->arg); break;
     }
 }
-/* A rectangle boundary through a tab selects cells, not an arbitrary byte.
- * Expand only tabs crossed by its edges; preserve all text outside the block.
- * Wide/combined glyphs remain indivisible. Padding is needed only for insert. */
-static void mc_materialize(struct tab *t, struct mc_caret *c, int insert)
-{
-    struct doc *d = t->doc;
-    size_t line = line_of(d, c->cursor), end = line_end(d, line);
-    int lo = MIN(c->column, c->anchor_column), hi = MAX(c->column, c->anchor_column), x = 0;
-    for (size_t p = line_start(d, line); p < end;) {
-        int w; uint32_t cp;
-        size_t next = cluster(d, p, end, x, &w, &cp);
-        if (cp == '\t' && ((lo > x && lo < x + w) || (hi > x && hi < x + w))) {
-            char ws[TAB_WIDTH]; memset(ws, ' ', sizeof ws);
-            doc_remove(d, p, next - p); doc_insert(d, p, ws, (size_t)w);
-            end = line_end(d, line); next = p + (size_t)w;
-        }
-        x += w; p = next;
-    }
-    if (insert && x < lo) {
-        char *ws = malloc((size_t)(lo - x));
-        if (ws) { memset(ws, ' ', (size_t)(lo - x)); doc_insert(d, end, ws, (size_t)(lo - x)); free(ws); }
-    }
-    t->anchor = mc_at_column(d, line, c->anchor_column);
-    t->cursor = mc_at_column(d, line, c->column);
-}
 struct mc_order { size_t i, at; };
 static int mc_order_desc(const void *a, const void *b)
 {
@@ -438,7 +382,7 @@ static struct mc_history *mc_history_begin(struct tab *t, size_t group)
     struct edit_multicursor *m = mc_state(t);
     if (!m) return NULL;
     for (size_t i = 0; i < m->nhistory;) {
-        if (m->history[i].group >= group) mc_history_remove(m, i);
+        if (m->history[i].group >= group) mc_history_drop(m, i, 0);
         else i++;
     }
     struct mc_history *h = realloc(m->history, (m->nhistory + 1) * sizeof *h);
@@ -461,7 +405,7 @@ static void mc_finish_history(struct doc *d, size_t group)
         struct mc_history *h = &m->history[m->nhistory - 1];
         if (h->group != group) continue;
         if (d->done > group) { h->token = d->groups[group].items; mc_snapshot_take(v, &h->after); }
-        else mc_history_remove(m, m->nhistory - 1);
+        else mc_history_drop(m, m->nhistory - 1, 0);
     }
 }
 /* Single-caret edits in another split must snapshot dormant multicarets too.
@@ -471,8 +415,10 @@ static void mc_doc_begin(struct doc *d, size_t c, size_t a)
     if (d == mc_transaction_doc) return;
     if (d == mc_normal_doc) { mc_normal_depth++; return; }
     mc_normal_doc = d; mc_normal_depth = 1; mc_normal_group = d->done; mc_normal_snapshots = 0;
-    for (int s = 0; s < nspaces; s++) for (int i = 0; i < spaces[s].ntabs; i++)
-        if (spaces[s].tabs[i].doc == d && mc_active(&spaces[s].tabs[i])) mc_normal_snapshots = 1;
+    for (int s = 0; s < nspaces; s++) for (int i = 0; i < spaces[s].ntabs; i++) {
+        struct tab *v = &spaces[s].tabs[i];
+        if (v->doc == d && v->mc && !v->mc->busy && (v->mc->n > 1 || v->mc->rectangle)) mc_normal_snapshots = 1;
+    }
     if (mc_normal_snapshots) {
         doc_safe_point(d);
         for (int s = 0; s < nspaces; s++) for (int i = 0; i < spaces[s].ntabs; i++)
@@ -491,42 +437,16 @@ static void mc_doc_end(struct doc *d, size_t c, size_t a)
             struct edit_multicursor *m = spaces[s].tabs[i].doc == d ? spaces[s].tabs[i].mc : NULL;
             for (size_t j = 0; m && j < m->nhistory;) {
                 struct mc_history *h = &m->history[j];
-                if (h->group >= d->count || d->groups[h->group].items != h->token) mc_history_remove(m, j);
+                if (h->group >= d->count || d->groups[h->group].items != h->token) mc_history_drop(m, j, 0);
                 else j++;
             }
         }
         mc_normal_doc = NULL; mc_normal_depth = 0;
     }
 }
-static void mc_prepare_removals(struct tab *t, const struct mc_request *r)
-{
-    struct edit_multicursor *m = mc_state(t);
-    if (!m || m->rectangle) return;
-    for (size_t i = 0; i < m->n; i++) {
-        struct mc_caret *c = &m->carets[i];
-        if (c->cursor != c->anchor) continue;
-        size_t at = c->cursor, to = at;
-        if (r->operation == MC_WORD) to = r->arg ? word_next(t->doc, at) : word_prev(t->doc, at);
-        else if (r->operation == MC_DELETE) to = buffer_next_cluster(&t->doc->buf, at);
-        else if (r->operation == MC_BACKSPACE) {
-            size_t line = line_of(t->doc, at), ls = line_start(t->doc, line);
-            long first = first_char(t->doc, line);
-            if (at > ls && (first < 0 || at <= ls + (size_t)first)) continue;
-            to = buffer_prev_char(&t->doc->buf, at);
-        } else if (r->operation == MC_CUT) {
-            size_t line = line_of(t->doc, at);
-            c->anchor = line_start(t->doc, line);
-            c->cursor = line_next_start(t->doc, line);
-            continue;
-        } else continue;
-        c->anchor = at; c->cursor = to;
-    }
-    mc_put_primary(t, m->carets);
-    mc_normalize(t);
-}
 static int mc_run(struct tab *t, const struct mc_request *r)
 {
-    if (!mc_active(t)) return 0;
+    if (!t || !t->mc || t->mc->busy || (t->mc->n <= 1 && !t->mc->rectangle)) return 0;
     int editing = r->operation != MC_MOVE && r->operation != MC_BRACKET;
     if (editing && !writable(t->doc)) return 1;
     if ((r->operation == MC_TYPE || r->operation == MC_PASTE) && !r->len) return 1;
@@ -549,7 +469,28 @@ static int mc_run(struct tab *t, const struct mc_request *r)
         /* Snapshot every view of this document, not just the initiating view. */
         for (int s = 0; s < nspaces; s++) for (int i = 0; i < spaces[s].ntabs; i++)
             if (spaces[s].tabs[i].doc == d) mc_history_begin(&spaces[s].tabs[i], group);
-        mc_prepare_removals(t, r);
+        if (!m->rectangle) {
+            for (size_t i = 0; i < m->n; i++) {
+                struct mc_caret *c = &m->carets[i];
+                if (c->cursor != c->anchor) continue;
+                size_t at = c->cursor, to = at;
+                if (r->operation == MC_WORD) to = r->arg ? word_next(d, at) : word_prev(d, at);
+                else if (r->operation == MC_DELETE) to = buffer_next_cluster(&d->buf, at);
+                else if (r->operation == MC_BACKSPACE) {
+                    size_t line = line_of(d, at), ls = line_start(d, line);
+                    long first = first_char(d, line);
+                    if (at > ls && (first < 0 || at <= ls + (size_t)first)) continue;
+                    to = buffer_prev_char(&d->buf, at);
+                } else if (r->operation == MC_CUT) {
+                    size_t line = line_of(d, at);
+                    c->anchor = line_start(d, line); c->cursor = line_next_start(d, line);
+                    continue;
+                } else continue;
+                c->anchor = at; c->cursor = to;
+            }
+            mc_promote(t, m, 0);
+            mc_normalize(t);
+        }
         mc_sort_carets(m, order, 1);
         doc_safe_point(d);
         (doc_begin)(d, original_cursor, original_anchor);
@@ -585,7 +526,7 @@ static int mc_run(struct tab *t, const struct mc_request *r)
     for (size_t k = 0; !lines && k < m->n; k++) {
         size_t i = order[k].i;
         m->current = i;
-        mc_put_primary(t, &m->carets[i]);
+        t->cursor = m->carets[i].cursor; t->anchor = m->carets[i].anchor; t->goal = m->carets[i].goal;
         if (indent_lines && !has_sel(t)) {
             size_t line = line_of(d, t->cursor), ls = line_start(d, line);
             long first = first_char(d, line);
@@ -595,12 +536,30 @@ static int mc_run(struct tab *t, const struct mc_request *r)
             }
         }
         if (m->rectangle && editing && r->operation != MC_INDENT && r->operation != MC_COMMENT && r->operation != MC_LINES) {
+            /* Expand only tabs crossed by rectangle edges; pad only for insert. */
             int insert = r->operation == MC_TYPE || r->operation == MC_TAB || r->operation == MC_NEWLINE || r->operation == MC_PASTE;
-            mc_materialize(t, &m->carets[i], insert);
+            struct mc_caret *c = &m->carets[i];
+            size_t line = line_of(d, c->cursor), end = line_end(d, line);
+            int lo = MIN(c->column, c->anchor_column), hi = MAX(c->column, c->anchor_column), x = 0;
+            for (size_t p = line_start(d, line); p < end;) {
+                int w; uint32_t cp; size_t next = cluster(d, p, end, x, &w, &cp);
+                if (cp == '\t' && ((lo > x && lo < x + w) || (hi > x && hi < x + w))) {
+                    char ws[TAB_WIDTH]; memset(ws, ' ', sizeof ws);
+                    doc_remove(d, p, next - p); doc_insert(d, p, ws, (size_t)w);
+                    end = line_end(d, line); next = p + (size_t)w;
+                }
+                x += w; p = next;
+            }
+            if (insert && x < lo) {
+                char *ws = malloc((size_t)(lo - x));
+                if (ws) { memset(ws, ' ', (size_t)(lo - x)); doc_insert(d, end, ws, (size_t)(lo - x)); free(ws); }
+            }
+            t->anchor = mc_at_column(d, line, c->anchor_column);
+            t->cursor = mc_at_column(d, line, c->column);
             /* A nonempty rectangle can select only virtual cells on a short
              * row. Deleting/cutting that row must not Smart-Cut its real line
              * or join the following line through its newline. */
-            if (!insert && m->acol != m->ccol && !has_sel(t)) { m->carets[i] = mc_primary(t); continue; }
+            if (!insert && m->acol != m->ccol && !has_sel(t)) { m->carets[i] = (struct mc_caret){ t->cursor, t->anchor, t->goal, -1, -1 }; continue; }
         }
         if (r->operation == MC_PASTE && paste_row) {
             /* Kate multiPaste: one clipboard row per caret, in document
@@ -616,12 +575,11 @@ static int mc_run(struct tab *t, const struct mc_request *r)
             mc_one(t, &one);
         } else mc_one(t, r);
         int col = m->carets[i].column, anchor_col = m->carets[i].anchor_column;
-        m->carets[i] = mc_primary(t);
-        if (!editing) { m->carets[i].column = col; m->carets[i].anchor_column = anchor_col; }
+        m->carets[i] = (struct mc_caret){ t->cursor, t->anchor, t->goal, editing ? -1 : col, editing ? -1 : anchor_col };
     }
     free(paste_row); free(indent_lines); free(lines); free(order);
     m->busy = 0; m->rectangle = 0;
-    mc_put_primary(t, m->carets);
+    mc_promote(t, m, 0);
     mc_normalize(t);
     if (editing) {
         mc_transaction_doc = NULL;
@@ -672,7 +630,15 @@ static int mc_undo_redo(int s, struct tab *t, int redo)
         for (size_t j = 0; j < v->mc->nhistory; j++) {
             struct mc_history *h = &v->mc->history[j];
             if (h->group == group && h->token == token) {
-                mc_snapshot_restore(v, redo ? &h->after : &h->before); break;
+                const struct mc_snapshot *snap = redo ? &h->after : &h->before;
+                struct edit_multicursor *vm = mc_state(v);
+                if (vm && snap->n && mc_reserve(vm, snap->n)) {
+                    memcpy(vm->carets, snap->carets, snap->n * sizeof *vm->carets);
+                    vm->n = snap->n; vm->block = snap->block; vm->rectangle = snap->rectangle;
+                    vm->acol = snap->acol; vm->ccol = snap->ccol; vm->aline = snap->aline; vm->cline = snap->cline;
+                    mc_promote(v, vm, 0);
+                }
+                break;
             }
         }
     }
@@ -699,29 +665,9 @@ static int mc_append(struct mc_string *s, const char *text, size_t n)
     }
     s->n += n; s->s[s->n] = '\0'; return 1;
 }
-static int mc_block_copy_row(struct mc_string *out, const struct tab *t, size_t line, int lo, int hi)
-{
-    const struct doc *d = t->doc;
-    int x = 0; size_t end = line_end(d, line);
-    for (size_t p = line_start(d, line); p < end && x < hi;) {
-        int w; uint32_t cp;
-        size_t next = cluster(d, p, end, x, &w, &cp);
-        int from = MAX(x, lo), to = MIN(x + w, hi);
-        if (from < to) {
-            if (cp == '\t') { if (!mc_append(out, NULL, (size_t)(to - from))) return 0; }
-            else {
-                char *text = buffer_dup(&d->buf, p, next - p);
-                int ok = text && mc_append(out, text, next - p); free(text);
-                if (!ok) return 0;
-            }
-        }
-        x += w; p = next;
-    }
-    return x >= hi || mc_append(out, NULL, (size_t)(hi - MAX(x, lo)));
-}
 static int mc_copy(struct tab *t, int cut, int primary)
 {
-    if (!mc_active(t)) return 0;
+    if (!t || !t->mc || t->mc->busy || (t->mc->n <= 1 && !t->mc->rectangle)) return 0;
     struct edit_multicursor *m = mc_state(t);
     if (!m) return 1;
     struct mc_string out = {0};
@@ -729,8 +675,25 @@ static int mc_copy(struct tab *t, int cut, int primary)
         int lo = MIN(m->acol, m->ccol), hi = MAX(m->acol, m->ccol);
         if (lo == hi) return 1;
         size_t first = min_z(m->aline, m->cline), last = max_z(m->aline, m->cline);
-        for (size_t line = first; line <= last; line++)
-            if ((line > first && !mc_append(&out, "\n", 1)) || !mc_block_copy_row(&out, t, line, lo, hi)) goto done;
+        for (size_t line = first; line <= last; line++) {
+            if (line > first && !mc_append(&out, "\n", 1)) goto done;
+            const struct doc *d = t->doc;
+            int x = 0; size_t end = line_end(d, line);
+            for (size_t p = line_start(d, line); p < end && x < hi;) {
+                int w; uint32_t cp; size_t next = cluster(d, p, end, x, &w, &cp);
+                int from = MAX(x, lo), to = MIN(x + w, hi);
+                if (from < to) {
+                    if (cp == '\t') { if (!mc_append(&out, NULL, (size_t)(to - from))) goto done; }
+                    else {
+                        char *text = buffer_dup(&d->buf, p, next - p);
+                        int ok = text && mc_append(&out, text, next - p); free(text);
+                        if (!ok) goto done;
+                    }
+                }
+                x += w; p = next;
+            }
+            if (x < hi && !mc_append(&out, NULL, (size_t)(hi - MAX(x, lo)))) goto done;
+        }
     } else {
         struct mc_order *order = malloc(m->n * sizeof *order);
         if (!order) return 1;
@@ -823,7 +786,7 @@ static int mc_click(int s, struct tab *t, const struct pointer_event *e, size_t 
             if (m->carets[i].cursor == at || (at >= a && at < b)) { found = i; break; }
         }
         if (found < m->n) {
-            if (m->n > 1) { mc_remove_at(m, found); mc_put_primary(t, m->carets); }
+            if (m->n > 1) { memmove(m->carets + found, m->carets + found + 1, (--m->n - found) * sizeof *m->carets); mc_promote(t, m, 0); }
         } else {
             mc_add(t, (struct mc_caret){ at, at, -1, -1, -1 }, 1);
             drag = (typeof(drag)){ DRAG_CHARS, s, at, at, e->row };

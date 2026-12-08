@@ -65,6 +65,7 @@
 
 #include "base.h"
 #include "clipboard.h"
+#include "monitor-layout.h"
 #include "png-write.h"
 #include "wl-capture.h"
 #include "wl-client.h"
@@ -473,8 +474,9 @@ static void output_update(const struct wl_output_snapshot *snap, void *arg)
     struct output *o = arg;
     o->lx = snap->x;
     o->ly = snap->y;
-    if (!o->lw) o->lw = snap->w;
-    if (!o->lh) o->lh = snap->h;
+    if (snap->valid && !o->lw && !o->lh) {
+        monitor_logical_size(snap->w, snap->h, snap->scale > 0 ? snap->scale : 1, snap->transform, &o->lw, &o->lh);
+    }
 }
 
 static const struct wl_output_ops output_ops = { .update = output_update };
@@ -489,6 +491,9 @@ static void sync_output_geometries(void)
                 if (h->scale > 0 && o->lo.bg.w > 0 && o->lo.bg.h > 0) {
                     o->lw = (int)(o->lo.bg.w / h->scale + 0.5);
                     o->lh = (int)(o->lo.bg.h / h->scale + 0.5);
+                } else if (h->scale > 0 && o->lo.watch.snapshot.valid) {
+                    monitor_logical_size(o->lo.watch.snapshot.w, o->lo.watch.snapshot.h, h->scale,
+                                         o->lo.watch.snapshot.transform, &o->lw, &o->lh);
                 }
             }
         }

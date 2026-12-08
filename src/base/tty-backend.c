@@ -160,25 +160,6 @@ static struct termios sig_orig_tio;
 static int winch_pipe[2] = { -1, -1 };
 static pid_t sig_owner_pid; /* the process that installed the handlers; children must not touch the terminal */
 
-static void write_all_fd(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = buf;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, p + off, len - off);
-        if (n > 0) {
-            off += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pf = { .fd = fd, .events = POLLOUT };
-            if (poll(&pf, 1, 200) <= 0) break;
-        } else {
-            break;
-        }
-    }
-}
-
 static void on_winch(int sig)
 {
     (void)sig;
@@ -266,10 +247,19 @@ static void out_printf(const char *fmt, ...)
 
 static void out_flush(void)
 {
-    if (T.out.len > 0 && T.out_fd >= 0) {
-        write_all_fd(T.out_fd, T.out.data, T.out.len);
-        T.out.len = 0;
+    if (T.out.len == 0 || T.out_fd < 0) return;
+    const uint8_t *p = (const uint8_t *)T.out.data;
+    size_t off = 0;
+    while (off < T.out.len) {
+        ssize_t n = write(T.out_fd, p + off, T.out.len - off);
+        if (n > 0) off += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pf = { .fd = T.out_fd, .events = POLLOUT };
+            if (poll(&pf, 1, 200) <= 0) break;
+        } else break;
     }
+    T.out.len = 0;
 }
 
 static void out_base64_chunk(const uint8_t *src, size_t len)
@@ -336,23 +326,6 @@ void tty_backend_reset_fds(void) { T.custom_fds = T.custom_mode = 0; T.in_fd = T
 
 /* --- Terminal mode & geometry --- */
 
-/* The probe sets the background to RGB 1;2;3 and asks for the SGR state with
- * DECRQSS, as Neovim does (runtime/lua/vim/_defaults.lua): the terminal has
- * 24-bit colour when it answers with that exact colour. s is the DCS body
- * "1$r" PARAMS "m"; PARAMS may begin with the attribute "0;", then the colour
- * as 48:2:1:2:3, with the colour-space field (48:2::1:2:3, 48:2:1:1:2:3), or
- * with semicolons (48;2;1;2;3). */
-static int decrqss_truecolor(const char *s, size_t len)
-{
-    static const char *const forms[] = { "48:2:1:2:3", "48:2::1:2:3", "48:2:1:1:2:3", "48;2;1;2;3" };
-    if (len < 4 || memcmp(s, "1$r", 3) != 0 || s[len - 1] != 'm') return 0;
-    s += 3; len -= 4;
-    if (len >= 2 && memcmp(s, "0;", 2) == 0) { s += 2; len -= 2; }
-    for (size_t k = 0; k < sizeof forms / sizeof *forms; k++)
-        if (len == strlen(forms[k]) && memcmp(s, forms[k], len) == 0) return 1;
-    return 0;
-}
-
 static void query_winsize(void)
 {
     if (T.custom_fds) {
@@ -367,38 +340,24 @@ static void query_winsize(void)
     if (ws.ws_xpixel > 0 && ws.ws_ypixel > 0) { T.px_w = ws.ws_xpixel; T.px_h = ws.ws_ypixel; }
 }
 
-static void enter_raw_termios(void)
+static void set_termios_mode(int raw_mode)
 {
-    if (T.custom_fds) return;
-    if (!T.have_orig_tio && tcgetattr(T.in_fd, &T.orig_tio) == 0) {
-        T.have_orig_tio = 1; sig_orig_tio = T.orig_tio; sig_have_tio = 1;
+    if (T.custom_fds || T.in_fd < 0) return;
+    if (raw_mode) {
+        if (!T.have_orig_tio && tcgetattr(T.in_fd, &T.orig_tio) == 0) {
+            T.have_orig_tio = 1; sig_orig_tio = T.orig_tio; sig_have_tio = 1;
+        }
+        if (!T.have_orig_tio) return;
+        struct termios raw = T.orig_tio;
+        raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        raw.c_oflag &= (tcflag_t)~OPOST;
+        raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        raw.c_cflag = (raw.c_cflag & (tcflag_t)~(CSIZE | PARENB)) | CS8;
+        raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
+        tcsetattr(T.in_fd, TCSANOW, &raw);
+    } else if (T.have_orig_tio) {
+        tcsetattr(T.in_fd, TCSANOW, &T.orig_tio);
     }
-    if (!T.have_orig_tio) return;
-    struct termios raw = T.orig_tio;
-    raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-    raw.c_oflag &= (tcflag_t)~OPOST;
-    raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-    raw.c_cflag = (raw.c_cflag & (tcflag_t)~(CSIZE | PARENB)) | CS8;
-    raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
-    tcsetattr(T.in_fd, TCSANOW, &raw);
-}
-
-static void restore_cooked_termios(void)
-{
-    if (!T.custom_fds && T.have_orig_tio && T.in_fd >= 0) tcsetattr(T.in_fd, TCSANOW, &T.orig_tio);
-}
-
-/* Parse a DA1 reply "\x1b[?....c" for Sixel attribute ";4;" / ";4c" / "?4;". */
-static int da1_has_sixel(const char *s, size_t len)
-{
-    for (size_t i = 0; i < len; ) {
-        while (i < len && !isdigit((unsigned char)s[i])) i++;
-        if (i >= len) break;
-        int val = 0;
-        while (i < len && isdigit((unsigned char)s[i])) val = val * 10 + (s[i++] - '0');
-        if (val == 4) return 1;
-    }
-    return 0;
 }
 
 static size_t find_csi_final(const uint8_t *buf, size_t start, size_t len)
@@ -445,6 +404,7 @@ static void probe_capabilities(int want_mode)
     }
 
     /* Consume recognized probe replies; keep any user typeahead bytes in T.in_buf. */
+    static const char *const tc_forms[] = { "48:2:1:2:3", "48:2::1:2:3", "48:2:1:1:2:3", "48;2;1;2;3" };
     for (size_t i = 0; i < len; ) {
         if (buf[i] == 0x1b && i + 1 < len && (buf[i + 1] == '_' || buf[i + 1] == 'P')) {
             size_t end = i + 2;
@@ -455,9 +415,18 @@ static void probe_capabilities(int want_mode)
                 if (buf[i + 1] == '_') {
                     if (alen >= 6 && strncmp(body, "Gi=31;", 6) == 0 && strstr(body, "OK") != NULL)
                         T.have_kitty_gfx = 1;
-                } else if (decrqss_truecolor(body, alen)) {
-                    T.truecolor = 1;
-                    T.truecolor_by = "DECRQSS";
+                } else if (alen >= 4 && memcmp(body, "1$r", 3) == 0 && body[alen - 1] == 'm') {
+                    /* DECRQSS SGR reply for background RGB 1;2;3 (as Neovim probes it). */
+                    const char *s = body + 3;
+                    size_t slen = alen - 4;
+                    if (slen >= 2 && memcmp(s, "0;", 2) == 0) { s += 2; slen -= 2; }
+                    for (size_t k = 0; k < sizeof tc_forms / sizeof *tc_forms; k++) {
+                        if (slen == strlen(tc_forms[k]) && memcmp(s, tc_forms[k], slen) == 0) {
+                            T.truecolor = 1;
+                            T.truecolor_by = "DECRQSS";
+                            break;
+                        }
+                    }
                 }
                 i = end + 2;
                 continue;
@@ -469,8 +438,18 @@ static void probe_capabilities(int want_mode)
                 char fin = (char)buf[j];
                 int handled = 1;
                 if (buf[i + 2] == '?' && fin == 'u') T.have_kitty_kbd = 1;
-                else if (buf[i + 2] == '?' && fin == 'c') T.have_sixel |= da1_has_sixel((const char *)(buf + i + 3), j - (i + 3));
-                else if (fin == 't') {
+                else if (buf[i + 2] == '?' && fin == 'c') {
+                    /* DA1 reply "\x1b[?....c": attribute 4 means Sixel graphics. */
+                    const char *s = (const char *)(buf + i + 3);
+                    size_t slen = j - (i + 3);
+                    for (size_t k = 0; k < slen; ) {
+                        while (k < slen && !isdigit((unsigned char)s[k])) k++;
+                        if (k >= slen) break;
+                        int val = 0;
+                        while (k < slen && isdigit((unsigned char)s[k])) val = val * 10 + (s[k++] - '0');
+                        if (val == 4) { T.have_sixel = 1; break; }
+                    }
+                } else if (fin == 't') {
                     int a = 0, b = 0, c = 0;
                     if (sscanf((const char *)(buf + i + 2), "%d;%d;%dt", &a, &b, &c) == 3 && a == 4 && b > 0 && c > 0) {
                         T.px_h = b; T.px_w = c;
@@ -579,7 +558,7 @@ int tty_backend_open(int (*resize)(int width, int height, double scale),
         if (!T.atexit_done) { atexit(tty_backend_close); T.atexit_done = 1; }
     }
 
-    enter_raw_termios();
+    set_termios_mode(1);
     query_winsize();
 
     int want = TTY_MODE_NONE;
@@ -650,7 +629,7 @@ void tty_backend_close(void)
     if (sig_owner_pid && getpid() != sig_owner_pid) return;
     sig_active = 0;
     emit_terminal_mode(0);
-    restore_cooked_termios();
+    set_termios_mode(0);
 
     if (!T.custom_fds) {
         signal(SIGWINCH, SIG_DFL);
@@ -732,55 +711,6 @@ static void kitty_send_image(const uint32_t *pixels, int stride, int w, int h,
     }
 }
 
-static int flush_kitty(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1)
-{
-    (void)x0; (void)x1;
-    if (w <= 0 || h <= 0 || y0 >= y1) return 0;
-    if (y0 < 0) y0 = 0;
-    if (y1 > h) y1 = h;
-
-    out_puts("\x1b[?2026h");
-    if (T.cell_h_px > 0 && T.term_rows > 0 && T.term_rows <= MAX_STRIP_ROWS &&
-        h == T.term_rows * T.cell_h_px) {
-        int r0 = y0 / T.cell_h_px;
-        int r1 = (y1 - 1) / T.cell_h_px;
-        if (r0 < 0) r0 = 0;
-        if (r1 >= T.term_rows) r1 = T.term_rows - 1;
-        for (int r = r0; r <= r1; r++) {
-            uint32_t next_id = 10u + (uint32_t)r + (T.row_gen[r] ? (uint32_t)MAX_STRIP_ROWS : 0u);
-            uint32_t old_id = T.row_has[r]
-                ? (10u + (uint32_t)r + (T.row_gen[r] ? 0u : (uint32_t)MAX_STRIP_ROWS))
-                : 0u;
-            out_printf("\x1b[%d;1H", r + 1);
-            kitty_send_image(pixels + (size_t)r * (size_t)T.cell_h_px * (size_t)w,
-                             w, w, T.cell_h_px, next_id, old_id);
-            T.row_gen[r] ^= 1u;
-            T.row_has[r] = 1u;
-        }
-    } else {
-        uint32_t next_id = T.full_gen ? 2u : 1u;
-        uint32_t old_id = T.full_has ? (T.full_gen ? 1u : 2u) : 0u;
-        out_puts("\x1b[1;1H");
-        kitty_send_image(pixels, w, w, h, next_id, old_id);
-        T.full_gen ^= 1u;
-        T.full_has = 1u;
-    }
-    out_puts("\x1b[?2026l");
-    out_flush();
-    return 0;
-}
-
-/* --- Pixel Framebuffer Flush: Sixel Graphics --- */
-
-static uint8_t rgb_to_sixel_fallback(uint32_t rgb)
-{
-    int r = (int)((rgb >> 16) & 0xFFu), g = (int)((rgb >> 8) & 0xFFu), b = (int)(rgb & 0xFFu);
-    int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
-    int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    if (hi - lo < 12) return (uint8_t)(216 + (((r * 77 + g * 150 + b * 29) >> 8) * 31 + 127) / 255);
-    return (uint8_t)(((r * 5 + 127) / 255) * 36 + ((g * 5 + 127) / 255) * 6 + (b * 5 + 127) / 255);
-}
-
 static void sixel_emit_run(char ch, int count)
 {
     if (count <= 0) return;
@@ -792,21 +722,50 @@ static void sixel_emit_run(char ch, int count)
     }
 }
 
-static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1)
+int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1)
 {
     (void)x0; (void)x1;
+    if (!tty_backend_pixel_mode()) return -1;
     if (w <= 0 || h <= 0 || y0 >= y1) return 0;
     if (y0 < 0) y0 = 0;
     if (y1 > h) y1 = h;
 
-    /* Align dirty band vertically to a cell-row multiple that is also a multiple of 6 px. */
+    if (T.active == TTY_MODE_PIXEL_KITTY) {
+        out_puts("\x1b[?2026h");
+        if (T.cell_h_px > 0 && T.term_rows > 0 && T.term_rows <= MAX_STRIP_ROWS &&
+            h == T.term_rows * T.cell_h_px) {
+            int r0 = y0 / T.cell_h_px;
+            int r1 = (y1 - 1) / T.cell_h_px;
+            if (r0 < 0) r0 = 0;
+            if (r1 >= T.term_rows) r1 = T.term_rows - 1;
+            for (int r = r0; r <= r1; r++) {
+                uint32_t next_id = 10u + (uint32_t)r + (T.row_gen[r] ? (uint32_t)MAX_STRIP_ROWS : 0u);
+                uint32_t old_id = T.row_has[r]
+                    ? (10u + (uint32_t)r + (T.row_gen[r] ? 0u : (uint32_t)MAX_STRIP_ROWS))
+                    : 0u;
+                out_printf("\x1b[%d;1H", r + 1);
+                kitty_send_image(pixels + (size_t)r * (size_t)T.cell_h_px * (size_t)w,
+                                 w, w, T.cell_h_px, next_id, old_id);
+                T.row_gen[r] ^= 1u;
+                T.row_has[r] = 1u;
+            }
+        } else {
+            uint32_t next_id = T.full_gen ? 2u : 1u;
+            uint32_t old_id = T.full_has ? (T.full_gen ? 1u : 2u) : 0u;
+            out_puts("\x1b[1;1H");
+            kitty_send_image(pixels, w, w, h, next_id, old_id);
+            T.full_gen ^= 1u;
+            T.full_has = 1u;
+        }
+        out_puts("\x1b[?2026l");
+        out_flush();
+        return 0;
+    }
+
+    /* Sixel: align dirty band vertically to a cell-row multiple that is also a multiple of 6 px. */
     int start_row = 0, by0 = 0, by1 = h;
     if (T.cell_h_px > 0 && T.term_rows > 0 && h == T.term_rows * T.cell_h_px) {
-        int step_rows = 1;
-        if (T.cell_h_px % 6 == 0) step_rows = 1;
-        else if (T.cell_h_px % 3 == 0) step_rows = 2;
-        else if (T.cell_h_px % 2 == 0) step_rows = 3;
-        else step_rows = 6;
+        int step_rows = T.cell_h_px % 6 == 0 ? 1 : T.cell_h_px % 3 == 0 ? 2 : T.cell_h_px % 2 == 0 ? 3 : 6;
         int r0 = (y0 / T.cell_h_px) / step_rows * step_rows;
         int r1 = (((y1 - 1) / T.cell_h_px) / step_rows + 1) * step_rows;
         if (r1 > T.term_rows) r1 = T.term_rows;
@@ -835,9 +794,7 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
             uint32_t rgb = row[x] & 0xFFFFFFu;
             uint32_t key = rgb | 0x01000000u;
             uint32_t slot = ((rgb * 2654435761u) >> 23) & 511u;
-            while (hkeys[slot] != 0 && hkeys[slot] != key) {
-                slot = (slot + 1u) & 511u;
-            }
+            while (hkeys[slot] != 0 && hkeys[slot] != key) slot = (slot + 1u) & 511u;
             if (hkeys[slot] == key) {
                 irow[x] = hvals[slot];
             } else if (ncolors < 256) {
@@ -870,7 +827,13 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
             const uint32_t *row = pixels + (size_t)(by0 + y) * (size_t)w;
             uint8_t *irow = T.idx_buf + (size_t)y * (size_t)w;
             for (int x = 0; x < w; x++) {
-                uint8_t idx = rgb_to_sixel_fallback(row[x] & 0xFFFFFFu);
+                uint32_t rgb = row[x] & 0xFFFFFFu;
+                int r = (int)((rgb >> 16) & 0xFFu), g = (int)((rgb >> 8) & 0xFFu), b = (int)(rgb & 0xFFu);
+                int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                uint8_t idx = hi - lo < 12
+                    ? (uint8_t)(216 + (((r * 77 + g * 150 + b * 29) >> 8) * 31 + 127) / 255)
+                    : (uint8_t)(((r * 5 + 127) / 255) * 36 + ((g * 5 + 127) / 255) * 6 + (b * 5 + 127) / 255);
                 irow[x] = idx;
                 used_any[idx] = 1;
             }
@@ -908,9 +871,8 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
             for (int x = 0; x < w; x++) {
                 uint8_t bits = 0;
                 for (int dy = 0; dy < bmax; dy++) {
-                    if (T.idx_buf[(size_t)(band + dy) * (size_t)w + (size_t)x] == (uint8_t)c) {
+                    if (T.idx_buf[(size_t)(band + dy) * (size_t)w + (size_t)x] == (uint8_t)c)
                         bits |= (uint8_t)(1u << dy);
-                    }
                 }
                 char ch = (char)('?' + bits);
                 if (ch == run_ch) {
@@ -931,43 +893,7 @@ static int flush_sixel(const uint32_t *pixels, int w, int h, int x0, int y0, int
     return 0;
 }
 
-int tty_backend_flush_pixels(const uint32_t *pixels, int w, int h, int x0, int y0, int x1, int y1)
-{
-    if (T.active == TTY_MODE_PIXEL_KITTY) return flush_kitty(pixels, w, h, x0, y0, x1, y1);
-    if (T.active == TTY_MODE_PIXEL_SIXEL) return flush_sixel(pixels, w, h, x0, y0, x1, y1);
-    return -1;
-}
-
 /* --- ANSI Cell Fallback --- */
-
-static uint8_t rgb_to_xterm256(uint32_t rgb)
-{
-    int r = (int)((rgb >> 16) & 0xFFu);
-    int g = (int)((rgb >> 8) & 0xFFu);
-    int b = (int)(rgb & 0xFFu);
-
-    static const int steps[6] = { 0, 95, 135, 175, 215, 255 };
-    int ri = 0, gi = 0, bi = 0;
-    for (int i = 1; i < 6; i++) {
-        if (abs(r - steps[i]) < abs(r - steps[ri])) ri = i;
-        if (abs(g - steps[i]) < abs(g - steps[gi])) gi = i;
-        if (abs(b - steps[i]) < abs(b - steps[bi])) bi = i;
-    }
-    int dr = r - steps[ri], dg = g - steps[gi], db = b - steps[bi];
-    int cube_dist = dr * dr + dg * dg + db * db;
-    uint8_t best = (uint8_t)(16 + 36 * ri + 6 * gi + bi);
-
-    /* Compare against 24 greyscale entries (232..255: 8 + 10*k). */
-    int grey = (r * 77 + g * 150 + b * 29) >> 8;
-    int ki = (grey - 8 + 5) / 10;
-    if (ki < 0) ki = 0;
-    if (ki > 23) ki = 23;
-    int gv = 8 + 10 * ki;
-    int gr = r - gv, gg = g - gv, gb = b - gv;
-    int grey_dist = gr * gr + gg * gg + gb * gb;
-    if (grey_dist < cube_dist) best = (uint8_t)(232 + ki);
-    return best;
-}
 
 static void cell_set_blank(struct tty_cell *c, int keep_color, uint32_t fg, uint32_t bg)
 {
@@ -1071,8 +997,27 @@ static void emit_sgr_color(int code, uint32_t rgb, uint32_t *cur)
 {
     if (rgb == *cur) return;
     *cur = rgb;
-    if (T.truecolor) out_printf("\x1b[%d;2;%u;%u;%um", code, (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
-    else out_printf("\x1b[%d;5;%um", code, (unsigned)rgb_to_xterm256(rgb));
+    if (T.truecolor) {
+        out_printf("\x1b[%d;2;%u;%u;%um", code, (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+        return;
+    }
+    int r = (int)((rgb >> 16) & 0xFFu), g = (int)((rgb >> 8) & 0xFFu), b = (int)(rgb & 0xFFu);
+    static const int steps[6] = { 0, 95, 135, 175, 215, 255 };
+    int ri = 0, gi = 0, bi = 0;
+    for (int i = 1; i < 6; i++) {
+        if (abs(r - steps[i]) < abs(r - steps[ri])) ri = i;
+        if (abs(g - steps[i]) < abs(g - steps[gi])) gi = i;
+        if (abs(b - steps[i]) < abs(b - steps[bi])) bi = i;
+    }
+    int dr = r - steps[ri], dg = g - steps[gi], db = b - steps[bi];
+    int cube_dist = dr * dr + dg * dg + db * db;
+    uint8_t best = (uint8_t)(16 + 36 * ri + 6 * gi + bi);
+    /* Compare against 24 greyscale entries (232..255: 8 + 10*k). */
+    int grey = (r * 77 + g * 150 + b * 29) >> 8;
+    int ki = base_clamp((grey - 8 + 5) / 10, 0, 23);
+    int gv = 8 + 10 * ki, gr = r - gv, gg = g - gv, gb = b - gv;
+    if (gr * gr + gg * gg + gb * gb < cube_dist) best = (uint8_t)(232 + ki);
+    out_printf("\x1b[%d;5;%um", code, (unsigned)best);
 }
 
 void tty_cell_flush(void)
@@ -1123,44 +1068,6 @@ static int decode_xterm_mods(int mod_param)
            ((m & 4) ? KEYS_CTRL : 0)  | ((m & 8) ? KEYS_META : 0);
 }
 
-static void handle_sgr_mouse(const char *params, size_t plen, char fin)
-{
-    int b = 0, x = 0, y = 0;
-    char tmp[64];
-    if (plen >= sizeof tmp) return;
-    memcpy(tmp, params, plen);
-    tmp[plen] = '\0';
-    if (sscanf(tmp, "%d;%d;%d", &b, &x, &y) != 3) return;
-    pointer_window_motion(x > 0 ? x - 1 : 0, y > 0 ? y - 1 : 0);
-    T.mouse_ev = 1;
-
-    int pressed = (fin == 'M'), low = b & 3;
-    if (b & 64) {
-        if (!pressed) return;
-        double delta = (low & 1) ? 1.0 : -1.0;
-        pointer_window_scroll(SCROLL_WHEEL, low < 2 ? delta : 0.0, low >= 2 ? delta : 0.0, low < 2 ? 1 : 2);
-        return;
-    }
-    if (b & 32) return;
-    static const int btns[4] = { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, 0 };
-    if (btns[low]) pointer_window_button(btns[low], pressed);
-}
-
-/* A key code point a terminal reports (CSI u, modifyOtherKeys) as the X11
- * keysym of that key: Escape 0xff1b, Return 0xff0d, Tab 0xff09, BackSpace
- * 0xff08, a Latin-1 character itself, any other 0x01000000 + code point. */
-static uint32_t term_keysym(unsigned long cp)
-{
-    switch (cp) {
-    case 27: return 0xff1b;
-    case 13: case 10: return 0xff0d;
-    case 9: return 0xff09;
-    case 127: case 8: return 0xff08;
-    }
-    if (cp > 0x10FFFF) return 0;
-    return cp <= 0xFF ? (uint32_t)cp : 0x01000000u + (uint32_t)cp;
-}
-
 /* One key reported as a code point with its modifiers: the key every
  * transport gives for it (keys_sym_to_key: Esc, Ctrl+[ as 27, Ctrl+letter
  * with or without Alt as its control character), else the character typed.
@@ -1173,7 +1080,10 @@ static void push_term_key(unsigned long cp, unsigned long shifted, int mods)
         kq_push(K_CTRL_SPACE, mods, NULL);
         return;
     }
-    int key = keys_sym_to_key(term_keysym(cp), 0, mods);
+    uint32_t sym = cp == 27 ? 0xff1bu : (cp == 13 || cp == 10) ? 0xff0du : cp == 9 ? 0xff09u :
+                   (cp == 127 || cp == 8) ? 0xff08u : cp <= 0xFF ? (uint32_t)cp :
+                   cp <= 0x10FFFF ? 0x01000000u + (uint32_t)cp : 0u;
+    int key = keys_sym_to_key(sym, 0, mods);
     if (key) {
         kq_push(key, mods, NULL);
         return;
@@ -1191,40 +1101,6 @@ static void push_term_key(unsigned long cp, unsigned long shifted, int mods)
         u8[base_utf8_encode((uint32_t)cp, u8)] = '\0';
         kq_push(K_TEXT, mods, u8);
     }
-}
-
-static void handle_kitty_u(const char *params, size_t plen)
-{
-    /* Format: codepoint[:shifted[:base]][;modifiers[:event_type]]u */
-    char tmp[64];
-    if (plen >= sizeof tmp) return;
-    memcpy(tmp, params, plen);
-    tmp[plen] = '\0';
-
-    unsigned long cp = 0;
-    int mods_param = 1, ev_type = 1;
-    char *semi = strchr(tmp, ';');
-    if (semi) {
-        *semi++ = '\0';
-        char *colon = strchr(semi, ':');
-        if (colon) {
-            *colon++ = '\0';
-            ev_type = atoi(colon);
-        }
-        if (*semi) mods_param = atoi(semi);
-    }
-    if (ev_type == 3) return; /* ignore key release */
-
-    char *shifted_s = strchr(tmp, ':');
-    unsigned long shifted_cp = 0;
-    if (shifted_s) {
-        *shifted_s++ = '\0';
-        char *base_s = strchr(shifted_s, ':');
-        if (base_s) *base_s = '\0';
-        if (*shifted_s) shifted_cp = strtoul(shifted_s, NULL, 10);
-    }
-    cp = strtoul(tmp, NULL, 10);
-    push_term_key(cp, shifted_cp, decode_xterm_mods(mods_param));
 }
 
 static void tty_nav_key(uint8_t final, int number, int mods, int csi)
@@ -1266,11 +1142,50 @@ static void handle_csi(const uint8_t *seq, size_t len)
     size_t plen = len - 1;
 
     if (plen > 0 && params[0] == '<' && (fin == 'M' || fin == 'm')) {
-        handle_sgr_mouse(params + 1, plen - 1, fin);
+        int b = 0, x = 0, y = 0;
+        char tmp[64];
+        if (plen - 1 >= sizeof tmp) return;
+        memcpy(tmp, params + 1, plen - 1);
+        tmp[plen - 1] = '\0';
+        if (sscanf(tmp, "%d;%d;%d", &b, &x, &y) != 3) return;
+        pointer_window_motion(x > 0 ? x - 1 : 0, y > 0 ? y - 1 : 0);
+        T.mouse_ev = 1;
+        int pressed = (fin == 'M'), low = b & 3;
+        if (b & 64) {
+            if (!pressed) return;
+            double delta = (low & 1) ? 1.0 : -1.0;
+            pointer_window_scroll(SCROLL_WHEEL, low < 2 ? delta : 0.0, low >= 2 ? delta : 0.0, low < 2 ? 1 : 2);
+            return;
+        }
+        if (b & 32) return;
+        static const int btns[4] = { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, 0 };
+        if (btns[low]) pointer_window_button(btns[low], pressed);
         return;
     }
     if (fin == 'u' && !(plen > 0 && params[0] == '?')) {
-        handle_kitty_u(params, plen);
+        /* Kitty CSI u: codepoint[:shifted[:base]][;modifiers[:event_type]]u */
+        char tmp[64];
+        if (plen >= sizeof tmp) return;
+        memcpy(tmp, params, plen);
+        tmp[plen] = '\0';
+        int mods_param = 1, ev_type = 1;
+        char *semi = strchr(tmp, ';');
+        if (semi) {
+            *semi++ = '\0';
+            char *colon = strchr(semi, ':');
+            if (colon) { *colon++ = '\0'; ev_type = atoi(colon); }
+            if (*semi) mods_param = atoi(semi);
+        }
+        if (ev_type == 3) return; /* ignore key release */
+        char *shifted_s = strchr(tmp, ':');
+        unsigned long shifted_cp = 0;
+        if (shifted_s) {
+            *shifted_s++ = '\0';
+            char *base_s = strchr(shifted_s, ':');
+            if (base_s) *base_s = '\0';
+            if (*shifted_s) shifted_cp = strtoul(shifted_s, NULL, 10);
+        }
+        push_term_key(strtoul(tmp, NULL, 10), shifted_cp, decode_xterm_mods(mods_param));
         return;
     }
     if (fin == 't') {
@@ -1416,24 +1331,6 @@ static void parse_input(int flush_esc)
     }
 }
 
-static void handle_resize_signal(void)
-{
-    int old_cols = T.term_cols, old_rows = T.term_rows;
-    int old_pxw = T.px_w, old_pxh = T.px_h;
-    query_winsize();
-    if (tty_backend_pixel_mode()) {
-        if (T.px_w <= 0 || T.px_h <= 0 || (T.px_w == old_pxw && T.px_h == old_pxh &&
-                                           (T.term_cols != old_cols || T.term_rows != old_rows))) {
-            /* Some terminals update TIOCGWINSZ cells but answer pixel size via CSI 14 t. */
-            out_puts("\x1b[14t");
-            out_flush();
-        }
-        apply_pixel_geometry();
-    } else {
-        apply_cell_geometry();
-    }
-}
-
 int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
 {
     if (!T.active) return -1;
@@ -1511,7 +1408,19 @@ int tty_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         if (winch_rev & POLLIN) {
             char drain[32];
             while (read(winch_pipe[0], drain, sizeof drain) > 0) {}
-            handle_resize_signal();
+            int old_cols = T.term_cols, old_rows = T.term_rows, old_pxw = T.px_w, old_pxh = T.px_h;
+            query_winsize();
+            if (tty_backend_pixel_mode()) {
+                if (T.px_w <= 0 || T.px_h <= 0 ||
+                    (T.px_w == old_pxw && T.px_h == old_pxh && (T.term_cols != old_cols || T.term_rows != old_rows))) {
+                    /* Some terminals update TIOCGWINSZ cells but answer pixel size via CSI 14 t. */
+                    out_puts("\x1b[14t");
+                    out_flush();
+                }
+                apply_pixel_geometry();
+            } else {
+                apply_cell_geometry();
+            }
             tty_event = 1;
         }
         if (in_rev & POLLIN) {
@@ -1585,7 +1494,7 @@ int tty_backend_run(char *const argv[])
 
     sig_active = 0;
     emit_terminal_mode(0);
-    restore_cooked_termios();
+    set_termios_mode(0);
 
     struct sigaction old_winch, old_int, old_quit, ign = { .sa_handler = SIG_IGN };
     /* Ctrl+\ belongs to the subcommand; this program keeps waiting and repaints. */
@@ -1623,7 +1532,7 @@ int tty_backend_run(char *const argv[])
         sigaction(SIGWINCH, &old_winch, NULL);
     }
     sigaction(SIGQUIT, &old_quit, NULL);
-    enter_raw_termios();
+    set_termios_mode(1);
     emit_terminal_mode(1);
     if (!T.custom_fds) sig_active = 1;
     if (pid < 0) return -1;

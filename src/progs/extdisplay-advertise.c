@@ -44,20 +44,6 @@ static char service_name[40], host_name[48], code_txt[48], hostid_txt[48];
 static int has_code, has_hostid, paired_only;
 static AvahiAddress endpoint;
 
-static int valid_code(const char *s, size_t n)
-{
-    if (n != EXTDISPLAY_BROKER_CODE_TEXT - 1) return 0; /* the symbols and their '-' separators */
-    for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        if (i % (EXTDISPLAY_BROKER_CODE_GROUP + 1) == EXTDISPLAY_BROKER_CODE_GROUP) {
-            if (c != '-') return 0;
-        } else if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7'))) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static void quiet_log(AvahiLogLevel level, const char *text)
 {
     (void)level;
@@ -125,39 +111,6 @@ static void goodbye_done(AvahiTimeout *timeout, void *userdata)
     avahi_simple_poll_quit(loop);
 }
 
-static int sandbox(void)
-{
-    struct rlimit memory = { 128ul << 20, 128ul << 20 }, files = { 64, 64 }, zero = {0, 0};
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_SET_DUMPABLE, 0) < 0 ||
-        setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
-        setrlimit(RLIMIT_CORE, &zero) < 0 || setrlimit(RLIMIT_NPROC, &zero) < 0 ||
-        setrlimit(RLIMIT_FSIZE, &zero) < 0 || setrlimit(RLIMIT_MEMLOCK, &zero) < 0) return -1;
-    if (base_landlock_deny_all() < 0) return -1;
-#define ALLOW(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
-                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
-    struct sock_filter filter[] = {
-        /* Avahi asks the pending UDP datagram size before recvmsg. No other
-         * ioctl is needed, especially no network configuration operation. */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 4),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIONREAD, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
-        ALLOW(read), ALLOW(write), ALLOW(close), ALLOW(recvfrom), ALLOW(sendto),
-        ALLOW(recvmsg), ALLOW(sendmsg), ALLOW(ppoll),
-#ifdef SYS_poll
-        ALLOW(poll),
-#endif
-        ALLOW(clock_gettime), ALLOW(gettimeofday), ALLOW(getrandom),
-        ALLOW(mmap), ALLOW(mprotect), ALLOW(munmap), ALLOW(mremap), ALLOW(madvise), ALLOW(brk),
-        ALLOW(futex), ALLOW(fcntl), ALLOW(getpid), ALLOW(getuid), ALLOW(geteuid),
-        ALLOW(getgid), ALLOW(getegid), ALLOW(getsockname), ALLOW(getsockopt), ALLOW(setsockopt),
-        ALLOW(rt_sigreturn), ALLOW(rt_sigprocmask), ALLOW(restart_syscall), ALLOW(exit), ALLOW(exit_group),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
-    };
-    return base_seccomp_install(filter, sizeof filter / sizeof filter[0]);
-}
-
 static long number(const char *text)
 {
     char *end;
@@ -206,7 +159,14 @@ int main(int argc, char **argv)
     code[code_len] = 0;
     if (paired_only && !strcmp(code, "PAIRED-ONLY")) {
         has_code = 0;
-    } else if (valid_code(code, (size_t)code_len)) {
+    } else if ((size_t)code_len == EXTDISPLAY_BROKER_CODE_TEXT - 1) {
+        for (size_t i = 0; i < (size_t)code_len; i++) {
+            char c = code[i];
+            if (i % (EXTDISPLAY_BROKER_CODE_GROUP + 1) == EXTDISPLAY_BROKER_CODE_GROUP
+                    ? c != '-'
+                    : !((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7')))
+                return 78;
+        }
         snprintf(code_txt, sizeof code_txt, "code=%s", code);
         has_code = 1;
     } else {
@@ -246,7 +206,39 @@ int main(int argc, char **argv)
     AvahiServer *server = owner && config.host_name && config.allow_interfaces
         ? avahi_server_new(api, &config, server_event, NULL, &error) : NULL;
     avahi_server_config_free(&config);
-    if (!server || failed || sandbox() < 0) return 78;
+    if (!server || failed) return 78;
+    {
+        struct rlimit memory = { 128ul << 20, 128ul << 20 }, files = { 64, 64 }, zero = { 0, 0 };
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_SET_DUMPABLE, 0) < 0 ||
+            setrlimit(RLIMIT_AS, &memory) < 0 || setrlimit(RLIMIT_NOFILE, &files) < 0 ||
+            setrlimit(RLIMIT_CORE, &zero) < 0 || setrlimit(RLIMIT_NPROC, &zero) < 0 ||
+            setrlimit(RLIMIT_FSIZE, &zero) < 0 || setrlimit(RLIMIT_MEMLOCK, &zero) < 0 ||
+            base_landlock_deny_all() < 0) return 78;
+#define ALLOW(call) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##call, 0, 1), \
+                    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+        struct sock_filter filter[] = {
+            /* Avahi asks the pending UDP datagram size before recvmsg. No other
+             * ioctl is needed, especially no network configuration operation. */
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 4),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, FIONREAD, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            ALLOW(read), ALLOW(write), ALLOW(close), ALLOW(recvfrom), ALLOW(sendto),
+            ALLOW(recvmsg), ALLOW(sendmsg), ALLOW(ppoll),
+#ifdef SYS_poll
+            ALLOW(poll),
+#endif
+            ALLOW(clock_gettime), ALLOW(gettimeofday), ALLOW(getrandom),
+            ALLOW(mmap), ALLOW(mprotect), ALLOW(munmap), ALLOW(mremap), ALLOW(madvise), ALLOW(brk),
+            ALLOW(futex), ALLOW(fcntl), ALLOW(getpid), ALLOW(getuid), ALLOW(geteuid),
+            ALLOW(getgid), ALLOW(getegid), ALLOW(getsockname), ALLOW(getsockopt), ALLOW(setsockopt),
+            ALLOW(rt_sigreturn), ALLOW(rt_sigprocmask), ALLOW(restart_syscall), ALLOW(exit), ALLOW(exit_group),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+        };
+#undef ALLOW
+        if (base_seccomp_install(filter, sizeof filter / sizeof filter[0]) < 0) return 78;
+    }
     sandboxed = 1;
     if (established && send(STATUS, "ready", 5, MSG_NOSIGNAL) != 5) failed = 1;
     while (!failed && !stopping) if (avahi_simple_poll_iterate(loop, -1) < 0) failed = 1;

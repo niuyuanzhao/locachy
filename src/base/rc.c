@@ -712,3 +712,16 @@ int rc_set(const char *name, const char *value)
 {
     return conf_set(RC_CONF, name, value);
 }
+
+int base_tablet_state(const char *path, int *capable, int *on)
+{
+    int cap = 0, tab = 0;
+    struct conf_field fields[] = {
+        { "capable", &cap, CONF_FIELD_BOOL, 0 },
+        { "tablet", &tab, CONF_FIELD_BOOL, 0 },
+    };
+    int ok = conf_read_fields(path ? path : TABLET_STATE, fields, 2) == 0;
+    if (capable) *capable = ok && fields[0].found && cap;
+    if (on) *on = ok && fields[1].found && tab;
+    return ok ? 0 : -1;
+}

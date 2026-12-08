@@ -27,4 +27,18 @@ int monitor_place_from_name(const char *name);
  * extra origins go right. The index of the anchor (origin). */
 size_t monitor_layout(struct monitor_rect *r, size_t n);
 
+/* The logical size of a mode_w x mode_h output at scale turned by transform
+ * (wl_output's, 0..3): the pixels over the scale, truncated, 90 and 270
+ * swapping the sides. */
+void monitor_logical_size(int mode_w, int mode_h, double scale, int transform, int *w, int *h);
+/* A point on an output's unturned axes, normalized (0..1, as a touch screen
+ * or pen on it reports it), to the axes of its picture turned by transform:
+ * wlroots' apply_output_transform (types/wlr_cursor.c), for 0..3. */
+void monitor_transform_point(int transform, double *x, double *y);
+/* monitor_transform_point for whole pixels (their centres), transform 0..3.
+ * invert 0: pixel (*x, *y) of a buffer w x h (an output's own axes) to its
+ * place in the turned picture; invert 1: pixel (*x, *y) of a picture w x h to
+ * the buffer pixel that shows it. */
+void monitor_transform_pixel(int transform, int invert, int w, int h, int *x, int *y);
+
 #endif

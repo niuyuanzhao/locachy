@@ -61,11 +61,13 @@
 #include "file-io.h"
 #include "files.h"
 #include "fontmatch.h"
+#include "internal.h"
 #include "json-helpers.h"
 #include "jobs.h"
 #include "labwc-config.h"
 #include "monitor-layout.h"
 #include "monitor-profile.h"
+#include "osk.h"
 #include "theme.h"
 #include "tty-backend.h"
 #include "ui-app.h"
@@ -256,7 +258,15 @@ static int current_language(void)
     return 0;
 }
 static char wallpaper_path[512]; /* rc.conf's wallpaper: the shared display's (swaybg) */
-static char terminal_key[128], lock_key[128], home_key[256], search_key[128];
+static char terminal_key[128], lock_key[128], home_key[256], search_key[128], tablet_key[128];
+static char internal_input_cfg[256];
+enum { TABLET_POLICY_OFF, TABLET_POLICY_TABLET, TABLET_POLICY_ON };
+static int auto_rotate_mode = TABLET_POLICY_TABLET;
+static int tablet_disable_input_mode = TABLET_POLICY_TABLET;
+static int tablet_ignore_lid;
+static int osk_mode = OSK_POLICY_TABLET;
+static int osk_dock = 1;
+static int tablet_capable, tablet_on;
 #define NIME_KEYS 4
 static const char *const ime_key_names[NIME_KEYS] = { "key_ime", "key_ime_cn", "key_ime_raw", "key_ime_width" };
 static char ime_keys[NIME_KEYS][128];
@@ -269,6 +279,7 @@ __attribute__((constructor)) static void key_fields_default(void)
     base_copy_z(lock_key, sizeof lock_key, keys_default("key_lock"));
     base_copy_z(home_key, sizeof home_key, keys_default("key_home"));
     base_copy_z(search_key, sizeof search_key, keys_default("key_search"));
+    base_copy_z(tablet_key, sizeof tablet_key, keys_default("key_tablet"));
     for (int i = 0; i < NIME_KEYS; i++) base_copy_z(ime_keys[i], sizeof ime_keys[i], keys_default(ime_key_names[i]));
 }
 /* The keyboards there are, each with the keymap it types in (keys.c: its own
@@ -518,6 +529,13 @@ static int nnets;
 
 static const char *const places[] = { "right", "left", "above", "below", "origin" };
 static const char *const place_labels[] = { N_("Right"), N_("Left"), N_("Above"), N_("Below"), N_("Origin") };
+/* KDE Plasma display orientation order: Automatic (follow panel), No rotation,
+ * 90° clockwise (wl_output 270), Upside down (180), 90° counterclockwise (90). */
+static const int rotation_choices[] = { -1, 0, 3, 2, 1 };
+static const char *const rotation_labels[] = {
+    N_("No rotation"), N_("90° counterclockwise"), N_("Upside down"), N_("90° clockwise")
+};
+#define NROTATIONS ((int)(sizeof rotation_choices / sizeof rotation_choices[0]))
 
 struct monitor {
     char name[32];
@@ -530,6 +548,8 @@ struct monitor {
     int mode_sel;
     double scale;              /* one of scales[] */
     int has_position, x, y;
+    int transform;             /* -1: automatic (follow panel); else 0..3 */
+    int panel_transform;       /* monitor_panel_transform: 0..3, or -1 if unread */
 };
 
 /* The framebuffer programs' text is TEXT_H (18) pixels times the scale, the
@@ -686,6 +706,8 @@ static struct monitor *find_or_add_monitor(const char *name)
     m->is_internal = name && monitor_internal(name);
     m->place = 0;
     m->scale = 1.0;
+    m->transform = -1;
+    m->panel_transform = -1;
     return m;
 }
 
@@ -748,7 +770,10 @@ static void load_monitors(void)
     int nconnected = 0;
     for (int i = 0; i < nmonitors; i++) {
         monitor_identity_sysfs(monitors[i].name, &monitors[i].identity);
-        if (!strcmp(monitors[i].status, "connected")) connected[nconnected++] = monitors[i].identity;
+        if (!strcmp(monitors[i].status, "connected")) {
+            monitors[i].panel_transform = monitor_panel_transform(monitors[i].name);
+            connected[nconnected++] = monitors[i].identity;
+        }
     }
     int matched = monitor_profiles_select(connected, nconnected);
     if (nconnected > 0) set_notice(matched ?
@@ -784,6 +809,7 @@ static void load_monitors(void)
         m->place = place_index(saved.place);
         m->scale = saved.scale > 0 ? saved.scale : m->scale;
         m->has_position = saved.has_position; m->x = saved.x; m->y = saved.y;
+        m->transform = saved.transform >= 0 && saved.transform < 4 ? saved.transform : -1;
         int matched_mode = saved.width == 0;
         for (int step = 0; step < m->nmodes; step++) {
             int j = (m->mode_sel + step) % m->nmodes, w = 0, h = 0, rate = 0;
@@ -811,6 +837,7 @@ static int save_monitors(void)
         snprintf(e->conf.place, sizeof e->conf.place, "%s", places[i == anchor ? MONITOR_ORIGIN : m->place]);
         e->conf.scale = m->scale;
         e->conf.has_position = m->has_position; e->conf.x = m->x; e->conf.y = m->y;
+        e->conf.transform = m->transform >= 0 && m->transform < 4 ? m->transform : -1;
         if (m->nmodes) sscanf(m->modes[m->mode_sel], "%dx%d@%d", &e->conf.width, &e->conf.height, &e->conf.refresh_mhz);
     }
     struct monitor_identity now[MAX_MONITORS];
@@ -860,15 +887,13 @@ static int render_desktop(const char *template_path, char **text, size_t *size)
     }
     const struct labwc_render_spec spec = {
         .template_path = template_path, .terminal = terminal_key, .home = home_key,
-        .lock = lock_key, .search = search_key, .ime = ime_all, .full = 1,
+        .lock = lock_key, .search = search_key, .tablet = tablet_key, .ime = ime_all, .full = 1,
         .pointer_speed_tenths = ptr_accel, .touch_output = touch_output(),
         .clicks = clicks == CLICKS_TAP ? LABWC_CLICK_TAP :
                   clicks == CLICKS_POINTING ? LABWC_CLICK_POINTING : LABWC_CLICK_DEFAULT,
     };
     return labwc_render(&spec, text, size);
 }
-
-static void signal_programs(const char *comm_name, int sig);
 
 /* labwc reloads this standard environment file on SIGHUP. Keep unrelated
  * entries and configured XKB options; the key table supplies the selected
@@ -957,7 +982,7 @@ static int apply_labwc(void)
     const char *template = "/etc/locachy/labwc/rc.xml";
     if (render_desktop(template, &text, &length) < 0) {
         if (errno == ENOENT) {
-            if (access(SYSTEM_KEYMAP_TABLE, R_OK) == 0) signal_programs("labwc", SIGHUP);
+            if (access(SYSTEM_KEYMAP_TABLE, R_OK) == 0) base_signal_programs("labwc", SIGHUP);
             return 0;
         }
         snprintf(apply_why, sizeof apply_why, _("Cannot render %s: %s."), template, strerror(errno));
@@ -967,7 +992,7 @@ static int apply_labwc(void)
     int ok = conf_write_atomic(LABWC_RC, text, length, 0644) == 0;
     free(text);
     if (!ok) { snprintf(apply_why, sizeof apply_why, _("cannot write %s: %s"), LABWC_RC, strerror(errno)); return -1; }
-    signal_programs("labwc", SIGHUP);
+    base_signal_programs("labwc", SIGHUP);
     return 0;
 }
 
@@ -1057,30 +1082,6 @@ static char *quirks_sections(const char *title)
     return text;
 }
 
-/* name as a MatchName that matches it (fnmatch(3)) and that libinput's
- * parser takes as it is: a run of anything else than printable ASCII
- * without # = * ? [ ] \ and quotes (a trailing blank too) is one '*'. */
-static void quirk_name(const char *name, char *out, size_t size)
-{
-    size_t n = 0, i = 0;
-    int star = 0;
-    for (; name[i] && n + 2 < size; i++) {
-        unsigned char c = (unsigned char)name[i];
-        if (c > ' ' && c < 0x7f && !strchr("#=*?[]\\\"'", c)) {
-            out[n++] = (char)c;
-            star = 0;
-        } else if (c == ' ' && name[i + strspn(name + i, " ")] != '\0') {
-            out[n++] = ' ';
-            star = 0;
-        } else if (!star) {
-            out[n++] = '*';
-            star = 1;
-        }
-    }
-    if (name[i] && !star) out[n++] = '*'; /* too long: the rest */
-    out[n] = '\0';
-}
-
 /* For "pointing", a section for each clickpad here (INPUT_PROP_BUTTONPAD: its
  * surface presses its one button, BTN_LEFT) that takes that button away:
  * libinput's AttrEventCode, applied as it opens the device. It stays a
@@ -1096,7 +1097,15 @@ static void clickpad_sections(FILE *out, const char *have, int *count)
         size_t len = 0;
         snprintf(path, sizeof path, "/sys/class/input/%.64s/device/name", e->d_name);
         base_read_line(path, name, sizeof name);
-        quirk_name(name, glob, sizeof glob);
+        size_t gn = 0, gi = 0;
+        for (int star = 0; name[gi] && gn + 2 < sizeof glob; gi++) {
+            unsigned char c = (unsigned char)name[gi];
+            if (c > ' ' && c < 0x7f && !strchr("#=*?[]\\\"'", c)) { glob[gn++] = (char)c; star = 0; }
+            else if (c == ' ' && name[gi + strspn(name + gi, " ")] != '\0') { glob[gn++] = ' '; star = 0; }
+            else if (!star) { glob[gn++] = '*'; star = 1; }
+        }
+        if (name[gi] && (!gn || glob[gn - 1] != '*')) glob[gn++] = '*';
+        glob[gn] = '\0';
         unsigned long id[3];
         static const char *const ids[3] = { "bustype", "vendor", "product" };
         for (int i = 0; i < 3; i++) {
@@ -1144,23 +1153,6 @@ static int apply_clicks(int *pads)
     return result;
 }
 
-/* The pointing sticks' attributes, as the rows have them. */
-static int apply_pointing_sticks(void)
-{
-    const int values[] = { tp_sens, tp_speed, tp_pts };
-    int result = 0;
-    for (int s = 0; s < ntp_dirs; s++)
-        for (size_t i = 0; i < sizeof tp_attrs / sizeof tp_attrs[0]; i++) {
-            char path[sizeof tp_dirs[0] + 32];
-            snprintf(path, sizeof path, "%.95s/%.20s", tp_dirs[s], tp_attrs[i]);
-            FILE *f = fopen(path, "we"); /* sysfs takes the value as it is written: fclose says how */
-            int ok = f && fprintf(f, "%d\n", values[i]) > 0, err = errno;
-            if (f && fclose(f) != 0 && ok) { ok = 0; err = errno; }
-            if (!ok) { snprintf(apply_why, sizeof apply_why, _("cannot write %s: %s"), path, strerror(err)); result = -1; }
-        }
-    return result;
-}
-
 /* rc.conf's input settings put into effect: libinput's quirks, the pointing
  * sticks, the shared display's rc.xml. 0, or -1 with apply_why. */
 static int apply_all(void)
@@ -1171,7 +1163,18 @@ static int apply_all(void)
         snprintf(apply_why, sizeof apply_why, _("cannot write %s"), LOCAL_QUIRKS);
         result = -1;
     }
-    if (tp_present && apply_pointing_sticks() < 0) result = -1;
+    if (tp_present) {
+        const int values[] = { tp_sens, tp_speed, tp_pts };
+        for (int s = 0; s < ntp_dirs; s++)
+            for (size_t i = 0; i < sizeof tp_attrs / sizeof tp_attrs[0]; i++) {
+                char path[sizeof tp_dirs[0] + 32];
+                snprintf(path, sizeof path, "%.95s/%.20s", tp_dirs[s], tp_attrs[i]);
+                FILE *f = fopen(path, "we"); /* sysfs takes the value as it is written: fclose says how */
+                int ok = f && fprintf(f, "%d\n", values[i]) > 0, err = errno;
+                if (f && fclose(f) != 0 && ok) { ok = 0; err = errno; }
+                if (!ok) { snprintf(apply_why, sizeof apply_why, _("cannot write %s: %s"), path, strerror(err)); result = -1; }
+            }
+    }
     if (apply_labwc() < 0) result = -1;
     return result;
 }
@@ -1224,6 +1227,26 @@ static const struct setting_option tb_options[] = {
     SOPT(1, "1", .label = N_("on"), .notice = N_("Thunderbolt link shared inside locachy-net; updating firewall...")),
     SOPT(0, "0", .label = N_("off"), .notice = N_("Thunderbolt link kept private to extended display; updating firewall...")),
 };
+static const struct setting_option auto_rotate_options[] = {
+    SOPT(TABLET_POLICY_OFF, "off", .label = N_("Off"), .notice = N_("Automatic rotation off.")),
+    SOPT(TABLET_POLICY_TABLET, "tablet", .label = N_("In tablet mode"), .notice = N_("Automatic rotation in tablet mode.")),
+    SOPT(TABLET_POLICY_ON, "on", .label = N_("Always"), .notice = N_("Automatic rotation always on.")),
+};
+static const struct setting_option tablet_input_options[] = {
+    SOPT(TABLET_POLICY_OFF, "off", .label = N_("Stay on"), .notice = N_("Built-in keyboard and touchpad stay on.")),
+    SOPT(TABLET_POLICY_TABLET, "tablet", .label = N_("Off in tablet mode"), .notice = N_("Built-in keyboard and touchpad turn off in tablet mode.")),
+    SOPT(TABLET_POLICY_ON, "on", .label = N_("Always off"), .notice = N_("Built-in keyboard and touchpad stay off.")),
+};
+static const struct setting_option osk_options[] = {
+    SOPT(OSK_POLICY_OFF, "off", .label = N_("Off"), .notice = N_("On-screen keyboard off.")),
+    SOPT(OSK_POLICY_MANUAL, "manual", .label = N_("Manual only"), .notice = N_("On-screen keyboard opens manually from the top bar.")),
+    SOPT(OSK_POLICY_TABLET, "tablet", .label = N_("Auto in tablet mode"), .notice = N_("On-screen keyboard appears automatically in tablet mode.")),
+    SOPT(OSK_POLICY_ON, "on", .label = N_("Always auto"), .notice = N_("On-screen keyboard always appears automatically on text input.")),
+};
+static const struct setting_option osk_dock_options[] = {
+    SOPT(1, "1", .label = N_("Dock (resize windows)"), .notice = N_("On-screen keyboard docks and resizes windows above it.")),
+    SOPT(0, "0", .label = N_("Float over windows"), .notice = N_("On-screen keyboard floats over windows without resizing them.")),
+};
 
 #define RC(key_, kind, var, ...) { .key = (key_), .type = RC_##kind, .target = &(var), __VA_ARGS__ }
 #define STR(key_, var, ...) { .key = (key_), .type = RC_STRING, .target = (var), .size = sizeof (var), __VA_ARGS__ }
@@ -1242,6 +1265,7 @@ static const struct rc_binding rc_bindings[] = {
     STR("apps_repo", apps_repo), STR("apps_branch", apps_branch), STR("boot_cmdline", boot_cmdline), STR("boot_kernel", boot_kernel),
     STR("tor_front", tor_front, .flags = RC_NETWORK), STR("debug_link_interface", link_dev), STR("wallpaper", wallpaper_path),
     STR("key_terminal", terminal_key), STR("key_lock", lock_key), STR("key_home", home_key), STR("key_search", search_key),
+    STR("key_tablet", tablet_key), STR("internal_input", internal_input_cfg),
     STR("key_ime", ime_keys[0]), STR("key_ime_cn", ime_keys[1]), STR("key_ime_raw", ime_keys[2]), STR("key_ime_width", ime_keys[3]),
     STR("display_card", display_card_cfg, .empty = "auto"), STR("extdisplay_card", extdisplay_card_cfg, .empty = "auto"),
     STR("compute_default_env", compute_default_env), STR("compute_storage", compute_storage_cfg, .skip = "none"),
@@ -1260,6 +1284,11 @@ static const struct rc_binding rc_bindings[] = {
     RC("gpu_graphics_policy", TOKEN, gpu_graphics_auto, .token = "auto"), RC("nvidia_powerd", TOKEN, nvidia_powerd_on),
     RC("battery_charge_adaptive", TOKEN, rc_bat_adaptive), RC("term_network", NOT0, term_net), RC("search_docs", NOT0, search_docs),
     RC("zram", NOT0, zram_on), RC("compute_gpu", NOT0, compute_gpu), RC("ime_english", TOKEN, ime_en),
+    RC("tablet_ignore_lid", TOKEN, tablet_ignore_lid),
+    ENUM("auto_rotate", auto_rotate_mode, auto_rotate_options, TABLET_POLICY_TABLET),
+    ENUM("tablet_disable_input", tablet_disable_input_mode, tablet_input_options, TABLET_POLICY_TABLET),
+    ENUM("osk", osk_mode, osk_options, OSK_POLICY_TABLET),
+    RC("osk_dock", NOT0, osk_dock, .def = 1),
     ENUM("touchpad_circular", circular, circular_options, -1), ENUM("extdisplay_tb_shared", extd_tb_shared, tb_options, -1),
     RC("battery_charge_start", INT, rc_bat_start, .flags = RC_KEEP | RC_SKIP_EMPTY, .max = 99),
     RC("battery_charge_end", INT, rc_bat_end, .flags = RC_KEEP | RC_SKIP_EMPTY, .min = 20, .max = 100),
@@ -1280,68 +1309,65 @@ static const struct rc_binding rc_bindings[] = {
 #undef STR
 #undef RC
 
-static void rc_bind_value(const struct rc_binding *b, const char *value)
-{
-    int n = b->def, valid = 1;
-    char *end;
-    if (value && !*value && (b->flags & RC_SKIP_EMPTY)) return;
-    if (b->type == RC_STRING) {
-        if (!value || (b->skip && !strcmp(b->skip, value)) || (b->accept && !b->accept(value))) value = "";
-        base_copy_z(b->target, b->size, *value || !b->empty ? value : b->empty);
-        return;
-    }
-    switch (b->type) {
-    case RC_PRESENT: n = value != NULL; break;
-    case RC_NONEMPTY: n = value && *value; break;
-    case RC_TOKEN: n = value && !strcmp(value, b->token ? b->token : "1"); break;
-    case RC_NOT0: n = !value || strcmp(value, "0"); break;
-    case RC_ENUM:
-        for (int i = 0; value && i < b->count; i++)
-            if (b->options[i].wire && !strcmp(value, b->options[i].wire)) n = b->options[i].value;
-        break;
-    case RC_DOUBLE: {
-        double d = value ? strtod(value, &end) : b->def;
-        if (value && (end == value || *end || d != d)) d = b->def;
-        *(double *)b->target = d < b->min ? b->min : d > b->max ? b->max : d;
-        return;
-    }
-    case RC_INT64: {
-        errno = 0;
-        long long x = value ? strtoll(value, &end, 10) : 0;
-        *(int64_t *)b->target = value && !errno && end != value && !*end && x > 0 ? x : 0;
-        return;
-    }
-    case RC_SCALED_INT:
-        if (value) { double d = atof(value); n = (int)(d * 10.0 + (d >= 0 ? 0.5 : -0.5)); }
-        break;
-    case RC_INT:
-        if (!value) break;
-        if (b->flags & RC_STRICT) {
-            if (!*value) break;
-            long x = strtol(value, &end, 10);
-            valid = end != value && !*end && x >= b->min && x <= b->max;
-            if (valid) n = (int)x;
-        } else {
-            size_t digits = b->digits ? strspn(value, "0123456789") : 0;
-            valid = !b->digits || (digits && digits <= (size_t)b->digits && !value[digits]);
-            if (valid) n = atoi(value);
-        }
-        if (b->flags & RC_LOGICAL) n = !!n;
-        if (b->flags & RC_CLAMP) n = base_clamp(n, b->min, b->max);
-        else if (b->max && (n < b->min || n > b->max)) valid = 0;
-        break;
-    default: break;
-    }
-    if (valid || !(b->flags & RC_KEEP)) *(int *)b->target = valid ? n : b->def;
-    if (value && valid && b->seen) *b->seen = 1;
-}
-
 static void on_rc(const char *key, const char *value, void *arg)
 {
     (void)arg;
     for (size_t i = 0; i < sizeof rc_bindings / sizeof *rc_bindings; i++) {
         const struct rc_binding *b = &rc_bindings[i];
-        if (!strcmp(key, b->key)) { rc_bind_value(b, value); return; }
+        if (strcmp(key, b->key) != 0) continue;
+        int n = b->def, valid = 1;
+        char *end;
+        if (value && !*value && (b->flags & RC_SKIP_EMPTY)) return;
+        if (b->type == RC_STRING) {
+            if (!value || (b->skip && !strcmp(b->skip, value)) || (b->accept && !b->accept(value))) value = "";
+            base_copy_z(b->target, b->size, *value || !b->empty ? value : b->empty);
+            return;
+        }
+        switch (b->type) {
+        case RC_PRESENT: n = value != NULL; break;
+        case RC_NONEMPTY: n = value && *value; break;
+        case RC_TOKEN: n = value && !strcmp(value, b->token ? b->token : "1"); break;
+        case RC_NOT0: n = !value || strcmp(value, "0"); break;
+        case RC_ENUM:
+            for (int k = 0; value && k < b->count; k++)
+                if (b->options[k].wire && !strcmp(value, b->options[k].wire)) n = b->options[k].value;
+            break;
+        case RC_DOUBLE: {
+            double d = value ? strtod(value, &end) : b->def;
+            if (value && (end == value || *end || d != d)) d = b->def;
+            *(double *)b->target = d < b->min ? b->min : d > b->max ? b->max : d;
+            return;
+        }
+        case RC_INT64: {
+            errno = 0;
+            long long x = value ? strtoll(value, &end, 10) : 0;
+            *(int64_t *)b->target = value && !errno && end != value && !*end && x > 0 ? x : 0;
+            return;
+        }
+        case RC_SCALED_INT:
+            if (value) { double d = atof(value); n = (int)(d * 10.0 + (d >= 0 ? 0.5 : -0.5)); }
+            break;
+        case RC_INT:
+            if (!value) break;
+            if (b->flags & RC_STRICT) {
+                if (!*value) break;
+                long x = strtol(value, &end, 10);
+                valid = end != value && !*end && x >= b->min && x <= b->max;
+                if (valid) n = (int)x;
+            } else {
+                size_t digits = b->digits ? strspn(value, "0123456789") : 0;
+                valid = !b->digits || (digits && digits <= (size_t)b->digits && !value[digits]);
+                if (valid) n = atoi(value);
+            }
+            if (b->flags & RC_LOGICAL) n = !!n;
+            if (b->flags & RC_CLAMP) n = base_clamp(n, b->min, b->max);
+            else if (b->max && (n < b->min || n > b->max)) valid = 0;
+            break;
+        default: break;
+        }
+        if (valid || !(b->flags & RC_KEEP)) *(int *)b->target = valid ? n : b->def;
+        if (value && valid && b->seen) *b->seen = 1;
+        return;
     }
 }
 
@@ -1676,7 +1702,6 @@ static int tor_choice(void)
 }
 
 static void command_output(char *const argv[], char *buf, size_t size);
-static int job_ended(int id, struct jobs_row *r, char *log, size_t size);
 static int job_finished(int *slot, struct jobs_row *r, char *log, size_t size);
 static int submit_job(const char *kind, const char *const args[], int *slot, const char *failed, const char *subject);
 static int job_waiting(const int *slot);
@@ -1975,19 +2000,6 @@ static int face_camera_index(const struct face_cam *cams, int ncams)
     for (int i = 0; i < ncams; i++)
         if (!strcmp(cams[i].path, at)) return i;
     return -1;
-}
-
-/* What the camera row shows: the node, its name, infrared or not. Reads the
- * cached camera list without invoking the probe tool during draw(). */
-static void face_camera_label(char *out, size_t size)
-{
-    if (!face_choice_loaded && module_complete(module_find("howdy"))) load_face_camera();
-    int i = face_camera_index(face_cams, nface_cams);
-    if (i >= 0) {
-        char label[256];
-        snprintf(label, sizeof label, "%s  %s%s", face_cams[i].path, face_cams[i].name, face_cams[i].ir ? _(" (infrared candidate)") : "");
-        base_copy_z(out, size, label);
-    } else base_copy_z(out, size, face_choice[0] ? face_choice : _("Automatic (infrared candidates)"));
 }
 
 /* Selection is a preview; Enter tests it before howdy saves the choice. It
@@ -2310,17 +2322,11 @@ static int pkg_busy_notice(void)
     return 1;
 }
 
-static int job_ended(int id, struct jobs_row *r, char *log, size_t size)
-{
-    char why[160];
-    if (id <= 0 || jobs_status(id, r, why, sizeof why) < 0 || !jobs_ended(r)) return 0;
-    jobs_log_path(id, log, size);
-    return 1;
-}
-
 static int job_finished(int *slot, struct jobs_row *r, char *log, size_t size)
 {
-    if (!job_ended(*slot, r, log, size)) return 0;
+    char why[160];
+    if (*slot <= 0 || jobs_status(*slot, r, why, sizeof why) < 0 || !jobs_ended(r)) return 0;
+    jobs_log_path(*slot, log, size);
     *slot = 0;
     entries_dirty = full_redraw = 1;
     return 1;
@@ -2339,8 +2345,6 @@ static int submit_job(const char *kind, const char *const args[], int *slot, con
     return 0;
 }
 
-static void signal_programs(const char *comm_name, int sig);
-
 /* Has the package job ended? Then say how. */
 static void pkg_check(void)
 {
@@ -2351,7 +2355,7 @@ static void pkg_check(void)
     pkg_db_forget();
     module_font_present = -1;
     opt_cache_dirty = static_text_dirty = 1;
-    if (!strcmp(pkg_module, "ime") || !strcmp(pkg_module, "ime-zh")) signal_programs("locachy-bar", SIGHUP);
+    if (!strcmp(pkg_module, "ime") || !strcmp(pkg_module, "ime-zh")) base_signal_programs("locachy-bar", SIGHUP);
     if (!strcmp(pkg_action, "rebuild")) {
         if (ok) set_notice(_("LOCachy rebuilt with the selected CPU optimization."));
         else noticef(_("LOCachy rebuild did not finish; see %s."), log);
@@ -2418,15 +2422,6 @@ static void start_repos_job(const char *what)
     repos_job = jobs_submit(rank ? "repos-rank" : "repos-set", rank ? NULL : set, &id, &position, why, sizeof why) == 0 ? id : 0;
     if (!repos_job) say("settings: locachy-repos %s: %s", what, why);
     base_copy_z(repos_what, sizeof repos_what, what);
-}
-
-static void repos_check(void)
-{
-    int rank = strcmp(repos_what, "rank") == 0;
-    (void)poll_job(&repos_job, load_repos,
-                   rank ? N_("Mirrors ranked.") : N_("Repositories changed: the next update moves the packages."),
-                   rank ? NULL : "%s",
-                   rank ? N_("Some mirror lists were not ranked; see %s.") : N_("Could not change the repositories; see %s."));
 }
 
 static int closing;
@@ -2753,15 +2748,6 @@ static int network_change(const char *tor, const char *clash)
     return -1;
 }
 
-static void tor_set(int choice)
-{
-    static const char *const fronts[] = { "off", "mihomo", "bridges" };
-    if (network_change(fronts[choice], NULL) < 0) return;
-    set_notice(choice == 0 ? _("Tor off: the network goes direct.") :
-               choice == 1 ? _("Tor through Clash: all the network goes through Tor; Clash carries Tor only.") :
-               _("Tor through bridges: all the network goes through Tor, Tor through the bridges."));
-}
-
 static const char *tor_status(void)
 {
     static char line[200];
@@ -2811,37 +2797,6 @@ static void load_nets(void)
         for (int m = 1; m < NMAC_MODES; m++)
             if (!strncmp(buf, mac_modes[m], strlen(mac_modes[m]))) nets[i].mac = m;
     }
-}
-
-static void set_net_mac(struct net *n, int mac)
-{
-    char *const argv[] = { "/usr/bin/nmcli", "connection", "modify", n->uuid, n->property, (char *)mac_modes[mac], NULL };
-    if (base_run_status(argv, 0) != 0) { noticef(_("Could not change %.60s (nmcli)."), n->name); return; }
-    n->mac = mac; n->named = 1;
-    noticef(mac == 1 ? _("%.60s: a new MAC address each time, from when it next connects.") :
-            mac == 2 ? _("%.60s: the card's real MAC address, from when it next connects.") :
-            _("%.60s: its own MAC address, the same each time, from when it next connects."), n->name);
-}
-
-static void set_mac_default(int mac)
-{
-    if (mac == 0) {
-        if (unlink(NM_MAC_CONF) < 0 && errno != ENOENT) { noticef(_("Cannot write %s."), NM_MAC_CONF); return; }
-    } else {
-        char text[320];
-        int len = snprintf(text, sizeof text,
-                           "# Written by settings (MAC on new networks): the MAC address of a network\n"
-                           "# that names none of its own (30-locachy-network.conf: stable).\n[connection]\n"
-                           "wifi.cloned-mac-address=%s\nethernet.cloned-mac-address=%s\n", mac_modes[mac], mac_modes[mac]);
-        if (conf_write_atomic(NM_MAC_CONF, text, (size_t)len, 0644) < 0) { noticef(_("Cannot write %s: %s."), NM_MAC_CONF, strerror(errno)); return; }
-    }
-    mac_default = mac;
-    for (int i = 0; i < nnets; i++) if (!nets[i].named) nets[i].mac = mac;
-    static char *const reload_argv[] = { "/usr/bin/nmcli", "general", "reload", "conf", NULL };
-    noticef(base_run_status(reload_argv, 0) != 0
-            ? _("Saved MAC policy (%s), but nmcli reload failed; applies when NetworkManager restarts.")
-            : _("New networks, and saved ones that name none: %s, from when they next connect."),
-            _(mac_labels[mac_default]));
 }
 
 static void tailscale_login(void)
@@ -2921,16 +2876,6 @@ static void enroll_finger(const char *finger)
     load_fingers();
 }
 
-/* Format a 20-cell progress bar into out. */
-static void format_bar(char *out, size_t size, int val, int min, int max)
-{
-    int width = 20;
-    long long filled = base_clamp((int)(((long long)val - min) * width / (max > min ? max - min : 1)), 0, width);
-    size_t p = 0;
-    for (int i = 0; i < width && p + 1 < size; i++) out[p++] = i < filled ? '#' : '-';
-    out[p] = '\0';
-}
-
 /* Stable row IDs are independent of the count and order of runtime items. */
 enum setting_id {
     SR_TP_SENS, SR_TP_SPEED, SR_TP_PTS, SR_POINTER, SR_HIBERNATE, SR_LID_HOLDOFF, SR_BAT_CRITICAL,
@@ -2948,16 +2893,13 @@ enum setting_id {
     SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO,
     SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
     SR_BAT_PAGE, SR_BAT_ADAPTIVE, SR_BAT_FULL, SR_BAT_THRESH, SR_HWINFO, SR_HWCOPY, SR_NMTUI, SR_EXTD,
-    SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
+    SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_TABLET_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
+    SR_TABLET_MODE, SR_AUTO_ROTATE, SR_TABLET_INPUT, SR_TABLET_LID, SR_OSK, SR_OSK_DOCK,
     SR_GPU_DRIVER, SR_GPU_GSP, SR_GPU_UNLOCK, SR_GPU_POWER, SR_NVIDIA_POWERD, SR_GPU_GRAPHICS, SR_GPU_MUX, SR_GPU_DGPU,
     SR_STORAGE_VOLS, SR_STORAGE_DISKS, SR_SSH, SR_SSH_PORT, SR_SSH_PASSWORD, SR_SSH_KEYS, SR_SSH_HOST,
     SR_VM_APPS, SR_VM_NEW, SR_WINMAINT_CONF, SR_WINISO, SR_WINISO_LANG, SR_WINISO_CHECK,
-    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_RULE, SR_COUNT
+    SR_ARRANGE, SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION, SR_RULE, SR_COUNT
 };
-
-/* The theme include uses these as row IDs, not numeric group offsets. */
-enum row_group { RG_SCHEME = SR_SCHEME, RG_ACCENT = SR_ACCENT };
-static int row_group_base(enum row_group row) { return row; }
 
 /* The cloud service's status (rclone-client): name, path, state, last
  * success, reason. The first remote whose sign-in was rejected goes into
@@ -3087,13 +3029,13 @@ static int rc_key_action(const char *rc_name)
 /* name is one of the keys of another of rc.conf's settings than rc_name. */
 static int key_taken(const char *rc_name, const char *name)
 {
-    const char *values[3 + NIME_KEYS] = { terminal_key, lock_key, search_key };
-    const char *names[3 + NIME_KEYS] = { "key_terminal", "key_lock", "key_search" };
+    const char *values[4 + NIME_KEYS] = { terminal_key, lock_key, search_key, tablet_key };
+    const char *names[4 + NIME_KEYS] = { "key_terminal", "key_lock", "key_search", "key_tablet" };
     for (int i = 0; i < NIME_KEYS; i++) {
-        values[3 + i] = ime_keys[i];
-        names[3 + i] = ime_key_names[i];
+        values[4 + i] = ime_keys[i];
+        names[4 + i] = ime_key_names[i];
     }
-    for (int i = 0; i < 3 + NIME_KEYS; i++) {
+    for (int i = 0; i < 4 + NIME_KEYS; i++) {
         char keys[128], *save = NULL;
         if (strcmp(names[i], rc_name) == 0) continue;
         snprintf(keys, sizeof keys, "%s", values[i]);
@@ -3160,28 +3102,12 @@ static int reread_keys(void)
     return apply_labwc();
 }
 
-/* The programs named comm get sig (labwc its configuration, locachy-bar
- * rc.conf's keys). */
-static void signal_programs(const char *comm_name, int sig)
-{
-    DIR *proc = opendir("/proc");
-    struct dirent *e;
-    while (proc && (e = readdir(proc)) != NULL) {
-        char path[300], comm[32];
-        if (!isdigit((unsigned char)e->d_name[0])) continue;
-        snprintf(path, sizeof path, "/proc/%.255s/comm", e->d_name);
-        base_read_line(path, comm, sizeof comm);
-        if (!strcmp(comm, comm_name)) kill(atoi(e->d_name), sig);
-    }
-    if (proc) closedir(proc);
-}
-
-/* The input method's keys: the shared display's bar reads them again; the
- * direct programs as each next gets the screen (keys.c). */
+/* The input method's keys (and key_tablet): the shared display's bar reads
+ * them again; the direct programs as each next gets the screen (keys.c). */
 static int reread_ime_keys(void)
 {
     int result = reread_keys();
-    signal_programs("locachy-bar", SIGHUP);
+    base_signal_programs("locachy-bar", SIGHUP);
     return result;
 }
 
@@ -3305,8 +3231,22 @@ static void choose_zone(const char *zone)
 
 static void pick_wrap_help(void *arg) { (void)arg; help_screen(); }
 
-static const char *zone_label(int i, char *buf, size_t size, void *arg) { (void)buf; (void)size; return i == 0 ? (const char *)arg : zones[i]; }
-static int zone_match(int i, const char *filter, void *arg) { (void)arg; return str_find_ci(zones[i], filter) != NULL; }
+struct list_pick_ctx { const char *items; size_t stride; const char *first_label; int skip_first_match; };
+
+static const char *list_pick_label(int i, char *buf, size_t size, void *arg)
+{
+    const struct list_pick_ctx *p = arg;
+    if (p->first_label && i == 0) { base_copy_z(buf, size, p->first_label); return buf; }
+    return p->items + (size_t)(i - (p->first_label ? 1 : 0)) * p->stride;
+}
+
+static int list_pick_match(int i, const char *filter, void *arg)
+{
+    const struct list_pick_ctx *p = arg;
+    int idx = i - (p->first_label ? 1 : 0);
+    if (p->first_label && i == 0) return !p->skip_first_match && str_find_ci("Automatic", filter) != NULL;
+    return idx >= 0 && str_find_ci(p->items + (size_t)idx * p->stride, filter) != NULL;
+}
 
 static void pick_zone(void)
 {
@@ -3329,6 +3269,7 @@ static void pick_zone(void)
         if (tz_auto ? i == 0 : strcmp(zones[i], current) == 0) { init = i; break; }
     const char *automatic = zone_paused() ? _("Automatic: paused while Tor carries the network") :
                                             _("Automatic: from where the network is");
+    struct list_pick_ctx ctx = { zones[1], sizeof zones[0], automatic, 0 };
     struct ui_pick p = {
         .bar_title = _("settings"),
         /* TRANSLATORS: Up/Down/PgUp/PgDn, Enter and Esc are key names; keep them. */
@@ -3336,7 +3277,7 @@ static void pick_zone(void)
         .empty = _("No time zone has that in its name."),
         .count = nzones, .initial = init, .current = init >= 0 ? &init : NULL,
         .filterable = 1, .show_back = 1,
-        .label = zone_label, .match = zone_match, .on_help = pick_wrap_help, .arg = (void *)automatic,
+        .label = list_pick_label, .match = list_pick_match, .on_help = pick_wrap_help, .arg = &ctx,
     };
     if (settings_run_pick(&p, &chosen) == 1) choose_zone(zones[chosen]);
 }
@@ -3377,31 +3318,12 @@ static int make_keymap_table_at(const char *keymap, const char *out)
 }
 #endif
 
-static int keymap_vconsole(const char *keymap)
-{
-    FILE *in = fopen("/etc/vconsole.conf", "r"), *out = fopen("/etc/vconsole.conf.new", "we");
-    if (!out) { if (in) fclose(in); return -1; }
-    char line[512];
-    int ok = 1, newline = 1;
-    while (in && fgets(line, sizeof line, in)) {
-        const char *s = line + strspn(line, " \t");
-        if (!strncmp(s, "KEYMAP=", 7)) continue;
-        if (fputs(line, out) == EOF) ok = 0;
-        newline = line[strlen(line) - 1] == '\n';
-    }
-    if (in) fclose(in);
-    if (!newline && fputc('\n', out) == EOF) ok = 0;
-    if (fprintf(out, "KEYMAP=%s\n", keymap) < 0) ok = 0;
-    if (fclose(out) != 0) ok = 0;
-    return ok ? 0 : -1;
-}
-
 static void apply_keyboard_layout(void)
 {
     keys_reload();
     keyboards_dirty = 1;
     kill(1, SIGHUP);
-    signal_programs("locachy-bar", SIGHUP);
+    base_signal_programs("locachy-bar", SIGHUP);
 }
 
 static void set_system_keymap(const char *keymap)
@@ -3414,7 +3336,26 @@ static void set_system_keymap(const char *keymap)
         noticef(_("No key table for layout %s; nothing changed."), keymap);
         return;
     }
-    if (keymap_environment(SYSTEM_KEYMAP_TABLE ".new", LABWC_ENV ".new") < 0 || keymap_vconsole(keymap) < 0) goto failed;
+    int vc_ok = 0;
+    if (keymap_environment(SYSTEM_KEYMAP_TABLE ".new", LABWC_ENV ".new") == 0) {
+        FILE *in = fopen("/etc/vconsole.conf", "r"), *out = fopen("/etc/vconsole.conf.new", "we");
+        if (out) {
+            char line[512];
+            int ok = 1, newline = 1;
+            while (in && fgets(line, sizeof line, in)) {
+                const char *s = line + strspn(line, " \t");
+                if (!strncmp(s, "KEYMAP=", 7)) continue;
+                if (fputs(line, out) == EOF) ok = 0;
+                newline = line[strlen(line) - 1] == '\n';
+            }
+            if (!newline && fputc('\n', out) == EOF) ok = 0;
+            if (fprintf(out, "KEYMAP=%s\n", keymap) < 0) ok = 0;
+            if (fclose(out) != 0) ok = 0;
+            vc_ok = ok;
+        }
+        if (in) fclose(in);
+    }
+    if (!vc_ok) goto failed;
     for (int i = 0; i < 3; i++) {
         snprintf(backup, sizeof backup, "%s.old", paths[i]);
         if (access(backup, F_OK) == 0) goto failed;
@@ -3470,37 +3411,21 @@ static void set_keyboard_keymap(const struct keys_keyboard *kb, const char *keym
     else noticef(_("%.60s: the system's layout again."), name);
 }
 
-struct keymap_pick { const struct keys_keyboard *kb; const char *system; };
-
-static const char *keymap_label(int i, char *buf, size_t size, void *arg)
-{
-    const struct keymap_pick *p = arg;
-    if (!p->kb) return keymap_names[i];
-    if (i > 0) return keymap_names[i - 1];
-    /* TRANSLATORS: %s is the system's keyboard layout (jp106). */
-    snprintf(buf, size, _("The system's: %s"), p->system);
-    return buf;
-}
-
-static int keymap_match(int i, const char *filter, void *arg)
-{
-    const struct keymap_pick *p = arg;
-    int ki = p->kb ? i - 1 : i;
-    return ki < 0 ? 0 : str_find_ci(keymap_names[ki], filter) != NULL;
-}
-
 static void pick_keymap(const struct keys_keyboard *kb)
 {
-    char title[256];
+    char title[256], first[96];
     const char *system = keys_layout_name("console");
-    struct keymap_pick kp = { kb, system ? system : "us" };
+    if (!system) system = "us";
+    /* TRANSLATORS: %s is the system's keyboard layout (jp106). */
+    snprintf(first, sizeof first, _("The system's: %s"), system);
+    struct list_pick_ctx kp = { keymap_names[0], sizeof keymap_names[0], kb ? first : NULL, 1 };
     int chosen = 0, init = -1, off = kb != NULL;
     nkeymap_names = 0;
     nftw(KBD_KEYMAPS, add_keymap_name, 16, FTW_PHYS);
     qsort(keymap_names, (size_t)nkeymap_names, sizeof keymap_names[0], by_name);
     if (kb && !kb->own) init = 0;
     else {
-        const char *cur = kb ? kb->keymap : kp.system;
+        const char *cur = kb ? kb->keymap : system;
         for (int i = 0; i < nkeymap_names; i++)
             if (strcmp(keymap_names[i], cur) == 0) { init = i + off; break; }
     }
@@ -3511,7 +3436,7 @@ static void pick_keymap(const struct keys_keyboard *kb)
         .bar_title = _("settings"), .title = title, .empty = _("No layout has that in its name."),
         .count = nkeymap_names + off, .initial = init, .current = init >= 0 ? &init : NULL,
         .filterable = 1, .show_back = 1,
-        .label = keymap_label, .match = keymap_match, .on_help = pick_wrap_help, .arg = &kp,
+        .label = list_pick_label, .match = list_pick_match, .on_help = pick_wrap_help, .arg = &kp,
     };
     if (settings_run_pick(&p, &chosen) != 1) return;
     if (kb) set_keyboard_keymap(kb, chosen == 0 ? NULL : keymap_names[chosen - 1]);
@@ -3579,26 +3504,6 @@ static void set_clock(void)
     if (fd >= 0) close(fd);
 }
 
-/* The debug cable link (service_link): a shell on the reserved wired port for
- * another computer at the other end of the cable, to repair this system when
- * it cannot repair itself. locachy-setup moves the port between it and
- * NetworkManager; process 1 starts or ends the service. */
-static void switch_link(void)
-{
-    char *const argv[] = { SETUP, "debug-link", link_on ? "off" : "on", NULL };
-    int status = base_run_status(argv, 0);
-    if (status != 0) {
-        noticef(_("locachy-setup debug-link %s failed (status %d)."),
-            link_on ? "off" : "on", status >= 0 && status < 128 ? status : -1);
-        return;
-    }
-    link_on = !link_on;
-    kill(1, SIGHUP);
-    noticef(link_on ? _("Debug cable link on: %.20s is kept for it.") :
-        _("Debug cable link off: %.20s is NetworkManager's again (the network restarts)."),
-        link_dev[0] ? link_dev : _("the port"));
-}
-
 static int m_is_connected(const struct monitor *m)
 {
     return strcmp(m->status, "connected") == 0;
@@ -3622,12 +3527,14 @@ static int arrangement_rects(struct monitor_rect *rects, int *indices)
     for (int i = 0; i < nmonitors; i++) {
         struct monitor *m = &monitors[i];
         if (!m_is_connected(m)) continue;
-        int width = 1280, height = 720;
+        int width = 1280, height = 720, lw, lh;
         if (m->nmodes > 0) sscanf(m->modes[m->mode_sel], "%dx%d", &width, &height);
         if (width <= 0 || height <= 0) { width = 1280; height = 720; }
-        double scale = m->scale > 0 ? m->scale : 1.0;
+        int transform = m->transform >= 0 && m->transform < 4 ? m->transform : monitor_transform(m->name);
+        if (transform < 0 || transform >= 4) transform = 0;
+        monitor_logical_size(width, height, m->scale > 0 ? m->scale : 1.0, transform, &lw, &lh);
         rects[n] = (struct monitor_rect){ .name = m->name,
-            .width = (int)(width / scale), .height = (int)(height / scale),
+            .width = lw, .height = lh,
             .place = i == anchor ? MONITOR_ORIGIN : m->place,
             .has_position = m->has_position, .x = m->x, .y = m->y };
         indices[n++] = i;
@@ -3904,32 +3811,6 @@ static int arrangement_pointer(const struct pointer_event *event)
     return 0;
 }
 
-static int arrangement_key(int key)
-{
-    if (key == 27) return arrangement_cancel_drag();
-    if (key == 'p') {
-        arrangement_cancel_drag();
-        arrangement_edit_position(1, 0, 0);
-    } else if ((keys_modifiers() & KEYS_SHIFT) && (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT)) {
-        arrangement_cancel_drag();
-        int step = keys_modifiers() & KEYS_CTRL ? 1 : 10;
-        arrangement_move(key == K_LEFT ? -step : key == K_RIGHT ? step : 0,
-                         key == K_UP ? -step : key == K_DOWN ? step : 0);
-    } else if (key == K_UP || key == K_DOWN) {
-        arrangement_select(key == K_DOWN ? 1 : -1);
-        if (arrangement_selected >= 0) {
-            arrangement_button = monitors[arrangement_selected].place;
-            if (arrangement_button > MONITOR_BELOW) arrangement_button = MONITOR_RIGHT;
-        }
-    } else if (key == K_LEFT) arrangement_button = (arrangement_button + 3) % 4;
-    else if (key == K_RIGHT) arrangement_button = (arrangement_button + 1) % 4;
-    else if (key == '\n') {
-        arrangement_cancel_drag();
-        arrangement_apply();
-    }
-    return 1;
-}
-
 static int arrangement_wake(struct ui_app *app, enum ui_wake_reason why, const struct pollfd *fds, size_t n, void *arg)
 {
     (void)app; (void)why; (void)fds; (void)n; (void)arg;
@@ -3961,7 +3842,22 @@ static int arrangement_input(struct ui_app *app, const struct ui_input *in, void
     } else if (in->action == ACT_CANCEL) key = 27;
     else if (in->action != ACT_NONE || (key >= ' ' && key < 0x7f && (in->mods & (KEYS_ALT | KEYS_META))))
         return UI_APP_TAKEN; /* Alt+p is not p. */
-    if (!arrangement_key(key)) return UI_APP_BACK;
+    if (key == 27) { if (!arrangement_cancel_drag()) return UI_APP_BACK; }
+    else if (key == 'p') { arrangement_cancel_drag(); arrangement_edit_position(1, 0, 0); }
+    else if ((keys_modifiers() & KEYS_SHIFT) && (key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT)) {
+        arrangement_cancel_drag();
+        int step = keys_modifiers() & KEYS_CTRL ? 1 : 10;
+        arrangement_move(key == K_LEFT ? -step : key == K_RIGHT ? step : 0,
+                         key == K_UP ? -step : key == K_DOWN ? step : 0);
+    } else if (key == K_UP || key == K_DOWN) {
+        arrangement_select(key == K_DOWN ? 1 : -1);
+        if (arrangement_selected >= 0) {
+            arrangement_button = monitors[arrangement_selected].place;
+            if (arrangement_button > MONITOR_BELOW) arrangement_button = MONITOR_RIGHT;
+        }
+    } else if (key == K_LEFT) arrangement_button = (arrangement_button + 3) % 4;
+    else if (key == K_RIGHT) arrangement_button = (arrangement_button + 1) % 4;
+    else if (key == '\n') { arrangement_cancel_drag(); arrangement_apply(); }
     return close_due() ? UI_APP_QUIT : UI_APP_REDRAW;
 }
 
@@ -4108,7 +4004,10 @@ static void show_category(int c, int focus_page)
         else load_face_camera();
     }
     if (c == CAT_USERS && users_lang_dirty) { users_lang_dirty = 0; load_fingers(); load_face_models(); }
-    if (c == CAT_POWER) { power_refresh_devices_if_stale(); power_refresh_charge_status(); }
+    if (c == CAT_POWER) {
+        if (!power_loaded || base_monotonic() - power_loaded_at >= 5.0) power_refresh_devices();
+        power_refresh_charge_status();
+    }
     /* Network and Compute rows' statuses refresh once keys settle on their pages;
      * browsing past a category probes nothing. */
     net_due = c == CAT_NETWORK;
@@ -4159,14 +4058,6 @@ static int settings_category_at(int item)
     return -1;
 }
 
-static int settings_sidebar_item(int c)
-{
-    int item = c;
-    if (settings_ui.sidebar_count != NCATS)
-        for (int i = 0; i <= c; i++) item += sidebar_has_gap_before(i);
-    return item;
-}
-
 static int entry_is_title(int i, void *arg)
 {
     (void)arg;
@@ -4197,56 +4088,42 @@ static void current_hostname(char *out, size_t size)
     out[size - 1] = '\0';
 }
 
-static int valid_hostname(const char *s)
-{
-    size_t len = strlen(s);
-    if (!len || len > 63 || !isalnum((unsigned char)s[0]) || !isalnum((unsigned char)s[len - 1])) return 0;
-    for (size_t i = 1; i + 1 < len; i++)
-        if (!isalnum((unsigned char)s[i]) && s[i] != '-') return 0;
-    return 1;
-}
-
-/* /etc/hosts with this computer's own line (127.0.1.1) for hostname, the
- * rest as it was; made when there is none. */
-static int update_hosts_file(const char *hostname)
-{
-    char new_line[192], line[1024], *text = NULL;
-    size_t text_len = 0;
-    snprintf(new_line, sizeof new_line, "127.0.1.1\t%s.localdomain %s\n", hostname, hostname);
-    FILE *in = fopen("/etc/hosts", "re");
-    if (!in && errno != ENOENT) return -1;
-    FILE *out = open_memstream(&text, &text_len);
-    if (!out) { if (in) fclose(in); return -1; }
-    int ok = 1, replaced = 0, ended_nl = 1;
-    if (!in) fputs("127.0.0.1\tlocalhost\n::1\t\tlocalhost\n", out);
-    while (ok && in && fgets(line, sizeof line, in)) {
-        size_t len = strlen(line);
-        int has_nl = len > 0 && line[len - 1] == '\n';
-        const char *p = line + strspn(line, " \t");
-        if (!strncmp(p, "127.0.1.1", 9) && (!p[9] || strchr(" \t\r\n", p[9]))) {
-            if (!replaced) fputs(new_line, out);
-            replaced = ended_nl = 1;
-            while (!has_nl && fgets(line, sizeof line, in)) has_nl = line[0] && line[strlen(line) - 1] == '\n';
-        } else { fputs(line, out); ended_nl = has_nl; }
-    }
-    if (in && ferror(in)) ok = 0;
-    if (in) fclose(in);
-    if (!replaced) fprintf(out, "%s%s", ended_nl ? "" : "\n", new_line);
-    if (fclose(out) != 0) ok = 0;
-    int result = ok ? conf_write_atomic("/etc/hosts", text, text_len, 0644) : -1;
-    free(text);
-    return result;
-}
-
 static void change_hostname(void)
 {
     char text[68] = "", hline[80];
     current_hostname(text, sizeof text);
     if (!prompt(_("Hostname (letters, digits, hyphens): "), text, sizeof text) || !text[0]) { set_notice(_("Hostname unchanged.")); return; }
-    if (!valid_hostname(text)) { set_notice(_("Invalid hostname: use 1-63 letters, digits or hyphens.")); return; }
+    size_t hlen = strlen(text);
+    int hvalid = hlen > 0 && hlen <= 63 && isalnum((unsigned char)text[0]) && isalnum((unsigned char)text[hlen - 1]);
+    for (size_t i = 1; hvalid && i + 1 < hlen; i++) hvalid = isalnum((unsigned char)text[i]) || text[i] == '-';
+    if (!hvalid) { set_notice(_("Invalid hostname: use 1-63 letters, digits or hyphens.")); return; }
     snprintf(hline, sizeof hline, "%s\n", text);
-    const char *failed = conf_write_atomic("/etc/hostname", hline, strlen(hline), 0644) < 0 ? "/etc/hostname" :
-                         update_hosts_file(text) < 0 ? "/etc/hosts" : NULL;
+    const char *failed = conf_write_atomic("/etc/hostname", hline, strlen(hline), 0644) < 0 ? "/etc/hostname" : NULL;
+    if (!failed) {
+        char new_line[192], line[1024], *htext = NULL;
+        size_t text_len = 0;
+        snprintf(new_line, sizeof new_line, "127.0.1.1\t%s.localdomain %s\n", text, text);
+        FILE *in = fopen("/etc/hosts", "re");
+        FILE *out = (in || errno == ENOENT) ? open_memstream(&htext, &text_len) : NULL;
+        int ok = out != NULL, replaced = 0, ended_nl = 1;
+        if (ok && !in) fputs("127.0.0.1\tlocalhost\n::1\t\tlocalhost\n", out);
+        while (ok && in && fgets(line, sizeof line, in)) {
+            size_t len = strlen(line);
+            int has_nl = len > 0 && line[len - 1] == '\n';
+            const char *p = line + strspn(line, " \t");
+            if (!strncmp(p, "127.0.1.1", 9) && (!p[9] || strchr(" \t\r\n", p[9]))) {
+                if (!replaced) fputs(new_line, out);
+                replaced = ended_nl = 1;
+                while (!has_nl && fgets(line, sizeof line, in)) has_nl = line[0] && line[strlen(line) - 1] == '\n';
+            } else { fputs(line, out); ended_nl = has_nl; }
+        }
+        if (in && ferror(in)) ok = 0;
+        if (in) fclose(in);
+        if (ok && !replaced) fprintf(out, "%s%s", ended_nl ? "" : "\n", new_line);
+        if (out && fclose(out) != 0) ok = 0;
+        if (!ok || conf_write_atomic("/etc/hosts", htext, text_len, 0644) < 0) failed = "/etc/hosts";
+        free(htext);
+    }
     if (failed) { noticef(_("Cannot write %s."), failed); return; }
     sethostname(text, strlen(text));
     base_copy_z(hostname_text, sizeof hostname_text, text);
@@ -4403,21 +4280,6 @@ static void drm_card_label(const char *selector, char *out, size_t size)
     else if (strcmp(selector, drm_cards[idx].name) != 0)
         snprintf(out, size, "%.63s (%.16s)", selector, drm_cards[idx].name);
     else snprintf(out, size, "%.16s", drm_cards[idx].name);
-}
-
-static void cycle_drm_card(const char *rc_key, char *cfg, size_t cfg_size, int dir, const char *label)
-{
-    load_drm_cards();
-    int match = drm_card_match_index(cfg), n = 1 + ndrm_cards;
-    if (ndrm_cards == 0 && match == -1) { noticef(_("%s: no DRM cards found; keeping auto."), label); return; }
-    int cur = match == -1 ? 0 : match >= 0 ? match + 1 : -1;
-    int next = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + (dir > 0 ? 1 : n - 1)) % n;
-    const char *val = next == 0 ? "auto" : drm_cards[next - 1].name;
-    if (rc_save_notice(rc_key, val) < 0) return;
-    base_copy_z(cfg, cfg_size, val);
-    char shown[128];
-    drm_card_label(cfg, shown, sizeof shown);
-    noticef(_("%s: %s (takes effect on next start)."), label, shown);
 }
 
 static int submit_tb_sync(void)
@@ -4595,70 +4457,101 @@ static void ssh_comment_host(const char *comment, char *out, size_t size)
     if (n) snprintf(out, size, "%.*s", (int)n, h);
 }
 
-static int ssh_host_same(const char *a, const char *b)
-{
-    for (;;) {
-        while (*a && !isalnum((unsigned char)*a)) a++;
-        while (*b && !isalnum((unsigned char)*b)) b++;
-        if (!*a || !*b) return !*a && !*b;
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
-        a++; b++;
-    }
-}
+struct ssh_keys_ctx {
+    const char *user;
+    int pending;
+    struct ui_repeat del_rep;
+};
 
-static int ssh_pending_format(int idx, char *buf, size_t size, void *arg)
+static int ssh_keys_format(int idx, char *buf, size_t size, void *arg)
 {
-    (void)arg;
-    const struct ssh_key_entry *e = &ssh_pending[idx];
-    char host[64];
-    ssh_comment_host(e->comment, host, sizeof host);
-    snprintf(buf, size, "%3d. %-24.24s  %-14.14s  %.60s",
-             e->index, host[0] ? host : _("(no comment)"), e->type, e->fingerprint);
+    const struct ssh_keys_ctx *c = arg;
+    if (c->pending) {
+        const struct ssh_key_entry *e = &ssh_pending[idx];
+        char host[64];
+        ssh_comment_host(e->comment, host, sizeof host);
+        snprintf(buf, size, "%3d. %-24.24s  %-14.14s  %.60s",
+                 e->index, host[0] ? host : _("(no comment)"), e->type, e->fingerprint);
+        return 0;
+    }
+    static const char *const act_labels[4] = {
+        N_("[ Receive from another computer (one-time link) ]"),
+        N_("[ Approve pending keys from ~/.ssh ]"),
+        N_("[ Import public key file ]"),
+        N_("[ + Add public key ]"),
+    };
+    if (idx < 4) { snprintf(buf, size, "%s", _(act_labels[idx])); return THEME_ACCENT_TEXT; }
+    if (nssh_keys == 0) { snprintf(buf, size, "%s", _("No authorized public keys yet.")); return THEME_DIM; }
+    const struct ssh_key_entry *e = &ssh_keys[idx - 4];
+    if (e->comment[0]) snprintf(buf, size, "%2d. %-16.16s  %.50s  %.80s", e->index, e->type, e->fingerprint, e->comment);
+    else snprintf(buf, size, "%2d. %-16.16s  %.50s", e->index, e->type, e->fingerprint);
     return 0;
 }
 
-static int ssh_pending_act(int idx, int key, int dir, void *arg)
+static void ssh_receive_key_modal(const char *user);
+static void ssh_paste_key_action(const char *user)
 {
-    (void)dir;
-    if (key != '\n' || idx < 0 || idx >= nssh_pending) return 0;
-    if (ssh_add_key_line(arg, ssh_pending[idx].line) == 0) ssh_load_keys(arg, 1);
-    return 1;
+    char key_text[2048] = "";
+    if (!prompt(_("Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "), key_text, sizeof key_text) || !key_text[0]) {
+        if (!close_due()) set_notice(_("No key added."));
+        return;
+    }
+    ssh_add_key_line(user, key_text);
 }
 
-static int ssh_fill_action_fields(struct ui_field *out, int max, int n,
-                                  int (*format)(int, char *, size_t, void *), int (*act)(int, int, int, void *))
-{
-    if (n > max) n = max;
-    for (int i = 0; i < n; i++) out[i] = (struct ui_field){ .kind = UI_FIELD_ACTION, .format = format, .on_act = act };
-    return n;
-}
+static int ssh_keys_act(int idx, int key, int dir, void *arg);
 
-static int ssh_pending_rebuild(struct ui_field *out, int max, void *arg)
+static int ssh_keys_rebuild(struct ui_field *out, int max, void *arg)
 {
-    (void)arg;
-    if (nssh_pending == 0) {
+    const struct ssh_keys_ctx *c = arg;
+    if (c->pending && nssh_pending == 0) {
         out[0] = (struct ui_field){ .kind = UI_FIELD_STATIC, .empty_hint = _("No pending keys in ~/.ssh/authorized_keys.") };
         return 1;
     }
-    return ssh_fill_action_fields(out, max, nssh_pending, ssh_pending_format, ssh_pending_act);
+    int n = c->pending ? nssh_pending : 4 + (nssh_keys > 0 ? nssh_keys : 1);
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) out[i] = (struct ui_field){ .kind = UI_FIELD_ACTION, .format = ssh_keys_format, .on_act = ssh_keys_act };
+    return n;
 }
 
-static void manage_ssh_pending_keys(const char *user)
+static int ssh_keys_act(int idx, int key, int dir, void *arg)
 {
-    if (ssh_load_keys(user, 1) != 0) { set_notice(_("Cannot read pending keys from ~/.ssh/authorized_keys.")); return; }
-    notice[0] = '\0';
-    struct ui_form f = {
-        .bar_title = _("Pending keys (approve)"),
-        .info = {
-            _("Host comes from each key's own comment (written by its owner) and is not verified."),
-            _("On that host, compare the fingerprint: ssh-keygen -lf ~/.ssh/id_ed25519.pub"),
-            _("  #  Host (from comment)        Type            Fingerprint"),
-        },
-        .footer = _("Enter: approve selected key   Esc: back"),
-        .show_back = 1, .notice = notice, .notice_size = sizeof notice,
-        .rebuild = ssh_pending_rebuild, .on_help = pick_wrap_help, .arg = (void *)user,
-    };
-    settings_run_form(&f);
+    struct ssh_keys_ctx *c = arg;
+    (void)dir;
+    if (key != '\n') return 0;
+    if (c->pending) {
+        if (idx < 0 || idx >= nssh_pending) return 0;
+        if (ssh_add_key_line(c->user, ssh_pending[idx].line) == 0) ssh_load_keys(c->user, 1);
+        return 1;
+    }
+    if (idx >= 4) return 0;
+    ui_repeat_clear(&c->del_rep);
+    if (idx == 0) ssh_receive_key_modal(c->user);
+    else if (idx == 1) {
+        if (ssh_load_keys(c->user, 1) != 0) { set_notice(_("Cannot read pending keys from ~/.ssh/authorized_keys.")); return 1; }
+        notice[0] = '\0';
+        struct ssh_keys_ctx pctx = { .user = c->user, .pending = 1 };
+        struct ui_form f = {
+            .bar_title = _("Pending keys (approve)"),
+            .info = {
+                _("Host comes from each key's own comment (written by its owner) and is not verified."),
+                _("On that host, compare the fingerprint: ssh-keygen -lf ~/.ssh/id_ed25519.pub"),
+                _("  #  Host (from comment)        Type            Fingerprint"),
+            },
+            .footer = _("Enter: approve selected key   Esc: back"),
+            .show_back = 1, .notice = notice, .notice_size = sizeof notice,
+            .rebuild = ssh_keys_rebuild, .on_help = pick_wrap_help, .arg = &pctx,
+        };
+        settings_run_form(&f);
+    } else if (idx == 2) {
+        char key_path[512] = "";
+        if (!prompt(_("Path to SSH public key file (e.g. /home/user/.ssh/id_ed25519.pub): "), key_path, sizeof key_path)) {
+            if (!close_due()) set_notice(_("No key imported."));
+        } else if (key_path[0] != '/') set_notice(_("Enter an absolute path to a public key file."));
+        else ssh_keys_admin((char *const[]){ SSH_ADMIN_CMD, "--keys-add", (char *)c->user, key_path, NULL }, NULL,
+                            _("Cannot import SSH public key: %.120s"), _("command failed"), _("Imported SSH public key (%.48s)."));
+    } else ssh_paste_key_action(c->user);
+    return close_due() ? UI_FORM_QUIT : 1;
 }
 
 struct ssh_recv_state {
@@ -4762,9 +4655,19 @@ static void ssh_receive_key_modal(const char *user)
                             st.peer_ip, st.ktype, st.kfp);
     if (st.kcomment[0]) off += (size_t)snprintf(body + off, sizeof body - off, _("Comment:     %s\n"), st.kcomment);
     ssh_comment_host(st.kcomment, claimed, sizeof claimed);
-    if (ssh_recv_host[0] && claimed[0] && !ssh_host_same(claimed, ssh_recv_host))
-        snprintf(body + off, sizeof body - off,
-                 _("\nThe key comment names %s, but Tailscale says %s: check before approving."), claimed, ssh_recv_host);
+    if (ssh_recv_host[0] && claimed[0]) {
+        const char *a = claimed, *b = ssh_recv_host;
+        int same = 1;
+        for (;;) {
+            while (*a && !isalnum((unsigned char)*a)) a++;
+            while (*b && !isalnum((unsigned char)*b)) b++;
+            if (!*a || !*b) { same = !*a && !*b; break; }
+            if (tolower((unsigned char)*a++) != tolower((unsigned char)*b++)) { same = 0; break; }
+        }
+        if (!same)
+            snprintf(body + off, sizeof body - off,
+                     _("\nThe key comment names %s, but Tailscale says %s: check before approving."), claimed, ssh_recv_host);
+    }
     const char *btns[2] = { _("Approve and add key"), _("Reject") };
     int r = ui_ask_buttons_run(&(struct ui_buttons){
         .bar_title = _("Confirm received SSH public key"), .title = _("Verify this key before approving:"),
@@ -4775,60 +4678,9 @@ static void ssh_receive_key_modal(const char *user)
     else set_notice(_("Received SSH public key rejected."));
 }
 
-struct ssh_auth_ctx {
-    const char *user;
-    struct ui_repeat del_rep;
-};
-
-static int ssh_auth_format(int idx, char *buf, size_t size, void *arg)
-{
-    (void)arg;
-    static const char *const act_labels[4] = {
-        N_("[ Receive from another computer (one-time link) ]"),
-        N_("[ Approve pending keys from ~/.ssh ]"),
-        N_("[ Import public key file ]"),
-        N_("[ + Add public key ]"),
-    };
-    if (idx < 4) { snprintf(buf, size, "%s", _(act_labels[idx])); return THEME_ACCENT_TEXT; }
-    if (nssh_keys == 0) { snprintf(buf, size, "%s", _("No authorized public keys yet.")); return THEME_DIM; }
-    const struct ssh_key_entry *e = &ssh_keys[idx - 4];
-    if (e->comment[0]) snprintf(buf, size, "%2d. %-16.16s  %.50s  %.80s", e->index, e->type, e->fingerprint, e->comment);
-    else snprintf(buf, size, "%2d. %-16.16s  %.50s", e->index, e->type, e->fingerprint);
-    return 0;
-}
-
-static void ssh_paste_key_action(const char *user)
-{
-    char key_text[2048] = "";
-    if (!prompt(_("Paste SSH public key (ssh-ed25519 / ssh-rsa ...): "), key_text, sizeof key_text) || !key_text[0]) {
-        if (!close_due()) set_notice(_("No key added."));
-        return;
-    }
-    ssh_add_key_line(user, key_text);
-}
-
-static int ssh_auth_act(int idx, int key, int dir, void *arg)
-{
-    struct ssh_auth_ctx *c = arg;
-    (void)dir;
-    if (key != '\n' || idx >= 4) return 0;
-    ui_repeat_clear(&c->del_rep);
-    if (idx == 0) ssh_receive_key_modal(c->user);
-    else if (idx == 1) manage_ssh_pending_keys(c->user);
-    else if (idx == 2) {
-        char key_path[512] = "";
-        if (!prompt(_("Path to SSH public key file (e.g. /home/user/.ssh/id_ed25519.pub): "), key_path, sizeof key_path)) {
-            if (!close_due()) set_notice(_("No key imported."));
-        } else if (key_path[0] != '/') set_notice(_("Enter an absolute path to a public key file."));
-        else ssh_keys_admin((char *const[]){ SSH_ADMIN_CMD, "--keys-add", (char *)c->user, key_path, NULL }, NULL,
-                            _("Cannot import SSH public key: %.120s"), _("command failed"), _("Imported SSH public key (%.48s)."));
-    } else ssh_paste_key_action(c->user);
-    return close_due() ? UI_FORM_QUIT : 1;
-}
-
 static int ssh_auth_key(int key, int mods, int sel, void *arg)
 {
-    struct ssh_auth_ctx *c = arg;
+    struct ssh_keys_ctx *c = arg;
     int act = key_list_action(key, mods);
     if (act == ACT_DELETE || act == ACT_DELETE_PERMANENT || key == K_DEL) {
         if (sel < 4 || nssh_keys == 0) set_notice(_("Select a key below to remove it."));
@@ -4847,12 +4699,6 @@ static int ssh_auth_key(int key, int mods, int sel, void *arg)
     return 0;
 }
 
-static int ssh_auth_rebuild(struct ui_field *out, int max, void *arg)
-{
-    (void)arg;
-    return ssh_fill_action_fields(out, max, 4 + (nssh_keys > 0 ? nssh_keys : 1), ssh_auth_format, ssh_auth_act);
-}
-
 static void manage_ssh_authorized_keys(void)
 {
     const char *user = user_name();
@@ -4862,12 +4708,12 @@ static void manage_ssh_authorized_keys(void)
     char title[128];
     snprintf(title, sizeof title, _("sshd AuthorizedKeys (%.40s)"), user);
     notice[0] = '\0';
-    struct ssh_auth_ctx ctx = { .user = user };
+    struct ssh_keys_ctx ctx = { .user = user };
     struct ui_form f = {
         .bar_title = title,
         .footer = _("Enter: run action   a: paste key   Delete: remove selected   Esc: back"),
         .show_back = 1, .notice = notice, .notice_size = sizeof notice,
-        .rebuild = ssh_auth_rebuild, .on_key = ssh_auth_key, .on_help = pick_wrap_help, .arg = &ctx,
+        .rebuild = ssh_keys_rebuild, .on_key = ssh_auth_key, .on_help = pick_wrap_help, .arg = &ctx,
     };
     int r = settings_run_form(&f);
     ui_repeat_clear(&ctx.del_rep);
@@ -5074,13 +4920,6 @@ static void gpu_driver_apply_row(void)
         _("Installing NVIDIA DKMS driver (%s) and rebuilding boot image..."), branch);
 }
 
-static void gpu_unlock_refresh(void)
-{
-    repeat_reset();
-    base_copy_z(gpu_unlock_cfg, sizeof gpu_unlock_cfg, "off");
-    rc_read(on_rc, NULL);
-}
-
 static void load_gpu_power_status(void)
 {
     char buf[8192];
@@ -5118,14 +4957,6 @@ static int gpu_power_choice_index(const char *name)
     for (int i = 0; i < ngpu_power_choices; i++)
         if (strcmp(gpu_power_choices[i].name, name) == 0) return i;
     return -1;
-}
-
-static void gpu_power_refresh(void)
-{
-    base_copy_z(gpu_power_mode, sizeof gpu_power_mode, "auto");
-    nvidia_powerd_on = 0;
-    rc_read(on_rc, NULL);
-    load_gpu_power_status();
 }
 
 static void load_gpu_graphics(void)
@@ -5421,12 +5252,6 @@ static void storage_cycle_compute(int dir)
     else set_notice(_("Clearing default compute storage..."));
 }
 
-static void tpm_check(void)
-{
-    int st = poll_job(&tpm_job, load_tpm_status, NULL, NULL, NULL);
-    if (st) noticef(st > 0 ? _("%s done.") : _("%s did not finish."), "TPM/Secure Boot");
-}
-
 /* Slot identity is the address of its job id. A trailing * matches a kind
  * prefix; jobs sharing a slot share one completion and refresh policy. */
 static const struct job_slot_spec {
@@ -5434,24 +5259,25 @@ static const struct job_slot_spec {
     const char *kinds[3];
     const char *wait;
     void (*check)(void), (*refresh)(void);
-    const char *ok, *fail_last, *fail_log;
+    const char *ok, *fail_last, *fail_log, *subject;
     char *what;
     size_t wsize;
 } settings_job_slots[] = {
     { &pkg_job, { "kernel-*", "pkg-*" }, .check = pkg_check },
-    { &repos_job, { "repos-rank", "repos-rank-due", "repos-set" }, .check = repos_check },
+    { &repos_job, { "repos-rank", "repos-rank-due", "repos-set" }, .wait = NULL },
     { &boot_job, { "boot" }, .refresh = refresh_boot_made,
       .ok = N_("Boot image made: the next start uses it."), .fail_log = N_("Could not make the boot image; see %s.") },
-    { &tpm_job, { "tpm-*", "secure-boot" }, .check = tpm_check },
+    { &tpm_job, { "tpm-*", "secure-boot" }, .refresh = load_tpm_status,
+      .ok = N_("%s done."), .fail_log = N_("%s did not finish."), .subject = "TPM/Secure Boot" },
     { &security_job, { "security-policy" }, N_("Wait: a security change is still being applied."), .check = security_check },
     { &winmaint_job, { "winmaint-*" }, N_("Wait: a Maintenance Windows job is still running."),
       .check = winmaint_check, .what = winmaint_what, .wsize = sizeof winmaint_what },
     { &tb_sync_job, { "tb-sync" }, .ok = N_("Thunderbolt filter updated."), .fail_last = N_("Thunderbolt filter update failed: %s") },
     { &gpu_driver_job, { "gpu-driver-*" }, N_("Wait: an NVIDIA driver job is still running."), .refresh = gpu_driver_refresh,
       .ok = N_("NVIDIA driver updated; the boot image was rebuilt. Restart to use it."), .fail_last = N_("NVIDIA driver change failed: %s") },
-    { &gpu_unlock_job, { "gpu-unlock-*" }, N_("Wait: the NVIDIA GPU unlock job is still running."), .refresh = gpu_unlock_refresh,
+    { &gpu_unlock_job, { "gpu-unlock-*" }, N_("Wait: the NVIDIA GPU unlock job is still running."),
       .ok = N_("NVIDIA GPU unlock updated; the boot image was rebuilt."), .fail_last = N_("NVIDIA GPU unlock failed: %s") },
-    { &gpu_power_job, { "gpu-power*" }, N_("Wait: the GPU power job is still running."), .refresh = gpu_power_refresh,
+    { &gpu_power_job, { "gpu-power*" }, N_("Wait: the GPU power job is still running."),
       .ok = N_("GPU power setting applied."), .fail_last = N_("GPU power change failed: %s") },
     { &gpu_graphics_job, { "gpu-graphics-mux", "gpu-graphics-dgpu" }, .check = gpu_graphics_check },
     { &storage_job, { "storage-*" }, N_("Wait: a storage job is still running."),
@@ -5459,7 +5285,8 @@ static const struct job_slot_spec {
     { &bat_model_job, { "battery-model-*" }, N_("Wait: an adaptive charging model job is still running."),
       .check = bat_model_check, .what = bat_model_what, .wsize = sizeof bat_model_what },
     { &winiso_job, { "winiso-fetch" }, .check = winiso_check },
-    { &vm_remove_job, { "app-remove" }, N_("Wait: a VM removal job is already running."), .check = vm_remove_check },
+    { &vm_remove_job, { "app-remove" }, N_("Wait: a VM removal job is already running."), .refresh = load_vm_apps,
+      .ok = N_("Removed VM app '%.40s'."), .fail_last = N_("Remove VM app failed: %.120s"), .subject = vm_remove_name },
 };
 
 static int job_waiting(const int *slot)
@@ -5478,7 +5305,30 @@ static void poll_settings_jobs(const int *only)
         const struct job_slot_spec *s = &settings_job_slots[i];
         if (!*s->slot || (only && s->slot != only)) continue;
         if (s->check) s->check();
-        else poll_job(s->slot, s->refresh, s->ok, s->fail_last, s->fail_log);
+        else if (s->slot == &repos_job) {
+            int rank = strcmp(repos_what, "rank") == 0;
+            (void)poll_job(&repos_job, load_repos,
+                           rank ? N_("Mirrors ranked.") : N_("Repositories changed: the next update moves the packages."),
+                           rank ? NULL : "%s",
+                           rank ? N_("Some mirror lists were not ranked; see %s.") : N_("Could not change the repositories; see %s."));
+        } else if (s->subject) {
+            int st = poll_job(s->slot, s->refresh, NULL, s->fail_last, NULL);
+            if (st > 0) noticef(_(s->ok), s->subject);
+            else if (st < 0 && !s->fail_last && s->fail_log) noticef(_(s->fail_log), s->subject);
+            if (st && s->slot == &vm_remove_job) vm_remove_name[0] = '\0';
+        } else {
+            int st = poll_job(s->slot, s->refresh, s->ok, s->fail_last, s->fail_log);
+            if (st && s->slot == &gpu_unlock_job) {
+                repeat_reset();
+                base_copy_z(gpu_unlock_cfg, sizeof gpu_unlock_cfg, "off");
+                rc_read(on_rc, NULL);
+            } else if (st && s->slot == &gpu_power_job) {
+                base_copy_z(gpu_power_mode, sizeof gpu_power_mode, "auto");
+                nvidia_powerd_on = 0;
+                rc_read(on_rc, NULL);
+                load_gpu_power_status();
+            }
+        }
     }
 }
 
@@ -5589,7 +5439,6 @@ static void choose_machine(int i)
     if (applied < 0) { size_t len = strlen(notice); snprintf(notice + len, sizeof notice - len, _(" Not in effect: %s."), apply_why); }
 }
 
-static const char *machine_pick_label(int i, char *buf, size_t size, void *arg) { (void)buf; (void)size; (void)arg; return machine_labels[i]; }
 static const char *machine_pick_group(int i, void *arg) { (void)arg; return machine_brands[i]; }
 
 static int machine_pick_match(int i, const char *filter, void *arg)
@@ -5612,17 +5461,16 @@ static void pick_machine(void)
 {
     find_machines();
     int cur = current_machine_index(), chosen = 0;
+    struct list_pick_ctx ctx = { machine_labels[0], sizeof machine_labels[0], NULL, 0 };
     struct ui_pick p = {
         .bar_title = _("settings"), .title = _("Machine profile: arrows to select; Enter: apply; Esc: back"),
         .subtitle = "", .empty = _("No matching machine profile."),
         .count = nmachines, .initial = cur, .current = &cur, .filterable = 1, .show_back = 1,
-        .label = machine_pick_label, .group = machine_pick_group, .match = machine_pick_match,
-        .draw_row = machine_pick_draw_row, .on_help = pick_wrap_help,
+        .label = list_pick_label, .group = machine_pick_group, .match = machine_pick_match,
+        .draw_row = machine_pick_draw_row, .on_help = pick_wrap_help, .arg = &ctx,
     };
     if (settings_run_pick(&p, &chosen) == 1) choose_machine(chosen);
 }
-
-static void open_row_colors(void) { choose_colors(selected); }
 
 /* Rows share their widget, dispatch and layout metadata. Domain callbacks
  * are only needed where a value is not a direct RC binding. */
@@ -5697,7 +5545,10 @@ static int setting_picker(int idx)
 static int setting_readonly(int idx)
 {
     const struct setting_row *r = setting_row_at(idx);
-    return !r || r->kind == SK_READONLY_INFO || (r->id == SR_BAT_THRESH && power_charge_managed());
+    return !r || r->kind == SK_READONLY_INFO ||
+           (r->id == SR_BAT_THRESH && power_charge_managed()) ||
+           (r->id == SR_TABLET_MODE && !tablet_capable) ||
+           (r->id == SR_TABLET_INPUT && !internal_input_cfg[0]);
 }
 
 static void row_hint(void);
@@ -5737,7 +5588,7 @@ static int settings_pointer(const struct ui_input *input)
     selected = idx; in_page = 1;
     if (kind == UI_POINTER_DOUBLE && action) { editing = picker; return '\n'; }
     int control = SETTINGS_HIT_CONTROL + 2 * offset;
-    if (r->view == SV_SWATCH && theme_row(idx) && hit == control) { editing = 0; return '\n'; }
+    if (r->view == SV_SWATCH && hit == control) { editing = 0; return '\n'; }
     if ((picker || (!action && !setting_readonly(idx))) && (hit == control || hit == control + 1)) {
         editing = 1;
         return hit == control ? K_LEFT : K_RIGHT;
@@ -5773,6 +5624,11 @@ static void refresh_brightness(void)
 {
     bri_cur = bri_max = 0;
     bri_ok = base_brightness_get(&bri_cur, &bri_max) == 0 && bri_max > 0;
+}
+
+static void refresh_tablet_state(void)
+{
+    base_tablet_state(TABLET_STATE, &tablet_capable, &tablet_on);
 }
 
 static void refresh_opt_cache(void)
@@ -5829,7 +5685,7 @@ static void flush_ui_caches(void)
 
 #define ROWS(a) ((int)(sizeof(a) / sizeof *(a)))
 enum setting_section {
-    SS_POINTER, SS_KEYBOARD, SS_DISPLAY, SS_GRAPHICS, SS_BT, SS_PAIR, SS_LINK,
+    SS_POINTER, SS_KEYBOARD, SS_DISPLAY, SS_TABLET, SS_GRAPHICS, SS_BT, SS_PAIR, SS_LINK,
     SS_POWER, SS_GPU_POWER, SS_BLANK, SS_BATTERY, SS_NET, SS_TS, SS_SSH, SS_CL, SS_TR, SS_TERM,
     SS_STORAGE, SS_CLOUD, SS_COMPUTE, SS_VM, SS_WIN, SS_WINISO, SS_COLORS, SS_WP, SS_RULES,
     SS_KEYS, SS_SEARCH, SS_LANG, SS_TIME, SS_USERS, SS_LOCK, SS_THREAT, SS_DISK, SS_DURESS,
@@ -5837,7 +5693,8 @@ enum setting_section {
 };
 static const struct { int category; const char *title; } setting_sections[] = {
     { CAT_INPUT, N_("Mouse & Touchpad") }, { CAT_INPUT, N_("Keyboard") },
-    { CAT_INPUT, N_("Display & Monitor") }, { CAT_INPUT, N_("NVIDIA GPU") },
+    { CAT_INPUT, N_("Display & Monitor") }, { CAT_INPUT, N_("Tablet Mode") },
+    { CAT_INPUT, N_("NVIDIA GPU") },
     { CAT_DEVICES, N_("Bluetooth") }, { CAT_DEVICES, N_("Paired Devices") }, { CAT_DEVICES, N_("Debug Cable") },
     { CAT_POWER, N_("Power Management") }, { CAT_POWER, N_("NVIDIA GPU power") },
     { CAT_POWER, N_("Display") }, { CAT_POWER, N_("Battery & Energy") },
@@ -5883,7 +5740,6 @@ static void refresh_cloud(void)
 }
 
 static void refresh_terminal(void) { foot_installed = open_host("foot"); }
-static void refresh_ssh_keys(void) { if (nssh_keys < 0) ssh_load_keys(NULL, 0); }
 
 static void refresh_static_text(void)
 {
@@ -5932,6 +5788,7 @@ static const struct setting_row setting_rows[] = {
     ROW(MONITOR_GONE, DISPLAY, READONLY_INFO, TEXT, NULL, .provider = SP_OUTPUT),
     ROW(MONITOR_MODE, DISPLAY, CYCLE_RC, CHOICE, NULL, .provider = SP_OUTPUT, .flags = SF_IND),
     ROW(MONITOR_SCALE, DISPLAY, CYCLE_RC, CHOICE, NULL, .provider = SP_OUTPUT, .flags = SF_IND),
+    ROW(MONITOR_ROTATION, DISPLAY, CYCLE_RC, CHOICE, NULL, .provider = SP_OUTPUT, .flags = SF_IND),
     CHOICE(EXTD, DISPLAY, N_("Extended display video"), "extdisplay_decode", extd_decode, extd_options),
     ROW(DISPLAY_CARD, DISPLAY, CYCLE_RC, CHOICE, N_("Display GPU"), .key = "display_card", .target = display_card_cfg,
         .size = sizeof display_card_cfg, .refresh = load_drm_cards),
@@ -5941,6 +5798,15 @@ static const struct setting_row setting_rows[] = {
     BOOL(EXTD_PAIRED_ONLY, DISPLAY, SWITCH, N_("Extended display paired only"), 0, "extdisplay_paired_only", extd_paired_only, "1", "0",
          N_("Extended display accepts paired devices only; applies on next session."),
          N_("Extended display allows one-time pairing codes; applies on next session.")),
+    ROW(TABLET_MODE, TABLET, BOOL_RC, SWITCH, N_("Tablet mode"), .target = &tablet_on),
+    CHOICE(AUTO_ROTATE, TABLET, N_("Automatic rotation"), "auto_rotate", auto_rotate_mode, auto_rotate_options, .flags = SF_HUP),
+    CHOICE(TABLET_INPUT, TABLET, N_("Built-in keyboard and touchpad"), "tablet_disable_input", tablet_disable_input_mode, tablet_input_options, .flags = SF_HUP),
+    BOOL(TABLET_LID, TABLET, SWITCH, N_("Ignore the lid in tablet mode"), SF_HUP, "tablet_ignore_lid", tablet_ignore_lid, "1", "0",
+         N_("Lid close is ignored in tablet mode."), N_("Lid close locks and sleeps as usual in tablet mode.")),
+    CHOICE(OSK, TABLET, N_("On-screen keyboard"), "osk", osk_mode, osk_options, .flags = SF_BAR,
+           .hint = N_("Left/Right: choose when the on-screen keyboard appears automatically (always toggleable from the top bar unless off).")),
+    CHOICE(OSK_DOCK, TABLET, N_("On-screen keyboard placement"), "osk_dock", osk_dock, osk_dock_options, .flags = SF_BAR,
+           .hint = N_("Left/Right: dock shrinks windows above the keyboard; float places it over windows without resizing them.")),
     ROW(GPU_DRIVER, GRAPHICS, PICKER, CHOICE, N_("NVIDIA driver (DKMS)"), .enter = gpu_driver_apply_row,
         .hint = N_("Choose Auto, a packaged DKMS branch, or Off; Enter applies."), .refresh = load_gpu_driver_status, .loaded = &gpu_driver_loaded),
     ROW(GPU_GSP, GRAPHICS, CYCLE_RC, CHOICE, N_("NVIDIA GSP firmware"), .flags = SF_IND,
@@ -5988,7 +5854,7 @@ static const struct setting_row setting_rows[] = {
     BOOL(SSH_PASSWORD, SSH, SWITCH, N_("sshd password login"), SF_IND | SF_SSH, "ssh_password", ssh_password, "1", "0",
          N_("sshd password login enabled (root login stays disabled)."), N_("sshd password login disabled (public key only).")),
     ACTION(SSH_KEYS, SSH, SUBPAGE, N_("sshd AuthorizedKeys"), manage_ssh_authorized_keys, .flags = SF_IND,
-           .hint = N_("Enter: manage sshd AuthorizedKeys (add or remove public keys)."), .refresh = refresh_ssh_keys),
+           .hint = N_("Enter: manage sshd AuthorizedKeys (add or remove public keys).")),
     ACTION(SSH_HOST, SSH, ACTION, N_("sshd host key"), ssh_regen_host_key_row, .flags = SF_IND,
            .hint = N_("Enter, twice: regenerate sshd host key."), .refresh = load_ssh_host_fp, .loaded = &ssh_host_fp_loaded),
     MODULE(CL, CL, "clash"), ROW(CL_MODE, CL, CYCLE_RC, CHOICE, N_("Clash proxy"), .flags = SF_IND),
@@ -6048,14 +5914,16 @@ static const struct setting_row setting_rows[] = {
         .hint = N_("Enter+Left/Right: cycle language   e: enter custom tag (e.g. zh-CN)")),
     ACTION(WINISO_CHECK, WINISO, ACTION, N_("virtio-win ISO & check"), winiso_check_service_row, .refresh = load_winiso_status,
            .hint = N_("Enter: check Microsoft Windows 11 download service (no download).")),
-    ROW(SCHEME, COLORS, FORM_OPEN, SWATCH, NULL, .enter = open_row_colors, .hint = N_("Enter: choose a color")),
-    ROW(ACCENT, COLORS, FORM_OPEN, SWATCH, NULL, .enter = open_row_colors, .hint = N_("Enter: choose a color")),
+    ROW(SCHEME, COLORS, FORM_OPEN, SWATCH, NULL, .enter = choose_colors, .hint = N_("Enter: choose a color")),
+    ROW(ACCENT, COLORS, FORM_OPEN, SWATCH, NULL, .enter = choose_colors, .hint = N_("Enter: choose a color")),
     ACTION(WP, WP, FORM_OPEN, N_("Wallpaper"), choose_wallpaper, .hint = N_("Enter: choose a picture in the file manager   Delete: no wallpaper")),
     ROW(RULE, RULES, CYCLE_RC, CHOICE, NULL, .provider = SP_RULE, .adjust_slot = cycle_rule),
     KEY(TK, KEYS, N_("Terminal key (shared display)"), "key_terminal", terminal_key, apply_labwc, .refresh = refresh_terminal,
         .hint = N_("Enter: press a new key (a window of foot, the terminal)   Delete: none"), .note = N_("No terminal key")),
     KEY(SEARCH_KEY, KEYS, N_("Global search key"), "key_search", search_key, reread_keys,
         .hint = N_("Enter: press a new global search key   Delete: none"), .note = N_("No global search key")),
+    KEY(TABLET_KEY, KEYS, N_("Tablet mode key"), "key_tablet", tablet_key, reread_ime_keys,
+        .hint = N_("Enter: press a new tablet mode key   Delete: none"), .note = N_("No tablet mode key")),
     BOOL(SEARCH_SVC, SEARCH, SWITCH, N_("Search index service"), SF_HUP, "service_search", search_on, SEARCH_SERVICE, NULL,
          N_("Global search index service on."), N_("Global search index service off.")),
     BOOL(SEARCH_DOCS, SEARCH, SWITCH, N_("Document content indexing"), SF_IND | SF_HUP | SF_SEARCH, "search_docs", search_docs, "1", "0",
@@ -6204,19 +6072,6 @@ static int setting_category(int idx)
     return r ? setting_sections[r->section].category : -1;
 }
 
-static int project_row(const struct setting_row *r, int slot)
-{
-    if (r->provider == SP_SINGLE) return r->id;
-    if (nruntime == runtime_capacity)
-        runtime_rows = settings_grow_rows(runtime_rows, &runtime_capacity, sizeof *runtime_rows, "settings rows");
-    struct row_ref *ref = &runtime_rows[nruntime];
-    char identity[KEYS_ID_SIZE];
-    ref->id = r->id;
-    ref->slot = slot;
-    base_copy_z(ref->identity, sizeof ref->identity, provider_identity(r->provider, slot, identity, sizeof identity));
-    return SR_COUNT + nruntime++;
-}
-
 static void build_row_maps(void)
 {
     if (keyboards_dirty) {
@@ -6226,31 +6081,6 @@ static void build_row_maps(void)
     }
     if (row_maps_dirty) entries_dirty = 1;
     row_maps_dirty = 0;
-}
-
-static void section_notes(enum setting_id after)
-{
-    switch (after) {
-    case SR_BAT_FULL: power_charge_notes(); break;
-    case SR_BAT_PAGE: add_power_category_notes(); break;
-    case SR_HWCOPY: add_about_system_notes(); break;
-    case SR_MAC_DEFAULT: if (!nnets) add_entry(E_NOTE, _("No saved network yet.")); break;
-    case SR_STORAGE_VOLS: if (!nstorage_vols) add_entry(E_NOTE, _("No extra storage volumes configured.")); break;
-    case SR_VM_APPS: if (!nvm_apps) add_entry(E_NOTE, _("No virtual machine apps configured.")); break;
-    case SR_RULE:
-        /* TRANSLATORS: A is the A key; keep it. */
-        if (!nrules) add_entry(E_NOTE, _("None yet: A in an open-with chooser makes one."));
-        break;
-    case SR_CLOCK:
-        /* TRANSLATORS: Enter is the Enter key; keep it. */
-        if (tz_auto && zone_paused()) add_entry(E_NOTE, _("Tor carries the network: ipinfo.io is not asked. Enter: choose a zone."));
-        break;
-    case SR_DURESS_ENABLE:
-        add_entry(E_NOTE, _("Typed where a password is asked, it wipes the encrypted disk at once and powers off."));
-        add_entry(E_NOTE, _("The login password and disk passphrase always win: it must differ from both. Needs an encrypted disk."));
-        break;
-    default: break;
-    }
 }
 
 static void build_entries(void)
@@ -6268,14 +6098,28 @@ static void build_entries(void)
         const char *group = _(setting_sections[r->section].title);
         if (search[0]) snprintf(title, sizeof title, "%.60s: %.60s", _(cat_names[cat]), group);
         else if (shown && r->section != output_section) { add_title(group); output_section = r->section; }
-        if (r->id == SR_MONITOR_MODE || r->id == SR_MONITOR_SCALE) continue;
+        if (r->id == SR_MONITOR_MODE || r->id == SR_MONITOR_SCALE || r->id == SR_MONITOR_ROTATION) continue;
         int count = r->provider == SP_SINGLE ? 1 : provider_count(r->provider);
         /* Outputs are ordered by connector, not by field. */
-        int fields = r->id == SR_MONITOR_GONE ? 3 : 1;
+        static const enum setting_id monitor_fields[] = {
+            SR_MONITOR_GONE, SR_MONITOR_MODE, SR_MONITOR_SCALE, SR_MONITOR_ROTATION
+        };
+        int fields = r->id == SR_MONITOR_GONE ? ROWS(monitor_fields) : 1;
         for (int slot = 0; slot < count; slot++) for (int field = 0; field < fields; field++) {
-            if (fields == 3 && m_is_connected(&monitors[slot]) != (field != 0)) continue;
-            const struct setting_row *s = field ? setting_spec(field == 1 ? SR_MONITOR_MODE : SR_MONITOR_SCALE) : r;
-            int idx = project_row(s, slot);
+            if (fields > 1 && m_is_connected(&monitors[slot]) != (field != 0)) continue;
+            const struct setting_row *s = field ? setting_spec(monitor_fields[field]) : r;
+            int idx;
+            if (s->provider == SP_SINGLE) idx = s->id;
+            else {
+                if (nruntime == runtime_capacity)
+                    runtime_rows = settings_grow_rows(runtime_rows, &runtime_capacity, sizeof *runtime_rows, "settings rows");
+                struct row_ref *ref = &runtime_rows[nruntime];
+                char identity[KEYS_ID_SIZE];
+                ref->id = s->id;
+                ref->slot = slot;
+                base_copy_z(ref->identity, sizeof ref->identity, provider_identity(s->provider, slot, identity, sizeof identity));
+                idx = SR_COUNT + nruntime++;
+            }
             if (!shown) continue;
             if (search[0]) {
                 item_text(idx, line, sizeof line);
@@ -6284,7 +6128,29 @@ static void build_entries(void)
             }
             add_entry(idx, NULL);
         }
-        if (shown && !search[0]) section_notes(r->id);
+        if (shown && !search[0]) {
+            switch (r->id) {
+            case SR_BAT_FULL: power_charge_notes(); break;
+            case SR_BAT_PAGE: add_power_category_notes(); break;
+            case SR_HWCOPY: add_about_system_notes(); break;
+            case SR_MAC_DEFAULT: if (!nnets) add_entry(E_NOTE, _("No saved network yet.")); break;
+            case SR_STORAGE_VOLS: if (!nstorage_vols) add_entry(E_NOTE, _("No extra storage volumes configured.")); break;
+            case SR_VM_APPS: if (!nvm_apps) add_entry(E_NOTE, _("No virtual machine apps configured.")); break;
+            case SR_RULE:
+                /* TRANSLATORS: A is the A key; keep it. */
+                if (!nrules) add_entry(E_NOTE, _("None yet: A in an open-with chooser makes one."));
+                break;
+            case SR_CLOCK:
+                /* TRANSLATORS: Enter is the Enter key; keep it. */
+                if (tz_auto && zone_paused()) add_entry(E_NOTE, _("Tor carries the network: ipinfo.io is not asked. Enter: choose a zone."));
+                break;
+            case SR_DURESS_ENABLE:
+                add_entry(E_NOTE, _("Typed where a password is asked, it wipes the encrypted disk at once and powers off."));
+                add_entry(E_NOTE, _("The login password and disk passphrase always win: it must differ from both. Needs an encrypted disk."));
+                break;
+            default: break;
+            }
+        }
     }
     if (keep.id != SR_COUNT) {
         selected = -1;
@@ -6534,7 +6400,7 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
         return;
     }
     case SR_SSH_PORT: snprintf(vbuf, vsize, _("%d   (Enter)"), ssh_port); describe_text(v, vbuf); return;
-    case SR_SSH_KEYS: { int cnt = nssh_keys >= 0 ? nssh_keys : 0; snprintf(vbuf, vsize, P_("%d key   (Enter)", "%d keys   (Enter)", cnt), cnt); describe_text(v, vbuf); return; }
+    case SR_SSH_KEYS: { if (!in_ui_loop && nssh_keys < 0) ssh_load_keys(NULL, 0); int cnt = nssh_keys >= 0 ? nssh_keys : 0; snprintf(vbuf, vsize, P_("%d key   (Enter)", "%d keys   (Enter)", cnt), cnt); describe_text(v, vbuf); return; }
     case SR_SSH_HOST:
         if (ssh_host_fp[0]) snprintf(vbuf, vsize, _("%.64s   (Enter: regenerate)"), ssh_host_fp);
         else base_copy_z(vbuf, vsize, _("not generated yet   (Enter: generate)"));
@@ -6577,7 +6443,16 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
     case SR_FC_IR:
         if (!module_complete(module_find("howdy"))) describe_text(v, "-");
         else if (idx == SR_FC_LIST) describe_text(v, face_models);
-        else if (idx == SR_FC_CAMERA) { face_camera_label(vbuf, 81); snprintf(v->note, sizeof v->note, "  %s", _("Enter: test")); }
+        else if (idx == SR_FC_CAMERA) {
+            if (!face_choice_loaded && module_complete(module_find("howdy"))) load_face_camera();
+            int ci = face_camera_index(face_cams, nface_cams);
+            if (ci >= 0) {
+                char label[256];
+                snprintf(label, sizeof label, "%s  %s%s", face_cams[ci].path, face_cams[ci].name, face_cams[ci].ir ? _(" (infrared candidate)") : "");
+                base_copy_z(vbuf, 81, label);
+            } else base_copy_z(vbuf, 81, face_choice[0] ? face_choice : _("Automatic (infrared candidates)"));
+            snprintf(v->note, sizeof v->note, "  %s", _("Enter: test"));
+        }
         else if (idx == SR_FC_ADD) describe_text(v, _("Enter: in a terminal (howdy add)"));
         else describe_text(v, access(IR_EMITTER, X_OK) == 0 ? _("Enter: set it up (linux-enable-ir-emitter)") : _("linux-enable-ir-emitter not installed"));
         return;
@@ -6682,7 +6557,15 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
             int saved = end ? rc_bat_end : rc_bat_start;
             if (saved < 0) base_copy_z(vbuf, vsize, _("not set for manual charging"));
             else snprintf(vbuf, vsize, _("%d%% saved for manual charging"), saved);
-        } else snprintf(vbuf, vsize, "%d%%", power_thresh_display_val(b, end));
+        } else {
+            int val = !b ? (end ? 100 : 95) :
+                bat_charge_control_kind(b) == BAT_CTL_SW_BEHAVIOUR ?
+                    (end ? (rc_bat_end >= 20 ? rc_bat_end : 100) :
+                           (rc_bat_start >= 0 && rc_bat_start < (rc_bat_end >= 20 ? rc_bat_end : 100) ?
+                            rc_bat_start : bat_default_start(rc_bat_end >= 20 ? rc_bat_end : 100))) :
+                    (end ? b->end_thresh : b->start_thresh);
+            snprintf(vbuf, vsize, "%d%%", val);
+        }
         return;
     }
     case SR_NMTUI: describe_text(v, access(NMTUI, X_OK) == 0 ? _("Enter: open nmtui") : _("not installed")); return;
@@ -6695,9 +6578,16 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
         describe_choice(v, vbuf, note);
         return;
     }
+    case SR_TABLET_MODE:
+        if (!tablet_capable) describe_text(v, _("This machine has no tablet mode"));
+        return;
+    case SR_TABLET_INPUT:
+        if (!internal_input_cfg[0]) describe_text(v, _("No built-in devices are declared"));
+        return;
     case SR_MONITOR_GONE:
     case SR_MONITOR_MODE:
-    case SR_MONITOR_SCALE: {
+    case SR_MONITOR_SCALE:
+    case SR_MONITOR_ROTATION: {
         const struct monitor *m = &monitors[i];
         if (idx == SR_MONITOR_GONE) snprintf(vbuf, vsize, _("Screen %-12.12s (disconnected)"), m->name);
         else if (idx == SR_MONITOR_MODE) {
@@ -6707,10 +6597,18 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
             if (sscanf(mode, "%dx%d@%d", &w, &h, &hz) == 3 && hz > 0) { snprintf(mode_label, sizeof mode_label, "%dx%d %.3f Hz", w, h, hz / 1000.0); mode = mode_label; }
             snprintf(v->label_buf, sizeof v->label_buf, m->is_internal ? _("Laptop %-10.10s Resolution:") : _("Screen %-10.10s Resolution:"), m->name);
             base_copy_z(vbuf, vsize, ui_pad(padded, sizeof padded, mode, 27));
-        } else {
+        } else if (idx == SR_MONITOR_SCALE) {
             snprintf(v->label_buf, sizeof v->label_buf, m->is_internal ? _("Laptop %-10.10s Scale:") : _("Screen %-10.10s Scale:"), m->name);
             snprintf(vbuf, vsize, "%3d%%", (int)(m->scale * 100 + 0.5));
             base_copy_z(v->note, sizeof v->note, _("  (text and windows)"));
+        } else {
+            snprintf(v->label_buf, sizeof v->label_buf, m->is_internal ? _("Laptop %-10.10s Rotation:") : _("Screen %-10.10s Rotation:"), m->name);
+            if (m->transform >= 0 && m->transform < 4) base_copy_z(vbuf, vsize, _(rotation_labels[m->transform]));
+            else {
+                int eff = monitor_transform(m->name);
+                if (eff >= 0 && eff < 4) snprintf(vbuf, vsize, _("Automatic (%s)"), _(rotation_labels[eff]));
+                else base_copy_z(vbuf, vsize, _("Automatic"));
+            }
         }
         v->label = idx == SR_MONITOR_GONE ? NULL : v->label_buf;
         return;
@@ -6776,7 +6674,10 @@ static void setting_describe(const struct setting_row *r, int slot, struct setti
             if (r->id == SR_POINTER) snprintf(v->note, sizeof v->note, r->format, value / 10.0);
             else snprintf(v->note, sizeof v->note, r->format, value);
             if (r->view == SV_METER) {
-                format_bar(v->value, sizeof v->value, value, r->min, r->id == SR_HIBERNATE ? 300 : r->max);
+                int mhi = r->id == SR_HIBERNATE ? 300 : r->max;
+                int filled = base_clamp((int)(((long long)value - r->min) * 20 / (mhi > r->min ? mhi - r->min : 1)), 0, 20);
+                for (int k = 0; k < 20; k++) v->value[k] = k < filled ? '#' : '-';
+                v->value[20] = '\0';
                 size_t n = strlen(v->note);
                 memmove(v->note + 2, v->note, n + 1);
                 memcpy(v->note, "  ", 2);
@@ -6816,7 +6717,14 @@ static struct setting_span setting_render(int idx, char *line, size_t size)
     line[0] = '\0';
     if (!r) return span;
     if (r->view == SV_SWATCH) {
-        theme_row_text(idx, line, size);
+        const struct theme_config fallback = { .scheme = THEME_DARK, .accent = ACCENT };
+        const struct theme_config *cfg = theme_get ? &theme_get()->config : &fallback;
+        char label[96];
+        int scheme = idx == SR_SCHEME;
+        const char *pad = ui_pad(label, sizeof label, scheme ? _("Color scheme") : _("Accent color"), THEME_LABEL_CELLS);
+        if (scheme) snprintf(line, size, "%s     %s", pad, _(scheme_names[cfg->scheme]));
+        else snprintf(line, size, "%s     %s #%06X", pad, accent_label_rgb(accent_choice(cfg), cfg, cfg->accent, NULL),
+                      (unsigned)cfg->accent);
         return (struct setting_span){ THEME_LABEL_CELLS, ui_cells(line) - THEME_LABEL_CELLS, 0 };
     }
     struct setting_value v;
@@ -6865,7 +6773,7 @@ static void draw_setting_row(int item, struct ui_rect area, int on, int focused,
     int col = x + span.start, width = span.width;
     if (width > screen_cols() - col) width = screen_cols() - col;
     int hit = SETTINGS_HIT_CONTROL + 2 * (row - settings_ui.layout.body.row);
-    if (theme_row(idx)) {
+    if (idx == SR_SCHEME || idx == SR_ACCENT) {
         uint32_t first = idx == SR_SCHEME ? BG : ACCENT;
         theme_swatch(col, row, first, idx == SR_SCHEME ? FG : first, fg, bg);
         if (width > 0) ui_hit(col, row, width, 1, hit);
@@ -6894,7 +6802,12 @@ static void settings_frame(struct ui_app *app, int cols, int rows, void *arg)
     app->sidebar_width = sidebar_width();
     if (app->sidebar_count != NCATS + gaps) app->sidebar_top = 0;
     app->sidebar_count = NCATS + gaps;
-    int sidebar_sel = search[0] ? -1 : settings_sidebar_item(category);
+    int sidebar_sel = -1;
+    if (!search[0]) {
+        sidebar_sel = category;
+        if (app->sidebar_count != NCATS)
+            for (int i = 0; i <= category; i++) sidebar_sel += sidebar_has_gap_before(i);
+    }
     if (app->sidebar_sel != sidebar_sel) app->frame_gen++;
     app->sidebar_sel = sidebar_sel;
     app->focus = in_page ? UI_FOCUS_LIST : UI_FOCUS_SIDEBAR;
@@ -6968,44 +6881,6 @@ static int component_turn_off(const struct module_row *s, int removing)
     return 1;
 }
 
-static void component_package(const struct module_row *s, int dir)
-{
-    const struct module *m = module_find(s->id);
-    if (!m) {
-        noticef(_("%s: not in %.200s%s%.160s."), s->id, MODULES_JSON_PATH, modules_error[0] ? ": " : "", modules_error);
-        return;
-    }
-    int install = module_row_installs(m, dir);
-    if (!install && !component_turn_off(s, 1)) return;
-    if (s->policy == COMPONENT_FACE) {
-        char cam[32];
-        if (install && !camera(cam, sizeof cam)) {
-            set_notice(_("No camera: face recognition needs one (an infrared one, as for Windows Hello)."));
-            return;
-        }
-        module_job_alt(m, install, dlib_package(0), install ? dlib_package(face_cuda()) : dlib_package(1));
-    } else module_job(m, install);
-}
-
-static void component_enable(const struct module_row *s)
-{
-    int *flag = s->enabled;
-    if (s->security && lock_high) { set_notice(_(lock_high_unlock)); return; }
-    if ((s->policy != COMPONENT_SERVICE || !*flag) && !component_installed(s)) { set_notice(_(s->not_installed)); return; }
-    if (s->security) {
-        security_submit(s->security, *flag ? "off" : "on", NULL, _(*flag ? s->off_msg : s->on_msg));
-    } else if (s->policy == COMPONENT_TAILSCALE) {
-        *flag = !*flag;
-        if (save_rc() < 0) { *flag = !*flag; return; }
-        ts_status_at = -100.0; tailscale_line[0] = '\0';
-        set_notice(_(*flag ? s->on_msg : s->off_msg));
-    } else {
-        const char *service = module_rc_value(s->id, s->on);
-        if (!*flag && !service[0]) { noticef(_("%s: no %s line in %.200s."), s->id, s->on, MODULES_JSON_PATH); return; }
-        if (rc_toggle_setting(s->on, flag, service, NULL, 1, _(s->on_msg), _(s->off_msg))) static_text_dirty = 1;
-    }
-}
-
 static void row_hint_text(int idx, char *out, size_t size);
 
 static void setting_commit(const struct setting_row *r, int slot, int dir)
@@ -7019,7 +6894,22 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         else noticef(_("Saved to %s and applied."), RC_CONF);
         return;
     }
-    if (r->kind == SK_CYCLE_RC && r->size) { cycle_drm_card(r->key, r->target, r->size, dir, _(r->label)); return; }
+    if (r->kind == SK_CYCLE_RC && r->size) {
+        char *cfg = r->target;
+        const char *label = _(r->label);
+        load_drm_cards();
+        int match = drm_card_match_index(cfg), n = 1 + ndrm_cards;
+        if (ndrm_cards == 0 && match == -1) { noticef(_("%s: no DRM cards found; keeping auto."), label); return; }
+        int cur = match == -1 ? 0 : match >= 0 ? match + 1 : -1;
+        int next = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + (dir > 0 ? 1 : n - 1)) % n;
+        const char *val = next == 0 ? "auto" : drm_cards[next - 1].name;
+        if (rc_save_notice(r->key, val) < 0) return;
+        base_copy_z(cfg, r->size, val);
+        char shown[128];
+        drm_card_label(cfg, shown, sizeof shown);
+        noticef(_("%s: %s (takes effect on next start)."), label, shown);
+        return;
+    }
     if (r->kind == SK_BOOL_RC && r->key && r->options) {
         int *flag = r->target;
         const struct setting_option *on = &r->options[1], *off = &r->options[0];
@@ -7029,16 +6919,47 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (r->flags & SF_BOOT) make_boot_image();
         else if (r->flags & SF_TB) { if (submit_tb_sync()) set_notice(_(*flag ? on->notice : off->notice)); }
         else if (r->flags & SF_SSH) ssh_reload_service();
-        else if (r->flags & SF_SEARCH) signal_programs("locachy-searchd", SIGHUP);
-        else if (r->flags & SF_BAR) signal_programs("locachy-bar", SIGHUP);
+        else if (r->flags & SF_SEARCH) base_signal_programs("locachy-searchd", SIGHUP);
+        else if (r->flags & SF_BAR) base_signal_programs("locachy-bar", SIGHUP);
         else if (!on->notice && !off->notice) noticef(_("Saved to %s."), RC_CONF);
         return;
     }
     if (r->module_id) {
-        const struct module_row *component = module_row_id(r->module_id);
+        const struct module_row *s = module_row_id(r->module_id);
         if (pkg_busy_notice()) return;
-        if (r->kind == SK_SERVICE_COMPONENT) component_package(component, dir);
-        else component_enable(component);
+        if (r->kind == SK_SERVICE_COMPONENT) {
+            const struct module *m = module_find(s->id);
+            if (!m) {
+                noticef(_("%s: not in %.200s%s%.160s."), s->id, MODULES_JSON_PATH, modules_error[0] ? ": " : "", modules_error);
+                return;
+            }
+            int install = module_row_installs(m, dir);
+            if (!install && !component_turn_off(s, 1)) return;
+            if (s->policy == COMPONENT_FACE) {
+                char cam[32];
+                if (install && !camera(cam, sizeof cam)) {
+                    set_notice(_("No camera: face recognition needs one (an infrared one, as for Windows Hello)."));
+                    return;
+                }
+                module_job_alt(m, install, dlib_package(0), install ? dlib_package(face_cuda()) : dlib_package(1));
+            } else module_job(m, install);
+            return;
+        }
+        int *flag = s->enabled;
+        if (s->security && lock_high) { set_notice(_(lock_high_unlock)); return; }
+        if ((s->policy != COMPONENT_SERVICE || !*flag) && !component_installed(s)) { set_notice(_(s->not_installed)); return; }
+        if (s->security) {
+            security_submit(s->security, *flag ? "off" : "on", NULL, _(*flag ? s->off_msg : s->on_msg));
+        } else if (s->policy == COMPONENT_TAILSCALE) {
+            *flag = !*flag;
+            if (save_rc() < 0) { *flag = !*flag; return; }
+            ts_status_at = -100.0; tailscale_line[0] = '\0';
+            set_notice(_(*flag ? s->on_msg : s->off_msg));
+        } else {
+            const char *service = module_rc_value(s->id, s->on);
+            if (!*flag && !service[0]) { noticef(_("%s: no %s line in %.200s."), s->id, s->on, MODULES_JSON_PATH); return; }
+            if (rc_toggle_setting(s->on, flag, service, NULL, 1, _(s->on_msg), _(s->off_msg))) static_text_dirty = 1;
+        }
         return;
     }
     if (r->options && r->key) {
@@ -7049,6 +6970,7 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (rc_save_notice(r->key, next->wire) < 0) return;
         *value = next->value;
         if (r->flags & SF_HUP) kill(1, SIGHUP);
+        if (r->flags & SF_BAR) base_signal_programs("locachy-bar", SIGHUP);
         if ((r->flags & SF_CIRCULAR) && apply_circular() < 0) { noticef(_("Cannot write %s."), LOCAL_QUIRKS); return; }
         if (next->notice && (!(r->flags & SF_TB) || submit_tb_sync())) set_notice(_(next->notice));
         if (id == SR_POWER_PROFILE) {
@@ -7131,14 +7053,62 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
                          "(obfs4 or WebTunnel) with lyrebird installed."));
             return;
         }
-        tor_set(next);
+        static const char *const fronts[] = { "off", "mihomo", "bridges" };
+        if (network_change(fronts[next], NULL) == 0)
+            set_notice(next == 0 ? _("Tor off: the network goes direct.") :
+                       next == 1 ? _("Tor through Clash: all the network goes through Tor; Clash carries Tor only.") :
+                       _("Tor through bridges: all the network goes through Tor, Tor through the bridges."));
         tr_status_at = -100.0;
         tor_line[0] = '\0';
         return;
     }
-    case SR_NW: set_net_mac(&nets[slot], (nets[slot].mac + (dir < 0 ? NMAC_MODES - 1 : 1)) % NMAC_MODES); return;
-    case SR_MAC_DEFAULT: set_mac_default((mac_default + (dir < 0 ? NMAC_MODES - 1 : 1)) % NMAC_MODES); return;
-    case SR_LINK: switch_link(); return;
+    case SR_NW: {
+        struct net *n = &nets[slot];
+        int mac = (n->mac + (dir < 0 ? NMAC_MODES - 1 : 1)) % NMAC_MODES;
+        char *const argv[] = { "/usr/bin/nmcli", "connection", "modify", n->uuid, n->property, (char *)mac_modes[mac], NULL };
+        if (base_run_status(argv, 0) != 0) { noticef(_("Could not change %.60s (nmcli)."), n->name); return; }
+        n->mac = mac; n->named = 1;
+        noticef(mac == 1 ? _("%.60s: a new MAC address each time, from when it next connects.") :
+                mac == 2 ? _("%.60s: the card's real MAC address, from when it next connects.") :
+                _("%.60s: its own MAC address, the same each time, from when it next connects."), n->name);
+        return;
+    }
+    case SR_MAC_DEFAULT: {
+        int mac = (mac_default + (dir < 0 ? NMAC_MODES - 1 : 1)) % NMAC_MODES;
+        if (mac == 0) {
+            if (unlink(NM_MAC_CONF) < 0 && errno != ENOENT) { noticef(_("Cannot write %s."), NM_MAC_CONF); return; }
+        } else {
+            char text[320];
+            int len = snprintf(text, sizeof text,
+                               "# Written by settings (MAC on new networks): the MAC address of a network\n"
+                               "# that names none of its own (30-locachy-network.conf: stable).\n[connection]\n"
+                               "wifi.cloned-mac-address=%s\nethernet.cloned-mac-address=%s\n", mac_modes[mac], mac_modes[mac]);
+            if (conf_write_atomic(NM_MAC_CONF, text, (size_t)len, 0644) < 0) { noticef(_("Cannot write %s: %s."), NM_MAC_CONF, strerror(errno)); return; }
+        }
+        mac_default = mac;
+        for (int i = 0; i < nnets; i++) if (!nets[i].named) nets[i].mac = mac;
+        static char *const reload_argv[] = { "/usr/bin/nmcli", "general", "reload", "conf", NULL };
+        noticef(base_run_status(reload_argv, 0) != 0
+                ? _("Saved MAC policy (%s), but nmcli reload failed; applies when NetworkManager restarts.")
+                : _("New networks, and saved ones that name none: %s, from when they next connect."),
+                _(mac_labels[mac_default]));
+        return;
+    }
+    case SR_LINK: {
+        char *const argv[] = { SETUP, "debug-link", link_on ? "off" : "on", NULL };
+        int status = base_run_status(argv, 0);
+        if (status != 0) {
+            noticef(_("locachy-setup debug-link %s failed (status %d)."),
+                link_on ? "off" : "on", status >= 0 && status < 128 ? status : -1);
+            return;
+        }
+        link_on = !link_on;
+        kill(1, SIGHUP);
+        noticef(link_on ? _("Debug cable link on: %.20s is kept for it.") :
+            _("Debug cable link off: %.20s is NetworkManager's again (the network restarts)."),
+            link_dev[0] ? link_dev : _("the port"));
+        return;
+    }
     case SR_WINMAINT: {
         int val = cycle_numeric_choice(winmaint_size_gib, winmaint_sizes, NWINMAINT_SIZES, dir);
         if (rc_save_int("winmaint_size_gib", val) < 0) return;
@@ -7356,6 +7326,29 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
                         _("Never locked for want of input (the lock key and the lid still lock)."));
         return;
     }
+    case SR_TABLET_MODE: {
+        if (!tablet_capable) { set_notice(_("This machine has no tablet mode.")); return; }
+        int next = !tablet_on;
+        const char *fields[] = { "tablet", next ? "on" : "off", NULL };
+        int ctl = control_fd(), sent = ctl >= 0 && control_send_fields(ctl, fields) == 0;
+        if (!sent) {
+            const char *rt = getenv("XDG_RUNTIME_DIR");
+            char sock[256];
+            if (rt && rt[0] == '/' &&
+                snprintf(sock, sizeof sock, "%s/locachy-control.sock", rt) < (int)sizeof sock &&
+                access(sock, F_OK) == 0 && access("/usr/local/lib/locachy/labwc-control", X_OK) == 0) {
+                char *const argv[] = { "/usr/local/lib/locachy/labwc-control", "--action", "tablet", NULL };
+                sent = base_run_io(argv, NULL, 0, NULL, 0, NULL, 0, 2000, 0) == 0;
+            }
+        }
+        if (!sent) {
+            set_notice(_("Cannot reach process 1 to switch tablet mode; use the top bar button on the shared display."));
+            return;
+        }
+        tablet_on = next;
+        set_notice(next ? _("Tablet mode on.") : _("Tablet mode off."));
+        return;
+    }
     case SR_BAT_ADAPTIVE: adjust_adaptive_charging(); return;
     case SR_CPU_OPT: {
         char cpu_cur[48] = "", cpu_lvl[48] = "";
@@ -7369,7 +7362,8 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
         return;
     }
     case SR_MONITOR_MODE:
-    case SR_MONITOR_SCALE: {
+    case SR_MONITOR_SCALE:
+    case SR_MONITOR_ROTATION: {
         struct monitor *m = &monitors[slot];
         if (!m_is_connected(m)) return;
         struct monitor previous = *m;
@@ -7378,6 +7372,10 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
             int si = 0;
             while (si < NSCALES - 1 && scales[si] < m->scale - 0.01) si++;
             m->scale = scales[(si + (dir > 0 ? 1 : NSCALES - 1)) % NSCALES];
+        } else if (id == SR_MONITOR_ROTATION) {
+            int ri = 0;
+            for (int k = 0; k < NROTATIONS; k++) if (rotation_choices[k] == m->transform) { ri = k; break; }
+            m->transform = rotation_choices[(ri + (dir > 0 ? 1 : NROTATIONS - 1)) % NROTATIONS];
         }
         if (!monitor_saved()) *m = previous;
         else screen_rescale();
@@ -7402,6 +7400,8 @@ static void row_hint_text(int idx, char *out, size_t size)
     if (id == SR_TS_ACCOUNT)
         snprintf(out, size, _("Tailscale: %.140s."), net_row_text("tailscale", module_id_installed("tailscale"),
                                                                     tailscale_enabled, tailscale_line, tailscale_status));
+    else if (id == SR_TABLET_MODE && !tablet_capable) base_copy_z(out, size, _("This machine has no tablet mode."));
+    else if (id == SR_TABLET_INPUT && !internal_input_cfg[0]) base_copy_z(out, size, _("No built-in devices are declared in the machine profile (internal_input)."));
     else if (id == SR_GPU_GRAPHICS) base_copy_z(out, size, gpu_graphics_auto ? _("automatic; keeps explicit display-card choices") : _("off; leaves existing routing unchanged"));
     else if (id == SR_TZ) base_copy_z(out, size, tz_auto && zone_paused() ? _("Automatic paused: Tor carries the network, so ipinfo.io is not asked. Enter: choose a zone.") : _("Enter: choose the time zone."));
     else if (id == SR_MIRRORS) base_copy_z(out, size, repos_job ? _("Wait: the repositories' job is still running.") : pkg_job ? _("Wait: a package job is still running.") : _("Enter: rank the mirrors from here again (reflector, rate-mirrors)."));
@@ -7451,16 +7451,15 @@ static void picker_cancel(void)
     else if (r->id == SR_GPU_DRIVER) gpu_driver_choice = gpu_driver_default;
 }
 
-static void action_domain_term_notice(int st, const char *what)
-{
-    noticef(st == 0 ? _("%s done.") : _("%s did not finish."), what);
-}
-
 static int action_domain(const struct setting_row *r, int slot, int key)
 {
     enum setting_id id = r->id;
     int enter = key == '\n', del = key == K_DEL;
     int sc = key > 0 && key <= UCHAR_MAX ? tolower((unsigned char)key) : key;
+    if (enter && r->source) { change_source_field(r->source, r->flags & SF_BRANCH); return 1; }
+    if (enter && r->enter) { r->enter(); return 1; }
+    if (del && r->remove) { r->remove(); return 1; }
+    if (r->shortcut && sc == r->shortcut_key) { r->shortcut(); return 1; }
     if (enter && id == SR_TS_ACCOUNT) setting_commit(r, slot, 1);
     else if (del && id == SR_WP) {
         if (rc_save_notice("wallpaper", NULL) == 0) { wallpaper_path[0] = '\0'; set_notice(_("No wallpaper; the shared display shows that when it is next shown.")); }
@@ -7490,7 +7489,7 @@ static int action_domain(const struct setting_row *r, int slot, int key)
         char *const enroll[] = { "/bin/sh", "-c", "/usr/local/bin/locachy-tpm secure-boot --enroll \"$@\"; s=$?; printf '\\nEnter: back to settings. '; read -r _; exit $s", "sh", enter ? NULL : "--microsoft", NULL };
         int st = in_term(id == SR_TPM ? bind : enroll);
         load_tpm_status();
-        if (id == SR_TPM) action_domain_term_notice(st, "locachy-tpm enroll");
+        if (id == SR_TPM) noticef(st == 0 ? _("%s done.") : _("%s did not finish."), "locachy-tpm enroll");
         else if (st != 0) noticef(_("%s did not finish."), "locachy-tpm secure-boot");
         else set_notice(tpm_pending ? _("Secure Boot keys enrolled. At the next start the passphrase is asked once; the TPM is bound to the new keys then.") :
                         _("Secure Boot keys enrolled; turn Secure Boot on in the firmware if it does not come on by itself."));
@@ -7517,7 +7516,8 @@ static int action_domain(const struct setting_row *r, int slot, int key)
         else {
             char *const howdy_add[] = { FACE_CAMERA_TOOL, "add", "--user", (char *)user, "--interactive", NULL };
             char *const emitter[] = { IR_EMITTER, "configure", NULL };
-            action_domain_term_notice(in_term(add ? howdy_add : emitter), add ? "howdy add" : "linux-enable-ir-emitter configure");
+            int st = in_term(add ? howdy_add : emitter);
+            noticef(st == 0 ? _("%s done.") : _("%s did not finish."), add ? "howdy add" : "linux-enable-ir-emitter configure");
             load_faces();
         }
     } else if (del && ((id == SR_FC_LIST && module_complete(module_find("howdy"))) || (id == SR_FP_LIST && module_id_installed("fprintd")))) {
@@ -7559,18 +7559,6 @@ static int action_domain(const struct setting_row *r, int slot, int key)
     return 1;
 }
 
-static int setting_action(const struct setting_row *r, int slot, int key)
-{
-    if (key == '\n' && r->source) { change_source_field(r->source, r->flags & SF_BRANCH); return 1; }
-    if (key == '\n' && r->enter) { r->enter(); return 1; }
-    if (key == K_DEL && r->remove) { r->remove(); return 1; }
-    if (r->shortcut && key > 0 && key <= UCHAR_MAX && tolower((unsigned char)key) == r->shortcut_key) {
-        r->shortcut();
-        return 1;
-    }
-    return action_domain(r, slot, key);
-}
-
 static int setting_dispatch(int key)
 {
     const struct setting_row *r = setting_row_at(selected);
@@ -7590,7 +7578,7 @@ static int setting_dispatch(int key)
     if (editing) {
         if (dir && r && !setting_readonly(selected)) { setting_commit(r, slot, dir); return 1; }
         editing = 0;
-        if (key == '\n' && picker) return setting_action(r, slot, key);
+        if (key == '\n' && picker) return action_domain(r, slot, key);
         if (key == 27 || key == '\n' || key == ' ') {
             if (key == 27 && picker) picker_cancel();
             set_notice(_(default_notice));
@@ -7644,7 +7632,7 @@ static int setting_dispatch(int key)
         }
         if (key == ' ' || readonly) { row_hint(); return 1; }
     }
-    return setting_action(r, slot, key);
+    return action_domain(r, slot, key);
 }
 
 static int open_page(const char *name)
@@ -7760,7 +7748,7 @@ static void refresh_visible_settings(int shown)
     if (shown || (!net_due && !compute_due) || settings_jobs_mask()) {
         load_monitors(); keyboards_dirty = 1;
         refresh_static_text(); static_text_dirty = 0;
-        refresh_brightness();
+        refresh_brightness(); refresh_tablet_state();
     }
     if (shown) {
         if (category == CAT_POWER || search[0]) power_refresh_devices();
@@ -7873,7 +7861,7 @@ int main(int argc, char **argv)
     if (apply_all() < 0) say("settings: %s", apply_why);
     if (applying) {
         base_brightness_restore();
-        signal_programs("locachy-bar", SIGHUP);
+        base_signal_programs("locachy-bar", SIGHUP);
         if (colors_status < 0) say("settings: cannot apply all desktop colors");
         say("settings: applied at %.3f s: input/config %.0f ms, monitors %.0f ms, devices %.0f ms",
             uptime(), (ready - t0) * 1000, (monitors_ready - ready) * 1000,
@@ -7890,7 +7878,7 @@ int main(int argc, char **argv)
     load_gpu_graphics(); load_gpu_driver_status(); load_gpu_power_status();
     refresh_peer_and_compute_status();
     load_modules(); load_vm_apps(); load_winiso_status();
-    refresh_static_text(); refresh_brightness(); refresh_opt_cache(); refresh_rule_labels();
+    refresh_static_text(); refresh_brightness(); refresh_tablet_state(); refresh_opt_cache(); refresh_rule_labels();
     static_text_dirty = opt_cache_dirty = rule_labels_dirty = 0;
     keyboards_dirty = row_maps_dirty = entries_dirty = 1;
     adopt_jobs(); request_open(); build_row_maps(); build_entries();

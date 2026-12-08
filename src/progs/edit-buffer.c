@@ -39,23 +39,18 @@ static void move_gap(struct buffer *b, size_t at)
     }
 }
 
-/* Room for len more bytes in the gap. */
-static int make_room(struct buffer *b, size_t len)
+/* The newlines of text: their count, and when line is not NULL the starts
+ * of the lines after them (offset by at) stored from there on. */
+static size_t newlines(const char *text, size_t len, size_t at, size_t *line)
 {
-    if (b->gap_end - b->gap >= len) {
-        return 0;
+    size_t n = 0;
+    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) {
+        if (line) {
+            line[n] = at + (size_t)(q - text) + 1;
+        }
+        n++;
     }
-    size_t text = buffer_length(b), size = text + len + MIN_GAP + (text + len) / 2;
-    char *data = realloc(b->data, size);
-    if (!data) {
-        return -1;
-    }
-    size_t tail = b->size - b->gap_end;
-    memmove(data + size - tail, data + b->gap_end, tail);
-    b->data = data;
-    b->gap_end = size - tail;
-    b->size = size;
-    return 0;
+    return n;
 }
 
 static int lines_room(struct buffer *b, size_t more)
@@ -71,20 +66,6 @@ static int lines_room(struct buffer *b, size_t more)
     b->line = line;
     b->line_size = size;
     return 0;
-}
-
-/* The newlines of text: their count, and when line is not NULL the starts
- * of the lines after them (offset by at) stored from there on. */
-static size_t newlines(const char *text, size_t len, size_t at, size_t *line)
-{
-    size_t n = 0;
-    for (const char *q = text; (q = memchr(q, '\n', len - (size_t)(q - text))) != NULL; q++) {
-        if (line) {
-            line[n] = at + (size_t)(q - text) + 1;
-        }
-        n++;
-    }
-    return n;
 }
 
 /* data (size bytes, the text its first len) made all of the buffer, the gap
@@ -155,7 +136,19 @@ int buffer_insert(struct buffer *b, size_t at, const char *text, size_t len)
     if (at > total) {
         at = total;
     }
-    if (make_room(b, len) < 0 || lines_room(b, k) < 0) {
+    if (b->gap_end - b->gap < len) {
+        size_t size = total + len + MIN_GAP + (total + len) / 2;
+        char *data = realloc(b->data, size);
+        if (!data) {
+            return -1;
+        }
+        size_t tail = b->size - b->gap_end;
+        memmove(data + size - tail, data + b->gap_end, tail);
+        b->data = data;
+        b->gap_end = size - tail;
+        b->size = size;
+    }
+    if (lines_room(b, k) < 0) {
         return -1;
     }
     move_gap(b, at);

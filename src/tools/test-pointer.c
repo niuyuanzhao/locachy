@@ -430,7 +430,7 @@ int main(void)
                                       .pixel_height = 800, .scale = 1 };
     selected_fixture = 1;
     int ax, ay, aw, ah;
-    absolute_area(&ax, &ay, &aw, &ah);
+    absolute_area(&ax, &ay, &aw, &ah, NULL);
     assert(ax == 0 && ay == 0 && aw == 960 && ah == 540);
     touch_ppmm = 10;
     touch_down(0, ax + 0.5 * aw, ay + 0.5 * ah, 50, 50); /* the panel's centre */
@@ -451,6 +451,61 @@ int main(void)
     extended_fixture = 0;
     selected_fixture = 0;
     puts("PASS extended touch, pen and absolute mice stay on the internal output with its own cells");
+
+    /* Rotated absolute mapping: transforms 0..3 agree with monitor_transform_point
+     * in both mirrored (pixel canvas) and extended (logical area) modes, and for
+     * raw direct touch/tablet events. */
+    outs[0] = (struct screen_output){ .x = 0, .y = 0, .width = 1000, .height = 800,
+                                      .pixel_width = 1000, .pixel_height = 800, .scale = 1 };
+    for (int t = 0; t < 4; t++) {
+        outs[0].transform = t;
+        int ax_t, ay_t, aw_t, ah_t, tr_t;
+        absolute_area(&ax_t, &ay_t, &aw_t, &ah_t, &tr_t);
+        assert(ax_t == 0 && ay_t == 0 && aw_t == 1000 && ah_t == 800 && tr_t == t);
+        double nx = 0.25, ny = 0.125, mx, my;
+        absolute_map_norm(nx, ny, ax_t, ay_t, aw_t, ah_t, tr_t, &mx, &my);
+        double ex = nx, ey = ny;
+        monitor_transform_point(t, &ex, &ey);
+        assert(fabs(mx - ex * 1000.0) < 1e-9 && fabs(my - ey * 800.0) < 1e-9);
+        /* Touch tap lands at the transformed coordinates. */
+        touch_down(0, mx, my, 25, 12.5);
+        touch_up(0);
+        e = next();
+        assert(e.button == BTN_LEFT && e.pressed && e.x == (int)mx && e.y == (int)my);
+        next();
+        /* Raw touch and tablet events carry the exact sub-pixel transformed coordinates. */
+        pointer_raw_direct(POINTER_RAW_TOUCH | POINTER_RAW_TABLET);
+        raw_touch_event(POINTER_RAW_TOUCH_DOWN, 0, mx, my, 25, 12.5, ax_t, ay_t, aw_t, ah_t);
+        raw_tablet_axis(POINTER_TOOL_PEN, 1, 2, POINTER_TABLET_CAP_PRESSURE, mx, my, 0.5, 0, 0, 0, 0,
+                        ax_t, ay_t, aw_t, ah_t);
+        struct pointer_raw_event re;
+        assert(pointer_raw_next(&re) && re.kind == POINTER_RAW_TOUCH_DOWN &&
+               fabs(re.x - ex * 1000.0) < 1e-9 && fabs(re.y - ey * 800.0) < 1e-9);
+        assert(pointer_raw_next(&re) && re.kind == POINTER_RAW_TABLET_AXIS &&
+               fabs(re.x - ex * 1000.0) < 1e-9 && fabs(re.y - ey * 800.0) < 1e-9);
+        pointer_raw_direct(0);
+        while (pointer_next()) {}
+    }
+    /* Extended mode with offset + rotated first output (1200x1920 @1.5 turned 270 -> 1280x800 at x=100, y=50):
+     * native top-right (1, 0) maps to picture top-left (100, 50). */
+    extended_fixture = 1;
+    outs[0] = (struct screen_output){ .x = 100, .y = 50, .width = 1280, .height = 800,
+                                      .pixel_width = 1920, .pixel_height = 1200, .scale = 1.5, .transform = 3 };
+    int ex_ax, ex_ay, ex_aw, ex_ah, ex_tr;
+    absolute_area(&ex_ax, &ex_ay, &ex_aw, &ex_ah, &ex_tr);
+    assert(ex_ax == 100 && ex_ay == 50 && ex_aw == 1280 && ex_ah == 800 && ex_tr == 3);
+    double rpx, rpy;
+    absolute_map_norm(1.0, 0.0, ex_ax, ex_ay, ex_aw, ex_ah, ex_tr, &rpx, &rpy);
+    assert(fabs(rpx - 100.0) < 1e-9 && fabs(rpy - 50.0) < 1e-9);
+    absolute_map_norm(0.0, 0.0, ex_ax, ex_ay, ex_aw, ex_ah, ex_tr, &rpx, &rpy);
+    assert(fabs(rpx - 100.0) < 1e-9 && fabs(rpy - 850.0) < 1e-9);
+    outs[0] = (struct screen_output){ .width = 960, .height = 540, .pixel_width = 1920,
+                                      .pixel_height = 1080, .scale = 2, .transform = 0 };
+    /* As the extended test above ends: an absolute mouse or pen last. */
+    px = 720; py = 270; moved();
+    while (pointer_next()) {}
+    extended_fixture = 0;
+    puts("PASS rotated absolute touch, pen, mouse and raw coordinates match monitor_transform_point for 0..3");
 
     desk_fixture = 2;
     nmice = 1;

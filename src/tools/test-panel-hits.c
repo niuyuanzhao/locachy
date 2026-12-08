@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "base.h"
+#undef TABLET_STATE
+#define TABLET_STATE "/nonexistent"
 #include "../base/panel.c"
 /* The base functions panel.c calls, from their own files. */
 #include "../base/font.c"

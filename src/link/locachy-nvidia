@@ -86,11 +86,6 @@ def repo_drivers():
     return driver_packages(packages)
 
 
-def installed_driver_packages():
-    packages = {name: record["version"] for name, record in local_db_records(str(root_path() / "var/lib/pacman/local")).items()}
-    return driver_packages(packages)
-
-
 def _vendor_fetch(url, limit, seconds, output=subprocess.PIPE):
     disable_env = "LOCACHY_NVIDIA_NO_NETNS" if root_path() != Path("/") else None
     cmd = locachy_network.https_argv(
@@ -104,73 +99,94 @@ def _vendor_fetch(url, limit, seconds, output=subprocess.PIPE):
     return result.stdout
 
 
-def _legacy_rows(raw):
-    # README from releases that shipped proprietary modules only. Never read
-    # the later tables: those list devices supported by OTHER releases.
-    document = raw.decode("ascii", errors="replace")
-    current, marker, _ = document.partition("Below are the legacy GPUs")
-    if not marker or "Device PCI ID" not in current:
-        raise RuntimeError("unrecognized NVIDIA supportedchips.html layout")
-    rows = []
-    for field in re.findall(r"<tr[^>]*>\s*<td>.*?</td>\s*<td>(.*?)</td>", current, re.S):
-        ids = field.split()
-        if len(ids) not in (1, 2, 3) or not all(re.fullmatch(r"(?:0x)?[0-9a-f]{4}", x, re.I) for x in ids):
-            continue
-        row = {"devid": ids[0], "features": []}
-        if len(ids) == 3:
-            row["subvendorid"] = ids[1]
-        if len(ids) > 1:
-            row["subdevid"] = ids[-1]
-        rows.append(row)
-    return json.dumps({"chips": rows}).encode()
-
-
-def _archive_support(base, version):
-    url = f"{base}/NVIDIA-Linux-x86_64-{version}-no-compat32.run"
-    sums = _vendor_fetch(url + ".sha256sum", 1024, 20)
-    match = re.fullmatch(rb"([a-fA-F0-9]{64})[ \t]+\*?" + re.escape(url.rsplit("/", 1)[1].encode()) + rb"\s*", sums)
-    if not match:
-        raise RuntimeError(f"invalid NVIDIA checksum for {version}")
-    with tempfile.TemporaryDirectory(prefix="nvidia-support-") as td:
-        archive = Path(td) / "driver.run"
-        with archive.open("wb") as output:
-            _vendor_fetch(url, 700_000_000, 180, output)
-        if locachy_config.sha256_file(archive) != match[1].decode().lower():
-            raise RuntimeError(f"NVIDIA {version} archive SHA-256 mismatch")
-        with archive.open("rb") as inp:
-            head = inp.read(16384)
-            offset = re.search(rb"(?m)^skip=([0-9]{1,5})$", head)
-            if not head.startswith(b"#!") or not offset or not 1 < int(offset[1]) <= 10000:
-                raise RuntimeError(f"unrecognized NVIDIA {version} archive header")
-            inp.seek(0)
-            for _ in range(int(offset[1]) - 1):
-                if not inp.readline(65536).endswith(b"\n") or inp.tell() > 2_000_000:
-                    raise RuntimeError(f"invalid NVIDIA {version} payload offset")
-            # Hand off the logical offset, not the buffered reader's read-ahead offset.
-            os.lseek(inp.fileno(), inp.tell(), os.SEEK_SET)
-            limit = DOC_LIMIT + 1
-            cmd = ["prlimit", f"--fsize={limit}:{limit}", "--", "bsdtar", "-xOf", "-", SUPPORT_MEMBER]
-            if os.geteuid() == 0:
-                cmd = lsys.nobody_argv(cmd)
-            # Only emit the named member; never execute the .run or extract to disk.
-            with tempfile.TemporaryFile() as data:
-                result = subprocess.run(cmd, stdin=inp, stdout=data,
-                                        stderr=subprocess.PIPE, timeout=30)
-                if result.returncode or not 0 < data.tell() <= DOC_LIMIT:
-                    raise RuntimeError(f"cannot extract NVIDIA {version} support data: "
-                                       f"{result.stderr.decode(errors='replace').strip()}")
-                data.seek(0)
-                return data.read(DOC_LIMIT)
-
-
-def _support_index(raw):
-    """Current and legacy records stay distinct. A specific record beats a generic one."""
+def support_index(version, *, fetch=False):
+    override = os.environ.get(SUPPORT_DIR_ENV)
+    path = (Path(override) if override else root_path() / "var/lib/locachy/nvidia-support") / f"{version}.json"
+    fetched = False
+    try:
+        with path.open("rb") as src:
+            raw = src.read(DOC_LIMIT + 1)
+    except FileNotFoundError:
+        if not fetch or override:
+            raise RuntimeError(f"NVIDIA {version} support data are unavailable") from None
+        base = f"{RELEASE_URL}/{version}"
+        index = _vendor_fetch(f"{base}/README/index.html", DOC_LIMIT, 20)
+        if b"supportedchips.html" not in index:
+            raise RuntimeError(f"unrecognized NVIDIA {version} documentation index")
+        if b"kernel_open.html" in index:
+            print(f"locachy-nvidia: fetching exact {version} module compatibility (first use)", flush=True)
+            url = f"{base}/NVIDIA-Linux-x86_64-{version}-no-compat32.run"
+            sums = _vendor_fetch(url + ".sha256sum", 1024, 20)
+            match = re.fullmatch(rb"([a-fA-F0-9]{64})[ \t]+\*?" + re.escape(url.rsplit("/", 1)[1].encode()) + rb"\s*", sums)
+            if not match:
+                raise RuntimeError(f"invalid NVIDIA checksum for {version}")
+            with tempfile.TemporaryDirectory(prefix="nvidia-support-") as td:
+                archive = Path(td) / "driver.run"
+                with archive.open("wb") as output:
+                    _vendor_fetch(url, 700_000_000, 180, output)
+                if locachy_config.sha256_file(archive) != match[1].decode().lower():
+                    raise RuntimeError(f"NVIDIA {version} archive SHA-256 mismatch")
+                with archive.open("rb") as inp:
+                    head = inp.read(16384)
+                    offset = re.search(rb"(?m)^skip=([0-9]{1,5})$", head)
+                    if not head.startswith(b"#!") or not offset or not 1 < int(offset[1]) <= 10000:
+                        raise RuntimeError(f"unrecognized NVIDIA {version} archive header")
+                    inp.seek(0)
+                    for _ in range(int(offset[1]) - 1):
+                        if not inp.readline(65536).endswith(b"\n") or inp.tell() > 2_000_000:
+                            raise RuntimeError(f"invalid NVIDIA {version} payload offset")
+                    # Hand off the logical offset, not the buffered reader's read-ahead offset.
+                    os.lseek(inp.fileno(), inp.tell(), os.SEEK_SET)
+                    limit = DOC_LIMIT + 1
+                    cmd = ["prlimit", f"--fsize={limit}:{limit}", "--", "bsdtar", "-xOf", "-", SUPPORT_MEMBER]
+                    if os.geteuid() == 0:
+                        cmd = lsys.nobody_argv(cmd)
+                    # Only emit the named member; never execute the .run or extract to disk.
+                    with tempfile.TemporaryFile() as data:
+                        result = subprocess.run(cmd, stdin=inp, stdout=data,
+                                                stderr=subprocess.PIPE, timeout=30)
+                        if result.returncode or not 0 < data.tell() <= DOC_LIMIT:
+                            raise RuntimeError(f"cannot extract NVIDIA {version} support data: "
+                                               f"{result.stderr.decode(errors='replace').strip()}")
+                        data.seek(0)
+                        raw = data.read(DOC_LIMIT)
+            doc = json.loads(raw)
+            if not any("gsp_proprietary_supported" in row.get("features", []) for row in doc["chips"]):
+                # Older dual-flavor catalogs only marked the open subset. Use
+                # the same release's documentation, not a local version cutoff.
+                readme = _vendor_fetch(f"{base}/README/kernel_open.html", DOC_LIMIT, 20)
+                if re.search(rb"The proprietary flavor supports (?:the )?GPU architectures[^.]*\b(?:later GPUs|forward)\b", readme):
+                    doc["locachy_proprietary_all"] = True
+                    raw = json.dumps(doc).encode()
+        else:
+            # README from releases that shipped proprietary modules only. Never read
+            # the later tables: those list devices supported by OTHER releases.
+            document = _vendor_fetch(f"{base}/README/supportedchips.html", DOC_LIMIT, 20).decode("ascii", errors="replace")
+            current, marker, _ = document.partition("Below are the legacy GPUs")
+            if not marker or "Device PCI ID" not in current:
+                raise RuntimeError("unrecognized NVIDIA supportedchips.html layout")
+            rows = []
+            for field in re.findall(r"<tr[^>]*>\s*<td>.*?</td>\s*<td>(.*?)</td>", current, re.S):
+                ids = field.split()
+                if len(ids) not in (1, 2, 3) or not all(re.fullmatch(r"(?:0x)?[0-9a-f]{4}", x, re.I) for x in ids):
+                    continue
+                row = {"devid": ids[0], "features": []}
+                if len(ids) == 3:
+                    row["subvendorid"] = ids[1]
+                if len(ids) > 1:
+                    row["subdevid"] = ids[-1]
+                rows.append(row)
+            raw = json.dumps({"chips": rows}).encode()
+        fetched = True
+    if not fetched and len(raw) > DOC_LIMIT:
+        raise RuntimeError(f"NVIDIA {version} support data exceed the input limit")
+    # Current and legacy records stay distinct. A specific record beats a generic one.
     document = json.loads(raw)
     chips = document["chips"]
     proprietary_all = document.get("locachy_proprietary_all") is True
     if not isinstance(chips, list) or not chips:
         raise ValueError("NVIDIA support data have no device records")
-    index = {}
+    records = {}
     for row in chips:
         if not isinstance(row, dict):
             raise ValueError("invalid NVIDIA support record")
@@ -187,43 +203,11 @@ def _support_index(raw):
         key = (dev, subvendor, subdev)
         # Some releases spell the same ID multiple ways. Ambiguous entries
         # cannot grant module support not shared by all of them.
-        index[key] = index.get(key, flavors) & flavors
-    return index
-
-
-def support_index(version, *, fetch=False):
-    override = os.environ.get(SUPPORT_DIR_ENV)
-    path = (Path(override) if override else root_path() / "var/lib/locachy/nvidia-support") / f"{version}.json"
-    try:
-        with path.open("rb") as src:
-            raw = src.read(DOC_LIMIT + 1)
-    except FileNotFoundError:
-        if not fetch or override:
-            raise RuntimeError(f"NVIDIA {version} support data are unavailable") from None
-        base = f"{RELEASE_URL}/{version}"
-        index = _vendor_fetch(f"{base}/README/index.html", DOC_LIMIT, 20)
-        if b"supportedchips.html" not in index:
-            raise RuntimeError(f"unrecognized NVIDIA {version} documentation index")
-        if b"kernel_open.html" in index:
-            print(f"locachy-nvidia: fetching exact {version} module compatibility (first use)", flush=True)
-            raw = _archive_support(base, version)
-            doc = json.loads(raw)
-            if not any("gsp_proprietary_supported" in row.get("features", []) for row in doc["chips"]):
-                # Older dual-flavor catalogs only marked the open subset. Use
-                # the same release's documentation, not a local version cutoff.
-                readme = _vendor_fetch(f"{base}/README/kernel_open.html", DOC_LIMIT, 20)
-                if re.search(rb"The proprietary flavor supports (?:the )?GPU architectures[^.]*\b(?:later GPUs|forward)\b", readme):
-                    doc["locachy_proprietary_all"] = True
-                    raw = json.dumps(doc).encode()
-        else:
-            raw = _legacy_rows(_vendor_fetch(f"{base}/README/supportedchips.html", DOC_LIMIT, 20))
-        records = _support_index(raw)
+        records[key] = records.get(key, flavors) & flavors
+    if fetched:
         path.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
         locachy_config.transaction(path, lambda old: locachy_config.UNCHANGED if old == raw else raw)
-        return records
-    if len(raw) > DOC_LIMIT:
-        raise RuntimeError(f"NVIDIA {version} support data exceed the input limit")
-    return _support_index(raw)
+    return records
 
 
 def branch_support(index, branch, gpu):
@@ -232,102 +216,65 @@ def branch_support(index, branch, gpu):
     return ("open" if branch.endswith("open") else "proprietary") in flavors
 
 
-def read_rc(key):
-    return lsys.read_rc_layered(key, root=root_path())
-
-
-def write_rc(key, value):
-    lsys.write_rc_key(key, value, root=root_path())
-
-
-def installed_ver(name):
-    return lsys.installed_pkg_version(name, root=root_path())
-
-
 def normalize_pci_hex4(raw):
     text = (raw or "").strip().lower().removeprefix("0x")
     return text.zfill(4) if re.fullmatch(r"[0-9a-f]{1,4}", text) else ""
 
 
-def pci_ids_path():
-    raw = os.environ.get("LOCACHY_NVIDIA_PCI_IDS", "").strip()
-    if raw:
-        return Path(raw)
-    cands = (root_path() / "usr/share/hwdata/pci.ids", Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids"))
-    return next((p for p in cands if p.is_file()), cands[0])
-
-
-def load_nvidia_pci_ids(path=None):
-    p = Path(path) if path is not None else pci_ids_path()
-    if not p.is_file():
-        return {}
-    mapping, in_nvidia = {}, False
-    try:
-        with p.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not line or line[0] in ("#", "\n", "\r"):
-                    continue
-                if line.startswith("C "):
-                    if in_nvidia:
-                        break
-                    continue
-                if line[0] != "\t":
-                    if in_nvidia:
-                        break
-                    vm = PCI_VENDOR_LINE_RE.match(line)
-                    in_nvidia = bool(vm and vm.group(1).lower() == "10de")
-                    continue
-                if in_nvidia and not line.startswith("\t\t"):
-                    dm = PCI_DEV_LINE_RE.match(line)
-                    if dm:
-                        mapping[dm.group(1).lower()] = dm.group(2).strip()
-    except OSError:
-        return {}
-    return mapping
-
-
-def lspci_nvidia_names():
-    if os.environ.get("LOCACHY_NVIDIA_NO_LSPCI") == "1" or not shutil.which("lspci"):
-        return {}
-    try:
-        res = subprocess.run(["lspci", "-nn", "-d", "10de:"], capture_output=True, text=True,
-                             env=dict(os.environ, LC_ALL="C"), timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    if res.returncode != 0:
-        return {}
-    names = {}
-    for line in (res.stdout or "").splitlines():
-        m = LSPCI_DEV_RE.search(line)
-        if not m:
-            continue
-        body = line.split(": ", 1)[1] if ": " in line else line
-        body = re.sub(r"^NVIDIA\s+Corporation\s+", "", body, flags=re.I)
-        body = re.sub(r"\s*\[10de:[0-9a-fA-F]{4}\].*$", "", body).strip()
-        if body:
-            names[m.group(1).lower()] = body
-    return names
-
-
-def is_laptop_chassis():
-    try:
-        return int(lsys.read_text_or(lsys.env_path("LOCACHY_NVIDIA_DMI_CHASSIS", "/sys/class/dmi/id/chassis_type"))) in LAPTOP_CHASSIS_TYPES
-    except ValueError:
-        return False
-
-
 def detect_nvidia_gpus():
+    root = root_path()
     pci = lsys.env_path("LOCACHY_NVIDIA_SYS_PCI", "/sys/bus/pci/devices")
-    pci_names = load_nvidia_pci_ids()
+    raw_pci_ids = os.environ.get("LOCACHY_NVIDIA_PCI_IDS", "").strip()
+    cands = (root / "usr/share/hwdata/pci.ids", Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids"))
+    pid_path = Path(raw_pci_ids) if raw_pci_ids else next((p for p in cands if p.is_file()), cands[0])
+    pci_names, in_nvidia = {}, False
+    if pid_path.is_file():
+        try:
+            with pid_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line or line[0] in ("#", "\n", "\r"):
+                        continue
+                    if line.startswith("C ") or line[0] != "\t":
+                        if in_nvidia:
+                            break
+                        if not line.startswith("C "):
+                            vm = PCI_VENDOR_LINE_RE.match(line)
+                            in_nvidia = bool(vm and vm.group(1).lower() == "10de")
+                        continue
+                    if in_nvidia and not line.startswith("\t\t"):
+                        dm = PCI_DEV_LINE_RE.match(line)
+                        if dm:
+                            pci_names[dm.group(1).lower()] = dm.group(2).strip()
+        except OSError:
+            pci_names = {}
     lspci_names = None
-    laptop = is_laptop_chassis()
+    try:
+        laptop = int(lsys.read_text_or(lsys.env_path("LOCACHY_NVIDIA_DMI_CHASSIS", "/sys/class/dmi/id/chassis_type"))) in LAPTOP_CHASSIS_TYPES
+    except ValueError:
+        laptop = False
     gpus = lsys.detect_nvidia_pci(pci)
     for gpu in gpus:
         dev = normalize_pci_hex4(gpu["device"])
         name = pci_names.get(dev, "")
         if not name:
             if lspci_names is None:
-                lspci_names = lspci_nvidia_names()
+                lspci_names = {}
+                if os.environ.get("LOCACHY_NVIDIA_NO_LSPCI") != "1" and shutil.which("lspci"):
+                    try:
+                        res = subprocess.run(["lspci", "-nn", "-d", "10de:"], capture_output=True, text=True,
+                                             env=dict(os.environ, LC_ALL="C"), timeout=5)
+                        if res.returncode == 0:
+                            for line in (res.stdout or "").splitlines():
+                                m = LSPCI_DEV_RE.search(line)
+                                if not m:
+                                    continue
+                                body = line.split(": ", 1)[1] if ": " in line else line
+                                body = re.sub(r"^NVIDIA\s+Corporation\s+", "", body, flags=re.I)
+                                body = re.sub(r"\s*\[10de:[0-9a-fA-F]{4}\].*$", "", body).strip()
+                                if body:
+                                    lspci_names[m.group(1).lower()] = body
+                    except (OSError, subprocess.SubprocessError):
+                        pass
             name = lspci_names.get(dev, "")
         words = name.split()
         code = words[0] if words and CODENAME_RE.fullmatch(words[0]) else ""
@@ -340,6 +287,7 @@ def detect_nvidia_gpus():
 
 
 def summarize_gpu_recommendation(gpus, drivers, *, fetch=False, requested=None):
+    root = root_path()
     names = [g["name"] or g["device"] for g in gpus]
     errors, supported = [], []
     recommended, unknown = "", False
@@ -348,7 +296,7 @@ def summarize_gpu_recommendation(gpus, drivers, *, fetch=False, requested=None):
         if requested not in (None, "auto", branch):
             continue
         version = info["version"]
-        if read_rc("repo_multilib") == "0" and package_needs_multilib(info["utils"]):
+        if lsys.read_rc_layered("repo_multilib", root=root) == "0" and package_needs_multilib(info["utils"]):
             errors.append(f"{branch}: {info['utils']} requires Multilib; enable it in Software Sources")
             continue
         if version not in indexes:
@@ -399,23 +347,8 @@ def detect_installed_branch():
     return names[0].removeprefix("nvidia-").removesuffix("dkms").rstrip("-") or "proprietary"
 
 
-def configured_branch():
-    raw = read_rc("nvidia_driver").strip().lower()
-    return raw if raw in ("auto", "off") or BRANCH_ID.fullmatch(raw) else detect_installed_branch()
-
-
-def effective_branch(cfg=None, inst=None, rec=None):
-    cfg = configured_branch() if cfg is None else cfg
-    inst = detect_installed_branch() if inst is None else inst
-    if BRANCH_ID.fullmatch(cfg):
-        return cfg
-    if BRANCH_ID.fullmatch(inst):
-        return inst
-    return rec if cfg == "auto" and rec and BRANCH_ID.fullmatch(rec) else "off"
-
-
 def configured_gsp_policy():
-    raw = read_rc("nvidia_gsp").strip().lower()
+    raw = lsys.read_rc_layered("nvidia_gsp", root=root_path()).strip().lower()
     return "off" if raw in ("0", "off") else ("on" if raw in ("1", "on") else "auto")
 
 
@@ -424,7 +357,8 @@ def proprietary_gsp(branch):
     if branch.endswith("open") or not BRANCH_ID.fullmatch(branch):
         return False
     # gen-capable GPUs are identified by NVIDIA, not by the branch number.
-    info = installed_driver_packages().get(branch)
+    pkgs = {name: rec["version"] for name, rec in local_db_records(str(root_path() / "var/lib/pacman/local")).items()}
+    info = driver_packages(pkgs).get(branch)
     if not info:
         return False
     try:
@@ -462,7 +396,7 @@ def package_needs_multilib(pkg_name):
     )
 
 
-def status_dict():
+def cmd_status(args):
     root = root_path()
     gpus = detect_nvidia_gpus()
     try:
@@ -472,11 +406,18 @@ def status_dict():
     summary = summarize_gpu_recommendation(gpus, drivers)
     if repo_error and gpus:
         summary.update(recommended_branch="", recommend_reason=repo_error)
-    inst, cfg, gsp = detect_installed_branch(), configured_branch(), configured_gsp_policy()
-    active_branch = effective_branch(cfg=cfg, inst=inst, rec=summary["recommended_branch"])
-    pair = installed_driver_packages().get(inst, {})
+    local_recs = local_db_records(str(root / "var/lib/pacman/local"))
+    inst = detect_installed_branch()
+    raw_cfg = lsys.read_rc_layered("nvidia_driver", root=root).strip().lower()
+    cfg = raw_cfg if raw_cfg in ("auto", "off") or BRANCH_ID.fullmatch(raw_cfg) else inst
+    gsp = configured_gsp_policy()
+    rec = summary["recommended_branch"]
+    active_branch = (cfg if BRANCH_ID.fullmatch(cfg) else
+                     inst if BRANCH_ID.fullmatch(inst) else
+                     (rec if cfg == "auto" and rec and BRANCH_ID.fullmatch(rec) else "off"))
+    pair = driver_packages({n: r["version"] for n, r in local_recs.items()}).get(inst, {})
     dkms_pkg, utils_pkg = pair.get("kernel", ""), pair.get("utils", "")
-    boot_k = read_rc("boot_kernel") or "linux-cachyos-bore"
+    boot_k = lsys.read_rc_layered("boot_kernel", root=root) or "linux-cachyos-bore"
     mod_dir = lsys.env_path("LOCACHY_NVIDIA_SYS_MODULE", "/sys/module/nvidia")
     loaded_mod, loaded_ver = ("nvidia", lsys.read_text_or(mod_dir / "version")) if mod_dir.is_dir() else ("", "")
     if not loaded_mod:
@@ -484,16 +425,16 @@ def status_dict():
     advisories = ([summary["conflict"]] if summary["conflict"] else [])
     if active_branch == "off" or active_branch.endswith("open"):
         advisories.extend(summary["notes"])
-    return {
+    data = {
         "configured_branch": cfg, "installed_branch": inst,
-        "recommended_branch": summary["recommended_branch"], "supported_branches": summary["supported_branches"],
+        "recommended_branch": rec, "supported_branches": summary["supported_branches"],
         "recommend_reason": summary["recommend_reason"], "gpu_family": summary["gpu_family"],
         "gpu_name": summary["gpu_name"], "mobile_note": summary["mobile_note"],
         "gpu_conflict": summary["conflict"], "gpu_notes": summary["notes"],
-        "dkms_package": dkms_pkg, "dkms_version": installed_ver(dkms_pkg) if dkms_pkg else "",
-        "utils_package": utils_pkg, "utils_version": installed_ver(utils_pkg) if utils_pkg else "",
-        "boot_kernel": boot_k, "kernel_headers_installed": bool(installed_ver(f"{boot_k}-headers")),
-        "dkms_installed": bool(installed_ver("dkms")), "gsp_policy": gsp,
+        "dkms_package": dkms_pkg, "dkms_version": lsys.installed_pkg_version(dkms_pkg, root=root) if dkms_pkg else "",
+        "utils_package": utils_pkg, "utils_version": lsys.installed_pkg_version(utils_pkg, root=root) if utils_pkg else "",
+        "boot_kernel": boot_k, "kernel_headers_installed": bool(lsys.installed_pkg_version(f"{boot_k}-headers", root=root)),
+        "dkms_installed": bool(lsys.installed_pkg_version("dkms", root=root)), "gsp_policy": gsp,
         "gsp_disabled_configured": "options nvidia NVreg_EnableGpuFirmware=0" in
             lsys.read_text_or(root / "etc/modprobe.d" / MODPROBE_NAME).splitlines(), "advisories": advisories,
         "modprobe_configured": (root / "etc/modprobe.d" / MODPROBE_NAME).is_file(),
@@ -501,14 +442,6 @@ def status_dict():
         "nvidia_gpus": gpus, "branches": ["auto", *drivers, "off"],
         "support_errors": summary["support_errors"] + ([repo_error] if repo_error else []),
     }
-
-
-def _sanitize_tsv(val):
-    return str(val or "").replace("\t", " ").replace("\n", " ").replace("\r", " ")
-
-
-def cmd_status(args):
-    data = status_dict()
     if args.json:
         lsys.print_json(data)
         return 0
@@ -525,7 +458,7 @@ def cmd_status(args):
             ("gpu_name", data["gpu_name"]), ("recommend_reason", data["recommend_reason"]),
         )
         for k, v in rows:
-            print(f"{k}\t{_sanitize_tsv(v)}")
+            print(f"{k}\t{lsys.clean_tsv(v)}")
         return 0
     print(f"configured_branch: {data['configured_branch']}")
     print(f"installed_branch: {data['installed_branch']}" + (f" ({data['dkms_package']} {data['dkms_version']})" if data["dkms_version"] else ""))
@@ -546,7 +479,7 @@ def cmd_status(args):
 
 def _sync_powerd_and_boot():
     power = lsys.env_str("LOCACHY_NVIDIA_POWER", "/usr/local/bin/locachy-gpu-power")
-    if power and os.path.exists(power) and read_rc("nvidia_powerd").strip() == "1":
+    if power and os.path.exists(power) and lsys.read_rc_layered("nvidia_powerd", root=root_path()).strip() == "1":
         lsys.run_domain_cmd([power, "nvidia-powerd", "on"], check=True)
     lsys.run_domain_cmd([lsys.env_str("LOCACHY_NVIDIA_BOOT", "/usr/local/bin/locachy-boot")])
 
@@ -575,7 +508,7 @@ def cmd_set(args):
             if set(managed) & local_db_records(str(root / "var/lib/pacman/local")).keys():
                 raise RuntimeError("NVIDIA packages are still required by installed software; driver settings were not changed")
         write_dropin("off")
-        write_rc("nvidia_driver", "off")
+        lsys.write_rc_key("nvidia_driver", "off", root=root)
         _sync_powerd_and_boot()
         print("locachy-nvidia: NVIDIA driver removed and boot image rebuilt", flush=True)
         return 0
@@ -598,7 +531,7 @@ def cmd_set(args):
     info = drivers[install_branch]
     target_pkgs = [info["kernel"], info["utils"]]
     opposite_pkgs = [p for p in managed if p not in target_pkgs]
-    if args.force and read_rc("repo_multilib") == "0" and package_needs_multilib(info["utils"]):
+    if args.force and lsys.read_rc_layered("repo_multilib", root=root) == "0" and package_needs_multilib(info["utils"]):
         raise RuntimeError(f"{info['utils']} requires Multilib; enable it in Software Sources first")
 
     # Resolve and install from the published host view, not the un-applied
@@ -607,7 +540,7 @@ def cmd_set(args):
         mismatch = published_mismatch("/var/lib/pacman/sync", "/etc/pacman.conf")
         if mismatch:
             raise RuntimeError(f"{mismatch}; apply the software updates before retrying")
-    header = (read_rc("boot_kernel") or "linux-cachyos-bore") + "-headers"
+    header = (lsys.read_rc_layered("boot_kernel", root=root) or "linux-cachyos-bore") + "-headers"
     packages = [*target_pkgs, "dkms", header]
     # ALPM_QUESTION_CONFLICT_PKG (4): replace conflicts; IMPORT_KEY (64): refuse.
     options = ["--needed", "--noconfirm", "--ask", "68", "--assume-installed", "initramfs"]
@@ -638,9 +571,9 @@ def cmd_set(args):
     if has_pkg:
         lsys.run_domain_cmd([pkg, "sync"])
 
-    write_rc("nvidia_driver", rc_branch)
+    lsys.write_rc_key("nvidia_driver", rc_branch, root=root)
     if not locachy_config.read_rc(root / "etc/locachy/rc.conf", machine_dir=None).get("nvidia_gsp"):
-        write_rc("nvidia_gsp", "auto")
+        lsys.write_rc_key("nvidia_gsp", "auto", root=root)
     write_dropin(install_branch)
     _sync_powerd_and_boot()
     if rc_branch == "auto":
@@ -657,7 +590,7 @@ def cmd_gsp(args):
     branch = detect_installed_branch()
     if args.mode != "auto" and not proprietary_gsp(branch):
         raise RuntimeError(f"GSP cannot be adjusted on the installed branch ({branch}); keep Auto")
-    write_rc("nvidia_gsp", args.mode)
+    lsys.write_rc_key("nvidia_gsp", args.mode, root=root_path())
     if BRANCH_ID.fullmatch(branch):
         write_dropin(branch, gsp_policy=args.mode)
     lsys.run_domain_cmd([lsys.env_str("LOCACHY_NVIDIA_BOOT", "/usr/local/bin/locachy-boot")])

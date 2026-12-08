@@ -135,6 +135,9 @@ LANGUAGE_DEFAULTS = {"en": "en-US", "es": "es-ES", "fr": "fr-FR", "nb": "nb-NO",
                      "pt": "pt-PT", "zh": "zh-CN"}
 REGION_ALIASES = {"zh-HK": "zh-TW", "zh-MO": "zh-TW"}
 ISO_NAME = re.compile(rf"windows-{re.escape(WIN_VERSION)}-[a-z]{{2}}-[A-Z]{{2}}\.iso")
+# The host's Internet is in locachy-net (a system job runs where there is only
+# lo): cmd runs there when it exists and this process is not in it.
+in_net = locachy_sys.in_net
 
 
 class Failure(Exception):
@@ -157,8 +160,7 @@ def say(text):
 def language_tag(text):
     """The LANGUAGES tag for a language tag or locale (en-US, zh_CN.UTF-8,
     sr_RS@latin), or None when Microsoft has no ISO in that language."""
-    base = text.strip().split(".", 1)[0].split("@", 1)[0].replace("_", "-")
-    parts = [p for p in base.split("-") if p]
+    parts = [p for p in text.strip().split(".", 1)[0].split("@", 1)[0].replace("_", "-").split("-") if p]
     if not parts or not all(re.fullmatch(r"[A-Za-z0-9]{1,8}", p) for p in parts):
         return None
     lang = parts[0].lower()
@@ -166,16 +168,8 @@ def language_tag(text):
     tag = f"{lang}-{region}"
     if tag in LANGUAGES:
         return tag
-    if tag in REGION_ALIASES:
-        return REGION_ALIASES[tag]
-    if lang in LANGUAGE_DEFAULTS:
-        return LANGUAGE_DEFAULTS[lang]
-    return next((t for t in sorted(LANGUAGES) if t.split("-")[0] == lang), None)
-
-
-def rc_value(key):
-    """KEY of rc.conf over the machine profile (locachy_config.read_rc, as rc.c reads it); "" when none."""
-    return str(locachy_config.read_rc(RC_CONF, machine_dir=locachy_config.MACHINES_DIR).get(key, ""))
+    return REGION_ALIASES.get(tag) or LANGUAGE_DEFAULTS.get(lang) or next(
+        (t for t in sorted(LANGUAGES) if t.split("-")[0] == lang), None)
 
 
 def choose_language(explicit):
@@ -185,33 +179,12 @@ def choose_language(explicit):
             raise Failure(f"--lang {explicit}: Microsoft has no Windows ISO in that language; "
                           f"one of: {' '.join(sorted(LANGUAGES))}", 2)
         return tag
-    configured = rc_value("language")
+    configured = str(locachy_config.read_rc(RC_CONF, machine_dir=locachy_config.MACHINES_DIR).get("language", ""))
     if configured:
-        tag = language_tag(configured)
-        if tag:
+        if tag := language_tag(configured):
             return tag
         say(f"rc.conf's language {configured} has no Windows ISO from Microsoft: en-US")
     return "en-US"
-
-
-def iso_file(tag):
-    return ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
-
-
-def record_of(iso):
-    return iso.with_name(iso.name + ".json")
-
-
-def _sha256_path(iso):
-    """Hash a regular file at iso without following symlinks."""
-    fd = os.open(iso, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        return sha256_fd(fd)
-    finally:
-        os.close(fd)
 
 
 def verified(iso, *, rehash=False):
@@ -221,7 +194,7 @@ def verified(iso, *, rehash=False):
     field is absent or changed; never accepts a modified same-size file."""
     try:
         info = os.lstat(iso)
-        record = json.loads(record_of(iso).read_text(encoding="utf-8"))
+        record = json.loads(iso.with_name(iso.name + ".json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not stat.S_ISREG(info.st_mode) or not isinstance(record, dict):
@@ -229,16 +202,17 @@ def verified(iso, *, rehash=False):
     expected = str(record.get("sha256", ""))
     if record.get("size") != info.st_size or not re.fullmatch(r"[0-9a-f]{64}", expected):
         return None
-    needs_hash = bool(rehash)
-    if not needs_hash:
-        if (type(record.get("mtime_ns")) is not int or record.get("mtime_ns") != info.st_mtime_ns
-                or type(record.get("ino")) is not int or record.get("ino") != info.st_ino):
-            needs_hash = True
-        elif "dev" in record and (type(record.get("dev")) is not int or record.get("dev") != info.st_dev):
-            needs_hash = True
+    needs_hash = (bool(rehash)
+                  or type(record.get("mtime_ns")) is not int or record.get("mtime_ns") != info.st_mtime_ns
+                  or type(record.get("ino")) is not int or record.get("ino") != info.st_ino
+                  or ("dev" in record and (type(record.get("dev")) is not int or record.get("dev") != info.st_dev)))
     if needs_hash:
         try:
-            digest = _sha256_path(iso)
+            fd = os.open(iso, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                digest = sha256_fd(fd) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+            finally:
+                os.close(fd)
         except OSError:
             return None
         if digest != expected:
@@ -246,47 +220,22 @@ def verified(iso, *, rehash=False):
     return record
 
 
-def discover_virtio_win_iso():
-    """Find virtio-win.iso: explicit LOCACHY_VIRTIO_WIN_ISO override first,
-    then pacman -Qlq virtio-win (looking for *.iso), falling back to VIRTIO_WIN_ISO."""
-    if os.environ.get("LOCACHY_VIRTIO_WIN_ISO") or VIRTIO_WIN_ISO != DEFAULT_VIRTIO_WIN_ISO:
-        return VIRTIO_WIN_ISO
+def _readable_reg(path):
     try:
-        res = subprocess.run(
-            ["pacman", "-Qlq", "virtio-win"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                p = line.strip()
-                if not p or p.endswith("/") or not p.lower().endswith(".iso"):
-                    continue
-                try:
-                    if stat.S_ISREG(os.stat(p).st_mode) and os.access(p, os.R_OK):
-                        return Path(p)
-                except OSError:
-                    continue
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return VIRTIO_WIN_ISO
+        return stat.S_ISREG(os.stat(path).st_mode) and os.access(path, os.R_OK)
+    except OSError:
+        return False
 
 
 def cmd_languages(args):
-    items = [
-        {"tag": tag, "label": name, "published_row": f"{row} 64-bit"}
-        for tag, (name, row) in sorted(LANGUAGES.items())
-    ]
+    items = [{"tag": tag, "label": name, "published_row": f"{row} 64-bit"}
+             for tag, (name, row) in sorted(LANGUAGES.items())]
     if args.json:
         locachy_sys.print_json(items)
-    elif args.tsv:
-        for it in items:
-            print(f"{it['tag']}\t{it['label']}")
     else:
+        fmt = "{tag}\t{label}" if args.tsv else "{tag:8s}  {label}"
         for it in items:
-            print(f"{it['tag']:8s}  {it['label']}")
+            print(fmt.format(**it))
     return 0
 
 
@@ -294,17 +243,23 @@ def cmd_path(args):
     if args.kind == "virtio-win":
         if args.lang:
             raise Failure("path virtio-win takes no --lang", 2)
-        iso = discover_virtio_win_iso()
-        try:
-            ok = stat.S_ISREG(os.stat(iso).st_mode) and os.access(iso, os.R_OK)
-        except OSError:
-            ok = False
-        if not ok:
+        iso = VIRTIO_WIN_ISO
+        if not os.environ.get("LOCACHY_VIRTIO_WIN_ISO") and VIRTIO_WIN_ISO == DEFAULT_VIRTIO_WIN_ISO:
+            try:
+                res = subprocess.run(["pacman", "-Qlq", "virtio-win"], stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=15)
+                if res.returncode == 0:
+                    iso = next((Path(p) for line in res.stdout.splitlines()
+                                if (p := line.strip()) and not p.endswith("/") and p.lower().endswith(".iso")
+                                and _readable_reg(p)), iso)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not _readable_reg(iso):
             return UNAVAILABLE
         print(os.path.realpath(iso))
         return 0
     if args.lang:
-        iso = iso_file(choose_language(args.lang))
+        iso = ISO_DIR / f"windows-{WIN_VERSION}-{choose_language(args.lang)}.iso"
     else:
         # The last ISO fetch verified (windows.iso names it).
         try:
@@ -321,11 +276,6 @@ def cmd_path(args):
 
 
 # --- fetch ---
-
-# The host's Internet is in locachy-net (a system job runs where there is only
-# lo): cmd runs there when it exists and this process is not in it.
-in_net = locachy_sys.in_net
-
 
 def real_root():
     """root of the initial user namespace (not a test's --map-root-user one)."""
@@ -365,62 +315,28 @@ def fetch_text(url, what, max_bytes, referer=None, cookie_jar=None, max_redirs=3
     return p.stdout[:max_bytes].decode("utf-8", errors="replace")
 
 
-def published_sha256(page, row):
-    """The SHA-256 Microsoft's page lists for row ("English" -> "English 64-bit")."""
-    pattern = re.compile(r"<td[^>]*>\s*" + re.escape(row) + r"\s+64-bit\s*</td>\s*<td[^>]*>\s*([0-9A-Fa-f]{64})\s*</td>",
-                         re.IGNORECASE)
-    found = {m.lower() for m in pattern.findall(page)}
-    if len(found) == 1:
-        return found.pop()
-    return None
-
-
-def api_errors(answer):
-    """Collect error entries from Microsoft's API JSON (top-level or ValidationContainer)."""
-    entries = []
-    for container in (answer, answer.get("ValidationContainer")):
-        if isinstance(container, dict) and (raw := container.get("Errors")):
-            entries.extend(raw if isinstance(raw, list) else [raw])
-    return entries
-
-
-def is_sentinel_error(entry):
-    """True when a parsed JSON Errors entry names Sentinel in Key, Value or Type."""
-    if isinstance(entry, dict):
-        return any("sentinel" in str(entry.get(k, "")).lower() for k in ("Key", "Value", "Type")
-                   if entry.get(k) is not None)
-    return isinstance(entry, str) and "sentinel" in entry.lower()
-
-
-def format_errors(errors):
-    parts = []
-    for e in errors:
-        if isinstance(e, dict):
-            msg = e.get("Value")
-            if not msg:
-                msg = e.get("Key") or e
-            parts.append(str(msg))
-        else:
-            parts.append(str(e))
-    return "; ".join(parts)
-
-
-def refusal_failure(said):
-    return MicrosoftFailure(f"Microsoft refused the automated download (it does over Tor, VPNs and some "
-                            f"networks; its answer: {said[:200]})")
-
-
 def parse_api_answer(text, invalid, source):
+    refusal = lambda s: MicrosoftFailure(f"Microsoft refused the automated download (it does over Tor, VPNs and some "
+                                         f"networks; its answer: {s[:200]})")
     try:
         answer = json.loads(text)
     except ValueError:
-        raise (refusal_failure(text.strip()) if "sentinel" in text.lower() else MicrosoftFailure(invalid)) from None
+        raise (refusal(text.strip()) if "sentinel" in text.lower() else MicrosoftFailure(invalid)) from None
     if not isinstance(answer, dict):
         raise MicrosoftFailure(invalid)
-    if errors := api_errors(answer):
-        said = format_errors(errors) or text.strip()
-        if any(is_sentinel_error(e) for e in errors):
-            raise refusal_failure(said)
+    errors = []
+    for container in (answer, answer.get("ValidationContainer")):
+        if isinstance(container, dict) and (raw := container.get("Errors")):
+            errors.extend(raw if isinstance(raw, list) else [raw])
+    if errors:
+        said = "; ".join(str((e.get("Value") or e.get("Key") or e) if isinstance(e, dict) else e)
+                         for e in errors) or text.strip()
+        is_sentinel = any(
+            any("sentinel" in str(e.get(k, "")).lower() for k in ("Key", "Value", "Type") if e.get(k) is not None)
+            if isinstance(e, dict) else (isinstance(e, str) and "sentinel" in e.lower())
+            for e in errors)
+        if is_sentinel:
+            raise refusal(said)
         raise MicrosoftFailure(f"{source} returned an error ({said[:200]})")
     return answer
 
@@ -445,8 +361,7 @@ def download_link(page, page_url, name, cookie_jar):
                "Microsoft's session permit", 100 << 10, cookie_jar=cookie_jar, max_redirs=0)
     mdt = fetch_text(f"{OVDF_BASE}/mdt.js?instanceId={INSTANCE_ID}&PageId=si&session_id={session}",
                      "Microsoft's session check", 100 << 10, cookie_jar=cookie_jar, max_redirs=0)
-    mw = re.search(r"[?&]w=([A-Fa-f0-9]+)", mdt)
-    mr = re.search(r'rticks="\+?(\d+)', mdt)
+    mw, mr = re.search(r"[?&]w=([A-Fa-f0-9]+)", mdt), re.search(r'rticks="\+?(\d+)', mdt)
     if not mw or not mr:
         raise MicrosoftFailure("Microsoft's session check gave no usable tokens (has its download flow changed?)")
     time.sleep(0.2)
@@ -457,9 +372,8 @@ def download_link(page, page_url, name, cookie_jar):
     text = fetch_text(f"{api}getskuinformationbyproductedition?profile={PROFILE}&productEditionId={edition}"
                       f"&SKU=undefined&friendlyFileName=undefined&Locale=en-US&sessionID={session}",
                       "Microsoft's language list", API_MAX, cookie_jar=cookie_jar)
-    answer = parse_api_answer(text, f"Microsoft's language list is not a usable answer ({text.strip()[:200]})",
-                              "Microsoft's language list")
-    skus = answer.get("Skus")
+    skus = parse_api_answer(text, f"Microsoft's language list is not a usable answer ({text.strip()[:200]})",
+                            "Microsoft's language list").get("Skus")
     if not isinstance(skus, list):
         raise MicrosoftFailure("Microsoft's language list is not a usable answer (missing or invalid Skus)")
     ids = sorted({str(s.get("Id", "")) for s in skus if isinstance(s, dict)
@@ -470,8 +384,8 @@ def download_link(page, page_url, name, cookie_jar):
     text = fetch_text(f"{api}GetProductDownloadLinksBySku?profile={PROFILE}&productEditionId=undefined"
                       f"&SKU={ids[0]}&friendlyFileName=undefined&Locale=en-US&sessionID={session}",
                       "Microsoft's download link", API_MAX, referer=page_url, cookie_jar=cookie_jar)
-    answer = parse_api_answer(text, "Microsoft's download service gave no usable answer", "Microsoft's download service")
-    raw_opts = answer.get("ProductDownloadOptions")
+    raw_opts = parse_api_answer(text, "Microsoft's download service gave no usable answer",
+                                "Microsoft's download service").get("ProductDownloadOptions")
     options = [o for o in raw_opts if isinstance(o, dict)] if isinstance(raw_opts, list) else []
     by_type = [o for o in options if type(o.get("DownloadType")) is int and o.get("DownloadType") == 1]
     if by_type:
@@ -492,11 +406,13 @@ def download_link(page, page_url, name, cookie_jar):
 def download_page(page_url, row, jar):
     """Read Microsoft's published SHA-256 before resolving any download link."""
     page = fetch_text(page_url, "Microsoft's download page", PAGE_MAX, cookie_jar=jar)
-    expected = published_sha256(page, row)
-    if not expected:
+    found = {m.lower() for m in re.findall(
+        r"<td[^>]*>\s*" + re.escape(row) + r"\s+64-bit\s*</td>\s*<td[^>]*>\s*([0-9A-Fa-f]{64})\s*</td>",
+        page, re.IGNORECASE)}
+    if len(found) != 1:
         raise MicrosoftFailure(f"Microsoft's download page lists no single SHA-256 for \"{row} 64-bit\" "
                                f"({page_url}), so a download could not be verified")
-    return page, expected
+    return page, found.pop()
 
 
 def iso_basename(link):
@@ -504,29 +420,6 @@ def iso_basename(link):
     if len(link) > 4096 or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}\.iso", base):
         raise MicrosoftFailure("Microsoft's link does not name an ISO")
     return base
-
-
-def probe_range(link):
-    """Send one GET with Range: bytes=0-0 to an already validated ISO URL."""
-    cmd = locachy_network.https_argv(
-        link, connect_timeout=20, max_time=60, max_bytes=1,
-        transfer=("--globoff", "--range", "0-0", "--user-agent", USER_AGENT,
-                  "--output", "/dev/null", "--write-out", "%{http_code}\n%{size_download}\n%header{content-range}\n"),
-    )
-    try:
-        p = subprocess.run(as_nobody(cmd), stdin=subprocess.DEVNULL, capture_output=True,
-                           cwd="/", timeout=75, text=True, errors="replace")
-    except subprocess.TimeoutExpired:
-        raise MicrosoftFailure("Microsoft's download server did not answer within a minute") from None
-    fields = p.stdout.splitlines()
-    code = fields[0] if fields and re.fullmatch(r"[0-9]{3}", fields[0]) else "-"
-    if (p.returncode == 0 and code == "206" and len(fields) == 3 and fields[1] == "1"
-            and re.fullmatch(r"bytes 0-0/[1-9][0-9]*", fields[2], re.IGNORECASE)):
-        return code
-    # HTTP 200 ignored Range. A bare 206 without the correct Content-Range and size
-    # is not proof either. Never include curl's URL or response headers in the error.
-    raise MicrosoftFailure(f"Microsoft's download server: Range: bytes=0-0 returned HTTP {code} "
-                           f"without a valid one-byte partial response (curl status {p.returncode})")
 
 
 def cmd_check(args):
@@ -543,9 +436,26 @@ def cmd_check(args):
         page, expected = download_page(page_url, row, jar)
         link = download_link(page, page_url, name, jar)
     base = iso_basename(link)
-    range_code = probe_range(link)
+    cmd = locachy_network.https_argv(
+        link, connect_timeout=20, max_time=60, max_bytes=1,
+        transfer=("--globoff", "--range", "0-0", "--user-agent", USER_AGENT,
+                  "--output", "/dev/null", "--write-out", "%{http_code}\n%{size_download}\n%header{content-range}\n"),
+    )
+    try:
+        p = subprocess.run(as_nobody(cmd), stdin=subprocess.DEVNULL, capture_output=True,
+                           cwd="/", timeout=75, text=True, errors="replace")
+    except subprocess.TimeoutExpired:
+        raise MicrosoftFailure("Microsoft's download server did not answer within a minute") from None
+    fields = p.stdout.splitlines()
+    code = fields[0] if fields and re.fullmatch(r"[0-9]{3}", fields[0]) else "-"
+    # HTTP 200 ignored Range. A bare 206 without the correct Content-Range and size
+    # is not proof either. Never include curl's URL or response headers in the error.
+    if not (p.returncode == 0 and code == "206" and len(fields) == 3 and fields[1] == "1"
+            and re.fullmatch(r"bytes 0-0/[1-9][0-9]*", fields[2], re.IGNORECASE)):
+        raise MicrosoftFailure(f"Microsoft's download server: Range: bytes=0-0 returned HTTP {code} "
+                               f"without a valid one-byte partial response (curl status {p.returncode})")
     if getattr(args, "verify", False):
-        local = iso_file(tag)
+        local = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
         if not local.exists():
             raise Failure(f"no ISO for {tag} at {local} to verify", UNAVAILABLE)
         rec = verified(local, rehash=True)
@@ -554,15 +464,8 @@ def cmd_check(args):
         if rec["sha256"] != expected:
             raise Failure(f"local ISO {local} was verified against {rec['sha256']}, but Microsoft now publishes "
                           f"{expected}", MISMATCH)
-    print(f"ok: windows-{WIN_VERSION} {tag} {base} sha256={expected} range={range_code}", flush=True)
+    print(f"ok: windows-{WIN_VERSION} {tag} {base} sha256={expected} range={code}", flush=True)
     return 0
-
-
-def give_a_path(why):
-    page = MS_BASE + PAGE_PATH
-    return Failure(f"{why}. Nothing is tried again and no other source is used: download the Windows "
-                   f"{WIN_VERSION} ISO in a browser from {page} and give its path instead: vm_iso=\"/path/to.iso\" "
-                   f"for a VM app, or locachy-winmaint vm --iso /path/to.iso.", REFUSED)
 
 
 def open_partial_ro(path):
@@ -589,10 +492,7 @@ def open_partial_ro(path):
 def sha256_fd(fd):
     os.lseek(fd, 0, os.SEEK_SET)
     h = hashlib.sha256()
-    while True:
-        chunk = os.read(fd, 4 << 20)
-        if not chunk:
-            break
+    while chunk := os.read(fd, 4 << 20):
         h.update(chunk)
     return h.hexdigest()
 
@@ -650,30 +550,6 @@ def link_verified_fd(fd, part, final):
                 pass
 
 
-def ensure_dirs():
-    """Prepare ISO_DIR, .partial (root 0711 when real root so nobody can traverse
-    into dl/ without listing .partial), and .partial/dl (nobody 0700, holding
-    only <name>.part). Returns (partial, dl, lock_fd)."""
-    ISO_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-    os.chmod(ISO_DIR, 0o755)
-    partial = ISO_DIR / ".partial"
-    partial.mkdir(mode=0o711, exist_ok=True)
-    if os.path.islink(partial) or not partial.is_dir():
-        raise Failure(f"{partial} is not a directory")
-    os.chmod(partial, 0o711)
-    if real_root():
-        os.chown(partial, 0, 0)
-    dl = partial / "dl"
-    dl.mkdir(mode=0o700, exist_ok=True)
-    if os.path.islink(dl) or not dl.is_dir():
-        raise Failure(f"{dl} is not a directory")
-    if real_root():
-        os.chown(dl, NOBODY, NOBODY)
-    os.chmod(dl, 0o700)
-    lock = os.open(partial / ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    return partial, dl, lock
-
-
 def curl_download(link, part):
     """One curl run (as nobody when real host root, inside locachy-net) that
     continues part where it ends. (status, HTTP code)."""
@@ -689,8 +565,7 @@ def curl_download(link, part):
             out, err = proc.communicate(timeout=PROGRESS_SECONDS)
             break
         except subprocess.TimeoutExpired:
-            sz = partial_size(part)
-            if sz is not None:
+            if (sz := partial_size(part)) is not None:
                 say(f"{sz >> 20} MiB downloaded")
     if err.strip():
         print(err.strip(), file=sys.stderr, flush=True)
@@ -735,60 +610,38 @@ def download(link, part):
                            f"kept and a later fetch continues from there")
 
 
-def fetch_inline(tag):
-    try:
-        partial, dl, lock = ensure_dirs()
-    except OSError as e:
-        raise Failure(f"cannot use {ISO_DIR}: {e}") from None
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        raise Failure("another fetch is running") from None
-    try:
-        return fetch_chain(tag, partial, dl)
-    except MicrosoftFailure as e:
-        raise give_a_path(str(e)) from None
-    finally:
-        os.close(lock)
-
-
-def cleanup_stale_cookie_jars(dl):
-    """Remove leftover .session.*.cookies regular files in dl/ from an earlier
-    interrupted fetch. Bounded to dl/ only; uses lstat and never follows links."""
-    euid = os.geteuid()
-    is_root = real_root()
-    allowed_uids = {euid, NOBODY} if is_root else {euid}
-    try:
-        dfd = os.open(dl, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return
-    try:
-        try:
-            names = os.listdir(dfd)
-        except OSError:
-            return
-        for name in names:
-            if not fnmatch.fnmatchcase(name, ".session.*.cookies"):
-                continue
-            try:
-                st = os.lstat(name, dir_fd=dfd)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            if st.st_uid not in allowed_uids:
-                continue
-            try:
-                os.unlink(name, dir_fd=dfd)
-            except OSError:
-                pass
-    finally:
-        os.close(dfd)
+def update_current(iso):
+    """windows.iso names the ISO path windows prints."""
+    tmp = ISO_DIR / ".windows.iso.new"
+    tmp.unlink(missing_ok=True)
+    os.symlink(iso.name, tmp)
+    os.replace(tmp, ISO_DIR / "windows.iso")
+    locachy_sys.sync_directory(ISO_DIR)
 
 
 def fetch_chain(tag, partial, dl):
     """The one chain of requests of a fetch: page, download service, ISO."""
-    cleanup_stale_cookie_jars(dl)
+    # Remove leftover .session.*.cookies regular files in dl/ from an earlier interrupted fetch.
+    allowed_uids = {os.geteuid(), NOBODY} if real_root() else {os.geteuid()}
+    try:
+        dfd = os.open(dl, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        dfd = -1
+    if dfd >= 0:
+        try:
+            for stale in os.listdir(dfd):
+                if not fnmatch.fnmatchcase(stale, ".session.*.cookies"):
+                    continue
+                try:
+                    st = os.lstat(stale, dir_fd=dfd)
+                    if stat.S_ISREG(st.st_mode) and st.st_uid in allowed_uids:
+                        os.unlink(stale, dir_fd=dfd)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
     name, row = LANGUAGES[tag]
     page_url = MS_BASE + PAGE_PATH
     # Per-fetch cookie jar in .partial/dl/ (writable by nobody when real root);
@@ -797,14 +650,13 @@ def fetch_chain(tag, partial, dl):
     try:
         page, expected = download_page(page_url, row, jar)
         say(f"Microsoft publishes SHA-256 {expected} for \"{row} 64-bit\" ({page_url})")
-        final = iso_file(tag)
+        final = ISO_DIR / f"windows-{WIN_VERSION}-{tag}.iso"
         record = verified(final)
         if record and record["sha256"] == expected:
             say(f"{final} is that ISO already")
             update_current(final)
             print(final, flush=True)
             return 0
-
         link = download_link(page, page_url, name, jar)
     finally:
         unlink_in_dir(jar)
@@ -843,7 +695,7 @@ def fetch_chain(tag, partial, dl):
         final_st = os.fstat(fd)
     finally:
         os.close(fd)
-    locachy_config.write_json_record(record_of(final), {
+    locachy_config.write_json_record(final.with_name(final.name + ".json"), {
         "sha256": expected, "size": final_st.st_size,
         "mtime_ns": final_st.st_mtime_ns, "ino": final_st.st_ino, "dev": final_st.st_dev,
         "version": WIN_VERSION, "language": tag,
@@ -856,24 +708,13 @@ def fetch_chain(tag, partial, dl):
     return 0
 
 
-def update_current(iso):
-    """windows.iso names the ISO path windows prints."""
-    link = ISO_DIR / "windows.iso"
-    tmp = ISO_DIR / ".windows.iso.new"
-    tmp.unlink(missing_ok=True)
-    os.symlink(iso.name, tmp)
-    os.replace(tmp, link)
-    locachy_sys.sync_directory(ISO_DIR)
-
-
 def cmd_fetch(args):
     if args.kind == "virtio-win":
         raise Failure("virtio-win comes from the virtio-win package (the winmaint module), not from fetch", 2)
     tag = choose_language(args.lang)
     try:
         import locachy_jobs as jobs  # the job service client (link/locachy_jobs.py)
-        mode = jobs.execution_mode()
-        if mode == "queue":
+        if jobs.execution_mode() == "queue":
             # Online: the fixed system job, with the language decided here.
             return jobs.submit("winiso-fetch", ["--lang", tag], wait=True)
     except RuntimeError as e:
@@ -885,7 +726,36 @@ def cmd_fetch(args):
     except OSError as e:
         raise Failure(f"fetch: {e}; not run outside the job queue (run it as root)") from None
     say(f"Windows {WIN_VERSION}, {tag} ({LANGUAGES[tag][0]})")
-    return fetch_inline(tag)
+    # Prepare ISO_DIR, .partial (root 0711 when real root so nobody can traverse
+    # into dl/ without listing .partial), and .partial/dl (nobody 0700).
+    try:
+        ISO_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(ISO_DIR, 0o755)
+        partial, dl = ISO_DIR / ".partial", ISO_DIR / ".partial/dl"
+        for d, mode, owner in ((partial, 0o711, 0), (dl, 0o700, NOBODY)):
+            d.mkdir(mode=mode, exist_ok=True)
+            if os.path.islink(d) or not d.is_dir():
+                raise Failure(f"{d} is not a directory")
+            if real_root():
+                os.chown(d, owner, owner)
+            os.chmod(d, mode)
+        lock = os.open(partial / ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        raise Failure(f"cannot use {ISO_DIR}: {e}") from None
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Failure("another fetch is running") from None
+        try:
+            return fetch_chain(tag, partial, dl)
+        except MicrosoftFailure as e:
+            raise Failure(f"{e}. Nothing is tried again and no other source is used: download the Windows "
+                          f"{WIN_VERSION} ISO in a browser from {MS_BASE + PAGE_PATH} and give its path instead: "
+                          f"vm_iso=\"/path/to.iso\" for a VM app, or locachy-winmaint vm --iso /path/to.iso.",
+                          REFUSED) from None
+    finally:
+        os.close(lock)
 
 
 def main(argv=None):

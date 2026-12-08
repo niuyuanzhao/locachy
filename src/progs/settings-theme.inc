@@ -14,7 +14,11 @@ static const struct {
 };
 #define CUSTOM_ACCENT ((int)(sizeof accent_presets / sizeof *accent_presets) + 1)
 #define THEME_LABEL_CELLS 32
-static int theme_row(int idx) { return idx == row_group_base(RG_SCHEME) || idx == row_group_base(RG_ACCENT); }
+static const char *accent_label_rgb(int ch, const struct theme_config *cfg, uint32_t def_rgb, uint32_t *rgb)
+{
+    if (rgb) *rgb = ch == 0 ? def_rgb : ch == CUSTOM_ACCENT ? cfg->accent : accent_presets[ch - 1].rgb;
+    return ch == 0 ? _("Scheme default") : ch == CUSTOM_ACCENT ? _("Custom") : _(accent_presets[ch - 1].name);
+}
 
 static int accent_choice(const struct theme_config *config)
 {
@@ -22,24 +26,6 @@ static int accent_choice(const struct theme_config *config)
     for (int i = 1; i < CUSTOM_ACCENT; i++)
         if (accent_presets[i - 1].rgb == config->accent) return i;
     return CUSTOM_ACCENT;
-}
-
-static const char *accent_label_rgb(int ch, const struct theme_config *cfg, uint32_t def_rgb, uint32_t *rgb)
-{
-    if (rgb) *rgb = ch == 0 ? def_rgb : ch == CUSTOM_ACCENT ? cfg->accent : accent_presets[ch - 1].rgb;
-    return ch == 0 ? _("Scheme default") : ch == CUSTOM_ACCENT ? _("Custom") : _(accent_presets[ch - 1].name);
-}
-
-static void theme_row_text(int idx, char *line, size_t size)
-{
-    const struct theme_config fallback = { .scheme = THEME_DARK, .accent = ACCENT };
-    const struct theme_config *cfg = theme_get ? &theme_get()->config : &fallback;
-    char label[96];
-    int scheme = idx == row_group_base(RG_SCHEME);
-    const char *pad = ui_pad(label, sizeof label, scheme ? _("Color scheme") : _("Accent color"), THEME_LABEL_CELLS);
-    if (scheme) snprintf(line, size, "%s     %s", pad, _(scheme_names[cfg->scheme]));
-    else snprintf(line, size, "%s     %s #%06X", pad, accent_label_rgb(accent_choice(cfg), cfg, cfg->accent, NULL),
-                  (unsigned)cfg->accent);
 }
 
 static void theme_swatch(int x, int row, uint32_t first, uint32_t second, uint32_t fg, uint32_t bg)
@@ -54,19 +40,8 @@ static void theme_swatch(int x, int row, uint32_t first, uint32_t second, uint32
 static int theme_apply(int notify_desktop)
 {
     int status = theme_apply_desktop();
-    if (status == 0 && notify_desktop) signal_programs("labwc", SIGHUP);
+    if (status == 0 && notify_desktop) base_signal_programs("labwc", SIGHUP);
     return theme_publish_appearance() < 0 ? -1 : status;
-}
-
-static void save_theme_value(const char *key, const char *value)
-{
-    if (rc_save_notice(key, value) < 0) return;
-    int changed = theme_reload();
-    full_redraw = 1;
-    int status = theme_apply(1);
-    if (changed > 0) signal_programs("locachy-bar", SIGHUP);
-    set_notice(status < 0 ? _("Colors saved, but not all desktop settings could be applied.") :
-               _("Colors saved and applied. Reopen foot windows for the new colors."));
 }
 
 struct color_pick_ctx {
@@ -100,9 +75,9 @@ static void color_pick_draw_row(int item, const char *label, int is_sel, int cur
     screen_text(7, area.row, label, fg, bg);
 }
 
-static void choose_colors(int idx)
+static void choose_colors(void)
 {
-    struct color_pick_ctx ctx = { .scheme = idx == row_group_base(RG_SCHEME), .config = theme_get()->config };
+    struct color_pick_ctx ctx = { .scheme = selected == SR_SCHEME, .config = theme_get()->config };
     for (int i = 0; i < 2; i++) theme_resolve(&(struct theme_config){ .scheme = i }, &ctx.schemes[i]);
     ctx.default_accent = ctx.schemes[ctx.config.scheme].config.accent;
     struct ui_pick p = {
@@ -117,20 +92,28 @@ static void choose_colors(int idx)
     };
     int sel = 0;
     if (settings_run_pick(&p, &sel) != 1) return;
-    if (ctx.scheme || sel == 0) {
-        save_theme_value(ctx.scheme ? "color_scheme" : "accent_color", ctx.scheme ? scheme_values[sel] : "default");
-        return;
-    }
-    uint32_t rgb = sel == CUSTOM_ACCENT ? ctx.config.accent : accent_presets[sel - 1].rgb;
+    const char *key = ctx.scheme ? "color_scheme" : "accent_color", *val = NULL;
     char rgb_text[64];
-    snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
-    if (sel == CUSTOM_ACCENT) {
-        if (!prompt(_("Custom accent (#RRGGBB): "), rgb_text, sizeof rgb_text)) return;
-        if (theme_parse_accent(rgb_text, &rgb) < 0) {
-            set_notice(_("Enter a color as #RRGGBB, for example #3478D4. Nothing was changed."));
-            return;
-        }
+    if (ctx.scheme || sel == 0) {
+        val = ctx.scheme ? scheme_values[sel] : "default";
+    } else {
+        uint32_t rgb = sel == CUSTOM_ACCENT ? ctx.config.accent : accent_presets[sel - 1].rgb;
         snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
+        if (sel == CUSTOM_ACCENT) {
+            if (!prompt(_("Custom accent (#RRGGBB): "), rgb_text, sizeof rgb_text)) return;
+            if (theme_parse_accent(rgb_text, &rgb) < 0) {
+                set_notice(_("Enter a color as #RRGGBB, for example #3478D4. Nothing was changed."));
+                return;
+            }
+            snprintf(rgb_text, sizeof rgb_text, "#%06X", (unsigned)rgb);
+        }
+        val = rgb_text;
     }
-    save_theme_value("accent_color", rgb_text);
+    if (rc_save_notice(key, val) < 0) return;
+    int changed = theme_reload();
+    full_redraw = 1;
+    int status = theme_apply(1);
+    if (changed > 0) base_signal_programs("locachy-bar", SIGHUP);
+    set_notice(status < 0 ? _("Colors saved, but not all desktop settings could be applied.") :
+               _("Colors saved and applied. Reopen foot windows for the new colors."));
 }

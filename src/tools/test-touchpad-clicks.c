@@ -24,6 +24,7 @@
 #define screen_cursor_visible test_screen_cursor_visible
 #define screen_scale test_screen_scale
 #define screen_is_extended test_screen_is_extended
+#define screen_output_get test_screen_output_get
 #define screen_desk_count test_screen_desk_count
 #define screen_from_desk test_screen_from_desk
 #define screen_hover test_screen_hover
@@ -50,6 +51,12 @@ void screen_cursor_move(int x, int y) { cursor_x = x; cursor_y = y; }
 void screen_cursor_visible(int on) { (void)on; }
 double screen_scale(void) { return 1.0; }
 int screen_is_extended(void) { return 0; }
+int screen_output_get(int index, struct screen_output *out)
+{
+    if (index) return -1;
+    *out = (struct screen_output){ .width = 1000, .height = 800, .pixel_width = 1000, .pixel_height = 800, .scale = 1.0 };
+    return 0;
+}
 int screen_desk_count(void) { return 0; }
 int screen_from_desk(int gx, int gy, int *x, int *y) { (void)gx; (void)gy; (void)x; (void)y; return -1; }
 void screen_hover(int output) { (void)output; }

@@ -87,8 +87,9 @@ class Gestures(unittest.TestCase):
     def setUp(self):
         self.context = Context()
         self.children = []
+        self.transform = 0
         self.pad = Device("/sys/pad", "/dev/input/event2", touch=False, touchpad=True)
-        self.glue = glue.Gestures(self.popen, lambda name: "/usr/bin/" + name)
+        self.glue = glue.Gestures(self.popen, lambda name: "/usr/bin/" + name, lambda: (self.transform, 0, 0))
         self.addCleanup(self.glue.close)
 
     def popen(self, args, **kwargs):
@@ -117,9 +118,10 @@ class Gestures(unittest.TestCase):
             self.assertNotIn("start_new_session", child.kwargs)
             self.assertNotIn("preexec_fn", child.kwargs)
             self.assertEqual(child.kwargs["stdin"], subprocess.DEVNULL)
-            self.assertEqual(child.args[3], "-g")
-            self.assertIn(" --show &", child.args[4])
-            self.assertIn(" --hide &", child.args[6])
+            self.assertEqual(child.args[3:5], ["-o", "0"])
+            self.assertEqual(child.args[5], "-g")
+            self.assertIn(" --show &", child.args[6])
+            self.assertIn(" --hide &", child.args[8])
 
     def test_tag_delayed_until_change(self):
         one = Device("/sys/one", "/dev/input/event5", touch=False)
@@ -235,7 +237,8 @@ class Gestures(unittest.TestCase):
 
         monitor = Monitor()
         context.monitor = monitor
-        glue.run(context, monitor, lambda: monitor.done, self.popen, lambda name: "/usr/bin/" + name)
+        glue.run(context, monitor, lambda: monitor.done, self.popen, lambda name: "/usr/bin/" + name,
+                 read_panel=lambda: (self.transform, 0, 0))
         self.assertEqual(steps, [("filter", {"subsystem": "input"}), "start", "remove"])
         self.assertEqual(len(self.screens()), 1)
         self.assertTrue(all(c.terminated == 1 and c.waited == 1 for c in self.children))
@@ -259,10 +262,103 @@ class Gestures(unittest.TestCase):
         monitor = Monitor()
         context.monitor = monitor
         with self.assertRaisesRegex(RuntimeError, "monitor failed"):
-            glue.run(context, monitor, lambda: False, self.popen, lambda name: "/usr/bin/" + name)
+            glue.run(context, monitor, lambda: False, self.popen, lambda name: "/usr/bin/" + name,
+                     read_panel=lambda: (self.transform, 0, 0))
         self.assertTrue(all(c.waited for c in self.children))
 
-    def test_main_uses_udev_channel_and_sigterm_stops(self):
+    def test_lisgd_orientation_matches_each_transform(self):
+        one = Device("/sys/one", "/dev/input/event5")
+        expected = {0: "0", 1: "3", 2: "2", 3: "1"}
+        for transform, orientation in expected.items():
+            with self.subTest(transform=transform):
+                self.assertEqual(glue.lisgd_orientation(transform), int(orientation))
+                children = []
+                g = glue.Gestures(lambda args, **kw: children.append(Child(args, **kw)) or children[-1],
+                                  lambda name: "/usr/bin/" + name, lambda: (transform, 0, 0))
+                try:
+                    self.context.devices = [one]
+                    g.sync(self.context)
+                    self.assertEqual(len(children), 1)
+                    self.assertEqual(children[0].args[1:5], ["-d", "/dev/input/event5", "-o", orientation])
+                finally:
+                    g.close()
+
+    def test_sighup_reloads_transform_and_restarts_only_lisgd(self):
+        one = Device("/sys/one", "/dev/input/event5")
+        self.context.devices = [self.pad, one]
+        self.transform = 3
+        reloading = False
+        turns = 0
+
+        class Monitor:
+            started = False
+            done = False
+
+            def filter_by(self, **kwargs):
+                pass
+
+            def start(self):
+                self.started = True
+
+            def poll(self, timeout):
+                nonlocal reloading, turns
+                turns += 1
+                if turns == 1:
+                    self.transform_trigger()
+                else:
+                    self.done = True
+                return None
+
+        monitor = Monitor()
+
+        def trigger():
+            nonlocal reloading
+            self.transform = 1
+            reloading = True
+
+        monitor.transform_trigger = trigger
+
+        def consume():
+            nonlocal reloading
+            if not reloading:
+                return False
+            reloading = False
+            return True
+
+        self.context.monitor = monitor
+        glue.run(self.context, monitor, lambda: monitor.done, self.popen,
+                 lambda name: "/usr/bin/" + name, reload_pending=consume,
+                 read_panel=lambda: (self.transform, 1200, 1920))
+        pads = [c for c in self.children if c.args[0].endswith("/libinput-gestures")]
+        screens = self.screens()
+        self.assertEqual(len(pads), 1)
+        self.assertEqual(len(screens), 2)
+        # The panel's size goes with -w/-h, so lisgd never asks a wl_output
+        # (whose turn would override -o).
+        self.assertEqual(screens[0].args[3:9], ["-o", "1", "-w", "1200", "-h", "1920"])
+        self.assertEqual(screens[1].args[3:9], ["-o", "3", "-w", "1200", "-h", "1920"])
+        self.assertEqual((screens[0].terminated, screens[0].waited), (1, 1))
+        self.assertEqual((screens[1].terminated, screens[1].waited), (1, 1))
+        self.assertEqual((pads[0].terminated, pads[0].waited), (1, 1))
+
+    def test_read_panel_parses_and_falls_back_to_zero(self):
+        with mock.patch.object(glue.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout="3 1200 1920\n", stderr="")) as run:
+            self.assertEqual(glue.read_panel("/fake/locachy-config"), (3, 1200, 1920))
+        self.assertEqual(run.call_args.args[0], ["/fake/locachy-config", "monitor", "panel"])
+        for result in (
+            subprocess.CompletedProcess([], 1, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 1, stdout="3 1200 1920\n", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="7 0 0\n", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="3\n", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="bad\n", stderr=""),
+        ):
+            with mock.patch.object(glue.subprocess, "run", return_value=result):
+                self.assertEqual(glue.read_panel("/fake/locachy-config"), (0, 0, 0))
+        with mock.patch.object(glue.subprocess, "run", side_effect=OSError("missing")):
+            self.assertEqual(glue.read_panel("/fake/locachy-config"), (0, 0, 0))
+
+    def test_main_uses_udev_channel_and_sigterm_and_sighup_work(self):
         context = object()
         monitor = object()
         handlers = {}
@@ -271,9 +367,13 @@ class Gestures(unittest.TestCase):
         module.Context.return_value = context
         module.Monitor.from_netlink.return_value = monitor
 
-        def run(actual_context, actual_monitor, stopped):
+        def run(actual_context, actual_monitor, stopped, *, reload_pending):
             calls.append((actual_context, actual_monitor))
             self.assertFalse(stopped())
+            self.assertFalse(reload_pending())
+            handlers[signal.SIGHUP](signal.SIGHUP, None)
+            self.assertTrue(reload_pending())
+            self.assertFalse(reload_pending())
             handlers[signal.SIGTERM](signal.SIGTERM, None)
             self.assertTrue(stopped())
 
@@ -284,6 +384,7 @@ class Gestures(unittest.TestCase):
         module.Monitor.from_netlink.assert_called_once_with(context, source="udev")
         self.assertEqual(calls, [(context, monitor)])
         self.assertIn(signal.SIGINT, handlers)
+        self.assertIn(signal.SIGHUP, handlers)
 
 
 def touchpad_conf():

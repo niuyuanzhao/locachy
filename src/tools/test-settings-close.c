@@ -20,7 +20,10 @@
 static char fake_term_bin[256] = "/usr/local/bin/term";
 #define TERM_BIN fake_term_bin
 #define main settings_main
+static void settings_signal_programs(const char *comm_name, int sig) { (void)comm_name; (void)sig; }
+#define base_signal_programs settings_signal_programs
 #include "../progs/settings.c"
+#undef base_signal_programs
 #include "../base/fontmatch.c" /* without FreeType: fontconfig is not asked */
 #include "i18n-stub.h"
 #include "jobs-double.h"
@@ -50,6 +53,8 @@ int keys_set_keyboard(const char *id, const char *keymap) { (void)id; (void)keym
 const char *keys_layout_name(const char *field) { (void)field; return "us"; }
 int monitor_conf(const char *name, struct monitor_conf *out) { (void)name; (void)out; return -1; }
 int monitor_modes(const char *connector, struct monitor_mode *out, int max) { (void)connector; (void)out; (void)max; return -1; }
+int monitor_panel_transform(const char *connector) { (void)connector; return -1; }
+int monitor_transform(const char *connector) { (void)connector; return 0; }
 void monitor_identity_sysfs(const char *connector, struct monitor_identity *out) { (void)connector; memset(out, 0, sizeof *out); }
 int monitor_profiles_select(const struct monitor_identity *connected, int n) { (void)connected; (void)n; return -1; }
 int open_rules(char types[][OPEN_TYPE], char values[][OPEN_NAME], int max) { (void)types; (void)values; (void)max; return 0; }

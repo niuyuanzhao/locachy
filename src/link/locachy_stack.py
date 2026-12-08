@@ -39,6 +39,7 @@ import ctypes
 import ctypes.util
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -79,8 +80,7 @@ def repositories(config):
 
 def parse_desc_file(path):
     """Parse all %KEY% sections of a pacman desc file into {KEY: [lines]}."""
-    sections = {}
-    key = None
+    sections, key = {}, None
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.rstrip("\n")
@@ -92,17 +92,6 @@ def parse_desc_file(path):
             elif key is not None:
                 sections[key].append(line)
     return sections
-
-
-def desc_fields(path):
-    """%NAME% and %VERSION% of a sync database entry's desc file."""
-    sections = parse_desc_file(path)
-    out = {}
-    for k in ("NAME", "VERSION"):
-        vals = sections.get(k)
-        if vals:
-            out[k] = vals[0]
-    return out
 
 
 def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False):
@@ -134,16 +123,13 @@ def local_db_records(db_path="/var/lib/pacman/local", *, name=None, strict=False
         package = (sec.get("NAME") or [""])[0]
         if not package or (name is not None and package != name):
             continue
-        version = (sec.get("VERSION") or [""])[0]
         raw_size = (sec.get("SIZE") or [""])[0]
-        size = int(raw_size) if raw_size.strip().isdigit() else (None if name is not None else 0)
-        reason = (sec.get("REASON") or ["0"])[0]
         raw_deps = [d.strip() for d in sec.get("DEPENDS", []) if d.strip()]
         raw_provs = [p.strip() for p in sec.get("PROVIDES", []) if p.strip()]
         records[package] = {
-            "version": version,
-            "size": size,
-            "reason": reason,
+            "version": (sec.get("VERSION") or [""])[0],
+            "size": int(raw_size) if raw_size.strip().isdigit() else (None if name is not None else 0),
+            "reason": (sec.get("REASON") or ["0"])[0],
             "raw_depends": raw_deps,
             "depends": [re.split(r"[<>=:]", d, maxsplit=1)[0] for d in raw_deps],
             "raw_provides": raw_provs,
@@ -185,9 +171,8 @@ def place_db_with_sig(source_db, target_db):
     """Replace target_db (and its .sig, if present alongside source_db) safely:
     old signature removed first, database replaced, then new signature copied."""
     source_s, target_s = os.fspath(source_db), os.fspath(target_db)
-    sig_src = source_s + ".sig"
-    sig_dst = target_s + ".sig"
-    _unlink(sig_dst)
+    sig_src, sig_dst = source_s + ".sig", target_s + ".sig"
+    Path(sig_dst).unlink(missing_ok=True)
     place_file(source_s, target_s)
     if os.path.isfile(sig_src) and not os.path.islink(sig_src):
         place_file(sig_src, sig_dst)
@@ -197,9 +182,7 @@ def published_mismatch(sync, config, record_path=RECORD):
     """None when sync matches the published record (or no record exists yet),
     else a description of what differs. Fails closed if the check errors."""
     try:
-        if not os.path.exists(record_path):
-            return None
-        return check(sync, repositories(config), record_path)
+        return None if not os.path.exists(record_path) else check(sync, repositories(config), record_path)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         return f"the published repository databases cannot be checked ({e})"
 
@@ -215,29 +198,10 @@ def entries(db, tree):
     for entry in sorted(os.listdir(tree)):
         desc = os.path.join(tree, entry, "desc")
         if os.path.isfile(desc):
-            fields = desc_fields(desc)
-            if "NAME" in fields and "VERSION" in fields:
-                found[entry] = (fields["NAME"], fields["VERSION"])
+            sec = parse_desc_file(desc)
+            if sec.get("NAME") and sec.get("VERSION"):
+                found[entry] = (sec["NAME"][0], sec["VERSION"][0])
     return found
-
-
-def winners(layers):
-    """{name: (repository, version)} over [(repository, entries)] in pacman.conf's
-    order: the newest version, an exact tie to the higher layer."""
-    best = {}
-    for repo, found in layers:
-        for name, version in found.values():
-            held = best.get(name)
-            if held is None or vercmp(version, held[1]) > 0:
-                best[name] = (repo, version)
-    return best
-
-
-def _unlink(path):
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
 
 
 def merge(source, target, repos):
@@ -251,17 +215,18 @@ def merge(source, target, repos):
     os.makedirs(target, mode=0o755, exist_ok=True)
     work = tempfile.mkdtemp(prefix=".locachy-stack-", dir=os.path.dirname(target))
     try:
-        layers = []
-        for repo in repos:
-            db = os.path.join(source, repo + ".db")
-            if os.path.isfile(db):
-                layers.append((repo, entries(db, os.path.join(work, repo))))
-        best = winners(layers)
-        summary = {}
-        written = set()
+        layers = [(repo, entries(db, os.path.join(work, repo))) for repo in repos
+                  if os.path.isfile(db := os.path.join(source, repo + ".db"))]
+        # Newest version across layers wins; exact ties stay in the higher (earlier) layer.
+        best = {}
         for repo, found in layers:
-            db = os.path.join(source, repo + ".db")
-            out = os.path.join(target, repo + ".db")
+            for name, version in found.values():
+                held = best.get(name)
+                if held is None or vercmp(version, held[1]) > 0:
+                    best[name] = (repo, version)
+        summary, written = {}, set()
+        for repo, found in layers:
+            db, out = os.path.join(source, repo + ".db"), os.path.join(target, repo + ".db")
             losing = sorted(e for e, (name, _) in found.items() if best[name][0] != repo)
             summary[repo] = (len(found) - len(losing), len(losing))
             written.update((repo + ".db", repo + ".db.sig"))
@@ -273,7 +238,7 @@ def merge(source, target, repos):
                     if os.path.isfile(db + ".sig"):
                         place_file(db + ".sig", out + ".sig")
                     else:
-                        _unlink(out + ".sig")
+                        Path(out + ".sig").unlink(missing_ok=True)
                 continue
             tree = os.path.join(work, repo)
             for entry in losing:
@@ -290,14 +255,14 @@ def merge(source, target, repos):
             # downloads it again whole, with its signature (and the record
             # then tells locachy-pacman-guard it was replaced).
             os.utime(rewritten, (0, 0))
-            _unlink(out + ".sig")
+            Path(out + ".sig").unlink(missing_ok=True)
             place_file(rewritten, out)
         for name in os.listdir(target):
             # A copy an interrupted merge left, and databases of repositories
             # no longer listed.
             if name.endswith(".locachy-new") or (
-                    (name.endswith(".db") or name.endswith(".db.sig")) and name not in written):
-                _unlink(os.path.join(target, name))
+                    name.endswith((".db", ".db.sig")) and name not in written):
+                Path(target, name).unlink(missing_ok=True)
         return summary
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -310,11 +275,11 @@ def digest(path):
 
 def record(sync, path=RECORD):
     """Note the sha256 of each repository database in sync, as LOCachy published it."""
-    data = {name: digest(os.path.join(sync, name)) for name in sorted(os.listdir(sync))
-            if name.endswith(".db") and os.path.isfile(os.path.join(sync, name))}
-    payload = (json.dumps(data, sort_keys=True, indent=1) + "\n").encode("utf-8")
     import locachy_config
-    locachy_config.atomic_write_bytes(path, payload, mode=0o644)
+    data = {name: locachy_config.sha256_file(os.path.join(sync, name)) for name in sorted(os.listdir(sync))
+            if name.endswith(".db") and os.path.isfile(os.path.join(sync, name))}
+    locachy_config.atomic_write_bytes(path, (json.dumps(data, sort_keys=True, indent=1) + "\n").encode("utf-8"),
+                                      mode=0o644)
 
 
 def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
@@ -326,9 +291,8 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
     database; merge_view may provide the caller's private merge policy.
     """
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
-    raw_sync = os.path.join(raw, "sync")
+    raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
     os.makedirs(raw_sync, mode=0o755, exist_ok=True)
-    raw_local = os.path.join(raw, "local")
     if local_db is None:
         for path in (raw_local, os.path.join(dbpath, "local")):
             os.makedirs(path, mode=0o755, exist_ok=True)
@@ -341,12 +305,9 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
         for name in os.listdir(raw_sync):
             if name.endswith((".db", ".db.sig")):
                 os.utime(os.path.join(raw_sync, name), (0, 0))
-    cmd = ["pacman", "-Sy"]
-    if disable_sandbox_filesystem:
-        cmd.append("--disable-sandbox-filesystem")
-    cmd += ["--dbpath", raw, "--logfile", "/dev/null", "--config", os.fspath(config)]
-    if gpgdir is not None:
-        cmd += ["--gpgdir", os.fspath(gpgdir)]
+    cmd = ["pacman", "-Sy"] + (["--disable-sandbox-filesystem"] if disable_sandbox_filesystem else []) + [
+        "--dbpath", raw, "--logfile", "/dev/null", "--config", os.fspath(config)
+    ] + (["--gpgdir", os.fspath(gpgdir)] if gpgdir is not None else [])
     try:
         p = subprocess.run(net(cmd) if net else cmd, stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, env=dict(os.environ, LC_ALL="C"), timeout=timeout)
@@ -388,20 +349,20 @@ def check(sync, repos, path=RECORD):
 
 
 def main(argv):
+    import locachy_sys as lsys
     parser = argparse.ArgumentParser(prog="locachy_stack.py")
-    sub = parser.add_subparsers(dest="command", required=True)
-    m = sub.add_parser("merge", help="write a sync directory resolved newest-first")
-    m.add_argument("--config", required=True)
-    m.add_argument("--from", dest="source", required=True)
-    m.add_argument("--to", dest="target", required=True)
-    r = sub.add_parser("record", help="note the databases of a published sync directory")
-    r.add_argument("--sync", required=True)
-    r.add_argument("--file", default=RECORD)
+    lsys.add_subcommands(parser.add_subparsers(dest="command", required=True), {
+        "merge": dict(help="write a sync directory resolved newest-first",
+                      args=(("--config", dict(required=True)),
+                            ("--from", dict(dest="source", required=True)),
+                            ("--to", dict(required=True)))),
+        "record": dict(help="note the databases of a published sync directory",
+                       args=(("--sync", dict(required=True)), ("--file", dict(default=RECORD)))),
+    })
     args = parser.parse_args(argv[1:])
     try:
         if args.command == "merge":
-            summary = merge(args.source, args.target, repositories(args.config))
-            for repo, (kept, removed) in summary.items():
+            for repo, (kept, removed) in merge(args.source, args.target, repositories(args.config)).items():
                 print(f"locachy-stack: {repo}: {kept} packages, {removed} left to another layer")
         else:
             record(args.sync, args.file)

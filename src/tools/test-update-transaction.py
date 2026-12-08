@@ -606,7 +606,6 @@ class UpdateTransaction(unittest.TestCase):
                    "install_prepared_host": lambda reference, recipes: (seq.append("prepared transaction"),
                                                                         build_status == 0)[1],
                    "install_source_first": lambda commit: seq.append("source") or source_ok,
-                   "apply_apps": lambda mine: seq.append("apps") or True,
                    "rebuild_locachy": lambda force=False: seq.append("make.sh") or True,
                    "baseline_recipes": lambda: {"labwc-locachy": "/fixture"} if tracked else {},
                    "tracked_recipes": lambda recipes: dict(recipes), "local_packages": lambda db: dict(installed),

@@ -92,15 +92,9 @@ static int anchors_reserve(struct anchors *a, size_t n)
     return 0;
 }
 
-static void anchors_clear(struct anchors *a)
-{
-    a->n = 0;
-}
-
 static void anchors_free(struct anchors *a)
 {
-    free(a->at);
-    free(a->flag);
+    free(a->at); free(a->flag);
     memset(a, 0, sizeof *a);
 }
 
@@ -123,11 +117,7 @@ static void anchors_mark(struct doc *d, struct anchors *a, size_t first, size_t 
     if (anchors_reserve(a, a->n + count) < 0) return;
     size_t *old_at = had ? malloc(had * sizeof *old_at) : NULL;
     unsigned char *old_flag = had ? malloc(had) : NULL;
-    if (had && (!old_at || !old_flag)) {
-        free(old_at);
-        free(old_flag);
-        return;
-    }
+    if (had && (!old_at || !old_flag)) { free(old_at); free(old_flag); return; }
     if (had) {
         memcpy(old_at, a->at + lo, had * sizeof *old_at);
         memcpy(old_flag, a->flag + lo, had);
@@ -139,15 +129,11 @@ static void anchors_mark(struct doc *d, struct anchors *a, size_t first, size_t 
     for (size_t l = 0; l < count; l++) {
         size_t at = line_start(d, first + l);
         unsigned char f = flag;
-        while (k < had && old_at[k] <= at) {
-            if (old_at[k] == at) f |= old_flag[k];
-            k++;
-        }
+        while (k < had && old_at[k] <= at) { if (old_at[k] == at) f |= old_flag[k]; k++; }
         a->at[lo + l] = at;
         a->flag[lo + l] = f;
     }
-    free(old_at);
-    free(old_flag);
+    free(old_at); free(old_flag);
 }
 
 /* After an edit of [at, at + removed) into inserted bytes: anchors move as
@@ -159,24 +145,11 @@ static void anchors_moved(struct doc *d, struct anchors *a, size_t at, size_t re
     size_t i = anchors_find(a, at), w = i;
     for (size_t k = i; k < a->n; k++) {
         size_t p = moved_pos(a->at[k], at, removed, inserted, 1);
-        if (p >= at && p <= at + inserted) {
-            p = line_start(d, line_of(d, p));
-        }
-        if (w > 0 && a->at[w - 1] >= p) {
-            a->flag[w - 1] |= a->flag[k]; /* joined: the line keeps both */
-            continue;
-        }
-        a->at[w] = p;
-        a->flag[w] = a->flag[k];
-        w++;
+        if (p >= at && p <= at + inserted) p = line_start(d, line_of(d, p));
+        if (w > 0 && a->at[w - 1] >= p) { a->flag[w - 1] |= a->flag[k]; continue; } /* joined: the line keeps both */
+        a->at[w] = p; a->flag[w] = a->flag[k]; w++;
     }
     a->n = w;
-}
-
-static int anchors_has(const struct anchors *a, size_t at, unsigned char flag)
-{
-    size_t i = anchors_find(a, at);
-    return i < a->n && a->at[i] == at && (a->flag[i] & flag);
 }
 
 /* The flags a saved or loaded document had, when undo or redo reaches it
@@ -197,16 +170,11 @@ static void marks_moved(struct doc *d, size_t at, size_t removed, size_t inserte
     u->version++;
     if (!d->open && d->count == 0) {
         /* The text set or read anew (load, reload): no marks, nothing modified. */
-        anchors_clear(&u->bookmarks);
-        anchors_clear(&u->lines);
-        anchors_clear(&u->saved_lines);
-        u->lines_restore = 0;
-        u->autobrace = 0;
+        u->bookmarks.n = u->lines.n = u->saved_lines.n = 0;
+        u->lines_restore = 0; u->autobrace = 0;
         return;
     }
-    if (u->lines_restore && (d->open || d->done != u->restore_done)) {
-        lines_sync(d); /* the undo that reached the saved text is over */
-    }
+    if (u->lines_restore && (d->open || d->done != u->restore_done)) lines_sync(d);
     anchors_moved(d, &u->bookmarks, at, removed, inserted);
     anchors_moved(d, &u->lines, at, removed, inserted);
     if (u->autobrace) {
@@ -217,12 +185,8 @@ static void marks_moved(struct doc *d, size_t at, size_t removed, size_t inserte
     /* The lines the edit touched are modified (editInsertText, editWrapLine). */
     size_t end = at + inserted <= doc_len(d) ? at + inserted : doc_len(d);
     anchors_mark(d, &u->lines, line_of(d, at), line_of(d, end), LINE_MODIFIED);
-    if (!d->open && !doc_modified(d)) {
-        u->lines_restore = 1; /* undo or redo back to the saved text */
-        u->restore_done = d->done;
-    } else if (!d->open) {
-        u->lines_restore = 0;
-    }
+    if (!d->open && !doc_modified(d)) { u->lines_restore = 1; u->restore_done = d->done; }
+    else if (!d->open) u->lines_restore = 0;
     if (d->open) {
         static long edit_clock;
         u->edited = ++edit_clock; /* the Documents list's edit history */
@@ -233,10 +197,7 @@ static void marks_free(struct doc *d)
 {
     struct docui *u = ui_of(d);
     for (int s = 0; s < MAX_SPACES; s++) {
-        if (scroll_index[s].doc == d) {
-            free(scroll_index[s].at);
-            memset(&scroll_index[s], 0, sizeof scroll_index[s]);
-        }
+        if (scroll_index[s].doc == d) { free(scroll_index[s].at); memset(&scroll_index[s], 0, sizeof scroll_index[s]); }
         if (scroll_marks_cache[s].key.doc == d) scroll_marks_cache[s].key.doc = NULL;
         if (minimap_cache[s].key.doc == d) minimap_cache[s].key.doc = NULL;
     }
@@ -248,8 +209,7 @@ static void marks_free(struct doc *d)
 static void lines_loaded(struct doc *d)
 {
     struct docui *u = ui_of(d);
-    anchors_clear(&u->lines);
-    anchors_clear(&u->saved_lines);
+    u->lines.n = u->saved_lines.n = 0;
     u->lines_restore = 0;
 }
 
@@ -274,37 +234,20 @@ static void save_cleanups(struct doc *d)
     struct tab *t = cur_tab();
     size_t c = t && t->doc == d ? t->cursor : doc_len(d), a = t && t->doc == d ? t->anchor : c;
     lines_sync(d);
-    size_t n = 0, *lines = NULL;
-    if (REMOVE_SPACES == 2) {
-        n = d->buf.lines;
-    } else if (REMOVE_SPACES == 1) {
-        n = u->lines.n;
-    }
+    size_t n = REMOVE_SPACES == 2 ? d->buf.lines : REMOVE_SPACES == 1 ? u->lines.n : 0, *lines = NULL;
     if (n && (lines = malloc(n * sizeof *lines))) {
-        for (size_t i = 0; i < n; i++) {
-            lines[i] = REMOVE_SPACES == 2 ? i : line_of(d, u->lines.at[i]);
-        }
-    } else {
-        n = 0;
-    }
+        for (size_t i = 0; i < n; i++) lines[i] = REMOVE_SPACES == 2 ? i : line_of(d, u->lines.at[i]);
+    } else n = 0;
     doc_begin(d, c, a);
     for (size_t i = n; i > 0; i--) {
         size_t line = lines[i - 1], ls = line_start(d, line), le = line_end(d, line), p = le;
-        while (p > ls && (byte_at(d, p - 1) == ' ' || byte_at(d, p - 1) == '\t' || byte_at(d, p - 1) == '\v' ||
-                          byte_at(d, p - 1) == '\f')) {
-            p--;
-        }
+        while (p > ls && (byte_at(d, p - 1) == ' ' || byte_at(d, p - 1) == '\t' || byte_at(d, p - 1) == '\v' || byte_at(d, p - 1) == '\f')) p--;
         if (p < le) doc_remove(d, p, le - p);
     }
     free(lines);
     size_t len = doc_len(d);
-    if (len > 0 && byte_at(d, len - 1) != '\n') {
-        doc_insert(d, len, "\n", 1);
-    }
-    if (t && t->doc == d) {
-        c = t->cursor;
-        a = t->anchor;
-    }
+    if (len > 0 && byte_at(d, len - 1) != '\n') doc_insert(d, len, "\n", 1);
+    if (t && t->doc == d) { c = t->cursor; a = t->anchor; }
     doc_end(d, c, a);
 }
 
@@ -312,8 +255,10 @@ static void save_cleanups(struct doc *d)
  * Previous Bookmark, cycling (Cycle Through Bookmarks is on). */
 static int bookmarked(struct doc *d, size_t line)
 {
-    struct docui *u = ui_of(d);
-    return u->bookmarks.n && anchors_has(&u->bookmarks, line_start(d, line), 1);
+    struct anchors *a = &ui_of(d)->bookmarks;
+    if (!a->n) return 0;
+    size_t at = line_start(d, line), i = anchors_find(a, at);
+    return i < a->n && a->at[i] == at && (a->flag[i] & 1);
 }
 
 static void bookmark_set(struct doc *d, size_t line, int on)
@@ -343,7 +288,7 @@ static void bookmarks_clear(struct doc *d)
 {
     struct docui *u = ui_of(d);
     if (u->bookmarks.n) {
-        anchors_clear(&u->bookmarks);
+        u->bookmarks.n = 0;
         u->bm_gen++;
     }
 }
@@ -462,35 +407,6 @@ static uint64_t scroll_fold_hash(const struct edit_folding *f)
     return folds;
 }
 
-static const size_t *scroll_offsets(int s, struct tab *t, int width)
-{
-    typeof(scroll_index[0]) *c = &scroll_index[s];
-    const struct edit_folding *f = fold_sync(t);
-    size_t hidden = f && f->live ? f->nhidden : 0;
-    uint64_t folds = scroll_fold_hash(f);
-    size_t n = t->doc->buf.lines;
-    unsigned long version = ui_of(t->doc)->version;
-    if (c->doc == t->doc && c->version == version && c->width == width && c->folds == folds) return c->at;
-    if (n >= c->capacity) {
-        size_t *at = realloc(c->at, (n + 1) * sizeof *at);
-        if (!at) return NULL;
-        c->at = at;
-        c->capacity = n + 1;
-    }
-    size_t value = 0;
-    for (size_t line = 0, i = 0; line < n; line++) {
-        c->at[line] = value;
-        if (i == hidden || line < f->hidden[i].first) value += scroll_line_rows(t, width, line);
-        else if (line == f->hidden[i].last) i++;
-    }
-    c->at[n] = value;
-    c->doc = t->doc;
-    c->version = version;
-    c->width = width;
-    c->folds = folds;
-    return c->at;
-}
-
 /* A visual row maps to its document line and wrapped subrow. */
 static size_t scroll_position(const struct tab *t, const struct scroll_geom *g, size_t value, int *sub)
 {
@@ -532,21 +448,38 @@ static void scroll_geometry(int s, struct tab *t, struct scroll_geom *g)
     g->w = scroll_cols(s, t);
     g->x = r.x + r.w - g->w;
     g->y = text_y;
-    g->h = text_end_row(s) - g->y;
-    if (g->h < 1) g->h = 1;
+    g->h = MAX(1, text_end_row(s) - g->y);
     g->width = t->wrap ? text_width(s, t) : 0;
-    g->offsets = g->width ? scroll_offsets(s, t, g->width) : NULL;
+    g->offsets = NULL;
+    if (g->width) {
+        typeof(scroll_index[0]) *c = &scroll_index[s];
+        const struct edit_folding *f = fold_sync(t);
+        size_t hidden = f && f->live ? f->nhidden : 0, n = t->doc->buf.lines;
+        uint64_t folds = scroll_fold_hash(f);
+        unsigned long version = ui_of(t->doc)->version;
+        if (c->doc == t->doc && c->version == version && c->width == g->width && c->folds == folds) g->offsets = c->at;
+        else {
+            size_t *at = n < c->capacity ? c->at : realloc(c->at, (n + 1) * sizeof *at);
+            if (at) {
+                if (n >= c->capacity) { c->at = at; c->capacity = n + 1; }
+                size_t value = 0;
+                for (size_t line = 0, i = 0; line < n; line++) {
+                    c->at[line] = value;
+                    if (i == hidden || line < f->hidden[i].first) value += scroll_line_rows(t, g->width, line);
+                    else if (line == f->hidden[i].last) i++;
+                }
+                c->at[n] = value; c->doc = t->doc; c->version = version; c->width = g->width; c->folds = folds;
+                g->offsets = c->at;
+            }
+        }
+    }
     if (!g->offsets) g->width = 0; /* fall back to logical lines on allocation failure */
     size_t last = t->doc->buf.lines - 1;
     g->total = g->offsets ? g->offsets[last + 1] : fold_visible_index(t, last) + 1;
     g->page = (size_t)text_h;
     g->max = g->total > g->page ? g->total - g->page : 0;
-    size_t line = line_of(t->doc, t->top);
-    g->value = scroll_value(t, g, line, t->sub);
-    if (scroll_drag.on && scroll_drag.space == s) {
-        g->max = scroll_drag.max;
-        g->page = scroll_drag.page;
-    }
+    g->value = scroll_value(t, g, line_of(t->doc, t->top), t->sub);
+    if (scroll_drag.on && scroll_drag.space == s) { g->max = scroll_drag.max; g->page = scroll_drag.page; }
     g->value = min_z(g->value, g->max);
     size_t range = g->max + g->page;
     if (!range) range = 1;
@@ -555,19 +488,15 @@ static void scroll_geometry(int s, struct tab *t, struct scroll_geom *g)
         /* At most two pixel rows a line: a short document takes the top. */
         int cw, ch, top;
         screen_cells(&cw, &ch, &top);
-        long px = (long)g->total * 2, groove = (long)g->h * (ch > 0 ? ch : 1);
-        rows = px >= groove ? g->h : (int)((px + (ch > 0 ? ch : 1) - 1) / (ch > 0 ? ch : 1));
-        if (rows < 1) rows = 1;
+        int cell_h = ch > 0 ? ch : 1;
+        long px = (long)g->total * 2, groove = (long)g->h * cell_h;
+        rows = px >= groove ? g->h : MAX(1, (int)((px + cell_h - 1) / cell_h));
     }
     g->doc_rows = rows;
     g->slider_a = (int)(g->value * (size_t)rows / range);
-    g->slider_b = (int)((g->value + g->page) * (size_t)rows / range);
-    if (g->slider_b > rows) g->slider_b = rows;
+    g->slider_b = MIN(rows, (int)((g->value + g->page) * (size_t)rows / range));
     if (g->slider_b <= g->slider_a) g->slider_b = g->slider_a + 1;
-    if (g->slider_b > rows) {
-        g->slider_b = rows;
-        g->slider_a = g->slider_b - 1;
-    }
+    if (g->slider_b > rows) { g->slider_b = rows; g->slider_a = rows - 1; }
 }
 
 /* The view scrolled to visible line value (the cursor stays). */
@@ -594,174 +523,39 @@ static void scroll_row_range(const struct tab *t, const struct scroll_geom *g, s
     }
 }
 
-/* The visual rows covered by a single cell of the minimap. */
-static void minimap_lines(const struct scroll_geom *g, int row, size_t *first, size_t *count)
-{
-    size_t a = (size_t)row * g->total / (size_t)g->doc_rows, b = (size_t)(row + 1) * g->total / (size_t)g->doc_rows;
-    *first = a;
-    *count = b > a ? b - a : 1;
-}
-
-/* The key of view s's mini-map as drawn at geometry g (read at draw time and
- * again when the colours are stored: the same values). */
-static struct minimap_key minimap_key_of(int s, struct tab *t, const struct scroll_geom *g)
-{
-    struct minimap_key k;
-    memset(&k, 0, sizeof k);
-    k.doc = t->doc;
-    k.version = ui_of(t->doc)->version;
-    k.total = g->total;
-    k.rows = g->doc_rows;
-    k.cols = g->w;
-    k.h = g->h;
-    k.width = g->width;
-    k.light = theme_is_light();
-    k.folds = g->width ? scroll_index[s].folds : 0;
-    return k;
-}
-
-static void minimap_build(int s, struct tab *t, const struct scroll_geom *g, struct minimap_cache *c)
-{
-    struct doc *d = t->doc;
-    struct docui *u = ui_of(d);
-    int cols = g->w - 1, rows = g->doc_rows;
-    size_t cells = (size_t)rows * (size_t)g->w;
-    uint32_t *out = malloc(cells * sizeof *out);
-    unsigned char *marks = calloc((size_t)rows, 1);
-    if (!out || !marks || cols < 1) {
-        free(out);
-        free(marks);
-        return;
-    }
-    int per_col = (MINIMAP_CHARS + cols - 1) / cols;
-    enum { COLOURS = 8 };
-    struct column {
-        uint32_t colour[COLOURS];
-        int count[COLOURS], ncolours, filled;
-    } *column = calloc((size_t)cols, sizeof *column);
-    if (!column) {
-        free(out);
-        free(marks);
-        return;
-    }
-    for (int r = 0; r < rows; r++) {
-        size_t first, count, slots = 0;
-        minimap_lines(g, r, &first, &count);
-        size_t step = count > MINIMAP_SAMPLE ? count / MINIMAP_SAMPLE : 1;
-        memset(column, 0, (size_t)cols * sizeof *column);
-        for (size_t i = 0; i < count; i += step) {
-            size_t ls, le;
-            scroll_row_range(t, g, first + i, &ls, &le);
-            size_t end = le - ls > MINIMAP_CHARS * 4 ? ls + MINIMAP_CHARS * 4 : le;
-            uint32_t *colour = d->syntax && end > ls ? colours_of(d, ls, end) : NULL;
-            int x = 0;
-            slots += (size_t)per_col;
-            for (size_t p = ls; p < end && x < MINIMAP_CHARS;) {
-                int w;
-                uint32_t cp;
-                size_t next = cluster(d, p, end, x, &w, &cp);
-                if (cp != ' ' && cp != '\t') {
-                    struct column *k = &column[x / per_col < cols ? x / per_col : cols - 1];
-                    uint32_t fg = colour ? colour[p - ls] : C_TEXT;
-                    int j = 0;
-                    while (j < k->ncolours && k->colour[j] != fg) j++;
-                    if (j == k->ncolours && j < COLOURS) {
-                        k->colour[j] = fg;
-                        k->ncolours++;
-                    }
-                    if (j < k->ncolours) k->count[j]++;
-                    k->filled++;
-                }
-                x += w;
-                p = next;
-            }
-            free(colour);
-        }
-        for (int c = 0; c < cols; c++) {
-            const struct column *k = &column[c];
-            uint32_t bg = C_BG;
-            if (k->filled) {
-                int best = 0;
-                for (int j = 1; j < k->ncolours; j++) {
-                    if (k->count[j] > k->count[best]) best = j;
-                }
-                /* As dense as its characters are, half of them full. */
-                size_t amount = slots ? (size_t)k->filled * 2 * 255 / slots : 255;
-                bg = colour_mix(C_BG, k->colour[best], amount > 255 ? 255 : amount < 96 ? 96 : (int)amount);
-            }
-            out[(size_t)r * (size_t)g->w + 1 + (size_t)c] = bg;
-        }
-        out[(size_t)r * (size_t)g->w] = C_BG;
-    }
-    free(column);
-    /* The line modification markers, as the margin of the mini-map's pixmap. */
-    if (d->buf.lines < 50000) {
-        lines_sync(d);
-        for (size_t i = 0; i < u->lines.n; i++) {
-            size_t vis = scroll_value(t, g, line_of(d, u->lines.at[i]), 0);
-            int r = (int)(vis * (size_t)rows / (g->total ? g->total : 1));
-            if (r < rows) marks[r] |= u->lines.flag[i];
-        }
-    }
-    free(c->cells);
-    free(c->marks);
-    c->key = minimap_key_of(s, t, g);
-    c->cells = out;
-    c->marks = marks;
-}
-
-/* The rows of the marks (bookmarks; Find All's and Replace All's matches as
- * SearchMatch marks, in the normal text colour) over rows cells. */
-static void scroll_marks(struct tab *t, const struct scroll_geom *g, int rows, uint32_t *mark)
-{
-    struct doc *d = t->doc;
-    struct docui *u = ui_of(d);
-    size_t lines = g->total > 1 ? g->total - 1 : 1;
-    for (int r = 0; r < rows; r++) mark[r] = 0;
-    for (size_t i = 0; i < u->nhl; i++) {
-        size_t line = line_of(d, u->hl[2 * i]);
-        int sub = 0, x;
-        if (g->width && fold_line(t, line) == line) place_of(t, g->width, u->hl[2 * i], &sub, &x);
-        size_t vis = scroll_value(t, g, line, sub);
-        int r = (int)((double)(rows - 1) * (double)vis / (double)lines + 0.5);
-        if (r >= 0 && r < rows) mark[r] = C_TEXT;
-    }
-    for (size_t i = 0; i < u->bookmarks.n; i++) {
-        size_t vis = scroll_value(t, g, line_of(d, u->bookmarks.at[i]), 0);
-        int r = (int)((double)(rows - 1) * (double)vis / (double)lines + 0.5);
-        if (r >= 0 && r < rows) mark[r] = C_BOOKMARK;
-    }
-}
-
 static const uint32_t *scroll_marks_cached(int s, struct tab *t, const struct scroll_geom *g, int rows)
 {
     if (rows <= 0) return NULL;
     struct scroll_marks_cache *mc = &scroll_marks_cache[s];
-    struct docui *u = ui_of(t->doc);
+    struct doc *d = t->doc;
+    struct docui *u = ui_of(d);
     struct scroll_marks_key key;
     memset(&key, 0, sizeof key); /* compared whole, as struct minimap_key */
-    key.doc = t->doc;
-    key.version = u->version;
-    key.hl_gen = u->hl_gen;
-    key.bm_gen = u->bm_gen;
-    key.hl_ptr = u->hl;
-    key.nhl = u->nhl;
-    key.nbookmarks = u->bookmarks.n;
-    key.total = g->total;
+    key.doc = d; key.version = u->version; key.hl_gen = u->hl_gen; key.bm_gen = u->bm_gen;
+    key.hl_ptr = u->hl; key.nhl = u->nhl; key.nbookmarks = u->bookmarks.n; key.total = g->total;
     key.folds = g->width ? scroll_index[s].folds : scroll_fold_hash(fold_sync(t));
-    key.rows = rows;
-    key.h = g->h;
-    key.width = g->width;
-    key.c_text = C_TEXT;
-    key.c_bookmark = C_BOOKMARK;
+    key.rows = rows; key.h = g->h; key.width = g->width; key.c_text = C_TEXT; key.c_bookmark = C_BOOKMARK;
     if (mc->marks && memcmp(&mc->key, &key, sizeof key) == 0) return mc->marks;
     if (rows > mc->cap) {
         uint32_t *buf = realloc(mc->marks, (size_t)rows * sizeof *buf);
         if (!buf) return NULL;
-        mc->marks = buf;
-        mc->cap = rows;
+        mc->marks = buf; mc->cap = rows;
     }
-    scroll_marks(t, g, rows, mc->marks);
+    /* Bookmarks and Find/Replace All matches over rows cells. */
+    size_t lines = g->total > 1 ? g->total - 1 : 1;
+    memset(mc->marks, 0, (size_t)rows * sizeof *mc->marks);
+    for (size_t i = 0; i < u->nhl; i++) {
+        size_t line = line_of(d, u->hl[2 * i]);
+        int sub = 0, x;
+        if (g->width && fold_line(t, line) == line) place_of(t, g->width, u->hl[2 * i], &sub, &x);
+        int r = (int)((double)(rows - 1) * (double)scroll_value(t, g, line, sub) / (double)lines + 0.5);
+        if (r >= 0 && r < rows) mc->marks[r] = C_TEXT;
+    }
+    for (size_t i = 0; i < u->bookmarks.n; i++) {
+        size_t vis = scroll_value(t, g, line_of(d, u->bookmarks.at[i]), 0);
+        int r = (int)((double)(rows - 1) * (double)vis / (double)lines + 0.5);
+        if (r >= 0 && r < rows) mc->marks[r] = C_BOOKMARK;
+    }
     mc->key = key;
     return mc->marks;
 }
@@ -784,8 +578,75 @@ static void draw_scrollbar(int s, struct tab *t)
         return;
     }
     struct minimap_cache *c = &minimap_cache[s];
-    struct minimap_key key = minimap_key_of(s, t, &g);
-    if (!c->cells || memcmp(&c->key, &key, sizeof key) != 0) minimap_build(s, t, &g, c);
+    struct minimap_key key;
+    memset(&key, 0, sizeof key);
+    key.doc = t->doc; key.version = ui_of(t->doc)->version; key.total = g.total;
+    key.rows = g.doc_rows; key.cols = g.w; key.h = g.h; key.width = g.width;
+    key.light = theme_is_light(); key.folds = g.width ? scroll_index[s].folds : 0;
+    if (!c->cells || memcmp(&c->key, &key, sizeof key) != 0) {
+        struct doc *d = t->doc;
+        struct docui *u = ui_of(d);
+        int cols = g.w - 1, rows = g.doc_rows;
+        uint32_t *out = cols >= 1 ? malloc((size_t)rows * (size_t)g.w * sizeof *out) : NULL;
+        unsigned char *marks = out ? calloc((size_t)rows, 1) : NULL;
+        enum { COLOURS = 8 };
+        struct column { uint32_t colour[COLOURS]; int count[COLOURS], ncolours, filled; } *column = marks ? calloc((size_t)cols, sizeof *column) : NULL;
+        if (column) {
+            int per_col = (MINIMAP_CHARS + cols - 1) / cols;
+            for (int r = 0; r < rows; r++) {
+                size_t first = (size_t)r * g.total / (size_t)rows, b = (size_t)(r + 1) * g.total / (size_t)rows;
+                size_t count = b > first ? b - first : 1, slots = 0;
+                size_t step = count > MINIMAP_SAMPLE ? count / MINIMAP_SAMPLE : 1;
+                memset(column, 0, (size_t)cols * sizeof *column);
+                for (size_t i = 0; i < count; i += step) {
+                    size_t ls, le;
+                    scroll_row_range(t, &g, first + i, &ls, &le);
+                    size_t end = le - ls > MINIMAP_CHARS * 4 ? ls + MINIMAP_CHARS * 4 : le;
+                    uint32_t *colour = d->syntax && end > ls ? colours_of(d, ls, end) : NULL;
+                    int x = 0; slots += (size_t)per_col;
+                    for (size_t p = ls; p < end && x < MINIMAP_CHARS;) {
+                        int w; uint32_t cp; size_t next = cluster(d, p, end, x, &w, &cp);
+                        if (cp != ' ' && cp != '\t') {
+                            struct column *k = &column[x / per_col < cols ? x / per_col : cols - 1];
+                            uint32_t fg = colour ? colour[p - ls] : C_TEXT;
+                            int j = 0;
+                            while (j < k->ncolours && k->colour[j] != fg) j++;
+                            if (j == k->ncolours && j < COLOURS) { k->colour[j] = fg; k->ncolours++; }
+                            if (j < k->ncolours) k->count[j]++;
+                            k->filled++;
+                        }
+                        x += w; p = next;
+                    }
+                    free(colour);
+                }
+                for (int col = 0; col < cols; col++) {
+                    const struct column *k = &column[col];
+                    uint32_t bg = C_BG;
+                    if (k->filled) {
+                        int best = 0;
+                        for (int j = 1; j < k->ncolours; j++) if (k->count[j] > k->count[best]) best = j;
+                        /* As dense as its characters are, half of them full. */
+                        size_t amount = slots ? (size_t)k->filled * 2 * 255 / slots : 255;
+                        bg = colour_mix(C_BG, k->colour[best], amount > 255 ? 255 : amount < 96 ? 96 : (int)amount);
+                    }
+                    out[(size_t)r * (size_t)g.w + 1 + (size_t)col] = bg;
+                }
+                out[(size_t)r * (size_t)g.w] = C_BG;
+            }
+            free(column);
+            /* The line modification markers, as the margin of the mini-map's pixmap. */
+            if (d->buf.lines < 50000) {
+                lines_sync(d);
+                for (size_t i = 0; i < u->lines.n; i++) {
+                    size_t vis = scroll_value(t, &g, line_of(d, u->lines.at[i]), 0);
+                    int r = (int)(vis * (size_t)rows / (g.total ? g.total : 1));
+                    if (r < rows) marks[r] |= u->lines.flag[i];
+                }
+            }
+            free(c->cells); free(c->marks);
+            c->key = key; c->cells = out; c->marks = marks;
+        } else { free(out); free(marks); }
+    }
     const uint32_t *mark = t->marks ? scroll_marks_cached(s, t, &g, g.doc_rows) : NULL;
     uint32_t slider = colour_mix(C_BG, C_FOCUS, 50); /* the slider: the highlight colour, alpha 50 */
     for (int r = 0; r < g.h; r++) {
@@ -966,44 +827,6 @@ static void preview_draw(void)
  * Auto Brackets (on by default) and Chars To Enclose Selection (<>(){}[]'"),
  * as typeChars, skipAutoBrace and backspace do them.
  */
-static int ab_closing(int c)
-{
-    return c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : c == '\'' || c == '"' ? c : 0;
-}
-
-static int ab_mirror(int c)
-{
-    const char *pairs = "()[]{}<>";
-    const char *p = strchr(pairs, c);
-    return p && c ? pairs[(p - pairs) ^ 1] : c;
-}
-
-/* skipAutoBrace: a ' in text that is spell checked (comments, strings, a
- * document without a language) is an apostrophe; a quote that balances the
- * ones (not escaped) before it on the line closes them. */
-static int ab_skip(struct doc *d, int closing, size_t pos)
-{
-    if (closing != '\'' && closing != '"') return 0;
-    if (closing == '\'') {
-        if (!d->syntax || d->lang == syntax_by_name("Markdown")) return 1;
-        if (pos >= 2) {
-            const char *capture = syntax_capture_at(d->syntax, &d->buf, pos - 2);
-            if (strncmp(capture, "comment", 7) == 0 || strncmp(capture, "string", 6) == 0 ||
-                strncmp(capture, "text", 4) == 0 || strncmp(capture, "markup", 6) == 0) {
-                return 1;
-            }
-        }
-    }
-    size_t ls = line_start(d, line_of(d, pos)), count = 0;
-    for (size_t p = ls; p < pos; p++) {
-        if (byte_at(d, p) != closing) continue;
-        size_t slashes = 0;
-        while (p - slashes > ls && byte_at(d, p - slashes - 1) == '\\') slashes++;
-        count += slashes % 2 == 0;
-    }
-    return count % 2 == 0;
-}
-
 static int auto_brackets(int s, struct tab *t, const char *text, size_t len, int *closing)
 {
     struct doc *d = t->doc;
@@ -1019,7 +842,7 @@ static int auto_brackets(int s, struct tab *t, const char *text, size_t len, int
         }
     }
     if (len == 1) {
-        *closing = ab_closing(typed);
+        *closing = typed == '(' ? ')' : typed == '[' ? ']' : typed == '{' ? '}' : typed == '\'' || typed == '"' ? typed : 0;
         if (u->autobrace && u->ab_char == typed && t->cursor >= u->ab_start && t->cursor < u->ab_end &&
             byte_at(d, t->cursor) == typed) {
             u->autobrace = 0; /* the closing one of the pair just made */
@@ -1028,7 +851,8 @@ static int auto_brackets(int s, struct tab *t, const char *text, size_t len, int
         }
     }
     if (has_sel(t) && !*closing && typed && strchr("<>(){}[]'\"", typed)) {
-        *closing = ab_mirror(typed);
+        const char *pairs = "()[]{}<>", *p = strchr(pairs, typed);
+        *closing = p ? pairs[(p - pairs) ^ 1] : typed;
     }
     if (has_sel(t) && *closing) {
         /* The selection enclosed, and still selected. */
@@ -1056,7 +880,26 @@ static void auto_bracket_close(struct tab *t, int closing)
     struct doc *d = t->doc;
     struct docui *u = ui_of(d);
     size_t pos = t->cursor;
-    if (ab_skip(d, closing, pos)) return;
+    /* skipAutoBrace: ' in comments/strings/Markdown/plain text is an apostrophe;
+     * a quote that balances unescaped quotes before it on the line closes them. */
+    if (closing == '\'' || closing == '"') {
+        if (closing == '\'') {
+            if (!d->syntax || d->lang == syntax_by_name("Markdown")) return;
+            if (pos >= 2) {
+                const char *capture = syntax_capture_at(d->syntax, &d->buf, pos - 2);
+                if (strncmp(capture, "comment", 7) == 0 || strncmp(capture, "string", 6) == 0 ||
+                    strncmp(capture, "text", 4) == 0 || strncmp(capture, "markup", 6) == 0) return;
+            }
+        }
+        size_t ls = line_start(d, line_of(d, pos)), count = 0;
+        for (size_t p = ls; p < pos; p++) {
+            if (byte_at(d, p) != closing) continue;
+            size_t slashes = 0;
+            while (p - slashes > ls && byte_at(d, p - slashes - 1) == '\\') slashes++;
+            count += slashes % 2 == 0;
+        }
+        if (count % 2 == 0) return;
+    }
     u->ab_char = closing;
     size_t le = line_end(d, line_of(d, pos)), n;
     uint32_t next = pos < le ? buffer_char(&d->buf, pos, &n) : ' ';

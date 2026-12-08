@@ -239,46 +239,6 @@ static int word_in(const char *word, size_t len, const char *list, char sep)
     return 0;
 }
 
-/* name matches a pattern of exts: *.EXT or a whole name. */
-static int name_matches(const char *name, const char *exts)
-{
-    size_t n = strlen(name);
-    for (const char *p = exts; *p;) {
-        size_t w = (size_t)(strchrnul(p, ' ') - p);
-        if (w && ((p[0] == '*' && n > w - 1 && memcmp(name + n - (w - 1), p + 1, w - 1) == 0) ||
-                  (p[0] != '*' && n == w && memcmp(name, p, w) == 0))) return 1;
-        p += w + (p[w] == ' ');
-    }
-    return 0;
-}
-
-/* A modeline in line: Kate's "kate: hl NAME;" or vim's "vim: ... ft=NAME". */
-static int modeline(const char *line)
-{
-    const char *k = strstr(line, "kate:"), *hl = k ? strstr(k, " hl ") : NULL;
-    if (hl) {
-        char name[64];
-        hl += 4;
-        size_t n = strcspn(hl, ";");
-        snprintf(name, sizeof name, "%.*s", (int)(n < 63 ? n : 63), hl);
-        for (char *e = name + strlen(name); e > name && e[-1] == ' '; *--e = '\0') {}
-        int lang = syntax_by_name(name);
-        if (lang >= 0) return lang;
-    }
-    const char *v = strstr(line, "vim:");
-    if (!v) v = strstr(line, "vi:");
-    if (v) {
-        const char *ft = strstr(v, "ft=");
-        if (ft) ft += 3;
-        else if ((ft = strstr(v, "filetype="))) ft += 9;
-        if (ft) {
-            size_t n = strcspn(ft, " :\t");
-            for (int i = 0; i < NLANGS; i++) if (word_in(ft, n, langs[i].vim, ' ')) return i;
-        }
-    }
-    return -1;
-}
-
 /* The bytes [start, end) of b (at most size - 1 of them) in out, a NUL
  * after them: their count. */
 static size_t range_text(const struct buffer *b, size_t start, size_t end, char *out, size_t size)
@@ -296,16 +256,46 @@ int syntax_detect(const char *path, const struct buffer *b)
 {
     const char *base = path ? strrchr(path, '/') : NULL;
     base = base ? base + 1 : path;
-    /* Kate reads modelines in the first and last 10 lines. */
+    /* Kate reads modelines in the first and last 10 lines:
+     * Kate's "kate: hl NAME;" or vim's "vim: ... ft=NAME". */
     for (size_t i = 0; i < b->lines; i++) {
         if (i == 10 && b->lines > 20) i = b->lines - 10;
         char line[512];
         size_t start = buffer_line_start(b, i);
         range_text(b, start, start + buffer_line_length(b, i), line, sizeof line);
-        int lang = modeline(line);
-        if (lang >= 0) return lang;
+        const char *k = strstr(line, "kate:"), *hl = k ? strstr(k, " hl ") : NULL;
+        if (hl) {
+            char name[64];
+            hl += 4;
+            size_t n = strcspn(hl, ";");
+            snprintf(name, sizeof name, "%.*s", (int)(n < 63 ? n : 63), hl);
+            for (char *e = name + strlen(name); e > name && e[-1] == ' '; *--e = '\0') {}
+            int lang = syntax_by_name(name);
+            if (lang >= 0) return lang;
+        }
+        const char *v = strstr(line, "vim:");
+        if (!v) v = strstr(line, "vi:");
+        if (v) {
+            const char *ft = strstr(v, "ft=");
+            if (ft) ft += 3;
+            else if ((ft = strstr(v, "filetype="))) ft += 9;
+            if (ft) {
+                size_t n = strcspn(ft, " :\t");
+                for (int j = 0; j < NLANGS; j++) if (word_in(ft, n, langs[j].vim, ' ')) return j;
+            }
+        }
     }
-    for (int i = 0; base && i < NLANGS; i++) if (name_matches(base, langs[i].exts)) return i;
+    if (base) {
+        size_t bl = strlen(base);
+        for (int i = 0; i < NLANGS; i++) {
+            for (const char *p = langs[i].exts; *p;) {
+                size_t w = (size_t)(strchrnul(p, ' ') - p);
+                if (w && ((p[0] == '*' && bl > w - 1 && memcmp(base + bl - (w - 1), p + 1, w - 1) == 0) ||
+                          (p[0] != '*' && bl == w && memcmp(base, p, w) == 0))) return i;
+                p += w + (p[w] == ' ');
+            }
+        }
+    }
     /* #!/bin/sh, #!/usr/bin/env python3 */
     char first[256];
     range_text(b, 0, buffer_line_length(b, 0), first, sizeof first);
@@ -331,125 +321,6 @@ int syntax_detect(const char *path, const struct buffer *b)
     return -1;
 }
 
-/* The package's query, else edit's own copy. */
-static char *read_named_query(const char *folder, const char *name, size_t *len, char *from, size_t size)
-{
-    char *s = NULL;
-    snprintf(from, size, "%s/%s/%s", PACKAGED_QUERIES, folder, name);
-    if (!g_file_get_contents(from, &s, len, NULL)) {
-        snprintf(from, size, "%s/%s/%s", EDIT_QUERIES, folder, name);
-        g_file_get_contents(from, &s, len, NULL);
-    }
-    return s;
-}
-
-/* A Lua pattern as a PCRE2 one: %a and the other classes, %x escapes, and
- * the lazy repetition "-". */
-static void lua_to_pcre(const char *lua, size_t len, char *out, size_t size)
-{
-    size_t o = 0;
-    int in_set = 0;
-    for (size_t i = 0; i < len && o + 16 < size; i++) {
-        char c = lua[i];
-        if (c == '%' && i + 1 < len) {
-            static const char letters[] = "adswlupxc";
-            static const char *const classes[] = { "[:alpha:]", "[:digit:]", "[:space:]", "[:alnum:]", "[:lower:]",
-                                                   "[:upper:]", "[:punct:]", "[:xdigit:]", "[:cntrl:]" };
-            char k = lua[++i];
-            const char *letter = k ? strchr(letters, tolower((unsigned char)k)) : NULL;
-            const char *cls = letter ? classes[letter - letters] : NULL;
-            if (cls) {
-                /* %A, not a letter, inside a set is taken as %a. */
-                int neg = isupper((unsigned char)k) && !in_set;
-                o += (size_t)snprintf(out + o, size - o, in_set ? "%s%s" : "[%s%s]", neg ? "^" : "", cls);
-            } else {
-                out[o++] = '\\';
-                out[o++] = k;
-            }
-        } else if (c == '[' && !in_set) {
-            in_set = 1;
-            out[o++] = c;
-        } else if (c == ']' && in_set) {
-            in_set = 0;
-            out[o++] = c;
-        } else if (c == '-' && !in_set && i > 0) {
-            out[o++] = '*';
-            out[o++] = '?';
-        } else {
-            if (!in_set && strchr("\\{}|", c)) {
-                out[o++] = '\\';
-            }
-            out[o++] = c;
-        }
-    }
-    out[o] = '\0';
-}
-
-static pcre2_code *compile(const char *pattern)
-{
-    int code;
-    PCRE2_SIZE offset;
-    pcre2_code *re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, PCRE2_UTF | PCRE2_MATCH_INVALID_UTF,
-                                   &code, &offset, NULL);
-    if (re) pcre2_jit_compile(re, PCRE2_JIT_COMPLETE);
-    return re;
-}
-
-/* The predicates of each pattern, ready to check. */
-static void prepare(struct loaded *l)
-{
-    uint32_t n = ts_query_pattern_count(l->query);
-    l->patterns = calloc(n ? n : 1, sizeof *l->patterns);
-    for (uint32_t i = 0; l->patterns && i < n; i++) {
-        uint32_t count;
-        const TSQueryPredicateStep *st = ts_query_predicates_for_pattern(l->query, i, &count);
-        for (uint32_t k = 0; k < count;) {
-            uint32_t end = k;
-            while (end < count && st[end].type != TSQueryPredicateStepTypeDone) end++;
-            if (end > k + 1 && st[k].type == TSQueryPredicateStepTypeString &&
-                st[k + 1].type == TSQueryPredicateStepTypeCapture) {
-                uint32_t nl;
-                const char *base = ts_query_string_value_for_id(l->query, st[k].value_id, &nl);
-                struct predicate p = { .capture = st[k + 1].value_id, .other = -1 };
-                for (;;) {
-                    if (strncmp(base, "not-", 4) == 0) { p.negate = 1; base += 4; }
-                    else if (strncmp(base, "any-", 4) == 0 && strcmp(base, "any-of?") != 0) { p.any = 1; base += 4; }
-                    else break;
-                }
-                int ok = 0;
-                if (strcmp(base, "eq?") == 0 && end == k + 3) {
-                    p.kind = PRED_EQ;
-                    if (st[k + 2].type == TSQueryPredicateStepTypeCapture) p.other = (int)st[k + 2].value_id;
-                    else { uint32_t vl; p.text = strdup(ts_query_string_value_for_id(l->query, st[k + 2].value_id, &vl)); }
-                    ok = 1;
-                } else if ((strcmp(base, "match?") == 0 || strcmp(base, "lua-match?") == 0 ||
-                            strcmp(base, "vim-match?") == 0) && end == k + 3 &&
-                           st[k + 2].type == TSQueryPredicateStepTypeString) {
-                    uint32_t vl;
-                    const char *re = ts_query_string_value_for_id(l->query, st[k + 2].value_id, &vl);
-                    p.kind = PRED_MATCH;
-                    if (strcmp(base, "lua-match?") == 0) { char conv[1024]; lua_to_pcre(re, vl, conv, sizeof conv); p.re = compile(conv); }
-                    else p.re = compile(re);
-                    ok = p.re != NULL;
-                } else if (strcmp(base, "any-of?") == 0 && end > k + 2) {
-                    p.kind = PRED_ANY_OF;
-                    p.words = calloc(end - k - 2, sizeof *p.words);
-                    for (uint32_t w = k + 2; p.words && w < end; w++) {
-                        uint32_t vl;
-                        if (st[w].type == TSQueryPredicateStepTypeString)
-                            p.words[p.nwords++] = strdup(ts_query_string_value_for_id(l->query, st[w].value_id, &vl));
-                    }
-                    ok = p.words != NULL;
-                }
-                struct pattern *pt = &l->patterns[i];
-                struct predicate *more = ok ? realloc(pt->p, (size_t)(pt->n + 1) * sizeof *more) : NULL;
-                if (more) { pt->p = more; pt->p[pt->n++] = p; }
-            }
-            k = end + 1;
-        }
-    }
-}
-
 /* Common query inheritance header used by tree-sitter query packages: both
  * highlights.scm and folds.scm follow "; inherits: parent" lines. An
  * unavailable optional parent is skipped; a bounded recursion also prevents
@@ -459,7 +330,14 @@ static char *read_inherited_query(const char *folder, const char *name, size_t *
 {
     if (depth > 8) return NULL;
     char local_from[512];
-    char *source = read_named_query(folder, name, len, from ? from : local_from, from ? from_size : sizeof local_from);
+    char *dst = from ? from : local_from;
+    size_t dsz = from ? from_size : sizeof local_from;
+    char *source = NULL;
+    snprintf(dst, dsz, "%s/%s/%s", PACKAGED_QUERIES, folder, name);
+    if (!g_file_get_contents(dst, &source, len, NULL)) {
+        snprintf(dst, dsz, "%s/%s/%s", EDIT_QUERIES, folder, name);
+        g_file_get_contents(dst, &source, len, NULL);
+    }
     if (!source) return NULL;
     const char *header = strstr(source, "; inherits:");
     if (header) {
@@ -498,7 +376,86 @@ static int load_query(struct loaded *l, const TSLanguage *language, const char *
     l->query = ts_query_new(language, source, (uint32_t)len, &offset, &error);
     g_free(source);
     if (!l->query) { snprintf(l->why, sizeof l->why, "%.500s: query error %d at byte %u", from, (int)error, offset); return -1; }
-    prepare(l);
+    /* Prepare the predicates of each pattern so holds() only checks them. */
+    uint32_t np = ts_query_pattern_count(l->query);
+    l->patterns = calloc(np ? np : 1, sizeof *l->patterns);
+    for (uint32_t i = 0; l->patterns && i < np; i++) {
+        uint32_t count;
+        const TSQueryPredicateStep *st = ts_query_predicates_for_pattern(l->query, i, &count);
+        for (uint32_t k = 0; k < count;) {
+            uint32_t end = k;
+            while (end < count && st[end].type != TSQueryPredicateStepTypeDone) end++;
+            if (end > k + 1 && st[k].type == TSQueryPredicateStepTypeString &&
+                st[k + 1].type == TSQueryPredicateStepTypeCapture) {
+                uint32_t nl;
+                const char *base = ts_query_string_value_for_id(l->query, st[k].value_id, &nl);
+                struct predicate p = { .capture = st[k + 1].value_id, .other = -1 };
+                for (;;) {
+                    if (strncmp(base, "not-", 4) == 0) { p.negate = 1; base += 4; }
+                    else if (strncmp(base, "any-", 4) == 0 && strcmp(base, "any-of?") != 0) { p.any = 1; base += 4; }
+                    else break;
+                }
+                int ok = 0;
+                if (strcmp(base, "eq?") == 0 && end == k + 3) {
+                    p.kind = PRED_EQ;
+                    if (st[k + 2].type == TSQueryPredicateStepTypeCapture) p.other = (int)st[k + 2].value_id;
+                    else { uint32_t vl; p.text = strdup(ts_query_string_value_for_id(l->query, st[k + 2].value_id, &vl)); }
+                    ok = 1;
+                } else if ((strcmp(base, "match?") == 0 || strcmp(base, "lua-match?") == 0 ||
+                            strcmp(base, "vim-match?") == 0) && end == k + 3 &&
+                           st[k + 2].type == TSQueryPredicateStepTypeString) {
+                    uint32_t vl;
+                    const char *re = ts_query_string_value_for_id(l->query, st[k + 2].value_id, &vl);
+                    char conv[1024];
+                    if (strcmp(base, "lua-match?") == 0) {
+                        /* Convert Lua pattern (%a classes, %x escapes, lazy "-") to PCRE2. */
+                        static const char letters[] = "adswlupxc";
+                        static const char *const classes[] = { "[:alpha:]", "[:digit:]", "[:space:]", "[:alnum:]",
+                                                               "[:lower:]", "[:upper:]", "[:punct:]", "[:xdigit:]", "[:cntrl:]" };
+                        size_t o = 0;
+                        int in_set = 0;
+                        for (size_t j = 0; j < vl && o + 16 < sizeof conv; j++) {
+                            char c = re[j];
+                            if (c == '%' && j + 1 < vl) {
+                                char kc = re[++j];
+                                const char *letter = kc ? strchr(letters, tolower((unsigned char)kc)) : NULL;
+                                if (letter) {
+                                    int neg = isupper((unsigned char)kc) && !in_set;
+                                    o += (size_t)snprintf(conv + o, sizeof conv - o, in_set ? "%s%s" : "[%s%s]",
+                                                          neg ? "^" : "", classes[letter - letters]);
+                                } else { conv[o++] = '\\'; conv[o++] = kc; }
+                            } else if (c == '[' && !in_set) { in_set = 1; conv[o++] = c; }
+                            else if (c == ']' && in_set) { in_set = 0; conv[o++] = c; }
+                            else if (c == '-' && !in_set && j > 0) { conv[o++] = '*'; conv[o++] = '?'; }
+                            else { if (!in_set && strchr("\\{}|", c)) conv[o++] = '\\'; conv[o++] = c; }
+                        }
+                        conv[o] = '\0';
+                        re = conv;
+                    }
+                    int code;
+                    PCRE2_SIZE err_off;
+                    p.kind = PRED_MATCH;
+                    p.re = pcre2_compile((PCRE2_SPTR)re, PCRE2_ZERO_TERMINATED, PCRE2_UTF | PCRE2_MATCH_INVALID_UTF,
+                                         &code, &err_off, NULL);
+                    if (p.re) pcre2_jit_compile(p.re, PCRE2_JIT_COMPLETE);
+                    ok = p.re != NULL;
+                } else if (strcmp(base, "any-of?") == 0 && end > k + 2) {
+                    p.kind = PRED_ANY_OF;
+                    p.words = calloc(end - k - 2, sizeof *p.words);
+                    for (uint32_t w = k + 2; p.words && w < end; w++) {
+                        uint32_t vl;
+                        if (st[w].type == TSQueryPredicateStepTypeString)
+                            p.words[p.nwords++] = strdup(ts_query_string_value_for_id(l->query, st[w].value_id, &vl));
+                    }
+                    ok = p.words != NULL;
+                }
+                struct pattern *pt = &l->patterns[i];
+                struct predicate *more = ok ? realloc(pt->p, (size_t)(pt->n + 1) * sizeof *more) : NULL;
+                if (more) { pt->p = more; pt->p[pt->n++] = p; }
+            }
+            k = end + 1;
+        }
+    }
     return 0;
 }
 
@@ -658,33 +615,6 @@ int syntax_parse(struct syntax *s, struct buffer *b, int budget_ms)
     return 1;
 }
 
-static int check_one(const struct buffer *b, const struct predicate *p, const TSQueryMatch *m, TSNode node)
-{
-    char text[1024];
-    size_t len = range_text(b, ts_node_start_byte(node), ts_node_end_byte(node), text, sizeof text);
-    int ok = 0;
-    if (p->kind == PRED_EQ) {
-        if (p->other >= 0) {
-            for (uint16_t c = 0; c < m->capture_count; c++) {
-                if (m->captures[c].index == (uint32_t)p->other) {
-                    char other[1024];
-                    TSNode o = m->captures[c].node;
-                    size_t ol = range_text(b, ts_node_start_byte(o), ts_node_end_byte(o), other, sizeof other);
-                    ok = ol == len && memcmp(other, text, len) == 0;
-                    break;
-                }
-            }
-        } else ok = strcmp(text, p->text) == 0;
-    } else if (p->kind == PRED_MATCH) {
-        pcre2_match_data *md = pcre2_match_data_create_from_pattern(p->re, NULL);
-        ok = md && pcre2_match(p->re, (PCRE2_SPTR)text, len, 0, 0, md, NULL) >= 0;
-        pcre2_match_data_free(md);
-    } else {
-        for (int w = 0; w < p->nwords && !ok; w++) ok = strcmp(text, p->words[w]) == 0;
-    }
-    return p->negate ? !ok : ok;
-}
-
 /* The pattern of match m holds for its text. */
 static int holds(const struct loaded *l, const struct buffer *b, const TSQueryMatch *m)
 {
@@ -696,7 +626,30 @@ static int holds(const struct loaded *l, const struct buffer *b, const TSQueryMa
         for (uint16_t c = 0; c < m->capture_count; c++) {
             if (m->captures[c].index != p->capture) continue;
             seen = 1;
-            int ok = check_one(b, p, m, m->captures[c].node);
+            TSNode node = m->captures[c].node;
+            char text[1024];
+            size_t len = range_text(b, ts_node_start_byte(node), ts_node_end_byte(node), text, sizeof text);
+            int ok = 0;
+            if (p->kind == PRED_EQ) {
+                if (p->other >= 0) {
+                    for (uint16_t j = 0; j < m->capture_count; j++) {
+                        if (m->captures[j].index == (uint32_t)p->other) {
+                            char other[1024];
+                            TSNode o = m->captures[j].node;
+                            size_t ol = range_text(b, ts_node_start_byte(o), ts_node_end_byte(o), other, sizeof other);
+                            ok = ol == len && memcmp(other, text, len) == 0;
+                            break;
+                        }
+                    }
+                } else ok = strcmp(text, p->text) == 0;
+            } else if (p->kind == PRED_MATCH) {
+                pcre2_match_data *md = pcre2_match_data_create_from_pattern(p->re, NULL);
+                ok = md && pcre2_match(p->re, (PCRE2_SPTR)text, len, 0, 0, md, NULL) >= 0;
+                pcre2_match_data_free(md);
+            } else {
+                for (int w = 0; w < p->nwords && !ok; w++) ok = strcmp(text, p->words[w]) == 0;
+            }
+            if (p->negate) ok = !ok;
             any |= ok;
             all &= ok;
         }
@@ -753,50 +706,6 @@ static void add_fold(struct folding *f, struct buffer *b, size_t start, size_t e
     f->v[f->n++] = (struct syntax_fold){ start, end, first, last, SIZE_MAX, 0 };
 }
 
-/* Iterative cursor traversal avoids C stack exhaustion on deeply nested or
- * adversarial input. Error/missing nodes themselves are never fold regions. */
-static void node_folds(struct syntax *s, struct buffer *b, struct folding *f)
-{
-    TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
-    for (;;) {
-        TSNode node = ts_tree_cursor_current_node(&walk);
-        const char *type = ts_node_type(node);
-        if (ts_node_is_named(node) && !ts_node_is_error(node) && !ts_node_is_missing(node) &&
-            word_in(type, strlen(type), fold_types[s->lang], ' '))
-            add_fold(f, b, ts_node_start_byte(node), ts_node_end_byte(node));
-        if (f->failed) break;
-        if (ts_tree_cursor_goto_first_child(&walk)) continue;
-        while (!ts_tree_cursor_goto_next_sibling(&walk)) {
-            if (!ts_tree_cursor_goto_parent(&walk)) { ts_tree_cursor_delete(&walk); return; }
-        }
-    }
-    ts_tree_cursor_delete(&walk);
-}
-
-/* Standard @fold captures, with predicates checked just as highlights are.
- * Unrecognized/private captures are NOT regions. */
-static void query_folds(struct syntax *s, struct buffer *b, struct folding *f)
-{
-    const struct loaded *q = loaded[s->lang].folds;
-    TSQueryCursor *cur = ts_query_cursor_new();
-    if (!cur) { f->failed = 1; return; }
-    ts_query_cursor_exec(cur, q->query, ts_tree_root_node(s->tree));
-    TSQueryMatch m;
-    while (!f->failed && ts_query_cursor_next_match(cur, &m)) {
-        if (!holds(q, b, &m)) continue;
-        for (uint16_t c = 0; c < m.capture_count; c++) {
-            uint32_t len;
-            const char *name = ts_query_capture_name_for_id(q->query, m.captures[c].index, &len);
-            if ((len == 4 && strncmp(name, "fold", 4) == 0) || (len > 5 && strncmp(name, "fold.", 5) == 0)) {
-                TSNode n = m.captures[c].node;
-                if (!ts_node_is_error(n) && !ts_node_is_missing(n))
-                    add_fold(f, b, ts_node_start_byte(n), ts_node_end_byte(n));
-            }
-        }
-    }
-    ts_query_cursor_delete(cur);
-}
-
 /* Order nested intervals from their start, with the containing range first. */
 static int range_order(size_t a, size_t z, size_t b, size_t y)
 {
@@ -816,8 +725,46 @@ size_t syntax_folds(struct syntax *s, struct buffer *b, const struct syntax_fold
     if (!s || s->dirty || s->off || !s->tree || !b) return 0;
     if (!s->folds_ready) {
         struct folding f = { 0 };
-        if (loaded[s->lang].folds) query_folds(s, b, &f);
-        else node_folds(s, b, &f);
+        const struct loaded *q = loaded[s->lang].folds;
+        if (q) {
+            /* Standard @fold captures, with predicates checked just as highlights are. */
+            TSQueryCursor *cur = ts_query_cursor_new();
+            if (!cur) f.failed = 1;
+            else {
+                ts_query_cursor_exec(cur, q->query, ts_tree_root_node(s->tree));
+                TSQueryMatch m;
+                while (!f.failed && ts_query_cursor_next_match(cur, &m)) {
+                    if (!holds(q, b, &m)) continue;
+                    for (uint16_t c = 0; c < m.capture_count; c++) {
+                        uint32_t len;
+                        const char *name = ts_query_capture_name_for_id(q->query, m.captures[c].index, &len);
+                        if ((len == 4 && strncmp(name, "fold", 4) == 0) || (len > 5 && strncmp(name, "fold.", 5) == 0)) {
+                            TSNode n = m.captures[c].node;
+                            if (!ts_node_is_error(n) && !ts_node_is_missing(n))
+                                add_fold(&f, b, ts_node_start_byte(n), ts_node_end_byte(n));
+                        }
+                    }
+                }
+                ts_query_cursor_delete(cur);
+            }
+        } else {
+            /* Iterative cursor traversal avoids C stack exhaustion on deeply nested input. */
+            TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
+            for (;;) {
+                TSNode node = ts_tree_cursor_current_node(&walk);
+                const char *type = ts_node_type(node);
+                if (ts_node_is_named(node) && !ts_node_is_error(node) && !ts_node_is_missing(node) &&
+                    word_in(type, strlen(type), fold_types[s->lang], ' '))
+                    add_fold(&f, b, ts_node_start_byte(node), ts_node_end_byte(node));
+                if (f.failed) break;
+                if (ts_tree_cursor_goto_first_child(&walk)) continue;
+                while (!ts_tree_cursor_goto_next_sibling(&walk)) {
+                    if (!ts_tree_cursor_goto_parent(&walk)) goto walk_done;
+                }
+            }
+        walk_done:
+            ts_tree_cursor_delete(&walk);
+        }
         if (f.failed) { free(f.v); return 0; } /* retry on the next request, never publish half a tree */
         if (f.n > 1) qsort(f.v, f.n, sizeof *f.v, fold_order);
         size_t n = 0, parent = SIZE_MAX;
@@ -956,34 +903,26 @@ static void paint_inline(struct syntax *s, const struct buffer *b, TSTreeCursor 
     ts_tree_cursor_goto_parent(walk);
 }
 
-static void colours(struct syntax *s, const struct buffer *b, size_t start, size_t end, uint32_t *colour,
-                    uint8_t *styles, const char **names)
-{
-    if (start >= end) return;
-    uint32_t normal = colour ? theme_rgb(THEME_FG, COLOUR_NORMAL) : COLOUR_NORMAL;
-    for (size_t i = 0; i < end - start; i++) {
-        if (colour) colour[i] = normal;
-        if (styles) styles[i] = 0;
-        if (names) names[i] = "";
-    }
-    if (!s || s->off || !s->tree || !b) return;
-    size_t count;
-    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), b, start, end, &count);
-    paint(spans, count, start, end, colour, styles, names);
-    free(spans);
-    if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
-        TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
-        paint_inline(s, b, &walk, start, end, colour, styles, names);
-        ts_tree_cursor_delete(&walk);
-    }
-}
-
 int syntax_paint(struct syntax *s, const struct buffer *buf, size_t from, size_t to,
                  uint32_t *colour, unsigned char *styles)
 {
     if ((!colour && !styles) || from >= to) return 0;
-    colours(s, buf, from, to, colour, styles, NULL);
-    return s && !s->off && s->tree && buf ? 1 : 0;
+    uint32_t normal = colour ? theme_rgb(THEME_FG, COLOUR_NORMAL) : COLOUR_NORMAL;
+    for (size_t i = 0; i < to - from; i++) {
+        if (colour) colour[i] = normal;
+        if (styles) styles[i] = 0;
+    }
+    if (!s || s->off || !s->tree || !buf) return 0;
+    size_t count;
+    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), buf, from, to, &count);
+    paint(spans, count, from, to, colour, styles, NULL);
+    free(spans);
+    if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
+        TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
+        paint_inline(s, buf, &walk, from, to, colour, styles, NULL);
+        ts_tree_cursor_delete(&walk);
+    }
+    return 1;
 }
 
 void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end, uint32_t *colour)
@@ -993,8 +932,16 @@ void syntax_colours(struct syntax *s, struct buffer *b, size_t start, size_t end
 
 const char *syntax_capture_at(struct syntax *s, struct buffer *b, size_t at)
 {
-    uint32_t c;
     const char *name = "";
-    colours(s, b, at, at + 1, &c, NULL, &name);
+    if (!s || s->off || !s->tree || !b) return name;
+    size_t count;
+    struct span *spans = spans_of(&loaded[s->lang], ts_tree_root_node(s->tree), b, at, at + 1, &count);
+    paint(spans, count, at, at + 1, NULL, NULL, &name);
+    free(spans);
+    if (s->inline_parser && loaded[MARKDOWN_INLINE].query) {
+        TSTreeCursor walk = ts_tree_cursor_new(ts_tree_root_node(s->tree));
+        paint_inline(s, b, &walk, at, at + 1, NULL, NULL, &name);
+        ts_tree_cursor_delete(&walk);
+    }
     return name;
 }

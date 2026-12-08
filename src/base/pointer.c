@@ -38,6 +38,7 @@
 
 #include "file-io.h"
 #include "internal.h"
+#include "monitor-layout.h"
 #include "include/wayland-backend.h"
 
 #define QUEUE 64
@@ -81,7 +82,7 @@ int *pointer_lend(size_t *count, char paths[][POINTER_PATH], size_t max)
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
         ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
         ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
-        if (!pointer_lend_match(keys, rel, abs)) { close(fd); continue; }
+        if (!pointer_lend_match(keys, rel, abs) || input_suppressed_fd(fd)) { close(fd); continue; }
         int *p = realloc(fds, (*count + 1) * sizeof *p);
         if (!p) { close(fd); pointer_take_back(fds, *count); *count = 0; return NULL; }
         fds = p;
@@ -133,12 +134,21 @@ static int nmice, touch_hid, pen_near, timer_fd = -1, timer_armed;
 static int last_cursor_x, last_cursor_y, last_cursor_valid;
 static int away;                     /* on another program's screen: not ours to move */
 static double touch_ppmm = 4.0;      /* pixels of the picture per millimetre of the touch screen */
+#ifdef CONFIG_LIBINPUT
+static double touch_w_mm, touch_h_mm; /* the touch screen's size; ppmm follows the turn per touch */
+#endif
 static struct touch { int down; double x, y, xmm, ymm; } touches[TOUCHES];
 static enum { TOUCH_IDLE, TOUCH_PENDING, TOUCH_SCROLL, TOUCH_TWO, TOUCH_DONE } touch_state;
 static int touch_first, touch_second; /* their slots */
 static double touch_x0, touch_y0, touch_xmm0, touch_ymm0; /* where the first went down */
 static int touch_col, touch_row;     /* the cell its scrolling has reached */
 static double pinch_last;            /* finger distance (mm), or libinput's scale, last reported */
+/* Direct-mode on-screen keyboard hit-testing (screen.c): weak so pointer-only
+ * tests and process 1 link cleanly without screen.c. */
+__attribute__((weak)) int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y);
+static uint32_t osk_touch_slots;     /* touch slots currently owned by direct OSK */
+static int osk_mouse_grab;           /* 1 while BTN_LEFT press is owned by direct OSK */
+#define OSK_MOUSE_SLOT 30            /* synthetic slot id for mouse testing of direct OSK */
 
 /* The cell at (x, y) and its output: when extended, the output's own cells
  * at its native pixels, whatever output is drawn on; -1 off every output. */
@@ -425,16 +435,29 @@ static void leave(int gx, int gy)
 /* What absolute devices (touch screens, pens, absolute mice) point at, at
  * (*x, *y) and *w by *h: the picture, or when extended the first output (the
  * internal panel) in desktop coordinates, its native pixels over its scale,
- * whatever output is drawn on. */
-EVENTS static void absolute_area(int *x, int *y, int *w, int *h)
+ * whatever output is drawn on. *transform (optional) receives that output's
+ * wl_output transform (0..3) so normalized device coordinates turn to match. */
+EVENTS static void absolute_area(int *x, int *y, int *w, int *h, int *transform)
 {
     struct screen_output o;
-    if (screen_is_extended() && screen_output_get(0, &o) == 0) {
+    int got = screen_output_get(0, &o) == 0;
+    if (transform) *transform = got ? (o.transform & 3) : 0;
+    if (screen_is_extended() && got) {
         *x = o.x; *y = o.y; *w = o.width; *h = o.height;
         return;
     }
     *x = *y = 0;
     screen_pixels(w, h);
+}
+
+/* Map normalized device coordinates (nx, ny in [0, 1]) through the target
+ * output's transform before scaling into its area (ax, ay, w, h). */
+EVENTS static void absolute_map_norm(double nx, double ny, int ax, int ay, int w, int h, int transform,
+                                     double *ox, double *oy)
+{
+    monitor_transform_point(transform, &nx, &ny);
+    *ox = ax + nx * w;
+    *oy = ay + ny * h;
 }
 
 static void cursor_move_to(int x, int y)
@@ -464,6 +487,10 @@ EVENTS static void moved_delta(double dx, double dy)
     int ix = (int)px, iy = (int)py;
     cursor_move_to(ix, iy);
     hover();
+    if (osk_mouse_grab && screen_osk_pointer) {
+        screen_osk_pointer(SCREEN_OSK_MOVE, OSK_MOUSE_SLOT, ix, iy);
+        return;
+    }
     push((struct pointer_event){ .x = ix, .y = iy, .dx = dx, .dy = dy });
 }
 
@@ -595,6 +622,12 @@ EVENTS static void emit_pinch(int x, int y, double metric)
 EVENTS static void touch_down(int slot, double x, double y, double xmm, double ymm)
 {
     if (slot < 0 || slot >= TOUCHES) return;
+    if (!raw_direct && screen_osk_pointer && slot < 32 &&
+        screen_osk_pointer(SCREEN_OSK_DOWN, slot, (int)x, (int)y)) {
+        osk_touch_slots |= (1u << slot);
+        if (!touch_hid) { touch_hid = 1; show_cursor(); }
+        return;
+    }
     touches[slot] = (struct touch){ 1, x, y, xmm, ymm };
     if (!touch_hid) { touch_hid = 1; show_cursor(); }
     if (touch_state == TOUCH_IDLE) {
@@ -619,7 +652,12 @@ EVENTS static void touch_down(int slot, double x, double y, double xmm, double y
 
 EVENTS static void touch_motion(int slot, double x, double y, double xmm, double ymm)
 {
-    if (slot < 0 || slot >= TOUCHES || !touches[slot].down) return;
+    if (slot < 0 || slot >= TOUCHES) return;
+    if (!raw_direct && slot < 32 && (osk_touch_slots & (1u << slot))) {
+        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_MOVE, slot, (int)x, (int)y);
+        return;
+    }
+    if (!touches[slot].down) return;
     touches[slot] = (struct touch){ 1, x, y, xmm, ymm };
     if (touch_state == TOUCH_PENDING && slot == touch_first &&
         hypot(xmm - touch_xmm0, ymm - touch_ymm0) >= SLOP_MM) {
@@ -638,7 +676,13 @@ EVENTS static void touch_motion(int slot, double x, double y, double xmm, double
 
 EVENTS static void touch_up(int slot)
 {
-    if (slot < 0 || slot >= TOUCHES || !touches[slot].down) return;
+    if (slot < 0 || slot >= TOUCHES) return;
+    if (slot < 32 && (osk_touch_slots & (1u << slot))) {
+        osk_touch_slots &= ~(1u << slot);
+        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_UP, slot, 0, 0);
+        return;
+    }
+    if (!touches[slot].down) return;
     touches[slot].down = 0;
     if (touch_state == TOUCH_PENDING && slot == touch_first) {
         arm(0);
@@ -664,6 +708,10 @@ EVENTS static void touch_timer(void)
 
 static void touch_reset(void)
 {
+    if (osk_touch_slots) {
+        osk_touch_slots = 0;
+        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
+    }
     if (scroll_source == SCROLL_TOUCH) scroll_finish(SCROLL_CANCEL);
     memset(touches, 0, sizeof touches);
     touch_state = TOUCH_IDLE;
@@ -851,10 +899,9 @@ static void handle(struct libinput_event *ev)
         double w_mm, h_mm;
         if (sign > 0) {
             configure(d);
-            if (has_touch && libinput_device_get_size(d, &w_mm, &h_mm) == 0 && w_mm > 0) {
-                int ax, ay, w, hgt;
-                absolute_area(&ax, &ay, &w, &hgt);
-                touch_ppmm = w / w_mm;
+            if (has_touch && libinput_device_get_size(d, &w_mm, &h_mm) == 0 && w_mm > 0 && h_mm > 0) {
+                touch_w_mm = w_mm;
+                touch_h_mm = h_mm;
             }
         } else {
             if (d == scroll_device) scroll_finish(SCROLL_CANCEL);
@@ -875,17 +922,31 @@ static void handle(struct libinput_event *ev)
         apply_rel_motion(libinput_event_pointer_get_dx(p), libinput_event_pointer_get_dy(p));
         break;
     case LIBINPUT_EVENT_POINTER_MOTION_ABSOLUTE: {
-        int ax, ay, w, hgt;
-        absolute_area(&ax, &ay, &w, &hgt);
-        px = ax + libinput_event_pointer_get_absolute_x_transformed(p, (uint32_t)w);
-        py = ay + libinput_event_pointer_get_absolute_y_transformed(p, (uint32_t)hgt);
+        int ax, ay, w, hgt, tr;
+        absolute_area(&ax, &ay, &w, &hgt, &tr);
+        double nx = libinput_event_pointer_get_absolute_x_transformed(p, 1);
+        double ny = libinput_event_pointer_get_absolute_y_transformed(p, 1);
+        absolute_map_norm(nx, ny, ax, ay, w, hgt, tr, &px, &py);
         moved();
         break;
     }
-    case LIBINPUT_EVENT_POINTER_BUTTON:
-        button((int)libinput_event_pointer_get_button(p),
-               libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED);
+    case LIBINPUT_EVENT_POINTER_BUTTON: {
+        int code = (int)libinput_event_pointer_get_button(p);
+        int pressed = libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED;
+        if (!raw_direct && code == BTN_LEFT && screen_osk_pointer) {
+            if (pressed && screen_osk_pointer(SCREEN_OSK_DOWN, OSK_MOUSE_SLOT, (int)px, (int)py)) {
+                osk_mouse_grab = 1;
+                break;
+            }
+            if (!pressed && osk_mouse_grab) {
+                osk_mouse_grab = 0;
+                screen_osk_pointer(SCREEN_OSK_UP, OSK_MOUSE_SLOT, (int)px, (int)py);
+                break;
+            }
+        }
+        button(code, pressed);
         break;
+    }
     case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
     case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
     case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS: {
@@ -900,12 +961,17 @@ static void handle(struct libinput_event *ev)
     }
     case LIBINPUT_EVENT_TOUCH_DOWN:
     case LIBINPUT_EVENT_TOUCH_MOTION: {
-        int ax, ay, w, hgt;
-        absolute_area(&ax, &ay, &w, &hgt);
+        int ax, ay, w, hgt, tr;
+        absolute_area(&ax, &ay, &w, &hgt, &tr);
         int32_t slot = libinput_event_touch_get_seat_slot(t);
-        double tx = ax + libinput_event_touch_get_x_transformed(t, (uint32_t)w);
-        double ty = ay + libinput_event_touch_get_y_transformed(t, (uint32_t)hgt);
+        double nx = libinput_event_touch_get_x_transformed(t, 1);
+        double ny = libinput_event_touch_get_y_transformed(t, 1);
+        double tx, ty;
+        absolute_map_norm(nx, ny, ax, ay, w, hgt, tr, &tx, &ty);
         double xmm = libinput_event_touch_get_x(t), ymm = libinput_event_touch_get_y(t);
+        /* The picture's width spans the screen's other side when turned 90 or 270. */
+        if (type == LIBINPUT_EVENT_TOUCH_DOWN && touch_state == TOUCH_IDLE && touch_w_mm > 0)
+            touch_ppmm = w / ((tr & 1) ? touch_h_mm : touch_w_mm);
         if (raw_direct & POINTER_RAW_TOUCH) {
             /* Suppress palm touches while stylus is in proximity or just left. */
             if (pen_near || (pen_out_at > 0 && base_monotonic() - pen_out_at < PALM_GRACE_S)) break;
@@ -926,7 +992,7 @@ static void handle(struct libinput_event *ev)
         if (raw_direct & POINTER_RAW_TOUCH) {
             if (slot >= 0 && slot < TOUCHES && touches[slot].down) {
                 int ax, ay, w, hgt;
-                absolute_area(&ax, &ay, &w, &hgt);
+                absolute_area(&ax, &ay, &w, &hgt, NULL);
                 raw_touch_event(is_up ? POINTER_RAW_TOUCH_UP : POINTER_RAW_TOUCH_CANCEL, slot,
                                 touches[slot].x, touches[slot].y, touches[slot].xmm, touches[slot].ymm, ax, ay, w, hgt);
                 touches[slot].down = 0;
@@ -941,7 +1007,7 @@ static void handle(struct libinput_event *ev)
     case LIBINPUT_EVENT_TOUCH_FRAME:
         if (raw_direct & POINTER_RAW_TOUCH) {
             int ax, ay, w, hgt;
-            absolute_area(&ax, &ay, &w, &hgt);
+            absolute_area(&ax, &ay, &w, &hgt, NULL);
             raw_touch_event(POINTER_RAW_TOUCH_FRAME, -1, 0, 0, 0, 0, ax, ay, w, hgt);
         }
         break;
@@ -961,10 +1027,12 @@ static void handle(struct libinput_event *ev)
     case LIBINPUT_EVENT_TABLET_TOOL_TIP:
     case LIBINPUT_EVENT_TABLET_TOOL_BUTTON: {
         struct libinput_event_tablet_tool *pen = libinput_event_get_tablet_tool_event(ev);
-        int ax, ay, w, hgt;
-        absolute_area(&ax, &ay, &w, &hgt);
-        double tx = ax + libinput_event_tablet_tool_get_x_transformed(pen, (uint32_t)w);
-        double ty = ay + libinput_event_tablet_tool_get_y_transformed(pen, (uint32_t)hgt);
+        int ax, ay, w, hgt, tr;
+        absolute_area(&ax, &ay, &w, &hgt, &tr);
+        double nx = libinput_event_tablet_tool_get_x_transformed(pen, 1);
+        double ny = libinput_event_tablet_tool_get_y_transformed(pen, 1);
+        double tx, ty;
+        absolute_map_norm(nx, ny, ax, ay, w, hgt, tr, &tx, &ty);
         if (type == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
             int in = libinput_event_tablet_tool_get_proximity_state(pen) == LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN;
             pen_near = in;
@@ -1124,6 +1192,10 @@ static void cancel_held(void)
  * devices), not across an edge of ours. */
 void pointer_went(void)
 {
+    if (osk_mouse_grab) {
+        osk_mouse_grab = 0;
+        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
+    }
     cancel_held();
     scroll_finish(SCROLL_CANCEL);
     touch_reset();
@@ -1137,6 +1209,10 @@ void pointer_went(void)
 void pointer_release(void)
 {
     if (base_raw_cancel) base_raw_cancel();
+    if (osk_mouse_grab) {
+        osk_mouse_grab = 0;
+        if (screen_osk_pointer) screen_osk_pointer(SCREEN_OSK_CANCEL, -1, 0, 0);
+    }
     qlen = 0;
     raw_reset(1);
     scroll_finish(SCROLL_CANCEL);

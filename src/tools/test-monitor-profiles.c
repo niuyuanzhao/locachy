@@ -27,7 +27,12 @@ static int fixture_read_attr(const char *base, const char *sub, const char *attr
 #define rc_read test_rc_read
 #define conf_transaction test_conf_transaction
 #define base_read_attr fixture_read_attr
+/* The panel's DRM orientation comes from this fixture, not the test host's
+ * cards. */
+int test_panel_transform(const char *name);
+#define monitor_panel_transform test_panel_transform
 #include "../base/monitors.c"
+#undef monitor_panel_transform
 #undef base_read_attr
 #undef conf_transaction
 #undef rc_read
@@ -35,12 +40,14 @@ static int fixture_read_attr(const char *base, const char *sub, const char *attr
 #undef rename
 #undef opendir
 #undef fopen
-static int fail_rename;
+static int fail_rename, panel_fixture;
+int test_panel_transform(const char *name) { (void)name; return panel_fixture; }
 int test_rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
 static const char *mapped(const char *path, char *out)
 {
     if (!strncmp(path, "/sys/class/drm", 14)) snprintf(out, 1400, "%s/drm%s", root, path + 14);
     else if (!strncmp(path, "/etc/locachy/", 13)) snprintf(out, 1400, "%s/%s", root, path + 13);
+    else if (!strncmp(path, "/run/locachy/", 13)) snprintf(out, 1400, "%s/run-%s", root, path + 13);
     else snprintf(out, 1400, "%s", path);
     return out;
 }
@@ -166,6 +173,46 @@ int main(int argc,char **argv)
     monitor_conf_parse("left,1920x1080@59940,1.25,-1536,-80",&c);assert(c.refresh_mhz==59940&&c.has_position);
     char value[192];assert(monitor_conf_format(value,sizeof value,&c));assert(strstr(value,"@59940"));
     puts("PASS exact millihertz, scale and signed positions round-trip");
+    assert(c.transform==-1&&!strstr(value,"transform"));
+    monitor_conf_parse("origin,1200x1920,1.5,transform=270",&c);
+    assert(c.transform==3&&!c.has_position&&c.scale==1.5&&c.width==1200&&c.height==1920);
+    monitor_conf_parse("left,1920x1080@59940,1.25,-1536,-80,transform=90",&c);
+    assert(c.transform==1&&c.has_position&&c.x==-1536&&c.y==-80);
+    assert(monitor_conf_format(value,sizeof value,&c)&&!strcmp(value,"left,1920x1080@59940,1.25,-1536,-80,transform=90"));
+    struct monitor_conf back;monitor_conf_parse(value,&back);
+    assert(back.transform==1&&back.x==-1536&&back.y==-80&&back.refresh_mhz==59940&&back.scale==1.25);
+    monitor_conf_parse("right,preferred,1,transform=180,10,20",&c);assert(c.transform==2&&c.x==10&&c.y==20);
+    monitor_conf_parse("right,preferred,1,transform=sideways",&c);assert(c.transform==-1&&!c.has_position);
+    monitor_conf_parse("right,preferred,1,transform=normal",&c);
+    assert(c.transform==0&&monitor_conf_format(value,sizeof value,&c)&&strstr(value,",transform=normal"));
+    puts("PASS transform= is optional, placed anywhere after the scale, round-trips and ignores unknown names");
+    copies[0].conf.transform=1;copies[1].conf.transform=0;
+    assert(!monitor_profiles_save(copies,2));assert(monitor_profiles_select(copy_ids,2));
+    assert(monitor_conf("DP-2",&c)&&c.transform==1&&monitor_conf("DP-3",&c)&&c.transform==0);
+    panel_fixture=3;
+    assert(monitor_transform("DP-2")==1&&monitor_transform("DP-3")==0);
+    copies[1].conf.transform=-1;assert(!monitor_profiles_save(copies,2));
+    assert(monitor_transform("DP-3")==3);
+    panel_fixture=-1;assert(monitor_transform("DP-3")==0);
+    panel_fixture=0;assert(monitor_transform("DP-3")==0&&monitor_transform("DP-2")==1);
+    puts("PASS a profile's transform wins over the panel orientation, normal included; unset follows the panel");
+    /* Runtime transform (MONITOR_RUNTIME_CONF) precedence: configured > runtime > panel. */
+    assert(monitor_runtime_transform("DP-3") == -1);
+    put("run-monitor-runtime", "# automatic rotation\nDP-2=\"270\"\nDP-3=\"180\"\nHDMI-A-1=\"bogus\"\n");
+    assert(monitor_runtime_transform("DP-2") == 3 && monitor_runtime_transform("DP-3") == 2);
+    assert(monitor_runtime_transform("HDMI-A-1") == -1 && monitor_runtime_transform("eDP-1") == -1);
+    panel_fixture = 1;
+    /* DP-2 has explicit profile transform=1 (wins over runtime=3 and panel=1).
+     * DP-3 has profile transform=-1 (runtime=2 wins over panel=1). */
+    assert(monitor_transform("DP-2") == 1 && monitor_transform("DP-3") == 2);
+    /* Runtime "normal" (0) overrides a non-zero panel orientation when unset in config. */
+    put("run-monitor-runtime", "DP-3=\"normal\"\n");
+    assert(monitor_runtime_transform("DP-3") == 0 && monitor_transform("DP-3") == 0);
+    /* Removing DP-3's runtime line falls back to panel orientation (1). */
+    put("run-monitor-runtime", "# empty\n");
+    assert(monitor_runtime_transform("DP-3") == -1 && monitor_transform("DP-3") == 1);
+    panel_fixture = 0;
+    puts("PASS monitor_runtime_transform and precedence: configured > runtime (including normal) > panel");
     /* A truncated record never becomes an active partial topology. */
     put("monitor-profiles.conf", "profile=invalid\npartial\n");
     assert(!monitor_profiles_select(copy_ids,2));

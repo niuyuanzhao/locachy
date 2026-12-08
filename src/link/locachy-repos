@@ -102,6 +102,7 @@ ALHP_UPSTREAM_COPY = ".alhp-mirrorlist.upstream"  # the last list fetched, besid
 
 
 read_conf = locachy_config.read_rc
+in_net = lsys.in_net
 
 
 def conf_set(path, name, value):
@@ -111,18 +112,9 @@ def conf_set(path, name, value):
     os.chmod(path, 0o644)
 
 
-def write_public(path, text):
-    """text replaces path whole, 0644 whatever the umask: pacman.conf, the
-    mirror lists and rc.conf are read by others (makepkg's pacman as the
-    build user, the programs)."""
+def _write_public(path, text):
     locachy_config.transaction(path, lambda _old: text.encode())
     os.chmod(path, 0o644)
-
-
-def keep_old(path):
-    """path's copy as PATH.locachy-old, 0644 as path is."""
-    shutil.copyfile(path, path + ".locachy-old")
-    os.chmod(path + ".locachy-old", 0o644)
 
 
 def mirror_list_names():
@@ -130,20 +122,16 @@ def mirror_list_names():
     return sorted({f for level in LEVELS for cpu in (level,) + ZEN4 for _, f in stack(level, cpu, SECTIONS)})
 
 
-def owned_files(mirrors="/etc/pacman.d"):
-    """The files this program writes, each one's copy, and rc.conf."""
-    files = [PACMAN_CONF] + [os.path.join(mirrors, name) for name in mirror_list_names()]
-    return files + [f + ".locachy-old" for f in files] + \
-        [os.path.join(mirrors, ".locachy-ranked"), os.path.join(mirrors, ALHP_UPSTREAM_COPY), RC_CONF]
-
-
 def fix_modes(mirrors="/etc/pacman.d"):
     """Those of its files that are not 0644 made so: written by an earlier
     version with a private umask, they were root's alone, and every AUR build
     failed reading them. Regular files of its own user (root) only; the
     number fixed."""
+    base = [PACMAN_CONF] + [os.path.join(mirrors, name) for name in mirror_list_names()]
+    paths = base + [f + ".locachy-old" for f in base] + [
+        os.path.join(mirrors, ".locachy-ranked"), os.path.join(mirrors, ALHP_UPSTREAM_COPY), RC_CONF]
     fixed = 0
-    for path in owned_files(mirrors):
+    for path in paths:
         try:
             st = os.lstat(path)
         except OSError:
@@ -165,26 +153,15 @@ def stack(level, cpu, secs):
     if level not in LEVELS:
         raise ValueError(f"level {level!r} is not one of {', '.join(LEVELS)}")
     n = LEVELS.index(level)
+    cachy = ([("znver4", "v4")] if n >= 3 and cpu in ZEN4 else []) + \
+            ([("v4", "v4")] if n >= 3 else []) + ([("v3", "v3")] if n >= 2 else [])
     out = []
-    cachy = []
-    if n >= 3 and cpu in ZEN4:
-        cachy.append(("znver4", "v4"))
-    if n >= 3:
-        cachy.append(("v4", "v4"))
-    if n >= 2:
-        cachy.append(("v3", "v3"))
     for tag, mirrors in cachy:
-        out.append((f"cachyos-{tag}", f"cachyos-{mirrors}-mirrorlist"))
-        for s in ("core", "extra"):
-            if s in secs:
-                out.append((f"cachyos-{s}-{tag}", f"cachyos-{mirrors}-mirrorlist"))
-    for i in range(n, 0, -1):
-        for s in secs:
-            out.append((f"{s}-{LEVELS[i]}", "alhp-mirrorlist"))
-    out.append(("cachyos", "cachyos-mirrorlist"))
-    for s in secs:
-        out.append((s, "mirrorlist"))
-    return out
+        ml = f"cachyos-{mirrors}-mirrorlist"
+        out.append((f"cachyos-{tag}", ml))
+        out += [(f"cachyos-{s}-{tag}", ml) for s in ("core", "extra") if s in secs]
+    out += [(f"{s}-{LEVELS[i]}", "alhp-mirrorlist") for i in range(n, 0, -1) for s in secs]
+    return out + [("cachyos", "cachyos-mirrorlist")] + [(s, "mirrorlist") for s in secs]
 
 
 def architectures(level):
@@ -218,9 +195,6 @@ def recorded(name, default=""):
     return lsys.read_text_or(os.path.join(LIB, name)) or default
 
 
-in_net = lsys.in_net
-
-
 def declared():
     """The manifest's leaves (a line may hold several, whitespace apart)."""
     with open(MANIFEST, encoding="utf-8") as f:
@@ -236,19 +210,13 @@ def resolvable(conf_text, leaves, dbpath):
         f.write(conf_text)
         conf = f.name
     try:
-        import locachy_stack as stack
-        stack.fetch_merged(conf, dbpath, net=in_net)
-        base = ["pacman", "--config", conf, "--dbpath", dbpath, "--logfile", "/dev/null"]
-        if subprocess.run(base + ["-Sp", "--print-format", "%n"] + list(leaves),
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        import locachy_stack as _stack
+        _stack.fetch_merged(conf, dbpath, net=in_net)
+        base = ["pacman", "--config", conf, "--dbpath", dbpath, "--logfile", "/dev/null", "-Sp", "--print-format", "%n"]
+        if subprocess.run(base + list(leaves), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return set(leaves)
-        have = set()
-        for leaf in leaves:
-            p = subprocess.run(base + ["-Sp", "--print-format", "%n", leaf],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if p.returncode == 0:
-                have.add(leaf)
-        return have
+        return {leaf for leaf in leaves
+                if subprocess.run(base + [leaf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0}
     finally:
         os.unlink(conf)
 
@@ -285,8 +253,9 @@ def cmd_apply(args):
         if args.check_only:
             print("locachy-repos: the change keeps every declared package")
             return 0
-        keep_old(PACMAN_CONF)
-        write_public(PACMAN_CONF, new)
+        shutil.copyfile(PACMAN_CONF, PACMAN_CONF + ".locachy-old")
+        os.chmod(PACMAN_CONF + ".locachy-old", 0o644)
+        _write_public(PACMAN_CONF, new)
     if not args.check_only:
         for name, value in changes.items():
             conf_set(RC_CONF, name, value)
@@ -295,33 +264,13 @@ def cmd_apply(args):
     return 0
 
 
-def exit_layer(rc):
-    """The network layer that is on and puts the way out elsewhere: Tor, or
-    Clash with its TUN (in proxy mode only programs that ask use it)."""
-    if "service_tor" in rc:
-        return "Tor"
-    if "service_clash" in rc and rc.get("clash_mode", "tun") != "proxy":
-        return "Clash (TUN)"
-    return ""
-
-
-def read_rank_record(directory) -> dict | None:
+def _read_rank_record(directory) -> dict | None:
     try:
         record = locachy_config.read_json(os.path.join(directory, ".locachy-ranked"))
         return record if isinstance(record, dict) else None
     except (OSError, ValueError) as e:
         print(f"locachy-repos: cannot read the last ranking: {e}", file=sys.stderr)
         return None
-
-
-def detect_country():
-    """The country to rank from, as cachyos-rate-mirrors finds it (in
-    locachy-net, as all that goes out)."""
-    cmd = locachy_network.https_argv("https://geoip.kde.org/v1/ubiquity", max_time=10, max_bytes=65536,
-                                     drop=os.geteuid() == 0)
-    text = run_tool(cmd, timeout=20)
-    m = re.search(r"<CountryCode>([A-Z]{2})</CountryCode>", text)
-    return m.group(1) if m else ""
 
 
 def servers(text):
@@ -353,8 +302,9 @@ def install_list(path, text, what):
             print(f"locachy-repos: {what}: this ranking gave {count} mirrors where the last one gave {had}; "
                   f"{path} left as it is", file=sys.stderr)
             return "kept"
-        keep_old(path)
-    write_public(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n" + text)
+        shutil.copyfile(path, path + ".locachy-old")
+        os.chmod(path + ".locachy-old", 0o644)
+    _write_public(path, f"# {what}, ranked by locachy-repos {time.strftime('%Y-%m-%d %H:%M')}\n" + text)
     print(f"locachy-repos: {what}: {count} mirrors in {path}")
     return True
 
@@ -368,27 +318,6 @@ def run_tool(cmd, env=None, timeout=600, stdin=None):
     if p.returncode != 0:
         print(f"locachy-repos: {cmd[0]} failed: {p.stderr.strip()[-300:]}", file=sys.stderr)
     return p.stdout if p.returncode == 0 else ""
-
-
-def rank_arch(d, country):
-    base = ["reflector", "--protocol", "https", "--latest", "20", "--sort", "rate",
-            "--download-timeout", "15", "--threads", "10"]
-    text = run_tool(base + (["--country", country] if country else []))
-    if not servers(text) and country:
-        text = run_tool(base)
-    return install_list(os.path.join(d, "mirrorlist"), text, "Arch")
-
-
-def rate_mirrors_env(country):
-    env = dict(os.environ, RATE_MIRRORS_PROTOCOL="https", RATE_MIRRORS_ALLOW_ROOT="true",
-               RATE_MIRRORS_FETCH_MIRRORS_TIMEOUT="30000", RATE_MIRRORS_MAX_DELAY="10000")
-    if country:
-        env["RATE_MIRRORS_ENTRY_COUNTRY"] = country
-    if country == "CN":
-        # As cachyos-rate-mirrors: from China, its own mirrors only, more of them.
-        env["RATE_MIRRORS_COUNTRY_NEIGHBORS_PER_COUNTRY"] = "0"
-        env["RATE_MIRRORS_COUNTRY_TEST_MIRRORS_PER_COUNTRY"] = "50"
-    return env
 
 
 # CachyOS's mirror API, the source rate-mirrors' cachyos mode reads first (each
@@ -412,12 +341,11 @@ def cachyos_candidates():
             items = json.loads(run_tool(cmd, timeout=60) or "{}")["mirrors"]
         except (ValueError, KeyError, TypeError):
             continue
-        found = {}
-        for m in items if isinstance(items, list) else []:
-            url, delay = m.get("url"), m.get("delay_seconds")
-            if (isinstance(url, str) and url.startswith("https://") and isinstance(delay, int)
-                    and not isinstance(delay, bool) and 0 <= delay <= CACHYOS_MAX_DELAY):
-                found[url if url.endswith("/") else url + "/"] = delay
+        found = {url if url.endswith("/") else url + "/": delay
+                 for m in (items if isinstance(items, list) else [])
+                 if isinstance(url := m.get("url"), str) and url.startswith("https://")
+                 and isinstance(delay := m.get("delay_seconds"), int) and not isinstance(delay, bool)
+                 and 0 <= delay <= CACHYOS_MAX_DELAY}
         if found:
             return found
     return {}
@@ -426,46 +354,18 @@ def cachyos_candidates():
 def _rank_measured(known, country, test_path, return_path, freshness):
     if not known:
         return ""
+    env = dict(os.environ, RATE_MIRRORS_PROTOCOL="https", RATE_MIRRORS_ALLOW_ROOT="true",
+               RATE_MIRRORS_FETCH_MIRRORS_TIMEOUT="30000", RATE_MIRRORS_MAX_DELAY="10000")
+    if country:
+        env["RATE_MIRRORS_ENTRY_COUNTRY"] = country
+    if country == "CN":
+        # As cachyos-rate-mirrors: from China, its own mirrors only, more of them.
+        env["RATE_MIRRORS_COUNTRY_NEIGHBORS_PER_COUNTRY"] = "0"
+        env["RATE_MIRRORS_COUNTRY_TEST_MIRRORS_PER_COUNTRY"] = "50"
     text = run_tool(["rate-mirrors", "stdin", "--path-to-test", test_path,
                      "--path-to-return", return_path, "--output-prefix", "Server = "],
-                    env=rate_mirrors_env(country), stdin="\n".join(known) + "\n")
+                    env=env, stdin="\n".join(known) + "\n")
     return "\n".join(window_order(servers(text), measured_speeds(text), freshness)) + "\n"
-
-
-def rank_cachyos(d, country, levels):
-    """Every mirror cachyos_candidates gives is timed (not rate-mirrors'
-    cachyos mode, which times two mirrors per country near this one, so its
-    list was as long as the few it reached: 16 once, 1 the next time).
-    Without the API, the mirrors of the present list are timed. The list holds
-    every mirror that answered, in the user's order (window_order), the API's
-    sync delay telling the newest data."""
-    path = os.path.join(d, "cachyos-mirrorlist")
-    delays = cachyos_candidates()
-    known = list(delays)
-    if not known:
-        print("locachy-repos: CachyOS: its mirror API did not answer; timing the mirrors of the present list",
-              file=sys.stderr)
-        try:
-            with open(path, encoding="utf-8") as f:
-                for line in servers(f.read()):
-                    url = line.split("=", 1)[1].strip().split("$arch")[0]
-                    if url not in known:
-                        known.append(url)
-        except OSError as e:
-            print(f"locachy-repos: CachyOS: cannot read {path}: {e}", file=sys.stderr)
-
-    def freshness(mirror):
-        delay = delays.get(mirror if mirror.endswith("/") else mirror + "/")
-        return (None, "sync delay unknown") if delay is None else (-delay, f"{delay} s behind")
-
-    text = _rank_measured(known, country, CACHYOS_TEST, "$arch/$repo", freshness)
-    status = install_list(path, text, "CachyOS")
-    if not status:
-        return False
-    level_status = [install_list(os.path.join(d, f"cachyos-{lv}-mirrorlist"),
-                                 text.replace("/$arch/", f"/$arch_{lv}/"), f"CachyOS {lv}")
-                    for lv in levels]
-    return False if not all(level_status) else "kept" if "kept" in [status, *level_status] else True
 
 
 ALHP_TEST = "extra-x86-64-v2/os/x86_64/extra-x86-64-v2.db"  # what rate-mirrors times
@@ -482,8 +382,7 @@ def measured_speeds(text):
     re-tested top mirrors); empty when it printed none."""
     found = {}
     for line in text.splitlines():
-        m = SPEED_RESULT.match(line)
-        if m:
+        if m := SPEED_RESULT.match(line):
             found.setdefault(m[3], float(m[1]) * SPEED_UNITS[m[2]])
     return found
 
@@ -497,19 +396,14 @@ def data_time(mirror):
         mirror + ALHP_TEST, max_time=15, max_redirs=5, drop=os.geteuid() == 0,
         transfer=("-r", "0-0", "-D", "-", "-o", "/dev/null"),
     )
-    head = run_tool(cmd, timeout=30)
     stamp = None
-    for line in head.splitlines():
+    for line in run_tool(cmd, timeout=30).splitlines():
         if line.lower().startswith("last-modified:"):
             stamp = line.split(":", 1)[1].strip()
     try:
         return email.utils.parsedate_to_datetime(stamp) if stamp else None
     except (TypeError, ValueError):
         return None
-
-
-def speed_text(bps):
-    return f"{bps / 1e6:.1f} MB/s" if bps >= 1e6 else f"{bps / 1e3:.1f} KB/s" if bps >= 1e3 else f"{bps:.0f} B/s"
 
 
 def window_order(lines, speeds, freshness):
@@ -523,27 +417,24 @@ def window_order(lines, speeds, freshness):
     rate-mirrors gave it."""
     if not speeds:
         return lines
-
-    def mirror(line):
-        url = line.split("=", 1)[1].strip()
-        return next((m for m in speeds if url.startswith(m)), None)
-
+    mirror_of = {line: next((m for m in speeds if line.split("=", 1)[1].strip().startswith(m)), None)
+                 for line in lines}
     fastest = max(speeds.values())
     window, rest = [], []
     for line in lines:
-        m = mirror(line)
+        m = mirror_of[line]
         (window if m and speeds[m] >= ALHP_WINDOW * fastest else rest).append(line)
-    fresh = {line: freshness(mirror(line)) for line in window}
-    window.sort(key=lambda line: (fresh[line][0] is None, -(fresh[line][0] or 0), -speeds[mirror(line)]))
+    fresh = {line: freshness(mirror_of[line]) for line in window}
+    window.sort(key=lambda line: (fresh[line][0] is None, -(fresh[line][0] or 0), -speeds[mirror_of[line]]))
     # rate-mirrors prints its lines in its own order, not always by speed (seen:
     # 139.7, 104.0, then 220.6 KB/s); a line without a measured speed goes last.
-    rest.sort(key=lambda line: (mirror(line) is None, -speeds.get(mirror(line), 0)))
+    rest.sort(key=lambda line: (mirror_of[line] is None, -speeds.get(mirror_of[line], 0)))
     out = []
     for line in window + rest:
-        m = mirror(line)
-        note = [speed_text(speeds[m])] if m else []
-        if line in fresh:
-            note.append(fresh[line][1])
+        m = mirror_of[line]
+        bps = speeds[m] if m else None
+        note = ([f"{bps / 1e6:.1f} MB/s" if bps >= 1e6 else f"{bps / 1e3:.1f} KB/s" if bps >= 1e3 else f"{bps:.0f} B/s"]
+                if m else []) + ([fresh[line][1]] if line in fresh else [])
         if note:
             out.append("# " + ", ".join(note))
         out.append(line)
@@ -588,7 +479,7 @@ def alhp_candidates(d):
     copy = os.path.join(d, ALHP_UPSTREAM_COPY)
     try:
         text = alhp_upstream()
-        write_public(copy, text)
+        _write_public(copy, text)
     except RuntimeError as e:
         text = ""
         for source in (copy, os.path.join(d, "alhp-mirrorlist")):
@@ -602,24 +493,13 @@ def alhp_candidates(d):
                 break
         else:
             print(f"locachy-repos: ALHP: {e}; no earlier list to rank", file=sys.stderr)
-    known = []
-    for line in servers(text):
-        url = line.split("=", 1)[1].strip().split("$repo")[0]
-        if url not in known:
-            known.append(url)
-    return known
-
-
-def rank_alhp(d, country):
-    path = os.path.join(d, "alhp-mirrorlist")
-    text = _rank_measured(alhp_candidates(d), country, ALHP_TEST, "$repo/os/$arch/", alhp_freshness)
-    return install_list(path, text, "ALHP")
+    return list(dict.fromkeys(line.split("=", 1)[1].strip().split("$repo")[0] for line in servers(text)))
 
 
 def ranked_time(d):
     """When the last ranking that gave every list mirrors was (seconds since
     the epoch); None when there was none, or it cannot be read."""
-    r = read_rank_record(d) or {}
+    r = _read_rank_record(d) or {}
     if not all(r.get(k) is True for k in ("arch", "cachyos", "alhp")):  # "kept" is not a fresh ranking
         return None
     when = r.get("time")
@@ -646,8 +526,9 @@ def rank_interval(rc):
 
 
 def cmd_rank(args):
+    rc = read_conf(RC_CONF)
     if getattr(args, "due", False):
-        days = rank_interval(read_conf(RC_CONF))
+        days = rank_interval(rc)
         if days <= 0:
             print("locachy-repos: the mirrors are ranked only by hand (repos_rank_days=0)")
             return 0
@@ -656,23 +537,59 @@ def cmd_rank(args):
             print(f"locachy-repos: the mirrors were ranked {age / 86400:.1f} days ago; "
                   f"they are ranked again after {days:g}")
             return 0
-    layer = exit_layer(read_conf(RC_CONF))
+    # Network layer that puts the way out elsewhere: Tor, or Clash with its TUN.
+    layer = ("Tor" if "service_tor" in rc
+             else "Clash (TUN)" if "service_clash" in rc and rc.get("clash_mode", "tun") != "proxy" else "")
     if args.country is not None:
         country = args.country
     elif layer:
-        country = (read_rank_record(args.dir) or {}).get("country", "")
+        country = (_read_rank_record(args.dir) or {}).get("country", "")
         print(f"locachy-repos: {layer} is on: the country of the last ranking, not its exit's")
     else:
-        country = detect_country()
-    print(f"locachy-repos: ranking from {country or 'anywhere'}"
-          + (f", through {layer}" if layer else ""))
-    levels = [lv for lv in (args.cachyos_levels or "").split(",") if lv]
-    if args.cachyos_levels is None:
-        levels = [lv for lv in ("v3", "v4") if os.path.exists(os.path.join(args.dir, f"cachyos-{lv}-mirrorlist"))]
-    done = [rank_arch(args.dir, country), rank_cachyos(args.dir, country, levels), rank_alhp(args.dir, country)]
-    write_public(os.path.join(args.dir, ".locachy-ranked"),
-                 json.dumps({"at": time.strftime("%Y-%m-%d %H:%M"), "time": int(time.time()), "country": country,
-                             "arch": done[0], "cachyos": done[1], "alhp": done[2]}) + "\n")
+        geo = run_tool(locachy_network.https_argv("https://geoip.kde.org/v1/ubiquity", max_time=10, max_bytes=65536,
+                                                  drop=os.geteuid() == 0), timeout=20)
+        m = re.search(r"<CountryCode>([A-Z]{2})</CountryCode>", geo)
+        country = m.group(1) if m else ""
+    print(f"locachy-repos: ranking from {country or 'anywhere'}" + (f", through {layer}" if layer else ""))
+    levels = ([lv for lv in (args.cachyos_levels or "").split(",") if lv] if args.cachyos_levels is not None
+              else [lv for lv in ("v3", "v4") if os.path.exists(os.path.join(args.dir, f"cachyos-{lv}-mirrorlist"))])
+    # Arch: reflector.
+    base = ["reflector", "--protocol", "https", "--latest", "20", "--sort", "rate",
+            "--download-timeout", "15", "--threads", "10"]
+    arch_text = run_tool(base + (["--country", country] if country else []))
+    if not servers(arch_text) and country:
+        arch_text = run_tool(base)
+    arch_ok = install_list(os.path.join(args.dir, "mirrorlist"), arch_text, "Arch")
+    # CachyOS: time every mirror the API lists (else the present list), copy v3/v4 from it.
+    cachy_path = os.path.join(args.dir, "cachyos-mirrorlist")
+    delays = cachyos_candidates()
+    known = list(delays)
+    if not known:
+        print("locachy-repos: CachyOS: its mirror API did not answer; timing the mirrors of the present list",
+              file=sys.stderr)
+        try:
+            with open(cachy_path, encoding="utf-8") as f:
+                known = list(dict.fromkeys(line.split("=", 1)[1].strip().split("$arch")[0] for line in servers(f.read())))
+        except OSError as e:
+            print(f"locachy-repos: CachyOS: cannot read {cachy_path}: {e}", file=sys.stderr)
+    cachy_text = _rank_measured(
+        known, country, CACHYOS_TEST, "$arch/$repo",
+        lambda mirror: (None, "sync delay unknown")
+        if (d := delays.get(mirror if mirror.endswith("/") else mirror + "/")) is None else (-d, f"{d} s behind"))
+    cachy_status = install_list(cachy_path, cachy_text, "CachyOS")
+    if cachy_status:
+        lv_status = [install_list(os.path.join(args.dir, f"cachyos-{lv}-mirrorlist"),
+                                  cachy_text.replace("/$arch/", f"/$arch_{lv}/"), f"CachyOS {lv}") for lv in levels]
+        cachy_ok = False if not all(lv_status) else "kept" if "kept" in [cachy_status, *lv_status] else True
+    else:
+        cachy_ok = False
+    # ALHP: time upstream candidates, order by speed window + Last-Modified.
+    alhp_text = _rank_measured(alhp_candidates(args.dir), country, ALHP_TEST, "$repo/os/$arch/", alhp_freshness)
+    alhp_ok = install_list(os.path.join(args.dir, "alhp-mirrorlist"), alhp_text, "ALHP")
+    done = [arch_ok, cachy_ok, alhp_ok]
+    _write_public(os.path.join(args.dir, ".locachy-ranked"),
+                  json.dumps({"at": time.strftime("%Y-%m-%d %H:%M"), "time": int(time.time()), "country": country,
+                              "arch": done[0], "cachyos": done[1], "alhp": done[2]}) + "\n")
     return 0 if all(done) else 1
 
 
@@ -767,14 +684,6 @@ def sleep_until(when, watch=None):
             break
 
 
-def cmd_rank_timer():
-    jobs, failed_at = jobs_helper(), None
-    watch = change_watch([os.path.dirname(RC_CONF), "/etc/pacman.d"])
-    while True:
-        failed_at, wake = rank_timer_step(jobs, "/etc/pacman.d", failed_at)
-        sleep_until(wake, watch)
-
-
 def next_text(d, rc, now=None):
     """The next automatic ranking for settings: off, now, or local time."""
     now = time.time() if now is None else now
@@ -785,13 +694,13 @@ def next_text(d, rc, now=None):
 def cmd_status(args):
     level, cpu = recorded("level", "?"), recorded("cpu", "")
     rc = read_conf(RC_CONF)
-    print(f"level\t{level}")
-    print(f"cpu\t{cpu or level}")
+    active = sections(rc)
+    print(f"level\t{level}\ncpu\t{cpu or level}")
     for s in SECTIONS:
-        print(f"{s}\t{'on' if s in sections(rc) else 'off'}")
+        print(f"{s}\t{'on' if s in active else 'off'}")
     if level in LEVELS:
-        print("stack\t" + " ".join(name for name, _ in stack(level, cpu or level, sections(rc))))
-    r = read_rank_record("/etc/pacman.d")
+        print("stack\t" + " ".join(name for name, _ in stack(level, cpu or level, active)))
+    r = _read_rank_record("/etc/pacman.d")
     print("ranked\t" if r is None else f"ranked\t{r.get('at', '')}\t{r.get('country', '')}")
     print(f"next\t{next_text('/etc/pacman.d', rc)}")
     return 0
@@ -846,7 +755,11 @@ def main():
             fix_modes()
             return 0
         if args.command == "rank-timer":
-            return cmd_rank_timer()
+            jobs, failed_at = jobs_helper(), None
+            watch = change_watch([os.path.dirname(RC_CONF), "/etc/pacman.d"])
+            while True:
+                failed_at, wake = rank_timer_step(jobs, "/etc/pacman.d", failed_at)
+                sleep_until(wake, watch)
         if args.command == "config":
             level = args.level or recorded("level")
             sys.stdout.write(config(level, args.cpu or recorded("cpu", level) or level, args.mirrors, read_conf(args.rc)))

@@ -172,19 +172,6 @@ int wl_backend_decoration(void) { return w.decoration_mode; }
 
 /* ---- the keyboard ---- */
 
-/* The name a binding gives it, as keys_last_name has them: Space, Enter,
- * Tab, a letter or digit in capitals, else the keysym's. */
-static void key_name(xkb_keysym_t sym, char *out, size_t size)
-{
-    uint32_t c = xkb_keysym_to_utf32(sym);
-    if (sym == XKB_KEY_space) base_copy_z(out, size, "Space");
-    else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) base_copy_z(out, size, "Enter");
-    else if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) base_copy_z(out, size, "Tab");
-    else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-        snprintf(out, size, "%c", (char)(c >= 'a' && c <= 'z' ? c - 32 : c));
-    else if (xkb_keysym_get_name(sym, out, size) < 0) out[0] = '\0';
-}
-
 static void put_key(int key, const char *text, xkb_keysym_t sym, uint32_t code, int is_repeat)
 {
     if (klen == KEYS) { /* the oldest goes, as a full evdev queue drops */
@@ -194,8 +181,18 @@ static void put_key(int key, const char *text, xkb_keysym_t sym, uint32_t code, 
     struct key *k = &keyq[(khead + klen++) % KEYS];
     k->q = (struct key_queued){ .key = key, .mods = w.mods, .code = code, .repeat = is_repeat ? 1 : 0 };
     base_copy_z(k->text, sizeof k->text, text);
-    if (sym != XKB_KEY_NoSymbol) key_name(sym, k->name, sizeof k->name);
-    else k->name[0] = '\0';
+    if (sym == XKB_KEY_NoSymbol) {
+        k->name[0] = '\0';
+    } else {
+        /* The name a binding gives it, as keys_last_name has them. */
+        uint32_t c = xkb_keysym_to_utf32(sym);
+        if (sym == XKB_KEY_space) base_copy_z(k->name, sizeof k->name, "Space");
+        else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) base_copy_z(k->name, sizeof k->name, "Enter");
+        else if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) base_copy_z(k->name, sizeof k->name, "Tab");
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            snprintf(k->name, sizeof k->name, "%c", (char)(c >= 'a' && c <= 'z' ? c - 32 : c));
+        else if (xkb_keysym_get_name(sym, k->name, sizeof k->name) < 0) k->name[0] = '\0';
+    }
     w.events++;
 }
 
@@ -697,19 +694,6 @@ static void damage_union(struct buffer_damage *dst, struct buffer_damage add)
     }
 }
 
-/* The launcher's readiness pipe: the window shows its first picture. */
-static void tell_ready(void)
-{
-    const char *text = getenv("LOCACHY_WINDOW_READY_FD");
-    if (!text) return;
-    char *end;
-    long fd = strtol(text, &end, 10);
-    unsetenv("LOCACHY_WINDOW_READY_FD");
-    if (*text == '\0' || *end != '\0' || fd < 3 || fd > 1023) return;
-    (void)base_write_all((int)fd, "1", 1, 0);
-    close((int)fd);
-}
-
 int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int x1, int y1)
 {
     if (!w.display || !w.surface || w.closed || !pixels || pw < 1 || ph < 1 || pw > MAX_SIDE || ph > MAX_SIDE)
@@ -767,18 +751,24 @@ int wl_backend_flush(const uint32_t *pixels, int pw, int ph, int x0, int y0, int
     wl_shm_frame_end(&frame, (int[]){ x0, y0, x1 - x0, y1 - y0 });
     w.held = 0;
     wl_display_flush(w.display);
-    if (!w.ready_told) { w.ready_told = 1; tell_ready(); }
+    if (!w.ready_told) {
+        w.ready_told = 1;
+        /* The launcher's readiness pipe: the window shows its first picture. */
+        const char *text = getenv("LOCACHY_WINDOW_READY_FD");
+        if (text) {
+            char *end;
+            long fd = strtol(text, &end, 10);
+            unsetenv("LOCACHY_WINDOW_READY_FD");
+            if (*text != '\0' && *end == '\0' && fd >= 3 && fd <= 1023) {
+                (void)base_write_all((int)fd, "1", 1, 0);
+                close((int)fd);
+            }
+        }
+    }
     return 0;
 }
 
 /* ---- opening, waiting, closing ---- */
-
-static void deliver_frame_due(void)
-{
-    if (!w.frame_due) return;
-    w.frame_due = w.held = 0;
-    if (w.on_frame) w.on_frame();
-}
 
 int wl_backend_open(int (*resize)(int width, int height, double scale), void (*frame)(void))
 {
@@ -881,7 +871,7 @@ int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
     wl_backend_live_modifiers();
     if (!w.display || w.closed) return -1;
     if (count > 64) count = 64;
-    deliver_frame_due();
+    if (w.frame_due) { w.frame_due = w.held = 0; if (w.on_frame) w.on_frame(); }
     unsigned before = w.events;
     enum { DISPLAY, REPEAT, TOUCH, THEME, EXTRA };
     struct pollfd p[EXTRA + 64 + DATA_FDS];
@@ -925,7 +915,7 @@ int wl_backend_wait(struct pollfd *extra, size_t count, int timeout_ms)
         ready |= extra[i].revents != 0;
     }
     if (w.closed) return -1;
-    deliver_frame_due();
+    if (w.frame_due) { w.frame_due = w.held = 0; if (w.on_frame) w.on_frame(); }
     if (w.events != before) return 1;
     if (ready) return 2;
     return r == 0 && !shortened ? 0 : 1;

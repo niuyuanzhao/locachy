@@ -84,7 +84,7 @@ def box(image):
 def read_outputs():
     found = {}
     for line in call(OUT / "outputs").splitlines():
-        name, enabled, x, y, width, height, scale = line.split()
+        name, enabled, x, y, width, height, scale, *_ = line.split()
         if enabled == "1":
             s = float(scale)
             found[name.rsplit("-", 1)[1]] = (int(x), int(y), int(width) // s, int(height) // s, s)
