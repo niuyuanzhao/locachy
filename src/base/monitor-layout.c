@@ -15,6 +15,32 @@ int monitor_place_from_name(const char *name)
     return -1;
 }
 
+static const char *const transform_names[] = { "normal", "90", "180", "270" };
+
+const char *monitor_transform_name(int transform)
+{
+    return transform >= 0 && transform < 4 ? transform_names[transform] : NULL;
+}
+
+int monitor_transform_from_name(const char *name)
+{
+    for (int t = 0; name && t < 4; t++) {
+        if (strcmp(name, transform_names[t]) == 0) return t;
+    }
+    return -1;
+}
+
+int monitor_transform_step(int current, int dir)
+{
+    static const int order[] = { -1, 0, 3, 2, 1 };
+    const int n = (int)(sizeof order / sizeof order[0]);
+    int at = 0;
+    for (int i = 0; i < n; i++) {
+        if (order[i] == current) { at = i; break; }
+    }
+    return order[(at + (dir < 0 ? n - 1 : 1)) % n];
+}
+
 static int monitor_before(const struct monitor_rect *r, size_t a, size_t b)
 {
     int cmp = strcmp(r[a].name, r[b].name);

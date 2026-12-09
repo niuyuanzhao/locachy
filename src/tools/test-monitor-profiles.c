@@ -218,5 +218,24 @@ int main(int argc,char **argv)
     assert(!monitor_profiles_select(copy_ids,2));
     assert(monitor_conf("HDMI-A-1",&c)&&c.x==-1920);
     puts("PASS incomplete profile records fall back to untouched legacy layout");
+    /* Shared transform name/step helpers and monitor_profiles_set_transform. */
+    assert(!strcmp(monitor_transform_name(0), "normal") && !strcmp(monitor_transform_name(1), "90") &&
+           !strcmp(monitor_transform_name(2), "180") && !strcmp(monitor_transform_name(3), "270") &&
+           !monitor_transform_name(-1) && !monitor_transform_name(4));
+    assert(monitor_transform_from_name("normal") == 0 && monitor_transform_from_name("90") == 1 &&
+           monitor_transform_from_name("180") == 2 && monitor_transform_from_name("270") == 3 &&
+           monitor_transform_from_name("bogus") == -1 && monitor_transform_from_name(NULL) == -1);
+    assert(monitor_transform_step(-1, 1) == 0 && monitor_transform_step(0, 1) == 3 &&
+           monitor_transform_step(3, 1) == 2 && monitor_transform_step(2, 1) == 1 &&
+           monitor_transform_step(1, 1) == -1 && monitor_transform_step(-1, -1) == 1);
+    put("monitor-profiles.conf", "");
+    connector("DP-2", "connected\n", "edid-dp2");
+    connector("DP-3", "disconnected\n", "");
+    assert(monitor_profiles_set_transform("DP-2", 3) == 0);
+    assert(monitor_profiles_select_sysfs() && monitor_conf("DP-2", &c) && c.transform == 3 && !strcmp(c.place, "origin"));
+    assert(monitor_profiles_set_transform("DP-2", -1) == 0);
+    assert(monitor_profiles_select_sysfs() && monitor_conf("DP-2", &c) && c.transform == -1);
+    assert(monitor_profiles_set_transform("NO-SUCH", 1) < 0 && monitor_profiles_set_transform("DP-2", 4) < 0);
+    puts("PASS monitor_transform helpers and monitor_profiles_set_transform");
     return 0;
 }

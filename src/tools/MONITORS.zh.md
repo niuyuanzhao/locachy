@@ -33,6 +33,12 @@
 方向的面板使用 `normal`）。如果某块侧装面板未被内核自动识别，可以通过标准的内核命令行参数
 `video=CONNECTOR:panel_orientation=left_side_up|right_side_up|upside_down|normal`
 声明（可在“系统 → 启动 → 内核选项”中设置），让内核、直连 KMS 和共享桌面采用一致的默认方向。
+实时安装器的首页也提供**屏幕旋转**项（命令行对应 `locachy-install
+--screen-rotation CONNECTOR=normal|90|180|270`）：切换后会通过
+`/etc/locachy/monitor-profiles.conf` 立即旋转安装界面、终端与救援界面，并在安装时写入目标系统——
+内屏以 `video=CONNECTOR:panel_orientation=...` 合并写入 `boot_cmdline`（保留所选机型配置里的其他内核参数，
+若机型配置已声明相同方向则不额外覆盖，保证早期 LUKS 解锁页也是正向且平板模式 `auto_rotate` 保持自由）；
+外接显示器则保存到目标系统的 `/etc/locachy/monitor-profiles.conf`（纯命令行且无实时 EDID 档案时回退写入 `monitors.conf`）。
 
 在“设置 → 输入与输出 → 显示与显示器”中，每块已连接屏幕在分辨率和缩放比例下方都有
 一行“旋转方向”，依次切换“自动”（省略 `transform=`，并显示由 `monitor_transform()`

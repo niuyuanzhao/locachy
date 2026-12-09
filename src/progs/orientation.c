@@ -35,6 +35,7 @@
 #include "base.h"
 #include "config.h"
 #include "file-io.h"
+#include "monitor-layout.h"
 #include "monitor-profile.h"
 
 /* Overridable roots for unit tests. */
@@ -120,8 +121,6 @@ static const struct accel_vec3 id_matrix[3] = {
  *   bottom-up -> 2 ("180")
  *   right-up  -> 3 ("270")
  */
-static const char *const transform_names[] = { "normal", "90", "180", "270" };
-
 static int orient_to_transform(enum orient_up o)
 {
     static const int8_t map[] = {
@@ -572,7 +571,7 @@ fail:
 static int write_runtime_transform(const char *connector, int transform)
 {
     if (!connector || !*connector) return -1;
-    const char *val = (transform >= 0 && transform < 4) ? transform_names[transform] : NULL;
+    const char *val = monitor_transform_name(transform);
     if (val) (void)base_mkdir_p(ORIENTATION_RUN_DIR, 0755);
     struct runtime_change chg = { connector, val };
     if (conf_transaction(ORIENTATION_RUNTIME_CONF, runtime_conf_transform, &chg) < 0) {

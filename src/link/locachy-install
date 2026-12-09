@@ -39,6 +39,14 @@ RESUME_APPS = RESUME_RECORD.with_name("apps-catalog")
 # The source signing keys a build of the target stopped for (locachy-build).
 UNTRUSTED_KEYS = "var/lib/locachy/builder/untrusted-keys"
 PROVIDERS_NEEDED = 4
+LIVE_MONITOR_PROFILES = Path("/etc/locachy/monitor-profiles.conf")
+PANEL_ORIENTATION = {
+    "normal": "normal",
+    "90": "left_side_up",
+    "180": "upside_down",
+    "270": "right_side_up",
+}
+CONNECTOR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 # What the installation writes to the ESP, and nothing else.
 ESP_FILES = {"EFI", "EFI/locachy", "EFI/locachy/locachy.efi", "EFI/locachy/locachy-prev.efi",
              "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI"}
@@ -1111,6 +1119,72 @@ def matching_maintenance_windows(args, root):
     return state
 
 
+def parse_screen_rotation(value):
+    """Parse CONNECTOR=normal|90|180|270, or (None, None) when unset."""
+    text = (value or "").strip()
+    if not text:
+        return None, None
+    if "=" not in text:
+        raise ValueError("--screen-rotation must be CONNECTOR=normal|90|180|270: " + text)
+    connector, transform = text.split("=", 1)
+    if not CONNECTOR_RE.fullmatch(connector) or transform not in PANEL_ORIENTATION:
+        raise ValueError("--screen-rotation must be CONNECTOR=normal|90|180|270: " + text)
+    return connector, transform
+
+
+def is_internal_connector(connector, machine_conf=None):
+    """Same rule as base/monitors.c::monitor_internal."""
+    named = (machine_conf or {}).get("internal_screen", "").strip()
+    if named:
+        return connector == named
+    return connector.startswith(("eDP", "LVDS", "DSI"))
+
+
+def merge_panel_orientation_cmdline(base_cmdline, connector, transform):
+    """Update or append video=CONNECTOR:panel_orientation=... while preserving
+    other kernel parameters (such as driver options from a machine profile)."""
+    orient = PANEL_ORIENTATION[transform]
+    prefix = f"video={connector}:"
+    parts = (base_cmdline or "").split()
+    out, replaced = [], False
+    for part in parts:
+        if part.startswith(prefix) and "panel_orientation=" in part:
+            if not replaced:
+                out.append(re.sub(r"panel_orientation=[^,:\s]+", f"panel_orientation={orient}", part, count=1))
+                replaced = True
+        else:
+            out.append(part)
+    if not replaced:
+        out.append(f"video={connector}:panel_orientation={orient}")
+    return " ".join(out)
+
+
+def live_profile_has_transform(path, connector, transform):
+    """Whether a monitor-profiles.conf carries connector with transform=T."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    needle = f"transform={transform}"
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if len(fields) == 3 and fields[1] == connector and needle in fields[2].split(","):
+            return True
+    return False
+
+
+def record_external_rotation(root, connector, transform, cfg, live_profiles=None):
+    """Persist an external display's rotation into target monitor-profiles.conf
+    (carrying the live EDID-keyed profile when present, else monitors.conf fallback)."""
+    src = Path(live_profiles) if live_profiles is not None else LIVE_MONITOR_PROFILES
+    dest_dir = root / "etc/locachy"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if live_profile_has_transform(src, connector, transform):
+        cfg.atomic_write_bytes(dest_dir / "monitor-profiles.conf", src.read_bytes(), mode=0o644)
+    else:
+        cfg.set_kv_file(dest_dir / "monitors.conf", {connector: f"origin,preferred,1,transform={transform}"})
+
+
 def check_choices(args):
     """Every choice that the build would otherwise reject hours later."""
     if not valid_hostname(args.hostname):
@@ -1132,6 +1206,7 @@ def check_choices(args):
             raise ValueError("Unknown app: " + cname)
     if args.machine and args.machine not in {name for name, _ in machine_profiles()}:
         raise ValueError("Unknown machine profile: " + args.machine)
+    parse_screen_rotation(getattr(args, "screen_rotation", ""))
     if re.search(r"[:\n]", args.full_name or ""):
         raise ValueError("The full name cannot have a colon or a line break")
     if args.hibernate_after is not None and args.hibernate_after < 0:
@@ -1307,6 +1382,15 @@ def apply_customizations(args, root):
         changes["compute_storage"] = compute_vol
     if getattr(args, "winmaint_disk", None):
         changes["winmaint_size_gib"] = str(int(args.winmaint_gib))
+    rot_conn, rot_tf = parse_screen_rotation(getattr(args, "screen_rotation", ""))
+    if rot_conn:
+        mach_conf = cfg.read_conf_file(SOURCE / "machines" / f"{mach}.conf") if mach not in ("", "generic") else {}
+        if is_internal_connector(rot_conn, mach_conf):
+            base_cmdline = (mach_conf.get("boot_cmdline") or "").strip()
+            merged = merge_panel_orientation_cmdline(base_cmdline, rot_conn, rot_tf)
+            changes["boot_cmdline"] = merged if merged != base_cmdline else None
+        else:
+            record_external_rotation(root, rot_conn, rot_tf, cfg)
     cfg.update(rc, changes, mode=0o644, preserve_mode=False)
 
     # All of the catalog the installed system's (its updates start from it),
@@ -1858,6 +1942,7 @@ def make_parser():
         ("--apps-branch", dict(default="", help="branch of the app presets repository to follow (default: the catalog's, else main)")),
         ("--hostname", dict(default="locachy", help="system hostname (/etc/hostname and /etc/hosts)")),
         ("--keymap", dict(default="us", help="keyboard layout (e.g. us, dvorak, colemak, gb, de, fr, jp)")),
+        ("--screen-rotation", dict(default="", metavar="CONNECTOR=TRANSFORM", help="display rotation for the installed system (CONNECTOR=normal|90|180|270): internal panels set boot_cmdline panel_orientation unless the machine profile already matches, external displays save to monitor-profiles.conf")),
         ("--timezone", dict(default="auto", help="IANA timezone (e.g. Asia/Shanghai, America/New_York, UTC) or 'auto' for GeoIP")),
         ("--no-ntp", dict(**flag, help="disable automatic NTP network time sync")),
         ("--copy-network", dict(dest="copy_network", action="store_true", default=None, help="copy live /etc/NetworkManager/system-connections into the installed system")),

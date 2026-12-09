@@ -21,6 +21,12 @@ struct monitor_rect {
 /* The place a monitors.conf word names ("right", "left", "above", "below",
  * "origin"), or -1 for any other text. */
 int monitor_place_from_name(const char *name);
+/* wl_output transform (0..3) names ("normal", "90", "180", "270"), inverse
+ * lookup (-1 when unknown), and KDE Plasma rotation cycle order
+ * (-1 Automatic, 0 normal, 3 90° clockwise, 2 upside down, 1 90° CCW). */
+const char *monitor_transform_name(int transform);
+int monitor_transform_from_name(const char *name);
+int monitor_transform_step(int current, int dir);
 
 /* Place r[0..n) (x, y set): connector names determine same-side order, not
  * discovery or Wayland order. A missing origin falls back to the first name;

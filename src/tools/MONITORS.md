@@ -51,7 +51,17 @@ the kernel does not recognise on its own, declare it through the standard
 kernel command-line parameter
 `video=CONNECTOR:panel_orientation=left_side_up|right_side_up|upside_down|normal`
 (configurable under System → Boot → Kernel options) so the kernel, direct KMS
-and the shared display agree on the default.
+and the shared display agree on the default. The live installer also offers a
+**Screen rotation** row on its start page (and `locachy-install
+--screen-rotation CONNECTOR=normal|90|180|270`): changing it rotates the live
+installer, terminal and rescue interface immediately via
+`/etc/locachy/monitor-profiles.conf`, and records it into the installed system —
+as `video=CONNECTOR:panel_orientation=...` in `boot_cmdline` for an internal
+panel (preserving other machine-profile kernel options and omitting a redundant
+override when the selected machine profile already matches, so early LUKS unlock
+is upright and tablet `auto_rotate` stays free), or into
+`/etc/locachy/monitor-profiles.conf` (falling back to `monitors.conf` without a
+live EDID profile) for an external display.
 
 In Settings under Input & Output → Display & Monitor, each connected output
 has a Rotation row beside its Resolution and Scale rows. It cycles through

@@ -7836,6 +7836,14 @@ msgid "Choose and save AUR dependency provider(s)"
 msgstr "选择并保存 AUR 依赖提供者"
 
 #: progs/installer.c
+msgid "Screen rotation"
+msgstr "屏幕旋转"
+
+#: progs/installer.c
+msgid "Cannot save screen rotation."
+msgstr "无法保存屏幕旋转。"
+
+#: progs/installer.c
 msgid ""
 "Waiting for you: AUR dependency providers to choose. None is guessed by "
 "itself."

@@ -529,13 +529,9 @@ static int nnets;
 
 static const char *const places[] = { "right", "left", "above", "below", "origin" };
 static const char *const place_labels[] = { N_("Right"), N_("Left"), N_("Above"), N_("Below"), N_("Origin") };
-/* KDE Plasma display orientation order: Automatic (follow panel), No rotation,
- * 90° clockwise (wl_output 270), Upside down (180), 90° counterclockwise (90). */
-static const int rotation_choices[] = { -1, 0, 3, 2, 1 };
 static const char *const rotation_labels[] = {
     N_("No rotation"), N_("90° counterclockwise"), N_("Upside down"), N_("90° clockwise")
 };
-#define NROTATIONS ((int)(sizeof rotation_choices / sizeof rotation_choices[0]))
 
 struct monitor {
     char name[32];
@@ -7424,9 +7420,7 @@ static void commit_domain(const struct setting_row *r, int slot, int dir)
             while (si < NSCALES - 1 && scales[si] < m->scale - 0.01) si++;
             m->scale = scales[(si + (dir > 0 ? 1 : NSCALES - 1)) % NSCALES];
         } else if (id == SR_MONITOR_ROTATION) {
-            int ri = 0;
-            for (int k = 0; k < NROTATIONS; k++) if (rotation_choices[k] == m->transform) { ri = k; break; }
-            m->transform = rotation_choices[(ri + (dir > 0 ? 1 : NROTATIONS - 1)) % NROTATIONS];
+            m->transform = monitor_transform_step(m->transform, dir);
         }
         if (!monitor_saved()) *m = previous;
         else screen_rescale();

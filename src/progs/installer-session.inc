@@ -21,7 +21,7 @@
     X(o, d, passphrase, NULL) X(o, d, password, NULL) X(o, d, user, NULL) X(o, d, full_name, NULL) \
     X(o, d, hostname, NULL) X(o, d, keymap, NULL) X(o, d, timezone, NULL) X(o, d, cpu, NULL) \
     X(o, d, update_repo, NULL) X(o, d, update_branch, NULL) X(o, d, apps_repo, NULL) X(o, d, apps_branch, NULL) \
-    X(o, d, array_name, "pool") X(o, d, winmaint_disk, "")
+    X(o, d, array_name, "pool") X(o, d, winmaint_disk, "") X(o, d, screen_rotation, "")
 #define SESSION_VOCAB(X, o, d) \
     X(o, d, array_raid, storage_raids, 1) X(o, d, array_role, storage_roles, 1)
 #define EXTRA_INTS(X, o, d) \
@@ -259,6 +259,7 @@ static int recover_installation(void)
             { "--full-name", offsetof(struct choices, full_name), sizeof c.full_name },
             { "--hostname", offsetof(struct choices, hostname), sizeof c.hostname },
             { "--keymap", offsetof(struct choices, keymap), sizeof c.keymap },
+            { "--screen-rotation", offsetof(struct choices, screen_rotation), sizeof c.screen_rotation },
             { "--timezone", offsetof(struct choices, timezone), sizeof c.timezone },
             { "--cpu", offsetof(struct choices, cpu), sizeof c.cpu },
             { "--update-repo", offsetof(struct choices, update_repo), sizeof c.update_repo },

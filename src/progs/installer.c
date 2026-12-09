@@ -51,6 +51,8 @@
 #include "file-io.h"
 #include "internal.h"
 #include "json-helpers.h"
+#include "monitor-layout.h"
+#include "monitor-profile.h"
 #include "textsel.h"
 #include "ui-app.h"
 #include "ui-form.h"
@@ -173,6 +175,7 @@ static struct choices {
     int winmaint_gib;
     char passphrase[256], password[256];
     char user[32], full_name[128], hostname[64], keymap[48], timezone[64], cpu[48];
+    char screen_rotation[64];
     char update_repo[256], update_branch[128], apps_repo[256], apps_branch[128];
     unsigned char module_on[MAX_ITEMS], container_on[MAX_ITEMS], repo_on[4];
     int lang_touched, modules_touched, containers_touched, ime_touched;
@@ -505,6 +508,42 @@ static const char *venc_name(int enc)
     return enc == VENC_LUKS ? "luks" : enc == VENC_NONE ? "none" : "auto";
 }
 
+static const char *const rotation_labels[] = {
+    N_("No rotation"), N_("90° counterclockwise"), N_("Upside down"), N_("90° clockwise")
+};
+
+static int primary_display(struct screen_output *out)
+{
+    return screen_output_get(0, out) == 0 && out->name[0] &&
+           strcmp(out->name, "tty") != 0 && strcmp(out->name, "window") != 0;
+}
+
+static int parse_rotation_choice(const char *spec, char *conn, size_t csize, int *transform)
+{
+    const char *eq = spec ? strchr(spec, '=') : NULL;
+    if (!eq || eq == spec || (size_t)(eq - spec) >= csize) return 0;
+    int t = monitor_transform_from_name(eq + 1);
+    if (t < 0) return 0;
+    memcpy(conn, spec, (size_t)(eq - spec));
+    conn[eq - spec] = '\0';
+    if (transform) *transform = t;
+    return 1;
+}
+
+static void format_rotation_label(const struct screen_output *out, char *buf, size_t size)
+{
+    char conn[32];
+    int t = -1;
+    if (parse_rotation_choice(c.screen_rotation, conn, sizeof conn, &t) &&
+        (!out || strcmp(conn, out->name) == 0)) {
+        base_copy_z(buf, size, _(rotation_labels[t]));
+        return;
+    }
+    int eff = out ? (out->transform & 3) : -1;
+    if (eff >= 0 && eff < 4) snprintf(buf, size, _("Automatic (%s)"), _(rotation_labels[eff]));
+    else base_copy_z(buf, size, _("Automatic"));
+}
+
 static void set_defaults(void)
 {
     c.lang = ui_lang;
@@ -524,6 +563,13 @@ static void set_defaults(void)
     c.array_compute_storage = 0;
     c.winmaint_disk[0] = '\0';
     c.winmaint_gib = winmaint_default_gib;
+    c.screen_rotation[0] = '\0';
+    struct screen_output disp;
+    struct monitor_conf mc;
+    if (primary_display(&disp) && monitor_conf(disp.name, &mc) && mc.transform >= 0 && mc.transform < 4) {
+        const char *tname = monitor_transform_name(mc.transform);
+        if (tname) snprintf(c.screen_rotation, sizeof c.screen_rotation, "%s=%s", disp.name, tname);
+    }
 #define SET_DEFAULT(k) base_copy_z(c.k, sizeof c.k, dflt.k);
     DEFAULT_TEXTS(SET_DEFAULT)
 #undef SET_DEFAULT
@@ -788,7 +834,7 @@ static int problem(int step, char *out, size_t size)
  * from the R_ ones), built from the choices each time it is drawn. */
 enum { E_TITLE = -1, E_NOTE = -2, E_WARN = -3, E_GAP = -4 };
 enum {
-    R_START_LANG = 1, R_START_KEYMAP, R_START_INSTALL, R_START_TERM, R_START_RESCUE, R_START_REBOOT, R_START_OFF,
+    R_START_LANG = 1, R_START_KEYMAP, R_START_ROTATION, R_START_INSTALL, R_START_TERM, R_START_RESCUE, R_START_REBOOT, R_START_OFF,
     R_NET_SETUP, R_NET_COPY, R_NEXT,
     R_DISK_MODE, R_SWAP, R_ESP, R_ROOT, R_SWAP_PART, R_TERMINAL, R_RESCAN,
     R_ARR_NAME, R_ARR_RAID, R_ARR_ROLE, R_ARR_ENC, R_ARR_COMPUTE,
@@ -1004,6 +1050,12 @@ static void build_step(int step, int width)
         add(E_GAP, " ");
         add_item(R_START_LANG, _("Language"), choice(lang_label(ui_lang)));
         add_item(R_START_KEYMAP, _("Keyboard layout"), c.keymap);
+        struct screen_output disp;
+        if (primary_display(&disp)) {
+            char rot[128];
+            format_rotation_label(&disp, rot, sizeof rot);
+            add_item(R_START_ROTATION, _("Screen rotation"), choice(rot));
+        }
         add(E_GAP, " ");
         static const struct { int id; const char *label; } start_rows[] = {
             { R_START_INSTALL, N_("Install LOCachy") },
@@ -1260,6 +1312,14 @@ static void build_step(int step, int width)
                  auto_label(c.level == 0, c.level > 0 ? levels[c.level - 1] : "", level_auto),
                  auto_label(strcmp(c.cpu, "auto") == 0, c.cpu, cpu_model));
         add_item(E_NOTE, _("System"), line);
+        if (c.screen_rotation[0]) {
+            char rconn[32];
+            int rt = -1;
+            if (parse_rotation_choice(c.screen_rotation, rconn, sizeof rconn, &rt)) {
+                snprintf(line, sizeof line, "%s: %s", rconn, _(rotation_labels[rt]));
+                add_item(E_NOTE, _("Screen rotation"), line);
+            }
+        }
         list[0] = '\0';
         for (int i = 0; i < nrepos; i++) {
             size_t n = strlen(list);
@@ -1537,6 +1597,7 @@ static int install_args(struct args *a, int check)
     }
     arg(a, "--language=%s", lang_code(c.lang));
     arg(a, "--keymap=%s", c.keymap);
+    if (c.screen_rotation[0]) arg(a, "--screen-rotation=%s", c.screen_rotation);
     arg(a, "--timezone=%s", c.timezone);
     if (!c.ntp) arg(a, "--no-ntp");
     if (nimes) arg(a, "--ime=%s", imes[c.ime].name);
@@ -2595,6 +2656,25 @@ static void act(int id, int key)
         }
         break;
     }
+    case R_START_ROTATION: {
+        struct screen_output disp;
+        if (!primary_display(&disp)) break;
+        char conn[32];
+        int cur = -1;
+        if (!parse_rotation_choice(c.screen_rotation, conn, sizeof conn, &cur) || strcmp(conn, disp.name) != 0)
+            cur = -1;
+        int next = monitor_transform_step(cur, dir);
+        if (monitor_profiles_set_transform(disp.name, next) < 0) {
+            tell(1, "%s", _("Cannot save screen rotation."));
+            break;
+        }
+        if (next >= 0) snprintf(c.screen_rotation, sizeof c.screen_rotation, "%s=%s", disp.name, monitor_transform_name(next));
+        else c.screen_rotation[0] = '\0';
+        screen_rescale();
+        say("installer: screen rotation %s %s", disp.name, next >= 0 ? monitor_transform_name(next) : "auto");
+        tell(0, "%s", "");
+        break;
+    }
     case R_START_INSTALL:
         if (!described) reread();
         if (described) { mode = M_STEPS; go_step(S_NETWORK); }
@@ -2945,7 +3025,8 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         }
         int id = selected;
         int choice_row = (id > 0 && id < R_INSTALL && wizard_fields[id].kind == UI_FIELD_TOGGLE) ||
-                         id == R_START_LANG || id == R_DISK_MODE || id == R_SWAP || id == R_ENC || id == R_LANG ||
+                         id == R_START_LANG || id == R_START_ROTATION || id == R_DISK_MODE || id == R_SWAP ||
+                         id == R_ENC || id == R_LANG ||
                          id == R_IME || id == R_MACHINE || id == R_LEVEL || (id >= R_REPO && id < R_REPO + 4) ||
                          id == R_ARR_RAID || id == R_ARR_ROLE || id == R_ARR_ENC || id == R_ARR_COMPUTE ||
                          id == R_WINMAINT_DISK || id == R_WINMAINT_GIB;

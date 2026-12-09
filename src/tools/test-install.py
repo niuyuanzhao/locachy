@@ -286,6 +286,82 @@ with backend.installation_lock(private=True) as inherited:
         merged = keys_mod.locachy_config.read_kv_file(target_conf)
         self.assertEqual(merged, {"foo": "foo-target", "electron45": "electron45-bin"})
 
+    def test_screen_rotation_validation_and_target_persistence(self):
+        # Invalid specs are rejected before any target write.
+        for bad in ("DSI-1", "=90", "DSI-1=45", "1bad=90", "DSI-1=270;rm", "DSI 1=90"):
+            with self.assertRaises(ValueError, msg=bad):
+                i.check_choices(self.args("--screen-rotation=" + bad))
+        i.check_choices(self.args("--screen-rotation=DSI-1=270"))
+
+        # installation_argv carries --screen-rotation through preflight and target phases.
+        parser = i.make_parser()
+        args = parser.parse_args(["--disk=/dev/vdb", "--screen-rotation=DSI-1=270"])
+        self.assertEqual(parser.parse_args(i.installation_argv(args, phase="preflight")).screen_rotation, "DSI-1=270")
+        self.assertEqual(parser.parse_args(i.installation_argv(args, phase="target", root=self.root, esp=self.esp)).screen_rotation,
+                         "DSI-1=270")
+
+        def make_target(name):
+            t = Path(self.tmp.name) / name
+            (t / "etc/locachy").mkdir(parents=True)
+            (t / "etc/locachy/packages").write_text("base\n", encoding="utf-8")
+            (t / "etc/locachy/rc.conf").write_text('update_repo="off"\n', encoding="utf-8")
+            return t
+
+        base = {"encrypt": False, "language": "en_US.UTF-8", "features": "", "containers": "",
+                "update_repo": "off", "apps_repo": "off"}
+
+        # 1. Internal panel on generic machine -> boot_cmdline panel_orientation, no monitor-profiles.conf.
+        t1 = make_target("rot-generic")
+        i.apply_customizations(type("A", (), dict(base, screen_rotation="DSI-1=270"))(), t1)
+        rc1 = i.config_helper().read_conf_file(t1 / "etc/locachy/rc.conf")
+        self.assertEqual(rc1.get("boot_cmdline"), "video=DSI-1:panel_orientation=right_side_up")
+        self.assertFalse((t1 / "etc/locachy/monitor-profiles.conf").exists())
+        self.assertFalse((t1 / "etc/locachy/monitors.conf").exists())
+
+        # 2. Internal panel matching machine profile's boot_cmdline -> no redundant rc.conf override.
+        t2 = make_target("rot-gpd-match")
+        i.apply_customizations(type("A", (), dict(base, machine="gpd-pocket-3", screen_rotation="DSI-1=270"))(), t2)
+        rc2 = i.config_helper().read_conf_file(t2 / "etc/locachy/rc.conf")
+        self.assertNotIn("boot_cmdline", rc2)
+
+        # 3. Internal panel overriding machine profile -> replaces panel_orientation while keeping other flags.
+        t3 = make_target("rot-gpd-override")
+        i.apply_customizations(type("A", (), dict(base, machine="gpd-pocket-3", screen_rotation="DSI-1=180"))(), t3)
+        rc3 = i.config_helper().read_conf_file(t3 / "etc/locachy/rc.conf")
+        self.assertEqual(rc3.get("boot_cmdline"), "video=DSI-1:panel_orientation=upside_down")
+
+        # 4. Machine profile with unrelated boot_cmdline options -> preserves them and appends panel_orientation.
+        t4 = make_target("rot-omen-merge")
+        i.apply_customizations(type("A", (), dict(base, machine="hp-omen-17-ck1", screen_rotation="eDP-1=90"))(), t4)
+        rc4 = i.config_helper().read_conf_file(t4 / "etc/locachy/rc.conf")
+        self.assertEqual(rc4.get("boot_cmdline"),
+                         "i915.force_probe=!4688 xe.force_probe=4688 video=eDP-1:panel_orientation=left_side_up")
+
+        # 5. Machine profile with custom internal_screen="DP-3" -> treated as internal panel.
+        t5 = make_target("rot-x230-internal")
+        i.apply_customizations(type("A", (), dict(base, machine="x230-agan", screen_rotation="DP-3=180"))(), t5)
+        rc5 = i.config_helper().read_conf_file(t5 / "etc/locachy/rc.conf")
+        self.assertEqual(rc5.get("boot_cmdline"), "video=DP-3:panel_orientation=upside_down")
+        self.assertFalse((t5 / "etc/locachy/monitor-profiles.conf").exists())
+
+        # 6. External display with matching live monitor-profiles.conf -> copies EDID profile to target.
+        t6 = make_target("rot-ext-profile")
+        live_prof = Path(self.tmp.name) / "live-monitor-profiles.conf"
+        prof_text = "profile=0123456789abcdef0123456789abcdef\nedid-aaa\tHDMI-A-1\torigin,preferred,1,transform=90\nend\n"
+        live_prof.write_text(prof_text, encoding="utf-8")
+        with mock.patch.object(i, "LIVE_MONITOR_PROFILES", live_prof):
+            i.apply_customizations(type("A", (), dict(base, screen_rotation="HDMI-A-1=90"))(), t6)
+        self.assertEqual((t6 / "etc/locachy/monitor-profiles.conf").read_text(encoding="utf-8"), prof_text)
+        self.assertNotIn("boot_cmdline", i.config_helper().read_conf_file(t6 / "etc/locachy/rc.conf"))
+
+        # 7. External display without live profile -> writes monitors.conf fallback.
+        t7 = make_target("rot-ext-fallback")
+        with mock.patch.object(i, "LIVE_MONITOR_PROFILES", Path(self.tmp.name) / "no-live-profile"):
+            i.apply_customizations(type("A", (), dict(base, screen_rotation="HDMI-A-1=270"))(), t7)
+        self.assertEqual(i.config_helper().read_kv_file(t7 / "etc/locachy/monitors.conf"),
+                         {"HDMI-A-1": "origin,preferred,1,transform=270"})
+        self.assertFalse((t7 / "etc/locachy/monitor-profiles.conf").exists())
+
     def test_resume_arguments_project_choices_for_each_phase(self):
         parser = i.make_parser()
         args = parser.parse_args(["--disk=/dev/vdb", "--format-root=/dev/vdb2", "--format-swap=/dev/vdb3",

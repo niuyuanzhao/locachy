@@ -74,6 +74,33 @@ void say(const char *fmt, ...)
 }
 int screen_open(const char *font) { (void)font; return 1; }
 void screen_release(void) {}
+static char mock_disp_name[32] = "DSI-1";
+static int mock_disp_panel, mock_disp_saved = -1, mock_disp_save_fail, mock_rescales;
+int screen_output_get(int index, struct screen_output *out)
+{
+    if (index != 0 || !out || !mock_disp_name[0]) return -1;
+    memset(out, 0, sizeof *out);
+    base_copy_z(out->name, sizeof out->name, mock_disp_name);
+    out->internal = strncmp(mock_disp_name, "DSI", 3) == 0 || strncmp(mock_disp_name, "eDP", 3) == 0;
+    out->transform = mock_disp_saved >= 0 ? mock_disp_saved : mock_disp_panel;
+    return 0;
+}
+int screen_rescale(void) { mock_rescales++; return 1; }
+int monitor_conf(const char *name, struct monitor_conf *out)
+{
+    memset(out, 0, sizeof *out);
+    snprintf(out->place, sizeof out->place, "origin");
+    out->transform = -1;
+    if (!name || strcmp(name, mock_disp_name) != 0 || mock_disp_saved < 0) return 0;
+    out->transform = mock_disp_saved;
+    return 1;
+}
+int monitor_profiles_set_transform(const char *connector, int transform)
+{
+    if (mock_disp_save_fail || !connector || strcmp(connector, mock_disp_name) != 0) return -1;
+    mock_disp_saved = transform;
+    return 0;
+}
 int keys_open(void) { return 1; }
 void keys_leds(int on) { (void)on; }
 void keys_release(void) {}
@@ -404,7 +431,10 @@ static void run(const char *what)
     unlink(D("secrets"));
     unlink(D("aur-providers.conf"));
     unlink(D("provider-calls"));
+    mock_disp_saved = -1;
+    mock_rescales = 0;
     if (setjmp(quit) == 0) installer_main(1, (char *[]){ "installer", NULL });
+    mock_disp_save_fail = 0;
     assert(keys[at] == END);
     nkeys = 0;
     keys[0] = END;
@@ -466,6 +496,7 @@ static void test_session_handoff(void)
     c.array_encrypt = VENC_NONE;
     base_copy_z(c.winmaint_disk, sizeof c.winmaint_disk, "/dev/sda");
     c.winmaint_gib = 64;
+    base_copy_z(c.screen_rotation, sizeof c.screen_rotation, "DSI-1=270");
     c.lang = ui_lang = 1;
     recovered_installation = 1;
     struct choices expected = c;
@@ -1204,6 +1235,27 @@ int main(int argc, char **argv)
     assert(snapped("LOCachy is installed"));
     assert(strstr(slurp(D("provider-calls")), "electron45 electron45-bin\n"));
     unlink(D("providers-wanted"));
+
+    /* Screen rotation on the start page: Right cycles Automatic -> No rotation
+     * -> 90° clockwise, saves live transform, rescales, shows on Summary, and
+     * passes --screen-rotation=DSI-1=270 to locachy-install; save errors surface. */
+    mock_disp_save_fail = 1;
+    k(K_UP); k(K_RIGHT); k(SNAP); /* fails to save: notice shown, still Automatic */
+    run("start: screen rotation save failure");
+    assert(snapped("Screen rotation") && snapped("< Automatic (No rotation) >"));
+    assert(snapped("Cannot save screen rotation.") && mock_disp_saved == -1 && mock_rescales == 0);
+    assert(c.screen_rotation[0] == '\0');
+
+    k(K_UP); k(K_RIGHT); k(K_RIGHT); k(SNAP); /* Automatic -> No rotation -> 90° clockwise */
+    k(K_DOWN);                                /* back to Install LOCachy */
+    to_summary("correct horse");
+    k(K_EOL); k('\n'); k('n');                /* --check then cancel */
+    run("start: screen rotation live rescale, summary, and --screen-rotation");
+    assert(mock_disp_saved == 3 && mock_rescales == 2);
+    assert(snapped("< 90° clockwise >"));
+    assert(snapped("Screen rotation") && snapped("DSI-1: 90° clockwise"));
+    assert(strstr(slurp(D("calls")), "--screen-rotation=DSI-1=270"));
+    assert(strstr(said, "installer: screen rotation DSI-1 270"));
 
     /* The firmware in setup mode: Secure Boot with this computer's own keys,
      * on unless turned off, Microsoft's too when asked; fwupd's HSI and the

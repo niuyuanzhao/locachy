@@ -18,15 +18,6 @@ int monitor_internal(const char *name)
     return !strncmp(name, "eDP", 3) || !strncmp(name, "LVDS", 4) || !strncmp(name, "DSI", 3);
 }
 
-/* wl_output's transform names as wlr-randr and kanshi write them. */
-static const char *const transform_names[] = { "normal", "90", "180", "270" };
-
-static int transform_from_name(const char *s)
-{
-    for (int t = 0; s && t < 4; t++) if (!strcmp(s, transform_names[t])) return t;
-    return -1;
-}
-
 static int monitor_conf_parse(const char *value, struct monitor_conf *out)
 {
     memset(out, 0, sizeof *out);
@@ -39,7 +30,7 @@ static int monitor_conf_parse(const char *value, struct monitor_conf *out)
     char *scale = strtok_r(NULL, ",", &save), *x = NULL, *y = NULL;
     for (char *field; (field = strtok_r(NULL, ",", &save));) {
         if (!strncmp(field, "transform=", 10)) {
-            int t = transform_from_name(field + 10);
+            int t = monitor_transform_from_name(field + 10);
             if (t >= 0) out->transform = t;
         } else if (!x) x = field;
         else if (!y) y = field;
@@ -76,9 +67,9 @@ static int monitor_conf_format(char *out, size_t size, const struct monitor_conf
             snprintf(mode + m, sizeof mode - (size_t)m, "@%d", c->refresh_mhz);
     }
     if (c->has_position) snprintf(position, sizeof position, ",%d,%d", c->x, c->y);
+    const char *tname = monitor_transform_name(c->transform);
     int n = snprintf(out, size, "%s,%s,%g%s%s%s", c->place, mode, c->scale > 0 ? c->scale : 1, position,
-                     c->transform >= 0 && c->transform < 4 ? ",transform=" : "",
-                     c->transform >= 0 && c->transform < 4 ? transform_names[c->transform] : "");
+                     tname ? ",transform=" : "", tname ? tname : "");
     return n >= 0 && (size_t)n < size;
 }
 
@@ -271,7 +262,7 @@ int monitor_runtime_transform(const char *name)
         if (rest) rest += strspn(rest, " \t");
         if (!rest || (*rest && *rest != '#')) continue;
         *end = '\0';
-        int t = transform_from_name(value);
+        int t = monitor_transform_from_name(value);
         if (t >= 0) result = t;
     }
     fclose(f);
@@ -354,4 +345,32 @@ int monitor_profiles_save(const struct monitor_profile_entry *entries, int n)
     if (conf_transaction(MONITOR_PROFILES_CONF, profile_save_transform, &arg) != 0) return -1;
     monitor_profiles_select(ids, n);
     return 0;
+}
+
+int monitor_profiles_set_transform(const char *connector, int transform)
+{
+    if (!connector || !connector[0] || transform < -1 || transform > 3) { errno = EINVAL; return -1; }
+    struct monitor_identity ids[MONITOR_PROFILE_MAX];
+    int n = monitor_profiles_connected(ids, MONITOR_PROFILE_MAX);
+    if (n < 1) { errno = ENODEV; return -1; }
+    monitor_profiles_select(ids, n);
+    struct monitor_profile_entry entries[MONITOR_PROFILE_MAX];
+    int matched = -1, any_configured = 0;
+    for (int i = 0; i < n; i++) {
+        entries[i].identity = ids[i];
+        int found = monitor_conf(ids[i].connector, &entries[i].conf);
+        any_configured |= found;
+        if (!found) {
+            snprintf(entries[i].conf.place, sizeof entries[i].conf.place, "right");
+            entries[i].conf.scale = 1.0;
+            entries[i].conf.transform = -1;
+        }
+        if (strcmp(ids[i].connector, connector) == 0) {
+            entries[i].conf.transform = transform;
+            matched = i;
+        }
+    }
+    if (matched < 0) { errno = ENOENT; return -1; }
+    if (!any_configured) snprintf(entries[matched].conf.place, sizeof entries[matched].conf.place, "origin");
+    return monitor_profiles_save(entries, n);
 }

@@ -21,6 +21,7 @@ int monitor_profiles_select(const struct monitor_identity *connected, int n);
 int monitor_profiles_select_sysfs(void);
 int monitor_profiles_connected(struct monitor_identity *out, int max);
 int monitor_profiles_save(const struct monitor_profile_entry *entries, int n);
+int monitor_profiles_set_transform(const char *connector, int transform);
 /* Cached sysfs attributes only; no DRM device opens or connector probing.
  * Visit receives the sysfs entry and unqualified connector name; nonzero
  * stops iteration. A NULL card visits all cards; NULL visit only counts.
