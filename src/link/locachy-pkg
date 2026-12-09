@@ -440,14 +440,17 @@ def install_missing(missing, tracked, installed=()):
                   "(enable multilib in Settings -> Software Sources)", file=sys.stderr)
             return False
     repo_pkgs, aur_pkgs, local_pkgs = [], [], []
+    baselines = baseline_recipes()
     recipes = local_recipes(build=False)
-    local, outputs = local_names(recipes), recipe_outputs()
+    local, outputs = local_names(recipes), recipe_outputs(baselines)
     for p in missing:
         if p in outputs:
             if outputs[p] not in local_pkgs:
                 local_pkgs.append(outputs[p])
-        elif p in local:
-            if p not in recipes and p not in tracked:
+        elif p in local or p in baselines:
+            if p not in recipes and p not in tracked and not (
+                p in baselines and helper_module("locachy_upstream").is_git_tracked(baselines[p])
+            ):
                 print(f"locachy-pkg: local recipe for {p} is missing; not replaced from the AUR", file=sys.stderr)
                 return False
             local_pkgs.append(p)
@@ -470,7 +473,6 @@ def install_missing(missing, tracked, installed=()):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-pkg: initial tracked install failed: {e}", file=sys.stderr)
             return False
-    baselines = baseline_recipes() if any(p not in tracked for p in local_pkgs) else {}
     for p in local_pkgs:
         if p not in tracked:
             if p in baselines and not _prepare_git_recipe(p, baselines[p]):
@@ -973,7 +975,7 @@ def local_names(recipes=None):
     """Records keep a package local even if its source recipe disappears."""
     import locachy_upstream as upstream
     names = set(local_recipes(build=False) if recipes is None else recipes)
-    return names | recipe_outputs().keys() | upstream.recipe_record_names(LOCAL_RECORDS)
+    return names | set(baseline_recipes()) | recipe_outputs().keys() | upstream.recipe_record_names(LOCAL_RECORDS)
 
 
 def recipe_info(name, path):

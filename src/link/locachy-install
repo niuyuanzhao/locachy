@@ -1195,9 +1195,12 @@ def check_choices(args):
     if args.timezone != "auto" and (".." in args.timezone or not re.fullmatch(r"[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*", args.timezone)
                                     or (Path(ZONEINFO).is_dir() and not Path(ZONEINFO, args.timezone).is_file())):
         raise ValueError("Unknown timezone: " + args.timezone)
+    repos = set(repo_sections(getattr(args, "repos", "core,extra,multilib")))
     for feat in parse_csv_items(args.features):
         if feat not in MODULES:
             raise ValueError("Unknown module: " + feat)
+        if MODULES[feat].get("multilib") and "multilib" not in repos:
+            raise ValueError(f"Module {feat} requires the multilib repository")
     known = presets()
     for cname in parse_csv_items(args.containers):
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", cname):

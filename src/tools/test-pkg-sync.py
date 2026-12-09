@@ -27,6 +27,7 @@ loader.exec_module(pkg)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 INSTALL_TRACKED = pkg.install_tracked
 LOCAL_RECIPES = pkg.local_recipes
+LOCAL_NAMES = pkg.local_names
 LOCAL_REBUILDS = pkg.local_rebuilds
 LOAD_INSTALLED = pkg.load_installed_db
 REAL_RUN = pkg.run
@@ -509,6 +510,47 @@ class Sync(unittest.TestCase):
         )
         self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
         self.assertEqual(pkg.local_recipes(build=False)["git-same-name"], str(eff_dir))
+
+    def test_first_install_unactivated_git_recipe_uses_local_prepare_not_aur(self):
+        """On a fresh target with empty LOCAL_RECORDS (no active.json yet),
+        local_recipes(build=False) drops unactivated git recipes; local_names,
+        unknown_packages and install_missing must still classify them as local."""
+        git_dir = self.root / "gamescope-session-locachy"
+        git_dir.mkdir()
+        (git_dir / "upstream.json").write_text('{"schema":1,"provider":"git","packages":["gamescope-session-locachy"]}\n',
+                                               encoding="utf-8")
+        records = self.root / "empty-local-records"
+        records.mkdir()
+        self.baseline = {"gamescope-session-locachy": str(git_dir)}
+        self.patch("LOCAL_RECORDS", str(records))
+        self.patch("tracked_recipes", lambda recipes: {})
+        self.patch("recipe_outputs", lambda recipes=None: {})
+        self.patch("local_recipes", LOCAL_RECIPES)
+        self.patch("local_names", LOCAL_NAMES)
+        events = []
+
+        class FakeUpstreamError(RuntimeError):
+            pass
+
+        upstream = types.SimpleNamespace(
+            UpstreamError=FakeUpstreamError,
+            is_git_tracked=lambda path: path == str(git_dir),
+            effective_recipe=lambda name, baseline, rec: (_ for _ in ()).throw(FakeUpstreamError("no active recipe")),
+            prepare_git_candidate=lambda name, baseline, rec, *, net=None: events.append(("prepare", name)) or Path(self.root / "lock.json"),
+            activate_git_candidate=lambda lock, name, baseline, rec: events.append(("activate", name)),
+            validate_git_candidate=lambda lock, name, baseline, rec: events.append(("validate", name)),
+        )
+        self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
+        self.patch("run", lambda cmd, net=False: events.append(("build", list(cmd), net)) or True)
+        self.assertEqual(pkg.local_recipes(build=False), {})
+        self.assertEqual(pkg.unknown_packages(["gamescope-session-locachy"]), [])
+        self.assertTrue(pkg.install_missing(["gamescope-session-locachy"], {}, {"base"}))
+        self.assertEqual(events, [
+            ("prepare", "gamescope-session-locachy"),
+            ("activate", "gamescope-session-locachy"),
+            ("validate", "gamescope-session-locachy"),
+            ("build", [pkg.BUILD_TOOL, "-i", "--local", "gamescope-session-locachy"], False),
+        ])
 
     def test_gpu_vulkan32_uses_driver_table_and_fallback(self):
         other = self.root / "empty-drm"

@@ -2097,6 +2097,11 @@ with backend.installation_lock(private=True) as inherited:
                                            "--winmaint-disk", "/dev/nvme9n1", "--winmaint-gib", "48",
                                            "--root", str(part_target), "--esp", str(part_target / "efi")))
 
+    def test_check_choices_requires_multilib_for_multilib_modules(self):
+        with self.assertRaisesRegex(ValueError, "multilib"):
+            i.check_choices(self.args("--features", "gaming", "--repos", "core,extra"))
+        i.check_choices(self.args("--features", "gaming", "--repos", "core,extra,multilib"))
+
 
 if __name__ == "__main__":
     unittest.main()

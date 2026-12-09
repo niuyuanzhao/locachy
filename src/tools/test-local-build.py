@@ -1449,6 +1449,72 @@ class AurProvidesResolution(unittest.TestCase):
             with self.assertRaisesRegex(locachy_transaction.TransactionError, r"corrupt-1-1\.pkg\.tar\.zst"):
                 locachy_transaction._cached_files(cache, self.root, ["single-app"], providers={})
 
+    def test_installation_db_keys_skips_git_tracked_and_split_local_recipes(self):
+        """Source-key preflight must never query the AUR for provider 'git'
+        local recipes (such as gamescope-session-locachy) or their split outputs."""
+        src = SOURCE.parents[1]
+        key = "0123456789ABCDEF0123456789ABCDEF01234567"
+        catalog = {
+            "real-aur": {"Name": "real-aur", "PackageBase": "real-aur", "Version": "1-1"},
+        }
+        srcinfo = {
+            "real-aur": (f"pkgbase = real-aur\n\turl = https://example.test/aur\n"
+                         f"\tsource = https://example.test/aur.tar.gz.sig\n"
+                         f"\tvalidpgpkeys = {key}\npkgname = real-aur\n"),
+        }
+        queried_urls = []
+        base_get = self.make_get(catalog, srcinfo)
+
+        def get(url):
+            queried_urls.append(url)
+            return base_get(url)
+
+        repo_pkgs = {"7zip", "base", "gamescope", "steam", "mangohud"}
+        view = (str(self.root / "pacman.conf"), str(self.root / "merged"), str(src))
+        buf = io.StringIO()
+        with mock.patch.object(locachy_aur, "pacman_found",
+                               side_effect=lambda action, dep, v=(): dep in repo_pkgs), \
+             contextlib.redirect_stdout(buf):
+            locachy_aur.keys(
+                ["7zip", "base", "gamescope", "gamescope-session-locachy",
+                 "gpu-unlock-dkms", "gpu-unlock-firmware", "steam", "mangohud", "real-aur"],
+                view, providers={}, get=get,
+            )
+        self.assertIn(f"real-aur {key} real-aur https://example.test/aur https://example.test/aur.tar.gz.sig",
+                      buf.getvalue())
+        joined = "\n".join(queried_urls)
+        self.assertIn("real-aur", joined)
+        for local_or_repo in ("gamescope-session-locachy", "gpu-unlock", "7zip", "base", "steam"):
+            self.assertNotIn(local_or_repo, joined)
+
+        # In --installation-db mode, a lookup failure reports preflight failure instead of listing every repo package.
+        bdir = self.root / "preflight-builder"
+        (bdir / "home").mkdir(parents=True)
+        bin_dir = self.root / "preflight-bin"
+        bin_dir.mkdir()
+        script = self.root / "preflight-build"
+        script.write_text(SOURCE.read_text().replace("bdir=/var/lib/locachy/builder", f"bdir={bdir}"))
+        for name, body in (
+            ("getent", "exit 0"),
+            ("setpriv", 'while [ "$1" != --reset-env ]; do shift; done; shift; exec "$@"'),
+            ("install", "exit 0"),
+            ("gpgconf", "exit 0"),
+            ("find", "exit 0"),
+            ("python3", 'echo "locachy-aur: the AUR returned no recipe for: missing-aur" >&2; exit 1'),
+        ):
+            p = bin_dir / name
+            p.write_text("#!/bin/sh\n" + body + "\n")
+            p.chmod(0o755)
+        env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        res = subprocess.run(["bash", str(script), "--check-keys", "--installation-db",
+                              str(self.root / "p.conf"), str(self.root / "db"), str(src),
+                              "7zip", "base", "missing-aur"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("the AUR returned no recipe for: missing-aur", res.stderr)
+        self.assertIn("source-key preflight lookup failed", res.stderr)
+        self.assertNotIn("7zip base", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

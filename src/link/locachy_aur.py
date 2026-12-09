@@ -384,9 +384,14 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
         config, db, source = view
         source = Path(source)
         roots = {}
+        recipes = upstream.recipe_inventory(source / "pkgbuilds")
+        aliases = upstream.recipe_aliases(recipes)
         for name in names:
-            path = source / "pkgbuilds" / name
-            if (path / "upstream.json").is_file() and not upstream.is_git_tracked(path):
+            recipe_name = aliases.get(name, name)
+            path = Path(recipes[recipe_name]) if recipe_name in recipes else None
+            if path and (path / "upstream.json").is_file() and not upstream.is_git_tracked(path):
+                if recipe_name in local:
+                    continue
                 package = json.loads((path / "upstream.json").read_text())["package"]
                 # Raw extra preserves the stable authority even if optimized wins.
                 details = subprocess.run(["pacman", "--config", config, "--dbpath", str(Path(db).parent / "raw"),
@@ -394,10 +399,14 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
                                   env=dict(os.environ, LC_ALL="C")).stdout
                 version = re.search(r"^Version\s*:\s*(\S+)", details, re.M)
                 if not version:
-                    raise RuntimeError("no stable metadata for tracked package: " + name)
+                    raise RuntimeError("no stable metadata for tracked package: " + recipe_name)
                 with TemporaryDirectory(prefix="locachy-key-recipe-") as state:
-                    lock = upstream.prepare_candidate(name, path, "extra", version[1], state, stable_version=version[1])
-                    local[name] = upstream.read_srcinfo((lock.parent / "upstream/.SRCINFO").read_bytes())
+                    lock = upstream.prepare_candidate(recipe_name, path, "extra", version[1], state, stable_version=version[1])
+                    local[recipe_name] = upstream.read_srcinfo((lock.parent / "upstream/.SRCINFO").read_bytes())
+            elif path:
+                # Local recipe tracked from git (provider "git") or plain PKGBUILD:
+                # built locally from pkgbuilds/, not an AUR package.
+                continue
             elif not pacman_found("-Sp", name, view):
                 roots.setdefault(name, set()).add(name)
                 exact.add(name)
@@ -405,7 +414,8 @@ def keys(names, view=(), *, providers=None, net=None, get=None):
             show_keys(name, [name], fields, fields)
             for kind in DEP_FIELDS:
                 for dep in fields.get(kind, []) + fields.get(kind + "_x86_64", []):
-                    if not pacman_found("-Sp", dep, view):
+                    dep_bare = dependency_name(dep)
+                    if dep_bare not in recipes and dep_bare not in aliases and not pacman_found("-Sp", dep, view):
                         roots.setdefault(dep, set()).add(name)
     else:
         roots = {name: {name} for name in names}
