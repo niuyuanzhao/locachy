@@ -55,6 +55,9 @@ jobs:
               sed -i "/^NoExtract/d" /etc/pacman.conf
               # What installer/make-live.sh builds against (pkg-config).
               pacman -Syu --noconfirm archiso git python glibc base-devel freetype2 fontconfig libinput libnm json-c libxkbcommon wayland terminus-font linux-api-headers
+              # Bind-mounted checkouts belong to the runner user, while this container runs as root.
+              git config --global --add safe.directory /repo
+              git config --global --add safe.directory /repo/locachy-apps
               # This C test links against the same library as the installer.
               sh /repo/src/tools/test-duress.sh /var/tmp/duress
               bash /repo/src/make-installer.sh /var/tmp/locachy-work /out/iso
