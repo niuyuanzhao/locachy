@@ -1649,29 +1649,52 @@ def source_setup_pending():
     return "setup-pending" in lsys.read_text_or(SOURCE_UNBUILT_FILE).splitlines()
 
 
-def blocking_aur_packages(foreign, aur, local_owned, declared=()):
-    """Installed AUR packages whose current dependency set blocks upgrading to MERGED_DB."""
-    if not foreign or not aur or not os.path.isdir(os.path.join(MERGED_DB, "sync")):
+def blocking_aur_packages(foreign, aur, local_owned, declared=(), *, target_versions=None, check_pacman=True):
+    """Installed AUR packages that must be rebuilt together with the host update:
+    dependency breaks reported by pacman against MERGED_DB, or files left under a
+    Python site-packages directory for a different Python minor version."""
+    if not foreign or not aur:
         return {}
-    cmd = ["pacman", "--dbpath", MERGED_DB, "--config", PACMAN_CONFIG,
-           "-Sup", "--noconfirm", "--assume-installed", "initramfs"]
-    if local_owned:
-        cmd += ["--ignore", ",".join(sorted(local_owned))]
-    cmd += [n for n in declared if PACKAGE_NAME.fullmatch(n)]
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
-    except OSError:
-        return {}
-    if p.returncode == 0:
-        return {}
-    output = "\n".join(x for x in (p.stdout or "", p.stderr or "") if x)
     blockers = {}
-    pattern = re.compile(
-        r"::\s+(?:installing|removing)\s+(\S+)(?:\s+\(([^)]+)\))?\s+breaks dependency\s+'([^']+)'\s+required by\s+(\S+)"
-    )
-    for line in output.splitlines():
-        if (m := pattern.search(line)) and m[4] in foreign and m[4] in aur:
-            blockers.setdefault(m[4], []).append(m[1])
+    if check_pacman and os.path.isdir(os.path.join(MERGED_DB, "sync")):
+        cmd = ["pacman", "--dbpath", MERGED_DB, "--config", PACMAN_CONFIG,
+               "-Sup", "--noconfirm", "--assume-installed", "initramfs"]
+        if local_owned:
+            cmd += ["--ignore", ",".join(sorted(local_owned))]
+        cmd += [n for n in declared if PACKAGE_NAME.fullmatch(n)]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+        except OSError:
+            p = None
+        if p is not None and p.returncode != 0:
+            output = "\n".join(x for x in (p.stdout or "", p.stderr or "") if x)
+            pattern = re.compile(
+                r"::\s+(?:installing|removing)\s+(\S+)(?:\s+\(([^)]+)\))?\s+breaks dependency\s+'([^']+)'\s+required by\s+(\S+)"
+            )
+            for line in output.splitlines():
+                if (m := pattern.search(line)) and m[4] in foreign and m[4] in aur:
+                    blockers.setdefault(m[4], []).append(m[1])
+    records = helper_module("locachy_stack").local_db_records(LOCAL_DB) if os.path.isdir(LOCAL_DB) else {}
+    py_ver = (target_versions or {}).get("python") or records.get("python", {}).get("version", "")
+    if py_ver and (py_m := re.match(r"^(?:\d+:)?(\d+\.\d+)(?:\.|-|$)", py_ver)):
+        target_py = py_m.group(1)
+        site_re = re.compile(r"^usr/lib/python(\d+\.\d+)/site-packages/")
+        parse_desc = helper_module("locachy_stack").parse_desc_file
+        for name in foreign:
+            if name not in aur or name not in records:
+                continue
+            files_path = os.path.join(records[name]["path"], "files")
+            if os.path.islink(files_path) or not os.path.isfile(files_path):
+                continue
+            try:
+                owned = parse_desc(files_path).get("FILES", [])
+            except OSError:
+                continue
+            owned_set = set(owned)
+            for path in owned:
+                if (sm := site_re.match(path)) and sm.group(1) != target_py and f"usr/bin/python{sm.group(1)}" not in owned_set:
+                    blockers.setdefault(name, []).append(f"python {target_py}")
+                    break
     return {name: "rebuild for " + ", ".join(dict.fromkeys(pkgs)) for name, pkgs in blockers.items()}
 
 
@@ -1757,7 +1780,10 @@ def plan(check_source=True, apps_commit=None):
         owned = {name: local_packages(os.path.join(STATE_DIR, name, "upper/var/lib/pacman/local")) for name in containers()}
         aur_names = set(foreign) | {n for pkgs in owned.values() for n in pkgs if n not in newest and n not in local_owned}
         aur = aur_versions(aur_names) if aur_names else {}
-        aur_blockers = blocking_aur_packages(foreign, aur, local_owned, declared) if (updates or declared) else {}
+        aur_blockers = blocking_aur_packages(
+            foreign, aur, local_owned, declared, target_versions=newest,
+            check_pacman=bool(updates or declared),
+        )
         host_aur_blocking = []
         rows += [("host", "repo", n, old, new) for n, old, new in updates if n not in local_owned]
         for n, v in sorted(foreign.items()):
@@ -1932,7 +1958,7 @@ def install_tracked(missing):
         local_owned = local_names(baselines)
         foreign = {n: v for n, v in installed.items() if n not in newest and n not in local_owned}
         aur = aur_versions(foreign) if foreign else {}
-        blockers = blocking_aur_packages(foreign, aur, local_owned)
+        blockers = blocking_aur_packages(foreign, aur, local_owned, target_versions=newest)
         if blockers:
             prepared_aur = aur_snapshot_entries(sorted(blockers), installed, aur, blockers)
     transaction = helper_module("locachy_transaction")

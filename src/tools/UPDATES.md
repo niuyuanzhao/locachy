@@ -96,16 +96,22 @@ Host AUR packages fall into two groups during `locachy-pkg apply`:
 
 - **Blocking host AUR packages** whose current dependencies would block the
   pinned repository upgrade (such as a shared-library soname bump like `libjxl`
-  `0.12` to `0.13` while the AUR package keeps the same version) are built
-  before the host transaction inside a disposable target root upgraded to the
-  pinned repository snapshot. Local patched packages build first using the
-  shared jobserver pool, then blocking AUR packages build serially with the
-  full slot budget and persistent builder home caches. All sealed local and
-  blocking AUR outputs are co-installed and verified together in a fresh
-  disposable root (target dependency and soname closure via `pacman -T` for AUR
-  outputs, smoke gates for tracked local packages), then installed alongside
-  the repository upgrades in one host `pacman -Su` transaction. A build or
-  validation failure there stops before any host package or database changes.
+  `0.12` to `0.13` while the AUR package keeps the same version), or whose
+  installed files sit under a stale `usr/lib/pythonX.Y/site-packages/`
+  directory for a different `python` minor version, are built before the host
+  transaction inside a disposable target root upgraded to the pinned repository
+  snapshot. Local patched packages build first using the shared jobserver pool,
+  then blocking AUR packages build serially with the full slot budget and
+  persistent builder home caches (prioritizing any planned package that owns
+  `usr/bin/pikaur` so later AUR workers inherit a runnable helper; if `pikaur`
+  is absent or cannot run against the upgraded Python, `locachy-build` falls
+  back to `makepkg` directly or bootstraps it inside the disposable root). All
+  sealed local and blocking AUR outputs are co-installed and verified together
+  in a fresh disposable root (target dependency and soname closure via
+  `pacman -T` for AUR outputs, smoke gates for tracked local packages), then
+  installed alongside the repository upgrades in one host `pacman -Su`
+  transaction. A build or validation failure there stops before any host
+  package or database changes.
 - **Non-blocking host AUR updates** (newer AUR versions that do not block the
   repository upgrade) are built and installed independently per package once
   the host update succeeds (after the `apps`, `host`, and `locachy` steps finish,

@@ -335,7 +335,68 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
     fi
     uid=$(id -u "$user")
     gid=$(id -g "$user")
-    tool=$(command -v pikaur || true)
+    tool=
+    # The newest file of package $1, built before or now (never reusing host cache during --prepare).
+    built() {
+        if [ -n "$prepare" ]; then
+            tx_run newest-built "$1" "${2:-$handover}"
+        else
+            tx_run newest-built "$1" "${2:-$handover}" "$out"
+        fi
+    }
+    build_one() { # PKG [DEST] [MAKEPKG-ARGS...]
+        local pkg=$1 dest=${2:-$handover} d f deps info repo_deps=() aur_deps=() src="$home/bootstrap/$1"
+        shift $(( $# >= 2 ? 2 : 1 ))
+        echo "== locachy-build: $pkg ($(date +%T))"
+        rm -rf "$src"
+        as_builder mkdir -p "$home/bootstrap"
+        as_builder git clone -q --depth=1 "https://aur.archlinux.org/$pkg.git" "$src"
+        info=$(as_builder bash -c "cd '$src' && makepkg --printsrcinfo")
+        check_keys < <(awk -v name="$pkg" '$1 == "validpgpkeys" {print name, $3}' <<<"$info" | sort -u)
+        keys_stop
+        deps=$(awk '$1 == "depends" || $1 == "makedepends" {print $3}' <<<"$info" | sed 's/[<>=].*//' | sort -u)
+        for d in $deps; do
+            pacman -T "$d" >/dev/null 2>&1 && continue
+            if pacman -Sp "$d" >/dev/null 2>&1; then
+                repo_deps+=("$d")
+            else
+                aur_deps+=("$d")
+            fi
+        done
+        if [ "${#repo_deps[@]}" -gt 0 ]; then
+            pacman --noconfirm -S --needed --asdeps "${repo_deps[@]}"
+        fi
+        for d in "${aur_deps[@]}"; do
+            [ -n "$(built "$d" "$dest")" ] || build_one "$d" "$dest" "$@"
+            f=$(built "$d" "$dest")
+            [ -n "$f" ] && pacman -U ${prepare:+--noscriptlet} --noconfirm --asdeps "$f"
+        done
+        as_builder env PKGDEST="$dest" bash -c 'cd "$1" && shift && exec makepkg -f --noconfirm --nocheck "$@"' bash "$src" "$@"
+    }
+    probe_aur_tool() { # [--ensure [MAKEPKG-ARGS...]]
+        local t ensure=0 tool_out f
+        [ "${1:-}" != --ensure ] || { ensure=1; shift; }
+        t=$(command -v pikaur || true)
+        if [ -n "$t" ] && as_builder "$t" --version >/dev/null 2>&1; then
+            tool=$t
+            return 0
+        fi
+        tool=
+        [ "$ensure" = 1 ] || return 1
+        tool_out="$home/bootstrap/tool-out"
+        rm -rf "$tool_out"
+        as_builder mkdir -p "$tool_out"
+        echo "== locachy-build: pikaur is absent or broken; bootstrapping via makepkg" >&2
+        build_one pikaur "$tool_out" "$@"
+        for f in "$tool_out"/*.pkg.tar.zst; do
+            case $f in *-debug-*) continue ;; esac
+            [ ! -f "$f" ] || pacman -U --noscriptlet --noconfirm --asdeps "$f"
+        done
+        rm -rf "$tool_out"
+        t=$(command -v pikaur || true)
+        [ -n "$t" ] && as_builder "$t" --version >/dev/null 2>&1 || die "bootstrapped pikaur is still not runnable"
+        tool=$t
+    }
     # One keyring checks every source signature: the build user's, which
     # --trust-key keeps. pikaur run as root would take pacman's
     # (/etc/pacman.d/gnupg, the packages' signers) unless told this one.
@@ -382,7 +443,6 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
     if [ "${1:-}" = --aur ]; then
         [ -n "$prepare" ] || die "--aur requires --prepare"
         name=${2:?AUR package name required}
-        [ -n "$tool" ] || die "prepared AUR rebuild requires pikaur: $name"
         # The local candidates of this batch and any earlier AUR dependencies
         # were sealed before this AUR build. Installing them here lets the AUR
         # package link the exact new libraries and avoids rebuilding a planned
@@ -398,6 +458,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # pikaur makes some of the build user's home as root: the user's again.
         reset_pikaur_home
         aur_makepkg_args=()
+        makepkg_cfg_args=()
         if [ -n "$build_jobs" ]; then
             config=/run/locachy-makepkg.conf
             {
@@ -408,6 +469,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
                 printf 'export CARGO_BUILD_JOBS=%q\n' "$build_jobs"
             } >"$config"
             aur_makepkg_args=(--makepkg-config "$config")
+            makepkg_cfg_args=(--config "$config")
             echo "== locachy-build: $name: prepared AUR build with $build_jobs job slot(s)"
         fi
         run_aur_capture keys "the AUR did not answer for: $name" aur_keys "$name"
@@ -417,15 +479,26 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         # root only), then build the requested AUR package forced against the
         # upgraded repository base (never reusing an old cached archive).
         run_aur_capture deps "the AUR did not answer for the dependencies of: $name" aur_patched deps "$name"
-        while read -r dname dbase; do
-            [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched "$dname" "$dbase" 1 --rebuild "${aur_makepkg_args[@]}"
-        done <<<"$deps"
-        prebuild_aur_deps --rebuild "${aur_makepkg_args[@]}" -- "$name"
         pinned_patch=$(tx_run verify-aur-patch "$prepare/plan.json" "$name" "$patches/$name.sed")
         run_aur_capture asked "the AUR did not answer for: $name" aur_patched asked "$name"
         if [ -n "$pinned_patch" ] && [ -z "$asked" ]; then
             die "$name: pinned AUR patch was not selected; check again"
         fi
+        if ! probe_aur_tool; then
+            if [ -z "$deps" ] && [ -z "$asked" ]; then
+                build_started=$SECONDS
+                printf '== locachy-build: %s: aur build start %s\n' "$name" "$(date +%s.%N)"
+                build_one "$name" "$handover" "${makepkg_cfg_args[@]}"
+                printf '== locachy-build: %s: aur build end %s\n' "$name" "$(date +%s.%N)"
+                echo "== locachy-build: $name: prepared AUR build complete ($((SECONDS - build_started)) s)"
+                exit 0
+            fi
+            probe_aur_tool --ensure "${makepkg_cfg_args[@]}"
+        fi
+        while read -r dname dbase; do
+            [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched "$dname" "$dbase" 1 --rebuild "${aur_makepkg_args[@]}"
+        done <<<"$deps"
+        prebuild_aur_deps --rebuild "${aur_makepkg_args[@]}" -- "$name"
         build_started=$SECONDS
         printf '== locachy-build: %s: aur build start %s\n' "$name" "$(date +%s.%N)"
         if [ -n "$asked" ]; then
@@ -495,7 +568,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         check_keys < <(awk -v name="$name" '$1 == "validpgpkeys" {print name, $3}' /run/locachy-local.srcinfo | sort -u)
         keys_stop
         if [ "${#aur_deps[@]}" -gt 0 ]; then
-            [ -n "$tool" ] || die "local recipe dependencies require pikaur: ${aur_deps[*]}"
+            probe_aur_tool --ensure
             rm -rf "$home/.cache/pikaur/pkg"
             mkdir -p "$home/.cache/pikaur"
             find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
@@ -552,61 +625,35 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         echo "== locachy-build: $name: makepkg complete ($((SECONDS - build_started)) s)"
         exit 0
     fi
-    if [ -n "$tool" ]; then
+    if command -v pikaur >/dev/null 2>&1; then
         # pikaur makes some of the build user's home as root: the user's again.
         reset_pikaur_home
         run_aur_capture keys "the AUR did not answer for: $*" aur_keys "$@"
         check_keys <<<"$keys"
         keys_stop
         run_aur_capture asked "the AUR did not answer for: $*" aur_patched asked "$@"
-        rest=()
-        for name in "$@"; do
-            case $'\n'"$asked"$'\n' in
-                *$'\n'"$name "*) ;;
-                *) rest+=("$name") ;;
-            esac
-        done
         run_aur_capture deps "the AUR did not answer for the dependencies of: $*" aur_patched deps "$@"
-        while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$deps"
-        prebuild_aur_deps ${LOCACHY_BUILD_REBUILD:+--rebuild} -- "$@"
-        while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$asked"
-        if [ "${#rest[@]}" -gt 0 ]; then
-            "$tool" -Sw --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
-                ${LOCACHY_BUILD_REBUILD:+--rebuild} "${rest[@]}"
-        fi
-        cp -f "$home"/.cache/pikaur/pkg/*.pkg.tar.zst "$handover"/
-        exit 0
-    fi
-    # The newest file of package $1, built before or now.
-    built() { tx_run newest-built "$1" "$handover" "$out"; }
-    build_one() {
-        local pkg=$1 d f deps info repo_deps=() aur_deps=() src="$home/bootstrap/$1"
-        echo "== locachy-build: $pkg ($(date +%T))"
-        rm -rf "$src"
-        as_builder mkdir -p "$home/bootstrap"
-        as_builder git clone -q --depth=1 "https://aur.archlinux.org/$pkg.git" "$src"
-        info=$(as_builder bash -c "cd '$src' && makepkg --printsrcinfo")
-        check_keys < <(awk -v name="$pkg" '$1 == "validpgpkeys" {print name, $3}' <<<"$info" | sort -u)
-        keys_stop
-        deps=$(awk '$1 == "depends" || $1 == "makedepends" {print $3}' <<<"$info" | sed 's/[<>=].*//' | sort -u)
-        for d in $deps; do
-            pacman -T "$d" >/dev/null 2>&1 && continue
-            if pacman -Sp "$d" >/dev/null 2>&1; then
-                repo_deps+=("$d")
-            else
-                aur_deps+=("$d")
+        if probe_aur_tool || [ -n "$asked" ] || [ -n "$deps" ]; then
+            [ -n "$tool" ] || probe_aur_tool --ensure
+            rest=()
+            for name in "$@"; do
+                case $'\n'"$asked"$'\n' in
+                    *$'\n'"$name "*) ;;
+                    *) rest+=("$name") ;;
+                esac
+            done
+            while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$deps"
+            prebuild_aur_deps ${LOCACHY_BUILD_REBUILD:+--rebuild} -- "$@"
+            while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$asked"
+            if [ "${#rest[@]}" -gt 0 ]; then
+                "$tool" -Sw --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
+                    ${LOCACHY_BUILD_REBUILD:+--rebuild} "${rest[@]}"
             fi
-        done
-        if [ "${#repo_deps[@]}" -gt 0 ]; then
-            pacman --noconfirm -S --needed --asdeps "${repo_deps[@]}"
+            cp -f "$home"/.cache/pikaur/pkg/*.pkg.tar.zst "$handover"/
+            exit 0
         fi
-        for d in "${aur_deps[@]}"; do
-            [ -n "$(built "$d")" ] || build_one "$d"
-            f=$(built "$d")
-            [ -n "$f" ] && pacman -U --noconfirm --asdeps "$f"
-        done
-        as_builder env PKGDEST="$handover" bash -c "cd '$src' && makepkg -f --noconfirm --nocheck"
-    }
+        echo "== locachy-build: pikaur is not runnable; building with makepkg" >&2
+    fi
     for pkg in "$@"; do
         build_one "$pkg"
     done

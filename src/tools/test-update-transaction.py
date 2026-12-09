@@ -1568,6 +1568,65 @@ class PreparedAurRebuild(unittest.TestCase):
         self.assertEqual(set(ordered), {"howdy-git", "python-dlib-cuda", "unrelated"})
 
 
+    def test_blocking_aur_packages_detects_stale_python_site_packages(self):
+        local = self.root / "local-db"
+        def add_pkg(name, ver, files):
+            d = local / f"{name}-{ver}"
+            d.mkdir(parents=True)
+            (d / "desc").write_text(f"%NAME%\n{name}\n\n%VERSION%\n{ver}\n\n")
+            (d / "files").write_text("%FILES%\n" + "\n".join(files) + "\n\n")
+        add_pkg("python", "3.13.7-1", ["usr/bin/python", "usr/bin/python3.13"])
+        add_pkg("pikaur", "1.34-1", ["usr/bin/pikaur", "usr/lib/python3.13/site-packages/pikaur/main.py"])
+        add_pkg("python-dlib", "20.1-1", ["usr/lib/python3.13/site-packages/dlib.cpython-313-x86_64-linux-gnu.so"])
+        add_pkg("python311", "3.11.9-1", ["usr/bin/python3.11", "usr/lib/python3.11/site-packages/README.txt"])
+        add_pkg("native-tool", "1.0-1", ["usr/bin/native-tool"])
+
+        foreign = {"pikaur": "1.34-1", "python-dlib": "20.1-1", "python311": "3.11.9-1", "native-tool": "1.0-1"}
+        aur = dict(foreign)
+        with mock.patch.object(pkg, "LOCAL_DB", str(local)), \
+                mock.patch.object(pkg, "MERGED_DB", str(self.root / "no-merged")):
+            # Patch-only Python update: no rebuilds.
+            self.assertEqual(pkg.blocking_aur_packages(foreign, aur, set(), target_versions={"python": "3.13.8-1"}), {})
+            # Minor Python update (3.13 -> 3.14): flags pikaur and python-dlib, skips alt interpreter and native pkg.
+            self.assertEqual(pkg.blocking_aur_packages(foreign, aur, set(), target_versions={"python": "3.14.0-1"}), {
+                "pikaur": "rebuild for python 3.14",
+                "python-dlib": "rebuild for python 3.14",
+            })
+            # Host already on Python 3.14 with check_pacman=False: still catches stale 3.13 site-packages.
+            (local / "python-3.13.7-1/desc").write_text("%NAME%\npython\n\n%VERSION%\n3.14.0-1\n\n")
+            with mock.patch.object(pkg.subprocess, "run", side_effect=AssertionError("pacman should not run")):
+                self.assertEqual(pkg.blocking_aur_packages(foreign, aur, set(), check_pacman=False), {
+                    "pikaur": "rebuild for python 3.14",
+                    "python-dlib": "rebuild for python 3.14",
+                })
+
+    def test_order_aur_names_prioritizes_aur_helper_owner(self):
+        local = self.root / "local-db"
+        def add_pkg(name, ver, deps=(), files=()):
+            d = local / f"{name}-{ver}"
+            d.mkdir(parents=True)
+            body = f"%NAME%\n{name}\n\n%VERSION%\n{ver}\n\n"
+            if deps:
+                body += "%DEPENDS%\n" + "\n".join(deps) + "\n\n"
+            (d / "desc").write_text(body)
+            if files:
+                (d / "files").write_text("%FILES%\n" + "\n".join(files) + "\n\n")
+        add_pkg("alpha-aur", "1-1")
+        add_pkg("howdy-git", "3.0-1", deps=("python-dlib>=20.0",))
+        add_pkg("python-dlib", "20.1-1")
+        add_pkg("pikaur", "1.34-1", files=("usr/bin/pikaur", "usr/lib/python3.13/site-packages/pikaur/main.py"))
+
+        ordered = tx.order_aur_names(["alpha-aur", "howdy-git", "python-dlib", "pikaur"], local)
+        self.assertEqual(ordered[0], "pikaur")
+        self.assertLess(ordered.index("python-dlib"), ordered.index("howdy-git"))
+
+        # Dependencies of the helper itself still build before the helper.
+        add_pkg("helper-dep", "1-1")
+        (local / "pikaur-1.34-1/desc").write_text("%NAME%\npikaur\n\n%VERSION%\n1.34-1\n\n%DEPENDS%\nhelper-dep\n\n")
+        ordered_dep = tx.order_aur_names(["alpha-aur", "helper-dep", "pikaur"], local)
+        self.assertLess(ordered_dep.index("helper-dep"), ordered_dep.index("pikaur"))
+
+
 class ContainerParallelApply(unittest.TestCase):
     """Deduplicated container AUR/local prebuilds and bounded parallel isolated
     container overlay builds, keeping host="1" app targets serialized."""

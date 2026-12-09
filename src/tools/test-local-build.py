@@ -465,6 +465,29 @@ class LocalBuild(unittest.TestCase):
         self.assertLess(calls.index("resolve-deps --include-roots virt-rt>=2"),
                         calls.index("locachy_aur.py keys virt-rt-bin"))
 
+    def test_broken_pikaur_falls_back_to_makepkg_bootstrap(self):
+        """If host Python upgraded and broke pikaur, locachy-build detects the
+        probe failure and rebuilds unpatched packages via makepkg (build_one)."""
+        self.command("gpgconf", ":")
+        self.command("pikaur", 'echo "pikaur $*" >>"$TEST_LOG"; echo "ModuleNotFoundError: pikaur" >&2; exit 1')
+        self.command("git", 'echo "git $*" >>"$TEST_LOG"; for d; do :; done; mkdir -p "$d"')
+        self.command("makepkg",
+                     'echo "makepkg $*" >>"$TEST_LOG"; '
+                     'if [ "${1:-}" = --printsrcinfo ]; then '
+                     '  printf "pkgbase = pikaur\\npkgname = pikaur\\n\\tdepends = pyalpm\\n"; '
+                     'else printf rebuilt >"$PKGDEST/pikaur-1.34-1-any.pkg.tar.zst"; fi')
+        self.command("pacman", 'echo "pacman $*" >>"$TEST_LOG"; '
+                               'case "$1:$2" in -T:*) exit 0 ;; *) exit 0 ;; esac')
+        result = subprocess.run(["bash", str(self.script), "pikaur"],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        self.assertIn("pikaur --version", calls)
+        self.assertNotIn("pikaur -Sw", calls)
+        self.assertIn("git clone -q --depth=1 https://aur.archlinux.org/pikaur.git", calls)
+        self.assertIn("makepkg -f --noconfirm --nocheck", calls)
+        self.assertTrue((self.handover / "pikaur-1.34-1-any.pkg.tar.zst").is_file())
+
     def test_locachy_app_files_listing_fails_closed(self):
         app_text = SOURCE.with_name("locachy-app").read_text()
         self.assertNotIn("mapfile -t files < <(/usr/local/bin/locachy-build --files", app_text)

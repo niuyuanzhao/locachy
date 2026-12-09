@@ -708,6 +708,104 @@ class PreparedBuilder(m.LocalBuild):
         self.assertIn('export CARGO_BUILD_JOBS=6', cfg)
         self.assertTrue((self.handover / 'python-dlib-20.1-1-x86_64.pkg.tar.zst').is_file())
 
+    def test_prepared_aur_builds_via_makepkg_when_helper_removed_for_rebuild(self):
+        plan = self.root / 'plan'
+        plan.mkdir()
+        (plan / 'plan.json').write_text(json.dumps({
+            'host_sha256': 'host', 'recipes': {},
+            'aur': {'pikaur': {
+                'installed_version': '1.34-1', 'target_version': '1.34-1',
+                'reason': 'rebuild for python 3.14', 'provides': [],
+            }},
+        }))
+        self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
+        self.env['LOCACHY_BUILD_JOBS'] = '4'
+        for sibling in ('locachy_aur.py', 'locachy_rc.sh', 'locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_upstream.py'):
+            shutil.copyfile(m.SOURCE.with_name(sibling), self.script.with_name(sibling))
+        self.script.write_text(self.script.read_text()
+                               .replace('/run/locachy-makepkg.conf', str(self.root / 'makepkg.conf'))
+                               .replace('patches=/usr/local/src/locachy/aur-patches',
+                                        f'patches={self.root / "patches"}'))
+        (self.bin / 'pikaur').unlink(missing_ok=True)
+        self.command('pacman', 'echo "pacman $*" >>"$TEST_LOG"; '
+                     'case "$1:${2:-}" in -Qq:) printf "pikaur\\n" ;; '
+                     '-Q:) echo "python 3.14.0-1" ;; -T:*) exit 0 ;; *) exit 0 ;; esac')
+        self.command('git', 'echo "git $*" >>"$TEST_LOG"; for d; do :; done; mkdir -p "$d"')
+        self.command('makepkg',
+                     'echo "makepkg $*" >>"$TEST_LOG"; '
+                     'if [ "${1:-}" = --printsrcinfo ]; then '
+                     '  printf "pkgbase = pikaur\\npkgname = pikaur\\n\\tdepends = pyalpm\\n"; '
+                     'else printf py314 >"$PKGDEST/pikaur-1.34-1-any.pkg.tar.zst"; fi')
+        result = subprocess.run(['bash', str(self.script), '--aur', 'pikaur'],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        self.assertIn('pacman -Rdd --noscriptlet --noconfirm pikaur', calls)
+        self.assertIn(f'makepkg -f --noconfirm --nocheck --config {self.root / "makepkg.conf"}', calls)
+        self.assertTrue((self.handover / 'pikaur-1.34-1-any.pkg.tar.zst').is_file())
+
+    def test_prepared_patched_aur_bootstraps_broken_helper_without_leaking_artifact(self):
+        plan = self.root / 'plan'
+        plan.mkdir()
+        patches = self.root / 'patches'
+        patches.mkdir()
+        patch = patches / 'patched-pkg.sed'
+        patch.write_text('s/old/new/\n')
+        (plan / 'plan.json').write_text(json.dumps({
+            'host_sha256': 'host', 'recipes': {},
+            'aur': {'patched-pkg': {
+                'installed_version': '1-1', 'target_version': '1-1',
+                'reason': 'rebuild for python 3.14', 'provides': [],
+                'patch_path': str(patch),
+                'patch_sha256': hashlib.sha256(patch.read_bytes()).hexdigest(),
+            }},
+        }))
+        self.env['LOCACHY_BUILD_PREPARE'] = str(plan)
+        self.env['LOCACHY_BUILD_JOBS'] = '4'
+        for sibling in ('locachy_aur.py', 'locachy_rc.sh', 'locachy_transaction.py', 'locachy_config.py', 'locachy_sys.py', 'locachy_upstream.py'):
+            shutil.copyfile(m.SOURCE.with_name(sibling), self.script.with_name(sibling))
+        self.script.write_text(self.script.read_text()
+                               .replace('/run/locachy-makepkg.conf', str(self.root / 'makepkg.conf'))
+                               .replace('patches=/usr/local/src/locachy/aur-patches', f'patches={patches}'))
+        helper_fixed = self.root / 'helper-fixed'
+        self.env['TEST_HELPER_FIXED'] = str(helper_fixed)
+        self.env['TEST_AUR_PATCHED_ASKED'] = 'patched-pkg patched-pkg\\n'
+        self.command('pacman',
+                     'echo "pacman $*" >>"$TEST_LOG"; '
+                     'case "$1:${2:-}" in -Qq:) printf "patched-pkg\\n" ;; '
+                     '-Q:) echo "python 3.14.0-1" ;; -T:*) exit 0 ;; '
+                     '-U:*) case "$*" in *pikaur-*.pkg.tar.zst*) touch "$TEST_HELPER_FIXED" ;; esac; exit 0 ;; '
+                     '*) exit 0 ;; esac')
+        self.command('git', 'echo "git $*" >>"$TEST_LOG"; for d; do :; done; mkdir -p "$d"')
+        self.command('makepkg',
+                     'echo "makepkg $*" >>"$TEST_LOG"; '
+                     'if [ "${1:-}" = --printsrcinfo ]; then '
+                     '  printf "pkgbase = pikaur\\npkgname = pikaur\\n\\tdepends = pyalpm\\n"; '
+                     'else printf helper >"$PKGDEST/pikaur-1.34-1-any.pkg.tar.zst"; fi')
+        self.command('pikaur',
+                     'echo "pikaur $*" >>"$TEST_LOG"; '
+                     'test -f "$TEST_HELPER_FIXED" || { echo "ModuleNotFoundError: pikaur" >&2; exit 1; }; '
+                     'if [ "${1:-}" = -G ]; then mkdir -p patched-pkg && printf "old\\n" >patched-pkg/PKGBUILD; '
+                     'elif [ "${1:-}" = -P ]; then mkdir -p "$TEST_HOME/.cache/pikaur/pkg" && '
+                     '  printf patched >"$TEST_HOME/.cache/pikaur/pkg/patched-pkg-1-1-x86_64.pkg.tar.zst"; fi')
+        self.command('python3',
+                     'case "$*" in '
+                     '*"locachy_aur.py patched"*" asked "*) printf "$TEST_AUR_PATCHED_ASKED" ; exit 0 ;; '
+                     '*"locachy_aur.py patched"*" deps "*) exit 0 ;; '
+                     '*"locachy_aur.py resolve-deps"*) exit 0 ;; '
+                     '*"locachy_aur.py keys"*) exit 0 ;; '
+                     '*) exec "$TEST_PYTHON" "$@" ;; esac')
+        self.env['TEST_PYTHON'] = sys.executable
+        result = subprocess.run(['bash', str(self.script), '--aur', 'patched-pkg'],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        self.assertIn('git clone -q --depth=1 https://aur.archlinux.org/pikaur.git', calls)
+        self.assertIn('pacman -U --noscriptlet --noconfirm --asdeps', calls)
+        self.assertIn('pikaur -P --noedit --noconfirm', calls)
+        self.assertTrue((self.handover / 'patched-pkg-1-1-x86_64.pkg.tar.zst').is_file())
+        self.assertFalse((self.handover / 'pikaur-1.34-1-any.pkg.tar.zst').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

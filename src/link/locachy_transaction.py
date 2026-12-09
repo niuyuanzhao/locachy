@@ -862,14 +862,19 @@ def run_build_workers(names, slots, active_limit, fd, launch, cancelled, has_hea
 def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
     """Order planned AUR rebuilds dependencies-first using the host local DB,
     so a package like howdy-git reuses a freshly sealed python-dlib instead of
-    building it twice. Ties and cycles fall back to alphabetical order."""
+    building it twice. Any planned package owning usr/bin/pikaur is prioritized
+    among dependency-ready roots so later AUR builds inherit a working helper
+    after a Python minor-version upgrade. Ties and cycles fall back to
+    alphabetical order."""
     names = sorted(set(aur_names))
     if len(names) <= 1:
         return names
     target = set(names)
     deps_of = {n: [] for n in names}
     providers = {n: {n} for n in names}
-    records = _stack().local_db_records(str(local_db))
+    helpers = set()
+    stack = _stack()
+    records = stack.local_db_records(str(local_db))
     for pkg_name in target:
         rec = records.get(pkg_name)
         if not rec:
@@ -877,6 +882,13 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
         deps_of[pkg_name] = list(rec["depends"])
         for prov in rec["provides"]:
             providers.setdefault(prov, set()).add(pkg_name)
+        files_path = os.path.join(rec["path"], "files")
+        if os.path.isfile(files_path) and not os.path.islink(files_path):
+            try:
+                if "usr/bin/pikaur" in stack.parse_desc_file(files_path).get("FILES", ()):
+                    helpers.add(pkg_name)
+            except OSError:
+                pass
     need = {n: set() for n in names}
     dependents = {n: set() for n in names}
     for n in names:
@@ -886,7 +898,8 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
                     need[n].add(provider)
                     dependents[provider].add(n)
     ordered = []
-    ready = sorted(n for n in names if not need[n])
+    ready_key = lambda n: (0 if n in helpers else 1, n)
+    ready = sorted((n for n in names if not need[n]), key=ready_key)
     while ready:
         current = ready.pop(0)
         ordered.append(current)
@@ -894,7 +907,7 @@ def order_aur_names(aur_names, local_db="/var/lib/pacman/local"):
             need[dep_by].discard(current)
             if not need[dep_by] and dep_by not in ordered and dep_by not in ready:
                 ready.append(dep_by)
-                ready.sort()
+                ready.sort(key=ready_key)
     for n in names:
         if n not in ordered:
             ordered.append(n)
