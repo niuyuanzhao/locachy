@@ -713,6 +713,67 @@ int rc_set(const char *name, const char *value)
     return conf_set(RC_CONF, name, value);
 }
 
+int conf_kv_read(const char *path, void (*fn)(const char *key, const char *value, void *arg), void *arg)
+{
+    if (!path || !fn) { errno = EINVAL; return -1; }
+    FILE *f = fopen(path, "re");
+    if (!f) return -1;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (!eq || eq == line) continue;
+        *eq++ = '\0';
+        fn(line, eq, arg);
+    }
+    int rc = ferror(f) ? -1 : 0, saved = errno;
+    free(line);
+    if (fclose(f) < 0 && rc == 0) return -1;
+    errno = saved;
+    return rc;
+}
+
+struct kv_change { const char *key, *value; };
+
+static int change_kv_line(const char *original, size_t length, int exists,
+                          char **replacement, size_t *replacement_length, void *arg)
+{
+    const struct kv_change *change = arg;
+    if (!exists && !change->value) return 1;
+    FILE *out = open_memstream(replacement, replacement_length);
+    if (!out) return -1;
+    size_t klen = strlen(change->key), at = 0;
+    int ok = 1, newline = 1;
+    while (at < length) {
+        size_t end = at;
+        while (end < length && original[end] != '\n') end++;
+        if (end < length) end++;
+        if (end - at <= klen || memcmp(original + at, change->key, klen) || original[at + klen] != '=') {
+            if (fwrite(original + at, 1, end - at, out) != end - at) ok = 0;
+            newline = original[end - 1] == '\n';
+        }
+        at = end;
+    }
+    if (change->value && ((!newline && fputc('\n', out) == EOF) ||
+                          fprintf(out, "%s=%s\n", change->key, change->value) < 0))
+        ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+int conf_kv_set(const char *path, const char *key, const char *value)
+{
+    if (!path || !key || !key[0] || strpbrk(key, "=\r\n") || (value && strpbrk(value, "\r\n"))) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct kv_change change = { key, value };
+    return conf_transaction(path, change_kv_line, &change);
+}
+
 int base_tablet_state(const char *path, int *capable, int *on)
 {
     int cap = 0, tab = 0;

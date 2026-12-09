@@ -164,6 +164,10 @@ msgstr "已取消"
 msgid "waiting for keys"
 msgstr "等待信任密钥"
 
+#: base/jobs.c
+msgid "waiting for choices"
+msgstr "等待选择提供者"
+
 #: base/native.c progs/search.c
 msgid "View"
 msgstr "查看器"
@@ -8667,6 +8671,10 @@ msgid "a: apply the marked"
 msgstr "a: 应用所选更新"
 
 #: progs/packages.c
+msgid "u: update source"
+msgstr "u: 更新源码"
+
+#: progs/packages.c
 msgid "/: search & install"
 msgstr "/: 搜索并安装"
 
@@ -8751,8 +8759,83 @@ msgid ""
 msgstr "宿主：安装软件包、卸载所选软件包、同步至软件清单"
 
 #: progs/packages.c
-msgid "Continue a job that stopped for source signing keys"
-msgstr "继续因源码签名密钥而暂停的任务"
+msgid "Continue a job that stopped for keys or provider choices"
+msgstr "继续因源码签名密钥或依赖提供者选择而暂停的任务"
+
+#: progs/packages.c
+msgid "Choose and save an AUR dependency provider when a job asks"
+msgstr "在任务询问时选择并记录 AUR 依赖提供者"
+
+#: progs/packages.c
+#, c-format
+msgid ""
+"%s: stopped to choose AUR dependency providers (below); p chooses, then g "
+"continues."
+msgstr "%s：已暂停以选择 AUR 依赖提供者（见下方）；按 p 选择，再按 g 继续。"
+
+#: progs/packages.c
+#, c-format
+msgid ""
+"Multiple AUR packages can satisfy a dependency. Choose one for each below "
+"(saved to %s):"
+msgstr "有多个 AUR 包可以满足同一依赖，请为以下各项选择一个（将记录到 %s）："
+
+#: progs/packages.c
+#, c-format
+msgid "%s -> %s (saved)"
+msgstr "%s -> %s（已保存）"
+
+#: progs/packages.c
+#, c-format
+msgid "%s: recorded %s is no longer valid (%d options): %s"
+msgstr "%s：已记录的 %s 已失效（%d 个候选）：%s"
+
+#: progs/packages.c
+#, c-format
+msgid "%s (%d options): %s"
+msgstr "%s（%d 个候选）：%s"
+
+#: progs/packages.c
+msgid "All providers chosen: g continues."
+msgstr "所有依赖提供者均已选定：按 g 继续。"
+
+#: progs/packages.c
+msgid ""
+"p: choose and save provider(s)   (or: sudo locachy-build --set-provider "
+"CAPABILITY PACKAGE)"
+msgstr ""
+"p：选择并保存提供者   （或运行：sudo locachy-build --set-provider 能力名 包名）"
+
+#: progs/packages.c
+msgid "p: choose provider"
+msgstr "p: 选择提供者"
+
+#: progs/packages.c
+msgid "[out-of-date]"
+msgstr "[已过期]"
+
+#: progs/packages.c
+#, c-format
+msgid "Choose AUR package for %s (was %s; saved for future builds)"
+msgstr "为 %s 选择 AUR 软件包（原记录为 %s；将保存供后续构建使用）"
+
+#: progs/packages.c
+#, c-format
+msgid "Choose AUR package for %s (saved for future builds)"
+msgstr "为 %s 选择 AUR 软件包（将保存供后续构建使用）"
+
+#: progs/packages.c
+msgid "Provider choice cancelled."
+msgstr "已取消选择提供者。"
+
+#: progs/packages.c
+#, c-format
+msgid "Saved to %s; g continues."
+msgstr "已保存到 %s；按 g 继续。"
+
+#: progs/packages.c
+msgid "Choose the remaining AUR provider(s) first (p)."
+msgstr "请先按 p 选择剩余的 AUR 依赖提供者。"
 
 #: progs/packages.c
 msgid "Copy what is selected, else the command or the notice"
@@ -16421,6 +16504,24 @@ msgstr "镜像"
 #: progs/settings.c
 msgid "Rank mirrors automatically"
 msgstr "自动重新排序镜像"
+
+#: progs/settings.c
+msgid "AUR Dependency Providers"
+msgstr "AUR 依赖提供者"
+
+#: progs/settings.c
+msgid "Delete or Enter: forget this choice so the next AUR build asks again."
+msgstr "Delete 或 Enter：清除该记录，下次 AUR 构建时重新询问。"
+
+#: progs/settings.c
+msgid ""
+"None yet: recorded when an AUR build asks you to choose between multiple "
+"providers."
+msgstr "暂无记录：当 AUR 构建遇到多个候选依赖并由你选择时会自动记录在此。"
+
+#: progs/settings.c
+msgid "Cleared: the next AUR build will ask again."
+msgstr "已清除：下次 AUR 构建将重新询问。"
 
 #: progs/settings.c
 msgid "Enter: set this computer's hostname (/etc/hostname)."

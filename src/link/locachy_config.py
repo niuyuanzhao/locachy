@@ -29,6 +29,7 @@ if __name__ == "__main__":  # Direct invocation under -I.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 RC_CONF = "/etc/locachy/rc.conf"
+AUR_PROVIDERS = "/etc/locachy/aur-providers.conf"
 MACHINES_DIR = "/usr/local/share/locachy/machines"
 PACKAGE_MANIFEST = "/etc/locachy/packages"
 ANY = object()
@@ -514,6 +515,73 @@ def read_conf_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
             return parse_conf_text(f.read())
     except FileNotFoundError:
         return {}
+
+
+def read_kv_file(path: Union[str, os.PathLike[str]]) -> dict[str, str]:
+    """Read plain KEY=VALUE lines matching base/rc.c conf_kv_read semantics."""
+    values: dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.rstrip("\r\n")
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                if key:
+                    values[key] = value
+    except FileNotFoundError:
+        return {}
+    return values
+
+
+def set_kv_file(
+    path: Union[str, os.PathLike[str]],
+    changes: Mapping[str, Optional[str]],
+    *,
+    mode: int = 0o644,
+) -> bool:
+    """Update plain KEY=VALUE lines atomically under TARGET.lock."""
+    normalized: dict[bytes, Optional[bytes]] = {}
+    for key, value in changes.items():
+        if not key or any(c in key for c in ("=", "\r", "\n", "\0")):
+            raise ValueError("invalid key-value name")
+        kbytes = key.encode("utf-8")
+        if value is not None:
+            if any(c in value for c in ("\r", "\n", "\0")):
+                raise ValueError("invalid key-value value")
+            vbytes: Optional[bytes] = value.encode("utf-8")
+        else:
+            vbytes = None
+        normalized[kbytes] = vbytes
+
+    def _transform(original: Optional[bytes]):
+        if original is None and all(v is None for v in normalized.values()):
+            return UNCHANGED
+        data = original or b""
+        done: set[bytes] = set()
+        out = bytearray()
+        parts = data.split(b"\n")
+        for index, part in enumerate(parts):
+            if index == len(parts) - 1 and not part:
+                break
+            line = part + (b"\n" if index < len(parts) - 1 else b"")
+            body = part[:-1] if part.endswith(b"\r") else part
+            eq = body.find(b"=")
+            key = body[:eq] if eq > 0 and not body.startswith(b"#") else None
+            if key not in normalized:
+                out.extend(line)
+            elif key not in done:
+                done.add(key)
+                if (value := normalized[key]) is not None:
+                    out.extend(key + b"=" + value + b"\n")
+        for key, value in normalized.items():
+            if key not in done and value is not None:
+                if out and not out.endswith(b"\n"):
+                    out.extend(b"\n")
+                out.extend(key + b"=" + value + b"\n")
+        return bytes(out)
+
+    return transaction(path, _transform, mode=mode)
 
 
 def read_rc(

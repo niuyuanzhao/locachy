@@ -100,7 +100,7 @@ int jobs_pending(struct jobs_row *running);
 enum jobs_state_flag {
     JOBS_STATE_QUEUED = 1u, JOBS_STATE_RUNNING = 2u, JOBS_STATE_STOPPING = 4u,
     JOBS_STATE_TERMINAL = 8u, JOBS_STATE_DONE = 16u, JOBS_STATE_FAILED = 32u,
-    JOBS_STATE_CANCELLED = 64u, JOBS_STATE_KEYS = 128u
+    JOBS_STATE_CANCELLED = 64u, JOBS_STATE_KEYS = 128u, JOBS_STATE_CHOICES = 256u
 };
 unsigned jobs_state_flags(const char *state);
 /* Count populated job cgroups, recording the lowest confirmed ID (else 0).

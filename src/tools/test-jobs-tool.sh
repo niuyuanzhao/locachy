@@ -92,7 +92,7 @@ case " $* " in
     status=1
     ;;
 *" fail "*)
-    status=4
+    status=5
     ;;
 *" keys "*)
     echo "lyrebird-proxy 40BBCBED223F5EB2A03EF657D7D7A110ABC79A6C" >"$t/untrusted-keys"
@@ -100,6 +100,9 @@ case " $* " in
     ;;
 *" keys3 "*)
     status=3
+    ;;
+*" choices4 "*)
+    status=4
     ;;
 esac
 rm -f "$t/running"

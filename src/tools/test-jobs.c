@@ -184,6 +184,17 @@ int main(int argc, char **argv)
         printf("%d %d\n", n, n > 0 ? r.id : 0);
         return 0;
     }
+    if (strcmp(cmd, "state-check") == 0) {
+        unsigned flags = jobs_state_flags("choices");
+        const char *label = jobs_state_label("choices");
+        if (flags != (JOBS_STATE_TERMINAL | JOBS_STATE_CHOICES) ||
+            !label || strcmp(label, "waiting for choices") != 0) {
+            printf("error choices state mismatch: flags=%u label=%s\n", flags, label ? label : "(null)");
+            return 1;
+        }
+        printf("ok choices %u %s\n", flags, label);
+        return 0;
+    }
     if (strcmp(cmd, "raw") == 0) {
         return raw(argc - i - 1, argv + i + 1);
     }

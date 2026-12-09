@@ -336,6 +336,7 @@ static const struct job_state {
     { "failed", N_("failed"), JOBS_STATE_TERMINAL | JOBS_STATE_FAILED },
     { "cancelled", N_("cancelled"), JOBS_STATE_TERMINAL | JOBS_STATE_CANCELLED },
     { "keys", N_("waiting for keys"), JOBS_STATE_TERMINAL | JOBS_STATE_KEYS },
+    { "choices", N_("waiting for choices"), JOBS_STATE_TERMINAL | JOBS_STATE_CHOICES },
 };
 
 static const struct job_state *job_state_lookup(const char *state)

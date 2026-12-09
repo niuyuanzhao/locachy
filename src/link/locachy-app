@@ -1189,7 +1189,9 @@ do_build() {
                 shift "$n_repo"
             fi
             if [ $# -gt 0 ]; then
-                mapfile -t files < <(/usr/local/bin/locachy-build --files "$root" "$@")
+                listing=$(/usr/local/bin/locachy-build --files "$root" "$@") || exit 1
+                [ -n "$listing" ] || { printf "locachy-app: no built package files for: %s\n" "$*" >&2; exit 1; }
+                mapfile -t files <<<"$listing"
                 $in_build pacman -U --needed --noconfirm --asdeps "${cache_args[@]}" "${files[@]}"
                 $in_build pacman -D --asexplicit "$@" >/dev/null
                 for p in $(for f in "${files[@]}"; do bsdtar -xOf "$f" .PKGINFO | sed -n "s/^pkgname = //p"; done); do

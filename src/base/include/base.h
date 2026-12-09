@@ -65,6 +65,13 @@ int rc_set(const char *name, const char *value);
 /* The same for another file of that form (a container's configuration). */
 int conf_read(const char *path, void (*fn)(const char *name, const char *value, void *arg), void *arg);
 int conf_set(const char *path, const char *name, const char *value);
+/* Plain KEY=VALUE line files (open.conf, aur-providers.conf): keys may
+ * contain any character except '=', '\r', '\n'. Shared locked atomic writes. */
+#ifndef AUR_PROVIDERS
+#define AUR_PROVIDERS "/etc/locachy/aur-providers.conf"
+#endif
+int conf_kv_read(const char *path, void (*fn)(const char *key, const char *value, void *arg), void *arg);
+int conf_kv_set(const char *path, const char *key, const char *value);
 /* A container or app name (rc.c): [A-Za-z0-9._-], 1..63 bytes, a letter or
  * digit first, no "..". window-NAME (a native window) only with
  * allow_window_prefix. 1 or 0. */

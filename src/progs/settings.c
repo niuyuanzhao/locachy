@@ -2890,7 +2890,7 @@ enum setting_id {
     SR_FC_CAMERA, SR_FC_ADD, SR_FC_IR, SR_RCLONE, SR_RCLONE_ENABLE, SR_RCLONE_CONFIG,
     SR_LANG, SR_HOST, SR_IME, SR_IME_ZH, SR_IME_EN, SR_TPM, SR_SB, SR_HSI, SR_LOCK_MODE, SR_DURESS, SR_DURESS_ENABLE,
     SR_BRI, SR_MACH, SR_UPD, SR_UPD_BRANCH, SR_APPS_SOURCE, SR_APPS_BRANCH, SR_APPS_CATALOG,
-    SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO,
+    SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO, SR_AUR_PROVIDER,
     SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
     SR_BAT_PAGE, SR_BAT_ADAPTIVE, SR_BAT_FULL, SR_BAT_THRESH, SR_HWINFO, SR_HWCOPY, SR_NMTUI, SR_EXTD,
     SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_TABLET_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
@@ -3174,6 +3174,48 @@ static void cycle_rule(int i, int dir)
     memcpy(rule_values[i], names[at], OPEN_NAME);
     rule_label(i, rule_labels[i], sizeof rule_labels[i]);
     noticef(open_set_rule(rule_types[i], names[at][0] ? names[at] : NULL) == 0 ? _("Saved to %s.") : _("Cannot write %s."), OPEN_RULES);
+}
+
+/* Recorded AUR dependency provider choices (AUR_PROVIDERS_FILE): capability=pkg
+ * lines written when an AUR build asks to pick between providers. */
+#ifndef AUR_PROVIDERS_FILE
+#define AUR_PROVIDERS_FILE AUR_PROVIDERS
+#endif
+enum { MAX_AUR_PROVIDERS = 64 };
+static char aur_prov_caps[MAX_AUR_PROVIDERS][64], aur_prov_pkgs[MAX_AUR_PROVIDERS][64];
+static int naur_provs;
+
+static void add_aur_provider_entry(const char *key, const char *value, void *arg)
+{
+    (void)arg;
+    if (!key[0] || !value[0] || naur_provs >= MAX_AUR_PROVIDERS) return;
+    for (int i = 0; i < naur_provs; i++) {
+        if (strcmp(aur_prov_caps[i], key) == 0) {
+            base_copy_z(aur_prov_pkgs[i], sizeof aur_prov_pkgs[i], value);
+            return;
+        }
+    }
+    base_copy_z(aur_prov_caps[naur_provs], sizeof aur_prov_caps[naur_provs], key);
+    base_copy_z(aur_prov_pkgs[naur_provs], sizeof aur_prov_pkgs[naur_provs], value);
+    naur_provs++;
+}
+
+static void load_aur_providers(void)
+{
+    naur_provs = 0;
+    conf_kv_read(AUR_PROVIDERS_FILE, add_aur_provider_entry, NULL);
+}
+
+static void clear_aur_provider(int i)
+{
+    if (i < 0 || i >= naur_provs) return;
+    if (conf_kv_set(AUR_PROVIDERS_FILE, aur_prov_caps[i], NULL) < 0) {
+        noticef(_("Cannot write %s."), AUR_PROVIDERS_FILE);
+        return;
+    }
+    load_aur_providers();
+    entries_dirty = 1;
+    set_notice(_("Cleared: the next AUR build will ask again."));
 }
 
 /* The time zone: /etc/localtime, a link to its zoneinfo file, which
@@ -5480,7 +5522,7 @@ enum setting_view { SV_TEXT, SV_SWITCH, SV_CHOICE, SV_METER, SV_SWATCH };
 enum { SF_IND = 1, SF_HUP = 2, SF_SEARCH = 4, SF_SSH = 8, SF_TB = 16, SF_BOOT = 32, SF_TRACKPOINT = 64,
        SF_BRANCH = 128, SF_INVERT = 256, SF_CIRCULAR = 512, SF_BAR = 1024 };
 enum static_text_id { ST_NONE, ST_CLASH_HOST, ST_HOSTNAME, ST_ZONE, ST_CATALOG, ST_CPU, ST_CPU_LEVEL };
-enum setting_provider { SP_SINGLE, SP_NET, SP_IME, SP_KEYBOARD, SP_OUTPUT, SP_THRESHOLD, SP_VOLUME, SP_VM, SP_REPO, SP_MODULE, SP_RULE };
+enum setting_provider { SP_SINGLE, SP_NET, SP_IME, SP_KEYBOARD, SP_OUTPUT, SP_THRESHOLD, SP_VOLUME, SP_VM, SP_REPO, SP_MODULE, SP_RULE, SP_AUR_PROVIDER };
 struct row_ref { enum setting_id id; int slot; char identity[KEYS_ID_SIZE]; };
 struct setting_value {
     enum setting_view view;
@@ -5689,7 +5731,7 @@ enum setting_section {
     SS_POWER, SS_GPU_POWER, SS_BLANK, SS_BATTERY, SS_NET, SS_TS, SS_SSH, SS_CL, SS_TR, SS_TERM,
     SS_STORAGE, SS_CLOUD, SS_COMPUTE, SS_VM, SS_WIN, SS_WINISO, SS_COLORS, SS_WP, SS_RULES,
     SS_KEYS, SS_SEARCH, SS_LANG, SS_TIME, SS_USERS, SS_LOCK, SS_THREAT, SS_DISK, SS_DURESS,
-    SS_HSI, SS_UPDATE, SS_REPOS, SS_OPTIONAL, SS_ABOUT, SS_BOOT, SS_COUNT
+    SS_HSI, SS_UPDATE, SS_REPOS, SS_AUR_PROV, SS_OPTIONAL, SS_ABOUT, SS_BOOT, SS_COUNT
 };
 static const struct { int category; const char *title; } setting_sections[] = {
     { CAT_INPUT, N_("Mouse & Touchpad") }, { CAT_INPUT, N_("Keyboard") },
@@ -5708,7 +5750,8 @@ static const struct { int category; const char *title; } setting_sections[] = {
     { CAT_TIME, N_("Region & Language") }, { CAT_TIME, N_("Date & Time") }, { CAT_USERS, N_("Users") },
     { CAT_SECURITY, N_("Screen Locking") }, { CAT_SECURITY, N_("Threat Level") }, { CAT_SECURITY, N_("Disk Encryption") },
     { CAT_SECURITY, N_("Duress") }, { CAT_SECURITY, N_("Host Security") },
-    { CAT_SOFTWARE, N_("Software Update") }, { CAT_SOFTWARE, N_("Software Sources") }, { CAT_SOFTWARE, N_("Optional Components") },
+    { CAT_SOFTWARE, N_("Software Update") }, { CAT_SOFTWARE, N_("Software Sources") },
+    { CAT_SOFTWARE, N_("AUR Dependency Providers") }, { CAT_SOFTWARE, N_("Optional Components") },
     { CAT_SYSTEM, N_("About This System") }, { CAT_SYSTEM, N_("Boot") },
 };
 
@@ -5973,6 +6016,8 @@ static const struct setting_row setting_rows[] = {
     ROW(REPO, REPOS, CYCLE_RC, CHOICE, NULL, .provider = SP_REPO),
     ACTION(MIRRORS, REPOS, ACTION, N_("Mirrors"), NULL),
     ROW(RANK_AUTO, REPOS, CYCLE_RC, CHOICE, N_("Rank mirrors automatically")),
+    ROW(AUR_PROVIDER, AUR_PROV, ACTION, TEXT, NULL, .provider = SP_AUR_PROVIDER,
+        .hint = N_("Delete or Enter: forget this choice so the next AUR build asks again.")),
     ROW(OPT, OPTIONAL, SERVICE_COMPONENT, TEXT, NULL, .provider = SP_MODULE),
     ACTION(HOST, ABOUT, FORM_OPEN, N_("Hostname"), change_hostname, .cache = ST_HOSTNAME,
            .hint = N_("Enter: set this computer's hostname (/etc/hostname).")),
@@ -6021,6 +6066,7 @@ static int provider_count(enum setting_provider provider)
     case SP_REPO: return NREPO_SECTIONS;
     case SP_MODULE: return opt_count();
     case SP_RULE: return nrules;
+    case SP_AUR_PROVIDER: return naur_provs;
     default: return 0;
     }
 }
@@ -6044,6 +6090,7 @@ static const char *provider_identity(enum setting_provider provider, int slot, c
     case SP_REPO: return repo_sections[slot];
     case SP_MODULE: { const struct module *m = opt_module(slot); return m ? m->id : ""; }
     case SP_RULE: return rule_types[slot];
+    case SP_AUR_PROVIDER: return aur_prov_caps[slot];
     default: return "";
     }
 }
@@ -6139,6 +6186,9 @@ static void build_entries(void)
             case SR_RULE:
                 /* TRANSLATORS: A is the A key; keep it. */
                 if (!nrules) add_entry(E_NOTE, _("None yet: A in an open-with chooser makes one."));
+                break;
+            case SR_AUR_PROVIDER:
+                if (!naur_provs) add_entry(E_NOTE, _("None yet: recorded when an AUR build asks you to choose between multiple providers."));
                 break;
             case SR_CLOCK:
                 /* TRANSLATORS: Enter is the Enter key; keep it. */
@@ -6614,6 +6664,7 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
         return;
     }
     case SR_RULE: v->label = rule_types[i]; if (in_ui_loop) snprintf(vbuf, vsize, "%.60s", rule_labels[i]); else rule_label(i, vbuf, 61); return;
+    case SR_AUR_PROVIDER: v->label = aur_prov_caps[i]; snprintf(vbuf, vsize, "%.63s", aur_prov_pkgs[i]); return;
     default: return;
     }
 }
@@ -7555,6 +7606,8 @@ static int action_domain(const struct setting_row *r, int slot, int key)
         if (sc == 'm' || sc == 'a') storage_toggle_vol(slot, sc == 'a');
         else if (del) storage_remove_row(slot);
         else return 0;
+    } else if ((enter || del) && id == SR_AUR_PROVIDER) {
+        clear_aur_provider(slot);
     } else return 0;
     return 1;
 }
@@ -7754,6 +7807,7 @@ static void refresh_visible_settings(int shown)
         if (category == CAT_POWER || search[0]) power_refresh_devices();
         nrules = open_rules(rule_types, rule_values, MAX_RULES);
         refresh_rule_labels(); rule_labels_dirty = 0;
+        load_aur_providers();
         load_nets(); load_kernel_state(); load_drm_cards();
         refresh_peer_and_compute_status();
         load_vm_apps(); load_winiso_status();
@@ -7872,6 +7926,7 @@ int main(int argc, char **argv)
     screen_open(BASE_FONT);
     keys_open();
     nrules = open_rules(rule_types, rule_values, MAX_RULES);
+    load_aur_providers();
     load_nets(); load_fingers(); load_face_models(); load_bridges();
     load_tpm_status(); load_duress_status(); load_repos();
     load_kernel_state(); load_kernel_choices(); load_drm_cards();

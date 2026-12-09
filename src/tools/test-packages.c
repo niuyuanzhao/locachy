@@ -50,6 +50,7 @@ static void put(const char *rel, const char *text);
 #define SOURCE_COMMIT D("source-commit")
 #define SOURCE_PENDING D("source-pending")
 #define RC_FILE D("rc.conf")
+#define AUR_PROVIDERS_FILE D("aur-providers.conf")
 #define STATE D("state")
 #define CONF_DIR D("conf")
 #define PKG D("pkg")
@@ -180,6 +181,7 @@ static struct jobs_row *queue_look(int id)
     if (r->status < 0 && waitpid(queue_pid[id], &st, WNOHANG) == queue_pid[id]) {
         r->status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
         snprintf(r->state, sizeof r->state, "%s", r->status == 0 ? "done" :
+                 r->status == 4 ? "choices" :
                  stat(D("untrusted-keys"), &keys) == 0 && keys.st_size > 0 ? "keys" : "failed");
     }
     return r;
@@ -213,6 +215,7 @@ unsigned jobs_state_flags(const char *state)
     if (!strcmp(state, "failed")) return JOBS_STATE_TERMINAL | JOBS_STATE_FAILED;
     if (!strcmp(state, "cancelled")) return JOBS_STATE_TERMINAL | JOBS_STATE_CANCELLED;
     if (!strcmp(state, "keys")) return JOBS_STATE_TERMINAL | JOBS_STATE_KEYS;
+    if (!strcmp(state, "choices")) return JOBS_STATE_TERMINAL | JOBS_STATE_CHOICES;
     return 0;
 }
 
@@ -678,6 +681,7 @@ static void run(const char *what, const int *keys)
     details_name[0] = '\0';
     /* As a new run of the program: what it knows of the last job, from its files. */
     nwanted = 0;
+    npending_prov = 0;
     job = job_watch.id = 0;
     job_watch.next = 0;
     job_kind[0] = job_log[0] = '\0';
@@ -824,8 +828,18 @@ int main(int argc, char **argv)
              "#!/bin/sh\necho \"app $*\" >>%s/calls\n"
              "if [ \"$1\" = build ] && [ -e %s/keys-wanted ]; then\n"
              "  echo 'Source key to trust: obfs4proxy %s'; echo 'Trust them: locachy-build --trust-key %s'\n"
-             "  echo 'obfs4proxy %s' >%s/untrusted-keys; exit 3\nfi\necho done\n",
-             dir, dir, obfs, obfs, obfs, dir);
+             "  echo 'obfs4proxy %s' >%s/untrusted-keys; exit 3\nfi\n"
+             "if [ \"$1\" = build ] && [ -e %s/choices-wanted ]; then\n"
+             "  echo 'AUR provider to choose: electron34 electron34>=34.0'\n"
+             "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
+             "  printf 'AUR provider option: electron34\\telectron34\\t34.5.8-1\\t15\\t0\\tSource runtime\\n'\n"
+             "  exit 4\nfi\n"
+             "if [ \"$1\" = build ] && [ -e %s/choices-stale ]; then\n"
+             "  echo 'AUR provider to choose: electron34 electron34>=34.0 electron34-old'\n"
+             "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
+             "  exit 4\nfi\n"
+             "echo done\n",
+             dir, dir, obfs, obfs, obfs, dir, dir, dir);
     put("app", script_text);
     chmod(D("pkg"), 0755);
     chmod(D("app"), 0755);
@@ -1038,6 +1052,45 @@ int main(int argc, char **argv)
     const char *built = strstr(slurp_calls(), "app build edge\n");
     assert(built && strstr(built + 1, "app build edge\n") && snapped("build edge (done)"));
     unlink(D("untrusted-keys"));
+
+    /* A container's build stops to choose an AUR dependency provider (exit 4 /
+     * state "choices"): p chooses and saves to aur-providers.conf, g warns
+     * before choosing and continues once saved. */
+    unlink(D("aur-providers.conf"));
+    put("choices-wanted", "");
+    unlink(D("calls"));
+    run("AUR dependency provider choice: g warns before p, p picks and saves, g continues",
+        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, 'g', SNAP, 'p', '\n', SNAP, END });
+    assert(queue[queued].state[0] == 'c'); /* state "choices" */
+    assert(snap_has(0, "stopped to choose AUR dependency providers") &&
+           snap_has(0, "[p: choose provider]") && snap_has(0, "[g: continue]"));
+    assert(snap_has(0, "electron34>=34.0 (2 options): electron34-bin, electron34"));
+    assert(snap_has(1, "Choose the remaining AUR provider(s) first (p)."));
+    assert(has("aur-providers.conf", "electron34=electron34-bin\n"));
+    assert(snap_has(2, "g continues.") && snap_has(2, "electron34>=34.0 -> electron34-bin (saved)"));
+    unlink(D("choices-wanted"));
+    run("AUR dependency provider choice: reopen recovers choices state and g continues",
+        (const int[]){ '\t', SNAP, 'g', WAIT, WAIT, SNAP, END });
+    assert(snap_has(0, "All providers chosen: g continues."));
+    const char *prov_built = strstr(slurp_calls(), "app build edge\n");
+    assert(prov_built && strstr(prov_built + 1, "app build edge\n") && snap_has(1, "build edge (done)"));
+    puts("PASS AUR provider choice: p chooses and writes aur-providers.conf, g blocks until chosen and continues");
+
+    /* Stale recorded provider in aur-providers.conf: not treated as resolved
+     * while the stale value remains; p shows (was ...) and updates the file. */
+    put("aur-providers.conf", "electron34=electron34-old\n");
+    put("choices-stale", "");
+    unlink(D("calls"));
+    run("stale AUR provider choice: flagged invalid, p prompts with (was ...) and replaces it",
+        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, 'g', SNAP, 'p', '\n', SNAP, END });
+    assert(snap_has(0, "electron34>=34.0: recorded electron34-old is no longer valid (1 options): electron34-bin"));
+    assert(snap_has(1, "Choose the remaining AUR provider(s) first (p)."));
+    assert(was_drawn("Choose AUR package for electron34>=34.0 (was electron34-old; saved for future builds)"));
+    assert(has("aur-providers.conf", "electron34=electron34-bin\n") && !has("aur-providers.conf", "electron34-old"));
+    assert(snap_has(2, "g continues.") && snap_has(2, "electron34>=34.0 -> electron34-bin (saved)"));
+    unlink(D("choices-stale"));
+    unlink(D("aur-providers.conf"));
+    puts("PASS stale AUR provider choice: rejected until replaced via p, prompt shows (was ...)");
 
     run("check: its output in the pane, how it ended, which lines; PgUp scrolls it back",
         (const int[]){ 'c', WAIT, WAIT, WAIT, SNAP, K_PGUP, END });
@@ -1271,14 +1324,19 @@ int main(int argc, char **argv)
         (const int[]){ 'a', RESIZE, SNAP, CLICK(4), WAIT, WAIT, END });
     assert(has("calls", "pkg apply host locachy edge\n") && snapped("Y: yes"));
 
-    /* u: LOCachy's source and updater alone, its own job, asked first; a Check
-     * that fails names it. */
+    /* u: LOCachy's source and updater alone, shown as a clickable button on
+     * the LOCachy source row, its own job, asked first; a Check that fails names it. */
     unlink(D("calls"));
-    run("updates: u asks first, and no answer starts nothing",
-        (const int[]){ 'u', 'n', WAIT, END });
-    assert(!has("calls", "pkg source-update\n") && !has("submitted", "locachy-source"));
-    run("updates: u, then y: LOCachy's source update is a job of its own",
-        (const int[]){ 'u', 'y', WAIT, WAIT, SNAP, END });
+    struct click source_btn[] = {
+        { "[u: update source]", BTN_LEFT, 1, 0 },
+        { "Y: yes", BTN_LEFT, 1, 0 },
+    };
+    clicks = source_btn;
+    run("updates: u button is shown and asks first, and no answer starts nothing",
+        (const int[]){ SNAP, CLICK(0), 'n', WAIT, END });
+    assert(snapped("[u: update source]") && !has("calls", "pkg source-update\n") && !has("submitted", "locachy-source"));
+    run("updates: clicking [u: update source] then Yes runs LOCachy's source update job",
+        (const int[]){ CLICK(0), CLICK(1), WAIT, WAIT, SNAP, END });
     assert(has("submitted", "locachy-source \n") && has("calls", "pkg source-update\n"));
     assert(snapped("update LOCachy source: done; c checks updates."));
     put("plan-fails", "");

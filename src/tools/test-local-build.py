@@ -4,6 +4,8 @@ The stage's /run and state paths are rewritten only in a scratch script;
 no mount, user switch, package manager or PKGBUILD execution takes place.
   python3 -B tools/test-local-build.py SCRATCH_PARENT
 """
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,12 +14,16 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
+from urllib.parse import parse_qs, unquote, urlparse
 
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 SOURCE = Path(__file__).resolve().parents[1] / "link/locachy-build"
 sys.path.insert(0, str(SOURCE.parent))
+import locachy_aur
 import locachy_transaction
 
 
@@ -53,7 +59,7 @@ class LocalBuild(unittest.TestCase):
         text = text.replace("/run/locachy-local.srcinfo", str(self.root / "generated.srcinfo"))
         self.script = self.root / "locachy-build"
         self.script.write_text(text)
-        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_rc.sh", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
+        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_rc.sh", "locachy_stack.py", "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
             shutil.copyfile(SOURCE.with_name(sibling), self.script.with_name(sibling))
         self.command("id", 'case "$1" in -u|-g) echo 123 ;; *) exit 1 ;; esac')
         self.command("uname", 'echo x86_64')
@@ -77,8 +83,19 @@ class LocalBuild(unittest.TestCase):
         # Real python3 runs plan.json helpers and publish_untrusted (writing untrusted-keys).
         self.command("python3", 'case "$*" in '
                      '*"locachy_transaction.py"*|*"${LOCACHY_BUILD_PREPARE:-/no-plan}/plan.json"*|*"untrusted-keys"*) exec "$TEST_PYTHON" "$@" ;; '
-                     'esac; '
-                     'cat >/dev/null; echo "aur_keys $*" >>"$TEST_LOG"; printf "%b" "${TEST_AUR_KEYS:-}"')
+                     '*"locachy_aur.py resolve-deps"*) '
+                     '  echo "aur_resolve_deps $*" >>"$TEST_LOG"; '
+                     '  if [ -n "${TEST_AUR_RESOLVE+x}" ]; then printf "%b" "$TEST_AUR_RESOLVE"; '
+                     '  elif case "$*" in *--include-roots*) true ;; *) false ;; esac; then '
+                     '    seen=0; for a do '
+                     '      if [ "$seen" = 1 ]; then case "$a" in --*) ;; *) printf "%s\\n" "$a" ;; esac; '
+                     '      elif [ "$a" = resolve-deps ]; then seen=1; fi; '
+                     '    done; '
+                     '  fi ;; '
+                     '*"locachy_aur.py patched"*) '
+                     '  echo "aur_patched $*" >>"$TEST_LOG"; printf "%b" "${TEST_AUR_PATCHED:-}" ;; '
+                     '*) cat >/dev/null; echo "aur_keys $*" >>"$TEST_LOG"; printf "%b" "${TEST_AUR_KEYS:-}" ;; '
+                     'esac')
         # The build user's keyring: the keys listed in TEST_KEYRING.
         self.keyring = self.root / "keyring"
         self.keyring.write_text("")
@@ -254,7 +271,9 @@ class LocalBuild(unittest.TestCase):
             for call in re.findall(r"\bgpg\b[^\n]*", code):
                 self.assertTrue(call.startswith("gpg --batch --list-keys"), call)
         self.assertIn("gpg --batch --list-keys", helpers)
-        self.assertIn('keys=$(aur_keys "${lookup[@]}" "$@") || die', mode)
+        self.assertIn('keys=$(aur_keys "${lookup[@]}" "$@") || rc=$?', mode)
+        self.assertIn('if [ "$rc" -eq 4 ]; then', mode)
+        self.assertIn('[ "$rc" -eq 0 ] || die', mode)
 
     def test_build_user_keyring_is_opened_and_closed_by_every_build(self):
         """Locks a build root's keyboxd left (killed with its PID namespace,
@@ -394,6 +413,87 @@ class LocalBuild(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue("--local takes one package name" in result.stderr or "usage: locachy-build" in result.stderr)
         self.assertFalse(self.log.exists())
+
+    def test_aur_build_prebuilds_preferred_providers_before_pikaur_sw(self):
+        """Normal AUR builds resolve and build+install preferred AUR dep
+        providers in topological order before pikaur -Sw, and still stop on
+        untrusted keys before resolving or building anything."""
+        self.env["TEST_AUR_RESOLVE"] = "leaf-bin\\nmid-bin\\n"
+        self.command("gpgconf", ":")
+        key = "3C2C43D9447D5938EF4551EBE23B7E70B467F0BF"
+        self.env["TEST_AUR_KEYS"] = f"leaf-bin {key}\\n"
+        stopped = subprocess.run(["bash", str(self.script), "demo-app"],
+                                 env=self.env, text=True, capture_output=True)
+        self.assertEqual(stopped.returncode, 3, stopped.stdout + stopped.stderr)
+        stopped_calls = self.log.read_text()
+        self.assertNotIn("aur_resolve_deps", stopped_calls)
+        self.assertNotIn("pikaur ", stopped_calls)
+
+        self.log.unlink()
+        (self.handover / "untrusted-keys").unlink()
+        self.keyring.write_text(key + "\n")
+        result = subprocess.run(["bash", str(self.script), "demo-app"],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        pre_leaf = (f"pikaur -S --aur --noconfirm --asdeps --user-id 123 --group-id 123 --home-dir {self.home} "
+                    f"--build-gpgdir {self.home}/.gnupg leaf-bin")
+        pre_mid = (f"pikaur -S --aur --noconfirm --asdeps --user-id 123 --group-id 123 --home-dir {self.home} "
+                   f"--build-gpgdir {self.home}/.gnupg mid-bin")
+        main_sw = (f"pikaur -Sw --aur --noconfirm --user-id 123 --group-id 123 --home-dir {self.home} "
+                   f"--build-gpgdir {self.home}/.gnupg demo-app")
+        self.assertIn(pre_leaf, calls)
+        self.assertIn(pre_mid, calls)
+        self.assertIn(main_sw, calls)
+        self.assertLess(calls.index("aur_keys "), calls.index("aur_resolve_deps "))
+        self.assertLess(calls.index(pre_leaf), calls.index(pre_mid))
+        self.assertLess(calls.index(pre_mid), calls.index(main_sw))
+
+    def test_local_build_resolves_virtual_aur_dep_before_keys_and_pikaur(self):
+        self.info.write_text("pkgbase = example\npkgver = 1\npkgrel = 1\n"
+                             "\tdepends = virt-rt>=2\npkgname = example\n")
+        self.command("pacman", 'echo "pacman $*" >>"$TEST_LOG"; '
+                               'case "$1:$2" in -T:*) exit 1 ;; -Sp:virt-rt*) exit 1 ;; *) exit 0 ;; esac')
+        self.env["TEST_AUR_RESOLVE"] = "virt-rt-bin\\n"
+        result = self.run_stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text()
+        self.assertIn("locachy_aur.py resolve-deps --include-roots virt-rt>=2", calls)
+        self.assertIn("locachy_aur.py keys virt-rt-bin", calls)
+        self.assertIn(f"pikaur -S --aur --noconfirm --user-id 123 --group-id 123 --home-dir {self.home} "
+                      f"--build-gpgdir {self.home}/.gnupg virt-rt-bin", calls)
+        self.assertLess(calls.index("resolve-deps --include-roots virt-rt>=2"),
+                        calls.index("locachy_aur.py keys virt-rt-bin"))
+
+    def test_locachy_app_files_listing_fails_closed(self):
+        app_text = SOURCE.with_name("locachy-app").read_text()
+        self.assertNotIn("mapfile -t files < <(/usr/local/bin/locachy-build --files", app_text)
+        marker = '            if [ $# -gt 0 ]; then\n                listing=$(/usr/local/bin/locachy-build --files'
+        self.assertIn(marker, app_text)
+        start = app_text.index(marker)
+        end = app_text.index('                $in_build pacman -D --asexplicit', start)
+        snippet = app_text[start:end]
+        for label, body, expect_ok in (("partial-error", 'echo /partial.pkg.tar.zst\nexit 1\n', False),
+                                       ("empty-success", 'exit 0\n', False),
+                                       ("valid-listing", 'echo /ok.pkg.tar.zst\nexit 0\n', True)):
+            with self.subTest(case=label):
+                stub = self.root / f"stub-build-{label}"
+                stub.write_text("#!/bin/sh\n" + body)
+                stub.chmod(0o755)
+                block = snippet.replace("/usr/local/bin/locachy-build", str(stub))
+                inner = (f"root={self.root}\nin_build=\ncache_args=()\n"
+                         'pacman() { echo "pacman $*" >>"$TEST_LOG"; }\n'
+                         + block + "\nfi\n")
+                if self.log.exists():
+                    self.log.unlink()
+                res = subprocess.run(["bash", "-euc", inner, "bash", "demo-app"],
+                                     env=self.env, text=True, capture_output=True)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("pacman -U --needed --noconfirm --asdeps /ok.pkg.tar.zst", self.log.read_text())
+                else:
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertFalse(self.log.exists())
 
 
 class KeyringPath(unittest.TestCase):
@@ -964,6 +1064,372 @@ exit 98
                                              0, header_size, 0, 0, header_size, entry_size, 1, 0, 0, 0)
                         path.write_bytes(ident + header + struct.pack(endian + "I", p_type) + bytes(entry_size - 4))
                         self.assertEqual(locachy_transaction._aur_elf_info(path), (ei_class, 62, 3, p_type == 3))
+
+
+class AurProvidesResolution(unittest.TestCase):
+    """Zero-guess AUR provides resolution, recorded provider choices, stale
+    choice refusal, key lookup of resolved providers, CLI exit-4 propagation,
+    and cached-files resolution."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="aur-provides-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def make_get(self, catalog, srcinfo=None):
+        srcinfo = srcinfo or {}
+
+        def fake_get(url):
+            parsed = urlparse(url)
+            if parsed.path == "/rpc/v5/info":
+                names = parse_qs(parsed.query).get("arg[]", [])
+                return json.dumps({"version": 5, "type": "multiinfo",
+                                   "results": [catalog[n] for n in names if n in catalog]})
+            if parsed.path.startswith("/rpc/v5/search/"):
+                term = unquote(parsed.path.split("/rpc/v5/search/", 1)[1])
+                if parse_qs(parsed.query).get("by") == ["provides"]:
+                    hits = [pkg for pkg in catalog.values()
+                            if any(p.partition("=")[0] == term for p in pkg.get("Provides", ()))]
+                    return json.dumps({"version": 5, "type": "search", "results": hits})
+            if parsed.path == "/cgit/aur.git/plain/.SRCINFO":
+                base = parse_qs(parsed.query).get("h", [""])[0]
+                if base in srcinfo:
+                    return srcinfo[base]
+            raise AssertionError(f"unexpected AUR URL: {url}")
+
+        return fake_get
+
+    def pkg(self, name, version="1.0-1", *, base=None, depends=(), provides=(),
+            votes=10, popularity=1.0, out_of_date=None, description=""):
+        return {
+            "Name": name,
+            "PackageBase": base or name,
+            "Version": version,
+            "Depends": list(depends),
+            "Provides": list(provides),
+            "NumVotes": votes,
+            "Popularity": popularity,
+            "OutOfDate": out_of_date,
+            "Description": description,
+        }
+
+    def test_providers_file_read_set_clear_and_validation(self):
+        conf = self.root / "aur-providers.conf"
+        self.assertEqual(locachy_aur.read_providers(conf), {})
+        locachy_aur.set_provider("rt", "rt-prebuilt", conf)
+        locachy_aur.set_provider("helper", "helper-alt", conf)
+        self.assertEqual(locachy_aur.read_providers(conf), {"rt": "rt-prebuilt", "helper": "helper-alt"})
+        locachy_aur.set_provider("rt", "rt-source", conf)
+        self.assertEqual(locachy_aur.read_providers(conf), {"rt": "rt-source", "helper": "helper-alt"})
+        locachy_aur.set_provider("rt", None, conf)
+        self.assertEqual(locachy_aur.read_providers(conf), {"helper": "helper-alt"})
+        for bad_cap, bad_pkg in (("../bad", "ok"), ("ok", "bad/pkg"), ("-opt", "ok"), ("", "ok")):
+            with self.assertRaises(ValueError):
+                locachy_aur.set_provider(bad_cap, bad_pkg, conf)
+
+    def test_dep_satisfied_by_version_and_provides_rules(self):
+        self.assertTrue(locachy_aur.dep_satisfied_by("rt>=2.0", "rt", "2.0-1"))
+        self.assertTrue(locachy_aur.dep_satisfied_by("rt=2.0", "rt", "2.0-3"))
+        self.assertFalse(locachy_aur.dep_satisfied_by("rt=2.0-1", "rt", "2.0-3"))
+        self.assertTrue(locachy_aur.dep_satisfied_by("rt>=2.0", "rt-prebuilt", "2.1-1", ["rt=2.1"]))
+        self.assertFalse(locachy_aur.dep_satisfied_by("rt>=2.0", "rt-prebuilt", "2.1-1", ["rt=1.9"]))
+        self.assertTrue(locachy_aur.dep_satisfied_by("rt", "rt-prebuilt", "2.1-1", ["rt"]))
+        self.assertFalse(locachy_aur.dep_satisfied_by("rt>=2.0", "rt-prebuilt", "2.1-1", ["rt"]))
+
+    def test_single_provides_candidate_resolves_automatically(self):
+        only_one = {"electron45-bin": self.pkg("electron45-bin", "45.0-1", provides=["electron45=45.0"])}
+        got = locachy_aur.resolve_aur_packages(["electron45>=45.0"], strict=True, providers={},
+                                               get=self.make_get(only_one))
+        self.assertEqual(got["electron45>=45.0"]["Name"], "electron45-bin")
+
+    def test_multiple_candidates_never_guess_and_respect_recorded_choice(self):
+        catalog = {
+            "virt": self.pkg("virt", "2.0-1", votes=20, popularity=2.0, description="Source\tbuild"),
+            "virt-prebuilt": self.pkg("virt-prebuilt", "2.0-1", provides=["virt=2.0"],
+                                      votes=100, popularity=5.0, description="Prebuilt\nruntime"),
+            "virt-alt": self.pkg("virt-alt", "2.0-1", provides=["virt=2.0"],
+                                 votes=50, out_of_date=1700000000, description="Outdated fork"),
+        }
+        get = self.make_get(catalog)
+        with self.assertRaises(locachy_aur.AmbiguousProviderError) as ctx:
+            locachy_aur.resolve_aur_packages(["virt>=2.0"], strict=True, providers={}, get=get)
+        self.assertEqual(len(ctx.exception.ambiguous), 1)
+        cap, spec, ordered, previous = ctx.exception.ambiguous[0]
+        self.assertEqual((cap, spec, previous), ("virt", "virt>=2.0", ""))
+        self.assertEqual([p["Name"] for p in ordered], ["virt-prebuilt", "virt", "virt-alt"])
+        formatted = locachy_aur.format_provider_choices(ctx.exception.ambiguous)
+        self.assertEqual(formatted.splitlines(), [
+            "AUR provider to choose: virt virt>=2.0",
+            "AUR provider option: virt\tvirt-prebuilt\t2.0-1\t100\t0\tPrebuilt runtime",
+            "AUR provider option: virt\tvirt\t2.0-1\t20\t0\tSource build",
+            "AUR provider option: virt\tvirt-alt\t2.0-1\t50\t1\tOutdated fork",
+        ])
+
+        # Recording a choice picks that package even when another has more votes or a -bin name.
+        for chosen in ("virt", "virt-alt", "virt-prebuilt"):
+            res = locachy_aur.resolve_aur_packages(["virt>=2.0"], strict=True,
+                                                   providers={"virt": chosen}, get=get)
+            self.assertEqual(res["virt>=2.0"]["Name"], chosen)
+
+    def test_stale_recorded_choice_reprompts_with_one_or_many_candidates(self):
+        # Recorded choice no longer satisfies version constraint; 2 remaining candidates.
+        multi = {
+            "rt": self.pkg("rt", "2.1-1", votes=30),
+            "rt-fast": self.pkg("rt-fast", "2.1-1", provides=["rt=2.1"], votes=50),
+            "rt-old": self.pkg("rt-old", "1.5-1", provides=["rt=1.5"], votes=90),
+        }
+        with self.assertRaises(locachy_aur.AmbiguousProviderError) as ctx:
+            locachy_aur.resolve_aur_packages(["rt>=2.0"], strict=True,
+                                             providers={"rt": "rt-old"}, get=self.make_get(multi))
+        cap, spec, ordered, previous = ctx.exception.ambiguous[0]
+        self.assertEqual((cap, spec, previous), ("rt", "rt>=2.0", "rt-old"))
+        self.assertEqual([p["Name"] for p in ordered], ["rt-fast", "rt"])
+        formatted = locachy_aur.format_provider_choices(ctx.exception.ambiguous)
+        self.assertIn("AUR provider to choose: rt rt>=2.0 rt-old\n", formatted)
+
+        # Recorded choice vanished from AUR leaving only 1 candidate: MUST still re-prompt.
+        single = {"rt": self.pkg("rt", "2.1-1", votes=30)}
+        with self.assertRaises(locachy_aur.AmbiguousProviderError) as ctx:
+            locachy_aur.resolve_aur_packages(["rt>=2.0"], strict=True,
+                                             providers={"rt": "rt-vanished"}, get=self.make_get(single))
+        cap, spec, ordered, previous = ctx.exception.ambiguous[0]
+        self.assertEqual((cap, spec, previous), ("rt", "rt>=2.0", "rt-vanished"))
+        self.assertEqual([p["Name"] for p in ordered], ["rt"])
+        self.assertIn("recorded 'rt-vanished' no longer satisfies it", str(ctx.exception))
+        self.assertIn("AUR provider to choose: rt rt>=2.0 rt-vanished\n",
+                      locachy_aur.format_provider_choices(ctx.exception.ambiguous))
+
+    def test_explicit_root_in_batch_disambiguates_dependency_without_prompting(self):
+        catalog = {
+            "app": self.pkg("app", "1.0-1", depends=["libfoo>=1.0"]),
+            "libfoo": self.pkg("libfoo", "1.2-1"),
+            "libfoo-alt": self.pkg("libfoo-alt", "1.2-1", provides=["libfoo=1.2"], votes=999),
+        }
+        get = self.make_get(catalog)
+        with mock.patch.object(locachy_aur, "pacman_found", return_value=False):
+            # Requesting app alone is ambiguous on libfoo.
+            with self.assertRaises(locachy_aur.AmbiguousProviderError):
+                locachy_aur.resolve_deps(["app"], providers={}, get=get)
+            # Requesting libfoo alongside app disambiguates libfoo without prompting.
+            order = locachy_aur.resolve_deps(["libfoo", "app"], providers={}, get=get)
+            self.assertEqual(order, [])
+            packages, _ = locachy_aur.dependency_closure(
+                {"libfoo": {"libfoo"}, "app": {"app"}},
+                lambda dep: (dep, True),
+                providers={}, exact_roots={"libfoo", "app"}, get=get,
+            )
+            self.assertEqual(sorted(packages), ["app", "libfoo"])
+
+    def test_resolve_deps_topological_order_and_keys_of_recorded_and_unique_providers(self):
+        key = "3C2C43D9447D5938EF4551EBE23B7E70B467F0BF"
+        catalog = {
+            "app": self.pkg("app", "1.0-1", depends=["mid>=1.0"]),
+            "mid": self.pkg("mid", "1.0-1", depends=["leaf"]),
+            "mid-prebuilt": self.pkg("mid-prebuilt", "1.0-1", depends=["leaf"], provides=["mid=1.0"]),
+            "leaf-only": self.pkg("leaf-only", "1.0-1", provides=["leaf=1.0"]),
+        }
+        srcinfo = {
+            "app": "pkgbase = app\n\turl = https://example.test/app\npkgname = app\n",
+            "mid-prebuilt": "pkgbase = mid-prebuilt\n\turl = https://example.test/mid\npkgname = mid-prebuilt\n",
+            "leaf-only": (f"pkgbase = leaf-only\n\turl = https://example.test/leaf\n"
+                          f"\tsource = https://example.test/leaf.tar.gz.sig\n"
+                          f"\tvalidpgpkeys = {key}\npkgname = leaf-only\n"),
+        }
+        get = self.make_get(catalog, srcinfo)
+        with mock.patch.object(locachy_aur, "pacman_found", return_value=False):
+            # Ambiguous mid raises AmbiguousProviderError in keys() too.
+            with self.assertRaises(locachy_aur.AmbiguousProviderError):
+                locachy_aur.keys(["app"], providers={}, get=get)
+            # Recorded choice for mid + unique provides for leaf resolves both.
+            order = locachy_aur.resolve_deps(["app"], providers={"mid": "mid-prebuilt"}, get=get)
+            self.assertEqual(order, ["leaf-only", "mid-prebuilt"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                locachy_aur.keys(["app"], providers={"mid": "mid-prebuilt"}, get=get)
+        self.assertIn(f"leaf-only {key} app https://example.test/leaf https://example.test/leaf.tar.gz.sig",
+                      buf.getvalue())
+
+    def test_cli_providers_management_and_exit_4_propagation(self):
+        conf = self.root / "aur-providers.conf"
+        aur_py = str(SOURCE.with_name("locachy_aur.py"))
+        res = subprocess.run([sys.executable, "-I", aur_py, "set-provider", "--providers", str(conf), "rt", "rt-alt"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = subprocess.run([sys.executable, "-I", aur_py, "providers", "--providers", str(conf)],
+                             capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout), (0, "rt=rt-alt\n"), res.stderr)
+        res = subprocess.run([sys.executable, "-I", aur_py, "clear-provider", "--providers", str(conf), "rt"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = subprocess.run([sys.executable, "-I", aur_py, "providers", "--providers", str(conf)],
+                             capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout), (0, ""), res.stderr)
+
+        # Verify locachy_aur.py __main__ exits 4 and emits structured provider lines on AmbiguousProviderError.
+        driver = (
+            "import json, runpy, subprocess, sys, unittest.mock as m\n"
+            "from urllib.parse import parse_qs, urlparse\n"
+            f"sys.path.insert(0, {str(SOURCE.parent)!r})\n"
+            "import locachy_network\n"
+            "catalog = {\n"
+            "    'demo': {'Name': 'demo', 'PackageBase': 'demo', 'Version': '1-1', 'Depends': ['rt>=2']},\n"
+            "    'rt-a': {'Name': 'rt-a', 'PackageBase': 'rt-a', 'Version': '2-1', 'Provides': ['rt=2'], 'NumVotes': 10, 'Popularity': 1.0, 'Description': 'A'},\n"
+            "    'rt-b': {'Name': 'rt-b', 'PackageBase': 'rt-b', 'Version': '2-1', 'Provides': ['rt=2'], 'NumVotes': 5, 'Popularity': 0.5, 'Description': 'B'},\n"
+            "}\n"
+            "def fake_fetch(url):\n"
+            "    parsed = urlparse(url)\n"
+            "    if parsed.path.startswith('/rpc/v5/search/'):\n"
+            "        return json.dumps({'version': 5, 'type': 'search', 'results': [{'Name': 'rt-a'}, {'Name': 'rt-b'}]})\n"
+            "    names = parse_qs(parsed.query).get('arg[]', [])\n"
+            "    return json.dumps({'version': 5, 'type': 'multiinfo', 'results': [catalog[n] for n in names if n in catalog]})\n"
+            f"sys.argv = [{aur_py!r}, 'keys', '--providers', {str(conf)!r}, 'demo']\n"
+            "with m.patch.object(locachy_network, 'https_argv', side_effect=lambda url, **kw: [url]), \\\n"
+            "     m.patch.object(subprocess, 'run', side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=fake_fetch(cmd[0]), stderr='') if cmd[0].startswith('https://') else subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')):\n"
+            f"    runpy.run_path({aur_py!r}, run_name='__main__')\n"
+        )
+        locachy_aur.set_provider("rt", "rt-stale", conf)
+        res = subprocess.run([sys.executable, "-I", "-c", driver], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        self.assertIn("AUR provider to choose: rt rt>=2 rt-stale\n", res.stdout)
+        self.assertIn("AUR provider option: rt\trt-a\t2-1\t10\t0\tA\n", res.stdout)
+        self.assertIn("AUR provider option: rt\trt-b\t2-1\t5\t0\tB\n", res.stdout)
+        self.assertIn("recorded choice 'rt-stale' no longer satisfies rt>=2", res.stderr)
+        locachy_aur.set_provider("rt", None, conf)
+
+        # Verify locachy-build --check-keys propagates exit 4 and stdout without running gpg/pikaur,
+        # and --providers / --set-provider / --clear-provider work on the host CLI.
+        bdir = self.root / "builder"
+        home = bdir / "home"
+        home.mkdir(parents=True)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        calls_log = self.root / "calls"
+        netns = self.root / "netns"
+        netns.touch()
+        script = self.root / "locachy-build"
+        text = SOURCE.read_text().replace("bdir=/var/lib/locachy/builder", f"bdir={bdir}")
+        text = text.replace("/run/netns/locachy-net", str(netns))
+        script.write_text(text)
+        for sibling in ("locachy_aur.py", "locachy_config.py", "locachy_rc.sh", "locachy_stack.py",
+                        "locachy_sys.py", "locachy_transaction.py", "locachy_upstream.py"):
+            shutil.copyfile(SOURCE.with_name(sibling), script.with_name(sibling))
+
+        def cmd(name, body):
+            p = bin_dir / name
+            p.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            p.chmod(0o755)
+
+        cmd("id", 'case "$1" in -u) echo 0 ;; -g) echo 0 ;; *) exit 1 ;; esac')
+        cmd("getent", "exit 0")
+        cmd("install", 'for a do case "$a" in /*) mkdir -p "$a" ;; esac; done')
+        cmd("find", ":")
+        cmd("gpgconf", 'echo "gpgconf $*" >>"$TEST_LOG"')
+        cmd("gpg", 'echo "gpg $*" >>"$TEST_LOG"; exit 1')
+        cmd("pikaur", 'echo "pikaur $*" >>"$TEST_LOG"; exit 1')
+        cmd("ip", 'shift 3; exec "$@"')
+        cmd("setpriv", 'while [ "$1" != --reset-env ]; do shift; done; shift; exec "$@"')
+        cmd("python3", (
+            'case "$*" in\n'
+            '*"locachy_aur.py keys"*)\n'
+            '  printf "AUR provider to choose: virt virt>=2\\n"\n'
+            '  printf "AUR provider option: virt\\tvirt-a\\t2-1\\t10\\t0\\tOption A\\n"\n'
+            '  exit 4 ;;\n'
+            '*"locachy_aur.py providers"*|*"locachy_aur.py set-provider"*|*"locachy_aur.py clear-provider"*)\n'
+            '  exec "$TEST_PYTHON" "$@" --providers "$TEST_PROVIDERS" ;;\n'
+            'esac\n'
+            'exit 1'
+        ))
+        env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                   TEST_LOG=str(calls_log), TEST_PYTHON=sys.executable, TEST_PROVIDERS=str(conf))
+        res = subprocess.run(["bash", str(script), "--check-keys", "demo-app"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        self.assertIn("AUR provider to choose: virt virt>=2\n", res.stdout)
+        self.assertIn("AUR provider option: virt\tvirt-a\t2-1\t10\t0\tOption A\n", res.stdout)
+        self.assertNotIn("gpg ", calls_log.read_text() if calls_log.exists() else "")
+        self.assertNotIn("pikaur ", calls_log.read_text() if calls_log.exists() else "")
+
+        # Host CLI provider management via locachy-build.
+        res = subprocess.run(["bash", str(script), "--set-provider", "virt", "virt-a"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("recorded AUR provider: virt -> virt-a", res.stdout)
+        res = subprocess.run(["bash", str(script), "--providers"], env=env, capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout), (0, "virt=virt-a\n"), res.stderr)
+        res = subprocess.run(["bash", str(script), "--clear-provider", "virt"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("cleared AUR provider: virt", res.stdout)
+        res = subprocess.run(["bash", str(script), "--providers"], env=env, capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout), (0, ""), res.stderr)
+
+    def write_pkg(self, directory, filename, pkgname, pkgver, *, depends=(), provides=()):
+        lines = [f"pkgname = {pkgname}", f"pkgver = {pkgver}"]
+        lines.extend(f"depend = {d}" for d in depends)
+        lines.extend(f"provides = {p}" for p in provides)
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        archive = directory / filename
+        with tarfile.open(archive, "w") as tf:
+            info = tarfile.TarInfo(".PKGINFO")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        return archive
+
+    def test_cached_files_uses_unique_or_recorded_provider_and_fails_closed(self):
+        if not shutil.which("bsdtar"):
+            self.skipTest("bsdtar not on PATH")
+        cache = self.root / "cache"
+        cache.mkdir()
+        app_pkg = self.write_pkg(cache, "demo-app-1-1.pkg.tar.zst", "demo-app", "1-1", depends=["virt-rt>=2.0"])
+        rt_src = self.write_pkg(cache, "virt-rt-2.1-1.pkg.tar.zst", "virt-rt", "2.1-1")
+        rt_alt = self.write_pkg(cache, "virt-rt-prebuilt-2.1-1.pkg.tar.zst", "virt-rt-prebuilt", "2.1-1",
+                                provides=["virt-rt=2.1"])
+        single_app = self.write_pkg(cache, "single-app-1-1.pkg.tar.zst", "single-app", "1-1", depends=["uniq-rt>=1.0"])
+        uniq_rt = self.write_pkg(cache, "uniq-rt-pkg-1.2-1.pkg.tar.zst", "uniq-rt-pkg", "1.2-1",
+                                 provides=["uniq-rt=1.2"])
+        no_ver = self.write_pkg(cache, "need-ver-1-1.pkg.tar.zst", "need-ver", "1-1", depends=["only-unver>=1.0"])
+        self.write_pkg(cache, "only-unver-pkg-1-1.pkg.tar.zst", "only-unver-pkg", "1-1", provides=["only-unver"])
+        broken = self.write_pkg(cache, "broken-app-1-1.pkg.tar.zst", "broken-app", "1-1", depends=["missing-dep"])
+
+        real_run = subprocess.run
+        fake_run = lambda cmd, *a, **kw: real_run(cmd, *a, **kw) if cmd[0] == "bsdtar" else subprocess.CompletedProcess(cmd, 1)
+        with mock.patch.object(locachy_transaction.subprocess, "run", side_effect=fake_run):
+            # Single matching provides archive resolves automatically.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                locachy_transaction._cached_files(cache, self.root, ["single-app"], providers={})
+            self.assertEqual(buf.getvalue().splitlines(), [str(single_app), str(uniq_rt)])
+
+            # Stale recorded provider fails closed with zero stdout even when only 1 archive matches.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(locachy_transaction.TransactionError):
+                    locachy_transaction._cached_files(cache, self.root, ["single-app"],
+                                                      providers={"uniq-rt": "uniq-rt-gone"})
+            self.assertEqual(buf.getvalue(), "")
+
+            # Multiple cached providers with no recorded choice fail closed with zero stdout.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(locachy_transaction.TransactionError):
+                    locachy_transaction._cached_files(cache, self.root, ["demo-app"], providers={})
+            self.assertEqual(buf.getvalue(), "")
+
+            # Recorded choice picks the matching cached archive.
+            for chosen_name, expected_rt in (("virt-rt", rt_src), ("virt-rt-prebuilt", rt_alt)):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    locachy_transaction._cached_files(cache, self.root, ["demo-app"],
+                                                      providers={"virt-rt": chosen_name})
+                self.assertEqual(buf.getvalue().splitlines(), [str(app_pkg), str(expected_rt)])
+
+            # Unversioned provides and missing deps emit zero stdout on failure.
+            for pkg_name in ("need-ver", "broken-app"):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    with self.assertRaises(locachy_transaction.TransactionError):
+                        locachy_transaction._cached_files(cache, self.root, [pkg_name], providers={})
+                self.assertEqual(buf.getvalue(), "", f"partial stdout emitted for {pkg_name} ({no_ver}, {broken})")
 
 
 if __name__ == "__main__":

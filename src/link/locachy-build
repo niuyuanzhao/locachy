@@ -206,6 +206,21 @@ aur_keys() {
     "${aur_runner[@]}" python3 -I "$helper" keys "$@"
 }
 aur_patched() { python3 -I "$aur_helper" patched "$patches" "$@"; }
+aur_resolve_deps() { python3 -I "$aur_helper" resolve-deps "$@"; }
+# Capture output of an AUR helper call, preserving exit status 4 (provider choice needed)
+# verbatim on stdout and failing with MESSAGE on any other non-zero exit.
+run_aur_capture() { # VAR MESSAGE CMD [ARGS...]
+    local _var=$1 _msg=$2 _out _rc=0
+    shift 2
+    _out=$("$@") || _rc=$?
+    if [ "$_rc" -eq 4 ]; then
+        printf '%s\n' "$_out"
+        exit 4
+    fi
+    [ "$_rc" -eq 0 ] || die "$_msg"
+    printf -v "$_var" '%s' "$_out"
+}
+valid_name() { [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9@._+-]*$ ]]; }
 build_plan_values() { tx_run build-inputs "$@"; }
 reset_pikaur_home() {
     # pikaur's per-package build trees go too: a configured build directory
@@ -248,6 +263,24 @@ build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
             [ ! -f "$f" ] || pacman -U --noconfirm --ask 4 --asdeps "$f"
         done
     fi
+}
+
+prebuild_aur_deps() { # [PIKAUR-ARGS...] -- PKG...
+    local extra=() resolved_out dep to_build=()
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do extra+=("$1"); shift; done
+    [ "${1:-}" = -- ] && shift
+    [ $# -gt 0 ] || return 0
+    run_aur_capture resolved_out "the AUR did not answer for the dependencies of: $*" aur_resolve_deps "$@"
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        pacman -T "$dep" >/dev/null 2>&1 && continue
+        to_build+=("$dep")
+    done <<<"$resolved_out"
+    for dep in "${to_build[@]}"; do
+        pacman -T "$dep" >/dev/null 2>&1 && continue
+        "$tool" -S --aur --noconfirm --asdeps --user-id "$uid" --group-id "$gid" --home-dir "$home" \
+            "${keyring[@]}" "${extra[@]}" "$dep"
+    done
 }
 
 defer_jobserver() {
@@ -376,18 +409,19 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             aur_makepkg_args=(--makepkg-config "$config")
             echo "== locachy-build: $name: prepared AUR build with $build_jobs job slot(s)"
         fi
-        keys=$(aur_keys "$name") || die "the AUR did not answer for: $name"
+        run_aur_capture keys "the AUR did not answer for: $name" aur_keys "$name"
         check_keys <<<"$keys"
         keys_stop
         # Build any patched AUR dependencies first (installed into this disposable
         # root only), then build the requested AUR package forced against the
         # upgraded repository base (never reusing an old cached archive).
-        deps=$(aur_patched deps "$name") || die "the AUR did not answer for the dependencies of: $name"
+        run_aur_capture deps "the AUR did not answer for the dependencies of: $name" aur_patched deps "$name"
         while read -r dname dbase; do
             [ -z "$dname" ] || [ "$dname" = "$name" ] || build_patched "$dname" "$dbase" 1 --rebuild "${aur_makepkg_args[@]}"
         done <<<"$deps"
+        prebuild_aur_deps --rebuild "${aur_makepkg_args[@]}" -- "$name"
         pinned_patch=$(tx_run verify-aur-patch "$prepare/plan.json" "$name" "$patches/$name.sed")
-        asked=$(aur_patched asked "$name") || die "the AUR did not answer for: $name"
+        run_aur_capture asked "the AUR did not answer for: $name" aur_patched asked "$name"
         if [ -n "$pinned_patch" ] && [ -z "$asked" ]; then
             die "$name: pinned AUR patch was not selected; check again"
         fi
@@ -424,11 +458,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         while read -r dep; do
             [ -n "$dep" ] || continue
             pacman -T "$dep" >/dev/null 2>&1 && continue
-            bare=${dep%%[\<\>\=]*}
             if pacman -Sp "$dep" >/dev/null 2>&1; then
                 repo_deps+=("$dep")
             else
-                aur_deps+=("$bare")
+                aur_deps+=("$dep")
             fi
         done < <(awk -v arch="$(uname -m)" '$1 == "depends" || $1 == "makedepends" || $1 == "checkdepends" || \
             $1 == "depends_" arch || $1 == "makedepends_" arch || $1 == "checkdepends_" arch {print $3}' \
@@ -443,9 +476,19 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             pacman -S --needed --noconfirm --asdeps "${repo_deps[@]}"
             echo "== locachy-build: $name: build dependencies ready ($((SECONDS - deps_started)) s)"
         fi
+        if [ "${#aur_deps[@]}" -gt 0 ]; then
+            run_aur_capture resolved_out "the AUR did not answer for: ${aur_deps[*]}" \
+                aur_resolve_deps --include-roots "${aur_deps[@]}"
+            resolved_aur=()
+            while IFS= read -r dep; do
+                [ -n "$dep" ] || continue
+                resolved_aur+=("$dep")
+            done <<<"$resolved_out"
+            [ "${#resolved_aur[@]}" -eq 0 ] || aur_deps=("${resolved_aur[@]}")
+        fi
         # Every key this build checks with, before anything is built.
         if [ "${#aur_deps[@]}" -gt 0 ]; then
-            keys=$(aur_keys "${aur_deps[@]}") || die "the AUR did not answer for: ${aur_deps[*]}"
+            run_aur_capture keys "the AUR did not answer for: ${aur_deps[*]}" aur_keys "${aur_deps[@]}"
             check_keys <<<"$keys"
         fi
         check_keys < <(awk -v name="$name" '$1 == "validpgpkeys" {print name, $3}' /run/locachy-local.srcinfo | sort -u)
@@ -455,8 +498,11 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             rm -rf "$home/.cache/pikaur/pkg"
             mkdir -p "$home/.cache/pikaur"
             find "$home" \( ! -user "$user" -o ! -group "$user" \) -exec chown -h "$user:$user" {} +
-            "$tool" -S --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
-                "${aur_deps[@]}"
+            for dep in "${aur_deps[@]}"; do
+                pacman -T "$dep" >/dev/null 2>&1 && continue
+                "$tool" -S --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
+                    "$dep"
+            done
             for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do
                 [ ! -f "$f" ] || cp -f "$f" "$handover/"
             done
@@ -508,10 +554,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
     if [ -n "$tool" ]; then
         # pikaur makes some of the build user's home as root: the user's again.
         reset_pikaur_home
-        keys=$(aur_keys "$@") || die "the AUR did not answer for: $*"
+        run_aur_capture keys "the AUR did not answer for: $*" aur_keys "$@"
         check_keys <<<"$keys"
         keys_stop
-        asked=$(aur_patched asked "$@") || die "the AUR did not answer for: $*"
+        run_aur_capture asked "the AUR did not answer for: $*" aur_patched asked "$@"
         rest=()
         for name in "$@"; do
             case $'\n'"$asked"$'\n' in
@@ -519,9 +565,10 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
                 *) rest+=("$name") ;;
             esac
         done
-        while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$asked"
-        deps=$(aur_patched deps "$@") || die "the AUR did not answer for the dependencies of: $*"
+        run_aur_capture deps "the AUR did not answer for the dependencies of: $*" aur_patched deps "$@"
         while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$deps"
+        prebuild_aur_deps ${LOCACHY_BUILD_REBUILD:+--rebuild} -- "$@"
+        while read -r name base; do [ -z "$name" ] || build_patched "$name" "$base" 1; done <<<"$asked"
         if [ "${#rest[@]}" -gt 0 ]; then
             "$tool" -Sw --aur --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" "${keyring[@]}" \
                 ${LOCACHY_BUILD_REBUILD:+--rebuild} "${rest[@]}"
@@ -764,6 +811,30 @@ if [ "${1:-}" = --files ]; then
     exit 0
 fi
 
+if [ "${1:-}" = --providers ]; then
+    [ $# -eq 1 ] || die "--providers takes no arguments"
+    exec python3 -I "$aur_helper" providers
+fi
+
+if [ "${1:-}" = --set-provider ]; then
+    [ $# -eq 3 ] || die "--set-provider takes CAPABILITY PACKAGE"
+    [ "$(id -u)" = 0 ] || die "root required"
+    valid_name "$2" || die "not a capability name: $2"
+    valid_name "$3" || die "not a package name: $3"
+    python3 -I "$aur_helper" set-provider "$2" "$3"
+    echo "locachy-build: recorded AUR provider: $2 -> $3"
+    exit 0
+fi
+
+if [ "${1:-}" = --clear-provider ]; then
+    [ $# -eq 2 ] || die "--clear-provider takes CAPABILITY"
+    [ "$(id -u)" = 0 ] || die "root required"
+    valid_name "$2" || die "not a capability name: $2"
+    python3 -I "$aur_helper" clear-provider "$2"
+    echo "locachy-build: cleared AUR provider: $2"
+    exit 0
+fi
+
 if [ "${1:-}" = --check-keys ]; then
     shift
     if [ "${1:-}" = --key-root ]; then
@@ -796,7 +867,13 @@ if [ "${1:-}" = --check-keys ]; then
     sources_out=$handover/untrusted-sources
     keyring_open
     trap 'keyring_close; rm -rf "$handover"' EXIT
-    keys=$(aur_keys "${lookup[@]}" "$@") || die "the AUR did not answer for: $*"
+    rc=0
+    keys=$(aur_keys "${lookup[@]}" "$@") || rc=$?
+    if [ "$rc" -eq 4 ]; then
+        printf '%s\n' "$keys"
+        exit 4
+    fi
+    [ "$rc" -eq 0 ] || die "the AUR did not answer for: $*"
     check_keys <<<"$keys"
     if [ "$untrusted" = 0 ]; then
         rm -f "$bdir/untrusted-keys" # what the last one stopped for: none now
@@ -893,7 +970,7 @@ fi
 inst=0
 local_recipe=0
 aur_prepared=0
-usage="usage: locachy-build [-i] [-r] [--local] PKG... | --files ROOT PKG... | --run COMMAND... | --check-keys PKG... | --trust-key FINGERPRINT..."
+usage="usage: locachy-build [-i] [-r] [--local] PKG... | --files ROOT PKG... | --run COMMAND... | --check-keys PKG... | --trust-key FINGERPRINT... | --providers | --set-provider CAPABILITY PACKAGE | --clear-provider CAPABILITY"
 if [ "${1:-}" = --prepare-batch ]; then
     [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{64}$ ]] || die "--prepare-batch needs a pinned update directory and SHA256"
     batch=1
@@ -1144,9 +1221,8 @@ if [ "$local_recipe" = 1 ]; then
             case " ${outputs[*]} " in *" ${dep%%[<>=]*} "*) continue ;; esac  # built together
             pacman -T "$dep" >/dev/null 2>&1 && continue
             pacman -Sp "$dep" >/dev/null 2>&1 && continue
-            bare=${dep%%[\<\>\=]*}
-            listing=$("$0" --files / "$bare") || die "cannot resolve built files for $bare"
-            [ -n "$listing" ] || die "no built files for $bare"
+            listing=$("$0" --files / "$dep") || die "cannot resolve built files for $dep"
+            [ -n "$listing" ] || die "no built files for $dep"
             mapfile -t deps <<<"$listing"
             files+=("${deps[@]}")
         done

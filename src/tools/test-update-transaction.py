@@ -678,6 +678,58 @@ class UpdateTransaction(unittest.TestCase):
                                                 targets=["host"], containers=["demo"])
         self.assertEqual((status, seq), (0, ["save plan"]))
 
+    def test_ambiguous_aur_provider_refuses_apply_before_any_change(self):
+        """Exit 4 from locachy-build --check-keys refuses Apply before any
+        package, database or plan change, preserving structured provider lines."""
+        rows = [("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
+                ("host", "aur", "demo-aur", "1.0-1", "2.0-1")]
+        provider_out = (
+            "AUR provider to choose: virt virt>=2.0\n"
+            "AUR provider option: virt\tvirt-prebuilt\t2.0-1\t100\t0\tPrebuilt runtime\n"
+            "AUR provider option: virt\tvirt\t2.0-1\t20\t0\tSource build\n"
+        )
+        seq = []
+
+        def fake_run(command, **kwargs):
+            command = list(command)
+            seq.append(command)
+            if command[:2] == [pkg.BUILD_TOOL, "--check-keys"]:
+                return subprocess.CompletedProcess(command, pkg.PROVIDERS_NEEDED, stdout=provider_out, stderr="")
+            raise AssertionError(f"unexpected command after provider refusal: {command}")
+
+        output = io.StringIO()
+        plan_rows = pkg.Plan(rows, prepared={})
+        patches = {
+            "read_plan": mock.Mock(return_value=(plan_rows, "checked")),
+            "source_setup_pending": lambda: False,
+            "containers": mock.Mock(return_value=[]),
+            "CONF_DIR": str(self.root / "no-containers"),
+            "publish_merged": mock.Mock(side_effect=AssertionError("must not publish databases")),
+            "save_plan": mock.Mock(side_effect=AssertionError("must not save plan")),
+            "apply_target": mock.Mock(side_effect=AssertionError("must not apply targets")),
+        }
+        with contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(pkg, name, value))
+            stack.enter_context(mock.patch.object(pkg.subprocess, "run", fake_run))
+            stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", fake_run))
+            stack.enter_context(contextlib.redirect_stdout(output))
+            stack.enter_context(contextlib.redirect_stderr(output))
+            status = pkg.cmd_apply([])
+        out = output.getvalue()
+        self.assertEqual(status, pkg.PROVIDERS_NEEDED, out)
+        self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "demo-aur"]])
+        for expected in (
+            "AUR provider to choose: virt virt>=2.0",
+            "AUR provider option: virt\tvirt-prebuilt\t2.0-1\t100\t0\tPrebuilt runtime",
+            "AUR provider option: virt\tvirt\t2.0-1\t20\t0\tSource build",
+            "Record each choice with: locachy-build --set-provider CAPABILITY PACKAGE",
+            "===> refused before any change: host (AUR dependency provider choice needed).",
+            "Nothing was changed: no package, repository database, package record or plan.",
+        ):
+            self.assertIn(expected, out)
+        self.assertNotIn("not done", out)
+
     def test_untrusted_container_aur_key_refuses_apply_before_any_change(self):
         """An untrusted AUR key for a closed container refuses the whole Apply
         before host updates, database publication or any container build."""
@@ -727,6 +779,22 @@ class UpdateTransaction(unittest.TestCase):
         self.assertIn("Nothing more was changed: the LOCachy source installed first stays; no package, "
                       "repository database or package record.", out)
 
+        # Explicit targets=[host, locachy, alpha] skips unselected beta's untrusted AUR key
+        # both directly and on after_source=True.
+        scoped_rows = [("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
+                       ("locachy", "rebuild", "its programs", "", ""),
+                       ("alpha", "aur", "good-aur", "1-1", "2-1"),
+                       ("beta", "aur", "tor-browser-bin", "14.0-1", "14.5-1")]
+        for phase_two in (False, True):
+            with self.subTest(after_source=phase_two):
+                status, seq, out = self.apply_with_keys(scoped_rows, 3, targets=["host", "locachy", "alpha"],
+                                                        after_source=phase_two, containers=["alpha", "beta"])
+                self.assertEqual(status, pkg.KEYS_REFUSED, out)
+                expected = (["save plan"] if phase_two else []) + [[pkg.BUILD_TOOL, "--check-keys", "good-aur"]]
+                self.assertEqual(seq, expected)
+                self.assertNotIn("tor-browser-bin", out)
+                self.assertNotIn("beta", out)
+
     def test_trusted_container_aur_key_lets_apply_proceed(self):
         rows = [("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
                 ("demo", "aur", "tor-browser-bin", "14.0-1", "14.5-1")]
@@ -759,19 +827,25 @@ class UpdateTransaction(unittest.TestCase):
             with self.subTest(state=state):
                 status, seq, out = self.apply_with_keys(rows, 3, containers=["demo"], states={"demo": state})
                 self.assertEqual(status, 1, out)  # demo skipped by apply_target, not KEYS_REFUSED
-                self.assertEqual(seq, ["publish databases", ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"]])
+                self.assertEqual(seq, ["publish databases",
+                                       ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+                                       "save plan"])
                 self.assertIn("===> host: done", out)
                 self.assertIn(f"===> demo is {state}: stop it first; left as it is", out)
                 self.assertNotIn("refused before any change", out)
 
         # When both host and a running container have AUR updates, only the
-        # host's AUR packages are passed to --check-keys.
+        # host's AUR packages are passed to --check-keys; non-blocking host AUR
+        # runs via locachy-build -i -r after host succeeds without an empty pacman -Su.
         mixed = [("host", "aur", "lyrebird-proxy", "0.6.1-1", "0.6.2-1"),
                  ("demo", "aur", "tor-browser-bin", "14.0-1", "14.5-1")]
         status, seq, out = self.apply_with_keys(mixed, 0, containers=["demo"], states={"demo": "running"})
         self.assertEqual(status, 1, out)
-        self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "lyrebird-proxy"], "prepared transaction"])
+        self.assertEqual(seq, [[pkg.BUILD_TOOL, "--check-keys", "lyrebird-proxy"],
+                               [pkg.BUILD_TOOL, "-i", "-r", "lyrebird-proxy"],
+                               "save plan"])
         self.assertIn("===> host: done", out)
+        self.assertIn("===> host AUR lyrebird-proxy: done", out)
         self.assertIn("===> demo is running: stop it first; left as it is", out)
 
     def test_a_locachy_source_update_checks_keys_only_after_its_source_is_installed(self):
@@ -795,23 +869,163 @@ class UpdateTransaction(unittest.TestCase):
         self.assertNotIn("not done", out)
 
     def test_trusted_aur_keys_let_the_transaction_go_on_and_the_build_still_checks(self):
-        rows = [("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
-                ("host", "aur", "lyrebird-proxy", "0.6.1-1", "0.6.2-1")]
+        # Non-blocking host AUR update runs after host via locachy-build -i -r.
+        optional_rows = [("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
+                         ("host", "aur", "lyrebird-proxy", "0.6.1-1", "0.6.2-1")]
         check = [pkg.BUILD_TOOL, "--check-keys", "lyrebird-proxy"]
+        build = [pkg.BUILD_TOOL, "-i", "-r", "lyrebird-proxy"]
+        status, seq, out = self.apply_with_keys(optional_rows, 0, targets=["host"], tracked=False)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(seq, [check, "publish databases",
+                               ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+                               build, "save plan"])
+        self.assertIn("===> host: done", out)
+        self.assertIn("===> host AUR lyrebird-proxy: done", out)
+        status, seq, out = self.apply_with_keys(optional_rows, 0, targets=["host"], tracked=True)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(seq, [check, "prepared transaction", build, "save plan"])
+        self.assertIn("===> host: done", out)
+        self.assertIn("===> host AUR lyrebird-proxy: done", out)
+
+        # Blocking host AUR package stays inside the single prepared transaction,
+        # and a build failure inside the prepared phase stops before touching host.
+        blocking_rows = [("host", "repo", "libjxl", "0.12-1", "0.13-1"),
+                         ("host", "aur", "python-dlib", "20.1-1", "20.1-1 (rebuild for libjxl)")]
+        check_b = [pkg.BUILD_TOOL, "--check-keys", "python-dlib"]
         for tracked in (False, True):
-            status, seq, out = self.apply_with_keys(rows, 0, targets=["host"], tracked=tracked)
+            status, seq, out = self.apply_with_keys(blocking_rows, 0, targets=["host"], tracked=tracked)
             self.assertEqual(status, 0, out)
-            # Host AUR updates now go through the single prepared transaction
-            # rather than a separate post-transaction `locachy-build -i`.
-            self.assertEqual(seq, [check, "prepared transaction", "save plan"])
+            self.assertEqual(seq, [check_b, "prepared transaction", "save plan"])
             self.assertIn("===> host: done", out)
-        # The second line of defence stays: a build failure inside the prepared
-        # phase (e.g. key trust withdrawn meanwhile) stops before touching host.
-        status, seq, out = self.apply_with_keys(rows, 0, targets=["host"], tracked=True, build_status=3)
+        status, seq, out = self.apply_with_keys(blocking_rows, 0, targets=["host"], tracked=False, build_status=3)
         self.assertEqual(status, 1, out)
-        self.assertEqual(seq, [check, "prepared transaction"])
+        self.assertEqual(seq, [check_b, "prepared transaction"])
         self.assertIn("===> host: not done", out)
         self.assertNotIn("refused before any change", out)
+
+    def test_optional_host_aur_failure_never_halts_system_other_aur_or_containers(self):
+        """A failing non-blocking host AUR app keeps its previous version and
+        never stops host, locachy, other host AUR apps, containers, or plan settlement."""
+        rows = [
+            ("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
+            ("host", "aur", "bad-aur", "1-1", "2-1"),
+            ("host", "aur", "good-aur", "1-1", "2-1"),
+            ("locachy", "rebuild", "its programs", "", ""),
+            ("alpha", "rebuild", "the host is updated", "", ""),
+        ]
+        seq, settled = [], []
+
+        def fake_run(command, **kwargs):
+            command = list(command)
+            seq.append(command)
+            if command[:3] == [pkg.BUILD_TOOL, "-i", "-r"] and command[3] == "bad-aur":
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        output = io.StringIO()
+        plan_rows = pkg.Plan(rows, prepared=None)
+        patches = {
+            "read_plan": mock.Mock(return_value=(plan_rows, "checked")),
+            "source_setup_pending": lambda: False,
+            "containers": mock.Mock(return_value=["alpha"]),
+            "container_state": lambda name: "closed",
+            "CONF_DIR": str(self.root / "no-containers"),
+            "in_net": lambda cmd: cmd,
+            "publish_merged": lambda: seq.append("publish databases"),
+            "host_databases_mismatch": lambda: None,
+            "rebuild_locachy": lambda force=False: seq.append("make.sh") or True,
+            "baseline_recipes": lambda: {},
+            "tracked_recipes": lambda r: {},
+            "local_packages": lambda db: {},
+            "local_recipes": lambda build=True: {},
+            "local_names": lambda r=None: set(),
+            "declared_missing": lambda host: [],
+            "plan": lambda *a, **k: pkg.Plan([]),
+            "settle_source_update": lambda r: settled.append("settled") or r,
+            "save_plan": lambda r: seq.append("save plan"),
+        }
+        with contextlib.ExitStack() as stack:
+            for k, v in patches.items():
+                stack.enter_context(mock.patch.object(pkg, k, v))
+            stack.enter_context(mock.patch.object(pkg.subprocess, "run", fake_run))
+            stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", fake_run))
+            stack.enter_context(contextlib.redirect_stdout(output))
+            stack.enter_context(contextlib.redirect_stderr(output))
+            status = pkg.cmd_apply([])
+        out = output.getvalue()
+        self.assertEqual(status, 1, out)
+        self.assertEqual(settled, ["settled"])
+        self.assertEqual(seq, [
+            [pkg.BUILD_TOOL, "--check-keys", "bad-aur", "good-aur"],
+            "publish databases",
+            ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+            "make.sh",
+            [pkg.BUILD_TOOL, "-i", "-r", "bad-aur"],
+            [pkg.BUILD_TOOL, "-i", "-r", "good-aur"],
+            ["/usr/local/bin/locachy-app", "build", "alpha"],
+            "save plan",
+        ])
+        self.assertIn("===> host: done", out)
+        self.assertIn("===> locachy: done", out)
+        self.assertIn("===> host AUR bad-aur: not done (previous installed version kept)", out)
+        self.assertIn("===> host AUR good-aur: done", out)
+        self.assertIn("===> alpha: done", out)
+        self.assertIn("===> not done: bad-aur", out)
+
+    def test_blocking_host_aur_pinned_in_snapshot_and_failure_stops_dependents_without_saving_plan(self):
+        """plan() puts only blocking host AUR packages in transaction.snapshot();
+        a prepared failure stops locachy and containers and preserves PLAN_FILE."""
+        snapshots = []
+        tx_stub = mock.Mock()
+        tx_stub.snapshot.side_effect = lambda *args, **kwargs: snapshots.append(kwargs.get("aur")) or {"directory": str(self.root / "snap")}
+        with mock.patch.multiple(
+            pkg,
+            check_source_update=lambda: None,
+            source_setup_pending=lambda: False,
+            repo_updates=lambda: ([("libjxl", "0.12-1", "0.13-1")], {"libjxl": "0.13-1"}),
+            local_packages=lambda db: {"libjxl": "0.12-1", "python-dlib": "20.1-1", "optional-aur": "1-1"},
+            baseline_recipes=lambda: {},
+            tracked_recipes=lambda b: {},
+            local_names=lambda r=None: set(),
+            recipe_outputs=lambda r=None: {},
+            declared_missing=lambda h: [],
+            needed_gpu_packages=lambda *a, **k: [],
+            containers=lambda: [],
+            aur_versions=lambda names: {"python-dlib": "20.2-1", "optional-aur": "2-1"},
+            blocking_aur_packages=lambda *a, **k: {"python-dlib": "rebuild for libjxl"},
+            vercmp=lambda a, b: 1 if a != b else 0,
+            host_hash=lambda: "h",
+            transaction_host_hash=lambda: "h",
+            plan_inputs=lambda: {},
+            apps_rows=lambda *a, **k: [],
+            aur_snapshot_entries=lambda names, *a: {n: {"target_version": "20.2-1"} for n in names},
+            helper_module=lambda name: tx_stub,
+            BUILT_HOST_FILE=str(self.root / "missing-built-host"),
+            SOURCE_UNBUILT_FILE=str(self.root / "missing-unbuilt"),
+        ):
+            planned = pkg.plan()
+        self.assertEqual(snapshots, [{"python-dlib": {"target_version": "20.2-1"}}])
+        self.assertIn(("host", "aur", "python-dlib", "20.1-1", "20.2-1 (rebuild for libjxl)"), planned)
+        self.assertIn(("host", "aur", "optional-aur", "1-1", "2-1"), planned)
+
+        # If the blocking prepared transaction fails, locachy and containers do not run and PLAN_FILE is not overwritten.
+        apply_rows = [
+            ("host", "repo", "libjxl", "0.12-1", "0.13-1"),
+            ("host", "aur", "python-dlib", "20.1-1", "20.2-1 (rebuild for libjxl)"),
+            ("host", "aur", "optional-aur", "1-1", "2-1"),
+            ("locachy", "rebuild", "its programs", "", ""),
+            ("alpha", "rebuild", "the host is updated", "", ""),
+        ]
+        status, seq, out = self.apply_with_keys(apply_rows, 0, build_status=1, containers=["alpha"])
+        self.assertEqual(status, 1, out)
+        self.assertEqual(seq, [
+            [pkg.BUILD_TOOL, "--check-keys", "optional-aur", "python-dlib"],
+            "prepared transaction",
+        ])
+        self.assertNotIn("make.sh", seq)
+        self.assertNotIn("save plan", seq)
+        self.assertIn("===> host: not done", out)
+        self.assertIn("===> stopping: LOCachy and container updates depend on the host", out)
 
     def test_the_key_check_imports_fetches_and_trusts_nothing(self):
         """Every program check_aur_keys could start is a recording double: the
@@ -1458,10 +1672,71 @@ class ContainerParallelApply(unittest.TestCase):
 
         status, out, saved = self.run_apply(rows, fake_run, env={"LOCACHY_CONTAINER_WORKERS": "2"})
         self.assertEqual(status, 1, out)
-        self.assertEqual(saved, [])
+        self.assertEqual(len(saved), 1)
         self.assertIn(["/usr/local/bin/locachy-app", "build", "alpha"], calls)
         self.assertNotIn(["/usr/local/bin/locachy-app", "build", "beta"], calls)
         self.assertIn("===> alpha: done", out)
+        self.assertIn("===> beta: skipped (failed to build bad-aur; previous build kept)", out)
+        self.assertIn("===> beta: not done", out)
+        self.assertIn("===> not done: beta", out)
+
+    def test_container_failure_after_host_and_locachy_settles_source_and_refreshes_plan(self):
+        self.write_conf("alpha", 'package="good-aur"\n')
+        self.write_conf("beta", 'package="bad-aur"\n')
+        rows = [
+            ("host", "repo", "openssl", "3.6.5-1", "4.1.0-1"),
+            ("locachy", "rebuild", "its programs", "", ""),
+            ("alpha", "aur", "good-aur", "1-1", "2-1"),
+            ("beta", "aur", "bad-aur", "1-1", "2-1"),
+        ]
+        settled, saved, calls = [], [], []
+
+        def fake_run(cmd, **kwargs):
+            cmd = list(cmd)
+            calls.append(cmd)
+            if cmd[:2] == [pkg.BUILD_TOOL, "--check-keys"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[0] == pkg.BUILD_TOOL and "bad-aur" in cmd[1:]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        output = io.StringIO()
+        patches = {
+            "CONF_DIR": str(self.conf),
+            "read_plan": mock.Mock(return_value=(pkg.Plan(rows), "checked")),
+            "source_setup_pending": lambda: False,
+            "container_state": lambda name: "closed",
+            "in_net": lambda cmd: cmd,
+            "publish_merged": lambda: calls.append("publish"),
+            "host_databases_mismatch": lambda: None,
+            "rebuild_locachy": lambda force=False: calls.append("make.sh") or True,
+            "baseline_recipes": lambda: {},
+            "tracked_recipes": lambda r: {},
+            "local_packages": lambda db: {},
+            "local_recipes": lambda build=True: {},
+            "local_names": lambda r=None: set(),
+            "declared_missing": lambda host: [],
+            "plan": lambda *a, **k: pkg.Plan([]),
+            "settle_source_update": lambda r: settled.append("settled") or r,
+            "save_plan": lambda r: saved.append(r),
+        }
+        with contextlib.ExitStack() as stack:
+            for k, v in patches.items():
+                stack.enter_context(mock.patch.object(pkg, k, v))
+            stack.enter_context(mock.patch.dict(os.environ, {"LOCACHY_CONTAINER_WORKERS": "2"}))
+            stack.enter_context(mock.patch.object(pkg.subprocess, "run", fake_run))
+            stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", fake_run))
+            stack.enter_context(contextlib.redirect_stdout(output))
+            stack.enter_context(contextlib.redirect_stderr(output))
+            status = pkg.cmd_apply([])
+        out = output.getvalue()
+        self.assertEqual(status, 1, out)
+        self.assertEqual(settled, ["settled"])
+        self.assertEqual(len(saved), 1)
+        self.assertIn("===> host: done", out)
+        self.assertIn("===> locachy: done", out)
+        self.assertIn("===> alpha: done", out)
+        self.assertIn("===> beta: skipped (failed to build bad-aur; previous build kept)", out)
         self.assertIn("===> beta: not done", out)
         self.assertIn("===> not done: beta", out)
 
@@ -1503,7 +1778,7 @@ class ContainerParallelApply(unittest.TestCase):
             env={"LOCACHY_CONTAINER_WORKERS": "3"},
         )
         self.assertEqual(status, 1, out)
-        self.assertEqual(saved, [])
+        self.assertEqual(len(saved), 1)
         self.assertGreaterEqual(max_active, 2)
         self.assertCountEqual(built, ["alpha", "beta", "delta"])
         self.assertNotIn("gamma", built)

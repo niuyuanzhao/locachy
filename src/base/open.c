@@ -682,42 +682,9 @@ fail: {
 }
 }
 
-struct rule_change { const char *type, *value; };
-
-static int change_rule(const char *original, size_t length, int exists,
-                       char **replacement, size_t *replacement_length, void *arg)
-{
-    (void)exists;
-    const struct rule_change *change = arg;
-    FILE *out = open_memstream(replacement, replacement_length);
-    if (!out) return -1;
-    size_t tlen = strlen(change->type), at = 0;
-    int ok = 1, newline = 1;
-    while (at < length) {
-        size_t end = at;
-        while (end < length && original[end] != '\n') end++;
-        if (end < length) end++;
-        if (end - at <= tlen || memcmp(original + at, change->type, tlen) || original[at + tlen] != '=') {
-            if (fwrite(original + at, 1, end - at, out) != end - at) ok = 0;
-            newline = original[end - 1] == '\n';
-        }
-        at = end;
-    }
-    if (change->value && ((!newline && fputc('\n', out) == EOF) ||
-                          fprintf(out, "%s=%s\n", change->type, change->value) < 0))
-        ok = 0;
-    if (fclose(out) != 0) ok = 0;
-    return ok ? 0 : -1;
-}
-
 int open_set_rule(const char *type, const char *value)
 {
-    if (!type || !type[0] || strpbrk(type, "=\r\n") || (value && strpbrk(value, "\r\n"))) {
-        errno = EINVAL;
-        return -1;
-    }
-    struct rule_change change = { type, value };
-    return conf_transaction(OPEN_RULES, change_rule, &change);
+    return conf_kv_set(OPEN_RULES, type, value);
 }
 
 int open_request_publish(const char *with, const char *target)

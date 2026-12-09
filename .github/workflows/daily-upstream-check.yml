@@ -13,6 +13,9 @@ on:
       - 'src/aur-patches/**'
       - 'src/installer/archiso-readonly-seed.patch'
       - 'src/link/locachy_upstream.py'
+      - 'src/link/locachy_apps.py'
+      - 'src/link/locachy_aur.py'
+      - 'src/containers/**'
       - 'src/tools/check-upstream-patches.py'
       - '.github/workflows/daily-upstream-check.yml'
   pull_request:
@@ -21,6 +24,9 @@ on:
       - 'src/aur-patches/**'
       - 'src/installer/archiso-readonly-seed.patch'
       - 'src/link/locachy_upstream.py'
+      - 'src/link/locachy_apps.py'
+      - 'src/link/locachy_aur.py'
+      - 'src/containers/**'
       - 'src/tools/check-upstream-patches.py'
       - '.github/workflows/daily-upstream-check.yml'
 
@@ -39,6 +45,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Checkout locachy-apps catalog
+        uses: actions/checkout@v4
+        with:
+          repository: niuyuanzhao/locachy-apps
+          ref: main
+          path: locachy-apps
+
+      - name: Validate locachy-apps catalog against this validator
+        run: python3 -I src/link/locachy_apps.py validate locachy-apps
 
       - name: Audit all carried patches against live Arch and AUR
         id: audit
@@ -61,7 +77,8 @@ jobs:
             test-gate-errors.py \
             test-local-build.py \
             test-pkg-sync.py \
-            test-prepared-builder.py; do
+            test-prepared-builder.py \
+            test-update-transaction.py; do
             echo "=== $suite ==="
             python3 -B "src/tools/$suite" "$HOME/recipe-tests"
           done

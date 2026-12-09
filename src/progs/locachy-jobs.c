@@ -752,9 +752,11 @@ static void job_transition(struct job *j, enum job_event event, int status)
     const struct kind *k = kind_named(j->kind);
     struct stat st;
     int stopping = (jobs_state_flags(j->state) & JOBS_STATE_STOPPING) != 0;
-    int for_keys = !stopping && status != 0 && k && (k->flags & KF_KEY_STOP) &&
+    int for_choices = !stopping && status == 4 && k && (k->flags & KF_KEY_STOP);
+    int for_keys = !stopping && !for_choices && status != 0 && k && (k->flags & KF_KEY_STOP) &&
                    (status == 3 || (stat(JOBS_UNTRUSTED_KEYS, &st) == 0 && st.st_size > 0 && (long long)st.st_mtime >= j->started));
-    snprintf(j->state, sizeof j->state, "%s", stopping ? "cancelled" : status == 0 ? "done" : for_keys ? "keys" : "failed");
+    snprintf(j->state, sizeof j->state, "%s", stopping ? "cancelled" : status == 0 ? "done" :
+             for_choices ? "choices" : for_keys ? "keys" : "failed");
     j->status = status;
     j->runner = 0;
     j->stop_at = 0;

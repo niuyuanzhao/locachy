@@ -766,11 +766,13 @@ class Updater(Base):
         applied = []
         real = pkg.apply_target
         self.patch("apply_target", lambda t, r: real(t, r) if t == "apps" else applied.append(t) or True)
-        self.patch("plan", lambda **kw: self.fail("a failed plan is kept"))
+        refreshed = []
+        self.patch("plan", lambda **kw: refreshed.append(kw) or [])
         stack, out, err = self.quiet()
         with stack:
             self.assertEqual(pkg.cmd_apply([]), 1)
         self.assertEqual(applied, ["host", "locachy"])  # not gimp: its merge was not done
+        self.assertEqual(len(refreshed), 1)  # host and locachy succeeded: refresh/settle plan
         self.assertIn("===> apps: not done", out.getvalue())
         self.assertIn("===> not done: apps", out.getvalue())
         self.assertIn("app presets not updated, the installed catalog stays", err.getvalue())

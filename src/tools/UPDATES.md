@@ -49,20 +49,63 @@ final transaction. A newly required library must not be supplied manually just
 to make the new tests compile. Local and AUR builds fail separately, and
 either failure stops before the host transaction.
 
-## AUR source signing keys and pre-transaction rebuilds
+## AUR source signing keys, dependency resolution and updates
 
-Host AUR packages that have a newer AUR version, or whose current dependencies
-would block the pinned repository upgrade (such as a shared-library soname bump
-like `libjxl` `0.12` to `0.13` while the AUR package keeps the same version),
-are built before the host transaction inside a disposable target root upgraded
-to the pinned repository snapshot. Local patched packages build first using the
-shared jobserver pool, then prepared AUR packages build serially with the full
-slot budget and persistent builder home caches so compilation stays fast. All
-sealed local and AUR outputs are co-installed and verified together in a fresh
-disposable root (target dependency and soname closure via `pacman -T` for AUR
-outputs, smoke gates for tracked local packages), then installed alongside the repository
-upgrades in one host `pacman -Su` transaction. A build or validation failure
-stops before any host package or database changes.
+When an AUR recipe depends on a virtual or `provides` package not supplied by
+the enabled repositories, `locachy_aur.py` queries matching candidates from the
+AUR (both exact package name and `provides` entries that satisfy the version
+constraint) without guessing by package name suffix:
+
+- If **one** AUR package satisfies the dependency (and no different choice was
+  previously recorded for it), it is selected automatically.
+- If **multiple** AUR packages satisfy the dependency, LOCachy looks up a
+  recorded choice in `/etc/locachy/aur-providers.conf` (`CAPABILITY=PACKAGE`).
+  If the recorded package still exists and satisfies the dependency, it is used
+  automatically.
+- If **no** choice is recorded yet — or if a previously recorded package is no
+  longer available or no longer satisfies the dependency's version constraint
+  (even when only one candidate remains) — the job stops before building or
+  changing anything with status `4` (the job's `choices` state) and lists every
+  matching candidate with its version, votes, out-of-date status and
+  description.
+
+In `packages`, press `p` (or click `[p: choose provider]`) to pick from the live
+AUR list and save the choice to `/etc/locachy/aur-providers.conf`, then press
+`g` to continue the job. From a terminal, record or clear a choice with
+`sudo locachy-build --set-provider CAPABILITY PACKAGE`,
+`sudo locachy-build --clear-provider CAPABILITY`, or inspect saved choices with
+`locachy-build --providers`. Saved choices can also be reviewed and cleared in
+Settings under **Software & Updates → AUR Dependency Providers**.
+
+Explicitly requested packages keep their exact recipe name when that name
+exists in the AUR, and an explicit root requested in the same batch satisfies
+dependencies it provides without prompting. `locachy-build` prebuilds the
+resolved AUR dependency providers inside the disposable build root before
+building the dependent package, and `locachy-build --files` matches cached
+packages by both package name and `.PKGINFO` `provides` using the same recorded
+choices (failing closed if cached packages are ambiguous or contradict a
+recorded choice).
+
+Host AUR packages fall into two groups during `locachy-pkg apply`:
+
+- **Blocking host AUR packages** whose current dependencies would block the
+  pinned repository upgrade (such as a shared-library soname bump like `libjxl`
+  `0.12` to `0.13` while the AUR package keeps the same version) are built
+  before the host transaction inside a disposable target root upgraded to the
+  pinned repository snapshot. Local patched packages build first using the
+  shared jobserver pool, then blocking AUR packages build serially with the
+  full slot budget and persistent builder home caches. All sealed local and
+  blocking AUR outputs are co-installed and verified together in a fresh
+  disposable root (target dependency and soname closure via `pacman -T` for AUR
+  outputs, smoke gates for tracked local packages), then installed alongside
+  the repository upgrades in one host `pacman -Su` transaction. A build or
+  validation failure there stops before any host package or database changes.
+- **Non-blocking host AUR updates** (newer AUR versions that do not block the
+  repository upgrade) are built and installed independently per package once
+  the host update succeeds (after the `apps`, `host`, and `locachy` steps finish,
+  before containers). If one such package fails to build, its previous installed
+  version stays in place and neither the host upgrade, `locachy`, other host AUR
+  updates, nor containers are halted.
 
 Every build starts from pikaur's clones of the AUR recipes as the AUR has
 them: a build leaves its clone changed (makepkg's `pkgver()` of a VCS recipe
@@ -75,12 +118,15 @@ earlier build points at a source layout the recipe may no longer have. The
 download caches (Go, Cargo, git) stay.
 
 Before Apply changes the app presets, the repository databases or the packages,
-it looks up the source signing keys that those AUR builds will check against,
-using `locachy-build --check-keys`. When the same Apply also installs a LOCachy source
+it looks up the source signing keys for the **selected** targets' AUR builds
+(skipping unselected targets and running or frozen containers), using
+`locachy-build --check-keys`. When the same Apply also installs a LOCachy source
 commit, that source is installed first, as always, and the updated updater looks
 the keys up before any host target; a refusal then leaves that source in place
-and changes nothing else. That command reads each recipe's
-`validpgpkeys` from the AUR and looks the keys up in the build user's keyring.
+and changes nothing else. That command resolves each recipe and its AUR
+dependencies (stopping with status `4` / `choices` if any multi-provider or
+stale recorded dependency needs a choice), reads their `validpgpkeys` from the
+AUR, and looks the keys up in the build user's keyring.
 It builds nothing and does not fetch, import or trust any key. If any key is not
 trusted yet, the whole Apply is refused with status 3 (the job's `keys` state).
 For each key it shows the package, the fingerprint, the recipe that declares it
@@ -104,13 +150,14 @@ for it. A failure there stops nothing else. See [APPS.md](APPS.md).
 
 ## Container rebuilds
 
-After `apps`, `host`, and `locachy` complete, Apply processes the remaining
-container targets. Running or frozen containers are reported as not done and
-left untouched without blocking closed containers. When multiple closed
-containers are updated, Apply deduplicates their planned AUR and local packages
-and builds each unique package once into `/var/cache/locachy-pkgs` before
-rebuilding overlays (if a batched AUR build fails, it isolates per package so
-unrelated containers still proceed).
+After `apps`, `host`, `locachy`, and any non-blocking host AUR updates
+complete, Apply processes the remaining container targets. Running or frozen
+containers are reported as not done and left untouched without blocking closed
+containers. When multiple closed containers are updated, Apply deduplicates
+their planned AUR and local packages and builds each unique package once into
+`/var/cache/locachy-pkgs` before rebuilding overlays (if a batched AUR build
+fails, it isolates per package so unrelated containers still proceed, and logs
+which failing package kept a container on its previous build).
 
 Isolated container overlay builds (`locachy-app build`) then run in parallel
 up to a bounded worker count (`min(4, max(1, cpus // 2))`, overrideable with
@@ -121,6 +168,12 @@ and a per-container temporary directory is listed second; completed downloads
 are promoted atomically (signatures before archives) back into the shared
 host cache. Apps with real-system access (`host="1"`) mutate the host pacman
 database and always stay serialized after isolated container builds finish.
+
+Whenever `host` and `locachy` succeed, Apply settles `source-pending` and
+refreshes the saved update plan even if an individual app preset, non-blocking
+host AUR package, or container fails (Apply still exits non-zero and lists the
+failed apps so the failure is visible). If `host` or `locachy` itself fails,
+the previous plan stays in place for retry.
 
 ## If the running updater cannot check
 

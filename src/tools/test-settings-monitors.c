@@ -56,6 +56,8 @@ static struct passwd *fixture_getpwuid(uid_t);
 #define PACMAN_LOCAL "/fixture/pacman-local"
 static char modules_json[1024]; /* the source's link/modules.json (main) */
 #define MODULES_JSON_PATH modules_json
+static char aur_providers_path[1200];
+#define AUR_PROVIDERS_FILE aur_providers_path
 #include "base.h"
 static int fixture_save_transaction(const char *path, conf_transform transform, void *arg);
 static int fixture_rc_fields(struct conf_field *fields, size_t count);
@@ -4165,6 +4167,7 @@ int main(int argc, char **argv)
     assert(generated || argc == 2);
     snprintf(root, sizeof root, "%s", argv[generated ? 2 : 1]);
     assert(root[0] == '/');
+    snprintf(aur_providers_path, sizeof aur_providers_path, "%s/aur-providers.conf", root);
     const char *slash = strrchr(__FILE__, '/');
     snprintf(modules_json, sizeof modules_json, "%.*s/../link/modules.json", slash ? (int)(slash - __FILE__) : 1,
              slash ? __FILE__ : ".");
@@ -4933,6 +4936,53 @@ int main(int argc, char **argv)
     show_category(category_before, 1);
     settings_page = page_before_rank;
     puts("PASS Software sources: the automatic ranking cycles repos_rank_days by hand, 1 2 3 5 7 14, and says when next");
+    /* Software: AUR Dependency Providers reads aur-providers.conf and clears entries on Delete/Enter. */
+    unlink(aur_providers_path);
+    load_aur_providers();
+    assert(naur_provs == 0);
+    int prov_cat_before = category, prov_page_before = settings_page, prov_in_page_before = in_page;
+    settings_page = 1;
+    show_category(CAT_SOFTWARE, 1);
+    in_page = 1;
+    entries_dirty = 1;
+    build_entries();
+    draw();
+    assert(canvas_has("AUR Dependency Providers") &&
+           canvas_has("None yet: recorded when an AUR build asks"));
+    file_text("aur-providers.conf", "electron34=electron34-bin\nboca=boca\n");
+    load_aur_providers();
+    assert(naur_provs == 2);
+    entries_dirty = 1;
+    build_entries();
+    int prov_row0 = fixture_row(SR_AUR_PROVIDER, 0), prov_row1 = fixture_row(SR_AUR_PROVIDER, 1);
+    assert(prov_row0 >= SR_COUNT && prov_row1 >= SR_COUNT);
+    item_text(prov_row0, auto_line, sizeof auto_line);
+    assert(strstr(auto_line, "electron34") && strstr(auto_line, "electron34-bin"));
+    item_text(prov_row1, auto_line, sizeof auto_line);
+    assert(strstr(auto_line, "boca") && strstr(auto_line, "boca"));
+    selected = prov_row0;
+    assert(setting_dispatch(K_DEL));
+    assert(naur_provs == 1 && !strcmp(aur_prov_caps[0], "boca") && !strcmp(aur_prov_pkgs[0], "boca"));
+    assert(strstr(notice, "Cleared: the next AUR build will ask again."));
+    {
+        char fbuf[256] = "";
+        FILE *pf = fopen(aur_providers_path, "r");
+        assert(pf);
+        size_t nr = fread(fbuf, 1, sizeof fbuf - 1, pf);
+        fbuf[nr] = '\0';
+        fclose(pf);
+        assert(!strstr(fbuf, "electron34") && strstr(fbuf, "boca=boca\n"));
+    }
+    entries_dirty = 1;
+    build_entries();
+    selected = fixture_row(SR_AUR_PROVIDER, 0);
+    assert(setting_dispatch('\n'));
+    assert(naur_provs == 0);
+    unlink(aur_providers_path);
+    show_category(prov_cat_before, 1);
+    settings_page = prov_page_before;
+    in_page = prov_in_page_before;
+    puts("PASS Software: AUR Dependency Providers reads aur-providers.conf, shows empty note, and clears on Delete/Enter");
     /* Fingerprints: installed and on are two rows, as for Tailscale. */
     rc_log[0] = '\0';
     int forks_before = forks;

@@ -60,6 +60,7 @@ printf "host=\"1\" junk\n" >"$t/containers/junk.conf"
 printf "host=1\0\n" >"$t/containers/invalid.conf"
 printf "host=0\n#\377\n" >"$t/containers/invalid-utf8.conf"
 echo "package=\"x\"" >"$t/containers/keys3.conf"
+echo "package=\"x\"" >"$t/containers/choices4.conf"
 touch "$t/cgroup/service/cgroup.procs"
 for i in $(seq 1 150); do
     mkdir "$t/cgroup/job-$i"
@@ -398,7 +399,7 @@ repeat=$(id_of "$(J submit pkg-remove fail)")
 check "the same queued request registers a separate event" test "$repeat" != "$b"
 touch "$t/release-$a"
 check "the queue runs out" wait_state "$c" done
-check "each ended as its program did" test "$(field "$a" 3)/$(field "$a" 4) $(field "$b" 3)/$(field "$b" 4)" = "done/0 failed/4"
+check "each ended as its program did" test "$(field "$a" 3)/$(field "$a" 4) $(field "$b" 3)/$(field "$b" 4)" = "done/0 failed/5"
 check "never two at a time" test "$(lines OVERLAP)" = 0
 check "in the order asked" sh -c "grep -E \"^(start|end) ($a|$b|$c) \" \"$t/calls\" | cut -d\" \" -f1,2 | tr \"\n\" \" \" | grep -qx \"start $a end $a start $b end $b start $c end $c \""
 check "a row says who asked" test "$(field "$a" 6)" = test-jobs
@@ -432,7 +433,12 @@ echo "old KEY" >"$t/untrusted-keys"; touch -d "2000-01-01" "$t/untrusted-keys"
 k4=$(id_of "$(J submit pkg-install fail)")
 check "keys listed before the job: failed" wait_state "$k4" failed
 rm -f "$t/untrusted-keys"
-check "waiting for keys is an end: the queue went on" idle
+c1=$(id_of "$(J submit app-build choices4)")
+check "a build that exits 4: waiting for choices" wait_state "$c1" choices
+c2=$(id_of "$(J submit fw-verify choices4)")
+check "status 4 of a program that builds nothing: failed" wait_state "$c2" failed
+check "choices state flags and label match base/jobs.c" "$run/test-jobs" state-check
+check "waiting for keys or choices is an end: the queue went on" idle
 
 # The log and the state.
 check "the state file is root'"'"'s alone" test "$(stat -c %a "$t/jobs/$a.state")" = 600

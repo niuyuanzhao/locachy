@@ -1483,24 +1483,63 @@ def _verify_regression(plan_dir, expected_sha):
         read_build_evidence(directory, name, data, owner=owner)
 
 
-def _cached_files(cache_dir, root_dir, names):
+def _cached_files(cache_dir, root_dir, names, *, providers=None):
     """Print cached package archive paths for names and their unfulfilled AUR deps."""
+    import locachy_aur
+    choices = locachy_aur.read_providers() if providers is None else dict(providers)
     outputs = package_outputs([cache_dir], newest=True)
-    queue, seen = list(names), set()
-    for name in queue:
-        if name in seen:
+    queue = [(name, True) for name in names]
+    seen_specs, seen_pkgs, resolved_paths = set(), set(), []
+    for spec, is_root in queue:
+        key = (spec, is_root)
+        if key in seen_specs:
             continue
-        seen.add(name)
-        if name not in outputs:
-            raise TransactionError(f"locachy-build: {name} is not built in {cache_dir}")
-        path, info = outputs[name]
-        print(path)
+        seen_specs.add(key)
+        bare = locachy_aur.dependency_name(spec)
+        chosen = None
+        if is_root and bare in outputs:
+            cand_path, cand_info = outputs[bare]
+            if locachy_aur.dep_satisfied_by(spec, cand_info["name"], cand_info["version"],
+                                            cand_info.get("provides", ())):
+                chosen = (cand_path, cand_info)
+        if chosen is None:
+            matches = [(p, info) for p, info in outputs.values()
+                       if locachy_aur.dep_satisfied_by(spec, info["name"], info["version"],
+                                                       info.get("provides", ()))]
+            if not matches:
+                raise TransactionError(f"locachy-build: {spec} is not built in {cache_dir}")
+            picked = choices.get(bare, "")
+            if picked:
+                by_name = {info["name"]: (p, info) for p, info in matches}
+                if picked in by_name:
+                    chosen = by_name[picked]
+                else:
+                    raise TransactionError(
+                        f"locachy-build: recorded provider '{picked}' for {spec} is not built in {cache_dir} "
+                        f"(cached: {', '.join(sorted(by_name))}); update it with "
+                        f"locachy-build --set-provider {bare} PACKAGE"
+                    )
+            elif len(matches) == 1:
+                chosen = matches[0]
+            else:
+                raise TransactionError(
+                    f"locachy-build: multiple cached packages provide {spec}: "
+                    f"{', '.join(sorted(m[1]['name'] for m in matches))}; "
+                    f"record a choice with locachy-build --set-provider {bare} PACKAGE"
+                )
+        path, info = chosen
+        pkg_name = info["name"]
+        if pkg_name in seen_pkgs:
+            continue
+        seen_pkgs.add(pkg_name)
+        resolved_paths.append(path)
         for dependency in info.get("depend", []):
-            dep = re.split(r"[<>=]", dependency, maxsplit=1)[0]
-            if not any(subprocess.run([*prefix, "--", dep], stdout=subprocess.DEVNULL,
+            if not any(subprocess.run([*prefix, "--", dependency], stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL).returncode == 0
                        for prefix in (["chroot", root_dir, "pacman", "-T"], ["pacman", "-Sp"])):
-                queue.append(dep)
+                queue.append((dependency, False))
+    for path in resolved_paths:
+        print(path)
 
 
 def _check_coinstall_deps(root):

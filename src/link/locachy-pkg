@@ -86,6 +86,8 @@ import locachy_transaction as state  # noqa: E402
 from locachy_transaction import KEYS_REFUSED, MAX_RECORD_BYTES, inherited_domain_fds  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
+PROVIDERS_NEEDED = 4
+
 
 # A package name as pacman takes it: letters, digits and @ . _ + -, not
 # starting with - or . (a manifest line may hold several, whitespace apart).
@@ -1739,16 +1741,15 @@ def plan(check_source=True, apps_commit=None):
         aur_names = set(foreign) | {n for pkgs in owned.values() for n in pkgs if n not in newest and n not in local_owned}
         aur = aur_versions(aur_names) if aur_names else {}
         aur_blockers = blocking_aur_packages(foreign, aur, local_owned, declared) if (updates or declared) else {}
-        host_aur_planned = []
+        host_aur_blocking = []
         rows += [("host", "repo", n, old, new) for n, old, new in updates if n not in local_owned]
         for n, v in sorted(foreign.items()):
-            if n in aur and vercmp(aur[n], v) > 0:
-                rows.append(("host", "aur", n, v, aur[n]))
-                host_aur_planned.append(n)
-            elif n in aur_blockers:
+            if n in aur_blockers:
                 rows.append(("host", "aur", n, v, f"{aur[n]} ({aur_blockers[n]})"))
-                host_aur_planned.append(n)
-        if candidates or host_aur_planned:
+                host_aur_blocking.append(n)
+            elif n in aur and vercmp(aur[n], v) > 0:
+                rows.append(("host", "aur", n, v, aur[n]))
+        if candidates or host_aur_blocking:
             transaction = helper_module("locachy_transaction")
             prepared_recipes = dict(candidates)
             if candidates:
@@ -1759,7 +1760,7 @@ def plan(check_source=True, apps_commit=None):
             prepared = transaction.snapshot(LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG,
                                             transaction_host_hash(), prepared_recipes, candidate_locks,
                                             test_source=SRC, missing=declared,
-                                            aur=aur_snapshot_entries(host_aur_planned, host, aur, aur_blockers))
+                                            aur=aur_snapshot_entries(host_aur_blocking, host, aur, aur_blockers))
         host_changes = any(r[0] == "host" for r in rows)
         for n in sorted(local_rebuildable & host.keys()):
             reason = local_rebuild_reason(n, recipes[n], host[n], recipes) if n in recipes else \
@@ -1974,6 +1975,37 @@ def install_planned_missing(mine, tracked):
     return True
 
 
+def _blocking_host_aur(mine, prepared):
+    """Host AUR packages pinned into the prepared host transaction."""
+    if isinstance(prepared, dict) and (directory := prepared.get("directory")):
+        plan_path = os.path.join(directory, "plan.json")
+        if os.path.isfile(plan_path):
+            try:
+                data = locachy_config.read_json(plan_path)
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                return set(data.get("aur") or ())
+    return {r[2] for r in mine if r[1] == "aur" and "(rebuild for " in r[4]}
+
+
+def apply_optional_host_aur(host_aur_names, failed):
+    """Build non-blocking host AUR updates one by one so a single app failure never halts host/system updates."""
+    if not host_aur_names:
+        return
+    try:
+        ordered = helper_module("locachy_transaction").order_aur_names(host_aur_names, LOCAL_DB)
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        ordered = sorted(set(host_aur_names))
+    for pkg_name in ordered:
+        print(f"===> host AUR {pkg_name}", flush=True)
+        if run([BUILD_TOOL, "-i", "-r", pkg_name]):
+            print(f"===> host AUR {pkg_name}: done", flush=True)
+        else:
+            print(f"===> host AUR {pkg_name}: not done (previous installed version kept)", flush=True)
+            failed.append(pkg_name)
+
+
 def apply_target(t, rows):
     mine = [r for r in rows if r[0] == t]
     if t == "apps":
@@ -1995,9 +2027,10 @@ def apply_target(t, rows):
     if t == "host":
         installed, baselines = local_packages(LOCAL_DB), baseline_recipes()
         tracked = tracked_recipes(baselines)
-        if (set(tracked) & set(installed)) or any(r[1] == "aur" for r in mine):
+        blocking_aur = _blocking_host_aur(mine, getattr(rows, "prepared", None))
+        if (set(tracked) & set(installed)) or blocking_aur:
             try:
-                if rows.prepared is None:
+                if getattr(rows, "prepared", None) is None:
                     raise RuntimeError("update plan has no prepared reference; Check again")
                 if not install_prepared_host(rows.prepared, baselines):
                     return False
@@ -2005,6 +2038,19 @@ def apply_target(t, rows):
                 print(f"locachy-pkg: prepared host update failed: {e}", file=sys.stderr)
                 return False
             return install_planned_missing(mine, tracked)
+        need_repo_or_local = any(r[1] in ("repo", "local", "missing") for r in mine) or not mine
+        if not need_repo_or_local:
+            try:
+                mismatch = host_databases_mismatch()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+                mismatch = f"the published repository databases cannot be checked ({e})"
+            if mismatch:
+                try:
+                    publish_merged()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                    print(f"locachy-pkg: repository databases not published: {e}", file=sys.stderr)
+                    return False
+            return True
         try:
             publish_merged()
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
@@ -2064,9 +2110,11 @@ def apply_container_targets(container_order, rows, failed):
                 failed_aur.update(p for p in all_aur if not run([BUILD_TOOL, p]))
     if all_local:
         print(f"===> prepare: container local packages ({' '.join(all_local)})", flush=True)
-        recipes = local_recipes()
+        recipes, baselines = local_recipes(build=False), baseline_recipes()
         for name in all_local:
-            if name not in recipes:
+            if name in baselines and not _prepare_git_recipe(name, baselines[name]):
+                failed_local.add(name)
+            elif name not in recipes and name not in baselines:
                 print(f"locachy-pkg: local recipe for {name} is missing; not replaced from the AUR", file=sys.stderr)
                 failed_local.add(name)
             elif not run([BUILD_TOOL, "-r", "--local", name]):
@@ -2075,7 +2123,9 @@ def apply_container_targets(container_order, rows, failed):
     isolated, host = [], []
     for target in closed:
         if target in blocked:
-            print(f"===> {target}", flush=True)
+            bad_pkgs = sorted({r[2] for r in rows if r[0] == target and
+                               ((r[1] == "aur" and r[2] in failed_aur) or (r[1] == "local" and r[2] in failed_local))})
+            print(f"===> {target}: skipped (failed to build {' '.join(bad_pkgs)}; previous build kept)", flush=True)
             finished(target, False)
         else:
             (host if read_conf(os.path.join(CONF_DIR, target + ".conf")).get("host") == "1" else isolated).append(target)
@@ -2324,6 +2374,17 @@ def check_aur_keys(rows, after_source=False, order=None):
         p = subprocess.CompletedProcess(command, 1, stdout="", stderr=str(e))
     if p.returncode == 0:
         return 0
+    if p.returncode == PROVIDERS_NEEDED:
+        for line in (p.stdout or "").splitlines():
+            if line.startswith(("AUR provider to choose: ", "AUR provider option: ")):
+                print(line, flush=True)
+        print("locachy-pkg: apply refused before any change: multiple AUR packages can satisfy a dependency; "
+              "choose which package to use.", flush=True)
+        print("Record each choice with: locachy-build --set-provider CAPABILITY PACKAGE", flush=True)
+        print("(or press p in packages to choose and save), then apply again.", flush=True)
+        print(f"===> refused before any change: {scope} (AUR dependency provider choice needed). "
+              f"{unchanged} Choose the provider(s), then apply again.", flush=True)
+        return PROVIDERS_NEEDED
     keys = state.source_key_report(p, PACKAGE_NAME)
     if not keys:
         why = (p.stderr or "").strip().splitlines()
@@ -2417,12 +2478,24 @@ def cmd_apply(targets, after_source=False):
                 rows[:] = [r for r in rows if r[1:3] != ("rebuild", PRESET_REBUILD)]
         else:
             print(f"===> {t}: done", flush=True)
+    if not host_failed and "host" in order:
+        host_rows = [r for r in rows if r[0] == "host"]
+        blocking_host_aur = _blocking_host_aur(host_rows, getattr(rows, "prepared", None))
+        optional_host_aur = [r[2] for r in host_rows if r[1] == "aur" and r[2] not in blocking_host_aur]
+        apply_optional_host_aur(optional_host_aur, failed)
     if not host_failed and container_targets:
         apply_container_targets(container_targets, rows, failed)
+    system_failed = [t for t in failed if t in ("host", "locachy")]
+    if system_failed:
+        print("===> not done: " + " ".join(failed), flush=True)
+        return 1
+    try:
+        save_plan(settle_source_update(plan()))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"locachy-pkg: could not refresh the update plan after apply: {e}", file=sys.stderr, flush=True)
     if failed:
         print("===> not done: " + " ".join(failed), flush=True)
         return 1
-    save_plan(settle_source_update(plan()))
     print("===> all done", flush=True)
     return 0
 
