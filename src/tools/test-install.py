@@ -205,6 +205,87 @@ with backend.installation_lock(private=True) as inherited:
         target.assert_not_called()
         trust.assert_called_once_with([key], None)
 
+    def test_preflight_and_target_provider_choice_exit_4_and_set_provider(self):
+        argv = ["locachy-install", "--disk=/dev/vdb", "--yes"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(i.os, "geteuid", return_value=0), \
+             mock.patch.object(i, "check_choices"), mock.patch.object(i, "check_targets"), \
+             mock.patch.object(i, "preflight_keys", return_value=4), \
+             mock.patch.object(i, "prepare_partitions") as partition, mock.patch.object(i, "run") as run, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(i.main(), 4)
+        partition.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(json.loads(self.record.read_text())["phase"], "preflight")
+        self.assertIn("Continue with: locachy-install --resume", out.getvalue())
+
+        # Preflight --set-provider targets live / (root=None) without touching resumed_target.
+        with mock.patch.object(sys, "argv", ["locachy-install", "--set-provider", "electron45", "electron45-bin"]), \
+             mock.patch.object(i.os, "geteuid", return_value=0), mock.patch.object(i, "resumed_target") as target, \
+             mock.patch.object(i, "set_install_provider", return_value=0) as set_prov:
+            self.assertEqual(i.main(), 0)
+        target.assert_not_called()
+        set_prov.assert_called_once_with("electron45", "electron45-bin", None)
+
+        # Target-phase exit 4 propagates status 4 and --set-provider routes to target root.
+        secret = Path(self.tmp.name) / "prov-pw"
+        secret.write_text("Locachy123\n")
+        def stopped_prov(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 4)
+        with mock.patch.object(sys, "argv", ["locachy-install", "--root", str(self.root), "--esp", str(self.esp),
+                                             "--yes", "--password-file", str(secret)]), \
+             mock.patch.object(i.os, "geteuid", return_value=0), \
+             mock.patch.object(i, "validate", lambda r, e, iid=None: (self.root, self.esp, self.root_fs, self.esp_fs)), \
+             mock.patch.object(i, "run", stopped_prov), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(i.main(), 4)
+        self.assertIn("locachy-install --set-provider CAPABILITY PACKAGE", out.getvalue())
+        self.assertIn("Continue with: locachy-install --resume", out.getvalue())
+        with mock.patch.object(sys, "argv", ["locachy-install", "--set-provider", "electron45", "electron45-bin"]), \
+             mock.patch.object(i.os, "geteuid", return_value=0), \
+             mock.patch.object(i, "resumed_target", lambda rec: Path(rec["root"])), \
+             mock.patch.object(i, "set_install_provider", return_value=0) as set_prov:
+            self.assertEqual(i.main(), 0)
+        set_prov.assert_called_once_with("electron45", "electron45-bin", self.root)
+
+    def test_install_keys_recipe_view_providers_check_and_preserve_merge(self):
+        keys_mod = i.lsys.load_helper("locachy_install_keys.py", extra_dirs=(i.SOURCE / "link",))
+        tmp = Path(self.tmp.name) / "keys-view"
+        tmp.mkdir()
+        view = keys_mod.recipe_view(i.SOURCE, tmp)
+        self.assertTrue((view / "link/locachy_stack.py").is_file())
+        self.assertTrue((view / "link/locachy_aur.py").is_file())
+
+        # check() propagates exit 4 with structured lines and --set-provider hint.
+        prov_out = (
+            "AUR provider to choose: electron45 electron45>=45.0\n"
+            "AUR provider option: electron45\telectron45-bin\t45.0.0-1\t10\t0\tPrebuilt\n"
+            "AUR provider option: electron45\telectron45-git\t45.0.0-1\t2\t0\tGit\n"
+        )
+        fake_res = subprocess.CompletedProcess(["locachy-build"], 4, stdout=prov_out, stderr="")
+        with mock.patch.object(keys_mod, "key_root", return_value=Path("/")), \
+             mock.patch.object(keys_mod, "query_view", return_value=(tmp / "p.conf", tmp / "db")), \
+             mock.patch.object(keys_mod.subprocess, "run", return_value=fake_res), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = keys_mod.check(i.SOURCE, tmp, ["bilibili-bin"], "x86-64", "x86-64", ["core", "extra"])
+        self.assertEqual(rc, 4)
+        self.assertIn("AUR provider to choose: electron45 electron45>=45.0", out.getvalue())
+        self.assertIn("locachy-install --set-provider CAPABILITY PACKAGE", out.getvalue())
+
+        # preserve() merges live aur-providers.conf into target without overwriting existing target picks.
+        target = tmp / "target"
+        (target / "etc/locachy").mkdir(parents=True)
+        target_conf = target / "etc/locachy/aur-providers.conf"
+        target_conf.write_text("foo=foo-target\n", encoding="utf-8")
+        live_root = tmp / "live-root"
+        (live_root / "etc/locachy").mkdir(parents=True)
+        (live_root / "etc/locachy/aur-providers.conf").write_text("electron45=electron45-bin\nfoo=foo-live\n", encoding="utf-8")
+        with mock.patch.object(keys_mod, "HOME", tmp / "no-gnupg-home"), \
+             mock.patch.object(keys_mod.locachy_aur, "read_providers",
+                               side_effect=lambda p=None: keys_mod.locachy_config.read_kv_file(
+                                   p if p is not None else live_root / "etc/locachy/aur-providers.conf")):
+            keys_mod.preserve(target)
+        merged = keys_mod.locachy_config.read_kv_file(target_conf)
+        self.assertEqual(merged, {"foo": "foo-target", "electron45": "electron45-bin"})
+
     def test_resume_arguments_project_choices_for_each_phase(self):
         parser = i.make_parser()
         args = parser.parse_args(["--disk=/dev/vdb", "--format-root=/dev/vdb2", "--format-swap=/dev/vdb3",

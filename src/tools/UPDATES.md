@@ -71,7 +71,13 @@ constraint) without guessing by package name suffix:
 
 In `packages`, press `p` (or click `[p: choose provider]`) to pick from the live
 AUR list and save the choice to `/etc/locachy/aur-providers.conf`, then press
-`g` to continue the job. From a terminal, record or clear a choice with
+`g` to continue the job. During installation, the installer pauses with the same
+status `4` (both during preflight before any disk writes and during the target
+build): press `s` (or click `[s: choose provider]`) in the installer UI or run
+`locachy-install --set-provider CAPABILITY PACKAGE`, then press `c` (or run
+`locachy-install --resume`) to continue; choices made during preflight are
+carried into the target's `/etc/locachy/aur-providers.conf`. From a terminal on
+an installed system, record or clear a choice with
 `sudo locachy-build --set-provider CAPABILITY PACKAGE`,
 `sudo locachy-build --clear-provider CAPABILITY`, or inspect saved choices with
 `locachy-build --providers`. Saved choices can also be reviewed and cleared in

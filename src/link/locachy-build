@@ -110,7 +110,7 @@ die() {
     exit 1
 }
 
-key_uid= key_gid=
+key_uid= key_gid= providers_file=
 as_builder() {
     if [ -n "$key_uid" ]; then
         # Enter as root before dropping the identity: the install target
@@ -136,6 +136,7 @@ key_root() {
         die "no unprivileged build identity in $target"
     bdir=${target%/}/var/lib/locachy/builder
     home=$bdir/home
+    providers_file=${target%/}/etc/locachy/aur-providers.conf
     [ -d "$home" ] && [ ! -L "$home" ] && [ "$(realpath -e "$home")" = "$home" ] ||
         die "invalid build home in $target"
 }
@@ -865,10 +866,22 @@ if [ "${1:-}" = --check-keys ]; then
     flock -n "$lock" || { echo "locachy-build: waiting for the build that runs now" >&2; flock -x "$lock"; }
     handover=$(mktemp -d -t locachy-check-keys.XXXXXX)
     sources_out=$handover/untrusted-sources
+    providers_opt=()
+    if [ -n "$providers_file" ]; then
+        chmod 0711 "$handover"
+        providers_snapshot=$handover/aur-providers.conf
+        if [ -f "$providers_file" ]; then
+            cp -f -- "$providers_file" "$providers_snapshot"
+        else
+            : >"$providers_snapshot"
+        fi
+        chmod 0644 "$providers_snapshot"
+        providers_opt=(--providers "$providers_snapshot")
+    fi
     keyring_open
     trap 'keyring_close; rm -rf "$handover"' EXIT
     rc=0
-    keys=$(aur_keys "${lookup[@]}" "$@") || rc=$?
+    keys=$(aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@") || rc=$?
     if [ "$rc" -eq 4 ]; then
         printf '%s\n' "$keys"
         exit 4

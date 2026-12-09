@@ -271,7 +271,7 @@ class LocalBuild(unittest.TestCase):
             for call in re.findall(r"\bgpg\b[^\n]*", code):
                 self.assertTrue(call.startswith("gpg --batch --list-keys"), call)
         self.assertIn("gpg --batch --list-keys", helpers)
-        self.assertIn('keys=$(aur_keys "${lookup[@]}" "$@") || rc=$?', mode)
+        self.assertIn('keys=$(aur_keys "${lookup[@]}" "${providers_opt[@]}" "$@") || rc=$?', mode)
         self.assertIn('if [ "$rc" -eq 4 ]; then', mode)
         self.assertIn('[ "$rc" -eq 0 ] || die', mode)
 

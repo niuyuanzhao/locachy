@@ -7832,6 +7832,47 @@ msgid ""
 msgstr "请逐一到其上游项目核对；然后在终端（t）里信任它们："
 
 #: progs/installer.c
+msgid "Choose and save AUR dependency provider(s)"
+msgstr "选择并保存 AUR 依赖提供者"
+
+#: progs/installer.c
+msgid ""
+"Waiting for you: AUR dependency providers to choose. None is guessed by "
+"itself."
+msgstr "等你决定：有 AUR 依赖提供者待选择，系统不会自行猜测。"
+
+#: progs/installer.c
+msgid "All providers chosen: c continues where the installation stopped."
+msgstr "依赖提供者已全部选定：按 c 从安装停下的地方继续。"
+
+#: progs/installer.c
+msgid ""
+"Press s to choose from the list, or record each choice in the terminal (t):"
+msgstr "按 s 从列表直接选择，或在终端（t）里执行命令记录："
+
+#: progs/installer.c
+msgid "s: choose provider"
+msgstr "s：选提供者"
+
+#: progs/installer.c
+msgid "Cannot save AUR provider choice."
+msgstr "无法保存 AUR 依赖提供者选择。"
+
+#: progs/installer.c
+msgid "AUR providers saved; c continues."
+msgstr "AUR 依赖提供者已保存；按 c 继续。"
+
+#: progs/installer.c
+msgid "Choose the remaining AUR provider(s) first (s)."
+msgstr "请先按 s 选完剩余的 AUR 依赖提供者。"
+
+#: progs/installer-session.inc
+msgid ""
+"AUR dependency providers must be chosen; c will check them again before any "
+"target write."
+msgstr "仍有 AUR 依赖提供者未选定；按 c 将在写入目标前重新检查。"
+
+#: progs/installer.c
 msgid ""
 "Ctrl+C copies the command; c then continues where the installation stopped."
 msgstr "Ctrl+C 复制这条命令；之后按 c 从安装停下的地方继续。"

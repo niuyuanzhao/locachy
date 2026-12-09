@@ -281,17 +281,24 @@ static int recover_installation(void)
         else if (!strcmp(option, "--root")) { c.disk_mode = MOUNTED; base_copy_z(c.root, sizeof c.root, value); }
         else if (!strcmp(option, "--esp")) base_copy_z(c.esp, sizeof c.esp, value);
     }
-    if (!strcmp(phase, "preflight")) {
-        tell(0, "%s", _("The package keys were not trusted; c will check them again before any target write."));
-    }
     /* Every recovered record omits secrets, including a stop at preflight. */
     recovered_installation = 1;
     resumed_run = 1;
     started = ended = base_monotonic();
     log_read = 0;
+    nwanted = 0;
+    trust_command[0] = '\0';
+    pending_prov.count = 0;
     progress.len = progress.overflow = progress.after_cr = 0;
-    read_progress(); /* reconstruct the key list and copyable command too */
-    mode = nwanted ? M_TRUST : M_RESUMABLE;
+    read_progress(); /* reconstruct the key/provider lists and copyable command too */
+    char prov_path[512];
+    aur_prov_finalize(&pending_prov, installer_providers_path(prov_path, sizeof prov_path));
+    mode = pending_prov.count ? M_PROVIDERS : nwanted ? M_TRUST : M_RESUMABLE;
+    if (!strcmp(phase, "preflight")) {
+        tell(0, "%s", pending_prov.count
+             ? _("AUR dependency providers must be chosen; c will check them again before any target write.")
+             : _("The package keys were not trusted; c will check them again before any target write."));
+    }
     base_copy_z(run_source, sizeof run_source, jobj_str(jobj_get(stopped_installation, "source"), "commit", ""));
     return 1;
 }

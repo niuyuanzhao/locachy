@@ -158,6 +158,7 @@ def host_hash(short=False):
 
 
 KEYS_REFUSED = 3
+PROVIDERS_NEEDED = 4
 FINGERPRINT = re.compile(r"[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64}")
 
 

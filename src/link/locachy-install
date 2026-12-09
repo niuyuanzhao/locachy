@@ -38,6 +38,7 @@ RESUME_RECORD = Path("/run/locachy-install/resume.json")
 RESUME_APPS = RESUME_RECORD.with_name("apps-catalog")
 # The source signing keys a build of the target stopped for (locachy-build).
 UNTRUSTED_KEYS = "var/lib/locachy/builder/untrusted-keys"
+PROVIDERS_NEEDED = 4
 # What the installation writes to the ESP, and nothing else.
 ESP_FILES = {"EFI", "EFI/locachy", "EFI/locachy/locachy.efi", "EFI/locachy/locachy-prev.efi",
              "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI"}
@@ -292,7 +293,7 @@ def public_resume_record():
 def installation_argv(args, *, phase, root=None, esp=None) -> list[str]:
     """Record resumable choices, never secret paths or one-shot controls."""
     values = vars(args).copy()
-    for key in ("password_file", "password_stdin", "luks_passphrase_file", "trust_key", "private", "describe_json", "preflight", "check",
+    for key in ("password_file", "password_stdin", "luks_passphrase_file", "trust_key", "set_provider", "private", "describe_json", "preflight", "check",
                 "resume", "install_id", "yes", "resume_info", "resume_status", "ui", "refresh_live"):
         values.pop(key, None)
     if phase == "target":
@@ -1470,6 +1471,15 @@ def trust_install_keys(fingerprints, target=None):
         SOURCE, RESUME_RECORD.parent, fingerprints, target)
 
 
+def set_install_provider(capability, package, target=None):
+    return lsys.load_helper("locachy_install_keys.py", extra_dirs=(SOURCE / "link",)).set_provider(
+        SOURCE, capability, package, target)
+
+
+class ProvidersNeeded(RuntimeError):
+    """Target installation paused so the user can choose an AUR dependency provider."""
+
+
 def recorded_extra_volumes(root):
     path = root / "etc/locachy/volumes.json"
     if not os.path.lexists(path):
@@ -1620,7 +1630,10 @@ def install(args, root, esp, root_fs, esp_fs, level):
             for line in process.stdout:
                 print(line, end="", flush=True)
                 log.write(line)
-            if process.wait() != 0:
+            rc = process.wait()
+            if rc == PROVIDERS_NEEDED:
+                raise ProvidersNeeded()
+            if rc != 0:
                 raise RuntimeError("Target build failed; see " + str(build_log))
         log_copy = root / "var/log/locachy/install-build.log"
         log_copy.parent.mkdir(parents=True, exist_ok=True)
@@ -1652,7 +1665,7 @@ def install(args, root, esp, root_fs, esp_fs, level):
             stages.complete("account", account_hash)
         config_values = {k: v for k, v in vars(args).items()
                          if k not in ("password_file", "luks_passphrase_file", "password_stdin", "resume", "private",
-                                      "install_id", "preflight", "yes", "check", "describe_json", "trust_key")}
+                                      "install_id", "preflight", "yes", "check", "describe_json", "trust_key", "set_provider")}
         config_inputs = {"options": config_values, "files": INSTALL_STATE.files_digest(
             SOURCE, ("link/modules.json", "link/locachy-install", "machines", "containers", "rc.conf")),
                          "system": stages.stages.get("system", {}), "apps": catalog_digest(apps_catalog())}
@@ -1862,6 +1875,7 @@ def make_parser():
         ("--describe-json", dict(**flag, help="print the choices, their defaults and the disks as JSON, and exit")),
         ("--resume", dict(**flag, help="continue the installation this live session started, where it stopped, on its disk as it is (secrets again: --password-file, --luks-passphrase-file)")),
         ("--trust-key", dict(nargs="+", metavar="FINGERPRINT", help="source signing keys the installation stopped for: each shown, and trusted when answered y (locachy-build --trust-key, in its target); then --resume")),
+        ("--set-provider", dict(nargs=2, metavar=("CAPABILITY", "PACKAGE"), help="record an AUR dependency provider choice the installation stopped for (in live preflight or its target); then --resume")),
         ("--install-id", dict(help=argparse.SUPPRESS)),
         ("--resume-info", hidden), ("--resume-status", hidden), ("--ui", hidden), ("--refresh-live", hidden), ("--private", hidden),
     ):
@@ -1903,7 +1917,7 @@ def main():
         return 0
     if os.geteuid() != 0:
         parser.error("Run from the live installer as root")
-    context = nullcontext(None) if args.check and not (args.private or args.resume or args.trust_key) else \
+    context = nullcontext(None) if args.check and not (args.private or args.resume or args.trust_key or args.set_provider) else \
         installation_lock(args.private)
     try:
         with context as lock_fd:
@@ -1914,18 +1928,22 @@ def main():
 
 
 def run_installation(parser, args, lock_fd):
-    if (args.resume or args.trust_key) and not args.private:
+    if args.trust_key and args.set_provider:
+        parser.error("--trust-key and --set-provider cannot be combined")
+    if (args.resume or args.trust_key or args.set_provider) and not args.private:
         try:
             record = read_resume_record()
             before_target = record.get("phase") == "preflight"
             if record.get("phase") == "partitioning":
                 raise ValueError("Partitioning was interrupted; inspect the target in the terminal. "
                                  "Resume never repeats partitioning or formatting.")
-            root = None if before_target else resumed_target(record)
+            root = (Path(record["root"]) if record.get("root") else None) if before_target else resumed_target(record)
         except ValueError as e:
             parser.error(str(e))
         if args.trust_key:
             return trust_install_keys(args.trust_key, root)
+        if args.set_provider:
+            return set_install_provider(args.set_provider[0], args.set_provider[1], root)
         # Old records have no phase: they are target resumes, never fresh
         # formatting requests. Preflight records have not touched a target.
         stored = parser.parse_args(record["argv"])
@@ -2074,6 +2092,11 @@ def run_installation(parser, args, lock_fd):
             if done.returncode < 0:
                 print(f"locachy-install: the installation was stopped by signal {-done.returncode}", file=sys.stderr)
             if done.returncode:
+                if done.returncode == PROVIDERS_NEEDED:
+                    print("Multiple AUR packages can satisfy a dependency; choose which package to use.")
+                    print("Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE")
+                    print("Continue with: locachy-install --resume", flush=True)
+                    return PROVIDERS_NEEDED
                 # Its own last line said why. What it waits for, and the way on.
                 try:
                     raw_lines = (Path(root) / UNTRUSTED_KEYS).read_text(encoding="utf-8").splitlines()
@@ -2095,6 +2118,13 @@ def run_installation(parser, args, lock_fd):
 
         else:
             install(args, root, esp, root_fs, esp_fs, level)
+    except ProvidersNeeded:
+        return PROVIDERS_NEEDED
+    except subprocess.CalledProcessError as error:
+        if error.returncode == PROVIDERS_NEEDED:
+            return PROVIDERS_NEEDED
+        print("locachy-install: " + str(error), file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print("locachy-install: " + str(error), file=sys.stderr)
         return 1

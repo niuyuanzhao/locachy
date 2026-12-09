@@ -52,7 +52,11 @@
   过期状态与简介，供用户选择并更新记录。
 
 在 `packages` 中按 `p`（或点击 `[p: choose provider]`）即可从列表直接选中并保存到
-`/etc/locachy/aur-providers.conf`，随后按 `g` 继续刚才暂停的任务。在终端里也可用
+`/etc/locachy/aur-providers.conf`，随后按 `g` 继续刚才暂停的任务。在安装过程中，
+安装器也会在写入磁盘前的预检阶段和目标构建阶段以相同的状态 `4` 暂停：在安装界面按 `s`
+（或点击 `[s: choose provider]`），或在终端执行 `locachy-install --set-provider 能力名 包名`，
+随后按 `c`（或执行 `locachy-install --resume`）继续；预检阶段保存的选择会自动带入目标系统的
+`/etc/locachy/aur-providers.conf`。在已安装系统的终端里也可用
 `sudo locachy-build --set-provider 能力名 包名` 记录、
 `sudo locachy-build --clear-provider 能力名` 清除，或用 `locachy-build --providers`
 查看已保存记录；在设置的 **软件与更新 → AUR 依赖提供者** 中同样可以查看和清除。

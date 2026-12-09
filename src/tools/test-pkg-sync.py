@@ -29,6 +29,7 @@ INSTALL_TRACKED = pkg.install_tracked
 LOCAL_RECIPES = pkg.local_recipes
 LOCAL_REBUILDS = pkg.local_rebuilds
 LOAD_INSTALLED = pkg.load_installed_db
+REAL_RUN = pkg.run
 
 
 class Sync(unittest.TestCase):
@@ -457,6 +458,24 @@ class Sync(unittest.TestCase):
         self.patch("helper_module", lambda name: upstream)
         self.assertTrue(pkg.install_missing(["plain-pkg"], {}, {"base"}))
         self.assertEqual(builds, [[pkg.BUILD_TOOL, "-i", "--local", "plain-pkg"]])
+
+    def test_cmd_sync_propagates_aur_provider_choice_exit_4(self):
+        self.leaves = ["base", "bilibili-bin"]
+        self.patch("tracked_recipes", lambda recipes: {})
+        self.patch("recipe_outputs", lambda recipes=None: {})
+        self.patch("local_recipes", lambda build=False: {})
+        self.patch("baseline_recipes", lambda: {})
+        self.patch("run", REAL_RUN)
+        self.patch("in_net", lambda cmd: cmd)
+        self.patch("BUILD_TOOL", str(self.root / "fake-build"))
+        (self.root / "fake-build").write_text("#!/bin/sh\nexit 4\n", encoding="utf-8")
+        (self.root / "fake-build").chmod(0o755)
+        def fake_subproc(cmd, **kwargs):
+            if cmd[0] == "pacman" and "-Sp" in cmd:
+                return subprocess.CompletedProcess(cmd, 1)
+            return subprocess.CompletedProcess(cmd, 4)
+        with mock.patch.object(pkg.subprocess, "run", side_effect=fake_subproc):
+            self.assertEqual(self.sync(), 4)
 
     def test_install_missing_refuses_multilib_module_when_disabled(self):
         rc = self.root / "rc.conf"

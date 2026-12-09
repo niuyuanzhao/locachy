@@ -37,6 +37,7 @@ static char *dir_path(const char *rel);
 #define RUN_DIR D("run")
 #define KEYTABLE D("keytable")
 #define KEYMAP_TABLE D("keymap.table")
+#define AUR_PROVIDERS_FILE D("aur-providers.conf")
 /* Leaving setup is counted, and the run ends there (installer.c exits). */
 static void test_leave(void);
 #define LEAVE_SETUP() test_leave()
@@ -333,6 +334,19 @@ static const char fake_install[] =
     " echo 'locachy-install: error: test refusal' >&2; exit 2; fi\n"
     "  echo 'Would partition'; exit 0\n"
     "fi\n"
+    "if [ \"$1\" = --set-provider ]; then\n"
+    "  printf '%s=%s\\n' \"$2\" \"$3\" >>\"$d/aur-providers.conf\"\n"
+    "  printf '%s %s\\n' \"$2\" \"$3\" >>\"$d/provider-calls\"\n"
+    "  echo \"locachy-install: recorded AUR provider: $2 -> $3\"; exit 0\n"
+    "fi\n"
+    "if [ -e \"$d/providers-wanted\" ] && ! grep -qx 'electron45=electron45-bin' \"$d/aur-providers.conf\" 2>/dev/null; then\n"
+    "  echo 'Installation preflight: checking package source signing keys before target writes'\n"
+    "  echo 'AUR provider to choose: electron45 electron45>=45.0 old-electron45'\n"
+    "  printf 'AUR provider option: electron45\\telectron45-bin\\t45.0.0-1\\t25\\t0\\tPrebuilt Electron 45\\n'\n"
+    "  printf 'AUR provider option: electron45\\telectron45-git\\t45.0.0.r1-1\\t2\\t1\\tElectron 45 from source\\n'\n"
+    "  echo 'Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE'\n"
+    "  echo 'Continue with: locachy-install --resume'; exit 4\n"
+    "fi\n"
     "if [ -e \"$d/keys-wanted\" ] && [ \"$1\" != --resume ]; then\n"
     "  echo '== x86-64-v2: build mounted target'\n"
     "  echo 'Source key to trust: lyrebird-proxy 40BBCBED223F5EB2A03EF657D7D7A110ABC79A6C'\n"
@@ -372,6 +386,8 @@ static void run(const char *what)
     described = 0;
     mode = M_START;
     job = 0;
+    pending_prov.count = 0;
+    if (stopped_installation) { json_object_put(stopped_installation); stopped_installation = NULL; }
     step = log_all = 0;
     log_follow = 1;
     out_pane.top = 0;
@@ -386,6 +402,8 @@ static void run(const char *what)
     }
     unlink(D("calls"));
     unlink(D("secrets"));
+    unlink(D("aur-providers.conf"));
+    unlink(D("provider-calls"));
     if (setjmp(quit) == 0) installer_main(1, (char *[]){ "installer", NULL });
     assert(keys[at] == END);
     nkeys = 0;
@@ -1155,6 +1173,37 @@ int main(int argc, char **argv)
     const char *log = slurp(D("run/install.log"));
     assert(strstr(log, "Continue with: locachy-install --resume") && strstr(log, "Installation completed."));
     unlink(D("keys-wanted"));
+
+    /* An AUR dependency provider choice pause (exit 4): installation stops
+     * with M_PROVIDERS, shows stale recorded choice + options, Ctrl+C copies
+     * locachy-install --set-provider, c refuses until chosen, s opens the
+     * picker and saves via --set-provider, then c resumes to completion. */
+    write_file(D("providers-wanted"), "", 0644);
+    to_summary("correct horse");
+    k(K_EOL); k('\n'); k('y');
+    for (int i = 0; i < 6; i++) k(WAIT);
+    k(SNAP);
+    k(KEY('c' & 0x1F, KEYS_CTRL)); k(SNAP);   /* copy --set-provider command */
+    k('c'); k(SNAP);                           /* blocked before provider is chosen */
+    k('s'); k('\n'); k(SNAP);                  /* pick electron45-bin and save */
+    k('c');                                    /* continue now that all providers are saved */
+    for (int i = 0; i < 10; i++) k(WAIT);
+    k(SNAP);
+    run("AUR providers to choose, saving, continuing");
+    assert(snapped("Waiting for you: AUR dependency providers to choose. None is guessed by itself."));
+    assert(snapped("electron45>=45.0: recorded old-electron45 is no longer valid (2 options): electron45-bin, electron45-git"));
+    assert(snapped("s: choose provider") && snapped("c: continue"));
+    char prov_cmd[640];
+    snprintf(prov_cmd, sizeof prov_cmd, "    %s --set-provider electron45 PACKAGE   ", D("locachy-install"));
+    assert(snapped(prov_cmd));
+    snprintf(prov_cmd, sizeof prov_cmd, "Copied: %s --set-provider electron45 PACKAGE", D("locachy-install"));
+    assert(snapped(prov_cmd));
+    assert(snapped("Choose the remaining AUR provider(s) first (s)."));
+    assert(snapped("electron45>=45.0 -> electron45-bin (saved)"));
+    assert(snapped("All providers chosen: c continues where the installation stopped."));
+    assert(snapped("LOCachy is installed"));
+    assert(strstr(slurp(D("provider-calls")), "electron45 electron45-bin\n"));
+    unlink(D("providers-wanted"));
 
     /* The firmware in setup mode: Secure Boot with this computer's own keys,
      * on unless turned off, Microsoft's too when asked; fwupd's HSI and the

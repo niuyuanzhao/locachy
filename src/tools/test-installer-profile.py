@@ -687,6 +687,9 @@ print(json.dumps({'snapshot': os.environ['LOCACHY_INSTALL_SNAPSHOT'],
         out, err = self.entry("--trust-key", "40BBCBED223F5EB2A03EF657D7D7A110ABC79A6C")
         self.assertEqual(out, "v1 fetched earlier --trust-key 40BBCBED223F5EB2A03EF657D7D7A110ABC79A6C")
         self.assertEqual(err, "")
+        out, err = self.entry("--set-provider", "electron45", "electron45-bin")
+        self.assertEqual(out, "v1 fetched earlier --set-provider electron45 electron45-bin")
+        self.assertEqual(err, "")
         out, err = self.entry("--yes")  # not continuing: the medium's update repository
         self.assertIn(f"Fetching the newest LOCachy source: {self.URL} (main)", err)
 

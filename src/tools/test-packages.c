@@ -681,7 +681,7 @@ static void run(const char *what, const int *keys)
     details_name[0] = '\0';
     /* As a new run of the program: what it knows of the last job, from its files. */
     nwanted = 0;
-    npending_prov = 0;
+    pending_prov.count = 0;
     job = job_watch.id = 0;
     job_watch.next = 0;
     job_kind[0] = job_log[0] = '\0';

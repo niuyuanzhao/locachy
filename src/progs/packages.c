@@ -206,19 +206,7 @@ static struct wanted_key wanted[MAX_KEYS];
 static int nwanted;
 /* The AUR dependency providers the last job stopped to choose, in its output's
  * order; chosen: a candidate recorded in AUR_PROVIDERS_FILE. */
-#define MAX_PROVIDERS 16
-#define MAX_PROV_OPTS 32
-struct prov_opt {
-    char name[64], version[64], desc[160];
-    int votes, out_of_date;
-};
-struct prov_need {
-    char cap[64], spec[128], previous[64], chosen[64];
-    struct prov_opt opts[MAX_PROV_OPTS];
-    int nopts;
-};
-static struct prov_need pending_prov[MAX_PROVIDERS];
-static int npending_prov;
+static struct aur_prov_list pending_prov;
 static struct ui_log job_output;
 
 static char said[512]; /* the notice to copy: the last one said, not what a copy says of itself */
@@ -521,7 +509,7 @@ static void submit_job(const char *label, const char *kind, char *const args[], 
     log_from = 0;
     show_log = 1;
     nwanted = 0;
-    npending_prov = 0;
+    pending_prov.count = 0;
     snprintf(job_label, sizeof job_label, "%s", label);
     jobs_log_path(id, job_log, sizeof job_log);
     ui_log_reset(&job_output);
@@ -632,61 +620,6 @@ static int wanted_keys_refresh(void)
     return changed;
 }
 
-static void on_provider_kv(const char *key, const char *value, void *arg)
-{
-    (void)arg;
-    if (!key[0] || !value[0]) return;
-    for (int i = 0; i < npending_prov; i++) {
-        if (strcmp(pending_prov[i].cap, key) != 0) continue;
-        for (int k = 0; k < pending_prov[i].nopts; k++) {
-            if (strcmp(pending_prov[i].opts[k].name, value) == 0) {
-                base_copy_z(pending_prov[i].chosen, sizeof pending_prov[i].chosen, value);
-                break;
-            }
-        }
-    }
-}
-
-/* Re-read AUR_PROVIDERS_FILE and mark each pending provider resolved only when
- * the recorded package matches one of its valid candidate options. */
-static int pending_providers_refresh(void)
-{
-    char prev[MAX_PROVIDERS][64];
-    for (int i = 0; i < npending_prov; i++) {
-        base_copy_z(prev[i], sizeof prev[i], pending_prov[i].chosen);
-        pending_prov[i].chosen[0] = '\0';
-    }
-    if (npending_prov > 0) conf_kv_read(AUR_PROVIDERS_FILE, on_provider_kv, NULL);
-    int changed = 0;
-    for (int i = 0; i < npending_prov; i++) changed |= strcmp(prev[i], pending_prov[i].chosen) != 0;
-    return changed;
-}
-
-static int pending_providers_unresolved(void)
-{
-    int n = 0;
-    for (int i = 0; i < npending_prov; i++) n += !pending_prov[i].chosen[0];
-    return n;
-}
-
-static struct prov_need *find_or_add_prov(const char *cap, const char *spec, const char *previous)
-{
-    if (!cap || !cap[0] || !valid_packages(cap, 1)) return NULL;
-    for (int i = 0; i < npending_prov; i++) {
-        if (strcmp(pending_prov[i].cap, cap) != 0) continue;
-        if (spec && spec[0]) base_copy_z(pending_prov[i].spec, sizeof pending_prov[i].spec, spec);
-        if (previous && previous[0]) base_copy_z(pending_prov[i].previous, sizeof pending_prov[i].previous, previous);
-        return &pending_prov[i];
-    }
-    if (npending_prov >= MAX_PROVIDERS) return NULL;
-    struct prov_need *p = &pending_prov[npending_prov++];
-    memset(p, 0, sizeof *p);
-    base_copy_z(p->cap, sizeof p->cap, cap);
-    base_copy_z(p->spec, sizeof p->spec, spec && spec[0] ? spec : cap);
-    if (previous && previous[0]) base_copy_z(p->previous, sizeof p->previous, previous);
-    return p;
-}
-
 /* The AUR dependency providers the last job stopped to choose: structured
  * "AUR provider to choose:" and "AUR provider option:" lines in its log. */
 static int parse_providers(void)
@@ -694,44 +627,14 @@ static int parse_providers(void)
     char *line = NULL;
     size_t cap = 0;
     FILE *f = job_log[0] ? fopen(job_log, "re") : NULL;
-    npending_prov = 0;
+    pending_prov.count = 0;
     while (f && getline(&line, &cap, f) > 0) {
         line[strcspn(line, "\r\n")] = '\0';
-        if (strncmp(line, "AUR provider to choose: ", 24) == 0) {
-            char need_cap[64], spec[128], prev[64], more;
-            int got = sscanf(line + 24, "%63s %127s %63s %c", need_cap, spec, prev, &more);
-            if (got == 2 || got == 3)
-                find_or_add_prov(need_cap, spec, got == 3 && valid_packages(prev, 1) ? prev : NULL);
-        } else if (strncmp(line, "AUR provider option: ", 21) == 0) {
-            char *fields[6];
-            int nf = base_split_tsv(line + 21, fields, 6);
-            if (nf < 5 || !fields[1][0] || !valid_packages(fields[1], 1)) continue;
-            struct prov_need *p = find_or_add_prov(fields[0], NULL, NULL);
-            if (!p || p->nopts >= MAX_PROV_OPTS) continue;
-            int dup = 0;
-            for (int k = 0; k < p->nopts && !dup; k++) dup = strcmp(p->opts[k].name, fields[1]) == 0;
-            if (dup) continue;
-            struct prov_opt *o = &p->opts[p->nopts++];
-            memset(o, 0, sizeof *o);
-            base_copy_z(o->name, sizeof o->name, fields[1]);
-            base_copy_z(o->version, sizeof o->version, fields[2]);
-            o->votes = atoi(fields[3]);
-            o->out_of_date = atoi(fields[4]) != 0;
-            if (nf >= 6) base_copy_z(o->desc, sizeof o->desc, fields[5]);
-        }
+        aur_prov_feed(&pending_prov, line);
     }
     free(line);
     if (f) fclose(f);
-    int kept = 0;
-    for (int i = 0; i < npending_prov; i++) {
-        if (pending_prov[i].nopts > 0) {
-            if (kept != i) pending_prov[kept] = pending_prov[i];
-            kept++;
-        }
-    }
-    npending_prov = kept;
-    if (npending_prov > 0) pending_providers_refresh();
-    return npending_prov;
+    return aur_prov_finalize(&pending_prov, AUR_PROVIDERS_FILE);
 }
 
 static int by_text(const void *a, const void *b)
@@ -784,7 +687,7 @@ static void key_source(const char *name, char *out, size_t size)
 static int check_job(int force, int startup)
 {
     int changed = !startup && !job && nwanted ? wanted_keys_refresh() : 0;
-    if (!startup && !job && npending_prov) changed |= pending_providers_refresh();
+    if (!startup && !job && pending_prov.count) changed |= aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
     struct jobs_watch_event ev;
     job_watch.id = job;
     if (force || startup) job_watch.next = 0;
@@ -850,7 +753,7 @@ static int check_job(int force, int startup)
             job = r->id;
             job_result = -1;
             nwanted = 0;
-            npending_prov = 0;
+            pending_prov.count = 0;
             snprintf(job_state, sizeof job_state, "%s", r->state);
             say_notice(0, _("%s: %s; it goes on if you leave."), job_label, jobs_state_label(r->state));
             return 1;
@@ -890,7 +793,7 @@ static int check_job(int force, int startup)
         say_notice(1, _("%s: stopped to choose AUR dependency providers (below); p chooses, then g continues."),
                    job_label);
     } else if (!ok && parse_keys()) {
-        npending_prov = 0;
+        pending_prov.count = 0;
         wanted_keys_refresh();
         say_notice(1, _("%s: stopped for source signing keys to trust (below); none is trusted by itself."), job_label);
     } else if (job_result == 2) {
@@ -1364,7 +1267,7 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
     screen_fill(0, lower_top, cols, lower_h, PANE);
     log_visible_rows = 0;
     if (job || show_log) {
-        int stopped = !job && (nwanted || npending_prov);
+        int stopped = !job && (nwanted || pending_prov.count);
         if (!job && nwanted) {
             char origin[600], command[COMMAND_MAX];
             trust_command(command, sizeof command);
@@ -1390,22 +1293,20 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
                 r = draw_command(r, bottom, command);
                 pane_put(&r, bottom, 2, _(keys_says[KEYS_THEN]), DIM);
             }
-        } else if (!job && npending_prov) {
+        } else if (!job && pending_prov.count) {
             snprintf(line, sizeof line,
                      _("Multiple AUR packages can satisfy a dependency. Choose one for each below (saved to %s):"),
                      AUR_PROVIDERS_FILE);
             pane_put(&r, bottom, 2, line, WARN);
             int prov_bottom = bottom - 1 > r ? bottom - 1 : bottom;
-            for (int i = 0; i < npending_prov; i++) {
-                const struct prov_need *p = &pending_prov[i];
+            for (int i = 0; i < pending_prov.count; i++) {
+                const struct aur_prov_need *p = &pending_prov.items[i];
                 if (p->chosen[0]) {
                     snprintf(line, sizeof line, _("%s -> %s (saved)"), p->spec, p->chosen);
                     pane_put(&r, prov_bottom, 4, line, DIM);
                 } else {
-                    char opts_str[320] = "";
-                    size_t olen = 0;
-                    for (int k = 0; k < p->nopts && olen < sizeof opts_str - 4; k++)
-                        olen += (size_t)snprintf(opts_str + olen, sizeof opts_str - olen, "%s%s", k ? ", " : "", p->opts[k].name);
+                    char opts_str[320];
+                    aur_prov_names(p, opts_str, sizeof opts_str);
                     if (p->previous[0]) {
                         snprintf(line, sizeof line, _("%s: recorded %s is no longer valid (%d options): %s"),
                                  p->spec, p->previous, p->nopts, opts_str);
@@ -1415,7 +1316,7 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
                     pane_put(&r, prov_bottom, 4, line, FG);
                 }
             }
-            if (pending_providers_unresolved() == 0) {
+            if (aur_prov_unresolved(&pending_prov) == 0) {
                 /* TRANSLATORS: g is the g key; keep it. */
                 pane_put(&r, bottom, 2, _("All providers chosen: g continues."), ACCENT_TEXT);
             } else {
@@ -1535,8 +1436,8 @@ static void draw(void)
     if (rows_n >= 2) {
         screen_fill(0, rows_n - 2, cols, 2, BG);
         int x = 1;
-        if (!job && npending_prov) x = ui_button(x, rows_n - 2, _("p: choose provider"), HIT_KEY + 'p');
-        if (!job && (nwanted || npending_prov)) x = ui_button(x, rows_n - 2, _("g: continue"), HIT_KEY + 'g');
+        if (!job && pending_prov.count) x = ui_button(x, rows_n - 2, _("p: choose provider"), HIT_KEY + 'p');
+        if (!job && (nwanted || pending_prov.count)) x = ui_button(x, rows_n - 2, _("g: continue"), HIT_KEY + 'g');
         const struct ui_command_set *set = &page_commands[page];
         for (size_t i = 0; i < set->count; i++)
             if (set->commands[i].name)
@@ -2561,17 +2462,16 @@ static int pkg_dispatch_key(int key, int mods)
         pane_all = 1;
         show_notice(0, _("The whole pane is selected: Ctrl+C copies it."));
         dirty = 1;
-    } else if (key == 'p' && !job && npending_prov) {
-        int unresolved = pending_providers_unresolved();
+    } else if (key == 'p' && !job && pending_prov.count) {
+        int unresolved = aur_prov_unresolved(&pending_prov);
         int cancelled = 0, failed = 0;
-        for (int i = 0; i < npending_prov; i++) {
-            struct prov_need *p = &pending_prov[i];
+        for (int i = 0; i < pending_prov.count; i++) {
+            struct aur_prov_need *p = &pending_prov.items[i];
             if (unresolved > 0 && p->chosen[0]) continue;
-            static char items[MAX_PROV_OPTS][320];
+            static char items[AUR_PROV_OPTS_MAX][320];
             for (int k = 0; k < p->nopts; k++) {
-                const struct prov_opt *o = &p->opts[k];
-                snprintf(items[k], sizeof items[k], "%-28.28s %-18.18s %5d %s %.120s",
-                         o->name, o->version, o->votes, o->out_of_date ? _("[out-of-date]") : "", o->desc);
+                const struct aur_prov_opt *o = &p->opts[k];
+                aur_prov_format_opt(o, o->out_of_date ? _("[out-of-date]") : "", items[k], sizeof items[k]);
             }
             char prompt_title[320];
             if (p->previous[0]) {
@@ -2595,16 +2495,16 @@ static int pkg_dispatch_key(int key, int mods)
             }
             base_copy_z(p->chosen, sizeof p->chosen, p->opts[at].name);
         }
-        pending_providers_refresh();
-        if (!cancelled && !failed && pending_providers_unresolved() == 0) {
+        aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
+        if (!cancelled && !failed && aur_prov_unresolved(&pending_prov) == 0) {
             /* TRANSLATORS: g is the g key; keep it. */
             say_notice(0, _("Saved to %s; g continues."), AUR_PROVIDERS_FILE);
         }
         dirty = 1;
-    } else if (key == 'g' && !job && (nwanted || npending_prov)) {
-        if (npending_prov) {
-            pending_providers_refresh();
-            if (pending_providers_unresolved() > 0) {
+    } else if (key == 'g' && !job && (nwanted || pending_prov.count)) {
+        if (pending_prov.count) {
+            aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
+            if (aur_prov_unresolved(&pending_prov) > 0) {
                 /* TRANSLATORS: p is the p key; keep it. */
                 say_notice(1, "%s", _("Choose the remaining AUR provider(s) first (p)."));
                 return UI_APP_REDRAW;

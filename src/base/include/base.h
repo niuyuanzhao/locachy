@@ -72,6 +72,30 @@ int conf_set(const char *path, const char *name, const char *value);
 #endif
 int conf_kv_read(const char *path, void (*fn)(const char *key, const char *value, void *arg), void *arg);
 int conf_kv_set(const char *path, const char *key, const char *value);
+/* AUR dependency provider choices reported by locachy-build / locachy-pkg /
+ * locachy-install on exit 4 ("AUR provider to choose:" / "AUR provider option:").
+ * Shared by packages and installer (rc.c). */
+#define AUR_PROV_MAX 16
+#define AUR_PROV_OPTS_MAX 32
+struct aur_prov_opt {
+    char name[64], version[64], desc[160];
+    int votes, out_of_date;
+};
+struct aur_prov_need {
+    char cap[64], spec[128], previous[64], chosen[64];
+    struct aur_prov_opt opts[AUR_PROV_OPTS_MAX];
+    int nopts;
+};
+struct aur_prov_list {
+    struct aur_prov_need items[AUR_PROV_MAX];
+    int count;
+};
+int aur_prov_feed(struct aur_prov_list *list, const char *line);
+int aur_prov_finalize(struct aur_prov_list *list, const char *path);
+int aur_prov_refresh(struct aur_prov_list *list, const char *path);
+int aur_prov_unresolved(const struct aur_prov_list *list);
+void aur_prov_format_opt(const struct aur_prov_opt *opt, const char *ood_tag, char *out, size_t size);
+void aur_prov_names(const struct aur_prov_need *need, char *out, size_t size);
 /* A container or app name (rc.c): [A-Za-z0-9._-], 1..63 bytes, a letter or
  * digit first, no "..". window-NAME (a native window) only with
  * allow_window_prefix. 1 or 0. */

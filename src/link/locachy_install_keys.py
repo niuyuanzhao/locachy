@@ -17,10 +17,12 @@ import tempfile
 sys.dont_write_bytecode = True
 sys.path[:0] = [d for d in (os.path.dirname(os.path.realpath(__file__)), "/usr/local/lib/locachy") if d not in sys.path]
 
+import locachy_aur  # noqa: E402
+import locachy_config  # noqa: E402
 import locachy_network  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
-from locachy_transaction import FINGERPRINT, KEYS_REFUSED, print_source_key_report, source_key_report
+from locachy_transaction import FINGERPRINT, KEYS_REFUSED, PROVIDERS_NEEDED, print_source_key_report, source_key_report
 PACKAGE = lsys.PACKAGE_NAME_RE
 BUILDER = "locachy-builder"
 HOME = Path("/var/lib/locachy/builder/home")
@@ -124,13 +126,19 @@ def identity():
     return account
 
 
+def target_has_builder(target):
+    target = Path(target) if target else Path("/")
+    if target == Path("/"):
+        return False
+    passwd = target / "etc/passwd"
+    return passwd.is_file() and (target / HOME.relative_to("/")).is_dir() and any(
+        line.startswith(BUILDER + ":") for line in passwd.read_text(encoding="utf-8").splitlines())
+
+
 def key_root(target):
     target = Path(target) if target else Path("/")
-    if target != Path("/"):
-        passwd = target / "etc/passwd"
-        if passwd.is_file() and (target / HOME.relative_to("/")).is_dir() and any(
-                line.startswith(BUILDER + ":") for line in passwd.read_text(encoding="utf-8").splitlines()):
-            return target
+    if target_has_builder(target):
+        return target
     identity()
     return Path("/")
 
@@ -192,7 +200,8 @@ def query_view(source, directory, level, cpu, sections):
 def recipe_view(source, directory):
     source, view = Path(source), directory / "source"
     (view / "link").mkdir(parents=True)
-    for name in ("locachy_aur.py", "locachy_config.py", "locachy_network.py", "locachy_sys.py", "locachy_upstream.py"):
+    for name in ("locachy_aur.py", "locachy_config.py", "locachy_network.py",
+                 "locachy_stack.py", "locachy_sys.py", "locachy_upstream.py"):
         shutil.copyfile(source / "link" / name, view / "link" / name)
     shutil.copytree(source / "pkgbuilds", view / "pkgbuilds", symlinks=True)
     _chmod_tree(view)
@@ -216,12 +225,35 @@ def check(source, runtime, packages, level, cpu, repos, target=None):
     if result.returncode == 0:
         print("Installation source-key preflight passed.", flush=True)
         return 0
+    if result.returncode == PROVIDERS_NEEDED:
+        lines = [line for line in (result.stdout or "").splitlines()
+                 if line.startswith(("AUR provider to choose: ", "AUR provider option: "))]
+        if not lines:
+            raise RuntimeError("AUR dependency providers could not be checked: " + (result.stderr or result.stdout)[-2000:])
+        for line in lines:
+            print(line, flush=True)
+        print("Multiple AUR packages can satisfy a dependency; choose which package to use before target writes.", flush=True)
+        print("Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE", flush=True)
+        return PROVIDERS_NEEDED
     keys = source_key_report(result, PACKAGE)
     if not keys:
         raise RuntimeError("source signing keys could not be checked: " + (result.stderr or result.stdout)[-2000:])
     print("Check each fingerprint with its upstream project. No key was added automatically.")
     print_source_key_report(keys, "locachy-install")
     return KEYS_REFUSED
+
+
+def providers_file(target=None):
+    root = Path(target) if target_has_builder(target) else Path("/")
+    return root / Path(locachy_config.AUR_PROVIDERS).relative_to("/")
+
+
+def set_provider(source, capability, package, target=None):
+    aur = lsys.load_helper("locachy_aur.py", extra_dirs=(Path(source) / "link",))
+    dest = providers_file(target)
+    aur.set_provider(capability, package, path=str(dest))
+    print(f"locachy-install: recorded AUR provider: {capability} -> {package}", flush=True)
+    return 0
 
 
 def trust(source, runtime, fingerprints, target=None):
@@ -236,23 +268,30 @@ def trust(source, runtime, fingerprints, target=None):
 
 
 def preserve(target):
-    """Transfer already approved public keys after target bootstrap, before builds."""
+    """Transfer approved public keys and AUR provider choices after target bootstrap, before builds."""
+    target = Path(target)
     original = HOME / ".gnupg"
-    if not original.is_dir():
-        return
-    account = identity()
-    live = ["setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}", "--clear-groups",
-            "--reset-env", "env", f"HOME={HOME}", f"GNUPGHOME={original}"]
-    installed = ["chroot", str(target), "setpriv", f"--reuid={BUILDER}", f"--regid={BUILDER}",
-                 "--init-groups", "--reset-env", "env", f"HOME={HOME}", f"GNUPGHOME={HOME / '.gnupg'}"]
-    try:
-        public = subprocess.run(live + ["gpg", "--batch", "--export"], check=True, capture_output=True).stdout
-        if public:
-            subprocess.run(installed + ["install", "-d", "-m", "0700", str(HOME / ".gnupg")], check=True)
-            subprocess.run(installed + ["gpg", "--batch", "--import"], input=public, check=True)
-    finally:
-        for command in (live, installed):
-            subprocess.run(command + ["gpgconf", "--kill", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if original.is_dir():
+        account = identity()
+        live = ["setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}", "--clear-groups",
+                "--reset-env", "env", f"HOME={HOME}", f"GNUPGHOME={original}"]
+        installed = ["chroot", str(target), "setpriv", f"--reuid={BUILDER}", f"--regid={BUILDER}",
+                     "--init-groups", "--reset-env", "env", f"HOME={HOME}", f"GNUPGHOME={HOME / '.gnupg'}"]
+        try:
+            public = subprocess.run(live + ["gpg", "--batch", "--export"], check=True, capture_output=True).stdout
+            if public:
+                subprocess.run(installed + ["install", "-d", "-m", "0700", str(HOME / ".gnupg")], check=True)
+                subprocess.run(installed + ["gpg", "--batch", "--import"], input=public, check=True)
+        finally:
+            for command in (live, installed):
+                subprocess.run(command + ["gpgconf", "--kill", "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    live_providers = locachy_aur.read_providers()
+    if live_providers:
+        dest = target / Path(locachy_config.AUR_PROVIDERS).relative_to("/")
+        existing = locachy_aur.read_providers(dest)
+        missing = {cap: pkg for cap, pkg in live_providers.items() if cap not in existing}
+        if missing:
+            locachy_config.set_kv_file(dest, missing)
 
 
 USAGE = ("usage: locachy_install_keys.py preserve TARGET\n"

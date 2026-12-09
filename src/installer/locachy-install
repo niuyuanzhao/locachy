@@ -33,7 +33,7 @@ for a in "$@"; do
     --apps-repo=*) apps_repo=${a#*=} ;;
     --apps-branch=*) apps_branch=${a#*=} ;;
     --describe-json | --check | --preflight | --help | -h) again=0 ;;
-    --trust-key | --resume-info | --resume-status) again=0 continued=1 ;;
+    --trust-key | --set-provider | --resume-info | --resume-status) again=0 continued=1 ;;
     --resume | --refresh-live | --ui) continued=1 ;;
     esac
     prev=$a

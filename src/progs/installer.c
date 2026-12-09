@@ -79,6 +79,9 @@
 #ifndef RESCUE_CMD
 #define RESCUE_CMD "/usr/local/bin/rescue"
 #endif
+#ifndef AUR_PROVIDERS_FILE
+#define AUR_PROVIDERS_FILE AUR_PROVIDERS
+#endif
 
 #define MAX_DISKS 16
 #define MAX_PARTS 32
@@ -1615,6 +1618,7 @@ static int run_source_not_newest;
 static struct { char name[64], key[72]; } wanted[MAX_WANTED];
 static int nwanted, resumable, resumed_run;
 static char trust_command[1024];
+static struct aur_prov_list pending_prov;
 static off_t log_read;
 static char progress_buf[512];
 static int progress_line(const char *s, size_t len, void *arg);
@@ -1637,9 +1641,15 @@ static int progress_line(const char *s, size_t len, void *arg)
             goto check_err;
         }
     }
-    if (!strncmp(s, "Installation completed.", 23)) completed = 1;
+    if (!strncmp(s, "Continuing the installation ", 28) || !strncmp(s, "Continuing installation preflight;", 34)) {
+        nwanted = 0;
+        trust_command[0] = '\0';
+        pending_prov.count = 0;
+        error_line[0] = '\0';
+    } else if (!strncmp(s, "Installation completed.", 23)) completed = 1;
     else if (!strncmp(s, "Source: ", 8)) { base_copy_z(run_source, sizeof run_source, s + 8); run_source_not_newest = 0; }
     else if (!strncmp(s, "Source (not the newest): ", 25)) { base_copy_z(run_source, sizeof run_source, s + 25); run_source_not_newest = 1; }
+    else if (aur_prov_feed(&pending_prov, s)) {}
     else if (!strncmp(s, "Source key to trust: ", 21) && nwanted < MAX_WANTED) {
         char name[64], key[72];
         size_t klen;
@@ -1679,9 +1689,37 @@ static void read_progress(void)
     close(fd);
 }
 
-/* Explicit wizard states: WaitingForTrust, ResumableFailure and NonresumableFailure
- * are separate modes rather than conflated flags over one M_FAILED state. */
-enum { M_START, M_STEPS, M_RUN, M_DONE, M_TRUST, M_RESUMABLE, M_FAILED };
+static const char *installer_providers_path(char *out, size_t size)
+{
+    if (stopped_installation) {
+        const char *phase = jobj_str(stopped_installation, "phase", "");
+        const char *root = jobj_str(stopped_installation, "root", "");
+        if (strcmp(phase, "preflight") != 0 && root[0] == '/' && strcmp(root, "/") != 0) {
+            snprintf(out, size, "%s/etc/locachy/aur-providers.conf", root);
+            return out;
+        }
+    }
+    return AUR_PROVIDERS_FILE;
+}
+
+static void refresh_providers(void)
+{
+    char path[512];
+    aur_prov_refresh(&pending_prov, installer_providers_path(path, sizeof path));
+}
+
+static void installer_provider_command(char *out, size_t size)
+{
+    const char *cap = "CAPABILITY";
+    for (int i = 0; i < pending_prov.count; i++) {
+        if (!pending_prov.items[i].chosen[0]) { cap = pending_prov.items[i].cap; break; }
+    }
+    snprintf(out, size, "%s --set-provider %s PACKAGE", INSTALL_CMD, cap);
+}
+
+/* Explicit wizard states: WaitingForTrust, WaitingForProviders, ResumableFailure
+ * and NonresumableFailure are separate modes rather than conflated flags. */
+enum { M_START, M_STEPS, M_RUN, M_DONE, M_TRUST, M_PROVIDERS, M_RESUMABLE, M_FAILED };
 /* What each mode is: one showing the run and its output, one where the run
  * stopped unfinished, one where c continues it. */
 enum { MODE_OUTCOME = 1, MODE_STOPPED = 2, MODE_RESUMABLE = 4 };
@@ -1689,6 +1727,7 @@ static const unsigned char mode_is[] = {
     [M_RUN] = MODE_OUTCOME,
     [M_DONE] = MODE_OUTCOME,
     [M_TRUST] = MODE_OUTCOME | MODE_STOPPED | MODE_RESUMABLE,
+    [M_PROVIDERS] = MODE_OUTCOME | MODE_STOPPED | MODE_RESUMABLE,
     [M_RESUMABLE] = MODE_OUTCOME | MODE_STOPPED | MODE_RESUMABLE,
     [M_FAILED] = MODE_OUTCOME | MODE_STOPPED,
 };
@@ -1737,6 +1776,7 @@ static void start_install(char *const argv[], int resumed)
     progress.len = progress.overflow = progress.after_cr = 0;
     ui_log_reset(&install_log);
     nwanted = resumable = 0;
+    pending_prov.count = 0;
     resumed_run = resumed;
     log_read = previous;
     log_follow = 1;
@@ -1762,9 +1802,11 @@ static int check_install(void)
         say("installer: installation completed");
     } else {
         say("installer: installation failed (%d)", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        /* A backend can reject a continued run before printing "Continue with":
-         * ask for its public, secret-free resume status so c stays available. */
-        if (!resumable) {
+        /* A backend can reject a continued run before printing "Continue with",
+         * or pause for AUR providers in preflight or target: fetch the public,
+         * secret-free resume status so c stays available and providers read from
+         * the right root. */
+        if (!resumable || pending_prov.count > 0) {
             char out[8192];
             char *const argv[] = { INSTALL_CMD, "--resume-status", NULL };
             if (capture(argv, out, sizeof out, 0) == 0) {
@@ -1780,7 +1822,9 @@ static int check_install(void)
                 }
             }
         }
-        mode = nwanted ? M_TRUST : resumable ? M_RESUMABLE : M_FAILED;
+        char prov_path[512];
+        aur_prov_finalize(&pending_prov, installer_providers_path(prov_path, sizeof prov_path));
+        mode = pending_prov.count ? M_PROVIDERS : nwanted ? M_TRUST : resumable ? M_RESUMABLE : M_FAILED;
     }
     return ok ? 0 : 1;
 }
@@ -1831,6 +1875,7 @@ static void help_screen(void *arg)
         ROW("r", N_("Reboot (asks first)"));
         ROW("p", N_("Power off (asks first)"));
     }
+    if (mode == M_PROVIDERS) ROW("s", N_("Choose and save AUR dependency provider(s)"));
     if (mode_is[mode] & MODE_RESUMABLE) ROW("c", N_("Continue where the installation stopped"));
     else if (mode == M_FAILED) ROW("b", N_("Back to the summary after a failure"));
 #undef ROW
@@ -1939,6 +1984,37 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
         textsel_put(2, ++r, _("Check each with its upstream project; then trust them in the terminal (t):"), FG, BG);
         textsel_put(4, ++r, trust_command, ACCENT_TEXT, BG);
         textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
+    } else if (mode == M_PROVIDERS) {
+        int unresolved = aur_prov_unresolved(&pending_prov);
+        textsel_put(2, r, _("Waiting for you: AUR dependency providers to choose. None is guessed by itself."), WARN, BG);
+        for (int i = 0; i < pending_prov.count && r + 3 < area.row + area.rows; i++) {
+            const struct aur_prov_need *p = &pending_prov.items[i];
+            if (p->chosen[0]) {
+                snprintf(line, sizeof line, _("%s -> %s (saved)"), p->spec, p->chosen);
+                textsel_put(4, ++r, line, DIM, BG);
+            } else {
+                char opts_str[320];
+                aur_prov_names(p, opts_str, sizeof opts_str);
+                if (p->previous[0]) {
+                    snprintf(line, sizeof line, _("%s: recorded %s is no longer valid (%d options): %s"),
+                             p->spec, p->previous, p->nopts, opts_str);
+                } else {
+                    snprintf(line, sizeof line, _("%s (%d options): %s"), p->spec, p->nopts, opts_str);
+                }
+                textsel_put(4, ++r, line, FG, BG);
+            }
+        }
+        if (unresolved == 0) {
+            /* TRANSLATORS: c is the c key; keep it. */
+            textsel_put(2, ++r, _("All providers chosen: c continues where the installation stopped."), ACCENT_TEXT, BG);
+        } else {
+            char cmd[512];
+            installer_provider_command(cmd, sizeof cmd);
+            /* TRANSLATORS: s and t are key names; keep them. */
+            textsel_put(2, ++r, _("Press s to choose from the list, or record each choice in the terminal (t):"), FG, BG);
+            textsel_put(4, ++r, cmd, ACCENT_TEXT, BG);
+            textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
+        }
     } else {
         textsel_put(2, r, _("The installation failed. Nothing more is written; the output below says why."), ERROR, BG);
         if (error_line[0]) textsel_put(4, ++r, error_line, ERROR, BG);
@@ -1974,10 +2050,10 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
 
 enum {
     IBTN_CHOOSE = 1, IBTN_HELP, IBTN_QUIT, IBTN_STEPS, IBTN_PREV, IBTN_NEXT, IBTN_START,
-    IBTN_TERM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_BACK_SUM, IBTN_CONTINUE,
+    IBTN_TERM, IBTN_COPY, IBTN_REBOOT, IBTN_POWEROFF, IBTN_BACK_SUM, IBTN_CONTINUE, IBTN_PROVIDERS,
 };
 struct ibtn_spec { int id; const char *label; };
-static struct ui_app_button footer_btns[8];
+static struct ui_app_button footer_btns[10];
 
 static void draw(void)
 {
@@ -1988,6 +2064,10 @@ static void draw(void)
         b_run[] = { { IBTN_TERM, N_("t: terminal") }, { IBTN_COPY, N_("Ctrl+C: copy") }, { IBTN_HELP, N_("F1: help") }, { 0, NULL } },
         b_done[] = { { IBTN_REBOOT, N_("r: reboot") }, { IBTN_POWEROFF, N_("p: power off") }, { IBTN_TERM, N_("t: terminal") },
                      { IBTN_COPY, N_("Ctrl+C: copy") }, { IBTN_HELP, N_("F1: help") }, { IBTN_QUIT, N_("Ctrl+Q: quit") }, { 0, NULL } },
+        b_prov[] = { { IBTN_PROVIDERS, N_("s: choose provider") }, { IBTN_CONTINUE, N_("c: continue") },
+                     { IBTN_TERM, N_("t: terminal") }, { IBTN_COPY, N_("Ctrl+C: copy") },
+                     { IBTN_REBOOT, N_("r: reboot") }, { IBTN_POWEROFF, N_("p: power off") },
+                     { IBTN_HELP, N_("F1: help") }, { IBTN_QUIT, N_("Ctrl+Q: quit") }, { 0, NULL } },
         b_stop[] = { { IBTN_TERM, N_("t: terminal") }, { IBTN_CONTINUE, N_("c: continue") }, { IBTN_COPY, N_("Ctrl+C: copy") },
                      { IBTN_REBOOT, N_("r: reboot") }, { IBTN_POWEROFF, N_("p: power off") }, { IBTN_HELP, N_("F1: help") },
                      { IBTN_QUIT, N_("Ctrl+Q: quit") }, { 0, NULL } },
@@ -1996,7 +2076,8 @@ static void draw(void)
                      { IBTN_QUIT, N_("Ctrl+Q: quit") }, { 0, NULL } };
     const struct ibtn_spec *src =
         mode == M_START ? b_start : mode == M_STEPS ? b_steps : mode == M_RUN ? b_run :
-        mode == M_DONE ? b_done : (mode_is[mode] & MODE_RESUMABLE) ? b_stop : b_fail;
+        mode == M_DONE ? b_done : mode == M_PROVIDERS ? b_prov :
+        (mode_is[mode] & MODE_RESUMABLE) ? b_stop : b_fail;
     int cols = screen_cols(), rows = screen_rows(), nb = 0;
     for (; src[nb].label; nb++) footer_btns[nb] = (struct ui_app_button){ src[nb].id, _(src[nb].label), 0 };
     app.bar_title = _("installer");
@@ -2664,6 +2745,52 @@ static void act(int id, int key)
     }
 }
 
+static void choose_providers(void)
+{
+    int unresolved = aur_prov_unresolved(&pending_prov), cancelled = 0, failed = 0;
+    for (int i = 0; i < pending_prov.count; i++) {
+        struct aur_prov_need *p = &pending_prov.items[i];
+        if (unresolved > 0 && p->chosen[0]) continue;
+        static char items[AUR_PROV_OPTS_MAX][320];
+        const char *ptrs[AUR_PROV_OPTS_MAX];
+        int cur = 0;
+        for (int k = 0; k < p->nopts; k++) {
+            const struct aur_prov_opt *o = &p->opts[k];
+            aur_prov_format_opt(o, o->out_of_date ? _("[out-of-date]") : "", items[k], sizeof items[k]);
+            ptrs[k] = items[k];
+            if (p->chosen[0] && !strcmp(o->name, p->chosen)) cur = k;
+        }
+        char title[320];
+        if (p->previous[0]) {
+            snprintf(title, sizeof title,
+                     _("Choose AUR package for %s (was %s; saved for future builds)"), p->spec, p->previous);
+        } else {
+            snprintf(title, sizeof title,
+                     _("Choose AUR package for %s (saved for future builds)"), p->spec);
+        }
+        int at = pick(title, ptrs, p->nopts, cur);
+        if (at < 0) {
+            tell(0, "%s", _("Provider choice cancelled."));
+            cancelled = 1;
+            break;
+        }
+        char out[512];
+        char *const argv[] = { INSTALL_CMD, "--set-provider", p->cap, p->opts[at].name, NULL };
+        if (capture(argv, out, sizeof out, 1) != 0) {
+            out[strcspn(out, "\r\n")] = '\0';
+            tell(1, "%s", out[0] ? out : _("Cannot save AUR provider choice."));
+            failed = 1;
+            break;
+        }
+        base_copy_z(p->chosen, sizeof p->chosen, p->opts[at].name);
+    }
+    refresh_providers();
+    if (!cancelled && !failed && aur_prov_unresolved(&pending_prov) == 0) {
+        /* TRANSLATORS: c is the c key; keep it. */
+        tell(0, "%s", _("AUR providers saved; c continues."));
+    }
+}
+
 static void handle_outcome_key(int key, int mods)
 {
     int act_id = key_list_action(key, mods);
@@ -2708,7 +2835,11 @@ static void handle_outcome_key(int key, int mods)
         } else {
             char *text = textsel_get();
             if (text && text[0]) copy_text(0, text);
-            else if (nwanted && trust_command[0]) copy_text(0, trust_command);
+            else if (mode == M_PROVIDERS && aur_prov_unresolved(&pending_prov) > 0) {
+                char cmd[512];
+                installer_provider_command(cmd, sizeof cmd);
+                copy_text(0, cmd);
+            } else if (nwanted && trust_command[0]) copy_text(0, trust_command);
             else if (error_line[0]) copy_text(0, error_line);
             else tell(0, "%s", _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
             free(text);
@@ -2718,6 +2849,7 @@ static void handle_outcome_key(int key, int mods)
     if (key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META))) return;
     if (key == 't') {
         run_on_screen((char *const[]){ TERM_CMD, NULL });
+        if (mode == M_PROVIDERS) refresh_providers();
     } else if (key == K_PGUP || key == K_PGDN) {
         int delta = key == K_PGUP ? -10 : 10;
         int max_top = log_total_lines > out_pane.area.rows ? log_total_lines - out_pane.area.rows : 0;
@@ -2725,6 +2857,9 @@ static void handle_outcome_key(int key, int mods)
         if (out_pane.top < 0) out_pane.top = 0;
         if (out_pane.top > max_top) out_pane.top = max_top;
         log_follow = out_pane.top >= max_top;
+    } else if (mode == M_PROVIDERS && key == 's') {
+        textsel_clear();
+        choose_providers();
     } else if (mode != M_RUN && key == 'r' && ask_explicit(NULL, NULL, NULL, _("Reboot now?"))) {
         power("reboot");
     } else if (mode != M_RUN && key == 'p' && ask_explicit(NULL, NULL, NULL, _("Power off now?"))) {
@@ -2734,6 +2869,14 @@ static void handle_outcome_key(int key, int mods)
         go_step(S_SUMMARY);
         reread();
     } else if ((mode_is[mode] & MODE_RESUMABLE) && key == 'c') {
+        if (mode == M_PROVIDERS) {
+            refresh_providers();
+            if (aur_prov_unresolved(&pending_prov) > 0) {
+                /* TRANSLATORS: s is the s key; keep it. */
+                tell(1, "%s", _("Choose the remaining AUR provider(s) first (s)."));
+                return;
+            }
+        }
         textsel_clear();
         if (refresh_installer("continue") == 0) continue_install_current();
     }
@@ -2779,6 +2922,7 @@ static int app_on_event(struct ui_app *a, enum ui_app_event ev, int index, int k
         static const int btn_outcome_key[] = {
             [IBTN_TERM] = 't', [IBTN_COPY] = K_ACT_COPY, [IBTN_REBOOT] = 'r',
             [IBTN_POWEROFF] = 'p', [IBTN_BACK_SUM] = 'b', [IBTN_CONTINUE] = 'c',
+            [IBTN_PROVIDERS] = 's',
         };
         if (index > 0 && index < (int)(sizeof btn_outcome_key / sizeof btn_outcome_key[0]) && btn_outcome_key[index])
             handle_outcome_key(btn_outcome_key[index], 0);
@@ -2821,6 +2965,7 @@ static int installer_tick(struct ui_app *a, void *arg)
 {
     (void)arg;
     if (job) check_install();
+    else if (mode == M_PROVIDERS) refresh_providers();
     /* Preserve the outcome scrollbar and selection overlay on every wake. */
     draw();
     a->dirty = 0;

@@ -554,6 +554,13 @@ def set_kv_file(
             vbytes = None
         normalized[kbytes] = vbytes
 
+    raw = os.path.abspath(os.fspath(path))
+    parent = os.path.dirname(raw)
+    if not os.path.isdir(parent):
+        if all(v is None for v in normalized.values()):
+            return False
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+
     def _transform(original: Optional[bytes]):
         if original is None and all(v is None for v in normalized.values()):
             return UNCHANGED

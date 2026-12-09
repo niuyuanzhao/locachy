@@ -774,6 +774,136 @@ int conf_kv_set(const char *path, const char *key, const char *value)
     return conf_transaction(path, change_kv_line, &change);
 }
 
+static int aur_prov_valid_name(const char *s)
+{
+    if (!s || !s[0] || s[0] == '-' || s[0] == '.') return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (!ascii_alnum(*p) && !strchr("@._+-", *p)) return 0;
+    return 1;
+}
+
+static struct aur_prov_need *aur_prov_find_or_add(struct aur_prov_list *list,
+                                                  const char *cap, const char *spec, const char *previous)
+{
+    if (!list || !aur_prov_valid_name(cap)) return NULL;
+    for (int i = 0; i < list->count; i++) {
+        struct aur_prov_need *p = &list->items[i];
+        if (strcmp(p->cap, cap) != 0) continue;
+        if (spec && spec[0]) base_copy_z(p->spec, sizeof p->spec, spec);
+        if (previous && previous[0]) base_copy_z(p->previous, sizeof p->previous, previous);
+        return p;
+    }
+    if (list->count >= AUR_PROV_MAX) return NULL;
+    struct aur_prov_need *p = &list->items[list->count++];
+    memset(p, 0, sizeof *p);
+    base_copy_z(p->cap, sizeof p->cap, cap);
+    base_copy_z(p->spec, sizeof p->spec, spec && spec[0] ? spec : cap);
+    if (previous && previous[0]) base_copy_z(p->previous, sizeof p->previous, previous);
+    return p;
+}
+
+static void aur_prov_on_kv(const char *key, const char *value, void *arg)
+{
+    struct aur_prov_list *list = arg;
+    if (!key[0] || !value[0]) return;
+    for (int i = 0; i < list->count; i++) {
+        struct aur_prov_need *p = &list->items[i];
+        if (strcmp(p->cap, key) != 0) continue;
+        for (int k = 0; k < p->nopts; k++) {
+            if (strcmp(p->opts[k].name, value) == 0) {
+                base_copy_z(p->chosen, sizeof p->chosen, value);
+                break;
+            }
+        }
+    }
+}
+
+int aur_prov_feed(struct aur_prov_list *list, const char *line)
+{
+    if (!list || !line) return 0;
+    if (strncmp(line, "AUR provider to choose: ", 24) == 0) {
+        char need_cap[64], spec[128], prev[64], more;
+        int got = sscanf(line + 24, "%63s %127s %63s %c", need_cap, spec, prev, &more);
+        if (got == 2 || got == 3)
+            aur_prov_find_or_add(list, need_cap, spec, got == 3 && aur_prov_valid_name(prev) ? prev : NULL);
+        return 1;
+    }
+    if (strncmp(line, "AUR provider option: ", 21) == 0) {
+        char buf[512], *fields[6];
+        base_copy_z(buf, sizeof buf, line + 21);
+        int nf = base_split_tsv(buf, fields, 6);
+        if (nf < 5 || !aur_prov_valid_name(fields[1])) return 1;
+        struct aur_prov_need *p = aur_prov_find_or_add(list, fields[0], NULL, NULL);
+        if (!p || p->nopts >= AUR_PROV_OPTS_MAX) return 1;
+        for (int k = 0; k < p->nopts; k++)
+            if (strcmp(p->opts[k].name, fields[1]) == 0) return 1;
+        struct aur_prov_opt *o = &p->opts[p->nopts++];
+        memset(o, 0, sizeof *o);
+        base_copy_z(o->name, sizeof o->name, fields[1]);
+        base_copy_z(o->version, sizeof o->version, fields[2]);
+        o->votes = atoi(fields[3]);
+        o->out_of_date = atoi(fields[4]) != 0;
+        if (nf >= 6) base_copy_z(o->desc, sizeof o->desc, fields[5]);
+        return 1;
+    }
+    return 0;
+}
+
+int aur_prov_refresh(struct aur_prov_list *list, const char *path)
+{
+    if (!list || list->count <= 0) return 0;
+    char prev[AUR_PROV_MAX][64];
+    for (int i = 0; i < list->count; i++) {
+        base_copy_z(prev[i], sizeof prev[i], list->items[i].chosen);
+        list->items[i].chosen[0] = '\0';
+    }
+    if (path && path[0]) conf_kv_read(path, aur_prov_on_kv, list);
+    int changed = 0;
+    for (int i = 0; i < list->count; i++) changed |= strcmp(prev[i], list->items[i].chosen) != 0;
+    return changed;
+}
+
+int aur_prov_finalize(struct aur_prov_list *list, const char *path)
+{
+    if (!list) return 0;
+    int kept = 0;
+    for (int i = 0; i < list->count; i++) {
+        if (list->items[i].nopts > 0) {
+            if (kept != i) list->items[kept] = list->items[i];
+            kept++;
+        }
+    }
+    list->count = kept;
+    if (kept > 0) aur_prov_refresh(list, path);
+    return kept;
+}
+
+int aur_prov_unresolved(const struct aur_prov_list *list)
+{
+    if (!list) return 0;
+    int n = 0;
+    for (int i = 0; i < list->count; i++) n += !list->items[i].chosen[0];
+    return n;
+}
+
+void aur_prov_format_opt(const struct aur_prov_opt *opt, const char *ood_tag, char *out, size_t size)
+{
+    if (!out || !size) return;
+    if (!opt) { out[0] = '\0'; return; }
+    snprintf(out, size, "%-28.28s %-18.18s %5d %s %.120s",
+             opt->name, opt->version, opt->votes, ood_tag ? ood_tag : "", opt->desc);
+}
+
+void aur_prov_names(const struct aur_prov_need *need, char *out, size_t size)
+{
+    if (!out || !size) return;
+    out[0] = '\0';
+    if (!need) return;
+    size_t len = 0;
+    for (int k = 0; k < need->nopts && len + 4 < size; k++)
+        len += (size_t)snprintf(out + len, size - len, "%s%s", k ? ", " : "", need->opts[k].name);
+}
+
 int base_tablet_state(const char *path, int *capable, int *on)
 {
     int cap = 0, tab = 0;

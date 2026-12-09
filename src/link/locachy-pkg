@@ -83,10 +83,10 @@ import locachy_config  # noqa: E402
 import locachy_network  # noqa: E402
 import locachy_stack  # noqa: E402
 import locachy_transaction as state  # noqa: E402
-from locachy_transaction import KEYS_REFUSED, MAX_RECORD_BYTES, inherited_domain_fds  # noqa: E402
+from locachy_transaction import KEYS_REFUSED, MAX_RECORD_BYTES, PROVIDERS_NEEDED, inherited_domain_fds  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
 
-PROVIDERS_NEEDED = 4
+_LAST_RUN_RC = 0
 
 
 # A package name as pacman takes it: letters, digits and @ . _ + -, not
@@ -430,6 +430,8 @@ def _prepare_git_recipe(name, baseline_dir):
 def install_missing(missing, tracked, installed=()):
     """Install declared leaves that are not installed, with their dependencies;
     sync and apply share this. Nothing is removed here."""
+    global _LAST_RUN_RC
+    _LAST_RUN_RC = 1
     if read_conf(RC_CONF).get("repo_multilib") == "0":
         need_ml = sorted(mod for mod, entry in module_definitions().items()
                          if entry.get("multilib") and set(entry.get("packages") or ()) & set(missing))
@@ -486,6 +488,7 @@ def install_missing(missing, tracked, installed=()):
 
 def cmd_sync(first_install=False, install=True):
     """install=False is a removal's (cmd_remove): nothing is installed or built."""
+    global _LAST_RUN_RC
     leaves = load_manifest()
     print(f"===> Reconciling system to /etc/locachy/packages ({len(leaves)} declared leaves)...")
     packages, provides_map, explicit_set = load_installed_db()
@@ -500,7 +503,7 @@ def cmd_sync(first_install=False, install=True):
     elif missing:
         print(f"===> [1/4] Installing missing declared packages ({len(missing)}): {' '.join(missing)}")
         if not install_missing(missing, tracked, installed_all):
-            return 1
+            return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
         packages, provides_map, explicit_set = load_installed_db()
         installed_all = set(packages)
     if install and (gpu := needed_gpu_packages([], [], installed_all)):
@@ -524,8 +527,9 @@ def cmd_sync(first_install=False, install=True):
         if name not in recipes and name not in baselines:
             print(f"locachy-pkg: local recipe for {name} is missing", file=sys.stderr)
             return 1
+        _LAST_RUN_RC = 1
         if not run([BUILD_TOOL, "-i", "-r", "--local", name]):
-            return 1
+            return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
     if dirty:
         packages, provides_map, explicit_set = load_installed_db()
     # 2. Recompute closure & 3. Synchronize explicit / dependency install reasons
@@ -1893,8 +1897,10 @@ def print_plan(rows, checked):
 def run(cmd, net=False, **kwargs):
     """cmd shown, then run (in locachy-net with net; kwargs go to
     subprocess.run: env, stdin, timeout); whether it succeeded."""
+    global _LAST_RUN_RC
     print("===> " + " ".join(cmd), flush=True)
-    return subprocess.run(in_net(cmd) if net else cmd, **kwargs).returncode == 0
+    _LAST_RUN_RC = subprocess.run(in_net(cmd) if net else cmd, **kwargs).returncode
+    return _LAST_RUN_RC == 0
 
 
 def install_tracked(missing):
