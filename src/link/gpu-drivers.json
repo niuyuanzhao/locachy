@@ -9,6 +9,15 @@
     "virtio_gpu": ["vulkan-virtio"]
   },
   "vulkan_fallback": ["vulkan-swrast"],
+  "vulkan32": {
+    "i915": ["lib32-vulkan-intel"],
+    "xe": ["lib32-vulkan-intel"],
+    "amdgpu": ["lib32-vulkan-radeon"],
+    "nouveau": ["lib32-vulkan-nouveau"],
+    "nvidia": ["lib32-nvidia-utils"],
+    "virtio_gpu": ["lib32-vulkan-virtio"]
+  },
+  "vulkan32_fallback": ["lib32-vulkan-swrast"],
   "vaapi": {
     "i915": ["intel-media-driver", "libva-intel-driver"],
     "xe": ["intel-media-driver"],

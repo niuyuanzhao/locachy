@@ -377,6 +377,131 @@ class Sync(unittest.TestCase):
         self.assertLess(check, make)
         self.assertLess(make, archive)
 
+    def test_install_missing_prepares_git_tracked_recipe_before_build(self):
+        git_dir = self.root / "git-recipe"
+        git_dir.mkdir()
+        (git_dir / "upstream.json").write_text('{"schema":1,"provider":"git"}\n', encoding="utf-8")
+        self.leaves = ["base", "git-pkg"]
+        self.baseline = {"git-pkg": str(git_dir)}
+        self.patch("tracked_recipes", lambda recipes: {})
+        self.patch("recipe_outputs", lambda recipes=None: {})
+        events = []
+
+        def prepare(name, baseline, records, *, net=None):
+            self.assertIs(net, pkg.in_net)
+            events.append(("prepare", name, baseline, records))
+            return Path(self.root / "lock.json")
+
+        upstream = types.SimpleNamespace(
+            is_git_tracked=lambda path: path == str(git_dir),
+            effective_recipe=lambda name, baseline, records: baseline,
+            prepare_git_candidate=prepare,
+            activate_git_candidate=lambda lock, name, baseline, records: events.append(("activate", lock, name, baseline, records)),
+            validate_git_candidate=lambda lock, name, baseline, records: events.append(("validate", lock, name, baseline, records)),
+        )
+        self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
+
+        def fake_run(cmd, net=False):
+            events.append(("build", list(cmd), net))
+            self.installed["git-pkg"] = []
+            return True
+
+        self.patch("run", fake_run)
+        self.assertEqual(self.sync(), 0)
+        lock = Path(self.root / "lock.json")
+        self.assertEqual(events, [
+            ("prepare", "git-pkg", str(git_dir), pkg.LOCAL_RECORDS),
+            ("activate", lock, "git-pkg", str(git_dir), pkg.LOCAL_RECORDS),
+            ("validate", lock, "git-pkg", str(git_dir), pkg.LOCAL_RECORDS),
+            ("build", [pkg.BUILD_TOOL, "-i", "--local", "git-pkg"], False),
+        ])
+        events.clear()
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(events, [])
+
+    def test_install_missing_git_prepare_failure_prints_reason_and_skips_build(self):
+        git_dir = self.root / "git-recipe-fail"
+        git_dir.mkdir()
+        self.baseline = {"git-pkg": str(git_dir)}
+        self.patch("recipe_outputs", lambda recipes=None: {})
+        builds = []
+        self.patch("run", lambda cmd, net=False: builds.append(cmd) or True)
+
+        def broken_prepare(*args, **kwargs):
+            raise RuntimeError("upstream fetch failed")
+
+        upstream = types.SimpleNamespace(
+            is_git_tracked=lambda path: True,
+            prepare_git_candidate=broken_prepare,
+        )
+        self.patch("helper_module", lambda name: upstream)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = pkg.install_missing(["git-pkg"], {}, {"base"})
+        self.assertFalse(ok)
+        self.assertIn("git-pkg", err.getvalue())
+        self.assertIn("upstream fetch failed", err.getvalue())
+        self.assertEqual(builds, [])
+
+    def test_install_missing_plain_local_recipe_skips_git_prepare(self):
+        plain_dir = self.root / "plain-recipe"
+        plain_dir.mkdir()
+        self.baseline = {"plain-pkg": str(plain_dir)}
+        self.patch("recipe_outputs", lambda recipes=None: {})
+        builds = []
+        self.patch("run", lambda cmd, net=False: builds.append(list(cmd)) or True)
+        upstream = types.SimpleNamespace(
+            is_git_tracked=lambda path: False,
+            prepare_git_candidate=lambda *a, **k: self.fail("should not prepare non-git recipe"),
+        )
+        self.patch("helper_module", lambda name: upstream)
+        self.assertTrue(pkg.install_missing(["plain-pkg"], {}, {"base"}))
+        self.assertEqual(builds, [[pkg.BUILD_TOOL, "-i", "--local", "plain-pkg"]])
+
+    def test_install_missing_refuses_multilib_module_when_disabled(self):
+        rc = self.root / "rc.conf"
+        rc.write_text('repo_multilib="0"\n', encoding="utf-8")
+        self.patch("RC_CONF", str(rc))
+        self.patch("module_definitions", lambda: {
+            "gaming": {"packages": ["gamescope-session-locachy", "steam"], "multilib": True},
+        })
+        builds = []
+        self.patch("run", lambda cmd, net=False: builds.append(cmd) or True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ok = pkg.install_missing(["steam"], {}, {"base"})
+        self.assertFalse(ok)
+        self.assertIn("multilib", err.getvalue())
+        self.assertIn("gaming", err.getvalue())
+        self.assertEqual(builds, [])
+
+    def test_local_recipes_resolves_effective_recipe_for_git_tracked_package(self):
+        git_dir = self.root / "git-same-name"
+        git_dir.mkdir()
+        (git_dir / "upstream.json").write_text('{"schema":1,"provider":"git"}\n', encoding="utf-8")
+        eff_dir = self.root / "effective-recipe"
+        eff_dir.mkdir()
+        self.baseline = {"git-same-name": str(git_dir)}
+        self.patch("tracked_recipes", lambda recipes: {})
+        self.patch("local_recipes", LOCAL_RECIPES)
+        upstream = types.SimpleNamespace(
+            effective_recipe=lambda name, baseline, records: eff_dir,
+            UpstreamError=RuntimeError,
+        )
+        self.patch("helper_module", lambda name: upstream if name == "locachy_upstream" else self.fail(name))
+        self.assertEqual(pkg.local_recipes(build=False)["git-same-name"], str(eff_dir))
+
+    def test_gpu_vulkan32_uses_driver_table_and_fallback(self):
+        other = self.root / "empty-drm"
+        other.mkdir()
+        empty_pci = self.root / "empty-pci"
+        empty_pci.mkdir()
+        self.assertEqual(pkg._gpu_packages("vulkan32", str(other), str(empty_pci)), ["lib32-vulkan-swrast"])
+        drm = self.root / "drm-intel"
+        (drm / "card0/device").mkdir(parents=True)
+        (drm / "card0/device/driver").symlink_to("/sys/bus/pci/drivers/i915")
+        self.assertEqual(pkg._gpu_packages("vulkan32", str(drm), str(empty_pci)), ["lib32-vulkan-intel"])
+
 
 class VulkanDriver(unittest.TestCase):
     """vulkan-driver for what needs it: this machine's GPUs' drivers, not the
@@ -1257,6 +1382,261 @@ class QueryExitStatus(unittest.TestCase):
         self.answers[("pacman", "-Qqm")] = self.failed(["pacman", "-Qqm"], 2)
         with self.assertRaisesRegex(RuntimeError, "pacman -Qqm failed"):
             self.status(machine=True)
+
+
+class GamescopeSessionRecipe(unittest.TestCase):
+    """gamescope-session-locachy overlay: pinned git candidate, cut-only
+    adaptation, allowlisted package files, and fail-closed drift detection."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pkg-gamescope-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_gamescope_session_locachy_recipe_cuts_and_fails_closed(self):
+        import shutil
+        upstream_mod = importlib.import_module("locachy_upstream")
+        recipe_src = SOURCE / "pkgbuilds/gamescope-session-locachy"
+        self.assertTrue(upstream_mod.is_git_tracked(recipe_src))
+        self.assertEqual(upstream_mod.recipe_outputs(recipe_src, "gamescope-session-locachy"),
+                         ["gamescope-session-locachy"])
+
+        upstream_pkgbuild = b"""pkgname=gamescope-session-cachyos
+pkgver=1.1.6
+pkgrel=3
+pkgdesc="Steam Big Picture session based on gamescope from SteamOS"
+arch=('any')
+url="https://github.com/CachyOS/gamescope-session"
+depends=('bash' 'coreutils' 'dbus' 'gamescope' 'ibus' 'jupiter-hw-support>=20260211.1-2' 'python' 'steam' 'systemd' 'util-linux')
+makedepends=('git')
+optdepends=('galileo-mura: Mura compensation for Steam Deck OLED' 'mangohud: Mangoapp')
+provides=('gamescope-session-git' 'gamescope-session-steam-git')
+conflicts=('gamescope-session-git' 'gamescope-session-steam-git')
+source=("${pkgname}::git+${url}.git#tag=${pkgver}")
+sha256sums=('6ade88ca4c6e66713010ccfcbc57be82037721f2ac13486b20a14f67267a7da1')
+prepare() {
+    cd "${pkgname}"
+    :
+}
+package() {
+    cd "${pkgname}"
+    cp -a usr/ "${pkgdir}/usr"
+}
+"""
+        commit = "a" * 40
+
+        def make_fake_git(pkgbuild_bytes):
+            def fake_git(cmd, **kwargs):
+                args = cmd[cmd.index("-C") + 2:]
+                if args[0] == "rev-parse":
+                    return types.SimpleNamespace(returncode=0, stdout=commit + "\n", stderr="")
+                if args[0] == "cat-file":
+                    return types.SimpleNamespace(returncode=0, stdout=pkgbuild_bytes, stderr=b"")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return fake_git
+
+        state = self.root / "gs-state"
+        state.mkdir(mode=0o700)
+        lock = upstream_mod.prepare_git_candidate("gamescope-session-locachy", recipe_src, state,
+                                                  run=make_fake_git(upstream_pkgbuild))
+        recipe_dir = upstream_mod.activate_git_candidate(lock, "gamescope-session-locachy", recipe_src, state)
+        self.assertEqual(upstream_mod.effective_recipe("gamescope-session-locachy", recipe_src, state), recipe_dir)
+
+        work = self.root / "gs-work"
+        shutil.copytree(recipe_dir, work)
+        checkout = work / "src/gamescope-session-cachyos"
+        gs_text = """#!/bin/bash
+export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
+export STEAM_ENABLE_DYNAMIC_BACKLIGHT=1
+export STEAM_ENABLE_FAN_CONTROL=1
+export STEAM_ENABLE_VOLUME_HANDLER=1
+export STEAM_ENABLE_STATUS_LED_BRIGHTNESS=1
+export STEAM_ALLOW_DRIVE_UNMOUNT=1
+export STEAM_ALLOW_DRIVE_ADOPT=1
+export STEAM_LAUNCH_WRAPPER_SCOPE=1
+export QT_QPA_PLATFORM_THEME=kde
+export ENABLE_GAMESCOPE_WSI=1
+kwriteconfig6 --file gtk-3.0/settings.ini  --group Settings --key gtk-cursor-theme-name steam
+board_name=$(cat /sys/class/dmi/id/board_name)
+if [[ $board_name = "Galileo" ]]; then
+\tui_background=/usr/share/plymouth/themes/steamos/steamos-galileo.png
+elif [[ $board_name = "Jupiter" ]]; then
+\tui_background=/usr/share/plymouth/themes/steamos/steamos-jupiter.png
+else
+\tui_background=/usr/share/plymouth/themes/steamos/steamos.png
+fi
+export STEAM_UPDATEUI_PNG_BACKGROUND=$ui_background
+ulimit -n 524288
+free_disk_space_megs=$(df ~/ --output=avail -B1048576 | sed -n '2 p' | xargs)
+minimum_free_disk_space_needed_megs=500
+if [[ "$free_disk_space_megs" -lt "$minimum_free_disk_space_needed_megs" ]]; then
+\trm -rf --one-file-system -- "$game_folder" "$acf"
+fi
+read_gamescope_env() {
+\tif read -r -t 3 response_x_display response_wl_display <> "$socket"; then
+\t\texport DISPLAY="$response_x_display"
+\t\texport GAMESCOPE_WAYLAND_DISPLAY="$response_wl_display"
+\t\tenv > $XDG_RUNTIME_DIR/gamescope-environment
+\t\tsystemd-notify --ready
+\tfi
+}
+(read_gamescope_env &)
+exec gamescope -e -R "$socket" -T "$stats"
+"""
+        holo_text = """#!/bin/bash
+if [[ -f /etc/handheld-first-boot ]]; then
+    rm -f /etc/handheld-first-boot
+    systemctl restart graphical.target
+fi
+exit 7 # Tells Steam that there is nothing to update
+"""
+        select_text = """#!/bin/bash
+set -e
+case "$1" in
+    'persistent')
+        systemctl --user mask cachyos-gamescope-autologin.service
+        pkexec /usr/lib/steamos/steam-set-session plasma.desktop;;
+    'oneshot')
+        systemctl --user unmask cachyos-gamescope-autologin.service
+        pkexec /usr/lib/steamos/steam-set-session gamescope-session.desktop;;
+    'gamescope')
+        pkexec /usr/lib/steamos/steam-set-session gamescope-session.desktop
+        qdbus6 org.kde.Shutdown /Shutdown org.kde.Shutdown.logout;;
+    'plasma')
+        pkexec /usr/lib/steamos/steam-set-session plasma.desktop
+        steam -shutdown
+        systemctl --user stop gamescope-session.target;;
+    *)
+        [[ -n "$1" ]] && echo -e "Unknown session '$1'\\n"
+        cat <<EOF
+Usage: $(basename "$0") <mode>
+EOF
+        exit 1;;
+esac
+if [[ -e /dev/input/.hidden ]]; then
+    pkexec mv /dev/input/.hidden/* /dev/input
+    pkexec rm -r /dev/input/.hidden
+fi
+"""
+        fixture_files = {
+            "usr/lib/steamos/gamescope-session": gs_text,
+            "usr/lib/steamos/steam-launcher": "#!/bin/bash\nexec steam -gamepadui\n",
+            "usr/bin/steam-http-loader": "#!/bin/env python\n",
+            "usr/bin/steamos-select-branch": "#!/bin/bash\nexit 0\n",
+            "usr/bin/holo-update": holo_text,
+            "usr/bin/steamos-session-select": select_text,
+            "usr/share/applications/steam_http_loader.desktop": "[Desktop Entry]\nName=Steam HTTP Handler\n",
+            "usr/share/applications/gamescope-mimeapps.list": "[Default Applications]\n",
+            "usr/lib/systemd/user/gamescope-session.service": "[Unit]\n",
+            "usr/bin/start-gamescope-session": "#!/bin/sh\n",
+            "usr/bin/steamos-firmware-update": "#!/bin/sh\n",
+            "usr/bin/holo-alias": "#!/bin/sh\n",
+            "usr/lib/steamos/steamos-shellutil.sh": "#!/bin/sh\n",
+            "usr/lib/steamos/steam-set-session": "#!/bin/sh\n",
+            "usr/lib/steamos/steam-short-session-tracker": "#!/bin/sh\n",
+            "usr/share/polkit-1/actions/org.cachyos.set.session.policy": "<policyconfig/>\n",
+            "usr/share/wayland-sessions/gamescope-session.desktop": "[Desktop Entry]\n",
+            "usr/share/xdg-desktop-portal/gamescope-portals/gamescope-portals.conf": "[preferred]\n",
+        }
+        for rel, body in fixture_files.items():
+            target = checkout / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+
+        pkgdir = work / "pkg"
+        pkgdir.mkdir()
+        r = subprocess.run(
+            ["bash", "-c",
+             'set -e; startdir=$PWD; srcdir=$PWD/src; pkgdir=$PWD/pkg; source ./PKGBUILD; '
+             'printf "NAME=%s\\nDEPS=%s\\nOPT=%s\\nPROV=%s\\nCONF=%s\\nSUMS=%s/%s\\n" '
+             '"$pkgname" "${depends[*]}" "${optdepends[*]}" "${provides[*]}" "${conflicts[*]}" '
+             '"${#sha256sums[@]}" "${#source[@]}"; '
+             '(cd "$srcdir"; prepare); (cd "$srcdir"; package)'],
+            cwd=work, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("NAME=gamescope-session-locachy\n", r.stdout)
+        self.assertIn("DEPS=bash coreutils dbus gamescope python steam util-linux\n", r.stdout)
+        self.assertIn("OPT=mangohud: Mangoapp\n", r.stdout)
+        self.assertIn("gamescope-session-cachyos=1.1.6-3", r.stdout)
+        self.assertIn("CONF=gamescope-session-git gamescope-session-steam-git gamescope-session-cachyos\n", r.stdout)
+        self.assertIn("SUMS=1/1\n", r.stdout)
+
+        installed_files = sorted(p.relative_to(pkgdir).as_posix() for p in pkgdir.rglob("*") if p.is_file())
+        self.assertEqual(installed_files, sorted([
+            "usr/bin/holo-update",
+            "usr/bin/steam-http-loader",
+            "usr/bin/steamos-select-branch",
+            "usr/bin/steamos-session-select",
+            "usr/lib/steamos/gamescope-session",
+            "usr/lib/steamos/steam-launcher",
+            "usr/share/applications/gamescope-mimeapps.list",
+            "usr/share/applications/steam_http_loader.desktop",
+        ]))
+
+        for script_rel in ("usr/lib/steamos/gamescope-session", "usr/bin/holo-update", "usr/bin/steamos-session-select"):
+            syntax = subprocess.run(["bash", "-n", str(pkgdir / script_rel)], capture_output=True, text=True)
+            self.assertEqual(syntax.returncode, 0, f"{script_rel}: {syntax.stderr}")
+
+        gs_out = (pkgdir / "usr/lib/steamos/gamescope-session").read_text(encoding="utf-8")
+        for forbidden in ("QT_QPA_PLATFORM_THEME=kde", "kwriteconfig6", "board_name", "Galileo", "Jupiter",
+                          "STEAM_ENABLE_FAN_CONTROL", "STEAM_ENABLE_STATUS_LED_BRIGHTNESS",
+                          "STEAM_ALLOW_DRIVE_UNMOUNT", "STEAM_ALLOW_DRIVE_ADOPT",
+                          "STEAM_ENABLE_DYNAMIC_BACKLIGHT", "STEAM_LAUNCH_WRAPPER_SCOPE",
+                          "free_disk_space_megs", "rm -rf --one-file-system", "systemd-notify"):
+            self.assertNotIn(forbidden, gs_out)
+        self.assertIn("read -r -t 15 response_x_display response_wl_display", gs_out)
+        self.assertIn("mktemp -p \"$XDG_RUNTIME_DIR\" .gamescope-environment.XXXXXX", gs_out)
+        self.assertIn("mv -f -- \"$env_tmp\" \"$XDG_RUNTIME_DIR/gamescope-environment\"", gs_out)
+        self.assertIn("export ENABLE_GAMESCOPE_WSI=1", gs_out)
+        self.assertIn("exec gamescope", gs_out)
+
+        holo_out = (pkgdir / "usr/bin/holo-update").read_text(encoding="utf-8")
+        self.assertNotIn("handheld-first-boot", holo_out)
+        self.assertNotIn("systemctl", holo_out)
+        self.assertEqual(subprocess.run(["bash", str(pkgdir / "usr/bin/holo-update")],
+                                        capture_output=True).returncode, 7)
+
+        select_path = pkgdir / "usr/bin/steamos-session-select"
+        select_out = select_path.read_text(encoding="utf-8")
+        for forbidden in ("pkexec", "systemctl", "qdbus", "/dev/input/.hidden"):
+            self.assertNotIn(forbidden, select_out)
+        self.assertIn("Usage:", select_out)
+        for mode in ("persistent", "oneshot", "gamescope"):
+            res = subprocess.run(["bash", str(select_path), mode], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("not available in LOCachy", res.stderr)
+        stub_bin = work / "stub-bin"
+        stub_bin.mkdir()
+        steam_log = work / "steam.log"
+        steam_stub = stub_bin / "steam"
+        steam_stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{steam_log}'\n", encoding="utf-8")
+        steam_stub.chmod(0o755)
+        res = subprocess.run(["bash", str(select_path), "plasma"], capture_output=True, text=True,
+                             env=dict(os.environ, PATH=f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(steam_log.read_text(encoding="utf-8"), "-shutdown\n")
+
+        # Fail closed when upstream package() shape changes.
+        bad_state = self.root / "gs-bad-state"
+        bad_state.mkdir(mode=0o700)
+        bad_pkgbuild = upstream_pkgbuild.replace(b'cp -a usr/ "${pkgdir}/usr"', b'install -Dm755 foo "$pkgdir/foo"')
+        bad_lock = upstream_mod.prepare_git_candidate("gamescope-session-locachy", recipe_src, bad_state,
+                                                      run=make_fake_git(bad_pkgbuild))
+        bad_recipe = upstream_mod.activate_git_candidate(bad_lock, "gamescope-session-locachy", recipe_src, bad_state)
+        bad_res = subprocess.run(["bash", "-c", 'startdir=$PWD; source ./PKGBUILD'],
+                                 cwd=bad_recipe, capture_output=True, text=True)
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("package() shape changed", bad_res.stderr)
+
+        # Fail closed when an expected upstream cut disappears from gamescope-session.
+        (checkout / "usr/lib/steamos/gamescope-session").write_text(
+            gs_text.replace("systemd-notify --ready", "true"), encoding="utf-8")
+        drift_res = subprocess.run(
+            ["bash", "-c", 'startdir=$PWD; srcdir=$PWD/src; source ./PKGBUILD && (cd "$srcdir"; prepare)'],
+            cwd=work, capture_output=True, text=True,
+        )
+        self.assertNotEqual(drift_res.returncode, 0)
+        self.assertIn("gamescope-session shape changed", drift_res.stderr)
 
 
 if __name__ == "__main__":

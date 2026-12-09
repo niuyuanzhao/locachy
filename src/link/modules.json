@@ -277,5 +277,21 @@
     "rc": {},
     "default_standalone": false,
     "default_wizard": false
+  },
+  "gaming": {
+    "description": "Steam Big Picture gaming session in its own gamescope compositor (gamescope-session-locachy, gamescope, steam, mangohud)",
+    "packages": [
+      "gamescope-session-locachy",
+      "gamescope",
+      "steam",
+      "mangohud"
+    ],
+    "gpu": "vulkan32",
+    "multilib": true,
+    "rc": {
+      "program_gaming": "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"
+    },
+    "default_standalone": false,
+    "default_wizard": false
   }
 }

@@ -602,7 +602,7 @@ done
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
     udev-client bus-client ntp-client timezone-client code-oss compute-client \
-    locachy-pacman-guard gestures; do
+    locachy-pacman-guard gestures gaming-session; do
     install -m 755 "$src/link/$f" "$lib/$f"
 done
 for f in locachy-tpm locachy-security locachy-firmware locachy-app locachy-net \
@@ -631,6 +631,7 @@ for spec in \
     "644:85-locachy-pm.rules:/usr/local/lib/udev/rules.d/85-locachy-pm.rules" \
     "644:90-locachy-network.rules:/usr/local/lib/udev/rules.d/90-locachy-network.rules" \
     "644:91-locachy-cameras.rules:/usr/local/lib/udev/rules.d/91-locachy-cameras.rules" \
+    "644:93-locachy-gamepads.rules:/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules" \
     "644:portals.conf:/usr/local/share/locachy/container-config/xdg-desktop-portal/portals.conf" \
     "644:locachy.portal:/usr/local/share/locachy/container-data/xdg-desktop-portal/portals/locachy.portal" \
     "644:org.freedesktop.impl.portal.desktop.locachy.service:/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.locachy.service" \

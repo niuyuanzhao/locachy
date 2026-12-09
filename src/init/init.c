@@ -144,6 +144,7 @@ struct frame {
     int caps_owned;         /* negotiated Caps Lock owned by this live link */
     double stop_deadline;   /* ms: lid close stopping this frame; 0: not stopping */
     int stop_killed;        /* escalated to cgroup.kill after stop_deadline */
+    int seat;               /* locachy-seat exclusive DRM-master compositor */
     int shared_display;     /* release display without freezing shared infrastructure */
     int display_ready, display_retained, display_bar_lost;
     uint64_t desktop_wait;  /* visible empty-panel generation, or zero */
@@ -1577,8 +1578,8 @@ static int start(struct frame *f, char *const argv[])
         return -1;
     }
     memset(f, 0, sizeof *f);
-    f->shared_display = strcmp(argv[0], desktop_argv[0]) == 0 &&
-                        argv[1] != NULL && strcmp(argv[1], desktop_argv[1]) == 0;
+    f->seat = strcmp(argv[0], desktop_argv[0]) == 0;
+    f->shared_display = f->seat && argv[1] != NULL && strcmp(argv[1], desktop_argv[1]) == 0;
     snprintf(f->name, sizeof f->name, "%.20s%s%.10s", base ? base + 1 : argv[0],
              argv[1] ? " " : "", argv[1] ? argv[1] : "");
     snprintf(f->cgroup, sizeof f->cgroup, CGROUP "/p%d", next_cgroup++);
@@ -1818,7 +1819,7 @@ static int lend(struct frame *f, uint32_t mask)
     }
     fds[0] = n ? screen_lend_outputs(names, n, &f->lessee) : screen_lend(&f->lessee);
     if (fds[0] < 0) goto retry;
-    if (!f->shared_display && tell_screens(f) < 0) {
+    if (!(f->seat || f->shared_display) && tell_screens(f) < 0) {
         say("init: cannot send screen layout to %s", f->name);
         close(fds[0]);
         screen_take_back(f->lessee);
@@ -1876,12 +1877,12 @@ static void reclaim(struct frame *f)
     } else if (restored < 0) {
         say("init: cannot reclaim DRM master from %s", f->name);
         display_dirty = 1;
-        /* The shared display's compositor is master on a file of its own,
-         * which no other file can make drop it (drm_auth.c: SET_MASTER is
-         * EBUSY while another master exists): it has not let go, so it
-         * ends; its files closed, master is free. Never left holding the
-         * screens and the input under the lock. */
-        if (f->shared_display && f->pid > 0) {
+        /* A seat compositor is master on a file of its own, which no other
+         * file can make drop it (drm_auth.c: SET_MASTER is EBUSY while another
+         * master exists): it has not let go, so it ends; its files closed,
+         * master is free. Never left holding the screens and the input under
+         * the lock. */
+        if ((f->seat || f->shared_display) && f->pid > 0) {
             say("init: ending %s to take the screens back", f->name);
             frame_kill(f);
             if (screen_take_back(0) < 0) say("init: DRM master still not free after ending %s", f->name);
@@ -2194,7 +2195,7 @@ static void pointer_place(void)
     for (int k = 0; k < n; k++) {
         struct frame *f = all[k];
         if (f->pid == 0) continue;
-        int kinds = !f->pointer_wanted || !f->screens || f->shared_display ? 0 :
+        int kinds = !f->pointer_wanted || !f->screens || f->seat || f->shared_display ? 0 :
                     (f == moving ? POINTER_MOVING : 0) | (f == direct ? POINTER_DIRECT : 0);
         if (kinds == f->pointer_kinds && (kinds == 0 || f->npointer > 0)) continue;
         if ((f->pointer_kinds & POINTER_MOVING) && !(kinds & POINTER_MOVING)) {
@@ -2405,7 +2406,7 @@ static void pointer_crossed(struct frame *f, int x, int y)
         }
     }
     struct frame *g = to >= 0 ? showing(to) : NULL;
-    if (g == NULL || g == f || !g->pointer_wanted || g->shared_display) {
+    if (g == NULL || g == f || !g->pointer_wanted || g->seat || g->shared_display) {
         control_send_fields(f->ctl, enter); /* nowhere else: it stays */
         return;
     }
@@ -2528,7 +2529,7 @@ static int do_open(int at, char *const argv[])
         free_slot->depth = 1;
         t = free_slot;
     }
-    if (t->f[0].shared_display) {
+    if (t->f[0].seat || t->f[0].shared_display) {
         display_front = t;
     } else {
         for (int i = 0; i < nplaces; i++) {
@@ -2680,10 +2681,10 @@ static void do_switch(int at, int dir)
     if (now != NULL && strcmp(now->key, search_argv[0]) == 0) {
         search_prev = NULL;
     }
-    if (to != NULL && to->f[0].shared_display) {
-        if (to->f[0].display_retained && held_in_front()) return;
+    if (to != NULL && (to->f[0].seat || to->f[0].shared_display)) {
+        if (to->f[0].shared_display && to->f[0].display_retained && held_in_front()) return;
         display_front = to;
-        stay_on_display = 1; /* as when home opens its view */
+        stay_on_display = to->f[0].shared_display; /* as when home opens its view */
     } else if (now != NULL && now == display_front) {
         display_front = NULL;
         places[at].task = to;
@@ -2756,7 +2757,7 @@ static double idle_blank_at(void)
 {
     struct frame *f = focused();
     if (blank_after <= 0 || blank_tried || direct_dark || restart_asked || shutdown_how >= 0 ||
-        !f || f->shared_display || !f->screens || (locked && !lock_shown) || held_in_front())
+        !f || f->seat || f->shared_display || !f->screens || (locked && !lock_shown) || held_in_front())
         return -1;
     for (int i = 0; i < nplaces; i++) {
         struct frame *shown = showing(i);
@@ -3034,7 +3035,7 @@ static void runtime_monitors_changed(void)
     int n = frames(all);
     for (int k = 0; k < n; k++) {
         struct frame *f = all[k];
-        if (!f->screens || f->shared_display || f->ctl < 0) continue;
+        if (!f->screens || f->seat || f->shared_display || f->ctl < 0) continue;
         if (tell_screens(f) < 0) say("init: cannot send screen layout to %s", f->name);
         if (control_send(f->ctl, "rescale", 7, NULL, 0) < 0 && errno != EAGAIN) {
             say("init: cannot send rescale to %s: %s", f->name, strerror(errno));
@@ -3308,7 +3309,7 @@ static void gone(struct frame *f)
         unplace(t);
         /* Restore the displaced task only when search was cancelled (status 0). */
         if (was_search && status == 0 && restore_at >= 0 && restore_at < nplaces &&
-            search_prev && search_prev->depth > 0 && !search_prev->f[0].shared_display &&
+            search_prev && search_prev->depth > 0 && !(search_prev->f[0].seat || search_prev->f[0].shared_display) &&
             place_of(search_prev) < 0) {
             places[restore_at].task = search_prev;
             focus_place = restore_at;
@@ -3586,11 +3587,11 @@ static void person_asked(int how)
 
 static void keyboard_action(int key)
 {
-    int shared = display_front != NULL, held = frame_holding(focused());
+    int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
     if (restart_asked) restart_key(key);
     else if (!held) {
         if (key == K_HOME && !locked && !shared) go_home(focus_place);
-        else if (key == K_ACT_SEARCH && !locked && !shared) {
+        else if (key == K_ACT_SEARCH && !locked && display_front == NULL) {
             struct frame *cur = focused();
             if (nplaces > 0 && (!cur || strcmp(cur->name, "search") != 0)) {
                 int focused_existing = 0;
@@ -3880,7 +3881,7 @@ static void app_reply(struct frame *f, int window, int result, const char *name,
 
 static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_phase phase)
 {
-    enum { HOME = 1, SEAT = 2, SCREENS = 4, FRONT = 8, LOCKER = 16, SEARCH = 32, LINK = 64 };
+    enum { HOME = 1, SEAT = 2, SCREENS = 4, FRONT = 8, LOCKER = 16, SEARCH = 32, LINK = 64, SHARED = 128 };
     enum { BOTH = DISPATCH_NORMAL | DISPATCH_RELEASE, ANY = 15 };
     enum { RELEASED, DESKTOP_OPEN, DESKTOP_CLOSE, CALL, OPEN, OPEN_ON, KILL, TASKS, APPS, APP, WINDOW,
            POINTER, LEAVE, PRESS, MASTER, READY, WAIT_LOST, LOCKS, GO_HOME, LOCK, IDLE_LOCK, BLANK,
@@ -3888,33 +3889,33 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     static const struct { const char *verb; unsigned char min, max, role, phase; } route[] = {
         [RELEASED] = { "released", 1, 1, 0, DISPATCH_RELEASE },
         [DESKTOP_OPEN] = { "desktop-open", 1, 1, HOME, BOTH },
-        [DESKTOP_CLOSE] = { "desktop-close", 2, 2, SEAT, DISPATCH_NORMAL },
+        [DESKTOP_CLOSE] = { "desktop-close", 2, 2, SHARED, DISPATCH_NORMAL },
         [CALL] = { "call", 2, ANY, 0, DISPATCH_NORMAL },
         [OPEN] = { "open", 2, ANY, HOME, DISPATCH_NORMAL },
         [OPEN_ON] = { "open-on", 3, ANY, HOME, DISPATCH_NORMAL },
         [KILL] = { "kill", 2, ANY, HOME, DISPATCH_NORMAL },
         [TASKS] = { "tasks?", 1, ANY, HOME, BOTH },
         [APPS] = { "apps?", 1, ANY, HOME, BOTH },
-        [APP] = { "app", 3, 4, HOME | SEAT | SEARCH, DISPATCH_NORMAL },
-        [WINDOW] = { "window", 2, 3, HOME | SEAT, DISPATCH_NORMAL },
+        [APP] = { "app", 3, 4, HOME | SHARED | SEARCH, DISPATCH_NORMAL },
+        [WINDOW] = { "window", 2, 3, HOME | SHARED, DISPATCH_NORMAL },
         [POINTER] = { "pointer?", 1, ANY, SCREENS, DISPATCH_NORMAL },
         [LEAVE] = { "pointer-leave", 3, 3, 0, DISPATCH_NORMAL },
         [PRESS] = { "pointer-press", 1, ANY, 0, DISPATCH_NORMAL },
         [MASTER] = { "master", 1, ANY, SEAT, DISPATCH_NORMAL },
-        [READY] = { "display-ready", 1, 1, SEAT, BOTH },
-        [WAIT_LOST] = { "desktop-wait-lost", 1, 1, SEAT, BOTH },
-        [LOCKS] = { "locks", 2, 2, SEAT, BOTH },
+        [READY] = { "display-ready", 1, 1, SHARED, BOTH },
+        [WAIT_LOST] = { "desktop-wait-lost", 1, 1, SHARED, BOTH },
+        [LOCKS] = { "locks", 2, 2, SHARED, BOTH },
         [GO_HOME] = { "home", 1, ANY, SCREENS, DISPATCH_NORMAL },
         [LOCK] = { "lock", 1, ANY, SCREENS, DISPATCH_NORMAL },
         [IDLE_LOCK] = { "idle-lock", 1, 1, FRONT, DISPATCH_NORMAL },
         [BLANK] = { "idle-blanked", 1, 1, FRONT, DISPATCH_NORMAL },
-        [UNBLANK] = { "idle-unblanked", 1, 1, SEAT, DISPATCH_NORMAL },
+        [UNBLANK] = { "idle-unblanked", 1, 1, SHARED, DISPATCH_NORMAL },
         [POWER_LOST] = { "idle-power-lost", 1, 1, FRONT, DISPATCH_NORMAL },
         [LOCKED] = { "locked", 1, ANY, LOCKER, DISPATCH_NORMAL },
         [SWITCH] = { "switch", 2, 2, SCREENS, DISPATCH_NORMAL },
         [HOLD] = { "hold", 2, 2, LINK, DISPATCH_NORMAL },
         [CAPS] = { "caps", 2, 2, LINK, DISPATCH_NORMAL },
-        [TABLET] = { "tablet", 2, 2, SCREENS | SEAT, DISPATCH_NORMAL },
+        [TABLET] = { "tablet", 2, 2, SCREENS | SHARED, DISPATCH_NORMAL },
         [REBOOT] = { "reboot", 1, ANY, 0, DISPATCH_NORMAL },
         [POWEROFF] = { "poweroff", 1, ANY, 0, DISPATCH_NORMAL },
     };
@@ -3943,14 +3944,14 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     }
     if (n < route[verb].min || n > route[verb].max) return 0;
     int roles = (f == &home ? HOME : 0) | (f == &locker ? LOCKER : 0) |
-                (f->shared_display ? SEAT : 0) | (f->screens ? SCREENS : 0) |
+                (f->seat || f->shared_display ? SEAT : 0) | (f->shared_display ? SHARED : 0) | (f->screens ? SCREENS : 0) |
                 (f->shared_display && f->screens && f == top(display_front) ? FRONT : 0) |
                 (strcmp(f->name, "search") == 0 ? SEARCH : 0) |
                 (strcmp(f->name, "extdisplay") == 0 && f->stop_deadline <= 0 ? LINK : 0);
     if (route[verb].role && !(roles & route[verb].role)) return 0;
     if (phase == DISPATCH_RELEASE) {
-        if (nfds && (f->shared_display || verb == DESKTOP_OPEN || verb == RELEASED)) return 0;
-        if (f->shared_display && (verb == DESKTOP_OPEN || verb == APPS || verb == TASKS)) return 0;
+        if (nfds && (f->seat || f->shared_display || verb == DESKTOP_OPEN || verb == RELEASED)) return 0;
+        if ((f->seat || f->shared_display) && (verb == DESKTOP_OPEN || verb == APPS || verb == TASKS)) return 0;
         if ((verb == APPS || verb == TASKS) && n != 1) return 0;
     }
     switch (verb) {
@@ -4108,7 +4109,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         break;
     }
     case POINTER:
-        if (!f->shared_display) {
+        if (!(f->seat || f->shared_display)) {
             f->pointer_wanted = 1;
             pointer_place();
         }

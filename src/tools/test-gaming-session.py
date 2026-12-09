@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Static contract checks for the gamescope gaming session module and wrapper."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+FORBIDDEN_NAMES = (
+    "nvidia",
+    "intel",
+    "amd",
+    "radeon",
+    "steam deck",
+    "jupiter",
+    "galileo",
+    "lenovo",
+    "thinkpad",
+    "x230",
+    "gpd",
+    "omen",
+    "pocket",
+)
+
+
+class GamingSessionStatic(unittest.TestCase):
+    def test_modules_json_gaming_entry(self):
+        modules = json.loads((SOURCE / "link/modules.json").read_text(encoding="utf-8"))
+        self.assertIn("gaming", modules)
+        entry = modules["gaming"]
+        self.assertEqual(entry["packages"][0], "gamescope-session-locachy")
+        self.assertEqual(entry["gpu"], "vulkan32")
+        cmd = entry["rc"]["program_gaming"]
+        self.assertTrue(cmd.startswith("/usr/local/bin/locachy-seat "), cmd)
+        self.assertTrue(cmd.endswith("/usr/local/lib/locachy/gaming-session"), cmd)
+
+    def test_gpu_drivers_vulkan32_mapping(self):
+        table = json.loads((SOURCE / "link/gpu-drivers.json").read_text(encoding="utf-8"))
+        self.assertIn("vulkan32", table)
+        vulkan32 = table["vulkan32"]
+        self.assertIsInstance(vulkan32, dict)
+        self.assertTrue(vulkan32)
+        for driver, pkgs in vulkan32.items():
+            with self.subTest(driver=driver):
+                self.assertIsInstance(pkgs, list)
+                self.assertTrue(pkgs)
+                for pkg in pkgs:
+                    self.assertIsInstance(pkg, str)
+                    self.assertTrue(pkg.startswith("lib32-"), f"{driver}: {pkg}")
+
+    def test_gaming_session_has_no_vendor_or_machine_names(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        lower = text.lower()
+        for word in FORBIDDEN_NAMES:
+            with self.subTest(word=word):
+                self.assertNotIn(word, lower)
+
+    def test_gaming_session_netns_seat_and_no_systemd_or_kde(self):
+        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
+        self.assertIn("/usr/local/bin/locachy-net", text)
+        self.assertNotIn("ip netns exec", text)
+        self.assertIn("SEATD_SOCK", text)
+        lower = text.lower()
+        for forbidden in ("systemd", "kwriteconfig", "pkexec"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, lower)
+
+    def test_gamepad_udev_rules_have_no_vendor_ids(self):
+        text = (SOURCE / "link/93-locachy-gamepads.rules").read_text(encoding="utf-8")
+        for line in text.splitlines():
+            for forbidden in ("idVendor", "idProduct", "ATTRS{"):
+                self.assertNotIn(forbidden, line)
+
+    def test_make_sh_installs_gaming_session_and_gamepad_rules(self):
+        make = (SOURCE / "make.sh").read_text(encoding="utf-8")
+        self.assertRegex(make, r"\bgaming-session\b")
+        self.assertIn("93-locachy-gamepads.rules", make)
+        self.assertIn("/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules", make)
+
+    def test_bilingual_docs_exist(self):
+        for name in ("GAMING.md", "GAMING.zh.md"):
+            doc = SOURCE / "tools" / name
+            with self.subTest(doc=name):
+                self.assertTrue(doc.is_file())
+                self.assertTrue(doc.read_text(encoding="utf-8").strip())
+
+    def test_gaming_session_bash_syntax_and_safe_env_loader(self):
+        script = SOURCE / "link/gaming-session"
+        res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with tempfile.TemporaryDirectory(prefix="locachy-gaming-env-") as tmp:
+            pwn = Path(tmp) / "pwned"
+            env_file = Path(tmp) / "gamescope-environment"
+            env_file.write_text(
+                f"DISPLAY=:1\n"
+                f"GAMESCOPE_WAYLAND_DISPLAY=gamescope-0\n"
+                f"STEAM_NOTE=hello world $(touch {pwn})\n"
+                f"UID=0\n"
+                f"123BAD=nope\n"
+                f"NOT_AN_ASSIGNMENT\n",
+                encoding="utf-8",
+            )
+            # Extract and test load_gamescope_env without executing the wrapper's main body.
+            body = script.read_text(encoding="utf-8")
+            start = body.index("load_gamescope_env()")
+            end = body.index("\nrun_as_user()", start)
+            probe = body[start:end] + (
+                f'\nload_gamescope_env "{env_file}"\n'
+                'printf "%s\\n%s\\n%s\\n" "$DISPLAY" "$GAMESCOPE_WAYLAND_DISPLAY" "$STEAM_NOTE"\n'
+            )
+            out = subprocess.run(["bash", "-eu", "-c", probe], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertFalse(pwn.exists(), "load_gamescope_env executed command substitution")
+            self.assertEqual(
+                out.stdout.splitlines(),
+                [":1", "gamescope-0", f"hello world $(touch {pwn})"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

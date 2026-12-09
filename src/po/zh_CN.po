@@ -760,6 +760,15 @@ msgstr ""
 "无界面计算节点：无 root 系统容器（Podman、crun）、微型虚拟机（qemu-base、"
 "virtiofsd）与 YAML 格式的 CDI GPU 规范（python-yaml）"
 
+#. TRANSLATORS: link/modules.json, module gaming
+#: po/modules.json.c
+msgid ""
+"Steam Big Picture gaming session in its own gamescope compositor (gamescope-"
+"session-locachy, gamescope, steam, mangohud)"
+msgstr ""
+"独立 gamescope 合成器中的 Steam Big Picture 游戏会话（gamescope-session-"
+"locachy、gamescope、steam、mangohud）"
+
 #: progs/archive-proto.h
 msgid "Tar archive (gzip-compressed)"
 msgstr "Tar 归档（gzip 压缩）"

@@ -1,0 +1,58 @@
+# Gaming session
+
+[中文](GAMING.zh.md)
+
+The optional `gaming` module runs Steam Big Picture in its own full-screen `gamescope` Wayland compositor under `locachy-seat`, managed by process 1 as its own frame rather than as a window on the shared `labwc` desktop.
+
+## What the module installs
+
+`link/modules.json` defines `gaming` with:
+
+- `gamescope-session-locachy`: the adapted `/usr/lib/steamos/gamescope-session` and `/usr/lib/steamos/steam-launcher` scripts.
+- `gamescope`, `steam`, and `mangohud`.
+- The 32-bit Vulkan user-space driver for each GPU bound to a kernel driver on the machine, selected automatically from `link/gpu-drivers.json` (`vulkan32`) by `locachy-pkg`.
+
+Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming="/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"` in `/etc/locachy/rc.conf`.
+
+## Requirements
+
+- **Multilib repository**: `repo_multilib` must be enabled (the default unless set to `"0"` in `/etc/locachy/rc.conf` or turned off under **Settings → Software & Updates → Software Sources**). Both `steam` and the `lib32-*` Vulkan packages come from `multilib`.
+- **Network namespace**: the session enters `locachy-net` and refuses to start if `/run/netns/locachy-net` is absent; it never falls back to a direct host connection.
+- **Audio**: if the optional `audio` module is running, the wrapper binds `/run/pipewire/restricted` and `/run/pulse/restricted` into the session's private runtime directory. If either directory is absent, it warns on stderr and continues without that audio socket.
+
+## Installing and starting
+
+1. Open **Settings → Software & Updates → Optional Components** and install `gaming`.
+2. Return to **Home**; `gaming` appears in the **Programs** list once the module is installed.
+3. Select `gaming` to start the full-screen `gamescope` session. Process 1 manages its cgroup and seat transitions like any other frame: pressing the home key (`Super+Esc` or the configured `key_home`) switches back to Home. Exiting Steam ends the `gamescope` session cleanly and returns to Home.
+
+## Session isolation and device access
+
+`link/gaming-session` runs as root inside process 1's frame cgroup under `locachy-seat`, then drops privileges to the primary user (`uid 1000`, using that account's primary gid and home from `passwd`):
+
+- Enters `locachy-net` (`ip netns exec locachy-net`) and creates a private mount namespace (`unshare --mount --propagation slave`) with a `0700` tmpfs on `/run/user/<uid>`.
+- Transfers ownership of `SEATD_SOCK` (validated under `/run/locachy/seat-*.sock`, non-symlink) to the user (`0600`) before dropping privileges, and raises the hard and soft open-file limits to `524288`.
+- Grants only the existing groups from `video`, `render`, and `input` via `setpriv --reset-env`, sets `XDG_CURRENT_DESKTOP=gamescope` and `XDG_SESSION_TYPE=wayland`, and starts a private `dbus-daemon --session` at `$XDG_RUNTIME_DIR/bus` rather than connecting to root's bus.
+- Supervises `/usr/lib/steamos/gamescope-session` in its own process group, waits up to 30 s for `$XDG_RUNTIME_DIR/gamescope-environment` (verified as a regular file owned by the user), loads its `KEY=VALUE` entries line-by-line without shell evaluation, optionally starts `mangoapp` when installed, and runs `/usr/lib/steamos/steam-launcher`. When either `steam-launcher` or `gamescope-session` exits, the wrapper stops `mangoapp`, sends `SIGTERM` to the `gamescope-session` process group (10 s wait, then `SIGKILL`), stops `dbus-daemon`, and exits.
+- Generic udev rules (`link/93-locachy-gamepads.rules`, installed to `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`) grant `GROUP="input"`, `MODE="0660"` on `uinput` and joystick `hidraw`/`event*` nodes so gamepads and Steam Input work without `logind` `uaccess` tags and without vendor or product ID tables.
+
+## Differences from upstream CachyOS gamescope-session
+
+Upstream CachyOS `gamescope-session` assumes a systemd and KDE Plasma desktop environment plus device-specific handheld hooks. The following parts are intentionally cut:
+
+- **systemd user units and `systemctl` lifecycle**: LOCachy does not run systemd; `locachy-seat` and `gaming-session` supervise the compositor, private session bus, and launcher directly within process 1's cgroup.
+- **KDE Plasma / desktop switching (`kwriteconfig`, session logouts)**: LOCachy switches between Home, the shared `labwc` desktop, and the gaming session through process 1 rather than logging out into another display manager.
+- **Board-name and vendor branches**: LOCachy production code never branches on machine, board, or vendor names; machine-specific hardware policy belongs in machine profiles and generic interfaces.
+- **Automatic deletion of games**: destructive operations on user data are never run automatically.
+- **Fan and LED toggles**: device-specific thermal and lighting controls are omitted from the gaming wrapper.
+
+## Verification status
+
+Not yet verified on real hardware or in a VM:
+
+- Launching `gamescope` under `locachy-seat` on a real GPU (DRM master handover, scanout, and returning to Home).
+- Signing in and running Steam Big Picture, 32-bit Vulkan games, and MangoHud inside `locachy-net`.
+- PipeWire/PulseAudio sound playback through the bound restricted sockets.
+- Physical gamepad and Steam Input detection via `93-locachy-gamepads.rules`.
+
+Automated unit and contract checks (`tools/test-gaming-session.py`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover process 1 seat handoff/freezing, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation, `vulkan32` and `repo_multilib` package resolution, and safe `gamescope-environment` parsing.

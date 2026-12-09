@@ -1,0 +1,322 @@
+#!/bin/bash
+# gaming-session: root-side wrapper run under locachy-seat from process 1's
+# frame cgroup ("/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session").
+# Enters locachy-net (fail closed), creates a private /run/user/<uid> tmpfs
+# with restricted audio sockets bound in, hands SEATD_SOCK to uid 1000, raises
+# open-file limits, drops privileges to uid 1000 with video/render/input
+# supplementary groups, starts a private session D-Bus, supervises
+# gamescope-session, and runs steam-launcher in the foreground.
+set -eu
+
+die() {
+    printf 'gaming-session: %s\n' "$1" >&2
+    exit "${2:-1}"
+}
+
+warn() {
+    printf 'gaming-session: %s\n' "$1" >&2
+}
+
+is_zombie() {
+    local stat state
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    read -r state _ <<<"${stat##*) }"
+    [ "$state" = Z ]
+}
+
+# Parse raw `env` output (KEY=VALUE lines, unquoted) without shell evaluation.
+load_gamescope_env() {
+    local file=$1 line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line == *=* ]] || continue
+        key=${line%%=*}
+        val=${line#*=}
+        [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        case "$key" in
+            UID|EUID|PPID|SHELLOPTS|BASHOPTS|BASH_*|SHLVL|PWD|OLDPWD|_) continue ;;
+        esac
+        export "$key=$val"
+    done <"$file"
+}
+
+run_as_user() {
+    local uid=$1
+    local bus_sock="$XDG_RUNTIME_DIR/bus"
+    local env_file="$XDG_RUNTIME_DIR/gamescope-environment"
+    local dbus_pid= gs_pid= mango_pid= steam_pid= cleanup_done=0
+    local i rc gs_rc steam_status env_ready=0
+
+    stop_steam() {
+        local j
+        [ -n "$steam_pid" ] || return 0
+        if [ -e "/proc/$steam_pid" ] && ! is_zombie "$steam_pid"; then
+            kill -TERM "$steam_pid" 2>/dev/null || true
+            for ((j = 0; j < 50; j++)); do
+                if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
+                    break
+                fi
+                sleep 0.1
+            done
+            if [ -e "/proc/$steam_pid" ] && ! is_zombie "$steam_pid"; then
+                kill -KILL "$steam_pid" 2>/dev/null || true
+            fi
+        fi
+        wait "$steam_pid" 2>/dev/null || true
+        steam_pid=
+    }
+
+    stop_gamescope() {
+        local j reaped=0
+        [ -n "$gs_pid" ] || return 0
+        kill -TERM -- -"$gs_pid" 2>/dev/null || kill -TERM "$gs_pid" 2>/dev/null || true
+        for ((j = 0; j < 100; j++)); do
+            if [ "$reaped" = 0 ]; then
+                if ! [ -e "/proc/$gs_pid" ] || is_zombie "$gs_pid"; then
+                    wait "$gs_pid" 2>/dev/null || true
+                    reaped=1
+                fi
+            fi
+            if [ "$reaped" = 1 ] && ! kill -0 -- -"$gs_pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+        if [ "$reaped" = 0 ] || kill -0 -- -"$gs_pid" 2>/dev/null; then
+            kill -KILL -- -"$gs_pid" 2>/dev/null || kill -KILL "$gs_pid" 2>/dev/null || true
+            [ "$reaped" = 1 ] || wait "$gs_pid" 2>/dev/null || true
+        fi
+        gs_pid=
+    }
+
+    cleanup() {
+        [ "$cleanup_done" = 0 ] || return 0
+        cleanup_done=1
+        stop_steam
+        if [ -n "$mango_pid" ]; then
+            kill -TERM "$mango_pid" 2>/dev/null || true
+            wait "$mango_pid" 2>/dev/null || true
+            mango_pid=
+        fi
+        stop_gamescope
+        if [ -n "$dbus_pid" ]; then
+            kill -TERM "$dbus_pid" 2>/dev/null || true
+            wait "$dbus_pid" 2>/dev/null || true
+            dbus_pid=
+        fi
+    }
+
+    trap cleanup EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+
+    rm -f "$bus_sock" "$env_file"
+    dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
+    dbus_pid=$!
+    for ((i = 0; i < 200; i++)); do
+        if [ -S "$bus_sock" ]; then
+            break
+        fi
+        if ! [ -e "/proc/$dbus_pid" ] || is_zombie "$dbus_pid"; then
+            rc=0
+            wait "$dbus_pid" || rc=$?
+            dbus_pid=
+            die "session dbus-daemon exited before creating $bus_sock (status $rc)"
+        fi
+        sleep 0.05
+    done
+    [ -S "$bus_sock" ] || die "session dbus-daemon did not create $bus_sock in time"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_sock"
+
+    setsid /usr/lib/steamos/gamescope-session &
+    gs_pid=$!
+
+    for ((i = 0; i < 300; i++)); do
+        if ! [ -e "/proc/$gs_pid" ] || is_zombie "$gs_pid"; then
+            gs_rc=0
+            wait "$gs_pid" || gs_rc=$?
+            gs_pid=
+            die "gamescope-session exited before writing $env_file (status $gs_rc)"
+        fi
+        if [ -L "$env_file" ] || { [ -e "$env_file" ] && [ ! -f "$env_file" ]; }; then
+            stop_gamescope
+            die "$env_file is not a regular file"
+        fi
+        if [ -f "$env_file" ]; then
+            if [ ! -O "$env_file" ]; then
+                stop_gamescope
+                die "$env_file is not owned by uid $uid"
+            fi
+            if [ -s "$env_file" ]; then
+                env_ready=1
+                break
+            fi
+        fi
+        sleep 0.1
+    done
+    if [ "$env_ready" != 1 ]; then
+        stop_gamescope
+        die "gamescope-session did not write $env_file within 30 s"
+    fi
+
+    load_gamescope_env "$env_file"
+    [ -n "${DISPLAY:-}" ] || [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] || {
+        stop_gamescope
+        die "$env_file exported neither DISPLAY nor GAMESCOPE_WAYLAND_DISPLAY"
+    }
+
+    if command -v mangoapp >/dev/null 2>&1; then
+        mangoapp &
+        mango_pid=$!
+    fi
+
+    steam_status=0
+    /usr/lib/steamos/steam-launcher &
+    steam_pid=$!
+    wait -n "$steam_pid" "$gs_pid" || steam_status=$?
+    if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
+        wait "$steam_pid" || steam_status=$?
+        steam_pid=
+    fi
+
+    cleanup
+    exit "$steam_status"
+}
+
+run_in_ns() {
+    local self=$1 uid=$2 gid=$3 home=$4 group_opt=$5 seat_sock=$6 seat_backend=$7
+    local wlr_drm=$8 xkb_layout=$9 xkb_model=${10} xkb_variant=${11} xkb_options=${12}
+    local run="/run/user/$uid"
+    local pw_sockets=/run/pipewire/restricted
+    local pulse_sockets=/run/pulse/restricted
+    local pulse_server=
+    local env_args=()
+
+    [ "$(id -u)" = 0 ] || die "--in-ns requires root"
+    [ ! -L "$run" ] || die "$run is a symbolic link"
+    install -d -m 0755 /run/user
+    install -d -o "$uid" -g "$gid" -m 0700 "$run"
+    mount -t tmpfs -o "mode=0700,uid=$uid,gid=$gid,nosuid,nodev" runtime "$run" ||
+        die "cannot mount private tmpfs on $run"
+
+    if [ -d /run/locachy/docs ]; then
+        mount -t tmpfs -o mode=0755,size=4k,nosuid,nodev,noexec hidden /run/locachy/docs ||
+            die "cannot hide /run/locachy/docs"
+    fi
+
+    if [ -d "$pw_sockets" ] || [ -d "$pulse_sockets" ]; then
+        install -d -o "$uid" -g "$gid" -m 0700 "$run/locachy-sound"
+    fi
+    if [ -d "$pw_sockets" ]; then
+        install -d -m 0755 "$run/locachy-sound/pipewire"
+        mount --bind -o ro "$pw_sockets" "$run/locachy-sound/pipewire" ||
+            die "cannot bind $pw_sockets into $run"
+        ln -s locachy-sound/pipewire/pipewire-0 "$run/pipewire-0"
+        chown -h "$uid:$gid" "$run/pipewire-0"
+    else
+        warn "$pw_sockets is absent; continuing without PipeWire audio"
+    fi
+    if [ -d "$pulse_sockets" ]; then
+        install -d -m 0755 "$run/locachy-sound/pulse"
+        mount --bind -o ro "$pulse_sockets" "$run/locachy-sound/pulse" ||
+            die "cannot bind $pulse_sockets into $run"
+        install -d -o "$uid" -g "$gid" -m 0700 "$run/pulse"
+        ln -s ../locachy-sound/pulse/native "$run/pulse/native"
+        chown -h "$uid:$gid" "$run/pulse/native"
+        pulse_server="unix:$run/pulse/native"
+    else
+        warn "$pulse_sockets is absent; continuing without PulseAudio audio"
+    fi
+
+    env_args=(
+        "XDG_RUNTIME_DIR=$run"
+        "XDG_CURRENT_DESKTOP=gamescope"
+        "XDG_SESSION_DESKTOP=gamescope"
+        "XDG_SESSION_TYPE=wayland"
+        "XDG_SEAT=seat0"
+        "LIBSEAT_BACKEND=$seat_backend"
+        "SEATD_SOCK=$seat_sock"
+    )
+    [ -z "$pulse_server" ] || env_args+=("PULSE_SERVER=$pulse_server")
+    [ -z "$wlr_drm" ] || env_args+=("WLR_DRM_DEVICES=$wlr_drm")
+    [ -z "$xkb_layout" ] || env_args+=("XKB_DEFAULT_LAYOUT=$xkb_layout")
+    [ -z "$xkb_model" ] || env_args+=("XKB_DEFAULT_MODEL=$xkb_model")
+    [ -z "$xkb_variant" ] || env_args+=("XKB_DEFAULT_VARIANT=$xkb_variant")
+    [ -z "$xkb_options" ] || env_args+=("XKB_DEFAULT_OPTIONS=$xkb_options")
+
+    cd "$home" || die "cannot change directory to $home"
+    exec setpriv --reuid="$uid" --regid="$gid" "$group_opt" --reset-env -- \
+        env "${env_args[@]}" "$self" --as-user "$uid"
+}
+
+case "${1:-}" in
+--as-user)
+    shift
+    [ $# -eq 1 ] || die "internal usage: --as-user UID"
+    run_as_user "$1"
+    ;;
+--in-ns)
+    shift
+    [ $# -eq 12 ] || die "internal usage: --in-ns ARGS"
+    run_in_ns "$@"
+    ;;
+esac
+
+self=$0
+case "$self" in
+/*) ;;
+*) self="$(pwd)/$self" ;;
+esac
+
+entry=$(getent passwd 1000) || die "no user with uid 1000"
+uid=1000
+gid=$(printf '%s\n' "$entry" | cut -d: -f4)
+home=$(printf '%s\n' "$entry" | cut -d: -f6)
+[ -n "$gid" ] && [ -n "$home" ] || die "incomplete passwd entry for uid 1000"
+[ -d "$home" ] || die "home directory $home does not exist"
+
+[ -n "${SEATD_SOCK:-}" ] || die "SEATD_SOCK is not set"
+case "$SEATD_SOCK" in
+/run/locachy/seat-*.sock) ;;
+*) die "SEATD_SOCK ($SEATD_SOCK) is outside /run/locachy/seat-*.sock" ;;
+esac
+[ ! -L "$SEATD_SOCK" ] && [ -S "$SEATD_SOCK" ] || die "SEATD_SOCK ($SEATD_SOCK) is not a socket"
+
+locachy_net=/usr/local/bin/locachy-net
+[ -x "$locachy_net" ] || locachy_net="$(dirname "$self")/locachy-net"
+[ -x "$locachy_net" ] || die "required command locachy-net is not installed"
+
+for bin in unshare setpriv setsid dbus-daemon; do
+    command -v "$bin" >/dev/null 2>&1 || die "required command $bin is not installed"
+done
+[ -x /usr/lib/steamos/gamescope-session ] ||
+    die "/usr/lib/steamos/gamescope-session is not installed or not executable"
+[ -x /usr/lib/steamos/steam-launcher ] ||
+    die "/usr/lib/steamos/steam-launcher is not installed or not executable"
+
+chown -h "$uid:$gid" "$SEATD_SOCK" || die "cannot chown $SEATD_SOCK to $uid:$gid"
+chmod 0600 "$SEATD_SOCK" || die "cannot chmod 0600 $SEATD_SOCK"
+
+group_list=
+for g in video render input; do
+    if getent group "$g" >/dev/null 2>&1; then
+        group_list="${group_list:+$group_list,}$g"
+    else
+        warn "group $g does not exist; continuing without it"
+    fi
+done
+if [ -n "$group_list" ]; then
+    group_opt="--groups=$group_list"
+else
+    group_opt="--clear-groups"
+fi
+
+if ! ulimit -Hn 524288 2>/dev/null; then
+    warn "cannot raise hard open-file limit to 524288; using $(ulimit -Hn)"
+fi
+ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || warn "cannot raise soft open-file limit to hard limit"
+
+exec "$locachy_net" unshare --mount --propagation slave \
+    "$self" --in-ns "$self" "$uid" "$gid" "$home" "$group_opt" "$SEATD_SOCK" \
+    "${LIBSEAT_BACKEND:-seatd}" "${WLR_DRM_DEVICES:-}" \
+    "${XKB_DEFAULT_LAYOUT:-}" "${XKB_DEFAULT_MODEL:-}" \
+    "${XKB_DEFAULT_VARIANT:-}" "${XKB_DEFAULT_OPTIONS:-}"

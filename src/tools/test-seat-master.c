@@ -4,28 +4,46 @@
 #define _GNU_SOURCE
 #endif
 #include <stdarg.h>
+#include <sys/ioctl.h>
+#include "base.h"
+#include "internal.h"
 static int fake_ioctl(int fd, unsigned long request, ...);
 static double fixture_uptime(void);
+static void test_say(const char *fmt, ...);
+static int test_control_send(int fd, const char *msg, size_t len, const int *fds, int n);
+static int test_control_send_fields(int fd, const char *const *fields);
+static int test_control_fields(char *msg, int len, char **fields, int max);
+static int test_control_recv(int fd, char *msg, size_t size, int *fds, int *n);
 #define ioctl fake_ioctl
 #define uptime fixture_uptime
+#define say test_say
+#define control_send test_control_send
+#define control_send_fields test_control_send_fields
+#define control_fields test_control_fields
+#define control_recv test_control_recv
 #define main seat_main
 #include "../progs/seat.c"
 #undef main
+#undef control_recv
+#undef control_fields
+#undef control_send_fields
+#undef control_send
+#undef say
 #undef uptime
 #undef ioctl
 #include <assert.h>
 
 static int acquire_fail, drop_fail, drops, acquires, reply_ok;
 static double ticks;
-void say(const char *fmt, ...) { (void)fmt; }
+static void test_say(const char *fmt, ...) { (void)fmt; }
 static double fixture_uptime(void) { ticks += 0.02; return ticks; }
-int control_send(int fd, const char *msg, size_t len, const int *fds, int n)
+static int test_control_send(int fd, const char *msg, size_t len, const int *fds, int n)
 { (void)fd; (void)fds; assert(n == 0 && len == 6 && strcmp(msg, "master") == 0); return 0; }
-int control_send_fields(int fd, const char *const *fields)
+static int test_control_send_fields(int fd, const char *const *fields)
 { (void)fd; (void)fields; assert(0 && "unexpected desktop message"); return -1; }
-int control_fields(char *msg, int len, char **fields, int max)
+static int test_control_fields(char *msg, int len, char **fields, int max)
 { (void)msg; (void)len; (void)fields; (void)max; assert(0 && "unexpected desktop message"); return 0; }
-int control_recv(int fd, char *msg, size_t size, int *fds, int *n)
+static int test_control_recv(int fd, char *msg, size_t size, int *fds, int *n)
 { (void)fd; (void)fds; *n = 0; snprintf(msg, size, "%s", reply_ok ? "mastered" : "master-error"); return (int)strlen(msg); }
 static int fake_ioctl(int fd, unsigned long request, ...)
 {
@@ -66,6 +84,12 @@ int main(void)
     drop_fail = 0;
     assert(drop_all_devices() == 0);
     puts("PASS acquire failure returns partial ownership; release has one bounded deadline");
+    char sock[64];
+    seat_socket_path(1, 4242, sock, sizeof sock);
+    assert(strcmp(sock, "/run/user/0/seatd.sock") == 0);
+    seat_socket_path(0, 4242, sock, sizeof sock);
+    assert(strcmp(sock, "/run/locachy/seat-4242.sock") == 0);
+    puts("PASS non-labwc seats bind per-pid sockets under /run/locachy without colliding with labwc");
     puts("ALL PASSED");
     return 0;
 }

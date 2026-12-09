@@ -333,7 +333,8 @@ def gpu_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
 
 
 def _gpu_packages(kind, drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
-    table = gpu_driver_table().get(kind, {})
+    all_tables = gpu_driver_table()
+    table = all_tables.get(kind, {})
     installed = None
     found = []
     for driver, _ in gpu_drivers(drm, pci):
@@ -343,11 +344,11 @@ def _gpu_packages(kind, drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
             pkg = installed_provider(name, installed)
             if pkg not in found:
                 found.append(pkg)
-    return found
+    return found or list(all_tables.get(f"{kind}_fallback", ()))
 
 
 def gpu_vulkan_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
-    return _gpu_packages("vulkan", drm, pci) or list(gpu_driver_table().get("vulkan_fallback", []))
+    return _gpu_packages("vulkan", drm, pci)
 
 
 def gpu_vaapi_drivers(drm="/sys/class/drm", pci="/sys/bus/pci/devices"):
@@ -409,9 +410,31 @@ def needed_gpu_packages(repo_pkgs, aur_pkgs, installed=None):
     return [d for d in dict.fromkeys(wanted) if d not in installed]
 
 
+def _prepare_git_recipe(name, baseline_dir):
+    """Pin and activate a provider 'git' recipe candidate before locachy-build --local."""
+    upstream = helper_module("locachy_upstream")
+    if not upstream.is_git_tracked(baseline_dir):
+        return True
+    try:
+        lock_path = upstream.prepare_git_candidate(name, baseline_dir, LOCAL_RECORDS, net=in_net)
+        upstream.activate_git_candidate(lock_path, name, baseline_dir, LOCAL_RECORDS)
+        upstream.validate_git_candidate(lock_path, name, baseline_dir, LOCAL_RECORDS)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"locachy-pkg: preparing git recipe {name} failed: {e}", file=sys.stderr)
+        return False
+    return True
+
+
 def install_missing(missing, tracked, installed=()):
     """Install declared leaves that are not installed, with their dependencies;
     sync and apply share this. Nothing is removed here."""
+    if read_conf(RC_CONF).get("repo_multilib") == "0":
+        need_ml = sorted(mod for mod, entry in module_definitions().items()
+                         if entry.get("multilib") and set(entry.get("packages") or ()) & set(missing))
+        if need_ml:
+            print(f"locachy-pkg: {', '.join(need_ml)} requires the multilib repository "
+                  "(enable multilib in Settings -> Software Sources)", file=sys.stderr)
+            return False
     repo_pkgs, aur_pkgs, local_pkgs = [], [], []
     recipes = local_recipes(build=False)
     local, outputs = local_names(recipes), recipe_outputs()
@@ -443,9 +466,13 @@ def install_missing(missing, tracked, installed=()):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-pkg: initial tracked install failed: {e}", file=sys.stderr)
             return False
+    baselines = baseline_recipes() if any(p not in tracked for p in local_pkgs) else {}
     for p in local_pkgs:
-        if p not in tracked and not run([BUILD_TOOL, "-i", "--local", p]):
-            return False
+        if p not in tracked:
+            if p in baselines and not _prepare_git_recipe(p, baselines[p]):
+                return False
+            if not run([BUILD_TOOL, "-i", "--local", p]):
+                return False
     if aur_pkgs:
         if not os.path.isfile(BUILD_TOOL):
             sys.stderr.write(f"locachy-pkg: cannot build AUR packages: {' '.join(aur_pkgs)}\n")
@@ -487,9 +514,12 @@ def cmd_sync(first_install=False, install=True):
     recipes = local_recipes(build=False) if install else {}
     dirty = [(n, r) for n, r in (local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else [])
              if n not in tracked]
+    baselines = baseline_recipes() if dirty else {}
     for name, reason in dirty:
         print(f"===> Rebuilding local package {name}: {reason}")
-        if name not in recipes:
+        if name in baselines and not _prepare_git_recipe(name, baselines[name]):
+            return 1
+        if name not in recipes and name not in baselines:
             print(f"locachy-pkg: local recipe for {name} is missing", file=sys.stderr)
             return 1
         if not run([BUILD_TOOL, "-i", "-r", "--local", name]):
@@ -915,10 +945,13 @@ STALE_TRACKED = {}
 def local_recipes(build=True):
     """Use the same promoted effective recipe for info/status/sync as builds."""
     recipes = dict(baseline_recipes())
-    tracked = tracked_recipes(recipes)
-    if tracked:
+    resolve = dict(tracked_recipes(recipes))
+    for name, baseline in recipes.items():
+        if name not in resolve and os.path.isfile(os.path.join(baseline, "upstream.json")):
+            resolve[name] = baseline
+    if resolve:
         upstream = helper_module("locachy_upstream")
-        for name, baseline in list(tracked.items()):
+        for name, baseline in list(resolve.items()):
             try:
                 recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
                 STALE_TRACKED.pop(name, None)
@@ -1681,6 +1714,23 @@ def plan(check_source=True, apps_commit=None):
         for name, baseline in tracked.items():
             recipes[name] = (candidates[name]["recipe_dir"] if name in candidates
                              else str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS)))
+        for name, baseline in baselines.items():
+            if name in tracked or name not in host or not os.path.isfile(os.path.join(baseline, "upstream.json")):
+                continue
+            if upstream is None:
+                upstream = helper_module("locachy_upstream")
+            try:
+                recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
+                STALE_TRACKED.pop(name, None)
+            except upstream.UpstreamError as e:
+                try:
+                    lock_path = upstream.prepare_git_candidate(name, baseline, LOCAL_RECORDS, net=in_net)
+                    upstream.validate_git_candidate(lock_path, name, baseline, LOCAL_RECORDS)
+                    recipes[name] = str(lock_path.parent / "recipe")
+                    STALE_TRACKED.pop(name, None)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    del recipes[name]
+                    STALE_TRACKED[name] = str(e)
         local_owned = local_names(recipes)
         local_rebuildable = local_owned - recipe_outputs(baselines).keys()
         declared = [n for n in declared_missing(host) if n in newest and n not in local_owned]
@@ -1712,7 +1762,8 @@ def plan(check_source=True, apps_commit=None):
                                             aur=aur_snapshot_entries(host_aur_planned, host, aur, aur_blockers))
         host_changes = any(r[0] == "host" for r in rows)
         for n in sorted(local_rebuildable & host.keys()):
-            reason = local_rebuild_reason(n, recipes[n], host[n], recipes) if n in recipes else "local recipe is missing"
+            reason = local_rebuild_reason(n, recipes[n], host[n], recipes) if n in recipes else \
+                STALE_TRACKED.get(n, "local recipe is missing")
             if n in candidates:
                 cand = candidates[n]["candidate"]
                 if local_record(n).get("upstream_candidate") != cand["candidate_id"]:
@@ -1960,13 +2011,15 @@ def apply_target(t, rows):
             print(f"locachy-pkg: repository databases not published: {e}", file=sys.stderr)
             return False
         ok = run(["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], net=True)
-        recipes, installed = local_recipes(), local_packages(LOCAL_DB)
+        recipes, installed = local_recipes(build=False), local_packages(LOCAL_DB)
         local = {r[2] for r in mine if r[1] == "local"} | (
             {n for n, _ in local_rebuilds(recipes, installed)} if ok and local_names(recipes) else set())
         for name in sorted(local):
             if not ok:
                 break
-            if name not in recipes:
+            if name in baselines and not _prepare_git_recipe(name, baselines[name]):
+                return False
+            if name not in recipes and name not in baselines:
                 print(f"locachy-pkg: local recipe for {name} disappeared; not replaced from the AUR", file=sys.stderr)
                 return False
             ok = run([BUILD_TOOL, "-i", "-r", "--local", name])

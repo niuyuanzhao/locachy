@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "gamescope-session-locachy",
+  "provider": "git",
+  "repository": "https://github.com/CachyOS/CachyOS-PKGBUILDS.git",
+  "branch": "master",
+  "pkgbuild": "handheld/gamescope-session-cachyos/PKGBUILD",
+  "upstream_files": ["handheld/gamescope-session-cachyos/PKGBUILD"],
+  "packages": ["gamescope-session-locachy"],
+  "patch_revision": 1,
+  "adapter": "adapter.sh",
+  "inputs": []
+}

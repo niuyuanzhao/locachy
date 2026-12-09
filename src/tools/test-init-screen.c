@@ -156,7 +156,13 @@ int screen_take_back(uint32_t lessee)
     }
     return restore_result;
 }
-int screen_drop_master(uint32_t lessee) { (void)lessee; return 0; }
+int screen_drop_master(uint32_t lessee)
+{
+    for (int i = 0; i < 4; i++) {
+        if (lessee_of[i] == lessee) lessee_of[i] = 0;
+    }
+    return 0;
+}
 int keys_lend(int *fds, int max)
 {
     int n = 0;
@@ -1300,6 +1306,75 @@ static void nonblocking_release_test(void)
     puts("PASS PID 1 screen release never blocks: slow reply finishes early, hung peer revokes, home_wait/restart_show defer cleanly");
 }
 
+static void exclusive_seat_test(void)
+{
+    reset(2, 0, 0);
+    struct frame *game = task(0, "locachy-seat");
+    snprintf(tasks[0].key, sizeof tasks[0].key, "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session");
+    game->seat = 1;
+    game->shared_display = 0;
+
+    /* Opening a non-labwc locachy-seat takes all screens exclusively as display_front. */
+    char *gargv[] = { "/usr/local/bin/locachy-seat", "/usr/local/lib/locachy/gaming-session", NULL };
+    assert(do_open(0, gargv) == 0);
+    assert(display_front == &tasks[0] && game->screens == 3 && !home.screens && !shared_display_task());
+
+    /* SEAT role authorizes MASTER, while SHARED-only IPC verbs are rejected. */
+    log_[0] = '\0';
+    tell(game, (const char *const[]){ "master", NULL });
+    assert(strstr(log_, "locachy-seat:mastered") != NULL);
+    log_[0] = '\0';
+    tell(game, (const char *const[]){ "display-ready", NULL });
+    assert(!game->display_ready);
+    tell(game, (const char *const[]){ "window", "files", NULL });
+    assert(!strstr(log_, "window-result"));
+    tell(game, (const char *const[]){ "pointer?", NULL });
+    assert(!game->pointer_wanted);
+
+    /* Direct KMS idle blanking must never fire while a seat owns DRM master. */
+    blank_after = 60;
+    blank_active_at = 0;
+    assert(idle_blank_at() < 0);
+
+    /* Super+Esc (K_HOME) is handled by PID 1 and freezes the non-labwc seat. */
+    keyboard_action(K_HOME);
+    assert(display_front == NULL && !game->screens && game->frozen && home.screens == 3);
+
+    /* Switching back thaws and restores exclusive display_front without stay_on_display. */
+    do_switch(0, 1);
+    assert(display_front == &tasks[0] && game->screens == 3 && !game->frozen && !stay_on_display);
+
+    /* Handoff to shared display (labwc) releases and freezes the gaming seat cleanly. */
+    struct frame *sh = desktop_fixture(1);
+    assert(do_open(-1, desktop_argv) == 0);
+    assert(display_front == &tasks[1] && sh->screens == 3 && !game->screens && game->frozen);
+
+    /* Super+L (K_ACT_LOCK) works while gaming seat is in front. */
+    assert(do_open(-1, gargv) == 0);
+    assert(display_front == &tasks[0] && game->screens == 3 && !sh->screens);
+    char *saved_lock = lock_argv[0];
+    lock_argv[0] = "/proc/self/exe";
+    keyboard_action(K_ACT_LOCK);
+    assert(locked && locker.pid > 0 && !game->screens && game->frozen);
+    kill(locker.pid, SIGKILL);
+    waitpid(locker.pid, NULL, 0);
+    reclaim(&locker);
+    close(locker.ctl);
+    rmdir(locker.cgroup);
+    locker.pid = 0;
+    unlock();
+    lock_argv[0] = saved_lock;
+
+    /* Reclaim force-kills a non-labwc seat whose DRM master cannot be reclaimed. */
+    assert(display_front == &tasks[0] && game->screens == 3);
+    restore_result = -1;
+    said[0] = '\0';
+    reclaim(game);
+    restore_result = 0;
+    assert(strstr(said, "ending locachy-seat to take the screens back") != NULL);
+    puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, freezes on Super+Esc/lock, and force-kills on stuck DRM");
+}
+
 int main(int argc, char **argv)
 {
     if (strcmp(argv[0], "/proc/self/exe") == 0) {
@@ -1321,6 +1396,7 @@ int main(int argc, char **argv)
     bar_states();
     extdisplay_caps_owner_test();
     nonblocking_release_test();
+    exclusive_seat_test();
     puts("ALL PASSED");
     return 0;
 }

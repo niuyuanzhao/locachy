@@ -87,6 +87,7 @@ static struct seat_dev devs[64];
 static int ndevs, next_dev_id = 1;
 static int active_seat = 1;
 static int disable_ack_received;
+static int is_labwc;
 static char seat_display_card[64];
 
 static void seat_load_display_card(void)
@@ -139,14 +140,20 @@ static void describe_devices(void)
         say("seat: udevadm trigger failed");
     }
     /* init already ran settings --apply at boot; skip duplicating it when the
-     * generated labwc config is already in place. */
-    if (access(LABWC_RC, R_OK) != 0) {
+     * generated labwc config is already in place (only labwc uses it). */
+    if (is_labwc && access(LABWC_RC, R_OK) != 0) {
         char *const argv[] = { "settings", "--apply", NULL };
         int rc = base_child_run(&(struct base_child_spec){ .path = "/usr/local/bin/settings", .argv = argv });
         if (rc < 0) say("seat: cannot run settings --apply: %s", strerror(errno));
         else if (rc >= 128) say("seat: settings --apply terminated by signal %d", rc - 128);
         else if (rc != 0) say("seat: settings --apply failed (exit %d)", rc);
     }
+}
+
+static void seat_socket_path(int labwc, pid_t pid, char *out, size_t size)
+{
+    if (labwc) snprintf(out, size, "/run/user/0/seatd.sock");
+    else snprintf(out, size, "/run/locachy/seat-%ld.sock", (long)pid);
 }
 
 static int send_fd(int sock, uint16_t opcode, const void *data, size_t len, int fd)
@@ -176,7 +183,7 @@ static int request_master(int ctl)
         struct pollfd p = { .fd = ctl, .events = POLLIN };
         if (poll(&p, 1, left) <= 0 || !(p.revents & POLLIN)) break;
         char msg[CONTROL_MAX];
-        int fds[CONTROL_MAX_FDS], nfds = 0;
+        int fds[CONTROL_MAX_FDS] = {0}, nfds = 0;
         int len = control_recv(ctl, msg, sizeof msg, fds, &nfds);
         if (len == 8 && strcmp(msg, "mastered") == 0) {
             for (int i = 0; i < nfds; i++) close(fds[i]);
@@ -340,7 +347,7 @@ static pid_t start_client(const char *path, int fd, const char *env)
  * process 1 gave with them (-1: none given), passed on as it gave them. */
 #define MAX_KEYBOARDS 8
 static int keyboards[MAX_KEYBOARDS], nkeyboards, bar_keys = -1, lent_locks = -1;
-static int is_labwc, window_requests = -1;
+static int window_requests = -1;
 
 /* Process 1 owns the wait panel's lifetime. The seat caches its visible
  * generation on the private keyboard link (also across a bar self-exec). */
@@ -939,11 +946,11 @@ int main(int argc, char **argv)
         }
     }
 
+    is_labwc = strcmp(argv[1], "/usr/bin/labwc") == 0;
     describe_devices();
     seat_load_display_card();
     char selected_drm[128] = "";
     int hybrid = 0;
-    is_labwc = strcmp(argv[1], "/usr/bin/labwc") == 0;
     if (seat_display_card[0] && strcmp(seat_display_card, "auto") != 0) {
         if (screen_select_card_path(seat_display_card, selected_drm, sizeof selected_drm) == 0 &&
             access(selected_drm, F_OK) == 0) {
@@ -961,7 +968,9 @@ int main(int argc, char **argv)
         }
     }
 
-    const char *sock_path = "/run/user/0/seatd.sock";
+    char sock_path[64];
+    seat_socket_path(is_labwc, getpid(), sock_path, sizeof sock_path);
+    if (!is_labwc) mkdir("/run/locachy", 0755);
     int lfd = base_unix_listen(sock_path, SOCK_STREAM | SOCK_NONBLOCK, 0600);
     if (lfd < 0) {
         say("seat: cannot listen on %s: %s", sock_path, strerror(errno));
@@ -981,7 +990,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int display_ready_sent = 0, clients_started = 0, cfd = -1;
+    int display_ready_sent = 0, clients_started = 0, cfd = -1, comp_status = 0;
     double display_started = uptime();
     pid_t bar_pid = -1, control_pid = -1;
     window_requests = -1;
@@ -1108,7 +1117,7 @@ int main(int argc, char **argv)
                 revoke_input_devices();
                 if (cfd >= 0) {
                     send_fd(cfd, SERVER_DISABLE_SEAT, NULL, 0, -1);
-                    double deadline = uptime() + 0.25;
+                    double deadline = uptime() + (is_labwc ? 0.25 : 0.35);
                     while (!disable_ack_received && uptime() < deadline) {
                         struct pollfd cp = { .fd = cfd, .events = POLLIN };
                         if (poll(&cp, 1, 10) > 0 && (cp.revents & POLLIN)) handle_client_msg(cfd);
@@ -1148,6 +1157,7 @@ int main(int argc, char **argv)
         pid_t died = waitpid(comp_pid, &st, WNOHANG);
         if (died > 0) {
             st = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+            comp_status = st;
             say("seat: %s (pid %d) exited with status %d", argv[1], (int)died, st);
             if (hybrid && st != 0 && !clients_started && active_seat) {
                 hybrid = 0;
@@ -1170,6 +1180,7 @@ int main(int argc, char **argv)
         }
     }
 
+    if (comp_pid > 0 && waitpid(comp_pid, NULL, WNOHANG) == 0) kill(comp_pid, SIGTERM);
     if (bar_pid > 0) kill(bar_pid, SIGTERM);
     if (control_pid > 0) kill(control_pid, SIGTERM);
     if (bg_pid > 0) kill(bg_pid, SIGTERM);
@@ -1186,5 +1197,5 @@ int main(int argc, char **argv)
     if (window_requests >= 0) close(window_requests);
     close(lfd); unlink(sock_path);
     for (int i = 0; i < ndevs; i++) close(devs[i].fd);
-    return 0;
+    return is_labwc ? 0 : comp_status;
 }

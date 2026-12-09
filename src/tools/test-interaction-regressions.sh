@@ -467,7 +467,7 @@ for test in gestures libinput audio-packages audio-client audio-isolation face-c
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"
 done
-for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder; do # no scratch directory
+for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session; do # no scratch directory
     # prepared-builder: locachy-build refuses regression inputs below a group- or world-writable
     # directory (/tmp among them), so without XDG_RUNTIME_DIR its scratch (TMPDIR) is under OUT.
     base=
@@ -490,6 +490,8 @@ check app-init sh "$src/tools/test-app-init.sh" "$out/app-init"
 SERIAL='SIGKILL to every process ID in its event log, reaped ones too (a reused ID is any step'"'"'s)' \
     check apps-lifecycle sh "$src/tools/test-apps-lifecycle.sh" "$out/apps-lifecycle"
 check seat-release sh "$src/tools/test-seat-release.sh" "$out/seat-release"
+build seat-master "$src/tools/test-seat-master.c"
+run seat-master "$out/seat-master"
 check window-routing bash "$src/tools/test-window-routing.sh" "$out/window-routing"
 SERIAL='broadwayd :17, TCP port 8097 in the shared network (where the GTK portal is installed)' \
     check container-documents sh "$src/tools/test-container-documents.sh" "$out/container-documents"
