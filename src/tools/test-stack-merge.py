@@ -212,6 +212,24 @@ class Merge(unittest.TestCase):
         self.assertEqual(picked.returncode, 0, picked.stderr)
         self.assertEqual(sorted(picked.stdout.split("\n")[:-1]), ["bottom/lib 1-1", "top/app 2-1.1"])
 
+    def test_cli_merge_and_record_match_make_root_invocation(self):
+        self.layers(top=[("app", "2-1.1")], bottom=[("app", "2-1"), ("lib", "1-1")])
+        conf = self.base / "pacman.conf"
+        conf.write_text("[options]\nArchitecture = x86_64\nSigLevel = Never\n"
+                        "[top]\nServer = file:///nonexistent\n[bottom]\nServer = file:///nonexistent\n")
+        merged = self.base / "cli-sync"
+        record = self.base / "published.json"
+        r = subprocess.run([sys.executable, "-I", str(SOURCE / "link/locachy_stack.py"), "merge",
+                            "--config", str(conf), "--from", str(self.source), "--to", str(merged)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(db_packages(merged / "top.db"), [("app", "2-1.1")])
+        self.assertEqual(db_packages(merged / "bottom.db"), [("lib", "1-1")])
+        r = subprocess.run([sys.executable, "-I", str(SOURCE / "link/locachy_stack.py"), "record",
+                            "--sync", str(merged), "--file", str(record)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(stack.check(str(merged), ["top", "bottom"], str(record)))
 
 
 if __name__ == "__main__":

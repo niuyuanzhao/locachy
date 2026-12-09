@@ -49,8 +49,9 @@ import tempfile
 sys.dont_write_bytecode = True
 # Its sibling helper modules (link/locachy_*.py, installed together) import
 # normally wherever this module was loaded from.
-if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
-    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 RECORD = "/var/lib/locachy/sync-published.json"
 _vercmp = None
 
@@ -355,7 +356,7 @@ def main(argv):
         "merge": dict(help="write a sync directory resolved newest-first",
                       args=(("--config", dict(required=True)),
                             ("--from", dict(dest="source", required=True)),
-                            ("--to", dict(required=True)))),
+                            ("--to", dict(dest="target", required=True)))),
         "record": dict(help="note the databases of a published sync directory",
                        args=(("--sync", dict(required=True)), ("--file", dict(default=RECORD)))),
     })

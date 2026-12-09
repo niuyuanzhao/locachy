@@ -277,9 +277,9 @@ if grep -qs '^Server' /etc/pacman.d/cachyos-mirrorlist; then
 else
     python3 -IB - "$here" >"$work/mirrors/cachyos-mirrorlist" <<'PY' || die "CachyOS mirror discovery failed"
 import sys
-sys.path.append(sys.argv[1] + "/link")
-import locachy_install_keys as keys
-for url in keys.cachyos_mirror_bases(keys.load(sys.argv[1], "locachy-repos")):
+sys.path.insert(0, sys.argv[1] + "/link")
+import locachy_install_keys as keys, locachy_sys as lsys
+for url in keys.cachyos_mirror_bases(lsys.load_helper("locachy-repos", extra_dirs=(sys.argv[1] + "/link",))):
     print(f"Server = {url}$arch/$repo")
 PY
 fi

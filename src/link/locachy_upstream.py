@@ -22,8 +22,9 @@ import urllib.parse
 
 # Its sibling helper modules (link/locachy_*.py, installed together) import
 # normally wherever this module was loaded from.
-if os.path.dirname(os.path.realpath(__file__)) not in sys.path:
-    sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 import locachy_config  # noqa: E402
 import locachy_sys as lsys  # noqa: E402
