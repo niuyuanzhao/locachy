@@ -1183,7 +1183,7 @@ static int pdf_pick_setting(int col, int row, int kind, uint32_t cur_rgb, float 
                             int *out_int, float *out_flt)
 {
     char labels[10][40];
-    const char *ptrs[20];
+    const char *ptrs[20] = {0};
     unsigned checked = 0;
     int n = 0;
     if (kind == 0) {

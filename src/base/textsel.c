@@ -45,6 +45,45 @@ void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg)
     }
 }
 
+int textsel_put_command(int col, int cont_col, int row, int bottom, int cols,
+                        const char *command, uint32_t fg, uint32_t bg)
+{
+    if (!command || !*command) return bottom < 0 ? 0 : row;
+    int count = 0, c = col;
+    while (*command && (bottom < 0 || row < bottom)) {
+        int avail = cols - c;
+        if (avail < 4) avail = 4;
+        size_t len = strlen(command), cut = len;
+        if (ui_cells(command) > avail) {
+            int max_cells = avail > 2 ? avail - 2 : 1;
+            size_t lim = ui_cut(command, max_cells, len);
+            cut = lim;
+            while (cut > 0 && command[cut] != ' ') cut--;
+            if (!cut) cut = strcspn(command, " ");
+        }
+        const char *rest = command + cut;
+        while (*rest == ' ') rest++;
+        int cont = *rest != '\0';
+        if (bottom >= 0) {
+            char stack[512];
+            size_t need = cut + (cont ? 3 : 1);
+            char *buf = need <= sizeof stack ? stack : malloc(need);
+            if (buf) {
+                memcpy(buf, command, cut);
+                if (cont) { buf[cut] = ' '; buf[cut + 1] = '\\'; buf[cut + 2] = '\0'; }
+                else buf[cut] = '\0';
+                textsel_put(c, row, buf, fg, bg);
+                if (buf != stack) free(buf);
+            }
+            row++;
+        }
+        command = rest;
+        c = cont_col;
+        count++;
+    }
+    return bottom < 0 ? count : row;
+}
+
 static int bounds(int *a, int *b)
 {
     if (!sel.active || !shown) return 0;

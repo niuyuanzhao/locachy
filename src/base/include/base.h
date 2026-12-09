@@ -75,8 +75,8 @@ int conf_kv_set(const char *path, const char *key, const char *value);
 /* AUR dependency provider choices reported by locachy-build / locachy-pkg /
  * locachy-install on exit 4 ("AUR provider to choose:" / "AUR provider option:").
  * Shared by packages and installer (rc.c). */
-#define AUR_PROV_MAX 16
-#define AUR_PROV_OPTS_MAX 32
+#define AUR_PROV_MAX 24
+#define AUR_PROV_OPTS_MAX 64
 struct aur_prov_opt {
     char name[64], version[64], desc[160];
     int votes, out_of_date;

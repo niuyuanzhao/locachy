@@ -101,6 +101,7 @@
 #define LINK    theme_rgb(THEME_ACCENT_TEXT, 0x80C0FF)
 #define ON_ACCENT theme_rgb(THEME_ON_ACCENT, 0x101820)
 #define DIM     theme_rgb(THEME_DIM, 0x808890)
+#define BORDER  theme_rgb(THEME_BORDER, 0x50647B)
 #define ERROR   theme_rgb(THEME_ERROR, 0xFF9090)
 #define FIELD   theme_rgb(THEME_CONTROL, 0x202838)
 #define TOAST   theme_rgb(THEME_PANEL, 0x183860)
@@ -250,6 +251,8 @@ static void pdf_menu_items(int m, struct item *it, int *n);
 /* Gwenview's Browse mode (below). */
 struct job;
 static int gal_background(struct job *j);
+static int gal_count(void);
+static void gal_clamp(void);
 static void gal_cell(int *cell_w, int *cell_h, int *box_w, int *box_h);
 static void gal_seen(int *first, int *last);
 static void gal_opened(const void *data, size_t size);
@@ -374,7 +377,12 @@ static int nqueue, qcap;
 
 /* The screen: pixels, cells, the document area and the sidebar. */
 static int W, H, cw, ch, top, ncols, nrows;
-static int ax, ay, aw, ah, side_cols, side_px, splitter_px;
+static int ax, ay, aw, ah, side_cols, side_px, splitter_px, scroll_w;
+static struct { struct ui_scrollbar_drag drag; int hover; } sb;
+static struct {
+    int on, page, bar, black, playing, press, press_link;
+    double overlay_until, next_at;
+} pres;                       /* the presentation */
 static void viewport_reflow(void);
 static double scale = 1, z100 = 96.0 / 72.0; /* pixels a point at 100%: 96 dpi at the screen's scale */
 static int col_margin, row_margin;
@@ -611,18 +619,21 @@ static void geometry(void)
     row_margin = (int)(12 * scale + 0.5);
     splitter_px = (int)lround(5 * scale);
     if (splitter_px < 1) splitter_px = 1;
+    int sb_w = (int)lround(12 * scale);
+    if (sb_w < 8) sb_w = 8;
+    scroll_w = (!pres.on && (doc.open || gal.on)) ? sb_w : 0;
     int logical_w = (int)(W / scale);
     if (!settings.side_width) settings.side_width = base_clamp(logical_w / 11, 90, 600);
     /* Browse mode is the grid alone, with its status bar on the bottom row. */
     side_px = settings.sidebar && !gal.on ? (int)lround(base_clamp(settings.side_width, 90, 600) * scale) : 0;
     /* Preserve the stored width on a temporarily narrow screen. */
-    if (side_px > W - splitter_px - cw) side_px = W - splitter_px - cw;
+    if (side_px > W - splitter_px - scroll_w - cw) side_px = W - splitter_px - scroll_w - cw;
     if (side_px < 0) side_px = 0;
     side_cols = side_px / cw;
     ax = side_px ? side_px + splitter_px : 0;
     ay = top + (2 + tab_rows() + pdf_rows()) * ch;
     int bottom = bottom_used() || gal.on ? top + (nrows - 1) * ch : H;
-    aw = W - ax > 1 ? W - ax : 1;
+    aw = W - ax - scroll_w > 1 ? W - ax - scroll_w : 1;
     ah = bottom - ay > 1 ? bottom - ay : 1;
     size_t need = (size_t)(W > 0 ? W : 1) * (size_t)(H > 0 ? H : 1);
     if (need > scratch_size) {
@@ -768,10 +779,6 @@ static struct pos pos_point(int page, double x, double y)
 }
 
 static void check_stale(void);
-static struct {
-    int on, page, bar, black, playing, press, press_link;
-    double overlay_until, next_at;
-} pres;                       /* the presentation */
 static void draw_presentation(void);
 static int pres_background(struct job *j);
 static void pres_key(int key, int mods);
@@ -1661,6 +1668,7 @@ static void close_document(void)
     find_reset(); list_close(); pix_flush();
     hist.n = hist.i = 0; v.sx = v.sy = v.current = 0;
     tools_reset();
+    sb.drag.active = sb.hover = 0;
     ui.toc_sel = ui.toc_top = ui.thumb_sel = ui.thumb_top = 0;
     if (ui.focus != FOCUS_FIND) ui.focus = FOCUS_DOC;
 }
@@ -1713,7 +1721,11 @@ static void open_document(const char *path)
     memset(doc.password, 0, sizeof doc.password);
     state_load(doc.path, &saved, 0);
     doc.em = saved.found && saved.em >= EM_MIN && saved.em <= EM_MAX ? (float)saved.em : EM_DEFAULT;
-    doc.lw = (float)((aw - col_margin) / z100);
+    int open_sb_w = (int)lround(12 * scale);
+    if (open_sb_w < 8) open_sb_w = 8;
+    int open_aw = W - ax - (scroll_w ? scroll_w : open_sb_w);
+    if (open_aw < 1) open_aw = 1;
+    doc.lw = (float)((open_aw - col_margin) / z100);
     doc.lh = (float)((ah - row_margin) / z100);
     struct job j = open_job(0);
     if (sock < 0) start_renderer();
@@ -2087,6 +2099,7 @@ static void list_open(int kind, const char *data, size_t size)
         }
     }
     list.kind = kind;
+    sb.drag.active = 0;
     find.in.edit.dragging = prompt.in.edit.dragging = 0;
     cursor_shape(CURSOR_ARROW);
     ui.focus = FOCUS_LIST;
@@ -3218,6 +3231,147 @@ static void desk_fill_gaps(void)
     }
 }
 
+static int sb_paged_rows(int *row_out, int *offset_out, int *cols_out)
+{
+    int cols = columns();
+    int offset = v.facing == VL_FIRST_CENTERED && doc.pages >= 3 ? cols - 1 : 0;
+    int rows = (doc.pages + offset + cols - 1) / cols;
+    int cur = base_clamp(v.current, 0, doc.pages > 0 ? doc.pages - 1 : 0);
+    if (row_out) *row_out = (cur + offset) / cols;
+    if (offset_out) *offset_out = offset;
+    if (cols_out) *cols_out = cols;
+    return rows > 0 ? rows : 1;
+}
+
+static int sb_gal_max_top(int *cell_h_out)
+{
+    int cell_w, cell_h, bw, bh, n = gal_count();
+    gal_cell(&cell_w, &cell_h, &bw, &bh);
+    int cols = aw / cell_w > 0 ? aw / cell_w : 1;
+    int rows = (n + cols - 1) / cols;
+    int max_raw = rows * cell_h - ah;
+    if (cell_h_out) *cell_h_out = cell_h;
+    return max_raw > 0 ? (max_raw + cell_h - 1) / cell_h * cell_h : 0;
+}
+
+static int sb_metrics(int *visible, int *total, int *pos)
+{
+    if (pres.on || scroll_w <= 0 || ah <= 0) return 0;
+    if (gal.on) {
+        if (!doc.open && !gal.folder) return 0;
+        int max_top = sb_gal_max_top(NULL);
+        *visible = ah;
+        *total = ah + max_top;
+        *pos = base_clamp(gal.top, 0, max_top);
+        return 1;
+    }
+    if (!doc.open) return 0;
+    if (!settings.paged) {
+        *visible = ah;
+        *total = doc.full_h > ah ? doc.full_h : ah;
+        *pos = base_clamp(v.sy, 0, *total - ah);
+        return 1;
+    }
+    int cur_row, rows = sb_paged_rows(&cur_row, NULL, NULL);
+    int slot = doc.full_h > ah ? doc.full_h : ah;
+    int64_t tot = (int64_t)rows * slot;
+    if (tot > INT_MAX) tot = INT_MAX;
+    int64_t cur = (int64_t)cur_row * slot + base_clamp(v.sy, 0, slot - ah);
+    if (cur > tot - ah) cur = tot - ah;
+    if (cur < 0) cur = 0;
+    *visible = ah;
+    *total = (int)tot;
+    *pos = (int)cur;
+    return 1;
+}
+
+static struct ui_scrollbar_geom sb_geom(void)
+{
+    int vis = 0, tot = 0, pos = 0;
+    if (!sb_metrics(&vis, &tot, &pos)) return (struct ui_scrollbar_geom){0};
+    int min_t = (int)lround(28 * scale);
+    if (min_t < 16) min_t = 16;
+    return ui_scrollbar_layout(ay, ah, vis, tot, pos, min_t);
+}
+
+static void sb_apply(int new_pos)
+{
+    if (pres.on || scroll_w <= 0) return;
+    if (gal.on) {
+        int cell_h = 1, max_top = sb_gal_max_top(&cell_h);
+        int snapped = (base_clamp(new_pos, 0, max_top) + cell_h / 2) / cell_h * cell_h;
+        if (snapped > max_top) snapped = max_top;
+        if (gal.top != snapped) {
+            gal.top = snapped;
+            gal_clamp();
+            check_stale();
+            ui.dirty = 1;
+        }
+        return;
+    }
+    if (!doc.open) return;
+    if (!settings.paged) {
+        int max_sy = doc.full_h > ah ? doc.full_h - ah : 0;
+        int target = base_clamp(new_pos, 0, max_sy);
+        if (v.sy != target) {
+            v.sy = target;
+            clamp_scroll();
+            ui.follow_thumbs = 1;
+            changed();
+        }
+        return;
+    }
+    int cur_row, offset, cols, rows = sb_paged_rows(&cur_row, &offset, &cols);
+    int slot = doc.full_h > ah ? doc.full_h : ah;
+    int64_t tot = (int64_t)rows * slot;
+    if (tot > INT_MAX) tot = INT_MAX;
+    int max_pos = tot > ah ? (int)(tot - ah) : 0;
+    int clamped = base_clamp(new_pos, 0, max_pos);
+    int target_row, target_sy;
+    if (slot == ah) {
+        target_row = rows > 1 ? (int)(((int64_t)clamped * (rows - 1) + max_pos / 2) / max_pos) : 0;
+        target_sy = 0;
+    } else {
+        target_row = base_clamp(clamped / slot, 0, rows - 1);
+        target_sy = clamped - target_row * slot;
+    }
+    int target_page = base_clamp(target_row * cols - offset, 0, doc.pages - 1);
+    int need_layout = target_row != cur_row || doc.item[target_page].hidden;
+    if (need_layout) {
+        v.current = target_page;
+        layout();
+    }
+    int sy = base_clamp(target_sy, 0, doc.full_h > ah ? doc.full_h - ah : 0);
+    if (need_layout || v.sy != sy) {
+        v.sy = sy;
+        clamp_scroll();
+        ui.follow_thumbs = 1;
+        changed();
+    }
+}
+
+static void draw_scrollbar(void)
+{
+    if (pres.on || scroll_w <= 0) return;
+    struct ui_scrollbar_geom g = sb_geom();
+    int sx = ax + aw;
+    if (g.max <= 0) {
+        screen_fill_px(sx, ay, scroll_w, ah, DESK);
+        return;
+    }
+    screen_fill_px(sx, ay, scroll_w, ah, BG);
+    screen_fill_px(sx, ay, 1, ah, BORDER);
+    int pad = (int)lround(2 * scale);
+    if (pad < 1) pad = 1;
+    int thumb_w = scroll_w - 2 * pad;
+    if (thumb_w < 4) {
+        thumb_w = scroll_w - 2 > 1 ? scroll_w - 2 : 1;
+        pad = (scroll_w - thumb_w) / 2;
+    }
+    uint32_t thumb_col = sb.drag.active ? ACCENT : sb.hover ? FG : DIM;
+    screen_fill_px(sx + pad, g.thumb_start, thumb_w, g.thumb_len, thumb_col);
+}
+
 static void draw(void)
 {
     ui.dirty = 0;
@@ -3247,6 +3401,7 @@ static void draw(void)
         screen_text(side_cols + 2, 3, text, FG, DESK);
     }
     if (doc.open && !gal.on) draw_tools();
+    draw_scrollbar();
     if (side_cols) draw_sidebar();
     if (side_px) screen_fill_px(side_px, ay, splitter_px, ah, ptr.splitter ? ACCENT : DIM);
     draw_menubar();
@@ -3406,6 +3561,7 @@ static void prompt_open(int kind, const char *question, const char *initial, int
 {
     struct anchor a = anchor_at(ax, ay);
     if (prompt.masked) ui_edit_wipe(&prompt.in.edit);
+    sb.drag.active = 0;
     find.in.edit.dragging = 0;
     prompt.kind = kind; prompt.masked = masked;
     cursor_shape(CURSOR_ARROW);
@@ -4272,7 +4428,9 @@ static void do_action(int a)
     case A_ROTATE_NONE: v.rotate = 0; relayout_middle(); break;
     case A_PRESENTATION:
         memset(&pres, 0, sizeof pres);
+        sb.drag.active = sb.hover = 0;
         pres.on = 1; pres.page = current_page(); pres.overlay_until = base_monotonic() + 2.5; pres.press_link = -1;
+        geometry();
         cursor_shape(CURSOR_ARROW);
         ui.dirty = 1; check_stale();
         break;
@@ -5352,6 +5510,68 @@ static void click(int id, const struct pointer_event *e)
     ui.dirty = 1;
 }
 
+static void scroll_doc_wheel(const struct pointer_event *e, int mods)
+{
+    int times = mods & KEYS_SHIFT ? 10 : 1; /* Okular: Shift, ten times as far */
+    int limit = doc.full_h > ah ? doc.full_h - ah : 0;
+    if (doc.open && settings.paged && ((e->wheel > 0 && v.sy <= 0) || (e->wheel < 0 && v.sy >= limit))) {
+        int page = paged_next_page(e->wheel > 0 ? -1 : 1);
+        if (doc.item[page].hidden) {
+            struct pos to = pos_page(page);
+            const struct vl_item *it = &doc.item[page];
+            int y = e->wheel > 0 && doc.full_h > ah ? doc.full_h - ah : 0;
+            to.ny = (y - it->y) / (double)it->h;
+            go(to);
+        }
+        if (e->hwheel) scroll_by(3 * ch * e->hwheel * times, 0);
+    } else scroll_by(3 * ch * e->hwheel * times, -3 * ch * e->wheel * times);
+}
+
+static int sb_pointer(const struct pointer_event *e, int mods)
+{
+    int vis = 0, tot = 0, cur_pos = 0;
+    int has = sb_metrics(&vis, &tot, &cur_pos);
+    struct ui_scrollbar_geom g = has ? sb_geom() : (struct ui_scrollbar_geom){0};
+    int in_sb = !pres.on && !prompt.kind && !list.kind && scroll_w > 0 &&
+                e->x >= ax + aw && e->x < ax + aw + scroll_w && e->y >= ay && e->y < ay + ah;
+    int hover = in_sb && g.max > 0;
+    if (hover != sb.hover) { sb.hover = hover; ui.dirty = 1; }
+    int motion = !e->button && !e->wheel && !e->hwheel && !e->gesture;
+    if (sb.drag.active) {
+        cursor_shape(CURSOR_ARROW);
+        if (motion) sb_apply(ui_scrollbar_drag_move(&sb.drag, &g, e->y));
+        else if (e->button == BTN_LEFT && !e->pressed) {
+            sb_apply(ui_scrollbar_drag_move(&sb.drag, &g, e->y));
+            sb.drag.active = 0;
+            ui.dirty = 1;
+            state_save();
+        }
+        return 1;
+    }
+    if (!in_sb) return 0;
+    cursor_shape(CURSOR_ARROW);
+    if (e->wheel && g.max > 0) {
+        if (gal.on) {
+            int cell_w, cell_h, bw, bh;
+            gal_cell(&cell_w, &cell_h, &bw, &bh);
+            gal.top -= cell_h * e->wheel;
+            gal_clamp();
+            check_stale();
+            ui.dirty = 1;
+        } else {
+            scroll_doc_wheel(e, mods);
+        }
+        return 1;
+    }
+    if (e->button == BTN_LEFT && e->pressed && g.max > 0) {
+        int np = ui_scrollbar_drag_begin(&sb.drag, &g, e->y, cur_pos);
+        sb_apply(np);
+        ui.dirty = 1;
+        return 1;
+    }
+    return 1;
+}
+
 static void pointer(const struct pointer_event *e)
 {
     if (e->cancelled) {
@@ -5360,6 +5580,7 @@ static void pointer(const struct pointer_event *e)
         if (button == BTN_LEFT) {
             find.in.edit.dragging = prompt.in.edit.dragging = 0;
             ptr.splitter = ptr.grab = 0;
+            if (sb.drag.active) { sb.drag.active = 0; ui.dirty = 1; }
             ptr.press_page = ptr.press_link = -1;
             if (trim.dragging) { trim.dragging = 0; ui.dirty = 1; }
             if (sel.dragging) sel.dragging = sel.started = sel.final = 0;
@@ -5420,6 +5641,7 @@ static void pointer(const struct pointer_event *e)
         }
         return;
     }
+    if (sb_pointer(e, mods)) return;
     if (gal.on) {
         gal_pointer(e);
         return;
@@ -5533,19 +5755,7 @@ static void pointer(const struct pointer_event *e)
             for (int k = 0; k < abs(e->wheel); k++) f *= e->wheel > 0 ? 1 + 120 / 500.0 : 1 - 120 / 500.0;
             zoom_to(VL_FIXED, f, e->x, e->y);
         } else if (in_area) {
-            int times = mods & KEYS_SHIFT ? 10 : 1; /* Okular: Shift, ten times as far */
-            int limit = doc.full_h > ah ? doc.full_h - ah : 0;
-            if (doc.open && settings.paged && ((e->wheel > 0 && v.sy <= 0) || (e->wheel < 0 && v.sy >= limit))) {
-                int page = paged_next_page(e->wheel > 0 ? -1 : 1);
-                if (doc.item[page].hidden) {
-                    struct pos to = pos_page(page);
-                    const struct vl_item *it = &doc.item[page];
-                    int y = e->wheel > 0 && doc.full_h > ah ? doc.full_h - ah : 0;
-                    to.ny = (y - it->y) / (double)it->h;
-                    go(to);
-                }
-                if (e->hwheel) scroll_by(3 * ch * e->hwheel * times, 0);
-            } else scroll_by(3 * ch * e->hwheel * times, -3 * ch * e->wheel * times);
+            scroll_doc_wheel(e, mods);
         }
         return;
     }
@@ -6030,6 +6240,7 @@ static void gal_activate(int k)
     }
     int i = k - gal.nitem;
     if (!doc.open || i < 0 || i >= doc.pages) return;
+    sb.drag.active = sb.hover = 0;
     gal.on = 0; geometry(); layout(); go(pos_page(i));
     ui.focus = FOCUS_DOC; ui.follow_thumbs = 1; changed();
 }
@@ -6040,6 +6251,7 @@ static void gal_browse(void)
 {
     if (gal.on) return;
     if (doc.open && gal.name) {
+        sb.drag.active = sb.hover = 0;
         gal.on = 1; gal.sel = gal.nitem + current_page();
         geometry(); gal_into_sight(); ui.focus = FOCUS_DOC; check_stale(); ui.dirty = 1;
     } else if (doc.open && (doc.flags & VIEW_IS_IMAGE)) {

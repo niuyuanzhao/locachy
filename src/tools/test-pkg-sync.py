@@ -563,6 +563,53 @@ class Sync(unittest.TestCase):
         (drm / "card0/device/driver").symlink_to("/sys/bus/pci/drivers/i915")
         self.assertEqual(pkg._gpu_packages("vulkan32", str(drm), str(empty_pci)), ["lib32-vulkan-intel"])
 
+    def test_providers_needed_exit_4_propagates_through_tracked_sync_and_apply(self):
+        """Exit 4 (PROVIDERS_NEEDED) from TransactionError or locachy-build
+        must propagate out of cmd_sync (including settle_tracked) and cmd_apply."""
+        tx_err = pkg.state.TransactionError("provider choice needed", returncode=pkg.PROVIDERS_NEEDED)
+
+        # 1. install_missing -> install_tracked raises TransactionError(returncode=4) -> cmd_sync returns 4
+        self.patch("install_tracked", lambda names: (_ for _ in ()).throw(tx_err))
+        self.assertEqual(self.sync(), pkg.PROVIDERS_NEEDED)
+
+        # 2. first_install settle_tracked -> install_tracked raises TransactionError(returncode=4) -> cmd_sync returns 4
+        self.installed.update({"libinput-tools": [], "repo-program": [], "arbitrary-aur-name": []})
+        self.patch("local_rebuilds", lambda *args: [("libinput-tools", "host libraries changed")])
+        self.assertEqual(self.sync(first_install=True), pkg.PROVIDERS_NEEDED)
+
+        # 3. cmd_apply -> prepared host raises TransactionError(returncode=4) -> returns 4
+        rows = pkg.Plan([("host", "local", "libinput-tools", "1", "2")], prepared={"directory": str(self.root)})
+        with mock.patch.object(pkg, "read_plan", return_value=(rows, "checked")), \
+                mock.patch.object(pkg, "source_setup_pending", lambda: False), \
+                mock.patch.object(pkg, "containers", lambda: []), \
+                mock.patch.object(pkg, "CONF_DIR", str(self.root / "no-containers")), \
+                mock.patch.object(pkg, "install_prepared_host", side_effect=tx_err), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pkg.cmd_apply([]), pkg.PROVIDERS_NEEDED)
+
+        # 4. cmd_apply -> optional host AUR returns 4 -> returns 4
+        opt_rows = pkg.Plan([("host", "aur", "demo-aur", "1-1", "2-1")], prepared=None)
+        def fake_build(cmd, **kw):
+            cmd = list(cmd)
+            if cmd[:2] == [pkg.BUILD_TOOL, "--check-keys"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, pkg.PROVIDERS_NEEDED, stdout="", stderr="")
+        with mock.patch.object(pkg, "read_plan", return_value=(opt_rows, "checked")), \
+                mock.patch.object(pkg, "source_setup_pending", lambda: False), \
+                mock.patch.object(pkg, "containers", lambda: []), \
+                mock.patch.object(pkg, "CONF_DIR", str(self.root / "no-containers")), \
+                mock.patch.object(pkg, "tracked_recipes", lambda r: {}), \
+                mock.patch.object(pkg, "host_databases_mismatch", lambda: None), \
+                mock.patch.object(pkg, "run", REAL_RUN), \
+                mock.patch.object(pkg, "in_net", lambda c: c), \
+                mock.patch.object(pkg, "plan", lambda *a, **k: pkg.Plan([])), \
+                mock.patch.object(pkg, "settle_source_update", lambda r: r), \
+                mock.patch.object(pkg, "save_plan", lambda r: None), \
+                mock.patch.object(pkg.subprocess, "run", fake_build), \
+                mock.patch.object(pkg.lsys, "capture_command", fake_build), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pkg.cmd_apply([]), pkg.PROVIDERS_NEEDED)
+
 
 class VulkanDriver(unittest.TestCase):
     """vulkan-driver for what needs it: this machine's GPUs' drivers, not the

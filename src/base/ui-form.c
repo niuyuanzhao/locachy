@@ -747,3 +747,103 @@ int ui_text_view(const char *bar_title, const char *title, const char *text,
     screen_cursor(CURSOR_ARROW);
     return result;
 }
+
+/* --- Interactive AUR dependency provider picker --- */
+
+static const char *aur_prov_opt_label(int i, char *buf, size_t size, void *arg)
+{
+    const struct aur_prov_need *need = arg;
+    const struct aur_prov_opt *o = &need->opts[i];
+    aur_prov_format_opt(o, o->out_of_date ? _("[out-of-date]") : "", buf, size);
+    return buf;
+}
+
+static const char *aur_prov_need_label(int i, char *buf, size_t size, void *arg)
+{
+    const struct aur_prov_list *list = arg;
+    if (i == list->count) return _("[ Continue ]");
+    const struct aur_prov_need *p = &list->items[i];
+    if (p->chosen[0]) {
+        snprintf(buf, size, _("%s -> %s (saved)"), p->spec, p->chosen);
+    } else {
+        char opts_str[256];
+        aur_prov_names(p, opts_str, sizeof opts_str);
+        if (p->previous[0]) {
+            snprintf(buf, size, _("%s: recorded %s is no longer valid (%d options): %s"),
+                     p->spec, p->previous, p->nopts, opts_str);
+        } else {
+            snprintf(buf, size, _("%s (%d options): %s"), p->spec, p->nopts, opts_str);
+        }
+    }
+    return buf;
+}
+
+static int aur_prov_pick_one(const struct ui_aur_prov_pick *spec, int idx)
+{
+    struct aur_prov_need *p = &spec->list->items[idx];
+    int cur = 0, chosen = -1;
+    for (int k = 0; k < p->nopts; k++) {
+        if (p->chosen[0] && strcmp(p->opts[k].name, p->chosen) == 0) { cur = k; break; }
+    }
+    char title[320];
+    if (p->previous[0]) {
+        snprintf(title, sizeof title,
+                 _("Choose AUR package for %s (was %s; saved for future builds)"), p->spec, p->previous);
+    } else {
+        snprintf(title, sizeof title,
+                 _("Choose AUR package for %s (saved for future builds)"), p->spec);
+    }
+    struct ui_pick pk = {
+        .bar_title = spec->bar_title, .title = title,
+        .subtitle = _("Type to filter; Up/Down and Enter or click to choose; Esc to go back."),
+        .empty = _("Nothing has that in its name."),
+        .count = p->nopts, .initial = cur, .filterable = 1, .show_back = 1, .single_click = 1,
+        .label = aur_prov_opt_label, .on_help = spec->on_help, .arg = p, .modal = spec->modal,
+    };
+    int r = ui_pick_run(&pk, &chosen);
+    if (r == UI_FORM_QUIT) return UI_FORM_QUIT;
+    if (r != 1 || chosen < 0 || chosen >= p->nopts) return 0;
+    char err[512] = "";
+    if (spec->save(p->cap, p->opts[chosen].name, err, sizeof err, spec->arg) != 0) {
+        if (spec->notice && spec->notice_size)
+            base_copy_z(spec->notice, spec->notice_size, err[0] ? err : _("Cannot save AUR provider choice."));
+        if (spec->notice_error) *spec->notice_error = 1;
+        return -1;
+    }
+    base_copy_z(p->chosen, sizeof p->chosen, p->opts[chosen].name);
+    if (spec->refresh) spec->refresh(spec->arg);
+    return 1;
+}
+
+int ui_pick_aur_providers(const struct ui_aur_prov_pick *spec)
+{
+    if (!spec || !spec->list || spec->list->count <= 0 || !spec->save) return 0;
+    if ((spec->focus_idx >= 0 && spec->focus_idx < spec->list->count) || spec->list->count == 1)
+        return aur_prov_pick_one(spec, spec->focus_idx >= 0 ? spec->focus_idx : 0);
+    for (;;) {
+        int unresolved = aur_prov_unresolved(spec->list);
+        int count = spec->list->count + (unresolved == 0 ? 1 : 0);
+        int cur = unresolved == 0 ? spec->list->count : 0;
+        if (unresolved > 0) {
+            for (int i = 0; i < spec->list->count; i++) {
+                if (!spec->list->items[i].chosen[0]) { cur = i; break; }
+            }
+        }
+        struct ui_pick pk = {
+            .bar_title = spec->bar_title,
+            .title = _("Choose AUR dependency providers"),
+            .subtitle = unresolved
+                ? _("Choose a dependency below to pick its AUR package; Esc returns to the output.")
+                : _("All providers chosen. Select [ Continue ] or press Esc to review."),
+            .count = count, .initial = cur, .filterable = 0, .show_back = 1, .single_click = 1,
+            .label = aur_prov_need_label, .on_help = spec->on_help, .arg = spec->list, .modal = spec->modal,
+        };
+        int chosen = -1;
+        int r = ui_pick_run(&pk, &chosen);
+        if (r == UI_FORM_QUIT) return UI_FORM_QUIT;
+        if (r != 1 || chosen < 0) return 0;
+        if (chosen == spec->list->count) return 1;
+        int pr = aur_prov_pick_one(spec, chosen);
+        if (pr == UI_FORM_QUIT || pr < 0) return pr;
+    }
+}

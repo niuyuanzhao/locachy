@@ -1843,6 +1843,103 @@ class ContainerParallelApply(unittest.TestCase):
             ("host2", 1, {"alpha", "beta"}),
         ])
 
+    def test_providers_needed_propagates_through_build_batch_and_prepare(self):
+        """Exit 4 (PROVIDERS_NEEDED) from parallel local, serial local retry, or
+        serial AUR workers must propagate cleanly out of build_batch and _invoke."""
+        import shlex
+
+        sync = self.root / "tx-sync"
+        sync.mkdir()
+        (sync / "extra.db").write_bytes(b"extra")
+        cfg = self.root / "tx-pacman.conf"
+        cfg.write_text("[options]\nArchitecture = x86_64\n[extra]\nServer = https://mirror.example/$repo\n")
+        rec = self.root / "tx-recipe"
+        rec.mkdir()
+        (rec / "PKGBUILD").write_text("pkgname=alpha\n")
+
+        @contextlib.contextmanager
+        def fake_jobserver(workspace, slots):
+            yield workspace / "fifo", -1
+
+        def run_batch(snapshot_kwargs, stage_codes):
+            ref = tx.snapshot(self.root / "tx-records", sync, cfg, "host-hash", **snapshot_kwargs)
+            ws = Path(tempfile.mkdtemp(prefix="ws-", dir=self.root))
+
+            class FakeProc:
+                def __init__(self, code):
+                    self.pid = 1
+                    self._code = code
+
+                def wait(self):
+                    return self._code
+
+            def fake_popen(cmd, **kwargs):
+                # cmd is [build_tool, '--prepare', dir, '--local'|'--aur', name]
+                pkg_name = cmd[-1]
+                mode = "parallel" if kwargs["env"].get("LOCACHY_BUILD_REPO_ONLY") == "1" else "serial"
+                return FakeProc(stage_codes[(pkg_name, mode)])
+
+            def fake_workers(names, slots, active_limit, fd, launch, cancelled, has_headroom=None):
+                codes = {}
+                for name in names:
+                    c = launch(name)
+                    if c:
+                        codes[name] = c
+                return codes
+
+            with mock.patch.object(tx, "host_hash", lambda: "host-hash"), \
+                    mock.patch.object(tx, "build_resources", lambda _ws: (2, 16 * 1024 ** 3, 32 * 1024 ** 3)), \
+                    mock.patch.object(tx, "build_jobserver", fake_jobserver), \
+                    mock.patch.object(tx, "run_build_workers", fake_workers), \
+                    mock.patch.object(tx.subprocess, "Popen", fake_popen), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return tx.build_batch("/usr/local/bin/locachy-build", ref["directory"], ref["sha256"], ws)
+
+        # 1. Parallel local worker returns 4 (PROVIDERS_NEEDED)
+        rc = run_batch(
+            {"recipes": {"alpha": {"baseline_dir": str(rec), "recipe_dir": str(rec)}}},
+            {("alpha", "parallel"): tx.PROVIDERS_NEEDED},
+        )
+        self.assertEqual(rc, tx.PROVIDERS_NEEDED)
+
+        # 2. Parallel local worker defers with SERIAL_DEPS, then serial retry returns 4
+        rc = run_batch(
+            {"recipes": {"alpha": {"baseline_dir": str(rec), "recipe_dir": str(rec)}}},
+            {("alpha", "parallel"): tx.SERIAL_DEPS, ("alpha", "serial"): tx.PROVIDERS_NEEDED},
+        )
+        self.assertEqual(rc, tx.PROVIDERS_NEEDED)
+
+        # 3. Serial AUR worker returns 4
+        rc = run_batch(
+            {"recipes": {}, "aur": {"demo-aur": {"installed_version": "1-1", "target_version": "2-1", "reason": "r", "provides": []}}},
+            {("demo-aur", "serial"): tx.PROVIDERS_NEEDED},
+        )
+        self.assertEqual(rc, tx.PROVIDERS_NEEDED)
+
+        # _invoke preserves returncode on TransactionError
+        with self.assertRaises(tx.TransactionError) as caught:
+            tx._invoke(lambda cmd, **kw: subprocess.CompletedProcess(cmd, tx.PROVIDERS_NEEDED, stderr="choose"),
+                       ["locachy-build", "--prepare-batch"])
+        self.assertEqual(caught.exception.returncode, tx.PROVIDERS_NEEDED)
+
+        # format_trust_command: single line for 1 key, wrapped with " \" continuations for many keys
+        k1, k2, k3 = "A" * 40, "B" * 40, "C" * 40
+        single = tx.format_trust_command("locachy-install", [k1])
+        self.assertEqual(single, f"Trust them: locachy-install --trust-key {k1}")
+        self.assertNotIn("\n", single)
+        wrapped = tx.format_trust_command("locachy-install", [k3, k1, k2, k1])
+        lines = wrapped.splitlines()
+        self.assertGreater(len(lines), 1)
+        for line in lines[:-1]:
+            self.assertTrue(line.endswith(" \\"), line)
+            self.assertLessEqual(len(line), 88)
+        self.assertLessEqual(len(lines[-1]), 88)
+        self.assertFalse(lines[-1].endswith(" \\"))
+        # Removing POSIX line continuations recovers the exact sorted deduplicated argv.
+        joined = wrapped.replace(" \\\n", " ")
+        self.assertEqual(shlex.split(joined.removeprefix("Trust them: ")),
+                         ["locachy-install", "--trust-key", k1, k2, k3])
+
 
 if __name__ == "__main__":
     unittest.main()

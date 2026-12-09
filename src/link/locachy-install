@@ -295,6 +295,15 @@ def public_resume_record():
         elif not value.startswith(("--password-file=", "--luks-passphrase-file=")):
             argv.append(value)
     shown["argv"] = argv
+    if record.get("phase") == "preflight":
+        target = Path(record["root"]) if record.get("root") else None
+    else:
+        try:
+            target = resumed_target(record)
+        except ValueError:
+            target = Path(record["root"]) if record.get("root") else None
+    keys_mod = lsys.load_helper("locachy_install_keys.py", extra_dirs=(SOURCE / "link",))
+    shown["providers_file"] = str(keys_mod.providers_file(target))
     return shown
 
 
@@ -2196,7 +2205,8 @@ def run_installation(parser, args, lock_fd):
                     for name, key in keys:
                         print(f"Source key to trust: {name} {key}")
                     print("Check each with its upstream project, then trust it (none is trusted by itself):")
-                    print("Trust them: locachy-install --trust-key " + " ".join(sorted({k for _, k in keys})))
+                    tx_mod = lsys.load_helper("locachy_transaction.py", extra_dirs=(SOURCE / "link",))
+                    print(tx_mod.format_trust_command("locachy-install", (k for _, k in keys)))
                 print("Continue with: locachy-install --resume", flush=True)
                 return 1
             RESUME_RECORD.unlink(missing_ok=True)

@@ -184,8 +184,14 @@ def rebuild_patches(source, root):
             changed.append(name)
     if changed:
         print("Installer AUR patches changed: rebuilding " + " ".join(changed), flush=True)
-        subprocess.run(["chroot", str(root), "/usr/local/bin/locachy-build", "-i", "-r"] + changed, check=True)
+        cmd = ["chroot", str(root), "/usr/local/bin/locachy-build", "-i", "-r"] + changed
+        r = subprocess.run(cmd)
+        if r.returncode in (3, 4):
+            return r.returncode
+        if r.returncode != 0:
+            raise subprocess.CalledProcessError(r.returncode, cmd)
     write_json(path, current)
+    return 0
 
 
 def main():
@@ -203,8 +209,7 @@ def main():
     if args.command == "rebuild-patches":
         if len(args.extra) != 1 or args.stage != "packages":
             parser.error("rebuild-patches SOURCE packages TARGET")
-        rebuild_patches(args.directory, args.extra[0])
-        return 0
+        return rebuild_patches(args.directory, args.extra[0])
     state = Stages(args.directory)
     if args.command == "needed":
         if len(args.extra) != 1:

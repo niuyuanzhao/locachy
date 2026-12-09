@@ -768,6 +768,63 @@ static void test_sys_supersets(const char *root)
     puts("PASS sys supersets: fnv1a, lines, inotify, packet/peer, mounts, png, labwc_render, child_run");
 }
 
+static void test_ui_scrollbar(void)
+{
+    /* Content fits: max == 0, thumb fills track, drag_begin stays inactive. */
+    struct ui_scrollbar_geom g = ui_scrollbar_layout(40, 200, 100, 100, 0, 24);
+    CHECK(g.track_start == 40 && g.track_len == 200 && g.max == 0 &&
+          g.thumb_start == 40 && g.thumb_len == 200);
+    struct ui_scrollbar_drag d = { .active = 1, .offset = 7 };
+    CHECK(ui_scrollbar_pos_at(&g, 120, 0) == 0);
+    CHECK(ui_scrollbar_drag_begin(&d, &g, 120, 50) == 0 && !d.active);
+    CHECK(ui_scrollbar_drag_move(&d, &g, 160) == 0);
+
+    /* Degenerate track/visible inputs also report max == 0 safely. */
+    struct ui_scrollbar_geom empty = ui_scrollbar_layout(10, 0, 50, 200, 0, 16);
+    CHECK(empty.track_len == 0 && empty.max == 0 && empty.thumb_len == 0);
+
+    /* Standard proportional thumb and endpoints. */
+    g = ui_scrollbar_layout(100, 400, 200, 1000, 0, 20);
+    CHECK(g.max == 800 && g.thumb_len == 80 && g.thumb_start == 100);
+    struct ui_scrollbar_geom g_mid = ui_scrollbar_layout(100, 400, 200, 1000, 400, 20);
+    CHECK(g_mid.thumb_len == 80 && g_mid.thumb_start == 260);
+    struct ui_scrollbar_geom g_end = ui_scrollbar_layout(100, 400, 200, 1000, 9999, 20);
+    CHECK(g_end.thumb_len == 80 && g_end.thumb_start == 420);
+
+    /* Grabbing inside thumb preserves grab offset and current pos; move tracks linearly. */
+    int p = ui_scrollbar_drag_begin(&d, &g_mid, 280, 400);
+    CHECK(d.active == 1 && d.offset == 20 && p == 400);
+    CHECK(ui_scrollbar_drag_move(&d, &g_mid, 280) == 400);
+    CHECK(ui_scrollbar_drag_move(&d, &g_mid, 120) == 0);
+    CHECK(ui_scrollbar_drag_move(&d, &g_mid, 440) == 800);
+    CHECK(ui_scrollbar_drag_move(&d, &g_mid, 900) == 800); /* clamps past bottom */
+    CHECK(ui_scrollbar_drag_move(&d, &g_mid, -50) == 0);   /* clamps above top */
+
+    /* Clicking track outside thumb jumps and centers thumb on pointer. */
+    p = ui_scrollbar_drag_begin(&d, &g, 300, 0); /* track_start=100, thumb_len=80, travel=320 */
+    CHECK(d.active == 1 && d.offset == 40 && p == 400);
+    CHECK(ui_scrollbar_drag_move(&d, &g, 460) == 800);
+
+    /* min_thumb clamping for very long content. */
+    struct ui_scrollbar_geom g_min = ui_scrollbar_layout(0, 200, 10, 100000, 50000, 28);
+    CHECK(g_min.thumb_len == 28 && g_min.max == 99990);
+    CHECK(g_min.thumb_start >= 85 && g_min.thumb_start <= 87);
+    CHECK(ui_scrollbar_pos_at(&g_min, 0, 0) == 0);
+    CHECK(ui_scrollbar_pos_at(&g_min, 172, 0) == 99990);
+
+    /* Large-value int64 overflow safety. */
+    int big_tot = 1000000000;
+    int big_vis = 1000000;
+    int big_max = big_tot - big_vis;
+    struct ui_scrollbar_geom g_big = ui_scrollbar_layout(50, 1000, big_vis, big_tot, big_max / 2, 30);
+    CHECK(g_big.max == big_max && g_big.thumb_len == 30);
+    CHECK(g_big.thumb_start == 50 + (1000 - 30) / 2);
+    CHECK(ui_scrollbar_pos_at(&g_big, 50 + 970, 0) == big_max);
+    CHECK(ui_scrollbar_pos_at(&g_big, 50 + 485, 0) >= big_max / 2 - 2000000 &&
+          ui_scrollbar_pos_at(&g_big, 50 + 485, 0) <= big_max / 2 + 2000000);
+    puts("PASS ui_scrollbar: layout, pos_at, thumb/track drag, min_thumb and int64 overflow safety");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || mkdir(argv[1], 0700) != 0) {
@@ -790,6 +847,7 @@ int main(int argc, char **argv)
     test_ui_commands();
     test_ui_log(argv[1]);
     test_ui_form_fields();
+    test_ui_scrollbar();
     test_sys_supersets(argv[1]);
     puts("ALL PASSED");
     return 0;

@@ -115,6 +115,7 @@
 #define MAX_LEAVES 512
 #define MAX_CPKGS 2048 /* the packages of all the containers' builds */
 #define VALUE_MAX 480 /* a value of a configuration: its line stays under conf_read's 512 */
+#define HIT_PROV_BASE (UI_APP_HIT_USER + 100) /* + provider index in pending_prov.items[] */
 #define HIT_KEY (UI_APP_HIT_USER + 1000) /* + the key a button stands for, with MODS(its modifiers) */
 #define MODS(m) ((m) << 16)
 
@@ -196,17 +197,18 @@ static struct jobs_watch job_watch = { .interval = 0.5 };
 static char job_kind[24], job_args[4096], *job_argv[JOB_ARGV + 1];
 
 /* The source signing keys the last job stopped for, in its output's order;
- * trusted: no longer in UNTRUSTED_KEYS. */
-#define MAX_KEYS 32
+ * trusted: no longer in UNTRUSTED_KEYS. Dynamically grown so arbitrary key
+ * counts are never silently dropped. */
 struct wanted_key {
     char name[64], fpr[72], origin[600];
     int trusted;
 };
-static struct wanted_key wanted[MAX_KEYS];
-static int nwanted;
+static struct wanted_key *wanted;
+static int nwanted, wanted_cap;
 /* The AUR dependency providers the last job stopped to choose, in its output's
  * order; chosen: a candidate recorded in AUR_PROVIDERS_FILE. */
 static struct aur_prov_list pending_prov;
+static int prov_auto_open; /* one-shot: auto-open provider picker on live job->choices transition */
 static struct ui_log job_output;
 
 static char said[512]; /* the notice to copy: the last one said, not what a copy says of itself */
@@ -510,6 +512,7 @@ static void submit_job(const char *label, const char *kind, char *const args[], 
     show_log = 1;
     nwanted = 0;
     pending_prov.count = 0;
+    prov_auto_open = 0;
     snprintf(job_label, sizeof job_label, "%s", label);
     jobs_log_path(id, job_log, sizeof job_log);
     ui_log_reset(&job_output);
@@ -573,7 +576,14 @@ static int parse_keys(void)
         int known = 0;
         for (int i = 0; i < nwanted && !known; i++)
             known = !strcmp(wanted[i].name, name) && !strcmp(wanted[i].fpr, fpr);
-        if (!known && nwanted < MAX_KEYS) {
+        if (!known) {
+            if (nwanted == wanted_cap) {
+                int next_cap = wanted_cap ? wanted_cap * 2 : 32;
+                struct wanted_key *grown = realloc(wanted, (size_t)next_cap * sizeof *grown);
+                if (!grown) continue;
+                wanted = grown;
+                wanted_cap = next_cap;
+            }
             base_copy_z(wanted[nwanted].name, sizeof wanted[nwanted].name, name);
             base_copy_z(wanted[nwanted].fpr, sizeof wanted[nwanted].fpr, fpr);
             key_source(name, wanted[nwanted].origin, sizeof wanted[nwanted].origin);
@@ -591,14 +601,23 @@ static int parse_keys(void)
  * truncated into false "trusted now" status. */
 static int wanted_keys_refresh(void)
 {
-    int prev[MAX_KEYS], changed = 0;
+    if (nwanted <= 0) return 0;
+    int changed = 0;
+    int *prev = malloc((size_t)nwanted * sizeof *prev);
+    int *still_untrusted = calloc((size_t)nwanted, sizeof *still_untrusted);
+    if (!prev || !still_untrusted) {
+        free(prev);
+        free(still_untrusted);
+        return 0;
+    }
     for (int i = 0; i < nwanted; i++) prev[i] = wanted[i].trusted;
     FILE *f = fopen(UNTRUSTED_KEYS, "re");
     if (!f) {
         for (int i = 0; i < nwanted; i++) { wanted[i].trusted = 0; changed |= prev[i] != 0; }
+        free(prev);
+        free(still_untrusted);
         return changed;
     }
-    int still_untrusted[MAX_KEYS] = { 0 };
     char *line = NULL;
     size_t cap = 0;
     while (getline(&line, &cap, f) > 0) {
@@ -617,6 +636,8 @@ static int wanted_keys_refresh(void)
         wanted[i].trusted = !err && !still_untrusted[i];
         changed |= prev[i] != wanted[i].trusted;
     }
+    free(prev);
+    free(still_untrusted);
     return changed;
 }
 
@@ -643,21 +664,40 @@ static int by_text(const void *a, const void *b)
 }
 
 /* The command that trusts those not trusted yet, as locachy-build prints it
- * ("Trust them: ..."): their fingerprints sorted, each once; "" if none is
- * left. */
-#define COMMAND_MAX (sizeof TRUST_TOOL + MAX_KEYS * 65)
-static void trust_command(char *out, size_t size)
+ * ("Trust them: ..."): their fingerprints sorted, each once; NULL if none is
+ * left (or on allocation failure). Caller frees the returned string. */
+static char *build_trust_command(void)
 {
-    const char *fprs[MAX_KEYS];
+    if (nwanted <= 0) return NULL;
+    const char **fprs = malloc((size_t)nwanted * sizeof *fprs);
+    if (!fprs) return NULL;
     int n = 0;
     for (int i = 0; i < nwanted; i++) {
         int known = wanted[i].trusted;
         for (int k = 0; k < n && !known; k++) known = !strcmp(fprs[k], wanted[i].fpr);
         if (!known) fprs[n++] = wanted[i].fpr;
     }
+    if (!n) { free(fprs); return NULL; }
     qsort(fprs, (size_t)n, sizeof fprs[0], by_text);
-    size_t len = (size_t)snprintf(out, size, "%s", n ? TRUST_TOOL : "");
-    for (int i = 0; i < n && len < size; i++) len += (size_t)snprintf(out + len, size - len, " %s", fprs[i]);
+    char *out = NULL;
+    size_t size = 0;
+    FILE *mem = open_memstream(&out, &size);
+    if (mem) {
+        fputs(TRUST_TOOL, mem);
+        for (int i = 0; i < n; i++) fprintf(mem, " %s", fprs[i]);
+        if (fclose(mem) != 0) { free(out); out = NULL; }
+    }
+    free(fprs);
+    return out;
+}
+
+static void provider_command(char *out, size_t size)
+{
+    const char *cap = "CAPABILITY";
+    for (int i = 0; i < pending_prov.count; i++) {
+        if (!pending_prov.items[i].chosen[0]) { cap = pending_prov.items[i].cap; break; }
+    }
+    snprintf(out, size, "sudo locachy-build --set-provider %s PACKAGE", cap);
 }
 
 /* Where a key comes from: the validpgpkeys of the recipe it was named in,
@@ -789,11 +829,13 @@ static int check_job(int force, int startup)
     ui_log_reset(&job_output);
     if (!ok && parse_providers()) {
         nwanted = 0;
+        if (show_log && aur_prov_unresolved(&pending_prov) > 0) prov_auto_open = 1;
         /* TRANSLATORS: p and g are key names; keep them. */
         say_notice(1, _("%s: stopped to choose AUR dependency providers (below); p chooses, then g continues."),
                    job_label);
     } else if (!ok && parse_keys()) {
         pending_prov.count = 0;
+        prov_auto_open = 0;
         wanted_keys_refresh();
         say_notice(1, _("%s: stopped for source signing keys to trust (below); none is trusted by itself."), job_label);
     } else if (job_result == 2) {
@@ -938,27 +980,7 @@ static void pane_title(int row, const char *text, int copy)
     textsel_put(1, row, line, fg, bg);
 }
 
-/* The command that trusts the keys, from row r (or dry-run if bottom < 0: returns row count). */
-static int draw_command(int r, int bottom, const char *command)
-{
-    char line[COMMAND_MAX + 8];
-    int width = screen_cols() - 8, col = 4, count = 0;
-    while (*command && (bottom < 0 || r < bottom)) {
-        size_t len = strlen(command), cut = len;
-        if ((int)len > width && width > 2) {
-            for (cut = (size_t)width - 2; cut > 0 && command[cut] != ' '; cut--) {}
-            cut = cut ? cut : strcspn(command, " ");
-        }
-        if (bottom >= 0) {
-            snprintf(line, sizeof line, "%.*s%s", (int)cut, command, command[cut] ? " \\" : "");
-            pane_put(&r, bottom, col, line, ACCENT_TEXT);
-        }
-        command += cut + (command[cut] == ' ');
-        col = 6;
-        count++;
-    }
-    return bottom < 0 ? count : r;
-}
+/* Shared textsel_put_command wraps commands with " \" continuations. */
 
 static int key_lines(int i, char *line, size_t lsize, char *origin, size_t osize)
 {
@@ -1269,37 +1291,60 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
     if (job || show_log) {
         int stopped = !job && (nwanted || pending_prov.count);
         if (!job && nwanted) {
-            char origin[600], command[COMMAND_MAX];
-            trust_command(command, sizeof command);
+            char origin[600];
+            char *command = build_trust_command();
             pane_put(&r, bottom, 2, _(keys_says[KEYS_WAITING]), WARN);
-            int tail = command[0] ? draw_command(0, -1, command) + 2 : 1;
-            int keys_bottom = bottom - tail > r ? bottom - tail : bottom;
-            for (int i = 0; i < nwanted; i++) {
+            int cmd_rows = command && command[0]
+                           ? textsel_put_command(4, 6, 0, -1, cols, command, ACCENT_TEXT, PANE)
+                           : 0;
+            int tail = cmd_rows ? cmd_rows + 2 : 1;
+            int keys_bottom = bottom - tail > r ? bottom - tail : r;
+            int shown_keys = 0;
+            for (int i = 0; i < nwanted && r < keys_bottom; i++) {
+                if (i < nwanted - 1 && r + 1 >= keys_bottom) break;
                 int at = key_lines(i, line, sizeof line, origin, sizeof origin);
                 pane_put(&r, keys_bottom, 4, line, wanted[i].trusted ? DIM : FG);
+                shown_keys++;
                 int col = 4 + at, width = cols - col - 1 > 8 ? cols - col - 1 : 8;
-                for (const char *t = origin; *t && r < keys_bottom;) {
+                int origin_bottom = i < nwanted - 1 ? keys_bottom - 1 : keys_bottom;
+                for (const char *t = origin; *t && r < origin_bottom;) {
                     size_t cut = ui_cut(t, width, sizeof line - 1);
                     if (!cut) break;
                     snprintf(line, sizeof line, "%.*s", (int)cut, t);
-                    pane_put(&r, keys_bottom, col, line, DIM);
+                    pane_put(&r, origin_bottom, col, line, DIM);
                     t += cut;
                 }
             }
-            if (!command[0]) {
+            if (shown_keys < nwanted && r < keys_bottom) {
+                snprintf(line, sizeof line,
+                         _("... and %d more (all %d keys are in the command below)"),
+                         nwanted - shown_keys, nwanted);
+                pane_put(&r, keys_bottom, 4, line, DIM);
+            }
+            if (!command || !command[0]) {
                 pane_put(&r, bottom, 2, _(keys_says[KEYS_ALL_TRUSTED]), ACCENT_TEXT);
             } else {
                 pane_put(&r, bottom, 2, _(keys_says[KEYS_CHECK]), FG);
-                r = draw_command(r, bottom, command);
+                r = textsel_put_command(4, 6, r, bottom, cols, command, ACCENT_TEXT, PANE);
                 pane_put(&r, bottom, 2, _(keys_says[KEYS_THEN]), DIM);
             }
+            free(command);
         } else if (!job && pending_prov.count) {
+            int unresolved = aur_prov_unresolved(&pending_prov);
+            char cmd[256] = "";
+            int tail = 1;
+            if (unresolved > 0) {
+                provider_command(cmd, sizeof cmd);
+                tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, ACCENT_TEXT, PANE);
+            }
             snprintf(line, sizeof line,
                      _("Multiple AUR packages can satisfy a dependency. Choose one for each below (saved to %s):"),
                      AUR_PROVIDERS_FILE);
             pane_put(&r, bottom, 2, line, WARN);
-            int prov_bottom = bottom - 1 > r ? bottom - 1 : bottom;
-            for (int i = 0; i < pending_prov.count; i++) {
+            int prov_bottom = bottom - tail > r ? bottom - tail : r;
+            int shown_prov = 0;
+            for (int i = 0; i < pending_prov.count && r < prov_bottom; i++) {
+                if (i < pending_prov.count - 1 && r + 1 >= prov_bottom) break;
                 const struct aur_prov_need *p = &pending_prov.items[i];
                 if (p->chosen[0]) {
                     snprintf(line, sizeof line, _("%s -> %s (saved)"), p->spec, p->chosen);
@@ -1315,15 +1360,22 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
                     }
                     pane_put(&r, prov_bottom, 4, line, FG);
                 }
+                shown_prov++;
             }
-            if (aur_prov_unresolved(&pending_prov) == 0) {
+            if (shown_prov < pending_prov.count && r < prov_bottom) {
+                snprintf(line, sizeof line, _("... and %d more (press p to choose all)"),
+                         pending_prov.count - shown_prov);
+                pane_put(&r, prov_bottom, 4, line, DIM);
+            }
+            if (unresolved == 0) {
                 /* TRANSLATORS: g is the g key; keep it. */
                 pane_put(&r, bottom, 2, _("All providers chosen: g continues."), ACCENT_TEXT);
             } else {
-                /* TRANSLATORS: p is the p key; keep it and the sudo command. */
+                /* TRANSLATORS: p is the p key; keep it. */
                 pane_put(&r, bottom, 2,
-                         _("p: choose and save provider(s)   (or: sudo locachy-build --set-provider CAPABILITY PACKAGE)"),
+                         _("Click a row or press p to choose and save provider(s) (or run in a terminal):"),
                          DIM);
+                r = textsel_put_command(4, 6, r, bottom, cols, cmd, ACCENT_TEXT, PANE);
             }
         }
         refresh_log();
@@ -1344,8 +1396,8 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
                  how[0] ? " (" : "", how, how[0] ? ")" : "", where, page == HOST ? _("the manifest") : _("details"));
         pane_title(lower_top, line, total > 0);
         for (int i = log_first; i < log_last; i++) {
-            char text[256];
-            snprintf(text, sizeof text, "%s", ui_log_line(&job_output, (size_t)i, NULL));
+            const char *text = ui_log_line(&job_output, (size_t)i, NULL);
+            if (!text) text = "";
             uint32_t col = (!strncmp(text, "===>", 4) || !strncmp(text, "==>", 3) || !strncmp(text, "::", 2)) ? ACCENT_TEXT :
                            (strcasestr(text, "error") || strcasestr(text, "failed") || strcasestr(text, "fatal")) ? ERROR :
                            strcasestr(text, "warning") ? WARN : FG;
@@ -1395,6 +1447,22 @@ static void pkg_draw_body(struct ui_rect area, int focused, void *arg)
             pane_put(&r, bottom, 2, value, color);
     }
     ui_hit(0, lower_top, cols, lower_h, UI_APP_HIT_PANE);
+    /* Register clickable provider rows AFTER UI_APP_HIT_PANE (last hit wins). */
+    if ((job || show_log) && !job && pending_prov.count) {
+        int prov_r = lower_top + 2;
+        int unresolved = aur_prov_unresolved(&pending_prov);
+        char cmd[256] = "";
+        int tail = 1;
+        if (unresolved > 0) {
+            provider_command(cmd, sizeof cmd);
+            tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, ACCENT_TEXT, PANE);
+        }
+        int prov_bottom = bottom - tail > prov_r ? bottom - tail : prov_r;
+        for (int i = 0; i < pending_prov.count && prov_r < prov_bottom; i++, prov_r++) {
+            if (i < pending_prov.count - 1 && prov_r + 1 >= prov_bottom) break;
+            ui_hit(0, prov_r, cols, 1, HIT_PROV_BASE + i);
+        }
+    }
 }
 
 static int pkg_tick(struct ui_app *, void *);
@@ -2383,6 +2451,49 @@ static int run_search(const char *prompt_label, struct search_hit *hits, char it
     return choose(title, items, n);
 }
 
+static int pkg_save_provider(const char *cap, const char *pkg, char *err, size_t err_size, void *arg)
+{
+    (void)arg;
+    if (conf_kv_set(AUR_PROVIDERS_FILE, cap, pkg) < 0) {
+        snprintf(err, err_size, _("Cannot write %s."), AUR_PROVIDERS_FILE);
+        return -1;
+    }
+    return 0;
+}
+
+static void pkg_refresh_providers(void *arg)
+{
+    (void)arg;
+    aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
+}
+
+static int choose_providers(int focus_idx)
+{
+    prov_auto_open = 0;
+    int r = ui_pick_aur_providers(&(struct ui_aur_prov_pick){
+        .bar_title = _("packages"),
+        .list = &pending_prov,
+        .focus_idx = focus_idx,
+        .save = pkg_save_provider,
+        .refresh = pkg_refresh_providers,
+        .on_help = help_screen,
+        .notice = notice,
+        .notice_size = sizeof notice,
+        .notice_error = &notice_error,
+    });
+    if (r == UI_FORM_QUIT) { quit_asked = 1; return UI_APP_QUIT; }
+    aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
+    if (r < 0) {
+        snprintf(said, sizeof said, "%s", notice);
+    } else if (r == 0) {
+        say_notice(0, "%s", _("Provider choice cancelled."));
+    } else if (r == 1 && aur_prov_unresolved(&pending_prov) == 0) {
+        /* TRANSLATORS: g is the g key; keep it. */
+        say_notice(0, _("Saved to %s; g continues."), AUR_PROVIDERS_FILE);
+    }
+    return quit_asked ? UI_APP_QUIT : UI_APP_REDRAW;
+}
+
 static int pkg_dispatch_key(int key, int mods)
 {
     int n = list_len();
@@ -2412,16 +2523,19 @@ static int pkg_dispatch_key(int key, int mods)
             if (out) {
                 if (job || show_log) {
                     if (!job && nwanted) {
-                        char line[600], origin[600], command[COMMAND_MAX];
+                        char line[600], origin[600];
                         wanted_keys_refresh();
-                        trust_command(command, sizeof command);
+                        char *command = build_trust_command();
                         fprintf(out, "%s\n", _(keys_says[KEYS_WAITING]));
                         for (int i = 0; i < nwanted; i++) {
                             int at = key_lines(i, line, sizeof line, origin, sizeof origin);
                             fprintf(out, "  %s\n  %*s%s\n", line, at, "", origin);
                         }
-                        if (command[0]) fprintf(out, "%s\n  %s\n%s\n", _(keys_says[KEYS_CHECK]), command, _(keys_says[KEYS_THEN]));
-                        else fprintf(out, "%s\n", _(keys_says[KEYS_ALL_TRUSTED]));
+                        if (command && command[0])
+                            fprintf(out, "%s\n  %s\n%s\n", _(keys_says[KEYS_CHECK]), command, _(keys_says[KEYS_THEN]));
+                        else
+                            fprintf(out, "%s\n", _(keys_says[KEYS_ALL_TRUSTED]));
+                        free(command);
                     }
                     refresh_log();
                     const char *raw = ui_log_text(&job_output, 1);
@@ -2443,16 +2557,21 @@ static int pkg_dispatch_key(int key, int mods)
                 free(text);
             }
         } else {
-            char command[COMMAND_MAX] = "";
+            char *command = NULL;
+            char prov_cmd[256] = "";
             char *text = textsel_get();
             if (!job && nwanted) {
                 wanted_keys_refresh();
-                trust_command(command, sizeof command);
+                command = build_trust_command();
+            } else if (!job && pending_prov.count && aur_prov_unresolved(&pending_prov) > 0) {
+                provider_command(prov_cmd, sizeof prov_cmd);
             }
             if (text && text[0]) copy_text(0, text);
-            else if (command[0]) copy_text(0, command);
+            else if (command && command[0]) copy_text(0, command);
+            else if (prov_cmd[0]) copy_text(0, prov_cmd);
             else if (said[0]) copy_text(0, said);
             else show_notice(0, _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
+            free(command);
             free(text);
         }
         pane_all = 0;
@@ -2463,44 +2582,7 @@ static int pkg_dispatch_key(int key, int mods)
         show_notice(0, _("The whole pane is selected: Ctrl+C copies it."));
         dirty = 1;
     } else if (key == 'p' && !job && pending_prov.count) {
-        int unresolved = aur_prov_unresolved(&pending_prov);
-        int cancelled = 0, failed = 0;
-        for (int i = 0; i < pending_prov.count; i++) {
-            struct aur_prov_need *p = &pending_prov.items[i];
-            if (unresolved > 0 && p->chosen[0]) continue;
-            static char items[AUR_PROV_OPTS_MAX][320];
-            for (int k = 0; k < p->nopts; k++) {
-                const struct aur_prov_opt *o = &p->opts[k];
-                aur_prov_format_opt(o, o->out_of_date ? _("[out-of-date]") : "", items[k], sizeof items[k]);
-            }
-            char prompt_title[320];
-            if (p->previous[0]) {
-                snprintf(prompt_title, sizeof prompt_title,
-                         _("Choose AUR package for %s (was %s; saved for future builds)"), p->spec, p->previous);
-            } else {
-                snprintf(prompt_title, sizeof prompt_title,
-                         _("Choose AUR package for %s (saved for future builds)"), p->spec);
-            }
-            int at = choose(prompt_title, items, p->nopts);
-            if (quit_asked) return UI_APP_QUIT;
-            if (at < 0) {
-                say_notice(0, "%s", _("Provider choice cancelled."));
-                cancelled = 1;
-                break;
-            }
-            if (conf_kv_set(AUR_PROVIDERS_FILE, p->cap, p->opts[at].name) < 0) {
-                say_notice(1, _("Cannot write %s."), AUR_PROVIDERS_FILE);
-                failed = 1;
-                break;
-            }
-            base_copy_z(p->chosen, sizeof p->chosen, p->opts[at].name);
-        }
-        aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
-        if (!cancelled && !failed && aur_prov_unresolved(&pending_prov) == 0) {
-            /* TRANSLATORS: g is the g key; keep it. */
-            say_notice(0, _("Saved to %s; g continues."), AUR_PROVIDERS_FILE);
-        }
-        dirty = 1;
+        return choose_providers(-1);
     } else if (key == 'g' && !job && (nwanted || pending_prov.count)) {
         if (pending_prov.count) {
             aur_prov_refresh(&pending_prov, AUR_PROVIDERS_FILE);
@@ -2737,11 +2819,13 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
         int n = list_len();
         if (e->cancelled) return textsel_pointer(e, 0) != TEXTSEL_NONE ? UI_APP_REDRAW : UI_APP_CONT;
         if (e->wheel) {
-            if (ptr->hit == UI_APP_HIT_PANE && page == CONTAINERS && !job && !show_log) {
+            int in_pane = ptr->hit == UI_APP_HIT_PANE ||
+                          (ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pending_prov.count);
+            if (in_pane && page == CONTAINERS && !job && !show_log) {
                 details_from -= 3 * e->wheel;
                 return UI_APP_REDRAW;
             }
-            if (ptr->hit == UI_APP_HIT_PANE) {
+            if (in_pane) {
                 if (!log_visible_rows || !log_max_scroll) return UI_APP_CONT;
                 scroll_log(3 * e->wheel);
                 return UI_APP_REDRAW;
@@ -2749,6 +2833,12 @@ static int pkg_app_event(struct ui_app *app, enum ui_app_event ev, int index, in
             sel[page] = base_clamp(sel[page] - e->wheel, 0, n > 0 ? n - 1 : 0);
             sync_main_app();
             return UI_APP_REDRAW;
+        }
+        if (e->button == BTN_LEFT && e->pressed && !job &&
+            ptr->hit >= HIT_PROV_BASE && ptr->hit < HIT_PROV_BASE + pending_prov.count) {
+            textsel_clear();
+            pane_all = 0;
+            return choose_providers(ptr->hit - HIT_PROV_BASE);
         }
         if (textsel_pointer_copy(e, ptr->hit == UI_APP_HIT_PANE || e->row == screen_rows() - 1,
                                  copy_notice, NULL) != TEXTSEL_NONE) return UI_APP_REDRAW;
@@ -2769,6 +2859,13 @@ static int pkg_tick(struct ui_app *app, void *arg)
 {
     (void)arg;
     if (quit_asked) return UI_APP_EXIT;
+    if (prov_auto_open && !job && show_log && pending_prov.count &&
+        aur_prov_unresolved(&pending_prov) > 0) {
+        draw();
+        int r = choose_providers(-1);
+        if (r == UI_APP_QUIT || quit_asked) return UI_APP_EXIT;
+        app->dirty = 1;
+    }
     if (app->dirty || app->layout.cols != screen_cols() || app->layout.rows != screen_rows()) draw();
     return UI_APP_CONT;
 }
@@ -2804,7 +2901,7 @@ int main(int argc, char **argv)
 {
     tty_backend_maybe_sudo(argc, argv);
     if (!job_output.lines && ui_log_init(&job_output, &(struct ui_log_spec){
-            .tail_bytes = 32767, .max_lines = 2048, .max_line = 1023,
+            .tail_bytes = 32767, .max_lines = 2048, .max_line = 4095,
             .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE | UI_LOG_KEEP_RAW_COPY,
         }, NULL) < 0) {
         fprintf(stderr, "packages: output log: %s\n", strerror(errno));

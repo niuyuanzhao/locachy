@@ -1675,18 +1675,58 @@ static int run_source_not_newest;
  * keys' full fingerprints (nothing else from the output): it is there in
  * the terminal (t) whatever the output said (locachy-build's "Trust them:"
  * names a program of the target only) and whatever that shell's PATH. */
-#define MAX_WANTED 16
-static struct { char name[64], key[72]; } wanted[MAX_WANTED];
-static int nwanted, resumable, resumed_run;
-static char trust_command[1024];
+struct wanted_key {
+    char name[64], key[72];
+};
+static struct wanted_key *wanted;
+static int nwanted, wanted_cap, resumable, resumed_run;
+static char trust_command_empty[1];
+static char *trust_command = trust_command_empty;
+static size_t trust_command_cap;
 static struct aur_prov_list pending_prov;
+static int prov_sel, prov_prompted;
 static off_t log_read;
-static char progress_buf[512];
+static char progress_buf[1024];
 static int progress_line(const char *s, size_t len, void *arg);
 static struct base_lines progress = {
     .buf = progress_buf, .cap = sizeof progress_buf,
     .flags = BASE_LINES_LF | BASE_LINES_CR | BASE_LINES_KEEP_PREFIX, .line = progress_line,
 };
+
+static void reset_wanted(void)
+{
+    nwanted = 0;
+    trust_command[0] = '\0';
+}
+
+static void rebuild_trust_command(void)
+{
+    if (!nwanted) {
+        trust_command[0] = '\0';
+        return;
+    }
+    const char *cmd_path = INSTALL_CMD;
+    size_t need = strlen(cmd_path) + sizeof " --trust-key";
+    for (int i = 0; i < nwanted; i++) {
+        int seen = 0;
+        for (int j = 0; j < i; j++) seen |= !strcmp(wanted[j].key, wanted[i].key);
+        if (!seen) need += 1 + strlen(wanted[i].key);
+    }
+    if (need > trust_command_cap) {
+        size_t ncap = trust_command_cap ? trust_command_cap : 1024;
+        while (ncap < need) ncap *= 2;
+        char *buf = realloc(trust_command == trust_command_empty ? NULL : trust_command, ncap);
+        if (!buf) return;
+        trust_command = buf;
+        trust_command_cap = ncap;
+    }
+    size_t l = (size_t)snprintf(trust_command, trust_command_cap, "%s --trust-key", cmd_path);
+    for (int i = 0; i < nwanted && l < trust_command_cap; i++) {
+        int seen = 0;
+        for (int j = 0; j < i; j++) seen |= !strcmp(wanted[j].key, wanted[i].key);
+        if (!seen) l += (size_t)snprintf(trust_command + l, trust_command_cap - l, " %s", wanted[i].key);
+    }
+}
 
 static int progress_line(const char *s, size_t len, void *arg)
 {
@@ -1703,15 +1743,14 @@ static int progress_line(const char *s, size_t len, void *arg)
         }
     }
     if (!strncmp(s, "Continuing the installation ", 28) || !strncmp(s, "Continuing installation preflight;", 34)) {
-        nwanted = 0;
-        trust_command[0] = '\0';
+        reset_wanted();
         pending_prov.count = 0;
         error_line[0] = '\0';
     } else if (!strncmp(s, "Installation completed.", 23)) completed = 1;
     else if (!strncmp(s, "Source: ", 8)) { base_copy_z(run_source, sizeof run_source, s + 8); run_source_not_newest = 0; }
     else if (!strncmp(s, "Source (not the newest): ", 25)) { base_copy_z(run_source, sizeof run_source, s + 25); run_source_not_newest = 1; }
     else if (aur_prov_feed(&pending_prov, s)) {}
-    else if (!strncmp(s, "Source key to trust: ", 21) && nwanted < MAX_WANTED) {
+    else if (!strncmp(s, "Source key to trust: ", 21)) {
         char name[64], key[72];
         size_t klen;
         int known = 0;
@@ -1719,14 +1758,16 @@ static int progress_line(const char *s, size_t len, void *arg)
             ((klen = strlen(key)) == 40 || klen == 64) && strspn(key, "0123456789ABCDEFabcdef") == klen) {
             for (int i = 0; i < nwanted; i++) known |= !strcmp(wanted[i].key, key) && !strcmp(wanted[i].name, name);
             if (!known) {
+                if (nwanted == wanted_cap) {
+                    int ncap = wanted_cap ? wanted_cap * 2 : 32;
+                    struct wanted_key *nw = realloc(wanted, (size_t)ncap * sizeof *nw);
+                    if (!nw) goto check_err;
+                    wanted = nw;
+                    wanted_cap = ncap;
+                }
                 base_copy_z(wanted[nwanted].name, sizeof wanted[0].name, name);
                 base_copy_z(wanted[nwanted++].key, sizeof wanted[0].key, key);
-                size_t l = (size_t)snprintf(trust_command, sizeof trust_command, "%s --trust-key", INSTALL_CMD);
-                for (int i = 0; i < nwanted && l < sizeof trust_command; i++) {
-                    int seen = 0;
-                    for (int j = 0; j < i; j++) seen |= !strcmp(wanted[j].key, wanted[i].key);
-                    if (!seen) l += (size_t)snprintf(trust_command + l, sizeof trust_command - l, " %s", wanted[i].key);
-                }
+                rebuild_trust_command();
             }
         }
     } else if (!strncmp(s, "Continue with: ", 15)) resumable = 1;
@@ -1753,11 +1794,18 @@ static void read_progress(void)
 static const char *installer_providers_path(char *out, size_t size)
 {
     if (stopped_installation) {
+        const char *pf = jobj_str(stopped_installation, "providers_file", "");
+        if (pf[0] == '/') return pf;
         const char *phase = jobj_str(stopped_installation, "phase", "");
         const char *root = jobj_str(stopped_installation, "root", "");
         if (strcmp(phase, "preflight") != 0 && root[0] == '/' && strcmp(root, "/") != 0) {
-            snprintf(out, size, "%s/etc/locachy/aur-providers.conf", root);
-            return out;
+            char builder_home[512];
+            struct stat st;
+            snprintf(builder_home, sizeof builder_home, "%s/var/lib/locachy/builder/home", root);
+            if (stat(builder_home, &st) == 0 && S_ISDIR(st.st_mode)) {
+                snprintf(out, size, "%s/etc/locachy/aur-providers.conf", root);
+                return out;
+            }
         }
     }
     return AUR_PROVIDERS_FILE;
@@ -1833,11 +1881,13 @@ static void start_install(char *const argv[], int resumed)
     started = base_monotonic();
     if (stage == G_DISK) stage_at[G_DISK] = started;
     completed = pkg_done = pkg_fetched = pkg_total = 0;
-    error_line[0] = run_source[0] = trust_command[0] = '\0';
+    error_line[0] = run_source[0] = '\0';
     progress.len = progress.overflow = progress.after_cr = 0;
     ui_log_reset(&install_log);
-    nwanted = resumable = 0;
+    reset_wanted();
+    resumable = 0;
     pending_prov.count = 0;
+    prov_sel = prov_prompted = 0;
     resumed_run = resumed;
     log_read = previous;
     log_follow = 1;
@@ -1885,6 +1935,7 @@ static int check_install(void)
         }
         char prov_path[512];
         aur_prov_finalize(&pending_prov, installer_providers_path(prov_path, sizeof prov_path));
+        prov_sel = prov_prompted = 0;
         mode = pending_prov.count ? M_PROVIDERS : nwanted ? M_TRUST : resumable ? M_RESUMABLE : M_FAILED;
     }
     return ok ? 0 : 1;
@@ -1936,7 +1987,7 @@ static void help_screen(void *arg)
         ROW("r", N_("Reboot (asks first)"));
         ROW("p", N_("Power off (asks first)"));
     }
-    if (mode == M_PROVIDERS) ROW("s", N_("Choose and save AUR dependency provider(s)"));
+    if (mode == M_PROVIDERS) ROW("Up, Down, Enter, s", N_("Select and save AUR dependency provider(s)"));
     if (mode_is[mode] & MODE_RESUMABLE) ROW("c", N_("Continue where the installation stopped"));
     else if (mode == M_FAILED) ROW("b", N_("Back to the summary after a failure"));
 #undef ROW
@@ -2021,11 +2072,34 @@ static void draw_entry_row(int i, struct ui_rect area, int is_sel, int focused, 
 /* Progress/outcome top body rendered inside ui_app's body rect with textsel_put;
  * the scrollable output log below it is rendered by ui_app's split ui_pane! */
 #define PAGE_TOP 2
+#define IHIT_PROV_BASE (UI_APP_HIT_USER + 100)
+
+static int progress_body_rows_needed(int cols)
+{
+    if (mode == M_TRUST) {
+        int cmd_rows = textsel_put_command(4, 6, 0, -1, cols, trust_command ? trust_command : "", 0, 0);
+        return 1 + 1 + nwanted + 1 + cmd_rows + 1 + (run_source[0] ? 1 : 0);
+    }
+    if (mode == M_PROVIDERS) {
+        int unresolved = aur_prov_unresolved(&pending_prov);
+        int tail = 1;
+        if (unresolved > 0) {
+            char cmd[512];
+            installer_provider_command(cmd, sizeof cmd);
+            tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, 0, 0) + 1;
+        }
+        return 1 + 1 + pending_prov.count + tail + (run_source[0] ? 1 : 0);
+    }
+    return 0;
+}
+
 static void draw_progress_body(struct ui_rect area, int focused, void *arg)
 {
     (void)focused; (void)arg;
     char line[1024], t[32];
+    int cols = area.cols, bottom = area.row + area.rows;
     int r = area.row + 1; /* PAGE_TOP == 2 when area.row == 1 */
+    if (r >= bottom) return;
     double until = job ? base_monotonic() : ended;
     elapsed(until - started, t, sizeof t);
     if (mode == M_RUN) {
@@ -2036,23 +2110,52 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
         textsel_put(2, r, line, ACCENT_TEXT, BG);
     } else if (mode == M_TRUST) {
         /* Not a failure: a person's decision, which nothing makes by itself. */
+        const char *cmd = trust_command ? trust_command : "";
+        int cmd_rows = textsel_put_command(4, 6, 0, -1, cols, cmd, 0, 0);
+        int tail = 1 + cmd_rows + 1;
+        int keys_bottom = bottom - tail > r + 1 ? bottom - tail : r + 1;
+        int key_slots = keys_bottom - (r + 1);
         textsel_put(2, r, _("Waiting for you: source signing keys to trust. None is trusted by itself."), WARN, BG);
-        for (int i = 0; i < nwanted; i++) {
+        int show = nwanted;
+        int hidden = 0;
+        if (show > key_slots) {
+            show = key_slots > 1 ? key_slots - 1 : 0;
+            hidden = nwanted - show;
+        }
+        for (int i = 0; i < show && r + 1 < bottom; i++) {
             char pad[96];
             snprintf(line, sizeof line, "%s %s", ui_pad(pad, sizeof pad, wanted[i].name, 28), wanted[i].key);
             textsel_put(4, ++r, line, FG, BG);
         }
-        textsel_put(2, ++r, _("Check each with its upstream project; then trust them in the terminal (t):"), FG, BG);
-        textsel_put(4, ++r, trust_command, ACCENT_TEXT, BG);
-        textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
+        if (hidden > 0 && r + 1 < bottom) {
+            snprintf(line, sizeof line, _("... and %d more (all %d keys are in the command below)"), hidden, nwanted);
+            textsel_put(4, ++r, line, DIM, BG);
+        }
+        if (r + 1 < bottom)
+            textsel_put(2, ++r, _("Check each with its upstream project; then trust them in the terminal (t):"), FG, BG);
+        if (cmd[0] && r + 1 < bottom)
+            r = textsel_put_command(4, 6, r + 1, bottom, cols, cmd, ACCENT_TEXT, BG) - 1;
+        if (r + 1 < bottom)
+            textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
     } else if (mode == M_PROVIDERS) {
         int unresolved = aur_prov_unresolved(&pending_prov);
+        char cmd[512] = "";
+        int tail = 1;
+        if (unresolved > 0) {
+            installer_provider_command(cmd, sizeof cmd);
+            tail = 1 + textsel_put_command(4, 6, 0, -1, cols, cmd, 0, 0) + 1;
+        }
+        int list_bottom = bottom - tail > r + 1 ? bottom - tail : r + 1;
+        if (pending_prov.count > 0) prov_sel = base_clamp(prov_sel, 0, pending_prov.count - 1);
+        else prov_sel = 0;
         textsel_put(2, r, _("Waiting for you: AUR dependency providers to choose. None is guessed by itself."), WARN, BG);
-        for (int i = 0; i < pending_prov.count && r + 3 < area.row + area.rows; i++) {
+        for (int i = 0; i < pending_prov.count && r + 1 < list_bottom; i++) {
             const struct aur_prov_need *p = &pending_prov.items[i];
+            int sel = i == prov_sel;
+            uint32_t row_bg = sel ? ACCENT : BG;
+            uint32_t row_fg = sel ? ON_ACCENT : p->chosen[0] ? DIM : FG;
             if (p->chosen[0]) {
                 snprintf(line, sizeof line, _("%s -> %s (saved)"), p->spec, p->chosen);
-                textsel_put(4, ++r, line, DIM, BG);
             } else {
                 char opts_str[320];
                 aur_prov_names(p, opts_str, sizeof opts_str);
@@ -2062,33 +2165,38 @@ static void draw_progress_body(struct ui_rect area, int focused, void *arg)
                 } else {
                     snprintf(line, sizeof line, _("%s (%d options): %s"), p->spec, p->nopts, opts_str);
                 }
-                textsel_put(4, ++r, line, FG, BG);
             }
+            ++r;
+            if (sel) screen_fill(0, r, cols, 1, row_bg);
+            textsel_put(4, r, line, row_fg, row_bg);
+            ui_hit(0, r, cols, 1, IHIT_PROV_BASE + i);
         }
         if (unresolved == 0) {
             /* TRANSLATORS: c is the c key; keep it. */
-            textsel_put(2, ++r, _("All providers chosen: c continues where the installation stopped."), ACCENT_TEXT, BG);
+            if (r + 1 < bottom)
+                textsel_put(2, ++r, _("All providers chosen: c continues where the installation stopped."), ACCENT_TEXT, BG);
         } else {
-            char cmd[512];
-            installer_provider_command(cmd, sizeof cmd);
             /* TRANSLATORS: s and t are key names; keep them. */
-            textsel_put(2, ++r, _("Press s to choose from the list, or record each choice in the terminal (t):"), FG, BG);
-            textsel_put(4, ++r, cmd, ACCENT_TEXT, BG);
-            textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
+            if (r + 1 < bottom)
+                textsel_put(2, ++r, _("Press Enter or s to choose from the list, or record each choice in the terminal (t):"), FG, BG);
+            if (cmd[0] && r + 1 < bottom)
+                r = textsel_put_command(4, 6, r + 1, bottom, cols, cmd, ACCENT_TEXT, BG) - 1;
+            if (r + 1 < bottom)
+                textsel_put(2, ++r, _("Ctrl+C copies the command; c then continues where the installation stopped."), DIM, BG);
         }
     } else {
         textsel_put(2, r, _("The installation failed. Nothing more is written; the output below says why."), ERROR, BG);
-        if (error_line[0]) textsel_put(4, ++r, error_line, ERROR, BG);
-        if (mode == M_RESUMABLE) {
+        if (error_line[0] && r + 1 < bottom) textsel_put(4, ++r, error_line, ERROR, BG);
+        if (mode == M_RESUMABLE && r + 1 < bottom) {
             textsel_put(2, ++r, _("Deal with the cause (t: a terminal); then c continues where the installation stopped."), DIM, BG);
         }
     }
-    if (run_source[0]) {
+    if (run_source[0] && r + 1 < bottom) {
         snprintf(line, sizeof line, _("LOCachy source: %s"), run_source);
         textsel_put(4, ++r, line, run_source_not_newest ? WARN : DIM, BG);
     }
     r += 2;
-    for (int s = 0; s < NSTAGES && r < area.row + area.rows; s++, r++) {
+    for (int s = 0; s < NSTAGES && r < bottom; s++, r++) {
         int done = stage > s || (mode == M_DONE && stage_at[s] > 0), now_on = stage == s && mode == M_RUN;
         int skipped = stage_at[s] == 0 && (stage > s || mode == M_DONE);
         double from = stage_at[s], to = 0;
@@ -2199,6 +2307,17 @@ static void draw(void)
         app.pane_visible = 1;
         app.pane_pct = 55;
         app.pane_min_rows = 5;
+        int need_body = progress_body_rows_needed(cols);
+        if (need_body > 0) {
+            int avail = rows - 2 - (notice[0] ? 1 : 0);
+            int want_pane = avail - need_body - 1;
+            if (want_pane < app.pane_min_rows) want_pane = app.pane_min_rows;
+            if (avail > 0) {
+                int pct = want_pane * 100 / avail;
+                if (pct < 1) pct = 1;
+                if (pct < app.pane_pct) app.pane_pct = pct;
+            }
+        }
         ui_app_layout_calc(&app, cols, rows);
         int vis = app.layout.pane.rows;
         if (log_follow && vis > 0) out_pane.top = log_total_lines > vis ? log_total_lines - vis : 0;
@@ -2825,49 +2944,50 @@ static void act(int id, int key)
     }
 }
 
-static void choose_providers(void)
+static int save_provider_cb(const char *cap, const char *pkg, char *err, size_t err_size, void *arg)
 {
-    int unresolved = aur_prov_unresolved(&pending_prov), cancelled = 0, failed = 0;
-    for (int i = 0; i < pending_prov.count; i++) {
-        struct aur_prov_need *p = &pending_prov.items[i];
-        if (unresolved > 0 && p->chosen[0]) continue;
-        static char items[AUR_PROV_OPTS_MAX][320];
-        const char *ptrs[AUR_PROV_OPTS_MAX];
-        int cur = 0;
-        for (int k = 0; k < p->nopts; k++) {
-            const struct aur_prov_opt *o = &p->opts[k];
-            aur_prov_format_opt(o, o->out_of_date ? _("[out-of-date]") : "", items[k], sizeof items[k]);
-            ptrs[k] = items[k];
-            if (p->chosen[0] && !strcmp(o->name, p->chosen)) cur = k;
-        }
-        char title[320];
-        if (p->previous[0]) {
-            snprintf(title, sizeof title,
-                     _("Choose AUR package for %s (was %s; saved for future builds)"), p->spec, p->previous);
-        } else {
-            snprintf(title, sizeof title,
-                     _("Choose AUR package for %s (saved for future builds)"), p->spec);
-        }
-        int at = pick(title, ptrs, p->nopts, cur);
-        if (at < 0) {
-            tell(0, "%s", _("Provider choice cancelled."));
-            cancelled = 1;
-            break;
-        }
-        char out[512];
-        char *const argv[] = { INSTALL_CMD, "--set-provider", p->cap, p->opts[at].name, NULL };
-        if (capture(argv, out, sizeof out, 1) != 0) {
-            out[strcspn(out, "\r\n")] = '\0';
-            tell(1, "%s", out[0] ? out : _("Cannot save AUR provider choice."));
-            failed = 1;
-            break;
-        }
-        base_copy_z(p->chosen, sizeof p->chosen, p->opts[at].name);
+    (void)arg;
+    char out[512];
+    char *const argv[] = { INSTALL_CMD, "--set-provider", (char *)cap, (char *)pkg, NULL };
+    if (capture(argv, out, sizeof out, 1) != 0) {
+        out[strcspn(out, "\r\n")] = '\0';
+        base_copy_z(err, err_size, out);
+        return -1;
+    }
+    return 0;
+}
+
+static void refresh_providers_cb(void *arg)
+{
+    (void)arg;
+    refresh_providers();
+}
+
+static void choose_providers(int focus_idx)
+{
+    struct ui_aur_prov_pick spec = {
+        .bar_title = _("installer"),
+        .list = &pending_prov,
+        .focus_idx = focus_idx,
+        .save = save_provider_cb,
+        .refresh = refresh_providers_cb,
+        .on_help = help_screen,
+        .notice = notice,
+        .notice_size = sizeof notice,
+        .notice_error = &notice_error,
+    };
+    int r;
+    for (;;) {
+        r = ui_pick_aur_providers(&spec);
+        if (r == UI_FORM_QUIT) { quit_setup(NULL); continue; }
+        break;
     }
     refresh_providers();
-    if (!cancelled && !failed && aur_prov_unresolved(&pending_prov) == 0) {
+    if (r == 1 && aur_prov_unresolved(&pending_prov) == 0) {
         /* TRANSLATORS: c is the c key; keep it. */
         tell(0, "%s", _("AUR providers saved; c continues."));
+    } else if (r == 0) {
+        tell(0, "%s", _("Provider choice cancelled."));
     }
 }
 
@@ -2919,7 +3039,7 @@ static void handle_outcome_key(int key, int mods)
                 char cmd[512];
                 installer_provider_command(cmd, sizeof cmd);
                 copy_text(0, cmd);
-            } else if (nwanted && trust_command[0]) copy_text(0, trust_command);
+            } else if (nwanted && trust_command && trust_command[0]) copy_text(0, trust_command);
             else if (error_line[0]) copy_text(0, error_line);
             else tell(0, "%s", _("Nothing selected: drag over text, or double-click a word, or triple-click a line."));
             free(text);
@@ -2927,6 +3047,21 @@ static void handle_outcome_key(int key, int mods)
         return;
     }
     if (key >= ' ' && key < 0x7F && (mods & (KEYS_ALT | KEYS_META))) return;
+    if (mode == M_PROVIDERS && pending_prov.count > 0) {
+        if (key == K_UP) {
+            if (prov_sel > 0) prov_sel--;
+            return;
+        }
+        if (key == K_DOWN) {
+            if (prov_sel + 1 < pending_prov.count) prov_sel++;
+            return;
+        }
+        if (key == '\n' || key == ' ') {
+            textsel_clear();
+            choose_providers(prov_sel);
+            return;
+        }
+    }
     if (key == 't') {
         run_on_screen((char *const[]){ TERM_CMD, NULL });
         if (mode == M_PROVIDERS) refresh_providers();
@@ -2939,7 +3074,7 @@ static void handle_outcome_key(int key, int mods)
         log_follow = out_pane.top >= max_top;
     } else if (mode == M_PROVIDERS && key == 's') {
         textsel_clear();
-        choose_providers();
+        choose_providers(-1);
     } else if (mode != M_RUN && key == 'r' && ask_explicit(NULL, NULL, NULL, _("Reboot now?"))) {
         power("reboot");
     } else if (mode != M_RUN && key == 'p' && ask_explicit(NULL, NULL, NULL, _("Power off now?"))) {
@@ -3047,6 +3182,11 @@ static int installer_tick(struct ui_app *a, void *arg)
     (void)arg;
     if (job) check_install();
     else if (mode == M_PROVIDERS) refresh_providers();
+    if (mode == M_PROVIDERS && !prov_prompted && aur_prov_unresolved(&pending_prov) > 0) {
+        prov_prompted = 1;
+        textsel_clear();
+        choose_providers(-1);
+    }
     /* Preserve the outcome scrollbar and selection overlay on every wake. */
     draw();
     a->dirty = 0;
@@ -3071,8 +3211,15 @@ static int installer_input(struct ui_app *a, const struct ui_input *in, void *ar
         log_follow = out_pane.top + out_pane.area.rows >= log_total_lines;
         return UI_APP_REDRAW;
     }
+    int on_prov = mode == M_PROVIDERS && hit >= IHIT_PROV_BASE && hit < IHIT_PROV_BASE + pending_prov.count;
+    if (on_prov && e->button == BTN_LEFT && e->pressed) {
+        prov_sel = hit - IHIT_PROV_BASE;
+        textsel_clear();
+        choose_providers(prov_sel);
+        return UI_APP_REDRAW;
+    }
     int on_btn = hit >= UI_APP_HIT_BUTTON && hit < UI_APP_HIT_USER;
-    if (!e->wheel && textsel_pointer_copy(e, !on_btn, copy_notice, NULL) != TEXTSEL_NONE)
+    if (!e->wheel && textsel_pointer_copy(e, !on_btn && !on_prov, copy_notice, NULL) != TEXTSEL_NONE)
         return UI_APP_REDRAW;
     return UI_APP_PASS;
 }
@@ -3102,7 +3249,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!install_log.lines && ui_log_init(&install_log, &(struct ui_log_spec){
-            .max_lines = 4096, .max_line = 1023, .flags = UI_LOG_CR_REPLACE,
+            .max_lines = 4096, .max_line = 4095, .flags = UI_LOG_CR_REPLACE,
         }, NULL) < 0) {
         if (state_fd >= 0) close(state_fd);
         fprintf(stderr, "installer: output log: %s\n", strerror(errno));
@@ -3162,5 +3309,13 @@ int main(int argc, char **argv)
     app.on_input = installer_input;
     ui_app_run(&app);
     ui_log_dispose(&install_log);
+    free(wanted);
+    wanted = NULL;
+    nwanted = wanted_cap = 0;
+    if (trust_command != trust_command_empty) {
+        free(trust_command);
+        trust_command = trust_command_empty;
+        trust_command_cap = 0;
+    }
     return 0;
 }

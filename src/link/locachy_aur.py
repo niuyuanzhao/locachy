@@ -8,12 +8,13 @@ import subprocess
 import sys
 from urllib.parse import quote, urlencode
 
-if __name__ == "__main__":
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
-import locachy_config
-import locachy_upstream as upstream
+import locachy_config  # noqa: E402
+import locachy_upstream as upstream  # noqa: E402
 
 AUR = "https://aur.archlinux.org"
 DEP_FIELDS = ("depends", "makedepends", "checkdepends")

@@ -246,6 +246,41 @@ with backend.installation_lock(private=True) as inherited:
             self.assertEqual(i.main(), 0)
         set_prov.assert_called_once_with("electron45", "electron45-bin", self.root)
 
+    def test_resume_status_reports_providers_file_matching_install_keys(self):
+        keys_mod = i.lsys.load_helper("locachy_install_keys.py", extra_dirs=(i.SOURCE / "link",))
+        # Preflight without target -> live providers file.
+        args = self.args("--disk=/dev/vdb")
+        i.write_resume_record("a" * 32, "", i.installation_argv(args, phase="preflight"), args, phase="preflight")
+        with mock.patch.object(sys, "argv", ["locachy-install", "--resume-status"]), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(i.main(), 0)
+        preflight_info = json.loads(out.getvalue())
+        self.assertEqual(preflight_info["providers_file"], str(keys_mod.providers_file(None)))
+
+        # Target phase before builder exists in target -> live providers file.
+        t_args = self.args("--root", str(self.root), "--esp", str(self.esp))
+        i.write_resume_record("b" * 32, self.root, i.installation_argv(t_args, phase="target", root=self.root, esp=self.esp),
+                              t_args, phase="target")
+        with mock.patch.object(sys, "argv", ["locachy-install", "--resume-status"]), \
+             mock.patch.object(i, "resumed_target", lambda rec: Path(rec["root"])), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(i.main(), 0)
+        early_target = json.loads(out.getvalue())
+        self.assertEqual(early_target["providers_file"], str(keys_mod.providers_file(self.root)))
+        self.assertEqual(early_target["providers_file"], "/etc/locachy/aur-providers.conf")
+
+        # Target phase once builder exists in target -> target providers file.
+        (self.root / "etc").mkdir(parents=True, exist_ok=True)
+        (self.root / "etc/passwd").write_text("locachy-builder:x:999:999::/var/lib/locachy/builder/home:/usr/bin/nologin\n")
+        (self.root / "var/lib/locachy/builder/home").mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(sys, "argv", ["locachy-install", "--resume-status"]), \
+             mock.patch.object(i, "resumed_target", lambda rec: Path(rec["root"])), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(i.main(), 0)
+        ready_target = json.loads(out.getvalue())
+        self.assertEqual(ready_target["providers_file"], str(keys_mod.providers_file(self.root)))
+        self.assertEqual(ready_target["providers_file"], str(self.root / "etc/locachy/aur-providers.conf"))
+
     def test_install_keys_recipe_view_providers_check_and_preserve_merge(self):
         keys_mod = i.lsys.load_helper("locachy_install_keys.py", extra_dirs=(i.SOURCE / "link",))
         tmp = Path(self.tmp.name) / "keys-view"

@@ -17,6 +17,13 @@ enum { TEXTSEL_NONE, TEXTSEL_ON, TEXTSEL_MADE };
 void textsel_frame(void); /* a new picture: nothing shown yet */
 /* screen_text, and the text kept where it is shown. */
 void textsel_put(int col, int row, const char *s, uint32_t fg, uint32_t bg);
+/* Wrap a shell command across rows at space boundaries with " \" continuations
+ * so every argument stays visible and selectable within cols cells. Line 1
+ * starts at col and continuation lines at cont_col. When bottom < 0, dry-run
+ * only and return the row count needed; otherwise draw while row < bottom and
+ * return the next row. */
+int textsel_put_command(int col, int cont_col, int row, int bottom, int cols,
+                        const char *command, uint32_t fg, uint32_t bg);
 /* The selected cells drawn again in fg on bg (after the picture). */
 void textsel_draw(uint32_t fg, uint32_t bg);
 /* A pointer event: TEXTSEL_NONE when it is not about a selection (a press

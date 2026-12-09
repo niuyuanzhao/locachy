@@ -815,7 +815,8 @@ static void context_fit_width(void)
 
 static void sidebar_hidden(void)
 {
-    assert(!settings.sidebar && side_cols == 0 && ax == 0 && doc.item[0].w == SW - 6 && !on_screen("Contents"));
+    assert(!settings.sidebar && side_cols == 0 && ax == 0 && aw == SW - scroll_w &&
+           doc.item[0].w == aw - 6 && !on_screen("Contents"));
 }
 
 static void thumbnails_tab(void)
@@ -2822,6 +2823,189 @@ static void image_escaped(void)
     printf("PASS an image by itself: Esc browses its folder, it selected\n");
 }
 
+static void test_scrollbar_continuous(void)
+{
+    /* Ensure continuous multi-page overflow in Fit Width mode. */
+    sidebar(0);
+    settings.paged = 0;
+    v.facing = VL_SINGLE;
+    v.mode = VL_FIT_WIDTH;
+    geometry();
+    layout();
+    v.sx = v.sy = 0;
+    assert(scroll_w > 0 && aw == SW - scroll_w && doc.full_h > ah);
+    draw();
+
+    /* Scrollbar rendered on right side: border, track, and thumb. */
+    struct ui_scrollbar_geom g = sb_geom();
+    assert(g.max == doc.full_h - ah && g.thumb_start == ay && g.thumb_len < ah);
+    int sbx = ax + aw;
+    int mid_x = sbx + scroll_w / 2;
+    assert(pic[ay + 5][sbx] == (BORDER & 0xFFFFFF));
+    assert(pic[g.thumb_start + 2][mid_x] == (DIM & 0xFFFFFF));
+    assert(pic[ay + ah - 2][mid_x] == (BG & 0xFFFFFF));
+
+    /* Hovering the scrollbar highlights the thumb. */
+    struct pointer_event ev = { .x = mid_x, .y = g.thumb_start + 4 };
+    pointer(&ev);
+    assert(sb.hover == 1);
+    draw();
+    assert(pic[g.thumb_start + 2][mid_x] == (FG & 0xFFFFFF));
+
+    /* Dragging the thumb smoothly moves v.sy from top to bottom. */
+    int grab_y = g.thumb_start + g.thumb_len / 2;
+    ev = (struct pointer_event){ .x = mid_x, .y = grab_y, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(sb.drag.active == 1 && v.sy == 0);
+    draw();
+    assert(pic[g.thumb_start + 2][mid_x] == (ACCENT & 0xFFFFFF));
+
+    int travel = g.track_len - g.thumb_len;
+    ev = (struct pointer_event){ .x = mid_x, .y = grab_y + travel / 2, .buttons = 1 };
+    pointer(&ev);
+    assert(abs(v.sy - (doc.full_h - ah) / 2) <= 2);
+
+    ev = (struct pointer_event){ .x = mid_x, .y = grab_y + travel + 50, .buttons = 1 };
+    pointer(&ev);
+    assert(v.sy == doc.full_h - ah);
+
+    ev = (struct pointer_event){ .x = mid_x, .y = grab_y + travel + 50, .button = BTN_LEFT, .pressed = 0 };
+    pointer(&ev);
+    assert(!sb.drag.active && v.sy == doc.full_h - ah);
+
+    /* Clicking the track above the thumb jumps up and continues dragging. */
+    g = sb_geom();
+    assert(g.thumb_start > ay + 10);
+    int track_y = ay + 4;
+    ev = (struct pointer_event){ .x = mid_x, .y = track_y, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(sb.drag.active && v.sy == 0);
+    /* Continuing to drag down from track click moves v.sy down. */
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah / 2, .buttons = 1 };
+    pointer(&ev);
+    assert(v.sy > 0 && v.sy < doc.full_h - ah);
+    /* Cancellation ends the active drag cleanly. */
+    int sy_before_cancel = v.sy;
+    ev = (struct pointer_event){ .button = BTN_LEFT, .cancelled = 1 };
+    pointer(&ev);
+    assert(!sb.drag.active && v.sy == sy_before_cancel);
+
+    /* Clicking track below thumb jumps down. */
+    v.sy = 0;
+    g = sb_geom();
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah - 4, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(sb.drag.active && v.sy == doc.full_h - ah);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah - 4, .button = BTN_LEFT, .pressed = 0 };
+    pointer(&ev);
+    assert(!sb.drag.active);
+
+    /* Wheel over the scrollbar scrolls the document. */
+    v.sy = 0;
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + 20, .wheel = -1 };
+    pointer(&ev);
+    assert(v.sy == 3 * ch);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + 20, .wheel = 1 };
+    pointer(&ev);
+    assert(v.sy == 0);
+
+    /* When content fits vertically, scrollbar paints DESK and g.max == 0. */
+    v.facing = VL_OVERVIEW;
+    v.mode = VL_FIXED;
+    v.zoom = VL_ZOOM_MIN;
+    layout();
+    assert(doc.full_h <= ah);
+    g = sb_geom();
+    assert(g.max == 0);
+    draw();
+    assert(pic[ay + 10][sbx] == (DESK & 0xFFFFFF) && pic[ay + 10][mid_x] == (DESK & 0xFFFFFF));
+
+    /* Paged mode: dragging scrollbar moves smoothly across pages. */
+    v.facing = VL_SINGLE;
+    settings.paged = 1;
+    v.mode = VL_FIT_PAGE;
+    v.current = 0;
+    layout();
+    v.sy = 0;
+    assert(doc.pages >= 5);
+    g = sb_geom();
+    assert(g.max > 0);
+    ev = (struct pointer_event){ .x = ax + 20, .y = ay + 20 };
+    pointer(&ev);
+    assert(sb.hover == 0);
+    draw();
+    assert(pic[g.thumb_start + 2][mid_x] == (DIM & 0xFFFFFF));
+    ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 2, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(sb.drag.active && current_page() == 0);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah, .buttons = 1 };
+    pointer(&ev);
+    assert(current_page() == doc.pages - 1);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah / 2, .buttons = 1 };
+    pointer(&ev);
+    assert(current_page() > 0 && current_page() < doc.pages - 1);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah / 2, .button = BTN_LEFT, .pressed = 0 };
+    pointer(&ev);
+    assert(!sb.drag.active);
+
+    /* Presentation mode: scroll_w == 0 (full width, scrollbar hidden). */
+    do_action(A_PRESENTATION);
+    assert(pres.on && scroll_w == 0 && aw == SW);
+    pres_exit();
+    assert(!pres.on && scroll_w > 0 && aw == SW - scroll_w);
+
+    /* Restore sidebar and layout state before subsequent runs read saved settings. */
+    sidebar(1);
+    settings.paged = 0;
+    v.facing = VL_SINGLE;
+    v.mode = VL_FIT_WIDTH;
+    layout();
+    printf("PASS scrollbar (continuous, fit-hidden, drag, track click, cancel, wheel, paged, presentation)\n");
+}
+
+static void test_scrollbar_gallery(void)
+{
+    /* Enlarge thumbnails so the 7 items overflow ah vertically in Browse mode. */
+    assert(gal.on && scroll_w > 0);
+    int saved_size = settings.thumbnail_size;
+    gal_size(512);
+    geometry();
+    gal.top = 0;
+    gal_clamp();
+    struct ui_scrollbar_geom g = sb_geom();
+    assert(g.max > 0 && gal.top == 0);
+    struct pointer_event ev = { .x = ax + 20, .y = ay + 20 };
+    pointer(&ev);
+    assert(sb.hover == 0);
+    draw();
+    int sbx = ax + aw, mid_x = sbx + scroll_w / 2;
+    assert(pic[g.thumb_start + 2][mid_x] == (DIM & 0xFFFFFF));
+
+    /* Drag gallery scrollbar down and verify gal.top advances. */
+    ev = (struct pointer_event){ .x = mid_x, .y = g.thumb_start + 2, .button = BTN_LEFT, .pressed = 1, .clicks = 1, .buttons = 1 };
+    pointer(&ev);
+    assert(sb.drag.active);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah, .buttons = 1 };
+    pointer(&ev);
+    assert(gal.top > 0 && gal.top == g.max);
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + ah, .button = BTN_LEFT, .pressed = 0 };
+    pointer(&ev);
+    assert(!sb.drag.active);
+
+    /* Wheel up over scrollbar in gallery mode scrolls gal.top back up. */
+    int top_before = gal.top;
+    ev = (struct pointer_event){ .x = mid_x, .y = ay + 20, .wheel = 1 };
+    pointer(&ev);
+    assert(gal.top < top_before);
+
+    /* Restore original gallery state for subsequent checks. */
+    gal_size(saved_size);
+    gal.top = 0;
+    gal_clamp();
+    draw();
+    printf("PASS scrollbar (gallery Browse mode): drag and wheel update gal.top\n");
+}
+
 /* A view canvas with synthetic document pixels; no renderer or user setup
  * is needed to distinguish them from the surrounding chrome. */
 static void test_theme_pixels(void)
@@ -2891,6 +3075,7 @@ int main(int argc, char **argv)
     idle();
     check(zoomed_out);
     key(K_CTRL_0, KEYS_CTRL);
+    key(K_BOL, KEYS_CTRL);
     idle();
     check(before_scroll);
     key(K_DOWN, 0);
@@ -3379,6 +3564,10 @@ int main(int argc, char **argv)
     check(overview_saved);
     run("pages.pdf: overview columns, right to left", pages_path);
 
+    /* Scrollbar: continuous, fit-hidden, drag, track click, cancel, wheel, paged, presentation. */
+    idle(); check(test_scrollbar_continuous);
+    run("pages.pdf: scrollbar continuous, paged and presentation", pages_path);
+
     /* File lifecycle. */
     mkdir("/run/locachy", 0755);
     for (int k = 0; k < 11; k++) {
@@ -3439,7 +3628,7 @@ int main(int argc, char **argv)
     /* Gwenview's Browse and View modes. The grid at 128: cells of 144 by
      * 128 pixels from (0, 40), seven a row; the status bar's - and + at
      * columns 111 and 125 of its row 46 for "132 x 132". */
-    idle(); check(browse_opened);
+    idle(); check(browse_opened); check(test_scrollbar_gallery);
     key(K_RIGHT, 0); check(browse_right);
     key('\n', 0); idle(); check(viewed_b);
     key(27, 0); check(browsed_back);

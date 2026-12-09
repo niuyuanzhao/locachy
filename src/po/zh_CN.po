@@ -7832,7 +7832,7 @@ msgid ""
 msgstr "请逐一到其上游项目核对；然后在终端（t）里信任它们："
 
 #: progs/installer.c
-msgid "Choose and save AUR dependency provider(s)"
+msgid "Select and save AUR dependency provider(s)"
 msgstr "选择并保存 AUR 依赖提供者"
 
 #: progs/installer.c
@@ -7855,8 +7855,14 @@ msgstr "依赖提供者已全部选定：按 c 从安装停下的地方继续。
 
 #: progs/installer.c
 msgid ""
-"Press s to choose from the list, or record each choice in the terminal (t):"
-msgstr "按 s 从列表直接选择，或在终端（t）里执行命令记录："
+"Press Enter or s to choose from the list, or record each choice in the "
+"terminal (t):"
+msgstr "按 Enter 或 s 从列表直接选择，或在终端（t）里执行命令记录："
+
+#: progs/installer.c progs/packages.c
+#, c-format
+msgid "... and %d more (all %d keys are in the command below)"
+msgstr "……其余 %d 个已省略（全部 %d 个密钥都在下方命令中）"
 
 #: progs/installer.c
 msgid "s: choose provider"
@@ -8849,31 +8855,55 @@ msgid "All providers chosen: g continues."
 msgstr "所有依赖提供者均已选定：按 g 继续。"
 
 #: progs/packages.c
+#, c-format
+msgid "... and %d more (press p to choose all)"
+msgstr "……还有 %d 项（按 p 选择全部）"
+
+#: progs/packages.c
 msgid ""
-"p: choose and save provider(s)   (or: sudo locachy-build --set-provider "
-"CAPABILITY PACKAGE)"
-msgstr ""
-"p：选择并保存提供者   （或运行：sudo locachy-build --set-provider 能力名 包名）"
+"Click a row or press p to choose and save provider(s) (or run in a terminal):"
+msgstr "点击对应行或按 p 选择并保存提供者（或在终端中运行）："
 
 #: progs/packages.c
 msgid "p: choose provider"
 msgstr "p: 选择提供者"
 
-#: progs/packages.c
+#: base/ui-form.c
 msgid "[out-of-date]"
 msgstr "[已过期]"
 
-#: progs/packages.c
+#: base/ui-form.c
+msgid "[ Continue ]"
+msgstr "[ 继续 ]"
+
+#: base/ui-form.c
+msgid "Type to filter; Up/Down and Enter or click to choose; Esc to go back."
+msgstr "输入文字筛选；方向键与 Enter 或点击选择；Esc 返回。"
+
+#: base/ui-form.c
+msgid "Choose AUR dependency providers"
+msgstr "选择 AUR 依赖提供者"
+
+#: base/ui-form.c
+msgid ""
+"Choose a dependency below to pick its AUR package; Esc returns to the output."
+msgstr "在下方选择一个依赖项以指定其 AUR 软件包；Esc 返回输出界面。"
+
+#: base/ui-form.c
+msgid "All providers chosen. Select [ Continue ] or press Esc to review."
+msgstr "所有依赖提供者均已选定。选择 [ 继续 ] 或按 Esc 返回查看。"
+
+#: base/ui-form.c
 #, c-format
 msgid "Choose AUR package for %s (was %s; saved for future builds)"
 msgstr "为 %s 选择 AUR 软件包（原记录为 %s；将保存供后续构建使用）"
 
-#: progs/packages.c
+#: base/ui-form.c
 #, c-format
 msgid "Choose AUR package for %s (saved for future builds)"
 msgstr "为 %s 选择 AUR 软件包（将保存供后续构建使用）"
 
-#: progs/packages.c
+#: progs/packages.c progs/installer.c
 msgid "Provider choice cancelled."
 msgstr "已取消选择提供者。"
 

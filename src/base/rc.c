@@ -829,7 +829,7 @@ int aur_prov_feed(struct aur_prov_list *list, const char *line)
         return 1;
     }
     if (strncmp(line, "AUR provider option: ", 21) == 0) {
-        char buf[512], *fields[6];
+        char buf[1024], *fields[6];
         base_copy_z(buf, sizeof buf, line + 21);
         int nf = base_split_tsv(buf, fields, 6);
         if (nf < 5 || !aur_prov_valid_name(fields[1])) return 1;

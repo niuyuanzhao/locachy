@@ -415,4 +415,43 @@ int ui_form_run(const struct ui_form *f);
 int ui_text_view(const char *bar_title, const char *title, const char *text,
                  const char *copy_text, void (*on_help)(void *arg), void *arg);
 
+/* --- Unit-agnostic scrollbar geometry and drag state (ui.c) --- */
+struct ui_scrollbar_geom {
+    int track_start, track_len;
+    int thumb_start, thumb_len;
+    int max; /* max scroll offset (0 when content fits) */
+};
+struct ui_scrollbar_drag {
+    int active;
+    int offset; /* pointer coord - thumb_start captured at drag start */
+};
+struct ui_scrollbar_geom ui_scrollbar_layout(int track_start, int track_len,
+                                             int visible, int total, int pos, int min_thumb);
+int ui_scrollbar_pos_at(const struct ui_scrollbar_geom *g, int coord, int offset);
+int ui_scrollbar_drag_begin(struct ui_scrollbar_drag *d, const struct ui_scrollbar_geom *g,
+                            int coord, int pos);
+int ui_scrollbar_drag_move(const struct ui_scrollbar_drag *d, const struct ui_scrollbar_geom *g,
+                           int coord);
+
+/* --- Interactive AUR dependency provider picker (ui-form.c) --- */
+/* Shared by installer and packages. focus_idx >= 0 jumps straight into options
+ * for list->items[focus_idx]; focus_idx < 0 opens options directly when
+ * list->count == 1 or a selectable overview list when list->count > 1.
+ * save(cap, pkg, err, err_size, arg) persists one choice (0 on success).
+ * Returns 1 chosen/all resolved, 0 cancelled, -1 save error, UI_FORM_QUIT quit. */
+struct ui_aur_prov_pick {
+    const char *bar_title;
+    struct aur_prov_list *list;
+    int focus_idx;
+    int (*save)(const char *cap, const char *pkg, char *err, size_t err_size, void *arg);
+    void (*refresh)(void *arg);
+    void (*on_help)(void *arg);
+    void *arg;
+    struct ui_modal modal;
+    char *notice;
+    size_t notice_size;
+    int *notice_error;
+};
+int ui_pick_aur_providers(const struct ui_aur_prov_pick *spec);
+
 #endif

@@ -1182,3 +1182,53 @@ const char *ui_log_text(struct ui_log *l, int raw)
     base_copy_z(out, stride, l->used ? (raw && l->raw ? l->pending : l->display_pending) : "");
     return l->joined;
 }
+
+struct ui_scrollbar_geom ui_scrollbar_layout(int track_start, int track_len,
+                                             int visible, int total, int pos, int min_thumb)
+{
+    struct ui_scrollbar_geom g = { .track_start = track_start, .track_len = track_len > 0 ? track_len : 0 };
+    if (g.track_len <= 0 || visible <= 0 || total <= visible) {
+        g.thumb_start = g.track_start;
+        g.thumb_len = g.track_len;
+        return g;
+    }
+    g.max = total - visible;
+    pos = base_clamp(pos, 0, g.max);
+    int min_t = base_clamp(min_thumb > 0 ? min_thumb : 1, 1, g.track_len);
+    int64_t tlen = (int64_t)g.track_len * visible / total;
+    g.thumb_len = base_clamp(tlen > INT_MAX ? INT_MAX : (int)tlen, min_t, g.track_len);
+    int travel = g.track_len - g.thumb_len;
+    g.thumb_start = g.track_start + (travel > 0 ? (int)(((int64_t)pos * travel + g.max / 2) / g.max) : 0);
+    return g;
+}
+
+int ui_scrollbar_pos_at(const struct ui_scrollbar_geom *g, int coord, int offset)
+{
+    if (!g || g->max <= 0) return 0;
+    int travel = g->track_len - g->thumb_len;
+    if (travel <= 0) return 0;
+    int rel = base_clamp(coord - offset - g->track_start, 0, travel);
+    return (int)(((int64_t)rel * g->max + travel / 2) / travel);
+}
+
+int ui_scrollbar_drag_begin(struct ui_scrollbar_drag *d, const struct ui_scrollbar_geom *g,
+                            int coord, int pos)
+{
+    if (!d || !g || g->max <= 0) {
+        if (d) d->active = 0;
+        return 0;
+    }
+    d->active = 1;
+    if (coord >= g->thumb_start && coord < g->thumb_start + g->thumb_len) {
+        d->offset = coord - g->thumb_start;
+        return base_clamp(pos, 0, g->max);
+    }
+    d->offset = g->thumb_len / 2;
+    return ui_scrollbar_pos_at(g, coord, d->offset);
+}
+
+int ui_scrollbar_drag_move(const struct ui_scrollbar_drag *d, const struct ui_scrollbar_geom *g,
+                           int coord)
+{
+    return (d && d->active) ? ui_scrollbar_pos_at(g, coord, d->offset) : 0;
+}

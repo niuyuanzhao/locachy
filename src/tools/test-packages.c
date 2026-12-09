@@ -682,6 +682,7 @@ static void run(const char *what, const int *keys)
     /* As a new run of the program: what it knows of the last job, from its files. */
     nwanted = 0;
     pending_prov.count = 0;
+    prov_auto_open = 0;
     job = job_watch.id = 0;
     job_watch.next = 0;
     job_kind[0] = job_log[0] = '\0';
@@ -829,17 +830,34 @@ int main(int argc, char **argv)
              "if [ \"$1\" = build ] && [ -e %s/keys-wanted ]; then\n"
              "  echo 'Source key to trust: obfs4proxy %s'; echo 'Trust them: locachy-build --trust-key %s'\n"
              "  echo 'obfs4proxy %s' >%s/untrusted-keys; exit 3\nfi\n"
+             "if [ \"$1\" = build ] && [ -e %s/keys-many ]; then\n"
+             "  : >%s/untrusted-keys\n"
+             "  i=1; while [ $i -le 35 ]; do\n"
+             "    h=$(printf '%%02X' $i)\n"
+             "    fpr=\"${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}${h}\"\n"
+             "    echo \"Source key to trust: pkg${i} ${fpr}\"\n"
+             "    echo \"pkg${i} ${fpr}\" >>%s/untrusted-keys\n"
+             "    i=$((i + 1))\n"
+             "  done; exit 3\nfi\n"
              "if [ \"$1\" = build ] && [ -e %s/choices-wanted ]; then\n"
              "  echo 'AUR provider to choose: electron34 electron34>=34.0'\n"
              "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
              "  printf 'AUR provider option: electron34\\telectron34\\t34.5.8-1\\t15\\t0\\tSource runtime\\n'\n"
+             "  exit 4\nfi\n"
+             "if [ \"$1\" = build ] && [ -e %s/choices-multi ]; then\n"
+             "  echo 'AUR provider to choose: electron34 electron34>=34.0'\n"
+             "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
+             "  printf 'AUR provider option: electron34\\telectron34\\t34.5.8-1\\t15\\t0\\tSource runtime\\n'\n"
+             "  echo 'AUR provider to choose: vulkan-driver vulkan-driver'\n"
+             "  printf 'AUR provider option: vulkan-driver\\tvulkan-radeon-git\\t25.0-1\\t40\\t0\\tAMD git\\n'\n"
+             "  printf 'AUR provider option: vulkan-driver\\tvulkan-intel-git\\t25.0-1\\t35\\t0\\tIntel git\\n'\n"
              "  exit 4\nfi\n"
              "if [ \"$1\" = build ] && [ -e %s/choices-stale ]; then\n"
              "  echo 'AUR provider to choose: electron34 electron34>=34.0 electron34-old'\n"
              "  printf 'AUR provider option: electron34\\telectron34-bin\\t34.5.8-1\\t120\\t0\\tPrebuilt runtime\\n'\n"
              "  exit 4\nfi\n"
              "echo done\n",
-             dir, dir, obfs, obfs, obfs, dir, dir, dir);
+             dir, dir, obfs, obfs, obfs, dir, dir, dir, dir, dir, dir, dir);
     put("app", script_text);
     chmod(D("pkg"), 0755);
     chmod(D("app"), 0755);
@@ -1053,36 +1071,87 @@ int main(int argc, char **argv)
     assert(built && strstr(built + 1, "app build edge\n") && snapped("build edge (done)"));
     unlink(D("untrusted-keys"));
 
+    /* Many source keys (>32, exceeding lower pane height): dynamic wanted array
+     * keeps all 35 keys, build_trust_command includes the 35th fingerprint without
+     * truncation, and both normal and narrow/short panes still render the
+     * wrapped trust command instead of letting the key list erase it
+     * (keys_bottom regression test). */
+    put("keys-many", "");
+    unlink(D("calls"));
+    run("many source signing keys (>32) in short pane: command stays visible and uncut",
+        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, NARROW, SNAP, KEY('c' & 0x1F, KEYS_CTRL), END });
+    assert(nwanted == 35);
+    assert(snap_has(0, "sudo locachy-build --trust-key"));
+    assert(snap_has(0, "0101010101010101010101010101010101010101"));
+    assert(snap_has(1, "sudo locachy-build --trust-key \\"));
+    assert(snap_has(1, "0101010101010101010101010101010101010101"));
+    assert(strstr(copied[0], "sudo locachy-build --trust-key 0101010101010101010101010101010101010101") != NULL);
+    assert(strstr(copied[0], "2323232323232323232323232323232323232323") != NULL);
+    unlink(D("keys-many"));
+    unlink(D("untrusted-keys"));
+    puts("PASS many source keys (>32) in short pane: all 35 kept, trust command preserved and uncut");
+
     /* A container's build stops to choose an AUR dependency provider (exit 4 /
-     * state "choices"): p chooses and saves to aur-providers.conf, g warns
-     * before choosing and continues once saved. */
+     * state "choices"): live transition auto-opens the shared picker so Enter
+     * chooses immediately; Esc returns to the lower pane where g warns before
+     * choosing, Ctrl+C copies the --set-provider command, and p or clicking
+     * the row opens the picker again. */
     unlink(D("aur-providers.conf"));
     put("choices-wanted", "");
     unlink(D("calls"));
-    run("AUR dependency provider choice: g warns before p, p picks and saves, g continues",
-        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, 'g', SNAP, 'p', '\n', SNAP, END });
+    run("AUR dependency provider choice: live auto-open picks immediately on Enter",
+        (const int[]){ '\t', 'b', WAIT, WAIT, '\n', SNAP, END });
     assert(queue[queued].state[0] == 'c'); /* state "choices" */
-    assert(snap_has(0, "stopped to choose AUR dependency providers") &&
-           snap_has(0, "[p: choose provider]") && snap_has(0, "[g: continue]"));
+    assert(has("aur-providers.conf", "electron34=electron34-bin\n"));
+    assert(snap_has(0, "g continues.") && snap_has(0, "electron34>=34.0 -> electron34-bin (saved)"));
+    puts("PASS AUR provider choice: live job transition auto-opens picker and Enter saves immediately");
+
+    unlink(D("aur-providers.conf"));
+    unlink(D("calls"));
+    run("AUR dependency provider choice: Esc returns to pane, Ctrl+C copies CLI fallback, g warns before p, p picks and saves",
+        (const int[]){ '\t', 'b', WAIT, WAIT, 27, SNAP, KEY('c' & 0x1F, KEYS_CTRL), 'g', SNAP, 'p', '\n', SNAP, END });
+    assert(queue[queued].state[0] == 'c'); /* state "choices" */
+    assert(snap_has(0, "[p: choose provider]") && snap_has(0, "[g: continue]"));
     assert(snap_has(0, "electron34>=34.0 (2 options): electron34-bin, electron34"));
+    assert(strcmp(copied[0], "sudo locachy-build --set-provider electron34 PACKAGE") == 0);
     assert(snap_has(1, "Choose the remaining AUR provider(s) first (p)."));
     assert(has("aur-providers.conf", "electron34=electron34-bin\n"));
     assert(snap_has(2, "g continues.") && snap_has(2, "electron34>=34.0 -> electron34-bin (saved)"));
     unlink(D("choices-wanted"));
-    run("AUR dependency provider choice: reopen recovers choices state and g continues",
+    run("AUR dependency provider choice: reopen recovers choices state (without auto-opening) and g continues",
         (const int[]){ '\t', SNAP, 'g', WAIT, WAIT, SNAP, END });
     assert(snap_has(0, "All providers chosen: g continues."));
     const char *prov_built = strstr(slurp_calls(), "app build edge\n");
     assert(prov_built && strstr(prov_built + 1, "app build edge\n") && snap_has(1, "build edge (done)"));
-    puts("PASS AUR provider choice: p chooses and writes aur-providers.conf, g blocks until chosen and continues");
+    puts("PASS AUR provider choice: p chooses and writes aur-providers.conf, Ctrl+C copies fallback, g blocks until chosen and continues");
+
+    /* Multi-provider (2 capabilities): live auto-open shows the overview list;
+     * Esc returns to the pane where clicking the second provider row jumps
+     * straight into its options, then p finishes the first and selects [ Continue ]. */
+    unlink(D("aur-providers.conf"));
+    put("choices-multi", "");
+    unlink(D("calls"));
+    struct click prov_row_click[] = { { "vulkan-driver (2 options)", BTN_LEFT, 1, 0 } };
+    clicks = prov_row_click;
+    run("multi-provider choice: overview list, clickable provider row, then p finishes remaining",
+        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, 27, SNAP, CLICK(0), '\n', SNAP, 'p', '\n', '\n', '\n', SNAP, END });
+    assert(snap_has(0, "Choose AUR dependency providers"));
+    assert(snap_has(1, "electron34>=34.0 (2 options)") && snap_has(1, "vulkan-driver (2 options)"));
+    assert(has("aur-providers.conf", "vulkan-driver=vulkan-radeon-git\n"));
+    assert(snap_has(2, "vulkan-driver -> vulkan-radeon-git (saved)"));
+    assert(has("aur-providers.conf", "electron34=electron34-bin\n"));
+    assert(snap_has(3, "All providers chosen: g continues."));
+    unlink(D("choices-multi"));
+    unlink(D("aur-providers.conf"));
+    puts("PASS multi-provider choice: overview picker, clickable provider row, and completion");
 
     /* Stale recorded provider in aur-providers.conf: not treated as resolved
-     * while the stale value remains; p shows (was ...) and updates the file. */
+     * while the stale value remains; Esc shows pane, g warns, p shows (was ...) and updates the file. */
     put("aur-providers.conf", "electron34=electron34-old\n");
     put("choices-stale", "");
     unlink(D("calls"));
     run("stale AUR provider choice: flagged invalid, p prompts with (was ...) and replaces it",
-        (const int[]){ '\t', 'b', WAIT, WAIT, SNAP, 'g', SNAP, 'p', '\n', SNAP, END });
+        (const int[]){ '\t', 'b', WAIT, WAIT, 27, SNAP, 'g', SNAP, 'p', '\n', SNAP, END });
     assert(snap_has(0, "electron34>=34.0: recorded electron34-old is no longer valid (1 options): electron34-bin"));
     assert(snap_has(1, "Choose the remaining AUR provider(s) first (p)."));
     assert(was_drawn("Choose AUR package for electron34>=34.0 (was electron34-old; saved for future builds)"));
@@ -1091,6 +1160,55 @@ int main(int argc, char **argv)
     unlink(D("choices-stale"));
     unlink(D("aur-providers.conf"));
     puts("PASS stale AUR provider choice: rejected until replaced via p, prompt shows (was ...)");
+
+    /* Log lines longer than 256 bytes are preserved in job_output and passed
+     * directly to textsel_put without 255-byte stack truncation: triple-clicking
+     * the drawn line in a 340-cell-wide frame (or copying via textsel) would
+     * otherwise lose the tail past byte 255. Verify both ui_log_line and
+     * pkg_draw_body's rendered textsel buffer directly. */
+    char long_line[420];
+    memset(long_line, 'x', 300);
+    memcpy(long_line + 300, "TAIL_MARKER_320", 16);
+    long_line[315] = '\n';
+    long_line[316] = '\0';
+    put("jobs/long.log", long_line);
+    assert(ui_log_init(&job_output, &(struct ui_log_spec){
+        .tail_bytes = 32767, .max_lines = 2048, .max_line = 4095,
+        .flags = UI_LOG_CR_REPLACE | UI_LOG_SANITIZE | UI_LOG_KEEP_RAW_COPY,
+    }, NULL) == 0);
+    snprintf(job_log, sizeof job_log, "%s", D("jobs/long.log"));
+    assert(refresh_log() == 1);
+    const char *got_long = ui_log_line(&job_output, 0, NULL);
+    assert(got_long && strlen(got_long) == 315 && strstr(got_long, "TAIL_MARKER_320") != NULL);
+    /* Also render through pkg_draw_body into textsel (SHOWN_COLS == 512) and
+     * triple-click the log line to verify textsel_put received all 315 bytes. */
+    terminal_new(340, ROWS);
+    screen_open(BASE_FONT);
+    show_log = 1;
+    nwanted = 0;
+    pending_prov.count = 0;
+    job = 0;
+    job_result = 0;
+    draw();
+    int long_row = -1;
+    for (int r = 0; r < ROWS; r++) {
+        struct pointer_event pe = { .col = 4, .row = r, .button = BTN_LEFT, .pressed = 1, .clicks = 3 };
+        if (textsel_pointer(&pe, 1) == TEXTSEL_MADE) {
+            char *got = textsel_get();
+            if (got && strstr(got, "TAIL_MARKER_320")) {
+                assert(strlen(got) == 315);
+                long_row = r;
+            }
+            free(got);
+            textsel_clear();
+            if (long_row >= 0) break;
+        }
+    }
+    assert(long_row >= 0);
+    ui_log_dispose(&job_output);
+    job_log[0] = '\0';
+    unlink(D("jobs/long.log"));
+    puts("PASS long job log lines (>256 bytes) are not truncated in job_output or pane rendering");
 
     run("check: its output in the pane, how it ended, which lines; PgUp scrolls it back",
         (const int[]){ 'c', WAIT, WAIT, WAIT, SNAP, K_PGUP, END });

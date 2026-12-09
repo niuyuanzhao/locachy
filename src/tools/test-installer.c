@@ -183,7 +183,7 @@ static void ptr(int col, int row, int button, int pressed, int clicks)
     k(PTR);
 }
 /* The clipboard: what was copied last, and to which selection. */
-static char copied[2][2048];
+static char copied[2][4096];
 int clipboard_set(int primary, const void *text, size_t size)
 {
     snprintf(copied[primary ? 1 : 0], sizeof copied[0], "%.*s", (int)size, (const char *)text);
@@ -374,6 +374,28 @@ static const char fake_install[] =
     "  echo 'Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE'\n"
     "  echo 'Continue with: locachy-install --resume'; exit 4\n"
     "fi\n"
+    "if [ -e \"$d/providers-multi\" ] && (! grep -qx 'cap-alpha=alpha-bin' \"$d/aur-providers.conf\" 2>/dev/null || ! grep -qx 'cap-beta=beta-bin' \"$d/aur-providers.conf\" 2>/dev/null); then\n"
+    "  echo 'Installation preflight: checking package source signing keys before target writes'\n"
+    "  echo 'AUR provider to choose: cap-alpha cap-alpha>=1.0'\n"
+    "  printf 'AUR provider option: cap-alpha\\talpha-bin\\t1.0-1\\t40\\t0\\tAlpha prebuilt\\n'\n"
+    "  printf 'AUR provider option: cap-alpha\\talpha-git\\t1.0.r1-1\\t3\\t0\\tAlpha git\\n'\n"
+    "  echo 'AUR provider to choose: cap-beta cap-beta>=2.0'\n"
+    "  printf 'AUR provider option: cap-beta\\tbeta-bin\\t2.0-1\\t30\\t0\\tBeta prebuilt\\n'\n"
+    "  printf 'AUR provider option: cap-beta\\tbeta-git\\t2.0.r1-1\\t1\\t1\\tBeta git\\n'\n"
+    "  echo 'Record each choice with: locachy-install --set-provider CAPABILITY PACKAGE'\n"
+    "  echo 'Continue with: locachy-install --resume'; exit 4\n"
+    "fi\n"
+    "if [ -e \"$d/keys-many\" ] && [ \"$1\" != --resume ]; then\n"
+    "  echo '== x86-64-v2: build mounted target'\n"
+    "  i=1\n"
+    "  while [ \"$i\" -le 20 ]; do\n"
+    "    h=$(printf '%02X' \"$i\")\n"
+    "    printf 'Source key to trust: pkg-%02d %sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n' \"$i\" \"$h\"\n"
+    "    i=$((i + 1))\n"
+    "  done\n"
+    "  echo 'locachy-install: Target build failed; see the log' >&2\n"
+    "  echo 'Continue with: locachy-install --resume'; exit 1\n"
+    "fi\n"
     "if [ -e \"$d/keys-wanted\" ] && [ \"$1\" != --resume ]; then\n"
     "  echo '== x86-64-v2: build mounted target'\n"
     "  echo 'Source key to trust: lyrebird-proxy 40BBCBED223F5EB2A03EF657D7D7A110ABC79A6C'\n"
@@ -414,6 +436,8 @@ static void run(const char *what)
     mode = M_START;
     job = 0;
     pending_prov.count = 0;
+    prov_sel = prov_prompted = 0;
+    reset_wanted();
     if (stopped_installation) { json_object_put(stopped_installation); stopped_installation = NULL; }
     step = log_all = 0;
     log_follow = 1;
@@ -1205,22 +1229,60 @@ int main(int argc, char **argv)
     assert(strstr(log, "Continue with: locachy-install --resume") && strstr(log, "Installation completed."));
     unlink(D("keys-wanted"));
 
-    /* An AUR dependency provider choice pause (exit 4): installation stops
-     * with M_PROVIDERS, shows stale recorded choice + options, Ctrl+C copies
-     * locachy-install --set-provider, c refuses until chosen, s opens the
-     * picker and saves via --set-provider, then c resumes to completion. */
-    write_file(D("providers-wanted"), "", 0644);
+    /* Multi-key trust (> 16 keys, > 1024-byte command): all 20 fingerprints
+     * stay in the wrapped trust_command on screen with " \" continuations,
+     * never overwritten by out_pane, and Ctrl+C copies the full untruncated
+     * command containing key #1 through key #20. */
+    write_file(D("keys-many"), "", 0644);
     to_summary("correct horse");
     k(K_EOL); k('\n'); k('y');
     for (int i = 0; i < 6; i++) k(WAIT);
     k(SNAP);
+    k(KEY('c' & 0x1F, KEYS_CTRL));
+    run("many source signing keys: wrapped command, no truncation, full Ctrl+C copy");
+    assert(mode == M_TRUST && nwanted == 20);
+    assert(snapped("Waiting for you: source signing keys to trust. None is trusted by itself."));
+    assert(snapped(" \\"));
+    assert(snapped("Ctrl+C copies the command; c then continues where the installation stopped."));
+    int trust_snap = nsnaps - 1;
+    assert(trust_snap >= 0);
+    int pane_bar_row = -1;
+    for (int r = 0; r < ROWS; r++) {
+        if (strstr(snaps[trust_snap][r], "Output: ")) { pane_bar_row = r; break; }
+    }
+    assert(pane_bar_row > 0);
+    for (int i = 1; i <= 20; i++) {
+        char fpr[48];
+        snprintf(fpr, sizeof fpr, "%02XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", i);
+        assert(strstr(copied[0], fpr));
+        /* Verify every fingerprint is visible inside the wrapped command above the output pane bar. */
+        int found_in_body = 0;
+        for (int r = 0; r < pane_bar_row; r++) {
+            if (strstr(snaps[trust_snap][r], fpr)) { found_in_body = 1; break; }
+        }
+        assert(found_in_body);
+    }
+    unlink(D("keys-many"));
+
+    /* An AUR dependency provider choice pause (exit 4): entering M_PROVIDERS
+     * auto-opens the picker; Esc returns to the selectable M_PROVIDERS screen,
+     * where Ctrl+C copies locachy-install --set-provider, c refuses until
+     * chosen, Enter on the highlighted row opens the picker and saves via
+     * --set-provider, and c resumes to completion. */
+    write_file(D("providers-wanted"), "", 0644);
+    to_summary("correct horse");
+    k(K_EOL); k('\n'); k('y');
+    for (int i = 0; i < 6; i++) k(WAIT);
+    k(SNAP); k(27);                            /* auto-opened single-provider picker, Esc back to M_PROVIDERS */
+    k(SNAP);
     k(KEY('c' & 0x1F, KEYS_CTRL)); k(SNAP);   /* copy --set-provider command */
     k('c'); k(SNAP);                           /* blocked before provider is chosen */
-    k('s'); k('\n'); k(SNAP);                  /* pick electron45-bin and save */
+    k('\n'); k('\n'); k(SNAP);                 /* Enter on highlighted row -> pick electron45-bin and save */
     k('c');                                    /* continue now that all providers are saved */
     for (int i = 0; i < 10; i++) k(WAIT);
     k(SNAP);
-    run("AUR providers to choose, saving, continuing");
+    run("AUR providers (single): auto-open, Esc, Enter on row, saving, continuing");
+    assert(snapped("Choose AUR package for electron45>=45.0 (was old-electron45; saved for future builds)"));
     assert(snapped("Waiting for you: AUR dependency providers to choose. None is guessed by itself."));
     assert(snapped("electron45>=45.0: recorded old-electron45 is no longer valid (2 options): electron45-bin, electron45-git"));
     assert(snapped("s: choose provider") && snapped("c: continue"));
@@ -1235,6 +1297,34 @@ int main(int argc, char **argv)
     assert(snapped("LOCachy is installed"));
     assert(strstr(slurp(D("provider-calls")), "electron45 electron45-bin\n"));
     unlink(D("providers-wanted"));
+
+    /* Multi-provider pause (2 capabilities): auto-opens selectable overview
+     * list -> Enter picks cap 1 -> returns to overview with cap 2 selected ->
+     * Enter picks cap 2 -> [ Continue ] selected -> Enter returns -> c resumes. */
+    write_file(D("providers-multi"), "", 0644);
+    to_summary("correct horse");
+    k(K_EOL); k('\n'); k('y');
+    for (int i = 0; i < 6; i++) k(WAIT);
+    k(SNAP);                                   /* overview list (2 capabilities) */
+    k('\n'); k('\n');                          /* cap-alpha -> alpha-bin */
+    k(SNAP);                                   /* overview list (cap-alpha saved, cap-beta selected) */
+    k('\n'); k('\n');                          /* cap-beta -> beta-bin */
+    k(SNAP);                                   /* overview list ([ Continue ] selected) */
+    k('\n');                                   /* [ Continue ] -> back to M_PROVIDERS */
+    k(SNAP);
+    k('c');                                    /* continue now that both providers are saved */
+    for (int i = 0; i < 10; i++) k(WAIT);
+    k(SNAP);
+    run("AUR providers (multi): auto-open overview, pick both, continue");
+    assert(snapped("Choose AUR dependency providers"));
+    assert(snapped("cap-alpha>=1.0 -> alpha-bin (saved)"));
+    assert(snapped("cap-beta>=2.0 -> beta-bin (saved)"));
+    assert(snapped("[ Continue ]"));
+    assert(snapped("All providers chosen: c continues where the installation stopped."));
+    assert(snapped("LOCachy is installed"));
+    assert(strstr(slurp(D("provider-calls")), "cap-alpha alpha-bin\n"));
+    assert(strstr(slurp(D("provider-calls")), "cap-beta beta-bin\n"));
+    unlink(D("providers-multi"));
 
     /* Screen rotation on the start page: Right cycles Automatic -> No rotation
      * -> 90° clockwise, saves live transform, rescales, shows on Summary, and

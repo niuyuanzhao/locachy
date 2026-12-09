@@ -252,15 +252,26 @@ def dirty_tracked(tracked):
     return [n for n, _ in local_rebuilds(local_recipes(build=False), local_packages(LOCAL_DB)) if n in tracked] if tracked else []
 
 
+def _propagate_pause_rc(exc):
+    """Record a build pause exit code (keys/providers) from a TransactionError."""
+    global _LAST_RUN_RC
+    rc = getattr(exc, "returncode", None)
+    if rc in (KEYS_REFUSED, PROVIDERS_NEEDED):
+        _LAST_RUN_RC = rc
+
+
 def settle_tracked(tracked):
     """Rebuild tracked packages whose inputs changed during first install."""
+    global _LAST_RUN_RC
     dirty = dirty_tracked(tracked)
     if not dirty:
         return True
     print(f"===> Building tracked packages again, their inputs changed during the installation: {' '.join(dirty)}", flush=True)
+    _LAST_RUN_RC = 1
     try:
         return install_tracked(dirty)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        _propagate_pause_rc(e)
         print(f"locachy-pkg: tracked rebuild failed: {e}", file=sys.stderr)
         return False
 
@@ -471,6 +482,7 @@ def install_missing(missing, tracked, installed=()):
             if not install_tracked(missing_tracked):
                 return False
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+            _propagate_pause_rc(e)
             print(f"locachy-pkg: initial tracked install failed: {e}", file=sys.stderr)
             return False
     for p in local_pkgs:
@@ -498,7 +510,7 @@ def cmd_sync(first_install=False, install=True):
     missing = sorted(set(leaves) - installed_all)
     tracked = tracked_recipes(baseline_recipes())
     if first_install and not settle_tracked(tracked):
-        return 1
+        return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
     # 1. Install missing declared leaves and their dependencies
     if missing and not install:
         print(f"===> Declared, not installed; a removal installs nothing, a sync or an update does ({len(missing)}): {' '.join(missing)}")
@@ -517,7 +529,7 @@ def cmd_sync(first_install=False, install=True):
         print("locachy-pkg: install left declared packages missing; nothing is pruned", file=sys.stderr)
         return 1
     if first_install and not settle_tracked(tracked):
-        return 1
+        return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
     recipes = local_recipes(build=False) if install else {}
     dirty = [(n, r) for n, r in (local_rebuilds(recipes, local_packages(LOCAL_DB)) if install and local_names(recipes) else [])
              if n not in tracked]
@@ -563,7 +575,7 @@ def cmd_sync(first_install=False, install=True):
         if not run_pacman(["pacman", "-Rns", "--noconfirm", *orphans], quiet=True):
             return 1
     if first_install and not settle_tracked(tracked):
-        return 1
+        return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
     if waiting := ([] if first_install else dirty_tracked(tracked)):
         print(f"===> Left for the update (locachy-pkg plan, then apply builds and tests them again): {' '.join(waiting)}")
     packages, provides_map, _ = load_installed_db()
@@ -1999,21 +2011,27 @@ def _blocking_host_aur(mine, prepared):
 def apply_optional_host_aur(host_aur_names, failed):
     """Build non-blocking host AUR updates one by one so a single app failure never halts host/system updates."""
     if not host_aur_names:
-        return
+        return 0
     try:
         ordered = helper_module("locachy_transaction").order_aur_names(host_aur_names, LOCAL_DB)
     except (AttributeError, OSError, ValueError, RuntimeError):
         ordered = sorted(set(host_aur_names))
+    saw_providers = False
     for pkg_name in ordered:
         print(f"===> host AUR {pkg_name}", flush=True)
         if run([BUILD_TOOL, "-i", "-r", pkg_name]):
             print(f"===> host AUR {pkg_name}: done", flush=True)
         else:
+            if _LAST_RUN_RC == PROVIDERS_NEEDED:
+                saw_providers = True
             print(f"===> host AUR {pkg_name}: not done (previous installed version kept)", flush=True)
             failed.append(pkg_name)
+    return PROVIDERS_NEEDED if saw_providers else 0
 
 
 def apply_target(t, rows):
+    global _LAST_RUN_RC
+    _LAST_RUN_RC = 0
     mine = [r for r in rows if r[0] == t]
     if t == "apps":
         cat_rows = [r for r in mine if r[1] == "catalog" and _COMMIT_RE.fullmatch(r[4])]
@@ -2042,6 +2060,7 @@ def apply_target(t, rows):
                 if not install_prepared_host(rows.prepared, baselines):
                     return False
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+                _propagate_pause_rc(e)
                 print(f"locachy-pkg: prepared host update failed: {e}", file=sys.stderr)
                 return False
             return install_planned_missing(mine, tracked)
@@ -2103,18 +2122,24 @@ def apply_container_targets(container_order, rows, failed):
             print(f"===> {target}\n===> {target} is {st}: stop it first; left as it is", flush=True)
             finished(target, False)
     if not closed:
-        return
+        return 0
     closed_set = set(closed)
     all_aur = sorted({r[2] for r in rows if r[0] in closed_set and r[1] == "aur"})
     all_local = sorted({r[2] for r in rows if r[0] in closed_set and r[1] == "local"})
-    failed_aur, failed_local = set(), set()
+    failed_aur, failed_local, saw_providers = set(), set(), False
     if all_aur:
         print(f"===> prepare: container AUR packages ({' '.join(all_aur)})", flush=True)
         if not run([BUILD_TOOL, *all_aur]):
+            if _LAST_RUN_RC == PROVIDERS_NEEDED:
+                saw_providers = True
             if len(all_aur) == 1 or len(closed_set) == 1:
                 failed_aur.update(all_aur)
             else:
-                failed_aur.update(p for p in all_aur if not run([BUILD_TOOL, p]))
+                for p in all_aur:
+                    if not run([BUILD_TOOL, p]):
+                        if _LAST_RUN_RC == PROVIDERS_NEEDED:
+                            saw_providers = True
+                        failed_aur.add(p)
     if all_local:
         print(f"===> prepare: container local packages ({' '.join(all_local)})", flush=True)
         recipes, baselines = local_recipes(build=False), baseline_recipes()
@@ -2125,6 +2150,8 @@ def apply_container_targets(container_order, rows, failed):
                 print(f"locachy-pkg: local recipe for {name} is missing; not replaced from the AUR", file=sys.stderr)
                 failed_local.add(name)
             elif not run([BUILD_TOOL, "-r", "--local", name]):
+                if _LAST_RUN_RC == PROVIDERS_NEEDED:
+                    saw_providers = True
                 failed_local.add(name)
     blocked = {r[0] for r in rows if (r[1] == "aur" and r[2] in failed_aur) or (r[1] == "local" and r[2] in failed_local)}
     isolated, host = [], []
@@ -2147,22 +2174,28 @@ def apply_container_targets(container_order, rows, failed):
                 p = lsys.capture_command(["/usr/local/bin/locachy-app", "build", name], stdout=buf,
                                          merge=True, check=False, pass_fds=inherited_domain_fds())
                 buf.seek(0)
-                return p.returncode == 0, buf.read().decode("utf-8", errors="replace")
+                return p.returncode, buf.read().decode("utf-8", errors="replace")
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(build_buffered, t): t for t in isolated}
             for future in as_completed(futures):
                 target = futures[future]
-                ok, out = future.result()
+                rc, out = future.result()
+                if rc == PROVIDERS_NEEDED:
+                    saw_providers = True
                 print(f"===> {target}", flush=True)
                 if out:
                     print(out, end="" if out.endswith("\n") else "\n", flush=True)
-                finished(target, ok)
+                finished(target, rc == 0)
         isolated.clear()
     # Host-mode containers mutate the real pacman DB; never run in the pool.
     for target in isolated + host:
         print(f"===> {target}", flush=True)
-        finished(target, run(["/usr/local/bin/locachy-app", "build", target]))
+        ok = run(["/usr/local/bin/locachy-app", "build", target])
+        if not ok and _LAST_RUN_RC == PROVIDERS_NEEDED:
+            saw_providers = True
+        finished(target, ok)
+    return PROVIDERS_NEEDED if saw_providers else 0
 
 
 def on_host_root():
@@ -2467,7 +2500,7 @@ def cmd_apply(targets, after_source=False):
         print("===> locachy: source installed; the rest is checked again by the updated updater", flush=True)
         sys.stderr.flush()
         os.execv(SELF, [SELF, "apply", "--after-source", *targets])
-    failed, host_failed = [], False
+    failed, host_failed, providers_needed = [], False, False
     system_targets = [t for t in order if t in ("apps", "host", "locachy")]
     container_targets = [t for t in order if t not in ("apps", "host", "locachy")]
     for t in system_targets:
@@ -2475,6 +2508,8 @@ def cmd_apply(targets, after_source=False):
             continue
         print(f"===> {t}", flush=True)
         if not apply_target(t, rows):
+            if _LAST_RUN_RC == PROVIDERS_NEEDED:
+                providers_needed = True
             failed.append(t)
             print(f"===> {t}: not done", flush=True)
             if t == "host":
@@ -2489,20 +2524,22 @@ def cmd_apply(targets, after_source=False):
         host_rows = [r for r in rows if r[0] == "host"]
         blocking_host_aur = _blocking_host_aur(host_rows, getattr(rows, "prepared", None))
         optional_host_aur = [r[2] for r in host_rows if r[1] == "aur" and r[2] not in blocking_host_aur]
-        apply_optional_host_aur(optional_host_aur, failed)
+        if apply_optional_host_aur(optional_host_aur, failed) == PROVIDERS_NEEDED:
+            providers_needed = True
     if not host_failed and container_targets:
-        apply_container_targets(container_targets, rows, failed)
+        if apply_container_targets(container_targets, rows, failed) == PROVIDERS_NEEDED:
+            providers_needed = True
     system_failed = [t for t in failed if t in ("host", "locachy")]
     if system_failed:
         print("===> not done: " + " ".join(failed), flush=True)
-        return 1
+        return PROVIDERS_NEEDED if providers_needed else 1
     try:
         save_plan(settle_source_update(plan()))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f"locachy-pkg: could not refresh the update plan after apply: {e}", file=sys.stderr, flush=True)
     if failed:
         print("===> not done: " + " ".join(failed), flush=True)
-        return 1
+        return PROVIDERS_NEEDED if providers_needed else 1
     print("===> all done", flush=True)
     return 0
 

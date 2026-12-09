@@ -53,7 +53,9 @@ _ = gettext.gettext
 
 
 class TransactionError(RuntimeError):
-    pass
+    def __init__(self, message, *, returncode=None):
+        super().__init__(message)
+        self.returncode = returncode
 
 
 # A shared worker cannot use the jobserver path (e.g. an AUR dependency).
@@ -199,6 +201,25 @@ def source_key_report(result, package_pattern):
     return keys
 
 
+def format_trust_command(tool, keys, width=88):
+    """Format 'Trust them: <tool> --trust-key ...', wrapping with shell continuations."""
+    unique = sorted(set(keys))
+    prefix = f"Trust them: {tool} --trust-key"
+    single = f"{prefix} {' '.join(unique)}" if unique else prefix
+    if len(single) <= width:
+        return single
+    lines, current = [], prefix
+    for key in unique:
+        candidate = f"{current} {key}"
+        if current == prefix or len(candidate) + 2 <= width:
+            current = candidate
+        else:
+            lines.append(current + " \\")
+            current = "  " + key
+    lines.append(current)
+    return "\n".join(lines)
+
+
 def print_source_key_report(keys, tool):
     for packages, recipe, key, upstream, signed in keys:
         quoted = quote(recipe)
@@ -211,7 +232,7 @@ def print_source_key_report(keys, tool):
         print(f"  check it at:  {upstream + ' (its upstream project), ' if upstream else ''}"
               f"https://aur.archlinux.org/packages/{quoted}")
         print(f"  then, root:   {tool} --trust-key {key}")
-    print(f"Trust them: {tool} --trust-key " + " ".join(sorted({k[2] for k in keys})), flush=True)
+    print(format_trust_command(tool, (k[2] for k in keys)), flush=True)
 
 
 def write_untrusted_keys(path, keys, *, quiet=False):
@@ -221,7 +242,7 @@ def write_untrusted_keys(path, keys, *, quiet=False):
     if not quiet:
         for line in ordered:
             print("Source key to trust: " + line, flush=True)
-        print("Trust them: locachy-build --trust-key " + " ".join(sorted({line.split()[1] for line in ordered})), flush=True)
+        print(format_trust_command("locachy-build", (line.split()[1] for line in ordered)), flush=True)
 
 
 def tree_hash(path):
@@ -582,8 +603,10 @@ def _invoke(run, command, **kwargs):
         detail = getattr(p, "stderr", None) or getattr(p, "stdout", None) or ""
         if isinstance(detail, bytes):
             detail = detail.decode(errors="replace")
+        rc = None if isinstance(p, bool) else getattr(p, "returncode", None)
         raise TransactionError("command failed: " + " ".join(map(str, command)) +
-                               ("\n" + detail[-4000:].strip() if detail else ""))
+                               ("\n" + detail[-4000:].strip() if detail else ""),
+                               returncode=rc)
     return p
 
 
@@ -1000,6 +1023,8 @@ def build_batch(build_tool, directory, digest, workspace):
             return 130
         if report_keys(failed):
             return 3
+        if PROVIDERS_NEEDED in failed.values():
+            return PROVIDERS_NEEDED
         if any(code != SERIAL_DEPS for code in failed.values()):
             return 1
         # Only pre-compilation deferrals are retried, after shared workers
@@ -1009,7 +1034,7 @@ def build_batch(build_tool, directory, digest, workspace):
                 print(f'===> prepare: {name} uses the serial build path', flush=True)
                 code = run_stage('pkg-' + name, ['--prepare', str(directory), '--local', name])
                 if code or cancelled:
-                    return 130 if cancelled else (3 if report_keys({name: code}) else 1)
+                    return 130 if cancelled else (3 if report_keys({name: code}) else (PROVIDERS_NEEDED if code == PROVIDERS_NEEDED else 1))
         for name in aur_names:
             (directory / 'prepared' / name / 'build.json').unlink(missing_ok=True)
         for name in aur_names:
@@ -1022,7 +1047,7 @@ def build_batch(build_tool, directory, digest, workspace):
             if cancelled:
                 return 130
             if code:
-                return 3 if report_keys({name: code}) else 1
+                return 3 if report_keys({name: code}) else (PROVIDERS_NEEDED if code == PROVIDERS_NEEDED else 1)
         (workspace.parent / 'untrusted-keys').unlink(missing_ok=True)
         load_snapshot(reference, host_hash())
         code = run_stage('contracts', ['--validate-prepared', str(directory)])

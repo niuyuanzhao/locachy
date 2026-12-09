@@ -287,9 +287,9 @@ static int recover_installation(void)
     resumed_run = 1;
     started = ended = base_monotonic();
     log_read = 0;
-    nwanted = 0;
-    trust_command[0] = '\0';
+    reset_wanted();
     pending_prov.count = 0;
+    prov_sel = prov_prompted = 0;
     progress.len = progress.overflow = progress.after_cr = 0;
     read_progress(); /* reconstruct the key/provider lists and copyable command too */
     char prov_path[512];
