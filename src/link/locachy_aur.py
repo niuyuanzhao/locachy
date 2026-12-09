@@ -372,7 +372,8 @@ def show_keys(base, owners, fields, metadata):
     signed = [shown(value) for key, values in fields.items() if re.fullmatch(r"source(_[A-Za-z0-9_]+)?", key)
               for value in values if re.search(r"\.(sig|asc|sign)$|[?&]signed$", value)]
     for key in fields.get("validpgpkeys", []):
-        print(base, key, ",".join(sorted(owners)), shown(metadata.get("url", ["-"])[0]), " ".join(signed) or "-")
+        if key:
+            print(base, key, ",".join(sorted(owners)), shown(metadata.get("url", ["-"])[0]), " ".join(signed) or "-")
 
 
 def keys(names, view=(), *, providers=None, net=None, get=None):

@@ -187,21 +187,28 @@ def tree_hash(path):
 
 
 def read_srcinfo(data):
-    """Read repeated .SRCINFO fields without shell evaluation."""
+    """Read repeated .SRCINFO / .PKGINFO fields without shell evaluation.
+
+    makepkg writes an empty field as "key = " (a PKGBUILD without url gives
+    "url = " in .PKGINFO). Each line is stripped before it is split, so the
+    trailing space is gone and "key =" must be read as an empty value too."""
     try:
         text = data.decode("utf-8") if isinstance(data, bytes) else data
     except UnicodeError as e:
-        raise UpstreamError("invalid .SRCINFO encoding") from e
+        raise UpstreamError("invalid metadata encoding") from e
     fields = {}
-    for line in text.splitlines():
-        line = line.strip()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if " = " not in line:
-            raise UpstreamError("invalid .SRCINFO line")
-        key, value = line.split(" = ", 1)
+        if " = " in line:
+            key, value = line.split(" = ", 1)
+        elif line.endswith(" ="):
+            key, value = line[:-2], ""
+        else:
+            raise UpstreamError(f"invalid metadata line {number}: {line!r}")
         if not re.fullmatch(r"[A-Za-z0-9_]+", key):
-            raise UpstreamError("invalid .SRCINFO key")
+            raise UpstreamError(f"invalid metadata key {key!r} on line {number}")
         fields.setdefault(key, []).append(value)
     return fields
 

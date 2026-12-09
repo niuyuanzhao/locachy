@@ -147,7 +147,7 @@ class LocalPackages(unittest.TestCase):
     def test_srcinfo_and_literal_fallback_do_not_source_shell(self):
         self.assertEqual(pkg.recipe_info("labwc-locachy", str(self.recipe)),
                          ("0.20.2-1.1", "Local compositor"))
-        (self.recipe / ".SRCINFO").write_text("pkgbase = labwc-locachy\n\tpkgver = 0.20.3\n\tpkgrel = 2\n\tepoch = 1\n\tpkgdesc = Checked metadata\n")
+        (self.recipe / ".SRCINFO").write_text("pkgbase = labwc-locachy\n\tpkgver = 0.20.3\n\tpkgrel = 2\n\tepoch = 1\n\turl = \n\tpkgdesc = Checked metadata\n")
         self.assertEqual(pkg.recipe_info("labwc-locachy", str(self.recipe)),
                          ("1:0.20.3-2", "Checked metadata"))
         self.assertFalse(self.marker.exists())

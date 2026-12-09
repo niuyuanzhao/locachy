@@ -977,10 +977,9 @@ def recipe_info(name, path):
     fields = {}
     try:
         with open(os.path.join(path, ".SRCINFO"), encoding="utf-8") as f:
-            for line in f:
-                if " = " in line:
-                    key, value = line.strip().split(" = ", 1)
-                    fields.setdefault(key, value)
+            for key, values in helper_module("locachy_upstream").read_srcinfo(f.read()).items():
+                if values and values[0]:
+                    fields.setdefault(key, values[0])
     except FileNotFoundError:
         recipe = os.path.join(path, "PKGBUILD")
         if os.path.isfile(recipe):

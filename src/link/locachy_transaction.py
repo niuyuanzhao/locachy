@@ -261,12 +261,14 @@ def package_outputs(directories, *, newest=False, strict=True, names=()):
                 continue
             try:
                 fields = read_srcinfo(subprocess.check_output(["bsdtar", "-xOf", path, ".PKGINFO"], text=True))
-                if not fields.get("pkgname") or not fields.get("pkgver"):
+                if not fields.get("pkgname") or not fields["pkgname"][0] or not fields.get("pkgver") or not fields["pkgver"][0]:
                     raise TransactionError(f"package identity is missing in {path}")
                 info = dict(fields, name=fields["pkgname"][0], version=fields["pkgver"][0])
-            except (subprocess.CalledProcessError, OSError, RuntimeError):
+            except (subprocess.CalledProcessError, OSError, RuntimeError) as e:
                 if strict:
-                    raise
+                    if isinstance(e, TransactionError):
+                        raise
+                    raise TransactionError(f"cannot read .PKGINFO from {path}: {e}") from e
                 continue
             name = info["name"]
             if (wanted and name not in wanted) or (not wanted and name.endswith("-debug")):
