@@ -52,7 +52,6 @@ cachyos-mirrorlist
 base-devel
 git
 musl
-pikaur-static
 pikaur
 pacman-contrib
 # Mirror ranking (locachy-repos rank; settings: Software Sources)

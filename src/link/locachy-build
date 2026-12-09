@@ -12,9 +12,9 @@
 # root only. The packages it makes are handed over in a directory of their
 # own (/var/lib/locachy/builder/out there), from which root takes them into
 # /var/cache/locachy-pkgs: root's, read-only in the build root, so that no
-# build can change what the host and the containers install. pikaur-static
-# builds pikaur itself; with neither, makepkg builds what is asked (to
-# bootstrap them). An AUR package LOCachy changes is the AUR's recipe with a
+# build can change what the host and the containers install. When pikaur is
+# not installed yet, makepkg builds what is asked (to bootstrap pikaur itself).
+# An AUR package LOCachy changes is the AUR's recipe with a
 # sed script of LOCachy's applied (aur-patches/NAME.sed), whether asked for
 # or needed by another. One run at a time.
 #   -i   install the built package(s) into the system root when done
@@ -335,7 +335,7 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
     fi
     uid=$(id -u "$user")
     gid=$(id -g "$user")
-    tool=$(command -v pikaur || command -v pikaur-static || true)
+    tool=$(command -v pikaur || true)
     # One keyring checks every source signature: the build user's, which
     # --trust-key keeps. pikaur run as root would take pacman's
     # (/etc/pacman.d/gnupg, the packages' signers) unless told this one.
@@ -605,17 +605,6 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
             f=$(built "$d")
             [ -n "$f" ] && pacman -U --noconfirm --asdeps "$f"
         done
-        if [ "$pkg" = "pikaur-static" ]; then
-            # pikaur-static as root builds as the build user unless told otherwise.
-            # Fail closed if upstream refactored PKGBUILD or either target Python
-            # file so an inline sed silently matching nothing cannot pass.
-            cp "$src/PKGBUILD" "$src/PKGBUILD.aur"
-            sed -i '/make standalone/i cp pikaur_static/pypyalpm.py pikaur_static/pypyalpm.py.orig && sed -i '\''s/mode="r|gz"/mode="r|*"/'\'' pikaur_static/pypyalpm.py && ! cmp -s pikaur_static/pypyalpm.py pikaur_static/pypyalpm.py.orig && rm -f pikaur_static/pypyalpm.py.orig || { echo "locachy-build: pikaur-static patch no longer matches pikaur_static/pypyalpm.py" >&2; exit 1; }\ncp pikaur_static/pikaur-static.py pikaur_static/pikaur-static.py.orig && sed -i '\''/import os/a import sys\\nif os.geteuid() == 0 and not any(a.startswith("--user-id") for a in sys.argv): sys.argv[1:1] = ["--user-id='"$uid"'", "--group-id='"$gid"'"]'\'' pikaur_static/pikaur-static.py && ! cmp -s pikaur_static/pikaur-static.py pikaur_static/pikaur-static.py.orig && rm -f pikaur_static/pikaur-static.py.orig || { echo "locachy-build: pikaur-static patch no longer matches pikaur_static/pikaur-static.py" >&2; exit 1; }' "$src/PKGBUILD"
-            if cmp -s "$src/PKGBUILD" "$src/PKGBUILD.aur"; then
-                die "pikaur-static: inline patch no longer matches the AUR PKGBUILD (no 'make standalone' line)"
-            fi
-            rm -f "$src/PKGBUILD.aur"
-        fi
         as_builder env PKGDEST="$handover" bash -c "cd '$src' && makepkg -f --noconfirm --nocheck"
     }
     for pkg in "$@"; do
@@ -1262,7 +1251,9 @@ elif [ "$inst" = 1 ]; then
     needed=(--needed)
     # -r means a new build, including a changed patch with the same version.
     [ "${LOCACHY_BUILD_REBUILD:-0}" != 1 ] || needed=()
-    pacman -U "${needed[@]}" --noconfirm --ask 4 --asdeps "${files[@]}"
+    net=()
+    [ ! -e /run/netns/locachy-net ] || net=(ip netns exec locachy-net)
+    "${net[@]}" pacman -U "${needed[@]}" --noconfirm --ask 4 --asdeps "${files[@]}"
     pacman -D --asexplicit "$@" >/dev/null
 fi
 echo "== locachy-build: done ($*): $(ls -t "$out"/*.pkg.tar.zst 2>/dev/null | head -3 | tr '\n' ' ')"

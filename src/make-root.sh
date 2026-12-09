@@ -510,6 +510,11 @@ for section in ("core", "extra", "multilib"):
 if rc_updates:
     cfg.update(src / "rc.conf", rc_updates)
 PY
+if [ "${LOCACHY_INSTALLER:-0}" = 1 ]; then
+    # Sources regenerated the base manifest for an unfinished installation:
+    # replace any stale /etc/locachy/packages from an earlier failed attempt.
+    rm -f "$root/etc/locachy/packages"
+fi
 python3 -I "$state" complete "$stage_dir" sources "$source_input"
 else
     echo "Installer stage sources: unchanged successful inputs, reused"
@@ -555,7 +560,7 @@ chroot "$root" python3 -I /usr/local/src/locachy/link/declare-packages /usr/loca
 # AUR builds need an unprivileged identity. The first run can bootstrap
 # pikaur without either helper already installed; its dependencies stay in
 # the disposable build root. No LOCachy package hooks are installed yet.
-chroot "$root" pacman -Q pikaur-static >/dev/null 2>&1 || chroot "$root" /usr/local/bin/locachy-build -i pikaur-static
+chroot "$root" pacman -Q pikaur >/dev/null 2>&1 || chroot "$root" /usr/local/bin/locachy-build -i pikaur
 package_input=$(stage_fingerprint packages) || die "cannot fingerprint installation packages"
 if stage_needed packages "$package_input"; then
     python3 -I "$state" begin "$stage_dir" packages
