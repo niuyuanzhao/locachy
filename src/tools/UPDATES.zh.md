@@ -213,6 +213,10 @@ LOCachy 发布的那一份（例如手动执行过 `pacman -Sy`），且不做�
 以来还没有过 LOCachy 更新的系统尚无记录，因此在首次更新写入记录之前，不会因此原因
 被拒绝。
 
+构建根（`locachy-build`）是宿主的一次性副本，不是已安装的系统，所以宿主自己的
+`/etc/pacman.d/hooks`（这个 guard、启动映像、重建）不会在其中运行：构建自身的 pacman
+为 AUR 包装构建依赖（例如 `dkms`）时，既不会占用宿主的软件包域，也不会重建宿主。
+
 ## 镜像排序
 
 `locachy-repos rank` 从本机为 `/etc/pacman.d` 中的镜像列表排序：Arch 的用 reflector，

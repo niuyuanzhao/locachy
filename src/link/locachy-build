@@ -702,13 +702,17 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = ns ]; then
         mkdir -p "$root/var/lib/pacman/sync"
         cp -a "$prepare/sync/." "$root/var/lib/pacman/sync/"
         cp "$prepare/pacman.conf" "$root/etc/pacman.conf"
-        # This root is for compilation/contracts, not a running installation.
-        # Repository and candidate hooks must not rebuild boot files here.
-        for hooks in usr/share/libalpm/hooks etc/pacman.d/hooks; do
-            mkdir -p "$root/$hooks"
-            mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
-        done
     fi
+    # A build root is a disposable copy of the host, not the installation: the
+    # host's own hooks (etc/pacman.d/hooks: the transaction guard, the boot
+    # image, the rebuild) never run in it. A prepared root is for compilation
+    # and contracts: the packages' hooks must not rebuild boot files there either.
+    hookdirs=(etc/pacman.d/hooks)
+    [ -z "$prepare" ] || hookdirs+=(usr/share/libalpm/hooks)
+    for hooks in "${hookdirs[@]}"; do
+        mkdir -p "$root/$hooks"
+        mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs "$root/$hooks"
+    done
     mount --bind "$run/tmp" "$root/tmp"
     locachy_mount_dev --full "$root"
     # The host's own state out of sight; then the build user's home, the

@@ -286,6 +286,12 @@ databases are no longer the ones LOCachy published, for example after a plain
 LOCachy update since the record was introduced has no record yet, and nothing is
 refused for that reason until its first update writes one.
 
+A build root (`locachy-build`) is a disposable copy of the host, not the
+installation, so the host's own hooks in `/etc/pacman.d/hooks` (this guard, the
+boot image, the rebuild) never run in it: a build's own pacman, installing build
+dependencies such as `dkms` for an AUR package, neither takes the host's package
+domain nor rebuilds the host.
+
 ## Mirror ranking
 
 `locachy-repos rank` ranks the mirror lists in `/etc/pacman.d` from this

@@ -509,6 +509,24 @@ class PreparedBuilder(m.LocalBuild):
         return subprocess.run(command, env=dict(self.env, **env),
                               capture_output=True, text=True, timeout=15)
 
+    def test_build_root_never_runs_the_hosts_own_pacman_hooks(self):
+        """Every build root hides etc/pacman.d/hooks (the host's transaction
+        guard, boot image and rebuild hooks): a build's own pacman (pikaur
+        installing build dependencies) must not take the host's package
+        domain or rebuild the host. Only a prepared root also hides the
+        packages' hooks."""
+        self.sealed_validation_fixture()
+        self.command('chroot', 'printf "chroot %s\\n" "$*" >>"$TEST_LOG"')
+        run = subprocess.run(['bash', str(self.script), '--run', 'true'], env=self.env,
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        calls = self.log.read_text().splitlines()
+        root = self.bdir / 'run/root'
+        hidden = f'mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs {root}/etc/pacman.d/hooks'
+        self.assertIn(hidden, calls)
+        self.assertLess(calls.index(hidden), next(i for i, c in enumerate(calls) if c.startswith('chroot ')))
+        self.assertFalse(any(c.endswith(f'{root}/usr/share/libalpm/hooks') for c in calls))
+
     def test_developer_regression_keeps_separate_logs_and_never_publishes_update_proof(self):
         plan, data, tx = self.sealed_validation_fixture()
         notice = self.bdir / 'untrusted-keys'
