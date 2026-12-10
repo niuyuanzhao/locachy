@@ -273,6 +273,11 @@ def _config(name, baseline_dir, provider=None):
         if Path(baseline_dir, item).is_symlink() or not Path(baseline_dir, item).is_file():
             raise UpstreamError("local overlay input is missing")
     valid_names = lambda vs: isinstance(vs, list) and bool(vs) and all(isinstance(p, str) and NAME_RE.fullmatch(p) for p in vs)
+    check_gate = lambda gate, pkgs: (
+        isinstance(gate, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,127}", gate))
+        and gate.startswith(name + "-")
+        and not any(gate.startswith(p + "-") for p in pkgs if p != name and p.startswith(name))
+    )
     if cfg["provider"] == "git":
         repo = cfg.get("repository", "")
         if not isinstance(repo, str) or not REPO_URL_RE.fullmatch(repo):
@@ -295,6 +300,8 @@ def _config(name, baseline_dir, provider=None):
                 basenames.add(base)
         if basenames & (set(inputs) | {adapter, ADAPTER_LIB}):
             raise UpstreamError("upstream file conflicts with local adapter inputs")
+        if "gate" in cfg and cfg["gate"] is not None and not check_gate(cfg["gate"], cfg["packages"]):
+            raise UpstreamError("missing required package contract gate")
         return dict(cfg, repository=repo, branch=branch, pkgbuild=pkgbuild_rel, upstream_files=files,
                     inputs=inputs, commit=_ref(str(cfg.get("commit") or "").strip().lower(), COMMIT_RE,
                                                "pinned commit in upstream metadata", optional=True),
@@ -322,10 +329,7 @@ def _config(name, baseline_dir, provider=None):
         raise UpstreamError("unsupported package adapter inputs")
     # The contract gate is the recipe's own (NAME-...), never a sibling
     # split output's.
-    gate = cfg.get("gate")
-    if not isinstance(gate, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{2,127}", gate) or \
-            not gate.startswith(name + "-") or \
-            any(gate.startswith(p + "-") for p in packages if p != name and p.startswith(name)):
+    if not check_gate(cfg.get("gate"), packages):
         raise UpstreamError("missing required package contract gate")
     source_repo = cfg.get("source_repository", "extra")
     if not isinstance(source_repo, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", source_repo):
@@ -428,10 +432,13 @@ def prepare_git_candidate(name, baseline_dir, state_dir, *, repo_url="", branch=
     head = ["# Generated from a pinned upstream commit; evaluated only by isolated makepkg.",
             "_locachy_git_url=" + _shell_string(repo), "_locachy_git_commit=" + _shell_string(resolved),
             "_locachy_packages=(" + " ".join(_shell_string(p) for p in cfg["packages"]) + ")"]
-    return _seal_candidate(name, baseline_dir, state_dir, cfg, local, fetched.items(), recipe, head, {
+    lock = {
         "provider": "git", "packages": cfg["packages"], "source_authority": repo, "branch": ref_branch,
         "packaging_commit": resolved,
-        "pinned_ref": f"commit:{want_commit}" if want_commit else (f"tag:{want_tag}" if want_tag else "")})
+        "pinned_ref": f"commit:{want_commit}" if want_commit else (f"tag:{want_tag}" if want_tag else "")}
+    if cfg.get("gate"):
+        lock["gate"] = cfg["gate"]
+    return _seal_candidate(name, baseline_dir, state_dir, cfg, local, fetched.items(), recipe, head, lock)
 
 
 def _write_active(lock_path, name, state_dir, payload):
@@ -757,7 +764,7 @@ def validate_candidate(lock_path, name, baseline_dir, state_dir):
             raise UpstreamError("candidate stable source tag mismatch")
     if lock.get("local_input_hash") != _local_inputs(cfg, baseline_dir)[2]:
         raise UpstreamError("local recipe or patch changed since Check")
-    if not git and (lock.get("gate") != cfg["gate"] or lock.get("patch_revision") != cfg["patch_revision"]):
+    if lock.get("gate") != cfg.get("gate") or lock.get("patch_revision") != cfg["patch_revision"]:
         raise UpstreamError("candidate gate or patch revision changed")
     if lock.get("recipe") != "recipe" or tree_hash(path.parent / "recipe") != lock.get("effective_recipe_hash"):
         raise UpstreamError("effective candidate recipe changed")
@@ -785,11 +792,13 @@ def promote_candidate(lock_path, name, baseline_dir, state_dir, *, artifact_sha2
     lock = validate_candidate(lock_path, name, baseline_dir, state_dir)
     if not HASH_RE.fullmatch(artifact_sha256):
         raise UpstreamError("promotion lacks an exact artifact hash")
-    if not _gate_ok(artifact_sha256, gate, lock["gate"]):
+    if not lock.get("gate") or not _gate_ok(artifact_sha256, gate, lock["gate"]):
         raise UpstreamError("promotion requires the matching artifact's passed contract gate")
-    return _write_active(lock_path, name, state_dir, {
-        "schema": SCHEMA, "candidate_id": lock["candidate_id"],
-        "artifact_sha256": artifact_sha256, "gate": gate})
+    payload = {"schema": SCHEMA, "candidate_id": lock["candidate_id"],
+               "artifact_sha256": artifact_sha256, "gate": gate}
+    if lock.get("provider") == "git":
+        payload.update(provider="git", packaging_commit=lock["packaging_commit"])
+    return _write_active(lock_path, name, state_dir, payload)
 
 
 def effective_recipe(name, baseline_dir, state_dir):
@@ -810,6 +819,7 @@ def effective_recipe(name, baseline_dir, state_dir):
         raise UpstreamError("invalid active recipe identity")
     lock_path = root / "candidates" / identity / "lock.json"
     lock = validate_candidate(lock_path, name, baseline_dir, state_dir)
-    if cfg["provider"] != "git" and not _gate_ok(active.get("artifact_sha256", ""), active.get("gate", {}), lock["gate"]):
+    if (cfg["provider"] != "git" or ("gate" in active and lock.get("gate"))) and \
+            not _gate_ok(active.get("artifact_sha256", ""), active.get("gate", {}), lock["gate"]):
         raise UpstreamError("active recipe lacks a passed artifact gate")
     return lock_path.parent / "recipe"

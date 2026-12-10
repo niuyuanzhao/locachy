@@ -722,7 +722,7 @@ def prepared_result(directory, name, data):
             raise TransactionError(f"{name}: test proof does not match its required AUR gate")
         return result
     candidate = data["recipes"][name].get("candidate")
-    if candidate and result.get("version") != candidate.get("package_version"):
+    if candidate and candidate.get("provider") != "git" and result.get("version") != candidate.get("package_version"):
         raise TransactionError(f"{name}: built version differs from the pinned candidate")
     if data.get("test_source") and tests.get("source_sha256") != data["test_source"]["sha256"]:
         raise TransactionError(f"{name}: candidate tests used different trusted sources")

@@ -55,4 +55,4 @@
 - 通过受限音频 socket 进行 PipeWire/PulseAudio 声音输出。
 - 通过 `93-locachy-gamepads.rules` 识别实体手柄与 Steam Input。
 
-目前的自动化测试（`tools/test-gaming-session.py`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 1 号进程独立 seat 交接与冻结、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪、`vulkan32` 与 `repo_multilib` 依赖解析以及 `gamescope-environment` 的安全解析。
+目前的自动化测试（`tools/test-gaming-session.py`、`tools/test-gamescope-session-locachy.sh`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 1 号进程独立 seat 交接与冻结、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪与安装后更新烟测、`vulkan32` 与 `repo_multilib` 依赖解析以及 `gamescope-environment` 的安全解析。

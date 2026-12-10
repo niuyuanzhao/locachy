@@ -1546,7 +1546,23 @@ package() {
         state.mkdir(mode=0o700)
         lock = upstream_mod.prepare_git_candidate("gamescope-session-locachy", recipe_src, state,
                                                   run=make_fake_git(upstream_pkgbuild))
+        lock_data = json.loads(lock.read_text(encoding="utf-8"))
+        self.assertEqual(lock_data["gate"], "gamescope-session-locachy-smoke-v1")
         recipe_dir = upstream_mod.activate_git_candidate(lock, "gamescope-session-locachy", recipe_src, state)
+        self.assertEqual(upstream_mod.effective_recipe("gamescope-session-locachy", recipe_src, state), recipe_dir)
+        artifact_hash = "b" * 64
+        with self.assertRaises(upstream_mod.UpstreamError):
+            upstream_mod.promote_candidate(lock, "gamescope-session-locachy", recipe_src, state,
+                                           artifact_sha256=artifact_hash,
+                                           gate={"id": "wrong-gate", "passed": True,
+                                                 "artifact_sha256": artifact_hash, "test_hash": "c" * 64})
+        promoted = upstream_mod.promote_candidate(
+            lock, "gamescope-session-locachy", recipe_src, state,
+            artifact_sha256=artifact_hash,
+            gate={"id": "gamescope-session-locachy-smoke-v1", "passed": True,
+                  "artifact_sha256": artifact_hash, "test_hash": "c" * 64},
+        )
+        self.assertEqual(promoted, recipe_dir)
         self.assertEqual(upstream_mod.effective_recipe("gamescope-session-locachy", recipe_src, state), recipe_dir)
 
         work = self.root / "gs-work"

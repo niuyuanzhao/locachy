@@ -55,4 +55,4 @@ Not yet verified on real hardware or in a VM:
 - PipeWire/PulseAudio sound playback through the bound restricted sockets.
 - Physical gamepad and Steam Input detection via `93-locachy-gamepads.rules`.
 
-Automated unit and contract checks (`tools/test-gaming-session.py`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover process 1 seat handoff/freezing, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation, `vulkan32` and `repo_multilib` package resolution, and safe `gamescope-environment` parsing.
+Automated unit and contract checks (`tools/test-gaming-session.py`, `tools/test-gamescope-session-locachy.sh`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover process 1 seat handoff/freezing, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation and installed-package update smoke validation, `vulkan32` and `repo_multilib` package resolution, and safe `gamescope-environment` parsing.

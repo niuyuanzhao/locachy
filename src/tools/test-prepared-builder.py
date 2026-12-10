@@ -268,9 +268,15 @@ class PreparedBuilder(m.LocalBuild):
         flag the one that test takes: a new recipe needs no gate edit, a name
         without a test is refused."""
         gate = m.SOURCE.with_name('local-package-gate')
-        recipes = sorted(p.parent.name for p in (m.SOURCE.parents[1] / 'pkgbuilds').glob('*/upstream.json')
-                         if json.loads(p.read_text()).get('provider') == 'arch-gitlab')
+        recipes = []
+        for p in sorted((m.SOURCE.parents[1] / 'pkgbuilds').glob('*/upstream.json')):
+            cfg = json.loads(p.read_text())
+            name = p.parent.name
+            if cfg.get('provider') == 'arch-gitlab' or name in (cfg.get('packages') or ()):
+                self.assertTrue(isinstance(cfg.get('gate'), str) and cfg['gate'].startswith(name + '-'), name)
+                recipes.append(name)
         self.assertIn('bluetui', recipes)
+        self.assertIn('gamescope-session-locachy', recipes)
         for name in recipes:
             self.assertTrue((m.SOURCE.parents[1] / 'tools' / f'test-{name}.sh').is_file(), name)
         # unshare doubled: it records what the gate would have run it with.
@@ -577,6 +583,25 @@ class PreparedBuilder(m.LocalBuild):
         self.assertFalse((latest / self.name / 'gate.json').exists())
         self.assertTrue(receipt.is_file())
         self.assertIsNone(tx['reusable_results'](plan, data))
+
+    def test_git_recipe_smoke_validation_passes_without_pinned_package_version(self):
+        plan, data, tx = self.sealed_validation_fixture()
+        data['recipes'][self.name]['candidate'] = {'provider': 'git', 'gate': self.smoke_id,
+                                                   'candidate_id': 'a' * 64}
+        (plan / 'plan.json').write_text(json.dumps(data))
+        run = self.run_validation('--validate-prepared', plan)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        proof = tx['prepared_result'](plan, self.name, data)
+        self.assertEqual(proof['tests']['id'], self.smoke_id)
+        self.assertEqual(proof['version'], '1-1')
+        self.assertIsNotNone(tx['reusable_results'](plan, data))
+        # Wrong gate proof still fails closed even for git recipes.
+        wrong = dict(data)
+        wrong['recipes'] = {self.name: dict(data['recipes'][self.name],
+                                            candidate={'provider': 'git', 'gate': 'other-gate-v1',
+                                                       'candidate_id': 'a' * 64})}
+        with self.assertRaisesRegex(tx['TransactionError'], 'required artifact gate'):
+            tx['prepared_result'](plan, self.name, wrong)
 
     def test_tampered_sealed_artifact_fails_validation_before_install_or_gate(self):
         plan, data, tx = self.sealed_validation_fixture()

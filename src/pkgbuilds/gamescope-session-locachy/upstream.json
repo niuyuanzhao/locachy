@@ -9,5 +9,6 @@
   "packages": ["gamescope-session-locachy"],
   "patch_revision": 1,
   "adapter": "adapter.sh",
-  "inputs": []
+  "inputs": [],
+  "gate": "gamescope-session-locachy-smoke-v1"
 }

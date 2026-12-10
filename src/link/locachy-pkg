@@ -1756,19 +1756,29 @@ def plan(check_source=True, apps_commit=None):
         for name, baseline in tracked.items():
             recipes[name] = (candidates[name]["recipe_dir"] if name in candidates
                              else str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS)))
+        git_candidates, git_locks = {}, {}
         for name, baseline in baselines.items():
             if name in tracked or name not in host or not os.path.isfile(os.path.join(baseline, "upstream.json")):
                 continue
             if upstream is None:
                 upstream = helper_module("locachy_upstream")
             try:
-                recipes[name] = str(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
+                eff = Path(upstream.effective_recipe(name, baseline, LOCAL_RECORDS))
+                cand_lock = eff.parent / "lock.json"
+                if eff.resolve() == Path(baseline).resolve() or not cand_lock.is_file():
+                    raise upstream.UpstreamError("no active git candidate")
+                cand = upstream.validate_git_candidate(cand_lock, name, baseline, LOCAL_RECORDS)
+                recipes[name] = str(eff)
+                git_candidates[name] = cand
+                git_locks[name] = str(cand_lock)
                 STALE_TRACKED.pop(name, None)
             except upstream.UpstreamError as e:
                 try:
                     lock_path = upstream.prepare_git_candidate(name, baseline, LOCAL_RECORDS, net=in_net)
-                    upstream.validate_git_candidate(lock_path, name, baseline, LOCAL_RECORDS)
+                    cand = upstream.validate_git_candidate(lock_path, name, baseline, LOCAL_RECORDS)
                     recipes[name] = str(lock_path.parent / "recipe")
+                    git_candidates[name] = cand
+                    git_locks[name] = str(lock_path)
                     STALE_TRACKED.pop(name, None)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     del recipes[name]
@@ -1795,13 +1805,19 @@ def plan(check_source=True, apps_commit=None):
         if candidates or host_aur_blocking:
             transaction = helper_module("locachy_transaction")
             prepared_recipes = dict(candidates)
+            prepared_locks = dict(candidate_locks)
             if candidates:
                 for name in sorted(local_rebuildable & host.keys()):
                     if name not in recipes:
                         raise RuntimeError(f"{name}: local recipe is missing; update cannot be prepared")
-                    prepared_recipes.setdefault(name, {"baseline_dir": baselines[name], "recipe_dir": recipes[name]})
+                    if name not in prepared_recipes:
+                        entry = {"baseline_dir": baselines[name], "recipe_dir": recipes[name]}
+                        if name in git_candidates:
+                            entry["candidate"] = git_candidates[name]
+                            prepared_locks[name] = git_locks[name]
+                        prepared_recipes[name] = entry
             prepared = transaction.snapshot(LOCAL_RECORDS, os.path.join(MERGED_DB, "sync"), PACMAN_CONFIG,
-                                            transaction_host_hash(), prepared_recipes, candidate_locks,
+                                            transaction_host_hash(), prepared_recipes, prepared_locks,
                                             test_source=SRC, missing=declared,
                                             aur=aur_snapshot_entries(host_aur_blocking, host, aur, aur_blockers))
         host_changes = any(r[0] == "host" for r in rows)

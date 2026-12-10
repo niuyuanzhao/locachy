@@ -215,6 +215,33 @@ class LocalPackages(unittest.TestCase):
                            f"{stable}: stable {stable} ({stable})")])
         self.assertEqual(set(snapshot.call_args.args[4]), {"labwc-locachy"})
 
+        # A git recipe whose output shares its recipe name carries its candidate gate and lock.
+        gs_recipe = self.src / "pkgbuilds/gamescope-session-locachy"
+        gs_recipe.mkdir()
+        (gs_recipe / "upstream.json").write_text(json.dumps({
+            "schema": 1, "provider": "git", "packages": ["gamescope-session-locachy"],
+            "gate": "gamescope-session-locachy-smoke-v1",
+        }))
+        self.host["gamescope-session-locachy"] = "1.1.6-3"
+        gs_cand_dir = self.records / "upstream/gamescope-session-locachy/candidates" / ("a" * 64)
+        (gs_cand_dir / "recipe").mkdir(parents=True)
+        gs_lock = gs_cand_dir / "lock.json"
+        gs_lock.write_text("{}\n")
+        gs_cand = {"provider": "git", "candidate_id": "a" * 64, "gate": "gamescope-session-locachy-smoke-v1"}
+        class FakeUpstreamError(RuntimeError):
+            pass
+        upstream.UpstreamError = FakeUpstreamError
+        upstream.effective_recipe = lambda name, base, rec: (_ for _ in ()).throw(FakeUpstreamError("stale"))
+        upstream.prepare_git_candidate = lambda name, base, rec, *, net=None: gs_lock
+        upstream.validate_git_candidate = lambda lock_path, name, base, rec: gs_cand
+        snapshot.reset_mock()
+        pkg.plan(check_source=False)
+        self.assertEqual(set(snapshot.call_args.args[4]), {"labwc-locachy", "gamescope-session-locachy"})
+        self.assertEqual(snapshot.call_args.args[4]["gamescope-session-locachy"]["candidate"], gs_cand)
+        self.assertEqual(snapshot.call_args.args[5]["gamescope-session-locachy"], str(gs_lock))
+        del self.host["gamescope-session-locachy"]
+        shutil.rmtree(gs_recipe)
+
         # A record alone still cannot excuse a genuinely missing local recipe.
         self.host["removed-output"] = "1-1"
         (self.records / "removed-output.json").write_text('{"name":"removed-output","version":"1-1"}\n')
