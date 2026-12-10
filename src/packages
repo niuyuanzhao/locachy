@@ -18,6 +18,7 @@ systemd-ukify
 # Secure Boot with this machine's own keys (locachy-tpm secure-boot): the
 # image signed, and TPM 2.0 disk keys bound to what it measures
 sbctl
+sbsigntools
 efibootmgr
 e2fsprogs
 

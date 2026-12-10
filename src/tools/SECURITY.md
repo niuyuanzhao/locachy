@@ -31,7 +31,8 @@ Arch Wiki, systemd and sbctl.
   `sbctl create-keys` for PK, KEK and db, and `ukify genkey` for the PCR
   signing key pair in `/etc/systemd/`.
 - `locachy-boot` builds the UKI with
-  `ukify --signtool=systemd-sbsign --secureboot-private-key=… --secureboot-certificate=… --no-sign-kernel`.
+  `ukify --signtool=sbsign --secureboot-private-key=… --secureboot-certificate=… --no-sign-kernel`
+  (falling back to `systemd-sbsign` if `sbsign` is not installed).
   It also adds
   `--pcr-private-key=… --pcr-public-key=… --phases=enter-initrd`, so the
   image carries the PCR 11 value it measures up to `enter-initrd`, signed

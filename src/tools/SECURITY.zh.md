@@ -17,7 +17,7 @@
 **TPM 2.0，使用本机自有安全启动密钥**：按 Arch Wiki、systemd 和 sbctl 的做法。
 
 - `locachy-tpm secure-boot` 用标准工具生成密钥：`sbctl create-keys` 生成 PK、KEK、db，`ukify genkey` 在 `/etc/systemd/` 生成 PCR 签名密钥对。
-- `locachy-boot` 用 `ukify --signtool=systemd-sbsign --secureboot-private-key=… --secureboot-certificate=… --no-sign-kernel` 构建 UKI，并加上 `--pcr-private-key=… --pcr-public-key=… --phases=enter-initrd`。这样映像带有它度量到 `enter-initrd` 为止的 PCR 11 值，并用 PCR 密钥签名（`.pcrsig`、`.pcrpkey`）。initramfs 中有 `/etc/initrd-release`，systemd 的 TPM 令牌靠它找到 stub 放的 `/.extra/tpm2-pcr-signature.json`。
+- `locachy-boot` 用 `ukify --signtool=sbsign --secureboot-private-key=… --secureboot-certificate=… --no-sign-kernel`（未安装 `sbsign` 时回退到 `systemd-sbsign`）构建 UKI，并加上 `--pcr-private-key=… --pcr-public-key=… --phases=enter-initrd`。这样映像带有它度量到 `enter-initrd` 为止的 PCR 11 值，并用 PCR 密钥签名（`.pcrsig`、`.pcrpkey`）。initramfs 中有 `/etc/initrd-release`，systemd 的 TPM 令牌靠它找到 stub 放的 `/.extra/tpm2-pcr-signature.json`。
 - `locachy-tpm secure-boot --enroll [--microsoft]` 运行 `sbctl enroll-keys`，其中包括 sbctl 自己的 option ROM 检查（它读取 securityfs 中的 TPM 事件日志）。只在设置模式下可用。只有在固件启动的映像（`EFI/locachy/locachy.efi` 和 `EFI/BOOT/BOOTX64.EFI`）与刚签好的那份逐字节相同之后才会登记；否则一开安全启动机器就起不来。
 - 磁盘绑定为 `systemd-cryptenroll --tpm2-pcrs=7 --tpm2-public-key=… --tpm2-public-key-pcrs=11 --wipe-slot=tpm2`。新槽位写入之后才删除旧的 TPM 2.0 槽位。
 - 1 号进程在打开任何磁盘之前度量 `enter-initrd`，在离开 initramfs 或恢复休眠的系统之前度量 `leave-initrd`。它像 `systemd-pcrphase-initrd.service` 一样使用 `systemd-pcrextend`，并为此挂载 efivarfs。因此密钥只在已签名映像的 initramfs 中打开，在运行中的系统里永远打不开。

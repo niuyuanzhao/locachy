@@ -497,7 +497,9 @@ want_sb_sign=0 want_pcr_sign=0
 set --
 for u in $microcode; do set -- "$@" --initrd="$u"; done
 if [ -f "$sbkey" ] && [ -f "$sbcert" ]; then
-    set -- "$@" --signtool=systemd-sbsign --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" --no-sign-kernel
+    signtool=systemd-sbsign
+    ! command -v sbsign >/dev/null 2>&1 || signtool=sbsign
+    set -- "$@" --signtool="$signtool" --secureboot-private-key="$sbkey" --secureboot-certificate="$sbcert" --no-sign-kernel
     want_sb_sign=1
 fi
 if [ -f "$pcrkey" ] && [ -f "$pcrpub" ]; then
@@ -512,7 +514,7 @@ if [ "$want_sb_sign" = 1 ]; then
     if command -v sbverify >/dev/null 2>&1; then
         sbverify --cert "$sbcert" "$work/locachy.efi" >"$work/verify.log" 2>&1 || sb_err="Secure Boot signature verification failed (sbverify)"
     elif command -v sbctl >/dev/null 2>&1; then
-        { sbctl verify "$work/locachy.efi" >"$work/verify.log" 2>&1 && ! grep -qi 'not signed' "$work/verify.log"; } ||
+        { ESP_PATH="$work" sbctl verify "$work/locachy.efi" >"$work/verify.log" 2>&1 && ! grep -qi 'not signed' "$work/verify.log"; } ||
             sb_err="Secure Boot signature verification failed (sbctl verify)"
     else
         sb_err="cannot verify Secure Boot signature (neither sbverify nor sbctl found)"

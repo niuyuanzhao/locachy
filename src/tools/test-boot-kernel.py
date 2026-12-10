@@ -370,6 +370,16 @@ else:
         self.assertIn("locachy-boot: the image is signed for Secure Boot (verified)\n", good.stdout)
         self.assertIn(f"--cert {cert}", (self.root / "sbverify.log").read_text())
         self.assertNotEqual((self.boot / "locachy.efi").read_bytes(), self.original[self.boot / "locachy.efi"])
+        # Without sbverify, sbctl verify fallback receives ESP_PATH set to the staging directory.
+        (self.bin / "sbverify").unlink()
+        sbctl = self.bin / "sbctl"
+        sbctl.write_text('#!/bin/sh\nprintf "%s|%s\\n" "${ESP_PATH:-}" "$*" >>"$TEST_ROOT/sbctl.log"\n'
+                         'echo "signed"\n')
+        sbctl.chmod(0o755)
+        fb = self.run_boot()
+        self.assertEqual(fb.returncode, 0, fb.stdout + fb.stderr)
+        esp_path, argv = (self.root / "sbctl.log").read_text().strip().split("|", 1)
+        self.assertTrue(esp_path and argv.startswith("verify " + esp_path + "/locachy.efi"))
 
     def test_without_keys_the_image_is_reported_unsigned_and_nothing_is_verified(self):
         result = self.run_boot()
