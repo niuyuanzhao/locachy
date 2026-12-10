@@ -677,6 +677,22 @@ class UpdateTransaction(unittest.TestCase):
         status, seq, out = self.apply_with_keys([("demo", "aur", "lyrebird-proxy", "1", "2")], 3,
                                                 targets=["host"], containers=["demo"])
         self.assertEqual((status, seq), (0, ["save plan"]))
+        # Tracked local recipes report their upstream.json repository URL, not AUR.
+        pkgbuilds = self.root / "pkgbuilds"
+        (pkgbuilds / "libinput").mkdir(parents=True)
+        (pkgbuilds / "libinput/upstream.json").write_text(json.dumps({
+            "repository": "https://gitlab.archlinux.org/archlinux/packaging/packages/libinput.git"
+        }))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            tx.print_source_key_report(
+                [(["libinput"], "libinput", self.KEY, "https://wayland.freedesktop.org/libinput/doc/latest/", [])],
+                "locachy-install", pkgbuilds=pkgbuilds,
+            )
+        report = buf.getvalue()
+        self.assertIn("validpgpkeys of the upstream recipe libinput: https://gitlab.archlinux.org/archlinux/packaging/packages/libinput", report)
+        self.assertIn("check it at:  https://wayland.freedesktop.org/libinput/doc/latest/ (its upstream project), https://gitlab.archlinux.org/archlinux/packaging/packages/libinput", report)
+        self.assertNotIn("aur.archlinux.org", report)
 
     def test_ambiguous_aur_provider_refuses_apply_before_any_change(self):
         """Exit 4 from locachy-build --check-keys refuses Apply before any

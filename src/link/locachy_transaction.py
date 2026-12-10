@@ -220,17 +220,41 @@ def format_trust_command(tool, keys, width=88):
     return "\n".join(lines)
 
 
-def print_source_key_report(keys, tool):
+def print_source_key_report(keys, tool, *, pkgbuilds=None):
+    pkgbuilds_dir = Path(pkgbuilds) if pkgbuilds else None
     for packages, recipe, key, upstream, signed in keys:
         quoted = quote(recipe)
+        local_repo = ""
+        is_local = False
+        if pkgbuilds_dir and PACKAGE_NAME.fullmatch(recipe):
+            recipe_dir = pkgbuilds_dir / recipe
+            meta_file = recipe_dir / "upstream.json"
+            if meta_file.is_file() and not meta_file.is_symlink():
+                is_local = True
+                try:
+                    raw_repo = json.loads(meta_file.read_text(encoding="utf-8")).get("repository", "")
+                    if isinstance(raw_repo, str) and raw_repo.startswith("https://"):
+                        local_repo = raw_repo.removesuffix(".git")
+                except (OSError, ValueError):
+                    pass
+            elif (recipe_dir / "PKGBUILD").is_file() and not (recipe_dir / "PKGBUILD").is_symlink():
+                is_local = True
         print(f"Source key to trust: {recipe} {key}")
         print(f"  package:      {', '.join(packages)}\n  fingerprint:  {key}")
-        print(f"  declared by:  validpgpkeys of the AUR recipe {recipe}: "
-              f"https://aur.archlinux.org/cgit/aur.git/tree/.SRCINFO?h={quoted}")
+        if is_local:
+            declared = (f"validpgpkeys of the upstream recipe {recipe}: {local_repo}"
+                        if local_repo else f"validpgpkeys of the local recipe pkgbuilds/{recipe}")
+            check_refs = [x for x in (f"{upstream} (its upstream project)" if upstream else "", local_repo) if x]
+        else:
+            declared = (f"validpgpkeys of the AUR recipe {recipe}: "
+                        f"https://aur.archlinux.org/cgit/aur.git/tree/.SRCINFO?h={quoted}")
+            check_refs = [x for x in (f"{upstream} (its upstream project)" if upstream else "",
+                                      f"https://aur.archlinux.org/packages/{quoted}") if x]
+        print(f"  declared by:  {declared}")
         if signed:
             print(f"  signatures:   {' '.join(signed)}")
-        print(f"  check it at:  {upstream + ' (its upstream project), ' if upstream else ''}"
-              f"https://aur.archlinux.org/packages/{quoted}")
+        if check_refs:
+            print(f"  check it at:  {', '.join(check_refs)}")
         print(f"  then, root:   {tool} --trust-key {key}")
     print(format_trust_command(tool, (k[2] for k in keys)), flush=True)
 

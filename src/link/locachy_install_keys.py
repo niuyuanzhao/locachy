@@ -239,7 +239,7 @@ def check(source, runtime, packages, level, cpu, repos, target=None):
     if not keys:
         raise RuntimeError("source signing keys could not be checked: " + (result.stderr or result.stdout)[-2000:])
     print("Check each fingerprint with its upstream project. No key was added automatically.")
-    print_source_key_report(keys, "locachy-install")
+    print_source_key_report(keys, "locachy-install", pkgbuilds=Path(source) / "pkgbuilds")
     return KEYS_REFUSED
 
 

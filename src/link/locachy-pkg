@@ -2462,7 +2462,7 @@ def check_aur_keys(rows, after_source=False, order=None):
           "trusted yet, and none is trusted by itself.", flush=True)
     print("locachy-build --trust-key fetches each key, shows it, and adds it only when answered y. "
           "Check each fingerprint with its upstream project first, then (as root):", flush=True)
-    state.print_source_key_report(keys, "locachy-build")
+    state.print_source_key_report(keys, "locachy-build", pkgbuilds=os.path.join(SRC, "pkgbuilds"))
     print(f"===> refused before any change: {scope} (source signing keys not trusted). "
           f"{unchanged} Trust the keys, then apply again.", flush=True)
     return KEYS_REFUSED
