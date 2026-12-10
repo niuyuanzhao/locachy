@@ -68,6 +68,7 @@ STATE_DIR = STATE_FILE.parent
 SHRINK_PLAN_FILE = STATE_DIR / "shrink-plan.conf"
 SHRINK_STATUS_RUN = Path("/run/winmaint-shrink.status")
 SHRINK_STATUS_VAR = STATE_DIR / "shrink-last.status"
+GROW_PENDING_FILE = STATE_DIR / "grow-root.pending"
 # The VM's uid owns VM_DIR (its UEFI variables and TPM state) and RUN_DIR (its
 # sockets and seed); vm-attach makes them. Root keeps ATTACH_DIR: the loop
 # images of the virtual GPT and the attach record the VM reads.
@@ -551,11 +552,12 @@ def compute_shrink_plan(
     min_required = max(fs_used_bytes + MIN_ROOT_FREE_GIB * (1024 ** 3),
                        fs_min_bytes + 4 * (1024 ** 3), MIN_ROOT_TOTAL_GIB * (1024 ** 3))
     if fs_target_bytes < min_required:
-        avail_gib = max(0.0, (fs_total_bytes - min_required) / (1024 ** 3))
+        part_max_bytes = max(fs_total_bytes, (cur_part_sectors - (overhead if root_luks else 0) - 16384) * SECTOR_SIZE)
+        avail_gib = max(0.0, (part_max_bytes - min_required) / (1024 ** 3))
         raise RuntimeError(f"Not enough free space on LOCachy root (must keep at least {MIN_ROOT_FREE_GIB} GiB free; "
                            f"maximum reclaimable is ~{avail_gib:.1f} GiB)")
-    if fs_target_bytes >= fs_total_bytes:
-        raise RuntimeError("Computed target filesystem size is not smaller than current root filesystem")
+    if part_target_sectors >= cur_part_sectors:
+        raise RuntimeError("Computed target partition size is not smaller than current root partition")
     return {
         "version": 1, "action": "shrink-create", "root_part_uuid": str(uuid.UUID(root_part_uuid)).lower(),
         "root_luks": 1 if root_luks else 0, "fs_target_kib": int(fs_target_kib),
@@ -1028,13 +1030,18 @@ def reclaim_tail_triplet(disk_path, state, is_image=False, grow_root=True, root_
         if rpart and rpart["end_lba"] < esp_start and (esp_start - rpart["end_lba"]) <= 2 * ALIGN_SECTORS:
             run_cmd(["sfdisk", "--no-reread", "-N", str(root_partn), str(disk_path)], input_text=",+\n")
             grew_root = True
+    grow_pending = False
     if not is_image:
         _settle_partitions(disk_path)
         if grew_root and root_info is not None:
             if root_info["is_luks"]:
-                run_cmd(["cryptsetup", "resize", _luks_mapper_name(root_info["root_fs_dev"], root_info)])
-            run_cmd(["resize2fs", root_info["root_fs_dev"]])
-    return {"deleted": managed, "grew_root": grew_root}
+                r_cs = run_cmd(["cryptsetup", "resize", "--batch-mode",
+                                _luks_mapper_name(root_info["root_fs_dev"], root_info)], check=False)
+                if r_cs.returncode != 0:
+                    grow_pending = True
+            if not grow_pending:
+                run_cmd(["resize2fs", root_info["root_fs_dev"]])
+    return {"deleted": managed, "grew_root": grew_root, "grow_pending": grow_pending}
 
 
 # ---------------------------------------------------------------------------
@@ -2086,10 +2093,14 @@ def cmd_create(args):
             save_state(state_from_gpt(new_gpt, target_disk, on_root_disk=on_root,
                                       root_part_uuid=root["part_uuid"] if on_root else ""), state_path)
             write_container_conf(root_arg)
+            if live:
+                GROW_PENDING_FILE.unlink(missing_ok=True)
             print(f"locachy-winmaint: created tail triplet online on {target_disk} (no reboot required)")
             return 0
         if not on_root or not live:  # --root never shrinks a root partition
             raise RuntimeError(f"{target_disk}: only {avail_sectors // 2048} MiB unallocated tail space, need {need_sectors // 2048} MiB")
+        if any(p["partn"] != root["partn"] and p["start_lba"] > root["part_end_lba"] for p in gpt["partitions"]):
+            raise RuntimeError(f"{target_disk}: root partition {root['partn']} is not the last partition; cannot carve tail space")
         # Case B: One-shot offline root shrink plan in initramfs.
         total_b, used_b, min_b = measure_ext4_usage(root["root_fs_dev"])
         plan = compute_shrink_plan(
@@ -2097,6 +2108,7 @@ def cmd_create(args):
             fs_total_bytes=total_b, fs_used_bytes=used_b, fs_min_bytes=min_b, win_c_gib=size_gib,
             luks_payload_offset_sectors=root["luks_payload_offset_sectors"])
         locachy_config.write_dropin(SHRINK_PLAN_FILE, format_shrink_plan(plan), mode=0o600)
+        GROW_PENDING_FILE.unlink(missing_ok=True)
         if not args.no_boot_rebuild:
             run_cmd([str(_helper_path("locachy-boot"))])
         print(f"locachy-winmaint: armed one-shot offline shrink plan for {size_gib} GiB Windows C:; reboot to apply")
@@ -2107,6 +2119,15 @@ def cmd_finalize_create(args):
     _require_root("locachy-winmaint finalize-create")
     # The short mutation lock (waited for, not refused): process 1 starts this beside boot-guard.
     with winmaint_lock(nonblocking=False):
+        grew = False
+        if GROW_PENDING_FILE.is_file():
+            root = detect_root_layout()
+            run_cmd(["resize2fs", root["root_fs_dev"]])
+            GROW_PENDING_FILE.unlink(missing_ok=True)
+            print(f"locachy-winmaint: expanded root filesystem on {root['root_fs_dev']} after reclaim")
+            grew = True
+        if grew and not SHRINK_STATUS_RUN.is_file():
+            return 0
         status_file = SHRINK_STATUS_RUN if SHRINK_STATUS_RUN.is_file() else SHRINK_STATUS_VAR
         if not status_file.is_file():
             return 0
@@ -2169,13 +2190,21 @@ def cmd_reclaim(args):
         res = reclaim_tail_triplet(disk, state, is_image=False, grow_root=True, root_info=root)
         for gone in (STATE_FILE, VM_DIR, *LEGACY_VM_STATE, SHRINK_PLAN_FILE):
             _remove_path(gone)
+        if res.get("grow_pending"):
+            locachy_config.write_dropin(GROW_PENDING_FILE, "pending\n", mode=0o600)
+        else:
+            GROW_PENDING_FILE.unlink(missing_ok=True)
         remove_container_conf(SYSTEM_ROOT)
         if not args.force_no_efi and EFI_DIR.is_dir() and Path("/efi/EFI/locachy/locachy.efi").is_file():
             r_efi = run_cmd([str(efi_helper_path()), "--ensure-first", "--esp", "/efi"], check=False)
             if r_efi.returncode not in (0, EFI_RELEASED):
                 raise WinMaintError(f"reclaimed partitions {res['deleted']} online (grew_root={res['grew_root']}), "
                                     f"but locachy-efi --ensure-first failed: {locachy_sys.command_detail(r_efi)}")
-        print(f"locachy-winmaint: reclaimed partitions {res['deleted']} online (grew_root={res['grew_root']})")
+        if res.get("grow_pending"):
+            print(f"locachy-winmaint: reclaimed partitions {res['deleted']} online "
+                  "(root partition grown; LUKS2 root will expand automatically on next reboot)")
+        else:
+            print(f"locachy-winmaint: reclaimed partitions {res['deleted']} online (grew_root={res['grew_root']})")
         return 0
 
 

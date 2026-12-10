@@ -36,7 +36,7 @@ PREFIX = r'''
 #include <sys/sysmacros.h>
 #endif
 #include "exec.h"
-static char luks_root_dev[64], luks_swap_dev[64], resume_dev[16];
+static char luks_root_dev[64], luks_swap_dev[64], resume_dev[16], winmaint_luks_pass[256];
 static const char *cryptsetup_path;
 static int root_open, swap_open, resume_image, luks_only, luks_passphrase_entered;
 static int root_found, swap_found, root_token_ok, swap_token_ok, pass_ok, image;
@@ -124,7 +124,7 @@ static void reset(const char *json) {
     root_token_ok = pass_ok = 0;
     root_tokens = swap_tokens = root_passphrases = swap_passphrases = prompts = resume_writes = 0;
     root_open = swap_open = resume_image = luks_only = luks_passphrase_entered = 0;
-    luks_root_dev[0] = luks_swap_dev[0] = order[0] = '\0';
+    luks_root_dev[0] = luks_swap_dev[0] = order[0] = winmaint_luks_pass[0] = '\0';
     cryptsetup_path = NULL; metadata = json;
     boot_duress_enabled = duress_armed = duress_wipes = wipe_after_passphrases = high = 0;
     typed = "fixture passphrase";
@@ -156,7 +156,10 @@ int main(void) {
     puts("PASS successful root and swap token unlocks authorize resume without typing or metadata detection");
 
     reset(forged[1]); pass_ok = 1;
-    unlock_luks(); try_resume();
+    unlock_luks();
+    assert(!strcmp(winmaint_luks_pass, typed));
+    try_resume();
+    assert(winmaint_luks_pass[0] == '\0');
     assert(root_open && prompts == 1 && root_passphrases == 1 && luks_passphrase_entered);
     assert(!resume_image && resume_writes == 1);
     puts("PASS rejected root token falls back to the correct long passphrase before resume");

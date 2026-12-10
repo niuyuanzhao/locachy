@@ -897,6 +897,7 @@ static void ask_secret(const char *title, const char *label, const char *wrong, 
  * passphrase is the boot's unlock. */
 static const char *cryptsetup_path;
 static int root_open, swap_open, resume_image;
+static char winmaint_luks_pass[256];
 
 static int swap_holds_image(void)
 {
@@ -929,12 +930,17 @@ static void unlock_with_passphrase(const char *why)
         }
         if (!root_open && run_cryptsetup(cryptsetup_path, luks_root_dev, "locachy-crypt", pass) == 0) {
             root_open = 1;
+            if (access("/sbin/e2fsck", X_OK) == 0 && access("/sbin/resize2fs", X_OK) == 0 &&
+                access("/sbin/sfdisk", X_OK) == 0) {
+                snprintf(winmaint_luks_pass, sizeof winmaint_luks_pass, "%s", pass);
+            }
         }
         if (!(root_open && swap_open) && boot_duress_enabled && duress_matches(pass)) {
-            memset(pass, 0, sizeof pass);
+            explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
+            explicit_bzero(pass, sizeof pass);
             duress_wipe();
         }
-        memset(pass, 0, sizeof pass);
+        explicit_bzero(pass, sizeof pass);
         wrong = "Wrong passphrase; try again.";
         if (root_open && swap_open) {
             luks_passphrase_entered = 1;
@@ -1041,6 +1047,7 @@ static int check_resume_dev(const char *dev)
         snprintf(resume_dev, sizeof resume_dev, "%u:%u", major(st.st_rdev), minor(st.st_rdev));
         say("init: %s: %s", dev, image ? "resuming from the hibernation image there" : "no hibernation image");
         if (image) {
+            explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
             measure_phase("leave-initrd"); /* the system coming back is past the initramfs */
         }
         if (write_file("/sys/power/resume", resume_dev) < 0) {
@@ -1284,8 +1291,25 @@ static void winmaint_try_shrink(void)
             return;
         }
         snprintf(luks_sz, sizeof luks_sz, "%llu", plan.luks_target_sectors);
-        const char *cs_argv[] = { cryptsetup_path, "resize", "--size", luks_sz, "locachy-crypt", NULL };
-        if (winmaint_step("cryptsetup_resize", cs_argv, NULL, 0) < 0) return;
+        const char *cs_argv[10];
+        int cn = 0;
+        cs_argv[cn++] = cryptsetup_path;
+        cs_argv[cn++] = "resize";
+        cs_argv[cn++] = "--size";
+        cs_argv[cn++] = luks_sz;
+        if (winmaint_luks_pass[0]) {
+            cs_argv[cn++] = "--disable-external-tokens";
+            cs_argv[cn++] = "--key-file";
+            cs_argv[cn++] = "-";
+        } else {
+            cs_argv[cn++] = "--token-only";
+        }
+        cs_argv[cn++] = "locachy-crypt";
+        cs_argv[cn] = NULL;
+        int rc = winmaint_step("cryptsetup_resize", cs_argv,
+                               winmaint_luks_pass[0] ? winmaint_luks_pass : NULL, 0);
+        explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
+        if (rc < 0) return;
     }
 
     snprintf(pnum_str, sizeof pnum_str, "%d", part_num);
@@ -5226,8 +5250,9 @@ int main(void)
     unlock_luks();
     luks_only = luks_root_dev[0] != '\0';
     resume(); /* does not return when there is a hibernated system to go back to */
-    measure_phase("leave-initrd");
     winmaint_try_shrink();
+    explicit_bzero(winmaint_luks_pass, sizeof winmaint_luks_pass);
+    measure_phase("leave-initrd");
     if (coldplug_settled >= 0) { close(coldplug_settled); coldplug_settled = -1; }
     if (coldplug_pid > 0) {
         pid_t pid = coldplug_pid;
@@ -5339,7 +5364,8 @@ int main(void)
             pid_t tpid = spawn("/usr/local/bin/locachy-tpm", tpm, SPAWN_SESSION | SPAWN_LOG, "PYTHONUNBUFFERED", "1");
             say("init: a TPM binding waits: locachy-tpm enroll --pending (pid %d)", (int)tpid);
         }
-        int wm_fin = access("/run/winmaint-shrink.status", F_OK) == 0;
+        int wm_fin = access("/run/winmaint-shrink.status", F_OK) == 0 ||
+                     access("/var/lib/locachy/winmaint/grow-root.pending", F_OK) == 0;
         if (access("/usr/local/bin/locachy-winmaint", X_OK) == 0 &&
             (wm_fin || access("/var/lib/locachy/winmaint/state.json", F_OK) == 0)) {
             char *const wm[] = { "locachy-winmaint", wm_fin ? "finalize-create" : "boot-guard", NULL };

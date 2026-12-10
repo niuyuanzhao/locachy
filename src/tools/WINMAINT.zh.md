@@ -42,7 +42,7 @@
 2. 删除维护 Windows 的 UEFI 启动项及指向它的 `BootNext`（使用 `--force-no-efi` 时跳过）。
 3. 对照 `state.json` 严格核验磁盘 GUID 与三个尾部分区的 GUID、类型、名称，并确认它们位于磁盘最尾部。
 4. 使用 `sfdisk --delete` 删除这三个尾部分区。
-5. 若位于主系统盘且紧邻 `locachy-root`，则直接扩容根分区的 GPT 表项（`sfdisk -N`）、通知内核更新分区表（`partx -u`），再在线对运行时发现的 LUKS 映射名执行 `cryptsetup resize`（如启用 LUKS2；映射名不做假设，不一定是 `locachy-crypt`），以及在线 `resize2fs`。
+5. 若位于主系统盘且紧邻 `locachy-root`，则直接扩容根分区的 GPT 表项（`sfdisk -N`）、通知内核更新分区表（`partx -u`），再尝试在线对运行时发现的 LUKS 映射名执行 `cryptsetup resize --batch-mode`（如启用 LUKS2；映射名不做假设，不一定是 `locachy-crypt`）以及在线 `resize2fs`。当运行中的 LUKS2 无法非交互扩容时，外层 GPT 分区仍会立即扩回盘尾，并写入 `/var/lib/locachy/winmaint/grow-root.pending`，待下次启动 LUKS2 自动按新分区大小打开后，由 `finalize-create` 在线扩回 `ext4`。
 6. 清理 `state.json`、虚拟机私有 OVMF 变量文件、收缩计划，以及受管的 `/etc/locachy/containers/winmaint.conf`（仅当它是受管的 `vm_kind="winmaint"` 条目时）。若 LOCachy 安装在 `/efi` 上，则执行 `locachy-efi --ensure-first`，确保 `LOCachy` 仍位于 `BootOrder` 首位。
 
 回收在 UEFI 返回码上是失败即停止的：第 2 步的 `--remove-entry` 非零退出时，在删除任何分区之前就停止；第 6 步的 `--ensure-first` 若返回 0 与 3 以外的退出码（3 表示 `LOCachy` 已重新排到首位），回收即以退出码 1 结束，并说明分区已经回收。`--force-no-efi` 会跳过两个写入 UEFI NVRAM 的步骤（第 2 步，以及第 6 步的 `--ensure-first`）。

@@ -279,6 +279,22 @@ class WinmaintTests(unittest.TestCase):
         self.assertGreater(p_luks["part_target_sectors"], p_luks["luks_target_sectors"])
         self.assertGreaterEqual(p_luks["luks_target_sectors"], p_luks["fs_target_kib"] * 2)
 
+        # Already-shrunk ext4 (e.g. interrupted offline shrink or manual resize2fs) still succeeds.
+        p_eq = wm.compute_shrink_plan(
+            root_part_uuid=root_uuid, root_luks=True,
+            cur_part_sectors=200 * 1024 * 2048,
+            fs_total_bytes=p_luks["fs_target_kib"] * 1024, fs_used_bytes=40 * gib, fs_min_bytes=42 * gib,
+            win_c_gib=48,
+        )
+        self.assertEqual(p_eq, p_luks)
+        p_smaller = wm.compute_shrink_plan(
+            root_part_uuid=root_uuid, root_luks=True,
+            cur_part_sectors=200 * 1024 * 2048,
+            fs_total_bytes=120 * gib, fs_used_bytes=40 * gib, fs_min_bytes=42 * gib,
+            win_c_gib=48,
+        )
+        self.assertEqual(p_smaller, p_luks)
+
         # Refuse if < 8 GiB free would remain on LOCachy root.
         with self.assertRaisesRegex(RuntimeError, "Not enough free space"):
             wm.compute_shrink_plan(
@@ -296,7 +312,7 @@ class WinmaintTests(unittest.TestCase):
                 fs_total_bytes=199 * gib, fs_used_bytes=10 * gib, fs_min_bytes=10 * gib,
                 win_c_gib=32,
             )
-        print("PASS shrink-plan math and 8 GiB free-space / 40 GiB minimum guards")
+        print("PASS shrink-plan math (incl. already-shrunk ext4) and 8 GiB free-space / 40 GiB minimum guards")
 
     def test_05_seed_image_autounattend_xml_and_hardening(self):
         seed = TMP / "seed.img"
@@ -2520,6 +2536,61 @@ Bezeichner {wf_id}
                     read_state.assert_called_once_with()
                     self.assertFalse(wm.is_lock_held())
         print("PASS vm-attach, vm-detach and boot-guard read state under the mutation lock and release it on exit")
+
+    def test_36_luks2_reclaim_defers_root_grow_and_finalize_expands_without_boot_rebuild(self):
+        phys = self.make_phys_disk("r36-luks-reclaim.img", size_gib=64, root_gib=8)
+        gpt0 = wm.parse_gpt_disk(phys)
+        p3 = gpt0["partitions"][2]
+        gpt1, _triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
+        state = wm.state_from_gpt(gpt1, phys, on_root_disk=True, root_part_uuid=p3["part_guid"])
+        state_file = TMP / "r36-state.json"
+        grow_pending = TMP / "r36-grow.pending"
+        stale_status = TMP / "r36-shrink-last.status"
+        stale_status.write_text("status=error\nreason=old_failure\n")
+        wm.save_state(state, state_file)
+        root_info = {"root_fs_dev": "/dev/mapper/locachy-crypt", "disk": str(phys), "partn": 3,
+                     "part_uuid": p3["part_guid"], "is_luks": True, "luks_mapper_name": "locachy-crypt"}
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["sfdisk", "--no-reread"]:
+                return subprocess.run(cmd, input=kw.get("input_text"), capture_output=True, text=True, check=True)
+            if cmd[:2] == ["cryptsetup", "resize"]:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="Nothing to read on input.\n")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", TMP / "r36.lock"), \
+             mock.patch.object(wm, "STATE_FILE", state_file), \
+             mock.patch.object(wm, "GROW_PENDING_FILE", grow_pending), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", TMP / "r36-no-plan"), \
+             mock.patch.object(wm, "SHRINK_STATUS_RUN", TMP / "r36-no-run-status"), \
+             mock.patch.object(wm, "SHRINK_STATUS_VAR", stale_status), \
+             mock.patch.object(wm, "SYSTEM_ROOT", TMP / "r36-sysroot"), \
+             mock.patch.object(wm, "EFI_DIR", TMP / "r36-no-efi"), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "refuse_mounted"), \
+             mock.patch.object(wm, "_settle_partitions"), \
+             mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
+             mock.patch.object(wm, "run_cmd", side_effect=fake_run):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(wm.main(["reclaim", "--force-no-efi"]), 0)
+            self.assertIn("expand automatically on next reboot", out.getvalue())
+            self.assertFalse(state_file.exists())
+            self.assertTrue(grow_pending.is_file())
+            self.assertFalse(any(c[:1] == ["resize2fs"] for c in calls))
+
+            # Next boot: finalize-create expands ext4 online without re-running stale shrink-last.status or locachy-boot.
+            calls.clear()
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                self.assertEqual(wm.main(["finalize-create"]), 0)
+            self.assertEqual(calls, [["resize2fs", "/dev/mapper/locachy-crypt"]])
+            self.assertFalse(grow_pending.exists())
+            self.assertIn("expanded root filesystem", out2.getvalue())
+        print("PASS LUKS2 reclaim defers root expansion cleanly and finalize-create expands online on next boot")
 
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)

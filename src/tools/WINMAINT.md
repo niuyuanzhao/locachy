@@ -126,9 +126,12 @@ Reclaiming is completely online and requires no reboot:
    `state.json`, and confirms the triplet sits at the disk tail.
 4. Deletes the three tail partitions with `sfdisk --delete`.
 5. If on the root disk immediately after `locachy-root`, grows the root GPT
-   partition (`sfdisk -N`), notifies the kernel (`partx -u`), runs online
-   `cryptsetup resize` on the dynamically discovered LUKS mapper name (when
-   LUKS2), and runs online `resize2fs`.
+   partition (`sfdisk -N`), notifies the kernel (`partx -u`), attempts online
+   `cryptsetup resize --batch-mode` on the dynamically discovered LUKS mapper
+   name (when LUKS2), and runs online `resize2fs`. When an active LUKS2 volume
+   cannot be resized non-interactively, the GPT partition is still grown online
+   and `/var/lib/locachy/winmaint/grow-root.pending` tells `finalize-create` to
+   expand `ext4` online on the next reboot once LUKS2 reopens at the new size.
 6. Removes `state.json`, virtual OVMF variable state, the shrink plan, and the
    managed `/etc/locachy/containers/winmaint.conf` (only when it is the managed
    `vm_kind="winmaint"` entry). If LOCachy is installed on `/efi`, it then runs
