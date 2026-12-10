@@ -256,7 +256,11 @@ build_patched() { # NAME BASE INSTALL-AS-DEPS [PIKAUR-ARGS...]
     echo "== locachy-build: $pname: the AUR's $base with $pname.sed:"
     diff -u "$dir/PKGBUILD.aur" "$dir/PKGBUILD" || true
     chown -R "$user:$user" "$dir"
-    "$tool" -P --noedit --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" \
+    # -w: build only, as pikaur -Sw does for the unpatched ones. Without it
+    # pikaur checks the result against the installed packages and, under
+    # --noconfirm, refuses one that replaces an installed package (conflicts=);
+    # whether to replace is pacman -U --ask 4's, when the result is installed.
+    "$tool" -P -w --noedit --noconfirm --user-id "$uid" --group-id "$gid" --home-dir "$home" \
         "${keyring[@]}" "$@" "$dir/PKGBUILD"
     if [ "$install_deps" = 1 ]; then
         for f in "$home"/.cache/pikaur/pkg/*.pkg.tar.zst; do

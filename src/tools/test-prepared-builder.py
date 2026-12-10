@@ -845,7 +845,7 @@ class PreparedBuilder(m.LocalBuild):
         calls = self.log.read_text()
         self.assertIn('git clone -q --depth=1 https://aur.archlinux.org/pikaur.git', calls)
         self.assertIn('pacman -U --noscriptlet --noconfirm --asdeps', calls)
-        self.assertIn('pikaur -P --noedit --noconfirm', calls)
+        self.assertIn('pikaur -P -w --noedit --noconfirm', calls)
         self.assertTrue((self.handover / 'patched-pkg-1-1-x86_64.pkg.tar.zst').is_file())
         self.assertFalse((self.handover / 'pikaur-1.34-1-any.pkg.tar.zst').exists())
 

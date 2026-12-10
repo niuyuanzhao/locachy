@@ -891,6 +891,9 @@ class CdiRefresh(unittest.TestCase):
             self.assertEqual(keep_on, set(packages))
             keep_off = pkg.compute_closure(["base"], packages, provides)[2]
             self.assertEqual(keep_off, {"base"})
+            # Turning fingerprint unlock off drops the stock libfprint as well.
+            stock = {"base": [], "fprintd": ["libfprint"], "libfprint": []}
+            self.assertEqual(pkg.compute_closure(["base"], stock, {n: [n] for n in stock})[2], {"base"})
             # needed_dkms_headers picks active kernel headers for *-dkms installs only when available & missing.
             with mock.patch.object(pkg.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=0)):
                 self.assertEqual(pkg.needed_dkms_headers([], ["focaltech-spi-dkms"], {"base"}),
