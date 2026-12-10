@@ -1336,8 +1336,13 @@ static void exclusive_seat_test(void)
     blank_active_at = 0;
     assert(idle_blank_at() < 0);
 
-    /* Super+Esc (K_HOME) is handled by PID 1 and freezes the non-labwc seat. */
+    /* Super+Esc (K_HOME) is ignored while an exclusive gaming seat is in front;
+     * exit happens cleanly inside Steam or via explicit switching/locking. */
     keyboard_action(K_HOME);
+    assert(display_front == &tasks[0] && game->screens == 3 && !game->frozen && !home.screens);
+
+    /* Explicit go_home still freezes the non-labwc seat and returns home. */
+    go_home(0);
     assert(display_front == NULL && !game->screens && game->frozen && home.screens == 3);
 
     /* Switching back thaws and restores exclusive display_front without stay_on_display. */
@@ -1372,7 +1377,7 @@ static void exclusive_seat_test(void)
     reclaim(game);
     restore_result = 0;
     assert(strstr(said, "ending locachy-seat to take the screens back") != NULL);
-    puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, freezes on Super+Esc/lock, and force-kills on stuck DRM");
+    puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, blocks Super+Esc, freezes on lock, and force-kills on stuck DRM");
 }
 
 int main(int argc, char **argv)

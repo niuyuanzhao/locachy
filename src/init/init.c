@@ -3612,9 +3612,10 @@ static void person_asked(int how)
 static void keyboard_action(int key)
 {
     int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
+    int exclusive_seat = display_front != NULL && display_front->f[0].seat && !shared;
     if (restart_asked) restart_key(key);
     else if (!held) {
-        if (key == K_HOME && !locked && !shared) go_home(focus_place);
+        if (key == K_HOME && !locked && !shared && !exclusive_seat) go_home(focus_place);
         else if (key == K_ACT_SEARCH && !locked && display_front == NULL) {
             struct frame *cur = focused();
             if (nplaces > 0 && (!cur || strcmp(cur->name, "search") != 0)) {

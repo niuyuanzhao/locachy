@@ -10,7 +10,7 @@ The optional `gaming` module runs Steam Big Picture in its own full-screen `game
 
 - `gamescope-session-locachy`: the adapted `/usr/lib/steamos/gamescope-session` and `/usr/lib/steamos/steam-launcher` scripts.
 - `gamescope`, `steam`, and `mangohud`.
-- The 32-bit Vulkan user-space driver for each GPU bound to a kernel driver on the machine, selected automatically from `link/gpu-drivers.json` (`vulkan32`) by `locachy-pkg`.
+- The 64-bit and 32-bit Vulkan user-space drivers for each GPU bound to a kernel driver on the machine, selected automatically from `link/gpu-drivers.json` (`vulkan` and `vulkan32`) by `locachy-pkg`.
 
 Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming="/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"` in `/etc/locachy/rc.conf`.
 
@@ -24,7 +24,7 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 
 1. Open **Settings → Software & Updates → Optional Components** and install `gaming`.
 2. Return to **Home**; `gaming` appears in the **Programs** list once the module is installed.
-3. Select `gaming` to start the full-screen `gamescope` session. Process 1 manages its cgroup and seat transitions like any other frame: pressing the home key (`Super+Esc` or the configured `key_home`) switches back to Home. Exiting Steam ends the `gamescope` session cleanly and returns to Home.
+3. Select `gaming` to start the full-screen `gamescope` session. Process 1 manages its cgroup and seat transitions like any other frame. To avoid accidental exits or freezing a live Vulkan compositor during gameplay, the home key (`Super+Esc` / `key_home`) is disabled while the gaming session is in front; exit cleanly from Steam Big Picture (**Power → Exit / Switch to Desktop**) to end `gamescope` and return to Home. `Super+L` (lock) and `Ctrl+Alt+Del` remain available.
 
 ## Session isolation and device access
 
@@ -32,7 +32,8 @@ Once `gamescope-session-locachy` is installed, `make.sh` offers `program_gaming=
 
 - Enters `locachy-net` (`ip netns exec locachy-net`) and creates a private mount namespace (`unshare --mount --propagation slave`) with a `0700` tmpfs on `/run/user/<uid>`.
 - Transfers ownership of `SEATD_SOCK` (validated under `/run/locachy/seat-*.sock`, non-symlink) to the user (`0600`) before dropping privileges, and raises the hard and soft open-file limits to `524288`.
-- Grants only the existing groups from `video`, `render`, and `input` via `setpriv --reset-env`, sets `XDG_CURRENT_DESKTOP=gamescope` and `XDG_SESSION_TYPE=wayland`, and starts a private `dbus-daemon --session` at `$XDG_RUNTIME_DIR/bus` rather than connecting to root's bus.
+- Grants only the existing groups from `video`, `render`, and `input` via `setpriv --reset-env`, sets `XDG_CURRENT_DESKTOP=gamescope` and `XDG_SESSION_TYPE=wayland`, grants `CAP_SYS_NICE` strictly to `gamescope` (dropped again before starting `dbus-daemon`, `mangoapp`, and `steam-launcher`), redirects session logs to `/run/locachy/gaming.log`, and starts a private `dbus-daemon --session` at `$XDG_RUNTIME_DIR/bus` rather than connecting to root's bus.
+- Passes `--force-composition-rotation` to `gamescope` so rotated internal panels compose cleanly on DRM drivers whose planes advertise 90°/270° rotation but reject rotated modifiers (unrotated displays keep direct scanout unaffected).
 - Supervises `/usr/lib/steamos/gamescope-session` in its own process group, waits up to 30 s for `$XDG_RUNTIME_DIR/gamescope-environment` (verified as a regular file owned by the user), loads its `KEY=VALUE` entries line-by-line without shell evaluation, optionally starts `mangoapp` when installed, and runs `/usr/lib/steamos/steam-launcher`. When either `steam-launcher` or `gamescope-session` exits, the wrapper stops `mangoapp`, sends `SIGTERM` to the `gamescope-session` process group (10 s wait, then `SIGKILL`), stops `dbus-daemon`, and exits.
 - Generic udev rules (`link/93-locachy-gamepads.rules`, installed to `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`) grant `GROUP="input"`, `MODE="0660"` on `uinput` and joystick `hidraw`/`event*` nodes so gamepads and Steam Input work without `logind` `uaccess` tags and without vendor or product ID tables.
 
@@ -55,4 +56,4 @@ Not yet verified on real hardware or in a VM:
 - PipeWire/PulseAudio sound playback through the bound restricted sockets.
 - Physical gamepad and Steam Input detection via `93-locachy-gamepads.rules`.
 
-Automated unit and contract checks (`tools/test-gaming-session.py`, `tools/test-gamescope-session-locachy.sh`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover process 1 seat handoff/freezing, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation and installed-package update smoke validation, `vulkan32` and `repo_multilib` package resolution, and safe `gamescope-environment` parsing.
+Automated unit and contract checks (`tools/test-gaming-session.py`, `tools/test-gamescope-session-locachy.sh`, `tools/test-init-screen.c`, `tools/test-seat-master.c`, and `tools/test-pkg-sync.py`) cover process 1 seat handoff/freezing and exclusive-seat `Super+Esc` blocking, per-instance seat socket isolation, `gamescope-session-locachy` recipe adaptation (including `--force-composition-rotation`) and installed-package update smoke validation, `vulkan`/`vulkan32` and `repo_multilib` package resolution, `CAP_SYS_NICE` scoping, and safe `gamescope-environment` parsing.

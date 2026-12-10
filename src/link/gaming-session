@@ -43,8 +43,14 @@ run_as_user() {
     local uid=$1
     local bus_sock="$XDG_RUNTIME_DIR/bus"
     local env_file="$XDG_RUNTIME_DIR/gamescope-environment"
+    local log_file="/run/locachy/gaming.log"
+    local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
     local dbus_pid= gs_pid= mango_pid= steam_pid= cleanup_done=0
     local i rc gs_rc steam_status env_ready=0
+
+    if [ ! -L "$log_file" ] && [ -f "$log_file" ] && [ -w "$log_file" ]; then
+        exec >>"$log_file" 2>&1
+    fi
 
     stop_steam() {
         local j
@@ -110,7 +116,7 @@ run_as_user() {
     trap 'exit 130' INT
 
     rm -f "$bus_sock" "$env_file"
-    dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
+    "${drop[@]}" dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
     dbus_pid=$!
     for ((i = 0; i < 200; i++)); do
         if [ -S "$bus_sock" ]; then
@@ -165,12 +171,12 @@ run_as_user() {
     }
 
     if command -v mangoapp >/dev/null 2>&1; then
-        mangoapp &
+        "${drop[@]}" mangoapp &
         mango_pid=$!
     fi
 
     steam_status=0
-    /usr/lib/steamos/steam-launcher &
+    "${drop[@]}" /usr/lib/steamos/steam-launcher &
     steam_pid=$!
     wait -n "$steam_pid" "$gs_pid" || steam_status=$?
     if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
@@ -243,8 +249,19 @@ run_in_ns() {
     [ -z "$xkb_variant" ] || env_args+=("XKB_DEFAULT_VARIANT=$xkb_variant")
     [ -z "$xkb_options" ] || env_args+=("XKB_DEFAULT_OPTIONS=$xkb_options")
 
+    if [ -d /run/locachy ] && [ ! -L /run/locachy/gaming.log ]; then
+        install -o "$uid" -g "$gid" -m 0644 /dev/null /run/locachy/gaming.log ||
+            warn "cannot create /run/locachy/gaming.log"
+    fi
+
     cd "$home" || die "cannot change directory to $home"
-    exec setpriv --reuid="$uid" --regid="$gid" "$group_opt" --reset-env -- \
+    local cap_args=()
+    if setpriv --inh-caps=+sys_nice --ambient-caps=+sys_nice -- true 2>/dev/null; then
+        cap_args=(--inh-caps=+sys_nice --ambient-caps=+sys_nice)
+    else
+        warn "cannot grant CAP_SYS_NICE to gamescope; continuing without elevated priority"
+    fi
+    exec setpriv --reuid="$uid" --regid="$gid" "$group_opt" "${cap_args[@]}" --reset-env -- \
         env "${env_args[@]}" "$self" --as-user "$uid"
 }
 

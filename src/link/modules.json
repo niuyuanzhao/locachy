@@ -286,7 +286,7 @@
       "steam",
       "mangohud"
     ],
-    "gpu": "vulkan32",
+    "gpu": ["vulkan", "vulkan32"],
     "multilib": true,
     "rc": {
       "program_gaming": "/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"

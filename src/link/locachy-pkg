@@ -376,8 +376,10 @@ def module_gpu_packages(leaves):
     packages for the kernel driver bound to each GPU."""
     found = []
     for entry in module_definitions().values():
-        if entry.get("gpu") and (entry.get("packages") or [None])[0] in leaves:
-            found += [p for p in _gpu_packages(entry["gpu"]) if p not in found]
+        gpu = entry.get("gpu")
+        if gpu and (entry.get("packages") or [None])[0] in leaves:
+            for kind in ([gpu] if isinstance(gpu, str) else gpu):
+                found += [p for p in _gpu_packages(kind) if p not in found]
     return found
 
 

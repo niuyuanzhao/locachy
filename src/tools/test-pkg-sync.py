@@ -562,6 +562,12 @@ class Sync(unittest.TestCase):
         (drm / "card0/device").mkdir(parents=True)
         (drm / "card0/device/driver").symlink_to("/sys/bus/pci/drivers/i915")
         self.assertEqual(pkg._gpu_packages("vulkan32", str(drm), str(empty_pci)), ["lib32-vulkan-intel"])
+        real_gpu_drivers = pkg.gpu_drivers
+        with mock.patch.object(pkg, "module_definitions",
+                               lambda: {"gaming": {"packages": ["gamescope-session-locachy"], "gpu": ["vulkan", "vulkan32"]}}), \
+                mock.patch.object(pkg, "gpu_drivers", lambda d="", p="": real_gpu_drivers(str(drm), str(empty_pci))):
+            self.assertEqual(pkg.module_gpu_packages(["gamescope-session-locachy"]),
+                             ["vulkan-intel", "lib32-vulkan-intel"])
 
     def test_providers_needed_exit_4_propagates_through_tracked_sync_and_apply(self):
         """Exit 4 (PROVIDERS_NEEDED) from TransactionError or locachy-build
@@ -1712,7 +1718,7 @@ fi
         self.assertIn("mktemp -p \"$XDG_RUNTIME_DIR\" .gamescope-environment.XXXXXX", gs_out)
         self.assertIn("mv -f -- \"$env_tmp\" \"$XDG_RUNTIME_DIR/gamescope-environment\"", gs_out)
         self.assertIn("export ENABLE_GAMESCOPE_WSI=1", gs_out)
-        self.assertIn("exec gamescope", gs_out)
+        self.assertIn("exec gamescope --force-composition-rotation", gs_out)
 
         holo_out = (pkgdir / "usr/bin/holo-update").read_text(encoding="utf-8")
         self.assertNotIn("handheld-first-boot", holo_out)

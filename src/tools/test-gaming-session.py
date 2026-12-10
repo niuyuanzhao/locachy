@@ -31,7 +31,7 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertIn("gaming", modules)
         entry = modules["gaming"]
         self.assertEqual(entry["packages"][0], "gamescope-session-locachy")
-        self.assertEqual(entry["gpu"], "vulkan32")
+        self.assertEqual(entry["gpu"], ["vulkan", "vulkan32"])
         cmd = entry["rc"]["program_gaming"]
         self.assertTrue(cmd.startswith("/usr/local/bin/locachy-seat "), cmd)
         self.assertTrue(cmd.endswith("/usr/local/lib/locachy/gaming-session"), cmd)
@@ -62,6 +62,9 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertIn("/usr/local/bin/locachy-net", text)
         self.assertNotIn("ip netns exec", text)
         self.assertIn("SEATD_SOCK", text)
+        self.assertIn("--ambient-caps=+sys_nice", text)
+        self.assertIn("--ambient-caps=-sys_nice", text)
+        self.assertIn("/run/locachy/gaming.log", text)
         lower = text.lower()
         for forbidden in ("systemd", "kwriteconfig", "pkexec"):
             with self.subTest(forbidden=forbidden):

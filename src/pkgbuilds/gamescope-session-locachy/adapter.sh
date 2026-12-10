@@ -14,8 +14,10 @@
 #   STEAM_ALLOW_DRIVE_UNMOUNT, STEAM_ALLOW_DRIVE_ADOPT, and STEAM_ENABLE_DYNAMIC_BACKLIGHT (handheld/polkit controls).
 # - gamescope-session: drop STEAM_LAUNCH_WRAPPER_SCOPE=1 (requires systemd-run).
 # - gamescope-session: drop automatic game deletion on low disk space (destructive unprompted deletion).
-# - gamescope-session: replace systemd-notify --ready with an atomic write to $XDG_RUNTIME_DIR/gamescope-environment
-#   and raise the startup socket read timeout from 3s to 15s for cold Vulkan/DRM startup.
+# - gamescope-session: replace systemd-notify --ready with an atomic write to $XDG_RUNTIME_DIR/gamescope-environment,
+#   raise the startup socket read timeout from 3s to 15s for cold Vulkan/DRM startup, and pass
+#   --force-composition-rotation so rotated internal panels never fail atomic scanout on DRM drivers whose
+#   planes advertise rotation but reject rotated modifiers (unrotated displays stay direct scanout).
 # - holo-update: drop /etc/handheld-first-boot and systemctl restart; keep exit 7 (nothing to update).
 # - steamos-session-select: drop pkexec/systemctl/qdbus and /dev/input/.hidden; 'plasma' runs only steam -shutdown
 #   and other modes report unavailability in LOCachy and exit 1.
@@ -174,13 +176,20 @@ _locachy_adapt_gamescope_session() {
             read_hits++
             next
         }
+        $0 ~ /^exec gamescope([[:space:]]|$)/ {
+            exec_hits++
+            sub(/^exec gamescope/, "exec gamescope --force-composition-rotation")
+            print
+            next
+        }
         { print }
         END {
             if (d_bl != 1 || d_fan != 1 || d_led != 1 || d_unmount != 1 || d_adopt != 1 ||
                 d_scope != 1 || d_kde != 1 || d_kwrite != 1 ||
                 dmi_hits != 1 || dmi_done != 1 || skip_dmi != 0 ||
                 disk_hits != 1 || disk_done != 1 || disk_rm != 1 || skip_disk != 0 ||
-                read_hits != 1 || read_done != 1 || saw_t3 != 1 || saw_env != 1 || saw_notify != 1 || in_read != 0) {
+                read_hits != 1 || read_done != 1 || saw_t3 != 1 || saw_env != 1 || saw_notify != 1 || in_read != 0 ||
+                exec_hits != 1) {
                 exit 1
             }
         }
@@ -190,7 +199,7 @@ _locachy_adapt_gamescope_session() {
         return 1
     }
     if grep -qE 'systemd-notify|kwriteconfig6|QT_QPA_PLATFORM_THEME=kde|STEAM_LAUNCH_WRAPPER_SCOPE|STEAM_ENABLE_FAN_CONTROL|STEAM_ENABLE_STATUS_LED_BRIGHTNESS|STEAM_ALLOW_DRIVE_UNMOUNT|STEAM_ALLOW_DRIVE_ADOPT|STEAM_ENABLE_DYNAMIC_BACKLIGHT|board_name|free_disk_space_megs' "$file.locachy" ||
-       ! grep -qF 'exec gamescope' "$file.locachy" ||
+       ! grep -qF 'exec gamescope --force-composition-rotation' "$file.locachy" ||
        ! bash -n "$file.locachy"; then
         rm -f -- "$file.locachy"
         _locachy_recipe_error 'adapted gamescope-session failed post-cut verification'

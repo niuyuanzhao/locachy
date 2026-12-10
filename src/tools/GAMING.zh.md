@@ -10,7 +10,7 @@
 
 - `gamescope-session-locachy`：适配后的 `/usr/lib/steamos/gamescope-session` 与 `/usr/lib/steamos/steam-launcher` 脚本。
 - `gamescope`、`steam` 与 `mangohud`。
-- 本机每块已绑定内核驱动的 GPU 对应的 32 位 Vulkan 用户态驱动，由 `locachy-pkg` 根据 `link/gpu-drivers.json` 的 `vulkan32` 一节自动选择并保持安装。
+- 本机每块已绑定内核驱动的 GPU 对应的 64 位与 32 位 Vulkan 用户态驱动，由 `locachy-pkg` 根据 `link/gpu-drivers.json` 的 `vulkan` 与 `vulkan32` 自动选择并保持安装。
 
 安装 `gamescope-session-locachy` 后，`make.sh` 会在 `/etc/locachy/rc.conf` 中提供 `program_gaming="/usr/local/bin/locachy-seat /usr/local/lib/locachy/gaming-session"`。
 
@@ -24,7 +24,7 @@
 
 1. 打开**设置 → 软件与更新 → 可选组件**，安装 `gaming`。
 2. 回到**主页**，安装完成后**程序**列表里会出现 `gaming`。
-3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换：按主页键（`Super+Esc` 或配置的 `key_home`）切回主页；退出 Steam 后会干净结束 `gamescope` 会话并返回主页。
+3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换。为避免游戏途中误触退出或把正在运行的 Vulkan 合成器冻结，游戏会话在前台时禁用主页键（`Super+Esc` / `key_home`）；请在 Steam Big Picture 内选择**电源 → 退出 / 切换到桌面**以干净结束 `gamescope` 并返回主页。`Super+L`（锁屏）与 `Ctrl+Alt+Del` 仍然可用。
 
 ## 会话隔离与设备权限
 
@@ -32,7 +32,8 @@
 
 - 进入 `locachy-net`（`ip netns exec locachy-net`）并建立独立挂载命名空间（`unshare --mount --propagation slave`），在 `/run/user/<uid>` 上挂载仅该用户可访问的 `0700` tmpfs。
 - 降权前核验 `SEATD_SOCK` 位于 `/run/locachy/seat-*.sock` 且非符号链接，再将其属主改为该用户（`0600`），并把打开文件数的硬/软上限提高到 `524288`。
-- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 组，设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，并以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`，不连接 root 的总线。
+- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 组，设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（在拉起 `dbus-daemon`、`mangoapp` 和 `steam-launcher` 前撤回），将会话日志写入 `/run/locachy/gaming.log`，并以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`，不连接 root 的总线。
+- 向 `gamescope` 传入 `--force-composition-rotation`，使带物理旋转属性的内置屏幕（如竖屏横用）在 DRM 驱动不支持该修饰符硬件旋转扫描时仍能正常合成输出；未旋转的普通显示器不受影响，仍走直接扫描输出。
 - 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`，最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。无论 `steam-launcher` 或 `gamescope-session` 哪一方先退出，包装脚本都会停止 `mangoapp`，向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`），停止私有 `dbus-daemon` 后退出。
 - 通用 udev 规则（`link/93-locachy-gamepads.rules`，安装到 `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`）为 `uinput` 与摇杆类的 `hidraw`/`event*` 设备节点授予 `GROUP="input"`、`MODE="0660"`，使手柄和 Steam Input 无需 `logind` 的 `uaccess` 标签，也不含任何厂商或设备 ID 表。
 
@@ -55,4 +56,4 @@
 - 通过受限音频 socket 进行 PipeWire/PulseAudio 声音输出。
 - 通过 `93-locachy-gamepads.rules` 识别实体手柄与 Steam Input。
 
-目前的自动化测试（`tools/test-gaming-session.py`、`tools/test-gamescope-session-locachy.sh`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 1 号进程独立 seat 交接与冻结、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪与安装后更新烟测、`vulkan32` 与 `repo_multilib` 依赖解析以及 `gamescope-environment` 的安全解析。
+目前的自动化测试（`tools/test-gaming-session.py`、`tools/test-gamescope-session-locachy.sh`、`tools/test-init-screen.c`、`tools/test-seat-master.c`、`tools/test-pkg-sync.py`）覆盖了 1 号进程独立 seat 交接/冻结与屏蔽 `Super+Esc`、按进程隔离的 seat socket、`gamescope-session-locachy` 配方裁剪（含 `--force-composition-rotation`）与安装后更新烟测、`vulkan`/`vulkan32` 与 `repo_multilib` 依赖解析、`CAP_SYS_NICE` 作用域限制以及 `gamescope-environment` 的安全解析。
