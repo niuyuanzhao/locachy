@@ -82,6 +82,7 @@ locachy-gpu-unlock remove
 | `gpu_power_params_MODE="k=v ..."` | 每个模式的模块参数（必填）。每一项都是 `name=value`：名称须为 C 标识符，值只能含字母、数字和 `_ . , : + -`；同一名称出现两次会被拒绝。 |
 | `gpu_power_label_MODE="..."` | 可选的英文模式说明，须为可打印 ASCII，最多 80 个字符。「设置」把它原样显示在模式名旁边（与 `description=` 一样属于机型数据，不翻译）。 |
 | `gpu_power_auto="performance=A balanced=B power=C ac=B battery=C"` | `auto` 对应的模式：先按当前 `power_profile`（`performance`、`balanced`、`power`）查找，没有对应项时按插电或电池选择。`ac=` 与 `battery=` 必填；每个目标都必须在 `gpu_power_modes` 中。 |
+| `module_packages_MODULE="PKG ..."` | 绑定到 `link/modules.json` 中某个可选模块（例如 `module_packages_fprintd`）的机型硬件驱动包。仅在该模块已声明时由 `locachy-pkg` 自动安装并保留（遇到 `*-dkms` 包时同步补齐当前活动内核头文件），移除该模块时一并清理。 |
 
 `gpu_power_mode`（默认模式）和 `nvidia_powerd` 是普通的分层键，机型配置同样可以设置。违反上述任一规则的机型配置都会被拒绝，并给出明确的错误：`status` 在 `error` 字段中报告，`apply` 在做任何改动之前就会失败。
 

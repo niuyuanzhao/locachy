@@ -15334,6 +15334,10 @@ msgid "Machine profile: %s."
 msgstr ""
 
 #: progs/settings.c
+msgid " Syncing machine packages..."
+msgstr ""
+
+#: progs/settings.c
 #, c-format
 msgid " Not in effect: %s."
 msgstr ""

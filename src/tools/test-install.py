@@ -363,7 +363,8 @@ with backend.installation_lock(private=True) as inherited:
         t3 = make_target("rot-gpd-override")
         i.apply_customizations(type("A", (), dict(base, machine="gpd-pocket-3", screen_rotation="DSI-1=180"))(), t3)
         rc3 = i.config_helper().read_conf_file(t3 / "etc/locachy/rc.conf")
-        self.assertEqual(rc3.get("boot_cmdline"), "video=DSI-1:panel_orientation=upside_down")
+        self.assertEqual(rc3.get("boot_cmdline"),
+                         "video=DSI-1:panel_orientation=upside_down i915.force_probe=!9a49 xe.force_probe=9a49")
 
         # 4. Machine profile with unrelated boot_cmdline options -> preserves them and appends panel_orientation.
         t4 = make_target("rot-omen-merge")

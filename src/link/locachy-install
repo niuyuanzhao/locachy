@@ -1536,16 +1536,15 @@ def selected_package_roots(args):
             raise ValueError("Unknown app: " + name)
         values = APPS.conf_values(known[name][0].read_text(encoding="utf-8"))
         names.update(APPS.packages(values).split())
-    # Machine profiles currently select devices and policy, not packages.
-    # Should a profile grow an explicit package list it is preflighted too.
+    # Machine profiles may declare explicit packages= or per-module hardware
+    # packages (module_packages_<module>); preflight them with the rest.
     if args.machine and args.machine != "generic":
         profile = SOURCE / "machines" / (args.machine + ".conf")
         if not profile.is_file():
             raise ValueError("Unknown machine profile: " + args.machine)
-        text = profile.read_text(encoding="utf-8")
-        machine_packages = next((line.split("=", 1)[1].strip().strip('"') for line in text.splitlines()
-                                 if line.startswith("packages=")), "")
-        names.update(machine_packages.split())
+        profile_rc = config_helper().read_conf_file(profile)
+        names.update(str(profile_rc.get("packages", "")).split())
+        names.update(UPSTREAM.machine_module_packages(ALL_MODULES, names, profile_rc))
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@._+\-]*", name) for name in names):
         raise ValueError("The selected package definitions contain an invalid package name")
     return sorted(names)

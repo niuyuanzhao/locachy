@@ -373,12 +373,16 @@ class ConfigTransactions(unittest.TestCase):
                     self.assertIn(key, parsed, f"unparsed line in {path.name}: {line}")
         gpd = config.read_conf_file(mdir / "gpd-pocket-3.conf")
         self.assertEqual(gpd["brand"], "GPD")
-        self.assertEqual(gpd["boot_cmdline"], "video=DSI-1:panel_orientation=right_side_up")
+        self.assertEqual(gpd["boot_cmdline"],
+                         "video=DSI-1:panel_orientation=right_side_up i915.force_probe=!9a49 xe.force_probe=9a49")
+        self.assertEqual(gpd["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
         # Layering: rc.conf inherits profile boot_cmdline when unset, overrides when set.
         rc_inherit = self.root / "gpd-rc.conf"
         rc_inherit.write_text('machine="gpd-pocket-3"\n', encoding="utf-8")
         layered = config.read_rc(rc_inherit, machine_dir=mdir)
-        self.assertEqual(layered["boot_cmdline"], "video=DSI-1:panel_orientation=right_side_up")
+        self.assertEqual(layered["boot_cmdline"],
+                         "video=DSI-1:panel_orientation=right_side_up i915.force_probe=!9a49 xe.force_probe=9a49")
+        self.assertEqual(layered["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
         self.assertNotIn("brand", layered)
         self.assertNotIn("description", layered)
         rc_override = self.root / "gpd-override.conf"

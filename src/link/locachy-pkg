@@ -121,6 +121,7 @@ def compute_closure(leaves, packages, provides_map):
     if "libva" in packages:
         leaf_set |= {d for d in gpu_vaapi_drivers() if d in packages}
     leaf_set |= {d for d in module_gpu_packages(leaves) if d in packages}
+    leaf_set |= {d for d in machine_module_packages(leaves) if d in packages}
     visited = set()
     stack = [pkg for pkg in leaf_set if pkg in packages]
 
@@ -129,7 +130,15 @@ def compute_closure(leaves, packages, provides_map):
         if curr in visited or curr not in packages:
             continue
         visited.add(curr)
-        for dep in packages.get(curr, []):
+        deps = list(packages.get(curr, []))
+        if curr == "dkms":
+            try:
+                header = selected_kernel() + "-headers"
+                if header in packages:
+                    deps.append(header)
+            except (OSError, ValueError):
+                pass
+        for dep in deps:
             if dep in packages:
                 real_dep = dep
             else:
@@ -383,6 +392,36 @@ def module_gpu_packages(leaves):
     return found
 
 
+def machine_module_packages(leaves):
+    """Per-module hardware packages declared by the active machine profile
+    (rc.conf layered over machines/<profile>.conf: module_packages_<module>)."""
+    import locachy_upstream
+    return locachy_upstream.machine_module_packages(module_definitions(), leaves, read_conf(RC_CONF))
+
+
+def needed_machine_packages(installed):
+    """Active machine profile's per-module packages that are not installed."""
+    if not os.path.isfile(MANIFEST):
+        return []
+    return [p for p in machine_module_packages(load_manifest(MANIFEST)) if p not in installed]
+
+
+def needed_dkms_headers(repo_pkgs, aur_pkgs, installed=None):
+    """Active boot kernel's headers package when a DKMS package is being installed."""
+    installed = installed or ()
+    if "dkms" not in repo_pkgs and not any(p.endswith("-dkms") for p in (*repo_pkgs, *aur_pkgs)):
+        return []
+    try:
+        header = selected_kernel() + "-headers"
+    except (OSError, ValueError):
+        return []
+    if header in installed or header in repo_pkgs:
+        return []
+    return [header] if subprocess.run(
+        ["pacman", "-Sp", *sync_options(), header],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 else []
+
+
 def package_depends(repo_pkgs, aur_pkgs):
     depends = []
     for p in repo_pkgs:
@@ -473,7 +512,8 @@ def install_missing(missing, tracked, installed=()):
         else:
             aur_pkgs.append(p)
     drivers = list(dict.fromkeys([*needed_vulkan_drivers(repo_pkgs, aur_pkgs),
-                                  *needed_gpu_packages(repo_pkgs, aur_pkgs, installed)]))
+                                  *needed_gpu_packages(repo_pkgs, aur_pkgs, installed),
+                                  *needed_dkms_headers(repo_pkgs, aur_pkgs, installed)]))
     if drivers and not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *drivers]):
         return False
     # Complete the repository ABI before compiling local/AUR packages.
@@ -506,10 +546,12 @@ def cmd_sync(first_install=False, install=True):
     """install=False is a removal's (cmd_remove): nothing is installed or built."""
     global _LAST_RUN_RC
     leaves = load_manifest()
+    machine_pkgs = machine_module_packages(leaves)
+    wanted_all = set(leaves) | set(machine_pkgs)
     print(f"===> Reconciling system to /etc/locachy/packages ({len(leaves)} declared leaves)...")
     packages, provides_map, explicit_set = load_installed_db()
     installed_all = set(packages)
-    missing = sorted(set(leaves) - installed_all)
+    missing = sorted(wanted_all - installed_all)
     tracked = tracked_recipes(baseline_recipes())
     if first_install and not settle_tracked(tracked):
         return _LAST_RUN_RC if _LAST_RUN_RC in (KEYS_REFUSED, PROVIDERS_NEEDED) else 1
@@ -527,7 +569,7 @@ def cmd_sync(first_install=False, install=True):
         if not run_pacman(["pacman", "-S", "--needed", "--noconfirm", "--asdeps", *gpu]):
             return 1
         packages, provides_map, explicit_set = load_installed_db()
-    if install and set(leaves) - set(packages):
+    if install and wanted_all - set(packages):
         print("locachy-pkg: install left declared packages missing; nothing is pruned", file=sys.stderr)
         return 1
     if first_install and not settle_tracked(tracked):
@@ -582,7 +624,7 @@ def cmd_sync(first_install=False, install=True):
         print(f"===> Left for the update (locachy-pkg plan, then apply builds and tests them again): {' '.join(waiting)}")
     packages, provides_map, _ = load_installed_db()
     _sel, _dep, keep = compute_closure(leaves, packages, provides_map)
-    final_unmanaged, final_missing = set(packages) - keep, set(leaves) - set(packages)
+    final_unmanaged, final_missing = set(packages) - keep, wanted_all - set(packages)
     if not final_unmanaged and not install and final_missing <= set(missing):
         print(f"===> Removed; nothing installed (closure: {len(keep)}, drift: 0, declared but not installed: {len(final_missing)})")
         return 0
@@ -1062,7 +1104,10 @@ def read_conf(path):
     """NAME="VALUE" lines as base/rc.c reads them (locachy_config); rc.conf
     layered over its machine profile, any other file alone."""
     if os.path.abspath(path) == os.path.abspath(RC_CONF):
-        return locachy_config.read_rc(path, machine_dir=lsys.env_path("LOCACHY_MACHINES_DIR", MACHINES_DIR))
+        mdir = (lsys.env_path("LOCACHY_MACHINES_DIR", MACHINES_DIR)
+                if "LOCACHY_MACHINES_DIR" in os.environ or MACHINES_DIR != "/usr/local/share/locachy/machines"
+                else (os.path.join(SRC, "machines") if os.path.isdir(os.path.join(SRC, "machines")) else MACHINES_DIR))
+        return locachy_config.read_rc(path, machine_dir=mdir)
     return locachy_config.read_conf_file(path)
 
 
@@ -1787,7 +1832,8 @@ def plan(check_source=True, apps_commit=None):
                     STALE_TRACKED[name] = str(e)
         local_owned = local_names(recipes)
         local_rebuildable = local_owned - recipe_outputs(baselines).keys()
-        declared = [n for n in declared_missing(host) if n in newest and n not in local_owned]
+        machine_missing = needed_machine_packages(host)
+        declared = [n for n in dict.fromkeys(declared_missing(host) + machine_missing) if n in newest and n not in local_owned]
         foreign = {n: v for n, v in host.items() if n not in newest and n not in local_owned}
         owned = {name: local_packages(os.path.join(STATE_DIR, name, "upper/var/lib/pacman/local")) for name in containers()}
         aur_names = set(foreign) | {n for pkgs in owned.values() for n in pkgs if n not in newest and n not in local_owned}
@@ -1833,6 +1879,8 @@ def plan(check_source=True, apps_commit=None):
             if reason := (reason or ("host packages are updated before this build" if host_changes else "")):
                 rows.append(("host", "local", n, host[n], reason))
         rows += [("host", "missing", n, "", "declared, not installed") for n in declared_missing(host)]
+        rows += [("host", "missing", n, "", "machine profile package")
+                 for n in machine_missing if n not in declared_missing(host)]
         rows += [("host", "missing", d, "", "GPU package for this machine (gpu-drivers.json)")
                  for d in needed_gpu_packages([], [], host)]
         host_changes = any(r[0] == "host" for r in rows)
@@ -2022,7 +2070,7 @@ def install_planned_missing(mine, tracked):
     update has succeeded. No sync: nothing is pruned or re-marked."""
     planned = {r[2] for r in mine if r[1] == "missing"}
     installed = local_packages(LOCAL_DB)
-    missing = [n for n in declared_missing(installed) if n in planned]
+    missing = [n for n in dict.fromkeys(declared_missing(installed) + needed_machine_packages(installed)) if n in planned]
     gpu = [d for d in needed_gpu_packages([], [], installed) if d in planned and d not in missing]
     if not missing and not gpu:
         return True

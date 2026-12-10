@@ -3446,6 +3446,36 @@ static void test_bluetooth(void)
     puts("PASS machine switch: gpu-power-apply queued when the old or the new profile has a GPU power method, "
          "not when neither has");
 
+    /* Switching to or from a profile with module_packages_<id> queues pkg-sync
+     * only when that optional module is actually installed. */
+    static const char *const mod_pkgs_profile[] = { "module_packages_fprintd", "focaltech-spi-dkms libfprint-ftexx00", NULL };
+    nmachine_mod_pkgs = 0;
+    fake_fprintd = 0;
+    packages_changed();
+    rc_policy = mod_pkgs_profile;
+    pkg_job = gpu_power_job = boot_job = 0;
+    jobs_double_last[0] = '\0';
+    choose_machine(2);
+    assert(!pkg_job && !jobs_double_last[0]);
+    nmachine_mod_pkgs = 0;
+    fake_fprintd = 1;
+    packages_changed();
+    rc_policy = mod_pkgs_profile;
+    pkg_job = gpu_power_job = boot_job = 0;
+    jobs_double_last[0] = '\0';
+    choose_machine(2);
+    assert(pkg_job != 0 && !strcmp(jobs_double_last, "pkg-sync") && strstr(notice, "Syncing machine packages"));
+    rc_policy = NULL;
+    pkg_job = gpu_power_job = boot_job = 0;
+    jobs_double_last[0] = '\0';
+    choose_machine(2);
+    assert(pkg_job != 0 && !strcmp(jobs_double_last, "pkg-sync") && strstr(notice, "Syncing machine packages"));
+    rc_policy = policy_before;
+    fake_fprintd = nmachine_mod_pkgs = pkg_job = 0;
+    packages_changed();
+    active_machine[0] = rc_log[0] = '\0';
+    puts("PASS machine switch: pkg-sync queued when module_packages_* changes for an installed module only");
+
     track_events = settings_page = 0;
     puts("PASS Bluetooth rows, clicks and Enter; all tools required, install separate from service, bluetui in term "
          "without arguments; remove writes off and reloads before packages, failed writes abort");

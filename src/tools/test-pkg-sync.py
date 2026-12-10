@@ -864,6 +864,73 @@ class CdiRefresh(unittest.TestCase):
         self.assertIn(self.package, pkg.compute_closure(["base", "anchor"], packages, provides)[2])
         self.assertNotIn(self.package, pkg.compute_closure(["base"], packages, provides)[2])
 
+    def test_machine_module_packages_dkms_headers_and_aur_seds(self):
+        rc = self.root / "rc.conf"
+        rc.write_text('machine="gpd-pocket-3"\n', encoding="utf-8")
+        manifest = self.root / "packages"
+        manifest.write_text("base\nfprintd\n", encoding="utf-8")
+        real_modules = json.loads((SOURCE / "link/modules.json").read_text(encoding="utf-8"))
+        with mock.patch.object(pkg, "RC_CONF", str(rc)), \
+                mock.patch.object(pkg, "MACHINES_DIR", str(SOURCE / "machines")), \
+                mock.patch.object(pkg, "MANIFEST", str(manifest)), \
+                mock.patch.object(pkg, "module_definitions", lambda: real_modules):
+            self.assertEqual(pkg.machine_module_packages(["base", "fprintd"]),
+                             ["focaltech-spi-dkms", "libfprint-ftexx00"])
+            self.assertEqual(pkg.machine_module_packages(["base"]), [])
+            self.assertEqual(pkg.needed_machine_packages({"base", "fprintd"}),
+                             ["focaltech-spi-dkms", "libfprint-ftexx00"])
+            self.assertEqual(pkg.needed_machine_packages({"base", "fprintd", "focaltech-spi-dkms", "libfprint-ftexx00"}), [])
+            # Closure keeps machine-module packages, dkms, and active-kernel headers while fprintd is declared.
+            packages = {
+                "base": [], "fprintd": ["libfprint"], "focaltech-spi-dkms": ["dkms"],
+                "libfprint-ftexx00": ["focaltech-spi-dkms"], "dkms": [], "linux-cachyos-bore-headers": [],
+            }
+            provides = {n: [n] for n in packages}
+            provides["libfprint"] = ["libfprint-ftexx00"]
+            keep_on = pkg.compute_closure(["base", "fprintd"], packages, provides)[2]
+            self.assertEqual(keep_on, set(packages))
+            keep_off = pkg.compute_closure(["base"], packages, provides)[2]
+            self.assertEqual(keep_off, {"base"})
+            # needed_dkms_headers picks active kernel headers for *-dkms installs only when available & missing.
+            with mock.patch.object(pkg.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=0)):
+                self.assertEqual(pkg.needed_dkms_headers([], ["focaltech-spi-dkms"], {"base"}),
+                                 ["linux-cachyos-bore-headers"])
+                self.assertEqual(pkg.needed_dkms_headers([], ["focaltech-spi-dkms"], {"linux-cachyos-bore-headers"}), [])
+                self.assertEqual(pkg.needed_dkms_headers(["fprintd"], ["other-aur"], {"base"}), [])
+            # install_planned_missing installs missing machine-profile packages through install_missing.
+            installed_calls = []
+            with mock.patch.object(pkg, "local_packages", lambda db: {"base": "1", "fprintd": "1"}), \
+                    mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, i=None: []), \
+                    mock.patch.object(pkg, "install_missing", lambda m, t, i: installed_calls.append(list(m)) or True):
+                rows = [("host", "missing", p, "", "machine profile package")
+                        for p in ("focaltech-spi-dkms", "libfprint-ftexx00")]
+                self.assertTrue(pkg.install_planned_missing(rows, {}))
+            self.assertEqual(installed_calls, [["focaltech-spi-dkms", "libfprint-ftexx00"]])
+
+        # Both AUR sed patches apply cleanly without hardcoding pkgver or checksums.
+        ft_pkgbuild = self.root / "libfprint-ftexx00.PKGBUILD"
+        ft_pkgbuild.write_text(
+            "pkgname=libfprint-ftexx00\npkgver=1.94.4_20250112\nmakedepends=('tar')\n"
+            "prepare() {\n  tar -xf data.tar.*\n  # Create systemd override file\n  cat << 'EOF' > override.conf\n"
+            "[Service]\nEOF\n}\n"
+            "package() {\n  cd \"$srcdir\"\n  # Install systemd override file\n  install -Dm644 override.conf \\\n"
+            "    \"${pkgdir}/etc/systemd/system/fprintd.service.d/override.conf\"\n}\n",
+            encoding="utf-8",
+        )
+        patched_ft = subprocess.run(["sed", "-f", str(SOURCE / "aur-patches/libfprint-ftexx00.sed"), str(ft_pkgbuild)],
+                                    check=True, capture_output=True, text=True).stdout
+        self.assertIn("makedepends=('tar' 'patchelf')", patched_ft)
+        self.assertIn("patchelf --clear-symbol-version", patched_ft)
+        self.assertNotIn("override.conf", patched_ft)
+        self.assertEqual(subprocess.run(["bash", "-n"], input=patched_ft, text=True, capture_output=True).returncode, 0)
+
+        spi_pkgbuild = self.root / "focaltech-spi-dkms.PKGBUILD"
+        spi_pkgbuild.write_text("pkgname=focaltech-spi-dkms\ndepends=('dkms' 'linux-headers')\n", encoding="utf-8")
+        patched_spi = subprocess.run(["sed", "-f", str(SOURCE / "aur-patches/focaltech-spi-dkms.sed"), str(spi_pkgbuild)],
+                                     check=True, capture_output=True, text=True).stdout
+        self.assertEqual(patched_spi, "pkgname=focaltech-spi-dkms\ndepends=('dkms')\n")
+        self.assertEqual(subprocess.run(["bash", "-n"], input=patched_spi, text=True, capture_output=True).returncode, 0)
+
     def refresh(self, check=0, generate="printf 'cdiVersion: fixture\\n' >\"${2#--output=}\"", timeout=30,
                 host=True, programs=("fixture-cdi-check", "fixture-cdi-gen")):
         """refresh_cdi over the fixture GPU with fixture generators (each logs

@@ -1305,9 +1305,25 @@ static const struct rc_binding rc_bindings[] = {
 #undef STR
 #undef RC
 
+#define MAX_MOD_PKGS 8
+static struct { char mod[32], pkgs[160]; } machine_mod_pkgs[MAX_MOD_PKGS];
+static int nmachine_mod_pkgs;
+
 static void on_rc(const char *key, const char *value, void *arg)
 {
     (void)arg;
+    if (strncmp(key, "module_packages_", 16) == 0 && key[16]) {
+        const char *mod = key + 16;
+        int idx = -1;
+        for (int i = 0; i < nmachine_mod_pkgs; i++)
+            if (!strcmp(machine_mod_pkgs[i].mod, mod)) { idx = i; break; }
+        if (idx < 0 && value && *value && nmachine_mod_pkgs < MAX_MOD_PKGS) {
+            idx = nmachine_mod_pkgs++;
+            base_copy_z(machine_mod_pkgs[idx].mod, sizeof machine_mod_pkgs[idx].mod, mod);
+        }
+        if (idx >= 0) base_copy_z(machine_mod_pkgs[idx].pkgs, sizeof machine_mod_pkgs[idx].pkgs, value ? value : "");
+        return;
+    }
     for (size_t i = 0; i < sizeof rc_bindings / sizeof *rc_bindings; i++) {
         const struct rc_binding *b = &rc_bindings[i];
         if (strcmp(key, b->key) != 0) continue;
@@ -2122,7 +2138,9 @@ static const char *pkg_title(void)
  * KERNEL" or "headers on|off". */
 static void start_pkg_job(const char *action, const char *package)
 {
-    static const struct base_label kinds[] = { { "install", "pkg-install" }, { "remove", "pkg-remove" }, { "swap", "pkg-swap" } };
+    static const struct base_label kinds[] = {
+        { "install", "pkg-install" }, { "remove", "pkg-remove" }, { "swap", "pkg-swap" }, { "sync", "pkg-sync" },
+    };
     char list[sizeof pkg_name], why[256] = "", *args[65];
     const char *kind = NULL;
     int n = 0, id = 0, position = 0;
@@ -5449,10 +5467,14 @@ static void choose_machine(int i)
 {
     const char *value = machine_profiles[i][0] ? machine_profiles[i] : NULL;
     char old_cmdline[sizeof boot_cmdline];
+    struct { char mod[32], pkgs[160]; } old_mod_pkgs[MAX_MOD_PKGS];
+    int nold_mod_pkgs = nmachine_mod_pkgs;
+    memcpy(old_mod_pkgs, machine_mod_pkgs, sizeof old_mod_pkgs);
     base_copy_z(old_cmdline, sizeof old_cmdline, boot_cmdline);
     if (rc_save_notice("machine", value) < 0) return;
     base_copy_z(active_machine, sizeof active_machine, value);
     boot_cmdline[0] = '\0';
+    nmachine_mod_pkgs = 0;
     base_copy_z(display_card_cfg, sizeof display_card_cfg, "auto");
     base_copy_z(extdisplay_card_cfg, sizeof extdisplay_card_cfg, "auto");
     int had_gpu_power = gpu_power_method[0] != '\0';
@@ -5467,13 +5489,32 @@ static void choose_machine(int i)
     load_gpu_power_status(); load_monitors();
     int applied = apply_all();
     kill(1, SIGHUP);
+    int mod_pkgs_changed = 0;
+    for (int a = 0; a < nold_mod_pkgs && !mod_pkgs_changed; a++) {
+        const char *after = "";
+        for (int b = 0; b < nmachine_mod_pkgs; b++)
+            if (!strcmp(machine_mod_pkgs[b].mod, old_mod_pkgs[a].mod)) { after = machine_mod_pkgs[b].pkgs; break; }
+        if (strcmp(old_mod_pkgs[a].pkgs, after) != 0 && module_id_installed(old_mod_pkgs[a].mod)) mod_pkgs_changed = 1;
+    }
+    for (int b = 0; b < nmachine_mod_pkgs && !mod_pkgs_changed; b++) {
+        const char *before = "";
+        for (int a = 0; a < nold_mod_pkgs; a++)
+            if (!strcmp(old_mod_pkgs[a].mod, machine_mod_pkgs[b].mod)) { before = old_mod_pkgs[a].pkgs; break; }
+        if (strcmp(before, machine_mod_pkgs[b].pkgs) != 0 && module_id_installed(machine_mod_pkgs[b].mod)) mod_pkgs_changed = 1;
+    }
     int queued_gpu = (gpu_power_method[0] || had_gpu_power) && !gpu_power_job &&
                      submit_job("gpu-power-apply", NULL, &gpu_power_job, "%s", NULL) == 0;
     int queued_boot = strcmp(old_cmdline, boot_cmdline) != 0 && !boot_job &&
                       submit_job("boot", NULL, &boot_job, "%s", NULL) == 0;
+    int queued_pkg = 0;
+    if (mod_pkgs_changed && !pkg_job) {
+        start_pkg_job("sync", "");
+        queued_pkg = pkg_job != 0;
+    }
     noticef(queued_gpu && queued_boot ? _("Machine profile: %s (applying GPU power and rebuilding boot image...).") :
             queued_gpu ? _("Machine profile: %s (applying GPU power...).") :
             queued_boot ? _("Machine profile: %s (rebuilding boot image...).") : _("Machine profile: %s."), machine_labels[i]);
+    if (queued_pkg) { size_t len = strlen(notice); snprintf(notice + len, sizeof notice - len, _(" Syncing machine packages...")); }
     if (applied < 0) { size_t len = strlen(notice); snprintf(notice + len, sizeof notice - len, _(" Not in effect: %s."), apply_why); }
 }
 

@@ -15588,6 +15588,10 @@ msgid "Machine profile: %s."
 msgstr "机型配置：%s。"
 
 #: progs/settings.c
+msgid " Syncing machine packages..."
+msgstr " 正在同步机型软件包……"
+
+#: progs/settings.c
 #, c-format
 msgid " Not in effect: %s."
 msgstr " 未生效：%s。"

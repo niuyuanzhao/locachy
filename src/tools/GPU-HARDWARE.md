@@ -82,6 +82,7 @@ Machine-specific discrete GPU power control is data in the machine profile, alon
 | `gpu_power_params_MODE="k=v ..."` | The module parameters of each mode (required). Each token is `name=value`: the name a C identifier, the value only letters, digits and `_ . , : + -`; a name given twice is refused. |
 | `gpu_power_label_MODE="..."` | Optional English description of a mode: printable ASCII, at most 80 characters. Settings shows it next to the mode name as it is (machine data like `description=`, not translated). |
 | `gpu_power_auto="performance=A balanced=B power=C ac=B battery=C"` | What `auto` resolves to: the mode mapped to the current `power_profile` (`performance`, `balanced`, `power`), otherwise the one for AC or battery. `ac=` and `battery=` are required; every target must be one of `gpu_power_modes`. |
+| `module_packages_MODULE="PKG ..."` | Optional hardware driver packages tied to an optional module from `link/modules.json` (for example `module_packages_fprintd`). `locachy-pkg` installs and keeps them (and active-kernel headers whenever a `*-dkms` package is installed) only while `MODULE` is declared, and prunes them when `MODULE` is removed. |
 
 `gpu_power_mode` (the default mode) and `nvidia_powerd` are ordinary layered keys a profile may set too. A profile that breaks any of these rules is refused with a clear error: `status` reports it in `error`, and `apply` fails before changing anything.
 

@@ -110,6 +110,19 @@ def module_selection(modules, roots, ime) -> tuple[list[str], dict[str, str]]:
     return list(packages), rc
 
 
+def machine_module_packages(modules, leaves, rc):
+    """Per-module hardware driver packages from a machine profile (or rc.conf):
+    module_packages_<module>="PKG..." for every declared module in leaves."""
+    found = []
+    for name, entry in modules.items():
+        if (entry.get("packages") or [None])[0] not in leaves:
+            continue
+        for pkg in str(rc.get(f"module_packages_{name}", "") or "").split():
+            if NAME_RE.fullmatch(pkg) and pkg not in found:
+                found.append(pkg)
+    return found
+
+
 def build_fingerprint(path, local_names=(), db_path="/var/lib/pacman/local"):
     """What a local package's build depends on: the installed versions of its
     recipe's dependencies and all they depend on. Installing an unrelated
