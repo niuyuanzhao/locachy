@@ -192,6 +192,42 @@ int main(void)
     panel_set_osk_state(0);
     puts("PASS top bar respects osk policy overrides and keeps open OSK block visible");
 
+    /* 7. Tablet mode active: Home and Close buttons appear next to LOCachy when allowed,
+     * and narrow portrait screens keep Volume, Tablet, and Kbd reachable. */
+    write_rc(NULL);
+    write_state("capable=\"1\"\ntablet=\"1\"\n");
+    panel_snapshot_take(&snap, "edge", "", "RAW", 0);
+    snap.can_home = 1;
+    snap.can_close = 1;
+    panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
+    int li = find_block(&layout, PANEL_BLOCK_LOCACHY);
+    int hi = find_block(&layout, PANEL_BLOCK_HOME);
+    int ci = find_block(&layout, PANEL_BLOCK_CLOSE);
+    assert(li >= 0 && hi >= 0 && ci >= 0);
+    assert(layout.hits[li].x1 <= layout.hits[hi].x0 && layout.hits[hi].x1 < layout.hits[ci].x0);
+    assert(layout.mid_x0 >= layout.hits[ci].x1);
+
+    /* Laptop mode (tablet=0): Home and Close buttons stay hidden even if can_home/can_close set. */
+    write_state("capable=\"1\"\ntablet=\"0\"\n");
+    panel_snapshot_take(&snap, "edge", "", "RAW", 0);
+    snap.can_home = 1;
+    snap.can_close = 1;
+    panel_snapshot_draw(&snap, px, 1920, 36, 1920, 0, &layout);
+    assert(find_block(&layout, PANEL_BLOCK_HOME) < 0 && find_block(&layout, PANEL_BLOCK_CLOSE) < 0);
+
+    /* Narrow portrait tablet (600px wide): Home, Close, Volume, Tablet, and Kbd all remain clickable. */
+    write_state("capable=\"1\"\ntablet=\"1\"\n");
+    panel_snapshot_take(&snap, "edge", "", "RAW", 0);
+    snap.can_home = 1;
+    snap.can_close = 1;
+    panel_snapshot_draw(&snap, px, 600, 36, 600, 0, &layout);
+    assert(find_block(&layout, PANEL_BLOCK_HOME) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_CLOSE) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_VOLUME) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_TABLET) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_OSK) >= 0);
+    puts("PASS tablet mode shows Home/Close buttons and keeps Vol/Tablet/Kbd reachable on narrow portrait bars");
+
     unlink(tablet_state_path);
     unlink(rc_conf_path);
     return 0;

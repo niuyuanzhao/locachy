@@ -91,6 +91,7 @@ struct osk_event {
 #define OSK_SLOTS_MAX 8
 #define OSK_CANDS_MAX 9
 #define OSK_CAND_LEN 48
+#define OSK_STRIP_MAX 24
 
 struct osk_slot {
     int active;
@@ -121,7 +122,12 @@ struct osk {
     int width, height, scale120;
     int strip_scroll;     /* horizontal scroll offset in buffer px for accessory strip */
     int strip_content_w;  /* total scrollable strip width in buffer px */
+    int strip_vp_x0, strip_vp_x1; /* visible strip viewport [x0, x1) in buffer px */
+    int strip_nav_w;      /* > 0 when overflowing: < and > scroll arrow button width */
+    int strip_sb_h;       /* > 0 when overflowing: horizontal scrollbar lane height */
+    int strip_x0[OSK_STRIP_MAX], strip_x1[OSK_STRIP_MAX]; /* content-space x before scroll */
     int pinned_w;         /* pinned right-side buttons width in buffer px */
+    int pin_x0[2], pin_x1[2]; /* pinned right-side button rects [x0, x1) */
     int row_h;            /* one row height in buffer px */
     int cand_h;           /* candidate row height (0 when inactive) */
 
@@ -171,6 +177,7 @@ int osk_touch_move(struct osk *osk, int slot_id, int x, int y, long long now_ms,
 int osk_touch_up(struct osk *osk, int slot_id, long long now_ms,
                  osk_emit_fn emit, void *arg);
 int osk_touch_cancel(struct osk *osk);
+int osk_scroll_strip(struct osk *osk, int delta_px);
 
 /* Hold-repeat timer: returns 1 if anything was emitted or visual changed. */
 int osk_tick(struct osk *osk, long long now_ms, osk_emit_fn emit, void *arg);

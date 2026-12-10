@@ -1720,7 +1720,13 @@ msgstr ""
 msgid "Lock"
 msgstr ""
 
-#: progs/bar.c progs/extdisplay.c progs/files.c
+#: progs/extdisplay.c progs/files.c
+msgid "Home"
+msgstr ""
+
+#. TRANSLATORS: status bar button: return to Home; keep short.
+#: base/panel.c progs/bar.c
+msgctxt "nav"
 msgid "Home"
 msgstr ""
 

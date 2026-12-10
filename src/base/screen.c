@@ -3357,6 +3357,11 @@ void screen_bar(const char *title, const char *ime)
     if (frozen) snprintf(sub, sizeof sub, P_("%d frozen", "%d frozen", frozen), frozen); /* TRANSLATORS: status bar: keep short. */
     struct bar_cache want = { .valid = 1, .bar_w = width, .bar_h = bar_h };
     panel_snapshot_take(&want.snap, title, sub, ime, !panel_font((int)bar_h / 2, 0));
+    int is_home = title && (!strcmp(title, "home") || !strcmp(title, _("home")));
+    int is_locked = title && (!strcmp(title, "locked") || !strcmp(title, _("locked")));
+    int allow_nav = control_fd() >= 0 && !is_home && !is_locked;
+    want.snap.can_home = allow_nav;
+    want.snap.can_close = allow_nav;
     if (active_bar.valid && active_bar.bar_w == want.bar_w && active_bar.bar_h == want.bar_h &&
         memcmp(&active_bar.snap, &want.snap, sizeof want.snap) == 0) {
         return;
@@ -3440,7 +3445,7 @@ static void direct_osk_paint_surface(uint32_t *pixels, uint32_t w, uint32_t h, d
         osk_set_size(&direct_osk, (int)w, kh, s120);
     /* Repaint the OSK strip whenever it is dirty or the app touched rows under it. */
     if (direct_osk.dirty || (d->x1 != d->x2 && (int)d->y2 > y0)) {
-        osk_draw(&direct_osk, pixels, (int)w, kh, (int)w, y0);
+        osk_draw(&direct_osk, pixels, (int)w, (int)h, (int)w, y0);
         direct_osk.dirty = 0;
         if (d->x1 == d->x2) {
             *d = (struct drm_clip_rect){ 0, (unsigned short)y0, (unsigned short)w, (unsigned short)h };
@@ -3518,7 +3523,7 @@ static void direct_osk_emit(const struct osk_event *ev, void *arg)
             }
             break;
         case OSK_ACT_DOCK_TOGGLE:
-            if (osk_set_dock) osk_set_dock(&direct_osk, !direct_osk.dock);
+            if (osk_set_dock) osk_set_dock(&direct_osk, ev->arg);
             direct_osk_dock = direct_osk.dock;
             direct_osk.dirty = 1;
             break;
@@ -3614,6 +3619,20 @@ int screen_osk_pointer(enum screen_osk_ev ev, int slot, int x, int y)
         const struct panel_layout *pl = &tbar->layout;
         for (int i = 0; i < pl->nhits; i++) {
             if (lx >= pl->hits[i].x0 && lx < pl->hits[i].x1) {
+                if (pl->hits[i].id == PANEL_BLOCK_HOME ||
+                    (pl->hits[i].id == PANEL_BLOCK_LOCACHY && tbar->snap.can_home)) {
+                    if (control_fd() >= 0 && control_send_fields) {
+                        static const char *const home_msg[] = { "home", NULL };
+                        control_send_fields(control_fd(), home_msg);
+                    } else if (keys_inject) {
+                        keys_inject(K_ACT_HOME, 0, NULL);
+                    }
+                    return 1;
+                }
+                if (pl->hits[i].id == PANEL_BLOCK_CLOSE) {
+                    if (keys_inject) keys_inject(K_CLOSE, 0, NULL);
+                    return 1;
+                }
                 if (pl->hits[i].id == PANEL_BLOCK_OSK) {
                     screen_osk_toggle();
                     return 1;

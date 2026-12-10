@@ -829,8 +829,13 @@ static void render_bars(void)
     char title[64], sub[64] = "", size[24];
     const char *focus = "";
     unsigned long long ram;
-    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w))
-        if (w->tl.activated && !w->tl.minimized && win_container(w)[0]) focus = win_container(w);
+    struct window *focused = NULL;
+    for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+        if (w->tl.activated && !w->tl.minimized) {
+            focused = w;
+            if (win_container(w)[0]) focus = win_container(w);
+        }
+    }
     struct tray *seen = focus[0] ? tray_find(focus) : NULL;
     if (seen) seen->notified = 0; /* one of its windows has the focus */
     /* The bar's refresh reads the containers now: a freeze, resume or stop since the last read shows at once. */
@@ -851,6 +856,8 @@ static void render_bars(void)
     const char *ime = ime_mode_label();
     int have_compact = 0;
     panel_snapshot_take(&panel, title, sub, ime, 0);
+    panel.can_home = 1;
+    panel.can_close = focused != NULL;
     for (struct bar *b = bars; b; b = b->next) {
         if (!b->l.configured || !b->l.surf || !layer_globals.shm) continue;
         uint32_t s120 = wl_layer_scale(&b->l);
@@ -889,6 +896,8 @@ static void quick_press(double lx, double ly, int is_touch);
 static void quick_drag(double lx, double ly);
 static void quick_release(double lx, double ly);
 static void quick_drag_cancel(void);
+static struct osk osk;
+static void render_osk(void);
 static void osk_bar_toggle(void);
 static void osk_pointer_event(int kind, double lx, double ly);
 static int osk_touch_event(int kind, struct wl_surface *s, int32_t id, double lx, double ly);
@@ -1075,6 +1084,7 @@ static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, str
 #define LAUNCH_CONF_DIR CONTAINERS_CONF
 #endif
 
+#if !defined(BAR_SEAT_SPAWN) || !defined(BAR_OVERVIEW_SPAWN)
 /* path run by itself in a session of its own, its parent gone at once: the
  * bar has no child to wait for. */
 static void detach_exec(const char *path, char *const argv[])
@@ -1091,6 +1101,7 @@ static void detach_exec(const char *path, char *const argv[])
     else if (status != 0)
         say("locachy-bar: cannot start %s", path);
 }
+#endif
 
 #ifndef BAR_SEAT_SPAWN
 static void seat_spawn(char *const argv[]) { detach_exec(SEAT_CLIENT, argv); }
@@ -1163,6 +1174,27 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
             if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_LOCACHY) {
                 quick_close();
                 launcher_toggle(b);
+            } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_HOME) {
+                launcher_close();
+                quick_close();
+                kill(getppid(), SIGUSR1);
+            } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_CLOSE) {
+                launcher_close();
+                quick_close();
+                struct window *target = NULL, *fallback = NULL;
+                for (struct window *w = FIRST_WIN; w; w = WIN_NEXT(w)) {
+                    if (!w->tl.activated || w->tl.minimized) continue;
+                    fallback = w;
+                    for (int k = 0; k < w->tl.noutputs; k++) {
+                        if (w->tl.outputs[k] == b->output) { target = w; break; }
+                    }
+                    if (target) break;
+                }
+                if (!target) target = fallback;
+                if (target) {
+                    zwlr_foreign_toplevel_handle_v1_close(target->tl.handle);
+                    if (display) wl_display_flush(display);
+                }
             } else if (button == BTN_LEFT && b->status[i].id == PANEL_BLOCK_VOLUME) {
                 launcher_close();
                 if (quick_shown) quick_close();
@@ -1242,7 +1274,12 @@ static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32
     (void)data; (void)p; (void)time;
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL && axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
     double delta = wl_fixed_to_double(value);
-    if (question.l.surf) { if (pointer_surface && pointer_surface == question.l.surf) question_wheel(delta); }
+    if (pointer_surface && pointer_surface == osk_ovl.l.surf && osk.vis != OSK_HIDDEN) {
+        uint32_t s120 = wl_layer_scale(&osk_ovl.l);
+        int px_delta = (int)(delta * (double)(s120 > 0 ? s120 : 120) / 120.0 * 3.0);
+        if (px_delta == 0) px_delta = delta > 0 ? 1 : -1;
+        if (osk_scroll_strip(&osk, px_delta)) render_osk();
+    } else if (question.l.surf) { if (pointer_surface && pointer_surface == question.l.surf) question_wheel(delta); }
     else if (pointer_surface && pointer_surface == launcher_ovl.l.surf) launcher_wheel(delta);
     else if (pointer_bar) {
         int steps = wheel_steps(&pointer_bar->wheel, delta);
@@ -1355,6 +1392,15 @@ static int corner_push(struct bar *b, double x, double y, double dx, double dy, 
     return 1;
 }
 
+#ifndef BAR_OVERVIEW_SPAWN
+static void overview_spawn(void)
+{
+    char *argv[] = { "locachy-overview", NULL };
+    detach_exec(OVERVIEW, argv);
+}
+#define BAR_OVERVIEW_SPAWN overview_spawn
+#endif
+
 static void relative_motion(void *data, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo,
                             wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
 {
@@ -1363,8 +1409,7 @@ static void relative_motion(void *data, struct zwp_relative_pointer_v1 *r, uint3
     if (pointer_bar && corner_push(pointer_bar, pointer_x, pointer_y,
                                    wl_fixed_to_double(dx), wl_fixed_to_double(dy), ms)) {
         say("locachy-bar: the top left corner: the overview");
-        char *argv[] = { "locachy-overview", NULL };
-        detach_exec(OVERVIEW, argv);
+        BAR_OVERVIEW_SPAWN();
     }
 }
 
@@ -1711,9 +1756,6 @@ static int ime_overlay_active(void)
     char row1[64], row2[64];
     return ime_mode() != IME_MODE_RAW && ime_get_overlay(row1, row2, sizeof row1);
 }
-
-static struct osk osk;
-static void render_osk(void);
 
 static void render_bot_bar(void)
 {
@@ -4344,7 +4386,7 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
         kill(getppid(), SIGUSR2);
         break;
     case OSK_ACT_DOCK_TOGGLE:
-        osk_set_dock(&osk, !osk.dock);
+        osk_set_dock(&osk, ev->arg);
         osk_sync_surface();
         break;
     case OSK_ACT_VIS_CHANGED:
@@ -4497,7 +4539,7 @@ static void im_setup(void)
  * quick toggles (Tablet, Kbd, Bluetooth power, Lock, Home), paired Bluetooth
  * device quick connect/disconnect, and tool launchers (Mixer, BT, Net, Settings).
  */
-#define QUICK_LOGICAL_W 340
+#define QUICK_LOGICAL_W 390
 #define QUICK_BT_MAX    4
 #define QUICK_HITS_MAX  32
 
@@ -4516,6 +4558,7 @@ enum quick_hit_kind {
     QH_ACT_LOCK,
     QH_ACT_HOME,
     QH_BT_DEVICE,
+    QH_TOOL_OVERVIEW,
     QH_TOOL_MIXER,
     QH_TOOL_BT,
     QH_TOOL_NET,
@@ -4724,7 +4767,7 @@ static void quick_paint_body(uint32_t *px, int bw, int bh, uint32_t s120)
     if (quick_st.bt_pwr >= 0)
         toggles[nt++] = (typeof(toggles[0])){ quick_st.bt_pwr ? _("BT on") : _("BT off"), QH_TOGGLE_BT, quick_st.bt_pwr > 0 };
     toggles[nt++] = (typeof(toggles[0])){ _("Lock"), QH_ACT_LOCK, 0 };
-    toggles[nt++] = (typeof(toggles[0])){ _("Home"), QH_ACT_HOME, 0 };
+    toggles[nt++] = (typeof(toggles[0])){ C_("nav", "Home"), QH_ACT_HOME, 0 };
     int row_w = bw - 2 * pad, bgap = gap / 2, tw = (row_w - bgap * (nt - 1)) / nt;
     for (int i = 0; i < nt; i++) {
         int bx0 = pad + i * (tw + bgap), bx1 = i == nt - 1 ? bw - pad : bx0 + tw, hidx = quick_st.nhits;
@@ -4757,14 +4800,14 @@ static void quick_paint_body(uint32_t *px, int bw, int bh, uint32_t s120)
         y += gap / 2;
     }
 
-    /* Tools row: Mixer, BT, Net, Settings. */
-    const struct { const char *label; enum quick_hit_kind kind; } tools[4] = {
-        { _("Mixer"), QH_TOOL_MIXER }, { _("BT"), QH_TOOL_BT },
-        { _("Net"), QH_TOOL_NET }, { _("Settings"), QH_TOOL_SETTINGS },
+    /* Tools row: Overview, Mixer, BT, Net, Settings. */
+    const struct { const char *label; enum quick_hit_kind kind; } tools[5] = {
+        { _("Overview"), QH_TOOL_OVERVIEW }, { _("Mixer"), QH_TOOL_MIXER },
+        { _("BT"), QH_TOOL_BT }, { _("Net"), QH_TOOL_NET }, { _("Settings"), QH_TOOL_SETTINGS },
     };
-    int ttw = (row_w - bgap * 3) / 4;
-    for (int i = 0; i < 4; i++) {
-        int bx0 = pad + i * (ttw + bgap), bx1 = i == 3 ? bw - pad : bx0 + ttw, hidx = quick_st.nhits;
+    int ttw = (row_w - bgap * 4) / 5;
+    for (int i = 0; i < 5; i++) {
+        int bx0 = pad + i * (ttw + bgap), bx1 = i == 4 ? bw - pad : bx0 + ttw, hidx = quick_st.nhits;
         quick_add_hit(bx0, y, bx1, y + btn_h, tools[i].kind, 0);
         if (px) quick_draw_btn(px, bw, bh, bx0, y, bx1, y + btn_h, tools[i].label,
                                0, quick_st.hover_idx == hidx, f);
@@ -4901,6 +4944,10 @@ static void quick_activate_hit(const struct quick_hit *h)
             if (base_bt_connect(d->path, next) == 0) d->connected = next;
             quick_dirty = bars_dirty = 1;
         }
+        break;
+    case QH_TOOL_OVERVIEW:
+        quick_close();
+        BAR_OVERVIEW_SPAWN();
         break;
     case QH_TOOL_MIXER:
         quick_close();

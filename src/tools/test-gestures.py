@@ -122,6 +122,9 @@ class Gestures(unittest.TestCase):
             self.assertEqual(child.args[5], "-g")
             self.assertIn(" --show &", child.args[6])
             self.assertIn(" --hide &", child.args[8])
+            self.assertEqual(child.args[9], "-g")
+            self.assertIn("4,DU,*,*,R,", child.args[10])
+            self.assertIn("--action home &", child.args[10])
 
     def test_tag_delayed_until_change(self):
         one = Device("/sys/one", "/dev/input/event5", touch=False)

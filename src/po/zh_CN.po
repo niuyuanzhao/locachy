@@ -1729,9 +1729,15 @@ msgstr "亮度 %d%%"
 msgid "Lock"
 msgstr "锁屏"
 
-#: progs/bar.c progs/extdisplay.c progs/files.c
+#: progs/extdisplay.c progs/files.c
 msgid "Home"
 msgstr "主文件夹"
+
+#. TRANSLATORS: status bar button: return to Home; keep short.
+#: base/panel.c progs/bar.c
+msgctxt "nav"
+msgid "Home"
+msgstr "主页"
 
 #: progs/bar.c
 msgid "Connect"

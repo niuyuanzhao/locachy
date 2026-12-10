@@ -19,9 +19,11 @@ static int fake_osk_panel_state = -1;
 static int fake_audio_key_last = 0;
 static char fake_win_prog[64], fake_win_target[128];
 static int fake_win_calls = 0;
+static int fake_overview_calls = 0;
 static int fake_sig_last = 0;
 
 static int test_kill(pid_t pid, int sig) { (void)pid; fake_sig_last = sig; return 0; }
+static void test_overview_spawn(void) { fake_overview_calls++; }
 static void test_seat_spawn(char *const argv[])
 {
     if (argv[1] && strcmp(argv[1], "--window") == 0) {
@@ -32,6 +34,7 @@ static void test_seat_spawn(char *const argv[])
 }
 
 #define BAR_SEAT_SPAWN test_seat_spawn
+#define BAR_OVERVIEW_SPAWN test_overview_spawn
 #define kill test_kill
 #define base_audio_get test_audio_get
 #define base_audio_set test_audio_set
@@ -272,14 +275,32 @@ static void test_input_method_transitions(void)
     fake_bar.l.w = 1920;
     fake_bar.l.h = 36;
     fake_bar.l.scale120 = 120;
-    fake_bar.nstatus = 1;
+    fake_bar.nstatus = 2;
     fake_bar.status[0] = (struct panel_hit){ .x0 = 900, .x1 = 960, .id = PANEL_BLOCK_OSK };
+    fake_bar.status[1] = (struct panel_hit){ .x0 = 120, .x1 = 190, .id = PANEL_BLOCK_HOME };
     bar_click(&fake_bar, 920.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
     assert(osk.vis == OSK_FULL && fake_osk_panel_state == OSK_FULL);
+
+    /* Dock toggle event preserves new state (no double-flip). */
+    assert(osk.dock == 1);
+    struct osk_event dock_ev = { .kind = OSK_EV_ACTION, .action = OSK_ACT_DOCK_TOGGLE, .arg = 0 };
+    osk.dock = 0;
+    osk_emit_cb(&dock_ev, NULL);
+    assert(osk.dock == 0);
+    dock_ev.arg = 1;
+    osk.dock = 1;
+    osk_emit_cb(&dock_ev, NULL);
+    assert(osk.dock == 1);
+
     bar_click(&fake_bar, 920.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
     assert(osk.vis == OSK_HIDDEN && fake_osk_panel_state == OSK_HIDDEN);
 
-    puts("PASS input-method-v2 activate/content_type/done/deactivate 3-state transitions and PANEL_BLOCK_OSK toggle");
+    /* Clicking PANEL_BLOCK_HOME signals seat to return to Home. */
+    fake_sig_last = 0;
+    bar_click(&fake_bar, 150.0, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(fake_sig_last == SIGUSR1);
+
+    puts("PASS input-method-v2 activate/content_type/done/deactivate 3-state transitions, dock toggle, and bar Home/OSK hits");
 }
 
 static void test_quick_popover_geometry_and_sliders(void)
@@ -325,9 +346,10 @@ static void test_quick_popover_geometry_and_sliders(void)
     const struct quick_hit *bt_tog = find_quick_hit(QH_TOGGLE_BT, 0);
     const struct quick_hit *bt0 = find_quick_hit(QH_BT_DEVICE, 0);
     const struct quick_hit *bt1 = find_quick_hit(QH_BT_DEVICE, 1);
+    const struct quick_hit *overview = find_quick_hit(QH_TOOL_OVERVIEW, 0);
     const struct quick_hit *mixer = find_quick_hit(QH_TOOL_MIXER, 0);
     const struct quick_hit *settings = find_quick_hit(QH_TOOL_SETTINGS, 0);
-    assert(vslider && bslider && vmute && bt_tog && bt0 && bt1 && mixer && settings);
+    assert(vslider && bslider && vmute && bt_tog && bt0 && bt1 && overview && mixer && settings);
     assert(find_quick_hit(QH_TOGGLE_TABLET, 0) && find_quick_hit(QH_TOGGLE_KBD, 0));
     assert(find_quick_hit(QH_ACT_LOCK, 0) && find_quick_hit(QH_ACT_HOME, 0));
     assert(find_quick_hit(QH_TOOL_BT, 0) && find_quick_hit(QH_TOOL_NET, 0));
@@ -369,7 +391,7 @@ static void test_quick_popover_geometry_and_sliders(void)
     assert(fake_bt_connect_calls == 2 && fake_bt_last_connect == 1 &&
            strcmp(fake_bt_last_path, fixture_bt_devs[1].path) == 0);
 
-    /* Mute, Lock, Home, and Mixer buttons work as expected. */
+    /* Mute, Lock, Home, Overview, and Mixer buttons work as expected. */
     quick_activate_hit(vmute);
     assert(fake_audio_key_last == K_VOL_MUTE && fake_audio_muted == 1);
     quick_activate_hit(find_quick_hit(QH_ACT_LOCK, 0));
@@ -377,6 +399,10 @@ static void test_quick_popover_geometry_and_sliders(void)
     quick_shown = 1;
     quick_activate_hit(find_quick_hit(QH_ACT_HOME, 0));
     assert(!quick_shown && fake_sig_last == SIGUSR1);
+    quick_shown = 1;
+    fake_overview_calls = 0;
+    quick_activate_hit(overview);
+    assert(!quick_shown && fake_overview_calls == 1);
     quick_shown = 1;
     quick_activate_hit(mixer);
     assert(!quick_shown && fake_win_calls == 1 && strcmp(fake_win_prog, "mixer") == 0);

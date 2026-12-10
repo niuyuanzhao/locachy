@@ -286,6 +286,39 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
     }
     panel_font_size(row, &rw, &rh);
     int y0 = (h - 2 * rh) / 2, right = w - rw, left = lx, blocked[2] = {0};
+    if (s->tablet_on) {
+        const struct panel_font *btnf = panel_font(h / 2, 1);
+        if (!btnf) btnf = row;
+        int bfw = rw, bfh = rh;
+        panel_font_size(btnf, &bfw, &bfh);
+        uint32_t btn_bg = theme_argb(THEME_CONTROL, 0xFF2A3C5Cu);
+        int by = inset > 1 ? inset : 1, bh_box = h - 2 * by;
+        const struct { const char *label; int visible; enum panel_block id; } nav[] = {
+            /* TRANSLATORS: status bar button: return to Home; keep short. */
+            { C_("nav", "Home"), s->can_home, PANEL_BLOCK_HOME },
+            /* TRANSLATORS: status bar button: close focused window/program; keep short. */
+            { _("Close"), s->can_close, PANEL_BLOCK_CLOSE },
+        };
+        for (size_t i = 0; i < sizeof nav / sizeof *nav; i++) {
+            if (!nav[i].visible || bh_box <= 2) continue;
+            int tw = panel_text_width(nav[i].label, btnf);
+            int pad_b = bfw / 2 > 4 ? bfw / 2 : 4;
+            int nbw = tw + 2 * pad_b;
+            if (left + nbw + gap > right) break;
+            panel_fill(px, w, h, stride, left, by, nbw, bh_box, btn_bg);
+            panel_fill(px, w, h, stride, left, by, nbw, 1, s->palette.border);
+            panel_fill(px, w, h, stride, left, by + bh_box - 1, nbw, 1, s->palette.border);
+            panel_fill(px, w, h, stride, left, by, 1, bh_box, s->palette.border);
+            panel_fill(px, w, h, stride, left + nbw - 1, by, 1, bh_box, s->palette.border);
+            panel_text(px, w, h, stride, left + pad_b, by + (bh_box - bfh) / 2, nav[i].label, fg, btn_bg, btnf);
+            hit(l, left, left + nbw, nav[i].id);
+            left += nbw + (gap > 3 ? gap / 3 : 2);
+        }
+        if (left > lx) {
+            left += gap > 4 ? gap / 4 : 2;
+            l->mid_x0 = left;
+        }
+    }
     const struct status_fields *f = &s->status_fields;
     enum { RIGHT, LEFT };
     /* Placement order is also overflow priority: start at the right edge
@@ -309,6 +342,19 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         { f->memory, f->swap, LEFT, 14, s->have_status, PANEL_BLOCK_NONE },
         { f->cpu, f->temp, LEFT, 7, s->have_status, PANEL_BLOCK_NONE },
     };
+    int tablet_reserve = 0;
+    if (s->tablet_on) {
+        for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
+            enum panel_block id = blocks[i].id;
+            if (!blocks[i].visible || (id != PANEL_BLOCK_VOLUME && id != PANEL_BLOCK_TABLET && id != PANEL_BLOCK_OSK))
+                continue;
+            int bw_i = blocks[i].min * rw;
+            int tw_i = panel_text_width(blocks[i].top, row), bw_b = panel_text_width(blocks[i].bottom, row);
+            if (tw_i > bw_i) bw_i = tw_i;
+            if (bw_b > bw_i) bw_i = bw_b;
+            tablet_reserve += (tablet_reserve ? gap : 0) + bw_i;
+        }
+    }
     for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) {
         int side = blocks[i].side;
         if (!blocks[i].visible || blocked[side]) continue;
@@ -317,7 +363,13 @@ void panel_snapshot_draw(const struct panel_snapshot *s, uint32_t *px, int w, in
         if (top > width) width = top;
         if (bottom > width) width = bottom;
         int x = side == RIGHT ? right - width : left;
-        if (side == RIGHT ? x < lx : x + width + gap > l->mid_x1 - (left > lx ? reserve : 0)) {
+        if (s->tablet_on && side == RIGHT &&
+            (blocks[i].id == PANEL_BLOCK_TIME || blocks[i].id == PANEL_BLOCK_BATTERY ||
+             blocks[i].id == PANEL_BLOCK_NETWORK || blocks[i].id == PANEL_BLOCK_BLUETOOTH) &&
+            tablet_reserve > 0 && x - gap - tablet_reserve < left) {
+            continue; /* keep Vol, Tablet, and Kbd reachable on narrow portrait screens */
+        }
+        if (side == RIGHT ? x < left : x + width + gap > l->mid_x1 - (left > l->mid_x0 ? reserve : 0)) {
             blocked[side] = 1;
             continue;
         }

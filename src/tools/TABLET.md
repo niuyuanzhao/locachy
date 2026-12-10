@@ -120,10 +120,14 @@ screen).
   cycle through three sticky states on tap (`off → one-shot → locked → off`)
   and also support true multi-touch physical hold (holding a modifier with one
   finger while tapping keys with another does not toggle sticky state).
-- **Horizontally scrollable accessory bar:** swipe across the top row of the
-  keyboard for `Esc`, `Tab`, arrow keys, `Home`/`End`, `PgUp`/`PgDn`, `Del`,
-  `Fn`, `IME` and `Dock`/`Float`, with collapse (`⌄`) and close (`×`) pinned on
-  the right.
+- **Horizontally scrollable accessory bar:** each strip key and pinned control is
+  sized from its rendered label text (including translated labels such as
+  `Dock`/`Float` and `Kbd`) so labels never truncate to ellipses. When the strip
+  exceeds the screen width, `<`/`>` scroll buttons and a bottom horizontal
+  scrollbar appear alongside finger swipe, scrollbar tap/drag, and pointer wheel
+  scrolling, covering `Ctrl`, `Shift`, `Alt`, `Super`, `Esc`, `Tab`, `Ret`,
+  arrow keys, `Del`, `Fn`, `Home`/`End`, `PgUp`/`PgDn`, `IME` and
+  `Dock`/`Float`, with collapse (`⌄`) and close (`×`) pinned on the right.
 - **Layers:** switch between the main alphabetic layout, `123` (numbers and
   common symbols), `#+` (extra symbols) and `Fn` (`F1`–`F12`, volume,
   brightness, `Home` and `Lock`).
@@ -133,6 +137,25 @@ screen).
 - **Direct KMS and lock screen:** direct framebuffer programs (including the
   lock screen) share the same layout, modifier model and Rime candidate strip
   so passphrases and prompts remain usable without a physical keyboard.
+
+## Tablet-mode navigation (Home, Close and Overview)
+
+While tablet mode is active, returning home, closing apps and switching windows
+all work with a single finger and no physical keyboard:
+
+- **Top-bar Home and Close buttons:** in both the shared desktop and direct
+  framebuffer programs (except Home itself and the lock screen), the top bar
+  shows direct **Home** and **Close** buttons next to `LOCachy`. Tapping
+  **Home** returns immediately to Home; tapping **Close** closes the focused
+  Wayland window or sends the standard quit action (`Ctrl+Q`, prompting first
+  if work would be lost) to the active direct program. On narrow portrait
+  screens in tablet mode, the top bar prioritizes **Volume**, **Tablet** and
+  **Kbd** over optional telemetry blocks so essential touch controls remain
+  reachable.
+- **Touchscreen gestures (`lisgd`):** three-finger swipe up opens window
+  **Overview** (where every window shows a touch close button and supports
+  drag-down-to-close), three-finger swipe down closes Overview, and four-finger
+  swipe up jumps directly to **Home**.
 
 ## Top-bar quick control panel
 
@@ -144,6 +167,7 @@ designed for touch and pointer use:
 - **Quick toggles:** switch **Tablet mode**, toggle the **On-screen keyboard**,
   toggle **Bluetooth** power, connect or disconnect paired Bluetooth devices,
   **Lock** the screen, or jump straight to **Home**.
-- **Full tools:** direct buttons open `wiremix` (audio mixer), `bluetui`
-  (Bluetooth manager), `nmtui` (network connections) and **Settings**.
+- **Full tools:** direct buttons open **Overview** (switch or close windows),
+  `wiremix` (audio mixer), `bluetui` (Bluetooth manager), `nmtui` (network
+  connections) and **Settings**.
 

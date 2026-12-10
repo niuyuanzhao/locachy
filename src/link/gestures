@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 from locachy_network import drain_fd  # noqa: E402 (the wakeup pipe's drain, shared with rclone-client)
 
 OVERVIEW = "/usr/local/bin/locachy-overview"
+CONTROL = "/usr/local/lib/locachy/labwc-control"
 CONFIG = "/etc/locachy/libinput-gestures.conf"
 CONFIG_TOOL = os.environ.get("LOCACHY_CONFIG_TOOL") or "/usr/local/lib/locachy/locachy-config"
 _wakeup_fd = None
@@ -133,9 +134,11 @@ class Gestures:
                 # lisgd uses system(): background the overview so it keeps
                 # reading gestures, including down while the overview is up.
                 command = shlex.quote(OVERVIEW)
+                home_cmd = f"{shlex.quote(CONTROL)} --action home"
                 child = self.popen([self.touchscreen_tool, "-d", node, *turn,
                                     "-g", f"3,DU,*,*,R,{command} --show &",
-                                    "-g", f"3,UD,*,*,R,{command} --hide &"], stdin=subprocess.DEVNULL)
+                                    "-g", f"3,UD,*,*,R,{command} --hide &",
+                                    "-g", f"4,DU,*,*,R,{home_cmd} &"], stdin=subprocess.DEVNULL)
                 self.screens[path] = (node, initialized, child)
 
     def close(self):

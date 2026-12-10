@@ -37,26 +37,18 @@ static int strip_center_y(const struct osk *osk)
 {
     int pad = scale_px(4, osk->scale120);
     int gap = scale_px(4, osk->scale120);
-    return pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0) + osk->row_h / 2;
+    int key_h = osk->strip_sb_h > 0 ? osk->row_h - osk->strip_sb_h - scale_px(2, osk->scale120) : osk->row_h;
+    return pad + (osk->cand_h > 0 ? osk->cand_h + gap : 0) + key_h / 2;
 }
 
 static int strip_key_x(const struct osk *osk, int idx)
 {
-    static const int w[] = { 48, 52, 44, 52, 44, 44, 44, 44, 44, 44, 44, 44, 44, 48, 44, 48, 48, 48, 52 };
-    int pad = scale_px(4, osk->scale120);
-    int gap = scale_px(4, osk->scale120);
-    int x = pad;
-    for (int i = 0; i < idx; i++) x += scale_px(w[i], osk->scale120) + gap;
-    return x - osk->strip_scroll + scale_px(w[idx], osk->scale120) / 2;
+    return osk->strip_vp_x0 + (osk->strip_x0[idx] + osk->strip_x1[idx]) / 2 - osk->strip_scroll;
 }
 
 static int pinned_key_x(const struct osk *osk, int idx)
 {
-    int pad = scale_px(4, osk->scale120);
-    int gap = scale_px(4, osk->scale120);
-    int strip_end = osk->width - osk->pinned_w;
-    int btn_w = (osk->pinned_w - 3 * gap - pad) / 2;
-    return strip_end + gap + idx * (btn_w + gap) + btn_w / 2;
+    return (osk->pin_x0[idx] + osk->pin_x1[idx]) / 2;
 }
 
 static int main_row_y(const struct osk *osk, int row)
@@ -250,13 +242,20 @@ static void test_sticky_and_multitouch_mods(void)
 static void test_strip_scroll_and_slop_cancel(void)
 {
     struct osk osk;
-    /* Narrow portrait width so accessory strip overflows and scrolls */
+    /* Narrow portrait width so accessory strip overflows with < / > arrows and scrollbar */
     setup_full(&osk, 480, 800, 120);
-    assert(osk.strip_content_w > osk.width - osk.pinned_w);
+    assert(osk.strip_content_w > osk.strip_vp_x1 - osk.strip_vp_x0);
+    assert(osk.strip_nav_w > 0 && osk.strip_sb_h > 0);
+    /* Every strip button gets non-degenerate width sized for its full label */
+    for (int i = 0; i < 19; i++) {
+        assert(osk.strip_x1[i] - osk.strip_x0[i] >= scale_px(44, osk.scale120));
+    }
 
     struct ev_log log = {0};
+    int pad = scale_px(4, osk.scale120);
+    int gap = scale_px(4, osk.scale120);
     int sy = strip_center_y(&osk);
-    int x0 = strip_key_x(&osk, 4); /* Esc */
+    int x0 = strip_key_x(&osk, 2); /* Alt, inside viewport */
 
     /* Horizontal drag > slop on strip cancels tap and moves strip_scroll */
     assert(osk_touch_down(&osk, 1, x0, sy, 100, record_ev, &log) == 1);
@@ -268,14 +267,29 @@ static void test_strip_scroll_and_slop_cancel(void)
     assert(osk_touch_up(&osk, 1, 160, record_ev, &log) == 1);
     assert(log.n == 0);
 
+    /* Tapping '>' and '<' scroll arrows steps strip_scroll cleanly */
+    int before_nav = osk.strip_scroll;
+    tap(&osk, 1, osk.strip_vp_x1 + gap + osk.strip_nav_w / 2, sy, 180, &log);
+    assert(osk.strip_scroll > before_nav && log.n == 0);
+    int after_right = osk.strip_scroll;
+    tap(&osk, 1, pad + osk.strip_nav_w / 2, sy, 220, &log);
+    assert(osk.strip_scroll < after_right && log.n == 0);
+
+    /* Scrollbar track tap and osk_scroll_strip() update strip_scroll */
+    int sb_y = pad + osk.row_h - osk.strip_sb_h / 2;
+    tap(&osk, 1, osk.strip_vp_x1 - 2, sb_y, 260, &log);
+    assert(osk.strip_scroll > 0);
+    assert(osk_scroll_strip(&osk, -60) == 1);
+    assert(osk_scroll_strip(&osk, -100000) == 1 && osk.strip_scroll == 0);
+
     /* Main key slide-off (> slop) cancels tap */
     static const int r0_w[10] = { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 };
     int qx = main_key_x(&osk, 0, r0_w, 10, 0), qy = main_row_y(&osk, 0);
-    assert(osk_touch_down(&osk, 2, qx, qy, 200, record_ev, &log) == 1);
-    assert(osk_touch_move(&osk, 2, qx + 30, qy, 220, record_ev, &log) == 1);
-    assert(osk_touch_up(&osk, 2, 240, record_ev, &log) == 1);
+    assert(osk_touch_down(&osk, 2, qx, qy, 300, record_ev, &log) == 1);
+    assert(osk_touch_move(&osk, 2, qx + 30, qy, 320, record_ev, &log) == 1);
+    assert(osk_touch_up(&osk, 2, 340, record_ev, &log) == 1);
     assert(log.n == 0);
-    puts("PASS osk accessory strip horizontal scroll and main key slide-off cancel");
+    puts("PASS osk accessory strip scroll arrows, scrollbar track, wheel scroll, and main key cancel");
 }
 
 static void test_hold_repeat(void)

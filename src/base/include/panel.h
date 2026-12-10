@@ -3,7 +3,7 @@
 
 #include "base.h"
 
-#define PANEL_HITS_MAX 10
+#define PANEL_HITS_MAX 12
 
 struct panel_snapshot {
     struct status_fields status_fields;
@@ -12,6 +12,7 @@ struct panel_snapshot {
     int have_status;
     int tablet_capable, tablet_on;
     int osk_capable, osk_state; /* 0 = off, 1 = bar, 2 = full */
+    int can_home, can_close;    /* tablet mode top-bar Home / Close buttons */
 };
 
 struct panel_layout {
