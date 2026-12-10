@@ -402,6 +402,17 @@ class Registration(unittest.TestCase):
         self.assertLess(installer.index('secure_boot_install(args, root, saved)'), installer.index('registered = run('))
         self.assertLess(installer.index('registered = run('), installer.index('state = root / "var/lib/locachy/install.json"'))
 
+    def test_installed_target_prefix_imports_sibling_lib_under_isolated_python(self):
+        prefix = self.root / "target/usr/local"
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "lib/locachy").mkdir(parents=True)
+        tool = prefix / "bin/locachy-efi"
+        tool.write_bytes((SOURCE / "link/locachy-efi").read_bytes())
+        (prefix / "lib/locachy/locachy_config.py").write_bytes((SOURCE / "link/locachy_config.py").read_bytes())
+        res = subprocess.run([sys.executable, "-I", str(tool), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--first", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
