@@ -65,8 +65,7 @@ static void fixture_unique_rows(void)
     }
     for (int idx = 0; idx < SR_COUNT + nruntime; idx++) {
         const struct setting_row *r = idx < SR_COUNT ? setting_spec(idx) : setting_row_at(idx);
-        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE &&
-                      (!(r->flags & SF_TRACKPOINT) || tp_present));
+        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE && setting_row_shown(r));
         assert(counts[idx] == visible);
     }
     category = saved;

@@ -40,7 +40,10 @@
 #include <sys/sysmacros.h>
 
 static int cursor_x, cursor_y;
-static const char *clicks_value; /* rc.conf's touchpad_clicks; NULL: unset */
+static const char *clicks_value;        /* rc.conf's touchpad_clicks; NULL: unset */
+static const char *scroll_value;        /* rc.conf's touchpad_scroll; NULL: unset */
+static const char *circular_value;      /* legacy rc.conf touchpad_circular; NULL: unset */
+static const char *middle_scroll_value; /* rc.conf's middle_button_scroll; NULL: unset */
 int control_fd(void) { return -1; }
 int control_send(int sock, const char *msg, size_t len, const int *fds, int n)
 { (void)sock; (void)msg; (void)len; (void)fds; (void)n; abort(); }
@@ -66,6 +69,9 @@ int rc_read(void (*fn)(const char *, const char *, void *), void *arg)
 {
     fn("pointer_accel", "0", arg);
     if (clicks_value) fn("touchpad_clicks", clicks_value, arg);
+    if (scroll_value) fn("touchpad_scroll", scroll_value, arg);
+    if (circular_value) fn("touchpad_circular", circular_value, arg);
+    if (middle_scroll_value) fn("middle_button_scroll", middle_scroll_value, arg);
     return 0;
 }
 
@@ -103,7 +109,13 @@ static struct fake round_pad = {
     { BTN_LEFT, BTN_RIGHT, BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP, -1 }, { -1 },
     { INPUT_PROP_POINTER, -1 }, TOUCHPAD_AXES(771, 771, 12), 0, 0, 0, -1, -1
 };
-static struct fake *const fakes[] = { &pad, &stick, &round_pad };
+static struct fake mouse = {
+    "/dev/input/event103", "input103", "USB Optical Mouse",
+    "E:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\n",
+    { BUS_USB, 0x1d6b, 0x0104, 0x0111 }, { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, -1 }, { REL_X, REL_Y, REL_WHEEL, -1 },
+    { -1 }, { { -1, 0, 0, 0 } }, 0, 0, 0, -1, -1
+};
+static struct fake *const fakes[] = { &pad, &stick, &round_pad, &mouse };
 #define NFAKES ((int)(sizeof fakes / sizeof fakes[0]))
 
 /* The device a descriptor (or a copy of it) reads, if it is one of these. */
@@ -316,6 +328,12 @@ static int buttons(void)
     for (int i = 0; i < ngot; i++) n += got[i].button != 0;
     return n;
 }
+static int wheel_total(void)
+{
+    int n = 0;
+    for (int i = 0; i < ngot; i++) n += got[i].wheel;
+    return n;
+}
 
 static const char *quirks_path;
 static void local_quirks(const char *text)
@@ -504,5 +522,69 @@ int main(int argc, char **argv)
            libinput_device_pointer_has_button(d, BTN_LEFT) && r.tap == 1 && r.press == 10 && r.press_right == 1);
     pointer_release();
     puts("PASS back to tap and press: the next context has the press and tapping again");
+
+    /* Touchpad scrolling modes on the rectangular clickpad: edge selects
+     * LIBINPUT_CONFIG_SCROLL_EDGE (not circular), twofinger selects 2FG,
+     * none selects NO_SCROLL; legacy touchpad_circular="0" maps to 2FG. */
+    scroll_value = "edge";
+    d = take_all();
+    assert(libinput_device_config_scroll_get_method(d) == LIBINPUT_CONFIG_SCROLL_EDGE);
+    /* Right-edge vertical drag emits linear scroll events on a rectangular pad. */
+    ngot = 0;
+    finger(&pad, 3920, 400, 1); collect(30);
+    for (int y = 480; y <= 1400; y += 80) {
+        finger(&pad, 3920, y, 0);
+        collect(15);
+    }
+    lift(&pad); collect(250);
+    assert(wheel_total() != 0);
+    pointer_release();
+
+    scroll_value = "twofinger";
+    d = take_all();
+    assert(libinput_device_config_scroll_get_method(d) == LIBINPUT_CONFIG_SCROLL_2FG);
+    pointer_release();
+
+    scroll_value = "none";
+    d = take_all();
+    assert(libinput_device_config_scroll_get_method(d) == LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
+    pointer_release();
+
+    scroll_value = NULL;
+    circular_value = "0";
+    d = take_all();
+    assert(libinput_device_config_scroll_get_method(d) == LIBINPUT_CONFIG_SCROLL_2FG);
+    pointer_release();
+    circular_value = NULL;
+    puts("PASS touchpad scroll methods: edge (linear, not circular), twofinger, none, and legacy fallback verified");
+
+    /* Middle-button scrolling: auto keeps TrackPoint on-button and regular mouse off;
+     * on enables BTN_MIDDLE on-button scrolling on the mouse (emitting scroll events
+     * on middle-hold + motion); off disables it on the TrackPoint. */
+    middle_scroll_value = "auto";
+    take_all();
+    assert(libinput_device_config_scroll_get_method(devices[1].input) == LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN);
+    assert(libinput_device_config_scroll_get_method(devices[3].input) == LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
+    pointer_release();
+
+    middle_scroll_value = "on";
+    take_all();
+    assert(libinput_device_config_scroll_get_method(devices[3].input) == LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN);
+    assert(libinput_device_config_scroll_get_button(devices[3].input) == BTN_MIDDLE);
+    ngot = 0;
+    emit(&mouse, EV_KEY, BTN_MIDDLE, 1); syn(&mouse); collect(250);
+    for (int i = 0; i < 8; i++) {
+        emit(&mouse, EV_REL, REL_Y, 15); syn(&mouse); collect(15);
+    }
+    emit(&mouse, EV_KEY, BTN_MIDDLE, 0); syn(&mouse); collect(100);
+    assert(wheel_total() < 0 && !buttons());
+    pointer_release();
+
+    middle_scroll_value = "off";
+    take_all();
+    assert(libinput_device_config_scroll_get_method(devices[1].input) == LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
+    assert(libinput_device_config_scroll_get_method(devices[3].input) == LIBINPUT_CONFIG_SCROLL_NO_SCROLL);
+    pointer_release();
+    puts("PASS middle-button scrolling: auto preserves defaults, on scrolls a mouse with BTN_MIDDLE, off disables TrackPoint scroll");
     return 0;
 }

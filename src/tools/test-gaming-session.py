@@ -51,11 +51,11 @@ class GamingSessionStatic(unittest.TestCase):
                     self.assertTrue(pkg.startswith("lib32-"), f"{driver}: {pkg}")
 
     def test_gaming_session_has_no_vendor_or_machine_names(self):
-        text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
-        lower = text.lower()
-        for word in FORBIDDEN_NAMES:
-            with self.subTest(word=word):
-                self.assertNotIn(word, lower)
+        for rel in ("link/gaming-session", "progs/gaming-dbus.c"):
+            lower = (SOURCE / rel).read_text(encoding="utf-8").lower()
+            for word in FORBIDDEN_NAMES:
+                with self.subTest(file=rel, word=word):
+                    self.assertNotIn(word, lower)
 
     def test_gaming_session_netns_seat_and_no_systemd_or_kde(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
@@ -65,10 +65,33 @@ class GamingSessionStatic(unittest.TestCase):
         self.assertIn("--ambient-caps=+sys_nice", text)
         self.assertIn("--ambient-caps=-sys_nice", text)
         self.assertIn("/run/locachy/gaming.log", text)
+        for required in (
+            "STEAMOS_STEAM_SHUTDOWN_SENTINEL",
+            "STEAMOS_STEAM_REBOOT_SENTINEL",
+            "gaming-session.pid",
+            "USR1",
+            "gaming-dbus",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, text)
         lower = text.lower()
         for forbidden in ("systemd", "kwriteconfig", "pkexec"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, lower)
+
+    def test_gaming_dbus_contract(self):
+        text = (SOURCE / "progs/gaming-dbus.c").read_text(encoding="utf-8")
+        for required in (
+            "com.steampowered.SteamOSManager1",
+            "/com/steampowered/SteamOSManager1",
+            "SessionManagement1",
+            "SwitchToDesktopMode",
+            "SwitchToGameMode",
+            "DefaultLoginMode",
+            "SIGUSR1",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, text)
 
     def test_gamepad_udev_rules_have_no_vendor_ids(self):
         text = (SOURCE / "link/93-locachy-gamepads.rules").read_text(encoding="utf-8")
@@ -79,6 +102,8 @@ class GamingSessionStatic(unittest.TestCase):
     def test_make_sh_installs_gaming_session_and_gamepad_rules(self):
         make = (SOURCE / "make.sh").read_text(encoding="utf-8")
         self.assertRegex(make, r"\bgaming-session\b")
+        self.assertRegex(make, r"\bgaming-dbus\b")
+        self.assertIn("progs/gaming-dbus.c", make)
         self.assertIn("93-locachy-gamepads.rules", make)
         self.assertIn("/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules", make)
 

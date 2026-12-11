@@ -226,7 +226,22 @@ int main(void)
     assert(find_block(&layout, PANEL_BLOCK_VOLUME) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_TABLET) >= 0);
     assert(find_block(&layout, PANEL_BLOCK_OSK) >= 0);
-    puts("PASS tablet mode shows Home/Close buttons and keeps Vol/Tablet/Kbd reachable on narrow portrait bars");
+
+    /* Same narrow portrait tablet bar with reserve > 0 (open windows): essential controls
+     * stay clickable AND usable taskbar space is preserved between mid_x0 and mid_x1. */
+    const struct panel_font *rf = panel_font(36 / 2, 0);
+    int rw = 0, rh = 0;
+    panel_font_size(rf, &rw, &rh);
+    assert(rw > 0);
+    panel_snapshot_draw(&snap, px, 600, 36, 600, 32 * rw, &layout);
+    assert(find_block(&layout, PANEL_BLOCK_LOCACHY) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_HOME) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_CLOSE) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_VOLUME) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_TABLET) >= 0);
+    assert(find_block(&layout, PANEL_BLOCK_OSK) >= 0);
+    assert(layout.mid_x1 - layout.mid_x0 >= 16 * rw);
+    puts("PASS tablet mode shows Home/Close buttons and keeps Vol/Tablet/Kbd reachable with taskbar room on narrow portrait bars");
 
     unlink(tablet_state_path);
     unlink(rc_conf_path);

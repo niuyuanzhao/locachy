@@ -21,6 +21,11 @@ static char fake_win_prog[64], fake_win_target[128];
 static int fake_win_calls = 0;
 static int fake_overview_calls = 0;
 static int fake_sig_last = 0;
+static int fake_set_size_calls = 0;
+static int fake_set_excl_calls = 0;
+static int32_t fake_last_excl = -999;
+static int fake_commit_calls = 0;
+static int64_t fake_mono_ms = 1000;
 
 static int test_kill(pid_t pid, int sig) { (void)pid; fake_sig_last = sig; return 0; }
 static void test_overview_spawn(void) { fake_overview_calls++; }
@@ -32,6 +37,7 @@ static void test_seat_spawn(char *const argv[])
         snprintf(fake_win_target, sizeof fake_win_target, "%s", argv[3] ? argv[3] : "");
     }
 }
+static int64_t test_monotonic_ms(void) { return fake_mono_ms; }
 
 #define BAR_SEAT_SPAWN test_seat_spawn
 #define BAR_OVERVIEW_SPAWN test_overview_spawn
@@ -66,9 +72,38 @@ static void test_seat_spawn(char *const argv[])
 #define panel_containers_invalidate test_panel_containers_invalidate
 #define main bar_main
 
+/* Include Wayland and file-io headers before intercepting mutators/clock used in bar.c. */
+#include <wayland-client.h>
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "file-io.h"
+static void test_layer_set_size(struct zwlr_layer_surface_v1 *l, uint32_t w, uint32_t h)
+{
+    (void)l; (void)w; (void)h;
+    fake_set_size_calls++;
+}
+static void test_layer_set_excl(struct zwlr_layer_surface_v1 *l, int32_t zone)
+{
+    (void)l;
+    fake_set_excl_calls++;
+    fake_last_excl = zone;
+}
+static void test_surface_commit(struct wl_surface *s)
+{
+    (void)s;
+    fake_commit_calls++;
+}
+#define zwlr_layer_surface_v1_set_size test_layer_set_size
+#define zwlr_layer_surface_v1_set_exclusive_zone test_layer_set_excl
+#define wl_surface_commit test_surface_commit
+#define base_monotonic_ms test_monotonic_ms
+
 static const char *const *fixture_rc;
 
 #include "../progs/bar.c"
+#undef zwlr_layer_surface_v1_set_size
+#undef zwlr_layer_surface_v1_set_exclusive_zone
+#undef wl_surface_commit
+#undef base_monotonic_ms
 #undef main
 #undef kill
 #include "i18n-stub.h"
@@ -154,7 +189,12 @@ int rc_has(const char *key)
 }
 double uptime(void) { return 10.0; }
 int text_px(double scale) { return (int)(18.0 * scale + 0.5); }
-const struct panel_font *panel_font(int height, int bold) { (void)height; (void)bold; return NULL; }
+static int fake_font_dummy;
+const struct panel_font *panel_font(int height, int bold)
+{
+    (void)height; (void)bold;
+    return (const struct panel_font *)&fake_font_dummy;
+}
 int panel_fonts_reload(void) { return 0; }
 void panel_font_size(const struct panel_font *font, int *w, int *h) { (void)font; *w = 9; *h = 18; }
 void panel_fill(uint32_t *px, int w, int h, int stride, int x, int y, int bw, int bh, uint32_t color)
@@ -258,7 +298,9 @@ static void test_input_method_transitions(void)
     im_on_done(NULL, NULL);
     assert(im_password == 0);
 
-    /* Collapse to OSK_BAR (1-row accessory bar), then deactivate -> OSK_HIDDEN. */
+    /* Collapse to OSK_BAR (1-row accessory bar), then test debounced auto-hide:
+     * 1) Transient deactivate followed by activate within 200ms keeps OSK open.
+     * 2) Staying inactive past 200ms hides OSK via osk_hide_tick(). */
     assert(osk_collapse(&osk) == 1 && osk.vis == OSK_BAR);
     osk_sync_surface();
     assert(fake_osk_panel_state == OSK_BAR);
@@ -266,9 +308,27 @@ static void test_input_method_transitions(void)
     osk_logical_geometry(&osk, 1920, 1080, 120, &lh_bar, &excl_bar);
     assert(lh_bar > 0 && excl_bar == lh_bar);
 
+    fake_mono_ms = 5000;
     im_on_deactivate(NULL, NULL);
     im_on_done(NULL, NULL);
-    assert(osk.vis == OSK_HIDDEN && fake_osk_panel_state == OSK_HIDDEN);
+    assert(osk.vis == OSK_BAR && osk_hide_due == 5000.0 + OSK_HIDE_DEBOUNCE_MS);
+    osk_hide_tick(5100.0);
+    assert(osk.vis == OSK_BAR && osk_hide_due >= 0);
+    im_on_activate(NULL, NULL);
+    im_on_content_type(NULL, NULL, 0, 0);
+    im_on_done(NULL, NULL);
+    assert(osk_hide_due < 0 && osk.vis == OSK_BAR);
+    osk_hide_tick(6000.0);
+    assert(osk.vis == OSK_BAR);
+
+    fake_mono_ms = 7000;
+    im_on_deactivate(NULL, NULL);
+    im_on_done(NULL, NULL);
+    assert(osk.vis == OSK_BAR && osk_hide_due == 7000.0 + OSK_HIDE_DEBOUNCE_MS);
+    osk_hide_tick(7199.0);
+    assert(osk.vis == OSK_BAR);
+    osk_hide_tick(7200.0);
+    assert(osk_hide_due < 0 && osk.vis == OSK_HIDDEN && fake_osk_panel_state == OSK_HIDDEN);
 
     /* Clicking PANEL_BLOCK_OSK toggles OSK on and off and updates panel state. */
     struct bar fake_bar = { 0 };
@@ -411,10 +471,136 @@ static void test_quick_popover_geometry_and_sliders(void)
     puts("PASS quick control popover layout, slider drag math, BT actions, and tool launchers");
 }
 
+static void test_overlay_stability_and_wait(void)
+{
+    int dummy_surf = 0, dummy_layer = 0;
+    struct overlay ov = { 0 };
+    ov.l.surf = (struct wl_surface *)&dummy_surf;
+    ov.l.layer = (struct zwlr_layer_surface_v1 *)&dummy_layer;
+    ov.l.requested_w = 0;
+    ov.l.requested_h = 240;
+    ov.l.w = 1280;
+    ov.l.h = 240;
+    ov.l.configured = 1;
+    ov.excl = 240;
+    ov.excl_set = 1;
+    ov.mapped = 1;
+
+    /* Same size and same exclusive zone: must NOT re-call set_exclusive_zone or set_size. */
+    fake_set_size_calls = fake_set_excl_calls = fake_commit_calls = 0;
+    int r = overlay_begin_px(&ov, NULL, 120, 0, 240, 240);
+    assert(r == 0); /* no SHM global in test */
+    assert(fake_set_size_calls == 0 && fake_set_excl_calls == 0 && fake_commit_calls == 0);
+    assert(ov.l.configured == 1 && ov.excl == 240 && ov.excl_set == 1);
+
+    /* Same size, changed exclusive zone (dock -> float): updates exclusive zone once. */
+    fake_set_excl_calls = 0;
+    fake_last_excl = -999;
+    overlay_begin_px(&ov, NULL, 120, 0, 240, 0);
+    assert(fake_set_excl_calls == 1 && fake_last_excl == 0 && ov.excl == 0 && ov.excl_set == 1);
+    overlay_begin_px(&ov, NULL, 120, 0, 240, 0);
+    assert(fake_set_excl_calls == 1);
+
+    /* Size change: clears configured & mapped, calls set_size + commit, and updates excl only if changed. */
+    fake_set_size_calls = fake_set_excl_calls = fake_commit_calls = 0;
+    r = overlay_begin_px(&ov, NULL, 120, 0, 120, 120);
+    assert(r == 0);
+    assert(ov.l.configured == 0 && ov.mapped == 0 && ov.l.requested_h == 120);
+    assert(fake_set_size_calls == 1 && fake_set_excl_calls == 1 && fake_last_excl == 120 && fake_commit_calls == 1);
+
+    /* wait_ms() must NOT spin at 0 while osk_ovl awaits compositor configure:
+     * a dirty but unconfigured OSK leaves the wait as it is without it. Other
+     * deadlines (bars from earlier cases, the clock) are held out. */
+    struct bar *saved_bars = bars;
+    bars = NULL;
+    bars_dirty = launcher_dirty = question_dirty = quick_dirty = 0;
+    toast_active = 0;
+    active = 0;
+    osk_inited = 1;
+    osk.vis = OSK_FULL;
+    osk_hide_due = -1;
+    host_notes.connecting = 1; /* avoid host_notes retry_at=0 immediate deadline */
+    osk_ovl.l.surf = (struct wl_surface *)&dummy_surf;
+    osk_ovl.l.configured = 0;
+    osk.dirty = 1;
+    /* Unconfigured: the dirty OSK adds no deadline of its own (no busy spin);
+     * other deadlines (tray rescans) may still make it short, never the OSK. */
+    int saved_watching = tray_watching, saved_changed = tray_changed;
+    tray_watching = 1;
+    tray_changed = 0;
+    struct tray *saved_trays = trays;
+    trays = NULL;
+    int waiting = wait_ms();
+    assert(waiting != 0);
+    osk_ovl.l.configured = 1;
+    assert(wait_ms() == 0);
+    tray_watching = saved_watching;
+    tray_changed = saved_changed;
+    trays = saved_trays;
+    osk_ovl.l.surf = NULL;
+    osk_ovl.l.configured = 0;
+    osk.dirty = 0;
+    host_notes.connecting = 0;
+    active = 1;
+    bars = saved_bars;
+
+    puts("PASS overlay_begin_px avoids redundant set_exclusive_zone, resets configured on resize, and wait_ms does not spin while unconfigured");
+}
+
+static void test_draw_windows_compact_switcher(void)
+{
+    struct window w1 = { 0 }, w2 = { 0 }, w3 = { 0 };
+    snprintf(w1.tl.title, sizeof w1.tl.title, "Terminal");
+    snprintf(w1.tl.app_id, sizeof w1.tl.app_id, "foot");
+    w1.tl.activated = 1;
+    w1.tl.next = &w2.tl;
+    snprintf(w2.tl.title, sizeof w2.tl.title, "Browser");
+    snprintf(w2.tl.app_id, sizeof w2.tl.app_id, "browser");
+    w2.tl.next = &w3.tl;
+    snprintf(w3.tl.title, sizeof w3.tl.title, "Notes");
+    snprintf(w3.tl.app_id, sizeof w3.tl.app_id, "notes");
+    win_list.first = &w1.tl;
+
+    struct bar b = { 0 };
+    b.l.w = 600;
+    b.l.h = 36;
+    b.l.scale120 = 120;
+
+    /* cw == 9 from test panel_font_size; compressed span where 3 windows cannot fit at
+     * BUTTON_MIN (6*cw) and scroll mode cannot fit >= 10*cw (avail = 9*cw = 81px):
+     * must emit one compact .overview = 1 switcher button instead of blank slivers. */
+    draw_windows(&b, NULL, 600, 36, 100, 100 + 11 * 9);
+    assert(b.nbuttons == 1);
+    assert(b.buttons[0].overview == 1 && !b.buttons[0].win && !b.buttons[0].step);
+    assert(b.buttons[0].x1 > b.buttons[0].x0);
+
+    /* Clicking the compact overview switcher invokes BAR_OVERVIEW_SPAWN(). */
+    fake_overview_calls = 0;
+    double mid_x = (b.buttons[0].x0 + b.buttons[0].x1) * 0.5;
+    bar_click(&b, mid_x, 12.0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(fake_overview_calls == 1);
+
+    /* Narrower span (avail = 5*cw): still emits compact overview switcher (>= 4*cw). */
+    draw_windows(&b, NULL, 600, 36, 100, 100 + 7 * 9);
+    assert(b.nbuttons == 1 && b.buttons[0].overview == 1);
+
+    /* Scroll mode (avail = 12*cw >= 10*cw): buttons are >= BUTTON_MIN*cw - 2*pad wide, never tiny slivers. */
+    draw_windows(&b, NULL, 600, 36, 100, 100 + 14 * 9);
+    assert(b.nbuttons == 3); /* 1 visible window button + 2 arrows */
+    assert(b.buttons[0].win != NULL && !b.buttons[0].overview);
+    int pad = 36 / 18 + 1;
+    assert(b.buttons[0].x1 - b.buttons[0].x0 == BUTTON_MIN * 9 - 2 * pad);
+
+    win_list.first = NULL;
+    puts("PASS draw_windows avoids sub-minimum buttons, emits clickable compact overview switcher, and preserves scroll mode");
+}
+
 int main(void)
 {
     test_osk_policy_and_geometry();
     test_input_method_transitions();
     test_quick_popover_geometry_and_sliders();
+    test_overlay_stability_and_wait();
+    test_draw_windows_compact_switcher();
     return 0;
 }

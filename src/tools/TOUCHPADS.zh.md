@@ -18,7 +18,7 @@
 
 直连程序和共享显示都经过 libinput，配置方式相同：
 
-- **轻触点击**对应 libinput 的 tapping 设置。`base/pointer.c` 在配置设备时读取 `touchpad_clicks`。共享显示方面，settings 在 labwc `rc.xml` 默认的 `<libinput><device>` 配置中写入 `<tap>yes</tap>` 或 `<tap>no</tap>`。labwc 只给每个设备匹配最合适的一个配置，单独加一个触摸板配置会让触摸板失去默认配置里的其他设置。labwc 只对能轻触的设备（即触摸板）设置 tapping。
+- **轻触点击**对应 libinput 的 tapping 设置。`base/pointer.c` 在配置设备时读取 `touchpad_clicks`。共享显示方面，settings 在 labwc `rc.xml` 的 `<libinput><device category="touchpad">` 配置中写入 `<tap>yes</tap>` 或 `<tap>no</tap>`。labwc 只给每个设备匹配最合适的一个配置，因此 `pointerSpeed` 和 `naturalScroll` 在 `<device>` 和 `<device category="touchpad">` 中各写一份。
 - **仅指点：按压。** clickpad（内核 `INPUT_PROP_BUTTONPAD`）表面下只有一个按键 `BTN_LEFT`，libinput 没有关闭它的设置。点击方式 `none` 只去掉软件按键区，之后按压任何位置都是左键。labwc 手册说 `none` 不产生按键事件，但 libinput 1.32 实际并非如此。因此，settings 为每个现有的 clickpad 在 libinput 本地 quirks 文件 `/etc/libinput/local-overrides.quirks` 中写一节 `AttrEventCode=-BTN_LEFT`。libinput quirks 不能按输入属性匹配，所以这一节按 udev 类型、总线、厂商、产品和名称匹配该设备。libinput 打开设备时会去掉这个事件码，触摸板仍可指点、滚动和使用手势。
 - **仅指点：点击方式。** settings 同时为 labwc 写入 `<clickMethod>none</clickMethod>`，`pointer.c` 也设置相同的方式，因为既然没有点击，软件按键区就没有用处。去掉后，从底部区域开始的手指可以立即指点。高度 50 mm 及以上的触摸板上，libinput 的拇指检测仍会暂时忽略在那里缓慢移动的手指。
 - **独立按键照常工作。** TrackPoint 的按键属于 TrackPoint 自己的输入设备。即使硬件上接在触摸板上（Synaptics pass-through、RMI4 F03、Elantech），内核也会把它们转到 TrackPoint 设备。自带按键的触摸板有 `BTN_LEFT` 和 `BTN_RIGHT`，不是 clickpad，不会匹配任何一节，只有轻触点击被关闭。
@@ -35,9 +35,52 @@ libinput 无法解析的 quirks 文件会让所有 quirks 失效，包括 libinp
 
 该行的提示会说明刚才的改动属于哪种情况。
 
-### 测试
+## 触摸板滚动
 
-- `tools/test-settings-monitors.c` 检查 rc.conf 键、labwc 配置行和 quirks 节：只为 clickpad 写入、保留和删除。
-- `tools/test-touchpad-clicks.sh` 不需要设备和 root，通过 `pointer.c` 运行真实的 libinput。在用户和挂载命名空间中，tmpfs 提供 clickpad、TrackPoint 和双键触摸板的 udev 与 sysfs 信息，evdev 事件通过管道送入。
+**设置 → 输入和输出 → 鼠标和触摸板 → 触摸板滚动**决定触摸板的滚动方式，保存为 `/etc/locachy/rc.conf` 中的 `touchpad_scroll`（默认 `"auto"`）：
+
+| 取值 | rc.conf | 行为 |
+| --- | --- | --- |
+| 自动（默认） | `auto` | 使用 libinput 对各设备的默认方式：标准矩形触摸板为双指滚动，仅对硬件 quirk 标记的圆形触摸板启用外圈绕边滚动 |
+| 双指 | `twofinger` | 所有触摸板使用双指滚动（`LIBINPUT_CONFIG_SCROLL_2FG`） |
+| 边缘 | `edge` | 所有触摸板使用标准线性右/下边缘滚动（`LIBINPUT_CONFIG_SCROLL_EDGE`）；不会把触摸板当作圆形 |
+| 绕边（圆形） | `circular` | 通过 libinput 本地 quirks 对所有触摸板强制启用外圈绕边滚动（`ModelCircularTouchpad=1`） |
+| 关闭 | `none` | 禁用触摸板滚动（`LIBINPUT_CONFIG_SCROLL_NO_SCROLL`） |
+
+为兼容旧版 `rc.conf`，在未设置 `touchpad_scroll` 时，旧键 `touchpad_circular="1"` 按 `circular` 处理，`touchpad_circular="0"` 按 `twofinger` 处理。
+
+### 绕边滚动参数
+
+`/etc/locachy/rc.conf` 中有两个仅作用于绕边滚动的可选参数，通过 `/etc/libinput/local-overrides.quirks` 传入 libinput：
+
+- `touchpad_circular_width`：外圈滚动环的无量纲坐标范围参数（默认 `25`，范围 `1`–`50`，对应 `AttrCircularScrollRingWidth`），不是按物理毫米校准的距离。
+- `touchpad_circular_dwell`：触发绕边滚动前的停留时间，单位毫秒（默认 `300`，范围 `0`–`2000`，对应 `AttrCircularScrollDwell`）。
+
+### 实现方式
+
+- `base/pointer.c` 读取 `touchpad_scroll`（未设置时回退到旧键 `touchpad_circular`），在 `twofinger`、`edge` 和 `none` 下对触摸板调用 `libinput_device_config_scroll_set_method()`；在 `auto` 和 `circular` 下保留 libinput 自身默认方式（或绕边 quirk）。
+- 共享显示方面，settings 在 `<libinput><device category="touchpad">` 中写入 `<scrollMethod>`（`twofinger`、`edge`、`none`，或在 `auto` 与 `circular` 时省略该行），并在 `/etc/libinput/local-overrides.quirks` 中维护 `ModelCircularTouchpad` 与绕边滚动参数节。
+
+## 中键滚动
+
+**设置 → 输入和输出 → 鼠标和触摸板 → 中键滚动**控制非触摸板指点设备（鼠标、指点杆）按住中键移动时的滚动行为，保存为 `/etc/locachy/rc.conf` 中的 `middle_button_scroll`（默认 `"auto"`）：
+
+| 取值 | rc.conf | 行为 |
+| --- | --- | --- |
+| 自动（默认） | `auto` | 使用 libinput 对各设备的默认设置（TrackPoint 等指点杆默认开启，普通鼠标默认关闭） |
+| 开启 | `on` | 在支持按键滚动的非触摸板指点设备上启用 `LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN`，滚动键为 `BTN_MIDDLE`（274） |
+| 关闭 | `off` | 在非触摸板指点设备上禁用按键滚动（`LIBINPUT_CONFIG_SCROLL_NO_SCROLL`） |
+
+对于被 libinput 识别为普通鼠标而非指点杆的内置指点设备，机型配置（`machines/*.conf`）可以声明 `middle_button_scroll="on"`；在 `/etc/locachy/rc.conf` 或设置界面中修改会覆盖机型配置。
+
+### 实现方式
+
+- `base/pointer.c` 读取 `middle_button_scroll`，对支持 `LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN` 的非触摸板设备设置 `LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN` 加 `BTN_MIDDLE`（`on`）或 `LIBINPUT_CONFIG_SCROLL_NO_SCROLL`（`off`）。
+- 共享显示方面，settings 在 labwc `rc.xml` 默认的 `<libinput><device>` 配置中写入 `<scrollMethod>onbutton</scrollMethod>` 和 `<scrollButton>274</scrollButton>`（`on`）、`<scrollMethod>none</scrollMethod>`（`off`），或在 `auto` 时省略这两行。改动在 labwc 收到 `SIGHUP` 后立即生效，在直连程序中于下次取得指针时生效。
+
+## 测试
+
+- `tools/test-settings-monitors.c` 检查 rc.conf 键、两个 `<device>` 对应的 labwc 配置行和 quirks 节：只为 clickpad 写入、保留和删除。
+- `tools/test-touchpad-clicks.sh` 不需要设备和 root，通过 `pointer.c` 运行真实的 libinput。在用户和挂载命名空间中，tmpfs 提供 clickpad、TrackPoint、双键触摸板和鼠标的 udev 与 sysfs 信息，evdev 事件通过管道送入，验证触摸板点击模式、触摸板滚动方式（`edge`、`twofinger`、`none`）以及鼠标与 TrackPoint 的中键滚动。
 
 两者都在 `tools/test-interaction-regressions.sh` 中运行。

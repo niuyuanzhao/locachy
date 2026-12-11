@@ -124,12 +124,13 @@ assert load_helper(name, extra_dirs=(second,)) is new
              mock.patch.object(jobs, "pacman_ancestor", return_value=False), \
              mock.patch.object(jobs, "submit", return_value=0) as submit:
             self.assertEqual(jobs.boot_route(["--winmaint-shrink"]), 0)
-            submit.assert_called_once_with("boot", ["--winmaint-shrink"])
+            submit.assert_called_once_with("boot", ["--winmaint-shrink"], startup_wait=10)
         self.assertRaises(RuntimeError, jobs.boot_route, ["--unknown"])
 
     def test_missing_service_does_not_build_inline(self):
         with mock.patch.object(jobs, "execution_mode", return_value="queue"), \
              mock.patch.object(jobs, "pacman_ancestor", return_value=False), \
+             mock.patch.object(jobs.time, "monotonic", side_effect=[0.0, 20.0]), \
              mock.patch.object(jobs, "ask", side_effect=FileNotFoundError):
             self.assertRaises(FileNotFoundError, jobs.boot_route, [])
 

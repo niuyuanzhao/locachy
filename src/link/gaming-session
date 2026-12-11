@@ -43,9 +43,14 @@ run_as_user() {
     local uid=$1
     local bus_sock="$XDG_RUNTIME_DIR/bus"
     local env_file="$XDG_RUNTIME_DIR/gamescope-environment"
+    local pid_file="$XDG_RUNTIME_DIR/gaming-session.pid"
+    local shutdown_sentinel="$XDG_RUNTIME_DIR/steam-shutdown-sentinel"
+    local reboot_sentinel="$XDG_RUNTIME_DIR/steam-reboot-sentinel"
+    local gaming_dbus=/usr/local/lib/locachy/gaming-dbus
     local log_file="/run/locachy/gaming.log"
     local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
-    local dbus_pid= gs_pid= mango_pid= steam_pid= cleanup_done=0
+    local dbus_pid= gdbus_pid= gs_pid= mango_pid= steam_pid= cleanup_done=0
+    local exit_requested=0
     local i rc gs_rc steam_status env_ready=0
 
     if [ ! -L "$log_file" ] && [ -f "$log_file" ] && [ -w "$log_file" ]; then
@@ -104,18 +109,31 @@ run_as_user() {
             mango_pid=
         fi
         stop_gamescope
+        if [ -n "$gdbus_pid" ]; then
+            kill -TERM "$gdbus_pid" 2>/dev/null || true
+            wait "$gdbus_pid" 2>/dev/null || true
+            gdbus_pid=
+        fi
         if [ -n "$dbus_pid" ]; then
             kill -TERM "$dbus_pid" 2>/dev/null || true
             wait "$dbus_pid" 2>/dev/null || true
             dbus_pid=
         fi
+        rm -f "$pid_file" "$shutdown_sentinel" "$reboot_sentinel"
     }
 
     trap cleanup EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
+    trap 'exit_requested=1' USR1
 
-    rm -f "$bus_sock" "$env_file"
+    export STEAMOS_STEAM_SHUTDOWN_SENTINEL="$shutdown_sentinel"
+    export STEAMOS_STEAM_REBOOT_SENTINEL="$reboot_sentinel"
+    export LOCACHY_GAMING_SESSION_PID=$$
+    rm -f "$bus_sock" "$env_file" "$pid_file" "$shutdown_sentinel" "$reboot_sentinel"
+    install -m 0600 /dev/null "$pid_file"
+    printf '%s\n' "$$" >"$pid_file"
+
     "${drop[@]}" dbus-daemon --session --address="unix:path=$bus_sock" --nofork --nopidfile &
     dbus_pid=$!
     for ((i = 0; i < 200; i++)); do
@@ -132,6 +150,11 @@ run_as_user() {
     done
     [ -S "$bus_sock" ] || die "session dbus-daemon did not create $bus_sock in time"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_sock"
+
+    if [ -x "$gaming_dbus" ]; then
+        "${drop[@]}" "$gaming_dbus" "$$" &
+        gdbus_pid=$!
+    fi
 
     setsid /usr/lib/steamos/gamescope-session &
     gs_pid=$!
@@ -176,12 +199,34 @@ run_as_user() {
     fi
 
     steam_status=0
-    "${drop[@]}" /usr/lib/steamos/steam-launcher &
-    steam_pid=$!
-    wait -n "$steam_pid" "$gs_pid" || steam_status=$?
-    if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
-        wait "$steam_pid" || steam_status=$?
-        steam_pid=
+    if [ "$exit_requested" = 0 ]; then
+        "${drop[@]}" /usr/lib/steamos/steam-launcher &
+        steam_pid=$!
+    fi
+    if [ "$exit_requested" = 0 ]; then
+        wait -n "$steam_pid" "$gs_pid" || steam_status=$?
+        if [ "$exit_requested" = 0 ] && { ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; }; then
+            wait "$steam_pid" || steam_status=$?
+            steam_pid=
+        fi
+    fi
+
+    if [ "$exit_requested" = 1 ]; then
+        if [ -n "$steam_pid" ] && [ -e "/proc/$steam_pid" ] && ! is_zombie "$steam_pid"; then
+            "${drop[@]}" steam -shutdown </dev/null >/dev/null 2>&1 &
+            for ((i = 0; i < 100; i++)); do
+                if ! [ -e "/proc/$steam_pid" ] || is_zombie "$steam_pid"; then
+                    break
+                fi
+                sleep 0.1
+            done
+        fi
+        cleanup
+        exit 0
+    fi
+
+    if [ -e "$shutdown_sentinel" ] || [ -e "$reboot_sentinel" ]; then
+        steam_status=0
     fi
 
     cleanup

@@ -19349,3 +19349,97 @@ msgstr ""
 #: progs/view.c
 msgid "Show more details..."
 msgstr ""
+
+#. TRANSLATORS: %d is open window/tray count on a compact taskbar switcher button; keep short.
+#: progs/bar.c
+#, c-format
+msgid "Win %d"
+msgstr ""
+
+#. TRANSLATORS: compact taskbar button hint: opens window overview; keep short.
+#: progs/bar.c
+msgid "Switch"
+msgstr ""
+
+#: progs/settings.c
+msgid "Touchpad Scrolling"
+msgstr ""
+
+#: progs/settings.c
+msgid "auto (device default)"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Touchpad scrolling set to auto (device default); round-touchpad quirk "
+"changes apply from the next display start."
+msgstr ""
+
+#: progs/settings.c
+msgid "two-finger"
+msgstr ""
+
+#: progs/settings.c
+msgid "Every touchpad scrolls with two fingers."
+msgstr ""
+
+#: progs/settings.c
+msgid "edge (linear)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Every touchpad uses linear edge scrolling."
+msgstr ""
+
+#: progs/settings.c
+msgid "circular (outer ring)"
+msgstr ""
+
+#: progs/settings.c
+msgid ""
+"Every touchpad uses circular outer-ring scrolling: programs after home, the "
+"shared display from its next start."
+msgstr ""
+
+#: progs/settings.c
+msgid "Touchpad scrolling turned off."
+msgstr ""
+
+#: progs/settings.c
+msgid "Circular scroll range"
+msgstr ""
+
+#: progs/settings.c
+msgid "Circular scroll dwell"
+msgstr ""
+
+#: progs/settings.c
+msgid "Middle-button Scrolling"
+msgstr ""
+
+#: progs/settings.c
+msgid "Middle-button scrolling set to device default."
+msgstr ""
+
+#: progs/settings.c
+msgid "Middle-button scrolling on for mice and pointing devices."
+msgstr ""
+
+#: progs/settings.c
+msgid "Middle-button scrolling turned off."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Finishing Maintenance Windows setup on %.40s..."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "tail partitions on %.32s (Enter: finish)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "not created (last shrink: %.48s)"
+msgstr ""

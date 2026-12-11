@@ -19636,6 +19636,104 @@ msgstr "显示较少详情"
 msgid "Show more details..."
 msgstr "显示更多详情..."
 
+#. TRANSLATORS: %d is open window/tray count on a compact taskbar switcher button; keep short.
+#: progs/bar.c
+#, c-format
+msgid "Win %d"
+msgstr "窗 %d"
+
+#. TRANSLATORS: compact taskbar button hint: opens window overview; keep short.
+#: progs/bar.c
+msgid "Switch"
+msgstr "切换"
+
+#: progs/settings.c
+msgid "Touchpad Scrolling"
+msgstr "触摸板滚动"
+
+#: progs/settings.c
+msgid "auto (device default)"
+msgstr "自动（按设备默认）"
+
+#: progs/settings.c
+msgid ""
+"Touchpad scrolling set to auto (device default); round-touchpad quirk "
+"changes apply from the next display start."
+msgstr ""
+"触摸板滚动已设为自动（按设备默认）；圆形触摸板配置变更将在下次启动显示后生"
+"效。"
+
+#: progs/settings.c
+msgid "two-finger"
+msgstr "双指滚动"
+
+#: progs/settings.c
+msgid "Every touchpad scrolls with two fingers."
+msgstr "所有触摸板均使用双指滚动。"
+
+#: progs/settings.c
+msgid "edge (linear)"
+msgstr "边缘滚动（直线）"
+
+#: progs/settings.c
+msgid "Every touchpad uses linear edge scrolling."
+msgstr "所有触摸板均使用标准直线边缘滚动。"
+
+#: progs/settings.c
+msgid "circular (outer ring)"
+msgstr "圆形滚动（外圈）"
+
+#: progs/settings.c
+msgid ""
+"Every touchpad uses circular outer-ring scrolling: programs after home, the "
+"shared display from its next start."
+msgstr ""
+"所有触摸板均使用外圈圆形滚动：直连程序在回到主页后生效，共享桌面在下次启动后"
+"生效。"
+
+#: progs/settings.c
+msgid "Touchpad scrolling turned off."
+msgstr "已关闭触摸板滚动。"
+
+#: progs/settings.c
+msgid "Circular scroll range"
+msgstr "圆形滚动范围"
+
+#: progs/settings.c
+msgid "Circular scroll dwell"
+msgstr "圆形滚动停留时间"
+
+#: progs/settings.c
+msgid "Middle-button Scrolling"
+msgstr "中键滚动"
+
+#: progs/settings.c
+msgid "Middle-button scrolling set to device default."
+msgstr "中键滚动已设为按设备默认。"
+
+#: progs/settings.c
+msgid "Middle-button scrolling on for mice and pointing devices."
+msgstr "已为鼠标与指点设备启用中键滚动。"
+
+#: progs/settings.c
+msgid "Middle-button scrolling turned off."
+msgstr "已关闭中键滚动。"
+
+#: progs/settings.c
+#, c-format
+msgid "Finishing Maintenance Windows setup on %.40s..."
+msgstr "正在完成 %.40s 上的维护用 Windows 配置……"
+
+#: progs/settings.c
+#, c-format
+msgid "tail partitions on %.32s (Enter: finish)"
+msgstr "%.32s 已有尾部分区（Enter：完成配置）"
+
+#: progs/settings.c
+#, c-format
+msgid "not created (last shrink: %.48s)"
+msgstr "未创建（上次压缩失败：%.48s）"
+
 #~ msgid "No"
 #~ msgstr "否"
 

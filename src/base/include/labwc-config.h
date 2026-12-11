@@ -4,6 +4,18 @@
 #include <stddef.h>
 
 enum labwc_click_mode { LABWC_CLICK_DEFAULT, LABWC_CLICK_TAP, LABWC_CLICK_POINTING };
+enum labwc_touchpad_scroll {
+    LABWC_TP_SCROLL_AUTO = 0,
+    LABWC_TP_SCROLL_TWOFINGER,
+    LABWC_TP_SCROLL_EDGE,
+    LABWC_TP_SCROLL_CIRCULAR,
+    LABWC_TP_SCROLL_NONE,
+};
+enum labwc_middle_scroll {
+    LABWC_MID_SCROLL_AUTO = 0,
+    LABWC_MID_SCROLL_ON,
+    LABWC_MID_SCROLL_OFF,
+};
 struct labwc_render_spec {
     const char *template_path;
     /* Comma/space-separated key specs. NULL uses key defaults, except IME:
@@ -12,6 +24,8 @@ struct labwc_render_spec {
     int full; /* false: key bindings only (seat fallback) */
     int pointer_speed_tenths;
     enum labwc_click_mode clicks;
+    enum labwc_touchpad_scroll touchpad_scroll;
+    enum labwc_middle_scroll middle_scroll;
     const char *touch_output;
     void (*bad_key)(const char *rc_key, const char *key, void *arg);
     void *arg;

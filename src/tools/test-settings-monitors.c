@@ -111,8 +111,7 @@ static void fixture_unique_rows(void)
     }
     for (int idx = 0; idx < SR_COUNT + nruntime; idx++) {
         const struct setting_row *r = idx < SR_COUNT ? setting_spec(idx) : setting_row_at(idx);
-        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE &&
-                      (!(r->flags & SF_TRACKPOINT) || tp_present));
+        int visible = idx >= SR_COUNT || (r && r->provider == SP_SINGLE && setting_row_shown(r));
         assert(counts[idx] == visible);
     }
     category = saved;
@@ -272,6 +271,7 @@ static int fake_fwupd, fwupd_asked;
 static const char *fake_tpm_status; /* locachy-tpm status --json, as it says it (NULL: not installed) */
 static const char *fake_duress_status; /* locachy-duress status, as it says it (NULL: not installed) */
 static const char *fake_storage_status; /* locachy-storage status --json (NULL: not installed) */
+static const char *fake_winmaint_status; /* locachy-winmaint status --json (NULL: unavailable) */
 static const char *fake_model_status; /* locachy-battery-model status --json (NULL: unavailable) */
 static int duress_clears, duress_term_calls;
 
@@ -303,6 +303,9 @@ static void command_output(char *const argv[], char *buf, size_t size)
     } else if (strcmp(argv[0], LOCACHY_STORAGE) == 0 && argv[1] && !strcmp(argv[1], "status") &&
                argv[2] && !strcmp(argv[2], "--json") && !argv[3]) {
         snprintf(buf, size, "%s", fake_storage_status ? fake_storage_status : "");
+    } else if (strcmp(argv[0], LOCACHY_WINMAINT) == 0 && argv[1] && !strcmp(argv[1], "status") &&
+               argv[2] && !strcmp(argv[2], "--json") && !argv[3]) {
+        snprintf(buf, size, "%s", fake_winmaint_status ? fake_winmaint_status : "");
     } else if (strcmp(argv[0], HW_LD_SO) == 0 && argv[1] && !strcmp(argv[1], "--help") && !argv[2]) {
         /* As glibc's loader says it: the levels of its glibc-hwcaps directories this CPU runs. */
         snprintf(buf, size, "Subdirectories of glibc-hwcaps directories, in priority order:\n"
@@ -682,6 +685,7 @@ static int fixture_access(const char *path, int mode)
     if (!strcmp(path, "/usr/local/bin/locachy-tpm")) return fake_tpm_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_DURESS)) return fake_duress_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_STORAGE)) return fake_storage_status ? 0 : -1;
+    if (!strcmp(path, LOCACHY_WINMAINT)) return fake_winmaint_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_BATTERY_MODEL)) return fake_model_status ? 0 : -1;
     if (!strcmp(path, LOCACHY_WINISO)) return -1;
     if (!strcmp(path, SSH_ADMIN_CMD)) return -1;
@@ -1230,9 +1234,12 @@ static void quirks_text(char *text, size_t size)
     if (f) fclose(f);
 }
 
-/* Touchpad Circular Scrolling: rc.conf's line and a section of libinput's file
- * for local quirks, the rest of the file kept; round touchpads (none written),
- * on, off, round again; the file goes when only the section was in it. */
+static char *labwc_fragment(const char *template);
+
+/* Touchpad Scrolling and Middle-button Scrolling: rc.conf lines, labwc
+ * <device>/<device category="touchpad"> rendering, and libinput's local quirks
+ * (the rest of the file kept; circular-only width/dwell hidden unless circular
+ * scrolling is chosen or customized). */
 static void circular_step(int dir, const char *rc, const char *note, const char *theirs, const char *section)
 {
     char text[1024], expected[1024];
@@ -1246,41 +1253,106 @@ static void circular_step(int dir, const char *rc, const char *note, const char 
 static void test_circular(void)
 {
     static const char theirs[] = "[A tablet of theirs]\nMatchName=*Tablet*\nAttrPressureRange=10:8\n";
+    static const char libinput_tpl[] =
+        "  <libinput>\n"
+        "    <device>\n"
+        "      <scrollMethod></scrollMethod>\n"
+        "      <scrollButton></scrollButton>\n"
+        "    </device>\n"
+        "    <device category=\"touchpad\">\n"
+        "      <scrollMethod></scrollMethod>\n"
+        "    </device>\n"
+        "  </libinput>\n";
 #define CIRCULAR_TEXT(value) "[LOCachy touchpad circular scrolling]\n" \
-    "# settings: Touchpad Circular Scrolling (rc.conf touchpad_circular)\n" \
+    "# settings: Touchpad Scrolling (rc.conf touchpad_scroll)\n" \
     "MatchUdevType=touchpad\nModelCircularTouchpad=" value "\n"
     static const char on[] = CIRCULAR_TEXT("1"), off[] = CIRCULAR_TEXT("0");
-    char text[1024], path[1400];
+    char text[1024], path[1400], *xml;
     snprintf(path, sizeof path, "%s/local-overrides.quirks", root);
-    assert(setting_category(SR_CIRC) == CAT_INPUT && setting_category(SR_BLANK) == CAT_POWER);
+    assert(setting_category(SR_CIRC) == CAT_INPUT && setting_category(SR_MID_SCROLL) == CAT_INPUT &&
+           setting_category(SR_BLANK) == CAT_POWER);
+    /* Legacy touchpad_circular fallback when touchpad_scroll is absent. */
+    tp_scroll = LABWC_TP_SCROLL_AUTO; tp_scroll_seen = 0;
+    on_rc("touchpad_circular", "1", NULL);
+    assert(tp_scroll == LABWC_TP_SCROLL_CIRCULAR);
     on_rc("touchpad_circular", "0", NULL);
-    assert(circular == 0);
+    assert(tp_scroll == LABWC_TP_SCROLL_TWOFINGER);
     on_rc("touchpad_circular", "yes", NULL);
-    assert(circular == -1);
+    assert(tp_scroll == LABWC_TP_SCROLL_AUTO);
+    on_rc("touchpad_scroll", "edge", NULL);
+    assert(tp_scroll == LABWC_TP_SCROLL_EDGE && tp_scroll_seen);
+    on_rc("touchpad_circular", "1", NULL);
+    assert(tp_scroll == LABWC_TP_SCROLL_EDGE); /* explicit touchpad_scroll wins */
+    on_rc("touchpad_scroll", "auto", NULL);
+    assert(tp_scroll == LABWC_TP_SCROLL_AUTO);
     assert(apply_circular() == 0); /* as at boot (settings --apply) */
     quirks_text(text, sizeof text);
-    assert(!text[0]); /* round touchpads: no file made */
+    assert(!text[0]); /* auto: no file made */
     file_text("local-overrides.quirks", theirs);
     selected = SR_CIRC;
-    circular_step(+1, "touchpad_circular=1;", "Every touchpad scrolls around", theirs, on);
+    circular_step(+1, "touchpad_scroll=twofinger;", "two fingers", theirs, off);
+    xml = labwc_fragment(libinput_tpl);
+    assert(strstr(xml, "<scrollMethod>twofinger</scrollMethod>") && !strstr(xml, "onbutton"));
+    free(xml);
+    circular_step(+1, "touchpad_scroll=edge;", "linear edge scrolling", theirs, off);
+    xml = labwc_fragment(libinput_tpl);
+    assert(strstr(xml, "<scrollMethod>edge</scrollMethod>"));
+    free(xml);
+    circular_step(+1, "touchpad_scroll=circular;", "circular outer-ring", theirs, on);
     assert(apply_circular() == 0); /* at boot: the same file */
     quirks_text(text, sizeof text);
     assert(strstr(text, on));
-    circular_step(+1, "touchpad_circular=0;", "two fingers", theirs, off);
-    circular_step(+1, "touchpad_circular=(none);", "Round touchpads", theirs, "");
-    circular_step(-1, "touchpad_circular=0;", "two fingers", theirs, off); /* no second blank line */
-    circular_step(-1, "touchpad_circular=1;", "Every touchpad", theirs, on);
+    xml = labwc_fragment(libinput_tpl);
+    assert(!strstr(xml, "<scrollMethod>"));
+    free(xml);
+    circular_step(+1, "touchpad_scroll=none;", "turned off", theirs, off);
+    xml = labwc_fragment(libinput_tpl);
+    assert(strstr(xml, "<scrollMethod>none</scrollMethod>"));
+    free(xml);
+    circular_step(+1, "touchpad_scroll=auto;", "auto (device default)", theirs, "");
+    /* Removing only our section deletes the local quirks file when empty. */
     file_text("local-overrides.quirks", on);
-    fixture_commit(-1);
-    assert(circular == -1 && access(path, F_OK) != 0);
+    tp_scroll = LABWC_TP_SCROLL_NONE;
+    fixture_commit(+1);
+    assert(tp_scroll == LABWC_TP_SCROLL_AUTO && access(path, F_OK) != 0);
+    /* Circular-only width/dwell rows are hidden unless circular mode is active. */
     int page_before = settings_page;
     settings_page = 1;
     in_page = 1;
+    entries_dirty = 1;
     draw();
-    assert(category == CAT_INPUT && canvas_has("Mouse & Touchpad") && canvas_has("Touchpad Circular Scrolling") &&
-           canvas_has("< round touchpads >"));
+    assert(category == CAT_INPUT && canvas_has("Mouse & Touchpad") && canvas_has("Touchpad Scrolling") &&
+           canvas_has("< auto (device default) >") && canvas_has("Middle-button Scrolling") &&
+           !canvas_has("Circular scroll range") && !canvas_has("Circular scroll dwell"));
+    tp_scroll = LABWC_TP_SCROLL_CIRCULAR;
+    entries_dirty = 1;
+    draw();
+    assert(canvas_has("< circular (outer ring) >") && canvas_has("Circular scroll range") &&
+           canvas_has("Circular scroll dwell"));
     in_page = 0;
     settings_page = page_before;
+    tp_scroll = LABWC_TP_SCROLL_AUTO;
+    /* Middle-button scrolling cycles auto -> on -> off -> auto and renders <device> only. */
+    selected = SR_MID_SCROLL;
+    rc_log[0] = '\0';
+    fixture_commit(+1);
+    assert(mid_scroll == LABWC_MID_SCROLL_ON && strstr(rc_log, "middle_button_scroll=on;"));
+    xml = labwc_fragment(libinput_tpl);
+    assert(strstr(xml, "<scrollMethod>onbutton</scrollMethod>") && strstr(xml, "<scrollButton>274</scrollButton>"));
+    free(xml);
+    rc_log[0] = '\0';
+    fixture_commit(+1);
+    assert(mid_scroll == LABWC_MID_SCROLL_OFF && strstr(rc_log, "middle_button_scroll=off;"));
+    xml = labwc_fragment(libinput_tpl);
+    assert(strstr(xml, "<scrollMethod>none</scrollMethod>") && !strstr(xml, "<scrollButton>"));
+    free(xml);
+    rc_log[0] = '\0';
+    fixture_commit(+1);
+    assert(mid_scroll == LABWC_MID_SCROLL_AUTO && strstr(rc_log, "middle_button_scroll=auto;"));
+    xml = labwc_fragment(libinput_tpl);
+    assert(!strstr(xml, "<scrollMethod>") && !strstr(xml, "<scrollButton>"));
+    free(xml);
+    /* Circular scroll width and dwell remain independently adjustable. */
     assert(circular_width == 25 && circular_delay == 300);
     selected = SR_CIRC_WIDTH;
     fixture_commit(-1);
@@ -1299,9 +1371,12 @@ static void test_circular(void)
     assert(circular_width == 24 && circular_width_set && strstr(notice, "Cannot write"));
     circular_width = 25; circular_delay = 300;
     circular_width_set = circular_delay_set = 0;
+    tp_scroll = LABWC_TP_SCROLL_AUTO; tp_scroll_seen = 0;
+    mid_scroll = LABWC_MID_SCROLL_AUTO;
+    entries_dirty = 1;
     assert(apply_circular() == 0);
-    puts("PASS touchpad circular scrolling: round touchpads (none written), on, off; a section of libinput's "
-         "local quirks, the rest kept; width and dwell independently adjustable");
+    puts("PASS touchpad scrolling and middle-button scrolling: auto/twofinger/edge/circular/none, "
+         "legacy touchpad_circular fallback, circular row visibility, labwc XML profiles, and width/dwell");
 }
 
 static void mkp(const char *rel);
@@ -1419,7 +1494,7 @@ static void test_touchpad_clicks(void)
     "MatchUdevType=touchpad\nMatchBus=bluetooth\nMatchVendor=0x05AC\nMatchProduct=0x0265\n" \
     "MatchName=Odd *1 * *pad*\nAttrEventCode=-BTN_LEFT\n"
 #define CIRCULAR_ON "[LOCachy touchpad circular scrolling]\n" \
-    "# settings: Touchpad Circular Scrolling (rc.conf touchpad_circular)\n" \
+    "# settings: Touchpad Scrolling (rc.conf touchpad_scroll)\n" \
     "MatchUdevType=touchpad\nModelCircularTouchpad=1\n"
     static const char at_once[] = "programs after home, the shared display at once.";
     static const char restart[] = "programs after home, the shared display from its next start.";
@@ -1468,7 +1543,7 @@ static void test_touchpad_clicks(void)
     assert(!strcmp(text, expected));
     /* The circular row's section beside them; leaving "pointing" removes
      * only these. */
-    circular = 1;
+    tp_scroll = LABWC_TP_SCROLL_CIRCULAR;
     assert(apply_circular() == 0);
     snprintf(expected, sizeof expected, "%s\n%s\n%s\n%s", theirs, CLICKPAD_TEXT, ODD_TEXT, CIRCULAR_ON);
     quirks_text(text, sizeof text);
@@ -1507,7 +1582,7 @@ static void test_touchpad_clicks(void)
     in_page = 0;
     settings_page = page_before;
     clicks = CLICKS_TAP;
-    circular = -1;
+    tp_scroll = LABWC_TP_SCROLL_AUTO;
     assert(apply_clicks(NULL) == 0 && apply_circular() == 0);
     quirks_text(text, sizeof text);
     assert(!strstr(text, "[LOCachy"));
@@ -1515,6 +1590,40 @@ static void test_touchpad_clicks(void)
     assert(unlink(from) == 0);
     puts("PASS touchpad clicks: tap and press, press only, pointing only; labwc's tap and click method; a "
          "libinput section per clickpad only, kept while pointing only stays, removed with it, the rest kept");
+}
+
+/* Maintenance Windows status: unfinalized tail partitions and last shrink
+ * errors are surfaced honestly on SR_WIN_STATUS, and Enter finishes setup on
+ * the disk holding the unfinalized tail triplet. */
+static void test_winmaint_status(void)
+{
+    char line[256];
+    fake_winmaint_status =
+        "{\"configured\":false,\"shrink_plan_armed\":false,\"lock_held\":false,"
+        "\"unfinalized_disk\":\"/dev/nvme0n1\",\"last_shrink_error\":\"partx_failed_1\","
+        "\"candidate_disks\":[]}";
+    winmaint_load_targets();
+    assert(!winmaint_created && !strcmp(winmaint_unfinalized_disk, "/dev/nvme0n1") &&
+           !strcmp(winmaint_last_shrink_err, "partx_failed_1"));
+    item_text(SR_WIN_STATUS, line, sizeof line);
+    assert(strstr(line, "tail partitions on /dev/nvme0n1 (Enter: finish)"));
+    jobs_double_last[0] = '\0';
+    winmaint_job = 0;
+    winmaint_status_row();
+    assert(winmaint_job != 0 && strstr(jobs_double_last, "winmaint-create --size-gib 48 --disk /dev/nvme0n1") &&
+           strstr(notice, "Finishing Maintenance Windows setup on /dev/nvme0n1"));
+    winmaint_job = 0;
+    fake_winmaint_status =
+        "{\"configured\":false,\"shrink_plan_armed\":false,\"lock_held\":false,"
+        "\"unfinalized_disk\":null,\"last_shrink_error\":\"fsck_failed_4\","
+        "\"candidate_disks\":[]}";
+    winmaint_load_targets();
+    assert(!winmaint_created && !winmaint_unfinalized_disk[0] && !strcmp(winmaint_last_shrink_err, "fsck_failed_4"));
+    item_text(SR_WIN_STATUS, line, sizeof line);
+    assert(strstr(line, "not created (last shrink: fsck_failed_4)"));
+    fake_winmaint_status = NULL;
+    winmaint_unfinalized_disk[0] = winmaint_last_shrink_err[0] = '\0';
+    puts("PASS winmaint status: unfinalized tail triplet surfaces recovery action and last shrink error");
 }
 
 /* key_get for choose_key: keys[] with the modifiers held at each and the
@@ -5199,6 +5308,7 @@ int main(int argc, char **argv)
     test_pages();
     test_display_rotation();
     test_tablet_mode();
+    test_winmaint_status();
     /* Line editing in prompts: cursor movement, Delete and Ctrl+U; Ctrl+A
      * selects it all (what is typed replaces it), Home is the start. */
     char edited[64] = "abc";

@@ -1811,10 +1811,39 @@ fi
         steam_stub = stub_bin / "steam"
         steam_stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{steam_log}'\n", encoding="utf-8")
         steam_stub.chmod(0o755)
-        res = subprocess.run(["bash", str(select_path), "plasma"], capture_output=True, text=True,
-                             env=dict(os.environ, PATH=f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"))
+        runtime = work / "runtime"
+        runtime.mkdir(mode=0o700)
+        stub_env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime),
+                        PATH=f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
+        # Outside gaming-session (no pid file): a detached steam -shutdown.
+        res = subprocess.run(["bash", str(select_path), "plasma"], capture_output=True, text=True, env=stub_env)
         self.assertEqual(res.returncode, 0, res.stderr)
+        deadline = time.monotonic() + 5
+        while not (steam_log.exists() and steam_log.read_text(encoding="utf-8")) and time.monotonic() < deadline:
+            time.sleep(0.05)
         self.assertEqual(steam_log.read_text(encoding="utf-8"), "-shutdown\n")
+        # Inside gaming-session: SIGUSR1 to the pid it recorded, and no steam call.
+        steam_log.unlink()
+        ready = runtime / "waiter.ready"
+        waiter = subprocess.Popen(["python3", "-c",
+                                   "import pathlib,signal,sys\n"
+                                   "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})\n"
+                                   "pathlib.Path(sys.argv[1]).touch()\n"
+                                   "signal.sigwait({signal.SIGUSR1})\nsys.exit(7)", str(ready)],
+                                  start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            (runtime / "gaming-session.pid").write_text(f"{waiter.pid}\n", encoding="utf-8")
+            res = subprocess.run(["bash", str(select_path), "desktop"], capture_output=True, text=True, env=stub_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(waiter.wait(timeout=5), 7)
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+                waiter.wait()
+        self.assertFalse(steam_log.exists())
 
         # Fail closed when upstream package() shape changes.
         bad_state = self.root / "gs-bad-state"

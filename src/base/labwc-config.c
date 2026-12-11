@@ -31,7 +31,27 @@ static int xml_text(FILE *out, const char *value)
     return 0;
 }
 
-static int render_line(FILE *out, char *line, const struct labwc_render_spec *s)
+static const char *scroll_method_value(const struct labwc_render_spec *s, int in_touchpad)
+{
+    if (in_touchpad) {
+        switch (s->touchpad_scroll) {
+        case LABWC_TP_SCROLL_TWOFINGER: return "twofinger";
+        case LABWC_TP_SCROLL_EDGE: return "edge";
+        case LABWC_TP_SCROLL_NONE: return "none";
+        case LABWC_TP_SCROLL_AUTO:
+        case LABWC_TP_SCROLL_CIRCULAR: return NULL;
+        }
+        return NULL;
+    }
+    switch (s->middle_scroll) {
+    case LABWC_MID_SCROLL_ON: return "onbutton";
+    case LABWC_MID_SCROLL_OFF: return "none";
+    case LABWC_MID_SCROLL_AUTO: return NULL;
+    }
+    return NULL;
+}
+
+static int render_line(FILE *out, char *line, const struct labwc_render_spec *s, int in_touchpad)
 {
     const struct { const char *mark, *rc, *value; } keys[] = {
         { "key=\"TERMINAL-KEY\"", "key_terminal", s->terminal },
@@ -67,33 +87,36 @@ static int render_line(FILE *out, char *line, const struct labwc_render_spec *s)
         if (error) { errno = error; return -1; }
         return 0;
     }
-    if (s->full) {
-        char speed[48];
-        int v = s->pointer_speed_tenths;
-        snprintf(speed, sizeof speed, "%s%d.%d", v < 0 ? "-" : "", abs(v / 10), abs(v % 10));
-        const struct { const char *tag, *end, *value; int empty_only; } tags[] = {
-            { "<pointerSpeed>", "</pointerSpeed>", speed, 0 },
-            { "<tap>", "</tap>", s->clicks == LABWC_CLICK_TAP ? "yes" : "no", 0 },
-            { "<clickMethod>", "</clickMethod>", s->clicks == LABWC_CLICK_POINTING ? "none" : NULL, 1 },
-            { "<mapToOutput>", "</mapToOutput>", s->touch_output, 1 },
-        };
-        for (size_t i = 0; i < sizeof tags / sizeof tags[0]; i++) {
-            char *begin = strstr(line, tags[i].tag);
-            if (!begin) continue;
-            begin += strlen(tags[i].tag);
-            const char *end = strstr(begin, tags[i].end);
-            if (!end || (tags[i].empty_only && end != begin)) continue;
-            if (!tags[i].value || !*tags[i].value) return 0;
-            size_t n = (size_t)(begin - line);
-            return fwrite(line, 1, n, out) == n && xml_text(out, tags[i].value) == 0 && fputs(end, out) != EOF ? 0 : -1;
-        }
+    char speed[48];
+    int v = s->pointer_speed_tenths;
+    snprintf(speed, sizeof speed, "%s%d.%d", v < 0 ? "-" : "", abs(v / 10), abs(v % 10));
+    const struct { const char *tag, *end, *value; int empty_only; } tags[] = {
+        { "<pointerSpeed>", "</pointerSpeed>", speed, 0 },
+        { "<tap>", "</tap>", s->clicks == LABWC_CLICK_TAP ? "yes" : "no", 0 },
+        { "<clickMethod>", "</clickMethod>", s->clicks == LABWC_CLICK_POINTING ? "none" : NULL, 1 },
+        { "<scrollMethod>", "</scrollMethod>", scroll_method_value(s, in_touchpad), 1 },
+        { "<scrollButton>", "</scrollButton>", !in_touchpad && s->middle_scroll == LABWC_MID_SCROLL_ON ? "274" : NULL, 1 },
+        { "<mapToOutput>", "</mapToOutput>", s->touch_output, 1 },
+    };
+    for (size_t i = 0; i < sizeof tags / sizeof tags[0]; i++) {
+        if (!s->full && !tags[i].empty_only) continue;
+        char *begin = strstr(line, tags[i].tag);
+        if (!begin) continue;
+        begin += strlen(tags[i].tag);
+        const char *end = strstr(begin, tags[i].end);
+        if (!end || (tags[i].empty_only && end != begin)) continue;
+        const char *value = s->full ? tags[i].value : NULL;
+        if (!value || !*value) return 0;
+        size_t n = (size_t)(begin - line);
+        return fwrite(line, 1, n, out) == n && xml_text(out, value) == 0 && fputs(end, out) != EOF ? 0 : -1;
     }
     return fputs(line, out) == EOF ? -1 : 0;
 }
 
 int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len)
 {
-    if (!s || !s->template_path || !xml || !len || s->clicks > LABWC_CLICK_POINTING) {
+    if (!s || !s->template_path || !xml || !len || s->clicks > LABWC_CLICK_POINTING ||
+        s->touchpad_scroll > LABWC_TP_SCROLL_NONE || s->middle_scroll > LABWC_MID_SCROLL_OFF) {
         errno = EINVAL;
         return -1;
     }
@@ -105,12 +128,15 @@ int labwc_render(const struct labwc_render_spec *s, char **xml, size_t *len)
     int error = out ? 0 : errno;
     char *line = NULL;
     size_t cap = 0;
+    int in_touchpad = 0;
     while (!error) {
         errno = 0;
         ssize_t n = getline(&line, &cap, in);
         if (n < 0) { if (!feof(in) || ferror(in)) error = errno ? errno : EIO; break; }
-        if (memchr(line, '\0', (size_t)n)) error = EINVAL;
-        else if (render_line(out, line, s) < 0) error = errno ? errno : EIO;
+        if (memchr(line, '\0', (size_t)n)) { error = EINVAL; break; }
+        if (strstr(line, "<device category=\"touchpad\">")) in_touchpad = 1;
+        else if (strstr(line, "</device>")) in_touchpad = 0;
+        if (render_line(out, line, s, in_touchpad) < 0) error = errno ? errno : EIO;
     }
     free(line);
     if (fclose(in) < 0 && !error) error = errno;

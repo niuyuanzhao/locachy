@@ -2592,6 +2592,269 @@ Bezeichner {wf_id}
             self.assertIn("expanded root filesystem", out2.getvalue())
         print("PASS LUKS2 reclaim defers root expansion cleanly and finalize-create expands online on next boot")
 
+    def test_37_finalize_create_ok_and_partx_pending_recovery(self):
+        # 1) status=ok: settles partitions, formats ESP/MSR, writes state.json & winmaint.conf,
+        # strips fallback, runs locachy-boot, and removes finalize.pending / shrink-plan / run status.
+        phys = self.make_phys_disk("r37-ok.img", size_gib=64, root_gib=8)
+        gpt0 = wm.parse_gpt_disk(phys)
+        p3 = gpt0["partitions"][2]
+        gpt1, triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
+        base = TMP / "r37-ok"
+        base.mkdir()
+        state_file = base / "state.json"
+        plan_file = base / "shrink-plan.conf"
+        run_status = base / "run-shrink.status"
+        var_status = base / "var-shrink.status"
+        fin_pending = base / "finalize.pending"
+        sys_root = base / "sysroot"
+        boot_stub = base / "locachy-boot"
+        boot_stub.write_text("#!/bin/sh\nexit 0\n")
+        boot_stub.chmod(0o755)
+        plan_file.write_text("version=1\n")
+        run_status.write_text(f"status=ok\ntriplet_created=1\ndisk={phys}\n")
+        fin_pending.write_text("pending\n")
+        root_info = {"root_fs_dev": "/dev/mapper/r37", "disk": str(phys), "partn": 3,
+                     "part_uuid": p3["part_guid"], "is_luks": True, "gpt": gpt1,
+                     "part_sectors": p3["sectors"], "part_end_lba": p3["end_lba"],
+                     "luks_payload_offset_sectors": 32768}
+        settled, boot_calls = [], []
+        real_format = wm.format_winmaint_esp_and_msr
+        real_run_cmd = wm.run_cmd
+
+        def fake_run(cmd, **kw):
+            if cmd and str(cmd[0]) == str(boot_stub):
+                boot_calls.append(list(cmd))
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return real_run_cmd(cmd, **kw)
+
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+             mock.patch.object(wm, "STATE_FILE", state_file), \
+             mock.patch.object(wm, "SYSTEM_ROOT", sys_root), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", plan_file), \
+             mock.patch.object(wm, "SHRINK_STATUS_RUN", run_status), \
+             mock.patch.object(wm, "SHRINK_STATUS_VAR", var_status), \
+             mock.patch.object(wm, "FINALIZE_PENDING_FILE", fin_pending), \
+             mock.patch.object(wm, "GROW_PENDING_FILE", base / "no-grow.pending"), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
+             mock.patch.object(wm, "_settle_partitions", side_effect=lambda d=None: settled.append(str(d))), \
+             mock.patch.object(wm, "format_winmaint_esp_and_msr",
+                               side_effect=lambda d, t, is_image=False: real_format(d, t, is_image=True)), \
+             mock.patch.object(wm, "_helper_path", return_value=boot_stub), \
+             mock.patch.object(wm, "run_cmd", side_effect=fake_run):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(wm.main(["finalize-create"]), 0)
+        self.assertEqual(settled, [str(phys)])
+        self.assertEqual(boot_calls, [[str(boot_stub)]])
+        self.assertTrue(state_file.is_file())
+        self.assertTrue((sys_root / wm.CONTAINER_CONF_REL).is_file())
+        self.assertFalse(plan_file.exists())
+        self.assertFalse(run_status.exists())
+        self.assertFalse(fin_pending.exists())
+        self.assertEqual(wm.load_state(state_file)["disk"], str(phys))
+
+        # 2) status=partx_pending / triplet_created=1 when kernel partition nodes are NOT visible yet:
+        # finalize-create must fail closed AND keep finalize.pending for the next boot.
+        base2 = TMP / "r37-partx"
+        base2.mkdir()
+        state_file2 = base2 / "state.json"
+        run_status2 = base2 / "run-shrink.status"
+        var_status2 = base2 / "var-shrink.status"
+        fin_pending2 = base2 / "finalize.pending"
+        sys_root2 = base2 / "sysroot"
+        run_status2.write_text("status=partx_pending\nreason=partx_failed_1\ntriplet_created=1\ndisk=/dev/fake0\n")
+        var_status2.write_text(run_status2.read_text())
+        fin_pending2.write_text("pending\n")
+        root_info2 = dict(root_info, disk="/dev/fake0")
+        err = io.StringIO()
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", base2 / "wm.lock"), \
+             mock.patch.object(wm, "STATE_FILE", state_file2), \
+             mock.patch.object(wm, "SYSTEM_ROOT", sys_root2), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", base2 / "no-plan"), \
+             mock.patch.object(wm, "SHRINK_STATUS_RUN", run_status2), \
+             mock.patch.object(wm, "SHRINK_STATUS_VAR", var_status2), \
+             mock.patch.object(wm, "FINALIZE_PENDING_FILE", fin_pending2), \
+             mock.patch.object(wm, "GROW_PENDING_FILE", base2 / "no-grow.pending"), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detect_root_layout", return_value=root_info2), \
+             mock.patch.object(wm, "parse_gpt_disk", return_value=gpt1), \
+             mock.patch.object(wm, "_settle_partitions"), \
+             mock.patch.object(wm, "_helper_path", return_value=base2 / "no-boot"), \
+             contextlib.redirect_stderr(err):
+            self.assertEqual(wm.main(["finalize-create"]), 1)
+        self.assertIn("not visible yet", err.getvalue())
+        self.assertTrue(fin_pending2.is_file())
+        self.assertTrue(run_status2.is_file())
+        self.assertFalse(state_file2.exists())
+
+        # On the next boot (after reboot, run_status gone, only finalize.pending + var_status remain),
+        # nodes exist and finalize-create recovers cleanly and removes finalize.pending.
+        run_status2.unlink()
+        var_status2.write_text(f"status=partx_pending\nreason=partx_failed_1\ntriplet_created=1\ndisk={phys}\n")
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", base2 / "wm.lock"), \
+             mock.patch.object(wm, "STATE_FILE", state_file2), \
+             mock.patch.object(wm, "SYSTEM_ROOT", sys_root2), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", base2 / "no-plan"), \
+             mock.patch.object(wm, "SHRINK_STATUS_RUN", run_status2), \
+             mock.patch.object(wm, "SHRINK_STATUS_VAR", var_status2), \
+             mock.patch.object(wm, "FINALIZE_PENDING_FILE", fin_pending2), \
+             mock.patch.object(wm, "GROW_PENDING_FILE", base2 / "no-grow.pending"), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
+             mock.patch.object(wm, "_settle_partitions"), \
+             mock.patch.object(wm, "format_winmaint_esp_and_msr",
+                               side_effect=lambda d, t, is_image=False: real_format(d, t, is_image=True)), \
+             mock.patch.object(wm, "_helper_path", return_value=base2 / "no-boot"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wm.main(["finalize-create"]), 0)
+        self.assertTrue(state_file2.is_file())
+        self.assertFalse(fin_pending2.exists())
+        print("PASS finalize-create handles status=ok and partx_pending/triplet_created=1, keeping finalize.pending until nodes appear")
+
+    def test_38_create_adopts_existing_triplet_without_wiping_installed_windows(self):
+        phys = self.make_phys_disk("r38-adopt.img", size_gib=64, root_gib=8)
+        gpt0 = wm.parse_gpt_disk(phys)
+        p3 = gpt0["partitions"][2]
+        gpt1, triplet = wm.append_tail_triplet_sfdisk(phys, 48, is_image=True)
+        wm.format_winmaint_esp_and_msr(phys, triplet, is_image=True)
+        offset = triplet["esp"]["start_lba"] * 512
+        spec = f"{phys}@@{offset}"
+        subprocess.run(["mmd", "-i", spec, "::/EFI", "::/EFI/BOOT", "::/EFI/Microsoft", "::/EFI/Microsoft/Boot"], check=True)
+        stub = TMP / "r38-boot.efi"
+        stub.write_bytes(b"MZ-win-installed")
+        subprocess.run(["mcopy", "-i", spec, str(stub), "::/EFI/Microsoft/Boot/bootmgfw.efi"], check=True)
+        subprocess.run(["mcopy", "-i", spec, str(stub), "::/EFI/BOOT/BOOTX64.EFI"], check=True)
+
+        base = TMP / "r38"
+        base.mkdir()
+        state_file = base / "state.json"
+        fin_pending = base / "finalize.pending"
+        fin_pending.write_text("pending\n")
+        root_info = {"root_fs_dev": "/dev/mapper/r38", "disk": str(phys), "partn": 3,
+                     "part_uuid": p3["part_guid"], "is_luks": True, "gpt": gpt1,
+                     "part_sectors": p3["sectors"], "part_end_lba": p3["end_lba"],
+                     "luks_payload_offset_sectors": 32768}
+        formatted = []
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+             mock.patch.object(wm, "state_path_for_root", return_value=state_file), \
+             mock.patch.object(wm, "write_container_conf") as write_conf, \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", base / "no-plan"), \
+             mock.patch.object(wm, "SHRINK_STATUS_RUN", base / "no-run"), \
+             mock.patch.object(wm, "FINALIZE_PENDING_FILE", fin_pending), \
+             mock.patch.object(wm, "GROW_PENDING_FILE", base / "no-grow"), \
+             mock.patch.object(wm, "live_medium_disks", return_value=set()), \
+             mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "_settle_partitions"), \
+             mock.patch.object(wm, "format_winmaint_esp_and_msr", side_effect=lambda *a, **kw: formatted.append(a)), \
+             mock.patch.object(wm, "_helper_path", return_value=base / "no-boot"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = wm.main(["create", "--size-gib", "48", "--no-boot-rebuild"])
+        self.assertEqual(rc, 0)
+        self.assertIn("finalized existing tail triplet", out.getvalue())
+        self.assertEqual(formatted, [], "must not wipe ESP when bootmgfw.efi is already installed")
+        self.assertTrue(state_file.is_file())
+        self.assertFalse(fin_pending.exists())
+        write_conf.assert_called_once()
+        # Fallback BOOTX64.EFI was stripped while bootmgfw.efi remained intact.
+        probe = wm.esp_boot_files(phys, offset_bytes=offset, strip_fallback=False)
+        self.assertTrue(probe["bootmgfw_present"])
+        boot_dir = subprocess.run(["mdir", "-a", "-b", "-i", spec, "::/EFI/BOOT"], capture_output=True, text=True)
+        self.assertNotIn("bootx64.efi", boot_dir.stdout.lower())
+        print("PASS create adopts an existing unfinalized tail triplet without wiping an installed Windows ESP")
+
+    def test_39_create_still_refuses_unrelated_partition_after_root(self):
+        img = TMP / "r39-extra.img"
+        with open(img, "wb") as f:
+            f.truncate(64 * 1024 * 1024 * 1024)
+        subprocess.run(["sfdisk", "-q", str(img)],
+                       input="label: gpt\n,512M,U\n,4G,S\n,40G,L\n,18G,L\n", text=True, check=True)
+        gpt = wm.parse_gpt_disk(img)
+        p3 = gpt["partitions"][2]
+        base = TMP / "r39"
+        base.mkdir()
+        root_info = {"root_fs_dev": "/dev/mapper/r39", "disk": str(img), "partn": 3,
+                     "part_uuid": p3["part_guid"], "is_luks": False, "gpt": gpt,
+                     "part_sectors": p3["sectors"], "part_end_lba": p3["end_lba"],
+                     "luks_payload_offset_sectors": None}
+        err = io.StringIO()
+        with mock.patch.object(wm, "is_root", return_value=True), \
+             mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+             mock.patch.object(wm, "state_path_for_root", return_value=base / "no-state.json"), \
+             mock.patch.object(wm, "live_medium_disks", return_value=set()), \
+             mock.patch.object(wm, "detect_root_layout", return_value=root_info), \
+             contextlib.redirect_stderr(err):
+            rc = wm.main(["create", "--size-gib", "48", "--no-boot-rebuild"])
+        self.assertEqual(rc, 1)
+        self.assertIn("root partition 3 is not the last partition", err.getvalue())
+        print("PASS create still refuses when an unrelated partition sits after root")
+
+    def test_40_create_prechecks_mkfs_fat_and_mtools_before_arming_shrink(self):
+        base = TMP / "r40"
+        base.mkdir()
+        plan = base / "shrink-plan.conf"
+        real_which = wm.shutil.which
+        for missing_tool in ("mkfs.fat", "mdir"):
+            err = io.StringIO()
+            with mock.patch.object(wm, "is_root", return_value=True), \
+                 mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+                 mock.patch.object(wm, "SHRINK_PLAN_FILE", plan), \
+                 mock.patch.object(wm, "detect_root_layout", side_effect=AssertionError("must fail before inspecting disk")), \
+                 mock.patch.object(wm.shutil, "which", side_effect=lambda t: None if t == missing_tool else real_which(t)), \
+                 contextlib.redirect_stderr(err):
+                rc = wm.main(["create", "--size-gib", "48"])
+            self.assertEqual(rc, 1)
+            self.assertIn(missing_tool, err.getvalue())
+            self.assertIn("winmaint", err.getvalue())
+            self.assertFalse(plan.exists())
+        print("PASS create fails closed before touching disk or arming shrink when mkfs.fat or mdir is missing")
+
+    def test_41_status_reports_unfinalized_disk_and_last_shrink_error(self):
+        base = TMP / "r41"
+        base.mkdir()
+        var_status = base / "shrink-last.status"
+        var_status.write_text("status=error\nreason=partx_failed_1\n")
+        cands = [{"path": "/dev/nvme0n1", "is_root": True, "has_maintenance_windows": True}]
+        with mock.patch.object(wm, "STATE_FILE", base / "no-state.json"), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", base / "no-plan"), \
+             mock.patch.object(wm, "SHRINK_STATUS_VAR", var_status), \
+             mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detect_root_layout", side_effect=RuntimeError("no root")), \
+             mock.patch.object(wm, "candidate_disks", return_value=cands):
+            out_json = io.StringIO()
+            with contextlib.redirect_stdout(out_json):
+                self.assertEqual(wm.main(["status", "--json"]), 0)
+            info = json.loads(out_json.getvalue())
+            self.assertFalse(info["configured"])
+            self.assertEqual(info["unfinalized_disk"], "/dev/nvme0n1")
+            self.assertEqual(info["last_shrink_error"], "partx_failed_1")
+
+            out_txt = io.StringIO()
+            with contextlib.redirect_stdout(out_txt):
+                self.assertEqual(wm.main(["status"]), 0)
+            self.assertIn("tail partitions present on /dev/nvme0n1", out_txt.getvalue())
+
+        # Without an unfinalized triplet, text status surfaces last_shrink_error.
+        with mock.patch.object(wm, "STATE_FILE", base / "no-state.json"), \
+             mock.patch.object(wm, "SHRINK_PLAN_FILE", base / "no-plan"), \
+             mock.patch.object(wm, "SHRINK_STATUS_VAR", var_status), \
+             mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+             mock.patch.object(wm, "vm_attached", return_value=False), \
+             mock.patch.object(wm, "detect_root_layout", side_effect=RuntimeError("no root")), \
+             mock.patch.object(wm, "candidate_disks", return_value=[]):
+            out_txt2 = io.StringIO()
+            with contextlib.redirect_stdout(out_txt2):
+                self.assertEqual(wm.main(["status"]), 0)
+            self.assertIn("last offline shrink failed: partx_failed_1", out_txt2.getvalue())
+        print("PASS status --json and text output report unfinalized_disk and last_shrink_error")
+
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)
 result = unittest.TextTestRunner(verbosity=0).run(suite)

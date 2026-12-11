@@ -317,6 +317,8 @@ int main(void)
     if (ctl >= 0) {
         control_send(ctl, "locked", 6, NULL, 0); /* on the screen: process 1 may let the machine sleep */
     }
+    int last_minute = (int)(time(NULL) / 60);
+    int last_osk_h = screen_osk_height();
     for (;;) {
         struct pollfd extra[NWAYS];
         struct way *of[NWAYS];
@@ -332,6 +334,7 @@ int main(void)
             }
         }
         int key = key_poll_many(extra, n, wait);
+        int dirty = (key == K_SHOWN || key == K_REPAINT);
         if (key != 0 && key != K_SHOWN && key != K_REPAINT) {
             active_at = base_monotonic_ms();
         }
@@ -340,12 +343,15 @@ int main(void)
         }
         for (size_t i = 0; i < n; i++) {
             struct way *w = of[i];
-            if (extra[i].revents && auth_read(&w->a) && w->a.done && way_ended(w)) {
-                for (int k = 0; k < NWAYS; k++) {
-                    auth_stop(&ways[k].a);
+            if (extra[i].revents && auth_read(&w->a)) {
+                dirty = 1;
+                if (w->a.done && way_ended(w)) {
+                    for (int k = 0; k < NWAYS; k++) {
+                        auth_stop(&ways[k].a);
+                    }
+                    ui_edit_wipe(&password);
+                    return 0;
                 }
-                ui_edit_wipe(&password);
-                return 0;
             }
         }
         for (int i = 0; i < NWAYS; i++) {
@@ -358,21 +364,35 @@ int main(void)
                     auth_stop(&w->a);
                     w->again_at = 0;
                     w->idle = 1;
+                    dirty = 1;
                 }
             } else if (w->idle) {
                 w->idle = 0;
                 start_way(w);
+                dirty = 1;
             } else if (!w->a.pid && w->again_at > 0 && base_monotonic_ms() >= w->again_at) {
                 start_way(w);
+                dirty = 1;
             }
         }
         if (submitted && ways[0].a.asking) {
             submitted = 0;
             type_key('\n');
+            dirty = 1;
         }
         if (key != 0 && key != K_SHOWN && key != K_POINTER && key != K_REPAINT) {
             type_key(key);
+            dirty = 1;
         }
-        screen_draw_outputs(screen_output_current(), draw_output, NULL);
+        int now_minute = (int)(time(NULL) / 60);
+        int cur_osk_h = screen_osk_height();
+        if (now_minute != last_minute || cur_osk_h != last_osk_h) {
+            last_minute = now_minute;
+            last_osk_h = cur_osk_h;
+            dirty = 1;
+        }
+        if (dirty) {
+            screen_draw_outputs(screen_output_current(), draw_output, NULL);
+        }
     }
 }

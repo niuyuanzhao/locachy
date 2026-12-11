@@ -19,17 +19,29 @@
     <dropShadows>yes</dropShadows>
   </theme>
   <libinput>
-    <!-- One device profile for all: labwc gives a device only the profile
-         that matches it best, so a touchpad one would leave this one out.
-         Tap to click (rc.conf touchpad_clicks: "no" for "press" and
-         "pointing") is set on touchpads only, the click method on
-         clickpads only; settings writes "none" for "pointing" (no soft
-         button areas) and leaves the line out otherwise. -->
+    <!-- labwc gives each device only the one profile that matches it best, so
+         pointerSpeed and naturalScroll are repeated in both profiles.
+         Default profile (mice, pointing sticks, non-touchpad pointers):
+         settings writes scrollMethod "onbutton" and scrollButton 274 when
+         middle_button_scroll="on", scrollMethod "none" when "off", and omits
+         both lines for "auto" (libinput's per-device default). -->
     <device>
+      <pointerSpeed>0.4</pointerSpeed>
+      <naturalScroll>no</naturalScroll>
+      <scrollMethod></scrollMethod>
+      <scrollButton></scrollButton>
+    </device>
+    <!-- Touchpad profile: tap to click (rc.conf touchpad_clicks: "no" for
+         "press" and "pointing"), clickMethod ("none" for "pointing", omitted
+         otherwise), and scrollMethod (rc.conf touchpad_scroll: "twofinger",
+         "edge", "none", or omitted for "auto" and "circular" so libinput
+         selects its own default or circular-scroll quirk). -->
+    <device category="touchpad">
       <pointerSpeed>0.4</pointerSpeed>
       <naturalScroll>no</naturalScroll>
       <tap>yes</tap>
       <clickMethod></clickMethod>
+      <scrollMethod></scrollMethod>
     </device>
   </libinput>
   <keyboard>

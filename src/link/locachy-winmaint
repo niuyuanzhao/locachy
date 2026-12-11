@@ -68,6 +68,7 @@ STATE_DIR = STATE_FILE.parent
 SHRINK_PLAN_FILE = STATE_DIR / "shrink-plan.conf"
 SHRINK_STATUS_RUN = Path("/run/winmaint-shrink.status")
 SHRINK_STATUS_VAR = STATE_DIR / "shrink-last.status"
+FINALIZE_PENDING_FILE = STATE_DIR / "finalize.pending"
 GROW_PENDING_FILE = STATE_DIR / "grow-root.pending"
 # The VM's uid owns VM_DIR (its UEFI variables and TPM state) and RUN_DIR (its
 # sockets and seed); vm-attach makes them. Root keeps ATTACH_DIR: the loop
@@ -294,6 +295,39 @@ def _settle_partitions(disk_path=None):
         run_cmd(["partx", "-u", str(disk_path)], check=False)
     if shutil.which("udevadm"):
         run_cmd(["udevadm", "settle"], check=False)
+
+
+def _require_format_tools(*, live=True):
+    tools = ("mkfs.fat", "mdir", "mdel") if live else ("mkfs.fat",)
+    missing = [t for t in tools if not shutil.which(t)]
+    if missing:
+        raise RuntimeError(f"missing required tools ({', '.join(missing)}): dosfstools (mkfs.fat) and mtools "
+                           "(mdir/mdel) are required; install the winmaint module in Settings")
+
+
+def _finalize_triplet(disk, gpt, triplet, root, *, root_arg, state_path, check_existing_esp):
+    """Settle kernel partition nodes, format ESP/MSR when needed, save state.json and winmaint.conf,
+    and strip any fallback loader on the Maintenance Windows ESP."""
+    _settle_partitions(disk)
+    esp_dev, msr_dev, _c_dev = triplet_devices(disk, triplet)
+    if _is_block_device_path(disk):
+        missing_nodes = [dev for dev in (esp_dev, msr_dev) if not os.path.exists(dev)]
+        if missing_nodes:
+            raise RuntimeError(f"partition device node(s) not visible yet ({', '.join(missing_nodes)}); "
+                               "a reboot may be required before finalization can complete")
+        esp_target, esp_off = esp_dev, 0
+    else:
+        esp_target, esp_off = disk, triplet["esp"]["start_lba"] * SECTOR_SIZE
+    refuse_while_attached("finalize-create")
+    already_installed = bool(
+        check_existing_esp and esp_boot_files(esp_target, offset_bytes=esp_off, strip_fallback=False)["bootmgfw_present"] is True)
+    if not already_installed:
+        format_winmaint_esp_and_msr(disk, triplet, is_image=False)
+    on_root = root is not None and os.path.realpath(disk) == os.path.realpath(root["disk"])
+    save_state(state_from_gpt(gpt, disk, on_root_disk=on_root,
+                              root_part_uuid=root["part_uuid"] if on_root else ""), state_path)
+    write_container_conf(root_arg)
+    esp_boot_files(esp_target, offset_bytes=esp_off, strip_fallback=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2003,10 +2037,13 @@ def cmd_status(args):
     mode = "windows" if state and state.get("boot_default") == "windows" else "locachy"
     set_boot = (state or {}).get("boot_default_boot_id") or ""
     pending_reboot = mode == "windows" and bool(set_boot) and set_boot == locachy_sys.read_text_or(BOOT_ID_PATH)
+    last_shrink = parse_kv_file(SHRINK_STATUS_VAR) if SHRINK_STATUS_VAR.is_file() else {}
+    last_shrink_error = last_shrink.get("reason", "") if last_shrink and last_shrink.get("status") != "ok" else ""
     info = {
         "configured": state is not None, "shrink_plan_armed": plan_armed, "lock_held": locked,
         "vm_attached": attached, "vm_in_use": in_use,
-        "last_shrink": parse_kv_file(SHRINK_STATUS_VAR) if SHRINK_STATUS_VAR.is_file() else {},
+        "last_shrink": last_shrink, "last_shrink_error": last_shrink_error,
+        "unfinalized_disk": None,
         "state": state, "resolved_disk": None, "on_root_disk": bool(state and state.get("on_root_disk")),
         "boot_default": mode, "boot_default_pending_reboot": pending_reboot,
         "boot_default_overridden": mode == "windows" and not pending_reboot,
@@ -2015,7 +2052,10 @@ def cmd_status(args):
         info["candidate_disks"] = candidate_disks(root_disk)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         info.update(candidate_disks=[], candidate_error=str(e))
-    if state:
+    if state is None:
+        info["unfinalized_disk"] = next(
+            (c["path"] for c in info["candidate_disks"] if c.get("has_maintenance_windows")), None)
+    else:
         try:
             disk, gpt, triplet = _resolved_triplet(state, allow_lsblk_fallback=True)
             # gpt_verified: on-disk GPT header and entry CRCs checked by parse_gpt_disk().
@@ -2038,8 +2078,13 @@ def cmd_status(args):
             print(f"  Starts first: Windows until switched back {when}")
         else:
             print("  Starts first: LOCachy")
+    elif info["unfinalized_disk"]:
+        print(f"Maintenance Windows: tail partitions present on {info['unfinalized_disk']} "
+              "(awaiting finalization; run create or reboot)")
     elif plan_armed:
         print("Maintenance Windows: one-shot offline shrink plan armed (reboot to create partitions)")
+    elif last_shrink_error:
+        print(f"Maintenance Windows: not configured (last offline shrink failed: {last_shrink_error})")
     else:
         print("Maintenance Windows: not configured")
     return 0
@@ -2056,6 +2101,7 @@ def cmd_create(args):
     root_arg = Path(args.root or "/")
     live = os.path.realpath(root_arg) == "/"
     state_path = state_path_for_root(root_arg)
+    _require_format_tools(live=(not is_image))
     with (contextlib.nullcontext() if is_image else winmaint_lock()):
         if not is_image and state_path.is_file():
             raise RuntimeError("Maintenance Windows is already configured (reclaim it first)")
@@ -2084,15 +2130,30 @@ def cmd_create(args):
             raise RuntimeError(f"{target_disk} is the live medium; Maintenance Windows cannot go there")
         on_root = root is not None and os.path.realpath(target_disk) == os.path.realpath(root["disk"])
         gpt = root["gpt"] if on_root else parse_gpt_disk(target_disk)
+        existing = find_winmaint_triplet(gpt)
+        if existing is not None:
+            if not live:
+                raise RuntimeError(f"{target_disk}: Maintenance Windows partitions already exist")
+            had_shrink = (SHRINK_PLAN_FILE.is_file() or SHRINK_STATUS_RUN.is_file() or FINALIZE_PENDING_FILE.is_file())
+            _finalize_triplet(target_disk, gpt, existing, root, root_arg=root_arg, state_path=state_path,
+                              check_existing_esp=True)
+            for marker in (SHRINK_PLAN_FILE, SHRINK_STATUS_RUN, FINALIZE_PENDING_FILE, GROW_PENDING_FILE):
+                marker.unlink(missing_ok=True)
+            boot_bin = _helper_path("locachy-boot")
+            if had_shrink and not args.no_boot_rebuild and boot_bin.is_file():
+                r_boot = run_cmd([str(boot_bin)], check=False)
+                if r_boot.returncode != 0:
+                    print(f"locachy-winmaint: warning: locachy-boot rebuild failed: {locachy_sys.command_detail(r_boot)}",
+                          file=sys.stderr)
+            print(f"locachy-winmaint: finalized existing tail triplet on {target_disk}")
+            return 0
         need_sectors = (WIN_ESP_MIB + WIN_MSR_MIB + size_gib * 1024) * 2048
         avail_sectors, _ = free_tail_sectors(gpt)
         # Case A: Online zero-reboot creation if free tail space suffices.
         if avail_sectors >= need_sectors:
             new_gpt, triplet = append_tail_triplet_sfdisk(target_disk, size_gib, is_image=False)
-            format_winmaint_esp_and_msr(target_disk, triplet, is_image=False)
-            save_state(state_from_gpt(new_gpt, target_disk, on_root_disk=on_root,
-                                      root_part_uuid=root["part_uuid"] if on_root else ""), state_path)
-            write_container_conf(root_arg)
+            _finalize_triplet(target_disk, new_gpt, triplet, root, root_arg=root_arg, state_path=state_path,
+                              check_existing_esp=False)
             if live:
                 GROW_PENDING_FILE.unlink(missing_ok=True)
             print(f"locachy-winmaint: created tail triplet online on {target_disk} (no reboot required)")
@@ -2126,35 +2187,47 @@ def cmd_finalize_create(args):
             GROW_PENDING_FILE.unlink(missing_ok=True)
             print(f"locachy-winmaint: expanded root filesystem on {root['root_fs_dev']} after reclaim")
             grew = True
-        if grew and not SHRINK_STATUS_RUN.is_file():
+        has_shrink_work = SHRINK_STATUS_RUN.is_file() or FINALIZE_PENDING_FILE.is_file()
+        if grew and not has_shrink_work:
             return 0
         status_file = SHRINK_STATUS_RUN if SHRINK_STATUS_RUN.is_file() else SHRINK_STATUS_VAR
-        if not status_file.is_file():
+        if not has_shrink_work and not status_file.is_file():
             return 0
-        kv = parse_kv_file(status_file)
-        ok = kv.get("status") == "ok"
+        kv = parse_kv_file(status_file) if status_file.is_file() else {}
+        has_triplet = (kv.get("status") in ("ok", "partx_pending") or kv.get("triplet_created") == "1"
+                       or (FINALIZE_PENDING_FILE.is_file() and not kv))
+        ok = False
+        clear_pending = False
         try:
-            if ok:
-                disk = kv.get("disk")
-                if not disk:
-                    raise RuntimeError("shrink status missing disk path")
+            if has_triplet:
+                _require_format_tools(live=True)
                 root = detect_root_layout()
+                disk = kv.get("disk") or root["disk"]
                 gpt = parse_gpt_disk(disk)
                 triplet = find_winmaint_triplet(gpt)
                 if not triplet:
                     raise RuntimeError(f"tail triplet missing on {disk} after shrink")
-                refuse_while_attached("finalize-create")
-                format_winmaint_esp_and_msr(disk, triplet, is_image=False)
-                save_state(state_from_gpt(gpt, disk, on_root_disk=(os.path.realpath(disk) == os.path.realpath(root["disk"])),
-                                          root_part_uuid=root["part_uuid"]))
-                write_container_conf(SYSTEM_ROOT)
-                esp_boot_files(partition_child(disk, triplet["esp"]["partn"]), strip_fallback=True)
+                _finalize_triplet(disk, gpt, triplet, root, root_arg=SYSTEM_ROOT, state_path=STATE_FILE,
+                                  check_existing_esp=True)
                 print(f"locachy-winmaint: finalized tail triplet on {disk}")
+                ok = True
+                clear_pending = True
             else:
+                clear_pending = True
+                if FINALIZE_PENDING_FILE.is_file():
+                    try:
+                        root = detect_root_layout()
+                        disk = kv.get("disk") or root["disk"]
+                        if find_winmaint_triplet(parse_gpt_disk(disk)):
+                            clear_pending = False
+                    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+                        pass
                 print(f"locachy-winmaint: offline shrink reported failure: {kv.get('reason', 'unknown')}", file=sys.stderr)
         finally:
             SHRINK_PLAN_FILE.unlink(missing_ok=True)
-            SHRINK_STATUS_RUN.unlink(missing_ok=True)
+            if clear_pending:
+                SHRINK_STATUS_RUN.unlink(missing_ok=True)
+                FINALIZE_PENDING_FILE.unlink(missing_ok=True)
             boot_bin = _helper_path("locachy-boot")
             if not args.no_boot_rebuild and boot_bin.is_file():
                 r_boot = run_cmd([str(boot_bin)], check=False)
@@ -2188,7 +2261,7 @@ def cmd_reclaim(args):
         root = detect_root_layout()
         disk, _gpt = resolve_state_disk(state)
         res = reclaim_tail_triplet(disk, state, is_image=False, grow_root=True, root_info=root)
-        for gone in (STATE_FILE, VM_DIR, *LEGACY_VM_STATE, SHRINK_PLAN_FILE):
+        for gone in (STATE_FILE, VM_DIR, *LEGACY_VM_STATE, SHRINK_PLAN_FILE, FINALIZE_PENDING_FILE):
             _remove_path(gone)
         if res.get("grow_pending"):
             locachy_config.write_dropin(GROW_PENDING_FILE, "pending\n", mode=0o600)

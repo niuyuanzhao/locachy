@@ -1370,14 +1370,28 @@ static void exclusive_seat_test(void)
     unlock();
     lock_argv[0] = saved_lock;
 
-    /* Reclaim force-kills a non-labwc seat whose DRM master cannot be reclaimed. */
+    /* Ctrl+Alt+Del -> N returns to the live exclusive seat; H ends it and returns to Home. */
     assert(display_front == &tasks[0] && game->screens == 3);
+    asked_at = -1;
+    person_asked(RB_AUTOBOOT);
+    assert(restart_asked == 1 && !game->screens);
+    restart_key('n');
+    assert(restart_asked == 0 && display_front == &tasks[0] && game->screens == 3);
+
+    /* Reclaim force-kills a non-labwc seat whose DRM master cannot be reclaimed. */
     restore_result = -1;
     said[0] = '\0';
     reclaim(game);
     restore_result = 0;
     assert(strstr(said, "ending locachy-seat to take the screens back") != NULL);
-    puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, blocks Super+Esc, freezes on lock, and force-kills on stuck DRM");
+
+    /* Ctrl+Alt+Del -> H ends the exclusive seat task cleanly and returns to Home. */
+    asked_at = -1;
+    person_asked(RB_AUTOBOOT);
+    assert(restart_asked == 1);
+    restart_key('h');
+    assert(restart_asked == 0 && display_front == NULL && tasks[0].depth == 0 && home.screens == 3);
+    puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, blocks Super+Esc, freezes on lock, force-kills on stuck DRM, and exits home via Ctrl+Alt+Del -> H");
 }
 
 int main(int argc, char **argv)

@@ -15,18 +15,22 @@ out=${1:?usage: test-touchpad-clicks.sh NEW_OUTPUT_DIRECTORY}
 # Source-text gates, not behaviour: they only check that the shipped labwc-rc.xml
 # and settings.c carry the lines settings writes. The verdict of this script is the
 # real libinput run below (its PASS line in the program's output), not these gates.
-grep -q '^      <tap>yes</tap>$' "$src/link/labwc-rc.xml" &&
-    grep -q '^      <clickMethod></clickMethod>$' "$src/link/labwc-rc.xml" ||
-    { echo 'FAIL labwc-rc.xml lacks the tap and clickMethod lines settings writes'; exit 1; }
-[ "$(grep -c '<tap>\|<clickMethod>' "$src/link/labwc-rc.xml")" = 2 ] ||
-    { echo 'FAIL labwc-rc.xml names tap or clickMethod elsewhere (settings rewrites every such line)'; exit 1; }
-echo 'source text (not behaviour) OK: labwc-rc.xml has one tap line (yes, as labwc defaults) and one empty clickMethod line for settings'
+grep -q '^    <device>$' "$src/link/labwc-rc.xml" &&
+    grep -q '^    <device category="touchpad">$' "$src/link/labwc-rc.xml" &&
+    grep -q '^      <tap>yes</tap>$' "$src/link/labwc-rc.xml" &&
+    grep -q '^      <clickMethod></clickMethod>$' "$src/link/labwc-rc.xml" &&
+    grep -q '^      <scrollButton></scrollButton>$' "$src/link/labwc-rc.xml" ||
+    { echo 'FAIL labwc-rc.xml lacks the device profiles or input lines settings writes'; exit 1; }
+[ "$(grep -c '<tap>\|<clickMethod>\|<scrollButton>' "$src/link/labwc-rc.xml")" = 3 ] &&
+    [ "$(grep -c '^      <scrollMethod></scrollMethod>$' "$src/link/labwc-rc.xml")" = 2 ] ||
+    { echo 'FAIL labwc-rc.xml has unexpected tap, clickMethod, scrollMethod or scrollButton counts'; exit 1; }
+echo 'source text (not behaviour) OK: labwc-rc.xml has default and touchpad profiles with tap, clickMethod, scrollMethod and scrollButton placeholders'
 # labwc reads the acceleration as pointerSpeed (src/config/rcxml.c) and
 # ignores unknown elements silently.
-[ "$(grep -c '^      <pointerSpeed>0\.4</pointerSpeed>$' "$src/link/labwc-rc.xml")" = 1 ] &&
+[ "$(grep -c '^      <pointerSpeed>0\.4</pointerSpeed>$' "$src/link/labwc-rc.xml")" = 2 ] &&
     ! grep -q 'pointerAcceleration' "$src/link/labwc-rc.xml" "$src/progs/settings.c" ||
     { echo 'FAIL labwc-rc.xml or settings does not use labwc pointerSpeed for the acceleration'; exit 1; }
-echo 'source text (not behaviour) OK: labwc-rc.xml and settings write the acceleration as pointerSpeed, the element labwc reads (labwc parsing itself is not exercised here)'
+echo 'source text (not behaviour) OK: labwc-rc.xml and settings write the acceleration as pointerSpeed in both device profiles (labwc parsing itself is not exercised here)'
 mkdir -p "$out/dev/input" "$out/etc-libinput" "$out/quirks"
 read -r -a libinput_cflags <<<"$(pkg-config --cflags libinput)"
 read -r -a libinput_libs <<<"$(pkg-config --libs libinput)"
@@ -37,8 +41,8 @@ read -r -a base_link <<<"$BASE_TEST_LINK"
 gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -flto=auto -I"$src/base/include" -I"$src/base" \
     "${libinput_cflags[@]}" "$src/tools/test-touchpad-clicks.c" "${base_link[@]}" "${libinput_libs[@]}" \
     -o "$out/touchpad-clicks"
-for n in 100 101 102; do touch "$out/dev/input/event$n"; done
-for n in null zero full; do touch "$out/dev/$n"; done
+for n in 100 101 102 103; do touch "$out/dev/input/event$n"; done
+for n in null zero full random; do touch "$out/dev/$n"; done
 ln -s /proc/self/fd "$out/dev/fd"
 if [ -d /etc/libinput ]; then
     quirks=/etc/libinput/local-overrides.quirks
@@ -51,7 +55,8 @@ unshare --map-root-user --mount bash -euc '
     mount --bind /dev/null "$out/dev/input/event100"
     mount --bind /dev/zero "$out/dev/input/event101"
     mount --bind /dev/full "$out/dev/input/event102"
-    for n in null zero full; do mount --bind "/dev/$n" "$out/dev/$n"; done
+    mount --bind /dev/random "$out/dev/input/event103"
+    for n in null zero full random; do mount --bind "/dev/$n" "$out/dev/$n"; done
     mount --rbind "$out/dev" /dev
     for d in /sys/devices/virtual/mem /sys/dev/char /run/udev; do mount -t tmpfs fake "$d"; done
     mkdir /run/udev/data
@@ -63,3 +68,5 @@ unshare --map-root-user --mount bash -euc '
     exec timeout 120 "$out/touchpad-clicks" "$quirks"
 ' bash "$out" "$quirks" 2>&1 | tee "$out/touchpad-clicks.log"
 grep -q '^PASS back to tap and press' "$out/touchpad-clicks.log"
+grep -q '^PASS touchpad scroll methods' "$out/touchpad-clicks.log"
+grep -q '^PASS middle-button scrolling' "$out/touchpad-clicks.log"

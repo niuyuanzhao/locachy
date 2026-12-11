@@ -24,7 +24,9 @@
 
 1. 打开**设置 → 软件与更新 → 可选组件**，安装 `gaming`。
 2. 回到**主页**，安装完成后**程序**列表里会出现 `gaming`。
-3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换。为避免游戏途中误触退出或把正在运行的 Vulkan 合成器冻结，游戏会话在前台时禁用主页键（`Super+Esc` / `key_home`）；请在 Steam Big Picture 内选择**电源 → 退出 / 切换到桌面**以干净结束 `gamescope` 并返回主页。`Super+L`（锁屏）与 `Ctrl+Alt+Del` 仍然可用。
+3. 选择 `gaming` 即可进入全屏 `gamescope` 会话。1 号进程像管理其他画面一样管理它的 cgroup 与 seat 切换。为避免游戏途中误触退出或把正在运行的 Vulkan 合成器冻结，游戏会话在前台时禁用主页键（`Super+Esc` / `key_home`）。可通过以下两种方式离开会话：
+   - **通过 Steam Big Picture 的电源菜单**：选择**切换到桌面**会经由私有会话总线上的 `com.steampowered.SteamOSManager1.SessionManagement1` 服务（`/usr/local/lib/locachy/gaming-dbus`）或 `steamos-session-select` 通知会话监管脚本，发起干净的 `steam -shutdown`、停止 `gamescope` 并返回主页；选择**关机**或**重启**则会写入 `STEAMOS_STEAM_SHUTDOWN_SENTINEL` 或 `STEAMOS_STEAM_REBOOT_SENTINEL` 指定的标记文件并正常退出 Steam，同样直接回到主页，不会把整台机器关机或重启。
+   - **从宿主侧强制返回**：`Super+L`（锁屏）与 `Ctrl+Alt+Del` 始终可用。若 Steam 或游戏卡死，可在 `Ctrl+Alt+Del` 界面按 `H`（结束会话并返回主页）直接终止前台会话并回到主页。
 
 ## 会话隔离与设备权限
 
@@ -32,9 +34,9 @@
 
 - 进入 `locachy-net`（`ip netns exec locachy-net`）并建立独立挂载命名空间（`unshare --mount --propagation slave`），在 `/run/user/<uid>` 上挂载仅该用户可访问的 `0700` tmpfs。
 - 降权前核验 `SEATD_SOCK` 位于 `/run/locachy/seat-*.sock` 且非符号链接，再将其属主改为该用户（`0600`），并把打开文件数的硬/软上限提高到 `524288`。
-- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 组，设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（在拉起 `dbus-daemon`、`mangoapp` 和 `steam-launcher` 前撤回），将会话日志写入 `/run/locachy/gaming.log`，并以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`，不连接 root 的总线。
+- 通过 `setpriv --reset-env` 仅附加系统中存在的 `video`、`render`、`input` 组，设置 `XDG_CURRENT_DESKTOP=gamescope` 与 `XDG_SESSION_TYPE=wayland`，仅向 `gamescope` 授予 `CAP_SYS_NICE`（在拉起 `dbus-daemon`、`gaming-dbus`、`mangoapp` 和 `steam-launcher` 前撤回），将会话日志写入 `/run/locachy/gaming.log`，导出 `STEAMOS_STEAM_SHUTDOWN_SENTINEL`、`STEAMOS_STEAM_REBOOT_SENTINEL` 和 `LOCACHY_GAMING_SESSION_PID`，写入权限为 `0600` 的 `$XDG_RUNTIME_DIR/gaming-session.pid`，以该用户身份在 `$XDG_RUNTIME_DIR/bus` 启动私有 `dbus-daemon --session`（不连接 root 的总线），并在其上运行 `/usr/local/lib/locachy/gaming-dbus` 提供 `com.steampowered.SteamOSManager1.SessionManagement1` 接口。
 - 向 `gamescope` 传入 `--force-composition-rotation`，使带物理旋转属性的内置屏幕（如竖屏横用）在 DRM 驱动不支持该修饰符硬件旋转扫描时仍能正常合成输出；未旋转的普通显示器不受影响，仍走直接扫描输出。
-- 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`，最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。无论 `steam-launcher` 或 `gamescope-session` 哪一方先退出，包装脚本都会停止 `mangoapp`，向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`），停止私有 `dbus-daemon` 后退出。
+- 在独立进程组中拉起 `/usr/lib/steamos/gamescope-session`，最多等待 30 秒直到 `$XDG_RUNTIME_DIR/gamescope-environment` 出现（核实为该用户所有的普通文件），逐行解析 `KEY=VALUE` 而不经 shell 求值；若已安装 `mangoapp` 则一并启动，随后运行 `/usr/lib/steamos/steam-launcher`。收到 `SIGUSR1`（由 `gaming-dbus` 或 `steamos-session-select` 在切换桌面时发出）后，脚本会在后台触发 `steam -shutdown` 并最多等待 10 秒让 `steam-launcher` 干净退出，再收尾并以 `0` 退出返回主页。当 `steam-launcher` 通过关机/重启标记文件自行退出或 `gamescope-session` 结束时，脚本同样依次停止 `mangoapp`、向 `gamescope-session` 进程组发送 `SIGTERM`（最多等待 10 秒，超时则 `SIGKILL`）、停止 `gaming-dbus` 与私有 `dbus-daemon`，清理 PID 与标记文件后返回主页。
 - 通用 udev 规则（`link/93-locachy-gamepads.rules`，安装到 `/usr/local/lib/udev/rules.d/93-locachy-gamepads.rules`）为 `uinput` 与摇杆类的 `hidraw`/`event*` 设备节点授予 `GROUP="input"`、`MODE="0660"`，使手柄和 Steam Input 无需 `logind` 的 `uaccess` 标签，也不含任何厂商或设备 ID 表。
 
 ## 相对上游 CachyOS gamescope-session 的删减

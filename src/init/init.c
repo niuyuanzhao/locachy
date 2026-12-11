@@ -1326,16 +1326,20 @@ static void winmaint_try_shrink(void)
     if (winmaint_step("sfdisk_append", sf_append, append_script, 0) < 0) return;
 
     /* The kernel must re-read the table before anything formats the tail
-     * partitions (finalize-create), so partx's result is part of the outcome. */
+     * partitions (finalize-create), so partx's result is part of the outcome.
+     * The tail triplet is already written to GPT either way, so mark
+     * triplet_created=1 for persistent post-boot/next-boot finalization. */
     const char *px_argv[] = { "/sbin/partx", "-u", parent_disk, NULL };
     int px = access("/sbin/partx", X_OK) == 0 ? winmaint_run_cmd(px_argv, NULL) : -1;
     if (px != 0) {
-        WINMAINT_STATUS("status=error\nreason=partx_failed_%d\ndisk=%s\nroot_part=%d\n", px, parent_disk, part_num);
-        say("init: winmaint: tail partitions written to %s, but partx failed (%d)", parent_disk, px);
+        WINMAINT_STATUS("status=partx_pending\nreason=partx_failed_%d\ntriplet_created=1\ndisk=%s\nroot_part=%d\n",
+                        px, parent_disk, part_num);
+        say("init: winmaint: tail partitions written to %s, but partx failed (%d); finalization stays pending",
+            parent_disk, px);
         return;
     }
 
-    WINMAINT_STATUS("status=ok\ndisk=%s\nroot_part=%d\n", parent_disk, part_num);
+    WINMAINT_STATUS("status=ok\ntriplet_created=1\ndisk=%s\nroot_part=%d\n", parent_disk, part_num);
     say("init: winmaint: offline shrink and tail triplet creation succeeded on %s", parent_disk);
 }
 
@@ -3571,6 +3575,25 @@ static void shutdown_look(void)
     if (shutdown_by >= 0 && (shutdown_at < 0 || shutdown_by < shutdown_at)) shutdown_at = shutdown_by;
 }
 
+static int exclusive_seat_front(void)
+{
+    return display_front != NULL && display_front->f[0].seat && !display_front->f[0].shared_display;
+}
+
+static void end_task(struct task *t)
+{
+    char key[sizeof t->key];
+    snprintf(key, sizeof key, "%s", t->key);
+    for (int d = t->depth - 1; d >= 0; d--) frame_finish(&t->f[d], FRAME_KILL, 0);
+    if (search_prev == t) search_prev = NULL;
+    unplace(t);
+    if (strcmp(home_waits, key) == 0) home_waits[0] = '\0';
+    t->depth = 0;
+    send3(&home, "ended", key, "137");
+    arrange();
+    display_sync_due = 1;
+}
+
 static void restart_show(void)
 {
     char job[128] = "No system job runs.", kind[32] = "";
@@ -3582,7 +3605,10 @@ static void restart_show(void)
     } else if (n < 0) {
         snprintf(job, sizeof job, "%s", N_("Cannot confirm system jobs have ended; restart waits."));
     }
-    const struct page page = { { "LOCachy: restart the computer now?", job, "Y: restart        N or Esc: stay" }, -1 };
+    const char *keys = exclusive_seat_front()
+                           ? "Y: restart        H: end session and go home        N or Esc: stay"
+                           : "Y: restart        N or Esc: stay";
+    const struct page page = { { "LOCachy: restart the computer now?", job, keys }, -1 };
     each_screen(page_draw, &page);
 }
 
@@ -3590,7 +3616,15 @@ static void restart_key(int key)
 {
     if (!restart_asked) return;
     if (key == 'y' || key == 'Y') { say("init: restart: yes"); shutdown_request(RB_AUTOBOOT, 0, -1); }
-    else if (key == 'n' || key == 'N' || key == 27) { restart_asked = 0; say("init: restart: no, staying"); arrange(); }
+    else if ((key == 'h' || key == 'H') && exclusive_seat_front()) {
+        restart_asked = 0;
+        say("init: Ctrl+Alt+Del: ending exclusive session %s", display_front->key);
+        end_task(display_front);
+    } else if (key == 'n' || key == 'N' || key == 27) {
+        restart_asked = 0;
+        say("init: restart: no, staying");
+        arrange();
+    }
 }
 
 static void person_asked(int how)
@@ -3612,7 +3646,7 @@ static void person_asked(int how)
 static void keyboard_action(int key)
 {
     int shared = display_front != NULL && display_front->f[0].shared_display, held = frame_holding(focused());
-    int exclusive_seat = display_front != NULL && display_front->f[0].seat && !shared;
+    int exclusive_seat = exclusive_seat_front();
     if (restart_asked) restart_key(key);
     else if (!held) {
         if (key == K_HOME && !locked && !shared && !exclusive_seat) go_home(focus_place);
@@ -4050,14 +4084,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
             struct task *t = &tasks[i];
             if (t->depth == 0 || strcmp(t->key, key) != 0) continue;
             say("init: killing task %s", t->key);
-            for (int d = t->depth - 1; d >= 0; d--) frame_finish(&t->f[d], FRAME_KILL, 0);
-            if (search_prev == t) search_prev = NULL;
-            unplace(t);
-            if (strcmp(home_waits, key) == 0) home_waits[0] = '\0';
-            t->depth = 0;
-            send3(&home, "ended", key, "137");
-            arrange();
-            display_sync_due = 1;
+            end_task(t);
             killed = 1;
             break;
         }
@@ -5286,6 +5313,11 @@ int main(void)
                     failed = 1;
                 }
             }
+            if (strstr(winmaint_shrink_status, "triplet_created=1") != NULL &&
+                conf_write_atomic("/var/lib/locachy/winmaint/finalize.pending", "pending\n", 8, 0600) < 0) {
+                say("init: winmaint: cannot publish finalize.pending: %s", strerror(errno));
+                failed = 1;
+            }
             if (!failed && unlink("/var/lib/locachy/winmaint/shrink-plan.conf") < 0 && errno != ENOENT)
                 say("init: winmaint: cannot remove shrink-plan.conf: %s", strerror(errno));
         }
@@ -5366,6 +5398,7 @@ int main(void)
             say("init: a TPM binding waits: locachy-tpm enroll --pending (pid %d)", (int)tpid);
         }
         int wm_fin = access("/run/winmaint-shrink.status", F_OK) == 0 ||
+                     access("/var/lib/locachy/winmaint/finalize.pending", F_OK) == 0 ||
                      access("/var/lib/locachy/winmaint/grow-root.pending", F_OK) == 0;
         if (access("/usr/local/bin/locachy-winmaint", X_OK) == 0 &&
             (wm_fin || access("/var/lib/locachy/winmaint/state.json", F_OK) == 0)) {
@@ -5582,7 +5615,8 @@ int main(void)
                         if (iev[k].code == KEY_POWER) person_asked(RB_POWER_OFF);
                         else {
                             saw_key = 1;
-                            if (keys_alone_action(iev[k].code) == K_HOME && !locked && !frame_holding(focused())) {
+                            if (keys_alone_action(iev[k].code) == K_HOME && !locked &&
+                                !frame_holding(focused()) && !exclusive_seat_front()) {
                                 say("init: key_home key %d -> home", iev[k].code);
                                 go_home(focus_place);
                             }

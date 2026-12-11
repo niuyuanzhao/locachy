@@ -342,6 +342,10 @@ else
     opt_drop "$lib/clipboard $lib/labwc-control $lib/appearance-portal $lib/locachy-foot $bin/locachy-bar $bin/locachy-overview $bin/locachy-shot" \
         "Wayland clients not built (desktop module not installed)"
 fi
+case " $BASE_HAVE " in
+*" CONFIG_GIO "*) build $CC -o "$lib/gaming-dbus" "$src/progs/gaming-dbus.c" $LIB ;;
+*) opt_drop "$lib/gaming-dbus" "gaming-dbus not built: gio-2.0 is not installed" ;;
+esac
 if pkg-config --exists libcryptsetup json-c openssl; then
     install -d -m 755 "$cryptsetup"
     build $CC $PAM_FLAGS $(pkg-config --cflags libcryptsetup openssl) \

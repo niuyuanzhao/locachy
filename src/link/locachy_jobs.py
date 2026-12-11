@@ -165,7 +165,7 @@ def boot_route(args):
         ask(["submit", "boot", *args])
         print("locachy-boot: queued from pacman hook; it will run after the transaction", file=sys.stderr)
         return 0
-    return submit("boot", args)
+    return submit("boot", args, startup_wait=10)
 
 
 if __name__ == "__main__":

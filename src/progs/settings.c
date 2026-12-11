@@ -332,9 +332,10 @@ static int ntp_on;            /* rc.conf has service_ntp */
 static int tz_auto;           /* rc.conf has service_timezone */
 static int link_on;           /* rc.conf has service_link */
 static int term_net = 1;      /* rc.conf's term_network is not "0": term's shell on the network */
-static int circular = -1;     /* rc.conf's touchpad_circular: 1 on, 0 off, -1 (none) as libinput knows the touchpad */
-static int circular_width = 25, circular_delay = 300; /* coordinate-range parameter, milliseconds */
+static int tp_scroll = LABWC_TP_SCROLL_AUTO, tp_scroll_seen; /* rc.conf's touchpad_scroll */
+static int circular_width = 25, circular_delay = 300; /* circular ring parameter, milliseconds */
 static int circular_width_set, circular_delay_set;
+static int mid_scroll = LABWC_MID_SCROLL_AUTO; /* rc.conf's middle_button_scroll */
 /* rc.conf's touchpad_clicks (Touchpad Clicks): unset, a touchpad clicks when
  * tapped and when pressed; "press", only when pressed; "pointing", neither:
  * tap to click off and a clickpad's own press taken away (apply_clicks).
@@ -408,6 +409,7 @@ static int winmaint_created, winmaint_created_gib;
  * overridden (LOCachy runs although Windows starts first: picked in the firmware menu). */
 static int winmaint_windows_first, winmaint_first_pending, winmaint_first_overridden;
 static int winmaint_shrink_armed, winmaint_vm_locked;
+static char winmaint_unfinalized_disk[64], winmaint_last_shrink_err[96];
 static int nvm_apps;
 static int winmaint_job;
 static char winmaint_what[24];
@@ -887,6 +889,7 @@ static int render_desktop(const char *template_path, char **text, size_t *size)
         .pointer_speed_tenths = ptr_accel, .touch_output = touch_output(),
         .clicks = clicks == CLICKS_TAP ? LABWC_CLICK_TAP :
                   clicks == CLICKS_POINTING ? LABWC_CLICK_POINTING : LABWC_CLICK_DEFAULT,
+        .touchpad_scroll = tp_scroll, .middle_scroll = mid_scroll,
     };
     return labwc_render(&spec, text, size);
 }
@@ -1045,21 +1048,21 @@ static int replace_quirks(const char *title, const char *text)
     return result;
 }
 
-/* rc.conf's touchpad_circular: whether touchpads scroll as a finger goes round
- * their edge, clockwise down (libinput's circular scrolling, since 1.32),
- * instead of with two fingers. libinput does it on the touchpads it has the
- * ModelCircularTouchpad quirk for, the round ones of Panasonic's CF-SV1, CF-SV8
- * and CF-FV1 (pkgbuilds/libinput), and nothing else on them. Unset, nothing is
- * written: libinput's list decides. "1" or "0" sets the quirk for every
- * touchpad here, in a section of its own. -1 when the file cannot be
- * written. */
+/* rc.conf's touchpad_scroll: "auto" leaves libinput's own hardware quirks to
+ * decide (two-finger on rectangular pads, circular outer-ring scrolling only on
+ * round touchpads with ModelCircularTouchpad=1). "circular" forces
+ * ModelCircularTouchpad=1; "twofinger", "edge" and "none" force
+ * ModelCircularTouchpad=0 so standard libinput scroll methods apply instead of
+ * circular scrolling. -1 when the file cannot be written. */
 static int apply_circular(void)
 {
+    int circ_quirk = tp_scroll == LABWC_TP_SCROLL_CIRCULAR ? 1 :
+                     tp_scroll != LABWC_TP_SCROLL_AUTO ? 0 : -1;
     char text[512] = "";
-    if (circular >= 0 || circular_width_set || circular_delay_set) {
-        size_t n = (size_t)snprintf(text, sizeof text, "%s\n# settings: Touchpad Circular Scrolling "
-                                    "(rc.conf touchpad_circular)\nMatchUdevType=touchpad\n", CIRCULAR_SECTION);
-        if (circular >= 0) n += (size_t)snprintf(text + n, sizeof text - n, "ModelCircularTouchpad=%d\n", circular);
+    if (circ_quirk >= 0 || circular_width_set || circular_delay_set) {
+        size_t n = (size_t)snprintf(text, sizeof text, "%s\n# settings: Touchpad Scrolling "
+                                    "(rc.conf touchpad_scroll)\nMatchUdevType=touchpad\n", CIRCULAR_SECTION);
+        if (circ_quirk >= 0) n += (size_t)snprintf(text + n, sizeof text - n, "ModelCircularTouchpad=%d\n", circ_quirk);
         if (circular_width_set)
             n += (size_t)snprintf(text + n, sizeof text - n, "AttrCircularScrollRingWidth=%d\n", circular_width);
         if (circular_delay_set) snprintf(text + n, sizeof text - n, "AttrCircularScrollDwell=%d\n", circular_delay);
@@ -1213,10 +1216,25 @@ static const struct setting_option clicks_options[] = {
     SOPT(CLICKS_TAP, NULL, .label = N_("tap and press")), SOPT(CLICKS_PRESS, "press", .label = N_("press only")),
     SOPT(CLICKS_POINTING, "pointing", .label = N_("pointing only")),
 };
-static const struct setting_option circular_options[] = {
-    SOPT(-1, NULL, .label = N_("round touchpads"), .notice = N_("Round touchpads scroll around their edge: programs after home, the shared display from its next start.")),
-    SOPT(1, "1", .label = N_("on"), .notice = N_("Every touchpad scrolls around their edge: programs after home, the shared display from its next start.")),
-    SOPT(0, "0", .label = N_("off"), .notice = N_("Every touchpad scrolls with two fingers: programs after home, the shared display from its next start.")),
+static const struct setting_option tp_scroll_options[] = {
+    SOPT(LABWC_TP_SCROLL_AUTO, "auto", .label = N_("auto (device default)"),
+         .notice = N_("Touchpad scrolling set to auto (device default); round-touchpad quirk changes apply from the next display start.")),
+    SOPT(LABWC_TP_SCROLL_TWOFINGER, "twofinger", .label = N_("two-finger"),
+         .notice = N_("Every touchpad scrolls with two fingers.")),
+    SOPT(LABWC_TP_SCROLL_EDGE, "edge", .label = N_("edge (linear)"),
+         .notice = N_("Every touchpad uses linear edge scrolling.")),
+    SOPT(LABWC_TP_SCROLL_CIRCULAR, "circular", .label = N_("circular (outer ring)"),
+         .notice = N_("Every touchpad uses circular outer-ring scrolling: programs after home, the shared display from its next start.")),
+    SOPT(LABWC_TP_SCROLL_NONE, "none", .label = N_("off"),
+         .notice = N_("Touchpad scrolling turned off.")),
+};
+static const struct setting_option mid_scroll_options[] = {
+    SOPT(LABWC_MID_SCROLL_AUTO, "auto", .label = N_("auto (device default)"),
+         .notice = N_("Middle-button scrolling set to device default.")),
+    SOPT(LABWC_MID_SCROLL_ON, "on", .label = N_("on"),
+         .notice = N_("Middle-button scrolling on for mice and pointing devices.")),
+    SOPT(LABWC_MID_SCROLL_OFF, "off", .label = N_("off"),
+         .notice = N_("Middle-button scrolling turned off.")),
 };
 static const struct setting_option tb_options[] = {
     SOPT(-1, NULL, .label = N_("auto"), .notice = N_("Thunderbolt sharing set to auto; updating firewall...")),
@@ -1285,7 +1303,10 @@ static const struct rc_binding rc_bindings[] = {
     ENUM("tablet_disable_input", tablet_disable_input_mode, tablet_input_options, TABLET_POLICY_TABLET),
     ENUM("osk", osk_mode, osk_options, OSK_POLICY_TABLET),
     RC("osk_dock", NOT0, osk_dock, .def = 1),
-    ENUM("touchpad_circular", circular, circular_options, -1), ENUM("extdisplay_tb_shared", extd_tb_shared, tb_options, -1),
+    RC("touchpad_scroll", ENUM, tp_scroll, .options = tp_scroll_options,
+       .count = sizeof tp_scroll_options / sizeof *tp_scroll_options, .def = LABWC_TP_SCROLL_AUTO, .seen = &tp_scroll_seen),
+    ENUM("middle_button_scroll", mid_scroll, mid_scroll_options, LABWC_MID_SCROLL_AUTO),
+    ENUM("extdisplay_tb_shared", extd_tb_shared, tb_options, -1),
     RC("battery_charge_start", INT, rc_bat_start, .flags = RC_KEEP | RC_SKIP_EMPTY, .max = 99),
     RC("battery_charge_end", INT, rc_bat_end, .flags = RC_KEEP | RC_SKIP_EMPTY, .min = 20, .max = 100),
     RC("ssh_port", INT, ssh_port, .flags = RC_KEEP | RC_STRICT, .def = 22, .min = 1, .max = 65535),
@@ -1312,6 +1333,14 @@ static int nmachine_mod_pkgs;
 static void on_rc(const char *key, const char *value, void *arg)
 {
     (void)arg;
+    if (strcmp(key, "touchpad_circular") == 0) {
+        if (!tp_scroll_seen) {
+            if (value && strcmp(value, "1") == 0) tp_scroll = LABWC_TP_SCROLL_CIRCULAR;
+            else if (value && strcmp(value, "0") == 0) tp_scroll = LABWC_TP_SCROLL_TWOFINGER;
+            else tp_scroll = LABWC_TP_SCROLL_AUTO;
+        }
+        return;
+    }
     if (strncmp(key, "module_packages_", 16) == 0 && key[16]) {
         const char *mod = key + 16;
         int idx = -1;
@@ -2905,7 +2934,7 @@ enum setting_id {
     SR_LANG, SR_HOST, SR_IME, SR_IME_ZH, SR_IME_EN, SR_TPM, SR_SB, SR_HSI, SR_LOCK_MODE, SR_DURESS, SR_DURESS_ENABLE,
     SR_BRI, SR_MACH, SR_UPD, SR_UPD_BRANCH, SR_APPS_SOURCE, SR_APPS_BRANCH, SR_APPS_CATALOG,
     SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO, SR_AUR_PROVIDER,
-    SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
+    SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_MID_SCROLL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
     SR_BAT_PAGE, SR_BAT_ADAPTIVE, SR_BAT_FULL, SR_BAT_THRESH, SR_HWINFO, SR_HWCOPY, SR_NMTUI, SR_EXTD,
     SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_TABLET_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
     SR_TABLET_MODE, SR_AUTO_ROTATE, SR_TABLET_INPUT, SR_TABLET_LID, SR_OSK, SR_OSK_DOCK,
@@ -4808,9 +4837,13 @@ static void winmaint_status_row(void)
         repeat_reset();
         char sz[16], ok[128];
         snprintf(sz, sizeof sz, "%d", winmaint_size_gib);
-        const char *args[] = { "--size-gib", sz, "--disk", winmaint_disk_cfg, NULL };
-        if (!winmaint_disk_cfg[0]) args[2] = NULL;
-        snprintf(ok, sizeof ok, _("Creating Maintenance Windows partition (%d GiB)..."), winmaint_size_gib);
+        const char *disk = winmaint_unfinalized_disk[0] ? winmaint_unfinalized_disk : winmaint_disk_cfg;
+        const char *args[] = { "--size-gib", sz, "--disk", disk, NULL };
+        if (!disk[0]) args[2] = NULL;
+        if (winmaint_unfinalized_disk[0])
+            snprintf(ok, sizeof ok, _("Finishing Maintenance Windows setup on %.40s..."), winmaint_unfinalized_disk);
+        else
+            snprintf(ok, sizeof ok, _("Creating Maintenance Windows partition (%d GiB)..."), winmaint_size_gib);
         winmaint_submit("winmaint-create", "create", args, _("Could not create Maintenance Windows: %s"), ok);
         return;
     }
@@ -5195,7 +5228,7 @@ static void winmaint_load_targets(void)
 {
     static char buf[16384];
     nwinmaint_cands = 0;
-    winmaint_resolved[0] = '\0';
+    winmaint_resolved[0] = winmaint_unfinalized_disk[0] = winmaint_last_shrink_err[0] = '\0';
     winmaint_created = winmaint_created_gib = winmaint_windows_first = winmaint_first_pending = winmaint_first_overridden = 0;
     winmaint_shrink_armed = winmaint_vm_locked = 0;
     struct json_object *root = status_json(LOCACHY_WINMAINT, buf, sizeof buf);
@@ -5210,6 +5243,8 @@ static void winmaint_load_targets(void)
         { "shrink_plan_armed", JSON_F_BOOL, &winmaint_shrink_armed, 0, 0 },
         { "lock_held", JSON_F_BOOL, &winmaint_vm_locked, 0, 0 },
         { "resolved_disk", JSON_F_STR, winmaint_resolved, sizeof winmaint_resolved, 0 },
+        { "unfinalized_disk", JSON_F_STR, winmaint_unfinalized_disk, sizeof winmaint_unfinalized_disk, 0 },
+        { "last_shrink_error", JSON_F_STR, winmaint_last_shrink_err, sizeof winmaint_last_shrink_err, 0 },
     };
     jobj_decode_fields(root, wf, sizeof wf / sizeof *wf);
     if (g > 0 && g <= 1048576) winmaint_created_gib = (int)(g + 0.5);
@@ -5483,6 +5518,7 @@ static void choose_machine(int i)
     nvidia_powerd_on = 0;
     base_copy_z(gpu_unlock_cfg, sizeof gpu_unlock_cfg, "off");
     tp_sens = TP_SENS_DEFAULT; tp_speed = TP_SPEED_DEFAULT; tp_pts = 0;
+    tp_scroll = LABWC_TP_SCROLL_AUTO; tp_scroll_seen = 0; mid_scroll = LABWC_MID_SCROLL_AUTO;
     ptr_accel = PTR_ACCEL_DEFAULT; hib_after = HIB_AFTER_DEFAULT;
     rc_lid_holdoff = LID_HOLDOFF_DEFAULT; rc_battery_critical = BATTERY_CRITICAL_DEFAULT;
     rc_read(on_rc, NULL);
@@ -5557,7 +5593,7 @@ enum setting_kind { SK_BOOL_RC, SK_CYCLE_RC, SK_RANGE_RC, SK_SERVICE_COMPONENT, 
                     SK_SUBPAGE, SK_PICKER, SK_FORM_OPEN, SK_KEY_CAPTURE, SK_READONLY_INFO };
 enum setting_view { SV_TEXT, SV_SWITCH, SV_CHOICE, SV_METER, SV_SWATCH };
 enum { SF_IND = 1, SF_HUP = 2, SF_SEARCH = 4, SF_SSH = 8, SF_TB = 16, SF_BOOT = 32, SF_TRACKPOINT = 64,
-       SF_BRANCH = 128, SF_INVERT = 256, SF_CIRCULAR = 512, SF_BAR = 1024 };
+       SF_BRANCH = 128, SF_INVERT = 256, SF_CIRCULAR = 512, SF_BAR = 1024, SF_LABWC = 2048 };
 enum static_text_id { ST_NONE, ST_CLASH_HOST, ST_HOSTNAME, ST_ZONE, ST_CATALOG, ST_CPU, ST_CPU_LEVEL };
 enum setting_provider { SP_SINGLE, SP_NET, SP_IME, SP_KEYBOARD, SP_OUTPUT, SP_THRESHOLD, SP_VOLUME, SP_VM, SP_REPO, SP_MODULE, SP_RULE, SP_AUR_PROVIDER };
 struct row_ref { enum setting_id id; int slot; char identity[KEYS_ID_SIZE]; };
@@ -5853,9 +5889,10 @@ static const struct setting_row setting_rows[] = {
     RANGE(TP_PTS, POINTER, SWITCH, N_("TrackPoint Press-to-Select"), tp_pts, 0, 1, 0, NULL, .flags = SF_TRACKPOINT),
     RANGE(POINTER, POINTER, METER, N_("Pointer Acceleration"), ptr_accel, -10, 10, 1, "%+4.1f"),
     CHOICE(CLICKS, POINTER, N_("Touchpad Clicks"), "touchpad_clicks", clicks, clicks_options, .select_option = apply_click_choice),
-    CHOICE(CIRC, POINTER, N_("Touchpad Circular Scrolling"), "touchpad_circular", circular, circular_options, .flags = SF_CIRCULAR),
-    ROW(CIRC_WIDTH, POINTER, CYCLE_RC, CHOICE, N_("Edge activation range"), .flags = SF_IND),
-    ROW(CIRC_DWELL, POINTER, CYCLE_RC, CHOICE, N_("Edge activation dwell"), .flags = SF_IND),
+    CHOICE(CIRC, POINTER, N_("Touchpad Scrolling"), "touchpad_scroll", tp_scroll, tp_scroll_options, .flags = SF_CIRCULAR | SF_LABWC),
+    ROW(CIRC_WIDTH, POINTER, CYCLE_RC, CHOICE, N_("Circular scroll range"), .flags = SF_IND),
+    ROW(CIRC_DWELL, POINTER, CYCLE_RC, CHOICE, N_("Circular scroll dwell"), .flags = SF_IND),
+    CHOICE(MID_SCROLL, POINTER, N_("Middle-button Scrolling"), "middle_button_scroll", mid_scroll, mid_scroll_options, .flags = SF_LABWC),
     MODULE(IME, KEYBOARD, "ime"), MODULE(IME_ZH, KEYBOARD, "ime-zh", .flags = SF_IND),
     BOOL(IME_EN, KEYBOARD, SWITCH, N_("English completion mode"), SF_IND | SF_BAR, "ime_english", ime_en, "1", "0",
          N_("English completion mode on."), N_("English completion mode off.")),
@@ -6167,6 +6204,17 @@ static void build_row_maps(void)
     row_maps_dirty = 0;
 }
 
+/* Whether a row is offered at all: TrackPoint rows need a pointing stick;
+ * the circular-scroll range and dwell belong to circular scrolling (shown
+ * also once customized, so a set value stays reachable). */
+static int setting_row_shown(const struct setting_row *r)
+{
+    if ((r->flags & SF_TRACKPOINT) && !tp_present) return 0;
+    if ((r->id == SR_CIRC_WIDTH || r->id == SR_CIRC_DWELL) &&
+        tp_scroll != LABWC_TP_SCROLL_CIRCULAR && !circular_width_set && !circular_delay_set) return 0;
+    return 1;
+}
+
 static void build_entries(void)
 {
     const struct row_ref *old = setting_ref(selected);
@@ -6177,7 +6225,7 @@ static void build_entries(void)
         const struct setting_row *r = &setting_rows[i];
         int cat = setting_sections[r->section].category;
         int shown = search[0] || cat == category;
-        if (r->flags & SF_TRACKPOINT && !tp_present) continue;
+        if (!setting_row_shown(r)) continue;
         char title[128], line[512];
         const char *group = _(setting_sections[r->section].title);
         if (search[0]) snprintf(title, sizeof title, "%.60s: %.60s", _(cat_names[cat]), group);
@@ -6374,8 +6422,13 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
     case SR_WINMAINT: snprintf(vbuf, vsize, "%d GiB", winmaint_size_gib); describe_choice(v, vbuf, NULL); return;
     case SR_WIN_STATUS:
         if (winmaint_created && !winmaint_job && winmaint_created_gib > 0) snprintf(vbuf, vsize, _("created, %d GiB"), winmaint_created_gib);
-        else base_copy_z(vbuf, vsize, winmaint_job ? _("working...") : winmaint_created ? _("created") :
-                         winmaint_shrink_armed ? _("shrink plan armed (reboot to finish)") : _("not created"));
+        else if (!winmaint_job && !winmaint_created && winmaint_unfinalized_disk[0])
+            snprintf(vbuf, vsize, _("tail partitions on %.32s (Enter: finish)"), winmaint_unfinalized_disk);
+        else if (!winmaint_job && !winmaint_created && winmaint_shrink_armed)
+            base_copy_z(vbuf, vsize, _("shrink plan armed (reboot to finish)"));
+        else if (!winmaint_job && !winmaint_created && winmaint_last_shrink_err[0])
+            snprintf(vbuf, vsize, _("not created (last shrink: %.48s)"), winmaint_last_shrink_err);
+        else base_copy_z(vbuf, vsize, winmaint_job ? _("working...") : winmaint_created ? _("created") : _("not created"));
         describe_text(v, vbuf);
         return;
     case SR_WIN_BOOT_ONCE: describe_text(v, winmaint_job && !strcmp(winmaint_what, "boot-once") ? _("working...") : !winmaint_created ? _("not created") : _("Enter: arm next boot")); return;
@@ -7057,9 +7110,15 @@ static void setting_commit(const struct setting_row *r, int slot, int dir)
         if (r->select_option) { r->select_option(r, next); return; }
         if (rc_save_notice(r->key, next->wire) < 0) return;
         *value = next->value;
+        if (id == SR_CIRC) {
+            tp_scroll_seen = 1;
+            if (rc_has("touchpad_circular")) rc_set("touchpad_circular", NULL);
+            entries_dirty = 1;
+        }
         if (r->flags & SF_HUP) kill(1, SIGHUP);
         if (r->flags & SF_BAR) base_signal_programs("locachy-bar", SIGHUP);
         if ((r->flags & SF_CIRCULAR) && apply_circular() < 0) { noticef(_("Cannot write %s."), LOCAL_QUIRKS); return; }
+        if (r->flags & SF_LABWC) apply_labwc();
         if (next->notice && (!(r->flags & SF_TB) || submit_tb_sync())) set_notice(_(next->notice));
         if (id == SR_POWER_PROFILE) {
             if (gpu_power_method[0] && !strcmp(gpu_power_mode, "auto") && !gpu_power_job)

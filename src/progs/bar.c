@@ -119,8 +119,8 @@ struct bar {
     int last_hash_valid;
     struct bar_button {
         struct window *win;     /* a window, or NULL: the container tray names, */
-        char tray[OPEN_NAME];   /* or (both empty) a scroll arrow: step -1 or 1 */
-        int step, x0, x1;
+        char tray[OPEN_NAME];   /* or (both empty) a scroll arrow or overview switcher */
+        int step, overview, x0, x1;
     } buttons[MAX_BUTTONS];     /* the window list as drawn (buffer pixels) */
     struct panel_hit status[PANEL_HITS_MAX]; /* the status blocks and LOCachy as drawn (buffer pixels) */
     int nstatus;
@@ -720,15 +720,49 @@ static void draw_windows(struct bar *b, uint32_t *px, int bw_px, int bh, int x0,
     panel_font_size(f, &cw, &ch);
     b->nbuttons = 0;
     int n = f ? list_entries(b, e, MAX_ENTRIES) : 0;
+    if (n == 0 || cw <= 0) return;
     int left = x0 + cw, avail = x1 - x0 - 2 * cw;
-    if (n == 0 || avail < BUTTON_MIN * cw) return;
-    int width = avail / n;
+    int arrow = 2 * cw;
+    int width = avail > 0 ? avail / n : 0;
     width = width > BUTTON_MAX * cw ? BUTTON_MAX * cw : width;
-    int scroll = width < BUTTON_MIN * cw || n > MAX_BUTTONS - 2, arrow = 2 * cw, shown = n;
+    int scroll = width < BUTTON_MIN * cw || n > MAX_BUTTONS - 2;
+    int need_compact = avail < BUTTON_MIN * cw || (scroll && avail < BUTTON_MIN * cw + 2 * arrow);
+    if (need_compact) {
+        if (avail < 4 * cw) return;
+        b->first = 0;
+        int focus = -1, attn = 0;
+        for (int i = 0; i < n; i++) {
+            if (e[i].style == ENTRY_FOCUSED) focus = i;
+            if (e[i].style == ENTRY_ATTENTION) attn = 1;
+        }
+        char top[96], bot[96], top_fit[96], bot_fit[96];
+        /* TRANSLATORS: %d is open window/tray count on a compact taskbar switcher button; keep short. */
+        snprintf(top, sizeof top, _("Win %d"), n);
+        if (focus >= 0 && e[focus].top && e[focus].top[0])
+            snprintf(bot, sizeof bot, "%s", e[focus].top);
+        else
+            /* TRANSLATORS: compact taskbar button hint: opens window overview; keep short. */
+            snprintf(bot, sizeof bot, "%s", _("Switch"));
+        int bw_btn = avail > BUTTON_MAX * cw ? BUTTON_MAX * cw : avail;
+        int room = bw_btn - 2 * pad - cw;
+        if (room < 0) room = 0;
+        panel_text_fit(top_fit, sizeof top_fit, top, room, f);
+        panel_text_fit(bot_fit, sizeof bot_fit, bot, room, f);
+        uint32_t bg = attn ? WIN_ATTN : WIN_ON;
+        uint32_t fg = attn ? theme_argb(THEME_BG, 0xFF000000u) : WIN_ON_FG;
+        int y0 = (bh - 2 * ch) / 2;
+        panel_fill(px, bw_px, bh, bw_px, left, pad / 2, bw_btn - 2 * pad, bh - pad, bg);
+        panel_text(px, bw_px, bh, bw_px, left + cw / 2, y0, top_fit, fg, bg, f);
+        panel_text(px, bw_px, bh, bw_px, left + cw / 2, y0 + ch, bot_fit, fg, bg, f);
+        b->buttons[b->nbuttons++] = (struct bar_button){
+            .overview = 1, .x0 = left, .x1 = left + bw_btn - 2 * pad };
+        return;
+    }
+    int shown = n;
     if (!scroll) b->first = 0;
     else {
         avail -= 2 * arrow;
-        width = avail < BUTTON_MIN * cw ? avail : BUTTON_MIN * cw;
+        width = BUTTON_MIN * cw;
         left += arrow;
         shown = base_clamp(avail / width, 1, MAX_BUTTONS - 2);
         int focus = -1;
@@ -955,6 +989,8 @@ struct overlay {
     struct wl_output *output;   /* the screen asked for; NULL: labwc's choice */
     struct wl_output *pin;      /* the screen it stays on; NULL: the focused window's */
     uint32_t scale120;
+    int32_t excl;               /* last committed exclusive zone */
+    int excl_set, mapped;       /* excl committed; at least one buffer committed after configure */
     struct wl_shm_buf bufs[2];  /* persistent double-buffered SHM slots */
     struct wl_shm_frame frame;  /* while it is drawn: the frame, bw x bh, and font */
     uint32_t *px;
@@ -1155,6 +1191,19 @@ static void status_open(enum panel_block id)
     window_open(program, page);
 }
 
+#ifndef OVERVIEW
+#define OVERVIEW "/usr/local/bin/locachy-overview"
+#endif
+
+#ifndef BAR_OVERVIEW_SPAWN
+static void overview_spawn(void)
+{
+    char *argv[] = { "locachy-overview", NULL };
+    detach_exec(OVERVIEW, argv);
+}
+#define BAR_OVERVIEW_SPAWN overview_spawn
+#endif
+
 static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint32_t state)
 {
     if (!b || ly < 0 || ly >= b->l.h) {
@@ -1221,7 +1270,8 @@ static int bar_click(struct bar *b, double lx, double ly, uint32_t button, uint3
         if (hit->win) {
             if (button == BTN_MIDDLE && !middle_release) middle_pressed_win = hit->win;
             else click(hit->win, button);
-        } else if (button == BTN_LEFT && hit->tray[0]) tray_activate(hit->tray);
+        } else if (button == BTN_LEFT && hit->overview) BAR_OVERVIEW_SPAWN();
+        else if (button == BTN_LEFT && hit->tray[0]) tray_activate(hit->tray);
         else if (button == BTN_LEFT && hit->step) { b->first += hit->step; bars_dirty = 1; }
         return 1;
     }
@@ -1364,10 +1414,6 @@ static const struct wl_touch_listener touch_listener = {
     .frame = touch_frame, .cancel = touch_cancel,
 };
 
-#ifndef OVERVIEW
-#define OVERVIEW "/usr/local/bin/locachy-overview"
-#endif
-
 /* Every output has its own top-left approach and cooldown. The thresholds
  * follow KWin's Edge::check/canActivate defaults: 75 ms, a 350 ms attempt,
  * 30 logical pixels to reset, and 275 ms quiet before reactivation. The
@@ -1391,15 +1437,6 @@ static int corner_push(struct bar *b, double x, double y, double dx, double dy, 
     b->corner_attempt = 0;
     return 1;
 }
-
-#ifndef BAR_OVERVIEW_SPAWN
-static void overview_spawn(void)
-{
-    char *argv[] = { "locachy-overview", NULL };
-    detach_exec(OVERVIEW, argv);
-}
-#define BAR_OVERVIEW_SPAWN overview_spawn
-#endif
 
 static void relative_motion(void *data, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo,
                             wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
@@ -1438,9 +1475,12 @@ static void bar_configure(struct wl_layer_output *l, int resized, void *data)
 {
     (void)l;
     struct bar *b = data;
-    if (resized && b->catch_mapped && (launcher_shown || quick_shown)) {
-        catch_input_region(b);
-        wl_surface_commit(b->catcher.surf);
+    if (resized) {
+        b->screen_w = b->screen_h = 0;
+        if (b->catch_mapped && (launcher_shown || quick_shown)) {
+            catch_input_region(b);
+            wl_surface_commit(b->catcher.surf);
+        }
     }
     bars_dirty = 1;
 }
@@ -1495,6 +1535,7 @@ static uint32_t bar_height(uint32_t s120)
 static void bar_scale(struct wl_layer_output *l, void *data)
 {
     struct bar *b = data;
+    b->screen_w = b->screen_h = 0;
     bars_dirty = 1;
     uint32_t h = bar_height(l->scale120);
     if (h != l->requested_h) {
@@ -1546,6 +1587,7 @@ static struct wl_output *focused_output(void)
 
 static uint32_t output_scale(struct wl_output *output)
 {
+    if (!output && bars) output = bars->output;
     for (struct bar *b = bars; b; b = b->next)
         if (b->output == output && b->l.viewport) return b->l.scale120;
     return 120;
@@ -1559,10 +1601,7 @@ static int output_logical_size(struct wl_output *out, uint32_t s120, int *sw, in
         if (p->output == out || (!out && !b)) b = p;
     }
     int lw = 0, lh = 0;
-    if (b && b->screen_w > 0 && b->screen_h > 0) {
-        lw = (int)b->screen_w;
-        lh = (int)b->screen_h;
-    } else if (b && b->l.watch.snapshot.valid) {
+    if (b && b->l.watch.snapshot.valid) {
         const struct wl_output_snapshot *s = &b->l.watch.snapshot;
         int phys_w = (s->transform & 1) ? s->h : s->w;
         int phys_h = (s->transform & 1) ? s->w : s->h;
@@ -1570,6 +1609,9 @@ static int output_logical_size(struct wl_output *out, uint32_t s120, int *sw, in
             lw = (int)(((uint64_t)phys_w * 120 + s120 - 1) / s120);
             lh = (int)(((uint64_t)phys_h * 120 + s120 - 1) / s120);
         }
+    } else if (b && b->screen_w > 0 && b->screen_h > 0) {
+        lw = (int)b->screen_w;
+        lh = (int)b->screen_h;
     } else if (b && b->l.w > 0) {
         lw = (int)b->l.w;
         lh = lw * 9 / 16;
@@ -1584,13 +1626,17 @@ static void overlay_destroy(struct overlay *o)
     wl_shm_frame_abort(&o->frame);
     wl_shm_buf_free_pair(o->bufs);
     o->px = NULL;
+    o->excl_set = 0;
+    o->mapped = 0;
     layer_destroy(&o->l);
 }
 
 static void overlay_configure(struct wl_layer_output *l, int resized, void *data)
 {
-    (void)l; (void)resized;
-    ((struct overlay *)data)->render();
+    (void)l;
+    struct overlay *o = data;
+    if (resized || !o->mapped || (o == &osk_ovl && osk.dirty))
+        o->render();
 }
 
 static void overlay_closed(struct wl_layer_output *l, void *data) { (void)l; overlay_destroy(data); }
@@ -1613,6 +1659,7 @@ static void overlay_surface_coords(const struct overlay *o, double lx, double ly
 static uint32_t overlay_prepare(struct overlay *o, struct wl_output **outp)
 {
     struct wl_output *out = o->pin ? o->pin : focused_output();
+    if (!out && bars) out = bars->output;
     if (o->l.surf && out && out != o->output) overlay_destroy(o);
     if (!o->l.surf) o->scale120 = output_scale(out);
     int scaled = o->l.surf ? o->l.viewport != NULL : layer_globals.scale_mgr && layer_globals.viewporter;
@@ -1636,16 +1683,27 @@ static int overlay_begin_px(struct overlay *o, struct wl_output *out, uint32_t s
             .flags = WL_LAYER_FRACTIONAL | (o->passive ? WL_LAYER_NO_INPUT : 0), .ops = &ops, .arg = o };
         if (wl_layer_surface_open(&o->l, &layer_globals, &spec) < 0) return 0;
         o->output = out;
+        o->excl = excl;
+        o->excl_set = 1;
+        o->mapped = 0;
     } else if (want_w != o->l.requested_w || want_h != o->l.requested_h) {
+        o->l.configured = 0;
+        o->mapped = 0;
         o->l.requested_w = want_w;
         o->l.requested_h = want_h;
         zwlr_layer_surface_v1_set_size(o->l.layer, want_w, want_h);
-        if (excl >= 0) zwlr_layer_surface_v1_set_exclusive_zone(o->l.layer, excl);
+        if (excl >= 0 && (!o->excl_set || excl != o->excl)) {
+            zwlr_layer_surface_v1_set_exclusive_zone(o->l.layer, excl);
+            o->excl = excl;
+            o->excl_set = 1;
+        }
         wl_surface_commit(o->l.surf);
         if (display) wl_display_flush(display);
         return 0;
-    } else if (excl >= 0) {
+    } else if (excl >= 0 && (!o->excl_set || excl != o->excl)) {
         zwlr_layer_surface_v1_set_exclusive_zone(o->l.layer, excl);
+        o->excl = excl;
+        o->excl_set = 1;
     }
     if (!o->l.configured) { if (display) wl_display_flush(display); return 0; }
     o->bw = wl_scale_pixels((int)o->l.w, s120);
@@ -1679,6 +1737,7 @@ static void overlay_end(struct overlay *o)
 {
     wl_shm_frame_end(&o->frame, NULL);
     o->px = NULL;
+    o->mapped = 1;
     wl_display_flush(display);
 }
 
@@ -4135,6 +4194,8 @@ static int im_pending_active;
 static uint32_t im_pending_purpose;
 static int im_password;
 static int osk_pointer_down;
+static double osk_hide_due = -1;
+#define OSK_HIDE_DEBOUNCE_MS 200
 #define OSK_POINTER_SLOT (-100)
 
 /* Text-input-v3 content_purpose values for password/PIN fields. */
@@ -4234,6 +4295,7 @@ static void osk_config_reload(void)
     int dock_changed = osk.dock != osk_dock_pref;
     if (dock_changed) osk_set_dock(&osk, osk_dock_pref);
     if (osk_policy == OSK_POLICY_OFF && osk.vis != OSK_HIDDEN) {
+        osk_hide_due = -1;
         osk_hide(&osk);
         osk_sync_surface();
     } else if (dock_changed && osk.vis != OSK_HIDDEN) {
@@ -4390,6 +4452,7 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
         osk_sync_surface();
         break;
     case OSK_ACT_VIS_CHANGED:
+        osk_hide_due = -1;
         osk_sync_surface();
         break;
     default:
@@ -4400,6 +4463,7 @@ static void osk_emit_cb(const struct osk_event *ev, void *arg)
 static void osk_bar_toggle(void)
 {
     osk_ensure_init();
+    osk_hide_due = -1;
     if (osk_toggle(&osk)) osk_sync_surface();
 }
 
@@ -4497,12 +4561,26 @@ static void im_on_content_type(void *data, struct zwp_input_method_v2 *obj, uint
     im_pending_purpose = purpose;
 }
 
+static void osk_hide_tick(double now_ms)
+{
+    if (osk_hide_due < 0 || now_ms < osk_hide_due) return;
+    osk_hide_due = -1;
+    osk_ensure_init();
+    if (osk_text_input(&osk, 0, osk_policy, bar_tablet_on))
+        osk_sync_surface();
+}
+
 static void im_on_done(void *data, struct zwp_input_method_v2 *obj)
 {
     (void)data; (void)obj;
     im_password = im_pending_active &&
                   (im_pending_purpose == BAR_TEXT_PURPOSE_PASSWORD || im_pending_purpose == BAR_TEXT_PURPOSE_PIN);
     osk_ensure_init();
+    if (!im_pending_active && osk.opened_by_auto && osk.vis != OSK_HIDDEN) {
+        osk_hide_due = (double)base_monotonic_ms() + OSK_HIDE_DEBOUNCE_MS;
+        return;
+    }
+    osk_hide_due = -1;
     if (osk_text_input(&osk, im_pending_active, osk_policy, bar_tablet_on))
         osk_sync_surface();
 }
@@ -4515,6 +4593,7 @@ static void im_on_unavailable(void *data, struct zwp_input_method_v2 *obj)
     im_pending_active = 0;
     im_pending_purpose = 0;
     im_password = 0;
+    osk_hide_due = -1;
 }
 
 static const struct zwp_input_method_v2_listener im_listener = {
@@ -5696,7 +5775,10 @@ static void bar_exec(void)
  * bar draws nothing and wakes only for events. */
 static int wait_ms(void)
 {
-    if (bars_dirty || launcher_dirty || question_dirty || quick_dirty || (osk_inited && osk.dirty)) return 0;
+    int osk_waiting_cfg = osk_ovl.l.surf && !osk_ovl.l.configured;
+    if (bars_dirty || launcher_dirty || question_dirty || quick_dirty ||
+        (osk_inited && osk.dirty && !osk_waiting_cfg))
+        return 0;
     double now = uptime(), next = -1;
 #define DUE(t) do { double t_ = (t); if (next < 0 || t_ < next) next = t_; } while (0)
     if (toast_active) DUE(toast_expire);
@@ -5718,8 +5800,13 @@ static int wait_ms(void)
     }
 #undef DUE
     int ms = next < 0 ? -1 : next <= now ? 0 : (int)((next - now) * 1000) + 1;
+    int64_t mono_ms = base_monotonic_ms();
+    if (osk_hide_due >= 0) {
+        int hide_ms = osk_hide_due <= (double)mono_ms ? 0 : (int)(osk_hide_due - (double)mono_ms) + 1;
+        if (ms < 0 || hide_ms < ms) ms = hide_ms;
+    }
     if (active && osk_inited && osk.vis != OSK_HIDDEN) {
-        int osk_ms = osk_next_deadline_ms(&osk, base_monotonic_ms());
+        int osk_ms = osk_next_deadline_ms(&osk, mono_ms);
         if (osk_ms >= 0 && (ms < 0 || osk_ms < ms)) ms = osk_ms;
     }
     if (active) {
@@ -5855,10 +5942,11 @@ int main(int argc, char **argv)
         launcher_tick();
         if (quick_shown && (!active || focus_changes != quick_st.focus_mark)) quick_close();
         else if (quick_shown && quick_dirty) { quick_dirty = 0; render_quick(); }
+        osk_hide_tick((double)base_monotonic_ms());
         if (osk_inited && osk.vis != OSK_HIDDEN) {
             if (!active) {
                 if (osk_ovl.l.surf) overlay_destroy(&osk_ovl);
-            } else {
+            } else if (!osk_ovl.l.surf || osk_ovl.l.configured) {
                 if (osk_tick(&osk, base_monotonic_ms(), osk_emit_cb, NULL) || osk.dirty || !osk_ovl.l.surf)
                     render_osk();
             }

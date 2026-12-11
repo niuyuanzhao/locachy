@@ -375,6 +375,7 @@ class ConfigTransactions(unittest.TestCase):
         self.assertEqual(gpd["brand"], "GPD")
         self.assertEqual(gpd["boot_cmdline"],
                          "video=DSI-1:panel_orientation=right_side_up i915.force_probe=!9a49 xe.force_probe=9a49")
+        self.assertEqual(gpd["middle_button_scroll"], "on")
         self.assertEqual(gpd["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
         # Layering: rc.conf inherits profile boot_cmdline when unset, overrides when set.
         rc_inherit = self.root / "gpd-rc.conf"
@@ -382,12 +383,16 @@ class ConfigTransactions(unittest.TestCase):
         layered = config.read_rc(rc_inherit, machine_dir=mdir)
         self.assertEqual(layered["boot_cmdline"],
                          "video=DSI-1:panel_orientation=right_side_up i915.force_probe=!9a49 xe.force_probe=9a49")
+        self.assertEqual(layered["middle_button_scroll"], "on")
         self.assertEqual(layered["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
         self.assertNotIn("brand", layered)
         self.assertNotIn("description", layered)
         rc_override = self.root / "gpd-override.conf"
-        rc_override.write_text('machine="gpd-pocket-3"\nboot_cmdline="custom=1"\n', encoding="utf-8")
-        self.assertEqual(config.read_rc(rc_override, machine_dir=mdir)["boot_cmdline"], "custom=1")
+        rc_override.write_text('machine="gpd-pocket-3"\nboot_cmdline="custom=1"\nmiddle_button_scroll="off"\n',
+                               encoding="utf-8")
+        over = config.read_rc(rc_override, machine_dir=mdir)
+        self.assertEqual(over["boot_cmdline"], "custom=1")
+        self.assertEqual(over["middle_button_scroll"], "off")
 
     def test_cas_and_unchanged_semantics_in_c_and_python(self):
         old = self.path.read_bytes()

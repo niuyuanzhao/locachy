@@ -90,11 +90,17 @@ refuses to attach them (or a whole disk holding them), and refuses to wipe them
 Minimum size is 40 GiB (default 48 GiB). When shrinking the LOCachy root, at
 least 8 GiB of free space must remain on `locachy-root`.
 
+Before modifying partitions or arming an offline shrink plan, live `create` and
+`finalize-create` verify that `mkfs.fat` (`dosfstools`) and `mdir`/`mdel`
+(`mtools`) are installed (failing closed if missing, instructing the user to
+install the `winmaint` module in Settings).
+
 - **Online (zero reboot):** if the target disk is a secondary disk or the root
   disk already has sufficient unallocated tail space, `locachy-winmaint`
   creates the three tail partitions with `sfdisk --append`, formats
-  `LOCACHY_WIN_ESP` as FAT32, zeroes `LOCACHY_WIN_MSR`, and writes
-  `/var/lib/locachy/winmaint/state.json` immediately.
+  `LOCACHY_WIN_ESP` as FAT32, zeroes `LOCACHY_WIN_MSR`, strips any fallback
+  loader, and writes `/var/lib/locachy/winmaint/state.json` and
+  `/etc/locachy/containers/winmaint.conf` immediately.
 - **One-shot offline shrink (one reboot):** when `locachy-root` fills the root
   disk, `locachy-winmaint` measures ext4 usage (`dumpe2fs` and `resize2fs -P`,
   failing closed if `resize2fs -P` fails or does not report an estimated
@@ -110,9 +116,25 @@ least 8 GiB of free space must remain on `locachy-root`.
   boot's initramfs. On the next cold boot (never on hibernation resume), process
   1 verifies the root `PARTUUID`, runs `e2fsck -f -p`, `resize2fs`, `cryptsetup
   resize` (if LUKS2), shrinks the root partition and appends the tail triplet,
-  then consumes `shrink-plan.conf`. After `switch_root`,
-  `locachy-winmaint finalize-create` formats `LOCACHY_WIN_ESP`, saves
-  `state.json`, and runs `locachy-boot` to restore the normal lean initramfs.
+  then consumes `shrink-plan.conf`. Whenever the tail triplet is created on
+  disk, process 1 records `triplet_created=1` (both on `status=ok` and on
+  `status=partx_pending`) and writes a persistent
+  `/var/lib/locachy/winmaint/finalize.pending` marker after `switch_root`.
+  `locachy-winmaint finalize-create` settles partition device nodes (`partx -u`
+  + `udevadm settle`), formats `LOCACHY_WIN_ESP` and zeroes `LOCACHY_WIN_MSR`
+  (unless Windows `bootmgfw.efi` is already present), saves `state.json` and
+  `winmaint.conf`, strips `\EFI\BOOT\BOOTX64.EFI`, and runs `locachy-boot` to
+  restore the normal lean initramfs. If kernel partition nodes are not yet
+  visible (for example after `partx_pending`), `finalize-create` keeps
+  `finalize.pending` on disk so the next boot completes finalization
+  automatically.
+- **Adopting an unfinalized tail triplet:** if the tail triplet already exists
+  on the target disk without `state.json`, `status --json` reports it in
+  `unfinalized_disk` (along with any `last_shrink_error`), and running live
+  `locachy-winmaint create` adopts and finalizes that triplet in place without
+  wiping an ESP that already holds Windows `bootmgfw.efi`. Installer mode
+  (`--root`) still refuses disks that already carry Maintenance Windows
+  partitions.
 
 ### Reclaim (`locachy-winmaint reclaim [--force-no-efi]`)
 

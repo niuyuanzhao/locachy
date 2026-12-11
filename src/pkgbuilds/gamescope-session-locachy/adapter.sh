@@ -19,8 +19,10 @@
 #   --force-composition-rotation so rotated internal panels never fail atomic scanout on DRM drivers whose
 #   planes advertise rotation but reject rotated modifiers (unrotated displays stay direct scanout).
 # - holo-update: drop /etc/handheld-first-boot and systemctl restart; keep exit 7 (nothing to update).
-# - steamos-session-select: drop pkexec/systemctl/qdbus and /dev/input/.hidden; 'plasma' runs only steam -shutdown
-#   and other modes report unavailability in LOCachy and exit 1.
+# - steamos-session-select: drop pkexec/systemctl/qdbus and /dev/input/.hidden; desktop switch args
+#   ('plasma', 'desktop', 'plasma-'*, '') signal $XDG_RUNTIME_DIR/gaming-session.pid with SIGUSR1
+#   (falling back to detached steam -shutdown outside gaming-session), and other modes report unavailability
+#   in LOCachy and exit 1.
 
 _locachy_upstream_pkgname=gamescope-session-cachyos
 source "$_locachy_recipe" || return
@@ -258,11 +260,13 @@ _locachy_adapt_session_select() {
             mode = "head"
         }
         mode == "head" {
-            print
             if ($0 == "case \"$1\" in") {
+                print "case \"${1:-}\" in"
                 saw_case++
                 mode = "arms"
+                next
             }
+            print
             next
         }
         mode == "arms" {
@@ -276,8 +280,16 @@ _locachy_adapt_session_select() {
                 print "    " q "persistent" q "|" q "oneshot" q "|" q "gamescope" q ")"
                 print "        printf " q "%s: mode %s is not available in LOCachy\\n" q " \"$(basename \"$0\")\" \"$1\" >&2"
                 print "        exit 1;;"
-                print "    " q "plasma" q ")"
-                print "        steam -shutdown;;"
+                print "    " q "plasma" q "|" q "desktop" q "|" q "plasma-" q "*|" q q ")"
+                print "        pid_file=\"${XDG_RUNTIME_DIR:-}/gaming-session.pid\""
+                print "        if [[ -n \"${XDG_RUNTIME_DIR:-}\" && -f \"$pid_file\" && ! -L \"$pid_file\" && -r \"$pid_file\" ]]; then"
+                print "            pid="
+                print "            read -r pid <\"$pid_file\" || true"
+                print "            if [[ \"$pid\" =~ ^[1-9][0-9]*$ ]] && kill -USR1 \"$pid\" 2>/dev/null; then"
+                print "                exit 0"
+                print "            fi"
+                print "        fi"
+                print "        setsid -f steam -shutdown </dev/null >/dev/null 2>&1 || steam -shutdown;;"
                 print
                 saw_default++
                 mode = "usage"
@@ -322,6 +334,7 @@ _locachy_adapt_session_select() {
         return 1
     }
     if grep -qE 'pkexec|systemctl|qdbus|/dev/input/\.hidden' "$file.locachy" ||
+       ! grep -qF 'gaming-session.pid' "$file.locachy" ||
        ! grep -qF 'steam -shutdown' "$file.locachy" ||
        ! bash -n "$file.locachy"; then
         rm -f -- "$file.locachy"

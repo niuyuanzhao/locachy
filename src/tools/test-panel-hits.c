@@ -175,5 +175,38 @@ int main(void)
     assert(fields_calls == before + 1 && compact_calls == 1 && strcmp(snapshot.compact, "status") == 0);
     assert(narrow.nhits == 1 && narrow.hits[0].id == PANEL_BLOCK_LOCACHY);
     puts("PASS one status sample supplies independent surface layouts; compact rendering samples only once too");
+
+    /* reserve > 0 (bar.c with open windows): preserve usable taskbar space at
+     * 600px, 800px and 960px, and cap wide NET SSID/IPv6 strings to 18 cells. */
+    with_bluetooth = 1;
+    struct panel_snapshot res_snap;
+    panel_snapshot_take(&res_snap, "long-container-name", "RAM 4.0G, 2 frozen", "RAW", 0);
+    snprintf(res_snap.status_fields.network, sizeof res_snap.status_fields.network,
+             "Wi-Fi VeryLongNetworkNameExceedingThirtyChars");
+    snprintf(res_snap.status_fields.address, sizeof res_snap.status_fields.address,
+             "2001:0db8:85a3:0000:0000:8a2e:0370:7334");
+    const struct panel_font *rf = panel_font(36 / 2, 0);
+    int rw = 0, rh = 0;
+    panel_font_size(rf, &rw, &rh);
+    assert(rw > 0);
+    /* Wide bar: NET hit width is capped at 18 * rw. */
+    struct panel_layout net_lay;
+    panel_snapshot_draw(&res_snap, px, 1920, 36, 1920, 0, &net_lay);
+    int net_i = find(net_lay.hits, net_lay.nhits, PANEL_BLOCK_NETWORK);
+    assert(net_i >= 0 && net_lay.hits[net_i].x1 - net_lay.hits[net_i].x0 == 18 * rw);
+
+    /* With reserve = 32 * rw (3 open windows): 600px, 800px, 960px all keep >= 16 * rw
+     * taskbar width and keep LOCachy + Volume clickable. */
+    const int widths[] = { 600, 800, 960 };
+    for (size_t i = 0; i < sizeof widths / sizeof *widths; i++) {
+        struct panel_layout rl;
+        panel_snapshot_draw(&res_snap, px, widths[i], 36, widths[i], 32 * rw, &rl);
+        assert(find(rl.hits, rl.nhits, PANEL_BLOCK_LOCACHY) >= 0);
+        assert(find(rl.hits, rl.nhits, PANEL_BLOCK_VOLUME) >= 0);
+        assert(rl.mid_x1 - rl.mid_x0 >= 16 * rw);
+        int ni = find(rl.hits, rl.nhits, PANEL_BLOCK_NETWORK);
+        if (ni >= 0) assert(rl.hits[ni].x1 - rl.hits[ni].x0 <= 18 * rw);
+    }
+    puts("PASS reserve > 0 protects taskbar width at 600/800/960px and caps NET block width to 18 cells");
     return 0;
 }

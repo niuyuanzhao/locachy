@@ -109,8 +109,52 @@ cat >"$tmpbin/steam" <<EOF
 printf '%s\n' "\$*" >"$tmpbin/steam.args"
 EOF
 chmod 0755 "$tmpbin/steam"
-PATH="$tmpbin:/usr/bin" timeout 10 /usr/bin/steamos-session-select plasma </dev/null
-[ "$(cat "$tmpbin/steam.args")" = "-shutdown" ]
+
+for arg in plasma desktop plasma-wayland-persistent ""; do
+    rm -f "$tmpbin/steam.args" "$tmpbin/gaming-session.pid"
+    XDG_RUNTIME_DIR="$tmpbin" PATH="$tmpbin:/usr/bin" \
+        timeout 10 /usr/bin/steamos-session-select "$arg" </dev/null
+    for _ in $(seq 1 50); do
+        [ -s "$tmpbin/steam.args" ] && break
+        sleep 0.05
+    done
+    if [ "$(cat "$tmpbin/steam.args" 2>/dev/null || true)" != "-shutdown" ]; then
+        echo "FAIL steamos-session-select '$arg' fallback did not run steam -shutdown" >&2
+        exit 1
+    fi
+done
+
+for arg in plasma desktop plasma-wayland-persistent ""; do
+    rm -f "$tmpbin/steam.args" "$tmpbin/usr1.got" "$tmpbin/gaming-session.pid" "$tmpbin/gaming-session.pid.tmp"
+    bash -c '
+        sleep 10 &
+        sp=$!
+        trap "printf \"got\\n\" >\"$1\"; kill $sp 2>/dev/null || true; exit 0" USR1
+        printf "%s\n" "$$" >"$2.tmp" && mv -f "$2.tmp" "$2"
+        wait "$sp" || true
+    ' _ "$tmpbin/usr1.got" "$tmpbin/gaming-session.pid" &
+    recv_pid=$!
+    for _ in $(seq 1 50); do
+        [ -s "$tmpbin/gaming-session.pid" ] && break
+        sleep 0.05
+    done
+    XDG_RUNTIME_DIR="$tmpbin" PATH="$tmpbin:/usr/bin" \
+        timeout 10 /usr/bin/steamos-session-select "$arg" </dev/null
+    for _ in $(seq 1 50); do
+        [ -s "$tmpbin/usr1.got" ] && break
+        sleep 0.05
+    done
+    kill "$recv_pid" 2>/dev/null || true
+    wait "$recv_pid" 2>/dev/null || true
+    if [ "$(cat "$tmpbin/usr1.got" 2>/dev/null || true)" != "got" ]; then
+        echo "FAIL steamos-session-select '$arg' did not signal gaming-session.pid with SIGUSR1" >&2
+        exit 1
+    fi
+    if [ -e "$tmpbin/steam.args" ]; then
+        echo "FAIL steamos-session-select '$arg' ran steam -shutdown despite live gaming-session.pid" >&2
+        exit 1
+    fi
+done
 
 python3 -IB - "$out/gate.json" <<'PY'
 import json, sys
