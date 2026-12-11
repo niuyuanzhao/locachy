@@ -495,9 +495,10 @@ install -d /usr/local/share/locachy/containers
 for preset in "$src"/containers/*.conf; do
     ! grep -q '^host="1"' "$preset" || install -m 644 "$preset" /usr/local/share/locachy/containers/
 done
-# Machine profiles, and their driver packages: each subdirectory with its own
-# dkms.conf (an out-of-tree module in DKMS form, tools/GPU-HARDWARE.md), as
-# it is: folders 755, regular files 644, nothing else.
+# Machine profiles, and their driver or device-firmware packages: each
+# subdirectory with its own dkms.conf (an out-of-tree module in DKMS form,
+# tools/GPU-HARDWARE.md) or firmware.conf (a declarative device-firmware
+# package), as it is: folders 755, regular files 644, nothing else.
 machines=/usr/local/share/locachy/machines
 if [ -d "$src/machines" ]; then
     rm -rf "$machines"
@@ -506,8 +507,8 @@ if [ -d "$src/machines" ]; then
     for pkg in "$src"/machines/*/; do
         pkg=${pkg%/}
         [ -d "$pkg" ] || continue
-        if [ -L "$pkg" ] || [ ! -f "$pkg/dkms.conf" ]; then
-            echo "make: machines/${pkg##*/}: not a driver package (a folder with a dkms.conf); skipped" >&2
+        if [ -L "$pkg" ] || { [ ! -f "$pkg/dkms.conf" ] && [ ! -f "$pkg/firmware.conf" ]; }; then
+            echo "make: machines/${pkg##*/}: not a driver package or firmware package (a folder with dkms.conf or firmware.conf); skipped" >&2
             continue
         fi
         dest=$machines/${pkg##*/}
@@ -530,6 +531,7 @@ for preset in "$src"/containers/*.conf; do
     fi
 done
 install -d -m 0700 /var/lib/locachy/containers
+install -d -m 0700 /var/lib/locachy/firmware
 # A container made before its configuration had a file of its own: its cmd,
 # net and packages (in /var/lib/locachy/containers/NAME) become NAME.conf.
 for d in /var/lib/locachy/containers/*; do

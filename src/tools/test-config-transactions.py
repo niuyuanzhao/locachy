@@ -377,7 +377,8 @@ class ConfigTransactions(unittest.TestCase):
                          "video=DSI-1:panel_orientation=right_side_up i915.force_probe=!9a49 xe.force_probe=9a49")
         self.assertEqual(gpd["middle_button_scroll"], "on")
         self.assertEqual(gpd["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
-        # Layering: rc.conf inherits profile boot_cmdline when unset, overrides when set.
+        self.assertEqual(gpd["device_firmware"], "gpd-pocket3-touchpad")
+        # Layering: rc.conf inherits profile keys when unset, overrides when set.
         rc_inherit = self.root / "gpd-rc.conf"
         rc_inherit.write_text('machine="gpd-pocket-3"\n', encoding="utf-8")
         layered = config.read_rc(rc_inherit, machine_dir=mdir)
@@ -385,14 +386,64 @@ class ConfigTransactions(unittest.TestCase):
                          "video=DSI-1:panel_orientation=right_side_up i915.force_probe=!9a49 xe.force_probe=9a49")
         self.assertEqual(layered["middle_button_scroll"], "on")
         self.assertEqual(layered["module_packages_fprintd"], "focaltech-spi-dkms libfprint-ftexx00")
+        self.assertEqual(layered["device_firmware"], "gpd-pocket3-touchpad")
         self.assertNotIn("brand", layered)
         self.assertNotIn("description", layered)
         rc_override = self.root / "gpd-override.conf"
-        rc_override.write_text('machine="gpd-pocket-3"\nboot_cmdline="custom=1"\nmiddle_button_scroll="off"\n',
-                               encoding="utf-8")
+        rc_override.write_text(
+            'machine="gpd-pocket-3"\nboot_cmdline="custom=1"\nmiddle_button_scroll="off"\ndevice_firmware=""\n',
+            encoding="utf-8",
+        )
         over = config.read_rc(rc_override, machine_dir=mdir)
         self.assertEqual(over["boot_cmdline"], "custom=1")
         self.assertEqual(over["middle_button_scroll"], "off")
+        self.assertEqual(over["device_firmware"], "")
+
+    def test_machine_firmware_packages_valid_and_no_binary_blobs(self):
+        mdir = SOURCE / "machines"
+        bin_blobs = [str(p.relative_to(mdir)) for p in mdir.rglob("*.bin")]
+        self.assertEqual(bin_blobs, [], f"unexpected .bin blobs under machines/: {bin_blobs}")
+        for conf in sorted(mdir.glob("*/firmware.conf")):
+            pkg_dir = conf.parent
+            with self.subTest(package=pkg_dir.name):
+                self.assertFalse(pkg_dir.is_symlink())
+                self.assertFalse(conf.is_symlink())
+                parsed = config.read_conf_file(conf)
+                for req in ("description", "flasher", "variants"):
+                    self.assertTrue(parsed.get(req), f"{conf.name} in {pkg_dir.name} missing {req}")
+                variants = parsed["variants"].split()
+                self.assertIn("stock", variants, f"{conf.name} in {pkg_dir.name} must include stock variant")
+                if "stocks" in parsed:
+                    stock_ids = parsed["stocks"].split()
+                    self.assertTrue(stock_ids, f"{conf.name} in {pkg_dir.name} has empty stocks")
+                    self.assertEqual(len(stock_ids), len(set(stock_ids)), f"duplicate stocks in {pkg_dir.name}")
+                    seen_shas = set()
+                    for rev in stock_ids:
+                        sha = parsed.get(f"stock_sha256_{rev}", "")
+                        self.assertTrue(sha, f"{conf.name} in {pkg_dir.name} missing stock_sha256_{rev}")
+                        self.assertNotIn(sha, seen_shas, f"duplicate stock SHA-256 in {pkg_dir.name}")
+                        seen_shas.add(sha)
+                        for var in variants:
+                            if var != "stock":
+                                self.assertTrue(
+                                    parsed.get(f"sha256_{var}_{rev}"),
+                                    f"{conf.name} in {pkg_dir.name} missing sha256_{var}_{rev}",
+                                )
+                else:
+                    self.assertTrue(parsed.get("stock_sha256"), f"{conf.name} in {pkg_dir.name} missing stock_sha256")
+                    for var in variants:
+                        if var != "stock":
+                            self.assertTrue(
+                                parsed.get(f"sha256_{var}"),
+                                f"{conf.name} in {pkg_dir.name} missing sha256_{var}",
+                            )
+                flasher_name = parsed["flasher"]
+                self.assertNotIn("/", flasher_name)
+                self.assertNotIn("..", flasher_name)
+                flasher = pkg_dir / flasher_name
+                self.assertFalse(flasher.is_symlink(), f"flasher must not be a symlink: {flasher}")
+                self.assertTrue(flasher.is_file(), f"missing flasher file: {flasher}")
+                self.assertEqual(flasher.resolve().parent, pkg_dir.resolve())
 
     def test_cas_and_unchanged_semantics_in_c_and_python(self):
         old = self.path.read_bytes()

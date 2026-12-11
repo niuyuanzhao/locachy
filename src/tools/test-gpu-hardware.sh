@@ -1124,11 +1124,11 @@ PY
 done
 
 # 6. make.sh's machines block against a temporary prefix: every profile and
-# every driver package (folders 755, files 644), a folder without dkms.conf
-# reported and skipped, a symlink left out.
+# every driver or device-firmware package (folders 755, files 644), a folder
+# without dkms.conf or firmware.conf reported and skipped, a symlink left out.
 mcheck() { "$@" || { echo "FAIL make.sh machines block: $*"; exit 1; }; }
 msrc="$out/make-src"
-mkdir -p "$msrc/machines/acme-gpu/src" "$msrc/machines/notes"
+mkdir -p "$msrc/machines/acme-gpu/src" "$msrc/machines/acme-fw" "$msrc/machines/notes"
 cp "$src"/machines/*.conf "$msrc/machines/"
 cp -R "$src/machines/hp-omen-gpu" "$msrc/machines/"
 printf 'PACKAGE_NAME="acme"\n' >"$msrc/machines/acme-gpu/dkms.conf"
@@ -1136,6 +1136,11 @@ printf '/* fixture */\n' >"$msrc/machines/acme-gpu/src/acme.c"
 chmod 600 "$msrc/machines/acme-gpu/src/acme.c"
 chmod 700 "$msrc/machines/acme-gpu/src"
 ln -s /etc/hostname "$msrc/machines/acme-gpu/linked.c"
+printf 'description="Acme fixture firmware"\nflasher="flash.py"\n' >"$msrc/machines/acme-fw/firmware.conf"
+printf '#!/usr/bin/env python3\n' >"$msrc/machines/acme-fw/flash.py"
+chmod 600 "$msrc/machines/acme-fw/flash.py"
+chmod 700 "$msrc/machines/acme-fw"
+ln -s /etc/hostname "$msrc/machines/acme-fw/linked.py"
 printf 'not a package\n' >"$msrc/machines/notes/README"
 block=$(sed -n '/^machines=\/usr\/local\/share\/locachy\/machines$/,/^fi$/p' "$src/make.sh")
 mcheck grep -q 'for pkg in' <<<"$block"
@@ -1155,10 +1160,17 @@ mcheck test "$(stat -c %a "$prefix/machines/acme-gpu/src")" = 755
 mcheck test "$(stat -c %a "$prefix/machines/acme-gpu/src/acme.c")" = 644
 mcheck test ! -e "$prefix/machines/acme-gpu/linked.c"
 mcheck test ! -L "$prefix/machines/acme-gpu/linked.c"
+mcheck test "$(stat -c %a "$prefix/machines/acme-fw")" = 755
+mcheck test "$(stat -c %a "$prefix/machines/acme-fw/firmware.conf")" = 644
+mcheck test "$(stat -c %a "$prefix/machines/acme-fw/flash.py")" = 644
+mcheck cmp -s "$msrc/machines/acme-fw/flash.py" "$prefix/machines/acme-fw/flash.py"
+mcheck test ! -e "$prefix/machines/acme-fw/linked.py"
+mcheck test ! -L "$prefix/machines/acme-fw/linked.py"
 mcheck test ! -e "$prefix/machines/notes"
 mcheck test ! -e "$prefix/machines/stale"
-mcheck grep -q "make: machines/notes: not a driver package" "$mlog"
+mcheck grep -q "make: machines/notes: not a driver package or firmware package" "$mlog"
 mcheck grep -q "make: machines/acme-gpu/linked.c: not a regular file; skipped" "$mlog"
-echo "PASS make.sh installs every profile and driver package (755/644), skips a folder without dkms.conf and symlinks"
+mcheck grep -q "make: machines/acme-fw/linked.py: not a regular file; skipped" "$mlog"
+echo "PASS make.sh installs every profile, driver package and firmware package (755/644), skips non-packages and symlinks"
 
 echo "PASS test-gpu-hardware.sh: all checks passed."

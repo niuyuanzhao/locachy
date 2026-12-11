@@ -38,6 +38,10 @@ FIRMWARE_LOCK_PATH = "/run/locachy/firmware.lock"
 SNAPSHOT_DIR = "/run/locachy/firmware-input"
 JOB_DIR = "/run/locachy/jobs"
 SPOOL_OWNER = 0
+RC_CONF_PATH = locachy_config.RC_CONF
+MACHINES_DIR = locachy_config.MACHINES_DIR
+DEVICE_FW_STATE_DIR = "/var/lib/locachy/firmware"
+DEVICE_FW_TRUST_OWNERS = frozenset({0})
 FWUPD_BIN_PATH = None
 FLASHROM_BIN_PATH = None
 BIOS_ATTRS_OVERRIDE = None
@@ -45,6 +49,12 @@ USB_SYSFS_DIR = "/sys/bus/usb/devices"
 POWER_SUPPLY_AC = "/usr/local/lib/locachy/power-supply-ac"
 ITCO_GUARD = True
 CURL_BIN = "curl"
+
+_DEVICE_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+_DEVICE_VARIANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_DEVICE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DEVICE_PATCH_RE = re.compile(r"^0x[0-9a-fA-F]+:[0-9a-fA-F]{2}->[0-9a-fA-F]{2}$")
+_DEVICE_CLAUSE_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 FWUPD_NOTHING_TO_DO = 9
 NET_ACTIONS = ("refresh", "update", "install-release")
@@ -705,6 +715,431 @@ def cmd_spi_write(args):
                         lambda ns: _run_spi("write", ns), copy_input=(args, "image", ".bin"))
 
 
+def _check_trusted_path(path: Path, *, want_dir: bool, label: str) -> None:
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{label} is not accessible ({exc})") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"{label} must not be a symlink")
+    if want_dir and not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{label} is not a directory")
+    if not want_dir and not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} is not a regular file")
+    if info.st_uid not in DEVICE_FW_TRUST_OWNERS:
+        raise ValueError(f"{label} is owned by untrusted uid {info.st_uid}")
+    if info.st_mode & 0o022:
+        raise ValueError(f"{label} is group- or world-writable (mode {stat.S_IMODE(info.st_mode):04o})")
+
+
+def _declared_device_pkgs(rc: dict[str, str]) -> list[str]:
+    return list(dict.fromkeys(rc.get("device_firmware", "").split()))
+
+
+def _load_device_pkg(pkg: str) -> dict:
+    if not _DEVICE_PKG_RE.fullmatch(pkg or "") or ".." in pkg:
+        raise ValueError(f"invalid device firmware package name: {pkg!r}")
+    pkg_dir = Path(MACHINES_DIR) / pkg
+    _check_trusted_path(pkg_dir, want_dir=True, label=f"firmware package directory {pkg_dir}")
+    conf_path = pkg_dir / "firmware.conf"
+    _check_trusted_path(conf_path, want_dir=False, label=f"firmware metadata {conf_path}")
+    raw = locachy_config.read_conf_file(conf_path)
+
+    description = raw.get("description", "").strip()
+    if not description:
+        raise ValueError("missing required key: description")
+    flasher_name = raw.get("flasher", "").strip()
+    if not flasher_name or "/" in flasher_name or flasher_name in (".", "..") or ".." in flasher_name:
+        raise ValueError(f"invalid flasher filename: {flasher_name!r}")
+    flasher_path = pkg_dir / flasher_name
+    _check_trusted_path(flasher_path, want_dir=False, label=f"flasher {flasher_path}")
+
+    default_size = None
+    raw_size = raw.get("stock_size", "").strip()
+    if raw_size:
+        if not raw_size.isascii() or not raw_size.isdecimal() or int(raw_size) <= 0:
+            raise ValueError(f"invalid stock_size: {raw_size!r}")
+        default_size = int(raw_size)
+
+    ac_required = raw.get("ac_required", "1").strip() or "1"
+    if ac_required not in ("0", "1"):
+        raise ValueError(f"invalid ac_required: {ac_required!r}")
+
+    variants = raw.get("variants", "").split()
+    if not variants or len(set(variants)) != len(variants):
+        raise ValueError("variants must be a non-empty list of unique tokens")
+    for var in variants:
+        if not _DEVICE_VARIANT_RE.fullmatch(var):
+            raise ValueError(f"invalid variant name: {var!r}")
+    if "stock" not in variants:
+        raise ValueError("variants must include 'stock'")
+    if raw.get("patch_stock", "").strip():
+        raise ValueError("patch_stock is forbidden for the stock variant")
+
+    variant_meta = {
+        var: {
+            "label": raw.get(f"label_{var}", "").strip() or var,
+            "when": raw.get(f"when_{var}", "").strip(),
+        }
+        for var in variants
+    }
+
+    multi_stocks = "stocks" in raw
+    if multi_stocks:
+        stock_ids = raw.get("stocks", "").split()
+        if not stock_ids or len(set(stock_ids)) != len(stock_ids):
+            raise ValueError("stocks must be a non-empty list of unique tokens")
+        for rev in stock_ids:
+            if not _DEVICE_VARIANT_RE.fullmatch(rev):
+                raise ValueError(f"invalid stock revision name: {rev!r}")
+        if raw.get("stock_sha256", "").strip():
+            raise ValueError("stock_sha256 cannot be combined with stocks; use stock_sha256_<rev>")
+        for var in variants:
+            if var != "stock" and raw.get(f"sha256_{var}", "").strip():
+                raise ValueError(f"sha256_{var} cannot be combined with stocks; use sha256_{var}_<rev>")
+    else:
+        stock_ids = ["default"]
+
+    stocks: dict[str, dict] = {}
+    stocks_by_sha: dict[str, dict] = {}
+    for rev in stock_ids:
+        sha_key = f"stock_sha256_{rev}" if multi_stocks else "stock_sha256"
+        stock_sha = raw.get(sha_key, "").strip()
+        if not _DEVICE_SHA256_RE.fullmatch(stock_sha):
+            raise ValueError(f"invalid or missing {sha_key}")
+        if stock_sha in stocks_by_sha:
+            raise ValueError(
+                f"duplicate stock SHA-256 across stocks ({rev} and {stocks_by_sha[stock_sha]['id']})"
+            )
+
+        size_key = f"stock_size_{rev}" if multi_stocks else "stock_size"
+        rev_size_raw = raw.get(size_key, "").strip()
+        if rev_size_raw:
+            if not rev_size_raw.isascii() or not rev_size_raw.isdecimal() or int(rev_size_raw) <= 0:
+                raise ValueError(f"invalid {size_key}: {rev_size_raw!r}")
+            rev_size = int(rev_size_raw)
+        else:
+            rev_size = default_size
+
+        if multi_stocks:
+            if raw.get(f"patch_stock_{rev}", "").strip():
+                raise ValueError(f"patch_stock_{rev} is forbidden for the stock variant")
+            rev_label = raw.get(f"stock_label_{rev}", "").strip() or rev
+        else:
+            rev_label = raw.get("stock_label", "").strip()
+
+        rev_variants: dict[str, dict] = {}
+        for var in variants:
+            if var == "stock":
+                patches: list[str] = []
+                expected_sha = stock_sha
+            else:
+                pkey = f"patch_{var}_{rev}" if (multi_stocks and f"patch_{var}_{rev}" in raw) else f"patch_{var}"
+                patches = raw.get(pkey, "").split()
+                for spec in patches:
+                    if not _DEVICE_PATCH_RE.fullmatch(spec):
+                        raise ValueError(f"invalid patch token in {pkey}: {spec!r}")
+                skey = f"sha256_{var}_{rev}" if multi_stocks else f"sha256_{var}"
+                expected_sha = raw.get(skey, "").strip()
+                if not _DEVICE_SHA256_RE.fullmatch(expected_sha):
+                    raise ValueError(f"invalid or missing {skey}")
+            rev_variants[var] = {"patches": patches, "sha256": expected_sha}
+
+        entry = {
+            "id": rev,
+            "label": rev_label,
+            "sha256": stock_sha,
+            "size": rev_size,
+            "variants": rev_variants,
+        }
+        stocks[rev] = entry
+        stocks_by_sha[stock_sha] = entry
+
+    return {
+        "pkg": pkg,
+        "dir": pkg_dir,
+        "description": description,
+        "flasher": flasher_path,
+        "ac_required": ac_required,
+        "source_note": raw.get("source_note", "").strip(),
+        "variants": variants,
+        "variant_meta": variant_meta,
+        "stocks": stocks,
+        "stocks_by_sha": stocks_by_sha,
+    }
+
+
+def _match_device_when(expr: str, rc: dict[str, str]) -> bool:
+    if not expr:
+        return False
+    clauses = [c.strip() for c in expr.split(",") if c.strip()]
+    if not clauses:
+        return False
+    for clause in clauses:
+        key, sep, rhs = clause.partition("=")
+        if not sep or not _DEVICE_CLAUSE_KEY_RE.fullmatch(key):
+            return False
+        options = rhs.split("|")
+        if rc.get(key, "") not in options:
+            return False
+    return True
+
+
+def _device_recommended(meta: dict, rc: dict[str, str]) -> str:
+    for var in meta["variants"]:
+        if _match_device_when(meta["variant_meta"][var]["when"], rc):
+            return var
+    return "-"
+
+
+def _device_stock_path(pkg: str) -> Path:
+    return Path(DEVICE_FW_STATE_DIR) / pkg / "stock.bin"
+
+
+def _device_stock_state(meta: dict) -> tuple[str, str, dict | None]:
+    state_root = Path(DEVICE_FW_STATE_DIR)
+    pkg_dir = state_root / meta["pkg"]
+    for dpath, dlabel in ((state_root, f"state root {state_root}"), (pkg_dir, f"state directory {pkg_dir}")):
+        if not os.path.lexists(dpath):
+            return "stock-missing", "", None
+        try:
+            _check_trusted_path(dpath, want_dir=True, label=dlabel)
+        except ValueError as exc:
+            return "stock-mismatch", str(exc), None
+    path = pkg_dir / "stock.bin"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return "stock-missing", "", None
+    except OSError as exc:
+        return "stock-mismatch", str(exc), None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "stock-mismatch", "stock image is not a regular file", None
+        if info.st_uid not in DEVICE_FW_TRUST_OWNERS:
+            return "stock-mismatch", f"stock image owned by untrusted uid {info.st_uid}", None
+        if info.st_mode & 0o077:
+            return "stock-mismatch", f"stock image permissions too open ({stat.S_IMODE(info.st_mode):04o})", None
+        sizes = {s["size"] for s in meta["stocks"].values()}
+        if None not in sizes and info.st_size not in sizes:
+            want = ", ".join(str(sz) for sz in sorted(sizes))
+            return "stock-mismatch", f"size {info.st_size} != expected {want}", None
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+        matched = meta["stocks_by_sha"].get(digest)
+        if matched is None:
+            if len(meta["stocks"]) == 1:
+                only = next(iter(meta["stocks"].values()))
+                return "stock-mismatch", f"SHA-256 {digest} != expected {only['sha256']}", None
+            revs = ", ".join(s["label"] or s["id"] for s in meta["stocks"].values())
+            return "stock-mismatch", f"SHA-256 {digest} does not match any supported stock revision ({revs})", None
+        if matched["size"] is not None and info.st_size != matched["size"]:
+            tag = matched["label"] or matched["id"]
+            return "stock-mismatch", f"size {info.st_size} != expected {matched['size']} for {tag}", None
+        return "ready", "", matched
+    finally:
+        os.close(fd)
+
+
+def _require_declared_pkg(pkg: str) -> tuple[dict[str, str], dict]:
+    rc = locachy_config.read_rc(RC_CONF_PATH, machine_dir=MACHINES_DIR)
+    declared = _declared_device_pkgs(rc)
+    if pkg not in declared:
+        raise RuntimeError(f"device firmware package {pkg!r} is not declared for this machine")
+    try:
+        meta = _load_device_pkg(pkg)
+    except ValueError as exc:
+        raise RuntimeError(f"device firmware package {pkg!r} is invalid: {exc}") from exc
+    return rc, meta
+
+
+def cmd_device_list(_args):
+    rc = locachy_config.read_rc(RC_CONF_PATH, machine_dir=MACHINES_DIR)
+    for pkg in _declared_device_pkgs(rc):
+        try:
+            meta = _load_device_pkg(pkg)
+        except ValueError as exc:
+            print("\t".join(lsys.clean_tsv(x) for x in (pkg, "-", "-", "-", "invalid", str(exc))))
+            continue
+        state, reason, matched = _device_stock_state(meta)
+        if state == "ready" and matched is not None:
+            note = (
+                f"Stock {matched['label']} verified (SHA-256 {matched['sha256']})"
+                if matched["label"]
+                else f"Stock verified (SHA-256 {matched['sha256']})"
+            )
+        elif reason:
+            note = reason
+        elif meta["source_note"]:
+            note = meta["source_note"]
+        elif len(meta["stocks"]) > 1:
+            revs = ", ".join(s["label"] or s["id"] for s in meta["stocks"].values())
+            note = f"Supported stock revisions: {revs}"
+        else:
+            note = ""
+        print("\t".join(lsys.clean_tsv(x) for x in (
+            pkg,
+            meta["description"],
+            _device_recommended(meta, rc),
+            ";".join(meta["variants"]),
+            state,
+            note,
+        )))
+    return 0
+
+
+def cmd_device_info(args):
+    _rc, meta = _require_declared_pkg(args.pkg)
+    if args.variant not in meta["variant_meta"]:
+        print(f"device-info: unknown variant {args.variant!r} for {args.pkg}", file=sys.stderr)
+        return 2
+    vmeta = meta["variant_meta"][args.variant]
+    state, _reason, matched = _device_stock_state(meta)
+    if matched is not None:
+        target_sha = matched["variants"][args.variant]["sha256"]
+        stock_label = (matched["label"] or matched["id"]) if (matched["label"] or len(meta["stocks"]) > 1) else "-"
+    elif len(meta["stocks"]) == 1:
+        target_sha = next(iter(meta["stocks"].values()))["variants"][args.variant]["sha256"]
+        stock_label = "-"
+    else:
+        target_sha = "-"
+        stock_label = "-"
+    print("\t".join(lsys.clean_tsv(x) for x in (
+        meta["pkg"],
+        args.variant,
+        vmeta["label"],
+        target_sha,
+        state,
+        meta["ac_required"],
+        stock_label,
+    )))
+    return 0
+
+
+def _run_device_import(args):
+    _rc, meta = _require_declared_pkg(args.pkg)
+    snap = Path(args.image)
+    st = snap.stat()
+    sizes = {s["size"] for s in meta["stocks"].values()}
+    if None not in sizes and st.st_size not in sizes:
+        want = ", ".join(str(sz) for sz in sorted(sizes))
+        print(f"fw-device-import: image size {st.st_size} does not match expected {want} bytes", file=sys.stderr)
+        return 1
+    digest = locachy_config.sha256_file(snap)
+    matched = meta["stocks_by_sha"].get(digest)
+    if matched is None:
+        if len(meta["stocks"]) == 1:
+            only = next(iter(meta["stocks"].values()))
+            print(f"fw-device-import: image SHA-256 {digest} does not match expected {only['sha256']}", file=sys.stderr)
+        else:
+            supported = ", ".join(f"{s['label'] or s['id']}={s['sha256']}" for s in meta["stocks"].values())
+            print(f"fw-device-import: image SHA-256 {digest} does not match any supported stock revision ({supported})",
+                  file=sys.stderr)
+        return 1
+    if matched["size"] is not None and st.st_size != matched["size"]:
+        tag = matched["label"] or matched["id"]
+        print(f"fw-device-import: image size {st.st_size} does not match expected {matched['size']} bytes for {tag}",
+              file=sys.stderr)
+        return 1
+    rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--dry-run", str(snap)])
+    if rc != 0:
+        print(f"fw-device-import: flasher --dry-run rejected image (exit {rc})", file=sys.stderr)
+        return rc
+    state_root = Path(DEVICE_FW_STATE_DIR)
+    if os.path.lexists(state_root):
+        st_root = os.lstat(state_root)
+        if not stat.S_ISDIR(st_root.st_mode) or stat.S_ISLNK(st_root.st_mode):
+            raise RuntimeError(f"state root is not a directory: {state_root}")
+        if st_root.st_uid not in DEVICE_FW_TRUST_OWNERS:
+            raise RuntimeError(f"state root owned by untrusted uid {st_root.st_uid}: {state_root}")
+        os.chmod(state_root, 0o700)
+    else:
+        state_root.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.mkdir(state_root, 0o700)
+        os.chmod(state_root, 0o700)
+    pkg_state_dir = state_root / meta["pkg"]
+    if os.path.lexists(pkg_state_dir):
+        st_dir = os.lstat(pkg_state_dir)
+        if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode):
+            raise RuntimeError(f"state path is not a directory: {pkg_state_dir}")
+        if st_dir.st_uid not in DEVICE_FW_TRUST_OWNERS:
+            raise RuntimeError(f"state directory owned by untrusted uid {st_dir.st_uid}: {pkg_state_dir}")
+        os.chmod(pkg_state_dir, 0o700)
+    else:
+        os.mkdir(pkg_state_dir, 0o700)
+        os.chmod(pkg_state_dir, 0o700)
+    dest = pkg_state_dir / "stock.bin"
+    locachy_config.atomic_write_bytes(dest, snap.read_bytes(), mode=0o600, parent_nofollow=True)
+    rev_tag = f" ({matched['label']})" if matched["label"] else ""
+    print(f"Imported stock firmware for {meta['pkg']}{rev_tag} -> {dest} (SHA-256 {digest})", flush=True)
+    return 0
+
+
+def cmd_device_import(args):
+    return run_mutation("fw-device-import", [args.pkg, args.image],
+                        _run_device_import, copy_input=(args, "image", ".bin"))
+
+
+def _run_device_check(args):
+    _rc, meta = _require_declared_pkg(args.pkg)
+    return subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--check"], timeout=30)
+
+
+def cmd_device_check(args):
+    return run_mutation("fw-device-check", [args.pkg], lambda _mode: _run_device_check(args))
+
+
+def _run_device_flash(args):
+    _rc, meta = _require_declared_pkg(args.pkg)
+    if args.variant not in meta["variant_meta"]:
+        print(f"fw-device-flash: unknown variant {args.variant!r} for {args.pkg}", file=sys.stderr)
+        return 2
+    if meta["ac_required"] == "1":
+        ok, why = ac_power_ok()
+        if not ok:
+            print(f"ERROR: device firmware flashing refused, nothing written: {why}.", file=sys.stderr)
+            return 3
+        print(f"Power check: {why}.", flush=True)
+    state, reason, matched = _device_stock_state(meta)
+    if state != "ready" or matched is None:
+        detail = f" ({reason})" if reason else ""
+        print(f"fw-device-flash: stock image for {meta['pkg']} is {state}{detail}; import the stock image first.",
+              file=sys.stderr)
+        return 1
+    vspec = matched["variants"][args.variant]
+    stock_path = _device_stock_path(meta["pkg"])
+    Path(SNAPSHOT_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(SNAPSHOT_DIR, 0o700)
+    tdir = Path(tempfile.mkdtemp(prefix="locachy-devfw-", dir=SNAPSHOT_DIR))
+    try:
+        os.chmod(tdir, 0o700)
+        staged = tdir / f"{meta['pkg']}-{args.variant}.bin"
+        patch_args = [item for spec in vspec["patches"] for item in ("--patch", spec)]
+        rc = subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--prepare",
+                              str(stock_path), str(staged), *patch_args])
+        if rc != 0 or not staged.is_file():
+            print(f"fw-device-flash: flasher --prepare failed (exit {rc}); nothing flashed.", file=sys.stderr)
+            return rc or 1
+        actual_sha = locachy_config.sha256_file(staged)
+        if actual_sha != vspec["sha256"]:
+            print(f"fw-device-flash: staged {args.variant} SHA-256 {actual_sha} does not match expected "
+                  f"{vspec['sha256']}; refusing to flash.", file=sys.stderr)
+            return 1
+        rev_tag = f" [{matched['label']}]" if matched["label"] else ""
+        print(f"Verified staged {meta['pkg']}:{args.variant}{rev_tag} (SHA-256 {actual_sha}); flashing...", flush=True)
+        return subprocess.call([sys.executable, "-I", str(meta["flasher"]), "--flash", str(staged)])
+    finally:
+        shutil.rmtree(tdir, ignore_errors=True)
+
+
+def cmd_device_flash(args):
+    return run_mutation("fw-device-flash", [args.pkg, args.variant], lambda _mode: _run_device_flash(args))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -727,6 +1162,11 @@ def main():
                ("spi-verify", cmd_spi_verify, image),
                ("spi-write", cmd_spi_write, (*image, ("--expected-size", dict(type=int, default=0)))),
            )},
+        "device-list": dict(func=cmd_device_list),
+        "device-info": dict(func=cmd_device_info, args=(("pkg",), ("variant",))),
+        "device-import": dict(func=cmd_device_import, args=(("pkg",), ("image",))),
+        "device-check": dict(func=cmd_device_check, args=(("pkg",),)),
+        "device-flash": dict(func=cmd_device_flash, args=(("pkg",), ("variant",))),
     })
     args = p.parse_args()
     return lsys.run_cli("locachy-firmware", args.func, args)

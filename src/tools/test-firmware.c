@@ -65,7 +65,7 @@ void say(const char *fmt, ...) { (void)fmt; }
 /* The system jobs' queue (jobs.h) as a double: a job runs at once, the
  * helper doubles as the service would run them (its kinds' commands), its
  * output in DIR/job-ID.log; the queue's own behaviour is test-jobs.sh's. */
-#define MAX_JOBS 16
+#define MAX_JOBS 32
 static pid_t job_pids[MAX_JOBS + 1];
 static int job_status[MAX_JOBS + 1], njobs_run;
 
@@ -77,7 +77,8 @@ int jobs_submit(const char *kind, const char *const args[], int *id, int *positi
         { "fw-local-install", "fwupd-action", "local-install" },
         { "fw-install-release", "fwupd-action", "install-release" }, { "spi-probe", "spi-probe" },
         { "spi-backup", "spi-backup" }, { "spi-verify", "spi-verify" }, { "spi-write", "spi-write" },
-        { "pkg-install", "install" },
+        { "fw-device-import", "device-import" }, { "fw-device-check", "device-check" },
+        { "fw-device-flash", "device-flash" }, { "pkg-install", "install" },
     };
     const char *argv[32];
     int n = 0;
@@ -286,6 +287,8 @@ int main(int argc, char **argv)
     fprintf(hf,
             "#!/bin/sh\n"
             "echo \"$@\" >> %s/calls\n"
+            "SHA_STOCK='1111111111111111111111111111111111111111111111111111111111111111'\n"
+            "SHA_NOTAP='2222222222222222222222222222222222222222222222222222222222222222'\n"
             "case \"$1\" in\n"
             "  fwupd-devices) printf 'sys01\\tSystem Firmware\\tLENOVO\\t0.1.27\\t0.1.29\\tupdate:0.1.29\\n' ;;\n"
             "  fwupd-releases) printf '0.1.29\\tupgrade\\tlvfs\\thttps://lvfs/29.cab\\tFixes S3\\n"
@@ -294,8 +297,23 @@ int main(int argc, char **argv)
             "  bios-set) printf '%%s = %%s\\n' \"$2\" \"$3\" ;;\n"
             "  spi-programmers) printf 'internal\\t1\\tInternal SPI\\nch341a_spi\\t1\\tWCH CH341A\\n' ;;\n"
             "  spi-probe) printf 'CHIP\\tW25Q64.V\\t4096\\tfd,gbe,bios\\nProbing...\\rProbed OK\\n' ;;\n"
+            "  device-list)\n"
+            "    if [ -f %s/mdev-ready ]; then\n"
+            "      printf 'dev-fw\\tPeripheral Controller\\tnotap\\tstock;notap\\tready\\tReady to flash verified image\\n'\n"
+            "    else\n"
+            "      printf 'dev-fw\\tPeripheral Controller\\tnotap\\tstock;notap\\tstock-missing\\tImport verified stock.bin first\\n'\n"
+            "    fi ;;\n"
+            "  device-info)\n"
+            "    if [ \"$3\" = stock ]; then\n"
+            "      printf '%%s\\tstock\\tStock factory firmware\\t%%s\\tready\\t1\\n' \"$2\" \"$SHA_STOCK\"\n"
+            "    else\n"
+            "      printf '%%s\\tnotap\\tPatched no-tap firmware\\t%%s\\tready\\t1\\tA305A108\\n' \"$2\" \"$SHA_NOTAP\"\n"
+            "    fi ;;\n"
+            "  device-import)\n"
+            "    : > %s/mdev-ready\n"
+            "    echo \"imported $2 $3\" ;;\n"
             "  *) echo \"done $*\" ;;\n"
-            "esac\n", dir);
+            "esac\n", dir, dir, dir);
     fclose(hf);
     assert(chmod(FW_HELPER, 0755) == 0);
 
@@ -329,13 +347,13 @@ int main(int argc, char **argv)
     puts("PASS firmware: Esc, q, Alt+q and home's key at the top stay; F1 helps; Ctrl+Q and the window's close quit");
 
     /* 1. Devices page -> Enter releases -> select downgrade -> n cancel -> y confirm -> wait -> Esc ->
-     * Ctrl+Shift+Tab twice to BIOS -> Right cycles -> Ctrl+Tab SPI -> Right selects ch341a_spi -> 'p' probe -> wait;
+     * Ctrl+Shift+Tab three times to BIOS (4 tabs) -> Right cycles -> Ctrl+Tab SPI -> Right selects ch341a_spi -> 'p' probe -> wait;
      * q in the releases goes back as Esc does. */
     #define CTRL_TAB KEY('\t', KEYS_CTRL)
     #define CTRL_STAB KEY('\t', KEYS_CTRL | KEYS_SHIFT)
     script = (const int[]){
         '\n', K_DOWN, '\n', 'n', '\n', 'y', -1, -1, 27,
-        '\n', 'q', CTRL_STAB, CTRL_STAB, K_RIGHT,
+        '\n', 'q', CTRL_STAB, CTRL_STAB, CTRL_STAB, K_RIGHT,
         CTRL_TAB, K_RIGHT, 'p', -1, -1,
         CTRL_Q, 0
     };
@@ -354,7 +372,7 @@ int main(int argc, char **argv)
 
     /* The confirmation dialog waits through Space, Alt+y, home's key, q, x and K_SHOWN;
      * Ctrl+Q quits with it unanswered and nothing written; Enter and Esc cancel cleanly. */
-    char calls[4096] = "";
+    char calls[8192] = "";
     snprintf(picked_file, sizeof picked_file, "%s", good_rom);
     script = (const int[]){ 'w', ' ', KEY('y', KEYS_ALT), K_ACT_HOME, 'q', 'x', K_SHOWN, CTRL_Q, 0 };
     step = 0;
@@ -382,8 +400,63 @@ int main(int argc, char **argv)
     assert(!strstr(calls, "bad.rom"));
     assert(count_of(calls, "spi-write") == 1);
 
-    /* A helper that fails says why: fwupd's reason on the Devices page and
-     * the BIOS page, never "nothing there"; a refused change gives its reason. */
+    /* 3. Machine Firmware tab: stock-missing refuses w and Enter before confirmation,
+     * shows note in bottom pane, 'c' runs device-check, and 'i' imports via device-import. */
+    script = (const int[]){ CTRL_TAB, 'w', CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && page == PAGE_MACHINE);
+    assert(mdevs.n == 1 && strcmp(mdev_var[0], "notap") == 0);
+    assert(screen_contains("Import the verified stock firmware first (press i)."));
+    assert(screen_contains("Import verified stock.bin first"));
+    script = (const int[]){ '\n', CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0);
+    assert(screen_contains("Import the verified stock firmware first (press i)."));
+    read_calls(calls, sizeof calls);
+    assert(count_of(calls, "device-flash") == 0 && count_of(calls, "device-info") == 0);
+
+    snprintf(picked_file, sizeof picked_file, "%s", good_rom);
+    script = (const int[]){ 'c', -1, -1, 'i', -1, -1, CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0);
+    assert(mdevs.n == 1 && strcmp(mdevs.rows[0][MDEV_STATE], "ready") == 0);
+    assert(strcmp(mdev_var[0], "notap") == 0);
+    read_calls(calls, sizeof calls);
+    assert(strstr(calls, "device-check dev-fw") != NULL);
+    assert(strstr(calls, "device-import dev-fw ") != NULL);
+    puts("PASS firmware: Machine Firmware stock-missing refuses flash; check and import run jobs and reload");
+
+    /* 4. Machine Firmware ready state: default is recommended 'notap', Left/Right cycles to 'stock'
+     * and back, 'w' shows full 64-char SHA-256 in confirm dialog, n/Esc cancel without flashing,
+     * y invokes device-flash <pkg> <variant>. */
+    script = (const int[]){ 'w', CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0);
+    assert(screen_contains("2222222222222222222222222222222222222222222222222222222222222222"));
+    assert(screen_contains("Stock base: A305A108"));
+    assert(screen_contains("Patched no-tap firmware"));
+    script = (const int[]){ 'w', 'n', 'w', 27, CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && screen_contains("Cancelled; nothing written."));
+    read_calls(calls, sizeof calls);
+    assert(count_of(calls, "device-flash") == 0);
+
+    script = (const int[]){ K_RIGHT, 'w', CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && strcmp(mdev_var[0], "stock") == 0);
+    assert(screen_contains("1111111111111111111111111111111111111111111111111111111111111111"));
+    assert(!screen_contains("Stock base:"));
+    assert(screen_contains("Stock factory firmware"));
+    script = (const int[]){ K_LEFT, K_RIGHT, 'w', 'y', -1, -1, CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && strcmp(mdev_var[0], "stock") == 0);
+    read_calls(calls, sizeof calls);
+    assert(strstr(calls, "device-flash dev-fw stock") != NULL);
+    assert(count_of(calls, "device-flash") == 1);
+    puts("PASS firmware: Machine Firmware cycles variants, shows full 64-char SHA-256 confirm, cancels cleanly and flashes on y");
+
+    /* A helper that fails says why: fwupd's reason on the Devices page,
+     * the BIOS page, SPI programmers, and Machine Firmware, never "nothing there". */
     hf = fopen(FW_HELPER, "w");
     assert(hf);
     fprintf(hf,
@@ -392,6 +465,7 @@ int main(int argc, char **argv)
             "  fwupd-devices) echo 'locachy-firmware: fwupd: daemon is broken (code 14)' >&2; exit 1 ;;\n"
             "  bios-list) echo 'No kernel firmware attributes, and fwupd: denied' >&2; exit 1 ;;\n"
             "  spi-programmers) printf 'internal\\t1\\tInternal SPI\\n'; echo 'USB programmers not listed: flashrom -L failed' >&2; exit 1 ;;\n"
+            "  device-list) echo 'machine firmware manifest invalid' >&2; exit 1 ;;\n"
             "esac\n");
     fclose(hf);
     page = PAGE_FWUPD;
@@ -409,8 +483,13 @@ int main(int argc, char **argv)
     step = 0;
     assert(firmware_main(1, fw_argv) == 0 && page == PAGE_SPI && nprogs >= 1 && strcmp(progs[0].spec, "internal") == 0);
     assert(screen_contains("USB programmers not listed: flashrom -L failed"));
-    puts("PASS firmware: a failing helper's reason is shown (fwupd, BIOS settings, programmers), not an empty list");
+    script = (const int[]){ CTRL_TAB, CTRL_Q, 0 };
+    step = 0;
+    assert(firmware_main(1, fw_argv) == 0 && page == PAGE_MACHINE);
+    assert(screen_contains("Machine firmware not read: machine firmware manifest invalid"));
+    assert(!screen_contains("No peripheral device firmware is declared"));
+    puts("PASS firmware: a failing helper's reason is shown (fwupd, BIOS settings, programmers, Machine Firmware), not an empty list");
 
-    puts("test-firmware C UI: fwupd releases, BIOS settings, SPI probe, size guard and Y/N confirmations PASSED.");
+    puts("test-firmware C UI: fwupd releases, BIOS settings, SPI probe, Machine Firmware, size guard and Y/N confirmations PASSED.");
     return 0;
 }

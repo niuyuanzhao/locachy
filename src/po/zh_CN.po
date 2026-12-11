@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 11:09+0000\n"
+"POT-Creation-Date: 2026-12-11 14:07+0000\n"
 "PO-Revision-Date: 2026-11-09 14:16+0000\n"
 "Last-Translator: LOCachy\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -78,113 +78,115 @@ msgstr "终端剪贴板已收到，但在本程序内无法粘贴：剪贴板服
 msgid "clipboard service unavailable or transfer failed"
 msgstr "剪贴板服务不可用或传输失败"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Volume slider"
 msgstr "音量滑块"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Adjust output volume and mute directly in Control Center."
 msgstr "直接在控制中心调节输出音量和静音。"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Brightness slider"
 msgstr "亮度滑块"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Adjust screen backlight brightness directly in Control Center."
 msgstr "直接在控制中心调节屏幕背光亮度。"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Auto-rotate / Rotation lock"
 msgstr "自动旋转 / 旋转锁定"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Toggle accelerometer auto-rotation independently; turning off locks the "
 "current angle."
 msgstr "独立开关重力感应自动旋转；关闭时保持当前方向锁定。"
 
-#: base/control-center.c progs/settings.c
+#: base/control-center-items.c progs/settings.c
 msgid "Built-in keyboard and touchpad"
 msgstr "内置键盘与触摸板"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Enable or disable the machine profile's built-in input devices at any time."
 msgstr "随时启用或禁用机型配置中的内置键盘和触摸板。"
 
-#: base/control-center.c progs/settings.c
+#: base/control-center-items.c progs/settings.c
 msgid "Tablet mode"
 msgstr "平板模式"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Toggle touch-friendly tablet layout (two-row top bar, Home/Close buttons, "
 "auto OSK)."
 msgstr "切换触控友好的平板布局（两行顶栏、主页/关闭按钮、自动屏幕键盘）。"
 
-#: base/control-center.c progs/settings.c
+#: base/control-center-items.c progs/settings.c
 msgid "On-screen keyboard"
 msgstr "屏幕键盘"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Toggle the shared on-screen keyboard."
 msgstr "开关共享屏幕键盘。"
 
-#: base/control-center.c base/native.c progs/search.c progs/settings.c
+#: base/control-center-items.c base/control-center.c base/native.c
+#: progs/search.c progs/settings.c
 msgid "Bluetooth"
 msgstr "蓝牙"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Bluetooth power switch, paired device quick connect, and Bluetooth manager."
 msgstr "蓝牙开关、已配对设备快速连接与蓝牙管理。"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Lock screen"
 msgstr "锁屏"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Lock the screen immediately."
 msgstr "立即锁定屏幕。"
 
-#: base/control-center.c progs/extdisplay.c progs/files.c
+#: base/control-center-items.c progs/extdisplay.c progs/files.c
 msgid "Home"
 msgstr "主文件夹"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Return to Home."
 msgstr "返回主页。"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Window overview"
 msgstr "窗口概览"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open the desktop window overview (shared Wayland display)."
 msgstr "打开桌面窗口概览（共享 Wayland 显示）。"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Audio mixer"
 msgstr "音频混音器"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open the audio mixer (wiremix)."
 msgstr "打开音频混音器（wiremix）。"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Network settings"
 msgstr "网络设置"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open Network settings."
 msgstr "打开网络设置。"
 
-#: base/control-center.c base/native.c progs/search.c progs/view.c
+#: base/control-center-items.c base/control-center.c base/native.c
+#: progs/search.c progs/view.c
 msgid "Settings"
 msgstr "设置"
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open Settings."
 msgstr "打开设置。"
 
@@ -6105,12 +6107,21 @@ msgid "Allowed Values"
 msgstr "可选值"
 
 #: progs/firmware.c
+msgid "Recommended"
+msgstr "推荐版本"
+
+#: progs/firmware.c
+msgid "Variant"
+msgstr "变体"
+
+#: progs/firmware.c
 msgid "Failed to probe SPI programmers."
 msgstr "探测 SPI 编程器失败。"
 
 #: progs/firmware.c
-msgid "Next or previous page: Devices, BIOS Settings, SPI Flash"
-msgstr "下一页或上一页：设备更新、BIOS 设置、SPI 编程器"
+msgid ""
+"Next or previous page: Devices, BIOS Settings, SPI Flash, Machine Firmware"
+msgstr "下一页或上一页：设备更新、BIOS 设置、SPI 编程器、机型固件"
 
 #: progs/firmware.c
 msgid "Switch focus between list and output pane"
@@ -6129,8 +6140,8 @@ msgid "From the releases back to the devices"
 msgstr "从版本列表返回设备列表"
 
 #: progs/firmware.c
-msgid "Refresh LVFS metadata; BIOS Settings: reload"
-msgstr "刷新 LVFS 元数据；BIOS 设置：重新读取"
+msgid "Refresh LVFS metadata; BIOS Settings / Machine Firmware: reload"
+msgstr "刷新 LVFS 元数据；BIOS 设置 / 机型固件：重新读取"
 
 #: progs/firmware.c
 msgid "Update all; install .cab; verify; unlock device"
@@ -6141,16 +6152,33 @@ msgid "Install fwupd or flashrom"
 msgstr "安装 fwupd 或 flashrom"
 
 #: progs/firmware.c
-msgid "Change the setting or the option"
-msgstr "修改设置项或选项"
+msgid "Change the setting, option or variant"
+msgstr "修改设置项、选项或固件变体"
 
 #: progs/firmware.c
 msgid "SPI Flash: probe; 3x backup; verify; write; custom -p"
 msgstr "SPI 编程器：探测芯片；三次备份；校验；写入；自定义 -p"
 
 #: progs/firmware.c
+msgid ""
+"Machine Firmware: i: import stock .bin; c: check device; Left/Right: "
+"variant; Enter/w: flash"
+msgstr ""
+"机型固件：i 导入原厂 .bin；c 检测设备；Left/Right 切换变体；Enter/w 刷写"
+
+#: progs/firmware.c
 msgid "Show or hide the output pane"
 msgstr "显示或隐藏输出区域"
+
+#: progs/firmware.c
+#, c-format
+msgid "Release %s notes"
+msgstr "版本 %s 更新说明"
+
+#: progs/firmware.c
+#, c-format
+msgid "Notes: %.200s"
+msgstr "说明：%.200s"
 
 #: progs/firmware.c
 msgid "IFD: bios region only"
@@ -6263,6 +6291,10 @@ msgid "Devices (fwupd)"
 msgstr "设备更新 (fwupd)"
 
 #: progs/firmware.c
+msgid "Machine Firmware"
+msgstr "机型固件"
+
+#: progs/firmware.c
 msgid "SPI Flash (flashrom)"
 msgstr "SPI 编程器 (flashrom)"
 
@@ -6302,6 +6334,15 @@ msgstr "未能读取 BIOS 设置：%s"
 #: progs/firmware.c
 msgid "No kernel firmware-attributes exposed on this machine."
 msgstr "此机器未通过内核暴露 firmware-attributes 设置。"
+
+#: progs/firmware.c
+#, c-format
+msgid "Machine firmware not read: %s"
+msgstr "未能读取机型固件：%s"
+
+#: progs/firmware.c
+msgid "No peripheral device firmware is declared for this machine profile."
+msgstr "当前机型配置未声明外设固件包。"
 
 #: progs/firmware.c
 msgid ""
@@ -6362,11 +6403,6 @@ msgstr "尚未探测（按 p 探测芯片）"
 #, c-format
 msgid "Output: %.120s (running...)"
 msgstr "输出：%.120s（运行中...）"
-
-#: progs/firmware.c
-#, c-format
-msgid "Release %s notes"
-msgstr "版本 %s 更新说明"
 
 #: progs/firmware.c
 #, c-format
@@ -6436,6 +6472,18 @@ msgstr "w: 写入"
 #: progs/firmware.c
 msgid "P: install flashrom"
 msgstr "P: 安装 flashrom"
+
+#: progs/firmware.c
+msgid "Enter/w: flash"
+msgstr "Enter/w: 刷写"
+
+#: progs/firmware.c
+msgid "c: check device"
+msgstr "c: 检测设备"
+
+#: progs/firmware.c
+msgid "i: import"
+msgstr "i: 导入"
 
 #: progs/firmware.c progs/installer.c progs/packages.c progs/rescue.c
 msgid "F1: help"
@@ -6543,6 +6591,78 @@ msgid "SPI write & verify"
 msgstr "SPI 写入与校验"
 
 #: progs/firmware.c
+msgid "Machine firmware list reloaded."
+msgstr "已重新读取机型固件列表。"
+
+#: progs/firmware.c
+msgid "Choose stock firmware image to import (Enter):"
+msgstr "选择要导入的原厂固件镜像（按 Enter 选定）："
+
+#: progs/firmware.c
+#, c-format
+msgid "Import %.64s stock firmware"
+msgstr "导入 %.64s 原厂固件"
+
+#: progs/firmware.c
+#, c-format
+msgid "Check %.64s"
+msgstr "检测 %.64s 设备"
+
+#: progs/firmware.c
+msgid "Import the verified stock firmware first (press i)."
+msgstr "请先导入经校验的原厂固件（按 i）。"
+
+#: progs/firmware.c
+msgid "Cached stock firmware failed SHA-256 check; re-import it (press i)."
+msgstr "缓存的原厂固件未通过 SHA-256 校验，请重新导入（按 i）。"
+
+#: progs/firmware.c
+msgid "Cannot flash this firmware package."
+msgstr "无法刷写此固件包。"
+
+#: progs/firmware.c
+#, c-format
+msgid "Cannot prepare flash for %.64s: %s"
+msgstr "无法准备刷写 %.64s：%s"
+
+#: progs/firmware.c
+msgid "invalid device-info output"
+msgstr "device-info 输出无效"
+
+#: progs/firmware.c
+#, c-format
+msgid ""
+"Y/N: Flash %.64s variant %.32s (%.120s)?\n"
+"Stock base: %.48s\n"
+"Target SHA-256: %.64s%s"
+msgstr ""
+"Y/N: 刷写 %.64s 的 %.32s 变体（%.120s）？\n"
+"原厂基线：%.48s\n"
+"目标 SHA-256：%.64s%s"
+
+#: progs/firmware.c
+#, c-format
+msgid ""
+"Y/N: Flash %.64s variant %.32s (%.120s)?\n"
+"Target SHA-256: %.64s%s"
+msgstr ""
+"Y/N: 刷写 %.64s 的 %.32s 变体（%.120s）？\n"
+"目标 SHA-256：%.64s%s"
+
+#: progs/firmware.c
+msgid ""
+"\n"
+"AC power required."
+msgstr ""
+"\n"
+"需要接入交流电源。"
+
+#: progs/firmware.c
+#, c-format
+msgid "Flash %.64s (%.32s)"
+msgstr "刷写 %.64s（%.32s）"
+
+#: progs/firmware.c
 msgid "BIOS settings reloaded."
 msgstr "已重新读取 BIOS 设置。"
 
@@ -6562,9 +6682,9 @@ msgstr "无法修改 %s：%s"
 
 #: progs/firmware.c
 msgid ""
-"Ctrl+Tab switches between fwupd Devices, BIOS Settings and SPI Flash "
-"(flashrom)."
-msgstr "Ctrl+Tab 在 fwupd 设备、BIOS 设置与 SPI 编程器 (flashrom) 之间切换。"
+"Ctrl+Tab switches between Devices, BIOS Settings, SPI Flash and Machine "
+"Firmware."
+msgstr "Ctrl+Tab 在设备更新、BIOS 设置、SPI 编程器与机型固件之间切换。"
 
 #: progs/firmware.c
 msgid "firmware"
@@ -21275,4 +21395,3 @@ msgstr "显示更多详情..."
 #~ msgid ""
 #~ "Tor off, but its firewall is still there: nothing goes out (%s remove)."
 #~ msgstr "Tor 已关闭，但其防火墙仍在：所有外联已阻断（%s remove）。"
-

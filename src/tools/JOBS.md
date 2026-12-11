@@ -63,6 +63,9 @@ checks every argument; anything else is refused.
 | `fw-verify`, `fw-unlock` | `locachy-firmware fwupd-action verify` / `unlock` | an fwupd device id |
 | `fw-local-install` | `locachy-firmware fwupd-action local-install` | an absolute path of a regular file |
 | `fw-install-release` | `locachy-firmware fwupd-action install-release` | a device id; an `https://` address (HTTPS only) or `install`, `upgrade`, `downgrade`, `reinstall`, `update` |
+| `fw-device-import` | `locachy-firmware device-import` | a machine device-firmware package name and an absolute path of a regular image file (spooled at acceptance; see [MACHINE-FIRMWARE.md](MACHINE-FIRMWARE.md)) |
+| `fw-device-check` | `locachy-firmware device-check` | a package name |
+| `fw-device-flash` | `locachy-firmware device-flash` | a package name and a variant name |
 | `spi-probe` | `locachy-firmware spi-probe` | a flashrom programmer; `--chip NAME` |
 | `spi-backup`, `spi-verify` | `locachy-firmware spi-backup` / `spi-verify` | a programmer and a folder (backup) or an image file; `--chip`, `--regions fd,bios,…` |
 | `spi-write` | `locachy-firmware spi-write` | as `spi-verify`, and `--expected-size BYTES` |
@@ -99,7 +102,7 @@ checks every argument; anything else is refused.
 **The adaptive charging model.** `battery-model-fetch` and `battery-model-remove` take no arguments (any argument is refused) and do not hold the package domain. `battery-model-fetch` runs `/usr/local/bin/locachy-battery-model fetch` as root. The helper downloads the two pinned files over HTTPS with `curl` inside the `locachy-net` network namespace, as `nobody` (uid and gid 65534, supplementary groups cleared, `no_new_privs`), and installs each file under `/var/lib/locachy/battery/model/` only after its exact size and SHA-512 match the pinned manifest. `battery-model-remove` runs `/usr/local/bin/locachy-battery-model remove` as root and makes no network connection.
 
 **Images.** A kind whose argument is an image file (`fw-local-install`,
-`spi-verify`, `spi-write`) has that file copied when the job is accepted, not
+`fw-device-import`, `spi-verify`, `spi-write`) has that file copied when the job is accepted, not
 when it runs: opened without following a link, a regular file of 64 MiB at
 most, into `/run/locachy/jobs/ID.input` (root's, 0600), its size and SHA-256
 kept in `ID.state`; the job's argument then names the copy. A copy that cannot
@@ -290,6 +293,7 @@ before the lock goes on.
   is opened again); a job that stopped for source signing keys shows them,
   and `g` asks for what is left of it as a new job.
 - **firmware**: fwupd's refresh, update, verify, unlock and installs,
+  machine device-firmware import, check and flash (`tools/MACHINE-FIRMWARE.md`),
   installing fwupd or flashrom, and every flashrom operation.
 - **home**: the queue (`J`), stopping a job (`K`, then Y), reboot and power
   off held while jobs run or wait.
@@ -312,6 +316,7 @@ What the programs start, and whether it is a job:
 | packages | `locachy-pkg plan/apply/sync/install/remove`, `locachy-app build/rollback/remove` | yes | package transactions, builds, network |
 | packages | `locachy-pkg plan --cached`, `status`, `info`, `search`, `commands` | no | queries |
 | firmware | fwupd refresh, update, verify, unlock, local install, release install | yes | firmware writes and downloads |
+| firmware | machine device-firmware import, check, flash (`fw-device-*`) | yes | verified image spooling and device flash serialized under `firmware.lock` |
 | firmware | installing fwupd or flashrom | yes | a pacman transaction |
 | firmware | SPI probe, backup, verify, write | yes | flashrom on the chip: never two at once |
 | firmware | `bios-set`, the device, release, attribute and programmer lists | no | one sysfs write, or queries |

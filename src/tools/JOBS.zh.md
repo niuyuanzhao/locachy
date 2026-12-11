@@ -44,6 +44,9 @@
 | `fw-verify`、`fw-unlock` | `locachy-firmware fwupd-action verify` / `unlock` | 一个 fwupd 设备 ID |
 | `fw-local-install` | `locachy-firmware fwupd-action local-install` | 一个普通文件的绝对路径 |
 | `fw-install-release` | `locachy-firmware fwupd-action install-release` | 设备 ID；一个 `https://` 地址（只接受 HTTPS），或 `install`、`upgrade`、`downgrade`、`reinstall`、`update` |
+| `fw-device-import` | `locachy-firmware device-import` | 一个机型设备固件包名及一个普通镜像文件的绝对路径（受理时复制暂存；见 [MACHINE-FIRMWARE.zh.md](MACHINE-FIRMWARE.zh.md)） |
+| `fw-device-check` | `locachy-firmware device-check` | 一个固件包名 |
+| `fw-device-flash` | `locachy-firmware device-flash` | 一个固件包名与一个变体名 |
 | `spi-probe` | `locachy-firmware spi-probe` | 一个 flashrom 编程器；`--chip 名称` |
 | `spi-backup`、`spi-verify` | `locachy-firmware spi-backup` / `spi-verify` | 编程器，以及文件夹（备份）或镜像文件；`--chip`、`--regions fd,bios,…` |
 | `spi-write` | `locachy-firmware spi-write` | 同 `spi-verify`，另加 `--expected-size 字节数` |
@@ -79,7 +82,7 @@
 
 **自适应充电模型。** `battery-model-fetch` 与 `battery-model-remove` 不接受参数（任何参数都会被拒绝），也不持有软件包域。`battery-model-fetch` 以 root 运行 `/usr/local/bin/locachy-battery-model fetch`：该工具在 `locachy-net` 网络命名空间内，以 `nobody` 身份（uid 与 gid 均为 65534，清除附加组，设置 `no_new_privs`）通过 HTTPS 用 `curl` 下载两个固定文件；只有当每个文件的字节数与 SHA-512 都与固定清单一致后，才把它安装到 `/var/lib/locachy/battery/model/`。`battery-model-remove` 以 root 运行 `/usr/local/bin/locachy-battery-model remove`，不建立任何网络连接。
 
-**镜像。** 参数是镜像文件的类型（`fw-local-install`、`spi-verify`、`spi-write`）会在任务被接受时复制该文件，而不是在运行时：不跟随链接打开，必须是最多 64 MiB 的普通文件，复制到 `/run/locachy/jobs/ID.input`（root 所有，0600），其大小和 SHA-256 记录在 `ID.state` 中；任务参数随后改为指向这份副本。无法复制时请求被拒绝。runner 在第一个步骤之前按记录的大小和摘要核对副本，副本被改动的任务不会运行。任务结束或从队列移除时副本被删除。运行的内容就是接受时所指定的内容，无论之后用户的文件如何变化。
+**镜像。** 参数是镜像文件的类型（`fw-local-install`、`fw-device-import`、`spi-verify`、`spi-write`）会在任务被接受时复制该文件，而不是在运行时：不跟随链接打开，必须是最多 64 MiB 的普通文件，复制到 `/run/locachy/jobs/ID.input`（root 所有，0600），其大小和 SHA-256 记录在 `ID.state` 中；任务参数随后改为指向这份副本。无法复制时请求被拒绝。runner 在第一个步骤之前按记录的大小和摘要核对副本，副本被改动的任务不会运行。任务结束或从队列移除时副本被删除。运行的内容就是接受时所指定的内容，无论之后用户的文件如何变化。
 
 每个获接受的请求都是独立的队列事件，重复请求也获得新 ID。交互 TPM 口令只通过写端已关闭的完整匿名管道传递，不进入参数、环境、状态文件或日志。服务不持久保存该描述符；若服务在它运行前重启，该任务明确失败，需重新提交。
 
@@ -154,7 +157,7 @@ SIGTERM（进程 1 结束该服务、其行从 rc.conf 删除时）只结束服�
 
 - **settings**：软件包相关行（Tailscale、Clash、Tor、蓝牙、人脸及其 dlib、云盘、输入法与中文拼音、可选模块、指纹）、启动内核及其头文件、软件源与镜像、启动镜像都请求任务；相应的行显示其任务输出的最后一行，或在队列中的位置。关闭 settings 立即退出；再次打开时重新跟进它请求过且尚未结束的任务。
 - **packages**：检查更新、应用更新、使宿主与清单一致、添加和移除宿主软件包、构建、回滚和移除容器。它的面板显示它最后请求的任务（再次打开时也是）；因源码签名密钥而停下的任务会列出这些密钥，`g` 把剩下的部分作为新任务请求。
-- **firmware**：fwupd 的刷新、更新、校验、解锁和安装，安装 fwupd 或 flashrom，以及所有 flashrom 操作。
+- **firmware**：fwupd 的刷新、更新、校验、解锁和安装，机型设备固件的导入、校验与刷写（`tools/MACHINE-FIRMWARE.zh.md`），安装 fwupd 或 flashrom，以及所有 flashrom 操作。
 - **home**：队列（`J`）、停止任务（`K` 后按 Y），任务运行或排队时暂缓重启和关机。
 
 ## 清单
@@ -175,6 +178,7 @@ SIGTERM（进程 1 结束该服务、其行从 rc.conf 删除时）只结束服�
 | packages | `locachy-pkg plan/apply/sync/install/remove`、`locachy-app build/rollback/remove` | 是 | 软件包事务、构建、网络 |
 | packages | `locachy-pkg plan --cached`、`status`、`info`、`search`、`commands` | 否 | 查询 |
 | firmware | fwupd 刷新、更新、校验、解锁、本地安装、版本安装 | 是 | 写入固件和下载 |
+| firmware | 机型设备固件导入、校验、刷写（`fw-device-*`） | 是 | 受理时复制校验镜像，并在 `firmware.lock` 下串行刷写设备 |
 | firmware | 安装 fwupd 或 flashrom | 是 | pacman 事务 |
 | firmware | SPI 探测、备份、校验、写入 | 是 | flashrom 操作芯片：绝不能同时两个 |
 | firmware | `bios-set`，设备、版本、属性和编程器列表 | 否 | 一次 sysfs 写入，或查询 |

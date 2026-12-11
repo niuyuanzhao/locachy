@@ -744,9 +744,569 @@ print(json.dumps({"Error": {"Domain": "FwupdError", "Code": 9, "Message": "No re
     def test_no_driver_names_or_module_loading_in_the_helper(self):
         text = (SOURCE / "link/locachy-firmware").read_text()
         for name in ("think-lmi", "dell-wmi-sysman", "hp-bioscfg", "asus-armoury", "samsung-galaxybook",
-                     "ch341a", "urllib", "os.chown(dest, 1000"):
-            self.assertNotIn(name, text)
+                     "ch341a", "urllib", "os.chown(dest, 1000", "gpd-pocket", "cst6132", "hynitron", "sh68f83"):
+            self.assertNotIn(name, text.lower() if name == name.lower() else text)
+
+    # --- Declarative machine device-firmware backend ---
+
+    @staticmethod
+    def _load_cst6132_flash_module():
+        flash_path = SOURCE / "machines/gpd-pocket3-touchpad/flash.py"
+        mod_loader = importlib.machinery.SourceFileLoader("gpd_p3_touchpad_flash", str(flash_path))
+        mod_spec = importlib.util.spec_from_loader(mod_loader.name, mod_loader)
+        mod = importlib.util.module_from_spec(mod_spec)
+        sys.modules[mod_loader.name] = mod
+        mod_loader.exec_module(mod)
+        return mod
+
+    @classmethod
+    def _make_synthetic_cst6132_image(cls, flash_mod, *, patch_offset=0x14D5, patch_byte=0xD1):
+        """Generate a valid synthetic 24600-byte CST6132 image in memory (zero vendor blobs)."""
+        import struct
+        dec = bytearray(flash_mod.PAYLOAD_SIZE)
+        # Valid Cortex-M0 vector table: initial SP in SRAM, Thumb Reset_Handler inside payload
+        struct.pack_into("<II", dec, 0x0000, 0x20001800, 0x00000101)
+        # Deterministic non-trivial filler bytes
+        for off in range(0x40, flash_mod.TRAILER_OFF, 4):
+            struct.pack_into("<I", dec, off, ((off * 2654435761) ^ 0xA55A1234) & 0xFFFFFFFF)
+        dec[patch_offset] = patch_byte
+        # Trailer at 0x5FEC..0x5FFF with bootloader magic 0xCACA
+        struct.pack_into("<HH", dec, flash_mod.TRAILER_OFF, 0xA305, 0xCACA)
+        struct.pack_into("<III", dec, flash_mod.TRAILER_OFF + 4, 0x0000A108, 0x11223344, 0x55667788)
+        inner_csum = flash_mod.sum_u32_le(bytes(dec[:flash_mod.INNER_CSUM_OFF]))
+        struct.pack_into("<I", dec, flash_mod.INNER_CSUM_OFF, inner_csum)
+
+        raw = bytearray(flash_mod.EXPECTED_SIZE)
+        raw[:flash_mod.PAYLOAD_SIZE] = flash_mod.encode_hyn(bytes(dec))
+        raw[flash_mod.OUTER_TRAILER_OFF:flash_mod.OUTER_CSUM_OFF] = dec[flash_mod.TRAILER_OFF:flash_mod.PAYLOAD_SIZE]
+        outer_csum = flash_mod.sum_u32_le(bytes(raw[:flash_mod.OUTER_CSUM_OFF]))
+        struct.pack_into("<I", raw, flash_mod.OUTER_CSUM_OFF, outer_csum)
+        return bytes(raw)
+
+    def _setup_device_fw_fixture(self, *, ac_required="0", touch_clicks="", flasher_body=None,
+                                 extra_conf="", pkg="demo-touchpad", use_real_flasher=False):
+        flash_mod = self._load_cst6132_flash_module()
+        stock_bytes = self._make_synthetic_cst6132_image(flash_mod)
+        notap_bytes = flash_mod.apply_patches(stock_bytes, ["0x14d5:d1->e0"])
+        stock_sha = hashlib.sha256(stock_bytes).hexdigest()
+        notap_sha = hashlib.sha256(notap_bytes).hexdigest()
+
+        machines = self.root / "machines"
+        machines.mkdir(exist_ok=True)
+        (machines / "demo-board.conf").write_text(
+            f'description="Demo Board"\ndevice_firmware="{pkg}"\n',
+            encoding="utf-8",
+        )
+        rc_conf = self.root / "rc.conf"
+        rc_lines = ['machine="demo-board"']
+        if touch_clicks is not None:
+            rc_lines.append(f'touchpad_clicks="{touch_clicks}"')
+        rc_conf.write_text("\n".join(rc_lines) + "\n", encoding="utf-8")
+
+        pkg_dir = machines / pkg
+        pkg_dir.mkdir(mode=0o755, exist_ok=True)
+        pkg_dir.chmod(0o755)
+        flasher = pkg_dir / "flash.py"
+        if use_real_flasher:
+            flasher.write_text((SOURCE / "machines/gpd-pocket3-touchpad/flash.py").read_text(encoding="utf-8"),
+                               encoding="utf-8")
+        elif flasher_body is not None:
+            flasher.write_text("#!/usr/bin/env python3\n" + flasher_body, encoding="utf-8")
+        else:
+            flash_log = self.root / "flasher-calls.log"
+            flasher.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, shutil, sys\n"
+                f"log = pathlib.Path({str(flash_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with log.open('a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(args) + '\\n')\n"
+                "if '--check' in args:\n"
+                "    print('Matched device: /dev/hidraw9')\n"
+                "    sys.exit(0)\n"
+                "if '--dry-run' in args:\n"
+                "    print('Dry run OK')\n"
+                "    sys.exit(0)\n"
+                "if '--prepare' in args:\n"
+                "    idx = args.index('--prepare')\n"
+                "    src, dst = pathlib.Path(args[idx + 1]), pathlib.Path(args[idx + 2])\n"
+                f"    sys.path.insert(0, {str(SOURCE / 'machines/gpd-pocket3-touchpad')!r})\n"
+                "    import flash as real_flash\n"
+                "    patches = [args[i + 1] for i in range(len(args)) if args[i] == '--patch']\n"
+                "    real_flash.prepare_firmware(src, dst, patches)\n"
+                "    sys.exit(0)\n"
+                "if '--flash' in args:\n"
+                "    print('Flash complete: PASS')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+        flasher.chmod(0o755)
+
+        conf_text = (
+            'description="Demo touchpad firmware"\n'
+            'flasher="flash.py"\n'
+            f'ac_required="{ac_required}"\n'
+            f'stock_sha256="{stock_sha}"\n'
+            f'stock_size="{len(stock_bytes)}"\n'
+            'source_note="Import stock image once."\n'
+            'variants="stock notap"\n'
+            'label_stock="Stock (taps enabled)"\n'
+            'label_notap="No-tap (pointing only)"\n'
+            'patch_notap="0x14d5:d1->e0"\n'
+            f'sha256_notap="{notap_sha}"\n'
+            'when_notap="touchpad_clicks=pointing"\n'
+            'when_stock="touchpad_clicks=|tap|press"\n'
+            + extra_conf
+        )
+        conf_file = pkg_dir / "firmware.conf"
+        conf_file.write_text(conf_text, encoding="utf-8")
+        conf_file.chmod(0o644)
+
+        state_dir = self.root / "state"
+        return {
+            "rc_conf": rc_conf,
+            "machines": machines,
+            "pkg": pkg,
+            "pkg_dir": pkg_dir,
+            "conf_file": conf_file,
+            "flasher": flasher,
+            "state_dir": state_dir,
+            "stock_bytes": stock_bytes,
+            "notap_bytes": notap_bytes,
+            "stock_sha": stock_sha,
+            "notap_sha": notap_sha,
+            "flash_log": self.root / "flasher-calls.log",
+        }
+
+    @contextlib.contextmanager
+    def _patch_device_seams(self, fx, *, trust_owners=None):
+        owners = frozenset({os.getuid()}) if trust_owners is None else trust_owners
+        with contextlib.ExitStack() as stack:
+            for name, val in (
+                ("RC_CONF_PATH", str(fx["rc_conf"])),
+                ("MACHINES_DIR", str(fx["machines"])),
+                ("DEVICE_FW_STATE_DIR", str(fx["state_dir"])),
+                ("DEVICE_FW_TRUST_OWNERS", owners),
+            ):
+                stack.enter_context(mock.patch.object(fw, name, val))
+            yield
+
+    def test_device_list_conditions_states_and_invalid_pkg(self):
+        fx = self._setup_device_fw_fixture(touch_clicks="pointing")
+        with self._patch_device_seams(fx):
+            # 1) touchpad_clicks="pointing" -> recommends notap, state stock-missing
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            cols = buf.getvalue().rstrip("\n").split("\t")
+            self.assertEqual(len(cols), 6)
+            self.assertEqual(cols[:5], ["demo-touchpad", "Demo touchpad firmware", "notap", "stock;notap", "stock-missing"])
+            self.assertIn("Import stock image once.", cols[5])
+
+            # 2) touchpad_clicks in ("tap", "press", "") and unset -> recommends stock
+            for val in ("tap", "press", "", None):
+                lines = ['machine="demo-board"'] + ([] if val is None else [f'touchpad_clicks="{val}"'])
+                fx["rc_conf"].write_text("\n".join(lines) + "\n", encoding="utf-8")
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    self.assertEqual(fw.cmd_device_list(None), 0)
+                self.assertEqual(buf.getvalue().rstrip("\n").split("\t")[2], "stock", f"val={val!r}")
+
+            # 3) Stored valid stock.bin -> ready; corrupted stock.bin or loose perms -> stock-mismatch
+            stock_dst = fx["state_dir"] / fx["pkg"] / "stock.bin"
+            stock_dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stock_dst.write_bytes(fx["stock_bytes"])
+            stock_dst.chmod(0o600)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertEqual(buf.getvalue().rstrip("\n").split("\t")[4], "ready")
+
+            stock_dst.chmod(0o644)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertEqual(buf.getvalue().rstrip("\n").split("\t")[4], "stock-mismatch")
+
+            stock_dst.chmod(0o600)
+            stock_dst.write_bytes(b"corrupt" + fx["stock_bytes"][7:])
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            self.assertEqual(buf.getvalue().rstrip("\n").split("\t")[4], "stock-mismatch")
+
+            # 4) Untrusted (group/world-writable) package still emits an explicit 'invalid' row
+            fx["conf_file"].chmod(0o666)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            cols = buf.getvalue().rstrip("\n").split("\t")
+            self.assertEqual(cols[0], "demo-touchpad")
+            self.assertEqual(cols[4], "invalid")
+            self.assertIn("writable", cols[5])
+
+    def test_device_info_fields_and_rejections(self):
+        fx = self._setup_device_fw_fixture(ac_required="1")
+        with self._patch_device_seams(fx):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = fw.cmd_device_info(type("A", (), {"pkg": fx["pkg"], "variant": "notap"})())
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                buf.getvalue().rstrip("\n").split("\t"),
+                [fx["pkg"], "notap", "No-tap (pointing only)", fx["notap_sha"], "stock-missing", "1", "-"],
+            )
+            # Unknown variant -> status 2
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                rc = fw.cmd_device_info(type("A", (), {"pkg": fx["pkg"], "variant": "bogus"})())
+            self.assertEqual(rc, 2)
+            self.assertIn("unknown variant", err.getvalue())
+            # Undeclared pkg -> raises RuntimeError (handled by run_cli -> exit 1)
+            with self.assertRaises(RuntimeError):
+                fw.cmd_device_info(type("A", (), {"pkg": "other-pkg", "variant": "stock"})())
+
+    def test_device_import_valid_and_rejections(self):
+        fx = self._setup_device_fw_fixture()
+        src_img = self.root / "vendor-stock.bin"
+        src_img.write_bytes(fx["stock_bytes"])
+
+        with self._patch_device_seams(fx):
+            # Valid import creates 0600 stock.bin and passes through private_snapshot
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                rc = fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(src_img)})())
+            self.assertEqual(rc, 0)
+            stored = fx["state_dir"] / fx["pkg"] / "stock.bin"
+            self.assertTrue(stored.is_file())
+            self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+            self.assertEqual(stored.read_bytes(), fx["stock_bytes"])
+            self.assertEqual(list((self.root / "snapshots").glob("firmware-input-*")), [])
+
+            # Wrong SHA-256 (same size) refused
+            bad_sha = self.root / "bad-sha.bin"
+            bad_sha.write_bytes(bytes([fx["stock_bytes"][0] ^ 0xFF]) + fx["stock_bytes"][1:])
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(bad_sha)})()), 1)
+            self.assertIn("SHA-256", err.getvalue())
+
+            # Wrong size refused
+            bad_size = self.root / "bad-size.bin"
+            bad_size.write_bytes(b"short")
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(bad_size)})()), 1)
+            self.assertIn("size", err.getvalue())
+
+            # Symlink input refused by private_snapshot (O_NOFOLLOW)
+            link_img = self.root / "link.bin"
+            link_img.symlink_to(src_img)
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(link_img)})()), 1)
+
+            # Undeclared package refused
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": "not-declared", "image": str(src_img)})()), 1)
+            self.assertIn("not declared", err.getvalue())
+
+            # Untrusted permissions on flasher refused
+            fx["flasher"].chmod(0o777)
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(src_img)})()), 1)
+            self.assertIn("writable", err.getvalue())
+            fx["flasher"].chmod(0o755)
+
+            # Job-mode private_snapshot verification
+            copy = self.accept(fx["stock_bytes"], number="9")
+            with mock.patch.object(fw, "route_mutation", return_value=(None, "job")), \
+                    mock.patch.object(fw, "job_number", lambda: "9"), \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(copy)})()), 0)
+            # Tampered recorded digest in job mode is refused
+            self.accept(fx["stock_bytes"], number="9", digest="0" * 64)
+            with mock.patch.object(fw, "route_mutation", return_value=(None, "job")), \
+                    mock.patch.object(fw, "job_number", lambda: "9"), \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(copy)})()), 1)
+
+    def test_device_check_pass_and_failure(self):
+        fx = self._setup_device_fw_fixture()
+        with self._patch_device_seams(fx):
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(fw.cmd_device_check(type("A", (), {"pkg": fx["pkg"]})()), 0)
+            self.assertIn("--check", fx["flash_log"].read_text())
+
+        # Failing flasher propagates non-zero exit code
+        fx_fail = self._setup_device_fw_fixture(
+            pkg="demo-fail",
+            flasher_body="import sys\nprint('no device', file=sys.stderr)\nsys.exit(7)\n",
+        )
+        with self._patch_device_seams(fx_fail):
+            self.assertEqual(fw.cmd_device_check(type("A", (), {"pkg": fx_fail["pkg"]})()), 7)
+
+    def test_device_flash_patch_verify_and_guards(self):
+        fx = self._setup_device_fw_fixture(ac_required="0")
+        src_img = self.root / "stock.bin"
+        src_img.write_bytes(fx["stock_bytes"])
+
+        with self._patch_device_seams(fx):
+            # Missing stock refused before calling flasher
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": fx["pkg"], "variant": "notap"})()), 1)
+            self.assertIn("stock-missing", err.getvalue())
+            self.assertFalse(fx["flash_log"].exists())
+
+            # Import stock, then flash 'notap' with real 1-byte patch (0x14d5:d1->e0) even on battery (ac_required="0")
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx["pkg"], "image": str(src_img)})()), 0)
+            with mock.patch.object(fw, "POWER_SUPPLY_AC", str(self.power_supply_ac(1, "offline", name="dev-off"))), \
+                    mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": fx["pkg"], "variant": "notap"})()), 0)
+            self.assertIn(fx["notap_sha"], out.getvalue())
+            log_lines = fx["flash_log"].read_text().splitlines()
+            self.assertTrue(any("--prepare" in ln and "--patch 0x14d5:d1->e0" in ln for ln in log_lines))
+            self.assertTrue(any("--flash" in ln for ln in log_lines))
+            # Temp staging dir cleaned up
+            self.assertEqual(list((self.root / "snapshots").glob("locachy-devfw-*")), [])
+
+        # ac_required="1" enforces AC check
+        fx_ac = self._setup_device_fw_fixture(ac_required="1", pkg="demo-ac")
+        src_img.write_bytes(fx_ac["stock_bytes"])
+        with self._patch_device_seams(fx_ac):
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx_ac["pkg"], "image": str(src_img)})()), 0)
+            with mock.patch.object(fw, "POWER_SUPPLY_AC", str(self.power_supply_ac(1, "offline", name="ac-req-off"))), \
+                    mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": fx_ac["pkg"], "variant": "stock"})()), 3)
+            self.assertIn("AC power is offline", err.getvalue())
+            with mock.patch.object(fw, "POWER_SUPPLY_AC", str(self.power_supply_ac(0, "online", name="ac-req-on"))), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": fx_ac["pkg"], "variant": "stock"})()), 0)
+
+        # Refuses to flash if --prepare produces a staged image whose SHA-256 does not match sha256_<variant>
+        bad_prepare_log = self.root / "bad-prepare.log"
+        fx_bad = self._setup_device_fw_fixture(
+            pkg="demo-bad-prep",
+            flasher_body=(
+                "import pathlib, sys\n"
+                f"log = pathlib.Path({str(bad_prepare_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with log.open('a') as f: f.write(' '.join(args) + '\\n')\n"
+                "if '--dry-run' in args: sys.exit(0)\n"
+                "if '--prepare' in args:\n"
+                "    idx = args.index('--prepare')\n"
+                "    pathlib.Path(args[idx + 2]).write_bytes(b'WRONG_STAGED_BYTES')\n"
+                "    sys.exit(0)\n"
+                "if '--flash' in args: sys.exit(0)\n"
+            ),
+        )
+        src_img.write_bytes(fx_bad["stock_bytes"])
+        with self._patch_device_seams(fx_bad):
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": fx_bad["pkg"], "image": str(src_img)})()), 0)
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": fx_bad["pkg"], "variant": "notap"})()), 1)
+            self.assertIn("does not match expected", err.getvalue())
+            self.assertNotIn("--flash", bad_prepare_log.read_text())
+
+    def test_cst6132_flasher_codec_prepare_dry_run_and_hid_parser(self):
+        flash_mod = self._load_cst6132_flash_module()
+        stock_bytes = self._make_synthetic_cst6132_image(flash_mod, patch_offset=0x14D5, patch_byte=0xD1)
+
+        # 1) Lossless scramble roundtrip
+        dec = flash_mod.decode_hyn(stock_bytes[:flash_mod.PAYLOAD_SIZE])
+        self.assertEqual(flash_mod.encode_hyn(dec), stock_bytes[:flash_mod.PAYLOAD_SIZE])
+        self.assertEqual(dec[0x14D5], 0xD1)
+
+        # 2) --dry-run succeeds on valid synthetic image and rejects corrupted checksum/size
+        stock_file = self.root / "synthetic-stock.bin"
+        stock_file.write_bytes(stock_bytes)
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertEqual(flash_mod.main(["--dry-run", str(stock_file)]), 0)
+        self.assertIn("Dry run validation: PASS", buf.getvalue())
+
+        corrupt = self.root / "synthetic-corrupt.bin"
+        corrupt.write_bytes(stock_bytes[:-4] + b"\x00\x00\x00\x00")
+        with self.assertRaises(ValueError):
+            flash_mod.validate_firmware(corrupt)
+
+        # 3) --prepare applies 0x14d5:d1->e0, recomputes inner/outer checksums and trailer mirror
+        patched_file = self.root / "synthetic-notap.bin"
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(
+                flash_mod.main(["--prepare", str(stock_file), str(patched_file), "--patch", "0x14d5:d1->e0"]),
+                0,
+            )
+        patched_info = flash_mod.validate_firmware(patched_file)
+        patched_dec = flash_mod.decode_hyn(patched_info.raw[:flash_mod.PAYLOAD_SIZE])
+        self.assertEqual(patched_dec[0x14D5], 0xE0)
+        self.assertEqual(
+            patched_info.raw[flash_mod.OUTER_TRAILER_OFF:flash_mod.OUTER_CSUM_OFF],
+            patched_dec[flash_mod.TRAILER_OFF:flash_mod.PAYLOAD_SIZE],
+        )
+        self.assertNotEqual(patched_info.sha256, hashlib.sha256(stock_bytes).hexdigest())
+
+        # Wrong old byte rejected without creating output
+        bad_out = self.root / "should-not-exist.bin"
+        with self.assertRaises(ValueError):
+            flash_mod.prepare_firmware(stock_file, bad_out, ["0x14d5:ff->e0"])
+        self.assertFalse(bad_out.exists())
+
+        # 4) HID report descriptor parser matches UsagePage 0xFF00 Feature 0x05 (5B) & 0x06 (1039B)
+        #    06 00 ff = Usage Page (0xFF00)
+        #    75 08    = Report Size (8)
+        #    85 05    = Report ID (0x05), 95 05 = Report Count (5), b1 02 = Feature
+        #    85 06    = Report ID (0x06), 96 0f 04 = Report Count (1039), b1 02 = Feature
+        rdesc = bytes([
+            0x06, 0x00, 0xFF,
+            0x75, 0x08,
+            0x85, 0x05, 0x95, 0x05, 0xB1, 0x02,
+            0x85, 0x06, 0x96, 0x0F, 0x04, 0xB1, 0x02,
+        ])
+        features = flash_mod.parse_feature_reports(rdesc)
+        self.assertEqual(features[0x05], (5, {0xFF00}))
+        self.assertEqual(features[0x06], (1039, {0xFF00}))
+
+    def test_device_multi_stock_revisions_auto_detect_and_rejections(self):
+        flash_mod = self._load_cst6132_flash_module()
+        # Two distinct stock firmware revisions with different patch offsets
+        rev1_stock = self._make_synthetic_cst6132_image(flash_mod, patch_offset=0x14D5, patch_byte=0xD1)
+        rev1_notap = flash_mod.apply_patches(rev1_stock, ["0x14d5:d1->e0"])
+        rev2_stock = self._make_synthetic_cst6132_image(flash_mod, patch_offset=0x1520, patch_byte=0xD1)
+        rev2_notap = flash_mod.apply_patches(rev2_stock, ["0x1520:d1->e0"])
+        rev3_unknown = self._make_synthetic_cst6132_image(flash_mod, patch_offset=0x1600, patch_byte=0x55)
+
+        r1_sha = hashlib.sha256(rev1_stock).hexdigest()
+        r1_notap_sha = hashlib.sha256(rev1_notap).hexdigest()
+        r2_sha = hashlib.sha256(rev2_stock).hexdigest()
+        r2_notap_sha = hashlib.sha256(rev2_notap).hexdigest()
+        self.assertNotEqual(r1_sha, r2_sha)
+
+        fx = self._setup_device_fw_fixture(pkg="demo-multi", touch_clicks="pointing")
+        fx["conf_file"].write_text(
+            'description="Multi-revision touchpad firmware"\n'
+            'flasher="flash.py"\n'
+            'ac_required="0"\n'
+            'stocks="rev1 rev2"\n'
+            f'stock_size="{len(rev1_stock)}"\n'
+            'stock_label_rev1="Rev1 (A305A108)"\n'
+            f'stock_sha256_rev1="{r1_sha}"\n'
+            'stock_label_rev2="Rev2 (A305B200)"\n'
+            f'stock_sha256_rev2="{r2_sha}"\n'
+            'variants="stock notap"\n'
+            'label_stock="Stock"\n'
+            'label_notap="No-tap"\n'
+            'patch_notap_rev1="0x14d5:d1->e0"\n'
+            f'sha256_notap_rev1="{r1_notap_sha}"\n'
+            'patch_notap_rev2="0x1520:d1->e0"\n'
+            f'sha256_notap_rev2="{r2_notap_sha}"\n'
+            'when_notap="touchpad_clicks=pointing"\n'
+            'when_stock="touchpad_clicks=|tap|press"\n',
+            encoding="utf-8",
+        )
+
+        with self._patch_device_seams(fx):
+            # 1) Before import: device-list is stock-missing; device-info leaves target SHA & stock_label unset ("-")
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_list(None), 0)
+            cols = buf.getvalue().rstrip("\n").split("\t")
+            self.assertEqual(cols[4], "stock-missing")
+            self.assertIn("Rev1 (A305A108)", cols[5])
+            self.assertIn("Rev2 (A305B200)", cols[5])
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_info(type("A", (), {"pkg": "demo-multi", "variant": "notap"})()), 0)
+            self.assertEqual(
+                buf.getvalue().rstrip("\n").split("\t"),
+                ["demo-multi", "notap", "No-tap", "-", "stock-missing", "0", "-"],
+            )
+
+            # 2) Import rev1 -> auto-detected by SHA-256; device-info and device-flash use rev1 offset 0x14d5
+            img1 = self.root / "rev1.bin"
+            img1.write_bytes(rev1_stock)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": "demo-multi", "image": str(img1)})()), 0)
+            self.assertIn("Rev1 (A305A108)", out.getvalue())
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_info(type("A", (), {"pkg": "demo-multi", "variant": "notap"})()), 0)
+            self.assertEqual(
+                buf.getvalue().rstrip("\n").split("\t"),
+                ["demo-multi", "notap", "No-tap", r1_notap_sha, "ready", "0", "Rev1 (A305A108)"],
+            )
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-multi", "variant": "notap"})()), 0)
+            self.assertIn(r1_notap_sha, out.getvalue())
+            self.assertIn("--patch 0x14d5:d1->e0", fx["flash_log"].read_text())
+
+            # 3) Unknown 3rd stock image is rejected cleanly and leaves verified rev1 stock.bin intact
+            img3 = self.root / "rev3-unknown.bin"
+            img3.write_bytes(rev3_unknown)
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": "demo-multi", "image": str(img3)})()), 1)
+            self.assertIn("does not match any supported stock revision", err.getvalue())
+            self.assertEqual((fx["state_dir"] / "demo-multi" / "stock.bin").read_bytes(), rev1_stock)
+
+            # 4) Re-import rev2 -> auto-switches to rev2; device-info and device-flash now use rev2 offset 0x1520
+            img2 = self.root / "rev2.bin"
+            img2.write_bytes(rev2_stock)
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(fw.cmd_device_import(type("A", (), {"pkg": "demo-multi", "image": str(img2)})()), 0)
+            self.assertIn("Rev2 (A305B200)", out.getvalue())
+
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                self.assertEqual(fw.cmd_device_info(type("A", (), {"pkg": "demo-multi", "variant": "notap"})()), 0)
+            self.assertEqual(
+                buf.getvalue().rstrip("\n").split("\t"),
+                ["demo-multi", "notap", "No-tap", r2_notap_sha, "ready", "0", "Rev2 (A305B200)"],
+            )
+            fx["flash_log"].unlink()
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(fw.cmd_device_flash(type("A", (), {"pkg": "demo-multi", "variant": "notap"})()), 0)
+            self.assertIn(r2_notap_sha, out.getvalue())
+            self.assertIn("--patch 0x1520:d1->e0", fx["flash_log"].read_text())
+
+            # 5) Manifest validation rejects duplicate stock SHA-256, mixing bare stock_sha256 with stocks, and missing sha256_<v>_<rev>
+            for bad_label, bad_conf in (
+                ("dup-sha", (
+                    'description="x"\nflasher="flash.py"\nstocks="r1 r2"\n'
+                    f'stock_sha256_r1="{r1_sha}"\nstock_sha256_r2="{r1_sha}"\n'
+                    f'variants="stock notap"\nsha256_notap_r1="{r1_notap_sha}"\nsha256_notap_r2="{r2_notap_sha}"\n'
+                )),
+                ("mixed-bare", (
+                    'description="x"\nflasher="flash.py"\nstocks="r1"\n'
+                    f'stock_sha256="{r1_sha}"\nstock_sha256_r1="{r1_sha}"\n'
+                    f'variants="stock notap"\nsha256_notap_r1="{r1_notap_sha}"\n'
+                )),
+                ("missing-target-sha", (
+                    'description="x"\nflasher="flash.py"\nstocks="r1 r2"\n'
+                    f'stock_sha256_r1="{r1_sha}"\nstock_sha256_r2="{r2_sha}"\n'
+                    f'variants="stock notap"\nsha256_notap_r1="{r1_notap_sha}"\n'
+                )),
+                ("patch-stock-rev", (
+                    'description="x"\nflasher="flash.py"\nstocks="r1"\n'
+                    f'stock_sha256_r1="{r1_sha}"\npatch_stock_r1="0x14d5:d1->e0"\n'
+                    f'variants="stock notap"\nsha256_notap_r1="{r1_notap_sha}"\n'
+                )),
+            ):
+                fx["conf_file"].write_text(bad_conf, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad_label):
+                    fw._load_device_pkg("demo-multi")
+
+        # 6) Real tracked machine firmware manifest parses cleanly with named stock revision
+        with mock.patch.object(fw, "MACHINES_DIR", str(SOURCE / "machines")), \
+                mock.patch.object(fw, "DEVICE_FW_TRUST_OWNERS", frozenset({0, os.getuid(), (SOURCE / "machines/gpd-pocket3-touchpad").stat().st_uid})):
+            real_meta = fw._load_device_pkg("gpd-pocket3-touchpad")
+        self.assertIn("a305a108", real_meta["stocks"])
+        self.assertEqual(real_meta["stocks"]["a305a108"]["label"], "A305A108")
+        self.assertEqual(real_meta["stocks"]["a305a108"]["variants"]["notap"]["patches"], ["0x14d5:d1->e0"])
 
 
 if __name__ == "__main__":
     unittest.main()
+

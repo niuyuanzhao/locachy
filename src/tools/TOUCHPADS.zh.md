@@ -23,7 +23,7 @@
 - **仅指点：点击方式。** settings 同时为 labwc 写入 `<clickMethod>none</clickMethod>`，`pointer.c` 也设置相同的方式，因为既然没有点击，软件按键区就没有用处。去掉后，从底部区域开始的手指可以立即指点。高度 50 mm 及以上的触摸板上，libinput 的拇指检测仍会暂时忽略在那里缓慢移动的手指。
 - **独立按键照常工作。** TrackPoint 的按键属于 TrackPoint 自己的输入设备。即使硬件上接在触摸板上（Synaptics pass-through、RMI4 F03、Elantech），内核也会把它们转到 TrackPoint 设备。自带按键的触摸板有 `BTN_LEFT` 和 `BTN_RIGHT`，不是 clickpad，不会匹配任何一节，只有轻触点击被关闭。
 - **例外：顶部软件按键。** ThinkPad *40 系列（`INPUT_PROP_TOPBUTTONPAD`）没有实体 TrackPoint 按键，它的 TrackPoint 按键是 clickpad 表面的一部分，选“仅指点”后这些按键也不再点击。
-- **硬件限制：伪装为普通鼠标的 HID 触摸板。** 部分微型笔记本的触摸板只向内核上报标准 USB HID 鼠标（libinput 识别为无轻触能力的鼠标而非触摸板），单指/双指轻触由控制器固件直接转成 `BTN_LEFT` 与实体左键同节点上报，libinput 触摸板规则无法接管；未检测到标准触摸板时，设置页会给出相应提示。
+- **硬件限制：伪装为普通鼠标的 HID 触摸板。** 部分微型笔记本的触摸板只向内核上报标准 USB HID 鼠标（libinput 识别为无轻触能力的鼠标而非触摸板），单指/双指轻触由控制器固件直接转成 `BTN_LEFT` 与实体左键同节点上报，libinput 触摸板规则无法接管；未检测到标准触摸板时，设置页会给出相应提示。若机型配置声明了可选的设备固件包，`touchpad_clicks="pointing"` 可配合 `firmware`（「机型固件」/ Machine Firmware 标签页，见 [MACHINE-FIRMWARE.zh.md](MACHINE-FIRMWARE.zh.md)）中对应的固件变体使用——刷写始终需要用户明确确认，绝不自动执行。
 
 只要保持“仅指点”，这些 quirks 节就会保留，包括以前见过的 clickpad 的节。`settings --apply` 在开机和唤醒后运行，那时触摸板驱动可能还没完成识别，如果那时删除就会丢失这些节。第一次接入的 clickpad 会在下一次 `settings --apply` 或打开 settings 时得到自己的节。改选其他取值会删除所有这些节，文件其余部分（包括触摸板绕边滚动的那一节）保持不变。
 

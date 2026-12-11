@@ -110,6 +110,7 @@
 enum check {
     C_NONE, C_PACKAGES, C_SWAP, C_KERNEL, C_ONOFF, C_SECTION, C_TARGETS, C_CONTAINER, C_CONTAINER_DATA,
     C_DEVICE, C_RELEASE, C_FILE, C_SPI_PROBE, C_SPI_BACKUP, C_SPI_VERIFY, C_SPI_WRITE,
+    C_DEV_FW_IMPORT, C_DEV_FW_CHECK, C_DEV_FW_FLASH,
     C_TPM, C_TPM_ENROLL, C_SECURE_BOOT, C_BOOT, C_REBUILD, C_BIOS_SET, C_SECURITY,
     C_WINMAINT_CREATE, C_WINMAINT_BOOT_DEFAULT, C_WINISO_FETCH, C_GPU_DRIVER, C_GPU_GSP,
     C_GPU_TARGET, C_GPU_MODE, C_GPU_MUX,
@@ -172,6 +173,9 @@ static const struct kind kinds[] = {
     { "spi-backup", "locachy-firmware", { "spi-backup" }, C_SPI_BACKUP, KF_FW_DOMAIN },
     { "spi-verify", "locachy-firmware", { "spi-verify" }, C_SPI_VERIFY, KF_FW_DOMAIN },
     { "spi-write", "locachy-firmware", { "spi-write" }, C_SPI_WRITE, KF_FW_DOMAIN },
+    { "fw-device-import", "locachy-firmware", { "device-import" }, C_DEV_FW_IMPORT, KF_FW_DOMAIN },
+    { "fw-device-check", "locachy-firmware", { "device-check" }, C_DEV_FW_CHECK, KF_FW_DOMAIN },
+    { "fw-device-flash", "locachy-firmware", { "device-flash" }, C_DEV_FW_FLASH, KF_FW_DOMAIN },
     { "tb-sync", JOBS_LIB "/network-client", { "--sync-tb-filter" }, C_NONE, KF_NONE },
     { "winmaint-create", "locachy-winmaint", { "create" }, C_WINMAINT_CREATE, KF_PKG_DOMAIN },
     { "winmaint-reclaim", "locachy-winmaint", { "reclaim" }, C_NONE, KF_PKG_DOMAIN },
@@ -259,6 +263,17 @@ static int storage_name(const char *s)
     return len > 0 && len <= 32 && (islower((unsigned char)s[0]) || isdigit((unsigned char)s[0])) &&
            strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789._-") == len;
 }
+
+/* Lowercase/digit identifier with bounded length, charset, and no "..". */
+static int dev_fw_token(const char *s, size_t max, const char *chars)
+{
+    size_t len = strlen(s);
+    return len > 0 && len <= max && (islower((unsigned char)s[0]) || isdigit((unsigned char)s[0])) &&
+           strspn(s, chars) == len && !strstr(s, "..");
+}
+
+static int dev_fw_pkg(const char *s) { return dev_fw_token(s, 63, "abcdefghijklmnopqrstuvwxyz0123456789._-"); }
+static int dev_fw_variant(const char *s) { return dev_fw_token(s, 32, "abcdefghijklmnopqrstuvwxyz0123456789_-"); }
 
 #define STORAGE_ROLES "data shared compute"
 #define STORAGE_ENCRYPT "auto none luks"
@@ -375,6 +390,9 @@ static int check_args(const struct kind *k, char **a, int n, char *why, size_t s
               (!strncmp(a[1], "https://", 8) && strlen(a[1]) < 1024 && printable(a[1]) && !strchr(a[1], ' ')));
         break;
     case C_FILE: ok = n == 1 && path_of(a[0], 0); break;
+    case C_DEV_FW_CHECK: ok = n == 1 && dev_fw_pkg(a[0]); break;
+    case C_DEV_FW_IMPORT: ok = n == 2 && dev_fw_pkg(a[0]) && path_of(a[1], 0); break;
+    case C_DEV_FW_FLASH: ok = n == 2 && dev_fw_pkg(a[0]) && dev_fw_variant(a[1]); break;
     case C_BOOT: case C_REBUILD:
         ok = n == 0 || (n == 1 && one_of(a[0], k->check == C_BOOT ? "--luks --register-only --winmaint-shrink" : "--force"));
         break;
@@ -1098,7 +1116,8 @@ static void request(struct conn *c)
         if (njobs == JOBS_MAX) prune();
         if (njobs == JOBS_MAX) { answer("error", "too many jobs"); goto send_reply; }
         /* Its image, copied into JOBS_DIR/ID.input now: the job's argument names the copy. */
-        int image = k->check == C_FILE ? 0 : (k->check == C_SPI_VERIFY || k->check == C_SPI_WRITE) ? 1 : -1;
+        int image = k->check == C_FILE ? 0 :
+                    (k->check == C_SPI_VERIFY || k->check == C_SPI_WRITE || k->check == C_DEV_FW_IMPORT) ? 1 : -1;
         char spool[512] = "", digest[65] = "";
         long long image_bytes = 0;
         if (image >= 0) {

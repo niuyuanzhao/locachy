@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LOCachy\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-11 11:09+0000\n"
+"POT-Creation-Date: 2026-12-11 14:07+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -83,113 +83,115 @@ msgstr ""
 msgid "clipboard service unavailable or transfer failed"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Volume slider"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Adjust output volume and mute directly in Control Center."
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Brightness slider"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Adjust screen backlight brightness directly in Control Center."
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Auto-rotate / Rotation lock"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Toggle accelerometer auto-rotation independently; turning off locks the "
 "current angle."
 msgstr ""
 
-#: base/control-center.c progs/settings.c
+#: base/control-center-items.c progs/settings.c
 msgid "Built-in keyboard and touchpad"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Enable or disable the machine profile's built-in input devices at any time."
 msgstr ""
 
-#: base/control-center.c progs/settings.c
+#: base/control-center-items.c progs/settings.c
 msgid "Tablet mode"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Toggle touch-friendly tablet layout (two-row top bar, Home/Close buttons, "
 "auto OSK)."
 msgstr ""
 
-#: base/control-center.c progs/settings.c
+#: base/control-center-items.c progs/settings.c
 msgid "On-screen keyboard"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Toggle the shared on-screen keyboard."
 msgstr ""
 
-#: base/control-center.c base/native.c progs/search.c progs/settings.c
+#: base/control-center-items.c base/control-center.c base/native.c
+#: progs/search.c progs/settings.c
 msgid "Bluetooth"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid ""
 "Bluetooth power switch, paired device quick connect, and Bluetooth manager."
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Lock screen"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Lock the screen immediately."
 msgstr ""
 
-#: base/control-center.c progs/extdisplay.c progs/files.c
+#: base/control-center-items.c progs/extdisplay.c progs/files.c
 msgid "Home"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Return to Home."
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Window overview"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open the desktop window overview (shared Wayland display)."
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Audio mixer"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open the audio mixer (wiremix)."
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Network settings"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open Network settings."
 msgstr ""
 
-#: base/control-center.c base/native.c progs/search.c progs/view.c
+#: base/control-center-items.c base/control-center.c base/native.c
+#: progs/search.c progs/view.c
 msgid "Settings"
 msgstr ""
 
-#: base/control-center.c
+#: base/control-center-items.c
 msgid "Open Settings."
 msgstr ""
 
@@ -6064,11 +6066,20 @@ msgid "Allowed Values"
 msgstr ""
 
 #: progs/firmware.c
+msgid "Recommended"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Variant"
+msgstr ""
+
+#: progs/firmware.c
 msgid "Failed to probe SPI programmers."
 msgstr ""
 
 #: progs/firmware.c
-msgid "Next or previous page: Devices, BIOS Settings, SPI Flash"
+msgid ""
+"Next or previous page: Devices, BIOS Settings, SPI Flash, Machine Firmware"
 msgstr ""
 
 #: progs/firmware.c
@@ -6088,7 +6099,7 @@ msgid "From the releases back to the devices"
 msgstr ""
 
 #: progs/firmware.c
-msgid "Refresh LVFS metadata; BIOS Settings: reload"
+msgid "Refresh LVFS metadata; BIOS Settings / Machine Firmware: reload"
 msgstr ""
 
 #: progs/firmware.c
@@ -6100,7 +6111,7 @@ msgid "Install fwupd or flashrom"
 msgstr ""
 
 #: progs/firmware.c
-msgid "Change the setting or the option"
+msgid "Change the setting, option or variant"
 msgstr ""
 
 #: progs/firmware.c
@@ -6108,7 +6119,23 @@ msgid "SPI Flash: probe; 3x backup; verify; write; custom -p"
 msgstr ""
 
 #: progs/firmware.c
+msgid ""
+"Machine Firmware: i: import stock .bin; c: check device; Left/Right: "
+"variant; Enter/w: flash"
+msgstr ""
+
+#: progs/firmware.c
 msgid "Show or hide the output pane"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Release %s notes"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Notes: %.200s"
 msgstr ""
 
 #: progs/firmware.c
@@ -6221,6 +6248,10 @@ msgid "Devices (fwupd)"
 msgstr ""
 
 #: progs/firmware.c
+msgid "Machine Firmware"
+msgstr ""
+
+#: progs/firmware.c
 msgid "SPI Flash (flashrom)"
 msgstr ""
 
@@ -6259,6 +6290,15 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "No kernel firmware-attributes exposed on this machine."
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Machine firmware not read: %s"
+msgstr ""
+
+#: progs/firmware.c
+msgid "No peripheral device firmware is declared for this machine profile."
 msgstr ""
 
 #: progs/firmware.c
@@ -6319,11 +6359,6 @@ msgstr ""
 #: progs/firmware.c
 #, c-format
 msgid "Output: %.120s (running...)"
-msgstr ""
-
-#: progs/firmware.c
-#, c-format
-msgid "Release %s notes"
 msgstr ""
 
 #: progs/firmware.c
@@ -6393,6 +6428,18 @@ msgstr ""
 
 #: progs/firmware.c
 msgid "P: install flashrom"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Enter/w: flash"
+msgstr ""
+
+#: progs/firmware.c
+msgid "c: check device"
+msgstr ""
+
+#: progs/firmware.c
+msgid "i: import"
 msgstr ""
 
 #: progs/firmware.c progs/installer.c progs/packages.c progs/rescue.c
@@ -6501,6 +6548,71 @@ msgid "SPI write & verify"
 msgstr ""
 
 #: progs/firmware.c
+msgid "Machine firmware list reloaded."
+msgstr ""
+
+#: progs/firmware.c
+msgid "Choose stock firmware image to import (Enter):"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Import %.64s stock firmware"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Check %.64s"
+msgstr ""
+
+#: progs/firmware.c
+msgid "Import the verified stock firmware first (press i)."
+msgstr ""
+
+#: progs/firmware.c
+msgid "Cached stock firmware failed SHA-256 check; re-import it (press i)."
+msgstr ""
+
+#: progs/firmware.c
+msgid "Cannot flash this firmware package."
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Cannot prepare flash for %.64s: %s"
+msgstr ""
+
+#: progs/firmware.c
+msgid "invalid device-info output"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid ""
+"Y/N: Flash %.64s variant %.32s (%.120s)?\n"
+"Stock base: %.48s\n"
+"Target SHA-256: %.64s%s"
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid ""
+"Y/N: Flash %.64s variant %.32s (%.120s)?\n"
+"Target SHA-256: %.64s%s"
+msgstr ""
+
+#: progs/firmware.c
+msgid ""
+"\n"
+"AC power required."
+msgstr ""
+
+#: progs/firmware.c
+#, c-format
+msgid "Flash %.64s (%.32s)"
+msgstr ""
+
+#: progs/firmware.c
 msgid "BIOS settings reloaded."
 msgstr ""
 
@@ -6520,8 +6632,8 @@ msgstr ""
 
 #: progs/firmware.c
 msgid ""
-"Ctrl+Tab switches between fwupd Devices, BIOS Settings and SPI Flash "
-"(flashrom)."
+"Ctrl+Tab switches between Devices, BIOS Settings, SPI Flash and Machine "
+"Firmware."
 msgstr ""
 
 #: progs/firmware.c

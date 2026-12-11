@@ -135,6 +135,22 @@ check "an SPI probe takes no regions" refuse spi-probe internal --regions fd
 check "an SPI backup goes into a folder" refuse spi-backup internal "$rom"
 check "an SPI option given twice is refused" refuse spi-verify internal "$rom" --chip A --chip B
 check "an SPI option without its value is refused" refuse spi-verify internal "$rom" --chip
+ln -sf "$rom" "$t/files/rom-link.bin"
+check "fw-device-import refuses path traversal package" refuse fw-device-import ../x "$rom"
+check "fw-device-import refuses uppercase package" refuse fw-device-import Upper "$rom"
+check "fw-device-import refuses package with double dot" refuse fw-device-import a..b "$rom"
+check "fw-device-import refuses missing image" refuse fw-device-import sample-pkg "$t/files/missing.bin"
+check "fw-device-import refuses symlink image" refuse fw-device-import sample-pkg "$t/files/rom-link.bin"
+check "fw-device-import refuses extra argument" refuse fw-device-import sample-pkg "$rom" extra
+check "fw-device-check refuses bad package" refuse fw-device-check ../bad
+check "fw-device-check refuses uppercase package" refuse fw-device-check BadPkg
+check "fw-device-check refuses extra argument" refuse fw-device-check sample-pkg extra
+check "fw-device-flash refuses missing variant" refuse fw-device-flash sample-pkg
+check "fw-device-flash refuses option-like variant" refuse fw-device-flash sample-pkg --flag
+check "fw-device-flash refuses slash in variant" refuse fw-device-flash sample-pkg a/b
+check "fw-device-flash refuses uppercase variant" refuse fw-device-flash sample-pkg Stock
+check "fw-device-flash refuses dot in variant" refuse fw-device-flash sample-pkg v1.0
+check "fw-device-flash refuses bad package" refuse fw-device-flash -pkg stock
 check "65 arguments are refused" refuse pkg-apply $(seq -f c%g 65)
 check "a BIOS attribute that starts with - is refused" refuse bios-set -Boot 1
 check "a BIOS attribute with a space is refused" refuse bios-set "Boot Order" 1
@@ -163,6 +179,9 @@ check "a release by its address is taken" accept fw-install-release a45df35ac0e9
 check "an SPI write with every option is taken" accept spi-write ch341a_spi "$rom" --chip W25Q64.V \
     --regions fd,bios --expected-size 4096
 check "an SPI backup into a folder is taken" accept spi-backup "linux_spi:dev=/dev/spidev0.0" "$t/files"
+check "fw-device-import is taken" accept fw-device-import sample-pkg.1 "$rom"
+check "fw-device-check is taken" accept fw-device-check sample-pkg.1
+check "fw-device-flash is taken" accept fw-device-flash sample-pkg.1 variant_2-a
 check "the boot image is taken" accept boot
 check "a BIOS setting is taken, its value may start with -" accept bios-set Boot.Order -1
 check "direct NVIDIA MUX is taken" accept gpu-graphics-mux discrete
@@ -199,6 +218,12 @@ check "a security switch: locachy-security, its words" grep -q "locachy-security
 check "a named path with a space is taken whole, as one copy" grep -q "fwupd-action local-install $t/jobs/[0-9]*.input \[3\]" "$t/calls"
 check "an SPI write: its options as given, its image as its copy" grep -q \
     "spi-write ch341a_spi $t/jobs/[0-9]*.input --chip W25Q64.V --regions fd,bios --expected-size 4096 \[9\]" "$t/calls"
+check "fw-device-import ran locachy-firmware device-import with spooled copy" grep -q \
+    "locachy-firmware device-import sample-pkg.1 $t/jobs/[0-9]*.input \[3\]" "$t/calls"
+check "fw-device-check ran locachy-firmware device-check" grep -q \
+    "locachy-firmware device-check sample-pkg.1 \[2\]" "$t/calls"
+check "fw-device-flash ran locachy-firmware device-flash" grep -q \
+    "locachy-firmware device-flash sample-pkg.1 variant_2-a \[3\]" "$t/calls"
 check "the boot image: locachy-boot alone" grep -q "locachy-boot  \[0\]" "$t/calls"
 input_reply=$(printf queue-input-probe | J submit-input tpm-enroll)
 printf "TPM input submission: %s\n" "$input_reply"
@@ -574,6 +599,16 @@ check "a queued image job holds its copy" test -e "$t/jobs/$q5.input"
 check "cancelling it removes the copy" sh -c "\"$run/test-jobs\" cancel $q5 | grep -q \"^ok removed\" && test ! -e \"$t/jobs/$q5.input\""
 touch "$t/release-$s5"
 check "the queue goes on after the cancelled image job" wait_state "$s5" done
+dfw_img=$t/files/dev-fw.bin
+printf "device firmware stock image" >"$dfw_img"
+dfw_sum=$(sha256sum "$dfw_img" | cut -d" " -f1)
+dfw_id=$(id_of "$(J submit fw-device-import sample-pkg "$dfw_img")")
+check "fw-device-import spools its image copy" test -n "$dfw_id"
+check "fw-device-import runs to completion" wait_state "$dfw_id" done
+check "fw-device-import passes the spooled copy with matching digest" grep -q "^$dfw_id $dfw_sum $t/jobs/$dfw_id.input\$" "$t/images"
+check "fw-device-import records image_sha256 in job state" grep -qx "image_sha256=$dfw_sum" "$t/jobs/$dfw_id.state"
+check "fw-device-import cleans up its spooled copy on completion" test ! -e "$t/jobs/$dfw_id.input"
+check "fw-device-import does not hold the package domain" sh -c "! grep -qx \"$dfw_id\" \"$t/domains\""
 
 # App builds: the kind is the app own host setting, checked at acceptance.
 check "a host app build is refused as an ordinary one" refuse app-build alpha

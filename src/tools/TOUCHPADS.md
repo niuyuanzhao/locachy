@@ -68,7 +68,11 @@ the same way:
   translate taps into `BTN_LEFT` inside the touchpad controller's firmware.
   Because those taps arrive on the same mouse node as physical clicks, libinput
   touchpad rules cannot disable them; Settings notes when no standard touchpad
-  is present.
+  is present. Where a machine profile declares an optional device-firmware
+  package, `touchpad_clicks="pointing"` can be paired with its matching
+  firmware variant through `firmware` (**Machine Firmware** tab; see
+  [MACHINE-FIRMWARE.md](MACHINE-FIRMWARE.md)) — flashing is always explicit and
+  never automatic.
 
 The quirks sections stay as long as pointing only stays, including those for
 clickpads seen earlier. `settings --apply` runs at boot and after resume,
