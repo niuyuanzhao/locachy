@@ -3940,12 +3940,12 @@ static void app_reply(struct frame *f, int window, int result, const char *name,
 
 static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_phase phase)
 {
-    enum { HOME = 1, SEAT = 2, SCREENS = 4, FRONT = 8, LOCKER = 16, SEARCH = 32, LINK = 64, SHARED = 128 };
+    enum { HOME = 1, SEAT = 2, SCREENS = 4, FRONT = 8, LOCKER = 16, SEARCH = 32, LINK = 64, SHARED = 128, SETTINGS = 256 };
     enum { BOTH = DISPATCH_NORMAL | DISPATCH_RELEASE, ANY = 15 };
     enum { RELEASED, DESKTOP_OPEN, DESKTOP_CLOSE, CALL, OPEN, OPEN_ON, KILL, TASKS, APPS, APP, WINDOW,
            POINTER, LEAVE, PRESS, MASTER, READY, WAIT_LOST, LOCKS, GO_HOME, LOCK, IDLE_LOCK, BLANK,
            UNBLANK, POWER_LOST, LOCKED, SWITCH, HOLD, CAPS, TABLET, REBOOT, POWEROFF };
-    static const struct { const char *verb; unsigned char min, max, role, phase; } route[] = {
+    static const struct { const char *verb; unsigned char min, max; unsigned short role; unsigned char phase; } route[] = {
         [RELEASED] = { "released", 1, 1, 0, DISPATCH_RELEASE },
         [DESKTOP_OPEN] = { "desktop-open", 1, 1, HOME, BOTH },
         [DESKTOP_CLOSE] = { "desktop-close", 2, 2, SHARED, DISPATCH_NORMAL },
@@ -3955,7 +3955,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
         [KILL] = { "kill", 2, ANY, HOME, DISPATCH_NORMAL },
         [TASKS] = { "tasks?", 1, ANY, HOME, BOTH },
         [APPS] = { "apps?", 1, ANY, HOME, BOTH },
-        [APP] = { "app", 3, 4, HOME | SHARED | SEARCH, DISPATCH_NORMAL },
+        [APP] = { "app", 3, 4, HOME | SHARED | SEARCH | SETTINGS, DISPATCH_NORMAL },
         [WINDOW] = { "window", 2, 3, HOME | SHARED, DISPATCH_NORMAL },
         [POINTER] = { "pointer?", 1, ANY, SCREENS, DISPATCH_NORMAL },
         [LEAVE] = { "pointer-leave", 3, 3, 0, DISPATCH_NORMAL },
@@ -4006,6 +4006,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
                 (f->seat || f->shared_display ? SEAT : 0) | (f->shared_display ? SHARED : 0) | (f->screens ? SCREENS : 0) |
                 (f->shared_display && f->screens && f == top(display_front) ? FRONT : 0) |
                 (strcmp(f->name, "search") == 0 ? SEARCH : 0) |
+                (!strcmp(f->name, "settings") || !strncmp(f->name, "settings ", 9) ? SETTINGS : 0) |
                 (strcmp(f->name, "extdisplay") == 0 && f->stop_deadline <= 0 ? LINK : 0);
     if (route[verb].role && !(roles & route[verb].role)) return 0;
     if (phase == DISPATCH_RELEASE) {
@@ -4119,10 +4120,20 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
     case APP:
     case WINDOW: {
         int window = verb == WINDOW, search = strcmp(f->name, "search") == 0;
+        int is_settings = (roles & SETTINGS) != 0;
         const char *action = fields[1], *name = fields[window ? 1 : 2];
         int tor = !window && strcmp(action, "open-own-tor") == 0;
         int is_open = !window && (tor || strcmp(action, "open") == 0);
-        if (!window && ((f != &home && !is_open) || (n == 4 && (f != &home || !is_open)))) break;
+        int is_stop = !window && strcmp(action, "stop") == 0;
+        int is_start = !window && strcmp(action, "start") == 0;
+        int allowed = f == &home ? (n == 3 || is_open) :
+                      f->shared_display ? (n == 3 && (is_open || is_stop)) :
+                      is_settings ? (n == 3 && (is_open || is_start || is_stop)) :
+                      (n == 3 && is_open);
+        if (!window && !allowed) {
+            app_reply(f, 0, -1, name, "action not permitted");
+            break;
+        }
         if (window && f != &home && !strcmp(name, "extdisplay")) {
             app_reply(f, 1, -1, name, "no such window program");
             break;
@@ -4138,7 +4149,7 @@ static int dispatch(struct frame *f, struct frame_packet *packet, enum dispatch_
                               apps_action(action, name, why, sizeof why);
         if (window) say("init: window %s: %s", name, why);
         else if (f->shared_display) say("init: app %s %s: %s", action, name, why);
-        int raise = result == 0 && front && (f == &home || (!window && search));
+        int raise = result == 0 && front && (f == &home || is_settings || (!window && search));
         if (raise && !window) {
             if (search) {
                 search_prev = NULL;

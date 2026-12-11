@@ -172,13 +172,13 @@ static void send_err(int sock, int err)
 
 static void seat_control_message(int ctl, char *msg, int len, int *fds, int n, int taking);
 
-/* DRM master from process 1, within 400 ms; other messages (e.g. "keys" or
+/* DRM master from process 1, within 1.5 s; other messages (e.g. "keys" or
  * a fresh "desktop-wait") may precede the reply. */
 static int request_master(int ctl)
 {
     if (ctl < 0) return 0;
     if (control_send(ctl, "master", 6, NULL, 0) < 0) return -1;
-    double deadline = uptime() + 0.4;
+    double deadline = uptime() + 1.5;
     for (int left; (left = (int)((deadline - uptime()) * 1000)) > 0;) {
         struct pollfd p = { .fd = ctl, .events = POLLIN };
         if (poll(&p, 1, left) <= 0 || !(p.revents & POLLIN)) break;
@@ -214,6 +214,13 @@ static int drop_all_devices(void)
         }
     }
     return 0;
+}
+
+static void close_all_devices(void)
+{
+    drop_all_devices();
+    for (int i = 0; i < ndevs; i++) close(devs[i].fd);
+    ndevs = 0;
 }
 
 /* Before the compositor is told to disable its seat, as seatd's
@@ -746,16 +753,17 @@ static int window_client(int argc, char **argv)
     return control_client(request, n);
 }
 
-static int open_client(int argc, char **argv)
+static int app_client(int stop, int argc, char **argv)
 {
-    int own_tor = argc == 2 && strcmp(argv[0], "--own-tor") == 0;
+    int own_tor = !stop && argc == 2 && strcmp(argv[0], "--own-tor") == 0;
     const char *name = own_tor ? argv[1] : (argc == 1 ? argv[0] : "");
     char request[32 + 64];
     if (!base_valid_app_name(name, 0)) {
-        fprintf(stderr, "usage: locachy-seat --open [--own-tor] CONTAINER\n");
+        fprintf(stderr, "%s\n", stop ? "usage: locachy-seat --stop CONTAINER" :
+                "usage: locachy-seat --open [--own-tor] CONTAINER");
         return 2;
     }
-    int n = snprintf(request, sizeof request, "%s %s", own_tor ? "open-own-tor" : "open", name);
+    int n = snprintf(request, sizeof request, "%s %s", stop ? "stop" : own_tor ? "open-own-tor" : "open", name);
     return control_client(request, n);
 }
 
@@ -792,7 +800,8 @@ static int window_forward(int requests, int ctl)
         int ok = (n >= 2 && n <= 3 && strcmp(fields[0], "window") == 0 &&
                   window_request_valid(fields[1], n == 3 ? fields[2] : "")) ||
                  (n == 3 && strcmp(fields[0], "app") == 0 &&
-                  (strcmp(fields[1], "open") == 0 || strcmp(fields[1], "open-own-tor") == 0) &&
+                  (strcmp(fields[1], "open") == 0 || strcmp(fields[1], "open-own-tor") == 0 ||
+                   strcmp(fields[1], "stop") == 0) &&
                   base_valid_app_name(fields[2], 0));
         if (!ok) {
             say("seat: a malformed window request refused");
@@ -919,7 +928,10 @@ int main(int argc, char **argv)
         return window_client(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "--open") == 0) {
-        return open_client(argc - 2, argv + 2);
+        return app_client(0, argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "--stop") == 0) {
+        return app_client(1, argc - 2, argv + 2);
     }
     if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
         say("seat: no wake pipe: %s", strerror(errno));
@@ -959,11 +971,11 @@ int main(int argc, char **argv)
             say("seat: display_card=%s matched no DRM card; falling back to auto", seat_display_card);
             selected_drm[0] = '\0';
         }
-    } else if (is_labwc && !getenv("WLR_DRM_DEVICES") && !getenv("WLR_RENDER_DRM_DEVICE") && !getenv("WLR_BACKENDS")) {
+    } else if (!getenv("WLR_DRM_DEVICES") && !getenv("WLR_RENDER_DRM_DEVICE") && !getenv("WLR_BACKENDS")) {
         struct screen_hybrid_route route;
         if (screen_hybrid_route(&route)) {
             snprintf(selected_drm, sizeof selected_drm, "%s:%s", route.panel_card, route.offload_card);
-            hybrid = 1;
+            if (is_labwc) hybrid = 1;
             say("seat: hybrid DRM order %s", selected_drm);
         }
     }
@@ -1150,7 +1162,11 @@ int main(int argc, char **argv)
         }
         if (p[P_CFD].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (p[P_CFD].revents & POLLIN) handle_client_msg(cfd);
-            if (p[P_CFD].revents & (POLLHUP | POLLERR)) { close(cfd); cfd = -1; }
+            if (p[P_CFD].revents & (POLLHUP | POLLERR)) {
+                close(cfd);
+                cfd = -1;
+                close_all_devices();
+            }
         }
 
         int st = 0;
@@ -1162,8 +1178,7 @@ int main(int argc, char **argv)
             if (hybrid && st != 0 && !clients_started && active_seat) {
                 hybrid = 0;
                 if (cfd >= 0) { close(cfd); cfd = -1; }
-                for (int i = 0; i < ndevs; i++) close(devs[i].fd);
-                ndevs = 0;
+                close_all_devices();
                 if (comp_fd >= 0) { close(comp_fd); comp_fd = -1; }
                 unlink("/run/user/0/wayland-0");
                 unlink("/run/user/0/wayland-0.lock");
@@ -1192,10 +1207,9 @@ int main(int argc, char **argv)
         }
         for (size_t i = 0; i < sizeof labwc_files / sizeof *labwc_files; i++) unlink(labwc_files[i]);
     }
-    drop_all_devices();
+    close_all_devices();
     if (cfd >= 0) close(cfd);
     if (window_requests >= 0) close(window_requests);
     close(lfd); unlink(sock_path);
-    for (int i = 0; i < ndevs; i++) close(devs[i].fd);
     return is_labwc ? 0 : comp_status;
 }

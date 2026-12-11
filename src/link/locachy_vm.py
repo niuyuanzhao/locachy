@@ -83,8 +83,8 @@ def qemu_device_names(qemu_bin: Optional[str] = None) -> set[str]:
 
 
 def choose_netdev(qemu_bin: Optional[str] = None) -> str:
-    """Return 'passt' when passt is on PATH and QEMU supports it, else 'user'."""
-    if shutil.which("passt") and "passt" in {ln.strip() for ln in _qemu_help_lines("-netdev", qemu_bin=qemu_bin)}:
+    """Return 'passt' when passt is on PATH and QEMU supports the stream netdev, else 'user'."""
+    if shutil.which("passt") and "stream" in {ln.strip() for ln in _qemu_help_lines("-netdev", qemu_bin=qemu_bin)}:
         return "passt"
     return "user"
 
@@ -305,6 +305,11 @@ def swtpm_argv(state_dir: PathLike, sock_path: PathLike, *, binary: Optional[str
     return [exe, "socket", "--tpm2", "--tpmstate", f"dir={os.fspath(state_dir)}", "--ctrl", f"type=unixio,path={os.fspath(sock_path)}"]
 
 
+def passt_argv(sock_path: PathLike, *, binary: Optional[str] = None) -> list[str]:
+    exe = binary or os.environ.get("LOCACHY_PASST", "").strip() or "passt"
+    return [exe, "-q", "-f", "--socket", validate_sock_path(sock_path, "passt socket")]
+
+
 def _pid_gone(pid: Optional[int]) -> bool:
     """True once pid has exited or is a zombie (None: no pid to watch)."""
     if pid is None:
@@ -443,7 +448,9 @@ class VMSession:
 
 def run_vm_session(argv, *, shares=(), share_sockets=(), run_fd=None, prefix=(),
                    virtiofs_binary=None, sandbox=None, tpm=None, tpm_binary=None,
-                   tpm_timeout=5.0, tpm_require_socket_mode=True, helper_error=None,
+                   tpm_timeout=5.0, tpm_require_socket_mode=True,
+                   passt: Optional[PathLike] = None, passt_binary: Optional[str] = None,
+                   passt_timeout: float = 5.0, helper_error=None,
                    signals=(signal.SIGTERM, signal.SIGINT), signals_after_helpers=False,
                    cleanup_paths=(), qemu_options=None, on_helpers=None, on_start=None,
                    ready=None, detach=False, abort_on_signal=False,
@@ -452,7 +459,8 @@ def run_vm_session(argv, *, shares=(), share_sockets=(), run_fd=None, prefix=(),
 
     argv is a sequence or a no-argument builder called after virtiofs startup.
     share_sockets are paths (not tag/path pairs); helpers log through the
-    borrowed, validated run_fd. tpm is an optional (state directory, socket).
+    borrowed, validated run_fd. tpm is an optional (state directory, socket);
+    passt is an optional AF_UNIX socket path for a sibling passt helper.
     on_helpers(list) runs before QEMU, on_start(qemu) after spawn, and
     ready(qemu, helpers) may wait for QMP or apply a caller's readiness policy.
     A foreground launch returns QEMU's shell status. A detached launch must
@@ -525,6 +533,17 @@ def run_vm_session(argv, *, shares=(), share_sockets=(), run_fd=None, prefix=(),
                     wait_socket(tpm_socket, proc=proc, timeout=tpm_timeout,
                                 require_socket_mode=tpm_require_socket_mode,
                                 label="swtpm", checkpoint=checkpoint)
+                if passt is not None:
+                    if checkpoint is not None:
+                        checkpoint()
+                    passt_socket = Path(validate_sock_path(passt, "passt socket"))
+                    passt_socket.unlink(missing_ok=True)
+                    sockets.append(passt_socket)
+                    proc = subprocess.Popen([*prefix, *passt_argv(passt_socket, binary=passt_binary)],
+                                            stdin=subprocess.DEVNULL, start_new_session=detach)
+                    helpers.append(proc)
+                    wait_socket(passt_socket, proc=proc, timeout=passt_timeout,
+                                require_socket_mode=True, label="passt", checkpoint=checkpoint)
             except (RuntimeError, ValueError) as exc:
                 if helper_error is not None:
                     raise helper_error(str(exc)) from exc
@@ -696,6 +715,7 @@ def build_vm_argv(
     seed: Optional[str] = None, seed_id: str = "drv0",
     display: str = "none", vnc: Optional[str] = None, gpu: str = "2d",
     net: str = "none", nic: str = "virtio", ssh_port: Optional[int] = None,
+    passt_sock: Optional[str] = None,
     audio: bool = False, rng: bool = False,
     serial_stdio: bool = False, serial_sock: Optional[str] = None,
     tpm_sock: Optional[str] = None,
@@ -742,8 +762,8 @@ def build_vm_argv(
                  "-drive", f"if=pflash,format=raw,unit=1,file={ensure_ovmf_vars(state_dir, vars_tpl)}"]
 
     if sandbox:
-        argv += ["-sandbox", "on,obsolete=deny,elevateprivileges=deny,"
-                 f"spawn={'allow' if net == 'passt' else 'deny'},resourcecontrol=deny"]
+        spawn_policy = "allow" if (net == "passt" and not passt_sock) else "deny"
+        argv += ["-sandbox", f"on,obsolete=deny,elevateprivileges=deny,spawn={spawn_policy},resourcecontrol=deny"]
 
     drive = f"file={disk_path},format={disk_fmt},if=none,id={disk_drive_id},cache=none,aio={aio}" + (",discard=unmap" if discard_drive else "")
     if disk_bus == "virtio":
@@ -786,6 +806,8 @@ def build_vm_argv(
         argv += ["-display", f"{display}{gl_opt},window-close=off"]
     elif display.startswith("gtk"):
         argv += ["-display", qemu_gtk_display(display)]
+    elif display == "sdl" or display.startswith("sdl,"):
+        argv += ["-display", display if "window-close=" in display else f"{display},window-close=off"]
     else:
         argv += ["-display", display]
 
@@ -803,7 +825,12 @@ def build_vm_argv(
     if net == "none":
         argv += ["-nic", "none"]
     elif net == "passt":
-        argv += ["-netdev", "passt,id=net0", "-device", f"{nic_model},netdev=net0"]
+        if passt_sock:
+            psock = validate_sock_path(passt_sock, "passt socket")
+            argv += ["-netdev", f"stream,id=net0,server=off,addr.type=unix,addr.path={psock}",
+                     "-device", f"{nic_model},netdev=net0"]
+        else:
+            argv += ["-netdev", "passt,id=net0", "-device", f"{nic_model},netdev=net0"]
     elif ssh_port is not None and int(ssh_port) > 0:
         port = int(ssh_port)
         if port < 1024 or port > 65535:

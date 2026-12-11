@@ -630,7 +630,7 @@ static const char *module_packages(const char *id)
     return out;
 }
 static char face_term_args[512];
-static char rc_log[1024], events[32];
+static char rc_log[1024], events[64];
 
 static void event(char what)
 {
@@ -1621,9 +1621,25 @@ static void test_winmaint_status(void)
     assert(!winmaint_created && !winmaint_unfinalized_disk[0] && !strcmp(winmaint_last_shrink_err, "fsck_failed_4"));
     item_text(SR_WIN_STATUS, line, sizeof line);
     assert(strstr(line, "not created (last shrink: fsck_failed_4)"));
+    fake_winmaint_status =
+        "{\"configured\":false,\"shrink_plan_armed\":true,\"lock_held\":false,"
+        "\"unfinalized_disk\":null,\"last_shrink_error\":null,\"candidate_disks\":[]}";
+    winmaint_load_targets();
+    assert(!winmaint_created && winmaint_shrink_armed && !winmaint_unfinalized_disk[0]);
+    item_text(SR_WIN_STATUS, line, sizeof line);
+    assert(strstr(line, "shrink plan armed (reboot to finish; Enter, twice: cancel)"));
+    jobs_double_last[0] = '\0';
+    winmaint_job = 0;
+    winmaint_status_row();
+    assert(settings_repeat.action == REP_WINMAINT_RECLAIM && winmaint_job == 0 && !jobs_double_last[0] &&
+           strstr(notice, "cancel the armed offline shrink plan"));
+    winmaint_status_row();
+    assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
+    winmaint_job = 0;
     fake_winmaint_status = NULL;
+    winmaint_shrink_armed = 0;
     winmaint_unfinalized_disk[0] = winmaint_last_shrink_err[0] = '\0';
-    puts("PASS winmaint status: unfinalized tail triplet surfaces recovery action and last shrink error");
+    puts("PASS winmaint status: unfinalized tail triplet, shrink-plan cancel, and last shrink error");
 }
 
 /* key_get for choose_key: keys[] with the modifiers held at each and the

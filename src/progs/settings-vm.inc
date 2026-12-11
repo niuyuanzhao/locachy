@@ -284,12 +284,46 @@ static int vm_fmt_combo(int idx, char *buf, size_t size, void *arg)
     return 0;
 }
 
+static int vm_pick_iso_file(char *dst, size_t dsz, const char *what)
+{
+    char home[256] = "", dirs[256] = "", dir[512] = "", path[512] = "";
+    const char *keep = NULL;
+    struct stat st;
+    open_user_dirs(home, sizeof home, dirs, sizeof dirs);
+    if (dst[0] && strrchr(dst, '/')) {
+        const char *sl = strrchr(dst, '/');
+        snprintf(dir, sizeof dir, "%.*s", sl == dst ? 1 : (int)(sl - dst), dst);
+        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) keep = sl + 1;
+        else dir[0] = '\0';
+    }
+    if (!dir[0] && home[0]) {
+        snprintf(dir, sizeof dir, "%.250s/Downloads", home);
+        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) dir[0] = '\0';
+    }
+    if (!dir[0] && stat("/var/lib/locachy/isos", &st) == 0 && S_ISDIR(st.st_mode))
+        base_copy_z(dir, sizeof dir, "/var/lib/locachy/isos");
+    if (!dir[0]) base_copy_z(dir, sizeof dir, home[0] ? home : "/");
+    if (!files_pick(dir, keep, "", what, path, sizeof path)) {
+        if (files_close_asked()) close_read(K_CLOSE);
+        return 0;
+    }
+    if (!vm_path_safe(path)) {
+        set_notice(_("Path must be absolute without '..' or quotes."));
+        return 0;
+    }
+    base_copy_z(dst, dsz, path);
+    return 1;
+}
+
 static int vm_form_action(int id, int key, int mods, int dir, void *arg)
 {
     struct vm_form_ctx *c = arg;
     (void)mods;
+    int iso_field = id == VF_ISO || id == VF_VIRTIO;
     int act = key == '\n' || key == ' ' || key == K_POINTER;
-    if (!act && !dir) return 0;
+    int clear_iso = iso_field && (key == K_DEL || key == '\b' || key == 127);
+    int edit_iso = iso_field && (key == 'e' || key == 'E');
+    if (!act && !dir && !clear_iso && !edit_iso) return 0;
     if (id == VF_OS || id == VF_STOR || id == VF_BUS || id == VF_NIC || id == VF_DISP ||
         (id == VF_FREEZE && !c->is_winmaint)) return act ? 1 : 0;
     if (id == VF_BLANK) {
@@ -331,6 +365,17 @@ static int vm_form_action(int id, int key, int mods, int dir, void *arg)
     if (!dst) return 0;
     if (dir || (id == VF_NAME && c->editing)) return 1;
     size_t dsz = id == VF_NAME ? sizeof c->cfg.name : sizeof c->cfg.vm_disk;
+    if (clear_iso) {
+        dst[0] = '\0';
+        set_notice(id == VF_ISO ? _("Install ISO cleared (auto/none).") : _("virtio-win ISO cleared (auto/none)."));
+        return 1;
+    }
+    if (iso_field && !edit_iso) {
+        const char *what = id == VF_ISO ? _("Install ISO: Enter on an .iso file.")
+                                        : _("virtio-win ISO: Enter on an .iso file.");
+        vm_pick_iso_file(dst, dsz, what);
+        return close_due() ? UI_FORM_QUIT : 1;
+    }
     const char *plbl = id == VF_NAME ? _("VM app name: ") :
                        id == VF_BASE ? _("Base disk path (read-only qcow2/raw): ") :
                        id == VF_DISK ? _("Writable disk path (qcow2/raw): ") :
@@ -365,9 +410,9 @@ static int vm_form_rebuild(struct ui_field *out, int max, void *arg)
     const struct ui_field f_disp = { .id = VF_DISP, .label = _("Display backend:"), .kind = UI_FIELD_CHOICE, .ival = &c->disp_i, .choices = vm_disp_vals, .nchoices = 2 };
     const struct ui_field f_frz = { .id = VF_FREEZE, .label = _("Freeze on switch:"), .kind = UI_FIELD_CHOICE, .ival = &c->freeze_i, .choices = vm_freeze_vals, .nchoices = 2 };
     const struct ui_field f_iso = { .id = VF_ISO, .label = _("Install ISO:"), .kind = UI_FIELD_TEXT, .text = g->vm_iso, .text_size = sizeof g->vm_iso,
-        .empty_hint = (c->is_winmaint || is_win) ? _("(auto from locachy-winiso / Enter: custom)") : _("(none / Enter: path to .iso)") };
+        .empty_hint = (c->is_winmaint || is_win) ? _("(auto from locachy-winiso / Enter: pick, e: type, Del: clear)") : _("(none / Enter: pick .iso, e: type, Del: clear)") };
     const struct ui_field f_vio = { .id = VF_VIRTIO, .label = _("virtio-win ISO:"), .kind = UI_FIELD_TEXT, .text = g->vm_virtio, .text_size = sizeof g->vm_virtio,
-        .empty_hint = (c->is_winmaint || is_win) ? _("(auto from locachy-winiso / Enter: custom)") : _("(none)") };
+        .empty_hint = (c->is_winmaint || is_win) ? _("(auto from locachy-winiso / Enter: pick, e: type, Del: clear)") : _("(none / Enter: pick .iso, e: type, Del: clear)") };
     if (c->is_custom) {
         int stor_mode = c->editing ? c->stor_i + 1 : c->stor_i;
         snprintf(c->blank_mode_lbl, sizeof c->blank_mode_lbl, _("Create blank qcow2 (%d GiB)"), c->blank_gib);
@@ -463,7 +508,7 @@ static int vm_form_submit(void *arg)
         else {
             const char *kind = g->vm_kind[0] ? g->vm_kind : "custom";
             unsigned kbit = !strcmp(kind, "compute") ? VK_COMPUTE : !strcmp(kind, "winmaint") ? VK_WINMAINT : VK_CUSTOM;
-            struct conf_change changes[NVM_KEYS];
+            struct conf_change changes[NVM_KEYS + 2];
             char now[NVM_KEYS][32], was[32];
             size_t n = 0;
             for (int k = 0; k < NVM_KEYS; k++) {
@@ -472,6 +517,18 @@ static int vm_form_submit(void *arg)
                 const char *o = vm_key_value(&c->orig, &vm_keys[k], was, sizeof was);
                 if ((v == NULL) == (o == NULL) && (!v || strcmp(v, o) == 0)) continue;
                 changes[n++] = (struct conf_change){ vm_keys[k].name, v };
+            }
+            if (c->is_winmaint) {
+                char attach[128] = "", detach[128] = "";
+                struct conf_field hooks[] = {
+                    { "vm_attach", attach, sizeof attach, 0 },
+                    { "vm_detach", detach, sizeof detach, 0 },
+                };
+                conf_read_fields(path, hooks, 2);
+                if (!hooks[0].found || !attach[0])
+                    changes[n++] = (struct conf_change){ "vm_attach", "/usr/local/bin/locachy-winmaint vm-attach" };
+                if (!hooks[1].found || !detach[0])
+                    changes[n++] = (struct conf_change){ "vm_detach", "/usr/local/bin/locachy-winmaint vm-detach" };
             }
             if (n && conf_update(path, changes, n) != 0) snprintf(why, sizeof why, "%.80s: %.70s", path, strerror(errno));
         }
@@ -549,20 +606,43 @@ static int vm_app_form(const struct vm_app_cfg *existing)
     return settings_run_form(&f) == 1;
 }
 
+#ifndef LOCACHY_SEAT
+#define LOCACHY_SEAT "/usr/local/bin/locachy-seat"
+#endif
+
+static int settings_app_action(const char *action, const char *name, char *why, size_t size)
+{
+    if (why && size > 0) why[0] = '\0';
+    if (wl_backend_requested() > 0 && control_fd() < 0) {
+        const char *flag = strcmp(action, "open") == 0 ? "--open" :
+                           strcmp(action, "stop") == 0 ? "--stop" : NULL;
+        if (!flag) {
+            if (why && size > 0) snprintf(why, size, "unsupported app action: %.40s", action);
+            return -1;
+        }
+        char out[256] = "";
+        char *const argv[] = { LOCACHY_SEAT, (char *)flag, (char *)name, NULL };
+        if (compute_exec(argv, out, sizeof out) == 0) return 0;
+        if (why && size > 0) base_copy_z(why, size, out[0] ? out : "locachy-seat failed");
+        return -1;
+    }
+    return base_app_action(action, name, why, size);
+}
+
 static void vm_app_action_row(int idx, const char *action, const char *ok_fmt, const char *err_fmt)
 {
     if (idx < 0 || idx >= nvm_apps) return;
     char name[64], why[160] = "";
     base_copy_z(name, sizeof name, vm_apps[idx].name);
     repeat_reset();
-    if (base_app_action(action, name, why, sizeof why) == 0) noticef(ok_fmt, name);
+    if (settings_app_action(action, name, why, sizeof why) == 0) noticef(ok_fmt, name);
     else noticef(err_fmt, name, why[0] ? why : _("desktop session unavailable"));
     load_vm_apps();
 }
 
 static void vm_app_start_row(int idx)
 {
-    vm_app_action_row(idx, "start", _("Opening VM app '%.40s' on desktop."), _("Cannot start VM app '%.40s': %.100s"));
+    vm_app_action_row(idx, "open", _("Opening VM app '%.40s' on desktop."), _("Cannot open VM app '%.40s': %.100s"));
 }
 
 static void vm_app_stop_row(int idx)
@@ -598,6 +678,33 @@ static void vm_load_winmaint_conf(struct vm_app_cfg *wcfg)
     base_copy_z(wcfg->name, sizeof wcfg->name, WINMAINT_APP);
 }
 
+static int winmaint_has_iso(void)
+{
+    if (winiso_st.win_path[0]) return 1;
+    struct vm_app_cfg wcfg;
+    vm_load_winmaint_conf(&wcfg);
+    return wcfg.from_file && wcfg.vm_iso[0] != '\0';
+}
+
+static void winmaint_vm_row(void)
+{
+    char why[160] = "";
+    repeat_reset();
+    if (job_waiting(&winmaint_job)) return;
+    if (access(LOCACHY_WINMAINT, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winmaint"); return; }
+    winmaint_load_targets();
+    load_winiso_status();
+    if (!winmaint_created) { set_notice(_("Maintenance Windows is not created yet.")); return; }
+    if (!winmaint_tools_ready) { set_notice(_("Install Maintenance Windows packages above first.")); return; }
+    if (winmaint_win_installed == 0 && !winmaint_has_iso()) {
+        set_notice(_("Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."));
+        return;
+    }
+    if (settings_app_action("open", WINMAINT_APP, why, sizeof why) == 0)
+        set_notice(_("Opening Maintenance Windows on the desktop (also available from Home)."));
+    else noticef(_("Cannot open Maintenance Windows on the desktop: %.100s"), why[0] ? why : _("desktop session unavailable"));
+}
+
 static void winmaint_conf_summary(char *out, size_t size)
 {
     struct vm_app_cfg wcfg;
@@ -609,6 +716,8 @@ static void winmaint_conf_summary(char *out, size_t size)
 
 static void winmaint_conf_row(void)
 {
+    winmaint_load_targets();
+    if (!winmaint_created) { set_notice(_("Create the Maintenance Windows partition first.")); return; }
     struct vm_app_cfg wcfg;
     vm_load_winmaint_conf(&wcfg);
     vm_app_form(&wcfg);
@@ -618,7 +727,7 @@ static void winmaint_conf_row(void)
 static void winmaint_stop_vm_row(void)
 {
     char why[160] = "";
-    if (base_app_action("stop", WINMAINT_APP, why, sizeof why) == 0)
+    if (settings_app_action("stop", WINMAINT_APP, why, sizeof why) == 0)
         set_notice(_("Requested graceful QMP shutdown for Maintenance Windows VM."));
     else noticef(_("Cannot stop Maintenance Windows VM: %.100s"), why[0] ? why : _("desktop session unavailable"));
     winmaint_load_targets();

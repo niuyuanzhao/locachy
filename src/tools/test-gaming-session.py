@@ -60,24 +60,48 @@ class GamingSessionStatic(unittest.TestCase):
     def test_gaming_session_netns_seat_and_no_systemd_or_kde(self):
         text = (SOURCE / "link/gaming-session").read_text(encoding="utf-8")
         self.assertIn("/usr/local/bin/locachy-net", text)
+        self.assertIn('exec "$locachy_net" --keep-sys', text)
         self.assertNotIn("ip netns exec", text)
         self.assertIn("SEATD_SOCK", text)
         self.assertIn("--ambient-caps=+sys_nice", text)
         self.assertIn("--ambient-caps=-sys_nice", text)
         self.assertIn("/run/locachy/gaming.log", text)
+        self.assertIn("/dev/kmsg", text)
+        self.assertIn("LANG=", text)
         for required in (
             "STEAMOS_STEAM_SHUTDOWN_SENTINEL",
             "STEAMOS_STEAM_REBOOT_SENTINEL",
             "gaming-session.pid",
             "USR1",
             "gaming-dbus",
+            "Switch to Desktop D-Bus interface unavailable",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, text)
+        # Early root-stage log redirect happens before the passwd/SEATD_SOCK checks,
+        # and run_in_ns does not truncate an existing gaming.log.
+        root_start = text.index("case \"${1:-}\" in")
+        early_redirect = text.index("exec >>/run/locachy/gaming.log 2>&1", root_start)
+        passwd_check = text.index("getent passwd 1000", root_start)
+        self.assertLess(early_redirect, passwd_check)
+        run_in_ns_body = text[text.index("run_in_ns()"):root_start]
+        self.assertIn('chown "$uid:$gid" /run/locachy/gaming.log', run_in_ns_body)
         lower = text.lower()
         for forbidden in ("systemd", "kwriteconfig", "pkexec"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, lower)
+
+    def test_locachy_net_keep_sys_contract_and_syntax(self):
+        script = SOURCE / "link/locachy-net"
+        res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("--keep-sys", text)
+        self.assertIn('nsenter --net="/run/netns/$NS"', text)
+        self.assertIn("unshare --mount --propagation slave", text)
+        self.assertIn("/etc/netns/$1/resolv.conf", text)
+        self.assertIn("mount --bind -o ro", text)
+        self.assertIn('exec ip netns exec "$NS" "$@"', text)
 
     def test_gaming_dbus_contract(self):
         text = (SOURCE / "progs/gaming-dbus.c").read_text(encoding="utf-8")

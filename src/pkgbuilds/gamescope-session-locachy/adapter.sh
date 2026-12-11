@@ -15,9 +15,10 @@
 # - gamescope-session: drop STEAM_LAUNCH_WRAPPER_SCOPE=1 (requires systemd-run).
 # - gamescope-session: drop automatic game deletion on low disk space (destructive unprompted deletion).
 # - gamescope-session: replace systemd-notify --ready with an atomic write to $XDG_RUNTIME_DIR/gamescope-environment,
-#   raise the startup socket read timeout from 3s to 15s for cold Vulkan/DRM startup, and pass
-#   --force-composition-rotation so rotated internal panels never fail atomic scanout on DRM drivers whose
-#   planes advertise rotation but reject rotated modifiers (unrotated displays stay direct scanout).
+#   raise the startup socket read timeout from 3s to 30s for cold Vulkan/DRM startup, and pass
+#   --force-composition-rotation when supported by the installed gamescope so rotated internal panels never fail
+#   atomic scanout on DRM drivers whose planes advertise rotation but reject rotated modifiers (unrotated displays
+#   stay direct scanout).
 # - holo-update: drop /etc/handheld-first-boot and systemctl restart; keep exit 7 (nothing to update).
 # - steamos-session-select: drop pkexec/systemctl/qdbus and /dev/input/.hidden; desktop switch args
 #   ('plasma', 'desktop', 'plasma-'*, '') signal $XDG_RUNTIME_DIR/gaming-session.pid with SIGUSR1
@@ -135,8 +136,8 @@ _locachy_adapt_gamescope_session() {
                 in_read = 0
                 read_done++
                 print "read_gamescope_env() {"
-                # 15s allows cold Vulkan/DRM initialization before timing out.
-                print "\tif read -r -t 15 response_x_display response_wl_display <> \"$socket\"; then"
+                # 30s allows cold Vulkan/DRM initialization before timing out.
+                print "\tif read -r -t 30 response_x_display response_wl_display <> \"$socket\"; then"
                 print "\t\texport DISPLAY=\"$response_x_display\""
                 print "\t\texport GAMESCOPE_WAYLAND_DISPLAY=\"$response_wl_display\""
                 print ""
@@ -180,7 +181,11 @@ _locachy_adapt_gamescope_session() {
         }
         $0 ~ /^exec gamescope([[:space:]]|$)/ {
             exec_hits++
-            sub(/^exec gamescope/, "exec gamescope --force-composition-rotation")
+            print "gamescope_extra=()"
+            print "if gamescope --help 2>&1 | grep -q -- '\''--force-composition-rotation'\''; then"
+            print "\tgamescope_extra+=(--force-composition-rotation)"
+            print "fi"
+            sub(/^exec gamescope/, "exec gamescope \"${gamescope_extra[@]}\"")
             print
             next
         }
@@ -201,7 +206,9 @@ _locachy_adapt_gamescope_session() {
         return 1
     }
     if grep -qE 'systemd-notify|kwriteconfig6|QT_QPA_PLATFORM_THEME=kde|STEAM_LAUNCH_WRAPPER_SCOPE|STEAM_ENABLE_FAN_CONTROL|STEAM_ENABLE_STATUS_LED_BRIGHTNESS|STEAM_ALLOW_DRIVE_UNMOUNT|STEAM_ALLOW_DRIVE_ADOPT|STEAM_ENABLE_DYNAMIC_BACKLIGHT|board_name|free_disk_space_megs' "$file.locachy" ||
-       ! grep -qF 'exec gamescope --force-composition-rotation' "$file.locachy" ||
+       ! grep -qF 'read -r -t 30 response_x_display response_wl_display' "$file.locachy" ||
+       ! grep -qF -- '--force-composition-rotation' "$file.locachy" ||
+       ! grep -qF 'exec gamescope "${gamescope_extra[@]}"' "$file.locachy" ||
        ! bash -n "$file.locachy"; then
         rm -f -- "$file.locachy"
         _locachy_recipe_error 'adapted gamescope-session failed post-cut verification'

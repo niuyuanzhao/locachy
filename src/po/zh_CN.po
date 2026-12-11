@@ -19734,6 +19734,125 @@ msgstr "%.32s 已有尾部分区（Enter：完成配置）"
 msgid "not created (last shrink: %.48s)"
 msgstr "未创建（上次压缩失败：%.48s）"
 
+
+#: progs/home.c
+#, c-format
+msgid "%s exited (%ld): %s (press L for logs)"
+msgstr "%s 已退出（%ld）：%s（按 L 查看日志）"
+
+#: progs/home.c
+#, c-format
+msgid "%s exited (%ld); press L for logs."
+msgstr "%s 已退出（%ld）；按 L 查看日志。"
+
+#: progs/settings-vm.inc
+msgid "(auto from locachy-winiso / Enter: pick, e: type, Del: clear)"
+msgstr "（自动使用 locachy-winiso / Enter：选择文件，e：手动输入，Del：清除）"
+
+#: progs/settings-vm.inc
+msgid "(none / Enter: pick .iso, e: type, Del: clear)"
+msgstr "（无 / Enter：选择 .iso 文件，e：手动输入，Del：清除）"
+
+#: progs/settings.c
+msgid "Cancelling the armed shrink plan..."
+msgstr "正在取消待执行的离线压缩计划……"
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Cannot open VM app '%.40s': %.100s"
+msgstr "无法打开虚拟机应用“%.40s”：%.100s"
+
+#: progs/settings.c
+#, c-format
+msgid "Could not cancel the shrink plan: %s"
+msgstr "无法取消压缩计划：%s"
+
+#: progs/settings-vm.inc
+msgid "Create the Maintenance Windows partition first."
+msgstr "请先创建维护用 Windows 分区。"
+
+#: progs/settings-vm.inc
+msgid "Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."
+msgstr "请先在下方下载 Windows 11 ISO，或在维护虚拟机设置中选择本地 ISO。"
+
+#: progs/settings.c
+msgid "Enter again: cancel the armed offline shrink plan."
+msgstr "再按一次 Enter：取消待执行的离线压缩计划。"
+
+#: progs/settings.c
+msgid "Enter, twice: cancel the armed offline shrink plan."
+msgstr "按两次 Enter：取消待执行的离线压缩计划。"
+
+#: progs/settings.c
+msgid "Enter: open Windows VM   (s: stop)"
+msgstr "Enter：打开 Windows 虚拟机   （s：停止）"
+
+#: progs/settings.c
+msgid "Enter: start Windows installer VM"
+msgstr "Enter：启动 Windows 安装虚拟机"
+
+#: progs/settings-vm.inc
+msgid "Install ISO cleared (auto/none)."
+msgstr "已清除安装 ISO（改为自动/无）。"
+
+#: progs/settings-vm.inc
+msgid "Install ISO: Enter on an .iso file."
+msgstr "安装 ISO：选中 .iso 文件后按 Enter。"
+
+#: progs/settings-vm.inc
+msgid "Install Maintenance Windows packages above first."
+msgstr "请先在上方安装维护用 Windows 软件包。"
+
+#: progs/settings.c
+msgid "Maintenance Windows packages"
+msgstr "维护用 Windows 软件包"
+
+#: progs/settings.c
+msgid "RUNNING   (Enter: show, s: QMP stop)"
+msgstr "运行中   （Enter：切换显示，s：QMP 停止）"
+
+#: progs/settings.c
+msgid "created (Windows installed)"
+msgstr "已创建（已安装 Windows）"
+
+#: progs/settings.c
+msgid "created (Windows not installed)"
+msgstr "已创建（尚未安装 Windows）"
+
+#: progs/settings.c
+#, c-format
+msgid "created, %d GiB (Windows installed)"
+msgstr "已创建，%d GiB（已安装 Windows）"
+
+#: progs/settings.c
+#, c-format
+msgid "created, %d GiB (Windows not installed)"
+msgstr "已创建，%d GiB（尚未安装 Windows）"
+
+#: progs/settings.c
+msgid "install Maintenance Windows packages above first"
+msgstr "请先在上方安装维护用 Windows 软件包"
+
+#: progs/settings.c
+msgid "needs Windows ISO (download below or set in VM settings)"
+msgstr "缺少 Windows ISO（请在下方下载或在虚拟机设置中选择）"
+
+#: progs/settings.c
+msgid "not installed (install Maintenance Windows packages above)   (Enter: check)"
+msgstr "未安装（请在上方安装维护用 Windows 软件包）   （Enter：检查）"
+
+#: progs/settings.c
+msgid "shrink plan armed (reboot to finish; Enter, twice: cancel)"
+msgstr "压缩计划已就绪（重启生效；按两次 Enter 取消）"
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO cleared (auto/none)."
+msgstr "已清除 virtio-win ISO（改为自动/无）。"
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO: Enter on an .iso file."
+msgstr "virtio-win ISO：选中 .iso 文件后按 Enter。"
+
 #~ msgid "No"
 #~ msgstr "否"
 

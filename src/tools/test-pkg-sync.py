@@ -1784,11 +1784,13 @@ fi
                           "STEAM_ENABLE_DYNAMIC_BACKLIGHT", "STEAM_LAUNCH_WRAPPER_SCOPE",
                           "free_disk_space_megs", "rm -rf --one-file-system", "systemd-notify"):
             self.assertNotIn(forbidden, gs_out)
-        self.assertIn("read -r -t 15 response_x_display response_wl_display", gs_out)
+        self.assertIn("read -r -t 30 response_x_display response_wl_display", gs_out)
         self.assertIn("mktemp -p \"$XDG_RUNTIME_DIR\" .gamescope-environment.XXXXXX", gs_out)
         self.assertIn("mv -f -- \"$env_tmp\" \"$XDG_RUNTIME_DIR/gamescope-environment\"", gs_out)
         self.assertIn("export ENABLE_GAMESCOPE_WSI=1", gs_out)
-        self.assertIn("exec gamescope --force-composition-rotation", gs_out)
+        self.assertIn("gamescope --help 2>&1 | grep -q -- '--force-composition-rotation'", gs_out)
+        self.assertIn('exec gamescope "${gamescope_extra[@]}"', gs_out)
+        self.assertNotIn("exec gamescope --force-composition-rotation", gs_out)
 
         holo_out = (pkgdir / "usr/bin/holo-update").read_text(encoding="utf-8")
         self.assertNotIn("handheld-first-boot", holo_out)
@@ -1866,6 +1868,89 @@ fi
         )
         self.assertNotEqual(drift_res.returncode, 0)
         self.assertIn("gamescope-session shape changed", drift_res.stderr)
+
+    def test_plan_prepares_git_only_candidate_without_arch_gitlab_candidates(self):
+        """When only a provider=git recipe (such as gamescope-session-locachy)
+        is installed and tracked (arch-gitlab candidates is empty), plan() must
+        still build a prepared snapshot and apply_target('host') must route it
+        through install_prepared_host."""
+        git_dir = self.root / "gamescope-session-locachy"
+        git_dir.mkdir()
+        (git_dir / "upstream.json").write_text(
+            '{"schema":1,"provider":"git","packages":["gamescope-session-locachy"]}\n',
+            encoding="utf-8",
+        )
+        cand_root = self.root / "cand"
+        cand_recipe = cand_root / "recipe"
+        cand_recipe.mkdir(parents=True)
+        cand_lock = cand_root / "lock.json"
+        cand_lock.write_text('{"candidate_id":"abc"}\n', encoding="utf-8")
+        cand_meta = {"candidate_id": "abc", "gate": "gamescope-session-locachy-smoke-v1"}
+
+        class FakeUpstreamError(RuntimeError):
+            pass
+
+        upstream = types.SimpleNamespace(
+            UpstreamError=FakeUpstreamError,
+            effective_recipe=lambda name, baseline, records: cand_recipe,
+            validate_git_candidate=lambda lock, name, baseline, records: cand_meta,
+            prepare_git_candidate=lambda *a, **k: self.fail("should reuse valid active candidate"),
+        )
+        snapshots = []
+        transaction = types.SimpleNamespace(
+            snapshot=lambda records, sync_dir, pacman_conf, host_hash, prepared_recipes, prepared_locks, **kw:
+                snapshots.append((prepared_recipes, prepared_locks, kw)) or {"directory": str(self.root / "snap")},
+        )
+        baselines = {"gamescope-session-locachy": str(git_dir)}
+        host = {"gamescope-session-locachy": "1.1.6-3"}
+
+        def helper(name):
+            if name == "locachy_upstream":
+                return upstream
+            if name == "locachy_transaction":
+                return transaction
+            raise AssertionError(f"unexpected helper {name}")
+
+        with mock.patch.object(pkg, "source_setup_pending", lambda: False), \
+                mock.patch.object(pkg, "plan_inputs", lambda: {}), \
+                mock.patch.object(pkg, "recorded_source_commit", lambda: "0" * 40), \
+                mock.patch.object(pkg, "repo_updates", lambda: ([], {"base": "1-1"})), \
+                mock.patch.object(pkg, "local_packages", lambda db=None: dict(host)), \
+                mock.patch.object(pkg, "baseline_recipes", lambda: dict(baselines)), \
+                mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
+                mock.patch.object(pkg, "local_names", lambda r=None: {"gamescope-session-locachy"}), \
+                mock.patch.object(pkg, "recipe_outputs", lambda b=None: {}), \
+                mock.patch.object(pkg, "needed_machine_packages", lambda h: []), \
+                mock.patch.object(pkg, "declared_missing", lambda h: []), \
+                mock.patch.object(pkg, "needed_gpu_packages", lambda r, a, h: []), \
+                mock.patch.object(pkg, "containers", lambda: []), \
+                mock.patch.object(pkg, "aur_versions", lambda n: {}), \
+                mock.patch.object(pkg, "blocking_aur_packages", lambda *a, **k: {}), \
+                mock.patch.object(pkg, "transaction_host_hash", lambda: "host-hash"), \
+                mock.patch.object(pkg, "host_hash", lambda: "host-hash"), \
+                mock.patch.object(pkg, "local_rebuild_reason", lambda *a, **k: "local recipe or patch changed"), \
+                mock.patch.object(pkg, "apps_rows", lambda *a, **k: []), \
+                mock.patch.object(pkg, "helper_module", helper), \
+                mock.patch.object(pkg.lsys, "read_text_or", lambda *a, **k: "host-hash"):
+            planned = pkg.plan(check_source=False)
+
+        self.assertEqual(planned.prepared, {"directory": str(self.root / "snap")})
+        self.assertEqual(len(snapshots), 1)
+        prepared_recipes, prepared_locks, _ = snapshots[0]
+        self.assertIn("gamescope-session-locachy", prepared_recipes)
+        self.assertEqual(prepared_recipes["gamescope-session-locachy"]["candidate"], cand_meta)
+        self.assertEqual(prepared_recipes["gamescope-session-locachy"]["recipe_dir"], str(cand_recipe))
+        self.assertEqual(prepared_locks, {"gamescope-session-locachy": str(cand_lock)})
+
+        applied = []
+        with mock.patch.object(pkg, "local_packages", lambda db=None: dict(host)), \
+                mock.patch.object(pkg, "baseline_recipes", lambda: dict(baselines)), \
+                mock.patch.object(pkg, "tracked_recipes", lambda b: {}), \
+                mock.patch.object(pkg, "install_prepared_host",
+                                  lambda ref, b: applied.append((ref, b)) or True), \
+                mock.patch.object(pkg, "install_planned_missing", lambda mine, t: True):
+            self.assertTrue(pkg.apply_target("host", planned))
+        self.assertEqual(applied, [(planned.prepared, baselines)])
 
 
 if __name__ == "__main__":

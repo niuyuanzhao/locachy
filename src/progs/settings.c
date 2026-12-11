@@ -71,6 +71,7 @@
 #include "theme.h"
 #include "tty-backend.h"
 #include "ui-app.h"
+#include "wayland-backend.h"
 
 
 static int power_thresh_count(void);
@@ -409,6 +410,7 @@ static int winmaint_created, winmaint_created_gib;
  * overridden (LOCachy runs although Windows starts first: picked in the firmware menu). */
 static int winmaint_windows_first, winmaint_first_pending, winmaint_first_overridden;
 static int winmaint_shrink_armed, winmaint_vm_locked;
+static int winmaint_win_installed = -1, winmaint_tools_ready = 1;
 static char winmaint_unfinalized_disk[64], winmaint_last_shrink_err[96];
 static int nvm_apps;
 static int winmaint_job;
@@ -2225,6 +2227,7 @@ static const struct module_row {
       N_("Cloud drives stop; files with uploads pending keep their drive until they are done."), .install_label = N_("Cloud drives installed (rclone)") },
     { "ime", NULL, COMPONENT_PACKAGE, .install_label = N_("Input method (Rime, English)") },
     { "ime-zh", NULL, COMPONENT_PACKAGE, .install_label = N_("Chinese Pinyin (rime-frost)") },
+    { "winmaint", NULL, COMPONENT_PACKAGE, .install_label = N_("Maintenance Windows packages") },
 };
 
 static const struct module_row *module_row_id(const char *id)
@@ -2926,7 +2929,7 @@ enum setting_id {
     SR_TR, SR_TR_MODE, SR_TR_BRIDGES, SR_TR_STATUS, SR_BT, SR_BT_ENABLE, SR_BT_DEVICES, SR_NW, SR_MAC_DEFAULT,
     SR_WP, SR_SCHEME, SR_ACCENT, SR_TK, SR_TZ, SR_NTP, SR_CLOCK, SR_DISPLAY_CARD, SR_EXTD_CARD,
     SR_EXTD_TB_SHARED, SR_EXTD_PAIRED_ONLY, SR_PAIRED_DEVICES, SR_COMPUTE, SR_COMPUTE_TB, SR_COMPUTE_GPU,
-    SR_COMPUTE_STORAGE, SR_COMPUTE_MANAGER, SR_COMPUTE_SSH, SR_WINMAINT_MODE, SR_WIN_REBOOT,
+    SR_COMPUTE_STORAGE, SR_COMPUTE_MANAGER, SR_COMPUTE_SSH, SR_WINMAINT_PKG, SR_WINMAINT_MODE, SR_WIN_REBOOT,
     SR_WINMAINT, SR_WIN_STATUS, SR_WIN_BOOT_ONCE, SR_WIN_HEAL, SR_WIN_VM, SR_WIN_DISK, SR_LINK,
     SR_SEC, SR_AUTO_LOCK, SR_LOGIN, SR_LOCK_KEY, SR_LOCK_AFTER, SR_LOCK_GRACE,
     SR_FP, SR_FP_ENABLE, SR_FP_LIST, SR_FP_ADD, SR_FC, SR_FC_ENGINE, SR_FC_ENABLE, SR_FC_LIST,
@@ -4833,6 +4836,11 @@ static void winmaint_status_row(void)
 {
     if (!winmaint_can_run(0, REP_WINMAINT_RECLAIM, NULL)) return;
     winmaint_load_targets();
+    if (!winmaint_created && winmaint_shrink_armed && !winmaint_unfinalized_disk[0]) {
+        if (!winmaint_can_run(0, REP_WINMAINT_RECLAIM, _("Enter again: cancel the armed offline shrink plan."))) return;
+        winmaint_submit("winmaint-reclaim", "reclaim", NULL, _("Could not cancel the shrink plan: %s"), _("Cancelling the armed shrink plan..."));
+        return;
+    }
     if (!winmaint_created) {
         repeat_reset();
         char sz[16], ok[128];
@@ -4882,18 +4890,7 @@ static void winmaint_heal_boot_row(void)
 }
 
 #define WINMAINT_APP "winmaint"
-static void winmaint_vm_row(void)
-{
-    char why[160] = "";
-    repeat_reset();
-    if (job_waiting(&winmaint_job)) return;
-    if (access(LOCACHY_WINMAINT, X_OK) != 0) { noticef(_("%s is not installed."), "locachy-winmaint"); return; }
-    winmaint_load_targets();
-    if (!winmaint_created) { set_notice(_("Maintenance Windows is not created yet.")); return; }
-    if (base_app_action("start", WINMAINT_APP, why, sizeof why) == 0)
-        set_notice(_("Opening Maintenance Windows on the desktop (also available from Home)."));
-    else noticef(_("Cannot open Maintenance Windows on the desktop: %.100s"), why[0] ? why : _("desktop session unavailable"));
-}
+static void winmaint_vm_row(void);
 
 static void winmaint_check(void)
 {
@@ -5231,6 +5228,8 @@ static void winmaint_load_targets(void)
     winmaint_resolved[0] = winmaint_unfinalized_disk[0] = winmaint_last_shrink_err[0] = '\0';
     winmaint_created = winmaint_created_gib = winmaint_windows_first = winmaint_first_pending = winmaint_first_overridden = 0;
     winmaint_shrink_armed = winmaint_vm_locked = 0;
+    winmaint_win_installed = -1;
+    winmaint_tools_ready = 1;
     struct json_object *root = status_json(LOCACHY_WINMAINT, buf, sizeof buf);
     if (!root) return;
     char mode[16] = "";
@@ -5242,6 +5241,8 @@ static void winmaint_load_targets(void)
         { "boot_default_overridden", JSON_F_BOOL, &winmaint_first_overridden, 0, 0 },
         { "shrink_plan_armed", JSON_F_BOOL, &winmaint_shrink_armed, 0, 0 },
         { "lock_held", JSON_F_BOOL, &winmaint_vm_locked, 0, 0 },
+        { "windows_installed", JSON_F_BOOL, &winmaint_win_installed, 0, 0 },
+        { "tools_ready", JSON_F_BOOL, &winmaint_tools_ready, 0, 0 },
         { "resolved_disk", JSON_F_STR, winmaint_resolved, sizeof winmaint_resolved, 0 },
         { "unfinalized_disk", JSON_F_STR, winmaint_unfinalized_disk, sizeof winmaint_unfinalized_disk, 0 },
         { "last_shrink_error", JSON_F_STR, winmaint_last_shrink_err, sizeof winmaint_last_shrink_err, 0 },
@@ -6010,20 +6011,21 @@ static const struct setting_row setting_rows[] = {
         .hint = N_("Enter: open on desktop   e: settings   s: stop   Delete, twice: remove")),
     ACTION(VM_NEW, VM, FORM_OPEN, N_("New virtual machine app"), vm_new_app_row,
            .format = N_("Enter: create Windows or Linux VM for Home"), .hint = N_("Enter: create a new Windows or Linux VM app for Home.")),
+    MODULE(WINMAINT_PKG, WIN, "winmaint"),
+    ROW(WIN_DISK, WIN, CYCLE_RC, CHOICE, N_("Windows target disk"), .adjust = winmaint_cycle_disk),
     ROW(WINMAINT, WIN, CYCLE_RC, CHOICE, N_("Windows partition size")),
     ACTION(WIN_STATUS, WIN, ACTION, N_("Maintenance Windows"), winmaint_status_row, .refresh = winmaint_load_targets),
+    ACTION(WIN_VM, WIN, ACTION, N_("Windows virtual machine"), winmaint_vm_row, .refresh = winmaint_load_targets,
+           .shortcut = winmaint_stop_vm_row, .shortcut_key = 's',
+           .hint = N_("Enter: open Maintenance Windows on the desktop (also available from Home).")),
+    ACTION(WINMAINT_CONF, WIN, FORM_OPEN, N_("Maintenance VM settings"), winmaint_conf_row, .refresh = load_vm_apps,
+           .hint = N_("Enter: configure Maintenance Windows VM settings (winmaint.conf).")),
     ACTION(WIN_BOOT_ONCE, WIN, ACTION, N_("Boot Windows once (bare metal)"), winmaint_boot_once_row, .refresh = winmaint_load_targets,
            .hint = N_("Enter, twice: arm one-shot bare-metal Windows boot (LOCachy stays default).")),
     ACTION(WINMAINT_MODE, WIN, ACTION, N_("Start in Windows by default (until switched back)"), winmaint_default_row, .refresh = winmaint_load_targets),
     ACTION(WIN_REBOOT, WIN, ACTION, N_("Reboot into Windows now"), winmaint_reboot_row, .refresh = winmaint_load_targets),
     ACTION(WIN_HEAL, WIN, ACTION, N_("Heal boot order"), winmaint_heal_boot_row, .refresh = winmaint_load_targets,
            .hint = N_("Enter: restore LOCachy first in UEFI boot order.")),
-    ACTION(WIN_VM, WIN, ACTION, N_("Windows virtual machine"), winmaint_vm_row, .refresh = winmaint_load_targets,
-           .shortcut = winmaint_stop_vm_row, .shortcut_key = 's',
-           .hint = N_("Enter: open Maintenance Windows on the desktop (also available from Home).")),
-    ROW(WIN_DISK, WIN, CYCLE_RC, CHOICE, N_("Windows target disk"), .adjust = winmaint_cycle_disk),
-    ACTION(WINMAINT_CONF, WIN, FORM_OPEN, N_("Maintenance VM settings"), winmaint_conf_row, .refresh = load_vm_apps,
-           .hint = N_("Enter: configure Maintenance Windows VM settings (winmaint.conf).")),
     ACTION(WINISO, WINISO, ACTION, N_("Windows 11 ISO"), winiso_fetch_row, .refresh = load_winiso_status,
            .hint = N_("Enter: download official Windows 11 ISO with SHA-256 verification.")),
     ROW(WINISO_LANG, WINISO, CYCLE_RC, CHOICE, N_("Windows 11 ISO language"), .refresh = load_winiso_status,
@@ -6421,19 +6423,32 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
     case SR_WIN_DISK: { char t[160]; winmaint_disk_text(t, sizeof t); snprintf(vbuf, vsize, "%.120s", t); describe_choice(v, vbuf, NULL); return; }
     case SR_WINMAINT: snprintf(vbuf, vsize, "%d GiB", winmaint_size_gib); describe_choice(v, vbuf, NULL); return;
     case SR_WIN_STATUS:
-        if (winmaint_created && !winmaint_job && winmaint_created_gib > 0) snprintf(vbuf, vsize, _("created, %d GiB"), winmaint_created_gib);
+        if (winmaint_created && !winmaint_job && winmaint_created_gib > 0)
+            snprintf(vbuf, vsize, winmaint_win_installed == 1 ? _("created, %d GiB (Windows installed)") :
+                     winmaint_win_installed == 0 ? _("created, %d GiB (Windows not installed)") : _("created, %d GiB"),
+                     winmaint_created_gib);
+        else if (winmaint_created && !winmaint_job)
+            base_copy_z(vbuf, vsize, winmaint_win_installed == 1 ? _("created (Windows installed)") :
+                        winmaint_win_installed == 0 ? _("created (Windows not installed)") : _("created"));
         else if (!winmaint_job && !winmaint_created && winmaint_unfinalized_disk[0])
             snprintf(vbuf, vsize, _("tail partitions on %.32s (Enter: finish)"), winmaint_unfinalized_disk);
         else if (!winmaint_job && !winmaint_created && winmaint_shrink_armed)
-            base_copy_z(vbuf, vsize, _("shrink plan armed (reboot to finish)"));
+            base_copy_z(vbuf, vsize, _("shrink plan armed (reboot to finish; Enter, twice: cancel)"));
         else if (!winmaint_job && !winmaint_created && winmaint_last_shrink_err[0])
             snprintf(vbuf, vsize, _("not created (last shrink: %.48s)"), winmaint_last_shrink_err);
-        else base_copy_z(vbuf, vsize, winmaint_job ? _("working...") : winmaint_created ? _("created") : _("not created"));
+        else base_copy_z(vbuf, vsize, winmaint_job ? _("working...") : _("not created"));
         describe_text(v, vbuf);
         return;
     case SR_WIN_BOOT_ONCE: describe_text(v, winmaint_job && !strcmp(winmaint_what, "boot-once") ? _("working...") : !winmaint_created ? _("not created") : _("Enter: arm next boot")); return;
     case SR_WIN_HEAL: describe_text(v, winmaint_job && !strcmp(winmaint_what, "heal-boot") ? _("working...") : _("Enter: keep LOCachy first")); return;
-    case SR_WIN_VM: describe_text(v, !winmaint_created ? _("not created") : winmaint_vm_locked ? _("RUNNING   (s: QMP stop)") : _("Enter: open on the desktop")); return;
+    case SR_WIN_VM:
+        describe_text(v, !winmaint_created ? _("not created") :
+            !winmaint_tools_ready ? _("install Maintenance Windows packages above first") :
+            winmaint_vm_locked ? _("RUNNING   (Enter: show, s: QMP stop)") :
+            winmaint_win_installed == 0 && !winmaint_has_iso() ? _("needs Windows ISO (download below or set in VM settings)") :
+            winmaint_win_installed == 0 ? _("Enter: start Windows installer VM") :
+            _("Enter: open Windows VM   (s: stop)"));
+        return;
     case SR_AUTO_LOCK: if (lock_high) describe_text(v, _("on (high threat level)")); return;
     case SR_BLANK_AFTER:
     case SR_LOCK_AFTER:
@@ -6567,7 +6582,7 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
             if (win) snprintf(vbuf, vsize, _("READY [%s, %s]   (Enter: re-download %s)"), winiso_st.win_lang[0] ? winiso_st.win_lang : "default", sz, winiso_lang_sel);
             else snprintf(vbuf, vsize, _("READY (%s)   (Enter: check Microsoft download)"), sz);
         } else if (win) snprintf(vbuf, vsize, _("not downloaded   (Enter: download %s)"), winiso_lang_sel);
-        else base_copy_z(vbuf, vsize, _("not installed (Optional Components > winmaint)   (Enter: check)"));
+        else base_copy_z(vbuf, vsize, _("not installed (install Maintenance Windows packages above)   (Enter: check)"));
         describe_text(v, vbuf);
         return;
     }
@@ -7554,7 +7569,9 @@ static void row_hint_text(int idx, char *out, size_t size)
     else if (id == SR_TPM) base_copy_z(out, size, lock_high ? _("TPM disk auto-unlock is off at high threat level: the disk asks for its passphrase at power-on.") : _("Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"));
     else if (id == SR_BAT_FULL) { const char *why = power_full_unavailable(); base_copy_z(out, size, why ? why : _("Enter: allow a full charge until unplugged or for up to 24 hours.")); }
     else if (id == SR_BAT_THRESH && power_charge_managed()) base_copy_z(out, size, _("Manual thresholds are saved but not applied while charging is managed."));
-    else if (id == SR_WIN_STATUS) base_copy_z(out, size, winmaint_created ? _("Enter, twice: reclaim the Windows partition and return its space.") : _("Enter: create the Maintenance Windows partition with the size above."));
+    else if (id == SR_WIN_STATUS) base_copy_z(out, size, winmaint_created ? _("Enter, twice: reclaim the Windows partition and return its space.") :
+        winmaint_shrink_armed && !winmaint_unfinalized_disk[0] ? _("Enter, twice: cancel the armed offline shrink plan.") :
+        _("Enter: create the Maintenance Windows partition with the size above."));
     else if (id == SR_WINMAINT_MODE || id == SR_WIN_REBOOT)
         base_copy_z(out, size, id == SR_WINMAINT_MODE
             ? (winmaint_windows_first

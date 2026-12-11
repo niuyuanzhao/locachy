@@ -41,7 +41,7 @@
 
 ### 网络策略
 
-配置 `network="1"` 时，`locachy-app` 通过 `nsenter --net` 进入 `/run/netns/locachy-net`，让虚拟机继承 LOCachy 的网络栈（含 Tor、Clash 与 Tailscale 规则）。如果 `/run/netns/locachy-net` 不存在，行为会收紧：回退到只有回环接口的私有网络命名空间，绝不暴露宿主机网络。在 `custom` 虚拟机上，`network="1"` 始终传入 `-nic user,model=<网卡型号>`；未设置或为 `"0"` 时传入 `-nic none`，并保留在只有回环接口的命名空间内。
+配置 `network="1"` 时，`locachy-app` 通过 `nsenter --net` 进入 `/run/netns/locachy-net`，让虚拟机继承 LOCachy 的网络栈（含 Tor、Clash 与 Tailscale 规则）。如果 `/run/netns/locachy-net` 不存在，行为会收紧：回退到只有回环接口的私有网络命名空间，绝不暴露宿主机网络。在 `custom` 虚拟机上，`network="1"` 始终传入 `-nic user,model=<网卡型号>`；未设置或为 `"0"` 时传入 `-nic none`，并保留在只有回环接口的命名空间内。在 `winmaint` 下，未设置或为 `"0"` 还会向 `locachy-winmaint vm` 传入 `--no-net`（即 `-nic none`）。
 
 ### 声明式 `custom` 虚拟机与 `command=`
 
@@ -71,8 +71,8 @@ SSH 服务只能监听节点的 tailnet 地址，并须对 uid 1000 用户使用
 
 ## 权限模型
 
-- 在真实宿主机 root 环境下，`compute` 和 `custom` 虚拟机不会以 root 运行。QEMU 以及辅助进程（`qemu-img`、`swtpm`、`virtiofsd`）均通过 `setpriv` 降权到 uid 1000，附带 `kvm` 附加组（若存在）并开启 `no_new_privs`。`locachy-app` 只将共享 Wayland 套接字（`locachy-0`）和受限音频目录绑定挂载到一个归 uid 1000 所有的私有 tmpfs 运行时目录，使 QEMU 无需访问 root 独占（`0700`）的 `/run/user/0`。
-- 只有 `vm_kind="winmaint"` 保留 root 权限，因为 `locachy-winmaint vm` 需要 `dmsetup` 与 `losetup` 组装 `dm-linear` 虚拟盘。
+- 在真实宿主机 root 环境下，所有类型的虚拟机（`winmaint`、`compute` 和 `custom`）都不会以 root 运行 QEMU。QEMU 以及辅助进程（`qemu-img`、`swtpm`、`virtiofsd`、`passt`）均通过 `setpriv` 降权到 uid 1000，附带 `kvm` 附加组（若存在）并开启 `no_new_privs`。`locachy-app` 只将共享 Wayland 套接字（`locachy-0`）和受限音频目录绑定挂载到一个归 uid 1000 所有的私有 tmpfs 运行时目录，使 QEMU 无需访问 root 独占（`0700`）的 `/run/user/0`。
+- 对于 `winmaint`，只有启动前和退出后的窄范围钩子 `vm_attach`（`locachy-winmaint vm-attach --owner UID:GID`）与 `vm_detach`（`locachy-winmaint vm-detach`）以 root 身份运行，用于映射和解除 `dm-linear` 虚拟盘；`locachy-winmaint vm` 本身与其他虚拟机应用一样降权到 uid 1000（见 [WINMAINT.zh.md](WINMAINT.zh.md)）。
 - 在非特权测试命名空间中（调用方不是真实宿主机 root），`locachy-app` 不切换 uid。
 
 ## 状态目录与移除
@@ -92,7 +92,7 @@ SSH 服务只能监听节点的 tailnet 地址，并须对 uid 1000 用户使用
 - **冻结（`vm_freeze="qmp"`，默认）**：先同步剪贴板（若可用），再通过 QMP 发送 `{"execute":"stop"}` 在安全边界暂停所有 vCPU（保持客户机时钟与 virtio 队列一致），写入 `/run/locachy/apps/NAME/vm-paused`，随后经由合成器把关的剪贴板交接（`clipboard freeze`）冻结 cgroup。不存在未加保护的 `cgroup.freeze` 回退：若剪贴板交接不可用或被拒绝，`locachy-app` 会发送 QMP `cont`、清除 `vm-paused`，并使本次冻结失败。
 - **冻结（`vm_freeze="none"`）**：直接返回 0，不暂停 vCPU，也不冻结 cgroup（适合安装系统或 Windows Update 期间保持后台运行）。
 - **恢复**：取消内存回收，写 `cgroup.freeze=0` 并等待 `frozen 0`；若存在 `vm-paused` 标记，再发送 QMP `{"execute":"cont"}`。
-- **停止**：先解冻 cgroup；若处于暂停状态则发送 QMP `cont`，使客户机能够响应 ACPI；接着发送 QMP `{"execute":"system_powerdown"}` 并等待最多约 8 秒；若仍未退出，则向 PID 1 收割器发送 `SIGTERM` 并等待最多约 3 秒（让 `locachy-winmaint` 的 `finally:` 干净回收 `dm-linear`、`losetup` 和 `swtpm`）；只有进程仍然存在时才以 `cgroup.kill` 兜底。
+- **停止**：先解冻 cgroup；若处于暂停状态则发送 QMP `cont`，使客户机能够响应 ACPI；接着发送 QMP `{"execute":"system_powerdown"}` 并等待最多 45 秒；若仍未退出，则向 PID 1 收割器发送 `SIGTERM` 并等待最多 15 秒（让 QEMU 与辅助守护进程干净退出，并由 `vm_detach` 解除磁盘映射）；只有进程仍然存在时才以 `cgroup.kill` 兜底（随后再执行 `vm_detach`）。
 - **单实例语义**：对运行中的虚拟机再次执行 `start`、`open`、`again` 或 `new` 不会对同一块磁盘启动第二个 QEMU 进程；若已冻结则直接恢复。
 - **辅助进程启动失败**：退出时的清理在启动第一个辅助进程之前就已设好。某个辅助进程启动失败或超时时，已启动的辅助进程会被停止，虚拟机不会启动，也不会生成就绪标记，Home 因此不会显示一个没有窗口的“运行中”应用。
 

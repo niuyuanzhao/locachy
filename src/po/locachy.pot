@@ -19443,3 +19443,121 @@ msgstr ""
 #, c-format
 msgid "not created (last shrink: %.48s)"
 msgstr ""
+
+#: progs/home.c
+#, c-format
+msgid "%s exited (%ld): %s (press L for logs)"
+msgstr ""
+
+#: progs/home.c
+#, c-format
+msgid "%s exited (%ld); press L for logs."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(auto from locachy-winiso / Enter: pick, e: type, Del: clear)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "(none / Enter: pick .iso, e: type, Del: clear)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Cancelling the armed shrink plan..."
+msgstr ""
+
+#: progs/settings-vm.inc
+#, c-format
+msgid "Cannot open VM app '%.40s': %.100s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Could not cancel the shrink plan: %s"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Create the Maintenance Windows partition first."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Download the Windows 11 ISO below or choose an ISO in Maintenance VM settings first."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter again: cancel the armed offline shrink plan."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter, twice: cancel the armed offline shrink plan."
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: open Windows VM   (s: stop)"
+msgstr ""
+
+#: progs/settings.c
+msgid "Enter: start Windows installer VM"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Install ISO cleared (auto/none)."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Install ISO: Enter on an .iso file."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "Install Maintenance Windows packages above first."
+msgstr ""
+
+#: progs/settings.c
+msgid "Maintenance Windows packages"
+msgstr ""
+
+#: progs/settings.c
+msgid "RUNNING   (Enter: show, s: QMP stop)"
+msgstr ""
+
+#: progs/settings.c
+msgid "created (Windows installed)"
+msgstr ""
+
+#: progs/settings.c
+msgid "created (Windows not installed)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "created, %d GiB (Windows installed)"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "created, %d GiB (Windows not installed)"
+msgstr ""
+
+#: progs/settings.c
+msgid "install Maintenance Windows packages above first"
+msgstr ""
+
+#: progs/settings.c
+msgid "needs Windows ISO (download below or set in VM settings)"
+msgstr ""
+
+#: progs/settings.c
+msgid "not installed (install Maintenance Windows packages above)   (Enter: check)"
+msgstr ""
+
+#: progs/settings.c
+msgid "shrink plan armed (reboot to finish; Enter, twice: cancel)"
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO cleared (auto/none)."
+msgstr ""
+
+#: progs/settings-vm.inc
+msgid "virtio-win ISO: Enter on an .iso file."
+msgstr ""

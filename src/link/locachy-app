@@ -222,7 +222,7 @@ vm_in_set() { # NAME KEY VAL EXPECTED_LABEL PATTERN...
 
 # Build the foreground launcher command for a vm="1" app into vm_cmd.
 vm_command() { # NAME QMP_SOCK WANT_NET
-    local name="$1" qmp_sock="$2" kind display mem cpus iso vname nic bus _k _flag _iso_spec
+    local name="$1" qmp_sock="$2" want_net="$3" kind display mem cpus iso vname nic bus _k _flag _iso_spec
     kind=$(conf_value "$name" vm_kind)
     display=$(conf_value "$name" vm_display)
     [ -n "$display" ] || display=gtk
@@ -232,6 +232,7 @@ vm_command() { # NAME QMP_SOCK WANT_NET
     winmaint)
         [ -x "$WINMAINT_TOOL" ] || die "$name: $WINMAINT_TOOL is not installed"
         vm_cmd=("$WINMAINT_TOOL" vm --display "$display" --qmp-sock "$qmp_sock")
+        [ "$want_net" = 1 ] || vm_cmd+=(--no-net)
         mem=$(conf_value "$name" vm_memory); [ -z "$mem" ] || { [[ "$mem" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid vm_memory ($mem)"; vm_cmd+=(--memory "$mem"); }
         cpus=$(conf_value "$name" vm_cpus); [ -z "$cpus" ] || { [[ "$cpus" =~ ^[1-9][0-9]*$ ]] || die "$name: invalid vm_cpus ($cpus)"; vm_cmd+=(--cpus "$cpus"); }
         for _iso_spec in "vm_iso:--iso" "vm_virtio_iso:--virtio-iso"; do
@@ -240,6 +241,7 @@ vm_command() { # NAME QMP_SOCK WANT_NET
             [ -n "$iso" ] || continue
             case $iso in /*) ;; *) die "$name: $_k must be an absolute path: $iso" ;; esac
             [ -f "$iso" ] || die "$name: $_k must be a regular file (not a directory or a device): $iso"
+            vm_app_can "$name" "$_k" r "$iso"
             vm_cmd+=("$_flag" "$iso")
         done
         nic=$(conf_value "$name" vm_nic)
@@ -926,9 +928,9 @@ do_stop() {
             wait_event "$cg" frozen 0 || true
             vm_continue "$qmp_sock" "$APP_RUNTIME/$name/vm-paused" ||
                 printf 'locachy-app: %s: QMP cont failed before shutdown\n' "$name" >&2
-            # Up to eight seconds for the guest to flush disks and shut down.
+            # Up to 45 seconds for the guest to flush disks and shut down.
             if [ -S "$qmp_sock" ]; then
-                vm_tool qmp-shutdown "$qmp_sock" --wait 8 --timeout 3 2>/dev/null || true
+                vm_tool qmp-shutdown "$qmp_sock" --wait 45 --timeout 5 2>/dev/null || true
                 wait_event "$cg" populated 0 20 || true
             fi
         elif [ -x /usr/local/lib/locachy/labwc-control ] && [ -S "$RUNTIME_DIR/locachy-control.sock" ] &&
@@ -937,7 +939,11 @@ do_stop() {
         fi
         if is_running "$name"; then
             request_term "$name"
-            wait_event "$cg" populated 0 || true
+            if [ "$vm" = 1 ]; then
+                wait_event "$cg" populated 0 300 || true
+            else
+                wait_event "$cg" populated 0 || true
+            fi
             # Apps always reap the whole subtree; let a VM that shut down
             # during TERM finish its own detach rather than running it twice.
             if [ "$vm" = 0 ] || is_running "$name"; then
@@ -1754,6 +1760,13 @@ if is_vm "$name"; then
         pw_sockets=${17}; pulse_sockets=${18}; sys_lang=${19}; reaper_fn=${20}; shift 20
         eval "$reaper_fn"
         record_reaper_id "$state_dir" "$cg_procs"
+        mount --make-private /proc 2>/dev/null || true
+        if ! mount -t proc proc /proc -o nosuid,noexec,nodev 2>/dev/null; then
+            if [ "$run_user" = 1 ]; then
+                printf "locachy-app: cannot mount /proc in VM namespace; not started\n" >&2
+                exit 125
+            fi
+        fi
         ip link set lo up 2>/dev/null || printf "locachy-app: failed to bring up loopback interface in VM namespace\n" >&2
         if [ "$want_net" = 1 ] && [ -f /etc/netns/locachy-net/resolv.conf ]; then
             mount --bind -o ro /etc/netns/locachy-net/resolv.conf /etc/resolv.conf || { printf "locachy-app: the container has no resolv.conf of the network; not started\n" >&2; exit 125; }
@@ -1775,7 +1788,10 @@ if is_vm "$name"; then
                 mount --bind -o ro "$pw_sockets" "$vm_run/pipewire"
                 pw_sock="$vm_run/pipewire/pipewire-0"
             fi
-            export XDG_RUNTIME_DIR="$vm_run" HOME="$uhome"
+            uname=$(getent passwd "$uid" | cut -d: -f1 || true)
+            export XDG_RUNTIME_DIR="$vm_run" HOME="$uhome" GSETTINGS_BACKEND="keyfile" \
+                XDG_CONFIG_HOME="$uhome/.config" XDG_CACHE_HOME="$uhome/.cache"
+            [ -z "$uname" ] || export USER="$uname" LOGNAME="$uname"
         else
             export XDG_RUNTIME_DIR="$host_runtime"
         fi
@@ -1801,8 +1817,21 @@ if is_vm "$name"; then
     unlock_app
     status=0
     wait "$launcher" || status=$?
+    err_line=
+    if [ "$status" != 0 ] && [ -r "$APP_RUNTIME/$name.log" ]; then
+        while IFS= read -r _l; do
+            _l=${_l%$'\r'}
+            [ -n "$_l" ] && err_line=$_l
+        done <"$APP_RUNTIME/$name.log"
+    fi
     vm_helper_stop
     vm_run_detach "$name" || { [ "$status" != 0 ] || status=1; }
+    if [ "$status" != 0 ] && [ -n "$err_line" ]; then
+        case "$err_line" in
+        locachy-app:\ *) ;;
+        *) printf 'locachy-app: %s: %s\n' "$name" "$err_line" >&2 ;;
+        esac
+    fi
     rm -f "$APP_RUNTIME/$name.ready" "$APP_RUNTIME/$name/reaper.pid" "$APP_RUNTIME/$name/vm-paused" "$qmp_sock" \
           "$vm_sdir/swtpm.sock" "$vm_sdir/vfs-home.sock"
     [ ! -w "$caller_cg/cgroup.procs" ] || printf '%s\n' "$$" >"$caller_cg/cgroup.procs" 2>/dev/null || true

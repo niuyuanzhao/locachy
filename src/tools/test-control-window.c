@@ -93,10 +93,15 @@ int main(void)
     request(pair, "bluetooth", "ok", "window\0bluetooth", 16);
     request(pair, "network", "ok", "window\0network", 14);
     request(pair, "term", "ok", "window\0term", 11);
-    open_request("edge", 0, reply, sizeof reply);
+    app_request("open", "edge", reply, sizeof reply);
     assert(strncmp(reply, "ok", 2) == 0);
     { char got[64]; assert(recv(pair[1], got, sizeof got, MSG_DONTWAIT) == 13 && memcmp(got, "app\0open\0edge", 13) == 0); }
-    open_request("window-view-1", 0, reply, sizeof reply);
+    app_request("stop", "winmaint", reply, sizeof reply);
+    assert(strcmp(reply, "ok stop requested") == 0);
+    { char got[64]; assert(recv(pair[1], got, sizeof got, MSG_DONTWAIT) == 17 && memcmp(got, "app\0stop\0winmaint", 17) == 0); }
+    app_request("open", "window-view-1", reply, sizeof reply);
+    assert(strncmp(reply, "error malformed", 15) == 0);
+    app_request("freeze", "edge", reply, sizeof reply);
     assert(strncmp(reply, "error malformed", 15) == 0);
     request(pair, "view /home/u/a b.pdf", "ok", "window\0view\0/home/u/a b.pdf", 27);
     request(pair, "extdisplay", "error malformed", NULL, 0);

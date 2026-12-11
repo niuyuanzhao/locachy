@@ -3563,6 +3563,13 @@ int base_app_action(const char *action, const char *name, char *why, size_t size
     return -1;
 }
 
+int files_pick(const char *dir, const char *keep, const char *type, const char *what, char *out, size_t size)
+{
+    (void)dir; (void)keep; (void)type; (void)what; (void)out; (void)size;
+    return 0;
+}
+int files_close_asked(void) { return 0; }
+
 static char drawn[16384];
 static size_t drawn_len;
 static void reset_drawn(void) { drawn[0] = '\0'; drawn_len = 0; }
@@ -3651,6 +3658,8 @@ static void command_output(char *const argv[], char *buf, size_t size)
     buf[0] = '\0';
     if (argv[0] && strcmp(argv[0], LOCACHY_COMPUTE) == 0 && argv[1] && strcmp(argv[1], "status") == 0) {
         snprintf(buf, size, "%s", fake_status_tsv);
+    } else if (argv[0] && strcmp(argv[0], LOCACHY_WINMAINT) == 0 && argv[1] && strcmp(argv[1], "status") == 0) {
+        snprintf(buf, size, "{\"configured\": true}");
     }
 }
 
@@ -3658,7 +3667,7 @@ int rc_set(const char *name, const char *value) { (void)name; (void)value; retur
 int rc_read(void (*fn)(const char *, const char *, void *), void *arg) { (void)fn; (void)arg; return 0; }
 int settings_access(const char *path, int mode)
 {
-    if (strcmp(path, LOCACHY_COMPUTE) == 0) return 0;
+    if (strcmp(path, LOCACHY_COMPUTE) == 0 || strcmp(path, LOCACHY_WINMAINT) == 0) return 0;
     return access(path, mode);
 }
 int settings_kill(pid_t pid, int sig) { (void)pid; (void)sig; return 0; }

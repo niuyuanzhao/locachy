@@ -10,11 +10,17 @@ set -eu
 
 die() {
     printf 'gaming-session: %s\n' "$1" >&2
+    if [ -w /dev/kmsg ]; then
+        printf '<3>gaming-session: %s\n' "$1" >/dev/kmsg 2>/dev/null || true
+    fi
     exit "${2:-1}"
 }
 
 warn() {
     printf 'gaming-session: %s\n' "$1" >&2
+    if [ -w /dev/kmsg ]; then
+        printf '<4>gaming-session: %s\n' "$1" >/dev/kmsg 2>/dev/null || true
+    fi
 }
 
 is_zombie() {
@@ -51,7 +57,7 @@ run_as_user() {
     local drop=(setpriv --inh-caps=-sys_nice --ambient-caps=-sys_nice --)
     local dbus_pid= gdbus_pid= gs_pid= mango_pid= steam_pid= cleanup_done=0
     local exit_requested=0
-    local i rc gs_rc steam_status env_ready=0
+    local i rc gs_rc steam_status env_ready=0 gdbus_ready=0 own
 
     if [ ! -L "$log_file" ] && [ -f "$log_file" ] && [ -w "$log_file" ]; then
         exec >>"$log_file" 2>&1
@@ -154,6 +160,41 @@ run_as_user() {
     if [ -x "$gaming_dbus" ]; then
         "${drop[@]}" "$gaming_dbus" "$$" &
         gdbus_pid=$!
+        if command -v dbus-send >/dev/null 2>&1; then
+            for ((i = 0; i < 40; i++)); do
+                if ! [ -e "/proc/$gdbus_pid" ] || is_zombie "$gdbus_pid"; then
+                    rc=0
+                    wait "$gdbus_pid" || rc=$?
+                    gdbus_pid=
+                    warn "$gaming_dbus exited early (status $rc); Switch to Desktop D-Bus interface unavailable"
+                    break
+                fi
+                own=$(dbus-send --session --print-reply=literal --reply-timeout=500 \
+                    --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                    org.freedesktop.DBus.NameHasOwner string:com.steampowered.SteamOSManager1 2>/dev/null || true)
+                if [[ "$own" == *true* ]]; then
+                    gdbus_ready=1
+                    break
+                fi
+                sleep 0.05
+            done
+            if [ -n "$gdbus_pid" ] && [ "$gdbus_ready" = 0 ]; then
+                warn "$gaming_dbus did not claim com.steampowered.SteamOSManager1 within 2 s"
+            fi
+        else
+            for ((i = 0; i < 4; i++)); do
+                if ! [ -e "/proc/$gdbus_pid" ] || is_zombie "$gdbus_pid"; then
+                    rc=0
+                    wait "$gdbus_pid" || rc=$?
+                    gdbus_pid=
+                    warn "$gaming_dbus exited early (status $rc); Switch to Desktop D-Bus interface unavailable"
+                    break
+                fi
+                sleep 0.05
+            done
+        fi
+    else
+        warn "$gaming_dbus is absent; Switch to Desktop D-Bus interface unavailable"
     fi
 
     setsid /usr/lib/steamos/gamescope-session &
@@ -236,6 +277,7 @@ run_as_user() {
 run_in_ns() {
     local self=$1 uid=$2 gid=$3 home=$4 group_opt=$5 seat_sock=$6 seat_backend=$7
     local wlr_drm=$8 xkb_layout=$9 xkb_model=${10} xkb_variant=${11} xkb_options=${12}
+    local lang=${13}
     local run="/run/user/$uid"
     local pw_sockets=/run/pipewire/restricted
     local pulse_sockets=/run/pulse/restricted
@@ -279,6 +321,7 @@ run_in_ns() {
     fi
 
     env_args=(
+        "LANG=${lang:-C.UTF-8}"
         "XDG_RUNTIME_DIR=$run"
         "XDG_CURRENT_DESKTOP=gamescope"
         "XDG_SESSION_DESKTOP=gamescope"
@@ -295,8 +338,13 @@ run_in_ns() {
     [ -z "$xkb_options" ] || env_args+=("XKB_DEFAULT_OPTIONS=$xkb_options")
 
     if [ -d /run/locachy ] && [ ! -L /run/locachy/gaming.log ]; then
-        install -o "$uid" -g "$gid" -m 0644 /dev/null /run/locachy/gaming.log ||
-            warn "cannot create /run/locachy/gaming.log"
+        if [ -f /run/locachy/gaming.log ]; then
+            { chown "$uid:$gid" /run/locachy/gaming.log && chmod 0644 /run/locachy/gaming.log; } ||
+                warn "cannot set ownership on /run/locachy/gaming.log"
+        elif [ ! -e /run/locachy/gaming.log ]; then
+            install -o "$uid" -g "$gid" -m 0644 /dev/null /run/locachy/gaming.log ||
+                warn "cannot create /run/locachy/gaming.log"
+        fi
     fi
 
     cd "$home" || die "cannot change directory to $home"
@@ -318,10 +366,18 @@ case "${1:-}" in
     ;;
 --in-ns)
     shift
-    [ $# -eq 12 ] || die "internal usage: --in-ns ARGS"
+    [ $# -eq 13 ] || die "internal usage: --in-ns ARGS"
     run_in_ns "$@"
     ;;
 esac
+
+if [ -d /run/locachy ] || mkdir -p /run/locachy 2>/dev/null; then
+    if [ ! -L /run/locachy/gaming.log ] && { [ ! -e /run/locachy/gaming.log ] || [ -f /run/locachy/gaming.log ]; }; then
+        if install -m 0644 /dev/null /run/locachy/gaming.log 2>/dev/null; then
+            exec >>/run/locachy/gaming.log 2>&1
+        fi
+    fi
+fi
 
 self=$0
 case "$self" in
@@ -377,8 +433,17 @@ if ! ulimit -Hn 524288 2>/dev/null; then
 fi
 ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || warn "cannot raise soft open-file limit to hard limit"
 
-exec "$locachy_net" unshare --mount --propagation slave \
+lang="${LANG:-}"
+cfg=${LOCACHY_CONFIG_TOOL:-/usr/local/lib/locachy/locachy-config}
+if { [ -z "$lang" ] || [ "$lang" = "C.UTF-8" ] || [ "$lang" = "C" ]; } && [ -x "$cfg" ]; then
+    if lang_out=$("$cfg" rc get language 2>/dev/null) && [ -n "${lang_out#*=}" ]; then
+        lang=${lang_out#*=}
+    fi
+fi
+[ -n "$lang" ] || lang="C.UTF-8"
+
+exec "$locachy_net" --keep-sys unshare --mount --propagation slave \
     "$self" --in-ns "$self" "$uid" "$gid" "$home" "$group_opt" "$SEATD_SOCK" \
     "${LIBSEAT_BACKEND:-seatd}" "${WLR_DRM_DEVICES:-}" \
     "${XKB_DEFAULT_LAYOUT:-}" "${XKB_DEFAULT_MODEL:-}" \
-    "${XKB_DEFAULT_VARIANT:-}" "${XKB_DEFAULT_OPTIONS:-}"
+    "${XKB_DEFAULT_VARIANT:-}" "${XKB_DEFAULT_OPTIONS:-}" "$lang"

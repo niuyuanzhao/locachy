@@ -698,7 +698,9 @@ class WinmaintTests(unittest.TestCase):
             argv_no_qmp = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars")
             self.assertNotIn("-qmp", argv_no_qmp)
             argv_sdl = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display_spec="sdl")
-            self.assertEqual(argv_sdl[argv_sdl.index("-display") + 1], "sdl")
+            self.assertEqual(argv_sdl[argv_sdl.index("-display") + 1], "sdl,window-close=off")
+            argv_sdl_opt = wm.build_qemu_argv("/dev/mapper/x", "/code", "/vars", display_spec="sdl,grab-mod=rctrl")
+            self.assertEqual(argv_sdl_opt[argv_sdl_opt.index("-display") + 1], "sdl,grab-mod=rctrl,window-close=off")
 
         # vm-stop talks QMP: greeting -> qmp_capabilities -> system_powerdown (and quit when still alive).
         sock_path = TMP / "fake-qmp.sock"
@@ -807,24 +809,30 @@ class WinmaintTests(unittest.TestCase):
         argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1",
                                   iso_path="/iso/win11.iso",
                                   disk_bus="virtio", nic="virtio", netdev="passt",
+                                  passt_sock="/run/x/passt.sock",
                                   virtio_iso="/iso/virtio-win.iso", gpu="std")
         s = " ".join(argv)
         self.assertIn("-object iothread,id=io0", s)
         self.assertIn("virtio-blk-pci,drive=disk0,iothread=io0,discard=on", s)
         self.assertNotIn("nvme,drive=disk0", s)
         self.assertIn("virtio-net-pci,netdev=net0", s)
-        self.assertEqual(argv[argv.index("-netdev") + 1], "passt,id=net0")
+        self.assertEqual(argv[argv.index("-netdev") + 1],
+                         "stream,id=net0,server=off,addr.type=unix,addr.path=/run/x/passt.sock")
+        self.assertIn("spawn=deny", argv[argv.index("-sandbox") + 1])
         self.assertIn("file=/iso/win11.iso,media=cdrom,readonly=on,if=none,id=cd0", s)
         self.assertIn("ide-cd,drive=cd0,bus=ide.0,bootindex=1", s)
         self.assertIn("file=/iso/virtio-win.iso,media=cdrom,readonly=on,if=none,id=cd1", s)
         self.assertIn("ide-cd,drive=cd1,bus=ide.1", s)
         self.assertNotIn("virtio-vga", s)
         self.assertNotIn("-vga", argv)
+        argv_nonet = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1", netdev="none")
+        self.assertEqual(argv_nonet[argv_nonet.index("-nic") + 1], "none")
+        self.assertNotIn("-netdev", argv_nonet)
         for bad in (dict(disk_bus="scsi"), dict(nic="rtl8139"), dict(netdev="bridge"), dict(gpu="qxl")):
             with self.assertRaises(ValueError):
                 wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", **bad)
-        print("PASS vm argv: --disk-bus virtio (iothread, discard), --nic virtio, passt netdev, virtio-win CD, "
-              "std GPU; unknown choices refused")
+        print("PASS vm argv: --disk-bus virtio (iothread, discard), --nic virtio, sibling passt stream netdev "
+              "(spawn=deny), --no-net, virtio-win CD, std GPU; unknown choices refused")
 
     def test_18_share_dir_virtiofs_argv_and_parsing(self):
         argv = wm.build_qemu_argv("/dev/mapper/x", "/c.fd", "/v.fd", vnc_addr="127.0.0.1:1",
@@ -890,13 +898,22 @@ class WinmaintTests(unittest.TestCase):
             out.truncate()
             self.assertEqual(wm.main(base_args + ["--gpu", "virtio-vga"]), 0)
             info = json.loads(out.getvalue())
+            out.seek(0)
+            out.truncate()
+            self.assertEqual(wm.main(base_args + ["--no-net"]), 0)
+            no_net_info = json.loads(out.getvalue())
         # The default display adapter is std; virtio-vga is wired only when asked for.
         self.assertNotIn("virtio-vga", " ".join(default["qemu_argv"]))
         self.assertNotIn("-vga", default["qemu_argv"])
         s = " ".join(info["qemu_argv"])
+        passt_sock = wm.RUN_DIR / "passt.sock"
         self.assertIn("virtio-blk-pci,drive=disk0,iothread=io0,discard=on", s)
         self.assertIn("virtio-net-pci,netdev=net0", s)
-        self.assertIn("passt,id=net0", s)
+        self.assertIn(f"stream,id=net0,server=off,addr.type=unix,addr.path={passt_sock}", s)
+        self.assertIn("spawn=deny", info["qemu_argv"][info["qemu_argv"].index("-sandbox") + 1])
+        self.assertEqual(info["passt"], ["passt", "-q", "-f", "--socket", str(passt_sock)])
+        self.assertIsNone(no_net_info["passt"])
+        self.assertEqual(no_net_info["qemu_argv"][no_net_info["qemu_argv"].index("-nic") + 1], "none")
         self.assertIn(f"file={iso},media=cdrom,readonly=on,if=none,id=cd1", s)
         self.assertIn("-vga none", s)
         self.assertIn("-device virtio-vga", s)
@@ -908,7 +925,7 @@ class WinmaintTests(unittest.TestCase):
         self.assertIn(f"--socket-path={sock}", info["virtiofsd"][0])
         self.assertIn(f"socket,id=vfs0,path={sock}", info["qemu_argv"])
         print("PASS vm --dry-run: --disk-bus, --nic, --share-dir (virtiofsd argv too), --virtio-iso, "
-              "passt wired; std GPU by default, virtio-vga with --gpu virtio-vga")
+              "sibling passt (stream + spawn=deny) and --no-net wired; std GPU by default, virtio-vga with --gpu virtio-vga")
 
     def test_20_real_qemu_accepts_vm_argv_with_kvm(self):
         import shutil
@@ -2360,6 +2377,12 @@ Bezeichner {wf_id}
             "path = sys.argv[sys.argv.index('--ctrl') + 1].split('path=', 1)[1]\n"
             "s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(1)\n"
             "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True: time.sleep(1)\n")
+        (bindir / "passt").write_text(
+            "#!/usr/bin/env python3\nimport json, os, signal, socket, sys, time\n"
+            f"open({str(log)!r}, 'a').write(json.dumps(['passt', os.getuid(), sys.argv[1:]]) + '\\n')\n"
+            "path = sys.argv[sys.argv.index('--socket') + 1]\n"
+            "s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(1)\n"
+            "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True: time.sleep(1)\n")
         for f in bindir.iterdir():
             f.chmod(0o755)
 
@@ -2397,13 +2420,23 @@ Bezeichner {wf_id}
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
                 return wm.main(argv), err.getvalue()
 
+        real_access = os.access
+
+        def access_with_kvm(path, mode):
+            if str(path) == "/dev/kvm":
+                return True
+            return real_access(path, mode)
+
         with contextlib.ExitStack() as stack:
             for name, value in paths.items():
                 stack.enter_context(mock.patch.object(wm, name, value))
             stack.enter_context(mock.patch.object(wm, "OVMF_CODE_CANDIDATES", (str(code),)))
             stack.enter_context(mock.patch.object(wm, "OVMF_VARS_CANDIDATES", (str(vars_tpl),)))
-            stack.enter_context(mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": True}))
-            stack.enter_context(mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="user"))
+            stack.enter_context(mock.patch.object(wm.os, "access", side_effect=access_with_kvm))
+            esp_mock = stack.enter_context(
+                mock.patch.object(wm, "esp_boot_files", return_value={"removed": [], "bootmgfw_present": True}))
+            stack.enter_context(mock.patch.object(wm, "winiso_helper_path", return_value=None))
+            stack.enter_context(mock.patch.object(wm.locachy_vm, "choose_netdev", return_value="passt"))
             stack.enter_context(mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}))
             stack.enter_context(mock.patch.dict(os.environ, {"LOCACHY_VM_QMP_SOCK": ""}))
             write_record()
@@ -2419,16 +2452,25 @@ Bezeichner {wf_id}
             rc, err = self.as_vm_uid(uid, gid, lambda: call(["vm", "--display", "none"]))
             self.assertEqual((rc, "not attached" in err), (1, True), err)
             write_record()
+            # Uninstalled Windows without any ISO is refused before spawning helpers or QEMU.
+            esp_mock.return_value = {"removed": [], "bootmgfw_present": False}
+            rc, err = self.as_vm_uid(uid, gid, lambda: call(["vm", "--display", "none"]))
+            self.assertEqual((rc, "Windows is not installed yet" in err), (1, True), err)
+            self.assertFalse(log.exists() and log.read_text().strip())
+            esp_mock.return_value = {"removed": [], "bootmgfw_present": True}
             rc, err = self.as_vm_uid(uid, gid, lambda: call(["vm", "--display", "none"]))
             self.assertEqual(rc, 0, err)
         runs = [json.loads(line) for line in log.read_text().splitlines()]
-        self.assertEqual([r[0] for r in runs], ["swtpm", "qemu"])
+        self.assertEqual([r[0] for r in runs], ["swtpm", "passt", "qemu"])
         self.assertTrue(all(r[1] == uid != 0 for r in runs), runs)
         self.assertIn(f"dir={paths['SWTPM_STATE_DIR']}", runs[0][2])
-        argv = runs[1][2]
+        self.assertEqual(runs[1][2], ["-q", "-f", "--socket", f"{paths['RUN_DIR']}/passt.sock"])
+        argv = runs[2][2]
         s = " ".join(argv)
         self.assertEqual(argv[argv.index("-sandbox") + 1],
                          "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny")
+        self.assertEqual(argv[argv.index("-netdev") + 1],
+                         f"stream,id=net0,server=off,addr.type=unix,addr.path={paths['RUN_DIR']}/passt.sock")
         self.assertIn(f"file={paths['DM_DEV']},format=raw,if=none,id=disk0", s)
         self.assertIn(f"if=pflash,format=raw,unit=1,file={paths['OVMF_VARS_STATE']}", s)
         self.assertIn(f"unix:{paths['QMP_SOCK']},server=on,wait=off", s)  # the default monitor vm-stop finds
@@ -2436,10 +2478,15 @@ Bezeichner {wf_id}
         self.assertEqual(paths["OVMF_VARS_STATE"].read_bytes(), b"template-vars")
         self.assertEqual(os.lstat(paths["OVMF_VARS_STATE"]).st_uid, uid)
         self.assertFalse((paths["RUN_DIR"] / "swtpm.sock").exists())
-        passt = wm.build_qemu_argv("/dev/x", "/c", "/v", netdev="passt", display_spec="none")
-        self.assertIn("spawn=allow", passt[passt.index("-sandbox") + 1])  # QEMU spawns passt itself
-        print("PASS vm: refuses root and an unattached disk; swtpm and QEMU run as the VM uid on the attached disk, "
-              "QEMU under -sandbox (spawn only for passt), private UEFI variables copied once, default QMP socket")
+        self.assertFalse((paths["RUN_DIR"] / "passt.sock").exists())
+        passt_sibling = wm.build_qemu_argv("/dev/x", "/c", "/v", netdev="passt",
+                                           passt_sock="/run/x/passt.sock", display_spec="none")
+        self.assertIn("spawn=deny", passt_sibling[passt_sibling.index("-sandbox") + 1])
+        passt_legacy = wm.build_qemu_argv("/dev/x", "/c", "/v", netdev="passt", display_spec="none")
+        self.assertIn("spawn=allow", passt_legacy[passt_legacy.index("-sandbox") + 1])
+        print("PASS vm: refuses root, unattached disk, and missing ISO when Windows is not installed; swtpm, sibling "
+              "passt and QEMU run as the VM uid on the attached disk, QEMU under -sandbox with spawn=deny, "
+              "private UEFI variables copied once, default QMP socket")
 
     def test_33_config_reads_layered_rc_and_writes_through_locked_transactions(self):
         cfg = wm.locachy_config
@@ -2854,6 +2901,65 @@ Bezeichner {wf_id}
                 self.assertEqual(wm.main(["status"]), 0)
             self.assertIn("last offline shrink failed: partx_failed_1", out_txt2.getvalue())
         print("PASS status --json and text output report unfinalized_disk and last_shrink_error")
+
+    def test_42_status_reports_tools_ready_and_windows_installed(self):
+        base = TMP / "r42"
+        base.mkdir()
+        disk = self.make_phys_disk("r42-disk.img", size_gib=64, root_gib=8)
+        gpt, triplet = wm.append_tail_triplet_sfdisk(disk, 48, is_image=True)
+        wm.format_winmaint_esp_and_msr(disk, triplet, is_image=True)
+        state_file = base / "state.json"
+        wm.save_state(wm.state_from_gpt(gpt, disk, on_root_disk=False), state_file)
+        esp_img = base / "esp.fat"
+        esp_off = triplet["esp"]["start_lba"] * 512
+        esp_len = triplet["esp"]["sectors"] * 512
+        with open(disk, "rb") as src_f, open(esp_img, "wb") as dst_f:
+            src_f.seek(esp_off)
+            dst_f.write(src_f.read(esp_len))
+
+        def probe_status(*, attached=False, have_tools=True, have_ovmf=True):
+            real_which = wm.shutil.which
+            with mock.patch.object(wm, "STATE_FILE", state_file), \
+                 mock.patch.object(wm, "SHRINK_PLAN_FILE", base / "no-plan"), \
+                 mock.patch.object(wm, "SHRINK_STATUS_VAR", base / "no-status"), \
+                 mock.patch.object(wm, "LOCK_PATH", base / "wm.lock"), \
+                 mock.patch.object(wm, "vm_attached", return_value=attached), \
+                 mock.patch.object(wm, "detect_root_layout", side_effect=RuntimeError("no root")), \
+                 mock.patch.object(wm, "candidate_disks", return_value=[]), \
+                 mock.patch.object(wm, "triplet_devices", return_value=(str(esp_img), "/dev/null", "/dev/null")), \
+                 mock.patch.object(wm.shutil, "which",
+                                   side_effect=lambda t: (real_which(t) or f"/usr/bin/{t}") if have_tools else None), \
+                 mock.patch.object(wm.locachy_vm, "find_ovmf_pair",
+                                   return_value=("/code.fd", "/vars.fd") if have_ovmf else (None, None)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(wm.main(["status", "--json"]), 0)
+                return json.loads(out.getvalue())
+
+        info_empty = probe_status(attached=False, have_tools=True, have_ovmf=True)
+        self.assertTrue(info_empty["tools_ready"])
+        self.assertIs(info_empty["windows_installed"], False)
+
+        # Missing tools or OVMF sets tools_ready to False; attached VM skips ESP probe (windows_installed=None).
+        self.assertFalse(probe_status(have_tools=False, have_ovmf=True)["tools_ready"])
+        self.assertFalse(probe_status(have_tools=True, have_ovmf=False)["tools_ready"])
+        self.assertIsNone(probe_status(attached=True)["windows_installed"])
+
+        # Once bootmgfw.efi is present on the ESP, windows_installed reports True.
+        subprocess.run(["mmd", "-i", str(esp_img), "::/EFI", "::/EFI/Microsoft", "::/EFI/Microsoft/Boot"], check=True)
+        stub = base / "bootmgfw.efi"
+        stub.write_bytes(b"MZ")
+        subprocess.run(["mcopy", "-i", str(esp_img), str(stub), "::/EFI/Microsoft/Boot/bootmgfw.efi"], check=True)
+        self.assertIs(probe_status()["windows_installed"], True)
+
+        # choose_netdev checks for 'stream' netdev support when passt is on PATH.
+        with mock.patch.object(wm.locachy_vm.shutil, "which", return_value="/usr/bin/passt"), \
+             mock.patch.object(wm.locachy_vm, "_qemu_help_lines", return_value=["Available netdev backend types:", "stream", "user"]):
+            self.assertEqual(wm.locachy_vm.choose_netdev(), "passt")
+        with mock.patch.object(wm.locachy_vm.shutil, "which", return_value="/usr/bin/passt"), \
+             mock.patch.object(wm.locachy_vm, "_qemu_help_lines", return_value=["Available netdev backend types:", "user"]):
+            self.assertEqual(wm.locachy_vm.choose_netdev(), "user")
+        print("PASS status --json reports tools_ready and windows_installed (True/False/None); choose_netdev checks stream netdev")
 
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(WinmaintTests)

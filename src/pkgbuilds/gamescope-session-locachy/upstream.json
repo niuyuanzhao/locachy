@@ -7,7 +7,7 @@
   "pkgbuild": "handheld/gamescope-session-cachyos/PKGBUILD",
   "upstream_files": ["handheld/gamescope-session-cachyos/PKGBUILD"],
   "packages": ["gamescope-session-locachy"],
-  "patch_revision": 3,
+  "patch_revision": 4,
   "adapter": "adapter.sh",
   "inputs": [],
   "gate": "gamescope-session-locachy-smoke-v1"

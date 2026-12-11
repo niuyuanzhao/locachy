@@ -1362,13 +1362,13 @@ int main(void)
     winmaint_check();
     assert(winmaint_job == 0);
 
-    /* The Windows VM is a managed desktop app (start winmaint), never a terminal. */
+    /* The Windows VM is a managed desktop app (open winmaint), never a terminal. */
     fake_winmaint_installed = 1;
     term_last[0] = '\0';
     int vm_calls_before = term_calls;
     fake_winmaint_app = 1;
     winmaint_vm_row();
-    assert(term_calls == vm_calls_before && term_last[0] == '\0' && !strcmp(app_last, "start winmaint") &&
+    assert(term_calls == vm_calls_before && term_last[0] == '\0' && !strcmp(app_last, "open winmaint") &&
            strstr(notice, "Opening Maintenance Windows on the desktop"));
     fake_winmaint_app = 0;
     winmaint_vm_row();
@@ -1376,16 +1376,64 @@ int main(void)
     char hint[256];
     row_hint_text(SR_WIN_VM, hint, sizeof hint);
     assert(strstr(hint, "on the desktop") && !strstr(hint, "sudo") && !strstr(hint, "terminal"));
+
+    /* windows_installed and tools_ready states gate SR_WIN_VM and enrich SR_WIN_STATUS. */
+    fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": false, \"tools_ready\": false}";
+    winmaint_load_targets();
+    assert(winmaint_win_installed == 0 && winmaint_tools_ready == 0);
+    item_text(SR_WIN_STATUS, line, sizeof line);
+    assert(strstr(line, "created, 48 GiB (Windows not installed)"));
+    item_text(SR_WIN_VM, line, sizeof line);
+    assert(strstr(line, "install Maintenance Windows packages above first"));
+    app_last[0] = '\0';
+    fake_winmaint_app = 1;
+    winmaint_vm_row();
+    assert(!app_last[0] && strstr(notice, "Install Maintenance Windows packages above first"));
+
+    fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": false, \"tools_ready\": true}";
+    fake_winiso_win_path = "";
+    winmaint_load_targets();
+    load_winiso_status();
+    assert(winmaint_win_installed == 0 && winmaint_tools_ready == 1);
+    item_text(SR_WIN_VM, line, sizeof line);
+    assert(strstr(line, "needs Windows ISO"));
+    winmaint_vm_row();
+    assert(!app_last[0] && strstr(notice, "Download the Windows 11 ISO below"));
+
+    fake_winiso_win_path = "/var/lib/locachy/isos/windows-11-en-US.iso";
+    load_winiso_status();
+    item_text(SR_WIN_VM, line, sizeof line);
+    assert(strstr(line, "Enter: start Windows installer VM"));
+    winmaint_vm_row();
+    assert(!strcmp(app_last, "open winmaint"));
+    fake_winiso_win_path = "";
+    load_winiso_status();
+
+    fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": true, \"tools_ready\": true}";
+    winmaint_load_targets();
+    assert(winmaint_win_installed == 1 && winmaint_tools_ready == 1);
+    item_text(SR_WIN_STATUS, line, sizeof line);
+    assert(strstr(line, "created, 48 GiB (Windows installed)"));
+    item_text(SR_WIN_VM, line, sizeof line);
+    assert(strstr(line, "Enter: open Windows VM"));
+
+    fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": null}";
+    winmaint_load_targets();
+    assert(winmaint_win_installed == -1 && winmaint_tools_ready == 1);
     puts("PASS Maintenance Windows size, status --json, create, two-step reclaim/boot-once, heal-boot, and VM");
 
-    /* 6b. Start in Windows by default (boot-default) and Reboot into Windows now: in the
-     * Maintenance Windows group after "Boot Windows once", routed as boot-once is (a
-     * winmaint-* job); status --json gives the mode, pending and overridden. */
-    assert(setting_category(SR_WINMAINT_MODE) == CAT_COMPUTE && setting_category(SR_WIN_REBOOT) == CAT_COMPUTE);
+    /* 6b. Chronological Maintenance Windows row order and Start in Windows by default (boot-default) /
+     * Reboot into Windows now: routed as winmaint-* jobs; status --json gives mode, pending and overridden. */
+    assert(setting_category(SR_WINMAINT_PKG) == CAT_COMPUTE &&
+           setting_category(SR_WINMAINT_MODE) == CAT_COMPUTE && setting_category(SR_WIN_REBOOT) == CAT_COMPUTE);
     fixture_category(CAT_COMPUTE);
+    int k_pkg = entry_of(SR_WINMAINT_PKG), k_disk = entry_of(SR_WIN_DISK), k_size = entry_of(SR_WINMAINT);
+    int k_stat = entry_of(SR_WIN_STATUS), k_vm = entry_of(SR_WIN_VM), k_conf = entry_of(SR_WINMAINT_CONF);
     int k_once = entry_of(SR_WIN_BOOT_ONCE), k_mode = entry_of(SR_WINMAINT_MODE);
     int k_reboot = entry_of(SR_WIN_REBOOT), k_heal = entry_of(SR_WIN_HEAL);
-    assert(k_once >= 0 && k_mode == k_once + 1 && k_reboot == k_mode + 1 && k_heal == k_reboot + 1);
+    assert(k_pkg >= 0 && k_disk == k_pkg + 1 && k_size == k_disk + 1 && k_stat == k_size + 1 &&
+           k_vm == k_stat + 1 && k_conf == k_vm + 1 && k_once == k_conf + 1 &&
+           k_mode == k_once + 1 && k_reboot == k_mode + 1 && k_heal == k_reboot + 1);
     build_entries();
     assert(setting_opens(setting_row_at(SR_WINMAINT_MODE)) && setting_opens(setting_row_at(SR_WIN_REBOOT)));
 
@@ -1510,10 +1558,10 @@ int main(void)
     item_text(fixture_row(SR_VM_APPS, 0), line, sizeof line);
     assert(strstr(line, "VM: win11") && strstr(line, "stopped") && strstr(line, "windows"));
 
-    /* Start, stop, running-marker check (.ready blocks removal), then two-press remove. */
+    /* Open, stop, running-marker check (.ready blocks removal), then two-press remove. */
     fake_winmaint_app = 1;
     vm_app_start_row(0);
-    assert(!strcmp(app_last, "start win11"));
+    assert(!strcmp(app_last, "open win11"));
     vm_app_stop_row(0);
     assert(!strcmp(app_last, "stop win11"));
     char ready_file[320];
@@ -1537,10 +1585,19 @@ int main(void)
     poll_settings_jobs(&vm_remove_job);
     assert(vm_remove_job == 0);
 
-    /* Maintenance Windows VM settings form writes winmaint.conf with ONLY closed winmaint keys,
-     * and shrink_plan_armed / lock_held render live status and QMP stop.
+    /* Maintenance Windows VM settings refuses before creation so a broken winmaint.conf is never written. */
+    fake_winmaint_status = "{\"configured\": false}";
+    winmaint_conf_row();
+    assert(strstr(notice, "Create the Maintenance Windows partition first"));
+    char wm_conf[320], wm_text[1024] = "";
+    snprintf(wm_conf, sizeof wm_conf, "%s/winmaint.conf", fake_vm_conf_dir);
+    assert(access(wm_conf, F_OK) != 0);
+
+    /* Once created, Maintenance Windows VM settings writes winmaint.conf with ONLY closed winmaint keys
+     * plus vm_attach/vm_detach hooks, and shrink_plan_armed / lock_held render live status and QMP stop.
      * Derive the expected memory preset after K_RIGHT from compute_build_vm_mem_presets so the
      * test never assumes host RAM >= 8 GiB. */
+    fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0}";
     int wm_presets[MAX_DYN_PRESETS];
     int nwm = compute_build_vm_mem_presets(wm_presets, MAX_DYN_PRESETS);
     assert(nwm >= 1);
@@ -1558,14 +1615,14 @@ int main(void)
     for (int d = 0; d < 9; d++) fake_keys[nfake_keys++] = K_DOWN; /* Move 0 -> 9 (Save) */
     fake_keys[nfake_keys++] = '\n';
     winmaint_conf_row();
-    char wm_conf[320], wm_text[1024] = "";
-    snprintf(wm_conf, sizeof wm_conf, "%s/winmaint.conf", fake_vm_conf_dir);
     FILE *wf = fopen(wm_conf, "r");
     assert(wf != NULL);
     size_t wn = fread(wm_text, 1, sizeof wm_text - 1, wf);
     wm_text[wn] = '\0';
     fclose(wf);
     assert(strstr(wm_text, "vm=\"1\"") && strstr(wm_text, "vm_kind=\"winmaint\"") &&
+           strstr(wm_text, "vm_attach=\"/usr/local/bin/locachy-winmaint vm-attach\"") &&
+           strstr(wm_text, "vm_detach=\"/usr/local/bin/locachy-winmaint vm-detach\"") &&
            strstr(wm_text, want_wm_kv) && !strstr(wm_text, "vm_os=") &&
            !strstr(wm_text, "vm_disk=\"") && !strstr(wm_text, "vm_uefi="));
     item_text(SR_WINMAINT_CONF, line, sizeof line);
@@ -1574,12 +1631,33 @@ int main(void)
     winmaint_load_targets();
     assert(winmaint_shrink_armed == 1 && winmaint_vm_locked == 1);
     item_text(SR_WIN_STATUS, line, sizeof line);
-    assert(strstr(line, "shrink plan armed"));
+    assert(strstr(line, "shrink plan armed (reboot to finish; Enter, twice: cancel)"));
+    jobs_double_last[0] = '\0';
+    jobs_double_ended = 0;
+    winmaint_status_row();
+    assert(settings_repeat.action == REP_WINMAINT_RECLAIM && winmaint_job == 0 && !jobs_double_last[0] &&
+           strstr(notice, "cancel the armed offline shrink plan"));
+    winmaint_status_row();
+    assert(settings_repeat.action == 0 && winmaint_job != 0 && !strcmp(jobs_double_last, "winmaint-reclaim"));
+    jobs_double_ended = 1;
+    winmaint_check();
+    assert(winmaint_job == 0);
     fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"lock_held\": true}";
     item_text(SR_WIN_VM, line, sizeof line);
-    assert(strstr(line, "RUNNING") && strstr(line, "QMP stop"));
+    assert(strstr(line, "RUNNING") && strstr(line, "Enter: show") && strstr(line, "QMP stop"));
     winmaint_stop_vm_row();
     assert(!strcmp(app_last, "stop winmaint"));
+    /* Wayland backend routes open/stop through locachy-seat when no control_fd is present. */
+    setenv("LOCACHY_BACKEND", "wayland", 1);
+    compute_exec_calls = 0;
+    compute_exec_last[0] = '\0';
+    fake_compute_exec_rc = 0;
+    fake_winmaint_status = "{\"configured\": true, \"win_c_gib\": 48.0, \"windows_installed\": true, \"tools_ready\": true}";
+    winmaint_vm_row();
+    assert(compute_exec_calls == 1 && !strcmp(compute_exec_last, LOCACHY_SEAT " --open winmaint"));
+    winmaint_stop_vm_row();
+    assert(compute_exec_calls == 2 && !strcmp(compute_exec_last, LOCACHY_SEAT " --stop winmaint"));
+    unsetenv("LOCACHY_BACKEND");
     fake_winmaint_status = "";
     winmaint_load_targets();
     assert(!winmaint_created && !winmaint_vm_locked);

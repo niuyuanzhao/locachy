@@ -168,7 +168,7 @@ steps (step 2 and the `--ensure-first` in step 6), because they touch NVRAM.
 
 ## In-OS installation and updates in QEMU/KVM
 
-`locachy-winmaint vm [--iso Win11.iso] [--virtio-iso virtio-win.iso] [--memory 4096] [--cpus 4] [--disk-bus nvme|virtio] [--nic e1000e|virtio] [--gpu std|virtio-vga] [--share-dir PATH[:TAG]]`
+`locachy-winmaint vm [--iso Win11.iso] [--virtio-iso virtio-win.iso] [--memory 4096] [--cpus 4] [--disk-bus nvme|virtio] [--nic e1000e|virtio] [--gpu std|virtio-vga] [--share-dir PATH[:TAG]] [--no-net]`
 installs and updates Windows inside LOCachy without exposing LOCachy's own
 partitions.
 
@@ -189,13 +189,16 @@ run as root:
    `/run/locachy/winmaint-attach/attach.json` (readable by the VM's uid).
    `UID` 0 is refused.
 2. `locachy-winmaint vm` (the VM's uid). It refuses to run as root. It reads the
-   attach record and starts swtpm, virtiofsd and QEMU as its own children, so
-   all three run as the VM's uid. QEMU opens the mapped disk node, which that
-   uid owns, and runs with QEMU's seccomp filter
-   `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`.
-   With the `passt` backend `spawn=allow` is used, because QEMU starts `passt`
-   itself. An ISO, the virtio-win ISO and the OVMF files must be readable by
-   that uid, and a path that is not readable is refused with its name.
+   attach record, verifies `qemu-system-x86_64`, `/dev/kvm`, and (when Windows
+   is not installed yet on `LOCACHY_WIN_ESP`) a Windows ISO, and starts `swtpm`,
+   `virtiofsd`, `passt` (when networking uses `passt`), and QEMU as its own
+   children, so all run as the VM's uid. QEMU opens the mapped disk node, which
+   that uid owns, and always runs with QEMU's strict seccomp filter
+   `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`
+   (running `passt` as a sibling helper over `-netdev stream` avoids spawning
+   children under QEMU's seccomp filter). An ISO, the virtio-win ISO and the
+   OVMF files must be readable by that uid, and a path that is not readable is
+   refused with its name.
 3. `locachy-winmaint vm-detach` (root). It refuses while the mapped disk is
    still open (`dmsetup info`, open count). Otherwise it removes the dm device,
    detaches the loop devices found from their backing files, removes the images
@@ -217,9 +220,13 @@ projection as every other VM app. While the disk is attached, `boot-once`,
 refuse, because Windows may be writing those partitions. A VM that is killed
 before step 3 leaves the disk attached; the next `vm-attach` detaches it first
 when nothing holds it open, and `vm-detach` can be run by hand. `status --json`
-reports `vm_attached`, and `vm_in_use` (true or false only as root, `null`
-otherwise). `lock_held` is true while a disk operation holds the lock, or while
-the disk is attached and not known to be idle.
+reports `vm_attached`, `vm_in_use` (true or false only as root, `null`
+otherwise), `tools_ready` (whether `qemu-system-x86_64`, `swtpm`, `mkfs.fat`,
+`mdir`, `mdel`, and Secure Boot OVMF firmware are present), and
+`windows_installed` (`true`/`false` from `bootmgfw.efi` on the ESP when
+configured, detached, and readable with `mdir`, else `null`). `lock_held` is
+true while a disk operation holds the lock, or while the disk is attached and
+not known to be idle.
 
 - **Isolated `dm-linear` virtual NVMe disk (`/dev/mapper/locachy-winmaint-disk`):**
   a pure-Python GPT builder creates a 1 MiB primary header/table image and a
@@ -244,9 +251,11 @@ the disk is attached and not known to be idle.
   Windows hardware**; `nvme` remains the safe default.
 - **Networking, display, RNG, and `virtiofs` sharing:**
   - `--nic e1000e` (default, in-box Windows driver) or `--nic virtio`
-    (`virtio-net-pci`, requires `NetKVM`); the host backend uses `passt` when
-    `passt` is on `PATH` and QEMU supports `-netdev passt`, falling back to
-    user-mode NAT (`-netdev user`).
+    (`virtio-net-pci`, requires `NetKVM`); the host backend runs `passt` as a
+    sibling helper (`passt -q -f --socket /run/locachy/winmaint/passt.sock`)
+    connected via `-netdev stream` when `passt` is on `PATH` and QEMU supports
+    `-netdev stream`, falling back to user-mode NAT (`-netdev user`). `--no-net`
+    disables VM networking (`-nic none`).
   - `-device virtio-rng-pci` supplies host entropy. The default GPU is `std`
     (QEMU's standard VGA/UEFI GOP). `virtio-vga` is opt-in through
     `vm --gpu virtio-vga` (`-vga none -device virtio-vga`; requires `viogpudo`
@@ -266,7 +275,7 @@ the disk is attached and not known to be idle.
   command, or when the socket still answers after the wait (or after `quit`).
   `--powerdown-only` returns once `system_powerdown` is accepted, without
   waiting; with no socket present, `vm-stop` does nothing and exits 0. On a
-  Wayland session, GTK display runs with `gtk,gl=off`. Every GTK
+  Wayland session, GTK display runs with `gtk,gl=off`. Every GTK and SDL
   display has `window-close=off`: closing the Maintenance Windows window never
   quits QEMU (the bar's middle-click, the overview's close, the window's own
   button), so Windows' power is never pulled with NTFS on the real partition

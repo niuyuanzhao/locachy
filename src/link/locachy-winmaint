@@ -15,7 +15,7 @@ Subcommands:
   vm [--iso FILE] [--virtio-iso FILE] [--memory MIB] [--cpus N]
      [--disk-bus nvme|virtio] [--nic e1000e|virtio] [--gpu std|virtio-vga]
      [--share-dir PATH[:TAG]] [--display SPEC | --vnc ADDR]
-     [--qmp-sock PATH] [--no-tpm] [--dry-run]   (never as root)
+     [--qmp-sock PATH] [--no-net] [--no-tpm] [--dry-run]   (never as root)
   vm-detach                        (root: unmap it, strip the ESP fallback)
   vm-stop [--qmp-sock PATH] [--wait SEC] [--quit-after] [--powerdown-only]
   boot-once [--reboot] [--esp /efi]
@@ -1665,9 +1665,10 @@ def build_qemu_argv(
     dm_dev, ovmf_code, ovmf_vars, memory_mib=4096, cpus=4, iso_path=None, seed_path=None,
     tpm_sock=None, display_spec=None, vnc_addr=None, qmp_sock=None, disk_bus="nvme",
     nic="e1000e", netdev="user", gpu="std", virtio_iso=None, share_sockets=(), sandbox=True,
+    passt_sock=None,
 ):
     """QEMU argv for the Windows VM (delegates to locachy_vm.build_vm_argv)."""
-    for val, allowed, what in ((disk_bus, VM_DISK_BUSES, "disk bus"), (netdev, ("user", "passt"), "netdev"), (gpu, VM_GPUS, "GPU")):
+    for val, allowed, what in ((disk_bus, VM_DISK_BUSES, "disk bus"), (netdev, ("none", "user", "passt"), "netdev"), (gpu, VM_GPUS, "GPU")):
         if val not in allowed:
             raise ValueError(f"unknown {what} {val!r}")
     vnc, display = vnc_addr, display_spec
@@ -1680,7 +1681,7 @@ def build_qemu_argv(
         discard_device=(disk_bus == "virtio"), aio="io_uring", ovmf_code=ovmf_code, ovmf_vars=ovmf_vars,
         uefi=True, smm=True, iso=iso_path, iso_bus="ide.0", iso_boot=True, virtio_iso=virtio_iso,
         virtio_bus="ide.1", seed=seed_path, seed_id="seed0", display=display or "none", vnc=vnc, gpu=gpu,
-        net=netdev, nic=nic, rng=True, tpm_sock=tpm_sock, share_sockets=share_sockets,
+        net=netdev, nic=nic, passt_sock=passt_sock, rng=True, tpm_sock=tpm_sock, share_sockets=share_sockets,
         qmp_sock=qmp_sock, sandbox=sandbox, enable_kvm=True,
     )
 
@@ -1723,15 +1724,18 @@ def vm_qmp_sock(args):
         args.qmp_sock or os.environ.get("LOCACHY_VM_QMP_SOCK") or QMP_SOCK, "QMP socket"))
 
 
-def vm_media(args, esp_dev, esp_offset_bytes=0):
+def vm_media(args, esp_dev, esp_offset_bytes=0, *, bootmgfw_present=None):
     """(iso, virtio_iso, shares, gpu, netdev) the VM is given; esp_dev (+ offset) is where the
     Windows ESP is read to tell whether Windows is installed yet."""
     iso, virtio_arg = args.iso, args.virtio_iso
-    if not (iso and virtio_arg) and esp_boot_files(esp_dev, offset_bytes=esp_offset_bytes)["bootmgfw_present"] is not True:
-        # Installation media from locachy-winiso when it is there and has them (explicit
-        # options win; once Windows is installed nothing is attached unasked).
-        iso = iso or winiso_path("windows")
-        virtio_arg = virtio_arg or winiso_path("virtio-win")
+    if not (iso and virtio_arg):
+        installed = (esp_boot_files(esp_dev, offset_bytes=esp_offset_bytes)["bootmgfw_present"]
+                     if bootmgfw_present is None else bootmgfw_present)
+        if installed is not True:
+            # Installation media from locachy-winiso when it is there and has them (explicit
+            # options win; once Windows is installed nothing is attached unasked).
+            iso = iso or winiso_path("windows")
+            virtio_arg = virtio_arg or winiso_path("virtio-win")
     iso = regular_file(iso, "ISO") if iso else None
     virtio_iso = regular_file(virtio_arg, "virtio-win ISO") if virtio_arg else None
     shares = [parse_share_dir(raw, idx) for idx, raw in enumerate(args.share_dir or [])]
@@ -1740,10 +1744,11 @@ def vm_media(args, esp_dev, esp_offset_bytes=0):
     gpu = args.gpu or "std"
     if gpu == "virtio-vga" and "virtio-vga" not in locachy_vm.qemu_device_names():
         raise RuntimeError("--gpu virtio-vga needs virtio-vga in this QEMU (qemu-hw-display-virtio-vga)")
-    return iso, virtio_iso, shares, gpu, locachy_vm.choose_netdev()
+    netdev = "none" if getattr(args, "no_net", False) else locachy_vm.choose_netdev()
+    return iso, virtio_iso, shares, gpu, netdev
 
 
-def vm_qemu_argv(args, dm_dev, ovmf_code, media, *, seed_path, tpm_sock, qmp_sock, share_socks=None):
+def vm_qemu_argv(args, dm_dev, ovmf_code, media, *, seed_path, tpm_sock, qmp_sock, share_socks=None, passt_sock=None):
     """QEMU's argv and the (tag, socket) of each share, as vm runs them."""
     iso, virtio_iso, shares, gpu, netdev = media
     if share_socks is None:
@@ -1751,7 +1756,8 @@ def vm_qemu_argv(args, dm_dev, ovmf_code, media, *, seed_path, tpm_sock, qmp_soc
     argv = build_qemu_argv(dm_dev, ovmf_code, str(OVMF_VARS_STATE), memory_mib=args.memory, cpus=args.cpus,
                            iso_path=iso, seed_path=seed_path, tpm_sock=tpm_sock, display_spec=args.display,
                            vnc_addr=args.vnc, qmp_sock=str(qmp_sock), disk_bus=args.disk_bus, nic=args.nic,
-                           netdev=netdev, gpu=gpu, virtio_iso=virtio_iso, share_sockets=share_socks)
+                           netdev=netdev, gpu=gpu, virtio_iso=virtio_iso, share_sockets=share_socks,
+                           passt_sock=passt_sock)
     return argv, share_socks
 
 
@@ -1930,7 +1936,7 @@ def cmd_vm_detach(args):
 
 def cmd_vm(args):
     """The VM run, as the VM's uid on the disk vm-attach mapped for it: QEMU (seccomp sandbox),
-    swtpm and virtiofsd are this process's children and never root."""
+    swtpm, virtiofsd and passt are this process's children and never root."""
     if args.dry_run:
         state = _require_state(msg="Maintenance Windows is not configured (run 'locachy-winmaint create' first)")
         disk, _gpt, triplet = _resolved_triplet(state)
@@ -1938,11 +1944,12 @@ def cmd_vm(args):
         ovmf_code, _template = require_ovmf()
         media = vm_media(args, devs[0])
         _head, _tail, layout = build_virtual_gpt_blobs(state["disk_guid"], triplet)
-        iso, virtio_iso, shares, _gpu, _netdev = media
+        iso, virtio_iso, shares, _gpu, netdev = media
         seed = str(RUN_DIR / "seed.img") if (iso or args.seed or virtio_iso) else None
         tpm_sock = None if args.no_tpm else str(RUN_DIR / "swtpm.sock")
+        passt_sock = str(RUN_DIR / "passt.sock") if netdev == "passt" else None
         argv, share_socks = vm_qemu_argv(args, str(DM_DEV), ovmf_code, media, seed_path=seed, tpm_sock=tpm_sock,
-                                         qmp_sock=vm_qmp_sock(args))
+                                         qmp_sock=vm_qmp_sock(args), passt_sock=passt_sock)
         vfs_argv = []
         if shares:
             vfs_bin = locachy_vm.find_virtiofsd(
@@ -1952,7 +1959,8 @@ def cmd_vm(args):
         locachy_sys.print_json({"dm_table": dm_linear_table("/dev/loopX", *devs, "/dev/loopY", layout).splitlines(),
                                 "qemu_argv": argv, "virtiofsd": vfs_argv,
                                 "swtpm": locachy_vm.swtpm_argv(str(SWTPM_STATE_DIR), tpm_sock, binary="swtpm")
-                                if tpm_sock else None}, sort_keys=False)
+                                if tpm_sock else None,
+                                "passt": locachy_vm.passt_argv(passt_sock) if passt_sock else None}, sort_keys=False)
         return 0
     if is_root():
         raise WinMaintError("vm never runs QEMU as root: start Maintenance Windows from Home (locachy-app runs "
@@ -1974,6 +1982,10 @@ def cmd_vm(args):
     dm_dev = record["dm_dev"]
     if not os.access(dm_dev, os.R_OK | os.W_OK):
         raise WinMaintError(f"{dm_dev} is not readable and writable by uid {os.geteuid()}")
+    if not shutil.which("qemu-system-x86_64"):
+        raise WinMaintError("qemu-system-x86_64 is not installed; install the winmaint module in Settings")
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise WinMaintError("/dev/kvm is not accessible; enable hardware virtualization (KVM) in firmware")
     with contextlib.ExitStack() as stack:
         fds = []
         for path in (VM_DIR, RUN_DIR):
@@ -1984,8 +1996,13 @@ def cmd_vm(args):
             fds.append(fd)
         rfd = fds[1]
         ovmf_code, ovmf_vars_tpl = require_ovmf()
-        media = vm_media(args, dm_dev, int(record["esp_offset_sectors"]) * SECTOR_SIZE)
-        iso, virtio_iso, shares, _gpu, _netdev = media
+        esp_off = int(record["esp_offset_sectors"]) * SECTOR_SIZE
+        bootmgfw_present = esp_boot_files(dm_dev, offset_bytes=esp_off)["bootmgfw_present"]
+        media = vm_media(args, dm_dev, esp_off, bootmgfw_present=bootmgfw_present)
+        iso, virtio_iso, shares, _gpu, netdev = media
+        if bootmgfw_present is not True and iso is None:
+            raise WinMaintError("Windows is not installed yet and no Windows ISO is configured; download Windows 11 ISO "
+                                "in Settings > Windows Installation Media or choose an ISO in Maintenance VM settings")
         for what, path in (("ISO", iso), ("virtio-win ISO", virtio_iso), ("OVMF firmware", ovmf_code),
                            ("OVMF variables template", ovmf_vars_tpl)):
             if path and not os.access(path, os.R_OK):
@@ -1994,7 +2011,7 @@ def cmd_vm(args):
         qmp_sock = vm_qmp_sock(args)
         qmp_sock.parent.mkdir(parents=True, exist_ok=True)
         qmp_sock.unlink(missing_ok=True)
-        seed_path, tpm_sock = RUN_DIR / "seed.img", RUN_DIR / "swtpm.sock"
+        seed_path, tpm_sock, passt_sock_path = RUN_DIR / "seed.img", RUN_DIR / "swtpm.sock", RUN_DIR / "passt.sock"
         want_seed = bool(iso or args.seed or virtio_iso)
         use_seed = str(seed_path) if want_seed else None
         use_tpm = None
@@ -2002,19 +2019,21 @@ def cmd_vm(args):
             if not shutil.which("swtpm"):
                 raise RuntimeError("swtpm is not installed (install swtpm or pass --no-tpm)")
             use_tpm = str(tpm_sock)
+        use_passt = str(passt_sock_path) if netdev == "passt" else None
         vfs_bin = (locachy_vm.find_virtiofsd(
             missing_msg="--share-dir needs virtiofsd (install it, for example at /usr/lib/virtiofsd)") if shares else None)
         endpoints = locachy_vm.virtiofs_endpoints(shares, RUN_DIR, "virtiofs") if shares else []
         argv, _ = vm_qemu_argv(args, dm_dev, ovmf_code, media, seed_path=use_seed, tpm_sock=use_tpm,
-                               qmp_sock=qmp_sock, share_socks=endpoints)
+                               qmp_sock=qmp_sock, share_socks=endpoints, passt_sock=use_passt)
         if want_seed:
             build_seed_image(seed_path, virtio_iso=virtio_iso, virtio_os=args.virtio_os)
         return locachy_vm.run_vm_session(
             argv, shares=shares, share_sockets=[sock for _, sock in endpoints], run_fd=rfd,
             virtiofs_binary=vfs_bin, sandbox="namespace",
             tpm=(SWTPM_STATE_DIR, tpm_sock) if use_tpm else None, tpm_binary="swtpm",
-            tpm_require_socket_mode=False, signals=(signal.SIGTERM,), abort_on_signal=True,
-            cleanup_paths=(qmp_sock, seed_path), qemu_grace=60.0, helper_grace=5.0,
+            tpm_require_socket_mode=False, passt=passt_sock_path if use_passt else None,
+            signals=(signal.SIGTERM,), abort_on_signal=True,
+            cleanup_paths=(qmp_sock, seed_path, passt_sock_path), qemu_grace=60.0, helper_grace=5.0,
         )
 
 
@@ -2039,9 +2058,14 @@ def cmd_status(args):
     pending_reboot = mode == "windows" and bool(set_boot) and set_boot == locachy_sys.read_text_or(BOOT_ID_PATH)
     last_shrink = parse_kv_file(SHRINK_STATUS_VAR) if SHRINK_STATUS_VAR.is_file() else {}
     last_shrink_error = last_shrink.get("reason", "") if last_shrink and last_shrink.get("status") != "ok" else ""
+    tools_ready = bool(
+        all(shutil.which(t) for t in ("qemu-system-x86_64", "swtpm", "mkfs.fat", "mdir", "mdel"))
+        and locachy_vm.find_ovmf_pair(secure_boot=True)[0] is not None
+    )
     info = {
         "configured": state is not None, "shrink_plan_armed": plan_armed, "lock_held": locked,
         "vm_attached": attached, "vm_in_use": in_use,
+        "tools_ready": tools_ready, "windows_installed": None,
         "last_shrink": last_shrink, "last_shrink_error": last_shrink_error,
         "unfinalized_disk": None,
         "state": state, "resolved_disk": None, "on_root_disk": bool(state and state.get("on_root_disk")),
@@ -2064,6 +2088,12 @@ def cmd_status(args):
             info["esp_dev"], info["msr_dev"], info["c_dev"] = triplet_devices(disk, triplet)
         except Exception as e:
             info.update(gpt_verified=False, lsblk_matched=False, gpt_error=str(e))
+        esp_dev = info.get("esp_dev")
+        if not attached and esp_dev and os.access(esp_dev, os.R_OK) and shutil.which("mdir"):
+            try:
+                info["windows_installed"] = esp_boot_files(esp_dev, strip_fallback=False)["bootmgfw_present"]
+            except Exception:
+                info["windows_installed"] = None
     if args.json:
         locachy_sys.print_json(info)
     elif state:
@@ -2502,6 +2532,7 @@ def main(argv=None):
                 help="share host directory into Windows via virtiofs (repeatable)")),
             ("--display",), ("--vnc",),
             ("--qmp-sock", dict(help=f"QMP unix control socket (also LOCACHY_VM_QMP_SOCK; default {QMP_SOCK})")),
+            ("--no-net", dict(action="store_true", help="disable VM networking (-nic none)")),
             ("--no-tpm", dict(action="store_true")), ("--dry-run", dict(action="store_true")),
         )),
         "vm-stop": dict(func=cmd_vm_stop, help="ask a running Maintenance Windows VM to shut down via QMP", args=(

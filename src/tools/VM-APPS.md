@@ -41,7 +41,7 @@ All `vm_*` keys come from a closed set (`VM_KEYS` in `link/locachy-app`). Any un
 
 ### Network policy
 
-`network="1"` enters `/run/netns/locachy-net` via `nsenter --net` so the VM inherits LOCachy's network stack (including Tor, Clash, and Tailscale rules). If `/run/netns/locachy-net` does not exist, `locachy-app` fails closed into a private loopback-only network namespace rather than exposing the host network. On a `custom` VM, `network="1"` always passes `-nic user,model=<nic>`; unset or `"0"` passes `-nic none` inside the loopback-only namespace.
+`network="1"` enters `/run/netns/locachy-net` via `nsenter --net` so the VM inherits LOCachy's network stack (including Tor, Clash, and Tailscale rules). If `/run/netns/locachy-net` does not exist, `locachy-app` fails closed into a private loopback-only network namespace rather than exposing the host network. On a `custom` VM, `network="1"` always passes `-nic user,model=<nic>`; unset or `"0"` passes `-nic none` inside the loopback-only namespace. On `winmaint`, unset or `"0"` also passes `--no-net` to `locachy-winmaint vm` (producing `-nic none`).
 
 ### Declarative `custom` VMs vs `command=`
 
@@ -71,8 +71,8 @@ Keep model weights, datasets, checkpoints, logs, and results on a mounted `compu
 
 ## Privilege model
 
-- `compute` and `custom` VMs never run as root when `locachy-app` is invoked as real host root. QEMU and its helpers (`qemu-img`, `swtpm`, `virtiofsd`) are launched through `setpriv` as uid 1000 with the `kvm` supplementary group (when present) and `no_new_privs`. Only the shared Wayland socket (`locachy-0`) and restricted sound directories are bind-mounted into a private tmpfs runtime directory owned by uid 1000, so QEMU never accesses root's `0700` `/run/user/0`.
-- Only `vm_kind="winmaint"` retains root, because `locachy-winmaint vm` needs `dmsetup` and `losetup` to assemble its virtual `dm-linear` disk.
+- All VM kinds (`winmaint`, `compute`, and `custom`) never run QEMU as root when `locachy-app` is invoked as real host root. QEMU and its helpers (`qemu-img`, `swtpm`, `virtiofsd`, `passt`) are launched through `setpriv` as uid 1000 with the `kvm` supplementary group (when present) and `no_new_privs`. Only the shared Wayland socket (`locachy-0`) and restricted sound directories are bind-mounted into a private tmpfs runtime directory owned by uid 1000, so QEMU never accesses root's `0700` `/run/user/0`.
+- For `winmaint`, only the narrow `vm_attach` (`locachy-winmaint vm-attach --owner UID:GID`) and `vm_detach` (`locachy-winmaint vm-detach`) hooks run as root before launch and after exit to map and unmap the `dm-linear` virtual disk; `locachy-winmaint vm` itself drops to uid 1000 like every other VM app (see [WINMAINT.md](WINMAINT.md)).
 - In unprivileged test namespaces (where the caller is not real host root), `locachy-app` does not switch uid.
 
 ## State directory and removal
@@ -92,7 +92,7 @@ Helper daemons (`swtpm` and `virtiofsd`) are spawned **after** the launcher ente
 - **Freeze (`vm_freeze="qmp"`, default)**: syncs the clipboard if available, sends QMP `{"execute":"stop"}` to halt vCPUs at a clean boundary (so guest clocks and virtio queues stay consistent), writes `/run/locachy/apps/NAME/vm-paused`, and then freezes the cgroup through the compositor-gated clipboard handover (`clipboard freeze`). There is no unguarded `cgroup.freeze` fallback: if the clipboard handover is unavailable or refused, `locachy-app` sends QMP `cont`, clears `vm-paused`, and fails the freeze.
 - **Freeze (`vm_freeze="none"`)**: returns 0 without pausing vCPUs or freezing the cgroup (useful during OS installs or Windows Update).
 - **Resume**: cancels any memory reclaim, thaws `cgroup.freeze=0` and waits for `frozen 0`, then sends QMP `{"execute":"cont"}` if `vm-paused` was set.
-- **Stop**: thaws the cgroup, sends QMP `cont` if paused so the guest can handle ACPI, sends QMP `{"execute":"system_powerdown"}` and waits up to ~8 seconds, then sends `SIGTERM` to the PID-1 reaper and waits up to ~3 seconds (letting `locachy-winmaint`'s `finally:` clean up `dm-linear`/`losetup`/`swtpm`), and falls back to `cgroup.kill` only if processes still remain.
+- **Stop**: thaws the cgroup, sends QMP `cont` if paused so the guest can handle ACPI, sends QMP `{"execute":"system_powerdown"}` and waits up to 45 seconds, then sends `SIGTERM` to the PID-1 reaper and waits up to 15 seconds (letting QEMU and helper daemons exit cleanly and `vm_detach` unmap the disk), and falls back to `cgroup.kill` (followed by `vm_detach`) only if processes still remain.
 - **Single-instance semantics**: `start`, `open`, `again`, and `new` on an already-running VM never launch a second QEMU process on the same disk; if frozen, they resume it.
 - **Helper failure**: the EXIT handler is installed before the first helper starts. If a helper fails to start or times out, the helpers already started are stopped, the VM does not start, and no ready marker is made, so Home never shows a window for it.
 

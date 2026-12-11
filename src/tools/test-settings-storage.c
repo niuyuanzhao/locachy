@@ -642,6 +642,8 @@ int main(void)
     winmaint_load_targets();
     assert(nwinmaint_cands == 0);
     winmaint_disk_cfg[0] = '\0';
+    assert(setting_category(SR_WINMAINT_PKG) == CAT_COMPUTE && setting_category(SR_WIN_DISK) == CAT_COMPUTE);
+    fixture_unique_rows();
     puts("PASS Maintenance Windows target disk: candidates from locachy-winmaint status, the row cycles them, "
          "create passes --disk for the chosen one only, the disk is fixed once created");
     puts("PASS test-settings-storage: all checks passed.");

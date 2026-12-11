@@ -233,10 +233,16 @@ int control_send(int fd, const char *msg, size_t size, const int *fds, int n)
     return 0;
 }
 /* Containers: none here (message's app requests are not sent). */
+static int app_action_result = -1;
+static char app_action_last[128];
 int apps_open_mode(const char *name, const char *target, int own_tor, char *why, size_t size)
 { (void)name; (void)target; (void)own_tor; if (size) why[0] = 0; return -1; }
 int apps_action(const char *action, const char *name, char *why, size_t size)
-{ (void)action; (void)name; snprintf(why, size, "none"); return -1; }
+{
+    snprintf(app_action_last, sizeof app_action_last, "%s %s", action, name);
+    snprintf(why, size, "%s", app_action_result == 0 ? "accepted" : "none");
+    return app_action_result;
+}
 int apps_window_open(const char *program, const char *target, char *why, size_t size)
 { (void)program; (void)target; snprintf(why, size, "none"); return -1; }
 static int app_display, app_watch_changes, app_watch_opens, app_watch_fail;
@@ -1394,6 +1400,76 @@ static void exclusive_seat_test(void)
     puts("PASS non-labwc locachy-seat takes exclusive display_front, gets MASTER only, blocks Super+Esc, freezes on lock, force-kills on stuck DRM, and exits home via Ctrl+Alt+Del -> H");
 }
 
+static void app_dispatch_roles_test(void)
+{
+    reset(1, 0, 0);
+    app_action_result = 0;
+
+    struct frame *st = task(0, "settings");
+    struct frame *seat = desktop_fixture(1);
+    struct frame *srch = task(2, "search");
+    char *sargv[] = { "settings", NULL };
+    assert(do_open(0, sargv) == 0);
+    assert(places[0].task == &tasks[0] && display_front == NULL);
+
+    /* settings: app open raises the shared desktop and replies ok. */
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(st, (const char *const[]){ "app", "open", "winmaint", NULL });
+    assert(strcmp(app_action_last, "open winmaint") == 0);
+    assert(strstr(log_, "settings:app-result ok winmaint accepted") != NULL);
+    assert(display_front == &tasks[1] && stay_on_display == 1 && seat->screens == 1);
+
+    /* settings: app stop is accepted without raising the desktop. */
+    go_home(0);
+    assert(do_open(0, sargv) == 0);
+    assert(display_front == NULL);
+    stay_on_display = 0;
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(st, (const char *const[]){ "app", "stop", "winmaint", NULL });
+    assert(strcmp(app_action_last, "stop winmaint") == 0);
+    assert(strstr(log_, "settings:app-result ok winmaint accepted") != NULL);
+    assert(display_front == NULL && stay_on_display == 0);
+
+    /* settings: app start is accepted without raising the desktop. */
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(st, (const char *const[]){ "app", "start", "winmaint", NULL });
+    assert(strcmp(app_action_last, "start winmaint") == 0);
+    assert(strstr(log_, "settings:app-result ok winmaint accepted") != NULL);
+    assert(display_front == NULL);
+
+    /* settings: disallowed verb returns an explicit error reply (never silently dropped). */
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(st, (const char *const[]){ "app", "freeze", "winmaint", NULL });
+    assert(app_action_last[0] == '\0');
+    assert(strstr(log_, "settings:app-result error winmaint action not permitted") != NULL);
+
+    /* SHARED seat: app stop is accepted; disallowed verb returns an explicit error reply. */
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(seat, (const char *const[]){ "app", "stop", "winmaint", NULL });
+    assert(strcmp(app_action_last, "stop winmaint") == 0);
+    assert(strstr(log_, "locachy-seat:app-result ok winmaint accepted") != NULL);
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(seat, (const char *const[]){ "app", "freeze", "winmaint", NULL });
+    assert(app_action_last[0] == '\0');
+    assert(strstr(log_, "locachy-seat:app-result error winmaint action not permitted") != NULL);
+
+    /* search: disallowed verb returns an explicit error reply (never silently dropped). */
+    log_[0] = '\0';
+    app_action_last[0] = '\0';
+    tell(srch, (const char *const[]){ "app", "stop", "winmaint", NULL });
+    assert(app_action_last[0] == '\0');
+    assert(strstr(log_, "search:app-result error winmaint action not permitted") != NULL);
+
+    app_action_result = -1;
+    puts("PASS settings and shared seat app roles: open raises desktop, stop/start allowed, disallowed verbs reply error");
+}
+
 int main(int argc, char **argv)
 {
     if (strcmp(argv[0], "/proc/self/exe") == 0) {
@@ -1416,6 +1492,7 @@ int main(int argc, char **argv)
     extdisplay_caps_owner_test();
     nonblocking_release_test();
     exclusive_seat_test();
+    app_dispatch_roles_test();
     puts("ALL PASSED");
     return 0;
 }

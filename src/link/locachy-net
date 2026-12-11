@@ -1,9 +1,12 @@
 #!/bin/bash
-# locachy-net [CMD...]: run CMD inside the isolated network namespace (locachy-net).
+# locachy-net [--keep-sys] [CMD...]: run CMD inside the isolated network namespace (locachy-net).
 # The host root namespace has no wireless interfaces, no default route, and no
 # public DNS. Any process that needs internet access (pacman, git, browsers)
 # runs under locachy-net. Already there, CMD runs as it is; without
 # locachy-net, nothing runs (never on the host's network).
+# With --keep-sys, enters the network namespace via nsenter + slave mount
+# namespace and bind-mounts /etc/netns/<ns>/resolv.conf without remounting
+# /sys (preserving /sys/fs/cgroup and /sys/kernel/*).
 # If no command is given, launches an interactive shell.
 set -euo pipefail
 
@@ -19,6 +22,12 @@ else
     exit 1
 fi
 
+keep_sys=0
+if [ "${1:-}" = "--keep-sys" ]; then
+    keep_sys=1
+    shift
+fi
+
 NS=$LOCACHY_NETNS_DEFAULT
 if [ ! -e "/run/netns/$NS" ]; then
     echo "locachy-net: network namespace '$NS' is not active (is service_network running?)" >&2
@@ -28,5 +37,19 @@ fi
 [ $# -gt 0 ] || set -- "${SHELL:-/bin/bash}"
 if locachy_in_netns "$NS"; then
     exec "$@"
+fi
+if [ "$keep_sys" = 1 ]; then
+    exec nsenter --net="/run/netns/$NS" -- unshare --mount --propagation slave -- \
+        bash -eu -c '
+            resolv="/etc/netns/$1/resolv.conf"
+            shift
+            if [ -f "$resolv" ] && [ ! -L "$resolv" ]; then
+                mount --bind -o ro "$resolv" /etc/resolv.conf || {
+                    echo "locachy-net: cannot bind $resolv over /etc/resolv.conf" >&2
+                    exit 1
+                }
+            fi
+            exec "$@"
+        ' locachy-net "$NS" "$@"
 fi
 exec ip netns exec "$NS" "$@"

@@ -1850,11 +1850,11 @@ def plan(check_source=True, apps_commit=None):
                 host_aur_blocking.append(n)
             elif n in aur and vercmp(aur[n], v) > 0:
                 rows.append(("host", "aur", n, v, aur[n]))
-        if candidates or host_aur_blocking:
+        if candidates or git_candidates or host_aur_blocking:
             transaction = helper_module("locachy_transaction")
             prepared_recipes = dict(candidates)
             prepared_locks = dict(candidate_locks)
-            if candidates:
+            if candidates or git_candidates:
                 for name in sorted(local_rebuildable & host.keys()):
                     if name not in recipes:
                         raise RuntimeError(f"{name}: local recipe is missing; update cannot be prepared")
@@ -2144,8 +2144,10 @@ def apply_target(t, rows):
     if t == "host":
         installed, baselines = local_packages(LOCAL_DB), baseline_recipes()
         tracked = tracked_recipes(baselines)
+        git_tracked = {n for n, p in baselines.items()
+                       if n not in tracked and os.path.isfile(os.path.join(p, "upstream.json"))}
         blocking_aur = _blocking_host_aur(mine, getattr(rows, "prepared", None))
-        if (set(tracked) & set(installed)) or blocking_aur:
+        if ((set(tracked) | git_tracked) & set(installed)) or blocking_aur:
             try:
                 if getattr(rows, "prepared", None) is None:
                     raise RuntimeError("update plan has no prepared reference; Check again")

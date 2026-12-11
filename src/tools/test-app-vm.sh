@@ -1199,6 +1199,57 @@ EOF
 setup_cg winisodir
 expect_refused winisodir "vm_iso must be a regular file"
 
+# winmaint with network="0" forwards --no-net to locachy-winmaint vm.
+cat >"$run_root/conf/winnon.conf" <<EOF
+vm="1"
+vm_kind="winmaint"
+network="0"
+EOF
+setup_cg winnon
+export TEST_VM_LOG="$run_root/winnon.ev"
+export TEST_VM_ENV="$run_root/winnon.env.json"
+: >"$TEST_VM_LOG"
+app start winnon >"$run_root/winnon.out" 2>&1 &
+start_pid=$!
+for _ in $(seq 1 150); do
+    [ -f "$run_root/runtime/winnon.ready" ] && grep -q '^QMP_READY$' "$TEST_VM_LOG" 2>/dev/null && break
+    sleep 0.05
+done
+python3 -I - "$TEST_VM_ENV" <<'PY'
+import json, sys
+argv = json.loads(open(sys.argv[1]).read())["argv"]
+assert argv[1:3] == ["winmaint", "vm"], argv
+assert "--no-net" in argv, argv
+print("PASS: winmaint with network=\"0\" forwards --no-net to locachy-winmaint vm")
+PY
+app stop winnon
+wait "$start_pid" 2>/dev/null || true
+
+# A VM that exits non-zero after ready preserves its real error line after vm_run_detach.
+cat >"$run_root/tools/fail-after-ready" <<'SH'
+#!/bin/sh
+echo "locachy-winmaint: simulated fatal VM error" >&2
+exit 1
+SH
+chmod 755 "$run_root/tools/fail-after-ready"
+cat >"$run_root/conf/failvm.conf" <<EOF
+vm="1"
+vm_kind="custom"
+command="$run_root/tools/fail-after-ready"
+vm_attach="/usr/local/lib/locachy/winmaint-hook vm-attach"
+vm_detach="/usr/local/lib/locachy/winmaint-hook vm-detach"
+network="0"
+EOF
+setup_cg failvm
+: >"$run_root/runtime/failvm.log"
+if app start failvm >>"$run_root/runtime/failvm.log" 2>&1; then
+    fail "failvm should exit non-zero"
+elif grep -qx 'locachy-app: failvm: locachy-winmaint: simulated fatal VM error' "$run_root/runtime/failvm.log"; then
+    pass "VM non-zero exit re-emits its last error line prefixed with locachy-app: after vm_run_detach"
+else
+    fail "VM non-zero exit did not preserve error line: $(cat "$run_root/runtime/failvm.log")"
+fi
+
 # vm_name is checked even when start is given a command (vm_command skipped).
 cat >"$run_root/conf/badvmname.conf" <<'EOF'
 vm="1"
@@ -1214,8 +1265,12 @@ else
     fail "start NAME COMMAND refused with an unexpected error: $err"
 fi
 
-# The compute run directory's parent: uid 1000 passes through it, cannot list it.
-# Static: that path runs only as real root.
+# Static checks on the VM PID namespace /proc mount and compute run directory mode.
+if grep -q 'mount -t proc proc /proc' "$src/link/locachy-app"; then
+    pass "VM PID namespace mounts fresh /proc after recording host reaper PID (static check)"
+else
+    fail "VM PID namespace does not mount /proc"
+fi
 if grep -q 'install -d -m 0711 /run/locachy/compute$' "$src/link/locachy-app"; then
     pass "/run/locachy/compute is made 0711 (static check)"
 else

@@ -809,19 +809,20 @@ malformed:
     snprintf(reply, size, "error malformed window request");
 }
 
-static void open_request(const char *name, int own_tor, char *reply, size_t size)
+static void app_request(const char *action, const char *name, char *reply, size_t size)
 {
     char msg[32 + 64];
     if (seat_requests < 0) {
         snprintf(reply, size, "error no seat to pass window requests to");
         return;
     }
-    if (!base_valid_app_name(name, 0)) {
+    if ((strcmp(action, "open") != 0 && strcmp(action, "open-own-tor") != 0 && strcmp(action, "stop") != 0) ||
+        !base_valid_app_name(name, 0)) {
         snprintf(reply, size, "error malformed container request");
         return;
     }
-    int n = snprintf(msg, sizeof msg, "app%c%s%c%s", '\0', own_tor ? "open-own-tor" : "open", '\0', name);
-    seat_pass(msg, n, "ok open requested", reply, size);
+    int n = snprintf(msg, sizeof msg, "app%c%s%c%s", '\0', action, '\0', name);
+    seat_pass(msg, n, strcmp(action, "stop") == 0 ? "ok stop requested" : "ok open requested", reply, size);
 }
 
 static void serve(int listener)
@@ -848,9 +849,11 @@ static void serve(int listener)
     } else if (strncmp(request, "window ", 7) == 0) {
         window_request(request + 7, reply, sizeof reply);
     } else if (strncmp(request, "open ", 5) == 0) {
-        open_request(request + 5, 0, reply, sizeof reply);
+        app_request("open", request + 5, reply, sizeof reply);
     } else if (strncmp(request, "open-own-tor ", 13) == 0) {
-        open_request(request + 13, 1, reply, sizeof reply);
+        app_request("open-own-tor", request + 13, reply, sizeof reply);
+    } else if (strncmp(request, "stop ", 5) == 0) {
+        app_request("stop", request + 5, reply, sizeof reply);
     } else if (strcmp(request, "focused") == 0) {
         wl_display_roundtrip(display);
         focused(reply, sizeof reply);

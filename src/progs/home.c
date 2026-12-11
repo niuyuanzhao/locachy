@@ -31,6 +31,9 @@
 #ifndef HOME_CONT_CONF
 #define HOME_CONT_CONF CONTAINERS_CONF
 #endif
+#ifndef HOME_GAMING_LOG
+#define HOME_GAMING_LOG "/run/locachy/gaming.log"
+#endif
 
 void base_apps(char *buf, size_t size);
 int base_app_action(const char *action, const char *name, char *why, size_t size);
@@ -191,6 +194,17 @@ static void refresh_job_tail(int id)
                        ui_log_feed(&cached_job_tail, tail, strlen(tail)) >= 0;
 }
 
+static int app_log_path(const char *name, char *path, size_t size)
+{
+    snprintf(path, size, "%s/%s.log", HOME_APP_RUN, name);
+    if (access(path, R_OK) == 0) return 0;
+    if (strcmp(name, "gaming") == 0 && access(HOME_GAMING_LOG, R_OK) == 0) {
+        snprintf(path, size, "%s", HOME_GAMING_LOG);
+        return 0;
+    }
+    return -1;
+}
+
 static void refresh_log(void)
 {
     if (!app_log.lines && ui_log_init(&app_log, &(struct ui_log_spec){
@@ -222,7 +236,7 @@ static void refresh_log(void)
         }
     } else if (log_name[0] && base_valid_app_name(log_name, 1)) {
         char path[384];
-        snprintf(path, sizeof path, "%s/%s.log", HOME_APP_RUN, log_name);
+        app_log_path(log_name, path, sizeof path);
         int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd >= 0) {
             if (ui_log_tail_fd(&app_log, fd) < 0 && errno != EAGAIN) ui_log_reset(&app_log);
@@ -443,7 +457,13 @@ static void open_logs(void)
     if (already_open) return;
     log_from = 0;
     const struct app *err = error_app();
-    const char *want = selected < napps ? apps[selected].name : err ? err->name : NULL;
+    const char *host_name = selected >= napps && selected < napps + nentries &&
+                            !entries[selected - napps].builtin &&
+                            strcmp(entries[selected - napps].name, "gaming") == 0
+                            ? "gaming" : NULL;
+    const char *want = selected < napps ? apps[selected].name :
+                       host_name ? host_name :
+                       err ? err->name : NULL;
     if (want && base_valid_app_name(want, 1)) { snprintf(log_name, sizeof log_name, "%s", want); log_system = 0; }
     else { log_name[0] = '\0'; log_system = 1; }
     log_dirty = 1;
@@ -573,7 +593,7 @@ static void draw_body_cb(struct ui_rect area, int focused, void *arg)
         char where[96] = "", target[384];
         if (last_ln > pane.top) snprintf(where, sizeof where, _("lines %d-%d of %d"), pane.top + 1, last_ln, pane.nlines);
         if (log_system) snprintf(target, sizeof target, "%s", _("system log"));
-        else snprintf(target, sizeof target, "%s/%s.log", HOME_APP_RUN, log_name);
+        else app_log_path(log_name, target, sizeof target);
         snprintf(line, sizeof line, _("Log: %s  %s%sTab: %s  PgUp/PgDn: scroll  Ctrl+A, Ctrl+C: copy all  Esc: back"),
                  target, where, where[0] ? "  " : "", log_system && log_name[0] ? _("container log") : _("system log"));
         screen_text(1, area.row, line, ACCENT_TEXT, BG);
@@ -928,10 +948,56 @@ static void confirm_key(int key)
 
 static int menu_key(int id, void *arg) { (void)arg; return id; }
 
+static int log_last_line(const char *path, char *out, size_t size)
+{
+    if (!size) return 0;
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    char raw[4096];
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (end > (off_t)(sizeof raw - 1)) lseek(fd, end - (off_t)(sizeof raw - 1), SEEK_SET);
+    else lseek(fd, 0, SEEK_SET);
+    ssize_t got = read(fd, raw, sizeof raw - 1);
+    close(fd);
+    if (got <= 0) return 0;
+    raw[got] = '\0';
+    char *p = raw + got;
+    while (p > raw) {
+        while (p > raw && (p[-1] == '\n' || p[-1] == '\r')) p--;
+        char *line = p;
+        while (line > raw && line[-1] != '\n' && line[-1] != '\r') line--;
+        size_t w = 0;
+        for (const unsigned char *s = (const unsigned char *)line; s < (const unsigned char *)p && w + 1 < size;) {
+            if (*s == 0x1b) {
+                s++;
+                if (s < (const unsigned char *)p && *s == '[') {
+                    s++;
+                    while (s < (const unsigned char *)p && !(*s >= 0x40 && *s <= 0x7e)) s++;
+                    if (s < (const unsigned char *)p) s++;
+                }
+                continue;
+            }
+            if (*s >= 0x20 && *s != 0x7f) out[w++] = (char)*s;
+            else if (*s == '\t') out[w++] = ' ';
+            s++;
+        }
+        while (w > 0 && out[w - 1] == ' ') w--;
+        out[w] = '\0';
+        size_t lead = 0;
+        while (out[lead] == ' ') lead++;
+        if (lead) memmove(out, out + lead, w - lead + 1);
+        if (out[0]) return 1;
+        p = line;
+    }
+    return 0;
+}
+
 static void open_entry(int host)
 {
     const struct entry *e = &entries[host];
     if (e->builtin == BUILTIN_FILES) { files_view(); run_requested(); refresh(); return; }
+    action_error[0] = '\0';
     snprintf(last, sizeof last, _("opening %s..."), e->builtin == BUILTIN_DESKTOP ? _(desktop_label) : e->name);
     draw(0);
     int desktop = e->builtin == BUILTIN_DESKTOP;
@@ -942,6 +1008,20 @@ static void open_entry(int host)
     else base_open_on(several ? on.name : NULL, e->argv, last, sizeof last);
     say("home: %s", last);
     if (several && !strncmp(last, "shown ", 6)) snprintf(last, sizeof last, _("%s is open on %s."), e->name, on.name);
+    if (!desktop && strncmp(last, "ended ", 6) == 0 && strcmp(e->name, "gaming") == 0) {
+        const char *sp = strrchr(last + 6, ' ');
+        char *ep = NULL;
+        long st = sp ? strtol(sp + 1, &ep, 10) : 0;
+        if (sp && ep && *ep == '\0' && st != 0) {
+            char detail[256];
+            if (log_last_line(HOME_GAMING_LOG, detail, sizeof detail))
+                snprintf(action_error, sizeof action_error, _("%s exited (%ld): %s (press L for logs)"),
+                         e->name, st, detail);
+            else
+                snprintf(action_error, sizeof action_error, _("%s exited (%ld); press L for logs."),
+                         e->name, st);
+        }
+    }
 }
 
 static int pointer_key(void)
