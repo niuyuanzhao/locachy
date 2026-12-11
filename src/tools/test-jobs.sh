@@ -121,6 +121,7 @@ check "a kernel that is not linux* is refused" refuse kernel-select bash
 check "headers take on or off only" refuse kernel-headers maybe
 check "a repository section that is not settings'"'"' is refused" refuse repos-set core=maybe
 check "the periodic ranking takes no arguments of its own" refuse repos-rank-due --all
+check "the package keyring rebuild takes no arguments" refuse repos-keyring --force
 check "a kind without arguments takes none" refuse pkg-sync extra
 check "the boot image takes no arguments" refuse boot --now
 check "a container name with a slash is refused" refuse app-build ../x
@@ -173,6 +174,7 @@ check "a kernel is taken" accept kernel-select linux-cachyos-bore
 check "headers are taken" accept kernel-headers on
 check "a repository section is taken" accept repos-set extra=off
 check "the periodic ranking is taken" accept repos-rank-due
+check "the package keyring rebuild is taken" accept repos-keyring
 check "a container removal with its data is taken" accept app-remove alpha.1 --data
 check "a firmware archive with a space in its path is taken" accept fw-local-install "$t/files/my fw.cab"
 check "a release by its address is taken" accept fw-install-release a45df35ac0e9 https://example.org/x.cab
@@ -207,6 +209,7 @@ check "a swap removes, then installs" sh -c "grep -A2 \"locachy-pkg remove pytho
 check "a kernel: locachy-pkg kernel select" grep -q "locachy-pkg kernel select linux-cachyos-bore \[3\]" "$t/calls"
 check "a section: locachy-repos apply --set" grep -q "locachy-repos apply --set extra=off \[3\]" "$t/calls"
 check "the periodic ranking runs locachy-repos rank --due" grep -q "locachy-repos rank --due \[2\]" "$t/calls"
+check "the package keyring rebuild runs locachy-repos keyring" grep -q "locachy-repos keyring \[1\]" "$t/calls"
 check "a BIOS setting: locachy-firmware bios-set, two words" grep -q "locachy-firmware bios-set Boot.Order -1 \[3\]" "$t/calls"
 check "NVIDIA driver set invokes locachy-nvidia set open" grep -q "locachy-nvidia set open \[2\]" "$t/calls"
 check "NVIDIA driver set invokes locachy-nvidia set 580xx" grep -q "locachy-nvidia set 580xx \[2\]" "$t/calls"

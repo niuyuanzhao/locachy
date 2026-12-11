@@ -149,6 +149,7 @@ static const struct kind kinds[] = {
     { "repos-rank", "locachy-repos", { "rank" }, C_NONE, KF_PKG_DOMAIN },
     { "repos-rank-due", "locachy-repos", { "rank", "--due" }, C_NONE, KF_PKG_DOMAIN }, /* the periodic one (rank-timer) */
     { "repos-set", "locachy-repos", { "apply", "--set" }, C_SECTION, KF_PKG_DOMAIN },
+    { "repos-keyring", "locachy-repos", { "keyring" }, C_NONE, KF_PKG_DOMAIN | KF_HOST_PKG },
     { "boot", "locachy-boot", { NULL }, C_BOOT, KF_PKG_DOMAIN },
     { "locachy-rebuild", "locachy-pkg", { "rebuild" }, C_REBUILD, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },
     { "locachy-source", "locachy-pkg", { "source-update" }, C_NONE, KF_PKG_DOMAIN | KF_KEY_STOP | KF_HOST_PKG },

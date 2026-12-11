@@ -15872,6 +15872,10 @@ msgid "Mirrors ranked."
 msgstr "镜像已排序。"
 
 #: progs/settings.c
+msgid "Package keyring rebuilt and verified."
+msgstr "软件包密钥环已重建并校验通过。"
+
+#: progs/settings.c
 msgid "Repositories changed: the next update moves the packages."
 msgstr "仓库已更改：下一次更新会把软件包换过去。"
 
@@ -15884,6 +15888,11 @@ msgstr "未能更改仓库；见 %s。"
 #, c-format
 msgid "Some mirror lists were not ranked; see %s."
 msgstr "部分镜像列表未能排序；见 %s。"
+
+#: progs/settings.c
+#, c-format
+msgid "Package keyring rebuild failed; see %s."
+msgstr "软件包密钥环重建失败；见 %s。"
 
 #: progs/settings.c
 msgid "Kernel options (added to the command line; empty: none): "
@@ -16940,6 +16949,10 @@ msgid "Rank mirrors automatically"
 msgstr "自动重新排序镜像"
 
 #: progs/settings.c
+msgid "Package keyring"
+msgstr "软件包密钥环"
+
+#: progs/settings.c
 msgid "Delete or Enter: forget this choice so the next AUR build asks again."
 msgstr "Delete 或 Enter：清除该记录，下次 AUR 构建时重新询问。"
 
@@ -17592,6 +17605,24 @@ msgstr "检查中：%s"
 #, c-format
 msgid "ranking: %s"
 msgstr "排序中：%s"
+
+#: progs/settings.c
+#, c-format
+msgid "rebuilding: %s"
+msgstr "重建中：%s"
+
+#: progs/settings.c
+#, c-format
+msgid "verified %s"
+msgstr "校验于 %s"
+
+#: progs/settings.c
+msgid "not verified here yet"
+msgstr "尚未在本机校验"
+
+#: progs/settings.c
+msgid "(Enter: rebuild & verify)"
+msgstr "（Enter：重建并校验）"
 
 #: progs/settings.c
 msgid "not ranked here yet"
@@ -18271,6 +18302,12 @@ msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
 msgstr "Enter：从本机重新给镜像排序（reflector、rate-mirrors）。"
 
 #: progs/settings.c
+msgid ""
+"Enter: rebuild the package keyring, update keyring packages, and verify all "
+"repositories."
+msgstr "Enter：重建软件包密钥环、更新密钥环软件包并校验全部软件源。"
+
+#: progs/settings.c
 msgid "Enter: press a new lock key   Delete: none"
 msgstr "Enter: 按下新锁屏快捷键   Delete: 无"
 
@@ -18351,6 +18388,10 @@ msgstr "无法启动重新构建任务。"
 #: progs/settings.c
 msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
 msgstr "正在后台按所选 CPU 优化重新构建 LOCachy…"
+
+#: progs/settings.c
+msgid "Rebuilding and verifying the package keyring..."
+msgstr "正在重建并校验软件包密钥环……"
 
 #: progs/settings.c
 msgid "Ranking the mirrors (reflector, rate-mirrors)..."

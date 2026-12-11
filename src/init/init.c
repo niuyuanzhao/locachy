@@ -5391,6 +5391,18 @@ int main(void)
         if (kstatus != 0) {
             say("init: systemd-sysctl did not apply its settings (status %d)", kstatus);
         }
+        char *const tmpfiles[] = { "systemd-tmpfiles", "--create", "--boot", "--exclude-prefix=/dev", NULL };
+        int tstatus = access("/usr/bin/systemd-tmpfiles", X_OK) == 0 ?
+                      run("/usr/bin/systemd-tmpfiles", tmpfiles, 0, NULL, 0) : 0;
+        if (tstatus != 0) {
+            say("init: systemd-tmpfiles did not finish cleanly (status %d)", tstatus);
+        }
+        char *const binfmt[] = { "systemd-binfmt", NULL };
+        int bstatus = access("/usr/lib/systemd/systemd-binfmt", X_OK) == 0 ?
+                      run("/usr/lib/systemd/systemd-binfmt", binfmt, 0, NULL, 0) : 0;
+        if (bstatus != 0) {
+            say("init: systemd-binfmt did not apply its settings (status %d)", bstatus);
+        }
         save_log();
         read_settings();
         modules_start("");

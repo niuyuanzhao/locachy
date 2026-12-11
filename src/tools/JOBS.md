@@ -47,6 +47,7 @@ checks every argument; anything else is refused.
 | `repos-rank` | `locachy-repos rank` | none |
 | `repos-rank-due` | `locachy-repos rank --due` | none (the periodic ranking, `service_repos_rank`: tools/UPDATES.md) |
 | `repos-set` | `locachy-repos apply --set` | `core`, `extra` or `multilib`, `=on` or `=off` |
+| `repos-keyring` | `locachy-repos keyring` | none (rebuilds the pacman keyring, updates keyring packages, and verifies all repositories; domain `packages`) |
 | `boot` | `locachy-boot` | none, `--luks`, `--register-only`, or `--winmaint-shrink` |
 | `locachy-rebuild` | `locachy-pkg rebuild` | none or `--force` |
 | `locachy-source` | `locachy-pkg source-update` | none |
@@ -175,7 +176,7 @@ ARGS its arguments separated by spaces, LAST the last line of its output,
 DOMAIN the kind's domain from the service's kinds table: `firmware` (its tool
 holds `/run/locachy/firmware.lock`: the `fw-*`, `bios-set`, `spi-*` kinds and
 `gpu-graphics-mux`), `packages` (a pacman transaction on the host: the
-`locachy-pkg` kinds and `app-host-build`) or `system` (every other kind).
+`locachy-pkg` kinds, `repos-keyring` and `app-host-build`) or `system` (every other kind).
 `jobs_mine` follows jobs by DOMAIN; a client reading a ROW without it (an
 older service) falls back to the kind's name.
 
@@ -306,7 +307,7 @@ What the programs start, and whether it is a job:
 |---|---|---|---|
 | settings | `locachy-pkg install/remove`, the dlib swap | yes | pacman transaction and the rebuild after it: minutes |
 | settings | `locachy-pkg kernel select / headers` | yes | a pacman transaction and the boot image |
-| settings | `locachy-repos apply --set`, `rank` | yes | rewrites pacman's configuration, checks the declared packages, ranks mirrors on the network |
+| settings | `locachy-repos apply --set`, `rank`, `keyring` | yes | rewrites pacman's configuration, checks the declared packages, ranks mirrors, or rebuilds and updates the package keyring on the network |
 | settings | `locachy-boot` | yes | writes the ESP; pacman's hooks run it too, so it must not overlap a transaction |
 | settings | `locachy-tpm enroll`, Secure Boot keys | yes | terminal collects the passphrase and preserves the explicit key choices; writes and nested boot rebuilds are one system job |
 | settings | fwupd's report, `tailscale up --qr`, howdy and its camera, bluetui | no | interactive reports or device interaction |

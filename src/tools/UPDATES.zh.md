@@ -185,18 +185,21 @@ openssl 以及基于它构建的 tor 因此可能被压住，而 Arch 较新的 
 
 `locachy_stack.py` 实现这一规则，用于：
 
-- 检查与计划。有超时限制的 `pacman -Sy` 使用明确指定的私有 DBPath，把数据库整份取回到 `/var/lib/locachy/checkupdates`，取回
-  前先把它们的时间设为纪元。pacman 的刷新会保留比镜像副本新的数据库，并从它所请求的镜像
-  取签名。某个镜像停滞而故障切换到较旧的镜像时，旧镜像的签名会去校验被保留的数据库，检查便
-  会失败，直到出现更新的副本。分层视图位于 `/var/lib/locachy/checkupdates/merged`。更新
-  列表、显示的信息及搜索都读这个视图。ALHP 的镜像主要按速度排序（见下文"镜像排序"），
+- 检查与计划。有超时限制的 `pacman -Sy` 使用明确指定的私有 DBPath，先在 `/var/lib/locachy/checkupdates`
+  下的全新空暂存目录中取回并验签数据库，通过后再原子替换 `/var/lib/locachy/checkupdates/sync`。
+  这样可避免 `libalpm` 先校验本地残留的损坏 `.db`/`.db.sig` 或续传半截 `.part` 文件。若某镜像返回
+  HTTP 200 但数据库与签名错配（`libalpm` 不会自动切换镜像），`locachy_stack.py` 会在不降低 `SigLevel`
+  的前提下可见地改试该软件源列表中的下一个镜像。分层视图位于 `/var/lib/locachy/checkupdates/merged`。
+  更新列表、显示的信息及搜索都读这个视图。ALHP 的镜像主要按速度排序（见下文“镜像排序”），
   因此较旧的镜像仍可能提供数据库，更新随之使用该镜像的数据。
 - 宿主应用。合并后的数据库在 pacman 自己的锁下替换 `/var/lib/pacman/sync`，并记录
-  在 `/var/lib/locachy/sync-published.json`，随后对它们运行 `pacman -Su`。LOCachy
+  在 `/var/lib/locachy/sync-published.json`。当宿主更新（或一次性预构建根）中包含拥有
+  `/usr/share/pacman/keyrings/*.gpg` 的已装密钥环软件包时，系统会在同一份已验证快照上先单独升级这些密钥环
+  软件包，让其安装脚本完成密钥导入，再执行 `pacman -Su` 校验并安装其余软件包。LOCachy
   从不运行 `pacman -Syu`：原始刷新会把软件包从分层中拿出来。
 - 全新根（`make-root.sh`）。数据库另行取回并合并进新系统，新系统把它们记为已发布
   的数据库，然后用 `pacman -S` 安装。
-- `locachy-repos` 在启用或停用某个分区前的软件源检查。
+- `locachy-repos` 在启用或停用某个分区前的软件源检查，以及软件包密钥环重建与校验。
 
 合并后的数据库经过改写，本身不带签名。其中的软件包仍逐个验证签名：`SigLevel` 为
 `Required DatabaseOptional`，接受未签名的数据库，而每个软件包都保留自己的签名。
@@ -214,8 +217,28 @@ LOCachy 发布的那一份（例如手动执行过 `pacman -Sy`），且不做�
 被拒绝。
 
 构建根（`locachy-build`）是宿主的一次性副本，不是已安装的系统，所以宿主自己的
-`/etc/pacman.d/hooks`（这个 guard、启动映像、重建）不会在其中运行：构建自身的 pacman
-为 AUR 包装构建依赖（例如 `dkms`）时，既不会占用宿主的软件包域，也不会重建宿主。
+`/etc/pacman.d/hooks`（这个 guard、启动映像、重建以及 `92-locachy-runtime.hook`）不会在其中运行：
+构建自身的 pacman 为 AUR 包装构建依赖（例如 `dkms`）时，既不会占用宿主的软件包域，也不会影响宿主服务或重建宿主。
+在运行 LOCachy 进程 1（无 systemd）的实机宿主上，`92-locachy-runtime.hook`（`locachy-runtime-hook`）
+会在对应路径变更后补跑上游被 `systemd-hook` 跳过的运行时热重载：udev 规则重载（以及在未禁用时触发/等待）、
+系统 D-Bus `ReloadConfig`、`systemd-sysctl`、`systemd-binfmt` 与 `systemd-modules-load`。
+
+## 软件包密钥环维护
+
+`locachy-repos keyring`（系统任务 `repos-keyring`，或在「设置 → 软件源」中的「软件包密钥环」一行按 Enter）
+在不降低 `SigLevel`、也不自动信任陌生公钥的前提下，维护并修复 pacman 的 PGP 信任链：
+
+1. 若 `/etc/pacman.conf` 引用了非打包密钥环（如 ALHP）且本地缺失文件，则通过 `locachy_install_keys.py`
+   中带校验和核对的单一来源补齐。
+2. 在同级暂存目录中用 `pacman-key --init` 与 `pacman-key --populate`（覆盖 `/usr/share/pacman/keyrings`
+   下全部 `*.gpg`）原子重建 `GPGDir`，经 `locachy-net` 刷新已信任的根密钥，再在 pacman 数据库锁下原子替换（失败自动回滚）。
+3. 通过 `pacman -Qoq /usr/share/pacman/keyrings/*.gpg` 动态发现已装密钥环软件包并用 `pacman -Qkk` 检查完整性；
+   在私有挂载命名空间（`with_local`，不改写 `/var/lib/pacman/sync`）中升级过期或重装受损的密钥环软件包。
+   若某个软件源因依赖另一软件源里的新版密钥环软件包而导致全量刷新失败，会逐源在严格 `SigLevel` 下同步，
+   先由已验签的软件源升级密钥环软件包。
+4. 若系统装有 `/usr/bin/archlinux-keyring-wkd-sync`，则经 `locachy-net` 运行以更新已有打包者密钥签名。
+5. 最后对全部已配置软件源做一次干净的全量严格同步校验；全部通过后才写入 `/etc/pacman.d/.locachy-keyring`。
+   失败时不写入已验证记录，并直接输出真实 pacman 错误、系统 UTC 时间及人工核验指纹步骤。
 
 ## 镜像排序
 

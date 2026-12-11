@@ -62,6 +62,8 @@
 #   /etc/pacman.d/hooks/90-locachy-boot.hook   by pacman for a new kernel or microcode
 #   /etc/pacman.d/hooks/91-locachy-rebuild.hook  all of this again (locachy-pkg rebuild),
 #                                              by pacman after any package changes
+#   /etc/pacman.d/hooks/92-locachy-runtime.hook  runtime config reload (udev, D-Bus, sysctl,
+#                                              binfmt, modules-load) under LOCachy's PID 1
 # With --boot, also process 1, and then the boot files (locachy-boot: in
 # /usr/local/lib/locachy/boot/, and on the ESP if it is mounted; only needed
 # when init/ or base/ as linked into process 1 change; they take effect at
@@ -608,7 +610,7 @@ done
 for f in link-client user-shell network-client audio-client bluetooth-client \
     tailscale-client tailnet-ssh-client clash-client tor-client tor-enforce rclone-client \
     udev-client bus-client ntp-client timezone-client code-oss compute-client \
-    locachy-pacman-guard gestures gaming-session; do
+    locachy-pacman-guard locachy-runtime-hook gestures gaming-session; do
     install -m 755 "$src/link/$f" "$lib/$f"
 done
 for f in locachy-tpm locachy-security locachy-firmware locachy-app locachy-net \
@@ -648,6 +650,7 @@ for spec in \
     "644:battery-adaptive-manifest.json:/usr/local/share/locachy/battery/manifest.json" \
     "644:90-locachy-boot.hook:/etc/pacman.d/hooks/90-locachy-boot.hook" \
     "644:91-locachy-rebuild.hook:/etc/pacman.d/hooks/91-locachy-rebuild.hook" \
+    "644:92-locachy-runtime.hook:/etc/pacman.d/hooks/92-locachy-runtime.hook" \
     "644:89-locachy-pacman-guard.hook:/etc/pacman.d/hooks/89-locachy-pacman-guard.hook" \
     "644:pam.d/locachy-lock:/etc/pam.d/locachy-lock" \
     "644:pam.d/locachy-lock-fingerprint:/etc/pam.d/locachy-lock-fingerprint" \

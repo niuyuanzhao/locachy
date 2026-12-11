@@ -11,6 +11,8 @@ NAME-VERSION/desc entries). The pacman checks run only when pacman is here.
 Run it as root too (a user namespace's will do): root's extraction is the one
 that would try to restore the entries' owners.
 """
+import contextlib
+import http.server
 import importlib.machinery
 import importlib.util
 import io
@@ -22,7 +24,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SOURCE = Path(__file__).resolve().parents[1]
@@ -32,6 +36,7 @@ stack = importlib.util.module_from_spec(spec)
 loader.exec_module(stack)
 SCRATCH = sys.argv.pop(1) if len(sys.argv) > 1 else None
 HAVE_PACMAN = shutil.which("pacman") is not None and shutil.which("pacman-conf") is not None
+HAVE_GPG = shutil.which("gpg") is not None and shutil.which("pacman-key") is not None
 
 
 def desc(name, version):
@@ -230,6 +235,262 @@ class Merge(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIsNone(stack.check(str(merged), ["top", "bottom"], str(record)))
+
+    @unittest.skipUnless(HAVE_PACMAN and HAVE_GPG, "pacman and gpg are required")
+    def test_fetch_merged_clean_staging_and_pgp_mirror_fallback(self):
+        gpgdir = self.base / "gnupg"
+        gpgdir.mkdir(mode=0o700)
+        env = dict(os.environ, GNUPGHOME=str(gpgdir))
+        subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-generate-key",
+                        "Mirror Test <mirror@test>", "default", "default", "never"],
+                       env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        fpr = [l.split(":")[9] for l in subprocess.check_output(
+            ["gpg", "--list-keys", "--with-colons"], env=env, text=True).splitlines() if l.startswith("fpr:")][0]
+        subprocess.run(["gpg", "--import-ownertrust"], env=env, input=f"{fpr}:6:\n",
+                       text=True, check=True, stderr=subprocess.DEVNULL)
+        subprocess.run(["gpg", "--batch", "--export", "-o", str(gpgdir / "pubring.gpg")], env=env, check=True)
+
+        def sign(path):
+            subprocess.run(["gpg", "--batch", "--yes", "--detach-sign", "-o", str(path) + ".sig", str(path)],
+                           env=env, check=True, stderr=subprocess.DEVNULL)
+
+        # Mirror 1: valid 'top', INVALID PGP signature on 'bottom' (HTTP 200 skewed .db + .sig)
+        # Mirror 2: valid 'top' and valid 'bottom'
+        m1 = self.base / "m1"
+        m2 = self.base / "m2"
+        for root, repo, pkgs in (
+            (m1, "top", [("a", "2-1.1")]),
+            (m1, "bottom", [("a", "2-1"), ("b", "1-1")]),
+            (m2, "top", [("a", "2-1.1")]),
+            (m2, "bottom", [("a", "2-1"), ("b", "1-1")]),
+        ):
+            rdir = root / repo
+            rdir.mkdir(parents=True, exist_ok=True)
+            write_db(rdir / f"{repo}.db", pkgs)
+            sign(rdir / f"{repo}.db")
+        # Corrupt m1/bottom/bottom.db after signing to simulate CDN/mirror .db vs .db.sig mismatch
+        bad_db = m1 / "bottom/bottom.db"
+        bad_db.write_bytes(bad_db.read_bytes() + b"skew")
+
+        def start_http(root):
+            class Handler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, directory=str(root), **kw)
+                def log_message(self, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            return srv
+
+        s1, s2 = start_http(m1), start_http(m2)
+        try:
+            ml = self.base / "mirrorlist"
+            ml.write_text(f"Server = http://127.0.0.1:{s1.server_address[1]}/$repo\n"
+                          f"Server = http://127.0.0.1:{s2.server_address[1]}/$repo\n")
+            conf = self.base / "pacman.conf"
+            conf.write_text("[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\n"
+                            "DownloadUser = root\n"
+                            f"[top]\nInclude = {ml}\n[bottom]\nInclude = {ml}\n")
+
+            raw = self.base / "raw"
+            merged = self.base / "merged"
+            # Pre-seed dirty raw/sync with corrupt .db, stale .sig, and leftover .part:
+            # clean staging must never validate stale local files or retain .part.
+            (raw / "sync").mkdir(parents=True)
+            (raw / "sync/top.db").write_bytes(b"corrupt_old_db")
+            shutil.copyfile(m1 / "top/top.db.sig", raw / "sync/top.db.sig")
+            (raw / "sync/bottom.db.part").write_bytes(b"stale_part")
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                summary = stack.fetch_merged(conf, merged, raw_dir=raw, gpgdir=gpgdir,
+                                             disable_sandbox_filesystem=True, epoch_date=True, show_output=True)
+            self.assertEqual(summary, {"top": (1, 0), "bottom": (1, 1)})
+            # Visible fallback logged for 'bottom'; no bogus pre-download error for 'top'
+            self.assertIn("bottom: PGP signature invalid on", err.getvalue())
+            self.assertIn(f"127.0.0.1:{s2.server_address[1]}/bottom", err.getvalue())
+            self.assertNotIn("top: signature", err.getvalue())
+            self.assertFalse((raw / "sync/bottom.db.part").exists())
+            self.assertEqual(db_packages(merged / "sync/bottom.db"), [("b", "1-1")])
+
+            # Fail closed when ALL mirrors serve invalid PGP signatures; previous raw/sync stays intact
+            prev_bottom = (raw / "sync/bottom.db").read_bytes()
+            bad_db2 = m2 / "bottom/bottom.db"
+            bad_db2.write_bytes(bad_db2.read_bytes() + b"skew2")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError) as ctx:
+                stack.fetch_merged(conf, merged, raw_dir=raw, gpgdir=gpgdir,
+                                   disable_sandbox_filesystem=True, epoch_date=True)
+            self.assertIn("signature from", str(ctx.exception))
+            self.assertEqual((raw / "sync/bottom.db").read_bytes(), prev_bottom)
+        finally:
+            s1.shutdown()
+            s1.server_close()
+            s2.shutdown()
+            s2.server_close()
+
+    def test_trusted_fingerprints_parsing(self):
+        kdir = self.base / "keyrings"
+        kdir.mkdir()
+        f1 = "a" * 40
+        f2 = "0123456789abcdef0123456789ABCDEF01234567"
+        f3 = "f" * 40
+        (kdir / "alpha-trusted").write_text(
+            f"# comment line\n\n  {f1}:4:\n"
+            f"not-a-fingerprint:4:\n"
+            f"{'b' * 39}:4:\n"
+            f"{'c' * 41}:4:\n"
+            f"{f2}:4:extra\n"
+            f"{f1.upper()}:4:\n",
+            encoding="utf-8",
+        )
+        (kdir / "beta-trusted").write_text(
+            f"{f2.lower()}:4:\n  {f3}\n",
+            encoding="utf-8",
+        )
+        # Non-matching names and symlinks are ignored.
+        (kdir / "ignored.txt").write_text("9" * 40 + ":4:\n", encoding="utf-8")
+        (kdir / "link-trusted").symlink_to(kdir / "beta-trusted")
+        self.assertEqual(stack.trusted_fingerprints(kdir), [f1.upper(), f2.upper(), f3.upper()])
+        self.assertEqual(stack.trusted_fingerprints(self.base / "missing-keyrings"), [])
+
+    def test_keyring_packages_mixed_owned_and_unowned(self):
+        kdir = self.base / "keyrings"
+        kdir.mkdir()
+        (kdir / "first.gpg").write_bytes(b"k1")
+        (kdir / "second.gpg").write_bytes(b"k2")
+        (kdir / "unowned.gpg").write_bytes(b"k3")
+        (kdir / "symlink.gpg").symlink_to(kdir / "first.gpg")
+        seen_cmd = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmd.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 1,
+                stdout="second-keyring\nfirst-keyring\n\nfirst-keyring\ninvalid pkg name\n",
+                stderr="error: No package owns .../unowned.gpg\n",
+            )
+
+        with mock.patch.object(stack.subprocess, "run", side_effect=fake_run):
+            pkgs = stack.keyring_packages(db_path=self.base / "db", keyrings_dir=kdir)
+        self.assertEqual(pkgs, ["first-keyring", "second-keyring"])
+        self.assertEqual(seen_cmd[0][:4], ["pacman", "--dbpath", str(self.base / "db"), "-Qoq"])
+        self.assertEqual(seen_cmd[0][4:], [str(kdir / "first.gpg"), str(kdir / "second.gpg"), str(kdir / "unowned.gpg")])
+        self.assertEqual(stack.keyring_packages(db_path=self.base / "db", keyrings_dir=self.base / "empty"), [])
+        with mock.patch.object(stack.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(stack.keyring_packages(db_path=self.base / "db", keyrings_dir=kdir), [])
+
+    def test_damaged_keyring_packages_detects_qkk_failures(self):
+        kdir = self.base / "keyrings"
+
+        def fake_run(cmd, **kwargs):
+            pkg = cmd[-1]
+            if pkg == "good-keyring":
+                return subprocess.CompletedProcess(cmd, 0, stdout="good-keyring: 5 total files, 0 altered files\n", stderr="")
+            if pkg == "bad-rc-keyring":
+                return subprocess.CompletedProcess(
+                    cmd, 1,
+                    stdout="bad-rc-keyring: 5 total files, 1 altered file\n",
+                    stderr=f"warning: bad-rc-keyring: {kdir}/bad.gpg (No such file or directory)\n",
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=f"warning: warn-keyring: {kdir}/warn.gpg (Size mismatch)\n",
+                stderr="",
+            )
+
+        with mock.patch.object(stack.subprocess, "run", side_effect=fake_run):
+            damaged = stack.damaged_keyring_packages(
+                ["warn-keyring", "good-keyring", "bad-rc-keyring", "bad-rc-keyring"],
+                db_path=self.base / "db",
+                keyrings_dir=kdir,
+            )
+        self.assertEqual(damaged, ["bad-rc-keyring", "warn-keyring"])
+
+    @unittest.skipUnless(HAVE_PACMAN and HAVE_GPG, "pacman, pacman-key and gpg are required")
+    def test_rebuild_gpgdir_replaces_corrupt_dir_and_preserves_on_failure(self):
+        # Generate a real signing key and export it as a minimal pacman keyring.
+        gen_home = self.base / "gen-gnupg"
+        gen_home.mkdir(mode=0o700)
+        gen_env = dict(os.environ, GNUPGHOME=str(gen_home), LC_ALL="C")
+        try:
+            subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-generate-key",
+                            "Rebuild Test <rebuild@test>", "default", "default", "never"],
+                           env=gen_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            fpr = [l.split(":")[9] for l in subprocess.check_output(
+                ["gpg", "--list-keys", "--with-colons"], env=gen_env, text=True).splitlines()
+                if l.startswith("fpr:")][0]
+            kdir = self.base / "keyrings"
+            kdir.mkdir(mode=0o755)
+            subprocess.run(["gpg", "--batch", "--export", "-o", str(kdir / "test.gpg"), fpr],
+                           env=gen_env, check=True)
+            (kdir / "test-trusted").write_text(f"{fpr}:4:\n", encoding="utf-8")
+
+            # Build a signed repository database to verify end-to-end with pacman -Sy.
+            repo_root = self.base / "repo"
+            rdir = repo_root / "sample"
+            rdir.mkdir(parents=True)
+            write_db(rdir / "sample.db", [("pkg", "1.0-1")])
+            subprocess.run(["gpg", "--batch", "--yes", "--detach-sign",
+                            "-o", str(rdir / "sample.db.sig"), str(rdir / "sample.db")],
+                           env=gen_env, check=True, stderr=subprocess.DEVNULL)
+        finally:
+            subprocess.run(["gpgconf", "--homedir", str(gen_home), "--kill", "all"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Seed a corrupted gpgdir that rebuild_gpgdir must atomically replace.
+        gpgdir = self.base / "gnupg"
+        gpgdir.mkdir(mode=0o755)
+        (gpgdir / "pubring.gpg").write_bytes(b"corrupted-keyring-bytes")
+        (gpgdir / "trustdb.gpg").write_bytes(b"corrupted-trustdb-bytes")
+
+        names = stack.rebuild_gpgdir(gpgdir, kdir, refresh=False, lock_db=None)
+        self.assertEqual(names, ["test"])
+        self.assertFalse(list(gpgdir.glob("S.*")))
+        self.assertEqual(gpgdir.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((gpgdir / "pubring.gpg").stat().st_mode & 0o777, 0o644)
+
+        # Verify the rebuilt gpgdir actually validates the signed DB via pacman -Sy.
+        conf = self.base / "pacman-rebuild.conf"
+        conf.write_text(
+            "[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseRequired\n"
+            f"GPGDir = {gpgdir}\n"
+            f"[sample]\nServer = file://{repo_root}/$repo\n",
+            encoding="utf-8",
+        )
+        dbpath = self.base / "rebuild-db"
+        (dbpath / "sync").mkdir(parents=True)
+        (dbpath / "local").mkdir(parents=True)
+        p = subprocess.run(
+            ["pacman", "-Sy", "--disable-sandbox-filesystem", "--dbpath", str(dbpath),
+             "--logfile", "/dev/null", "--config", str(conf), "--gpgdir", str(gpgdir)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+        subprocess.run(["gpgconf", "--homedir", str(gpgdir), "--kill", "all"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(db_packages(dbpath / "sync/sample.db"), [("pkg", "1.0-1")])
+
+        # Failure safety: empty keyrings dir and corrupt .gpg must leave original gpgdir untouched.
+        before_pub = (gpgdir / "pubring.gpg").read_bytes()
+        before_trust = (gpgdir / "trustdb.gpg").read_bytes()
+
+        empty_kdir = self.base / "empty-keyrings"
+        empty_kdir.mkdir()
+        with self.assertRaises(RuntimeError):
+            stack.rebuild_gpgdir(gpgdir, empty_kdir, refresh=False, lock_db=None)
+        self.assertEqual((gpgdir / "pubring.gpg").read_bytes(), before_pub)
+        self.assertEqual((gpgdir / "trustdb.gpg").read_bytes(), before_trust)
+
+        corrupt_kdir = self.base / "corrupt-keyrings"
+        corrupt_kdir.mkdir()
+        (corrupt_kdir / "broken.gpg").write_bytes(b"not-a-valid-openpgp-keyring")
+        (corrupt_kdir / "broken-trusted").write_text("0" * 40 + ":4:\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            stack.rebuild_gpgdir(gpgdir, corrupt_kdir, refresh=False, lock_db=None)
+        self.assertEqual((gpgdir / "pubring.gpg").read_bytes(), before_pub)
+        self.assertEqual((gpgdir / "trustdb.gpg").read_bytes(), before_trust)
+        self.assertFalse(list(self.base.glob(".gnupg.locachy-new-*")))
 
 
 if __name__ == "__main__":

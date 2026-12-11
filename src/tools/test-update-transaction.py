@@ -88,6 +88,10 @@ class UpdateTransaction(unittest.TestCase):
         self.db = self.root / "real-db"
         (self.db / "local").mkdir(parents=True)
         (self.db / "local/unchanged").write_text("old")
+        # Ensure tx.install() does not depend on host pacman/keyrings during unit tests.
+        stack_patch = mock.patch.object(tx._stack(), "keyring_packages", lambda *a, **k: [], create=True)
+        stack_patch.start()
+        self.addCleanup(stack_patch.stop)
 
     def result(self, name="example"):
         prepared = self.directory / "prepared" / name
@@ -423,6 +427,136 @@ class UpdateTransaction(unittest.TestCase):
                          {"extra.db": tx.file_hash(self.db / "sync/extra.db"),
                           "other.db": tx.file_hash(self.db / "sync/other.db")})
 
+    def test_install_upgrades_keyring_packages_first_when_mixed_with_other_updates(self):
+        """When the previewed manifest includes both keyring package(s) and
+        other packages, install() runs -S --needed --noconfirm --ask 4 <keyrings>
+        inside the same pinned snapshot before -Su. When no keyring packages
+        are in the manifest, or only keyring packages are selected, no extra
+        -S invocation runs."""
+        def run_case(preview_lines, tested_lines, installed_keyrings, *, expect_pre_s):
+            db = self.root / f"db-{len(preview_lines)}-{len(installed_keyrings)}-{expect_pre_s}"
+            (db / "local").mkdir(parents=True, exist_ok=True)
+            (db / "sync").mkdir(parents=True, exist_ok=True)
+            result = self.result()
+            target = self.directory / "prepared/example/target-packages.txt"
+            target.write_text(tested_lines, encoding="utf-8")
+            result["target_packages_sha256"] = tx.file_hash(target)
+            tx.write_json(self.directory / "prepared/example/result.json", result)
+            pacman_calls = []
+
+            def fake_run(command, **kwargs):
+                if command[0] == "repo-add":
+                    Path(command[1]).write_bytes(b"candidate repository")
+                    return subprocess.CompletedProcess(command, 0)
+                inner = command[10:]
+                pacman_calls.append(inner)
+                if "-Sup" in inner:
+                    return subprocess.CompletedProcess(command, 0, stdout=preview_lines)
+                for line in preview_lines.splitlines():
+                    if line.startswith("LOCACHY-PACKAGE "):
+                        _, name, version = line.split()
+                        entry = db / "local" / f"{name}-{version}"
+                        entry.mkdir(exist_ok=True)
+                        (entry / "desc").write_text("entry")
+                        (entry / "files").write_text("entry")
+                return subprocess.CompletedProcess(command, 0)
+
+            out = io.StringIO()
+            with mock.patch.object(tx._stack(), "keyring_packages", lambda db_p: list(installed_keyrings), create=True), \
+                    contextlib.redirect_stdout(out):
+                self.assertTrue(tx.install(self.reference, self.directory, self.data, {"example": result},
+                                           lambda: self.host, str(db), fake_run,
+                                           record=str(db / "sync-published.json")))
+            if expect_pre_s:
+                self.assertEqual(len(pacman_calls), 3)
+                self.assertIn("-Sup", pacman_calls[0])
+                self.assertIn("-S", pacman_calls[1])
+                self.assertEqual(pacman_calls[1][-len(expect_pre_s) - 5:],
+                                 ["-S", "--needed", "--noconfirm", "--ask", "4", *expect_pre_s])
+                self.assertIn("-Su", pacman_calls[2])
+                self.assertIn(f"===> install: keyring packages first ({' '.join(expect_pre_s)})", out.getvalue())
+            else:
+                self.assertEqual(len(pacman_calls), 2)
+                self.assertIn("-Sup", pacman_calls[0])
+                self.assertIn("-Su", pacman_calls[1])
+                self.assertNotIn("keyring packages first", out.getvalue())
+
+        # Mixed keyring + other package -> extra -S <keyrings> before -Su.
+        run_case(
+            "LOCACHY-PACKAGE fixture-keyring 2026-1\nLOCACHY-PACKAGE runtime 2-1\nLOCACHY-PACKAGE example 2-1\n",
+            "fixture-keyring 2026-1\nruntime 2-1\nexample 2-1\n",
+            ["fixture-keyring", "other-keyring"],
+            expect_pre_s=["fixture-keyring"],
+        )
+        # No keyring packages in manifest -> no extra -S.
+        run_case(
+            "LOCACHY-PACKAGE runtime 2-1\nLOCACHY-PACKAGE example 2-1\n",
+            "runtime 2-1\nexample 2-1\n",
+            ["fixture-keyring"],
+            expect_pre_s=None,
+        )
+        # Only keyring packages selected (len(keyrings) == len(selected)) -> no extra -S.
+        run_case(
+            "LOCACHY-PACKAGE example 2-1\n",
+            "example 2-1\n",
+            ["example"],
+            expect_pre_s=None,
+        )
+
+    def test_direct_host_apply_upgrades_keyring_packages_before_full_su(self):
+        """In apply_target('host') direct path, keyring packages in repo updates
+        are upgraded via -S --needed before -Su; a failed keyring upgrade stops
+        before -Su, and a keyring-only update skips the redundant -S."""
+        rows = [("host", "repo", "fixture-keyring", "2025-1", "2026-1"),
+                ("host", "repo", "openssl", "3.6.5-1", "4.1.0-1")]
+        status, seq, out = self.apply_with_keys(rows, 0, targets=["host"], keyrings=["fixture-keyring", "other-keyring"])
+        self.assertEqual(status, 0, out)
+        self.assertEqual(seq, [
+            "publish databases",
+            ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "fixture-keyring"],
+            ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+            "save plan",
+        ])
+        self.assertIn("===> host: keyring packages first (fixture-keyring)", out)
+
+        # Keyring-only repo update skips the separate -S step.
+        only_kr = [("host", "repo", "fixture-keyring", "2025-1", "2026-1")]
+        status, seq, out = self.apply_with_keys(only_kr, 0, targets=["host"], keyrings=["fixture-keyring"])
+        self.assertEqual(status, 0, out)
+        self.assertEqual(seq, [
+            "publish databases",
+            ["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"],
+            "save plan",
+        ])
+        self.assertNotIn("keyring packages first", out)
+
+        # Failed keyring -S must not proceed to pacman -Su.
+        calls = []
+
+        def fail_keyring(command, **kwargs):
+            command = list(command)
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 1 if "-S" in command else 0)
+
+        with mock.patch.multiple(
+            pkg,
+            in_net=lambda c: c,
+            publish_merged=lambda: calls.append("publish databases"),
+            baseline_recipes=lambda: {},
+            tracked_recipes=lambda r: {},
+            local_packages=lambda db: {},
+            local_recipes=lambda build=True: {},
+            local_names=lambda r=None: set(),
+            declared_missing=lambda host: [],
+        ), mock.patch.object(pkg.locachy_stack, "keyring_packages", lambda *a, **k: ["fixture-keyring"], create=True), \
+                mock.patch.object(pkg.subprocess, "run", fail_keyring), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(pkg.apply_target("host", pkg.Plan(rows)))
+        self.assertEqual(calls, [
+            "publish databases",
+            ["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", "fixture-keyring"],
+        ])
+
     def test_publish_pairs_each_database_with_its_own_signature_only(self):
         snapshot, host = self.root / "snapshot-sync", self.root / "host-sync"
         snapshot.mkdir()
@@ -575,7 +709,7 @@ class UpdateTransaction(unittest.TestCase):
     UPSTREAM = "https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird"
 
     def apply_with_keys(self, rows, check_status, targets=(), build_status=0, tracked=False, source_ok=False,
-                        after_source=False, mismatch=None, containers=(), states=None):
+                        after_source=False, mismatch=None, containers=(), states=None, keyrings=()):
         """cmd_apply over rows, every program it would start a double: the
         key check (locachy-build --check-keys) answers check_status, an AUR
         build build_status. seq: what was started and done, in order."""
@@ -615,6 +749,7 @@ class UpdateTransaction(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(pkg, name, value))
+            stack.enter_context(mock.patch.object(pkg.locachy_stack, "keyring_packages", lambda *a, **k: list(keyrings), create=True))
             stack.enter_context(mock.patch.object(pkg.subprocess, "run", run))
             stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", run))
             stack.enter_context(contextlib.redirect_stdout(output))
@@ -963,6 +1098,7 @@ class UpdateTransaction(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for k, v in patches.items():
                 stack.enter_context(mock.patch.object(pkg, k, v))
+            stack.enter_context(mock.patch.object(pkg.locachy_stack, "keyring_packages", lambda *a, **k: [], create=True))
             stack.enter_context(mock.patch.object(pkg.subprocess, "run", fake_run))
             stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", fake_run))
             stack.enter_context(contextlib.redirect_stdout(output))
@@ -1133,16 +1269,15 @@ class CheckedDatabases(unittest.TestCase):
     def test_the_view_reads_the_real_local_database_through_a_link(self):
         (self.merged / "local").mkdir(parents=True)  # an empty directory: replaced by the link
         calls = []
+        stack = load("stack_for_merge_checked", LINK / "locachy_stack.py")
 
-        class Stack:
-            def merge(source, target, repos):
-                calls.append((source, target, repos))
-                os.makedirs(target, exist_ok=True)
+        def fake_merge(source, target, repos):
+            calls.append((source, target, repos))
+            os.makedirs(target, exist_ok=True)
 
-            def repositories(config):
-                return ["core", "extra"]
-
-        with mock.patch.object(pkg, "helper_module", lambda name: Stack):
+        with mock.patch.object(pkg, "helper_module", lambda name: stack), \
+                mock.patch.object(stack, "merge", fake_merge), \
+                mock.patch.object(stack, "repositories", lambda config: ["core", "extra"]):
             pkg.merge_checked()
             pkg.merge_checked()
         self.assertTrue(os.path.islink(self.merged / "local"))
@@ -1170,8 +1305,9 @@ class CheckedDatabases(unittest.TestCase):
         self.assertFalse((self.db / "db.lck").exists())
 
     def test_each_check_fetches_the_checked_databases_whole(self):
-        # pacman keeps a database newer than the mirror's copy: every Check dates
-        # the checked databases and their signatures at the epoch first.
+        # Every Check refreshes into a clean empty staging sync directory under
+        # CHECK_DB so pacman never validates stale local .db/.db.sig or resumes
+        # leftover .part files, then atomically publishes verified DBs into CHECK_DB/sync.
         (self.checked / "sync").mkdir(parents=True)
         for name in ("multilib-x86-64-v2.db", "multilib-x86-64-v2.db.sig", "notes.txt"):
             (self.checked / "sync" / name).write_bytes(b"fetched earlier")
@@ -1180,11 +1316,14 @@ class CheckedDatabases(unittest.TestCase):
 
         def run(command, **kwargs):
             if command[:2] == ["pacman", "-Sy"]:
-                seen.update({name: os.stat(self.checked / "sync" / name).st_mtime
-                             for name in ("multilib-x86-64-v2.db", "multilib-x86-64-v2.db.sig", "notes.txt")})
-                self.assertEqual(command, ["pacman", "-Sy", "--disable-sandbox-filesystem", "--dbpath",
-                                          str(self.checked), "--logfile", "/dev/null", "--config", pkg.PACMAN_CONFIG])
-                self.assertEqual(kwargs["timeout"], pkg.CHECK_TIMEOUT)
+                stage = Path(command[command.index("--dbpath") + 1])
+                self.assertEqual(stage.parent, self.checked)
+                self.assertEqual(os.listdir(stage / "sync"), [])
+                seen["stage_empty"] = True
+                seen["timeout"] = kwargs["timeout"]
+                self.assertEqual(command[:3], ["pacman", "-Sy", "--disable-sandbox-filesystem"])
+                self.assertEqual(command[command.index("--config") + 1], pkg.PACMAN_CONFIG)
+                (stage / "sync/multilib-x86-64-v2.db").write_bytes(b"fresh database")
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
         with mock.patch.object(pkg.subprocess, "run", run), \
@@ -1193,8 +1332,10 @@ class CheckedDatabases(unittest.TestCase):
                 mock.patch.object(pkg, "ignored_packages", lambda: set()), \
                 mock.patch.object(pkg, "local_packages", lambda db: {}):
             pkg.repo_updates()
-        self.assertEqual(seen, {"multilib-x86-64-v2.db": 0.0, "multilib-x86-64-v2.db.sig": 0.0,
-                                "notes.txt": 1793925963.0})
+        self.assertEqual(seen, {"stage_empty": True, "timeout": pkg.CHECK_TIMEOUT})
+        self.assertEqual((self.checked / "sync/multilib-x86-64-v2.db").read_bytes(), b"fresh database")
+        self.assertFalse((self.checked / "sync/multilib-x86-64-v2.db.sig").exists())
+        self.assertEqual(os.stat(self.checked / "sync/notes.txt").st_mtime, 1793925963.0)
 
     @unittest.skipUnless(shutil.which("vercmp"), "pacman's vercmp is not installed here")
     def test_updates_are_the_views_newest_except_what_pacman_conf_holds_back(self):
@@ -1210,6 +1351,8 @@ class CheckedDatabases(unittest.TestCase):
                 self.assertEqual(command, ["pacman", "-Sl", "--dbpath", str(self.merged), "--config", pkg.PACMAN_CONFIG])
                 return subprocess.CompletedProcess(command, 0, stdout=listed, stderr="")
             if command[:2] == ["pacman", "-Sy"]:
+                stage = Path(command[command.index("--dbpath") + 1])
+                (stage / "sync/core.db").write_bytes(b"fixture database")
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             # Any other subprocess belongs to the fixture's local queries.
             return subprocess.CompletedProcess(command, 2, stdout="", stderr="")
@@ -1249,7 +1392,7 @@ class CheckedDatabases(unittest.TestCase):
                 save.assert_not_called()
                 command = pkg.subprocess.run.call_args.args[0]
                 self.assertEqual(command[:5], ["ip", "netns", "exec", "locachy-net", "pacman"])
-                self.assertEqual(command[command.index("--dbpath") + 1], str(self.checked))
+                self.assertEqual(Path(command[command.index("--dbpath") + 1]).parent, self.checked)
                 self.assertNotIn("-Syu", command)
                 self.assertNotIn("--noconfirm", command)  # never auto-import a signing key
                 self.assertEqual(pkg.subprocess.run.call_args.kwargs["stdin"], subprocess.DEVNULL)
@@ -1279,7 +1422,8 @@ class CheckedDatabases(unittest.TestCase):
     def test_query_failure_is_not_an_empty_successful_update_check(self):
         def run(command, **kwargs):
             if "-Sy" in command:
-                (self.checked / "sync/core.db").write_bytes(b"fixture")
+                stage = Path(command[command.index("--dbpath") + 1])
+                (stage / "sync/core.db").write_bytes(b"fixture")
                 return subprocess.CompletedProcess(command, 0, "", "")
             return subprocess.CompletedProcess(command, 1, "", "error: core.db is unreadable")
         with mock.patch.object(pkg.subprocess, "run", side_effect=run), \
@@ -1303,8 +1447,34 @@ class CheckedDatabases(unittest.TestCase):
         self.assertEqual(old.read_bytes(), before)
         self.assertIn(reason, stderr.getvalue())
         self.assertIn("locachy-pkg source-update", stderr.getvalue())  # the way out, when Check cannot
+        self.assertNotIn("locachy-repos keyring", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
         self.assertNotIn("Everything is up to date", stdout.getvalue())
+
+    def test_plan_pgp_error_shows_utc_time_and_keyring_rebuild_hint(self):
+        old = self.root / "plan"
+        old.write_text("# checked earlier\nhost\trepo\tbase\t1\t2\n")
+        reasons = (
+            "repository refresh failed:\nerror: core: signature from Example is unknown trust",
+            "repository refresh failed:\nerror: extra: PGP signature could not be verified",
+            'repository refresh failed:\nerror: key "0123456789ABCDEF" is unknown',
+            'repository refresh failed:\nerror: key "0123456789ABCDEF" is expired',
+        )
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                stderr, stdout = io.StringIO(), io.StringIO()
+                with mock.patch.object(pkg, "PLAN_FILE", str(old)), \
+                        mock.patch.object(pkg, "plan", side_effect=RuntimeError(reason)), \
+                        mock.patch.object(pkg, "save_plan") as save, \
+                        contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                    self.assertEqual(pkg.cmd_plan([]), 1)
+                save.assert_not_called()
+                err = stderr.getvalue()
+                self.assertIn(reason, err)
+                self.assertIn("locachy-pkg source-update", err)
+                self.assertIn("locachy-repos keyring", err)
+                self.assertRegex(err, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
+                self.assertNotIn("Traceback", err)
 
     @unittest.skipUnless(HAVE_PACMAN and os.geteuid() == 0, "real private refresh needs Linux root (a user namespace suffices)")
     def test_real_private_refresh_success_and_failure_never_touch_host_databases(self):
@@ -1448,6 +1618,9 @@ class PreparedAurRebuild(unittest.TestCase):
         (self.recipe / "PKGBUILD").write_text("pkgname=example\n")
         self.db = self.root / "real-db"
         (self.db / "local").mkdir(parents=True)
+        stack_patch = mock.patch.object(tx._stack(), "keyring_packages", lambda *a, **k: [], create=True)
+        stack_patch.start()
+        self.addCleanup(stack_patch.stop)
 
     def test_snapshot_pins_aur_patch_and_rejects_changes(self):
         ref = tx.snapshot(
@@ -1798,6 +1971,7 @@ class ContainerParallelApply(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for k, v in patches.items():
                 stack.enter_context(mock.patch.object(pkg, k, v))
+            stack.enter_context(mock.patch.object(pkg.locachy_stack, "keyring_packages", lambda *a, **k: [], create=True))
             stack.enter_context(mock.patch.dict(os.environ, {"LOCACHY_CONTAINER_WORKERS": "2"}))
             stack.enter_context(mock.patch.object(pkg.subprocess, "run", fake_run))
             stack.enter_context(mock.patch.object(pkg.lsys, "capture_command", fake_run))

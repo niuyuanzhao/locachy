@@ -56,6 +56,42 @@ def verify_fingerprint(gnupg, fingerprint):
         raise RuntimeError(f"the keyserver gave another key than {fingerprint}; not trusted")
 
 
+def ensure_alhp_keyring(keyrings_dir, *, work_dir=None, net=None) -> bool:
+    """Download, verify (BLAKE2b), and atomically install ALHP keyring files into keyrings_dir."""
+    dest = Path(keyrings_dir)
+    dest.mkdir(mode=0o755, parents=True, exist_ok=True)
+    parent = Path(work_dir) if work_dir is not None else None
+    if parent is not None:
+        parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="locachy-alhp-keyring-", dir=parent) as tmp:
+        tmp_path = Path(tmp)
+        tarball = tmp_path / f"{ALHP_KEYRING_NAME}.tar.gz"
+        cmd = locachy_network.https_argv(
+            ALHP_KEYRING_URL, max_redirs=5, max_bytes=10 * 1024 * 1024, max_time=100,
+            connect_timeout=20, netns_policy=net or lsys.in_net, drop=os.geteuid() == 0,
+            transfer=("--retry", "3", "--retry-all-errors", "--retry-delay", "3"),
+        )
+        with tarball.open("wb") as out:
+            r = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, cwd="/", timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"ALHP keyring could not be fetched: {r.stderr.decode(errors='replace')[-500:]}")
+        digest = hashlib.blake2b(tarball.read_bytes()).hexdigest()
+        if digest != ALHP_KEYRING_B2SUM:
+            raise RuntimeError(f"ALHP keyring checksum mismatch: expected {ALHP_KEYRING_B2SUM}, got {digest}")
+        extracted = tmp_path / "extracted"
+        extracted.mkdir(mode=0o700)
+        subprocess.run(["bsdtar", "--no-same-owner", "-xf", str(tarball), "-C", str(extracted),
+                        "--strip-components", "1",
+                        f"{ALHP_KEYRING_NAME}/alhp.gpg", f"{ALHP_KEYRING_NAME}/alhp-trusted"],
+                       check=True, capture_output=True, text=True, timeout=60)
+        for name in ("alhp.gpg", "alhp-trusted"):
+            src = extracted / name
+            if src.is_symlink() or not src.is_file():
+                raise RuntimeError(f"ALHP keyring archive is missing regular file {name}")
+            locachy_config.atomic_write_bytes(dest / name, src.read_bytes(), mode=0o644)
+    return True
+
+
 def prepare_preflight_keyring(directory, level):
     """Build a disposable gpgdir verifying Arch, CachyOS and (when needed) ALHP repo DBs."""
     gnupg = directory / "gnupg"
@@ -81,24 +117,8 @@ def prepare_preflight_keyring(directory, level):
             verify_fingerprint(gnupg, CACHYOS_SIGNING_KEY)
             run_pk(["--lsign-key", CACHYOS_SIGNING_KEY])
         if level != "x86-64":
-            tarball = directory / f"{ALHP_KEYRING_NAME}.tar.gz"
-            cmd = locachy_network.https_argv(
-                ALHP_KEYRING_URL, max_redirs=5, max_bytes=10 * 1024 * 1024, max_time=100,
-                connect_timeout=20, netns_policy=lsys.in_net, drop=os.geteuid() == 0,
-                transfer=("--retry", "3", "--retry-all-errors", "--retry-delay", "3"),
-            )
-            with tarball.open("wb") as out:
-                r = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, cwd="/", timeout=120)
-            if r.returncode != 0:
-                raise RuntimeError(f"ALHP keyring could not be fetched: {r.stderr.decode(errors='replace')[-500:]}")
-            digest = hashlib.blake2b(tarball.read_bytes()).hexdigest()
-            if digest != ALHP_KEYRING_B2SUM:
-                raise RuntimeError(f"ALHP keyring checksum mismatch: expected {ALHP_KEYRING_B2SUM}, got {digest}")
             keyrings = directory / "keyrings"
-            keyrings.mkdir()
-            subprocess.run(["bsdtar", "-xf", str(tarball), "-C", str(keyrings), "--strip-components", "1",
-                            f"{ALHP_KEYRING_NAME}/alhp.gpg", f"{ALHP_KEYRING_NAME}/alhp-trusted"],
-                           check=True, capture_output=True, text=True, timeout=60)
+            ensure_alhp_keyring(keyrings, work_dir=directory)
             run_pk(["--populate-from", str(keyrings), "--populate", "alhp"])
         return gnupg
     except subprocess.CalledProcessError as err:

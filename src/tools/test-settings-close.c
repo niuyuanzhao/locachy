@@ -179,6 +179,8 @@ int main(void)
     assert(repos_job && !strcmp(jobs_double_last, "repos-set extra=off"));
     start_repos_job("rank");
     assert(repos_job && !strcmp(jobs_double_last, "repos-rank"));
+    start_repos_job("keyring");
+    assert(repos_job && !strcmp(jobs_double_last, "repos-keyring"));
     selected = SR_BOOT_IMAGE;
     assert(setting_dispatch('\n'));
     assert(boot_job && !strcmp(jobs_double_last, "boot") && strstr(notice, "Making the boot image"));
@@ -210,6 +212,16 @@ int main(void)
     jobs_double_ended = 1;
     pkg_check();
     assert(!pkg_job && strstr(notice, "installed"));
+    pkg_job = repos_job = boot_job = tpm_job = 0;
+    repos_what[0] = '\0';
+    jobs_double_ended = 0;
+    jobs_double_mine[0] = (struct jobs_row){ .id = 7009, .kind = "repos-keyring", .state = "running" };
+    jobs_double_nmine = 1;
+    adopt_jobs();
+    assert(repos_job == 7009 && !strcmp(repos_what, "keyring"));
+    jobs_double_ended = 1;
+    poll_settings_jobs(&repos_job);
+    assert(!repos_job && strstr(notice, "Package keyring rebuilt and verified."));
     puts("PASS reopened, settings follows the jobs it asked for again, and says how they ended");
 
     /* A question that reads the close: cancelled as Esc, under a job too. */

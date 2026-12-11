@@ -55,6 +55,7 @@ What a container's form (packages) shows:
                                  the repositories' and the AUR's packages
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime
 import glob
 import importlib
 import hashlib
@@ -901,8 +902,8 @@ CHECK_TIMEOUT = 300  # includes mirror fallback; never wait indefinitely for a c
 # version of each package, the optimised layer only on an exact tie). Every
 # view of the repositories reads this one: the plan and its snapshot, the
 # transaction, the information shown, and what a transaction publishes to the
-# host. CHECK_DB itself is the raw fetched set; every Check dates it at
-# the epoch and fetches it again (date_checked_databases).
+# host. CHECK_DB itself is the raw fetched set; every Check refreshes into a
+# clean staging directory before replacing CHECK_DB/sync (locachy_stack).
 MERGED_DB = "/var/lib/locachy/checkupdates/merged"
 LOCAL_RECORDS = "/var/lib/locachy/local-packages"
 BUILD_TOOL = "/usr/local/bin/locachy-build"
@@ -1453,17 +1454,7 @@ def vercmp(a, b):
 
 def merge_checked():
     """MERGED_DB from CHECK_DB as the stack resolves it (locachy_stack)."""
-    stack = helper_module("locachy_stack")
-    os.makedirs(MERGED_DB, mode=0o755, exist_ok=True)
-    local = os.path.join(MERGED_DB, "local")
-    if not (os.path.islink(local) and os.readlink(local) == LOCAL_DB):
-        if os.path.islink(local) or os.path.isfile(local):
-            os.unlink(local)
-        elif os.path.isdir(local):
-            os.rmdir(local)  # only ever empty: nothing is written through it
-        os.symlink(LOCAL_DB, local)
-    stack.merge(os.path.join(CHECK_DB, "sync"), os.path.join(MERGED_DB, "sync"),
-                stack.repositories(PACMAN_CONFIG))
+    helper_module("locachy_stack").merge_linked(os.path.join(CHECK_DB, "sync"), MERGED_DB, LOCAL_DB, PACMAN_CONFIG)
 
 
 def publish_merged():
@@ -2186,7 +2177,15 @@ def apply_target(t, rows):
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"locachy-pkg: repository databases not published: {e}", file=sys.stderr)
             return False
-        ok = run(["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], net=True)
+        repo_updates = {r[2] for r in mine if r[1] == "repo"}
+        keyrings = ([p for p in helper_module("locachy_stack").keyring_packages(os.path.dirname(LOCAL_DB))
+                     if p in repo_updates] if len(repo_updates) > 1 else [])
+        ok = True
+        if keyrings and len(keyrings) < len(repo_updates):
+            print(f"===> host: keyring packages first ({' '.join(keyrings)})", flush=True)
+            ok = run(["pacman", "-S", "--needed", "--noconfirm", "--assume-installed", "initramfs", *keyrings], net=True)
+        if ok:
+            ok = run(["pacman", "-Su", "--noconfirm", "--assume-installed", "initramfs"], net=True)
         recipes, installed = local_recipes(build=False), local_packages(LOCAL_DB)
         local = {r[2] for r in mine if r[1] == "local"} | (
             {n for n, _ in local_rebuilds(recipes, installed)} if ok and local_names(recipes) else set())
@@ -2409,9 +2408,17 @@ def cmd_plan(args):
             save_plan(settle_source_update(plan()))
         rows, checked = read_plan(PLAN_FILE)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
-        print(f"locachy-pkg: update check failed: {e}\nNo update plan was completed. No packages were changed; "
-              "the previous plan is not a new successful check.\nTo update LOCachy's own source and updater without "
-              "checking repositories or recipes, run: locachy-pkg source-update", file=sys.stderr, flush=True)
+        msg = (f"locachy-pkg: update check failed: {e}\nNo update plan was completed. No packages were changed; "
+               "the previous plan is not a new successful check.\nTo update LOCachy's own source and updater without "
+               "checking repositories or recipes, run: locachy-pkg source-update")
+        lower = str(e).lower()
+        if any(marker in lower for marker in ("signature from", "pgp signature", "unknown trust", "marginal trust")) or (
+                'key "' in lower and any(w in lower for w in ("unknown", "disabled", "expired"))):
+            now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            msg += (f"\nSystem clock (UTC): {now_utc}. If the clock is right and package signatures are rejected, "
+                    "rebuild and update the package trust chain with: sudo locachy-repos keyring "
+                    "(or Settings -> Software Sources -> Package keyring).")
+        print(msg, file=sys.stderr, flush=True)
         return 1
     if "--machine" in args:
         print(f"checked\t{checked}")

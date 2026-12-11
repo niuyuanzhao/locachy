@@ -1391,6 +1391,12 @@ def install(reference, directory, data, results, host_hash, db_path="/var/lib/pa
                 raise TransactionError("package manager returned no pinned transaction preview")
             selected_manifest = preview_manifest(preview.stdout)
             verify_install_versions(selected_manifest, directory, results)
+            selected_names = package_versions(selected_manifest)
+            keyrings = [name for name in _stack().keyring_packages(db_path) if name in selected_names]
+            if keyrings and len(keyrings) < len(selected_names):
+                print(f"===> install: keyring packages first ({' '.join(keyrings)})", flush=True)
+                _invoke(run, net(with_local(pacman + ["-S", "--needed", "--noconfirm", "--ask", "4"] + keyrings,
+                                            real_local, private_db / "local")))
             started = time.monotonic()
             label, status = "install: pacman transaction and hooks", "failed"
             print(f"===> {label}", flush=True)

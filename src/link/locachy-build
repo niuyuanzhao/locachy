@@ -443,6 +443,24 @@ if [ "${LOCACHY_BUILD_STAGE:-}" = chroot ]; then
         fi
         [ "${#remove[@]}" -eq 0 ] || pacman -Rdd --noscriptlet --noconfirm "${remove[@]}"
         ignored=$(IFS=,; echo "${local_names[*]}")
+        keyring_files=(/usr/share/pacman/keyrings/*.gpg)
+        keyring_pkgs=()
+        if [ -e "${keyring_files[0]}" ]; then
+            outdated_pkgs=$(pacman -Quq --ignore "$ignored" 2>/dev/null || true)
+            if [ -n "$outdated_pkgs" ]; then
+                keyring_owners=$(pacman -Qoq "${keyring_files[@]}" 2>/dev/null | sort -u || true)
+                while IFS= read -r kpkg; do
+                    [ -n "$kpkg" ] || continue
+                    if grep -Fxq "$kpkg" <<<"$outdated_pkgs"; then
+                        keyring_pkgs+=("$kpkg")
+                    fi
+                done <<<"$keyring_owners"
+            fi
+        fi
+        if [ "${#keyring_pkgs[@]}" -gt 0 ]; then
+            echo "== locachy-build: upgrading keyring packages first: ${keyring_pkgs[*]}"
+            pacman -S --needed --noconfirm "${assume[@]}" "${keyring_pkgs[@]}"
+        fi
         pacman -Su --noscriptlet --noconfirm --ignore "$ignored" "${assume[@]}"
         # Declared packages the host lacks: the host's transaction installs
         # them with the candidates, so every build and contract root has them.

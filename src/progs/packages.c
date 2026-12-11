@@ -747,6 +747,7 @@ static int check_job(int force, int startup)
             { "repos-rank", "locachy-repos rank", 0 },
             { "repos-rank-due", "locachy-repos rank --due", 0 },
             { "repos-set", "locachy-repos %s", 1 },
+            { "repos-keyring", "locachy-repos keyring", 0 },
             { "boot", "locachy-boot", 0 },
             { "app-rollback", N_("roll back %s"), 1 },
         };

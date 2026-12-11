@@ -15777,6 +15777,10 @@ msgid "Mirrors ranked."
 msgstr ""
 
 #: progs/settings.c
+msgid "Package keyring rebuilt and verified."
+msgstr ""
+
+#: progs/settings.c
 msgid "Repositories changed: the next update moves the packages."
 msgstr ""
 
@@ -15788,6 +15792,11 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "Some mirror lists were not ranked; see %s."
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "Package keyring rebuild failed; see %s."
 msgstr ""
 
 #: progs/settings.c
@@ -16840,6 +16849,10 @@ msgid "Rank mirrors automatically"
 msgstr ""
 
 #: progs/settings.c
+msgid "Package keyring"
+msgstr ""
+
+#: progs/settings.c
 msgid "Delete or Enter: forget this choice so the next AUR build asks again."
 msgstr ""
 
@@ -17495,6 +17508,24 @@ msgstr ""
 #: progs/settings.c
 #, c-format
 msgid "ranking: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "rebuilding: %s"
+msgstr ""
+
+#: progs/settings.c
+#, c-format
+msgid "verified %s"
+msgstr ""
+
+#: progs/settings.c
+msgid "not verified here yet"
+msgstr ""
+
+#: progs/settings.c
+msgid "(Enter: rebuild & verify)"
 msgstr ""
 
 #: progs/settings.c
@@ -18157,6 +18188,12 @@ msgid "Enter: rank the mirrors from here again (reflector, rate-mirrors)."
 msgstr ""
 
 #: progs/settings.c
+msgid ""
+"Enter: rebuild the package keyring, update keyring packages, and verify all "
+"repositories."
+msgstr ""
+
+#: progs/settings.c
 msgid "Enter: press a new lock key   Delete: none"
 msgstr ""
 
@@ -18235,6 +18272,10 @@ msgstr ""
 
 #: progs/settings.c
 msgid "Rebuilding LOCachy with the selected CPU optimization in background..."
+msgstr ""
+
+#: progs/settings.c
+msgid "Rebuilding and verifying the package keyring..."
 msgstr ""
 
 #: progs/settings.c

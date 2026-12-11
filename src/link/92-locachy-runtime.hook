@@ -1,0 +1,28 @@
+# /etc/pacman.d/hooks/92-locachy-runtime.hook (make.sh): apply runtime system
+# changes (udev rules, D-Bus system bus configuration, sysctl, binfmt,
+# modules-load) after a package transaction. Arch's upstream systemd-hook skips
+# these when PID 1 is not systemd; locachy-runtime-hook runs the same upstream
+# tools under LOCachy's PID 1 and skips cleanly in chroots/containers or under
+# systemd.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/udev/rules.d/*
+Target = etc/udev/rules.d/*
+Target = usr/share/dbus-1/system.d/*.conf
+Target = etc/dbus-1/system.d/*.conf
+Target = usr/share/dbus-1/system-services/*.service
+Target = usr/lib/sysctl.d/*.conf
+Target = etc/sysctl.d/*.conf
+Target = usr/lib/binfmt.d/*.conf
+Target = etc/binfmt.d/*.conf
+Target = usr/lib/modules-load.d/*.conf
+Target = etc/modules-load.d/*.conf
+
+[Action]
+Description = LOCachy: applying runtime configuration changes...
+When = PostTransaction
+Exec = /usr/local/lib/locachy/locachy-runtime-hook
+NeedsTargets

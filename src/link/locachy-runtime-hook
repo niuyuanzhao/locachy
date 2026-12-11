@@ -1,0 +1,102 @@
+#!/bin/sh
+# locachy-runtime-hook: PostTransaction hook (92-locachy-runtime.hook) that
+# applies runtime configuration changes Arch's systemd-hook skips when PID 1 is
+# not systemd: udev rules, system D-Bus configuration, sysctl, binfmt and
+# modules-load. Reads changed target paths from stdin (NeedsTargets) and runs
+# each needed upstream tool once. Skips cleanly in chroots/containers or when
+# booted under systemd (so upstream systemd-hook is never duplicated).
+set -eu
+
+# Test-only path overrides: ignored in production unless LOCACHY_RUNTIME_HOOK_TEST=1.
+if [ "${LOCACHY_RUNTIME_HOOK_TEST:-0}" = 1 ]; then
+    UDEV_SOCKET=${LOCACHY_TEST_UDEV_SOCKET:-/run/udev/control}
+    UDEV_NO_TRIGGER=${LOCACHY_TEST_UDEV_NO_TRIGGER:-/etc/systemd/do-not-udevadm-trigger-on-update}
+    DBUS_SOCKET=${LOCACHY_TEST_DBUS_SOCKET:-/run/dbus/system_bus_socket}
+    BINFMT_DIR=${LOCACHY_TEST_BINFMT_DIR:-/proc/sys/fs/binfmt_misc}
+    SYSTEMD_SYSCTL=${LOCACHY_TEST_SYSTEMD_SYSCTL:-/usr/lib/systemd/systemd-sysctl}
+    SYSTEMD_BINFMT=${LOCACHY_TEST_SYSTEMD_BINFMT:-/usr/lib/systemd/systemd-binfmt}
+    SYSTEMD_MODLOAD=${LOCACHY_TEST_SYSTEMD_MODLOAD:-/usr/lib/systemd/systemd-modules-load}
+else
+    UDEV_SOCKET=/run/udev/control
+    UDEV_NO_TRIGGER=/etc/systemd/do-not-udevadm-trigger-on-update
+    DBUS_SOCKET=/run/dbus/system_bus_socket
+    BINFMT_DIR=/proc/sys/fs/binfmt_misc
+    SYSTEMD_SYSCTL=/usr/lib/systemd/systemd-sysctl
+    SYSTEMD_BINFMT=/usr/lib/systemd/systemd-binfmt
+    SYSTEMD_MODLOAD=/usr/lib/systemd/systemd-modules-load
+fi
+
+# Skip offline roots/chroots (matching upstream systemd-hook) and systems
+# booted under systemd (where upstream systemd-hook already applies these).
+if [ "${LOCACHY_RUNTIME_HOOK_TEST:-0}" != 1 ] && [ ! -r /proc/1/comm ]; then
+    exit 0
+fi
+if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --chroot >/dev/null 2>&1; then
+    exit 0
+fi
+if command -v systemd-notify >/dev/null 2>&1 && systemd-notify --booted >/dev/null 2>&1; then
+    exit 0
+fi
+
+do_udev=0
+do_dbus=0
+do_sysctl=0
+do_binfmt=0
+do_modload=0
+
+while IFS= read -r target; do
+    case "$target" in
+        usr/lib/udev/rules.d/*|etc/udev/rules.d/*)
+            do_udev=1
+            ;;
+        usr/share/dbus-1/system.d/*.conf|etc/dbus-1/system.d/*.conf|usr/share/dbus-1/system-services/*.service)
+            do_dbus=1
+            ;;
+        usr/lib/sysctl.d/*.conf|etc/sysctl.d/*.conf)
+            do_sysctl=1
+            ;;
+        usr/lib/binfmt.d/*.conf|etc/binfmt.d/*.conf)
+            do_binfmt=1
+            ;;
+        usr/lib/modules-load.d/*.conf|etc/modules-load.d/*.conf)
+            do_modload=1
+            ;;
+    esac
+done
+
+run_warn() {
+    label=$1
+    shift
+    rc=0
+    "$@" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf 'locachy-runtime-hook: warning: %s failed (status %d)\n' "$label" "$rc" >&2
+    fi
+}
+
+if [ "$do_udev" -eq 1 ] && [ -S "$UDEV_SOCKET" ] && command -v udevadm >/dev/null 2>&1; then
+    run_warn "udevadm control --reload" udevadm control --reload
+    if [ ! -e "$UDEV_NO_TRIGGER" ]; then
+        run_warn "udevadm trigger -c change" udevadm trigger -c change
+        run_warn "udevadm settle" udevadm settle --timeout=15
+    fi
+fi
+
+if [ "$do_dbus" -eq 1 ] && [ -S "$DBUS_SOCKET" ] && command -v dbus-send >/dev/null 2>&1; then
+    run_warn "dbus-send ReloadConfig" dbus-send --system --print-reply --reply-timeout=2000 \
+        --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig >/dev/null
+fi
+
+if [ "$do_sysctl" -eq 1 ] && [ -x "$SYSTEMD_SYSCTL" ]; then
+    run_warn "systemd-sysctl" "$SYSTEMD_SYSCTL"
+fi
+
+if [ "$do_binfmt" -eq 1 ] && [ -x "$SYSTEMD_BINFMT" ] && [ -d "$BINFMT_DIR" ]; then
+    run_warn "systemd-binfmt" "$SYSTEMD_BINFMT"
+fi
+
+if [ "$do_modload" -eq 1 ] && [ -x "$SYSTEMD_MODLOAD" ]; then
+    run_warn "systemd-modules-load" "$SYSTEMD_MODLOAD"
+fi
+
+exit 0

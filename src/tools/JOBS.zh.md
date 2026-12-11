@@ -28,6 +28,7 @@
 | `repos-rank` | `locachy-repos rank` | 无 |
 | `repos-rank-due` | `locachy-repos rank --due` | 无（定期排序，`service_repos_rank`：见 tools/UPDATES.zh.md） |
 | `repos-set` | `locachy-repos apply --set` | `core`、`extra` 或 `multilib`，加 `=on` 或 `=off` |
+| `repos-keyring` | `locachy-repos keyring` | 无（重建 pacman 密钥环、更新密钥环软件包并校验全部软件源；领域为 `packages`） |
 | `boot` | `locachy-boot` | 无、`--luks`、`--register-only` 或 `--winmaint-shrink` |
 | `locachy-rebuild` | `locachy-pkg rebuild` | 无或 `--force` |
 | `locachy-source` | `locachy-pkg source-update` | 无 |
@@ -120,7 +121,7 @@
 | `cancel ID confirm` | `ok stopping` |
 | `drain EPOCH` | （仅限进程 1）在没有任何已接受、排队或运行中的任务之前不回复，之后回复 `drained EPOCH`；期间所有 `submit` 都被拒绝 |
 
-任何请求都可能得到 `error 原因`（未知 ID、格式错误）。“行”为 `ID 种类 状态 状态码 位置 来源 参数 最后一行 领域`，以制表符分隔：状态码结束前为 -1（128 + N：信号 N），位置 0 为运行中、N 为排队、-1 为已结束，参数以空格分隔，最后一行为其输出的最后一行，领域取自服务的种类表：`firmware`（其工具持有 `/run/locachy/firmware.lock`：`fw-*`、`bios-set`、`spi-*` 与 `gpu-graphics-mux`）、`packages`（宿主上的 pacman 事务：`locachy-pkg` 的各种类与 `app-host-build`）或 `system`（其余所有种类）。`jobs_mine` 按领域跟踪任务；读到不带领域字段的行（旧版服务）时，退回按种类名判断。
+任何请求都可能得到 `error 原因`（未知 ID、格式错误）。“行”为 `ID 种类 状态 状态码 位置 来源 参数 最后一行 领域`，以制表符分隔：状态码结束前为 -1（128 + N：信号 N），位置 0 为运行中、N 为排队、-1 为已结束，参数以空格分隔，最后一行为其输出的最后一行，领域取自服务的种类表：`firmware`（其工具持有 `/run/locachy/firmware.lock`：`fw-*`、`bios-set`、`spi-*` 与 `gpu-graphics-mux`）、`packages`（宿主上的 pacman 事务：`locachy-pkg` 的各种类、`repos-keyring` 与 `app-host-build`）或 `system`（其余所有种类）。`jobs_mine` 按领域跟踪任务；读到不带领域字段的行（旧版服务）时，退回按种类名判断。
 
 `base/include/jobs.h`（`base/jobs.c`，链接进各程序，不进入进程 1）封装了它：`jobs_submit`、`jobs_list`、`jobs_status`、`jobs_log`、`jobs_cancel`、`jobs_mine`（本程序跟踪的任务：按去掉 `-window` 后的名字匹配的自身任务，以及同一领域内所有运行中或排队中的任务，使 `packages`、`settings` 与 `firmware` 互相感知彼此的活动任务）、`jobs_pending`。`locachy-pkg` 与 `locachy-repos` 在执行变更操作时还会持有 `/run/locachy/pkg.lock`，避免 root 终端直接运行命令与正在执行的队列任务冲突。
 
@@ -168,7 +169,7 @@ SIGTERM（进程 1 结束该服务、其行从 rc.conf 删除时）只结束服�
 |---|---|---|---|
 | settings | `locachy-pkg install/remove`、dlib 切换 | 是 | pacman 事务及其后的重建：数分钟 |
 | settings | `locachy-pkg kernel select / headers` | 是 | pacman 事务和启动镜像 |
-| settings | `locachy-repos apply --set`、`rank` | 是 | 改写 pacman 配置、检查声明的软件包、联网为镜像排序 |
+| settings | `locachy-repos apply --set`、`rank`、`keyring` | 是 | 改写 pacman 配置、检查声明的软件包、联网为镜像排序，或重建并更新软件包密钥环 |
 | settings | `locachy-boot` | 是 | 写 ESP；pacman 的钩子也会运行它，不能与事务重叠 |
 | settings | `locachy-tpm enroll`、Secure Boot 密钥 | 是 | 终端只收集口令并保留密钥选择；变更和嵌套启动镜像重建属于同一个系统任务 |
 | settings | fwupd 报告、`tailscale up --qr`、howdy 及其摄像头、bluetui | 否 | 交互报告或设备交互 |

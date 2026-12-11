@@ -158,7 +158,7 @@ class Files(unittest.TestCase):
         lists = self.d / "pacman.d"
         lists.mkdir()
         private = [self.conf, self.rc, lists / "mirrorlist", lists / "cachyos-v3-mirrorlist",
-                   lists / "alhp-mirrorlist.locachy-old"]
+                   lists / "alhp-mirrorlist.locachy-old", lists / r.KEYRING_RECORD]
         for f in private[2:]:
             f.write_text("Server = https://old.example/$repo/os/$arch\n")
         other = lists / "custom-mirrorlist"  # not its file
@@ -623,6 +623,279 @@ class AlhpOrder(unittest.TestCase):
         self.assertEqual(asked[0][-1], "https://a.example/alhp/" + r.ALHP_TEST)
         self.assertIn("0-0", asked[0])
         self.assertFalse(any(a.startswith("-") and "I" in a for a in asked[0]), asked[0])  # no HEAD
+
+
+class Keyring(unittest.TestCase):
+    """locachy-repos keyring and status keyring reporting."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="repos-keyring-", dir=SCRATCH)
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.mirrors = self.d / "pacman.d"
+        self.mirrors.mkdir()
+        self.keyrings = self.d / "keyrings"
+        self.keyrings.mkdir()
+        self.dbpath = self.d / "db"
+        (self.dbpath / "local").mkdir(parents=True)
+        self.check_db = self.d / "checkupdates"
+        self.gnupg = self.d / "gnupg"
+        self.gnupg.mkdir()
+        self.conf = self.d / "pacman.conf"
+        self.conf.write_text(
+            "[options]\n"
+            "SigLevel = Required DatabaseOptional\n"
+            "\n"
+            "[core]\n"
+            "Server = https://repo-a.example/$repo/os/$arch\n"
+            "\n"
+            "[cachyos]\n"
+            "Server = https://repo-b.example/$repo/os/$arch\n"
+        )
+        self.rc = self.d / "rc.conf"
+        self.rc.write_text("")
+        for name, value in (("RC_CONF", str(self.rc)), ("PACMAN_CONF", str(self.conf)),
+                            ("in_net", lambda cmd: list(cmd))):
+            p = mock.patch.object(r, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _make_args(self, **overrides):
+        defaults = dict(
+            config=str(self.conf),
+            dir=str(self.mirrors),
+            keyrings=str(self.keyrings),
+            dbpath=str(self.dbpath),
+            check_db=str(self.check_db),
+            no_wkd=True,
+            no_refresh=False,
+        )
+        defaults.update(overrides)
+        return type("Args", (), defaults)()
+
+    @staticmethod
+    def _fake_vercmp(a, b):
+        pa, pb = [int(x) if x.isdigit() else x for x in a.replace("-", ".").split(".")], \
+                 [int(x) if x.isdigit() else x for x in b.replace("-", ".").split(".")]
+        return (pa > pb) - (pa < pb)
+
+    def test_status_emits_keyring_timestamp_and_empty_when_absent(self):
+        import io
+        status_args = type("Args", (), {"dir": str(self.mirrors)})()
+        with mock.patch.object(r, "recorded", lambda name, default="": "x86-64" if name == "level" else default), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(r.cmd_status(status_args), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("keyring\t", lines)
+
+        (self.mirrors / r.KEYRING_RECORD).write_text(json.dumps({"at": "2026-12-11 09:30", "time": 1800000000}) + "\n")
+        with mock.patch.object(r, "recorded", lambda name, default="": "x86-64" if name == "level" else default), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(r.cmd_status(status_args), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("keyring\t2026-12-11 09:30", lines)
+
+    def test_keyring_happy_path_upgrades_outdated_package_and_writes_record(self):
+        import contextlib
+        import io
+        import subprocess
+        import types
+
+        fetched_calls = []
+        pacman_runs = []
+
+        def fake_fetch_merged(config, dbpath, **kwargs):
+            fetched_calls.append((config, dbpath, kwargs))
+            os.makedirs(os.path.join(dbpath, "sync"), exist_ok=True)
+            if kwargs.get("merge_view"):
+                kwargs["merge_view"]()
+            return {}
+
+        fake_stack = types.SimpleNamespace(
+            rebuild_gpgdir=mock.Mock(return_value=["archlinux", "cachyos"]),
+            keyring_packages=mock.Mock(return_value=["archlinux-keyring", "cachyos-keyring"]),
+            damaged_keyring_packages=mock.Mock(return_value=[]),
+            fetch_merged=mock.Mock(side_effect=fake_fetch_merged),
+            local_db_records=mock.Mock(return_value={
+                "archlinux-keyring": {"version": "20260101-1"},
+                "cachyos-keyring": {"version": "20260501-1"},
+            }),
+            vercmp=self._fake_vercmp,
+            repositories=mock.Mock(return_value=["core", "cachyos"]),
+            merge=mock.Mock(return_value={}),
+            place_db_with_sig=mock.Mock(),
+        )
+        fake_install_keys = types.SimpleNamespace(ensure_alhp_keyring=mock.Mock(return_value=True))
+        fake_tx = types.SimpleNamespace(
+            real_database_lock=contextlib.contextmanager(lambda _db: (yield)),
+            with_local=lambda cmd, real_local, private_local: ["WITH_LOCAL", str(real_local), str(private_local), *cmd],
+        )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["pacman-conf", "--config"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=str(self.gnupg) + "\n", stderr="")
+            if cmd[:2] == ["pacman", "-Sl"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout="core archlinux-keyring 20261201-1\ncachyos cachyos-keyring 20260501-1\n",
+                    stderr="",
+                )
+            if cmd and cmd[0] == "WITH_LOCAL":
+                pacman_runs.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
+
+        old_umask = os.umask(0o077)
+        try:
+            with mock.patch.dict(sys.modules, {
+                "locachy_stack": fake_stack,
+                "locachy_install_keys": fake_install_keys,
+                "locachy_transaction": fake_tx,
+            }), mock.patch.object(r.subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                rc = r.cmd_keyring(self._make_args())
+        finally:
+            os.umask(old_umask)
+
+        self.assertEqual(rc, 0)
+        fake_stack.rebuild_gpgdir.assert_called_once()
+        self.assertEqual(len(pacman_runs), 1)
+        self.assertIn("archlinux-keyring", pacman_runs[0])
+        self.assertNotIn("cachyos-keyring", pacman_runs[0])
+        self.assertIn("--needed", pacman_runs[0])
+        self.assertGreaterEqual(len(fetched_calls), 2)
+        rec_path = self.mirrors / r.KEYRING_RECORD
+        self.assertTrue(rec_path.is_file())
+        self.assertEqual(rec_path.stat().st_mode & 0o777, 0o644)
+        rec = json.loads(rec_path.read_text())
+        self.assertEqual(rec["keyrings"], ["archlinux", "cachyos"])
+        self.assertEqual(rec["packages"], ["archlinux-keyring"])
+        self.assertTrue(rec["at"])
+
+    def test_keyring_bootstrap_upgrades_from_working_repo_then_verifies_all(self):
+        import contextlib
+        import io
+        import subprocess
+        import types
+
+        state = {"upgraded": False}
+        pacman_runs = []
+
+        def fake_fetch_merged(config, dbpath, **kwargs):
+            repos_arg = kwargs.get("repos")
+            if repos_arg == ["core"]:
+                raw_sync = os.path.join(kwargs["raw_dir"], "sync")
+                os.makedirs(raw_sync, exist_ok=True)
+                (Path(raw_sync) / "core.db").write_bytes(b"core-db")
+                return {}
+            if repos_arg == ["cachyos"]:
+                raise RuntimeError("error: cachyos: signature from rotated key is unknown trust")
+            if not state["upgraded"]:
+                raise RuntimeError("error: cachyos: signature from rotated key is unknown trust")
+            if kwargs.get("merge_view"):
+                kwargs["merge_view"]()
+            return {}
+
+        def fake_place(src, dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            Path(dst).write_bytes(Path(src).read_bytes())
+
+        fake_stack = types.SimpleNamespace(
+            rebuild_gpgdir=mock.Mock(return_value=["archlinux", "cachyos"]),
+            keyring_packages=mock.Mock(return_value=["cachyos-keyring"]),
+            damaged_keyring_packages=mock.Mock(return_value=["cachyos-keyring"]),
+            fetch_merged=mock.Mock(side_effect=fake_fetch_merged),
+            local_db_records=mock.Mock(return_value={"cachyos-keyring": {"version": "20260101-1"}}),
+            vercmp=self._fake_vercmp,
+            repositories=mock.Mock(return_value=["core", "cachyos"]),
+            merge=mock.Mock(return_value={}),
+            place_db_with_sig=mock.Mock(side_effect=fake_place),
+        )
+        fake_install_keys = types.SimpleNamespace(ensure_alhp_keyring=mock.Mock(return_value=True))
+        fake_tx = types.SimpleNamespace(
+            real_database_lock=contextlib.contextmanager(lambda _db: (yield)),
+            with_local=lambda cmd, real_local, private_local: ["WITH_LOCAL", str(real_local), str(private_local), *cmd],
+        )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["pacman-conf", "--config"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=str(self.gnupg) + "\n", stderr="")
+            if cmd[:2] == ["pacman", "-Sl"]:
+                # Conf must preserve SigLevel = Required DatabaseOptional untouched.
+                conf_file = cmd[cmd.index("--config") + 1]
+                conf_body = Path(conf_file).read_text()
+                self.assertIn("SigLevel = Required DatabaseOptional", conf_body)
+                self.assertIn("[core]", conf_body)
+                self.assertNotIn("[cachyos]", conf_body)
+                return subprocess.CompletedProcess(cmd, 0, stdout="core cachyos-keyring 20260101-1\n", stderr="")
+            if cmd and cmd[0] == "WITH_LOCAL":
+                pacman_runs.append(cmd)
+                state["upgraded"] = True
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
+
+        with mock.patch.dict(sys.modules, {
+            "locachy_stack": fake_stack,
+            "locachy_install_keys": fake_install_keys,
+            "locachy_transaction": fake_tx,
+        }), mock.patch.object(r.subprocess, "run", side_effect=fake_run), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            rc = r.cmd_keyring(self._make_args())
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(pacman_runs), 1)
+        # Damaged package must reinstall without --needed.
+        self.assertIn("cachyos-keyring", pacman_runs[0])
+        self.assertNotIn("--needed", pacman_runs[0])
+        rec = json.loads((self.mirrors / r.KEYRING_RECORD).read_text())
+        self.assertEqual(rec["packages"], ["cachyos-keyring"])
+
+    def test_keyring_fail_closed_when_final_verification_fails(self):
+        import contextlib
+        import io
+        import subprocess
+        import types
+
+        fake_stack = types.SimpleNamespace(
+            rebuild_gpgdir=mock.Mock(return_value=["archlinux"]),
+            keyring_packages=mock.Mock(return_value=[]),
+            damaged_keyring_packages=mock.Mock(return_value=[]),
+            fetch_merged=mock.Mock(side_effect=RuntimeError("error: core: signature from unknown key is invalid")),
+            local_db_records=mock.Mock(return_value={}),
+            vercmp=self._fake_vercmp,
+            repositories=mock.Mock(return_value=["core"]),
+            merge=mock.Mock(return_value={}),
+            place_db_with_sig=mock.Mock(),
+        )
+        fake_install_keys = types.SimpleNamespace(ensure_alhp_keyring=mock.Mock(return_value=True))
+        fake_tx = types.SimpleNamespace(
+            real_database_lock=contextlib.contextmanager(lambda _db: (yield)),
+            with_local=lambda cmd, real_local, private_local: cmd,
+        )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["pacman-conf", "--config"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=str(self.gnupg) + "\n", stderr="")
+            raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
+
+        with mock.patch.dict(sys.modules, {
+            "locachy_stack": fake_stack,
+            "locachy_install_keys": fake_install_keys,
+            "locachy_transaction": fake_tx,
+        }), mock.patch.object(r.subprocess, "run", side_effect=fake_run), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = r.cmd_keyring(self._make_args())
+
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.mirrors / r.KEYRING_RECORD).exists())
+        stderr_text = err.getvalue()
+        self.assertIn("UTC", stderr_text)
+        self.assertIn("pacman-key --recv-keys <FPR>", stderr_text)
+        self.assertIn("pacman-key --lsign-key <FPR>", stderr_text)
+        self.assertIn("locachy-pkg source-update", stderr_text)
 
 
 if __name__ == "__main__":

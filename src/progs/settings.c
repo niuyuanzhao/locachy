@@ -2482,16 +2482,17 @@ static const char *const repo_labels[] = {
 };
 #define NREPO_SECTIONS ((int)(sizeof repo_sections / sizeof repo_sections[0]))
 static int repo_on[NREPO_SECTIONS];
-static char repo_ranked[64], repo_next[40], repos_what[24];
+static char repo_ranked[64], repo_next[40], repo_keyring[64], repos_what[24];
 
 static void load_repos(void)
 {
     char out[1024], *cur = out, *f[3];
     char *const cmd[] = { LOCACHY_REPOS, "status", NULL };
     command_output(cmd, out, sizeof out);
-    repo_ranked[0] = repo_next[0] = '\0';
+    repo_ranked[0] = repo_next[0] = repo_keyring[0] = '\0';
     for (int n; (n = base_tsv_next(&cur, f, 3)) >= 2;) {
         if (strcmp(f[0], "next") == 0) base_copy_z(repo_next, sizeof repo_next, f[1]);
+        else if (strcmp(f[0], "keyring") == 0) base_copy_z(repo_keyring, sizeof repo_keyring, f[1]);
         for (int i = 0; i < NREPO_SECTIONS; i++)
             if (strcmp(f[0], repo_sections[i]) == 0) repo_on[i] = strcmp(f[1], "on") == 0;
         if (strcmp(f[0], "ranked") == 0 && f[1][0])
@@ -2503,8 +2504,9 @@ static void start_repos_job(const char *what)
 {
     const char *const set[] = { what, NULL };
     char why[256] = "";
-    int id = 0, position = 0, rank = strcmp(what, "rank") == 0;
-    repos_job = jobs_submit(rank ? "repos-rank" : "repos-set", rank ? NULL : set, &id, &position, why, sizeof why) == 0 ? id : 0;
+    int id = 0, position = 0, rank = strcmp(what, "rank") == 0, keyring = strcmp(what, "keyring") == 0;
+    const char *kind = rank ? "repos-rank" : keyring ? "repos-keyring" : "repos-set";
+    repos_job = jobs_submit(kind, rank || keyring ? NULL : set, &id, &position, why, sizeof why) == 0 ? id : 0;
     if (!repos_job) say("settings: locachy-repos %s: %s", what, why);
     base_copy_z(repos_what, sizeof repos_what, what);
 }
@@ -2975,7 +2977,7 @@ enum setting_id {
     SR_FC_CAMERA, SR_FC_ADD, SR_FC_IR, SR_RCLONE, SR_RCLONE_ENABLE, SR_RCLONE_CONFIG,
     SR_LANG, SR_HOST, SR_IME, SR_IME_ZH, SR_IME_EN, SR_TPM, SR_SB, SR_HSI, SR_LOCK_MODE, SR_DURESS, SR_DURESS_ENABLE,
     SR_BRI, SR_MACH, SR_UPD, SR_UPD_BRANCH, SR_APPS_SOURCE, SR_APPS_BRANCH, SR_APPS_CATALOG,
-    SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO, SR_AUR_PROVIDER,
+    SR_BOOT, SR_BOOT_ARGS, SR_BOOT_IMAGE, SR_BOOT_KERNEL, SR_BOOT_HEADERS, SR_OPT, SR_REPO, SR_MIRRORS, SR_RANK_AUTO, SR_KEYRING, SR_AUR_PROVIDER,
     SR_TNET, SR_CIRC, SR_CIRC_WIDTH, SR_CIRC_DWELL, SR_MID_SCROLL, SR_CLICKS, SR_IMEK, SR_SYSTEM_KEYMAP, SR_KB,
     SR_BAT_PAGE, SR_BAT_ADAPTIVE, SR_BAT_FULL, SR_BAT_THRESH, SR_HWINFO, SR_HWCOPY, SR_NMTUI, SR_EXTD,
     SR_CPU_OPT, SR_BLANK, SR_BLANK_AFTER, SR_POWER_PROFILE, SR_ZRAM, SR_SEARCH_KEY, SR_TABLET_KEY, SR_SEARCH_SVC, SR_SEARCH_DOCS,
@@ -5468,7 +5470,7 @@ static void storage_cycle_compute(int dir)
  * prefix; jobs sharing a slot share one completion and refresh policy. */
 static const struct job_slot_spec {
     int *slot;
-    const char *kinds[3];
+    const char *kinds[4];
     const char *wait;
     void (*check)(void), (*refresh)(void);
     const char *ok, *fail_last, *fail_log, *subject;
@@ -5476,7 +5478,7 @@ static const struct job_slot_spec {
     size_t wsize;
 } settings_job_slots[] = {
     { &pkg_job, { "kernel-*", "pkg-*" }, .check = pkg_check },
-    { &repos_job, { "repos-rank", "repos-rank-due", "repos-set" }, .wait = NULL },
+    { &repos_job, { "repos-rank", "repos-rank-due", "repos-set", "repos-keyring" }, .wait = NULL },
     { &boot_job, { "boot" }, .refresh = refresh_boot_made,
       .ok = N_("Boot image made: the next start uses it."), .fail_log = N_("Could not make the boot image; see %s.") },
     { &tpm_job, { "tpm-*", "secure-boot" }, .refresh = load_tpm_status,
@@ -5518,11 +5520,15 @@ static void poll_settings_jobs(const int *only)
         if (!*s->slot || (only && s->slot != only)) continue;
         if (s->check) s->check();
         else if (s->slot == &repos_job) {
-            int rank = strcmp(repos_what, "rank") == 0;
+            int rank = strcmp(repos_what, "rank") == 0, keyring = strcmp(repos_what, "keyring") == 0;
             (void)poll_job(&repos_job, load_repos,
-                           rank ? N_("Mirrors ranked.") : N_("Repositories changed: the next update moves the packages."),
-                           rank ? NULL : "%s",
-                           rank ? N_("Some mirror lists were not ranked; see %s.") : N_("Could not change the repositories; see %s."));
+                           rank ? N_("Mirrors ranked.") :
+                           keyring ? N_("Package keyring rebuilt and verified.") :
+                           N_("Repositories changed: the next update moves the packages."),
+                           rank || keyring ? NULL : "%s",
+                           rank ? N_("Some mirror lists were not ranked; see %s.") :
+                           keyring ? N_("Package keyring rebuild failed; see %s.") :
+                           N_("Could not change the repositories; see %s."));
         } else if (s->subject) {
             int st = poll_job(s->slot, s->refresh, NULL, s->fail_last, NULL);
             if (st > 0) noticef(_(s->ok), s->subject);
@@ -5570,7 +5576,9 @@ static void adopt_jobs(void)
                     if (prefix ? strncmp(r->kind, kind, --len) != 0 : strcmp(r->kind, kind) != 0) continue;
                     *s->slot = r->id;
                     if (s->what) base_copy_z(s->what, s->wsize, r->kind + len);
-                    else if (s->slot == &repos_job) base_copy_z(repos_what, sizeof repos_what, !strcmp(r->kind, "repos-set") ? r->args : "rank");
+                    else if (s->slot == &repos_job)
+                        base_copy_z(repos_what, sizeof repos_what,
+                                    !strcmp(r->kind, "repos-set") ? r->args : !strcmp(r->kind, "repos-keyring") ? "keyring" : "rank");
                     else if (s->slot == &winiso_job) {
                         const char *lg = strstr(r->args, "--lang ");
                         if (lg) snprintf(winiso_job_lang, sizeof winiso_job_lang, "%.20s", lg + 7);
@@ -6217,6 +6225,7 @@ static const struct setting_row setting_rows[] = {
     ROW(REPO, REPOS, CYCLE_RC, CHOICE, NULL, .provider = SP_REPO),
     ACTION(MIRRORS, REPOS, ACTION, N_("Mirrors"), NULL),
     ROW(RANK_AUTO, REPOS, CYCLE_RC, CHOICE, N_("Rank mirrors automatically")),
+    ACTION(KEYRING, REPOS, ACTION, N_("Package keyring"), NULL),
     ROW(AUR_PROVIDER, AUR_PROV, ACTION, TEXT, NULL, .provider = SP_AUR_PROVIDER,
         .hint = N_("Delete or Enter: forget this choice so the next AUR build asks again.")),
     ROW(OPT, OPTIONAL, SERVICE_COMPONENT, TEXT, NULL, .provider = SP_MODULE),
@@ -6794,7 +6803,8 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
         return;
     }
     case SR_REPO:
-    case SR_MIRRORS: {
+    case SR_MIRRORS:
+    case SR_KEYRING: {
         char progress[112] = "";
         if (repos_job) { job_progress(repos_job, vbuf, vsize); snprintf(progress, sizeof progress, "%.100s", vbuf[0] ? vbuf : "..."); }
         if (idx == SR_REPO) {
@@ -6803,6 +6813,14 @@ static void describe_domain(const struct setting_row *r, int i, struct setting_v
                 snprintf(vbuf, vsize, _("checking: %s"), progress);
                 describe_value(v, SV_TEXT, _(repo_labels[i]), vbuf, NULL);
             } else describe_value(v, SV_CHOICE, _(repo_labels[i]), repo_on[i] ? _("on") : _("off"), NULL);
+        } else if (idx == SR_KEYRING) {
+            if (repos_job && !strcmp(repos_what, "keyring")) snprintf(vbuf, vsize, _("rebuilding: %s"), progress);
+            else {
+                char kr[112];
+                snprintf(kr, sizeof kr, repo_keyring[0] ? _("verified %s") : "%s", repo_keyring[0] ? repo_keyring : _("not verified here yet"));
+                snprintf(vbuf, vsize, "%s   %s", kr, _("(Enter: rebuild & verify)"));
+            }
+            describe_text(v, vbuf);
         } else if (repos_job && !strcmp(repos_what, "rank")) { snprintf(vbuf, vsize, _("ranking: %s"), progress); describe_text(v, vbuf); }
         else {
             char rk[112];
@@ -7725,7 +7743,7 @@ static void row_hint_text(int idx, char *out, size_t size)
     else if (id == SR_TABLET_INPUT && !internal_input_cfg[0]) base_copy_z(out, size, _("No built-in devices are declared in the machine profile (internal_input)."));
     else if (id == SR_GPU_GRAPHICS) base_copy_z(out, size, gpu_graphics_auto ? _("automatic; keeps explicit display-card choices") : _("off; leaves existing routing unchanged"));
     else if (id == SR_TZ) base_copy_z(out, size, tz_auto && zone_paused() ? _("Automatic paused: Tor carries the network, so ipinfo.io is not asked. Enter: choose a zone.") : _("Enter: choose the time zone."));
-    else if (id == SR_MIRRORS) base_copy_z(out, size, repos_job ? _("Wait: the repositories' job is still running.") : pkg_job ? _("Wait: a package job is still running.") : _("Enter: rank the mirrors from here again (reflector, rate-mirrors)."));
+    else if (id == SR_MIRRORS || id == SR_KEYRING) base_copy_z(out, size, repos_job ? _("Wait: the repositories' job is still running.") : pkg_job ? _("Wait: a package job is still running.") : id == SR_MIRRORS ? _("Enter: rank the mirrors from here again (reflector, rate-mirrors).") : _("Enter: rebuild the package keyring, update keyring packages, and verify all repositories."));
     else if (id == SR_LOCK_KEY) base_copy_z(out, size, auto_lock ? _("Enter: press a new lock key   Delete: none (auto-lock still locks)") : _("Enter: press a new lock key   Delete: none"));
     else if (id == SR_TPM) base_copy_z(out, size, lock_high ? _("TPM disk auto-unlock is off at high threat level: the disk asks for its passphrase at power-on.") : _("Enter: bind LUKS2 auto-unlock to TPM (1.2 or 2.0)   Delete: unbind"));
     else if (id == SR_BAT_FULL) { const char *why = power_full_unavailable(); base_copy_z(out, size, why ? why : _("Enter: allow a full charge until unplugged or for up to 24 hours.")); }
@@ -7789,8 +7807,8 @@ static int action_domain(const struct setting_row *r, int slot, int key)
     } else if (enter && id == SR_SYSTEM_KEYMAP) pick_keymap(NULL);
     else if ((enter || del) && id == SR_KB) {
         if (enter) pick_keymap(&keyboards_seen[slot]); else set_keyboard_keymap(&keyboards_seen[slot], NULL);
-    } else if (enter && (id == SR_BOOT_KERNEL || id == SR_CPU_OPT || id == SR_MIRRORS)) {
-        if (pkg_job || repos_job) set_notice(id == SR_MIRRORS && repos_job ? _("Wait: the repositories' job is still running.") : _("Wait: a package job is still running."));
+    } else if (enter && (id == SR_BOOT_KERNEL || id == SR_CPU_OPT || id == SR_MIRRORS || id == SR_KEYRING)) {
+        if (pkg_job || repos_job) set_notice((id == SR_MIRRORS || id == SR_KEYRING) && repos_job ? _("Wait: the repositories' job is still running.") : _("Wait: a package job is still running."));
         else if (id == SR_BOOT_KERNEL) {
             char args[96];
             snprintf(args, sizeof args, "select %s", nkernel_choices ? kernel_choices[kernel_choice] : boot_kernel);
@@ -7800,8 +7818,9 @@ static int action_domain(const struct setting_row *r, int slot, int key)
             start_pkg_job("rebuild", "--force");
             set_notice(pkg_job ? _("Rebuilding LOCachy with the selected CPU optimization in background...") : _("Cannot start rebuild job."));
         } else {
-            start_repos_job("rank");
-            if (repos_job) set_notice(_("Ranking the mirrors (reflector, rate-mirrors)..."));
+            int keyring = id == SR_KEYRING;
+            start_repos_job(keyring ? "keyring" : "rank");
+            if (repos_job) set_notice(keyring ? _("Rebuilding and verifying the package keyring...") : _("Ranking the mirrors (reflector, rate-mirrors)..."));
             else noticef(_("Cannot run %s."), "locachy-repos");
         }
     } else if ((id == SR_TPM && enter) || (id == SR_SB && (enter || sc == 'm'))) {

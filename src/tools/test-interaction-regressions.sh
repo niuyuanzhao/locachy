@@ -465,11 +465,11 @@ build drives-eject -fsanitize=address,undefined "$src/tools/test-drives-eject.c"
 run drives-eject "$out/drives-eject" "$out/drives-eject-fixtures" "$src/link/locachy-storage"
 for test in gestures libinput audio-packages audio-client audio-isolation face-camera container-migration kernel-choice \
             boot-kernel root-boot-unit install installer-state apps-catalog host-app-build declare-packages efi init-unlock init-storage libpaper rclone \
-            local-packages local-build repos firmware pkg-sync libinput-tools upstream gate-errors; do
+            local-packages local-build repos stack-merge firmware pkg-sync libinput-tools upstream gate-errors; do
     # firmware (python): the C test above is the step firmware.
     check "${test/#firmware/firmware (python)}" python3 -B "$src/tools/test-$test.py" "$out"
 done
-for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session; do # no scratch directory
+for test in xwayland tpm jobs-routing rescue-dispatch rescue-storage rescue-link prepared-builder gaming-session runtime-hook; do # no scratch directory
     # prepared-builder: locachy-build refuses regression inputs below a group- or world-writable
     # directory (/tmp among them), so without XDG_RUNTIME_DIR its scratch (TMPDIR) is under OUT.
     base=

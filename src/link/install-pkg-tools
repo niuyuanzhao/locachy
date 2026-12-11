@@ -21,6 +21,8 @@ printf '%s\n' "$lib" >"$site/locachy.pth.new"
 chmod 644 "$site/locachy.pth.new"
 mv -f "$site/locachy.pth.new" "$site/locachy.pth"
 install -m 755 "$src/link/local-package-gate" "$lib/local-package-gate"
+install -m 755 "$src/link/locachy-runtime-hook" "$lib/locachy-runtime-hook"
+install -D -m 644 "$src/link/92-locachy-runtime.hook" /etc/pacman.d/hooks/92-locachy-runtime.hook
 # pacman.conf and the mirror lists readable by the build user again, where an
 # earlier locachy-repos left them root's alone.
 python3 -I /usr/local/bin/locachy-repos fix-modes || echo "install-pkg-tools: locachy-repos fix-modes failed" >&2

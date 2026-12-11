@@ -248,24 +248,31 @@ newer openssl was offered: the update then broke.
 `locachy_stack.py` applies the rule. It is used by:
 
 - Check and the plan. A bounded `pacman -Sy` with an explicit private DBPath
-  fetches the databases into `/var/lib/locachy/checkupdates`, each time whole:
-  they are dated at the epoch
-  first. pacman's refresh keeps a database that is newer than the mirror's copy,
-  and fetches the signature from the mirror it asks. When a stalled mirror fails
-  over to an older one, that older signature would be checked against the kept
-  database, and the Check would fail until a newer copy turned up. The stack's
-  view of them is `/var/lib/locachy/checkupdates/merged`. The updates, the
-  information shown and the search all read that view. ALHP's mirrors are ranked
-  mostly by speed (Mirror ranking, below), so an older mirror can still supply
-  the databases; the update then follows that mirror's data.
+  refreshes into a fresh empty staging directory under
+  `/var/lib/locachy/checkupdates`, then atomically replaces
+  `/var/lib/locachy/checkupdates/sync` once verified. Refreshing into a clean
+  staging directory prevents `libalpm` from validating stale local `.db`/`.db.sig`
+  or resuming leftover `.part` files. When a mirror answers HTTP 200 with a
+  mismatched database and signature (which `libalpm` does not fall back from),
+  `locachy_stack.py` visibly retries the affected repository against its next
+  configured mirror(s) without weakening `SigLevel`. The stack's view of them is
+  `/var/lib/locachy/checkupdates/merged`. The updates, the information shown and
+  the search all read that view. ALHP's mirrors are ranked mostly by speed
+  (Mirror ranking, below), so an older mirror can still supply the databases;
+  the update then follows that mirror's data.
 - Apply on the host. The merged databases replace `/var/lib/pacman/sync` under
   pacman's own lock and are recorded in `/var/lib/locachy/sync-published.json`.
-  Then `pacman -Su` runs on them. LOCachy never runs `pacman -Syu`: a raw refresh
-  would take the packages back out of the stack.
+  When a host update (or a disposable prepared build root) includes updates to
+  installed packages owning `/usr/share/pacman/keyrings/*.gpg`, those keyring
+  packages are upgraded first against the same verified snapshot so their
+  install scripts populate new keys before `pacman -Su` verifies the rest.
+  LOCachy never runs `pacman -Syu`: a raw refresh would take the packages back
+  out of the stack.
 - Fresh roots (`make-root.sh`). The databases are fetched aside and merged into
   the new system, which records them as its published set and installs with
   `pacman -S`.
-- The repository checks of `locachy-repos`, before a section is turned on or off.
+- The repository checks and keyring maintenance of `locachy-repos`, before a
+  section is turned on or off or when rebuilding the package trust chain.
 
 The merged databases are rewritten, so they carry no signature of their own. Their
 packages are still signature-checked: `SigLevel` is `Required DatabaseOptional`,
@@ -288,9 +295,42 @@ refused for that reason until its first update writes one.
 
 A build root (`locachy-build`) is a disposable copy of the host, not the
 installation, so the host's own hooks in `/etc/pacman.d/hooks` (this guard, the
-boot image, the rebuild) never run in it: a build's own pacman, installing build
-dependencies such as `dkms` for an AUR package, neither takes the host's package
-domain nor rebuilds the host.
+boot image, the rebuild, and `92-locachy-runtime.hook`) never run in it: a
+build's own pacman, installing build dependencies such as `dkms` for an AUR
+package, neither takes the host's package domain nor touches host services or
+rebuilds the host. On the live host (where LOCachy's PID 1 runs without
+systemd), `92-locachy-runtime.hook` (`locachy-runtime-hook`) runs the upstream
+tools skipped by `systemd-hook` when matching files change: `udevadm control
+--reload` (and trigger/settle unless disabled), system D-Bus `ReloadConfig`,
+`systemd-sysctl`, `systemd-binfmt`, and `systemd-modules-load`.
+
+## Package keyring maintenance
+
+`locachy-repos keyring` (system job `repos-keyring`, or **Package keyring** under
+Settings → Software Sources) maintains and repairs the pacman PGP trust chain
+without weakening `SigLevel` or importing unknown keys automatically:
+
+1. Restores missing verified non-packaged keyring files referenced by
+   `/etc/pacman.conf` (using the single checksum-verified source in
+   `locachy_install_keys.py`).
+2. Rebuilds `GPGDir` atomically in a sibling staging directory via
+   `pacman-key --init` and `pacman-key --populate` (covering every `*.gpg` in
+   `/usr/share/pacman/keyrings`), refreshes already-trusted root keys through
+   `locachy-net`, and swaps the rebuilt directory into place under pacman's
+   database lock with rollback on error.
+3. Discovers installed keyring packages dynamically (`pacman -Qoq
+   /usr/share/pacman/keyrings/*.gpg`), checks for file damage (`pacman -Qkk`),
+   and upgrades outdated or reinstalls damaged keyring packages inside a private
+   mount namespace (`with_local`, leaving `/var/lib/pacman/sync` intact). If a
+   full repository refresh fails because one repository requires a newer keyring
+   package hosted in another, each repository is checked individually under
+   strict `SigLevel` so verified repositories can upgrade the keyring packages
+   first.
+4. Runs `/usr/bin/archlinux-keyring-wkd-sync` in `locachy-net` when installed.
+5. Verifies a clean full refresh across every configured repository and records
+   `/etc/pacman.d/.locachy-keyring` only after all repositories pass. On failure
+   it leaves the record unwritten and reports the real pacman error, system UTC
+   time, and manual verification commands.
 
 ## Mirror ranking
 

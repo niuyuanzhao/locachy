@@ -35,6 +35,7 @@ raw ones, on which pacman resolves the stack first-repository-first.
   python3 -I locachy_stack.py record --sync SYNC_DIR --file RECORD
 """
 import argparse
+import contextlib
 import ctypes
 import ctypes.util
 import json
@@ -45,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 # Its sibling helper modules (link/locachy_*.py, installed together) import
@@ -53,6 +55,10 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 RECORD = "/var/lib/locachy/sync-published.json"
+_BAD_DB_SIG_RE = re.compile(r"^error:\s+([A-Za-z0-9._+-]+):\s+signature from .* is invalid$", re.M)
+_MAX_SIG_FALLBACKS = 3
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+_FPR40_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
 _vercmp = None
 
 
@@ -324,14 +330,52 @@ def record(sync, path=RECORD):
                                       mode=0o644)
 
 
+def _repo_servers(config, repo):
+    try:
+        p = subprocess.run(["pacman-conf", "--config", os.fspath(config), "--repo", repo, "Server"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=dict(os.environ, LC_ALL="C"))
+    except OSError:
+        return []
+    return [line.strip() for line in p.stdout.splitlines() if line.strip()] if p.returncode == 0 else []
+
+
+def _write_fallback_config(src_config, dst_config, overrides):
+    """Copy pacman.conf, replacing Server/Include lines only in overridden repo sections."""
+    lines, section, emitted = [], None, set()
+    with open(src_config, encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            stripped = raw_line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if section in overrides and section not in emitted:
+                    lines.extend(f"Server = {url}\n" for url in overrides[section])
+                    emitted.add(section)
+                section = stripped[1:-1].strip()
+                lines.append(raw_line)
+                continue
+            if section in overrides and not stripped.startswith("#"):
+                key = stripped.split("=", 1)[0].strip().lower()
+                if key in ("server", "include"):
+                    continue
+            lines.append(raw_line)
+    if section in overrides and section not in emitted:
+        lines.extend(f"Server = {url}\n" for url in overrides[section])
+    Path(dst_config).write_text("".join(lines), encoding="utf-8")
+    os.chmod(dst_config, 0o644)
+
+
 def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
                  disable_sandbox_filesystem=False, epoch_date=False, repos=None,
                  local_db=None, gpgdir=None, show_output=False, merge_view=None):
-    """Refresh private raw databases, then merge; keep the raw view for lookups.
+    """Refresh private raw databases in clean staging, then merge; keep raw view.
 
-    With a local_db link the raw view must never contain an independent local
-    database; merge_view may provide the caller's private merge policy.
+    Refreshing into a fresh empty staging directory avoids verifying stale local
+    .db/.db.sig/.part files before download. When a mirror serves HTTP 200 with
+    an invalid PGP database signature (which libalpm does not fall back from),
+    visibly retry the affected repository against its next configured mirror(s)
+    without weakening SigLevel.
     """
+    _ = epoch_date  # always stages in a clean sync dir so stale bytes are never reused
     raw = os.fspath(raw_dir) if raw_dir is not None else os.path.join(dbpath, "raw")
     raw_sync, raw_local = os.path.join(raw, "sync"), os.path.join(raw, "local")
     os.makedirs(raw_sync, mode=0o755, exist_ok=True)
@@ -342,34 +386,248 @@ def fetch_merged(config, dbpath, *, raw_dir=None, net=None, timeout=None,
         os.symlink(local_db, raw_local)
     elif not os.path.islink(raw_local) or os.path.realpath(raw_local) != os.path.realpath(local_db):
         raise RuntimeError(f"{raw_local} is not the checked view's local database link")
-    if epoch_date:
-        # Do not verify an older mirror's signature against retained newer bytes.
-        for name in os.listdir(raw_sync):
-            if name.endswith((".db", ".db.sig")):
-                os.utime(os.path.join(raw_sync, name), (0, 0))
-    cmd = ["pacman", "-Sy"] + (["--disable-sandbox-filesystem"] if disable_sandbox_filesystem else []) + [
-        "--dbpath", raw, "--logfile", "/dev/null", "--config", os.fspath(config)
-    ] + (["--gpgdir", os.fspath(gpgdir)] if gpgdir is not None else [])
+
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    stage = tempfile.mkdtemp(prefix=".locachy-sync-", dir=raw)
     try:
-        p = subprocess.run(net(cmd) if net else cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, env=dict(os.environ, LC_ALL="C"), timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        partial = "\n".join(x.decode(errors="replace") if isinstance(x, bytes) else x
-                            for x in (e.stdout, e.stderr) if x).strip()
-        raise RuntimeError(f"repository refresh timed out after {timeout} s" +
-                           (":\n" + partial if partial else "")) from e
-    output = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
-    if p.returncode:
-        raise RuntimeError("repository refresh failed" + (":\n" + output if output else f" (pacman exit {p.returncode})"))
-    if output and show_output:
-        print(output, file=sys.stderr, flush=True)
-    if not any(name.endswith(".db") for name in os.listdir(raw_sync)):
-        raise RuntimeError("repository refresh returned success but no repository databases were written")
+        os.chmod(stage, 0o755)
+        stage_sync, stage_local = os.path.join(stage, "sync"), os.path.join(stage, "local")
+        os.makedirs(stage_sync, mode=0o755, exist_ok=True)
+        if local_db is None:
+            os.makedirs(stage_local, mode=0o755, exist_ok=True)
+        else:
+            os.symlink(local_db, stage_local)
+
+        active_config = os.fspath(config)
+        servers_cache, skipped = {}, {}
+        while True:
+            rem = timeout if not skipped else (None if deadline is None else max(1.0, deadline - time.monotonic()))
+            cmd = ["pacman", "-Sy"] + (["--disable-sandbox-filesystem"] if disable_sandbox_filesystem else []) + [
+                "--dbpath", stage, "--logfile", "/dev/null", "--config", active_config
+            ] + (["--gpgdir", os.fspath(gpgdir)] if gpgdir is not None else [])
+            try:
+                p = subprocess.run(net(cmd) if net else cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                                   text=True, env=dict(os.environ, LC_ALL="C"), timeout=rem)
+            except subprocess.TimeoutExpired as e:
+                partial = "\n".join(x.decode(errors="replace") if isinstance(x, bytes) else x
+                                    for x in (e.stdout, e.stderr) if x).strip()
+                raise RuntimeError(f"repository refresh timed out after {timeout} s" +
+                                   (":\n" + partial if partial else "")) from e
+            output = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
+            bad_repos = list(dict.fromkeys(_BAD_DB_SIG_RE.findall(output)))
+            if p.returncode == 0 and not bad_repos:
+                break
+            advanced = []
+            for repo in bad_repos:
+                if repo not in servers_cache:
+                    servers_cache[repo] = _repo_servers(config, repo)
+                urls = servers_cache[repo]
+                used = skipped.get(repo, 0)
+                if used < _MAX_SIG_FALLBACKS and used + 1 < len(urls):
+                    skipped[repo] = used + 1
+                    advanced.append((repo, urls[used], urls[used + 1]))
+            if not advanced or (deadline is not None and time.monotonic() >= deadline):
+                raise RuntimeError("repository refresh failed" +
+                                   (":\n" + output if output else f" (pacman exit {p.returncode})"))
+            for repo, bad_url, next_url in advanced:
+                print(f"locachy-stack: {repo}: PGP signature invalid on {bad_url}; retrying with {next_url}",
+                      file=sys.stderr, flush=True)
+                for suffix in (".db", ".db.sig"):
+                    Path(stage_sync, repo + suffix).unlink(missing_ok=True)
+            for name in os.listdir(stage_sync):
+                if name.endswith(".part"):
+                    Path(stage_sync, name).unlink(missing_ok=True)
+            active_config = os.path.join(stage, "pacman-retry.conf")
+            _write_fallback_config(config, active_config,
+                                   {r: servers_cache[r][n:] for r, n in skipped.items()})
+
+        if output and show_output:
+            print(output, file=sys.stderr, flush=True)
+        staged_dbs = [name for name in sorted(os.listdir(stage_sync))
+                      if name.endswith(".db") and os.path.isfile(os.path.join(stage_sync, name))]
+        if not staged_dbs:
+            raise RuntimeError("repository refresh returned success but no repository databases were written")
+        written = set()
+        for name in staged_dbs:
+            place_db_with_sig(os.path.join(stage_sync, name), os.path.join(raw_sync, name))
+            written.update((name, name + ".sig"))
+        for name in os.listdir(raw_sync):
+            if name.endswith((".db", ".db.sig", ".part", ".locachy-new")) and name not in written:
+                Path(raw_sync, name).unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
     if merge_view is not None:
         return merge_view()
     if local_db is not None:
-        raise ValueError("a linked local database requires an explicit merge policy")
+        return merge_linked(raw_sync, dbpath, local_db, config, repos)
     return merge(raw_sync, os.path.join(dbpath, "sync"), repos if repos is not None else repositories(config))
+
+
+def merge_linked(raw_sync, dbpath, local_db, config, repos=None):
+    """Merge raw_sync into dbpath/sync and keep dbpath/local linked to local_db."""
+    os.makedirs(dbpath, mode=0o755, exist_ok=True)
+    local = os.path.join(dbpath, "local")
+    if not (os.path.islink(local) and os.readlink(local) == local_db):
+        if os.path.islink(local) or os.path.isfile(local):
+            os.unlink(local)
+        elif os.path.isdir(local):
+            os.rmdir(local)  # only ever empty: nothing is written through it
+        os.symlink(local_db, local)
+    return merge(raw_sync, os.path.join(dbpath, "sync"), repos if repos is not None else repositories(config))
+
+
+def keyring_packages(db_path="/var/lib/pacman", keyrings_dir="/usr/share/pacman/keyrings") -> list[str]:
+    """Return sorted installed package names owning regular *.gpg files in keyrings_dir."""
+    kdir = Path(keyrings_dir)
+    if not kdir.is_dir():
+        return []
+    gpg_files = sorted(str(p) for p in kdir.glob("*.gpg") if p.is_file() and not p.is_symlink())
+    if not gpg_files:
+        return []
+    try:
+        p = subprocess.run(["pacman", "--dbpath", os.fspath(db_path), "-Qoq", *gpg_files],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=dict(os.environ, LC_ALL="C"))
+    except FileNotFoundError:
+        return []
+    # When any queried file is unowned, pacman -Qoq exits 1 while still printing
+    # the package names of owned files on stdout.
+    return sorted({name for line in (getattr(p, "stdout", None) or "").splitlines()
+                   if (name := line.strip()) and _PKG_NAME_RE.fullmatch(name)})
+
+
+def damaged_keyring_packages(packages, db_path="/var/lib/pacman",
+                             keyrings_dir="/usr/share/pacman/keyrings") -> list[str]:
+    """Return sorted package names from packages whose files fail pacman -Qkk verification."""
+    kdir = os.path.normpath(os.fspath(keyrings_dir))
+    damaged = set()
+    for pkg in sorted(set(packages)):
+        p = subprocess.run(["pacman", "--dbpath", os.fspath(db_path), "-Qkk", pkg],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=dict(os.environ, LC_ALL="C"))
+        combined = "\n".join(x for x in (p.stdout, p.stderr) if x)
+        if p.returncode != 0 or any(
+            kdir in line and any(tok in line.lower() for tok in ("missing", "modified", "mismatch", "no such file"))
+            for line in combined.splitlines()
+        ):
+            damaged.add(pkg)
+    return sorted(damaged)
+
+
+def trusted_fingerprints(keyrings_dir="/usr/share/pacman/keyrings") -> list[str]:
+    """Return deduplicated 40-hex uppercase fingerprints from regular *-trusted files in keyrings_dir."""
+    kdir = Path(keyrings_dir)
+    if not kdir.is_dir():
+        return []
+    seen, ordered = set(), []
+    for path in sorted(kdir.glob("*-trusted")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            fpr = line.split(":", 1)[0].strip()
+            if _FPR40_RE.fullmatch(fpr):
+                upper = fpr.upper()
+                if upper not in seen:
+                    seen.add(upper)
+                    ordered.append(upper)
+    return ordered
+
+
+def _kill_gpg_daemons(homedir):
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["gpgconf", "--homedir", os.fspath(homedir), "--kill", "all"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=30)
+
+
+def rebuild_gpgdir(gpgdir, keyrings_dir="/usr/share/pacman/keyrings", *, net=None, refresh=True,
+                   lock_db="/var/lib/pacman", refresh_timeout=90) -> list[str]:
+    """Build a fresh pacman gpgdir in a sibling staging directory and atomically swap it in."""
+    kdir = Path(keyrings_dir)
+    gpgs = sorted(p for p in kdir.glob("*.gpg") if p.is_file() and not p.is_symlink()) if kdir.is_dir() else []
+    if not gpgs:
+        raise RuntimeError(f"no keyring (*.gpg) files found in {kdir}")
+    keyring_names = [p.stem for p in gpgs]
+
+    target = os.path.abspath(os.fspath(gpgdir))
+    parent = os.path.dirname(target)
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    stage = tempfile.mkdtemp(prefix=".gnupg.locachy-new-", dir=parent)
+    os.chmod(stage, 0o755)
+    env = dict(os.environ, LC_ALL="C")
+
+    def run_pk(args, *, timeout=180):
+        p = subprocess.run(["pacman-key", "--gpgdir", stage, *args],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=env, timeout=timeout)
+        if p.returncode != 0:
+            detail = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
+            raise RuntimeError(f"pacman-key {' '.join(args)} failed (exit {p.returncode})" +
+                               (f":\n{detail[-1000:]}" if detail else ""))
+
+    try:
+        run_pk(["--init"], timeout=120)
+        run_pk(["--populate-from", os.fspath(kdir), "--populate"], timeout=180)
+        if refresh:
+            fprs = trusted_fingerprints(kdir)
+            if fprs:
+                cmd = (net or (lambda c: c))(["pacman-key", "--gpgdir", stage, "--refresh-keys", *fprs])
+                try:
+                    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                       env=env, timeout=refresh_timeout)
+                    if p.returncode != 0:
+                        detail = "\n".join(x for x in (p.stdout, p.stderr) if x).strip()
+                        print(f"locachy-stack: key refresh failed (exit {p.returncode}); "
+                              f"keeping locally populated keyring" +
+                              (f": {detail[-500:]}" if detail else ""),
+                              file=sys.stderr, flush=True)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    print(f"locachy-stack: key refresh did not finish ({e}); "
+                          f"keeping locally populated keyring",
+                          file=sys.stderr, flush=True)
+        _kill_gpg_daemons(stage)
+        for sock in Path(stage).glob("S.*"):
+            sock.unlink(missing_ok=True)
+        os.chmod(stage, 0o755)
+        for fname in ("pubring.gpg", "pubring.kbx", "trustdb.gpg", "gpg.conf", "gpg-agent.conf"):
+            fpath = os.path.join(stage, fname)
+            if os.path.isfile(fpath) and not os.path.islink(fpath):
+                os.chmod(fpath, 0o644)
+
+        if lock_db and os.path.isdir(lock_db):
+            import locachy_transaction
+            lock_ctx = locachy_transaction.real_database_lock(lock_db)
+        else:
+            lock_ctx = contextlib.nullcontext()
+        with lock_ctx:
+            if os.path.isdir(target):
+                _kill_gpg_daemons(target)
+            backup = None
+            if os.path.lexists(target):
+                backup = os.path.join(parent, f".gnupg.locachy-old-{os.getpid()}")
+                if os.path.lexists(backup):
+                    if os.path.isdir(backup) and not os.path.islink(backup):
+                        shutil.rmtree(backup)
+                    else:
+                        os.unlink(backup)
+                os.replace(target, backup)
+            try:
+                os.replace(stage, target)
+            except BaseException:
+                if backup is not None and os.path.lexists(backup) and not os.path.lexists(target):
+                    os.replace(backup, target)
+                raise
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+        return keyring_names
+    finally:
+        if os.path.lexists(stage):
+            _kill_gpg_daemons(stage)
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def check(sync, repos, path=RECORD):
